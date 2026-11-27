@@ -30,7 +30,10 @@ from .paths import (
     DEFAULT_OVIS_REPO,
     OCR_MODEL_PRESETS,
     OCR_PRESET_FALLBACKS,
+    OVIS3_MODEL_DIR_ENV,
+    OVIS3_SOURCE_REPO,
     resolve_ocr_model_dir,
+    resolve_ovis3_local_dir,
     resolve_v7final_local_dir,
 )
 from .pipeline import AutoOCRPipeline, FastOCR, ocr_parquet
@@ -77,6 +80,8 @@ __all__ = [
     "OCRLine",
     "OCR_MODEL_PRESETS",
     "OCR_PRESET_FALLBACKS",
+    "OVIS3_MODEL_DIR_ENV",
+    "OVIS3_SOURCE_REPO",
     "OCRResult",
     "OCRTimings",
     "OutputFormat",
@@ -107,6 +112,7 @@ __all__ = [
     "perspective_deskew_image",
     "resolve_ocr_mlx_limits",
     "resolve_ocr_model_dir",
+    "resolve_ovis3_local_dir",
     "resolve_v7final_local_dir",
     "strip_running_headers_footers",
     "synthesize_markdown_from_lines",

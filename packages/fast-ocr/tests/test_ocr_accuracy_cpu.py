@@ -19,7 +19,7 @@ from fast_ocr import (
     strip_running_headers_footers,
 )
 from fast_ocr.ovis_engine import FastOvisOCREngine
-from fast_ocr.paths import resolve_v7final_local_dir
+from fast_ocr.paths import OVIS3_MODEL_DIR_ENV, resolve_ovis3_local_dir, resolve_v7final_local_dir
 from fast_ocr.types import OCRBox, OCRLine, OCRResult, OCRTimings
 
 
@@ -241,6 +241,57 @@ def test_resolve_ocr_model_dir_v7final_presets_and_env(
     assert resolve_ocr_model_dir("ovis", local_files_only=True) == base_snap.resolve()
     assert resolve_ocr_model_dir("v7final", local_files_only=True) == gfm_local.resolve()
     assert DEFAULT_OVIS_GFM_REPO == "mikewolfd/OvisOCR2-8bit-gfm"
+
+
+def test_resolve_ocr_model_dir_ovis3_default_and_ovis2_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _make_snap(root: Path) -> Path:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "config.json").write_text('{"model_type": "qwen3_5"}', encoding="utf-8")
+        (root / "tokenizer.json").write_text("{}", encoding="utf-8")
+        (root / "model.safetensors").write_bytes(b"stub")
+        return root
+
+    fake_home = tmp_path / "home"
+    hub_root = fake_home / ".cache" / "huggingface" / "hub"
+    ovis2_snap = _make_snap(hub_root / ("models--" + DEFAULT_OVIS_REPO.replace("/", "--")) / "snapshots" / "abc123")
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("HF_HUB_CACHE", str(hub_root))
+    for var in ("FAST_OCR_MODEL_DIR", "FAST_OCR_GFM_MODEL_DIR", "FAST_OCR_PREFER_GFM", OVIS3_MODEL_DIR_ENV):
+        monkeypatch.delenv(var, raising=False)
+
+    # OvisOCR3 not staged: default and "ovis" fall back to OvisOCR2-8bit; an explicit ovisocr3 request fails loudly.
+    assert resolve_ovis3_local_dir() is None
+    assert resolve_ocr_model_dir(local_files_only=True) == ovis2_snap.resolve()
+    assert resolve_ocr_model_dir("ovis", local_files_only=True) == ovis2_snap.resolve()
+    with pytest.raises(FileNotFoundError, match="OvisOCR3 is not staged"):
+        resolve_ocr_model_dir("ovisocr3", local_files_only=True)
+
+    # Staged under ~/.cache/fast-silicon/ovisocr3_8bit: it becomes the default; explicit OvisOCR2 presets stay on OvisOCR2.
+    ovis3_cache = _make_snap(fake_home / ".cache" / "fast-silicon" / "ovisocr3_8bit")
+    assert resolve_ocr_model_dir(local_files_only=True) == ovis3_cache.resolve()
+    assert resolve_ocr_model_dir("ovis", local_files_only=True) == ovis3_cache.resolve()
+    assert resolve_ocr_model_dir("ovis3", local_files_only=True) == ovis3_cache.resolve()
+    assert resolve_ocr_model_dir("ovisocr2", local_files_only=True) == ovis2_snap.resolve()
+    assert resolve_ocr_model_dir("ovis2", local_files_only=True) == ovis2_snap.resolve()
+
+    # The env override wins over the cache dir; an incomplete env path is an error, not a silent fallback.
+    ovis3_env = _make_snap(tmp_path / "custom_ovis3")
+    monkeypatch.setenv(OVIS3_MODEL_DIR_ENV, str(ovis3_env))
+    assert resolve_ocr_model_dir("ovisocr3", local_files_only=True) == ovis3_env.resolve()
+    monkeypatch.setenv(OVIS3_MODEL_DIR_ENV, str(tmp_path / "missing"))
+    with pytest.raises(FileNotFoundError):
+        resolve_ocr_model_dir(local_files_only=True)
+    monkeypatch.delenv(OVIS3_MODEL_DIR_ENV, raising=False)
+
+    # FAST_OCR_PREFER_GFM=1 keeps precedence for the default when v7final is staged.
+    gfm_local = _make_snap(tmp_path / "ovisocr2_merged_gfm_v7final_8bit")
+    monkeypatch.setenv("FAST_OCR_GFM_MODEL_DIR", str(gfm_local))
+    monkeypatch.setenv("FAST_OCR_PREFER_GFM", "1")
+    assert resolve_ocr_model_dir(local_files_only=True) == gfm_local.resolve()
+    monkeypatch.delenv("FAST_OCR_PREFER_GFM", raising=False)
+    assert resolve_ocr_model_dir(local_files_only=True) == ovis3_cache.resolve()
 
 
 def test_fast_ocr_forwards_accuracy_flags_and_normalizes_faded_inputs() -> None:

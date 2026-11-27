@@ -15,7 +15,7 @@ Raw multi-column table crops often drop alignment pipes or collapse adjacent cel
 ## Requirements
 
 - Apple Silicon Mac (`M1-M5`), macOS 15+ recommended across the monorepo (Apple Vision and MLX support `macOS 14+`; verified on macOS 26.6 and 27.2.1), Python 3.12+, and `uv`. Non-macOS targets (Linux, Windows, Intel Macs) are unsupported because Apple Vision requires macOS frameworks.
-- Clean digital PDFs and Apple Vision ANE OCR require zero Hugging Face weights; VLM escalation downloads `mlx-community/OvisOCR2-8bit` (~2.6 GB) once when first used.
+- Clean digital PDFs and Apple Vision ANE OCR require zero Hugging Face weights. The default VLM is `OvisOCR3` 8-bit when staged locally (`FAST_OCR_OVIS3_MODEL_DIR` or `~/.cache/fast-silicon/ovisocr3_8bit`, converted from `ATH-MaaS/OvisOCR3` with the OvisOCR2-8bit recipe; see `fast_ocr/paths.py`); otherwise VLM escalation downloads `mlx-community/OvisOCR2-8bit` (~2.6 GB) once when first used. `--ocr-model ovisocr2` pins OvisOCR2. On base M5, OvisOCR3 scored `0.6661` vs `0.6402` on `olmOCR(42)`, `0.8941` vs `0.8781` TEDS on `FinTabNet(30)` and `0.7460` vs `0.7438` on `OmniDocBench(24)` at equal speed and memory ([receipt](docs/OCR_BENCHMARKS_AND_BASELINES.md#6-ovisocr3-vs-ovisocr2-base-m5-2026-11-27-paired-abba-max_tokens8192-in-both-arms)).
 
 ## Quickstart
 

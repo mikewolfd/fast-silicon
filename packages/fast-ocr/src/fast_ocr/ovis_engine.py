@@ -1,4 +1,4 @@
-"""Zero-training Qwen3.5 VLM OCR engine (`OvisOCR2`, `NuExtract3`) built on `fast-qwen3`."""
+"""Zero-training Qwen3.5 VLM OCR engine (`OvisOCR3`, `OvisOCR2`, `NuExtract3`) built on `fast-qwen3`."""
 
 from __future__ import annotations
 
