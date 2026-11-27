@@ -713,6 +713,21 @@ class LayaAneBackend(LayaTokenizerHelper):
             self._handles[s_len] = h_ptr
             return h_ptr
 
+    def warm_all_buckets(self) -> dict[int, float]:
+        """Load every lazily-discovered bucket now and return per-bucket load seconds.
+
+        Benchmarks call this before starting the timer so first-use bucket loads (and any one-time
+        Neural Engine compilation for a new bundle path) are not charged to the scored window.
+        """
+        import time
+
+        out: dict[int, float] = {}
+        for s_len in self.seq_buckets:
+            t0 = time.perf_counter()
+            self._ensure_bucket_handle(s_len)
+            out[int(s_len)] = time.perf_counter() - t0
+        return out
+
     def __enter__(self) -> "LayaAneBackend":
         return self
 

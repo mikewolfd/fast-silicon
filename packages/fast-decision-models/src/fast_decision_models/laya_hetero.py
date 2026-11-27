@@ -657,6 +657,11 @@ class LayaHeteroEngine:
     def encode_state(self, state: Any) -> list[int]:
         return self._tok_delegate.encode_state(state)
 
+    def warm_all_buckets(self) -> dict[int, float]:
+        """Preload every Neural Engine bucket of the ANE half (no-op when running GPU-only)."""
+        warm = getattr(self.ane_backend, "warm_all_buckets", None)
+        return warm() if callable(warm) else {}
+
     def encode_item(
         self,
         state: Any,

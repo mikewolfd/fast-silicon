@@ -2731,3 +2731,21 @@ def test_calibration_profiles_and_decision_cascade_cpu() -> None:
 
 
 
+
+
+def test_laya_warm_all_buckets_loads_every_bucket_before_timing_cpu() -> None:
+    from fast_decision_models.laya_hetero import LayaHeteroEngine
+
+    eng = LayaAneBackend.__new__(LayaAneBackend)
+    eng.seq_buckets = (64, 128, 512)
+    loaded: list[int] = []
+    eng._ensure_bucket_handle = lambda s: loaded.append(int(s)) or object()  # type: ignore[method-assign]
+    times = eng.warm_all_buckets()
+    assert loaded == [64, 128, 512]
+    assert sorted(times) == [64, 128, 512] and all(t >= 0.0 for t in times.values())
+
+    het = LayaHeteroEngine.__new__(LayaHeteroEngine)
+    het.ane_backend = None
+    assert het.warm_all_buckets() == {}
+    het.ane_backend = eng
+    assert sorted(het.warm_all_buckets()) == [64, 128, 512]

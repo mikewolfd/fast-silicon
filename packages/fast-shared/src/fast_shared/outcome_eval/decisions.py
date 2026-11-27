@@ -215,6 +215,54 @@ def compute_multiclass_nll(
     return float(np.mean(losses)) if losses else 0.0
 
 
+def trivial_baseline_summary(model_correct: float, trivial_correct: float, n: int, *, name: str) -> dict[str, Any]:
+    """Report a task's correct count beside a zero-cost answer, so base-rate wins are visible as such."""
+    return {
+        "trivial_answer": name,
+        "trivial_correct": round(float(trivial_correct), 3),
+        "model_correct": round(float(model_correct), 3),
+        "correct_over_trivial": round(float(model_correct) - float(trivial_correct), 3),
+        "n": int(n),
+    }
+
+
+def compute_grouped_auroc(
+    labels: Sequence[int | bool],
+    scores: Sequence[float],
+    groups: Sequence[Any],
+) -> dict[str, Any]:
+    """Per-group AUROC plus their unweighted mean; pooled AUROC alone rewards recognising group base rates."""
+    y = np.asarray([1 if bool(v) else 0 for v in labels], dtype=np.int64)
+    s = np.asarray(scores, dtype=np.float64)
+    g = np.asarray([str(x) for x in groups])
+    per: dict[str, dict[str, float | int]] = {}
+    for key in sorted(set(g.tolist())):
+        m = g == key
+        per[key] = {
+            "n": int(m.sum()),
+            "base_rate": round(float(y[m].mean()) if m.any() else 0.0, 6),
+            "auroc": round(compute_auroc(y[m], s[m]), 6),
+        }
+    vals = [float(v["auroc"]) for v in per.values()]
+    return {"per_group": per, "macro_auroc": round(float(np.mean(vals)) if vals else 0.5, 6)}
+
+
+def oof_group_prior_scores(labels: Sequence[int | bool], groups: Sequence[Any], *, n_folds: int = 5) -> list[float]:
+    """Deterministic out-of-fold per-group base rate (index mod `n_folds`): a predictor that reads nothing."""
+    y = np.asarray([1.0 if bool(v) else 0.0 for v in labels], dtype=np.float64)
+    g = np.asarray([str(x) for x in groups])
+    n = int(y.size)
+    fold = np.arange(n) % max(2, int(n_folds))
+    out = np.zeros(n, dtype=np.float64)
+    for f in np.unique(fold):
+        tr = fold != f
+        glob = float(y[tr].mean()) if tr.any() else 0.5
+        for i in np.where(fold == f)[0]:
+            m = tr & (g == g[i])
+            out[i] = float(y[m].mean()) if m.any() else glob
+    return out.tolist()
+
+
 # ---------------------------------------------------------------------------
 # Sub-Track 2A: RAGTruth (`noul`)
 # ---------------------------------------------------------------------------
@@ -294,6 +342,18 @@ def evaluate_ragtruth_noul(
                     "accuracy": round(sf1["accuracy"], 6),
                 }
 
+    # Per-task-type AUROC and no-reading references: task types differ in faithful rate, so pooled
+    # AUROC can be earned by recognising the task type alone.
+    tasks = [str(it.get("task_type") or "unknown") for it in items]
+    per_task = compute_grouped_auroc(labels, probs, tasks)
+    resp_chars = [-float(len(str(it.get("output") or it.get("response") or ""))) for it in items]
+    no_reading = {
+        "task_prior_oof_auroc": round(compute_auroc(labels, oof_group_prior_scores(labels, tasks)), 6),
+        "shorter_response_auroc": round(compute_auroc(labels, resp_chars), 6),
+        "shorter_response_per_task": compute_grouped_auroc(labels, resp_chars, tasks),
+    }
+    trivial = trivial_baseline_summary(sum(per_item_correct), sum(labels), n, name="always_faithful")
+
     return {
         "n_items": n,
         "n_valid": int(sum(1 for v in valids if v)),
@@ -304,6 +364,9 @@ def evaluate_ragtruth_noul(
         "brier": round(brier, 6),
         "ece_15": round(ece15, 6),
         "length_slices": slices,
+        "per_task": per_task,
+        "no_reading_reference": no_reading,
+        "trivial": trivial,
         "per_item_valid": valids,
         "per_item_scores": per_item_correct,
     }
@@ -431,6 +494,12 @@ def evaluate_clinc_two_stage(
         "oos_auroc": round(oos_auroc, 6),
         "oos_f1": round(oos_f1, 6),
         "stage1_nll": round(s1_nll, 6),
+        "trivial": trivial_baseline_summary(
+            sum(per_item_correct),
+            sum(1 for it in items if bool(it.get("is_oos", str(it.get("domain") or "out_of_scope") == "out_of_scope"))),
+            n,
+            name="always_out_of_scope",
+        ),
         "per_item_valid": valids,
         "per_item_scores": per_item_correct,
     }
@@ -595,12 +664,30 @@ def evaluate_reward_bench_2(
     macro_acc = float(np.mean(macro_vals)) if macro_vals else (float(np.mean(per_item_correct)) if per_item_correct else 0.0)
     micro_acc = float(np.mean(per_item_correct)) if per_item_correct else 0.0
 
+    # Zero-cost references: chance, and "pick the shortest candidate" (a length prior RewardBench-2 rewards).
+    shortest_hits: dict[str, list[float]] = {}
+    for item in items:
+        cands = list(item.get("candidates") or [])
+        if len(cands) != 4:
+            continue
+        lens = [len(str(c)) for c in cands]
+        hit_s = 1.0 if int(np.argmin(np.asarray(lens))) == int(item["gold_idx"]) else 0.0
+        shortest_hits.setdefault(str(item.get("subset") or "unknown"), []).append(hit_s)
+    shortest_by_subset = {s: round(float(np.mean(v)), 6) for s, v in sorted(shortest_hits.items()) if v}
+    n_shortest = float(sum(sum(v) for v in shortest_hits.values()))
+    trivial = {
+        "chance": trivial_baseline_summary(sum(per_item_correct), n / 4.0, n, name="uniform_random"),
+        "pick_shortest": trivial_baseline_summary(sum(per_item_correct), n_shortest, n, name="pick_shortest_candidate"),
+        "pick_shortest_subset_accuracy": shortest_by_subset,
+    }
+
     return {
         "n_items": n,
         "n_valid": int(sum(1 for v in valids if v)),
         "macro_best_of_4_acc": round(macro_acc, 6),
         "micro_best_of_4_acc": round(micro_acc, 6),
         "subset_accuracy": subset_acc,
+        "trivial": trivial,
         "per_item_valid": valids,
         "per_item_scores": per_item_correct,
     }
@@ -621,11 +708,14 @@ __all__ = [
     "compute_binary_macro_f1",
     "compute_brier_score",
     "compute_ece",
+    "compute_grouped_auroc",
     "compute_multiclass_nll",
     "evaluate_clinc_two_stage",
     "evaluate_multiclass_choice",
     "evaluate_ragtruth_noul",
     "evaluate_reward_bench_2",
     "expected_reward_score",
+    "oof_group_prior_scores",
     "partition_banking77_clusters",
+    "trivial_baseline_summary",
 ]

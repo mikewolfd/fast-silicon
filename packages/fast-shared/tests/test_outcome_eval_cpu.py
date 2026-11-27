@@ -706,6 +706,49 @@ def test_clinc150_two_stage_and_rewardbench2_tie_breaking() -> None:
     assert r_rb["macro_best_of_4_acc"] == pytest.approx(1.0)
 
 
+def test_decision_metrics_expose_base_rate_and_trivial_answers() -> None:
+    from fast_shared.outcome_eval.decisions import compute_grouped_auroc, oof_group_prior_scores
+
+    # Two task types with different faithful rates; a score that only encodes task type ranks perfectly pooled
+    # but is at chance inside each task.
+    items = []
+    for i in range(40):
+        task = "A" if i < 20 else "B"
+        faithful = (i % 10 < 2) if task == "A" else (i % 10 < 8)
+        items.append({"id": str(i), "task_type": task, "is_faithful": faithful, "output": "x" * (10 + i % 3)})
+    task_only = [0.2 if it["task_type"] == "A" else 0.8 for it in items]
+    r = evaluate_ragtruth_noul(items, task_only)
+    assert r["auroc"] > 0.75
+    assert r["per_task"]["per_group"]["A"]["auroc"] == pytest.approx(0.5)
+    assert r["per_task"]["macro_auroc"] == pytest.approx(0.5)
+    # Out-of-fold (index mod 5) so it can sit below the in-sample prior; it must still beat chance clearly.
+    assert r["no_reading_reference"]["task_prior_oof_auroc"] > 0.6
+    assert r["trivial"]["trivial_answer"] == "always_faithful"
+    assert r["trivial"]["trivial_correct"] == pytest.approx(sum(1 for it in items if it["is_faithful"]))
+    prior = oof_group_prior_scores([it["is_faithful"] for it in items], [it["task_type"] for it in items])
+    assert len(prior) == 40 and all(0.0 <= p <= 1.0 for p in prior)
+    assert compute_grouped_auroc([0, 1, 0, 1], [0.1, 0.9, 0.2, 0.8], ["a", "a", "b", "b"])["macro_auroc"] == pytest.approx(1.0)
+
+    cl_items = [
+        {"id": "0", "domain": "out_of_scope", "intent_name": "oos", "is_oos": True},
+        {"id": "1", "domain": "banking", "intent_name": "balance", "is_oos": False},
+    ]
+    p_oos = [0.01] * 10 + [0.9]
+    r_cl = evaluate_clinc_two_stage(cl_items, [p_oos, p_oos], [None, None])
+    assert r_cl["trivial"]["trivial_correct"] == pytest.approx(1.0)
+    assert r_cl["trivial"]["correct_over_trivial"] == pytest.approx(0.0)
+
+    rb_items = [
+        {"id": "0", "subset": "Focus", "gold_idx": 1, "candidates": ["long " * 9, "short", "long " * 5, "long " * 7]},
+        {"id": "1", "subset": "Focus", "gold_idx": 0, "candidates": ["long " * 9, "short", "long " * 5, "long " * 7]},
+    ]
+    flat = [[0.0, 0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0, 0.0]]
+    r_rb = evaluate_reward_bench_2(rb_items, [flat, flat], None)
+    assert r_rb["trivial"]["pick_shortest"]["trivial_correct"] == pytest.approx(1.0)
+    assert r_rb["trivial"]["chance"]["trivial_correct"] == pytest.approx(0.5)
+    assert r_rb["trivial"]["pick_shortest_subset_accuracy"]["Focus"] == pytest.approx(0.5)
+
+
 # ---------------------------------------------------------------------------
 # 5. Category 3: 83 IFEval+IFBench Verifiers, MMLU-Redux, MATH-500, Repeat Loops
 # ---------------------------------------------------------------------------

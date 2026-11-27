@@ -1411,6 +1411,10 @@ def _run_cat2_single_backend(
         if uses_laya_primary:
             w_enc = primary_eng.encode_item("warmup", rt_qdef, on_truncate="ignore")
             _ = primary_eng.score_noul_batch([w_enc])
+            # Load every ANE bucket before the timer so first-use loads are not scored.
+            warm_fn = getattr(primary_eng, "warm_all_buckets", None)
+            if callable(warm_fn):
+                warm_fn()
         elif is_genrm:
             _ = eng.score_yes_no_logprob(["warmup context"], verdict_suffix="Answer (Yes or No):")
         else:
@@ -5292,6 +5296,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 )
                 results.extend(recs)
 
+    # Quiescence is sampled again at the end: contention that starts mid-run is invisible to the start check.
+    quiescence_end = check_system_quiescence()
     public_comparisons = compute_public_comparisons(results, lossless_tolerance=args.lossless_tolerance)
 
     # Strip verbose per-item score vectors only when requested; keep compact by default for `compare`.
@@ -5313,6 +5319,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             "python_version": platform.python_version(),
         },
         "dataset_lock_sha256": lock_sha,
+        "quiescence_warnings_start": quiescence,
+        "quiescence_warnings_end": quiescence_end,
         "results": results,
         "comparisons": comparisons,
         "public_comparisons": public_comparisons,
