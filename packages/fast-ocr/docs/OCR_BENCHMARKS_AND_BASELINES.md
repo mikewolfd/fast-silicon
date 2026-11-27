@@ -144,5 +144,6 @@ Additional cross-silicon suite checks verified:
 | `olmOCR-bench(42)` | 0.6402 (`41/42`) | **0.6661** (`42/42`) | +0.026 [+0.004, +0.048] | 1.040 | 1.020 |
 | `FinTabNet-OTSL(30)` TEDS | 0.8781 | **0.8941** | +0.016 [-0.011, +0.043] | 1.012 | 1.006 |
 | `OmniDocBench-EN(24)` | 0.7438 | 0.7460 | +0.002 [-0.008, +0.012] | 1.004 | 1.000 |
+| `PureDocBench-EN` real (24, photographed) | 0.5928 (`18/24`) | **0.7039** (`22/24`) | +0.111 [+0.024, +0.198] | 1.325 (one pair) | 1.000 |
 
-Zero repeat loops in both arms; OvisOCR3 removes one cap-length runaway on `olmOCR` `long_tiny_text`. On `OmniDocBench-EN`, table TEDS (`0.767 -> 0.760`) and formula similarity (`0.625 -> 0.618`) dip slightly while text similarity rises (`0.737 -> 0.744`); none of these differences is significant at n=24.
+Zero repeat loops in both arms on the three Category 5 suites; OvisOCR3 removes one cap-length runaway on `olmOCR` `long_tiny_text`. On the photographed `PureDocBench-EN` real track it fixes 4 of OvisOCR2's 6 cap-length loops (the remaining 2 are CJK pages under the default Latin-only head). On `OmniDocBench-EN`, table TEDS (`0.767 -> 0.760`) and formula similarity (`0.625 -> 0.618`) dip slightly while text similarity rises (`0.737 -> 0.744`); none of these differences is significant at n=24.
