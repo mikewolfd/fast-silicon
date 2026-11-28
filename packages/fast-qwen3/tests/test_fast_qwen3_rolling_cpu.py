@@ -469,3 +469,32 @@ def test_rolling_loop_abort_and_direct_forward_hidden_rolling(tmp_path: Path) ->
         assert [it.token_ids for it in res_roll.items] == [it.token_ids for it in seq_ref]
     finally:
         eng.close()
+
+
+def test_rolling_auto_routing_slot_bounds(tmp_path: Path) -> None:
+    """`rolling="auto"` engages rolling only for 16-64 slots on an auto-rolling host; `rolling=True` is unaffected."""
+    from types import SimpleNamespace
+
+    import fast_qwen3.engine as fq_engine
+
+    tok = _make_tiny_byte_tokenizer(tmp_path)
+    cfg = _small_dense_cfg(vocab_size=tok.vocab_size, tie=True)
+    model = FastQwen3Model(cfg, _make_synthetic_qwen3_weights(cfg, seed=5), enable_fusion=True)
+    eng = FastQwen3Engine(model=model, tokenizer=tok, warmup=False, prefix_cache_mb=0, max_prefix_cache_entries=0)
+    eng._rolling_auto_host = True  # route as on a Base M5 with <= 28 GB, whatever host runs the test
+    eng._memory_governor.adapt = lambda b_slots, **_kw: SimpleNamespace(b_slots=b_slots)  # host-independent slots
+    hi = fq_engine._ROLLING_AUTO_MAX_B
+    prompts = [f"Doc {i}" for i in range(hi + 1)]
+    try:
+
+        def path(rolling: bool | str, batch_size: int) -> str:
+            res = eng.generate_batch(prompts, max_tokens=2, temperature=0.0, batch_size=batch_size, rolling=rolling)
+            return str(res.stats.get("decode_path"))
+
+        assert path("auto", hi) == "rolling"
+        assert path("auto", hi + 1) == "static"
+        assert path("auto", fq_engine._ROLLING_AUTO_MIN_B - 1) == "static"
+        assert path(True, hi + 1) == "rolling"
+        assert path(False, hi) == "static"
+    finally:
+        eng.close()

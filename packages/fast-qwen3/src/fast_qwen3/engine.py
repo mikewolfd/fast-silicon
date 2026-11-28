@@ -143,12 +143,13 @@ def _safe_argmax_with_nan_guard(logits_2d: mx.array) -> mx.array:
 
 
 # `rolling="auto"` engages continuous rolling batching only on hosts where it was measured to win: Apple10
-# (Base M5) with <= 28 GB, batch_size >= 16 (lab 2026-11-28: 1.13-1.46x the static default on extraction,
+# (Base M5) with <= 28 GB, 16-64 slots (lab 2026-11-28: 1.13-1.46x the static default on extraction,
 # skewed and tool-call sets, Cat-4 300 at 1.25x EOT with equal quality; the older 0.81x Base M5 B=16 receipt
 # predates micro-cohort admission). Other hosts keep static waves (not re-measured). Set False to restore
 # static-only `auto`; `rolling=False` always forces static waves.
 _ENABLE_ROLLING_AUTO: bool = True
 _ROLLING_AUTO_MIN_B: int = 16
+_ROLLING_AUTO_MAX_B: int = 64  # largest slot count measured on the M5; raise it when a larger one is measured
 _ROLLING_AUTO_MAX_HOST_GB: int = 28
 
 
@@ -2137,7 +2138,9 @@ class FastQwen3Engine:
                 if roll_req and roll_b >= 2 and self._resolve_kv_i8(roll_b, eff_roll_cap) != "bf16":
                     while roll_b > 2 and self._resolve_kv_i8(roll_b, eff_roll_cap) != "bf16":
                         roll_b -= 1
-                if roll_req and rolling is not True and (roll_b < _ROLLING_AUTO_MIN_B or n_docs < min_roll_docs):
+                if roll_req and rolling is not True and (
+                    not _ROLLING_AUTO_MIN_B <= roll_b <= _ROLLING_AUTO_MAX_B or n_docs < min_roll_docs
+                ):
                     roll_req, roll_b = False, roll_b_requested  # `auto` stays inside the measured region
                 can_roll = (
                     roll_req
