@@ -268,6 +268,11 @@ def resolve_ocr_mlx_limits(
     return mem_bytes, cache_bytes, budget
 
 
+def _resolve_latin_only(latin_only: bool, vocab_size: int | None) -> bool:
+    """An explicit pruned `vocab_size` only exists inside the Latin subset, so it implies `latin_only`."""
+    return bool(latin_only) or vocab_size is not None
+
+
 def build_ocr_vocab_subset(
     tokenizer: FastQwen3Tokenizer,
     *,
@@ -442,6 +447,9 @@ _VDSP_LIB: Any | None = _load_accelerate_vdsp()
 # default tail window when the hit is aperiodic.
 _FINAL_LOOP_STOP_TOKENS: int = 2048
 _LOOP_TRIM_BACKOFF_TOKENS: int = 128
+# At the token cap, trim only a loop that has lasted at least one detector tail window: a run that starts in the last
+# few checks would relabel a still-looping page "stop" after cutting a sliver (seen at 8,190 of 8,192 tokens).
+_CAP_TRIM_MIN_RUN_TOKENS: int = 128
 
 
 class _StepConfidenceState:
@@ -640,7 +648,8 @@ class FastOvisOCREngine:
         kv_i8: KVMode | bool | str = "auto",
         gdn_state_mode: str = "auto",
         drop_white_patches: bool = False,
-        latin_only: bool = True,
+        latin_only: bool = False,
+        low_confidence_escape: bool = False,
         languages: Sequence[str] | None = None,
         enable_fusion: bool = True,
         warmup: bool = False,
@@ -690,7 +699,15 @@ class FastOvisOCREngine:
         self.kv_i8: KVMode | bool | str = kv_i8
         self.gdn_state_mode: str = str(gdn_state_mode)
         self.drop_white_patches: bool = bool(drop_white_patches)
-        self.latin_only: bool = bool(latin_only)
+        # Full output head by default: an owner decision of 2026-11-28, measured on OvisOCR3.
+        # - CJK pages: 13W/0L, mean 0.21 -> 0.70.
+        # - Latin pages: text near-identical (byte-identical on FinTabNet 30/30 and 148/148, 22/23 OmniDoc, 38/42 olmOCR,
+        #   each changed page within +-0.004); wall 1.045-1.096x; MLX peak slightly lower (no separate subset head).
+        # The same switch governs the OvisOCR2 fallback, which shows the same trade: FinTabNet(30) 30/30 byte-identical,
+        # wall 1.075x, MLX peak 1.97 -> 1.82 GB; CJK 0.10 -> 0.55 (11W/0L/2T); cap-length pages 4 -> 2.
+        # The 140K Latin subset stays opt-in (latin_only=True) for known Latin-only corpora. A pruned vocab_size implies it.
+        self.latin_only: bool = _resolve_latin_only(latin_only, vocab_size)
+        self.low_confidence_escape: bool = bool(low_confidence_escape)
         self.languages: tuple[str, ...] | None = tuple(languages) if languages is not None else None
         self.collect_logprob_confidence: str = _normalize_confidence_mode(collect_logprob_confidence)
         self._confidence_worker: _StepConfidenceWorker | None = None
@@ -917,6 +934,7 @@ class FastOvisOCREngine:
                 vision_res.analysis,
                 oriented_img.size,
                 cropped_size=img.size,
+                low_confidence_escape=bool(getattr(self, "low_confidence_escape", False)),
             )
         else:
             eff_max_pixels = 16_777_216
@@ -1550,7 +1568,10 @@ class FastOvisOCREngine:
 
         n_decoded = len(gen_ids)
         loop_trim: dict[str, Any] | None = None
-        if guard_last_retry and loop_run is not None and (stopped_on_loop or (hit_length and n_decoded >= tok_cap)):
+        if guard_last_retry and loop_run is not None and (
+            stopped_on_loop
+            or (hit_length and n_decoded >= tok_cap and n_decoded - loop_run[0] >= _CAP_TRIM_MIN_RUN_TOKENS)
+        ):
             run_at, (run_period, run_repeats) = loop_run
             back = int(run_period) * int(run_repeats) if int(run_period) > 0 else _LOOP_TRIM_BACKOFF_TOKENS
             keep = max(0, int(run_at) - back)
@@ -2333,6 +2354,7 @@ class FastOvisOCREngine:
                     pre_i.analysis,
                     oriented_imgs[i].size,
                     cropped_size=im.size,
+                    low_confidence_escape=bool(getattr(self, "low_confidence_escape", False)),
                 )
                 if apx < 16_777_216:
                     adap_cap = apx

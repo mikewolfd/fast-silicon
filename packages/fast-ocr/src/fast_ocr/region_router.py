@@ -102,12 +102,25 @@ def compute_adaptive_max_pixels(
     default_max_pixels: int = 16_777_216,
     standard_max_pixels: int = 3_145_728,
     min_scale: float = 0.25,
+    low_confidence_escape: bool = False,
 ) -> int:
     """Compute a lossless `max_pixels` cap for `build_qwen_vision_inputs` from ANE `median_line_height`.
 
     Standard pages are capped at `standard_max_pixels` (`3.15M` px = `1.873x` faster `olmOCR-bench`
-    and `-1.94 GB` peak memory with zero accuracy loss), while `"tiny_font_scan"` and
-    `"low_vision_confidence"` retain the full `default_max_pixels` (`16.78M` px) bypass.
+    and `-1.94 GB` peak memory with zero accuracy loss); `"tiny_font_scan"` pages keep the full
+    `default_max_pixels` (`16.78M` px) bypass.
+
+    Pages with `"low_vision_confidence"` but without `"tiny_font_scan"` take the flat standard cap, whatever other
+    reasons they carry (`"multi_column_table"`, `"formula_or_math"`, ...). This is an owner decision of 2026-11-28, taken
+    with the full output head, on the 76 H1 escape pages above 3.15M px:
+    - criteria 1-3 passed: `olmOCR(42)` `1.84x` faster, `+2` olmOCR tests net, and no suite down more than 0.01;
+    - one old scan loses 1 of its 6 tests;
+    - the capped pages' MLX peak drops `4.6 -> 2.4 GB`;
+    - criterion 4 (peak footprint lower) failed as written, because the worst-case page is unchanged; the owner accepted.
+    Most of those pages are handwriting and phone photos with 168-491 px lines, where the 16.78M escape bought nothing.
+    The rule also reaches pages outside that set: in the confirming pass two of 13 CJK pages moved (`0.928 -> 0.927`,
+    `0.965 -> 0.955`), and the CJK mean went `0.6963 -> 0.6955`; the owner kept the rule for them too.
+    `low_confidence_escape=True` restores the old 16.78M bypass.
     """
     w, h = int(image_size[0]), int(image_size[1])
     if w <= 0 or h <= 0 or analysis is None:
@@ -116,8 +129,10 @@ def compute_adaptive_max_pixels(
     if analysis.line_count < 6 or analysis.median_line_height <= 0.0:
         return eff_cap
     reasons = set(analysis.escalation_reasons)
-    if "tiny_font_scan" in reasons or "low_vision_confidence" in reasons:
+    if "tiny_font_scan" in reasons or (low_confidence_escape and "low_vision_confidence" in reasons):
         return int(default_max_pixels)
+    if "low_vision_confidence" in reasons:
+        return eff_cap
 
     line_h_px = float(analysis.median_line_height) * float(h)
     eff_target = float(target_line_height_px)

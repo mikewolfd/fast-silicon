@@ -130,9 +130,29 @@ def test_ordered_pld_corpus_and_adaptive_max_pixels() -> None:
         _mk_analysis(med_h=0.008, reasons=("tiny_font_scan",)),
         (1700, 2200),
     ) == 16_777_216
+    # Owner decision 2026-11-28: low_vision_confidence without tiny_font_scan takes the standard 3.15M cap (flat, not the
+    # line-height scaling), whatever other reasons the page carries; tiny-font pages keep the escape;
+    # low_confidence_escape=True restores the old bypass.
     assert compute_adaptive_max_pixels(
         _mk_analysis(med_h=0.020, reasons=("low_vision_confidence",)),
         (1700, 2200),
+    ) == 3_145_728
+    assert compute_adaptive_max_pixels(
+        _mk_analysis(med_h=0.080, reasons=("low_vision_confidence",)),
+        (4000, 6000),
+    ) == 3_145_728
+    assert compute_adaptive_max_pixels(
+        _mk_analysis(med_h=0.020, reasons=("multi_column_table", "low_vision_confidence", "formula_or_math")),
+        (4000, 6000),
+    ) == 3_145_728
+    assert compute_adaptive_max_pixels(
+        _mk_analysis(med_h=0.008, reasons=("low_vision_confidence", "tiny_font_scan")),
+        (1700, 2200),
+    ) == 16_777_216
+    assert compute_adaptive_max_pixels(
+        _mk_analysis(med_h=0.020, reasons=("low_vision_confidence",)),
+        (1700, 2200),
+        low_confidence_escape=True,
     ) == 16_777_216
     # Dense financial table raises target line height to 28 px -> retains more pixels than prose.
     tbl_mp = compute_adaptive_max_pixels(_mk_analysis(med_h=0.016, table_score=0.8), (1700, 2200))

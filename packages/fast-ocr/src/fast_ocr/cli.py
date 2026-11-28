@@ -177,9 +177,21 @@ def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool 
     p.add_argument("--max-tokens", type=int, default=8192, help="Maximum generated tokens per page for VLM backend")
     p.add_argument("--vocab-size", type=int, default=None, help="Optional pruned output vocab size for VLM")
     p.add_argument(
+        "--latin-only",
+        action="store_true",
+        help="Prune the VLM output head to the 140K Latin/symbol subset (opt-in for known Latin-only corpora; "
+        "the full multilingual head is the default since 2026-11-28)",
+    )
+    p.add_argument(
         "--no-latin-only",
         action="store_true",
-        help="Disable Latin-subset 140K OCR vocab pruning and retain full multilingual vocabulary",
+        help="Keep the full multilingual output head (the default; kept for existing scripts)",
+    )
+    p.add_argument(
+        "--low-confidence-escape",
+        action="store_true",
+        help="Give pages with low Vision confidence but no tiny-font flag the 16.78M px escape again "
+        "(default: the standard 3.15M cap)",
     )
     p.add_argument("--vit-quant-bits", type=int, default=None, help="Optional ViT linear quantization bit width")
     p.add_argument(
@@ -241,7 +253,12 @@ def _build_ocr_from_args(args: argparse.Namespace, *, backend_override: str | No
         kv_i8=getattr(args, "kv_i8", None),
         gdn_state_mode=getattr(args, "gdn_state_mode", None),
         drop_white_patches=(True if bool(getattr(args, "drop_white_patches", False)) else None),
-        latin_only=(False if bool(getattr(args, "no_latin_only", False)) else None),
+        latin_only=(
+            True
+            if bool(getattr(args, "latin_only", False))
+            else (False if bool(getattr(args, "no_latin_only", False)) else None)
+        ),
+        low_confidence_escape=(True if bool(getattr(args, "low_confidence_escape", False)) else None),
         draft_k=int(args.draft_k),
         max_tokens=int(args.max_tokens),
         memory_limit_gb=getattr(args, "memory_limit_gb", None),

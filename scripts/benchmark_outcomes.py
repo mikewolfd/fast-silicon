@@ -637,7 +637,9 @@ def _parse_extra_flags(extra_args: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--ocr-kv-i8", default=None)
     p.add_argument("--ocr-gdn-state-mode", choices=("auto", "fp32", "bf16", "int8_blk32"), default=None)
     p.add_argument("--drop-white-patches", action="store_true", default=False)
-    p.add_argument("--no-latin-only", action="store_true", default=False)
+    p.add_argument("--no-latin-only", action="store_true", default=False)  # full head: the default since 2026-11-28
+    p.add_argument("--latin-only", action="store_true", default=False)  # opt in to the 140K Latin output subset
+    p.add_argument("--ocr-low-confidence-escape", action="store_true", default=False)  # 16.78M again: low conf, no tiny font
     p.add_argument("--speculative", choices=("auto", "off", "self", "vision+self"), default="auto")
     p.add_argument("--no-crop-margins", action="store_true", default=False)
     p.add_argument("--no-auto-orient", action="store_true", default=False)
@@ -3096,8 +3098,12 @@ def _run_cat5_worker(
             fast_kw["gdn_state_mode"] = str(extra.ocr_gdn_state_mode)
         if bool(getattr(extra, "drop_white_patches", False)):
             fast_kw["drop_white_patches"] = True
-        if bool(getattr(extra, "no_latin_only", False)):
+        if bool(getattr(extra, "latin_only", False)):
+            fast_kw["latin_only"] = True
+        elif bool(getattr(extra, "no_latin_only", False)):
             fast_kw["latin_only"] = False
+        if bool(getattr(extra, "ocr_low_confidence_escape", False)):
+            fast_kw["low_confidence_escape"] = True
         fast_eng = FastOCR(**fast_kw)
         mode_tag = f"{eff_backend}_{extra.table_mode}"
         if extra.ocr_render_only:
@@ -3516,7 +3522,7 @@ def _run_cat5_worker(
                 vocab_desc = (
                     f"custom_{extra.ocr_vocab_size}"
                     if extra.ocr_vocab_size
-                    else ("full_248k" if bool(getattr(extra, "no_latin_only", False)) else "ocr_latin_140k")
+                    else ("ocr_latin_140k" if bool(getattr(extra, "latin_only", False)) else "full_248k")
                 )
                 diag = {
                     "backend": eff_backend,

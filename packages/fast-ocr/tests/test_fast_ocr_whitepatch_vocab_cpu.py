@@ -489,7 +489,13 @@ def test_ocr_images_signature_prompt_builder_and_kv_resolver(tmp_path: Path, mon
     assert sig_init.parameters["kv_i8"].default == "auto"
     assert sig_init.parameters["gdn_state_mode"].default == "auto"
     assert sig_init.parameters["drop_white_patches"].default is False
-    assert sig_init.parameters["latin_only"].default is True
+    assert sig_init.parameters["latin_only"].default is False  # full head by default (owner decision 2026-11-28)
+    assert sig_init.parameters["low_confidence_escape"].default is False  # low conf without tiny font: 3.15M cap
+    from fast_ocr.ovis_engine import _resolve_latin_only
+
+    assert _resolve_latin_only(False, None) is False  # default: full head
+    assert _resolve_latin_only(True, None) is True  # opt-in subset
+    assert _resolve_latin_only(False, 65_536) is True  # a pruned vocab_size only exists inside the subset
     assert sig_init.parameters["languages"].default is None
 
     sig_batch = inspect.signature(FastOvisOCREngine.ocr_images)
@@ -978,6 +984,56 @@ def test_cli_and_pipeline_wiring_for_kv_gdn_whitepatch_and_latin_only(
     assert pq_inits[-1]["drop_white_patches"] is True
     assert pq_inits[-1]["latin_only"] is False
     assert pq_calls[-1]["triage_dpi"] == 100
+
+
+def test_cli_wiring_full_head_default_and_low_confidence_cap_switches_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Default: nothing passed (engine defaults: full head, low-confidence pages capped); opt-ins reach the engine."""
+    import fast_ocr.cli as cli_mod
+    import fast_ocr.ovis_engine as ovis_mod
+    import fast_ocr.pipeline as pipe_mod
+
+    parser = cli_mod.build_parser()
+    def_args = parser.parse_args(["run", "doc.png"])
+    assert def_args.latin_only is False and def_args.no_latin_only is False and def_args.low_confidence_escape is False
+    opt_args = parser.parse_args(["run", "doc.png", "--latin-only", "--low-confidence-escape"])
+
+    captured: list[dict[str, Any]] = []
+
+    class _SpyOvis:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.append(dict(kwargs))
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(ovis_mod, "FastOvisOCREngine", _SpyOvis)
+    for args in (def_args, opt_args):
+        with cli_mod._build_ocr_from_args(args) as ocr:
+            _ = ocr._get_ovis_engine()
+    assert "latin_only" not in captured[0] and "low_confidence_escape" not in captured[0]
+    assert captured[1]["latin_only"] is True and captured[1]["low_confidence_escape"] is True
+
+    pq_inits: list[dict[str, Any]] = []
+
+    class _SpyAutoPipe:
+        def __init__(self, **kwargs: Any) -> None:
+            pq_inits.append(dict(kwargs))
+
+        def __enter__(self) -> _SpyAutoPipe:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def ocr_parquet(self, inp: Any, out: Any, **kwargs: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+    monkeypatch.setattr(pipe_mod, "AutoOCRPipeline", _SpyAutoPipe)
+    assert pipe_mod.ocr_parquet(tmp_path / "in.parquet", tmp_path / "out", low_confidence_escape=True) == {"ok": True}
+    assert pq_inits[-1]["low_confidence_escape"] is True
 
 
 def test_ovis_batched_loop_recovery_unrotates_raw_image(

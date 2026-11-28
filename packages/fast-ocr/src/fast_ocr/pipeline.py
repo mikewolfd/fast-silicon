@@ -443,6 +443,7 @@ class AutoOCRPipeline:
         gdn_state_mode: str | None = None,
         drop_white_patches: bool | None = None,
         latin_only: bool | None = None,
+        low_confidence_escape: bool | None = None,
         confidence_escalate_dpi: int | None = None,
         confidence_escalate_threshold: float = -0.15,
     ) -> None:
@@ -493,6 +494,7 @@ class AutoOCRPipeline:
         self.gdn_state_mode: str | None = gdn_state_mode
         self.drop_white_patches: bool | None = drop_white_patches
         self.latin_only: bool | None = latin_only
+        self.low_confidence_escape: bool | None = low_confidence_escape
         self.confidence_escalate_dpi: int | None = (
             int(confidence_escalate_dpi)
             if (confidence_escalate_dpi is not None and int(confidence_escalate_dpi) > 0)
@@ -547,6 +549,7 @@ class AutoOCRPipeline:
                 "gdn_state_mode": self.gdn_state_mode,
                 "drop_white_patches": self.drop_white_patches,
                 "latin_only": self.latin_only,
+                "low_confidence_escape": self.low_confidence_escape,
             }
             if not has_var_kw:
                 if "model_path" not in params and "model_dir" in params:
@@ -2467,6 +2470,7 @@ def ocr_parquet(
     gdn_state_mode: str | None = None,
     drop_white_patches: bool | None = None,
     latin_only: bool | None = None,
+    low_confidence_escape: bool | None = None,
     memory_limit_gb: float | None = None,
     cache_limit_gb: float | None = None,
     skip_errors: bool = False,
@@ -2507,6 +2511,7 @@ def ocr_parquet(
         gdn_state_mode=gdn_state_mode,
         drop_white_patches=drop_white_patches,
         latin_only=latin_only,
+        low_confidence_escape=low_confidence_escape,
         memory_limit_gb=memory_limit_gb,
         cache_limit_gb=cache_limit_gb,
     ) as pipe:

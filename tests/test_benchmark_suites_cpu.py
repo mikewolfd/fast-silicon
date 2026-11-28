@@ -2135,6 +2135,15 @@ def test_cat5_puredocbench_en_flags_and_batched_fast_ocr_dispatch(
     assert batch_calls == [(2, 16)]
 
 
+def test_cat5_full_head_default_and_low_confidence_escape_flags_cpu() -> None:
+    """Full output head and the low-confidence page cap are library defaults; the runner only passes the opt-outs."""
+    out = _load_script("test_cat5_vocab_flags", "benchmark_outcomes.py")
+    ns = out._parse_extra_flags(["--ocr-suites", "fintabnet_otsl"])
+    assert ns.latin_only is False and ns.no_latin_only is False and ns.ocr_low_confidence_escape is False
+    ns2 = out._parse_extra_flags(["--ocr-suites", "fintabnet_otsl", "--latin-only", "--ocr-low-confidence-escape"])
+    assert ns2.latin_only is True and ns2.ocr_low_confidence_escape is True
+
+
 def test_cat5_auto_warmup_includes_puredocbench_en_cpu(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -2884,6 +2884,18 @@ def test_ovis_last_loop_retry_stops_and_trims_cpu(tmp_path: Path, monkeypatch: p
         assert "loop_trim" not in res_eos.metadata
         assert res_eos.finish_reason == "stop"
         assert res_eos.timings.generated_tokens == len(prefix) + 600 + 1
+
+        # At the cap a loop is trimmed only once it has lasted one tail window (128 tokens): the guard fires at 192
+        # tokens, so a 300-token cap leaves a 108-token run (kept as "length"), a 400-token cap a 208-token run (trimmed).
+        plan["natural_eos_at"] = None
+        attempts.clear()
+        res_short = eng.ocr_image(im, crop_margins=True, max_tokens=300, auto_loop_recover=True)
+        assert attempts == [(0, False), (1, False), (2, True)]
+        assert "loop_trim" not in res_short.metadata and res_short.finish_reason == "length"
+        attempts.clear()
+        res_long = eng.ocr_image(im, crop_margins=True, max_tokens=400, auto_loop_recover=True)
+        assert attempts == [(0, False), (1, False), (2, True)]
+        assert res_long.metadata["loop_trim"]["decoded_tokens"] == 400 and res_long.finish_reason == "stop"
     finally:
         mx.set_default_device(prev_dev)
 
