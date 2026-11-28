@@ -398,7 +398,17 @@ def _memory_4bucket_dict(probe: FourBucketMemoryProbe) -> dict[str, float]:
         "model_mapped_gb": round(float(mf["model_bytes"]) / 1e9, 4),
         "neural_nofootprint_gb": round(max(0, int(vm["ledger_tag_neural_nofootprint_bytes"])) / 1e9, 4),
         "combined_with_model_mapped_gb": round(float(snap["combined_with_model_mapped_gb"]), 4),
+        # End-of-run readings above hide wave/prefill spikes; record the lifetime peaks beside them.
+        "peak_combined_with_model_mapped_gb": round(float(snap["peak_combined_with_model_mapped_gb"]), 4),
+        "max_rss_gb": round(_max_rss_bytes() / 1e9, 4),
     }
+
+
+def _max_rss_bytes() -> int:
+    import resource
+
+    rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    return rss if platform.system() == "Darwin" else rss * 1024
 
 
 def _merge_daemon_telemetry(
@@ -573,6 +583,7 @@ def _parse_extra_flags(extra_args: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--kv-i8", dest="kv_i8", action="store_true", default=None)
     p.add_argument("--no-kv-i8", action="store_true", default=False)
     p.add_argument("--kv-mode", choices=("auto", "bf16", "q8", "q4_quarot"), default=None)
+    p.add_argument("--qwen-rolling", choices=("auto", "on", "off"), default=None, help="fast-qwen3 generate_batch(rolling=...)")
     p.add_argument(
         "--pplx-doc-pooling",
         choices=("single", "maxsim_1024", "maxsim_512", "top2_512"),
@@ -2237,6 +2248,8 @@ def _run_llm_worker(
         elif pkg_name == "fast-qwen3":
             kwargs["enable_thinking"] = False
             kwargs["speculative"] = True if use_mtp else False
+            if extra.qwen_rolling is not None:
+                kwargs["rolling"] = {"auto": "auto", "on": True, "off": False}[extra.qwen_rolling]
 
         res = eng.generate_batch(prompts, **kwargs)
         _mx_sync()
@@ -2500,6 +2513,8 @@ def _run_llm_worker(
                     "repeat_loop_count": tot_rep_4,
                     "finish_length_count": tot_len_4,
                     "device_guard_tripped": guard_tripped,
+                    # Engaged path (e.g. "static", "rolling", "static_fallback"), not the requested one.
+                    "decode_path": sorted({str(st.get("decode_path")) for st in (lq_st, bf_st) if st.get("decode_path")}),
                 }
                 if model_settings:
                     diag4.update(model_settings, json_layout=extra.gemma_json_layout if use_llg else None)
@@ -4779,8 +4794,8 @@ def _short_chip_label(chip: str | None, fallback: str) -> str:
 def format_outcomes_markdown(results: Sequence[Mapping[str, Any]]) -> str:
     """Render concise Markdown summary table of External Objective Outcome Benchmark results."""
     lines = [
-        "| Package | Cat | Config | Benchmark | Valid / intended | `S_obj,e2e` | `EOT` (u/s) | Wall (s) | 4-Bucket Mem (GB) | Gate |",
-        "|---|---:|---|---|---:|---:|---:|---:|---:|---|",
+        "| Package | Cat | Config | Benchmark | Valid / intended | `S_obj,e2e` | `EOT` (u/s) | Wall (s) | 4-Bucket Mem (GB) | Peak Mem (GB) | Gate |",
+        "|---|---:|---|---|---:|---:|---:|---:|---:|---:|---|",
     ]
     cat5_ok: list[Mapping[str, Any]] = []
     for r in results:
@@ -4789,15 +4804,17 @@ def format_outcomes_markdown(results: Sequence[Mapping[str, Any]]) -> str:
         cfg = r.get("config_label", "-")
         bench = r.get("benchmark", "-")
         if r.get("status") != "ok":
-            lines.append(f"| `{pkg}` | {cat} | `{cfg}` | {bench} | - | - | - | - | - | `{r.get('gate_verdict', r.get('status', 'FAIL'))}` |")
+            lines.append(f"| `{pkg}` | {cat} | `{cfg}` | {bench} | - | - | - | - | - | - | `{r.get('gate_verdict', r.get('status', 'FAIL'))}` |")
             continue
         n_str = f"{r['n_valid']}/{r['n_items']}"
         s_val = f"{float(r['objective_score_e2e']):.4f}"
         eot_val = f"{float(r['effective_outcome_per_sec']):.3f}"
         wall = f"{float(r['wall_sec']):.2f}"
-        mem = float((r.get("memory_4bucket_gb") or {}).get("combined_with_model_mapped_gb", 0.0))
+        mem4 = r.get("memory_4bucket_gb") or {}
+        mem = float(mem4.get("combined_with_model_mapped_gb", 0.0))
+        peak = max(float(mem4.get(k, 0.0) or 0.0) for k in ("peak_combined_with_model_mapped_gb", "peak_footprint_gb", "mlx_peak_gb", "max_rss_gb", "combined_with_model_mapped_gb"))
         guard = "FAIL (retrieval coverage)" if retrieval_coverage_errors(r) else r.get("gate_verdict", "PASS")
-        lines.append(f"| `{pkg}` | {cat} | `{cfg}` | {bench} | {n_str} | {s_val} | {eot_val} | {wall} | {mem:.3f} | `{guard}` |")
+        lines.append(f"| `{pkg}` | {cat} | `{cfg}` | {bench} | {n_str} | {s_val} | {eot_val} | {wall} | {mem:.3f} | {peak:.3f} | `{guard}` |")
         if cat == 5:
             cat5_ok.append(r)
 
