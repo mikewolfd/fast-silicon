@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import fcntl
+import os
 from pathlib import Path
 import platform
 import subprocess
@@ -25,6 +26,9 @@ _GPU_LOCK_PATH = Path("/tmp/m4_gpu_validation.lock")
 
 @contextmanager
 def _gpu_lock() -> Iterator[None]:
+    if os.environ.get("M4_GPU_LOCK_HELD") == "1":  # a parent (runner / queue wrapper) already holds the lock
+        yield
+        return
     _GPU_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     with open(_GPU_LOCK_PATH, "w", encoding="utf-8") as fp:
         fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
