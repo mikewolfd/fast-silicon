@@ -3,6 +3,7 @@
  "source": "fast-silicon lab, Qwen track Stage 2 (artifacts/lab/STAGE2.md on branch lab/qwen-20261127)",
  "base_commit": "6359a91 plus the rolling admission / KV-pressure / decode-path changes committed with this receipt",
  "model": "Qwen3.5-4B-OptiQ-4bit (fast-qwen3)",
+ "owner_decision": "2026-11-28: rolling=\"auto\" engages rolling on Apple10 hosts with <= 28 GB for 16-64 slots, decided with the memory price (+4.3 GB worst case, 15.4 GB peak phys) and the later time to first finished item in view",
  "host": {
   "chip": "Apple M5",
   "mem_gb": 24,
