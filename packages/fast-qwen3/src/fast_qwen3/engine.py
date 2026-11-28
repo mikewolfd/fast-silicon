@@ -142,7 +142,14 @@ def _safe_argmax_with_nan_guard(logits_2d: mx.array) -> mx.array:
     return am
 
 
-_ENABLE_ROLLING_AUTO: bool = False
+# `rolling="auto"` engages continuous rolling batching only on hosts where it was measured to win: Apple10
+# (Base M5) with <= 28 GB, batch_size >= 16 (lab 2026-11-28: 1.13-1.46x the static default on extraction,
+# skewed and tool-call sets, Cat-4 300 at 1.25x EOT with equal quality; the older 0.81x Base M5 B=16 receipt
+# predates micro-cohort admission). Other hosts keep static waves (not re-measured). Set False to restore
+# static-only `auto`; `rolling=False` always forces static waves.
+_ENABLE_ROLLING_AUTO: bool = True
+_ROLLING_AUTO_MIN_B: int = 16
+_ROLLING_AUTO_MAX_HOST_GB: int = 28
 
 
 class FastQwen3Engine:
@@ -195,6 +202,7 @@ class FastQwen3Engine:
             self._is_apple10: bool = bool(supports_apple10_nax())
         except Exception:
             self._is_apple10 = False
+        self._rolling_auto_host: bool = self._is_apple10 and 0 < host_ram_bytes <= _ROLLING_AUTO_MAX_HOST_GB * (1 << 30)
         self.default_max_b_slots: int = (
             max(1, int(max_b_slots)) if max_b_slots is not None else (8 if self._is_low_ram else 64)
         )
@@ -2108,14 +2116,18 @@ class FastQwen3Engine:
                     else []
                 )
 
-                roll_req = rolling is True or (
-                    isinstance(rolling, str) and rolling.strip().lower() == "auto" and _ENABLE_ROLLING_AUTO
-                )
                 min_roll_docs = 2 if rolling is True else 16
                 roll_b = (
                     min(eff_wave_bs, 32)
                     if (not self._is_low_ram and batch_size is None)
                     else eff_wave_bs
+                )
+                roll_req = rolling is True or (
+                    isinstance(rolling, str)
+                    and rolling.strip().lower() == "auto"
+                    and _ENABLE_ROLLING_AUTO
+                    and self._rolling_auto_host
+                    and roll_b >= _ROLLING_AUTO_MIN_B
                 )
                 max_roll_pf = max((len(e) for e in encoded), default=0)
                 eff_roll_cap = max(128, max_roll_pf + int(max_tokens) + 16)
@@ -2125,6 +2137,8 @@ class FastQwen3Engine:
                 if roll_req and roll_b >= 2 and self._resolve_kv_i8(roll_b, eff_roll_cap) != "bf16":
                     while roll_b > 2 and self._resolve_kv_i8(roll_b, eff_roll_cap) != "bf16":
                         roll_b -= 1
+                if roll_req and rolling is not True and (roll_b < _ROLLING_AUTO_MIN_B or n_docs < min_roll_docs):
+                    roll_req, roll_b = False, roll_b_requested  # `auto` stays inside the measured region
                 can_roll = (
                     roll_req
                     and n_docs >= min_roll_docs
