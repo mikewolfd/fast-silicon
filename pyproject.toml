@@ -21,6 +21,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
+    # test_qwen35_vision_cpu.py writes a toy checkpoint with it; without it `make test-cpu` stops at collection.
+    "safetensors",
 ]
 build = [
     "coremltools>=8.0",
