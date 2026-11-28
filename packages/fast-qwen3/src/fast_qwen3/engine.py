@@ -2119,6 +2119,12 @@ class FastQwen3Engine:
                 )
                 max_roll_pf = max((len(e) for e in encoded), default=0)
                 eff_roll_cap = max(128, max_roll_pf + int(max_tokens) + 16)
+                # Rolling slots hold BF16 KV only. When `B_slots x Cap` crosses the KV-pressure cutoff, shrink
+                # `B_slots` until BF16 fits instead of silently dropping to static waves (recorded below).
+                roll_b_requested = roll_b
+                if roll_req and roll_b >= 2 and self._resolve_kv_i8(roll_b, eff_roll_cap) != "bf16":
+                    while roll_b > 2 and self._resolve_kv_i8(roll_b, eff_roll_cap) != "bf16":
+                        roll_b -= 1
                 can_roll = (
                     roll_req
                     and n_docs >= min_roll_docs
@@ -2126,6 +2132,15 @@ class FastQwen3Engine:
                     and not use_two_phase
                     and self._resolve_kv_i8(roll_b, eff_roll_cap) == "bf16"
                 )
+                if n_docs == 1 or eff_wave_bs <= 1 or use_two_phase:
+                    extra_stats["decode_path"] = "sequential"
+                elif can_roll:
+                    extra_stats["decode_path"] = "rolling" if roll_b == roll_b_requested else "rolling_b_reduced_for_kv"
+                    extra_stats["rolling_b_slots"] = roll_b
+                elif roll_req:
+                    extra_stats["decode_path"] = "static_fallback"
+                else:
+                    extra_stats["decode_path"] = "static"
 
                 if n_docs == 1 or eff_wave_bs <= 1 or use_two_phase:
                     b1_snap: HybridPrefixSnapshot | None = None

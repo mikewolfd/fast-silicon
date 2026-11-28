@@ -1246,9 +1246,12 @@ def forward_hidden_rolling(
         if layer.is_linear:
             assert isinstance(entry, RollingDeltaSlotCache)
             la = layer.linear_attn
+            # fp32 slots also take the fused slot-indexed kernel. Before, fp32 fell to `slice_for_slots` +
+            # `scatter_from_subcache` (two full-state copies per layer per step: rolling decode took 2.3x the int8
+            # time on 4B B=32, peak 17.4 GB). `FAST_QWEN3_USE_GDN_METAL=0` restores the old path.
             use_gdn_kernel = (
                 entry.state_mode == "int8_blk32"
-                or (entry.state_mode == "bf16" and env_metal is not False)
+                or (entry.state_mode in ("bf16", "fp32") and env_metal is not False)
                 or (env_metal is True)
             )
             can_fused_gdn = bool(
@@ -1406,6 +1409,7 @@ def run_qwen3_decode_rolling(
     collect_telemetry: bool = False,
     prefill_chunk_size: int = 512,
     prefix_restore_fn: Callable[..., int] | None = None,
+    admit_token_budget: int | None = 4096,
 ) -> tuple[list[Any], dict[str, Any]]:
     """Continuous-batching rolling slot decoder with length-sorted admission, FF folding, and exact prompt order."""
     n_docs = len(encoded_prompts)
@@ -1516,6 +1520,7 @@ def run_qwen3_decode_rolling(
     decode_sec = 0.0
     llm_steps = 0
     refills = 0
+    admit_cohorts = 0
     mask_fallbacks = 0
     loop_aborts = 0
 
@@ -1594,7 +1599,7 @@ def run_qwen3_decode_rolling(
         slot_queue[slot_id] = [tid]
 
     def _admit_docs(doc_ids: list[int], target_slots: list[int]) -> None:
-        nonlocal prefill_sec, decode_sec, llm_steps, mask_fallbacks
+        nonlocal prefill_sec, decode_sec, llm_steps, mask_fallbacks, admit_cohorts
         tp0 = time.perf_counter()
         starts: list[int] | None = None
         if prefix_restore_fn is not None:
@@ -1609,12 +1614,36 @@ def run_qwen3_decode_rolling(
             slot_doc[s_i] = d_i
             slot_queue[s_i].clear()
 
-        h_admit = rolling_cache.prefill_slots(
-            target_slots,
-            [prefill_ids_by_doc[d_i] for d_i in doc_ids],
-            start_positions=starts,
-            prefill_chunk_size=prefill_chunk_size,
-        )
+        # Admit in micro-cohorts of <= `admit_token_budget` live prompt tokens: per-token prefill cost is flat
+        # from 512 to 8,192 live tokens on 4B (M5), while GDN prefill transients grow ~0.37 MB per live token,
+        # so one all-slots cohort at B=64 ran out of GPU memory. `None` keeps the single-cohort behaviour.
+        groups: list[list[int]] = []
+        if admit_token_budget is None or len(doc_ids) <= 1:
+            groups = [list(range(len(doc_ids)))]
+        else:
+            cur: list[int] = []
+            cur_tok = 0
+            for r, d_i in enumerate(doc_ids):
+                n_tok = len(prefill_ids_by_doc[d_i]) - (starts[r] if starts is not None else 0)
+                if cur and cur_tok + n_tok > int(admit_token_budget):
+                    groups.append(cur)
+                    cur, cur_tok = [], 0
+                cur.append(r)
+                cur_tok += n_tok
+            if cur:
+                groups.append(cur)
+        h_parts: list[mx.array] = []
+        for g in groups:
+            h_parts.append(
+                rolling_cache.prefill_slots(
+                    [target_slots[r] for r in g],
+                    [prefill_ids_by_doc[doc_ids[r]] for r in g],
+                    start_positions=([starts[r] for r in g] if starts is not None else None),
+                    prefill_chunk_size=prefill_chunk_size,
+                )
+            )
+        h_admit = h_parts[0] if len(h_parts) == 1 else mx.concatenate(h_parts, axis=0)
+        admit_cohorts += len(groups)
         prefill_sec += time.perf_counter() - tp0
         llm_steps += 1
 
@@ -1735,6 +1764,8 @@ def run_qwen3_decode_rolling(
         "decode_sec": round(decode_sec, 4),
         "llm_steps": llm_steps,
         "refills": refills,
+        "admit_cohorts": admit_cohorts,
+        "admit_token_budget": admit_token_budget,
         "ff_tokens": ff_tokens_count,
         "mask_fallbacks": mask_fallbacks,
         "loop_aborts": loop_aborts,
