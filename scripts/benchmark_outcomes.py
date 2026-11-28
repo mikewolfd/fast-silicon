@@ -332,6 +332,29 @@ def _hw_lock() -> Iterator[None]:
             os.close(fd)
 
 
+def _genrm_best_of_k_order_averaged(eng: Any, items: Sequence[Mapping[str, Any]], shifts: Sequence[int]) -> list[list[float]]:
+    """GenRM listwise best-of-K averaged over cyclic option shifts, mapped back to the original candidate order.
+
+    Listwise GenRM favours option A: a two-place shift changes 36-42% of RewardBench-2 answers. Averaging shift 0
+    and shift 2 passed a pre-registered test on 1,102 unseen items (subset-macro 0.606 -> 0.674, McNemar p 4e-5)
+    at half the throughput (lab 2026-11-28).
+    """
+    acc: np.ndarray | None = None
+    for s in shifts:
+        shifted = []
+        for it in items:
+            c = list(it["candidates"])
+            k = int(s) % len(c)
+            shifted.append({**it, "candidates": c[k:] + c[:k]})
+        res = eng.score_best_of_k(shifted, pairwise_margin_tau=0.0)
+        # position p held original candidate (p + s) % K, so original j sat at position (j - s) % K
+        mapped = np.asarray([[float(r.probs[(j - int(s)) % len(r.probs)]) for j in range(len(r.probs))] for r in res])
+        acc = mapped if acc is None else acc + mapped
+    if acc is None:
+        raise ValueError("shifts must be non-empty")
+    return (acc / float(len(shifts))).tolist()
+
+
 def _mx_sync() -> None:
     try:
         import mlx.core as mx
@@ -575,6 +598,7 @@ def _parse_extra_flags(extra_args: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--clinc-routing", choices=("auto", "two_stage", "retrieve8"), default="auto")
     p.add_argument("--clinc-retrieve-profile", default=None)
     p.add_argument("--clinc-embedder-mode", choices=("auto", "gpu", "ane", "hetero"), default="auto")
+    p.add_argument("--genrm-rb2-orders", default="0", help="comma-separated cyclic option shifts to average, e.g. 0,2")
     p.add_argument("--mmlu-max-tokens", type=int, default=256)
     p.add_argument("--kev-quant", choices=("auto", "w8", "bf16"), default="w8")
     p.add_argument("--batch-docs", type=int, default=8)
@@ -1718,9 +1742,10 @@ def _run_cat2_single_backend(
                 rb_cand_probs.append(flat_p[4 * idx : 4 * idx + 4])
                 rb_cand_logits.append(None)
         elif is_genrm:
-            bo4_results = eng.score_best_of_k(rb_items, pairwise_margin_tau=0.0)
-            rb_cand_probs = [[[1.0 - float(p), float(p)] for p in res.probs] for res in bo4_results]
-            rb_cand_logits = [None for _ in bo4_results]
+            genrm_rb2_orders = [int(x) for x in str(getattr(extra, "genrm_rb2_orders", "0")).split(",") if x.strip()]
+            bo4_probs = _genrm_best_of_k_order_averaged(eng, rb_items, genrm_rb2_orders)
+            rb_cand_probs = [[[1.0 - float(p), float(p)] for p in row] for row in bo4_probs]
+            rb_cand_logits = [None for _ in bo4_probs]
         else:
             rb_raw_g = eng.score_multi_states([(st, [rb_qdef]) for st in grouped_rb_states], batch_docs=int(extra.batch_docs))
             rb_raw = [rb_raw_g[rb_inv[i]] for i in range(len(flat_rb_entries))]
@@ -1871,6 +1896,7 @@ def _run_cat2_single_backend(
             "clinc_routing": clinc_routing,
             "clinc_router_setup_sec": None if clinc_router_setup_sec is None else round(clinc_router_setup_sec, 4),
             "clinc_embedder_mode": clinc_embedder_mode if clinc_routing == "retrieve8" else None,
+            "genrm_rb2_orders": str(getattr(extra, "genrm_rb2_orders", "0")) if is_genrm else None,
             "device_guard_tripped": guard_tripped,
             "repeat_loop_count": 0,
         }

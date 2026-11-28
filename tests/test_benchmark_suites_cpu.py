@@ -3302,3 +3302,30 @@ def test_cat1_subchunk_maxsim_and_cat2_genrm_worker_cpu(tmp_path: Path, monkeypa
 
 
 
+
+
+def test_genrm_best_of_k_order_averaging_maps_shifts_back_cpu() -> None:
+    import sys
+    from types import SimpleNamespace
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import benchmark_outcomes as bo  # type: ignore[import-not-found]
+
+    class _BiasedGenRM:
+        """Scores the true best candidate 0.4 wherever it sits, plus a 0.35 bonus for whatever sits at option A."""
+
+        def score_best_of_k(self, items, *, pairwise_margin_tau=None):
+            out = []
+            for it in items:
+                raw = [0.4 if c == "best" else 0.1 for c in it["candidates"]]
+                raw[0] += 0.35
+                tot = sum(raw)
+                out.append(SimpleNamespace(probs=[x / tot for x in raw]))
+            return out
+
+    items = [{"prompt": "p", "candidates": ["w1", "w2", "best", "w3"]}]
+    one = bo._genrm_best_of_k_order_averaged(_BiasedGenRM(), items, [0])
+    two = bo._genrm_best_of_k_order_averaged(_BiasedGenRM(), items, [0, 2])
+    assert max(range(4), key=lambda j: one[0][j]) == 0  # one order: the option-A bonus wins
+    assert max(range(4), key=lambda j: two[0][j]) == 2  # two orders: the best candidate wins, in original indices
+    assert abs(sum(two[0]) - 1.0) < 1e-9
