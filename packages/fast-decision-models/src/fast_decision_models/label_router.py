@@ -168,11 +168,15 @@ def fit_min_similarity(
 #   0.758 with it; the floor costs in-scope accuracy (0.796 -> 0.749). Fit by end-to-end accuracy on a 600-item dev
 #   split (147 OOS, 24.5%) disjoint from Tier-1; accuracy is flat for floors 0.70-0.72. The floor only pays when OOS
 #   inputs are common: at Tier-1 rates it wins above about 7% OOS and loses below it (0.749 vs 0.796 with none).
-# - Recalibrate the floor whenever the label set, label texts, embedder, embedder mode or expected OOS share
-#   changes: build the router with `min_similarity=None`, run it on a labelled dev split that contains real
-#   out-of-scope inputs at the expected share, and pass its outputs to `fit_min_similarity`. Never fit on the items
-#   you report.
+# - Recalibrate the floor whenever the label set, label texts, embedder, embedder mode, deciding scorer or expected
+#   OOS share changes: build the router with `min_similarity=None`, run it on a labelled dev split that contains
+#   real out-of-scope inputs at the expected share, and pass its outputs to `fit_min_similarity`. Never fit on the
+#   items you report. Kev-0.8B as the decider uses this Laya-fit floor (tier-1 CLINC 0.495 -> 0.655); a Kev refit
+#   has not been measured.
 # - `embedder_mode` is the EmbeddingGemma-2 execution mode ("gpu", "ane", "hetero"); "ane" loads no GPU weights.
+#   laya-ane repo ABBA, gpu vs ane (2026-11-28): S_obj 0.6271 vs 0.6279, peak footprint 2.88 vs 1.48 GB, no MLX
+#   memory with ane, but EOT 0.996x (setup 2.78 vs 2.34 s), so the lossless gate keeps gpu as the default. Dev-A
+#   refit floors are 0.7074 (gpu) and 0.7085 (ane): one floor serves both modes.
 CLINC150_RETRIEVE8_PROFILE: dict[str, Any] = {
     "embedder": "fast-embeddinggemma-2",
     "embedder_mode": "gpu",

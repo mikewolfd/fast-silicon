@@ -1408,10 +1408,10 @@ def _run_cat2_single_backend(
 
     primary_eng = eng.primary if is_cascade else eng
 
-    # `auto`: label-retrieval routing where it was measured (laya-ane, laya-hetero), the 2-stage funnel elsewhere.
+    # `auto`: label-retrieval routing where it was measured (laya-ane, laya-hetero, kev-0.8b), the 2-stage funnel elsewhere.
     clinc_routing = str(getattr(extra, "clinc_routing", "auto"))
     if clinc_routing == "auto":
-        clinc_routing = "retrieve8" if backend_name in ("laya-ane", "laya-hetero") else "two_stage"
+        clinc_routing = "retrieve8" if backend_name in ("laya-ane", "laya-hetero", "kev-0.8b") else "two_stage"
     clinc_router = None
     clinc_router_setup_sec: float | None = None
     clinc_embedder_mode = str(getattr(extra, "clinc_embedder_mode", "auto"))
