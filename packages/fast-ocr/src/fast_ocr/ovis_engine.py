@@ -437,6 +437,12 @@ def _load_accelerate_vdsp() -> Any | None:
 
 _VDSP_LIB: Any | None = _load_accelerate_vdsp()
 
+# Last loop-recovery retry: a loop must persist this long before decoding stops (a quarter of the 8,192 default cap), so a
+# retry that repeats for a while and then finishes on its own is left alone. The trimmed tail backs off by the detector's
+# default tail window when the hit is aperiodic.
+_FINAL_LOOP_STOP_TOKENS: int = 2048
+_LOOP_TRIM_BACKOFF_TOKENS: int = 128
+
 
 class _StepConfidenceState:
     """Reusable per-thread scratch & Accelerate vDSP kernels for zero-copy step logprob + margin."""
@@ -1339,6 +1345,17 @@ class FastOvisOCREngine:
             and tok_cap >= 32
             and (crop_box is not None or not eff_loop_breaker)
         )
+        # The last retry (loop breaker forced, or depth 2) cannot retry again; without this guard it decodes unchecked to
+        # the cap. It keeps the same check and stops once a loop has persisted for `_FINAL_LOOP_STOP_TOKENS`.
+        guard_last_retry = bool(
+            do_loop_recover
+            and int(_loop_retry_depth) >= 1
+            and not can_loop_recover
+            and float(temperature) <= 0.0
+            and tok_cap >= 32
+        )
+        loop_run: tuple[int, tuple[int, int]] | None = None  # (gen length at the run's first firing check, that hit)
+        stopped_on_loop = False
         aborted_loop: tuple[int, int] | None = None
         next_loop_check = 16
 
@@ -1349,6 +1366,17 @@ class FastOvisOCREngine:
                 aborted_loop = detect_catastrophic_token_loop(gen_ids, decode_fn=_decode_tokens)
                 if aborted_loop is not None:
                     break
+                next_loop_check = len(gen_ids) + 8
+            elif guard_last_retry and len(gen_ids) >= next_loop_check:
+                hit = detect_catastrophic_token_loop(gen_ids, decode_fn=_decode_tokens)
+                if hit is None:
+                    loop_run = None
+                else:
+                    if loop_run is None:
+                        loop_run = (len(gen_ids), hit)
+                    if len(gen_ids) - loop_run[0] >= _FINAL_LOOP_STOP_TOKENS:
+                        stopped_on_loop = True
+                        break
                 next_loop_check = len(gen_ids) + 8
             rem = tok_cap - len(gen_ids)
             if drafter is not None and len(pending_tokens) == 1 and rem >= 2:
@@ -1520,6 +1548,23 @@ class FastOvisOCREngine:
         ):
             aborted_loop = (0, len(gen_ids))
 
+        n_decoded = len(gen_ids)
+        loop_trim: dict[str, Any] | None = None
+        if guard_last_retry and loop_run is not None and (stopped_on_loop or (hit_length and n_decoded >= tok_cap)):
+            run_at, (run_period, run_repeats) = loop_run
+            back = int(run_period) * int(run_repeats) if int(run_period) > 0 else _LOOP_TRIM_BACKOFF_TOKENS
+            keep = max(0, int(run_at) - back)
+            loop_trim = {
+                "action": "trim_last_retry",
+                "decoded_tokens": int(n_decoded),
+                "kept_tokens": int(keep),
+                "detected_at_tokens": int(run_at),
+                "detected_period": int(run_period),
+                "detected_repeats": int(run_repeats),
+            }
+            del gen_ids[keep:]
+            hit_length = False
+
         if aborted_loop is not None and can_loop_recover:
             if conf_session is not None:
                 conf_session.finish()
@@ -1590,7 +1635,7 @@ class FastOvisOCREngine:
                 metadata=merged_meta,
             )
 
-        total_gen = len(gen_ids) + (1 if hit_eos else 0)
+        total_gen = n_decoded + (1 if hit_eos else 0)
         decode_tps = (total_gen / (decode_ms / 1000.0)) if decode_ms > 0.0 else 0.0
 
         t_post0 = time.perf_counter()
@@ -1718,8 +1763,14 @@ class FastOvisOCREngine:
             metadata["truncation_continuation"] = cont_meta
         if conf_summary is not None:
             metadata["logprob_confidence"] = conf_summary.to_dict()
+        if loop_trim is not None:
+            metadata["loop_trim"] = loop_trim
 
-        finish_reason = "stop" if (hit_eos or (json_matcher is not None and json_matcher.is_stopped())) else "length"
+        finish_reason = (
+            "stop"
+            if (hit_eos or loop_trim is not None or (json_matcher is not None and json_matcher.is_stopped()))
+            else "length"
+        )
         return OCRResult(
             text=rendered,
             raw_text=raw_text,

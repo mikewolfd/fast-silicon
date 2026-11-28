@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from typing import Any, Callable
 
 import mlx.core as mx
 import numpy as np
@@ -2576,51 +2577,27 @@ def test_triage_dpi_refreshes_only_rotated_or_low_conf_escalations(tmp_path: Pat
     assert seen_pre == [(0, 0), (1, 0)]
 
 
-def test_ovis_preserves_caller_peak_memory_and_long_period_loop_recovery_cpu(
+def _build_stub_ovis_engine(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify Ovis never resets caller peak memory, catches `p>8` tail loops, and recovers on `length` at `rep4>=0.35`."""
+    next_token: Callable[[dict[str, int], int], int],
+    *,
+    eos_alt_logit: float = 4.0,
+) -> tuple[Any, Any, dict[str, int]]:
+    """CPU `FastOvisOCREngine` stub: byte-level tokenizer, zero ViT/LM, and a scripted greedy next token.
+
+    `next_token(state, eos_id)` picks each token; `state` counts `step` (all projections), `attempt` (prefills) and
+    `attempt_step` (projections since the last prefill). Every non-EOS pick also gives EOS `eos_alt_logit`, so the
+    -8 loop-breaker penalty flips the pick to EOS by default; pass -20.0 for a loop the breaker cannot break.
+    """
     from tokenizers import AddedToken, Tokenizer as HfTokenizer
     from tokenizers.decoders import ByteLevel as ByteLevelDecoder
     from tokenizers.models import BPE
     from tokenizers.pre_tokenizers import ByteLevel
-    from fast_ocr.ovis_engine import (
-        FastOvisOCREngine,
-        _token_tail_repeat_4gram_rate,
-        detect_catastrophic_token_loop,
-    )
-    from fast_qwen3.multimodal_batch import BatchedMMItemResult
+    from fast_ocr.ovis_engine import FastOvisOCREngine
     from fast_qwen3.tokenizer import FastQwen3Tokenizer
     from fast_shared.vision_preprocess import QwenVisionInputs
 
-    # 1. detect_catastrophic_token_loop catches p > 8 & tail-4gram collapse while sparing normal dense tables
-    assert detect_catastrophic_token_loop(list(range(10, 22)) * 16) == (12, 16)
-    assert detect_catastrophic_token_loop(list(range(10, 30)) * 10) == (20, 10)
-    drifting_p16 = [tok for k in range(12) for tok in ([500 + k] + list(range(10, 25)))]
-    assert len(drifting_p16) == 192
-    assert detect_catastrophic_token_loop(drifting_p16) == (0, 192)
-
-    tbl_tok_map = {100: "<td>", 101: "</td>", 102: "<tr>", 103: "</tr>", 104: "0.00", 105: "|"}
-    dec_tbl = lambda ids: "".join(tbl_tok_map.get(int(t), f"v{int(t)}") for t in ids)
-    dense_html_table = [
-        tok
-        for row_i in range(16)
-        for tok in (102, 100, 300 + row_i, 101, 100, 101, 100, 104, 101, 100, 101, 100, 104, 101, 103)
-    ]  # 240 tokens of dense real table markup with repeated empty/0.00 cells and varying row labels
-    assert detect_catastrophic_token_loop(dense_html_table, decode_fn=dec_tbl) is None
-
-    dense_gfm_table = [
-        tok
-        for row_i in range(20)
-        for tok in (105, 300 + row_i, 105, 104, 105, 104, 105, 104, 105, 400 + row_i)
-    ]
-    assert detect_catastrophic_token_loop(dense_gfm_table, decode_fn=dec_tbl) is None
-
-    stuck_table_loop = [102, 100, 200, 101, 100, 104, 101, 100, 104, 101, 100, 104, 101, 100, 104, 103] * 12
-    assert detect_catastrophic_token_loop(stuck_table_loop, decode_fn=dec_tbl) == (16, 12)
-
-    # 2. Construct lightweight stub FastOvisOCREngine on CPU
     vocab: dict[str, int] = {ch: i for i, ch in enumerate(sorted(ByteLevel.alphabet()))}
     bpe = HfTokenizer(BPE(vocab=vocab, merges=[]))
     bpe.pre_tokenizer = ByteLevel(add_prefix_space=False)
@@ -2640,12 +2617,7 @@ def test_ovis_preserves_caller_peak_memory_and_long_period_loop_recovery_cpu(
     tok_p = tmp_path / "tok_loop_test.json"
     bpe.save(str(tok_p))
     ftok = FastQwen3Tokenizer(tok_p, full_vocab_size=bpe.get_vocab_size(with_added_tokens=True))
-
-    mode_holder = {"mode": "p12", "step": 0}
-    p12_cycle = list(range(10, 22))
-    tail_seq = list(range(30, 140)) + (list(range(10, 25)) * 6)
-    tail_rate = _token_tail_repeat_4gram_rate(tail_seq)
-    assert 0.35 <= tail_rate < 0.65
+    state = {"step": 0, "attempt": 0, "attempt_step": 0}
 
     class _StubLM:
         vocab_n = ftok.vocab_size
@@ -2664,25 +2636,21 @@ def test_ovis_preserves_caller_peak_memory_and_long_period_loop_recovery_cpu(
             return mx.zeros((int(x.shape[0]), int(x.shape[1]), 16), dtype=mx.bfloat16)
 
         def forward_hidden(self, _ids: object = None, _cache: object = None, *, inputs_embeds: mx.array | None = None, **_kw: object) -> mx.array:
+            if inputs_embeds is not None:
+                state["attempt"] += 1
+                state["attempt_step"] = 0
             b = int(inputs_embeds.shape[0]) if inputs_embeds is not None else 1
             s = int(inputs_embeds.shape[1]) if inputs_embeds is not None else 1
             return mx.zeros((b, s, 16), dtype=mx.bfloat16)
 
         def project_logits(self, h: mx.array, **_kw: object) -> mx.array:
             out = np.full((int(h.shape[0]), int(h.shape[1]), ftok.vocab_size), -20.0, dtype=np.float32)
-            idx = mode_holder["step"]
-            mode_holder["step"] += 1
-            if mode_holder["mode"] == "eos":
-                tok_id = ftok.eos_token_id
-            elif mode_holder["mode"] == "p12":
-                tok_id = p12_cycle[idx % len(p12_cycle)]
-            elif mode_holder["mode"] == "tail_len":
-                tok_id = tail_seq[idx] if idx < len(tail_seq) else ftok.eos_token_id
-            else:
-                tok_id = ftok.eos_token_id
+            tok_id = int(next_token(state, ftok.eos_token_id))
+            state["step"] += 1
+            state["attempt_step"] += 1
             out[:, :, tok_id] = 10.0
             if tok_id != ftok.eos_token_id:
-                out[:, :, ftok.eos_token_id] = 4.0  # Loop breaker -8.0 flips top token to EOS on retry!
+                out[:, :, ftok.eos_token_id] = float(eos_alt_logit)
             return mx.array(out)
 
     class _StubVision:
@@ -2740,7 +2708,59 @@ def test_ovis_preserves_caller_peak_memory_and_long_period_loop_recovery_cpu(
             num_visual_tokens=4,
         ),
     )
+    return eng, ftok, state
 
+
+def test_ovis_preserves_caller_peak_memory_and_long_period_loop_recovery_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Ovis never resets caller peak memory, catches `p>8` tail loops, and recovers on `length` at `rep4>=0.35`."""
+    from fast_ocr.ovis_engine import _token_tail_repeat_4gram_rate, detect_catastrophic_token_loop
+    from fast_qwen3.multimodal_batch import BatchedMMItemResult
+
+    # 1. detect_catastrophic_token_loop catches p > 8 & tail-4gram collapse while sparing normal dense tables
+    assert detect_catastrophic_token_loop(list(range(10, 22)) * 16) == (12, 16)
+    assert detect_catastrophic_token_loop(list(range(10, 30)) * 10) == (20, 10)
+    drifting_p16 = [tok for k in range(12) for tok in ([500 + k] + list(range(10, 25)))]
+    assert len(drifting_p16) == 192
+    assert detect_catastrophic_token_loop(drifting_p16) == (0, 192)
+
+    tbl_tok_map = {100: "<td>", 101: "</td>", 102: "<tr>", 103: "</tr>", 104: "0.00", 105: "|"}
+    dec_tbl = lambda ids: "".join(tbl_tok_map.get(int(t), f"v{int(t)}") for t in ids)
+    dense_html_table = [
+        tok
+        for row_i in range(16)
+        for tok in (102, 100, 300 + row_i, 101, 100, 101, 100, 104, 101, 100, 101, 100, 104, 101, 103)
+    ]  # 240 tokens of dense real table markup with repeated empty/0.00 cells and varying row labels
+    assert detect_catastrophic_token_loop(dense_html_table, decode_fn=dec_tbl) is None
+
+    dense_gfm_table = [
+        tok
+        for row_i in range(20)
+        for tok in (105, 300 + row_i, 105, 104, 105, 104, 105, 104, 105, 400 + row_i)
+    ]
+    assert detect_catastrophic_token_loop(dense_gfm_table, decode_fn=dec_tbl) is None
+
+    stuck_table_loop = [102, 100, 200, 101, 100, 104, 101, 100, 104, 101, 100, 104, 101, 100, 104, 103] * 12
+    assert detect_catastrophic_token_loop(stuck_table_loop, decode_fn=dec_tbl) == (16, 12)
+
+    # 2. Construct lightweight stub FastOvisOCREngine on CPU
+    mode_holder = {"mode": "p12"}
+    p12_cycle = list(range(10, 22))
+    tail_seq = list(range(30, 140)) + (list(range(10, 25)) * 6)
+    tail_rate = _token_tail_repeat_4gram_rate(tail_seq)
+    assert 0.35 <= tail_rate < 0.65
+
+    def _next_tok(state: dict[str, int], eos_id: int) -> int:
+        idx = state["step"]
+        if mode_holder["mode"] == "p12":
+            return p12_cycle[idx % len(p12_cycle)]
+        if mode_holder["mode"] == "tail_len":
+            return tail_seq[idx] if idx < len(tail_seq) else eos_id
+        return eos_id
+
+    eng, _ftok, stub_state = _build_stub_ovis_engine(tmp_path, monkeypatch, _next_tok)
     reset_calls = 0
 
     def _spy_reset() -> None:
@@ -2754,7 +2774,7 @@ def test_ovis_preserves_caller_peak_memory_and_long_period_loop_recovery_cpu(
     try:
         # 2a. Verify ocr_image preserves caller peak memory and aborts p=12 runaway well below max_tokens=4096
         mode_holder["mode"] = "p12"
-        mode_holder["step"] = 0
+        stub_state["step"] = 0
         im = Image.new("RGB", (64, 64), "white")
         res_p12 = eng.ocr_image(im, max_tokens=4096, auto_loop_recover=True)
         assert reset_calls == 0
@@ -2763,7 +2783,7 @@ def test_ovis_preserves_caller_peak_memory_and_long_period_loop_recovery_cpu(
 
         # 2b. Verify ocr_image triggers auto_loop_recover on finish_reason="length" with 0.35 <= rep4 < 0.65
         mode_holder["mode"] = "tail_len"
-        mode_holder["step"] = 0
+        stub_state["step"] = 0
         res_len = eng.ocr_image(im, max_tokens=len(tail_seq), auto_loop_recover=True)
         assert reset_calls == 0
         assert "loop_recovery" in res_len.metadata
@@ -2808,6 +2828,64 @@ def test_ovis_preserves_caller_peak_memory_and_long_period_loop_recovery_cpu(
     assert reset_calls == 0
     assert len(retry_calls) == 2
     assert all(r.text == "recovered" and "loop_recovery" in r.metadata for r in outs)
+
+
+def test_ovis_last_loop_retry_stops_and_trims_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cropped -> uncropped -> loop-breaker retries on a loop the breaker cannot break: the last retry stops and trims.
+
+    Mirrors the held-out runaway: the guard fires on the first two attempts, and the third (forced loop breaker,
+    `_loop_retry_depth == 2`) used to decode unchecked to the cap.
+    """
+    from fast_ocr.ovis_engine import _FINAL_LOOP_STOP_TOKENS, FastOvisOCREngine
+
+    prefix = list(range(200, 240))  # 40 tokens of real content before the loop
+    cycle = list(range(10, 22))  # p = 12, longer than the p <= 8 exact-period check
+    plan: dict[str, int | None] = {"natural_eos_at": None}
+
+    def _next_tok(state: dict[str, int], eos_id: int) -> int:
+        i = state["attempt_step"]
+        if i < len(prefix):
+            return prefix[i]
+        eos_at = plan["natural_eos_at"]
+        if eos_at is not None and attempts and attempts[-1][0] == 2 and i >= eos_at:  # only the last retry ends on its own
+            return eos_id
+        return cycle[(i - len(prefix)) % len(cycle)]
+
+    eng, _ftok, _state = _build_stub_ovis_engine(tmp_path, monkeypatch, _next_tok, eos_alt_logit=-20.0)
+    monkeypatch.setattr("fast_ocr.ovis_engine.crop_to_ink", lambda img, **_kw: (img, (0, 0, img.width, img.height)))
+    attempts: list[tuple[int, bool]] = []
+    orig_ocr_image = FastOvisOCREngine.ocr_image
+
+    def _spy_ocr_image(self: Any, image: Any, *args: Any, **kw: Any) -> OCRResult:
+        attempts.append((int(kw.get("_loop_retry_depth", 0)), bool(kw.get("_force_loop_breaker", False))))
+        return orig_ocr_image(self, image, *args, **kw)
+
+    monkeypatch.setattr(FastOvisOCREngine, "ocr_image", _spy_ocr_image)
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        im = Image.new("RGB", (64, 64), "white")
+        res = eng.ocr_image(im, crop_margins=True, max_tokens=8192, auto_loop_recover=True)
+        assert attempts == [(0, False), (1, False), (2, True)]
+        assert res.metadata["loop_recovery"]["action"] == "retry_uncropped"
+        trim = res.metadata["loop_trim"]
+        assert trim["action"] == "trim_last_retry" and trim["detected_period"] == 12
+        assert res.finish_reason == "stop"
+        assert _FINAL_LOOP_STOP_TOKENS <= trim["decoded_tokens"] - trim["detected_at_tokens"] < _FINAL_LOOP_STOP_TOKENS + 8
+        assert trim["decoded_tokens"] < 8192
+        assert len(prefix) <= trim["kept_tokens"] < len(prefix) + len(cycle)
+        assert res.timings.generated_tokens == trim["decoded_tokens"]
+
+        # A last retry that loops for a while and then ends on its own is left untouched.
+        attempts.clear()
+        plan["natural_eos_at"] = len(prefix) + 600
+        res_eos = eng.ocr_image(im, crop_margins=True, max_tokens=8192, auto_loop_recover=True)
+        assert attempts == [(0, False), (1, False), (2, True)]
+        assert "loop_trim" not in res_eos.metadata
+        assert res_eos.finish_reason == "stop"
+        assert res_eos.timings.generated_tokens == len(prefix) + 600 + 1
+    finally:
+        mx.set_default_device(prev_dev)
 
 
 def test_ocr_parquet_streaming_resume_invalidation_batching_and_cleanup_cpu(
