@@ -574,6 +574,7 @@ def _parse_extra_flags(extra_args: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--calibrate-oof", action="store_true", default=False)
     p.add_argument("--clinc-routing", choices=("auto", "two_stage", "retrieve8"), default="auto")
     p.add_argument("--clinc-retrieve-profile", default=None)
+    p.add_argument("--clinc-embedder-mode", choices=("auto", "gpu", "ane", "hetero"), default="auto")
     p.add_argument("--mmlu-max-tokens", type=int, default=256)
     p.add_argument("--kev-quant", choices=("auto", "w8", "bf16"), default="w8")
     p.add_argument("--batch-docs", type=int, default=8)
@@ -1407,17 +1408,18 @@ def _run_cat2_single_backend(
 
     primary_eng = eng.primary if is_cascade else eng
 
-    # `auto`: label-retrieval routing on laya-ane (measured), the 2-stage domain funnel elsewhere.
+    # `auto`: label-retrieval routing where it was measured (laya-ane, laya-hetero), the 2-stage funnel elsewhere.
     clinc_routing = str(getattr(extra, "clinc_routing", "auto"))
     if clinc_routing == "auto":
-        clinc_routing = "retrieve8" if backend_name == "laya-ane" else "two_stage"
+        clinc_routing = "retrieve8" if backend_name in ("laya-ane", "laya-hetero") else "two_stage"
     clinc_router = None
+    clinc_router_setup_sec: float | None = None
+    clinc_embedder_mode = str(getattr(extra, "clinc_embedder_mode", "auto"))
     if clinc_routing == "retrieve8":
-        if not is_laya:
-            raise ValueError("--clinc-routing retrieve8 is measured for Laya backends only")
-        from fast_decision_models.label_router import load_clinc_retrieval_router
-
-        clinc_router = load_clinc_retrieval_router(getattr(extra, "clinc_retrieve_profile", None), local_files_only=local_files_only)
+        if not (is_laya or backend_name == "kev-0.8b"):
+            raise ValueError("--clinc-routing retrieve8 supports Laya backends and kev-0.8b only")
+        if clinc_embedder_mode == "auto":
+            clinc_embedder_mode = "gpu"
 
     try:
         guard.arm()
@@ -1522,10 +1524,19 @@ def _run_cat2_single_backend(
 
         # 2B: CLINC150 2-stage (`K=11 -> K=15`), or one-pass label retrieval (`--clinc-routing retrieve8`)
         clinc_flat_report: dict[str, Any] | None = None
-        if clinc_router is not None:
+        if clinc_routing == "retrieve8":
+            from fast_decision_models.label_router import load_clinc_retrieval_router
             from fast_shared.outcome_eval.decisions import evaluate_clinc_flat
 
-            routed = clinc_router.score(primary_eng, [it["text"] for it in cl_items])
+            # Charged to the timed run: the embedder load and the label index are this routing's own setup cost.
+            t_router = time.perf_counter()
+            clinc_router = load_clinc_retrieval_router(
+                getattr(extra, "clinc_retrieve_profile", None),
+                embedder_mode=clinc_embedder_mode,
+                local_files_only=local_files_only,
+            )
+            clinc_router_setup_sec = time.perf_counter() - t_router
+            routed = clinc_router.score(primary_eng, [it["text"] for it in cl_items], batch_docs=int(extra.batch_docs))
             clinc_flat_report = evaluate_clinc_flat(
                 cl_items, [r.label for r in routed], oos_scores=[1.0 - r.max_similarity for r in routed]
             )
@@ -1616,7 +1627,7 @@ def _run_cat2_single_backend(
                 for idx, dom, r2 in zip(s2_indices, s2_doms, s2_raw):
                     s2_preds[idx] = (dom, r2[0][0])
 
-        if do_oof and clinc_router is None and len(cl_items) >= 5:
+        if do_oof and clinc_routing != "retrieve8" and len(cl_items) >= 5:
             from fast_decision_models.calibration import fit_oof_calibrated_scores
 
             dom_to_idx = {d: i for i, d in enumerate(CLINC_STAGE1_DOMAINS)}
@@ -1858,6 +1869,8 @@ def _run_cat2_single_backend(
             "rewardbench2_macro_bo4": r_rb["macro_best_of_4_acc"],
             "laya_clinc_option_truncations": laya_opt_truncations if uses_laya_primary else 0,
             "clinc_routing": clinc_routing,
+            "clinc_router_setup_sec": None if clinc_router_setup_sec is None else round(clinc_router_setup_sec, 4),
+            "clinc_embedder_mode": clinc_embedder_mode if clinc_routing == "retrieve8" else None,
             "device_guard_tripped": guard_tripped,
             "repeat_loop_count": 0,
         }

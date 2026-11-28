@@ -74,10 +74,18 @@ class LabelRetrievalChoice:
             "criteria": [self.label_texts[int(j)] for j in cand_idx] + [self.none_text],
         }
 
-    def score(self, scorer: Any, texts: Sequence[str]) -> list[RetrievedChoice]:
+    def score(self, scorer: Any, texts: Sequence[str], *, batch_docs: int | None = None) -> list[RetrievedChoice]:
+        """Retrieve candidates and decide with `scorer`: a Laya-style backend (`encode_item` + `score_choice_batch`)
+        or a Kev-style backend (`score_multi_states`)."""
         top, maxsim = self.retrieve(texts)
-        encs = [scorer.encode_item(t, self.qdef_for(row), on_truncate="ignore") for t, row in zip(texts, top)]
-        probs = scorer.score_choice_batch(encs)
+        qdefs = [self.qdef_for(row) for row in top]
+        if callable(getattr(scorer, "score_choice_batch", None)):
+            encs = [scorer.encode_item(t, q, on_truncate="ignore") for t, q in zip(texts, qdefs)]
+            probs = scorer.score_choice_batch(encs)
+        else:
+            kw = {"batch_docs": int(batch_docs)} if batch_docs is not None else {}
+            raw = scorer.score_multi_states([(t, [q]) for t, q in zip(texts, qdefs)], **kw)
+            probs = [r[0][0] for r in raw]
         out: list[RetrievedChoice] = []
         for row, p, ms in zip(top, probs, maxsim):
             cands = tuple(self.labels[int(j)] for j in row) + (self.none_label,)
@@ -123,11 +131,51 @@ class LabelRetrievalChoice:
         return s1, s2
 
 
-# Measured CLINC150 profile (lab 2026-11-27, base M5): label text = intent name, EmbeddingGemma-2 search-query /
-# document prefixes, k=8, min_similarity fit on a 600-item dev split of the pinned CLINC plus/test file that is
-# disjoint from the Tier-1 items. Dev-A/dev-B in-scope Recall@8 0.938/0.949.
+def fit_min_similarity(
+    max_similarity: Sequence[float],
+    raw_labels: Sequence[str],
+    gold: Sequence[str],
+    *,
+    none_label: str = "oos",
+) -> tuple[float, float]:
+    """Fit the out-of-scope floor on a labelled dev split; returns `(min_similarity, end_to_end_accuracy)`.
+
+    `raw_labels` must come from a router built with `min_similarity=None`, so they are the scorer's own answers.
+    An input is answered `none_label` when its best label similarity is below the floor. One sort, O(n log n).
+    """
+    ms = np.asarray(max_similarity, dtype=np.float64)
+    n = len(ms)
+    if n == 0 or len(raw_labels) != n or len(gold) != n:
+        raise ValueError("max_similarity, raw_labels and gold must be non-empty and the same length")
+    order = np.argsort(ms, kind="stable")
+    srt = ms[order]
+    is_none = np.asarray([gold[i] == none_label for i in order], dtype=np.int64)
+    raw_ok = np.asarray([raw_labels[i] == gold[i] for i in order], dtype=np.int64)
+    # A floor between srt[i-1] and srt[i] answers the first i inputs with none_label and keeps the rest.
+    acc = (np.concatenate([[0], np.cumsum(is_none)]) + np.concatenate([np.cumsum(raw_ok[::-1])[::-1], [0]])) / n
+    valid = np.ones(n + 1, dtype=bool)
+    valid[1:n] = srt[1:] != srt[:-1]  # a floor cannot split tied similarities
+    i = int(np.argmax(np.where(valid, acc, -1.0)))
+    floor = float(srt[0] - 1e-6) if i == 0 else float(srt[-1] + 1e-6) if i == n else float(0.5 * (srt[i - 1] + srt[i]))
+    return floor, float(acc[i])
+
+
+# Measured CLINC150 profile (lab 2026-11-27, base M5). Every field is part of the router's behaviour.
+# - Label text = intent name, EmbeddingGemma-2 search-query / document prefixes, k=8: dev-A/dev-B in-scope Recall@8
+#   0.938/0.949.
+# - `min_similarity` is the out-of-scope decision, not a tweak: Laya's own "out of scope" option catches few OOS
+#   inputs. Tier-1 (550 items, 100 OOS): OOS recall 0.21 and end-to-end accuracy 0.689 without the floor, 0.80 and
+#   0.758 with it; the floor costs in-scope accuracy (0.796 -> 0.749). Fit by end-to-end accuracy on a 600-item dev
+#   split (147 OOS, 24.5%) disjoint from Tier-1; accuracy is flat for floors 0.70-0.72. The floor only pays when OOS
+#   inputs are common: at Tier-1 rates it wins above about 7% OOS and loses below it (0.749 vs 0.796 with none).
+# - Recalibrate the floor whenever the label set, label texts, embedder, embedder mode or expected OOS share
+#   changes: build the router with `min_similarity=None`, run it on a labelled dev split that contains real
+#   out-of-scope inputs at the expected share, and pass its outputs to `fit_min_similarity`. Never fit on the items
+#   you report.
+# - `embedder_mode` is the EmbeddingGemma-2 execution mode ("gpu", "ane", "hetero"); "ane" loads no GPU weights.
 CLINC150_RETRIEVE8_PROFILE: dict[str, Any] = {
     "embedder": "fast-embeddinggemma-2",
+    "embedder_mode": "gpu",
     "query_prefix": "search",
     "label_text": "name",
     "k": 8,
@@ -138,9 +186,13 @@ CLINC150_RETRIEVE8_PROFILE: dict[str, Any] = {
 def load_clinc_retrieval_router(
     profile_path: str | Path | None = None,
     *,
+    embedder_mode: str | None = None,
     local_files_only: bool = False,
 ) -> "LabelRetrievalChoice":
-    """Build the CLINC150 retrieve-then-decide router with `fast_embeddinggemma_2` (imported lazily)."""
+    """Build the CLINC150 retrieve-then-decide router with `fast_embeddinggemma_2` (imported lazily).
+
+    `embedder_mode` overrides the profile's mode; any change of mode is a recalibration trigger (see the profile).
+    """
     import json
 
     from fast_shared.outcome_eval.hub_loader import CLINC150_DOMAINS
@@ -150,14 +202,15 @@ def load_clinc_retrieval_router(
         prof.update(json.loads(Path(profile_path).read_text(encoding="utf-8")))
     if prof.get("embedder") != "fast-embeddinggemma-2":
         raise ValueError(f"Unsupported embedder {prof.get('embedder')!r}")
+    mode = str(embedder_mode or prof.get("embedder_mode") or "gpu")
     from fast_embeddinggemma_2 import FastEmbeddingGemma2
 
-    emb = FastEmbeddingGemma2(default_mode="gpu", warmup=True, local_files_only=local_files_only)
+    emb = FastEmbeddingGemma2(default_mode=mode, warmup=True, local_files_only=local_files_only)
     intents = [nm for d in CLINC150_DOMAINS for nm in CLINC150_DOMAINS[d]]
     return LabelRetrievalChoice(
         intents,
-        lambda t: emb.encode_texts(list(t), is_query=True, add_query_prefix=True, mode="gpu"),
-        lambda t: emb.encode_texts(list(t), add_document_prefix=True, mode="gpu"),
+        lambda t: emb.encode_texts(list(t), is_query=True, add_query_prefix=True, mode=mode),
+        lambda t: emb.encode_texts(list(t), add_document_prefix=True, mode=mode),
         k=int(prof["k"]),
         min_similarity=prof.get("min_similarity"),
     )

@@ -2801,3 +2801,42 @@ def test_label_retrieval_choice_retrieves_topk_and_abstains_cpu() -> None:
     assert [doms[int(np.argmax(p))] for p in s1] == ["travel", "banking", "out_of_scope"]
     assert s2[0][0] == "travel" and intents["travel"][int(np.argmax(s2[0][1]))] == "book_flight"
     assert s2[2] is None and all(abs(sum(p) - 1.0) < 1e-9 for p in s1)
+
+
+def test_label_retrieval_choice_accepts_kev_style_scorer_cpu() -> None:
+    from fast_decision_models.label_router import LabelRetrievalChoice
+
+    labels = ["transfer", "balance"]
+
+    def enc(texts):
+        return np.asarray([[1.0, 0.0] if "transfer" in t else [0.0, 1.0] for t in texts], dtype=np.float32)
+
+    class _Kev:
+        def score_multi_states(self, items, batch_docs=8):
+            out = []
+            for text, qs in items:
+                crit = qs[0]["criteria"]
+                p = [0.9 if c in text else 0.1 / max(1, len(crit) - 1) for c in crit]
+                s = sum(p)
+                out.append([([x / s for x in p], [0.0] * len(p))])
+            return out
+
+    r = LabelRetrievalChoice(labels, enc, k=1)
+    res = r.score(_Kev(), ["please transfer money", "my balance"], batch_docs=4)
+    assert [x.label for x in res] == ["transfer", "balance"]
+
+
+def test_fit_min_similarity_maximises_end_to_end_accuracy_cpu() -> None:
+    from fast_decision_models.label_router import fit_min_similarity
+
+    # OOS inputs have low similarity; the scorer's own answers miss them. One in-scope miss sits below them.
+    ms = [0.50, 0.55, 0.60, 0.65, 0.80, 0.85, 0.90, 0.60]
+    raw = ["a", "a", "b", "a", "a", "b", "a", "x"]
+    gold = ["oos", "oos", "oos", "a", "a", "b", "a", "y"]
+    floor, acc = fit_min_similarity(ms, raw, gold)
+    assert 0.60 < floor < 0.65 and acc == 7 / 8
+    pred = ["oos" if m < floor else r for m, r in zip(ms, raw)]
+    assert sum(p == g for p, g in zip(pred, gold)) / len(gold) == acc
+    # No OOS inputs: the best floor answers nothing with the none label.
+    floor0, acc0 = fit_min_similarity([0.5, 0.9], ["a", "b"], ["a", "b"])
+    assert floor0 < 0.5 and acc0 == 1.0
