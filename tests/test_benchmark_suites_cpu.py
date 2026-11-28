@@ -3329,3 +3329,28 @@ def test_genrm_best_of_k_order_averaging_maps_shifts_back_cpu() -> None:
     assert max(range(4), key=lambda j: one[0][j]) == 0  # one order: the option-A bonus wins
     assert max(range(4), key=lambda j: two[0][j]) == 2  # two orders: the best candidate wins, in original indices
     assert abs(sum(two[0]) - 1.0) < 1e-9
+
+
+def test_genrm_order_averaging_through_real_score_best_of_k_cpu() -> None:
+    import re
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import benchmark_outcomes as bo  # type: ignore[import-not-found]
+    from fast_decision_models.genrm import GenRMScorer
+
+    def logits(prompts, system_prompt, verdict_suffix, option_variants):
+        rows = []
+        for p in prompts:
+            blocks = re.findall(r"\[Option ([A-D])\]\n(.*?)\n\[/Option", p, flags=re.S)
+            row = [2.0 if txt == "best" else 0.0 for _, txt in blocks]
+            row[0] += 2.5  # position-A bias larger than the quality signal
+            rows.append(row)
+        return rows
+
+    sc = GenRMScorer(logit_scorer=logits, logit_scorer_returns_logits=True)
+    items = [{"prompt": "p", "candidates": ["w1", "w2", "best", "w3"]}]
+    one = bo._genrm_best_of_k_order_averaged(sc, items, [0])
+    two = bo._genrm_best_of_k_order_averaged(sc, items, [0, 2])
+    assert max(range(4), key=lambda j: one[0][j]) == 0
+    assert max(range(4), key=lambda j: two[0][j]) == 2
