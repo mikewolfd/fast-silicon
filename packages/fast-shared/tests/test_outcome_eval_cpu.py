@@ -2300,3 +2300,20 @@ def test_recovered_gov_sources_uscode_budget_scotus_and_btp(tmp_path: Path, monk
 
 
 
+
+
+def test_clinc_flat_evaluator_matches_two_stage_headline_keys() -> None:
+    from fast_shared.outcome_eval.decisions import evaluate_clinc_flat
+
+    items = [
+        {"id": "0", "domain": "banking", "intent_name": "balance", "is_oos": False},
+        {"id": "1", "domain": "out_of_scope", "intent_name": "oos", "is_oos": True},
+        {"id": "2", "domain": "travel", "intent_name": "book_flight", "is_oos": False},
+        {"id": "3", "domain": "travel", "intent_name": "book_hotel", "is_oos": False},
+    ]
+    r = evaluate_clinc_flat(items, ["balance", "oos", "book_hotel", None], oos_scores=[0.1, 0.9, 0.2, 0.5])
+    assert r["end_to_end_151_acc"] == pytest.approx(0.5)
+    assert r["n_valid"] == 3 and r["per_item_valid"] == [True, True, True, False]
+    assert r["stage1_domain_acc"] == pytest.approx(1.0)  # book_hotel is still the travel domain
+    assert r["oos_auroc"] == pytest.approx(1.0) and r["oos_f1"] == pytest.approx(1.0)
+    assert r["trivial"]["trivial_correct"] == pytest.approx(1.0)

@@ -505,6 +505,62 @@ def evaluate_clinc_two_stage(
     }
 
 
+def evaluate_clinc_flat(
+    items: Sequence[Mapping[str, Any]],
+    pred_intents: Sequence[str | None],
+    *,
+    oos_scores: Sequence[float] | None = None,
+    oos_label: str = "oos",
+) -> dict[str, Any]:
+    """Score single-stage 151-way CLINC predictions (intent name or ``oos_label``; ``None`` = invalid).
+
+    Reports the same headline keys as :func:`evaluate_clinc_two_stage` so routing modes compare directly;
+    ``stage1_domain_acc`` is the accuracy of the domain implied by the predicted intent.
+    """
+    if len(pred_intents) != len(items):
+        raise ValueError(f"Mismatched items={len(items)} vs pred_intents={len(pred_intents)}")
+    intent_to_domain = {nm: d for d, names in CLINC150_DOMAINS.items() for nm in names}
+    valids: list[bool] = []
+    per_item: list[float] = []
+    dom_hits = 0
+    oos_y: list[int] = []
+    oos_pred: list[float] = []
+    for i, (item, pred) in enumerate(zip(items, pred_intents)):
+        gold_is_oos = bool(item.get("is_oos", str(item.get("domain") or "out_of_scope") == "out_of_scope"))
+        gold = oos_label if gold_is_oos else str(item.get("intent_name") or "")
+        if pred is None:
+            valids.append(False)
+            per_item.append(0.0)
+            continue
+        valids.append(True)
+        per_item.append(1.0 if str(pred) == gold else 0.0)
+        pred_dom = "out_of_scope" if pred == oos_label else intent_to_domain.get(str(pred), "unknown")
+        gold_dom = "out_of_scope" if gold_is_oos else str(item.get("domain") or "")
+        dom_hits += int(pred_dom == gold_dom)
+        oos_y.append(1 if gold_is_oos else 0)
+        oos_pred.append(float(oos_scores[i]) if oos_scores is not None else (1.0 if pred == oos_label else 0.0))
+    n = len(items)
+    n_valid = sum(1 for v in valids if v)
+    hard = [1.0 if p == oos_label else 0.0 for p in pred_intents if p is not None]
+    return {
+        "n_items": n,
+        "n_valid": n_valid,
+        "stage1_domain_acc": round(dom_hits / float(max(1, n_valid)), 6),
+        "end_to_end_151_acc": round(sum(per_item) / float(max(1, n)), 6),
+        "end_to_end_151_acc_given_valid": round(sum(per_item) / float(max(1, n_valid)), 6),
+        "oos_auroc": round(compute_auroc(oos_y, oos_pred), 6) if oos_y else 0.5,
+        "oos_f1": round(compute_binary_macro_f1(oos_y, hard, threshold=0.5)["f1_pos"], 6) if oos_y else 0.0,
+        "trivial": trivial_baseline_summary(
+            sum(per_item),
+            sum(1 for it in items if bool(it.get("is_oos", str(it.get("domain") or "out_of_scope") == "out_of_scope"))),
+            n,
+            name="always_out_of_scope",
+        ),
+        "per_item_valid": valids,
+        "per_item_scores": per_item,
+    }
+
+
 def partition_banking77_clusters(label_names: Sequence[str], *, n_clusters: int = 8) -> list[list[str]]:
     """Deterministically partition 77 Banking77 labels into ``n_clusters`` groups (<=10 options each for Laya)."""
     sorted_labels = list(label_names)
@@ -710,6 +766,7 @@ __all__ = [
     "compute_ece",
     "compute_grouped_auroc",
     "compute_multiclass_nll",
+    "evaluate_clinc_flat",
     "evaluate_clinc_two_stage",
     "evaluate_multiclass_choice",
     "evaluate_ragtruth_noul",

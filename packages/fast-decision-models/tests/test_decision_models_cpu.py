@@ -2749,3 +2749,55 @@ def test_laya_warm_all_buckets_loads_every_bucket_before_timing_cpu() -> None:
     assert het.warm_all_buckets() == {}
     het.ane_backend = eng
     assert sorted(het.warm_all_buckets()) == [64, 128, 512]
+
+
+def test_label_retrieval_choice_retrieves_topk_and_abstains_cpu() -> None:
+    from fast_decision_models.label_router import LabelRetrievalChoice
+
+    labels = ["book_flight", "book_hotel", "transfer", "balance"]
+    vocab = {"flight": 0, "hotel": 1, "transfer": 2, "balance": 3}
+
+    def enc(texts):
+        out = np.zeros((len(texts), 5), dtype=np.float32)
+        for i, t in enumerate(texts):
+            hit = [vocab[w] for w in vocab if w in t]
+            for j in hit:
+                out[i, j] = 1.0
+            if not hit:
+                out[i, 4] = 1.0
+        return out
+
+    class _Scorer:
+        def __init__(self):
+            self.seen = []
+
+        def encode_item(self, text, qdef, on_truncate="ignore"):
+            self.seen.append(list(qdef["criteria"]))
+            return {"k": len(qdef["criteria"]), "text": text, "crit": qdef["criteria"]}
+
+        def score_choice_batch(self, encs):
+            # prefer the first option whose words appear in the text, else the trailing "none" option
+            out = []
+            for e in encs:
+                p = [0.01] * e["k"]
+                j = next((i for i, c in enumerate(e["crit"][:-1]) if c.split()[-1] in e["text"]), e["k"] - 1)
+                p[j] = 1.0
+                s = sum(p)
+                out.append([x / s for x in p])
+            return out
+
+    r = LabelRetrievalChoice(labels, enc, k=2, min_similarity=0.5)
+    sc = _Scorer()
+    res = r.score(sc, ["please book a flight", "what is my balance", "tell me a joke"])
+    assert [x.label for x in res] == ["book_flight", "balance", "oos"]
+    assert all(len(c) == 3 and c[-1] == "out of scope" for c in sc.seen)  # k=2 retrieved + none option
+    assert res[2].max_similarity == pytest.approx(0.0)
+    top, ms = r.retrieve(["hotel"])
+    assert labels[int(top[0][0])] == "book_hotel" and ms[0] == pytest.approx(1.0)
+
+    doms = ["banking", "travel", "out_of_scope"]
+    intents = {"banking": ["transfer", "balance"], "travel": ["book_flight", "book_hotel"]}
+    s1, s2 = LabelRetrievalChoice.as_two_stage(res, doms, intents)
+    assert [doms[int(np.argmax(p))] for p in s1] == ["travel", "banking", "out_of_scope"]
+    assert s2[0][0] == "travel" and intents["travel"][int(np.argmax(s2[0][1]))] == "book_flight"
+    assert s2[2] is None and all(abs(sum(p) - 1.0) < 1e-9 for p in s1)

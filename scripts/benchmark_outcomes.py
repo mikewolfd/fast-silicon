@@ -572,6 +572,8 @@ def _parse_extra_flags(extra_args: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--cascade-tau", type=float, default=0.40)
     p.add_argument("--cascade-tertiary-tau", type=float, default=0.40)
     p.add_argument("--calibrate-oof", action="store_true", default=False)
+    p.add_argument("--clinc-routing", choices=("auto", "two_stage", "retrieve8"), default="auto")
+    p.add_argument("--clinc-retrieve-profile", default=None)
     p.add_argument("--mmlu-max-tokens", type=int, default=256)
     p.add_argument("--kev-quant", choices=("auto", "w8", "bf16"), default="w8")
     p.add_argument("--batch-docs", type=int, default=8)
@@ -1405,6 +1407,18 @@ def _run_cat2_single_backend(
 
     primary_eng = eng.primary if is_cascade else eng
 
+    # `auto`: label-retrieval routing on laya-ane (measured), the 2-stage domain funnel elsewhere.
+    clinc_routing = str(getattr(extra, "clinc_routing", "auto"))
+    if clinc_routing == "auto":
+        clinc_routing = "retrieve8" if backend_name == "laya-ane" else "two_stage"
+    clinc_router = None
+    if clinc_routing == "retrieve8":
+        if not is_laya:
+            raise ValueError("--clinc-routing retrieve8 is measured for Laya backends only")
+        from fast_decision_models.label_router import load_clinc_retrieval_router
+
+        clinc_router = load_clinc_retrieval_router(getattr(extra, "clinc_retrieve_profile", None), local_files_only=local_files_only)
+
     try:
         guard.arm()
         # Untimed warmup
@@ -1506,8 +1520,17 @@ def _run_cat2_single_backend(
         all_valid.extend(r_rt["per_item_valid"])
         all_scores.extend(r_rt["per_item_scores"])
 
-        # 2B: CLINC150 2-stage (`K=11 -> K=15`)
-        if is_cascade:
+        # 2B: CLINC150 2-stage (`K=11 -> K=15`), or one-pass label retrieval (`--clinc-routing retrieve8`)
+        clinc_flat_report: dict[str, Any] | None = None
+        if clinc_router is not None:
+            from fast_shared.outcome_eval.decisions import evaluate_clinc_flat
+
+            routed = clinc_router.score(primary_eng, [it["text"] for it in cl_items])
+            clinc_flat_report = evaluate_clinc_flat(
+                cl_items, [r.label for r in routed], oos_scores=[1.0 - r.max_similarity for r in routed]
+            )
+            s1_probs, s2_preds = clinc_router.as_two_stage(routed, CLINC_STAGE1_DOMAINS, CLINC150_DOMAINS)
+        elif is_cascade:
             casc_cl = eng.score_multiclass_cascade(
                 [it["text"] for it in cl_items],
                 cl_s1_qdef,
@@ -1593,7 +1616,7 @@ def _run_cat2_single_backend(
                 for idx, dom, r2 in zip(s2_indices, s2_doms, s2_raw):
                     s2_preds[idx] = (dom, r2[0][0])
 
-        if do_oof and len(cl_items) >= 5:
+        if do_oof and clinc_router is None and len(cl_items) >= 5:
             from fast_decision_models.calibration import fit_oof_calibrated_scores
 
             dom_to_idx = {d: i for i, d in enumerate(CLINC_STAGE1_DOMAINS)}
@@ -1656,6 +1679,8 @@ def _run_cat2_single_backend(
         _mx_sync()
         r_cl = evaluate_clinc_two_stage(cl_items, s1_probs, s2_preds)
         sub_reports["clinc150_2stage"] = {k: v for k, v in r_cl.items() if not k.startswith("per_item_")}
+        if clinc_flat_report is not None:
+            sub_reports["clinc150_retrieve8"] = {k: v for k, v in clinc_flat_report.items() if not k.startswith("per_item_")}
         all_valid.extend(r_cl["per_item_valid"])
         all_scores.extend(r_cl["per_item_scores"])
 
@@ -1832,6 +1857,7 @@ def _run_cat2_single_backend(
             "clinc150_stage1_nll": r_cl["stage1_nll"],
             "rewardbench2_macro_bo4": r_rb["macro_best_of_4_acc"],
             "laya_clinc_option_truncations": laya_opt_truncations if uses_laya_primary else 0,
+            "clinc_routing": clinc_routing,
             "device_guard_tripped": guard_tripped,
             "repeat_loop_count": 0,
         }
