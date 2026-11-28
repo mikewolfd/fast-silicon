@@ -171,8 +171,8 @@ def fit_min_similarity(
 # - Recalibrate the floor whenever the label set, label texts, embedder, embedder mode, deciding scorer or expected
 #   OOS share changes: build the router with `min_similarity=None`, run it on a labelled dev split that contains
 #   real out-of-scope inputs at the expected share, and pass its outputs to `fit_min_similarity`. Never fit on the
-#   items you report. Kev-0.8B as the decider uses this Laya-fit floor (tier-1 CLINC 0.495 -> 0.655); a Kev refit
-#   has not been measured.
+#   items you report. Kev-0.8B as the decider shares this floor: a refit on Kev's own dev-A decisions (0.7245) scored
+#   tier-1 0.647 against 0.655 for the shared floor (McNemar 8 vs 12, p = 0.50), so one floor serves both deciders.
 # - `embedder_mode` is the EmbeddingGemma-2 execution mode ("gpu", "ane", "hetero"); "ane" loads no GPU weights.
 #   laya-ane repo ABBA, gpu vs ane (2026-11-28): S_obj 0.6271 vs 0.6279, peak footprint 2.88 vs 1.48 GB, no MLX
 #   memory with ane, but EOT 0.996x (setup 2.78 vs 2.34 s), so the lossless gate keeps gpu as the default. Dev-A
