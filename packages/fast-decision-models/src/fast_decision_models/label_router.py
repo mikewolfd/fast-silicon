@@ -11,6 +11,7 @@ embedding package; the benchmark wires `fast_embeddinggemma_2.FastEmbeddingGemma
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -174,9 +175,10 @@ def fit_min_similarity(
 #   items you report. Kev-0.8B as the decider shares this floor: a refit on Kev's own dev-A decisions (0.7245) scored
 #   tier-1 0.647 against 0.655 for the shared floor (McNemar 8 vs 12, p = 0.50), so one floor serves both deciders.
 # - `embedder_mode` is the EmbeddingGemma-2 execution mode ("gpu", "ane", "hetero"); "ane" loads no GPU weights.
-#   laya-ane repo ABBA, gpu vs ane (2026-11-28): S_obj 0.6271 vs 0.6279, peak footprint 2.88 vs 1.48 GB, no MLX
-#   memory with ane, but EOT 0.996x (setup 2.78 vs 2.34 s), so the lossless gate keeps gpu as the default. Dev-A
-#   refit floors are 0.7074 (gpu) and 0.7085 (ane): one floor serves both modes.
+#   The profile default stays "gpu"; the benchmark's `laya-ane` backend asks for "ane" (owner decision 2026-11-28,
+#   accepting a throughput miss the lossless gate would reject). Repo ABBA, gpu vs ane: S_obj 0.6271 vs 0.6279,
+#   EOT 0.996x (setup 2.34 vs 2.78 s), peak 3.39 -> 2.10 GB counting ANE memory, no MLX memory. Dev-A refit floors
+#   are 0.7074 (gpu) and 0.7085 (ane): one floor serves both modes.
 CLINC150_RETRIEVE8_PROFILE: dict[str, Any] = {
     "embedder": "fast-embeddinggemma-2",
     "embedder_mode": "gpu",
@@ -191,11 +193,15 @@ def load_clinc_retrieval_router(
     profile_path: str | Path | None = None,
     *,
     embedder_mode: str | None = None,
+    fallback_to_gpu: bool = False,
     local_files_only: bool = False,
 ) -> "LabelRetrievalChoice":
     """Build the CLINC150 retrieve-then-decide router with `fast_embeddinggemma_2` (imported lazily).
 
     `embedder_mode` overrides the profile's mode; any change of mode is a recalibration trigger (see the profile).
+    With `fallback_to_gpu`, an "ane" embedder that cannot start (native runner not built, Core ML bundles missing)
+    falls back to "gpu" with one warning naming the fix; otherwise that failure is raised. The router records the
+    mode it used in `embedder_mode` and any fallback reason in `embedder_fallback`.
     """
     import json
 
@@ -209,12 +215,28 @@ def load_clinc_retrieval_router(
     mode = str(embedder_mode or prof.get("embedder_mode") or "gpu")
     from fast_embeddinggemma_2 import FastEmbeddingGemma2
 
-    emb = FastEmbeddingGemma2(default_mode=mode, warmup=True, local_files_only=local_files_only)
+    fallback: str | None = None
+    try:
+        emb = FastEmbeddingGemma2(default_mode=mode, warmup=True, local_files_only=local_files_only)
+    except (RuntimeError, FileNotFoundError, OSError) as exc:
+        if not (fallback_to_gpu and mode == "ane"):
+            raise
+        fallback = f"{type(exc).__name__}: {exc}"
+        logging.getLogger(__name__).warning(
+            "EmbeddingGemma-2 Neural Engine mode unavailable (%s); using the GPU embedder. "
+            "Build the runner with `make -C packages/fast-embeddinggemma-2 native`.",
+            fallback,
+        )
+        mode = "gpu"
+        emb = FastEmbeddingGemma2(default_mode=mode, warmup=True, local_files_only=local_files_only)
     intents = [nm for d in CLINC150_DOMAINS for nm in CLINC150_DOMAINS[d]]
-    return LabelRetrievalChoice(
+    router = LabelRetrievalChoice(
         intents,
         lambda t: emb.encode_texts(list(t), is_query=True, add_query_prefix=True, mode=mode),
         lambda t: emb.encode_texts(list(t), add_document_prefix=True, mode=mode),
         k=int(prof["k"]),
         min_similarity=prof.get("min_similarity"),
     )
+    router.embedder_mode = mode
+    router.embedder_fallback = fallback
+    return router

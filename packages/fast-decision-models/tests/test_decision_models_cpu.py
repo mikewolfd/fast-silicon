@@ -2840,3 +2840,44 @@ def test_fit_min_similarity_maximises_end_to_end_accuracy_cpu() -> None:
     # No OOS inputs: the best floor answers nothing with the none label.
     floor0, acc0 = fit_min_similarity([0.5, 0.9], ["a", "b"], ["a", "b"])
     assert floor0 < 0.5 and acc0 == 1.0
+
+
+def test_clinc_router_ane_fallback_only_when_allowed_cpu(monkeypatch, caplog) -> None:
+    import logging
+    import sys
+    import types
+
+    import pytest
+
+    from fast_decision_models.label_router import load_clinc_retrieval_router
+
+    made: list[str] = []
+
+    def fake_cls(ane_ok: bool):
+        class _Emb:
+            def __init__(self, *, default_mode, warmup, local_files_only):
+                made.append(default_mode)
+                if default_mode == "ane" and not ane_ok:
+                    raise RuntimeError("ANE requested but CoreML runner dylibs or .mlmodelc bundles are missing")
+
+            def encode_texts(self, texts, **kw):
+                assert kw["mode"] in ("ane", "gpu")
+                return np.asarray([[1.0, float(len(t) % 5)] for t in texts], dtype=np.float32)
+
+        return _Emb
+
+    monkeypatch.setitem(sys.modules, "fast_embeddinggemma_2", types.SimpleNamespace(FastEmbeddingGemma2=fake_cls(False)))
+    with pytest.raises(RuntimeError):
+        load_clinc_retrieval_router(embedder_mode="ane")  # explicit request: no fallback
+    made.clear()
+    with caplog.at_level(logging.WARNING, logger="fast_decision_models.label_router"):
+        router = load_clinc_retrieval_router(embedder_mode="ane", fallback_to_gpu=True)
+    assert made == ["ane", "gpu"] and router.embedder_mode == "gpu"
+    assert "runner dylibs" in router.embedder_fallback
+    warn = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warn) == 1 and "make -C packages/fast-embeddinggemma-2 native" in warn[0].getMessage()
+
+    made.clear()
+    monkeypatch.setitem(sys.modules, "fast_embeddinggemma_2", types.SimpleNamespace(FastEmbeddingGemma2=fake_cls(True)))
+    router = load_clinc_retrieval_router(embedder_mode="ane", fallback_to_gpu=True)
+    assert made == ["ane"] and router.embedder_mode == "ane" and router.embedder_fallback is None

@@ -1442,8 +1442,11 @@ def _run_cat2_single_backend(
     if clinc_routing == "retrieve8":
         if not (is_laya or backend_name == "kev-0.8b"):
             raise ValueError("--clinc-routing retrieve8 supports Laya backends and kev-0.8b only")
+        # `auto`: the Neural Engine embedder on laya-ane (owner decision 2026-11-28: keeps the backend GPU-free at
+        # 0.996x EOT), falling back to the GPU embedder with a warning when its runner is not built; GPU elsewhere.
+        clinc_embedder_fallback_ok = clinc_embedder_mode == "auto"
         if clinc_embedder_mode == "auto":
-            clinc_embedder_mode = "gpu"
+            clinc_embedder_mode = "ane" if backend_name == "laya-ane" else "gpu"
 
     try:
         guard.arm()
@@ -1557,9 +1560,11 @@ def _run_cat2_single_backend(
             clinc_router = load_clinc_retrieval_router(
                 getattr(extra, "clinc_retrieve_profile", None),
                 embedder_mode=clinc_embedder_mode,
+                fallback_to_gpu=clinc_embedder_fallback_ok,
                 local_files_only=local_files_only,
             )
             clinc_router_setup_sec = time.perf_counter() - t_router
+            clinc_embedder_mode = str(getattr(clinc_router, "embedder_mode", clinc_embedder_mode))
             routed = clinc_router.score(primary_eng, [it["text"] for it in cl_items], batch_docs=int(extra.batch_docs))
             clinc_flat_report = evaluate_clinc_flat(
                 cl_items, [r.label for r in routed], oos_scores=[1.0 - r.max_similarity for r in routed]
@@ -1896,6 +1901,7 @@ def _run_cat2_single_backend(
             "clinc_routing": clinc_routing,
             "clinc_router_setup_sec": None if clinc_router_setup_sec is None else round(clinc_router_setup_sec, 4),
             "clinc_embedder_mode": clinc_embedder_mode if clinc_routing == "retrieve8" else None,
+            "clinc_embedder_fallback": getattr(clinc_router, "embedder_fallback", None) if clinc_router is not None else None,
             "genrm_rb2_orders": str(getattr(extra, "genrm_rb2_orders", "0")) if is_genrm else None,
             "device_guard_tripped": guard_tripped,
             "repeat_loop_count": 0,
