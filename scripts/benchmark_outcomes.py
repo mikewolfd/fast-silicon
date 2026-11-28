@@ -399,7 +399,9 @@ def _memory_4bucket_dict(probe: FourBucketMemoryProbe) -> dict[str, float]:
         "neural_nofootprint_gb": round(max(0, int(vm["ledger_tag_neural_nofootprint_bytes"])) / 1e9, 4),
         "combined_with_model_mapped_gb": round(float(snap["combined_with_model_mapped_gb"]), 4),
         # End-of-run readings above hide wave/prefill spikes; record the lifetime peaks beside them.
-        "peak_combined_with_model_mapped_gb": round(float(snap["peak_combined_with_model_mapped_gb"]), 4),
+        "peak_combined_with_model_mapped_gb": round(
+            float(snap.get("peak_combined_with_model_mapped_gb", snap["combined_with_model_mapped_gb"])), 4
+        ),
         "max_rss_gb": round(_max_rss_bytes() / 1e9, 4),
     }
 
