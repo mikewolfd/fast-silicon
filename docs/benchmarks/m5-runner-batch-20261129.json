@@ -1,0 +1,906 @@
+{
+ "date": "2026-11-29",
+ "title": "Outcome-runner batch for the Gemma pair on the under-36 GB tier (base M5)",
+ "source": "fast-silicon lab, measurement only (branch lab/gemma-drain-ring-20261129, harness gm-* scripts kept outside the repo); no runner or default changed",
+ "code": "repo runner and packages at 459fcea (tracked files identical to fa9b5e5 apart from a receipt)",
+ "host": {
+  "chip": "Apple M5",
+  "mem_gb": 24,
+  "macos_version": "27.2.1",
+  "project_runtime": "Python 3.13.18, mlx 0.32.5",
+  "stock_runtime": "the pre-existing stock MLX venv on the M5, used as is: Python 3.12.16, mlx 0.32.4, mlx_vlm 0.8.0, mlx_lm 0.32.2",
+  "downloaded": "nothing"
+ },
+ "bottom_line": "On the 24 GB M5 the outcome runner should run fast-gemma4 at 128 (its own engine cap) on both Cat 3 and Cat 4, and the stock mlx_vlm arm at 64 on Cat 4 but 32 on Cat 3. fast-gemma4 at 128: Cat 3 1.58x faster (297.6 -> 187.9 s), Cat 4 1.22x (51.8 -> 42.6 s), scores within noise, peak 7.3 / 8.7 GB. Stock at 64: Cat 4 1.06x (142.8 -> 134.7 s) at the same score for +2.1 GB, and 96 gains nothing (1.00x, +1.8 GB); Cat 3 at 64 is 1.35x faster but loses 5 items and gains 5 repeat loops, so 32 stays the stock Cat 3 batch. Today's 32 for both engines leaves fast-gemma4 1.2-1.6x slower than it safely runs, which turns its Cat 3 wall from 1.55x faster than stock into 0.98x.",
+ "code_facts": {
+  "fast_gemma4_and_stock_default": "scripts/benchmark_outcomes.py _run_llm_worker: batch_sz = 64 if host >= 36 GB else 32 for fast-gemma4 and public-gemma4, unless --batch-size is passed (commit ce8f639, 2026-11-21; the previous code took the batch from --batch-size only). host_mem_gb comes from the worker's own hardware probe; there is no override flag or variable.",
+  "stock_clamp": "scripts/_outcome_public_backends.py build_public_llm_adapter, public-gemma4: eff_bsz = min(batch_size, 32 if host <= 28.5 GB else 64) (commit 57ddd65, 2026-11-20, no stated reason); prompts are chunked in input order into mlx_vlm.batch_generate calls of eff_bsz, unconstrained (no grammar).",
+  "public_baselines": "scripts/public_baselines.py fixes b_sz = 64 for a stock throughput probe (commit db30d75, 2026-11-19); it is not an outcome run.",
+  "stock_batch_internals": "mlx_vlm 0.8.0 batch_generate embeds the whole padded batch up front (input embeddings plus Gemma's per-layer inputs) and runs a BatchGenerator with prefill_batch_size = completion_batch_size = len(prompts) and a shared 2,048-token prefill budget; its memory therefore grows with the batch times the longest prompt in the chunk (measured +2.0 GB physical per +32 rows on Cat 4)."
+ },
+ "categories_governed": "The one batch value feeds every Cat 3 call (IFBench 100, MMLU-Redux 285 with bounded thinking for fast-gemma4, MATH-500 50: 435 items) and every Cat 4 call (LiquidAI 150, BFCL 150: 300 items) for both engines, through _generate_batch(batch_size=min(batch_sz, len(prompts))). It does not touch other categories. fast-gemma4 is compared with public-gemma4 (and coreai-gemma4) on Cat 3 and Cat 4, so both categories matter; both were measured for both engines.",
+ "method": "Each run is a fresh scripts/benchmark_outcomes.py run (--tier tier1 --categories 3 or 4 --local-files-only --allow-contended) with its own isolated worker. Worker pythons are passed with the runner's own --python / --public-python flags through a small shim that sets MLX memory 19 GB and cache 512 MiB before load and, for the stock arm only, replaces the adapter's eff_bsz closure value with the requested batch (logged per run: adapter 32 -> engaged 64 or 96); fast-gemma4 batches go through the runner's existing --batch-size. No source edited. Order A B B A in one lock hold per category and engine (stock Cat 4 64 vs 96 as B C C B), two runs per arm; quality paired per item on the runner's per_item_effective_scores (first run of each arm; every arm's repeats scored identically). Watchdog 19 GB physical / 1.5 GB host free; smoke first with the exact shims (runner --smoke, stock Cat 3+4 at 64, fast-gemma4 Cat 3 at 128). Physical peak is the worker's lifetime peak footprint and includes model load.",
+ "results": [
+  {
+   "engine": "fast-gemma4",
+   "category": "Cat 4 (300)",
+   "batches": "32 vs 128",
+   "walls_s": {
+    "32": [
+     51.775,
+     51.797
+    ],
+    "128": [
+     42.619,
+     42.597
+    ]
+   },
+   "speedup": 1.2154,
+   "s_obj": {
+    "32": 0.883166,
+    "128": 0.883258
+   },
+   "paired_delta": "+0.0001 [-0.0008, +0.0010], 1/1/298",
+   "valid": "300/300 both",
+   "repeat_loops": "0 / 0",
+   "length_caps": "0 / 0",
+   "mlx_peak_gb": {
+    "32": 4.98,
+    "128": 7.34
+   },
+   "peak_footprint_gb": {
+    "32": "6.38 / 6.34",
+    "128": "8.73 / 8.71"
+   },
+   "hold": "15:15, measured in the rolling-receipt review round (m5-gemma-rolling-20261129.json runner_slots_32_vs_128)"
+  },
+  {
+   "engine": "fast-gemma4",
+   "category": "Cat 3 (435)",
+   "batches": "32 vs 128",
+   "walls_s": {
+    "32": [
+     297.088,
+     298.186
+    ],
+    "128": [
+     188.167,
+     187.726
+    ]
+   },
+   "speedup": 1.5836,
+   "s_obj": {
+    "32": 0.542529,
+    "128": 0.551724
+   },
+   "paired_delta": "+0.0092 [-0.0138, +0.0322], 15/11/409",
+   "valid": "379/435 both",
+   "repeat_loops": "8 / 10",
+   "length_caps": "56 / 56",
+   "sub": "IFBench loose 0.13 -> 0.16 (valid 64 / 64), MMLU-Redux 0.7474 -> 0.7509 (valid 276 / 279), MATH-500 0.20 -> 0.20 (valid 39 / 36, loops 3 -> 5)",
+   "mlx_peak_gb": {
+    "32": 4.78,
+    "128": 6.44
+   },
+   "peak_footprint_gb": {
+    "32": "5.62 / 5.58",
+    "128": "7.27 / 7.27"
+   },
+   "hold": "17:57"
+  },
+  {
+   "engine": "public-gemma4 (stock mlx_vlm)",
+   "category": "Cat 4 (300)",
+   "batches": "32 vs 64",
+   "walls_s": {
+    "32": [
+     142.265,
+     143.291
+    ],
+    "64": [
+     134.605,
+     134.856
+    ]
+   },
+   "speedup": 1.0597,
+   "s_obj": {
+    "32": 0.858574,
+    "64": 0.865098
+   },
+   "paired_delta": "+0.0065 [-0.0095, +0.0226], 6/4/290",
+   "valid": "284 / 287 of 300",
+   "repeat_loops": "0 / 0",
+   "length_caps": "0 / 0",
+   "sub": "LiquidAI field F1 0.9238 -> 0.9235; BFCL AST 0.793 -> 0.807, abstention 0.867 both",
+   "mlx_peak_gb": {
+    "32": 6.94,
+    "64": 8.96
+   },
+   "peak_footprint_gb": {
+    "32": "8.57 / 8.56",
+    "64": "10.64 / 10.62"
+   },
+   "hold": "17:30"
+  },
+  {
+   "engine": "public-gemma4 (stock mlx_vlm)",
+   "category": "Cat 4 (300)",
+   "batches": "64 vs 96 (step-up)",
+   "walls_s": {
+    "64": [
+     134.715,
+     134.461
+    ],
+    "96": [
+     135.185,
+     134.102
+    ]
+   },
+   "speedup": 0.9996,
+   "s_obj": {
+    "64": 0.865098,
+    "96": 0.85863
+   },
+   "paired_delta": "-0.0065 [-0.0196, +0.0066], 2/4/294",
+   "valid": "287 / 284 of 300",
+   "repeat_loops": "0 / 0",
+   "length_caps": "0 / 0",
+   "mlx_peak_gb": {
+    "64": 8.96,
+    "96": 10.74
+   },
+   "peak_footprint_gb": {
+    "64": "10.63 / 10.63",
+    "96": "12.40 / 12.40"
+   },
+   "note": "64 runs in this hold scored identically to the 17:30 hold's 64 runs; host free never below 4.36 GB at 96",
+   "hold": "18:14"
+  },
+  {
+   "engine": "public-gemma4 (stock mlx_vlm)",
+   "category": "Cat 3 (435)",
+   "batches": "32 vs 64",
+   "walls_s": {
+    "32": [
+     294.289,
+     287.493
+    ],
+    "64": [
+     215.356,
+     215.372
+    ]
+   },
+   "speedup": 1.3507,
+   "s_obj": {
+    "32": 0.390805,
+    "64": 0.37931
+   },
+   "paired_delta": "-0.0115 [-0.0215, -0.0015], 0/5/430 (exact sign test p = 0.06)",
+   "valid": "320 / 315 of 435",
+   "repeat_loops": "12 / 17",
+   "length_caps": "115 / 119",
+   "sub": "IFBench valid 64 -> 61 (loops 3 -> 6), MMLU-Redux 0.5158 -> 0.5088 (valid 223 -> 222), MATH-500 0.18 -> 0.14 (valid 33 -> 32, loops 7 -> 11)",
+   "mlx_peak_gb": {
+    "32": 5.92,
+    "64": 6.93
+   },
+   "peak_footprint_gb": {
+    "32": "7.46 / 7.46",
+    "64": "8.50 / 8.50"
+   },
+   "hold": "17:40"
+  }
+ ],
+ "stability": "No watchdog kill, no thermal or performance warning, no failed run (watchdog maximum 12.0 GB at stock Cat 4 batch 96; host free never below 4.36 GB). Both engines are deterministic per batch (repeats score-identical) but change outputs when the batch changes: stock mlx_vlm because batched prefill and decode pad and reorder work, fast-gemma4 because batch composition changes reduction order (near-tie flips that compound over MATH's 1,536-token answers).",
+ "recommendation_under_36gb": {
+  "fast-gemma4": "128 on Cat 3 and Cat 4 (the engine's own default cap on this tier); peak 8.7 GB physical, within the earlier rolling receipt's worst case.",
+  "public-gemma4 (stock mlx_vlm)": "64 on Cat 4; 32 on Cat 3. 96 on Cat 4 stops paying. If the runner keeps one stock value for both categories, keep 32: it costs stock Cat 4 6% of wall and avoids the measured Cat 3 quality loss at 64.",
+  "how": "the change needs a per-engine (and for the stock arm per-category) batch in _run_llm_worker plus lifting or bypassing the 28.5 GB clamp in build_public_llm_adapter, and should record the engaged batch in the stock record's diagnostics (today only fast-gemma4 records batch_size). Separate reviewed step; not done here.",
+  "hosts_36gb_plus": "not measured here; the current 64 for both engines on 36 GB+ hosts is unchanged by this receipt"
+ },
+ "comparability": "Every M5 outcome receipt since ce8f639 (2026-11-21) ran both Gemma engines at 32 on Cat 3 and Cat 4. Moving fast-gemma4 to 128 makes its Cat 3 and Cat 4 walls and EOT 1.58x and 1.22x better with scores inside noise, so new Cat 3/4 rows are not wall-comparable with older M5 rows; scores remain comparable within the measured intervals. Moving the stock arm to 64 on Cat 4 changes its wall by 6% and its score by +0.0065 [-0.0095, +0.0226]. fast-vs-stock wall ratios move: Cat 4 from 2.76x (32/32) to 3.16x (128/64); Cat 3 from 0.98x (32/32, fast-gemma4 slower) to 1.55x (128/32). The older BENCHMARKS rows (fast-gemma4 Cat 3 181.5 s, stock Cat 3 194.4 s, stock Cat 4 172.2 s) predate bounded thinking on MMLU and a different stock mlx_vlm, so they are not comparable with either arm of this receipt. Rows on 36 GB+ hosts are unaffected.",
+ "not_verified": [
+  "36 GB+ hosts (M4 Pro not available today)",
+  "stock Cat 3 at 48 or other values between 32 and 64",
+  "fast-gemma4 at 64 (only 32 and 128 measured)",
+  "fast-gemma4 above 128 (the engine cap)",
+  "whether the stock Cat 3 loss at 64 is a property of batched decoding or a 5-item draw (sign test p = 0.06)",
+  "coreai-gemma4, which the runner also compares on these categories"
+ ],
+ "log": [
+  "17:28 M5 pre-check: PhysMem 17G used, 5.9G unused, no python processes, lock free, 335 GiB disk free",
+  "17:28 hold bsmoke 84 s rc 0 (runner --smoke with the exact shims; stock batch override engaged 32 -> 64)",
+  "17:30 hold s4 574 s rc 0; 17:40 hold s3 1,030 s rc 0 (stock Cat 3 runs ~290 s, longer than the ~14 min estimate for the hold; outputs complete); 17:57 hold g3 981 s rc 0; 18:14 hold s4up 558 s rc 0",
+  "estimates written before the runs: stock Cat 4 ~6 GB at 32, 8-9 at 64, 10-11 at 96; stock Cat 3 5.5 / 6.5-7.5; fast-gemma4 Cat 3 at 128 8-10 GB. Measured: 8.57 / 10.64 / 12.40; 7.46 / 8.50; 7.27 (stock at 32 peaked 6.94 GB MLX against the older suite row's 6.11 GB Metal, a different mlx_vlm)"
+ ],
+ "paired_runs": {
+  "fg4_c3_32v128": {
+   "name": "fg4_c3",
+   "order": "A B B A in one hold, fresh runner per run",
+   "categories": {
+    "3": {
+     "A": {
+      "tags": [
+       "fg4_c3_b32_A1",
+       "fg4_c3_b32_A2"
+      ],
+      "benchmark": "IFBench+MMLU-Redux+MATH-500",
+      "walls_s": [
+       297.088,
+       298.186
+      ],
+      "s_obj": [
+       0.542529,
+       0.542529
+      ],
+      "valid": [
+       "379/435",
+       "379/435"
+      ],
+      "eot": [
+       0.7944,
+       0.7915
+      ],
+      "paired_delta_vs_A": 0.0,
+      "paired_delta_95ci": [
+       0.0,
+       0.0
+      ],
+      "items_up_down_tied": [
+       0,
+       0,
+       435
+      ],
+      "repeats_score_identical": true,
+      "repeat_loops": [
+       8,
+       8
+      ],
+      "length_caps": [
+       56,
+       56
+      ],
+      "batch_size_recorded": [
+       32,
+       32
+      ],
+      "decode_path": [
+       null,
+       null
+      ],
+      "mlx_peak_gb": [
+       4.7786,
+       4.7786
+      ],
+      "peak_footprint_gb": [
+       5.6218,
+       5.5792
+      ],
+      "gate": [
+       "PASS",
+       "PASS"
+      ],
+      "sub_scores": {
+       "ifbench_test": {
+        "prompt_loose_acc": 0.13
+       },
+       "mmlu_redux_2": {
+        "exact_accuracy": 0.747368
+       },
+       "math_500": {}
+      },
+      "speedup_vs_A": 1.0
+     },
+     "B": {
+      "tags": [
+       "fg4_c3_b128_B1",
+       "fg4_c3_b128_B2"
+      ],
+      "benchmark": "IFBench+MMLU-Redux+MATH-500",
+      "walls_s": [
+       188.167,
+       187.726
+      ],
+      "s_obj": [
+       0.551724,
+       0.551724
+      ],
+      "valid": [
+       "379/435",
+       "379/435"
+      ],
+      "eot": [
+       1.2755,
+       1.2785
+      ],
+      "paired_delta_vs_A": 0.0092,
+      "paired_delta_95ci": [
+       -0.0138,
+       0.0322
+      ],
+      "items_up_down_tied": [
+       15,
+       11,
+       409
+      ],
+      "repeats_score_identical": true,
+      "repeat_loops": [
+       10,
+       10
+      ],
+      "length_caps": [
+       56,
+       56
+      ],
+      "batch_size_recorded": [
+       128,
+       128
+      ],
+      "decode_path": [
+       null,
+       null
+      ],
+      "mlx_peak_gb": [
+       6.4375,
+       6.4375
+      ],
+      "peak_footprint_gb": [
+       7.2682,
+       7.2683
+      ],
+      "gate": [
+       "PASS",
+       "PASS"
+      ],
+      "sub_scores": {
+       "ifbench_test": {
+        "prompt_loose_acc": 0.16
+       },
+       "mmlu_redux_2": {
+        "exact_accuracy": 0.750877
+       },
+       "math_500": {}
+      },
+      "speedup_vs_A": 1.5836
+     }
+    }
+   }
+  },
+  "stock_c3_32v64": {
+   "name": "stock_c3",
+   "order": "A B B A in one hold, fresh runner per run",
+   "categories": {
+    "3": {
+     "A": {
+      "tags": [
+       "stock_c3_b32_A1",
+       "stock_c3_b32_A2"
+      ],
+      "benchmark": "IFBench+MMLU-Redux+MATH-500",
+      "walls_s": [
+       294.289,
+       287.493
+      ],
+      "s_obj": [
+       0.390805,
+       0.390805
+      ],
+      "valid": [
+       "320/435",
+       "320/435"
+      ],
+      "eot": [
+       0.5777,
+       0.5913
+      ],
+      "paired_delta_vs_A": 0.0,
+      "paired_delta_95ci": [
+       0.0,
+       0.0
+      ],
+      "items_up_down_tied": [
+       0,
+       0,
+       435
+      ],
+      "repeats_score_identical": true,
+      "repeat_loops": [
+       12,
+       12
+      ],
+      "length_caps": [
+       115,
+       115
+      ],
+      "batch_size_recorded": [
+       null,
+       null
+      ],
+      "decode_path": [
+       null,
+       null
+      ],
+      "mlx_peak_gb": [
+       5.9202,
+       5.9202
+      ],
+      "peak_footprint_gb": [
+       7.4614,
+       7.4607
+      ],
+      "gate": [
+       "PASS",
+       "PASS"
+      ],
+      "sub_scores": {
+       "ifbench_test": {
+        "prompt_loose_acc": 0.14
+       },
+       "mmlu_redux_2": {
+        "exact_accuracy": 0.515789
+       },
+       "math_500": {}
+      },
+      "speedup_vs_A": 1.0
+     },
+     "B": {
+      "tags": [
+       "stock_c3_b64_B1",
+       "stock_c3_b64_B2"
+      ],
+      "benchmark": "IFBench+MMLU-Redux+MATH-500",
+      "walls_s": [
+       215.356,
+       215.372
+      ],
+      "s_obj": [
+       0.37931,
+       0.37931
+      ],
+      "valid": [
+       "315/435",
+       "315/435"
+      ],
+      "eot": [
+       0.7662,
+       0.7661
+      ],
+      "paired_delta_vs_A": -0.0115,
+      "paired_delta_95ci": [
+       -0.0215,
+       -0.0015
+      ],
+      "items_up_down_tied": [
+       0,
+       5,
+       430
+      ],
+      "repeats_score_identical": true,
+      "repeat_loops": [
+       17,
+       17
+      ],
+      "length_caps": [
+       119,
+       119
+      ],
+      "batch_size_recorded": [
+       null,
+       null
+      ],
+      "decode_path": [
+       null,
+       null
+      ],
+      "mlx_peak_gb": [
+       6.926,
+       6.926
+      ],
+      "peak_footprint_gb": [
+       8.497,
+       8.4971
+      ],
+      "gate": [
+       "PASS",
+       "PASS"
+      ],
+      "sub_scores": {
+       "ifbench_test": {
+        "prompt_loose_acc": 0.13
+       },
+       "mmlu_redux_2": {
+        "exact_accuracy": 0.508772
+       },
+       "math_500": {}
+      },
+      "speedup_vs_A": 1.3507
+     }
+    }
+   }
+  },
+  "stock_c4_32v64": {
+   "name": "stock_c4",
+   "order": "A B B A in one hold, fresh runner per run",
+   "categories": {
+    "4": {
+     "A": {
+      "tags": [
+       "stock_c4_b32_A1",
+       "stock_c4_b32_A2"
+      ],
+      "benchmark": "LiquidAI/structured-extraction(150)+BFCL_v3(150)",
+      "walls_s": [
+       142.265,
+       143.291
+      ],
+      "s_obj": [
+       0.858574,
+       0.858574
+      ],
+      "valid": [
+       "284/300",
+       "284/300"
+      ],
+      "eot": [
+       1.8105,
+       1.7976
+      ],
+      "paired_delta_vs_A": 0.0,
+      "paired_delta_95ci": [
+       0.0,
+       0.0
+      ],
+      "items_up_down_tied": [
+       0,
+       0,
+       300
+      ],
+      "repeats_score_identical": true,
+      "repeat_loops": [
+       0,
+       0
+      ],
+      "length_caps": [
+       0,
+       0
+      ],
+      "batch_size_recorded": [
+       null,
+       null
+      ],
+      "decode_path": [
+       [],
+       []
+      ],
+      "mlx_peak_gb": [
+       6.9422,
+       6.9422
+      ],
+      "peak_footprint_gb": [
+       8.5654,
+       8.5572
+      ],
+      "gate": [
+       "PASS",
+       "PASS"
+      ],
+      "sub_scores": {
+       "jsonschemabench_compiler": {},
+       "liquidai_extraction": {
+        "grounded_field_f1": 0.923815
+       },
+       "bfcl_v3": {
+        "overall_ast_acc": 0.793333,
+        "abstention_acc": 0.866667
+       }
+      },
+      "speedup_vs_A": 1.0
+     },
+     "B": {
+      "tags": [
+       "stock_c4_b64_B1",
+       "stock_c4_b64_B2"
+      ],
+      "benchmark": "LiquidAI/structured-extraction(150)+BFCL_v3(150)",
+      "walls_s": [
+       134.605,
+       134.856
+      ],
+      "s_obj": [
+       0.865098,
+       0.865098
+      ],
+      "valid": [
+       "287/300",
+       "287/300"
+      ],
+      "eot": [
+       1.9281,
+       1.9245
+      ],
+      "paired_delta_vs_A": 0.0065,
+      "paired_delta_95ci": [
+       -0.0095,
+       0.0226
+      ],
+      "items_up_down_tied": [
+       6,
+       4,
+       290
+      ],
+      "repeats_score_identical": true,
+      "repeat_loops": [
+       0,
+       0
+      ],
+      "length_caps": [
+       0,
+       0
+      ],
+      "batch_size_recorded": [
+       null,
+       null
+      ],
+      "decode_path": [
+       [],
+       []
+      ],
+      "mlx_peak_gb": [
+       8.9619,
+       8.9619
+      ],
+      "peak_footprint_gb": [
+       10.639,
+       10.6169
+      ],
+      "gate": [
+       "PASS",
+       "PASS"
+      ],
+      "sub_scores": {
+       "jsonschemabench_compiler": {},
+       "liquidai_extraction": {
+        "grounded_field_f1": 0.923529
+       },
+       "bfcl_v3": {
+        "overall_ast_acc": 0.806667,
+        "abstention_acc": 0.866667
+       }
+      },
+      "speedup_vs_A": 1.0597
+     }
+    }
+   }
+  },
+  "stock_c4_64v96": {
+   "name": "stock_c4_up",
+   "order": "A B B A in one hold, fresh runner per run",
+   "categories": {
+    "4": {
+     "B": {
+      "tags": [
+       "stock_c4_b64_B3",
+       "stock_c4_b64_B4"
+      ],
+      "benchmark": "LiquidAI/structured-extraction(150)+BFCL_v3(150)",
+      "walls_s": [
+       134.715,
+       134.461
+      ],
+      "s_obj": [
+       0.865098,
+       0.865098
+      ],
+      "valid": [
+       "287/300",
+       "287/300"
+      ],
+      "eot": [
+       1.9265,
+       1.9301
+      ],
+      "paired_delta_vs_A": 0.0,
+      "paired_delta_95ci": [
+       0.0,
+       0.0
+      ],
+      "items_up_down_tied": [
+       0,
+       0,
+       300
+      ],
+      "repeats_score_identical": true,
+      "repeat_loops": [
+       0,
+       0
+      ],
+      "length_caps": [
+       0,
+       0
+      ],
+      "batch_size_recorded": [
+       null,
+       null
+      ],
+      "decode_path": [
+       [],
+       []
+      ],
+      "mlx_peak_gb": [
+       8.9619,
+       8.9619
+      ],
+      "peak_footprint_gb": [
+       10.6265,
+       10.6288
+      ],
+      "gate": [
+       "PASS",
+       "PASS"
+      ],
+      "sub_scores": {
+       "jsonschemabench_compiler": {},
+       "liquidai_extraction": {
+        "grounded_field_f1": 0.923529
+       },
+       "bfcl_v3": {
+        "overall_ast_acc": 0.806667,
+        "abstention_acc": 0.866667
+       }
+      },
+      "speedup_vs_A": 1.0
+     },
+     "C": {
+      "tags": [
+       "stock_c4_b96_C1",
+       "stock_c4_b96_C2"
+      ],
+      "benchmark": "LiquidAI/structured-extraction(150)+BFCL_v3(150)",
+      "walls_s": [
+       135.185,
+       134.102
+      ],
+      "s_obj": [
+       0.85863,
+       0.85863
+      ],
+      "valid": [
+       "284/300",
+       "284/300"
+      ],
+      "eot": [
+       1.9055,
+       1.9208
+      ],
+      "paired_delta_vs_A": -0.0065,
+      "paired_delta_95ci": [
+       -0.0196,
+       0.0066
+      ],
+      "items_up_down_tied": [
+       2,
+       4,
+       294
+      ],
+      "repeats_score_identical": true,
+      "repeat_loops": [
+       0,
+       0
+      ],
+      "length_caps": [
+       0,
+       0
+      ],
+      "batch_size_recorded": [
+       null,
+       null
+      ],
+      "decode_path": [
+       [],
+       []
+      ],
+      "mlx_peak_gb": [
+       10.735,
+       10.735
+      ],
+      "peak_footprint_gb": [
+       12.3955,
+       12.3957
+      ],
+      "gate": [
+       "PASS",
+       "PASS"
+      ],
+      "sub_scores": {
+       "jsonschemabench_compiler": {},
+       "liquidai_extraction": {
+        "grounded_field_f1": 0.923926
+       },
+       "bfcl_v3": {
+        "overall_ast_acc": 0.793333,
+        "abstention_acc": 0.866667
+       }
+      },
+      "speedup_vs_A": 0.9996
+     }
+    }
+   }
+  }
+ },
+ "fast_gemma4_cat4_32_vs_128_runner": {
+  "order": "A(32) B(128) B(128) A(32), one hold, fresh runner per run",
+  "A_b32": {
+   "walls_s": [
+    51.775,
+    51.797
+   ],
+   "s_obj": [
+    0.883166,
+    0.883166
+   ],
+   "batch_size": [
+    32,
+    32
+   ],
+   "mlx_peak_gb": [
+    4.9772,
+    4.9772
+   ],
+   "peak_footprint_gb": [
+    6.3803,
+    6.3442
+   ],
+   "gate": [
+    "PASS",
+    "PASS"
+   ],
+   "repeat_loops": [
+    0,
+    0
+   ],
+   "repeat_identical_scores": true
+  },
+  "B_b128": {
+   "walls_s": [
+    42.619,
+    42.597
+   ],
+   "s_obj": [
+    0.883258,
+    0.883258
+   ],
+   "batch_size": [
+    128,
+    128
+   ],
+   "mlx_peak_gb": [
+    7.3448,
+    7.3448
+   ],
+   "peak_footprint_gb": [
+    8.7311,
+    8.7148
+   ],
+   "gate": [
+    "PASS",
+    "PASS"
+   ],
+   "repeat_loops": [
+    0,
+    0
+   ],
+   "repeat_identical_scores": true
+  },
+  "speedup_b128_vs_b32": 1.2154,
+  "paired_delta_b128_minus_b32": 0.0001,
+  "paired_delta_95ci": [
+   -0.0008,
+   0.001
+  ],
+  "items_up_down_tied": [
+   1,
+   1,
+   298
+  ]
+ }
+}
