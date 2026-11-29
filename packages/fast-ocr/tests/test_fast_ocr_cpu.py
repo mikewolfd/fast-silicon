@@ -2828,6 +2828,7 @@ def test_ovis_preserves_caller_peak_memory_and_long_period_loop_recovery_cpu(
     assert reset_calls == 0
     assert len(retry_calls) == 2
     assert all(r.text == "recovered" and "loop_recovery" in r.metadata for r in outs)
+    assert all(int(c.get("_post_cap_retries", 0)) == 1 for c in retry_calls)  # post-cap retries are counted
 
 
 def test_ovis_last_loop_retry_stops_and_trims_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2896,6 +2897,43 @@ def test_ovis_last_loop_retry_stops_and_trims_cpu(tmp_path: Path, monkeypatch: p
         res_long = eng.ocr_image(im, crop_margins=True, max_tokens=400, auto_loop_recover=True)
         assert attempts == [(0, False), (1, False), (2, True)]
         assert res_long.metadata["loop_trim"]["decoded_tokens"] == 400 and res_long.finish_reason == "stop"
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+def test_ovis_post_cap_retry_limit_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A page that reaches the cap with a repetitive tail but no in-decode loop fire is retried once, not twice."""
+    import fast_ocr.ovis_engine as oe
+    from fast_ocr.ovis_engine import FastOvisOCREngine, _token_tail_repeat_4gram_rate
+
+    tail_seq = list(range(30, 140)) + (list(range(10, 25)) * 6)  # 200 tokens: tail 4-gram repeat in [0.35, 0.65)
+    assert 0.35 <= _token_tail_repeat_4gram_rate(tail_seq) < 0.65
+
+    def _next_tok(state: dict[str, int], eos_id: int) -> int:
+        return tail_seq[state["attempt_step"] % len(tail_seq)]
+
+    eng, _ftok, _state = _build_stub_ovis_engine(tmp_path, monkeypatch, _next_tok, eos_alt_logit=-20.0)
+    monkeypatch.setattr("fast_ocr.ovis_engine.crop_to_ink", lambda img, **_kw: (img, (0, 0, img.width, img.height)))
+    attempts: list[tuple[int, int]] = []
+    orig_ocr_image = FastOvisOCREngine.ocr_image
+
+    def _spy_ocr_image(self: Any, image: Any, *args: Any, **kw: Any) -> OCRResult:
+        attempts.append((int(kw.get("_loop_retry_depth", 0)), int(kw.get("_post_cap_retries", 0))))
+        return orig_ocr_image(self, image, *args, **kw)
+
+    monkeypatch.setattr(FastOvisOCREngine, "ocr_image", _spy_ocr_image)
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        im = Image.new("RGB", (64, 64), "white")
+        assert oe._MAX_POST_CAP_RETRIES == 1
+        res = eng.ocr_image(im, crop_margins=True, max_tokens=len(tail_seq), auto_loop_recover=True)
+        assert attempts == [(0, 0), (1, 1)]  # cropped attempt, one post-cap retry (uncropped), no loop-breaker retry
+        assert res.finish_reason == "length" and res.metadata["loop_recovery"]["action"] == "retry_uncropped"
+        attempts.clear()
+        monkeypatch.setattr(oe, "_MAX_POST_CAP_RETRIES", 2)  # the old behaviour
+        eng.ocr_image(im, crop_margins=True, max_tokens=len(tail_seq), auto_loop_recover=True)
+        assert attempts == [(0, 0), (1, 1), (2, 2)]
     finally:
         mx.set_default_device(prev_dev)
 

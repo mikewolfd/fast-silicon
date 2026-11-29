@@ -450,6 +450,13 @@ _LOOP_TRIM_BACKOFF_TOKENS: int = 128
 # At the token cap, trim only a loop that has lasted at least one detector tail window: a run that starts in the last
 # few checks would relabel a still-looping page "stop" after cutting a sliver (seen at 8,190 of 8,192 tokens).
 _CAP_TRIM_MIN_RUN_TOKENS: int = 128
+# Retries the post-cap rule may trigger in one page's chain. The rule fires at the token cap when no in-decode loop check
+# fired and the tail 4-gram repeat is >= 0.35. A dense page that runs out of tokens without looping used to decode up to
+# 3 x the cap. In-decode loop retries are not limited by this. 2 restores the old behaviour (the depth limit stops there).
+# Measured 2026-11-28 with the shipped defaults: one page in every traced run reaches this rule, a dense newspaper page,
+# 187.8 -> 123.2 s with its score unchanged. Every other page was byte-identical, and no page was rescued by a second
+# post-cap retry.
+_MAX_POST_CAP_RETRIES: int = 1
 
 
 class _StepConfidenceState:
@@ -834,6 +841,7 @@ class FastOvisOCREngine:
         collect_logprob_confidence: bool | str | None = None,
         _force_loop_breaker: bool = False,
         _loop_retry_depth: int = 0,
+        _post_cap_retries: int = 0,
         _continuation_depth: int = 0,
     ) -> OCRResult:
         """Run end-to-end OCR on one image with Stage-0 crop/orient/adaptive-res, MRoPE VLM decode, PLD, and Markdown cleanup."""
@@ -1557,14 +1565,17 @@ class FastOvisOCREngine:
             _token_tail_repeat_4gram_rate(gen_ids, tail_len=256),
             _token_tail_repeat_4gram_rate(gen_ids, tail_len=128),
         )
+        post_cap_abort = False
         if (
             aborted_loop is None
             and can_loop_recover
             and hit_length
             and len(gen_ids) >= tok_cap
             and tail_rep4 >= 0.35
+            and int(_post_cap_retries) < _MAX_POST_CAP_RETRIES
         ):
             aborted_loop = (0, len(gen_ids))
+            post_cap_abort = True
 
         n_decoded = len(gen_ids)
         loop_trim: dict[str, Any] | None = None
@@ -1626,6 +1637,7 @@ class FastOvisOCREngine:
                 collect_logprob_confidence=collect_logprob_confidence,
                 _force_loop_breaker=retry_lb,
                 _loop_retry_depth=int(_loop_retry_depth) + 1,
+                _post_cap_retries=int(_post_cap_retries) + (1 if post_cap_abort else 0),
             )
             rt = retry_res.timings
             merged_dec_ms = decode_ms + float(rt.decode_ms)
@@ -2586,13 +2598,15 @@ class FastOvisOCREngine:
             hit_length = bool(mm_res.hit_max_tokens) or (
                 (not mm_res.hit_eos) and len(gen_ids) >= tok_cap and schema_seq[i] is None
             )
-            if aborted_loop is None and can_loop_recover and hit_length:
+            post_cap_abort = False
+            if aborted_loop is None and can_loop_recover and hit_length and _MAX_POST_CAP_RETRIES > 0:
                 tail_rep4 = max(
                     _token_tail_repeat_4gram_rate(gen_ids, tail_len=256),
                     _token_tail_repeat_4gram_rate(gen_ids, tail_len=128),
                 )
                 if tail_rep4 >= 0.35:
                     aborted_loop = (0, len(gen_ids))
+                    post_cap_abort = True
 
             vision_res = pre_seq[i]
             if aborted_loop is not None and can_loop_recover:
@@ -2632,6 +2646,7 @@ class FastOvisOCREngine:
                     collect_logprob_confidence=collect_logprob_confidence,
                     _force_loop_breaker=retry_lb,
                     _loop_retry_depth=1,
+                    _post_cap_retries=1 if post_cap_abort else 0,
                 )
                 rt = retry_res.timings
                 merged_dec = mm_res.decode_ms + float(rt.decode_ms)
