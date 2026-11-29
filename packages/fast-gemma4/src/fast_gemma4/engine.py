@@ -15,6 +15,8 @@ import warnings
 import mlx.core as mx
 import numpy as np
 
+from fast_shared.grammar import _token_tail_repeat_4gram_rate
+
 from .ane_pipeline import (
     ANE_CHUNK_S,
     ANE_P_FULL,
@@ -112,25 +114,6 @@ class _MultimodalLoopAbort(Exception):
         self.repeats = int(repeats)
 
 
-def _tail_repeat_4gram_rate(token_ids: Sequence[int], *, tail_len: int = 128) -> float:
-    n = len(token_ids)
-    if n < 16:
-        return 0.0
-    sub = token_ids[max(0, n - int(tail_len)) :]
-    m = len(sub) - 3
-    if m <= 0:
-        return 0.0
-    seen: set[tuple[int, int, int, int]] = set()
-    dups = 0
-    for i in range(m):
-        gram = (int(sub[i]), int(sub[i + 1]), int(sub[i + 2]), int(sub[i + 3]))
-        if gram in seen:
-            dups += 1
-        else:
-            seen.add(gram)
-    return float(dups) / float(m)
-
-
 def _detect_multimodal_catastrophic_loop(
     token_ids: Sequence[int],
     *,
@@ -174,7 +157,7 @@ def _detect_multimodal_catastrophic_loop(
     eff_min_tail = max(int(min_tail_tokens), int(tail_window), 16)
     if n >= eff_min_tail:
         win = max(16, int(tail_window))
-        rep4 = _tail_repeat_4gram_rate(token_ids, tail_len=win)
+        rep4 = _token_tail_repeat_4gram_rate(token_ids, tail_len=win)
         long_match: tuple[int, int] | None = None
         last_tok = int(token_ids[n - 1])
         for p in range(max(1, int(max_period)) + 1, int(long_max_period) + 1):
