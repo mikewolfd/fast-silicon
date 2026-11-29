@@ -15,7 +15,7 @@ import warnings
 import mlx.core as mx
 import numpy as np
 
-from fast_shared.grammar import _token_tail_repeat_4gram_rate
+from fast_shared.grammar import detect_catastrophic_token_loop
 
 from .ane_pipeline import (
     ANE_CHUNK_S,
@@ -101,8 +101,6 @@ class GenerationBatchResult:
 
 PromptInput = str | Sequence[dict[str, Any]]
 
-_MM_TABLE_MARKUP_MARKERS: tuple[str, ...] = ("<td", "</td", "<tr", "</tr", "<th", "</th", "|")
-
 
 class _MultimodalLoopAbort(Exception):
     """Internal control-flow signal raised by `_MultimodalLoopGuardModel` on runaway cycles."""
@@ -112,84 +110,6 @@ class _MultimodalLoopAbort(Exception):
         self.committed_tokens = committed_tokens
         self.period = int(period)
         self.repeats = int(repeats)
-
-
-def _detect_multimodal_catastrophic_loop(
-    token_ids: Sequence[int],
-    *,
-    decode_fn: Callable[[Sequence[int]], str] | None = None,
-    min_repeats: int = 16,
-    max_period: int = 8,
-    table_min_repeats: int = 40,
-    tail_window: int = 128,
-    min_tail_tokens: int = 192,
-    tail_repeat_rate_threshold: float = 0.60,
-    table_tail_repeat_rate_threshold: float = 0.82,
-    long_max_period: int = 64,
-) -> tuple[int, int] | None:
-    """Detect consecutive periodic (`p=1..8`) or long-period (`p > 8`) tail collapse in multimodal decode."""
-    n = len(token_ids)
-    req_base = max(4, int(min_repeats))
-    if n < req_base:
-        return None
-    req_tbl = max(req_base, int(table_min_repeats))
-    for p in range(1, max(1, int(max_period)) + 1):
-        if n < p * req_base:
-            continue
-        pat = [int(t) for t in token_ids[n - p : n]]
-        reps = 1
-        pos = n - 2 * p
-        while pos >= 0:
-            if all(int(token_ids[pos + j]) == pat[j] for j in range(p)):
-                reps += 1
-                if reps >= req_tbl:
-                    break
-                pos -= p
-            else:
-                break
-        if reps >= req_base:
-            if decode_fn is not None and reps < req_tbl:
-                txt = decode_fn(pat).lower()
-                if any(m in txt for m in _MM_TABLE_MARKUP_MARKERS):
-                    continue
-            return (p, reps)
-
-    eff_min_tail = max(int(min_tail_tokens), int(tail_window), 16)
-    if n >= eff_min_tail:
-        win = max(16, int(tail_window))
-        rep4 = _token_tail_repeat_4gram_rate(token_ids, tail_len=win)
-        long_match: tuple[int, int] | None = None
-        last_tok = int(token_ids[n - 1])
-        for p in range(max(1, int(max_period)) + 1, int(long_max_period) + 1):
-            if n < 3 * p:
-                break
-            if int(token_ids[n - 1 - p]) != last_tok:
-                continue
-            pat = [int(t) for t in token_ids[n - p : n]]
-            reps = 1
-            pos = n - 2 * p
-            while pos >= 0:
-                if all(int(token_ids[pos + j]) == pat[j] for j in range(p)):
-                    reps += 1
-                    pos -= p
-                else:
-                    break
-            if reps >= 3 and (p * reps) >= 144:
-                long_match = (p, reps)
-                break
-
-        if long_match is not None or rep4 >= float(tail_repeat_rate_threshold):
-            has_table_markup = False
-            if decode_fn is not None:
-                tail_txt = decode_fn(token_ids[-win:]).lower()
-                has_table_markup = any(m in tail_txt for m in _MM_TABLE_MARKUP_MARKERS)
-            if not has_table_markup:
-                return long_match if long_match is not None else (0, n)
-            if long_match is not None and long_match[1] >= 6 and (long_match[0] * long_match[1]) >= eff_min_tail:
-                return long_match
-            if rep4 >= float(table_tail_repeat_rate_threshold):
-                return (0, n)
-    return None
 
 
 class _MultimodalLoopGuardModel:
@@ -230,7 +150,7 @@ class _MultimodalLoopGuardModel:
         if cur_toks:
             snapshot = self._committed + [cur_toks[0]]
             if len(snapshot) >= self._next_loop_check:
-                hit = _detect_multimodal_catastrophic_loop(snapshot, decode_fn=self._decode_fn)
+                hit = detect_catastrophic_token_loop(snapshot, decode_fn=self._decode_fn)
                 if hit is not None:
                     raise _MultimodalLoopAbort(snapshot, period=hit[0], repeats=hit[1])
                 object.__setattr__(self, "_next_loop_check", len(snapshot) + 8)
