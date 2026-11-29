@@ -3,15 +3,16 @@
  "source": "fast-silicon lab, Gemma rolling-vs-static measurement (branch lab/gemma-rolling-measure-20261129, harness artifacts/lab/scratch-measure/gm-*)",
  "base_commit": "f5d4244",
  "model": "lmstudio-community/gemma-4-E2B-it-MLX-4bit (fast-gemma4 engine default, snapshot 31512dab743c73974a99795270031a6f85072d94)",
- "status": "DONE: 7 lock holds (smoke 10:50, chain 10:52-11:12 EST), 0 watchdog kills",
+ "status": "DONE: 11 lock holds (smoke 10:50, chain 10:52-11:12; review round P smoke 15:00, P chain 15:01-15:21 EST), 0 watchdog kills in 80 watched runs",
  "static_definition": {
-  "finding": "Gemma has no true static arm for per-document-grammar batches at 16-128 slots. generate_batch routes them to run_decode_rolling: the hetero run_decode_batch waves need mode=hetero and no per-doc grammars (engine.py 2581); MTP/PromptLookup waves need an MTP drafter at B==1 on Apple10 NAX (mtp_drafter.py 108-109) or B<=4, and speculative=False disables both; run_decode_batch takes one shared grammar (speculative.py 300).",
-  "S_wave_mode": "closest honest comparison: run_decode_rolling with refill_min=b_slots, so a cohort is admitted only when every slot is free (speculative.py 1737). Same kernels, slot cache, per-doc grammars and length-sorted admission; only the refill policy differs. Decode runs live rows only, like a static wave with perfect compaction. Blind spot: a real static path would size each wave's KV to that wave; wave mode keeps one slot cache sized to the longest prompt of the batch, so S-vs-R memory differences are transients only.",
+  "finding": "Gemma has no static path inside one call for per-document-grammar batches at 16-128 slots. generate_batch routes them to run_decode_rolling: the hetero run_decode_batch waves need mode=hetero and no per-doc grammars (engine.py 2581); MTP/PromptLookup waves need an MTP drafter at B==1 on Apple10 NAX (mtp_drafter.py 108-109) or B<=4, and speculative=False disables both; run_decode_batch takes one shared grammar (speculative.py 300). A caller gets static batching only by making one generate_batch call per wave (arm P).",
   "R_default": "refill_min=None -> min(32, max(1, B_slots // 4)) (speculative.py 1144): 16 at 64 slots, 8 at 32, 4 at 16, 32 at 128",
   "R1": "refill_min=1 (Q3 trial)",
   "default_cap": "default_max_b_slots = 128 on <32 GiB hosts (engine.py 483) when batch_size=None; B_slots = min(b_slots, N). Outcome runner passes batch_size=32 and kv_i8=False for fast-gemma4 on <36 GB hosts (benchmark_outcomes.py 2042-2057).",
-  "degenerate_cases": "N <= slots gives one admission, so rolling == wave mode by construction: lq 96 / mix 96 / bfcl 128 at the 128 cap, long 16 at 16 slots.",
-  "engaged_path_record": "stats.rolling; b_slots and refill_min passed (wrapper on fast_gemma4.engine.run_decode_rolling); every admission from a wrapper on model.prefill_slots_lazy_lg; decode steps and rows from model.forward_decode_step_slot. S must show ceil(N/slots) admissions."
+  "degenerate_cases": "N <= slots gives one admission, so R == S == P by construction: lq 96 / mix 96 / bfcl 128 at the 128 default cap, long 16 at 16 slots (P not rerun there: it is the same single 16-item call as R).",
+  "engaged_path_record": "stats.rolling; b_slots and refill_min passed (wrapper on fast_gemma4.engine.run_decode_rolling); every admission from a wrapper on model.prefill_slots_lazy_lg; decode steps and rows from model.forward_decode_step_slot. S must show ceil(N/slots) admissions.",
+  "S": "wave mode (same rolling code, refill only when all slots are free): run_decode_rolling with refill_min=b_slots (admission rule speculative.py 1737). Same kernels, slot cache, per-doc grammars and length-sorted admission order as R. Not a static path: (1) one slot cache B_slots x (longest suffix of the whole call + max_tokens + 64) shared with R (speculative.py 1143-1159), so equal S-vs-R memory is true by construction; (2) both arms admit the same first cohort (the B longest, 1172-1176) and generate_batch returns everything at the end (engine.py 2812-2880), so an equal first finished item is true by construction and invisible to callers; (3) the Case-2 tail forced-token drain (speculative.py 1852-1863) fires only once next_doc >= N, i.e. only in S's last wave. Direction of (3), measured with P: not a handicap. Per-wave calls, which do get the drain at every wave end, were slower than wave mode on every set once both are normalised by R (P/R 1.08-1.46 vs S/R 1.06-1.24, measured in holds hours apart): the drain fires whenever <= 24 slots are live and no docs are pending, so at 16 slots it runs for whole waves (Cat-4: 4,900 Early14 calls in P vs 491 in S).",
+  "P": "per-wave calls (true static as a caller would do it): one generate_batch call per wave of `slots` items; waves cut from the engine's own admission order (suffix length descending, stable), checked equal to run_decode_rolling's doc_order in every R run with N > slots. Each wave gets its own admission, its own slot cache sized to that wave, the tail drain, and is returned to the caller when it finishes. Quality is paired against R."
  },
  "prior_experiment_gate": {
   "refill_min_8_kill": "registry row 17 (imported by 0a6d5ac, 2026-11-19). Origin: the sibling fast-gemma4 repo's M4 Pro validation note f42a3f6d (hw_limit, VALIDATION_RESULTS) sec 2.4, 2026-11-16, Apple M4 Pro 48 GiB only: 160 OCR metadata-extraction docs (prompts160, shared 1,368-token system prefix, ~350-token suffixes), B_slots=128, refill_min=32 63.77 s vs 8 67.42 s (-5.4%). Never refill_min=1, never the M5, never multi-schema or skewed lengths, never 64 slots.",
@@ -41,20 +42,33 @@
    "bfcl_64_128": "KV < 0.4 GB -> 5-7",
    "long_16x8k": "KV ~0.5 GB + 8K prefill dequant ~0.27 GB/full layer -> 6-7",
    "cat4_bf16_kv": "32 slots ~1.3 GB KV -> 6-8; 128 slots ~5.4 GB KV -> ~11"
+  },
+  "review_round": {
+   "P_vs_R": "P R R P in one hold per set: lq 96, mix 96, bfcl 128 at 64 slots; Cat-4 300 at 16, 32 and 128 slots; long 16x8K not rerun (P == R: one 16-item call)",
+   "runner_slots": "scripts/benchmark_outcomes.py Cat-4, rolling, batch 32 vs --batch-size 128, A B B A in one hold",
+   "smoke": "8 items, 4 slots, P then R per shape (lq, mix, bfcl, Cat-4)",
+   "saved": "per-step scheduler events (time, kind, slots) in every review-round raw JSON"
   }
  },
  "log": [
   "10:40 EST M5 pre-check: PhysMem 23G used (1.8G wired, 2.5G compressor), vm_stat free+inactive ~10.4 GB; no python processes; lock file present, not held (lsof empty); background apps running (ChatGPT/Codex, Claude, Chrome) - not ours, not stopped; disk 336 GiB free",
   "10:47 mirror lab mirror = git archive f5d4244 (tracked-file sha256 digest a34f64b18b5258df on both hosts); venv via uv sync --extra dev --python 3.13 --offline: Python 3.13.18, MLX 0.32.5, llguidance 1.9.1, tokenizers 0.23.3 (same as the Qwen lab); nothing downloaded",
   "10:49 dry run on the M5 (CPU, nice 15): ids_sha lq 3d24267c63cdff08, mix d6c0098b737eb312, bfcl ff70c6c998aad4b5, long ffe094a99d258a1d = Qwen raw exactly; Qwen-token min/max/mean identical; cat4 300 items ids 587a46f71994705d",
-  "10:50 smoke job (one 98 s hold, 8 items/shape, 4 slots, S then R): 10/10 rc 0, all items valid, S and R scores identical per shape; S engaged 2 admissions (eff refill 4 = slots), R 5 admissions (eff refill 1); rolling=True, mode gpu, no ANE ring, speculative False, kv_i8 True (engine API) / False (runner construction); peaks <= 4.26 GB MLX / 5.31 GB phys (long 8K x 4 slots); watchdog max 5.17 GB; no thermal or performance warning; weights active 3.38 GB",
+  "10:50 smoke job (one 98 s hold, 8 items/shape, 4 slots, S then R): 10/10 rc 0, all items valid, S and R scores identical per shape; S engaged 2 admissions (eff refill 4 = slots), R 5 admissions (eff refill 1) on lq/mix/bfcl/long; Cat-4 smoke R had 2 admissions (4 items per sub-call = 4 slots, no refill possible); rolling=True, mode gpu, no ANE ring, speculative False, kv_i8 True (engine API) / False (runner construction); peaks <= 4.26 GB MLX / 5.31 GB phys (long 8K x 4 slots); watchdog max 5.17 GB; no thermal or performance warning; weights active 3.38 GB",
   "10:52 hold lq: 171.2 s, wait 0.0 s, rc 0",
   "10:55 hold mix: 149.6 s, wait 0.0 s, rc 0",
   "10:57 hold bfcl: 54.4 s, wait 0.0 s, rc 0",
   "10:58 hold long: 120.4 s, wait 0.0 s, rc 0",
   "11:00 hold cat4: 554.0 s, wait 0.0 s, rc 0",
   "11:09 hold cat4b: 149.6 s, wait 0.0 s, rc 0",
-  "11:13 raw JSONs and logs copied back to artifacts/lab/scratch-measure/{raw,logs}; reports via gm-reports.sh / gm-abba.py; runner cross-check matches the harness on 300/300 items"
+  "11:13 raw JSONs and logs copied back to artifacts/lab/scratch-measure/{raw,logs}; reports via gm-reports.sh / gm-abba.py; runner cross-check matches the harness on 300/300 items",
+  "14:59 M5 pre-check: PhysMem 18G used (1.8G wired, 2.8G compressor), 5.7G unused; no python processes; lock not held; background apps (Claude, ChatGPT/Codex, Chrome) as before",
+  "14:58 review round (coordinator, blind review artifacts/lab/scratch-review/REVIEW.md): new arm P = one generate_batch call per wave of `slots` items, waves cut from the engine's own admission order (suffix length descending, stable; checked against run_decode_rolling's order in every R run), so each wave has its own admission, its own slot cache and the tail forced-token drain, and is returned to the caller on completion; per-step scheduler events now saved in every raw JSON. ESTIMATES before the runs: P wall between S and R on every set; P peaks <= R peaks (each wave's cache is sized to that wave; R's to the longest prompt of the call): lq <= 4.9 GB MLX, mix <= 5.6, bfcl <= 4.8, Cat-4 16/32/128 <= 4.6/5.0/7.3, phys <= 8.83 GB (the worst already measured); runner 32 vs 128 A B B A: 128 ~8.8 GB phys, 32 ~6.5 GB. Added GPU time ~20 min in three holds (p1 ~5 min, p2 ~9 min, p3 ~7 min) after a P smoke (~2 min). long 16x8K not rerun: N == slots, so P is the same single 16-item call as R.",
+  "14:59 hold psmoke: 57.5 s, wait 0.0 s, rc 0",
+  "15:01 hold p1: 230.9 s, wait 0.0 s, rc 0",
+  "15:05 hold p2: 587.4 s, wait 0.0 s, rc 0",
+  "15:15 hold p3: 392.1 s, wait 0.0 s, rc 0",
+  "15:22 review-round raw JSONs and logs copied back; P smoke: P token-identical to R at 4 slots on all four shapes; P wave order equal to the engine's doc_order in every R run with N > slots; Cat-4 P at 16 slots ran 96.9 s against an estimate between S (83 s) and R (67 s): profiled from the saved events (per-call overhead 0.8 s in total; decode 74.9 s vs S 60.9 s; 4,900 Early14 drain calls vs 491), cause = the Case-2 tail drain firing for whole 16-slot waves"
  ],
  "host": {
   "chip": "Apple M5",
@@ -67,237 +81,483 @@
   "lab_dir": "lab mirror (git archive f5d4244)",
   "downloaded": "nothing (uv sync --offline from the shared uv cache; model and datasets already cached)"
  },
- "method": "fresh process per run; arms differ only in refill_min handed to run_decode_rolling (S = b_slots, wave mode; R = engine default; R1 = 1; D = engine default cap batch_size=None); paired orders inside one lock hold per set: S R R1 R1 R S (lq, mix), S R R S (bfcl, long, Cat-4 16 and 32), S then D unpaired (Cat-4 128); 2-item untimed warmup through the same path, then mx.reset_peak_memory; wall = generate_batch call(s) only, grammars compiled before timing; quality scored on the first run of each arm with the repo evaluators (evaluate_structured_extraction, evaluate_bfcl_v3, compute_outcome_metrics); repeats checked for token identity; MLX peak after reset, phys = process lifetime peak footprint (includes load); TTFO = first scheduler event after an item's last scheduled step (upper bound by one step, same method in every arm); engine API defaults (kv_i8 auto -> INT8) for lq/mix/bfcl/long, outcome-runner construction (mode gpu, kv_i8=False BF16, mtp off) for Cat-4",
- "bottom_line": "Gemma's rolling default beats static waves (wave mode) on every shape where a refill can happen: 1.06x-1.24x at identical quality and equal memory; equal on the 8K set (16 items in 16 slots, no refill possible). No shape where waves win; no dangerous memory (worst 8.83 GB phys). refill_min=1 is 2-3% slower than the default on both a uniform and the skewed set: KILL.",
+ "method": "Arms: R = rolling default (refill_min=None); S = wave mode (same rolling code, refill only when all slots are free; refill_min=b_slots); P = per-wave calls (one generate_batch call per wave of `slots` items, waves cut from the engine's own admission order; the static batching a caller can actually get); R1 = refill_min=1; D = engine default cap (batch_size=None). Fresh process per run. Paired orders inside one lock hold per set: S R R1 R1 R S (lq, mix), S R R S (bfcl, long, Cat-4 16 and 32), S then D unpaired (Cat-4 128, first round); P R R P per set in the review round (lq, mix, bfcl at 64; Cat-4 at 16, 32, 128); runner 32 vs 128 A B B A. Sample size: two runs per arm per set (one for Cat-4 128 S/D and the D runs), no interval on walls; the direction rests on the deterministic schedule (decode steps and admissions identical across repeats) and on repeat walls within 0.26-1.5%. 2-item untimed warmup through the same path, then mx.reset_peak_memory. Wall = the generate_batch call(s) only; grammars compiled before timing. Quality scored on the first run of each arm with the repo evaluators (evaluate_structured_extraction, evaluate_bfcl_v3, compute_outcome_metrics); quality CIs rest on 0-1 changed items of 96-300, so read them as 'n items changed'. 'Differs' counts token sequences and decoded texts separately. MLX peak is after the reset; phys = OS lifetime peak footprint of the process, which includes model load and the warmup call (weights alone are 3.38 GB of MLX memory). Times: first_return = when the first generate_batch call returns to the caller (the only first-result time a caller can see); visible median = median over items of their call's return time; internal median finish = median of per-item finish times rebuilt from scheduler events (upper bound by one step). Engine API defaults (kv_i8 auto -> INT8) for lq/mix/bfcl/long; outcome-runner construction (mode gpu, kv_i8=False BF16, mtp off) for Cat-4.",
+ "bottom_line": "Rolling is the right default for Gemma on the base M5. Against the static batching a caller can actually get (one generate_batch call per wave, P), rolling is 1.08x-1.46x faster at the same quality (worst paired P - R -0.0005 [-0.0014, +0.0005], 1 item) and the same peak memory (MLX peaks equal to 0.03 GB, physical within 0.13 GB): lq 1.19x, mix 1.19x, BFCL 1.08x, Cat-4 300 1.46x at 16 slots, 1.28x at 32, 1.10x at 128 (two runs per arm each). Against wave mode (same rolling code, refill only when all slots are free, S) the gain is 1.06x-1.24x. The price of rolling is first results: P hands its first wave back 1.5-39.5 s before rolling returns anything (lq 16.2 vs 19.5 s; Cat-4 at 16 slots 8.8 vs 48.3 s), while rolling finishes everything first. 16x8K ties (16 items in 16 slots: one admission, no refill). refill_min=1 is 1.8-2.9% slower than the default at N = 1.5x slots: KILL at that scope. The runner's own Cat-4 at 128 slots is 1.22x faster than its 32-slot setting for +2.4 GB peak, paired.",
  "summary_table": [
   {
    "set": "lq_96",
    "slots": 64,
+   "R_walls_s": {
+    "hold1": [
+     19.759,
+     19.976
+    ],
+    "review_hold": [
+     19.55,
+     19.521
+    ]
+   },
    "S_walls_s": [
     22.997,
     23.188
    ],
-   "R_walls_s": [
-    19.759,
-    19.976
+   "P_walls_s": [
+    23.148,
+    23.238
    ],
-   "speedup": 1.1623,
-   "quality": "0.9403 both; delta 0.0000 [0, 0], 0/0/96; 1 text differs, 0 score change",
-   "mlx_peak_gb_S_R": [
-    4.89,
-    4.89
-   ],
-   "phys_peak_gb_S_R": [
-    5.99,
-    6.0
-   ],
-   "ttfo_s_S_R": [
-    [
-     9.5,
-     9.55
+   "R_over_S": 1.1623,
+   "R_over_P": 1.1873,
+   "quality": "0.9403 in every arm; P - R 0.0000, 0/0/96; differs vs R: S 1 token sequence / 1 decoded text, P 1 / 1",
+   "mlx_peak_gb": {
+    "R": 4.89,
+    "S": 4.89,
+    "P": 4.89
+   },
+   "phys_peak_gb": {
+    "R": 6.03,
+    "S": 5.99,
+    "P": 6.02
+   },
+   "first_return_s": {
+    "R": [
+     19.55,
+     19.52
     ],
-    [
-     9.4,
-     9.54
+    "P": [
+     16.15,
+     16.2
+    ],
+    "S": "= its wall (one call)"
+   },
+   "internal_median_finish_s": {
+    "S": [
+     12.51,
+     12.59
+    ],
+    "R_hold1": [
+     15.2,
+     15.4
+    ],
+    "P": [
+     12.5,
+     12.53
+    ],
+    "R_review": [
+     15.05,
+     15.03
     ]
-   ],
-   "engaged": "rolling=True both; S 2 admissions (64+32, eff refill 64); R 3 admissions (eff refill 16); decode steps 450 vs 299, rows/step 28.7 vs 43.2"
+   },
+   "visible_median_s": {
+    "R": [
+     19.55,
+     19.52
+    ],
+    "P": [
+     16.15,
+     16.2
+    ]
+   },
+   "engaged": "rolling=True everywhere; S 2 admissions, R 3 (eff refill 16), P 2 calls x 1 admission; decode steps S 450, P 414, R 299; Early14 calls S 119, P 342, R 102"
   },
   {
    "set": "mix_96 (skewed 195-5,214 Gemma tokens)",
    "slots": 64,
+   "R_walls_s": {
+    "hold1": [
+     17.237,
+     17.433
+    ],
+    "review_hold": [
+     16.95,
+     17.097
+    ]
+   },
    "S_walls_s": [
     20.206,
     20.303
    ],
-   "R_walls_s": [
-    17.237,
-    17.433
+   "P_walls_s": [
+    20.216,
+    20.464
    ],
-   "speedup": 1.1684,
-   "quality": "0.8205 both; delta 0.0000, 0/0/96; 1 text differs, 0 score change",
-   "mlx_peak_gb_S_R": [
-    5.6,
-    5.6
-   ],
-   "phys_peak_gb_S_R": [
-    6.73,
-    6.77
-   ],
-   "ttfo_s_S_R": [
-    [
-     8.08,
-     8.15
+   "R_over_S": 1.1684,
+   "R_over_P": 1.1949,
+   "quality": "0.8205 in every arm; P - R 0.0000, 0/0/96; differs vs R: S 1 / 0, P 2 / 0",
+   "mlx_peak_gb": {
+    "R": 5.6,
+    "S": 5.6,
+    "P": 5.6
+   },
+   "phys_peak_gb": {
+    "R": 6.76,
+    "S": 6.73,
+    "P": 6.77
+   },
+   "first_return_s": {
+    "R": [
+     16.95,
+     17.1
     ],
-    [
-     8.03,
-     8.17
+    "P": [
+     15.23,
+     15.44
     ]
-   ],
-   "engaged": "S 2 admissions, R 3; decode steps 375 vs 234, rows/step 22.5 vs 35.7"
+   },
+   "internal_median_finish_s": {
+    "S": [
+     12.5,
+     12.6
+    ],
+    "R_hold1": [
+     13.23,
+     13.42
+    ],
+    "P": [
+     12.2,
+     12.39
+    ],
+    "R_review": [
+     12.98,
+     13.13
+    ]
+   },
+   "visible_median_s": {
+    "R": [
+     16.95,
+     17.1
+    ],
+    "P": [
+     15.23,
+     15.44
+    ]
+   },
+   "engaged": "S 2 admissions, R 3, P 2 calls; decode steps S 375, P 342, R 234; Early14 calls S 159, P 352, R 199"
   },
   {
    "set": "bfcl_128",
    "slots": 64,
+   "R_walls_s": {
+    "hold1": [
+     7.831,
+     7.925
+    ],
+    "review_hold": [
+     7.73,
+     7.743
+    ]
+   },
    "S_walls_s": [
     8.429,
     8.297
    ],
-   "R_walls_s": [
-    7.831,
-    7.925
+   "P_walls_s": [
+    8.327,
+    8.334
    ],
-   "speedup": 1.0616,
-   "quality": "0.8203 both; 0/0/128; 0 texts differ",
-   "mlx_peak_gb_S_R": [
-    4.82,
-    4.82
-   ],
-   "phys_peak_gb_S_R": [
-    6.06,
-    6.0
-   ],
-   "ttfo_s_S_R": [
-    [
-     2.54,
-     2.52
+   "R_over_S": 1.0616,
+   "R_over_P": 1.0768,
+   "quality": "0.8203 in every arm; 0/0/128; no token or text differences",
+   "mlx_peak_gb": {
+    "R": 4.82,
+    "S": 4.82,
+    "P": 4.82
+   },
+   "phys_peak_gb": {
+    "R": 6.04,
+    "S": 6.06,
+    "P": 5.97
+   },
+   "first_return_s": {
+    "R": [
+     7.73,
+     7.74
     ],
-    [
-     2.52,
-     2.53
+    "P": [
+     6.18,
+     6.19
     ]
-   ],
-   "engaged": "S 2 admissions, R 5; decode steps 144 vs 102"
+   },
+   "internal_median_finish_s": {
+    "S": [
+     7.42,
+     7.38
+    ],
+    "R_hold1": [
+     5.15,
+     5.25
+    ],
+    "P": [
+     7.43,
+     7.44
+    ],
+    "R_review": [
+     5.08,
+     5.09
+    ]
+   },
+   "visible_median_s": {
+    "R": [
+     7.73,
+     7.74
+    ],
+    "P": [
+     8.33,
+     8.33
+    ]
+   },
+   "engaged": "S 2 admissions, R 5, P 2 calls; decode steps S 144, P 109, R 102; Early14 calls S 72, P 214, R 147"
   },
   {
    "set": "long_16x8K (7,585-8,219 Gemma tokens)",
    "slots": 16,
-   "S_walls_s": [
-    24.066,
-    24.076
-   ],
    "R_walls_s": [
     24.054,
     24.116
    ],
-   "speedup": 0.9994,
-   "quality": "0.9577 both; token-identical",
-   "mlx_peak_gb_S_R": [
-    4.8,
-    4.8
+   "S_walls_s": [
+    24.066,
+    24.076
    ],
-   "phys_peak_gb_S_R": [
-    5.77,
-    5.72
-   ],
-   "ttfo_s_S_R": [
-    [
-     17.41,
-     17.43
+   "P_walls_s": "not run: N == slots, so P is the same single 16-item call as R",
+   "R_over_S": 0.9994,
+   "quality": "0.9577; token-identical",
+   "mlx_peak_gb": {
+    "R": 4.8,
+    "S": 4.8
+   },
+   "phys_peak_gb": {
+    "R": 5.72,
+    "S": 5.77
+   },
+   "internal_median_finish_s": {
+    "S": [
+     19.82,
+     19.84
     ],
-    [
-     17.4,
-     17.45
+    "R": [
+     19.81,
+     19.87
     ]
-   ],
-   "engaged": "1 admission in both (N == slots): identical schedule by construction; doubles as the identical-config noise floor (4 walls within 0.26%)"
+   },
+   "engaged": "1 admission in both arms: identical schedule; doubles as the identical-config noise floor (4 walls within 0.26%)"
   },
   {
-   "set": "cat4_300 (LiquidAI 150 + BFCL 150)",
+   "set": "cat4_300 (LiquidAI 150 + BFCL 150, two sub-calls)",
    "slots": 16,
+   "R_walls_s": {
+    "hold1": [
+     66.936,
+     66.671
+    ],
+    "review_hold": [
+     66.263,
+     66.315
+    ]
+   },
    "S_walls_s": [
     83.427,
     82.23
    ],
-   "R_walls_s": [
-    66.936,
-    66.671
+   "P_walls_s": [
+    96.879,
+    97.016
    ],
-   "speedup": 1.2399,
-   "quality": "S_obj 0.8834 vs 0.8830; delta -0.0004 [-0.0011, +0.0004], 0/1/299, sign p 1.0; 5 texts differ",
-   "mlx_peak_gb_S_R": [
-    4.61,
-    4.51
-   ],
-   "phys_peak_gb_S_R": [
-    6.09,
-    5.94
-   ],
-   "ttfo_s_S_R": [
-    [
-     5.22,
-     5.1
-    ],
-    [
-     5.07,
-     5.09
+   "R_over_S": 1.2399,
+   "R_over_P": 1.4625,
+   "quality": "S_obj R 0.8830, S 0.8834, P 0.8834; P - R +0.0004 [-0.0004, +0.0011], 1/0/299; differs vs R: S 5 token sequences / 2 decoded texts, P 8 / 3",
+   "mlx_peak_gb": {
+    "R": 4.51,
+    "S": 4.61,
+    "P": 4.51
+   },
+   "phys_peak_gb": {
+    "R": 5.98,
+    "S": 6.09,
+    "P": 5.97
+   },
+   "first_return_s": {
+    "R": "48.33, 48.40 (LiquidAI sub-call); all at 66.3",
+    "P": [
+     8.83,
+     8.87
     ]
-   ],
-   "engaged": "S 20 admissions (10 waves per sub-call), R 68 (eff refill 4); decode steps 2,438 vs 1,756"
+   },
+   "internal_median_finish_s": {
+    "S": [
+     61.01,
+     60.44
+    ],
+    "R_hold1": [
+     51.31,
+     51.24
+    ],
+    "P": [
+     69.95,
+     70.07
+    ],
+    "R_review": [
+     50.89,
+     50.96
+    ]
+   },
+   "visible_median_s": {
+    "R": [
+     66.26,
+     66.32
+    ],
+    "P": [
+     71.68,
+     71.81
+    ]
+   },
+   "engaged": "S 20 admissions, R 68 (eff refill 4), P 20 calls; decode steps S 2,438, P 1,700, R 1,756; Early14 calls S 491, P 4,900, R 174"
   },
   {
    "set": "cat4_300",
    "slots": 32,
+   "R_walls_s": {
+    "hold1": [
+     51.969,
+     51.965
+    ],
+    "review_hold": [
+     51.769,
+     51.728
+    ]
+   },
    "S_walls_s": [
     62.472,
     62.387
    ],
-   "R_walls_s": [
-    51.969,
-    51.965
+   "P_walls_s": [
+    66.251,
+    65.954
    ],
-   "speedup": 1.2013,
-   "quality": "S_obj 0.8827 vs 0.8832; delta +0.0005 [-0.0005, +0.0014], 1/0/299; 6 texts differ",
-   "mlx_peak_gb_S_R": [
-    4.99,
-    4.98
-   ],
-   "phys_peak_gb_S_R": [
-    6.48,
-    6.48
-   ],
-   "ttfo_s_S_R": [
-    [
-     6.71,
-     6.72
-    ],
-    [
-     6.74,
-     6.75
+   "R_over_S": 1.2013,
+   "R_over_P": 1.2774,
+   "quality": "S_obj R 0.8832, S 0.8827, P 0.8827; P - R -0.0005 [-0.0014, +0.0005], 0/1/299; differs vs R: S 6 / 1, P 5 / 2",
+   "mlx_peak_gb": {
+    "R": 4.98,
+    "S": 4.99,
+    "P": 4.95
+   },
+   "phys_peak_gb": {
+    "R": 6.48,
+    "S": 6.48,
+    "P": 6.35
+   },
+   "first_return_s": {
+    "R": "37.98, 37.98 (LiquidAI sub-call); all at 51.7",
+    "P": [
+     11.15,
+     11.24
     ]
-   ],
-   "engaged": "S 10 admissions, R 32 (eff refill 8); decode steps 1,371 vs 929"
+   },
+   "internal_median_finish_s": {
+    "S": [
+     48.35,
+     48.3
+    ],
+    "R_hold1": [
+     41.93,
+     41.94
+    ],
+    "P": [
+     49.64,
+     49.43
+    ],
+    "R_review": [
+     41.77,
+     41.76
+    ]
+   },
+   "visible_median_s": {
+    "R": [
+     51.77,
+     51.73
+    ],
+    "P": [
+     52.61,
+     52.39
+    ]
+   },
+   "engaged": "S 10 admissions, R 32 (eff refill 8), P 10 calls; decode steps S 1,371, P 1,166, R 929; Early14 calls S 599, P 1,621, R 261"
   },
   {
    "set": "cat4_300",
    "slots": 128,
+   "R_walls_s": {
+    "hold1_D_single": [
+     42.383
+    ],
+    "review_hold": [
+     42.543,
+     42.433
+    ]
+   },
    "S_walls_s": [
     46.401
    ],
-   "R_walls_s": [
-    42.383
+   "P_walls_s": [
+    46.919,
+    46.634
    ],
-   "speedup": 1.0948,
-   "quality": "S_obj 0.8835 vs 0.8833; delta -0.0003 [-0.0008, +0.0003], 0/1/299",
-   "mlx_peak_gb_S_R": [
-    7.34,
-    7.34
-   ],
-   "phys_peak_gb_S_R": [
-    8.79,
-    8.83
-   ],
-   "ttfo_s_S_R": [
-    [
-     18.41
-    ],
-    [
-     18.18
+   "R_over_S": "1.0948 (single runs, S before D, not ABBA)",
+   "R_over_P": 1.1009,
+   "quality": "S_obj R 0.8833, P 0.8835; P - R +0.0003 [-0.0003, +0.0008], 1/0/299; differs vs R: P 7 / 4",
+   "mlx_peak_gb": {
+    "R": 7.34,
+    "S": 7.34,
+    "P": 7.34
+   },
+   "phys_peak_gb": {
+    "R": 8.78,
+    "S": 8.79,
+    "P": 8.85
+   },
+   "first_return_s": {
+    "R": "29.59, 29.50 (LiquidAI sub-call); all at 42.5",
+    "P": [
+     26.25,
+     26.01
     ]
-   ],
-   "engaged": "128 + 22 per sub-call in both; R = engine default cap (D), refill 32; single runs, S then D (not ABBA): indicative only"
+   },
+   "internal_median_finish_s": {
+    "S": [
+     40.41
+    ],
+    "D": [
+     36.51
+    ],
+    "P": [
+     40.46,
+     40.16
+    ],
+    "R_review": [
+     36.69,
+     36.57
+    ]
+   },
+   "visible_median_s": {
+    "R": [
+     42.54,
+     42.43
+    ],
+    "P": [
+     45.82,
+     45.55
+    ]
+   },
+   "engaged": "R and S: 128 + 22 per sub-call; P 4 calls (128 + 22 per sub-call); decode steps S 557, P 505, R 394; Early14 calls S 484, P 780, R 412"
   }
  ],
+ "per_wave_findings": {
+  "speed": "P is slower than rolling on every set (R/P 1.08-1.46x) and slower than wave mode too (from the earlier hold, R-normalised: P/R 1.19 vs S/R 1.16 on lq, 1.19 vs 1.17 mix, 1.08 vs 1.06 bfcl, 1.46 vs 1.24 Cat-4 16, 1.28 vs 1.20 Cat-4 32; R itself drifted -1.8% to +0.3% between those holds). So wave mode was not handicapped by missing the tail drain: the drain costs time.",
+  "tail_drain": "the Case-2 tail forced-token drain (speculative.py 1852-1863) fires in every P call once its only admission is done and <= 24 slots are live; at 16 slots that is the whole wave. P issued 4,900 Early14 calls on Cat-4 at 16 slots (S 491, R 174), mostly 1-3 rows each, and its decode took 74.9 s vs S 60.9 s despite fewer decode steps (1,700 vs 2,438). Prompts past 512 private tokens drain one token per call (speculative.py 1662-1673, swa_cap 512 = window), which makes each drain a loop of tiny forwards.",
+  "memory": "equal, measured: MLX peaks identical to 0.03 GB and physical within 0.13 GB between P and R on every set. The peak is set by the first cohort's prefill on top of the weights; the slot KV for E2B (1 KV head) is too small for per-wave cache sizing to show.",
+  "first_results": "P returns its first wave well before rolling returns anything: lq 16.2 vs 19.5 s (64 of 96 items), mix 15.3 vs 17.0, bfcl 6.2 vs 7.7, Cat-4 8.8 vs 48.3 s at 16 slots, 11.2 vs 38.0 at 32, 26.1 vs 29.5 at 128. Caller-visible median: P earlier on lq (16.2 vs 19.5) and mix (15.3 vs 17.0), later on bfcl (8.3 vs 7.7) and Cat-4 at 16 (71.7 vs 66.3) and 128 (45.7 vs 42.5), about equal at 32 (52.5 vs 51.7).",
+  "order_check": "P's waves are cut from the order run_decode_rolling admits in (suffix length descending, stable); the harness's computed order equalled the engine's doc_order in every R run with N > slots (lq, mix, bfcl, Cat-4 16/32/128 sub-calls)"
+ },
  "default_cap_runs_D": {
   "note": "batch_size=None -> 128-slot cap -> B_slots = N for these sets: one admission, i.e. the same schedule as a single static wave; single unpaired runs after each set's ABBA",
   "lq_96": {
@@ -305,6 +565,7 @@
    "wall_s": 20.218,
    "vs_R64": "0.983x",
    "ttfo_s": 12.81,
+   "internal_median_s": 15.3,
    "mlx_peak_gb": 5.14,
    "phys_peak_gb": 6.26,
    "score": 0.9403
@@ -314,6 +575,7 @@
    "wall_s": 17.476,
    "vs_R64": "0.992x",
    "ttfo_s": 8.81,
+   "internal_median_s": 12.58,
    "mlx_peak_gb": 6.28,
    "phys_peak_gb": 7.47,
    "score": 0.8205
@@ -323,13 +585,15 @@
    "wall_s": 7.728,
    "vs_R64": "1.019x",
    "ttfo_s": 3.78,
+   "internal_median_s": 4.88,
    "mlx_peak_gb": 5.26,
    "phys_peak_gb": 6.48,
    "score": 0.8203
   }
  },
+ "runner_slots_note": "Cat-4 through scripts/benchmark_outcomes.py itself, rolling, batch 32 (its setting on <36 GB hosts) vs --batch-size 128, A B B A in one hold: 51.78 / 51.80 s vs 42.62 / 42.60 s = 1.215x; peak footprint 6.38 / 6.34 vs 8.73 / 8.71 GB (+2.36 GB), MLX peak 4.98 vs 7.34 GB; S_obj 0.883166 vs 0.883258, paired +0.0001 [-0.0008, +0.0010], 1/1/298; repeats score-identical; all PASS. Measurement only: no default changed (details in runner_slots_32_vs_128).",
  "q3_refill_min_1": {
-  "verdict": "KILL",
+  "verdict": "KILL at the measured scope: base M5, 64 slots, lq 96 and mix 96 (N = 1.5x slots), two runs per arm per set",
   "lq_96_64": {
    "R_walls_s": [
     19.759,
@@ -342,9 +606,12 @@
    "R1_vs_R": 0.9716,
    "admissions": "3 vs 28",
    "prefill_sec": "8.91-9.07 vs 9.22-9.33",
+   "decode_sec": "10.81-10.87 vs 11.13-11.15",
    "decode_steps": "299 vs 293",
+   "llm_steps": "302 vs 321",
+   "early14_calls": "102 vs 134",
    "rows_per_step": "43.2 vs 43.9",
-   "quality": "identical (0/0/96, 1-2 texts differ)"
+   "quality": "identical (0/0/96); 1 token sequence, 0 decoded texts differ"
   },
   "mix_96_64": {
    "R_walls_s": [
@@ -358,27 +625,41 @@
    "R1_vs_R": 0.9823,
    "admissions": "3 vs 26",
    "prefill_sec": "8.46-8.61 vs 8.83-8.88",
+   "decode_sec": "8.72-8.76 vs 8.73-8.74",
    "decode_steps": "234 vs 232",
    "rows_per_step": "35.7 vs 36.2",
-   "quality": "identical (0/0/96)"
+   "quality": "identical (0/0/96); 2 token sequences, 0 decoded texts differ"
   },
-  "mechanism": "single-document refill cohorts prefill at group size 1 (+0.3 s prefill per set) while the extra decode occupancy buys almost nothing (rows/step +0.5..0.7, 2-6 fewer steps); same direction and mechanism as the M4 Pro refill_min=8 kill, now measured on the base M5, at refill_min=1, and on a skewed multi-schema mix",
-  "limit": "horizon is short (N = 1.5x slots, as in the Qwen sets); refill_min=1 at N >> slots (e.g. Cat-4 150 items in 16 slots) was not run"
+  "pairs": "all 4 run pairs slower: +3.2%, +2.7% (lq), +2.2%, +1.4% (mix); +2.9% / +1.8% on the means; identical-config noise floor 0.26%",
+  "mechanism": "single-document refill cohorts prefill at group size 1 (+0.3 s prefill per set) and each admission adds a step (on lq ~25 extra admission steps, decode +0.30 s), while the extra decode occupancy is worth little (rows/step +0.5..0.7, 2-6 fewer decode steps); same direction as the M4 Pro refill_min=8 kill",
+  "not_covered": "N >> slots (for example Cat-4's 150 items per call in 16 slots) and the Cat-4 / Skew4096 shapes where fast-qwen3 recorded its refill_min=1 wins (CHANGELOG.md:46)"
  },
- "q2_verdict": "Rolling is the right default on every shape measured. It is faster wherever a refill can happen (lq 1.16x, mix 1.17x, bfcl 1.06x, Cat-4 1.24x at 16 / 1.20x at 32 / 1.09x at 128 unpaired), never slower (8K set 0.999x, identical schedule), with quality inside noise (worst -0.0004 [-0.0011, +0.0004]) and 0 loops / 0 length caps in every arm. Memory is not dangerous on 24 GB: arms differ by <= 0.15 GB (shared slot cache by construction), worst peak 7.34 GB MLX / 8.83 GB phys at Cat-4 128 slots with the runner's BF16 KV, watchdog max 8.67 GB, host free never below 6.3 GB, no thermal or performance warning. Time to first finished item does not move with rolling (both arms admit the same first cohort); a bigger first cohort does (128-slot default cap: +0.7 to +3.3 s TTFO, +0.25-0.7 GB, wall within 2% of 64 slots).",
+ "q2_verdict": "Rolling is the right default on every shape measured, and static never wins on time. Against per-wave calls (P), the static batching a caller can build today, rolling is 1.08x (BFCL) to 1.46x (Cat-4 at 16 slots) faster, with the same quality and, measured, the same peak memory; against wave mode (same rolling code, refill only when all slots are free) it is 1.06x-1.24x, and wave mode's 'equal memory' and 'equal first finished item' were true by construction (one shared slot cache; same first cohort). Wave mode skips the tail forced-token drain in all but its last wave; that turned out to help it, not handicap it: the drain costs P up to 4,900 Early14 calls. The 8K set ties because 16 items fill 16 slots. What static does win is first results: a caller making per-wave calls gets the first wave 1.5-39 s before rolling returns, and on lq and mix the caller-visible median is 1.7-3.4 s earlier; on BFCL and Cat-4 at 16 and 128 slots it is later. Memory is not dangerous on 24 GB: worst peak 7.34 GB MLX / 8.85 GB phys (Cat-4 at 128 slots, BF16 KV), watchdog maximum 8.75 GB, host free never below 6.2 GB, no thermal or performance warning in any run.",
  "cross_checks": {
   "item_identity": "ids_sha and per-item Qwen-token counts equal the Qwen lab raw files for lq 96/96, mix 96/96, bfcl 128/128, long 16/16",
-  "runner": "scripts/benchmark_outcomes.py run --tier tier1 --packages fast-gemma4 --extra-args='--categories 4' (rolling, batch 32): S_obj 0.883166, 300/300, wall 51.69 s, MLX peak 4.98 GB, peak footprint 6.39 GB, PASS; per-item effective scores identical to the harness R@32 run on 300/300 items (harness 51.97 s, S_obj 0.883166)",
-  "engaged_path": "S admissions == ceil(N/slots) per call in every S run (lq 2, mix 2, bfcl 2, Cat-4 10/20); rolling=True, mode gpu, no ANE ring, speculative False in every run",
+  "runner": "scripts/benchmark_outcomes.py Cat-4 (rolling, batch 32): S_obj 0.883166, 300/300, wall 51.69 s, MLX peak 4.98 GB, peak footprint 6.39 GB, PASS; per-item effective scores identical to the harness R@32 run on 300/300 items; the A B B A pair reproduced 51.78 / 51.80 s and the same scores",
+  "engaged_path": "S admissions == ceil(N/slots) per call in every S run; P made one admission per call; rolling=True, mode gpu, no ANE ring, speculative False in every run; P wave order equal to the engine's doc_order in every R run with N > slots",
   "repeats": "every arm's two runs token-identical (0 token diffs)",
-  "noise_floor": "long_16 S/R identical schedule: 4 walls 24.054-24.116 s (0.26% spread)"
+  "noise_floor": "long_16 S/R identical schedule: 4 walls 24.054-24.116 s (0.26% spread); R across holds hours apart drifted -1.8% to +0.3%, so cross-hold ratios are indicative only and every speed claim above is within one hold"
  },
- "safety": "watchdog 17 GB / 1.5 GB free: 0 kills, max 8.665 GB, min host free 6.35 GB; pmset therm: no thermal, performance or CPU power warning recorded in any run; quiescence: transient mdworker (13% CPU) during lq S1 and long R2, photoanalysisd during one smoke run; background apps (ChatGPT/Codex, Claude, Chrome) left running",
+ "safety": "watchdog 17 GB / 1.5 GB free over 80 watched runs: 0 kills, max 8.747 GB, min host free 6.22 GB; pmset therm: no thermal, performance or CPU power warning in any run; quiescence: transient mdworker (13% CPU) during lq S1 and long R2, photoanalysisd during one smoke run; background apps (ChatGPT/Codex, Claude, Chrome) left running",
  "ideas_not_run": [
   {
-   "idea": "Runner batch for fast-gemma4 on <36 GB hosts: 32 -> 128 (engine default cap)",
-   "evidence_here": "Cat-4 300 at 128 slots 42.4 s vs 52.0 s at 32 (1.23x) at +2.4 GB phys (8.83 vs 6.48), S_obj 0.8833 vs 0.8832; single unpaired runs",
-   "record": "runner sets 32 in ce8f639 (2026-11-21) with no stated reason; package README's 300-task row says 'max_b_slots=128 on 24 GB' (4.98 GB)"
+   "idea": "Runner batch for fast-gemma4 on <36 GB hosts: 32 -> 128 (the engine's own cap)",
+   "evidence_here": "paired A B B A through the runner: 1.215x faster, +2.36 GB peak footprint (8.72 GB), S_obj +0.0001",
+   "record": "the runner sets 32 in ce8f639 (2026-11-21) with no stated reason; not changed here"
+  },
+  {
+   "idea": "Fix or re-measure the package README's 300-task row",
+   "record": "README says 'Batched rolling scheduler (max_b_slots=128 on 24 GB)' at 4.98 GB; 4.98 GB is the 32-slot MLX peak measured here (4.98), not 128 slots (7.34)"
+  },
+  {
+   "idea": "Mark CHANGELOG.md:45 '1.29x uniform / 1.11x skewed' as unreceipted or point it here",
+   "record": "no receipt, workload or baseline found (git log -S finds only daba9cf, a merge commit); this receipt finds no uniform-over-skewed gap (lq 1.19x, mix 1.19x vs per-wave calls)"
+  },
+  {
+   "idea": "Gate or rework the tail forced-token drain",
+   "record": "registry Scheduler Micro-Tweaks row killed mid-run drain (-7.1%, M4 Pro); here the Case-2 tail drain (<= 24 live slots once no docs are pending) cost per-wave calls up to 4,900 Early14 calls at 16 slots, and prompts past 512 private tokens drain one token per call (speculative.py 1662-1673). Rolling at <= 24 slots after its last admission takes the same path. Not tested with the drain off."
   },
   {
    "idea": "refill_min=1 at long horizons (N >> slots)",
@@ -391,21 +672,94 @@
   {
    "idea": "Rolling peak at the 128-slot default with 8K prompts and BF16 KV",
    "record": "unmeasured; arithmetic ~12 GB (128 x (8.6K x 6 KiB + 6 MiB) KV + 3.4 GB weights + transients)"
-  },
-  {
-   "idea": "Mark the CHANGELOG.md:45 '1.29x uniform / 1.11x skewed' Gemma rolling claim as unreceipted or point it here",
-   "record": "no receipt found; this receipt measures 1.06-1.24x vs wave mode"
   }
  ],
  "not_verified": [
-  "a true static Gemma path: none exists for per-document grammars, so S is wave mode on the rolling kernels; a static path with per-wave KV sizing could use less KV than measured here (bounded by the slot KV, <= ~1.9 GB INT8 on these sets)",
-  "Cat-4 at 128 slots: one run per arm, S before D, not ABBA",
-  "the D (default cap) runs are single and unpaired",
+  "a static path inside one call with per-wave KV sizing and no tail drain: none exists; P is the closest a caller can get, S isolates only the refill policy",
+  "S against P in one hold: they were measured hours apart and compared through R (which drifted -1.8% to +0.3% between holds)",
+  "Cat-4 at 128 slots S and the D runs: single unpaired runs",
   "refill_min=8 on the M5 (optional arm, not run)",
-  "TTFO is reconstructed from scheduler events, not from a per-item timestamp inside the engine (upper bound by one decode step)",
-  "no token-level logit check of the 1-7 texts that differ between arms per set (all have zero or near-zero score change; the Qwen lab found such flips to be near ties)",
+  "internal finish times are rebuilt from scheduler events, not timestamped inside the engine (upper bound by one decode step)",
+  "no token-level logit check of the 0-8 token sequences per set that differ between arms (0-4 decoded texts; zero or one-item score change)",
+  "the drain-off counterfactual (how much of P's loss is the tail drain alone)",
   "no M4 Pro run (rules: no model loads there)"
  ],
+ "runner_slots_32_vs_128": {
+  "order": "A(32) B(128) B(128) A(32), one hold, fresh runner per run",
+  "A_b32": {
+   "walls_s": [
+    51.775,
+    51.797
+   ],
+   "s_obj": [
+    0.883166,
+    0.883166
+   ],
+   "batch_size": [
+    32,
+    32
+   ],
+   "mlx_peak_gb": [
+    4.9772,
+    4.9772
+   ],
+   "peak_footprint_gb": [
+    6.3803,
+    6.3442
+   ],
+   "gate": [
+    "PASS",
+    "PASS"
+   ],
+   "repeat_loops": [
+    0,
+    0
+   ],
+   "repeat_identical_scores": true
+  },
+  "B_b128": {
+   "walls_s": [
+    42.619,
+    42.597
+   ],
+   "s_obj": [
+    0.883258,
+    0.883258
+   ],
+   "batch_size": [
+    128,
+    128
+   ],
+   "mlx_peak_gb": [
+    7.3448,
+    7.3448
+   ],
+   "peak_footprint_gb": [
+    8.7311,
+    8.7148
+   ],
+   "gate": [
+    "PASS",
+    "PASS"
+   ],
+   "repeat_loops": [
+    0,
+    0
+   ],
+   "repeat_identical_scores": true
+  },
+  "speedup_b128_vs_b32": 1.2154,
+  "paired_delta_b128_minus_b32": 0.0001,
+  "paired_delta_95ci": [
+   -0.0008,
+   0.001
+  ],
+  "items_up_down_tied": [
+   1,
+   1,
+   298
+  ]
+ },
  "rolling_vs_wave_mode": {
   "bfcl_64": {
    "n_items": 128,
@@ -432,7 +786,6 @@
       128
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 0,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       4.8215,
@@ -492,6 +845,20 @@
      ],
      "kv_i8": [
       "True"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      8.429,
+      8.297
+     ],
+     "visible_p50_s": [
+      null,
+      null
+     ],
+     "n_generate_calls": [
+      1,
+      1
      ]
     },
     "R": {
@@ -515,7 +882,6 @@
       128
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 0,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       4.8215,
@@ -575,6 +941,20 @@
      ],
      "kv_i8": [
       "True"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      7.831,
+      7.925
+     ],
+     "visible_p50_s": [
+      null,
+      null
+     ],
+     "n_generate_calls": [
+      1,
+      1
      ]
     },
     "D": {
@@ -597,7 +977,6 @@
       128
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 2,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       5.2622
@@ -646,6 +1025,17 @@
      ],
      "kv_i8": [
       "True"
+     ],
+     "token_seq_diff_vs_base": 2,
+     "decoded_text_diff_vs_base": 1,
+     "first_return_s": [
+      7.728
+     ],
+     "visible_p50_s": [
+      null
+     ],
+     "n_generate_calls": [
+      1
      ]
     }
    }
@@ -674,7 +1064,6 @@
       300
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 0,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       7.3447
@@ -724,6 +1113,17 @@
      ],
      "kv_i8": [
       "False"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      33.327
+     ],
+     "visible_p50_s": [
+      null
+     ],
+     "n_generate_calls": [
+      2
      ]
     },
     "D": {
@@ -746,7 +1146,6 @@
       299
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 7,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       7.3447
@@ -796,6 +1195,17 @@
      ],
      "kv_i8": [
       "False"
+     ],
+     "token_seq_diff_vs_base": 7,
+     "decoded_text_diff_vs_base": 4,
+     "first_return_s": [
+      29.444
+     ],
+     "visible_p50_s": [
+      null
+     ],
+     "n_generate_calls": [
+      2
      ]
     }
    }
@@ -825,7 +1235,6 @@
       300
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 0,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       4.6148,
@@ -886,6 +1295,20 @@
      ],
      "kv_i8": [
       "False"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      58.418,
+      57.887
+     ],
+     "visible_p50_s": [
+      null,
+      null
+     ],
+     "n_generate_calls": [
+      2,
+      2
      ]
     },
     "R": {
@@ -909,7 +1332,6 @@
       299
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 5,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       4.509,
@@ -970,6 +1392,20 @@
      ],
      "kv_i8": [
       "False"
+     ],
+     "token_seq_diff_vs_base": 5,
+     "decoded_text_diff_vs_base": 2,
+     "first_return_s": [
+      48.721,
+      48.677
+     ],
+     "visible_p50_s": [
+      null,
+      null
+     ],
+     "n_generate_calls": [
+      2,
+      2
      ]
     }
    }
@@ -999,7 +1435,6 @@
       300
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 0,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       4.9905,
@@ -1060,6 +1495,20 @@
      ],
      "kv_i8": [
       "False"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      44.583,
+      44.572
+     ],
+     "visible_p50_s": [
+      null,
+      null
+     ],
+     "n_generate_calls": [
+      2,
+      2
      ]
     },
     "R": {
@@ -1083,7 +1532,6 @@
       299
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 6,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       4.9771,
@@ -1144,6 +1592,20 @@
      ],
      "kv_i8": [
       "False"
+     ],
+     "token_seq_diff_vs_base": 6,
+     "decoded_text_diff_vs_base": 1,
+     "first_return_s": [
+      38.16,
+      38.182
+     ],
+     "visible_p50_s": [
+      null,
+      null
+     ],
+     "n_generate_calls": [
+      2,
+      2
      ]
     }
    }
@@ -1173,7 +1635,6 @@
       16
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 0,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       4.8032,
@@ -1233,6 +1694,20 @@
      ],
      "kv_i8": [
       "True"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      24.066,
+      24.076
+     ],
+     "visible_p50_s": [
+      null,
+      null
+     ],
+     "n_generate_calls": [
+      1,
+      1
      ]
     },
     "R": {
@@ -1256,7 +1731,6 @@
       16
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 0,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       4.8032,
@@ -1316,6 +1790,20 @@
      ],
      "kv_i8": [
       "True"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      24.054,
+      24.116
+     ],
+     "visible_p50_s": [
+      null,
+      null
+     ],
+     "n_generate_calls": [
+      1,
+      1
      ]
     }
    }
@@ -1345,7 +1833,6 @@
       96
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 0,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       4.8906,
@@ -1405,6 +1892,20 @@
      ],
      "kv_i8": [
       "True"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      22.997,
+      23.188
+     ],
+     "visible_p50_s": [
+      null,
+      null
+     ],
+     "n_generate_calls": [
+      1,
+      1
      ]
     },
     "R": {
@@ -1428,7 +1929,6 @@
       96
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 1,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       4.8906,
@@ -1488,6 +1988,20 @@
      ],
      "kv_i8": [
       "True"
+     ],
+     "token_seq_diff_vs_base": 1,
+     "decoded_text_diff_vs_base": 1,
+     "first_return_s": [
+      19.759,
+      19.976
+     ],
+     "visible_p50_s": [
+      null,
+      null
+     ],
+     "n_generate_calls": [
+      1,
+      1
      ]
     },
     "R1": {
@@ -1511,7 +2025,6 @@
       96
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 2,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       4.8906,
@@ -1571,6 +2084,20 @@
      ],
      "kv_i8": [
       "True"
+     ],
+     "token_seq_diff_vs_base": 2,
+     "decoded_text_diff_vs_base": 1,
+     "first_return_s": [
+      20.387,
+      20.51
+     ],
+     "visible_p50_s": [
+      null,
+      null
+     ],
+     "n_generate_calls": [
+      1,
+      1
      ]
     },
     "D": {
@@ -1593,7 +2120,6 @@
       96
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 5,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       5.1438
@@ -1642,6 +2168,17 @@
      ],
      "kv_i8": [
       "True"
+     ],
+     "token_seq_diff_vs_base": 5,
+     "decoded_text_diff_vs_base": 2,
+     "first_return_s": [
+      20.218
+     ],
+     "visible_p50_s": [
+      null
+     ],
+     "n_generate_calls": [
+      1
      ]
     }
    }
@@ -1671,7 +2208,6 @@
       96
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 0,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       4.8906,
@@ -1731,6 +2267,20 @@
      ],
      "kv_i8": [
       "True"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      19.759,
+      19.976
+     ],
+     "visible_p50_s": [
+      null,
+      null
+     ],
+     "n_generate_calls": [
+      1,
+      1
      ]
     },
     "R1": {
@@ -1754,7 +2304,6 @@
       96
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 1,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       4.8906,
@@ -1814,6 +2363,20 @@
      ],
      "kv_i8": [
       "True"
+     ],
+     "token_seq_diff_vs_base": 1,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      20.387,
+      20.51
+     ],
+     "visible_p50_s": [
+      null,
+      null
+     ],
+     "n_generate_calls": [
+      1,
+      1
      ]
     }
    }
@@ -1843,7 +2406,6 @@
       96
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 0,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       5.603,
@@ -1903,6 +2465,20 @@
      ],
      "kv_i8": [
       "True"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      20.206,
+      20.303
+     ],
+     "visible_p50_s": [
+      null,
+      null
+     ],
+     "n_generate_calls": [
+      1,
+      1
      ]
     },
     "R": {
@@ -1926,7 +2502,6 @@
       96
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 1,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       5.603,
@@ -1986,6 +2561,20 @@
      ],
      "kv_i8": [
       "True"
+     ],
+     "token_seq_diff_vs_base": 1,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      17.237,
+      17.433
+     ],
+     "visible_p50_s": [
+      null,
+      null
+     ],
+     "n_generate_calls": [
+      1,
+      1
      ]
     },
     "R1": {
@@ -2009,7 +2598,6 @@
       96
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 3,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       5.603,
@@ -2069,6 +2657,20 @@
      ],
      "kv_i8": [
       "True"
+     ],
+     "token_seq_diff_vs_base": 3,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      17.615,
+      17.68
+     ],
+     "visible_p50_s": [
+      null,
+      null
+     ],
+     "n_generate_calls": [
+      1,
+      1
      ]
     },
     "D": {
@@ -2091,7 +2693,6 @@
       96
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 4,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       6.2757
@@ -2140,6 +2741,17 @@
      ],
      "kv_i8": [
       "True"
+     ],
+     "token_seq_diff_vs_base": 4,
+     "decoded_text_diff_vs_base": 1,
+     "first_return_s": [
+      17.476
+     ],
+     "visible_p50_s": [
+      null
+     ],
+     "n_generate_calls": [
+      1
      ]
     }
    }
@@ -2169,7 +2781,6 @@
       96
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 0,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       5.603,
@@ -2229,6 +2840,20 @@
      ],
      "kv_i8": [
       "True"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      17.237,
+      17.433
+     ],
+     "visible_p50_s": [
+      null,
+      null
+     ],
+     "n_generate_calls": [
+      1,
+      1
      ]
     },
     "R1": {
@@ -2252,7 +2877,6 @@
       96
      ],
      "sign_test_p": 1.0,
-     "texts_diff_vs_base": 2,
      "repeat_runs_token_diffs": 0,
      "mlx_peak_gb": [
       5.603,
@@ -2312,6 +2936,1267 @@
      ],
      "kv_i8": [
       "True"
+     ],
+     "token_seq_diff_vs_base": 2,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      17.615,
+      17.68
+     ],
+     "visible_p50_s": [
+      null,
+      null
+     ],
+     "n_generate_calls": [
+      1,
+      1
+     ]
+    }
+   }
+  }
+ },
+ "rolling_vs_per_wave_calls": {
+  "bfcl_64": {
+   "n_items": 128,
+   "baseline": "R",
+   "arms": {
+    "R": {
+     "arm": "R",
+     "walls_s": [
+      7.73,
+      7.743
+     ],
+     "speedup_vs_base": 1.0,
+     "valid": "128/128",
+     "score": 0.8203,
+     "objective_score_e2e": 0.820312,
+     "paired_delta_mean": 0.0,
+     "paired_delta_95ci": [
+      0.0,
+      0.0
+     ],
+     "items_up_down_tied": [
+      0,
+      0,
+      128
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      4.8215,
+      4.8215
+     ],
+     "phys_peak_gb": [
+      6.0389,
+      5.9993
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      2.494,
+      2.494
+     ],
+     "latency_p50_s": [
+      5.08,
+      5.092
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       64,
+       16
+      ]
+     ],
+     "admissions": [
+      5,
+      5
+     ],
+     "expected_waves_if_wave_mode": [
+      2
+     ],
+     "decode_steps": [
+      102,
+      102
+     ],
+     "decode_rows_mean": [
+      32.91,
+      32.91
+     ],
+     "prefill_sec": [
+      3.71,
+      3.72
+     ],
+     "decode_sec": [
+      3.99,
+      3.99
+     ],
+     "kv_i8": [
+      "True"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      7.73,
+      7.743
+     ],
+     "visible_p50_s": [
+      7.73,
+      7.743
+     ],
+     "n_generate_calls": [
+      1,
+      1
+     ]
+    },
+    "P": {
+     "arm": "P",
+     "walls_s": [
+      8.327,
+      8.334
+     ],
+     "speedup_vs_base": 0.9287,
+     "valid": "128/128",
+     "score": 0.8203,
+     "objective_score_e2e": 0.820312,
+     "paired_delta_mean": 0.0,
+     "paired_delta_95ci": [
+      0.0,
+      0.0
+     ],
+     "items_up_down_tied": [
+      0,
+      0,
+      128
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      4.8215,
+      4.8215
+     ],
+     "phys_peak_gb": [
+      5.9712,
+      5.9747
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      2.499,
+      2.495
+     ],
+     "latency_p50_s": [
+      7.426,
+      7.435
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       64,
+       16
+      ]
+     ],
+     "admissions": [
+      2,
+      2
+     ],
+     "expected_waves_if_wave_mode": [
+      1,
+      1
+     ],
+     "decode_steps": [
+      109,
+      109
+     ],
+     "decode_rows_mean": [
+      23.93,
+      23.93
+     ],
+     "prefill_sec": [
+      3.69,
+      3.68
+     ],
+     "decode_sec": [
+      4.59,
+      4.6
+     ],
+     "kv_i8": [
+      "True"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      6.177,
+      6.187
+     ],
+     "visible_p50_s": [
+      8.327,
+      8.334
+     ],
+     "n_generate_calls": [
+      2,
+      2
+     ]
+    }
+   }
+  },
+  "cat4_128": {
+   "n_items": 300,
+   "baseline": "R",
+   "arms": {
+    "R": {
+     "arm": "R",
+     "walls_s": [
+      42.543,
+      42.433
+     ],
+     "speedup_vs_base": 1.0,
+     "valid": "300/300",
+     "score": 0.8833,
+     "objective_score_e2e": 0.883258,
+     "paired_delta_mean": 0.0,
+     "paired_delta_95ci": [
+      0.0,
+      0.0
+     ],
+     "items_up_down_tied": [
+      0,
+      0,
+      300
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      7.3447,
+      7.3447
+     ],
+     "phys_peak_gb": [
+      8.7457,
+      8.7845
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      18.332,
+      18.268
+     ],
+     "latency_p50_s": [
+      36.687,
+      36.569
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       128,
+       32
+      ]
+     ],
+     "admissions": [
+      4,
+      4
+     ],
+     "expected_waves_if_wave_mode": [
+      2,
+      2
+     ],
+     "decode_steps": [
+      394,
+      394
+     ],
+     "decode_rows_mean": [
+      62.11,
+      62.11
+     ],
+     "prefill_sec": [
+      22.88,
+      22.8
+     ],
+     "decode_sec": [
+      19.47,
+      19.44
+     ],
+     "kv_i8": [
+      "False"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      29.586,
+      29.504
+     ],
+     "visible_p50_s": [
+      42.543,
+      42.433
+     ],
+     "n_generate_calls": [
+      2,
+      2
+     ]
+    },
+    "P": {
+     "arm": "P",
+     "walls_s": [
+      46.919,
+      46.634
+     ],
+     "speedup_vs_base": 0.9083,
+     "valid": "300/300",
+     "score": 0.8835,
+     "objective_score_e2e": 0.883536,
+     "paired_delta_mean": 0.0003,
+     "paired_delta_95ci": [
+      -0.0003,
+      0.0008
+     ],
+     "items_up_down_tied": [
+      1,
+      0,
+      299
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      7.3447,
+      7.3447
+     ],
+     "phys_peak_gb": [
+      8.8482,
+      8.7698
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      18.39,
+      18.159
+     ],
+     "latency_p50_s": [
+      40.455,
+      40.161
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       22,
+       5
+      ],
+      [
+       128,
+       32
+      ]
+     ],
+     "admissions": [
+      4,
+      4
+     ],
+     "expected_waves_if_wave_mode": [
+      1,
+      1,
+      1,
+      1
+     ],
+     "decode_steps": [
+      505,
+      505
+     ],
+     "decode_rows_mean": [
+      46.43,
+      46.43
+     ],
+     "prefill_sec": [
+      22.84,
+      22.58
+     ],
+     "decode_sec": [
+      23.83,
+      23.82
+     ],
+     "kv_i8": [
+      "False"
+     ],
+     "token_seq_diff_vs_base": 7,
+     "decoded_text_diff_vs_base": 4,
+     "first_return_s": [
+      26.25,
+      26.009
+     ],
+     "visible_p50_s": [
+      45.824,
+      45.546
+     ],
+     "n_generate_calls": [
+      4,
+      4
+     ]
+    }
+   }
+  },
+  "cat4_16": {
+   "n_items": 300,
+   "baseline": "R",
+   "arms": {
+    "R": {
+     "arm": "R",
+     "walls_s": [
+      66.263,
+      66.315
+     ],
+     "speedup_vs_base": 1.0,
+     "valid": "300/300",
+     "score": 0.883,
+     "objective_score_e2e": 0.883027,
+     "paired_delta_mean": 0.0,
+     "paired_delta_95ci": [
+      0.0,
+      0.0
+     ],
+     "items_up_down_tied": [
+      0,
+      0,
+      300
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      4.509,
+      4.509
+     ],
+     "phys_peak_gb": [
+      5.9756,
+      5.9616
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      5.043,
+      5.059
+     ],
+     "latency_p50_s": [
+      50.893,
+      50.956
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       16,
+       4
+      ]
+     ],
+     "admissions": [
+      68,
+      68
+     ],
+     "expected_waves_if_wave_mode": [
+      10,
+      10
+     ],
+     "decode_steps": [
+      1756,
+      1756
+     ],
+     "decode_rows_mean": [
+      14.49,
+      14.49
+     ],
+     "prefill_sec": [
+      22.11,
+      22.16
+     ],
+     "decode_sec": [
+      44.06,
+      44.07
+     ],
+     "kv_i8": [
+      "False"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      48.332,
+      48.398
+     ],
+     "visible_p50_s": [
+      66.263,
+      66.315
+     ],
+     "n_generate_calls": [
+      2,
+      2
+     ]
+    },
+    "P": {
+     "arm": "P",
+     "walls_s": [
+      96.879,
+      97.016
+     ],
+     "speedup_vs_base": 0.6838,
+     "valid": "300/300",
+     "score": 0.8834,
+     "objective_score_e2e": 0.883397,
+     "paired_delta_mean": 0.0004,
+     "paired_delta_95ci": [
+      -0.0004,
+      0.0011
+     ],
+     "items_up_down_tied": [
+      1,
+      0,
+      299
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      4.5102,
+      4.5102
+     ],
+     "phys_peak_gb": [
+      5.9349,
+      5.9709
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      5.292,
+      5.323
+     ],
+     "latency_p50_s": [
+      69.952,
+      70.074
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       6,
+       1
+      ],
+      [
+       16,
+       4
+      ]
+     ],
+     "admissions": [
+      20,
+      20
+     ],
+     "expected_waves_if_wave_mode": [
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1
+     ],
+     "decode_steps": [
+      1700,
+      1700
+     ],
+     "decode_rows_mean": [
+      8.71,
+      8.71
+     ],
+     "prefill_sec": [
+      21.6,
+      21.65
+     ],
+     "decode_sec": [
+      74.9,
+      74.99
+     ],
+     "kv_i8": [
+      "False"
+     ],
+     "token_seq_diff_vs_base": 8,
+     "decoded_text_diff_vs_base": 3,
+     "first_return_s": [
+      8.833,
+      8.871
+     ],
+     "visible_p50_s": [
+      71.68,
+      71.805
+     ],
+     "n_generate_calls": [
+      20,
+      20
+     ]
+    }
+   }
+  },
+  "cat4_32": {
+   "n_items": 300,
+   "baseline": "R",
+   "arms": {
+    "R": {
+     "arm": "R",
+     "walls_s": [
+      51.769,
+      51.728
+     ],
+     "speedup_vs_base": 1.0,
+     "valid": "300/300",
+     "score": 0.8832,
+     "objective_score_e2e": 0.883166,
+     "paired_delta_mean": 0.0,
+     "paired_delta_95ci": [
+      0.0,
+      0.0
+     ],
+     "items_up_down_tied": [
+      0,
+      0,
+      300
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      4.9771,
+      4.9771
+     ],
+     "phys_peak_gb": [
+      6.4798,
+      6.4126
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      6.715,
+      6.751
+     ],
+     "latency_p50_s": [
+      41.772,
+      41.757
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       32,
+       8
+      ]
+     ],
+     "admissions": [
+      32,
+      32
+     ],
+     "expected_waves_if_wave_mode": [
+      5,
+      5
+     ],
+     "decode_steps": [
+      929,
+      929
+     ],
+     "decode_rows_mean": [
+      27.01,
+      27.01
+     ],
+     "prefill_sec": [
+      22.29,
+      22.26
+     ],
+     "decode_sec": [
+      29.37,
+      29.37
+     ],
+     "kv_i8": [
+      "False"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      37.977,
+      37.978
+     ],
+     "visible_p50_s": [
+      51.769,
+      51.728
+     ],
+     "n_generate_calls": [
+      2,
+      2
+     ]
+    },
+    "P": {
+     "arm": "P",
+     "walls_s": [
+      66.251,
+      65.954
+     ],
+     "speedup_vs_base": 0.7829,
+     "valid": "300/300",
+     "score": 0.8827,
+     "objective_score_e2e": 0.88269,
+     "paired_delta_mean": -0.0005,
+     "paired_delta_95ci": [
+      -0.0014,
+      0.0005
+     ],
+     "items_up_down_tied": [
+      0,
+      1,
+      299
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      4.9471,
+      4.9471
+     ],
+     "phys_peak_gb": [
+      6.325,
+      6.3547
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      6.656,
+      6.735
+     ],
+     "latency_p50_s": [
+      49.64,
+      49.429
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       22,
+       5
+      ],
+      [
+       32,
+       8
+      ]
+     ],
+     "admissions": [
+      10,
+      10
+     ],
+     "expected_waves_if_wave_mode": [
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1
+     ],
+     "decode_steps": [
+      1166,
+      1166
+     ],
+     "decode_rows_mean": [
+      17.83,
+      17.83
+     ],
+     "prefill_sec": [
+      22.02,
+      21.78
+     ],
+     "decode_sec": [
+      43.96,
+      43.91
+     ],
+     "kv_i8": [
+      "False"
+     ],
+     "token_seq_diff_vs_base": 5,
+     "decoded_text_diff_vs_base": 2,
+     "first_return_s": [
+      11.149,
+      11.235
+     ],
+     "visible_p50_s": [
+      52.614,
+      52.393
+     ],
+     "n_generate_calls": [
+      10,
+      10
+     ]
+    }
+   }
+  },
+  "lq_64": {
+   "n_items": 96,
+   "baseline": "R",
+   "arms": {
+    "R": {
+     "arm": "R",
+     "walls_s": [
+      19.55,
+      19.521
+     ],
+     "speedup_vs_base": 1.0,
+     "valid": "96/96",
+     "score": 0.9403,
+     "objective_score_e2e": 0.940291,
+     "paired_delta_mean": 0.0,
+     "paired_delta_95ci": [
+      0.0,
+      0.0
+     ],
+     "items_up_down_tied": [
+      0,
+      0,
+      96
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      4.8906,
+      4.8906
+     ],
+     "phys_peak_gb": [
+      5.98,
+      6.0274
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      9.361,
+      9.337
+     ],
+     "latency_p50_s": [
+      15.053,
+      15.025
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       64,
+       16
+      ]
+     ],
+     "admissions": [
+      3,
+      3
+     ],
+     "expected_waves_if_wave_mode": [
+      2
+     ],
+     "decode_steps": [
+      299,
+      299
+     ],
+     "decode_rows_mean": [
+      43.18,
+      43.18
+     ],
+     "prefill_sec": [
+      8.85,
+      8.82
+     ],
+     "decode_sec": [
+      10.67,
+      10.66
+     ],
+     "kv_i8": [
+      "True"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      19.55,
+      19.521
+     ],
+     "visible_p50_s": [
+      19.55,
+      19.521
+     ],
+     "n_generate_calls": [
+      1,
+      1
+     ]
+    },
+    "P": {
+     "arm": "P",
+     "walls_s": [
+      23.148,
+      23.238
+     ],
+     "speedup_vs_base": 0.8423,
+     "valid": "96/96",
+     "score": 0.9403,
+     "objective_score_e2e": 0.940291,
+     "paired_delta_mean": 0.0,
+     "paired_delta_95ci": [
+      0.0,
+      0.0
+     ],
+     "items_up_down_tied": [
+      0,
+      0,
+      96
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      4.8906,
+      4.8906
+     ],
+     "phys_peak_gb": [
+      6.018,
+      6.009
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      9.348,
+      9.35
+     ],
+     "latency_p50_s": [
+      12.497,
+      12.532
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       32,
+       8
+      ],
+      [
+       64,
+       16
+      ]
+     ],
+     "admissions": [
+      2,
+      2
+     ],
+     "expected_waves_if_wave_mode": [
+      1,
+      1
+     ],
+     "decode_steps": [
+      414,
+      414
+     ],
+     "decode_rows_mean": [
+      30.27,
+      30.27
+     ],
+     "prefill_sec": [
+      8.83,
+      8.82
+     ],
+     "decode_sec": [
+      14.26,
+      14.36
+     ],
+     "kv_i8": [
+      "True"
+     ],
+     "token_seq_diff_vs_base": 1,
+     "decoded_text_diff_vs_base": 1,
+     "first_return_s": [
+      16.148,
+      16.203
+     ],
+     "visible_p50_s": [
+      16.148,
+      16.203
+     ],
+     "n_generate_calls": [
+      2,
+      2
+     ]
+    }
+   }
+  },
+  "mix_64": {
+   "n_items": 96,
+   "baseline": "R",
+   "arms": {
+    "R": {
+     "arm": "R",
+     "walls_s": [
+      16.95,
+      17.097
+     ],
+     "speedup_vs_base": 1.0,
+     "valid": "96/96",
+     "score": 0.8205,
+     "objective_score_e2e": 0.820485,
+     "paired_delta_mean": 0.0,
+     "paired_delta_95ci": [
+      0.0,
+      0.0
+     ],
+     "items_up_down_tied": [
+      0,
+      0,
+      96
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      5.603,
+      5.603
+     ],
+     "phys_peak_gb": [
+      6.7591,
+      6.7542
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      7.878,
+      8.004
+     ],
+     "latency_p50_s": [
+      12.984,
+      13.129
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       64,
+       16
+      ]
+     ],
+     "admissions": [
+      3,
+      3
+     ],
+     "expected_waves_if_wave_mode": [
+      2
+     ],
+     "decode_steps": [
+      234,
+      234
+     ],
+     "decode_rows_mean": [
+      35.71,
+      35.71
+     ],
+     "prefill_sec": [
+      8.3,
+      8.43
+     ],
+     "decode_sec": [
+      8.59,
+      8.62
+     ],
+     "kv_i8": [
+      "True"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      16.95,
+      17.097
+     ],
+     "visible_p50_s": [
+      16.95,
+      17.097
+     ],
+     "n_generate_calls": [
+      1,
+      1
+     ]
+    },
+    "P": {
+     "arm": "P",
+     "walls_s": [
+      20.216,
+      20.464
+     ],
+     "speedup_vs_base": 0.8369,
+     "valid": "96/96",
+     "score": 0.8205,
+     "objective_score_e2e": 0.820485,
+     "paired_delta_mean": 0.0,
+     "paired_delta_95ci": [
+      0.0,
+      0.0
+     ],
+     "items_up_down_tied": [
+      0,
+      0,
+      96
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      5.603,
+      5.603
+     ],
+     "phys_peak_gb": [
+      6.7697,
+      6.7479
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      7.864,
+      8.024
+     ],
+     "latency_p50_s": [
+      12.197,
+      12.387
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       32,
+       8
+      ],
+      [
+       64,
+       16
+      ]
+     ],
+     "admissions": [
+      2,
+      2
+     ],
+     "expected_waves_if_wave_mode": [
+      1,
+      1
+     ],
+     "decode_steps": [
+      342,
+      342
+     ],
+     "decode_rows_mean": [
+      23.69,
+      23.69
+     ],
+     "prefill_sec": [
+      8.24,
+      8.45
+     ],
+     "decode_sec": [
+      11.91,
+      11.95
+     ],
+     "kv_i8": [
+      "True"
+     ],
+     "token_seq_diff_vs_base": 2,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      15.23,
+      15.436
+     ],
+     "visible_p50_s": [
+      15.23,
+      15.436
+     ],
+     "n_generate_calls": [
+      2,
+      2
      ]
     }
    }
