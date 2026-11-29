@@ -27,6 +27,7 @@ from fast_shared.grammar import gather_topk_stats_mlx, try_sample_topk_row
 
 from .grammar import GrammarHelper, sample_unconstrained
 from .model import FastGemma4Model, safe_argmax_with_nan_guard
+from .per_doc_grammar import compute_rolling_doc_order
 
 
 def build_ngram_table(
@@ -1167,11 +1168,7 @@ def run_decode_rolling(
         ane_cohort_size=ane_cohort_size,
     )
 
-    doc_order = (
-        sorted(range(N), key=lambda d: -len(suf_list[d]))
-        if (sort_by_length and N > B_slots)
-        else list(range(N))
-    )
+    doc_order = compute_rolling_doc_order(suf_list, b_slots=B_slots, sort_by_length=sort_by_length)
 
     new_to_old = model.new_to_old
     gen_toks: list[list[int]] = [[] for _ in range(N)]

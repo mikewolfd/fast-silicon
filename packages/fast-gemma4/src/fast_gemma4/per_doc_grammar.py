@@ -118,7 +118,10 @@ def compute_rolling_doc_order(
     b_slots: int = 256,
     sort_by_length: bool = True,
 ) -> list[int]:
-    """Compute exact admission order matching `fast_gemma4.speculative.run_decode_rolling`."""
+    """Admission order of `fast_gemma4.speculative.run_decode_rolling`, which calls this.
+
+    Longest suffix first (ties keep input order) only when there are more documents than slots; otherwise input order.
+    """
     n_docs = len(suf_ids_list)
     if n_docs == 0:
         return []
