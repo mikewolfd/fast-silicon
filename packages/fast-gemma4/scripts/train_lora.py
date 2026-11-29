@@ -117,13 +117,6 @@ def build_length_bucketed_batches(
     return batches
 
 
-def _host_ram_gib() -> float:
-    try:
-        return (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024.0**3)
-    except Exception:
-        return 0.0
-
-
 def compute_safe_memory_limit_gb(
     requested_gb: float | None,
     host_ram_gib: float,
@@ -288,6 +281,7 @@ def main() -> int:
     from mlx_lm.tuner.lora import LoRALinear
     from mlx_lm.tuner.utils import linear_to_lora_layers, print_trainable_parameters
     from mlx_lm.utils import load_model
+    from fast_shared.hw_check import host_phys_memory_gib
     from fast_gemma4.lora_accel import (
         CompiledOptimizerStep,
         build_packed_groups,
@@ -309,7 +303,7 @@ def main() -> int:
     )
 
     # GPU memory is wired and cannot be paged out, so clamp cleanly to host RAM & Metal recommended working set.
-    host_ram = _host_ram_gib()
+    host_ram = host_phys_memory_gib(default=0.0)
     if args.base_snap is None:
         args.base_snap = _resolve_default_base_snap(qlora_8bit=args.qlora_8bit, host_ram_gib=host_ram)
 

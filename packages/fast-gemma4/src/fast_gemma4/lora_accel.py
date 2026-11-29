@@ -35,6 +35,8 @@ import mlx.nn as nn
 import mlx.optimizers as optim
 from mlx.utils import tree_flatten, tree_map, tree_unflatten
 
+from fast_shared.hw_check import host_phys_memory_gib
+
 MASK_NEG_VAL = -65504.0
 
 
@@ -892,7 +894,7 @@ def recommended_packed_use_ckpt(
     host_ram_gb: float | None = None,
 ) -> bool:
     """Return True when packed token count exceeds the host RAM checkpoint-free safe budget (`<=1024` on <=28 GB)."""
-    eff_ram = _detect_host_ram_gib() if host_ram_gb is None else float(host_ram_gb)
+    eff_ram = host_phys_memory_gib(default=0.0) if host_ram_gb is None else float(host_ram_gb)
     if eff_ram > 0.0 and eff_ram <= 28.0:
         return int(bin_tokens) > 1024
     return int(bin_tokens) > 2048
@@ -1023,13 +1025,6 @@ _MULTIMODAL_TENSOR_MARKERS: tuple[str, ...] = (
 )
 
 
-def _detect_host_ram_gib() -> float:
-    try:
-        return (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024.0**3)
-    except Exception:
-        return 0.0
-
-
 def _is_multimodal_tensor_key(key: str) -> bool:
     return any(key.startswith(m) or f".{m}." in key or key.endswith(f".{m}") for m in _MULTIMODAL_TENSOR_MARKERS)
 
@@ -1048,7 +1043,7 @@ def compute_effective_ckpt_tokens(
         return int(requested_ckpt_tokens)
     if not qlora_8bit:
         return int(default_bf16)
-    ram = float(_detect_host_ram_gib() if host_ram_gib is None else host_ram_gib)
+    ram = float(host_phys_memory_gib(default=0.0) if host_ram_gib is None else host_ram_gib)
     if 0.0 < ram < 36.0:
         return int(default_qlora_low_ram)
     return int(default_qlora_high_ram)

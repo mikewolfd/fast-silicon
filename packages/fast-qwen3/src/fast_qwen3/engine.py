@@ -7,7 +7,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import gc
 import json
-import os
 from pathlib import Path
 import threading
 import time
@@ -28,6 +27,7 @@ from fast_shared.grammar import (
     try_sample_topk_row,
     validate_json_against_schema,
 )
+from fast_shared.hw_check import host_phys_memory_bytes
 from fast_shared.kv_quant import KVMode, normalize_kv_mode
 from fast_shared.pld_drafter import PromptLookupDrafter, filter_drafts_with_grammar
 from fast_shared.prefix_tree import (
@@ -192,10 +192,7 @@ class FastQwen3Engine:
         self._vision_model: Any | None = None
         self._memory_governor = LiveMemoryGovernor(min_b_slots=1)
 
-        try:
-            host_ram_bytes = int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
-        except Exception:
-            host_ram_bytes = 24 * (1 << 30)
+        host_ram_bytes = host_phys_memory_bytes(default=24 * (1 << 30))
         self._is_low_ram: bool = 0 < host_ram_bytes <= (32 * (1 << 30))
         try:
             from fast_shared.hw_check import supports_apple10_nax

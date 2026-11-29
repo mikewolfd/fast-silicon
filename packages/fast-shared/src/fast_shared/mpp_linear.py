@@ -8,7 +8,7 @@ from typing import Any, Callable
 import mlx.core as mx
 import mlx.nn as nn
 
-from .hw_check import supports_apple10_nax
+from .hw_check import host_phys_memory_bytes, supports_apple10_nax
 from .kv_quant import SpecBucketedLinearGroup
 from . import metal_mpp_int8 as _metal_mpp_int8
 from .metal_mpp_int8 import (
@@ -36,10 +36,7 @@ def resolve_mpp_env_bool(name: str) -> bool | None:
 
 
 def _default_pack_budgets() -> tuple[int, int]:
-    try:
-        host_ram_bytes = int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
-    except Exception:
-        host_ram_bytes = 24 * (1 << 30)
+    host_ram_bytes = host_phys_memory_bytes(default=24 * (1 << 30))
     if 0 < host_ram_bytes <= 32 * (1 << 30):
         return int(0.28 * host_ram_bytes), int(0.15 * host_ram_bytes)
     return int(0.35 * host_ram_bytes), int(0.12 * host_ram_bytes)

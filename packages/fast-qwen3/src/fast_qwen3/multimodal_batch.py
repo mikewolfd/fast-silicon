@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import inspect
-import os
 import time
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
@@ -25,6 +24,7 @@ from fast_shared.grammar import (
     safe_argmax_1d,
     sample_unconstrained,
 )
+from fast_shared.hw_check import host_phys_memory_gib
 from fast_shared.kv_quant import KVMode
 from fast_shared.qwen35_vision import compute_mrope_positions, precompute_mrope_trig
 from fast_shared.vision_preprocess import QwenVisionInputs, build_qwen_vision_inputs, load_image
@@ -41,8 +41,8 @@ from .multimodal_rolling import (
 
 
 def host_phys_memory_gb() -> float:
-    """Return physical unified memory size in GiB."""
-    return (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024.0**3)
+    """Return physical unified memory size in GiB (raises if `sysconf` fails)."""
+    return host_phys_memory_gib()
 
 
 def default_wave_token_budget() -> int:

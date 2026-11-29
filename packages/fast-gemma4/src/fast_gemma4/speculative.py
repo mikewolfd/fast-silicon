@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import collections
-import os
 import queue
 import threading
 import time
@@ -59,6 +58,7 @@ from fast_shared.grammar import (
     apply_loop_breaker_penalties_1d as _apply_repeat_penalties_row,
     compute_loop_breaker_penalties as _repeated_4gram_penalties,
 )
+from fast_shared.hw_check import host_phys_memory_gib
 
 _REPEAT_4GRAM_BREAKER_DEFAULT: bool = True
 _REPEAT_4GRAM_WINDOW: int = 96
@@ -68,10 +68,8 @@ _REPEAT_4GRAM_PENALTY: float = 8.0
 
 
 def _host_ram_gib() -> float:
-    try:
-        return (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024.0**3)
-    except Exception:
-        return 0.0
+    """Host RAM in GiB, or 0.0 (unknown) when `sysconf` fails."""
+    return host_phys_memory_gib(default=0.0)
 
 
 def should_auto_dual_mlp_q4(

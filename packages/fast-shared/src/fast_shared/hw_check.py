@@ -237,6 +237,31 @@ def _probe_mem_bytes() -> int:
     return 0
 
 
+def host_phys_memory_bytes(default: int | None = None) -> int:
+    """Physical RAM as `SC_PAGE_SIZE * SC_PHYS_PAGES`, read without a subprocess.
+
+    Engines read this at construction and in per-batch gates, so unlike `_probe_mem_bytes()` it never shells out
+    to `sysctl`. The caller owns the failure policy and thresholds: with no `default` a failing `os.sysconf` raises,
+    otherwise `default` is returned.
+    """
+    try:
+        return int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
+    except Exception:
+        if default is None:
+            raise
+        return default
+
+
+def host_phys_memory_gib(default: float | None = None) -> float:
+    """`host_phys_memory_bytes()` in GiB (`1024**3`), with the same failure policy."""
+    try:
+        return host_phys_memory_bytes() / (1024.0**3)
+    except Exception:
+        if default is None:
+            raise
+        return default
+
+
 def _probe_metal_device_caps() -> dict[str, bool | None]:
     """Query MTLDevice GPU family and placement-sparse support via ObjC runtime.
 
@@ -1165,6 +1190,8 @@ __all__ = [
     "extract_coreml_compute_plan_ops",
     "format_hardware_summary",
     "format_hardware_warning",
+    "host_phys_memory_bytes",
+    "host_phys_memory_gib",
     "main",
     "parse_version_tuple",
     "preflight_silicon_env",

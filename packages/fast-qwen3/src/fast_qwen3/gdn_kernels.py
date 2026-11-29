@@ -7,6 +7,8 @@ from typing import Any
 
 import mlx.core as mx
 
+from fast_shared.hw_check import host_phys_memory_gib
+
 from .kernels import dequantize_gdn_state_int8
 
 VALID_GDN_STATE_MODES: tuple[str, ...] = ("fp32", "bf16", "int8_blk32")
@@ -23,10 +25,7 @@ _STATE_MODE_ALIASES: dict[str, str] = {
 
 
 def _host_phys_memory_gb() -> float:
-    try:
-        return (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024.0**3)
-    except Exception:
-        return 24.0
+    return host_phys_memory_gib(default=24.0)
 
 
 def normalize_gdn_state_mode(mode: str) -> str:
