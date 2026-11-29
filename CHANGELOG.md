@@ -4,6 +4,11 @@ All notable changes to `fast-silicon` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased] - 2026-11-29
+
+### Changed
+- **`scripts/benchmark_outcomes.py` Category 3/4 batch per engine on hosts under 36 GB:** `fast-gemma4` runs both categories at `128` and stock `mlx_vlm` (`public-gemma4`) runs Category 4 at `64` and Category 3 at `32`, from paired runs on the 24 GB Base M5 ([receipt](docs/benchmarks/m5-runner-batch-20261129.json)). Hosts with 36 GB or more keep `64` for both. One table (`_outcome_llm_batch`) chooses the batch. The stock adapter no longer clamps on its own: it used to cut anything above `32` on hosts of 28.5 GB or less, which `--batch-size` could not lift. Stock records now carry the batch the adapter used in `diagnostics.batch_size`, as `fast-gemma4` records already did. An explicit `--batch-size` still wins; the stock arm is capped at `64` on every host. M5 Category 3/4 rows recorded before this change ran both engines at `32`.
+
 ## [Unreleased] - 2026-11-27
 
 ### Added

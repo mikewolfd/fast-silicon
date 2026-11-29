@@ -629,7 +629,12 @@ def _parse_extra_flags(extra_args: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--mmlu-max-tokens", type=int, default=256)
     p.add_argument("--kev-quant", choices=("auto", "w8", "bf16"), default="w8")
     p.add_argument("--batch-docs", type=int, default=8)
-    p.add_argument("--batch-size", type=int, default=None)
+    p.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Generation batch for every engine and category; overrides the per-engine default (stock Gemma capped at 64)",
+    )
     p.add_argument("--categories", default="all")
     p.add_argument("--no-llguidance", action="store_true")
     p.add_argument("--mlx-cache-limit-mb", type=int, help="Cap the isolated MLX worker allocation cache, in MiB")
@@ -2015,6 +2020,44 @@ def _compile_required_grammars(
     return grammars
 
 
+# Category 3/4 batch for the Gemma pair on hosts under 36 GB, from paired A B B A runs of this runner on the base M5
+# (24 GB): docs/benchmarks/m5-runner-batch-20261129.json. fast-gemma4 at 128 vs 32: Cat 3 1.58x, Cat 4 1.22x, scores
+# within noise, peak 8.7 GB physical. Stock mlx_vlm at 64 vs 32: Cat 4 1.06x at the same score (96 gains nothing);
+# Cat 3 1.35x but 5 of 435 items lost and 5 more repeat loops, so its Cat 3 stays 32. Both ran 32 here before.
+_GEMMA_UNDER_36GB_BATCH: dict[tuple[str, int], int] = {
+    ("fast-gemma4", 3): 128,
+    ("fast-gemma4", 4): 128,
+    ("public-gemma4", 3): 32,
+    ("public-gemma4", 4): 64,
+}
+# Largest batch handed to the stock Gemma adapter on any host, `--batch-size` included.
+_STOCK_GEMMA_MAX_BATCH = 64
+
+
+def _outcome_llm_batch(pkg_name: str, category: int, host_mem_gb: float, requested: int | None) -> int:
+    """Category 3/4 generation batch for one engine and category: `--batch-size` if given, else the host default.
+
+    Only the Gemma pair under 36 GB reads the measured table; 36 GB+ hosts and hosts whose memory probe reported
+    nothing (0) keep the defaults they had before it. The stock Gemma arm is capped at `_STOCK_GEMMA_MAX_BATCH`.
+    """
+    under_36 = 0 < host_mem_gb < 36.0
+    if requested is not None:
+        batch = int(requested)
+    elif pkg_name in ("fast-gemma4", "public-gemma4"):
+        batch = _GEMMA_UNDER_36GB_BATCH[(pkg_name, category)] if under_36 else (64 if host_mem_gb >= 36.0 else 32)
+    elif pkg_name in ("fast-qwen3", "public-qwen3.5", "coreai-qwen3.5-4b"):
+        batch = 16 if under_36 else 32
+    elif pkg_name in ("fast-gpt-oss", "public-gpt-oss"):
+        batch = 8 if under_36 else 16
+    else:
+        batch = 16
+    if pkg_name in ("fast-gpt-oss", "public-gpt-oss") and under_36:
+        batch = min(batch, 8)
+    if pkg_name == "public-gemma4":
+        batch = min(max(1, batch), _STOCK_GEMMA_MAX_BATCH)
+    return batch
+
+
 def _run_llm_worker(
     pkg_name: str,
     *,
@@ -2051,18 +2094,10 @@ def _run_llm_worker(
     pub_llm: Any = None
     ltok: Any = None
     eff_label = config_label
-    if extra.batch_size is not None:
-        batch_sz = int(extra.batch_size)
-    elif pkg_name in ("fast-gemma4", "public-gemma4"):
-        batch_sz = 64 if host_mem_gb >= 36.0 else 32
-    elif pkg_name in ("fast-qwen3", "public-qwen3.5", "coreai-qwen3.5-4b"):
-        batch_sz = 16 if 0 < host_mem_gb < 36.0 else 32
-    elif pkg_name in ("fast-gpt-oss", "public-gpt-oss"):
-        batch_sz = 8 if 0 < host_mem_gb < 36.0 else 16
-    else:
-        batch_sz = 16
-    if pkg_name in ("fast-gpt-oss", "public-gpt-oss") and 0 < host_mem_gb < 36.0:
-        batch_sz = min(batch_sz, 8)
+    cat_batch = {cat: _outcome_llm_batch(pkg_name, cat, host_mem_gb, extra.batch_size) for cat in (3, 4)}
+    # The same for both categories on every engine except the stock Gemma arm, which gets its batch per call.
+    batch_sz = max(cat_batch.values())
+    engaged_batch: dict[int, int] = {}
     use_mtp = bool(extra.mtp_drafter or extra.mtp_drafter_path)
 
     if pkg_name == "fast-gemma4":
@@ -2181,9 +2216,11 @@ def _run_llm_worker(
         reasoning_budget: int | None = None,
         enable_thinking: bool = False,
         thinking_budget: int | None = None,
+        category: int | None = None,
     ) -> tuple[list[str], list[str], list[list[int]], dict[str, Any]]:
         if not prompts:
             return [], [], [], {"completion_tokens": 0, "mask_fallbacks": 0}
+        bsz = batch_sz if category is None else cat_batch[category]
         if pub_llm is not None:
             pub_kw: dict[str, Any] = {
                 "system_prompt": system_prompt,
@@ -2193,7 +2230,13 @@ def _run_llm_worker(
             }
             if reasoning_budget is not None and accepts_kwarg(pub_llm.generate_fn, "reasoning_budget"):
                 pub_kw["reasoning_budget"] = int(reasoning_budget)
-            return pub_llm.generate_fn(prompts, **pub_kw)
+            if pkg_name == "public-gemma4":
+                pub_kw["batch_size"] = bsz
+            pub_res = pub_llm.generate_fn(prompts, **pub_kw)
+            # Record the batch the stock adapter reports it chunked by, so a clamp inside it shows in the receipt.
+            if pkg_name == "public-gemma4" and category is not None and pub_res[3].get("batch_size") is not None:
+                engaged_batch[category] = max(engaged_batch.get(category, 0), int(pub_res[3]["batch_size"]))
+            return pub_res
         if pkg_name == "openai-chat":
             texts: list[str] = []
             reasons: list[str] = []
@@ -2251,7 +2294,7 @@ def _run_llm_worker(
             "per_doc_grammars": safe_grammars,
             "max_tokens": eff_max_tokens,
             "temperature": 0.0,
-            "batch_size": min(batch_sz, len(prompts)),
+            "batch_size": min(bsz, len(prompts)),
         }
         if pkg_name == "fast-gpt-oss":
             if reasoning_effort is not None:
@@ -2325,6 +2368,7 @@ def _run_llm_worker(
             # 3A: IFBench (+ IFEval in Tier-2)
             ifb_txt, ifb_fr, ifb_ids, ifb_st = _generate_batch(
                 [it["prompt"] for it in ifb_items],
+                category=3,
                 max_tokens=256 if smoke else (1024 if pkg_name == "fast-qwen3" else 512),
                 reasoning_effort="low",
                 reasoning_budget=192,
@@ -2341,6 +2385,7 @@ def _run_llm_worker(
             if ife_items:
                 ife_txt, ife_fr, ife_ids, ife_st = _generate_batch(
                     [it["prompt"] for it in ife_items],
+                    category=3,
                     max_tokens=256 if smoke else (1024 if pkg_name == "fast-qwen3" else 512),
                     reasoning_effort="low",
                     reasoning_budget=192,
@@ -2358,6 +2403,7 @@ def _run_llm_worker(
             mm_use_thinking = pkg_name == "fast-gemma4"
             mm_txt, mm_fr, mm_ids, mm_st = _generate_batch(
                 [_format_mmlu_prompt(it) for it in mm_items],
+                category=3,
                 max_tokens=int(getattr(extra, "mmlu_max_tokens", 256)),
                 reasoning_effort="low",
                 reasoning_budget=64,
@@ -2375,6 +2421,7 @@ def _run_llm_worker(
             # 3C: MATH-500 (+ LiveBench-Reasoning in Tier-2)
             math_txt, math_fr, math_ids, math_st = _generate_batch(
                 [_format_math_prompt(it) for it in math_items],
+                category=3,
                 max_tokens=512 if smoke else 1536,
                 reasoning_effort="low",
                 reasoning_budget=384,
@@ -2391,6 +2438,7 @@ def _run_llm_worker(
             if lb_items:
                 lb_txt, lb_fr, lb_ids, lb_st = _generate_batch(
                     [it["prompt"] for it in lb_items],
+                    category=3,
                     max_tokens=1536,
                     reasoning_effort="low",
                     reasoning_budget=384,
@@ -2423,6 +2471,8 @@ def _run_llm_worker(
                 "finish_length_count": tot_fin_len,
                 "device_guard_tripped": guard_tripped,
             }
+            if 3 in engaged_batch:
+                diag3["batch_size"] = engaged_batch[3]
             if pub_llm is not None:
                 _merge_daemon_telemetry(mem3, diag3, pub_llm.telemetry())
             pending_records.append(
@@ -2475,6 +2525,7 @@ def _run_llm_worker(
                 lq_schemas = [it["schema"] for it in lq_items] if use_llg else None
                 lq_txt, lq_fr, lq_ids, lq_st = _generate_batch(
                     lq_prompts,
+                    category=4,
                     system_prompt="Extract fields strictly from the document as compact JSON matching the schema.",
                     per_doc_schemas=lq_schemas,
                     max_tokens=256 if smoke else 512,
@@ -2495,6 +2546,7 @@ def _run_llm_worker(
                 bf_schemas = [build_bfcl_response_schema(it["functions"]) for it in bfcl_items] if use_llg else None
                 bf_txt, bf_fr, bf_ids, bf_st = _generate_batch(
                     bf_prompts,
+                    category=4,
                     system_prompt="Select matching tool calls or return empty tool_calls if none apply. Output raw JSON only.",
                     per_doc_schemas=bf_schemas,
                     max_tokens=192 if smoke else 384,
@@ -2535,6 +2587,8 @@ def _run_llm_worker(
                 }
                 if model_settings:
                     diag4.update(model_settings, json_layout=extra.gemma_json_layout if use_llg else None)
+                if 4 in engaged_batch:
+                    diag4["batch_size"] = engaged_batch[4]
                 if pub_llm is not None:
                     _merge_daemon_telemetry(mem4, diag4, pub_llm.telemetry())
                 pending_records.append(

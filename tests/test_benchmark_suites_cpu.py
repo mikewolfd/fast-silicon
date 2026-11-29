@@ -160,6 +160,105 @@ def test_required_generation_grammar_failure_identifies_the_item() -> None:
     assert seen == [None, False, False, True]
 
 
+def test_outcome_llm_batch_policy_by_host_engine_and_category() -> None:
+    pick = _load_script("outcome_batch_policy", "benchmark_outcomes.py")._outcome_llm_batch
+    gemma_pair = ("fast-gemma4", "public-gemma4")
+    # Under 36 GB (docs/benchmarks/m5-runner-batch-20261129.json): fast-gemma4 128; stock 32 on Cat 3, 64 on Cat 4.
+    for gb in (24.0, 28.5, 35.9):
+        assert [pick("fast-gemma4", cat, gb, None) for cat in (3, 4)] == [128, 128]
+        assert [pick("public-gemma4", cat, gb, None) for cat in (3, 4)] == [32, 64]
+    # 36 GB and more were not measured and keep 64; a failed memory probe (0) keeps 32.
+    for gb in (36.0, 48.0, 128.0):
+        assert {pick(pkg, cat, gb, None) for pkg in gemma_pair for cat in (3, 4)} == {64}
+    assert {pick(pkg, cat, 0.0, None) for pkg in gemma_pair for cat in (3, 4)} == {32}
+    # An explicit --batch-size wins; only the stock arm is capped, at 64 on every host. (Before, hosts at 28.5 GB
+    # or less cut stock requests to 32 inside the adapter, which also overrode any default above 32.)
+    for gb in (0.0, 24.0, 28.5, 36.0, 48.0):
+        for cat in (3, 4):
+            assert pick("fast-gemma4", cat, gb, 200) == 200
+            assert pick("public-gemma4", cat, gb, 16) == 16
+            assert pick("public-gemma4", cat, gb, 64) == 64
+            assert pick("public-gemma4", cat, gb, 200) == 64
+    # Other engines keep their category-independent defaults and the gpt-oss clamp.
+    for cat in (3, 4):
+        assert [pick("fast-qwen3", cat, gb, None) for gb in (0.0, 24.0, 48.0)] == [32, 16, 32]
+        assert [pick("public-gpt-oss", cat, gb, None) for gb in (0.0, 24.0, 48.0)] == [16, 8, 16]
+        assert pick("fast-gpt-oss", cat, 24.0, 32) == 8 and pick("fast-gpt-oss", cat, 48.0, 32) == 32
+        assert pick("coreai-gemma4", cat, 24.0, None) == 16
+
+
+def test_gemma_pair_batch_reaches_engine_and_stock_adapter_by_category_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = _load_script("gemma_pair_batch_worker", "benchmark_outcomes.py")
+    monkeypatch.setattr(out, "FourBucketMemoryProbe", lambda **_kw: None)
+    monkeypatch.setattr(out, "DeviceMemoryGuard", lambda: SimpleNamespace(arm=lambda: None, check=lambda: (True, None)))
+    monkeypatch.setattr(out, "_memory_4bucket_dict", lambda _p: {"combined_with_model_mapped_gb": 2.0})
+
+    def _items(n: int, **fields: Any) -> list[dict[str, Any]]:
+        return [{"id": f"x{i}", **fields} for i in range(n)]
+
+    def _scored(items: list[Any], *_a: Any, **_k: Any) -> dict[str, Any]:
+        n = len(items)
+        keys = ("prompt_loose_acc", "exact_accuracy", "verified_accuracy", "grounded_field_f1", "valid_schema_rate", "overall_ast_acc", "abstention_acc")
+        return {**dict.fromkeys(keys, 1.0), "repeat_4gram_rate": 0.0, "repeat_loop_count": 0, "per_item_valid": [True] * n, "per_item_scores": [1.0] * n}
+
+    monkeypatch.setattr(out, "load_ifbench_test", lambda **_kw: _items(150, prompt="p", instruction_id_list=[], kwargs=[]))
+    monkeypatch.setattr(out, "load_mmlu_redux", lambda **_kw: _items(150))
+    monkeypatch.setattr(out, "load_math_500", lambda **_kw: _items(150))
+    monkeypatch.setattr(out, "load_liquidai_extraction", lambda **_kw: _items(200, schema={}))
+    monkeypatch.setattr(out, "load_bfcl_v3", lambda **_kw: _items(200, functions=[]))
+    monkeypatch.setattr(out, "load_jsonschemabench", lambda **_kw: [])
+    monkeypatch.setattr(out, "evaluate_jsonschemabench_compiler", lambda *_a, **_k: {"compile_success_rate": 1.0, "gct_p50_ms": 0.0})
+    for name in ("_format_mmlu_prompt", "_format_math_prompt", "_format_liquidai_prompt", "_format_bfcl_prompt"):
+        monkeypatch.setattr(out, name, lambda _it: "p")
+    for name in ("evaluate_instruction_following", "evaluate_mmlu_redux", "evaluate_math_500", "evaluate_structured_extraction", "evaluate_bfcl_v3"):
+        monkeypatch.setattr(out, name, _scored)
+
+    calls: list[tuple[str, int]] = []
+
+    class _FakeEng:
+        tokenizer = SimpleNamespace(llguidance_tokenizer=lambda: None)
+        model = SimpleNamespace(model_dir=tmp_path, vocab_size=1000)
+
+        def generate_batch(self, prompts: list[str], **kw: Any) -> Any:
+            calls.append(("fast-gemma4", kw["batch_size"]))
+            items = [SimpleNamespace(text="ok", finish_reason="stop", token_ids=[1]) for _ in prompts]
+            return SimpleNamespace(items=items, stats={"completion_tokens": len(prompts)})
+
+        def close(self) -> None:
+            pass
+
+    def _stock_gen(prompts: list[str], *, batch_size: int, **_kw: Any) -> Any:
+        calls.append(("public-gemma4", batch_size))
+        return ["ok"] * len(prompts), ["stop"] * len(prompts), [[1]] * len(prompts), {"completion_tokens": len(prompts), "batch_size": batch_size}
+
+    import fast_gemma4.engine as g4_eng_mod
+
+    monkeypatch.setattr(g4_eng_mod, "FastGemma4Engine", lambda **_kw: _FakeEng())
+    stock = SimpleNamespace(default_label="mlx_vlm_4bit", generate_fn=_stock_gen, close=lambda: None, telemetry=lambda: None)
+    monkeypatch.setitem(sys.modules, "_outcome_public_backends", SimpleNamespace(build_public_llm_adapter=lambda *a, **k: stock, stock_hf_model_files=lambda _p: []))
+
+    def _run(pkg: str, host_gb: float, *flags: str) -> dict[int, tuple[set[int], Any]]:
+        calls.clear()
+        recs = out._run_llm_worker(
+            pkg, tier="tier1", config_label="t", extra=out._parse_extra_flags(["--categories", "3,4", "--no-llguidance", *flags]),
+            lock={"datasets": {"mmlu_redux_2": {"subjects": ["math"]}}}, cache_dir=tmp_path, local_files_only=True,
+            max_items=None, smoke=False, include_unconstrained=False, home=tmp_path, host_mem_gb=host_gb,
+        )
+        timed = [b for _pkg, b in calls[1:]]  # calls[0] is the untimed warmup
+        by_cat = {3: (set(timed[:3]), None), 4: (set(timed[3:]), None)}
+        for rec in recs:
+            by_cat[rec["category"]] = (by_cat[rec["category"]][0], rec["diagnostics"].get("batch_size"))
+        return by_cat
+
+    # Each category's calls get its batch, and each record states it (the stock record newly so).
+    assert _run("fast-gemma4", 24.0) == {3: ({128}, 128), 4: ({128}, 128)}
+    assert _run("public-gemma4", 24.0) == {3: ({32}, 32), 4: ({64}, 64)}
+    assert _run("fast-gemma4", 48.0) == {3: ({64}, 64), 4: ({64}, 64)}
+    assert _run("public-gemma4", 48.0) == {3: ({64}, 64), 4: ({64}, 64)}
+    assert _run("fast-gemma4", 24.0, "--batch-size", "16") == {3: ({16}, 16), 4: ({16}, 16)}
+    assert _run("public-gemma4", 24.0, "--batch-size", "16") == {3: ({16}, 16), 4: ({16}, 16)}
+
+
 def test_engaged_decode_path_labels_qwen_and_gemma_stats() -> None:
     out = _load_script("decode_path_label", "benchmark_outcomes.py")
     # fast-qwen3 names its own path; the label passes through even when `rolling` is also set.

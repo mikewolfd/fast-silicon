@@ -2809,7 +2809,9 @@ def build_public_llm_adapter(
             raise FileNotFoundError("Missing cached HF snapshot for lmstudio-community/gemma-4-E2B-it-MLX-4bit")
         model, processor = mlx_vlm.load(str(snap))
         tok = getattr(processor, "tokenizer", processor)
-        eff_bsz = min(max(1, int(batch_size)), 32 if 0 < host_mem_gb <= 28.5 else 64)
+        # The outcome runner's batch policy (`_outcome_llm_batch`) chooses and caps the batch per category; this adapter
+        # chunks by the batch it is given and reports it back, so no clamp here can override that policy unseen.
+        default_bsz = max(1, int(batch_size))
 
         def _gen_g4(
             prompts: list[str],
@@ -2818,8 +2820,10 @@ def build_public_llm_adapter(
             per_doc_schemas: list[dict[str, Any] | None] | None = None,
             max_tokens: int = 256,
             reasoning_effort: str | None = None,
+            batch_size: int | None = None,
         ) -> tuple[list[str], list[str], list[list[int]], dict[str, Any]]:
             del per_doc_schemas, reasoning_effort
+            eff_bsz = default_bsz if batch_size is None else max(1, int(batch_size))
             fmts: list[str] = []
             for p in prompts:
                 msgs = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + [
@@ -2857,7 +2861,7 @@ def build_public_llm_adapter(
                     ids_list.append(tids)
                     tot_comp += len(tids)
                     reasons.append("length" if len(tids) >= max_tokens - 1 else "stop")
-            return texts, reasons, ids_list, {"completion_tokens": tot_comp, "mask_fallbacks": 0}
+            return texts, reasons, ids_list, {"completion_tokens": tot_comp, "mask_fallbacks": 0, "batch_size": eff_bsz}
 
         return PublicLlmAdapter(default_label="mlx_vlm_4bit", generate_fn=_gen_g4)
 
