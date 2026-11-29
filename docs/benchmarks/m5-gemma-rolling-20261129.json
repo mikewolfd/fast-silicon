@@ -3,7 +3,7 @@
  "source": "fast-silicon lab, Gemma rolling-vs-static measurement (branch lab/gemma-rolling-measure-20261129, harness artifacts/lab/scratch-measure/gm-*)",
  "base_commit": "f5d4244",
  "model": "lmstudio-community/gemma-4-E2B-it-MLX-4bit (fast-gemma4 engine default, snapshot 31512dab743c73974a99795270031a6f85072d94)",
- "status": "DONE: 11 lock holds (smoke 10:50, chain 10:52-11:12; review round P smoke 15:00, P chain 15:01-15:21 EST), 0 watchdog kills in 80 watched runs",
+ "status": "DONE: 16 lock holds (first round 10:50-11:12; per-wave round 14:59-15:21; drain round 15:37-15:54 EST), 0 watchdog kills in 107 watched runs",
  "static_definition": {
   "finding": "Gemma has no static path inside one call for per-document-grammar batches at 16-128 slots. generate_batch routes them to run_decode_rolling: the hetero run_decode_batch waves need mode=hetero and no per-doc grammars (engine.py 2581); MTP/PromptLookup waves need an MTP drafter at B==1 on Apple10 NAX (mtp_drafter.py 108-109) or B<=4, and speculative=False disables both; run_decode_batch takes one shared grammar (speculative.py 300). A caller gets static batching only by making one generate_batch call per wave (arm P).",
   "R_default": "refill_min=None -> min(32, max(1, B_slots // 4)) (speculative.py 1144): 16 at 64 slots, 8 at 32, 4 at 16, 32 at 128",
@@ -11,8 +11,8 @@
   "default_cap": "default_max_b_slots = 128 on <32 GiB hosts (engine.py 483) when batch_size=None; B_slots = min(b_slots, N). Outcome runner passes batch_size=32 and kv_i8=False for fast-gemma4 on <36 GB hosts (benchmark_outcomes.py 2042-2057).",
   "degenerate_cases": "N <= slots gives one admission, so R == S == P by construction: lq 96 / mix 96 / bfcl 128 at the 128 default cap, long 16 at 16 slots (P not rerun there: it is the same single 16-item call as R).",
   "engaged_path_record": "stats.rolling; b_slots and refill_min passed (wrapper on fast_gemma4.engine.run_decode_rolling); every admission from a wrapper on model.prefill_slots_lazy_lg; decode steps and rows from model.forward_decode_step_slot. S must show ceil(N/slots) admissions.",
-  "S": "wave mode (same rolling code, refill only when all slots are free): run_decode_rolling with refill_min=b_slots (admission rule speculative.py 1737). Same kernels, slot cache, per-doc grammars and length-sorted admission order as R. Not a static path: (1) one slot cache B_slots x (longest suffix of the whole call + max_tokens + 64) shared with R (speculative.py 1143-1159), so equal S-vs-R memory is true by construction; (2) both arms admit the same first cohort (the B longest, 1172-1176) and generate_batch returns everything at the end (engine.py 2812-2880), so an equal first finished item is true by construction and invisible to callers; (3) the Case-2 tail forced-token drain (speculative.py 1852-1863) fires only once next_doc >= N, i.e. only in S's last wave. Direction of (3), measured with P: not a handicap. Per-wave calls, which do get the drain at every wave end, were slower than wave mode on every set once both are normalised by R (P/R 1.08-1.46 vs S/R 1.06-1.24, measured in holds hours apart): the drain fires whenever <= 24 slots are live and no docs are pending, so at 16 slots it runs for whole waves (Cat-4: 4,900 Early14 calls in P vs 491 in S).",
-  "P": "per-wave calls (true static as a caller would do it): one generate_batch call per wave of `slots` items; waves cut from the engine's own admission order (suffix length descending, stable), checked equal to run_decode_rolling's doc_order in every R run with N > slots. Each wave gets its own admission, its own slot cache sized to that wave, the tail drain, and is returned to the caller when it finishes. Quality is paired against R."
+  "S": "wave mode (same rolling code, refill only when all slots are free): run_decode_rolling with refill_min=b_slots (admission rule speculative.py 1737). Same kernels, slot cache, per-doc grammars and length-sorted admission order as R. Not a static path: (1) one slot cache B_slots x (longest suffix of the whole call + max_tokens + 64) shared with R (speculative.py 1143-1159), so equal S-vs-R memory is true by construction; (2) both arms admit the same first cohort (the B longest, 1172-1176) and generate_batch returns everything at the end (engine.py 2812-2880), so an equal first finished item is true by construction and invisible to callers; (3) the Case-2 tail forced-token drain (speculative.py 1852-1863) fires only once next_doc >= N, i.e. only in S's last wave. Direction of (3), measured: not a handicap for S. Per-wave calls, which get the drain at every wave end, are slower than wave mode at Cat-4 16 slots in one hold (95.9/96.7 vs 80.5/81.6 s); with the tail drain off (tail_ff_max_b=0) they run 81.2/81.6 s, within 0.4% of wave mode, so the drain accounts for the whole gap. At 64 slots P vs S (1.4-2.3% R-normalised across holds) is inside between-hold error.",
+  "P": "per-wave calls (true static as a caller would do it): one generate_batch call per wave of `slots` items; waves cut from the engine's own admission order (suffix length descending, stable), checked equal to run_decode_rolling's doc_order in every R run with N > slots. Each wave gets its own admission, its own slot cache sized to that wave, the tail drain, and is returned to the caller when it finishes. Quality is paired against R. Length-sorted waves are the best case for a caller; input-order waves were not measured."
  },
  "prior_experiment_gate": {
   "refill_min_8_kill": "registry row 17 (imported by 0a6d5ac, 2026-11-19). Origin: the sibling fast-gemma4 repo's M4 Pro validation note f42a3f6d (hw_limit, VALIDATION_RESULTS) sec 2.4, 2026-11-16, Apple M4 Pro 48 GiB only: 160 OCR metadata-extraction docs (prompts160, shared 1,368-token system prefix, ~350-token suffixes), B_slots=128, refill_min=32 63.77 s vs 8 67.42 s (-5.4%). Never refill_min=1, never the M5, never multi-schema or skewed lengths, never 64 slots.",
@@ -48,6 +48,11 @@
    "runner_slots": "scripts/benchmark_outcomes.py Cat-4, rolling, batch 32 vs --batch-size 128, A B B A in one hold",
    "smoke": "8 items, 4 slots, P then R per shape (lq, mix, bfcl, Cat-4)",
    "saved": "per-step scheduler events (time, kind, slots) in every review-round raw JSON"
+  },
+  "drain_round": {
+   "switch": "tail forced-token drain off = tail_ff_max_b=0 injected by the harness (gates only Case 2, speculative.py 1861)",
+   "holds": "d1: Cat-4 300 at 16 slots S P Pd Pd P S; d2: Cat-4 300 at 16 slots R Rd Rd R; d3: lq single calls of 16 and 24 documents and lq 96 at 64 slots, R Rd Rd R each",
+   "smoke": "dsmoke with the exact script (lq 8 docs default and drain off, Cat-4 8 items S / Pd / Rd at 4 slots)"
   }
  },
  "log": [
@@ -68,7 +73,14 @@
   "15:01 hold p1: 230.9 s, wait 0.0 s, rc 0",
   "15:05 hold p2: 587.4 s, wait 0.0 s, rc 0",
   "15:15 hold p3: 392.1 s, wait 0.0 s, rc 0",
-  "15:22 review-round raw JSONs and logs copied back; P smoke: P token-identical to R at 4 slots on all four shapes; P wave order equal to the engine's doc_order in every R run with N > slots; Cat-4 P at 16 slots ran 96.9 s against an estimate between S (83 s) and R (67 s): profiled from the saved events (per-call overhead 0.8 s in total; decode 74.9 s vs S 60.9 s; 4,900 Early14 drain calls vs 491), cause = the Case-2 tail drain firing for whole 16-slot waves"
+  "15:22 review-round raw JSONs and logs copied back; P smoke: P token-identical to R at 4 slots on all four shapes; P wave order equal to the engine's doc_order in every R run with N > slots; Cat-4 P at 16 slots ran 96.9 s against an estimate between S (83 s) and R (67 s): profiled from the saved events (per-call overhead, defined as engine elapsed minus prefill minus decode summed over the 20 calls, 0.38 s, plus 0.003 s between calls; decode 74.9 s vs S 60.9 s; 4,900 Early14 drain calls vs 491), suspected cause the Case-2 tail drain firing for whole 16-slot waves, later confirmed by the drain round",
+  "15:36 drain round (second review): code read, speculative.py run_decode_rolling: tail_ff_max_b is used only in the Case-2 tail-drain gate (line 1861), so tail_ff_max_b=0 disables exactly that drain; max_ff_drain=1 would also disable Case 2 (needs > 1) but changes the Case-1 FF-only drain (all live rows forced) from <= 8-token drains to 1-token steps when > 4 FF rows (<= 4 FF rows keep 15 // n_ff via forward_ff_jump-capable drains); max_ff_drain=0 removes both. Neither touches forward_ff_jump_slot / enable_ff_jump, layer15_prefix_split, ff_pad_cap (32 with ff jump) or drain_slack (only > 16). Chosen switch: tail_ff_max_b=0 via the harness wrapper (--tail-drain off), the same way refill_min is injected. ESTIMATES: Cat-4 16 slots Pd ~83 s (accounting: P - S = +13.7 s from 35.2 s of Early14 calls), Rd within ~1 s of R (R had 174 Early14 calls), lq 96 at 64 slots Rd ~1% faster, lq single calls of 16/24 docs unknown (whole call runs Case 2); peaks unchanged (<= 6.1 GB phys Cat-4 16, <= 6.1 lq); GPU time ~18 min in three holds after a ~1 min smoke with the exact script (sha256 recorded in every raw JSON as script_sha256).",
+  "15:37 M5 pre-check: PhysMem 17G used (1.8G wired, 2.9G compressor), 6.7G unused; no python processes; lock not held; deployed gm-sweep.py sha256 caf6d00c9ab482c8",
+  "15:37 hold dsmoke: 36.1 s, wait 0.0 s, rc 0",
+  "15:37 hold d1: 535.9 s, wait 0.0 s, rc 0",
+  "15:46 hold d2: 275.8 s, wait 0.0 s, rc 0",
+  "15:51 hold d3: 182.6 s, wait 0.0 s, rc 0",
+  "15:55 drain-round raw JSONs and logs copied back; smoke: drain off engaged (tail_ff_max_b 0 in every roll call), lq 8-doc call token-identical; all runs script sha256 caf6d00c9ab482c8; watchdog 107 runs, 0 kills, max 8.75 GB; no thermal or performance warning"
  ],
  "host": {
   "chip": "Apple M5",
@@ -81,8 +93,8 @@
   "lab_dir": "lab mirror (git archive f5d4244)",
   "downloaded": "nothing (uv sync --offline from the shared uv cache; model and datasets already cached)"
  },
- "method": "Arms: R = rolling default (refill_min=None); S = wave mode (same rolling code, refill only when all slots are free; refill_min=b_slots); P = per-wave calls (one generate_batch call per wave of `slots` items, waves cut from the engine's own admission order; the static batching a caller can actually get); R1 = refill_min=1; D = engine default cap (batch_size=None). Fresh process per run. Paired orders inside one lock hold per set: S R R1 R1 R S (lq, mix), S R R S (bfcl, long, Cat-4 16 and 32), S then D unpaired (Cat-4 128, first round); P R R P per set in the review round (lq, mix, bfcl at 64; Cat-4 at 16, 32, 128); runner 32 vs 128 A B B A. Sample size: two runs per arm per set (one for Cat-4 128 S/D and the D runs), no interval on walls; the direction rests on the deterministic schedule (decode steps and admissions identical across repeats) and on repeat walls within 0.26-1.5%. 2-item untimed warmup through the same path, then mx.reset_peak_memory. Wall = the generate_batch call(s) only; grammars compiled before timing. Quality scored on the first run of each arm with the repo evaluators (evaluate_structured_extraction, evaluate_bfcl_v3, compute_outcome_metrics); quality CIs rest on 0-1 changed items of 96-300, so read them as 'n items changed'. 'Differs' counts token sequences and decoded texts separately. MLX peak is after the reset; phys = OS lifetime peak footprint of the process, which includes model load and the warmup call (weights alone are 3.38 GB of MLX memory). Times: first_return = when the first generate_batch call returns to the caller (the only first-result time a caller can see); visible median = median over items of their call's return time; internal median finish = median of per-item finish times rebuilt from scheduler events (upper bound by one step). Engine API defaults (kv_i8 auto -> INT8) for lq/mix/bfcl/long; outcome-runner construction (mode gpu, kv_i8=False BF16, mtp off) for Cat-4.",
- "bottom_line": "Rolling is the right default for Gemma on the base M5. Against the static batching a caller can actually get (one generate_batch call per wave, P), rolling is 1.08x-1.46x faster at the same quality (worst paired P - R -0.0005 [-0.0014, +0.0005], 1 item) and the same peak memory (MLX peaks equal to 0.03 GB, physical within 0.13 GB): lq 1.19x, mix 1.19x, BFCL 1.08x, Cat-4 300 1.46x at 16 slots, 1.28x at 32, 1.10x at 128 (two runs per arm each). Against wave mode (same rolling code, refill only when all slots are free, S) the gain is 1.06x-1.24x. The price of rolling is first results: P hands its first wave back 1.5-39.5 s before rolling returns anything (lq 16.2 vs 19.5 s; Cat-4 at 16 slots 8.8 vs 48.3 s), while rolling finishes everything first. 16x8K ties (16 items in 16 slots: one admission, no refill). refill_min=1 is 1.8-2.9% slower than the default at N = 1.5x slots: KILL at that scope. The runner's own Cat-4 at 128 slots is 1.22x faster than its 32-slot setting for +2.4 GB peak, paired.",
+ "method": "Arms: R = rolling default (refill_min=None); S = wave mode (same rolling code, refill only when all slots are free; refill_min=b_slots); P = per-wave calls (one generate_batch call per wave of `slots` items, waves cut from the engine's own admission order; the static batching a caller can actually get); R1 = refill_min=1; D = engine default cap (batch_size=None); suffix d = tail forced-token drain off (tail_ff_max_b=0 handed to run_decode_rolling by the harness; that parameter gates only the Case-2 tail drain, speculative.py 1857-1863). P's waves are the best case for a caller: length-sorted (the engine's admission order), not input order. Fresh process per run. Paired orders inside one lock hold per set: S R R1 R1 R S (lq, mix), S R R S (bfcl, long, Cat-4 16 and 32), S then D unpaired (Cat-4 128, first round); P R R P per set in the review round (lq, mix, bfcl at 64; Cat-4 at 16, 32, 128); runner 32 vs 128 A B B A; drain round: S P Pd Pd P S (Cat-4 16 slots), R Rd Rd R (Cat-4 16; lq single calls of 16 and 24 docs; lq 96 at 64 slots), smoke run with the exact measured script (sha256 caf6d00c9ab482c8 recorded in every raw JSON). Sample size: two runs per arm per set (one for Cat-4 128 S/D and the D runs), no interval on walls; the direction rests on the deterministic schedule (decode steps and admissions identical across repeats) and on repeat walls within 0.26-1.5%. 2-item untimed warmup through the same path, then mx.reset_peak_memory. Wall = the generate_batch call(s) only; grammars compiled before timing. Quality scored on the first run of each arm with the repo evaluators (evaluate_structured_extraction, evaluate_bfcl_v3, compute_outcome_metrics); quality CIs rest on 0-1 changed items of 96-300, so read them as 'n items changed'. 'Differs' counts token sequences and decoded texts separately. MLX peak is after the reset; phys = OS lifetime peak footprint of the process, which includes model load and the warmup call (weights alone are 3.38 GB of MLX memory). Times: first_return = when the first generate_batch call returns to the caller (the only first-result time a caller can see); visible median = median over items of their call's return time; internal median finish = median of per-item finish times rebuilt from scheduler events (upper bound by one step). Engine API defaults (kv_i8 auto -> INT8) for lq/mix/bfcl/long; outcome-runner construction (mode gpu, kv_i8=False BF16, mtp off) for Cat-4.",
+ "bottom_line": "Rolling is the right default for Gemma on the base M5. Against the static batching a caller can actually get (one generate_batch call per wave, P, with best-case length-sorted waves), today's engine runs rolling 1.08x-1.46x faster at the same quality (worst paired P - R -0.0005 [-0.0014, +0.0005], 1 item) and the same peak memory (MLX peaks equal to 0.03 GB, physical within 0.13 GB): lq 1.19x, mix 1.19x, BFCL 1.08x, Cat-4 300 1.46x at 16 slots, 1.28x at 32, 1.10x at 128 (two runs per arm each). Part of the 16-slot gap is not scheduling: the tail forced-token drain runs for the whole length of any call with <= 24 live slots and nothing waiting, and turning it off (drain round, same hold) makes per-wave calls 1.18x faster (95.9/96.7 -> 81.2/81.6 s) and equal to wave mode (81.1 s); rolling's own scheduling gain at 16 slots is 1.23-1.24x (rolling vs wave mode in one hold 1.24x; drain-off rolling vs drain-off per-wave calls 1.24x across two holds 10 min apart). The price of rolling is first results: P hands its first wave back 1.5-39.5 s before rolling returns anything (lq 16.2 vs 19.5 s; Cat-4 at 16 slots 8.8 vs 48.3 s), while rolling finishes everything first. 16x8K ties (16 items in 16 slots: one admission, no refill). refill_min=1 is 1.8-2.9% slower than the default at N = 1.5x slots: KILL at that scope. The runner's own Cat-4 at 128 slots is 1.22x faster than its 32-slot setting for +2.4 GB peak, paired. Candidate, not adopted: tail drain off, 1.20-1.21x on single lq calls of 16 and 24 documents and 1.005-1.006x for rolling at 16 and 64 slots, quality unchanged.",
  "summary_table": [
   {
    "set": "lq_96",
@@ -552,11 +564,13 @@
   }
  ],
  "per_wave_findings": {
-  "speed": "P is slower than rolling on every set (R/P 1.08-1.46x) and slower than wave mode too (from the earlier hold, R-normalised: P/R 1.19 vs S/R 1.16 on lq, 1.19 vs 1.17 mix, 1.08 vs 1.06 bfcl, 1.46 vs 1.24 Cat-4 16, 1.28 vs 1.20 Cat-4 32; R itself drifted -1.8% to +0.3% between those holds). So wave mode was not handicapped by missing the tail drain: the drain costs time.",
-  "tail_drain": "the Case-2 tail forced-token drain (speculative.py 1852-1863) fires in every P call once its only admission is done and <= 24 slots are live; at 16 slots that is the whole wave. P issued 4,900 Early14 calls on Cat-4 at 16 slots (S 491, R 174), mostly 1-3 rows each, and its decode took 74.9 s vs S 60.9 s despite fewer decode steps (1,700 vs 2,438). Prompts past 512 private tokens drain one token per call (speculative.py 1662-1673, swa_cap 512 = window), which makes each drain a loop of tiny forwards.",
+  "speed": "P is slower than rolling on every set (R/P 1.08-1.46x). Against wave mode: at Cat-4 16 slots, in one hold, wave mode is 1.188x faster than P (80.5/81.6 vs 95.9/96.7 s); at 32 slots P/S is about 1.06x R-normalised across holds; at 64 slots (lq, mix, bfcl) P/S is 1.014-1.023x R-normalised across holds, inside between-hold error (R drifted -1.8% to +0.3%), so P slower than S is not established there.",
+  "tail_drain": "Measured by intervention (drain round, tail_ff_max_b=0): the Case-2 tail forced-token drain (speculative.py 1852-1863) fires whenever no docs are pending and <= 24 slots are live, so it runs for the whole length of every call of <= 24 documents and through the tail of larger ones; prompts past 512 private tokens drain one token per Early14 call (speculative.py 1662-1673, swa_cap 512 = window). Turning it off: P at Cat-4 16 slots 95.9/96.7 -> 81.2/81.6 s (1.183x; Early14 calls 4,900 -> 340; decode 74.4-74.7 -> 59.4-59.5 s although decode steps rose 1,700 -> 2,476), which matches wave mode (80.5/81.6 s) to 0.4%; rolling at Cat-4 16 slots 66.1/65.9 -> 65.6/65.6 s (1.006x; 174 -> 15 Early14 calls); single lq calls of 16 docs 7.37/7.32 -> 6.12/6.11 s (1.20x) and 24 docs 9.00/9.07 -> 7.45/7.46 s (1.21x); lq 96 at 64 slots 1.005x. Quality unchanged in every pair (scores identical; 0-5 token sequences and 0-2 decoded texts differ). The earlier time accounting (Early14 calls ~5.8 ms each, +13.7 s predicted for P - S) is consistent with the measured P - Pd of +14.9 s in one hold.",
   "memory": "equal, measured: MLX peaks identical to 0.03 GB and physical within 0.13 GB between P and R on every set. The peak is set by the first cohort's prefill on top of the weights; the slot KV for E2B (1 KV head) is too small for per-wave cache sizing to show.",
   "first_results": "P returns its first wave well before rolling returns anything: lq 16.2 vs 19.5 s (64 of 96 items), mix 15.3 vs 17.0, bfcl 6.2 vs 7.7, Cat-4 8.8 vs 48.3 s at 16 slots, 11.2 vs 38.0 at 32, 26.1 vs 29.5 at 128. Caller-visible median: P earlier on lq (16.2 vs 19.5) and mix (15.3 vs 17.0), later on bfcl (8.3 vs 7.7) and Cat-4 at 16 (71.7 vs 66.3) and 128 (45.7 vs 42.5), about equal at 32 (52.5 vs 51.7).",
-  "order_check": "P's waves are cut from the order run_decode_rolling admits in (suffix length descending, stable); the harness's computed order equalled the engine's doc_order in every R run with N > slots (lq, mix, bfcl, Cat-4 16/32/128 sub-calls)"
+  "order_check": "P's waves are cut from the order run_decode_rolling admits in (suffix length descending, stable); the harness's computed order equalled the engine's doc_order in every R run with N > slots (lq, mix, bfcl, Cat-4 16/32/128 sub-calls)",
+  "per_call_overhead": "defined as per-call engine elapsed minus prefill minus decode, summed over calls: 0.38 s for P's 20 calls at Cat-4 16 slots, plus 0.003 s between calls; with the drain off, per-wave calls run 0.4% slower than wave mode, which bounds every per-call cost (cache sizing, overhead, return) together",
+  "wave_order": "P cut waves from the engine's own length-sorted admission order (the best case for padding and drain); a caller cutting waves in input order would do worse; not measured"
  },
  "default_cap_runs_D": {
   "note": "batch_size=None -> 128-slot cap -> B_slots = N for these sets: one admission, i.e. the same schedule as a single static wave; single unpaired runs after each set's ABBA",
@@ -634,7 +648,7 @@
   "mechanism": "single-document refill cohorts prefill at group size 1 (+0.3 s prefill per set) and each admission adds a step (on lq ~25 extra admission steps, decode +0.30 s), while the extra decode occupancy is worth little (rows/step +0.5..0.7, 2-6 fewer decode steps); same direction as the M4 Pro refill_min=8 kill",
   "not_covered": "N >> slots (for example Cat-4's 150 items per call in 16 slots) and the Cat-4 / Skew4096 shapes where fast-qwen3 recorded its refill_min=1 wins (CHANGELOG.md:46)"
  },
- "q2_verdict": "Rolling is the right default on every shape measured, and static never wins on time. Against per-wave calls (P), the static batching a caller can build today, rolling is 1.08x (BFCL) to 1.46x (Cat-4 at 16 slots) faster, with the same quality and, measured, the same peak memory; against wave mode (same rolling code, refill only when all slots are free) it is 1.06x-1.24x, and wave mode's 'equal memory' and 'equal first finished item' were true by construction (one shared slot cache; same first cohort). Wave mode skips the tail forced-token drain in all but its last wave; that turned out to help it, not handicap it: the drain costs P up to 4,900 Early14 calls. The 8K set ties because 16 items fill 16 slots. What static does win is first results: a caller making per-wave calls gets the first wave 1.5-39 s before rolling returns, and on lq and mix the caller-visible median is 1.7-3.4 s earlier; on BFCL and Cat-4 at 16 and 128 slots it is later. Memory is not dangerous on 24 GB: worst peak 7.34 GB MLX / 8.85 GB phys (Cat-4 at 128 slots, BF16 KV), watchdog maximum 8.75 GB, host free never below 6.2 GB, no thermal or performance warning in any run.",
+ "q2_verdict": "Rolling is the right default on every shape measured, and static never wins on time. Against per-wave calls (P) rolling is 1.08x (BFCL) to 1.46x (Cat-4 at 16 slots) faster with today's engine, with the same quality and, measured, the same peak memory; against wave mode (same rolling code, refill only when all slots are free) it is 1.06x-1.24x, and wave mode's 'equal memory' and 'equal first finished item' were true by construction (one shared slot cache; same first cohort). The 1.46x at 16 slots is correct for today's engine but about 0.2x of it is the tail forced-token drain that wave mode skipped in all but its last wave: with the drain off, per-wave calls match wave mode (81.4 vs 81.1 s in one hold) and rolling's scheduling gain there is 1.23-1.24x. At 64 slots per-wave calls and wave mode differ by 1.4-2.3% across holds, not separated from between-hold error; drain off saves rolling 0.5% there. The 8K set ties because 16 items fill 16 slots. What static does win is first results: a caller making per-wave calls gets the first wave 1.5-39.5 s before rolling returns, and on lq and mix the caller-visible median is 1.7-3.4 s earlier; on BFCL and Cat-4 at 16 and 128 slots it is later. Memory is not dangerous on 24 GB: worst peak 7.34 GB MLX / 8.85 GB phys (Cat-4 at 128 slots, BF16 KV), watchdog maximum 8.75 GB, host free never below 6.2 GB, no thermal or performance warning in any run.",
  "cross_checks": {
   "item_identity": "ids_sha and per-item Qwen-token counts equal the Qwen lab raw files for lq 96/96, mix 96/96, bfcl 128/128, long 16/16",
   "runner": "scripts/benchmark_outcomes.py Cat-4 (rolling, batch 32): S_obj 0.883166, 300/300, wall 51.69 s, MLX peak 4.98 GB, peak footprint 6.39 GB, PASS; per-item effective scores identical to the harness R@32 run on 300/300 items; the A B B A pair reproduced 51.78 / 51.80 s and the same scores",
@@ -658,8 +672,8 @@
    "record": "no receipt, workload or baseline found (git log -S finds only daba9cf, a merge commit); this receipt finds no uniform-over-skewed gap (lq 1.19x, mix 1.19x vs per-wave calls)"
   },
   {
-   "idea": "Gate or rework the tail forced-token drain",
-   "record": "registry Scheduler Micro-Tweaks row killed mid-run drain (-7.1%, M4 Pro); here the Case-2 tail drain (<= 24 live slots once no docs are pending) cost per-wave calls up to 4,900 Early14 calls at 16 slots, and prompts past 512 private tokens drain one token per call (speculative.py 1662-1673). Rolling at <= 24 slots after its last admission takes the same path. Not tested with the drain off."
+   "idea": "Turn off or rework the Case-2 tail forced-token drain (measured candidate, see tail_drain_findings)",
+   "record": "registry row 17 killed the mid-run drain on the M4 Pro against a tail-only baseline; tail drain vs none never measured before this receipt; arrived without a receipt in 0a6d5ac. Here: 1.18x for per-wave Cat-4 calls at 16 slots, 1.20-1.21x for single lq calls of 16-24 docs, ~1.005x for rolling. Untested: short prompts only (BFCL-only calls), other checkpoints, the M4 Pro, and a batched one-call-per-drain variant."
   },
   {
    "idea": "refill_min=1 at long horizons (N >> slots)",
@@ -676,14 +690,196 @@
  ],
  "not_verified": [
   "a static path inside one call with per-wave KV sizing and no tail drain: none exists; P is the closest a caller can get, S isolates only the refill policy",
-  "S against P in one hold: they were measured hours apart and compared through R (which drifted -1.8% to +0.3% between holds)",
+  "S against P in one hold at 32, 64 and 128 slots: only Cat-4 at 16 slots was rerun in one hold; elsewhere they were measured hours apart and compared through R (which drifted -1.8% to +0.3% between holds)",
   "Cat-4 at 128 slots S and the D runs: single unpaired runs",
   "refill_min=8 on the M5 (optional arm, not run)",
   "internal finish times are rebuilt from scheduler events, not timestamped inside the engine (upper bound by one decode step)",
   "no token-level logit check of the 0-8 token sequences per set that differ between arms (0-4 decoded texts; zero or one-item score change)",
-  "the drain-off counterfactual (how much of P's loss is the tail drain alone)",
-  "no M4 Pro run (rules: no model loads there)"
+  "no M4 Pro run (rules: no model loads there)",
+  "the per-wave round's gm-sweep.py (sha256 a63d5bdf) is dated 15:01:25, 2 s before the P chain's first hold (15:01:27) and after the P smoke (14:59:57); the edit only changed the order-check output expression, but that smoke did not exercise the final script. The drain round's smoke and runs used one script (sha256 caf6d00c9ab482c8, recorded in each raw JSON)",
+  "drain-off rolling vs drain-off per-wave calls in one hold (they ran in holds 10 min apart)",
+  "drain off on short-prompt-only calls (BFCL alone), on other checkpoints, and on the M4 Pro",
+  "P with waves in input order (a naive caller)"
  ],
+ "tail_drain_findings": {
+  "switch": "tail_ff_max_b=0 passed to run_decode_rolling by the harness wrapper (no source change). Read from the code: tail_ff_max_b is used only in the Case-2 gate (speculative.py 1861), so this disables the tail drain and nothing else. max_ff_drain=1 would also stop Case 2 (it needs > 1) but changes the Case-1 FF-only drain (every live row forced, no sampled row) from up to 8-token drains to 1-token steps when more than 4 FF rows are live; max_ff_drain=0 removes Case 1 drains too. Neither touches forward_ff_jump_slot / enable_ff_jump, layer15_prefix_split, ff_pad_cap (32 with ff jump) or drain_slack (only > 16).",
+  "rows": [
+   {
+    "shape": "Cat-4 300, per-wave calls (P)",
+    "slots": 16,
+    "order": "S P Pd Pd P S, one hold",
+    "default_walls_s": [
+     95.899,
+     96.732
+    ],
+    "drain_off_walls_s": [
+     81.235,
+     81.579
+    ],
+    "ratio": 1.1831,
+    "quality": "S_obj 0.883397 both, 0/0/300; 5 token sequences / 1 decoded text differ",
+    "early14_calls": [
+     4900,
+     340
+    ],
+    "decode_sec": [
+     "74.44-74.68",
+     "59.41-59.47"
+    ],
+    "decode_steps": [
+     1700,
+     2476
+    ],
+    "peak_gb_mlx_phys": [
+     "4.51 / 5.93",
+     "4.51 / 6.01"
+    ],
+    "first_wave_returned_s": [
+     "8.74-8.83",
+     "7.55-7.60"
+    ]
+   },
+   {
+    "shape": "Cat-4 300, wave mode (S) in the same hold",
+    "slots": 16,
+    "walls_s": [
+     80.523,
+     81.612
+    ],
+    "vs_P": 1.1881,
+    "vs_Pd": "Pd 1.0042x slower",
+    "early14_calls": 491,
+    "decode_sec": "59.28-59.59",
+    "decode_steps": 2438,
+    "peak_gb_mlx_phys": "4.61 / 6.08"
+   },
+   {
+    "shape": "Cat-4 300, rolling (R)",
+    "slots": 16,
+    "order": "R Rd Rd R, one hold",
+    "default_walls_s": [
+     66.088,
+     65.938
+    ],
+    "drain_off_walls_s": [
+     65.639,
+     65.599
+    ],
+    "ratio": 1.006,
+    "quality": "S_obj 0.883027 both, 0/0/300; 1 token sequence / 0 texts differ",
+    "early14_calls": [
+     174,
+     15
+    ],
+    "decode_sec": [
+     "43.80",
+     "43.42"
+    ],
+    "decode_steps": [
+     1756,
+     1795
+    ],
+    "peak_gb_mlx_phys": [
+     "4.51 / 5.97",
+     "4.51 / 6.01"
+    ]
+   },
+   {
+    "shape": "lq, one call of 16 documents (16 slots)",
+    "slots": 16,
+    "order": "R Rd Rd R, one hold",
+    "default_walls_s": [
+     7.369,
+     7.324
+    ],
+    "drain_off_walls_s": [
+     6.123,
+     6.112
+    ],
+    "ratio": 1.2009,
+    "quality": "0.9410 both; token-identical",
+    "early14_calls": [
+     425,
+     27
+    ],
+    "decode_sec": [
+     "5.79-5.81",
+     "4.58"
+    ],
+    "decode_steps": [
+     142,
+     194
+    ],
+    "peak_gb_mlx_phys": [
+     "4.25 / 5.31",
+     "4.25 / 5.30"
+    ]
+   },
+   {
+    "shape": "lq, one call of 24 documents (24 slots)",
+    "slots": 24,
+    "default_walls_s": [
+     8.997,
+     9.069
+    ],
+    "drain_off_walls_s": [
+     7.447,
+     7.464
+    ],
+    "ratio": 1.2116,
+    "quality": "0.9438 both, 0/0/24; 2 token sequences / 2 decoded texts differ, scores unchanged",
+    "early14_calls": [
+     529,
+     16
+    ],
+    "decode_sec": [
+     "6.73-6.75",
+     "5.15-5.16"
+    ],
+    "decode_steps": [
+     137,
+     206
+    ],
+    "peak_gb_mlx_phys": [
+     "4.32 / 5.34",
+     "4.32 / 5.39"
+    ]
+   },
+   {
+    "shape": "lq 96, rolling",
+    "slots": 64,
+    "default_walls_s": [
+     19.989,
+     20.43
+    ],
+    "drain_off_walls_s": [
+     19.891,
+     20.312
+    ],
+    "ratio": 1.0054,
+    "quality": "0.9403 both; token-identical",
+    "early14_calls": [
+     102,
+     5
+    ],
+    "decode_sec": [
+     "10.77-10.91",
+     "10.57-10.68"
+    ],
+    "decode_steps": [
+     299,
+     313
+    ],
+    "peak_gb_mlx_phys": [
+     "4.89 / 6.01",
+     "4.89 / 6.02"
+    ],
+    "note": "walls drifted upward through the hold (R 19.99 -> 20.43); both pairs show drain off 0.5% faster"
+   }
+  ],
+  "verdict": "CANDIDATE, not adopted (default still on, no source change): the tail drain costs 18-21% on calls of 16-24 documents with ~1K-token prompts and ~0.5% on rolling at 16 and 64 slots, with unchanged quality. Scope: base M5, gemma-4-E2B-it-MLX-4bit, LiquidAI and Cat-4 prompts (mostly > 512 private tokens, where the SWA-wrap guard splits drains into 1-token calls).",
+  "prior_record": "registry row 17 (Scheduler Micro-Tweaks, M4 Pro) killed the MID-RUN Early14 drain at -7.1% (222 extra dispatches for 23 steps saved, because the Layer-15 split already skips layers 15-34 for forced rows); that test's baseline was the tail-only drain, so tail drain vs no drain had never been measured, and the drain arrived without a receipt in 0a6d5ac"
+ },
  "runner_slots_32_vs_128": {
   "order": "A(32) B(128) B(128) A(32), one hold, fresh runner per run",
   "A_b32": {
@@ -859,6 +1055,24 @@
      "n_generate_calls": [
       1,
       1
+     ],
+     "early14_calls": [
+      72,
+      72
+     ],
+     "ff_early14_steps": [
+      16,
+      16
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     },
     "R": {
@@ -955,6 +1169,24 @@
      "n_generate_calls": [
       1,
       1
+     ],
+     "early14_calls": [
+      147,
+      147
+     ],
+     "ff_early14_steps": [
+      29,
+      29
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     },
     "D": {
@@ -1036,6 +1268,21 @@
      ],
      "n_generate_calls": [
       1
+     ],
+     "early14_calls": [
+      208
+     ],
+     "ff_early14_steps": [
+      39
+     ],
+     "event_time_s": [
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     }
    }
@@ -1124,6 +1371,21 @@
      ],
      "n_generate_calls": [
       2
+     ],
+     "early14_calls": [
+      484
+     ],
+     "ff_early14_steps": [
+      104
+     ],
+     "event_time_s": [
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     },
     "D": {
@@ -1206,6 +1468,21 @@
      ],
      "n_generate_calls": [
       2
+     ],
+     "early14_calls": [
+      412
+     ],
+     "ff_early14_steps": [
+      73
+     ],
+     "event_time_s": [
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     }
    }
@@ -1309,6 +1586,24 @@
      "n_generate_calls": [
       2,
       2
+     ],
+     "early14_calls": [
+      491,
+      491
+     ],
+     "ff_early14_steps": [
+      131,
+      131
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     },
     "R": {
@@ -1406,6 +1701,24 @@
      "n_generate_calls": [
       2,
       2
+     ],
+     "early14_calls": [
+      174,
+      174
+     ],
+     "ff_early14_steps": [
+      40,
+      40
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     }
    }
@@ -1509,6 +1822,24 @@
      "n_generate_calls": [
       2,
       2
+     ],
+     "early14_calls": [
+      599,
+      599
+     ],
+     "ff_early14_steps": [
+      133,
+      133
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     },
     "R": {
@@ -1606,6 +1937,24 @@
      "n_generate_calls": [
       2,
       2
+     ],
+     "early14_calls": [
+      261,
+      261
+     ],
+     "ff_early14_steps": [
+      51,
+      51
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     }
    }
@@ -1708,6 +2057,24 @@
      "n_generate_calls": [
       1,
       1
+     ],
+     "early14_calls": [
+      444,
+      444
+     ],
+     "ff_early14_steps": [
+      94,
+      94
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     },
     "R": {
@@ -1804,6 +2171,24 @@
      "n_generate_calls": [
       1,
       1
+     ],
+     "early14_calls": [
+      444,
+      444
+     ],
+     "ff_early14_steps": [
+      94,
+      94
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     }
    }
@@ -1906,6 +2291,24 @@
      "n_generate_calls": [
       1,
       1
+     ],
+     "early14_calls": [
+      119,
+      119
+     ],
+     "ff_early14_steps": [
+      25,
+      25
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     },
     "R": {
@@ -2002,6 +2405,24 @@
      "n_generate_calls": [
       1,
       1
+     ],
+     "early14_calls": [
+      102,
+      102
+     ],
+     "ff_early14_steps": [
+      22,
+      22
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     },
     "R1": {
@@ -2098,6 +2519,24 @@
      "n_generate_calls": [
       1,
       1
+     ],
+     "early14_calls": [
+      134,
+      134
+     ],
+     "ff_early14_steps": [
+      28,
+      28
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     },
     "D": {
@@ -2179,6 +2618,21 @@
      ],
      "n_generate_calls": [
       1
+     ],
+     "early14_calls": [
+      236
+     ],
+     "ff_early14_steps": [
+      52
+     ],
+     "event_time_s": [
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     }
    }
@@ -2281,6 +2735,24 @@
      "n_generate_calls": [
       1,
       1
+     ],
+     "early14_calls": [
+      102,
+      102
+     ],
+     "ff_early14_steps": [
+      22,
+      22
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     },
     "R1": {
@@ -2377,6 +2849,24 @@
      "n_generate_calls": [
       1,
       1
+     ],
+     "early14_calls": [
+      134,
+      134
+     ],
+     "ff_early14_steps": [
+      28,
+      28
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     }
    }
@@ -2479,6 +2969,24 @@
      "n_generate_calls": [
       1,
       1
+     ],
+     "early14_calls": [
+      159,
+      159
+     ],
+     "ff_early14_steps": [
+      39,
+      39
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     },
     "R": {
@@ -2575,6 +3083,24 @@
      "n_generate_calls": [
       1,
       1
+     ],
+     "early14_calls": [
+      199,
+      199
+     ],
+     "ff_early14_steps": [
+      49,
+      49
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     },
     "R1": {
@@ -2671,6 +3197,24 @@
      "n_generate_calls": [
       1,
       1
+     ],
+     "early14_calls": [
+      166,
+      166
+     ],
+     "ff_early14_steps": [
+      43,
+      43
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     },
     "D": {
@@ -2752,6 +3296,21 @@
      ],
      "n_generate_calls": [
       1
+     ],
+     "early14_calls": [
+      199
+     ],
+     "ff_early14_steps": [
+      50
+     ],
+     "event_time_s": [
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     }
    }
@@ -2854,6 +3413,24 @@
      "n_generate_calls": [
       1,
       1
+     ],
+     "early14_calls": [
+      199,
+      199
+     ],
+     "ff_early14_steps": [
+      49,
+      49
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     },
     "R1": {
@@ -2950,6 +3527,24 @@
      "n_generate_calls": [
       1,
       1
+     ],
+     "early14_calls": [
+      166,
+      166
+     ],
+     "ff_early14_steps": [
+      43,
+      43
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     }
    }
@@ -3054,6 +3649,24 @@
      "n_generate_calls": [
       1,
       1
+     ],
+     "early14_calls": [
+      147,
+      147
+     ],
+     "ff_early14_steps": [
+      29,
+      29
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     },
     "P": {
@@ -3151,6 +3764,24 @@
      "n_generate_calls": [
       2,
       2
+     ],
+     "early14_calls": [
+      214,
+      214
+     ],
+     "ff_early14_steps": [
+      45,
+      45
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     }
    }
@@ -3254,6 +3885,24 @@
      "n_generate_calls": [
       2,
       2
+     ],
+     "early14_calls": [
+      412,
+      412
+     ],
+     "ff_early14_steps": [
+      73,
+      73
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     },
     "P": {
@@ -3357,6 +4006,24 @@
      "n_generate_calls": [
       4,
       4
+     ],
+     "early14_calls": [
+      780,
+      780
+     ],
+     "ff_early14_steps": [
+      152,
+      152
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     }
    }
@@ -3460,6 +4127,24 @@
      "n_generate_calls": [
       2,
       2
+     ],
+     "early14_calls": [
+      174,
+      174
+     ],
+     "ff_early14_steps": [
+      40,
+      40
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     },
     "P": {
@@ -3579,6 +4264,24 @@
      "n_generate_calls": [
       20,
       20
+     ],
+     "early14_calls": [
+      4900,
+      4900
+     ],
+     "ff_early14_steps": [
+      1030,
+      1030
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     }
    }
@@ -3682,6 +4385,24 @@
      "n_generate_calls": [
       2,
       2
+     ],
+     "early14_calls": [
+      261,
+      261
+     ],
+     "ff_early14_steps": [
+      51,
+      51
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     },
     "P": {
@@ -3791,6 +4512,24 @@
      "n_generate_calls": [
       10,
       10
+     ],
+     "early14_calls": [
+      1621,
+      1621
+     ],
+     "ff_early14_steps": [
+      347,
+      347
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     }
    }
@@ -3893,6 +4632,24 @@
      "n_generate_calls": [
       1,
       1
+     ],
+     "early14_calls": [
+      102,
+      102
+     ],
+     "ff_early14_steps": [
+      22,
+      22
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     },
     "P": {
@@ -3994,6 +4751,24 @@
      "n_generate_calls": [
       2,
       2
+     ],
+     "early14_calls": [
+      342,
+      342
+     ],
+     "ff_early14_steps": [
+      74,
+      74
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     }
    }
@@ -4096,6 +4871,24 @@
      "n_generate_calls": [
       1,
       1
+     ],
+     "early14_calls": [
+      199,
+      199
+     ],
+     "ff_early14_steps": [
+      49,
+      49
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
      ]
     },
     "P": {
@@ -4197,6 +4990,1469 @@
      "n_generate_calls": [
       2,
       2
+     ],
+     "early14_calls": [
+      352,
+      352
+     ],
+     "ff_early14_steps": [
+      87,
+      87
+     ],
+     "event_time_s": [
+      null,
+      null
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "None"
+     ]
+    }
+   }
+  }
+ },
+ "tail_drain_on_vs_off": {
+  "cat4_16_drainP": {
+   "n_items": 300,
+   "baseline": "P",
+   "arms": {
+    "P": {
+     "arm": "P",
+     "walls_s": [
+      95.899,
+      96.732
+     ],
+     "speedup_vs_base": 1.0,
+     "valid": "300/300",
+     "score": 0.8834,
+     "objective_score_e2e": 0.883397,
+     "paired_delta_mean": 0.0,
+     "paired_delta_95ci": [
+      0.0,
+      0.0
+     ],
+     "items_up_down_tied": [
+      0,
+      0,
+      300
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      4.5102,
+      4.5102
+     ],
+     "phys_peak_gb": [
+      5.9183,
+      5.9282
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      5.226,
+      5.307
+     ],
+     "latency_p50_s": [
+      69.159,
+      69.87
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       6,
+       1
+      ],
+      [
+       16,
+       4
+      ]
+     ],
+     "admissions": [
+      20,
+      20
+     ],
+     "expected_waves_if_wave_mode": [
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1
+     ],
+     "decode_steps": [
+      1700,
+      1700
+     ],
+     "decode_rows_mean": [
+      8.71,
+      8.71
+     ],
+     "prefill_sec": [
+      21.08,
+      21.67
+     ],
+     "decode_sec": [
+      74.44,
+      74.68
+     ],
+     "kv_i8": [
+      "False"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      8.738,
+      8.833
+     ],
+     "visible_p50_s": [
+      70.878,
+      71.595
+     ],
+     "n_generate_calls": [
+      20,
+      20
+     ],
+     "early14_calls": [
+      4900,
+      4900
+     ],
+     "ff_early14_steps": [
+      1030,
+      1030
+     ],
+     "event_time_s": [
+      {
+       "admit": 21.395,
+       "dec": 39.106,
+       "jump": 0.162,
+       "e14": 35.088
+      },
+      {
+       "admit": 21.984,
+       "dec": 39.249,
+       "jump": 0.162,
+       "e14": 35.19
+      }
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "caf6d00c9ab482c8"
+     ]
+    },
+    "Pd": {
+     "arm": "Pd",
+     "walls_s": [
+      81.235,
+      81.579
+     ],
+     "speedup_vs_base": 1.1831,
+     "valid": "300/300",
+     "score": 0.8834,
+     "objective_score_e2e": 0.883397,
+     "paired_delta_mean": 0.0,
+     "paired_delta_95ci": [
+      0.0,
+      0.0
+     ],
+     "items_up_down_tied": [
+      0,
+      0,
+      300
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      4.5102,
+      4.5102
+     ],
+     "phys_peak_gb": [
+      5.9228,
+      6.0114
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      4.966,
+      5.015
+     ],
+     "latency_p50_s": [
+      59.564,
+      59.855
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       6,
+       1
+      ],
+      [
+       16,
+       4
+      ]
+     ],
+     "admissions": [
+      20,
+      20
+     ],
+     "expected_waves_if_wave_mode": [
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1
+     ],
+     "decode_steps": [
+      2476,
+      2476
+     ],
+     "decode_rows_mean": [
+      9.72,
+      9.72
+     ],
+     "prefill_sec": [
+      21.45,
+      21.73
+     ],
+     "decode_sec": [
+      59.41,
+      59.47
+     ],
+     "kv_i8": [
+      "False"
+     ],
+     "token_seq_diff_vs_base": 5,
+     "decoded_text_diff_vs_base": 1,
+     "first_return_s": [
+      7.549,
+      7.603
+     ],
+     "visible_p50_s": [
+      61.1,
+      61.396
+     ],
+     "n_generate_calls": [
+      20,
+      20
+     ],
+     "early14_calls": [
+      340,
+      340
+     ],
+     "ff_early14_steps": [
+      99,
+      99
+     ],
+     "event_time_s": [
+      {
+       "admit": 21.755,
+       "dec": 56.057,
+       "jump": 0.263,
+       "e14": 3.012
+      },
+      {
+       "admit": 22.044,
+       "dec": 56.112,
+       "jump": 0.263,
+       "e14": 3.012
+      }
+     ],
+     "tail_drain": [
+      "off"
+     ],
+     "script_sha256": [
+      "caf6d00c9ab482c8"
+     ]
+    },
+    "S": {
+     "arm": "S",
+     "walls_s": [
+      80.523,
+      81.612
+     ],
+     "speedup_vs_base": 1.1881,
+     "valid": "300/300",
+     "score": 0.8834,
+     "objective_score_e2e": 0.883397,
+     "paired_delta_mean": 0.0,
+     "paired_delta_95ci": [
+      0.0,
+      0.0
+     ],
+     "items_up_down_tied": [
+      0,
+      0,
+      300
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      4.6148,
+      4.6148
+     ],
+     "phys_peak_gb": [
+      6.0701,
+      6.075
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      4.954,
+      5.029
+     ],
+     "latency_p50_s": [
+      59.087,
+      59.945
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       16,
+       16
+      ]
+     ],
+     "admissions": [
+      20,
+      20
+     ],
+     "expected_waves_if_wave_mode": [
+      10,
+      10
+     ],
+     "decode_steps": [
+      2438,
+      2438
+     ],
+     "decode_rows_mean": [
+      9.79,
+      9.79
+     ],
+     "prefill_sec": [
+      21.16,
+      21.94
+     ],
+     "decode_sec": [
+      59.28,
+      59.59
+     ],
+     "kv_i8": [
+      "False"
+     ],
+     "token_seq_diff_vs_base": 5,
+     "decoded_text_diff_vs_base": 1,
+     "first_return_s": [
+      56.615,
+      57.379
+     ],
+     "visible_p50_s": [
+      80.523,
+      81.612
+     ],
+     "n_generate_calls": [
+      2,
+      2
+     ],
+     "early14_calls": [
+      491,
+      491
+     ],
+     "ff_early14_steps": [
+      131,
+      131
+     ],
+     "event_time_s": [
+      {
+       "admit": 21.438,
+       "dec": 54.902,
+       "jump": 0.26,
+       "e14": 3.869
+      },
+      {
+       "admit": 22.221,
+       "dec": 55.188,
+       "jump": 0.261,
+       "e14": 3.888
+      }
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "caf6d00c9ab482c8"
+     ]
+    }
+   }
+  },
+  "cat4_16_drainR": {
+   "n_items": 300,
+   "baseline": "R",
+   "arms": {
+    "R": {
+     "arm": "R",
+     "walls_s": [
+      66.088,
+      65.938
+     ],
+     "speedup_vs_base": 1.0,
+     "valid": "300/300",
+     "score": 0.883,
+     "objective_score_e2e": 0.883027,
+     "paired_delta_mean": 0.0,
+     "paired_delta_95ci": [
+      0.0,
+      0.0
+     ],
+     "items_up_down_tied": [
+      0,
+      0,
+      300
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      4.509,
+      4.509
+     ],
+     "phys_peak_gb": [
+      5.9242,
+      5.965
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      5.045,
+      5.033
+     ],
+     "latency_p50_s": [
+      50.789,
+      50.669
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       16,
+       4
+      ]
+     ],
+     "admissions": [
+      68,
+      68
+     ],
+     "expected_waves_if_wave_mode": [
+      10,
+      10
+     ],
+     "decode_steps": [
+      1756,
+      1756
+     ],
+     "decode_rows_mean": [
+      14.49,
+      14.49
+     ],
+     "prefill_sec": [
+      22.2,
+      22.05
+     ],
+     "decode_sec": [
+      43.8,
+      43.8
+     ],
+     "kv_i8": [
+      "False"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      48.223,
+      48.123
+     ],
+     "visible_p50_s": [
+      66.088,
+      65.938
+     ],
+     "n_generate_calls": [
+      2,
+      2
+     ],
+     "early14_calls": [
+      174,
+      174
+     ],
+     "ff_early14_steps": [
+      40,
+      40
+     ],
+     "event_time_s": [
+      {
+       "admit": 23.055,
+       "dec": 41.607,
+       "jump": 0.021,
+       "e14": 1.351
+      },
+      {
+       "admit": 22.905,
+       "dec": 41.606,
+       "jump": 0.021,
+       "e14": 1.352
+      }
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "caf6d00c9ab482c8"
+     ]
+    },
+    "Rd": {
+     "arm": "Rd",
+     "walls_s": [
+      65.639,
+      65.599
+     ],
+     "speedup_vs_base": 1.006,
+     "valid": "300/300",
+     "score": 0.883,
+     "objective_score_e2e": 0.883027,
+     "paired_delta_mean": 0.0,
+     "paired_delta_95ci": [
+      0.0,
+      0.0
+     ],
+     "items_up_down_tied": [
+      0,
+      0,
+      300
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      4.509,
+      4.509
+     ],
+     "phys_peak_gb": [
+      6.0127,
+      5.9523
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      5.04,
+      5.047
+     ],
+     "latency_p50_s": [
+      50.497,
+      50.467
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       16,
+       4
+      ]
+     ],
+     "admissions": [
+      68,
+      68
+     ],
+     "expected_waves_if_wave_mode": [
+      10,
+      10
+     ],
+     "decode_steps": [
+      1795,
+      1795
+     ],
+     "decode_rows_mean": [
+      14.38,
+      14.38
+     ],
+     "prefill_sec": [
+      22.13,
+      22.09
+     ],
+     "decode_sec": [
+      43.42,
+      43.42
+     ],
+     "kv_i8": [
+      "False"
+     ],
+     "token_seq_diff_vs_base": 1,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      47.942,
+      47.919
+     ],
+     "visible_p50_s": [
+      65.639,
+      65.599
+     ],
+     "n_generate_calls": [
+      2,
+      2
+     ],
+     "early14_calls": [
+      15,
+      15
+     ],
+     "ff_early14_steps": [
+      2,
+      2
+     ],
+     "event_time_s": [
+      {
+       "admit": 22.984,
+       "dec": 42.454,
+       "jump": 0.045,
+       "e14": 0.101
+      },
+      {
+       "admit": 22.943,
+       "dec": 42.456,
+       "jump": 0.044,
+       "e14": 0.102
+      }
+     ],
+     "tail_drain": [
+      "off"
+     ],
+     "script_sha256": [
+      "caf6d00c9ab482c8"
+     ]
+    }
+   }
+  },
+  "lq16_drainR": {
+   "n_items": 16,
+   "baseline": "R",
+   "arms": {
+    "R": {
+     "arm": "R",
+     "walls_s": [
+      7.369,
+      7.324
+     ],
+     "speedup_vs_base": 1.0,
+     "valid": "16/16",
+     "score": 0.941,
+     "objective_score_e2e": 0.94104,
+     "paired_delta_mean": 0.0,
+     "paired_delta_95ci": [
+      0.0,
+      0.0
+     ],
+     "items_up_down_tied": [
+      0,
+      0,
+      16
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      4.2458,
+      4.2458
+     ],
+     "phys_peak_gb": [
+      5.2396,
+      5.3054
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      3.885,
+      3.853
+     ],
+     "latency_p50_s": [
+      5.692,
+      5.651
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       16,
+       4
+      ]
+     ],
+     "admissions": [
+      1,
+      1
+     ],
+     "expected_waves_if_wave_mode": [
+      1
+     ],
+     "decode_steps": [
+      142,
+      142
+     ],
+     "decode_rows_mean": [
+      8.82,
+      8.82
+     ],
+     "prefill_sec": [
+      1.54,
+      1.51
+     ],
+     "decode_sec": [
+      5.81,
+      5.79
+     ],
+     "kv_i8": [
+      "True"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      7.369,
+      7.324
+     ],
+     "visible_p50_s": [
+      7.369,
+      7.324
+     ],
+     "n_generate_calls": [
+      1,
+      1
+     ],
+     "early14_calls": [
+      425,
+      425
+     ],
+     "ff_early14_steps": [
+      85,
+      85
+     ],
+     "event_time_s": [
+      {
+       "admit": 1.559,
+       "dec": 3.278,
+       "jump": 0,
+       "e14": 2.526
+      },
+      {
+       "admit": 1.528,
+       "dec": 3.27,
+       "jump": 0,
+       "e14": 2.52
+      }
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "caf6d00c9ab482c8"
+     ]
+    },
+    "Rd": {
+     "arm": "Rd",
+     "walls_s": [
+      6.123,
+      6.112
+     ],
+     "speedup_vs_base": 1.2009,
+     "valid": "16/16",
+     "score": 0.941,
+     "objective_score_e2e": 0.94104,
+     "paired_delta_mean": 0.0,
+     "paired_delta_95ci": [
+      0.0,
+      0.0
+     ],
+     "items_up_down_tied": [
+      0,
+      0,
+      16
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      4.2448,
+      4.2458
+     ],
+     "phys_peak_gb": [
+      5.2784,
+      5.3046
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      3.344,
+      3.335
+     ],
+     "latency_p50_s": [
+      4.655,
+      4.643
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       16,
+       4
+      ]
+     ],
+     "admissions": [
+      1,
+      1
+     ],
+     "expected_waves_if_wave_mode": [
+      1
+     ],
+     "decode_steps": [
+      194,
+      194
+     ],
+     "decode_rows_mean": [
+      10.44,
+      10.44
+     ],
+     "prefill_sec": [
+      1.52,
+      1.52
+     ],
+     "decode_sec": [
+      4.58,
+      4.58
+     ],
+     "kv_i8": [
+      "True"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      6.123,
+      6.112
+     ],
+     "visible_p50_s": [
+      6.123,
+      6.112
+     ],
+     "n_generate_calls": [
+      1,
+      1
+     ],
+     "early14_calls": [
+      27,
+      27
+     ],
+     "ff_early14_steps": [
+      9,
+      9
+     ],
+     "event_time_s": [
+      {
+       "admit": 1.538,
+       "dec": 4.42,
+       "jump": 0,
+       "e14": 0.159
+      },
+      {
+       "admit": 1.53,
+       "dec": 4.417,
+       "jump": 0,
+       "e14": 0.16
+      }
+     ],
+     "tail_drain": [
+      "off"
+     ],
+     "script_sha256": [
+      "caf6d00c9ab482c8"
+     ]
+    }
+   }
+  },
+  "lq24_drainR": {
+   "n_items": 24,
+   "baseline": "R",
+   "arms": {
+    "R": {
+     "arm": "R",
+     "walls_s": [
+      8.997,
+      9.069
+     ],
+     "speedup_vs_base": 1.0,
+     "valid": "24/24",
+     "score": 0.9438,
+     "objective_score_e2e": 0.943842,
+     "paired_delta_mean": 0.0,
+     "paired_delta_95ci": [
+      0.0,
+      0.0
+     ],
+     "items_up_down_tied": [
+      0,
+      0,
+      24
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      4.3182,
+      4.3182
+     ],
+     "phys_peak_gb": [
+      5.339,
+      5.3145
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      4.915,
+      4.979
+     ],
+     "latency_p50_s": [
+      7.22,
+      7.292
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       24,
+       6
+      ]
+     ],
+     "admissions": [
+      1,
+      1
+     ],
+     "expected_waves_if_wave_mode": [
+      1
+     ],
+     "decode_steps": [
+      137,
+      137
+     ],
+     "decode_rows_mean": [
+      14.42,
+      14.42
+     ],
+     "prefill_sec": [
+      2.25,
+      2.3
+     ],
+     "decode_sec": [
+      6.73,
+      6.75
+     ],
+     "kv_i8": [
+      "True"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      8.997,
+      9.069
+     ],
+     "visible_p50_s": [
+      8.997,
+      9.069
+     ],
+     "n_generate_calls": [
+      1,
+      1
+     ],
+     "early14_calls": [
+      529,
+      529
+     ],
+     "ff_early14_steps": [
+      99,
+      99
+     ],
+     "event_time_s": [
+      {
+       "admit": 2.266,
+       "dec": 3.565,
+       "jump": 0,
+       "e14": 3.158
+      },
+      {
+       "admit": 2.319,
+       "dec": 3.578,
+       "jump": 0,
+       "e14": 3.164
+      }
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "caf6d00c9ab482c8"
+     ]
+    },
+    "Rd": {
+     "arm": "Rd",
+     "walls_s": [
+      7.447,
+      7.464
+     ],
+     "speedup_vs_base": 1.2116,
+     "valid": "24/24",
+     "score": 0.9438,
+     "objective_score_e2e": 0.943842,
+     "paired_delta_mean": 0.0,
+     "paired_delta_95ci": [
+      0.0,
+      0.0
+     ],
+     "items_up_down_tied": [
+      0,
+      0,
+      24
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      4.3182,
+      4.3182
+     ],
+     "phys_peak_gb": [
+      5.3902,
+      5.3425
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      4.347,
+      4.361
+     ],
+     "latency_p50_s": [
+      6.002,
+      6.015
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       24,
+       6
+      ]
+     ],
+     "admissions": [
+      1,
+      1
+     ],
+     "expected_waves_if_wave_mode": [
+      1
+     ],
+     "decode_steps": [
+      206,
+      206
+     ],
+     "decode_rows_mean": [
+      15.5,
+      15.5
+     ],
+     "prefill_sec": [
+      2.28,
+      2.29
+     ],
+     "decode_sec": [
+      5.15,
+      5.16
+     ],
+     "kv_i8": [
+      "True"
+     ],
+     "token_seq_diff_vs_base": 2,
+     "decoded_text_diff_vs_base": 2,
+     "first_return_s": [
+      7.447,
+      7.464
+     ],
+     "visible_p50_s": [
+      7.447,
+      7.464
+     ],
+     "n_generate_calls": [
+      1,
+      1
+     ],
+     "early14_calls": [
+      16,
+      16
+     ],
+     "ff_early14_steps": [
+      5,
+      5
+     ],
+     "event_time_s": [
+      {
+       "admit": 2.293,
+       "dec": 5.053,
+       "jump": 0,
+       "e14": 0.094
+      },
+      {
+       "admit": 2.306,
+       "dec": 5.057,
+       "jump": 0,
+       "e14": 0.094
+      }
+     ],
+     "tail_drain": [
+      "off"
+     ],
+     "script_sha256": [
+      "caf6d00c9ab482c8"
+     ]
+    }
+   }
+  },
+  "lq_64_drainR": {
+   "n_items": 96,
+   "baseline": "R",
+   "arms": {
+    "R": {
+     "arm": "R",
+     "walls_s": [
+      19.989,
+      20.43
+     ],
+     "speedup_vs_base": 1.0,
+     "valid": "96/96",
+     "score": 0.9403,
+     "objective_score_e2e": 0.940291,
+     "paired_delta_mean": 0.0,
+     "paired_delta_95ci": [
+      0.0,
+      0.0
+     ],
+     "items_up_down_tied": [
+      0,
+      0,
+      96
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      4.8906,
+      4.8906
+     ],
+     "phys_peak_gb": [
+      6.0088,
+      6.0135
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      9.568,
+      9.895
+     ],
+     "latency_p50_s": [
+      15.462,
+      15.879
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       64,
+       16
+      ]
+     ],
+     "admissions": [
+      3,
+      3
+     ],
+     "expected_waves_if_wave_mode": [
+      2
+     ],
+     "decode_steps": [
+      299,
+      299
+     ],
+     "decode_rows_mean": [
+      43.18,
+      43.18
+     ],
+     "prefill_sec": [
+      9.18,
+      9.49
+     ],
+     "decode_sec": [
+      10.77,
+      10.91
+     ],
+     "kv_i8": [
+      "True"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      19.989,
+      20.43
+     ],
+     "visible_p50_s": [
+      19.989,
+      20.43
+     ],
+     "n_generate_calls": [
+      1,
+      1
+     ],
+     "early14_calls": [
+      102,
+      102
+     ],
+     "ff_early14_steps": [
+      22,
+      22
+     ],
+     "event_time_s": [
+      {
+       "admit": 9.227,
+       "dec": 10.135,
+       "jump": 0,
+       "e14": 0.608
+      },
+      {
+       "admit": 9.535,
+       "dec": 10.268,
+       "jump": 0,
+       "e14": 0.608
+      }
+     ],
+     "tail_drain": [
+      "on"
+     ],
+     "script_sha256": [
+      "caf6d00c9ab482c8"
+     ]
+    },
+    "Rd": {
+     "arm": "Rd",
+     "walls_s": [
+      19.891,
+      20.312
+     ],
+     "speedup_vs_base": 1.0054,
+     "valid": "96/96",
+     "score": 0.9403,
+     "objective_score_e2e": 0.940291,
+     "paired_delta_mean": 0.0,
+     "paired_delta_95ci": [
+      0.0,
+      0.0
+     ],
+     "items_up_down_tied": [
+      0,
+      0,
+      96
+     ],
+     "sign_test_p": 1.0,
+     "repeat_runs_token_diffs": 0,
+     "mlx_peak_gb": [
+      4.8906,
+      4.8906
+     ],
+     "phys_peak_gb": [
+      5.9878,
+      6.0203
+     ],
+     "rep_loops": [
+      0,
+      0
+     ],
+     "finish_length": [
+      0,
+      0
+     ],
+     "ttfo_s": [
+      9.699,
+      9.993
+     ],
+     "latency_p50_s": [
+      15.62,
+      16.049
+     ],
+     "engaged_rolling": [
+      "True"
+     ],
+     "slots_eff_refill": [
+      [
+       64,
+       16
+      ]
+     ],
+     "admissions": [
+      3,
+      3
+     ],
+     "expected_waves_if_wave_mode": [
+      2
+     ],
+     "decode_steps": [
+      313,
+      313
+     ],
+     "decode_rows_mean": [
+      41.92,
+      41.92
+     ],
+     "prefill_sec": [
+      9.28,
+      9.6
+     ],
+     "decode_sec": [
+      10.57,
+      10.68
+     ],
+     "kv_i8": [
+      "True"
+     ],
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "first_return_s": [
+      19.89,
+      20.312
+     ],
+     "visible_p50_s": [
+      19.89,
+      20.312
+     ],
+     "n_generate_calls": [
+      1,
+      1
+     ],
+     "early14_calls": [
+      5,
+      5
+     ],
+     "ff_early14_steps": [
+      1,
+      1
+     ],
+     "event_time_s": [
+      {
+       "admit": 9.332,
+       "dec": 10.509,
+       "jump": 0,
+       "e14": 0.03
+      },
+      {
+       "admit": 9.647,
+       "dec": 10.616,
+       "jump": 0,
+       "e14": 0.029
+      }
+     ],
+     "tail_drain": [
+      "off"
+     ],
+     "script_sha256": [
+      "caf6d00c9ab482c8"
      ]
     }
    }
