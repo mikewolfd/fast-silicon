@@ -413,6 +413,20 @@ def _max_rss_bytes() -> int:
     return rss if platform.system() == "Darwin" else rss * 1024
 
 
+def _engaged_decode_path(stats: Mapping[str, Any]) -> str | None:
+    """Name the decode path a `generate_batch` call actually ran, not the requested one.
+
+    `fast-qwen3` reports `decode_path` itself. `fast-gemma4` reports only `rolling` (True for the slot-refill
+    scheduler, False for static waves, ANE-hetero or MTP-speculative), so its label is derived from that.
+    Backends that report neither get no label.
+    """
+    if stats.get("decode_path"):
+        return str(stats["decode_path"])
+    if "rolling" in stats:
+        return "rolling" if stats["rolling"] else "static"
+    return None
+
+
 def _merge_daemon_telemetry(
     mem4: dict[str, Any],
     diag: dict[str, Any],
@@ -2517,8 +2531,7 @@ def _run_llm_worker(
                     "repeat_loop_count": tot_rep_4,
                     "finish_length_count": tot_len_4,
                     "device_guard_tripped": guard_tripped,
-                    # Engaged path (e.g. "static", "rolling", "static_fallback"), not the requested one.
-                    "decode_path": sorted({str(st.get("decode_path")) for st in (lq_st, bf_st) if st.get("decode_path")}),
+                    "decode_path": sorted({p for p in map(_engaged_decode_path, (lq_st, bf_st)) if p}),
                 }
                 if model_settings:
                     diag4.update(model_settings, json_layout=extra.gemma_json_layout if use_llg else None)

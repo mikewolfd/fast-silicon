@@ -160,6 +160,18 @@ def test_required_generation_grammar_failure_identifies_the_item() -> None:
     assert seen == [None, False, False, True]
 
 
+def test_engaged_decode_path_labels_qwen_and_gemma_stats() -> None:
+    out = _load_script("decode_path_label", "benchmark_outcomes.py")
+    # fast-qwen3 names its own path; the label passes through even when `rolling` is also set.
+    assert out._engaged_decode_path({"decode_path": "rolling_b_reduced_for_kv", "rolling": True}) == "rolling_b_reduced_for_kv"
+    assert out._engaged_decode_path({"decode_path": "static_fallback"}) == "static_fallback"
+    # fast-gemma4 reports only `rolling` (static waves when False).
+    assert out._engaged_decode_path({"rolling": True, "waves": 1}) == "rolling"
+    assert out._engaged_decode_path({"rolling": False, "waves": 3}) == "static"
+    # Backends that report neither (gpt-oss, public adapters, empty batches) get no label.
+    assert out._engaged_decode_path({"completion_tokens": 0, "mask_fallbacks": 0}) is None
+
+
 def test_retrieval_run_abba_and_compare_require_all_selected_queries(tmp_path, monkeypatch, capsys) -> None:
     out = _load_script("retrieval_gate_runner", "benchmark_outcomes.py")
     ids = ["unjudged", "miss", "hit"]
