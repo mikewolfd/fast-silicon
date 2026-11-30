@@ -2881,3 +2881,120 @@ def test_clinc_router_ane_fallback_only_when_allowed_cpu(monkeypatch, caplog) ->
     monkeypatch.setitem(sys.modules, "fast_embeddinggemma_2", types.SimpleNamespace(FastEmbeddingGemma2=fake_cls(True)))
     router = load_clinc_retrieval_router(embedder_mode="ane", fallback_to_gpu=True)
     assert made == ["ane"] and router.embedder_mode == "ane" and router.embedder_fallback is None
+
+
+def test_shipped_behavior_digest_matches_exact_fixture_score_bytes():
+    from hashlib import sha256
+    from struct import pack
+
+    from fast_decision_models import _determinism_cases as fixture
+    from fast_decision_models._determinism import behaviour_digest
+    from fast_decision_models.genrm import load_ragtruth_profile
+    from fast_decision_models.reward_model import load_reward_profile
+
+    for profile, cases, scores in (
+        (load_ragtruth_profile(), fixture.JUDGE_CASES, fixture.JUDGE_SCORES),
+        (load_reward_profile(), fixture.REWARD_CASES, fixture.REWARD_SCORES),
+    ):
+        assert len(cases) == len(scores) == len({case["id"] for case in cases}) == 32
+        expected = sha256(b"".join(pack(">d", value) for vector in scores for value in vector)).hexdigest()
+        assert behaviour_digest(scores) == profile.behaviour_digest == expected
+        assert behaviour_digest([[0.0]]) != behaviour_digest([[-0.0]])
+
+
+def test_verify_and_refit_use_measured_fixture_and_refuse_wrong_batch(tmp_path, monkeypatch, capsys):
+    from contextlib import nullcontext
+    import json
+    from math import exp
+
+    from fast_decision_models import _determinism_cases as fixture, cli, genrm
+
+    profile = genrm.load_ragtruth_profile()
+    scores = {case["id"]: values[0] for case, values in zip(fixture.JUDGE_CASES, fixture.JUDGE_SCORES, strict=True)}
+
+    class Judge:
+        def __init__(self, *, model_dir=None, batch_size=1):
+            self.batch_size = batch_size
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            pass
+
+        def decide_ragtruth_faithfulness(self, cases, *, profile):
+            batch = min(self.batch_size, len(cases))
+            observed = {**profile.fingerprint, "batch_size": batch} if profile.fingerprint else {
+                **genrm.load_ragtruth_profile().fingerprint, "batch_size": batch,
+            }
+            results = []
+            for case in cases:
+                score = scores.get(case.get("id"), 2.0 if case.get("is_faithful") else -2.0)
+                score += 1.0 if batch != 1 else 0.0
+                probability = 1.0 / (1.0 + exp(-score))
+                decision = profile.decide(score, fingerprint=observed)
+                results.append(genrm.GenRMBinaryResult(probability, score, *decision, observed, 600))
+            return results
+
+    monkeypatch.setattr(cli, "acquire_hw_lock", lambda _label: nullcontext())
+    monkeypatch.setattr(genrm, "GenRMScorer", Judge)
+    assert cli.main(["verify", "--determinism", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)["genrm"]
+    assert report["digest_matches"] and report["item_count"] == 32
+    assert cli.main(["verify", "--determinism", "--batch-size", "8", "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)["genrm"]
+    assert not report["score_bits_identical"]
+    assert report["refit_command"] == profile.refit_command
+    assert any("batch_size" in note for note in report["failures"])
+    assert any(row["verdict"] == "uncertain" for row in report["items"])
+
+    fit = tmp_path / "fit.jsonl"
+    output = tmp_path / "fit-profile.json"
+    rows = [{"id": str(i), "context": "A trial record.", "query": "What changed?", "output": "Nothing.",
+             "is_faithful": i % 2 == 0} for i in range(8)]
+    fit.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    assert cli.main(["refit", "--backend", "genrm", "--fit-file", str(fit), "--output", str(output)]) == 0
+    capsys.readouterr()
+    refitted = genrm.load_ragtruth_profile(output)
+    assert refitted.fit_record["n"] == 8
+    assert refitted.behaviour_digest == profile.behaviour_digest
+    assert refitted.verified_on == ({key: profile.fingerprint[key] for key in ("chip_family", "mlx_version", "macos_build")},)
+    original = output.read_bytes()
+    with pytest.raises(SystemExit) as already_exists:
+        cli.main(["refit", "--fit-file", str(fit), "--output", str(output)])
+    assert already_exists.value.code == 2
+    assert output.read_bytes() == original
+    capsys.readouterr()
+    assert cli.main(["score", "--type", "noul", "--question", "Claim.", "--state", "Source.",
+                     "--profile", str(output), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["verdict"] in ("no", "uncertain")
+
+
+def test_laya_determinism_checks_scores_without_blocking_on_placement(tmp_path, monkeypatch, capsys):
+    from contextlib import nullcontext
+    import json
+
+    from fast_decision_models import cli
+
+    class Laya:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def inspect_compute_plans(self):
+            raise AssertionError("The score comparison called the separate placement check.")
+
+        def encode_item(self, _state, qdef):
+            return 0.9 if qdef["id"] == "root_cause_match" else 0.1
+
+        def score_noul_batch(self, inputs):
+            return inputs
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cli, "LayaAneBackend", Laya)
+    monkeypatch.setattr(cli, "ensure_laya_dylib", lambda: tmp_path)
+    monkeypatch.setattr(cli, "acquire_hw_lock", lambda _label: nullcontext())
+    assert cli.main(["verify", "--determinism", "--backend", "laya-ane", "--laya-dir", str(tmp_path), "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)["laya-ane"]
+    assert report["passed"] and report["probabilities"] == [0.9, 0.1, 0.1]

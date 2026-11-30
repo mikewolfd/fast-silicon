@@ -516,7 +516,7 @@ def test_builtin_profile_pins_chip_and_reports_runtime_drift(monkeypatch) -> Non
     assert profile.decide(2.0, fingerprint={**setup, "macos_build": "different"}).verdict == "uncertain"
     assert profile.decide(2.0, fingerprint={**setup, "mlx_enable_tf32": not setup["mlx_enable_tf32"]}).verdict == "uncertain"
     assert profile.decide(2.0, fingerprint={**setup, "fast_qwen3_use_gdn_metal": True}).verdict == "uncertain"
-    assert profile.refit_command is None
+    assert profile.refit_command == "decision-models refit --backend genrm --fit-file FIT.jsonl --output PROFILE.json"
 
 
 def test_observing_prefill_preserves_legacy_singleton_kv_and_actual_batch(fake_mlx_array):

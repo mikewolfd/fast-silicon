@@ -10,6 +10,7 @@ import shutil
 from typing import Any, Mapping, Sequence
 
 from ._common import runtime_fingerprint, softmax_vec
+from ._determinism_cases import REWARD_DIGEST
 from .calibration import CalibrationProfile
 from .genrm import GenRMBestOfKResult
 
@@ -68,6 +69,7 @@ def load_reward_profile(path: str | Path | None = None) -> CalibrationProfile:
     return CalibrationProfile(
         MODEL_ID, "rewardbench2", "temperature",
         lead_noise_band=1.9073486328125e-06, confidence_margin=1.7237801551818845,
+        behaviour_digest=REWARD_DIGEST,
         fingerprint=fingerprint,
         verified_on=tuple({"mlx_version": v, "chip_family": "M5"} for v in ("0.32.5", "0.32.4")),
         fit_record={
@@ -150,7 +152,7 @@ class RewardModelScorer:
         self._score_one = score_one
 
     def score_best_of_k(
-        self, items: Sequence[Mapping[str, Any] | tuple[str, Sequence[str]]],
+        self, items: Sequence[Mapping[str, Any] | tuple[str, Sequence[str]]], *, behaviour_digest: str | None = None,
     ) -> list[RewardModelResult]:
         if not items:
             return []
@@ -168,11 +170,12 @@ class RewardModelScorer:
         for prompt, candidates in cases:
             scores, lengths = zip(*(self._score_one(prompt, candidate) for candidate in candidates), strict=True)
             observed = dict(self._fingerprint or {})
-            decision = self.profile.decide_pick(scores, fingerprint=observed)
+            decision = self.profile.decide_pick(scores, fingerprint=observed, behaviour_digest=behaviour_digest)
             first, second, *_ = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)
             probs = tuple(softmax_vec(scores, 1.0))
             action = decision.refit_command
-            if decision.reason not in (None, "noise_band", "confidence_margin", "tie") and not action:
+            if (decision.reason not in (None, "noise_band", "confidence_margin", "tie") and not action
+                    and self.profile._setup_evidence(observed, behaviour_digest)[0] is not None):
                 action = "Restore the recorded Skywork setup or supply a profile verified for this setup."
             results.append(RewardModelResult(
                 best_idx=first, probs=probs, margin_top1_top2=probs[first] - probs[second],

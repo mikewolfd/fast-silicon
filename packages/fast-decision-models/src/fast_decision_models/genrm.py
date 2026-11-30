@@ -16,6 +16,7 @@ from typing import Any
 import numpy as np
 
 from ._common import runtime_fingerprint
+from ._determinism_cases import JUDGE_DIGEST
 from .calibration import CalibrationProfile
 
 RAGTRUTH_GENRM_SYSTEM = (
@@ -91,7 +92,9 @@ RAGTRUTH_GENRM_PROFILE: dict[str, Any] = {
         "accuracy_on_answered": 0.8932461873638344,
         "flips": 0
     },
-    "on_mismatch": "uncertain"
+    "on_mismatch": "uncertain",
+    "behaviour_digest": JUDGE_DIGEST,
+    "refit_command": "decision-models refit --backend genrm --fit-file FIT.jsonl --output PROFILE.json",
 }
 
 

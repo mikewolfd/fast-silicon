@@ -394,3 +394,36 @@ def test_laya_nmtz_zero_compile_and_hetero_engine_hw(tmp_path) -> None:
             for idx, (ph, (_, _, expected)) in enumerate(zip(het_ps, mixed_cases)):
                 assert (ph >= 0.5) == expected, f"Hetero sample[{idx}] expected {expected}, got {ph:.4f}"
 
+
+
+@pytest.mark.gpu_ane
+def test_genrm_shipped_determinism_profile_hw(capsys) -> None:
+    """Catch a stale stored digest or actual drift on the pinned judge shape."""
+    import json
+    import os
+
+    from fast_decision_models.cli import main
+    from fast_decision_models.genrm import load_ragtruth_profile
+    from fast_shared.hw_check import probe_host_hardware
+
+    host = probe_host_hardware()
+    profile = load_ragtruth_profile()
+    if not any(all(host[key] == value for key, value in row.items()) for row in profile.verified_on):
+        pytest.skip("This chip, MLX version, and macOS build have no verified model profile.")
+    model_dir = os.environ.get("FAST_DECISION_GENRM_MODEL_DIR")
+    if model_dir is None:
+        from fast_qwen3.paths import resolve_paths
+
+        try:
+            model_dir = str(resolve_paths(local_files_only=True).model_dir)
+        except (FileNotFoundError, RuntimeError):
+            pytest.skip("The pinned Qwen judge checkpoint is absent.")
+    assert main(["verify", "--determinism", "--backend", "genrm", "--json", "--qwen-model-dir", model_dir]) == 0
+    report = json.loads(capsys.readouterr().out)["genrm"]
+    assert report["passed"] and report["score_bits_identical"]
+    assert not report["changed_answered_verdicts"]
+    if host["mlx_version"] == profile.fingerprint["mlx_version"]:
+        assert report["digest_matches"]
+    assert sum(row["token_counts"][0] > 512 for row in report["items"]) == 16
+    assert sum(abs(row["scores_reference"][0] - profile.threshold) <= profile.noise_band
+               for row in report["items"]) >= 16
