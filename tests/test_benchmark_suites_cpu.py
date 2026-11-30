@@ -3470,6 +3470,9 @@ def test_cat1_subchunk_maxsim_and_cat2_genrm_worker_cpu(tmp_path: Path, monkeypa
     assert rec2["diagnostics"]["clinc150_151_acc"] == 1.0
     assert rec2["diagnostics"]["rewardbench2_macro_bo4"] is None
     assert "reward_bench_2" not in rec2["sub_benchmarks"]
+    grounding = rec2["sub_benchmarks"]["ragtruth_noul"]
+    assert grounding["decision_policy"] == "legacy_probability_control"
+    assert grounding["n_items"] == 2 and "coverage" not in grounding
 
 
 

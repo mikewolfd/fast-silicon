@@ -14,6 +14,8 @@ The fit combines RewardBench-2 tier-1 (250) and RewardBench-2 lab dev (400). The
 
 The fit and both test sets are pairwise disjoint by ID. The freeze digest `b27c2f11f014b9d3dd99316fbaafe7c859cf6159ee7e03ce5465a5114b3183f8` was recorded before either test capture was opened for this fit. Each held-out workload was evaluated once with both cuts on the same scores. The unseen score bits, gold labels and IDs matched the C1 original capture and both C2 candidate orders. The Arena labels matched the pinned sample by ID and input digest. No model was loaded for this comparison.
 
+The independent review found two unseen RewardBench-2 decisions that reuse fit prompts, one verbatim and one after normalizing case and whitespace. The reported results use the declared decision IDs. The overlap limits conclusions about transfer to disjoint prompts.
+
 | Held-out workload | n | Sorted ID SHA-256 |
 | --- | ---: | --- |
 | RewardBench-2 lab unseen | 1,102 | `4c43adde43e8d223c6f6e1fb86f8bd862260ac09d4a061c4b3e13656cfc61805` |

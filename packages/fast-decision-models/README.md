@@ -112,7 +112,7 @@ A pooled score can come from recognising the task instead of reading the input. 
 
 The RAGTruth judge got 487/600 (81.2%) at the raw cut and 509/600 (84.8%) with a cross-fitted threshold. [Decision measurements and intervals](../../docs/benchmarks/decision-docs-g1-20261130.md)
 
-The retained CLINC150 label route embeds the 150 intent names with EmbeddingGemma-2 and asks Laya to choose among the eight closest labels or answer out of scope. On the earlier base-M5 run it got 418/550 right and took 6.5 seconds for the CLINC phase, plus 2.2 seconds for the embedder setup. G2 reproduced all 550 score vectors with the fixed Neural Engine scorer. [Laya label route and exactness](../../docs/benchmarks/decision-small-models-g2-20261130.md)
+The retained CLINC150 label route embeds the 150 intent names with EmbeddingGemma-2 and asks Laya to choose among the eight closest labels or answer out of scope. On the earlier base-M5 run it got 418/550 right and took 6.5 seconds for the CLINC phase, plus 2.2 seconds for the embedder setup. The separate G2 exactness check reproduced all 550 first-stage domain vectors on the Neural Engine. [Label route](../../docs/benchmarks/decision-routing-d2-20261130.md) · [Head exactness](../../docs/benchmarks/decision-small-models-g2-20261130.md)
 
 The existing route applies a cosine floor for out-of-scope decisions. `fit_min_similarity` fits it on a labelled development set with the expected out-of-scope share. The benchmark retains `--clinc-routing two_stage` for replay and `--clinc-embedder-mode` to select the embedder. [Decision benchmark](../../docs/BENCHMARKS.md#decision-models)
 

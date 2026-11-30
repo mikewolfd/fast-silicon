@@ -1575,6 +1575,8 @@ def _run_cat2_single_backend(
             _mx_sync()
             r_rt = evaluate_ragtruth_noul(rt_items, rt_p_true, token_counts=rt_token_lengths)
             sub_reports["ragtruth_noul"] = {k: v for k, v in r_rt.items() if not k.startswith("per_item_")}
+            if is_genrm:
+                sub_reports["ragtruth_noul"]["decision_policy"] = "legacy_probability_control"
             all_valid.extend(r_rt["per_item_valid"])
             all_scores.extend(r_rt["per_item_scores"])
 
