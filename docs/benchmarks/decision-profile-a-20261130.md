@@ -24,3 +24,9 @@ The replay checks profile arithmetic and setup handling. It uses existing scores
 | RAGTruth tier-1 batch-8 capture | `3c5dedbfb13005dec5e276ccb39474fca2afde334fe165f5a15ea7b3c54965da` |
 | RAGTruth tier-1 batch-1 capture | `7787b808aa034d585b2efad50a09cbfc3b1c3560a4cc6f07b1fa0a35098235d3` |
 | RAGTruth 96-item sample sorted IDs | `134934b2a636ce2a4ef9f01e00dc5af82701bb15537fb58629952843043c1757` |
+
+## Independent review corrections
+
+The pick rule now fits a separate band on signed differences between candidates. Across the review's score pairs `[0.50, 0.38]` and `[0.40, 0.48]`, the original shared 0.05 band emitted opposite picks. The 0.10 lead band allows the first pick and abstains on the second. A floor still uses its own score band. With only a per-score band available, the pick rule allows twice that width for movement between two candidates.
+
+A raw-score call requires an explicit raw threshold. Existing probability profiles continue to use `predict_oos`. A serialized decision profile now marks its raw-score settings, which lets a legacy dictionary continue to ignore an unrelated `threshold` key. The metadata copy returned by `to_dict` is independent of the profile. A mismatch retains its reason even when the band abstains. Runtime fields compare by value and type. A profile with a stored behaviour digest requires a supplied match for exactness, with the existing verified-setup fallback still available.

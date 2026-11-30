@@ -28,7 +28,10 @@ def runtime_fingerprint(
         "backend": backend,
         "batch_size": batch_size,
         "template_digest": sha256(template.encode("utf-8")).hexdigest(),
+        "macos_build": hardware["macos_build"],
         "mlx_version": hardware["mlx_version"],
+        "mlx_enable_tf32": hardware["mlx_enable_tf32"],
+        "mlx_metal_no_nax": hardware["mlx_metal_no_nax"],
         "chip_family": hardware["chip_family"],
     }
 

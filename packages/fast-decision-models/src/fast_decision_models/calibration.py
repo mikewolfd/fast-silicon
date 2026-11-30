@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, field
+from itertools import combinations
 import math
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -402,19 +404,25 @@ class Decision(NamedTuple):
 
 
 def fit_noise_band(paired_scores: Any, *, score_step: float) -> float:
-    """Fit half the maximum spread of aligned fit scores across setups, plus one score step."""
+    """Fit half the largest paired movement plus one score step.
+    For [setup, item, candidate] inputs, use signed differences between candidates.
+    """
     np = _np()
     scores = np.asarray(paired_scores, dtype=np.float64)
-    if scores.ndim != 2 or scores.shape[0] < 2 or not scores.shape[1] or not np.isfinite(scores).all():
+    if scores.ndim not in (2, 3) or scores.shape[0] < 2 or not scores.size or not np.isfinite(scores).all():
         raise ValueError("Expected finite scores for the same items in at least two setups.")
     if not math.isfinite(score_step) or score_step < 0:
         raise ValueError("Expected a finite, non-negative score step.")
-    return float(np.ptp(scores, axis=0).max()) / 2 + score_step
+    if scores.ndim == 2:
+        spread = np.ptp(scores, axis=0).max()
+    else:
+        spread = max(np.ptp(a - b, axis=-1).max() for a, b in combinations(scores, 2))
+    return float(spread) / 2 + score_step
 
 
 _DECISION_FIELDS = (
     "threshold", "noise_band", "confidence_margin", "fingerprint", "behaviour_digest",
-    "verified_on", "fit_record", "on_mismatch", "refit_command",
+    "verified_on", "fit_record", "on_mismatch", "refit_command", "lead_noise_band",
 )
 _SETUP_VARIANT_FIELDS = ("mlx_version", "chip_family")
 
@@ -434,12 +442,13 @@ class CalibrationProfile:
     threshold: float | None = None
     noise_band: float | None = None
     confidence_margin: float | None = None
-    fingerprint: Mapping[str, Any] | None = None
+    fingerprint: Mapping[str, Any] | None = field(default=None, hash=False)
     behaviour_digest: str | None = None
-    verified_on: tuple[Mapping[str, Any], ...] | None = None
-    fit_record: Mapping[str, Any] | None = None
+    verified_on: tuple[Mapping[str, Any], ...] | None = field(default=None, hash=False)
+    fit_record: Mapping[str, Any] | None = field(default=None, hash=False)
     on_mismatch: str | None = None
     refit_command: str | None = None
+    lead_noise_band: float | None = None
 
     def __post_init__(self) -> None:
         if self.method not in ("platt", "temperature"):
@@ -454,7 +463,7 @@ class CalibrationProfile:
                 raise ValueError(f"Expected finite oos_threshold in (0, 1), got {self.oos_threshold}")
         if self.threshold is not None and not math.isfinite(self.threshold):
             raise ValueError("Expected a finite decision threshold.")
-        for width in (self.noise_band, self.confidence_margin):
+        for width in (self.noise_band, self.lead_noise_band, self.confidence_margin):
             if width is not None and (not math.isfinite(width) or width < 0):
                 raise ValueError("Expected finite, non-negative decision widths.")
         if self.on_mismatch not in (None, "uncertain", "answer", "error"):
@@ -464,51 +473,48 @@ class CalibrationProfile:
 
     def _setup_mismatch(self, runtime: Mapping[str, Any] | None, digest: str | None) -> str | None:
         pinned = self.fingerprint or {}
-        digest_matches = self.behaviour_digest is None or digest in (None, self.behaviour_digest)
+        digest_reason = None
+        if self.behaviour_digest is not None and digest != self.behaviour_digest:
+            digest_reason = "behaviour digest missing" if digest is None else "behaviour digest differs"
         if not pinned and not self.verified_on:
-            return None if digest_matches else "behaviour digest differs"
+            return digest_reason
         if runtime is None:
             return "runtime fingerprint unavailable"
 
-        def matches(setup: Mapping[str, Any]) -> bool:
-            return all(key in runtime and runtime[key] == value for key, value in setup.items())
+        def differs(key: str, value: Any) -> bool:
+            return key not in runtime or type(runtime[key]) is not type(value) or runtime[key] != value
 
+        def matches(setup: Mapping[str, Any]) -> bool:
+            return (not pinned or runtime.keys() == setup.keys()) and not any(differs(k, v) for k, v in setup.items())
         pinned_matches = bool(pinned) and matches(pinned)
-        if pinned_matches and digest_matches:
-            return None
         allowed = [{**pinned, **setup} for setup in self.verified_on or ()]
-        if any(matches(setup) for setup in allowed):
+        if (pinned_matches and digest_reason is None) or any(matches(setup) for setup in allowed):
             return None
         for key, label in (("mlx_version", "MLX"), ("chip_family", "chip family")):
-            value = runtime.get(key, "unknown")
-            if all(key in setup and value != setup[key] for setup in (pinned, *allowed) if setup):
-                return f"{label} {value} not verified"
+            if all(key in setup and differs(key, setup[key]) for setup in (pinned, *allowed) if setup):
+                return f"{label} {runtime.get(key, 'unknown')} not verified"
         for key, value in pinned.items():
-            if key not in _SETUP_VARIANT_FIELDS and (key not in runtime or runtime[key] != value):
+            if key not in _SETUP_VARIANT_FIELDS and differs(key, value):
                 return f"{key} {runtime.get(key, 'unknown')} does not match the profile"
-        if pinned_matches:
-            return "behaviour digest differs"
-        return "runtime setup not verified"
+        return digest_reason if pinned_matches else "runtime setup not verified"
 
-    def _band_reason(self, score: float, threshold: float) -> str | None:
-        band = self.noise_band or 0.0
-        if self.noise_band is not None and threshold - band <= score <= threshold + band:
+    def _band_reason(self, score: float, threshold: float, band: float | None) -> str | None:
+        if band is not None and threshold - band <= score <= threshold + band:
             return "noise_band"
-        if self.confidence_margin:
-            width = band + self.confidence_margin
-            if threshold - width <= score <= threshold + width:
-                return "confidence_margin"
+        width = (band or 0.0) + (self.confidence_margin or 0.0)
+        if self.confidence_margin and threshold - width <= score <= threshold + width:
+            return "confidence_margin"
         return None
 
     def _decision(self, verdict: str | int, reason: str | None, mismatch: str | None) -> Decision:
+        refit = self.refit_command if mismatch else None
         if mismatch:
             if self.on_mismatch == "error":
                 raise ValueError(mismatch)
             if self.on_mismatch != "answer":
-                return Decision("uncertain", mismatch, self.refit_command)
-        if reason:
-            return Decision("uncertain", reason)
-        return Decision(verdict, mismatch, self.refit_command if mismatch else None)
+                return Decision("uncertain", mismatch, refit)
+        message = f"{reason} ({mismatch})" if reason and mismatch else reason or mismatch
+        return Decision("uncertain" if reason else verdict, message, refit)
 
     def decide(
         self, score: float, *, fingerprint: Mapping[str, Any] | None = None, behaviour_digest: str | None = None,
@@ -518,10 +524,10 @@ class CalibrationProfile:
             raise ValueError("Expected a finite decision score.")
         threshold = self.threshold
         if threshold is None:
-            threshold = 0.5 if self.oos_threshold is None else self.oos_threshold
+            raise ValueError("decide requires a fitted raw-score threshold.")
         return self._decision(
             "yes" if score >= threshold else "no",
-            self._band_reason(score, threshold),
+            self._band_reason(score, threshold, self.noise_band),
             self._setup_mismatch(fingerprint, behaviour_digest),
         )
 
@@ -539,11 +545,14 @@ class CalibrationProfile:
             observed = scores[best] if floor_score is None else floor_score
             if not math.isfinite(observed):
                 raise ValueError("Expected a finite floor score.")
-            floor_reason = self._band_reason(observed, self.threshold)
+            floor_reason = self._band_reason(observed, self.threshold, self.noise_band)
             if observed < self.threshold or floor_reason:
                 return self._decision("out_of_scope", floor_reason, mismatch)
         lead = scores[best] - scores[ranked[1]] if len(ranked) > 1 else math.inf
-        reason = self._band_reason(lead, 0.0) or ("tie" if lead == 0 else None)
+        band = self.lead_noise_band
+        if band is None and self.noise_band is not None:
+            band = 2 * self.noise_band  # Two candidate scores can move in opposite directions.
+        reason = self._band_reason(lead, 0.0, band) or ("tie" if lead == 0 else None)
         return self._decision(best, reason, mismatch)
 
     def apply(self, values: Any, *, from_probs: bool = True) -> np.ndarray:
@@ -588,10 +597,11 @@ class CalibrationProfile:
             payload["oos_index"] = int(self.oos_index)
         if self.oos_threshold is not None:
             payload["oos_threshold"] = float(self.oos_threshold)
-        for field in _DECISION_FIELDS:
-            value = getattr(self, field)
-            if value is not None:
-                payload[field] = list(value) if field == "verified_on" else value
+        decision = {key: getattr(self, key) for key in _DECISION_FIELDS if getattr(self, key) is not None}
+        if decision:
+            if self.verified_on is not None:
+                decision["verified_on"] = [dict(setup) for setup in self.verified_on]
+            payload.update(decision_profile_version=1, **deepcopy(decision))
         return payload
 
     @classmethod
@@ -599,6 +609,8 @@ class CalibrationProfile:
         raw_idx = raw.get("oos_index")
         raw_tau = raw.get("oos_threshold")
         decision_fields = {key: raw[key] for key in _DECISION_FIELDS if key in raw}
+        if decision_fields.keys() == {"threshold"} and raw.get("decision_profile_version") != 1:
+            decision_fields.clear()
         if decision_fields.get("verified_on") is not None:
             decision_fields["verified_on"] = tuple(decision_fields["verified_on"])
         return cls(

@@ -52,10 +52,10 @@ def test_three_way_profile_round_trip_and_runtime_verification() -> None:
         refit_command="decision-models refit",
     )
     assert CalibrationProfile.from_dict(json.loads(json.dumps(profile.to_dict()))) == profile
-    assert profile.decide(1.0, fingerprint=pinned).verdict == "yes"
+    assert profile.decide(1.0, fingerprint=pinned, behaviour_digest="digest").verdict == "yes"
     for score, reason in ((0.25, "noise_band"), (-0.75, "confidence_margin")):
-        assert profile.decide(score, fingerprint=pinned)[:2] == ("uncertain", reason)
-    assert profile.decide(-0.8, fingerprint=pinned).verdict == "no"
+        assert profile.decide(score, fingerprint=pinned, behaviour_digest="digest")[:2] == ("uncertain", reason)
+    assert profile.decide(-0.8, fingerprint=pinned, behaviour_digest="digest").verdict == "no"
     refused = profile.decide(1.0, fingerprint=other_mlx, behaviour_digest="digest")
     assert refused == ("uncertain", "MLX 0.32.4 not verified", "decision-models refit")
     assert profile.decide(1.0, fingerprint=pinned, behaviour_digest="changed").verdict == "uncertain"
@@ -76,7 +76,7 @@ def test_three_way_profile_round_trip_and_runtime_verification() -> None:
 
 def test_three_way_pick_uses_floor_and_runner_up() -> None:
     profile = CalibrationProfile("toy", "routing", "temperature", threshold=0.5, noise_band=0.125,
-                                 confidence_margin=0.125)
+                                 lead_noise_band=0.125, confidence_margin=0.125)
     assert profile.decide_pick([0.5, 0.875]).verdict == 1
     assert profile.decide_pick([0.875, 0.75]).reason == "noise_band"
     assert profile.decide_pick([0.875, 0.625]).reason == "confidence_margin"
@@ -89,6 +89,83 @@ def test_fit_noise_band_uses_the_largest_paired_spread() -> None:
     assert fit_noise_band([[4.0, -10.0], [4.125, -9.75], [3.875, -10.25]], score_step=0.125) == 0.375
     with pytest.raises(ValueError, match="at least two setups"):
         fit_noise_band([[4.0, -10.0]], score_step=0.125)
+
+
+def test_pick_band_refuses_a_changed_winner_with_only_per_score_evidence() -> None:
+    a, b = [0.50, 0.38], [0.40, 0.48]
+    profile = CalibrationProfile("toy", "pick", "temperature", noise_band=0.05)
+    assert profile.decide_pick(a).verdict == 0
+    assert profile.decide_pick(b)[:2] == ("uncertain", "noise_band")
+
+
+def test_pick_band_fits_signed_candidate_leads_and_preserves_the_floor() -> None:
+    a, b = [0.50, 0.38], [0.40, 0.48]
+    band = fit_noise_band([[a], [b]], score_step=0)
+    assert band == pytest.approx(0.10)
+    profile = CalibrationProfile(
+        "toy", "pick", "temperature", threshold=0.3, noise_band=0.01, lead_noise_band=band,
+    )
+    assert profile.decide_pick(a, floor_score=0.32).verdict == 0
+    assert profile.decide_pick(a, floor_score=0.305).reason == "noise_band"
+    assert profile.decide_pick(b, floor_score=0.32).verdict == "uncertain"
+
+
+def test_raw_decide_requires_a_raw_threshold_on_legacy_probability_profiles() -> None:
+    legacy = CalibrationProfile("toy", "platt", "platt", platt_a=3.0, platt_b=-2.0, oos_threshold=0.4)
+    assert not legacy.predict_oos([0.1]).item()
+    with pytest.raises(ValueError, match="raw-score threshold"):
+        legacy.decide(0.4)
+
+
+def test_profile_preserves_mismatch_when_the_band_abstains() -> None:
+    profile = CalibrationProfile(
+        "toy", "grounded", "platt", threshold=0.0, noise_band=0.25, on_mismatch="answer",
+        fingerprint={"mlx_version": "0.32.5"}, refit_command="Load a verified profile.",
+    )
+    assert profile.decide(0.05, fingerprint={"mlx_version": "0.32.4"}) == (
+        "uncertain", "noise_band (MLX 0.32.4 not verified)", "Load a verified profile.",
+    )
+
+
+def test_runtime_fingerprint_rejects_keys_and_types_it_did_not_verify() -> None:
+    profile = CalibrationProfile("toy", "grounded", "platt", threshold=0.0, fingerprint={"batch_size": 1})
+    for actual in (True, 1.0):
+        assert profile.decide(1.0, fingerprint={"batch_size": actual}).verdict == "uncertain"
+    assert profile.decide(1.0, fingerprint={"batch_size": 1, "extra_switch": True}).verdict == "uncertain"
+    assert profile.decide(1.0, fingerprint={"batch_size": 1}).verdict == "yes"
+
+
+def test_missing_behaviour_digest_uses_only_an_explicitly_verified_setup() -> None:
+    fingerprint = {"mlx_version": "0.32.5", "chip_family": "M5"}
+    profile = CalibrationProfile(
+        "toy", "grounded", "platt", threshold=0.0, fingerprint=fingerprint, behaviour_digest="expected",
+    )
+    assert profile.decide(1.0, fingerprint=fingerprint).reason == "behaviour digest missing"
+    assert profile.decide(1.0, fingerprint=fingerprint, behaviour_digest="expected").verdict == "yes"
+    assert replace(profile, verified_on=(fingerprint,)).decide(1.0, fingerprint=fingerprint).verdict == "yes"
+
+
+def test_decision_profile_with_metadata_remains_hashable() -> None:
+    profile = CalibrationProfile("toy", "grounded", "platt", threshold=0.0, fingerprint={"batch_size": 1})
+    assert hash(profile) == hash(CalibrationProfile.from_dict(profile.to_dict()))
+
+
+def test_serialized_decision_profile_snapshots_nested_metadata() -> None:
+    profile = CalibrationProfile(
+        "toy", "grounded", "platt", threshold=0.0, fingerprint={"batch_size": 1}, fit_record={"sizes": [4]},
+    )
+    serialized = profile.to_dict()
+    serialized["fingerprint"]["batch_size"] = 8
+    serialized["fit_record"]["sizes"].append(6)
+    assert profile.fingerprint == {"batch_size": 1}
+    assert profile.fit_record == {"sizes": [4]}
+
+
+def test_legacy_unknown_threshold_and_new_explicit_threshold_round_trip() -> None:
+    legacy = CalibrationProfile("toy", "grounded", "platt")
+    assert CalibrationProfile.from_dict({**legacy.to_dict(), "threshold": 0.4}) == legacy
+    profile = replace(legacy, threshold=0.4)
+    assert CalibrationProfile.from_dict(profile.to_dict()) == profile
 
 
 def _pkg_root() -> Path:
