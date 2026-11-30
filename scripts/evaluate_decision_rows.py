@@ -6,12 +6,12 @@ from collections import Counter, defaultdict
 from dataclasses import replace
 from hashlib import sha256
 import json
-from math import ceil, inf, isfinite, nextafter
+from math import isfinite
 import os
 from pathlib import Path
 from typing import Any
 
-from fast_decision_models._common import softmax_vec
+from fast_decision_models._common import confidence_margin_for_coverage, softmax_vec
 from fast_decision_models.calibration import CalibrationProfile, fit_oos_threshold
 from fast_decision_models.label_router import fit_min_similarity
 from fast_shared.outcome_eval.decisions import evaluate_clinc_flat, evaluate_multiclass_choice, evaluate_ragtruth_noul
@@ -132,21 +132,16 @@ def load_scores(path: Path, rows: list[dict[str, Any]], inferred: set[str], labe
     return result
 
 
-def _margin(distances: list[float], fit_coverage: float) -> float:
-    cutoff = sorted(distances, reverse=True)[ceil(fit_coverage * len(distances)) - 1]
-    return max(0.0, nextafter(cutoff, -inf))
-
-
 def _fit_profile(task: str, rows: list[dict[str, Any]], trial: list[Any], names: list[str]) -> CalibrationProfile:
     fit_record = {"n": len(rows), "ids_sha256": _digest([row["id"] for row in rows])}
     if task == "groundedness":
         cut = fit_oos_threshold(trial, [row["is_faithful"] for row in rows], metric="macro_f1")
-        margin = _margin([abs(value - cut) for value in trial], 0.75)
+        margin = confidence_margin_for_coverage([abs(value - cut) for value in trial], 0.75)
         return CalibrationProfile("external-scores", task, "platt", threshold=cut, noise_band=0.0,
                                   confidence_margin=margin, fit_record=fit_record)
     if task == "preference":
         ranked = [sorted(scores, reverse=True) for scores in trial]
-        margin = _margin([top - second for top, second, *_ in ranked], 0.68)
+        margin = confidence_margin_for_coverage([top - second for top, second, *_ in ranked], 0.68)
         return CalibrationProfile("external-scores", task, "temperature", lead_noise_band=0.0,
                                   confidence_margin=margin, fit_record=fit_record)
     best = [max(names, key=values.__getitem__) for values in trial]

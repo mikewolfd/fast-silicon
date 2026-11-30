@@ -490,10 +490,11 @@ class CalibrationProfile:
         return compare_runtime_setup(runtime, setups, exact=exact)
 
     def _band_reason(self, score: float, threshold: float, band: float | None) -> str | None:
-        if band is not None and threshold - band <= score <= threshold + band:
+        distance = abs(score - threshold)
+        if band is not None and distance <= band:
             return "noise_band"
         width = (band or 0.0) + (self.confidence_margin or 0.0)
-        if self.confidence_margin and threshold - width <= score <= threshold + width:
+        if self.confidence_margin and distance <= width:
             return "confidence_margin"
         return None
 

@@ -96,6 +96,18 @@ def acquire_hw_lock(label: str) -> Iterator[None]:
             os.close(fd)
 
 
+def confidence_margin_for_coverage(
+    distances: Sequence[float], coverage: float, *, noise_band: float = 0.0,
+) -> float:
+    """Include every score at the selected distance from the decision boundary."""
+    cutoff = sorted(distances, reverse=True)[math.ceil(coverage * len(distances)) - 1]
+    if cutoff <= noise_band:
+        return 0.0
+    margin = max(0.0, math.nextafter(cutoff, 0.0) - noise_band)
+    # Keep the combined width below the cutoff when the addition rounds up.
+    return math.nextafter(margin, 0.0) if noise_band + margin >= cutoff else margin
+
+
 def softmax_vec(logits: Sequence[float], temp: float, *, min_temp: float = 1e-5) -> list[float]:
     """Numerically stable temperature-scaled softmax returning calibrated option probabilities."""
     if not logits:

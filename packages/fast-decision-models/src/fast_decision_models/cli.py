@@ -358,9 +358,10 @@ def _cmd_refit(args: argparse.Namespace) -> int:
     from datetime import date
     from hashlib import sha256
     from functools import partial
-    from math import ceil, inf, log, nextafter
+    from math import log
     from tempfile import NamedTemporaryFile
 
+    from ._common import confidence_margin_for_coverage
     from ._determinism import behaviour_digest, judge_observations, shuffled_observations
     from ._determinism_cases import JUDGE_CASES
     from .calibration import fit_noise_band, fit_oos_threshold
@@ -394,8 +395,8 @@ def _cmd_refit(args: argparse.Namespace) -> int:
     probability = fit_oos_threshold([row.probability_yes for row in fit], labels, metric="macro_f1")
     threshold = log(probability / (1.0 - probability))
     band = fit_noise_band([[row.scores[0] for row in arm] for arm in (controls, repeat)], score_step=0.125)
-    distances = sorted((abs(row.score - threshold) for row in fit), reverse=True)
-    margin = max(0.0, nextafter(distances[ceil(0.75 * len(fit)) - 1], -inf) - band)
+    distances = [abs(row.score - threshold) for row in fit]
+    margin = confidence_margin_for_coverage(distances, 0.75, noise_band=band)
     saved = replace(
         baseline, threshold=threshold, noise_band=band, confidence_margin=margin, fingerprint=fingerprint,
         behaviour_digest=digest, verified_on=({key: fingerprint[key] for key in ("chip_family", "mlx_version", "macos_build")},),

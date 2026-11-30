@@ -127,6 +127,15 @@ def test_profile_preserves_mismatch_when_the_band_abstains() -> None:
     )
 
 
+def test_decision_compares_score_distance_without_rounding_reconstructed_bounds():
+    from math import nextafter
+
+    profile = CalibrationProfile("toy", "grounded", "platt", threshold=0.5,
+                                 noise_band=0.125, confidence_margin=nextafter(0.25, 0.0) - 0.125)
+    assert [profile.decide(score).verdict for score in (0.25, 0.75)] == ["no", "yes"]
+    assert [profile.decide(score).reason for score in (0.375, 0.625)] == ["noise_band", "noise_band"]
+
+
 def test_runtime_fingerprint_rejects_keys_and_types_it_did_not_verify() -> None:
     profile = CalibrationProfile("toy", "grounded", "platt", threshold=0.0, fingerprint={"batch_size": 1})
     for actual in (True, 1.0):

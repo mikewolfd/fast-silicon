@@ -3679,6 +3679,16 @@ def test_in_domain_decision_runner_splits_sources_and_scores_only_human_rows(mon
     assert report["evaluation"]["routing"]["held_out"]["accuracy_on_answered"] == 1.0
 
 
+def test_in_domain_binary_fit_includes_tied_cutoff_scores(monkeypatch):
+    runner = _load_script("test_in_domain_boundary_fit", "evaluate_decision_rows.py")
+    monkeypatch.setattr(runner, "fit_oos_threshold", lambda *_args, **_kwargs: 0.5)
+    probabilities = [0.1, 0.25, 0.75, 0.9]
+    fit = [{"id": str(i), "is_faithful": p > 0.5} for i, p in enumerate(probabilities)]
+    profile = runner._fit_profile("groundedness", fit, probabilities, [])
+    measured = runner._measure(profile, fit, probabilities, [])
+    assert measured["answered"] == measured["correct"] == 4
+
+
 def test_in_domain_fit_is_independent_of_test_scores_and_input_order(tmp_path):
     app = _load_script("decision_h1_frozen_fit", "evaluate_decision_rows.py")
     fixtures = _REPO_ROOT / "tests" / "fixtures"
