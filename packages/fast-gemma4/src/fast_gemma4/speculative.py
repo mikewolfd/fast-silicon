@@ -1029,7 +1029,7 @@ def run_decode_rolling(
     sort_by_length: bool = True,
     layer15_prefix_split: bool = True,
     max_ff_drain: int = 8,
-    tail_ff_max_b: int = 24,
+    tail_ff_max_b: int = 0,  # Case-2 tail forced-token drain; 0 = off (why: comment at the Case-2 gate)
     kv_i8: bool | None = None,
     doc_cap_full: int = 0,
     per_doc_grammars: Sequence[Any] | None = None,
@@ -1843,7 +1843,12 @@ def run_decode_rolling(
                 decode_sec += time.perf_counter() - td0
                 continue
 
-            # Case 2: Tail FF drain when no pending docs remain and active batch is small
+            # Case 2: tail FF drain. With no docs pending and <= tail_ff_max_b live rows, forced rows are drained
+            # through Early14 calls before the decode step. Off by default (tail_ff_max_b=0; the old value was 24):
+            # measured slower on both chips, because its Early14 calls cost more than the decode-step rows they
+            # replace (one token per call once the SWA wrap guard splits them, slower still unsplit). The code stays
+            # for a re-test. Evidence, scope and the re-test trigger: the dead-ends registry row for this drain
+            # (apple-silicon-ml-optimizer skill) and docs/benchmarks/m5-gemma-rolling-20261129.json.
             no_pending_docs = (
                 (pending_ane_item is None and ane_done_producing)
                 if active_ane_ring is not None

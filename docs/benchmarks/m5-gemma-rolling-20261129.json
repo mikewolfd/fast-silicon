@@ -117,7 +117,7 @@
   "downloaded": "nothing (uv sync --offline from the shared uv cache; model and datasets already cached)"
  },
  "method": "Arms: R = rolling default (refill_min=None); S = wave mode (same rolling code, refill only when all slots are free; refill_min=b_slots); P = per-wave calls (one generate_batch call per wave of `slots` items, waves cut from the engine's own admission order; the static batching a caller can actually get); R1 = refill_min=1; D = engine default cap (batch_size=None); ring round arms A/B/C/D = SWA ring 512 or 1024 (swa_ring_cap handed to run_decode_rolling by the harness) x tail drain on or off, order A B C D D C B A in one hold per shape; suffix d = tail forced-token drain off (tail_ff_max_b=0 handed to run_decode_rolling by the harness; that parameter gates only the Case-2 tail drain, speculative.py 1857-1863). P's waves are the best case for a caller: length-sorted (the engine's admission order), not input order. Fresh process per run. Paired orders inside one lock hold per set: S R R1 R1 R S (lq, mix), S R R S (bfcl, long, Cat-4 16 and 32), S then D unpaired (Cat-4 128, first round); P R R P per set in the review round (lq, mix, bfcl at 64; Cat-4 at 16, 32, 128); runner 32 vs 128 A B B A; drain round: S P Pd Pd P S (Cat-4 16 slots), R Rd Rd R (Cat-4 16; lq single calls of 16 and 24 docs; lq 96 at 64 slots), smoke run with the exact measured script (sha256 caf6d00c9ab482c8 recorded in every raw JSON). Sample size: two runs per arm per set (one for Cat-4 128 S/D and the D runs), no interval on walls; the direction rests on the deterministic schedule (decode steps and admissions identical across repeats) and on repeat walls within 0.26-1.5%. 2-item untimed warmup through the same path, then mx.reset_peak_memory. Wall = the generate_batch call(s) only; grammars compiled before timing. Quality scored on the first run of each arm with the repo evaluators (evaluate_structured_extraction, evaluate_bfcl_v3, compute_outcome_metrics); quality CIs rest on 0-1 changed items of 96-300, so read them as 'n items changed'. 'Differs' counts token sequences and decoded texts separately. MLX peak is after the reset; phys = OS lifetime peak footprint of the process, which includes model load and the warmup call (weights alone are 3.38 GB of MLX memory). Times: first_return = when the first generate_batch call returns to the caller (the only first-result time a caller can see); visible median = median over items of their call's return time; internal median finish = median of per-item finish times rebuilt from scheduler events (upper bound by one step). Engine API defaults (kv_i8 auto -> INT8) for lq/mix/bfcl/long; outcome-runner construction (mode gpu, kv_i8=False BF16, mtp off) for Cat-4.",
- "bottom_line": "Rolling is the right default for Gemma on the base M5. Against the static batching a caller can actually get (one generate_batch call per wave, P, with best-case length-sorted waves), today's engine runs rolling 1.08x-1.46x faster at the same quality (worst paired P - R -0.0005 [-0.0014, +0.0005], 1 item) and the same peak memory (MLX peaks equal to 0.03 GB, physical within 0.13 GB): lq 1.19x, mix 1.19x, BFCL 1.08x, Cat-4 300 1.46x at 16 slots, 1.28x at 32, 1.10x at 128 (two runs per arm each). Part of the 16-slot gap is not scheduling: the tail forced-token drain runs for the whole length of any call with <= 24 live slots and nothing waiting, and turning it off (drain round, same hold) makes per-wave calls 1.18x faster (95.9/96.7 -> 81.2/81.6 s) and equal to wave mode (81.1 s); rolling's own scheduling gain at 16 slots is 1.23-1.24x (rolling vs wave mode in one hold 1.24x; drain-off rolling vs drain-off per-wave calls 1.24x across two holds 10 min apart). The price of rolling is first results: P hands its first wave back 1.5-39.5 s before rolling returns anything (lq 16.2 vs 19.5 s; Cat-4 at 16 slots 8.8 vs 48.3 s), while rolling finishes everything first. 16x8K ties (16 items in 16 slots: one admission, no refill). refill_min=1 is 1.8-2.9% slower than the default at N = 1.5x slots: KILL at that scope. The runner's own Cat-4 at 128 slots is 1.22x faster than its 32-slot setting for +2.4 GB peak, paired. Candidate, not adopted: tail drain off, 1.20-1.21x on single lq calls of 16 and 24 documents and 1.005-1.006x for rolling at 16 and 64 slots, quality unchanged. The drain loses with a 1024 SWA ring too, where the wrap guard does not split it: unsplit it is slower still (single lq calls 1.38x and 1.53x slower than today's 512 default), so the 512 ring plus guard did not turn a working shortcut into a cost. The M4 Pro (Apple9) agrees on the single-call shape: drain off 1.15x / 1.14x on single lq calls of 16 / 24 documents (M5 1.20x / 1.22x), ring 1024 with the drain on 0.94x / 0.90x (M5 0.72x / 0.65x), quality unchanged; Cat-4 was not run there (memory rule).",
+ "bottom_line": "Rolling is the right default for Gemma on the base M5. Against the static batching a caller can actually get (one generate_batch call per wave, P, with best-case length-sorted waves), today's engine runs rolling 1.08x-1.46x faster at the same quality (worst paired P - R -0.0005 [-0.0014, +0.0005], 1 item) and the same peak memory (MLX peaks equal to 0.03 GB, physical within 0.13 GB): lq 1.19x, mix 1.19x, BFCL 1.08x, Cat-4 300 1.46x at 16 slots, 1.28x at 32, 1.10x at 128 (two runs per arm each). Part of the 16-slot gap is not scheduling: the tail forced-token drain runs for the whole length of any call with <= 24 live slots and nothing waiting, and turning it off (drain round, same hold) makes per-wave calls 1.18x faster (95.9/96.7 -> 81.2/81.6 s) and equal to wave mode (81.1 s); rolling's own scheduling gain at 16 slots is 1.23-1.24x (rolling vs wave mode in one hold 1.24x; drain-off rolling vs drain-off per-wave calls 1.24x across two holds 10 min apart). The price of rolling is first results: P hands its first wave back 1.5-39.5 s before rolling returns anything (lq 16.2 vs 19.5 s; Cat-4 at 16 slots 8.8 vs 48.3 s), while rolling finishes everything first. 16x8K ties (16 items in 16 slots: one admission, no refill). refill_min=1 is 1.8-2.9% slower than the default at N = 1.5x slots: KILL at that scope. The runner's own Cat-4 at 128 slots is 1.22x faster than its 32-slot setting for +2.4 GB peak, paired. Adopted after the M4 Pro run (tail_ff_max_b default 24 -> 0): tail drain off, 1.20-1.21x on single lq calls of 16 and 24 documents and 1.005-1.006x for rolling at 16 and 64 slots (M5, MLX 0.32.5), quality unchanged. The drain loses with a 1024 SWA ring too, where the wrap guard does not split it: unsplit it is slower still (single lq calls 1.38x and 1.53x slower than today's 512 default), so the 512 ring plus guard did not turn a working shortcut into a cost. The M4 Pro (Apple9, MLX 0.32.4) agrees on the single-call shape: drain off 1.15x / 1.14x on single lq calls of 16 / 24 documents (M5 1.20x / 1.22x at MLX 0.32.5, 1.13x on 16 documents at 0.32.4), ring 1024 with the drain on 0.94x / 0.90x (M5 0.72x / 0.65x), scores identical or within one item; Cat-4 was not run there (memory rule).",
  "summary_table": [
   {
    "set": "lq_96",
@@ -695,7 +695,7 @@
    "record": "no receipt, workload or baseline found (git log -S finds only daba9cf, a merge commit); this receipt finds no uniform-over-skewed gap (lq 1.19x, mix 1.19x vs per-wave calls)"
   },
   {
-   "idea": "Turn off or rework the Case-2 tail forced-token drain (measured candidate, see tail_drain_findings)",
+   "idea": "Rework the Case-2 tail forced-token drain (turned off by default after this receipt, see tail_drain_findings.verdict)",
    "record": "measured here: drain off 1.18x for per-wave Cat-4 calls at 16 slots, 1.20-1.22x for single lq calls of 16-24 docs, ~1.005x for rolling; the drain also loses at a 1024 ring (unsplit, slower still). Earlier record: one 2026-11-15 on/off log in which the drain never fired (single run per arm, M4 Pro); registry row 17's mid-run drain kill against a tail-only baseline. M4 Pro single calls agree (drain off 1.14-1.15x). Untested: short prompts only (BFCL-only calls), other checkpoints, rolling with refills on the M4 Pro, and the singleton-path hypothesis."
   },
   {
@@ -905,7 +905,7 @@
     "note": "walls drifted upward through the hold (R 19.99 -> 20.43); both pairs show drain off 0.5% faster"
    }
   ],
-  "verdict": "CANDIDATE, not adopted (default still on, no source change): the tail drain costs 18-21% on calls of 16-24 documents with ~1K-token prompts and ~0.5% on rolling at 16 and 64 slots, with unchanged quality. Scope: base M5, gemma-4-E2B-it-MLX-4bit, LiquidAI and Cat-4 prompts (mostly > 512 private tokens, where the SWA-wrap guard splits drains into 1-token calls).",
+  "verdict": "ADOPTED after the two-chip verdict (tail_ff_max_b default 24 -> 0; the drain code stays): the tail drain costs 18-21% on calls of 16-24 documents with ~1K-token prompts and ~0.5% on rolling at 16 and 64 slots, with unchanged quality. Scope: base M5, MLX 0.32.5, gemma-4-E2B-it-MLX-4bit, LiquidAI and Cat-4 prompts (mostly > 512 private tokens, where the SWA-wrap guard splits drains into 1-token calls).",
   "prior_record": "Measured once before this receipt: a 2026-11-15 ablation log (M4 Pro, E2B QAT 4-bit, BF16 KV, SWA ring 1024, 128 slots, 256 documents = 8 unique x 32, one run per arm, fixed order): drain on 91.06 s, 575 decode steps + 4 Early14 calls, prefill 31.93 s; drain off (tail_ff_max_b=0) 104.09 s, 575 + 4, 256/256 identical tokens, prefill 36.92 s. Identical step and Early14 counts mean the drain never fired, and prefill, which the drain cannot touch, moved 15%, so the 14% gap was run-to-run drift; the drain was kept on that. Design: 2026-11-15, with the Layer-15 split and the multi-token Early14 drain, noted as needing a later threshold benchmark; 24 has no derivation. It first appeared in the sibling fast-gemma4 repo, commit 9354266 (2026-11-16, tail_ff_max_b=24), not in the monorepo import 0a6d5ac. Sibling commit aeea5ef (2026-11-16) cut the SWA ring 1024 -> 512, raised slots 128 -> 256 and added the wrap guard (step_w = max(1, swa_cap - window + 1), so 1 with a 512 ring and 512 window); that combination was checked for identical output only, never timed. Registry row 17's mid-run drain kill (-7.1%, M4 Pro) used a baseline whose tail gate was hard-coded to 32 slots with a 1024 ring, one run per arm, and had no drain-off arm. Sources: the commits and the guard were re-read in the sibling repo and in speculative.py; the 2026-11-15 log figures come from an archaeology pass and were not re-read here."
  },
  "swa_ring_x_tail_drain_findings": {
@@ -1228,8 +1228,94 @@
    }
   ],
   "m4_pro_setup": "Apple M4 Pro (Apple9), 48 GB, macOS 26.6, shared host; the primary checkout's venv read-only (Python 3.13.14, MLX 0.32.4; M5 3.13.18 / 0.32.5) with this branch's code on PYTHONPATH (identical to fa9b5e5 for packages and scripts); same model snapshot; MLX limits 7 GB / 1 GiB cache (M5 19 GB / 512 MiB); watchdog at 8 GB footprint, 2 GB host free + inactive + speculative, 256 MB swap growth, process group only; gm-sweep.py sha256 7ad8646a6c31e54e for smoke and runs (the M5 ring round used b72a15e852666b45; the differences are the limit variables, an extra env record and the --lq-files option). Engine on this host: gpu_family apple9, GPU only (no ANE bundle cached), slot cap 256 (unused: every call passes batch_size), kv INT8 (auto with a schema), MLP quantized (Apple9 BF16 promotion needs >= 64 rows), same 512 window and 512 default ring. The LiquidAI test.parquet split is not cached on this Mac, so the single calls use the same selection rule restricted to test_unseen: different documents from the M5 rows (655-1,107 Qwen tokens). Nothing downloaded or copied.",
-  "chip_differences": "Same direction on both chips, different magnitudes. Drain off: M4 Pro 1.14-1.15x, M5 1.20-1.22x. Unsplit drain at ring 1024: M4 Pro 0.90-0.94x, M5 0.65-0.72x; per Early14 call the guard's one-token calls cost the same on both chips (about 5-6 ms), but an unsplit multi-token call costs 31-42 ms on the M4 Pro against 67-80 ms on the M5, so the unsplit penalty is roughly half on Apple9. The drain fires about as often on both chips (16 docs: 422 vs 425 Early14 calls at ring 512; 24 docs: 498 vs 529), but the documents differ, so the counts are not a like-for-like match. Ring 1024 with the drain off vs 512 with it off: M4 Pro 0.97x / 1.00x (inside its 5% run spread), M5 1.016x / 1.00x. M4 Pro walls were noisier (run spread up to 5.8% vs <= 0.7% on the M5) because another session's memory probe shared the host.",
-  "two_chip_verdict": "Off on both chips is supported for calls where the tail drain runs for the whole call (single calls of 16-24 documents): drain off wins on the M5 (1.20-1.22x) and the M4 Pro (1.14-1.15x) with quality unchanged, and the unsplit variant (ring 1024) loses on both. For rolling with refills (Cat-4 at 16 slots), only the M5 was measured (drain off 1.004-1.006x, within noise); the M4 Pro Cat-4 run was skipped under the memory rule. Drain off did not lose on any shape on either chip."
+  "chip_differences": "Same direction on both chips. Drain off: M4 Pro 1.14-1.15x (MLX 0.32.4), M5 1.20-1.22x (MLX 0.32.5). The chips ran different MLX versions, and the M5's 16-document call measured 1.13x under MLX 0.32.4 and 1.20x under 0.32.5 (default_change_confirmation), so the MLX version moves the ratio more than the chip does; at matched MLX 0.32.4 the chips are about equal (M5 1.13x, M4 Pro 1.14-1.15x, on different documents). Unsplit drain at ring 1024: M4 Pro 0.90-0.94x, M5 0.65-0.72x; per Early14 call the guard's one-token calls cost about the same in both runs (about 5-6 ms), but an unsplit multi-token call costs 31-42 ms in the M4 Pro run against 67-80 ms in the M5 run, so the unsplit penalty is roughly half there (chip and MLX version not separated). The drain fires about as often on both chips (16 docs: 422 vs 425 Early14 calls at ring 512; 24 docs: 498 vs 529), but the documents differ, so the counts are not a like-for-like match. Ring 1024 with the drain off vs 512 with it off: M4 Pro 0.97x / 1.00x (inside its 5% run spread), M5 1.016x / 1.00x. M4 Pro walls were noisier (run spread up to 5.8% vs <= 0.7% on the M5) because another session's memory probe shared the host.",
+  "two_chip_verdict": "Off on both chips is supported for calls where the tail drain runs for the whole call (single calls of 16-24 documents): drain off wins on the M5 (1.20-1.22x at MLX 0.32.5; 1.13x on 16 documents at 0.32.4) and the M4 Pro (1.14-1.15x at MLX 0.32.4) with scores identical or within one item, and the unsplit variant (ring 1024) loses on both. For rolling with refills (Cat-4 at 16 slots), only the M5 was measured (drain off 1.004-1.006x, within noise); the M4 Pro Cat-4 run was skipped under the memory rule. Drain off did not lose on any shape on either chip."
+ },
+ "default_change_confirmation": {
+  "question": "Does the committed default (tail_ff_max_b 0, nothing injected) give the drain-off schedule and wall, and how much does the MLX version move the ratio on one chip?",
+  "chip": "Base M5 (Apple10), 24 GB, macOS 27.2.1",
+  "code": "old = the parent of the default change (tail_ff_max_b default 24); new = the change (default 0; its speculative.py differs from the committed one only in comments). Engine defaults, nothing injected: every run_decode_rolling call received no tail_ff_max_b (recorded per call); b_slots 16, swa_ring_cap 512, kv_i8 True.",
+  "workload": "lq, one generate_batch call of 16 documents: the drain round's lq16 set (ids_sha 3b3102bc51cd9382, prompts_sha 4a39ae34ebb6b11a), max_tokens 512, greedy, per-document grammars, 2-item untimed warmup, fresh process per run.",
+  "method": "Order old new new old in one GPU lock hold per interpreter; MLX memory limit 19 GB and cache 512 MiB set before load; footprint watchdog at 17 GB phys / 1.5 GB host free (0 kills). Early14 calls and decode steps counted outside prefill by wrapping the model methods (no added syncs). Hold 1: Python 3.13.14, MLX 0.32.4; hold 2: the drain round's interpreter, Python 3.13.18, MLX 0.32.5.",
+  "rows": [
+   {
+    "mlx": "0.32.4",
+    "old_walls_s": [
+     8.519,
+     8.543
+    ],
+    "new_walls_s": [
+     7.58,
+     7.581
+    ],
+    "ratio": 1.1254,
+    "early14_calls": [
+     418,
+     27
+    ],
+    "ff_early14_steps": [
+     83,
+     9
+    ],
+    "decode_steps": [
+     142,
+     194
+    ],
+    "prefill_sec": [
+     "1.78",
+     "1.77-1.78"
+    ],
+    "decode_sec": [
+     "6.72-6.75",
+     "5.79"
+    ],
+    "score": "0.941 in every run, 16/16 valid, 0 repeat loops, 0 length caps",
+    "token_parity": "old vs new token-identical (0 of 16 sequences, 0 texts); 1 sequence differs from the MLX 0.32.5 runs",
+    "peak_gb_mlx_phys": [
+     "4.26 / 5.25-5.26",
+     "4.26 / 5.25-5.27"
+    ]
+   },
+   {
+    "mlx": "0.32.5",
+    "old_walls_s": [
+     7.292,
+     7.321
+    ],
+    "new_walls_s": [
+     6.078,
+     6.098
+    ],
+    "ratio": 1.2001,
+    "early14_calls": [
+     425,
+     27
+    ],
+    "ff_early14_steps": [
+     85,
+     9
+    ],
+    "decode_steps": [
+     142,
+     194
+    ],
+    "prefill_sec": [
+     "1.51",
+     "1.51"
+    ],
+    "decode_sec": [
+     "5.77-5.79",
+     "4.56-4.57"
+    ],
+    "score": "0.941 in every run, 16/16 valid, 0 repeat loops, 0 length caps",
+    "token_parity": "old vs new token-identical, and identical to the drain round's lq16 R run",
+    "peak_gb_mlx_phys": [
+     "4.25 / 5.20-5.21",
+     "4.25 / 5.22-5.23"
+    ]
+   }
+  ],
+  "finding": "Under the drain round's interpreter the committed default reproduces the injected drain-off arm (Early14 calls 425 -> 27, decode steps 142 -> 194; 7.31 -> 6.09 s here against 7.35 -> 6.12 s in the drain round). Under MLX 0.32.4 on the same chip both arms are slower (prefill +0.27 s, decode +0.95-1.2 s) and the gain is 1.13x, about the M4 Pro's 1.14-1.15x at the same MLX version. Drain off wins under both versions; the decision is unchanged."
  },
  "runner_slots_32_vs_128": {
   "order": "A(32) B(128) B(128) A(32), one hold, fresh runner per run",

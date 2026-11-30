@@ -940,6 +940,126 @@ def test_drain_ff_slots_mixed_ks_swa512_wrap_cpu() -> None:
     assert 0 not in slot0_written
 
 
+def test_tail_ff_drain_off_by_default_and_opt_in_token_parity_cpu() -> None:
+    """The Case-2 tail forced-token drain is off by default (`tail_ff_max_b=0`) and still works when opted in.
+
+    Toy model whose sampled token depends on the KV it was given: every forward logs its tokens per slot and
+    position and in a tagged 512-entry SWA ring, and each sampled row hashes its last 16 positions after checking
+    that no position in its 512-token window was overwritten. The drain can change outputs only by writing a wrong
+    token, offset or ring slot; kernel numerics are not modelled.
+    """
+    assert inspect.signature(run_decode_rolling).parameters["tail_ff_max_b"].default == 0
+    fake_mx = _FakeMx()
+    vocab, win = 256, 512
+
+    class _KvLogModel:
+        window_size = win
+        kv_i8 = True
+        new_to_old = np.arange(vocab, dtype=np.int32)
+
+        def __init__(self) -> None:
+            self.early14_calls = 0
+
+        def make_slot_cache(self, prefix_kv, batch_size, doc_cap_full=1440, swa_ring_cap=512, kv_i8=None):
+            self.cap, self.l_sys = swa_ring_cap, prefix_kv["l_sys"]
+            self.tok_at = np.full((batch_size, doc_cap_full + 64), -1, dtype=np.int64)
+            self.ring_pos = np.full((batch_size, swa_ring_cap), -1, dtype=np.int64)
+            return {"batch_size": batch_size, "l_sys": self.l_sys, "swa_cap": swa_ring_cap, "kv_i8": True, "layers": []}
+
+        def _write(self, s: int, priv: int, toks: list[int]) -> None:
+            idx = np.arange(priv, priv + len(toks))
+            self.tok_at[s, idx] = toks
+            self.ring_pos[s, idx & (self.cap - 1)] = idx
+
+        def _next(self, s: int, priv: int) -> int:
+            in_win = np.arange(max(0, priv - win + 1), priv + 1)
+            assert np.array_equal(self.ring_pos[s, in_win & (self.cap - 1)], in_win), "SWA window overwritten"
+            ctx = self.tok_at[s, max(0, priv - 15) : priv + 1]
+            assert (ctx >= 0).all(), "unwritten position read"
+            return 3 + int((ctx * np.arange(1, len(ctx) + 1)).sum()) % (vocab - 3)
+
+        def prefill_slots_lazy_lg(self, sub_sufs, target_slots, cache, *, group_size=16, return_logits=False, async_eval=False):
+            am = []
+            for r, s in enumerate(target_slots):
+                self.tok_at[s], self.ring_pos[s] = -1, -1
+                self._write(s, 0, list(sub_sufs[r]))
+                am.append(self._next(s, len(sub_sufs[r]) - 1))
+            offs = [self.l_sys + len(suf) for suf in sub_sufs]
+            return fake_mx.zeros((len(am), 1, 1)), _FakeArray(np.array(am, dtype=np.int32)), offs
+
+        def forward_early14_slot(self, toks, cache, off_b, slot_idx):
+            self.early14_calls += 1
+            for r in range(toks.shape[0]):
+                self._write(int(slot_idx.data[r]), int(off_b.data[r]) - self.l_sys, toks.data[r].tolist())
+
+        def forward_decode_step_slot(self, toks, cache, off_b, slot_idx, *, n_keep, return_logits=False):
+            rows = [(int(slot_idx.data[r]), int(off_b.data[r]) - self.l_sys) for r in range(toks.shape[0])]
+            for r, (s, priv) in enumerate(rows):
+                self._write(s, priv, [int(toks.data[r, 0])])
+            am = np.array([self._next(s, priv) for s, priv in rows[:n_keep]], dtype=np.int32)
+            return fake_mx.zeros((n_keep, 1, 1)), _FakeArray(am)
+
+    class _ForcedRunMatcher:
+        """Accepts any token, then forces 0-5 or 9-18 tokens derived from it; stops after `picks` sampled tokens.
+
+        Runs of 9-18 outlast one 8-token drain, so a forced queue survives a Case-2 drain into the decode step.
+        """
+
+        def __init__(self, picks: int) -> None:
+            self.left, self.ff = picks, []
+
+        def try_consume_tokens(self, toks):
+            self.left -= 1
+            n_ff = toks[0] % 16 if toks[0] % 16 < 6 else toks[0] % 16 + 3
+            self.ff = [] if self.left <= 0 else [3 + (toks[0] * 7 + j) % (vocab - 3) for j in range(n_ff)]
+            return 1
+
+        def compute_ff_tokens(self):
+            return list(self.ff)
+
+        def consume_tokens(self, ff):
+            self.ff = []
+
+        def is_stopped(self):
+            return self.left <= 0
+
+        is_accepting = is_stopped
+
+    class _ForcedRunGrammar:
+        upfront_ff = ()
+
+        def __init__(self, picks: list[int]) -> None:
+            self.picks = picks
+
+        def new_matcher_for_doc(self, d: int) -> _ForcedRunMatcher:
+            return _ForcedRunMatcher(self.picks[d])
+
+    def _run(sufs: list[list[int]], picks: list[int], b_slots: int, **kw: Any) -> tuple[dict[str, Any], int]:
+        model = _KvLogModel()
+        with patch.object(fg4_spec, "mx", fake_mx):
+            res = run_decode_rolling(
+                model, frozenset({1}), _ForcedRunGrammar(picks), {"l_sys": 10, "k_sys": [], "v_sys": []}, sufs,
+                max_tokens=512, b_slots=b_slots, repeat_4gram_breaker=False, **kw,
+            )
+        return res, model.early14_calls
+
+    rng = np.random.default_rng(11)
+    # One call that the drain used to cover end to end (all documents admitted at once), one with refills
+    # where it covered only the tail; prompts straddle the 512 window so the SWA wrap guard splits drains.
+    for n_docs, b_slots in ((16, 16), (40, 8)):
+        sufs = [rng.integers(3, vocab, size=int(rng.integers(20, 900))).tolist() for _ in range(n_docs)]
+        picks = rng.integers(4, 21, size=n_docs).tolist()
+        res_def, calls_def = _run(sufs, picks, b_slots)
+        res_off, calls_off = _run(sufs, picks, b_slots, tail_ff_max_b=0)
+        res_on, calls_on = _run(sufs, picks, b_slots, tail_ff_max_b=24)
+        assert all(res_def["valid_schemas"]) and res_def["gen_toks"] == res_off["gen_toks"]
+        assert (res_def["ff_early14_steps"], res_def["llm_steps"], calls_def) == (
+            res_off["ff_early14_steps"], res_off["llm_steps"], calls_off,
+        )
+        assert res_on["ff_early14_steps"] > res_def["ff_early14_steps"] and calls_on > calls_def
+        assert res_on["gen_toks"] == res_def["gen_toks"] and res_on["valid_schemas"] == res_def["valid_schemas"]
+
+
 def test_default_grammar_preserves_field_values_and_explicit_layouts(tmp_path: Path) -> None:
     from types import SimpleNamespace
 
