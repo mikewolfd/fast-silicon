@@ -90,6 +90,7 @@ test-cpu: hw-check
 		packages/fast-gemma4/tests/test_v23_track_c_regressions.py \
 		tests/test_setup_all_cpu.py \
 		tests/test_benchmark_suites_cpu.py \
+		tests/test_leak_check_cpu.py \
 		-k "not mpp_matmul and not _gpu"
 	$(PYTHON) -m pytest -v packages/fast-shared/tests/test_prefix_tree_cpu.py
 	$(PYTHON) -m pytest -v \
@@ -116,7 +117,15 @@ sync-check:
 sync-clean-check:
 	$(PYTHON) scripts/sync_from_siblings.py --check --require-clean
 
+# Leak scan with git grep over tracked files (plus untracked, unignored ones), so it works in any clone or worktree and
+# fails on any hit or git error. The patterns live here, outside the scanned paths. `LEAK_REV=<commit>` scans a commit.
+LEAK_PATTERN := /users/|\.gemini|antigravity|\.cache/archive-release|focus-macbook|~/work|~/desktop|~/documents|~/downloads|congress|docmeta|hhrg|crpt|senate|committee|appropriations|fused_v4|rosters_lookup
+LEAK_PATHS := packages scripts tests docs pyproject.toml .agents LICENSE .gitignore README.md CHANGELOG.md
+LEAK_HOME_PATTERN := ~/
+LEAK_HOME_PATHS := docs README.md CHANGELOG.md pyproject.toml .agents LICENSE .gitignore
+LEAK_REV ?=
+
 leak-check:
-	@! rg -n -i "/users/|\.gemini|antigravity|\.cache/archive-release|focus-macbook|~/work|~/desktop|~/documents|~/downloads|congress|docmeta|hhrg|crpt|senate|committee|appropriations|fused_v4|rosters_lookup" \
-		packages scripts tests docs pyproject.toml .agents LICENSE .gitignore uv.lock README.md CHANGELOG.md
-	@! rg -n -i "~/" docs README.md CHANGELOG.md pyproject.toml .agents LICENSE .gitignore uv.lock
+	@$(PYTHON) scripts/leak_check.py $(if $(LEAK_REV),--rev $(LEAK_REV)) \
+		--check '$(LEAK_PATTERN)' $(LEAK_PATHS) \
+		--check '$(LEAK_HOME_PATTERN)' $(LEAK_HOME_PATHS)
