@@ -1,6 +1,14 @@
 # fast-decision-models
 
-Use GenRM to check whether an answer is grounded in its source, Laya on the Apple Neural Engine to choose among labels, and optional Skywork to choose the best of several responses. The fitted GenRM and Skywork profiles can return `uncertain` with a reason. Laya is the reference for exact score reproduction. Mixed Neural Engine and GPU mode measures throughput, and Kev and the cascades are experimental. [Decision measurements](../../docs/benchmarks/decision-stack-close-20261130.md)
+## Recommended configuration
+
+Use the fitted profiles for triage. Automate confident decisions and send `uncertain` cases to review.
+
+- **Groundedness.** Use GenRM one item per pass with float32 recurrent state, the noise band, and the fitted confidence margin. On fresh RAGTruth it got 979 of 1,108 answers right (88.36%) and answered 1,108 of 1,488 items (74.46%). [Groundedness receipt](../../docs/benchmarks/decision-judge-b-20261130.md)
+- **Preference.** Use the optional Skywork reward model one candidate per pass with the fitted lead margin of 1.7238. On RewardBench-2 lab unseen it got 696 of 749 answers right (92.92%) and answered 749 of 1,102 decisions (67.97%). [Reward margin receipt](../../docs/benchmarks/decision-reward-margin-20261130.md)
+- **Category.** Keep the label-name shortlist and Laya's Apple Neural Engine scorer. The route got 418 of 550 CLINC150 tier-1 items right (76%). Treat it as a label suggestion. [Routing receipt](../../docs/benchmarks/decision-routing-d2-20261130.md)
+
+Verify the fitted profiles with `decision-models verify --determinism` before relying on verdicts. The verified setups cover the base M5 and record the MLX version and macOS build per profile. Use Laya verdicts on the Neural Engine. Mixed Neural Engine and GPU mode measures throughput. Kev and cascades are experimental. [Profile verification](../../docs/benchmarks/decision-determinism-f-20261130.md) · [Small-scorer roles](../../docs/benchmarks/decision-small-models-g2-20261130.md)
 
 Scoring runs offline once the weights are staged. The prebuilt Laya ANE and Kev-0.8B weights take about 1.3 GB combined. Skywork takes 3.46 GB. [Prebuilt weights](../../README.md#prebuilt-hugging-face-artifacts) · [Skywork checkpoint](../../docs/benchmarks/decision-reward-c2-20261130.md)
 
@@ -22,7 +30,7 @@ make -C packages/fast-decision-models native
 
 The legacy setup command stages the small scorers. For groundedness, make the Qwen3.5-4B checkpoint available to GenRM or pass its directory with `--qwen-model-dir`.
 
-To install and stage the optional preference scorer, run the following from the repository root. The resolver checks the hashes of the pinned Apache-2.0 checkpoint files.
+To install and stage the optional preference scorer, run the following from the repository root. On a clean cache, `resolve_reward_model()` fetches the pinned Apache-2.0 checkpoint and checks its file hashes. Stage it before using the offline CLI.
 
 ```sh
 uv sync --python 3.13 --package fast-decision-models --extra reward --inexact
