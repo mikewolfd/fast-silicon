@@ -341,7 +341,7 @@ def score_next_token_logprobs_mlx(
     prompt_id_seqs: Sequence[Sequence[int]],
     candidate_groups: Sequence[Sequence[int]],
     *,
-    batch_size: int = 1,
+    batch_size: int = 8,
     gdn_state_mode: str | None = None,
     pin_singleton_bf16: bool = False,
     _observations: list[_PrefillObservation] | None = None,
@@ -614,6 +614,8 @@ class GenRMScorer:
       - Lazy ``engine_factory`` (or default ``FastQwen3Engine`` instantiation on first call)
       - Pluggable ``logit_scorer(prompts, system_prompt, verdict_suffix, option_variants)``
         returning calibrated ``[N, K]`` probabilities or raw group logits for zero-MLX CPU testing.
+
+    With no batch size specified, raw scoring uses eight and fitted verdicts use one.
     """
 
     def __init__(
@@ -627,7 +629,7 @@ class GenRMScorer:
         ]
         | None = None,
         model_dir: str | Path | None = None,
-        batch_size: int = 1,
+        batch_size: int | None = None,
         local_files_only: bool = True,
         yes_variants: Sequence[str] = DEFAULT_YES_VARIANTS,
         no_variants: Sequence[str] = DEFAULT_NO_VARIANTS,
@@ -639,7 +641,8 @@ class GenRMScorer:
             raise TypeError("`engine_factory` must be callable")
         if logit_scorer is not None and not callable(logit_scorer):
             raise TypeError("`logit_scorer` must be callable")
-        if int(batch_size) <= 0:
+        raw_batch_size = 8 if batch_size is None else int(batch_size)
+        if raw_batch_size <= 0:
             raise ValueError(f"batch_size must be positive, got {batch_size!r}")
 
         self._engine: Any | None = engine
@@ -648,7 +651,8 @@ class GenRMScorer:
         self._logit_scorer = logit_scorer
         self._logit_scorer_returns_logits: bool = bool(logit_scorer_returns_logits)
         self._model_dir = model_dir
-        self.batch_size: int = int(batch_size)
+        self.batch_size: int = raw_batch_size
+        self._fitted_batch_size = 1 if batch_size is None else raw_batch_size
         self.local_files_only: bool = bool(local_files_only)
         self.yes_variants: tuple[str, ...] = tuple(str(v) for v in yes_variants)
         self.no_variants: tuple[str, ...] = tuple(str(v) for v in no_variants)
@@ -694,6 +698,7 @@ class GenRMScorer:
         _observations: list[_PrefillObservation] | None = None,
         _gdn_state_mode: str | None = None,
         _pin_singleton_bf16: bool = False,
+        _batch_size: int | None = None,
     ) -> list[list[float]]:
         """Score each prompt over ``option_labels`` via 1-pass prefill next-token logprobs."""
         k = len(option_labels)
@@ -733,12 +738,13 @@ class GenRMScorer:
         if _observations is not None:
             _observations.extend(_PrefillObservation(len(seq)) for seq in full_seqs)
 
+        resolved_batch = self.batch_size if _batch_size is None else _batch_size
         custom_fn = getattr(eng, "score_next_token_logprobs", None)
         if callable(custom_fn):
-            raw_rows = custom_fn(full_seqs, cand_groups, batch_size=self.batch_size)
+            raw_rows = custom_fn(full_seqs, cand_groups, batch_size=resolved_batch)
         else:
             raw_rows = score_next_token_logprobs_mlx(
-                eng, full_seqs, cand_groups, batch_size=self.batch_size, _observations=_observations,
+                eng, full_seqs, cand_groups, batch_size=resolved_batch, _observations=_observations,
                 gdn_state_mode=_gdn_state_mode, pin_singleton_bf16=_pin_singleton_bf16,
             )
         return [_normalize_choice_probs(row, k) for row in raw_rows]
@@ -801,7 +807,7 @@ class GenRMScorer:
         observations: list[_PrefillObservation] = []
         probabilities = self._binary_probabilities(
             prompts, system_prompt=system_prompt, verdict_suffix=verdict_suffix, yes_variants=y_var, no_variants=n_var,
-            _observations=observations, _gdn_state_mode="fp32", _pin_singleton_bf16=True,
+            _observations=observations, _gdn_state_mode="fp32", _pin_singleton_bf16=True, _batch_size=self._fitted_batch_size,
         )
         eng = self._engine
         model_dir = getattr(eng, "model_dir", None)

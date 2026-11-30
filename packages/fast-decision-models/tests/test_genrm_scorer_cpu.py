@@ -397,6 +397,9 @@ def test_score_next_token_logprobs_mlx_chunked_and_vocab_remap_cpu(fake_mlx_arra
     assert any(c_len == 88 for c_len, _ in seen_chunks)
     seen_batches.clear()
     score_next_token_logprobs_mlx(eng_chunk, [[1], [2]], [[10], [20]])
+    assert seen_batches == [2]
+    seen_batches.clear()
+    score_next_token_logprobs_mlx(eng_chunk, [[1], [2]], [[10], [20]], batch_size=1)
     assert seen_batches == [1, 1]
 
     # Part B: vocab_remap prunes candidate token 20 -> -1; falls back to project_logits(..., full_vocab=True).
@@ -567,7 +570,6 @@ def test_groundedness_profile_keeps_raw_score_and_reports_uncertainty_cpu() -> N
     from fast_decision_models.calibration import CalibrationProfile
 
     scorer = GenRMScorer(logit_scorer=lambda prompts, *_: [[0.55, 0.45] for _ in prompts])
-    assert scorer.batch_size == 1
     rows = [{"context": "The road is closed.", "output": "The road is closed."}]
     assert scorer.score_ragtruth_faithfulness(rows) == [0.55]
     profile = CalibrationProfile("toy", "ragtruth", "platt", threshold=0.0, noise_band=0.25)
@@ -576,6 +578,23 @@ def test_groundedness_profile_keeps_raw_score_and_reports_uncertainty_cpu() -> N
     assert result.score == pytest.approx(0.2006707)
     assert (result.verdict, result.reason) == ("uncertain", "noise_band")
     assert scorer.decide_ragtruth_faithfulness(rows, profile=profile) == [result]
+
+
+def test_legacy_genrm_keeps_batch_eight_and_fitted_calls_default_to_one():
+    from inspect import signature
+
+    from fast_decision_models.calibration import CalibrationProfile
+    from fast_decision_models.genrm import score_next_token_logprobs_mlx
+
+    engine = _FakeLogprobEngine()
+    scorer = GenRMScorer(engine)
+    profile = CalibrationProfile("toy", "ragtruth", "platt", threshold=0.0)
+    cases = [{"context": "A record.", "query": "What changes?", "output": str(i)} for i in range(2)]
+    scorer.score_best_of_k([("prompt", ["first", "second"])] * 2)
+    scorer.decide_ragtruth_faithfulness(cases, profile=profile)
+    GenRMScorer(engine, batch_size=8).decide_ragtruth_faithfulness(cases, profile=profile)
+    assert [call[2] for call in engine.calls] == [8, 1, 8]
+    assert signature(score_next_token_logprobs_mlx).parameters["batch_size"].default == 8
 
 
 def test_groundedness_profile_can_be_loaded_from_json_cpu(tmp_path) -> None:

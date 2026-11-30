@@ -76,12 +76,15 @@ def _profile_path(value: str | None) -> str | None:
 
 
 def _cmd_score(args: argparse.Namespace) -> int:
-    use_default = args.backend is None
-    if use_default:
-        args.backend = {"noul": "genrm", "choice": "laya-ane", "score": "kev-0.8b"}[args.type]
+    if args.backend is None:
+        args.backend = "genrm" if args.profile is not None or args.answer is not None else "kev-0.8b"
     if args.profile and (args.backend not in ("genrm", "reward-model") or
                          (args.backend == "genrm" and args.type != "noul")):
         raise ValueError("--profile requires GenRM groundedness or the Skywork preference backend.")
+    if args.answer is not None and (args.backend != "genrm" or args.type != "noul"):
+        raise ValueError("--answer requires GenRM groundedness.")
+    if args.backend == "genrm" and args.profile is not None and args.answer is None:
+        raise ValueError("Supply the groundedness claim with --answer when using --profile.")
     qdef: dict[str, Any] = {
         "id": "cli_query",
         "type": args.type,
@@ -149,13 +152,13 @@ def _cmd_score(args: argparse.Namespace) -> int:
         elif args.backend == "genrm":
             from .genrm import GenRMScorer, load_ragtruth_profile
 
-            with GenRMScorer(model_dir=getattr(args, "qwen_model_dir", None)) as genrm:
+            fitted_options = {"batch_size": 1} if args.answer is not None else {}
+            with GenRMScorer(model_dir=getattr(args, "qwen_model_dir", None), **fitted_options) as genrm:
                 if args.type == "noul":
                     decision = None
-                    if args.profile or use_default or args.answer is not None:
+                    if args.answer is not None:
                         profile = load_ragtruth_profile(_profile_path(args.profile))
-                        item = {"context": args.state, "query": args.question if args.answer is not None else "",
-                                "output": args.answer if args.answer is not None else args.question}
+                        item = {"context": args.state, "query": args.question, "output": args.answer}
                         decision, = genrm.decide_ragtruth_faithfulness([item], profile=profile)
                         p_true = decision.probability_yes
                     else:
@@ -376,7 +379,7 @@ def _cmd_refit(args: argparse.Namespace) -> int:
         raise ValueError("Fit needs distinct IDs and both grounded and ungrounded labels.")
     baseline = load_ragtruth_profile()
     numeric = replace(baseline, fingerprint=None, verified_on=None, behaviour_digest=None)
-    with acquire_hw_lock("cli_refit_judge"), GenRMScorer(model_dir=args.qwen_model_dir) as scorer:
+    with acquire_hw_lock("cli_refit_judge"), GenRMScorer(model_dir=args.qwen_model_dir, batch_size=1) as scorer:
         fit = scorer.decide_ragtruth_faithfulness(rows, profile=numeric)
         observe = partial(judge_observations, scorer, profile=numeric)
         controls = observe(JUDGE_CASES)

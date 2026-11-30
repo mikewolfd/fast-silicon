@@ -22,7 +22,7 @@ Source edits alone do not cause refusal. The verification captures score changes
 
 ## Score and refit
 
-`decision-models score --profile PROFILE.json --type noul --state SOURCE --question QUERY --answer CLAIM` uses the fitted groundedness profile. With no backend argument, binary scoring uses that groundedness path with the shipped profile. An explicit GenRM call without a profile or answer field keeps the earlier probability interface. For label choices the default is Laya. Kev remains available for experimental typed scoring. To compare candidates, use `--backend reward-model --type choice --criteria` with a JSON array of responses.
+`decision-models score --profile PROFILE.json --type noul --state SOURCE --question QUERY --answer CLAIM` uses the fitted single-item groundedness path. `--answer` alone selects the shipped profile. An explicit GenRM call without a profile or answer field keeps the earlier probability interface and raw batch default of eight. The unqualified typed command retains the experimental Kev backend. Select `--backend laya-ane` for label choices and `--backend reward-model --type choice --criteria` with a JSON array of responses for preference.
 
 `decision-models refit --backend genrm --fit-file FIT.jsonl --output PROFILE.json` accepts local rows with `id`, `context`, `query`, `output`, and boolean `is_faithful`. It fits a binary macro-F1 threshold, adds a confidence margin on the fit rows, and repeats the synthetic check for the current setup. The saved profile records the fitted rule, current runtime, synthetic scores, and SHA-256 of the fit IDs. Existing output files are preserved. The reference check requires one consistent runtime setup across the fit and controls.
 

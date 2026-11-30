@@ -2965,9 +2965,65 @@ def test_verify_and_refit_use_measured_fixture_and_refuse_wrong_batch(tmp_path, 
     assert already_exists.value.code == 2
     assert output.read_bytes() == original
     capsys.readouterr()
-    assert cli.main(["score", "--type", "noul", "--question", "Claim.", "--state", "Source.",
-                     "--profile", str(output), "--json"]) == 0
+    assert cli.main(["score", "--type", "noul", "--question", "Query?", "--state", "Source.",
+                     "--answer", "Claim.", "--profile", str(output), "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["verdict"] in ("no", "uncertain")
+
+
+def test_cli_score_preserves_typed_question_and_requires_explicit_grounded_claim(monkeypatch, capsys):
+    from contextlib import nullcontext
+    import json
+
+    from fast_decision_models import cli, genrm
+
+    calls = []
+
+    class Kev:
+        quant_mode = "w8"
+
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def score_multi_states(self, states):
+            calls.append(states[0][1][0]["instructions"])
+            return [[([0.1, 0.9], [0.0, 1.0])]]
+
+        def close(self):
+            pass
+
+    class Judge:
+        def __init__(self, *, model_dir=None, batch_size=None):
+            calls.append(batch_size)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            pass
+
+        def score_yes_no_logprob(self, prompts, **_kwargs):
+            calls.extend(prompts)
+            return [0.9]
+
+        def decide_ragtruth_faithfulness(self, items, *, profile):
+            calls.extend(items)
+            return [genrm.GenRMBinaryResult(0.9, 2.0, "yes", None, None, None, 32)]
+
+    monkeypatch.setattr(cli, "Kev08bMlxBackend", Kev)
+    monkeypatch.setattr(cli, "acquire_hw_lock", lambda _label: nullcontext())
+    monkeypatch.setattr(genrm, "GenRMScorer", Judge)
+    args = ["score", "--type", "noul", "--question", "Is the road open?", "--state", "Source.", "--json"]
+    assert cli.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["backend"] == "kev-0.8b-w8"
+    assert cli.main([*args, "--backend", "genrm"]) == 0
+    assert "verdict" not in json.loads(capsys.readouterr().out)
+    with pytest.raises(SystemExit) as missing_claim:
+        cli.main([*args, "--profile", "builtin"])
+    assert missing_claim.value.code == 2 and "--answer" in capsys.readouterr().err
+    assert cli.main([*args, "--answer", "Yes."]) == 0
+    assert json.loads(capsys.readouterr().out)["verdict"] == "yes"
+    assert calls == ["Is the road open?", None, "Context:\nSource.\n\nQuestion: Is the road open?", 1,
+                     {"context": "Source.", "query": "Is the road open?", "output": "Yes."}]
 
 
 def test_laya_determinism_checks_scores_without_blocking_on_placement(tmp_path, monkeypatch, capsys):
