@@ -3464,7 +3464,8 @@ def test_cat1_subchunk_maxsim_and_cat2_genrm_worker_cpu(tmp_path: Path, monkeypa
     assert rec2["diagnostics"]["backend"] == "genrm"
     assert rec2["diagnostics"]["ragtruth_auroc"] == 1.0
     assert rec2["diagnostics"]["clinc150_151_acc"] == 1.0
-    assert rec2["diagnostics"]["rewardbench2_macro_bo4"] == 1.0
+    assert rec2["diagnostics"]["rewardbench2_macro_bo4"] is None
+    assert "reward_bench_2" not in rec2["sub_benchmarks"]
 
 
 
@@ -3525,3 +3526,47 @@ def test_genrm_order_averaging_through_real_score_best_of_k_cpu() -> None:
     two = bo._genrm_best_of_k_order_averaged(sc, items, [0, 2])
     assert max(range(4), key=lambda j: one[0][j]) == 0
     assert max(range(4), key=lambda j: two[0][j]) == 2
+
+
+def test_reward_benchmark_reports_raw_picks_and_selective_accuracy_separately(tmp_path, monkeypatch):
+    import importlib.util
+
+    from fast_decision_models import reward_model
+
+    bench = _load_script("test_reward_benchmark", "benchmark_outcomes.py")
+    items = [
+        {"prompt": "Prompt", "candidates": ["one", "two", "three", "four"], "gold_idx": 0, "subset": "Math"}
+        for _ in range(2)
+    ]
+
+    class FakeRewardScorer:
+        def __init__(self, *, model_dir, local_files_only):
+            assert model_dir == tmp_path and local_files_only
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            pass
+
+        def score_best_of_k(self, actual_items):
+            assert actual_items == items
+            probabilities = (0.8, 0.1, 0.05, 0.05)
+            return [SimpleNamespace(probs=probabilities, verdict=verdict) for verdict in (0, "uncertain")]
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _package: object())
+    monkeypatch.setattr(reward_model, "RewardModelScorer", FakeRewardScorer)
+    monkeypatch.setattr(bench, "load_reward_bench_2", lambda **_kwargs: items)
+    monkeypatch.setattr(bench, "_mx_sync", lambda: None)
+    monkeypatch.setattr(bench, "_memory_4bucket_dict", lambda _probe: {})
+    extra = bench._parse_extra_flags(["--backend", "reward-model", "--reward-model-dir", str(tmp_path)])
+    result = bench._run_cat2_single_backend(
+        "reward-model", tier="tier1", config_label="", extra=extra, lock={}, cache_dir=tmp_path,
+        local_files_only=True, max_items=2, smoke=False, home=tmp_path, host_mem_gb=24.0,
+    )
+    report = result["sub_benchmarks"]["reward_bench_2"]
+    assert result["benchmark"] == "RewardBench2"
+    assert report["macro_best_of_4_acc"] == 1.0
+    assert report["coverage"] == 0.5
+    assert report["accuracy_on_answered"] == 1.0
+    assert result["n_valid"] == 1

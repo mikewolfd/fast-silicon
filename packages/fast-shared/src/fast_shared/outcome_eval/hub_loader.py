@@ -411,6 +411,7 @@ def download_pinned_file(
     cache_dir: str | Path | None = None,
     local_files_only: bool = False,
     verify_checksum: bool = True,
+    repo_type: str = "dataset",
 ) -> Path:
     """Download/resolve a single pinned file from HuggingFace Hub into ``cache_dir/<dataset_key>/<filename>``."""
     if lock is None:
@@ -477,14 +478,16 @@ def download_pinned_file(
         from huggingface_hub import hf_hub_download
 
         dest_root.mkdir(parents=True, exist_ok=True)
+        model_options = {"token": False, "user_agent": "fast-silicon/1.0"} if repo_type == "model" else {}
         downloaded = Path(
             hf_hub_download(
                 repo_id=str(ds["repo_id"]),
                 filename=filename,
-                repo_type="dataset",
+                repo_type=repo_type,
                 revision=str(ds["revision"]),
                 local_dir=str(dest_root),
                 local_files_only=local_files_only,
+                **model_options,
             )
         )
         if verify_checksum and expected_sha:

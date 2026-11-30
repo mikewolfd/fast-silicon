@@ -4,6 +4,8 @@ On the 24 GB M5, `fast-embeddinggemma-2` and OpenInfinity’s public export had 
 
 The November 21 review and repair record covers model loading, token limits, quality thresholds, model-specific JSON formatting and corrected performance claims. Historical results retain their original settings and recorded verdicts. [Findings and repair status](benchmarks/review-20261121.md)
 
+The preference benchmark uses Skywork through the optional `fast-decision-models[reward]` extra. Select `--extra-args='--backend reward-model'` with the decision-model package to run preference alone. It reports hard-pick accuracy, accuracy among answers, and coverage. [Skywork package benchmark](benchmarks/decision-reward-c2-20261130.md)
+
 ### Which implementation ran?
 
 An engine is the software that runs a model. All four choices below run locally on Apple Silicon. A package can use more than one Apple framework.

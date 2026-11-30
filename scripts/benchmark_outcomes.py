@@ -616,7 +616,8 @@ def _parse_extra_flags(extra_args: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--mtp-drafter-path", default=None)
     p.add_argument(
         "--backend",
-        choices=("all", "laya-ane", "laya-hetero", "kev-0.8b", "genrm", "laya-kev-cascade", "laya-kev-4b-cascade"),
+        choices=("all", "laya-ane", "laya-hetero", "kev-0.8b", "genrm", "reward-model",
+                 "laya-kev-cascade", "laya-kev-4b-cascade"),
         default="all",
     )
     p.add_argument("--cascade-tau", type=float, default=0.40)
@@ -625,7 +626,8 @@ def _parse_extra_flags(extra_args: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--clinc-routing", choices=("auto", "two_stage", "retrieve8"), default="auto")
     p.add_argument("--clinc-retrieve-profile", default=None)
     p.add_argument("--clinc-embedder-mode", choices=("auto", "gpu", "ane", "hetero"), default="auto")
-    p.add_argument("--genrm-rb2-orders", default="0", help="comma-separated cyclic option shifts to average, e.g. 0,2")
+    p.add_argument("--genrm-rb2-orders", help="Explicit historical judge retest with comma-separated shifts")
+    p.add_argument("--reward-model-dir", type=Path, help="Local pinned Skywork snapshot")
     p.add_argument("--mmlu-max-tokens", type=int, default=256)
     p.add_argument("--kev-quant", choices=("auto", "w8", "bf16"), default="w8")
     p.add_argument("--batch-docs", type=int, default=8)
@@ -1324,11 +1326,17 @@ def _run_cat2_single_backend(
     host_mem_gb: float,
     coreai_python: str | None = None,
 ) -> dict[str, Any]:
+    if backend_name == "reward-model":
+        return _run_cat2_reward_model(
+            pkg_name, tier, config_label, extra, lock, cache_dir, local_files_only, max_items, smoke, host_mem_gb,
+        )
     from fast_decision_models.kev_mlx import Kev08bMlxBackend
     from fast_decision_models.laya_ane import LayaAneBackend
     from fast_decision_models.paths import ensure_laya_dylib, resolve_kev_dir, resolve_laya_dir
     from _outcome_public_backends import stock_decision_model_files
 
+    is_genrm = backend_name == "genrm"
+    legacy_orders = getattr(extra, "genrm_rb2_orders", None) if is_genrm else None
     art_dir = home / "artifacts"
     cat2_model_dirs = [art_dir, *stock_decision_model_files(backend_name)]
     if backend_name == "genrm":
@@ -1351,7 +1359,10 @@ def _run_cat2_single_backend(
     rt_items = load_ragtruth(tier=tier, max_items=rt_cap, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
     cl_pack = load_clinc_oos(tier=tier, max_items=cl_cap, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
     cl_items = cl_pack["items"]
-    rb_items = load_reward_bench_2(tier=tier, max_items=rb_cap, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
+    rb_items = (
+        load_reward_bench_2(tier=tier, max_items=rb_cap, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
+        if not is_genrm or legacy_orders is not None else []
+    )
     b77_pack = (
         load_banking77(tier=tier, max_items=max_items, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
         if (tier == "tier2" and not smoke)
@@ -1368,7 +1379,6 @@ def _run_cat2_single_backend(
     cascade_tert_tau = float(getattr(extra, "cascade_tertiary_tau", 0.40))
     is_cascade = backend_name in ("laya-kev-cascade", "laya-kev-4b-cascade")
     is_laya = backend_name in ("laya-ane", "laya-hetero", "public-laya", "coreai-laya", "coreml-laya")
-    is_genrm = backend_name == "genrm"
     uses_laya_primary = is_laya or is_cascade
 
     if backend_name == "laya-ane":
@@ -1759,45 +1769,47 @@ def _run_cat2_single_backend(
         all_valid.extend(r_cl["per_item_valid"])
         all_scores.extend(r_cl["per_item_scores"])
 
-        # 2C: RewardBench-2 Best-of-4 (`score`) — group 4 candidates per prompt sorted by prompt length
-        rb_cand_probs: list[list[list[float]]] = []
-        rb_cand_logits: list[list[list[float]] | None] = []
-        flat_rb_entries = [
-            (item_idx, {"prompt": it["prompt"], "response": cand})
-            for item_idx, it in enumerate(rb_items)
-            for cand in it["candidates"]
-        ]
-        rb_order, rb_inv = _group_shared_prefix_indices(
-            flat_rb_entries,
-            key_fn=lambda ent: (ent[0], str(ent[1]["prompt"])),
-            max_group_size=4,
-            length_fn=lambda ent: len(str(ent[1]["prompt"])),
-        )
-        grouped_rb_states = [flat_rb_entries[idx][1] for idx in rb_order]
-        if uses_laya_primary:
-            rb_encs_g = [primary_eng.encode_item(st, rb_qdef, on_truncate="ignore") for st in grouped_rb_states]
-            flat_p_g = primary_eng.score_choice_batch(rb_encs_g)
-            flat_p = [flat_p_g[rb_inv[i]] for i in range(len(flat_rb_entries))]
-            for idx in range(len(rb_items)):
-                rb_cand_probs.append(flat_p[4 * idx : 4 * idx + 4])
-                rb_cand_logits.append(None)
-        elif is_genrm:
-            genrm_rb2_orders = [int(x) for x in str(getattr(extra, "genrm_rb2_orders", "0")).split(",") if x.strip()]
-            bo4_probs = _genrm_best_of_k_order_averaged(eng, rb_items, genrm_rb2_orders)
-            rb_cand_probs = [[[1.0 - float(p), float(p)] for p in row] for row in bo4_probs]
-            rb_cand_logits = [None for _ in bo4_probs]
-        else:
-            rb_raw_g = eng.score_multi_states([(st, [rb_qdef]) for st in grouped_rb_states], batch_docs=int(extra.batch_docs))
-            rb_raw = [rb_raw_g[rb_inv[i]] for i in range(len(flat_rb_entries))]
-            for idx in range(len(rb_items)):
-                sl = rb_raw[4 * idx : 4 * idx + 4]
-                rb_cand_probs.append([x[0][0] for x in sl])
-                rb_cand_logits.append([x[0][1] for x in sl])
-        _mx_sync()
-        r_rb = evaluate_reward_bench_2(rb_items, rb_cand_probs, rb_cand_logits)
-        sub_reports["reward_bench_2"] = {k: v for k, v in r_rb.items() if not k.startswith("per_item_")}
-        all_valid.extend(r_rb["per_item_valid"])
-        all_scores.extend(r_rb["per_item_scores"])
+        r_rb = None
+        if rb_items:
+            # 2C: RewardBench-2 Best-of-4 (`score`) — group 4 candidates per prompt sorted by prompt length
+            rb_cand_probs: list[list[list[float]]] = []
+            rb_cand_logits: list[list[list[float]] | None] = []
+            flat_rb_entries = [
+                (item_idx, {"prompt": it["prompt"], "response": cand})
+                for item_idx, it in enumerate(rb_items)
+                for cand in it["candidates"]
+            ]
+            rb_order, rb_inv = _group_shared_prefix_indices(
+                flat_rb_entries,
+                key_fn=lambda ent: (ent[0], str(ent[1]["prompt"])),
+                max_group_size=4,
+                length_fn=lambda ent: len(str(ent[1]["prompt"])),
+            )
+            grouped_rb_states = [flat_rb_entries[idx][1] for idx in rb_order]
+            if uses_laya_primary:
+                rb_encs_g = [primary_eng.encode_item(st, rb_qdef, on_truncate="ignore") for st in grouped_rb_states]
+                flat_p_g = primary_eng.score_choice_batch(rb_encs_g)
+                flat_p = [flat_p_g[rb_inv[i]] for i in range(len(flat_rb_entries))]
+                for idx in range(len(rb_items)):
+                    rb_cand_probs.append(flat_p[4 * idx : 4 * idx + 4])
+                    rb_cand_logits.append(None)
+            elif is_genrm:
+                genrm_rb2_orders = [int(x) for x in str(legacy_orders).split(",") if x.strip()]
+                bo4_probs = _genrm_best_of_k_order_averaged(eng, rb_items, genrm_rb2_orders)
+                rb_cand_probs = [[[1.0 - float(p), float(p)] for p in row] for row in bo4_probs]
+                rb_cand_logits = [None for _ in bo4_probs]
+            else:
+                rb_raw_g = eng.score_multi_states([(st, [rb_qdef]) for st in grouped_rb_states], batch_docs=int(extra.batch_docs))
+                rb_raw = [rb_raw_g[rb_inv[i]] for i in range(len(flat_rb_entries))]
+                for idx in range(len(rb_items)):
+                    sl = rb_raw[4 * idx : 4 * idx + 4]
+                    rb_cand_probs.append([x[0][0] for x in sl])
+                    rb_cand_logits.append([x[0][1] for x in sl])
+            _mx_sync()
+            r_rb = evaluate_reward_bench_2(rb_items, rb_cand_probs, rb_cand_logits)
+            sub_reports["reward_bench_2"] = {k: v for k, v in r_rb.items() if not k.startswith("per_item_")}
+            all_valid.extend(r_rb["per_item_valid"])
+            all_scores.extend(r_rb["per_item_scores"])
 
         # Optional Tier-2 Banking77
         if b77_pack["items"]:
@@ -1910,7 +1922,10 @@ def _run_cat2_single_backend(
             guard_tripped = True
 
         # Headline Cat 2 macro composite stored in diagnostics; EOT uses exact sum(v_i * s_i) / wall_sec.
-        headline_s = float(np.mean([r_rt["auroc"], r_cl["end_to_end_151_acc"], r_rb["macro_best_of_4_acc"]]))
+        task_scores = [r_rt["auroc"], r_cl["end_to_end_151_acc"]]
+        if r_rb is not None:
+            task_scores.append(r_rb["macro_best_of_4_acc"])
+        headline_s = float(np.mean(task_scores))
         mem4 = _memory_4bucket_dict(probe)
         daemon_pk: float | None = None
         daemon_telem: dict[str, Any] | None = None
@@ -1931,13 +1946,13 @@ def _run_cat2_single_backend(
             "clinc150_oos_auroc": r_cl["oos_auroc"],
             "clinc150_oos_f1": r_cl["oos_f1"],
             "clinc150_stage1_nll": r_cl["stage1_nll"],
-            "rewardbench2_macro_bo4": r_rb["macro_best_of_4_acc"],
+            "rewardbench2_macro_bo4": r_rb["macro_best_of_4_acc"] if r_rb is not None else None,
             "laya_clinc_option_truncations": laya_opt_truncations if uses_laya_primary else 0,
             "clinc_routing": clinc_routing,
             "clinc_router_setup_sec": None if clinc_router_setup_sec is None else round(clinc_router_setup_sec, 4),
             "clinc_embedder_mode": clinc_embedder_mode if clinc_routing == "retrieve8" else None,
             "clinc_embedder_fallback": getattr(clinc_router, "embedder_fallback", None) if clinc_router is not None else None,
-            "genrm_rb2_orders": str(getattr(extra, "genrm_rb2_orders", "0")) if is_genrm else None,
+            "genrm_rb2_orders": legacy_orders,
             "device_guard_tripped": guard_tripped,
             "repeat_loop_count": 0,
         }
@@ -1947,7 +1962,7 @@ def _run_cat2_single_backend(
             package=pkg_name,
             category=2,
             config_label=eff_label,
-            benchmark="RAGTruth+CLINC150+RewardBench2",
+            benchmark="RAGTruth+CLINC150+RewardBench2" if r_rb is not None else "RAGTruth+CLINC150",
             valid_flags=all_valid,
             item_scores=all_scores,
             wall_sec=wall_sec,
@@ -1959,6 +1974,52 @@ def _run_cat2_single_backend(
     finally:
         if hasattr(eng, "close"):
             eng.close()
+
+
+def _run_cat2_reward_model(
+    pkg_name: str, tier: str, config_label: str, extra: argparse.Namespace, lock: Mapping[str, Any],
+    cache_dir: Path, local_files_only: bool, max_items: int | None, smoke: bool, host_mem_gb: float,
+) -> dict[str, Any]:
+    from importlib.util import find_spec
+
+    from fast_decision_models.reward_model import RewardModelScorer, resolve_reward_model
+
+    if find_spec("mlx_lm") is None:
+        raise FileNotFoundError("Install fast-decision-models[reward] for the Skywork preference benchmark.")
+    model_dir = extra.reward_model_dir or resolve_reward_model(
+        local_files_only=local_files_only or extra.backend == "all",
+    )
+    items = load_reward_bench_2(
+        tier=tier, max_items=10 if smoke else max_items, lock=lock, cache_dir=cache_dir,
+        local_files_only=local_files_only,
+    )
+    probe = FourBucketMemoryProbe(model_directories=[model_dir])
+    guard = DeviceMemoryGuard()
+    started = time.perf_counter()
+    with RewardModelScorer(model_dir=model_dir, local_files_only=True) as scorer:
+        results = scorer.score_best_of_k(items)
+        _mx_sync()
+        elapsed = time.perf_counter() - started
+        _, refusal = guard.check()
+        memory = _memory_4bucket_dict(probe)
+    probabilities = [[[1.0 - p, p] for p in value.probs] for value in results]
+    report = evaluate_reward_bench_2(items, probabilities)
+    valid = [isinstance(value.verdict, int) for value in results]
+    scores = [float(value.verdict == item["gold_idx"]) for value, item in zip(results, items, strict=True)]
+    count = sum(valid)
+    coverage = count / len(items) if items else 0.0
+    accuracy = sum(scores) / count if count else None
+    return _build_record(
+        package=pkg_name, category=2, config_label=config_label or "reward-model", benchmark="RewardBench2",
+        valid_flags=valid, item_scores=scores, wall_sec=elapsed, host_mem_gb=host_mem_gb,
+        diagnostics={"backend": "reward-model", "rewardbench2_macro_bo4": report["macro_best_of_4_acc"],
+                     "device_guard_tripped": refusal is not None},
+        memory_4bucket_gb=memory,
+        sub_benchmarks={"reward_bench_2": {
+            **{key: value for key, value in report.items() if not key.startswith("per_item_")},
+            "coverage": coverage, "answered": count, "accuracy_on_answered": accuracy,
+        }},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -4531,7 +4592,7 @@ def _run_worker_main(args: argparse.Namespace) -> int:
             "coreml-kev-0.8b",
         ):
             if pkg_name == "fast-decision-models":
-                backends = ["laya-ane", "kev-0.8b"] if extra.backend == "all" else [extra.backend]
+                backends = ["laya-ane", "kev-0.8b", "reward-model"] if extra.backend == "all" else [extra.backend]
             else:
                 backends = [pkg_name]
             recs = []
@@ -4560,7 +4621,7 @@ def _run_worker_main(args: argparse.Namespace) -> int:
                             "package": pkg_name,
                             "category": 2,
                             "config_label": bname,
-                            "benchmark": "RAGTruth+CLINC150+RewardBench2",
+                            "benchmark": "RewardBench2" if bname == "reward-model" else "RAGTruth+CLINC150+RewardBench2",
                             "status": "skipped",
                             "error": str(exc),
                             "gate_verdict": "SKIP",
