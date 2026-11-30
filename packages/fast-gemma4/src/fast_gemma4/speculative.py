@@ -1029,7 +1029,7 @@ def run_decode_rolling(
     sort_by_length: bool = True,
     layer15_prefix_split: bool = True,
     max_ff_drain: int = 8,
-    tail_ff_max_b: int = 0,  # Case-2 tail forced-token drain; 0 = off (why: comment at the Case-2 gate)
+    tail_ff_max_b: int = 24,  # Case-2 tail forced-token drain; 0 = off (why: comment at the Case-2 gate)
     kv_i8: bool | None = None,
     doc_cap_full: int = 0,
     per_doc_grammars: Sequence[Any] | None = None,
@@ -1049,11 +1049,11 @@ def run_decode_rolling(
       - single-launch causal slice jumping (`forward_ff_jump_slot`) across forced `llguidance` spans (`B <= 8`)
       - exits forced llguidance FF slots after Layer 14 KV scatter (`layer15_prefix_split`)
       - batch-drains pure FF runs (`max_ff_drain`) via 14-layer `forward_early14_slot`
-    With `tail_ff_max_b > 0` and `max_ff_drain > 1` the opt-in reaches past the tail drain: every drain call, the
-    all-forced drains included, takes the batched Early14 linears (`exact=False`), and the SWA ring is raised for the
-    whole call to hold the window plus one drain (1024 for a 512 window), which changes slot-cache memory and FF-jump
-    eligibility and overrides a smaller explicit `swa_ring_cap` (a larger one is kept). `max_ff_drain <= 1` keeps the
-    ring and the exact path.
+    With the tail drain on (`tail_ff_max_b > 0`, default 24, and `max_ff_drain > 1`), every drain call, the all-forced
+    drains included, takes the batched Early14 linears (`exact=False`), and the SWA ring is raised for the whole call
+    to hold the window plus one drain (1024 for a 512 window), which sets slot-cache memory and FF-jump eligibility
+    and overrides a smaller explicit `swa_ring_cap` (a larger one is kept). `tail_ff_max_b=0` or `max_ff_drain <= 1`
+    keeps the requested ring and the exact path.
       - avoids `[B, 1, V]` logit writes on greedy steps via `fused_softcap_argmax_bf16` (with NaN `-1` guard)
       - optional zero-copy GPU pre-mask telemetry (`lse_all`, `H_pre`, `top2_margin`, + `lse_valid` via `uint32` bitmask)
       - propagates `valid_schemas` directly from live matchers without re-parsing from token 0
@@ -1152,8 +1152,8 @@ def run_decode_rolling(
     win_sz = int(getattr(model, "window_size", 512) or 512)
     min_swa = 1 << (max(512, win_sz) - 1).bit_length()
     eff_swa_ring_cap = max(int(swa_ring_cap), min_swa)
-    # An opted-in tail drain runs each drain as one call on the batched Early14 linears (see the Case-2 gate): the
-    # ring must hold the window plus one drain, or the SWA wrap guard splits drains into one-token calls.
+    # The tail drain runs each drain as one call on the batched Early14 linears (see the Case-2 gate): the ring must
+    # hold the window plus one drain, or the SWA wrap guard splits drains into one-token calls.
     tail_drain_on = tail_ff_max_b > 0 and max_ff_drain > 1
     if tail_drain_on:
         eff_swa_ring_cap = max(eff_swa_ring_cap, 1 << (win_sz + max(16, int(max_ff_drain)) - 2).bit_length())
@@ -1675,7 +1675,7 @@ def run_decode_rolling(
                 toks_sub = mx.array(ff_pad_np[act_rows, c0:c1])
                 off_sub = mx.array(offs_np[act_rows] + c0)
                 slot_sub = mx.array(slots_np[act_rows])
-                # Reached only with the tail drain off (an opted-in ring always holds one drain), so exact is True here.
+                # Reached only with the tail drain off (its raised ring always holds one drain), so exact is True here.
                 model.forward_early14_slot(toks_sub, cache, off_sub, slot_sub, exact=not tail_drain_on)
         else:
             toks_ff = mx.array(ff_pad_np[:n_ff, :max_k])
@@ -1854,15 +1854,14 @@ def run_decode_rolling(
                 decode_sec += time.perf_counter() - td0
                 continue
 
-            # Case 2: tail FF drain. With no docs pending and <= tail_ff_max_b live rows, forced rows are drained
-            # through Early14 calls before the decode step. Off by default (tail_ff_max_b=0; the old value was 24):
-            # the old drain measured slower on both chips, its Early14 calls split to one token by the SWA wrap guard
-            # or, unsplit, on the slow exact linears. Opted in, it now drains unsplit on a 1024 ring with batched
-            # linears (exact=False; its full reach is in the docstring), a new schedule: faster on single calls of
-            # 16-24 documents on both chips (each under one MLX version), and with refills on the base M5 only, where
-            # no shape loses on the means; the ring costs 0.81 GB at 128 slots. Evidence, scope and the re-test
-            # trigger: the dead-ends registry row for this drain (apple-silicon-ml-optimizer skill) and
-            # docs/benchmarks/m5-gemma-rolling-20261129.json (drain_fix_findings).
+            # Case 2: tail FF drain, on by default (tail_ff_max_b=24; 0 turns it off). With no docs pending and
+            # <= tail_ff_max_b live rows, forced rows are drained through Early14 calls before the decode step, one
+            # call per drain on the batched linears over the raised ring (exact=False; full reach in the docstring).
+            # Drained this way it was faster than no drain on single calls of 16-24 documents on both chips (each
+            # under one MLX version) and with refills on the base M5, where no shape loses on the means; the ring
+            # costs 0.81 GB at 128 slots. Split to one token a call by the wrap guard, or on the exact singleton
+            # linears, it was slower. Evidence, scope and what is owed: the dead-ends registry row for this drain
+            # (apple-silicon-ml-optimizer skill) and docs/benchmarks/m5-gemma-rolling-20261129.json.
             no_pending_docs = (
                 (pending_ane_item is None and ane_done_producing)
                 if active_ane_ring is not None

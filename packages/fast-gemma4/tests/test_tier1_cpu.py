@@ -929,6 +929,7 @@ def test_drain_ff_slots_mixed_ks_swa512_wrap_cpu() -> None:
             b_slots=2,
             swa_ring_cap=512,
             max_ff_drain=8,
+            tail_ff_max_b=0,  # the wrap guard splits only on a 512 ring, i.e. with the tail drain off
             sort_by_length=False,
         )
     assert res["valid_schemas"] == [True, True]
@@ -940,133 +941,165 @@ def test_drain_ff_slots_mixed_ks_swa512_wrap_cpu() -> None:
     assert 0 not in slot0_written
 
 
-def test_tail_ff_drain_off_by_default_and_opt_in_token_parity_cpu() -> None:
-    """The Case-2 tail forced-token drain is off by default (`tail_ff_max_b=0`) and still works when opted in.
+_TOY_VOCAB, _TOY_WIN = 256, 512
 
-    Toy model whose sampled token depends on the KV it was given: every forward logs its tokens per slot and
-    position and in a tagged SWA ring, and each sampled row hashes its last 16 positions after checking that no
-    position in its 512-token window was overwritten. The drain can change outputs only by writing a wrong token,
-    offset or ring slot; kernel numerics are not modelled. Opted in, the ring grows to 1024 so drains run unsplit,
-    and every drain call takes the batched linears (`exact=False`); off, the 512 ring and exact calls stay.
+
+class _KvLogModel:
+    """Toy whose sampled token depends on the KV it was given (tail-drain tests).
+
+    Every forward logs its tokens per slot and position and in a tagged SWA ring, and each sampled row hashes its last
+    16 positions after checking that no position in its 512-token window was overwritten. A drain can change outputs
+    only by writing a wrong token, offset or ring slot; kernel numerics are not modelled.
     """
-    assert inspect.signature(run_decode_rolling).parameters["tail_ff_max_b"].default == 0
-    fake_mx = _FakeMx()
-    vocab, win = 256, 512
 
-    class _KvLogModel:
-        window_size = win
-        kv_i8 = True
-        new_to_old = np.arange(vocab, dtype=np.int32)
+    window_size = _TOY_WIN
+    kv_i8 = True
+    new_to_old = np.arange(_TOY_VOCAB, dtype=np.int32)
 
-        def __init__(self) -> None:
-            self.early14_calls = 0
-            self.e14_calls_seen: set[tuple[int, bool, bool]] = set()  # (L_q, exact, any row past the window)
+    def __init__(self, fake_mx: Any) -> None:
+        self.fake_mx = fake_mx
+        self.early14_calls = 0
+        self.e14_calls_seen: set[tuple[int, bool, bool]] = set()  # (L_q, exact, any row past the window)
 
-        def make_slot_cache(self, prefix_kv, batch_size, doc_cap_full=1440, swa_ring_cap=512, kv_i8=None):
-            self.cap, self.l_sys = swa_ring_cap, prefix_kv["l_sys"]
-            self.tok_at = np.full((batch_size, doc_cap_full + 64), -1, dtype=np.int64)
-            self.ring_pos = np.full((batch_size, swa_ring_cap), -1, dtype=np.int64)
-            return {"batch_size": batch_size, "l_sys": self.l_sys, "swa_cap": swa_ring_cap, "kv_i8": True, "layers": []}
+    def make_slot_cache(self, prefix_kv, batch_size, doc_cap_full=1440, swa_ring_cap=512, kv_i8=None):
+        self.cap, self.l_sys = swa_ring_cap, prefix_kv["l_sys"]
+        self.tok_at = np.full((batch_size, doc_cap_full + 64), -1, dtype=np.int64)
+        self.ring_pos = np.full((batch_size, swa_ring_cap), -1, dtype=np.int64)
+        return {"batch_size": batch_size, "l_sys": self.l_sys, "swa_cap": swa_ring_cap, "kv_i8": True, "layers": []}
 
-        def _write(self, s: int, priv: int, toks: list[int]) -> None:
-            idx = np.arange(priv, priv + len(toks))
-            self.tok_at[s, idx] = toks
-            self.ring_pos[s, idx & (self.cap - 1)] = idx
+    def _write(self, s: int, priv: int, toks: list[int]) -> None:
+        idx = np.arange(priv, priv + len(toks))
+        self.tok_at[s, idx] = toks
+        self.ring_pos[s, idx & (self.cap - 1)] = idx
 
-        def _next(self, s: int, priv: int) -> int:
-            in_win = np.arange(max(0, priv - win + 1), priv + 1)
-            assert np.array_equal(self.ring_pos[s, in_win & (self.cap - 1)], in_win), "SWA window overwritten"
-            ctx = self.tok_at[s, max(0, priv - 15) : priv + 1]
-            assert (ctx >= 0).all(), "unwritten position read"
-            return 3 + int((ctx * np.arange(1, len(ctx) + 1)).sum()) % (vocab - 3)
+    def _next(self, s: int, priv: int) -> int:
+        in_win = np.arange(max(0, priv - _TOY_WIN + 1), priv + 1)
+        assert np.array_equal(self.ring_pos[s, in_win & (self.cap - 1)], in_win), "SWA window overwritten"
+        ctx = self.tok_at[s, max(0, priv - 15) : priv + 1]
+        assert (ctx >= 0).all(), "unwritten position read"
+        return 3 + int((ctx * np.arange(1, len(ctx) + 1)).sum()) % (_TOY_VOCAB - 3)
 
-        def prefill_slots_lazy_lg(self, sub_sufs, target_slots, cache, *, group_size=16, return_logits=False, async_eval=False):
-            am = []
-            for r, s in enumerate(target_slots):
-                self.tok_at[s], self.ring_pos[s] = -1, -1
-                self._write(s, 0, list(sub_sufs[r]))
-                am.append(self._next(s, len(sub_sufs[r]) - 1))
-            offs = [self.l_sys + len(suf) for suf in sub_sufs]
-            return fake_mx.zeros((len(am), 1, 1)), _FakeArray(np.array(am, dtype=np.int32)), offs
+    def prefill_slots_lazy_lg(self, sub_sufs, target_slots, cache, *, group_size=16, return_logits=False, async_eval=False):
+        am = []
+        for r, s in enumerate(target_slots):
+            self.tok_at[s], self.ring_pos[s] = -1, -1
+            self._write(s, 0, list(sub_sufs[r]))
+            am.append(self._next(s, len(sub_sufs[r]) - 1))
+        offs = [self.l_sys + len(suf) for suf in sub_sufs]
+        return self.fake_mx.zeros((len(am), 1, 1)), _FakeArray(np.array(am, dtype=np.int32)), offs
 
-        def forward_early14_slot(self, toks, cache, off_b, slot_idx, *, exact=True):
-            self.early14_calls += 1
-            past = any(int(off_b.data[r]) - self.l_sys >= win for r in range(toks.shape[0]))
-            self.e14_calls_seen.add((int(toks.shape[1]), bool(exact), past))
-            for r in range(toks.shape[0]):
-                self._write(int(slot_idx.data[r]), int(off_b.data[r]) - self.l_sys, toks.data[r].tolist())
+    def forward_early14_slot(self, toks, cache, off_b, slot_idx, *, exact=True):
+        self.early14_calls += 1
+        past = any(int(off_b.data[r]) - self.l_sys >= _TOY_WIN for r in range(toks.shape[0]))
+        self.e14_calls_seen.add((int(toks.shape[1]), bool(exact), past))
+        for r in range(toks.shape[0]):
+            self._write(int(slot_idx.data[r]), int(off_b.data[r]) - self.l_sys, toks.data[r].tolist())
 
-        def forward_decode_step_slot(self, toks, cache, off_b, slot_idx, *, n_keep, return_logits=False):
-            rows = [(int(slot_idx.data[r]), int(off_b.data[r]) - self.l_sys) for r in range(toks.shape[0])]
-            for r, (s, priv) in enumerate(rows):
-                self._write(s, priv, [int(toks.data[r, 0])])
-            am = np.array([self._next(s, priv) for s, priv in rows[:n_keep]], dtype=np.int32)
-            return fake_mx.zeros((n_keep, 1, 1)), _FakeArray(am)
+    def forward_decode_step_slot(self, toks, cache, off_b, slot_idx, *, n_keep, return_logits=False):
+        rows = [(int(slot_idx.data[r]), int(off_b.data[r]) - self.l_sys) for r in range(toks.shape[0])]
+        for r, (s, priv) in enumerate(rows):
+            self._write(s, priv, [int(toks.data[r, 0])])
+        am = np.array([self._next(s, priv) for s, priv in rows[:n_keep]], dtype=np.int32)
+        return self.fake_mx.zeros((n_keep, 1, 1)), _FakeArray(am)
 
-    class _ForcedRunMatcher:
-        """Accepts any token, then forces 0-5 or 9-18 tokens derived from it; stops after `picks` sampled tokens.
 
-        Runs of 9-18 outlast one 8-token drain, so a forced queue survives a Case-2 drain into the decode step.
-        """
+class _ForcedRunMatcher:
+    """Accepts any token, then forces 0-5 or 9-18 tokens derived from it; stops after `picks` sampled tokens.
 
-        def __init__(self, picks: int) -> None:
-            self.left, self.ff = picks, []
+    Runs of 9-18 outlast one 8-token drain, so a forced queue survives a Case-2 drain into the decode step.
+    """
 
-        def try_consume_tokens(self, toks):
-            self.left -= 1
-            n_ff = toks[0] % 16 if toks[0] % 16 < 6 else toks[0] % 16 + 3
-            self.ff = [] if self.left <= 0 else [3 + (toks[0] * 7 + j) % (vocab - 3) for j in range(n_ff)]
-            return 1
+    def __init__(self, picks: int) -> None:
+        self.left, self.ff = picks, []
 
-        def compute_ff_tokens(self):
-            return list(self.ff)
+    def try_consume_tokens(self, toks):
+        self.left -= 1
+        n_ff = toks[0] % 16 if toks[0] % 16 < 6 else toks[0] % 16 + 3
+        self.ff = [] if self.left <= 0 else [3 + (toks[0] * 7 + j) % (_TOY_VOCAB - 3) for j in range(n_ff)]
+        return 1
 
-        def consume_tokens(self, ff):
-            self.ff = []
+    def compute_ff_tokens(self):
+        return list(self.ff)
 
-        def is_stopped(self):
-            return self.left <= 0
+    def consume_tokens(self, ff):
+        self.ff = []
 
-        is_accepting = is_stopped
+    def is_stopped(self):
+        return self.left <= 0
 
-    class _ForcedRunGrammar:
-        upfront_ff = ()
+    is_accepting = is_stopped
 
-        def __init__(self, picks: list[int]) -> None:
-            self.picks = picks
 
-        def new_matcher_for_doc(self, d: int) -> _ForcedRunMatcher:
-            return _ForcedRunMatcher(self.picks[d])
+class _ForcedRunGrammar:
+    upfront_ff = ()
 
-    def _run(sufs: list[list[int]], picks: list[int], b_slots: int, **kw: Any) -> tuple[dict[str, Any], _KvLogModel]:
-        model = _KvLogModel()
-        with patch.object(fg4_spec, "mx", fake_mx):
-            res = run_decode_rolling(
-                model, frozenset({1}), _ForcedRunGrammar(picks), {"l_sys": 10, "k_sys": [], "v_sys": []}, sufs,
-                max_tokens=512, b_slots=b_slots, repeat_4gram_breaker=False, **kw,
-            )
-        return res, model
+    def __init__(self, picks: list[int]) -> None:
+        self.picks = picks
 
+    def new_matcher_for_doc(self, d: int) -> _ForcedRunMatcher:
+        return _ForcedRunMatcher(self.picks[d])
+
+
+def _tail_drain_toy_cases() -> list[tuple[int, list[list[int]], list[int]]]:
+    """One call the drain covers end to end (all documents admitted at once) and one with refills where it covers
+    only the tail; prompts straddle the 512 window so a 512 ring's wrap guard splits drains."""
     rng = np.random.default_rng(11)
-    # One call that the drain used to cover end to end (all documents admitted at once), one with refills
-    # where it covered only the tail; prompts straddle the 512 window so the SWA wrap guard splits drains.
+    cases = []
     for n_docs, b_slots in ((16, 16), (40, 8)):
-        sufs = [rng.integers(3, vocab, size=int(rng.integers(20, 900))).tolist() for _ in range(n_docs)]
-        picks = rng.integers(4, 21, size=n_docs).tolist()
-        res_def, m_def = _run(sufs, picks, b_slots)
-        res_off, m_off = _run(sufs, picks, b_slots, tail_ff_max_b=0)
-        res_on, m_on = _run(sufs, picks, b_slots, tail_ff_max_b=24)
-        assert all(res_def["valid_schemas"]) and res_def["gen_toks"] == res_off["gen_toks"]
-        assert (res_def["ff_early14_steps"], res_def["llm_steps"], m_def.early14_calls) == (
-            res_off["ff_early14_steps"], res_off["llm_steps"], m_off.early14_calls,
+        sufs = [rng.integers(3, _TOY_VOCAB, size=int(rng.integers(20, 900))).tolist() for _ in range(n_docs)]
+        cases.append((b_slots, sufs, rng.integers(4, 21, size=n_docs).tolist()))
+    return cases
+
+
+def _tail_drain_toy_run(sufs: list[list[int]], picks: list[int], b_slots: int, **kw: Any) -> tuple[dict[str, Any], _KvLogModel]:
+    fake_mx = _FakeMx()
+    model = _KvLogModel(fake_mx)
+    with patch.object(fg4_spec, "mx", fake_mx):
+        res = run_decode_rolling(
+            model, frozenset({1}), _ForcedRunGrammar(picks), {"l_sys": 10, "k_sys": [], "v_sys": []}, sufs,
+            max_tokens=512, b_slots=b_slots, repeat_4gram_breaker=False, **kw,
         )
-        assert m_def.cap == 512 and all(exact for _, exact, _ in m_def.e14_calls_seen)
-        assert not any(lq > 1 and past for lq, _, past in m_def.e14_calls_seen)  # the wrap guard splits
-        assert m_on.cap == 1024 and not any(exact for _, exact, _ in m_on.e14_calls_seen)
-        assert any(lq > 1 and past for lq, _, past in m_on.e14_calls_seen)  # unsplit past the window
-        assert m_on.early14_calls == res_on["ff_early14_steps"]  # one call per drain, none split
-        assert res_on["ff_early14_steps"] > res_def["ff_early14_steps"] and res_on["llm_steps"] < res_def["llm_steps"]
-        assert res_on["gen_toks"] == res_def["gen_toks"] and res_on["valid_schemas"] == res_def["valid_schemas"]
+    return res, model
+
+
+def _gen_toks_digest(res: dict[str, Any]) -> str:
+    import hashlib
+
+    return hashlib.sha256(json.dumps([list(map(int, g)) for g in res["gen_toks"]]).encode()).hexdigest()[:16]
+
+
+# The drain-off schedule of d425a64's scheduler (its default, tail_ff_max_b=0) on _tail_drain_toy_cases():
+# (ff_early14_steps, llm_steps, Early14 calls, gen_toks digest) per case. tail_ff_max_b=0 must keep reproducing it.
+_MAIN_DRAIN_OFF_SCHEDULE = {16: (27, 56, 193, "6986159e4d5bc40c"), 8: (81, 161, 515, "24f1bfeb30495977")}
+
+
+def test_tail_ff_drain_on_by_default_off_switch_and_token_parity_cpu() -> None:
+    """The Case-2 tail forced-token drain is on by default (`tail_ff_max_b=24`); `tail_ff_max_b=0` turns it off.
+
+    On: the ring grows to 1024 so drains run unsplit, every drain call takes the batched linears (`exact=False`),
+    and a larger explicit ring is kept. Off (or `max_ff_drain <= 1`): the 512 ring, exact calls and d425a64's
+    drain-off schedule. Tokens are identical either way on this toy (it models KV placement, not kernel numerics).
+    """
+    assert inspect.signature(run_decode_rolling).parameters["tail_ff_max_b"].default == 24
+    for b_slots, sufs, picks in _tail_drain_toy_cases():
+        res_def, m_def = _tail_drain_toy_run(sufs, picks, b_slots)
+        res_on, m_on = _tail_drain_toy_run(sufs, picks, b_slots, tail_ff_max_b=24)
+        res_off, m_off = _tail_drain_toy_run(sufs, picks, b_slots, tail_ff_max_b=0)
+        sched = lambda r, m: (r["ff_early14_steps"], r["llm_steps"], m.early14_calls)  # noqa: E731
+        assert all(res_def["valid_schemas"]) and sched(res_def, m_def) == sched(res_on, m_on)
+        assert m_def.cap == 1024 and not any(exact for _, exact, _ in m_def.e14_calls_seen)
+        assert any(lq > 1 and past for lq, _, past in m_def.e14_calls_seen)  # unsplit past the window
+        assert m_def.early14_calls == res_def["ff_early14_steps"]  # one call per drain, none split
+        assert (*sched(res_off, m_off), _gen_toks_digest(res_off)) == _MAIN_DRAIN_OFF_SCHEDULE[b_slots]
+        assert m_off.cap == 512 and all(exact for _, exact, _ in m_off.e14_calls_seen)
+        assert not any(lq > 1 and past for lq, _, past in m_off.e14_calls_seen)  # the wrap guard splits
+        assert res_def["ff_early14_steps"] > res_off["ff_early14_steps"] and res_def["llm_steps"] < res_off["llm_steps"]
+        assert res_def["gen_toks"] == res_off["gen_toks"] and res_def["valid_schemas"] == res_off["valid_schemas"]
+        res_big, m_big = _tail_drain_toy_run(sufs, picks, b_slots, swa_ring_cap=2048)
+        assert m_big.cap == 2048 and res_big["gen_toks"] == res_off["gen_toks"]  # a larger explicit ring is kept
+        res_one, m_one = _tail_drain_toy_run(sufs, picks, b_slots, max_ff_drain=1)
+        assert m_one.cap == 512 and all(exact for _, exact, _ in m_one.e14_calls_seen)
+        assert res_one["gen_toks"] == res_off["gen_toks"]
 
 
 def test_default_grammar_preserves_field_values_and_explicit_layouts(tmp_path: Path) -> None:
