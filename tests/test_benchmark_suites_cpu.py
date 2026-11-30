@@ -3539,16 +3539,24 @@ def test_reward_benchmark_reports_raw_picks_and_selective_accuracy_separately(tm
     import importlib.util
 
     from fast_decision_models import reward_model
+    from fast_shared.bench import DeviceMemoryGuard, DeviceMemorySnapshot
 
     bench = _load_script("test_reward_benchmark", "benchmark_outcomes.py")
     items = [
         {"prompt": "Prompt", "candidates": ["one", "two", "three", "four"], "gold_idx": 0, "subset": "Math"}
         for _ in range(2)
     ]
+    calls = []
+    snapshots = iter((DeviceMemorySnapshot(30, 100, 30), DeviceMemorySnapshot(99, 100, 30)))
+
+    def measure():
+        calls.append("measure")
+        return next(snapshots)
 
     class FakeRewardScorer:
-        def __init__(self, *, model_dir, local_files_only):
+        def __init__(self, *, model_dir, local_files_only, cache_dir=None):
             assert model_dir == tmp_path and local_files_only
+            calls.append(("cache", cache_dir))
 
         def __enter__(self):
             return self
@@ -3556,14 +3564,20 @@ def test_reward_benchmark_reports_raw_picks_and_selective_accuracy_separately(tm
         def __exit__(self, *_exc):
             pass
 
+        def _load(self):
+            calls.append("load")
+            return tmp_path
+
         def score_best_of_k(self, actual_items):
             assert actual_items == items
+            calls.append("score")
             probabilities = (0.8, 0.1, 0.05, 0.05)
             return [SimpleNamespace(probs=probabilities, verdict=verdict) for verdict in (0, "uncertain")]
 
     monkeypatch.setattr(importlib.util, "find_spec", lambda _package: object())
     monkeypatch.setattr(reward_model, "RewardModelScorer", FakeRewardScorer)
     monkeypatch.setattr(bench, "load_reward_bench_2", lambda **_kwargs: items)
+    monkeypatch.setattr(bench, "DeviceMemoryGuard", lambda: DeviceMemoryGuard(measure=measure))
     monkeypatch.setattr(bench, "_mx_sync", lambda: None)
     monkeypatch.setattr(bench, "_memory_4bucket_dict", lambda _probe: {})
     extra = bench._parse_extra_flags(["--backend", "reward-model", "--reward-model-dir", str(tmp_path)])
@@ -3576,7 +3590,9 @@ def test_reward_benchmark_reports_raw_picks_and_selective_accuracy_separately(tm
     assert report["macro_best_of_4_acc"] == 1.0
     assert report["coverage"] == 0.5
     assert report["accuracy_on_answered"] == 1.0
-    assert result["n_valid"] == 1
+    assert report["answered"] == result["n_valid"] == 1 and report["n_items"] == 2
+    assert result["diagnostics"]["device_guard_tripped"]
+    assert calls == [("cache", tmp_path), "load", "measure", "score", "measure"]
 
 
 @pytest.mark.parametrize("backend", ["laya-ane", "laya-hetero", "kev-0.8b"])

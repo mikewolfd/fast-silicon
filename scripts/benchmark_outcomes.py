@@ -1940,21 +1940,21 @@ def _run_cat2_reward_model(
 ) -> dict[str, Any]:
     from importlib.util import find_spec
 
-    from fast_decision_models.reward_model import RewardModelScorer, resolve_reward_model
+    from fast_decision_models.reward_model import RewardModelScorer
 
     if find_spec("mlx_lm") is None:
         raise FileNotFoundError("Install fast-decision-models[reward] for the Skywork preference benchmark.")
-    model_dir = extra.reward_model_dir or resolve_reward_model(
-        local_files_only=local_files_only or extra.backend == "all",
-    )
     items = load_reward_bench_2(
         tier=tier, max_items=10 if smoke else max_items, lock=lock, cache_dir=cache_dir,
         local_files_only=local_files_only,
     )
-    probe = FourBucketMemoryProbe(model_directories=[model_dir])
     guard = DeviceMemoryGuard()
     started = time.perf_counter()
-    with RewardModelScorer(model_dir=model_dir, local_files_only=True) as scorer:
+    with RewardModelScorer(model_dir=extra.reward_model_dir, cache_dir=cache_dir,
+                           local_files_only=local_files_only or extra.backend == "all") as scorer:
+        model_dir = scorer._load()
+        probe = FourBucketMemoryProbe(model_directories=[model_dir])
+        guard.arm()
         results = scorer.score_best_of_k(items)
         _mx_sync()
         elapsed = time.perf_counter() - started

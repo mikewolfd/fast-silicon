@@ -92,3 +92,43 @@ def test_exact_reward_fixture_does_not_make_an_unlisted_build_ready():
     assert result["digest_matches"] and result["score_bits_identical"]
     assert not result["passed"]
     assert all(row["verdict"] == "uncertain" for row in result["items"])
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_reward_load_verifies_each_checkpoint_file_once(tmp_path, monkeypatch, explicit):
+    from hashlib import sha256
+
+    from fast_shared.outcome_eval import hub_loader
+
+    profile = reward.load_reward_profile()
+    model = tmp_path / "checkpoint"
+    model.mkdir()
+    files = {name: (len(data), sha256(data).hexdigest()) for name, data in
+             (("model.safetensors", b"synthetic weights"), ("chat_template.jinja", b"synthetic template"))}
+    for name in files:
+        (model / name).touch()
+    calls = []
+
+    def checksum(file):
+        calls.append(file.name)
+        return files[file.name][1]
+
+    def stage(*, cache_dir, local_files_only):
+        assert cache_dir == tmp_path and local_files_only
+        for name in files:
+            checksum(model / name)
+        return model
+
+    monkeypatch.setattr(reward, "_FILES", files)
+    monkeypatch.setattr(hub_loader, "compute_file_sha256", checksum)
+    monkeypatch.setattr(reward, "resolve_reward_model", stage)
+    monkeypatch.setattr(reward, "find_spec", lambda _name: object())
+    monkeypatch.setattr(reward, "version", lambda _name: "test")
+    monkeypatch.setattr(reward, "runtime_fingerprint", lambda **settings: settings)
+    monkeypatch.setattr(reward, "_load_pointwise", lambda _directory: (lambda *_args: (1.0, 1), "template", "float32"))
+
+    with RewardModelScorer(model_dir=model if explicit else None, cache_dir=tmp_path,
+                           local_files_only=True, profile=profile) as scorer:
+        assert scorer._load() == model
+        scorer.score_best_of_k([("query", ["one", "two"])])
+    assert calls == list(files)

@@ -122,22 +122,23 @@ class RewardModelScorer:
 
     def __init__(
         self, *, model_dir: str | Path | None = None, local_files_only: bool = False,
-        profile: CalibrationProfile | None = None,
+        profile: CalibrationProfile | None = None, cache_dir: str | Path | None = None,
     ) -> None:
         self.model_dir = Path(model_dir).expanduser() if model_dir is not None else None
+        self.cache_dir = cache_dir
         self.local_files_only = local_files_only
         self.profile = load_reward_profile() if profile is None else profile
         self._score_one = None
         self._fingerprint: dict[str, object] | None = None
 
-    def _load(self) -> None:
+    def _load(self) -> Path:
         from fast_shared.outcome_eval.hub_loader import compute_file_sha256
 
         if find_spec("mlx_lm") is None:
             raise ImportError("Install the fast-decision-models[reward] extra to score with Skywork.")
         model_dir = self.model_dir
         if model_dir is None:
-            model_dir = resolve_reward_model(local_files_only=self.local_files_only)
+            model_dir = resolve_reward_model(cache_dir=self.cache_dir, local_files_only=self.local_files_only)
             pinned = True
         else:
             pinned = all((model_dir / name).is_file() and compute_file_sha256(model_dir / name) == digest
@@ -150,6 +151,7 @@ class RewardModelScorer:
             mlx_lm_version=version("mlx-lm"), transformers_version=version("transformers"),
         )
         self._score_one = score_one
+        return model_dir
 
     def score_best_of_k(
         self, items: Sequence[Mapping[str, Any] | tuple[str, Sequence[str]]], *, behaviour_digest: str | None = None,
