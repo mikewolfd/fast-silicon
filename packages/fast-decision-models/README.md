@@ -1,12 +1,12 @@
 # fast-decision-models
 
-Local zero-shot classifiers and typed decision scorers for Apple Silicon (`Laya-Typed-421M`, `Kev-0.8B`, and `Kev-4B`). Score binary checks (`noul`), multi-way choices (`choice`), and numeric scales (`score`) in a single forward pass with calibrated probabilities, running `Laya` 100% on the 16-core Apple Neural Engine (`5.1 ms` single query) or in concurrent GPU+ANE `hetero` mode (`37.9 s` for 1,400 items, `2.0x` stock MLX, `25x` faster than Apple CoreAI).
+Use GenRM to check whether an answer is grounded in its source, Laya on the Apple Neural Engine to choose among labels, and optional Skywork to choose the best of several responses. The fitted GenRM and Skywork profiles can return `uncertain` with a reason. Laya is the reference for exact score reproduction. Mixed Neural Engine and GPU mode measures throughput, and Kev and the cascades are experimental. [Decision measurements](../../docs/benchmarks/decision-stack-close-20261130.md)
 
-Zero telemetry, no account, and runs 100% offline after initial weight download (~1.3-1.6 GB for Laya ANE + Kev-0.8B; ~4.90 GB for full suite including Kev-4B). Prebuilt Hugging Face artifacts: [`mikewolfd/laya-typed-decisions-421m-coreml-ane`](https://huggingface.co/mikewolfd/laya-typed-decisions-421m-coreml-ane) · [`mikewolfd/kev-0.8b-mlx-w8`](https://huggingface.co/mikewolfd/kev-0.8b-mlx-w8) · [Scored results](../../docs/benchmarks/decisions-20261121.json) · [Public Core ML comparisons](../../docs/benchmarks/coreml-20261120.json).
+Scoring runs offline once the weights are staged. The prebuilt Laya ANE and Kev-0.8B weights take about 1.3 GB combined. Skywork takes 3.46 GB. [Prebuilt weights](../../README.md#prebuilt-hugging-face-artifacts) · [Skywork checkpoint](../../docs/benchmarks/decision-reward-c2-20261130.md)
 
 ## Requirements
 
-- Apple Silicon Mac (`M1-M5`), macOS 15+ (required for Laya multifunction Core ML ANE and native runner; `macOS 14+` for GPU-only Kev), Python 3.12+, and `uv`. Windows, Linux, and Intel Macs are unsupported for Core ML ANE and Metal GPU execution. Xcode Command Line Tools are required to compile the native `Laya` ANE `.dylib` runner (`make -C packages/fast-decision-models native`; GPU-only `Kev` needs no native build).
+- Use Apple Silicon, macOS 15 or later for Laya, Python 3.12 or later, and `uv`. Building the native Laya runner requires the Xcode Command Line Tools. The fitted GenRM and Skywork profiles are verified on the base M5 with the setups in the verification receipt. They return `uncertain` on other chip families. [Verified setups](../../docs/benchmarks/decision-determinism-f-20261130.md)
 
 ## Quickstart
 
@@ -17,8 +17,19 @@ uv sync --python 3.13 --package fast-decision-models --inexact
 make -C packages/fast-decision-models native
 
 .venv/bin/decision-models setup-weights   # Downloads ~1.3 GB prebuilt Laya ANE + Kev-0.8B W8
-.venv/bin/decision-models verify --backend kev-0.8b
+.venv/bin/decision-models verify --determinism --backend laya-ane
 ```
+
+The legacy setup command stages the small scorers. For groundedness, make the Qwen3.5-4B checkpoint available to GenRM or pass its directory with `--qwen-model-dir`.
+
+To install and stage the optional preference scorer, run the following from the repository root. The resolver checks the hashes of the pinned Apache-2.0 checkpoint files.
+
+```sh
+uv sync --python 3.13 --package fast-decision-models --extra reward --inexact
+.venv/bin/python -c 'from fast_decision_models.reward_model import resolve_reward_model; print(resolve_reward_model())'
+```
+
+For experimental scoring over a shared document, the Kev API exposes the prefix cache.
 
 ```python
 from fast_decision_models import Kev08bMlxBackend
@@ -32,7 +43,9 @@ with Kev08bMlxBackend(quant_mode="auto", batch_docs=8) as kev:  # 256-tok prefix
     probs, logits = res[0][0]
 ```
 
-## Benchmark highlights
+## Historical benchmark highlights
+
+These measurements use earlier multi-task benchmark configurations, including older model runs on the M4 Pro. The decision profiles use the current [groundedness](../../docs/benchmarks/decision-judge-b-20261130.md) and [preference](../../docs/benchmarks/decision-reward-c2-20261130.md) measurements.
 
 ### 1. `Laya-Typed-421M` Pure-ANE & GPU+ANE (`RAGTruth + CLINC150 + RewardBench-2`, 1,400 items)
 
@@ -80,22 +93,22 @@ FluidInference Core ML clips combined inputs at 1,024 tokens (truncating 164 of 
 
 ### 4. Decision quality against answers that read nothing
 
-A pooled score can come from recognising the task instead of reading the input. The benchmark therefore also scores every task against an answer that reads nothing: always "faithful" for RAGTruth (390/600), always "out of scope" for CLINC150 (100/550), and chance (62.5/250) or the shortest candidate (104/250) for RewardBench-2. RAGTruth is also scored per task type, because its three task types have very different faithful rates. Base M5, Tier-1 items, measured 2026-11-27.
+A pooled score can come from recognising the task instead of reading the input. The benchmark therefore also scores every task against an answer that reads nothing: always "faithful" for RAGTruth (390/600), always "out of scope" for CLINC150 (100/550), and chance (62.5/250) or the shortest candidate (104/250) for RewardBench-2. RAGTruth is also scored per task type, because its three task types have very different faithful rates. Base M5 tier-1 measurements from November 27–29.
 
 | Task (Tier-1 items) | Answer that reads nothing | Laya ANE | Kev-0.8B W8 | `GenRMScorer` (`Qwen3.5-4B`) |
 | --- | ---: | ---: | ---: | ---: |
-| RAGTruth correct / 600 | 390 (always faithful) | 385 | 387 | **504** |
-| RAGTruth AUROC Data2txt / QA / Summary | 0.52 / 0.80 / 0.55 (shorter response) | 0.38 / 0.63 / 0.51 | 0.51 / 0.60 / 0.59 | **0.87 / 0.90 / 0.87** |
+| RAGTruth correct / 600 | 390 (always faithful) | 385 | 387 | **487** at the raw cut |
+| RAGTruth AUROC Data2txt / QA / Summary | 0.52 / 0.80 / 0.55 (shorter response) | 0.38 / 0.63 / 0.51 | 0.51 / 0.60 / 0.59 | **0.888 / 0.894 / 0.864** (200 per task) |
 | CLINC150 correct / 550 | 100 (always out of scope) | **418** (label retrieval) · 251 (two-stage) | 360 (label retrieval) · 272 (two-stage) | — |
-| RewardBench-2 correct / 250 | 62.5 (chance) · 104 (shortest) | 75 | 74 | 154 · 157 (two option orders) |
+| RewardBench-2 correct / 250 | 62.5 (chance) · 104 (shortest) | 75 | 74 | 154 (order 0) · 157 (order 2) |
 
-**CLINC150 by label retrieval (default for `laya-ane`, `laya-hetero` and `kev-0.8b`).** `LabelRetrievalChoice` embeds the 150 intent names once with `fast-embeddinggemma-2`, keeps the eight closest intents for each utterance, and lets the decision scorer (Laya or Kev) choose among them or "out of scope" in one pass. The two-stage domain funnel it replaces made most of its errors in its first stage, where a wrong domain is final. With Laya, end-to-end accuracy rises from `0.456` to `0.760` (OOS AUROC `0.951`), and the CLINC phase drops from `12.4 s` to `6.5 s` per 550 items. Loading the embedder and indexing the labels adds `2.2 s` once per process, so the switch pays from about 205 items. On `laya-ane` the embedder runs on the Neural Engine, keeping the backend GPU-free (owner decision, 2026-11-28: `0.6279` vs `0.6271`, `0.996x` throughput, peak `3.39 -> 2.10 GB` including Neural Engine memory). If its native runner is not built (`make -C packages/fast-embeddinggemma-2 native`), it falls back to the GPU with one warning; `--clinc-embedder-mode gpu|ane` overrides. On the full 1,400 items `laya-ane` goes from 711 to 878 correct (`S_obj` `0.5079 -> 0.6271`, 76.7 s to 66.3 s with the embedder setup timed); `laya-hetero` goes from `0.5036` to `0.6207` at `1.39x` the score units per second, and `kev-0.8b` from `0.5236` to `0.5864` (CLINC `0.495 -> 0.655`) at `1.21x`, in 109.9 s instead of 118.3 s.
+The RAGTruth judge got 487/600 (81.2%) at the raw cut and 509/600 (84.8%) with a cross-fitted threshold. [Decision measurements and intervals](../../docs/benchmarks/decision-docs-g1-20261130.md)
 
-The cosine floor (`min_similarity`, `0.7134`) makes the out-of-scope decision: without it Laya catches 21% of out-of-scope inputs and end-to-end accuracy is `0.689`; with it, 80% and `0.758`. It costs in-scope accuracy (`0.796 -> 0.749`), so it pays only when more than about 7% of traffic is out of scope. Refit it with `fit_min_similarity` on a labelled dev split, with real out-of-scope inputs at the expected share, whenever the labels, label texts, embedder, embedder mode or that share change. `--clinc-routing two_stage` restores the old funnel. [Lab receipts](../../docs/BENCHMARKS.md#decision-models)
+The retained CLINC150 label route embeds the 150 intent names with EmbeddingGemma-2 and asks Laya to choose among the eight closest labels or answer out of scope. On the earlier base-M5 run it got 418/550 right and took 6.5 seconds for the CLINC phase, plus 2.2 seconds for the embedder setup. G2 reproduced all 550 score vectors with the fixed Neural Engine scorer. [Laya label route and exactness](../../docs/benchmarks/decision-small-models-g2-20261130.md)
 
-**Kev's typed questions work as a switch, not as an average.** If any candidate's `refuse_needed` probability exceeds `0.13`, pick the candidate most likely to refuse; otherwise pick the most on-topic one. On 1,102 RewardBench-2 items unseen during tuning, this pre-registered rule scored `0.491` subset-macro against `0.317` for the shortest answer. The gain is Safety (`0.86` vs `0.31`); elsewhere it matches the shortest answer. It is a lab rule, not yet a scorer option.
+The existing route applies a cosine floor for out-of-scope decisions. `fit_min_similarity` fits it on a labelled development set with the expected out-of-scope share. The benchmark retains `--clinc-routing two_stage` for replay and `--clinc-embedder-mode` to select the embedder. [Decision benchmark](../../docs/BENCHMARKS.md#decision-models)
 
-**`GenRMScorer` on RewardBench-2 depends on option order.** Listwise best-of-4 favours option A. Shifting the four candidates by two places changes the chosen candidate on 39-42% of items. On Tier-1 the two orders score 154 and 157 of 250. The Wave-5 receipt's 141 came from a probe prompt that ended by telling the model not to state the letter; that prompt gives 139 through the committed scorer. A prior-corrected average chosen in advance missed its significance bar on Tier-1 (162 vs 154, p = 0.24). Plain averaging of the two orders then passed a test fixed in advance on 1,102 RewardBench-2 items never used for tuning: subset-macro `0.606 -> 0.674`, 772 -> 824 correct, McNemar 105 vs 53 (p = 4e-5), every subset up. It costs a second pass: 1.06 -> 0.53 answers per second. These are historical judge results. The preference benchmark now uses [Skywork](../../docs/benchmarks/decision-reward-c2-20261130.md).
+In the historical judge preference run, averaging candidate orders 0 and 2 improved the result from 774/1,102 (70.2%) to 825/1,102 (74.9%). `GenRMScorer.score_best_of_k` and the explicit `--genrm-rb2-orders 0,2` flag remain available for retests. The default benchmark uses Skywork for preference. [Historical judge measurements](../../docs/benchmarks/decision-docs-g1-20261130.md) · [Current preference scorer](../../docs/benchmarks/decision-reward-c2-20261130.md)
 
 ## What keeps it fast
 
@@ -104,25 +117,28 @@ The cosine floor (`min_similarity`, `0.7134`) makes the out-of-scope decision: w
 | **Laya-Typed-421M ANE & Hetero** | 6-bucket multifunction Core ML (`s64..s512`, `10,538` ANE ops, `0` GPU/CPU), FP16 LayerNorm scaling, split-head `einsum`, `lazy_load`, and `laya-hetero` makespan split | [`laya_ane.py`](src/fast_decision_models/laya_ane.py), [`laya_hetero.py`](src/fast_decision_models/laya_hetero.py), [`native/laya_ane_runner.mm`](native/laya_ane_runner.mm) |
 | **Kev-0.8B & Kev-4B MLX** | Lossless 8-bit (`g64`) with NAX `bf16` guard, mixed-bit linear projection fusion, `@mx.compile` forward, and hit-aware 256-tok `PrefixTree` (block-32 INT8 GDN state on `4B`) | [`kev_mlx.py`](src/fast_decision_models/kev_mlx.py), [`prefix_tree.py`](src/fast_decision_models/prefix_tree.py) |
 | **Label-retrieval choice** | Embed every label once, keep the top-k by cosine, one typed-choice pass over those k plus an explicit abstain option, cosine floor for "none of these" (`fit_min_similarity` refits it) | [`label_router.py`](src/fast_decision_models/label_router.py) |
-| **Calibration, Cascades & `GenRM`** | Pure-NumPy Platt scaling, widened `fit_multiclass_temperature` (`0.25..40.0`), 5-fold OOF & OOS threshold alignment (`CalibrationProfile`), 2/3-tier `DecisionCascadeScorer` (`2.65x` faster than `Kev-0.8B`, `0.6259` `CLINC` OOS F1, `0.0701` `RAGTruth` ECE), and 1-pass prefill `GenRMScorer` (`0.8993` `RAGTruth` AUROC, `0.5640` `RewardBench-2` in one option order (`0.616` / `0.628` in two orders when re-measured), see [option order](#4-decision-quality-against-answers-that-read-nothing); [M5 Wave-5 receipts](../../docs/benchmarks/m5-wave5-20261127.json)) | [`calibration.py`](src/fast_decision_models/calibration.py), [`scorers.py`](src/fast_decision_models/scorers.py), [`genrm.py`](src/fast_decision_models/genrm.py) |
+| **Fitted profiles and experimental cascades** | `CalibrationProfile` applies the recorded thresholds, noise band, and confidence margin. `DecisionCascadeScorer` can call two or three tiers. | [`calibration.py`](src/fast_decision_models/calibration.py), [`scorers.py`](src/fast_decision_models/scorers.py) |
 
 ## CLI & verification
 
-```bash
-.venv/bin/decision-models score --backend kev-0.8b --type choice \
-  --question "Which subsystem caused the alert?" --criteria "network,storage,authentication" \
-  --state "Primary DB volume reached 99% utilization and paused writes." --json
-.venv/bin/decision-models score --backend genrm --type noul \
-  --question "Is every claim in the summary grounded in the reference passage?" \
-  --state "Reference: Q3 revenue grew 12% year-over-year. Claim: Q3 revenue grew 12%." --json
-.venv/bin/decision-models setup-weights --quantize-existing-kev-w8   # Requires a local BF16 model.safetensors
-.venv/bin/decision-models setup-weights --build-laya-ane            # Compiles from source; requires --extra build
-.venv/bin/pytest -v packages/fast-decision-models/tests             # Requires --extra dev
+```sh
+.venv/bin/decision-models verify --determinism
+.venv/bin/decision-models score --profile builtin --type noul \
+  --state "Q3 revenue grew 12% year-over-year." \
+  --question "How much did Q3 revenue grow?" --answer "It grew 12%." --json
+
+.venv/bin/decision-models verify --determinism --backend reward-model
+.venv/bin/decision-models score --backend reward-model --type choice \
+  --state "The storage volume reached 99% utilization." \
+  --question "Write an action for the on-call operator." \
+  --criteria '["Check capacity and free space safely.", "Reset the network password."]' --json
 ```
+
+The verifier compares score bytes on 32 fixed synthetic items, with a measured noise band for verified setups that differ. Scoring reports whether uncertainty came from the noise band, the confidence margin, or an unverified setup. Use `decision-models refit --backend genrm --fit-file FIT.jsonl --output PROFILE.json` for verified refits on your own labelled groundedness data. The companion runner validates a document-grouped fit/test split and evaluates captured scores for all three tasks. [Verification and refit inputs](../../docs/benchmarks/decision-determinism-f-20261130.md) · [In-domain runner and fixture](../../docs/benchmarks/decision-in-domain-h1-20261130.md)
 
 ## Limitations, Prior Art & License
 
-- **Limitations:** Decision scorers help prioritize human review queues or score domain-validated criteria, not replace schema validation. In a 48-doc extraction pilot, using Laya as a review-queue ranker improved defect discovery (`5-7/10` vs. `4/10` rule-selected), whereas using Laya as a blocking inline gate increased wall time (`93.3 -> 160.7 s`) with unchanged held-out accuracy (`89.38`). On 250 four-way `RewardBench-2` choices, Laya picks the preferred answer 75/250 times (`30.0%`; 73/250 before the LayerNorm fix; NMTZ Core ML 76, stock MLX 79), below the 104/250 of always picking the shortest answer. Laya and Kev also do not beat a no-reading rule on per-task RAGTruth faithfulness (see [Decision quality](#4-decision-quality-against-answers-that-read-nothing)); Use `GenRMScorer` for faithfulness and [`RewardModelScorer`](../../docs/benchmarks/decision-reward-c2-20261130.md) for preference. Verify calibration on your own reward/triage task before automating rejections.
+- The current accuracy measurements use public benchmarks. In-domain calibration and accuracy still need human labels for the intended workload. [In-domain runner](../../docs/benchmarks/decision-in-domain-h1-20261130.md)
 - **First load of a new install:** Core ML compiles every Laya function on device the first time a bundle path is loaded: on Base M5, `271.5 s` initialisation plus `28-34 s` per bucket (about 7.6 minutes in all). Later processes take `13 s` plus `~0.9 s` per bucket. The benchmark loads all six buckets before it starts timing.
 - **Prior art:** Built on upstream `convaiinnovations/laya-typed-decisions` (`421M` ModernBERT), `jaredpalmer/kev-0.8b` / `kev-4b` (`Qwen3.5`), `mlx-lm`, and Core ML (`NMTZ`, `FluidInference`).
-- **License:** Package code is [MIT licensed](LICENSE); base weights follow their upstream licenses (ConvAI, Qwen Apache-2.0). Verified on 48 GB M4 Pro and 24 GB Base M5.
+- Package code is [MIT licensed](LICENSE). Model weights follow their upstream licences. Skywork uses Apache-2.0. [Skywork checkpoint](../../docs/benchmarks/decision-reward-c2-20261130.md)
