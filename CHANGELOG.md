@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- **Decision profiles and verification:** Fitted GenRM groundedness and optional Skywork preference profiles return an answer or `uncertain` with a reason. `decision-models verify --determinism` checks the shipped profiles on the base M5. The GenRM refit command accepts local labelled rows. An in-domain runner validates and splits human decisions by source document, then evaluates supplied score captures. [Decision measurements and scope](docs/benchmarks/decision-stack-close-20261130.md)
+- **Decision profiles and verification:** Fitted GenRM groundedness and optional Skywork preference profiles return an answer or `uncertain` with a reason. `decision-models verify --determinism` checks GenRM on the base M5. Add `--backend reward-model` to check Skywork. The GenRM refit command accepts local labelled rows. An in-domain runner validates and splits human decisions by source document, then evaluates supplied score captures. [Decision measurements and scope](docs/benchmarks/decision-stack-close-20261130.md)
 
 ### Changed
 

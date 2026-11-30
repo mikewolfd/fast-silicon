@@ -77,3 +77,18 @@ def test_reward_cache_uses_model_revision_checksums_and_offline_mode(tmp_path, m
     root = reward.resolve_reward_model(cache_dir=tmp_path, local_files_only=True)
     assert root.parent == tmp_path
     assert len(calls) == 9 and "model.safetensors" in calls
+
+
+def test_exact_reward_fixture_does_not_make_an_unlisted_build_ready():
+    from fast_decision_models import _determinism_cases as fixture
+    from fast_decision_models._determinism import ScoreObservation, compare_observations
+
+    profile = reward.load_reward_profile()
+    setup = {**profile.fingerprint, "macos_build": "unverified-build"}
+    observations = [ScoreObservation(tuple(scores), setup, (32, 32)) for scores in fixture.REWARD_SCORES]
+    result = compare_observations(profile, [case["id"] for case in fixture.REWARD_CASES],
+                                  observations, observations, fixture.REWARD_SCORES, preference=True)
+
+    assert result["digest_matches"] and result["score_bits_identical"]
+    assert not result["passed"]
+    assert all(row["verdict"] == "uncertain" for row in result["items"])

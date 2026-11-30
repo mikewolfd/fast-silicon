@@ -4,19 +4,19 @@
 
 The inputs are 32 synthetic inventory cases. Sixteen exceed 512 judge tokens. Sixteen sit within about 0.125 log-odds of the original cut, inside the measured noise band. The items came from a 320-case synthetic pool under MLX 0.32.5. The selection used length and score distance from the frozen cut and finished before the alternative runs. Case-ID SHA-256 is `76e3148a5b963abd7d99897e2b6a7e7055f2b3a1ae65976d94a2f87e46e7ddfa`. The judge fixture digest is `5ded991dc4758eaeb986a108e4f4161ab4efee2ae7a17afa0eea318257a51f80`. The 64 Skywork scores have digest `27547b4409e487cf7bba939c730fdff4858c0cdb6218daf602c5761d86d05c61`.
 
-A matching digest supplies direct score evidence. On another verified setup the check uses the stored noise band and compares numeric drift to the reference. It fails on changed score bits between grouped and singleton runs, an answered verdict change against the reference, or a score difference above twice the noise band. The check also rejects a wrong setup even if the sample happens to have the same scores. The sample covers a small set of related synthetic records. Under independent sampling it would miss a 1% flip rate about 72% of the time. The real benchmark pairs in B and C2 establish the measured error rates.
+A matching digest supplies direct score evidence. On another verified setup the check uses the stored noise band and compares numeric drift to the reference. It fails on changed score bits between grouped and singleton runs, an answered verdict change against the reference, or a score difference above twice the noise band. The verifier reports the digest separately and requires the same recorded runtime that ordinary scoring uses for verdicts. The sample covers a small set of related synthetic records. Under independent sampling it would miss a 1% flip rate about 72% of the time. The real benchmark pairs in B and C2 establish the measured error rates.
 
 ## How the runtime fields affect answers
 
 | Recorded fields | When they refuse |
 | --- | --- |
 | Chip family and MLX version | Any chip family outside the profile or an MLX version it omits. The owner limited shipped profiles to base M5. |
-| macOS build | A new build needs an exact synthetic digest or a recorded verified build. The two shipped MLX settings were checked on build `26B131`. |
+| macOS build | The CLI requires a recorded verified build for verdicts or a readiness pass. Exact synthetic scores on an unlisted build still produce a matching digest in the report. The two shipped MLX settings were checked on build `26B131`. |
 | Model identity, revision, backend and template digest | A mismatch changes the model or the question it sees. A profile remains specific to those inputs. |
 | Actual batch size, cache precision, recurrent state precision, prefill mode and chunk size | An observed shape or arithmetic path outside the fitted setup refuses. This catches a memory-budget fallback during scoring even after an earlier verification. On the B probe 8/8 forced-budget cases refused. The 600-item normal replay in B had zero budget skips. |
 | MLX TensorFloat-32 and Metal accelerator switches, and the Qwen GDN Metal override | A launch or recurrence switch mismatch refuses until verified. The B recheck saw the GDN override off for all 600 items and the CPU test checks that enabling it is detected. The runs do not estimate how often users change those switches. |
 | Skywork inference and tokenizer library versions, float32 head, input cap | A version or arithmetic choice outside the measured Skywork setup refuses. The pinned optional dependency and tokenizer metadata identify the tested combination. |
-| Unexpected runtime fields | The profile reports their names. It can answer when an equal behavior digest supplies evidence and the remaining recorded execution fields still match. |
+| Unexpected runtime fields | The CLI reports the field names and requests a verified setup. An exact fixture digest remains available separately as arithmetic evidence. |
 
 Source edits alone do not cause refusal. The verification captures score changes where the fixed fixtures exercise those edits. The project hardware test checks the stored digest on the pinned setup and the CPU suite checks the shipped schema, score bytes, and an executable refusal path.
 

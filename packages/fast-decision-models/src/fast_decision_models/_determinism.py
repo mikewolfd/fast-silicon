@@ -72,7 +72,7 @@ def compare_observations(
     items = []
     for item_id, baseline, batch, alone in zip(ids, reference, grouped, shuffled, strict=True):
         for seen in (batch, alone):
-            mismatch, note = profile._setup_evidence(seen.fingerprint, observed_digest)
+            mismatch, note = profile._setup_evidence(seen.fingerprint, None)
             if mismatch:
                 setup_reasons.add(mismatch)
             if note:
@@ -81,10 +81,10 @@ def compare_observations(
         max_difference = max(max_difference, delta)
         if preference:
             before, after = [numeric_profile.decide_pick(row).verdict for row in (baseline, batch.scores)]
-            emitted = profile.decide_pick(batch.scores, fingerprint=batch.fingerprint, behaviour_digest=observed_digest)
+            emitted = profile.decide_pick(batch.scores, fingerprint=batch.fingerprint)
         else:
             before, after = [numeric_profile.decide(row[0]).verdict for row in (baseline, batch.scores)]
-            emitted = profile.decide(batch.scores[0], fingerprint=batch.fingerprint, behaviour_digest=observed_digest)
+            emitted = profile.decide(batch.scores[0], fingerprint=batch.fingerprint)
         changed_decisions += before != after
         changed_answers += before != after and "uncertain" not in (before, after)
         items.append({
@@ -95,6 +95,8 @@ def compare_observations(
         })
 
     exact = observed_digest == profile.behaviour_digest
+    if exact and setup_reasons:
+        setup_notes.add("Fixture score digest matches. Scoring still requires a recorded runtime setup.")
     setup = "setup not verified" if setup_reasons else (
         "behavior digest matches" if exact else "verified setup fields match"
     )

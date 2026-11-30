@@ -2911,6 +2911,7 @@ def test_verify_and_refit_use_measured_fixture_and_refuse_wrong_batch(tmp_path, 
 
     profile = genrm.load_ragtruth_profile()
     scores = {case["id"]: values[0] for case, values in zip(fixture.JUDGE_CASES, fixture.JUDGE_SCORES, strict=True)}
+    macos_build = profile.fingerprint["macos_build"]
 
     class Judge:
         def __init__(self, *, model_dir=None, batch_size=1):
@@ -2927,6 +2928,7 @@ def test_verify_and_refit_use_measured_fixture_and_refuse_wrong_batch(tmp_path, 
             observed = {**profile.fingerprint, "batch_size": batch} if profile.fingerprint else {
                 **genrm.load_ragtruth_profile().fingerprint, "batch_size": batch,
             }
+            observed["macos_build"] = macos_build
             results = []
             for case in cases:
                 score = scores.get(case.get("id"), 2.0 if case.get("is_faithful") else -2.0)
@@ -2947,6 +2949,15 @@ def test_verify_and_refit_use_measured_fixture_and_refuse_wrong_batch(tmp_path, 
     assert report["refit_command"] == profile.refit_command
     assert any("batch_size" in note for note in report["failures"])
     assert any(row["verdict"] == "uncertain" for row in report["items"])
+
+    macos_build = "unverified-build"
+    assert cli.main(["verify", "--determinism", "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)["genrm"]
+    assert report["digest_matches"] and report["score_bits_identical"]
+    assert any("macos_build" in reason for reason in report["failures"])
+    assert cli.main(["score", "--question", "Query?", "--state", "Source.", "--answer", "Claim.", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["verdict"] == "uncertain"
+    macos_build = genrm.load_ragtruth_profile().fingerprint["macos_build"]
 
     fit = tmp_path / "fit.jsonl"
     output = tmp_path / "fit-profile.json"
