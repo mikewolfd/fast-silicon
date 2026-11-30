@@ -1049,6 +1049,11 @@ def run_decode_rolling(
       - single-launch causal slice jumping (`forward_ff_jump_slot`) across forced `llguidance` spans (`B <= 8`)
       - exits forced llguidance FF slots after Layer 14 KV scatter (`layer15_prefix_split`)
       - batch-drains pure FF runs (`max_ff_drain`) via 14-layer `forward_early14_slot`
+    With `tail_ff_max_b > 0` and `max_ff_drain > 1` the opt-in reaches past the tail drain: every drain call, the
+    all-forced drains included, takes the batched Early14 linears (`exact=False`), and the SWA ring is raised for the
+    whole call to hold the window plus one drain (1024 for a 512 window), which changes slot-cache memory and FF-jump
+    eligibility and overrides a smaller explicit `swa_ring_cap` (a larger one is kept). `max_ff_drain <= 1` keeps the
+    ring and the exact path.
       - avoids `[B, 1, V]` logit writes on greedy steps via `fused_softcap_argmax_bf16` (with NaN `-1` guard)
       - optional zero-copy GPU pre-mask telemetry (`lse_all`, `H_pre`, `top2_margin`, + `lse_valid` via `uint32` bitmask)
       - propagates `valid_schemas` directly from live matchers without re-parsing from token 0
@@ -1670,6 +1675,7 @@ def run_decode_rolling(
                 toks_sub = mx.array(ff_pad_np[act_rows, c0:c1])
                 off_sub = mx.array(offs_np[act_rows] + c0)
                 slot_sub = mx.array(slots_np[act_rows])
+                # Reached only with the tail drain off (an opted-in ring always holds one drain), so exact is True here.
                 model.forward_early14_slot(toks_sub, cache, off_sub, slot_sub, exact=not tail_drain_on)
         else:
             toks_ff = mx.array(ff_pad_np[:n_ff, :max_k])
@@ -1852,8 +1858,10 @@ def run_decode_rolling(
             # through Early14 calls before the decode step. Off by default (tail_ff_max_b=0; the old value was 24):
             # the old drain measured slower on both chips, its Early14 calls split to one token by the SWA wrap guard
             # or, unsplit, on the slow exact linears. Opted in, it now drains unsplit on a 1024 ring with batched
-            # linears (exact=False) and wins on both chips. Evidence, scope and the re-test trigger: the dead-ends
-            # registry row for this drain (apple-silicon-ml-optimizer skill) and
+            # linears (exact=False; its full reach is in the docstring), a new schedule: faster on single calls of
+            # 16-24 documents on both chips (each under one MLX version), and with refills on the base M5 only, where
+            # no shape loses on the means; the ring costs 0.81 GB at 128 slots. Evidence, scope and the re-test
+            # trigger: the dead-ends registry row for this drain (apple-silicon-ml-optimizer skill) and
             # docs/benchmarks/m5-gemma-rolling-20261129.json (drain_fix_findings).
             no_pending_docs = (
                 (pending_ane_item is None and ane_done_producing)

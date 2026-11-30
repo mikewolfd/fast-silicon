@@ -2936,9 +2936,10 @@ class FastGemma4Model:
     ) -> None:
         """Advance active slots through KV-owning layers only (`L_q >= 1`).
 
-        `exact=True` runs `B <= 8`, `L_q > 1` calls on the singleton linears (bit-identical to `L_q=1`). Past 4
-        row-tokens they cost 33-331 ms a call on the Base M5 against 6-17 ms on the batched linears
-        (`docs/benchmarks/m5-gemma-rolling-20261129.json`, `drain_fix_findings`); `exact=False` always takes the
+        `exact=True` runs `B <= 8`, `L_q > 1` calls on the singleton linears (bit-identical to `L_q=1`). From 8
+        row-tokens they cost 33-331 ms a call on the Base M5 against 6-17 ms on the batched linears (11 ms at 6;
+        up to 19x on the M5, up to 6x on the M4 Pro over the same cells;
+        `docs/benchmarks/m5-gemma-rolling-20261129.json`, `drain_fix_findings`); `exact=False` always takes the
         batched linears.
         """
         B, L_q = int(toks.shape[0]), int(toks.shape[1])
