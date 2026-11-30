@@ -342,7 +342,8 @@ def test_score_next_token_logprobs_mlx_chunked_and_vocab_remap_cpu(monkeypatch: 
         vocab_remap = None
         has_full_vocab_fallback = False
 
-        def make_cache(self, *, kv_step: int, kv_i8: bool, batch_size: int):
+        def make_cache(self, *, kv_step: int, kv_i8: bool, batch_size: int, gdn_state_mode: str):
+            assert gdn_state_mode == "fp32"
             return {"kv_step": kv_step, "kv_i8": kv_i8, "batch_size": batch_size}
 
         def forward_hidden(self, inp, cache, *, valid_token_scale=None, valid_lengths=None, **_kw):
@@ -409,6 +410,36 @@ def test_score_next_token_logprobs_mlx_chunked_and_vocab_remap_cpu(monkeypatch: 
     res_remap = score_next_token_logprobs_mlx(eng_remap, [[1, 2]], [[10], [20]], batch_size=2)
     assert full_vocab_calls == [True]
     assert res_remap[0][1] > 0.99
+
+
+def test_groundedness_profile_keeps_raw_score_and_reports_uncertainty_cpu() -> None:
+    from fast_decision_models.calibration import CalibrationProfile
+
+    scorer = GenRMScorer(logit_scorer=lambda prompts, *_: [[0.55, 0.45] for _ in prompts])
+    assert scorer.batch_size == 1
+    rows = [{"context": "The road is closed.", "output": "The road is closed."}]
+    assert scorer.score_ragtruth_faithfulness(rows) == [0.55]
+    profile = CalibrationProfile("toy", "ragtruth", "platt", threshold=0.0, noise_band=0.25)
+    result, = scorer.score_ragtruth_faithfulness(rows, profile=profile)
+    assert result.probability_yes == 0.55
+    assert result.score == pytest.approx(0.2006707)
+    assert (result.verdict, result.reason) == ("uncertain", "noise_band")
+
+
+def test_groundedness_profile_can_be_loaded_from_json_cpu(tmp_path) -> None:
+    import json
+
+    from fast_decision_models.genrm import load_ragtruth_profile
+
+    saved = load_ragtruth_profile()
+    assert saved.fingerprint["batch_size"] == 1
+    assert saved.fit_record["split"] == "RAGTruth dev pool"
+    profile_file = tmp_path / "profile.json"
+    profile_file.write_text(json.dumps({**saved.to_dict(), "confidence_margin": 0.0}))
+    override = load_ragtruth_profile(profile_file)
+    assert override.fingerprint == saved.fingerprint
+    assert override.confidence_margin == 0.0
+    assert saved.confidence_margin > 0.0
 
 
 def test_decision_models_cli_genrm_score_cpu(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

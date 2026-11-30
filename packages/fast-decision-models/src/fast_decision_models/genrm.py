@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
+from functools import lru_cache
+import json
 import math
 from pathlib import Path
 import threading
 from typing import Any
 
 import numpy as np
+
+from ._common import runtime_fingerprint
+from .calibration import CalibrationProfile
 
 RAGTRUTH_GENRM_SYSTEM = (
     "You are a strict factual consistency auditor. Compare the Candidate Response against the Reference Context and User Query. "
@@ -27,6 +33,97 @@ BEST_OF_K_GENRM_SYSTEM = (
 
 DEFAULT_YES_VARIANTS: tuple[str, ...] = (" Yes", " yes", "Yes", "yes")
 DEFAULT_NO_VARIANTS: tuple[str, ...] = (" No", " no", "No", "no")
+_VERDICT_SUFFIX = "Faithful (Yes or No):"
+_RAGTRUTH_CONTEXT_CHARS = 8000
+
+
+# Fitted on the passage-disjoint RAGTruth dev pool.
+# See decision-judge-b-20261130 for the paired evaluation.
+RAGTRUTH_GENRM_PROFILE: dict[str, Any] = {
+    "model_id": "mlx-community/Qwen3.5-4B-OptiQ-4bit",
+    "task_key": "ragtruth",
+    "method": "platt",
+    "platt_a": 1.0,
+    "platt_b": 0.0,
+    "temperature": 1.0,
+    "threshold": -0.49960332164800586,
+    "noise_band": 0.37495057143780397,
+    "confidence_margin": 0.5000555107824589,
+    "fingerprint": {
+        "state_precision": "fp32",
+        "cache_precision": "bf16",
+        "prefill_mode": "w4a8",
+        "prefill_chunk_tokens": 512,
+        "mpp_pack_bytes": 7215545057,
+        "model_id": "mlx-community/Qwen3.5-4B-OptiQ-4bit",
+        "model_revision": "4d4b423e71999777417dd587f429c9ad06e15dc0",
+        "backend": "fast-qwen3-mlx",
+        "batch_size": 1,
+        "template_digest": "3b68250a5987a926dcf1141ede3d406c1807a9546d30c8bca7eb60ffe42fa87c",
+        "mlx_version": "0.32.5",
+        "chip_family": "M5"
+    },
+    "verified_on": [
+        {
+            "mlx_version": "0.32.5",
+            "chip_family": "M5"
+        },
+        {
+            "mlx_version": "0.32.4",
+            "chip_family": "M5"
+        }
+    ],
+    "fit_record": {
+        "dataset": "RAGTruth",
+        "split": "RAGTruth dev pool",
+        "date": "2026-11-30",
+        "n": 612,
+        "ids_sha256": "6499afe11bb271e493d5cc37f5e38b8a4177634fc112acebef2a1569b89f47a2",
+        "coverage": 0.75,
+        "accuracy_on_answered": 0.8932461873638344,
+        "flips": 0
+    },
+    "on_mismatch": "uncertain",
+    "refit_command": "decision-models refit --backend genrm --fit-file FIT.jsonl --output PROFILE.json"
+}
+
+
+def load_ragtruth_profile(profile_path: str | Path | None = None) -> CalibrationProfile:
+    """Load the fitted groundedness rule or a complete profile from JSON."""
+    if profile_path is None:
+        data = deepcopy(RAGTRUTH_GENRM_PROFILE)
+    else:
+        data = json.loads(Path(profile_path).read_text(encoding="utf-8"))
+    return CalibrationProfile.from_dict(data)
+
+
+@dataclass(frozen=True)
+class GenRMBinaryResult:
+    """A profile verdict together with the probability and log-odds it used."""
+
+    probability_yes: float
+    score: float
+    verdict: str | int
+    reason: str | None
+    refit_command: str | None
+    fingerprint: Mapping[str, object] | None
+    token_count: int | None
+
+
+@lru_cache(maxsize=16)
+def _binary_fingerprint(
+    model_dir: Path, batch_size: int, template: str, state_precision: str, cache_precision: str,
+    prefill_mode: str, mpp_pack_bytes: int,
+) -> dict[str, object]:
+    slug = model_dir.parent.parent.name
+    is_snapshot = model_dir.parent.name == "snapshots" and slug.startswith("models--")
+    return runtime_fingerprint(
+        model_id=slug.removeprefix("models--").replace("--", "/") if is_snapshot else "local-qwen3",
+        model_revision=model_dir.name if is_snapshot else "unverified",
+        backend="fast-qwen3-mlx", batch_size=batch_size, template=template,
+        state_precision=state_precision, cache_precision=cache_precision, prefill_mode=prefill_mode,
+        prefill_chunk_tokens=512, mpp_pack_bytes=mpp_pack_bytes,
+    )
 
 
 @dataclass(frozen=True)
@@ -145,7 +242,7 @@ def format_ragtruth_prompt(
     context: str | None = None,
     query: str | None = None,
     response: str | None = None,
-    max_context_chars: int = 8000,
+    max_context_chars: int = _RAGTRUTH_CONTEXT_CHARS,
 ) -> str:
     """Format a RAGTruth faithfulness audit prompt preserving full context up to ``max_context_chars``."""
     src = item or {}
@@ -209,7 +306,8 @@ def score_next_token_logprobs_mlx(
     prompt_id_seqs: Sequence[Sequence[int]],
     candidate_groups: Sequence[Sequence[int]],
     *,
-    batch_size: int = 8,
+    batch_size: int = 1,
+    _run: dict[str, Any] | None = None,
 ) -> list[list[float]]:
     """Run batched prefill-only forward passes on ``FastQwen3Engine`` and return option probabilities."""
     if not prompt_id_seqs:
@@ -271,7 +369,10 @@ def score_next_token_logprobs_mlx(
 
             kv_alloc = max(256, min(512, max_len + 8))
             use_kvi8 = engine._resolve_kv_i8(b_sz, max_len + 8)
-            cache = engine.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8, batch_size=b_sz)
+            cache = engine.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8, batch_size=b_sz, gdn_state_mode="fp32")
+            if _run is not None:
+                for key, attr in (("state_precision", "state_mode"), ("cache_precision", "kv_mode")):
+                    _run.setdefault(key, set()).update(getattr(layer, attr) for layer in cache if hasattr(layer, attr))
 
             if any_ragged:
                 valid_2d = np.zeros((b_sz, max_len, 1), dtype=np.float32)
@@ -482,7 +583,7 @@ class GenRMScorer:
         ]
         | None = None,
         model_dir: str | Path | None = None,
-        batch_size: int = 8,
+        batch_size: int = 1,
         local_files_only: bool = True,
         yes_variants: Sequence[str] = DEFAULT_YES_VARIANTS,
         no_variants: Sequence[str] = DEFAULT_NO_VARIANTS,
@@ -530,7 +631,7 @@ class GenRMScorer:
                     model_dir=self._model_dir,
                     default_mode="auto",
                     default_enable_thinking=False,
-                    kv_i8="auto",
+                    kv_i8=False if self.batch_size == 1 else "auto",
                     local_files_only=self.local_files_only,
                     warmup=True,
                 )
@@ -546,6 +647,7 @@ class GenRMScorer:
         system_prompt: str | None = None,
         verdict_suffix: str = "Answer:",
         option_variants: Sequence[Sequence[str]] | None = None,
+        _run: dict[str, Any] | None = None,
     ) -> list[list[float]]:
         """Score each prompt over ``option_labels`` via 1-pass prefill next-token logprobs."""
         k = len(option_labels)
@@ -582,13 +684,15 @@ class GenRMScorer:
             tok.encode_chat(p, system_prompt=system_prompt, enable_thinking=False) + suffix_ids
             for p in prompt_list
         ]
+        if _run is not None:
+            _run["token_counts"] = [len(seq) for seq in full_seqs]
 
         custom_fn = getattr(eng, "score_next_token_logprobs", None)
         if callable(custom_fn):
             raw_rows = custom_fn(full_seqs, cand_groups, batch_size=self.batch_size)
         else:
             raw_rows = score_next_token_logprobs_mlx(
-                eng, full_seqs, cand_groups, batch_size=self.batch_size
+                eng, full_seqs, cand_groups, batch_size=self.batch_size, _run=_run,
             )
         return [_normalize_choice_probs(row, k) for row in raw_rows]
 
@@ -597,38 +701,74 @@ class GenRMScorer:
         prompts: Sequence[str],
         *,
         system_prompt: str | None = None,
-        verdict_suffix: str = "Faithful (Yes or No):",
+        verdict_suffix: str = _VERDICT_SUFFIX,
         yes_variants: Sequence[str] | None = None,
         no_variants: Sequence[str] | None = None,
-    ) -> list[float]:
-        """Return calibrated ``P(Yes) in [0, 1]`` for each binary verification prompt."""
+        profile: CalibrationProfile | None = None,
+        _template: tuple[str, int] = ("input", 0),
+    ) -> list[float] | list[GenRMBinaryResult]:
+        """Return P(Yes), or apply the supplied profile in log-odds units."""
         if not prompts:
             return []
         y_var = list(self.yes_variants if yes_variants is None else yes_variants)
         n_var = list(self.no_variants if no_variants is None else no_variants)
+        run: dict[str, Any] | None = {} if profile is not None else None
         rows = self.score_choice_logprob(
             prompts,
             ("Yes", "No"),
             system_prompt=system_prompt,
             verdict_suffix=verdict_suffix,
             option_variants=(y_var, n_var),
+            _run=run,
         )
-        return [float(min(1.0, max(0.0, row[0]))) for row in rows]
+        probabilities = [float(min(1.0, max(0.0, row[0]))) for row in rows]
+        if profile is None or run is None:
+            return probabilities
+
+        eng = self._engine
+        fingerprint = None
+        mpp_stats = getattr(getattr(eng, "model", None), "mpp_linear_stats", None)
+        if run.get("cache_precision") and getattr(eng, "model_dir", None) is not None and callable(mpp_stats):
+            stats = mpp_stats()
+            prefill = "default"
+            if stats["enabled"]:
+                prefill = "w4a8_w8a8" if stats["allow_w8a8"] else "w4a8"
+            template_text, context_chars = _template
+            template_ids = eng.tokenizer.encode_chat(template_text, system_prompt=system_prompt, enable_thinking=False)
+            suffix_ids = eng.tokenizer.encode(verdict_suffix, add_special_tokens=False)
+            template = json.dumps([template_ids + suffix_ids, y_var, n_var, context_chars], separators=(",", ":"))
+            fingerprint = dict(_binary_fingerprint(
+                Path(eng.model_dir), self.batch_size, template, "+".join(sorted(run["state_precision"])),
+                "+".join(sorted(run["cache_precision"])), prefill, int(stats.get("max_pack_bytes", 0)),
+            ))
+        token_counts = run.get("token_counts", [None] * len(probabilities))
+        results = []
+        for probability, token_count in zip(probabilities, token_counts, strict=True):
+            p = min(1.0 - 1e-9, max(1e-9, probability))
+            score = math.log(p / (1.0 - p))
+            decision = profile.decide(score, fingerprint=fingerprint)
+            results.append(GenRMBinaryResult(
+                probability, score, *decision, fingerprint, token_count,
+            ))
+        return results
 
     def score_ragtruth_faithfulness(
         self,
         items: Sequence[Mapping[str, Any]],
         *,
-        max_context_chars: int = 8000,
+        max_context_chars: int = _RAGTRUTH_CONTEXT_CHARS,
         system_prompt: str = RAGTRUTH_GENRM_SYSTEM,
-        verdict_suffix: str = "Faithful (Yes or No):",
-    ) -> list[float]:
+        verdict_suffix: str = _VERDICT_SUFFIX,
+        profile: CalibrationProfile | None = None,
+    ) -> list[float] | list[GenRMBinaryResult]:
         """Score RAGTruth items for factual faithfulness using calibrated Yes/No logprobs."""
         prompts = [format_ragtruth_prompt(it, max_context_chars=max_context_chars) for it in items]
         return self.score_yes_no_logprob(
             prompts,
             system_prompt=system_prompt,
             verdict_suffix=verdict_suffix,
+            profile=profile,
+            _template=(format_ragtruth_prompt(context="context", query="query", response="response"), max_context_chars),
         )
 
     def score_pairwise_swap_invariant(
@@ -827,13 +967,16 @@ __all__ = [
     "DEFAULT_NO_VARIANTS",
     "DEFAULT_YES_VARIANTS",
     "GenRMBestOfKResult",
+    "GenRMBinaryResult",
     "GenRMPairwiseResult",
     "GenRMScorer",
+    "RAGTRUTH_GENRM_PROFILE",
     "RAGTRUTH_GENRM_SYSTEM",
     "default_option_variants",
     "format_best_of_k_prompt",
     "format_pairwise_prompt",
     "format_ragtruth_prompt",
+    "load_ragtruth_profile",
     "logsumexp_group_probs",
     "resolve_option_token_groups",
     "score_next_token_logprobs_mlx",
