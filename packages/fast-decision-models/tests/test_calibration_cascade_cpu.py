@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from dataclasses import replace
+import json
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +19,7 @@ from fast_decision_models.calibration import (
     apply_oos_decision,
     fit_calibrated_profile,
     fit_multiclass_temperature,
+    fit_noise_band,
     fit_oof_calibrated_scores,
     fit_oos_threshold,
     stratified_kfold_indices,
@@ -30,6 +33,62 @@ from fast_shared.outcome_eval.decisions import (
     compute_multiclass_nll,
     evaluate_clinc_two_stage,
 )
+
+
+def test_three_way_profile_round_trip_and_runtime_verification() -> None:
+    legacy = {
+        "model_id": "toy", "task_key": "grounded", "method": "platt",
+        "platt_a": 1.0, "platt_b": 0.0, "temperature": 1.0, "oos_threshold": 0.4,
+    }
+    profile = CalibrationProfile.from_dict(legacy)
+    assert profile.to_dict() == legacy
+    np.testing.assert_array_equal(profile.predict_oos([0.2, 0.8]), [False, True])
+
+    pinned = {"mlx_version": "0.32.5", "chip_family": "M5", "batch_size": 1}
+    other_mlx = {**pinned, "mlx_version": "0.32.4"}
+    profile = replace(
+        profile, threshold=0.0, noise_band=0.25, confidence_margin=0.5,
+        fingerprint=pinned, behaviour_digest="digest", fit_record={"n": 4},
+        refit_command="decision-models refit",
+    )
+    assert CalibrationProfile.from_dict(json.loads(json.dumps(profile.to_dict()))) == profile
+    assert profile.decide(1.0, fingerprint=pinned).verdict == "yes"
+    for score, reason in ((0.25, "noise_band"), (-0.75, "confidence_margin")):
+        assert profile.decide(score, fingerprint=pinned)[:2] == ("uncertain", reason)
+    assert profile.decide(-0.8, fingerprint=pinned).verdict == "no"
+    refused = profile.decide(1.0, fingerprint=other_mlx, behaviour_digest="digest")
+    assert refused == ("uncertain", "MLX 0.32.4 not verified", "decision-models refit")
+    assert profile.decide(1.0, fingerprint=pinned, behaviour_digest="changed").verdict == "uncertain"
+
+    verified = replace(profile, verified_on=({"mlx_version": "0.32.4", "chip_family": "M5"},))
+    assert CalibrationProfile.from_dict(json.loads(json.dumps(verified.to_dict()))) == verified
+    assert verified.decide(1.0, fingerprint=other_mlx, behaviour_digest="changed").verdict == "yes"
+    assert verified.decide(1.0, fingerprint={**other_mlx, "batch_size": 8}).verdict == "uncertain"
+    assert verified.decide(1.0, fingerprint={**other_mlx, "chip_family": "M4 Pro"}).reason == (
+        "chip family M4 Pro not verified"
+    )
+    assert replace(profile, on_mismatch="answer").decide(1.0, fingerprint=other_mlx) == (
+        "yes", "MLX 0.32.4 not verified", "decision-models refit",
+    )
+    with pytest.raises(ValueError, match=r"MLX 0\.32\.4"):
+        replace(profile, on_mismatch="error").decide(1.0, fingerprint=other_mlx)
+
+
+def test_three_way_pick_uses_floor_and_runner_up() -> None:
+    profile = CalibrationProfile("toy", "routing", "temperature", threshold=0.5, noise_band=0.125,
+                                 confidence_margin=0.125)
+    assert profile.decide_pick([0.5, 0.875]).verdict == 1
+    assert profile.decide_pick([0.875, 0.75]).reason == "noise_band"
+    assert profile.decide_pick([0.875, 0.625]).reason == "confidence_margin"
+    assert profile.decide_pick([0.9, 0.0], floor_score=0.375).reason == "noise_band"
+    assert profile.decide_pick([0.1, 0.0]).verdict == "out_of_scope"
+    assert replace(profile, threshold=None).decide_pick([-1.0, -1.5]).verdict == 0
+
+
+def test_fit_noise_band_uses_the_largest_paired_spread() -> None:
+    assert fit_noise_band([[4.0, -10.0], [4.125, -9.75], [3.875, -10.25]], score_step=0.125) == 0.375
+    with pytest.raises(ValueError, match="at least two setups"):
+        fit_noise_band([[4.0, -10.0]], score_step=0.125)
 
 
 def _pkg_root() -> Path:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import fcntl
+from hashlib import sha256
 import math
 import os
 from pathlib import Path
@@ -11,6 +12,25 @@ import time
 from typing import Iterator, Sequence
 
 HW_LOCK_PATH = Path("/tmp/m4_gpu_validation.lock")
+
+
+def runtime_fingerprint(
+    *, model_id: str, model_revision: str, backend: str, batch_size: int, template: str, **resolved: object,
+) -> dict[str, object]:
+    """Identify a loaded scorer using engine-resolved settings and the current host."""
+    from fast_shared.hw_check import probe_host_hardware
+
+    hardware = probe_host_hardware()
+    return {
+        **resolved,
+        "model_id": model_id,
+        "model_revision": model_revision,
+        "backend": backend,
+        "batch_size": batch_size,
+        "template_digest": sha256(template.encode("utf-8")).hexdigest(),
+        "mlx_version": hardware["mlx_version"],
+        "chip_family": hardware["chip_family"],
+    }
 
 
 @contextmanager

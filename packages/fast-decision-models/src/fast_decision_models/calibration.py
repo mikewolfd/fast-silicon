@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
     import numpy as np
@@ -395,6 +395,30 @@ def align_oos_probabilities(
     return out[0] if was_1d else out
 
 
+class Decision(NamedTuple):
+    verdict: str | int
+    reason: str | None = None
+    refit_command: str | None = None
+
+
+def fit_noise_band(paired_scores: Any, *, score_step: float) -> float:
+    """Fit half the maximum spread of aligned fit scores across setups, plus one score step."""
+    np = _np()
+    scores = np.asarray(paired_scores, dtype=np.float64)
+    if scores.ndim != 2 or scores.shape[0] < 2 or not scores.shape[1] or not np.isfinite(scores).all():
+        raise ValueError("Expected finite scores for the same items in at least two setups.")
+    if not math.isfinite(score_step) or score_step < 0:
+        raise ValueError("Expected a finite, non-negative score step.")
+    return float(np.ptp(scores, axis=0).max()) / 2 + score_step
+
+
+_DECISION_FIELDS = (
+    "threshold", "noise_band", "confidence_margin", "fingerprint", "behaviour_digest",
+    "verified_on", "fit_record", "on_mismatch", "refit_command",
+)
+_SETUP_VARIANT_FIELDS = ("mlx_version", "chip_family")
+
+
 @dataclass(frozen=True)
 class CalibrationProfile:
     """Opt-in calibration profile keyed by `(model_id, task_key)` with optional OOS threshold."""
@@ -407,6 +431,15 @@ class CalibrationProfile:
     temperature: float = 1.0
     oos_index: int | None = None
     oos_threshold: float | None = None
+    threshold: float | None = None
+    noise_band: float | None = None
+    confidence_margin: float | None = None
+    fingerprint: Mapping[str, Any] | None = None
+    behaviour_digest: str | None = None
+    verified_on: tuple[Mapping[str, Any], ...] | None = None
+    fit_record: Mapping[str, Any] | None = None
+    on_mismatch: str | None = None
+    refit_command: str | None = None
 
     def __post_init__(self) -> None:
         if self.method not in ("platt", "temperature"):
@@ -419,6 +452,99 @@ class CalibrationProfile:
             tau = float(self.oos_threshold)
             if not math.isfinite(tau) or tau <= 0.0 or tau >= 1.0:
                 raise ValueError(f"Expected finite oos_threshold in (0, 1), got {self.oos_threshold}")
+        if self.threshold is not None and not math.isfinite(self.threshold):
+            raise ValueError("Expected a finite decision threshold.")
+        for width in (self.noise_band, self.confidence_margin):
+            if width is not None and (not math.isfinite(width) or width < 0):
+                raise ValueError("Expected finite, non-negative decision widths.")
+        if self.on_mismatch not in (None, "uncertain", "answer", "error"):
+            raise ValueError(f"Unsupported mismatch policy {self.on_mismatch!r}")
+        if any(set(setup) != set(_SETUP_VARIANT_FIELDS) for setup in self.verified_on or ()):
+            raise ValueError("Each verified setup must identify its MLX version and chip family.")
+
+    def _setup_mismatch(self, runtime: Mapping[str, Any] | None, digest: str | None) -> str | None:
+        pinned = self.fingerprint or {}
+        digest_matches = self.behaviour_digest is None or digest in (None, self.behaviour_digest)
+        if not pinned and not self.verified_on:
+            return None if digest_matches else "behaviour digest differs"
+        if runtime is None:
+            return "runtime fingerprint unavailable"
+
+        def matches(setup: Mapping[str, Any]) -> bool:
+            return all(key in runtime and runtime[key] == value for key, value in setup.items())
+
+        pinned_matches = bool(pinned) and matches(pinned)
+        if pinned_matches and digest_matches:
+            return None
+        allowed = [{**pinned, **setup} for setup in self.verified_on or ()]
+        if any(matches(setup) for setup in allowed):
+            return None
+        for key, label in (("mlx_version", "MLX"), ("chip_family", "chip family")):
+            value = runtime.get(key, "unknown")
+            if all(key in setup and value != setup[key] for setup in (pinned, *allowed) if setup):
+                return f"{label} {value} not verified"
+        for key, value in pinned.items():
+            if key not in _SETUP_VARIANT_FIELDS and (key not in runtime or runtime[key] != value):
+                return f"{key} {runtime.get(key, 'unknown')} does not match the profile"
+        if pinned_matches:
+            return "behaviour digest differs"
+        return "runtime setup not verified"
+
+    def _band_reason(self, score: float, threshold: float) -> str | None:
+        band = self.noise_band or 0.0
+        if self.noise_band is not None and threshold - band <= score <= threshold + band:
+            return "noise_band"
+        if self.confidence_margin:
+            width = band + self.confidence_margin
+            if threshold - width <= score <= threshold + width:
+                return "confidence_margin"
+        return None
+
+    def _decision(self, verdict: str | int, reason: str | None, mismatch: str | None) -> Decision:
+        if mismatch:
+            if self.on_mismatch == "error":
+                raise ValueError(mismatch)
+            if self.on_mismatch != "answer":
+                return Decision("uncertain", mismatch, self.refit_command)
+        if reason:
+            return Decision("uncertain", reason)
+        return Decision(verdict, mismatch, self.refit_command if mismatch else None)
+
+    def decide(
+        self, score: float, *, fingerprint: Mapping[str, Any] | None = None, behaviour_digest: str | None = None,
+    ) -> Decision:
+        """Compare a raw score to a threshold fitted in the same score units."""
+        if not math.isfinite(score):
+            raise ValueError("Expected a finite decision score.")
+        threshold = self.threshold
+        if threshold is None:
+            threshold = 0.5 if self.oos_threshold is None else self.oos_threshold
+        return self._decision(
+            "yes" if score >= threshold else "no",
+            self._band_reason(score, threshold),
+            self._setup_mismatch(fingerprint, behaviour_digest),
+        )
+
+    def decide_pick(
+        self, scores: Sequence[float], *, floor_score: float | None = None,
+        fingerprint: Mapping[str, Any] | None = None, behaviour_digest: str | None = None,
+    ) -> Decision:
+        """Choose the top candidate using its lead, with an optional out-of-scope floor."""
+        if len(scores) == 0 or not all(math.isfinite(score) for score in scores):
+            raise ValueError("Expected at least one finite candidate score.")
+        ranked = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)
+        best = ranked[0]
+        mismatch = self._setup_mismatch(fingerprint, behaviour_digest)
+        if self.threshold is not None:
+            observed = scores[best] if floor_score is None else floor_score
+            if not math.isfinite(observed):
+                raise ValueError("Expected a finite floor score.")
+            floor_reason = self._band_reason(observed, self.threshold)
+            if observed < self.threshold or floor_reason:
+                return self._decision("out_of_scope", floor_reason, mismatch)
+        lead = scores[best] - scores[ranked[1]] if len(ranked) > 1 else math.inf
+        reason = self._band_reason(lead, 0.0) or ("tie" if lead == 0 else None)
+        return self._decision(best, reason, mismatch)
 
     def apply(self, values: Any, *, from_probs: bool = True) -> np.ndarray:
         if self.method == "platt":
@@ -462,12 +588,19 @@ class CalibrationProfile:
             payload["oos_index"] = int(self.oos_index)
         if self.oos_threshold is not None:
             payload["oos_threshold"] = float(self.oos_threshold)
+        for field in _DECISION_FIELDS:
+            value = getattr(self, field)
+            if value is not None:
+                payload[field] = list(value) if field == "verified_on" else value
         return payload
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> "CalibrationProfile":
         raw_idx = raw.get("oos_index")
         raw_tau = raw.get("oos_threshold")
+        decision_fields = {key: raw[key] for key in _DECISION_FIELDS if key in raw}
+        if decision_fields.get("verified_on") is not None:
+            decision_fields["verified_on"] = tuple(decision_fields["verified_on"])
         return cls(
             model_id=str(raw["model_id"]),
             task_key=str(raw["task_key"]),
@@ -477,6 +610,7 @@ class CalibrationProfile:
             temperature=float(raw.get("temperature", 1.0)),
             oos_index=int(raw_idx) if raw_idx is not None else None,
             oos_threshold=float(raw_tau) if raw_tau is not None else None,
+            **decision_fields,
         )
 
 
@@ -1072,6 +1206,7 @@ class DecisionCascadeScorer:
 
 __all__ = [
     "CalibrationProfile",
+    "Decision",
     "DecisionCascadeScorer",
     "align_oos_probabilities",
     "apply_multiclass_temperature",
@@ -1080,6 +1215,7 @@ __all__ = [
     "check_probability_validity",
     "fit_calibrated_profile",
     "fit_multiclass_temperature",
+    "fit_noise_band",
     "fit_oof_calibrated_scores",
     "fit_oos_threshold",
     "fit_platt_scaling",
