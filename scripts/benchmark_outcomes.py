@@ -55,7 +55,6 @@ from fast_shared.outcome_eval import (
     build_clinc_stage2_qdef,
     build_ragtruth_noul_qdef,
     build_ragtruth_state,
-    build_rewardbench2_score_qdef,
     check_embedding_validity,
     check_probability_validity,
     chunk_document_char_spans,
@@ -619,6 +618,7 @@ def _parse_extra_flags(extra_args: Sequence[str]) -> argparse.Namespace:
         choices=("all", "laya-ane", "laya-hetero", "kev-0.8b", "genrm", "reward-model",
                  "laya-kev-cascade", "laya-kev-4b-cascade"),
         default="all",
+        help="Laya ANE label choices, GenRM groundedness, Skywork preference, or experimental throughput and cascades",
     )
     p.add_argument("--cascade-tau", type=float, default=0.40)
     p.add_argument("--cascade-tertiary-tau", type=float, default=0.40)
@@ -1336,6 +1336,10 @@ def _run_cat2_single_backend(
     from _outcome_public_backends import stock_decision_model_files
 
     is_genrm = backend_name == "genrm"
+    is_cascade = backend_name in ("laya-kev-cascade", "laya-kev-4b-cascade")
+    is_laya = backend_name in ("laya-ane", "laya-hetero", "public-laya", "coreai-laya", "coreml-laya")
+    uses_laya_primary = is_laya or is_cascade
+    throughput_only = backend_name == "laya-hetero" or (not is_laya and not is_cascade and not is_genrm)
     legacy_orders = getattr(extra, "genrm_rb2_orders", None) if is_genrm else None
     art_dir = home / "artifacts"
     cat2_model_dirs = [art_dir, *stock_decision_model_files(backend_name)]
@@ -1356,30 +1360,26 @@ def _run_cat2_single_backend(
     cl_cap = 16 if smoke else max_items
     rb_cap = 10 if smoke else max_items
 
-    rt_items = load_ragtruth(tier=tier, max_items=rt_cap, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
-    cl_pack = load_clinc_oos(tier=tier, max_items=cl_cap, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
-    cl_items = cl_pack["items"]
+    data_options = dict(tier=tier, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
+    rt_items = load_ragtruth(max_items=rt_cap, **data_options) if not is_laya and not throughput_only else []
+    cl_items = load_clinc_oos(max_items=cl_cap, **data_options)["items"] if not throughput_only else []
     rb_items = (
         load_reward_bench_2(tier=tier, max_items=rb_cap, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
-        if not is_genrm or legacy_orders is not None else []
+        if legacy_orders is not None else []
     )
     b77_pack = (
         load_banking77(tier=tier, max_items=max_items, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
-        if (tier == "tier2" and not smoke)
+        if tier == "tier2" and not smoke and not throughput_only
         else {"items": [], "label_names": []}
     )
 
     rt_qdef = build_ragtruth_noul_qdef()
     cl_s1_qdef = build_clinc_stage1_qdef()
     cl_s2_qdefs = {dom: build_clinc_stage2_qdef(dom) for dom in CLINC150_DOMAINS}
-    rb_qdef = build_rewardbench2_score_qdef()
 
     do_oof = bool(getattr(extra, "calibrate_oof", False))
     cascade_tau = float(getattr(extra, "cascade_tau", 0.40))
     cascade_tert_tau = float(getattr(extra, "cascade_tertiary_tau", 0.40))
-    is_cascade = backend_name in ("laya-kev-cascade", "laya-kev-4b-cascade")
-    is_laya = backend_name in ("laya-ane", "laya-hetero", "public-laya", "coreai-laya", "coreml-laya")
-    uses_laya_primary = is_laya or is_cascade
 
     if backend_name == "laya-ane":
         laya_dir = resolve_laya_dir(None, artifacts_dir=art_dir)
@@ -1400,7 +1400,7 @@ def _run_cat2_single_backend(
         primary_laya = LayaHeteroEngine(
             laya_dir,
             ensure_laya_dylib(),
-            mode="hetero",
+            mode="ane",
             pipe_depth=4,
             local_files_only=local_files_only,
         )
@@ -1477,16 +1477,16 @@ def _run_cat2_single_backend(
 
     primary_eng = eng.primary if is_cascade else eng
 
-    # `auto`: label-retrieval routing where it was measured (laya-ane, laya-hetero, kev-0.8b), the 2-stage funnel elsewhere.
+    # Automatic label retrieval uses the retained Laya ANE route.
     clinc_routing = str(getattr(extra, "clinc_routing", "auto"))
     if clinc_routing == "auto":
-        clinc_routing = "retrieve8" if backend_name in ("laya-ane", "laya-hetero", "kev-0.8b") else "two_stage"
+        clinc_routing = "retrieve8" if backend_name == "laya-ane" else "two_stage"
     clinc_router = None
     clinc_router_setup_sec: float | None = None
     clinc_embedder_mode = str(getattr(extra, "clinc_embedder_mode", "auto"))
-    if clinc_routing == "retrieve8":
-        if not (is_laya or backend_name == "kev-0.8b"):
-            raise ValueError("--clinc-routing retrieve8 supports Laya backends and kev-0.8b only")
+    if clinc_routing == "retrieve8" and not throughput_only:
+        if not is_laya:
+            raise ValueError("--clinc-routing retrieve8 supports Laya label-choice backends")
         # `auto`: the Neural Engine embedder on laya-ane (owner decision 2026-11-28: keeps the backend GPU-free at
         # 0.996x EOT), falling back to the GPU embedder with a warning when its runner is not built; GPU elsewhere.
         clinc_embedder_fallback_ok = clinc_embedder_mode == "auto"
@@ -1495,47 +1495,41 @@ def _run_cat2_single_backend(
 
     try:
         guard.arm()
+        if throughput_only:
+            return _benchmark_decision_throughput(
+                eng, backend_name=backend_name, config_label=eff_label, package=pkg_name,
+                batch_docs=int(extra.batch_docs), n=min(16, max_items or 16) if smoke else min(64, max_items or 64),
+                host_mem_gb=host_mem_gb, probe=probe, guard=guard,
+            )
         # Untimed warmup
         if uses_laya_primary:
-            w_enc = primary_eng.encode_item("warmup", rt_qdef, on_truncate="ignore")
-            _ = primary_eng.score_noul_batch([w_enc])
+            w_enc = primary_eng.encode_item("warmup", rt_qdef if rt_items else cl_s1_qdef, on_truncate="ignore")
+            _ = primary_eng.score_noul_batch([w_enc]) if rt_items else primary_eng.score_choice_batch([w_enc])
             # Load every ANE bucket before the timer so first-use loads are not scored.
             warm_fn = getattr(primary_eng, "warm_all_buckets", None)
             if callable(warm_fn):
                 warm_fn()
-        elif is_genrm:
-            _ = eng.score_yes_no_logprob(["warmup context"], verdict_suffix="Answer (Yes or No):")
         else:
-            _ = eng.score_multi_states_noul([("warmup", [rt_qdef])], batch_docs=1)
+            _ = eng.score_yes_no_logprob(["warmup context"], verdict_suffix="Answer (Yes or No):")
         _mx_sync()
         _mx_reset_peak()
 
-        # Precompute exact real tokenizer token counts for RAGTruth length slices (untimed so Kev is not double-charged).
-        rt_pairs = [(build_ragtruth_state(it), [rt_qdef]) for it in rt_items]
-        if uses_laya_primary:
-            rt_header_toks = len(primary_eng.encode_item("", rt_qdef, on_truncate="ignore")["ids"])
-            kev_rt_tok_counts: list[int] = []
-        elif is_genrm:
+        # Token counting is outside the timed run.
+        if rt_items and is_genrm:
             from fast_decision_models.genrm import format_ragtruth_prompt
 
-            rt_header_toks = 0
-            tok_genrm = getattr(getattr(eng, "_engine", None), "tokenizer", None)
-            if tok_genrm is not None and callable(getattr(tok_genrm, "encode", None)):
-                kev_rt_tok_counts = [
-                    len(tok_genrm.encode(format_ragtruth_prompt(it), add_special_tokens=False))
-                    for it in rt_items
+            tokenizer = getattr(getattr(eng, "_engine", None), "tokenizer", None)
+            if tokenizer is not None and callable(getattr(tokenizer, "encode", None)):
+                rt_token_lengths = [
+                    len(tokenizer.encode(format_ragtruth_prompt(it), add_special_tokens=False)) for it in rt_items
                 ]
             else:
-                kev_rt_tok_counts = [
+                rt_token_lengths = [
                     max(1, (len(str(it.get("context") or it.get("source") or "")) + len(str(it.get("output") or it.get("response") or ""))) // 4)
                     for it in rt_items
                 ]
-        else:
-            rt_header_toks = 0
-            kev_rt_tok_counts = []
-            for st, qlist in rt_pairs:
-                s_ids, q_rows = eng.encode_questions(st, qlist)
-                kev_rt_tok_counts.append(len(s_ids) + (len(q_rows[0]["ids"]) if q_rows else 0))
+        elif rt_items:
+            rt_header_length = len(primary_eng.encode_item("", rt_qdef, on_truncate="ignore")["ids"])
 
         t0 = time.perf_counter()
         sub_reports: dict[str, Any] = {}
@@ -1544,55 +1538,45 @@ def _run_cat2_single_backend(
         laya_opt_truncations = 0
         cascade_diag: dict[str, Any] = {}
 
-        # 2A: RAGTruth (`noul`) -- group <=6 sibling candidates per passage while preserving deterministic item order
-        rt_p_true: list[float] = []
-        rt_tok_counts: list[int] = []
-        rt_order, rt_inv = _group_shared_prefix_indices(
-            rt_items,
-            key_fn=lambda it: (str(it.get("context") or it.get("source") or ""), str(it.get("query") or "")),
-            max_group_size=6,
-            length_fn=lambda it: len(str(it.get("context") or it.get("source") or "")) + len(str(it.get("query") or "")),
-        )
-        rt_pairs_grouped = [rt_pairs[idx] for idx in rt_order]
-        if uses_laya_primary:
-            rt_encs_g = [primary_eng.encode_item(st, rt_qdef, on_truncate="ignore") for st, _ in rt_pairs_grouped]
-            rt_tok_g = [rt_header_toks + int(e.get("original_state_tokens", 0)) for e in rt_encs_g]
-            if is_cascade:
-                rt_p_g = [float(p) for p in eng.score_binary_batch([st for st, _ in rt_pairs_grouped], rt_qdef, on_truncate="ignore")]
+        r_rt = {}
+        if rt_items:
+            # 2A: RAGTruth (`noul`) -- group <=6 sibling candidates per passage while preserving deterministic item order
+            rt_order, rt_inv = _group_shared_prefix_indices(
+                rt_items,
+                key_fn=lambda it: (str(it.get("context") or it.get("source") or ""), str(it.get("query") or "")),
+                max_group_size=6,
+                length_fn=lambda it: len(str(it.get("context") or it.get("source") or "")) + len(str(it.get("query") or "")),
+            )
+            rt_grouped = [rt_items[idx] for idx in rt_order]
+            if is_genrm:
+                rt_grouped_scores = eng.score_ragtruth_faithfulness(rt_grouped)
             else:
-                rt_p_g = [float(p) for p in primary_eng.score_noul_batch(rt_encs_g)]
-            rt_tok_counts = [rt_tok_g[rt_inv[i]] for i in range(len(rt_items))]
-            rt_p_true = [rt_p_g[rt_inv[i]] for i in range(len(rt_items))]
-        elif is_genrm:
-            rt_tok_counts = kev_rt_tok_counts
-            rt_grouped_items = [rt_items[idx] for idx in rt_order]
-            rt_p_g = [float(p) for p in eng.score_ragtruth_faithfulness(rt_grouped_items)]
-            rt_p_true = [rt_p_g[rt_inv[i]] for i in range(len(rt_items))]
-        else:
-            rt_tok_counts = kev_rt_tok_counts
-            out_rt_g = eng.score_multi_states_noul(rt_pairs_grouped, batch_docs=int(extra.batch_docs))
-            rt_p_g = [float(r[0][0]) for r in out_rt_g]
-            rt_p_true = [rt_p_g[rt_inv[i]] for i in range(len(rt_items))]
-        if do_oof and len(rt_items) >= 5:
-            from fast_decision_models.calibration import fit_oof_calibrated_scores
+                states = [build_ragtruth_state(item) for item in rt_grouped]
+                encoded = [primary_eng.encode_item(state, rt_qdef, on_truncate="ignore") for state in states]
+                lengths = [rt_header_length + int(item.get("original_state_tokens", 0)) for item in encoded]
+                rt_token_lengths = [lengths[index] for index in rt_inv]
+                rt_grouped_scores = eng.score_binary_batch(states, rt_qdef, on_truncate="ignore")
+            rt_p_true = [float(rt_grouped_scores[index]) for index in rt_inv]
+            if do_oof and len(rt_items) >= 5:
+                from fast_decision_models.calibration import fit_oof_calibrated_scores
 
-            y_rt = [int(bool(it["is_faithful"])) for it in rt_items]
-            if len(set(y_rt)) >= 2:
-                rt_oof = fit_oof_calibrated_scores(
-                    rt_p_true,
-                    y_rt,
-                    model_id=eff_label,
-                    task_key="ragtruth",
-                    method="platt",
-                    n_splits=5,
-                    seed=42,
-                )
-                rt_p_true = [float(p) for p in rt_oof["calibrated"].tolist()]
-        _mx_sync()
-        r_rt = evaluate_ragtruth_noul(rt_items, rt_p_true, token_counts=rt_tok_counts)
-        sub_reports["ragtruth_noul"] = {k: v for k, v in r_rt.items() if not k.startswith("per_item_")}
-        all_valid.extend(r_rt["per_item_valid"])
-        all_scores.extend(r_rt["per_item_scores"])
+                y_rt = [int(bool(it["is_faithful"])) for it in rt_items]
+                if len(set(y_rt)) >= 2:
+                    rt_oof = fit_oof_calibrated_scores(
+                        rt_p_true,
+                        y_rt,
+                        model_id=eff_label,
+                        task_key="ragtruth",
+                        method="platt",
+                        n_splits=5,
+                        seed=42,
+                    )
+                    rt_p_true = [float(p) for p in rt_oof["calibrated"].tolist()]
+            _mx_sync()
+            r_rt = evaluate_ragtruth_noul(rt_items, rt_p_true, token_counts=rt_token_lengths)
+            sub_reports["ragtruth_noul"] = {k: v for k, v in r_rt.items() if not k.startswith("per_item_")}
+            all_valid.extend(r_rt["per_item_valid"])
+            all_scores.extend(r_rt["per_item_scores"])
 
         # 2B: CLINC150 2-stage (`K=11 -> K=15`), or one-pass label retrieval (`--clinc-routing retrieve8`)
         clinc_flat_report: dict[str, Any] | None = None
@@ -1771,42 +1755,11 @@ def _run_cat2_single_backend(
 
         r_rb = None
         if rb_items:
-            # 2C: RewardBench-2 Best-of-4 (`score`) — group 4 candidates per prompt sorted by prompt length
-            rb_cand_probs: list[list[list[float]]] = []
-            rb_cand_logits: list[list[list[float]] | None] = []
-            flat_rb_entries = [
-                (item_idx, {"prompt": it["prompt"], "response": cand})
-                for item_idx, it in enumerate(rb_items)
-                for cand in it["candidates"]
-            ]
-            rb_order, rb_inv = _group_shared_prefix_indices(
-                flat_rb_entries,
-                key_fn=lambda ent: (ent[0], str(ent[1]["prompt"])),
-                max_group_size=4,
-                length_fn=lambda ent: len(str(ent[1]["prompt"])),
-            )
-            grouped_rb_states = [flat_rb_entries[idx][1] for idx in rb_order]
-            if uses_laya_primary:
-                rb_encs_g = [primary_eng.encode_item(st, rb_qdef, on_truncate="ignore") for st in grouped_rb_states]
-                flat_p_g = primary_eng.score_choice_batch(rb_encs_g)
-                flat_p = [flat_p_g[rb_inv[i]] for i in range(len(flat_rb_entries))]
-                for idx in range(len(rb_items)):
-                    rb_cand_probs.append(flat_p[4 * idx : 4 * idx + 4])
-                    rb_cand_logits.append(None)
-            elif is_genrm:
-                genrm_rb2_orders = [int(x) for x in str(legacy_orders).split(",") if x.strip()]
-                bo4_probs = _genrm_best_of_k_order_averaged(eng, rb_items, genrm_rb2_orders)
-                rb_cand_probs = [[[1.0 - float(p), float(p)] for p in row] for row in bo4_probs]
-                rb_cand_logits = [None for _ in bo4_probs]
-            else:
-                rb_raw_g = eng.score_multi_states([(st, [rb_qdef]) for st in grouped_rb_states], batch_docs=int(extra.batch_docs))
-                rb_raw = [rb_raw_g[rb_inv[i]] for i in range(len(flat_rb_entries))]
-                for idx in range(len(rb_items)):
-                    sl = rb_raw[4 * idx : 4 * idx + 4]
-                    rb_cand_probs.append([x[0][0] for x in sl])
-                    rb_cand_logits.append([x[0][1] for x in sl])
+            orders = [int(x) for x in str(legacy_orders).split(",") if x.strip()]
+            probabilities = _genrm_best_of_k_order_averaged(eng, rb_items, orders)
+            candidate_probs = [[[1.0 - p, p] for p in row] for row in probabilities]
             _mx_sync()
-            r_rb = evaluate_reward_bench_2(rb_items, rb_cand_probs, rb_cand_logits)
+            r_rb = evaluate_reward_bench_2(rb_items, candidate_probs)
             sub_reports["reward_bench_2"] = {k: v for k, v in r_rb.items() if not k.startswith("per_item_")}
             all_valid.extend(r_rb["per_item_valid"])
             all_scores.extend(r_rb["per_item_scores"])
@@ -1921,11 +1874,13 @@ def _run_cat2_single_backend(
         if ref is not None:
             guard_tripped = True
 
-        # Headline Cat 2 macro composite stored in diagnostics; EOT uses exact sum(v_i * s_i) / wall_sec.
-        task_scores = [r_rt["auroc"], r_cl["end_to_end_151_acc"]]
+        # The headline includes only the tasks this backend was asked to score.
+        task_scores = {"CLINC150": r_cl["end_to_end_151_acc"]}
+        if r_rt:
+            task_scores = {"RAGTruth": r_rt["auroc"], **task_scores}
         if r_rb is not None:
-            task_scores.append(r_rb["macro_best_of_4_acc"])
-        headline_s = float(np.mean(task_scores))
+            task_scores["RewardBench2"] = r_rb["macro_best_of_4_acc"]
+        headline_s = float(np.mean(list(task_scores.values())))
         mem4 = _memory_4bucket_dict(probe)
         daemon_pk: float | None = None
         daemon_telem: dict[str, Any] | None = None
@@ -1936,12 +1891,13 @@ def _run_cat2_single_backend(
                 daemon_telem = primary_eng.telemetry()
         diag: dict[str, Any] = {
             "backend": backend_name,
+            "experimental": is_cascade,
             "calibrate_oof": do_oof,
             "composite_macro_score": round(headline_s, 6),
-            "ragtruth_auroc": r_rt["auroc"],
-            "ragtruth_macro_f1": r_rt["macro_f1"],
-            "ragtruth_brier": r_rt["brier"],
-            "ragtruth_ece_15": r_rt["ece_15"],
+            "ragtruth_auroc": r_rt.get("auroc"),
+            "ragtruth_macro_f1": r_rt.get("macro_f1"),
+            "ragtruth_brier": r_rt.get("brier"),
+            "ragtruth_ece_15": r_rt.get("ece_15"),
             "clinc150_151_acc": r_cl["end_to_end_151_acc"],
             "clinc150_oos_auroc": r_cl["oos_auroc"],
             "clinc150_oos_f1": r_cl["oos_f1"],
@@ -1962,7 +1918,7 @@ def _run_cat2_single_backend(
             package=pkg_name,
             category=2,
             config_label=eff_label,
-            benchmark="RAGTruth+CLINC150+RewardBench2" if r_rb is not None else "RAGTruth+CLINC150",
+            benchmark="+".join(task_scores),
             valid_flags=all_valid,
             item_scores=all_scores,
             wall_sec=wall_sec,
@@ -2019,6 +1975,47 @@ def _run_cat2_reward_model(
             **{key: value for key, value in report.items() if not key.startswith("per_item_")},
             "coverage": coverage, "answered": count, "accuracy_on_answered": accuracy,
         }},
+    )
+
+
+def _benchmark_decision_throughput(
+    engine: Any, *, backend_name: str, package: str, config_label: str, batch_docs: int, n: int,
+    host_mem_gb: float, probe: FourBucketMemoryProbe, guard: DeviceMemoryGuard,
+) -> dict[str, Any]:
+    """Time explicit experimental and mixed-backend workloads without a quality label."""
+    shared_document = "The archive lists its reading room holdings and their seasonal shelf numbers. " * 55
+    questions = [
+        {"id": f"reading-room-{index}", "type": "noul", "instructions": f"Does the archive name shelf {index}?"}
+        for index in range(n)
+    ]
+    mixed = backend_name == "laya-hetero"
+    if mixed:
+        encoded = [engine.encode_item(shared_document, q, on_truncate="ignore") for q in questions]
+
+        def score():
+            return engine.score_noul_batch(encoded)
+    else:
+        def score():
+            return engine.score_multi_states_noul([(shared_document, questions)], batch_docs=batch_docs)[0]
+
+    score()
+    _mx_sync()
+    _mx_reset_peak()
+    start = time.perf_counter()
+    scored = score()
+    _mx_sync()
+    elapsed = time.perf_counter() - start
+    _, refusal = guard.check()
+    return _build_record(
+        package=package, config_label=config_label, category=2,
+        benchmark="SyntheticMixedBatch" if mixed else "SyntheticSharedDocument",
+        valid_flags=[True] * len(scored), item_scores=[0.0] * len(scored), wall_sec=elapsed,
+        diagnostics={
+            "backend": backend_name, "experimental": not mixed, "throughput_only": True,
+            "n_questions": len(scored), "questions_per_second": len(scored) / max(elapsed, 1e-9),
+            "device_guard_tripped": refusal is not None,
+        },
+        memory_4bucket_gb=_memory_4bucket_dict(probe), sub_benchmarks={}, host_mem_gb=host_mem_gb,
     )
 
 
@@ -4592,7 +4589,7 @@ def _run_worker_main(args: argparse.Namespace) -> int:
             "coreml-kev-0.8b",
         ):
             if pkg_name == "fast-decision-models":
-                backends = ["laya-ane", "kev-0.8b", "reward-model"] if extra.backend == "all" else [extra.backend]
+                backends = ["genrm", "laya-ane", "reward-model"] if extra.backend == "all" else [extra.backend]
             else:
                 backends = [pkg_name]
             recs = []

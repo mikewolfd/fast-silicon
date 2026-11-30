@@ -1059,12 +1059,12 @@ def test_coreai_client_close_kills_hung_daemon_and_cat12_finally_closes(
             del state, qdef, on_truncate
             return {"ids": [1, 2], "markers": [0, 1], "original_state_tokens": 2}
 
-        def score_noul_batch(self, encs):
+        def score_choice_batch(self, encs):
             del encs
             cat2_calls["n"] += 1
             if cat2_calls["n"] > 1:
                 raise RuntimeError("cat2 mid-eval failure")
-            return [0.5]
+            return [[0.5, 0.5]]
 
         def telemetry(self):
             return {}
@@ -1089,7 +1089,9 @@ def test_coreai_client_close_kills_hung_daemon_and_cat12_finally_closes(
         types.SimpleNamespace(ensure_laya_dylib=lambda: None, resolve_kev_dir=lambda *a, **k: tmp_path, resolve_laya_dir=lambda *a, **k: tmp_path),
     )
     monkeypatch.setattr(out, "load_ragtruth", lambda **kw: [{"id": "r1", "source": "s", "response": "r", "label": 1}])
-    monkeypatch.setattr(out, "load_clinc_oos", lambda **kw: {"items": []})
+    monkeypatch.setattr(out, "load_clinc_oos", lambda **kw: {"items": [{
+        "id": "c1", "text": "Is my card locked?", "domain": "banking", "intent_name": "card_arrival", "is_oos": False,
+    }]})
     monkeypatch.setattr(out, "load_reward_bench_2", lambda **kw: [])
     with pytest.raises(RuntimeError, match="cat2 mid-eval failure"):
         out._run_cat2_single_backend(
@@ -3064,7 +3066,8 @@ def test_cat2_cascade_oof_flags_and_mmlu_budget_cpu(tmp_path: Path, monkeypatch:
     closed = {"n": 0}
 
     class _FakeLayaHetero:
-        def __init__(self, *_a: Any, **_kw: Any) -> None:
+        def __init__(self, *_a: Any, **kwargs: Any) -> None:
+            assert kwargs["mode"] == "ane"
             self.peak_gb = 1.25
 
         def encode_item(self, state: Any, qdef: Any, on_truncate: str = "ignore") -> dict[str, Any]:
@@ -3136,6 +3139,7 @@ def test_cat2_cascade_oof_flags_and_mmlu_budget_cpu(tmp_path: Path, monkeypatch:
     )
     assert rec["config_label"] == "laya_kev_cascade"
     assert rec["diagnostics"]["backend"] == "laya-kev-cascade"
+    assert rec["diagnostics"]["experimental"] is True
     assert rec["diagnostics"]["calibrate_oof"] is True
     assert rec["diagnostics"]["cascade_esc_rate"] > 0.0
     assert rec["diagnostics"]["cascade_tier_counts"]["escalation"] > 0
@@ -3570,3 +3574,65 @@ def test_reward_benchmark_reports_raw_picks_and_selective_accuracy_separately(tm
     assert report["coverage"] == 0.5
     assert report["accuracy_on_answered"] == 1.0
     assert result["n_valid"] == 1
+
+
+@pytest.mark.parametrize("backend", ["laya-ane", "laya-hetero", "kev-0.8b"])
+def test_small_decision_benchmarks_only_run_retained_roles(backend, tmp_path, monkeypatch):
+    from fast_decision_models import kev_mlx, laya_ane, laya_hetero, paths
+
+    benchmark = _load_script("test_small_decision_roles", "benchmark_outcomes.py")
+
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("Unexpected groundedness or preference dataset load")
+
+    monkeypatch.setattr(benchmark, "load_ragtruth", unexpected)
+    monkeypatch.setattr(benchmark, "load_reward_bench_2", unexpected)
+    items = [{"text": "My account is locked", "domain": "banking", "intent_name": "account_blocked", "is_oos": False}]
+    monkeypatch.setattr(benchmark, "load_clinc_oos", (lambda **_kwargs: {"items": items}) if backend == "laya-ane" else unexpected)
+    monkeypatch.setattr(paths, "ensure_laya_dylib", lambda: tmp_path / "runner.dylib")
+    monkeypatch.setattr(benchmark, "_mx_sync", lambda: None)
+    monkeypatch.setattr(benchmark, "_mx_reset_peak", lambda: None)
+    monkeypatch.setattr(benchmark, "_memory_4bucket_dict", lambda _probe: {})
+
+    class Scorer:
+        quant_mode = "w8"
+
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def encode_item(self, _state, qdef, **_kwargs):
+            return {"ids": [1, 2], "qdef": qdef}
+
+        def score_choice_batch(self, encodings):
+            return [choice_probabilities(row["qdef"]["criteria"]) for row in encodings]
+
+        def score_noul_batch(self, encodings):
+            assert backend == "laya-hetero"
+            return [0.5] * len(encodings)
+
+        def score_multi_states_noul(self, pairs, **_kwargs):
+            assert backend == "kev-0.8b"
+            assert len(pairs) == 1 and len(pairs[0][0]) > 1000
+            return [[0.5] * len(pairs[0][1])]
+
+        def close(self):
+            pass
+
+    def choice_probabilities(criteria):
+        return [1.0 / len(criteria)] * len(criteria)
+
+    monkeypatch.setattr(laya_ane, "LayaAneBackend", Scorer)
+    monkeypatch.setattr(laya_hetero, "LayaHeteroEngine", Scorer)
+    monkeypatch.setattr(kev_mlx, "Kev08bMlxBackend", Scorer)
+    flags = benchmark._parse_extra_flags(["--backend", backend, "--clinc-routing", "two_stage"])
+    report = benchmark._run_cat2_single_backend(
+        backend, tier="tier1", config_label="", extra=flags, lock={}, cache_dir=tmp_path,
+        local_files_only=True, max_items=2, smoke=False, home=tmp_path, host_mem_gb=24.0,
+    )
+    if backend == "laya-ane":
+        assert report["benchmark"] == "CLINC150"
+        assert set(report["sub_benchmarks"]) == {"clinc150_2stage"}
+    else:
+        assert report["diagnostics"]["throughput_only"] is True
+        assert report["diagnostics"]["n_questions"] == 2
+        assert not report["sub_benchmarks"]
