@@ -1,0 +1,21 @@
+{"source_id":"north-room","label_source":"human","id":"north-room-grounded-yes","task":"groundedness","context":"The fictional north-room log records exactly 5 returned keys.","output":"The clerk received 5 keys.","is_faithful":true}
+{"source_id":"north-room","label_source":"human","id":"north-room-grounded-no","task":"groundedness","context":"The fictional north-room log records exactly 5 returned keys.","output":"The clerk received 50 keys.","is_faithful":false}
+{"source_id":"north-room","label_source":"human","id":"north-room-preference","task":"preference","prompt":"Which answer follows the fictional log?","candidates":["The log gives a count of 5.","It gives no count."],"gold_idx":0}
+{"source_id":"north-room","label_source":"human","id":"north-room-routing-items","task":"routing","text":"Return these keys to the counter.","label":"items"}
+{"source_id":"north-room","label_source":"human","id":"north-room-routing-none","task":"routing","text":"Can we watch the eclipse?","label":"none"}
+{"source_id":"east-room","label_source":"human","id":"east-room-grounded-yes","task":"groundedness","context":"The fictional east-room log records exactly 6 returned keys.","output":"The clerk received 6 keys.","is_faithful":true}
+{"source_id":"east-room","label_source":"human","id":"east-room-grounded-no","task":"groundedness","context":"The fictional east-room log records exactly 6 returned keys.","output":"The clerk received 50 keys.","is_faithful":false}
+{"source_id":"east-room","label_source":"human","id":"east-room-preference","task":"preference","prompt":"Which answer follows the fictional log?","candidates":["The log gives a count of 6.","It gives no count.","It gives two counts."],"gold_idx":0}
+{"source_id":"east-room","label_source":"human","id":"east-room-routing-rooms","task":"routing","text":"Reserve a reading room.","label":"rooms"}
+{"source_id":"east-room","label_source":"human","id":"east-room-routing-none","task":"routing","text":"Can we watch the eclipse?","label":"none"}
+{"source_id":"south-room","label_source":"human","id":"south-room-grounded-yes","task":"groundedness","context":"The fictional south-room log records exactly 7 returned keys.","output":"The clerk received 7 keys.","is_faithful":true}
+{"source_id":"south-room","label_source":"human","id":"south-room-grounded-no","task":"groundedness","context":"The fictional south-room log records exactly 7 returned keys.","output":"The clerk received 50 keys.","is_faithful":false}
+{"source_id":"south-room","label_source":"human","id":"south-room-preference","task":"preference","prompt":"Which answer follows the fictional log?","candidates":["The log gives a count of 7.","It gives no count.","It gives two counts.","It lists four doors."],"gold_idx":0}
+{"source_id":"south-room","label_source":"human","id":"south-room-routing-items","task":"routing","text":"Return these keys to the counter.","label":"items"}
+{"source_id":"south-room","label_source":"human","id":"south-room-routing-none","task":"routing","text":"Can we watch the eclipse?","label":"none"}
+{"source_id":"west-room","label_source":"human","id":"west-room-grounded-yes","task":"groundedness","context":"The fictional west-room log records exactly 8 returned keys.","output":"The clerk received 8 keys.","is_faithful":true}
+{"source_id":"west-room","label_source":"human","id":"west-room-grounded-no","task":"groundedness","context":"The fictional west-room log records exactly 8 returned keys.","output":"The clerk received 50 keys.","is_faithful":false}
+{"source_id":"west-room","label_source":"human","id":"west-room-preference","task":"preference","prompt":"Which answer follows the fictional log?","candidates":["The log gives a count of 8.","It gives no count."],"gold_idx":0}
+{"source_id":"west-room","label_source":"human","id":"west-room-routing-rooms","task":"routing","text":"Reserve a reading room.","label":"rooms"}
+{"source_id":"west-room","label_source":"human","id":"west-room-routing-none","task":"routing","text":"Can we watch the eclipse?","label":"none"}
+{"id":"guess-inferred","source_id":"north-room","label_source":"inferred"}

@@ -3636,3 +3636,64 @@ def test_small_decision_benchmarks_only_run_retained_roles(backend, tmp_path, mo
         assert report["diagnostics"]["throughput_only"] is True
         assert report["diagnostics"]["n_questions"] == 2
         assert not report["sub_benchmarks"]
+
+
+def test_in_domain_decision_runner_splits_sources_and_scores_only_human_rows(monkeypatch, capsys):
+    app = _load_script("decision_h1_run", "evaluate_decision_rows.py")
+    fixtures = _REPO_ROOT / "tests" / "fixtures"
+    path = fixtures / "decision_h1_rows.jsonl"
+    labels_path = fixtures / "decision_h1_labels.json"
+    score_path = fixtures / "decision_h1_scores.jsonl"
+    labels = app._labels(labels_path)
+    split, inferred = app.load_split(path, labels)
+    assert inferred == {"guess-inferred"}
+    assert {row["source_id"] for row in split["fit"]}.isdisjoint({row["source_id"] for row in split["test"]})
+    monkeypatch.setenv(app.ROWS_ENV, str(path))
+    assert app.main(["--labels", str(labels_path), "--scores", str(score_path)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["inferred_rows_excluded"] == 1
+    assert [(report["split"][part]["documents"], report["split"][part]["rows"]) for part in ("fit", "test")] == [(2, 10), (2, 10)]
+    assert {name: item["held_out"]["n"] for name, item in report["evaluation"].items()} == {
+        "groundedness": 4, "preference": 2, "routing": 4,
+    }
+    assert report["evaluation"]["routing"]["held_out"]["coverage"] == 1.0
+    assert report["evaluation"]["routing"]["held_out"]["accuracy_on_answered"] == 1.0
+
+
+def test_in_domain_fit_is_independent_of_test_scores_and_input_order(tmp_path):
+    app = _load_script("decision_h1_frozen_fit", "evaluate_decision_rows.py")
+    fixtures = _REPO_ROOT / "tests" / "fixtures"
+    path = fixtures / "decision_h1_rows.jsonl"
+    labels = app._labels(fixtures / "decision_h1_labels.json")
+    split, inferred = app.load_split(path, labels)
+    reversed_rows = tmp_path / "reversed.jsonl"
+    reversed_rows.write_text("\n".join(reversed(path.read_text().splitlines())) + "\n")
+    assert app.load_split(reversed_rows, labels) == (split, inferred)
+    scores = app.load_scores(fixtures / "decision_h1_scores.jsonl", split["fit"] + split["test"], inferred, labels)
+    before = app.evaluate(split, scores, labels)
+    for row in split["test"]:
+        if row["task"] == "groundedness":
+            scores[row["id"]] = 1.0 - scores[row["id"]]
+    after = app.evaluate(split, scores, labels)
+    assert {name: row["fit_rule_sha256"] for name, row in before.items()} == {
+        name: row["fit_rule_sha256"] for name, row in after.items()
+    }
+    assert before["groundedness"]["held_out"] != after["groundedness"]["held_out"]
+
+
+def test_in_domain_decision_loader_rejects_bad_score_joins_and_missing_source(tmp_path):
+    app = _load_script("decision_h1_invalid", "evaluate_decision_rows.py")
+    fixtures = _REPO_ROOT / "tests" / "fixtures"
+    path = fixtures / "decision_h1_rows.jsonl"
+    labels = app._labels(fixtures / "decision_h1_labels.json")
+    split, inferred = app.load_split(path, labels)
+    scores = tmp_path / "scores.jsonl"
+    scores.write_text('{"id":"unknown","p_yes":0.5}\n')
+    with pytest.raises(ValueError, match="exactly the human decisions"):
+        app.load_scores(scores, split["fit"] + split["test"], inferred, labels)
+    no_source = tmp_path / "no-source.jsonl"
+    row = json.loads(path.read_text().splitlines()[0])
+    del row["source_id"]
+    no_source.write_text(json.dumps(row) + "\n")
+    with pytest.raises(ValueError, match="source ID"):
+        app.load_split(no_source, labels)
