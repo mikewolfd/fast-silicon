@@ -3,7 +3,7 @@
  "source": "fast-silicon lab, Gemma rolling-vs-static measurement (branch lab/gemma-rolling-measure-20261129, harness artifacts/lab/scratch-measure/gm-*)",
  "base_commit": "f5d4244",
  "model": "lmstudio-community/gemma-4-E2B-it-MLX-4bit (fast-gemma4 engine default, snapshot 31512dab743c73974a99795270031a6f85072d94)",
- "status": "DONE: 20 lock holds on the base M5 (first round 10:50-11:12; per-wave 14:59-15:21; drain 15:37-15:54; ring 16:54-17:07 EST) plus 3 on the M4 Pro (19:21-19:27), 0 watchdog kills in 152 watched runs; drain-fix round on the base M5 (Stage 1 one hold 316 s, Stage 3 three holds), 0 watchdog kills",
+ "status": "DONE: 20 lock holds on the base M5 (first round 10:50-11:12; per-wave 14:59-15:21; drain 15:37-15:54; ring 16:54-17:07 EST) plus 3 on the M4 Pro (19:21-19:27), 0 watchdog kills in 152 watched runs; drain-fix rounds: base M5 (Stage 1 one hold of 316 s, Stage 3 three holds, second round five holds) and M4 Pro (four holds, 21:05-21:09 EST), 0 watchdog kills",
  "static_definition": {
   "finding": "Gemma has no static path inside one call for per-document-grammar batches at 16-128 slots. generate_batch routes them to run_decode_rolling: the hetero run_decode_batch waves need mode=hetero and no per-doc grammars (engine.py 2581); MTP/PromptLookup waves need an MTP drafter at B==1 on Apple10 NAX (mtp_drafter.py 108-109) or B<=4, and speculative=False disables both; run_decode_batch takes one shared grammar (speculative.py 300). A caller gets static batching only by making one generate_batch call per wave (arm P).",
   "R_default": "refill_min=None -> min(32, max(1, B_slots // 4)) (speculative.py 1144): 16 at 64 slots, 8 at 32, 4 at 16, 32 at 128",
@@ -104,7 +104,8 @@
   "19:22 M4 Pro hold m4p_r1: 113.8 s, wait 0.0 s, rc 0",
   "19:24 M4 Pro hold m4p_r2: 126.9 s, wait 0.0 s, rc 0",
   "19:26 M4 Pro Cat-4 gate: lowest unused in the 3-s memory log during the single-call rounds 1.16 GB (watchdog 0.5-s minimum 0.85 GB) < 3 GB, so Cat-4 was skipped; free + inactive + speculative never below 12.8 GB, swap 0 MB throughout, footprint at most 5.56 GB, watchdog never fired; another session's memory probe (several GiB) ran on the host during the round and was left alone",
-  "drain fix (branch lab/gemma-drain-fix-20261129): Stage 1 isolated the exact singleton linears (33-331 ms a call vs 6-17 ms batched); Stage 2 gate passed (best case 1.13x / 1.11x, Cat-4 1.005x); Stage 3 FIX 1.123x / 1.123x / 1.003x vs drain off, scores identical: KEEP, default stays off"
+  "drain fix round 1 (base M5, MLX 0.32.5): Stage 1 isolated the exact singleton linears (33-331 ms a call vs 6-17 ms batched); Stage 2 gate passed (best case 1.13x / 1.11x, Cat-4 1.005x); Stage 3 FIX 1.123x / 1.123x / 1.003x vs drain off, scores identical: KEEP, default stays off",
+  "drain fix round 2: rebased onto main d425a64; M4 Pro (MLX 0.32.4) FIX 1.055x / 1.066x, ring alone 0.982x / 0.994x, Cat-4 skipped (unused 0.10 GB inside a run, under 3 GB); base M5 refills lq 96 at 64 1.009x, Cat-4 300 at 128 1.023x, +0.81 GB at 128 slots; leads b (FF jump) and c (Case-1 exact drain) under 0.1% best case on every default-path shape, recorded and stopped; CPU tests identical main vs tip on both chips"
  ],
  "host": {
   "chip": "Apple M5",
@@ -729,7 +730,7 @@
   "the M4 Pro four-arm test on Cat-4 at 16 slots (skipped: host unused memory fell below the 3 GB rule while another session's memory probe ran)",
   "the M4 Pro single calls on the M5's exact documents (LiquidAI test.parquet is not cached on the M4 Pro; the rule was not to download)",
   "the M4 Pro with an Early14 ANE bundle installed, where the engine could take its ANE prefill ring path",
-  "drain_fix_findings: the fixed opt-in drain on the M4 Pro and both-chip CPU tests (owed)"
+  "drain_fix_findings: M4 Pro rolling with refills, chip crossed with MLX version, 256 slots"
  ],
  "tail_drain_findings": {
   "switch": "tail_ff_max_b=0 passed to run_decode_rolling by the harness wrapper (no source change). Read from the code: tail_ff_max_b is used only in the Case-2 gate (speculative.py 1861), so this disables the tail drain and nothing else. max_ff_drain=1 would also stop Case 2 (it needs > 1) but changes the Case-1 FF-only drain (every live row forced, no sampled row) from up to 8-token drains to 1-token steps when more than 4 FF rows are live; max_ff_drain=0 removes Case 1 drains too. Neither touches forward_ff_jump_slot / enable_ff_jump, layer15_prefix_split, ff_pad_cap (32 with ff jump) or drain_slack (only > 16).",
@@ -9785,7 +9786,124 @@
      "attn_block": 1.5
     }
    },
-   "not_the_cause": "attention block (fused norm+RoPE, SWA ring scatter, slot SDPA with T > 1 queries) costs the same on both paths at every shape (1.5 ms at 12 row-tokens, 14 ms at 192); INT8 vs BF16 KV changes call cost by < 1 ms; no MPP/W4A8 route is taken on these shapes"
+   "not_the_cause": "attention block (fused norm+RoPE, SWA ring scatter, slot SDPA with T > 1 queries) costs the same on both paths at every shape (1.5 ms at 12 row-tokens, 14 ms at 192); INT8 vs BF16 KV changes call cost by < 1 ms; no MPP/W4A8 route is taken on these shapes",
+   "mlx": "0.32.5 (base M5)"
+  },
+  "stage1_cells_m4_pro": {
+   "setup": "M4 Pro (Apple9), MLX 0.32.4, fix-e14-bench.py sha 488b4ad80dc08d53, INT8 KV, same method as the M5 (copy check bit-identical on 5 shapes), rows 1/3/8 x tokens 4/8/12",
+   "cells_ms_current_vs_batched": [
+    [
+     1,
+     4,
+     6.844,
+     5.279
+    ],
+    [
+     1,
+     8,
+     20.681,
+     6.62
+    ],
+    [
+     1,
+     12,
+     43.181,
+     8.535
+    ],
+    [
+     3,
+     4,
+     43.588,
+     8.785
+    ],
+    [
+     3,
+     8,
+     39.889,
+     9.594
+    ],
+    [
+     3,
+     12,
+     58.441,
+     15.064
+    ],
+    [
+     8,
+     4,
+     52.819,
+     10.35
+    ],
+    [
+     8,
+     8,
+     100.308,
+     17.274
+    ],
+    [
+     8,
+     12,
+     148.091,
+     24.004
+    ]
+   ],
+   "mlp_linears_ms_current_vs_batched": [
+    [
+     1,
+     4,
+     2.154,
+     2.001
+    ],
+    [
+     1,
+     8,
+     9.336,
+     3.105
+    ],
+    [
+     1,
+     12,
+     18.957,
+     4.564
+    ],
+    [
+     3,
+     4,
+     18.99,
+     4.562
+    ],
+    [
+     3,
+     8,
+     30.231,
+     4.662
+    ],
+    [
+     3,
+     12,
+     43.906,
+     8.617
+    ],
+    [
+     8,
+     4,
+     38.672,
+     4.532
+    ],
+    [
+     8,
+     8,
+     75.972,
+     8.759
+    ],
+    [
+     8,
+     12,
+     114.33,
+     13.626
+    ]
+   ],
+   "finding": "The cliff is on Apple9 too and starts at the same place (about 8 row-tokens), but the exact path is 1.6-2.2x cheaper in ms and the batched path 1.3-1.6x dearer than on the M5, so on these nine cells current/batched tops out near 6x instead of 19x. Current vs batched ms, M4 Pro (MLX 0.32.4) / base M5 (MLX 0.32.5): 1x8 20.7/6.6 vs 32.6/6.4; 1x12 43.2/8.5 vs 75.6/6.6; 3x4 43.6/8.8 vs 75.7/6.6; 3x12 58.4/15.1 vs 128.0/9.6; 8x12 148.1/24.0 vs 331.2/17.3. MLP linears carry most of it on both chips (M4 Pro 3x8: 30.2 of 39.9 ms)."
   },
   "stage2_gate_before_build": {
    "script": "fix-gate.py, reads raw/s1_lq.json, raw/s1_cat4.json and the four-arm runs (scratch-measure/raw/{lq16r,lq24r,cat4_16r}_{A,B,C,D}{1,2}.json)",
@@ -9838,7 +9956,7 @@
    "FIX": "tail_ff_max_b=24 on the fixed code (ring raised to 1024, batched Early14 calls)",
    "D": "drain off on a forced 1024 ring (ring effect without the drain)"
   },
-  "rows": {
+  "rows_m5": {
    "lq16": {
     "shape": "LiquidAI 16 docs, one call, 16 slots",
     "OFF": {
@@ -10092,26 +10210,663 @@
     }
    }
   },
-  "parity": "Token sequences and texts identical to OFF on lq 16; lq 24: 1 of 24 items differs (ext-06466 writes \"cost\": 95.0 instead of 95.00, first difference at token 117, score 0.975 both); Cat-4: 1 of 300 items tokenised differently with the same text (bf:simple_265, 34 vs 35 tokens, score 1.0 both). Every score identical; repeat runs token-identical within each arm. The batched linears are not bit-identical to the exact ones (KV differs in low bits), which is the price of the fix.",
+  "rows_m4_pro": {
+   "lq16": {
+    "OFF": {
+     "walls_s": [
+      6.829,
+      7.02
+     ],
+     "wall_mean_s": 6.925,
+     "decode_steps": 161,
+     "early14_calls": 5,
+     "early14_batched_calls": 0,
+     "early14_event_s": 0.026,
+     "swa_ring_cap": [
+      512
+     ],
+     "mlx_peak_gb": 4.4485,
+     "phys_peak_gb": 5.5453,
+     "score": 0.9465,
+     "valid": 16,
+     "mlx": "0.32.4",
+     "ids_sha": "eaa6d49aeec0bcc2",
+     "speedup_vs_base": 1.0,
+     "wall_spread_pct": 2.76,
+     "paired_delta_mean": 0.0,
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "repeat_runs_token_diffs": 0
+    },
+    "FIX": {
+     "walls_s": [
+      6.544,
+      6.587
+     ],
+     "wall_mean_s": 6.566,
+     "decode_steps": 110,
+     "early14_calls": 81,
+     "early14_batched_calls": 81,
+     "early14_event_s": 0.666,
+     "swa_ring_cap": [
+      1024
+     ],
+     "mlx_peak_gb": 4.4992,
+     "phys_peak_gb": 5.563,
+     "score": 0.9465,
+     "valid": 16,
+     "mlx": "0.32.4",
+     "ids_sha": "eaa6d49aeec0bcc2",
+     "speedup_vs_base": 1.0547,
+     "wall_spread_pct": 0.65,
+     "paired_delta_mean": 0.0,
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "repeat_runs_token_diffs": 0
+    },
+    "D": {
+     "walls_s": [
+      7.107,
+      7.002
+     ],
+     "wall_mean_s": 7.054,
+     "decode_steps": 159,
+     "early14_calls": 0,
+     "early14_batched_calls": 0,
+     "early14_event_s": 0,
+     "swa_ring_cap": [
+      1024
+     ],
+     "mlx_peak_gb": 4.4993,
+     "phys_peak_gb": 5.6032,
+     "score": 0.9465,
+     "valid": 16,
+     "mlx": "0.32.4",
+     "ids_sha": "eaa6d49aeec0bcc2",
+     "speedup_vs_base": 0.9816,
+     "wall_spread_pct": 1.49,
+     "paired_delta_mean": 0.0,
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "repeat_runs_token_diffs": 0
+    }
+   },
+   "lq24": {
+    "OFF": {
+     "walls_s": [
+      9.245,
+      9.084
+     ],
+     "wall_mean_s": 9.165,
+     "decode_steps": 166,
+     "early14_calls": 4,
+     "early14_batched_calls": 0,
+     "early14_event_s": 0.021,
+     "swa_ring_cap": [
+      512
+     ],
+     "mlx_peak_gb": 4.4971,
+     "phys_peak_gb": 5.6801,
+     "score": 0.9401,
+     "valid": 24,
+     "mlx": "0.32.4",
+     "ids_sha": "cd32667b9df0ad1f",
+     "speedup_vs_base": 1.0,
+     "wall_spread_pct": 1.76,
+     "paired_delta_mean": 0.0,
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "repeat_runs_token_diffs": 0
+    },
+    "FIX": {
+     "walls_s": [
+      8.704,
+      8.495
+     ],
+     "wall_mean_s": 8.599,
+     "decode_steps": 112,
+     "early14_calls": 93,
+     "early14_batched_calls": 93,
+     "early14_event_s": 0.944,
+     "swa_ring_cap": [
+      1024
+     ],
+     "mlx_peak_gb": 4.5731,
+     "phys_peak_gb": 5.6735,
+     "score": 0.9401,
+     "valid": 24,
+     "mlx": "0.32.4",
+     "ids_sha": "cd32667b9df0ad1f",
+     "speedup_vs_base": 1.0657,
+     "wall_spread_pct": 2.43,
+     "paired_delta_mean": 0.0,
+     "token_seq_diff_vs_base": 2,
+     "decoded_text_diff_vs_base": 1,
+     "repeat_runs_token_diffs": 0
+    },
+    "D": {
+     "walls_s": [
+      9.236,
+      9.205
+     ],
+     "wall_mean_s": 9.221,
+     "decode_steps": 166,
+     "early14_calls": 1,
+     "early14_batched_calls": 0,
+     "early14_event_s": 0.043,
+     "swa_ring_cap": [
+      1024
+     ],
+     "mlx_peak_gb": 4.5731,
+     "phys_peak_gb": 5.7101,
+     "score": 0.9401,
+     "valid": 24,
+     "mlx": "0.32.4",
+     "ids_sha": "cd32667b9df0ad1f",
+     "speedup_vs_base": 0.9939,
+     "wall_spread_pct": 0.34,
+     "paired_delta_mean": 0.0,
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "repeat_runs_token_diffs": 0
+    }
+   }
+  },
+  "m4_pro_method": "M4 Pro (Apple9, 48 GB, shared), MLX 0.32.4, Python 3.13.14: the primary checkout's venv read-only (no bytecode, no pytest cache) with this worktree's packages/*/src at 8c60a6e first on PYTHONPATH; fix-sweep.py sha 13fd3130e018a89f; LiquidAI test_unseen documents, the earlier M4 Pro round's sets (ids_sha eaa6d49aeec0bcc2 for 16, cd32667b9df0ad1f for 24). One lock hold per shape (21:06-21:09 EST), order OFF FIX D D FIX OFF, fresh process per run, MLX limit 7 GB, cache 1 GB; watchdog on its own process group at 8 GB footprint / 2 GB host free / 256 MB swap growth (0 kills). Gate of >= 4 GB unused before each job, and before each launch from the call-cost cells on; every launch started with >= 5.1 GB unused (3-s memory log). Lowest unused inside a run 0.10 GB (unused + reclaimable never below 18.1 GB), swap 0 MB throughout, footprint <= 5.41 GB, free disk 16 GiB at every launch (>= 15 GiB rule held). Cat-4 skipped: unused fell below the 3 GB rule during the single calls.",
+  "rolling_with_refills_m5": {
+   "s4_lq96": {
+    "OFF": {
+     "walls_s": [
+      19.327,
+      19.305
+     ],
+     "wall_mean_s": 19.316,
+     "decode_steps": 313,
+     "early14_calls": 5,
+     "early14_batched_calls": 0,
+     "early14_event_s": 0.03,
+     "swa_ring_cap": [
+      512
+     ],
+     "mlx_peak_gb": 4.8906,
+     "phys_peak_gb": 5.9765,
+     "score": 0.9403,
+     "valid": 96,
+     "mlx": "0.32.5",
+     "ids_sha": "3d24267c63cdff08",
+     "speedup_vs_base": 1.0,
+     "wall_spread_pct": 0.11,
+     "paired_delta_mean": 0.0,
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "repeat_runs_token_diffs": 0
+    },
+    "FIX": {
+     "walls_s": [
+      19.143,
+      19.155
+     ],
+     "wall_mean_s": 19.149,
+     "decode_steps": 297,
+     "early14_calls": 20,
+     "early14_batched_calls": 20,
+     "early14_event_s": 0.153,
+     "swa_ring_cap": [
+      1024
+     ],
+     "mlx_peak_gb": 5.0935,
+     "phys_peak_gb": 6.1776,
+     "score": 0.9403,
+     "valid": 96,
+     "mlx": "0.32.5",
+     "ids_sha": "3d24267c63cdff08",
+     "speedup_vs_base": 1.0087,
+     "wall_spread_pct": 0.06,
+     "paired_delta_mean": 0.0,
+     "token_seq_diff_vs_base": 1,
+     "decoded_text_diff_vs_base": 0,
+     "repeat_runs_token_diffs": 0
+    }
+   },
+   "s4_cat4_128": {
+    "OFF": {
+     "walls_s": [
+      40.806,
+      40.832
+     ],
+     "wall_mean_s": 40.819,
+     "decode_steps": 462,
+     "early14_calls": 38,
+     "early14_batched_calls": 0,
+     "early14_event_s": 0.281,
+     "swa_ring_cap": [
+      512
+     ],
+     "mlx_peak_gb": 7.3447,
+     "phys_peak_gb": 8.8005,
+     "score": 0.8833,
+     "valid": 300,
+     "mlx": "0.32.5",
+     "ids_sha": "587a46f71994705d",
+     "speedup_vs_base": 1.0,
+     "wall_spread_pct": 0.06,
+     "paired_delta_mean": 0.0,
+     "token_seq_diff_vs_base": 0,
+     "decoded_text_diff_vs_base": 0,
+     "repeat_runs_token_diffs": 0
+    },
+    "FIX": {
+     "walls_s": [
+      39.903,
+      39.89
+     ],
+     "wall_mean_s": 39.897,
+     "decode_steps": 390,
+     "early14_calls": 65,
+     "early14_batched_calls": 65,
+     "early14_event_s": 0.627,
+     "swa_ring_cap": [
+      1024
+     ],
+     "mlx_peak_gb": 8.15,
+     "phys_peak_gb": 9.5909,
+     "score": 0.8833,
+     "valid": 300,
+     "mlx": "0.32.5",
+     "ids_sha": "587a46f71994705d",
+     "speedup_vs_base": 1.0231,
+     "wall_spread_pct": 0.03,
+     "paired_delta_mean": 0.0,
+     "token_seq_diff_vs_base": 3,
+     "decoded_text_diff_vs_base": 3,
+     "repeat_runs_token_diffs": 0
+    }
+   },
+   "note": "Base M5, MLX 0.32.5, one hold per shape, OFF FIX FIX OFF, fix-sweep.py 13fd3130e018a89f. lq 96 at 64 slots 19.316 -> 19.149 s (1.009x); Cat-4 300 at 128 slots (the runner's construction and batch, BF16 KV) 40.819 -> 39.897 s (1.023x); run spread 0.03-0.11%; mean scores identical."
+  },
+  "parity": "Token sequences and texts identical to OFF on lq 16; lq 24: 1 of 24 items differs (ext-06466 writes \"cost\": 95.0 instead of 95.00, first difference at token 117, score 0.975 both); Cat-4: 1 of 300 items tokenised differently with the same text (bf:simple_265, 34 vs 35 tokens, score 1.0 both). Every score identical; repeat runs token-identical within each arm. The batched linears are not bit-identical to the exact ones (KV differs in low bits), which is the price of the fix. M4 Pro: lq 16 token-identical to OFF; lq 24 2 sequences / 1 text differ, scores identical (0.9401). M5 rolling with refills: lq 96 1 sequence differs with the same text; Cat-4 at 128 slots 3 items change text, one 0 -> 1, one 1 -> 0, one stays 0, so the mean is unchanged (0.8833).",
   "prediction_vs_measured": "Stage 2 best case / conservative vs measured FIX: lq 16 5.375 / 5.536 vs 5.418 s; lq 24 6.659 / 6.755 vs 6.563 s (the one changed item shortened the schedule: 136 steps vs 140 in the old ring-1024 arm); Cat-4 64.91 vs 64.94 s",
-  "ring_alone": "D (drain off, 1024 ring) is 1.013x / 1.000x / 0.995x vs OFF: the win is the drain, not the ring",
-  "memory": "the 1024 ring adds +0.05 GB (lq 16, INT8 KV) to +0.10 GB (Cat-4 at 16 slots, BF16 KV) MLX peak; it is allocated for every slot of the call, so at 128 slots it would be about 0.4 GB INT8 / 0.8 GB BF16 (estimate, not measured)",
+  "ring_alone": "D (drain off, 1024 ring) vs OFF: base M5 1.013x / 1.000x / 0.995x (lq 16 / lq 24 / Cat-4 at 16), M4 Pro 0.982x / 0.994x (lq 16 / lq 24). The win is the drain, not the ring; on the M4 Pro the bigger ring alone costs up to 1.8%, which the fixed drain more than recovers.",
+  "memory": "MLX peak, drain off -> fixed drain: base M5 lq 16 4.24 -> 4.30 GB, Cat-4 at 16 4.51 -> 4.61, lq 96 at 64 4.89 -> 5.09, Cat-4 at 128 (BF16 KV) 7.34 -> 8.15 GB (physical 8.80 -> 9.59 GB). The 1024 ring costs 0.81 GB at 128 slots, measured, as estimated. M4 Pro lq 16 4.45 -> 4.50, lq 24 4.50 -> 4.57 GB. Not measured: 256 slots (the default on hosts >= 32 GiB; about 1.6 GB BF16 / 0.8 GB INT8 by the same arithmetic).",
   "kill_gate": "fixed drain (tail_ff_max_b=24) must beat drain off (default) by >= 3% on lq 16 and lq 24 with unchanged scores, and not lose on Cat-4 300 at 16 slots; else revert the source change and record the KILL. 'Lose' on Cat-4, fixed before the runs: FIX mean wall more than 1% above OFF (the four-arm round's Cat-4 run spread was 0.2-1.4%) or any score below OFF.",
-  "verdict": "KEEP (M5): the fixed drain beats drain off by 12.3% on lq 16 (6.087 -> 5.418 s) and 12.3% on lq 24 (7.370 -> 6.563 s) with identical scores, and Cat-4 300 at 16 slots does not lose (65.144 -> 64.941 s, 1.003x, inside the 1% band). The default stays tail_ff_max_b=0 until the owner sees the same paired test on the M4 Pro.",
+  "verdict": "KEEP on both chips. Single calls of 16 and 24 documents, fixed drain vs drain off: base M5 (MLX 0.32.5) 1.123x / 1.123x, M4 Pro (MLX 0.32.4) 1.055x / 1.066x, every order pair faster on both chips (smallest M4 Pro pair +4.4%), mean scores identical. Rolling with refills (base M5 only): 1.003x (Cat-4 at 16), 1.009x (lq 96 at 64), 1.023x (Cat-4 at 128). No measured shape loses.",
+  "two_chip_support": "Together the chips support drain on with the fix on both: the owner's condition (the paired single-call test on both chips) is met, it wins on both, and no measured shape loses. For the default change, weigh: rolling with refills is measured on the base M5 only (the M4 Pro Cat-4 run was skipped under the memory rule); each chip ran one MLX version (M5 0.32.5, M4 Pro 0.32.4), and the old drain's loss moved with the MLX version on the M5; the ring costs 0.81 GB at 128 slots and more at 256 (unmeasured). The default is unchanged here (tail_ff_max_b=0).",
+  "cpu_tests_both_chips": {
+   "base_M5": {
+    "main": {
+     "PASSED": 677,
+     "SKIPPED": 20,
+     "FAILED": 4
+    },
+    "tip": {
+     "PASSED": 677,
+     "SKIPPED": 20,
+     "FAILED": 4
+    },
+    "failed_on_main": [
+     "packages/fast-embeddinggemma-2/tests/test_fast_embeddinggemma_2.py::test_emb2_prep_batch_swa_band_and_neg40000_cpu",
+     "packages/fast-gemma4/tests/test_remediation_regressions.py::test_p1_native_swa_cap_power_of_2_validation",
+     "packages/fast-ocr/tests/test_fast_ocr_cpu.py::test_b_gt_8_defaults_parallel_ane_gate_and_ovis_batch_wiring",
+     "tests/test_benchmark_suites_cpu.py::test_killpg_timeout_kills_grandchild_and_capabilities_timeout"
+    ],
+    "failed_on_tip": [
+     "packages/fast-embeddinggemma-2/tests/test_fast_embeddinggemma_2.py::test_emb2_prep_batch_swa_band_and_neg40000_cpu",
+     "packages/fast-gemma4/tests/test_remediation_regressions.py::test_p1_native_swa_cap_power_of_2_validation",
+     "packages/fast-ocr/tests/test_fast_ocr_cpu.py::test_b_gt_8_defaults_parallel_ane_gate_and_ovis_batch_wiring",
+     "tests/test_benchmark_suites_cpu.py::test_killpg_timeout_kills_grandchild_and_capabilities_timeout"
+    ],
+    "tests_with_different_outcome": [],
+    "how": "base M5 copy, project venv, `make -i test-cpu` (every pytest group; plain `make test-cpu` stops at the first failing group), main d425a64 then tip 8c60a6e, each started once the GPU lock was free and run without holding it: test_fast_shared.py::test_metal_mpp_guards_and_tail_tiles takes the lock without checking M4_GPU_LOCK_HELD, so it deadlocks under a holder (a first attempt under my own hold hung there and was stopped)."
+   },
+   "M4_Pro": {
+    "main": {
+     "PASSED": 689,
+     "SKIPPED": 8,
+     "FAILED": 3
+    },
+    "tip": {
+     "PASSED": 689,
+     "SKIPPED": 8,
+     "FAILED": 3
+    },
+    "failed_on_main": [
+     "packages/fast-embeddinggemma-2/tests/test_fast_embeddinggemma_2.py::test_emb2_prep_batch_swa_band_and_neg40000_cpu",
+     "packages/fast-gemma4/tests/test_remediation_regressions.py::test_p1_native_swa_cap_power_of_2_validation",
+     "tests/test_benchmark_suites_cpu.py::test_killpg_timeout_kills_grandchild_and_capabilities_timeout"
+    ],
+    "failed_on_tip": [
+     "packages/fast-embeddinggemma-2/tests/test_fast_embeddinggemma_2.py::test_emb2_prep_batch_swa_band_and_neg40000_cpu",
+     "packages/fast-gemma4/tests/test_remediation_regressions.py::test_p1_native_swa_cap_power_of_2_validation",
+     "tests/test_benchmark_suites_cpu.py::test_killpg_timeout_kills_grandchild_and_capabilities_timeout"
+    ],
+    "tests_with_different_outcome": [],
+    "how": "this Mac, CPU/toy only: the primary checkout's venv read-only (PYTHONDONTWRITEBYTECODE=1, -p no:cacheprovider) with this worktree's packages/*/src first on PYTHONPATH, `make -i test-cpu`, the BGE-small real-model test (test_vectorized_cpu_query_dylib_parity) deselected, main d425a64 then tip 8c60a6e checked out in this worktree. PhysMem at the start 5.4 GB unused, 16 GB inactive, no swap."
+   }
+  },
+  "lead_b_ff_jump": {
+   "bench": {
+    "mlx": "0.32.5",
+    "script_sha256": "f563024aaaf7f289",
+    "cells_ms_current_batched_step": [
+     [
+      1,
+      2,
+      20.483,
+      20.198,
+      20.216
+     ],
+     [
+      1,
+      4,
+      21.227,
+      20.441,
+      20.289
+     ],
+     [
+      1,
+      8,
+      47.143,
+      20.824,
+      20.297
+     ],
+     [
+      1,
+      12,
+      89.938,
+      20.893,
+      20.252
+     ],
+     [
+      2,
+      2,
+      21.208,
+      20.473,
+      20.229
+     ],
+     [
+      2,
+      4,
+      47.015,
+      20.759,
+      20.244
+     ],
+     [
+      2,
+      8,
+      181.976,
+      21.086,
+      20.266
+     ],
+     [
+      2,
+      12,
+      100.627,
+      22.536,
+      20.255
+     ],
+     [
+      3,
+      2,
+      25.88,
+      20.915,
+      20.665
+     ],
+     [
+      3,
+      4,
+      90.184,
+      21.107,
+      20.736
+     ],
+     [
+      3,
+      8,
+      100.832,
+      22.772,
+      20.676
+     ],
+     [
+      3,
+      12,
+      142.49,
+      23.577,
+      20.663
+     ],
+     [
+      8,
+      2,
+      183.588,
+      22.844,
+      22.472
+     ],
+     [
+      8,
+      4,
+      130.246,
+      24.882,
+      22.464
+     ],
+     [
+      8,
+      8,
+      238.501,
+      27.126,
+      22.478
+     ],
+     [
+      8,
+      12,
+      345.986,
+      30.777,
+      22.451
+     ]
+    ]
+   },
+   "default_path": [
+    {
+     "run": "s3_lq16_OFF1.json",
+     "workload": "lq",
+     "n": 16,
+     "slots": 16,
+     "wall_s": 6.072,
+     "ff_jumps": 0,
+     "ff_jumps_b_le_8_multi": 0,
+     "ff_jump_shapes": [],
+     "lead_b_saving_s": 0.0,
+     "lead_b_best_win_pct": 0.0
+    },
+    {
+     "run": "s3_lq24_OFF1.json",
+     "workload": "lq",
+     "n": 24,
+     "slots": 24,
+     "wall_s": 7.366,
+     "ff_jumps": 0,
+     "ff_jumps_b_le_8_multi": 0,
+     "ff_jump_shapes": [],
+     "lead_b_saving_s": 0.0,
+     "lead_b_best_win_pct": 0.0
+    },
+    {
+     "run": "s3_cat4_OFF1.json",
+     "workload": "cat4",
+     "n": 300,
+     "slots": 16,
+     "wall_s": 64.986,
+     "ff_jumps": 2,
+     "ff_jumps_b_le_8_multi": 2,
+     "ff_jump_shapes": [
+      [
+       1,
+       3.0
+      ]
+     ],
+     "lead_b_saving_s": 0.001,
+     "lead_b_best_win_pct": 0.0
+    },
+    {
+     "run": "s4_lq96_OFF1.json",
+     "workload": "lq",
+     "n": 96,
+     "slots": 64,
+     "wall_s": 19.327,
+     "ff_jumps": 0,
+     "ff_jumps_b_le_8_multi": 0,
+     "ff_jump_shapes": [],
+     "lead_b_saving_s": 0.0,
+     "lead_b_best_win_pct": 0.0
+    },
+    {
+     "run": "s4_cat4_128_OFF1.json",
+     "workload": "cat4",
+     "n": 300,
+     "slots": 128,
+     "wall_s": 40.806,
+     "ff_jumps": 0,
+     "ff_jumps_b_le_8_multi": 0,
+     "ff_jump_shapes": [],
+     "lead_b_saving_s": 0.0,
+     "lead_b_best_win_pct": 0.0
+    },
+    {
+     "run": "s4_cap_bfcl_OFF.json",
+     "workload": "bfcl",
+     "n": 128,
+     "slots": 64,
+     "wall_s": 7.499,
+     "ff_jumps": 0,
+     "ff_jumps_b_le_8_multi": 0,
+     "ff_jump_shapes": [],
+     "lead_b_saving_s": 0.0,
+     "lead_b_best_win_pct": 0.0
+    },
+    {
+     "run": "s4_cap_mix_OFF.json",
+     "workload": "mix",
+     "n": 96,
+     "slots": 64,
+     "wall_s": 16.406,
+     "ff_jumps": 0,
+     "ff_jumps_b_le_8_multi": 0,
+     "ff_jump_shapes": [],
+     "lead_b_saving_s": 0.0,
+     "lead_b_best_win_pct": 0.0
+    }
+   ],
+   "gate": {
+    "rule": "propose only if the best-case win is >= 3% on a measured shape",
+    "lead_b_max_best_win_pct": 0.0,
+    "lead_b_pass": false
+   },
+   "finding": "The jump pays the same cliff: at B <= 8 with L > 1 the current call costs 21-346 ms against 20-31 ms with batched linears on the base M5 (8 x 12: 346 vs 31 ms; a one-token decode step is 20-22 ms). But it almost never fires on the default path: 0 jumps in lq 16, lq 24, lq 96 at 64, Cat-4 at 128, BFCL 128 and mix 96, and 2 one-row jumps in Cat-4 at 16 (best case 0.0%). On the fixed drain's 1024 ring it fires 1-7 times a call, all one-row (best case <= 0.1%). Under 3% on every measured shape: recorded and stopped, no change proposed."
+  },
+  "lead_c_case1_drain": {
+   "default_path": [
+    {
+     "run": "s3_lq16_OFF1.json",
+     "workload": "lq",
+     "n": 16,
+     "slots": 16,
+     "wall_s": 6.072,
+     "early14_calls": 27,
+     "case1_unsplit_calls": 0,
+     "case1_unsplit_shapes": [],
+     "lead_c_saving_s": 0.0,
+     "lead_c_best_win_pct": 0.0
+    },
+    {
+     "run": "s3_lq24_OFF1.json",
+     "workload": "lq",
+     "n": 24,
+     "slots": 24,
+     "wall_s": 7.366,
+     "early14_calls": 16,
+     "case1_unsplit_calls": 0,
+     "case1_unsplit_shapes": [],
+     "lead_c_saving_s": 0.0,
+     "lead_c_best_win_pct": 0.0
+    },
+    {
+     "run": "s3_cat4_OFF1.json",
+     "workload": "cat4",
+     "n": 300,
+     "slots": 16,
+     "wall_s": 64.986,
+     "early14_calls": 15,
+     "case1_unsplit_calls": 0,
+     "case1_unsplit_shapes": [],
+     "lead_c_saving_s": 0.0,
+     "lead_c_best_win_pct": 0.0
+    },
+    {
+     "run": "s4_lq96_OFF1.json",
+     "workload": "lq",
+     "n": 96,
+     "slots": 64,
+     "wall_s": 19.327,
+     "early14_calls": 5,
+     "case1_unsplit_calls": 0,
+     "case1_unsplit_shapes": [],
+     "lead_c_saving_s": 0.0,
+     "lead_c_best_win_pct": 0.0
+    },
+    {
+     "run": "s4_cat4_128_OFF1.json",
+     "workload": "cat4",
+     "n": 300,
+     "slots": 128,
+     "wall_s": 40.806,
+     "early14_calls": 38,
+     "case1_unsplit_calls": 0,
+     "case1_unsplit_shapes": [],
+     "lead_c_saving_s": 0.0,
+     "lead_c_best_win_pct": 0.0
+    },
+    {
+     "run": "s4_cap_bfcl_OFF.json",
+     "workload": "bfcl",
+     "n": 128,
+     "slots": 64,
+     "wall_s": 7.499,
+     "early14_calls": 66,
+     "case1_unsplit_calls": 0,
+     "case1_unsplit_shapes": [],
+     "lead_c_saving_s": 0.0,
+     "lead_c_best_win_pct": 0.0
+    },
+    {
+     "run": "s4_cap_mix_OFF.json",
+     "workload": "mix",
+     "n": 96,
+     "slots": 64,
+     "wall_s": 16.406,
+     "early14_calls": 6,
+     "case1_unsplit_calls": 0,
+     "case1_unsplit_shapes": [],
+     "lead_c_saving_s": 0.0,
+     "lead_c_best_win_pct": 0.0
+    }
+   ],
+   "gate": {
+    "rule": "propose only if the best-case win is >= 3% on a measured shape",
+    "lead_c_max_best_win_pct": 0.0,
+    "lead_c_pass": false
+   },
+   "finding": "The all-rows-forced drain never went unsplit in a default run: every Early14 call in the seven default-path runs (lq 16, lq 24, Cat-4 at 16 and 128, lq 96 at 64, BFCL 128 at 64, mix 96 at 64) had one token. An unsplit call would cost the Stage 1 current-path price (33-331 ms past 4 row-tokens vs 6-17 ms batched), but there are none, so exact=False would save 0 s (best case 0.0%). Under 3%: recorded and stopped. With the tail drain opted in, both drain call sites already pass exact=False."
+  },
   "owed": [
-   "M4 Pro: OFF vs FIX on lq 16 and lq 24 (test_unseen documents, as the four-arm M4 Pro round), Cat-4 only if memory allows",
-   "CPU tests on both chips against the pre-change commit 5d7726d (this round ran them on the M5 copy only)",
-   "if the default flips: rolling with refills at more slots (64, 128) and the ring's memory at 128 slots"
-  ],
-  "leads_not_tested": [
-   "forward_ff_jump_slot still gates its singleton linears at B <= 8 (model.py, use_singleton = B <= 8); its L_q > 1 jumps may pay the same multi-row cost (lq 16 old ring-1024 arm: 7 jump steps, 0.18 s)",
-   "the default all-rows-forced drain keeps exact=True: unsplit multi-token calls on it (short prompts below the 512 window, or the engine's 1024 ring for <= 4 long documents) pay the exact-linear cost; none occurred in the OFF arms here (all one-token), but the 4-slot Cat-4 smoke made 3"
+   "M4 Pro rolling with refills (Cat-4 at 16 slots or lq 96 at 64) when host memory allows",
+   "each chip at the other's MLX version (base M5 at 0.32.4, M4 Pro at 0.32.5)",
+   "256 slots (the default on hosts >= 32 GiB): memory and wall",
+   "if the default flips: the paths the registry row lists as unmeasured (multimodal rolling, the thinking second pass, the ANE-ring path)"
   ],
   "not_verified": [
-   "the M4 Pro (owed)",
-   "other checkpoints and short-prompt-only calls",
-   "rolling with refills beyond 16 slots",
-   "whether the low-bit KV differences change any outcome on larger sets (2 of 340 items changed tokens here, 0 scores)"
-  ]
+   "M4 Pro rolling with refills",
+   "chip crossed with MLX version",
+   "256 slots",
+   "multimodal rolling, run_rolling's thinking pass, the ANE-ring hetero path, short-prompt-only single calls, other checkpoints",
+   "seeded sampling across the fix: the step schedule and draw order are the old drain's, the numerics are not"
+  ],
+  "harness": "artifacts/lab/scratch-drainfix (untracked): fix-e14-bench.py 488b4ad80dc08d53; fix-sweep.py 7161ca231604f5b8 (M5 Stage 3) and 13fd3130e018a89f (second round: adds per-call Early14 and jump shapes); fix-jump-bench.py f563024aaaf7f289; fix-gate.py 70674eb663e10164; fix-leads.py b34fe6912bb233ef. Base M5: MLX 0.32.5, Python 3.13.18. M4 Pro: MLX 0.32.4, Python 3.13.14."
  }
 }

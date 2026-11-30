@@ -1852,8 +1852,9 @@ def run_decode_rolling(
             # through Early14 calls before the decode step. Off by default (tail_ff_max_b=0; the old value was 24):
             # the old drain measured slower on both chips, its Early14 calls split to one token by the SWA wrap guard
             # or, unsplit, on the slow exact linears. Opted in, it now drains unsplit on a 1024 ring with batched
-            # linears (exact=False). Evidence, scope and the re-test trigger: the dead-ends registry row for this
-            # drain (apple-silicon-ml-optimizer skill) and docs/benchmarks/m5-gemma-rolling-20261129.json.
+            # linears (exact=False) and wins on both chips. Evidence, scope and the re-test trigger: the dead-ends
+            # registry row for this drain (apple-silicon-ml-optimizer skill) and
+            # docs/benchmarks/m5-gemma-rolling-20261129.json (drain_fix_findings).
             no_pending_docs = (
                 (pending_ane_item is None and ane_done_producing)
                 if active_ane_ring is not None
