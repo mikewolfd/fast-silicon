@@ -9,6 +9,8 @@ from itertools import combinations
 import math
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from ._common import compare_runtime_setup
+
 if TYPE_CHECKING:
     import numpy as np
 
@@ -424,7 +426,7 @@ _DECISION_FIELDS = (
     "threshold", "noise_band", "confidence_margin", "fingerprint", "behaviour_digest",
     "verified_on", "fit_record", "on_mismatch", "refit_command", "lead_noise_band",
 )
-_SETUP_VARIANT_FIELDS = ("mlx_version", "chip_family")
+_SETUP_VARIANT_FIELDS = {"mlx_version", "chip_family"}
 
 
 @dataclass(frozen=True)
@@ -468,35 +470,24 @@ class CalibrationProfile:
                 raise ValueError("Expected finite, non-negative decision widths.")
         if self.on_mismatch not in (None, "uncertain", "answer", "error"):
             raise ValueError(f"Unsupported mismatch policy {self.on_mismatch!r}")
-        if any(set(setup) != set(_SETUP_VARIANT_FIELDS) for setup in self.verified_on or ()):
+        if any(not _SETUP_VARIANT_FIELDS <= setup.keys() <= _SETUP_VARIANT_FIELDS | {"macos_build"}
+               for setup in self.verified_on or ()):
             raise ValueError("Each verified setup must identify its MLX version and chip family.")
 
-    def _setup_mismatch(self, runtime: Mapping[str, Any] | None, digest: str | None) -> str | None:
+    def _setup_evidence(self, runtime: Mapping[str, Any] | None, digest: str | None) -> tuple[str | None, str | None]:
         pinned = self.fingerprint or {}
+        exact = self.behaviour_digest is not None and digest == self.behaviour_digest
         digest_reason = None
-        if self.behaviour_digest is not None and digest != self.behaviour_digest:
+        if self.behaviour_digest is not None and not exact:
             digest_reason = "behaviour digest missing" if digest is None else "behaviour digest differs"
         if not pinned and not self.verified_on:
-            return digest_reason
+            return digest_reason, None
         if runtime is None:
-            return "runtime fingerprint unavailable"
-
-        def differs(key: str, value: Any) -> bool:
-            return key not in runtime or type(runtime[key]) is not type(value) or runtime[key] != value
-
-        def matches(setup: Mapping[str, Any]) -> bool:
-            return (not pinned or runtime.keys() == setup.keys()) and not any(differs(k, v) for k, v in setup.items())
-        pinned_matches = bool(pinned) and matches(pinned)
-        allowed = [{**pinned, **setup} for setup in self.verified_on or ()]
-        if (pinned_matches and digest_reason is None) or any(matches(setup) for setup in allowed):
-            return None
-        for key, label in (("mlx_version", "MLX"), ("chip_family", "chip family")):
-            if all(key in setup and differs(key, setup[key]) for setup in (pinned, *allowed) if setup):
-                return f"{label} {runtime.get(key, 'unknown')} not verified"
-        for key, value in pinned.items():
-            if key not in _SETUP_VARIANT_FIELDS and differs(key, value):
-                return f"{key} {runtime.get(key, 'unknown')} does not match the profile"
-        return digest_reason if pinned_matches else "runtime setup not verified"
+            return "runtime fingerprint unavailable", None
+        setups = [({**pinned, **setup}, None) for setup in self.verified_on or ()]
+        if pinned:
+            setups.append((pinned, digest_reason))
+        return compare_runtime_setup(runtime, setups, exact=exact)
 
     def _band_reason(self, score: float, threshold: float, band: float | None) -> str | None:
         if band is not None and threshold - band <= score <= threshold + band:
@@ -506,14 +497,16 @@ class CalibrationProfile:
             return "confidence_margin"
         return None
 
-    def _decision(self, verdict: str | int, reason: str | None, mismatch: str | None) -> Decision:
+    def _decision(self, verdict: str | int, reason: str | None, evidence: tuple[str | None, str | None]) -> Decision:
+        mismatch, note = evidence
         refit = self.refit_command if mismatch else None
         if mismatch:
             if self.on_mismatch == "error":
                 raise ValueError(mismatch)
             if self.on_mismatch != "answer":
                 return Decision("uncertain", mismatch, refit)
-        message = f"{reason} ({mismatch})" if reason and mismatch else reason or mismatch
+        detail = mismatch or note
+        message = f"{reason} ({detail})" if reason and detail else reason or detail
         return Decision("uncertain" if reason else verdict, message, refit)
 
     def decide(
@@ -528,7 +521,7 @@ class CalibrationProfile:
         return self._decision(
             "yes" if score >= threshold else "no",
             self._band_reason(score, threshold, self.noise_band),
-            self._setup_mismatch(fingerprint, behaviour_digest),
+            self._setup_evidence(fingerprint, behaviour_digest),
         )
 
     def decide_pick(
@@ -540,20 +533,20 @@ class CalibrationProfile:
             raise ValueError("Expected at least one finite candidate score.")
         ranked = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)
         best = ranked[0]
-        mismatch = self._setup_mismatch(fingerprint, behaviour_digest)
+        evidence = self._setup_evidence(fingerprint, behaviour_digest)
         if self.threshold is not None:
             observed = scores[best] if floor_score is None else floor_score
             if not math.isfinite(observed):
                 raise ValueError("Expected a finite floor score.")
             floor_reason = self._band_reason(observed, self.threshold, self.noise_band)
             if observed < self.threshold or floor_reason:
-                return self._decision("out_of_scope", floor_reason, mismatch)
+                return self._decision("out_of_scope", floor_reason, evidence)
         lead = scores[best] - scores[ranked[1]] if len(ranked) > 1 else math.inf
         band = self.lead_noise_band
         if band is None and self.noise_band is not None:
             band = 2 * self.noise_band  # Two candidate scores can move in opposite directions.
         reason = self._band_reason(lead, 0.0, band) or ("tie" if lead == 0 else None)
-        return self._decision(best, reason, mismatch)
+        return self._decision(best, reason, evidence)
 
     def apply(self, values: Any, *, from_probs: bool = True) -> np.ndarray:
         if self.method == "platt":

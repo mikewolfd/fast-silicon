@@ -9,7 +9,7 @@ import math
 import os
 from pathlib import Path
 import time
-from typing import Iterator, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 HW_LOCK_PATH = Path("/tmp/m4_gpu_validation.lock")
 
@@ -34,6 +34,38 @@ def runtime_fingerprint(
         "mlx_metal_no_nax": hardware["mlx_metal_no_nax"],
         "chip_family": hardware["chip_family"],
     }
+
+
+def compare_runtime_setup(
+    runtime: Mapping[str, Any], setups: Sequence[tuple[Mapping[str, Any], str | None]], *, exact: bool,
+) -> tuple[str | None, str | None]:
+    """Return a setup refusal or an informational note from the closest declared setup."""
+    def changed(expected: Mapping[str, Any]) -> list[str]:
+        return [
+            key for key, value in expected.items()
+            if key not in runtime or type(runtime[key]) is not type(value)
+            or (runtime[key] != value and (not exact or key != "macos_build"))
+        ]
+
+    def distance(row: tuple[Mapping[str, Any], str | None]) -> tuple[int, int]:
+        expected, _ = row
+        extra = len(runtime.keys() - expected.keys())
+        return len(changed(expected)) + (0 if exact else extra), extra
+
+    expected, required_digest = min(setups, key=distance)
+    missing = sorted(expected.keys() - runtime.keys())
+    if missing:
+        return "missing runtime fields: " + ", ".join(missing), None
+    changed_fields = changed(expected)
+    for key, label in (("mlx_version", "MLX"), ("chip_family", "chip family")):
+        if key in changed_fields:
+            return f"{label} {runtime[key]} not verified", None
+    if changed_fields:
+        key = changed_fields[0]
+        return f"{key} {runtime[key]} does not match the profile", None
+    extra_fields = sorted(runtime.keys() - expected.keys())
+    note = "unrecorded runtime fields: " + ", ".join(extra_fields) if extra_fields else None
+    return (None, note) if exact else (note or required_digest, None)
 
 
 @contextmanager

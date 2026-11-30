@@ -131,7 +131,10 @@ def test_runtime_fingerprint_rejects_keys_and_types_it_did_not_verify() -> None:
     profile = CalibrationProfile("toy", "grounded", "platt", threshold=0.0, fingerprint={"batch_size": 1})
     for actual in (True, 1.0):
         assert profile.decide(1.0, fingerprint={"batch_size": actual}).verdict == "uncertain"
-    assert profile.decide(1.0, fingerprint={"batch_size": 1, "extra_switch": True}).verdict == "uncertain"
+    assert profile.decide(1.0, fingerprint={"batch_size": 1, "extra_switch": True})[:2] == (
+        "uncertain", "unrecorded runtime fields: extra_switch",
+    )
+    assert profile.decide(1.0, fingerprint={})[:2] == ("uncertain", "missing runtime fields: batch_size")
     assert profile.decide(1.0, fingerprint={"batch_size": 1}).verdict == "yes"
 
 
@@ -143,6 +146,25 @@ def test_missing_behaviour_digest_uses_only_an_explicitly_verified_setup() -> No
     assert profile.decide(1.0, fingerprint=fingerprint).reason == "behaviour digest missing"
     assert profile.decide(1.0, fingerprint=fingerprint, behaviour_digest="expected").verdict == "yes"
     assert replace(profile, verified_on=(fingerprint,)).decide(1.0, fingerprint=fingerprint).verdict == "yes"
+
+
+def test_profile_allows_a_verified_macos_build_and_reports_unknown_fields() -> None:
+    pinned = {"mlx_version": "0.32.5", "chip_family": "M5", "macos_build": "A1", "batch_size": 1}
+    verified = {"mlx_version": "0.32.5", "chip_family": "M5", "macos_build": "A2"}
+    profile = CalibrationProfile(
+        "toy", "grounded", "platt", threshold=0.0, fingerprint=pinned, behaviour_digest="exact",
+        verified_on=(verified,),
+    )
+    other_build = {**pinned, "macos_build": "A2"}
+    assert profile.decide(1.0, fingerprint=other_build, behaviour_digest="different").verdict == "yes"
+    assert CalibrationProfile.from_dict(profile.to_dict()) == profile
+    unverified = {**pinned, "macos_build": "A3", "observed_new_field": "on"}
+    assert profile.decide(1.0, fingerprint=unverified).verdict == "uncertain"
+    assert profile.decide(1.0, fingerprint=unverified, behaviour_digest="exact")[:2] == (
+        "yes", "unrecorded runtime fields: observed_new_field",
+    )
+    for field, value in (("batch_size", 8), ("mlx_version", "0.32.6"), ("chip_family", "M4")):
+        assert profile.decide(1.0, fingerprint={**unverified, field: value}, behaviour_digest="exact").verdict == "uncertain"
 
 
 def test_decision_profile_with_metadata_remains_hashable() -> None:
