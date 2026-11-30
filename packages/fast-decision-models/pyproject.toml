@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
     "fast-shared",
+    "fast-qwen3>=0.1.0",
     "huggingface-hub>=0.25",
     "mlx>=0.32.4",
     "numpy>=1.26",
@@ -38,3 +39,4 @@ where = ["src"]
 
 [tool.uv.sources]
 fast-shared = { workspace = true }
+fast-qwen3 = { workspace = true }
