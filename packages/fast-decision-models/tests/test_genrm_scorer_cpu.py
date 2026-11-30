@@ -433,6 +433,7 @@ def test_profile_reads_actual_cache_and_prefill_on_each_prompt(fake_mlx_array, m
     from fast_decision_models.calibration import CalibrationProfile
     from fast_shared import hw_check
 
+    monkeypatch.delenv("FAST_QWEN3_USE_GDN_METAL", raising=False)
     monkeypatch.setattr(hw_check, "probe_host_hardware", lambda: {
         "chip_family": "M5", "mlx_version": "0.32.5", "macos_build": "test",
         "mlx_enable_tf32": False, "mlx_metal_no_nax": False,
@@ -476,20 +477,90 @@ def test_profile_reads_actual_cache_and_prefill_on_each_prompt(fake_mlx_array, m
     assert [r["cache_precision"] for r in fingerprints] == ["bf16"] * 3
     assert [r["prefill_mode"] for r in fingerprints] == ["w4a8", "budget_fallback", "default"]
     assert all("mpp_pack_bytes" not in r for r in fingerprints)
+    assert all(r["fast_qwen3_use_gdn_metal"] is False for r in fingerprints)
+    monkeypatch.setenv("FAST_QWEN3_USE_GDN_METAL", "yes")
+    forced, = scorer.decide_yes_no_logprob(["First"], profile=profile)
+    assert forced.fingerprint["fast_qwen3_use_gdn_metal"] is True
+    assert forced.score == rows[0].score
+    monkeypatch.setattr(engine.model, "mpp_linear_stats", lambda: {"enabled": True})
+    unknown, = scorer.decide_yes_no_logprob(["First"], profile=profile)
+    assert unknown.fingerprint is None
 
 
-def test_builtin_profile_pins_chip_and_reports_runtime_drift() -> None:
-    from fast_decision_models.genrm import load_ragtruth_profile
+def test_builtin_profile_pins_chip_and_reports_runtime_drift(monkeypatch) -> None:
+    from pathlib import Path
+
+    from fast_decision_models.genrm import _binary_fingerprint, load_ragtruth_profile
+    from fast_shared import hw_check
 
     profile = load_ragtruth_profile()
     setup = dict(profile.fingerprint)
     assert setup["chip_family"] == "M5"
-    assert setup["macos_build"] and setup["fast_qwen3_code_sha256"]
+    assert setup["macos_build"]
+    assert setup["fast_qwen3_use_gdn_metal"] is False
     assert isinstance(setup["mlx_enable_tf32"], bool)
+    assert profile.to_dict()["decision_profile_version"] == 1
+    assert all(row["macos_build"] == setup["macos_build"] for row in profile.verified_on)
+    monkeypatch.setattr(hw_check, "probe_host_hardware", lambda: setup)
+    snapshot = Path("models--" + setup["model_id"].replace("/", "--")) / "snapshots" / setup["model_revision"]
+    _binary_fingerprint.cache_clear()
+    try:
+        observed = _binary_fingerprint(snapshot, 1, "synthetic template", ("fp32", "bf16", "w4a8"), False)
+        assert observed.keys() == setup.keys()
+        assert {key: value for key, value in observed.items() if key != "template_digest"} == {
+            key: value for key, value in setup.items() if key != "template_digest"
+        }
+    finally:
+        _binary_fingerprint.cache_clear()
     assert profile.decide(2.0, fingerprint={**setup, "chip_family": "M4 Pro"}).reason == "chip family M4 Pro not verified"
     assert profile.decide(2.0, fingerprint={**setup, "macos_build": "different"}).verdict == "uncertain"
     assert profile.decide(2.0, fingerprint={**setup, "mlx_enable_tf32": not setup["mlx_enable_tf32"]}).verdict == "uncertain"
+    assert profile.decide(2.0, fingerprint={**setup, "fast_qwen3_use_gdn_metal": True}).verdict == "uncertain"
     assert profile.refit_command is None
+
+
+def test_observing_prefill_preserves_legacy_singleton_kv_and_actual_batch(fake_mlx_array):
+    import threading
+    from types import SimpleNamespace
+
+    from fast_decision_models.genrm import _PrefillObservation, score_next_token_logprobs_mlx
+
+    calls = []
+
+    class Model:
+        def make_cache(self, **kwargs):
+            calls.append(("cache", kwargs))
+            return [SimpleNamespace(state_mode="fp32", kv_mode=kwargs["kv_i8"])]
+
+        def mpp_linear_stats(self):
+            return {"enabled": False}
+
+        def forward_hidden(self, inp, cache, **_kwargs):
+            return fake_mlx_array(np.zeros((*inp.shape, 1)))
+
+        def project_logits(self, hidden):
+            return fake_mlx_array(np.zeros((*hidden.shape[:2], 32)))
+
+    def resolve_kv(batch, length):
+        calls.append(("resolve_kv", (batch, length)))
+        return "q4_quarot" if length >= 16384 else "bf16"
+
+    engine = SimpleNamespace(_lock=threading.Lock(), tokenizer=SimpleNamespace(eos_token_id=9),
+                             model=Model(), _resolve_kv_i8=resolve_kv)
+    inputs = [[1] * 16384]
+    expected = score_next_token_logprobs_mlx(engine, inputs, [[10], [20]])
+    legacy_calls = calls.copy()
+    assert legacy_calls[1][1]["kv_i8"] == "q4_quarot"
+    for batch_size in (1, 8):
+        calls.clear()
+        observed = [_PrefillObservation(0)]
+        actual = score_next_token_logprobs_mlx(
+            engine, inputs, [[10], [20]], batch_size=batch_size, _observations=observed,
+        )
+        assert actual == expected
+        assert calls == legacy_calls
+        assert observed[0].batch_size == 1
+        assert observed[0].modes == ("fp32", "q4_quarot", "default")
 
 
 def test_groundedness_profile_keeps_raw_score_and_reports_uncertainty_cpu() -> None:
@@ -504,6 +575,7 @@ def test_groundedness_profile_keeps_raw_score_and_reports_uncertainty_cpu() -> N
     assert result.probability_yes == 0.55
     assert result.score == pytest.approx(0.2006707)
     assert (result.verdict, result.reason) == ("uncertain", "noise_band")
+    assert scorer.decide_ragtruth_faithfulness(rows, profile=profile) == [result]
 
 
 def test_groundedness_profile_can_be_loaded_from_json_cpu(tmp_path) -> None:

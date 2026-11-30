@@ -49,19 +49,21 @@ Coverage is the share of all items that received a yes or no. Accuracy uses the 
 | Fresh remainder | 0.32.4 | 75% fit target (default) | 983/1,110 (88.56%, [86.55%, 90.30%]) | 1,110/1,488 (74.60%, [72.32%, 76.74%]) |
 | Fresh remainder | 0.32.4 | 70% fit coverage target | 926/1,030 (89.90%, [87.91%, 91.60%]) | 1,030/1,488 (69.22%, [66.83%, 71.51%]) |
 
-The B.4 accuracy and coverage floors are 86% and 85% on tier-1 and 83% and 82% on the fresh remainder. The noise-band-only setting meets both floors on both MLX versions. The shipped confidence margin meets the accuracy floors and falls below the original coverage floors. The owner's selected operating range is 70% to 80% coverage, so the default margin stands.
+The B.4 accuracy and coverage floors are 86% and 85% on tier-1 and 83% and 82% on the fresh remainder. The noise-band-only setting meets both floors on both MLX versions. The shipped confidence margin meets the accuracy floors and falls below the original coverage floors, including the card's literal 80% tier-1 kill line. The owner chose the margin and 70% to 80% coverage on 2026-11-29 and confirmed that setting after seeing the fresh 88.4% accuracy at 74.5% coverage. This is an owner decision to keep the measured default.
 
 On 0.32.5, the default yields 89.30% accuracy at 76.33% coverage on tier-1 and 88.36% at 74.46% on fresh responses. The latter estimate is slightly below the owner's approximately 89% to 91% target. At the noise-only setting, fresh accuracy is 84.40% at 90.05% coverage, 3.77 points below tier-1 and below the plan's overall goal of 86% while answering about nine in ten. The table gives both configurations and their intervals.
 
 ## Scope after review
 
-The verdict path measures cache and recurrent-state precision from the caches it used. Existing engine counters record the prefill kernels and memory-budget fallbacks for each call. The saved profile checks the detected chip family, MLX version and launch settings, macOS build, and the digest of the Qwen engine source. The pack budget varies with RAM and stays outside the setup comparison. The chunk bound in the fingerprint comes from the same constant as the scheduler.
+The verdict path measures cache and recurrent-state precision from the caches it used. Existing engine counters record the prefill kernels and memory-budget fallbacks for each call. The profile records chip family, MLX version and launch switches, macOS build, and the GDN Metal recurrence override. Verified entries include the macOS build for each MLX version. The pack budget varies with RAM and stays outside setup comparison. The chunk bound comes from the scheduler's constant.
+
+The earlier repair took its four added fields from the 06:50 recheck that reproduced the fit scores bit for bit. These were the macOS build, the two MLX launch settings, and the original package-wide source hash. The second review removed that hash. It changed for unrelated edits and missed the shared W4A8 kernels and the judge itself. Package F checks arithmetic through the synthetic behavior digest.
 
 If setup differs, the result tells the caller to restore the recorded setup or supply a profile verified for the current setup. The shipped profile has no refit command. The refit CLI and the 32-item behavior digest belong to F.
 
 | Caller | Resolution |
 | --- | --- |
-| `score_yes_no_logprob` and `score_ragtruth_faithfulness` with a profile | Pointwise by default, explicit fp32 state and bfloat16 cache for a one-item call, with observed setup recorded |
+| `decide_yes_no_logprob` and `decide_ragtruth_faithfulness` | Pointwise by default, explicit fp32 state and bfloat16 cache for a one-item call, with observed setup recorded. The earlier `profile=` keyword delegates here. |
 | Plain calls, including listwise and pairwise scoring | Preserve the caller's batch size and the earlier automatic cache and recurrent-state resolution. Pointwise remains the scorer's public default. |
 | `GenRMRerankFusion` owning a scorer or wrapping a compatible engine | Explicit batch 8 with the old cache and recurrent-state resolution. An injected scorer keeps its own settings. |
 | Category 1 benchmark reranker | Explicit batch 8 with the old cache and recurrent-state resolution |
@@ -101,3 +103,11 @@ The 96-item A-B-B-A timing recheck used item digest `81a143853d53bbce52252975f33
 The repaired scorer sustained 0.993 times baseline throughput, with paired ratios of 0.992–0.994. It stayed above the 0.90 throughput gate and below the batch-8 memory peak. The repeat timing took 255.670 seconds of lock time including both smoke runs. All review rechecks used 1,630.470 seconds of lock time including the first legacy smoke, which stopped when its harness parsed human-readable CLI output as JSON. The retry selected JSON output and finished normally.
 
 The repaired M5 CPU comparison matched all 737 shared tests at the repaired A branch point, with four new tests passing. The four existing failures retained the same test names. The repaired M4 Pro CPU comparison is owed because the machine remained below the available-memory threshold during the allowed check window. The model comparison on that chip was skipped by owner decision.
+
+## Second independent-review recheck
+
+The dedicated verdict methods use explicit cache arguments. Recording the observed prefill path leaves those arguments alone. A separate 16,384-token CPU stub exercises the legacy singleton cache resolver. Eight named legacy entry-point traces match main through engine construction, cache resolution, cache creation, and the inputs to forward execution. The old explicit judge CLI and the rerank, groundedness, and listwise callers retain their call shapes.
+
+The new verdict method scored all 600 RAGTruth tier-1 items on MLX 0.32.5 in 366.655 seconds. It matched both stored score and probability bit patterns and both verdict captures for every item. Zero mismatches give a one-sided 95% upper bound of 0.50% under independent item sampling. It used 4.437 GB peak MLX allocation, 4.940 GB physical footprint, and 373.882 seconds under the lock including the smoke. Every measured call recorded GDN Metal override off. The CPU tests exercise the override, observed batch sizes, the long-input legacy cache, and missing accelerator counters.
+
+Four updated test cases failed on the reviewed source and passed on this repair. The final M5 CPU comparison preserves the outcomes of all 741 cases on the reviewed tree. Two additional tests passed across the restacked A and B changes. The explicit setup diagnostics and package verification tests leave the hardware behavior digest to F.

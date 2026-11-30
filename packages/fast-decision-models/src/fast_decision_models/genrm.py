@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 import json
 import math
+import os
 from pathlib import Path
 import threading
 from typing import Any
@@ -56,7 +57,7 @@ RAGTRUTH_GENRM_PROFILE: dict[str, Any] = {
         "cache_precision": "bf16",
         "prefill_mode": "w4a8",
         "prefill_chunk_tokens": 512,
-        "fast_qwen3_code_sha256": "63105b44a7d7e113c59295a218d8e5fc068051c5ad549a0c24221558ad11559b",
+        "fast_qwen3_use_gdn_metal": False,
         "model_id": "mlx-community/Qwen3.5-4B-OptiQ-4bit",
         "model_revision": "4d4b423e71999777417dd587f429c9ad06e15dc0",
         "backend": "fast-qwen3-mlx",
@@ -71,11 +72,13 @@ RAGTRUTH_GENRM_PROFILE: dict[str, Any] = {
     "verified_on": [
         {
             "mlx_version": "0.32.5",
-            "chip_family": "M5"
+            "chip_family": "M5",
+            "macos_build": "26B131"
         },
         {
             "mlx_version": "0.32.4",
-            "chip_family": "M5"
+            "chip_family": "M5",
+            "macos_build": "26B131"
         }
     ],
     "fit_record": {
@@ -120,26 +123,12 @@ class _PrefillObservation:
     token_count: int
     batch_size: int = 0
     modes: tuple[str, str, str] | None = None
-
-
-@lru_cache(maxsize=1)
-def _qwen_code_digest() -> str:
-    from hashlib import sha256
-    from importlib.util import find_spec
-
-    spec = find_spec("fast_qwen3")
-    if spec is None or spec.origin is None:
-        return "unavailable"
-    root = Path(spec.origin).parent
-    digest = sha256()
-    for path in sorted(root.rglob("*.py")):
-        digest.update(path.relative_to(root).as_posix().encode() + b"\0" + sha256(path.read_bytes()).digest())
-    return digest.hexdigest()
+    gdn_metal: bool = False
 
 
 @lru_cache(maxsize=16)
 def _binary_fingerprint(
-    model_dir: Path, batch_size: int, template: str, modes: tuple[str, str, str],
+    model_dir: Path, batch_size: int, template: str, modes: tuple[str, str, str], use_gdn_metal: bool,
 ) -> dict[str, object]:
     state_precision, cache_precision, prefill_mode = modes
     slug = model_dir.parent.parent.name
@@ -149,7 +138,7 @@ def _binary_fingerprint(
         model_revision=model_dir.name if is_snapshot else "unverified",
         backend="fast-qwen3-mlx", batch_size=batch_size, template=template,
         state_precision=state_precision, cache_precision=cache_precision, prefill_mode=prefill_mode,
-        prefill_chunk_tokens=_PREFILL_CHUNK_TOKENS, fast_qwen3_code_sha256=_qwen_code_digest(),
+        prefill_chunk_tokens=_PREFILL_CHUNK_TOKENS, fast_qwen3_use_gdn_metal=use_gdn_metal,
     )
 
 
@@ -350,6 +339,8 @@ def score_next_token_logprobs_mlx(
     candidate_groups: Sequence[Sequence[int]],
     *,
     batch_size: int = 1,
+    gdn_state_mode: str | None = None,
+    pin_singleton_bf16: bool = False,
     _observations: list[_PrefillObservation] | None = None,
 ) -> list[list[float]]:
     """Run batched prefill-only forward passes on ``FastQwen3Engine`` and return option probabilities."""
@@ -399,6 +390,7 @@ def score_next_token_logprobs_mlx(
     eff_bs = max(1, int(batch_size))
 
     read_mpp = getattr(engine.model, "mpp_linear_stats", None) if _observations is not None else None
+    state_arg = {"gdn_state_mode": gdn_state_mode} if gdn_state_mode is not None else {}
     with engine._lock:
         for start in range(0, n, eff_bs):
             idxs = order[start : start + eff_bs]
@@ -412,10 +404,12 @@ def score_next_token_logprobs_mlx(
             padded = [s + [pad_id] * (max_len - len(s)) for s in seqs]
 
             kv_alloc = max(256, min(512, max_len + 8))
-            use_kvi8 = False if _observations is not None and b_sz == 1 else engine._resolve_kv_i8(b_sz, max_len + 8)
-            state_arg = {"gdn_state_mode": "fp32"} if _observations is not None else {}
+            use_kvi8 = False if pin_singleton_bf16 and b_sz == 1 else engine._resolve_kv_i8(b_sz, max_len + 8)
             cache = engine.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8, batch_size=b_sz, **state_arg)
             mpp_before = read_mpp() if callable(read_mpp) else None
+            use_gdn_metal = mpp_before is not None and os.environ.get(
+                "FAST_QWEN3_USE_GDN_METAL", "",
+            ).strip().lower() in {"1", "true", "yes", "on"}
 
             if any_ragged:
                 valid_2d = np.zeros((b_sz, max_len, 1), dtype=np.float32)
@@ -478,7 +472,7 @@ def score_next_token_logprobs_mlx(
             if _observations is not None and mpp_before is not None:
                 modes = _prefill_modes(cache, mpp_before, read_mpp())
                 for i in idxs:
-                    _observations[i] = _PrefillObservation(len(prompt_id_seqs[i]), b_sz, modes)
+                    _observations[i] = _PrefillObservation(len(prompt_id_seqs[i]), b_sz, modes, use_gdn_metal)
             sub_np = np.asarray(sub_logits, dtype=np.float64)
 
             for r, orig_i in enumerate(idxs):
@@ -695,6 +689,8 @@ class GenRMScorer:
         verdict_suffix: str = "Answer:",
         option_variants: Sequence[Sequence[str]] | None = None,
         _observations: list[_PrefillObservation] | None = None,
+        _gdn_state_mode: str | None = None,
+        _pin_singleton_bf16: bool = False,
     ) -> list[list[float]]:
         """Score each prompt over ``option_labels`` via 1-pass prefill next-token logprobs."""
         k = len(option_labels)
@@ -740,6 +736,7 @@ class GenRMScorer:
         else:
             raw_rows = score_next_token_logprobs_mlx(
                 eng, full_seqs, cand_groups, batch_size=self.batch_size, _observations=_observations,
+                gdn_state_mode=_gdn_state_mode, pin_singleton_bf16=_pin_singleton_bf16,
             )
         return [_normalize_choice_probs(row, k) for row in raw_rows]
 
@@ -753,34 +750,56 @@ class GenRMScorer:
         no_variants: Sequence[str] | None = None,
         profile: CalibrationProfile | None = None,
     ) -> list[float] | list[GenRMBinaryResult]:
-        """Return P(Yes), or apply the supplied profile in log-odds units."""
-        return self._score_binary(
-            prompts, system_prompt=system_prompt, verdict_suffix=verdict_suffix, profile=profile,
+        """Return P(Yes). The optional profile forwards to the verdict method."""
+        if profile is not None:
+            return self.decide_yes_no_logprob(
+                prompts, profile=profile, system_prompt=system_prompt, verdict_suffix=verdict_suffix,
+                yes_variants=yes_variants, no_variants=no_variants,
+            )
+        return self._binary_probabilities(
+            prompts, system_prompt=system_prompt, verdict_suffix=verdict_suffix,
             yes_variants=yes_variants, no_variants=no_variants,
         )
 
-    def _score_binary(
+    def decide_yes_no_logprob(
+        self, prompts: Sequence[str], *, profile: CalibrationProfile,
+        system_prompt: str | None = None, verdict_suffix: str = _VERDICT_SUFFIX,
+        yes_variants: Sequence[str] | None = None, no_variants: Sequence[str] | None = None,
+        behaviour_digest: str | None = None,
+    ) -> list[GenRMBinaryResult]:
+        """Score and decide with the profile's binary log-odds threshold."""
+        return self._binary_decisions(
+            prompts, profile=profile, system_prompt=system_prompt, verdict_suffix=verdict_suffix,
+            yes_variants=yes_variants, no_variants=no_variants, behaviour_digest=behaviour_digest,
+        )
+
+    def _binary_probabilities(
         self, prompts: Sequence[str], *, system_prompt: str | None, verdict_suffix: str,
-        profile: CalibrationProfile | None, yes_variants: Sequence[str] | None = None,
-        no_variants: Sequence[str] | None = None, template_text: str = "input", context_chars: int = 0,
-    ) -> list[float] | list[GenRMBinaryResult]:
+        yes_variants: Sequence[str] | None, no_variants: Sequence[str] | None,
+        **scoring_options: Any,
+    ) -> list[float]:
+        rows = self.score_choice_logprob(
+            prompts, ("Yes", "No"), system_prompt=system_prompt, verdict_suffix=verdict_suffix,
+            option_variants=(self.yes_variants if yes_variants is None else yes_variants,
+                             self.no_variants if no_variants is None else no_variants),
+            **scoring_options,
+        )
+        return [float(min(1.0, max(0.0, row[0]))) for row in rows]
+
+    def _binary_decisions(
+        self, prompts: Sequence[str], *, profile: CalibrationProfile, system_prompt: str | None, verdict_suffix: str,
+        yes_variants: Sequence[str] | None = None, no_variants: Sequence[str] | None = None,
+        template_text: str = "input", context_chars: int = 0, behaviour_digest: str | None = None,
+    ) -> list[GenRMBinaryResult]:
         if not prompts:
             return []
         y_var = list(self.yes_variants if yes_variants is None else yes_variants)
         n_var = list(self.no_variants if no_variants is None else no_variants)
-        observations: list[_PrefillObservation] | None = [] if profile is not None else None
-        rows = self.score_choice_logprob(
-            prompts,
-            ("Yes", "No"),
-            system_prompt=system_prompt,
-            verdict_suffix=verdict_suffix,
-            option_variants=(y_var, n_var),
-            _observations=observations,
+        observations: list[_PrefillObservation] = []
+        probabilities = self._binary_probabilities(
+            prompts, system_prompt=system_prompt, verdict_suffix=verdict_suffix, yes_variants=y_var, no_variants=n_var,
+            _observations=observations, _gdn_state_mode="fp32", _pin_singleton_bf16=True,
         )
-        probabilities = [float(min(1.0, max(0.0, row[0]))) for row in rows]
-        if profile is None:
-            return probabilities
-
         eng = self._engine
         model_dir = getattr(eng, "model_dir", None)
         if model_dir is not None:
@@ -792,12 +811,15 @@ class GenRMScorer:
             observed = observations[i] if observations else None
             fingerprint = None
             if model_dir is not None and observed is not None and observed.modes is not None:
-                fingerprint = dict(_binary_fingerprint(Path(model_dir), observed.batch_size, template, observed.modes))
+                fingerprint = dict(_binary_fingerprint(
+                    Path(model_dir), observed.batch_size, template, observed.modes, observed.gdn_metal,
+                ))
             p = min(1.0 - 1e-9, max(1e-9, probability))
             score = math.log(p / (1.0 - p))
-            decision = profile.decide(score, fingerprint=fingerprint)
+            decision = profile.decide(score, fingerprint=fingerprint, behaviour_digest=behaviour_digest)
             setup_action = None
-            if decision.reason not in (None, "noise_band", "confidence_margin") and decision.refit_command is None:
+            if (decision.reason not in (None, "noise_band", "confidence_margin") and decision.refit_command is None
+                    and profile._setup_evidence(fingerprint, behaviour_digest)[0] is not None):
                 setup_action = _SETUP_RECOVERY
             results.append(GenRMBinaryResult(
                 probability, score, *decision, fingerprint, observed.token_count if observed else None, setup_action,
@@ -813,17 +835,30 @@ class GenRMScorer:
         verdict_suffix: str = _VERDICT_SUFFIX,
         profile: CalibrationProfile | None = None,
     ) -> list[float] | list[GenRMBinaryResult]:
-        """Score RAGTruth items for factual faithfulness using calibrated Yes/No logprobs."""
+        """Return P(Yes) for RAGTruth items, or forward to the verdict method."""
+        if profile is not None:
+            return self.decide_ragtruth_faithfulness(
+                items, profile=profile, max_context_chars=max_context_chars,
+                system_prompt=system_prompt, verdict_suffix=verdict_suffix,
+            )
         prompts = [format_ragtruth_prompt(it, max_context_chars=max_context_chars) for it in items]
-        if profile is None:
-            return self.score_yes_no_logprob(prompts, system_prompt=system_prompt, verdict_suffix=verdict_suffix)
-        return self._score_binary(
+        return self.score_yes_no_logprob(prompts, system_prompt=system_prompt, verdict_suffix=verdict_suffix)
+
+    def decide_ragtruth_faithfulness(
+        self, items: Sequence[Mapping[str, Any]], *, profile: CalibrationProfile,
+        max_context_chars: int = _RAGTRUTH_CONTEXT_CHARS, system_prompt: str = RAGTRUTH_GENRM_SYSTEM,
+        verdict_suffix: str = _VERDICT_SUFFIX, behaviour_digest: str | None = None,
+    ) -> list[GenRMBinaryResult]:
+        """Score and decide RAGTruth items through the pinned binary path."""
+        prompts = [format_ragtruth_prompt(it, max_context_chars=max_context_chars) for it in items]
+        return self._binary_decisions(
             prompts,
             system_prompt=system_prompt,
             verdict_suffix=verdict_suffix,
             profile=profile,
             template_text=format_ragtruth_prompt(context="context", query="query", response="response"),
             context_chars=max_context_chars,
+            behaviour_digest=behaviour_digest,
         )
 
     def score_pairwise_swap_invariant(
