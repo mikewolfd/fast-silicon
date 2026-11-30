@@ -80,3 +80,24 @@ B.5 used four fresh processes in A-B-B-A order under one hardware lock. A is the
 | A | 57.40 | 6.750 | 7.216 |
 
 Pointwise throughput was 0.997 times the baseline with observed pairwise ratios 0.996–0.997. The speed floor was 0.90 times and the memory ceiling was the batch-8 peak. Gate B.5 **PASS**.
+
+## Independent-review recheck
+
+The repaired pointwise path reproduced all 600 tier-1 scores and verdicts under MLX 0.32.5 in two fresh processes, grouped and shuffled alone. Both captures also matched the earlier results. The grouped and shuffled arms took 365.907 and 363.976 seconds, with peak MLX allocations of 4.437 and 4.434 GB. A separate 96-item MLX 0.32.4 replay reproduced all 96 earlier scores and verdicts, giving a one-sided 95% upper bound of 3.07% for a differing item under independent sampling. The 1,488 fresh items retain their original paired results.
+
+A deliberate pack-budget reduction on eight fit items reproduced the plain prefill path. All eight calls reported `budget_fallback` and returned `uncertain` with recovery instructions. Absolute log-odds movement reached 0.25003 in the paired full probe and 0.37489 in its separate eight-item smoke. The probe simulates the budget refusal without raising system memory pressure.
+
+The two existing rerank fusion paths, the category 1 reranker, the category 2 groundedness and listwise paths, and the explicit CLI each matched the previous implementation on nine saved queries, with up to 12 candidates per rerank query. Scores, picks, and ordering matched exactly. The CLI comparison used the `int8_blk32` state override in both arms. These control queries check compatibility and provide no new accuracy estimate.
+
+The 96-item A-B-B-A timing recheck used item digest `81a143853d53bbce52252975f332db682620751e2fd4ec82974cb8570b43120e`. Both repeats of each call shape produced identical item records.
+
+| Leg | Scoring seconds | Peak MLX allocation (GB) | Peak physical footprint (GB) |
+| --- | ---: | ---: | ---: |
+| A | 57.588 | 6.750 | 7.237 |
+| B, repaired | 58.054 | 4.408 | 4.877 |
+| B, repaired | 57.898 | 4.408 | 4.895 |
+| A | 57.556 | 6.750 | 7.220 |
+
+The repaired scorer sustained 0.993 times baseline throughput, with paired ratios of 0.992–0.994. It stayed above the 0.90 throughput gate and below the batch-8 memory peak. The repeat timing took 255.670 seconds of lock time including both smoke runs. All review rechecks used 1,630.470 seconds of lock time including the first legacy smoke, which stopped when its harness parsed human-readable CLI output as JSON. The retry selected JSON output and finished normally.
+
+The repaired M5 CPU comparison matched all 737 shared tests at the repaired A branch point, with four new tests passing. The four existing failures retained the same test names. The repaired M4 Pro CPU comparison is owed because the machine remained below the available-memory threshold during the allowed check window. The model comparison on that chip was skipped by owner decision.
