@@ -295,12 +295,10 @@ def test_normalize_choice_probs_and_raw_logit_scorers() -> None:
     assert _normalize_choice_probs([float("nan"), float("-inf")], 2) == [0.5, 0.5]
 
 
-def test_score_next_token_logprobs_mlx_chunked_and_vocab_remap_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def fake_mlx_array(monkeypatch):
     import sys
-    import threading
-    from types import ModuleType, SimpleNamespace
-
-    from fast_decision_models.genrm import score_next_token_logprobs_mlx
+    from types import ModuleType
 
     class _FakeArray:
         def __init__(self, data) -> None:
@@ -334,16 +332,28 @@ def test_score_next_token_logprobs_mlx_chunked_and_vocab_remap_cpu(monkeypatch: 
     fake_mlx_pkg.core = fake_mx  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "mlx", fake_mlx_pkg)
     monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+    return _FakeArray
+
+
+def test_score_next_token_logprobs_mlx_chunked_and_vocab_remap_cpu(fake_mlx_array) -> None:
+    import threading
+    from types import SimpleNamespace
+
+    from fast_decision_models.genrm import score_next_token_logprobs_mlx
+
+    _FakeArray = fake_mlx_array
 
     # Part A: empty sequence [] + short [1, 2] + long >512 sequence across chunk boundary.
     seen_chunks: list[tuple[int, list[int] | None]] = []
+    seen_batches: list[int] = []
 
     class _FakeChunkModel:
         vocab_remap = None
         has_full_vocab_fallback = False
 
-        def make_cache(self, *, kv_step: int, kv_i8: bool, batch_size: int, gdn_state_mode: str):
-            assert gdn_state_mode == "fp32"
+        def make_cache(self, *, kv_step: int, kv_i8: bool, batch_size: int, gdn_state_mode: str = "auto"):
+            assert gdn_state_mode == "auto"
+            seen_batches.append(batch_size)
             return {"kv_step": kv_step, "kv_i8": kv_i8, "batch_size": batch_size}
 
         def forward_hidden(self, inp, cache, *, valid_token_scale=None, valid_lengths=None, **_kw):
@@ -385,6 +395,9 @@ def test_score_next_token_logprobs_mlx_chunked_and_vocab_remap_cpu(monkeypatch: 
     assert res_chunk[1][0] > 0.99  # empty [] padded with eos_token_id=9
     assert res_chunk[2][0] > 0.99  # short [1, 2] finished in chunk 1 while long_seq continued
     assert any(c_len == 88 for c_len, _ in seen_chunks)
+    seen_batches.clear()
+    score_next_token_logprobs_mlx(eng_chunk, [[1], [2]], [[10], [20]])
+    assert seen_batches == [1, 1]
 
     # Part B: vocab_remap prunes candidate token 20 -> -1; falls back to project_logits(..., full_vocab=True).
     full_vocab_calls: list[bool] = []
@@ -410,6 +423,73 @@ def test_score_next_token_logprobs_mlx_chunked_and_vocab_remap_cpu(monkeypatch: 
     res_remap = score_next_token_logprobs_mlx(eng_remap, [[1, 2]], [[10], [20]], batch_size=2)
     assert full_vocab_calls == [True]
     assert res_remap[0][1] > 0.99
+
+
+def test_profile_reads_actual_cache_and_prefill_on_each_prompt(fake_mlx_array, monkeypatch) -> None:
+    import threading
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from fast_decision_models.calibration import CalibrationProfile
+    from fast_shared import hw_check
+
+    monkeypatch.setattr(hw_check, "probe_host_hardware", lambda: {
+        "chip_family": "M5", "mlx_version": "0.32.5", "macos_build": "test",
+        "mlx_enable_tf32": False, "mlx_metal_no_nax": False,
+    })
+
+    class Model:
+        stats = dict(enabled=True, allow_w8a8=False, w4_calls=9, w8_calls=0, budget_skips=4, max_pack_bytes=42)
+
+        def mpp_linear_stats(self):
+            return dict(self.stats)
+
+        def make_cache(self, *, kv_i8, gdn_state_mode="auto", **_kwargs):
+            assert gdn_state_mode == "fp32"
+            assert kv_i8 is False
+            return [SimpleNamespace(state_mode="int8_blk32", kv_mode="bf16")]
+
+        def forward_hidden(self, inp, cache, **_kwargs):
+            # The accelerated and fallback calls deliberately share one outer scoring call.
+            selector = int(np.asarray(inp)[0, 0])
+            if selector == 1:
+                self.stats["w4_calls"] += 2
+            elif selector == 2:
+                self.stats["budget_skips"] += 1
+            return fake_mlx_array(np.zeros((*inp.shape, 1)))
+
+        def project_logits(self, hidden):
+            return fake_mlx_array(np.zeros((*hidden.shape[:2], 128)))
+
+    tok = _MockChoiceTokenizer()
+    tok.eos_token_id = 9
+    tok.encode_chat = lambda prompt, **_kwargs: [1 if "First" in prompt else 2 if "Second" in prompt else 3]
+    engine = SimpleNamespace(
+        _lock=threading.Lock(), model=Model(), tokenizer=tok, _resolve_kv_i8=lambda *_: "q4_quarot",
+        model_dir=Path("models--demo--qwen/snapshots/fixture"),
+    )
+    scorer = GenRMScorer(engine=engine)
+    profile = CalibrationProfile("toy", "grounded", "platt", threshold=0.0)
+    rows = scorer.score_yes_no_logprob(["First", "Second", "Third"], profile=profile)
+    fingerprints = [row.fingerprint for row in rows]
+    assert [r["state_precision"] for r in fingerprints] == ["int8_blk32"] * 3
+    assert [r["cache_precision"] for r in fingerprints] == ["bf16"] * 3
+    assert [r["prefill_mode"] for r in fingerprints] == ["w4a8", "budget_fallback", "default"]
+    assert all("mpp_pack_bytes" not in r for r in fingerprints)
+
+
+def test_builtin_profile_pins_chip_and_reports_runtime_drift() -> None:
+    from fast_decision_models.genrm import load_ragtruth_profile
+
+    profile = load_ragtruth_profile()
+    setup = dict(profile.fingerprint)
+    assert setup["chip_family"] == "M5"
+    assert setup["macos_build"] and setup["fast_qwen3_code_sha256"]
+    assert isinstance(setup["mlx_enable_tf32"], bool)
+    assert profile.decide(2.0, fingerprint={**setup, "chip_family": "M4 Pro"}).reason == "chip family M4 Pro not verified"
+    assert profile.decide(2.0, fingerprint={**setup, "macos_build": "different"}).verdict == "uncertain"
+    assert profile.decide(2.0, fingerprint={**setup, "mlx_enable_tf32": not setup["mlx_enable_tf32"]}).verdict == "uncertain"
+    assert profile.refit_command is None
 
 
 def test_groundedness_profile_keeps_raw_score_and_reports_uncertainty_cpu() -> None:

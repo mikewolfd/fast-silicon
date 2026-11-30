@@ -1037,7 +1037,7 @@ class GenRMRerankFusion:
                 return sc
             from fast_decision_models.genrm import GenRMScorer
 
-            sc = GenRMScorer()
+            sc = GenRMScorer(batch_size=8)
             self._scorer = sc
             self._owns_scorer = True
             return sc
@@ -1056,7 +1056,7 @@ class GenRMRerankFusion:
                 )
             from fast_decision_models.genrm import GenRMScorer
 
-            return GenRMScorer(engine=obj)
+            return GenRMScorer(engine=obj, batch_size=8)
         if tok is not None and hasattr(obj, "model"):
             raise TypeError(
                 f"GenRMRerankFusion engine wrapper requires tokenizer.encode_chat, got {type(obj).__name__!r}"

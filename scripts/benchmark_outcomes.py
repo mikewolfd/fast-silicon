@@ -1183,7 +1183,7 @@ def _run_cat1_worker(
 
                 reranker_obj = (
                     GenRMRerankFusion(
-                        scorer_factory=lambda: _Cat1GenRMScorer(local_files_only=local_files_only),
+                        scorer_factory=lambda: _Cat1GenRMScorer(batch_size=8, local_files_only=local_files_only),
                         max_rerank=int(getattr(extra, "cat1_rerank_top_k", 12)),
                         prior_weight=0.35,
                         deduplicate_labels=True,

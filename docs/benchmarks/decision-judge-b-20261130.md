@@ -1,6 +1,6 @@
 # Pointwise groundedness judge on the base M5
 
-PASS. Qwen3.5-4B-OptiQ-4bit scored each item by itself, using a 32-bit recurrent state, a bfloat16 key/value cache, and the Metal prefill path with 4-bit weights and 8-bit activations in 512-token chunks. The checkpoint revision is `4d4b423e71999777417dd587f429c9ad06e15dc0`. The verified combinations are the base M5 with MLX 0.32.5 or 0.32.4 on macOS 27.2.1.
+Qwen3.5-4B-OptiQ-4bit scored each item by itself, using a 32-bit recurrent state, a bfloat16 key/value cache, and the Metal prefill path with 4-bit weights and 8-bit activations in 512-token chunks. The checkpoint revision is `4d4b423e71999777417dd587f429c9ad06e15dc0`. Those measurements used the base M5, MLX 0.32.5 or 0.32.4, and macOS 27.2.1 build `26B131`. The profile matches recorded setup fields. Package F owns the separate synthetic behavior check.
 
 The threshold maximizes balanced binary F1 on the RAGTruth dev pool under MLX 0.32.5. The cut is -0.49960332 log-odds. Half the largest difference between paired fit scores plus one score step gives a 0.37495057 noise band. The separate default confidence margin is 0.50005551. The fit target was 75% coverage. The rule was fixed before reading tier-1 and fresh remainder labels for scoring. The fit rule SHA-256 is `9dbae882ee1d986e468a7c5681d717557123cbc79f447425e524417a21f395d5`.
 
@@ -12,11 +12,13 @@ The threshold maximizes balanced binary F1 on the RAGTruth dev pool under MLX 0.
 
 The two evaluation splits share source passages. Both are passage-disjoint from the fit pool. Tier-1 is a regression set used in earlier runs. The fresh remainder records an additional check on distinct responses.
 
+The frozen rule preceded the first test. The accuracy gate script was last saved at 00:21:33 EST, after the first test output at 00:17:33 EST. The rule file and its digest stayed fixed.
+
 ## Score and verdict stability
 
 - **B.1.** Two fresh MLX 0.32.5 processes produced identical score and probability bits for all 600 tier-1 items. One process received the full collection. The other received the same items individually in shuffled order. Zero differing items gives a one-sided 95% upper bound of 0.50% under independent item sampling.
 - **B.2.** Cross-version emitted yes/no flips with the noise band were 0/600 [0.00%, 0.64%] on tier-1 and 0/1,488 [0.00%, 0.26%] on the fresh remainder. Maximum paired score differences were 0.499908 and 0.624938 log-odds on those respective sets.
-  Across the 2,088 items, the one-sided 95% upper bound is 0.143% under independent item sampling.
+  The one-sided 95% upper bound is 0.143% under independent item sampling. Both sets share all 348 source passages. Treating each passage as the unit gives 0/348 and a one-sided upper bound of 0.86% under independent passage sampling. Four of 1,488 fresh items exceeded the largest fit spread (0.624938 versus 0.499901). Using half the fit spread alone would have allowed 2/1,488 flips [0.04%, 0.49%]. The added 0.125 score step brought that result to zero.
 - **B.3.** Replaying the batch-8 and batch-1 tier-1 captures with the fitted threshold and band gave 0/600 [0.00%, 0.64%] emitted flips. Capture digests appear in [the profile replay receipt](decision-profile-a-20261130.md).
 - **B.6.** M4 Pro model measurement was skipped by owner decision.
 
@@ -47,7 +49,24 @@ Coverage is the share of all items that received a yes or no. Accuracy uses the 
 | Fresh remainder | 0.32.4 | 75% fit target (default) | 983/1,110 (88.56%, [86.55%, 90.30%]) | 1,110/1,488 (74.60%, [72.32%, 76.74%]) |
 | Fresh remainder | 0.32.4 | 70% fit coverage target | 926/1,030 (89.90%, [87.91%, 91.60%]) | 1,030/1,488 (69.22%, [66.83%, 71.51%]) |
 
-Gate B.4 requires at least 86% accuracy and 85% coverage on tier-1 and at least 83% accuracy and 82% coverage on the fresh remainder using the noise band. Result **PASS**. The added margins trade coverage for accuracy using settings chosen on the fit pool alone.
+The B.4 accuracy and coverage floors are 86% and 85% on tier-1 and 83% and 82% on the fresh remainder. The noise-band-only setting meets both floors on both MLX versions. The shipped confidence margin meets the accuracy floors and falls below the original coverage floors. The owner's selected operating range is 70% to 80% coverage, so the default margin stands.
+
+On 0.32.5, the default yields 89.30% accuracy at 76.33% coverage on tier-1 and 88.36% at 74.46% on fresh responses. The latter estimate is slightly below the owner's approximately 89% to 91% target. At the noise-only setting, fresh accuracy is 84.40% at 90.05% coverage, 3.77 points below tier-1 and below the plan's overall goal of 86% while answering about nine in ten. The table gives both configurations and their intervals.
+
+## Scope after review
+
+The verdict path measures cache and recurrent-state precision from the caches it used. Existing engine counters record the prefill kernels and memory-budget fallbacks for each call. The saved profile checks the detected chip family, MLX version and launch settings, macOS build, and the digest of the Qwen engine source. The pack budget varies with RAM and stays outside the setup comparison. The chunk bound in the fingerprint comes from the same constant as the scheduler.
+
+If setup differs, the result tells the caller to restore the recorded setup or supply a profile verified for the current setup. The shipped profile has no refit command. The refit CLI and the 32-item behavior digest belong to F.
+
+| Caller | Resolution |
+| --- | --- |
+| `score_yes_no_logprob` and `score_ragtruth_faithfulness` with a profile | Pointwise by default, explicit fp32 state and bfloat16 cache for a one-item call, with observed setup recorded |
+| Plain calls, including listwise and pairwise scoring | Preserve the caller's batch size and the earlier automatic cache and recurrent-state resolution. Pointwise remains the scorer's public default. |
+| `GenRMRerankFusion` owning a scorer or wrapping a compatible engine | Explicit batch 8 with the old cache and recurrent-state resolution. An injected scorer keeps its own settings. |
+| Category 1 benchmark reranker | Explicit batch 8 with the old cache and recurrent-state resolution |
+| Category 2 benchmark judge | Uses `--batch-docs` as before, with automatic cache and recurrent-state resolution |
+| Explicit `decision-models score --backend genrm` | One actual prompt. The legacy environment override for the recurrent state works. |
 
 ## Speed and memory
 

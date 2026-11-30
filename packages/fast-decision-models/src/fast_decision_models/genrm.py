@@ -35,6 +35,8 @@ DEFAULT_YES_VARIANTS: tuple[str, ...] = (" Yes", " yes", "Yes", "yes")
 DEFAULT_NO_VARIANTS: tuple[str, ...] = (" No", " no", "No", "no")
 _VERDICT_SUFFIX = "Faithful (Yes or No):"
 _RAGTRUTH_CONTEXT_CHARS = 8000
+_PREFILL_CHUNK_TOKENS = 512
+_SETUP_RECOVERY = "Restore the profile's recorded setup or supply a profile verified for this setup."
 
 
 # Fitted on the passage-disjoint RAGTruth dev pool.
@@ -54,13 +56,16 @@ RAGTRUTH_GENRM_PROFILE: dict[str, Any] = {
         "cache_precision": "bf16",
         "prefill_mode": "w4a8",
         "prefill_chunk_tokens": 512,
-        "mpp_pack_bytes": 7215545057,
+        "fast_qwen3_code_sha256": "63105b44a7d7e113c59295a218d8e5fc068051c5ad549a0c24221558ad11559b",
         "model_id": "mlx-community/Qwen3.5-4B-OptiQ-4bit",
         "model_revision": "4d4b423e71999777417dd587f429c9ad06e15dc0",
         "backend": "fast-qwen3-mlx",
         "batch_size": 1,
         "template_digest": "3b68250a5987a926dcf1141ede3d406c1807a9546d30c8bca7eb60ffe42fa87c",
+        "macos_build": "26B131",
         "mlx_version": "0.32.5",
+        "mlx_enable_tf32": True,
+        "mlx_metal_no_nax": False,
         "chip_family": "M5"
     },
     "verified_on": [
@@ -83,8 +88,7 @@ RAGTRUTH_GENRM_PROFILE: dict[str, Any] = {
         "accuracy_on_answered": 0.8932461873638344,
         "flips": 0
     },
-    "on_mismatch": "uncertain",
-    "refit_command": "decision-models refit --backend genrm --fit-file FIT.jsonl --output PROFILE.json"
+    "on_mismatch": "uncertain"
 }
 
 
@@ -108,13 +112,36 @@ class GenRMBinaryResult:
     refit_command: str | None
     fingerprint: Mapping[str, object] | None
     token_count: int | None
+    setup_action: str | None = None
+
+
+@dataclass(frozen=True)
+class _PrefillObservation:
+    token_count: int
+    batch_size: int = 0
+    modes: tuple[str, str, str] | None = None
+
+
+@lru_cache(maxsize=1)
+def _qwen_code_digest() -> str:
+    from hashlib import sha256
+    from importlib.util import find_spec
+
+    spec = find_spec("fast_qwen3")
+    if spec is None or spec.origin is None:
+        return "unavailable"
+    root = Path(spec.origin).parent
+    digest = sha256()
+    for path in sorted(root.rglob("*.py")):
+        digest.update(path.relative_to(root).as_posix().encode() + b"\0" + sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
 
 
 @lru_cache(maxsize=16)
 def _binary_fingerprint(
-    model_dir: Path, batch_size: int, template: str, state_precision: str, cache_precision: str,
-    prefill_mode: str, mpp_pack_bytes: int,
+    model_dir: Path, batch_size: int, template: str, modes: tuple[str, str, str],
 ) -> dict[str, object]:
+    state_precision, cache_precision, prefill_mode = modes
     slug = model_dir.parent.parent.name
     is_snapshot = model_dir.parent.name == "snapshots" and slug.startswith("models--")
     return runtime_fingerprint(
@@ -122,8 +149,24 @@ def _binary_fingerprint(
         model_revision=model_dir.name if is_snapshot else "unverified",
         backend="fast-qwen3-mlx", batch_size=batch_size, template=template,
         state_precision=state_precision, cache_precision=cache_precision, prefill_mode=prefill_mode,
-        prefill_chunk_tokens=512, mpp_pack_bytes=mpp_pack_bytes,
+        prefill_chunk_tokens=_PREFILL_CHUNK_TOKENS, fast_qwen3_code_sha256=_qwen_code_digest(),
     )
+
+
+def _prefill_modes(
+    cache: Sequence[Any], before: Mapping[str, Any], after: Mapping[str, Any],
+) -> tuple[str, str, str] | None:
+    state, kv = ("+".join(sorted({getattr(layer, attr) for layer in cache if hasattr(layer, attr)}))
+                 for attr in ("state_mode", "kv_mode"))
+    if not state or not kv:
+        return None
+    if after.get("enabled") and any(key not in after or key not in before for key in ("w4_calls", "w8_calls", "budget_skips")):
+        return None
+    if after.get("budget_skips", 0) > before.get("budget_skips", 0):
+        return state, kv, "budget_fallback"
+    modes = [mode for key, mode in (("w4_calls", "w4a8"), ("w8_calls", "w8a8"))
+             if after.get(key, 0) > before.get(key, 0)]
+    return state, kv, "_".join(modes) or "default"
 
 
 @dataclass(frozen=True)
@@ -307,7 +350,7 @@ def score_next_token_logprobs_mlx(
     candidate_groups: Sequence[Sequence[int]],
     *,
     batch_size: int = 1,
-    _run: dict[str, Any] | None = None,
+    _observations: list[_PrefillObservation] | None = None,
 ) -> list[list[float]]:
     """Run batched prefill-only forward passes on ``FastQwen3Engine`` and return option probabilities."""
     if not prompt_id_seqs:
@@ -355,6 +398,7 @@ def score_next_token_logprobs_mlx(
     results: list[list[float]] = [[1.0 / float(n_groups)] * n_groups for _ in range(n)]
     eff_bs = max(1, int(batch_size))
 
+    read_mpp = getattr(engine.model, "mpp_linear_stats", None) if _observations is not None else None
     with engine._lock:
         for start in range(0, n, eff_bs):
             idxs = order[start : start + eff_bs]
@@ -368,11 +412,10 @@ def score_next_token_logprobs_mlx(
             padded = [s + [pad_id] * (max_len - len(s)) for s in seqs]
 
             kv_alloc = max(256, min(512, max_len + 8))
-            use_kvi8 = engine._resolve_kv_i8(b_sz, max_len + 8)
-            cache = engine.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8, batch_size=b_sz, gdn_state_mode="fp32")
-            if _run is not None:
-                for key, attr in (("state_precision", "state_mode"), ("cache_precision", "kv_mode")):
-                    _run.setdefault(key, set()).update(getattr(layer, attr) for layer in cache if hasattr(layer, attr))
+            use_kvi8 = False if _observations is not None and b_sz == 1 else engine._resolve_kv_i8(b_sz, max_len + 8)
+            state_arg = {"gdn_state_mode": "fp32"} if _observations is not None else {}
+            cache = engine.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8, batch_size=b_sz, **state_arg)
+            mpp_before = read_mpp() if callable(read_mpp) else None
 
             if any_ragged:
                 valid_2d = np.zeros((b_sz, max_len, 1), dtype=np.float32)
@@ -384,7 +427,7 @@ def score_next_token_logprobs_mlx(
                 valid_scale = None
                 valid_lens_mx = None
 
-            if max_len <= 512:
+            if max_len <= _PREFILL_CHUNK_TOKENS:
                 inp = mx.array(padded, dtype=mx.int32)
                 h = engine.model.forward_hidden(
                     inp,
@@ -401,8 +444,8 @@ def score_next_token_logprobs_mlx(
                     cur_h = h[:, -1, :]
             else:
                 slot_h: list[mx.array | None] = [None] * b_sz
-                for c0 in range(0, max_len, 512):
-                    c1 = min(max_len, c0 + 512)
+                for c0 in range(0, max_len, _PREFILL_CHUNK_TOKENS):
+                    c1 = min(max_len, c0 + _PREFILL_CHUNK_TOKENS)
                     inp_c = mx.array([row[c0:c1] for row in padded], dtype=mx.int32)
                     chunk_has_pad = any_ragged and (c1 > min_len)
                     v_sc_c = valid_scale[:, c0:c1, :] if (chunk_has_pad and valid_scale is not None) else None
@@ -432,6 +475,10 @@ def score_next_token_logprobs_mlx(
                 logits_2d = engine.model.project_logits(cur_h[:, None, :])[:, 0, :]
             sub_logits = mx.take(logits_2d, cand_mx, axis=-1).astype(mx.float32)
             mx.eval(sub_logits)
+            if _observations is not None and mpp_before is not None:
+                modes = _prefill_modes(cache, mpp_before, read_mpp())
+                for i in idxs:
+                    _observations[i] = _PrefillObservation(len(prompt_id_seqs[i]), b_sz, modes)
             sub_np = np.asarray(sub_logits, dtype=np.float64)
 
             for r, orig_i in enumerate(idxs):
@@ -631,7 +678,7 @@ class GenRMScorer:
                     model_dir=self._model_dir,
                     default_mode="auto",
                     default_enable_thinking=False,
-                    kv_i8=False if self.batch_size == 1 else "auto",
+                    kv_i8="auto",
                     local_files_only=self.local_files_only,
                     warmup=True,
                 )
@@ -647,7 +694,7 @@ class GenRMScorer:
         system_prompt: str | None = None,
         verdict_suffix: str = "Answer:",
         option_variants: Sequence[Sequence[str]] | None = None,
-        _run: dict[str, Any] | None = None,
+        _observations: list[_PrefillObservation] | None = None,
     ) -> list[list[float]]:
         """Score each prompt over ``option_labels`` via 1-pass prefill next-token logprobs."""
         k = len(option_labels)
@@ -684,15 +731,15 @@ class GenRMScorer:
             tok.encode_chat(p, system_prompt=system_prompt, enable_thinking=False) + suffix_ids
             for p in prompt_list
         ]
-        if _run is not None:
-            _run["token_counts"] = [len(seq) for seq in full_seqs]
+        if _observations is not None:
+            _observations.extend(_PrefillObservation(len(seq)) for seq in full_seqs)
 
         custom_fn = getattr(eng, "score_next_token_logprobs", None)
         if callable(custom_fn):
             raw_rows = custom_fn(full_seqs, cand_groups, batch_size=self.batch_size)
         else:
             raw_rows = score_next_token_logprobs_mlx(
-                eng, full_seqs, cand_groups, batch_size=self.batch_size, _run=_run,
+                eng, full_seqs, cand_groups, batch_size=self.batch_size, _observations=_observations,
             )
         return [_normalize_choice_probs(row, k) for row in raw_rows]
 
@@ -705,50 +752,55 @@ class GenRMScorer:
         yes_variants: Sequence[str] | None = None,
         no_variants: Sequence[str] | None = None,
         profile: CalibrationProfile | None = None,
-        _template: tuple[str, int] = ("input", 0),
     ) -> list[float] | list[GenRMBinaryResult]:
         """Return P(Yes), or apply the supplied profile in log-odds units."""
+        return self._score_binary(
+            prompts, system_prompt=system_prompt, verdict_suffix=verdict_suffix, profile=profile,
+            yes_variants=yes_variants, no_variants=no_variants,
+        )
+
+    def _score_binary(
+        self, prompts: Sequence[str], *, system_prompt: str | None, verdict_suffix: str,
+        profile: CalibrationProfile | None, yes_variants: Sequence[str] | None = None,
+        no_variants: Sequence[str] | None = None, template_text: str = "input", context_chars: int = 0,
+    ) -> list[float] | list[GenRMBinaryResult]:
         if not prompts:
             return []
         y_var = list(self.yes_variants if yes_variants is None else yes_variants)
         n_var = list(self.no_variants if no_variants is None else no_variants)
-        run: dict[str, Any] | None = {} if profile is not None else None
+        observations: list[_PrefillObservation] | None = [] if profile is not None else None
         rows = self.score_choice_logprob(
             prompts,
             ("Yes", "No"),
             system_prompt=system_prompt,
             verdict_suffix=verdict_suffix,
             option_variants=(y_var, n_var),
-            _run=run,
+            _observations=observations,
         )
         probabilities = [float(min(1.0, max(0.0, row[0]))) for row in rows]
-        if profile is None or run is None:
+        if profile is None:
             return probabilities
 
         eng = self._engine
-        fingerprint = None
-        mpp_stats = getattr(getattr(eng, "model", None), "mpp_linear_stats", None)
-        if run.get("cache_precision") and getattr(eng, "model_dir", None) is not None and callable(mpp_stats):
-            stats = mpp_stats()
-            prefill = "default"
-            if stats["enabled"]:
-                prefill = "w4a8_w8a8" if stats["allow_w8a8"] else "w4a8"
-            template_text, context_chars = _template
+        model_dir = getattr(eng, "model_dir", None)
+        if model_dir is not None:
             template_ids = eng.tokenizer.encode_chat(template_text, system_prompt=system_prompt, enable_thinking=False)
             suffix_ids = eng.tokenizer.encode(verdict_suffix, add_special_tokens=False)
             template = json.dumps([template_ids + suffix_ids, y_var, n_var, context_chars], separators=(",", ":"))
-            fingerprint = dict(_binary_fingerprint(
-                Path(eng.model_dir), self.batch_size, template, "+".join(sorted(run["state_precision"])),
-                "+".join(sorted(run["cache_precision"])), prefill, int(stats.get("max_pack_bytes", 0)),
-            ))
-        token_counts = run.get("token_counts", [None] * len(probabilities))
         results = []
-        for probability, token_count in zip(probabilities, token_counts, strict=True):
+        for i, probability in enumerate(probabilities):
+            observed = observations[i] if observations else None
+            fingerprint = None
+            if model_dir is not None and observed is not None and observed.modes is not None:
+                fingerprint = dict(_binary_fingerprint(Path(model_dir), observed.batch_size, template, observed.modes))
             p = min(1.0 - 1e-9, max(1e-9, probability))
             score = math.log(p / (1.0 - p))
             decision = profile.decide(score, fingerprint=fingerprint)
+            setup_action = None
+            if decision.reason not in (None, "noise_band", "confidence_margin") and decision.refit_command is None:
+                setup_action = _SETUP_RECOVERY
             results.append(GenRMBinaryResult(
-                probability, score, *decision, fingerprint, token_count,
+                probability, score, *decision, fingerprint, observed.token_count if observed else None, setup_action,
             ))
         return results
 
@@ -763,12 +815,15 @@ class GenRMScorer:
     ) -> list[float] | list[GenRMBinaryResult]:
         """Score RAGTruth items for factual faithfulness using calibrated Yes/No logprobs."""
         prompts = [format_ragtruth_prompt(it, max_context_chars=max_context_chars) for it in items]
-        return self.score_yes_no_logprob(
+        if profile is None:
+            return self.score_yes_no_logprob(prompts, system_prompt=system_prompt, verdict_suffix=verdict_suffix)
+        return self._score_binary(
             prompts,
             system_prompt=system_prompt,
             verdict_suffix=verdict_suffix,
             profile=profile,
-            _template=(format_ragtruth_prompt(context="context", query="query", response="response"), max_context_chars),
+            template_text=format_ragtruth_prompt(context="context", query="query", response="response"),
+            context_chars=max_context_chars,
         )
 
     def score_pairwise_swap_invariant(
