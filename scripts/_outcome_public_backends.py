@@ -2810,7 +2810,8 @@ def build_public_llm_adapter(
         model, processor = mlx_vlm.load(str(snap))
         tok = getattr(processor, "tokenizer", processor)
         # The outcome runner's batch policy (`_outcome_llm_batch`) chooses and caps the batch per category; this adapter
-        # chunks by the batch it is given and reports it back, so no clamp here can override that policy unseen.
+        # chunks by the batch it is given and reports that limit and the largest chunk it ran, so no clamp here can
+        # override the policy unseen.
         default_bsz = max(1, int(batch_size))
 
         def _gen_g4(
@@ -2837,8 +2838,10 @@ def build_public_llm_adapter(
             reasons: list[str] = []
             ids_list: list[list[int]] = []
             tot_comp = 0
+            largest = 0
             for i in range(0, len(fmts), eff_bsz):
                 sub = fmts[i : i + eff_bsz]
+                largest = max(largest, len(sub))
                 if len(sub) > 1 and hasattr(mlx_vlm, "batch_generate"):
                     rb = mlx_vlm.batch_generate(model, processor, prompts=sub, max_tokens=max_tokens, verbose=False)
                     if hasattr(mx, "synchronize"):
@@ -2861,7 +2864,12 @@ def build_public_llm_adapter(
                     ids_list.append(tids)
                     tot_comp += len(tids)
                     reasons.append("length" if len(tids) >= max_tokens - 1 else "stop")
-            return texts, reasons, ids_list, {"completion_tokens": tot_comp, "mask_fallbacks": 0, "batch_size": eff_bsz}
+            return texts, reasons, ids_list, {
+                "completion_tokens": tot_comp,
+                "mask_fallbacks": 0,
+                "batch_size": eff_bsz,
+                "largest_batch_used": largest,
+            }
 
         return PublicLlmAdapter(default_label="mlx_vlm_4bit", generate_fn=_gen_g4)
 

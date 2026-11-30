@@ -163,17 +163,19 @@ def test_required_generation_grammar_failure_identifies_the_item() -> None:
 def test_outcome_llm_batch_policy_by_host_engine_and_category() -> None:
     pick = _load_script("outcome_batch_policy", "benchmark_outcomes.py")._outcome_llm_batch
     gemma_pair = ("fast-gemma4", "public-gemma4")
-    # Under 36 GB (docs/benchmarks/m5-runner-batch-20261129.json): fast-gemma4 128; stock 32 on Cat 3, 64 on Cat 4.
-    for gb in (24.0, 28.5, 35.9):
+    # 20 GB up to 36 GB (receipt docs/benchmarks/m5-runner-batch-20261129.json, measured on the 24 GB M5 only):
+    # fast-gemma4 128; stock 32 on Cat 3, 64 on Cat 4.
+    for gb in (20.0, 23.9, 24.0, 28.5, 35.9):
         assert [pick("fast-gemma4", cat, gb, None) for cat in (3, 4)] == [128, 128]
         assert [pick("public-gemma4", cat, gb, None) for cat in (3, 4)] == [32, 64]
-    # 36 GB and more were not measured and keep 64; a failed memory probe (0) keeps 32.
+    # Unmeasured hosts keep their earlier defaults: 64 at 36 GB or more; 32 under 20 GB and with a failed probe (0).
     for gb in (36.0, 48.0, 128.0):
         assert {pick(pkg, cat, gb, None) for pkg in gemma_pair for cat in (3, 4)} == {64}
-    assert {pick(pkg, cat, 0.0, None) for pkg in gemma_pair for cat in (3, 4)} == {32}
-    # An explicit --batch-size wins; only the stock arm is capped, at 64 on every host. (Before, hosts at 28.5 GB
-    # or less cut stock requests to 32 inside the adapter, which also overrode any default above 32.)
-    for gb in (0.0, 24.0, 28.5, 36.0, 48.0):
+    for gb in (0.0, 8.0, 16.0, 19.9):
+        assert {pick(pkg, cat, gb, None) for pkg in gemma_pair for cat in (3, 4)} == {32}
+    # An explicit --batch-size wins on every host; only the stock arm is capped, at 64. (Before, hosts at 28.5 GB or
+    # less cut stock requests to 32 inside the adapter, which also overrode any default above 32.)
+    for gb in (0.0, 16.0, 24.0, 28.5, 36.0, 48.0):
         for cat in (3, 4):
             assert pick("fast-gemma4", cat, gb, 200) == 200
             assert pick("public-gemma4", cat, gb, 16) == 16
@@ -187,76 +189,125 @@ def test_outcome_llm_batch_policy_by_host_engine_and_category() -> None:
         assert pick("coreai-gemma4", cat, 24.0, None) == 16
 
 
+def _stub_mlx_vlm(monkeypatch: pytest.MonkeyPatch, chunks: list[tuple[str, int]]) -> None:
+    """Stand-in `mlx_vlm` for the real stock adapter: records (first prompt, size) of every batch it is handed."""
+
+    class _Tok:
+        def apply_chat_template(self, msgs: list[dict[str, str]], **_kw: Any) -> str:
+            return msgs[-1]["content"]
+
+        def encode(self, _text: str, add_special_tokens: bool = False) -> list[int]:
+            return [1, 2]
+
+    def _batch_generate(_model: Any, _proc: Any, *, prompts: list[str], **_kw: Any) -> Any:
+        chunks.append((prompts[0], len(prompts)))
+        return SimpleNamespace(texts=["ok"] * len(prompts))
+
+    def _generate(_model: Any, _proc: Any, prompt: str, **_kw: Any) -> Any:
+        chunks.append((prompt, 1))
+        return SimpleNamespace(text="ok")
+
+    fake = SimpleNamespace(load=lambda _p: (object(), SimpleNamespace(tokenizer=_Tok())), batch_generate=_batch_generate, generate=_generate)
+    monkeypatch.setitem(sys.modules, "mlx_vlm", fake)
+
+
+def _real_stock_backends(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ModuleType:
+    backends = _load_script("real_stock_backends", "_outcome_public_backends.py")
+    monkeypatch.setattr(backends, "resolve_hf_snapshot", lambda _repo: tmp_path)
+    monkeypatch.setattr(backends, "stock_hf_model_files", lambda _p: [])
+    monkeypatch.setitem(sys.modules, "_outcome_public_backends", backends)
+    return backends
+
+
+def test_stock_gemma_adapter_chunks_by_given_batch_and_reports_it_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    chunks: list[tuple[str, int]] = []
+    _stub_mlx_vlm(monkeypatch, chunks)
+    sizes = lambda: [n for _p, n in chunks]  # noqa: E731
+    adapter = _real_stock_backends(monkeypatch, tmp_path).build_public_llm_adapter("public-gemma4", batch_size=32, host_mem_gb=24.0)
+    # A per-call batch wins over the build-time one, on any host, and the report states it and the largest chunk run.
+    stats = adapter.generate_fn(["p"] * 150, batch_size=64)[3]
+    assert sizes() == [64, 64, 22] and (stats["batch_size"], stats["largest_batch_used"]) == (64, 64)
+    chunks.clear()
+    stats = adapter.generate_fn(["p"] * 5)[3]
+    assert sizes() == [5] and (stats["batch_size"], stats["largest_batch_used"]) == (32, 5)
+    chunks.clear()
+    small_host = _real_stock_backends(monkeypatch, tmp_path).build_public_llm_adapter("public-gemma4", batch_size=64, host_mem_gb=16.0)
+    stats = small_host.generate_fn(["p"] * 100)[3]
+    assert sizes() == [64, 36] and (stats["batch_size"], stats["largest_batch_used"]) == (64, 64)
+
+
 def test_gemma_pair_batch_reaches_engine_and_stock_adapter_by_category_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     out = _load_script("gemma_pair_batch_worker", "benchmark_outcomes.py")
     monkeypatch.setattr(out, "FourBucketMemoryProbe", lambda **_kw: None)
     monkeypatch.setattr(out, "DeviceMemoryGuard", lambda: SimpleNamespace(arm=lambda: None, check=lambda: (True, None)))
     monkeypatch.setattr(out, "_memory_4bucket_dict", lambda _p: {"combined_with_model_mapped_gb": 2.0})
+    n_items = {"n": 150}
 
-    def _items(n: int, **fields: Any) -> list[dict[str, Any]]:
-        return [{"id": f"x{i}", **fields} for i in range(n)]
+    def _items(**fields: Any) -> Any:
+        return lambda **_kw: [{"id": f"x{i}", **fields} for i in range(n_items["n"])]
 
     def _scored(items: list[Any], *_a: Any, **_k: Any) -> dict[str, Any]:
         n = len(items)
         keys = ("prompt_loose_acc", "exact_accuracy", "verified_accuracy", "grounded_field_f1", "valid_schema_rate", "overall_ast_acc", "abstention_acc")
         return {**dict.fromkeys(keys, 1.0), "repeat_4gram_rate": 0.0, "repeat_loop_count": 0, "per_item_valid": [True] * n, "per_item_scores": [1.0] * n}
 
-    monkeypatch.setattr(out, "load_ifbench_test", lambda **_kw: _items(150, prompt="p", instruction_id_list=[], kwargs=[]))
-    monkeypatch.setattr(out, "load_mmlu_redux", lambda **_kw: _items(150))
-    monkeypatch.setattr(out, "load_math_500", lambda **_kw: _items(150))
-    monkeypatch.setattr(out, "load_liquidai_extraction", lambda **_kw: _items(200, schema={}))
-    monkeypatch.setattr(out, "load_bfcl_v3", lambda **_kw: _items(200, functions=[]))
+    monkeypatch.setattr(out, "load_ifbench_test", _items(prompt="c3", instruction_id_list=[], kwargs=[]))
+    monkeypatch.setattr(out, "load_mmlu_redux", _items())
+    monkeypatch.setattr(out, "load_math_500", _items())
+    monkeypatch.setattr(out, "load_liquidai_extraction", _items(schema={}))
+    monkeypatch.setattr(out, "load_bfcl_v3", _items(functions=[]))
     monkeypatch.setattr(out, "load_jsonschemabench", lambda **_kw: [])
     monkeypatch.setattr(out, "evaluate_jsonschemabench_compiler", lambda *_a, **_k: {"compile_success_rate": 1.0, "gct_p50_ms": 0.0})
-    for name in ("_format_mmlu_prompt", "_format_math_prompt", "_format_liquidai_prompt", "_format_bfcl_prompt"):
-        monkeypatch.setattr(out, name, lambda _it: "p")
+    for name, tag in (("_format_mmlu_prompt", "c3"), ("_format_math_prompt", "c3"), ("_format_liquidai_prompt", "c4"), ("_format_bfcl_prompt", "c4")):
+        monkeypatch.setattr(out, name, lambda _it, tag=tag: tag)
     for name in ("evaluate_instruction_following", "evaluate_mmlu_redux", "evaluate_math_500", "evaluate_structured_extraction", "evaluate_bfcl_v3"):
         monkeypatch.setattr(out, name, _scored)
 
-    calls: list[tuple[str, int]] = []
+    chunks: list[tuple[str, int]] = []  # (first prompt, batch size) the engine or mlx_vlm actually received
 
     class _FakeEng:
         tokenizer = SimpleNamespace(llguidance_tokenizer=lambda: None)
         model = SimpleNamespace(model_dir=tmp_path, vocab_size=1000)
 
         def generate_batch(self, prompts: list[str], **kw: Any) -> Any:
-            calls.append(("fast-gemma4", kw["batch_size"]))
+            chunks.append((prompts[0], kw["batch_size"]))
             items = [SimpleNamespace(text="ok", finish_reason="stop", token_ids=[1]) for _ in prompts]
             return SimpleNamespace(items=items, stats={"completion_tokens": len(prompts)})
 
         def close(self) -> None:
             pass
 
-    def _stock_gen(prompts: list[str], *, batch_size: int, **_kw: Any) -> Any:
-        calls.append(("public-gemma4", batch_size))
-        return ["ok"] * len(prompts), ["stop"] * len(prompts), [[1]] * len(prompts), {"completion_tokens": len(prompts), "batch_size": batch_size}
-
     import fast_gemma4.engine as g4_eng_mod
 
     monkeypatch.setattr(g4_eng_mod, "FastGemma4Engine", lambda **_kw: _FakeEng())
-    stock = SimpleNamespace(default_label="mlx_vlm_4bit", generate_fn=_stock_gen, close=lambda: None, telemetry=lambda: None)
-    monkeypatch.setitem(sys.modules, "_outcome_public_backends", SimpleNamespace(build_public_llm_adapter=lambda *a, **k: stock, stock_hf_model_files=lambda _p: []))
+    _stub_mlx_vlm(monkeypatch, chunks)  # the stock arm runs the real adapter, so a clamp inside it is visible here
+    _real_stock_backends(monkeypatch, tmp_path)
 
-    def _run(pkg: str, host_gb: float, *flags: str) -> dict[int, tuple[set[int], Any]]:
-        calls.clear()
+    def _run(pkg: str, host_gb: float, *flags: str, n: int = 150) -> dict[int, tuple[int, int, int]]:
+        """Per category: (largest batch the engine or mlx_vlm received, recorded batch_size, recorded largest_batch_used)."""
+        n_items["n"] = n
+        chunks.clear()
         recs = out._run_llm_worker(
             pkg, tier="tier1", config_label="t", extra=out._parse_extra_flags(["--categories", "3,4", "--no-llguidance", *flags]),
             lock={"datasets": {"mmlu_redux_2": {"subjects": ["math"]}}}, cache_dir=tmp_path, local_files_only=True,
             max_items=None, smoke=False, include_unconstrained=False, home=tmp_path, host_mem_gb=host_gb,
         )
-        timed = [b for _pkg, b in calls[1:]]  # calls[0] is the untimed warmup
-        by_cat = {3: (set(timed[:3]), None), 4: (set(timed[3:]), None)}
-        for rec in recs:
-            by_cat[rec["category"]] = (by_cat[rec["category"]][0], rec["diagnostics"].get("batch_size"))
-        return by_cat
+        diag = {rec["category"]: rec["diagnostics"] for rec in recs}
+        seen = {cat: max(n for tag, n in chunks if tag == f"c{cat}") for cat in (3, 4)}  # the warmup prompt has no tag
+        return {cat: (seen[cat], diag[cat].get("batch_size"), diag[cat].get("largest_batch_used")) for cat in (3, 4)}
 
-    # Each category's calls get its batch, and each record states it (the stock record newly so).
-    assert _run("fast-gemma4", 24.0) == {3: ({128}, 128), 4: ({128}, 128)}
-    assert _run("public-gemma4", 24.0) == {3: ({32}, 32), 4: ({64}, 64)}
-    assert _run("fast-gemma4", 48.0) == {3: ({64}, 64), 4: ({64}, 64)}
-    assert _run("public-gemma4", 48.0) == {3: ({64}, 64), 4: ({64}, 64)}
-    assert _run("fast-gemma4", 24.0, "--batch-size", "16") == {3: ({16}, 16), 4: ({16}, 16)}
-    assert _run("public-gemma4", 24.0, "--batch-size", "16") == {3: ({16}, 16), 4: ({16}, 16)}
+    # Each category's calls run at its own batch, and both engines' records state the limit and what actually ran.
+    assert _run("fast-gemma4", 24.0) == {3: (128, 128, 128), 4: (128, 128, 128)}
+    assert _run("public-gemma4", 24.0) == {3: (32, 32, 32), 4: (64, 64, 64)}
+    assert _run("fast-gemma4", 48.0) == {3: (64, 64, 64), 4: (64, 64, 64)}
+    assert _run("public-gemma4", 48.0) == {3: (64, 64, 64), 4: (64, 64, 64)}
+    assert _run("fast-gemma4", 16.0) == {3: (32, 32, 32), 4: (32, 32, 32)}
+    assert _run("public-gemma4", 16.0) == {3: (32, 32, 32), 4: (32, 32, 32)}
+    assert _run("public-gemma4", 16.0, "--batch-size", "64") == {3: (64, 64, 64), 4: (64, 64, 64)}
+    assert _run("fast-gemma4", 24.0, "--batch-size", "16") == {3: (16, 16, 16), 4: (16, 16, 16)}
+    # Fewer prompts than the batch: the limit stays, and largest_batch_used says what ran.
+    assert _run("fast-gemma4", 24.0, n=5) == {3: (5, 128, 5), 4: (5, 128, 5)}
+    assert _run("public-gemma4", 24.0, n=5) == {3: (5, 32, 5), 4: (5, 64, 5)}
 
 
 def test_engaged_decode_path_labels_qwen_and_gemma_stats() -> None:

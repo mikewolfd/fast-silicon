@@ -633,7 +633,8 @@ def _parse_extra_flags(extra_args: Sequence[str]) -> argparse.Namespace:
         "--batch-size",
         type=int,
         default=None,
-        help="Generation batch for every engine and category; overrides the per-engine default (stock Gemma capped at 64)",
+        help="Category 3/4 generation batch for every engine; one value sets both categories. Caps: stock Gemma 64 "
+        "(at 64 its Category 3 measured worse: 5 of 435 items lost, more repeat loops), gpt-oss 8 under 36 GB",
     )
     p.add_argument("--categories", default="all")
     p.add_argument("--no-llguidance", action="store_true")
@@ -2020,31 +2021,42 @@ def _compile_required_grammars(
     return grammars
 
 
-# Category 3/4 batch for the Gemma pair on hosts under 36 GB, from paired A B B A runs of this runner on the base M5
-# (24 GB): docs/benchmarks/m5-runner-batch-20261129.json. fast-gemma4 at 128 vs 32: Cat 3 1.58x, Cat 4 1.22x, scores
-# within noise, peak 8.7 GB physical. Stock mlx_vlm at 64 vs 32: Cat 4 1.06x at the same score (96 gains nothing);
-# Cat 3 1.35x but 5 of 435 items lost and 5 more repeat loops, so its Cat 3 stays 32. Both ran 32 here before.
-_GEMMA_UNDER_36GB_BATCH: dict[tuple[str, int], int] = {
+# Category 3/4 batch for the Gemma pair on hosts from 20 GB up to 36 GB, from paired A B B A runs of this runner on the
+# 24 GB base M5, the only host measured: docs/benchmarks/m5-runner-batch-20261129.json. fast-gemma4 at 128 vs 32:
+# Cat 3 1.58x, Cat 4 1.22x, scores within noise, peak 8.7 GB physical. Stock mlx_vlm at 64 vs 32: Cat 4 1.06x at the
+# same score (96 gains nothing); Cat 3 1.35x but 5 of 435 items lost and more repeat loops, so its Cat 3 stays 32.
+# Both engines ran 32 on these hosts from 2026-11-21 until this table.
+_GEMMA_MEASURED_TIER_BATCH: dict[tuple[str, int], int] = {
     ("fast-gemma4", 3): 128,
     ("fast-gemma4", 4): 128,
     ("public-gemma4", 3): 32,
     ("public-gemma4", 4): 64,
 }
+# The memory probe reports whole GiB (`hw.memsize` rounded; the 24 GB M5 reads 24). 20 lies between the 16 and 24 GB
+# profiles in `fast_shared.hw_check`, so a 24 GB Mac stays inside even if it read slightly under, and a 16 GB Mac,
+# never measured with these batches, keeps its earlier defaults.
+_GEMMA_MEASURED_TIER_GB = (20.0, 36.0)
 # Largest batch handed to the stock Gemma adapter on any host, `--batch-size` included.
 _STOCK_GEMMA_MAX_BATCH = 64
 
 
 def _outcome_llm_batch(pkg_name: str, category: int, host_mem_gb: float, requested: int | None) -> int:
-    """Category 3/4 generation batch for one engine and category: `--batch-size` if given, else the host default.
+    """Category 3/4 generation batch limit for one engine and category: `--batch-size` if given, else the default.
 
-    Only the Gemma pair under 36 GB reads the measured table; 36 GB+ hosts and hosts whose memory probe reported
-    nothing (0) keep the defaults they had before it. The stock Gemma arm is capped at `_STOCK_GEMMA_MAX_BATCH`.
+    `--batch-size` replaces the default for every engine and both categories at once, then two caps apply: the stock
+    Gemma arm at `_STOCK_GEMMA_MAX_BATCH` on every host, and gpt-oss at 8 on hosts under 36 GB. Only the Gemma pair on
+    hosts in `_GEMMA_MEASURED_TIER_GB` reads the measured table; every other host keeps the defaults it had before
+    (64 at 36 GB or more; 32 under 20 GB and when the memory probe reported nothing).
     """
     under_36 = 0 < host_mem_gb < 36.0
     if requested is not None:
         batch = int(requested)
     elif pkg_name in ("fast-gemma4", "public-gemma4"):
-        batch = _GEMMA_UNDER_36GB_BATCH[(pkg_name, category)] if under_36 else (64 if host_mem_gb >= 36.0 else 32)
+        lo_gb, hi_gb = _GEMMA_MEASURED_TIER_GB
+        if lo_gb <= host_mem_gb < hi_gb:
+            batch = _GEMMA_MEASURED_TIER_BATCH[(pkg_name, category)]
+        else:
+            batch = 64 if host_mem_gb >= 36.0 else 32
     elif pkg_name in ("fast-qwen3", "public-qwen3.5", "coreai-qwen3.5-4b"):
         batch = 16 if under_36 else 32
     elif pkg_name in ("fast-gpt-oss", "public-gpt-oss"):
@@ -2097,7 +2109,20 @@ def _run_llm_worker(
     cat_batch = {cat: _outcome_llm_batch(pkg_name, cat, host_mem_gb, extra.batch_size) for cat in (3, 4)}
     # The same for both categories on every engine except the stock Gemma arm, which gets its batch per call.
     batch_sz = max(cat_batch.values())
-    engaged_batch: dict[int, int] = {}
+    # Per-category batch record for the Gemma pair: `batch_size` is the limit the engine or stock adapter chunked by,
+    # `largest_batch_used` the largest batch actually handed to fast-gemma4's engine or run by the stock adapter
+    # (smaller than the limit when a category has fewer prompts).
+    # The stock arm's values come from the adapter's own report, so a clamp inside it shows here.
+    batch_record: dict[int, dict[str, int]] = {}
+    if pkg_name == "fast-gemma4":
+        batch_record.update({cat: {"batch_size": cat_batch[cat], "largest_batch_used": 0} for cat in (3, 4)})
+
+    def _note_batch(category: int | None, limit: Any, largest: Any) -> None:
+        if category is None or limit is None or pkg_name not in ("fast-gemma4", "public-gemma4"):
+            return
+        rec = batch_record.setdefault(category, {"batch_size": 0, "largest_batch_used": 0})
+        rec["batch_size"] = max(rec["batch_size"], int(limit))
+        rec["largest_batch_used"] = max(rec["largest_batch_used"], int(largest or 0))
     use_mtp = bool(extra.mtp_drafter or extra.mtp_drafter_path)
 
     if pkg_name == "fast-gemma4":
@@ -2202,7 +2227,6 @@ def _run_llm_worker(
         model_settings = {
             "model_checkpoint": eng.model.model_dir.name,
             "output_vocab_size": eng.model.vocab_size,
-            "batch_size": batch_sz,
             "mlx_cache_limit_mb": extra.mlx_cache_limit_mb,
         }
 
@@ -2233,9 +2257,7 @@ def _run_llm_worker(
             if pkg_name == "public-gemma4":
                 pub_kw["batch_size"] = bsz
             pub_res = pub_llm.generate_fn(prompts, **pub_kw)
-            # Record the batch the stock adapter reports it chunked by, so a clamp inside it shows in the receipt.
-            if pkg_name == "public-gemma4" and category is not None and pub_res[3].get("batch_size") is not None:
-                engaged_batch[category] = max(engaged_batch.get(category, 0), int(pub_res[3]["batch_size"]))
+            _note_batch(category, pub_res[3].get("batch_size"), pub_res[3].get("largest_batch_used"))
             return pub_res
         if pkg_name == "openai-chat":
             texts: list[str] = []
@@ -2296,6 +2318,7 @@ def _run_llm_worker(
             "temperature": 0.0,
             "batch_size": min(bsz, len(prompts)),
         }
+        _note_batch(category, bsz, kwargs["batch_size"])
         if pkg_name == "fast-gpt-oss":
             if reasoning_effort is not None:
                 kwargs["reasoning_effort"] = reasoning_effort
@@ -2471,8 +2494,7 @@ def _run_llm_worker(
                 "finish_length_count": tot_fin_len,
                 "device_guard_tripped": guard_tripped,
             }
-            if 3 in engaged_batch:
-                diag3["batch_size"] = engaged_batch[3]
+            diag3.update(batch_record.get(3, {}))
             if pub_llm is not None:
                 _merge_daemon_telemetry(mem3, diag3, pub_llm.telemetry())
             pending_records.append(
@@ -2587,8 +2609,7 @@ def _run_llm_worker(
                 }
                 if model_settings:
                     diag4.update(model_settings, json_layout=extra.gemma_json_layout if use_llg else None)
-                if 4 in engaged_batch:
-                    diag4["batch_size"] = engaged_batch[4]
+                diag4.update(batch_record.get(4, {}))
                 if pub_llm is not None:
                     _merge_daemon_telemetry(mem4, diag4, pub_llm.telemetry())
                 pending_records.append(
