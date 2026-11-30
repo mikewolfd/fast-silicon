@@ -848,7 +848,7 @@ def test_drain_ff_slots_mixed_ks_swa512_wrap_cpu() -> None:
             next_offs = [cache["l_sys"] + len(s) for s in sub_sufs]
             return x, am, next_offs
 
-        def forward_early14_slot(self, toks, cache, off_b, slot_idx):
+        def forward_early14_slot(self, toks, cache, off_b, slot_idx, *, exact=True):
             B_cur, L_q = toks.shape
             early14_shapes.append((B_cur, L_q))
             l_sys = cache["l_sys"]
@@ -944,9 +944,10 @@ def test_tail_ff_drain_off_by_default_and_opt_in_token_parity_cpu() -> None:
     """The Case-2 tail forced-token drain is off by default (`tail_ff_max_b=0`) and still works when opted in.
 
     Toy model whose sampled token depends on the KV it was given: every forward logs its tokens per slot and
-    position and in a tagged 512-entry SWA ring, and each sampled row hashes its last 16 positions after checking
-    that no position in its 512-token window was overwritten. The drain can change outputs only by writing a wrong
-    token, offset or ring slot; kernel numerics are not modelled.
+    position and in a tagged SWA ring, and each sampled row hashes its last 16 positions after checking that no
+    position in its 512-token window was overwritten. The drain can change outputs only by writing a wrong token,
+    offset or ring slot; kernel numerics are not modelled. Opted in, the ring grows to 1024 so drains run unsplit,
+    and every drain call takes the batched linears (`exact=False`); off, the 512 ring and exact calls stay.
     """
     assert inspect.signature(run_decode_rolling).parameters["tail_ff_max_b"].default == 0
     fake_mx = _FakeMx()
@@ -959,6 +960,7 @@ def test_tail_ff_drain_off_by_default_and_opt_in_token_parity_cpu() -> None:
 
         def __init__(self) -> None:
             self.early14_calls = 0
+            self.e14_calls_seen: set[tuple[int, bool, bool]] = set()  # (L_q, exact, any row past the window)
 
         def make_slot_cache(self, prefix_kv, batch_size, doc_cap_full=1440, swa_ring_cap=512, kv_i8=None):
             self.cap, self.l_sys = swa_ring_cap, prefix_kv["l_sys"]
@@ -987,8 +989,10 @@ def test_tail_ff_drain_off_by_default_and_opt_in_token_parity_cpu() -> None:
             offs = [self.l_sys + len(suf) for suf in sub_sufs]
             return fake_mx.zeros((len(am), 1, 1)), _FakeArray(np.array(am, dtype=np.int32)), offs
 
-        def forward_early14_slot(self, toks, cache, off_b, slot_idx):
+        def forward_early14_slot(self, toks, cache, off_b, slot_idx, *, exact=True):
             self.early14_calls += 1
+            past = any(int(off_b.data[r]) - self.l_sys >= win for r in range(toks.shape[0]))
+            self.e14_calls_seen.add((int(toks.shape[1]), bool(exact), past))
             for r in range(toks.shape[0]):
                 self._write(int(slot_idx.data[r]), int(off_b.data[r]) - self.l_sys, toks.data[r].tolist())
 
@@ -1034,14 +1038,14 @@ def test_tail_ff_drain_off_by_default_and_opt_in_token_parity_cpu() -> None:
         def new_matcher_for_doc(self, d: int) -> _ForcedRunMatcher:
             return _ForcedRunMatcher(self.picks[d])
 
-    def _run(sufs: list[list[int]], picks: list[int], b_slots: int, **kw: Any) -> tuple[dict[str, Any], int]:
+    def _run(sufs: list[list[int]], picks: list[int], b_slots: int, **kw: Any) -> tuple[dict[str, Any], _KvLogModel]:
         model = _KvLogModel()
         with patch.object(fg4_spec, "mx", fake_mx):
             res = run_decode_rolling(
                 model, frozenset({1}), _ForcedRunGrammar(picks), {"l_sys": 10, "k_sys": [], "v_sys": []}, sufs,
                 max_tokens=512, b_slots=b_slots, repeat_4gram_breaker=False, **kw,
             )
-        return res, model.early14_calls
+        return res, model
 
     rng = np.random.default_rng(11)
     # One call that the drain used to cover end to end (all documents admitted at once), one with refills
@@ -1049,14 +1053,19 @@ def test_tail_ff_drain_off_by_default_and_opt_in_token_parity_cpu() -> None:
     for n_docs, b_slots in ((16, 16), (40, 8)):
         sufs = [rng.integers(3, vocab, size=int(rng.integers(20, 900))).tolist() for _ in range(n_docs)]
         picks = rng.integers(4, 21, size=n_docs).tolist()
-        res_def, calls_def = _run(sufs, picks, b_slots)
-        res_off, calls_off = _run(sufs, picks, b_slots, tail_ff_max_b=0)
-        res_on, calls_on = _run(sufs, picks, b_slots, tail_ff_max_b=24)
+        res_def, m_def = _run(sufs, picks, b_slots)
+        res_off, m_off = _run(sufs, picks, b_slots, tail_ff_max_b=0)
+        res_on, m_on = _run(sufs, picks, b_slots, tail_ff_max_b=24)
         assert all(res_def["valid_schemas"]) and res_def["gen_toks"] == res_off["gen_toks"]
-        assert (res_def["ff_early14_steps"], res_def["llm_steps"], calls_def) == (
-            res_off["ff_early14_steps"], res_off["llm_steps"], calls_off,
+        assert (res_def["ff_early14_steps"], res_def["llm_steps"], m_def.early14_calls) == (
+            res_off["ff_early14_steps"], res_off["llm_steps"], m_off.early14_calls,
         )
-        assert res_on["ff_early14_steps"] > res_def["ff_early14_steps"] and calls_on > calls_def
+        assert m_def.cap == 512 and all(exact for _, exact, _ in m_def.e14_calls_seen)
+        assert not any(lq > 1 and past for lq, _, past in m_def.e14_calls_seen)  # the wrap guard splits
+        assert m_on.cap == 1024 and not any(exact for _, exact, _ in m_on.e14_calls_seen)
+        assert any(lq > 1 and past for lq, _, past in m_on.e14_calls_seen)  # unsplit past the window
+        assert m_on.early14_calls == res_on["ff_early14_steps"]  # one call per drain, none split
+        assert res_on["ff_early14_steps"] > res_def["ff_early14_steps"] and res_on["llm_steps"] < res_def["llm_steps"]
         assert res_on["gen_toks"] == res_def["gen_toks"] and res_on["valid_schemas"] == res_def["valid_schemas"]
 
 
@@ -1184,7 +1193,7 @@ def test_rolling_valid_schema_propagation_and_per_doc_grammars_cpu(tmp_path: Pat
             self.doc_cur[d] = c + 1
             return t
 
-        def forward_early14_slot(self, toks, cache, off_b, slot_idx):
+        def forward_early14_slot(self, toks, cache, off_b, slot_idx, *, exact=True):
             pass
 
         def forward_decode_step_slot(self, toks, cache, off_b, slot_idx, *, n_keep, return_logits=False):

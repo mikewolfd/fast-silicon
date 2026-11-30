@@ -2931,8 +2931,16 @@ class FastGemma4Model:
         cache: dict[str, Any],
         off_b: mx.array,
         slot_idx: mx.array,
+        *,
+        exact: bool = True,
     ) -> None:
-        """Advance active slots through KV-owning layers only (`L_q >= 1`)."""
+        """Advance active slots through KV-owning layers only (`L_q >= 1`).
+
+        `exact=True` runs `B <= 8`, `L_q > 1` calls on the singleton linears (bit-identical to `L_q=1`). Past 4
+        row-tokens they cost 33-331 ms a call on the Base M5 against 6-17 ms on the batched linears
+        (`docs/benchmarks/m5-gemma-rolling-20261129.json`, `drain_fix_findings`); `exact=False` always takes the
+        batched linears.
+        """
         B, L_q = int(toks.shape[0]), int(toks.shape[1])
         drain_slack = int(cache.get("drain_slack", 16))
         if L_q > 1 and drain_slack > 0 and L_q > drain_slack:
@@ -2941,7 +2949,7 @@ class FastGemma4Model:
                 "pass a larger `drain_slack` to `make_slot_cache`."
             )
         rows = B * L_q
-        use_singleton = B <= 8 and L_q > 1
+        use_singleton = exact and B <= 8 and L_q > 1
         l_sys = cache["l_sys"]
         swa_cap = cache["swa_cap"]
         use_kv_i8 = bool(cache.get("kv_i8", self.kv_i8))

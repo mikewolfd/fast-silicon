@@ -1147,6 +1147,11 @@ def run_decode_rolling(
     win_sz = int(getattr(model, "window_size", 512) or 512)
     min_swa = 1 << (max(512, win_sz) - 1).bit_length()
     eff_swa_ring_cap = max(int(swa_ring_cap), min_swa)
+    # An opted-in tail drain runs each drain as one call on the batched Early14 linears (see the Case-2 gate): the
+    # ring must hold the window plus one drain, or the SWA wrap guard splits drains into one-token calls.
+    tail_drain_on = tail_ff_max_b > 0 and max_ff_drain > 1
+    if tail_drain_on:
+        eff_swa_ring_cap = max(eff_swa_ring_cap, 1 << (win_sz + max(16, int(max_ff_drain)) - 2).bit_length())
     slot_cache_kwargs: dict[str, Any] = {
         "batch_size": B_slots,
         "doc_cap_full": eff_doc_cap_full,
@@ -1665,12 +1670,12 @@ def run_decode_rolling(
                 toks_sub = mx.array(ff_pad_np[act_rows, c0:c1])
                 off_sub = mx.array(offs_np[act_rows] + c0)
                 slot_sub = mx.array(slots_np[act_rows])
-                model.forward_early14_slot(toks_sub, cache, off_sub, slot_sub)
+                model.forward_early14_slot(toks_sub, cache, off_sub, slot_sub, exact=not tail_drain_on)
         else:
             toks_ff = mx.array(ff_pad_np[:n_ff, :max_k])
             off_ff = mx.array(offs_np[:n_ff])
             slot_ff = mx.array(slots_np[:n_ff])
-            model.forward_early14_slot(toks_ff, cache, off_ff, slot_ff)
+            model.forward_early14_slot(toks_ff, cache, off_ff, slot_ff, exact=not tail_drain_on)
         ff_early14_steps += 1
 
     try:
@@ -1845,10 +1850,10 @@ def run_decode_rolling(
 
             # Case 2: tail FF drain. With no docs pending and <= tail_ff_max_b live rows, forced rows are drained
             # through Early14 calls before the decode step. Off by default (tail_ff_max_b=0; the old value was 24):
-            # measured slower on both chips, because its Early14 calls cost more than the decode-step rows they
-            # replace (one token per call once the SWA wrap guard splits them, slower still unsplit). The code stays
-            # for a re-test. Evidence, scope and the re-test trigger: the dead-ends registry row for this drain
-            # (apple-silicon-ml-optimizer skill) and docs/benchmarks/m5-gemma-rolling-20261129.json.
+            # the old drain measured slower on both chips, its Early14 calls split to one token by the SWA wrap guard
+            # or, unsplit, on the slow exact linears. Opted in, it now drains unsplit on a 1024 ring with batched
+            # linears (exact=False). Evidence, scope and the re-test trigger: the dead-ends registry row for this
+            # drain (apple-silicon-ml-optimizer skill) and docs/benchmarks/m5-gemma-rolling-20261129.json.
             no_pending_docs = (
                 (pending_ane_item is None and ane_done_producing)
                 if active_ane_ring is not None
