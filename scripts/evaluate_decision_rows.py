@@ -3,16 +3,19 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from dataclasses import replace
 from hashlib import sha256
 import json
+import math
 from math import isfinite
 import os
 from pathlib import Path
+import random
 from typing import Any
 
 from fast_decision_models._common import confidence_margin_for_coverage, softmax_vec
-from fast_decision_models.calibration import CalibrationProfile, fit_oos_threshold
+from fast_decision_models.calibration import CalibrationProfile, fit_conformal_margin, fit_score_threshold
 from fast_decision_models.label_router import fit_min_similarity
 from fast_shared.outcome_eval.decisions import evaluate_clinc_flat, evaluate_multiclass_choice, evaluate_ragtruth_noul
 
@@ -103,6 +106,66 @@ def _is_score(value: Any) -> bool:
         return False
 
 
+def _to_log_odds(p_yes: float) -> float:
+    p = min(1.0 - 1e-9, max(1e-9, float(p_yes)))
+    return math.log(p / (1.0 - p))
+
+
+def _from_log_odds(score: float) -> float:
+    clamped = max(-30.0, min(30.0, float(score)))
+    return 1.0 / (1.0 + math.exp(-clamped))
+
+
+def _quantile_sorted(vals: list[float], q: float) -> float:
+    pos = q * (len(vals) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(vals) - 1, lo + 1)
+    frac = pos - lo
+    return vals[lo] * (1.0 - frac) + vals[hi] * frac
+
+
+def _cluster_bootstrap_ci95(
+    rows: Sequence[dict[str, Any]], decisions: Sequence[Any], gold: Sequence[Any],
+    *, n_boot: int = 500, seed: int = 20261130,
+) -> tuple[list[float] | None, list[float] | None]:
+    if not rows or not all(isinstance(r.get("source_id"), str) and r["source_id"] for r in rows):
+        return None, None
+    by_doc: dict[str, list[tuple[bool, bool]]] = defaultdict(list)
+    for row, dec, truth in zip(rows, decisions, gold, strict=True):
+        answered = dec.verdict != "uncertain"
+        correct = dec.verdict == truth
+        by_doc[str(row["source_id"])].append((answered, correct))
+    clusters = [by_doc[k] for k in sorted(by_doc)]
+    if len(clusters) < 2:
+        return None, None
+    rng = random.Random(seed)
+    cov_samples: list[float] = []
+    acc_samples: list[float] = []
+    k_docs = len(clusters)
+    for _ in range(n_boot):
+        n_items = 0
+        n_ans = 0
+        n_cor = 0
+        for _ in range(k_docs):
+            grp = clusters[rng.randrange(k_docs)]
+            n_items += len(grp)
+            for ans, cor in grp:
+                if ans:
+                    n_ans += 1
+                if cor:
+                    n_cor += 1
+        cov_samples.append(n_ans / n_items)
+        if n_ans > 0:
+            acc_samples.append(n_cor / n_ans)
+    cov_samples.sort()
+    cov_ci = [round(_quantile_sorted(cov_samples, 0.025), 6), round(_quantile_sorted(cov_samples, 0.975), 6)]
+    if len(acc_samples) < 2:
+        return cov_ci, None
+    acc_samples.sort()
+    acc_ci = [round(_quantile_sorted(acc_samples, 0.025), 6), round(_quantile_sorted(acc_samples, 0.975), 6)]
+    return cov_ci, acc_ci
+
+
 def load_scores(path: Path, rows: list[dict[str, Any]], inferred: set[str], labels: dict[str, str]) -> dict[str, Any]:
     data = {}
     for line, score in _jsonl(path):
@@ -118,8 +181,17 @@ def load_scores(path: Path, rows: list[dict[str, Any]], inferred: set[str], labe
         ident = row["id"]
         task = row["task"]
         if task == "groundedness":
-            value = data[ident].get("p_yes")
-            valid = _is_score(value) and 0 <= value <= 1
+            entry = data[ident]
+            if "p_yes" in entry:
+                value = entry["p_yes"]
+                valid = _is_score(value) and 0 <= value <= 1
+            elif "score" in entry:
+                raw_s = entry["score"]
+                valid = _is_score(raw_s)
+                value = _from_log_odds(raw_s) if valid else None
+            else:
+                value = None
+                valid = False
         elif task == "preference":
             value = data[ident].get("scores")
             valid = isinstance(value, list) and len(value) == len(row["candidates"]) and all(map(_is_score, value))
@@ -132,31 +204,70 @@ def load_scores(path: Path, rows: list[dict[str, Any]], inferred: set[str], labe
     return result
 
 
-def _fit_profile(task: str, rows: list[dict[str, Any]], trial: list[Any], names: list[str]) -> CalibrationProfile:
-    fit_record = {"n": len(rows), "ids_sha256": _digest([row["id"] for row in rows])}
+def _fit_profile(
+    task: str,
+    rows: list[dict[str, Any]],
+    trial: list[Any],
+    names: list[str],
+    *,
+    routing_coverage: float | None = None,
+    target_error: float | None = None,
+    delta: float = 0.05,
+) -> CalibrationProfile:
+    fit_record: dict[str, Any] = {"n": len(rows), "ids_sha256": _digest([row["id"] for row in rows])}
     if task == "groundedness":
-        cut = fit_oos_threshold(trial, [row["is_faithful"] for row in rows], metric="macro_f1")
-        margin = confidence_margin_for_coverage([abs(value - cut) for value in trial], 0.75)
+        log_odds = [_to_log_odds(val) for val in trial]
+        truths = [bool(row["is_faithful"]) for row in rows]
+        cut = fit_score_threshold(log_odds, truths, metric="macro_f1")
+        distances = [abs(value - cut) for value in log_odds]
+        if target_error is not None:
+            correct_flags = [(value >= cut) == truth for value, truth in zip(log_odds, truths, strict=True)]
+            margin, conformal_info = fit_conformal_margin(
+                distances, correct_flags, target_error=target_error, delta=delta, noise_band=0.0,
+            )
+            fit_record["conformal_risk"] = conformal_info
+        else:
+            margin = confidence_margin_for_coverage(distances, 0.75)
         return CalibrationProfile("external-scores", task, "platt", threshold=cut, noise_band=0.0,
                                   confidence_margin=margin, fit_record=fit_record)
     if task == "preference":
         ranked = [sorted(scores, reverse=True) for scores in trial]
-        margin = confidence_margin_for_coverage([top - second for top, second, *_ in ranked], 0.68)
+        leads = [top - second for top, second, *_ in ranked]
+        if target_error is not None:
+            correct_flags = [
+                max(range(len(scores)), key=scores.__getitem__) == row["gold_idx"]
+                for row, scores in zip(rows, trial, strict=True)
+            ]
+            margin, conformal_info = fit_conformal_margin(
+                leads, correct_flags, target_error=target_error, delta=delta, noise_band=0.0,
+            )
+            fit_record["conformal_risk"] = conformal_info
+        else:
+            margin = confidence_margin_for_coverage(leads, 0.68)
         return CalibrationProfile("external-scores", task, "temperature", lead_noise_band=0.0,
                                   confidence_margin=margin, fit_record=fit_record)
     best = [max(names, key=values.__getitem__) for values in trial]
-    floor, _ = fit_min_similarity([max(v.values()) for v in trial], best, [row["label"] for row in rows], none_label="none")
-    return CalibrationProfile("external-scores", task, "temperature", threshold=floor, noise_band=0.0,
-                              lead_noise_band=0.0, fit_record=fit_record)
+    max_sims = [max(v.values()) for v in trial]
+    floor, _ = fit_min_similarity(max_sims, best, [row["label"] for row in rows], none_label="none")
+    floor_margin = None
+    lead_margin = None
+    if routing_coverage is not None:
+        floor_margin = confidence_margin_for_coverage([abs(ms - floor) for ms in max_sims], routing_coverage)
+        lead_margin = 0.0
+    return CalibrationProfile(
+        "external-scores", task, "temperature", threshold=floor, noise_band=0.0,
+        lead_noise_band=0.0, confidence_margin=floor_margin, lead_confidence_margin=lead_margin,
+        fit_record=fit_record,
+    )
 
 
 def _measure(profile: CalibrationProfile, rows: list[dict[str, Any]], scores: list[Any], names: list[str]):
     task = profile.task_key
     metrics: dict[str, Any]
     if task == "groundedness":
-        raw = evaluate_ragtruth_noul(rows, scores, threshold=profile.threshold)
+        raw = evaluate_ragtruth_noul(rows, scores, threshold=_from_log_odds(profile.threshold))
         metrics = {key: raw[key] for key in ("auroc", "macro_f1", "brier", "ece_15")}
-        decisions = [profile.decide(value) for value in scores]
+        decisions = [profile.decide(_to_log_odds(value)) for value in scores]
         gold = ["yes" if row["is_faithful"] else "no" for row in rows]
     elif task == "preference":
         # The existing evaluator's NLL expects uniform widths. Group by candidate count.
@@ -186,14 +297,51 @@ def _measure(profile: CalibrationProfile, rows: list[dict[str, Any]], scores: li
         gold = ["out_of_scope" if value == "none" else names.index(value) for value in gold]
     answered = sum(value.verdict != "uncertain" for value in decisions)
     correct = sum(value.verdict == label for value, label in zip(decisions, gold, strict=True))
-    return {
-        **metrics, "n": len(rows), "answered": answered, "correct": correct, "coverage": answered / len(rows),
-        "accuracy_on_answered": correct / answered if answered else None,
+    coverage = answered / len(rows)
+    acc = correct / answered if answered else None
+
+    out: dict[str, Any] = {
+        **metrics, "n": len(rows), "answered": answered, "correct": correct, "coverage": coverage,
+        "accuracy_on_answered": acc,
         "uncertain_reasons": dict(Counter(value.reason for value in decisions if value.verdict == "uncertain")),
     }
+    cov_ci, acc_ci = _cluster_bootstrap_ci95(rows, decisions, gold)
+    if cov_ci is not None:
+        out["coverage_ci95_cluster"] = cov_ci
+    if acc_ci is not None:
+        out["accuracy_on_answered_ci95_cluster"] = acc_ci
+
+    subset_key = next((key for key in ("subset", "category", "task_type") if any(row.get(key) for row in rows)), None)
+    if subset_key is not None:
+        by_sub: dict[str, list[tuple[Any, Any]]] = defaultdict(list)
+        for row, dec, truth in zip(rows, decisions, gold, strict=True):
+            by_sub[str(row.get(subset_key) or "unknown")].append((dec, truth))
+        sub_report: dict[str, Any] = {}
+        for sub_name, sub_pairs in sorted(by_sub.items()):
+            s_ans = sum(dec.verdict != "uncertain" for dec, _ in sub_pairs)
+            s_cor = sum(dec.verdict == truth for dec, truth in sub_pairs)
+            s_cov = s_ans / len(sub_pairs)
+            s_acc = s_cor / s_ans if s_ans else None
+            entry: dict[str, Any] = {
+                "n": len(sub_pairs), "answered": s_ans, "correct": s_cor,
+                "coverage": s_cov, "accuracy_on_answered": s_acc,
+            }
+            if (s_acc is not None and s_acc < 0.75) or s_cov < 0.40:
+                entry["low_accuracy_warning"] = True
+            sub_report[sub_name] = entry
+        out["by_subset"] = sub_report
+    return out
 
 
-def evaluate(split: dict[str, list[dict[str, Any]]], scores: dict[str, Any], labels: dict[str, str]) -> dict[str, Any]:
+def evaluate(
+    split: dict[str, list[dict[str, Any]]],
+    scores: dict[str, Any],
+    labels: dict[str, str],
+    *,
+    routing_coverage: float | None = None,
+    target_error: float | None = None,
+    delta: float = 0.05,
+) -> dict[str, Any]:
     names = sorted(labels)
     tasks = {}
     for task in TASKS:
@@ -202,7 +350,10 @@ def evaluate(split: dict[str, list[dict[str, Any]]], scores: dict[str, Any], lab
             if fit or test:
                 tasks[task] = {"fit_n": len(fit), "test_n": len(test), "status": "needs data on both splits"}
             continue
-        profile = _fit_profile(task, fit, [scores[row["id"]] for row in fit], names)
+        profile = _fit_profile(
+            task, fit, [scores[row["id"]] for row in fit], names,
+            routing_coverage=routing_coverage, target_error=target_error, delta=delta,
+        )
         if task == "routing":
             profile = replace(profile, fit_record={**profile.fit_record, "labels_sha256": _digest(labels)})
         rule = profile.to_dict()
@@ -216,6 +367,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--labels", type=Path, help="JSON mapping of routing label names to descriptions")
     parser.add_argument("--scores", type=Path, help="Per-item JSONL model scores. Omit to validate and split only.")
+    parser.add_argument("--routing-coverage", type=float, default=None, help="Optional floor coverage target in (0, 1]")
+    parser.add_argument("--target-error", type=float, default=None, help="Optional conformal risk target error in (0, 1)")
+    parser.add_argument("--delta", type=float, default=0.05, help="Conformal UCB confidence failure probability")
     args = parser.parse_args(argv)
     source = os.environ.get(ROWS_ENV)
     if not source:
@@ -234,7 +388,12 @@ def main(argv: list[str] | None = None) -> int:
         }
         if args.scores is not None:
             values = load_scores(args.scores, split["fit"] + split["test"], inferred, labels)
-            report["evaluation"] = evaluate(split, values, labels)
+            report["evaluation"] = evaluate(
+                split, values, labels,
+                routing_coverage=args.routing_coverage,
+                target_error=args.target_error,
+                delta=args.delta,
+            )
     except (OSError, ValueError) as exc:
         parser.exit(2, f"{exc}\n")
     print(json.dumps(report, indent=2, sort_keys=True))

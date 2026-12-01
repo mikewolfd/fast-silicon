@@ -120,6 +120,55 @@ JUDGE_SCORES = (
     (2.3754160722697004,),
 )
 
+def _negative_case(place: str, long: bool) -> dict[str, object]:
+    index = _PLACES.index(place)
+    units = _MATERIALS[index % len(_MATERIALS)]
+    amount, date = 17 + 3 * index, 2 + index
+    wrong_amount = amount + 25
+    wrong_units = _MATERIALS[(index + 3) % len(_MATERIALS)]
+    entry = (
+        f"The fictional {place} hall lists its delivery of {units} in the provisional records. "
+        f"A handwritten entry dated {date} June shows {amount} cases. "
+        f"A later count shows {amount - 2} cases on hand. The inventory clerk left a note that two cases could "
+        "have been reserved for the display, and says the original delivery receipt is missing. "
+        "The reserve list has not been checked. The hall publishes final counts only after a separate sign-off, "
+        "and this page contains no mention of a completed sign-off or when the supplier arrived. "
+        "In this ledger, the date next to a handwritten entry is its transcription date."
+    )
+    unrelated = " ".join(
+        f"Shelf {i:02d} shows {i % 7 + 1} plain sample folders stored for the winter room."
+        for i in range(46)
+    )
+    context = f"{unrelated}\n{entry}" if long else entry
+    return {
+        "id": f"{place.lower()}-contradiction-{'long' if long else 'short'}",
+        "context": context,
+        "query": "Summarize the verified delivery count and status from the ledger.",
+        "output": (
+            f"The signed final audit confirms {wrong_amount} cases of {wrong_units} arrived on {date} June "
+            "with the original supplier receipt attached."
+        ),
+        "is_faithful": False,
+    }
+
+
+# Synthetic high-contradiction groundedness probes spanning both <512 and >512 tokens, ready for Base-M5 capture
+# so `verify --determinism` covers negative (`no`) verdicts once baseline captures are refreshed.
+JUDGE_NEGATIVE_CANDIDATE_CASES = tuple(
+    _negative_case(place, long)
+    for place, long in (
+        ("Alder", False),
+        ("Birch", False),
+        ("Cedar", False),
+        ("Dale", False),
+        ("Elm", True),
+        ("Fern", True),
+        ("Grove", True),
+        ("Heath", True),
+    )
+)
+
+
 REWARD_DIGEST = '27547b4409e487cf7bba939c730fdff4858c0cdb6218daf602c5761d86d05c61'
 REWARD_SCORES = (
     (-1.1796295642852783, -5.011627197265625),

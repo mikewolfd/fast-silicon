@@ -1724,6 +1724,49 @@ class FastQwen3Model(nn.Module):
             return self.embed_tokens.as_linear(h)
         return mx.matmul(h, self.embed_tokens.weight.T)
 
+    def project_candidate_logits_fp32(
+        self, h: mx.array, token_ids: mx.array, *, full_vocab: bool = False,
+    ) -> mx.array:
+        """Project only the requested candidate token rows directly in float32 to avoid full-vocab BF16 ULP binning."""
+        proj: Any
+        if full_vocab and self._cold_lm_head is not None:
+            proj = self._cold_lm_head
+        elif full_vocab and self.vocab_remap is not None and self.cfg.tie_word_embeddings:
+            proj = self.embed_tokens
+        elif self.lm_head is not None:
+            proj = self.lm_head
+        else:
+            proj = self.embed_tokens
+
+        tids = token_ids.astype(mx.int32)
+        if isinstance(proj, (nn.QuantizedLinear, nn.QuantizedEmbedding)):
+            w_sub = mx.take(proj.weight, tids, axis=0)
+            s_sub = mx.take(proj.scales, tids, axis=0)
+            b_raw = getattr(proj, "biases", None)
+            b_sub = mx.take(b_raw, tids, axis=0) if b_raw is not None else None
+            w_f32 = mx.dequantize(
+                w_sub,
+                s_sub,
+                b_sub,
+                group_size=proj.group_size,
+                bits=proj.bits,
+                mode=proj.mode,
+                dtype=mx.float32,
+            )
+            out = mx.matmul(h.astype(mx.float32), w_f32.T)
+            bias_vec = getattr(proj, "bias", None)
+            if bias_vec is not None:
+                out = out + mx.take(bias_vec, tids, axis=0).astype(mx.float32)
+            return out
+        if hasattr(proj, "weight"):
+            w_f32 = mx.take(proj.weight, tids, axis=0).astype(mx.float32)
+            out = mx.matmul(h.astype(mx.float32), w_f32.T)
+            bias_vec = getattr(proj, "bias", None)
+            if bias_vec is not None:
+                out = out + mx.take(bias_vec, tids, axis=0).astype(mx.float32)
+            return out
+        return mx.take(self.project_logits(h, full_vocab=full_vocab), tids, axis=-1).astype(mx.float32)
+
     def __call__(
         self,
         input_ids: mx.array | None = None,

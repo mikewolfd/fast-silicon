@@ -38,7 +38,10 @@ DEFAULT_NO_VARIANTS: tuple[str, ...] = (" No", " no", "No", "no")
 _VERDICT_SUFFIX = "Faithful (Yes or No):"
 _RAGTRUTH_CONTEXT_CHARS = 8000
 _PREFILL_CHUNK_TOKENS = 512
-_SETUP_RECOVERY = "Restore the profile's recorded setup or supply a profile verified for this setup."
+_SETUP_RECOVERY = (
+    "Restore the profile's recorded setup, pass an HF snapshot cache directory, "
+    "or run `decision-models refit` for this setup."
+)
 
 
 # Fitted on the passage-disjoint RAGTruth dev pool.
@@ -131,17 +134,30 @@ class _PrefillObservation:
 
 @lru_cache(maxsize=16)
 def _binary_fingerprint(
-    model_dir: Path, batch_size: int, template: str, modes: tuple[str, str, str], use_gdn_metal: bool,
+    model_dir: Path,
+    batch_size: int,
+    template: str,
+    modes: tuple[str, str, str],
+    use_gdn_metal: bool,
+    head_precision: str | None = None,
 ) -> dict[str, object]:
     state_precision, cache_precision, prefill_mode = modes
-    slug = model_dir.parent.parent.name
-    is_snapshot = model_dir.parent.name == "snapshots" and slug.startswith("models--")
+    resolved_dir = model_dir
+    slug = resolved_dir.parent.parent.name
+    is_snapshot = resolved_dir.parent.name == "snapshots" and slug.startswith("models--")
+    if not is_snapshot and resolved_dir.exists():
+        cand_dir = resolved_dir.resolve()
+        cand_slug = cand_dir.parent.parent.name
+        if cand_dir.parent.name == "snapshots" and cand_slug.startswith("models--"):
+            resolved_dir, slug, is_snapshot = cand_dir, cand_slug, True
+    extra_fields = {"head_precision": head_precision} if head_precision is not None else {}
     return runtime_fingerprint(
         model_id=slug.removeprefix("models--").replace("--", "/") if is_snapshot else "local-qwen3",
-        model_revision=model_dir.name if is_snapshot else "unverified",
+        model_revision=resolved_dir.name if is_snapshot else "unverified",
         backend="fast-qwen3-mlx", batch_size=batch_size, template=template,
         state_precision=state_precision, cache_precision=cache_precision, prefill_mode=prefill_mode,
         prefill_chunk_tokens=_PREFILL_CHUNK_TOKENS, fast_qwen3_use_gdn_metal=use_gdn_metal,
+        **extra_fields,
     )
 
 
@@ -344,6 +360,7 @@ def score_next_token_logprobs_mlx(
     batch_size: int = 8,
     gdn_state_mode: str | None = None,
     pin_singleton_bf16: bool = False,
+    fp32_candidate_head: bool = False,
     _observations: list[_PrefillObservation] | None = None,
 ) -> list[list[float]]:
     """Run batched prefill-only forward passes on ``FastQwen3Engine`` and return option probabilities."""
@@ -466,11 +483,16 @@ def score_next_token_logprobs_mlx(
                             slot_h[r] = ch_h[r, pos_r - c0, :]
                 cur_h = mx.stack([slot_h[r] for r in range(b_sz)], axis=0)  # type: ignore[misc]
 
-            if use_full_vocab:
-                logits_2d = engine.model.project_logits(cur_h[:, None, :], full_vocab=True)[:, 0, :]
+            cand_proj = getattr(engine.model, "project_candidate_logits_fp32", None) if fp32_candidate_head else None
+            logits_2d = None
+            if callable(cand_proj):
+                sub_logits = cand_proj(cur_h[:, None, :], cand_mx, full_vocab=use_full_vocab)[:, 0, :]
             else:
-                logits_2d = engine.model.project_logits(cur_h[:, None, :])[:, 0, :]
-            sub_logits = mx.take(logits_2d, cand_mx, axis=-1).astype(mx.float32)
+                if use_full_vocab:
+                    logits_2d = engine.model.project_logits(cur_h[:, None, :], full_vocab=True)[:, 0, :]
+                else:
+                    logits_2d = engine.model.project_logits(cur_h[:, None, :])[:, 0, :]
+                sub_logits = mx.take(logits_2d, cand_mx, axis=-1).astype(mx.float32)
             mx.eval(sub_logits)
             if _observations is not None and mpp_before is not None:
                 modes = _prefill_modes(cache, mpp_before, read_mpp())
@@ -634,6 +656,7 @@ class GenRMScorer:
         yes_variants: Sequence[str] = DEFAULT_YES_VARIANTS,
         no_variants: Sequence[str] = DEFAULT_NO_VARIANTS,
         logit_scorer_returns_logits: bool = False,
+        fp32_candidate_head: bool = False,
     ) -> None:
         if engine is not None and engine_factory is not None:
             raise ValueError("Provide at most one of `engine` or `engine_factory`")
@@ -650,6 +673,7 @@ class GenRMScorer:
         self._owns_engine: bool = False
         self._logit_scorer = logit_scorer
         self._logit_scorer_returns_logits: bool = bool(logit_scorer_returns_logits)
+        self.fp32_candidate_head: bool = bool(fp32_candidate_head)
         self._model_dir = model_dir
         self.batch_size: int = raw_batch_size
         self._fitted_batch_size = 1 if batch_size is None else raw_batch_size
@@ -699,6 +723,7 @@ class GenRMScorer:
         _gdn_state_mode: str | None = None,
         _pin_singleton_bf16: bool = False,
         _batch_size: int | None = None,
+        fp32_candidate_head: bool | None = None,
     ) -> list[list[float]]:
         """Score each prompt over ``option_labels`` via 1-pass prefill next-token logprobs."""
         k = len(option_labels)
@@ -738,6 +763,7 @@ class GenRMScorer:
         if _observations is not None:
             _observations.extend(_PrefillObservation(len(seq)) for seq in full_seqs)
 
+        eff_fp32_head = self.fp32_candidate_head if fp32_candidate_head is None else bool(fp32_candidate_head)
         resolved_batch = self.batch_size if _batch_size is None else _batch_size
         custom_fn = getattr(eng, "score_next_token_logprobs", None)
         if callable(custom_fn):
@@ -746,6 +772,7 @@ class GenRMScorer:
             raw_rows = score_next_token_logprobs_mlx(
                 eng, full_seqs, cand_groups, batch_size=resolved_batch, _observations=_observations,
                 gdn_state_mode=_gdn_state_mode, pin_singleton_bf16=_pin_singleton_bf16,
+                fp32_candidate_head=eff_fp32_head,
             )
         return [_normalize_choice_probs(row, k) for row in raw_rows]
 
@@ -820,8 +847,10 @@ class GenRMScorer:
             observed = observations[i] if observations else None
             fingerprint = None
             if model_dir is not None and observed is not None and observed.modes is not None:
+                head_prec = "fp32_candidates" if self.fp32_candidate_head else None
                 fingerprint = dict(_binary_fingerprint(
                     Path(model_dir), observed.batch_size, template, observed.modes, observed.gdn_metal,
+                    head_precision=head_prec,
                 ))
             p = min(1.0 - 1e-9, max(1e-9, probability))
             score = math.log(p / (1.0 - p))

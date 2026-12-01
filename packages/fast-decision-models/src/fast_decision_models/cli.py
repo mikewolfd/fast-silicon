@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from dataclasses import asdict
 import json
+import math
 from pathlib import Path
 import sys
+from tempfile import NamedTemporaryFile
 import time
 from typing import Any
 
@@ -73,6 +76,20 @@ def _parse_criteria(raw: str | None, qtype: str) -> Any:
 
 def _profile_path(value: str | None) -> str | None:
     return None if value == "builtin" else value
+
+
+def _write_json_atomic(output: Path, payload: Mapping[str, Any]) -> None:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(payload, stream, indent=2)
+            stream.write("\n")
+        output.hardlink_to(temporary)
+    finally:
+        if temporary is not None and temporary.exists():
+            temporary.unlink()
 
 
 def _cmd_score(args: argparse.Namespace) -> int:
@@ -146,8 +163,9 @@ def _cmd_score(args: argparse.Namespace) -> int:
                 raise ValueError("Supply 2 to 8 candidate responses in --criteria as a JSON array.")
             prompt = "\n\n".join(part for part in (args.state, args.question) if part)
             profile = load_reward_profile(_profile_path(args.profile))
+            bd_kw = {"behaviour_digest": args.behaviour_digest} if getattr(args, "behaviour_digest", None) is not None else {}
             with RewardModelScorer(model_dir=args.reward_model_dir, local_files_only=True, profile=profile) as scorer:
-                result, = scorer.score_best_of_k([(prompt, crit)])
+                result, = scorer.score_best_of_k([(prompt, crit)], **bd_kw)
             payload = {**asdict(result), "backend": args.backend, "type": args.type, "reason": result.abstain_reason}
         elif args.backend == "genrm":
             from .genrm import GenRMScorer, load_ragtruth_profile
@@ -159,7 +177,12 @@ def _cmd_score(args: argparse.Namespace) -> int:
                     if args.answer is not None:
                         profile = load_ragtruth_profile(_profile_path(args.profile))
                         item = {"context": args.state, "query": args.question, "output": args.answer}
-                        decision, = genrm.decide_ragtruth_faithfulness([item], profile=profile)
+                        bd_kw = (
+                            {"behaviour_digest": args.behaviour_digest}
+                            if getattr(args, "behaviour_digest", None) is not None
+                            else {}
+                        )
+                        decision, = genrm.decide_ragtruth_faithfulness([item], profile=profile, **bd_kw)
                         p_true = decision.probability_yes
                     else:
                         prompt = f"Context:\n{args.state}\n\nQuestion: {args.question}"
@@ -299,6 +322,51 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     return 0
 
 
+_CERTIFIABLE_VERSION_FIELDS = frozenset({"macos_build", "mlx_version", "mlx_lm_version", "transformers_version"})
+
+
+def _certify_verified_profile(profile, outcome: Mapping[str, Any], grouped, shuffled, cases, baselines, *, preference: bool):
+    from dataclasses import replace
+    from datetime import date
+
+    from ._determinism import compare_observations
+
+    if not outcome["score_bits_identical"]:
+        raise ValueError("Cannot certify profile: grouped and shuffled singleton score bits differ.")
+    if not outcome["digest_matches"]:
+        raise ValueError("Cannot certify profile: observed behaviour digest does not match baseline.")
+    if outcome["changed_answered_verdicts"]:
+        raise ValueError("Cannot certify profile: an answered verdict changed from baseline.")
+    observed_fp = outcome["fingerprint"]
+    pinned_fp = profile.fingerprint or {}
+    if not isinstance(observed_fp, Mapping) or observed_fp.keys() != pinned_fp.keys():
+        raise ValueError("Cannot certify profile: observed runtime fingerprint keys do not match profile.")
+    for key, expected_val in pinned_fp.items():
+        if key in _CERTIFIABLE_VERSION_FIELDS:
+            continue
+        if type(observed_fp[key]) is not type(expected_val) or observed_fp[key] != expected_val:
+            raise ValueError(f"Cannot certify profile: field {key!r} changed ({observed_fp[key]!r} != {expected_val!r}).")
+
+    new_setup = {k: observed_fp[k] for k in ("chip_family", "mlx_version", "macos_build") if k in observed_fp}
+    existing = [dict(row) for row in (profile.verified_on or ())]
+    if new_setup and new_setup not in existing:
+        existing.append(new_setup)
+    certified = replace(
+        profile,
+        fingerprint=dict(observed_fp),
+        verified_on=tuple(existing),
+        fit_record={
+            **(profile.fit_record or {}),
+            "certified_from_digest": outcome["behaviour_digest"],
+            "certified_date": date.today().isoformat(),
+        },
+    )
+    rechecked = compare_observations(
+        certified, [case["id"] for case in cases], grouped, shuffled, baselines, preference=preference,
+    )
+    return certified, rechecked
+
+
 def _verify_fitted_profiles(args: argparse.Namespace) -> int:
     from functools import partial
     from importlib.util import find_spec
@@ -307,25 +375,50 @@ def _verify_fitted_profiles(args: argparse.Namespace) -> int:
     from ._determinism import judge_observations, reward_observations
     from .genrm import GenRMScorer, load_ragtruth_profile
 
+    write_profile: Path | None = getattr(args, "write_profile", None)
+    if write_profile is not None:
+        if not args.determinism:
+            raise ValueError("--write-profile requires --determinism.")
+        if args.backend not in ("genrm", "reward-model"):
+            raise ValueError("Choose --backend genrm or reward-model when using --write-profile.")
+        if write_profile.exists():
+            raise FileExistsError(f"Profile output already exists: {write_profile}")
     if args.profile and args.backend == "all":
         raise ValueError("Choose one backend when supplying --profile.")
     path = _profile_path(args.profile)
     outcomes = {}
+    captures: dict[str, tuple[Any, Any, Any, Any, Any, bool]] = {}
     with acquire_hw_lock("cli_verify_fitted_profiles"):
         if args.backend in ("all", "genrm"):
             profile = load_ragtruth_profile(path)
             with GenRMScorer(model_dir=args.qwen_model_dir, batch_size=args.batch_size) as scorer:
                 observe = partial(judge_observations, scorer, profile=profile)
-                outcomes["genrm"] = _verify_observations(profile, fixture.JUDGE_CASES, fixture.JUDGE_SCORES, observe)
+                out, cap = _verify_observations_with_capture(
+                    profile, fixture.JUDGE_CASES, fixture.JUDGE_SCORES, observe,
+                )
+                outcomes["genrm"] = out
+                captures["genrm"] = (profile, *cap, False)
         if args.backend == "reward-model" or (args.backend == "all" and find_spec("mlx_lm") is not None):
             from .reward_model import RewardModelScorer, load_reward_profile
 
             profile = load_reward_profile(path)
             with RewardModelScorer(model_dir=args.reward_model_dir, local_files_only=True, profile=profile) as scorer:
                 observe = partial(reward_observations, scorer)
-                outcomes["reward-model"] = _verify_observations(
+                out, cap = _verify_observations_with_capture(
                     profile, fixture.REWARD_CASES, fixture.REWARD_SCORES, observe, preference=True,
                 )
+                outcomes["reward-model"] = out
+                captures["reward-model"] = (profile, *cap, True)
+    if write_profile is not None:
+        if args.backend not in outcomes:
+            raise ValueError(f"Backend {args.backend!r} produced no verification outcome.")
+        prof, grouped, shuffled, cases, baselines, pref = captures[args.backend]
+        certified, rechecked = _certify_verified_profile(
+            prof, outcomes[args.backend], grouped, shuffled, cases, baselines, preference=pref,
+        )
+        _write_json_atomic(write_profile, certified.to_dict())
+        rechecked["written_profile"] = str(write_profile)
+        outcomes[args.backend] = rechecked
     if args.json:
         print(json.dumps(outcomes, indent=2))
     else:
@@ -335,6 +428,8 @@ def _verify_fitted_profiles(args: argparse.Namespace) -> int:
             print(json.dumps(result["fingerprint"], sort_keys=True))
             print(f"Digest {result['behaviour_digest']}")
             print(f"Largest difference {result['largest_score_difference']:.6f}, changed verdicts {result['changed_verdicts']}")
+            if "written_profile" in result:
+                print(f"Certified profile written to {result['written_profile']}")
             for explanation in result["setup_notes"] + result["failures"]:
                 print(explanation)
             if not result["passed"] and result["refit_command"]:
@@ -342,15 +437,33 @@ def _verify_fitted_profiles(args: argparse.Namespace) -> int:
     return int(not all(outcome["passed"] for outcome in outcomes.values()))
 
 
-def _verify_observations(profile, cases, baselines, observe, *, preference=False):
+def _verify_observations_with_capture(profile, cases, baselines, observe, *, preference=False):
     from ._determinism import compare_observations, shuffled_observations
 
     grouped = observe(cases)
     shuffled = shuffled_observations(cases, observe)
     baselines = (profile.fit_record or {}).get("behaviour_scores", baselines)
-    return compare_observations(
+    result = compare_observations(
         profile, [case["id"] for case in cases], grouped, shuffled, baselines, preference=preference,
     )
+    return result, (grouped, shuffled, cases, baselines)
+
+
+def _verify_observations(profile, cases, baselines, observe, *, preference=False):
+    return _verify_observations_with_capture(profile, cases, baselines, observe, preference=preference)[0]
+
+
+def _check_fit_fingerprints(fit_rows, control_fp: Mapping[str, Any], *, allow_default_short_prefill: bool) -> None:
+    for row in fit_rows:
+        fp = row.fingerprint
+        if not isinstance(fp, Mapping) or fp.keys() != control_fp.keys():
+            raise ValueError("Fit and control inputs must resolve to one observable prefill setup.")
+        for key, expected in control_fp.items():
+            actual = fp[key]
+            if allow_default_short_prefill and key == "prefill_mode" and actual in (expected, "default"):
+                continue
+            if type(actual) is not type(expected) or actual != expected:
+                raise ValueError("Fit and control inputs must resolve to one observable prefill setup.")
 
 
 def _cmd_refit(args: argparse.Namespace) -> int:
@@ -358,68 +471,140 @@ def _cmd_refit(args: argparse.Namespace) -> int:
     from datetime import date
     from hashlib import sha256
     from functools import partial
-    from math import log
-    from tempfile import NamedTemporaryFile
 
     from ._common import confidence_margin_for_coverage
-    from ._determinism import behaviour_digest, judge_observations, shuffled_observations
-    from ._determinism_cases import JUDGE_CASES
-    from .calibration import fit_noise_band, fit_oos_threshold
+    from ._determinism import behaviour_digest, judge_observations, reward_observations, shuffled_observations
+    from ._determinism_cases import JUDGE_CASES, REWARD_CASES
+    from .calibration import fit_conformal_margin, fit_score_threshold
     from .genrm import GenRMScorer, load_ragtruth_profile
 
     if args.output.exists():
         raise FileExistsError(f"Profile output already exists: {args.output}")
+    explicit_band = getattr(args, "noise_band", None)
+    if explicit_band is not None and (not math.isfinite(explicit_band) or explicit_band < 0.0):
+        raise ValueError("--noise-band must be a finite, non-negative number.")
+    coverage = getattr(args, "coverage", None)
+    target_error = getattr(args, "target_error", None)
+    delta = getattr(args, "delta", 0.05)
+    if coverage is not None and target_error is not None:
+        raise ValueError("Pass either --coverage or --target-error, not both.")
+    if coverage is not None and (not math.isfinite(coverage) or not (0.0 < coverage <= 1.0)):
+        raise ValueError("--coverage must lie in (0, 1].")
+    if target_error is not None and (not math.isfinite(target_error) or not (0.0 < target_error < 1.0)):
+        raise ValueError("--target-error must lie strictly in (0, 1).")
+
     with args.fit_file.open(encoding="utf-8") as stream:
         rows = [json.loads(line) for line in stream if line.strip()]
-    if not all(isinstance(row, dict) and all(isinstance(row.get(k), str) for k in ("id", "context", "query", "output"))
-               and row["id"] and type(row.get("is_faithful")) is bool for row in rows):
-        raise ValueError("Fit rows require id, context, query, output, and a boolean is_faithful.")
-    ids = sorted(row["id"] for row in rows)
-    labels = [row["is_faithful"] for row in rows]
-    if len(set(labels)) != 2 or len(set(ids)) != len(ids):
-        raise ValueError("Fit needs distinct IDs and both grounded and ungrounded labels.")
-    baseline = load_ragtruth_profile()
-    numeric = replace(baseline, fingerprint=None, verified_on=None, behaviour_digest=None)
-    with acquire_hw_lock("cli_refit_judge"), GenRMScorer(model_dir=args.qwen_model_dir, batch_size=1) as scorer:
-        fit = scorer.decide_ragtruth_faithfulness(rows, profile=numeric)
-        observe = partial(judge_observations, scorer, profile=numeric)
-        controls = observe(JUDGE_CASES)
-        repeat = shuffled_observations(JUDGE_CASES, observe)
-    fingerprint = fit[0].fingerprint
-    if fingerprint is None or any(row.fingerprint != fingerprint for row in [*fit, *controls, *repeat]):
-        raise ValueError("Fit and control inputs must resolve to one observable prefill setup.")
-    vectors = [row.scores for row in controls]
-    digest = behaviour_digest(vectors)
-    if digest != behaviour_digest([row.scores for row in repeat]):
-        raise ValueError("The current setup changed score bits between batch shapes. Fix that before fitting.")
-    probability = fit_oos_threshold([row.probability_yes for row in fit], labels, metric="macro_f1")
-    threshold = log(probability / (1.0 - probability))
-    band = fit_noise_band([[row.scores[0] for row in arm] for arm in (controls, repeat)], score_step=0.125)
-    distances = [abs(row.score - threshold) for row in fit]
-    margin = confidence_margin_for_coverage(distances, 0.75, noise_band=band)
-    saved = replace(
-        baseline, threshold=threshold, noise_band=band, confidence_margin=margin, fingerprint=fingerprint,
-        behaviour_digest=digest, verified_on=({key: fingerprint[key] for key in ("chip_family", "mlx_version", "macos_build")},),
-    )
-    verdicts = [saved.decide(row.score, fingerprint=fingerprint, behaviour_digest=digest).verdict for row in fit]
-    answered = sum(verdict != "uncertain" for verdict in verdicts)
-    hits = sum(verdict == ("yes" if truth else "no") for verdict, truth in zip(verdicts, labels, strict=True))
-    saved = replace(saved, fit_record={
+    if not rows:
+        raise ValueError("Fit file cannot be empty.")
+
+    if args.backend == "reward-model":
+        from .reward_model import RewardModelScorer, load_reward_profile
+
+        if not all(
+            isinstance(row, dict)
+            and isinstance(row.get("id"), str) and row["id"]
+            and isinstance(row.get("prompt"), str)
+            and isinstance(row.get("candidates"), list) and 2 <= len(row["candidates"]) <= 8
+            and all(isinstance(cand, str) for cand in row["candidates"])
+            and type(row.get("gold_idx")) is int and 0 <= row["gold_idx"] < len(row["candidates"])
+            for row in rows
+        ):
+            raise ValueError("Preference fit rows require id, prompt, 2..8 string candidates, and integer gold_idx.")
+        ids = sorted(row["id"] for row in rows)
+        if len(set(ids)) != len(ids):
+            raise ValueError("Preference fit rows require distinct IDs.")
+        gold_idxs = [int(row["gold_idx"]) for row in rows]
+        baseline = load_reward_profile()
+        numeric = replace(baseline, fingerprint=None, verified_on=None, behaviour_digest=None)
+        with acquire_hw_lock("cli_refit_reward"), RewardModelScorer(
+            model_dir=args.reward_model_dir, local_files_only=True, profile=numeric,
+        ) as scorer:
+            fit = scorer.score_best_of_k(rows)
+            observe = partial(reward_observations, scorer)
+            controls = observe(REWARD_CASES)
+            repeat = shuffled_observations(REWARD_CASES, observe)
+        fingerprint = controls[0].fingerprint if controls else None
+        if fingerprint is None or any(row.fingerprint != fingerprint for row in [*fit, *controls, *repeat]):
+            raise ValueError("Fit and control inputs must resolve to one observable runtime setup.")
+        vectors = [row.scores for row in controls]
+        digest = behaviour_digest(vectors)
+        if digest != behaviour_digest([row.scores for row in repeat]):
+            raise ValueError("The current setup changed score bits across candidate order or batch shape.")
+        band = float(explicit_band) if explicit_band is not None else float(baseline.lead_noise_band or 0.0)
+        band_source = "explicit" if explicit_band is not None else "baseline_floor"
+        leads = [sorted(row.scores, reverse=True)[0] - sorted(row.scores, reverse=True)[1] for row in fit]
+        correct_flags = [row.best_idx == gold for row, gold in zip(fit, gold_idxs, strict=True)]
+        conformal_info = None
+        if target_error is not None:
+            margin, conformal_info = fit_conformal_margin(
+                leads, correct_flags, target_error=target_error, delta=delta, noise_band=band,
+            )
+        else:
+            margin = confidence_margin_for_coverage(leads, coverage if coverage is not None else 0.68, noise_band=band)
+        saved = replace(
+            baseline, lead_noise_band=band, confidence_margin=margin, fingerprint=fingerprint,
+            behaviour_digest=digest,
+            verified_on=({key: fingerprint[key] for key in ("chip_family", "mlx_version", "macos_build")},),
+        )
+        verdicts = [saved.decide_pick(row.scores, fingerprint=fingerprint, behaviour_digest=digest).verdict for row in fit]
+        answered = sum(verdict != "uncertain" for verdict in verdicts)
+        hits = sum(verdict == gold for verdict, gold in zip(verdicts, gold_idxs, strict=True))
+    else:
+        if not all(
+            isinstance(row, dict) and all(isinstance(row.get(k), str) for k in ("id", "context", "query", "output"))
+            and row["id"] and type(row.get("is_faithful")) is bool for row in rows
+        ):
+            raise ValueError("Fit rows require id, context, query, output, and a boolean is_faithful.")
+        ids = sorted(row["id"] for row in rows)
+        labels = [row["is_faithful"] for row in rows]
+        if len(set(labels)) != 2 or len(set(ids)) != len(ids):
+            raise ValueError("Fit needs distinct IDs and both grounded and ungrounded labels.")
+        baseline = load_ragtruth_profile()
+        numeric = replace(baseline, fingerprint=None, verified_on=None, behaviour_digest=None)
+        with acquire_hw_lock("cli_refit_judge"), GenRMScorer(model_dir=args.qwen_model_dir, batch_size=1) as scorer:
+            fit = scorer.decide_ragtruth_faithfulness(rows, profile=numeric)
+            observe = partial(judge_observations, scorer, profile=numeric)
+            controls = observe(JUDGE_CASES)
+            repeat = shuffled_observations(JUDGE_CASES, observe)
+        fingerprint = controls[0].fingerprint if controls else None
+        if fingerprint is None or any(row.fingerprint != fingerprint for row in [*controls, *repeat]):
+            raise ValueError("Control inputs must resolve to one observable prefill setup.")
+        _check_fit_fingerprints(fit, fingerprint, allow_default_short_prefill=True)
+        vectors = [row.scores for row in controls]
+        digest = behaviour_digest(vectors)
+        if digest != behaviour_digest([row.scores for row in repeat]):
+            raise ValueError("The current setup changed score bits between batch shapes. Fix that before fitting.")
+        threshold = fit_score_threshold([row.score for row in fit], labels, metric="macro_f1")
+        band = float(explicit_band) if explicit_band is not None else float(baseline.noise_band or 0.125)
+        band_source = "explicit" if explicit_band is not None else "baseline_floor"
+        distances = [abs(row.score - threshold) for row in fit]
+        correct_flags = [(row.score >= threshold) == truth for row, truth in zip(fit, labels, strict=True)]
+        conformal_info = None
+        if target_error is not None:
+            margin, conformal_info = fit_conformal_margin(
+                distances, correct_flags, target_error=target_error, delta=delta, noise_band=band,
+            )
+        else:
+            margin = confidence_margin_for_coverage(distances, coverage if coverage is not None else 0.75, noise_band=band)
+        saved = replace(
+            baseline, threshold=threshold, noise_band=band, confidence_margin=margin, fingerprint=fingerprint,
+            behaviour_digest=digest, verified_on=({key: fingerprint[key] for key in ("chip_family", "mlx_version", "macos_build")},),
+        )
+        verdicts = [saved.decide(row.score, fingerprint=fingerprint, behaviour_digest=digest).verdict for row in fit]
+        answered = sum(verdict != "uncertain" for verdict in verdicts)
+        hits = sum(verdict == ("yes" if truth else "no") for verdict, truth in zip(verdicts, labels, strict=True))
+
+    fit_record: dict[str, Any] = {
         "dataset": "caller-supplied", "split": "fit", "date": date.today().isoformat(), "n": len(fit),
         "ids_sha256": sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest(),
         "coverage": answered / len(fit), "accuracy_on_answered": hits / answered if answered else None,
-        "flips": 0, "behaviour_scores": vectors,
-    })
-    temporary = None
-    try:
-        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=args.output.parent, delete=False) as stream:
-            temporary = Path(stream.name)
-            json.dump(saved.to_dict(), stream, indent=2)
-            stream.write("\n")
-        args.output.hardlink_to(temporary)
-    finally:
-        if temporary is not None:
-            temporary.unlink()
+        "flips": 0, "noise_band_source": band_source, "behaviour_scores": vectors,
+    }
+    if conformal_info is not None:
+        fit_record["conformal_risk"] = conformal_info
+    saved = replace(saved, fit_record=fit_record)
+    _write_json_atomic(args.output, saved.to_dict())
     print(f"Saved {answered}/{len(fit)} answered fit profile to {args.output}.")
     return 0
 
@@ -518,6 +703,7 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--qwen-model-dir", default=None, help="Optional local Qwen3.5 model dir for --backend genrm")
     sc.add_argument("--reward-model-dir", type=Path, help="Optional local Skywork snapshot")
     sc.add_argument("--profile", metavar="PATH", help="Load a fitted JSON profile or use 'builtin'")
+    sc.add_argument("--behaviour-digest", help="32-case determinism fixture SHA-256 digest for runtime verification")
     sc.add_argument("--answer", help="Candidate answer to check against --state and --question")
     sc.add_argument("--kev-quant", choices=("auto", "w8", "w4", "bf16"), default="auto")
     sc.add_argument("--json", action="store_true")
@@ -532,16 +718,22 @@ def build_parser() -> argparse.ArgumentParser:
     vf.add_argument("--determinism", action="store_true", help="Check grouped and shuffled singleton scores")
     vf.add_argument("--json", action="store_true")
     vf.add_argument("--profile", metavar="PATH", help="Profile to verify, defaulting to the shipped profile")
+    vf.add_argument("--write-profile", type=Path, help="Write a certified profile after exact parity passes")
     vf.add_argument("--batch-size", type=int, default=1, help="GenRM batch size used for the check")
     vf.add_argument("--qwen-model-dir", type=Path)
     vf.add_argument("--reward-model-dir", type=Path)
     vf.set_defaults(func=_cmd_verify)
 
-    rt = sub.add_parser("refit", help="Fit a groundedness profile on local labelled JSONL")
-    rt.add_argument("--backend", choices=("genrm",), default="genrm")
+    rt = sub.add_parser("refit", help="Fit a groundedness or preference profile on local labelled JSONL")
+    rt.add_argument("--backend", choices=("genrm", "reward-model"), default="genrm")
     rt.add_argument("--fit-file", type=Path, required=True)
     rt.add_argument("--output", type=Path, required=True)
     rt.add_argument("--qwen-model-dir", type=Path)
+    rt.add_argument("--reward-model-dir", type=Path)
+    rt.add_argument("--noise-band", type=float, default=None, help="Override cross-setup noise band floor")
+    rt.add_argument("--coverage", type=float, default=None, help="Target answered fraction on fit split")
+    rt.add_argument("--target-error", type=float, default=None, help="Conformal binomial upper-bound target error")
+    rt.add_argument("--delta", type=float, default=0.05, help="Failure probability delta for --target-error")
     rt.set_defaults(func=_cmd_refit)
 
     bn = sub.add_parser("bench", help="Benchmark ANE, Hetero, and/or MLX throughput on synthetic typed queries")

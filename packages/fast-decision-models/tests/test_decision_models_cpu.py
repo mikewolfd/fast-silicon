@@ -3065,3 +3065,146 @@ def test_laya_determinism_checks_scores_without_blocking_on_placement(tmp_path, 
     assert cli.main(["verify", "--determinism", "--backend", "laya-ane", "--laya-dir", str(tmp_path), "--json"]) == 0
     report = json.loads(capsys.readouterr().out)["laya-ane"]
     assert report["passed"] and report["probabilities"] == [0.9, 0.1, 0.1]
+
+
+def test_refit_preserves_band_supports_reward_and_verify_writes_profile(tmp_path, monkeypatch, capsys) -> None:
+    from contextlib import nullcontext
+    from dataclasses import replace
+    import json
+    from math import exp
+
+    from fast_decision_models import _determinism_cases as fixture, cli, genrm, reward_model
+
+    # 1. Verify GenRM refit keeps baseline noise_band floor, tolerates short default fit rows, and honours flags.
+    base_judge = genrm.load_ragtruth_profile()
+    j_scores = {c["id"]: v[0] for c, v in zip(fixture.JUDGE_CASES, fixture.JUDGE_SCORES, strict=True)}
+    build_ref = [base_judge.fingerprint["macos_build"]]
+
+    class _Judge:
+        def __init__(self, *, model_dir=None, batch_size=1):
+            self.batch_size = batch_size
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            pass
+
+        def decide_ragtruth_faithfulness(self, cases, *, profile, behaviour_digest=None):
+            out = []
+            for row in cases:
+                fp = {**base_judge.fingerprint, "macos_build": build_ref[0]}
+                if len(row.get("context", "")) < 15:
+                    fp["prefill_mode"] = "default"  # short prompt < 128 tok
+                sc = j_scores[row["id"]] if row.get("id") in j_scores else (
+                    1.8 if row.get("is_faithful", True) else -1.8
+                )
+                dec = profile.decide(sc, fingerprint=fp, behaviour_digest=behaviour_digest)
+                out.append(genrm.GenRMBinaryResult(1.0 / (1.0 + exp(-sc)), sc, *dec, fp, 64))
+            return out
+
+    monkeypatch.setattr(cli, "acquire_hw_lock", lambda _label: nullcontext())
+    monkeypatch.setattr(genrm, "GenRMScorer", _Judge)
+    fit_j = tmp_path / "fit-genrm.jsonl"
+    fit_rows_j = [
+        {"id": f"r{i}", "context": "short ctx", "query": "q?", "output": "a.", "is_faithful": i >= 4}
+        for i in range(8)
+    ]
+    fit_j.write_text("".join(json.dumps(r) + "\n" for r in fit_rows_j))
+    out_j = tmp_path / "genrm-refit.json"
+    assert cli.main(["refit", "--backend", "genrm", "--fit-file", str(fit_j), "--output", str(out_j)]) == 0
+    capsys.readouterr()
+    refit_prof = genrm.load_ragtruth_profile(out_j)
+    # Did NOT collapse to 0.125; preserved baseline cross-setup noise band floor!
+    assert refit_prof.noise_band == pytest.approx(base_judge.noise_band)
+    assert refit_prof.threshold == pytest.approx(0.0)
+    assert refit_prof.fit_record["noise_band_source"] == "baseline_floor"
+
+    # Rejects fit-row budget_fallback!
+    class _BudgetJudge(_Judge):
+        def decide_ragtruth_faithfulness(self, cases, *, profile, behaviour_digest=None):
+            rows = super().decide_ragtruth_faithfulness(cases, profile=profile, behaviour_digest=behaviour_digest)
+            if cases and cases[0].get("id") == "r0":
+                rows[0] = replace(rows[0], fingerprint={**rows[0].fingerprint, "prefill_mode": "budget_fallback"})
+            return rows
+
+    monkeypatch.setattr(genrm, "GenRMScorer", _BudgetJudge)
+    with pytest.raises(SystemExit) as bad_refit:
+        cli.main(["refit", "--backend", "genrm", "--fit-file", str(fit_j), "--output", str(tmp_path / "fail.json")])
+    assert bad_refit.value.code == 2
+    monkeypatch.setattr(genrm, "GenRMScorer", _Judge)
+
+    # 2. Verify --write-profile certifies a new macOS build when score bits match, and refuses a chip change.
+    build_ref[0] = "26B999"
+    cert_j = tmp_path / "cert-genrm.json"
+    assert cli.main(["verify", "--determinism", "--backend", "genrm", "--write-profile", str(cert_j), "--json"]) == 0
+    v_rep = json.loads(capsys.readouterr().out)["genrm"]
+    assert v_rep["passed"] and v_rep["written_profile"] == str(cert_j)
+    assert v_rep["verdict_coverage"] == {"uncertain": 16, "yes": 16}
+    assert any("negative/positive parity" in n for n in v_rep["setup_notes"])
+
+    # Score with --behaviour-digest on new build using original profile works when digest passed.
+    assert cli.main([
+        "score", "--type", "noul", "--profile", "builtin", "--question", "q?", "--state", "s.", "--answer", "a.",
+        "--behaviour-digest", base_judge.behaviour_digest, "--json",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["verdict"] in ("yes", "no", "uncertain")
+
+    # 3. Verify reward-model refit and write-profile.
+    base_rew = reward_model.load_reward_profile()
+    rew_fp = [dict(base_rew.fingerprint)]
+
+    class _Reward:
+        def __init__(self, *, model_dir=None, local_files_only=True, profile=None):
+            self.profile = profile or base_rew
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            pass
+
+        def score_best_of_k(self, cases, *, behaviour_digest=None):
+            by_prompt = {c["prompt"]: idx for idx, c in enumerate(fixture.REWARD_CASES)}
+            out = []
+            for idx, case in enumerate(cases):
+                prompt = case["prompt"] if isinstance(case, dict) else case[0]
+                cands = case["candidates"] if isinstance(case, dict) else case[1]
+                if prompt in by_prompt:
+                    pos = by_prompt[prompt]
+                    raw = tuple(fixture.REWARD_SCORES[pos])
+                    if list(cands) != list(fixture.REWARD_CASES[pos]["candidates"]):
+                        raw = tuple(reversed(raw))
+                else:
+                    raw = (4.0, 0.0) if idx % 2 == 0 else (1.0, 0.5)
+                dec = self.profile.decide_pick(raw, fingerprint=rew_fp[0], behaviour_digest=behaviour_digest)
+                out.append(reward_model.RewardModelResult(
+                    best_idx=0, probs=(0.9, 0.1), margin_top1_top2=0.8,
+                    decision_margin=abs(raw[0] - raw[1]), abstain=dec.verdict == "uncertain",
+                    abstain_reason=dec.reason, scores=raw, verdict=dec.verdict,
+                    token_counts=(12, 12), fingerprint=rew_fp[0],
+                ))
+            return out
+
+    monkeypatch.setattr(reward_model, "RewardModelScorer", _Reward)
+    fit_r = tmp_path / "fit-reward.jsonl"
+    fit_rows_r = [{"id": f"rw{i}", "prompt": "p", "candidates": ["good", "bad"], "gold_idx": 0} for i in range(6)]
+    fit_r.write_text("".join(json.dumps(r) + "\n" for r in fit_rows_r))
+    out_r = tmp_path / "reward-refit.json"
+    assert cli.main([
+        "refit", "--backend", "reward-model", "--fit-file", str(fit_r), "--output", str(out_r),
+        "--noise-band", "0.05", "--target-error", "0.5",
+    ]) == 0
+    capsys.readouterr()
+    saved_r = reward_model.load_reward_profile(out_r)
+    assert saved_r.lead_noise_band == pytest.approx(0.05)
+    assert saved_r.behaviour_digest == base_rew.behaviour_digest
+
+    # Refuses --write-profile when chip_family changed!
+    rew_fp[0] = {**base_rew.fingerprint, "chip_family": "M4 Pro"}
+    with pytest.raises(SystemExit) as bad_chip:
+        cli.main([
+            "verify", "--determinism", "--backend", "reward-model", "--write-profile", str(tmp_path / "m4.json"),
+        ])
+    assert bad_chip.value.code == 2
+    assert not (tmp_path / "m4.json").exists()

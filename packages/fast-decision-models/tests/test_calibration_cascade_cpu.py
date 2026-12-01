@@ -18,10 +18,12 @@ from fast_decision_models.calibration import (
     apply_multiclass_temperature,
     apply_oos_decision,
     fit_calibrated_profile,
+    fit_conformal_margin,
     fit_multiclass_temperature,
     fit_noise_band,
     fit_oof_calibrated_scores,
     fit_oos_threshold,
+    fit_score_threshold,
     stratified_kfold_indices,
 )
 from fast_shared.outcome_eval.decisions import (
@@ -642,3 +644,40 @@ def test_decision_cascade_lazy_skip_and_direct_tertiary_cpu() -> None:
     assert tert_calls == 1
     assert r2["tertiary_escalated_indices"] == [0]
     assert r2["stage1_pred_domains"] == ["b"]
+
+
+def test_fit_score_threshold_and_conformal_margin_and_decoupled_lead_margin_cpu() -> None:
+    # Unclamped negative log-odds threshold sweep (would clip to 1e-6 under probability-space fit_oos_threshold).
+    log_odds = [-3.0, -2.0, -1.0, 0.5]
+    labels = [0, 0, 1, 1]
+    assert fit_score_threshold(log_odds, labels, metric="macro_f1") == pytest.approx(-1.5)
+
+    # Exact Clopper-Pearson UCB margin: outer 40 clean points (UCB <= 0.072 <= 0.10), inner 10 errors rejected.
+    dists = [5.0 - 0.01 * i for i in range(40)] + [0.5 - 0.01 * i for i in range(10)]
+    ok = [True] * 40 + [False] * 10
+    margin, info = fit_conformal_margin(dists, ok, target_error=0.10, delta=0.05, noise_band=0.10)
+    assert info["achieved"] is True
+    assert info["n_answered"] == 40
+    assert info["n_errors"] == 0
+    assert info["error_ucb"] <= 0.10
+    prof_conf = CalibrationProfile("toy", "grounded", "platt", threshold=0.0, noise_band=0.10, confidence_margin=margin)
+    assert prof_conf.decide(min(dists[:40])).verdict == "yes"
+    assert prof_conf.decide(max(dists[40:])).verdict == "uncertain"
+
+    # Impossible target returns achieved=False gracefully.
+    _, fail_info = fit_conformal_margin([1.0, 2.0, 3.0], [True, False, True], target_error=0.10, delta=0.05)
+    assert fail_info["achieved"] is False
+
+    # Decoupled floor confidence_margin vs lead_confidence_margin on decide_pick.
+    routed = CalibrationProfile(
+        "router", "routing", "temperature",
+        threshold=0.70, noise_band=0.0, lead_noise_band=0.0,
+        confidence_margin=0.15, lead_confidence_margin=0.02,
+    )
+    assert CalibrationProfile.from_dict(json.loads(json.dumps(routed.to_dict()))) == routed
+    # Floor easily clears (0.90 - 0.70 = 0.20 > 0.15), lead (0.54 - 0.46 = 0.08 > 0.02) -> answers 0!
+    assert routed.decide_pick([0.54, 0.46], floor_score=0.90).verdict == 0
+    # Tight lead (0.505 - 0.495 = 0.01 <= 0.02) -> abstains on confidence_margin.
+    assert routed.decide_pick([0.505, 0.495], floor_score=0.90)[:2] == ("uncertain", "confidence_margin")
+    # Weak floor (0.80 - 0.70 = 0.10 <= 0.15) despite wide lead -> abstains on confidence_margin.
+    assert routed.decide_pick([0.99, 0.01], floor_score=0.80)[:2] == ("uncertain", "confidence_margin")

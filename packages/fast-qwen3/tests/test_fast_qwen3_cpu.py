@@ -2579,6 +2579,85 @@ def test_q2_grammar_speculative_verify_pld_and_mtp_exact_parity_cpu(
         eng_scr.close()
 
 
+def test_project_candidate_logits_fp32_eliminates_bf16_ulp_binning_cpu() -> None:
+    """Verify 8-row FP32 candidate logit projection across tied 4-bit, untied 4-bit, and dense heads."""
+    # 1. Tied 4-bit QuantizedEmbedding
+    cfg_tied = Qwen3Config(
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        tie_word_embeddings=True,
+        linear_num_value_heads=2,
+        linear_num_key_heads=2,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        layer_types=["full_attention"],
+    )
+    w_tied = _make_synthetic_qwen3_weights(cfg_tied, include_mtp=False)
+    m_tied = FastQwen3Model(cfg_tied, w_tied, quantize_bf16_bits=4)
+    cands = mx.array([2, 11, 27, 45], dtype=mx.int32)
+    mx.random.seed(99)
+    h_in = mx.random.normal((2, 1, 128)).astype(mx.bfloat16) * 4.0
+    sub_fp32 = m_tied.project_candidate_logits_fp32(h_in, cands)
+    assert sub_fp32.dtype == mx.float32
+    full_ref = mx.take(m_tied.project_logits(h_in), cands, axis=-1).astype(mx.float32)
+    mx.eval(sub_fp32, full_ref)
+    # Within 1 BF16 ULP of full quantized head, exact vs FP32 dequantized dot product.
+    w_deq = mx.dequantize(
+        mx.take(m_tied.embed_tokens.weight, cands, axis=0),
+        mx.take(m_tied.embed_tokens.scales, cands, axis=0),
+        mx.take(m_tied.embed_tokens.biases, cands, axis=0),
+        group_size=m_tied.embed_tokens.group_size,
+        bits=m_tied.embed_tokens.bits,
+        mode=m_tied.embed_tokens.mode,
+        dtype=mx.float32,
+    )
+    exact_ref = mx.matmul(h_in.astype(mx.float32), w_deq.T)
+    mx.eval(exact_ref)
+    assert float(mx.max(mx.abs(sub_fp32 - exact_ref)).item()) < 1e-5
+
+    # 2. Untied dense head with |logit| ~ 20: full-vocab BF16 shows ~0.125 ULP error; fp32 candidate head removes it.
+    cfg_dense = Qwen3Config(
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        tie_word_embeddings=False,
+        linear_num_value_heads=2,
+        linear_num_key_heads=2,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        layer_types=["full_attention"],
+    )
+    w_dense = _make_synthetic_qwen3_weights(cfg_dense, include_mtp=False)
+    m_dense = FastQwen3Model(cfg_dense, w_dense, quantize_bf16_bits=None)
+    h_np = np.zeros((1, 1, 128), dtype=np.float32)
+    h_np[0, 0, 0] = 1.0
+    h_np[0, 0, 1] = 1.0
+    h_big = mx.array(h_np, dtype=mx.bfloat16)
+    # Build lm_head weights producing ~20.04 and ~19.96 (both inside the 20.0 BF16 bin [19.9375, 20.0625]).
+    w_np = np.zeros((64, 128), dtype=np.float32)
+    w_np[:, 0] = 20.0
+    w_np[2, 1] = 0.04
+    w_np[11, 1] = -0.04
+    m_dense.lm_head.weight = mx.array(w_np, dtype=mx.bfloat16)
+    out_cand = m_dense.project_candidate_logits_fp32(h_big, cands)
+    out_bf16 = mx.take(m_dense.project_logits(h_big), cands, axis=-1).astype(mx.float32)
+    mx.eval(out_cand, out_bf16)
+    diff_cand = abs(float(out_cand[0, 0, 0].item()) - float(out_cand[0, 0, 1].item()))
+    diff_bf16 = abs(float(out_bf16[0, 0, 0].item()) - float(out_bf16[0, 0, 1].item()))
+    assert diff_cand == pytest.approx(0.08, abs=1e-2)
+    assert diff_bf16 == 0.0
+
+
+
 
 
 

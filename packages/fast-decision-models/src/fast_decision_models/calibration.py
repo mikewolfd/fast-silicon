@@ -9,7 +9,7 @@ from itertools import combinations
 import math
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from ._common import compare_runtime_setup
+from ._common import compare_runtime_setup, margin_for_cutoff
 
 if TYPE_CHECKING:
     import numpy as np
@@ -230,6 +230,96 @@ def fit_multiclass_temperature(
     return float(best_t)
 
 
+def _sweep_binary_threshold(
+    scores_in: Any,
+    y_bin_in: Any,
+    *,
+    metric: str,
+    fallback_threshold: float,
+    prob_bounds: bool,
+) -> float:
+    """Maximize ``metric`` over exact distinct-score midpoints, optionally clipping to open probability bounds."""
+    np = _np()
+    scores = np.asarray(scores_in, dtype=np.float64).reshape(-1)
+    lbl = np.asarray(y_bin_in, dtype=np.int64).reshape(-1)
+    if scores.shape != lbl.shape:
+        raise ValueError(f"Shape mismatch: scores={scores.shape} vs y={lbl.shape}")
+    if scores.size == 0:
+        raise ValueError("Cannot fit threshold on empty data.")
+    if not bool(np.all(np.isfinite(scores))):
+        raise ValueError("Threshold inputs contain NaN or Inf.")
+
+    y_bin = (lbl != 0).astype(np.int64)
+    n_total = int(y_bin.size)
+    n_pos = int(np.sum(y_bin == 1))
+    n_neg = n_total - n_pos
+    if n_pos == 0 or n_neg == 0:
+        return float(fallback_threshold)
+
+    order = np.argsort(scores, kind="mergesort")
+    s_sorted = scores[order]
+    y_sorted = y_bin[order]
+
+    cum_pos = np.cumsum(y_sorted)
+    cum_neg = np.cumsum(1 - y_sorted)
+
+    def _bound(val: float) -> float:
+        return float(np.clip(val, 1e-6, 1.0 - 1e-6)) if prob_bounds else float(val)
+
+    # Candidate midpoints between distinct sorted score values plus extremes.
+    diff_mask = np.diff(s_sorted) > 1e-12
+    split_idxs = np.flatnonzero(diff_mask)
+    cand_thresholds: list[float] = [_bound(float(s_sorted[0]) - 1e-6)]
+    cand_metrics: list[float] = []
+
+    def _eval_counts(tp: int, fp: int, fn: int, tn: int) -> float:
+        if metric == "f1":
+            denom = 2 * tp + fp + fn
+            return (2.0 * tp / float(denom)) if denom > 0 else 0.0
+        if metric == "macro_f1":
+            d_pos = 2 * tp + fp + fn
+            d_neg = 2 * tn + fn + fp
+            f1_p = (2.0 * tp / float(d_pos)) if d_pos > 0 else 0.0
+            f1_n = (2.0 * tn / float(d_neg)) if d_neg > 0 else 0.0
+            return 0.5 * (f1_p + f1_n)
+        return (float(tp) / float(n_pos)) - (float(fp) / float(n_neg))
+
+    cand_metrics.append(_eval_counts(n_pos, n_neg, 0, 0))
+    for i in split_idxs:
+        fn = int(cum_pos[i])
+        tn = int(cum_neg[i])
+        tp = n_pos - fn
+        fp = n_neg - tn
+        t_mid = 0.5 * float(s_sorted[i] + s_sorted[i + 1])
+        cand_thresholds.append(_bound(t_mid))
+        cand_metrics.append(_eval_counts(tp, fp, fn, tn))
+    cand_thresholds.append(_bound(float(s_sorted[-1]) + 1e-6))
+    cand_metrics.append(_eval_counts(0, 0, n_pos, n_neg))
+
+    best_val = max(cand_metrics)
+    tied = [t for t, m in zip(cand_thresholds, cand_metrics) if m >= best_val - 1e-12]
+    return float(tied[len(tied) // 2])
+
+
+def fit_score_threshold(
+    scores: Any,
+    y_bin: Any,
+    *,
+    metric: str = "macro_f1",
+    fallback_threshold: float = 0.0,
+) -> float:
+    """Fit exact threshold in unconstrained raw score units (e.g. log-odds) without probability clamping."""
+    if metric not in ("f1", "macro_f1", "youden"):
+        raise ValueError(f"Unsupported threshold metric {metric!r}; expected 'f1', 'macro_f1', or 'youden'")
+    np = _np()
+    arr = np.asarray(scores, dtype=np.float64)
+    if arr.ndim != 1:
+        raise ValueError(f"Expected 1D raw score sequence, got shape={arr.shape}")
+    return _sweep_binary_threshold(
+        arr, y_bin, metric=metric, fallback_threshold=fallback_threshold, prob_bounds=False,
+    )
+
+
 def fit_oos_threshold(
     scores_or_probs: Any,
     y_oos: Any,
@@ -255,62 +345,9 @@ def fit_oos_threshold(
     else:
         raise ValueError(f"Expected 1D scores or 2D probabilities, got shape={arr.shape}")
 
-    lbl = np.asarray(y_oos, dtype=np.int64).reshape(-1)
-    scores = scores.reshape(-1)
-    if scores.shape != lbl.shape:
-        raise ValueError(f"Shape mismatch: scores={scores.shape} vs y_oos={lbl.shape}")
-    if scores.size == 0:
-        raise ValueError("Cannot fit OOS threshold on empty data.")
-    if not bool(np.all(np.isfinite(scores))):
-        raise ValueError("OOS scores contain NaN or Inf.")
-
-    y_bin = (lbl != 0).astype(np.int64)
-    n_total = int(y_bin.size)
-    n_pos = int(np.sum(y_bin == 1))
-    n_neg = n_total - n_pos
-    if n_pos == 0 or n_neg == 0:
-        return float(fallback_threshold)
-
-    order = np.argsort(scores, kind="mergesort")
-    s_sorted = scores[order]
-    y_sorted = y_bin[order]
-
-    cum_pos = np.cumsum(y_sorted)
-    cum_neg = np.cumsum(1 - y_sorted)
-
-    # Candidate midpoints between distinct sorted score values + clamped extremes.
-    diff_mask = np.diff(s_sorted) > 1e-12
-    split_idxs = np.flatnonzero(diff_mask)
-    cand_thresholds: list[float] = [float(np.clip(s_sorted[0] - 1e-6, 1e-6, 1.0 - 1e-6))]
-    cand_metrics: list[float] = []
-
-    def _eval_counts(tp: int, fp: int, fn: int, tn: int) -> float:
-        if metric == "f1":
-            denom = 2 * tp + fp + fn
-            return (2.0 * tp / float(denom)) if denom > 0 else 0.0
-        if metric == "macro_f1":
-            d_pos = 2 * tp + fp + fn
-            d_neg = 2 * tn + fn + fp
-            f1_p = (2.0 * tp / float(d_pos)) if d_pos > 0 else 0.0
-            f1_n = (2.0 * tn / float(d_neg)) if d_neg > 0 else 0.0
-            return 0.5 * (f1_p + f1_n)
-        return (float(tp) / float(n_pos)) - (float(fp) / float(n_neg))
-
-    cand_metrics.append(_eval_counts(n_pos, n_neg, 0, 0))
-    for i in split_idxs:
-        fn = int(cum_pos[i])
-        tn = int(cum_neg[i])
-        tp = n_pos - fn
-        fp = n_neg - tn
-        t_mid = 0.5 * float(s_sorted[i] + s_sorted[i + 1])
-        cand_thresholds.append(float(np.clip(t_mid, 1e-6, 1.0 - 1e-6)))
-        cand_metrics.append(_eval_counts(tp, fp, fn, tn))
-    cand_thresholds.append(float(np.clip(s_sorted[-1] + 1e-6, 1e-6, 1.0 - 1e-6)))
-    cand_metrics.append(_eval_counts(0, 0, n_pos, n_neg))
-
-    best_val = max(cand_metrics)
-    tied = [t for t, m in zip(cand_thresholds, cand_metrics) if m >= best_val - 1e-12]
-    return float(tied[len(tied) // 2])
+    return _sweep_binary_threshold(
+        scores, y_oos, metric=metric, fallback_threshold=fallback_threshold, prob_bounds=True,
+    )
 
 
 def apply_oos_decision(
@@ -405,6 +442,138 @@ class Decision(NamedTuple):
     refit_command: str | None = None
 
 
+def _binom_cdf_stdlib(k: int, n: int, p: float) -> float:
+    """Compute P(Binomial(n, p) <= k) in pure stdlib math via log-space summation."""
+    if p <= 0.0:
+        return 1.0
+    if p >= 1.0:
+        return 1.0 if k >= n else 0.0
+    if k >= n:
+        return 1.0
+    if k < 0:
+        return 0.0
+    log_p = math.log(p)
+    log_q = math.log1p(-p)
+    lg_n1 = math.lgamma(n + 1)
+    log_terms = [
+        lg_n1 - math.lgamma(j + 1) - math.lgamma(n - j + 1) + j * log_p + (n - j) * log_q
+        for j in range(k + 1)
+    ]
+    max_lt = max(log_terms)
+    return min(1.0, math.exp(max_lt) * sum(math.exp(lt - max_lt) for lt in log_terms))
+
+
+def _clopper_pearson_upper(k: int, n: int, delta: float) -> float:
+    """Exact one-sided (1 - delta) binomial upper confidence bound for k errors in n trials."""
+    if n <= 0 or k >= n:
+        return 1.0
+    if k == 0:
+        return float(1.0 - (delta ** (1.0 / n)))
+    lo = float(k) / float(n)
+    hi = 1.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if _binom_cdf_stdlib(k, n, mid) > delta:
+            lo = mid
+        else:
+            hi = mid
+    return float(hi)
+
+
+def fit_conformal_margin(
+    distances: Sequence[float],
+    correct: Sequence[bool],
+    *,
+    target_error: float = 0.10,
+    delta: float = 0.05,
+    noise_band: float = 0.0,
+) -> tuple[float, dict[str, Any]]:
+    """Select minimum confidence margin above ``noise_band`` with binomial error UCB <= ``target_error``.
+
+    Returns ``(confidence_margin, metadata)`` using pure stdlib math so callers keep fast lazy imports.
+    """
+    dists = [float(d) for d in distances]
+    flags = [bool(c) for c in correct]
+    n_total = len(dists)
+    if n_total == 0 or len(flags) != n_total:
+        raise ValueError("distances and correct must be non-empty and the same length.")
+    if not all(math.isfinite(d) and d >= 0.0 for d in dists):
+        raise ValueError("Expected finite, non-negative decision distances.")
+    if not math.isfinite(noise_band) or noise_band < 0.0:
+        raise ValueError("Expected finite, non-negative noise_band.")
+    if not math.isfinite(target_error) or not (0.0 < target_error < 1.0):
+        raise ValueError("target_error must lie strictly in (0, 1).")
+    if not math.isfinite(delta) or not (0.0 < delta < 1.0):
+        raise ValueError("delta must lie strictly in (0, 1).")
+
+    # Sort descending by distance so each distinct distance cutoff admits a monotone prefix.
+    paired = sorted(zip(dists, flags, strict=True), key=lambda row: row[0], reverse=True)
+    total_above_band = sum(1 for d, _ in paired if d > noise_band)
+    if total_above_band == 0:
+        return 0.0, {
+            "n_total": n_total,
+            "n_answered": 0,
+            "n_errors": 0,
+            "empirical_error": None,
+            "error_ucb": 1.0,
+            "target_error": float(target_error),
+            "delta": float(delta),
+            "achieved": False,
+        }
+
+    # Walk blocks of identical distance from largest to smallest (growing coverage).
+    # We keep the smallest margin (largest answered prefix) whose Clopper-Pearson UCB <= target_error.
+    blocks: list[tuple[float, int, int]] = []
+    idx = 0
+    errors_so_far = 0
+    while idx < n_total:
+        cur_d = paired[idx][0]
+        if cur_d <= noise_band:
+            break
+        j = idx
+        while j < n_total and paired[j][0] == cur_d:
+            if not paired[j][1]:
+                errors_so_far += 1
+            j += 1
+        blocks.append((cur_d, j, errors_so_far))
+        idx = j
+
+    chosen: tuple[float, int, int] | None = None
+    # Check widest coverage first (reverse order over blocks) or walk descending and keep latest passing:
+    # walking descending and updating `chosen` whenever UCB <= target_error naturally selects max coverage
+    # (smallest margin), even though empirical UCB can cross target_error non-monotonically.
+    for cur_d, n_ans, n_err in blocks:
+        if (float(n_err) / float(n_ans)) < target_error and _binom_cdf_stdlib(n_err, n_ans, target_error) <= delta:
+            chosen = (cur_d, n_ans, n_err)
+
+    achieved = chosen is not None
+    if chosen is not None:
+        cutoff, _, _ = chosen
+        margin = margin_for_cutoff(cutoff, noise_band=noise_band)
+        actual_ans = sum(1 for d in dists if d > noise_band + margin)
+        actual_err = sum(1 for d, ok in paired if d > noise_band + margin and not ok)
+        n_ans, n_err = actual_ans, actual_err
+    else:
+        # Strictest non-empty prefix (largest distance block) couldn't satisfy target_error at (1 - delta).
+        max_d = blocks[0][0]
+        margin = max(0.0, max_d - noise_band)
+        actual_ans = sum(1 for d in dists if d > noise_band + margin)
+        actual_err = sum(1 for d, ok in paired if d > noise_band + margin and not ok)
+        n_ans, n_err = actual_ans, actual_err
+
+    ucb = _clopper_pearson_upper(n_err, n_ans, delta) if n_ans > 0 else 1.0
+    return float(margin), {
+        "n_total": n_total,
+        "n_answered": n_ans,
+        "n_errors": n_err,
+        "empirical_error": (float(n_err) / float(n_ans)) if n_ans > 0 else None,
+        "error_ucb": ucb,
+        "target_error": float(target_error),
+        "delta": float(delta),
+        "achieved": achieved,
+    }
+
+
 def fit_noise_band(paired_scores: Any, *, score_step: float) -> float:
     """Fit half the largest paired movement plus one score step.
     For [setup, item, candidate] inputs, use signed differences between candidates.
@@ -423,7 +592,7 @@ def fit_noise_band(paired_scores: Any, *, score_step: float) -> float:
 
 
 _DECISION_FIELDS = (
-    "threshold", "noise_band", "confidence_margin", "fingerprint", "behaviour_digest",
+    "threshold", "noise_band", "confidence_margin", "lead_confidence_margin", "fingerprint", "behaviour_digest",
     "verified_on", "fit_record", "on_mismatch", "refit_command", "lead_noise_band",
 )
 _SETUP_VARIANT_FIELDS = {"mlx_version", "chip_family"}
@@ -444,6 +613,7 @@ class CalibrationProfile:
     threshold: float | None = None
     noise_band: float | None = None
     confidence_margin: float | None = None
+    lead_confidence_margin: float | None = None
     fingerprint: Mapping[str, Any] | None = field(default=None, hash=False)
     behaviour_digest: str | None = None
     verified_on: tuple[Mapping[str, Any], ...] | None = field(default=None, hash=False)
@@ -465,7 +635,7 @@ class CalibrationProfile:
                 raise ValueError(f"Expected finite oos_threshold in (0, 1), got {self.oos_threshold}")
         if self.threshold is not None and not math.isfinite(self.threshold):
             raise ValueError("Expected a finite decision threshold.")
-        for width in (self.noise_band, self.lead_noise_band, self.confidence_margin):
+        for width in (self.noise_band, self.lead_noise_band, self.confidence_margin, self.lead_confidence_margin):
             if width is not None and (not math.isfinite(width) or width < 0):
                 raise ValueError("Expected finite, non-negative decision widths.")
         if self.on_mismatch not in (None, "uncertain", "answer", "error"):
@@ -489,12 +659,15 @@ class CalibrationProfile:
             setups.append((pinned, digest_reason))
         return compare_runtime_setup(runtime, setups, exact=exact)
 
-    def _band_reason(self, score: float, threshold: float, band: float | None) -> str | None:
+    def _band_reason(
+        self, score: float, threshold: float, band: float | None, *, margin: float | None = None,
+    ) -> str | None:
         distance = abs(score - threshold)
         if band is not None and distance <= band:
             return "noise_band"
-        width = (band or 0.0) + (self.confidence_margin or 0.0)
-        if self.confidence_margin and distance <= width:
+        eff_margin = self.confidence_margin if margin is None else margin
+        width = (band or 0.0) + (eff_margin or 0.0)
+        if eff_margin and distance <= width:
             return "confidence_margin"
         return None
 
@@ -539,14 +712,15 @@ class CalibrationProfile:
             observed = scores[best] if floor_score is None else floor_score
             if not math.isfinite(observed):
                 raise ValueError("Expected a finite floor score.")
-            floor_reason = self._band_reason(observed, self.threshold, self.noise_band)
+            floor_reason = self._band_reason(observed, self.threshold, self.noise_band, margin=self.confidence_margin)
             if observed < self.threshold or floor_reason:
                 return self._decision("out_of_scope", floor_reason, evidence)
         lead = scores[best] - scores[ranked[1]] if len(ranked) > 1 else math.inf
         band = self.lead_noise_band
         if band is None and self.noise_band is not None:
             band = 2 * self.noise_band  # Two candidate scores can move in opposite directions.
-        reason = self._band_reason(lead, 0.0, band) or ("tie" if lead == 0 else None)
+        lead_margin = self.confidence_margin if self.lead_confidence_margin is None else self.lead_confidence_margin
+        reason = self._band_reason(lead, 0.0, band, margin=lead_margin) or ("tie" if lead == 0 else None)
         return self._decision(best, reason, evidence)
 
     def apply(self, values: Any, *, from_probs: bool = True) -> np.ndarray:
@@ -1220,10 +1394,12 @@ __all__ = [
     "apply_platt_scaling",
     "check_probability_validity",
     "fit_calibrated_profile",
+    "fit_conformal_margin",
     "fit_multiclass_temperature",
     "fit_noise_band",
     "fit_oof_calibrated_scores",
     "fit_oos_threshold",
     "fit_platt_scaling",
+    "fit_score_threshold",
     "stratified_kfold_indices",
 ]

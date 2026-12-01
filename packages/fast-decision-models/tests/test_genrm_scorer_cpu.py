@@ -667,6 +667,69 @@ def test_decision_models_cli_genrm_score_cpu(monkeypatch: pytest.MonkeyPatch, ca
     assert math.isclose(sum(out2["probs"]), 1.0, abs_tol=1e-9)
 
 
+def test_genrm_fp32_candidate_head_and_symlink_fingerprint_cpu(fake_mlx_array, tmp_path, monkeypatch) -> None:
+    import threading
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from fast_decision_models.calibration import CalibrationProfile
+    from fast_decision_models.genrm import _binary_fingerprint
+    from fast_shared import hw_check
+
+    monkeypatch.setattr(hw_check, "probe_host_hardware", lambda: {
+        "chip_family": "M5", "mlx_version": "0.32.5", "macos_build": "26B131",
+        "mlx_enable_tf32": True, "mlx_metal_no_nax": False,
+    })
+
+    calls: list[str] = []
+
+    class _Model:
+        vocab_remap = None
+        has_full_vocab_fallback = False
+
+        def make_cache(self, *, kv_step: int, kv_i8: bool, batch_size: int, gdn_state_mode: str = "auto"):
+            return [SimpleNamespace(state_mode=gdn_state_mode, kv_mode="bf16")]
+
+        def mpp_linear_stats(self):
+            return {"enabled": False}
+
+        def forward_hidden(self, inp, cache, **_kw):
+            return fake_mlx_array(np.zeros((*inp.shape, 2), dtype=np.float32))
+
+        def project_logits(self, _h, *, full_vocab: bool = False):
+            calls.append("full")
+            raise AssertionError("project_logits should not be called when fp32_candidate_head=True")
+
+        def project_candidate_logits_fp32(self, h, cand_ids, *, full_vocab: bool = False):
+            calls.append("cand_fp32")
+            out = np.zeros((h.shape[0], h.shape[1], int(np.asarray(cand_ids).size)), dtype=np.float32)
+            out[:, :, 0] = 2.0
+            return fake_mlx_array(out)
+
+    tok = _MockChoiceTokenizer()
+    tok.eos_token_id = 9
+    snap = tmp_path / "models--mlx-community--Qwen3.5-4B-OptiQ-4bit" / "snapshots" / "rev123"
+    snap.mkdir(parents=True)
+    alias = tmp_path / "local-alias"
+    alias.symlink_to(snap)
+
+    eng = SimpleNamespace(_lock=threading.Lock(), tokenizer=tok, model=_Model(), model_dir=alias,
+                          _resolve_kv_i8=lambda *_: False)
+    scorer = GenRMScorer(engine=eng, fp32_candidate_head=True)
+    prof = CalibrationProfile("toy", "ragtruth", "platt", threshold=0.0)
+    res, = scorer.decide_yes_no_logprob(["Prompt"], profile=prof)
+    assert calls == ["cand_fp32"]
+    assert res.fingerprint["model_id"] == "mlx-community/Qwen3.5-4B-OptiQ-4bit"
+    assert res.fingerprint["model_revision"] == "rev123"
+    assert res.fingerprint["head_precision"] == "fp32_candidates"
+
+    # Default fp32_candidate_head=False omits head_precision key.
+    _binary_fingerprint.cache_clear()
+    fp_default = _binary_fingerprint(snap, 1, "tmpl", ("fp32", "bf16", "w4a8"), False)
+    assert "head_precision" not in fp_default
+    _binary_fingerprint.cache_clear()
+
+
 def test_genrm_scorer_pairwise_swap_invariant_and_validation() -> None:
     assert "GenRMPairwiseResult" in genrm_all
 

@@ -1949,12 +1949,14 @@ def _run_cat2_reward_model(
         local_files_only=local_files_only,
     )
     guard = DeviceMemoryGuard()
-    started = time.perf_counter()
     with RewardModelScorer(model_dir=extra.reward_model_dir, cache_dir=cache_dir,
                            local_files_only=local_files_only or extra.backend == "all") as scorer:
+        load_started = time.perf_counter()
         model_dir = scorer._load()
+        load_sec = time.perf_counter() - load_started
         probe = FourBucketMemoryProbe(model_directories=[model_dir])
         guard.arm()
+        started = time.perf_counter()
         results = scorer.score_best_of_k(items)
         _mx_sync()
         elapsed = time.perf_counter() - started
@@ -1964,18 +1966,34 @@ def _run_cat2_reward_model(
     report = evaluate_reward_bench_2(items, probabilities)
     valid = [isinstance(value.verdict, int) for value in results]
     scores = [float(value.verdict == item["gold_idx"]) for value, item in zip(results, items, strict=True)]
+    setup_refused = sum(1 for value in results if getattr(value, "setup_action", None))
+    setup_refusal_reasons = sorted({
+        str(getattr(value, "abstain_reason", ""))
+        for value in results
+        if getattr(value, "setup_action", None) and getattr(value, "abstain_reason", None)
+    })
     count = sum(valid)
     coverage = count / len(items) if items else 0.0
     accuracy = sum(scores) / count if count else None
     return _build_record(
         package=pkg_name, category=2, config_label=config_label or "reward-model", benchmark="RewardBench2",
         valid_flags=valid, item_scores=scores, wall_sec=elapsed, host_mem_gb=host_mem_gb,
-        diagnostics={"backend": "reward-model", "rewardbench2_macro_bo4": report["macro_best_of_4_acc"],
-                     "device_guard_tripped": refusal is not None},
+        diagnostics={
+            "backend": "reward-model",
+            "rewardbench2_macro_bo4": report["macro_best_of_4_acc"],
+            "load_sec": round(load_sec, 6),
+            "setup_refused": setup_refused,
+            "setup_refusal_reasons": setup_refusal_reasons,
+            "device_guard_tripped": refusal is not None,
+        },
         memory_4bucket_gb=memory,
         sub_benchmarks={"reward_bench_2": {
             **{key: value for key, value in report.items() if not key.startswith("per_item_")},
-            "coverage": coverage, "answered": count, "accuracy_on_answered": accuracy,
+            "coverage": coverage,
+            "answered": count,
+            "accuracy_on_answered": accuracy,
+            "setup_refused": setup_refused,
+            "setup_refusal_reasons": setup_refusal_reasons,
         }},
     )
 

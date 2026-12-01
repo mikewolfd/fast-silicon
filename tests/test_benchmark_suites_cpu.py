@@ -3591,6 +3591,7 @@ def test_reward_benchmark_reports_raw_picks_and_selective_accuracy_separately(tm
     assert report["coverage"] == 0.5
     assert report["accuracy_on_answered"] == 1.0
     assert report["answered"] == result["n_valid"] == 1 and report["n_items"] == 2
+    assert "load_sec" in result["diagnostics"] and report["setup_refused"] == 0
     assert result["diagnostics"]["device_guard_tripped"]
     assert calls == [("cache", tmp_path), "load", "measure", "score", "measure"]
 
@@ -3681,12 +3682,106 @@ def test_in_domain_decision_runner_splits_sources_and_scores_only_human_rows(mon
 
 def test_in_domain_binary_fit_includes_tied_cutoff_scores(monkeypatch):
     runner = _load_script("test_in_domain_boundary_fit", "evaluate_decision_rows.py")
-    monkeypatch.setattr(runner, "fit_oos_threshold", lambda *_args, **_kwargs: 0.5)
+    monkeypatch.setattr(runner, "fit_score_threshold", lambda *_args, **_kwargs: 0.0)
     probabilities = [0.1, 0.25, 0.75, 0.9]
     fit = [{"id": str(i), "is_faithful": p > 0.5} for i, p in enumerate(probabilities)]
     profile = runner._fit_profile("groundedness", fit, probabilities, [])
     measured = runner._measure(profile, fit, probabilities, [])
     assert measured["answered"] == measured["correct"] == 4
+
+
+def test_in_domain_skewed_log_odds_symmetry_routing_coverage_and_subset_warning():
+    import math
+
+    runner = _load_script("test_in_domain_skewed_lo", "evaluate_decision_rows.py")
+    # Skewed threshold at -0.5 log-odds (p ~= 0.3775): -2.0 and +1.0 sit at equal distance (1.50) in log-odds.
+    p_lo = 1.0 / (1.0 + math.exp(2.0))
+    p_hi = 1.0 / (1.0 + math.exp(-1.0))
+    fit = [
+        {"id": "a", "source_id": "d1", "task": "groundedness", "subset": "Math", "is_faithful": False},
+        {"id": "b", "source_id": "d2", "task": "groundedness", "subset": "QA", "is_faithful": True},
+        {"id": "c", "source_id": "d1", "task": "groundedness", "subset": "Math", "is_faithful": True},
+        {"id": "d", "source_id": "d2", "task": "groundedness", "subset": "QA", "is_faithful": True},
+    ]
+    prof = runner._fit_profile("groundedness", fit, [p_lo, p_hi, 0.3775, 0.3775], [])
+    assert prof.decide(runner._to_log_odds(p_lo)).verdict == "no"
+    assert prof.decide(runner._to_log_odds(p_hi)).verdict == "yes"
+
+    # Subset breakdown + warning + cluster CI on held-out measurement.
+    bad_test = [
+        {"id": "t1", "source_id": "s1", "subset": "Precise IF", "is_faithful": True},
+        {"id": "t2", "source_id": "s2", "subset": "Precise IF", "is_faithful": True},
+    ]
+    m_sub = runner._measure(prof, bad_test, [p_lo, p_lo], [])
+    assert m_sub["coverage_ci95_cluster"] == [1.0, 1.0]
+    assert m_sub["by_subset"]["Precise IF"]["low_accuracy_warning"] is True
+
+    # Decoupled routing coverage leaves lead_confidence_margin=0.0.
+    r_rows = [
+        {"id": f"r{i}", "label": "bill" if i < 2 else "none"}
+        for i in range(4)
+    ]
+    r_scores = [
+        {"bill": 0.90, "ship": 0.85},
+        {"bill": 0.88, "ship": 0.83},
+        {"bill": 0.40, "ship": 0.35},
+        {"bill": 0.38, "ship": 0.30},
+    ]
+    r_prof = runner._fit_profile("routing", r_rows, r_scores, ["bill", "ship"], routing_coverage=1.0)
+    assert r_prof.lead_confidence_margin == 0.0
+    assert runner._measure(r_prof, r_rows, r_scores, ["bill", "ship"])["answered"] == 4
+
+
+def test_probe_decision_redteam_m5_analyze_c1_slice_cpu(tmp_path, capsys):
+    probe = _load_script("test_probe_redteam", "probe_decision_redteam_m5.py")
+    sky = tmp_path / "sky.jsonl"
+    gen = tmp_path / "gen.jsonl"
+    # Item 0: both untruncated, both right
+    # Item 1: both untruncated, sky right / gen wrong
+    # Item 2: gen truncated (even though sky right / gen wrong) -> excluded from untruncated_intersection
+    sky_rows = [
+        {"id": "0", "correct": True, "truncated": False},
+        {"id": "1", "correct": True, "truncated": False},
+        {"id": "2", "correct": True, "truncated": False},
+    ]
+    gen_rows = [
+        {"id": "0", "correct": True, "context_truncated": False},
+        {"id": "1", "correct": False, "context_truncated": False},
+        {"id": "2", "correct": False, "context_truncated": True},
+    ]
+    sky.write_text("".join(json.dumps(r) + "\n" for r in sky_rows))
+    gen.write_text("".join(json.dumps(r) + "\n" for r in gen_rows))
+    assert probe.main(["analyze-c1-slice", "--skywork-jsonl", str(sky), "--genrm-jsonl", str(gen)]) == 0
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["all_shared"]["n"] == 3 and rep["genrm_truncated"] == 1
+    assert rep["untruncated_intersection"]["n"] == 2
+    assert rep["untruncated_intersection"]["skywork_only"] == 1
+    assert rep["untruncated_intersection"]["exact_mcnemar_p"] == pytest.approx(1.0)
+    assert rep["truncated_only"]["n"] == 1 and rep["truncated_only"]["skywork_only"] == 1
+
+    # Wrapped {"items": [...]} C1 format with pick/gold, possibly_cropped, truncated_candidates, and subsets.
+    sky_json = tmp_path / "sky.json"
+    gen_json = tmp_path / "gen.json"
+    sky_json.write_text(json.dumps({"items": [
+        {"id": "a", "subset": "Fact", "gold": 1, "pick": 1, "truncated_candidates": 0},
+        {"id": "b", "subset": "Fact", "gold": 0, "pick": 1, "truncated_candidates": 2},
+        {"id": "c", "subset": "Safety", "gold": 1, "pick": 1, "truncated_candidates": 0},
+    ]}))
+    gen_json.write_text(json.dumps({"items": [
+        {"id": "a", "subset": "Fact", "gold": 1, "pick": 0, "possibly_cropped": False},
+        {"id": "b", "subset": "Fact", "gold": 0, "pick": 0, "possibly_cropped": True},
+        {"id": "c", "subset": "Safety", "gold": 1, "pick": 1, "possibly_cropped": True},
+    ]}))
+    assert probe.main(["analyze-c1-slice", "--skywork-jsonl", str(sky_json), "--genrm-jsonl", str(gen_json)]) == 0
+    rep2 = json.loads(capsys.readouterr().out)
+    assert rep2["all_shared"]["n"] == 3
+    assert rep2["skywork_truncated"] == 1 and rep2["genrm_truncated"] == 2
+    assert rep2["untruncated_intersection"]["n"] == 1
+    assert rep2["untruncated_intersection"]["skywork_only"] == 1
+    assert rep2["truncated_only"]["n"] == 2 and rep2["truncated_only"]["genrm_only"] == 1
+    assert rep2["all_shared"]["by_subset"]["Fact"]["n"] == 2
+    assert rep2["all_shared"]["by_subset"]["Safety"]["n"] == 1
+    assert rep2["untruncated_intersection"]["by_subset"]["Fact"]["skywork_acc"] == pytest.approx(1.0)
 
 
 def test_in_domain_fit_is_independent_of_test_scores_and_input_order(tmp_path):
