@@ -347,7 +347,7 @@ def test_prefix_tree_cold_1hit_burst_allocates_zero_bytes_cpu() -> None:
     uncached_eng = _make_fake_engine(exact_int8_gdn=False)
     cold_docs = [
         {
-            "context": " ".join(f"unique_{doc_i}_{w}" for w in range(280)),
+            "context": " ".join(f"unique_{doc_i}_{w}" for w in range(540)),
             "query": f"query_{doc_i}",
             "response": f"resp_{doc_i}",
         }
@@ -363,7 +363,7 @@ def test_prefix_tree_cold_1hit_burst_allocates_zero_bytes_cpu() -> None:
     ) as scorer:
         tree = scorer.prefix_tree
         assert tree is not None
-        assert scorer.prefix_chunk_tokens == 256
+        assert scorer.prefix_chunk_tokens == 512
         assert scorer.prefix_admission_min_hits == 2
         got = scorer.score_ragtruth_faithfulness(cold_docs)
         assert tree.bytes_held == 0

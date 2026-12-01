@@ -1096,7 +1096,7 @@ class GenRMScorer:
         fp32_candidate_head: bool = False,
         prefix_tree: PrefixTree | None = None,
         prefix_cache_mb: int | Literal["auto"] | None = None,
-        prefix_chunk_tokens: int = 256,
+        prefix_chunk_tokens: int = _PREFILL_CHUNK_TOKENS,
         prefix_admission_min_hits: int = 2,
         compress_gdn_prefix_int8: bool = True,
         prefix_profile: str = "auto",
