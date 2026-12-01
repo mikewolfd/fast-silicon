@@ -3208,3 +3208,207 @@ def test_refit_preserves_band_supports_reward_and_verify_writes_profile(tmp_path
         ])
     assert bad_chip.value.code == 2
     assert not (tmp_path / "m4.json").exists()
+
+
+def test_v2_genrm_fixture_digests_and_verdict_coverage_cpu() -> None:
+    from dataclasses import replace
+
+    from fast_decision_models import _determinism_cases as fixture, genrm
+    from fast_decision_models._determinism import (
+        ScoreObservation,
+        behaviour_digest,
+        compare_observations,
+    )
+
+    assert len(fixture.JUDGE_CASES) == len(fixture.JUDGE_SCORES) == 32
+    assert len(fixture.JUDGE_NEGATIVE_CANDIDATE_CASES) == len(fixture.JUDGE_NEGATIVE_SCORES) == 8
+    assert len(fixture.JUDGE_CASES_V2) == len(fixture.JUDGE_SCORES_V2) == 40
+    ids_v2 = [case["id"] for case in fixture.JUDGE_CASES_V2]
+    assert len(set(ids_v2)) == 40
+
+    assert behaviour_digest(fixture.JUDGE_SCORES) == fixture.JUDGE_DIGEST
+    assert behaviour_digest(fixture.JUDGE_NEGATIVE_SCORES) == fixture.JUDGE_NEGATIVE_DIGEST
+    assert behaviour_digest(fixture.JUDGE_SCORES_V2) == fixture.JUDGE_DIGEST_V2
+
+    base = genrm.load_ragtruth_profile()
+    observations_v2 = [
+        ScoreObservation(tuple(scores), dict(base.fingerprint), (600,))
+        for scores in fixture.JUDGE_SCORES_V2
+    ]
+
+    for prof in (
+        replace(base, behaviour_digest=None),
+        replace(base, behaviour_digest=fixture.JUDGE_DIGEST_V2),
+    ):
+        report = compare_observations(
+            prof,
+            ids_v2,
+            observations_v2,
+            observations_v2,
+            fixture.JUDGE_SCORES_V2,
+            preference=False,
+        )
+        assert report["passed"] is True
+        assert report["item_count"] == 40
+        assert report["reference_digest"] == fixture.JUDGE_DIGEST_V2
+        assert report["verdict_coverage"] == {"no": 8, "uncertain": 16, "yes": 16}
+        assert all(report["verdict_coverage"][k] > 0 for k in ("yes", "no", "uncertain"))
+        assert not any("Reference fixture covers 0" in note for note in report["setup_notes"])
+
+    # Relaxed count/distinctness/length checks in compare_observations.
+    num_prof = replace(base, fingerprint=None, verified_on=None, behaviour_digest=None)
+    with pytest.raises(ValueError, match="at least 32"):
+        compare_observations(
+            num_prof,
+            ids_v2[:31],
+            observations_v2[:31],
+            observations_v2[:31],
+            fixture.JUDGE_SCORES_V2[:31],
+            preference=False,
+        )
+    with pytest.raises(ValueError, match="at least 32"):
+        compare_observations(
+            num_prof,
+            [*ids_v2[:39], ids_v2[0]],
+            observations_v2,
+            observations_v2,
+            fixture.JUDGE_SCORES_V2,
+            preference=False,
+        )
+    with pytest.raises(ValueError, match="at least 32"):
+        compare_observations(
+            num_prof,
+            ids_v2,
+            observations_v2,
+            observations_v2,
+            fixture.JUDGE_SCORES,
+            preference=False,
+        )
+    with pytest.raises(ValueError):
+        compare_observations(
+            num_prof,
+            ids_v2,
+            observations_v2[:39],
+            observations_v2,
+            fixture.JUDGE_SCORES_V2,
+            preference=False,
+        )
+    with pytest.raises(ValueError):
+        compare_observations(
+            num_prof,
+            ids_v2,
+            observations_v2,
+            observations_v2[:39],
+            fixture.JUDGE_SCORES_V2,
+            preference=False,
+        )
+
+
+def test_cli_verify_determinism_fixture_v2_and_auto_cpu(tmp_path: Path, monkeypatch, capsys) -> None:
+    from contextlib import nullcontext
+    import json
+    from math import exp
+
+    from fast_decision_models import _determinism_cases as fixture, cli, genrm
+
+    help_text = cli.build_parser().format_help()
+    assert "verify" in help_text
+    verify_help = next(
+        action.choices["verify"].format_help()
+        for action in cli.build_parser()._actions
+        if getattr(action, "choices", None) and "verify" in action.choices
+    )
+    assert "--fixture" in verify_help
+    assert "--determinism" in verify_help
+
+    base = genrm.load_ragtruth_profile()
+    scores_by_id = {
+        case["id"]: values[0]
+        for case, values in zip(fixture.JUDGE_CASES_V2, fixture.JUDGE_SCORES_V2, strict=True)
+    }
+
+    class _FakeGenRM:
+        def __init__(self, *, model_dir=None, batch_size=1):
+            self.batch_size = batch_size
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            pass
+
+        def decide_ragtruth_faithfulness(self, cases, *, profile):
+            observed = dict(base.fingerprint)
+            results = []
+            for case in cases:
+                score = scores_by_id[case["id"]]
+                prob = 1.0 / (1.0 + exp(-score))
+                decision = profile.decide(score, fingerprint=observed)
+                results.append(genrm.GenRMBinaryResult(prob, score, *decision, observed, 600))
+            return results
+
+    monkeypatch.setattr(cli, "acquire_hw_lock", lambda _label: nullcontext())
+    monkeypatch.setattr(genrm, "GenRMScorer", _FakeGenRM)
+
+    # 1. Numeric profile (no behaviour_digest) passes with --fixture v2.
+    numeric_dict = base.to_dict()
+    numeric_dict.pop("behaviour_digest", None)
+    numeric_path = tmp_path / "numeric-genrm.json"
+    numeric_path.write_text(json.dumps(numeric_dict), encoding="utf-8")
+
+    assert cli.main([
+        "verify", "--determinism", "--backend", "genrm", "--fixture", "v2",
+        "--profile", str(numeric_path), "--json",
+    ]) == 0
+    rep_num = json.loads(capsys.readouterr().out)["genrm"]
+    assert rep_num["passed"] is True
+    assert rep_num["item_count"] == 40
+    assert rep_num["verdict_coverage"] == {"no": 8, "uncertain": 16, "yes": 16}
+    assert not any("Reference fixture covers 0" in note for note in rep_num["setup_notes"])
+
+    # 2. v2-digest profile passes with both --fixture v2 and --fixture auto.
+    v2_dict = {**base.to_dict(), "behaviour_digest": fixture.JUDGE_DIGEST_V2}
+    v2_path = tmp_path / "v2-genrm.json"
+    v2_path.write_text(json.dumps(v2_dict), encoding="utf-8")
+
+    for mode in ("v2", "auto"):
+        assert cli.main([
+            "verify", "--determinism", "--backend", "genrm", "--fixture", mode,
+            "--profile", str(v2_path), "--json",
+        ]) == 0
+        rep_v2 = json.loads(capsys.readouterr().out)["genrm"]
+        assert rep_v2["passed"] is True
+        assert rep_v2["digest_matches"] is True
+        assert rep_v2["item_count"] == 40
+        assert rep_v2["verdict_coverage"] == {"no": 8, "uncertain": 16, "yes": 16}
+        assert not any("Reference fixture covers 0" in note for note in rep_v2["setup_notes"])
+
+    # 3. Backwards compatibility: shipped v1 profile defaults to 32-case v1 under --fixture auto.
+    assert cli.main(["verify", "--determinism", "--backend", "genrm", "--json"]) == 0
+    rep_v1_auto = json.loads(capsys.readouterr().out)["genrm"]
+    assert rep_v1_auto["passed"] is True
+    assert rep_v1_auto["item_count"] == 32
+
+    # 4. Explicit --fixture v2 against v1-digest profile runs 40 items and flags digest mismatch.
+    assert cli.main(["verify", "--determinism", "--backend", "genrm", "--fixture", "v2", "--json"]) == 1
+    rep_v1_forced_v2 = json.loads(capsys.readouterr().out)["genrm"]
+    assert rep_v1_forced_v2["passed"] is False
+    assert rep_v1_forced_v2["item_count"] == 40
+    assert rep_v1_forced_v2["verdict_coverage"] == {"no": 8, "uncertain": 16, "yes": 16}
+    assert "stored profile digest differs from its reference fixture" in rep_v1_forced_v2["failures"]
+
+    # 5. Explicit --fixture v1 against v2-digest profile runs 32 items and flags digest mismatch.
+    assert cli.main([
+        "verify", "--determinism", "--backend", "genrm", "--fixture", "v1",
+        "--profile", str(v2_path), "--json",
+    ]) == 1
+    rep_v2_forced_v1 = json.loads(capsys.readouterr().out)["genrm"]
+    assert rep_v2_forced_v1["passed"] is False
+    assert rep_v2_forced_v1["item_count"] == 32
+    assert "stored profile digest differs from its reference fixture" in rep_v2_forced_v1["failures"]
+
+    # 6. Reward model rejects --fixture v2 cleanly.
+    with pytest.raises(SystemExit) as bad_fixture:
+        cli.main(["verify", "--determinism", "--backend", "reward-model", "--fixture", "v2"])
+    assert bad_fixture.value.code == 2
+    assert "only supported for --backend genrm" in capsys.readouterr().err
