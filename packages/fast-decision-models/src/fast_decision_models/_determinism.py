@@ -56,8 +56,8 @@ def compare_observations(
     profile: CalibrationProfile, ids: Sequence[str], grouped: Sequence[ScoreObservation],
     shuffled: Sequence[ScoreObservation], reference: Sequence[Sequence[float]], *, preference: bool,
 ) -> dict[str, Any]:
-    if len(ids) != 32 or len(set(ids)) != 32:
-        raise ValueError("The behavior check requires 32 distinct synthetic decisions.")
+    if len(ids) < 32 or len(set(ids)) != len(ids) or len(ids) != len(reference):
+        raise ValueError("The behavior check requires at least 32 distinct synthetic decisions matching reference.")
     actual = [row.scores for row in grouped]
     repeat = [row.scores for row in shuffled]
     observed_digest = behaviour_digest(actual)

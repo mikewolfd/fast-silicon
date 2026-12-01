@@ -152,8 +152,8 @@ def _negative_case(place: str, long: bool) -> dict[str, object]:
     }
 
 
-# Synthetic high-contradiction groundedness probes spanning both <512 and >512 tokens, ready for Base-M5 capture
-# so `verify --determinism` covers negative (`no`) verdicts once baseline captures are refreshed.
+# Synthetic high-contradiction groundedness probes spanning both <512 and >512 tokens, captured on Base-M5
+# so the v2 GenRM fixture covers negative (`no`) verdicts alongside the v1 32-case baseline.
 JUDGE_NEGATIVE_CANDIDATE_CASES = tuple(
     _negative_case(place, long)
     for place, long in (
@@ -167,6 +167,22 @@ JUDGE_NEGATIVE_CANDIDATE_CASES = tuple(
         ("Heath", True),
     )
 )
+
+JUDGE_NEGATIVE_DIGEST = "4605fb96cb5cc0bcbd454407ef47d7c333b40d0ac9416c5b3e9b79361aab5576"
+JUDGE_NEGATIVE_SCORES = (
+    (-6.99893084147179,),
+    (-7.249074072397619,),
+    (-7.24901664887717,),
+    (-6.99915992938584,),
+    (-6.6236504627700405,),
+    (-6.498639736329256,),
+    (-6.373753083669584,),
+    (-6.24874964196372,),
+)
+
+JUDGE_CASES_V2 = JUDGE_CASES + JUDGE_NEGATIVE_CANDIDATE_CASES
+JUDGE_SCORES_V2 = JUDGE_SCORES + JUDGE_NEGATIVE_SCORES
+JUDGE_DIGEST_V2 = "b2a0340338666f9c449491251211a1ca9a27619bf31ffd60d28e3d05bc94001a"
 
 
 REWARD_DIGEST = '27547b4409e487cf7bba939c730fdff4858c0cdb6218daf602c5761d86d05c61'

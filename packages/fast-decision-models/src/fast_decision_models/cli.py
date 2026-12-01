@@ -367,6 +367,15 @@ def _certify_verified_profile(profile, outcome: Mapping[str, Any], grouped, shuf
     return certified, rechecked
 
 
+def _select_genrm_fixture(profile: Any, fixture_mode: str, fixture_mod: Any) -> tuple[Any, Any]:
+    use_v2 = fixture_mode == "v2" or (
+        fixture_mode == "auto" and profile.behaviour_digest == fixture_mod.JUDGE_DIGEST_V2
+    )
+    if use_v2:
+        return fixture_mod.JUDGE_CASES_V2, fixture_mod.JUDGE_SCORES_V2
+    return fixture_mod.JUDGE_CASES, fixture_mod.JUDGE_SCORES
+
+
 def _verify_fitted_profiles(args: argparse.Namespace) -> int:
     from functools import partial
     from importlib.util import find_spec
@@ -374,6 +383,12 @@ def _verify_fitted_profiles(args: argparse.Namespace) -> int:
     from . import _determinism_cases as fixture
     from ._determinism import judge_observations, reward_observations
     from .genrm import GenRMScorer, load_ragtruth_profile
+
+    fixture_mode = getattr(args, "fixture", "auto") or "auto"
+    if fixture_mode not in ("auto", "v1", "v2"):
+        raise ValueError(f"Unsupported fixture {fixture_mode!r}; expected 'auto', 'v1', or 'v2'.")
+    if args.backend == "reward-model" and fixture_mode == "v2":
+        raise ValueError("--fixture v2 is only supported for --backend genrm.")
 
     write_profile: Path | None = getattr(args, "write_profile", None)
     if write_profile is not None:
@@ -391,10 +406,11 @@ def _verify_fitted_profiles(args: argparse.Namespace) -> int:
     with acquire_hw_lock("cli_verify_fitted_profiles"):
         if args.backend in ("all", "genrm"):
             profile = load_ragtruth_profile(path)
+            cases, baselines = _select_genrm_fixture(profile, fixture_mode, fixture)
             with GenRMScorer(model_dir=args.qwen_model_dir, batch_size=args.batch_size) as scorer:
                 observe = partial(judge_observations, scorer, profile=profile)
                 out, cap = _verify_observations_with_capture(
-                    profile, fixture.JUDGE_CASES, fixture.JUDGE_SCORES, observe,
+                    profile, cases, baselines, observe,
                 )
                 outcomes["genrm"] = out
                 captures["genrm"] = (profile, *cap, False)
@@ -442,7 +458,9 @@ def _verify_observations_with_capture(profile, cases, baselines, observe, *, pre
 
     grouped = observe(cases)
     shuffled = shuffled_observations(cases, observe)
-    baselines = (profile.fit_record or {}).get("behaviour_scores", baselines)
+    recorded_scores = (profile.fit_record or {}).get("behaviour_scores")
+    if recorded_scores is not None and len(recorded_scores) == len(cases):
+        baselines = recorded_scores
     result = compare_observations(
         profile, [case["id"] for case in cases], grouped, shuffled, baselines, preference=preference,
     )
@@ -716,6 +734,12 @@ def build_parser() -> argparse.ArgumentParser:
     vf.add_argument("--kev-dir", default=None)
     vf.add_argument("--kev-quant", choices=("auto", "w8", "w4", "bf16"), default="auto")
     vf.add_argument("--determinism", action="store_true", help="Check grouped and shuffled singleton scores")
+    vf.add_argument(
+        "--fixture",
+        choices=("auto", "v1", "v2"),
+        default="auto",
+        help="GenRM determinism fixture version (default: auto)",
+    )
     vf.add_argument("--json", action="store_true")
     vf.add_argument("--profile", metavar="PATH", help="Profile to verify, defaulting to the shipped profile")
     vf.add_argument("--write-profile", type=Path, help="Write a certified profile after exact parity passes")
