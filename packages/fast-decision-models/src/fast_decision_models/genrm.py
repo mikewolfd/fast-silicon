@@ -11,13 +11,18 @@ import math
 import os
 from pathlib import Path
 import threading
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
 from ._common import runtime_fingerprint
 from ._determinism_cases import JUDGE_DIGEST
 from .calibration import CalibrationProfile
+from .prefix_tree import (
+    PrefixTree,
+    recommended_prefix_budget_bytes,
+    snapshot_boundaries,
+)
 
 RAGTRUTH_GENRM_SYSTEM = (
     "You are a strict factual consistency auditor. Compare the Candidate Response against the Reference Context and User Query. "
@@ -352,6 +357,382 @@ def format_pairwise_prompt(
     )
 
 
+def _resolve_genrm_prefix_tree(
+    *,
+    prefix_tree: PrefixTree | None,
+    prefix_cache_mb: int | Literal["auto"] | None,
+    prefix_chunk_tokens: int,
+    prefix_admission_min_hits: int,
+) -> tuple[PrefixTree | None, bool]:
+    """Resolve an explicit or auto-budgeted ``PrefixTree`` without creating one when disabled."""
+    if isinstance(prefix_chunk_tokens, bool) or int(prefix_chunk_tokens) <= 0:
+        raise ValueError(f"prefix_chunk_tokens must be positive, got {prefix_chunk_tokens!r}")
+    if isinstance(prefix_admission_min_hits, bool) or int(prefix_admission_min_hits) < 1:
+        raise ValueError(f"prefix_admission_min_hits must be >= 1, got {prefix_admission_min_hits!r}")
+    if isinstance(prefix_cache_mb, bool):
+        raise ValueError(f"prefix_cache_mb must be None, 'auto', or non-negative int, got {prefix_cache_mb!r}")
+
+    chunk_tokens = int(prefix_chunk_tokens)
+    min_hits = int(prefix_admission_min_hits)
+    if prefix_tree is not None:
+        return prefix_tree, False
+    if prefix_cache_mb is None:
+        return None, False
+
+    if isinstance(prefix_cache_mb, str):
+        norm = prefix_cache_mb.strip().lower()
+        if norm == "auto":
+            from fast_shared.hw_check import host_phys_memory_bytes
+
+            budget = recommended_prefix_budget_bytes(host_phys_memory_bytes(default=24 * (1 << 30)))
+            return (
+                PrefixTree(
+                    chunk_tokens=chunk_tokens,
+                    byte_budget=budget,
+                    admission_min_hits=min_hits,
+                ),
+                True,
+            )
+        try:
+            mb = int(norm)
+        except ValueError as exc:
+            raise ValueError(
+                f"prefix_cache_mb must be None, 'auto', or non-negative int, got {prefix_cache_mb!r}"
+            ) from exc
+    else:
+        mb = int(prefix_cache_mb)
+
+    if mb < 0:
+        raise ValueError(f"prefix_cache_mb must be >= 0 or 'auto', got {prefix_cache_mb!r}")
+    if mb == 0:
+        return None, False
+    return (
+        PrefixTree(
+            chunk_tokens=chunk_tokens,
+            byte_budget=mb << 20,
+            admission_min_hits=min_hits,
+        ),
+        True,
+    )
+
+
+def _is_kv_cache_layer(entry: Any) -> bool:
+    return callable(getattr(entry, "extract_chunk_payload", None)) or hasattr(entry, "keys")
+
+
+def _is_gdn_cache_layer(entry: Any) -> bool:
+    return hasattr(entry, "conv_state") and hasattr(entry, "rec_state")
+
+
+def _is_dtype_metadata_obj(obj: Any) -> bool:
+    cls = type(obj)
+    return cls.__name__.lower().endswith("dtype") and str(getattr(cls, "__module__", "")).startswith(
+        ("mlx", "numpy")
+    )
+
+
+def _extract_kv_chunk(mx: Any, entry: Any, c_start: int, c_end: int) -> tuple[Any, ...]:
+    extract_fn = getattr(entry, "extract_chunk_payload", None)
+    if callable(extract_fn):
+        return tuple(extract_fn(c_start, c_end))
+    k_sl = mx.contiguous(entry.keys[:, :, c_start:c_end, :])
+    v_sl = mx.contiguous(entry.values[:, :, c_start:c_end, :])
+    mx.eval(k_sl, v_sl)  # guard: allow-eval
+    return (k_sl, v_sl)
+
+
+def _restore_kv_chunks(mx: Any, entry: Any, layer_chunks: Sequence[tuple[Any, ...]], pos: int) -> None:
+    if not layer_chunks:
+        return
+    append_fn = getattr(entry, "append_chunk_payloads", None)
+    if callable(append_fn):
+        group: list[tuple[Any, ...]] = []
+        group_sig: Any = None
+        for ch in layer_chunks:
+            if len(ch) == 7 and isinstance(ch[0], (bytes, str)):
+                mode_tag = ch[0].decode("ascii") if isinstance(ch[0], bytes) else str(ch[0])
+                sig: Any = (7, mode_tag)
+            else:
+                sig = (len(ch), None)
+            if group and sig != group_sig:
+                append_fn(group)
+                group = [ch]
+                group_sig = sig
+            else:
+                group.append(ch)
+                group_sig = sig
+        if group:
+            append_fn(group)
+        return
+    entry.keys = mx.concatenate([ch[0] for ch in layer_chunks], axis=2)
+    entry.values = mx.concatenate([ch[1] for ch in layer_chunks], axis=2)
+    entry.offset = int(pos)
+
+
+def _snapshot_gdn_layers(
+    mx: Any,
+    gdn_layers: Sequence[Any],
+    *,
+    compress_int8: bool,
+) -> tuple[tuple[Any, ...], tuple[Any, ...], list[Any], list[tuple[Any, Any]]]:
+    conv_list: list[Any] = []
+    rec_list: list[Any] = []
+    eval_tensors: list[Any] = []
+    pending_updates: list[tuple[Any, Any]] = []
+    q_fn: Any = None
+    dq_fn: Any = None
+
+    for entry in gdn_layers:
+        cv = mx.contiguous(entry.conv_state) if entry.conv_state is not None else None
+        if cv is not None:
+            eval_tensors.append(cv)
+        conv_list.append(cv)
+
+        state_mode = getattr(entry, "state_mode", None)
+        rec_codes = getattr(entry, "rec_codes", None)
+        rec_scales = getattr(entry, "rec_scales", None)
+        if compress_int8 and state_mode == "int8_blk32" and rec_codes is not None and rec_scales is not None:
+            q_c = mx.contiguous(rec_codes)
+            s_c = mx.contiguous(rec_scales)
+            eval_tensors.extend((q_c, s_c))
+            rec_list.append((q_c, s_c, mx.float32))
+            continue
+
+        rs = entry.rec_state
+        if rs is None:
+            rec_list.append(None)
+            continue
+
+        if (
+            compress_int8
+            and isinstance(getattr(mx, "array", None), type)
+            and isinstance(rs, mx.array)
+            and rs.ndim >= 1
+            and int(rs.shape[-1]) >= 32
+            and int(rs.shape[-1]) % 32 == 0
+        ):
+            if q_fn is None or dq_fn is None:
+                from fast_shared.prefix_tree import (
+                    dequantize_gdn_state_block32,
+                    quantize_gdn_state_block32,
+                )
+
+                q_fn = quantize_gdn_state_block32
+                dq_fn = dequantize_gdn_state_block32
+            q_c, s_c = q_fn(rs)
+            dq_rs = dq_fn(q_c, s_c, out_dtype=rs.dtype)
+            dt_meta = rs.dtype if _is_dtype_metadata_obj(rs.dtype) else None
+            eval_tensors.extend((q_c, s_c, dq_rs))
+            pending_updates.append((entry, dq_rs))
+            rec_list.append((q_c, s_c, dt_meta))
+        else:
+            rc = mx.contiguous(rs)
+            eval_tensors.append(rc)
+            rec_list.append(rc)
+
+    return tuple(conv_list), tuple(rec_list), eval_tensors, pending_updates
+
+
+def _restore_cache_from_prefix_match(mx: Any, cache: Sequence[Any], match: Any) -> None:
+    pos = int(match.reused_tokens)
+    kv_layers = [entry for entry in cache if _is_kv_cache_layer(entry)]
+    gdn_layers = [entry for entry in cache if _is_gdn_cache_layer(entry)]
+    if kv_layers and match.chunks:
+        for kv_idx, entry in enumerate(kv_layers):
+            _restore_kv_chunks(mx, entry, [ch[kv_idx] for ch in match.chunks], pos)
+    if gdn_layers and match.snapshot is not None:
+        conv_snaps, rec_snaps = match.snapshot
+        dq_fn: Any = None
+        for gdn_i, entry in enumerate(gdn_layers):
+            entry.conv_state = conv_snaps[gdn_i]
+            rs_entry = rec_snaps[gdn_i]
+            if rs_entry is None:
+                entry.rec_state = None
+            elif isinstance(rs_entry, tuple) and len(rs_entry) == 3:
+                codes, scales, orig_dt = rs_entry
+                if getattr(entry, "state_mode", None) == "int8_blk32":
+                    entry.rec_state = (codes, scales)
+                else:
+                    if dq_fn is None:
+                        from fast_shared.prefix_tree import dequantize_gdn_state_block32
+
+                        dq_fn = dequantize_gdn_state_block32
+                    target_dt = (
+                        orig_dt
+                        if orig_dt is not None
+                        else (mx.bfloat16 if getattr(entry, "state_mode", None) == "bf16" else mx.float32)
+                    )
+                    entry.rec_state = dq_fn(codes, scales, out_dtype=target_dt)
+            else:
+                entry.rec_state = rs_entry
+
+
+def _forward_seq_chunked(engine: Any, mx: Any, cache: Any, tokens: Sequence[int]) -> Any:
+    n_tok = len(tokens)
+    if n_tok <= _PREFILL_CHUNK_TOKENS:
+        return engine.model.forward_hidden(
+            mx.array([tokens], dtype=mx.int32),
+            cache,
+            valid_token_scale=None,
+            valid_lengths=None,
+            attn_mask="causal",
+            rope_trig=None,
+        )
+    last_h: Any = None
+    for c0 in range(0, n_tok, _PREFILL_CHUNK_TOKENS):
+        c1 = min(n_tok, c0 + _PREFILL_CHUNK_TOKENS)
+        last_h = engine.model.forward_hidden(
+            mx.array([tokens[c0:c1]], dtype=mx.int32),
+            cache,
+            valid_token_scale=None,
+            valid_lengths=None,
+            attn_mask="causal",
+            rope_trig=None,
+        )
+        mx.eval(last_h)  # guard: allow-eval
+    return last_h
+
+
+def _prefill_single_with_prefix_tree(
+    engine: Any,
+    mx: Any,
+    cache: Sequence[Any],
+    seq: Sequence[int],
+    *,
+    prefix_tree: Any,
+    compress_gdn_prefix_int8: bool,
+    prefix_profile: str,
+) -> Any:
+    """Run B=1 prefix-tree prefill leaving >= 1 trailing token so `last_hidden` stays valid."""
+    s_len = len(seq)
+    chunk_sz = int(prefix_tree.chunk_tokens)
+    if s_len < chunk_sz + 1:
+        h_short = _forward_seq_chunked(engine, mx, cache, seq)
+        return h_short[:, -1, :]
+
+    full_end = ((s_len - 1) // chunk_sz) * chunk_sz
+    match = prefix_tree.match(seq, limit=s_len - 1, needs_snapshot=True)
+    pos = int(match.reused_tokens)
+    parent_key = match.keys[-1] if match.keys else None
+    depth = len(match.keys)
+    prof_norm = str(prefix_profile).strip().lower()
+    prof_writes_allowed = prof_norm not in ("off", "never", "disabled", "none")
+
+    if pos > 0:
+        _restore_cache_from_prefix_match(mx, cache, match)
+        prefix_tree.record(match, restored=True)
+        should_write = (
+            prof_writes_allowed
+            and bool(prefix_tree.should_write_snapshots(prefix_profile))
+            and (pos < full_end)
+        )
+    else:
+        if not prof_writes_allowed:
+            admitted = False
+        else:
+            admit_fn = getattr(prefix_tree, "admit_prefix", None)
+            admitted = (
+                bool(admit_fn(seq, profile=prefix_profile, sightings=1))
+                if callable(admit_fn)
+                else bool(prefix_tree.should_write_snapshots(prefix_profile))
+            )
+        prefix_tree.record(
+            match,
+            restored=False,
+            count_for_circuit_breaker=(
+                admitted
+                or prefix_tree.circuit_breaker_open
+                or getattr(prefix_tree, "admission_min_hits", 1) <= 1
+            ),
+        )
+        should_write = admitted
+
+    if should_write and pos < full_end:
+        kv_layers = [entry for entry in cache if _is_kv_cache_layer(entry)]
+        gdn_layers = [entry for entry in cache if _is_gdn_cache_layer(entry)]
+        snap_positions = set(
+            snapshot_boundaries(
+                pos,
+                full_end,
+                chunk_tokens=chunk_sz,
+                snapshot_stride=1,
+                include_deepest=True,
+            )
+        )
+        for c_start in range(pos, full_end, chunk_sz):
+            c_end = c_start + chunk_sz
+            chunk_toks = seq[c_start:c_end]
+            h_c = _forward_seq_chunked(engine, mx, cache, chunk_toks)
+            kv_payload = tuple(_extract_kv_chunk(mx, entry, c_start, c_end) for entry in kv_layers)
+            want_snap = c_end in snap_positions
+            eval_tensors: list[Any] = [h_c]
+            if want_snap and gdn_layers:
+                conv_snap, rec_snap, gdn_eval, pending_updates = _snapshot_gdn_layers(
+                    mx, gdn_layers, compress_int8=compress_gdn_prefix_int8
+                )
+                eval_tensors.extend(gdn_eval)
+                snap_obj: Any = (conv_snap, rec_snap)
+            elif want_snap:
+                snap_obj = ((), ())
+                pending_updates = []
+            else:
+                snap_obj = None
+                pending_updates = []
+
+            mx.eval(*eval_tensors)  # guard: allow-eval
+            new_key = prefix_tree.insert(
+                parent=parent_key,
+                tokens=chunk_toks,
+                depth=depth + 1,
+                chunk=kv_payload,
+            )
+            if new_key is None:
+                pos = c_end
+                break
+            if want_snap:
+                if not prefix_tree.has_snapshot(new_key):
+                    attached = prefix_tree.attach_snapshot(
+                        new_key, snap_obj, keeping_chain_to=new_key
+                    )
+                    if not attached:
+                        rollback_fn = getattr(prefix_tree, "rollback_keys", None)
+                        if callable(rollback_fn):
+                            rollback_fn([new_key])
+                        pos = c_end
+                        break
+                for entry, dq_val in pending_updates:
+                    entry.rec_state = dq_val
+            parent_key = new_key
+            depth += 1
+            pos = c_end
+
+    tail = seq[pos:]
+    h_tail = _forward_seq_chunked(engine, mx, cache, tail)
+    return h_tail[:, -1, :]
+
+
+def _project_candidate_logits(
+    engine: Any,
+    mx: Any,
+    cur_h: Any,
+    cand_mx: Any,
+    *,
+    fp32_candidate_head: bool,
+    use_full_vocab: bool,
+) -> tuple[Any, Any]:
+    cand_proj = getattr(engine.model, "project_candidate_logits_fp32", None) if fp32_candidate_head else None
+    logits_2d = None
+    if callable(cand_proj):
+        sub_logits = cand_proj(cur_h[:, None, :], cand_mx, full_vocab=use_full_vocab)[:, 0, :]
+    else:
+        if use_full_vocab:
+            logits_2d = engine.model.project_logits(cur_h[:, None, :], full_vocab=True)[:, 0, :]
+        else:
+            logits_2d = engine.model.project_logits(cur_h[:, None, :])[:, 0, :]
+        sub_logits = mx.take(logits_2d, cand_mx, axis=-1).astype(mx.float32)
+    return logits_2d, sub_logits
+
+
 def score_next_token_logprobs_mlx(
     engine: Any,
     prompt_id_seqs: Sequence[Sequence[int]],
@@ -361,6 +742,9 @@ def score_next_token_logprobs_mlx(
     gdn_state_mode: str | None = None,
     pin_singleton_bf16: bool = False,
     fp32_candidate_head: bool = False,
+    prefix_tree: PrefixTree | None = None,
+    compress_gdn_prefix_int8: bool = False,
+    prefix_profile: str = "auto",
     _observations: list[_PrefillObservation] | None = None,
 ) -> list[list[float]]:
     """Run batched prefill-only forward passes on ``FastQwen3Engine`` and return option probabilities."""
@@ -405,12 +789,67 @@ def score_next_token_logprobs_mlx(
     local_groups = [[cand_pos_map[cid] for cid in grp] for grp in mapped_groups]
     cand_mx = mx.array(uniq_cands, dtype=mx.int32)
 
-    order = sorted(range(n), key=lambda i: len(prompt_id_seqs[i]))
     results: list[list[float]] = [[1.0 / float(n_groups)] * n_groups for _ in range(n)]
-    eff_bs = max(1, int(batch_size))
-
     read_mpp = getattr(engine.model, "mpp_linear_stats", None) if _observations is not None else None
     state_arg = {"gdn_state_mode": gdn_state_mode} if gdn_state_mode is not None else {}
+
+    if prefix_tree is not None and int(getattr(prefix_tree, "byte_budget", 0)) > 0 and int(getattr(prefix_tree, "chunk_tokens", 0)) > 0:
+        chunk_sz = int(prefix_tree.chunk_tokens)
+        get_cache_mem = getattr(mx, "get_cache_memory", None)
+        with engine._lock:
+            for orig_i in range(n):
+                raw_seq = list(prompt_id_seqs[orig_i])
+                seq = raw_seq if raw_seq else [pad_id]
+                s_len = len(seq)
+                kv_alloc = max(256, chunk_sz, s_len + 8)
+                use_kvi8 = False if pin_singleton_bf16 else engine._resolve_kv_i8(1, s_len + 8)
+                cache = engine.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8, batch_size=1, **state_arg)
+                mpp_before = read_mpp() if callable(read_mpp) else None
+                use_gdn_metal = mpp_before is not None and os.environ.get(
+                    "FAST_QWEN3_USE_GDN_METAL", "",
+                ).strip().lower() in {"1", "true", "yes", "on"}
+
+                cur_h = _prefill_single_with_prefix_tree(
+                    engine,
+                    mx,
+                    cache,
+                    seq,
+                    prefix_tree=prefix_tree,
+                    compress_gdn_prefix_int8=bool(compress_gdn_prefix_int8),
+                    prefix_profile=prefix_profile,
+                )
+                logits_2d, sub_logits = _project_candidate_logits(
+                    engine,
+                    mx,
+                    cur_h,
+                    cand_mx,
+                    fp32_candidate_head=fp32_candidate_head,
+                    use_full_vocab=use_full_vocab,
+                )
+                mx.eval(sub_logits)  # guard: allow-eval
+                if _observations is not None and mpp_before is not None:
+                    modes = _prefill_modes(cache, mpp_before, read_mpp())
+                    _observations[orig_i] = _PrefillObservation(len(prompt_id_seqs[orig_i]), 1, modes, use_gdn_metal)
+                sub_np = np.asarray(sub_logits, dtype=np.float64)
+                results[orig_i] = logsumexp_group_probs(sub_np[0], local_groups)
+
+                del cache, cur_h, logits_2d, sub_logits
+                if orig_i + 1 < n and hasattr(mx, "clear_cache"):
+                    if callable(get_cache_mem):
+                        try:
+                            if int(get_cache_mem()) > (256 << 20):
+                                mx.clear_cache()
+                        except Exception:
+                            pass
+                    elif (orig_i + 1) % 8 == 0:
+                        mx.clear_cache()
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+        return results
+
+    order = sorted(range(n), key=lambda i: len(prompt_id_seqs[i]))
+    eff_bs = max(1, int(batch_size))
+
     with engine._lock:
         for start in range(0, n, eff_bs):
             idxs = order[start : start + eff_bs]
@@ -476,24 +915,22 @@ def score_next_token_logprobs_mlx(
                         attn_mask="causal",
                         rope_trig=None,
                     )
-                    mx.eval(ch_h)
+                    mx.eval(ch_h)  # guard: allow-eval
                     for r, l in enumerate(lens):
                         pos_r = max(0, l - 1)
                         if c0 <= pos_r < c1:
                             slot_h[r] = ch_h[r, pos_r - c0, :]
                 cur_h = mx.stack([slot_h[r] for r in range(b_sz)], axis=0)  # type: ignore[misc]
 
-            cand_proj = getattr(engine.model, "project_candidate_logits_fp32", None) if fp32_candidate_head else None
-            logits_2d = None
-            if callable(cand_proj):
-                sub_logits = cand_proj(cur_h[:, None, :], cand_mx, full_vocab=use_full_vocab)[:, 0, :]
-            else:
-                if use_full_vocab:
-                    logits_2d = engine.model.project_logits(cur_h[:, None, :], full_vocab=True)[:, 0, :]
-                else:
-                    logits_2d = engine.model.project_logits(cur_h[:, None, :])[:, 0, :]
-                sub_logits = mx.take(logits_2d, cand_mx, axis=-1).astype(mx.float32)
-            mx.eval(sub_logits)
+            logits_2d, sub_logits = _project_candidate_logits(
+                engine,
+                mx,
+                cur_h,
+                cand_mx,
+                fp32_candidate_head=fp32_candidate_head,
+                use_full_vocab=use_full_vocab,
+            )
+            mx.eval(sub_logits)  # guard: allow-eval
             if _observations is not None and mpp_before is not None:
                 modes = _prefill_modes(cache, mpp_before, read_mpp())
                 for i in idxs:
@@ -657,6 +1094,12 @@ class GenRMScorer:
         no_variants: Sequence[str] = DEFAULT_NO_VARIANTS,
         logit_scorer_returns_logits: bool = False,
         fp32_candidate_head: bool = False,
+        prefix_tree: PrefixTree | None = None,
+        prefix_cache_mb: int | Literal["auto"] | None = None,
+        prefix_chunk_tokens: int = _PREFILL_CHUNK_TOKENS,
+        prefix_admission_min_hits: int = 2,
+        compress_gdn_prefix_int8: bool = False,
+        prefix_profile: str = "auto",
     ) -> None:
         if engine is not None and engine_factory is not None:
             raise ValueError("Provide at most one of `engine` or `engine_factory`")
@@ -667,6 +1110,13 @@ class GenRMScorer:
         raw_batch_size = 8 if batch_size is None else int(batch_size)
         if raw_batch_size <= 0:
             raise ValueError(f"batch_size must be positive, got {batch_size!r}")
+
+        resolved_tree, owns_tree = _resolve_genrm_prefix_tree(
+            prefix_tree=prefix_tree,
+            prefix_cache_mb=prefix_cache_mb,
+            prefix_chunk_tokens=prefix_chunk_tokens,
+            prefix_admission_min_hits=prefix_admission_min_hits,
+        )
 
         self._engine: Any | None = engine
         self._engine_factory: Callable[[], Any] | None = engine_factory
@@ -680,6 +1130,14 @@ class GenRMScorer:
         self.local_files_only: bool = bool(local_files_only)
         self.yes_variants: tuple[str, ...] = tuple(str(v) for v in yes_variants)
         self.no_variants: tuple[str, ...] = tuple(str(v) for v in no_variants)
+        self.prefix_tree: PrefixTree | None = resolved_tree
+        self._owns_prefix_tree: bool = owns_tree
+        self.prefix_chunk_tokens: int = (
+            int(resolved_tree.chunk_tokens) if resolved_tree is not None else int(prefix_chunk_tokens)
+        )
+        self.prefix_admission_min_hits: int = int(prefix_admission_min_hits)
+        self.compress_gdn_prefix_int8: bool = bool(compress_gdn_prefix_int8)
+        self.prefix_profile: str = str(prefix_profile).strip() or "auto"
         self._lock = threading.Lock()
 
     @property
@@ -770,9 +1228,17 @@ class GenRMScorer:
             raw_rows = custom_fn(full_seqs, cand_groups, batch_size=resolved_batch)
         else:
             raw_rows = score_next_token_logprobs_mlx(
-                eng, full_seqs, cand_groups, batch_size=resolved_batch, _observations=_observations,
-                gdn_state_mode=_gdn_state_mode, pin_singleton_bf16=_pin_singleton_bf16,
+                eng,
+                full_seqs,
+                cand_groups,
+                batch_size=resolved_batch,
+                _observations=_observations,
+                gdn_state_mode=_gdn_state_mode,
+                pin_singleton_bf16=_pin_singleton_bf16,
                 fp32_candidate_head=eff_fp32_head,
+                prefix_tree=self.prefix_tree,
+                compress_gdn_prefix_int8=self.compress_gdn_prefix_int8,
+                prefix_profile=self.prefix_profile,
             )
         return [_normalize_choice_probs(row, k) for row in raw_rows]
 
@@ -1073,11 +1539,19 @@ class GenRMScorer:
             )
         return results
 
+    def shed_prefix_cache(self) -> int:
+        """Drop all cached prefix chunks and snapshots from ``prefix_tree``."""
+        if self.prefix_tree is None:
+            return 0
+        return int(self.prefix_tree.clear())
+
     def close(self) -> None:
         eng = self._engine
         owns = self._owns_engine
         self._engine = None
         self._owns_engine = False
+        if self._owns_prefix_tree and self.prefix_tree is not None:
+            self.prefix_tree.clear()
         if owns and eng is not None:
             close_fn = getattr(eng, "close", None)
             if callable(close_fn):
