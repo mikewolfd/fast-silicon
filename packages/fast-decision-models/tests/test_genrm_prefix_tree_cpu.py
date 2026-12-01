@@ -365,6 +365,7 @@ def test_prefix_tree_cold_1hit_burst_allocates_zero_bytes_cpu() -> None:
         assert tree is not None
         assert scorer.prefix_chunk_tokens == 512
         assert scorer.prefix_admission_min_hits == 2
+        assert scorer.compress_gdn_prefix_int8 is False
         got = scorer.score_ragtruth_faithfulness(cold_docs)
         assert tree.bytes_held == 0
         assert tree.node_count == 0

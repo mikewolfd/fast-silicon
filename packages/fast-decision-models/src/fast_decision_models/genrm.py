@@ -743,7 +743,7 @@ def score_next_token_logprobs_mlx(
     pin_singleton_bf16: bool = False,
     fp32_candidate_head: bool = False,
     prefix_tree: PrefixTree | None = None,
-    compress_gdn_prefix_int8: bool = True,
+    compress_gdn_prefix_int8: bool = False,
     prefix_profile: str = "auto",
     _observations: list[_PrefillObservation] | None = None,
 ) -> list[list[float]]:
@@ -1098,7 +1098,7 @@ class GenRMScorer:
         prefix_cache_mb: int | Literal["auto"] | None = None,
         prefix_chunk_tokens: int = _PREFILL_CHUNK_TOKENS,
         prefix_admission_min_hits: int = 2,
-        compress_gdn_prefix_int8: bool = True,
+        compress_gdn_prefix_int8: bool = False,
         prefix_profile: str = "auto",
     ) -> None:
         if engine is not None and engine_factory is not None:
