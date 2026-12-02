@@ -54,6 +54,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_gemma4_vision_cpu.py \
 		packages/fast-shared/tests/test_outcome_eval_cpu.py \
 		packages/fast-shared/tests/test_ppi_metrics_cpu.py \
+		packages/fast-shared/tests/test_reapo_harness_cpu.py \
 		packages/fast-shared/tests/test_qwen35_vision_cpu.py \
 		packages/fast-shared/tests/test_qwen35_vision_accel_cpu.py \
 		packages/fast-shared/tests/test_runtime_lessons_cpu.py \
