@@ -9,17 +9,13 @@ import time
 from typing import Any
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
 
 from fast_shared.qwen35_vision import (
     FastQwen35VisionModel,
-    Qwen35VisionConfig,
     _apply_vision_rope_qk_halves,
-    _bilinear_pos_embed_sum,
-    _compiled_merger_mlp,
-    _compiled_post_attn_mlp,
     _rope_sdpa_halves,
+    _rope_sdpa_halves_force_fused,
     _rotate_half,
 )
 
@@ -41,6 +37,17 @@ def _orig_apply_vision_rope_qk(
     return q_out.astype(orig_dtype), k_out.astype(orig_dtype)
 
 
+def _baseline_conv3d_patch_embed(vis: FastQwen35VisionModel, pixel_values: mx.array, dtype: mx.Dtype) -> mx.array:
+    x_in = pixel_values.astype(dtype).reshape(
+        -1,
+        vis.patch_embed.in_channels,
+        vis.patch_embed.temporal_patch_size,
+        vis.patch_embed.patch_size,
+        vis.patch_embed.patch_size,
+    ).moveaxis(1, 4)
+    return vis.patch_embed.proj(x_in).reshape(-1, vis.patch_embed.hidden_size)
+
+
 def _baseline_forward(
     vis: FastQwen35VisionModel,
     pixel_values: mx.array,
@@ -49,14 +56,7 @@ def _baseline_forward(
     """Pre-OCR-6 baseline forward path on the exact same `FastQwen35VisionModel` weights."""
     dtype = vis.patch_embed.proj.weight.dtype
     geom = vis._get_grid_geometry(grid_thw, dtype)
-    x_in = pixel_values.astype(dtype).reshape(
-        -1,
-        vis.patch_embed.in_channels,
-        vis.patch_embed.temporal_patch_size,
-        vis.patch_embed.patch_size,
-        vis.patch_embed.patch_size,
-    ).moveaxis(1, 4)
-    x = vis.patch_embed.proj(x_in).reshape(-1, vis.patch_embed.hidden_size)
+    x = _baseline_conv3d_patch_embed(vis, pixel_values, dtype)
 
     ms = vis.spatial_merge_size
     pe = vis.pos_embed(geom.idx_mx) * geom.wgt_mx[:, :, None]
@@ -114,6 +114,30 @@ def _baseline_forward(
     return vis.merger.linear_fc2(vis.merger.act_fn(vis.merger.linear_fc1(hm)))
 
 
+def _accel_blocks_from_conv3d(
+    vis: FastQwen35VisionModel,
+    pixel_values: mx.array,
+    grid_thw: list[tuple[int, int, int]],
+) -> mx.array:
+    """Diagnostic variant using baseline Conv3d PatchEmbed + accelerated blocks/pos_embed."""
+    dtype = vis.patch_embed.proj.weight.dtype
+    geom = vis._get_grid_geometry(grid_thw, dtype)
+    x = _baseline_conv3d_patch_embed(vis, pixel_values, dtype)
+    x = x + vis._pos_embed_interpolate(grid_thw, geom=geom)
+    for blk in vis.blocks:
+        x = blk(
+            x,
+            cu_seqlens=geom.cu_seqlens,
+            rope_cos=geom.rope_cos,
+            rope_sin=geom.rope_sin,
+            uniform_frame_len=geom.uniform_frame_len,
+            rope_cos_half=geom.rope_cos_half,
+            rope_sin_half=geom.rope_sin_half,
+            length_groups=geom.length_groups,
+        )
+    return vis.merger(x)
+
+
 def _cosine_sim(a: mx.array, b: mx.array) -> float:
     af = a.astype(mx.float32).reshape(-1)
     bf = b.astype(mx.float32).reshape(-1)
@@ -144,6 +168,19 @@ def _time_fn(fn, *, warmup: int = 2, iters: int = 5) -> dict[str, float]:
     }
 
 
+def _make_doc_pixels(grid: tuple[int, int, int]) -> mx.array:
+    """Create deterministic document-like patch tensor in `[-1, 1]` (white paper + dark text/table stripes)."""
+    _t, h_p, w_p = grid
+    rng = np.random.default_rng(2026 + h_p * 31 + w_p)
+    arr = np.ones((h_p * w_p, 3, 2, 16, 16), dtype=np.float32)
+    # Dark horizontal rules & synthetic text ink on ~30% of patches
+    n_tot = h_p * w_p
+    ink_rows = rng.choice(n_tot, size=max(1, n_tot // 3), replace=False)
+    for idx in ink_rows:
+        arr[idx, :, :, 4:12, 2:14] = rng.uniform(-1.0, 0.2, size=(3, 1, 8, 12)).astype(np.float32)
+    return mx.array(arr.reshape(n_tot, -1), dtype=mx.float32)
+
+
 def _profile_ops(vis: FastQwen35VisionModel, grids: list[tuple[str, tuple[int, int, int]]], iters: int) -> list[dict[str, Any]]:
     dtype = vis.patch_embed.proj.weight.dtype
     patch_dim = vis.patch_embed._patch_dim
@@ -157,26 +194,21 @@ def _profile_ops(vis: FastQwen35VisionModel, grids: list[tuple[str, tuple[int, i
 
     for label, grid in grids:
         n_p = grid[0] * grid[1] * grid[2]
-        mx.random.seed(1234)
-        px = mx.random.normal((n_p, patch_dim), dtype=mx.float32).astype(dtype)
+        px = _make_doc_pixels(grid).astype(dtype)
         geom = vis._get_grid_geometry([grid], dtype)
         x_hid = vis.patch_embed(px) + vis._pos_embed_interpolate([grid], geom=geom)
         mx.eval(px, x_hid)  # guard: allow-eval
 
         def _pe_conv3d():
-            xi = px.reshape(-1, vis.patch_embed.in_channels, vis.patch_embed.temporal_patch_size, vis.patch_embed.patch_size, vis.patch_embed.patch_size).moveaxis(1, 4)
-            return vis.patch_embed.proj(xi).reshape(-1, dim)
+            return _baseline_conv3d_patch_embed(vis, px, dtype)
 
         def _pe_2d():
             return vis.patch_embed(px)
 
         def _qkv_12l():
-            out = x_hid
-            for blk in vis.blocks:
-                out = blk.attn.qkv(blk.norm1(x_hid))
-            return out
+            outs = [blk.attn.qkv(blk.norm1(x_hid)) for blk in vis.blocks]
+            return outs
 
-        # Prepare representative QKV once for SDPA micro-ablation
         qkv_sample = vis.blocks[0].attn.qkv(vis.blocks[0].norm1(x_hid))
         mx.eval(qkv_sample)  # guard: allow-eval
         qkv6 = qkv_sample.reshape(1, n_p, 3, nh, 2, half)
@@ -194,73 +226,31 @@ def _profile_ops(vis: FastQwen35VisionModel, grids: list[tuple[str, tuple[int, i
         mx.eval(qh_c, kh_c, v_strided, v_contig)  # guard: allow-eval
 
         def _sdpa_strided_12l():
-            y = qh_c
-            for _ in range(depth):
-                y = mx.fast.scaled_dot_product_attention(qh_c, kh_c, v_strided, scale=scale)
-            return y
+            return [mx.fast.scaled_dot_product_attention(qh_c, kh_c, v_strided, scale=scale) for _ in range(depth)]
 
         def _sdpa_contig_12l():
-            y = qh_c
-            for _ in range(depth):
-                y = mx.fast.scaled_dot_product_attention(qh_c, kh_c, v_contig, scale=scale)
-            return y
+            return [mx.fast.scaled_dot_product_attention(qh_c, kh_c, v_contig, scale=scale) for _ in range(depth)]
 
-        def _sdpa_force_fused_12l():
-            y = qh_c
-            for _ in range(depth):
-                y = mx.fast.scaled_dot_product_attention(qh_c, kh_c, v_contig, scale=scale, force_fused=True)
-            return y
+        def _sdpa_ff_12l():
+            return [
+                mx.fast.scaled_dot_product_attention(qh_c, kh_c, v_contig, scale=scale, force_fused=True)
+                for _ in range(depth)
+            ]
 
         def _rope_sdpa_12l():
-            y = qh_c
-            for _ in range(depth):
-                y = _rope_sdpa_halves(q0, q1, k0, k1, v_strided, ch, sh, scale)
-            return y
+            return [_rope_sdpa_halves(q0, q1, k0, k1, v_strided, ch, sh, scale) for _ in range(depth)]
 
-        def _mlp_orig_12l():
+        def _rope_sdpa_ff_12l():
+            return [_rope_sdpa_halves_force_fused(q0, q1, k0, k1, v_strided, ch, sh, scale) for _ in range(depth)]
+
+        def _mlp_12l():
             y = x_hid
             for blk in vis.blocks:
-                h2 = blk.norm2(y)
-                y = y + blk.mlp.linear_fc2(blk.mlp.act_fn(blk.mlp.linear_fc1(h2)))
-            return y
-
-        def _post_attn_mlp_compiled_12l():
-            y = x_hid
-            for blk in vis.blocks:
-                y = _compiled_post_attn_mlp(
-                    y,
-                    x_hid,
-                    blk.attn.proj.weight,
-                    blk.attn.proj.bias,
-                    blk.norm2.weight,
-                    blk.norm2.bias,
-                    blk.mlp.linear_fc1.weight,
-                    blk.mlp.linear_fc1.bias,
-                    blk.mlp.linear_fc2.weight,
-                    blk.mlp.linear_fc2.bias,
-                    float(blk.norm2.eps),
-                )
+                y = y + blk.mlp(blk.norm2(y))
             return y
 
         def _fc1_gelu_12l():
-            y = x_hid
-            for blk in vis.blocks:
-                y = blk.mlp.act_fn(blk.mlp.linear_fc1(x_hid))
-            return y
-
-        def _merger_orig():
-            hm = vis.merger.norm(x_hid).reshape(-1, vis.merger.merged_dim)
-            return vis.merger.linear_fc2(vis.merger.act_fn(vis.merger.linear_fc1(hm)))
-
-        def _merger_compiled():
-            hm = vis.merger.norm(x_hid).reshape(-1, vis.merger.merged_dim)
-            return _compiled_merger_mlp(
-                hm,
-                vis.merger.linear_fc1.weight,
-                vis.merger.linear_fc1.bias,
-                vis.merger.linear_fc2.weight,
-                vis.merger.linear_fc2.bias,
-            )
+            return [blk.mlp.act_fn(blk.mlp.linear_fc1(x_hid)) for blk in vis.blocks]
 
         t_pe_conv3d = _time_fn(_pe_conv3d, iters=iters)
         t_pe_2d = _time_fn(_pe_2d, iters=iters)
@@ -268,61 +258,74 @@ def _profile_ops(vis: FastQwen35VisionModel, grids: list[tuple[str, tuple[int, i
         t_sdpa_strided = _time_fn(_sdpa_strided_12l, iters=iters)
         t_sdpa_contig = _time_fn(_sdpa_contig_12l, iters=iters)
         try:
-            t_sdpa_ff = _time_fn(_sdpa_force_fused_12l, iters=iters)
+            t_sdpa_ff = _time_fn(_sdpa_ff_12l, iters=iters)
+            t_rope_sdpa_ff = _time_fn(_rope_sdpa_ff_12l, iters=iters)
         except Exception as exc:
             t_sdpa_ff = {"error": str(exc)}
+            t_rope_sdpa_ff = {"error": str(exc)}
         t_rope_sdpa = _time_fn(_rope_sdpa_12l, iters=iters)
-        t_mlp_orig = _time_fn(_mlp_orig_12l, iters=iters)
-        t_post_comp = _time_fn(_post_attn_mlp_compiled_12l, iters=iters)
+        t_mlp = _time_fn(_mlp_12l, iters=iters)
         t_fc1_gelu = _time_fn(_fc1_gelu_12l, iters=iters)
-        t_mrg_orig = _time_fn(_merger_orig, iters=iters)
-        t_mrg_comp = _time_fn(_merger_compiled, iters=iters)
+
+        # PatchEmbed parity alone
+        pe_c3d = _pe_conv3d()
+        pe_2d = _pe_2d()
+        mx.eval(pe_c3d, pe_2d)  # guard: allow-eval
 
         sdpa_flops = depth * 4.0 * nh * float(n_p) * float(n_p) * float(hd)
         sdpa_tf = sdpa_flops / (t_sdpa_contig["median_ms"] * 1e-3) / 1e12 if t_sdpa_contig["median_ms"] > 0 else 0.0
 
-        row = {
-            "label": label,
-            "grid_thw": list(grid),
-            "n_patches": n_p,
-            "patch_embed_conv3d_ms": t_pe_conv3d["median_ms"],
-            "patch_embed_2d_ms": t_pe_2d["median_ms"],
-            "norm1_qkv_12l_ms": t_qkv["median_ms"],
-            "sdpa_strided_12l_ms": t_sdpa_strided["median_ms"],
-            "sdpa_contig_12l_ms": t_sdpa_contig["median_ms"],
-            "sdpa_contig_tflops": round(sdpa_tf, 2),
-            "sdpa_force_fused_12l": t_sdpa_ff,
-            "rope_sdpa_12l_ms": t_rope_sdpa["median_ms"],
-            "mlp_orig_12l_ms": t_mlp_orig["median_ms"],
-            "post_attn_mlp_compiled_12l_ms": t_post_comp["median_ms"],
-            "fc1_gelu_12l_ms": t_fc1_gelu["median_ms"],
-            "merger_orig_ms": t_mrg_orig["median_ms"],
-            "merger_compiled_ms": t_mrg_comp["median_ms"],
-        }
-        results.append(row)
+        results.append(
+            {
+                "label": label,
+                "grid_thw": list(grid),
+                "n_patches": n_p,
+                "patch_embed_conv3d_ms": t_pe_conv3d["median_ms"],
+                "patch_embed_2d_ms": t_pe_2d["median_ms"],
+                "patch_embed_cos": round(_cosine_sim(pe_2d, pe_c3d), 8),
+                "patch_embed_max_abs": round(
+                    float(mx.max(mx.abs(pe_2d.astype(mx.float32) - pe_c3d.astype(mx.float32))).item()), 6
+                ),
+                "norm1_qkv_12l_ms": t_qkv["median_ms"],
+                "sdpa_strided_12l_ms": t_sdpa_strided["median_ms"],
+                "sdpa_contig_12l_ms": t_sdpa_contig["median_ms"],
+                "sdpa_contig_tflops": round(sdpa_tf, 2),
+                "sdpa_force_fused_12l": t_sdpa_ff,
+                "rope_sdpa_12l_ms": t_rope_sdpa["median_ms"],
+                "rope_sdpa_ff_12l": t_rope_sdpa_ff,
+                "mlp_12l_ms": t_mlp["median_ms"],
+                "fc1_gelu_12l_ms": t_fc1_gelu["median_ms"],
+            }
+        )
         mx.clear_cache()
     return results
 
 
 def _run_abba(
     vis: FastQwen35VisionModel,
-    cases: list[tuple[str, list[tuple[int, int, int]]]],
+    cases: list[tuple[str, list[tuple[int, int, int]], str]],
     iters: int,
 ) -> list[dict[str, Any]]:
     patch_dim = vis.patch_embed._patch_dim
     rows: list[dict[str, Any]] = []
-    for label, grids in cases:
+    for label, grids, kind in cases:
         n_p = sum(t * h * w for t, h, w in grids)
-        mx.random.seed(5678 + n_p)
-        px = mx.random.normal((n_p, patch_dim), dtype=mx.float32)
+        if kind == "doc":
+            px = mx.concatenate([_make_doc_pixels(g) for g in grids], axis=0)
+        else:
+            mx.random.seed(5678 + n_p)
+            px = mx.random.normal((n_p, patch_dim), dtype=mx.float32)
         mx.eval(px)  # guard: allow-eval
 
-        # Parity check first
+        # Parity checks: full accel vs baseline AND blocks-only (same Conv3d input) vs baseline
         out_base = _baseline_forward(vis, px, grids)
         out_acc = vis(px, grids)
-        mx.eval(out_base, out_acc)  # guard: allow-eval
-        cos = _cosine_sim(out_acc, out_base)
-        max_abs = float(mx.max(mx.abs(out_acc.astype(mx.float32) - out_base.astype(mx.float32))).item())
+        out_blk = _accel_blocks_from_conv3d(vis, px, grids)
+        mx.eval(out_base, out_acc, out_blk)  # guard: allow-eval
+        cos_full = _cosine_sim(out_acc, out_base)
+        max_abs_full = float(mx.max(mx.abs(out_acc.astype(mx.float32) - out_base.astype(mx.float32))).item())
+        cos_blk = _cosine_sim(out_blk, out_base)
+        max_abs_blk = float(mx.max(mx.abs(out_blk.astype(mx.float32) - out_base.astype(mx.float32))).item())
         nan_count = int(mx.sum(mx.isnan(out_acc)).item())
 
         # Paired ABBA: A1 -> B1 -> B2 -> A2
@@ -341,13 +344,16 @@ def _run_abba(
         rows.append(
             {
                 "label": label,
+                "kind": kind,
                 "grids": [list(g) for g in grids],
                 "n_patches": n_p,
                 "baseline_ms": round(base_ms, 3),
                 "accel_ms": round(acc_ms, 3),
                 "speedup": round(speedup, 4),
-                "cos": round(cos, 7),
-                "max_abs": round(max_abs, 6),
+                "cos": round(cos_full, 7),
+                "max_abs": round(max_abs_full, 6),
+                "blocks_only_cos": round(cos_blk, 7),
+                "blocks_only_max_abs": round(max_abs_blk, 6),
                 "nan_count": nan_count,
                 "baseline_peak_mb": round(base_peak, 2),
                 "accel_peak_mb": round(acc_peak, 2),
@@ -376,20 +382,20 @@ def main() -> int:
     vis = FastQwen35VisionModel.from_pretrained(mdir, dtype=mx.bfloat16)
     mx.eval(vis.parameters())  # guard: allow-eval
 
-    abba_cases: list[tuple[str, list[tuple[int, int, int]]]] = [
-        ("fintab_compact_1200", [(1, 30, 40)]),
-        ("fintab_med_2400", [(1, 40, 60)]),
-        ("omnidoc_med_8000", [(1, 100, 80)]),
-        ("page_a_14400", [(1, 120, 120)]),
-        ("page_c_26112", [(1, 136, 192)]),
-        ("hetero_repeat_4x", [(1, 30, 40), (1, 40, 60), (1, 30, 40), (1, 40, 60)]),
+    abba_cases: list[tuple[str, list[tuple[int, int, int]], str]] = [
+        ("fintab_compact_1200", [(1, 30, 40)], "doc"),
+        ("fintab_med_2400", [(1, 40, 60)], "doc"),
+        ("omnidoc_med_8000", [(1, 100, 80)], "doc"),
+        ("page_a_14400", [(1, 120, 120)], "doc"),
+        ("page_c_26112", [(1, 136, 192)], "doc"),
+        ("hetero_repeat_4x", [(1, 30, 40), (1, 40, 60), (1, 30, 40), (1, 40, 60)], "doc"),
+        ("randn_2400_check", [(1, 40, 60)], "randn"),
     ]
     abba_rows = _run_abba(vis, abba_cases, iters=max(1, int(args.iters)))
 
     # Multi-shape cold-sequence ABBA (10 distinct FinTabNet-like shapes, measuring recompile thrash elimination)
     distinct_grids = [(1, 24 + 2 * i, 36 + 2 * (i % 5)) for i in range(10)]
-    patch_dim = vis.patch_embed._patch_dim
-    distinct_px = [mx.random.normal((g[0] * g[1] * g[2], patch_dim), dtype=mx.float32) for g in distinct_grids]
+    distinct_px = [_make_doc_pixels(g) for g in distinct_grids]
     mx.eval(*distinct_px)  # guard: allow-eval
 
     def _seq_base():

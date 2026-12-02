@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from functools import partial
 import glob
 import json
-import math
 from pathlib import Path
 import struct
 from typing import Any
@@ -62,8 +61,20 @@ class Qwen35VisionConfig:
         )
 
 
-_SQRT_2_OVER_PI: float = math.sqrt(2.0 / math.pi)
-_INV_SQRT_2: float = 1.0 / math.sqrt(2.0)
+_APPLE10_VIT_FORCE_FUSED: bool | None = None
+
+
+def _supports_apple10_vit_force_fused() -> bool:
+    """Cached runtime check for Apple10 NAX `scaled_dot_product_attention(..., force_fused=True)`."""
+    global _APPLE10_VIT_FORCE_FUSED
+    if _APPLE10_VIT_FORCE_FUSED is None:
+        try:
+            from .hw_check import _probe_sdpa_force_fused, supports_apple10_nax
+
+            _APPLE10_VIT_FORCE_FUSED = bool(supports_apple10_nax() and _probe_sdpa_force_fused())
+        except Exception:
+            _APPLE10_VIT_FORCE_FUSED = False
+    return _APPLE10_VIT_FORCE_FUSED
 
 
 def _rotate_half(x: mx.array) -> mx.array:
@@ -172,7 +183,7 @@ def _rope_sdpa_halves(
     sin_half: mx.array,
     scale: float,
 ) -> mx.array:
-    """Shapeless fused FP32 2D RoPE + SDPA + head-axis swap for `(B, H, L, hd)` attention."""
+    """Shapeless fused FP32 2D RoPE + contiguous-V SDPA + head-axis swap for `(B, H, L, hd)` attention."""
     orig_dtype = q0.dtype
     q0f = q0.astype(mx.float32)
     q1f = q1.astype(mx.float32)
@@ -188,57 +199,39 @@ def _rope_sdpa_halves(
         [(k0f * cf - k1f * sf).astype(orig_dtype), (k1f * cf + k0f * sf).astype(orig_dtype)],
         axis=-1,
     )
-    return mx.fast.scaled_dot_product_attention(qh, kh, v, scale=scale).swapaxes(1, 2)
+    vc = mx.contiguous(v)
+    return mx.fast.scaled_dot_product_attention(qh, kh, vc, scale=scale).swapaxes(1, 2)
 
 
 @partial(mx.compile, shapeless=True)
-def _compiled_post_attn_mlp(
-    x: mx.array,
-    attn_out_2d: mx.array,
-    proj_w: mx.array,
-    proj_b: mx.array,
-    n2_w: mx.array,
-    n2_b: mx.array,
-    fc1_w: mx.array,
-    fc1_b: mx.array,
-    fc2_w: mx.array,
-    fc2_b: mx.array,
-    eps: float,
+def _rope_sdpa_halves_force_fused(
+    q0: mx.array,
+    q1: mx.array,
+    k0: mx.array,
+    k1: mx.array,
+    v: mx.array,
+    cos_half: mx.array,
+    sin_half: mx.array,
+    scale: float,
 ) -> mx.array:
-    """Shapeless fused `proj + bias + res1 -> norm2 -> fc1 + bias + gelu_tanh -> fc2 + bias + res2`."""
-    x1 = x + (attn_out_2d @ proj_w.T + proj_b)
-    h2 = mx.fast.layer_norm(x1, n2_w, n2_b, eps)
-    z = h2 @ fc1_w.T + fc1_b
-    g = 0.5 * z * (1.0 + mx.tanh(_SQRT_2_OVER_PI * (z + 0.044715 * z * z * z)))
-    return x1 + (g @ fc2_w.T + fc2_b)
-
-
-@partial(mx.compile, shapeless=True)
-def _compiled_mlp_dense(
-    x: mx.array,
-    fc1_w: mx.array,
-    fc1_b: mx.array,
-    fc2_w: mx.array,
-    fc2_b: mx.array,
-) -> mx.array:
-    """Shapeless fused dense ViT MLP (`fc1 + bias + gelu_tanh -> fc2 + bias`)."""
-    z = x @ fc1_w.T + fc1_b
-    g = 0.5 * z * (1.0 + mx.tanh(_SQRT_2_OVER_PI * (z + 0.044715 * z * z * z)))
-    return g @ fc2_w.T + fc2_b
-
-
-@partial(mx.compile, shapeless=True)
-def _compiled_merger_mlp(
-    h: mx.array,
-    fc1_w: mx.array,
-    fc1_b: mx.array,
-    fc2_w: mx.array,
-    fc2_b: mx.array,
-) -> mx.array:
-    """Shapeless fused dense PatchMerger MLP (`fc1 + bias + exact gelu -> fc2 + bias`)."""
-    z = h @ fc1_w.T + fc1_b
-    g = 0.5 * z * (1.0 + mx.erf(z * _INV_SQRT_2))
-    return g @ fc2_w.T + fc2_b
+    """Apple10 NAX variant forcing fused FlashAttention on long contiguous `hd=64` BF16/FP16 ViT sequences."""
+    orig_dtype = q0.dtype
+    q0f = q0.astype(mx.float32)
+    q1f = q1.astype(mx.float32)
+    k0f = k0.astype(mx.float32)
+    k1f = k1.astype(mx.float32)
+    cf = cos_half.astype(mx.float32)
+    sf = sin_half.astype(mx.float32)
+    qh = mx.concatenate(
+        [(q0f * cf - q1f * sf).astype(orig_dtype), (q1f * cf + q0f * sf).astype(orig_dtype)],
+        axis=-1,
+    )
+    kh = mx.concatenate(
+        [(k0f * cf - k1f * sf).astype(orig_dtype), (k1f * cf + k0f * sf).astype(orig_dtype)],
+        axis=-1,
+    )
+    vc = mx.contiguous(v)
+    return mx.fast.scaled_dot_product_attention(qh, kh, vc, scale=scale, force_fused=True).swapaxes(1, 2)
 
 
 @partial(mx.compile, shapeless=True)
@@ -254,14 +247,6 @@ def _bilinear_pos_embed_sum(
 ) -> mx.array:
     """Shapeless fused 4-corner bilinear position embedding weighted sum."""
     return pe0 * w0 + pe1 * w1 + pe2 * w2 + pe3 * w3
-
-
-def _is_dense_linear_with_bias(mod: nn.Module) -> bool:
-    return type(mod) is nn.Linear and "weight" in mod and "bias" in mod and mod.bias is not None
-
-
-def _is_dense_layernorm(mod: nn.Module) -> bool:
-    return type(mod) is nn.LayerNorm and "weight" in mod and "bias" in mod
 
 
 class _PatchEmbedWeightCache:
@@ -364,19 +349,6 @@ class VisionPatchMerger(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         h = self.norm(x).reshape(-1, self.merged_dim)
-        if (
-            _is_dense_linear_with_bias(self.linear_fc1)
-            and _is_dense_linear_with_bias(self.linear_fc2)
-            and type(self.act_fn) is nn.GELU
-            and getattr(self.act_fn, "_approx", "none") == "none"
-        ):
-            return _compiled_merger_mlp(
-                h,
-                self.linear_fc1.weight,
-                self.linear_fc1.bias,
-                self.linear_fc2.weight,
-                self.linear_fc2.bias,
-            )
         return self.linear_fc2(self.act_fn(self.linear_fc1(h)))
 
 
@@ -390,6 +362,15 @@ class VisionAttention(nn.Module):
         self.scale = self.head_dim**-0.5
         self.qkv = nn.Linear(dim, dim * 3, bias=True)
         self.proj = nn.Linear(dim, dim, bias=True)
+
+    def _use_apple10_force_fused(self, frame_len: int, dtype: mx.Dtype) -> bool:
+        return (
+            self.head_dim == 64
+            and int(frame_len) >= 4096
+            and dtype in (mx.bfloat16, mx.float16)
+            and mx.default_device() == mx.gpu
+            and _supports_apple10_vit_force_fused()
+        )
 
     def _forward_core(
         self,
@@ -421,7 +402,10 @@ class VisionAttention(nn.Module):
             v = qkv.reshape(b_frames, f_len, 3, self.num_heads, self.head_dim)[:, :, 2, :, :].swapaxes(1, 2)
             ch = cos_h_src.reshape(b_frames, f_len, 1, half).swapaxes(1, 2)
             sh = sin_h_src.reshape(b_frames, f_len, 1, half).swapaxes(1, 2)
-            attn_out = _rope_sdpa_halves(q0, q1, k0, k1, v, ch, sh, self.scale)
+            if self._use_apple10_force_fused(f_len, qkv.dtype):
+                attn_out = _rope_sdpa_halves_force_fused(q0, q1, k0, k1, v, ch, sh, self.scale)
+            else:
+                attn_out = _rope_sdpa_halves(q0, q1, k0, k1, v, ch, sh, self.scale)
             return attn_out.reshape(seq_len, -1)
 
         qkv6 = qkv.reshape(1, seq_len, 3, self.num_heads, 2, half)
@@ -429,7 +413,9 @@ class VisionAttention(nn.Module):
         q1 = qkv6[:, :, 0, :, 1, :].swapaxes(1, 2)
         k0 = qkv6[:, :, 1, :, 0, :].swapaxes(1, 2)
         k1 = qkv6[:, :, 1, :, 1, :].swapaxes(1, 2)
-        vh = qkv.reshape(1, seq_len, 3, self.num_heads, self.head_dim)[:, :, 2, :, :].swapaxes(1, 2)
+        vh = mx.contiguous(
+            qkv.reshape(1, seq_len, 3, self.num_heads, self.head_dim)[:, :, 2, :, :].swapaxes(1, 2)
+        )
         ch = cos_h_src.reshape(1, seq_len, 1, half).swapaxes(1, 2)
         sh = sin_h_src.reshape(1, seq_len, 1, half).swapaxes(1, 2)
         qh, kh = _apply_vision_rope_qk_halves(q0, q1, k0, k1, ch, sh)
@@ -450,23 +436,39 @@ class VisionAttention(nn.Module):
 
         if eff_groups:
             out_parts: list[mx.array | None] = [None] * n_frames
-            for _fl, idxs in eff_groups:
+            for fl, idxs in eff_groups:
+                ff = self._use_apple10_force_fused(fl, qkv.dtype)
                 if len(idxs) == 1:
                     i0 = idxs[0]
-                    out_parts[i0] = mx.fast.scaled_dot_product_attention(qs[i0], ks[i0], vs[i0], scale=self.scale)
+                    if ff:
+                        out_parts[i0] = mx.fast.scaled_dot_product_attention(
+                            qs[i0], ks[i0], vs[i0], scale=self.scale, force_fused=True
+                        )
+                    else:
+                        out_parts[i0] = mx.fast.scaled_dot_product_attention(
+                            qs[i0], ks[i0], vs[i0], scale=self.scale
+                        )
                 else:
                     qb = mx.concatenate([qs[i] for i in idxs], axis=0)
                     kb = mx.concatenate([ks[i] for i in idxs], axis=0)
                     vb = mx.concatenate([vs[i] for i in idxs], axis=0)
-                    ab = mx.fast.scaled_dot_product_attention(qb, kb, vb, scale=self.scale)
+                    if ff:
+                        ab = mx.fast.scaled_dot_product_attention(qb, kb, vb, scale=self.scale, force_fused=True)
+                    else:
+                        ab = mx.fast.scaled_dot_product_attention(qb, kb, vb, scale=self.scale)
                     for pos_j, orig_i in enumerate(idxs):
                         out_parts[orig_i] = ab[pos_j : pos_j + 1]
             attn_out = mx.concatenate([p for p in out_parts if p is not None], axis=2)
         else:
-            attn_out = mx.concatenate(
-                [mx.fast.scaled_dot_product_attention(qi, ki, vi, scale=self.scale) for qi, ki, vi in zip(qs, ks, vs)],
-                axis=2,
-            )
+            sdpa_parts: list[mx.array] = []
+            for qi, ki, vi in zip(qs, ks, vs):
+                if self._use_apple10_force_fused(int(qi.shape[2]), qkv.dtype):
+                    sdpa_parts.append(
+                        mx.fast.scaled_dot_product_attention(qi, ki, vi, scale=self.scale, force_fused=True)
+                    )
+                else:
+                    sdpa_parts.append(mx.fast.scaled_dot_product_attention(qi, ki, vi, scale=self.scale))
+            attn_out = mx.concatenate(sdpa_parts, axis=2)
 
         return attn_out[0].transpose(1, 0, 2).reshape(seq_len, -1)
 
@@ -505,19 +507,6 @@ class VisionMLP(nn.Module):
         self.act_fn = nn.GELU(approx="tanh")
 
     def __call__(self, x: mx.array) -> mx.array:
-        if (
-            _is_dense_linear_with_bias(self.linear_fc1)
-            and _is_dense_linear_with_bias(self.linear_fc2)
-            and type(self.act_fn) is nn.GELU
-            and getattr(self.act_fn, "_approx", "none") in ("tanh", "precise")
-        ):
-            return _compiled_mlp_dense(
-                x,
-                self.linear_fc1.weight,
-                self.linear_fc1.bias,
-                self.linear_fc2.weight,
-                self.linear_fc2.bias,
-            )
         return self.linear_fc2(self.act_fn(self.linear_fc1(x)))
 
 
@@ -543,7 +532,7 @@ class VisionBlock(nn.Module):
         rope_sin_half: mx.array | None = None,
         length_groups: tuple[tuple[int, tuple[int, ...]], ...] = (),
     ) -> mx.array:
-        attn_core = self.attn._forward_core(
+        x = x + self.attn(
             self.norm1(x),
             cu_seqlens=cu_seqlens,
             rope_cos=rope_cos,
@@ -553,28 +542,6 @@ class VisionBlock(nn.Module):
             rope_sin_half=rope_sin_half,
             length_groups=length_groups,
         )
-        if (
-            _is_dense_linear_with_bias(self.attn.proj)
-            and _is_dense_layernorm(self.norm2)
-            and _is_dense_linear_with_bias(self.mlp.linear_fc1)
-            and _is_dense_linear_with_bias(self.mlp.linear_fc2)
-            and type(self.mlp.act_fn) is nn.GELU
-            and getattr(self.mlp.act_fn, "_approx", "none") in ("tanh", "precise")
-        ):
-            return _compiled_post_attn_mlp(
-                x,
-                attn_core,
-                self.attn.proj.weight,
-                self.attn.proj.bias,
-                self.norm2.weight,
-                self.norm2.bias,
-                self.mlp.linear_fc1.weight,
-                self.mlp.linear_fc1.bias,
-                self.mlp.linear_fc2.weight,
-                self.mlp.linear_fc2.bias,
-                float(self.norm2.eps),
-            )
-        x = x + self.attn.proj(attn_core)
         return x + self.mlp(self.norm2(x))
 
 
