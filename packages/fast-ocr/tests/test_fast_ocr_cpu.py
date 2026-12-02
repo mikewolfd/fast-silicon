@@ -2088,9 +2088,17 @@ def test_b_gt_8_defaults_parallel_ane_gate_and_ovis_batch_wiring(
     vis_native_init._engine = object.__new__(_NativeVisionRunner)  # type: ignore[assignment]
     with monkeypatch.context() as mp_pool:
         mp_pool.setattr("fast_ocr.pipeline.ProcessPoolExecutor", _FakePool)
+        mp_pool.setattr("fast_shared.hw_check.probe_host_hardware", lambda: {"mem_gb": 48})
         nat_res = run_vision_batch_parallel(vis_native_init, big_ims, [0, 1, 2, 3], output_format="markdown")
     assert pool_invoked == [4] and nat_res is not None
     assert [r.text for r in nat_res] == ["N 0", "N 1", "N 2", "N 3"]
+    pool_invoked.clear()
+    with monkeypatch.context() as mp_pool:
+        mp_pool.setattr("fast_ocr.pipeline.ProcessPoolExecutor", _FakePool)
+        mp_pool.setattr("fast_shared.hw_check.probe_host_hardware", lambda: {"mem_gb": 24})
+        nat_res_24g = run_vision_batch_parallel(vis_native_init, big_ims, [0, 1, 2, 3], output_format="markdown")
+    assert pool_invoked == [2] and nat_res_24g is not None
+    assert [r.text for r in nat_res_24g] == ["N 0", "N 1", "N 2", "N 3"]
     seen_parallel: dict[str, Any] = {}
 
     def _fake_par(vision: Any, sources: Any, page_indices: Any, *, output_format: str, workers: int = 4):
