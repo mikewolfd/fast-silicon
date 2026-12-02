@@ -1115,6 +1115,289 @@ def normalize_faded_scan_image(
     return out_img, meta
 
 
+def estimate_scan_skew_angle(
+    source: str | Path | Image.Image | np.ndarray,
+    *,
+    max_angle_deg: float = 5.0,
+    coarse_step_deg: float = 0.5,
+    fine_step_deg: float = 0.1,
+    max_dim: int = 800,
+    min_edge_px: int = 350,
+    min_pixels: int = 200_000,
+    max_chroma_p75: float = 60.0,
+    min_bg_luma: float = 160.0,
+    min_contrast: float = 20.0,
+    max_ink_points: int = 40_000,
+) -> dict[str, Any]:
+    """Estimate sub-degree archival scan skew via pure-NumPy sparse-Radon projection energy.
+
+    Evaluates both horizontal and vertical projection derivative energy across
+    `[-max_angle_deg, +max_angle_deg]` so upright (`0`/`180` deg) and sideways (`90`/`270` deg)
+    scans produce identical CCW deskew rotation angles (`PIL.Image.rotate(angle_deg)`).
+    Zero MLX dependencies.
+    """
+    from PIL import Image as _PILImage
+
+    img = load_image(source)
+    w0, h0 = img.size
+    if min(w0, h0) < int(min_edge_px) or (w0 * h0) < int(min_pixels):
+        return {
+            "angle_deg": 0.0,
+            "axis": "none",
+            "energy_gain": 0.0,
+            "peak_to_median": 0.0,
+            "eligible": False,
+            "reason": "too_small",
+        }
+
+    raw = np.asarray(img, dtype=np.uint8)
+    if raw.ndim == 3 and raw.shape[2] >= 3:
+        c_step = max(1, max(w0, h0) // 256)
+        sub_rgb = raw[::c_step, ::c_step, :3].astype(np.float32)
+        chroma = np.max(sub_rgb, axis=2) - np.min(sub_rgb, axis=2)
+        ch75 = float(np.percentile(chroma, 75))
+        if ch75 > float(max_chroma_p75):
+            return {
+                "angle_deg": 0.0,
+                "axis": "none",
+                "energy_gain": 0.0,
+                "peak_to_median": 0.0,
+                "eligible": False,
+                "reason": "high_chroma",
+            }
+
+    gray = img.convert("L")
+    sc = min(1.0, float(max_dim) / float(max(w0, h0)))
+    sw = max(64, int(round(w0 * sc)))
+    sh = max(64, int(round(h0 * sc)))
+    small = gray.resize((sw, sh), _PILImage.Resampling.BILINEAR) if sc < 1.0 else gray
+    arr = np.asarray(small, dtype=np.float32)
+
+    bg = float(np.percentile(arr, 85))
+    lo = float(np.percentile(arr, 2))
+    if bg < float(min_bg_luma):
+        return {
+            "angle_deg": 0.0,
+            "axis": "none",
+            "energy_gain": 0.0,
+            "peak_to_median": 0.0,
+            "eligible": False,
+            "reason": "dark_background",
+        }
+    if (bg - lo) < float(min_contrast):
+        return {
+            "angle_deg": 0.0,
+            "axis": "none",
+            "energy_gain": 0.0,
+            "peak_to_median": 0.0,
+            "eligible": False,
+            "reason": "low_contrast",
+        }
+
+    thresh = bg - max(18.0, 0.25 * (bg - lo))
+    ink = np.clip((thresh - arr) / max(1.0, thresh - lo), 0.0, 1.0)
+    my = max(2, int(sh * 0.03))
+    mx = max(2, int(sw * 0.03))
+    core = ink[my:-my, mx:-mx] if (sh > 2 * my + 8 and sw > 2 * mx + 8) else ink
+    ch, cw = core.shape
+
+    nz_y, nz_x = np.nonzero(core > 0.15)
+    if len(nz_y) < 100:
+        return {
+            "angle_deg": 0.0,
+            "axis": "none",
+            "energy_gain": 0.0,
+            "peak_to_median": 0.0,
+            "eligible": False,
+            "reason": "insufficient_ink",
+        }
+    nz_w = core[nz_y, nz_x]
+    cap = max(1000, int(max_ink_points))
+    if len(nz_y) > cap:
+        stride = max(1, len(nz_y) // cap)
+        nz_y = nz_y[::stride]
+        nz_x = nz_x[::stride]
+        nz_w = nz_w[::stride]
+
+    yc = nz_y.astype(np.float32) - 0.5 * float(ch - 1)
+    xc = nz_x.astype(np.float32) - 0.5 * float(cw - 1)
+    max_ang = max(0.5, float(max_angle_deg))
+    c_step_deg = max(0.1, float(coarse_step_deg))
+    f_step_deg = max(0.02, min(c_step_deg, float(fine_step_deg)))
+    max_rad = math.radians(max_ang)
+
+    pad_h = int(math.ceil(0.5 * float(cw) * math.sin(max_rad))) + 4
+    pad_w = int(math.ceil(0.5 * float(ch) * math.sin(max_rad))) + 4
+    nb_h = ch + 2 * pad_h
+    nb_w = cw + 2 * pad_w
+    off_h = 0.5 * float(nb_h - 1)
+    off_w = 0.5 * float(nb_w - 1)
+
+    def _score_radon(deg: float) -> tuple[float, float]:
+        rad = math.radians(deg)
+        cos_a = math.cos(rad)
+        sin_a = math.sin(rad)
+        yi = np.clip(np.rint((-xc * sin_a + yc * cos_a) + off_h).astype(np.int32), 0, nb_h - 1)
+        xi = np.clip(np.rint((xc * cos_a + yc * sin_a) + off_w).astype(np.int32), 0, nb_w - 1)
+        hp = np.bincount(yi, weights=nz_w, minlength=nb_h)
+        vp = np.bincount(xi, weights=nz_w, minlength=nb_w)
+        return float(np.mean(np.diff(hp) ** 2)), float(np.mean(np.diff(vp) ** 2))
+
+    h0_e, v0_e = _score_radon(0.0)
+    n_coarse_half = max(1, int(round(max_ang / c_step_deg)))
+    coarse_angles = [round(i * c_step_deg, 4) for i in range(-n_coarse_half, n_coarse_half + 1) if abs(i * c_step_deg) <= max_ang + 1e-6]
+    if 0.0 not in coarse_angles:
+        coarse_angles.append(0.0)
+        coarse_angles.sort()
+
+    coarse_h: list[float] = []
+    coarse_v: list[float] = []
+    best_h = (h0_e, 0.0)
+    best_v = (v0_e, 0.0)
+    for a in coarse_angles:
+        he, ve = (h0_e, v0_e) if abs(a) < 1e-9 else _score_radon(a)
+        coarse_h.append(he)
+        coarse_v.append(ve)
+        if he > best_h[0]:
+            best_h = (he, a)
+        if ve > best_v[0]:
+            best_v = (ve, a)
+
+    if best_h[0] >= best_v[0]:
+        axis = "H"
+        base0 = h0_e
+        c_ang = best_h[1]
+        med_c = float(np.median(np.asarray(coarse_h, dtype=np.float64)))
+    else:
+        axis = "V"
+        base0 = v0_e
+        c_ang = best_v[1]
+        med_c = float(np.median(np.asarray(coarse_v, dtype=np.float64)))
+
+    fine_lo = max(-max_ang, c_ang - c_step_deg)
+    fine_hi = min(max_ang, c_ang + c_step_deg)
+    n_fine = max(1, int(round((fine_hi - fine_lo) / f_step_deg)))
+    fine_angles = [round(fine_lo + k * f_step_deg, 4) for k in range(n_fine + 1)]
+    if fine_lo <= 0.0 <= fine_hi and all(abs(a) > 1e-9 for a in fine_angles):
+        fine_angles.append(0.0)
+
+    best_f = (base0, 0.0)
+    for a in fine_angles:
+        if abs(a) > max_ang + 1e-6:
+            continue
+        he, ve = (h0_e, v0_e) if abs(a) < 1e-9 else _score_radon(a)
+        val = he if axis == "H" else ve
+        if val > best_f[0]:
+            best_f = (val, a)
+
+    best_angle = 0.0 if abs(best_f[1]) < 1e-9 else round(float(best_f[1]), 2)
+    energy_gain = (best_f[0] / max(1e-12, base0)) - 1.0
+    peak_to_median = best_f[0] / max(1e-12, med_c)
+    return {
+        "angle_deg": best_angle,
+        "axis": axis,
+        "energy_gain": round(float(energy_gain), 4),
+        "peak_to_median": round(float(peak_to_median), 2),
+        "eligible": True,
+        "reason": "ok",
+    }
+
+
+def deskew_archival_scan_image(
+    source: str | Path | Image.Image | np.ndarray,
+    *,
+    min_angle_deg: float = 0.35,
+    max_angle_deg: float = 5.0,
+    min_energy_gain: float = 0.35,
+    min_peak_to_median: float = 2.0,
+    coarse_step_deg: float = 0.5,
+    fine_step_deg: float = 0.1,
+    max_dim: int = 800,
+    min_edge_px: int = 350,
+    min_pixels: int = 200_000,
+    max_chroma_p75: float = 60.0,
+    expand: bool = True,
+) -> tuple[Image.Image, dict[str, Any]]:
+    """Gated sub-degree archival scan deskew leaving 0-degree digital pages byte-identical.
+
+    Applies bicubic rotation with paper-background fill only when an eligible light-background
+    page exhibits a sharp, interior sub-degree projection peak (`min_angle_deg <= |angle| < max_angle_deg`,
+    `energy_gain >= min_energy_gain`, `peak_to_median >= min_peak_to_median`). Zero MLX dependencies.
+    """
+    from PIL import Image as _PILImage
+
+    img = load_image(source)
+    passthrough = (
+        source
+        if (isinstance(source, _PILImage.Image) and source.size == img.size and source.mode == "RGB")
+        else img
+    )
+    est = estimate_scan_skew_angle(
+        img,
+        max_angle_deg=max_angle_deg,
+        coarse_step_deg=coarse_step_deg,
+        fine_step_deg=fine_step_deg,
+        max_dim=max_dim,
+        min_edge_px=min_edge_px,
+        min_pixels=min_pixels,
+        max_chroma_p75=max_chroma_p75,
+    )
+    if not est.get("eligible"):
+        return passthrough, {
+            "applied": False,
+            "method": "subdegree_projection",
+            "reason": str(est.get("reason", "ineligible")),
+            "angle_deg": 0.0,
+        }
+
+    angle = float(est["angle_deg"])
+    gain = float(est["energy_gain"])
+    p2m = float(est["peak_to_median"])
+    axis = str(est["axis"])
+
+    def _skip(reason: str) -> tuple[Image.Image, dict[str, Any]]:
+        return passthrough, {
+            "applied": False,
+            "method": "subdegree_projection",
+            "reason": reason,
+            "angle_deg": angle,
+            "axis": axis,
+            "energy_gain": gain,
+            "peak_to_median": p2m,
+        }
+
+    if abs(angle) < float(min_angle_deg):
+        return _skip("below_min_angle")
+    if abs(angle) >= float(max_angle_deg) - 1e-6:
+        return _skip("angle_at_boundary")
+    if gain < float(min_energy_gain):
+        return _skip("low_energy_gain")
+    if p2m < float(min_peak_to_median):
+        return _skip("weak_peak")
+
+    arr_rgb = np.asarray(img, dtype=np.uint8)
+    step = max(1, max(img.size) // 256)
+    sub = arr_rgb[::step, ::step, :3]
+    fill_rgb = tuple(int(round(float(np.percentile(sub[:, :, c], 85)))) for c in range(3))
+    rotated = img.rotate(
+        angle,
+        resample=_PILImage.Resampling.BICUBIC,
+        expand=bool(expand),
+        fillcolor=fill_rgb,
+    )
+    return rotated, {
+        "applied": True,
+        "method": "subdegree_projection",
+        "angle_deg": angle,
+        "axis": axis,
+        "energy_gain": gain,
+        "peak_to_median": p2m,
+        "fill_rgb": list(fill_rgb),
+        "orig_size": list(img.size),
+        "out_size": list(rotated.size),
+    }
+
+
 def compute_adaptive_render_dpi(
     width_pt: float,
     height_pt: float,

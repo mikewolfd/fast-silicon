@@ -17,7 +17,14 @@ from typing import Any, Callable, Literal, Sequence
 import numpy as np
 from PIL import Image
 
-from .preprocess import crop_to_ink, detect_ink_bbox, load_image, rotate_box_normalized, rotate_image_cw
+from .preprocess import (
+    crop_to_ink,
+    deskew_archival_scan_image,
+    detect_ink_bbox,
+    load_image,
+    rotate_box_normalized,
+    rotate_image_cw,
+)
 from .types import OCRBox, OCRLine, OCRResult, OCRTimings, OutputFormat, PageAnalysis
 
 _BAND_OVERLAP = 0.02
@@ -371,29 +378,52 @@ def deskew_document_image(
     max_area_ratio: float | None = None,
     quad_detector: Callable[[Image.Image], tuple[Sequence[tuple[float, float]], float] | None] | None = None,
 ) -> tuple[Image.Image, dict[str, Any]]:
-    """Detect and perspective-deskew photographed documents/receipts via `VNDetectDocumentSegmentationRequest`.
+    """Detect and deskew camera-photo quads (ANE) or slightly skewed archival scans (CPU projection).
 
-    When `mode="auto"`, applies the fast pure-NumPy `is_likely_camera_photo` pre-filter and rejects
-    full-frame quads (`area_ratio > 0.84` by default) so flat scans and PDFs incur zero false warps.
+    When `mode="auto"`, camera photos use `VNDetectDocumentSegmentationRequest` (rejecting full-frame
+    quads with `area_ratio > 0.84`), while non-camera flatbed scans run the gated sub-degree
+    projection deskew (`deskew_archival_scan_image`) that leaves 0-degree digital pages untouched.
     """
     eff_mode = normalize_deskew_mode(mode)
     img = load_image(source)
+    passthrough = (
+        source
+        if (isinstance(source, Image.Image) and source.size == img.size and source.mode == "RGB")
+        else img
+    )
     if eff_mode == "off":
-        return img, {"applied": False, "reason": "disabled"}
-    if eff_mode == "auto" and not is_likely_camera_photo(img):
-        return img, {"applied": False, "reason": "not_camera_photo"}
+        return passthrough, {"applied": False, "reason": "disabled"}
+
+    camera_photo = is_likely_camera_photo(img)
+    if eff_mode == "auto" and not camera_photo:
+        scan_img, scan_info = deskew_archival_scan_image(passthrough)
+        if scan_info.get("applied"):
+            return scan_img, scan_info
+        return passthrough, {"applied": False, "reason": "not_camera_photo"}
 
     det = quad_detector(img) if quad_detector is not None else detect_document_quad(img)
     if det is None:
-        return img, {"applied": False, "reason": "no_quad_detected"}
+        if quad_detector is None:
+            scan_img, scan_info = deskew_archival_scan_image(passthrough)
+            if scan_info.get("applied"):
+                return scan_img, scan_info
+        return passthrough, {"applied": False, "reason": "no_quad_detected"}
     quad, conf = det
     if float(conf) < float(min_confidence):
-        return img, {"applied": False, "confidence": round(float(conf), 4), "reason": "low_confidence"}
+        if quad_detector is None:
+            scan_img, scan_info = deskew_archival_scan_image(passthrough)
+            if scan_info.get("applied"):
+                return scan_img, scan_info
+        return passthrough, {"applied": False, "confidence": round(float(conf), 4), "reason": "low_confidence"}
 
     area = _polygon_area_norm(quad)
     eff_max_area = (0.84 if eff_mode == "auto" else None) if max_area_ratio is None else float(max_area_ratio)
     if eff_max_area is not None and area > eff_max_area:
-        return img, {
+        if quad_detector is None:
+            scan_img, scan_info = deskew_archival_scan_image(passthrough)
+            if scan_info.get("applied"):
+                return scan_img, scan_info
+        return passthrough, {
             "applied": False,
             "confidence": round(float(conf), 4),
             "area_ratio": round(area, 4),
@@ -401,7 +431,11 @@ def deskew_document_image(
         }
 
     warped, applied = perspective_deskew_image(img, quad)
-    return warped, {
+    if not applied and quad_detector is None:
+        scan_img, scan_info = deskew_archival_scan_image(passthrough)
+        if scan_info.get("applied"):
+            return scan_img, scan_info
+    return (warped if applied else passthrough), {
         "applied": applied,
         "confidence": round(float(conf), 4),
         "area_ratio": round(area, 4),
