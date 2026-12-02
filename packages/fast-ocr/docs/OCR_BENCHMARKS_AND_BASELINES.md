@@ -47,7 +47,8 @@ This document catalogs the 2025–2026 public OCR benchmark ecosystem across out
 ## 2. Published Baselines Benchmarked in 2025–2026 Literature
 
 - **Compact Specialized OCR VLMs (0.6B–4B):**
-  - `OvisOCR2` (`0.85B`): `96.58` OmniDocBench v1.6, `75.06` PureDocBench $\text{Avg}_3$ (`fast-ocr` default VLM).
+  - `OvisOCR3` (`0.85B`, `ATH-MaaS/OvisOCR3`, Apache-2.0): staged 8-bit MLX default VLM in `fast-ocr` (`$HOME/.cache/fast-silicon/ovisocr3_8bit`, SHA-256 verified via `scripts/setup_all.py --packages ocr --ocr-model ovisocr3`); outperforms `OvisOCR2` across all Base M5 paired ABBA and held-out suites (Section 6).
+  - `OvisOCR2` (`0.85B`, `mlx-community/OvisOCR2-8bit`): `96.58` OmniDocBench v1.6, `75.06` PureDocBench $\text{Avg}_3$ (automatic fallback VLM when `OvisOCR3-8bit` is uncached; pinned via `--ocr-model ovisocr2`).
   - `PaddleOCR-VL-1.5 / 1.6` (`0.9B`): `94.50` (v1.5) / `96.34` (v1.6) OmniDocBench (`0.038` Text Edit, `91.67` TEDS, `96.89` CDM).
   - `GLM-OCR` (`0.9B–1.1B`): `94.62` (v1.5) / `95.22` (v1.6) OmniDocBench, `90.32` Real5-OmniDocBench.
   - `MinerU2.5 / MinerU2.5-Pro` (`1.2B`): `90.67`–`95.75` OmniDocBench, `75.2` olmOCR-Bench (`2.5.4`).
@@ -158,3 +159,24 @@ Two defaults changed on 2026-11-28 by owner decision. Both were measured on Ovis
 **Held-out tables (FinTabNet-OTSL tier 2 minus tier 1, 148 tables, one deterministic run per model, same harness):** TEDS `0.8448 -> 0.8828` (`+0.038`, 95% CI `[+0.009, +0.067]`, `59W/44L/45T`, exact sign `p = 0.17`, permutation `p = 0.008`), numeric-cell F1 `0.877 -> 0.907`, valid `140 -> 145`. Most of the gain is five tables OvisOCR2 never emitted as a table; OvisOCR3 is never invalid where OvisOCR2 is valid, and on the 140 tables both emit it is `+0.008`. Zero loops in both; wall (`117.4` vs `119.0 s`) and MLX peak (`2.19 GB`) equal. This settles the table stratum that the 19 OmniDoc table pages could not.
 
 The `PureDocBench-EN` speed ratio above is unpaired (one run per model, two hours apart). On `OmniDocBench-EN`, table TEDS (`0.767 -> 0.760`) and formula similarity (`0.625 -> 0.618`) dip slightly while text similarity rises (`0.737 -> 0.744`); none of these differences is significant at n=24.
+
+### 6.1 Deterministic Local Staging, CLI Presets & Verification Workflow (`OCR-7`)
+
+Because `ATH-MaaS/OvisOCR3` has no owner-published MLX Hub repository yet, `fast-ocr` keeps staging deterministic and local with zero unauthorized Hub uploads:
+
+```bash
+# Stage or SHA-256 verify local OvisOCR3-8bit ($HOME/.cache/fast-silicon/ovisocr3_8bit)
+python scripts/setup_all.py --packages ocr --ocr-model ovisocr3
+
+# Zero-MLX CLI verification of the active default, explicit OvisOCR3, and OvisOCR2 fallback
+fast-ocr verify --json
+fast-ocr verify --ocr-model ovisocr3 --json
+fast-ocr verify --ocr-model ovisocr2 --json
+```
+
+- **Precedence (`fast_ocr.paths.resolve_paths` / `resolve_ocr_model_dir`):**
+  1. Explicit `v7final` / `ovis-gfm` or `FAST_OCR_PREFER_GFM=1` on base presets -> staged `v7final` if present.
+  2. Explicit `--ocr-model ovisocr3` (`ovis3`) -> `$FAST_OCR_OVIS3_MODEL_DIR` else `$HOME/.cache/fast-silicon/ovisocr3_8bit` (fails loudly if uncached).
+  3. Default (`None` / `""` / `"ovis"`) -> staged `OvisOCR3-8bit` when present, cleanly falling back to `mlx-community/OvisOCR2-8bit` when uncached.
+  4. Explicit `--ocr-model ovisocr2` (`ovis2`) -> always pins `mlx-community/OvisOCR2-8bit` even when `OvisOCR3-8bit` is staged.
+- **Integrity (`sha256_manifest.json`):** `scripts/setup_all.py` converts a writable copy of `ATH-MaaS/OvisOCR3` (`8-bit affine, group_size=64`), atomically writes `sha256_manifest.json` covering `config.json`, `tokenizer.json`, `model.safetensors.index.json`, and `*.safetensors`, and verifies every digest. `fast-ocr verify --json` validates the manifest and tokenizer via pure-Rust `tokenizers` without importing MLX.

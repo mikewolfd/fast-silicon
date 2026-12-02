@@ -1,6 +1,6 @@
 # fast-ocr
 
-Convert PDFs, scanned pages, and dense financial tables into clean Markdown and rectangular GFM tables locally on Apple Silicon. Routes work across three tiers without training: native PDF text bypass via `pypdfium2` (`139-220 pp/s`), isolated Apple Vision on the 16-core Neural Engine (`5-9.6 pp/s`), and lazy Qwen3.5 VLM escalation (`OvisOCR2-8bit` or `NuExtract3`) backed by [`fast-qwen3`](../fast-qwen3/README.md).
+Convert PDFs, scanned pages, and dense financial tables into clean Markdown and rectangular GFM tables locally on Apple Silicon. Routes work across three tiers without training: native PDF text bypass via `pypdfium2` (`139-220 pp/s`), isolated Apple Vision on the 16-core Neural Engine (`5-9.6 pp/s`), and lazy Qwen3.5 VLM escalation (`OvisOCR3-8bit` default when staged, automatic `OvisOCR2-8bit` fallback, or `NuExtract3`) backed by [`fast-qwen3`](../fast-qwen3/README.md).
 
 Across a 96-page public benchmark suite (`olmOCR-bench`, `FinTabNet-OTSL`, `OmniDocBench-EN`), the `auto` router scores **0.616 on `olmOCR(42)` (`42/42`)**, **0.894 TEDS on `FinTabNet(30)` (`30/30`)**, and **0.657-0.687 on `OmniDocBench(24)`**, running **1.22-2.05x** faster than stock `mlx_vlm OvisOCR2-8bit` on full VLM pages and **3.47x** faster on mixed digital PDFs with region splicing. Zero telemetry, no account, and runs 100% offline.
 
@@ -15,7 +15,7 @@ Raw multi-column table crops often drop alignment pipes or collapse adjacent cel
 ## Requirements
 
 - Apple Silicon Mac (`M1-M5`), macOS 15+ recommended across the monorepo (Apple Vision and MLX support `macOS 14+`; verified on macOS 26.6 and 27.2.1), Python 3.12+, and `uv`. Non-macOS targets (Linux, Windows, Intel Macs) are unsupported because Apple Vision requires macOS frameworks.
-- Clean digital PDFs and Apple Vision ANE OCR require zero Hugging Face weights. The default VLM is `OvisOCR3` 8-bit when staged locally (`FAST_OCR_OVIS3_MODEL_DIR` or `~/.cache/fast-silicon/ovisocr3_8bit`, converted from `ATH-MaaS/OvisOCR3` with the OvisOCR2-8bit recipe; see `fast_ocr/paths.py`); otherwise VLM escalation downloads `mlx-community/OvisOCR2-8bit` (~2.6 GB) once when first used. `--ocr-model ovisocr2` pins OvisOCR2. On base M5, OvisOCR3 scored `0.6661` vs `0.6402` on `olmOCR(42)`, `0.8941` vs `0.8781` TEDS on `FinTabNet(30)` and `0.7460` vs `0.7438` on `OmniDocBench(24)` at equal speed and memory ([receipt](docs/OCR_BENCHMARKS_AND_BASELINES.md#6-ovisocr3-vs-ovisocr2-base-m5-2026-11-27-paired-abba-max_tokens8192-in-both-arms)).
+- Clean digital PDFs and Apple Vision ANE OCR require zero Hugging Face weights. The default VLM is `OvisOCR3-8bit` when staged locally (`$FAST_OCR_OVIS3_MODEL_DIR` or `$HOME/.cache/fast-silicon/ovisocr3_8bit`, deterministically converted from `ATH-MaaS/OvisOCR3` with SHA-256 manifest verification via `python scripts/setup_all.py --packages ocr --ocr-model ovisocr3`; see `fast_ocr/paths.py`). When `OvisOCR3-8bit` is uncached, VLM escalation cleanly falls back to `mlx-community/OvisOCR2-8bit` (~2.6 GB) once when first used. `--ocr-model ovisocr3` requires the staged `OvisOCR3-8bit` build and `--ocr-model ovisocr2` explicitly pins `OvisOCR2-8bit`. On Base M5, `OvisOCR3-8bit` scored `0.6661` vs `0.6402` on `olmOCR(42)`, `0.8941` vs `0.8781` TEDS on `FinTabNet(30)`, `0.8828` vs `0.8448` TEDS on held-out `FinTabNet(148)`, `0.7460` vs `0.7438` on `OmniDocBench(24)`, and `0.7039` vs `0.5928` on `PureDocBench-EN` real (`24`) at equal speed and memory ([receipt](docs/OCR_BENCHMARKS_AND_BASELINES.md#6-ovisocr3-vs-ovisocr2-base-m5-2026-11-27-paired-abba-max_tokens8192-in-both-arms)).
 
 ## Quickstart
 
@@ -35,8 +35,11 @@ with FastOCR(backend="auto") as ocr:
 ```
 
 ```bash
+python scripts/setup_all.py --packages ocr --ocr-model ovisocr3
+.venv/bin/fast-ocr verify --json
 .venv/bin/fast-ocr run document.pdf --backend apple-vision --format markdown
-.venv/bin/fast-ocr run table_scan.png --backend ovis --format markdown --strict-markdown-grammar --zoom-recover
+.venv/bin/fast-ocr run table_scan.png --backend ovis --ocr-model ovisocr3 --format markdown --strict-markdown-grammar --zoom-recover
+.venv/bin/fast-ocr run table_scan.png --backend ovis --ocr-model ovisocr2 --format markdown
 .venv/bin/fast-ocr run mixed_page.png --backend auto --region-routing --format markdown
 .venv/bin/fast-ocr run packet.pdf --backend auto --triage-dpi 100 --json --out out_dir/
 .venv/bin/fast-ocr parquet inputs.parquet out_ocr/ --backend auto --shard-rows 64 --json
@@ -59,9 +62,12 @@ Measured on 48 GB M4 Pro (`macOS 26.6`) and 24 GB Base M5 (`macOS 27.2.1`) ([cro
 
 | Suite / Workload | Engine | M4 Pro (48 GB) | Base M5 (24 GB) | Notes |
 | --- | --- | ---: | ---: | --- |
-| **`olmOCR-bench(42)` (`auto`)** | **`fast-ocr` (`auto`)** | **0.6155** (`42/42`, 0 loops) | **0.6128** (`41/42`, 1 loop) | `+13.7 pp` (M4P) / `+21.3 pp` (M5) vs pre-triage baseline |
-| **`FinTabNet-OTSL(30)` (`auto`)** | **`fast-ocr` (`auto`)** | **0.8935** TEDS (`30/30`, 1.02 score/s) | **0.8867** TEDS (`30/30`, 0.93 score/s) | `+5.6 pp` (M4P) / `+2.7 pp` (M5) over baseline |
-| **`OmniDocBench-EN(24)` (`auto`)** | **`fast-ocr` (`auto`)** | **0.6574** (`22/24`, 0 loops) | **0.6872** (`22/24`, 0 loops) | `+7.7 pp` (M4P) / `+10.5 pp` (M5) over baseline |
+| **`olmOCR-bench(42)` (`auto`, `OvisOCR3-8bit`)** | **`fast-ocr` (`auto`)** | - | **0.6661** (`42/42`, 0 loops) | `+2.59 pp` vs `OvisOCR2-8bit` (`0.6402`, `1.040x` pp/s, paired ABBA) |
+| **`FinTabNet-OTSL(30)` (`auto`, `OvisOCR3-8bit`)** | **`fast-ocr` (`auto`)** | - | **0.8941** TEDS (`30/30`) | `+1.60 pp` vs `OvisOCR2-8bit` (`0.8781`); held-out `FinTabNet(148)` **0.8828** (`+3.80 pp`) |
+| **`OmniDocBench-EN(24)` (`auto`, `OvisOCR3-8bit`)** | **`fast-ocr` (`auto`)** | - | **0.7460** (`24/24`, 0 loops) | Held-out `OmniDocBench(113)` **0.8303** after loop-trim; `PureDocBench-EN` real **0.7039** (`+11.11 pp`) |
+| **`olmOCR-bench(42)` (`auto`, `OvisOCR2` fallback)** | `fast-ocr` (`auto`) | **0.6155** (`42/42`, 0 loops) | **0.6402** (`41/42`, 0 loops) | Automatic fallback when `OvisOCR3-8bit` is uncached (`--ocr-model ovisocr2`) |
+| **`FinTabNet-OTSL(30)` (`auto`, `OvisOCR2` fallback)** | `fast-ocr` (`auto`) | **0.8935** TEDS (`30/30`, 1.02 score/s) | **0.8867** TEDS (`30/30`, 0.93 score/s) | `+5.6 pp` (M4P) / `+2.7 pp` (M5) over baseline |
+| **`OmniDocBench-EN(24)` (`auto`, `OvisOCR2` fallback)** | `fast-ocr` (`auto`) | **0.6574** (`22/24`, 0 loops) | **0.6872** (`22/24`, 0 loops) | `+7.7 pp` (M4P) / `+10.5 pp` (M5) over baseline |
 | **`olmOCR-bench(4)` (forced VLM)** | `fast-ocr` (`OvisOCR2-8bit`) | **0.8438** (`4/4`, 5.75 GB) | **0.8438** (`4/4`, 5.01 GB) | **1.44x** (M4P) / **2.05x** (M5) vs stock `mlx_vlm OvisOCR2` |
 | **Mixed digital PDF splice** | `fast-ocr` (`--region-routing`) | **3.47x** (`2.75 s -> 0.79 s`) | Opt-in (`False` default) | Lifts `govinfo_uscourts` `+7.7 pp` to `0.9707` |
 | **Parallel ANE (`n=16` crops)** | `AppleVisionOCR` (`workers=4`) | **9.61 pp/s** (`1.67 s`, 1.59x serial) | - | `FastOCR.ocr_images(..., batch_size=16)` runs `9.47 pp/s` |
@@ -73,5 +79,5 @@ Measured on 48 GB M4 Pro (`macOS 26.6`) and 24 GB Base M5 (`macOS 27.2.1`) ([cro
 ## Limitations, Prior Art & License
 
 - **Limitations:** macOS only (`VNRecognizeTextRequest` is unavailable on Linux/Windows). M4 Pro hosts on macOS `< 27.2` run slower on Apple Vision tiny-crop ANE upscaling than macOS 27.2.1+. `latin_only=True` (`--latin-only`) prunes the output head to 140K Latin tokens for a `1.045-1.096x` speedup on known Latin-only corpora; it cannot write CJK, Cyrillic or other non-Latin text, so leave it off for mixed documents.
-- **Prior art:** Combines Apple `Vision`, `pypdfium2`, `mlx_vlm`, `llguidance`, and `mlx-community/OvisOCR2-8bit` / `NuExtract3` checkpoints. For fast 1-vector page retrieval without full OCR text generation, use [`fast-embeddinggemma-2`](../fast-embeddinggemma-2) or [`fast-pplx`](../fast-pplx).
+- **Prior art:** Combines Apple `Vision`, `pypdfium2`, `mlx_vlm`, `llguidance`, and `ATH-MaaS/OvisOCR3` (staged 8-bit default) / `mlx-community/OvisOCR2-8bit` / `NuExtract3` checkpoints. For fast 1-vector page retrieval without full OCR text generation, use [`fast-embeddinggemma-2`](../fast-embeddinggemma-2) or [`fast-pplx`](../fast-pplx).
 - **License:** Package code is [MIT licensed](LICENSE); upstream VLM weights keep their original licenses (Qwen / AIDC / Numind).

@@ -19,6 +19,7 @@ from .markdown_struct import (
     synthesize_markdown_from_lines,
     validate_markdown,
 )
+from .paths import inspect_ocr_model_dir, resolve_ocr_model_dir, resolve_paths
 from .pipeline import FastOCR
 from .preprocess import (
     DEFAULT_MAX_PDF_PIXELS,
@@ -125,7 +126,17 @@ def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool 
         type=_parse_cli_zoom_recover,
         help="Opt-in ANE-vs-VLM missing-number 2x zoom crop recovery (`append` [bare flag], `metadata`, `on`, or `off`)",
     )
-    p.add_argument("--model", default=None, help="Optional local path or Hugging Face preset/repo for Qwen3.5 VLM")
+    p.add_argument(
+        "--model",
+        default=None,
+        help="Optional local path, preset (`ovisocr3`, `ovisocr2`, `ovis`, `v7final`, `nuextract3`), or Hugging Face repo for Qwen3.5 VLM",
+    )
+    p.add_argument(
+        "--ocr-model",
+        dest="ocr_model",
+        default=None,
+        help="OCR VLM preset (`ovisocr3` [default when staged], `ovisocr2`, `ovis`, `v7final`, `nuextract3`) or local path/repo (alias for `--model`)",
+    )
     p.add_argument("--dpi", type=int, default=300, help="Rasterization DPI for scanned PDF pages (default: 300)")
     p.add_argument(
         "--triage-dpi",
@@ -252,6 +263,19 @@ def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool 
     )
 
 
+def _resolve_cli_model_arg(args: argparse.Namespace) -> str | None:
+    """Resolve mutually compatible `--model` and `--ocr-model` CLI arguments."""
+    raw_model = getattr(args, "model", None)
+    raw_ocr_model = getattr(args, "ocr_model", None)
+    m_str = str(raw_model).strip() if raw_model is not None and str(raw_model).strip() else None
+    o_str = str(raw_ocr_model).strip() if raw_ocr_model is not None and str(raw_ocr_model).strip() else None
+    if m_str is not None and o_str is not None and m_str != o_str:
+        raise ValueError(
+            f"Conflicting --model ({m_str!r}) and --ocr-model ({o_str!r}) arguments; pass only one."
+        )
+    return o_str if o_str is not None else m_str
+
+
 def _build_ocr_from_args(args: argparse.Namespace, *, backend_override: str | None = None) -> FastOCR:
     return FastOCR(
         backend=backend_override or args.backend,  # type: ignore[arg-type]
@@ -259,7 +283,7 @@ def _build_ocr_from_args(args: argparse.Namespace, *, backend_override: str | No
         table_mode=args.table_mode,
         strict_markdown_grammar=bool(args.strict_markdown_grammar),
         zoom_recover=coerce_zoom_recover_setting(getattr(args, "zoom_recover", False)),
-        model_path=args.model,
+        model_path=_resolve_cli_model_arg(args),
         bands=int(args.bands) if args.bands is not None else None,
         level=args.level,
         language_correction=(False if bool(getattr(args, "no_language_correction", False)) else None),
@@ -629,6 +653,73 @@ def _check_grammar_and_tokenizer_sanity() -> dict[str, Any]:
     }
 
 
+def _check_ocr_model_sanity(
+    model_arg: str | None,
+    *,
+    explicit: bool,
+    require_sha256: bool = False,
+) -> dict[str, Any]:
+    """Verify resolved local OCR model snapshot, SHA-256 manifest, and tokenizer without importing MLX."""
+    check_name = "model_tokenizer" if explicit else "ocr_model"
+    try:
+        model_dir = resolve_ocr_model_dir(model_arg, local_files_only=True)
+    except Exception as exc:
+        if explicit:
+            return {
+                "name": check_name,
+                "ok": False,
+                "requested": model_arg,
+                "error": str(exc),
+            }
+        paths_info = resolve_paths()
+        return {
+            "name": check_name,
+            "ok": True,
+            "skipped": True,
+            "active_default_preset": paths_info.active_default_preset,
+            "reason": f"no local OCR model staged ({exc})",
+        }
+
+    info = inspect_ocr_model_dir(model_dir, requested=model_arg, require_manifest=require_sha256)
+    tok_path = model_dir / "tokenizer.json"
+    vocab_size = 0
+    tok_error: str | None = None
+    if tok_path.is_file():
+        try:
+            from tokenizers import Tokenizer
+
+            tok = Tokenizer.from_file(str(tok_path))
+            vocab_size = int(tok.get_vocab_size())
+        except Exception as exc:
+            tok_error = f"Failed to load tokenizer.json: {exc}"
+    else:
+        tok_error = "Model directory or tokenizer.json not found"
+
+    sha = info["sha256"]
+    ok = bool(info["complete"] and sha["ok"] and vocab_size > 0 and tok_error is None)
+    result: dict[str, Any] = {
+        "name": check_name,
+        "ok": ok,
+        "skipped": False,
+        "requested": model_arg,
+        "resolved_preset": info["resolved_preset"],
+        "model_path": info["model_path"],
+        "model_type": info["model_type"],
+        "quantization": info["quantization"],
+        "vocab_size": vocab_size,
+        "sha256_manifest_present": bool(sha["manifest_present"]),
+        "sha256_verified": bool(sha["verified"]),
+        "sha256_checked_files": int(sha["checked_files"]),
+        "sha256_mismatches": list(sha["mismatches"]),
+        "sha256_missing": list(sha["missing"]),
+    }
+    if tok_error is not None:
+        result["error"] = tok_error
+    elif sha.get("error"):
+        result["error"] = str(sha["error"])
+    return result
+
+
 def _cmd_verify(args: argparse.Namespace) -> int:
     checks: list[dict[str, Any]] = [
         _check_markdown_sanity(),
@@ -636,34 +727,20 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         _check_grammar_and_tokenizer_sanity(),
     ]
 
-    if args.model is not None:
-        from fast_qwen3.tokenizer import FastQwen3Tokenizer
-
-        model_dir = Path(args.model).expanduser()
-        if model_dir.exists() and (model_dir / "tokenizer.json").exists():
-            tok = FastQwen3Tokenizer(model_dir)
-            checks.append(
-                {
-                    "name": "model_tokenizer",
-                    "ok": tok.vocab_size > 0,
-                    "model_path": str(model_dir),
-                    "vocab_size": tok.vocab_size,
-                }
-            )
-        else:
-            checks.append(
-                {
-                    "name": "model_tokenizer",
-                    "ok": False,
-                    "model_path": str(model_dir),
-                    "error": "Model directory or tokenizer.json not found",
-                }
-            )
+    model_arg = _resolve_cli_model_arg(args)
+    require_sha256 = bool(getattr(args, "require_sha256", False))
+    checks.append(
+        _check_ocr_model_sanity(
+            model_arg,
+            explicit=(model_arg is not None),
+            require_sha256=require_sha256,
+        )
+    )
 
     if args.image is not None:
         with FastOCR(
             backend=args.backend,
-            model_path=args.model,
+            model_path=model_arg,
             strict_markdown_grammar=bool(args.strict_markdown_grammar),
         ) as ocr:
             res = ocr.ocr_image(args.image)
@@ -754,7 +831,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.set_defaults(func=_cmd_bench)
 
     p_verify = sub.add_parser("verify", help="Run lightweight CPU sanity checks and optional model/image checks")
-    p_verify.add_argument("--model", default=None, help="Optional model directory to verify tokenizer files")
+    p_verify.add_argument(
+        "--model",
+        default=None,
+        help="Optional model directory or preset (`ovisocr3`, `ovisocr2`, `v7final`) to verify",
+    )
+    p_verify.add_argument(
+        "--ocr-model",
+        dest="ocr_model",
+        default=None,
+        help="OCR VLM preset (`ovisocr3`, `ovisocr2`, `ovis`, `v7final`, `nuextract3`) or local path/repo (alias for `--model`)",
+    )
+    p_verify.add_argument(
+        "--require-sha256",
+        action="store_true",
+        help="Fail model verification if `sha256_manifest.json` is missing from the resolved model directory",
+    )
     p_verify.add_argument("--image", default=None, help="Optional image file to run end-to-end verification")
     p_verify.add_argument(
         "--backend",
@@ -788,6 +880,10 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for `fast-ocr`."""
     parser = build_parser()
     args = parser.parse_args(argv)
+    try:
+        _resolve_cli_model_arg(args)
+    except ValueError as exc:
+        parser.error(str(exc))
     return int(args.func(args))
 
 
