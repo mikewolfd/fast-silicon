@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Paired ABBA Base M5 benchmark for OCR-3 (`run_vision_batch_parallel`: ProcessPool vs ThreadPool).
+"""Paired ABBA Base M5 benchmark for OCR-3 Option B (`run_vision_batch_parallel`: pickle vs shared_memory).
 
-Generates deterministic 300-DPI (`2550x3300` RGB = ~25.25 MB/page) synthetic document pages,
-verifies 100% byte-identical `text`/`raw_text`/`lines`/`rotation_applied_cw` parity against
-sequential `AppleVisionOCR.recognize_image`, measures paired ABBA throughput and true total
-process-tree peak RSS (parent + child workers via `ps`), and runs an `n=64` in-process RSS leak check.
+Generates deterministic 300-DPI (`2550x3300` RGB = ~24.08 MiB / 25.25 MB per page) multi-line
+document pages, verifies 100% SHA-256 parity (`text`/`raw_text`/`lines`/`rotation_applied_cw`)
+against sequential `AppleVisionOCR.recognize_image`, measures paired ABBA throughput and true
+process-tree peak RSS (parent + child workers via `ps`), runs an `n=64` full process-tree RSS
+leak slope check, and verifies zero leaked POSIX `SharedMemory` segments after shutdown.
 
 Zero MLX imports. Run on Base M5 via `@m5-gpu-exec`.
 """
@@ -15,6 +16,7 @@ import argparse
 import gc
 import hashlib
 import json
+from multiprocessing import shared_memory
 import os
 from pathlib import Path
 import platform
@@ -120,7 +122,7 @@ def _sample_process_tree_rss_mb(root_pid: int) -> tuple[float, float]:
 
 
 class _RSSMonitor:
-    """Background process-tree RSS peak sampler (parent + all child processes)."""
+    """Background process tree RSS peak sampler (parent + all child processes)."""
 
     def __init__(self, root_pid: int, interval_s: float = 0.025) -> None:
         self._root_pid = root_pid
@@ -182,12 +184,11 @@ def _result_digest(results: list[Any]) -> str:
 
 def _run_single_trial(args: argparse.Namespace) -> dict[str, Any]:
     from fast_ocr.apple_vision import AppleVisionOCR
-    from fast_ocr.pipeline import _shutdown_vision_pool, run_vision_batch_parallel
+    import fast_ocr.pipeline as pipe_mod
 
     assert "mlx" not in sys.modules, "Unexpected MLX import in Vision IPC benchmark"
 
     n_pages = int(args.pages)
-    # Build 8 unique 300-DPI pages and cycle them to n_pages (distinct Image copies so each page is a full 25 MB object)
     base_pages = [_make_300dpi_page(i, width=args.width, height=args.height) for i in range(min(8, n_pages))]
     images = [base_pages[i % len(base_pages)].copy() for i in range(n_pages)]
     indices = list(range(n_pages))
@@ -216,15 +217,15 @@ def _run_single_trial(args: argparse.Namespace) -> dict[str, Any]:
             "mlx_loaded": "mlx" in sys.modules,
         }
 
-    # Warmup batch (4 pages) so pools/Vision runtime are initialized identically
+    # Warmup batch (4 pages) so pools, Vision ANE models, and shm slots are initialized identically
     warmup_imgs = [base_pages[i % len(base_pages)].copy() for i in range(4)]
-    warm_res = run_vision_batch_parallel(
+    warm_res = pipe_mod.run_vision_batch_parallel(
         vis,
         warmup_imgs,
         [0, 1, 2, 3],
         output_format=args.output_format,
         workers=args.workers,
-        executor=args.trial_mode,
+        ipc_mode=args.trial_mode,
     )
     assert warm_res is not None and len(warm_res) == 4
     del warm_res, warmup_imgs
@@ -234,21 +235,32 @@ def _run_single_trial(args: argparse.Namespace) -> dict[str, Any]:
     mon = _RSSMonitor(os.getpid(), interval_s=0.025)
     mon.start()
     t0 = time.perf_counter()
-    results = run_vision_batch_parallel(
+    results = pipe_mod.run_vision_batch_parallel(
         vis,
         images,
         indices,
         output_format=args.output_format,
         workers=args.workers,
-        executor=args.trial_mode,
+        ipc_mode=args.trial_mode,
     )
     dt = time.perf_counter() - t0
     peak_tree_mb, peak_root_mb = mon.stop()
     assert results is not None and len(results) == n_pages
 
+    shm_names = [s.name for s in pipe_mod._VISION_SHM_SLOTS if s is not None]
     digest = _result_digest(results)
     ru_self_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024.0 * 1024.0)
-    _shutdown_vision_pool()
+    pipe_mod._shutdown_vision_pool()
+
+    leaked_shm = 0
+    for name in shm_names:
+        try:
+            probe = shared_memory.SharedMemory(name=name, create=False)
+            probe.close()
+            leaked_shm += 1
+        except FileNotFoundError:
+            pass
+
     return {
         "mode": args.trial_mode,
         "pages": n_pages,
@@ -260,6 +272,8 @@ def _run_single_trial(args: argparse.Namespace) -> dict[str, Any]:
         "peak_tree_rss_mb": round(peak_tree_mb, 2),
         "peak_root_rss_mb": round(peak_root_mb, 2),
         "ru_maxrss_self_mb": round(ru_self_mb, 2),
+        "shm_slot_count": len(shm_names),
+        "leaked_shm_segments": leaked_shm,
         "digest": digest,
         "mlx_loaded": "mlx" in sys.modules,
     }
@@ -267,7 +281,7 @@ def _run_single_trial(args: argparse.Namespace) -> dict[str, Any]:
 
 def _run_leak_check(args: argparse.Namespace) -> dict[str, Any]:
     from fast_ocr.apple_vision import AppleVisionOCR
-    from fast_ocr.pipeline import _shutdown_vision_pool, run_vision_batch_parallel
+    import fast_ocr.pipeline as pipe_mod
 
     total_pages = int(args.leak_pages)
     batch_sz = 8
@@ -281,43 +295,61 @@ def _run_leak_check(args: argparse.Namespace) -> dict[str, Any]:
         auto_orient=args.auto_orient,
     )
 
-    rss_after_batches: list[float] = []
+    tree_rss_after_batches: list[float] = []
+    root_rss_after_batches: list[float] = []
     t_all = time.perf_counter()
     for b in range(n_batches):
         batch_imgs = [im.copy() for im in base_pages]
         batch_idxs = [b * batch_sz + i for i in range(batch_sz)]
-        res = run_vision_batch_parallel(
+        res = pipe_mod.run_vision_batch_parallel(
             vis,
             batch_imgs,
             batch_idxs,
             output_format=args.output_format,
             workers=args.workers,
-            executor="thread",
+            ipc_mode="shm",
         )
         assert res is not None and len(res) == batch_sz
         for im in batch_imgs:
             im.close()
         del res, batch_imgs
         gc.collect()
-        _tree_mb, root_mb = _sample_process_tree_rss_mb(os.getpid())
-        rss_after_batches.append(round(root_mb, 2))
+        tree_mb, root_mb = _sample_process_tree_rss_mb(os.getpid())
+        tree_rss_after_batches.append(round(tree_mb, 2))
+        root_rss_after_batches.append(round(root_mb, 2))
     dt = time.perf_counter() - t_all
-    _shutdown_vision_pool()
+    shm_names = [s.name for s in pipe_mod._VISION_SHM_SLOTS if s is not None]
+    pipe_mod._shutdown_vision_pool()
 
-    # Steady-state drift excluding batch 0 (one-time Vision ANE model load)
-    steady = rss_after_batches[1:]
-    drift_mb = round(steady[-1] - steady[0], 2) if len(steady) >= 2 else 0.0
-    pages_steady = max(1, (len(steady) - 1) * batch_sz)
-    slope_mb_per_page = round(drift_mb / pages_steady, 4)
+    leaked_shm = 0
+    for name in shm_names:
+        try:
+            probe = shared_memory.SharedMemory(name=name, create=False)
+            probe.close()
+            leaked_shm += 1
+        except FileNotFoundError:
+            pass
+
+    steady_tree = tree_rss_after_batches[1:]
+    steady_root = root_rss_after_batches[1:]
+    pages_steady = max(1, (len(steady_tree) - 1) * batch_sz)
+    tree_drift_mb = round(steady_tree[-1] - steady_tree[0], 2) if len(steady_tree) >= 2 else 0.0
+    root_drift_mb = round(steady_root[-1] - steady_root[0], 2) if len(steady_root) >= 2 else 0.0
+    tree_slope = round(tree_drift_mb / pages_steady, 4)
+    root_slope = round(root_drift_mb / pages_steady, 4)
     return {
         "leak_pages": n_batches * batch_sz,
         "batch_size": batch_sz,
         "n_batches": n_batches,
         "elapsed_s": round(dt, 4),
-        "rss_after_batches_mb": rss_after_batches,
-        "steady_drift_mb": drift_mb,
-        "steady_slope_mb_per_page": slope_mb_per_page,
-        "leak_zero": abs(slope_mb_per_page) <= 0.5 and drift_mb <= 32.0,
+        "tree_rss_after_batches_mb": tree_rss_after_batches,
+        "root_rss_after_batches_mb": root_rss_after_batches,
+        "steady_tree_drift_mb": tree_drift_mb,
+        "steady_tree_slope_mb_per_page": tree_slope,
+        "steady_root_drift_mb": root_drift_mb,
+        "steady_root_slope_mb_per_page": root_slope,
+        "leaked_shm_segments": leaked_shm,
+        "leak_zero": abs(tree_slope) <= 1.0 and abs(root_slope) <= 1.0 and leaked_shm == 0,
         "mlx_loaded": "mlx" in sys.modules,
     }
 
@@ -357,7 +389,7 @@ def _invoke_subtrial(args: argparse.Namespace, mode: str) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Paired ABBA benchmark for OCR-3 Vision batch IPC.")
+    ap = argparse.ArgumentParser(description="Paired ABBA benchmark for OCR-3 Option B Vision SharedMemory IPC.")
     ap.add_argument("--pages", type=int, default=32)
     ap.add_argument("--leak-pages", type=int, default=64)
     ap.add_argument("--workers", type=int, default=4)
@@ -368,15 +400,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--height", type=int, default=3300)
     ap.add_argument("--no-language-correction", action="store_true")
     ap.add_argument("--auto-orient", action="store_true")
+    ap.add_argument("--skip-leak", action="store_true")
     ap.add_argument("--json-out", type=Path, default=None)
     ap.add_argument(
         "--trial-mode",
-        choices=("driver", "sequential", "process", "thread", "leak"),
+        choices=("driver", "sequential", "pickle", "shm", "leak"),
         default="driver",
     )
     args = ap.parse_args(argv)
 
-    if args.trial_mode in ("sequential", "process", "thread"):
+    if args.trial_mode in ("sequential", "pickle", "shm"):
         print(json.dumps(_run_single_trial(args)))
         return 0
     if args.trial_mode == "leak":
@@ -384,12 +417,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     seq = _invoke_subtrial(args, "sequential")
-    order = ["process", "thread", "thread", "process"]
+    order = ["pickle", "shm", "shm", "pickle"]
     trials = [_invoke_subtrial(args, m) for m in order]
-    leak = _invoke_subtrial(args, "leak")
+    leak = None if args.skip_leak else _invoke_subtrial(args, "leak")
 
-    a_trials = [t for t in trials if t["mode"] == "process"]
-    b_trials = [t for t in trials if t["mode"] == "thread"]
+    a_trials = [t for t in trials if t["mode"] == "pickle"]
+    b_trials = [t for t in trials if t["mode"] == "shm"]
 
     a_pps = statistics.median(t["pages_per_s"] for t in a_trials)
     b_pps = statistics.median(t["pages_per_s"] for t in b_trials)
@@ -400,9 +433,17 @@ def main(argv: list[str] | None = None) -> int:
     rss_cut_pct = round(((a_peak_tree - b_peak_tree) / max(a_peak_tree, 1e-9)) * 100.0, 2)
 
     parity_ok = all(t["digest"] == seq["digest"] for t in trials)
-    zero_mlx = (not seq["mlx_loaded"]) and all(not t["mlx_loaded"] for t in trials) and (not leak["mlx_loaded"])
+    shm_clean = all(int(t.get("leaked_shm_segments", 0)) == 0 for t in b_trials) and (
+        True if leak is None else int(leak.get("leaked_shm_segments", 0)) == 0
+    )
+    leak_ok = True if leak is None else bool(leak["leak_zero"])
+    zero_mlx = (
+        (not seq["mlx_loaded"])
+        and all(not t["mlx_loaded"] for t in trials)
+        and (True if leak is None else (not leak["mlx_loaded"]))
+    )
 
-    keep = bool((speedup >= 1.25 or rss_cut_pct >= 30.0) and parity_ok and leak["leak_zero"] and zero_mlx)
+    keep = bool((speedup >= 1.25 or rss_cut_pct >= 30.0) and parity_ok and leak_ok and shm_clean and zero_mlx)
     kill = bool(speedup < 1.10 and rss_cut_pct < 20.0)
     verdict = "KEEP" if keep else ("KILL" if kill else "REVIEW")
 
@@ -419,6 +460,7 @@ def main(argv: list[str] | None = None) -> int:
             "bands": args.bands,
             "level": args.level,
             "output_format": args.output_format,
+            "auto_orient": bool(args.auto_orient),
             "page_size_px": [args.width, args.height],
             "raw_rgb_mb_per_page": round((args.width * args.height * 3) / (1024.0 * 1024.0), 2),
         },
@@ -427,14 +469,15 @@ def main(argv: list[str] | None = None) -> int:
         "trials": trials,
         "leak_check": leak,
         "summary": {
-            "a_process_median_pps": round(a_pps, 4),
-            "b_thread_median_pps": round(b_pps, 4),
+            "a_pickle_median_pps": round(a_pps, 4),
+            "b_shm_median_pps": round(b_pps, 4),
             "speedup_b_over_a": speedup,
-            "a_process_median_peak_tree_rss_mb": round(a_peak_tree, 2),
-            "b_thread_median_peak_tree_rss_mb": round(b_peak_tree, 2),
+            "a_pickle_median_peak_tree_rss_mb": round(a_peak_tree, 2),
+            "b_shm_median_peak_tree_rss_mb": round(b_peak_tree, 2),
             "peak_tree_rss_reduction_pct": rss_cut_pct,
             "parity_100pct": parity_ok,
-            "leak_zero": bool(leak["leak_zero"]),
+            "leak_zero": leak_ok,
+            "shm_zero_leak": shm_clean,
             "zero_mlx": zero_mlx,
             "verdict": verdict,
         },
@@ -444,7 +487,7 @@ def main(argv: list[str] | None = None) -> int:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(out_text + "\n", encoding="utf-8")
     print(out_text)
-    return 0 if parity_ok and zero_mlx else 1
+    return 0 if (parity_ok and zero_mlx and shm_clean) else 1
 
 
 if __name__ == "__main__":

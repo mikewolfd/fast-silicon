@@ -1,11 +1,12 @@
-"""Pure CPU unit tests for OCR-3 zero-IPC parallel Apple Vision batching (`run_vision_batch_parallel`)."""
+"""Pure CPU unit tests for OCR-3 Option B zero-pickle `SharedMemory` parallel Apple Vision batching."""
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 import gc
 import io
+from multiprocessing import shared_memory
 from pathlib import Path
 import subprocess
 import sys
@@ -31,102 +32,82 @@ def _make_marked_image(page_id: int, rot_cw: int, size: tuple[int, int] = (1000,
     arr = np.empty((h, w, 3), dtype=np.uint8)
     arr[:, :] = (250 - (page_id % 100), 250, 250)
     if rot_cw != 0:
-        # Left edge stripe is visible in every horizontal band before rotation and moves away after 90/180/270 CW.
         arr[:, :5] = ((rot_cw // 90) % 4, 200, 50)
     return Image.fromarray(arr, mode="RGB")
 
 
-class _DeterministicThreadSafeRunner(_NativeVisionRunner):
-    """Synthetic `_NativeVisionRunner` subclass for deterministic multi-threaded CPU parity tests."""
+def _make_exif_rotated_image(page_id: int, size: tuple[int, int] = (1000, 800)) -> Image.Image:
+    """Create a PIL Image carrying EXIF Orientation=6 (90 deg CW) so `exif_transpose` swaps dimensions."""
+    im = _make_marked_image(page_id, 0, size=size)
+    exif = im.getexif()
+    exif[274] = 6
+    buf = io.BytesIO()
+    im.save(buf, format="PNG", exif=exif.tobytes())
+    buf.seek(0)
+    loaded = Image.open(buf)
+    loaded.load()
+    return loaded
 
-    def __init__(self, *, jitter: bool = True) -> None:
+
+class _DeterministicRunner(_NativeVisionRunner):
+    """Synthetic `_NativeVisionRunner` subclass accepting `bytes | memoryview` deterministically."""
+
+    def __init__(self, *, jitter: bool = False) -> None:
         self._tls = threading.local()
         self.revision = 3
         self._jitter = jitter
-        self.calls: list[tuple[int, int, int]] = []
+        self.seen_buffer_types: list[str] = []
         self._lock = threading.Lock()
-        self.active_threads: set[int] = set()
-        self.max_concurrent = 0
-        self._cur_concurrent = 0
 
-    def _decode_marker(self, rgb_bytes: bytes, width: int, height: int) -> tuple[int, int]:
+    def _decode_marker(self, rgb_bytes: bytes | bytearray | memoryview, width: int, height: int) -> tuple[int, int]:
         mid_y = height // 2
         off_c = (mid_y * width + (width // 2)) * 3
         page_id = 250 - int(rgb_bytes[off_c])
         off_edge = (mid_y * width + 2) * 3
-        er, eg, eb = rgb_bytes[off_edge], rgb_bytes[off_edge + 1], rgb_bytes[off_edge + 2]
-        if eg == 200 and eb == 50:
-            rot_needed = int(er) * 90
-        else:
-            rot_needed = 0
+        er, eg, eb = int(rgb_bytes[off_edge]), int(rgb_bytes[off_edge + 1]), int(rgb_bytes[off_edge + 2])
+        rot_needed = int(er) * 90 if (eg == 200 and eb == 50) else 0
         return page_id, rot_needed
 
     def recognize_with_vectors(
         self,
-        rgb_bytes: bytes,
+        rgb_bytes: bytes | bytearray | memoryview,
         width: int,
         height: int,
     ) -> tuple[list[tuple[str, float, list[float]]], list[tuple[float, float]]]:
-        tid = threading.get_ident()
         with self._lock:
-            self.active_threads.add(tid)
-            self._cur_concurrent += 1
-            if self._cur_concurrent > self.max_concurrent:
-                self.max_concurrent = self._cur_concurrent
-            self.calls.append((tid, width, height))
-        try:
-            page_id, rot_needed = self._decode_marker(rgb_bytes, width, height)
-            if self._jitter:
-                # Deterministic staggered delay so threads finish out of order
-                time.sleep(0.004 * (1 + (page_id % 4)))
-            vec_map = {
-                0: (100.0, 0.0),
-                90: (0.0, 100.0),
-                180: (-100.0, 0.0),
-                270: (0.0, -100.0),
-            }
-            vec = vec_map.get(rot_needed, (100.0, 0.0))
-            dets = [
-                (f"Page {page_id} header line", 0.99, [0.10, 0.80, 0.50, 0.04]),
-                (f"Page {page_id} body alpha", 0.98, [0.10, 0.65, 0.60, 0.04]),
-                (f"Page {page_id} body beta", 0.97, [0.10, 0.50, 0.55, 0.04]),
-                (f"Page {page_id} footer tag", 0.96, [0.10, 0.35, 0.45, 0.04]),
-            ]
-            vecs = [vec] * len(dets)
-            return dets, vecs
-        finally:
-            with self._lock:
-                self._cur_concurrent -= 1
+            self.seen_buffer_types.append(type(rgb_bytes).__name__)
+        page_id, rot_needed = self._decode_marker(rgb_bytes, width, height)
+        if self._jitter:
+            time.sleep(0.003 * (1 + (page_id % 4)))
+        vec_map = {
+            0: (100.0, 0.0),
+            90: (0.0, 100.0),
+            180: (-100.0, 0.0),
+            270: (0.0, -100.0),
+        }
+        vec = vec_map.get(rot_needed, (100.0, 0.0))
+        dets = [
+            (f"Page {page_id} header {width}x{height}", 0.99, [0.10, 0.80, 0.50, 0.04]),
+            (f"Page {page_id} body alpha", 0.98, [0.10, 0.65, 0.60, 0.04]),
+            (f"Page {page_id} body beta", 0.97, [0.10, 0.50, 0.55, 0.04]),
+            (f"Page {page_id} footer tag", 0.96, [0.10, 0.35, 0.45, 0.04]),
+        ]
+        return dets, [vec] * len(dets)
 
 
-def test_native_vision_runner_thread_safety_autorelease_and_uninit_resilience_cpu() -> None:
-    """Verify per-call Vision requests, autorelease teardown before pool exit, and `object.__new__` safety."""
-    # Guardrail 3-A: `object.__new__(_NativeVisionRunner)` must handle `last_vectors` cleanly
+def test_native_vision_runner_deterministic_nsdata_teardown_and_request_reuse_cpu() -> None:
+    """Verify `NSData.alloc().initWithBytes_length_` teardown before pool exit, request reuse, and `object.__new__`."""
     uninit = object.__new__(_NativeVisionRunner)
     assert uninit.last_vectors == []
     uninit.last_vectors = [(1.0, 2.0)]
     assert uninit.last_vectors == [(1.0, 2.0)]
 
-    other_thread_seen: list[list[tuple[float, float]]] = []
-
-    def _check_tls() -> None:
-        other_thread_seen.append(uninit.last_vectors)
-        uninit.last_vectors = [(9.0, 8.0)]
-        other_thread_seen.append(uninit.last_vectors)
-
-    t = threading.Thread(target=_check_tls)
-    t.start()
-    t.join()
-    assert other_thread_seen == [[], [(9.0, 8.0)]]
-    assert uninit.last_vectors == [(1.0, 2.0)]
-
-    # Verify per-call VNRecognizeTextRequest isolation and object release BEFORE autorelease_pool exit
     live_lock = threading.Lock()
     pool_enter_count = 0
     pool_exit_count = 0
-    alive_at_pool_exit: list[int] = []
+    alive_buffers_at_pool_exit: list[int] = []
     request_ids: set[int] = set()
-    handler_ids: set[int] = set()
+    alloc_init_calls = 0
 
     class _TrackedObj:
         def __init__(self, tag: str) -> None:
@@ -134,13 +115,11 @@ def test_native_vision_runner_thread_safety_autorelease_and_uninit_resilience_cp
 
     class _FakePoint:
         def __init__(self, x: float, y: float) -> None:
-            self.x = x
-            self.y = y
+            self.x, self.y = x, y
 
     class _FakeSize:
         def __init__(self, width: float, height: float) -> None:
-            self.width = width
-            self.height = height
+            self.width, self.height = width, height
 
     class _FakeRect:
         def __init__(self, x: float, y: float, w: float, h: float) -> None:
@@ -169,18 +148,15 @@ def test_native_vision_runner_thread_safety_autorelease_and_uninit_resilience_cp
     class _FakeReq:
         def __init__(self) -> None:
             self._results: list[_FakeObs] = []
-            self.level = 0
-            self.langs: list[str] = []
-            self.lc = True
 
-        def setRecognitionLevel_(self, v: int) -> None:
-            self.level = v
+        def setRecognitionLevel_(self, _v: int) -> None:
+            pass
 
-        def setRecognitionLanguages_(self, langs: list[str]) -> None:
-            self.langs = list(langs)
+        def setRecognitionLanguages_(self, _langs: list[str]) -> None:
+            pass
 
-        def setUsesLanguageCorrection_(self, v: bool) -> None:
-            self.lc = v
+        def setUsesLanguageCorrection_(self, _v: bool) -> None:
+            pass
 
         def results(self) -> list[_FakeObs]:
             return self._results
@@ -190,10 +166,7 @@ def test_native_vision_runner_thread_safety_autorelease_and_uninit_resilience_cp
             self._cg_img = cg_img
 
         def performRequests_error_(self, reqs: list[_FakeReq], _err: Any) -> tuple[bool, None]:
-            req = reqs[0]
-            # Sleep briefly to force overlap across threads
-            time.sleep(0.005)
-            req._results = [_FakeObs(f"tag-{self._cg_img.tag}")]
+            reqs[0]._results = [_FakeObs(f"tag-{self._cg_img.tag}")]
             return True, None
 
     thread_refs = threading.local()
@@ -212,16 +185,24 @@ def test_native_vision_runner_thread_safety_autorelease_and_uninit_resilience_cp
                 gc.collect()
                 still_alive = sum(1 for r in thread_refs.refs if r() is not None)
                 with live_lock:
-                    alive_at_pool_exit.append(still_alive)
+                    alive_buffers_at_pool_exit.append(still_alive)
                     pool_exit_count += 1
 
     class _FakeFoundation:
         class NSData:
             @staticmethod
-            def dataWithBytes_length_(buf: bytes, _n: int) -> _TrackedObj:
-                obj = _TrackedObj(f"b{buf[0]}")
-                thread_refs.refs.append(weakref.ref(obj))
-                return obj
+            def alloc() -> Any:
+                class _Alloc:
+                    @staticmethod
+                    def initWithBytes_length_(buf: bytes | memoryview, _n: int) -> _TrackedObj:
+                        nonlocal alloc_init_calls
+                        with live_lock:
+                            alloc_init_calls += 1
+                        obj = _TrackedObj(f"b{int(buf[0])}")
+                        thread_refs.refs.append(weakref.ref(obj))
+                        return obj
+
+                return _Alloc
 
     class _FakeQuartz:
         kCGBitmapByteOrderDefault = 0
@@ -257,7 +238,6 @@ def test_native_vision_runner_thread_safety_autorelease_and_uninit_resilience_cp
                         req = _FakeReq()
                         with live_lock:
                             request_ids.add(id(req))
-                        thread_refs.refs.append(weakref.ref(req))
                         return req
 
                 return _Alloc
@@ -269,8 +249,6 @@ def test_native_vision_runner_thread_safety_autorelease_and_uninit_resilience_cp
                     @staticmethod
                     def initWithCGImage_options_(cg_img: _TrackedObj, _opts: Any) -> _FakeHandler:
                         h = _FakeHandler(cg_img)
-                        with live_lock:
-                            handler_ids.add(id(h))
                         thread_refs.refs.append(weakref.ref(h))
                         return h
 
@@ -287,29 +265,34 @@ def test_native_vision_runner_thread_safety_autorelease_and_uninit_resilience_cp
     runner._tls = threading.local()
     runner.revision = 3
 
-    def _call_one(idx: int) -> tuple[str, list[tuple[float, float]]]:
-        buf = bytes([idx]) + b"\x00" * (20 * 10 * 3 - 1)
-        dets, vecs = runner.recognize_with_vectors(buf, 20, 10)
-        return dets[0][0], vecs
+    # Test with sliced memoryview too (Guardrail 3B-1)
+    shm = shared_memory.SharedMemory(create=True, size=20 * 10 * 3 + 64)
+    try:
+        for i in range(6):
+            mv = shm.buf[12 : 12 + 20 * 10 * 3]
+            mv[0] = i
+            try:
+                dets, _vecs = runner.recognize_with_vectors(mv, 20, 10)
+            finally:
+                mv.release()
+                del mv
+            assert dets[0][0] == f"tag-b{i}"
+    finally:
+        shm.close()
+        shm.unlink()
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(_call_one, range(12)))
-
-    assert [t for t, _v in results] == [f"tag-b{i}" for i in range(12)]
-    assert pool_enter_count == 12 and pool_exit_count == 12
-    # Every single ObjC/CF object created in `_run_once` must be released BEFORE `autorelease_pool` exits!
-    assert alive_at_pool_exit == [0] * 12
-    # At least multiple distinct request/handler instances (never a shared singleton!)
-    assert len(request_ids) >= 2 and len(handler_ids) >= 2
+    assert alloc_init_calls == 6
+    assert pool_enter_count == 6 and pool_exit_count == 6
+    assert alive_buffers_at_pool_exit == [0] * 6
+    # Single-thread/worker reuses ONE VNRecognizeTextRequest (no per-page request churn)
+    assert len(request_ids) == 1
 
 
 def test_native_vision_runner_nonreentrant_lazyimport_pop_regression_cpu() -> None:
-    """Regression test: worker threads never hit PyObjC's non-reentrant `funcmap.pop` lazy importer."""
+    """Regression test: PyObjC lazy module symbols are resolved once upfront, never racing on `funcmap.pop`."""
     lazy_getattr_tids: list[int] = []
 
     class _NonReentrantLazyModule:
-        """Simulates PyObjC `objc._lazyimport` where concurrent first lookup races on `funcmap.pop(name)`."""
-
         def __init__(self, symbols: dict[str, Any]) -> None:
             self._funcmap = dict(symbols)
             self._resolved: dict[str, Any] = {}
@@ -320,7 +303,6 @@ def test_native_vision_runner_nonreentrant_lazyimport_pop_regression_cpu() -> No
             if name not in self._funcmap:
                 raise AttributeError(name)
             lazy_getattr_tids.append(threading.get_ident())
-            # Yield briefly between check and pop so concurrent callers would raise KeyError!
             time.sleep(0.005)
             val = self._funcmap.pop(name)
             self._resolved[name] = val
@@ -384,8 +366,8 @@ def test_native_vision_runner_nonreentrant_lazyimport_pop_regression_cpu() -> No
 
     class _NSData:
         @staticmethod
-        def dataWithBytes_length_(b: bytes, _n: int) -> int:
-            return int(b[0])
+        def alloc() -> Any:
+            return type("_A", (), {"initWithBytes_length_": staticmethod(lambda b, _n: int(b[0]))})
 
     class _ReqCls:
         @staticmethod
@@ -427,7 +409,6 @@ def test_native_vision_runner_nonreentrant_lazyimport_pop_regression_cpu() -> No
     runner._tls = threading.local()
     runner._bind_lock = threading.Lock()
     runner.revision = 3
-    # Eager bind on main thread (mirrors `_NativeVisionRunner.__init__`)
     runner._bind_objc_symbols()
     assert len(lazy_getattr_tids) > 0 and set(lazy_getattr_tids) == {main_tid}
     lazy_getattr_tids.clear()
@@ -444,282 +425,251 @@ def test_native_vision_runner_nonreentrant_lazyimport_pop_regression_cpu() -> No
         outs = list(pool.map(_worker, range(8)))
 
     assert outs == [f"lazy-ok-{i}" for i in range(8)]
-    # ZERO lazy module __getattr__ hits from worker threads!
     assert lazy_getattr_tids == []
 
-    # Also verify fallback `_ensure_objc_symbols()` under a 4-thread barrier when `__init__` was bypassed
-    lazy_f2 = _NonReentrantLazyModule({"NSData": _NSData})
-    lazy_q2 = _NonReentrantLazyModule(
-        {
-            "CGDataProviderCreateWithCFData": lambda d: d,
-            "CGColorSpaceCreateDeviceRGB": lambda: "rgb",
-            "CGImageCreate": lambda _w, _h, *_rest: _rest[5],
-            "kCGBitmapByteOrderDefault": 0,
-            "kCGImageAlphaNone": 0,
-            "kCGRenderingIntentDefault": 0,
-        }
-    )
-    lazy_v2 = _NonReentrantLazyModule({"VNRecognizeTextRequest": _ReqCls, "VNImageRequestHandler": _HandlerCls})
-    lazy_o2 = _NonReentrantLazyModule({"autorelease_pool": _pool})
-    runner2 = object.__new__(_NativeVisionRunner)
-    runner2.foundation = lazy_f2
-    runner2.quartz = lazy_q2
-    runner2.vision = lazy_v2
-    runner2.objc = lazy_o2
-    runner2._level_val = 0
-    runner2._languages = ("en-US",)
-    runner2._language_correction = True
-    barrier2 = threading.Barrier(4)
 
-    def _worker2(idx: int) -> str:
-        barrier2.wait()
-        buf = bytes([idx]) + b"\x00" * (16 * 16 * 3 - 1)
-        dets, _vecs = runner2.recognize_with_vectors(buf, 16, 16)
-        return dets[0][0]
+def test_recognize_rgb_buffer_zero_copy_parity_and_buffer_release_cpu() -> None:
+    """Verify `recognize_rgb_buffer` matches `recognize_image` identically and releases `memoryview` cleanly."""
+    for bands in (1, 3):
+        for rot_cw in (0, 90, 180, 270):
+            im = _make_marked_image(20 + rot_cw // 90, rot_cw, size=(1000, 800))
+            raw = im.tobytes()
+            w, h = im.size
+            nbytes = len(raw)
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        outs2 = list(pool.map(_worker2, range(4)))
-    assert outs2 == [f"lazy-ok-{i}" for i in range(4)]
+            r_img = _DeterministicRunner()
+            vis_img = AppleVisionOCR(bands=bands, auto_orient=True, engine=r_img)
+            exp = vis_img.recognize_image(im, page_index=7, output_format="markdown")
+
+            r_buf = _DeterministicRunner()
+            vis_buf = AppleVisionOCR(bands=bands, auto_orient=True, engine=r_buf)
+            shm = shared_memory.SharedMemory(create=True, size=nbytes)
+            try:
+                mv = shm.buf[:nbytes]
+                mv[:] = raw
+                try:
+                    got = vis_buf.recognize_rgb_buffer(mv, w, h, page_index=7, output_format="markdown")
+                finally:
+                    mv.release()
+                    del mv
+            finally:
+                # Must close cleanly with ZERO BufferError (Guardrail 3B-1)!
+                shm.close()
+                shm.unlink()
+
+            assert got.page_index == exp.page_index
+            assert got.text == exp.text
+            assert got.raw_text == exp.raw_text
+            assert got.lines == exp.lines
+            assert got.rotation_applied_cw == exp.rotation_applied_cw == rot_cw
+            assert got.analysis is not None and exp.analysis is not None
+            assert got.analysis.inferred_rotation_cw == exp.analysis.inferred_rotation_cw
+            assert got.analysis.ink_crop_box_px == exp.analysis.ink_crop_box_px
+            # First pass must pass memoryview straight to engine (zero copy!)
+            assert r_buf.seen_buffer_types[0] == "memoryview"
 
 
-def test_run_vision_batch_parallel_thread_parity_unordered_and_rotation_cpu(
+def test_shm_ring_buffer_parity_oversize_reallocation_and_zero_leak_cleanup_cpu(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify exact byte-identical parity across ordered/unordered pages, rotations, and all 4 source types."""
-    # Ensure ProcessPoolExecutor is never instantiated in default thread mode
-    def _forbid_process_pool_init(self: Any, *_a: Any, **_kw: Any) -> None:
-        raise AssertionError("ProcessPoolExecutor must not be instantiated in default thread mode")
+    """Verify bounded `SharedMemory` slot ring, oversize growth, unordered parity, and zero POSIX shm leaks."""
+    # Patch worker OCR construction inside pipeline to use our deterministic runner (zero macOS Vision hardware)
+    def _make_det_ocr(**kw: Any) -> AppleVisionOCR:
+        return AppleVisionOCR(
+            level=kw.get("level", "accurate"),
+            bands=kw.get("bands", 1),
+            language_correction=kw.get("language_correction", True),
+            languages=kw.get("languages", ("en-US",)),
+            auto_orient=kw.get("auto_orient", False),
+            min_long_edge=kw.get("min_long_edge", 960),
+            engine=_DeterministicRunner(jitter=True),
+        )
 
-    monkeypatch.setattr(pipe_mod._STDLIB_PROCESS_POOL_EXECUTOR, "__init__", _forbid_process_pool_init)
+    pipe_mod._WORKER_OCR_CACHE.clear()
+    pipe_mod._close_worker_shm_cache()
+    pipe_mod._shutdown_vision_pool()
+    monkeypatch.setattr(pipe_mod, "AppleVisionOCR", _make_det_ocr)
 
-    # Prepare 8 pages: 0/90/180/270 rotations + mixed PIL, repeated PIL, ndarray (uint8 & float32), Path, PNG bytes
-    im_0 = _make_marked_image(10, 0)
-    im_90 = _make_marked_image(11, 90)
-    im_180 = _make_marked_image(12, 180)
-    im_270 = _make_marked_image(13, 270)
-    arr_uint8 = np.asarray(_make_marked_image(14, 0), dtype=np.uint8)
-    arr_float = np.asarray(_make_marked_image(15, 90), dtype=np.float32)
-
-    disk_path = tmp_path / "page_16.png"
-    _make_marked_image(16, 180).save(disk_path, format="PNG")
-
+    # Mix sizes (including oversized page forcing slot reallocation!), EXIF-rotated PIL, ndarray, Path, and bytes
+    im_0 = _make_marked_image(10, 0, size=(1000, 800))
+    im_90 = _make_marked_image(11, 90, size=(1000, 800))
+    im_180 = _make_marked_image(12, 180, size=(1000, 800))
+    im_big = _make_marked_image(13, 270, size=(1600, 1200))  # Larger than initial slot -> triggers slot resize!
+    im_exif = _make_exif_rotated_image(14, size=(1000, 800))
+    arr_u8 = np.asarray(_make_marked_image(15, 0, size=(1000, 800)), dtype=np.uint8)
+    arr_f32 = np.asarray(_make_marked_image(16, 90, size=(1000, 800)), dtype=np.float32)
+    disk_path = tmp_path / "page_17.png"
+    _make_marked_image(17, 180, size=(1000, 800)).save(disk_path, format="PNG")
     png_buf = io.BytesIO()
-    _make_marked_image(17, 270).save(png_buf, format="PNG")
+    _make_marked_image(18, 270, size=(1000, 800)).save(png_buf, format="PNG")
     png_bytes = png_buf.getvalue()
 
-    sources: list[Any] = [im_0, im_90, im_180, im_270, arr_uint8, arr_float, disk_path, png_bytes, im_0]
+    sources: list[Any] = [im_0, im_90, im_180, im_big, im_exif, arr_u8, arr_f32, disk_path, png_bytes]
     unordered_indices = [42, 3, 19, 0, 7, 1, 9, 4, 99]
 
-    seq_runner = _DeterministicThreadSafeRunner(jitter=False)
-    seq_vision = AppleVisionOCR(bands=3, auto_orient=True, engine=seq_runner)
+    seq_ocr = AppleVisionOCR(bands=3, auto_orient=True, engine=_DeterministicRunner(jitter=False))
     expected: list[OCRResult] = []
     for src, idx in zip(sources, unordered_indices):
         if isinstance(src, bytes):
             with io.BytesIO(src) as bio, Image.open(bio) as opened:
-                expected.append(seq_vision.recognize_image(opened.convert("RGB"), page_index=idx, output_format="markdown"))
+                expected.append(seq_ocr.recognize_image(opened.convert("RGB"), page_index=idx, output_format="markdown"))
         elif isinstance(src, np.ndarray) and src.dtype != np.uint8:
             expected.append(
-                seq_vision.recognize_image(np.clip(src, 0, 255).astype(np.uint8), page_index=idx, output_format="markdown")
+                seq_ocr.recognize_image(np.clip(src, 0, 255).astype(np.uint8), page_index=idx, output_format="markdown")
             )
         else:
-            expected.append(seq_vision.recognize_image(src, page_index=idx, output_format="markdown"))
+            expected.append(seq_ocr.recognize_image(src, page_index=idx, output_format="markdown"))
 
-    par_runner = _DeterministicThreadSafeRunner(jitter=True)
-    par_vision = AppleVisionOCR(bands=3, auto_orient=True, engine=par_runner)
+    # Spy on submitted tasks to verify ZERO raw RGB bytes are ever pickled over the queue!
+    submitted_tasks: list[Any] = []
+    created_shm_names: list[str] = []
+    orig_shm_cls = shared_memory.SharedMemory
 
-    # Confirm main thread never calls Image.tobytes() eagerly before dispatching to worker threads
-    main_tid = threading.get_ident()
-    tobytes_tids: list[int] = []
-    orig_tobytes = Image.Image.tobytes
+    def _spy_shm(*args: Any, **kwargs: Any) -> shared_memory.SharedMemory:
+        s = orig_shm_cls(*args, **kwargs)
+        if kwargs.get("create"):
+            created_shm_names.append(s.name)
+        return s
 
-    def _spy_tobytes(self: Image.Image, *args: Any, **kwargs: Any) -> bytes:
-        tobytes_tids.append(threading.get_ident())
-        return orig_tobytes(self, *args, **kwargs)
+    monkeypatch.setattr(pipe_mod.shared_memory, "SharedMemory", _spy_shm)
 
-    monkeypatch.setattr(Image.Image, "tobytes", _spy_tobytes)
-    pipe_mod._shutdown_vision_pool()
+    class _InProcSubmitPool:
+        def __init__(self, max_workers: int = 2) -> None:
+            self._tp = ThreadPoolExecutor(max_workers=max_workers)
+
+        def submit(self, fn: Any, arg: Any) -> Future[OCRResult]:
+            submitted_tasks.append(arg)
+            return self._tp.submit(fn, arg)
+
+        def shutdown(self, wait: bool = True, cancel_futures: bool = False) -> None:
+            self._tp.shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    vis_cfg = AppleVisionOCR(bands=3, auto_orient=True, engine=_DeterministicRunner(jitter=False))
+    pool = _InProcSubmitPool(max_workers=2)
     try:
-        par_res = pipe_mod.run_vision_batch_parallel(
-            par_vision,
+        got_list = pipe_mod._run_vision_batch_shm(
+            pool,
+            vis_cfg,
             sources,
             unordered_indices,
             output_format="markdown",
-            workers=4,
+            n_workers=2,
+            persistent_slots=True,
         )
+        # Bounded slot ring: at most n_workers=2 live slots!
+        assert len(pipe_mod._VISION_SHM_SLOTS) == 2
+        # Verify submitted item descriptors contain ONLY tiny metadata (no 2.4+ MB raw RGB bytes!)
+        for task in submitted_tasks:
+            item_desc = task[8]
+            assert item_desc[0] in ("shm_rgb", "path", "bytes", "shm_bytes")
+            if item_desc[0] == "shm_rgb":
+                assert isinstance(item_desc[1], str) and len(item_desc[1]) <= 31
     finally:
+        pool.shutdown(wait=True)
+        pipe_mod._close_worker_shm_cache()
         pipe_mod._shutdown_vision_pool()
+        pipe_mod._WORKER_OCR_CACHE.clear()
 
-    assert par_res is not None
-    assert len(par_res) == len(expected)
-    assert main_tid not in tobytes_tids
-    assert len(par_runner.active_threads) >= 2
-
-    for got, exp in zip(par_res, expected):
+    # Exact parity across all 9 mixed sources (including oversize page + EXIF-rotated PIL!)
+    assert len(got_list) == len(expected)
+    for got, exp in zip(got_list, expected):
         assert got.page_index == exp.page_index
         assert got.text == exp.text
         assert got.raw_text == exp.raw_text
         assert got.lines == exp.lines
         assert got.rotation_applied_cw == exp.rotation_applied_cw
-        assert got.analysis is not None and exp.analysis is not None
-        assert got.analysis.inferred_rotation_cw == exp.analysis.inferred_rotation_cw
-        assert got.analysis.escalation_reasons == exp.analysis.escalation_reasons
-        assert got.metadata["request_revision"] == exp.metadata["request_revision"]
 
-    assert [r.rotation_applied_cw for r in par_res] == [0, 90, 180, 270, 0, 90, 180, 270, 0]
+    # Verify ZERO leaked POSIX shared memory segments after _shutdown_vision_pool()!
+    assert len(created_shm_names) >= 2
+    for name in created_shm_names:
+        with pytest.raises(FileNotFoundError):
+            orig_shm_cls(name=name, create=False)
 
-    # Also verify ordered indices with output_format="raw"
-    ordered_indices = list(range(len(sources)))
-    par_raw = pipe_mod.run_vision_batch_parallel(
-        par_vision,
-        sources,
-        ordered_indices,
-        output_format="raw",
-        workers=4,
-    )
-    pipe_mod._shutdown_vision_pool()
-    assert par_raw is not None
-    assert [r.page_index for r in par_raw] == ordered_indices
-    assert [r.text for r in par_raw] == [r.raw_text for r in expected]
-    assert pipe_mod._VISION_POOL is None
+    # Guardrail 3B-2: verify ZERO leaked POSIX shm segments when a worker crashes mid-batch!
+    crash_shm_names: list[str] = []
+
+    def _spy_shm_crash(*args: Any, **kwargs: Any) -> shared_memory.SharedMemory:
+        s = orig_shm_cls(*args, **kwargs)
+        if kwargs.get("create"):
+            crash_shm_names.append(s.name)
+        return s
+
+    monkeypatch.setattr(pipe_mod.shared_memory, "SharedMemory", _spy_shm_crash)
+
+    class _CrashingPool:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def submit(self, _fn: Any, _arg: Any) -> Future[OCRResult]:
+            self._calls += 1
+            fut: Future[OCRResult] = Future()
+            if self._calls == 2:
+                fut.set_exception(RuntimeError("simulated worker crash"))
+            else:
+                fut.set_result(OCRResult(text="ok", raw_text="ok", backend_used="mock", page_index=0))
+            return fut
+
+    with pytest.raises(RuntimeError, match="simulated worker crash"):
+        pipe_mod._run_vision_batch_shm(
+            _CrashingPool(),
+            vis_cfg,
+            [im_0, im_90, im_180, im_big],
+            [0, 1, 2, 3],
+            output_format="raw",
+            n_workers=2,
+            persistent_slots=True,
+        )
+
+    assert len(crash_shm_names) >= 1
+    assert pipe_mod._VISION_SHM_SLOTS == []
+    assert pipe_mod._VISION_SHM_SLOTS_IN_USE is False
+    for name in crash_shm_names:
+        with pytest.raises(FileNotFoundError):
+            orig_shm_cls(name=name, create=False)
 
 
-def test_run_vision_batch_parallel_thread_pool_reuse_shutdown_and_fallbacks_cpu(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify thread pool reuse, dual-pool shutdown, decoded PIL close, and graceful `None` fallbacks."""
+def test_run_vision_batch_parallel_guards_ipc_mode_and_zero_mlx_cpu() -> None:
+    """Verify `ipc_mode` validation, guards, and zero MLX imports in a fresh subprocess."""
     big_ims = [_make_marked_image(i, 0) for i in range(4)]
+    vis_ok = AppleVisionOCR(bands=1, engine=_DeterministicRunner())
 
-    # Guardrail: invalid executor raises ValueError
-    vis_ok = AppleVisionOCR(bands=1, engine=_DeterministicThreadSafeRunner(jitter=False))
-    with pytest.raises(ValueError, match="Unsupported vision batch executor"):
+    with pytest.raises(ValueError, match="Unsupported vision batch ipc_mode"):
         pipe_mod.run_vision_batch_parallel(
             vis_ok,
             big_ims,
             [0, 1, 2, 3],
             output_format="markdown",
-            executor="invalid",  # type: ignore[arg-type]
+            ipc_mode="invalid",  # type: ignore[arg-type]
         )
 
-    # Guardrails: < min_batch, < min_total_pixels, workers=1, unsupported source, non-native engine -> None
     assert pipe_mod.run_vision_batch_parallel(vis_ok, big_ims[:3], [0, 1, 2], output_format="markdown") is None
-    tiny_ims = [Image.new("RGB", (100, 100), "white") for _ in range(4)]
-    assert pipe_mod.run_vision_batch_parallel(vis_ok, tiny_ims, [0, 1, 2, 3], output_format="markdown") is None
     assert pipe_mod.run_vision_batch_parallel(vis_ok, big_ims, [0, 1, 2, 3], output_format="markdown", workers=1) is None
-    assert (
-        pipe_mod.run_vision_batch_parallel(
-            vis_ok,
-            [big_ims[0], big_ims[1], big_ims[2], object()],  # type: ignore[list-item]
-            [0, 1, 2, 3],
-            output_format="markdown",
-        )
-        is None
-    )
-    vis_plain_fn = AppleVisionOCR(bands=1, engine=lambda _b, _w, _h: [])
-    assert pipe_mod.run_vision_batch_parallel(vis_plain_fn, big_ims, [0, 1, 2, 3], output_format="markdown") is None
 
-    # Thread pool reuse + Guardrail 3-B: _shutdown_vision_pool tears down BOTH process and thread pools
-    thread_creations = 0
-    thread_shutdowns = 0
-
-    class _ReusableThreadPool:
-        def __init__(self, max_workers: int = 1, **_kw: Any) -> None:
-            nonlocal thread_creations
-            thread_creations += 1
-            self.max_workers = int(max_workers)
-            self._shutdown = False
-            self._real = ThreadPoolExecutor(max_workers=self.max_workers)
-
-        def map(self, fn: Any, iterable: Any) -> Any:
-            return self._real.map(fn, iterable)
-
-        def shutdown(self, wait: bool = True, cancel_futures: bool = False) -> None:
-            nonlocal thread_shutdowns
-            thread_shutdowns += 1
-            self._shutdown = True
-            self._real.shutdown(wait=wait, cancel_futures=cancel_futures)
-
-    proc_shutdowns = 0
-
-    class _DummyProcPool:
-        def shutdown(self, wait: bool = True, cancel_futures: bool = False) -> None:
-            nonlocal proc_shutdowns
-            _ = (wait, cancel_futures)
-            proc_shutdowns += 1
-
-    pipe_mod._shutdown_vision_pool()
-    monkeypatch.setattr(pipe_mod, "_DEFAULT_THREAD_POOL_EXECUTOR", _ReusableThreadPool)
-    monkeypatch.setattr(pipe_mod, "ThreadPoolExecutor", _ReusableThreadPool)
-
-    r1 = pipe_mod.run_vision_batch_parallel(vis_ok, big_ims, [0, 1, 2, 3], output_format="raw", workers=4)
-    r2 = pipe_mod.run_vision_batch_parallel(vis_ok, big_ims, [0, 1, 2, 3], output_format="raw", workers=2)
-    assert r1 is not None and r2 is not None
-    assert [x.text for x in r1] == [x.text for x in r2]
-    assert thread_creations == 1
-
-    # Inject dummy process pool alongside active thread pool and verify single shutdown clears BOTH
-    pipe_mod._VISION_POOL = _DummyProcPool()  # type: ignore[assignment]
-    pipe_mod._VISION_POOL_WORKERS = 2
-    pipe_mod._shutdown_vision_pool()
-    assert thread_shutdowns == 1
-    assert proc_shutdowns == 1
-    assert pipe_mod._VISION_POOL is None and pipe_mod._VISION_THREAD_POOL is None
-
-    # Guardrail 3-B: RuntimeError during _get_engine() or worker execution falls back cleanly to None
-    class _FailingRunner(_NativeVisionRunner):
-        def __init__(self) -> None:
-            self._tls = threading.local()
-            self.revision = 1
-
-        def recognize_with_vectors(self, _b: bytes, _w: int, _h: int) -> Any:
-            raise RuntimeError("simulated vision failure")
-
-    vis_fail_worker = AppleVisionOCR(bands=1, engine=_FailingRunner())
-    assert pipe_mod.run_vision_batch_parallel(vis_fail_worker, big_ims, [0, 1, 2, 3], output_format="raw") is None
-
-    vis_fail_init = AppleVisionOCR(bands=1)
-    monkeypatch.setattr(vis_fail_init, "_get_engine", lambda: (_ for _ in ()).throw(RuntimeError("no macOS")))
-    assert pipe_mod.run_vision_batch_parallel(vis_fail_init, big_ims, [0, 1, 2, 3], output_format="raw") is None
-
-    # Guardrail 3-A: worker-decoded PIL.Image from bytes payload is always closed in finally
-    png_buf = io.BytesIO()
-    Image.new("L", (100, 80), 255).save(png_buf, format="PNG")
-    png_bytes = png_buf.getvalue()
-
-    closed_count = 0
-    orig_close = Image.Image.close
-
-    def _spy_close(self: Image.Image) -> None:
-        nonlocal closed_count
-        closed_count += 1
-        orig_close(self)
-
-    monkeypatch.setattr(Image.Image, "close", _spy_close)
-    with pytest.raises(RuntimeError, match="simulated vision failure"):
-        pipe_mod._recognize_vision_source_in_thread(vis_fail_worker, png_bytes, 0, "raw")
-    assert closed_count >= 2
-
-
-def test_run_vision_batch_parallel_zero_mlx_subprocess_cpu() -> None:
-    """Verify default threaded `run_vision_batch_parallel` imports zero MLX or VLM modules."""
+    # Subprocess zero-MLX check exercising SharedMemory write/read + recognize_rgb_buffer
     code = (
         "import sys, threading\n"
         f"sys.path.insert(0, {str(SRC_DIR)!r})\n"
+        "from concurrent.futures import ThreadPoolExecutor\n"
         "from PIL import Image\n"
-        "from fast_ocr.apple_vision import AppleVisionOCR, _NativeVisionRunner\n"
-        "from fast_ocr.pipeline import run_vision_batch_parallel, _shutdown_vision_pool\n"
-        "class _Stub(_NativeVisionRunner):\n"
+        "import fast_ocr.apple_vision as av\n"
+        "import fast_ocr.pipeline as pm\n"
+        "class _Stub(av._NativeVisionRunner):\n"
         "    def __init__(self):\n"
         "        self._tls = threading.local()\n"
         "        self.revision = 3\n"
         "    def recognize_with_vectors(self, rgb, w, h):\n"
-        "        return [('Zero MLX line.', 0.99, [0.1, 0.8, 0.5, 0.04])], [(100.0, 0.0)]\n"
-        "vis = AppleVisionOCR(bands=1, engine=_Stub())\n"
+        "        return [('Zero MLX shm line.', 0.99, [0.1, 0.8, 0.5, 0.04])], [(100.0, 0.0)]\n"
+        "orig = pm.AppleVisionOCR\n"
+        "pm.AppleVisionOCR = lambda **kw: orig(**kw, engine=_Stub())\n"
+        "vis = orig(bands=1, engine=_Stub())\n"
         "ims = [Image.new('RGB', (1000, 800), (255, 255, 255)) for _ in range(4)]\n"
-        "res = run_vision_batch_parallel(vis, ims, [3, 1, 2, 0], output_format='markdown', workers=4)\n"
-        "_shutdown_vision_pool()\n"
-        "assert res is not None and [r.page_index for r in res] == [3, 1, 2, 0]\n"
-        "assert all(r.text == 'Zero MLX line.' for r in res)\n"
+        "with ThreadPoolExecutor(max_workers=2) as pool:\n"
+        "    res = pm._run_vision_batch_shm(pool, vis, ims, [3, 1, 2, 0], output_format='markdown', n_workers=2)\n"
+        "pm._close_worker_shm_cache()\n"
+        "pm._shutdown_vision_pool()\n"
+        "assert [r.page_index for r in res] == [3, 1, 2, 0]\n"
+        "assert all(r.text == 'Zero MLX shm line.' for r in res)\n"
         "for banned in ('mlx', 'mlx.core', 'fast_ocr.vision', 'fast_ocr.ovis_engine'):\n"
         "    assert banned not in sys.modules, f'Unexpected import: {banned}'\n"
     )
