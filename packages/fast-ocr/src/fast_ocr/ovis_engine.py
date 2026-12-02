@@ -49,6 +49,7 @@ from .markdown_struct import DynamicTableRowGrammar, canonicalize_markdown, vali
 from .mrope import compute_mrope_positions, precompute_mrope_trig
 from .numeric_recovery import (
     align_json_values_to_lines,
+    check_zoom_append_guard,
     compute_missing_numeric_crop_boxes_px,
     find_filtered_missing_numbers,
     find_recovered_numbers,
@@ -85,6 +86,9 @@ from .types import (
     OCRTimings,
     OutputFormat,
     SpeculativeMode,
+    ZoomRecoverMode,
+    coerce_zoom_recover_setting,
+    normalize_zoom_recover_mode,
     summarize_logprob_confidence,
 )
 from .vision import FastQwen35VisionModel
@@ -635,7 +639,7 @@ class FastOvisOCREngine:
         output_format: OutputFormat = "markdown",
         table_mode: MarkdownTableMode = "gfm",
         strict_markdown_grammar: bool = False,
-        zoom_recover: bool = False,
+        zoom_recover: ZoomRecoverMode = False,
         crop_margins: bool = True,
         crop_pad_px: int = 24,
         auto_orient: bool = True,
@@ -687,7 +691,7 @@ class FastOvisOCREngine:
         self.output_format: OutputFormat = output_format
         self.table_mode: MarkdownTableMode = table_mode
         self.strict_markdown_grammar: bool = bool(strict_markdown_grammar)
-        self.zoom_recover: bool = bool(zoom_recover)
+        self.zoom_recover: ZoomRecoverMode = coerce_zoom_recover_setting(zoom_recover)
         self.crop_margins: bool = bool(crop_margins)
         self.crop_pad_px: int = max(0, int(crop_pad_px))
         self.auto_orient: bool = bool(auto_orient)
@@ -820,7 +824,7 @@ class FastOvisOCREngine:
         output_format: OutputFormat | None = None,
         table_mode: MarkdownTableMode | None = None,
         strict_markdown_grammar: bool | None = None,
-        zoom_recover: bool | None = None,
+        zoom_recover: ZoomRecoverMode | None = None,
         crop_margins: bool | None = None,
         auto_orient: bool | None = None,
         adaptive_resolution: bool | None = None,
@@ -848,7 +852,10 @@ class FastOvisOCREngine:
         fmt: OutputFormat = output_format or self.output_format
         tmode: MarkdownTableMode = table_mode or self.table_mode
         strict_md = self.strict_markdown_grammar if strict_markdown_grammar is None else bool(strict_markdown_grammar)
-        do_zoom = (self.zoom_recover if zoom_recover is None else bool(zoom_recover)) and (schema is None)
+        zoom_mode = normalize_zoom_recover_mode(self.zoom_recover if zoom_recover is None else zoom_recover)
+        if schema is not None:
+            zoom_mode = "off"
+        do_zoom = zoom_mode != "off"
         do_crop = self.crop_margins if crop_margins is None else bool(crop_margins)
         do_orient = self.auto_orient if auto_orient is None else bool(auto_orient)
         do_adaptive = bool(getattr(self, "adaptive_resolution", True)) if adaptive_resolution is None else bool(adaptive_resolution)
@@ -1619,7 +1626,7 @@ class FastOvisOCREngine:
                 output_format=fmt,
                 table_mode=tmode,
                 strict_markdown_grammar=strict_md,
-                zoom_recover=do_zoom,
+                zoom_recover=(zoom_mode if do_zoom else False),
                 crop_margins=retry_crop,
                 auto_orient=False,
                 adaptive_resolution=adaptive_resolution,
@@ -1750,6 +1757,7 @@ class FastOvisOCREngine:
                 draft_k=k_draft,
                 max_tokens=tok_cap,
                 temperature=temperature,
+                mode=zoom_mode,
             )
             if z_res is not None:
                 prep_ms += float(z_res.timings.preprocess_ms)
@@ -1964,8 +1972,12 @@ class FastOvisOCREngine:
         draft_k: int,
         max_tokens: int,
         temperature: float,
+        mode: ZoomRecoverMode = "append",
     ) -> tuple[str, str, OCRResult | None, dict[str, Any] | None]:
         """Run targeted 2x zoom crop pass(es) when ANE Vision detects multi-digit numbers absent from VLM text."""
+        zoom_mode = normalize_zoom_recover_mode(mode)
+        if zoom_mode == "off":
+            return rendered, raw_text, None, None
         vision_text = vision_res.text or vision_res.raw_text
         missing_nums = find_filtered_missing_numbers(vision_text, rendered)
         if not missing_nums:
@@ -1986,6 +1998,9 @@ class FastOvisOCREngine:
         cur_rendered = rendered
         remaining_missing = list(missing_nums)
         all_recovered: list[str] = []
+        recovered_texts: list[str] = []
+        crop_records: list[dict[str, Any]] = []
+        skip_reasons: list[str] = []
         appended = False
         z_results: list[OCRResult] = []
         used_boxes: list[list[int]] = []
@@ -2015,20 +2030,45 @@ class FastOvisOCREngine:
             )
             z_results.append(z_res)
             used_boxes.append(list(zoom_box))
+            crop_text = z_res.text.strip()
+            crop_raw = z_res.raw_text.strip()
             crop_recovered = find_recovered_numbers(remaining_missing, z_res.text)
-            if crop_recovered and z_res.text.strip():
-                appended = True
-                cur_raw = f"{cur_raw.rstrip()}\n\n{z_res.raw_text.strip()}".strip() if z_res.raw_text.strip() else cur_raw
-                cur_rendered = f"{cur_rendered.rstrip()}\n\n{z_res.text.strip()}".strip()
-                if output_format == "markdown":
-                    cur_rendered = canonicalize_markdown(cur_rendered, table_mode=table_mode)
+            crop_appended = False
+            skip_reason: str | None = None
+            if crop_recovered and crop_text:
                 for rec in crop_recovered:
                     if rec not in all_recovered:
                         all_recovered.append(rec)
                 rec_set = set(crop_recovered)
                 remaining_missing = [m for m in remaining_missing if m not in rec_set]
-                if not remaining_missing:
-                    break
+                recovered_texts.append(crop_text)
+
+                if zoom_mode == "metadata":
+                    skip_reason = "metadata_only"
+                else:
+                    skip_reason = check_zoom_append_guard(cur_rendered, crop_text)
+                    if skip_reason is None:
+                        crop_appended = True
+                        appended = True
+                        cur_raw = f"{cur_raw.rstrip()}\n\n{crop_raw}".strip() if crop_raw else cur_raw
+                        cur_rendered = f"{cur_rendered.rstrip()}\n\n{crop_text}".strip()
+                        if output_format == "markdown":
+                            cur_rendered = canonicalize_markdown(cur_rendered, table_mode=table_mode)
+                if skip_reason is not None:
+                    skip_reasons.append(skip_reason)
+
+            crop_records.append(
+                {
+                    "crop_box_px": list(zoom_box),
+                    "text": crop_text,
+                    "raw_text": crop_raw,
+                    "recovered_numbers": list(crop_recovered),
+                    "appended": crop_appended,
+                    "skipped_append_reason": skip_reason,
+                }
+            )
+            if crop_recovered and crop_text and not remaining_missing:
+                break
 
         if not z_results:
             return rendered, raw_text, None, None
@@ -2056,15 +2096,23 @@ class FastOvisOCREngine:
             )
             agg_z_res = replace(z_results[-1], timings=agg_timings)
 
-        meta = {
+        meta: dict[str, Any] = {
             "triggered": True,
+            "mode": zoom_mode,
             "appended": appended,
             "missing_numbers": missing_nums,
             "recovered_numbers": all_recovered,
+            "recovered_text": "\n\n".join(recovered_texts),
+            "crops": crop_records,
             "crop_box_px": used_boxes[0],
             "crop_boxes_px": used_boxes,
             "zoom_ms": round(float(agg_z_res.timings.total_ms), 3),
         }
+        if not appended:
+            if skip_reasons:
+                meta["skipped_append_reason"] = skip_reasons[0]
+            elif zoom_mode == "metadata":
+                meta["skipped_append_reason"] = "metadata_only"
         return cur_rendered, cur_raw, agg_z_res, meta
 
     def ocr_images(
@@ -2079,7 +2127,7 @@ class FastOvisOCREngine:
         output_format: OutputFormat | None = None,
         table_mode: MarkdownTableMode | None = None,
         strict_markdown_grammar: bool | None = None,
-        zoom_recover: bool | None = None,
+        zoom_recover: ZoomRecoverMode | None = None,
         crop_margins: bool | None = None,
         auto_orient: bool | None = None,
         adaptive_resolution: bool | None = None,
@@ -2141,7 +2189,8 @@ class FastOvisOCREngine:
         fmt: OutputFormat = output_format or self.output_format
         tmode: MarkdownTableMode = table_mode or self.table_mode
         strict_md = self.strict_markdown_grammar if strict_markdown_grammar is None else bool(strict_markdown_grammar)
-        do_zoom_req = self.zoom_recover if zoom_recover is None else bool(zoom_recover)
+        zoom_mode_req = normalize_zoom_recover_mode(self.zoom_recover if zoom_recover is None else zoom_recover)
+        do_zoom_req = zoom_mode_req != "off"
         do_crop = self.crop_margins if crop_margins is None else bool(crop_margins)
         do_orient = self.auto_orient if auto_orient is None else bool(auto_orient)
         do_adaptive = bool(getattr(self, "adaptive_resolution", True)) if adaptive_resolution is None else bool(adaptive_resolution)
@@ -2191,7 +2240,7 @@ class FastOvisOCREngine:
                         output_format=fmt,
                         table_mode=tmode,
                         strict_markdown_grammar=strict_md,
-                        zoom_recover=(do_zoom_req and sc_i is None),
+                        zoom_recover=(zoom_mode_req if (do_zoom_req and sc_i is None) else False),
                         crop_margins=do_crop,
                         auto_orient=do_orient,
                         adaptive_resolution=do_adaptive,
@@ -2239,7 +2288,7 @@ class FastOvisOCREngine:
                             output_format=fmt,
                             table_mode=tmode,
                             strict_markdown_grammar=strict_md,
-                            zoom_recover=(do_zoom_req and sc_pos is None),
+                            zoom_recover=(zoom_mode_req if (do_zoom_req and sc_pos is None) else False),
                             crop_margins=do_crop,
                             auto_orient=do_orient,
                             adaptive_resolution=do_adaptive,
@@ -2628,7 +2677,7 @@ class FastOvisOCREngine:
                     output_format=fmt,
                     table_mode=tmode,
                     strict_markdown_grammar=strict_md,
-                    zoom_recover=(do_zoom_req and schema_seq[i] is None),
+                    zoom_recover=(zoom_mode_req if (do_zoom_req and schema_seq[i] is None) else False),
                     crop_margins=retry_crop,
                     auto_orient=False,
                     adaptive_resolution=do_adaptive,
@@ -2777,6 +2826,7 @@ class FastOvisOCREngine:
                     draft_k=k_draft,
                     max_tokens=tok_cap,
                     temperature=temperature,
+                    mode=zoom_mode_req,
                 )
                 if z_res is not None:
                     prep_ms += float(z_res.timings.preprocess_ms)
@@ -2879,7 +2929,7 @@ class FastOvisOCREngine:
         output_format: OutputFormat | None = None,
         table_mode: MarkdownTableMode | None = None,
         strict_markdown_grammar: bool | None = None,
-        zoom_recover: bool | None = None,
+        zoom_recover: ZoomRecoverMode | None = None,
     ) -> list[OCRResult]:
         """Render a PDF via `pypdfium2` and run double-buffered Qwen3.5 VLM OCR across pages."""
         rendered = render_pdf_pages(pdf_path, dpi=int(dpi), page_indices=page_indices, include_native_text=True)

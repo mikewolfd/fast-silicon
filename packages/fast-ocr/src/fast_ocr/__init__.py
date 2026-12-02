@@ -20,6 +20,7 @@ from .markdown_struct import (
 )
 from .numeric_recovery import (
     align_json_values_to_lines,
+    check_zoom_append_guard,
     compute_missing_numeric_crop_box_px,
     compute_missing_numeric_crop_boxes_px,
     extract_normalized_numbers,
@@ -60,6 +61,8 @@ from .types import (
     OutputFormat,
     PageAnalysis,
     SpeculativeMode,
+    ZoomRecoverMode,
+    normalize_zoom_recover_mode,
 )
 
 __version__ = "0.1.0"
@@ -92,9 +95,11 @@ __all__ = [
     "REGION_FORMULA_PROMPT",
     "REGION_TABLE_PROMPT",
     "SpeculativeMode",
+    "ZoomRecoverMode",
     "align_json_values_to_lines",
     "build_ordered_pld_corpus",
     "canonicalize_markdown",
+    "check_zoom_append_guard",
     "compute_adaptive_max_pixels",
     "compute_missing_numeric_crop_box_px",
     "compute_missing_numeric_crop_boxes_px",
@@ -108,6 +113,7 @@ __all__ = [
     "merge_region_markdown",
     "normalize_deskew_mode",
     "normalize_faded_scan_image",
+    "normalize_zoom_recover_mode",
     "ocr_parquet",
     "perspective_deskew_image",
     "resolve_ocr_mlx_limits",

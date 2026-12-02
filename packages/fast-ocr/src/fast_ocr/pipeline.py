@@ -51,6 +51,8 @@ from .types import (
     OutputFormat,
     PageAnalysis,
     SpeculativeMode,
+    ZoomRecoverMode,
+    coerce_zoom_recover_setting,
 )
 
 _VALID_BACKENDS = frozenset({"apple-vision", "ovis", "auto"})
@@ -414,7 +416,7 @@ class AutoOCRPipeline:
         output_format: OutputFormat = "markdown",
         table_mode: MarkdownTableMode = "gfm",
         strict_markdown_grammar: bool = False,
-        zoom_recover: bool = False,
+        zoom_recover: ZoomRecoverMode = False,
         model_path: str | Path | None = None,
         bands: int | None = None,
         level: str = "accurate",
@@ -467,7 +469,7 @@ class AutoOCRPipeline:
         self.output_format: OutputFormat = output_format
         self.table_mode: MarkdownTableMode = table_mode
         self.strict_markdown_grammar: bool = bool(strict_markdown_grammar)
-        self.zoom_recover: bool = bool(zoom_recover)
+        self.zoom_recover: ZoomRecoverMode = coerce_zoom_recover_setting(zoom_recover)
         self.model_path: str | Path | None = model_path
         self.bands: int = eff_bands
         self.level: str = level
@@ -2461,7 +2463,7 @@ def ocr_parquet(
     output_format: OutputFormat = "markdown",
     table_mode: MarkdownTableMode = "gfm",
     strict_markdown_grammar: bool = False,
-    zoom_recover: bool = False,
+    zoom_recover: ZoomRecoverMode = False,
     adaptive_resolution: bool = True,
     deskew: bool | str = "auto",
     region_routing: bool = False,
