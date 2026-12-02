@@ -1047,8 +1047,294 @@ def test_stacked_amounts_space_thousands_and_multiline_parents_never_widen_table
     assert any(iss.kind == "detail_missing_amount" and iss.row_index == 3 for iss in audit_table_alignment(neg_credit_missing_html).issues)
 
 
+def test_space_date_detail_signature_and_vision_band_matching() -> None:
+    """Bounded leading `MM DD` dates match ONLY with real detail signatures and never false-match prose numbers."""
+    from fast_ocr.table_qa import (
+        _cell_looks_like_corrupted_amount,
+        _cluster_vision_bands,
+        _match_row_to_vision_band,
+        _norm_anchor_tokens,
+        _row_is_detail_signature,
+    )
+
+    # Valid leading MM DD (01..12, 01..31) accompanied by voucher / service-date / alnum short-code.
+    assert _row_is_detail_signature(
+        ("01 22", "P1", "VCH000101", "ACME TRAVEL", "01/04/25", "01/04/25", "AIRFARE"), 7
+    ) is True
+    assert _row_is_detail_signature(("02 12", "AP", "VCH000102", "ACME TRAVEL", "AIRFARE"), 5) is True
+    assert _row_is_detail_signature(
+        ("12 31", "", "", "ACME TRAVEL", "12/01/25", "12/31/25", "RENT"), 7
+    ) is True
+    assert _row_is_detail_signature(("09 05", "S7", "NORTHWIND", "TRANSIT PASS"), 4) is True
+    assert _row_is_detail_signature(("01  22", "P1", "VCH000103", "ACME"), 4) is True
+
+    # Adversarial negative cases: prose numbers, state/word tokens, out-of-bounds month/day, multi-line, total rows.
+    for non_detail in (
+        ("12 30", "ALPHA CORP", "OFFICE SUPPLIES", "100.00"),
+        ("12 30", "Box", "Widget", "50.00"),
+        ("12 30", "NY", "WIDGET", "50.00"),
+        ("12 30", "15", "20", "50.00"),
+        ("12 30", "2pm", "Meeting", "50.00"),
+        ("12 30", "", "", "50.00"),
+        ("00 15", "P1", "VCH000101", "ACME", "01/04/25", "AIRFARE"),
+        ("13 01", "P1", "VCH000101", "ACME", "01/04/25", "AIRFARE"),
+        ("01 00", "P1", "VCH000101", "ACME", "01/04/25", "AIRFARE"),
+        ("01 32", "P1", "VCH000101", "ACME", "01/04/25", "AIRFARE"),
+        ("1 22", "P1", "VCH000101", "ACME", "01/04/25", "AIRFARE"),
+        ("01\n22", "P1", "VCH000101", "ACME", "01/04/25", "AIRFARE"),
+        ("01 22", "P1", "VCH000101", "TRAVEL TOTALS:"),
+    ):
+        assert _row_is_detail_signature(non_detail, len(non_detail)) is False
+
+    # Space-separated numeric amount in rightmost cell (e.g. faint dot '12 30') still counts as corrupted amount.
+    assert _cell_looks_like_corrupted_amount("12 30") is True
+
+    # Vision band matching: space-date detail row matches hyphenated/spaced/slashed Vision dates,
+    # while rejecting substring lookalikes ('12/01/22', '101 225') and giving zero boost to non-detail prose rows.
+    def _mk_band(y: float, cells: list[tuple[float, float, str]]) -> list[OCRLine]:
+        return [OCRLine(text=t, box=OCRBox(x0, y, x1, y + 0.014), confidence=0.98) for x0, x1, t in cells]
+
+    # Row has no voucher and 1 service date + 2 word tokens -> 2.5 + 1.6 = 4.1 (< 6.5) without space-date match,
+    # and 2.5 + 2.5 + 1.6 = 6.6 (>= 6.5) WITH space-date match!
+    row_no_voucher = ("01 22", "P1", "ACME", "01/04/25", "AIRFARE")
+    for vision_date in ("01-22", "01 22", "01/22"):
+        lines = _mk_band(0.20, [(0.05, 0.70, f"{vision_date} P1 ACME 01/04/25 AIRFARE"), (0.85, 0.95, "125.00")])
+        bands = _cluster_vision_bands(lines)
+        blobs = [" ".join(ln.text for ln in b).lower() for b in bands]
+        toks = [_norm_anchor_tokens(b) for b in blobs]
+        assert _match_row_to_vision_band(row_no_voucher, bands, blobs, toks, min_band_idx=0) == 0
+
+    # Embedded lookalike '12/01/22' or '101 225' must NOT score as '01 22'.
+    for bad_date_blob in ("12/01/22 P1 ACME 01/04/25 AIRFARE", "101 225 P1 ACME 01/04/25 AIRFARE"):
+        lines = _mk_band(0.20, [(0.05, 0.70, bad_date_blob), (0.85, 0.95, "125.00")])
+        bands = _cluster_vision_bands(lines)
+        blobs = [" ".join(ln.text for ln in b).lower() for b in bands]
+        toks = [_norm_anchor_tokens(b) for b in blobs]
+        assert _match_row_to_vision_band(row_no_voucher, bands, blobs, toks, min_band_idx=0) is None
+
+    # Non-detail row starting with '12 30' must NOT receive a space-date boost in _match_row_to_vision_band().
+    pure_prose_6 = ("12 30", "ALPHA BETA", "GAMMA DELTA", "EPSILON ZETA", "SUMMARY")
+    lines_p6 = _mk_band(
+        0.20,
+        [(0.05, 0.75, "12-30 ALPHA BETA GAMMA DELTA EPSILON ZETA"), (0.85, 0.95, "100.00")],
+    )
+    bands_p6 = _cluster_vision_bands(lines_p6)
+    blobs_p6 = [" ".join(ln.text for ln in b).lower() for b in bands_p6]
+    toks_p6 = [_norm_anchor_tokens(b) for b in blobs_p6]
+    # 6 matching tokens * 0.8 = 4.8 (< 6.5); if '12 30' falsely added +2.5 it would reach 7.3 >= 6.5!
+    assert _row_is_detail_signature(pure_prose_6, len(pure_prose_6)) is False
+    assert _match_row_to_vision_band(pure_prose_6, bands_p6, blobs_p6, toks_p6, min_band_idx=0) is None
 
 
+def test_space_date_widening_recovery_and_unrecovered_subtotal_alignment() -> None:
+    """Space-date truncated rows recover cleanly, and unrecovered label-only subtotals stay in col -2 without qa_ok_after=True."""
+    from fast_ocr.table_qa import _patch_html_table_block
 
+    truncated_html = (
+        "<table><thead><tr><th>DATE</th><th>CODE</th><th>VOUCHER</th><th>PAYEE</th>"
+        "<th>START</th><th>END</th><th>TOTAL AMOUNT</th></tr></thead><tbody>"
+        "<tr><td>BENEFITS</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td>01 10</td><td>S7</td><td>VCH000101</td><td>01/01/25</td><td>01/31/25</td><td>TRANSIT PASS</td><td>120.00</td></tr>"
+        "<tr><td>01 20</td><td>S7</td><td>VCH000102</td><td>01/01/25</td><td>01/31/25</td><td>TRANSIT PASS</td><td>130.00</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>BENEFITS TOTALS:</td><td>250.00</td></tr>"
+        "<tr><td>TRAVEL</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td>01 22</td><td>P1</td><td>VCH000201</td><td>ACME TRAVEL</td><td>01/04/25</td><td>01/04/25</td><td>AIRFARE</td></tr>"
+        "<tr><td>02 12</td><td>P1</td><td>VCH000202</td><td>NORTHWIND AIR</td><td>02/01/25</td><td>02/01/25</td><td>LODGING</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>TRAVEL TOTALS:</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>OFFICE TOTALS:</td></tr>"
+        "</tbody></table>"
+    )
+    before = audit_table_alignment(truncated_html)
+    assert before.ok is False
+    assert sum(1 for i in before.issues if i.kind == "detail_missing_amount") == 2
+    assert sum(1 for i in before.issues if i.kind == "subtotal_mismatch" and i.actual is None) == 2
+
+    def _mk_band(y: float, cells: list[tuple[float, float, str]]) -> list[OCRLine]:
+        return [OCRLine(text=t, box=OCRBox(x0, y, x1, y + 0.014), confidence=0.98) for x0, x1, t in cells]
+
+    # Case 1: Vision recovers both space-date detail rows + TRAVEL TOTALS:, while OFFICE TOTALS: is missing from Vision.
+    partial_lines: list[OCRLine] = []
+    partial_lines += _mk_band(0.20, [(0.08, 0.12, "01-10"), (0.14, 0.22, "VCH000101"), (0.89, 0.94, "120.00")])
+    partial_lines += _mk_band(0.24, [(0.08, 0.12, "01-20"), (0.14, 0.22, "VCH000102"), (0.89, 0.94, "130.00")])
+    partial_lines += _mk_band(0.28, [(0.70, 0.85, "BENEFITS TOTALS:"), (0.89, 0.94, "250.00")])
+    partial_lines += _mk_band(0.36, [(0.08, 0.12, "01-22"), (0.14, 0.22, "VCH000201"), (0.24, 0.36, "ACME TRAVEL"), (0.89, 0.94, "150.00")])
+    partial_lines += _mk_band(0.40, [(0.08, 0.12, "02 12"), (0.14, 0.22, "VCH000202"), (0.24, 0.36, "NORTHWIND AIR"), (0.89, 0.94, "225.50")])
+    partial_lines += _mk_band(0.44, [(0.70, 0.85, "TRAVEL TOTALS:"), (0.89, 0.94, "375.50")])
+
+    rec_partial, meta_partial = recover_truncated_table_amounts(truncated_html, partial_lines)
+    assert meta_partial is not None and meta_partial["applied"] is True
+    assert meta_partial["recovered_rows"] == 3
+    assert meta_partial["issues_before"] == 4 and meta_partial["issues_after"] == 1
+    # Unrecovered OFFICE TOTALS: MUST prevent qa_ok_after=True AND stay in col -2 (not shifted to col -1!).
+    assert meta_partial["qa_ok_after"] is False
+    tbl_p = parse_tables_from_text(rec_partial)[0]
+    assert all(len(r) == 8 for r in tbl_p.rows)
+    assert tbl_p.rows[0][-1] == "TOTAL AMOUNT"  # <thead> column header stays in rightmost amount column
+    assert tbl_p.rows[2][3] == "" and tbl_p.rows[2][-1] == "120.00"  # blank-payee space-date row padded at col 3
+    assert tbl_p.rows[4][-2] == "BENEFITS TOTALS:" and tbl_p.rows[4][-1] == "250.00"
+    assert tbl_p.rows[6][-2] == "AIRFARE" and tbl_p.rows[6][-1] == "150.00"
+    assert tbl_p.rows[7][-2] == "LODGING" and tbl_p.rows[7][-1] == "225.50"
+    assert tbl_p.rows[8][-2] == "TRAVEL TOTALS:" and tbl_p.rows[8][-1] == "375.50"
+    assert tbl_p.rows[9][-2] == "OFFICE TOTALS:" and tbl_p.rows[9][-1] == ""
+
+    # Case 2: Vision also provides OFFICE TOTALS: -> all 4 missing rows recover and qa_ok_after becomes True.
+    full_lines = list(partial_lines) + _mk_band(
+        0.48, [(0.70, 0.85, "OFFICE TOTALS:"), (0.89, 0.94, "625.50")]
+    )
+    rec_full, meta_full = recover_truncated_table_amounts(truncated_html, full_lines)
+    assert meta_full is not None and meta_full["applied"] is True
+    assert meta_full["recovered_rows"] == 4
+    assert meta_full["issues_after"] == 0 and meta_full["qa_ok_after"] is True
+    tbl_f = parse_tables_from_text(rec_full)[0]
+    assert tbl_f.rows[9][-2] == "OFFICE TOTALS:" and tbl_f.rows[9][-1] == "625.50"
+
+    # Case 3: Direct _patch_html_table_block(needs_expand=True) keeps unrecovered space-date detail rows intact,
+    # appends trailing blank on label-only subtotals, preserves inline-money subtotals and blank-rightmost subtotals.
+    direct_html = (
+        "<table><thead><tr><th>DATE</th><th>CODE</th><th>VOUCHER</th><th>PAYEE</th>"
+        "<th>START</th><th>END</th><th>TOTAL</th></tr></thead><tbody>"
+        "<tr><td>01 22</td><td>P1</td><td>VCH000301</td><td>ACME</td><td>01/04/25</td><td>01/04/25</td><td>AIRFARE</td></tr>"
+        "<tr><td>02 12</td><td>P1</td><td>VCH000302</td><td>BETA</td><td>02/01/25</td><td>02/01/25</td><td>LODGING</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>TRAVEL TOTALS:</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>SUBTOTAL:</td><td></td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>SECTION TOTALS: 100.00</td></tr>"
+        "</tbody></table>"
+    )
+    parsed_direct = parse_tables_from_text(direct_html)[0]
+    patched_direct = _patch_html_table_block(direct_html, parsed_direct, {1: "100.00"})
+    tbl_d = parse_tables_from_text(patched_direct)[0]
+    assert all(len(r) == 8 for r in tbl_d.rows)
+    assert tbl_d.rows[0][-1] == "TOTAL"  # <thead> header stays rightmost
+    assert tbl_d.rows[1][-2] == "AIRFARE" and tbl_d.rows[1][-1] == "100.00"
+    assert tbl_d.rows[2][-2] == "LODGING" and tbl_d.rows[2][-1] == ""  # unrecovered space-date detail row keeps cols 0..6
+    assert tbl_d.rows[3][-2] == "TRAVEL TOTALS:" and tbl_d.rows[3][-1] == ""  # label-only subtotal stays in col -2
+    assert tbl_d.rows[4][-2] == "SUBTOTAL:" and tbl_d.rows[4][-1] == ""  # blank-rightmost subtotal stays in col -2
+    assert tbl_d.rows[5][-1] == "SECTION TOTALS: 100.00"  # inline-money total stays in rightmost column
+
+
+def test_audit_unpriced_subtotals_single_row_and_grand_totals_with_zero_fp_controls() -> None:
+    """Unpriced subtotals after >=1 detail row or prior subtotal fail QA; empty sections & non-financial tables stay clean."""
+    # 1. Single-row section + unpriced subtotal + consecutive unpriced grand total (plus blank spacer before grand total).
+    single_row_unpriced_html = (
+        "<table><thead><tr><th>DATE</th><th>CODE</th><th>VOUCHER</th><th>PAYEE</th>"
+        "<th>START</th><th>END</th><th>DESC</th><th>AMOUNT</th></tr></thead><tbody>"
+        "<tr><td>TRAVEL</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td>01-14</td><td>P1</td><td>VCH000101</td><td>ACME</td><td>01/04/25</td><td>01/04/25</td><td>AIRFARE</td><td>100.00</td></tr>"
+        "<tr><td>01-15</td><td>P1</td><td>VCH000102</td><td>ACME</td><td>01/05/25</td><td>01/05/25</td><td>LODGING</td><td>200.00</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>TRAVEL TOTALS:</td><td>300.00</td></tr>"
+        "<tr><td>RENT</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td>01-20</td><td>P1</td><td>VCH000103</td><td>LANDLORD CO</td><td>01/01/25</td><td>01/31/25</td><td>OFFICE RENT</td><td>500.00</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>RENT TOTALS:</td><td></td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>GRAND TOTALS:</td><td></td></tr>"
+        "</tbody></table>"
+    )
+    rep = audit_table_alignment(single_row_unpriced_html)
+    assert rep.ok is False
+    unpriced = [iss for iss in rep.issues if iss.kind == "subtotal_mismatch" and iss.actual is None]
+    assert len(unpriced) == 2
+    assert unpriced[0].row_index == 7 and unpriced[0].expected == pytest.approx(500.00)
+    assert unpriced[1].row_index == 9 and unpriced[1].expected is None
+
+    # Vision recovery fills both unpriced totals in place (keeping width=8) and reaches qa_ok_after=True.
+    def _mk_band(y: float, cells: list[tuple[float, float, str]]) -> list[OCRLine]:
+        return [OCRLine(text=t, box=OCRBox(x0, y, x1, y + 0.014), confidence=0.98) for x0, x1, t in cells]
+
+    vis_lines = (
+        _mk_band(0.20, [(0.08, 0.12, "01-14"), (0.14, 0.22, "VCH000101"), (0.89, 0.94, "100.00")])
+        + _mk_band(0.24, [(0.08, 0.12, "01-15"), (0.14, 0.22, "VCH000102"), (0.89, 0.94, "200.00")])
+        + _mk_band(0.28, [(0.70, 0.85, "TRAVEL TOTALS:"), (0.89, 0.94, "300.00")])
+        + _mk_band(0.36, [(0.08, 0.12, "01-20"), (0.14, 0.22, "VCH000103"), (0.89, 0.94, "500.00")])
+        + _mk_band(0.40, [(0.70, 0.85, "RENT TOTALS:"), (0.89, 0.94, "500.00")])
+        + _mk_band(0.46, [(0.70, 0.85, "GRAND TOTALS:"), (0.89, 0.94, "800.00")])
+    )
+    rec, meta = recover_truncated_table_amounts(single_row_unpriced_html, vis_lines)
+    assert meta is not None and meta["applied"] is True
+    assert meta["recovered_rows"] == 2 and meta["qa_ok_after"] is True
+    parsed_rec = parse_tables_from_text(rec)[0]
+    assert all(len(r) == 8 for r in parsed_rec.rows)
+    assert parsed_rec.rows[7][-1] == "500.00"
+    assert parsed_rec.rows[9][-1] == "800.00"
+
+    # 2. Zero-FP control: empty-section subtotals with 0 prior amounts (both leading and after a fresh empty heading) stay ok=True.
+    empty_section_html = (
+        "<table><thead><tr><th>DATE</th><th>CODE</th><th>VOUCHER</th><th>PAYEE</th>"
+        "<th>START</th><th>END</th><th>DESC</th><th>AMOUNT</th></tr></thead><tbody>"
+        "<tr><td>PENDING</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>PENDING TOTALS:</td><td></td></tr>"
+        "<tr><td>TRAVEL</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td>01-14</td><td>P1</td><td>VCH000201</td><td>ACME</td><td>01/04/25</td><td>01/04/25</td><td>AIRFARE</td><td>100.00</td></tr>"
+        "<tr><td>01-15</td><td>P1</td><td>VCH000202</td><td>ACME</td><td>01/05/25</td><td>01/05/25</td><td>LODGING</td><td>200.00</td></tr>"
+        "<tr><td>01-16</td><td>P1</td><td>VCH000203</td><td>ACME</td><td>01/06/25</td><td>01/06/25</td><td>MEALS</td><td>50.00</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>TRAVEL TOTALS:</td><td>350.00</td></tr>"
+        "<tr><td>EQUIPMENT</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>EQUIPMENT TOTALS:</td><td></td></tr>"
+        "</tbody></table>"
+    )
+    rep_empty = audit_table_alignment(empty_section_html)
+    assert rep_empty.ok is True and rep_empty.issues == () and rep_empty.subtotals_verified == 1
+
+    # 3. Zero-FP control: non-financial table with a TOTAL row (no money columns, no monetary headers) stays ok=True.
+    non_financial_total_html = (
+        "<table><thead><tr><th>DATE</th><th>CODE</th><th>TICKET ID</th><th>OWNER</th>"
+        "<th>START</th><th>END</th><th>STATUS</th></tr></thead><tbody>"
+        "<tr><td>03-28</td><td>S1</td><td>TK000101</td><td>ALICE</td><td>03/01/26</td><td>03/02/26</td><td>DONE</td></tr>"
+        "<tr><td>03-29</td><td>S1</td><td>TK000102</td><td>BOB</td><td>03/02/26</td><td>03/03/26</td><td>DONE</td></tr>"
+        "<tr><td>03-30</td><td>S1</td><td>TK000103</td><td>CAROL</td><td>03/03/26</td><td>03/04/26</td><td>DONE</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>TOTAL ITEMS:</td><td></td></tr>"
+        "</tbody></table>"
+    )
+    rep_nf = audit_table_alignment(non_financial_total_html)
+    assert rep_nf.ok is True and rep_nf.issues == ()
+
+    # 4. Zero-FP control: single-row continuation section with a larger priced subtotal still passes.
+    single_row_cont_html = (
+        "<table><thead><tr><th>DATE</th><th>CODE</th><th>VOUCHER</th><th>PAYEE</th>"
+        "<th>START</th><th>END</th><th>DESC</th><th>AMOUNT</th></tr></thead><tbody>"
+        "<tr><td>01-14</td><td>P1</td><td>VCH000301</td><td>ACME</td><td>01/04/25</td><td>01/04/25</td><td>AIRFARE</td><td>100.00</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>TRAVEL TOTALS:</td><td>1,450.00</td></tr>"
+        "<tr><td>SUPPLIES</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td>01-15</td><td>P1</td><td>VCH000302</td><td>ACME</td><td>01/05/25</td><td>01/05/25</td><td>PAPER</td><td>25.00</td></tr>"
+        "<tr><td>01-16</td><td>P1</td><td>VCH000303</td><td>ACME</td><td>01/06/25</td><td>01/06/25</td><td>PENS</td><td>75.00</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>SUPPLIES TOTALS:</td><td>100.00</td></tr>"
+        "</tbody></table>"
+    )
+    rep_cont = audit_table_alignment(single_row_cont_html)
+    assert rep_cont.ok is True and rep_cont.issues == () and rep_cont.subtotals_verified == 1
+
+    # 5. All-truncated table with a 1-row section: unpriced 1-row subtotal is flagged BEFORE recovery so partial
+    #    recovery of detail rows is not rejected by after_sub_head > before_sub_head, stays in col -2, and keeps qa_ok_after=False.
+    all_trunc_one_row_html = (
+        "<table><thead><tr><th>DATE</th><th>CODE</th><th>VOUCHER</th><th>PAYEE</th>"
+        "<th>START</th><th>END</th><th>AMOUNT ($)</th></tr></thead><tbody>"
+        "<tr><td>RENT</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td>01 15</td><td>P1</td><td>VCH000401</td><td>LANDLORD</td><td>01/01/25</td><td>01/31/25</td><td>OFFICE RENT</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>RENT TOTALS:</td></tr>"
+        "<tr><td>TRAVEL</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td>01 16</td><td>P1</td><td>VCH000402</td><td>ACME</td><td>01/02/25</td><td>01/02/25</td><td>AIRFARE</td></tr>"
+        "<tr><td>01 17</td><td>P1</td><td>VCH000403</td><td>BETA</td><td>01/03/25</td><td>01/03/25</td><td>LODGING</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>TRAVEL TOTALS:</td></tr>"
+        "</tbody></table>"
+    )
+    rep_at = audit_table_alignment(all_trunc_one_row_html)
+    assert rep_at.ok is False
+    assert sum(1 for i in rep_at.issues if i.kind == "detail_missing_amount") == 3
+    assert sum(1 for i in rep_at.issues if i.kind == "subtotal_mismatch" and i.actual is None) == 2
+
+    at_lines = (
+        _mk_band(0.20, [(0.08, 0.12, "01-15"), (0.14, 0.22, "VCH000401"), (0.89, 0.94, "500.00")])
+        + _mk_band(0.32, [(0.08, 0.12, "01-16"), (0.14, 0.22, "VCH000402"), (0.89, 0.94, "100.00")])
+        + _mk_band(0.36, [(0.08, 0.12, "01-17"), (0.14, 0.22, "VCH000403"), (0.89, 0.94, "200.00")])
+        + _mk_band(0.40, [(0.70, 0.85, "TRAVEL TOTALS:"), (0.89, 0.94, "300.00")])
+    )
+    rec_at, meta_at = recover_truncated_table_amounts(all_trunc_one_row_html, at_lines)
+    assert meta_at is not None and meta_at["applied"] is True
+    assert meta_at["recovered_rows"] == 4
+    assert meta_at["issues_before"] == 5 and meta_at["issues_after"] == 1
+    assert meta_at["qa_ok_after"] is False
+    tbl_at = parse_tables_from_text(rec_at)[0]
+    assert all(len(r) == 8 for r in tbl_at.rows)
+    assert tbl_at.rows[3][-2] == "RENT TOTALS:" and tbl_at.rows[3][-1] == ""
+    assert tbl_at.rows[7][-2] == "TRAVEL TOTALS:" and tbl_at.rows[7][-1] == "300.00"
 
 
