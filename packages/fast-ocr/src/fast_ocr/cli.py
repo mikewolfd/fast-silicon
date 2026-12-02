@@ -240,6 +240,16 @@ def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool 
         default=16,
         help="Batch size for multi-image/PDF batched VLM & parallel ANE routing (default: 16)",
     )
+    p.add_argument(
+        "--detect-packets",
+        action="store_true",
+        help="Enable opt-in zero-MLX structural PDF packet boundary detection metadata",
+    )
+    p.add_argument(
+        "--no-strip-headers-footers",
+        action="store_true",
+        help="Disable single-page and cross-page running header/footer stripping (preserves printed page codes)",
+    )
 
 
 def _build_ocr_from_args(args: argparse.Namespace, *, backend_override: str | None = None) -> FastOCR:
@@ -272,6 +282,8 @@ def _build_ocr_from_args(args: argparse.Namespace, *, backend_override: str | No
         low_confidence_escape=(True if bool(getattr(args, "low_confidence_escape", False)) else None),
         draft_k=int(args.draft_k),
         max_tokens=int(args.max_tokens),
+        strip_headers_footers=not bool(getattr(args, "no_strip_headers_footers", False)),
+        detect_packets=bool(getattr(args, "detect_packets", False)),
         memory_limit_gb=getattr(args, "memory_limit_gb", None),
         cache_limit_gb=getattr(args, "cache_limit_gb", None),
     )

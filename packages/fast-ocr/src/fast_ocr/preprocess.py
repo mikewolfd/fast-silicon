@@ -685,6 +685,344 @@ def strip_running_headers_footers(
     return "\n".join(kept)
 
 
+_MULTIPAGE_SECTION_TITLE_RE = re.compile(
+    r"^(?:(?:section|chapter|part|article|appendix|table|figure|fig\.|schedule|exhibit|attachment|enclosure)\b"
+    r"|\d+(?:\.\d+)*\.?\s+\S)",
+    re.IGNORECASE,
+)
+_MULTIPAGE_HTML_TBL_PREFIXES = (
+    "<table",
+    "</table",
+    "<thead",
+    "</thead",
+    "<tbody",
+    "</tbody",
+    "<tr",
+    "</tr",
+    "<th",
+    "</th",
+    "<td",
+    "</td",
+    "<img",
+)
+
+
+def _extract_multipage_spatial_edge_norms(
+    vision_lines: Sequence[OCRLine],
+    *,
+    line_rotation_cw: int = 0,
+) -> tuple[set[str], set[str]]:
+    """Extract normalized top/bottom spatial margin band texts for cross-page repetition matching.
+
+    Rejects large-font display titles (`max_h >= 1.35 * med_h`) and multi-column table header bands
+    (`>= 3` horizontally separated cells) so titles and repeated table headers are never stripped.
+    """
+    if not vision_lines:
+        return set(), set()
+    rot = int(line_rotation_cw) % 360
+    oriented: list[OCRLine] = []
+    for ln in vision_lines:
+        txt = strip_invisible(str(getattr(ln, "text", "") or "")).strip()
+        if not txt:
+            continue
+        b = getattr(ln, "box", None)
+        if b is None:
+            continue
+        clipped = clip_box(b)
+        if clipped is None:
+            continue
+        rx0, ry0, rx1, ry1 = rotate_box_normalized(clipped, rot)
+        oriented.append(OCRLine(text=txt, box=OCRBox(rx0, ry0, rx1, ry1), confidence=float(getattr(ln, "confidence", 1.0))))
+    if len(oriented) < 3:
+        return set(), set()
+
+    heights = [max(0.004, ln.box.y1 - ln.box.y0) for ln in oriented]
+    med_h = float(np.median(np.asarray(heights, dtype=np.float32)))
+    min_y = min(ln.box.y0 for ln in oriented)
+    max_y = max(ln.box.y1 for ln in oriented)
+    span_y = max_y - min_y
+    if span_y < 0.20:
+        return set(), set()
+
+    oriented.sort(key=lambda ln: (0.5 * (ln.box.y0 + ln.box.y1), ln.box.x0))
+    bands: list[list[OCRLine]] = []
+    for ln in oriented:
+        cy = 0.5 * (ln.box.y0 + ln.box.y1)
+        if bands:
+            anchor = bands[-1][0]
+            acy = 0.5 * (anchor.box.y0 + anchor.box.y1)
+            y_tol = max(0.008, 0.55 * min(max(0.004, anchor.box.height), max(0.004, ln.box.height)))
+            if abs(cy - acy) <= y_tol:
+                bands[-1].append(ln)
+                continue
+        bands.append([ln])
+    if len(bands) < 3:
+        return set(), set()
+
+    for band in bands:
+        band.sort(key=lambda ln: ln.box.x0)
+
+    def _band_ok_for_multipage(band: Sequence[OCRLine]) -> bool:
+        max_h = max(ln.box.height for ln in band)
+        if max_h >= 1.35 * med_h:
+            return False
+        if len(band) >= 3:
+            sep_cells = sum(1 for j in range(1, len(band)) if band[j].box.x0 > band[j - 1].box.x1 + 0.015) + 1
+            if sep_cells >= 3:
+                return False
+        return True
+
+    top_norms: set[str] = set()
+    bot_norms: set[str] = set()
+    top_limit_y = max(0.16, min_y + 0.16 * span_y)
+    for bi in range(min(2, len(bands) - 1)):
+        by1 = max(ln.box.y1 for ln in bands[bi])
+        if by1 > top_limit_y:
+            break
+        if _band_ok_for_multipage(bands[bi]):
+            joined = _norm_hf_cmp(" ".join(ln.text for ln in bands[bi]))
+            if joined:
+                top_norms.add(joined)
+            for ln in bands[bi]:
+                sn = _norm_hf_cmp(ln.text)
+                if sn:
+                    top_norms.add(sn)
+
+    bot_limit_y = min(0.84, max_y - 0.16 * span_y)
+    for bi in range(len(bands) - 1, max(0, len(bands) - 3), -1):
+        by0 = min(ln.box.y0 for ln in bands[bi])
+        if by0 < bot_limit_y:
+            break
+        if _band_ok_for_multipage(bands[bi]):
+            joined = _norm_hf_cmp(" ".join(ln.text for ln in bands[bi]))
+            if joined:
+                bot_norms.add(joined)
+            for ln in bands[bi]:
+                sn = _norm_hf_cmp(ln.text)
+                if sn:
+                    bot_norms.add(sn)
+
+    return top_norms, bot_norms
+
+
+def _build_hf_protected_mask(lines: Sequence[str]) -> tuple[list[bool], list[bool]]:
+    """Return `(protected_mask, table_line_mask)` for a page split into lines."""
+    n = len(lines)
+    protected = [False] * n
+    is_table = [False] * n
+    in_fence: tuple[str, int] | None = None
+    in_math = False
+    for i, raw in enumerate(lines):
+        st = raw.strip()
+        if st.startswith(("```", "~~~")):
+            marker = "```" if st.startswith("```") else "~~~"
+            if in_fence is None:
+                in_fence = (marker, len(st) - len(st.lstrip(marker[0])))
+            elif marker == in_fence[0] and st.strip(marker[0]).strip() == "":
+                in_fence = None
+            protected[i] = True
+            continue
+        if in_fence is not None:
+            protected[i] = True
+            continue
+        if st.startswith("$$") or st.startswith(r"\[") or st.endswith(r"\]"):
+            if st == "$$" or (st.startswith("$$") and not st[2:].rstrip().endswith("$$")):
+                in_math = not in_math
+            protected[i] = True
+            continue
+        if in_math:
+            protected[i] = True
+            continue
+        if st.startswith("|") or "|" in st or st.lower().startswith(_MULTIPAGE_HTML_TBL_PREFIXES):
+            protected[i] = True
+            is_table[i] = True
+            continue
+        if _EQUATION_NUM_ONLY_RE.match(st) or (
+            ("\\frac" in st or "\\sum" in st or "\\int" in st or "=" in st) and not _is_hf_boilerplate_line(st)
+        ):
+            protected[i] = True
+    return protected, is_table
+
+
+def _clean_hf_edge_line(raw_line: str) -> str:
+    s = strip_invisible(raw_line).strip()
+    while True:
+        nxt = _MD_DECOR_EDGE_RE.sub("", s).strip()
+        if nxt == s:
+            break
+        s = nxt
+    return s.strip("*_`~").strip()
+
+
+def _is_eligible_multipage_hf_text(clean: str, norm: str) -> bool:
+    """Return True iff `clean` can safely participate in cross-page running header/footer matching."""
+    if not clean or not norm or len(clean) > 160 or "|" in clean:
+        return False
+    if sum(1 for c in clean if c.isalpha()) < 4:
+        return False
+    if len(re.split(r"\s{3,}", clean)) >= 3:
+        return False
+    if _MULTIPAGE_SECTION_TITLE_RE.match(clean):
+        return False
+    return True
+
+
+def strip_multipage_headers_footers(
+    pages: Sequence[str],
+    *,
+    vision_lines_by_page: Sequence[Sequence[OCRLine] | None] | None = None,
+    min_pages: int = 3,
+    min_fraction: float = 0.5,
+) -> list[str]:
+    """Strip unnumbered running headers and footers repeated across a multi-page document.
+
+    Matches normalized top/bottom edge lines repeated on `>= min_pages` pages or `>= min_fraction`
+    of pages (strictly no-op when `len(pages) < 3`). Guards against stripping repeated table headers
+    (`<table>`, `<thead>`, GFM pipes, multi-column headers, captions preceding tables), numbered or
+    structural section titles, large-font display titles (when spatial boxes are available), and
+    unique printed page codes. Never empties a non-empty page.
+    """
+    n_pages = len(pages)
+    if n_pages < 3:
+        return list(pages)
+
+    parsed_lines: list[list[str]] = []
+    ne_by_page: list[list[int]] = []
+    prot_by_page: list[list[bool]] = []
+    tbl_by_page: list[list[bool]] = []
+    spatial_by_page: list[tuple[set[str], set[str]] | None] = []
+
+    top_counts: dict[str, int] = {}
+    bot_counts: dict[str, int] = {}
+
+    for p_idx, page_text in enumerate(pages):
+        lines = (page_text or "").replace("\r\n", "\n").replace("\r", "\n").splitlines()
+        parsed_lines.append(lines)
+        ne = [i for i, raw in enumerate(lines) if raw.strip()]
+        ne_by_page.append(ne)
+        prot, is_tbl = _build_hf_protected_mask(lines)
+        prot_by_page.append(prot)
+        tbl_by_page.append(is_tbl)
+
+        vlines = (
+            vision_lines_by_page[p_idx]
+            if (vision_lines_by_page is not None and p_idx < len(vision_lines_by_page))
+            else None
+        )
+        sp_pair = _extract_multipage_spatial_edge_norms(vlines) if vlines else None
+        spatial_by_page.append(sp_pair)
+
+        if len(ne) <= 1:
+            continue
+
+        page_top_seen: set[str] = set()
+        for pos, idx in enumerate(ne[:2]):
+            if prot[idx]:
+                break
+            # Guard captions/column headers immediately preceding a table
+            next_ne = ne[pos + 1] if (pos + 1 < len(ne)) else None
+            if next_ne is not None and is_tbl[next_ne]:
+                break
+            clean = _clean_hf_edge_line(lines[idx])
+            norm = _norm_hf_cmp(clean)
+            if not _is_eligible_multipage_hf_text(clean, norm):
+                break
+            if sp_pair is not None and not _matches_spatial_candidate(norm, sp_pair[0]):
+                break
+            page_top_seen.add(norm)
+        for norm in page_top_seen:
+            top_counts[norm] = top_counts.get(norm, 0) + 1
+
+        page_bot_seen: set[str] = set()
+        for idx in reversed(ne[-2:]):
+            if prot[idx]:
+                break
+            clean = _clean_hf_edge_line(lines[idx])
+            norm = _norm_hf_cmp(clean)
+            if not _is_eligible_multipage_hf_text(clean, norm):
+                break
+            if sp_pair is not None and not _matches_spatial_candidate(norm, sp_pair[1]):
+                break
+            page_bot_seen.add(norm)
+        for norm in page_bot_seen:
+            bot_counts[norm] = bot_counts.get(norm, 0) + 1
+
+    eff_min_pages = max(2, int(min_pages))
+    eff_min_frac = max(0.0, float(min_fraction))
+    top_repeated = {
+        norm
+        for norm, cnt in top_counts.items()
+        if cnt >= eff_min_pages or (cnt >= 2 and (cnt / float(n_pages)) >= eff_min_frac)
+    }
+    bot_repeated = {
+        norm
+        for norm, cnt in bot_counts.items()
+        if cnt >= eff_min_pages or (cnt >= 2 and (cnt / float(n_pages)) >= eff_min_frac)
+    }
+    if not top_repeated and not bot_repeated:
+        return list(pages)
+
+    out_pages: list[str] = []
+    for p_idx, page_text in enumerate(pages):
+        lines = parsed_lines[p_idx]
+        ne = ne_by_page[p_idx]
+        if len(ne) <= 1:
+            out_pages.append(page_text)
+            continue
+        prot = prot_by_page[p_idx]
+        is_tbl = tbl_by_page[p_idx]
+        sp_pair = spatial_by_page[p_idx]
+        drop_mask = [False] * len(lines)
+
+        for pos, idx in enumerate(ne[:2]):
+            if prot[idx]:
+                break
+            next_ne = ne[pos + 1] if (pos + 1 < len(ne)) else None
+            if next_ne is not None and is_tbl[next_ne]:
+                break
+            clean = _clean_hf_edge_line(lines[idx])
+            norm = _norm_hf_cmp(clean)
+            if not _is_eligible_multipage_hf_text(clean, norm):
+                break
+            if sp_pair is not None and not _matches_spatial_candidate(norm, sp_pair[0]):
+                break
+            if norm in top_repeated:
+                drop_mask[idx] = True
+            else:
+                break
+
+        for idx in reversed(ne[-2:]):
+            if drop_mask[idx]:
+                continue
+            if prot[idx]:
+                break
+            clean = _clean_hf_edge_line(lines[idx])
+            norm = _norm_hf_cmp(clean)
+            if not _is_eligible_multipage_hf_text(clean, norm):
+                break
+            if sp_pair is not None and not _matches_spatial_candidate(norm, sp_pair[1]):
+                break
+            if norm in bot_repeated:
+                drop_mask[idx] = True
+            else:
+                break
+
+        if not any(drop_mask):
+            out_pages.append(page_text)
+            continue
+        kept = [raw for i, raw in enumerate(lines) if not drop_mask[i]]
+        if not any(ln.strip() for ln in kept):
+            out_pages.append(page_text)
+            continue
+        while kept and not kept[0].strip():
+            kept.pop(0)
+        while kept and not kept[-1].strip():
+            kept.pop()
+        out_pages.append("\n".join(kept))
+
+    return out_pages
+
+
 def normalize_faded_scan_image(
     source: str | Path | Image.Image | np.ndarray,
     *,
@@ -1019,6 +1357,116 @@ def _count_pdf_page_paths(page: object) -> int:
         return sum(1 for _ in objs)
     except Exception:
         return 0
+
+
+def _resolve_pdf_page_box(page: object, width_pt: float, height_pt: float) -> tuple[float, float, float, float] | None:
+    """Resolve `(left, bottom, right, top)` PDFium page bounds cleanly across API versions and rotations."""
+    get_bbox = getattr(page, "get_bbox", None)
+    if callable(get_bbox):
+        try:
+            bl, bb, br, bt = get_bbox()
+            bl_f, bb_f, br_f, bt_f = float(bl), float(bb), float(br), float(bt)
+            if (
+                math.isfinite(bl_f)
+                and math.isfinite(bb_f)
+                and math.isfinite(br_f)
+                and math.isfinite(bt_f)
+                and br_f > bl_f
+                and bt_f > bb_f
+            ):
+                return (bl_f, bb_f, br_f, bt_f)
+        except Exception:
+            pass
+    w_f = float(width_pt)
+    h_f = float(height_pt)
+    if not (math.isfinite(w_f) and math.isfinite(h_f) and w_f > 0.0 and h_f > 0.0):
+        return None
+    rot = 0
+    get_rot = getattr(page, "get_rotation", None)
+    if callable(get_rot):
+        try:
+            rot = int(get_rot()) % 360
+        except Exception:
+            rot = 0
+    return (0.0, 0.0, h_f, w_f) if rot in (90, 270) else (0.0, 0.0, w_f, h_f)
+
+
+def extract_pdf_horizontal_dividers(
+    pdf_path: str | Path,
+    *,
+    page_indices: Sequence[int] | None = None,
+    max_height_frac: float = 0.015,
+    min_width_frac: float = 0.45,
+) -> list[list[dict[str, Any]]]:
+    """Extract normalized horizontal vector divider rules per PDF page via `pypdfium2` path bounds.
+
+    Fail-safe: returns empty divider lists if `pdf_path` cannot be opened or path bounds are unavailable.
+    """
+    fallback_len = len(page_indices) if page_indices is not None else 0
+    try:
+        import pypdfium2 as pdfium
+        import pypdfium2.raw as pdfium_raw
+
+        doc = pdfium.PdfDocument(str(Path(pdf_path).expanduser()))
+    except Exception:
+        return [[] for _ in range(fallback_len)]
+
+    try:
+        n_pages = len(doc)
+        indices = list(range(n_pages)) if page_indices is None else [int(i) for i in page_indices]
+        out: list[list[dict[str, Any]]] = []
+        max_h = max(0.0, float(max_height_frac))
+        min_w = max(0.0, float(min_width_frac))
+        for idx in indices:
+            if idx < 0 or idx >= n_pages:
+                out.append([])
+                continue
+            page = doc[idx]
+            try:
+                w_pt, h_pt = page.get_size()
+                page_box = _resolve_pdf_page_box(page, float(w_pt), float(h_pt))
+                if page_box is None:
+                    out.append([])
+                    continue
+                bx0, by0, bx1, by1 = page_box
+                bw = bx1 - bx0
+                bh = by1 - by0
+                if bw <= 0.0 or bh <= 0.0:
+                    out.append([])
+                    continue
+                seen: set[tuple[float, float, float]] = set()
+                divs: list[dict[str, Any]] = []
+                objs = page.get_objects(filter=[pdfium_raw.FPDF_PAGEOBJ_PATH])  # type: ignore[attr-defined]
+                for obj in objs:
+                    raw_bounds = _get_pdf_obj_bounds(obj, pdfium_raw)
+                    if raw_bounds is None:
+                        continue
+                    l, b, r, t = _transform_bounds_through_containers(obj, raw_bounds)
+                    if not (math.isfinite(l) and math.isfinite(b) and math.isfinite(r) and math.isfinite(t)):
+                        continue
+                    nx0 = max(0.0, min(1.0, (min(l, r) - bx0) / bw))
+                    nx1 = max(0.0, min(1.0, (max(l, r) - bx0) / bw))
+                    ny0 = max(0.0, min(1.0, 1.0 - (max(b, t) - by0) / bh))
+                    ny1 = max(0.0, min(1.0, 1.0 - (min(b, t) - by0) / bh))
+                    if (ny1 - ny0) <= max_h and (nx1 - nx0) >= min_w:
+                        cy = round(0.5 * (ny0 + ny1), 4)
+                        sx0 = round(nx0, 4)
+                        sx1 = round(nx1, 4)
+                        key = (cy, sx0, sx1)
+                        if key not in seen:
+                            seen.add(key)
+                            divs.append({"y": cy, "x_span": [sx0, sx1]})
+                divs.sort(key=lambda d: (d["y"], d["x_span"][0]))
+                out.append(divs)
+            except Exception:
+                out.append([])
+            finally:
+                page.close()
+        return out
+    except Exception:
+        return [[] for _ in range(fallback_len)]
+    finally:
+        doc.close()
 
 
 def _garbled_text_ratio(text: str) -> float:

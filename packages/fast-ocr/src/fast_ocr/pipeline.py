@@ -32,16 +32,20 @@ from .markdown_struct import (
     canonicalize_markdown,
     validate_markdown,
 )
+from .packet_boundaries import detect_pdf_packet_boundaries
 from .preprocess import (
     DEFAULT_MAX_PDF_PIXELS,
     RenderedPDFPage,
+    _is_standalone_page_number_line,
     check_text_hygiene,
     extract_native_pdf_text,
+    extract_pdf_horizontal_dividers,
     load_image,
     normalize_faded_scan_image,
     render_pdf_pages,
     rotate_image_cw,
     strip_invisible,
+    strip_multipage_headers_footers,
     strip_running_headers_footers,
 )
 from .region_router import (
@@ -381,6 +385,9 @@ def _format_native_pdf_markdown(raw_text: str, *, table_mode: MarkdownTableMode 
             _flush_para()
             norm_item = re.sub(r"^[•·*]\s+", "- ", stripped)
             blocks.append([norm_item])
+        elif _is_standalone_page_number_line(stripped):
+            _flush_para()
+            blocks.append([stripped])
         elif _is_likely_native_heading(stripped, prev_blank=prev_blank, next_blank=next_blank):
             _flush_para()
             prefix = "#" if heading_count == 0 and not blocks else "##"
@@ -554,6 +561,7 @@ class AutoOCRPipeline:
         low_confidence_escape: bool | None = None,
         confidence_escalate_dpi: int | None = None,
         confidence_escalate_threshold: float = -0.15,
+        detect_packets: bool = False,
     ) -> None:
         if backend not in _VALID_BACKENDS:
             raise ValueError(f"Unsupported backend {backend!r}; expected one of {sorted(_VALID_BACKENDS)}")
@@ -609,6 +617,7 @@ class AutoOCRPipeline:
             else None
         )
         self.confidence_escalate_threshold: float = float(confidence_escalate_threshold)
+        self.detect_packets: bool = bool(detect_packets)
 
         self._vision: Any | None = vision_ocr
         self._ovis: Any | None = ovis_engine
@@ -1514,7 +1523,7 @@ class AutoOCRPipeline:
         validation = None
         if output_format == "markdown":
             rendered = _format_native_pdf_markdown(raw_text, table_mode=table_mode)
-            if self.strip_headers_footers and len([ln for ln in rendered.splitlines() if ln.strip()]) >= 3:
+            if self.strip_headers_footers and len([ln for ln in rendered.splitlines() if ln.strip()]) >= 2:
                 rendered = strip_running_headers_footers(rendered, vision_lines=ordered_lines)
             validation = validate_markdown(rendered, allow_html_tables=(table_mode == "html"))
         else:
@@ -1825,6 +1834,83 @@ class AutoOCRPipeline:
 
         return [by_page[idx] for idx in low_idxs]
 
+    def _postprocess_pdf_results(
+        self,
+        pdf_path: str | Path,
+        results: Sequence[OCRResult],
+        *,
+        output_format: OutputFormat,
+        table_mode: MarkdownTableMode,
+        detect_packets: bool,
+    ) -> list[OCRResult]:
+        """Apply document-level cross-page header/footer stripping, per-page hygiene, and opt-in packet metadata."""
+        if not results:
+            return []
+
+        out = list(results)
+        # Preserve pre-stripped text for packet page-number reset detection even when headers/footers are stripped.
+        pre_stripped_pages = [r.raw_text or r.text for r in out]
+
+        # 1. Cross-page running header/footer stripping (strictly skipped when strip_headers_footers=False)
+        if self.strip_headers_footers and output_format == "markdown" and len(out) >= 3:
+            stripped_texts = strip_multipage_headers_footers(
+                [r.text for r in out],
+                vision_lines_by_page=[r.lines if r.lines else None for r in out],
+            )
+            for pos, (res, new_txt) in enumerate(zip(out, stripped_texts)):
+                if new_txt != res.text:
+                    meta = dict(res.metadata)
+                    meta["multipage_hf_stripped"] = True
+                    val = validate_markdown(new_txt, allow_html_tables=(table_mode == "html"))
+                    out[pos] = replace(res, text=new_txt, markdown_validation=val, metadata=meta)
+
+        # 2. Opt-in structural PDF packet boundary detection (zero MLX, fail-safe PDFium divider scan)
+        packet_meta_by_pos: list[dict[str, Any]] | None = None
+        if detect_packets:
+            req_indices = [int(r.page_index) for r in out]
+            divs = extract_pdf_horizontal_dividers(pdf_path, page_indices=req_indices)
+            if len(divs) != len(out):
+                divs = [[] for _ in out]
+            decision = detect_pdf_packet_boundaries(pre_stripped_pages, horizontal_dividers=divs)
+            mapped_cands = [
+                {
+                    "page_index": int(out[c.page_index].page_index) if 0 <= c.page_index < len(out) else int(c.page_index),
+                    "kind": c.kind,
+                    "score": round(float(c.score), 4),
+                    "detail": c.detail,
+                }
+                for c in decision.candidates
+            ]
+            boundary_pages = sorted({int(c["page_index"]) for c in mapped_cands})
+            packet_meta_by_pos = []
+            for pos, res in enumerate(out):
+                pg_idx = int(res.page_index)
+                pg_cands = [c for c in mapped_cands if int(c["page_index"]) == pg_idx]
+                packet_meta_by_pos.append(
+                    {
+                        "is_packet": bool(decision.is_packet),
+                        "score": round(float(decision.score), 4),
+                        "cohesive_guard": decision.cohesive_guard,
+                        "candidates": mapped_cands,
+                        "boundary_pages": boundary_pages,
+                        "is_boundary_page": bool(pg_cands),
+                        "page_candidates": pg_cands,
+                        "horizontal_dividers": divs[pos],
+                        "min_lex_cos": decision.min_lex_cos,
+                        "max_lex_drop": decision.max_lex_drop,
+                    }
+                )
+
+        # 3. Attach per-page text_hygiene status (and packet_detection when requested)
+        final_out: list[OCRResult] = []
+        for pos, res in enumerate(out):
+            meta = dict(res.metadata)
+            meta["text_hygiene"] = check_text_hygiene(res.text, min_alpha_chars=1).to_dict()
+            if packet_meta_by_pos is not None:
+                meta["packet_detection"] = packet_meta_by_pos[pos]
+            final_out.append(replace(res, metadata=meta))
+        return final_out
+
     def ocr_pdf(
         self,
         pdf_path: str | Path,
@@ -1837,6 +1923,7 @@ class AutoOCRPipeline:
         batch_size: int = 16,
         use_native_text: bool | None = None,
         max_pixels: int | None = DEFAULT_MAX_PDF_PIXELS,
+        detect_packets: bool | None = None,
     ) -> list[OCRResult]:
         """OCR a PDF: emit clean native digital pages without rasterizing, then route remaining pages.
 
@@ -1856,10 +1943,13 @@ class AutoOCRPipeline:
                 to explicitly disable Tier-0 native bypass and force visual OCR even on clean
                 born-digital PDFs.
             max_pixels: Optional adaptive render pixel budget cap per page.
+            detect_packets: Optional override for opt-in structural PDF packet boundary detection
+                (defaults to `self.detect_packets`).
         """
         fmt = output_format or self.output_format
         tmode = table_mode or self.table_mode
         check_native = (self.backend == "auto") if use_native_text is None else bool(use_native_text)
+        eff_detect_packets = self.detect_packets if detect_packets is None else bool(detect_packets)
 
         if check_native:
             t0 = time.perf_counter()
@@ -1980,9 +2070,15 @@ class AutoOCRPipeline:
                 ):
                     ordered_results[res.page_index] = res
 
-            return [ordered_results[idx] for idx in ordered_indices]
+            return self._postprocess_pdf_results(
+                pdf_path,
+                [ordered_results[idx] for idx in ordered_indices],
+                output_format=fmt,
+                table_mode=tmode,
+                detect_packets=eff_detect_packets,
+            )
 
-        return self._run_raster_pdf_pages(
+        raster_results = self._run_raster_pdf_pages(
             pdf_path,
             dpi=int(dpi),
             triage_dpi=triage_dpi,
@@ -1991,6 +2087,13 @@ class AutoOCRPipeline:
             table_mode=tmode,
             batch_size=batch_size,
             max_pixels=max_pixels,
+        )
+        return self._postprocess_pdf_results(
+            pdf_path,
+            raster_results,
+            output_format=fmt,
+            table_mode=tmode,
+            detect_packets=eff_detect_packets,
         )
 
     def ocr_parquet(

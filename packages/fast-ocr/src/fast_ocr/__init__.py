@@ -26,6 +26,11 @@ from .numeric_recovery import (
     extract_normalized_numbers,
     find_filtered_missing_numbers,
 )
+from .packet_boundaries import (
+    PacketBoundaryCandidate,
+    PacketBoundaryDecision,
+    detect_pdf_packet_boundaries,
+)
 from .paths import (
     DEFAULT_OVIS_GFM_REPO,
     DEFAULT_OVIS_REPO,
@@ -38,7 +43,16 @@ from .paths import (
     resolve_v7final_local_dir,
 )
 from .pipeline import AutoOCRPipeline, FastOCR, ocr_parquet
-from .preprocess import normalize_faded_scan_image, strip_running_headers_footers
+from .preprocess import (
+    HygieneResult,
+    check_text_hygiene,
+    clip_box,
+    extract_pdf_horizontal_dividers,
+    normalize_faded_scan_image,
+    strip_invisible,
+    strip_multipage_headers_footers,
+    strip_running_headers_footers,
+)
 from .region_router import (
     REGION_CROP_MIN_PIXELS,
     REGION_FORMULA_PROMPT,
@@ -76,6 +90,7 @@ __all__ = [
     "FastOCR",
     "FastOvisOCREngine",
     "FastQwen35VisionModel",
+    "HygieneResult",
     "MarkdownTableMode",
     "MarkdownValidation",
     "OCRBackend",
@@ -88,6 +103,8 @@ __all__ = [
     "OCRResult",
     "OCRTimings",
     "OutputFormat",
+    "PacketBoundaryCandidate",
+    "PacketBoundaryDecision",
     "PageAnalysis",
     "PageSegment",
     "Qwen35VisionConfig",
@@ -99,15 +116,19 @@ __all__ = [
     "align_json_values_to_lines",
     "build_ordered_pld_corpus",
     "canonicalize_markdown",
+    "check_text_hygiene",
     "check_zoom_append_guard",
+    "clip_box",
     "compute_adaptive_max_pixels",
     "compute_missing_numeric_crop_box_px",
     "compute_missing_numeric_crop_boxes_px",
     "deskew_document_image",
     "detect_document_quad",
+    "detect_pdf_packet_boundaries",
     "estimate_visual_tokens",
     "extract_escalation_regions",
     "extract_normalized_numbers",
+    "extract_pdf_horizontal_dividers",
     "find_filtered_missing_numbers",
     "is_likely_camera_photo",
     "merge_region_markdown",
@@ -120,6 +141,8 @@ __all__ = [
     "resolve_ocr_model_dir",
     "resolve_ovis3_local_dir",
     "resolve_v7final_local_dir",
+    "strip_invisible",
+    "strip_multipage_headers_footers",
     "strip_running_headers_footers",
     "synthesize_markdown_from_lines",
     "validate_markdown",
