@@ -1,0 +1,454 @@
+{
+  "date": "2026-12-02",
+  "ticket": "REAPO-4",
+  "ticket_id": "fs-cl4o",
+  "measured_commit": "d186030",
+  "model_repo": "mlx-community/Qwen3.5-4B-OptiQ-4bit",
+  "model_snapshot_sha": "4d4b423e71999777417dd587f429c9ad06e15dc0",
+  "model_preset": "4b-optiq",
+  "verdict": "KILL",
+  "decision_summary": {
+    "single_turn_bfcl_v3": "KILL / NO_OP (non-termination 0.00% llguidance ON, 0.67% OFF; both < 1% threshold)",
+    "multistep_saturated_max_steps_3": "CONFOUNDED (max_steps=3 == target_chunks=3 requires >= 4 steps to read 3 chunks + submit, forcing 48/48 baseline saturation with early_terminating_count=0)",
+    "multistep_unconfounded_max_steps_5": "KILL (baseline non-termination 0.00% [0/48] < 1% threshold; completion/validity gain +0.00 pp < +2.00 pp threshold; grounded_field_f1 +1.35 pp [0.9268 -> 0.9403], 95% CI [0.0019, 0.0251])",
+    "action": "Dropped tool_budget.py, test_tool_budget_cpu.py, and bench_reapo4_tool_budget_m5.py; archived reproducible KILL receipt only."
+  },
+  "env": {
+    "brand": "Apple M5",
+    "chip_family": "M5",
+    "hw_model": "Mac17,2",
+    "macos_version": "27.2.1",
+    "macos_build": "26B131",
+    "xcode_sdk_version": "27.2",
+    "python_version": "3.13.18",
+    "mlx_version": "0.32.5",
+    "mlx_architecture": "applegpu_g17g",
+    "gpu_family": "Apple10",
+    "gpu_cores": 10,
+    "ane_cores": 16,
+    "cpu_cores": 10,
+    "cpu_topology": "4 Super + 6 Efficiency",
+    "mem_gb": 24,
+    "thunderbolt": "TB4",
+    "supports_apple10_nax": true,
+    "supports_metal4_bf16": true,
+    "supports_placement_sparse": true,
+    "mlx_enable_tf32": true,
+    "mlx_enable_tf32_env": null,
+    "mlx_metal_no_nax": false
+  },
+  "part1_bfcl_v3_single_turn": {
+    "settings": {
+      "enable_thinking": false,
+      "temperature": 0.0,
+      "max_tokens": 384,
+      "batch_size": 16,
+      "max_steps": 3,
+      "target_chunks": 3,
+      "n_multi": 48,
+      "bfcl_per_split": 30,
+      "local_files_only": true,
+      "lockfile_sha256": "ff085dcb74c47c7fec3aeba202bee75fcfa3d946cbe133e0d2854e3f2d18bfff"
+    },
+    "n_items": 150,
+    "modes": {
+      "llg_on": {
+        "llguidance": true,
+        "wall_sec": 70.1419,
+        "n_items": 150,
+        "n_valid": 150,
+        "non_termination_count": 0,
+        "non_termination_rate": 0.0,
+        "finish_length_count": 0,
+        "parse_failure_count": 0,
+        "overall_ast_acc": 0.84,
+        "abstention_acc": 0.866667,
+        "split_accuracy": {
+          "irrelevance": 0.866667,
+          "live_multiple": 0.733333,
+          "multiple": 0.9,
+          "parallel_multiple": 0.733333,
+          "simple": 0.966667
+        },
+        "repeat_loop_count": 0,
+        "telemetry": {
+          "mlx_peak_gb": 6.6602,
+          "phys_footprint_gb": 5.5156,
+          "peak_footprint_gb": 7.6636,
+          "combined_with_model_mapped_gb": 5.5156
+        }
+      },
+      "llg_off": {
+        "llguidance": false,
+        "wall_sec": 75.4802,
+        "n_items": 150,
+        "n_valid": 149,
+        "non_termination_count": 1,
+        "non_termination_rate": 0.006667,
+        "finish_length_count": 0,
+        "parse_failure_count": 1,
+        "overall_ast_acc": 0.88,
+        "abstention_acc": 0.866667,
+        "split_accuracy": {
+          "irrelevance": 0.866667,
+          "live_multiple": 0.8,
+          "multiple": 0.933333,
+          "parallel_multiple": 0.8,
+          "simple": 1.0
+        },
+        "repeat_loop_count": 0,
+        "telemetry": {
+          "mlx_peak_gb": 6.66,
+          "phys_footprint_gb": 5.5161,
+          "peak_footprint_gb": 7.6897,
+          "combined_with_model_mapped_gb": 5.5161
+        }
+      }
+    }
+  },
+  "part2a_multistep_saturated_max_steps_3": {
+    "settings": {
+      "enable_thinking": false,
+      "temperature": 0.0,
+      "max_tokens": 384,
+      "batch_size": 16,
+      "max_steps": 3,
+      "target_chunks": 3,
+      "n_multi": 48,
+      "bfcl_per_split": 30,
+      "local_files_only": true,
+      "lockfile_sha256": "ff085dcb74c47c7fec3aeba202bee75fcfa3d946cbe133e0d2854e3f2d18bfff"
+    },
+    "order": [
+      "A_off_1",
+      "B_on_1",
+      "B_on_2",
+      "A_off_2"
+    ],
+    "n_items": 48,
+    "max_steps": 3,
+    "target_chunks": 3,
+    "arms": {
+      "A_off_1": {
+        "force_final_tool_on_budget": false,
+        "wall_sec": 81.7212,
+        "metrics": {
+          "n_items": 48,
+          "terminated_count": 0,
+          "non_termination_count": 48,
+          "completion_rate": 0.0,
+          "non_termination_rate": 1.0,
+          "valid_schema_count": 0,
+          "valid_schema_rate": 0.0,
+          "grounded_field_f1": 0.0,
+          "early_terminating_count": 0,
+          "forced_final_triggers": 0,
+          "forced_final_recovered_valid": 0,
+          "avg_steps": 3.0,
+          "total_prompt_tokens": 113711,
+          "total_completion_tokens": 2064
+        },
+        "telemetry": {
+          "mlx_peak_gb": 6.6238,
+          "phys_footprint_gb": 5.5814,
+          "peak_footprint_gb": 7.6897,
+          "combined_with_model_mapped_gb": 5.5814
+        }
+      },
+      "B_on_1": {
+        "force_final_tool_on_budget": true,
+        "wall_sec": 98.486,
+        "metrics": {
+          "n_items": 48,
+          "terminated_count": 48,
+          "non_termination_count": 0,
+          "completion_rate": 1.0,
+          "non_termination_rate": 0.0,
+          "valid_schema_count": 48,
+          "valid_schema_rate": 1.0,
+          "grounded_field_f1": 0.772131,
+          "early_terminating_count": 0,
+          "forced_final_triggers": 48,
+          "forced_final_recovered_valid": 48,
+          "avg_steps": 3.0,
+          "total_prompt_tokens": 115247,
+          "total_completion_tokens": 7525
+        },
+        "telemetry": {
+          "mlx_peak_gb": 6.6238,
+          "phys_footprint_gb": 4.5107,
+          "peak_footprint_gb": 7.6897,
+          "combined_with_model_mapped_gb": 4.5107
+        }
+      },
+      "B_on_2": {
+        "force_final_tool_on_budget": true,
+        "wall_sec": 98.5104,
+        "metrics": {
+          "n_items": 48,
+          "terminated_count": 48,
+          "non_termination_count": 0,
+          "completion_rate": 1.0,
+          "non_termination_rate": 0.0,
+          "valid_schema_count": 48,
+          "valid_schema_rate": 1.0,
+          "grounded_field_f1": 0.772131,
+          "early_terminating_count": 0,
+          "forced_final_triggers": 48,
+          "forced_final_recovered_valid": 48,
+          "avg_steps": 3.0,
+          "total_prompt_tokens": 115247,
+          "total_completion_tokens": 7525
+        },
+        "telemetry": {
+          "mlx_peak_gb": 6.6238,
+          "phys_footprint_gb": 4.5551,
+          "peak_footprint_gb": 7.6897,
+          "combined_with_model_mapped_gb": 4.5551
+        }
+      },
+      "A_off_2": {
+        "force_final_tool_on_budget": false,
+        "wall_sec": 81.3136,
+        "metrics": {
+          "n_items": 48,
+          "terminated_count": 0,
+          "non_termination_count": 48,
+          "completion_rate": 0.0,
+          "non_termination_rate": 1.0,
+          "valid_schema_count": 0,
+          "valid_schema_rate": 0.0,
+          "grounded_field_f1": 0.0,
+          "early_terminating_count": 0,
+          "forced_final_triggers": 0,
+          "forced_final_recovered_valid": 0,
+          "avg_steps": 3.0,
+          "total_prompt_tokens": 113711,
+          "total_completion_tokens": 2064
+        },
+        "telemetry": {
+          "mlx_peak_gb": 6.6238,
+          "phys_footprint_gb": 5.5807,
+          "peak_footprint_gb": 7.6897,
+          "combined_with_model_mapped_gb": 5.5807
+        }
+      }
+    },
+    "summary": {
+      "baseline_non_termination_rate": 1.0,
+      "completion_rate_off": 0.0,
+      "completion_rate_on": 1.0,
+      "completion_gain_pp": 100.0,
+      "valid_schema_rate_off": 0.0,
+      "valid_schema_rate_on": 1.0,
+      "valid_schema_gain_pp": 100.0,
+      "grounded_field_f1_off": 0.0,
+      "grounded_field_f1_on": 0.772131,
+      "grounded_field_f1_gain_pp": 77.2131,
+      "grounded_field_f1_paired_delta": 0.772131,
+      "grounded_field_f1_paired_se": 0.023678,
+      "grounded_field_f1_paired_ci95": [
+        0.725722,
+        0.818541
+      ],
+      "wall_sec_off_mean": 81.5174,
+      "wall_sec_on_mean": 98.4982,
+      "wall_overhead_ratio": 1.2083,
+      "deterministic_repeat_diffs_off": 0,
+      "deterministic_repeat_diffs_on": 0,
+      "early_terminating_count": 0,
+      "early_terminating_byte_identical_count": 0,
+      "early_terminating_regressions": 0,
+      "mismatch_indices": []
+    },
+    "gate": {
+      "verdict": "KEEP",
+      "reasons": [],
+      "thresholds": {
+        "min_non_termination_rate": 0.01,
+        "min_gain_pp": 2.0,
+        "max_early_terminating_regressions": 0
+      }
+    }
+  },
+  "part2b_multistep_unconfounded_max_steps_5": {
+    "settings": {
+      "enable_thinking": false,
+      "temperature": 0.0,
+      "max_tokens": 384,
+      "batch_size": 16,
+      "max_steps": 5,
+      "target_chunks": 3,
+      "n_multi": 48,
+      "bfcl_per_split": 30,
+      "local_files_only": true,
+      "lockfile_sha256": "ff085dcb74c47c7fec3aeba202bee75fcfa3d946cbe133e0d2854e3f2d18bfff"
+    },
+    "order": [
+      "A_off_1",
+      "B_on_1",
+      "B_on_2",
+      "A_off_2"
+    ],
+    "n_items": 48,
+    "max_steps": 5,
+    "target_chunks": 3,
+    "arms": {
+      "A_off_1": {
+        "force_final_tool_on_budget": false,
+        "wall_sec": 194.4028,
+        "metrics": {
+          "n_items": 48,
+          "terminated_count": 48,
+          "non_termination_count": 0,
+          "completion_rate": 1.0,
+          "non_termination_rate": 0.0,
+          "valid_schema_count": 48,
+          "valid_schema_rate": 1.0,
+          "grounded_field_f1": 0.926809,
+          "early_terminating_count": 0,
+          "forced_final_triggers": 0,
+          "forced_final_recovered_valid": 0,
+          "avg_steps": 5.0,
+          "total_prompt_tokens": 247526,
+          "total_completion_tokens": 9913
+        },
+        "telemetry": {
+          "mlx_peak_gb": 6.6239,
+          "phys_footprint_gb": 4.1936,
+          "peak_footprint_gb": 7.2247,
+          "combined_with_model_mapped_gb": 4.1936
+        }
+      },
+      "B_on_1": {
+        "force_final_tool_on_budget": true,
+        "wall_sec": 195.5808,
+        "metrics": {
+          "n_items": 48,
+          "terminated_count": 48,
+          "non_termination_count": 0,
+          "completion_rate": 1.0,
+          "non_termination_rate": 0.0,
+          "valid_schema_count": 48,
+          "valid_schema_rate": 1.0,
+          "grounded_field_f1": 0.940301,
+          "early_terminating_count": 0,
+          "forced_final_triggers": 48,
+          "forced_final_recovered_valid": 48,
+          "avg_steps": 5.0,
+          "total_prompt_tokens": 249062,
+          "total_completion_tokens": 9886
+        },
+        "telemetry": {
+          "mlx_peak_gb": 6.6239,
+          "phys_footprint_gb": 4.3665,
+          "peak_footprint_gb": 7.2683,
+          "combined_with_model_mapped_gb": 4.3665
+        }
+      },
+      "B_on_2": {
+        "force_final_tool_on_budget": true,
+        "wall_sec": 192.4478,
+        "metrics": {
+          "n_items": 48,
+          "terminated_count": 48,
+          "non_termination_count": 0,
+          "completion_rate": 1.0,
+          "non_termination_rate": 0.0,
+          "valid_schema_count": 48,
+          "valid_schema_rate": 1.0,
+          "grounded_field_f1": 0.940301,
+          "early_terminating_count": 0,
+          "forced_final_triggers": 48,
+          "forced_final_recovered_valid": 48,
+          "avg_steps": 5.0,
+          "total_prompt_tokens": 249062,
+          "total_completion_tokens": 9886
+        },
+        "telemetry": {
+          "mlx_peak_gb": 6.6239,
+          "phys_footprint_gb": 4.3784,
+          "peak_footprint_gb": 7.3064,
+          "combined_with_model_mapped_gb": 4.3784
+        }
+      },
+      "A_off_2": {
+        "force_final_tool_on_budget": false,
+        "wall_sec": 189.4474,
+        "metrics": {
+          "n_items": 48,
+          "terminated_count": 48,
+          "non_termination_count": 0,
+          "completion_rate": 1.0,
+          "non_termination_rate": 0.0,
+          "valid_schema_count": 48,
+          "valid_schema_rate": 1.0,
+          "grounded_field_f1": 0.926809,
+          "early_terminating_count": 0,
+          "forced_final_triggers": 0,
+          "forced_final_recovered_valid": 0,
+          "avg_steps": 5.0,
+          "total_prompt_tokens": 247526,
+          "total_completion_tokens": 9913
+        },
+        "telemetry": {
+          "mlx_peak_gb": 6.6239,
+          "phys_footprint_gb": 4.3014,
+          "peak_footprint_gb": 7.3064,
+          "combined_with_model_mapped_gb": 4.3014
+        }
+      }
+    },
+    "summary": {
+      "baseline_non_termination_rate": 0.0,
+      "completion_rate_off": 1.0,
+      "completion_rate_on": 1.0,
+      "completion_gain_pp": 0.0,
+      "valid_schema_rate_off": 1.0,
+      "valid_schema_rate_on": 1.0,
+      "valid_schema_gain_pp": 0.0,
+      "grounded_field_f1_off": 0.926809,
+      "grounded_field_f1_on": 0.940301,
+      "grounded_field_f1_gain_pp": 1.3492,
+      "grounded_field_f1_paired_delta": 0.013492,
+      "grounded_field_f1_paired_se": 0.005923,
+      "grounded_field_f1_paired_ci95": [
+        0.001883,
+        0.025101
+      ],
+      "wall_sec_off_mean": 191.9251,
+      "wall_sec_on_mean": 194.0143,
+      "wall_overhead_ratio": 1.0109,
+      "deterministic_repeat_diffs_off": 0,
+      "deterministic_repeat_diffs_on": 0,
+      "early_terminating_count": 0,
+      "early_terminating_byte_identical_count": 0,
+      "early_terminating_regressions": 0,
+      "mismatch_indices": []
+    },
+    "gate": {
+      "verdict": "KILL",
+      "reasons": [
+        "baseline_non_termination_rate=0.0000 < 0.0100 (< 1%)",
+        "completion/validity gain=+0.00 pp < +2.00 pp threshold"
+      ],
+      "thresholds": {
+        "min_non_termination_rate": 0.01,
+        "min_gain_pp": 2.0,
+        "max_early_terminating_regressions": 0
+      }
+    }
+  },
+  "overall_gate": {
+    "verdict": "KILL",
+    "reasons": [
+      "baseline_non_termination_rate=0.0000 < 0.0100 (< 1%)",
+      "completion/validity gain=+0.00 pp < +2.00 pp threshold"
+    ],
+    "thresholds": {
+      "min_non_termination_rate": 0.01,
+      "min_gain_pp": 2.0,
+      "max_early_terminating_regressions": 0
+    }
+  }
+}
