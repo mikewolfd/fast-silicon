@@ -1104,13 +1104,31 @@ def test_space_date_detail_signature_and_vision_band_matching() -> None:
         toks = [_norm_anchor_tokens(b) for b in blobs]
         assert _match_row_to_vision_band(row_no_voucher, bands, blobs, toks, min_band_idx=0) == 0
 
-    # Embedded lookalike '12/01/22' or '101 225' must NOT score as '01 22'.
-    for bad_date_blob in ("12/01/22 P1 ACME 01/04/25 AIRFARE", "101 225 P1 ACME 01/04/25 AIRFARE"):
+    # Embedded lookalike '12/01/22', '101 225', and full service dates '01/22/08' / '01-22-08' must NOT score as '01 22'.
+    for bad_date_blob in (
+        "12/01/22 P1 ACME 01/04/25 AIRFARE",
+        "101 225 P1 ACME 01/04/25 AIRFARE",
+        "01/22/08 P1 ACME 01/04/25 AIRFARE",
+        "01-22-08 P1 ACME 01/04/25 AIRFARE",
+    ):
         lines = _mk_band(0.20, [(0.05, 0.70, bad_date_blob), (0.85, 0.95, "125.00")])
         bands = _cluster_vision_bands(lines)
         blobs = [" ".join(ln.text for ln in b).lower() for b in bands]
         toks = [_norm_anchor_tokens(b) for b in blobs]
         assert _match_row_to_vision_band(row_no_voucher, bands, blobs, toks, min_band_idx=0) is None
+
+    # Wrong-row collision: posting date '01 22' equals another row's service date '01/22/08'.
+    # Band 0 (wrong row with posting date '02-01' and service date '01/22/08') MUST NOT steal the match from Band 1 ('01-22')!
+    row_collision = ("01 22", "P1", "ACME", "01/22/08", "AIRFARE")
+    collision_lines = _mk_band(
+        0.20, [(0.05, 0.70, "02-01 P1 ACME 01/22/08 AIRFARE"), (0.85, 0.95, "999.00")]
+    ) + _mk_band(
+        0.24, [(0.05, 0.70, "01-22 P1 ACME 01/22/08 AIRFARE"), (0.85, 0.95, "125.00")]
+    )
+    c_bands = _cluster_vision_bands(collision_lines)
+    c_blobs = [" ".join(ln.text for ln in b).lower() for b in c_bands]
+    c_toks = [_norm_anchor_tokens(b) for b in c_blobs]
+    assert _match_row_to_vision_band(row_collision, c_bands, c_blobs, c_toks, min_band_idx=0) == 1
 
     # Non-detail row starting with '12 30' must NOT receive a space-date boost in _match_row_to_vision_band().
     pure_prose_6 = ("12 30", "ALPHA BETA", "GAMMA DELTA", "EPSILON ZETA", "SUMMARY")
@@ -1210,6 +1228,26 @@ def test_space_date_widening_recovery_and_unrecovered_subtotal_alignment() -> No
     assert tbl_d.rows[3][-2] == "TRAVEL TOTALS:" and tbl_d.rows[3][-1] == ""  # label-only subtotal stays in col -2
     assert tbl_d.rows[4][-2] == "SUBTOTAL:" and tbl_d.rows[4][-1] == ""  # blank-rightmost subtotal stays in col -2
     assert tbl_d.rows[5][-1] == "SECTION TOTALS: 100.00"  # inline-money total stays in rightmost column
+
+    # Case 4: `<thead><tr><td>...TOTAL AMOUNT</td></tr></thead>` and repeated `<tbody>` header rows keep
+    # `TOTAL AMOUNT` in rightmost col -1 during widening, while unrecovered subtotal rows stay in col -2.
+    td_header_html = (
+        "<table><thead><tr><td>DATE</td><td>CODE</td><td>VOUCHER</td><td>PAYEE</td>"
+        "<td>START</td><td>END</td><td>TOTAL AMOUNT</td></tr></thead><tbody>"
+        "<tr><td>01 22</td><td>P1</td><td>VCH000311</td><td>ACME</td><td>01/04/25</td><td>01/04/25</td><td>AIRFARE</td></tr>"
+        "<tr><td>DATE</td><td>CODE</td><td>VOUCHER</td><td>PAYEE</td>"
+        "<td>START</td><td>END</td><td>TOTAL AMOUNT</td></tr>"
+        "<tr><td>02 12</td><td>P1</td><td>VCH000312</td><td>BETA</td><td>02/01/25</td><td>02/01/25</td><td>LODGING</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>TRAVEL TOTALS:</td></tr>"
+        "</tbody></table>"
+    )
+    parsed_tdh = parse_tables_from_text(td_header_html)[0]
+    patched_tdh = _patch_html_table_block(td_header_html, parsed_tdh, {1: "100.00", 3: "200.00"})
+    tbl_tdh = parse_tables_from_text(patched_tdh)[0]
+    assert all(len(r) == 8 for r in tbl_tdh.rows)
+    assert tbl_tdh.rows[0][-1] == "TOTAL AMOUNT"  # <thead><td> header stays in rightmost amount column
+    assert tbl_tdh.rows[2][-1] == "TOTAL AMOUNT"  # repeated <tbody> header stays in rightmost amount column
+    assert tbl_tdh.rows[4][-2] == "TRAVEL TOTALS:" and tbl_tdh.rows[4][-1] == ""
 
 
 def test_audit_unpriced_subtotals_single_row_and_grand_totals_with_zero_fp_controls() -> None:
@@ -1336,5 +1374,44 @@ def test_audit_unpriced_subtotals_single_row_and_grand_totals_with_zero_fp_contr
     assert all(len(r) == 8 for r in tbl_at.rows)
     assert tbl_at.rows[3][-2] == "RENT TOTALS:" and tbl_at.rows[3][-1] == ""
     assert tbl_at.rows[7][-2] == "TRAVEL TOTALS:" and tbl_at.rows[7][-1] == "300.00"
+
+    # 6. Empty section closed by unpriced section subtotal followed immediately by unpriced grand total:
+    #    EQUIPMENT TOTALS: (empty section) is NOT flagged, while OFFICE TOTALS: (grand total) IS flagged!
+    empty_then_grand_html = (
+        "<table><thead><tr><th>DATE</th><th>CODE</th><th>VOUCHER</th><th>PAYEE</th>"
+        "<th>START</th><th>END</th><th>DESC</th><th>AMOUNT</th></tr></thead><tbody>"
+        "<tr><td>TRAVEL</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td>01-14</td><td>P1</td><td>VCH000501</td><td>ACME</td><td>01/04/25</td><td>01/04/25</td><td>AIRFARE</td><td>100.00</td></tr>"
+        "<tr><td>01-15</td><td>P1</td><td>VCH000502</td><td>ACME</td><td>01/05/25</td><td>01/05/25</td><td>LODGING</td><td>250.00</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>TRAVEL TOTALS:</td><td>350.00</td></tr>"
+        "<tr><td>EQUIPMENT</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>EQUIPMENT TOTALS:</td><td></td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>OFFICE TOTALS:</td><td></td></tr>"
+        "</tbody></table>"
+    )
+    rep_etg = audit_table_alignment(empty_then_grand_html)
+    assert rep_etg.ok is False
+    unpriced_etg = [i for i in rep_etg.issues if i.kind == "subtotal_mismatch" and i.actual is None]
+    assert len(unpriced_etg) == 1
+    assert unpriced_etg[0].row_index == 7 and unpriced_etg[0].expected is None
+
+    # 7. Zero-FP controls: repeated mid-table header rows (`DATE | ... | TOTAL AMOUNT`) and prose footnote rows
+    #    (`Note: Totals may not add due to rounding.`) must NOT trigger unpriced subtotal_mismatch or break verification.
+    repeated_hdr_and_footnote_html = (
+        "<table><thead><tr><th>DATE</th><th>CODE</th><th>VOUCHER</th><th>PAYEE</th>"
+        "<th>START</th><th>END</th><th>DESC</th><th>TOTAL AMOUNT</th></tr></thead><tbody>"
+        "<tr><td>TRAVEL</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td>01-14</td><td>P1</td><td>VCH000601</td><td>ACME</td><td>01/04/25</td><td>01/04/25</td><td>AIRFARE</td><td>100.00</td></tr>"
+        "<tr><td>DATE</td><td>CODE</td><td>VOUCHER</td><td>PAYEE</td>"
+        "<td>START</td><td>END</td><td>DESC</td><td>TOTAL AMOUNT</td></tr>"
+        "<tr><td>01-15</td><td>P1</td><td>VCH000602</td><td>ACME</td><td>01/05/25</td><td>01/05/25</td><td>LODGING</td><td>200.00</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>TRAVEL TOTALS:</td><td>300.00</td></tr>"
+        "<tr><td>Note: Totals may not add due to rounding.</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td>* NOTES: Subtotals reflect adjusted figures.</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "</tbody></table>"
+    )
+    rep_rhf = audit_table_alignment(repeated_hdr_and_footnote_html)
+    assert rep_rhf.ok is True and rep_rhf.issues == () and rep_rhf.subtotals_verified == 1
+
 
 

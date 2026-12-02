@@ -75,6 +75,11 @@ _NON_MONEY_HEADER_RE = re.compile(
     r"\b(?:date|dates|voucher|payee|vendor|name|description|title|count|qty|quantity|number|no\.|id)\b",
     re.IGNORECASE,
 )
+_TOTAL_COLUMN_HEADER_RE = re.compile(
+    r"^\s*(?:(?:ytd|qtd|net|gross|grand)\s+)?(?:sub)?totals?(?:\s*\(\$\))?\s*$",
+    re.IGNORECASE,
+)
+_FOOTNOTE_ROW_RE = re.compile(r"^\s*[*†‡§]*\s*(?:note|notes)\s*:", re.IGNORECASE)
 _CONTINUATION_HEADING_RE = re.compile(r"(?:[—–\-]\s*CON\.?|CONTINUED)\s*$", re.IGNORECASE)
 _GFM_SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
 _HTML_TABLE_BLOCK_RE = re.compile(r"<table\b.*?</table>", re.IGNORECASE | re.DOTALL)
@@ -546,6 +551,38 @@ def _row_has_total_label(row: Sequence[str]) -> bool:
     return any(bool(_TOTAL_KEYWORD_RE.search(c)) for c in row if c)
 
 
+def _is_column_header_row(row: Sequence[str]) -> bool:
+    """Return True when a multi-column row matches a column header (initial or repeated mid-table)."""
+    non_empty = [c.strip() for c in row if c.strip()]
+    if len(non_empty) < 2:
+        return False
+    if any(
+        _cell_money_sum(c) is not None
+        or _extract_inline_money(c) is not None
+        or _is_date_token(c)
+        or _is_space_date_token(c)
+        or _VOUCHER_CODE_RE.match(c)
+        for c in non_empty
+    ):
+        return False
+    if not any(_NON_MONEY_HEADER_RE.search(c) for c in non_empty[:-1]):
+        return False
+    last = non_empty[-1]
+    if last.endswith(":"):
+        return False
+    return bool(_MONEY_HEADER_RE.search(last) or _TOTAL_COLUMN_HEADER_RE.match(last))
+
+
+def _is_footnote_row(row: Sequence[str]) -> bool:
+    """Return True when a row is a prose footnote/note line (e.g. `Note: Totals may not add due to rounding.`)."""
+    non_empty = [c.strip() for c in row if c.strip()]
+    if not non_empty:
+        return False
+    if any(_cell_money_sum(c) is not None for c in non_empty):
+        return False
+    return bool(_FOOTNOTE_ROW_RE.match(non_empty[0]))
+
+
 def _row_is_detail_signature(row: Sequence[str], n_cols: int) -> bool:
     """Return True when a row carries structured line-item identifiers (date + voucher/code) on the left."""
     if n_cols < 4:
@@ -911,6 +948,9 @@ def _audit_single_table(
             prev_was_total = False
             continue
 
+        if _is_column_header_row(row) or _is_footnote_row(row):
+            continue
+
         has_total = _row_has_total_label(row)
         is_heading_cand = (
             _row_is_section_heading_candidate(row, is_detail_ledger=is_detail_ledger)
@@ -967,7 +1007,7 @@ def _audit_single_table(
                         )
                     )
                     prior_subtotal_rows += 1
-                    after_fresh_empty_heading = False
+                after_fresh_empty_heading = False
                 section_rows_money.clear()
                 section_rows_rightmost.clear()
                 section_data_row_count = 0
@@ -1962,7 +2002,7 @@ def _space_date_blob_pattern(row: Sequence[str]) -> re.Pattern[str] | None:
     if not row or not _is_space_date_token(row[0]) or not _row_is_detail_signature(row, len(row)):
         return None
     mm, dd = row[0].strip().split()
-    return re.compile(rf"(?<![\d/-]){mm}(?:\s+|[-/]){dd}(?!\d)")
+    return re.compile(rf"(?<![\d/-]){mm}(?:\s+|[-/]){dd}(?![\d/-])")
 
 
 def _match_row_to_vision_band(
@@ -2111,7 +2151,9 @@ def _patch_html_table_block(
                 # Heading-only row: append trailing empty cell.
                 new_inner = inner + empty_cell
             elif (
-                not (is_th_row and ri < parsed.header_row_count)
+                ri >= parsed.header_row_count
+                and not _is_column_header_row(row)
+                and not _is_footnote_row(row)
                 and _row_has_total_label(row)
                 and bool(row[-1].strip())
                 and _cell_money_sum(row[-1]) is None
