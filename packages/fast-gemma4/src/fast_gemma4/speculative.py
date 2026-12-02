@@ -1088,6 +1088,7 @@ def run_decode_rolling(
         empty_res: dict[str, Any] = {
             "prefill_sec": 0.0,
             "decode_sec": 0.0,
+            "swa_ring_cap": int(swa_ring_cap),
             "gen_toks": [],
             "valid_schemas": [],
             "tot_out_tok": 0,
@@ -1123,6 +1124,7 @@ def run_decode_rolling(
         zero_res: dict[str, Any] = {
             "prefill_sec": 0.0,
             "decode_sec": 0.0,
+            "swa_ring_cap": int(swa_ring_cap),
             "gen_toks": [[] for _ in range(N)],
             "valid_schemas": valid_zero,
             "tot_out_tok": tot_up,
@@ -1931,6 +1933,7 @@ def run_decode_rolling(
         roll_out: dict[str, Any] = {
             "prefill_sec": prefill_sec,
             "decode_sec": decode_sec,
+            "swa_ring_cap": int(cache.get("swa_cap", eff_swa_ring_cap)),
             "gen_toks": gen_toks,
             "valid_schemas": valid_schemas,
             "tot_out_tok": tot_gen,

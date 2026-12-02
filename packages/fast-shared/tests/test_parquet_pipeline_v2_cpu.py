@@ -859,6 +859,84 @@ def test_extract_parquet_rolling_lookahead_upfront_and_governor_cpu(
         assert obj == {expected_key: i}
 
 
+def test_execute_rolling_batch_reports_allocated_swa_ring_cap_cpu() -> None:
+    from types import SimpleNamespace
+
+    from fast_shared.pipeline_llm import _execute_rolling_batch
+
+    class _FakeTok:
+        bos_token_id = 2
+
+        @staticmethod
+        def decode(toks: list[int], skip_special_tokens: bool = True) -> str:
+            del toks, skip_special_tokens
+            return '{"ok": true}'
+
+    class _FakeEngine:
+        def __init__(self, returned_cap: int | None) -> None:
+            self.tokenizer = _FakeTok()
+            self.model = SimpleNamespace(window_size=512)
+            self.returned_cap = returned_cap
+            self.requested_caps: list[int] = []
+
+        @staticmethod
+        def encode_prompts(prompts, **_kwargs):
+            return [[2, 10, 11] for _ in prompts]
+
+        def run_rolling(self, *, suf_ids_list, swa_ring_cap, **_kwargs):
+            self.requested_caps.append(int(swa_ring_cap))
+            out: dict[str, object] = {
+                "gen_toks": [[42] for _ in suf_ids_list],
+                "decode_sec": 0.01,
+                "tot_out_tok": len(suf_ids_list),
+            }
+            if self.returned_cap is not None:
+                out["swa_ring_cap"] = self.returned_cap
+            return out
+
+    eng_upgraded = _FakeEngine(returned_cap=1024)
+    res_upgraded, _ = _execute_rolling_batch(
+        eng_upgraded,
+        ["prompt-0", "prompt-1"],
+        pre_encoded_ids=None,
+        system_prompt="sys",
+        entry_schemas=[None, None],
+        grammar_cache={},
+        max_tokens=16,
+        temperature=0.0,
+        whitespace_flexible=None,
+        max_whitespace_run=None,
+        b_slots=16,
+        sort_by_length=False,
+        clean_extra={},
+        use_chat_template=False,
+        enable_thinking=False,
+    )
+    assert eng_upgraded.requested_caps == [512]
+    assert res_upgraded.stats["swa_ring_cap"] == 1024
+
+    eng_legacy = _FakeEngine(returned_cap=None)
+    res_legacy, _ = _execute_rolling_batch(
+        eng_legacy,
+        ["prompt-0"],
+        pre_encoded_ids=None,
+        system_prompt="sys",
+        entry_schemas=[None],
+        grammar_cache={},
+        max_tokens=16,
+        temperature=0.0,
+        whitespace_flexible=None,
+        max_whitespace_run=None,
+        b_slots=16,
+        sort_by_length=False,
+        clean_extra={},
+        use_chat_template=False,
+        enable_thinking=False,
+    )
+    assert eng_legacy.requested_caps == [512]
+    assert res_legacy.stats["swa_ring_cap"] == 512
+
+
 def test_embed_parquet_cross_shard_lookahead_resume_and_nocache_cpu(tmp_path: Path) -> None:
     tok = _make_bpe_tokenizer(tmp_path)
     n_rows = 192

@@ -827,7 +827,7 @@ def _execute_rolling_batch(
         "prompt_tokens": sum(len(x) for x in prompt_ids_ord),
         "completion_tokens": int(roll_res.get("tot_out_tok", sum(len(it.token_ids) for it in items))),
         "decode_sec": float(roll_res.get("decode_sec", 0.0)),
-        "swa_ring_cap": roll_swa,
+        "swa_ring_cap": int(roll_res.get("swa_ring_cap", roll_swa)),
     }
     return SimpleNamespace(items=items, stats=stats), order
 

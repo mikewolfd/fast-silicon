@@ -1088,17 +1088,19 @@ def test_tail_ff_drain_on_by_default_off_switch_and_token_parity_cpu() -> None:
         sched = lambda r, m: (r["ff_early14_steps"], r["llm_steps"], m.early14_calls)  # noqa: E731
         assert all(res_def["valid_schemas"]) and sched(res_def, m_def) == sched(res_on, m_on)
         assert m_def.cap == 1024 and not any(exact for _, exact, _ in m_def.e14_calls_seen)
+        assert res_def["swa_ring_cap"] == 1024 and res_on["swa_ring_cap"] == 1024
         assert any(lq > 1 and past for lq, _, past in m_def.e14_calls_seen)  # unsplit past the window
         assert m_def.early14_calls == res_def["ff_early14_steps"]  # one call per drain, none split
         assert (*sched(res_off, m_off), _gen_toks_digest(res_off)) == _MAIN_DRAIN_OFF_SCHEDULE[b_slots]
         assert m_off.cap == 512 and all(exact for _, exact, _ in m_off.e14_calls_seen)
+        assert res_off["swa_ring_cap"] == 512
         assert not any(lq > 1 and past for lq, _, past in m_off.e14_calls_seen)  # the wrap guard splits
         assert res_def["ff_early14_steps"] > res_off["ff_early14_steps"] and res_def["llm_steps"] < res_off["llm_steps"]
         assert res_def["gen_toks"] == res_off["gen_toks"] and res_def["valid_schemas"] == res_off["valid_schemas"]
         res_big, m_big = _tail_drain_toy_run(sufs, picks, b_slots, swa_ring_cap=2048)
-        assert m_big.cap == 2048 and res_big["gen_toks"] == res_off["gen_toks"]  # a larger explicit ring is kept
+        assert m_big.cap == 2048 and res_big["swa_ring_cap"] == 2048 and res_big["gen_toks"] == res_off["gen_toks"]  # a larger explicit ring is kept
         res_one, m_one = _tail_drain_toy_run(sufs, picks, b_slots, max_ff_drain=1)
-        assert m_one.cap == 512 and all(exact for _, exact, _ in m_one.e14_calls_seen)
+        assert m_one.cap == 512 and res_one["swa_ring_cap"] == 512 and all(exact for _, exact, _ in m_one.e14_calls_seen)
         assert res_one["gen_toks"] == res_off["gen_toks"]
 
 
