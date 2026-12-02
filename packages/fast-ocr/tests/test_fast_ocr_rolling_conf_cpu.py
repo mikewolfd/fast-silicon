@@ -225,7 +225,7 @@ def _b1_reference_confidence(lm: _ConfStatefulLM, marker: int) -> tuple[list[int
     for step in range(len(seq)):
         row_mx = mx.array(lm.logits_row_for(marker, step)[: lm.vocab_n][None, :], dtype=mx.bfloat16)
         idx_mx, st_mx = gpu_argmax_conf(row_mx)
-        mx.eval(idx_mx, st_mx)
+        mx.eval(idx_mx, st_mx)  # guard: allow-eval
         tok = int(idx_mx.tolist()[0])
         if tok == lm.eos_id:
             break
