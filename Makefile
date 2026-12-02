@@ -85,6 +85,7 @@ test-cpu: hw-check
 		packages/fast-ocr/tests/test_fast_ocr_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_adaptive_res_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_deskew_alignment_cpu.py \
+		packages/fast-ocr/tests/test_fast_ocr_row_alignment_drift_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_forms_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_headers_packets_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_native_bypass_cpu.py \

@@ -77,6 +77,7 @@ from .preprocess import (
 )
 from .table_qa import (
     audit_table_alignment,
+    detect_row_alignment_drift,
     detect_vertical_split_tables,
     parse_tables_from_text,
     recover_truncated_table_amounts,
@@ -137,6 +138,33 @@ _NON_LATIN_SCRIPTS: frozenset[str] = frozenset({
     "thai", "hang", "kana", "hira", "beng", "taml", "telu", "gujr", "guru",
     "knda", "mlym", "orya", "sinh", "mymr", "khmr", "laoo", "geor", "armn", "ethi",
 })
+
+
+def _attach_row_alignment_qa(
+    metadata: dict[str, Any],
+    *,
+    rendered: str,
+    vision_res: OCRResult | None,
+    rot_cw: int,
+    table_mode: MarkdownTableMode,
+) -> None:
+    """Attach explicit drift flags when rendered tables show row-alignment or amount-count drift."""
+    drift_rot = ((int(rot_cw) - int(vision_res.rotation_applied_cw)) % 360) if vision_res is not None else 0
+    drift_issues = detect_row_alignment_drift(
+        rendered,
+        vision_res.lines if vision_res is not None else None,
+        line_rotation_cw=drift_rot,
+    )
+    if not drift_issues:
+        return
+    metadata["table_row_alignment_drift"] = True
+    metadata["table_row_alignment_qa"] = {
+        "drift_detected": True,
+        "issue_count": len(drift_issues),
+        "table_mode": table_mode,
+        "vision_anchored": bool(vision_res is not None and vision_res.lines),
+        "issues": [iss.to_dict() for iss in drift_issues],
+    }
 
 
 def _languages_use_latin_only(languages: Sequence[str] | None) -> bool:
@@ -1993,6 +2021,14 @@ class FastOvisOCREngine:
             metadata["truncation_continuation"] = cont_meta
         if table_qa_rec_meta is not None:
             metadata["table_qa_recovery"] = table_qa_rec_meta
+        if fmt == "markdown" and schema is None:
+            _attach_row_alignment_qa(
+                metadata,
+                rendered=rendered,
+                vision_res=vision_res,
+                rot_cw=rot_cw,
+                table_mode=tmode,
+            )
         if conf_summary is not None:
             metadata["logprob_confidence"] = conf_summary.to_dict()
         if loop_trim is not None:
@@ -3289,6 +3325,14 @@ class FastOvisOCREngine:
                 metadata["truncation_continuation"] = cont_meta
             if table_qa_rec_meta is not None:
                 metadata["table_qa_recovery"] = table_qa_rec_meta
+            if fmt == "markdown" and schema_seq[i] is None:
+                _attach_row_alignment_qa(
+                    metadata,
+                    rendered=rendered,
+                    vision_res=vision_res,
+                    rot_cw=rot_cws[i],
+                    table_mode=tmode,
+                )
             if conf_summary_i is not None:
                 metadata["logprob_confidence"] = conf_summary_i.to_dict()
 

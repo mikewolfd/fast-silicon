@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from html import escape as html_escape
 from html.parser import HTMLParser
@@ -18,6 +19,7 @@ IssueKind = Literal[
     "subtotal_mismatch",
     "horizontal_balance_mismatch",
     "vertical_table_split",
+    "row_alignment_drift",
 ]
 
 _MONEY_RE = re.compile(
@@ -639,24 +641,9 @@ def _detect_money_columns(rows: Sequence[Sequence[str]], start_idx: int) -> list
     return money_cols
 
 
-def _audit_single_table(
-    table: ParsedTable,
-    table_index: int,
-    *,
-    tolerance: float = 0.02,
-) -> tuple[list[TableAlignmentIssue], int, int]:
-    issues: list[TableAlignmentIssue] = []
-    subtotals_verified = 0
-    horizontal_rows_verified = 0
-
+def _extract_header_and_data_start(table: ParsedTable) -> tuple[list[tuple[str, ...]], int]:
+    """Split table rows into header rows (excluding data-like `<thead>` rows) and body start index."""
     rows = table.rows
-    if len(rows) < 2:
-        return issues, 0, 0
-    n_cols = len(rows[0])
-    if n_cols < 2:
-        return issues, 0, 0
-
-    # Treat `<thead>` rows that actually hold ledger data/amounts as body rows (common in headerless OCR tables).
     header_rows: list[tuple[str, ...]] = []
     data_start = 0
     for ri in range(min(table.header_row_count, len(rows))):
@@ -674,6 +661,27 @@ def _audit_single_table(
         ):
             header_rows.append(nxt)
             data_start += 1
+    return header_rows, data_start
+
+
+def _audit_single_table(
+    table: ParsedTable,
+    table_index: int,
+    *,
+    tolerance: float = 0.02,
+) -> tuple[list[TableAlignmentIssue], int, int]:
+    issues: list[TableAlignmentIssue] = []
+    subtotals_verified = 0
+    horizontal_rows_verified = 0
+
+    rows = table.rows
+    if len(rows) < 2:
+        return issues, 0, 0
+    n_cols = len(rows[0])
+    if n_cols < 2:
+        return issues, 0, 0
+
+    header_rows, data_start = _extract_header_and_data_start(table)
 
     data_rows = rows[data_start:]
     if not data_rows:
@@ -1183,6 +1191,553 @@ def _detect_vertical_split_issues(tables: Sequence[ParsedTable]) -> list[TableAl
     return issues
 
 
+def _to_cents(val: float) -> int:
+    return int(round(float(val) * 100.0))
+
+
+def _alpha_anchor_tokens(text: str) -> set[str]:
+    return {
+        tok
+        for tok in re.findall(r"[a-z0-9]{3,}", str(text or "").lower())
+        if any("a" <= ch <= "z" for ch in tok)
+    }
+
+
+def _extract_row_vouchers(cells: Sequence[str]) -> list[str]:
+    """Return ordered unique non-date voucher tokens from a slice of table cells."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for cell in cells:
+        for ln in _split_cell_lines(cell):
+            for tok in ln.split():
+                s = tok.strip()
+                if (
+                    s
+                    and _VOUCHER_CODE_RE.match(s)
+                    and (any(ch.isalpha() for ch in s) or len(s) >= 6)
+                    and not _is_date_token(s)
+                    and parse_money_value(s) is None
+                ):
+                    key = s.lower()
+                    if key not in seen:
+                        seen.add(key)
+                        out.append(key)
+    return out
+
+
+def _cell_distinct_voucher_lines(cell: str) -> list[str]:
+    """Return ordered unique non-date voucher IDs when a cell contains only stacked/merged voucher codes."""
+    lines = _split_cell_lines(cell)
+    if not lines:
+        return []
+    line_vouchers: list[str] = []
+    line_seen: set[str] = set()
+    for ln in lines:
+        s = ln.strip()
+        if (
+            s
+            and _VOUCHER_CODE_RE.match(s)
+            and (any(ch.isalpha() for ch in s) or len(s) >= 6)
+            and not _is_date_token(s)
+            and parse_money_value(s) is None
+        ):
+            key = s.lower()
+            if key not in line_seen:
+                line_seen.add(key)
+                line_vouchers.append(s)
+    if len(line_vouchers) >= 2:
+        return line_vouchers
+
+    # `canonicalize_markdown` can collapse `<br>` separators into spaces inside rendered cells;
+    # detect merged voucher codes if every whitespace token in the cell is a valid voucher ID.
+    words = [tok.strip() for ln in lines for tok in ln.split() if tok.strip()]
+    if len(words) < 2:
+        return []
+    word_vouchers: list[str] = []
+    word_seen: set[str] = set()
+    for w in words:
+        if not (
+            _VOUCHER_CODE_RE.match(w)
+            and (any(ch.isalpha() for ch in w) or len(w) >= 6)
+            and not _is_date_token(w)
+            and parse_money_value(w) is None
+        ):
+            return []
+        key = w.lower()
+        if key not in word_seen:
+            word_seen.add(key)
+            word_vouchers.append(w)
+    return word_vouchers if len(word_vouchers) >= 2 else []
+
+
+def _score_vision_band_for_row(
+    row_vouchers: Sequence[str],
+    row_dates: Sequence[str],
+    row_toks: set[str],
+    blob: str,
+    btoks: set[str],
+    bvouch: set[str],
+) -> tuple[float, bool, int] | None:
+    """Score non-money row overlap against a Vision band, returning None on voucher ID conflict."""
+    score = 0.0
+    has_voucher = False
+    for rv in row_vouchers:
+        if rv in blob:
+            score += 12.0
+            has_voucher = True
+        elif _fuzzy_voucher_in_tokens(rv, btoks):
+            score += 9.5
+            has_voucher = True
+    if row_vouchers and bvouch and not has_voucher:
+        return None
+    for rd in row_dates:
+        if rd in blob:
+            score += 2.5
+    tok_hits = len(row_toks & btoks)
+    score += float(tok_hits)
+    return score, has_voucher, tok_hits
+
+
+def _anchor_row_to_vision_band(
+    row_vouchers: Sequence[str],
+    row_dates: Sequence[str],
+    row_toks: set[str],
+    band_blobs: Sequence[str],
+    band_tokens: Sequence[set[str]],
+    band_vouchers: Sequence[set[str]],
+) -> int | None:
+    """Match a row using strictly non-money anchor signals to a unique Vision horizontal band."""
+    if not row_vouchers and not row_dates and len(row_toks) < 2:
+        return None
+    best_bi: int | None = None
+    best_score = 0.0
+    second_score = 0.0
+    best_has_voucher = False
+    best_tok_hits = 0
+
+    for bi, blob in enumerate(band_blobs):
+        scored = _score_vision_band_for_row(
+            row_vouchers, row_dates, row_toks, blob, band_tokens[bi], band_vouchers[bi]
+        )
+        if scored is None:
+            continue
+        score, has_voucher, tok_hits = scored
+        if score > best_score:
+            second_score = best_score
+            best_score = score
+            best_bi = bi
+            best_has_voucher = has_voucher
+            best_tok_hits = tok_hits
+        elif score > second_score:
+            second_score = score
+
+    if best_bi is None:
+        return None
+    if not best_has_voucher and best_tok_hits < 2:
+        return None
+    if best_score < 2.0 or (best_score - second_score) <= 0.5:
+        return None
+    return best_bi
+
+
+def _find_key_amount_band(
+    row_amt: float,
+    row_vouchers: Sequence[str],
+    row_dates: Sequence[str],
+    row_toks: set[str],
+    band_blobs: Sequence[str],
+    band_tokens: Sequence[set[str]],
+    band_vouchers: Sequence[set[str]],
+    band_amts: Sequence[Sequence[float]],
+    *,
+    tolerance: float,
+) -> int | None:
+    """Locate the unique Vision band holding a row's key identifiers and exact rendered amount."""
+    tol = float(tolerance)
+    best_bi: int | None = None
+    best_score = -1.0
+    second_score = -1.0
+
+    for bi, amts in enumerate(band_amts):
+        if not any(abs(row_amt - va) <= tol for va in amts):
+            continue
+        scored = _score_vision_band_for_row(
+            row_vouchers, row_dates, row_toks, band_blobs[bi], band_tokens[bi], band_vouchers[bi]
+        )
+        if scored is None:
+            continue
+        score, has_voucher, tok_hits = scored
+        if not has_voucher and not row_dates and tok_hits < 1:
+            continue
+        if score > best_score:
+            second_score = best_score
+            best_score = score
+            best_bi = bi
+        elif score > second_score:
+            second_score = score
+
+    if best_bi is None or best_score < 1.0:
+        return None
+    if second_score >= 0.0 and (best_score - second_score) <= 0.5:
+        return None
+    return best_bi
+
+
+def _detect_row_alignment_drift_issues(
+    tables: Sequence[ParsedTable],
+    *,
+    vision_lines: Sequence[OCRLine] | None = None,
+    line_rotation_cw: int = 0,
+    tolerance: float = 0.02,
+) -> list[TableAlignmentIssue]:
+    """Detect silent vertical row-alignment drift, merged categories, and duplicated/dropped amounts."""
+    if not tables:
+        return []
+
+    bands: list[list[OCRLine]] = (
+        _cluster_vision_bands(vision_lines, line_rotation_cw=line_rotation_cw)
+        if vision_lines
+        else []
+    )
+    band_blobs = [" ".join(ln.text for ln in b).lower() for b in bands]
+    band_tokens = [_norm_anchor_tokens(blob) for blob in band_blobs]
+    band_vouchers = [
+        {
+            t
+            for t in re.findall(r"[a-z0-9_-]+", blob)
+            if _VOUCHER_CODE_RE.match(t)
+            and (any("a" <= ch <= "z" for ch in t) or len(t) >= 6)
+            and not _is_date_token(t)
+        }
+        for blob in band_blobs
+    ]
+
+    tol = float(tolerance)
+    issues: list[TableAlignmentIssue] = []
+
+    for ti, tbl in enumerate(tables):
+        rows = tbl.rows
+        if len(rows) < 2:
+            continue
+        n_cols = len(rows[0])
+        if n_cols < 2:
+            continue
+
+        _, data_start = _extract_header_and_data_start(tbl)
+        data_rows = rows[data_start:]
+        if len(data_rows) < 2:
+            continue
+
+        money_cols = _detect_money_columns(rows, data_start)
+        if not money_cols:
+            continue
+
+        detail_flags = [_row_is_detail_signature(r, n_cols) for r in data_rows]
+        is_detail_ledger = sum(1 for f in detail_flags if f) >= 3 and n_cols >= 4
+        inline_summary_flags = [
+            _is_inline_summary_group_row(data_rows, i, money_cols) for i in range(len(data_rows))
+        ]
+        is_body = [
+            not all(not c.strip() for c in r)
+            and not _row_has_total_label(r)
+            and not (_row_is_section_heading_candidate(r, is_detail_ledger=is_detail_ledger) and not inline_summary_flags[li])
+            for li, r in enumerate(data_rows)
+        ]
+
+        active_money_cols = [
+            ci
+            for ci in money_cols
+            if sum(1 for li, r in enumerate(data_rows) if is_body[li] and _cell_money_sum(r[ci]) is not None) >= 2
+        ]
+        amt_col = active_money_cols[-1] if active_money_cols else money_cols[-1]
+        money_col_set = set(money_cols)
+        flagged_rows: set[tuple[int, int]] = set()
+
+        def _emit_row_issue(abs_row_i: int, message: str, row: Sequence[str], *, expected: float | None = None, actual: float | None = None) -> None:
+            key = (ti, abs_row_i)
+            if key in flagged_rows:
+                return
+            flagged_rows.add(key)
+            issues.append(
+                TableAlignmentIssue(
+                    kind="row_alignment_drift",
+                    table_index=ti,
+                    row_index=abs_row_i,
+                    message=message,
+                    expected=expected,
+                    actual=actual,
+                    row_preview=_row_preview(row),
+                )
+            )
+
+        # Check 1: Pure-text merged voucher lines paired with a single rendered amount.
+        for li, row in enumerate(data_rows):
+            if not is_body[li]:
+                continue
+            if len(parse_cell_money_values(row[amt_col])) != 1:
+                continue
+            if any(len(parse_cell_money_values(row[ci])) >= 2 for ci in money_cols if ci != amt_col):
+                continue
+            for ci in range(n_cols):
+                if ci in money_col_set:
+                    continue
+                v_lines = _cell_distinct_voucher_lines(row[ci])
+                if len(v_lines) >= 2:
+                    _emit_row_issue(
+                        data_start + li,
+                        f"Merged voucher lines ({', '.join(v_lines[:3])}) paired with a single amount cell",
+                        row,
+                    )
+                    break
+
+        if not bands:
+            continue
+
+        priced_body_cnt = sum(
+            1 for li, r in enumerate(data_rows) if is_body[li] and bool(parse_cell_money_values(r[amt_col]))
+        )
+        if priced_body_cnt < 2:
+            continue
+
+        x_min = 0.50 if n_cols <= 3 else 0.60
+        band_tok_amts: list[list[tuple[float, float]]] = []
+        for b in bands:
+            items: list[tuple[float, float]] = []
+            for ln in b:
+                if ln.box.x0 < x_min:
+                    continue
+                val = _parse_vision_money_token(ln.text, allow_implied_cents=False)
+                if val is not None:
+                    items.append((float(ln.box.x0), float(val)))
+            band_tok_amts.append(items)
+
+        band_amts = [[v for _, v in items] for items in band_tok_amts]
+        band_right_money = [items[-1][1] if items else None for items in band_tok_amts]
+
+        anchored_rows: list[tuple[int, int, float]] = []
+
+        for li, row in enumerate(data_rows):
+            if not is_body[li]:
+                continue
+            row_amts = parse_cell_money_values(row[amt_col])
+            if len(row_amts) != 1:
+                continue
+            row_amt = float(row_amts[0])
+            non_money_cells = [row[ci] for ci in range(n_cols) if ci not in money_col_set]
+            row_vouchers = _extract_row_vouchers(non_money_cells)
+            row_dates = [
+                ln.strip().lower()
+                for c in non_money_cells
+                for ln in _split_cell_lines(c)
+                if _is_date_token(ln)
+            ]
+            row_toks = _norm_anchor_tokens(" ".join(non_money_cells))
+
+            # Check 2: Matched-band amount disagreement using strictly non-money row anchors.
+            matched_bi = _anchor_row_to_vision_band(
+                row_vouchers,
+                row_dates,
+                row_toks,
+                band_blobs,
+                band_tokens,
+                band_vouchers,
+            )
+            if matched_bi is not None:
+                anchored_rows.append((li, matched_bi, row_amt))
+                vis_right = band_right_money[matched_bi]
+                if band_amts[matched_bi]:
+                    row_matches_any_vis = any(abs(row_amt - va) <= tol for va in band_amts[matched_bi])
+                    vis_matches_other_col = vis_right is not None and any(
+                        (_cell_money_sum(row[ci]) is not None)
+                        and abs(float(_cell_money_sum(row[ci])) - vis_right) <= tol
+                        for ci in money_cols
+                    )
+                    if not row_matches_any_vis and not vis_matches_other_col:
+                        _emit_row_issue(
+                            data_start + li,
+                            (
+                                f"Rendered amount {row_amt:.2f} disagrees with anchored Vision band "
+                                f"amount {vis_right:.2f}"
+                                if vis_right is not None
+                                else "Rendered amount disagrees with anchored Vision band"
+                            ),
+                            row,
+                            expected=vis_right,
+                            actual=row_amt,
+                        )
+                        continue
+
+            # Check 3: Split-column vertical sync drift (line-1 description anchored to a different Vision band).
+            key_bi = _find_key_amount_band(
+                row_amt,
+                row_vouchers,
+                row_dates,
+                row_toks,
+                band_blobs,
+                band_tokens,
+                band_vouchers,
+                band_amts,
+                tolerance=tol,
+            )
+            if key_bi is None:
+                continue
+            if matched_bi is None:
+                anchored_rows.append((li, key_bi, row_amt))
+
+            for ci in range(n_cols):
+                if ci in money_col_set:
+                    continue
+                c = row[ci].strip()
+                if not c or _is_date_token(c) or _is_voucher_or_code(c):
+                    continue
+                lines = _split_cell_lines(c)
+                if not lines:
+                    continue
+                first_toks = _alpha_anchor_tokens(lines[0])
+                if len(first_toks) < 2:
+                    continue
+                # Inspect tokens not present on the anchored key/amount band: handles both raw `<br>`
+                # line-1 splits and `canonicalize_markdown()` space-flattened continuation prefixes.
+                orphan_toks = first_toks - band_tokens[key_bi]
+                if len(orphan_toks) < 2:
+                    continue
+
+                best_desc_bi: int | None = None
+                best_desc_rank = (-1, 0)
+                for b_idx, btoks in enumerate(band_tokens):
+                    if b_idx == key_bi:
+                        continue
+                    overlap = len(orphan_toks & btoks)
+                    if overlap >= 2 and (overlap / float(len(orphan_toks))) >= 0.6:
+                        rank = (overlap, -abs(b_idx - key_bi))
+                        if rank > best_desc_rank:
+                            best_desc_rank = rank
+                            best_desc_bi = b_idx
+                if best_desc_bi is not None and (
+                    best_desc_bi < key_bi
+                    or (
+                        band_right_money[best_desc_bi] is not None
+                        and abs(float(band_right_money[best_desc_bi]) - row_amt) > tol
+                    )
+                ):
+                    _emit_row_issue(
+                        data_start + li,
+                        (
+                            f"Vertical column sync drift: description tokens match Vision band "
+                            f"{best_desc_bi} while key/amount anchors to band {key_bi}"
+                        ),
+                        row,
+                    )
+                    break
+
+        # Check 4: Table-span amount-count & adjacent-duplication audit.
+        if len(anchored_rows) >= 2:
+            min_row = min(li for li, _, _ in anchored_rows)
+            max_row = max(li for li, _, _ in anchored_rows)
+            min_band = min(bi for _, bi, _ in anchored_rows)
+            max_band = max(bi for _, bi, _ in anchored_rows)
+
+            matched_x0s = [
+                x0
+                for _, bi, amt in anchored_rows
+                for x0, val in band_tok_amts[bi]
+                if abs(val - amt) <= tol
+            ]
+            col_x_min = (
+                max(x_min, sorted(matched_x0s)[len(matched_x0s) // 2] - 0.08)
+                if matched_x0s
+                else x_min
+            )
+            vis_cents: list[int] = []
+            for bi in range(min_band, max_band + 1):
+                in_col = [val for x0, val in band_tok_amts[bi] if x0 >= col_x_min]
+                if in_col:
+                    vis_cents.append(_to_cents(in_col[-1]))
+
+            ren_cents: list[int] = []
+            for r in data_rows[min_row : max_row + 1]:
+                cell_vals = parse_cell_money_values(r[amt_col])
+                if cell_vals:
+                    ren_cents.extend(_to_cents(v) for v in cell_vals)
+                elif _row_has_total_label(r):
+                    for c in reversed(r):
+                        tot_v = _extract_inline_money(c)
+                        if tot_v is not None:
+                            ren_cents.append(_to_cents(tot_v))
+                            break
+
+            if vis_cents and ren_cents:
+                all_table_cents = {
+                    _to_cents(v)
+                    for r in data_rows
+                    for ci in money_cols
+                    for v in parse_cell_money_values(r[ci])
+                }
+                vis_counter = Counter(vis_cents)
+                ren_counter = Counter(ren_cents)
+                missing_from_ren = vis_counter - ren_counter
+                extra_in_ren = ren_counter - vis_counter
+
+                if len(vis_cents) > len(ren_cents) and any(
+                    c not in all_table_cents for c in missing_from_ren
+                ):
+                    issues.append(
+                        TableAlignmentIssue(
+                            kind="row_alignment_drift",
+                            table_index=ti,
+                            row_index=data_start + max_row,
+                            message=(
+                                f"Table span amount count mismatch: Vision={len(vis_cents)} vs "
+                                f"rendered={len(ren_cents)} (possible dropped amount or merged categories)"
+                            ),
+                            expected=float(len(vis_cents)),
+                            actual=float(len(ren_cents)),
+                            row_preview=_row_preview(data_rows[min_row]),
+                        )
+                    )
+                elif extra_in_ren and missing_from_ren:
+                    has_adj_dup = any(
+                        ren_cents[k] == ren_cents[k + 1] and ren_cents[k] in extra_in_ren
+                        for k in range(len(ren_cents) - 1)
+                    )
+                    if has_adj_dup or sum(missing_from_ren.values()) >= 2:
+                        issues.append(
+                            TableAlignmentIssue(
+                                kind="row_alignment_drift",
+                                table_index=ti,
+                                row_index=data_start + min_row,
+                                message=(
+                                    f"Table span shows duplicated/replaced amounts against Vision "
+                                    f"({len(vis_cents)} vs {len(ren_cents)})"
+                                ),
+                                expected=float(len(vis_cents)),
+                                actual=float(len(ren_cents)),
+                                row_preview=_row_preview(data_rows[min_row]),
+                            )
+                        )
+
+    return issues
+
+
+def detect_row_alignment_drift(
+    text: str,
+    vision_lines: Sequence[OCRLine] | None = None,
+    *,
+    line_rotation_cw: int = 0,
+    tolerance: float = 0.02,
+) -> list[TableAlignmentIssue]:
+    """Deterministically detect silent vertical row-alignment drift in HTML and GFM financial tables."""
+    if not text or not text.strip():
+        return []
+    tables = parse_tables_from_text(text)
+    return _detect_row_alignment_drift_issues(
+        tables,
+        vision_lines=vision_lines,
+        line_rotation_cw=line_rotation_cw,
+        tolerance=tolerance,
+    )
+
+
 def detect_vertical_split_tables(text: str) -> list[TableAlignmentIssue]:
     """Deterministically detect vertically split side-by-side HTML financial tables in OCR text.
 
@@ -1199,6 +1754,8 @@ def audit_table_alignment(
     text: str,
     *,
     tolerance: float = 0.02,
+    vision_lines: Sequence[OCRLine] | None = None,
+    line_rotation_cw: int = 0,
 ) -> TableAlignmentReport:
     """Audit OCR Markdown/HTML tables for row misalignment, vertical splits, and accounting-balance errors.
 
@@ -1208,6 +1765,7 @@ def audit_table_alignment(
       - `subtotal_mismatch`: printed section `TOTAL`/`SUBTOTAL` disagreeing with preceding rows.
       - `horizontal_balance_mismatch`: multi-column balance grid rows where `opening + adjustments != closing`.
       - `vertical_table_split`: wide HTML detail table missing amounts followed by narrow monetary fragment(s).
+      - `row_alignment_drift`: unruled wrapped-row vertical sync drift, merged voucher lines, or dropped/duplicated amounts.
 
     Zero MLX dependencies. Returns `ok=True` with zero issues on clean financial and non-financial tables.
     """
@@ -1223,6 +1781,14 @@ def audit_table_alignment(
         total_subtotals += n_sub
         total_horiz += n_hor
     all_issues.extend(_detect_vertical_split_issues(tables))
+    all_issues.extend(
+        _detect_row_alignment_drift_issues(
+            tables,
+            vision_lines=vision_lines,
+            line_rotation_cw=line_rotation_cw,
+            tolerance=tolerance,
+        )
+    )
     return TableAlignmentReport(
         ok=len(all_issues) == 0,
         tables_checked=len(tables),
