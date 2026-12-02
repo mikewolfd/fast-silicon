@@ -56,6 +56,17 @@ _BALANCE_CLOSING_RE = re.compile(
     r"\b(?:closing|ending|unexpended|remaining|final|net\s+balance|balance)\b",
     re.IGNORECASE,
 )
+_MONEY_HEADER_RE = re.compile(
+    r"\b(?:amount|amounts|balance|expenditures?|receipts?|disbursements?|cost|costs|price|prices|"
+    r"payment|payments|debit|debits|credit|credits|salary|salaries|wages|revenue|expense|expenses|"
+    r"fee|fees|tax|taxes|charge|charges|ytd|qtd|subtotal|total\s+amount)\b|\(\$\)",
+    re.IGNORECASE,
+)
+_NON_MONEY_HEADER_RE = re.compile(
+    r"\b(?:date|dates|voucher|payee|vendor|name|description|title|count|qty|quantity|number|no\.|id)\b",
+    re.IGNORECASE,
+)
+_CONTINUATION_HEADING_RE = re.compile(r"(?:[—–\-]\s*CON\.?|CONTINUED)\s*$", re.IGNORECASE)
 _GFM_SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
 _HTML_TABLE_BLOCK_RE = re.compile(r"<table\b.*?</table>", re.IGNORECASE | re.DOTALL)
 _HTML_TR_RE = re.compile(r"(<tr\b[^>]*>)(.*?)(</tr>)", re.IGNORECASE | re.DOTALL)
@@ -161,6 +172,9 @@ def _extract_inline_money(cell: str) -> float | None:
 def _parse_vision_money_token(text: str, *, allow_implied_cents: bool = False) -> float | None:
     """Parse a right-margin Apple Vision monetary token, tolerating faint dot/comma OCR quirks."""
     s = " ".join(str(text or "").split()).strip()
+    # Strip leading/trailing scan-speck punctuation (apostrophes, quotes, middots, stray commas)
+    # while strictly preserving minus/plus signs, accounting parentheses, and leading decimal points.
+    s = s.lstrip("'`\"·•‘’“”~_,").rstrip("'`\"·•‘’“”~_,.").strip()
     if not s:
         return None
     exact = parse_money_value(s)
@@ -471,10 +485,13 @@ def _is_inline_summary_group_row(
     local_i: int,
     money_cols: Sequence[int],
 ) -> bool:
-    """Return True when a heading-shaped row is actually the first row of a multi-column summary block.
+    """Return True when a heading-shaped row is part of a multi-column summary block.
 
-    Example: `PERSONNEL | | | | PERSONNEL COMPENSATION | 4,945,319.07 | 2,518,063.60` followed directly
-    by `| | | | PERSONNEL BENEFITS | 464.31 | 0.00` (same aligned multi-column summary structure, zero dates).
+    Supports both:
+    1. Inline group + category start row: `PERSONNEL | | | | PERSONNEL COMPENSATION | 4,945,319.07 | 2,518,063.60`
+       followed directly by `| | | | PERSONNEL BENEFITS | 464.31 | 0.00`.
+    2. Left-aligned multi-row summary block: consecutive rows with `[LABEL, '', ..., '', YTD, QTD]`
+       (all interior cells blank between col 0 and `money_cols[0]`, >= 2 money columns, zero dates).
     """
     row = data_rows[local_i]
     if any(_is_date_token(c) for c in row[1:] if c):
@@ -482,13 +499,42 @@ def _is_inline_summary_group_row(
     row_money_cols = [ci for ci in money_cols if parse_money_value(row[ci]) is not None]
     if len(row_money_cols) < 2:
         return False
-    if local_i + 1 >= len(data_rows):
-        return False
-    nxt = data_rows[local_i + 1]
-    if nxt[0].strip():
-        return False
-    nxt_money_cols = [ci for ci in money_cols if parse_money_value(nxt[ci]) is not None]
-    return nxt_money_cols == row_money_cols
+
+    # Case 1: Inline group header followed by an indented summary row with identical money columns.
+    if local_i + 1 < len(data_rows):
+        nxt = data_rows[local_i + 1]
+        if not nxt[0].strip():
+            nxt_money_cols = [ci for ci in money_cols if parse_money_value(nxt[ci]) is not None]
+            if nxt_money_cols == row_money_cols:
+                return True
+
+    # Case 2: Left-aligned summary table block embedded inside a combined ledger (e.g. col 0 = category,
+    # blank interior columns, >= 2 aligned money columns matching an adjacent sibling summary/total row).
+    first_money_col = row_money_cols[0]
+    if first_money_col >= 1 and all(not c.strip() for c in row[1:first_money_col]):
+        for adj_i in (local_i - 1, local_i + 1):
+            if 0 <= adj_i < len(data_rows):
+                adj = data_rows[adj_i]
+                if any(_is_date_token(c) for c in adj if c):
+                    continue
+                adj_money_cols = [ci for ci in money_cols if parse_money_value(adj[ci]) is not None]
+                if adj_money_cols == row_money_cols and all(not c.strip() for c in adj[1:first_money_col]):
+                    return True
+    return False
+
+
+def _detect_header_money_columns(header_rows: Sequence[Sequence[str]], n_cols: int) -> list[int]:
+    """Identify columns explicitly titled as monetary fields in `header_rows`."""
+    if not header_rows:
+        return []
+    cols: list[int] = []
+    for ci in range(n_cols):
+        joined = " ".join(hr[ci].strip() for hr in header_rows if ci < len(hr) and hr[ci].strip())
+        if not joined:
+            continue
+        if _MONEY_HEADER_RE.search(joined) and not _NON_MONEY_HEADER_RE.search(joined):
+            cols.append(ci)
+    return cols
 
 
 def _detect_money_columns(rows: Sequence[Sequence[str]], start_idx: int) -> list[int]:
@@ -559,13 +605,21 @@ def _audit_single_table(
     if not data_rows:
         return issues, 0, 0
 
-    money_cols = _detect_money_columns(rows, data_start)
-    if not money_cols:
-        return issues, 0, 0
-
     detail_flags = [_row_is_detail_signature(r, n_cols) for r in data_rows]
     detail_count = sum(1 for f in detail_flags if f)
     is_detail_ledger = detail_count >= 3 and n_cols >= 4
+
+    money_cols = _detect_money_columns(rows, data_start)
+    header_declared_money_only = False
+    if not money_cols:
+        header_money_cols = _detect_header_money_columns(header_rows, n_cols)
+        if header_money_cols and is_detail_ledger:
+            # All detail rows dropped their rightmost amount column despite explicit monetary
+            # column header(s); keep auditing so truncation is flagged & recoverable via Vision.
+            money_cols = header_money_cols
+            header_declared_money_only = True
+        else:
+            return issues, 0, 0
 
     inline_summary_flags = [
         _is_inline_summary_group_row(data_rows, i, money_cols) for i in range(len(data_rows))
@@ -586,10 +640,10 @@ def _audit_single_table(
             )
             for r in data_rows
         )
-        # In any financial detail ledger (at least 2 priced detail rows OR a priced subtotal row),
-        # every structured detail row must carry an amount -- even when a whole section loses its
-        # rightmost column due to column-count truncation!
-        check_missing_detail_amts = bool(detail_with_amt >= 2 or has_any_total_amt)
+        # In any financial detail ledger (at least 2 priced detail rows, a priced subtotal row,
+        # OR explicit monetary column header(s) when every detail row lost its amount column),
+        # every structured detail row must carry an amount!
+        check_missing_detail_amts = bool(detail_with_amt >= 2 or has_any_total_amt or header_declared_money_only)
 
         for local_i, row in enumerate(data_rows):
             abs_i = data_start + local_i
@@ -667,7 +721,7 @@ def _audit_single_table(
             section_rows_money.clear()
             section_rows_rightmost.clear()
             section_data_row_count = 0
-            section_started_cleanly = True
+            section_started_cleanly = _CONTINUATION_HEADING_RE.search(row[0].strip()) is None
             prev_was_total = False
             continue
 
@@ -1008,7 +1062,14 @@ def _match_row_to_vision_band(
             best_idx = bi
     if best_idx is None:
         return None
-    if best_score < (10.0 if vouchers else 6.5):
+    is_total_row = _row_has_total_label(row)
+    if is_total_row:
+        # Total rows have no voucher/date; require the band to contain a total keyword plus >=2 matching tokens.
+        if not _TOTAL_KEYWORD_RE.search(band_blobs[best_idx]) or best_score < 1.5:
+            return None
+        return best_idx
+    min_score = 10.0 if vouchers else 6.5
+    if best_score < min_score:
         return None
     return best_idx
 
@@ -1018,15 +1079,40 @@ def _patch_html_table_block(
     parsed: ParsedTable,
     recovered_by_row: dict[int, str],
 ) -> str:
-    """Splice recovered rightmost amounts into an HTML `<table>` and keep column counts rectangular."""
+    """Splice recovered rightmost amounts into an HTML `<table>` and keep column counts rectangular.
+
+    Preserves existing table width (`target_cols = base_cols`) whenever every recovered row can be
+    filled in place (its rightmost cell is empty, or a total-row label shifted into the rightmost
+    cell leaving cell `-2` blank). Only expands to `base_cols + 1` when genuine column-count
+    truncation occurred (a recovered row's rightmost cell already holds non-total text).
+    """
     tr_matches = list(_HTML_TR_RE.finditer(table_html))
     if len(tr_matches) != len(parsed.rows):
         return table_html
 
     base_cols = len(parsed.rows[0])
-    target_cols = base_cols + 1
 
-    # Rebuild the HTML table cleanly row by row, expanding rows from `base_cols` to `target_cols`.
+    def _can_shift_total_left(row: Sequence[str]) -> bool:
+        return (
+            len(row) >= 2
+            and _row_has_total_label(row)
+            and bool(row[-1].strip())
+            and not row[-2].strip()
+            and parse_money_value(row[-1]) is None
+        )
+
+    def _can_fill_in_place(ri: int) -> bool:
+        row = parsed.rows[ri]
+        if not row:
+            return False
+        if not row[-1].strip():
+            return True
+        return _can_shift_total_left(row)
+
+    needs_expand = any(not _can_fill_in_place(ri) for ri in recovered_by_row)
+    target_cols = (base_cols + 1) if needs_expand else base_cols
+
+    # Rebuild the HTML table cleanly row by row.
     pieces: list[str] = []
     cursor = 0
     for ri, m in enumerate(tr_matches):
@@ -1039,11 +1125,31 @@ def _patch_html_table_block(
         empty_cell = f"<{tag}></{tag}>"
 
         if ri in recovered_by_row:
-            # Truncated detail row: append recovered rightmost amount cell.
             amt_cell = f"<{tag}>{html_escape(recovered_by_row[ri])}</{tag}>"
-            new_inner = inner + amt_cell
-        elif len(cell_matches) == base_cols:
-            # Non-truncated row in the same table: insert empty cell to keep columns aligned with `target_cols`.
+            if not needs_expand and len(cell_matches) == base_cols:
+                if not row[-1].strip():
+                    # Fill existing blank rightmost cell in place without disturbing any other column.
+                    last_m = cell_matches[-1]
+                    new_inner = inner[: last_m.start()] + amt_cell + inner[last_m.end() :]
+                elif _can_shift_total_left(row):
+                    # Move right-shifted total label into blank cell `-2` and place recovered amount in cell `-1`.
+                    prev_m = cell_matches[-2]
+                    last_m = cell_matches[-1]
+                    lbl_cell = f"<{tag}>{html_escape(row[-1].strip())}</{tag}>"
+                    new_inner = (
+                        inner[: prev_m.start()]
+                        + lbl_cell
+                        + inner[prev_m.end() : last_m.start()]
+                        + amt_cell
+                        + inner[last_m.end() :]
+                    )
+                else:
+                    new_inner = inner
+            else:
+                # Truncated table expanded by +1 column: append recovered rightmost amount cell.
+                new_inner = inner + amt_cell
+        elif needs_expand and len(cell_matches) == base_cols:
+            # Non-truncated row in an expanded table: insert empty cell to keep columns aligned with `target_cols`.
             if (
                 base_cols >= 6
                 and _row_is_detail_signature(row, base_cols)
@@ -1051,6 +1157,10 @@ def _patch_html_table_block(
             ):
                 # Blank-payee detail row (e.g. date|code|voucher|start|end|desc|amt): insert blank payee at col 3.
                 ins_pos = cell_matches[3].start()
+                new_inner = inner[:ins_pos] + empty_cell + inner[ins_pos:]
+            elif _row_is_detail_signature(row, base_cols) and parse_money_value(row[-1]) is not None:
+                # Detail row that already has a rightmost amount: insert blank before the amount so it stays rightmost.
+                ins_pos = cell_matches[-1].start()
                 new_inner = inner[:ins_pos] + empty_cell + inner[ins_pos:]
             elif _row_is_detail_signature(row, base_cols):
                 # Unrecovered truncated detail row: pad blank amount at the rightmost column so cols 0..6 stay intact.
@@ -1095,7 +1205,12 @@ def recover_truncated_table_amounts(
         return text, None
 
     before = audit_table_alignment(text, tolerance=tolerance)
-    missing_issues = [iss for iss in before.issues if iss.kind == "detail_missing_amount"]
+    missing_issues = [
+        iss
+        for iss in before.issues
+        if iss.kind == "detail_missing_amount"
+        or (iss.kind == "subtotal_mismatch" and iss.actual is None)
+    ]
     if before.ok or not missing_issues:
         return text, None
 

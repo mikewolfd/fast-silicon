@@ -1706,7 +1706,11 @@ class FastOvisOCREngine:
                 if (
                     rec_rot != 0
                     and (table_qa_rec_meta is None or not table_qa_rec_meta.get("qa_ok_after"))
-                    and any(iss.kind == "detail_missing_amount" for iss in audit_table_alignment(rendered).issues)
+                    and any(
+                        iss.kind == "detail_missing_amount"
+                        or (iss.kind == "subtotal_mismatch" and iss.actual is None)
+                        for iss in audit_table_alignment(rendered).issues
+                    )
                 ):
                     try:
                         upright_vis = self._get_vision_prepass().recognize_image(
@@ -2279,7 +2283,7 @@ class FastOvisOCREngine:
         # Single image or explicit B=1 path keeps double-buffered ANE Vision + B=1 PLD fast path
         if n_sources == 1 or eff_bs <= 1:
             need_ane_prepass = do_orient or (do_zoom_req and any(sc is None for sc in schema_seq)) or spec_req in ("auto", "vision+self")
-            if n_sources == 1 or eff_deskew == "on" or not need_ane_prepass or all(p is not None for p in pre_seq):
+            if n_sources == 1 or eff_deskew != "off" or not need_ane_prepass or all(p is not None for p in pre_seq):
                 return [
                     self.ocr_image(
                         src,
@@ -2942,7 +2946,11 @@ class FastOvisOCREngine:
                 if (
                     rec_rot != 0
                     and (table_qa_rec_meta is None or not table_qa_rec_meta.get("qa_ok_after"))
-                    and any(iss.kind == "detail_missing_amount" for iss in audit_table_alignment(rendered).issues)
+                    and any(
+                        iss.kind == "detail_missing_amount"
+                        or (iss.kind == "subtotal_mismatch" and iss.actual is None)
+                        for iss in audit_table_alignment(rendered).issues
+                    )
                 ):
                     try:
                         upright_vis = self._get_vision_prepass().recognize_image(
