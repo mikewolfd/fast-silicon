@@ -2593,6 +2593,16 @@ class FastOvisOCREngine:
                     )
                 )
 
+        can_loop_recover_per_item = [
+            bool(
+                do_loop_recover
+                and tok_cap >= 32
+                and float(temperature) <= 0.0
+                and (not eff_loop_breaker or crop_boxes[i] is not None or rot_cws[i] != 0)
+            )
+            for i in range(n_items)
+        ]
+
         mm_results, mm_stats = batched_multimodal_generate(
             lm=self.lm,
             vision_model=self.vision_model,
@@ -2629,6 +2639,8 @@ class FastOvisOCREngine:
             pad_token_id=self.tokenizer.eos_token_id,
             prefill_chunk_size=min(512, int(self.prefill_chunk_size)) if self.prefill_chunk_size > 0 else 512,
             mrope_section=(int(mrope_sec[0]), int(mrope_sec[1]), int(mrope_sec[2])),
+            detect_loops=can_loop_recover_per_item,
+            loop_check_interval=64,
         )
         batch_peak_gb = float(mx.get_peak_memory() / 1e9)
         vocab_n = int(getattr(self.lm, "vocab_n", len(self._new_to_old)))
@@ -2637,15 +2649,22 @@ class FastOvisOCREngine:
         results: list[OCRResult] = []
         for i, mm_res in enumerate(mm_results):
             gen_ids = mm_res.generated_ids
-            can_loop_recover = bool(
-                do_loop_recover
-                and tok_cap >= 32
-                and float(temperature) <= 0.0
-                and (not eff_loop_breaker or crop_boxes[i] is not None or rot_cws[i] != 0)
-            )
-            aborted_loop = detect_catastrophic_token_loop(gen_ids, decode_fn=decode_fn) if can_loop_recover else None
+            can_loop_recover = can_loop_recover_per_item[i]
+            evicted_loop = getattr(mm_res, "evicted_loop", None)
+            mm_finish_reason = getattr(mm_res, "finish_reason", None)
+            if can_loop_recover:
+                if evicted_loop is not None:
+                    aborted_loop: tuple[int, int] | None = evicted_loop
+                else:
+                    aborted_loop = detect_catastrophic_token_loop(gen_ids, decode_fn=decode_fn)
+            else:
+                aborted_loop = None
             hit_length = bool(mm_res.hit_max_tokens) or (
-                (not mm_res.hit_eos) and len(gen_ids) >= tok_cap and schema_seq[i] is None
+                (not mm_res.hit_eos)
+                and evicted_loop is None
+                and mm_finish_reason != "loop"
+                and len(gen_ids) >= tok_cap
+                and schema_seq[i] is None
             )
             post_cap_abort = False
             if aborted_loop is None and can_loop_recover and hit_length and _MAX_POST_CAP_RETRIES > 0:
@@ -2716,6 +2735,7 @@ class FastOvisOCREngine:
                     "aborted_at_tokens": len(gen_ids),
                     "detected_period": int(aborted_loop[0]),
                     "detected_repeats": int(aborted_loop[1]),
+                    "evicted_in_decode": bool(evicted_loop is not None),
                     "prior_crop_box": list(crop_boxes[i]) if crop_boxes[i] is not None else None,
                     "prior_rotation_cw": int(rot_cws[i]),
                 }
@@ -2760,7 +2780,11 @@ class FastOvisOCREngine:
             verify_passes = int(getattr(mm_res, "verify_passes", 0))
             peak_gb = batch_peak_gb
             decode_tps = (total_gen / (dec_ms / 1000.0)) if dec_ms > 0.0 else 0.0
-            eff_finish_reason = "length" if mm_res.hit_max_tokens else "stop"
+            eff_finish_reason = (
+                "loop"
+                if (evicted_loop is not None or mm_finish_reason == "loop")
+                else ("length" if mm_res.hit_max_tokens else "stop")
+            )
 
             cont_meta: dict[str, Any] | None = None
             if (

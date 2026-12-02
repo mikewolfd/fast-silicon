@@ -521,5 +521,142 @@ def test_rolling_multimodal_generate_pld_and_ar_parity_cpu() -> None:
         assert st_pld["rolling"] is True and st_pld["use_pld"] is True and st_pld["replacements"] == 2
         assert st_pld["accepted_draft_tokens"] > 0
         assert st_pld["total_decode_steps"] < st_ar["total_decode_steps"]
+        assert st_ar["loop_evictions"] == 0 and st_pld["loop_evictions"] == 0
+        assert all(r.finish_reason == "stop" and r.evicted_loop is None for r in res_ar)
+        assert all(r.finish_reason == "stop" and r.evicted_loop is None for r in res_pld)
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+def test_rolling_multimodal_detect_loops_opt_in_default_and_eviction_cpu() -> None:
+    """Verify `detect_loops` defaults to False (preserving callers) and evicts looping slots <= 256 toks when True."""
+    vocab_sz = 32
+    eos_id = 0
+    pad_id = 1
+    img_tok = 2
+    marker_to_seq: dict[int, list[int]] = {
+        20: [10] * 600,
+        21: [14, 15, 16, 17, eos_id],
+    }
+
+    @dataclass
+    class _Cfg:
+        hidden_size: int = 8
+        rot_dims: int = 4
+        rope_theta: float = 10000.0
+        mrope_section: tuple[int, int, int] = (1, 1, 1)
+        linear_key_head_dim: int = 32
+        linear_conv_kernel_dim: int = 4
+
+    class _LM:
+        def __init__(self) -> None:
+            self.cfg = _Cfg()
+            self.vocab_n = vocab_sz
+            self.vocab_remap = None
+
+        def make_cache(self, *, kv_step: int = 64, kv_i8: Any = "bf16", gdn_state_mode: str = "fp32", batch_size: int = 1) -> list[Any]:
+            return [DeltaSlotCache(state_mode="fp32"), GrowingKVCache(step=kv_step, kv_i8="bf16")]
+
+        def embed_tokens(self, ids: mx.array) -> mx.array:
+            b, s = int(ids.shape[0]), int(ids.shape[1])
+            out = np.zeros((b, s, self.cfg.hidden_size), dtype=np.float32)
+            out[:, :, 0] = np.asarray(ids).astype(np.float32)
+            return mx.array(out, dtype=mx.bfloat16)
+
+        def precompute_rope_trig(self, pos: mx.array) -> tuple[mx.array, mx.array]:
+            b, s = int(pos.shape[0]), int(pos.shape[1])
+            return mx.ones((b, 1, s, 2), dtype=mx.bfloat16), mx.zeros((b, 1, s, 2), dtype=mx.bfloat16)
+
+        def forward_hidden(self, input_ids: mx.array | None, cache: list[Any], *, inputs_embeds: mx.array | None = None, valid_token_scale: mx.array | None = None, **_kw: Any) -> mx.array:
+            emb = self.embed_tokens(input_ids) if input_ids is not None else inputs_embeds
+            assert emb is not None
+            b, s, h = int(emb.shape[0]), int(emb.shape[1]), int(emb.shape[2])
+            emb_np = np.asarray(emb.astype(mx.float32))
+            gdn, kv = cache[0], cache[1]
+            if gdn._rec_state is None:
+                pm = np.zeros((b,), dtype=np.float32)
+                ps = np.zeros((b,), dtype=np.float32)
+            else:
+                st = np.asarray(gdn._rec_state.astype(mx.float32))
+                pm, ps = st[:, 0, 0, 0].copy(), st[:, 0, 1, 0].copy()
+            out = np.zeros((b, s, h), dtype=np.float32)
+            for r in range(b):
+                for t in range(s):
+                    ok = True if valid_token_scale is None else (float(valid_token_scale[r, t, 0].item()) > 0.5)
+                    if ok:
+                        tv = int(round(float(emb_np[r, t, 0])))
+                        if tv in marker_to_seq:
+                            pm[r], ps[r] = float(tv), 0.0
+                        else:
+                            ps[r] += 1.0
+                    out[r, t, 0], out[r, t, 1] = pm[r], ps[r]
+            gdn.conv_state = mx.zeros((b, 3, 4), dtype=mx.bfloat16)
+            nr = np.zeros((b, 1, 4, 32), dtype=np.float32)
+            nr[:, 0, 0, 0], nr[:, 0, 1, 0] = pm, ps
+            gdn.rec_state = mx.array(nr, dtype=mx.float32)
+            kv.update_and_fetch(mx.zeros((b, 1, s, 32), dtype=mx.bfloat16), mx.zeros((b, 1, s, 32), dtype=mx.bfloat16))
+            return mx.array(out, dtype=mx.bfloat16)
+
+        def project_logits(self, hidden: mx.array) -> mx.array:
+            b, s, _ = int(hidden.shape[0]), int(hidden.shape[1]), int(hidden.shape[2])
+            h_np = np.asarray(hidden.astype(mx.float32))
+            logits = np.full((b, s, vocab_sz), -20.0, dtype=np.float32)
+            for r in range(b):
+                for t in range(s):
+                    seq = marker_to_seq.get(int(round(float(h_np[r, t, 0]))), [eos_id])
+                    st = int(round(float(h_np[r, t, 1])))
+                    logits[r, t, seq[st] if 0 <= st < len(seq) else eos_id] = 20.0
+            return mx.array(logits, dtype=mx.bfloat16)
+
+    prompts = [[3, 20], [4, 21]]
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        lm = _LM()
+        # Default detect_loops=False runs to max_tokens=300
+        res_off, st_off = rolling_multimodal_generate(
+            lm=lm,
+            vision_model=None,
+            tokenizer=object(),
+            images_per_item=[None, None],
+            prompt_builder=lambda i, _vc: (prompts[i], []),
+            image_token_id=img_tok,
+            new_to_old=np.arange(vocab_sz, dtype=np.int32),
+            use_pld=False,
+            max_tokens=300,
+            batch_size=2,
+            rolling_max_batch_size=2,
+            kv_step=64,
+            stop_ids=frozenset({eos_id}),
+            pad_token_id=pad_id,
+        )
+        assert len(res_off[0].generated_ids) == 300 and res_off[0].hit_max_tokens is True
+        assert res_off[0].finish_reason == "length" and st_off["loop_evictions"] == 0
+        assert res_off[1].generated_ids == [14, 15, 16, 17]
+
+        # detect_loops=True evicts item 0 <= 256 tokens and keeps item 1 bit-identical
+        res_on, st_on = rolling_multimodal_generate(
+            lm=lm,
+            vision_model=None,
+            tokenizer=object(),
+            images_per_item=[None, None],
+            prompt_builder=lambda i, _vc: (prompts[i], []),
+            image_token_id=img_tok,
+            new_to_old=np.arange(vocab_sz, dtype=np.int32),
+            use_pld=False,
+            max_tokens=300,
+            batch_size=2,
+            rolling_max_batch_size=2,
+            kv_step=64,
+            stop_ids=frozenset({eos_id}),
+            pad_token_id=pad_id,
+            detect_loops=True,
+            loop_check_interval=64,
+        )
+        assert len(res_on[0].generated_ids) <= 256
+        assert res_on[0].finish_reason == "loop" and res_on[0].evicted_loop == (1, 40)
+        assert res_on[0].hit_max_tokens is False and res_on[0].hit_eos is False
+        assert st_on["loop_evictions"] == 1
+        assert res_on[1].generated_ids == [14, 15, 16, 17] and res_on[1].finish_reason == "stop"
     finally:
         mx.set_default_device(prev_dev)

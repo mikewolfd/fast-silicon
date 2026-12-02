@@ -21,6 +21,7 @@ from fast_shared.grammar import (
     GrammarHelper,
     apply_loop_breaker_penalties_1d,
     compute_loop_breaker_penalties,
+    detect_catastrophic_token_loop,
     safe_argmax_1d,
     sample_unconstrained,
 )
@@ -311,6 +312,33 @@ class BatchedMMItemResult:
     drafted_tokens: int = 0
     accepted_draft_tokens: int = 0
     verify_passes: int = 0
+    evicted_loop: tuple[int, int] | None = None
+    finish_reason: str | None = None
+
+
+def _normalize_detect_loops(detect_loops: bool | Sequence[bool], n_items: int) -> list[bool]:
+    """Normalize scalar or per-item `detect_loops` flag to a length-`n_items` boolean list."""
+    if isinstance(detect_loops, bool):
+        return [detect_loops] * n_items
+    flags = [bool(x) for x in detect_loops]
+    if len(flags) != n_items:
+        raise ValueError(f"Expected {n_items} detect_loops entries, got {len(flags)}")
+    return flags
+
+
+def _make_loop_decode_fn(tokenizer: Any) -> Callable[[Sequence[int]], str] | None:
+    """Build a safe token-decoding callback for table/separator exemptions, or None if unavailable."""
+    decode_attr = getattr(tokenizer, "decode", None)
+    if not callable(decode_attr):
+        return None
+
+    def _decode(tids: Sequence[int]) -> str:
+        try:
+            return str(decode_attr(tids, skip_special_tokens=True))
+        except TypeError:
+            return str(decode_attr(tids))
+
+    return _decode
 
 
 def batched_multimodal_generate(
@@ -352,6 +380,8 @@ def batched_multimodal_generate(
     pad_token_id: int,
     prefill_chunk_size: int = 512,
     mrope_section: tuple[int, int, int] | None = None,
+    detect_loops: bool | Sequence[bool] = False,
+    loop_check_interval: int = 64,
 ) -> tuple[list[BatchedMMItemResult], dict[str, Any]]:
     """Run grid-bucketed ViT + 3D MRoPE chunked prefill + active-compacted or rolling decode."""
     n_items = len(images_per_item)
@@ -359,6 +389,7 @@ def batched_multimodal_generate(
         return [], {
             "waves": 0,
             "compactions": 0,
+            "loop_evictions": 0,
             "vit_ms": 0.0,
             "prefill_ms": 0.0,
             "decode_ms": 0.0,
@@ -405,6 +436,8 @@ def batched_multimodal_generate(
             max_pixels=max_pixels,
             min_pixels_per_item=min_pixels_per_item,
             max_pixels_per_item=max_pixels_per_item,
+            detect_loops=detect_loops,
+            loop_check_interval=loop_check_interval,
         )
 
     if min_pixels_per_item is not None and len(min_pixels_per_item) != n_items:
@@ -626,6 +659,12 @@ def batched_multimodal_generate(
     pf_ms_total = 0.0
     dec_ms_total = 0.0
     compactions = 0
+    detect_loops_all = _normalize_detect_loops(detect_loops, n_items)
+    eff_loop_interval = max(16, int(loop_check_interval))
+    next_loop_check_all = [eff_loop_interval] * n_items
+    evicted_loop_all: list[tuple[int, int] | None] = [None] * n_items
+    loop_evictions = 0
+    loop_decode_fn = _make_loop_decode_fn(tokenizer) if any(detect_loops_all) else None
     vocab_size = int(tokenizer.vocab_size)
     chunk_sz = max(64, int(prefill_chunk_size))
 
@@ -813,6 +852,7 @@ def batched_multimodal_generate(
             h_1d: mx.array,
             fast_tok: int | None = None,
         ) -> None:
+            nonlocal loop_evictions
             orig_i = wave[w_i][0]
             m_i = matchers_all[orig_i]
             g_i = grammars[orig_i]
@@ -901,6 +941,14 @@ def batched_multimodal_generate(
                 done_w[w_i] = True
                 hit_max_all[orig_i] = True
                 return
+            if detect_loops_all[orig_i] and len(ans_all[orig_i]) >= next_loop_check_all[orig_i]:
+                loop_hit = detect_catastrophic_token_loop(ans_all[orig_i], decode_fn=loop_decode_fn)
+                if loop_hit is not None:
+                    evicted_loop_all[orig_i] = loop_hit
+                    loop_evictions += 1
+                    done_w[w_i] = True
+                    return
+                next_loop_check_all[orig_i] = len(ans_all[orig_i]) + eff_loop_interval
             pending_q[w_i] = [tid] + ff_clean
 
         for _step in range(max_tokens + 2):
@@ -1031,12 +1079,19 @@ def batched_multimodal_generate(
             image_grids=[vi.grid_thw for vi in item_vins[i]],
             telemetry=tels_all[i],
             dropped_visual_tokens=dropped_vis_all[i],
+            evicted_loop=evicted_loop_all[i],
+            finish_reason=(
+                "loop"
+                if evicted_loop_all[i] is not None
+                else ("length" if hit_max_all[i] else "stop")
+            ),
         )
         for i in range(n_items)
     ]
     return results, {
         "waves": len(waves),
         "compactions": compactions,
+        "loop_evictions": loop_evictions,
         "vit_ms": round(total_vit_ms, 2),
         "prefill_ms": round(pf_ms_total, 2),
         "decode_ms": round(dec_ms_total, 2),

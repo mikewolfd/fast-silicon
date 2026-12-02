@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Callable, Sequence
 import mlx.core as mx
 import numpy as np
 
-from fast_shared.grammar import safe_argmax_1d
+from fast_shared.grammar import detect_catastrophic_token_loop, safe_argmax_1d
 from fast_shared.kv_quant import KVMode
 from fast_shared.qwen35_vision import compute_mrope_positions, precompute_mrope_trig
 from fast_shared.vision_preprocess import QwenVisionInputs, build_qwen_vision_inputs, load_image
@@ -272,9 +272,16 @@ def rolling_multimodal_generate(
     long_page_single_threshold_vis_tok: int = 8000,
     sort_shortest_first: bool = True,
     host_mem_gb: float | None = None,
+    detect_loops: bool | Sequence[bool] = False,
+    loop_check_interval: int = 64,
 ) -> tuple[list[BatchedMMItemResult], dict[str, Any]]:
     """Continuous rolling multimodal decode with immediate finished-slot admission and batched speculative PLD."""
-    from .multimodal_batch import BatchedMMItemResult, _make_hybrid_cache
+    from .multimodal_batch import (
+        BatchedMMItemResult,
+        _make_hybrid_cache,
+        _make_loop_decode_fn,
+        _normalize_detect_loops,
+    )
 
     n_items = len(images_per_item)
     if n_items == 0:
@@ -283,6 +290,7 @@ def rolling_multimodal_generate(
             "use_pld": bool(use_pld),
             "waves": 0,
             "compactions": 0,
+            "loop_evictions": 0,
             "vit_ms": 0.0,
             "prefill_ms": 0.0,
             "decode_ms": 0.0,
@@ -379,6 +387,11 @@ def rolling_multimodal_generate(
     ans_all: list[list[int]] = [[] for _ in range(n_items)]
     hit_eos_all = [False] * n_items
     hit_max_all = [False] * n_items
+    evicted_loop_all: list[tuple[int, int] | None] = [None] * n_items
+    detect_loops_all = _normalize_detect_loops(detect_loops, n_items)
+    eff_loop_interval = max(16, int(loop_check_interval))
+    next_loop_check_all = [eff_loop_interval] * n_items
+    loop_decode_fn = _make_loop_decode_fn(tokenizer) if any(detect_loops_all) else None
     drafted_all = [0] * n_items
     accepted_all = [0] * n_items
     verify_passes_all = [0] * n_items
@@ -391,6 +404,7 @@ def rolling_multimodal_generate(
     active_slot_steps = 0
     replacements = 0
     compactions = 0
+    loop_evictions = 0
 
     drafters_all = list(drafters) if drafters is not None else [None] * n_items
     spec_modes_all = list(spec_modes) if spec_modes is not None else ["off"] * n_items
@@ -445,7 +459,7 @@ def rolling_multimodal_generate(
 
     def _run_pool(pool_rows: list[Any], req_max_slots: int) -> None:
         nonlocal pf_ms_total, dec_ms_acc, total_decode_steps, slot_step_capacity
-        nonlocal active_slot_steps, replacements, compactions, first_b_slots
+        nonlocal active_slot_steps, replacements, compactions, loop_evictions, first_b_slots
         if not pool_rows:
             return
         pool_n = len(pool_rows)
@@ -465,6 +479,18 @@ def rolling_multimodal_generate(
         slot_pending: list[list[int]] = [[] for _ in range(b_slots)]
         slot_true_pos: list[int] = [0] * b_slots
         slot_kv_len: list[int] = [0] * b_slots
+
+        def _check_slot_loop(orig_i: int) -> tuple[int, int] | None:
+            if not detect_loops_all[orig_i]:
+                return None
+            cur_len = len(ans_all[orig_i])
+            if cur_len < next_loop_check_all[orig_i]:
+                return None
+            hit = detect_catastrophic_token_loop(ans_all[orig_i], decode_fn=loop_decode_fn)
+            if hit is not None:
+                return hit
+            next_loop_check_all[orig_i] = cur_len + eff_loop_interval
+            return None
 
         def _prefill_and_admit(
             slot_r: int,
@@ -555,15 +581,22 @@ def rolling_multimodal_generate(
                 hit_eos_all[orig_i] = True
                 slot_done[slot_r] = True
                 slot_pending[slot_r] = []
+                slot_kv_len[slot_r] = 0
             else:
                 ans_all[orig_i].append(first_tok)
                 if len(ans_all[orig_i]) >= max_tokens:
                     hit_max_all[orig_i] = True
                     slot_done[slot_r] = True
                     slot_pending[slot_r] = []
+                    slot_kv_len[slot_r] = 0
                 else:
                     slot_done[slot_r] = False
                     slot_pending[slot_r] = [first_tok]
+            if slot_done[slot_r]:
+                new_max_kv = max(slot_kv_len) if slot_kv_len else 0
+                for entry in active_cache:
+                    if isinstance(entry, GrowingKVCache) and entry.offset > new_max_kv:
+                        entry.rewind_to(new_max_kv)
 
         queue_idx = 0
         for r in range(b_slots):
@@ -747,11 +780,21 @@ def rolling_multimodal_generate(
                             hit_max_all[orig_i] = True
                         slot_done[r] = True
                         slot_pending[r] = []
+                        slot_kv_len[r] = 0
                         n_acc[r] = 0
                     else:
-                        slot_pending[r] = next_pending
-                        slot_true_pos[r] += consumed_r
-                        n_acc[r] = consumed_r
+                        loop_hit = _check_slot_loop(orig_i)
+                        if loop_hit is not None:
+                            evicted_loop_all[orig_i] = loop_hit
+                            loop_evictions += 1
+                            slot_done[r] = True
+                            slot_pending[r] = []
+                            slot_kv_len[r] = 0
+                            n_acc[r] = 0
+                        else:
+                            slot_pending[r] = next_pending
+                            slot_true_pos[r] += consumed_r
+                            n_acc[r] = consumed_r
 
                 rollback_gdn_batched(active_cache, n_acc, l_q, conv_k, cur_b)
                 slot_kv_len = scatter_kv_and_rewind(active_cache, slot_kv_len, n_acc, kv_prev, l_q, cur_b)
@@ -766,6 +809,7 @@ def rolling_multimodal_generate(
                         hit_eos_all[orig_i] = True
                         slot_done[r] = True
                         slot_pending[r] = []
+                        slot_kv_len[r] = 0
                         n_acc[r] = 0
                     else:
                         ans_all[orig_i].append(nxt_tok)
@@ -773,11 +817,21 @@ def rolling_multimodal_generate(
                             hit_max_all[orig_i] = True
                             slot_done[r] = True
                             slot_pending[r] = []
+                            slot_kv_len[r] = 0
                             n_acc[r] = 0
                         else:
-                            slot_pending[r] = [nxt_tok]
-                            slot_true_pos[r] += 1
-                            n_acc[r] = 1
+                            loop_hit = _check_slot_loop(orig_i)
+                            if loop_hit is not None:
+                                evicted_loop_all[orig_i] = loop_hit
+                                loop_evictions += 1
+                                slot_done[r] = True
+                                slot_pending[r] = []
+                                slot_kv_len[r] = 0
+                                n_acc[r] = 0
+                            else:
+                                slot_pending[r] = [nxt_tok]
+                                slot_true_pos[r] += 1
+                                n_acc[r] = 1
                 slot_kv_len = scatter_kv_and_rewind(active_cache, slot_kv_len, n_acc, kv_prev, 1, cur_b)
             dec_ms_acc += (time.perf_counter() - t_step0) * 1000.0
 
@@ -815,6 +869,12 @@ def rolling_multimodal_generate(
             drafted_tokens=drafted_all[i],
             accepted_draft_tokens=accepted_all[i],
             verify_passes=verify_passes_all[i],
+            evicted_loop=evicted_loop_all[i],
+            finish_reason=(
+                "loop"
+                if evicted_loop_all[i] is not None
+                else ("length" if hit_max_all[i] else "stop")
+            ),
         )
         for i in range(n_items)
     ]
@@ -826,6 +886,7 @@ def rolling_multimodal_generate(
         "b_slots": b_slots,
         "replacements": replacements,
         "compactions": compactions,
+        "loop_evictions": loop_evictions,
         "total_decode_steps": total_decode_steps,
         "slot_step_capacity": slot_step_capacity,
         "active_slot_steps": active_slot_steps,

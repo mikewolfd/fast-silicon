@@ -516,6 +516,15 @@ def apply_loop_breaker_penalties_1d(
 
 
 _TABLE_MARKUP_MARKERS: tuple[str, ...] = ("<td", "</td", "<tr", "</tr", "<th", "</th", "|")
+_SEPARATOR_PUNCT_CHARS: frozenset[str] = frozenset({"-", "=", "_", ".", ":", "|"})
+
+
+def _is_table_or_separator_pattern(txt: str) -> bool:
+    """Return True for HTML/GFM table markup or pure Markdown/table divider punctuation."""
+    if any(m in txt for m in _TABLE_MARKUP_MARKERS):
+        return True
+    compact = "".join(txt.split())
+    return bool(compact) and set(compact).issubset(_SEPARATOR_PUNCT_CHARS)
 
 
 def _token_tail_repeat_4gram_rate(token_ids: Sequence[int], *, tail_len: int = 256) -> float:
@@ -582,7 +591,7 @@ def detect_catastrophic_token_loop(
         if reps >= req_base:
             if decode_fn is not None and reps < req_tbl:
                 txt = decode_fn(pat).lower()
-                if any(m in txt for m in _TABLE_MARKUP_MARKERS):
+                if _is_table_or_separator_pattern(txt):
                     continue
             return (p, reps)
 
