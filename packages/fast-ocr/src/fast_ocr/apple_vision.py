@@ -11,6 +11,8 @@ from pathlib import Path
 import plistlib
 import platform
 import re
+import struct
+import threading
 import time
 from typing import Any, Callable, Literal, Sequence
 
@@ -29,6 +31,35 @@ from .types import OCRBox, OCRLine, OCRResult, OCRTimings, OutputFormat, PageAna
 
 _BAND_OVERLAP = 0.02
 _BAND_EDGE = 0.005
+_RUNNER_BIND_LOCK = threading.Lock()
+_TIFF_RGB_HEADER_BYTES = 140
+_TIFF_MAX_RGB_BYTES = (1 << 32) - 1 - _TIFF_RGB_HEADER_BYTES
+
+
+def _build_uncompressed_rgb_tiff_header(width: int, height: int) -> bytes:
+    """Build a 140-byte little-endian baseline uncompressed 24-bit RGB TIFF header."""
+    w = int(width)
+    h = int(height)
+    nbytes = w * h * 3
+    entries = (
+        (256, 4, 1, w),       # ImageWidth (LONG)
+        (257, 4, 1, h),       # ImageLength (LONG)
+        (258, 3, 3, 134),     # BitsPerSample (3x SHORT at offset 134 -> 8, 8, 8)
+        (259, 3, 1, 1),       # Compression = 1 (None)
+        (262, 3, 1, 2),       # PhotometricInterpretation = 2 (RGB)
+        (273, 4, 1, 140),     # StripOffsets = 140
+        (277, 3, 1, 3),       # SamplesPerPixel = 3
+        (278, 4, 1, h),       # RowsPerStrip = height
+        (279, 4, 1, nbytes),  # StripByteCounts = w * h * 3
+        (284, 3, 1, 1),       # PlanarConfiguration = 1 (Chunky RGB)
+    )
+    return b"".join(
+        (
+            struct.pack("<2sHIH", b"II", 42, 8, len(entries)),
+            *(struct.pack("<HHII", tag, typ, cnt, val) for tag, typ, cnt, val in entries),
+            struct.pack("<IHHH", 0, 8, 8, 8),
+        )
+    )
 _CURRENCY_RE = re.compile(
     r"(?:\$|USD)\s*\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?\b|\b\d{1,3}(?:,\d{3})+\.\d{2}\b|\b\d+\.\d{2}\b"
 )
@@ -111,7 +142,7 @@ def _get_macos_vision_provenance() -> dict[str, str]:
 
 
 class _NativeVisionRunner:
-    """Single-worker PyObjC `VNRecognizeTextRequest` wrapper with zero `CGDataProviderCreateWithData` leak."""
+    """Thread-safe PyObjC `VNRecognizeTextRequest` wrapper with per-call request state and zero leak."""
 
     def __init__(
         self,
@@ -131,44 +162,158 @@ class _NativeVisionRunner:
         self.quartz = Quartz
         self.vision = Vision
         self.objc = objc
+        self._level_val = 1 if level == "fast" else 0
+        self._languages = tuple(languages)
+        self._language_correction = bool(language_correction)
+        self._tls = threading.local()
+        self._bind_lock = threading.Lock()
+        self._bind_objc_symbols()
 
-        req = Vision.VNRecognizeTextRequest.alloc().init()
-        req.setRecognitionLevel_(1 if level == "fast" else 0)
-        supported = req.supportedRecognitionLanguagesAndReturnError_(None)[0]
-        if not set(languages) <= set(supported):
-            raise ValueError(f"Unsupported Apple Vision languages {languages}; supported={sorted(supported)}")
-        req.setRecognitionLanguages_(list(languages))
-        req.setUsesLanguageCorrection_(bool(language_correction))
-        rev_fn = getattr(req, "revision", None)
-        self.revision: int | None = int(rev_fn()) if callable(rev_fn) else None
-        self.request = req
-        self.last_vectors: list[tuple[float, float]] = []
+        with self._autorelease_pool():
+            probe_req = self._make_request()
+            supported = probe_req.supportedRecognitionLanguagesAndReturnError_(None)[0]
+            if not set(self._languages) <= set(supported):
+                raise ValueError(f"Unsupported Apple Vision languages {languages}; supported={sorted(supported)}")
+            rev_fn = getattr(probe_req, "revision", None)
+            self.revision: int | None = int(rev_fn()) if callable(rev_fn) else None
+            self._tls.request = probe_req
+            # Warm PyObjC lazy bridge & selector bindings on the main thread before any worker threads start.
+            if self._ns_mutable_data_cls is not None:
+                warm_data = self._make_tiff_nsdata(bytes(12), 2, 2)
+                warm_handler = self._vn_handler_cls.alloc().initWithData_options_(warm_data, None)
+                _ = getattr(warm_handler, "performRequests_error_", None)
+                del warm_handler, warm_data
+            else:
+                warm_cg = self._make_cgimage(bytes(12), 2, 2)
+                warm_handler = self._vn_handler_cls.alloc().initWithCGImage_options_(warm_cg, None)
+                _ = getattr(warm_handler, "performRequests_error_", None)
+                del warm_handler, warm_cg
+            _ = getattr(probe_req, "results", None)
+            del probe_req
 
-    def _make_cgimage(self, rgb_bytes: bytes, width: int, height: int) -> Any:
+    def _bind_objc_symbols(self) -> None:
+        """Eagerly resolve all PyObjC lazy-imported symbols onto `self` so worker threads never race `funcmap.pop`."""
         q = self.quartz
-        ns_data = self.foundation.NSData.dataWithBytes_length_(rgb_bytes, len(rgb_bytes))
-        provider = q.CGDataProviderCreateWithCFData(ns_data)
-        return q.CGImageCreate(
+        f = self.foundation
+        v = self.vision
+        o = self.objc
+        self._ns_data_cls = getattr(f, "NSData", None)
+        self._ns_mutable_data_cls = getattr(f, "NSMutableData", None)
+        self._cg_provider_create = q.CGDataProviderCreateWithCFData
+        self._cg_colorspace_rgb = q.CGColorSpaceCreateDeviceRGB
+        self._cg_image_create = q.CGImageCreate
+        self._cg_bitmap_info = q.kCGBitmapByteOrderDefault | q.kCGImageAlphaNone
+        self._cg_rendering_intent = q.kCGRenderingIntentDefault
+        self._vn_text_req_cls = v.VNRecognizeTextRequest
+        self._vn_handler_cls = v.VNImageRequestHandler
+        self._autorelease_pool = o.autorelease_pool
+        self._objc_symbols_bound = True
+
+    def _ensure_objc_symbols(self) -> None:
+        if getattr(self, "_objc_symbols_bound", False):
+            return
+        lock = getattr(self, "_bind_lock", None) or _RUNNER_BIND_LOCK
+        with lock:
+            if not getattr(self, "_objc_symbols_bound", False):
+                self._bind_objc_symbols()
+
+    @property
+    def last_vectors(self) -> list[tuple[float, float]]:
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            return []
+        vecs = getattr(tls, "last_vectors", None)
+        return list(vecs) if vecs is not None else []
+
+    @last_vectors.setter
+    def last_vectors(self, value: Sequence[tuple[float, float]]) -> None:
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            tls = threading.local()
+            self._tls = tls
+        tls.last_vectors = list(value)
+
+    def _make_request(self) -> Any:
+        req = self._vn_text_req_cls.alloc().init()
+        req.setRecognitionLevel_(self._level_val)
+        req.setRecognitionLanguages_(list(self._languages))
+        req.setUsesLanguageCorrection_(self._language_correction)
+        return req
+
+    def _get_request(self) -> Any:
+        """Return one reusable `VNRecognizeTextRequest` per worker thread/process (zero per-call churn)."""
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            tls = threading.local()
+            self._tls = tls
+        req = getattr(tls, "request", None)
+        if req is None:
+            req = self._make_request()
+            tls.request = req
+        return req
+
+    def _make_tiff_nsdata(
+        self,
+        rgb_bytes: bytes | bytearray | memoryview,
+        width: int,
+        height: int,
+    ) -> Any:
+        """Wrap contiguous RGB bytes with a 140-byte uncompressed TIFF header in owned `NSMutableData`."""
+        buf: bytes | bytearray | memoryview = rgb_bytes
+        if isinstance(buf, memoryview) and not buf.c_contiguous:
+            buf = bytes(buf)
+        nbytes = len(buf)
+        hdr = _build_uncompressed_rgb_tiff_header(width, height)
+        ns_data = self._ns_mutable_data_cls.alloc().initWithCapacity_(len(hdr) + nbytes)
+        ns_data.appendBytes_length_(hdr, len(hdr))
+        ns_data.appendBytes_length_(buf, nbytes)
+        return ns_data
+
+    def _make_cgimage(self, rgb_bytes: bytes | bytearray | memoryview, width: int, height: int) -> Any:
+        buf: bytes | bytearray | memoryview = rgb_bytes
+        if isinstance(buf, memoryview) and not buf.c_contiguous:
+            buf = bytes(buf)
+        alloc_fn = getattr(self._ns_data_cls, "alloc", None)
+        if callable(alloc_fn):
+            ns_data = alloc_fn().initWithBytes_length_(buf, len(buf))
+        else:
+            ns_data = self._ns_data_cls.dataWithBytes_length_(buf, len(buf))
+        provider = self._cg_provider_create(ns_data)
+        color_space = self._cg_colorspace_rgb()
+        cg_img = self._cg_image_create(
             width,
             height,
             8,
             24,
             width * 3,
-            q.CGColorSpaceCreateDeviceRGB(),
-            q.kCGBitmapByteOrderDefault | q.kCGImageAlphaNone,
+            color_space,
+            self._cg_bitmap_info,
             provider,
             None,
             False,
-            q.kCGRenderingIntentDefault,
+            self._cg_rendering_intent,
         )
+        del color_space, provider, ns_data
+        return cg_img
 
-    def __call__(self, rgb_bytes: bytes, width: int, height: int) -> list[tuple[str, float, list[float]]]:
-        with self.objc.autorelease_pool():
-            handler = self.vision.VNImageRequestHandler.alloc().initWithCGImage_options_(
-                self._make_cgimage(rgb_bytes, width, height),
-                None,
-            )
-            done = handler.performRequests_error_([self.request], None)
+    def _run_once(
+        self,
+        rgb_bytes: bytes | bytearray | memoryview,
+        width: int,
+        height: int,
+    ) -> tuple[list[tuple[str, float, list[float]]], list[tuple[float, float]]]:
+        """Run one isolated Vision request; caller must wrap in `objc.autorelease_pool()`."""
+        req = self._get_request()
+        ns_data = None
+        cg_img = None
+        if self._ns_mutable_data_cls is not None and len(rgb_bytes) <= _TIFF_MAX_RGB_BYTES:
+            ns_data = self._make_tiff_nsdata(rgb_bytes, width, height)
+            handler = self._vn_handler_cls.alloc().initWithData_options_(ns_data, None)
+        else:
+            cg_img = self._make_cgimage(rgb_bytes, width, height)
+            handler = self._vn_handler_cls.alloc().initWithCGImage_options_(cg_img, None)
+        try:
+            done = handler.performRequests_error_([req], None)
             ok, error = done if isinstance(done, tuple) else (bool(done), None)
             if not ok or error is not None:
                 raise RuntimeError(f"Apple Vision recognition failed: {error}")
@@ -176,7 +321,7 @@ class _NativeVisionRunner:
             vecs: list[tuple[float, float]] = []
             fw = float(width)
             fh = float(height)
-            for res in self.request.results() or ():
+            for res in req.results() or ():
                 box = res.boundingBox()
                 tl = res.topLeft()
                 tr = res.topRight()
@@ -188,8 +333,25 @@ class _NativeVisionRunner:
                     )
                 )
                 vecs.append(((float(tr.x) - float(tl.x)) * fw, (float(tr.y) - float(tl.y)) * fh))
-            self.last_vectors = vecs
-            return out
+            return out, vecs
+        finally:
+            del handler, ns_data, cg_img
+
+    def recognize_with_vectors(
+        self,
+        rgb_bytes: bytes | bytearray | memoryview,
+        width: int,
+        height: int,
+    ) -> tuple[list[tuple[str, float, list[float]]], list[tuple[float, float]]]:
+        """Thread-safe recognition returning `(detections, vectors)` with zero shared mutable state."""
+        self._ensure_objc_symbols()
+        with self._autorelease_pool():
+            return self._run_once(rgb_bytes, width, height)
+
+    def __call__(self, rgb_bytes: bytes | bytearray | memoryview, width: int, height: int) -> list[tuple[str, float, list[float]]]:
+        out, vecs = self.recognize_with_vectors(rgb_bytes, width, height)
+        self.last_vectors = vecs
+        return out
 
 
 def _solve_perspective_coeffs(
@@ -446,17 +608,21 @@ def deskew_document_image(
 
 
 def _recognize_banded_with_vectors(
-    engine: Callable[[bytes, int, int], list[tuple[str, float, list[float]]]],
-    rgb_bytes: bytes,
+    engine: Callable[[Any, int, int], list[tuple[str, float, list[float]]]],
+    rgb_bytes: bytes | bytearray | memoryview,
     width: int,
     height: int,
     *,
     bands: int = 1,
 ) -> tuple[list[tuple[str, float, list[float]]], list[tuple[float, float]] | None]:
     n_bands = max(1, int(bands))
+    rec_with_vecs = getattr(engine, "recognize_with_vectors", None)
     if n_bands == 1:
-        dets = engine(rgb_bytes, width, height)
-        raw_vecs = getattr(engine, "last_vectors", None)
+        if callable(rec_with_vecs):
+            dets, raw_vecs = rec_with_vecs(rgb_bytes, width, height)
+        else:
+            dets = engine(rgb_bytes, width, height)
+            raw_vecs = getattr(engine, "last_vectors", None)
         vecs = list(raw_vecs) if raw_vecs is not None and len(raw_vecs) == len(dets) else None
         return dets, vecs
 
@@ -476,8 +642,16 @@ def _recognize_banded_with_vectors(
         strip_h = bottom - top
         strip_bytes = rgb_bytes[top * row_bytes : bottom * row_bytes]
         found: list[tuple[str, float, list[float]]] = []
-        raw_found = engine(strip_bytes, width, strip_h)
-        raw_vecs = getattr(engine, "last_vectors", None)
+        try:
+            if callable(rec_with_vecs):
+                raw_found, raw_vecs = rec_with_vecs(strip_bytes, width, strip_h)
+            else:
+                raw_found = engine(strip_bytes, width, strip_h)
+                raw_vecs = getattr(engine, "last_vectors", None)
+        finally:
+            if isinstance(strip_bytes, memoryview):
+                strip_bytes.release()
+            del strip_bytes
         has_vecs = raw_vecs is not None and len(raw_vecs) == len(raw_found)
         strip_vecs.append(list(raw_vecs) if has_vecs else None)
         for text, conf, (x, y, w, h) in raw_found:
@@ -749,6 +923,7 @@ class AppleVisionOCR:
         self.auto_orient = bool(auto_orient)
         self.min_long_edge = max(0, int(min_long_edge))
         self._engine = engine
+        self._engine_lock = threading.Lock()
 
     @staticmethod
     def _prepare_vision_image(
@@ -776,13 +951,21 @@ class AppleVisionOCR:
         return img.resize((nw, nh), resample=Image.Resampling.BICUBIC), round(scale, 3)
 
     def _get_engine(self) -> Callable[[bytes, int, int], list[tuple[str, float, list[float]]]]:
-        if self._engine is None:
-            self._engine = _NativeVisionRunner(
-                level=self.level,
-                languages=self.languages,
-                language_correction=self.language_correction,
-            )
-        return self._engine
+        engine = self._engine
+        if engine is not None:
+            return engine
+        lock = getattr(self, "_engine_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._engine_lock = lock
+        with lock:
+            if self._engine is None:
+                self._engine = _NativeVisionRunner(
+                    level=self.level,
+                    languages=self.languages,
+                    language_correction=self.language_correction,
+                )
+            return self._engine
 
     def recognize_image(
         self,
@@ -795,39 +978,152 @@ class AppleVisionOCR:
         t_start = time.perf_counter()
         t_prep0 = t_start
         img = load_image(source)
-        w, h = img.size
-        vis_img, vis_scale = self._prepare_vision_image(img, min_long_edge=self.min_long_edge)
-        vw, vh = vis_img.size
-        rgb_bytes = vis_img.tobytes()
-        prep_ms = (time.perf_counter() - t_prep0) * 1000.0
+        try:
+            w, h = img.size
+            vis_img, vis_scale = self._prepare_vision_image(img, min_long_edge=self.min_long_edge)
+            vw, vh = vis_img.size
+            rgb_bytes = vis_img.tobytes()
+            if vis_img is not img:
+                vis_img.close()
+            prep_ms = (time.perf_counter() - t_prep0) * 1000.0
 
-        t_vis0 = time.perf_counter()
-        engine = self._get_engine()
-        raw_dets, raw_vecs = _recognize_banded_with_vectors(engine, rgb_bytes, vw, vh, bands=self.bands)
-        applied_rot = 0
-        if self.auto_orient:
-            rot_deg = _infer_rotation_cw_from_detections(raw_dets, vectors=raw_vecs)
-            if rot_deg != 0:
-                img = rotate_image_cw(img, rot_deg)
-                w, h = img.size
-                vis_img, vis_scale = self._prepare_vision_image(img, min_long_edge=self.min_long_edge)
-                vw, vh = vis_img.size
-                raw_dets, raw_vecs = _recognize_banded_with_vectors(engine, vis_img.tobytes(), vw, vh, bands=self.bands)
-                applied_rot = rot_deg
-        vis_ms = (time.perf_counter() - t_vis0) * 1000.0
+            t_vis0 = time.perf_counter()
+            engine = self._get_engine()
+            raw_dets, raw_vecs = _recognize_banded_with_vectors(engine, rgb_bytes, vw, vh, bands=self.bands)
+            del rgb_bytes
+            applied_rot = 0
+            if self.auto_orient:
+                rot_deg = _infer_rotation_cw_from_detections(raw_dets, vectors=raw_vecs)
+                if rot_deg != 0:
+                    rot_img = rotate_image_cw(img, rot_deg)
+                    if img is not source:
+                        img.close()
+                    img = rot_img
+                    w, h = img.size
+                    vis_img, vis_scale = self._prepare_vision_image(img, min_long_edge=self.min_long_edge)
+                    vw, vh = vis_img.size
+                    rot_rgb = vis_img.tobytes()
+                    if vis_img is not img:
+                        vis_img.close()
+                    raw_dets, raw_vecs = _recognize_banded_with_vectors(engine, rot_rgb, vw, vh, bands=self.bands)
+                    del rot_rgb
+                    applied_rot = rot_deg
+            vis_ms = (time.perf_counter() - t_vis0) * 1000.0
 
-        t_post0 = time.perf_counter()
-        lines: list[OCRLine] = []
-        for txt, conf, (bx, by, bw, bh) in raw_dets:
-            # Convert Vision bottom-left [x, y, w, h] -> clamped top-left OCRBox(x0, y0, x1, y1)
-            x0 = max(0.0, min(1.0, float(bx)))
-            y0 = max(0.0, min(1.0, 1.0 - float(by) - float(bh)))
-            x1 = max(0.0, min(1.0, float(bx) + float(bw)))
-            y1 = max(0.0, min(1.0, 1.0 - float(by)))
-            lines.append(OCRLine(text=str(txt), confidence=float(conf), box=OCRBox(x0, y0, x1, y1)))
+            t_post0 = time.perf_counter()
+            lines: list[OCRLine] = []
+            for txt, conf, (bx, by, bw, bh) in raw_dets:
+                # Convert Vision bottom-left [x, y, w, h] -> clamped top-left OCRBox(x0, y0, x1, y1)
+                x0 = max(0.0, min(1.0, float(bx)))
+                y0 = max(0.0, min(1.0, 1.0 - float(by) - float(bh)))
+                x1 = max(0.0, min(1.0, float(bx) + float(bw)))
+                y1 = max(0.0, min(1.0, 1.0 - float(by)))
+                lines.append(OCRLine(text=str(txt), confidence=float(conf), box=OCRBox(x0, y0, x1, y1)))
 
-        raw_text = "\n".join(ln.text for ln in lines)
-        analysis = analyze_page_from_lines(lines, img, w, h, raw_detections=raw_dets, vectors=raw_vecs)
+            raw_text = "\n".join(ln.text for ln in lines)
+            analysis = analyze_page_from_lines(lines, img, w, h, raw_detections=raw_dets, vectors=raw_vecs)
+        finally:
+            if img is not source:
+                img.close()
+
+        validation = None
+        if output_format == "markdown":
+            from .markdown_struct import synthesize_markdown_from_lines, validate_markdown
+
+            rendered = synthesize_markdown_from_lines(lines)
+            validation = validate_markdown(rendered, allow_html_tables=False)
+        else:
+            rendered = raw_text
+
+        post_ms = (time.perf_counter() - t_post0) * 1000.0
+        total_ms = (time.perf_counter() - t_start) * 1000.0
+        return OCRResult(
+            text=rendered,
+            raw_text=raw_text,
+            backend_used=f"apple-vision:{self.level}:b{self.bands}",
+            page_index=int(page_index),
+            output_format=output_format,
+            table_mode="gfm",
+            rotation_applied_cw=applied_rot,
+            lines=tuple(lines),
+            analysis=analysis,
+            markdown_validation=validation,
+            timings=OCRTimings(
+                preprocess_ms=prep_ms,
+                apple_vision_ms=vis_ms,
+                postprocess_ms=post_ms,
+                total_ms=total_ms,
+            ),
+            metadata={
+                "bands": self.bands,
+                "level": self.level,
+                "language_correction": self.language_correction,
+                "vision_upscale": vis_scale,
+                **_get_macos_vision_provenance(),
+                "request_revision": getattr(engine, "revision", None),
+            },
+        )
+
+    def recognize_rgb_buffer(
+        self,
+        rgb_buf: bytes | bytearray | memoryview,
+        width: int,
+        height: int,
+        *,
+        page_index: int = 0,
+        output_format: OutputFormat = "markdown",
+    ) -> OCRResult:
+        """Recognize an already EXIF-upright contiguous RGB buffer with zero PIL/tobytes copies."""
+        t_start = time.perf_counter()
+        t_prep0 = t_start
+        w, h = int(width), int(height)
+        img = Image.frombuffer("RGB", (w, h), rgb_buf, "raw", "RGB", 0, 1)
+        try:
+            vis_img, vis_scale = self._prepare_vision_image(img, min_long_edge=self.min_long_edge)
+            vw, vh = vis_img.size
+            if vis_img is img:
+                vis_buf: bytes | bytearray | memoryview = rgb_buf
+            else:
+                vis_buf = vis_img.tobytes()
+                vis_img.close()
+            prep_ms = (time.perf_counter() - t_prep0) * 1000.0
+
+            t_vis0 = time.perf_counter()
+            engine = self._get_engine()
+            raw_dets, raw_vecs = _recognize_banded_with_vectors(engine, vis_buf, vw, vh, bands=self.bands)
+            del vis_buf
+            applied_rot = 0
+            if self.auto_orient:
+                rot_deg = _infer_rotation_cw_from_detections(raw_dets, vectors=raw_vecs)
+                if rot_deg != 0:
+                    rot_img = rotate_image_cw(img, rot_deg)
+                    img.close()
+                    img = rot_img
+                    w, h = img.size
+                    vis_img, vis_scale = self._prepare_vision_image(img, min_long_edge=self.min_long_edge)
+                    vw, vh = vis_img.size
+                    rot_rgb = vis_img.tobytes()
+                    if vis_img is not img:
+                        vis_img.close()
+                    raw_dets, raw_vecs = _recognize_banded_with_vectors(engine, rot_rgb, vw, vh, bands=self.bands)
+                    del rot_rgb
+                    applied_rot = rot_deg
+            vis_ms = (time.perf_counter() - t_vis0) * 1000.0
+
+            t_post0 = time.perf_counter()
+            lines: list[OCRLine] = []
+            for txt, conf, (bx, by, bw, bh) in raw_dets:
+                x0 = max(0.0, min(1.0, float(bx)))
+                y0 = max(0.0, min(1.0, 1.0 - float(by) - float(bh)))
+                x1 = max(0.0, min(1.0, float(bx) + float(bw)))
+                y1 = max(0.0, min(1.0, 1.0 - float(by)))
+                lines.append(OCRLine(text=str(txt), confidence=float(conf), box=OCRBox(x0, y0, x1, y1)))
+
+            raw_text = "\n".join(ln.text for ln in lines)
+            analysis = analyze_page_from_lines(lines, img, w, h, raw_detections=raw_dets, vectors=raw_vecs)
+        finally:
+            img.close()
+            del img
 
         validation = None
         if output_format == "markdown":

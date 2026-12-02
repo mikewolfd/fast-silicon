@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import atexit
-from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from dataclasses import replace
 import inspect
 import io
+from multiprocessing import shared_memory
 from pathlib import Path
 import re
 import shutil
 import threading
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 import numpy as np
 from PIL import Image, ImageOps
@@ -113,24 +114,101 @@ def _supports_kwarg(fn: Any, name: str) -> bool:
     return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+_STDLIB_PROCESS_POOL_EXECUTOR = ProcessPoolExecutor
 _DEFAULT_PROCESS_POOL_EXECUTOR = ProcessPoolExecutor
 _VISION_POOL_LOCK = threading.Lock()
 _VISION_POOL: ProcessPoolExecutor | None = None
 _VISION_POOL_WORKERS: int = 0
+_VISION_SHM_SLOTS: list[shared_memory.SharedMemory | None] = []
+_VISION_SHM_SLOTS_IN_USE: bool = False
+_VISION_SHM_STALE_NAMES: dict[str, int] = {}
+_VISION_SHM_BYTES_INLINE_LIMIT = 4 * 1024 * 1024
 _WORKER_OCR_CACHE: dict[tuple[str, int, bool, tuple[str, ...], bool, int], AppleVisionOCR] = {}
+_WORKER_SHM_CACHE: dict[str, shared_memory.SharedMemory] = {}
+_WORKER_SHM_CACHE_MAX = 16
+
+
+def _destroy_shm(shm: shared_memory.SharedMemory | None) -> None:
+    if shm is None:
+        return
+    try:
+        shm.close()
+    except Exception:
+        pass
+    try:
+        shm.unlink()
+    except FileNotFoundError:
+        pass
+    except Exception:
+        pass
+
+
+def _destroy_shm_slots(slots: list[shared_memory.SharedMemory | None]) -> None:
+    for idx, shm in enumerate(slots):
+        if shm is not None:
+            slots[idx] = None
+            _destroy_shm(shm)
+
+
+def _close_worker_shm_cache() -> None:
+    for name in list(_WORKER_SHM_CACHE.keys()):
+        shm = _WORKER_SHM_CACHE.pop(name, None)
+        if shm is not None:
+            try:
+                shm.close()
+            except Exception:
+                pass
+
+
+atexit.register(_close_worker_shm_cache)
+
+
+def _open_worker_shm(name: str) -> shared_memory.SharedMemory:
+    shm = _WORKER_SHM_CACHE.get(name)
+    if shm is not None:
+        return shm
+    try:
+        shm = shared_memory.SharedMemory(name=name, create=False, track=False)
+    except TypeError:
+        shm = shared_memory.SharedMemory(name=name, create=False)
+    while len(_WORKER_SHM_CACHE) >= _WORKER_SHM_CACHE_MAX:
+        old_name = next(iter(_WORKER_SHM_CACHE))
+        old_shm = _WORKER_SHM_CACHE.pop(old_name, None)
+        if old_shm is not None:
+            try:
+                old_shm.close()
+            except Exception:
+                pass
+    _WORKER_SHM_CACHE[name] = shm
+    return shm
+
+
+def _close_worker_shm_names(names: Sequence[str]) -> None:
+    for name in names:
+        shm = _WORKER_SHM_CACHE.pop(name, None)
+        if shm is not None:
+            try:
+                shm.close()
+            except Exception:
+                pass
 
 
 def _shutdown_vision_pool() -> None:
-    global _VISION_POOL, _VISION_POOL_WORKERS
+    global _VISION_POOL, _VISION_POOL_WORKERS, _VISION_SHM_SLOTS_IN_USE
     with _VISION_POOL_LOCK:
-        pool = _VISION_POOL
+        proc_pool = _VISION_POOL
         _VISION_POOL = None
         _VISION_POOL_WORKERS = 0
-    if pool is not None:
+        slots = list(_VISION_SHM_SLOTS)
+        _VISION_SHM_SLOTS.clear()
+        _VISION_SHM_STALE_NAMES.clear()
+        _VISION_SHM_SLOTS_IN_USE = False
+    if proc_pool is not None:
         try:
-            pool.shutdown(wait=False, cancel_futures=True)
+            proc_pool.shutdown(wait=False, cancel_futures=True)
         except Exception:
             pass
+    _destroy_shm_slots(slots)
 
 
 atexit.register(_shutdown_vision_pool)
@@ -157,6 +235,291 @@ def _get_or_create_vision_pool(max_workers: int) -> ProcessPoolExecutor:
         _VISION_POOL = pool
         _VISION_POOL_WORKERS = req
         return pool
+
+
+def _ensure_shm_slot(
+    slots: list[shared_memory.SharedMemory | None],
+    slot_idx: int,
+    min_size: int,
+    stale_names: dict[str, int],
+    n_workers: int,
+) -> shared_memory.SharedMemory:
+    needed = max(int(min_size), 1_048_576)
+    cur = slots[slot_idx]
+    if cur is not None and cur.size >= needed:
+        return cur
+    if cur is not None:
+        stale_names[cur.name] = max(2, int(n_workers) * 2)
+        slots[slot_idx] = None
+        _destroy_shm(cur)
+    shm = shared_memory.SharedMemory(create=True, size=needed)
+    slots[slot_idx] = shm
+    return shm
+
+
+def _write_source_to_shm_slot(
+    src: Any,
+    slots: list[shared_memory.SharedMemory | None],
+    slot_idx: int,
+    stale_names: dict[str, int],
+    n_workers: int,
+) -> tuple[Any, bool]:
+    """Serialize one source into a bounded `SharedMemory` slot (or tiny inline descriptor)."""
+    if isinstance(src, (str, Path)):
+        return ("path", str(Path(src).expanduser())), False
+    if isinstance(src, (bytes, bytearray, memoryview)):
+        nbytes = len(src)
+        if nbytes <= _VISION_SHM_BYTES_INLINE_LIMIT:
+            return ("bytes", bytes(src)), False
+        shm = _ensure_shm_slot(slots, slot_idx, nbytes, stale_names, n_workers)
+        mv = shm.buf[:nbytes]
+        try:
+            mv[:] = src
+        finally:
+            mv.release()
+            del mv
+        return ("shm_bytes", shm.name, nbytes), True
+    if isinstance(src, np.ndarray):
+        arr = np.asarray(src)
+        if arr.ndim == 2:
+            arr = np.stack([arr, arr, arr], axis=-1)
+        elif arr.ndim == 3 and arr.shape[-1] == 4:
+            arr = arr[:, :, :3]
+        elif arr.ndim == 3 and arr.shape[-1] == 1:
+            arr = np.repeat(arr, 3, axis=-1)
+        if arr.dtype != np.uint8:
+            arr = np.clip(arr, 0, 255).astype(np.uint8)
+        arr = np.ascontiguousarray(arr, dtype=np.uint8)
+        h, w = int(arr.shape[0]), int(arr.shape[1])
+        nbytes = h * w * 3
+        shm = _ensure_shm_slot(slots, slot_idx, nbytes, stale_names, n_workers)
+        dst = np.ndarray((h, w, 3), dtype=np.uint8, buffer=shm.buf)
+        try:
+            np.copyto(dst, arr)
+        finally:
+            del dst
+        return ("shm_rgb", shm.name, nbytes, w, h), True
+    if isinstance(src, Image.Image):
+        exif_orient = 1
+        try:
+            exif_orient = int(src.getexif().get(274, 1) or 1)
+        except Exception:
+            exif_orient = 1
+        transposed = ImageOps.exif_transpose(src) if exif_orient != 1 else src
+        rgb_im = transposed.convert("RGB") if transposed.mode != "RGB" else transposed
+        try:
+            w, h = int(rgb_im.width), int(rgb_im.height)
+            nbytes = w * h * 3
+            shm = _ensure_shm_slot(slots, slot_idx, nbytes, stale_names, n_workers)
+            raw_rgb = rgb_im.tobytes()
+            mv = shm.buf[:nbytes]
+            try:
+                mv[:] = raw_rgb
+            finally:
+                mv.release()
+                del mv, raw_rgb
+            return ("shm_rgb", shm.name, nbytes, w, h), True
+        finally:
+            if rgb_im is not transposed:
+                rgb_im.close()
+            if transposed is not src:
+                transposed.close()
+    raise TypeError(f"Unsupported Vision source type: {type(src).__name__}")
+
+
+def _get_worker_ocr(
+    level: str,
+    bands: int,
+    language_correction: bool,
+    languages: tuple[str, ...],
+    auto_orient: bool,
+    min_long_edge: int,
+) -> AppleVisionOCR:
+    key = (str(level), int(bands), bool(language_correction), tuple(languages), bool(auto_orient), int(min_long_edge))
+    ocr = _WORKER_OCR_CACHE.get(key)
+    if ocr is None:
+        ocr = AppleVisionOCR(
+            level=level,
+            bands=bands,
+            language_correction=language_correction,
+            languages=languages,
+            auto_orient=auto_orient,
+            min_long_edge=min_long_edge,
+        )
+        _WORKER_OCR_CACHE[key] = ocr
+    return ocr
+
+
+def _recognize_vision_shm_item(
+    args: tuple[str, int, bool, tuple[str, ...], bool, int, OutputFormat, int, Any, tuple[str, ...]],
+) -> OCRResult:
+    """Top-level picklable worker reading one page from `SharedMemory` with zero RGB pickling."""
+    (
+        level,
+        bands,
+        language_correction,
+        languages,
+        auto_orient,
+        min_long_edge,
+        output_format,
+        page_idx,
+        item,
+        stale_names,
+    ) = args
+    if stale_names:
+        _close_worker_shm_names(stale_names)
+    ocr = _get_worker_ocr(level, bands, language_correction, languages, auto_orient, min_long_edge)
+    kind = item[0]
+    if kind == "shm_rgb":
+        _, shm_name, nbytes, w, h = item
+        shm = _open_worker_shm(shm_name)
+        mv = shm.buf[: int(nbytes)]
+        try:
+            return ocr.recognize_rgb_buffer(mv, int(w), int(h), page_index=int(page_idx), output_format=output_format)
+        finally:
+            mv.release()
+            del mv
+    if kind == "shm_bytes":
+        _, shm_name, nbytes = item
+        shm = _open_worker_shm(shm_name)
+        mv = shm.buf[: int(nbytes)]
+        try:
+            raw = bytes(mv)
+        finally:
+            mv.release()
+            del mv
+        with io.BytesIO(raw) as bio, Image.open(bio) as opened:
+            transposed = ImageOps.exif_transpose(opened)
+            pil_im = transposed.convert("RGB") if transposed.mode != "RGB" else transposed
+            try:
+                return ocr.recognize_image(pil_im, page_index=int(page_idx), output_format=output_format)
+            finally:
+                if pil_im is not transposed:
+                    pil_im.close()
+                if transposed is not opened:
+                    transposed.close()
+    if kind == "bytes":
+        _, raw = item
+        with io.BytesIO(raw) as bio, Image.open(bio) as opened:
+            transposed = ImageOps.exif_transpose(opened)
+            pil_im = transposed.convert("RGB") if transposed.mode != "RGB" else transposed
+            try:
+                return ocr.recognize_image(pil_im, page_index=int(page_idx), output_format=output_format)
+            finally:
+                if pil_im is not transposed:
+                    pil_im.close()
+                if transposed is not opened:
+                    transposed.close()
+    if kind == "path":
+        _, path_str = item
+        return ocr.recognize_image(path_str, page_index=int(page_idx), output_format=output_format)
+    raise ValueError(f"Unsupported shared-memory Vision item kind: {kind!r}")
+
+
+def _run_vision_batch_shm(
+    pool: Any,
+    vision: AppleVisionOCR,
+    sources: Sequence[Any],
+    page_indices: Sequence[int],
+    *,
+    output_format: OutputFormat,
+    n_workers: int,
+    persistent_slots: bool = True,
+) -> list[OCRResult]:
+    """Stream sources through `n_workers` bounded `SharedMemory` slots using `FIRST_COMPLETED`."""
+    global _VISION_SHM_SLOTS_IN_USE
+    use_global_slots = False
+    if persistent_slots:
+        with _VISION_POOL_LOCK:
+            if not _VISION_SHM_SLOTS_IN_USE:
+                _VISION_SHM_SLOTS_IN_USE = True
+                use_global_slots = True
+                while len(_VISION_SHM_SLOTS) < n_workers:
+                    _VISION_SHM_SLOTS.append(None)
+                slots = _VISION_SHM_SLOTS
+                stale_names = _VISION_SHM_STALE_NAMES
+            else:
+                slots = [None] * n_workers
+                stale_names = {}
+    else:
+        slots = [None] * n_workers
+        stale_names = {}
+
+    cfg = (
+        str(vision.level),
+        int(vision.bands),
+        bool(vision.language_correction),
+        tuple(vision.languages),
+        bool(vision.auto_orient),
+        int(vision.min_long_edge),
+        output_format,
+    )
+    n_total = len(sources)
+    ordered: list[OCRResult | None] = [None] * n_total
+    free_slots = list(range(n_workers))
+    in_flight: dict[Future[OCRResult], tuple[int, int | None]] = {}
+    next_pos = 0
+
+    try:
+        while next_pos < n_total or in_flight:
+            while next_pos < n_total and len(in_flight) < n_workers:
+                slot_idx = free_slots.pop(0)
+                item_desc, used_slot = _write_source_to_shm_slot(
+                    sources[next_pos],
+                    slots,
+                    slot_idx,
+                    stale_names,
+                    n_workers,
+                )
+                if not used_slot:
+                    free_slots.append(slot_idx)
+                    bound_slot: int | None = None
+                else:
+                    bound_slot = slot_idx
+
+                stale_tuple: tuple[str, ...] = ()
+                if stale_names:
+                    stale_tuple = tuple(stale_names.keys())
+                    for sname in stale_tuple:
+                        rem = stale_names[sname] - 1
+                        if rem <= 0:
+                            stale_names.pop(sname, None)
+                        else:
+                            stale_names[sname] = rem
+
+                task = (*cfg, int(page_indices[next_pos]), item_desc, stale_tuple)
+                fut = pool.submit(_recognize_vision_shm_item, task)
+                in_flight[fut] = (next_pos, bound_slot)
+                next_pos += 1
+
+            done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+            for fut in done:
+                orig_pos, bound_slot = in_flight.pop(fut)
+                ordered[orig_pos] = fut.result()
+                if bound_slot is not None:
+                    free_slots.append(bound_slot)
+    except BaseException:
+        for fut in in_flight:
+            fut.cancel()
+        if in_flight:
+            try:
+                wait(in_flight.keys(), timeout=5.0)
+            except Exception:
+                pass
+        _destroy_shm_slots(slots)
+        if use_global_slots:
+            with _VISION_POOL_LOCK:
+                _VISION_SHM_SLOTS.clear()
+                _VISION_SHM_STALE_NAMES.clear()
+        raise
+    finally:
+        if use_global_slots:
+            with _VISION_POOL_LOCK:
+                _VISION_SHM_SLOTS_IN_USE = False
+        else:
+            _destroy_shm_slots(slots)
+
+    return [r for r in ordered if r is not None]
 
 
 def _estimate_source_pixels(src: Any) -> int:
@@ -242,8 +605,11 @@ def run_vision_batch_parallel(
     workers: int | None = None,
     min_batch: int = 4,
     min_total_pixels: int = 2_000_000,
+    ipc_mode: Literal["shm", "pickle"] = "shm",
 ) -> list[OCRResult] | None:
-    """Dispatch `>= min_batch` full-page Apple Vision requests across a reusable `ProcessPoolExecutor`, else `None`."""
+    """Dispatch `>= min_batch` full-page Apple Vision requests across a reusable `ProcessPoolExecutor` using bounded `SharedMemory` slots, else `None`."""
+    if ipc_mode not in ("shm", "pickle"):
+        raise ValueError(f"Unsupported vision batch ipc_mode {ipc_mode!r}; expected 'shm' or 'pickle'")
     if len(sources) < min_batch:
         return None
     if not isinstance(vision, AppleVisionOCR):
@@ -253,6 +619,37 @@ def run_vision_batch_parallel(
         return None
     if sum(_estimate_source_pixels(src) for src in sources) < min_total_pixels:
         return None
+
+    for src in sources:
+        if not isinstance(src, (str, Path, bytes, bytearray, memoryview, np.ndarray, Image.Image)):
+            return None
+
+    eff_workers = _default_vision_workers() if workers is None else int(workers)
+    n_workers = max(1, min(eff_workers, len(sources)))
+    if n_workers <= 1:
+        return None
+
+    use_legacy_pickle = (
+        ipc_mode == "pickle"
+        or ProcessPoolExecutor is not _STDLIB_PROCESS_POOL_EXECUTOR
+        or _DEFAULT_PROCESS_POOL_EXECUTOR is not _STDLIB_PROCESS_POOL_EXECUTOR
+    )
+
+    if not use_legacy_pickle:
+        try:
+            pool = _get_or_create_vision_pool(n_workers)
+            return _run_vision_batch_shm(
+                pool,
+                vision,
+                sources,
+                page_indices,
+                output_format=output_format,
+                n_workers=n_workers,
+                persistent_slots=True,
+            )
+        except (OSError, PermissionError, RuntimeError):
+            _shutdown_vision_pool()
+            return None
 
     payloads: list[Any] = []
     for src in sources:
@@ -285,10 +682,6 @@ def run_vision_batch_parallel(
         else:
             return None
 
-    eff_workers = _default_vision_workers() if workers is None else int(workers)
-    n_workers = max(1, min(eff_workers, len(payloads)))
-    if n_workers <= 1:
-        return None
     indexed = list(zip((int(i) for i in page_indices), payloads))
     chunks = [indexed[w::n_workers] for w in range(n_workers)]
     tasks = [
