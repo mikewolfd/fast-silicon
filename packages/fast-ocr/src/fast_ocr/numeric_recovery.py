@@ -7,11 +7,20 @@ import re
 from typing import Sequence
 
 from .preprocess import rotate_box_normalized
-from .types import OCRLine
+from .types import OCRLine, ZoomRecoverMode, coerce_zoom_recover_setting, normalize_zoom_recover_mode
 
 _NUMBER_TOKEN_RE = re.compile(r"\$?-?\d[\d,]*(?:\.\d+)?%?")
 _NON_DIGIT_RE = re.compile(r"\D+")
 _STRIP_NUM_PUNCT_RE = re.compile(r"[,\$\s]+")
+_HTML_TABLE_TAG_RE = re.compile(r"</?table\b", re.IGNORECASE)
+_HTML_TR_TAG_RE = re.compile(r"<tr\b", re.IGNORECASE)
+_HTML_CELL_TAG_RE = re.compile(r"<t[dh]\b", re.IGNORECASE)
+_HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_GFM_SEP_CELL_RE = re.compile(r"^:?-{1,}:?$")
+_UNESCAPED_PIPE_SPLIT_RE = re.compile(r"(?<!\\)\|")
+_FENCE_LINE_RE = re.compile(r"^[ ]{0,3}(```+|~~~+)(.*)$")
+_LIST_PREFIX_RE = re.compile(r"^(?:[-*+]\s+|(?:\d{1,3}|[a-zA-Z])[.)]\s+)")
+_ALPHA_WORD_RE = re.compile(r"[^\W\d_]{2,}", re.UNICODE)
 
 
 def extract_normalized_numbers(text: str) -> list[str]:
@@ -94,6 +103,125 @@ def find_recovered_numbers(missing_numbers: Sequence[str], zoom_text: str) -> li
         if len(digits) >= 2 and (clean in zoom_flat or digits in zoom_digits_flat):
             recovered.append(tok)
     return recovered
+
+
+def _split_gfm_cells(line: str) -> list[str]:
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|") and not s.endswith(r"\|"):
+        s = s[:-1]
+    return [c.strip() for c in _UNESCAPED_PIPE_SPLIT_RE.split(s)]
+
+
+def contains_table(text: str, *, allow_pipe_rows_without_sep: bool = False) -> bool:
+    """Return True if `text` contains an HTML `<table>` or a GFM pipe table."""
+    if not text:
+        return False
+    if _HTML_TABLE_TAG_RE.search(text):
+        return True
+    if allow_pipe_rows_without_sep and _HTML_TR_TAG_RE.search(text) and _HTML_CELL_TAG_RE.search(text):
+        return True
+
+    lines = text.splitlines()
+    open_fence: tuple[str, int] | None = None
+    consecutive_pipe_rows = 0
+    for idx, ln in enumerate(lines):
+        mf = _FENCE_LINE_RE.match(ln)
+        if mf:
+            marker, rest = mf.group(1), mf.group(2)
+            if open_fence is None:
+                open_fence = (marker[0], len(marker))
+            elif marker[0] == open_fence[0] and len(marker) >= open_fence[1] and not rest.strip():
+                open_fence = None
+            consecutive_pipe_rows = 0
+            continue
+        if open_fence is not None:
+            continue
+        if idx + 1 < len(lines) and "|" in ln and "|" in lines[idx + 1]:
+            sep_cells = _split_gfm_cells(lines[idx + 1])
+            if sep_cells and all(_GFM_SEP_CELL_RE.match(c) for c in sep_cells):
+                return True
+        if allow_pipe_rows_without_sep:
+            st = ln.strip()
+            if st.startswith("|") and st.endswith("|") and st.count("|") >= 2:
+                consecutive_pipe_rows += 1
+                if consecutive_pipe_rows >= 2:
+                    return True
+            else:
+                consecutive_pipe_rows = 0
+    return False
+
+
+def is_detached_numeric_dump(text: str) -> bool:
+    """Return True if `text` is a detached numeric/amount list lacking non-table prose context."""
+    clean = _HTML_TAG_STRIP_RE.sub(" ", text)
+    raw_lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
+    if not raw_lines:
+        return True
+
+    numeric_only_lines = 0
+    lines_with_nums = 0
+    total_alpha_words = 0
+    for ln in raw_lines:
+        body = _LIST_PREFIX_RE.sub("", ln).strip()
+        line_nums = extract_normalized_numbers(body)
+        line_words = _ALPHA_WORD_RE.findall(body)
+        if line_nums:
+            lines_with_nums += 1
+            if not line_words:
+                numeric_only_lines += 1
+        total_alpha_words += len(line_words)
+
+    if lines_with_nums == 0:
+        return False
+    if total_alpha_words == 0:
+        return True
+    if numeric_only_lines >= 2 and numeric_only_lines * 2 >= len(raw_lines):
+        return True
+    if len(raw_lines) >= 2 and numeric_only_lines >= 1 and total_alpha_words <= 2:
+        return True
+    return False
+
+
+def check_zoom_append_guard(existing_text: str, zoom_text: str) -> str | None:
+    """Return a skip-reason string if appending `zoom_text` onto `existing_text` would duplicate a table or append a detached numeric dump.
+
+    Returns `None` when appending is safe (non-table page, or genuine non-overlapping
+    missing-number recovery with prose/label context).
+    """
+    z_clean = zoom_text.strip()
+    if not z_clean:
+        return "empty_zoom_text"
+    if not contains_table(existing_text):
+        return None
+    if contains_table(z_clean, allow_pipe_rows_without_sep=True):
+        return "duplicate_table"
+    if is_detached_numeric_dump(z_clean):
+        return "detached_numeric_dump"
+
+    exist_nums: set[str] = set()
+    exist_digits: set[str] = set()
+    for tok in extract_normalized_numbers(existing_text):
+        _, digits = _digit_stem(tok)
+        if len(digits) >= 2:
+            exist_nums.add(tok)
+            exist_digits.add(digits)
+
+    zoom_nums = [tok for tok in extract_normalized_numbers(z_clean) if len(_digit_stem(tok)[1]) >= 2]
+    if zoom_nums and exist_nums:
+        overlap_count = sum(
+            1 for tok in zoom_nums if tok in exist_nums or _digit_stem(tok)[1] in exist_digits
+        )
+        if overlap_count > 0:
+            raw_lines = [ln.strip() for ln in _HTML_TAG_STRIP_RE.sub(" ", z_clean).splitlines() if ln.strip()]
+            words_per_line = [len(_ALPHA_WORD_RE.findall(_LIST_PREFIX_RE.sub("", ln))) for ln in raw_lines]
+            max_line_words = max(words_per_line, default=0)
+            avg_line_words = (sum(words_per_line) / len(words_per_line)) if words_per_line else 0.0
+            lacks_prose_context = avg_line_words <= 4.0 and max_line_words < 6
+            if overlap_count >= 2 or (overlap_count * 2 >= len(zoom_nums)) or lacks_prose_context:
+                return "overlapping_table_numbers"
+    return None
 
 
 _ALIGN_SPACE_RE = re.compile(r"\s+")

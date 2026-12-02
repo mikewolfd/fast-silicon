@@ -10,6 +10,41 @@ OCRBackend = Literal["apple-vision", "ovis", "auto"]
 OutputFormat = Literal["markdown", "raw", "text"]
 MarkdownTableMode = Literal["gfm", "html"]
 SpeculativeMode = Literal["auto", "off", "self", "vision+self"]
+ZoomRecoverMode = bool | Literal["metadata", "append"]
+
+
+def normalize_zoom_recover_mode(mode: ZoomRecoverMode | str | None) -> Literal["off", "append", "metadata"]:
+    """Normalize `zoom_recover` (`False`/`True`/`'off'`/`'append'`/`'metadata'`) to canonical literal."""
+    if mode is None or isinstance(mode, bool):
+        return "append" if mode else "off"
+    low = str(mode).strip().lower()
+    if low in ("off", "false", "0", "none"):
+        return "off"
+    if low in ("on", "true", "1", "append"):
+        return "append"
+    if low == "metadata":
+        return "metadata"
+    raise ValueError(
+        f"Unsupported zoom_recover mode {mode!r}; expected False, True, 'off', 'append', or 'metadata'"
+    )
+
+
+def coerce_zoom_recover_setting(mode: ZoomRecoverMode | str | None) -> ZoomRecoverMode:
+    """Validate and preserve `ZoomRecoverMode` setting semantics (`False`, `True`, `'append'`, `'metadata'`)."""
+    if mode is None or isinstance(mode, bool):
+        return bool(mode)
+    low = str(mode).strip().lower()
+    if low in ("off", "false", "0", "none"):
+        return False
+    if low in ("on", "true", "1"):
+        return True
+    if low == "append":
+        return "append"
+    if low == "metadata":
+        return "metadata"
+    raise ValueError(
+        f"Unsupported zoom_recover mode {mode!r}; expected False, True, 'off', 'append', or 'metadata'"
+    )
 
 
 @dataclass(frozen=True)

@@ -27,7 +27,7 @@ from .preprocess import (
     rotate_box_normalized,
     smart_resize_qwen,
 )
-from .types import OCRBox, OCRLine, OCRResult
+from .types import OCRBox, OCRLine, OCRResult, ZoomRecoverMode, coerce_zoom_recover_setting
 
 _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
 _PDF_SUFFIXES = frozenset({".pdf"})
@@ -83,6 +83,14 @@ def _parse_cli_kv_mode(raw: str) -> str:
     return norm
 
 
+def _parse_cli_zoom_recover(raw: str) -> ZoomRecoverMode:
+    """Parse and validate `--zoom-recover` CLI values (`append`, `metadata`, `on`, `off`)."""
+    try:
+        return coerce_zoom_recover_setting(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool = False) -> None:
     backend_choices = ("apple-vision", "ovis", "auto", "all") if allow_all_backend else ("apple-vision", "ovis", "auto")
     p.add_argument(
@@ -111,8 +119,11 @@ def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool 
     )
     p.add_argument(
         "--zoom-recover",
-        action="store_true",
-        help="Enable opt-in digit-stem filtered ANE-vs-VLM missing-number 2x zoom crop recovery",
+        nargs="?",
+        const=True,
+        default=False,
+        type=_parse_cli_zoom_recover,
+        help="Opt-in ANE-vs-VLM missing-number 2x zoom crop recovery (`append` [bare flag], `metadata`, `on`, or `off`)",
     )
     p.add_argument("--model", default=None, help="Optional local path or Hugging Face preset/repo for Qwen3.5 VLM")
     p.add_argument("--dpi", type=int, default=300, help="Rasterization DPI for scanned PDF pages (default: 300)")
@@ -237,7 +248,7 @@ def _build_ocr_from_args(args: argparse.Namespace, *, backend_override: str | No
         output_format=args.output_format,
         table_mode=args.table_mode,
         strict_markdown_grammar=bool(args.strict_markdown_grammar),
-        zoom_recover=bool(args.zoom_recover),
+        zoom_recover=coerce_zoom_recover_setting(getattr(args, "zoom_recover", False)),
         model_path=args.model,
         bands=int(args.bands) if args.bands is not None else None,
         level=args.level,
