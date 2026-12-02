@@ -64,6 +64,7 @@ _NATIVE_OUTLINED_TEXT_MAX_PATHS = 200
 _NATIVE_OUTLINED_DENSE_MIN_PATHS = 500
 _NATIVE_OUTLINED_DENSE_PATH_PER_CHAR = 4
 _NATIVE_MAX_GARBLED_RATIO = 0.02
+_NATIVE_SCAN_IMAGE_AREA_RATIO = 0.70
 
 _NATIVE_BULLET_RE = re.compile(r"^(?:[-*•·]|(?:\d{1,3}|[a-zA-Z])[.)])\s+")
 _NATIVE_ATX_RE = re.compile(r"^#{1,6}\s+")
@@ -1714,7 +1715,25 @@ class AutoOCRPipeline:
         use_native_text: bool | None = None,
         max_pixels: int | None = DEFAULT_MAX_PDF_PIXELS,
     ) -> list[OCRResult]:
-        """OCR a PDF: emit clean native digital pages without rasterizing, then route remaining pages."""
+        """OCR a PDF: emit clean native digital pages without rasterizing, then route remaining pages.
+
+        Args:
+            pdf_path: Path to the PDF document.
+            dpi: Target rasterization DPI for visual OCR pages.
+            triage_dpi: Optional lower DPI for initial Apple Vision layout triage.
+            page_indices: Optional subset of 0-based page indices to process.
+            output_format: Output format override (`"markdown"`, `"raw"`, or `"text"`).
+            table_mode: Markdown table rendering mode (`"gfm"` or `"html"`).
+            batch_size: VLM batch size for escalated raster pages.
+            use_native_text: Controls Tier-0 native PDF text bypass. When `None` (default),
+                enabled only when `self.backend == "auto"`. Clean born-digital pages (including
+                pages with small inline logos or charts) stay on Tier-0, whereas full-page or
+                strip-tiled scanned pages with raster image coverage >= 70% are disqualified so
+                hidden scanner OCR layers never bypass visual OCR. Pass `use_native_text=False`
+                to explicitly disable Tier-0 native bypass and force visual OCR even on clean
+                born-digital PDFs.
+            max_pixels: Optional adaptive render pixel budget cap per page.
+        """
         fmt = output_format or self.output_format
         tmode = table_mode or self.table_mode
         check_native = (self.backend == "auto") if use_native_text is None else bool(use_native_text)
@@ -1755,9 +1774,14 @@ class AutoOCRPipeline:
                     and p.path_count >= _NATIVE_OUTLINED_DENSE_MIN_PATHS
                     and p.path_count > eff_chars * _NATIVE_OUTLINED_DENSE_PATH_PER_CHAR
                 )
+                is_full_page_scan = p.image_count >= 1 and (
+                    p.image_area_ratio >= _NATIVE_SCAN_IMAGE_AREA_RATIO
+                    or p.max_image_area_ratio >= _NATIVE_SCAN_IMAGE_AREA_RATIO
+                )
                 can_native_eligible = (
                     is_clean
                     and not is_dense_outlined_vector
+                    and not is_full_page_scan
                     and (
                         eff_chars >= _NATIVE_MIN_CHARS
                         or (eff_chars > 0 and p.image_count == 0 and p.path_count < _NATIVE_OUTLINED_TEXT_MAX_PATHS)
@@ -1790,7 +1814,7 @@ class AutoOCRPipeline:
                     )
                 else:
                     raster_indices.append(p.page_index)
-                    if is_clean and p.native_text and len(p.native_text.strip()) >= 20:
+                    if is_clean and (not is_full_page_scan) and p.native_text and len(p.native_text.strip()) >= 20:
                         raster_native_hints[p.page_index] = p.native_text.strip()
 
             if hybrid_entries:

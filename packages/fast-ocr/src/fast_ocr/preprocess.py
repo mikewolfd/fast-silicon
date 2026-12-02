@@ -82,6 +82,8 @@ class RenderedPDFPage:
     native_control_char_count: int = 0
     native_body_char_count: int | None = None
     lines: tuple[OCRLine, ...] = ()
+    image_area_ratio: float = 0.0
+    max_image_area_ratio: float = 0.0
 
 
 def rotate_box_normalized(
@@ -599,6 +601,208 @@ def _count_pdf_page_images(page: object) -> int:
         return 0
 
 
+def _get_pdf_obj_bounds(obj: object, pdfium_raw: Any) -> tuple[float, float, float, float] | None:
+    """Read `(left, bottom, right, top)` bounds of a `pypdfium2` page object across API versions."""
+    for method_name in ("get_bounds", "get_pos"):
+        fn = getattr(obj, method_name, None)
+        if callable(fn):
+            try:
+                l, b, r, t = fn()
+                return (float(l), float(b), float(r), float(t))
+            except Exception:
+                return None
+    get_bounds_raw = getattr(pdfium_raw, "FPDFPageObj_GetBounds", None)
+    if callable(get_bounds_raw):
+        try:
+            import ctypes
+
+            l_c, b_c, r_c, t_c = ctypes.c_float(), ctypes.c_float(), ctypes.c_float(), ctypes.c_float()
+            raw_obj = getattr(obj, "raw", obj)
+            if get_bounds_raw(
+                raw_obj,
+                ctypes.byref(l_c),
+                ctypes.byref(b_c),
+                ctypes.byref(r_c),
+                ctypes.byref(t_c),
+            ):
+                return (float(l_c.value), float(b_c.value), float(r_c.value), float(t_c.value))
+        except Exception:
+            return None
+    return None
+
+
+def _transform_bounds_through_containers(
+    obj: object,
+    bounds: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    """Transform `(left, bottom, right, top)` through nested Form XObject containers into page space."""
+    l, b, r, t = bounds
+    container = getattr(obj, "container", None)
+    if container is None:
+        return bounds
+    pts: list[tuple[float, float]] = [(l, b), (r, b), (l, t), (r, t)]
+    depth = 0
+    while container is not None and depth < 32:
+        get_matrix = getattr(container, "get_matrix", None)
+        if callable(get_matrix):
+            try:
+                mat = get_matrix()
+                on_point = getattr(mat, "on_point", None)
+                if callable(on_point):
+                    pts = [(float(px), float(py)) for px, py in (on_point(x, y) for x, y in pts)]
+            except Exception:
+                break
+        container = getattr(container, "container", None)
+        depth += 1
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _rect_union_area_normalized(rects: Sequence[tuple[float, float, float, float]]) -> float:
+    """Compute union area of normalized rectangles in `[0, 1]^4`, clamped to `[0.0, 1.0]`."""
+    if not rects:
+        return 0.0
+    if len(rects) == 1:
+        x0, y0, x1, y1 = rects[0]
+        return min(1.0, max(0.0, (x1 - x0) * (y1 - y0)))
+    unique_rects = list(dict.fromkeys(rects))
+    if len(unique_rects) == 1:
+        x0, y0, x1, y1 = unique_rects[0]
+        return min(1.0, max(0.0, (x1 - x0) * (y1 - y0)))
+    if len(unique_rects) > 512:
+        grid_n = 128
+        grid = bytearray(grid_n * grid_n)
+        for x0, y0, x1, y1 in unique_rects:
+            ix0 = max(0, min(grid_n, int(math.ceil(x0 * grid_n - 0.5))))
+            ix1 = max(0, min(grid_n, int(math.floor(x1 * grid_n - 0.5)) + 1))
+            iy0 = max(0, min(grid_n, int(math.ceil(y0 * grid_n - 0.5))))
+            iy1 = max(0, min(grid_n, int(math.floor(y1 * grid_n - 0.5)) + 1))
+            span = ix1 - ix0
+            if span <= 0 or iy1 <= iy0:
+                continue
+            ones = b"\x01" * span
+            for iy in range(iy0, iy1):
+                row_off = iy * grid_n + ix0
+                grid[row_off : row_off + span] = ones
+        return min(1.0, max(0.0, float(sum(grid)) / float(grid_n * grid_n)))
+
+    events: list[tuple[float, int, float, float]] = []
+    for x0, y0, x1, y1 in unique_rects:
+        events.append((x0, 1, y0, y1))
+        events.append((x1, -1, y0, y1))
+    events.sort(key=lambda e: e[0])
+
+    active: list[tuple[float, float]] = []
+    union_area = 0.0
+    i = 0
+    n_events = len(events)
+    prev_x = events[0][0]
+    while i < n_events:
+        cur_x = events[i][0]
+        dx = cur_x - prev_x
+        if dx > 0.0 and active:
+            active_sorted = sorted(active)
+            covered_y = 0.0
+            seg_y0, seg_y1 = active_sorted[0]
+            for ay0, ay1 in active_sorted[1:]:
+                if ay0 <= seg_y1:
+                    if ay1 > seg_y1:
+                        seg_y1 = ay1
+                else:
+                    covered_y += seg_y1 - seg_y0
+                    seg_y0, seg_y1 = ay0, ay1
+            covered_y += seg_y1 - seg_y0
+            union_area += dx * covered_y
+        while i < n_events and events[i][0] == cur_x:
+            _, kind, y0, y1 = events[i]
+            if kind == 1:
+                active.append((y0, y1))
+            else:
+                try:
+                    active.remove((y0, y1))
+                except ValueError:
+                    pass
+            i += 1
+        prev_x = cur_x
+    return min(1.0, max(0.0, union_area))
+
+
+def _inspect_pdf_page_images(
+    page: object,
+    width_pt: float,
+    height_pt: float,
+) -> tuple[int, float, float]:
+    """Return `(image_count, union_image_area_ratio, max_image_area_ratio)` safely on a `pypdfium2` page."""
+    try:
+        import pypdfium2.raw as pdfium_raw
+
+        page_box: tuple[float, float, float, float] | None = None
+        get_bbox = getattr(page, "get_bbox", None)
+        if callable(get_bbox):
+            try:
+                bl, bb, br, bt = get_bbox()
+                bl_f, bb_f, br_f, bt_f = float(bl), float(bb), float(br), float(bt)
+                if (
+                    math.isfinite(bl_f)
+                    and math.isfinite(bb_f)
+                    and math.isfinite(br_f)
+                    and math.isfinite(bt_f)
+                    and br_f > bl_f
+                    and bt_f > bb_f
+                ):
+                    page_box = (bl_f, bb_f, br_f, bt_f)
+            except Exception:
+                page_box = None
+
+        if page_box is None:
+            w_f = float(width_pt)
+            h_f = float(height_pt)
+            if not (math.isfinite(w_f) and math.isfinite(h_f) and w_f > 0.0 and h_f > 0.0):
+                return (0, 0.0, 0.0)
+            rot = 0
+            get_rot = getattr(page, "get_rotation", None)
+            if callable(get_rot):
+                try:
+                    rot = int(get_rot()) % 360
+                except Exception:
+                    rot = 0
+            page_box = (0.0, 0.0, h_f, w_f) if rot in (90, 270) else (0.0, 0.0, w_f, h_f)
+
+        bx0, by0, bx1, by1 = page_box
+        bw = bx1 - bx0
+        bh = by1 - by0
+        if bw <= 0.0 or bh <= 0.0:
+            return (0, 0.0, 0.0)
+
+        objs = page.get_objects(filter=[pdfium_raw.FPDF_PAGEOBJ_IMAGE])  # type: ignore[attr-defined]
+        img_count = 0
+        max_area = 0.0
+        rects: list[tuple[float, float, float, float]] = []
+        for obj in objs:
+            img_count += 1
+            raw_bounds = _get_pdf_obj_bounds(obj, pdfium_raw)
+            if raw_bounds is None:
+                continue
+            l, b, r, t = _transform_bounds_through_containers(obj, raw_bounds)
+            if not (math.isfinite(l) and math.isfinite(b) and math.isfinite(r) and math.isfinite(t)):
+                continue
+            x0 = max(0.0, min(1.0, (min(l, r) - bx0) / bw))
+            x1 = max(0.0, min(1.0, (max(l, r) - bx0) / bw))
+            y0 = max(0.0, min(1.0, (min(b, t) - by0) / bh))
+            y1 = max(0.0, min(1.0, (max(b, t) - by0) / bh))
+            if x1 > x0 and y1 > y0:
+                area = (x1 - x0) * (y1 - y0)
+                if area > max_area:
+                    max_area = area
+                rects.append((x0, y0, x1, y1))
+
+        union_area = _rect_union_area_normalized(rects)
+        return (img_count, union_area, min(1.0, max_area))
+    except Exception:
+        return (0, 0.0, 0.0)
+
+
 def _count_pdf_page_paths(page: object) -> int:
     """Count vector path objects on a `pypdfium2` page (detects vector-outlined glyph streams)."""
     try:
@@ -738,6 +942,11 @@ def extract_native_pdf_text(
                     )
                 finally:
                     tp.close()
+                img_count, img_area_ratio, max_img_area_ratio = _inspect_pdf_page_images(
+                    page,
+                    float(w_pt),
+                    float(h_pt),
+                )
                 out.append(
                     RenderedPDFPage(
                         page_index=idx,
@@ -747,11 +956,13 @@ def extract_native_pdf_text(
                         native_char_count=char_count,
                         native_garbled_ratio=garbled_ratio,
                         image=None,
-                        image_count=_count_pdf_page_images(page),
+                        image_count=img_count,
                         path_count=_count_pdf_page_paths(page),
                         native_control_char_count=ctrl_count,
                         native_body_char_count=body_count,
                         lines=page_lines,
+                        image_area_ratio=img_area_ratio,
+                        max_image_area_ratio=max_img_area_ratio,
                     )
                 )
             finally:
