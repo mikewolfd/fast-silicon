@@ -303,6 +303,185 @@ def test_native_vision_runner_thread_safety_autorelease_and_uninit_resilience_cp
     assert len(request_ids) >= 2 and len(handler_ids) >= 2
 
 
+def test_native_vision_runner_nonreentrant_lazyimport_pop_regression_cpu() -> None:
+    """Regression test: worker threads never hit PyObjC's non-reentrant `funcmap.pop` lazy importer."""
+    lazy_getattr_tids: list[int] = []
+
+    class _NonReentrantLazyModule:
+        """Simulates PyObjC `objc._lazyimport` where concurrent first lookup races on `funcmap.pop(name)`."""
+
+        def __init__(self, symbols: dict[str, Any]) -> None:
+            self._funcmap = dict(symbols)
+            self._resolved: dict[str, Any] = {}
+
+        def __getattr__(self, name: str) -> Any:
+            if name in self._resolved:
+                return self._resolved[name]
+            if name not in self._funcmap:
+                raise AttributeError(name)
+            lazy_getattr_tids.append(threading.get_ident())
+            # Yield briefly between check and pop so concurrent callers would raise KeyError!
+            time.sleep(0.005)
+            val = self._funcmap.pop(name)
+            self._resolved[name] = val
+            return val
+
+    class _Pt:
+        def __init__(self, x: float, y: float) -> None:
+            self.x, self.y = x, y
+
+    class _Sz:
+        def __init__(self, w: float, h: float) -> None:
+            self.width, self.height = w, h
+
+    class _Rect:
+        def __init__(self) -> None:
+            self.origin = _Pt(0.1, 0.7)
+            self.size = _Sz(0.5, 0.05)
+
+    class _Obs:
+        def __init__(self, txt: str) -> None:
+            self._txt = txt
+
+        def text(self) -> str:
+            return self._txt
+
+        def confidence(self) -> float:
+            return 0.99
+
+        def boundingBox(self) -> _Rect:
+            return _Rect()
+
+        def topLeft(self) -> _Pt:
+            return _Pt(0.1, 0.75)
+
+        def topRight(self) -> _Pt:
+            return _Pt(0.6, 0.75)
+
+    class _Req:
+        def __init__(self) -> None:
+            self._res: list[_Obs] = []
+
+        def setRecognitionLevel_(self, _v: int) -> None:
+            pass
+
+        def setRecognitionLanguages_(self, _l: list[str]) -> None:
+            pass
+
+        def setUsesLanguageCorrection_(self, _v: bool) -> None:
+            pass
+
+        def results(self) -> list[_Obs]:
+            return self._res
+
+    class _Handler:
+        def __init__(self, tag: int) -> None:
+            self._tag = tag
+
+        def performRequests_error_(self, reqs: list[_Req], _err: Any) -> tuple[bool, None]:
+            reqs[0]._res = [_Obs(f"lazy-ok-{self._tag}")]
+            return True, None
+
+    class _NSData:
+        @staticmethod
+        def dataWithBytes_length_(b: bytes, _n: int) -> int:
+            return int(b[0])
+
+    class _ReqCls:
+        @staticmethod
+        def alloc() -> Any:
+            return type("_A", (), {"init": staticmethod(lambda: _Req())})
+
+    class _HandlerCls:
+        @staticmethod
+        def alloc() -> Any:
+            return type("_A", (), {"initWithCGImage_options_": staticmethod(lambda cg, _o: _Handler(cg))})
+
+    @contextmanager
+    def _pool():
+        yield
+
+    lazy_f = _NonReentrantLazyModule({"NSData": _NSData})
+    lazy_q = _NonReentrantLazyModule(
+        {
+            "CGDataProviderCreateWithCFData": lambda d: d,
+            "CGColorSpaceCreateDeviceRGB": lambda: "rgb",
+            "CGImageCreate": lambda _w, _h, *_rest: _rest[5],
+            "kCGBitmapByteOrderDefault": 0,
+            "kCGImageAlphaNone": 0,
+            "kCGRenderingIntentDefault": 0,
+        }
+    )
+    lazy_v = _NonReentrantLazyModule({"VNRecognizeTextRequest": _ReqCls, "VNImageRequestHandler": _HandlerCls})
+    lazy_o = _NonReentrantLazyModule({"autorelease_pool": _pool})
+
+    main_tid = threading.get_ident()
+    runner = object.__new__(_NativeVisionRunner)
+    runner.foundation = lazy_f
+    runner.quartz = lazy_q
+    runner.vision = lazy_v
+    runner.objc = lazy_o
+    runner._level_val = 0
+    runner._languages = ("en-US",)
+    runner._language_correction = True
+    runner._tls = threading.local()
+    runner._bind_lock = threading.Lock()
+    runner.revision = 3
+    # Eager bind on main thread (mirrors `_NativeVisionRunner.__init__`)
+    runner._bind_objc_symbols()
+    assert len(lazy_getattr_tids) > 0 and set(lazy_getattr_tids) == {main_tid}
+    lazy_getattr_tids.clear()
+
+    barrier = threading.Barrier(4)
+
+    def _worker(idx: int) -> str:
+        barrier.wait()
+        buf = bytes([idx]) + b"\x00" * (16 * 16 * 3 - 1)
+        dets, _vecs = runner.recognize_with_vectors(buf, 16, 16)
+        return dets[0][0]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        outs = list(pool.map(_worker, range(8)))
+
+    assert outs == [f"lazy-ok-{i}" for i in range(8)]
+    # ZERO lazy module __getattr__ hits from worker threads!
+    assert lazy_getattr_tids == []
+
+    # Also verify fallback `_ensure_objc_symbols()` under a 4-thread barrier when `__init__` was bypassed
+    lazy_f2 = _NonReentrantLazyModule({"NSData": _NSData})
+    lazy_q2 = _NonReentrantLazyModule(
+        {
+            "CGDataProviderCreateWithCFData": lambda d: d,
+            "CGColorSpaceCreateDeviceRGB": lambda: "rgb",
+            "CGImageCreate": lambda _w, _h, *_rest: _rest[5],
+            "kCGBitmapByteOrderDefault": 0,
+            "kCGImageAlphaNone": 0,
+            "kCGRenderingIntentDefault": 0,
+        }
+    )
+    lazy_v2 = _NonReentrantLazyModule({"VNRecognizeTextRequest": _ReqCls, "VNImageRequestHandler": _HandlerCls})
+    lazy_o2 = _NonReentrantLazyModule({"autorelease_pool": _pool})
+    runner2 = object.__new__(_NativeVisionRunner)
+    runner2.foundation = lazy_f2
+    runner2.quartz = lazy_q2
+    runner2.vision = lazy_v2
+    runner2.objc = lazy_o2
+    runner2._level_val = 0
+    runner2._languages = ("en-US",)
+    runner2._language_correction = True
+    barrier2 = threading.Barrier(4)
+
+    def _worker2(idx: int) -> str:
+        barrier2.wait()
+        buf = bytes([idx]) + b"\x00" * (16 * 16 * 3 - 1)
+        dets, _vecs = runner2.recognize_with_vectors(buf, 16, 16)
+        return dets[0][0]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        outs2 = list(pool.map(_worker2, range(4)))
+    assert outs2 == [f"lazy-ok-{i}" for i in range(4)]
+
+
 def test_run_vision_batch_parallel_thread_parity_unordered_and_rotation_cpu(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -30,6 +30,7 @@ from .types import OCRBox, OCRLine, OCRResult, OCRTimings, OutputFormat, PageAna
 
 _BAND_OVERLAP = 0.02
 _BAND_EDGE = 0.005
+_RUNNER_BIND_LOCK = threading.Lock()
 _CURRENCY_RE = re.compile(
     r"(?:\$|USD)\s*\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?\b|\b\d{1,3}(?:,\d{3})+\.\d{2}\b|\b\d+\.\d{2}\b"
 )
@@ -136,16 +137,50 @@ class _NativeVisionRunner:
         self._languages = tuple(languages)
         self._language_correction = bool(language_correction)
         self._tls = threading.local()
+        self._bind_lock = threading.Lock()
+        self._bind_objc_symbols()
 
-        with objc.autorelease_pool():
-            probe_req = Vision.VNRecognizeTextRequest.alloc().init()
+        with self._autorelease_pool():
+            probe_req = self._vn_text_req_cls.alloc().init()
             probe_req.setRecognitionLevel_(self._level_val)
             supported = probe_req.supportedRecognitionLanguagesAndReturnError_(None)[0]
             if not set(self._languages) <= set(supported):
                 raise ValueError(f"Unsupported Apple Vision languages {languages}; supported={sorted(supported)}")
+            probe_req.setRecognitionLanguages_(list(self._languages))
+            probe_req.setUsesLanguageCorrection_(self._language_correction)
             rev_fn = getattr(probe_req, "revision", None)
             self.revision: int | None = int(rev_fn()) if callable(rev_fn) else None
-            del probe_req
+            # Warm PyObjC lazy bridge & selector bindings on the main thread before any worker threads start.
+            warm_cg = self._make_cgimage(bytes(12), 2, 2)
+            warm_handler = self._vn_handler_cls.alloc().initWithCGImage_options_(warm_cg, None)
+            _ = getattr(warm_handler, "performRequests_error_", None)
+            _ = getattr(probe_req, "results", None)
+            del warm_handler, warm_cg, probe_req
+
+    def _bind_objc_symbols(self) -> None:
+        """Eagerly resolve all PyObjC lazy-imported symbols onto `self` so worker threads never race `funcmap.pop`."""
+        q = self.quartz
+        f = self.foundation
+        v = self.vision
+        o = self.objc
+        self._ns_data_cls = f.NSData
+        self._cg_provider_create = q.CGDataProviderCreateWithCFData
+        self._cg_colorspace_rgb = q.CGColorSpaceCreateDeviceRGB
+        self._cg_image_create = q.CGImageCreate
+        self._cg_bitmap_info = q.kCGBitmapByteOrderDefault | q.kCGImageAlphaNone
+        self._cg_rendering_intent = q.kCGRenderingIntentDefault
+        self._vn_text_req_cls = v.VNRecognizeTextRequest
+        self._vn_handler_cls = v.VNImageRequestHandler
+        self._autorelease_pool = o.autorelease_pool
+        self._objc_symbols_bound = True
+
+    def _ensure_objc_symbols(self) -> None:
+        if getattr(self, "_objc_symbols_bound", False):
+            return
+        lock = getattr(self, "_bind_lock", None) or _RUNNER_BIND_LOCK
+        with lock:
+            if not getattr(self, "_objc_symbols_bound", False):
+                self._bind_objc_symbols()
 
     @property
     def last_vectors(self) -> list[tuple[float, float]]:
@@ -164,29 +199,28 @@ class _NativeVisionRunner:
         tls.last_vectors = list(value)
 
     def _make_request(self) -> Any:
-        req = self.vision.VNRecognizeTextRequest.alloc().init()
+        req = self._vn_text_req_cls.alloc().init()
         req.setRecognitionLevel_(self._level_val)
         req.setRecognitionLanguages_(list(self._languages))
         req.setUsesLanguageCorrection_(self._language_correction)
         return req
 
     def _make_cgimage(self, rgb_bytes: bytes, width: int, height: int) -> Any:
-        q = self.quartz
-        ns_data = self.foundation.NSData.dataWithBytes_length_(rgb_bytes, len(rgb_bytes))
-        provider = q.CGDataProviderCreateWithCFData(ns_data)
-        color_space = q.CGColorSpaceCreateDeviceRGB()
-        return q.CGImageCreate(
+        ns_data = self._ns_data_cls.dataWithBytes_length_(rgb_bytes, len(rgb_bytes))
+        provider = self._cg_provider_create(ns_data)
+        color_space = self._cg_colorspace_rgb()
+        return self._cg_image_create(
             width,
             height,
             8,
             24,
             width * 3,
             color_space,
-            q.kCGBitmapByteOrderDefault | q.kCGImageAlphaNone,
+            self._cg_bitmap_info,
             provider,
             None,
             False,
-            q.kCGRenderingIntentDefault,
+            self._cg_rendering_intent,
         )
 
     def _run_once(
@@ -198,7 +232,7 @@ class _NativeVisionRunner:
         """Run one isolated Vision request; caller must wrap in `objc.autorelease_pool()`."""
         req = self._make_request()
         cg_img = self._make_cgimage(rgb_bytes, width, height)
-        handler = self.vision.VNImageRequestHandler.alloc().initWithCGImage_options_(cg_img, None)
+        handler = self._vn_handler_cls.alloc().initWithCGImage_options_(cg_img, None)
         done = handler.performRequests_error_([req], None)
         ok, error = done if isinstance(done, tuple) else (bool(done), None)
         if not ok or error is not None:
@@ -228,7 +262,8 @@ class _NativeVisionRunner:
         height: int,
     ) -> tuple[list[tuple[str, float, list[float]]], list[tuple[float, float]]]:
         """Thread-safe recognition returning `(detections, vectors)` with zero shared mutable state."""
-        with self.objc.autorelease_pool():
+        self._ensure_objc_symbols()
+        with self._autorelease_pool():
             return self._run_once(rgb_bytes, width, height)
 
     def __call__(self, rgb_bytes: bytes, width: int, height: int) -> list[tuple[str, float, list[float]]]:
