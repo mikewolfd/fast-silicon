@@ -725,4 +725,183 @@ def test_sequential_vouchers_never_steal_neighbors_while_ocr_lookalikes_match() 
     assert tbl.rows[4][-1] == "2,113.35"
 
 
+def test_all_rows_truncated_monetary_header_triggers_audit_and_total_row_recovery() -> None:
+    """Tables with explicit monetary <thead> whose entire amount column was truncated must trigger audit + Vision recovery."""
+    html = (
+        "<table><thead><tr><th>DATE</th><th>VOUCHER NO.</th><th>PAYEE</th><th>SERVICE DATES</th>"
+        "<th>DESCRIPTION</th><th>YTD AMOUNT</th><th>QUARTERLY AMOUNT</th></tr></thead><tbody>"
+        "<tr><td>2008 ACCOUNT—Con.</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td>03-28</td><td>P1</td><td>VCH000101</td><td>ACME</td><td>03/01/08</td><td>03/01/08</td><td>UTILITIES</td></tr>"
+        "<tr><td>03-28</td><td>P1</td><td>VCH000102</td><td>DO</td><td>03/02/08</td><td>03/02/08</td><td>TELECOM</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>UTILITIES TOTALS:</td></tr>"
+        "<tr><td>PRINTING</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td>03-29</td><td>P1</td><td>VCH000201</td><td>PRINTCO</td><td>03/10/08</td><td>03/10/08</td><td>BROCHURES</td></tr>"
+        "<tr><td>03-29</td><td>P1</td><td>VCH000202</td><td>DO</td><td>03/11/08</td><td>03/11/08</td><td>CARDS</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>PRINTING TOTALS:</td></tr>"
+        "</tbody></table>"
+    )
+    before = audit_table_alignment(html)
+    assert before.ok is False
+    assert sum(1 for i in before.issues if i.kind == "detail_missing_amount") == 4
+    assert sum(1 for i in before.issues if i.kind == "subtotal_mismatch" and i.actual is None) == 2
+
+    def _mk_band(y: float, cells: list[tuple[float, float, str]]) -> list[OCRLine]:
+        return [OCRLine(text=t, box=OCRBox(x0, y, x1, y + 0.014), confidence=0.98) for x0, x1, t in cells]
+
+    lines: list[OCRLine] = []
+    lines += _mk_band(0.20, [(0.08, 0.12, "03-28"), (0.14, 0.22, "VCH000101"), (0.89, 0.94, "120.00")])
+    lines += _mk_band(0.24, [(0.08, 0.12, "03-28"), (0.14, 0.22, "VCH000102"), (0.89, 0.94, "80.00")])
+    lines += _mk_band(0.28, [(0.70, 0.85, "UTILITIES TOTALS:"), (0.89, 0.94, "1,500.00")])
+    lines += _mk_band(0.36, [(0.08, 0.12, "03-29"), (0.14, 0.22, "VCH000201"), (0.89, 0.94, "300.50")])
+    lines += _mk_band(0.40, [(0.08, 0.12, "03-29"), (0.14, 0.22, "VCH000202"), (0.89, 0.94, "49.50")])
+    lines += _mk_band(0.44, [(0.70, 0.85, "PRINTING TOTALS:"), (0.89, 0.94, "350.00")])
+
+    rec, meta = recover_truncated_table_amounts(html, lines, line_rotation_cw=0)
+    assert meta is not None and meta["applied"] is True
+    assert meta["recovered_rows"] == 6
+    assert meta["issues_after"] == 0
+    assert meta["qa_ok_after"] is True
+    assert meta["subtotals_verified_after"] == 1  # complete PRINTING section verified; —Con. section allowed < printed
+
+
+def test_non_financial_table_without_monetary_header_is_never_falsely_flagged() -> None:
+    """Non-financial schedules/logs with no monetary headers and no money values must stay ok=True."""
+    html = (
+        "<table><thead><tr><th>DATE</th><th>CODE</th><th>TICKET ID</th><th>OWNER</th>"
+        "<th>START DATE</th><th>END DATE</th><th>NOTES</th></tr></thead><tbody>"
+        "<tr><td>03-28</td><td>S1</td><td>TK000101</td><td>ALICE</td><td>03/01/26</td><td>03/02/26</td><td>INSPECTED</td></tr>"
+        "<tr><td>03-28</td><td>S1</td><td>TK000102</td><td>BOB</td><td>03/02/26</td><td>03/03/26</td><td>VERIFIED</td></tr>"
+        "<tr><td>03-29</td><td>S1</td><td>TK000103</td><td>CAROL</td><td>03/03/26</td><td>03/04/26</td><td>SHIPPED</td></tr>"
+        "</tbody></table>"
+    )
+    rep = audit_table_alignment(html)
+    assert rep.ok is True
+    assert rep.issues == ()
+
+
+def test_left_aligned_summary_block_passes_while_shifted_single_amount_heading_still_fails() -> None:
+    """Left-aligned multi-row 2-col summary blocks pass; a vertically shifted single-amount heading still fails."""
+    clean_html = (
+        "<table><thead><tr><th>DATE</th><th>CODE</th><th>VOUCHER</th><th>PAYEE</th>"
+        "<th>START</th><th>END</th><th>YTD AMOUNT</th><th>QTD AMOUNT</th></tr></thead><tbody>"
+        "<tr><td>01-10</td><td>P1</td><td>VCH00001</td><td>ACME</td><td>01/01/08</td><td>01/01/08</td><td></td><td>10.00</td></tr>"
+        "<tr><td>01-11</td><td>P1</td><td>VCH00002</td><td>ACME</td><td>01/02/08</td><td>01/02/08</td><td></td><td>20.00</td></tr>"
+        "<tr><td>01-12</td><td>P1</td><td>VCH00003</td><td>ACME</td><td>01/03/08</td><td>01/03/08</td><td></td><td>30.00</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td>DETAIL TOTALS:</td><td>60.00</td></tr>"
+        "<tr><td>FRANKED MAIL</td><td></td><td></td><td></td><td></td><td></td><td>100.00</td><td>50.00</td></tr>"
+        "<tr><td>TRAVEL</td><td></td><td></td><td></td><td></td><td></td><td>200.00</td><td>75.00</td></tr>"
+        "<tr><td>OFFICE TOTALS:</td><td></td><td></td><td></td><td></td><td></td><td>300.00</td><td>125.00</td></tr>"
+        "</tbody></table>"
+    )
+    rep_clean = audit_table_alignment(clean_html)
+    assert rep_clean.ok is True
+    assert rep_clean.subtotals_verified == 2
+
+    shifted_html = (
+        "<table><thead><tr><th>DATE</th><th>CODE</th><th>VOUCHER</th><th>PAYEE</th>"
+        "<th>START</th><th>END</th><th>DESC</th><th>QTD AMOUNT</th></tr></thead><tbody>"
+        "<tr><td>01-10</td><td>P1</td><td>VCH00001</td><td>ACME</td><td>01/01/08</td><td>01/01/08</td><td>ITEM</td><td>10.00</td></tr>"
+        "<tr><td>01-11</td><td>P1</td><td>VCH00002</td><td>ACME</td><td>01/02/08</td><td>01/02/08</td><td>ITEM</td><td>20.00</td></tr>"
+        "<tr><td>01-12</td><td>P1</td><td>VCH00003</td><td>ACME</td><td>01/03/08</td><td>01/03/08</td><td>ITEM</td><td>30.00</td></tr>"
+        "<tr><td>TRAVEL</td><td></td><td></td><td></td><td></td><td></td><td></td><td>37.13</td></tr>"
+        "</tbody></table>"
+    )
+    rep_shifted = audit_table_alignment(shifted_html)
+    assert rep_shifted.ok is False
+    assert any(i.kind == "heading_with_amount" for i in rep_shifted.issues)
+
+
+def test_ocr_images_b1_preserves_auto_deskew() -> None:
+    """`ocr_images(..., batch_size=1, deskew='auto')` must not silently downgrade deskew to False."""
+    from fast_ocr.ovis_engine import FastOvisOCREngine
+    from fast_ocr.types import OCRResult
+
+    eng = FastOvisOCREngine.__new__(FastOvisOCREngine)
+    eng.output_format = "markdown"
+    eng.table_mode = "html"
+    eng.strict_markdown_grammar = False
+    eng.zoom_recover = False
+    eng.crop_margins = False
+    eng.auto_orient = True
+    eng.adaptive_resolution = True
+    eng.deskew = "auto"
+    eng.drop_white_patches = False
+    eng.speculative = "auto"
+    eng.draft_k = 4
+    eng.max_tokens = 256
+    eng.auto_loop_recover = True
+    eng.strip_headers_footers = False
+    eng.normalize_faded_scans = False
+    eng.continue_on_truncation = False
+    eng.collect_logprob_confidence = "auto"
+    eng.loop_breaker = False
+
+    seen_deskew: list[object] = []
+
+    def _fake_ocr_image(src: object, **kwargs: object) -> OCRResult:
+        seen_deskew.append(kwargs.get("deskew"))
+        return OCRResult(text="ok", raw_text="ok", backend_used="ovis")
+
+    eng.ocr_image = _fake_ocr_image  # type: ignore[method-assign]
+    imgs = [Image.new("RGB", (64, 64), (255, 255, 255)), Image.new("RGB", (64, 64), (255, 255, 255))]
+    eng.ocr_images(imgs, batch_size=1, deskew="auto")
+    assert seen_deskew == ["auto", "auto"]
+
+
+def test_parse_vision_money_token_strips_scan_specks_but_keeps_signs_and_leading_dot() -> None:
+    """Scan-speck punctuation around Vision money tokens strips cleanly without mangling signs or `.50`."""
+    from fast_ocr.table_qa import _parse_vision_money_token
+
+    assert _parse_vision_money_token("'235.10") == pytest.approx(235.10)
+    assert _parse_vision_money_token("12.50.") == pytest.approx(12.50)
+    assert _parse_vision_money_token("·-42.00'") == pytest.approx(-42.00)
+    assert _parse_vision_money_token("(42.00)") == pytest.approx(-42.00)
+    # Leading decimal point must NOT be stripped (stripping `.` would falsely turn `.50` into `50.0`!).
+    assert _parse_vision_money_token(".50") is None
+    assert _parse_vision_money_token(".50", allow_implied_cents=True) is None
+
+
+def test_recover_truncated_table_amounts_fills_blank_rightmost_cells_in_place_without_widening() -> None:
+    """Existing blank rightmost cells and right-shifted total labels must fill in place without adding a 9th column."""
+    from fast_ocr.table_qa import parse_tables_from_text
+    from fast_ocr.types import OCRBox, OCRLine
+
+    html = (
+        "<table><thead><tr><th>DATE</th><th>CODE</th><th>VOUCHER</th><th>PAYEE</th>"
+        "<th>START</th><th>END</th><th>DESC</th><th>QTD AMOUNT</th></tr></thead><tbody>"
+        "<tr><td>TRAVEL</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td>01-09</td><td>P1</td><td>VCH00100</td><td>ACME</td><td>01/01/08</td><td>01/01/08</td><td>MEALS</td><td>50.00</td></tr>"
+        "<tr><td>01-10</td><td>P1</td><td>VCH00101</td><td>ACME</td><td>01/01/08</td><td>01/01/08</td><td>AIRFARE</td><td>120.00</td></tr>"
+        "<tr><td>01-11</td><td>P1</td><td>VCH00102</td><td>DO</td><td>01/02/08</td><td>01/02/08</td><td>LODGING</td><td></td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td>TRAVEL TOTALS:</td></tr>"
+        "</tbody></table>"
+    )
+    vision_lines = [
+        OCRLine(text="01-09 P1 VCH00100 ACME 01/01/08 01/01/08 MEALS", box=OCRBox(0.05, 0.14, 0.78, 0.17), confidence=0.98),
+        OCRLine(text="50.00", box=OCRBox(0.85, 0.14, 0.95, 0.17), confidence=0.98),
+        OCRLine(text="01-10 P1 VCH00101 ACME 01/01/08 01/01/08 AIRFARE", box=OCRBox(0.05, 0.20, 0.78, 0.23), confidence=0.98),
+        OCRLine(text="120.00", box=OCRBox(0.85, 0.20, 0.95, 0.23), confidence=0.98),
+        OCRLine(text="01-11 P1 VCH00102 DO 01/02/08 01/02/08 LODGING", box=OCRBox(0.05, 0.28, 0.78, 0.31), confidence=0.98),
+        OCRLine(text="80.50", box=OCRBox(0.85, 0.28, 0.95, 0.31), confidence=0.98),
+        OCRLine(text="TRAVEL TOTALS:", box=OCRBox(0.60, 0.36, 0.78, 0.39), confidence=0.98),
+        OCRLine(text="250.50", box=OCRBox(0.85, 0.36, 0.95, 0.39), confidence=0.98),
+    ]
+    out, meta = recover_truncated_table_amounts(html, vision_lines)
+    assert meta is not None and meta["applied"] is True
+    assert meta["qa_ok_after"] is True
+    assert meta["recovered_rows"] == 2
+    assert meta["subtotals_verified_after"] == 1
+    parsed = parse_tables_from_text(out)[0]
+    # Table width MUST stay 8 columns (not widened to 9!) and existing rows keep amounts in col 7.
+    assert all(len(r) == 8 for r in parsed.rows)
+    assert parsed.rows[2][-1] == "50.00"
+    assert parsed.rows[3][-1] == "120.00"
+    assert parsed.rows[4][-1] == "80.50"
+    assert parsed.rows[5][-2] == "TRAVEL TOTALS:"
+    assert parsed.rows[5][-1] == "250.50"
+
+
+
+
+
 
