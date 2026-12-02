@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import inspect
+import math
 import time
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
@@ -30,7 +31,7 @@ from fast_shared.kv_quant import KVMode
 from fast_shared.qwen35_vision import compute_mrope_positions, precompute_mrope_trig
 from fast_shared.vision_preprocess import QwenVisionInputs, build_qwen_vision_inputs, load_image
 
-from .kernels import gpu_argmax_nan
+from .kernels import gpu_argmax_conf, gpu_argmax_nan, stats_to_logprob_margin
 from .model import DeltaSlotCache, GrowingKVCache, compact_hybrid_cache
 from .multimodal_rolling import (
     build_ragged_attn_mask,
@@ -51,8 +52,18 @@ def default_wave_token_budget() -> int:
     return 16384 if host_phys_memory_gb() <= 28.0 else 24576
 
 
+def _stats_to_telemetry(top1_val: float, top2_val: float, lse: float) -> dict[str, float]:
+    """Convert `(top1_val, top2_val, lse)` GPU argmax scalars to a step telemetry dict."""
+    lp, margin = stats_to_logprob_margin(float(top1_val), float(top2_val), float(lse))
+    return {
+        "logprob": lp,
+        "prob": math.exp(max(-60.0, min(0.0, lp))),
+        "margin": margin,
+    }
+
+
 def compute_step_telemetry(logits_1d: np.ndarray, chosen_idx: int) -> dict[str, float]:
-    """Compute scalar next-token logprob, probability, and entropy."""
+    """Compute scalar next-token logprob, probability, top-2 margin, and entropy."""
     arr = logits_1d.astype(np.float64)
     mx_v = float(np.max(arr))
     shifted = arr - mx_v
@@ -62,9 +73,19 @@ def compute_step_telemetry(logits_1d: np.ndarray, chosen_idx: int) -> dict[str, 
     p_tok = float(probs[chosen_idx]) if 0 <= chosen_idx < len(probs) else 0.0
     nz = probs[probs > 1e-12]
     entropy = float(-np.sum(nz * np.log(nz)))
+    if 0 <= chosen_idx < len(arr) and len(arr) > 1 and math.isfinite(float(arr[chosen_idx])):
+        other_max = -1e30
+        if chosen_idx > 0:
+            other_max = max(other_max, float(np.max(arr[:chosen_idx])))
+        if chosen_idx + 1 < len(arr):
+            other_max = max(other_max, float(np.max(arr[chosen_idx + 1 :])))
+        margin = float(arr[chosen_idx] - other_max) if other_max > -1e29 else 0.0
+    else:
+        margin = 0.0
     return {
         "logprob": float(np.log(max(p_tok, 1e-30))),
         "prob": p_tok,
+        "margin": margin,
         "entropy": entropy,
     }
 
@@ -402,7 +423,6 @@ def batched_multimodal_generate(
         and n_items >= 2
         and float(temperature) <= 0.0
         and not repeat_penalty
-        and not collect_telemetry
         and not drop_white_patches
         and all(g is None for g in grammars)
         and (table_grammars is None or all(tg is None for tg in table_grammars))
@@ -436,6 +456,7 @@ def batched_multimodal_generate(
             max_pixels=max_pixels,
             min_pixels_per_item=min_pixels_per_item,
             max_pixels_per_item=max_pixels_per_item,
+            collect_telemetry=collect_telemetry,
             detect_loops=detect_loops,
             loop_check_interval=loop_check_interval,
         )
@@ -781,16 +802,16 @@ def batched_multimodal_generate(
         def _extract_greedy_or_logits(
             logits_2d: mx.array,
             target_r: list[int],
-        ) -> tuple[dict[int, int], dict[int, np.ndarray]]:
+        ) -> tuple[dict[int, int], dict[int, dict[str, float]], dict[int, np.ndarray]]:
             rows_tok: dict[int, int] = {}
+            rows_tel: dict[int, dict[str, float]] = {}
             rows_np: dict[int, np.ndarray] = {}
             if not target_r:
-                return rows_tok, rows_np
+                return rows_tok, rows_tel, rows_np
             can_gpu = (
                 isinstance(logits_2d, mx.array)
                 and float(temperature) <= 0.0
                 and not repeat_penalty
-                and not collect_telemetry
                 and all(
                     matchers_all[wave[live_rows[r]][0]] is None
                     and (
@@ -806,26 +827,36 @@ def batched_multimodal_generate(
                     if (vocab_remap is None and int(logits_2d.shape[-1]) > vocab_n_len)
                     else logits_2d
                 )
-                idx_mx = gpu_argmax_nan(l_slice)
-                mx.eval(cur_h, idx_mx)  # guard: allow-eval
-                idxs = idx_mx.tolist()  # guard: allow-sync
+                if collect_telemetry:
+                    idx_mx, stats_mx = gpu_argmax_conf(l_slice)
+                    mx.eval(cur_h, idx_mx, stats_mx)  # guard: allow-eval
+                    idxs = idx_mx.tolist()  # guard: allow-sync
+                    stats_rows = stats_mx.tolist()  # guard: allow-sync
+                else:
+                    idx_mx = gpu_argmax_nan(l_slice)
+                    mx.eval(cur_h, idx_mx)  # guard: allow-eval
+                    idxs = idx_mx.tolist()  # guard: allow-sync
+                    stats_rows = None
                 for pos, r in enumerate(target_r):
                     top1 = int(idxs[pos])
                     if 0 <= top1 < vocab_n_len:
                         rows_tok[r] = int(new_to_old[top1])
+                        if stats_rows is not None:
+                            s_row = stats_rows[pos]
+                            rows_tel[r] = _stats_to_telemetry(s_row[0], s_row[1], s_row[2])
                     else:
-                        row_f32 = l_slice[pos].astype(mx.float32)
+                        row_f32 = l_slice[pos].astype(mx.float32)  # guard: allow-fp32
                         mx.eval(row_f32)  # guard: allow-eval
                         rows_np[r] = np.asarray(row_f32)  # guard: allow-sync
-                return rows_tok, rows_np
+                return rows_tok, rows_tel, rows_np
 
             mx.eval(cur_h, logits_2d)  # guard: allow-eval
             arr = np.asarray(logits_2d.astype(mx.float32))  # guard: allow-sync
             for pos, r in enumerate(target_r):
                 rows_np[r] = arr[pos]
-            return rows_tok, rows_np
+            return rows_tok, rows_tel, rows_np
 
-        cur_tok_map, cur_logits_map = _extract_greedy_or_logits(logits0, list(range(b_sz)))
+        cur_tok_map, cur_tel_map, cur_logits_map = _extract_greedy_or_logits(logits0, list(range(b_sz)))
         mx.synchronize()
         pf_ms_w = (time.perf_counter() - t_pf0) * 1000.0
         pf_ms_total += pf_ms_w
@@ -851,6 +882,7 @@ def batched_multimodal_generate(
             logits_1d: np.ndarray | None,
             h_1d: mx.array,
             fast_tok: int | None = None,
+            fast_tel: dict[str, float] | None = None,
         ) -> None:
             nonlocal loop_evictions
             orig_i = wave[w_i][0]
@@ -867,7 +899,7 @@ def batched_multimodal_generate(
 
             if fast_tok is not None:
                 tid = int(fast_tok)
-                tel = None
+                tel = fast_tel
             else:
                 assert logits_1d is not None
                 tid, tel = select_next_token_1d(
@@ -888,12 +920,12 @@ def batched_multimodal_generate(
                     repeat_penalty=repeat_penalty,
                     collect_telemetry=collect_telemetry,
                 )
-            if tel is not None and tels_all[orig_i] is not None:
-                tels_all[orig_i].append(tel)  # type: ignore[union-attr]
             if tid in stop_ids:
                 done_w[w_i] = True
                 hit_eos_all[orig_i] = True
                 return
+            if tel is not None and tels_all[orig_i] is not None:
+                tels_all[orig_i].append(tel)  # type: ignore[union-attr]
             ans_all[orig_i].append(tid)
             ff_clean: list[int] = []
             stopped_ff = False
@@ -962,6 +994,7 @@ def batched_multimodal_generate(
                     cur_logits_map.get(r),
                     cur_h[r],
                     fast_tok=cur_tok_map.get(r),
+                    fast_tel=cur_tel_map.get(r),
                 )
 
             alive_r = [
@@ -1038,17 +1071,18 @@ def batched_multimodal_generate(
                 r for r, w_i in enumerate(live_rows) if not done_w[w_i] and not pending_q[w_i]
             ]
             cur_tok_map = {}
+            cur_tel_map = {}
             cur_logits_map = {}
             if not need_next_r:
                 mx.eval(cur_h)  # guard: allow-eval
             elif len(need_next_r) == cur_b:
                 sl_all = lm.project_logits(cur_h[:, None, :])[:, 0, :]
-                cur_tok_map, cur_logits_map = _extract_greedy_or_logits(sl_all, need_next_r)
+                cur_tok_map, cur_tel_map, cur_logits_map = _extract_greedy_or_logits(sl_all, need_next_r)
             else:
                 idx_mx = mx.array(need_next_r, dtype=mx.int32)
                 sub_h = mx.take(cur_h, idx_mx, axis=0)[:, None, :]
                 sl_sub = lm.project_logits(sub_h)[:, 0, :]
-                cur_tok_map, cur_logits_map = _extract_greedy_or_logits(sl_sub, need_next_r)
+                cur_tok_map, cur_tel_map, cur_logits_map = _extract_greedy_or_logits(sl_sub, need_next_r)
 
             for w_i in live_rows:
                 if not done_w[w_i]:
