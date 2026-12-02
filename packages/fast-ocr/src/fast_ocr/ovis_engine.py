@@ -75,7 +75,12 @@ from .preprocess import (
     smart_resize_qwen,
     strip_running_headers_footers,
 )
-from .table_qa import audit_table_alignment, recover_truncated_table_amounts
+from .table_qa import (
+    audit_table_alignment,
+    detect_vertical_split_tables,
+    parse_tables_from_text,
+    recover_truncated_table_amounts,
+)
 from .region_router import (
     REGION_CROP_MIN_PIXELS,
     build_ordered_pld_corpus,
@@ -203,6 +208,29 @@ def resolve_ovis_kv_mode(
     if ctx >= ctx_cutoff or (bs * ctx) >= pressure_cutoff:
         return "q4_quarot"
     return "bf16"
+
+
+def resolve_ovis_gdn_state_mode(
+    gdn_state_mode: str | None,
+    *,
+    batch_size: int,
+    hidden_size: int,
+) -> str:
+    """Resolve GDN state mode for Ovis OCR, keeping compact VLMs (`H <= 1536`, `B <= 8`) in `fp32`.
+
+    Preserves explicit caller overrides and non-`'auto'` `FAST_QWEN3_GDN_STATE_MODE` env overrides.
+    Compact OCR VLMs (`~19 MB/slot` FP32 GDN state) avoid `int8_blk32` prefill/decode quantization
+    drift (`+0.625` logit shift on dense tables) while leaving 4B/9B text-engine defaults untouched.
+    """
+    raw = "" if gdn_state_mode is None else str(gdn_state_mode).strip()
+    if raw and raw.lower() != "auto":
+        return raw
+    env_raw = os.environ.get("FAST_QWEN3_GDN_STATE_MODE", "").strip()
+    if env_raw and env_raw.lower() != "auto":
+        return env_raw
+    if int(hidden_size) <= 1536 and max(1, int(batch_size)) <= 8:
+        return "fp32"
+    return "auto"
 
 
 def _resolve_ovis_min_pixels(
@@ -1057,7 +1085,12 @@ class FastOvisOCREngine:
             alloc_ctx=seq_len + tok_cap,
             head_dim=head_dim,
         )
-        use_gdn_mode = str(getattr(self, "gdn_state_mode", "auto"))
+        lm_hidden = int(getattr(getattr(self.lm, "cfg", None), "hidden_size", 1024))
+        use_gdn_mode = resolve_ovis_gdn_state_mode(
+            getattr(self, "gdn_state_mode", "auto"),
+            batch_size=1,
+            hidden_size=lm_hidden,
+        )
         cache = _make_hybrid_cache(
             self.lm,
             kv_step=kv_step,
@@ -2552,7 +2585,7 @@ class FastOvisOCREngine:
 
         kv_req = getattr(self, "kv_i8", "auto")
         head_dim = int(getattr(getattr(self.lm, "cfg", None), "head_dim", 256))
-        use_gdn_mode = str(getattr(self, "gdn_state_mode", "auto"))
+        lm_hidden = int(getattr(getattr(self.lm, "cfg", None), "hidden_size", 1024))
 
         def _ovis_kv_i8(b_slots: int, alloc_ctx: int) -> KVMode:
             return resolve_ovis_kv_mode(
@@ -2611,6 +2644,22 @@ class FastOvisOCREngine:
                 # MS4b: uniform compact tables run faster at B=16 AR (K=0) than B=8 PLD.
                 eff_rolling_max = min(int(eff_bs), 16)
                 use_batch_pld = False
+
+        if rolling_eligible:
+            eff_host_gb = host_phys_memory_gb()
+            ram_cap = (
+                (2 if (lm_hidden > 1536 and int(tok_cap) >= 8192) else 4)
+                if eff_host_gb <= 28.0
+                else int(eff_rolling_max)
+            )
+            eff_concurrent_b = max(1, min(int(eff_bs), int(eff_rolling_max), int(ram_cap), int(n_items)))
+        else:
+            eff_concurrent_b = max(1, min(int(eff_bs), int(n_items)))
+        use_gdn_mode = resolve_ovis_gdn_state_mode(
+            getattr(self, "gdn_state_mode", "auto"),
+            batch_size=eff_concurrent_b,
+            hidden_size=lm_hidden,
+        )
 
         has_any_native = any(bool(n and str(n).strip()) for n in native_seq)
         batch_k_draft = max(k_draft, 6) if (draft_k is None and has_any_native) else k_draft
@@ -2973,6 +3022,99 @@ class FastOvisOCREngine:
                         pass
                 if table_qa_rec_meta is not None:
                     validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
+
+            if (
+                fmt == "markdown"
+                and tmode == "html"
+                and schema_seq[i] is None
+                and float(temperature) <= 0.0
+            ):
+                split_issues_before = detect_vertical_split_tables(rendered)
+                if split_issues_before:
+                    orig_gdn_attr = getattr(self, "gdn_state_mode", "auto")
+                    if lm_hidden <= 1536:
+                        self.gdn_state_mode = "fp32"
+                    try:
+                        b1_res = self.ocr_image(
+                            raw_imgs[i],
+                            page_index=indices[i],
+                            prompt=prompt_seq[i],
+                            schema=None,
+                            output_format=fmt,
+                            table_mode=tmode,
+                            strict_markdown_grammar=strict_md,
+                            zoom_recover=(zoom_mode_req if do_zoom_req else False),
+                            crop_margins=do_crop,
+                            auto_orient=do_orient,
+                            adaptive_resolution=do_adaptive,
+                            deskew=False,
+                            min_pixels=_item_min_px(i),
+                            max_pixels=_item_max_px(i),
+                            drop_white_patches=eff_drop_white,
+                            native_pdf_text=native_seq[i],
+                            speculative=spec_req,
+                            draft_k=draft_k,
+                            max_tokens=tok_cap,
+                            temperature=temperature,
+                            pre_analysis=vision_res,
+                            auto_loop_recover=do_loop_recover,
+                            strip_headers_footers=do_strip_hf,
+                            normalize_faded_scans=do_norm_scan,
+                            continue_on_truncation=do_cont_trunc,
+                            collect_logprob_confidence=collect_logprob_confidence,
+                        )
+                    finally:
+                        self.gdn_state_mode = orig_gdn_attr
+                    split_issues_after = detect_vertical_split_tables(b1_res.text)
+                    if len(split_issues_after) < len(split_issues_before):
+                        bt = b1_res.timings
+                        merged_dec = dec_ms + float(bt.decode_ms)
+                        merged_gen = int(bt.generated_tokens)
+                        merged_prep = prep_ms + float(bt.preprocess_ms)
+                        merged_vit = vit_ms + float(bt.vit_ms)
+                        merged_pf = prefill_ms + float(bt.prefill_ms)
+                        merged_post = post_ms + float(bt.postprocess_ms)
+                        merged_total = (
+                            merged_prep
+                            + vision_ms_arr[i]
+                            + merged_vit
+                            + merged_pf
+                            + merged_dec
+                            + merged_post
+                        )
+                        merged_timings = replace(
+                            bt,
+                            preprocess_ms=round(merged_prep, 3),
+                            apple_vision_ms=round(vision_ms_arr[i], 3),
+                            vit_ms=round(merged_vit, 3),
+                            prefill_ms=round(merged_pf, 3),
+                            decode_ms=round(merged_dec, 3),
+                            postprocess_ms=round(merged_post, 3),
+                            total_ms=round(merged_total, 3),
+                            decode_tps=round(
+                                (merged_gen / (merged_dec / 1000.0)) if merged_dec > 0.0 else 0.0,
+                                2,
+                            ),
+                            peak_memory_gb=round(max(peak_gb, float(bt.peak_memory_gb)), 4),
+                        )
+                        merged_meta = dict(b1_res.metadata)
+                        if deskew_metas[i] is not None and "deskew" not in merged_meta:
+                            merged_meta["deskew"] = deskew_metas[i]
+                        merged_meta["vertical_split_b1_fallback"] = True
+                        merged_meta["vertical_split_recovery"] = {
+                            "tables_before": len(parse_tables_from_text(rendered)),
+                            "tables_after": len(parse_tables_from_text(b1_res.text)),
+                            "split_issues_before": len(split_issues_before),
+                            "split_issues_after": len(split_issues_after),
+                        }
+                        results.append(
+                            replace(
+                                b1_res,
+                                timings=merged_timings,
+                                metadata=merged_meta,
+                            )
+                        )
+                        continue
 
             grid_thw = list(mm_res.image_grids[0]) if mm_res.image_grids else [1, 0, 0]
             full_vis_toks = (grid_thw[0] * grid_thw[1] * grid_thw[2]) // 4 if len(grid_thw) == 3 else 0

@@ -578,7 +578,8 @@ def test_ocr_images_signature_prompt_builder_and_kv_resolver(tmp_path: Path, mon
     assert captured["min_pixels_per_item"] is None
     assert captured["max_pixels_per_item"] == [500_000, 900_000]
     assert captured["drop_white_patches"] is True
-    assert captured["gdn_state_mode"] == "auto"
+    # Compact OCR VLMs (H <= 1536, B <= 8) resolve gdn_state_mode="auto" -> "fp32" for B=1 parity.
+    assert captured["gdn_state_mode"] == "fp32"
 
     pb = captured["prompt_builder"]
     ids0, spans0 = pb(0, [5])

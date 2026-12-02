@@ -17,6 +17,7 @@ IssueKind = Literal[
     "detail_missing_amount",
     "subtotal_mismatch",
     "horizontal_balance_mismatch",
+    "vertical_table_split",
 ]
 
 _MONEY_RE = re.compile(
@@ -880,18 +881,117 @@ def _audit_single_table(
     return issues, subtotals_verified, horizontal_rows_verified
 
 
+def _detect_vertical_split_issues(tables: Sequence[ParsedTable]) -> list[TableAlignmentIssue]:
+    """Detect vertically split side-by-side HTML financial tables across a page's parsed tables.
+
+    Triggers strictly when a page has >= 2 HTML tables where:
+      - a wide multi-row detail table (`>= 4` cols, `>= 4` data rows, `>= 3` structured detail rows)
+        has `>= 3` and `>= 50%` of its detail rows missing monetary amounts, AND
+      - a subsequent narrow HTML fragment (`1..3` cols, `>= 2` data rows, `0` structured detail rows)
+        carries `>= 2` non-total monetary amount rows (right-half description+amount or amount slice).
+    """
+    html_entries: list[tuple[int, ParsedTable]] = [
+        (idx, tbl)
+        for idx, tbl in enumerate(tables)
+        if tbl.source_format == "html" and len(tbl.rows) >= 2 and len(tbl.rows[0]) >= 1
+    ]
+    if len(html_entries) < 2:
+        return []
+
+    left_candidates: list[tuple[int, ParsedTable, int, int, int]] = []
+    right_candidates: list[tuple[int, ParsedTable, int]] = []
+
+    for idx, tbl in html_entries:
+        rows = tbl.rows
+        n_cols = len(rows[0])
+        data_start = 0
+        for ri in range(min(tbl.header_row_count, len(rows))):
+            if _row_is_data_like_header(rows[ri]):
+                break
+            data_start = ri + 1
+        data_rows = rows[data_start:]
+        if len(data_rows) < 2:
+            continue
+
+        detail_flags = [_row_is_detail_signature(r, n_cols) for r in data_rows]
+        detail_count = sum(1 for f in detail_flags if f)
+
+        if n_cols >= 4 and len(data_rows) >= 4 and detail_count >= 3:
+            detail_missing = sum(
+                1
+                for r, is_d in zip(data_rows, detail_flags)
+                if is_d and not any(parse_money_value(c) is not None for c in r)
+            )
+            if detail_missing >= 3 and (detail_missing * 2) >= detail_count:
+                first_miss_abs = next(
+                    (
+                        data_start + li
+                        for li, (r, is_d) in enumerate(zip(data_rows, detail_flags))
+                        if is_d and not any(parse_money_value(c) is not None for c in r)
+                    ),
+                    data_start,
+                )
+                left_candidates.append((idx, tbl, first_miss_abs, detail_missing, detail_count))
+        elif 1 <= n_cols <= 3 and detail_count == 0:
+            non_total_money_rows = sum(
+                1
+                for r in data_rows
+                if (not _row_has_total_label(r)) and any(parse_money_value(c) is not None for c in r)
+            )
+            if non_total_money_rows >= 2:
+                right_candidates.append((idx, tbl, non_total_money_rows))
+
+    if not left_candidates or not right_candidates:
+        return []
+
+    issues: list[TableAlignmentIssue] = []
+    for l_idx, l_tbl, first_miss_abs, detail_missing, detail_count in left_candidates:
+        trailing_rights = [(r_idx, r_tbl, r_m) for r_idx, r_tbl, r_m in right_candidates if r_idx > l_idx]
+        if not trailing_rights:
+            continue
+        r_indices = [r_idx for r_idx, _, _ in trailing_rights]
+        r_money_total = sum(r_m for _, _, r_m in trailing_rights)
+        issues.append(
+            TableAlignmentIssue(
+                kind="vertical_table_split",
+                table_index=l_idx,
+                row_index=first_miss_abs,
+                message=(
+                    f"Vertically split HTML table: table {l_idx} ({len(l_tbl.rows[0])} cols) has "
+                    f"{detail_missing}/{detail_count} detail rows missing amounts followed by "
+                    f"{len(trailing_rights)} narrow monetary fragment(s) {r_indices} ({r_money_total} amount rows)"
+                ),
+                row_preview=_row_preview(l_tbl.rows[first_miss_abs]),
+            )
+        )
+    return issues
+
+
+def detect_vertical_split_tables(text: str) -> list[TableAlignmentIssue]:
+    """Deterministically detect vertically split side-by-side HTML financial tables in OCR text.
+
+    Zero MLX dependencies and fast-exits when fewer than two `<table` blocks are present.
+    Returns an empty list on clean single-table or legitimate multi-table pages.
+    """
+    if not text or text.lower().count("<table") < 2:
+        return []
+    tables = parse_tables_from_text(text)
+    return _detect_vertical_split_issues(tables)
+
+
 def audit_table_alignment(
     text: str,
     *,
     tolerance: float = 0.02,
 ) -> TableAlignmentReport:
-    """Audit OCR Markdown/HTML tables for row misalignment and accounting-balance errors.
+    """Audit OCR Markdown/HTML tables for row misalignment, vertical splits, and accounting-balance errors.
 
     Detects:
       - `heading_with_amount`: section heading rows carrying unexpected right-side amounts/details.
       - `detail_missing_amount`: structured line-item detail rows missing an amount.
       - `subtotal_mismatch`: printed section `TOTAL`/`SUBTOTAL` disagreeing with preceding rows.
       - `horizontal_balance_mismatch`: multi-column balance grid rows where `opening + adjustments != closing`.
+      - `vertical_table_split`: wide HTML detail table missing amounts followed by narrow monetary fragment(s).
 
     Zero MLX dependencies. Returns `ok=True` with zero issues on clean financial and non-financial tables.
     """
@@ -906,6 +1006,7 @@ def audit_table_alignment(
         all_issues.extend(t_issues)
         total_subtotals += n_sub
         total_horiz += n_hor
+    all_issues.extend(_detect_vertical_split_issues(tables))
     return TableAlignmentReport(
         ok=len(all_issues) == 0,
         tables_checked=len(tables),
