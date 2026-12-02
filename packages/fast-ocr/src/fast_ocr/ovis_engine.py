@@ -74,7 +74,7 @@ from .preprocess import (
     smart_resize_qwen,
     strip_running_headers_footers,
 )
-from .table_qa import recover_truncated_table_amounts
+from .table_qa import audit_table_alignment, recover_truncated_table_amounts
 from .region_router import (
     REGION_CROP_MIN_PIXELS,
     build_ordered_pld_corpus,
@@ -1695,11 +1695,36 @@ class FastOvisOCREngine:
             validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
             if vision_res is not None and vision_res.lines:
                 rec_rot = (int(rot_cw) - int(vision_res.rotation_applied_cw)) % 360
+                pre_rec_rendered = rendered
                 rendered, table_qa_rec_meta = recover_truncated_table_amounts(
-                    rendered,
+                    pre_rec_rendered,
                     vision_res.lines,
                     line_rotation_cw=rec_rot,
                 )
+                if (
+                    rec_rot != 0
+                    and (table_qa_rec_meta is None or not table_qa_rec_meta.get("qa_ok_after"))
+                    and any(iss.kind == "detail_missing_amount" for iss in audit_table_alignment(rendered).issues)
+                ):
+                    try:
+                        upright_vis = self._get_vision_prepass().recognize_image(
+                            oriented_img,
+                            page_index=page_index,
+                            output_format="raw",
+                        )
+                        up_rendered, up_meta = recover_truncated_table_amounts(
+                            pre_rec_rendered,
+                            upright_vis.lines,
+                            line_rotation_cw=0,
+                        )
+                        if up_meta is not None and (
+                            table_qa_rec_meta is None
+                            or int(up_meta["issues_after"]) < int(table_qa_rec_meta["issues_after"])
+                        ):
+                            rendered = up_rendered
+                            table_qa_rec_meta = dict(up_meta, upright_vision_fallback=True)
+                    except Exception:
+                        pass
                 if table_qa_rec_meta is not None:
                     validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
         else:
@@ -2860,11 +2885,36 @@ class FastOvisOCREngine:
             table_qa_rec_meta: dict[str, Any] | None = None
             if fmt == "markdown" and schema_seq[i] is None and vision_res is not None and vision_res.lines:
                 rec_rot = (int(rot_cws[i]) - int(vision_res.rotation_applied_cw)) % 360
+                pre_rec_rendered = rendered
                 rendered, table_qa_rec_meta = recover_truncated_table_amounts(
-                    rendered,
+                    pre_rec_rendered,
                     vision_res.lines,
                     line_rotation_cw=rec_rot,
                 )
+                if (
+                    rec_rot != 0
+                    and (table_qa_rec_meta is None or not table_qa_rec_meta.get("qa_ok_after"))
+                    and any(iss.kind == "detail_missing_amount" for iss in audit_table_alignment(rendered).issues)
+                ):
+                    try:
+                        upright_vis = self._get_vision_prepass().recognize_image(
+                            oriented_imgs[i],
+                            page_index=indices[i],
+                            output_format="raw",
+                        )
+                        up_rendered, up_meta = recover_truncated_table_amounts(
+                            pre_rec_rendered,
+                            upright_vis.lines,
+                            line_rotation_cw=0,
+                        )
+                        if up_meta is not None and (
+                            table_qa_rec_meta is None
+                            or int(up_meta["issues_after"]) < int(table_qa_rec_meta["issues_after"])
+                        ):
+                            rendered = up_rendered
+                            table_qa_rec_meta = dict(up_meta, upright_vision_fallback=True)
+                    except Exception:
+                        pass
                 if table_qa_rec_meta is not None:
                     validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
 

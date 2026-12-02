@@ -620,4 +620,109 @@ def test_ovis_engine_step2_table_qa_recovery_wiring(tmp_path: Path, monkeypatch:
     assert "table_qa_recovery" not in r1.metadata
     assert audit_table_alignment(r1.text).ok is True
 
+    # Rotated (`rot_cw=90`) scan where sideways Vision dropped 1 right-margin amount triggers
+    # upright Vision fallback on `oriented_img` and recovers 100% of rows cleanly.
+    sideways_dropped = [
+        OCRLine(
+            text=ln.text,
+            box=OCRBox(*rotate_box_normalized((ln.box.x0, ln.box.y0, ln.box.x1, ln.box.y1), 270)),
+            confidence=ln.confidence,
+        )
+        for ln in vis_lines
+        if ln.text != "150 00"
+    ]
+    # Replace '150 00' with Vision dot-swap '1.500.00' / '150,00' on upright fallback to also test comma-decimal parsing.
+    upright_fixed = [
+        OCRLine(text=("150,00" if ln.text == "150 00" else ln.text), box=ln.box, confidence=ln.confidence)
+        for ln in vis_lines
+    ]
+    pa_rot90 = PageAnalysis(
+        width=400,
+        height=600,
+        line_count=len(sideways_dropped),
+        char_count=180,
+        digit_ratio=0.3,
+        currency_hits=3,
+        mean_confidence=0.98,
+        low_conf_line_ratio=0.0,
+        median_line_height=0.014,
+        inferred_rotation_cw=90,
+        ink_crop_box_px=None,
+        ink_area_ratio=0.8,
+        estimated_columns=6,
+        table_score=0.9,
+        needs_vlm=True,
+        escalation_reasons=("financial_table", "rotated_page"),
+    )
+    pre_rot = OCRResult(
+        text="",
+        raw_text="",
+        backend_used="apple-vision:accurate:b3",
+        lines=tuple(sideways_dropped),
+        analysis=pa_rot90,
+        rotation_applied_cw=0,
+    )
+    fallback_calls: list[tuple[int, int]] = []
+
+    class _FakeUprightVision:
+        def recognize_image(self, im: Image.Image, **_kw: Any) -> OCRResult:
+            fallback_calls.append(im.size)
+            return OCRResult(
+                text="",
+                raw_text="",
+                backend_used="apple-vision:accurate:b3",
+                lines=tuple(upright_fixed),
+                analysis=pa,
+                rotation_applied_cw=0,
+            )
+
+    stub_eng.auto_orient = True
+    stub_eng._vision_prepass = _FakeUprightVision()
+    rot_results = stub_eng.ocr_images(
+        [Image.new("RGB", (400, 600), (255, 255, 255)), Image.new("RGB", (600, 400), (255, 255, 255))],
+        pre_analyses=[pre_rot, pre1],
+        table_mode="html",
+    )
+    assert len(fallback_calls) == 1
+    assert fallback_calls[0] == (600, 400)  # oriented_img was rotated 90 deg CW before upright Vision fallback!
+    r_rot = rot_results[0]
+    assert r_rot.metadata.get("table_qa_recovery", {}).get("applied") is True
+    assert r_rot.metadata["table_qa_recovery"].get("upright_vision_fallback") is True
+    assert r_rot.metadata["table_qa_recovery"]["recovered_rows"] == 3
+    assert r_rot.metadata["table_qa_recovery"]["qa_ok_after"] is True
+    assert audit_table_alignment(r_rot.text).ok is True
+    assert "table_qa_recovery" not in rot_results[1].metadata
+
+
+def test_sequential_vouchers_never_steal_neighbors_while_ocr_lookalikes_match() -> None:
+    # Sequential voucher IDs differ by 1 digit (`...00085` vs `...00086`) and must never cross-match,
+    # whereas an OCR letter/digit lookalike (`VCH0000A6` vs `VCH000046`) and thousands-dot (`2.113.35`) must recover.
+    html = (
+        "<table><thead><tr><th>DATE</th><th>CODE</th><th>VOUCHER</th><th>VENDOR</th>"
+        "<th>START</th><th>END</th><th>DESC</th></tr></thead><tbody>"
+        "<tr><td>TRAVEL</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td>02-15</td><td>P1</td><td>VCH000085</td><td>ACME</td><td>02/06/25</td><td>02/06/25</td><td>AIRFARE</td></tr>"
+        "<tr><td>02-15</td><td>P1</td><td>VCH000086</td><td>DO</td><td>02/08/25</td><td>02/08/25</td><td>AIRFARE</td></tr>"
+        "<tr><td>02-16</td><td>P1</td><td>VCH0000A6</td><td>DO</td><td>02/09/25</td><td>02/09/25</td><td>LODGING</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>TRAVEL TOTALS:</td><td>2,361.35</td></tr>"
+        "</tbody></table>"
+    )
+
+    def _mk_band(y: float, cells: list[tuple[float, float, str]]) -> list[OCRLine]:
+        return [OCRLine(text=t, box=OCRBox(x0, y, x1, y + 0.014), confidence=0.98) for x0, x1, t in cells]
+
+    lines: list[OCRLine] = []
+    lines += _mk_band(0.40, [(0.08, 0.12, "02-15"), (0.14, 0.22, "VCH000085"), (0.89, 0.94, "124.50")])
+    lines += _mk_band(0.44, [(0.08, 0.12, "02-15"), (0.14, 0.22, "VCH000086"), (0.89, 0.94, "123,50")])
+    lines += _mk_band(0.48, [(0.08, 0.12, "02-16"), (0.14, 0.22, "VCH000046"), (0.89, 0.94, "2.113.35")])
+    lines += _mk_band(0.52, [(0.75, 0.85, "TRAVEL TOTALS:"), (0.89, 0.94, "2,361.35")])
+
+    rec, meta = recover_truncated_table_amounts(html, lines, line_rotation_cw=0)
+    assert meta is not None and meta["applied"] is True and meta["qa_ok_after"] is True
+    tbl = parse_tables_from_text(rec)[0]
+    assert tbl.rows[2][-1] == "124.50"
+    assert tbl.rows[3][-1] == "123.50"
+    assert tbl.rows[4][-1] == "2,113.35"
+
+
 

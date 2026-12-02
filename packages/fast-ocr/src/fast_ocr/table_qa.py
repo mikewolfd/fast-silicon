@@ -28,13 +28,19 @@ _INLINE_MONEY_RE = re.compile(
     r"(?<![A-Za-z0-9.])(?P<neg_lead>-)?\$?(?P<num>(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2})(?![A-Za-z0-9.])"
 )
 _VISION_SPACE_DEC_RE = re.compile(
-    r"^\s*(?P<neg>-)?\$?(?P<int>(?:\d{1,3}(?:,\d{3})*|\d+))\s+(?P<frac>\d{2})\s*$"
+    r"^\s*(?P<neg>-)?\$?(?P<int>(?:\d{1,3}(?:[.,\s]\d{3})*|\d+))\s+(?P<frac>\d{2})\s*$"
+)
+_VISION_SEP_GROUPED_RE = re.compile(
+    r"^\s*(?P<neg>-)?\$?(?P<int>\d{1,3}(?:[.,\s]\d{3})+)[.,\s](?P<frac>\d{2})\s*$"
+)
+_VISION_DECIMAL_COMMA_RE = re.compile(
+    r"^\s*(?P<neg>-)?\$?(?P<int>\d{1,3}),(?P<frac>\d{2})\s*$"
 )
 _VISION_MISSING_DOT_RE = re.compile(
-    r"^\s*(?P<neg>-)?\$?(?P<digits>(?:\d{1,3}(?:,\d{3})+|\d{4,7}))\s*$"
+    r"^\s*(?P<neg>-)?\$?(?P<digits>(?:\d{1,3}(?:[.,]\d{3})+|\d{4,7}))\s*$"
 )
 _VISION_COMMA_NODOT_RE = re.compile(
-    r"^\s*(?P<neg>-)?\$?(?P<head>\d{1,3}(?:,\d{3})*)(?P<tail>\d{2})\s*$"
+    r"^\s*(?P<neg>-)?\$?(?P<head>\d{1,3}(?:[.,]\d{3})*)(?P<tail>\d{2})\s*$"
 )
 _TOTAL_KEYWORD_RE = re.compile(r"\b(?:sub)?totals?\b", re.IGNORECASE)
 _DATE_TOKEN_RE = re.compile(
@@ -153,17 +159,36 @@ def _extract_inline_money(cell: str) -> float | None:
 
 
 def _parse_vision_money_token(text: str, *, allow_implied_cents: bool = False) -> float | None:
-    """Parse a right-margin Apple Vision monetary token, tolerating faint dropped decimal dots."""
+    """Parse a right-margin Apple Vision monetary token, tolerating faint dot/comma OCR quirks."""
     s = " ".join(str(text or "").split()).strip()
     if not s:
         return None
     exact = parse_money_value(s)
     if exact is not None:
         return exact
+    # Handle thousands/decimal dot-comma swaps (e.g. '2.113.35', '7.044.34', '2,113,35', '2 113.35').
+    m_grp = _VISION_SEP_GROUPED_RE.match(s)
+    if m_grp:
+        raw_int = re.sub(r"[.,\s]", "", m_grp.group("int"))
+        try:
+            val = float(f"{raw_int}.{m_grp.group('frac')}")
+        except ValueError:
+            return None
+        if math.isfinite(val):
+            return -val if m_grp.group("neg") == "-" else val
+    # Handle comma read in place of decimal dot on 1-3 digit amounts (e.g. '124,50' -> 124.50).
+    m_dc = _VISION_DECIMAL_COMMA_RE.match(s)
+    if m_dc:
+        try:
+            val = float(f"{m_dc.group('int')}.{m_dc.group('frac')}")
+        except ValueError:
+            return None
+        if math.isfinite(val):
+            return -val if m_dc.group("neg") == "-" else val
     # Handle faint decimal dot read as space (e.g. '249 00' -> 249.00, '123 50' -> 123.50).
     m_sp = _VISION_SPACE_DEC_RE.match(s)
     if m_sp:
-        raw_int = m_sp.group("int").replace(",", "")
+        raw_int = re.sub(r"[.,\s]", "", m_sp.group("int"))
         try:
             val = float(f"{raw_int}.{m_sp.group('frac')}")
         except ValueError:
@@ -174,10 +199,10 @@ def _parse_vision_money_token(text: str, *, allow_implied_cents: bool = False) -
         return None
     # Handle faint decimal dot omitted entirely (e.g. '24321' -> 243.21, '3749' -> 37.49, '2,85392' -> 2853.92)
     # strictly when sibling tokens in the same right-hand column confirm 2-decimal accounting format.
-    if "," in s:
+    if "," in s or "." in s:
         m_c = _VISION_COMMA_NODOT_RE.match(s)
         if m_c:
-            head = m_c.group("head").replace(",", "")
+            head = re.sub(r"[.,]", "", m_c.group("head"))
             try:
                 val = float(f"{head}.{m_c.group('tail')}")
             except ValueError:
@@ -186,7 +211,7 @@ def _parse_vision_money_token(text: str, *, allow_implied_cents: bool = False) -
                 return -val if m_c.group("neg") == "-" else val
     m_nd = _VISION_MISSING_DOT_RE.match(s)
     if m_nd:
-        digits = m_nd.group("digits").replace(",", "")
+        digits = re.sub(r"[.,]", "", m_nd.group("digits"))
         if len(digits) >= 4:
             try:
                 val = float(f"{digits[:-2]}.{digits[-2:]}")
@@ -482,6 +507,15 @@ def _detect_money_columns(rows: Sequence[Sequence[str]], start_idx: int) -> list
     for ci in range(n_cols):
         if counts[ci] >= 3 or (counts[ci] >= 2 and counts[ci] * 2 >= max(1, non_empty[ci])):
             money_cols.append(ci)
+    if not money_cols:
+        # Handle single-section truncated tables where every detail row lost its amount column
+        # and only a printed TOTAL/SUBTOTAL row retains a monetary cell.
+        for r in rows[start_idx:]:
+            if _row_has_total_label(r):
+                for ci, c in enumerate(r):
+                    if parse_money_value(c) is not None and ci not in money_cols:
+                        money_cols.append(ci)
+        money_cols.sort()
     return money_cols
 
 
@@ -899,6 +933,45 @@ def _extract_band_rightmost_money(
     return None
 
 
+_OCR_CONFUSABLE_PAIRS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("a", "4"),
+        ("4", "a"),
+        ("o", "0"),
+        ("0", "o"),
+        ("i", "1"),
+        ("1", "i"),
+        ("l", "1"),
+        ("1", "l"),
+        ("s", "5"),
+        ("5", "s"),
+        ("b", "8"),
+        ("8", "b"),
+        ("g", "6"),
+        ("6", "g"),
+        ("z", "2"),
+        ("2", "z"),
+    }
+)
+
+
+def _fuzzy_voucher_in_tokens(voucher: str, band_tokens: set[str]) -> bool:
+    """Return True when a band contains a token matching `voucher` via <= 1 letter/digit OCR lookalike.
+
+    Never confuses distinct digits (e.g. sequential vouchers `...00085` vs `...00086`).
+    """
+    vlen = len(voucher)
+    if vlen < 6:
+        return False
+    for tok in band_tokens:
+        if len(tok) != vlen:
+            continue
+        diffs = [(a, b) for a, b in zip(voucher, tok) if a != b]
+        if len(diffs) == 1 and diffs[0] in _OCR_CONFUSABLE_PAIRS:
+            return True
+    return False
+
+
 def _match_row_to_vision_band(
     row: Sequence[str],
     bands: Sequence[Sequence[OCRLine]],
@@ -906,21 +979,25 @@ def _match_row_to_vision_band(
     band_tokens: Sequence[set[str]],
     *,
     min_band_idx: int,
+    max_band_idx: int | None = None,
 ) -> int | None:
     """Match a truncated detail table row to its unique Vision horizontal Y-band."""
     vouchers = [c.strip().lower() for c in row[:4] if _VOUCHER_CODE_RE.match(c.strip())]
     dates = [c.strip().lower() for c in row if _is_date_token(c.strip())]
     row_toks = _norm_anchor_tokens(" ".join(row))
 
+    hi_idx = len(bands) if max_band_idx is None else min(len(bands), max_band_idx)
     best_idx: int | None = None
     best_score = 0.0
-    for bi in range(max(0, min_band_idx), len(bands)):
+    for bi in range(max(0, min_band_idx), hi_idx):
         blob = band_blobs[bi]
         btoks = band_tokens[bi]
         score = 0.0
         for v in vouchers:
             if v in blob:
                 score += 12.0
+            elif _fuzzy_voucher_in_tokens(v, btoks):
+                score += 9.5
         for d in dates:
             if d in blob:
                 score += 2.5
@@ -931,7 +1008,6 @@ def _match_row_to_vision_band(
             best_idx = bi
     if best_idx is None:
         return None
-    # Require either an exact voucher/ID match (>= 12) or strong multi-date + text agreement (>= 6.5).
     if best_score < (10.0 if vouchers else 6.5):
         return None
     return best_idx
@@ -976,6 +1052,9 @@ def _patch_html_table_block(
                 # Blank-payee detail row (e.g. date|code|voucher|start|end|desc|amt): insert blank payee at col 3.
                 ins_pos = cell_matches[3].start()
                 new_inner = inner[:ins_pos] + empty_cell + inner[ins_pos:]
+            elif _row_is_detail_signature(row, base_cols):
+                # Unrecovered truncated detail row: pad blank amount at the rightmost column so cols 0..6 stay intact.
+                new_inner = inner + empty_cell
             elif row[0].strip() and all(not c.strip() for c in row[1:]):
                 # Heading-only row: append trailing empty cell.
                 new_inner = inner + empty_cell
@@ -1058,7 +1137,7 @@ def recover_truncated_table_amounts(
         if ti in missing_by_table:
             parsed = parsed_tables[ti]
             row_indices = sorted(set(missing_by_table[ti]))
-            recovered_by_row: dict[int, str] = {}
+            matched_band_by_row: dict[int, int] = {}
             next_min_band = 0
             for ri in row_indices:
                 if ri < 0 or ri >= len(parsed.rows):
@@ -1072,14 +1151,40 @@ def recover_truncated_table_amounts(
                 )
                 if bi is None:
                     continue
+                matched_band_by_row[ri] = bi
+                next_min_band = bi + 1
+
+            # Second pass: recover any isolated row geometrically sandwiched 1-to-1 between
+            # consecutive matched neighbor bands (`bi_next == bi_prev + 2`) when Vision had >1 char OCR noise.
+            for idx_pos, ri in enumerate(row_indices):
+                if ri in matched_band_by_row or ri < 0 or ri >= len(parsed.rows):
+                    continue
+                prev_ri = row_indices[idx_pos - 1] if idx_pos > 0 else None
+                next_ri = row_indices[idx_pos + 1] if idx_pos + 1 < len(row_indices) else None
+                if (
+                    prev_ri is not None
+                    and next_ri is not None
+                    and prev_ri == ri - 1
+                    and next_ri == ri + 1
+                    and prev_ri in matched_band_by_row
+                    and next_ri in matched_band_by_row
+                    and matched_band_by_row[next_ri] == matched_band_by_row[prev_ri] + 2
+                ):
+                    bi_mid = matched_band_by_row[prev_ri] + 1
+                    row = parsed.rows[ri]
+                    row_dates = [c.strip().lower() for c in row if _is_date_token(c.strip())]
+                    row_toks = _norm_anchor_tokens(" ".join(row))
+                    if any(d in band_blobs[bi_mid] for d in row_dates) or bool(row_toks & band_tokens[bi_mid]):
+                        matched_band_by_row[ri] = bi_mid
+
+            recovered_by_row: dict[int, str] = {}
+            for ri, bi in sorted(matched_band_by_row.items()):
                 amt_val = _extract_band_rightmost_money(
                     bands[bi],
                     allow_implied_cents=allow_implied_cents,
                 )
-                if amt_val is None:
-                    continue
-                recovered_by_row[ri] = _format_money(amt_val)
-                next_min_band = bi + 1
+                if amt_val is not None:
+                    recovered_by_row[ri] = _format_money(amt_val)
             if recovered_by_row:
                 tbl_html = _patch_html_table_block(tbl_html, parsed, recovered_by_row)
                 total_recovered += len(recovered_by_row)
