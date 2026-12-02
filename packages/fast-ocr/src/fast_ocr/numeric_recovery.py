@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections import Counter
+import math
 import re
-from typing import Sequence
+from typing import Any, Mapping, Sequence
 
 from .preprocess import rotate_box_normalized
 from .types import OCRLine, ZoomRecoverMode, coerce_zoom_recover_setting, normalize_zoom_recover_mode
@@ -182,6 +183,70 @@ def is_detached_numeric_dump(text: str) -> bool:
     if len(raw_lines) >= 2 and numeric_only_lines >= 1 and total_alpha_words <= 2:
         return True
     return False
+
+
+DEFAULT_ZOOM_P05_LOGPROB_THRESHOLD: float = -0.15
+DEFAULT_ZOOM_MIN_WINDOW_LOGPROB_THRESHOLD: float = -0.20
+DEFAULT_ZOOM_MIN_WINDOW_MARGIN_THRESHOLD: float = 2.0
+
+
+def should_trigger_confidence_zoom(
+    conf: Any,
+    *,
+    p05_logprob_threshold: float = DEFAULT_ZOOM_P05_LOGPROB_THRESHOLD,
+    min_window_logprob_threshold: float = DEFAULT_ZOOM_MIN_WINDOW_LOGPROB_THRESHOLD,
+    min_window_margin_threshold: float = DEFAULT_ZOOM_MIN_WINDOW_MARGIN_THRESHOLD,
+) -> tuple[bool, dict[str, Any]]:
+    """Gate targeted zoom recovery on low VLM token confidence (`0 ms` short-circuit on clean pages).
+
+    Accepts a `LogprobConfidence` dataclass, its `to_dict()` mapping, or `None` (fails closed when
+    confidence telemetry is unavailable so confidence-gated mode never silently falls back to
+    unconditional zoom).
+    """
+    if conf is None:
+        return False, {"triggered": False, "reason": "no_confidence_telemetry"}
+
+    def _get(key: str) -> Any:
+        if isinstance(conf, Mapping):
+            return conf.get(key)
+        return getattr(conf, key, None)
+
+    n_tokens = int(_get("n_tokens") or 0)
+    if n_tokens <= 0:
+        return False, {"triggered": False, "reason": "empty_confidence_telemetry", "n_tokens": 0}
+
+    p05_raw = _get("p05_logprob")
+    min_win_lp_raw = _get("min_window_logprob")
+    min_win_m_raw = _get("min_window_margin")
+
+    p05_lp = float(p05_raw) if p05_raw is not None else 0.0
+    min_win_lp = float(min_win_lp_raw) if min_win_lp_raw is not None else 0.0
+    min_win_m = float(min_win_m_raw) if min_win_m_raw is not None else None
+
+    reasons: list[str] = []
+    if math.isfinite(p05_lp) and p05_lp <= float(p05_logprob_threshold):
+        reasons.append("p05_logprob")
+    if math.isfinite(min_win_lp) and min_win_lp <= float(min_window_logprob_threshold):
+        reasons.append("min_window_logprob")
+    if min_win_m is not None and math.isfinite(min_win_m) and min_win_m <= float(min_window_margin_threshold):
+        reasons.append("min_window_margin")
+
+    triggered = bool(reasons)
+    info: dict[str, Any] = {
+        "triggered": triggered,
+        "reasons": reasons,
+        "n_tokens": n_tokens,
+        "p05_logprob": round(p05_lp, 6),
+        "min_window_logprob": round(min_win_lp, 6),
+        "p05_logprob_threshold": float(p05_logprob_threshold),
+        "min_window_logprob_threshold": float(min_window_logprob_threshold),
+        "min_window_margin_threshold": float(min_window_margin_threshold),
+    }
+    if min_win_m is not None:
+        info["min_window_margin"] = round(min_win_m, 6)
+    if not triggered:
+        info["reason"] = "high_confidence_skip"
+    return triggered, info
 
 
 def check_zoom_append_guard(existing_text: str, zoom_text: str) -> str | None:
