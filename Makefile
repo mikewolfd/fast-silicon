@@ -89,6 +89,7 @@ test-cpu: hw-check
 		packages/fast-ocr/tests/test_fast_ocr_whitepatch_vocab_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_confidence_splice_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_gpu_argmax_rolling_cpu.py \
+		packages/fast-ocr/tests/test_fast_ocr_rolling_conf_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_rolling_loop_cpu.py \
 		packages/fast-gemma4/tests/test_per_doc_grammar.py \
 		packages/fast-gemma4/tests/test_packager_cpu.py \
