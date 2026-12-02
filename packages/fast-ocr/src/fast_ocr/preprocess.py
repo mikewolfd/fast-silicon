@@ -774,6 +774,7 @@ def render_pdf_pages(
 
     doc = pdfium.PdfDocument(str(Path(pdf_path).expanduser()))
     try:
+        doc.init_forms()
         n_pages = len(doc)
         indices = list(range(n_pages)) if page_indices is None else [int(i) for i in page_indices]
         out: list[RenderedPDFPage] = []
@@ -804,7 +805,7 @@ def render_pdf_pages(
                     dpi=int(dpi),
                     max_pixels=max_pixels,
                 )
-                bmp = page.render(scale=float(eff_dpi) / 72.0, rotation=0)
+                bmp = page.render(scale=float(eff_dpi) / 72.0, rotation=0, may_draw_forms=True)
                 try:
                     pil_img = bmp.to_pil().convert("RGB")
                 finally:
@@ -829,4 +830,11 @@ def render_pdf_pages(
                 page.close()
         return out
     finally:
-        doc.close()
+        try:
+            if getattr(doc, "formenv", None) is not None:
+                if hasattr(doc, "close_forms"):
+                    doc.close_forms()
+                else:
+                    doc.formenv.close()
+        finally:
+            doc.close()
