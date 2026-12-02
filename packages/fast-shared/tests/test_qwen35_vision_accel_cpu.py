@@ -336,9 +336,7 @@ def test_quantized_and_set_dtype_mutation_safety_cpu() -> None:
         mx.set_default_device(prev_dev)
 
 
-def test_direct_legacy_block_and_attention_signatures_and_lazy_pil_cpu(monkeypatch) -> None:
-    import fast_shared.qwen35_vision as qv
-
+def test_direct_legacy_block_and_attention_signatures_and_lazy_pil_cpu() -> None:
     prev_dev = mx.default_device()
     mx.set_default_device(mx.cpu)
     try:
@@ -371,21 +369,6 @@ def test_direct_legacy_block_and_attention_signatures_and_lazy_pil_cpu(monkeypat
         assert y_blk.shape == x.shape and y_attn.shape == x.shape
         assert not bool(mx.any(mx.isnan(y_blk)).item())
         assert not bool(mx.any(mx.isnan(y_attn)).item())
-
-        # Verify Apple10 NAX force_fused SDPA gate strictly requires GPU + Apple10 + hd=64 + bf16/fp16 + L>=4096.
-        attn_64 = qv.VisionAttention(dim=128, num_heads=2)  # hd=64
-        attn_72 = qv.VisionAttention(dim=144, num_heads=2)  # hd=72
-        monkeypatch.setattr(qv, "_supports_apple10_vit_force_fused", lambda: True)
-        # CPU device must always disable force_fused.
-        assert attn_64._use_apple10_force_fused(8000, mx.bfloat16) is False
-        monkeypatch.setattr(qv.mx, "default_device", lambda: mx.gpu)
-        assert attn_64._use_apple10_force_fused(8000, mx.bfloat16) is True
-        assert attn_64._use_apple10_force_fused(8000, mx.float16) is True
-        assert attn_64._use_apple10_force_fused(8000, mx.float32) is False
-        assert attn_64._use_apple10_force_fused(2400, mx.bfloat16) is False
-        assert attn_72._use_apple10_force_fused(8000, mx.bfloat16) is False
-        monkeypatch.setattr(qv, "_supports_apple10_vit_force_fused", lambda: False)
-        assert attn_64._use_apple10_force_fused(8000, mx.bfloat16) is False
 
         # Subprocess check: importing qwen35_vision must never eagerly import PIL.
         src_dir = str(Path(__file__).resolve().parents[1] / "src")

@@ -15,7 +15,6 @@ from fast_shared.qwen35_vision import (
     FastQwen35VisionModel,
     _apply_vision_rope_qk_halves,
     _rope_sdpa_halves,
-    _rope_sdpa_halves_force_fused,
     _rotate_half,
 )
 
@@ -231,17 +230,8 @@ def _profile_ops(vis: FastQwen35VisionModel, grids: list[tuple[str, tuple[int, i
         def _sdpa_contig_12l():
             return [mx.fast.scaled_dot_product_attention(qh_c, kh_c, v_contig, scale=scale) for _ in range(depth)]
 
-        def _sdpa_ff_12l():
-            return [
-                mx.fast.scaled_dot_product_attention(qh_c, kh_c, v_contig, scale=scale, force_fused=True)
-                for _ in range(depth)
-            ]
-
         def _rope_sdpa_12l():
             return [_rope_sdpa_halves(q0, q1, k0, k1, v_strided, ch, sh, scale) for _ in range(depth)]
-
-        def _rope_sdpa_ff_12l():
-            return [_rope_sdpa_halves_force_fused(q0, q1, k0, k1, v_strided, ch, sh, scale) for _ in range(depth)]
 
         def _mlp_12l():
             y = x_hid
@@ -257,12 +247,6 @@ def _profile_ops(vis: FastQwen35VisionModel, grids: list[tuple[str, tuple[int, i
         t_qkv = _time_fn(_qkv_12l, iters=iters)
         t_sdpa_strided = _time_fn(_sdpa_strided_12l, iters=iters)
         t_sdpa_contig = _time_fn(_sdpa_contig_12l, iters=iters)
-        try:
-            t_sdpa_ff = _time_fn(_sdpa_ff_12l, iters=iters)
-            t_rope_sdpa_ff = _time_fn(_rope_sdpa_ff_12l, iters=iters)
-        except Exception as exc:
-            t_sdpa_ff = {"error": str(exc)}
-            t_rope_sdpa_ff = {"error": str(exc)}
         t_rope_sdpa = _time_fn(_rope_sdpa_12l, iters=iters)
         t_mlp = _time_fn(_mlp_12l, iters=iters)
         t_fc1_gelu = _time_fn(_fc1_gelu_12l, iters=iters)
@@ -290,9 +274,7 @@ def _profile_ops(vis: FastQwen35VisionModel, grids: list[tuple[str, tuple[int, i
                 "sdpa_strided_12l_ms": t_sdpa_strided["median_ms"],
                 "sdpa_contig_12l_ms": t_sdpa_contig["median_ms"],
                 "sdpa_contig_tflops": round(sdpa_tf, 2),
-                "sdpa_force_fused_12l": t_sdpa_ff,
                 "rope_sdpa_12l_ms": t_rope_sdpa["median_ms"],
-                "rope_sdpa_ff_12l": t_rope_sdpa_ff,
                 "mlp_12l_ms": t_mlp["median_ms"],
                 "fc1_gelu_12l_ms": t_fc1_gelu["median_ms"],
             }

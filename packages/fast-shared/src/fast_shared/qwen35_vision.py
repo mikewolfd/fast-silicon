@@ -61,22 +61,6 @@ class Qwen35VisionConfig:
         )
 
 
-_APPLE10_VIT_FORCE_FUSED: bool | None = None
-
-
-def _supports_apple10_vit_force_fused() -> bool:
-    """Cached runtime check for Apple10 NAX `scaled_dot_product_attention(..., force_fused=True)`."""
-    global _APPLE10_VIT_FORCE_FUSED
-    if _APPLE10_VIT_FORCE_FUSED is None:
-        try:
-            from .hw_check import _probe_sdpa_force_fused, supports_apple10_nax
-
-            _APPLE10_VIT_FORCE_FUSED = bool(supports_apple10_nax() and _probe_sdpa_force_fused())
-        except Exception:
-            _APPLE10_VIT_FORCE_FUSED = False
-    return _APPLE10_VIT_FORCE_FUSED
-
-
 def _rotate_half(x: mx.array) -> mx.array:
     half = x.shape[-1] // 2
     return mx.concatenate([-x[..., half:], x[..., :half]], axis=-1)
@@ -201,37 +185,6 @@ def _rope_sdpa_halves(
     )
     vc = mx.contiguous(v)
     return mx.fast.scaled_dot_product_attention(qh, kh, vc, scale=scale).swapaxes(1, 2)
-
-
-@partial(mx.compile, shapeless=True)
-def _rope_sdpa_halves_force_fused(
-    q0: mx.array,
-    q1: mx.array,
-    k0: mx.array,
-    k1: mx.array,
-    v: mx.array,
-    cos_half: mx.array,
-    sin_half: mx.array,
-    scale: float,
-) -> mx.array:
-    """Apple10 NAX variant forcing fused FlashAttention on long contiguous `hd=64` BF16/FP16 ViT sequences."""
-    orig_dtype = q0.dtype
-    q0f = q0.astype(mx.float32)
-    q1f = q1.astype(mx.float32)
-    k0f = k0.astype(mx.float32)
-    k1f = k1.astype(mx.float32)
-    cf = cos_half.astype(mx.float32)
-    sf = sin_half.astype(mx.float32)
-    qh = mx.concatenate(
-        [(q0f * cf - q1f * sf).astype(orig_dtype), (q1f * cf + q0f * sf).astype(orig_dtype)],
-        axis=-1,
-    )
-    kh = mx.concatenate(
-        [(k0f * cf - k1f * sf).astype(orig_dtype), (k1f * cf + k0f * sf).astype(orig_dtype)],
-        axis=-1,
-    )
-    vc = mx.contiguous(v)
-    return mx.fast.scaled_dot_product_attention(qh, kh, vc, scale=scale, force_fused=True).swapaxes(1, 2)
 
 
 @partial(mx.compile, shapeless=True)
@@ -363,15 +316,6 @@ class VisionAttention(nn.Module):
         self.qkv = nn.Linear(dim, dim * 3, bias=True)
         self.proj = nn.Linear(dim, dim, bias=True)
 
-    def _use_apple10_force_fused(self, frame_len: int, dtype: mx.Dtype) -> bool:
-        return (
-            self.head_dim == 64
-            and int(frame_len) >= 4096
-            and dtype in (mx.bfloat16, mx.float16)
-            and mx.default_device() == mx.gpu
-            and _supports_apple10_vit_force_fused()
-        )
-
     def _forward_core(
         self,
         x: mx.array,
@@ -402,10 +346,7 @@ class VisionAttention(nn.Module):
             v = qkv.reshape(b_frames, f_len, 3, self.num_heads, self.head_dim)[:, :, 2, :, :].swapaxes(1, 2)
             ch = cos_h_src.reshape(b_frames, f_len, 1, half).swapaxes(1, 2)
             sh = sin_h_src.reshape(b_frames, f_len, 1, half).swapaxes(1, 2)
-            if self._use_apple10_force_fused(f_len, qkv.dtype):
-                attn_out = _rope_sdpa_halves_force_fused(q0, q1, k0, k1, v, ch, sh, self.scale)
-            else:
-                attn_out = _rope_sdpa_halves(q0, q1, k0, k1, v, ch, sh, self.scale)
+            attn_out = _rope_sdpa_halves(q0, q1, k0, k1, v, ch, sh, self.scale)
             return attn_out.reshape(seq_len, -1)
 
         qkv6 = qkv.reshape(1, seq_len, 3, self.num_heads, 2, half)
@@ -436,39 +377,23 @@ class VisionAttention(nn.Module):
 
         if eff_groups:
             out_parts: list[mx.array | None] = [None] * n_frames
-            for fl, idxs in eff_groups:
-                ff = self._use_apple10_force_fused(fl, qkv.dtype)
+            for _fl, idxs in eff_groups:
                 if len(idxs) == 1:
                     i0 = idxs[0]
-                    if ff:
-                        out_parts[i0] = mx.fast.scaled_dot_product_attention(
-                            qs[i0], ks[i0], vs[i0], scale=self.scale, force_fused=True
-                        )
-                    else:
-                        out_parts[i0] = mx.fast.scaled_dot_product_attention(
-                            qs[i0], ks[i0], vs[i0], scale=self.scale
-                        )
+                    out_parts[i0] = mx.fast.scaled_dot_product_attention(qs[i0], ks[i0], vs[i0], scale=self.scale)
                 else:
                     qb = mx.concatenate([qs[i] for i in idxs], axis=0)
                     kb = mx.concatenate([ks[i] for i in idxs], axis=0)
                     vb = mx.concatenate([vs[i] for i in idxs], axis=0)
-                    if ff:
-                        ab = mx.fast.scaled_dot_product_attention(qb, kb, vb, scale=self.scale, force_fused=True)
-                    else:
-                        ab = mx.fast.scaled_dot_product_attention(qb, kb, vb, scale=self.scale)
+                    ab = mx.fast.scaled_dot_product_attention(qb, kb, vb, scale=self.scale)
                     for pos_j, orig_i in enumerate(idxs):
                         out_parts[orig_i] = ab[pos_j : pos_j + 1]
             attn_out = mx.concatenate([p for p in out_parts if p is not None], axis=2)
         else:
-            sdpa_parts: list[mx.array] = []
-            for qi, ki, vi in zip(qs, ks, vs):
-                if self._use_apple10_force_fused(int(qi.shape[2]), qkv.dtype):
-                    sdpa_parts.append(
-                        mx.fast.scaled_dot_product_attention(qi, ki, vi, scale=self.scale, force_fused=True)
-                    )
-                else:
-                    sdpa_parts.append(mx.fast.scaled_dot_product_attention(qi, ki, vi, scale=self.scale))
-            attn_out = mx.concatenate(sdpa_parts, axis=2)
+            attn_out = mx.concatenate(
+                [mx.fast.scaled_dot_product_attention(qi, ki, vi, scale=self.scale) for qi, ki, vi in zip(qs, ks, vs)],
+                axis=2,
+            )
 
         return attn_out[0].transpose(1, 0, 2).reshape(seq_len, -1)
 
