@@ -479,3 +479,222 @@ def test_single_frame_vision_proxy_splits_batched_grids_cpu() -> None:
     assert np.allclose(out[:4], px[:4, :2] + 1.0)
     assert np.allclose(out[4:8], px[4:8, :2] + 2.0)
     assert np.allclose(out[8:], px[8:, :2] + 3.0)
+
+
+def _make_4plus4_split_html() -> str:
+    """Synthetic 5-table 4+4 vertical split matching cols=[8, 4, 4, 4, 8] landscape ledger splits."""
+    full_top = (
+        "<table>"
+        "<tr><td>01-05</td><td>P1</td><td>VCH000001</td><td>ALPHA CO</td><td>01/01/25</td><td>01/05/25</td><td>ITEM</td><td>100.00</td></tr>"
+        "<tr><td>01-06</td><td>P1</td><td>VCH000002</td><td>BETA CO</td><td>01/02/25</td><td>01/06/25</td><td>ITEM</td><td>200.00</td></tr>"
+        "</table>"
+    )
+    left_4 = (
+        "<table>"
+        "<tr><td>01-10</td><td>P1</td><td>VCH000101</td><td>VENDOR A</td></tr>"
+        "<tr><td>01-11</td><td>P1</td><td>VCH000102</td><td>VENDOR B</td></tr>"
+        "<tr><td>01-12</td><td>P1</td><td>VCH000103</td><td>VENDOR C</td></tr>"
+        "<tr><td>01-13</td><td>P1</td><td>VCH000104</td><td>VENDOR D</td></tr>"
+        "</table>"
+    )
+    right_4_a = (
+        "<table>"
+        "<tr><td>01/01/25</td><td>01/05/25</td><td>SUPPLIES</td><td>50.00</td></tr>"
+        "<tr><td>01/02/25</td><td>01/06/25</td><td>PRINTING</td><td>75.00</td></tr>"
+        "</table>"
+    )
+    right_4_b = (
+        "<table>"
+        "<tr><td>01/03/25</td><td>01/07/25</td><td>TRAVEL</td><td>120.00</td></tr>"
+        "<tr><td>01/04/25</td><td>01/08/25</td><td>LODGING</td><td>180.00</td></tr>"
+        "</table>"
+    )
+    return "\n\n".join([full_top, left_4, right_4_a, right_4_b, full_top])
+
+
+def test_detect_vertical_split_tables_4plus4_tp_and_zero_fp_cpu() -> None:
+    splits = detect_vertical_split_tables(_make_4plus4_split_html())
+    assert len(splits) == 1
+    assert splits[0].kind == "vertical_table_split"
+    assert splits[0].table_index == 1
+
+    # Zero FP #6: 4-col non-financial schedule followed by standalone 4-col invoice (not a date-pair right half).
+    sched_plus_invoice = (
+        "<table>"
+        "<tr><td>01-14</td><td>S1</td><td>LOG000101</td><td>ROOM A</td></tr>"
+        "<tr><td>01-15</td><td>S1</td><td>LOG000102</td><td>ROOM B</td></tr>"
+        "<tr><td>01-16</td><td>S1</td><td>LOG000103</td><td>ROOM C</td></tr>"
+        "<tr><td>01-17</td><td>S1</td><td>LOG000104</td><td>ROOM D</td></tr>"
+        "</table>\n\n"
+        "<table>"
+        "<tr><td>01/14/25</td><td>ACME CORP</td><td>SERVICES</td><td>50.00</td></tr>"
+        "<tr><td>01/15/25</td><td>BETA LLC</td><td>SUPPLIES</td><td>75.00</td></tr>"
+        "</table>"
+    )
+    assert detect_vertical_split_tables(sched_plus_invoice) == []
+
+    # Zero FP #7: 4-col non-financial schedule followed by standalone 4-col table with PAYEE header.
+    sched_plus_payee_hdr = (
+        "<table>"
+        "<tr><td>01-14</td><td>S1</td><td>LOG000101</td><td>ROOM A</td></tr>"
+        "<tr><td>01-15</td><td>S1</td><td>LOG000102</td><td>ROOM B</td></tr>"
+        "<tr><td>01-16</td><td>S1</td><td>LOG000103</td><td>ROOM C</td></tr>"
+        "<tr><td>01-17</td><td>S1</td><td>LOG000104</td><td>ROOM D</td></tr>"
+        "</table>\n\n"
+        "<table><thead><tr><th>START</th><th>END</th><th>PAYEE</th><th>AMOUNT</th></tr></thead><tbody>"
+        "<tr><td>01/14/25</td><td>01/15/25</td><td>ACME CORP</td><td>50.00</td></tr>"
+        "<tr><td>01/15/25</td><td>01/16/25</td><td>BETA LLC</td><td>75.00</td></tr>"
+        "</tbody></table>"
+    )
+    assert detect_vertical_split_tables(sched_plus_payee_hdr) == []
+
+
+def test_ocr_images_detects_vertical_split_before_tqa_recovery_and_varies_preprocess_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fast_ocr.ovis_engine as oe
+    from fast_ocr.types import OCRBox, OCRLine
+
+    monkeypatch.delenv("FAST_QWEN3_GDN_STATE_MODE", raising=False)
+
+    # Split page where table 0 is a 7-col left detail table missing amounts + table 1 is a 2-col right fragment.
+    # Apple Vision lines allow recover_truncated_table_amounts() to fill table 0's amounts while leaving
+    # table 1 dangling — so post-recovery detect_vertical_split_tables(rendered) would be blinded (`[]`)!
+    split_maskable_html = (
+        "<table><thead><tr><th>DATE</th><th>CODE</th><th>VOUCHER</th><th>PAYEE</th>"
+        "<th>START</th><th>END</th><th>AMOUNT</th></tr></thead><tbody>"
+        "<tr><td>01-10</td><td>P1</td><td>VCH000101</td><td>VENDOR A</td><td>01/01/25</td><td>01/05/25</td><td></td></tr>"
+        "<tr><td>01-11</td><td>P1</td><td>VCH000102</td><td>VENDOR B</td><td>01/02/25</td><td>01/06/25</td><td></td></tr>"
+        "<tr><td>01-12</td><td>P1</td><td>VCH000103</td><td>VENDOR C</td><td>01/03/25</td><td>01/07/25</td><td></td></tr>"
+        "<tr><td>01-13</td><td>P1</td><td>VCH000104</td><td>VENDOR D</td><td>01/04/25</td><td>01/08/25</td><td></td></tr>"
+        "</tbody></table>\n\n"
+        "<table>"
+        "<tr><td>SUPPLIES</td><td>100.00</td></tr>"
+        "<tr><td>SERVICES</td><td>200.00</td></tr>"
+        "</table>"
+    )
+    clean_html = _make_unified_ledger_html()
+
+    vision_lines = (
+        OCRLine(text="01-10 P1 VCH000101 VENDOR A", box=OCRBox(0.05, 0.20, 0.70, 0.23), confidence=0.98),
+        OCRLine(text="100.00", box=OCRBox(0.85, 0.20, 0.95, 0.23), confidence=0.98),
+        OCRLine(text="01-11 P1 VCH000102 VENDOR B", box=OCRBox(0.05, 0.26, 0.70, 0.29), confidence=0.98),
+        OCRLine(text="200.00", box=OCRBox(0.85, 0.26, 0.95, 0.29), confidence=0.98),
+        OCRLine(text="01-12 P1 VCH000103 VENDOR C", box=OCRBox(0.05, 0.32, 0.70, 0.35), confidence=0.98),
+        OCRLine(text="300.00", box=OCRBox(0.85, 0.32, 0.95, 0.35), confidence=0.98),
+        OCRLine(text="01-13 P1 VCH000104 VENDOR D", box=OCRBox(0.05, 0.38, 0.70, 0.41), confidence=0.98),
+        OCRLine(text="400.00", box=OCRBox(0.85, 0.38, 0.95, 0.41), confidence=0.98),
+    )
+    pre_vis = OCRResult(text="", raw_text="", backend_used="apple_vision", lines=vision_lines)
+
+    eng = _build_stub_ovis_engine(hidden_size=1024, gdn_state_mode="auto")
+    eng.normalize_faded_scans = True
+    eng.tokenizer.register(10, clean_html)
+    eng.tokenizer.register(11, split_maskable_html)
+
+    # Simulate faded-scan normalization firing on page 1 so fp32 retry must vary normalize_faded_scans=False.
+    def _fake_norm(im: Image.Image) -> tuple[Image.Image, dict[str, Any]]:
+        return im, {"applied": True, "p50": 210.0}
+
+    monkeypatch.setattr(oe, "normalize_faded_scan_image", _fake_norm)
+
+    def _fake_bmg(*args: Any, **kwargs: Any) -> tuple[list[BatchedMMItemResult], dict[str, Any]]:
+        return [
+            BatchedMMItemResult(generated_ids=[10], prompt_tokens=16, hit_eos=True, hit_max_tokens=False, vit_ms=1.0, prefill_ms=2.0, decode_ms=3.0, image_grids=[(1, 4, 4)]),
+            BatchedMMItemResult(generated_ids=[11], prompt_tokens=16, hit_eos=True, hit_max_tokens=False, vit_ms=1.0, prefill_ms=2.0, decode_ms=4.0, image_grids=[(1, 4, 4)]),
+        ], {"rolling": True, "b_slots": 2}
+
+    retry_calls: list[dict[str, Any]] = []
+
+    def _fake_ocr_image(source: Any, **kwargs: Any) -> OCRResult:
+        retry_calls.append(dict(kwargs))
+        return OCRResult(
+            text=clean_html,
+            raw_text=clean_html,
+            backend_used="ovis:stub-ovis",
+            page_index=int(kwargs.get("page_index", 0)),
+            output_format="markdown",
+            table_mode="html",
+            timings=OCRTimings(preprocess_ms=1.0, vit_ms=2.0, prefill_ms=3.0, decode_ms=10.0, postprocess_ms=1.0, total_ms=17.0, generated_tokens=50, peak_memory_gb=2.5),
+            finish_reason="stop",
+            metadata={"grid_thw": [1, 4, 4]},
+        )
+
+    monkeypatch.setattr(oe, "batched_multimodal_generate", _fake_bmg)
+    monkeypatch.setattr(eng, "ocr_image", _fake_ocr_image)
+
+    imgs = [Image.new("RGB", (64, 64), (255, 255, 255)) for _ in range(2)]
+    results = eng.ocr_images(
+        imgs,
+        batch_size=8,
+        table_mode="html",
+        temperature=0.0,
+        pre_analyses=[None, pre_vis],
+        normalize_faded_scans=True,
+    )
+
+    assert len(retry_calls) == 1
+    assert retry_calls[0]["page_index"] == 1
+    assert retry_calls[0]["normalize_faded_scans"] is False
+    assert retry_calls[0]["_vertical_split_retry_depth"] == 1
+    assert results[1].metadata["vertical_split_b1_fallback"] is True
+    rec = results[1].metadata["vertical_split_recovery"]
+    assert rec["retry_variant"] == "b1_no_faded_norm"
+    assert rec["tables_before"] == 2
+    assert rec["tables_after"] == 1
+    assert rec["split_issues_before"] == 1
+    assert rec["split_issues_after"] == 0
+
+    # Guard: if b1_res is still vertically split in raw_text and only masked by table_qa_recovery,
+    # it MUST NOT be accepted as a vertical_split_b1_fallback!
+    retry_calls.clear()
+    from fast_ocr.table_qa import recover_truncated_table_amounts
+
+    masked_text, masked_meta = recover_truncated_table_amounts(split_maskable_html, vision_lines)
+    assert masked_meta is not None and detect_vertical_split_tables(masked_text) == []
+
+    def _fake_ocr_masked_still_split(source: Any, **kwargs: Any) -> OCRResult:
+        retry_calls.append(dict(kwargs))
+        return OCRResult(
+            text=masked_text,
+            raw_text=split_maskable_html,
+            backend_used="ovis:stub-ovis",
+            page_index=int(kwargs.get("page_index", 0)),
+            output_format="markdown",
+            table_mode="html",
+            timings=OCRTimings(decode_ms=10.0, total_ms=10.0, generated_tokens=50),
+            finish_reason="stop",
+            metadata={"table_qa_recovery": masked_meta},
+        )
+
+    monkeypatch.setattr(eng, "ocr_image", _fake_ocr_masked_still_split)
+    res_masked = eng.ocr_images(
+        imgs,
+        batch_size=8,
+        table_mode="html",
+        temperature=0.0,
+        pre_analyses=[None, pre_vis],
+        normalize_faded_scans=True,
+    )
+    assert len(retry_calls) == 1
+    assert "vertical_split_b1_fallback" not in res_masked[1].metadata
+
+    # When faded-scan normalization did NOT fire (None) but margin cropping DID fire, fp32 retry disables crop_margins.
+    retry_calls.clear()
+    monkeypatch.setattr(oe, "normalize_faded_scan_image", lambda im: (im, None))
+    monkeypatch.setattr(oe, "crop_to_ink", lambda im, pad_px=0: (im, (2, 2, 62, 62)))
+    monkeypatch.setattr(eng, "ocr_image", _fake_ocr_image)
+    res_crop = eng.ocr_images(
+        imgs,
+        batch_size=8,
+        table_mode="html",
+        temperature=0.0,
+        pre_analyses=[None, pre_vis],
+        normalize_faded_scans=True,
+        crop_margins=True,
+    )
+    assert len(retry_calls) == 1
+    assert retry_calls[0]["crop_margins"] is False
+    assert retry_calls[0]["normalize_faded_scans"] is True
+    assert res_crop[1].metadata["vertical_split_recovery"]["retry_variant"] == "b1_no_crop"
+

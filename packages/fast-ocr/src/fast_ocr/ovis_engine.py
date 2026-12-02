@@ -877,6 +877,7 @@ class FastOvisOCREngine:
         _loop_retry_depth: int = 0,
         _post_cap_retries: int = 0,
         _continuation_depth: int = 0,
+        _vertical_split_retry_depth: int = 0,
     ) -> OCRResult:
         """Run end-to-end OCR on one image with Stage-0 crop/orient/adaptive-res, MRoPE VLM decode, PLD, and Markdown cleanup."""
         fmt: OutputFormat = output_format or self.output_format
@@ -944,6 +945,7 @@ class FastOvisOCREngine:
                 if eff_deskew == "on":
                     deskew_meta = {"applied": False, "reason": "deskew_error"}
         vision_ms = float(vision_res.timings.apple_vision_ms) if vision_res is not None else 0.0
+        post_deskew_img = img
 
         # Run lightweight ANE Vision pre-pass when needed for orientation, zoom recovery, or vision+self speculative drafting
         if vision_res is None and (do_orient or do_zoom or spec_req in ("auto", "vision+self")):
@@ -1728,9 +1730,9 @@ class FastOvisOCREngine:
                     line_rotation_cw=hf_rot,
                 )
             validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
+            pre_rec_rendered = rendered
             if vision_res is not None and vision_res.lines:
                 rec_rot = (int(rot_cw) - int(vision_res.rotation_applied_cw)) % 360
-                pre_rec_rendered = rendered
                 rendered, table_qa_rec_meta = recover_truncated_table_amounts(
                     pre_rec_rendered,
                     vision_res.lines,
@@ -1768,6 +1770,7 @@ class FastOvisOCREngine:
                     validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
         else:
             rendered = raw_text
+            pre_rec_rendered = raw_text
         conf_summary = conf_session.finish() if conf_session is not None else None
         post_ms = (time.perf_counter() - t_post0) * 1000.0
 
@@ -1850,6 +1853,110 @@ class FastOvisOCREngine:
                     decode_tps = total_gen / (decode_ms / 1000.0)
                 if fmt == "markdown" and schema is None and zoom_meta and zoom_meta.get("appended"):
                     validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
+
+        if (
+            int(_vertical_split_retry_depth) == 0
+            and int(_continuation_depth) == 0
+            and fmt == "markdown"
+            and tmode == "html"
+            and schema is None
+            and float(temperature) <= 0.0
+        ):
+            split_check_text = pre_rec_rendered if table_qa_rec_meta is not None else rendered
+            split_issues_before = detect_vertical_split_tables(split_check_text)
+            if split_issues_before:
+                retry_norm_scan = do_norm_scan
+                retry_crop = do_crop
+                retry_variant: str | None = None
+                if norm_scan_meta is not None:
+                    retry_norm_scan = False
+                    retry_variant = "b1_no_faded_norm"
+                elif crop_box is not None:
+                    retry_crop = False
+                    retry_variant = "b1_no_crop"
+                if retry_variant is not None:
+                    retry_res = self.ocr_image(
+                        post_deskew_img,
+                        page_index=page_index,
+                        prompt=prompt,
+                        schema=None,
+                        output_format=fmt,
+                        table_mode=tmode,
+                        strict_markdown_grammar=strict_md,
+                        zoom_recover=(zoom_mode if do_zoom else False),
+                        crop_margins=retry_crop,
+                        auto_orient=do_orient,
+                        adaptive_resolution=do_adaptive,
+                        deskew=False,
+                        min_pixels=min_pixels,
+                        max_pixels=max_pixels,
+                        drop_white_patches=eff_drop_white,
+                        native_pdf_text=native_pdf_text,
+                        speculative=spec_req,
+                        draft_k=draft_k,
+                        max_tokens=tok_cap,
+                        temperature=temperature,
+                        pre_analysis=vision_res,
+                        auto_loop_recover=do_loop_recover,
+                        strip_headers_footers=do_strip_hf,
+                        normalize_faded_scans=retry_norm_scan,
+                        continue_on_truncation=do_cont_trunc,
+                        collect_logprob_confidence=collect_logprob_confidence,
+                        _vertical_split_retry_depth=1,
+                    )
+                    retry_check_text = (
+                        canonicalize_markdown(retry_res.raw_text, table_mode=tmode)
+                        if (retry_res.metadata.get("table_qa_recovery") and retry_res.raw_text)
+                        else retry_res.text
+                    )
+                    split_issues_after = detect_vertical_split_tables(retry_check_text)
+                    if len(split_issues_after) < len(split_issues_before):
+                        rt = retry_res.timings
+                        merged_dec = decode_ms + float(rt.decode_ms)
+                        merged_gen = int(rt.generated_tokens)
+                        merged_prep = prep_ms + float(rt.preprocess_ms)
+                        merged_vit = vit_ms + float(rt.vit_ms)
+                        merged_pf = prefill_ms + float(rt.prefill_ms)
+                        merged_post = post_ms + float(rt.postprocess_ms)
+                        merged_total = (
+                            merged_prep
+                            + vision_ms
+                            + merged_vit
+                            + merged_pf
+                            + merged_dec
+                            + merged_post
+                        )
+                        merged_timings = replace(
+                            rt,
+                            preprocess_ms=round(merged_prep, 3),
+                            apple_vision_ms=round(vision_ms, 3),
+                            vit_ms=round(merged_vit, 3),
+                            prefill_ms=round(merged_pf, 3),
+                            decode_ms=round(merged_dec, 3),
+                            postprocess_ms=round(merged_post, 3),
+                            total_ms=round(merged_total, 3),
+                            decode_tps=round(
+                                (merged_gen / (merged_dec / 1000.0)) if merged_dec > 0.0 else 0.0,
+                                2,
+                            ),
+                            peak_memory_gb=round(max(peak_gb, float(rt.peak_memory_gb)), 4),
+                        )
+                        merged_meta = dict(retry_res.metadata)
+                        if deskew_meta is not None and "deskew" not in merged_meta:
+                            merged_meta["deskew"] = deskew_meta
+                        merged_meta["vertical_split_b1_fallback"] = True
+                        merged_meta["vertical_split_recovery"] = {
+                            "tables_before": len(parse_tables_from_text(split_check_text)),
+                            "tables_after": len(parse_tables_from_text(retry_check_text)),
+                            "split_issues_before": len(split_issues_before),
+                            "split_issues_after": len(split_issues_after),
+                            "retry_variant": retry_variant,
+                        }
+                        return replace(
+                            retry_res,
+                            timings=merged_timings,
+                            metadata=merged_meta,
+                        )
 
         total_ms = (time.perf_counter() - t_total0) * 1000.0
         metadata: dict[str, Any] = {
@@ -2984,9 +3091,9 @@ class FastOvisOCREngine:
                         validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
 
             table_qa_rec_meta: dict[str, Any] | None = None
+            pre_rec_rendered = rendered
             if fmt == "markdown" and schema_seq[i] is None and vision_res is not None and vision_res.lines:
                 rec_rot = (int(rot_cws[i]) - int(vision_res.rotation_applied_cw)) % 360
-                pre_rec_rendered = rendered
                 rendered, table_qa_rec_meta = recover_truncated_table_amounts(
                     pre_rec_rendered,
                     vision_res.lines,
@@ -3029,8 +3136,20 @@ class FastOvisOCREngine:
                 and schema_seq[i] is None
                 and float(temperature) <= 0.0
             ):
-                split_issues_before = detect_vertical_split_tables(rendered)
+                # Evaluate split detector BEFORE Vision table_qa_recovery mutates table 0 so
+                # filled-in amounts cannot mask dangling right-half fragment tables.
+                split_issues_before = detect_vertical_split_tables(pre_rec_rendered)
                 if split_issues_before:
+                    retry_norm_scan = do_norm_scan
+                    retry_crop = do_crop
+                    retry_variant = "b1_fp32"
+                    if use_gdn_mode == "fp32":
+                        if norm_scan_metas[i] is not None:
+                            retry_norm_scan = False
+                            retry_variant = "b1_no_faded_norm"
+                        elif crop_boxes[i] is not None:
+                            retry_crop = False
+                            retry_variant = "b1_no_crop"
                     orig_gdn_attr = getattr(self, "gdn_state_mode", "auto")
                     if lm_hidden <= 1536:
                         self.gdn_state_mode = "fp32"
@@ -3044,7 +3163,7 @@ class FastOvisOCREngine:
                             table_mode=tmode,
                             strict_markdown_grammar=strict_md,
                             zoom_recover=(zoom_mode_req if do_zoom_req else False),
-                            crop_margins=do_crop,
+                            crop_margins=retry_crop,
                             auto_orient=do_orient,
                             adaptive_resolution=do_adaptive,
                             deskew=False,
@@ -3059,13 +3178,19 @@ class FastOvisOCREngine:
                             pre_analysis=vision_res,
                             auto_loop_recover=do_loop_recover,
                             strip_headers_footers=do_strip_hf,
-                            normalize_faded_scans=do_norm_scan,
+                            normalize_faded_scans=retry_norm_scan,
                             continue_on_truncation=do_cont_trunc,
                             collect_logprob_confidence=collect_logprob_confidence,
+                            _vertical_split_retry_depth=1,
                         )
                     finally:
                         self.gdn_state_mode = orig_gdn_attr
-                    split_issues_after = detect_vertical_split_tables(b1_res.text)
+                    b1_check_text = (
+                        canonicalize_markdown(b1_res.raw_text, table_mode=tmode)
+                        if (b1_res.metadata.get("table_qa_recovery") and b1_res.raw_text)
+                        else b1_res.text
+                    )
+                    split_issues_after = detect_vertical_split_tables(b1_check_text)
                     if len(split_issues_after) < len(split_issues_before):
                         bt = b1_res.timings
                         merged_dec = dec_ms + float(bt.decode_ms)
@@ -3102,10 +3227,11 @@ class FastOvisOCREngine:
                             merged_meta["deskew"] = deskew_metas[i]
                         merged_meta["vertical_split_b1_fallback"] = True
                         merged_meta["vertical_split_recovery"] = {
-                            "tables_before": len(parse_tables_from_text(rendered)),
-                            "tables_after": len(parse_tables_from_text(b1_res.text)),
+                            "tables_before": len(parse_tables_from_text(pre_rec_rendered)),
+                            "tables_after": len(parse_tables_from_text(b1_check_text)),
                             "split_issues_before": len(split_issues_before),
                             "split_issues_after": len(split_issues_after),
+                            "retry_variant": retry_variant,
                         }
                         results.append(
                             replace(

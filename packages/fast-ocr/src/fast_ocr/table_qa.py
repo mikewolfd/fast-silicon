@@ -22,7 +22,7 @@ IssueKind = Literal[
 
 _MONEY_RE = re.compile(
     r"^\s*(?P<neg_lead>[-+])?\s*\$?\s*(?P<neg_paren>\()?\s*\$?\s*"
-    r"(?P<num>(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2})\s*"
+    r"(?P<num>(?:[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d{0,2}(?: \d{3})+|[1-9]\d{0,2}(?:\.\d{3})+|\d+)\.\d{2})\s*"
     r"(?P<neg_paren_end>\))?\s*(?P<neg_trail>-)?\s*$"
 )
 _INLINE_MONEY_RE = re.compile(
@@ -133,26 +133,72 @@ class TableAlignmentReport:
         }
 
 
+def _split_cell_lines(cell: str) -> list[str]:
+    """Split a table cell on both real newlines and literal `\\n` sequences emitted by OCR VLMs."""
+    normalized = str(cell or "").replace("\\n", "\n")
+    return [ln.strip() for ln in normalized.splitlines() if ln.strip()]
+
+
 def parse_money_value(cell: str) -> float | None:
     """Parse a standalone 2-decimal accounting amount string, returning `None` for non-amounts."""
     if not cell:
         return None
-    s = " ".join(str(cell).split()).strip()
-    if not s:
+    s = str(cell).strip()
+    if not s or "\n" in s or "\r" in s or "\\n" in s:
         return None
     m = _MONEY_RE.match(s)
     if not m:
         return None
     if bool(m.group("neg_paren")) != bool(m.group("neg_paren_end")):
         return None
+    num_raw = m.group("num")
+    int_part, frac_part = num_raw.rsplit(".", 1)
+    int_clean = re.sub(r"[,.\s]", "", int_part)
     try:
-        val = float(m.group("num").replace(",", ""))
+        val = float(f"{int_clean}.{frac_part}")
     except ValueError:
         return None
     if not math.isfinite(val):
         return None
     is_neg = bool(m.group("neg_lead") == "-" or m.group("neg_paren") or m.group("neg_trail"))
     return -val if is_neg else val
+
+
+def parse_cell_money_values(cell: str) -> tuple[float, ...]:
+    """Parse either a single monetary cell or a stacked multi-line list of monetary amounts."""
+    if not cell:
+        return ()
+    raw = str(cell).strip()
+    if not raw:
+        return ()
+    if "\n" not in raw and "\r" not in raw and "\\n" not in raw:
+        val = parse_money_value(raw)
+        return (val,) if val is not None else ()
+    lines = _split_cell_lines(raw)
+    if not lines:
+        return ()
+    parsed: list[float] = []
+    for ln in lines:
+        val = parse_money_value(ln)
+        if val is None:
+            return ()
+        parsed.append(val)
+    return tuple(parsed)
+
+
+def _cell_money_sum(cell: str) -> float | None:
+    """Return the exact float value (or sum of stacked line amounts) for a monetary cell, else `None`."""
+    vals = parse_cell_money_values(cell)
+    if not vals:
+        return None
+    return round(float(sum(vals)), 2)
+
+
+def _cell_has_partial_money_line(cell: str) -> bool:
+    """Return True when a multi-line cell already carries at least one standalone 2-decimal amount."""
+    if not cell or ("\n" not in cell and "\r" not in cell and "\\n" not in cell):
+        return False
+    return any(parse_money_value(ln) is not None for ln in _split_cell_lines(cell))
 
 
 def _extract_inline_money(cell: str) -> float | None:
@@ -435,7 +481,7 @@ def _is_voucher_or_code(cell: str) -> bool:
 
 def _row_is_data_like_header(row: Sequence[str]) -> bool:
     """Return True when a `<thead>` row actually contains ledger data/amounts rather than column titles."""
-    money_cnt = sum(1 for c in row if parse_money_value(c) is not None)
+    money_cnt = sum(1 for c in row if _cell_money_sum(c) is not None)
     date_cnt = sum(1 for c in row if _is_date_token(c))
     return money_cnt >= 1 or date_cnt >= 2
 
@@ -468,7 +514,7 @@ def _row_is_section_heading_candidate(row: Sequence[str], *, is_detail_ledger: b
     c0 = row[0].strip()
     if not c0:
         return False
-    if _is_date_token(c0) or _VOUCHER_CODE_RE.match(c0) or parse_money_value(c0) is not None:
+    if _is_date_token(c0) or _VOUCHER_CODE_RE.match(c0) or _cell_money_sum(c0) is not None:
         return False
     if _TOTAL_KEYWORD_RE.search(c0):
         return False
@@ -497,7 +543,7 @@ def _is_inline_summary_group_row(
     row = data_rows[local_i]
     if any(_is_date_token(c) for c in row[1:] if c):
         return False
-    row_money_cols = [ci for ci in money_cols if parse_money_value(row[ci]) is not None]
+    row_money_cols = [ci for ci in money_cols if _cell_money_sum(row[ci]) is not None]
     if len(row_money_cols) < 2:
         return False
 
@@ -505,7 +551,7 @@ def _is_inline_summary_group_row(
     if local_i + 1 < len(data_rows):
         nxt = data_rows[local_i + 1]
         if not nxt[0].strip():
-            nxt_money_cols = [ci for ci in money_cols if parse_money_value(nxt[ci]) is not None]
+            nxt_money_cols = [ci for ci in money_cols if _cell_money_sum(nxt[ci]) is not None]
             if nxt_money_cols == row_money_cols:
                 return True
 
@@ -518,7 +564,7 @@ def _is_inline_summary_group_row(
                 adj = data_rows[adj_i]
                 if any(_is_date_token(c) for c in adj if c):
                     continue
-                adj_money_cols = [ci for ci in money_cols if parse_money_value(adj[ci]) is not None]
+                adj_money_cols = [ci for ci in money_cols if _cell_money_sum(adj[ci]) is not None]
                 if adj_money_cols == row_money_cols and all(not c.strip() for c in adj[1:first_money_col]):
                     return True
     return False
@@ -548,7 +594,7 @@ def _detect_money_columns(rows: Sequence[Sequence[str]], start_idx: int) -> list
         for ci, c in enumerate(r):
             if c.strip():
                 non_empty[ci] += 1
-                if parse_money_value(c) is not None:
+                if _cell_money_sum(c) is not None:
                     counts[ci] += 1
     money_cols: list[int] = []
     for ci in range(n_cols):
@@ -560,7 +606,7 @@ def _detect_money_columns(rows: Sequence[Sequence[str]], start_idx: int) -> list
         for r in rows[start_idx:]:
             if _row_has_total_label(r):
                 for ci, c in enumerate(r):
-                    if parse_money_value(c) is not None and ci not in money_cols:
+                    if _cell_money_sum(c) is not None and ci not in money_cols:
                         money_cols.append(ci)
         money_cols.sort()
     return money_cols
@@ -631,12 +677,12 @@ def _audit_single_table(
         detail_with_amt = sum(
             1
             for r, is_d in zip(data_rows, detail_flags)
-            if is_d and any(parse_money_value(r[ci]) is not None for ci in money_cols)
+            if is_d and any(_cell_money_sum(r[ci]) is not None for ci in money_cols)
         )
         has_any_total_amt = any(
             _row_has_total_label(r)
             and (
-                any(parse_money_value(c) is not None for c in r)
+                any(_cell_money_sum(c) is not None for c in r)
                 or any(_extract_inline_money(c) is not None for c in r)
             )
             for r in data_rows
@@ -646,14 +692,36 @@ def _audit_single_table(
         # every structured detail row must carry an amount!
         check_missing_detail_amts = bool(detail_with_amt >= 2 or has_any_total_amt or header_declared_money_only)
 
+        first_money_col = money_cols[0]
+        last_money_col = money_cols[-1]
+
+        def _is_blank_left_priced_child(cand_row: Sequence[str]) -> bool:
+            if _row_has_total_label(cand_row):
+                return False
+            if first_money_col < 2:
+                return False
+            if any(c.strip() for c in cand_row[: first_money_col - 1]):
+                return False
+            if not cand_row[first_money_col - 1].strip():
+                return False
+            return any(_cell_money_sum(cand_row[ci]) is not None for ci in money_cols)
+
+        run_sec_sum = 0.0
+        run_sec_cnt = 0
         for local_i, row in enumerate(data_rows):
             abs_i = data_start + local_i
+            if all(not c.strip() for c in row) or _row_has_total_label(row):
+                run_sec_sum = 0.0
+                run_sec_cnt = 0
+                continue
             if _row_is_section_heading_candidate(row, is_detail_ledger=True) and not inline_summary_flags[local_i]:
+                run_sec_sum = 0.0
+                run_sec_cnt = 0
                 right_has_total = any(_TOTAL_KEYWORD_RE.search(c) for c in row[1:] if c)
                 right_amounts = [
-                    parse_money_value(row[ci])
+                    v
                     for ci in money_cols
-                    if parse_money_value(row[ci]) is not None
+                    if (v := _cell_money_sum(row[ci])) is not None
                 ]
                 right_has_dates = any(_is_date_token(c) for c in row[3:] if c)
                 if not right_has_total and (right_amounts or right_has_dates):
@@ -672,20 +740,50 @@ def _audit_single_table(
                     )
             elif detail_flags[local_i] and check_missing_detail_amts:
                 row_amts = [
-                    parse_money_value(row[ci])
+                    v
                     for ci in money_cols
-                    if parse_money_value(row[ci]) is not None
+                    if (v := _cell_money_sum(row[ci])) is not None
                 ]
-                if not row_amts:
-                    issues.append(
-                        TableAlignmentIssue(
-                            kind="detail_missing_amount",
-                            table_index=table_index,
-                            row_index=abs_i,
-                            message="Structured detail row has empty amount column",
-                            row_preview=_row_preview(row),
+                if row_amts:
+                    run_sec_sum += row_amts[-1]
+                    run_sec_cnt += 1
+                else:
+                    # Multi-line itemized parent rows (e.g. travel voucher itinerary header with empty
+                    # amount cell followed immediately by blank-left priced child lines) are intentionally blank.
+                    is_multiline_parent = False
+                    if (
+                        all(not row[ci].strip() for ci in money_cols)
+                        and local_i + 1 < len(data_rows)
+                        and _is_blank_left_priced_child(data_rows[local_i + 1])
+                    ):
+                        if local_i + 2 < len(data_rows) and _is_blank_left_priced_child(data_rows[local_i + 2]):
+                            is_multiline_parent = True
+                        else:
+                            nxt_amt = _cell_money_sum(data_rows[local_i + 1][last_money_col])
+                            looks_like_subtotal = bool(
+                                run_sec_cnt >= 2
+                                and nxt_amt is not None
+                                and (
+                                    abs(nxt_amt - run_sec_sum) <= float(tolerance)
+                                    or (run_sec_sum > 0.0 and nxt_amt >= run_sec_sum - float(tolerance))
+                                )
+                            )
+                            is_multiline_parent = not looks_like_subtotal
+                    if not is_multiline_parent:
+                        issues.append(
+                            TableAlignmentIssue(
+                                kind="detail_missing_amount",
+                                table_index=table_index,
+                                row_index=abs_i,
+                                message="Structured detail row has empty amount column",
+                                row_preview=_row_preview(row),
+                            )
                         )
-                    )
+            else:
+                v_last = _cell_money_sum(row[last_money_col])
+                if v_last is not None:
+                    run_sec_sum += v_last
+                    run_sec_cnt += 1
 
     # 3. Vertical subtotal check: sum(preceding section rows) == printed TOTAL/SUBTOTAL row.
     section_rows_money: list[dict[int, float]] = []
@@ -714,7 +812,7 @@ def _audit_single_table(
             not is_detail_ledger
             and not has_total
             and bool(row[0].strip())
-            and not any(parse_money_value(row[ci]) is not None for ci in money_cols)
+            and not any(_cell_money_sum(row[ci]) is not None for ci in money_cols)
             and all(not c.strip() for c in row[1:])
         )
 
@@ -823,7 +921,7 @@ def _audit_single_table(
 
         row_amts: dict[int, float] = {}
         for ci in money_cols:
-            v = parse_money_value(row[ci])
+            v = _cell_money_sum(row[ci])
             if v is not None:
                 row_amts[ci] = v
         if row_amts:
@@ -887,8 +985,11 @@ def _detect_vertical_split_issues(tables: Sequence[ParsedTable]) -> list[TableAl
     Triggers strictly when a page has >= 2 HTML tables where:
       - a wide multi-row detail table (`>= 4` cols, `>= 4` data rows, `>= 3` structured detail rows)
         has `>= 3` and `>= 50%` of its detail rows missing monetary amounts, AND
-      - a subsequent narrow HTML fragment (`1..3` cols, `>= 2` data rows, `0` structured detail rows)
-        carries `>= 2` non-total monetary amount rows (right-half description+amount or amount slice).
+      - a subsequent right-half HTML fragment carries `>= 2` non-total monetary amount rows:
+          * narrow slice (`1..3` cols, `0` structured detail rows), OR
+          * symmetric 4-col right slice (`n_cols == 4`, zero voucher codes, no standalone
+            payee/vendor/voucher header, and `>= 2` non-total money rows starting with a
+            service-date pair `[START, END, DESC, AMOUNT]` or a blank leading column).
     """
     html_entries: list[tuple[int, ParsedTable]] = [
         (idx, tbl)
@@ -920,26 +1021,61 @@ def _detect_vertical_split_issues(tables: Sequence[ParsedTable]) -> list[TableAl
             detail_missing = sum(
                 1
                 for r, is_d in zip(data_rows, detail_flags)
-                if is_d and not any(parse_money_value(c) is not None for c in r)
+                if is_d and not any(_cell_money_sum(c) is not None for c in r)
             )
             if detail_missing >= 3 and (detail_missing * 2) >= detail_count:
                 first_miss_abs = next(
                     (
                         data_start + li
                         for li, (r, is_d) in enumerate(zip(data_rows, detail_flags))
-                        if is_d and not any(parse_money_value(c) is not None for c in r)
+                        if is_d and not any(_cell_money_sum(c) is not None for c in r)
                     ),
                     data_start,
                 )
                 left_candidates.append((idx, tbl, first_miss_abs, detail_missing, detail_count))
-        elif 1 <= n_cols <= 3 and detail_count == 0:
+                continue
+
+        if 1 <= n_cols <= 3 and detail_count == 0:
             non_total_money_rows = sum(
                 1
                 for r in data_rows
-                if (not _row_has_total_label(r)) and any(parse_money_value(c) is not None for c in r)
+                if (not _row_has_total_label(r)) and any(_cell_money_sum(c) is not None for c in r)
             )
             if non_total_money_rows >= 2:
                 right_candidates.append((idx, tbl, non_total_money_rows))
+        elif n_cols == 4:
+            has_voucher_col = any(
+                _VOUCHER_CODE_RE.match(r[ci].strip())
+                for r in data_rows
+                for ci in range(3)
+                if r[ci].strip()
+            )
+            hdr_blob = " ".join(" ".join(hr) for hr in rows[:data_start])
+            has_standalone_hdr = bool(re.search(r"\b(?:payee|vendor|voucher)\b", hdr_blob, re.IGNORECASE))
+            if not has_voucher_col and not has_standalone_hdr:
+                date_pair_money_rows = sum(
+                    1
+                    for r in data_rows
+                    if (not _row_has_total_label(r))
+                    and _is_date_token(r[0])
+                    and _is_date_token(r[1])
+                    and _cell_money_sum(r[3]) is not None
+                )
+                blank_lead_money_rows = sum(
+                    1
+                    for r in data_rows
+                    if (not _row_has_total_label(r))
+                    and (not r[0].strip())
+                    and _cell_money_sum(r[3]) is not None
+                )
+                if date_pair_money_rows >= 2 or (detail_count == 0 and blank_lead_money_rows >= 2):
+                    non_total_money_rows = sum(
+                        1
+                        for r in data_rows
+                        if (not _row_has_total_label(r)) and any(_cell_money_sum(c) is not None for c in r)
+                    )
+                    if non_total_money_rows >= 2:
+                        right_candidates.append((idx, tbl, non_total_money_rows))
 
     if not left_candidates or not right_candidates:
         return []
@@ -959,7 +1095,7 @@ def _detect_vertical_split_issues(tables: Sequence[ParsedTable]) -> list[TableAl
                 message=(
                     f"Vertically split HTML table: table {l_idx} ({len(l_tbl.rows[0])} cols) has "
                     f"{detail_missing}/{detail_count} detail rows missing amounts followed by "
-                    f"{len(trailing_rights)} narrow monetary fragment(s) {r_indices} ({r_money_total} amount rows)"
+                    f"{len(trailing_rights)} right-half monetary fragment(s) {r_indices} ({r_money_total} amount rows)"
                 ),
                 row_preview=_row_preview(l_tbl.rows[first_miss_abs]),
             )
@@ -1199,7 +1335,7 @@ def _patch_html_table_block(
             and _row_has_total_label(row)
             and bool(row[-1].strip())
             and not row[-2].strip()
-            and parse_money_value(row[-1]) is None
+            and _cell_money_sum(row[-1]) is None
         )
 
     def _can_fill_in_place(ri: int) -> bool:
@@ -1259,7 +1395,7 @@ def _patch_html_table_block(
                 # Blank-payee detail row (e.g. date|code|voucher|start|end|desc|amt): insert blank payee at col 3.
                 ins_pos = cell_matches[3].start()
                 new_inner = inner[:ins_pos] + empty_cell + inner[ins_pos:]
-            elif _row_is_detail_signature(row, base_cols) and parse_money_value(row[-1]) is not None:
+            elif _row_is_detail_signature(row, base_cols) and _cell_money_sum(row[-1]) is not None:
                 # Detail row that already has a rightmost amount: insert blank before the amount so it stays rightmost.
                 ins_pos = cell_matches[-1].start()
                 new_inner = inner[:ins_pos] + empty_cell + inner[ins_pos:]
@@ -1358,6 +1494,9 @@ def recover_truncated_table_amounts(
             for ri in row_indices:
                 if ri < 0 or ri >= len(parsed.rows):
                     continue
+                if parsed.rows[ri] and _cell_has_partial_money_line(parsed.rows[ri][-1]):
+                    # Never widen a healthy table over a partially-corrupted stacked amount cell.
+                    continue
                 bi = _match_row_to_vision_band(
                     parsed.rows[ri],
                     bands,
@@ -1374,6 +1513,8 @@ def recover_truncated_table_amounts(
             # consecutive matched neighbor bands (`bi_next == bi_prev + 2`) when Vision had >1 char OCR noise.
             for idx_pos, ri in enumerate(row_indices):
                 if ri in matched_band_by_row or ri < 0 or ri >= len(parsed.rows):
+                    continue
+                if parsed.rows[ri] and _cell_has_partial_money_line(parsed.rows[ri][-1]):
                     continue
                 prev_ri = row_indices[idx_pos - 1] if idx_pos > 0 else None
                 next_ri = row_indices[idx_pos + 1] if idx_pos + 1 < len(row_indices) else None
