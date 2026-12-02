@@ -81,23 +81,33 @@ def test_native_include_and_paths(tmp_path: Path, monkeypatch) -> None:
     assert resolve_home_dir(__file__, env_var="TEST_SHARED_HOME", cache_name="x") == tmp_path.resolve()
 
 
-def _gpu_validation_lock():
+def _gpu_validation_lock(lock_path: str | Path = "/tmp/m4_gpu_validation.lock"):
     from contextlib import contextmanager
     import fcntl
     import os
 
     @contextmanager
     def _ctx():
-        if os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1":
+        if os.environ.get("M4_GPU_LOCK_HELD") == "1" or os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1":
             yield
             return
-        with open("/tmp/m4_gpu_validation.lock", "w", encoding="utf-8") as lock_fh:
+        with open(lock_path, "w", encoding="utf-8") as lock_fh:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            prev_m4 = os.environ.get("M4_GPU_LOCK_HELD")
+            prev_fs = os.environ.get("FAST_SILICON_GPU_LOCK_HELD")
+            os.environ["M4_GPU_LOCK_HELD"] = "1"
             os.environ["FAST_SILICON_GPU_LOCK_HELD"] = "1"
             try:
                 yield
             finally:
-                os.environ.pop("FAST_SILICON_GPU_LOCK_HELD", None)
+                if prev_m4 is None:
+                    os.environ.pop("M4_GPU_LOCK_HELD", None)
+                else:
+                    os.environ["M4_GPU_LOCK_HELD"] = prev_m4
+                if prev_fs is None:
+                    os.environ.pop("FAST_SILICON_GPU_LOCK_HELD", None)
+                else:
+                    os.environ["FAST_SILICON_GPU_LOCK_HELD"] = prev_fs
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
     return _ctx()
@@ -1838,6 +1848,36 @@ def test_metal_mpp_guards_and_tail_tiles() -> None:
         out_odd = mmpp_bf.mpp_linear_bf16(x_odd, w_odd, min_m=16)
         mx.eval(out_odd)
         assert out_odd.dtype == mx.bfloat16 and np.allclose(np.array(out_odd.astype(mx.float32)), 40.0)
+
+
+def test_validation_lock_honors_both_env_vars_cpu(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import fcntl
+    import os
+
+    lock_path = tmp_path / "hw_validation.lock"
+
+    # Holding an exclusive lock on a separate fd would block unless both env vars bypass flock.
+    with open(lock_path, "w", encoding="utf-8") as held_fh:
+        fcntl.flock(held_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            for env_name in ("M4_GPU_LOCK_HELD", "FAST_SILICON_GPU_LOCK_HELD"):
+                monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
+                monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
+                monkeypatch.setenv(env_name, "1")
+                entered = False
+                with _gpu_validation_lock(lock_path=lock_path):
+                    entered = True
+                assert entered is True
+        finally:
+            fcntl.flock(held_fh.fileno(), fcntl.LOCK_UN)
+
+    monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
+    with _gpu_validation_lock(lock_path=lock_path):
+        assert os.environ.get("M4_GPU_LOCK_HELD") == "1"
+        assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
+    assert "M4_GPU_LOCK_HELD" not in os.environ
+    assert "FAST_SILICON_GPU_LOCK_HELD" not in os.environ
 
 
 def test_server_locking_coalescing_chunked_and_mode_forwarding_cpu() -> None:
