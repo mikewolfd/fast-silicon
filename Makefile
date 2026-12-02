@@ -83,6 +83,7 @@ test-cpu: hw-check
 		packages/fast-ocr/tests/test_fast_ocr_forms_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_headers_packets_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_native_bypass_cpu.py \
+		packages/fast-ocr/tests/test_fast_ocr_ovisocr3_default_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_reading_order_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_zoom_recover_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_regions_cpu.py \
