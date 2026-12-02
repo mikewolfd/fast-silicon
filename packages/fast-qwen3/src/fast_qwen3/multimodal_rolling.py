@@ -14,7 +14,7 @@ from fast_shared.qwen35_vision import compute_mrope_positions, precompute_mrope_
 from fast_shared.vision_preprocess import QwenVisionInputs, build_qwen_vision_inputs, load_image
 
 from .gdn_kernels import gdn_delta_update, resolve_gdn_state_mode
-from .kernels import gpu_argmax_nan
+from .kernels import gpu_argmax_conf, gpu_argmax_nan
 from .model import DeltaSlotCache, GrowingKVCache, compact_hybrid_cache
 
 if TYPE_CHECKING:
@@ -272,6 +272,7 @@ def rolling_multimodal_generate(
     long_page_single_threshold_vis_tok: int = 8000,
     sort_shortest_first: bool = True,
     host_mem_gb: float | None = None,
+    collect_telemetry: bool = False,
     detect_loops: bool | Sequence[bool] = False,
     loop_check_interval: int = 64,
 ) -> tuple[list[BatchedMMItemResult], dict[str, Any]]:
@@ -281,6 +282,8 @@ def rolling_multimodal_generate(
         _make_hybrid_cache,
         _make_loop_decode_fn,
         _normalize_detect_loops,
+        _stats_to_telemetry,
+        compute_step_telemetry,
     )
 
     n_items = len(images_per_item)
@@ -385,6 +388,9 @@ def rolling_multimodal_generate(
         pending_meta.append((i, p_ids, v_spans, int(rope_delta), r_cos[0], r_sin[0]))
 
     ans_all: list[list[int]] = [[] for _ in range(n_items)]
+    tels_all: list[list[dict[str, float]] | None] = [
+        ([] if collect_telemetry else None) for _ in range(n_items)
+    ]
     hit_eos_all = [False] * n_items
     hit_max_all = [False] * n_items
     evicted_loop_all: list[tuple[int, int] | None] = [None] * n_items
@@ -548,15 +554,32 @@ def rolling_multimodal_generate(
             logits0 = lm.project_logits(last_h)[:, 0, :]
             if vocab_remap is None and int(logits0.shape[-1]) > vocab_n:
                 logits0 = logits0[:, :vocab_n]
-            idx0_mx = gpu_argmax_nan(logits0)
-            mx.eval(idx0_mx)  # guard: allow-eval
-            idx0 = int(idx0_mx.tolist()[0])  # guard: allow-sync
-            if 0 <= idx0 < vocab_n:
-                first_tok = int(new_to_old[idx0])
+            first_tel: dict[str, float] | None = None
+            if collect_telemetry:
+                idx0_mx, stats0_mx = gpu_argmax_conf(logits0)
+                mx.eval(idx0_mx, stats0_mx)  # guard: allow-eval
+                idx0 = int(idx0_mx.tolist()[0])  # guard: allow-sync
+                s0_row = stats0_mx.tolist()[0]  # guard: allow-sync
+                if 0 <= idx0 < vocab_n:
+                    first_tok = int(new_to_old[idx0])
+                    first_tel = _stats_to_telemetry(s0_row[0], s0_row[1], s0_row[2])
+                else:
+                    row_f32 = logits0[0].astype(mx.float32)  # guard: allow-fp32
+                    mx.eval(row_f32)  # guard: allow-eval
+                    row_np = np.asarray(row_f32)  # guard: allow-sync
+                    fb_idx = safe_argmax_1d(row_np)
+                    first_tok = int(new_to_old[fb_idx])
+                    first_tel = compute_step_telemetry(row_np, fb_idx)
             else:
-                row_f32 = logits0[0].astype(mx.float32)  # guard: allow-fp32
-                mx.eval(row_f32)  # guard: allow-eval
-                first_tok = int(new_to_old[safe_argmax_1d(np.asarray(row_f32))])  # guard: allow-sync
+                idx0_mx = gpu_argmax_nan(logits0)
+                mx.eval(idx0_mx)  # guard: allow-eval
+                idx0 = int(idx0_mx.tolist()[0])  # guard: allow-sync
+                if 0 <= idx0 < vocab_n:
+                    first_tok = int(new_to_old[idx0])
+                else:
+                    row_f32 = logits0[0].astype(mx.float32)  # guard: allow-fp32
+                    mx.eval(row_f32)  # guard: allow-eval
+                    first_tok = int(new_to_old[safe_argmax_1d(np.asarray(row_f32))])  # guard: allow-sync
 
             scatter_single_item_cache_into_slot(
                 active_cache,
@@ -584,6 +607,8 @@ def rolling_multimodal_generate(
                 slot_kv_len[slot_r] = 0
             else:
                 ans_all[orig_i].append(first_tok)
+                if first_tel is not None and tels_all[orig_i] is not None:
+                    tels_all[orig_i].append(first_tel)  # type: ignore[union-attr]
                 if len(ans_all[orig_i]) >= max_tokens:
                     hit_max_all[orig_i] = True
                     slot_done[slot_r] = True
@@ -713,11 +738,19 @@ def rolling_multimodal_generate(
             if vocab_remap is None and int(logits_step.shape[-1]) > vocab_n:
                 logits_step = logits_step[:, :, :vocab_n]
             flat_logits = logits_step.reshape(cur_b * l_q, int(logits_step.shape[-1]))
-            flat_idx_mx = gpu_argmax_nan(flat_logits)
-            mx.eval(flat_idx_mx)  # guard: allow-eval
-            flat_idxs = flat_idx_mx.tolist()  # guard: allow-sync
+            if collect_telemetry:
+                flat_idx_mx, flat_stats_mx = gpu_argmax_conf(flat_logits)
+                mx.eval(flat_idx_mx, flat_stats_mx)  # guard: allow-eval
+                flat_idxs = flat_idx_mx.tolist()  # guard: allow-sync
+                flat_stats: list[list[float]] | None = flat_stats_mx.tolist()  # guard: allow-sync
+            else:
+                flat_idx_mx = gpu_argmax_nan(flat_logits)
+                mx.eval(flat_idx_mx)  # guard: allow-eval
+                flat_idxs = flat_idx_mx.tolist()  # guard: allow-sync
+                flat_stats = None
 
             tok_step_np = np.empty((cur_b, l_q), dtype=np.int32)
+            fb_tel_map: dict[tuple[int, int], dict[str, float]] = {}
             for r_i in range(cur_b):
                 if slot_done[r_i]:
                     continue
@@ -728,7 +761,19 @@ def rolling_multimodal_generate(
                     else:
                         row_f32 = logits_step[r_i, q_i].astype(mx.float32)  # guard: allow-fp32
                         mx.eval(row_f32)  # guard: allow-eval
-                        tok_step_np[r_i, q_i] = int(new_to_old[safe_argmax_1d(np.asarray(row_f32))])  # guard: allow-sync
+                        row_np = np.asarray(row_f32)  # guard: allow-sync
+                        fb_idx = safe_argmax_1d(row_np)
+                        tok_step_np[r_i, q_i] = int(new_to_old[fb_idx])
+                        if collect_telemetry:
+                            fb_tel_map[(r_i, q_i)] = compute_step_telemetry(row_np, fb_idx)
+
+            def _step_tel(r_i: int, q_i: int) -> dict[str, float]:
+                fb = fb_tel_map.get((r_i, q_i))
+                if fb is not None:
+                    return fb
+                assert flat_stats is not None
+                s_row = flat_stats[r_i * l_q + q_i]
+                return _stats_to_telemetry(s_row[0], s_row[1], s_row[2])
 
             n_acc = [0] * cur_b
             if k_max > 0:
@@ -742,28 +787,28 @@ def rolling_multimodal_generate(
                     if k_r > 0:
                         drafted_all[orig_i] += k_r
                         verify_passes_all[orig_i] += 1
-                    emitted_r: list[int] = []
+                    emitted_r: list[tuple[int, int]] = []
                     consumed_r = 0
                     for idx_d in range(k_r):
                         target_tok = int(tok_step_np[r, idx_d])
                         consumed_r = idx_d + 1
                         if target_tok == int(d_r[idx_d]):
-                            emitted_r.append(target_tok)
+                            emitted_r.append((target_tok, idx_d))
                             if target_tok in stop_ids:
                                 break
                         else:
-                            emitted_r.append(target_tok)
+                            emitted_r.append((target_tok, idx_d))
                             break
                     else:
                         bonus_tok = int(tok_step_np[r, k_r])
-                        emitted_r.append(bonus_tok)
+                        emitted_r.append((bonus_tok, k_r))
                         consumed_r = k_r + 1
 
                     if k_r > 0:
                         accepted_all[orig_i] += max(0, consumed_r - 1)
 
                     next_pending: list[int] = []
-                    for etok in emitted_r:
+                    for etok, q_pos in emitted_r:
                         if etok in stop_ids:
                             hit_eos_all[orig_i] = True
                             slot_done[r] = True
@@ -773,6 +818,8 @@ def rolling_multimodal_generate(
                             slot_done[r] = True
                             break
                         ans_all[orig_i].append(etok)
+                        if collect_telemetry and tels_all[orig_i] is not None:
+                            tels_all[orig_i].append(_step_tel(r, q_pos))  # type: ignore[union-attr]
                         next_pending = [etok]
 
                     if slot_done[r] or len(ans_all[orig_i]) >= max_tokens:
@@ -813,6 +860,8 @@ def rolling_multimodal_generate(
                         n_acc[r] = 0
                     else:
                         ans_all[orig_i].append(nxt_tok)
+                        if collect_telemetry and tels_all[orig_i] is not None:
+                            tels_all[orig_i].append(_step_tel(r, 0))  # type: ignore[union-attr]
                         if len(ans_all[orig_i]) >= max_tokens:
                             hit_max_all[orig_i] = True
                             slot_done[r] = True
@@ -864,7 +913,7 @@ def rolling_multimodal_generate(
             prefill_ms=pf_ms_item[i],
             decode_ms=dec_ms_item[i],
             image_grids=[vi.grid_thw for vi in item_vins[i]],
-            telemetry=None,
+            telemetry=tels_all[i],
             dropped_visual_tokens=0,
             drafted_tokens=drafted_all[i],
             accepted_draft_tokens=accepted_all[i],

@@ -2375,14 +2375,13 @@ class FastOvisOCREngine:
                         deskew_metas[i] = {"applied": False, "reason": "deskew_error"}
         load_ms_each = ((time.perf_counter() - t_load0) * 1000.0) / max(1, n_items)
 
-        rolling_eligible = bool(
+        can_gpu_conf = bool(
             float(temperature) <= 0.0
             and not strict_md
             and all(sc is None for sc in schema_seq)
             and not eff_loop_breaker
-            and eff_conf_mode != "on"
-            and not eff_drop_white
         )
+        rolling_eligible = bool(can_gpu_conf and not eff_drop_white)
         use_batch_pld = bool(rolling_eligible and spec_req != "off")
 
         need_batch_ane = (
@@ -2660,7 +2659,7 @@ class FastOvisOCREngine:
             max_tokens=tok_cap,
             temperature=temperature,
             repeat_penalty=eff_loop_breaker,
-            collect_telemetry=(eff_conf_mode == "on"),
+            collect_telemetry=(eff_conf_mode == "on" or (eff_conf_mode == "auto" and can_gpu_conf)),
             batch_size=eff_bs,
             kv_step=512,
             kv_i8_resolver=_ovis_kv_i8,
@@ -2977,8 +2976,9 @@ class FastOvisOCREngine:
             if mm_tel:
                 metadata["logprob_confidence"] = summarize_logprob_confidence(
                     [float(step["logprob"]) for step in mm_tel],
-                    probs=[float(step["prob"]) for step in mm_tel],
-                    entropies=[float(step["entropy"]) for step in mm_tel],
+                    probs=[float(step["prob"]) for step in mm_tel] if all("prob" in step for step in mm_tel) else None,
+                    margins=[float(step["margin"]) for step in mm_tel] if all("margin" in step for step in mm_tel) else None,
+                    entropies=[float(step["entropy"]) for step in mm_tel] if all("entropy" in step for step in mm_tel) else None,
                 ).to_dict()
 
             item_total_ms = prep_ms + vision_ms_arr[i] + vit_ms + prefill_ms + dec_ms + post_ms

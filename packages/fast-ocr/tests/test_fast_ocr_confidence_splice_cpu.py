@@ -222,7 +222,7 @@ def test_ovis_engine_confidence_plumbing_b1_and_batched(tmp_path: Path, monkeypa
     finally:
         eng.close()
 
-    # Batched B>=2 keeps collect_telemetry=False in "auto" mode and consumes mm_res.telemetry when "on"
+    # Batched B>=2 enables GPU-scalar collect_telemetry in "auto" & "on" modes and disables it in "off" mode (OCR-5)
     seen_collect: list[bool] = []
 
     def _spy_mm(**kw: Any):
@@ -249,8 +249,13 @@ def test_ovis_engine_confidence_plumbing_b1_and_batched(tmp_path: Path, monkeypa
 
     monkeypatch.setattr("fast_ocr.ovis_engine.batched_multimodal_generate", _spy_mm)
     outs_auto = eng.ocr_images([im, im], batch_size=2)
+    assert seen_collect[-1] is True
+    assert outs_auto[0].metadata["logprob_confidence"]["n_tokens"] == len(tok_hello)
+    assert outs_auto[0].metadata["logprob_confidence"]["mean_logprob"] == pytest.approx(-0.2, abs=1e-6)
+
+    outs_off = eng.ocr_images([im, im], batch_size=2, collect_logprob_confidence="off")
     assert seen_collect[-1] is False
-    assert "logprob_confidence" not in outs_auto[0].metadata
+    assert "logprob_confidence" not in outs_off[0].metadata
 
     outs_on = eng.ocr_images([im, im], batch_size=2, collect_logprob_confidence=True)
     assert seen_collect[-1] is True

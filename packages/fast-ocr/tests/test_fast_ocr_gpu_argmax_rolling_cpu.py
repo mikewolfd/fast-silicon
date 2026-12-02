@@ -262,11 +262,12 @@ def test_ovis_ocr_images_rolling_and_pld_gating_cpu(
     assert captured[-1]["rolling"] == "auto"
     assert captured[-1]["drafters"] is None
 
-    # 3. Non-eligible cases disable rolling cleanly (schema, temperature > 0, drop_white_patches, confidence="on")
-    _ = stub.ocr_images(imgs, pre_analyses=[pre, pre], temperature=0.2, batch_size=8)
-    assert captured[-1]["rolling"] is False and captured[-1]["drafters"] is None
-
+    # 3. collect_logprob_confidence="on" stays on rolling PLD via vectorized gpu_argmax_conf (OCR-5)
     _ = stub.ocr_images(imgs, pre_analyses=[pre, pre], collect_logprob_confidence="on", batch_size=8)
+    assert captured[-1]["rolling"] == "auto" and captured[-1]["drafters"] is not None
+
+    # 4. Non-eligible cases disable rolling cleanly (schema, temperature > 0, drop_white_patches)
+    _ = stub.ocr_images(imgs, pre_analyses=[pre, pre], temperature=0.2, batch_size=8)
     assert captured[-1]["rolling"] is False and captured[-1]["drafters"] is None
 
     _ = stub.ocr_images(imgs, pre_analyses=[pre, pre], drop_white_patches=True, batch_size=8)
