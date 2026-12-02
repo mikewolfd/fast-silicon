@@ -9,6 +9,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from .preprocess import clip_box, strip_invisible
 from .types import MarkdownTableMode, MarkdownValidation, OCRBox, OCRLine
 
 _LIST_BULLET_RE = re.compile(r"^(?:[-*•·]|(?:\d{1,3}|[a-zA-Z])[.)])\s+")
@@ -360,14 +361,104 @@ def canonicalize_markdown(
     return "\n".join(collapsed)
 
 
+def _sanitize_lines_for_order(lines: Sequence[OCRLine]) -> list[OCRLine]:
+    """Strip invisible characters and clamp boxes to `[0, 1]`, dropping empty lines and zero-area boxes."""
+    sanitized: list[OCRLine] = []
+    for ln in lines:
+        cleaned_txt = strip_invisible(ln.text)
+        if not cleaned_txt.strip():
+            continue
+        clipped = clip_box(ln.box)
+        if clipped is None:
+            continue
+        if cleaned_txt == ln.text and clipped == (ln.box.x0, ln.box.y0, ln.box.x1, ln.box.y1):
+            sanitized.append(ln)
+        else:
+            sanitized.append(OCRLine(text=cleaned_txt, confidence=ln.confidence, box=OCRBox(*clipped)))
+    return sanitized
+
+
+def _band_delimited_two_column_order(items: Sequence[OCRLine], med_h: float) -> list[OCRLine] | None:
+    """Order lines in two-column reading order within bands delimited by spanning blocks.
+
+    Returns `None` when the region lacks a clean side-by-side two-column split or when
+    center-crossing blocks overlap left and right rows (e.g. a 3-column middle column).
+    """
+    ordered = sorted(items, key=lambda l: (l.box.y0, l.box.x0))
+    left: list[OCRLine] = []
+    right: list[OCRLine] = []
+    spanning: list[OCRLine] = []
+    for ln in ordered:
+        in_left = ln.box.x1 <= 0.53
+        in_right = ln.box.x0 >= 0.47
+        if in_left and not in_right:
+            left.append(ln)
+        elif in_right and not in_left:
+            right.append(ln)
+        else:
+            spanning.append(ln)
+
+    if len(left) < 3 or len(right) < 3:
+        return None
+
+    # 3-column guard: reject when center-crossing blocks share visual rows with left/right lines
+    # (true spanning banners/headers/footers sit above or below column bands rather than between them).
+    if spanning:
+        row_tol = max(0.006, 0.55 * med_h)
+        overlap_rows = 0
+        for sp in spanning:
+            sp_cy = 0.5 * (sp.box.y0 + sp.box.y1)
+            hits_left = any(abs(0.5 * (l.box.y0 + l.box.y1) - sp_cy) <= row_tol for l in left)
+            hits_right = any(abs(0.5 * (r.box.y0 + r.box.y1) - sp_cy) <= row_tol for r in right)
+            if hits_left and hits_right:
+                overlap_rows += 1
+            elif (hits_left or hits_right) and sp.box.width < 0.45:
+                overlap_rows += 1
+        if overlap_rows >= 2:
+            return None
+
+    spanning_ids = {id(s) for s in spanning}
+    remaining = [ln for ln in ordered if id(ln) not in spanning_ids]
+    result: list[OCRLine] = []
+    side_by_side_left = 0
+    side_by_side_right = 0
+    for boundary in [*spanning, None]:
+        band = [ln for ln in remaining if boundary is None or ln.box.y0 < boundary.box.y0]
+        if band:
+            band_left = [ln for ln in band if ln.box.x1 <= 0.53 and ln.box.x0 < 0.47]
+            band_right = [ln for ln in band if ln.box.x0 >= 0.47 and ln.box.x1 > 0.53]
+            if band_left and band_right:
+                y_ov = min(max(l.box.y1 for l in band_left), max(r.box.y1 for r in band_right)) - max(
+                    min(l.box.y0 for l in band_left), min(r.box.y0 for r in band_right)
+                )
+                if y_ov > 0.0:
+                    side_by_side_left += len(band_left)
+                    side_by_side_right += len(band_right)
+            if band_left:
+                result.extend(ln for row in _group_visual_rows(band_left, med_h) for ln in row)
+            if band_right:
+                result.extend(ln for row in _group_visual_rows(band_right, med_h) for ln in row)
+        band_ids = {id(ln) for ln in band}
+        remaining = [ln for ln in remaining if id(ln) not in band_ids]
+        if boundary is not None:
+            result.append(boundary)
+
+    if side_by_side_left < 3 or side_by_side_right < 3:
+        return None
+    return result
+
+
 def _xy_cut_order(lines: Sequence[OCRLine], *, min_gutter: float = 0.03) -> list[OCRLine]:
-    """Recursively order lines using X/Y projection gutter splits to handle multi-column pages."""
-    items = list(lines)
+    """Order lines via box clamping, vertical gutter recursion, and band-delimited spanning-block 2-column order."""
+    items = _sanitize_lines_for_order(lines)
+    if not items:
+        return []
+    heights = [l.box.height for l in items if l.box.height > 0.0]
+    med_h = float(np.median(heights)) if heights else 0.015
     if len(items) <= 2:
-        med_h = float(np.median([l.box.height for l in items if l.box.height > 0.0])) if items else 0.015
         return [ln for row in _group_visual_rows(items, med_h) for ln in row]
 
-    # 1. Try strong full-height vertical gutter splitting left/right columns
+    # 1. Try strong full-height vertical gutter splitting left/right (and recursive 3+ column) blocks
     min_x = min(l.box.x0 for l in items)
     max_x = max(l.box.x1 for l in items)
     if max_x - min_x > 0.35:
@@ -377,9 +468,10 @@ def _xy_cut_order(lines: Sequence[OCRLine], *, min_gutter: float = 0.03) -> list
             b0 = max(0, min(n_bins - 1, int(l.box.x0 * n_bins)))
             b1 = max(b0 + 1, min(n_bins, math.ceil(l.box.x1 * n_bins)))
             occ[b0:b1] += 1
-        # Search interior [20%, 80%] for widest zero-occupancy gutter
-        lo = int(0.20 * n_bins)
-        hi = int(0.80 * n_bins)
+        # Search interior [15%, 85%] of the active slice [min_x, max_x] for widest zero-occupancy gutter
+        span_x = max_x - min_x
+        lo = max(0, int((min_x + 0.15 * span_x) * n_bins))
+        hi = min(n_bins, math.ceil((max_x - 0.15 * span_x) * n_bins))
         best_start, best_len = -1, 0
         cur_start, cur_len = -1, 0
         for b in range(lo, hi):
@@ -400,9 +492,12 @@ def _xy_cut_order(lines: Sequence[OCRLine], *, min_gutter: float = 0.03) -> list
             if len(left) >= 2 and len(right) >= 2 and len(left) + len(right) == len(items):
                 return _xy_cut_order(left, min_gutter=min_gutter) + _xy_cut_order(right, min_gutter=min_gutter)
 
-    # 2. Try horizontal whitespace split (e.g. full-width heading/footer separating multi-column regions)
-    heights = [l.box.height for l in items if l.box.height > 0.0]
-    med_h = float(np.median(heights)) if heights else 0.015
+    # 2. Try band-delimited spanning-block two-column ordering (handles tight headers/banners/footers)
+    banded = _band_delimited_two_column_order(items, med_h)
+    if banded is not None:
+        return banded
+
+    # 3. Try horizontal whitespace split (e.g. spanning title above 3+ column regions)
     by_y = sorted(items, key=lambda l: (l.box.y0, l.box.x0))
     running_y1 = by_y[0].box.y1
     best_gap = 0.0
@@ -420,7 +515,7 @@ def _xy_cut_order(lines: Sequence[OCRLine], *, min_gutter: float = 0.03) -> list
             by_y[best_split:], min_gutter=min_gutter
         )
 
-    # 3. Leaf region: group into visual rows so horizontal cells on the same row stay left-to-right
+    # 4. Leaf region: group into visual rows so horizontal cells on the same row stay left-to-right
     return [ln for row in _group_visual_rows(items, med_h) for ln in row]
 
 
@@ -490,7 +585,7 @@ def _extract_table_block(rows: Sequence[list[OCRLine]]) -> list[list[str]]:
 
 def synthesize_markdown_from_lines(lines: Sequence[OCRLine]) -> str:
     """Synthesize validly structured GFM Markdown from OCR line boxes in `<0.5 ms` (for ANE Apple Vision)."""
-    clean_lines = [ln for ln in lines if ln.text.strip()]
+    clean_lines = _sanitize_lines_for_order(lines)
     if not clean_lines:
         return ""
 

@@ -24,21 +24,34 @@ from .apple_vision import (
     deskew_document_image,
     normalize_deskew_mode,
 )
-from .markdown_struct import canonicalize_markdown, validate_markdown
+from .markdown_struct import (
+    _band_delimited_two_column_order,
+    _group_visual_rows,
+    _sanitize_lines_for_order,
+    _xy_cut_order,
+    canonicalize_markdown,
+    validate_markdown,
+)
 from .preprocess import (
     DEFAULT_MAX_PDF_PIXELS,
     RenderedPDFPage,
+    check_text_hygiene,
     extract_native_pdf_text,
     load_image,
     normalize_faded_scan_image,
     render_pdf_pages,
     rotate_image_cw,
+    strip_invisible,
     strip_running_headers_footers,
 )
 from .region_router import (
     REGION_CROP_MIN_PIXELS,
     PageSegment,
     RegionKind,
+    _find_vertical_gutter,
+    _is_narrative_prose_line,
+    _row_is_formula_like,
+    _row_is_table_like,
     analyze_digital_pdf_splice,
     extract_escalation_regions,
     merge_region_markdown,
@@ -46,6 +59,7 @@ from .region_router import (
 from .types import (
     MarkdownTableMode,
     OCRBackend,
+    OCRLine,
     OCRResult,
     OCRTimings,
     OutputFormat,
@@ -326,7 +340,7 @@ def _is_likely_native_heading(line: str, *, prev_blank: bool, next_blank: bool) 
 
 def _format_native_pdf_markdown(raw_text: str, *, table_mode: MarkdownTableMode = "gfm") -> str:
     """Apply lightweight heading, list, de-hyphenation, and paragraph preservation to native PDF text."""
-    text = raw_text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    text = strip_invisible(raw_text).replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text:
         return ""
 
@@ -391,6 +405,97 @@ def _format_native_pdf_markdown(raw_text: str, *, table_mode: MarkdownTableMode 
                 out_lines.append("")
         out_lines.extend(blk)
     return canonicalize_markdown("\n".join(out_lines), table_mode=table_mode)
+
+
+def _has_multi_column_native_lines(lines: Sequence[OCRLine]) -> bool:
+    """Return True when sanitized native lines exhibit a genuine multi-column layout."""
+    if len(lines) < 4:
+        return False
+    heights = [ln.box.height for ln in lines if ln.box.height > 0.0]
+    med_h = float(np.median(heights)) if heights else 0.015
+    if _band_delimited_two_column_order(lines, med_h) is not None:
+        return True
+    split_x = _find_vertical_gutter(lines, min_gutter=0.03)
+    if split_x is not None:
+        left = [ln for ln in lines if ln.box.x1 <= split_x + 0.005]
+        right = [ln for ln in lines if ln.box.x0 >= split_x - 0.005]
+        if len(left) >= 2 and len(right) >= 2 and len(left) + len(right) == len(lines):
+            return True
+    return False
+
+
+def _reconstruct_ordered_native_text(lines: Sequence[OCRLine]) -> str:
+    """Join already reading-ordered native lines with blank breaks on column jumps, spanning transitions, and gaps."""
+    ordered = list(lines)
+    if not ordered:
+        return ""
+    heights = [ln.box.height for ln in ordered if ln.box.height > 0.0]
+    med_h = float(np.median(heights)) if heights else 0.015
+    out_lines: list[str] = []
+    prev: OCRLine | None = None
+    for ln in ordered:
+        txt = " ".join(strip_invisible(ln.text).split())
+        if not txt:
+            continue
+        if prev is not None:
+            jumped_col = (ln.box.y0 + 0.05 < prev.box.y0) or (
+                (prev.box.x1 <= 0.53 and ln.box.x0 >= 0.47)
+                or (prev.box.x0 >= 0.47 and ln.box.x1 <= 0.53)
+            )
+            prev_span = prev.box.x0 < 0.47 and prev.box.x1 > 0.53
+            cur_span = ln.box.x0 < 0.47 and ln.box.x1 > 0.53
+            gap_y = ln.box.y0 - prev.box.y1
+            if jumped_col or prev_span != cur_span or gap_y > max(0.012, med_h * 1.15):
+                out_lines.append("")
+        out_lines.append(txt)
+        prev = ln
+    return "\n".join(out_lines)
+
+
+def _is_clean_two_column_native_prose(
+    page: RenderedPDFPage,
+    native_pa: PageAnalysis | None,
+) -> bool:
+    """Return True iff a born-digital page is clean 2-column narrative prose safe for Tier-0 native bypass."""
+    if page.image_count != 0 or native_pa is None or not page.lines:
+        return False
+    if native_pa.escalation_reasons != ("two_column_layout",):
+        return False
+    if native_pa.currency_hits > 2 or native_pa.digit_ratio >= 0.15:
+        return False
+    if not check_text_hygiene(page.native_text, min_alpha_chars=1).is_usable:
+        return False
+
+    clean_lines = _sanitize_lines_for_order(page.lines)
+    if len(clean_lines) < 6:
+        return False
+    heights = [ln.box.height for ln in clean_lines if ln.box.height > 0.0]
+    med_h = float(np.median(heights)) if heights else 0.015
+    if _band_delimited_two_column_order(clean_lines, med_h) is None:
+        return False
+
+    rows = _group_visual_rows(clean_lines, med_h)
+    table_rows = 0
+    for row in rows:
+        if _row_is_formula_like(row):
+            return False
+        if _row_is_table_like(row):
+            table_rows += 1
+    if table_rows >= 2:
+        return False
+
+    left = [ln for ln in clean_lines if ln.box.x1 <= 0.53 and ln.box.x0 < 0.47]
+    right = [ln for ln in clean_lines if ln.box.x0 >= 0.47 and ln.box.x1 > 0.53]
+    if len(left) < 3 or len(right) < 3:
+        return False
+    left_prose = sum(1 for ln in left if _is_narrative_prose_line(ln))
+    right_prose = sum(1 for ln in right if _is_narrative_prose_line(ln))
+    return (
+        left_prose >= 3
+        and right_prose >= 3
+        and left_prose * 2 >= len(left)
+        and right_prose * 2 >= len(right)
+    )
 
 
 def _merge_vision_prepass_timing(result: OCRResult, vision_result: OCRResult | None) -> OCRResult:
@@ -1394,12 +1499,23 @@ class AutoOCRPipeline:
         native_analysis: PageAnalysis | None = None,
     ) -> OCRResult:
         t0 = time.perf_counter()
-        raw_text = page.native_text
+        sanitized_lines = _sanitize_lines_for_order(page.lines) if page.lines else []
+        use_ordered_lines = bool(sanitized_lines) and (
+            (native_analysis is not None and native_analysis.estimated_columns >= 2)
+            or _has_multi_column_native_lines(sanitized_lines)
+        )
+        if use_ordered_lines:
+            ordered_lines = tuple(_xy_cut_order(sanitized_lines))
+            raw_text = _reconstruct_ordered_native_text(ordered_lines)
+        else:
+            ordered_lines = tuple(sanitized_lines)
+            raw_text = strip_invisible(page.native_text)
+        hygiene = check_text_hygiene(raw_text, min_alpha_chars=1)
         validation = None
         if output_format == "markdown":
             rendered = _format_native_pdf_markdown(raw_text, table_mode=table_mode)
             if self.strip_headers_footers and len([ln for ln in rendered.splitlines() if ln.strip()]) >= 3:
-                rendered = strip_running_headers_footers(rendered, vision_lines=page.lines)
+                rendered = strip_running_headers_footers(rendered, vision_lines=ordered_lines)
             validation = validate_markdown(rendered, allow_html_tables=(table_mode == "html"))
         else:
             rendered = raw_text
@@ -1415,9 +1531,13 @@ class AutoOCRPipeline:
             "image_count": page.image_count,
             "path_count": page.path_count,
             "native_garbled_ratio": page.native_garbled_ratio,
+            "native_hygiene_usable": hygiene.is_usable,
+            "native_reading_order_reordered": use_ordered_lines,
             "width_pt": page.width_pt,
             "height_pt": page.height_pt,
         }
+        if not hygiene.is_usable and hygiene.reason is not None:
+            meta["native_hygiene_reason"] = hygiene.reason
         if native_analysis is not None:
             meta["native_estimated_columns"] = int(native_analysis.estimated_columns)
             meta["native_table_score"] = float(native_analysis.table_score)
@@ -1428,6 +1548,7 @@ class AutoOCRPipeline:
             page_index=page.page_index,
             output_format=output_format,
             table_mode=table_mode,
+            lines=ordered_lines,
             markdown_validation=validation,
             timings=OCRTimings(
                 preprocess_ms=inspect_ms,
@@ -1759,7 +1880,12 @@ class AutoOCRPipeline:
             ] = []
             for p in native_pages:
                 eff_chars = p.native_body_char_count if p.native_body_char_count is not None else p.native_char_count
-                is_clean = p.native_control_char_count == 0 and p.native_garbled_ratio < _NATIVE_MAX_GARBLED_RATIO
+                hygiene = check_text_hygiene(p.native_text, min_alpha_chars=1) if eff_chars > 0 else None
+                is_clean = (
+                    p.native_control_char_count == 0
+                    and p.native_garbled_ratio < _NATIVE_MAX_GARBLED_RATIO
+                    and (hygiene is not None and hygiene.is_usable)
+                )
                 native_pa = (
                     analyze_page_from_lines(
                         p.lines,
@@ -1771,6 +1897,8 @@ class AutoOCRPipeline:
                     else None
                 )
                 layout_needs_vlm = bool(native_pa is not None and native_pa.needs_vlm)
+                if layout_needs_vlm and is_clean and _is_clean_two_column_native_prose(p, native_pa):
+                    layout_needs_vlm = False
                 is_dense_outlined_vector = (
                     p.image_count == 0
                     and p.path_count >= _NATIVE_OUTLINED_DENSE_MIN_PATHS
