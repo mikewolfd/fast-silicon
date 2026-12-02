@@ -1,12 +1,16 @@
-"""Deterministic zero-MLX table-alignment and accounting-balance QA for OCR outputs."""
+"""Deterministic zero-MLX table-alignment QA and geometry-anchored truncated-amount recovery."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from html import escape as html_escape
 from html.parser import HTMLParser
 import math
 import re
 from typing import Any, Literal, Sequence
+
+from .preprocess import rotate_box_normalized
+from .types import OCRBox, OCRLine
 
 IssueKind = Literal[
     "heading_with_amount",
@@ -23,6 +27,15 @@ _MONEY_RE = re.compile(
 _INLINE_MONEY_RE = re.compile(
     r"(?<![A-Za-z0-9.])(?P<neg_lead>-)?\$?(?P<num>(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2})(?![A-Za-z0-9.])"
 )
+_VISION_SPACE_DEC_RE = re.compile(
+    r"^\s*(?P<neg>-)?\$?(?P<int>(?:\d{1,3}(?:,\d{3})*|\d+))\s+(?P<frac>\d{2})\s*$"
+)
+_VISION_MISSING_DOT_RE = re.compile(
+    r"^\s*(?P<neg>-)?\$?(?P<digits>(?:\d{1,3}(?:,\d{3})+|\d{4,7}))\s*$"
+)
+_VISION_COMMA_NODOT_RE = re.compile(
+    r"^\s*(?P<neg>-)?\$?(?P<head>\d{1,3}(?:,\d{3})*)(?P<tail>\d{2})\s*$"
+)
 _TOTAL_KEYWORD_RE = re.compile(r"\b(?:sub)?totals?\b", re.IGNORECASE)
 _DATE_TOKEN_RE = re.compile(
     r"^(?:\d{1,2}[-/]\d{1,2}(?:[-/]\d{2,4})?|\d{4}[-/]\d{1,2}[-/]\d{1,2})$"
@@ -38,6 +51,9 @@ _BALANCE_CLOSING_RE = re.compile(
     re.IGNORECASE,
 )
 _GFM_SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
+_HTML_TABLE_BLOCK_RE = re.compile(r"<table\b.*?</table>", re.IGNORECASE | re.DOTALL)
+_HTML_TR_RE = re.compile(r"(<tr\b[^>]*>)(.*?)(</tr>)", re.IGNORECASE | re.DOTALL)
+_HTML_CELL_RE = re.compile(r"<(t[dh])\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -136,6 +152,55 @@ def _extract_inline_money(cell: str) -> float | None:
     return -val if m.group("neg_lead") == "-" else val
 
 
+def _parse_vision_money_token(text: str, *, allow_implied_cents: bool = False) -> float | None:
+    """Parse a right-margin Apple Vision monetary token, tolerating faint dropped decimal dots."""
+    s = " ".join(str(text or "").split()).strip()
+    if not s:
+        return None
+    exact = parse_money_value(s)
+    if exact is not None:
+        return exact
+    # Handle faint decimal dot read as space (e.g. '249 00' -> 249.00, '123 50' -> 123.50).
+    m_sp = _VISION_SPACE_DEC_RE.match(s)
+    if m_sp:
+        raw_int = m_sp.group("int").replace(",", "")
+        try:
+            val = float(f"{raw_int}.{m_sp.group('frac')}")
+        except ValueError:
+            return None
+        if math.isfinite(val):
+            return -val if m_sp.group("neg") == "-" else val
+    if not allow_implied_cents:
+        return None
+    # Handle faint decimal dot omitted entirely (e.g. '24321' -> 243.21, '3749' -> 37.49, '2,85392' -> 2853.92)
+    # strictly when sibling tokens in the same right-hand column confirm 2-decimal accounting format.
+    if "," in s:
+        m_c = _VISION_COMMA_NODOT_RE.match(s)
+        if m_c:
+            head = m_c.group("head").replace(",", "")
+            try:
+                val = float(f"{head}.{m_c.group('tail')}")
+            except ValueError:
+                return None
+            if math.isfinite(val):
+                return -val if m_c.group("neg") == "-" else val
+    m_nd = _VISION_MISSING_DOT_RE.match(s)
+    if m_nd:
+        digits = m_nd.group("digits").replace(",", "")
+        if len(digits) >= 4:
+            try:
+                val = float(f"{digits[:-2]}.{digits[-2:]}")
+            except ValueError:
+                return None
+            if math.isfinite(val):
+                return -val if m_nd.group("neg") == "-" else val
+    return None
+
+
+def _format_money(val: float) -> str:
+    return f"{val:,.2f}"
+
+
 class _HTMLTableExtractor(HTMLParser):
     """Lightweight stdlib HTML `<table>` extractor expanding `colspan` and tracking `<thead>` rows."""
 
@@ -218,7 +283,6 @@ class _HTMLTableExtractor(HTMLParser):
                 self._in_thead = False
             elif t in ("td", "th") and self._in_cell:
                 raw_txt = "".join(self._cell_buf)
-                # Preserve internal line breaks while collapsing horizontal whitespace per line.
                 cleaned_lines = [" ".join(ln.split()) for ln in raw_txt.splitlines()]
                 cell_txt = "\n".join(ln for ln in cleaned_lines if ln).strip()
                 self._cur_row.append(cell_txt)
@@ -305,8 +369,7 @@ def parse_tables_from_text(text: str) -> list[ParsedTable]:
     extractor.feed(text)
     extractor.close()
     tables = list(extractor.tables)
-    # Strip HTML table blocks before scanning for standalone GFM tables so HTML isn't double-counted.
-    stripped = re.sub(r"<table\b.*?</table>", "\n", text, flags=re.IGNORECASE | re.DOTALL)
+    stripped = _HTML_TABLE_BLOCK_RE.sub("\n", text)
     tables.extend(_extract_gfm_tables(stripped))
     return tables
 
@@ -351,7 +414,6 @@ def _row_is_detail_signature(row: Sequence[str], n_cols: int) -> bool:
     c1 = row[1].strip() if n_cols > 1 else ""
     c2 = row[2].strip() if n_cols > 2 else ""
     if _is_date_token(c0):
-        # Date in col 0 accompanied by voucher/code or description in cols 1..n-2.
         if _is_voucher_or_code(c1) or _is_voucher_or_code(c2) or any(c.strip() for c in row[1:-1]):
             return True
     if _VOUCHER_CODE_RE.match(c0) and any(c.strip() for c in row[1:-1]):
@@ -374,17 +436,34 @@ def _row_is_section_heading_candidate(row: Sequence[str], *, is_detail_ledger: b
     digit_cnt = sum(1 for ch in c0 if ch.isdigit())
     if alpha_cnt < 3 or digit_cnt > alpha_cnt // 2:
         return False
-    # Detail ledgers place voucher/code/payee in columns 1..2; section headings leave them blank.
     if row[1].strip() or row[2].strip():
         return False
     return True
 
 
-def _row_is_blank_section_heading(row: Sequence[str], *, is_detail_ledger: bool) -> bool:
-    """Return True when a row is a clean heading-only separator (heading in col 0, all other cells empty)."""
-    if not _row_is_section_heading_candidate(row, is_detail_ledger=is_detail_ledger):
+def _is_inline_summary_group_row(
+    data_rows: Sequence[tuple[str, ...]],
+    local_i: int,
+    money_cols: Sequence[int],
+) -> bool:
+    """Return True when a heading-shaped row is actually the first row of a multi-column summary block.
+
+    Example: `PERSONNEL | | | | PERSONNEL COMPENSATION | 4,945,319.07 | 2,518,063.60` followed directly
+    by `| | | | PERSONNEL BENEFITS | 464.31 | 0.00` (same aligned multi-column summary structure, zero dates).
+    """
+    row = data_rows[local_i]
+    if any(_is_date_token(c) for c in row[1:] if c):
         return False
-    return all(not c.strip() for c in row[1:])
+    row_money_cols = [ci for ci in money_cols if parse_money_value(row[ci]) is not None]
+    if len(row_money_cols) < 2:
+        return False
+    if local_i + 1 >= len(data_rows):
+        return False
+    nxt = data_rows[local_i + 1]
+    if nxt[0].strip():
+        return False
+    nxt_money_cols = [ci for ci in money_cols if parse_money_value(nxt[ci]) is not None]
+    return nxt_money_cols == row_money_cols
 
 
 def _detect_money_columns(rows: Sequence[Sequence[str]], start_idx: int) -> list[int]:
@@ -431,7 +510,6 @@ def _audit_single_table(
             break
         header_rows.append(rows[ri])
         data_start = ri + 1
-    # Also include a secondary sub-header row (no money, no date) immediately after header row when present.
     if data_start > 0 and data_start < len(rows):
         nxt = rows[data_start]
         if (
@@ -451,10 +529,13 @@ def _audit_single_table(
     if not money_cols:
         return issues, 0, 0
 
-    # Classify whether this table contains structured line-item detail rows (date/voucher ledger).
     detail_flags = [_row_is_detail_signature(r, n_cols) for r in data_rows]
     detail_count = sum(1 for f in detail_flags if f)
     is_detail_ledger = detail_count >= 3 and n_cols >= 4
+
+    inline_summary_flags = [
+        _is_inline_summary_group_row(data_rows, i, money_cols) for i in range(len(data_rows))
+    ]
 
     # 1 & 2. Heading-with-amount and detail-missing-amount checks (detail ledgers).
     if is_detail_ledger:
@@ -463,12 +544,22 @@ def _audit_single_table(
             for r, is_d in zip(data_rows, detail_flags)
             if is_d and any(parse_money_value(r[ci]) is not None for ci in money_cols)
         )
-        detail_amt_ratio = detail_with_amt / float(max(1, detail_count))
+        has_any_total_amt = any(
+            _row_has_total_label(r)
+            and (
+                any(parse_money_value(c) is not None for c in r)
+                or any(_extract_inline_money(c) is not None for c in r)
+            )
+            for r in data_rows
+        )
+        # In any financial detail ledger (at least 2 priced detail rows OR a priced subtotal row),
+        # every structured detail row must carry an amount -- even when a whole section loses its
+        # rightmost column due to column-count truncation!
+        check_missing_detail_amts = bool(detail_with_amt >= 2 or has_any_total_amt)
 
         for local_i, row in enumerate(data_rows):
             abs_i = data_start + local_i
-            if _row_is_section_heading_candidate(row, is_detail_ledger=True):
-                # Ignore rows that explicitly carry a TOTAL label in right cells (handled by subtotal check).
+            if _row_is_section_heading_candidate(row, is_detail_ledger=True) and not inline_summary_flags[local_i]:
                 right_has_total = any(_TOTAL_KEYWORD_RE.search(c) for c in row[1:] if c)
                 right_amounts = [
                     parse_money_value(row[ci])
@@ -490,7 +581,7 @@ def _audit_single_table(
                             row_preview=_row_preview(row),
                         )
                     )
-            elif detail_flags[local_i] and detail_amt_ratio >= 0.70:
+            elif detail_flags[local_i] and check_missing_detail_amts:
                 row_amts = [
                     parse_money_value(row[ci])
                     for ci in money_cols
@@ -508,9 +599,9 @@ def _audit_single_table(
                     )
 
     # 3. Vertical subtotal check: sum(preceding section rows) == printed TOTAL/SUBTOTAL row.
-    # Track contiguous section rows cleanly per column (for multi-column summary tables) or rightmost amount (detail ledgers).
     section_rows_money: list[dict[int, float]] = []
     section_rows_rightmost: list[float] = []
+    section_data_row_count = 0
     section_started_cleanly = bool(header_rows)
     prev_was_total = False
 
@@ -520,14 +611,16 @@ def _audit_single_table(
         if is_blank_row:
             section_rows_money.clear()
             section_rows_rightmost.clear()
+            section_data_row_count = 0
             section_started_cleanly = True
             prev_was_total = False
             continue
 
         has_total = _row_has_total_label(row)
-        is_heading_cand = _row_is_section_heading_candidate(row, is_detail_ledger=is_detail_ledger)
-
-        # Also recognize plain heading-only rows in summary tables (text in col 0, all money cols empty).
+        is_heading_cand = (
+            _row_is_section_heading_candidate(row, is_detail_ledger=is_detail_ledger)
+            and not inline_summary_flags[local_i]
+        )
         is_summary_heading = (
             not is_detail_ledger
             and not has_total
@@ -539,6 +632,7 @@ def _audit_single_table(
         if (is_heading_cand or is_summary_heading) and not has_total:
             section_rows_money.clear()
             section_rows_rightmost.clear()
+            section_data_row_count = 0
             section_started_cleanly = True
             prev_was_total = False
             continue
@@ -550,16 +644,14 @@ def _audit_single_table(
                 if v is not None:
                     row_col_amts[ci] = v
             if not row_col_amts:
-                # Fallback for combined cells like `'OTHER SERVICES TOTALS: 19,229.31'`
                 for ci in range(n_cols - 1, -1, -1):
                     v = _extract_inline_money(row[ci])
                     if v is not None:
                         row_col_amts[ci] = v
                         break
 
-            # A printed TOTAL row with zero parseable amounts after detail rows indicates shifted/missing total.
             if not row_col_amts:
-                if len(section_rows_rightmost) >= 2:
+                if section_data_row_count >= 2:
                     issues.append(
                         TableAlignmentIssue(
                             kind="subtotal_mismatch",
@@ -573,14 +665,12 @@ def _audit_single_table(
                     )
                 section_rows_money.clear()
                 section_rows_rightmost.clear()
+                section_data_row_count = 0
                 section_started_cleanly = True
                 prev_was_total = True
                 continue
 
-            # Skip consecutive hierarchical grand-total rows (e.g. OFFICE TOTALS immediately after SECTION TOTALS)
-            # because grand totals often aggregate sections from prior pages.
-            if not prev_was_total and len(section_rows_rightmost) >= 2:
-                # Check multi-column aligned totals if the total row aligns with >= 2 money columns (summary blocks).
+            if not prev_was_total and section_data_row_count >= 2:
                 aligned_cols = [
                     ci
                     for ci in money_cols
@@ -595,7 +685,6 @@ def _audit_single_table(
                         diff = abs(expected_sum - printed_val)
                         if diff <= float(tolerance):
                             continue
-                        # Guard partial top-of-page continuation unless partial non-negative sum exceeds total.
                         all_nonneg = all(v >= -1e-9 for v in col_vals)
                         if section_started_cleanly or (all_nonneg and expected_sum > printed_val + float(tolerance)):
                             all_ok = False
@@ -615,7 +704,6 @@ def _audit_single_table(
                     if all_ok:
                         subtotals_verified += 1
                 else:
-                    # Single-amount detail/section total: take rightmost printed amount (tolerates 1-col horizontal drift).
                     printed_val = row_col_amts[max(row_col_amts)]
                     expected_sum = sum(section_rows_rightmost)
                     diff = abs(expected_sum - printed_val)
@@ -639,11 +727,11 @@ def _audit_single_table(
 
             section_rows_money.clear()
             section_rows_rightmost.clear()
+            section_data_row_count = 0
             section_started_cleanly = True
             prev_was_total = True
             continue
 
-        # Accumulate normal data row amounts into current section.
         row_amts: dict[int, float] = {}
         for ci in money_cols:
             v = parse_money_value(row[ci])
@@ -652,11 +740,15 @@ def _audit_single_table(
         if row_amts:
             section_rows_money.append(row_amts)
             section_rows_rightmost.append(row_amts[max(row_amts)])
+            section_data_row_count += 1
+            prev_was_total = False
+        elif detail_flags[local_i]:
+            # Count structured detail rows even when their amount cell was dropped so a nonzero
+            # printed section TOTAL still detects `sum=0.00 != printed`.
+            section_data_row_count += 1
             prev_was_total = False
 
     # 4. Horizontal accounting-balance check (`opening + sum(adjustments/net) == closing`).
-    # Applies only when table has >= 4 money columns and either explicit balance-grid headers
-    # OR >= 50% of >= 3 multi-amount rows satisfy `sum(amts[:-1]) == amts[-1]`.
     if len(money_cols) >= 4:
         header_blob = " ".join(" ".join(hr) for hr in header_rows)
         has_balance_headers = bool(
@@ -668,7 +760,6 @@ def _audit_single_table(
                 continue
             vals = [parse_money_value(row[ci]) for ci in money_cols]
             present = [v for v in vals if v is not None]
-            # Require at least 4 money values on the row and a present rightmost closing column.
             if len(present) >= 4 and vals[-1] is not None:
                 eligible_rows.append((data_start + local_i, row, present))
 
@@ -735,3 +826,286 @@ def audit_table_alignment(
         subtotals_verified=total_subtotals,
         horizontal_rows_verified=total_horiz,
     )
+
+
+def _norm_anchor_tokens(text: str) -> set[str]:
+    return {t for t in re.findall(r"[a-z0-9]{3,}", str(text or "").lower())}
+
+
+def _cluster_vision_bands(
+    vision_lines: Sequence[OCRLine],
+    *,
+    line_rotation_cw: int = 0,
+) -> list[list[OCRLine]]:
+    """Orient and cluster Apple Vision detections into horizontal reading bands sorted top-to-bottom."""
+    rot = int(line_rotation_cw) % 360
+    oriented: list[OCRLine] = []
+    for ln in vision_lines:
+        txt = str(getattr(ln, "text", "") or "").strip()
+        box = getattr(ln, "box", None)
+        if not txt or box is None:
+            continue
+        rx0, ry0, rx1, ry1 = rotate_box_normalized(
+            (float(box.x0), float(box.y0), float(box.x1), float(box.y1)),
+            rot,
+        )
+        if rx1 <= rx0 or ry1 <= ry0:
+            continue
+        # Drop vertical margin page numbers (e.g. rotated folio stamps along right edge).
+        if (ry1 - ry0) > 1.5 * (rx1 - rx0) and len(txt) <= 4 and txt.isdigit():
+            continue
+        oriented.append(
+            OCRLine(
+                text=txt,
+                box=OCRBox(rx0, ry0, rx1, ry1),
+                confidence=float(getattr(ln, "confidence", 1.0)),
+            )
+        )
+    if not oriented:
+        return []
+
+    heights = sorted(ln.box.height for ln in oriented if ln.box.height > 0.0)
+    med_h = heights[len(heights) // 2] if heights else 0.015
+    y_tol = max(0.006, 0.55 * med_h)
+
+    oriented.sort(key=lambda ln: (0.5 * (ln.box.y0 + ln.box.y1), ln.box.x0))
+    bands: list[list[OCRLine]] = []
+    band_ys: list[float] = []
+    for ln in oriented:
+        cy = 0.5 * (ln.box.y0 + ln.box.y1)
+        if bands and abs(cy - band_ys[-1]) <= y_tol:
+            bands[-1].append(ln)
+            band_ys[-1] = sum(0.5 * (c.box.y0 + c.box.y1) for c in bands[-1]) / float(len(bands[-1]))
+        else:
+            bands.append([ln])
+            band_ys.append(cy)
+    for b in bands:
+        b.sort(key=lambda ln: ln.box.x0)
+    return bands
+
+
+def _extract_band_rightmost_money(
+    band: Sequence[OCRLine],
+    *,
+    allow_implied_cents: bool,
+    min_x0: float = 0.72,
+) -> float | None:
+    for ln in reversed(band):
+        if ln.box.x0 < min_x0:
+            continue
+        val = _parse_vision_money_token(ln.text, allow_implied_cents=allow_implied_cents)
+        if val is not None:
+            return val
+    return None
+
+
+def _match_row_to_vision_band(
+    row: Sequence[str],
+    bands: Sequence[Sequence[OCRLine]],
+    band_blobs: Sequence[str],
+    band_tokens: Sequence[set[str]],
+    *,
+    min_band_idx: int,
+) -> int | None:
+    """Match a truncated detail table row to its unique Vision horizontal Y-band."""
+    vouchers = [c.strip().lower() for c in row[:4] if _VOUCHER_CODE_RE.match(c.strip())]
+    dates = [c.strip().lower() for c in row if _is_date_token(c.strip())]
+    row_toks = _norm_anchor_tokens(" ".join(row))
+
+    best_idx: int | None = None
+    best_score = 0.0
+    for bi in range(max(0, min_band_idx), len(bands)):
+        blob = band_blobs[bi]
+        btoks = band_tokens[bi]
+        score = 0.0
+        for v in vouchers:
+            if v in blob:
+                score += 12.0
+        for d in dates:
+            if d in blob:
+                score += 2.5
+        if row_toks:
+            score += 0.8 * float(len(row_toks & btoks))
+        if score > best_score:
+            best_score = score
+            best_idx = bi
+    if best_idx is None:
+        return None
+    # Require either an exact voucher/ID match (>= 12) or strong multi-date + text agreement (>= 6.5).
+    if best_score < (10.0 if vouchers else 6.5):
+        return None
+    return best_idx
+
+
+def _patch_html_table_block(
+    table_html: str,
+    parsed: ParsedTable,
+    recovered_by_row: dict[int, str],
+) -> str:
+    """Splice recovered rightmost amounts into an HTML `<table>` and keep column counts rectangular."""
+    tr_matches = list(_HTML_TR_RE.finditer(table_html))
+    if len(tr_matches) != len(parsed.rows):
+        return table_html
+
+    base_cols = len(parsed.rows[0])
+    target_cols = base_cols + 1
+
+    # Rebuild the HTML table cleanly row by row, expanding rows from `base_cols` to `target_cols`.
+    pieces: list[str] = []
+    cursor = 0
+    for ri, m in enumerate(tr_matches):
+        pieces.append(table_html[cursor : m.start()])
+        open_tr, inner, close_tr = m.group(1), m.group(2), m.group(3)
+        cell_matches = list(_HTML_CELL_RE.finditer(inner))
+        row = parsed.rows[ri]
+        is_th_row = bool(cell_matches and cell_matches[0].group(1).lower() == "th")
+        tag = "th" if is_th_row else "td"
+        empty_cell = f"<{tag}></{tag}>"
+
+        if ri in recovered_by_row:
+            # Truncated detail row: append recovered rightmost amount cell.
+            amt_cell = f"<{tag}>{html_escape(recovered_by_row[ri])}</{tag}>"
+            new_inner = inner + amt_cell
+        elif len(cell_matches) == base_cols:
+            # Non-truncated row in the same table: insert empty cell to keep columns aligned with `target_cols`.
+            if (
+                base_cols >= 6
+                and _row_is_detail_signature(row, base_cols)
+                and _is_date_token(row[3])
+            ):
+                # Blank-payee detail row (e.g. date|code|voucher|start|end|desc|amt): insert blank payee at col 3.
+                ins_pos = cell_matches[3].start()
+                new_inner = inner[:ins_pos] + empty_cell + inner[ins_pos:]
+            elif row[0].strip() and all(not c.strip() for c in row[1:]):
+                # Heading-only row: append trailing empty cell.
+                new_inner = inner + empty_cell
+            elif base_cols >= 3:
+                # Summary / total row: insert blank cell at col 1 so right-aligned labels and amounts align to rightmost col.
+                ins_pos = cell_matches[1].start()
+                new_inner = inner[:ins_pos] + empty_cell + inner[ins_pos:]
+            else:
+                new_inner = inner + empty_cell
+        else:
+            new_inner = inner
+
+        # Safety pad if row still has fewer cells than target_cols (rare malformed row).
+        cur_cells = len(_HTML_CELL_RE.findall(new_inner))
+        if cur_cells < target_cols:
+            new_inner = new_inner + empty_cell * (target_cols - cur_cells)
+        pieces.append(f"{open_tr}{new_inner}{close_tr}")
+        cursor = m.end()
+    pieces.append(table_html[cursor:])
+    return "".join(pieces)
+
+
+def recover_truncated_table_amounts(
+    text: str,
+    vision_lines: Sequence[OCRLine] | None,
+    *,
+    line_rotation_cw: int = 0,
+    tolerance: float = 0.02,
+) -> tuple[str, dict[str, Any] | None]:
+    """Geometry-anchored zero-MLX recovery for rightmost truncated amount columns in HTML tables.
+
+    Triggers strictly when `audit_table_alignment(text)` detects `detail_missing_amount` rows and
+    `vision_lines` provide unique horizontal Y-band anchor matches (voucher/date/text) with right-margin
+    monetary tokens. Self-verifies by re-running `audit_table_alignment` and accepts ONLY when the
+    recovered table strictly reduces QA issues without introducing new subtotal or heading errors.
+    """
+    if not text or not vision_lines:
+        return text, None
+
+    before = audit_table_alignment(text, tolerance=tolerance)
+    missing_issues = [iss for iss in before.issues if iss.kind == "detail_missing_amount"]
+    if before.ok or not missing_issues:
+        return text, None
+
+    bands = _cluster_vision_bands(vision_lines, line_rotation_cw=line_rotation_cw)
+    if not bands:
+        return text, None
+
+    # Confirm right-margin column actually carries 2-decimal accounting amounts before allowing implied cents.
+    right_tokens = [
+        ln.text for b in bands for ln in b if ln.box.x0 >= 0.78
+    ]
+    exact_money_hits = sum(1 for t in right_tokens if parse_money_value(t) is not None)
+    allow_implied_cents = bool(
+        right_tokens and exact_money_hits >= 3 and (exact_money_hits / float(len(right_tokens))) >= 0.35
+    )
+
+    band_blobs = [" ".join(ln.text for ln in b).lower() for b in bands]
+    band_tokens = [_norm_anchor_tokens(blob) for blob in band_blobs]
+
+    parsed_tables = parse_tables_from_text(text)
+    html_matches = list(_HTML_TABLE_BLOCK_RE.finditer(text))
+    if not html_matches or not parsed_tables:
+        return text, None
+
+    # Map missing row indices per HTML table index.
+    missing_by_table: dict[int, list[int]] = {}
+    for iss in missing_issues:
+        if iss.table_index < len(html_matches) and parsed_tables[iss.table_index].source_format == "html":
+            missing_by_table.setdefault(iss.table_index, []).append(iss.row_index)
+    if not missing_by_table:
+        return text, None
+
+    pieces: list[str] = []
+    cursor = 0
+    total_recovered = 0
+    for ti, m in enumerate(html_matches):
+        pieces.append(text[cursor : m.start()])
+        tbl_html = m.group(0)
+        if ti in missing_by_table:
+            parsed = parsed_tables[ti]
+            row_indices = sorted(set(missing_by_table[ti]))
+            recovered_by_row: dict[int, str] = {}
+            next_min_band = 0
+            for ri in row_indices:
+                if ri < 0 or ri >= len(parsed.rows):
+                    continue
+                bi = _match_row_to_vision_band(
+                    parsed.rows[ri],
+                    bands,
+                    band_blobs,
+                    band_tokens,
+                    min_band_idx=next_min_band,
+                )
+                if bi is None:
+                    continue
+                amt_val = _extract_band_rightmost_money(
+                    bands[bi],
+                    allow_implied_cents=allow_implied_cents,
+                )
+                if amt_val is None:
+                    continue
+                recovered_by_row[ri] = _format_money(amt_val)
+                next_min_band = bi + 1
+            if recovered_by_row:
+                tbl_html = _patch_html_table_block(tbl_html, parsed, recovered_by_row)
+                total_recovered += len(recovered_by_row)
+        pieces.append(tbl_html)
+        cursor = m.end()
+    pieces.append(text[cursor:])
+
+    if total_recovered <= 0:
+        return text, None
+
+    candidate = "".join(pieces)
+    after = audit_table_alignment(candidate, tolerance=tolerance)
+    before_sub_head = sum(
+        1 for iss in before.issues if iss.kind in ("subtotal_mismatch", "heading_with_amount")
+    )
+    after_sub_head = sum(
+        1 for iss in after.issues if iss.kind in ("subtotal_mismatch", "heading_with_amount")
+    )
+    if len(after.issues) >= len(before.issues) or after_sub_head > before_sub_head:
+        return text, None
+
+    return candidate, {
+        "applied": True,
+        "recovered_rows": int(total_recovered),
+        "issues_before": len(before.issues),
+        "issues_after": len(after.issues),
+        "qa_ok_after": bool(after.ok),
+        "subtotals_verified_after": int(after.subtotals_verified),
+    }

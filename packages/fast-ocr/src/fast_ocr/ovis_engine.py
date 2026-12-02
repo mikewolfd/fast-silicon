@@ -74,6 +74,7 @@ from .preprocess import (
     smart_resize_qwen,
     strip_running_headers_footers,
 )
+from .table_qa import recover_truncated_table_amounts
 from .region_router import (
     REGION_CROP_MIN_PIXELS,
     build_ordered_pld_corpus,
@@ -1681,6 +1682,7 @@ class FastOvisOCREngine:
         t_post0 = time.perf_counter()
         raw_text = self.tokenizer.decode(gen_ids, skip_special_tokens=True)
         validation = None
+        table_qa_rec_meta: dict[str, Any] | None = None
         if fmt == "markdown" and schema is None:
             rendered = canonicalize_markdown(raw_text, table_mode=tmode)
             if do_strip_hf:
@@ -1691,6 +1693,15 @@ class FastOvisOCREngine:
                     line_rotation_cw=hf_rot,
                 )
             validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
+            if vision_res is not None and vision_res.lines:
+                rec_rot = (int(rot_cw) - int(vision_res.rotation_applied_cw)) % 360
+                rendered, table_qa_rec_meta = recover_truncated_table_amounts(
+                    rendered,
+                    vision_res.lines,
+                    line_rotation_cw=rec_rot,
+                )
+                if table_qa_rec_meta is not None:
+                    validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
         else:
             rendered = raw_text
         conf_summary = conf_session.finish() if conf_session is not None else None
@@ -1802,6 +1813,8 @@ class FastOvisOCREngine:
             metadata["faded_scan_normalized"] = norm_scan_meta
         if cont_meta is not None:
             metadata["truncation_continuation"] = cont_meta
+        if table_qa_rec_meta is not None:
+            metadata["table_qa_recovery"] = table_qa_rec_meta
         if conf_summary is not None:
             metadata["logprob_confidence"] = conf_summary.to_dict()
         if loop_trim is not None:
@@ -2844,6 +2857,17 @@ class FastOvisOCREngine:
                     if fmt == "markdown" and schema_seq[i] is None and zoom_meta and zoom_meta.get("appended"):
                         validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
 
+            table_qa_rec_meta: dict[str, Any] | None = None
+            if fmt == "markdown" and schema_seq[i] is None and vision_res is not None and vision_res.lines:
+                rec_rot = (int(rot_cws[i]) - int(vision_res.rotation_applied_cw)) % 360
+                rendered, table_qa_rec_meta = recover_truncated_table_amounts(
+                    rendered,
+                    vision_res.lines,
+                    line_rotation_cw=rec_rot,
+                )
+                if table_qa_rec_meta is not None:
+                    validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
+
             grid_thw = list(mm_res.image_grids[0]) if mm_res.image_grids else [1, 0, 0]
             full_vis_toks = (grid_thw[0] * grid_thw[1] * grid_thw[2]) // 4 if len(grid_thw) == 3 else 0
             dropped_vis = int(getattr(mm_res, "dropped_visual_tokens", 0))
@@ -2873,6 +2897,8 @@ class FastOvisOCREngine:
                 metadata["faded_scan_normalized"] = norm_scan_metas[i]
             if cont_meta is not None:
                 metadata["truncation_continuation"] = cont_meta
+            if table_qa_rec_meta is not None:
+                metadata["table_qa_recovery"] = table_qa_rec_meta
             mm_tel = getattr(mm_res, "telemetry", None)
             if mm_tel:
                 metadata["logprob_confidence"] = summarize_logprob_confidence(

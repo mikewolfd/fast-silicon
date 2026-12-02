@@ -62,6 +62,7 @@ from .table_qa import (
     audit_table_alignment,
     parse_money_value,
     parse_tables_from_text,
+    recover_truncated_table_amounts,
 )
 from .region_router import (
     REGION_CROP_MIN_PIXELS,
@@ -155,6 +156,7 @@ __all__ = [
     "parse_money_value",
     "parse_tables_from_text",
     "perspective_deskew_image",
+    "recover_truncated_table_amounts",
     "resolve_ocr_mlx_limits",
     "resolve_ocr_model_dir",
     "resolve_ovis3_local_dir",

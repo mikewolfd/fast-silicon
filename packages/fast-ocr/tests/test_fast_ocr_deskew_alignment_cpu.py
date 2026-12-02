@@ -11,8 +11,14 @@ from PIL import Image, ImageDraw
 import pytest
 
 from fast_ocr.apple_vision import deskew_document_image, is_likely_camera_photo
-from fast_ocr.preprocess import deskew_archival_scan_image, estimate_scan_skew_angle, rotate_image_cw
-from fast_ocr.table_qa import audit_table_alignment, parse_money_value, parse_tables_from_text
+from fast_ocr.preprocess import deskew_archival_scan_image, estimate_scan_skew_angle, rotate_box_normalized, rotate_image_cw
+from fast_ocr.table_qa import (
+    audit_table_alignment,
+    parse_money_value,
+    parse_tables_from_text,
+    recover_truncated_table_amounts,
+)
+from fast_ocr.types import OCRBox, OCRLine
 
 SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 SHARED_SRC_DIR = Path(__file__).resolve().parents[2] / "fast-shared" / "src"
@@ -380,3 +386,238 @@ def test_table_qa_horizontal_balance_and_non_financial_tables() -> None:
     rep_gen = audit_table_alignment(generic_md)
     assert rep_gen.ok is True
     assert rep_gen.issues == ()
+
+
+def test_table_qa_inline_summary_row_and_truncated_column_recovery() -> None:
+    # Single merged 7-column HTML table:
+    # - Row 0 has inline program label + 2 summary money columns (must NOT false-alarm as heading_with_amount!)
+    # - Section 1 (blank payee) fits in 7 columns with valid amounts & subtotal
+    # - Section 2 (with payee) truncates the 8th amount column on all 4 detail rows, while printing TRAVEL TOTALS!
+    truncated_html = """
+    <table>
+      <thead>
+        <tr><th>OPERATIONS</th><th></th><th></th><th></th><th>COMPENSATION</th><th>1,000.00</th><th>500.00</th></tr>
+      </thead>
+      <tbody>
+        <tr><td></td><td></td><td></td><td></td><td>BENEFITS</td><td>200.00</td><td>50.00</td></tr>
+        <tr><td></td><td></td><td></td><td></td><td>SUPPLIES</td><td>50.00</td><td>-10.00</td></tr>
+        <tr><td></td><td></td><td></td><td></td><td>OPERATIONS TOTALS:</td><td>1,250.00</td><td>540.00</td></tr>
+        <tr><td></td><td></td><td></td><td></td><td>GRAND TOTALS:</td><td>2,500.00</td><td>900.00</td></tr>
+        <tr><td>ADMIN</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+        <tr><td>BENEFITS</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+        <tr><td>01-31</td><td>S7</td><td>VCH000101</td><td>01/01/25</td><td>01/31/25</td><td>TRANSIT PASS</td><td>120.00</td></tr>
+        <tr><td>02-28</td><td>S7</td><td>VCH000102</td><td>02/01/25</td><td>02/28/25</td><td>TRANSIT PASS</td><td>130.00</td></tr>
+        <tr><td></td><td></td><td></td><td></td><td></td><td>BENEFITS TOTALS</td><td>250.00</td></tr>
+        <tr><td>TRAVEL</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+        <tr><td>01-14</td><td>P1</td><td>VCH000201</td><td>ACME TRAVEL</td><td>01/04/25</td><td>01/04/25</td><td>AIRFARE</td></tr>
+        <tr><td>01-23</td><td>P1</td><td>VCH000202</td><td>NORTHWIND AIR</td><td>01/15/25</td><td>01/15/25</td><td>AIRFARE</td></tr>
+        <tr><td>02-06</td><td>P1</td><td>VCH000203</td><td>NORTHWIND AIR</td><td>01/22/25</td><td>01/23/25</td><td>LODGING</td></tr>
+        <tr><td>02-14</td><td>P1</td><td>VCH000204</td><td>METRO RAIL</td><td>02/01/25</td><td>02/01/25</td><td>RAIL PASS</td></tr>
+        <tr><td></td><td></td><td></td><td></td><td></td><td>TRAVEL TOTALS:</td><td>736.70</td></tr>
+      </tbody>
+    </table>
+    """
+    before = audit_table_alignment(truncated_html)
+    assert before.ok is False
+    assert before.subtotals_verified == 2
+    kinds = [iss.kind for iss in before.issues]
+    assert "heading_with_amount" not in kinds
+    assert kinds.count("detail_missing_amount") == 4
+    assert kinds.count("subtotal_mismatch") == 1
+
+    # Synthetic upright Vision prepass lines (including faint-dot artifacts: '249 00', '24321', '3749').
+    def _mk_band(y: float, cells: list[tuple[float, float, str]]) -> list[OCRLine]:
+        return [OCRLine(text=t, box=OCRBox(x0, y, x1, y + 0.014), confidence=0.98) for x0, x1, t in cells]
+
+    upright_lines: list[OCRLine] = []
+    upright_lines += _mk_band(0.30, [(0.08, 0.12, "01-31"), (0.14, 0.22, "VCH000101"), (0.89, 0.94, "120.00")])
+    upright_lines += _mk_band(0.33, [(0.08, 0.12, "02-28"), (0.14, 0.22, "VCH000102"), (0.89, 0.94, "130.00")])
+    upright_lines += _mk_band(0.36, [(0.72, 0.85, "BENEFITS TOTALS"), (0.89, 0.94, "250.00")])
+    upright_lines += _mk_band(0.42, [(0.08, 0.12, "01-14"), (0.14, 0.22, "VCH000201"), (0.24, 0.36, "ACME TRAVEL"), (0.89, 0.94, "207.00")])
+    upright_lines += _mk_band(0.45, [(0.08, 0.12, "01-23"), (0.14, 0.22, "VCH000202"), (0.24, 0.36, "NORTHWIND AIR"), (0.89, 0.94, "249 00")])
+    upright_lines += _mk_band(0.48, [(0.08, 0.12, "02-06"), (0.14, 0.22, "VCH000203"), (0.24, 0.36, "NORTHWIND AIR"), (0.89, 0.94, "24321")])
+    upright_lines += _mk_band(0.51, [(0.08, 0.12, "02-14"), (0.14, 0.22, "VCH000204"), (0.24, 0.36, "METRO RAIL"), (0.89, 0.94, "3749")])
+    upright_lines += _mk_band(0.55, [(0.75, 0.85, "TRAVEL TOTALS:"), (0.89, 0.94, "736.70")])
+
+    recovered, rec_meta = recover_truncated_table_amounts(truncated_html, upright_lines, line_rotation_cw=0)
+    assert rec_meta is not None and rec_meta["applied"] is True
+    assert rec_meta["recovered_rows"] == 4
+    assert rec_meta["issues_before"] == 5 and rec_meta["issues_after"] == 0
+    assert rec_meta["qa_ok_after"] is True and rec_meta["subtotals_verified_after"] == 3
+
+    after = audit_table_alignment(recovered)
+    assert after.ok is True and after.subtotals_verified == 3
+    tbl = parse_tables_from_text(recovered)[0]
+    assert all(len(r) == 8 for r in tbl.rows)
+    assert tbl.rows[11][-1] == "207.00"
+    assert tbl.rows[12][-1] == "249.00"
+    assert tbl.rows[13][-1] == "243.21"
+    assert tbl.rows[14][-1] == "37.49"
+
+    # Identical recovery when Vision boxes come from a raw 90-deg sideways scan (`line_rotation_cw=90`).
+    raw_sideways_lines = [
+        OCRLine(
+            text=ln.text,
+            box=OCRBox(*rotate_box_normalized((ln.box.x0, ln.box.y0, ln.box.x1, ln.box.y1), 270)),
+            confidence=ln.confidence,
+        )
+        for ln in upright_lines
+    ]
+    rec_raw, meta_raw = recover_truncated_table_amounts(truncated_html, raw_sideways_lines, line_rotation_cw=90)
+    assert meta_raw is not None and meta_raw["qa_ok_after"] is True
+    assert rec_raw == recovered
+
+    # Already-clean table is a strict no-op.
+    noop_txt, noop_meta = recover_truncated_table_amounts(recovered, upright_lines, line_rotation_cw=0)
+    assert noop_txt is recovered and noop_meta is None
+
+
+def test_ovis_engine_step2_table_qa_recovery_wiring(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise `FastOvisOCREngine.ocr_images` Step 2 recovery wiring on truncated vs clean HTML ledgers."""
+    from typing import Any
+    from tokenizers import Tokenizer
+    from tokenizers.decoders import ByteLevel as ByteLevelDecoder
+    from tokenizers.models import BPE
+    from tokenizers.pre_tokenizers import ByteLevel
+
+    import fast_ocr.ovis_engine as oe
+    from fast_ocr.ovis_engine import FastOvisOCREngine
+    from fast_ocr.types import OCRResult, PageAnalysis
+    from fast_qwen3.multimodal_batch import BatchedMMItemResult
+    from fast_qwen3.tokenizer import FastQwen3Tokenizer
+
+    tok_dir = tmp_path / "tok"
+    tok_dir.mkdir()
+    vocab: dict[str, int] = {ch: i for i, ch in enumerate(sorted(ByteLevel.alphabet()))}
+    for tok in ("<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|image_pad|>"):
+        if tok not in vocab:
+            vocab[tok] = len(vocab)
+    bt = Tokenizer(BPE(vocab=vocab, merges=[]))
+    bt.pre_tokenizer = ByteLevel(add_prefix_space=False)
+    bt.decoder = ByteLevelDecoder(add_prefix_space=False)
+    bt.save(str(tok_dir / "tokenizer.json"))
+    ftok = FastQwen3Tokenizer(tok_dir, full_vocab_size=len(vocab))
+
+    stub_eng = object.__new__(FastOvisOCREngine)
+    stub_eng.model_dir = tok_dir
+    stub_eng.raw_config = {"text_config": {"rope_parameters": {"mrope_section": [11, 11, 10]}}}
+    stub_eng.output_format = "markdown"
+    stub_eng.table_mode = "html"
+    stub_eng.strict_markdown_grammar = False
+    stub_eng.zoom_recover = False
+    stub_eng.crop_margins = False
+    stub_eng.crop_pad_px = 0
+    stub_eng.auto_orient = False
+    stub_eng.adaptive_resolution = False
+    stub_eng.deskew = "off"
+    stub_eng.speculative = "off"
+    stub_eng.draft_k = 4
+    stub_eng.prefill_chunk_size = 512
+    stub_eng.max_tokens = 256
+    stub_eng.loop_breaker = False
+    stub_eng.auto_loop_recover = False
+    stub_eng.strip_headers_footers = False
+    stub_eng.normalize_faded_scans = False
+    stub_eng.continue_on_truncation = False
+    stub_eng.kv_i8 = "auto"
+    stub_eng.gdn_state_mode = "auto"
+    stub_eng.drop_white_patches = False
+    stub_eng.collect_logprob_confidence = "off"
+    stub_eng.image_token_id = vocab["<|image_pad|>"]
+    stub_eng.tokenizer = ftok
+    stub_eng._new_to_old = np.arange(ftok.vocab_size, dtype=np.int32)
+    stub_eng._old_to_new = None
+    stub_eng._vision_prepass = None
+    stub_eng.vision_model = object()  # type: ignore[assignment]
+    stub_eng.lm = type("LM", (), {"vocab_n": ftok.vocab_size, "cfg": type("Cfg", (), {"head_dim": 256})()})()  # type: ignore[assignment]
+
+    truncated_html = (
+        "<table><thead><tr><th>OPERATIONS</th><th></th><th></th><th></th>"
+        "<th>COMPENSATION</th><th>1,000.00</th><th>500.00</th></tr></thead><tbody>"
+        "<tr><td></td><td></td><td></td><td></td><td>BENEFITS</td><td>200.00</td><td>50.00</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td>OPERATIONS TOTALS:</td><td>1,200.00</td><td>550.00</td></tr>"
+        "<tr><td>TRAVEL</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td>01-14</td><td>P1</td><td>VCH000201</td><td>ACME TRAVEL</td><td>01/04/25</td><td>01/04/25</td><td>AIRFARE</td></tr>"
+        "<tr><td>01-23</td><td>P1</td><td>VCH000202</td><td>NORTHWIND AIR</td><td>01/15/25</td><td>01/15/25</td><td>AIRFARE</td></tr>"
+        "<tr><td>02-06</td><td>P1</td><td>VCH000203</td><td>NORTHWIND AIR</td><td>01/22/25</td><td>01/23/25</td><td>LODGING</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>TRAVEL TOTALS:</td><td>450.00</td></tr>"
+        "</tbody></table>"
+    )
+    clean_html = (
+        "<table><thead><tr><th>DATE</th><th>CODE</th><th>VOUCHER</th><th>VENDOR</th><th>AMOUNT</th></tr></thead><tbody>"
+        "<tr><td>TRAVEL</td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td>01-14</td><td>P1</td><td>VCH000301</td><td>ACME</td><td>100.00</td></tr>"
+        "<tr><td>01-15</td><td>P1</td><td>VCH000302</td><td>ACME</td><td>200.00</td></tr>"
+        "<tr><td>01-16</td><td>P1</td><td>VCH000303</td><td>ACME</td><td>50.00</td></tr>"
+        "<tr><td></td><td></td><td></td><td>TRAVEL TOTALS:</td><td>350.00</td></tr>"
+        "</tbody></table>"
+    )
+
+    def _mk_band(y: float, cells: list[tuple[float, float, str]]) -> list[OCRLine]:
+        return [OCRLine(text=t, box=OCRBox(x0, y, x1, y + 0.014), confidence=0.98) for x0, x1, t in cells]
+
+    vis_lines: list[OCRLine] = []
+    vis_lines += _mk_band(0.40, [(0.08, 0.12, "01-14"), (0.14, 0.22, "VCH000201"), (0.24, 0.36, "ACME TRAVEL"), (0.89, 0.94, "100.00")])
+    vis_lines += _mk_band(0.44, [(0.08, 0.12, "01-23"), (0.14, 0.22, "VCH000202"), (0.24, 0.36, "NORTHWIND AIR"), (0.89, 0.94, "150 00")])
+    vis_lines += _mk_band(0.48, [(0.08, 0.12, "02-06"), (0.14, 0.22, "VCH000203"), (0.24, 0.36, "NORTHWIND AIR"), (0.89, 0.94, "200.00")])
+    vis_lines += _mk_band(0.52, [(0.75, 0.85, "TRAVEL TOTALS:"), (0.89, 0.94, "450.00")])
+
+    pa = PageAnalysis(
+        width=600,
+        height=400,
+        line_count=len(vis_lines),
+        char_count=200,
+        digit_ratio=0.3,
+        currency_hits=4,
+        mean_confidence=0.98,
+        low_conf_line_ratio=0.0,
+        median_line_height=0.014,
+        inferred_rotation_cw=0,
+        ink_crop_box_px=None,
+        ink_area_ratio=0.8,
+        estimated_columns=6,
+        table_score=0.9,
+        needs_vlm=True,
+        escalation_reasons=("financial_table",),
+    )
+    pre0 = OCRResult(text="", raw_text="", backend_used="apple-vision:accurate:b3", lines=tuple(vis_lines), analysis=pa)
+    pre1 = OCRResult(text="", raw_text="", backend_used="apple-vision:accurate:b3", lines=tuple(vis_lines), analysis=pa)
+
+    outputs = [truncated_html, clean_html]
+
+    def _fake_mm(**kw: Any):
+        return [
+            BatchedMMItemResult(
+                generated_ids=ftok.encode(outputs[idx], add_special_tokens=False),
+                prompt_tokens=16,
+                hit_eos=True,
+                hit_max_tokens=False,
+                vit_ms=1.0,
+                prefill_ms=1.0,
+                decode_ms=1.0,
+                image_grids=[(1, 4, 4)],
+            )
+            for idx in range(len(kw["images_per_item"]))
+        ], {"waves": 1}
+
+    monkeypatch.setattr(oe, "batched_multimodal_generate", _fake_mm)
+    monkeypatch.setattr(oe.mx, "clear_cache", lambda: None)
+
+    imgs = [Image.new("RGB", (600, 400), (255, 255, 255)), Image.new("RGB", (600, 400), (255, 255, 255))]
+    results = stub_eng.ocr_images(imgs, pre_analyses=[pre0, pre1], table_mode="html")
+    assert len(results) == 2
+
+    # Item 0: truncated 7-col HTML ledger is automatically repaired to 8 cols with QA pass + metadata.
+    r0 = results[0]
+    assert r0.metadata.get("table_qa_recovery", {}).get("applied") is True
+    assert r0.metadata["table_qa_recovery"]["recovered_rows"] == 3
+    assert r0.metadata["table_qa_recovery"]["qa_ok_after"] is True
+    assert r0.markdown_validation is not None and r0.markdown_validation.valid is True
+    assert audit_table_alignment(r0.text).ok is True
+
+    # Item 1: already-clean HTML ledger stays untouched with zero recovery metadata.
+    r1 = results[1]
+    assert "table_qa_recovery" not in r1.metadata
+    assert audit_table_alignment(r1.text).ok is True
+
+
