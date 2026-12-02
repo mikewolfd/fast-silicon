@@ -3174,4 +3174,179 @@ def test_run_vision_batch_parallel_zero_disk_and_pool_reuse_cpu(
     pipe_mod._WORKER_OCR_CACHE.clear()
 
 
+def test_ovis_single_page_vertical_split_pre_recovery_retry_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Single-page ocr_image() catches vertical splits before table_qa_recovery and retries with normalize_faded_scans=False."""
+    import fast_ocr.ovis_engine as oe
+    from fast_ocr.ovis_engine import FastOvisOCREngine
+    from fast_ocr.table_qa import detect_vertical_split_tables, recover_truncated_table_amounts
+    from fast_ocr.types import OCRBox, OCRLine, OCRResult
+
+    split_html = (
+        "<table><thead><tr><th>DATE</th><th>CODE</th><th>VOUCHER</th><th>PAYEE</th>"
+        "<th>START</th><th>END</th><th>AMOUNT</th></tr></thead><tbody>"
+        "<tr><td>01-10</td><td>P1</td><td>VCH000101</td><td>VENDOR A</td><td>01/01/25</td><td>01/05/25</td><td></td></tr>"
+        "<tr><td>01-11</td><td>P1</td><td>VCH000102</td><td>VENDOR B</td><td>01/02/25</td><td>01/06/25</td><td></td></tr>"
+        "<tr><td>01-12</td><td>P1</td><td>VCH000103</td><td>VENDOR C</td><td>01/03/25</td><td>01/07/25</td><td></td></tr>"
+        "<tr><td>01-13</td><td>P1</td><td>VCH000104</td><td>VENDOR D</td><td>01/04/25</td><td>01/08/25</td><td></td></tr>"
+        "</tbody></table>\n\n"
+        "<table><tr><td>SUPPLIES</td><td>100.00</td></tr><tr><td>SERVICES</td><td>200.00</td></tr></table>"
+    )
+    clean_html = (
+        "<table><thead><tr><th>DATE</th><th>CODE</th><th>VOUCHER</th><th>PAYEE</th>"
+        "<th>DESCRIPTION</th><th>AMOUNT</th></tr></thead><tbody>"
+        "<tr><td>01-10</td><td>P1</td><td>VCH000101</td><td>VENDOR A</td><td>SUPPLIES</td><td>100.00</td></tr>"
+        "<tr><td>01-11</td><td>P1</td><td>VCH000102</td><td>VENDOR B</td><td>SERVICES</td><td>200.00</td></tr>"
+        "<tr><td>01-12</td><td>P1</td><td>VCH000103</td><td>VENDOR C</td><td>TRAVEL</td><td>300.00</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td>TOTALS</td><td>600.00</td></tr>"
+        "</tbody></table>"
+    )
+    vision_lines = (
+        OCRLine(text="01-10 P1 VCH000101 VENDOR A", box=OCRBox(0.05, 0.20, 0.70, 0.23), confidence=0.98),
+        OCRLine(text="100.00", box=OCRBox(0.85, 0.20, 0.95, 0.23), confidence=0.98),
+        OCRLine(text="01-11 P1 VCH000102 VENDOR B", box=OCRBox(0.05, 0.26, 0.70, 0.29), confidence=0.98),
+        OCRLine(text="200.00", box=OCRBox(0.85, 0.26, 0.95, 0.29), confidence=0.98),
+        OCRLine(text="01-12 P1 VCH000103 VENDOR C", box=OCRBox(0.05, 0.32, 0.70, 0.35), confidence=0.98),
+        OCRLine(text="300.00", box=OCRBox(0.85, 0.32, 0.95, 0.35), confidence=0.98),
+        OCRLine(text="01-13 P1 VCH000104 VENDOR D", box=OCRBox(0.05, 0.38, 0.70, 0.41), confidence=0.98),
+        OCRLine(text="400.00", box=OCRBox(0.85, 0.38, 0.95, 0.41), confidence=0.98),
+    )
+    # Confirm Vision table_qa_recovery DOES mask post-recovery split detection on this fixture.
+    masked_txt, masked_meta = recover_truncated_table_amounts(split_html, vision_lines)
+    assert masked_meta is not None and detect_vertical_split_tables(masked_txt) == []
+
+    def _next_tok(state: dict[str, int], eos_id: int) -> int:
+        return eos_id if state["attempt_step"] >= 1 else 10
+
+    eng, ftok, _state = _build_stub_ovis_engine(tmp_path, monkeypatch, _next_tok)
+    calls: list[dict[str, Any]] = []
+    orig_ocr_image = FastOvisOCREngine.ocr_image
+
+    def _spy_ocr_image(self: Any, image: Any, *args: Any, **kw: Any) -> OCRResult:
+        calls.append(
+            {
+                "normalize_faded_scans": kw.get("normalize_faded_scans"),
+                "depth": kw.get("_vertical_split_retry_depth", 0),
+            }
+        )
+        return orig_ocr_image(self, image, *args, **kw)
+
+    monkeypatch.setattr(FastOvisOCREngine, "ocr_image", _spy_ocr_image)
+    monkeypatch.setattr(oe, "normalize_faded_scan_image", lambda im: (im, {"applied": True, "p50": 215.0}))
+    monkeypatch.setattr(
+        ftok,
+        "decode",
+        lambda ids, skip_special_tokens=True: split_html if len(calls) == 1 else clean_html,
+    )
+
+    pre_vis = OCRResult(text="", raw_text="", backend_used="apple_vision", lines=vision_lines)
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        im = Image.new("RGB", (64, 64), "white")
+        res = eng.ocr_image(
+            im,
+            output_format="markdown",
+            table_mode="html",
+            crop_margins=False,
+            auto_orient=False,
+            adaptive_resolution=False,
+            deskew="off",
+            normalize_faded_scans=True,
+            pre_analysis=pre_vis,
+            temperature=0.0,
+        )
+    finally:
+        mx.set_default_device(prev_dev)
+
+    assert calls == [
+        {"normalize_faded_scans": True, "depth": 0},
+        {"normalize_faded_scans": False, "depth": 1},
+    ]
+    assert res.metadata["vertical_split_b1_fallback"] is True
+    rec = res.metadata["vertical_split_recovery"]
+    assert rec["retry_variant"] == "b1_no_faded_norm"
+    assert rec["tables_before"] == 2
+    assert rec["tables_after"] == 1
+    assert rec["split_issues_before"] == 1
+    assert rec["split_issues_after"] == 0
+    assert res.raw_text == clean_html
+    assert detect_vertical_split_tables(res.text) == []
+
+
+def test_ovis_vertical_split_retry_and_loop_recovery_never_recurse_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Vertical-split retry hitting loop_recovery stays strictly bounded (no mutual recursion) and preserves normalize_faded_scans."""
+    import fast_ocr.ovis_engine as oe
+    from fast_ocr.ovis_engine import FastOvisOCREngine
+    from fast_ocr.types import OCRResult
+
+    split_html = (
+        "<table><thead><tr><th>DATE</th><th>CODE</th><th>VOUCHER</th><th>PAYEE</th>"
+        "<th>START</th><th>END</th><th>AMOUNT</th></tr></thead><tbody>"
+        "<tr><td>01-10</td><td>P1</td><td>VCH000101</td><td>VENDOR A</td><td>01/01/25</td><td>01/05/25</td><td></td></tr>"
+        "<tr><td>01-11</td><td>P1</td><td>VCH000102</td><td>VENDOR B</td><td>01/02/25</td><td>01/06/25</td><td></td></tr>"
+        "<tr><td>01-12</td><td>P1</td><td>VCH000103</td><td>VENDOR C</td><td>01/03/25</td><td>01/07/25</td><td></td></tr>"
+        "<tr><td>01-13</td><td>P1</td><td>VCH000104</td><td>VENDOR D</td><td>01/04/25</td><td>01/08/25</td><td></td></tr>"
+        "</tbody></table>\n\n"
+        "<table><tr><td>SUPPLIES</td><td>100.00</td></tr><tr><td>SERVICES</td><td>200.00</td></tr></table>"
+    )
+    cycle = list(range(10, 22))
+    calls: list[tuple[bool | None, int, int]] = []
+
+    def _next_tok(state: dict[str, int], eos_id: int) -> int:
+        # Call 1 (vsplit=0, norm=True): emit 1 token -> split_html.
+        # Call 2 (vsplit=1, norm=False): loop to trigger loop_recovery.
+        # Call 3 (vsplit=1, loop=1, norm=False): emit 1 token -> split_html (must NOT re-enter vsplit retry!).
+        if len(calls) == 2:
+            return cycle[state["attempt_step"] % len(cycle)]
+        return eos_id if state["attempt_step"] >= 1 else 10
+
+    eng, ftok, _state = _build_stub_ovis_engine(tmp_path, monkeypatch, _next_tok, eos_alt_logit=-20.0)
+    orig_ocr_image = FastOvisOCREngine.ocr_image
+
+    def _spy_ocr_image(self: Any, image: Any, *args: Any, **kw: Any) -> OCRResult:
+        calls.append(
+            (
+                kw.get("normalize_faded_scans"),
+                int(kw.get("_vertical_split_retry_depth", 0)),
+                int(kw.get("_loop_retry_depth", 0)),
+            )
+        )
+        assert len(calls) <= 4, f"Unbounded recursion detected: {calls}"
+        return orig_ocr_image(self, image, *args, **kw)
+
+    monkeypatch.setattr(FastOvisOCREngine, "ocr_image", _spy_ocr_image)
+    monkeypatch.setattr(oe, "normalize_faded_scan_image", lambda im: (im, {"applied": True, "p50": 215.0}))
+    monkeypatch.setattr(ftok, "decode", lambda ids, skip_special_tokens=True: split_html)
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        im = Image.new("RGB", (64, 64), "white")
+        res = eng.ocr_image(
+            im,
+            output_format="markdown",
+            table_mode="html",
+            crop_margins=False,
+            auto_orient=False,
+            adaptive_resolution=False,
+            deskew="off",
+            normalize_faded_scans=True,
+            auto_loop_recover=True,
+            max_tokens=512,
+            temperature=0.0,
+        )
+    finally:
+        mx.set_default_device(prev_dev)
+
+    # Strictly bounded: initial (True, 0, 0) -> vsplit retry (False, 1, 0) -> loop recovery (False, 1, 1) -> done!
+    assert calls == [(True, 0, 0), (False, 1, 0), (False, 1, 1)]
+    assert "vertical_split_b1_fallback" not in res.metadata
+
+
+
+
 

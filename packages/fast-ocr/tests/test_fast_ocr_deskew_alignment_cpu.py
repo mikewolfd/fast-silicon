@@ -901,6 +901,153 @@ def test_recover_truncated_table_amounts_fills_blank_rightmost_cells_in_place_wi
     assert parsed.rows[5][-1] == "250.50"
 
 
+def test_parse_money_value_space_dot_thousands_and_stacked_cells() -> None:
+    """Space/dot thousands and multi-line stacked cells parse cleanly while ambiguous tokens fail closed."""
+    from fast_ocr.table_qa import parse_cell_money_values
+
+    assert parse_money_value("2 140.56") == pytest.approx(2140.56)
+    assert parse_money_value("1 234 567.89") == pytest.approx(1234567.89)
+    assert parse_money_value("-2 140.56") == pytest.approx(-2140.56)
+    assert parse_money_value("(2 140.56)") == pytest.approx(-2140.56)
+    assert parse_money_value("28.749.98") == pytest.approx(28749.98)
+
+    # Ambiguous / non-thousands / multi-line strings MUST be rejected by single-value parser.
+    for bad in ("35 56", "12 34.56", "0 123.45", "0.100.12", "199.20\n", "199.20\n656.40", r"199.20\n656.40"):
+        assert parse_money_value(bad) is None
+
+    # Multi-line stacked amounts support real newlines, literal `\\n`, and `<br>`.
+    assert parse_cell_money_values("199.20\n1,631.32\n656.40") == pytest.approx((199.20, 1631.32, 656.40))
+    assert parse_cell_money_values(r"199.20\n1,631.32\n656.40") == pytest.approx((199.20, 1631.32, 656.40))
+    assert parse_cell_money_values("22.00<br>10.00") == pytest.approx((22.00, 10.00))
+    assert parse_cell_money_values(r"1 234.56\n2 345.67") == pytest.approx((1234.56, 2345.67))
+    # Any malformed line inside a stacked cell fails closed to ().
+    assert parse_cell_money_values("199.20\n1,631 32") == ()
+    assert parse_cell_money_values(r"199.20\nN/A") == ()
+
+    # Inline total extraction also supports space/dot thousands.
+    from fast_ocr.table_qa import _extract_inline_money
+
+    assert _extract_inline_money("TOTALS: 2 140.56") == pytest.approx(2140.56)
+    assert _extract_inline_money("TOTALS: 28.749.98") == pytest.approx(28749.98)
+
+
+def test_stacked_amounts_space_thousands_and_multiline_parents_never_widen_tables() -> None:
+    """Stacked cells, space-thousands, and multi-line parent rows pass QA without false Vision widening."""
+    from fast_ocr.table_qa import parse_tables_from_text
+    from fast_ocr.types import OCRBox, OCRLine
+
+    clean_html = (
+        "<table><thead><tr><th>DOCUMENT NO.</th><th>DATE POSTED</th><th>PAYEE NAME</th>"
+        "<th>START</th><th>END</th><th>DESCRIPTION</th><th>AMOUNT ($)</th></tr></thead><tbody>"
+        "<tr><td>DOC000101</td><td>10/27/2025</td><td>ALPHA A</td><td>09/24/2025</td><td>09/30/2025</td>"
+        "<td>INCIDENTAL\\nPER DIEM\\nTRANSPORT</td><td>199.20\\n1,631.32\\n656.40</td></tr>"
+        "<tr><td>DOC000102</td><td>11/03/2025</td><td>BETA B</td><td>09/24/2025</td><td>09/24/2025</td>"
+        "<td>TRANSPORT<br>LOCAL</td><td>22.00<br>10.00</td></tr>"
+        "<tr><td>DOC000103</td><td>11/04/2025</td><td>GAMMA C</td><td>09/25/2025</td><td>09/25/2025</td>"
+        "<td>EQUIPMENT</td><td>2 140.56</td></tr>"
+        "<tr><td>DOC000104</td><td>11/05/2025</td><td>DELTA D</td><td>09/20/2025</td><td>09/22/2025</td>"
+        "<td>ITINERARY CITY A TO CITY B</td><td></td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>PER DIEM</td><td>68.22</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>TRANSPORTATION</td><td>63.50</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>TRAVEL TOTALS</td><td>4,791.20</td></tr>"
+        "</tbody></table>"
+    )
+    rep = audit_table_alignment(clean_html)
+    assert rep.ok is True
+    assert rep.subtotals_verified == 1
+
+    vision_lines = [
+        OCRLine(text="DOC000101 10/27/2025 ALPHA A", box=OCRBox(0.05, 0.14, 0.78, 0.17), confidence=0.98),
+        OCRLine(text="199.20", box=OCRBox(0.85, 0.14, 0.95, 0.17), confidence=0.98),
+        OCRLine(text="DOC000103 11/04/2025 GAMMA C", box=OCRBox(0.05, 0.24, 0.78, 0.27), confidence=0.98),
+        OCRLine(text="2,140.56", box=OCRBox(0.85, 0.24, 0.95, 0.27), confidence=0.98),
+        OCRLine(text="DOC000104 11/05/2025 DELTA D", box=OCRBox(0.05, 0.30, 0.78, 0.33), confidence=0.98),
+        OCRLine(text="68.22", box=OCRBox(0.85, 0.30, 0.95, 0.33), confidence=0.98),
+    ]
+    out, meta = recover_truncated_table_amounts(clean_html, vision_lines)
+    assert out is clean_html and meta is None
+
+    # Partially corrupted stacked cell must fail audit transparently AND refuse to widen the 7-col table.
+    partial_html = (
+        "<table><thead><tr><th>DOCUMENT NO.</th><th>DATE POSTED</th><th>PAYEE NAME</th>"
+        "<th>START</th><th>END</th><th>DESCRIPTION</th><th>AMOUNT ($)</th></tr></thead><tbody>"
+        "<tr><td>DOC000101</td><td>10/27/2025</td><td>ALPHA A</td><td>09/24/2025</td><td>09/30/2025</td>"
+        "<td>INCIDENTAL\\nPER DIEM</td><td>199.20\\n1,631 32</td></tr>"
+        "<tr><td>DOC000102</td><td>11/03/2025</td><td>BETA B</td><td>09/24/2025</td><td>09/24/2025</td>"
+        "<td>TRANSPORT</td><td>22.00</td></tr>"
+        "<tr><td>DOC000103</td><td>11/04/2025</td><td>GAMMA C</td><td>09/25/2025</td><td>09/25/2025</td>"
+        "<td>EQUIPMENT</td><td>100.00</td></tr>"
+        "</tbody></table>"
+    )
+    rep_partial = audit_table_alignment(partial_html)
+    assert rep_partial.ok is False
+    assert [iss.kind for iss in rep_partial.issues] == ["detail_missing_amount"]
+    out_p, meta_p = recover_truncated_table_amounts(partial_html, vision_lines)
+    assert out_p is partial_html and meta_p is None
+    assert all(len(r) == 7 for r in parse_tables_from_text(out_p)[0].rows)
+
+    # Genuine missing-amount detail row followed by a blank-amount continuation row or non-TOTAL category subtotal STILL fails.
+    genuine_missing_html = (
+        "<table><thead><tr><th>DOCUMENT NO.</th><th>DATE POSTED</th><th>PAYEE NAME</th>"
+        "<th>START</th><th>END</th><th>DESCRIPTION</th><th>AMOUNT ($)</th></tr></thead><tbody>"
+        "<tr><td>DOC000201</td><td>10/27/2025</td><td>ALPHA A</td><td>09/24/2025</td><td>09/30/2025</td>"
+        "<td>TRANSPORT</td><td>100.00</td></tr>"
+        "<tr><td>DOC000202</td><td>10/28/2025</td><td>BETA B</td><td>09/25/2025</td><td>09/25/2025</td>"
+        "<td>TRANSPORT</td><td>200.00</td></tr>"
+        "<tr><td>DOC000203</td><td>10/29/2025</td><td>GAMMA C</td><td>09/26/2025</td><td>09/26/2025</td>"
+        "<td>TRANSPORT</td><td></td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>TRAVEL CATEGORY</td><td>450.00</td></tr>"
+        "</tbody></table>"
+    )
+    rep_miss = audit_table_alignment(genuine_missing_html)
+    assert rep_miss.ok is False
+    assert any(iss.kind == "detail_missing_amount" and iss.row_index == 3 for iss in rep_miss.issues)
+
+    # Single-line malformed numeric amount (`1,631 32`) must also refuse to widen the 7-col table.
+    single_bad_html = partial_html.replace("199.20\\n1,631 32", "1,631 32")
+    assert audit_table_alignment(single_bad_html).ok is False
+    out_sb, meta_sb = recover_truncated_table_amounts(single_bad_html, vision_lines)
+    assert out_sb is single_bad_html and meta_sb is None
+
+    # 1-child multi-line parent whose single child exceeds prior rows passes when proven by next TOTAL row.
+    one_child_proven_html = (
+        "<table><thead><tr><th>DOCUMENT NO.</th><th>DATE POSTED</th><th>PAYEE NAME</th>"
+        "<th>START</th><th>END</th><th>DESCRIPTION</th><th>AMOUNT ($)</th></tr></thead><tbody>"
+        "<tr><td>DOC000301</td><td>10/27/2025</td><td>ALPHA A</td><td>09/24/2025</td><td>09/24/2025</td><td>TAXI</td><td>20.00</td></tr>"
+        "<tr><td>DOC000302</td><td>10/28/2025</td><td>BETA B</td><td>09/25/2025</td><td>09/25/2025</td><td>PARKING</td><td>15.00</td></tr>"
+        "<tr><td>DOC000303</td><td>10/29/2025</td><td>GAMMA C</td><td>09/26/2025</td><td>09/27/2025</td><td>ITINERARY A TO B</td><td></td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>AIRFARE</td><td>450.00</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>TRAVEL TOTALS</td><td>485.00</td></tr>"
+        "</tbody></table>"
+    )
+    rep_one_child = audit_table_alignment(one_child_proven_html)
+    assert rep_one_child.ok is True and rep_one_child.subtotals_verified == 1
+
+    # Edge-case false-negative guards: 1 prior row before non-TOTAL subtotal, and all-credit negative section.
+    one_prior_missing_html = (
+        "<table><thead><tr><th>DOCUMENT NO.</th><th>DATE POSTED</th><th>PAYEE NAME</th>"
+        "<th>START</th><th>END</th><th>DESCRIPTION</th><th>AMOUNT ($)</th></tr></thead><tbody>"
+        "<tr><td>DOC000401</td><td>10/27/2025</td><td>ALPHA A</td><td>09/24/2025</td><td>09/24/2025</td><td>TRANSPORT</td><td>100.00</td></tr>"
+        "<tr><td>DOC000402</td><td>10/28/2025</td><td>BETA B</td><td>09/25/2025</td><td>09/25/2025</td><td>TRANSPORT</td><td></td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>TRAVEL CATEGORY</td><td>250.00</td></tr>"
+        "<tr><td>DOC000403</td><td>10/29/2025</td><td>GAMMA C</td><td>09/26/2025</td><td>09/26/2025</td><td>OTHER</td><td>50.00</td></tr>"
+        "</tbody></table>"
+    )
+    assert any(iss.kind == "detail_missing_amount" and iss.row_index == 2 for iss in audit_table_alignment(one_prior_missing_html).issues)
+
+    neg_credit_missing_html = (
+        "<table><thead><tr><th>DOCUMENT NO.</th><th>DATE POSTED</th><th>PAYEE NAME</th>"
+        "<th>START</th><th>END</th><th>DESCRIPTION</th><th>AMOUNT ($)</th></tr></thead><tbody>"
+        "<tr><td>DOC000501</td><td>10/27/2025</td><td>ALPHA A</td><td>09/24/2025</td><td>09/24/2025</td><td>REFUND</td><td>-100.00</td></tr>"
+        "<tr><td>DOC000502</td><td>10/28/2025</td><td>BETA B</td><td>09/25/2025</td><td>09/25/2025</td><td>REFUND</td><td>-200.00</td></tr>"
+        "<tr><td>DOC000503</td><td>10/29/2025</td><td>GAMMA C</td><td>09/26/2025</td><td>09/26/2025</td><td>REFUND</td><td></td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>REFUNDS CATEGORY</td><td>-450.00</td></tr>"
+        "</tbody></table>"
+    )
+    assert any(iss.kind == "detail_missing_amount" and iss.row_index == 3 for iss in audit_table_alignment(neg_credit_missing_html).issues)
+
+
+
 
 
 
