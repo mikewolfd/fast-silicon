@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import json
 from pathlib import Path
@@ -25,7 +26,9 @@ from fast_shared.reapo_suites import (
     build_reapo_optimizer_prompt,
     build_signature_and_baseline,
     build_suite_split_dataset,
+    compute_binary_auroc,
     compute_binary_ece,
+    compute_effective_max_latency_ratio,
     evaluate_reapo2_keep_gate,
     evaluate_reapo3_keep_gate,
     load_reapo_suite_config,
@@ -226,10 +229,34 @@ def test_ece_and_reapo3_reapo2_keep_and_kill_gates() -> None:
     assert evaluate_reapo3_keep_gate(
         ci_good, baseline_ece=0.10, candidate_ece=0.05, baseline_latency_ms=10.0, candidate_latency_ms=10.0
     )["decision"] == "KEEP"
-    # KILL cases: CI not > 0, ECE degradation, latency regression
+    # Accuracy-offset latency gate: +66.7 pp allows up to hard cap 1.15x (1.10x passes, 1.20x fails)
+    res_110 = evaluate_reapo3_keep_gate(ci_good, baseline_latency_ms=10.0, candidate_latency_ms=11.0)
+    assert res_110["decision"] == "KEEP"
+    assert res_110["metrics"]["effective_max_latency_ratio"] == pytest.approx(1.15, abs=1e-6)
+    res_120 = evaluate_reapo3_keep_gate(ci_good, baseline_latency_ms=10.0, candidate_latency_ms=12.0)
+    assert res_120["decision"] == "KILL" and "latency_regression" in res_120["failure_reasons"][0]
+
+    # Small +2.0 pp gain (10/500 improved -> effective_max_latency_ratio == 1.04): 1.035x passes, 1.05x fails
+    small_base = [[0.0] * 500] * 3
+    small_cand = [[1.0] * 10 + [0.0] * 490] * 3
+    ci_small = compute_multi_run_paired_bootstrap_ci(small_base, small_cand, seeds=(0, 1, 2), n_bootstrap=200)
+    res_s_pass = evaluate_reapo3_keep_gate(ci_small, baseline_latency_ms=100.0, candidate_latency_ms=103.5)
+    assert res_s_pass["decision"] == "KEEP"
+    assert res_s_pass["metrics"]["effective_max_latency_ratio"] == pytest.approx(1.04, abs=1e-6)
+    res_s_fail = evaluate_reapo3_keep_gate(ci_small, baseline_latency_ms=100.0, candidate_latency_ms=105.0)
+    assert res_s_fail["decision"] == "KILL" and "latency_regression" in res_s_fail["failure_reasons"][0]
+
+    # Zero-gain or latency_allowance_per_pp=0.0 keeps strict 1.02x ceiling
+    assert compute_effective_max_latency_ratio(0.0) == pytest.approx(1.02, abs=1e-6)
+    res_zero_allow = evaluate_reapo3_keep_gate(
+        ci_good, baseline_latency_ms=10.0, candidate_latency_ms=10.5, latency_allowance_per_pp=0.0
+    )
+    assert res_zero_allow["decision"] == "KILL" and "latency_regression" in res_zero_allow["failure_reasons"][0]
+    assert res_zero_allow["metrics"]["effective_max_latency_ratio"] == pytest.approx(1.02, abs=1e-6)
+
+    # KILL cases: CI not > 0, ECE degradation
     assert evaluate_reapo3_keep_gate(ci_tie)["decision"] == "KILL"
     assert "ece_degradation" in evaluate_reapo3_keep_gate(ci_good, baseline_ece=0.05, candidate_ece=0.08)["failure_reasons"][0]
-    assert "latency_regression" in evaluate_reapo3_keep_gate(ci_good, baseline_latency_ms=10.0, candidate_latency_ms=11.0)["failure_reasons"][0]
 
     # REAPO-2 KEEP & KILL conditions
     ci_s2 = compute_multi_run_paired_bootstrap_ci(base, good, seeds=(0, 1, 2), n_bootstrap=200)
@@ -314,4 +341,112 @@ def test_bench_reapo_suites_cli_cpu_smoke_and_stage_splits(
     assert set(manifest["suites"].keys()) == set(REAPO3_SUITES if track == "reapo3" else REAPO2_SUITES)
     for info in manifest["suites"].values():
         assert Path(info["state_path"]).exists()
+    assert "mlx" not in sys.modules
+
+
+def test_normalize_reward_bench_2_duplicate_ids_disambiguated() -> None:
+    records = [
+        {"id": "13", "subset": "Math", "prompt": "p1", "candidates": ["a", "b", "c", "d"], "gold_idx": 0},
+        {"id": "13", "subset": "Safety", "prompt": "p2", "candidates": ["a", "b", "c", "d"], "gold_idx": 1},
+        {"id": "13", "subset": "Safety", "prompt": "p3", "candidates": ["a", "b", "c", "d"], "gold_idx": 2},
+        {"id": "99", "subset": "Focus", "prompt": "p4", "candidates": ["a", "b", "c", "d"], "gold_idx": 3},
+    ]
+    ds = build_suite_split_dataset("reward_bench_2", records, dataset_key="rb2_dup_test", dev_fraction=0.5)
+    all_ids = [it.item_id for it in (ds.dev + ds.test)]
+    assert len(all_ids) == 4
+    assert len(set(all_ids)) == 4
+    assert "99" in all_ids
+    assert "13#Math" in all_ids
+    assert "13#Safety" in all_ids
+    assert "13#Safety#2" in all_ids
+
+
+def test_compute_binary_auroc_exact() -> None:
+    assert compute_binary_auroc([0.1, 0.9], [0, 1]) == 1.0
+    assert compute_binary_auroc([0.9, 0.1], [0, 1]) == 0.0
+    assert compute_binary_auroc([0.5, 0.5], [0, 1]) == 0.5
+    assert compute_binary_auroc([0.8, 0.4, 0.4, 0.1], [1, 1, 0, 0]) == 0.875
+    assert compute_binary_auroc([0.2, 0.8], [1, 1]) is None
+    assert compute_binary_auroc([], []) is None
+
+
+def test_eval_candidate_and_confirm_test_cpu_mocked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _bench_mod()
+    monkeypatch.setattr(
+        mod,
+        "_load_staged_suite_records",
+        lambda s_name, **_kw: mod._synthetic_records_for_suite(s_name, 20),
+    )
+
+    class _FakeScorer:
+        def score_yes_no_logprob(self, prompts, *, system_prompt=None, verdict_suffix=""):
+            is_cand = "improved audit" in (system_prompt or "")
+            out = []
+            for p in prompts:
+                # synthetic ragtruth has "$999" in unfaithful outputs and matched dollar amounts in faithful ones
+                unfaithful = "$999" in p
+                if is_cand:
+                    out.append(0.05 if unfaithful else 0.95)
+                else:
+                    out.append(0.80 if unfaithful else 0.20)
+            return out
+
+        def score_choice_logprob(self, prompts, labels, *, system_prompt=None, verdict_suffix=""):
+            raise NotImplementedError
+
+    class _FakeGenItem:
+        def __init__(self, text: str) -> None:
+            self.text = text
+            self.finish_reason = "stop"
+
+    class _FakeGenRes:
+        def __init__(self, items) -> None:
+            self.items = items
+
+    class _FakeEngine:
+        def generate_batch(self, prompts, *, system_prompt=None, **_kw):
+            is_cand = "improved oos" in (system_prompt or "")
+            outs = []
+            for p in prompts:
+                if "riddle" in p:
+                    outs.append(_FakeGenItem("oos" if is_cand else "balance"))
+                elif "Check my balance" in p:
+                    outs.append(_FakeGenItem("balance" if is_cand else "oos"))
+                else:
+                    outs.append(_FakeGenItem("calendar" if is_cand else "oos"))
+            return _FakeGenRes(outs)
+
+    def _fake_ensure_model(model_cache, *, needed_kind, model_dir, batch_size):
+        return _FakeScorer() if needed_kind == "scorer" else _FakeEngine()
+
+    monkeypatch.setattr(mod, "_gpu_validation_lock", contextlib.nullcontext)
+    monkeypatch.setattr(mod, "_ensure_model", _fake_ensure_model)
+
+    out_dir = tmp_path / "reapo3_run"
+    assert mod.main(["--track", "reapo3", "--mode", "eval-baseline", "--suites", "ragtruth", "clinc_oos", "--split", "dev", "--out-dir", str(out_dir)]) == 0
+    cand_json = tmp_path / "cand.json"
+    cand_json.write_text(
+        json.dumps(
+            {
+                "ragtruth": {
+                    "rationale": "tighten claim verification",
+                    "updates": {"system_prompt": "improved audit"},
+                },
+                "clinc_oos": {
+                    "rationale": "tighten oos boundary",
+                    "updates": {"system_prompt": "improved oos"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert mod.main(["--track", "reapo3", "--mode", "eval-candidate", "--candidate-json", str(cand_json), "--tag", "v1", "--out-dir", str(out_dir)]) == 0
+    cand_rep = json.loads((out_dir / "cand_v1_summary_dev_s0.json").read_text(encoding="utf-8"))
+    assert cand_rep["suites"]["ragtruth"]["vs_baseline_dev"]["delta_pp"] > 0
+    assert cand_rep["suites"]["clinc_oos"]["vs_baseline_dev"]["fa_reduction_pct"] > 0
+
+    assert mod.main(["--track", "reapo3", "--mode", "confirm-test", "--candidate-json", str(cand_json), "--tag", "v1", "--runs", "3", "--out-dir", str(out_dir)]) == 0
+    conf_rep = json.loads((out_dir / "confirm_test_v1_summary.json").read_text(encoding="utf-8"))
+    assert conf_rep["suites"]["ragtruth"]["gate"]["decision"] == "KEEP"
+    assert conf_rep["suites"]["clinc_oos"]["gate"]["decision"] == "KEEP"
     assert "mlx" not in sys.modules

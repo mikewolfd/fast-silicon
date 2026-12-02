@@ -8,6 +8,7 @@ deterministic split, scoring, ECE, KEEP/KILL gate, and Appendix C prompt engine.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 import hashlib
 import json
@@ -174,9 +175,31 @@ def _normalize_suite_records(
     else:
         items_seq = list(raw_records)
 
+    raw_base_ids = [
+        str(raw.get("item_id", raw.get("id", f"{suite_name}:{idx}"))).strip()
+        for idx, raw in enumerate(items_seq)
+    ]
+    raw_counts = Counter(raw_base_ids)
+    seen_ids: set[str] = set()
+
     normalized: list[dict[str, Any]] = []
     for idx, raw in enumerate(items_seq):
-        item_id = str(raw.get("item_id", raw.get("id", f"{suite_name}:{idx}"))).strip()
+        base_id = raw_base_ids[idx]
+        if raw_counts[base_id] == 1 and base_id not in seen_ids:
+            item_id = base_id
+        else:
+            if suite_name == "reward_bench_2":
+                subset_tok = str(raw.get("subset") or "unknown").strip()
+                cand_id = f"{base_id}#{subset_tok}"
+            else:
+                cand_id = base_id
+            if cand_id in seen_ids:
+                suffix_n = 2
+                while f"{cand_id}#{suffix_n}" in seen_ids:
+                    suffix_n += 1
+                cand_id = f"{cand_id}#{suffix_n}"
+            item_id = cand_id
+        seen_ids.add(item_id)
         if suite_name == "ragtruth":
             ctx = str(raw.get("context") or "")
             is_faith = bool(raw.get("is_faithful", raw.get("label", raw.get("reference", 0))))
@@ -615,6 +638,58 @@ def compute_binary_ece(
     return round(ece, 6)
 
 
+def compute_binary_auroc(probs: Sequence[float], labels: Sequence[int]) -> float | None:
+    """Compute exact Mann-Whitney U AUROC with tie-averaged ranks; None if single-class or empty."""
+    if len(probs) != len(labels):
+        raise ValueError(f"Mismatched probs={len(probs)} vs labels={len(labels)}")
+    if not probs:
+        return None
+    p_arr = np.asarray(probs, dtype=np.float64)
+    y_arr = np.asarray(labels, dtype=np.int64)
+    if not np.all(np.isfinite(p_arr)):
+        raise ValueError("All probabilities must be finite")
+    if not np.all((y_arr == 0) | (y_arr == 1)):
+        raise ValueError("All binary labels must be 0 or 1")
+
+    n_pos = int(np.sum(y_arr == 1))
+    n_neg = int(len(y_arr) - n_pos)
+    if n_pos == 0 or n_neg == 0:
+        return None
+
+    order = np.argsort(p_arr, kind="mergesort")
+    sorted_p = p_arr[order]
+    sorted_y = y_arr[order]
+    n_total = len(sorted_p)
+    sum_ranks_pos = 0.0
+    i = 0
+    while i < n_total:
+        j = i + 1
+        while j < n_total and sorted_p[j] == sorted_p[i]:
+            j += 1
+        # 1-based average rank for ties across [i, j)
+        avg_rank = 0.5 * ((i + 1) + j)
+        pos_in_group = int(np.sum(sorted_y[i:j] == 1))
+        if pos_in_group:
+            sum_ranks_pos += avg_rank * pos_in_group
+        i = j
+
+    u_stat = sum_ranks_pos - (n_pos * (n_pos + 1)) / 2.0
+    return round(float(u_stat / float(n_pos * n_neg)), 6)
+
+
+def compute_effective_max_latency_ratio(
+    delta_pp: float,
+    *,
+    max_latency_ratio: float = 1.02,
+    latency_allowance_per_pp: float = 0.01,
+    max_latency_ratio_cap: float = 1.15,
+) -> float:
+    """Compute accuracy-offset max latency ratio (`base + per_pp * max(0, delta_pp)`, capped)."""
+    base_max_lat = float(max_latency_ratio)
+    lat_cap = max(base_max_lat, float(max_latency_ratio_cap))
+    return min(lat_cap, base_max_lat + max(0.0, float(latency_allowance_per_pp)) * max(0.0, float(delta_pp)))
+
+
 def evaluate_reapo3_keep_gate(
     ci_result: MultiRunPairedCI,
     *,
@@ -629,6 +704,8 @@ def evaluate_reapo3_keep_gate(
     min_false_alarm_reduction_pct: float = 15.0,
     max_ece_regression: float = 0.0,
     max_latency_ratio: float = 1.02,
+    latency_allowance_per_pp: float = 0.01,
+    max_latency_ratio_cap: float = 1.15,
     min_runs: int = DEFAULT_MIN_RUNS,
 ) -> dict[str, Any]:
     """Evaluate `fs-uwxb` (REAPO-3) KEEP/KILL gate on held-out multi-run paired CI + calibration/latency."""
@@ -664,11 +741,17 @@ def evaluate_reapo3_keep_gate(
         if ece_delta > float(max_ece_regression) + 1e-12:
             reasons.append(f"ece_degradation:{ece_delta:.6f}>{max_ece_regression}")
 
+    eff_max_lat = compute_effective_max_latency_ratio(
+        delta_pp,
+        max_latency_ratio=max_latency_ratio,
+        latency_allowance_per_pp=latency_allowance_per_pp,
+        max_latency_ratio_cap=max_latency_ratio_cap,
+    )
     lat_ratio: float | None = None
     if baseline_latency_ms is not None and candidate_latency_ms is not None and float(baseline_latency_ms) > 0.0:
         lat_ratio = float(candidate_latency_ms) / float(baseline_latency_ms)
-        if lat_ratio > float(max_latency_ratio) + 1e-12:
-            reasons.append(f"latency_regression:ratio={lat_ratio:.4f}>{max_latency_ratio}")
+        if lat_ratio > eff_max_lat + 1e-12:
+            reasons.append(f"latency_regression:ratio={lat_ratio:.4f}>{eff_max_lat:.4f}")
 
     passed = len(reasons) == 0
     return {
@@ -683,6 +766,7 @@ def evaluate_reapo3_keep_gate(
             "false_alarm_reduction_pct": round(fa_red_pct, 4) if fa_red_pct is not None else None,
             "ece_delta": round(ece_delta, 6) if ece_delta is not None else None,
             "latency_ratio": round(lat_ratio, 6) if lat_ratio is not None else None,
+            "effective_max_latency_ratio": round(eff_max_lat, 6),
         },
     }
 
@@ -838,7 +922,9 @@ __all__ = [
     "build_reapo_optimizer_prompt",
     "build_signature_and_baseline",
     "build_suite_split_dataset",
+    "compute_binary_auroc",
     "compute_binary_ece",
+    "compute_effective_max_latency_ratio",
     "evaluate_reapo2_keep_gate",
     "evaluate_reapo3_keep_gate",
     "load_reapo_suite_config",
