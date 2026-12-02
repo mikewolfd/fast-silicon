@@ -99,6 +99,7 @@ test-cpu: hw-check
 		packages/fast-ocr/tests/test_fast_ocr_rolling_conf_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_rolling_loop_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_vision_ipc_cpu.py \
+		packages/fast-ocr/tests/test_fast_ocr_batch_parity_cpu.py \
 		packages/fast-gemma4/tests/test_per_doc_grammar.py \
 		packages/fast-gemma4/tests/test_packager_cpu.py \
 		packages/fast-gemma4/tests/test_tier1_cpu.py \
