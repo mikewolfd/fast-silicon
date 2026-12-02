@@ -111,6 +111,7 @@ test-cpu: hw-check
 		packages/fast-gemma4/tests/test_v23_track_c_regressions.py \
 		tests/test_setup_all_cpu.py \
 		tests/test_benchmark_suites_cpu.py \
+		tests/test_bench_ocr9_tier2_cpu.py \
 		tests/test_leak_check_cpu.py \
 		-k "not mpp_matmul and not _gpu"; \
 	rc1=$$?; \
