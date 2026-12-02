@@ -5,8 +5,10 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 import glob
 import json
+import math
 from pathlib import Path
 import struct
 from typing import Any
@@ -60,12 +62,75 @@ class Qwen35VisionConfig:
         )
 
 
+_SQRT_2_OVER_PI: float = math.sqrt(2.0 / math.pi)
+_INV_SQRT_2: float = 1.0 / math.sqrt(2.0)
+
+
 def _rotate_half(x: mx.array) -> mx.array:
     half = x.shape[-1] // 2
     return mx.concatenate([-x[..., half:], x[..., :half]], axis=-1)
 
 
-@mx.compile
+@partial(mx.compile, shapeless=True)
+def _apply_vision_rope_qk_split_cs(
+    q0: mx.array,
+    q1: mx.array,
+    k0: mx.array,
+    k1: mx.array,
+    c0: mx.array,
+    c1: mx.array,
+    s0: mx.array,
+    s1: mx.array,
+) -> tuple[mx.array, mx.array]:
+    """Shapeless compiled FP32 2D vision RoPE on pre-split Q/K/cos/sin halves."""
+    orig_dtype = q0.dtype
+    q0f = q0.astype(mx.float32)
+    q1f = q1.astype(mx.float32)
+    k0f = k0.astype(mx.float32)
+    k1f = k1.astype(mx.float32)
+    c0f = c0.astype(mx.float32)
+    c1f = c1.astype(mx.float32)
+    s0f = s0.astype(mx.float32)
+    s1f = s1.astype(mx.float32)
+    q_out = mx.concatenate(
+        [(q0f * c0f - q1f * s0f).astype(orig_dtype), (q1f * c1f + q0f * s1f).astype(orig_dtype)],
+        axis=-1,
+    )
+    k_out = mx.concatenate(
+        [(k0f * c0f - k1f * s0f).astype(orig_dtype), (k1f * c1f + k0f * s1f).astype(orig_dtype)],
+        axis=-1,
+    )
+    return q_out, k_out
+
+
+@partial(mx.compile, shapeless=True)
+def _apply_vision_rope_qk_halves(
+    q0: mx.array,
+    q1: mx.array,
+    k0: mx.array,
+    k1: mx.array,
+    cos_half: mx.array,
+    sin_half: mx.array,
+) -> tuple[mx.array, mx.array]:
+    """Shapeless compiled FP32 2D vision RoPE for duplicated half-width `(cos_half, sin_half)`."""
+    orig_dtype = q0.dtype
+    q0f = q0.astype(mx.float32)
+    q1f = q1.astype(mx.float32)
+    k0f = k0.astype(mx.float32)
+    k1f = k1.astype(mx.float32)
+    cf = cos_half.astype(mx.float32)
+    sf = sin_half.astype(mx.float32)
+    q_out = mx.concatenate(
+        [(q0f * cf - q1f * sf).astype(orig_dtype), (q1f * cf + q0f * sf).astype(orig_dtype)],
+        axis=-1,
+    )
+    k_out = mx.concatenate(
+        [(k0f * cf - k1f * sf).astype(orig_dtype), (k1f * cf + k0f * sf).astype(orig_dtype)],
+        axis=-1,
+    )
+    return q_out, k_out
+
+
 def _apply_vision_rope_qk(
     q: mx.array,
     k: mx.array,
@@ -73,6 +138,19 @@ def _apply_vision_rope_qk(
     sin: mx.array,
 ) -> tuple[mx.array, mx.array]:
     """Compiled FP32 vision 2D rotary embedding for `(1, seq_len, num_heads, head_dim)` Q/K."""
+    hd = int(q.shape[-1])
+    half = hd // 2
+    if half > 0 and (hd % 2) == 0 and int(cos.shape[-1]) == hd and int(sin.shape[-1]) == hd:
+        return _apply_vision_rope_qk_split_cs(
+            q[..., :half],
+            q[..., half:],
+            k[..., :half],
+            k[..., half:],
+            cos[..., :half],
+            cos[..., half:],
+            sin[..., :half],
+            sin[..., half:],
+        )
     orig_dtype = q.dtype
     qf = q.astype(mx.float32)
     kf = k.astype(mx.float32)
@@ -83,8 +161,123 @@ def _apply_vision_rope_qk(
     return q_out.astype(orig_dtype), k_out.astype(orig_dtype)
 
 
+@partial(mx.compile, shapeless=True)
+def _rope_sdpa_halves(
+    q0: mx.array,
+    q1: mx.array,
+    k0: mx.array,
+    k1: mx.array,
+    v: mx.array,
+    cos_half: mx.array,
+    sin_half: mx.array,
+    scale: float,
+) -> mx.array:
+    """Shapeless fused FP32 2D RoPE + SDPA + head-axis swap for `(B, H, L, hd)` attention."""
+    orig_dtype = q0.dtype
+    q0f = q0.astype(mx.float32)
+    q1f = q1.astype(mx.float32)
+    k0f = k0.astype(mx.float32)
+    k1f = k1.astype(mx.float32)
+    cf = cos_half.astype(mx.float32)
+    sf = sin_half.astype(mx.float32)
+    qh = mx.concatenate(
+        [(q0f * cf - q1f * sf).astype(orig_dtype), (q1f * cf + q0f * sf).astype(orig_dtype)],
+        axis=-1,
+    )
+    kh = mx.concatenate(
+        [(k0f * cf - k1f * sf).astype(orig_dtype), (k1f * cf + k0f * sf).astype(orig_dtype)],
+        axis=-1,
+    )
+    return mx.fast.scaled_dot_product_attention(qh, kh, v, scale=scale).swapaxes(1, 2)
+
+
+@partial(mx.compile, shapeless=True)
+def _compiled_post_attn_mlp(
+    x: mx.array,
+    attn_out_2d: mx.array,
+    proj_w: mx.array,
+    proj_b: mx.array,
+    n2_w: mx.array,
+    n2_b: mx.array,
+    fc1_w: mx.array,
+    fc1_b: mx.array,
+    fc2_w: mx.array,
+    fc2_b: mx.array,
+    eps: float,
+) -> mx.array:
+    """Shapeless fused `proj + bias + res1 -> norm2 -> fc1 + bias + gelu_tanh -> fc2 + bias + res2`."""
+    x1 = x + (attn_out_2d @ proj_w.T + proj_b)
+    h2 = mx.fast.layer_norm(x1, n2_w, n2_b, eps)
+    z = h2 @ fc1_w.T + fc1_b
+    g = 0.5 * z * (1.0 + mx.tanh(_SQRT_2_OVER_PI * (z + 0.044715 * z * z * z)))
+    return x1 + (g @ fc2_w.T + fc2_b)
+
+
+@partial(mx.compile, shapeless=True)
+def _compiled_mlp_dense(
+    x: mx.array,
+    fc1_w: mx.array,
+    fc1_b: mx.array,
+    fc2_w: mx.array,
+    fc2_b: mx.array,
+) -> mx.array:
+    """Shapeless fused dense ViT MLP (`fc1 + bias + gelu_tanh -> fc2 + bias`)."""
+    z = x @ fc1_w.T + fc1_b
+    g = 0.5 * z * (1.0 + mx.tanh(_SQRT_2_OVER_PI * (z + 0.044715 * z * z * z)))
+    return g @ fc2_w.T + fc2_b
+
+
+@partial(mx.compile, shapeless=True)
+def _compiled_merger_mlp(
+    h: mx.array,
+    fc1_w: mx.array,
+    fc1_b: mx.array,
+    fc2_w: mx.array,
+    fc2_b: mx.array,
+) -> mx.array:
+    """Shapeless fused dense PatchMerger MLP (`fc1 + bias + exact gelu -> fc2 + bias`)."""
+    z = h @ fc1_w.T + fc1_b
+    g = 0.5 * z * (1.0 + mx.erf(z * _INV_SQRT_2))
+    return g @ fc2_w.T + fc2_b
+
+
+@partial(mx.compile, shapeless=True)
+def _bilinear_pos_embed_sum(
+    pe0: mx.array,
+    pe1: mx.array,
+    pe2: mx.array,
+    pe3: mx.array,
+    w0: mx.array,
+    w1: mx.array,
+    w2: mx.array,
+    w3: mx.array,
+) -> mx.array:
+    """Shapeless fused 4-corner bilinear position embedding weighted sum."""
+    return pe0 * w0 + pe1 * w1 + pe2 * w2 + pe3 * w3
+
+
+def _is_dense_linear_with_bias(mod: nn.Module) -> bool:
+    return type(mod) is nn.Linear and "weight" in mod and "bias" in mod and mod.bias is not None
+
+
+def _is_dense_layernorm(mod: nn.Module) -> bool:
+    return type(mod) is nn.LayerNorm and "weight" in mod and "bias" in mod
+
+
+class _PatchEmbedWeightCache:
+    """Non-dict cache holder so `nn.Module` parameter/dtype walks ignore derived 2D GEMM views."""
+
+    __slots__ = ("src_weight", "src_dtype", "src_shape", "weight_2d")
+
+    def __init__(self) -> None:
+        self.src_weight: mx.array | None = None
+        self.src_dtype: mx.Dtype | None = None
+        self.src_shape: tuple[int, ...] | None = None
+        self.weight_2d: mx.array | None = None
+
+
 class VisionPatchEmbed(nn.Module):
-    """3D spatio-temporal Conv3d patch embedding."""
+    """3D spatio-temporal Conv3d patch embedding with mathematically equivalent 2D GEMM fast path."""
 
     def __init__(self, cfg: Qwen35VisionConfig) -> None:
         super().__init__()
@@ -92,6 +285,7 @@ class VisionPatchEmbed(nn.Module):
         self.temporal_patch_size = int(cfg.temporal_patch_size)
         self.in_channels = int(cfg.in_channels)
         self.hidden_size = int(cfg.hidden_size)
+        self._patch_dim = self.in_channels * self.temporal_patch_size * self.patch_size * self.patch_size
         k = (self.temporal_patch_size, self.patch_size, self.patch_size)
         self.proj = nn.Conv3d(
             self.in_channels,
@@ -100,8 +294,52 @@ class VisionPatchEmbed(nn.Module):
             stride=k,
             bias=True,
         )
+        self._w2d_cache = _PatchEmbedWeightCache()
+
+    def _get_weight_2d(self) -> mx.array | None:
+        proj = self.proj
+        if type(proj) is not nn.Conv3d or "weight" not in proj:
+            return None
+        w = proj.weight
+        expected_shape = (
+            self.hidden_size,
+            self.temporal_patch_size,
+            self.patch_size,
+            self.patch_size,
+            self.in_channels,
+        )
+        if tuple(int(s) for s in w.shape) != expected_shape:
+            return None
+        if tuple(int(s) for s in proj.stride) != (self.temporal_patch_size, self.patch_size, self.patch_size):
+            return None
+        if any(int(p) != 0 for p in proj.padding):
+            return None
+        cache = self._w2d_cache
+        if (
+            cache.src_weight is w
+            and cache.src_dtype == w.dtype
+            and cache.src_shape == expected_shape
+            and cache.weight_2d is not None
+        ):
+            return cache.weight_2d
+        # Convert MLX Conv3d (O, kT, kH, kW, C) -> (O, C, kT, kH, kW) -> (O, patch_dim) matching pixel_values layout.
+        w_2d = w.moveaxis(4, 1).reshape(self.hidden_size, self._patch_dim)
+        contig = getattr(mx, "contiguous", None)
+        if callable(contig):
+            w_2d = contig(w_2d)
+        cache.src_weight = w
+        cache.src_dtype = w.dtype
+        cache.src_shape = expected_shape
+        cache.weight_2d = w_2d
+        return w_2d
 
     def __call__(self, pixel_values: mx.array) -> mx.array:
+        w_2d = self._get_weight_2d()
+        if w_2d is not None:
+            x_flat = pixel_values.reshape(-1, self._patch_dim)
+            if "bias" in self.proj and self.proj.bias is not None:
+                return mx.addmm(self.proj.bias, x_flat, w_2d.T)
+            return x_flat @ w_2d.T
         x = pixel_values.reshape(
             -1,
             self.in_channels,
@@ -126,11 +364,24 @@ class VisionPatchMerger(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         h = self.norm(x).reshape(-1, self.merged_dim)
+        if (
+            _is_dense_linear_with_bias(self.linear_fc1)
+            and _is_dense_linear_with_bias(self.linear_fc2)
+            and type(self.act_fn) is nn.GELU
+            and getattr(self.act_fn, "_approx", "none") == "none"
+        ):
+            return _compiled_merger_mlp(
+                h,
+                self.linear_fc1.weight,
+                self.linear_fc1.bias,
+                self.linear_fc2.weight,
+                self.linear_fc2.bias,
+            )
         return self.linear_fc2(self.act_fn(self.linear_fc1(h)))
 
 
 class VisionAttention(nn.Module):
-    """Per-image ViT attention with uniform-batch single-launch SDPA and variable-length fallback."""
+    """Per-image ViT attention with shapeless fused RoPE+SDPA and equal-length frame batching."""
 
     def __init__(self, dim: int, num_heads: int) -> None:
         super().__init__()
@@ -140,6 +391,85 @@ class VisionAttention(nn.Module):
         self.qkv = nn.Linear(dim, dim * 3, bias=True)
         self.proj = nn.Linear(dim, dim, bias=True)
 
+    def _forward_core(
+        self,
+        x: mx.array,
+        cu_seqlens: list[int],
+        rope_cos: mx.array,
+        rope_sin: mx.array,
+        *,
+        uniform_frame_len: int = 0,
+        rope_cos_half: mx.array | None = None,
+        rope_sin_half: mx.array | None = None,
+        length_groups: tuple[tuple[int, tuple[int, ...]], ...] = (),
+    ) -> mx.array:
+        seq_len = int(x.shape[0])
+        qkv = self.qkv(x)
+        half = self.head_dim // 2
+        cos_h_src = rope_cos_half if rope_cos_half is not None else rope_cos[..., :half]
+        sin_h_src = rope_sin_half if rope_sin_half is not None else rope_sin[..., :half]
+
+        n_frames = len(cu_seqlens) - 1
+        if n_frames <= 1 or (uniform_frame_len > 0 and n_frames * uniform_frame_len == seq_len):
+            b_frames = 1 if n_frames <= 1 else n_frames
+            f_len = seq_len if n_frames <= 1 else uniform_frame_len
+            qkv6 = qkv.reshape(b_frames, f_len, 3, self.num_heads, 2, half)
+            q0 = qkv6[:, :, 0, :, 0, :].swapaxes(1, 2)
+            q1 = qkv6[:, :, 0, :, 1, :].swapaxes(1, 2)
+            k0 = qkv6[:, :, 1, :, 0, :].swapaxes(1, 2)
+            k1 = qkv6[:, :, 1, :, 1, :].swapaxes(1, 2)
+            v = qkv.reshape(b_frames, f_len, 3, self.num_heads, self.head_dim)[:, :, 2, :, :].swapaxes(1, 2)
+            ch = cos_h_src.reshape(b_frames, f_len, 1, half).swapaxes(1, 2)
+            sh = sin_h_src.reshape(b_frames, f_len, 1, half).swapaxes(1, 2)
+            attn_out = _rope_sdpa_halves(q0, q1, k0, k1, v, ch, sh, self.scale)
+            return attn_out.reshape(seq_len, -1)
+
+        qkv6 = qkv.reshape(1, seq_len, 3, self.num_heads, 2, half)
+        q0 = qkv6[:, :, 0, :, 0, :].swapaxes(1, 2)
+        q1 = qkv6[:, :, 0, :, 1, :].swapaxes(1, 2)
+        k0 = qkv6[:, :, 1, :, 0, :].swapaxes(1, 2)
+        k1 = qkv6[:, :, 1, :, 1, :].swapaxes(1, 2)
+        vh = qkv.reshape(1, seq_len, 3, self.num_heads, self.head_dim)[:, :, 2, :, :].swapaxes(1, 2)
+        ch = cos_h_src.reshape(1, seq_len, 1, half).swapaxes(1, 2)
+        sh = sin_h_src.reshape(1, seq_len, 1, half).swapaxes(1, 2)
+        qh, kh = _apply_vision_rope_qk_halves(q0, q1, k0, k1, ch, sh)
+
+        split_pts = cu_seqlens[1:-1]
+        qs = mx.split(qh, split_pts, axis=2)
+        ks = mx.split(kh, split_pts, axis=2)
+        vs = mx.split(vh, split_pts, axis=2)
+
+        eff_groups = length_groups
+        if not eff_groups:
+            by_len: dict[int, list[int]] = {}
+            for f_idx in range(n_frames):
+                fl = cu_seqlens[f_idx + 1] - cu_seqlens[f_idx]
+                by_len.setdefault(fl, []).append(f_idx)
+            if len(by_len) < n_frames:
+                eff_groups = tuple((fl, tuple(idxs)) for fl, idxs in by_len.items())
+
+        if eff_groups:
+            out_parts: list[mx.array | None] = [None] * n_frames
+            for _fl, idxs in eff_groups:
+                if len(idxs) == 1:
+                    i0 = idxs[0]
+                    out_parts[i0] = mx.fast.scaled_dot_product_attention(qs[i0], ks[i0], vs[i0], scale=self.scale)
+                else:
+                    qb = mx.concatenate([qs[i] for i in idxs], axis=0)
+                    kb = mx.concatenate([ks[i] for i in idxs], axis=0)
+                    vb = mx.concatenate([vs[i] for i in idxs], axis=0)
+                    ab = mx.fast.scaled_dot_product_attention(qb, kb, vb, scale=self.scale)
+                    for pos_j, orig_i in enumerate(idxs):
+                        out_parts[orig_i] = ab[pos_j : pos_j + 1]
+            attn_out = mx.concatenate([p for p in out_parts if p is not None], axis=2)
+        else:
+            attn_out = mx.concatenate(
+                [mx.fast.scaled_dot_product_attention(qi, ki, vi, scale=self.scale) for qi, ki, vi in zip(qs, ks, vs)],
+                axis=2,
+            )
+
+        return attn_out[0].transpose(1, 0, 2).reshape(seq_len, -1)
+
     def __call__(
         self,
         x: mx.array,
@@ -148,37 +478,20 @@ class VisionAttention(nn.Module):
         rope_sin: mx.array,
         *,
         uniform_frame_len: int = 0,
+        rope_cos_half: mx.array | None = None,
+        rope_sin_half: mx.array | None = None,
+        length_groups: tuple[tuple[int, tuple[int, ...]], ...] = (),
     ) -> mx.array:
-        seq_len = int(x.shape[0])
-        qkv = self.qkv(x).reshape(seq_len, 3, self.num_heads, self.head_dim).transpose(1, 0, 2, 3)
-        q, k = _apply_vision_rope_qk(qkv[0][None, ...], qkv[1][None, ...], rope_cos, rope_sin)
-        v = qkv[2]
-
-        n_frames = len(cu_seqlens) - 1
-        if n_frames > 1 and uniform_frame_len > 0 and n_frames * uniform_frame_len == seq_len:
-            qb = q[0].reshape(n_frames, uniform_frame_len, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
-            kb = k[0].reshape(n_frames, uniform_frame_len, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
-            vb = v.reshape(n_frames, uniform_frame_len, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
-            attn_b = mx.fast.scaled_dot_product_attention(qb, kb, vb, scale=self.scale)
-            out = attn_b.transpose(0, 2, 1, 3).reshape(seq_len, -1)
-            return self.proj(out)
-
-        qh = q[0].transpose(1, 0, 2)[None, ...]  # (1, H, L, hd)
-        kh = k[0].transpose(1, 0, 2)[None, ...]
-        vh = v.transpose(1, 0, 2)[None, ...]
-        if n_frames <= 1:
-            attn_out = mx.fast.scaled_dot_product_attention(qh, kh, vh, scale=self.scale)
-        else:
-            split_pts = cu_seqlens[1:-1]
-            qs = mx.split(qh, split_pts, axis=2)
-            ks = mx.split(kh, split_pts, axis=2)
-            vs = mx.split(vh, split_pts, axis=2)
-            attn_out = mx.concatenate(
-                [mx.fast.scaled_dot_product_attention(qi, ki, vi, scale=self.scale) for qi, ki, vi in zip(qs, ks, vs)],
-                axis=2,
-            )
-
-        out = attn_out[0].transpose(1, 0, 2).reshape(seq_len, -1)
+        out = self._forward_core(
+            x,
+            cu_seqlens=cu_seqlens,
+            rope_cos=rope_cos,
+            rope_sin=rope_sin,
+            uniform_frame_len=uniform_frame_len,
+            rope_cos_half=rope_cos_half,
+            rope_sin_half=rope_sin_half,
+            length_groups=length_groups,
+        )
         return self.proj(out)
 
 
@@ -192,6 +505,19 @@ class VisionMLP(nn.Module):
         self.act_fn = nn.GELU(approx="tanh")
 
     def __call__(self, x: mx.array) -> mx.array:
+        if (
+            _is_dense_linear_with_bias(self.linear_fc1)
+            and _is_dense_linear_with_bias(self.linear_fc2)
+            and type(self.act_fn) is nn.GELU
+            and getattr(self.act_fn, "_approx", "none") in ("tanh", "precise")
+        ):
+            return _compiled_mlp_dense(
+                x,
+                self.linear_fc1.weight,
+                self.linear_fc1.bias,
+                self.linear_fc2.weight,
+                self.linear_fc2.bias,
+            )
         return self.linear_fc2(self.act_fn(self.linear_fc1(x)))
 
 
@@ -213,14 +539,42 @@ class VisionBlock(nn.Module):
         rope_sin: mx.array,
         *,
         uniform_frame_len: int = 0,
+        rope_cos_half: mx.array | None = None,
+        rope_sin_half: mx.array | None = None,
+        length_groups: tuple[tuple[int, tuple[int, ...]], ...] = (),
     ) -> mx.array:
-        x = x + self.attn(
+        attn_core = self.attn._forward_core(
             self.norm1(x),
             cu_seqlens=cu_seqlens,
             rope_cos=rope_cos,
             rope_sin=rope_sin,
             uniform_frame_len=uniform_frame_len,
+            rope_cos_half=rope_cos_half,
+            rope_sin_half=rope_sin_half,
+            length_groups=length_groups,
         )
+        if (
+            _is_dense_linear_with_bias(self.attn.proj)
+            and _is_dense_layernorm(self.norm2)
+            and _is_dense_linear_with_bias(self.mlp.linear_fc1)
+            and _is_dense_linear_with_bias(self.mlp.linear_fc2)
+            and type(self.mlp.act_fn) is nn.GELU
+            and getattr(self.mlp.act_fn, "_approx", "none") in ("tanh", "precise")
+        ):
+            return _compiled_post_attn_mlp(
+                x,
+                attn_core,
+                self.attn.proj.weight,
+                self.attn.proj.bias,
+                self.norm2.weight,
+                self.norm2.bias,
+                self.mlp.linear_fc1.weight,
+                self.mlp.linear_fc1.bias,
+                self.mlp.linear_fc2.weight,
+                self.mlp.linear_fc2.bias,
+                float(self.norm2.eps),
+            )
+        x = x + self.attn.proj(attn_core)
         return x + self.mlp(self.norm2(x))
 
 
@@ -250,8 +604,11 @@ class _GridGeometryCacheEntry:
     split_offsets: tuple[int, ...]
     rope_cos: mx.array
     rope_sin: mx.array
+    rope_cos_half: mx.array
+    rope_sin_half: mx.array
     cu_seqlens: list[int]
     uniform_frame_len: int
+    length_groups: tuple[tuple[int, tuple[int, ...]], ...] = ()
 
 
 class FastQwen35VisionModel(nn.Module):
@@ -350,14 +707,24 @@ class FastQwen35VisionModel(nn.Module):
 
         pos_ids = np.concatenate(coords_list, axis=0)
         freqs = np.concatenate([freq_table[pos_ids[:, 0]], freq_table[pos_ids[:, 1]]], axis=-1)
-        freqs2 = np.concatenate([freqs, freqs], axis=-1)
-        rope_cos = mx.array(np.cos(freqs2)[None, :, None, :], dtype=mx.float32)
-        rope_sin = mx.array(np.sin(freqs2)[None, :, None, :], dtype=mx.float32)
+        cos_half_np = np.cos(freqs)
+        sin_half_np = np.sin(freqs)
+        rope_cos_half = mx.array(cos_half_np[None, :, None, :], dtype=mx.float32)
+        rope_sin_half = mx.array(sin_half_np[None, :, None, :], dtype=mx.float32)
+        rope_cos = mx.array(np.concatenate([cos_half_np, cos_half_np], axis=-1)[None, :, None, :], dtype=mx.float32)
+        rope_sin = mx.array(np.concatenate([sin_half_np, sin_half_np], axis=-1)[None, :, None, :], dtype=mx.float32)
         uniform_frame_len = (
             frame_lens[0]
             if (len(frame_lens) > 1 and all(fl == frame_lens[0] for fl in frame_lens))
             else 0
         )
+        length_groups: tuple[tuple[int, tuple[int, ...]], ...] = ()
+        if uniform_frame_len == 0 and len(frame_lens) > 1:
+            by_len: dict[int, list[int]] = {}
+            for f_idx, fl in enumerate(frame_lens):
+                by_len.setdefault(fl, []).append(f_idx)
+            if len(by_len) < len(frame_lens):
+                length_groups = tuple((fl, tuple(idxs)) for fl, idxs in by_len.items())
 
         entry = _GridGeometryCacheEntry(
             idx_mx=idx_mx,
@@ -365,8 +732,11 @@ class FastQwen35VisionModel(nn.Module):
             split_offsets=tuple(split_offsets),
             rope_cos=rope_cos,
             rope_sin=rope_sin,
+            rope_cos_half=rope_cos_half,
+            rope_sin_half=rope_sin_half,
             cu_seqlens=cu_seqlens,
             uniform_frame_len=uniform_frame_len,
+            length_groups=length_groups,
         )
         self._grid_cache[cache_key] = entry
         if len(self._grid_cache) > 16:
@@ -384,8 +754,25 @@ class FastQwen35VisionModel(nn.Module):
     ) -> mx.array:
         g_entry = geom or self._get_grid_geometry(grid_thw, self.pos_embed.weight.dtype)
         ms = self.spatial_merge_size
-        pe = self.pos_embed(g_entry.idx_mx) * g_entry.wgt_mx[:, :, None]
-        patch_pe = pe[0] + pe[1] + pe[2] + pe[3]
+        pe = self.pos_embed(g_entry.idx_mx)
+        w = g_entry.wgt_mx[:, :, None]
+        patch_pe = _bilinear_pos_embed_sum(pe[0], pe[1], pe[2], pe[3], w[0], w[1], w[2], w[3])
+        if len(grid_thw) == 1:
+            t_i, h_i, w_i = int(grid_thw[0][0]), int(grid_thw[0][1]), int(grid_thw[0][2])
+            dim = int(patch_pe.shape[-1])
+            if t_i == 1:
+                return (
+                    patch_pe.reshape(h_i // ms, ms, w_i // ms, ms, dim)
+                    .transpose(0, 2, 1, 3, 4)
+                    .reshape(-1, dim)
+                )
+            return (
+                mx.tile(patch_pe, (t_i, 1))
+                .reshape(t_i, h_i // ms, ms, w_i // ms, ms, dim)
+                .transpose(0, 1, 3, 2, 4, 5)
+                .reshape(-1, dim)
+            )
+
         parts = mx.split(patch_pe, list(g_entry.split_offsets), axis=0) if g_entry.split_offsets else [patch_pe]
 
         permuted: list[mx.array] = []
@@ -408,6 +795,9 @@ class FastQwen35VisionModel(nn.Module):
                 rope_cos=geom.rope_cos,
                 rope_sin=geom.rope_sin,
                 uniform_frame_len=geom.uniform_frame_len,
+                rope_cos_half=geom.rope_cos_half,
+                rope_sin_half=geom.rope_sin_half,
+                length_groups=geom.length_groups,
             )
         return self.merger(x)
 
