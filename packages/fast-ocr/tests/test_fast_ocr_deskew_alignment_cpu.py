@@ -725,4 +725,55 @@ def test_sequential_vouchers_never_steal_neighbors_while_ocr_lookalikes_match() 
     assert tbl.rows[4][-1] == "2,113.35"
 
 
+def test_fully_truncated_ledger_without_subtotal_recovers_via_amount_header_and_speck_stripping() -> None:
+    """Detect and recover when every detail row loses its rightmost amount column with no subtotal row."""
+    html = (
+        "<table><thead><tr><th>DATE</th><th>VOUCHER NO.</th><th>PAYEE</th><th>SERVICE DATES</th>"
+        "<th>DESCRIPTION</th><th>YTD AMOUNT</th><th>QUARTERLY AMOUNT</th></tr></thead><tbody>"
+        "<tr><td>OFFICE EXPENSES</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        "<tr><td>04-07</td><td>P1</td><td>VCH007001</td><td>ACME TRAVEL</td><td>03/04/25</td><td>03/04/25</td><td>LODGING</td></tr>"
+        "<tr><td>04-07</td><td>P1</td><td>VCH007002</td><td>DO</td><td>03/04/25</td><td>03/05/25</td><td>MEALS ON TRAVEL</td></tr>"
+        "<tr><td>04-07</td><td>P1</td><td>VCH007003</td><td>DO</td><td>03/18/25</td><td>03/18/25</td><td>LODGING</td></tr>"
+        "<tr><td>04-08</td><td>P1</td><td>VCH007004</td><td>METRO RAIL</td><td>03/19/25</td><td>03/19/25</td><td>REFUND</td></tr>"
+        "</tbody></table>"
+    )
+    before = audit_table_alignment(html)
+    assert before.ok is False
+    assert [iss.kind for iss in before.issues] == ["detail_missing_amount"] * 4
+
+    def _mk_band(y: float, cells: list[tuple[float, float, str]]) -> list[OCRLine]:
+        return [OCRLine(text=t, box=OCRBox(x0, y, x1, y + 0.014), confidence=0.98) for x0, x1, t in cells]
+
+    lines: list[OCRLine] = []
+    lines += _mk_band(0.30, [(0.08, 0.12, "04-07"), (0.14, 0.22, "VCH007001"), (0.89, 0.94, "118.44")])
+    lines += _mk_band(0.34, [(0.08, 0.12, "04-07"), (0.14, 0.22, "VCH007002"), (0.89, 0.94, "'27.06")])
+    lines += _mk_band(0.38, [(0.08, 0.12, "04-07"), (0.14, 0.22, "VCH007003"), (0.89, 0.94, "69.81")])
+    lines += _mk_band(0.42, [(0.08, 0.12, "04-08"), (0.14, 0.22, "VCH007004"), (0.89, 0.94, "-15.50")])
+
+    rec, meta = recover_truncated_table_amounts(html, lines, line_rotation_cw=0)
+    assert meta is not None and meta["applied"] is True and meta["qa_ok_after"] is True
+    assert meta["recovered_rows"] == 4
+    tbl = parse_tables_from_text(rec)[0]
+    assert all(len(r) == 8 for r in tbl.rows)
+    assert tbl.rows[2][-1] == "118.44"
+    assert tbl.rows[3][-1] == "27.06"
+    assert tbl.rows[4][-1] == "69.81"
+    assert tbl.rows[5][-1] == "-15.50"
+
+
+def test_non_financial_date_code_table_without_amount_header_stays_clean() -> None:
+    """Tables without numeric cells or amount headers must not trigger false missing-amount alarms."""
+    html = (
+        "<table><thead><tr><th>DATE</th><th>CODE</th><th>RECORD ID</th><th>OWNER</th><th>NOTES</th></tr></thead><tbody>"
+        "<tr><td>04-07</td><td>A1</td><td>REC00101</td><td>ALICE</td><td>SHIPPED</td></tr>"
+        "<tr><td>04-08</td><td>A1</td><td>REC00102</td><td>BOB</td><td>DELIVERED</td></tr>"
+        "<tr><td>04-09</td><td>A2</td><td>REC00103</td><td>CAROL</td><td>PENDING</td></tr>"
+        "</tbody></table>"
+    )
+    rep = audit_table_alignment(html)
+    assert rep.ok is True
+    assert rep.issues == ()
+
+
+
 

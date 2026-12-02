@@ -56,6 +56,10 @@ _BALANCE_CLOSING_RE = re.compile(
     r"\b(?:closing|ending|unexpended|remaining|final|net\s+balance|balance)\b",
     re.IGNORECASE,
 )
+_AMOUNT_HEADER_RE = re.compile(
+    r"\b(?:amounts?|ytd|qtd|expenditures?|disbursements?|receipts?|balance|payments?)\b",
+    re.IGNORECASE,
+)
 _GFM_SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
 _HTML_TABLE_BLOCK_RE = re.compile(r"<table\b.*?</table>", re.IGNORECASE | re.DOTALL)
 _HTML_TR_RE = re.compile(r"(<tr\b[^>]*>)(.*?)(</tr>)", re.IGNORECASE | re.DOTALL)
@@ -161,6 +165,9 @@ def _extract_inline_money(cell: str) -> float | None:
 def _parse_vision_money_token(text: str, *, allow_implied_cents: bool = False) -> float | None:
     """Parse a right-margin Apple Vision monetary token, tolerating faint dot/comma OCR quirks."""
     s = " ".join(str(text or "").split()).strip()
+    # Strip leading/trailing scan-speck punctuation (apostrophes, quotes, middots, stray commas/periods)
+    # while strictly preserving minus/plus signs and accounting parentheses.
+    s = s.strip("'`\"·•‘’“”~_,.").strip()
     if not s:
         return None
     exact = parse_money_value(s)
@@ -516,6 +523,15 @@ def _detect_money_columns(rows: Sequence[Sequence[str]], start_idx: int) -> list
                     if parse_money_value(c) is not None and ci not in money_cols:
                         money_cols.append(ci)
         money_cols.sort()
+    if not money_cols and start_idx > 0:
+        # Handle fully truncated financial detail tables where EVERY detail row lost its rightmost
+        # amount column and no subtotal row appears on the page, but the header explicitly names
+        # monetary amount column(s) (e.g. `YTD AMOUNT`, `QUARTERLY AMOUNT`).
+        for hr in rows[:start_idx]:
+            for ci, c in enumerate(hr):
+                if c.strip() and _AMOUNT_HEADER_RE.search(c) and ci not in money_cols:
+                    money_cols.append(ci)
+        money_cols.sort()
     return money_cols
 
 
@@ -586,10 +602,15 @@ def _audit_single_table(
             )
             for r in data_rows
         )
-        # In any financial detail ledger (at least 2 priced detail rows OR a priced subtotal row),
-        # every structured detail row must carry an amount -- even when a whole section loses its
-        # rightmost column due to column-count truncation!
-        check_missing_detail_amts = bool(detail_with_amt >= 2 or has_any_total_amt)
+        has_amount_header = any(
+            bool(c.strip() and _AMOUNT_HEADER_RE.search(c))
+            for hr in header_rows
+            for c in hr
+        )
+        # In any financial detail ledger (at least 2 priced detail rows, a priced subtotal row,
+        # or explicit amount column headers), every structured detail row must carry an amount --
+        # even when an entire page loses its rightmost column due to column-count truncation!
+        check_missing_detail_amts = bool(detail_with_amt >= 2 or has_any_total_amt or has_amount_header)
 
         for local_i, row in enumerate(data_rows):
             abs_i = data_start + local_i
