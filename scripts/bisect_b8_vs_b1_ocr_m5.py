@@ -17,6 +17,7 @@ from typing import Any, Callable, Sequence
 
 from fast_ocr.table_qa import (
     audit_table_alignment,
+    detect_vertical_split_tables,
     parse_money_value,
     parse_tables_from_text,
 )
@@ -71,12 +72,16 @@ def summarize_html_tables(text: str) -> dict[str, Any]:
         if 1 <= n_cols <= 3 and money_rows >= 2:
             narrow_money_fragments += 1
 
+    split_issues = detect_vertical_split_tables(text)
     has_vertical_split = bool(
-        len(tables) >= 2
-        and narrow_money_fragments >= 1
-        and (
-            wide_missing_tables >= 1
-            or any(s["cols"] >= 4 and s["money_rows"] == 0 and s["rows"] >= 3 for s in shapes)
+        split_issues
+        or (
+            len(tables) >= 2
+            and narrow_money_fragments >= 1
+            and (
+                wide_missing_tables >= 1
+                or any(s["cols"] >= 4 and s["money_rows"] == 0 and s["rows"] >= 3 for s in shapes)
+            )
         )
     )
     return {
@@ -86,6 +91,7 @@ def summarize_html_tables(text: str) -> dict[str, Any]:
         "wide_missing_tables": wide_missing_tables,
         "narrow_money_fragments": narrow_money_fragments,
         "has_vertical_split": has_vertical_split,
+        "detector_split_count": len(split_issues),
         "qa_ok": bool(report.ok),
         "qa_issue_count": len(report.issues),
         "qa_issue_counts": issue_counts,
@@ -552,12 +558,15 @@ def _run_arm_batch(
         "gen_ids": [],
         "mm_stats": {},
         "resolved_kv_mode": None,
+        "passed_gdn_state_mode": gdn_state_mode,
         "single_frame_vit_calls": 0,
     }
 
     def _wrapped_bmg(*args: Any, **kwargs: Any) -> Any:
         if override_prefill_chunk_size is not None:
             kwargs["prefill_chunk_size"] = int(override_prefill_chunk_size)
+        if "gdn_state_mode" in kwargs:
+            captured["passed_gdn_state_mode"] = str(kwargs["gdn_state_mode"])
         vit_proxy: _SingleFrameVisionProxy | None = None
         if force_single_frame_vit and kwargs.get("vision_model") is not None:
             vit_proxy = _SingleFrameVisionProxy(kwargs["vision_model"])
@@ -603,17 +612,34 @@ def _run_arm_batch(
         engine.gdn_state_mode = orig_gdn
 
     res = res_list[target_slot]
-    gen_ids = captured["gen_ids"]
-    if not gen_ids and res.raw_text:
-        gen_ids = engine.tokenizer.encode(res.raw_text, add_special_tokens=False)
+    used_fallback = bool((res.metadata or {}).get("vertical_split_b1_fallback", False))
+    if used_fallback:
+        gen_ids = engine.tokenizer.encode(res.raw_text, add_special_tokens=False) if res.raw_text else []
+    else:
+        gen_ids = captured["gen_ids"]
+        if not gen_ids and res.raw_text:
+            gen_ids = engine.tokenizer.encode(res.raw_text, add_special_tokens=False)
 
     mm_stats = captured["mm_stats"]
     pool_b = int(mm_stats.get("b_slots", batch_size))
+    passed_gdn = str(captured["passed_gdn_state_mode"])
     resolved_gdn = resolve_gdn_state_mode(
-        gdn_state_mode,
+        passed_gdn,
         batch_size=pool_b,
         head_k_dim=int(engine.lm.cfg.linear_key_head_dim),
     )
+    all_pages_summary = [
+        {
+            "slot": idx_p,
+            "file": batch_paths[idx_p].name,
+            "raw_tables": len(parse_tables_from_text(r_p.raw_text)),
+            "rendered_tables": len(parse_tables_from_text(r_p.text)),
+            "split_detected_after": bool(detect_vertical_split_tables(r_p.text)),
+            "vertical_split_b1_fallback": bool((r_p.metadata or {}).get("vertical_split_b1_fallback", False)),
+            "qa_ok": bool(audit_table_alignment(r_p.text).ok),
+        }
+        for idx_p, r_p in enumerate(res_list)
+    ]
     meta = {
         "mode": "batched_ocr_images",
         "batch_size": int(batch_size),
@@ -621,6 +647,7 @@ def _run_arm_batch(
         "target_slot": int(target_slot),
         "pool_b": pool_b,
         "requested_gdn_state_mode": gdn_state_mode,
+        "passed_gdn_state_mode": passed_gdn,
         "resolved_gdn_state_mode": resolved_gdn,
         "kv_mode": captured["resolved_kv_mode"],
         "prefill_chunk_size": int(override_prefill_chunk_size or min(512, int(engine.prefill_chunk_size))),
@@ -629,6 +656,12 @@ def _run_arm_batch(
         "force_single_frame_vit": bool(force_single_frame_vit),
         "single_frame_vit_calls": int(captured["single_frame_vit_calls"]),
         "wave_stats": mm_stats,
+        "all_pages_summary": all_pages_summary,
+        "batch_split_count_after": sum(1 for x in all_pages_summary if x["split_detected_after"]),
+        "batch_fallback_count": sum(1 for x in all_pages_summary if x["vertical_split_b1_fallback"]),
+        "control_fallback_count": sum(
+            1 for x in all_pages_summary if x["slot"] != int(target_slot) and x["vertical_split_b1_fallback"]
+        ),
     }
     return res, gen_ids, wall_s, meta
 
@@ -668,6 +701,8 @@ def _serialize_arm(
         "faded_scan_normalized": md.get("faded_scan_normalized"),
         "adaptive_max_pixels": md.get("adaptive_max_pixels"),
         "table_qa_recovery": md.get("table_qa_recovery"),
+        "vertical_split_b1_fallback": bool(md.get("vertical_split_b1_fallback", False)),
+        "vertical_split_recovery": md.get("vertical_split_recovery"),
         "loop_recovery": md.get("loop_recovery"),
         "timings": {
             "preprocess_ms": float(tim.preprocess_ms),
@@ -706,6 +741,7 @@ def _print_arm_line(rec: dict[str, Any]) -> None:
         f"kv={str(cfg.get('kv_mode')):4s} pool_b={cfg.get('pool_b')} "
         f"raw_tbls={rt['table_count']} split={rt['has_vertical_split']} shapes={shapes} "
         f"qa_ok={ft['qa_ok']} sub={ft['subtotals_verified']} "
+        f"fb={rec.get('vertical_split_b1_fallback')} ctrl_fb={cfg.get('control_fallback_count', 0)} "
         f"tok={rec['gen_token_count']} diff_idx={td['first_divergent_index']}",
         flush=True,
     )
@@ -728,6 +764,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--no-strip-headers-footers", action="store_true", help="Disable strip_headers_footers.")
     ap.add_argument("--no-latin-only", action="store_true", help="Disable latin_only vocab subset.")
     ap.add_argument("--skip-stage0", action="store_true", help="Skip Stage-0 tensor/logits0 parity probe.")
+    ap.add_argument("--verify-fix", action="store_true", help="Run targeted 4-arm fix verification (Part A + Part B + controls).")
     ap.add_argument("--run-arm7", action="store_true", help="Force Arm 7 (single-frame ViT + chunk=1024) even if Arm 4 matches.")
     ap.add_argument("--out-json", type=Path, default=None, help="Path to write JSON bisection receipt.")
     ap.add_argument("--save-texts-dir", type=Path, default=None, help="Optional dir to save per-arm raw/rendered text.")
@@ -870,87 +907,91 @@ def main(argv: Sequence[str] | None = None) -> int:
         receipt["arms"]["arm1_b8_default"] = rec1
         _print_arm_line(rec1)
 
-        # Arm 2: B=8 with gdn_state_mode="fp32"
-        r2, ids2, w2, m2 = _run_arm_batch(
-            engine,
-            batch_paths,
-            args.target_slot,
-            batch_size=args.batch_size,
-            compact_active=True,
-            gdn_state_mode="fp32",
-            speculative="auto",
-            ocr_kwargs=ocr_kwargs,
-        )
-        rec2 = _serialize_arm("arm2_b8_gdn_fp32", r2, ids2, w2, m2, ref_ids=ids0, decode_fn=decode_fn, save_texts_dir=args.save_texts_dir)
-        receipt["arms"]["arm2_b8_gdn_fp32"] = rec2
-        _print_arm_line(rec2)
+        if args.verify_fix:
+            # Verify Part A on the exact stress arm (auto GDN + no_pld)
+            r6, ids6, w6, m6 = _run_arm_batch(
+                engine,
+                batch_paths,
+                args.target_slot,
+                batch_size=args.batch_size,
+                compact_active=True,
+                gdn_state_mode="auto",
+                speculative="off",
+                ocr_kwargs=ocr_kwargs,
+            )
+            rec6 = _serialize_arm("arm6_b8_default_no_pld", r6, ids6, w6, m6, ref_ids=ids0, decode_fn=decode_fn, save_texts_dir=args.save_texts_dir)
+            receipt["arms"]["arm6_b8_default_no_pld"] = rec6
+            _print_arm_line(rec6)
 
-        # Arm 3: B=1 with gdn_state_mode="int8_blk32" and prefill_chunk_size=512
-        r3, ids3, w3, m3 = _run_arm_b1(
-            engine,
-            batch_paths[args.target_slot],
-            gdn_state_mode="int8_blk32",
-            prefill_chunk_size=512,
-            speculative="auto",
-            ocr_kwargs=ocr_kwargs,
-        )
-        rec3 = _serialize_arm("arm3_b1_gdn_int8_chunk512", r3, ids3, w3, m3, ref_ids=ids0, decode_fn=decode_fn, save_texts_dir=args.save_texts_dir)
-        receipt["arms"]["arm3_b1_gdn_int8_chunk512"] = rec3
-        _print_arm_line(rec3)
+            # Verify Part B live: force int8_blk32 + no_pld and confirm automatic B=1 fallback recovers split with 0 control FPs
+            rfb, idsfb, wfb, mfb = _run_arm_batch(
+                engine,
+                batch_paths,
+                args.target_slot,
+                batch_size=args.batch_size,
+                compact_active=True,
+                gdn_state_mode="int8_blk32",
+                speculative="off",
+                ocr_kwargs=ocr_kwargs,
+            )
+            recfb = _serialize_arm(
+                "arm_forced_i8_no_pld_fallback",
+                rfb,
+                idsfb,
+                wfb,
+                mfb,
+                ref_ids=ids0,
+                decode_fn=decode_fn,
+                save_texts_dir=args.save_texts_dir,
+            )
+            receipt["arms"]["arm_forced_i8_no_pld_fallback"] = recfb
+            _print_arm_line(recfb)
+        else:
+            # Arm 2: B=8 with gdn_state_mode="fp32"
+            r2, ids2, w2, m2 = _run_arm_batch(
+                engine,
+                batch_paths,
+                args.target_slot,
+                batch_size=args.batch_size,
+                compact_active=True,
+                gdn_state_mode="fp32",
+                speculative="auto",
+                ocr_kwargs=ocr_kwargs,
+            )
+            rec2 = _serialize_arm("arm2_b8_gdn_fp32", r2, ids2, w2, m2, ref_ids=ids0, decode_fn=decode_fn, save_texts_dir=args.save_texts_dir)
+            receipt["arms"]["arm2_b8_gdn_fp32"] = rec2
+            _print_arm_line(rec2)
 
-        # Arm 4: B=8 with gdn_state_mode="fp32" and speculative="off"
-        r4, ids4, w4, m4 = _run_arm_batch(
-            engine,
-            batch_paths,
-            args.target_slot,
-            batch_size=args.batch_size,
-            compact_active=True,
-            gdn_state_mode="fp32",
-            speculative="off",
-            ocr_kwargs=ocr_kwargs,
-        )
-        rec4 = _serialize_arm("arm4_b8_gdn_fp32_no_pld", r4, ids4, w4, m4, ref_ids=ids0, decode_fn=decode_fn, save_texts_dir=args.save_texts_dir)
-        receipt["arms"]["arm4_b8_gdn_fp32_no_pld"] = rec4
-        _print_arm_line(rec4)
+            # Arm 3: B=1 with gdn_state_mode="int8_blk32" and prefill_chunk_size=512
+            r3, ids3, w3, m3 = _run_arm_b1(
+                engine,
+                batch_paths[args.target_slot],
+                gdn_state_mode="int8_blk32",
+                prefill_chunk_size=512,
+                speculative="auto",
+                ocr_kwargs=ocr_kwargs,
+            )
+            rec3 = _serialize_arm("arm3_b1_gdn_int8_chunk512", r3, ids3, w3, m3, ref_ids=ids0, decode_fn=decode_fn, save_texts_dir=args.save_texts_dir)
+            receipt["arms"]["arm3_b1_gdn_int8_chunk512"] = rec3
+            _print_arm_line(rec3)
 
-        # Arm 5: B=8 with gdn_state_mode="fp32", speculative="off", compact_active=False
-        r5, ids5, w5, m5 = _run_arm_batch(
-            engine,
-            batch_paths,
-            args.target_slot,
-            batch_size=args.batch_size,
-            compact_active=False,
-            gdn_state_mode="fp32",
-            speculative="off",
-            ocr_kwargs=ocr_kwargs,
-        )
-        rec5 = _serialize_arm("arm5_b8_gdn_fp32_no_pld_no_compact", r5, ids5, w5, m5, ref_ids=ids0, decode_fn=decode_fn, save_texts_dir=args.save_texts_dir)
-        receipt["arms"]["arm5_b8_gdn_fp32_no_pld_no_compact"] = rec5
-        _print_arm_line(rec5)
+            # Arm 4: B=8 with gdn_state_mode="fp32" and speculative="off"
+            r4, ids4, w4, m4 = _run_arm_batch(
+                engine,
+                batch_paths,
+                args.target_slot,
+                batch_size=args.batch_size,
+                compact_active=True,
+                gdn_state_mode="fp32",
+                speculative="off",
+                ocr_kwargs=ocr_kwargs,
+            )
+            rec4 = _serialize_arm("arm4_b8_gdn_fp32_no_pld", r4, ids4, w4, m4, ref_ids=ids0, decode_fn=decode_fn, save_texts_dir=args.save_texts_dir)
+            receipt["arms"]["arm4_b8_gdn_fp32_no_pld"] = rec4
+            _print_arm_line(rec4)
 
-        # Arm 6: B=8 default (int8_blk32) with speculative="off"
-        r6, ids6, w6, m6 = _run_arm_batch(
-            engine,
-            batch_paths,
-            args.target_slot,
-            batch_size=args.batch_size,
-            compact_active=True,
-            gdn_state_mode="auto",
-            speculative="off",
-            ocr_kwargs=ocr_kwargs,
-        )
-        rec6 = _serialize_arm("arm6_b8_default_no_pld", r6, ids6, w6, m6, ref_ids=ids0, decode_fn=decode_fn, save_texts_dir=args.save_texts_dir)
-        receipt["arms"]["arm6_b8_default_no_pld"] = rec6
-        _print_arm_line(rec6)
-
-        # Arm 7 (conditional): isolate single-frame ViT + chunk=1024 under fp32 rolling batch
-        need_arm7 = bool(
-            args.run_arm7
-            or not rec4["token_diff_vs_arm0"]["exact_match"]
-            or rec4["raw_tables"]["has_vertical_split"]
-        )
-        if need_arm7:
-            r7, ids7, w7, m7 = _run_arm_batch(
+            # Arm 5: B=8 with gdn_state_mode="fp32", speculative="off", compact_active=False
+            r5, ids5, w5, m5 = _run_arm_batch(
                 engine,
                 batch_paths,
                 args.target_slot,
@@ -959,21 +1000,57 @@ def main(argv: Sequence[str] | None = None) -> int:
                 gdn_state_mode="fp32",
                 speculative="off",
                 ocr_kwargs=ocr_kwargs,
-                force_single_frame_vit=True,
-                override_prefill_chunk_size=1024,
             )
-            rec7 = _serialize_arm(
-                "arm7_b8_gdn_fp32_single_vit_chunk1024",
-                r7,
-                ids7,
-                w7,
-                m7,
-                ref_ids=ids0,
-                decode_fn=decode_fn,
-                save_texts_dir=args.save_texts_dir,
+            rec5 = _serialize_arm("arm5_b8_gdn_fp32_no_pld_no_compact", r5, ids5, w5, m5, ref_ids=ids0, decode_fn=decode_fn, save_texts_dir=args.save_texts_dir)
+            receipt["arms"]["arm5_b8_gdn_fp32_no_pld_no_compact"] = rec5
+            _print_arm_line(rec5)
+
+            # Arm 6: B=8 default (int8_blk32) with speculative="off"
+            r6, ids6, w6, m6 = _run_arm_batch(
+                engine,
+                batch_paths,
+                args.target_slot,
+                batch_size=args.batch_size,
+                compact_active=True,
+                gdn_state_mode="auto",
+                speculative="off",
+                ocr_kwargs=ocr_kwargs,
             )
-            receipt["arms"]["arm7_b8_gdn_fp32_single_vit_chunk1024"] = rec7
-            _print_arm_line(rec7)
+            rec6 = _serialize_arm("arm6_b8_default_no_pld", r6, ids6, w6, m6, ref_ids=ids0, decode_fn=decode_fn, save_texts_dir=args.save_texts_dir)
+            receipt["arms"]["arm6_b8_default_no_pld"] = rec6
+            _print_arm_line(rec6)
+
+            # Arm 7 (conditional): isolate single-frame ViT + chunk=1024 under fp32 rolling batch
+            need_arm7 = bool(
+                args.run_arm7
+                or not rec4["token_diff_vs_arm0"]["exact_match"]
+                or rec4["raw_tables"]["has_vertical_split"]
+            )
+            if need_arm7:
+                r7, ids7, w7, m7 = _run_arm_batch(
+                    engine,
+                    batch_paths,
+                    args.target_slot,
+                    batch_size=args.batch_size,
+                    compact_active=False,
+                    gdn_state_mode="fp32",
+                    speculative="off",
+                    ocr_kwargs=ocr_kwargs,
+                    force_single_frame_vit=True,
+                    override_prefill_chunk_size=1024,
+                )
+                rec7 = _serialize_arm(
+                    "arm7_b8_gdn_fp32_single_vit_chunk1024",
+                    r7,
+                    ids7,
+                    w7,
+                    m7,
+                    ref_ids=ids0,
+                    decode_fn=decode_fn,
+                    save_texts_dir=args.save_texts_dir,
+                )
+                receipt["arms"]["arm7_b8_gdn_fp32_single_vit_chunk1024"] = rec7
+                _print_arm_line(rec7)
     finally:
         engine.close()
 
