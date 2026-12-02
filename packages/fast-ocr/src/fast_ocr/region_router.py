@@ -121,6 +121,11 @@ def compute_adaptive_max_pixels(
     The rule also reaches pages outside that set: in the confirming pass two of 13 CJK pages moved (`0.928 -> 0.927`,
     `0.965 -> 0.955`), and the CJK mean went `0.6963 -> 0.6955`; the owner kept the rule for them too.
     `low_confidence_escape=True` restores the old 16.78M bypass.
+
+    Sideways pre-passes (`inferred_rotation_cw % 180 == 90`) measure `median_line_height` along raw text line length
+    rather than font height, and dense multi-column financial tables (`>= 50` lines, `>= 4` columns) require the
+    standard `3.15M` px budget (~3,000 visual tokens) to avoid blurring dense digits/surnames; both take the flat
+    `eff_cap` without shrinking toward `min_max_pixels` and without escaping to `16.78M`.
     """
     w, h = int(image_size[0]), int(image_size[1])
     if w <= 0 or h <= 0 or analysis is None:
@@ -132,6 +137,19 @@ def compute_adaptive_max_pixels(
     if "tiny_font_scan" in reasons or (low_confidence_escape and "low_vision_confidence" in reasons):
         return int(default_max_pixels)
     if "low_vision_confidence" in reasons:
+        return eff_cap
+    if int(analysis.inferred_rotation_cw) % 180 == 90:
+        return eff_cap
+    if (
+        analysis.line_count >= 50
+        and analysis.estimated_columns >= 4
+        and analysis.table_score >= 0.75
+        and (
+            "financial_table" in reasons
+            or "high_digit_density" in reasons
+            or analysis.digit_ratio >= 0.25
+        )
+    ):
         return eff_cap
 
     line_h_px = float(analysis.median_line_height) * float(h)
