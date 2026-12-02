@@ -16,8 +16,11 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from typing import Any, Callable, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -84,6 +87,15 @@ _GPT_OSS_HF_REPO = "mlx-community/gpt-oss-20b-MXFP4-Q4"
 _GPT_OSS_PREBUILT_HF_REPO = "mlx-community/gpt-oss-20b-MXFP4-Q8"
 _QWEN3_HF_REPO = "mlx-community/Qwen3.5-4B-OptiQ-4bit"
 _OCR_HF_REPO = "mlx-community/OvisOCR2-8bit"
+_OCR_OVIS3_SOURCE_REPO = "ATH-MaaS/OvisOCR3"
+_OCR_MODEL_ALIASES: dict[str, str] = {
+    "auto": "auto",
+    "ovis": "auto",
+    "ovisocr3": "ovisocr3",
+    "ovis3": "ovisocr3",
+    "ovisocr2": "ovisocr2",
+    "ovis2": "ovisocr2",
+}
 _LAYA_HF_REPO = "convaiinnovations/laya-typed-decisions"
 _LAYA_PREBUILT_HF_REPO = "mikewolfd/laya-typed-decisions-421m-coreml-ane"
 _KEV_ADAPTER_HF_REPO = "jaredpalmer/kev-0.8b"
@@ -164,7 +176,7 @@ def pull_prebuilt_package(
 
 @dataclass(frozen=True)
 class StepAction:
-    kind: str  # "native" | "hf_snapshot" | "hf_materialize" | "subprocess"
+    kind: str  # "native" | "hf_snapshot" | "hf_materialize" | "ovis3_stage" | "subprocess"
     label: str
     needed: bool
     reason: str
@@ -173,6 +185,7 @@ class StepAction:
     requires_coreml: bool = False
     materialize_dst: Path | None = None
     materialize_subdirs: tuple[str, ...] | None = None
+    verify_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -866,11 +879,167 @@ def _plan_qwen3(
     )
 
 
+def _import_fast_ocr_paths() -> Any:
+    ocr_src = str(REPO_ROOT / "packages" / "fast-ocr" / "src")
+    if ocr_src not in sys.path:
+        sys.path.insert(0, ocr_src)
+    import fast_ocr.paths as ocr_paths
+
+    return ocr_paths
+
+
+def _normalize_ocr_model_arg(ocr_model: str | None) -> str:
+    key = (ocr_model or "auto").strip().lower()
+    norm = _OCR_MODEL_ALIASES.get(key)
+    if norm is None:
+        raise ValueError(f"Unsupported --ocr-model {ocr_model!r}; expected auto, ovisocr3, or ovisocr2")
+    return norm
+
+
+def _default_ovis3_stage_dir() -> Path:
+    ocr_paths = _import_fast_ocr_paths()
+    env_dir = os.environ.get(ocr_paths.OVIS3_MODEL_DIR_ENV, "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return (Path.home() / ".cache" / "fast-silicon" / ocr_paths.OVIS3_LOCAL_DIRNAME).resolve()
+
+
+def _inspect_ovis3_staging_status() -> tuple[Path | None, bool, bool]:
+    """Return `(staged_dir, manifest_present, sha256_ok)` for local OvisOCR3-8bit without importing MLX."""
+    try:
+        ocr_paths = _import_fast_ocr_paths()
+        staged = ocr_paths.resolve_ovis3_local_dir(verify_sha256=False)
+    except Exception:
+        return (None, False, False)
+    if staged is None:
+        return (None, False, False)
+    chk = ocr_paths.verify_model_sha256_manifest(staged, require_manifest=True)
+    return (staged, bool(chk["manifest_present"]), bool(chk["ok"]))
+
+
+def _copy_writable_snapshot(src_dir: Path, dst_dir: Path) -> None:
+    """Copy a Hugging Face snapshot into a writable directory (read-only Hub tokenizer.json breaks mlx_vlm convert)."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for root, dirs, files in os.walk(src_dir, followlinks=True):
+        rel = Path(root).relative_to(src_dir)
+        out_root = dst_dir / rel
+        out_root.mkdir(parents=True, exist_ok=True)
+        for d in dirs:
+            (out_root / d).mkdir(parents=True, exist_ok=True)
+        for fname in files:
+            src_f = Path(root) / fname
+            dst_f = out_root / fname
+            shutil.copy2(src_f, dst_f, follow_symlinks=True)
+            mode = dst_f.stat().st_mode
+            dst_f.chmod(mode | stat.S_IWUSR | stat.S_IRUSR)
+
+
+def stage_ovisocr3_8bit(
+    dst_dir: Path | str | None = None,
+    *,
+    source_repo: str = _OCR_OVIS3_SOURCE_REPO,
+    force: bool = False,
+    verify_only: bool = False,
+    python_exe: str = sys.executable,
+    snapshot_downloader: Callable[..., str | Path] | None = None,
+    converter: Callable[[Path, Path], None] | None = None,
+) -> dict[str, Any]:
+    """Deterministically stage and SHA-256 verify local OvisOCR3-8bit (never uploads to Hugging Face Hub)."""
+    ocr_paths = _import_fast_ocr_paths()
+    target = Path(dst_dir).expanduser().resolve() if dst_dir is not None else _default_ovis3_stage_dir()
+
+    if not force and ocr_paths._is_complete_ocr_model_dir(target):
+        chk = ocr_paths.verify_model_sha256_manifest(target, require_manifest=False)
+        if chk["manifest_present"]:
+            if not chk["ok"]:
+                raise RuntimeError(
+                    f"OvisOCR3 SHA-256 verification failed at {target}: "
+                    f"missing={chk['missing']}, mismatches={chk['mismatches']}, error={chk.get('error')}"
+                )
+            return {"status": "verified", "model_dir": str(target), "sha256": chk}
+        ocr_paths.write_model_sha256_manifest(target, source_repo=source_repo)
+        verified = ocr_paths.verify_model_sha256_manifest(target, require_manifest=True)
+        if not verified["ok"]:
+            raise RuntimeError(f"OvisOCR3 SHA-256 verification failed after stamping manifest at {target}: {verified}")
+        return {"status": "manifest_stamped_and_verified", "model_dir": str(target), "sha256": verified}
+
+    if verify_only:
+        raise FileNotFoundError(
+            f"OvisOCR3 is not staged at {target}; re-run without verify_only or pass --ocr-model ovisocr3."
+        )
+
+    if converter is None and importlib.util.find_spec("mlx_vlm") is None:
+        raise RuntimeError(
+            "Missing `mlx_vlm` required to convert `ATH-MaaS/OvisOCR3` locally into 8-bit MLX weights. "
+            "Install `mlx-vlm` or use `--ocr-model ovisocr2` for zero-conversion fallback."
+        )
+
+    if snapshot_downloader is None:
+        from huggingface_hub import snapshot_download
+
+        dl_fn: Callable[..., str | Path] = snapshot_download
+    else:
+        dl_fn = snapshot_downloader
+
+    src_snap = Path(dl_fn(repo_id=source_repo, local_files_only=False)).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix=".ovisocr3_stage_", dir=str(target.parent)) as tmp_root_str:
+        tmp_root = Path(tmp_root_str)
+        writable_src = tmp_root / "src_writable"
+        out_dir = tmp_root / "ovisocr3_8bit"
+        _copy_writable_snapshot(src_snap, writable_src)
+
+        if converter is not None:
+            converter(writable_src, out_dir)
+        else:
+            recipe = ocr_paths.OVIS3_CONVERSION_RECIPE
+            subprocess.check_call(
+                [
+                    python_exe,
+                    "-m",
+                    "mlx_vlm.convert",
+                    "--hf-path",
+                    str(writable_src),
+                    "--mlx-path",
+                    str(out_dir),
+                    "-q",
+                    "--q-bits",
+                    str(recipe["q_bits"]),
+                    "--q-group-size",
+                    str(recipe["q_group_size"]),
+                    "--q-mode",
+                    str(recipe["q_mode"]),
+                ],
+                cwd=str(REPO_ROOT),
+            )
+
+        if not ocr_paths._is_complete_ocr_model_dir(out_dir):
+            raise RuntimeError(f"OvisOCR3 conversion produced an incomplete directory at {out_dir}")
+        ocr_paths.write_model_sha256_manifest(out_dir, source_repo=source_repo)
+        verified = ocr_paths.verify_model_sha256_manifest(out_dir, require_manifest=True)
+        if not verified["ok"]:
+            raise RuntimeError(f"OvisOCR3 SHA-256 verification failed after conversion: {verified}")
+
+        backup_dir: Path | None = None
+        if target.exists():
+            backup_dir = tmp_root / "prev_backup"
+            os.replace(target, backup_dir)
+        try:
+            os.replace(out_dir, target)
+        except Exception:
+            if backup_dir is not None and backup_dir.exists() and not target.exists():
+                os.replace(backup_dir, target)
+            raise
+
+    final_chk = ocr_paths.verify_model_sha256_manifest(target, require_manifest=True)
+    return {"status": "converted_and_verified", "model_dir": str(target), "sha256": final_chk}
+
+
 def _is_ocr_snapshot_cached() -> bool:
     try:
-        from fast_ocr.ovis_engine import resolve_ocr_model_dir
-
-        resolve_ocr_model_dir(_OCR_HF_REPO, local_files_only=True)
+        ocr_paths = _import_fast_ocr_paths()
+        ocr_paths.resolve_ocr_model_dir(_OCR_HF_REPO, local_files_only=True)
         return True
     except Exception:
         return False
@@ -881,14 +1050,89 @@ def _plan_ocr(
     *,
     force: bool,
     hf_checker: Callable[[str], bool],
+    ocr_model: str = "auto",
+    from_source: bool = False,
+    ovis3_checker: Callable[[], tuple[Path | None, bool, bool]] | None = None,
 ) -> PackagePlan:
+    mode = _normalize_ocr_model_arg(ocr_model)
+
+    check_ovis3 = (
+        ovis3_checker is not None
+        or mode == "ovisocr3"
+        or (mode == "auto" and hf_checker is _is_hf_snapshot_cached)
+    )
+    ovis3_dir: Path | None = None
+    manifest_present = False
+    sha_ok = False
+    if check_ovis3:
+        checker = ovis3_checker if ovis3_checker is not None else _inspect_ovis3_staging_status
+        ovis3_dir, manifest_present, sha_ok = checker()
+
+    if mode == "ovisocr3" or (mode == "auto" and (ovis3_dir is not None or from_source)):
+        dst = ovis3_dir if ovis3_dir is not None else _default_ovis3_stage_dir()
+        if ovis3_dir is not None and not force:
+            actions = (
+                StepAction(
+                    kind="ovis3_stage",
+                    label=f"ocr: verify staged OvisOCR3-8bit SHA-256 ({dst})",
+                    needed=not sha_ok,
+                    reason=(
+                        "staged and SHA-256 verified"
+                        if sha_ok
+                        else ("SHA-256 manifest mismatch" if manifest_present else "missing sha256_manifest.json")
+                    ),
+                    repo_id=_OCR_OVIS3_SOURCE_REPO,
+                    materialize_dst=dst,
+                    verify_only=True,
+                ),
+            )
+            return PackagePlan(
+                package="ocr",
+                target_home=home,
+                approx_size_gb=1.1,
+                hf_repos=(_OCR_OVIS3_SOURCE_REPO,),
+                actions=actions,
+            )
+
+        src_cached = bool(hf_checker(_OCR_OVIS3_SOURCE_REPO))
+        actions = (
+            StepAction(
+                kind="hf_snapshot",
+                label=f"ocr: cache upstream OvisOCR3 snapshot ({_OCR_OVIS3_SOURCE_REPO})",
+                needed=force or not src_cached,
+                reason="forced" if force else ("cached" if src_cached else "missing ATH-MaaS/OvisOCR3 HF snapshot"),
+                repo_id=_OCR_OVIS3_SOURCE_REPO,
+            ),
+            StepAction(
+                kind="ovis3_stage",
+                label=f"ocr: convert ATH-MaaS/OvisOCR3 to 8-bit MLX + write SHA-256 manifest ({dst})",
+                needed=True,
+                reason="forced" if force else "missing staged OvisOCR3-8bit checkpoint",
+                repo_id=_OCR_OVIS3_SOURCE_REPO,
+                materialize_dst=dst,
+                verify_only=False,
+            ),
+        )
+        return PackagePlan(
+            package="ocr",
+            target_home=home,
+            approx_size_gb=2.6,
+            hf_repos=(_OCR_OVIS3_SOURCE_REPO,),
+            actions=actions,
+        )
+
     hf_cached = bool(hf_checker(_OCR_HF_REPO)) or (
         hf_checker is _is_hf_snapshot_cached and _is_ocr_snapshot_cached()
+    )
+    label = (
+        f"ocr: cache OvisOCR2-8bit VLM snapshot ({_OCR_HF_REPO})"
+        if mode == "ovisocr2"
+        else f"ocr: cache OvisOCR2-8bit fallback snapshot ({_OCR_HF_REPO}; pass --ocr-model ovisocr3 to stage OvisOCR3-8bit)"
     )
     actions = (
         StepAction(
             kind="hf_snapshot",
-            label=f"ocr: cache OvisOCR2 VLM snapshot ({_OCR_HF_REPO})",
+            label=label,
             needed=force or not hf_cached,
             reason="forced" if force else ("cached" if hf_cached else "missing OvisOCR2-8bit HF snapshot"),
             repo_id=_OCR_HF_REPO,
@@ -942,7 +1186,9 @@ def build_setup_plan(
     skip_native: bool = False,
     skip_ane: bool = False,
     skip_test_extras: bool = False,
+    ocr_model: str = "auto",
     hf_checker: Callable[[str], bool] = _is_hf_snapshot_cached,
+    ovis3_checker: Callable[[], tuple[Path | None, bool, bool]] | None = None,
     python_exe: str = sys.executable,
 ) -> tuple[list[StepAction], list[PackagePlan]]:
     """Build deterministic idempotent setup actions across selected workspace packages."""
@@ -982,7 +1228,7 @@ def build_setup_plan(
         "gemma4": ("fast-gemma4", "fast_gemma4.paths"),
         "gpt-oss": ("fast-gpt-oss", "fast_gpt_oss.paths"),
         "qwen3": ("fast-qwen3", "fast_qwen3.paths"),
-        "ocr": ("fast-ocr", "fast_ocr.ovis_engine"),
+        "ocr": ("fast-ocr", "fast_ocr.paths"),
     }
 
     plans: list[PackagePlan] = []
@@ -1026,7 +1272,16 @@ def build_setup_plan(
         elif pkg == "qwen3":
             plans.append(_plan_qwen3(home, force=force, hf_checker=hf_checker, python_exe=python_exe))
         elif pkg == "ocr":
-            plans.append(_plan_ocr(home, force=force, hf_checker=hf_checker))
+            plans.append(
+                _plan_ocr(
+                    home,
+                    force=force,
+                    hf_checker=hf_checker,
+                    ocr_model=ocr_model,
+                    from_source=from_source,
+                    ovis3_checker=ovis3_checker,
+                )
+            )
 
     return native_actions, plans
 
@@ -1102,6 +1357,14 @@ def _execute_plan(
                     overwrite=True,
                 )
                 print(f"    materialized -> {dst}", flush=True)
+            elif act.kind == "ovis3_stage":
+                res = stage_ovisocr3_8bit(
+                    dst_dir=act.materialize_dst,
+                    source_repo=act.repo_id or _OCR_OVIS3_SOURCE_REPO,
+                    force=(act.reason == "forced"),
+                    verify_only=act.verify_only,
+                )
+                print(f"    {res['status']} -> {res['model_dir']}", flush=True)
             elif act.kind == "subprocess":
                 subprocess.check_call(list(act.command), cwd=str(REPO_ROOT), env=env)
             else:
@@ -1147,6 +1410,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip test-only Gemma-4 BF16/QAT-4bit snapshots (~12.8 GB)",
     )
+    parser.add_argument(
+        "--ocr-model",
+        choices=("auto", "ovisocr3", "ovisocr2"),
+        default="auto",
+        help="OCR VLM staging preset (`auto` uses staged OvisOCR3-8bit if present else OvisOCR2-8bit fallback; `ovisocr3` stages local 8-bit conversion with SHA-256 manifest; `ovisocr2` pins OvisOCR2-8bit)",
+    )
     parser.add_argument("--force", action="store_true", help="Re-run weight export and CoreML ANE builds even if staged")
     parser.add_argument("--dry-run", action="store_true", help="Inspect staged state and print the plan without changes")
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON plan with --dry-run")
@@ -1173,6 +1442,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         skip_native=bool(args.skip_native),
         skip_ane=bool(args.skip_ane),
         skip_test_extras=bool(args.skip_test_extras),
+        ocr_model=str(args.ocr_model),
     )
 
     if args.dry_run:
@@ -1181,6 +1451,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "dry_run": True,
                 "prebuilt": bool(args.prebuilt),
                 "from_source": bool(args.from_source),
+                "ocr_model": str(args.ocr_model),
                 "packages": list(packages),
                 "target": args.target,
                 "native_actions": [asdict(a) for a in native_actions],
