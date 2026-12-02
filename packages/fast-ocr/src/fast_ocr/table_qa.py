@@ -51,8 +51,12 @@ _TOTAL_KEYWORD_RE = re.compile(r"\b(?:sub)?totals?\b", re.IGNORECASE)
 _DATE_TOKEN_RE = re.compile(
     r"^(?:\d{1,2}[-/]\d{1,2}(?:[-/]\d{2,4})?|\d{4}[-/]\d{1,2}[-/]\d{1,2})$"
 )
+_SPACE_DATE_TOKEN_RE = re.compile(
+    r"^(?:0[1-9]|1[0-2]) +(?:0[1-9]|[12]\d|3[01])$"
+)
 _VOUCHER_CODE_RE = re.compile(r"^(?=[A-Za-z0-9_-]{4,24}$)(?=.*\d)[A-Za-z0-9_-]+$")
 _SHORT_CODE_RE = re.compile(r"^[A-Za-z0-9]{2,4}$")
+_ALNUM_SHORT_CODE_RE = re.compile(r"^(?=.*[A-Z])(?=.*\d)[A-Z0-9]{2,4}$")
 _BALANCE_OPENING_RE = re.compile(
     r"\b(?:opening|beginning|available|start(?:ing)?|prior|carryover)\b",
     re.IGNORECASE,
@@ -71,6 +75,11 @@ _NON_MONEY_HEADER_RE = re.compile(
     r"\b(?:date|dates|voucher|payee|vendor|name|description|title|count|qty|quantity|number|no\.|id)\b",
     re.IGNORECASE,
 )
+_TOTAL_COLUMN_HEADER_RE = re.compile(
+    r"^\s*(?:(?:ytd|qtd|net|gross|grand)\s+)?(?:sub)?totals?(?:\s*\(\$\))?\s*$",
+    re.IGNORECASE,
+)
+_FOOTNOTE_ROW_RE = re.compile(r"^\s*[*†‡§]*\s*(?:note|notes)\s*:", re.IGNORECASE)
 _CONTINUATION_HEADING_RE = re.compile(r"(?:[—–\-]\s*CON\.?|CONTINUED)\s*$", re.IGNORECASE)
 _GFM_SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
 _HTML_TABLE_BLOCK_RE = re.compile(r"<table\b.*?</table>", re.IGNORECASE | re.DOTALL)
@@ -501,6 +510,12 @@ def _is_date_token(cell: str) -> bool:
     return bool(s and _DATE_TOKEN_RE.match(s))
 
 
+def _is_space_date_token(cell: str) -> bool:
+    """Return True for a bounded single-line space-separated `MM DD` posting date (`01..12`, `01..31`)."""
+    s = cell.strip()
+    return bool(s and _SPACE_DATE_TOKEN_RE.match(s))
+
+
 def _is_voucher_or_code(cell: str) -> bool:
     s = cell.strip()
     if not s:
@@ -508,15 +523,64 @@ def _is_voucher_or_code(cell: str) -> bool:
     return bool(_VOUCHER_CODE_RE.match(s) or _SHORT_CODE_RE.match(s))
 
 
+def _has_space_date_detail_companion(row: Sequence[str], n_cols: int) -> bool:
+    """Return True when a row starting with `MM DD` also carries a real voucher, service date, or ledger short code."""
+    c1 = row[1].strip() if n_cols > 1 else ""
+    c2 = row[2].strip() if n_cols > 2 else ""
+    if _VOUCHER_CODE_RE.match(c1) or _VOUCHER_CODE_RE.match(c2):
+        return True
+    if any(_is_date_token(c) for c in row[1:]):
+        return True
+    if _ALNUM_SHORT_CODE_RE.match(c1) and any(c.strip() for c in row[2:]):
+        return True
+    if not c1 and _ALNUM_SHORT_CODE_RE.match(c2) and any(c.strip() for c in row[3:]):
+        return True
+    return False
+
+
 def _row_is_data_like_header(row: Sequence[str]) -> bool:
     """Return True when a `<thead>` row actually contains ledger data/amounts rather than column titles."""
     money_cnt = sum(1 for c in row if _cell_money_sum(c) is not None)
     date_cnt = sum(1 for c in row if _is_date_token(c))
+    if row and _is_space_date_token(row[0]) and _row_is_detail_signature(row, len(row)):
+        date_cnt += 1
     return money_cnt >= 1 or date_cnt >= 2
 
 
 def _row_has_total_label(row: Sequence[str]) -> bool:
     return any(bool(_TOTAL_KEYWORD_RE.search(c)) for c in row if c)
+
+
+def _is_column_header_row(row: Sequence[str]) -> bool:
+    """Return True when a multi-column row matches a column header (initial or repeated mid-table)."""
+    non_empty = [c.strip() for c in row if c.strip()]
+    if len(non_empty) < 2:
+        return False
+    if any(
+        _cell_money_sum(c) is not None
+        or _extract_inline_money(c) is not None
+        or _is_date_token(c)
+        or _is_space_date_token(c)
+        or _VOUCHER_CODE_RE.match(c)
+        for c in non_empty
+    ):
+        return False
+    if not any(_NON_MONEY_HEADER_RE.search(c) for c in non_empty[:-1]):
+        return False
+    last = non_empty[-1]
+    if last.endswith(":"):
+        return False
+    return bool(_MONEY_HEADER_RE.search(last) or _TOTAL_COLUMN_HEADER_RE.match(last))
+
+
+def _is_footnote_row(row: Sequence[str]) -> bool:
+    """Return True when a row is a prose footnote/note line (e.g. `Note: Totals may not add due to rounding.`)."""
+    non_empty = [c.strip() for c in row if c.strip()]
+    if not non_empty:
+        return False
+    if any(_cell_money_sum(c) is not None for c in non_empty):
+        return False
+    return bool(_FOOTNOTE_ROW_RE.match(non_empty[0]))
 
 
 def _row_is_detail_signature(row: Sequence[str], n_cols: int) -> bool:
@@ -531,6 +595,8 @@ def _row_is_detail_signature(row: Sequence[str], n_cols: int) -> bool:
     if _is_date_token(c0):
         if _is_voucher_or_code(c1) or _is_voucher_or_code(c2) or any(c.strip() for c in row[1:-1]):
             return True
+    if _is_space_date_token(c0) and _has_space_date_detail_companion(row, n_cols):
+        return True
     if _VOUCHER_CODE_RE.match(c0) and any(c.strip() for c in row[1:-1]):
         return True
     return False
@@ -867,6 +933,9 @@ def _audit_single_table(
     section_data_row_count = 0
     section_started_cleanly = bool(header_rows)
     prev_was_total = False
+    prior_data_rows = 0
+    prior_subtotal_rows = 0
+    after_fresh_empty_heading = False
 
     for local_i, row in enumerate(data_rows):
         abs_i = data_start + local_i
@@ -877,6 +946,9 @@ def _audit_single_table(
             section_data_row_count = 0
             section_started_cleanly = True
             prev_was_total = False
+            continue
+
+        if _is_column_header_row(row) or _is_footnote_row(row):
             continue
 
         has_total = _row_has_total_label(row)
@@ -898,6 +970,7 @@ def _audit_single_table(
             section_data_row_count = 0
             section_started_cleanly = _CONTINUATION_HEADING_RE.search(row[0].strip()) is None
             prev_was_total = False
+            after_fresh_empty_heading = section_started_cleanly
             continue
 
         if has_total:
@@ -914,18 +987,27 @@ def _audit_single_table(
                         break
 
             if not row_col_amts:
-                if section_data_row_count >= 2:
+                has_prior_rows_for_total = section_data_row_count >= 1 or (
+                    not after_fresh_empty_heading and (prior_data_rows >= 1 or prior_subtotal_rows >= 1)
+                )
+                if has_prior_rows_for_total:
                     issues.append(
                         TableAlignmentIssue(
                             kind="subtotal_mismatch",
                             table_index=table_index,
                             row_index=abs_i,
                             message="Total row is missing a printed amount",
-                            expected=round(sum(section_rows_rightmost), 2),
+                            expected=(
+                                round(sum(section_rows_rightmost), 2)
+                                if section_rows_rightmost
+                                else None
+                            ),
                             actual=None,
                             row_preview=_row_preview(row),
                         )
                     )
+                    prior_subtotal_rows += 1
+                after_fresh_empty_heading = False
                 section_rows_money.clear()
                 section_rows_rightmost.clear()
                 section_data_row_count = 0
@@ -988,6 +1070,8 @@ def _audit_single_table(
                             )
                         )
 
+            prior_subtotal_rows += 1
+            after_fresh_empty_heading = False
             section_rows_money.clear()
             section_rows_rightmost.clear()
             section_data_row_count = 0
@@ -1004,11 +1088,15 @@ def _audit_single_table(
             section_rows_money.append(row_amts)
             section_rows_rightmost.append(row_amts[max(row_amts)])
             section_data_row_count += 1
+            prior_data_rows += 1
+            after_fresh_empty_heading = False
             prev_was_total = False
         elif detail_flags[local_i]:
             # Count structured detail rows even when their amount cell was dropped so a nonzero
             # printed section TOTAL still detects `sum=0.00 != printed`.
             section_data_row_count += 1
+            prior_data_rows += 1
+            after_fresh_empty_heading = False
             prev_was_total = False
 
     # 4. Horizontal accounting-balance check (`opening + sum(adjustments/net) == closing`).
@@ -1909,6 +1997,14 @@ def _fuzzy_voucher_in_tokens(voucher: str, band_tokens: set[str]) -> bool:
     return False
 
 
+def _space_date_blob_pattern(row: Sequence[str]) -> re.Pattern[str] | None:
+    """Return a boundary-anchored regex matching a detail row's leading `MM DD` date in Vision blobs."""
+    if not row or not _is_space_date_token(row[0]) or not _row_is_detail_signature(row, len(row)):
+        return None
+    mm, dd = row[0].strip().split()
+    return re.compile(rf"(?<![\d/-]){mm}(?:\s+|[-/]){dd}(?![\d/-])")
+
+
 def _match_row_to_vision_band(
     row: Sequence[str],
     bands: Sequence[Sequence[OCRLine]],
@@ -1921,6 +2017,7 @@ def _match_row_to_vision_band(
     """Match a truncated detail table row to its unique Vision horizontal Y-band."""
     vouchers = [c.strip().lower() for c in row[:4] if _VOUCHER_CODE_RE.match(c.strip())]
     dates = [c.strip().lower() for c in row if _is_date_token(c.strip())]
+    space_date_pat = _space_date_blob_pattern(row)
     row_toks = _norm_anchor_tokens(" ".join(row))
 
     hi_idx = len(bands) if max_band_idx is None else min(len(bands), max_band_idx)
@@ -1938,6 +2035,8 @@ def _match_row_to_vision_band(
         for d in dates:
             if d in blob:
                 score += 2.5
+        if space_date_pat is not None and space_date_pat.search(blob) is not None:
+            score += 2.5
         if row_toks:
             score += 0.8 * float(len(row_toks & btoks))
         if score > best_score:
@@ -2050,6 +2149,18 @@ def _patch_html_table_block(
                 new_inner = inner + empty_cell
             elif row[0].strip() and all(not c.strip() for c in row[1:]):
                 # Heading-only row: append trailing empty cell.
+                new_inner = inner + empty_cell
+            elif (
+                ri >= parsed.header_row_count
+                and not _is_column_header_row(row)
+                and not _is_footnote_row(row)
+                and _row_has_total_label(row)
+                and bool(row[-1].strip())
+                and _cell_money_sum(row[-1]) is None
+                and _extract_inline_money(row[-1]) is None
+                and not _cell_looks_like_corrupted_amount(row[-1])
+            ):
+                # Unrecovered label-only subtotal/total row: append trailing blank amount cell so label stays in col -2.
                 new_inner = inner + empty_cell
             elif base_cols >= 3:
                 # Summary / total row: insert blank cell at col 1 so right-aligned labels and amounts align to rightmost col.
@@ -2176,8 +2287,13 @@ def recover_truncated_table_amounts(
                     bi_mid = matched_band_by_row[prev_ri] + 1
                     row = parsed.rows[ri]
                     row_dates = [c.strip().lower() for c in row if _is_date_token(c.strip())]
+                    space_date_pat = _space_date_blob_pattern(row)
                     row_toks = _norm_anchor_tokens(" ".join(row))
-                    if any(d in band_blobs[bi_mid] for d in row_dates) or bool(row_toks & band_tokens[bi_mid]):
+                    if (
+                        any(d in band_blobs[bi_mid] for d in row_dates)
+                        or (space_date_pat is not None and space_date_pat.search(band_blobs[bi_mid]) is not None)
+                        or bool(row_toks & band_tokens[bi_mid])
+                    ):
                         matched_band_by_row[ri] = bi_mid
 
             recovered_by_row: dict[int, str] = {}
