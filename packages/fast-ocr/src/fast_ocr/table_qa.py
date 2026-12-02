@@ -165,9 +165,9 @@ def _extract_inline_money(cell: str) -> float | None:
 def _parse_vision_money_token(text: str, *, allow_implied_cents: bool = False) -> float | None:
     """Parse a right-margin Apple Vision monetary token, tolerating faint dot/comma OCR quirks."""
     s = " ".join(str(text or "").split()).strip()
-    # Strip leading/trailing scan-speck punctuation (apostrophes, quotes, middots, stray commas/periods)
-    # while strictly preserving minus/plus signs and accounting parentheses.
-    s = s.strip("'`\"·•‘’“”~_,.").strip()
+    # Strip leading/trailing scan-speck punctuation (apostrophes, quotes, middots, stray commas)
+    # while strictly preserving minus/plus signs, accounting parentheses, and leading decimal points (e.g. `.50`).
+    s = s.lstrip("'`\"·•‘’“”~_,").rstrip("'`\"·•‘’“”~_,.").strip()
     if not s:
         return None
     exact = parse_money_value(s)
