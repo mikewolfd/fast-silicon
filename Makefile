@@ -77,6 +77,7 @@ test-cpu: hw-check
 		packages/fast-qwen3/tests/test_fast_qwen3_multimodal_rolling_cpu.py \
 		packages/fast-qwen3/tests/test_ms123_guards_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_cpu.py \
+		packages/fast-ocr/tests/test_fast_ocr_forms_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_regions_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_whitepatch_vocab_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_confidence_splice_cpu.py \
