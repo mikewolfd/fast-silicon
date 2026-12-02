@@ -53,6 +53,7 @@ from .numeric_recovery import (
     compute_missing_numeric_crop_boxes_px,
     find_filtered_missing_numbers,
     find_recovered_numbers,
+    should_trigger_confidence_zoom,
 )
 from .paths import (
     DEFAULT_OVIS_GFM_REPO,
@@ -1642,6 +1643,7 @@ class FastOvisOCREngine:
                 temperature=temperature,
                 pre_analysis=vision_res,
                 auto_loop_recover=do_loop_recover,
+                continue_on_truncation=do_cont_trunc,
                 collect_logprob_confidence=collect_logprob_confidence,
                 _force_loop_breaker=retry_lb,
                 _loop_retry_depth=int(_loop_retry_depth) + 1,
@@ -1794,6 +1796,7 @@ class FastOvisOCREngine:
                 max_tokens=tok_cap,
                 temperature=temperature,
                 mode=zoom_mode,
+                conf_summary=conf_summary,
             )
             if z_res is not None:
                 prep_ms += float(z_res.timings.preprocess_ms)
@@ -2011,11 +2014,17 @@ class FastOvisOCREngine:
         max_tokens: int,
         temperature: float,
         mode: ZoomRecoverMode = "append",
+        conf_summary: LogprobConfidence | Mapping[str, Any] | None = None,
     ) -> tuple[str, str, OCRResult | None, dict[str, Any] | None]:
         """Run targeted 2x zoom crop pass(es) when ANE Vision detects multi-digit numbers absent from VLM text."""
         zoom_mode = normalize_zoom_recover_mode(mode)
         if zoom_mode == "off":
             return rendered, raw_text, None, None
+        conf_gate_meta: dict[str, Any] | None = None
+        if zoom_mode == "auto":
+            should_zoom, conf_gate_meta = should_trigger_confidence_zoom(conf_summary)
+            if not should_zoom:
+                return rendered, raw_text, None, None
         vision_text = vision_res.text or vision_res.raw_text
         missing_nums = find_filtered_missing_numbers(vision_text, rendered)
         if not missing_nums:
@@ -2146,6 +2155,8 @@ class FastOvisOCREngine:
             "crop_boxes_px": used_boxes,
             "zoom_ms": round(float(agg_z_res.timings.total_ms), 3),
         }
+        if conf_gate_meta is not None:
+            meta["confidence_gate"] = conf_gate_meta
         if not appended:
             if skip_reasons:
                 meta["skipped_append_reason"] = skip_reasons[0]
@@ -2748,6 +2759,7 @@ class FastOvisOCREngine:
                     temperature=temperature,
                     pre_analysis=(None if retry_rot_reset else vision_res),
                     auto_loop_recover=True,
+                    continue_on_truncation=do_cont_trunc,
                     collect_logprob_confidence=collect_logprob_confidence,
                     _force_loop_breaker=retry_lb,
                     _loop_retry_depth=1,
@@ -2870,6 +2882,18 @@ class FastOvisOCREngine:
                             eff_finish_reason = "stop"
                         validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
 
+            mm_tel = getattr(mm_res, "telemetry", None)
+            conf_summary_i: LogprobConfidence | None = (
+                summarize_logprob_confidence(
+                    [float(step["logprob"]) for step in mm_tel],
+                    probs=[float(step["prob"]) for step in mm_tel] if all("prob" in step for step in mm_tel) else None,
+                    margins=[float(step["margin"]) for step in mm_tel] if all("margin" in step for step in mm_tel) else None,
+                    entropies=[float(step["entropy"]) for step in mm_tel] if all("entropy" in step for step in mm_tel) else None,
+                )
+                if mm_tel
+                else None
+            )
+
             zoom_meta: dict[str, Any] | None = None
             if do_zoom_req and (schema_seq[i] is None) and vision_res is not None and vision_res.lines:
                 rendered, raw_text, z_res, zoom_meta = self._run_zoom_recovery(
@@ -2888,6 +2912,7 @@ class FastOvisOCREngine:
                     max_tokens=tok_cap,
                     temperature=temperature,
                     mode=zoom_mode_req,
+                    conf_summary=conf_summary_i,
                 )
                 if z_res is not None:
                     prep_ms += float(z_res.timings.preprocess_ms)
@@ -2972,14 +2997,8 @@ class FastOvisOCREngine:
                 metadata["truncation_continuation"] = cont_meta
             if table_qa_rec_meta is not None:
                 metadata["table_qa_recovery"] = table_qa_rec_meta
-            mm_tel = getattr(mm_res, "telemetry", None)
-            if mm_tel:
-                metadata["logprob_confidence"] = summarize_logprob_confidence(
-                    [float(step["logprob"]) for step in mm_tel],
-                    probs=[float(step["prob"]) for step in mm_tel] if all("prob" in step for step in mm_tel) else None,
-                    margins=[float(step["margin"]) for step in mm_tel] if all("margin" in step for step in mm_tel) else None,
-                    entropies=[float(step["entropy"]) for step in mm_tel] if all("entropy" in step for step in mm_tel) else None,
-                ).to_dict()
+            if conf_summary_i is not None:
+                metadata["logprob_confidence"] = conf_summary_i.to_dict()
 
             item_total_ms = prep_ms + vision_ms_arr[i] + vit_ms + prefill_ms + dec_ms + post_ms
             results.append(
