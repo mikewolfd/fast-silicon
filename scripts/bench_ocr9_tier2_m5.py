@@ -34,6 +34,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import tempfile
 import time
 from typing import Any, Iterator, Mapping, Sequence
@@ -78,6 +79,7 @@ STAGE_B_DEFAULT_KIE_SUITES: tuple[str, ...] = ("vrdu_ad_buy", "vrdu_registration
 
 KIE_MODEL_ALIASES: dict[str, tuple[str, ...]] = {
     "qwen3.5-4b-optiq": ("mlx-community/Qwen3.5-4B-OptiQ-4bit",),
+    "qwen3.5-4b-bf16": ("Qwen/Qwen3.5-4B",),
     "qwen3.5-4b": ("mlx-community/Qwen3.5-4B-OptiQ-4bit", "Qwen/Qwen3.5-4B"),
     "qwen3.5-9b-optiq": ("mlx-community/Qwen3.5-9B-OptiQ-4bit",),
     "qwen3.5-9b": ("mlx-community/Qwen3.5-9B-OptiQ-4bit",),
@@ -86,6 +88,15 @@ KIE_MODEL_ALIASES: dict[str, tuple[str, ...]] = {
     "ovisocr3": ("ovisocr3",),
     "ovis3": ("ovisocr3",),
 }
+
+_VISION_KEY_PREFIXES: tuple[str, ...] = (
+    "visual.",
+    "model.visual.",
+    "vision_tower.",
+    "model.vision_tower.",
+    "vision_model.",
+    "model.vision_model.",
+)
 
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
 
@@ -193,12 +204,62 @@ def _gpu_validation_lock() -> Iterator[None]:
             os.close(fd)
 
 
+def inspect_safetensors_vision_keys(model_dir: Path | str) -> dict[str, Any]:
+    """Read binary `.safetensors` headers (stdlib only, zero MLX) to verify real vision weights on disk."""
+    root = Path(model_dir).expanduser().resolve()
+    shards = sorted(p for p in root.glob("*.safetensors") if p.is_file())
+    total_keys = 0
+    vision_keys = 0
+    parse_errors: list[str] = []
+
+    for sp in shards:
+        try:
+            with sp.open("rb") as fh:
+                hdr_len_bytes = fh.read(8)
+                if len(hdr_len_bytes) < 8:
+                    parse_errors.append(f"{sp.name}: truncated header length")
+                    continue
+                (hdr_len,) = struct.unpack("<Q", hdr_len_bytes)
+                if hdr_len <= 0 or hdr_len > 128 * 1024 * 1024:
+                    parse_errors.append(f"{sp.name}: invalid header length {hdr_len}")
+                    continue
+                hdr_raw = fh.read(hdr_len)
+                if len(hdr_raw) < hdr_len:
+                    parse_errors.append(f"{sp.name}: truncated header body")
+                    continue
+                hdr = json.loads(hdr_raw.decode("utf-8"))
+                if not isinstance(hdr, Mapping):
+                    parse_errors.append(f"{sp.name}: header is not a JSON object")
+                    continue
+                for key in hdr.keys():
+                    if key == "__metadata__":
+                        continue
+                    total_keys += 1
+                    if any(str(key).startswith(pfx) for pfx in _VISION_KEY_PREFIXES):
+                        vision_keys += 1
+        except Exception as exc:
+            parse_errors.append(f"{sp.name}: {type(exc).__name__}: {exc}")
+
+    return {
+        "shard_count": len(shards),
+        "total_tensor_keys": total_keys,
+        "vision_tensor_keys": vision_keys,
+        "has_vision_weights": vision_keys > 0,
+        "parse_errors": parse_errors,
+    }
+
+
 def resolve_kie_model_spec(
     spec: str | None,
     *,
     local_files_only: bool = True,
+    require_vision_weights: bool = True,
 ) -> dict[str, Any]:
-    """Resolve a CLI `--kie-model` spec to a local snapshot without unapproved downloads."""
+    """Resolve a CLI `--kie-model` spec to a local snapshot without unapproved downloads.
+
+    When `require_vision_weights=True`, inspects actual `.safetensors` headers on disk so
+    text-only snapshots with stale `index.json` vision references fail cleanly at preflight.
+    """
     raw = (spec or "").strip()
     low = raw.lower()
     if not raw or low in ("none", "off", "skip"):
@@ -207,42 +268,90 @@ def resolve_kie_model_spec(
             "available": False,
             "status": "disabled",
             "local_path": None,
+            "receipt_path": None,
             "resolved_repo": None,
             "reason": "Disabled by caller",
         }
 
     candidates = KIE_MODEL_ALIASES.get(low, (raw,))
     errors: list[str] = []
+    missing_vision_only = False
+    last_vis_info: dict[str, Any] | None = None
     for cand in candidates:
         try:
             resolved = resolve_ocr_model_dir(cand, local_files_only=local_files_only)
             info = inspect_ocr_model_dir(resolved, requested=cand)
-            if info.get("complete"):
-                return {
-                    "requested": raw,
-                    "available": True,
-                    "status": "ready",
-                    "local_path": str(resolved),
-                    "receipt_path": _sanitize_path_for_receipt(resolved),
-                    "resolved_repo": cand,
-                    "model_type": info.get("model_type"),
-                    "quantization": info.get("quantization"),
-                    "resolved_preset": info.get("resolved_preset"),
-                    "reason": None,
-                }
-            errors.append(f"{cand}: incomplete snapshot")
+            if not info.get("complete"):
+                errors.append(f"{cand}: incomplete snapshot")
+                continue
+            vis_info = inspect_safetensors_vision_keys(resolved)
+            last_vis_info = vis_info
+            if require_vision_weights and not vis_info["has_vision_weights"]:
+                missing_vision_only = True
+                errors.append(
+                    f"{cand}: text-only .safetensors on disk "
+                    f"(0 vision keys out of {vis_info['total_tensor_keys']} tensor keys across {vis_info['shard_count']} shard(s))"
+                )
+                continue
+            return {
+                "requested": raw,
+                "available": True,
+                "status": "ready",
+                "local_path": str(resolved),
+                "receipt_path": _sanitize_path_for_receipt(resolved),
+                "resolved_repo": cand,
+                "model_type": info.get("model_type"),
+                "quantization": info.get("quantization"),
+                "resolved_preset": info.get("resolved_preset"),
+                "safetensors_vision_check": vis_info,
+                "reason": None,
+            }
         except Exception as exc:
             errors.append(f"{cand}: {type(exc).__name__}: {exc}")
 
     return {
         "requested": raw,
         "available": False,
-        "status": "missing_local_model",
+        "status": "missing_vision_weights" if missing_vision_only else "missing_local_model",
         "local_path": None,
         "receipt_path": None,
         "resolved_repo": candidates[0] if candidates else raw,
+        "safetensors_vision_check": last_vis_info,
         "reason": "; ".join(errors) if errors else "Not found in local cache",
     }
+
+
+def _atomic_write_receipt(
+    report: Mapping[str, Any],
+    out_path: Path | None,
+    md_out_path: Path | None = None,
+) -> None:
+    """Atomically flush sanitized JSON (and optional Markdown) checkpoint receipts to disk."""
+    if out_path is None and md_out_path is None:
+        return
+    clean_report = _sanitize_receipt_obj(report)
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{out_path.name}.", suffix=".tmp", dir=str(out_path.parent))
+        tmp_p = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(clean_report, indent=2, ensure_ascii=True) + "\n")
+            os.replace(tmp_p, out_path)
+        except Exception:
+            tmp_p.unlink(missing_ok=True)
+            raise
+    if md_out_path is not None:
+        md_out_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{md_out_path.name}.", suffix=".tmp", dir=str(md_out_path.parent))
+        tmp_p = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(render_markdown_receipt(clean_report))
+            os.replace(tmp_p, md_out_path)
+        except Exception:
+            tmp_p.unlink(missing_ok=True)
+            raise
 
 
 def build_staging_status(
@@ -252,9 +361,17 @@ def build_staging_status(
     max_items: int | None = None,
     local_files_only: bool = True,
 ) -> dict[str, Any]:
-    """Build explicit offline staging status for `nuextract3` and `extractbench` receipts."""
-    nu_spec = resolve_kie_model_spec("nuextract3", local_files_only=local_files_only)
+    """Build explicit offline staging status for `nuextract3`, `qwen3.5-4b-optiq`, and `extractbench` receipts."""
+    nu_spec = resolve_kie_model_spec("nuextract3", local_files_only=local_files_only, require_vision_weights=True)
     nu_status = "staged_locally" if nu_spec.get("available") else "not_staged_locally"
+
+    q4_spec = resolve_kie_model_spec("qwen3.5-4b-optiq", local_files_only=local_files_only, require_vision_weights=True)
+    if q4_spec.get("available"):
+        q4_status = "staged_locally"
+    elif q4_spec.get("status") == "missing_vision_weights":
+        q4_status = "text_only_no_vision_weights_on_disk"
+    else:
+        q4_status = "not_staged_locally"
 
     eb_status = "skipped_missing_pdfs (0/0)"
     try:
@@ -276,6 +393,7 @@ def build_staging_status(
     return {
         "local_files_only": bool(local_files_only),
         "nuextract3": nu_status,
+        "qwen3.5-4b-optiq": q4_status,
         "extractbench": eb_status,
     }
 
@@ -1126,37 +1244,49 @@ def _run_fast_ocr_suite(
     batch_size: int,
     raster_only: bool = False,
 ) -> tuple[list[Any], float, float]:
-    """Run `FastOCR` over one OCR suite in either native+auto or raster-only mode."""
+    """Run `FastOCR` over one OCR suite with chunked memory-bounded image loading."""
     from PIL import Image
 
-    pre_imgs: list[Any] | None = None
-    if suite in ("omnidocbench_en", "puredocbench_legal_gov"):
-        pre_imgs = []
-        for it in items:
-            with Image.open(it["image_path"]) as im:
-                pre_imgs.append(im.convert("RGB"))
-    elif raster_only:
-        pre_imgs = []
-        for it in items:
-            if it.get("pdf_path"):
-                pre_imgs.append(_render_pdf_page_pil(it["pdf_path"], dpi=dpi, page_index=int(it.get("page_index", 0))))
-            elif it.get("pdf_bytes"):
-                pre_imgs.append(_render_pdf_page_pil(it["pdf_bytes"], dpi=dpi, page_index=0))
-            elif it.get("image_bytes"):
-                pre_imgs.append(_bytes_to_pil(it["image_bytes"]))
-            else:
-                with Image.open(it["image_path"]) as im:
-                    pre_imgs.append(im.convert("RGB"))
-
     _mx_reset_peak()
-    t0 = time.perf_counter()
+    chunk_sz = max(1, int(batch_size))
     results: list[Any] = []
-    if pre_imgs is not None:
-        results = eng.ocr_images(pre_imgs, batch_size=batch_size)
-        for im in pre_imgs:
-            im.close()
-        del pre_imgs
-        gc.collect()
+    max_peak_gb = 0.0
+    t0 = time.perf_counter()
+
+    if suite in ("omnidocbench_en", "puredocbench_legal_gov"):
+        # Pass path strings in bounded chunks so giant multi-page PNGs (e.g. 31-MP stitched PureDocBench
+        # scans) are never decoded into RAM all 72 at once.
+        for start in range(0, len(items), chunk_sz):
+            chunk_paths = [str(it["image_path"]) for it in items[start : start + chunk_sz]]
+            results.extend(eng.ocr_images(chunk_paths, batch_size=batch_size))
+            _mx_sync()
+            max_peak_gb = max(max_peak_gb, _mx_peak_gb())
+            gc.collect()
+    elif raster_only:
+        for start in range(0, len(items), chunk_sz):
+            chunk_items = items[start : start + chunk_sz]
+            chunk_imgs: list[Any] = []
+            try:
+                for it in chunk_items:
+                    if it.get("pdf_path"):
+                        chunk_imgs.append(
+                            _render_pdf_page_pil(it["pdf_path"], dpi=dpi, page_index=int(it.get("page_index", 0)))
+                        )
+                    elif it.get("pdf_bytes"):
+                        chunk_imgs.append(_render_pdf_page_pil(it["pdf_bytes"], dpi=dpi, page_index=0))
+                    elif it.get("image_bytes"):
+                        chunk_imgs.append(_bytes_to_pil(it["image_bytes"]))
+                    else:
+                        with Image.open(it["image_path"]) as im:
+                            chunk_imgs.append(im.convert("RGB"))
+                results.extend(eng.ocr_images(chunk_imgs, batch_size=batch_size))
+                _mx_sync()
+                max_peak_gb = max(max_peak_gb, _mx_peak_gb())
+            finally:
+                for im in chunk_imgs:
+                    im.close()
+                del chunk_imgs
+                gc.collect()
     elif suite == "doclaynet_gov":
         with tempfile.TemporaryDirectory(prefix="ocr9_doclaynet_") as tmp_dir:
             for idx_p, it in enumerate(items):
@@ -1171,6 +1301,8 @@ def _run_fast_ocr_suite(
                         results.append(eng.ocr_image(im))
                     finally:
                         im.close()
+        _mx_sync()
+        max_peak_gb = max(max_peak_gb, _mx_peak_gb())
     else:
         for it in items:
             if it.get("pdf_path"):
@@ -1184,10 +1316,11 @@ def _run_fast_ocr_suite(
             else:
                 with Image.open(it["image_path"]) as im:
                     results.append(eng.ocr_image(im.convert("RGB")))
-    _mx_sync()
+        _mx_sync()
+        max_peak_gb = max(max_peak_gb, _mx_peak_gb())
+
     wall_s = time.perf_counter() - t0
-    peak_gb = _mx_peak_gb()
-    return results, wall_s, peak_gb
+    return results, wall_s, max_peak_gb
 
 
 def _run_missing_tounicode_vision_audit(
@@ -1433,10 +1566,31 @@ def _run_kie_model_sweep(
     max_tokens: int,
     max_items: int | None,
     local_files_only: bool,
+    existing_report: dict[str, Any] | None = None,
+    checkpoint_fn: Any | None = None,
 ) -> dict[str, Any]:
-    """Run visual JSON KIE suites with `llguidance`, `field_boxes`, and `logprob_confidence='auto'`."""
+    """Run visual JSON KIE suites with `llguidance`, `field_boxes`, chunked loading, and per-suite checkpoints."""
     from fast_ocr.ovis_engine import FastOvisOCREngine
     from PIL import Image
+
+    report: dict[str, Any] = (
+        dict(existing_report)
+        if isinstance(existing_report, Mapping)
+        else {
+            "model_label": model_label,
+            "model_path": _sanitize_path_for_receipt(model_path),
+            "mpp_linear_stats": None,
+            "suites": {},
+        }
+    )
+    report.setdefault("suites", {})
+
+    pending_suites = [
+        s for s in suites if not (isinstance(report["suites"].get(s), Mapping) and report["suites"][s].get("status") == "ok")
+    ]
+    if not pending_suites:
+        print(f"[ocr9][stage-b][kie:{model_label}] all suites already completed (resume skip)", flush=True)
+        return report
 
     eng = FastOvisOCREngine(
         model_path=model_path,
@@ -1445,12 +1599,9 @@ def _run_kie_model_sweep(
         collect_logprob_confidence="auto",
     )
     mpp_stats = eng.lm.mpp_linear_stats() if hasattr(eng.lm, "mpp_linear_stats") else None
-    report: dict[str, Any] = {
-        "model_label": model_label,
-        "model_path": _sanitize_path_for_receipt(model_path),
-        "mpp_linear_stats": dict(mpp_stats) if isinstance(mpp_stats, Mapping) else None,
-        "suites": {},
-    }
+    report["model_label"] = model_label
+    report["model_path"] = _sanitize_path_for_receipt(model_path)
+    report["mpp_linear_stats"] = dict(mpp_stats) if isinstance(mpp_stats, Mapping) else None
 
     try:
         tiny = Image.new("RGB", (64, 64), (255, 255, 255))
@@ -1459,7 +1610,8 @@ def _run_kie_model_sweep(
         )
         _mx_sync()
 
-        for suite in suites:
+        chunk_sz = max(1, int(batch_size))
+        for suite in pending_suites:
             items = _load_suite_items(
                 suite,
                 cache_dir=cache_dir,
@@ -1482,53 +1634,68 @@ def _run_kie_model_sweep(
                         f"({eb_ready['staged_pdfs']}/{eb_ready['total_items']} PDFs)",
                         flush=True,
                     )
+                    if callable(checkpoint_fn):
+                        checkpoint_fn()
                     continue
                 items = eb_ready["ready_items"]
 
             if not items:
                 continue
 
-            pils: list[Any] = []
-            prompts: list[str] = []
-            schemas: list[Mapping[str, Any]] = []
-            for it in items:
-                if suite == "cord_v2":
-                    pils.append(_bytes_to_pil(it["image_bytes"]))
-                    prompts.append(build_cord_v2_prompt(it["schema"]))
-                    schemas.append(it["schema"])
-                elif suite in ("vrdu_ad_buy", "vrdu_registration"):
-                    corpus_label = (
-                        "FCC political ad-buy invoice"
-                        if suite == "vrdu_ad_buy"
-                        else "DOJ FARA registration form"
-                    )
-                    pils.append(_render_pdf_page_pil(it["pdf_path"], dpi=dpi, page_index=int(it.get("page_index", 0))))
-                    prompts.append(build_vrdu_prompt(it["schema"], corpus_label))
-                    schemas.append(it["schema"])
-                elif suite == "extractbench":
-                    pils.append(_render_pdf_page_pil(it["pdf_path"], dpi=dpi, page_index=0))
-                    prompts.append(build_extractbench_prompt(it["data_schema"]))
-                    schemas.append(it["data_schema"])
-
             print(f"[ocr9][stage-b][kie:{model_label}] {suite} (n={len(items)}, bs={batch_size})", flush=True)
             _mx_reset_peak()
+            outs: list[Any] = []
+            max_peak_gb = 0.0
             t0 = time.perf_counter()
-            outs = eng.ocr_images(
-                pils,
-                prompts=prompts,
-                schemas=schemas,
-                output_format="raw",
-                max_tokens=max_tokens,
-                batch_size=batch_size,
-                collect_logprob_confidence="auto",
-            )
-            _mx_sync()
+
+            for start in range(0, len(items), chunk_sz):
+                chunk_items = items[start : start + chunk_sz]
+                pils: list[Any] = []
+                prompts: list[str] = []
+                schemas: list[Mapping[str, Any]] = []
+                try:
+                    for it in chunk_items:
+                        if suite == "cord_v2":
+                            pils.append(_bytes_to_pil(it["image_bytes"]))
+                            prompts.append(build_cord_v2_prompt(it["schema"]))
+                            schemas.append(it["schema"])
+                        elif suite in ("vrdu_ad_buy", "vrdu_registration"):
+                            corpus_label = (
+                                "FCC political ad-buy invoice"
+                                if suite == "vrdu_ad_buy"
+                                else "DOJ FARA registration form"
+                            )
+                            pils.append(
+                                _render_pdf_page_pil(it["pdf_path"], dpi=dpi, page_index=int(it.get("page_index", 0)))
+                            )
+                            prompts.append(build_vrdu_prompt(it["schema"], corpus_label))
+                            schemas.append(it["schema"])
+                        elif suite == "extractbench":
+                            pils.append(_render_pdf_page_pil(it["pdf_path"], dpi=dpi, page_index=0))
+                            prompts.append(build_extractbench_prompt(it["data_schema"]))
+                            schemas.append(it["data_schema"])
+
+                    outs.extend(
+                        eng.ocr_images(
+                            pils,
+                            prompts=prompts,
+                            schemas=schemas,
+                            output_format="raw",
+                            max_tokens=max_tokens,
+                            batch_size=batch_size,
+                            collect_logprob_confidence="auto",
+                        )
+                    )
+                    _mx_sync()
+                    max_peak_gb = max(max_peak_gb, _mx_peak_gb())
+                finally:
+                    for im in pils:
+                        im.close()
+                    del pils
+                    gc.collect()
+
             wall_s = time.perf_counter() - t0
-            peak_gb = _mx_peak_gb()
-            for im in pils:
-                im.close()
-            del pils
-            gc.collect()
+            _mx_reset_peak()
 
             preds = [r.text for r in outs]
             reasons = [r.finish_reason for r in outs]
@@ -1538,18 +1705,20 @@ def _run_kie_model_sweep(
                 "status": "ok",
                 "wall_s": round(wall_s, 3),
                 "pages_per_sec": round(float(len(items)) / max(wall_s, 1e-6), 4),
-                "peak_gb": peak_gb,
+                "peak_gb": max_peak_gb,
                 "llguidance": True,
                 "kie_metadata": kie_meta,
                 **ev_rec,
             }
             print(
-                f"  [{suite}][{model_label}] wall={wall_s:.2f}s peak={peak_gb:.3f}GB "
+                f"  [{suite}][{model_label}] wall={wall_s:.2f}s peak={max_peak_gb:.3f}GB "
                 f"f1={ev_rec['metrics']['grounded_field_f1']:.4f} "
                 f"schema={ev_rec['metrics']['valid_schema_rate']:.4f} "
                 f"fboxes={kie_meta['field_boxes_page_coverage']:.2f}",
                 flush=True,
             )
+            if callable(checkpoint_fn):
+                checkpoint_fn()
     finally:
         eng.close()
         gc.collect()
@@ -1574,120 +1743,164 @@ def run_stage_b(
     kie_max_tokens: int,
     max_items: int | None,
     local_files_only: bool,
+    existing_stage_b: dict[str, Any] | None = None,
+    checkpoint_fn: Any | None = None,
 ) -> dict[str, Any]:
-    """Run Stage B Tier-2 sweep: Gov/Legal OCR + Visual JSON KIE + Validation Gates 1 & 2."""
+    """Run Stage B shortest-first with atomic per-suite checkpoints and `--resume` support.
+
+    Order:
+      1. Gate 2 missing-ToUnicode recovery (`AppleVisionOCR(output_format="text")` vs `"markdown"`).
+      2. Fast Gov OCR suites (`us_gov_ocr`, `doclaynet_gov`) via `OvisOCR3-8bit`.
+      3. Visual JSON KIE (`OvisOCR3-8bit`, then cached `--kie-model`).
+      4. Heavy stitched-PNG OCR (`puredocbench_legal_gov:clean`, chunked loading).
+    """
     from fast_ocr import FastOCR
     from PIL import Image
 
     resolved_ocr = resolve_ocr_model_dir(ocr_model, local_files_only=local_files_only)
-    kie_spec = resolve_kie_model_spec(kie_model, local_files_only=local_files_only)
+    kie_spec = resolve_kie_model_spec(kie_model, local_files_only=local_files_only, require_vision_weights=True)
 
     kie_spec_receipt = {k: v for k, v in kie_spec.items() if k != "local_path"}
-    stage_b: dict[str, Any] = {
-        "ocr_model_path": _sanitize_path_for_receipt(resolved_ocr),
-        "kie_model_spec": kie_spec_receipt,
-        "ocr_suites": {},
-        "missing_tounicode_recovery": {},
-        "kie_models": {},
-    }
+    stage_b: dict[str, Any] = existing_stage_b if isinstance(existing_stage_b, dict) else {}
+    stage_b["ocr_model_path"] = _sanitize_path_for_receipt(resolved_ocr)
+    stage_b["kie_model_spec"] = kie_spec_receipt
+    stage_b.setdefault("ocr_suites", {})
+    stage_b.setdefault("missing_tounicode_recovery", {})
+    stage_b.setdefault("kie_models", {})
 
-    eng = FastOCR(
-        backend="auto",
-        model_path=str(resolved_ocr),
-        table_mode="gfm",
-        output_format="markdown",
-        max_tokens=max_tokens,
-        region_routing=False,
-    )
-    tounicode_inputs: list[tuple[str, Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]]]] = []
-    try:
-        tiny = Image.new("RGB", (64, 64), (255, 255, 255))
-        _ = eng._get_vision_ocr().recognize_image(tiny, output_format="raw")
-        _ = eng._get_ovis_engine().ocr_image(
-            tiny, output_format="raw", crop_margins=False, auto_orient=False, speculative="off", max_tokens=2
-        )
-        _mx_sync()
+    def _flush() -> None:
+        if callable(checkpoint_fn):
+            checkpoint_fn()
 
-        ocr_run_plan: list[tuple[str, str]] = []
-        for s in ocr_suites:
-            if s == "puredocbench_legal_gov":
-                ocr_run_plan.append((s, "clean"))
-                if include_puredoc_real:
-                    ocr_run_plan.append((s, "real"))
-            else:
-                ocr_run_plan.append((s, "default"))
-
-        for suite, track in ocr_run_plan:
-            key = f"{suite}:{track}" if suite == "puredocbench_legal_gov" else suite
-            items = _load_suite_items(
-                suite,
-                cache_dir=cache_dir,
-                lock=lock,
-                max_items=max_items,
-                local_files_only=local_files_only,
-                puredoc_track=track if suite == "puredocbench_legal_gov" else "clean",
-            )
-            if not items:
-                continue
-            nat_stats = _inspect_native_pdf_stats(suite, items)
-            if suite in ("us_gov_ocr", "olmocr_bench"):
-                tounicode_inputs.append((suite, items, nat_stats))
-
-            print(f"[ocr9][stage-b][ocr] {key} (n={len(items)})", flush=True)
-            outs, wall_s, peak_gb = _run_fast_ocr_suite(
-                eng,
-                suite,
-                items,
-                dpi=dpi,
-                batch_size=batch_size,
-                raster_only=False,
-            )
-            preds = [r.text for r in outs]
-            reasons = [r.finish_reason for r in outs]
-            ev_rec = _evaluate_ocr_suite_with_taxonomy(
-                suite, items, preds, reasons, native_stats=nat_stats, allow_html_tables=False
-            )
-            rcounts = _count_routing_backends(outs)
-            stage_b["ocr_suites"][key] = {
-                "status": "ok",
-                "wall_s": round(wall_s, 3),
-                "pages_per_sec": round(float(len(items)) / max(wall_s, 1e-6), 4),
-                "peak_gb": peak_gb,
-                "routing_counts": rcounts,
-                **ev_rec,
-            }
-            print(
-                f"  [{key}] wall={wall_s:.2f}s peak={peak_gb:.3f}GB "
-                f"primary={ev_rec['metrics']['primary']:.4f} "
-                f"table_qa_issues={ev_rec['table_qa']['total_issues']} "
-                f"subtotals_ok={ev_rec['table_qa']['subtotals_verified']}",
-                flush=True,
-            )
-
-        # Ensure olmocr_bench missing-ToUnicode PDFs are included in Validation Gate 2 even if not in Stage B OCR list.
-        if not any(s == "olmocr_bench" for s, _, _ in tounicode_inputs):
+    # Step 1 (shortest, ~5s): Validation Gate 2 zero-MLX AppleVisionOCR(output_format="text") missing-ToUnicode audit.
+    if not (
+        isinstance(stage_b.get("missing_tounicode_recovery"), Mapping)
+        and int(stage_b["missing_tounicode_recovery"].get("n_pages", 0) or 0) > 0
+    ):
+        tounicode_inputs: list[tuple[str, Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]]]] = []
+        for s_name in ("us_gov_ocr", "olmocr_bench"):
             try:
-                olm_items = _load_suite_items(
-                    "olmocr_bench",
+                s_items = _load_suite_items(
+                    s_name,
                     cache_dir=cache_dir,
                     lock=lock,
                     max_items=max_items,
                     local_files_only=local_files_only,
                 )
-                if olm_items:
-                    tounicode_inputs.append(("olmocr_bench", olm_items, _inspect_native_pdf_stats("olmocr_bench", olm_items)))
+                if s_items:
+                    tounicode_inputs.append((s_name, s_items, _inspect_native_pdf_stats(s_name, s_items)))
             except FileNotFoundError:
                 pass
-    finally:
-        eng.close()
-        gc.collect()
-        _mx_reset_peak()
+        print("[ocr9][stage-b][gate2] running zero-MLX missing-ToUnicode recovery audit", flush=True)
+        stage_b["missing_tounicode_recovery"] = _run_missing_tounicode_vision_audit(tounicode_inputs, dpi=dpi)
+        _flush()
+    else:
+        print("[ocr9][stage-b][gate2] skipping completed missing-ToUnicode audit (resume)", flush=True)
 
-    # Validation Gate 2: zero-MLX AppleVisionOCR(output_format="text") recovery on missing-ToUnicode PDFs.
-    stage_b["missing_tounicode_recovery"] = _run_missing_tounicode_vision_audit(tounicode_inputs, dpi=dpi)
+    def _run_ocr_subset(plan: Sequence[tuple[str, str]]) -> None:
+        pending = [
+            (suite, track)
+            for suite, track in plan
+            if not (
+                isinstance(
+                    stage_b["ocr_suites"].get(f"{suite}:{track}" if suite == "puredocbench_legal_gov" else suite),
+                    Mapping,
+                )
+                and stage_b["ocr_suites"][f"{suite}:{track}" if suite == "puredocbench_legal_gov" else suite].get(
+                    "status"
+                )
+                == "ok"
+            )
+        ]
+        if not pending:
+            return
 
-    # KIE sweep: OvisOCR3-8bit baseline + requested local KIE model (if available and distinct).
+        eng = FastOCR(
+            backend="auto",
+            model_path=str(resolved_ocr),
+            table_mode="gfm",
+            output_format="markdown",
+            max_tokens=max_tokens,
+            region_routing=False,
+        )
+        try:
+            tiny = Image.new("RGB", (64, 64), (255, 255, 255))
+            _ = eng._get_vision_ocr().recognize_image(tiny, output_format="raw")
+            _ = eng._get_ovis_engine().ocr_image(
+                tiny, output_format="raw", crop_margins=False, auto_orient=False, speculative="off", max_tokens=2
+            )
+            _mx_sync()
+
+            for suite, track in pending:
+                key = f"{suite}:{track}" if suite == "puredocbench_legal_gov" else suite
+                items = _load_suite_items(
+                    suite,
+                    cache_dir=cache_dir,
+                    lock=lock,
+                    max_items=max_items,
+                    local_files_only=local_files_only,
+                    puredoc_track=track if suite == "puredocbench_legal_gov" else "clean",
+                )
+                if not items:
+                    continue
+                nat_stats = _inspect_native_pdf_stats(suite, items)
+                print(f"[ocr9][stage-b][ocr] {key} (n={len(items)})", flush=True)
+                outs, wall_s, peak_gb = _run_fast_ocr_suite(
+                    eng,
+                    suite,
+                    items,
+                    dpi=dpi,
+                    batch_size=batch_size,
+                    raster_only=False,
+                )
+                preds = [r.text for r in outs]
+                reasons = [r.finish_reason for r in outs]
+                ev_rec = _evaluate_ocr_suite_with_taxonomy(
+                    suite, items, preds, reasons, native_stats=nat_stats, allow_html_tables=False
+                )
+                rcounts = _count_routing_backends(outs)
+                stage_b["ocr_suites"][key] = {
+                    "status": "ok",
+                    "wall_s": round(wall_s, 3),
+                    "pages_per_sec": round(float(len(items)) / max(wall_s, 1e-6), 4),
+                    "peak_gb": peak_gb,
+                    "routing_counts": rcounts,
+                    **ev_rec,
+                }
+                print(
+                    f"  [{key}] wall={wall_s:.2f}s peak={peak_gb:.3f}GB "
+                    f"primary={ev_rec['metrics']['primary']:.4f} "
+                    f"table_qa_issues={ev_rec['table_qa']['total_issues']} "
+                    f"subtotals_ok={ev_rec['table_qa']['subtotals_verified']}",
+                    flush=True,
+                )
+                _mx_reset_peak()
+                gc.collect()
+                _flush()
+        finally:
+            eng.close()
+            gc.collect()
+            _mx_reset_peak()
+
+    fast_ocr_plan: list[tuple[str, str]] = []
+    heavy_ocr_plan: list[tuple[str, str]] = []
+    for s in ocr_suites:
+        if s == "puredocbench_legal_gov":
+            heavy_ocr_plan.append((s, "clean"))
+            if include_puredoc_real:
+                heavy_ocr_plan.append((s, "real"))
+        else:
+            fast_ocr_plan.append((s, "default"))
+
+    # Step 2 (fast Gov OCR, ~5 min): us_gov_ocr(31) -> doclaynet_gov(90).
+    _run_ocr_subset(fast_ocr_plan)
+
+    # Step 3 (KIE sweep): OvisOCR3-8bit -> cached --kie-model (e.g. qwen3.5-9b-optiq).
     if kie_suites:
+        ovis_existing = stage_b["kie_models"].setdefault(
+            "ovisocr3-8bit",
+            {"model_label": "ovisocr3-8bit", "model_path": _sanitize_path_for_receipt(resolved_ocr), "suites": {}},
+        )
         stage_b["kie_models"]["ovisocr3-8bit"] = _run_kie_model_sweep(
             "ovisocr3-8bit",
             str(resolved_ocr),
@@ -1699,9 +1912,17 @@ def run_stage_b(
             max_tokens=kie_max_tokens,
             max_items=max_items,
             local_files_only=local_files_only,
+            existing_report=ovis_existing if isinstance(ovis_existing, dict) else None,
+            checkpoint_fn=_flush,
         )
+        _flush()
+
         if kie_spec.get("available") and kie_spec.get("local_path") and str(kie_spec["local_path"]) != str(resolved_ocr):
             k_label = str(kie_spec.get("requested") or "kie_local")
+            k_existing = stage_b["kie_models"].setdefault(
+                k_label,
+                {"model_label": k_label, "model_path": kie_spec.get("receipt_path"), "suites": {}},
+            )
             stage_b["kie_models"][k_label] = _run_kie_model_sweep(
                 k_label,
                 str(kie_spec["local_path"]),
@@ -1713,12 +1934,19 @@ def run_stage_b(
                 max_tokens=kie_max_tokens,
                 max_items=max_items,
                 local_files_only=local_files_only,
+                existing_report=k_existing if isinstance(k_existing, dict) else None,
+                checkpoint_fn=_flush,
             )
-        elif kie_spec.get("status") == "missing_local_model":
+            _flush()
+        elif kie_spec.get("status") in ("missing_local_model", "missing_vision_weights"):
             stage_b["kie_models"][str(kie_spec.get("requested") or "kie_model")] = {
-                "status": "skipped_missing_local_model",
+                "status": f"skipped_{kie_spec['status']}",
                 "reason": kie_spec.get("reason"),
             }
+            _flush()
+
+    # Step 4 (heavy stitched-PNG OCR, chunked loading): puredocbench_legal_gov:clean(72).
+    _run_ocr_subset(heavy_ocr_plan)
 
     return stage_b
 
@@ -1788,6 +2016,7 @@ def render_markdown_receipt(report: Mapping[str, Any]) -> str:
                 "## Offline Staging Status (`local_files_only=True`)",
                 "",
                 f"- `nuextract3`: `{staging.get('nuextract3', 'not_staged_locally')}`",
+                f"- `qwen3.5-4b-optiq`: `{staging.get('qwen3.5-4b-optiq', 'not_staged_locally')}`",
                 f"- `extractbench`: `{staging.get('extractbench', 'skipped_missing_pdfs (0/80)')}`",
                 "",
             ]
@@ -1923,8 +2152,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ocr-model", default="ovisocr3", help="OCR model preset or local path (default: ovisocr3).")
     p.add_argument(
         "--kie-model",
-        default="qwen3.5-4b-optiq",
-        help="Local KIE VLM alias or snapshot path (qwen3.5-4b-optiq, qwen3.5-9b-optiq, nuextract3, ovisocr3, none).",
+        default="qwen3.5-9b-optiq",
+        help="Local KIE VLM alias or snapshot path (qwen3.5-9b-optiq, qwen3.5-4b-bf16, qwen3.5-4b-optiq, nuextract3, ovisocr3, none).",
     )
     p.add_argument("--stage-a-suites", default=",".join(STAGE_A_DEFAULT_SUITES))
     p.add_argument("--no-raster-breakdown", action="store_true", default=False)
@@ -1934,12 +2163,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--rounds", type=int, default=1)
     p.add_argument("--dpi", type=int, default=150)
     p.add_argument("--batch-size", type=int, default=8)
-    p.add_argument("--kie-batch-size", type=int, default=4)
+    p.add_argument("--kie-batch-size", type=int, default=2)
     p.add_argument("--max-tokens", type=int, default=8192)
     p.add_argument("--kie-max-tokens", type=int, default=1536)
     p.add_argument("--max-items", type=int, default=None)
     p.add_argument("--cache-dir", default=None)
     p.add_argument("--allow-download", action="store_true", default=False, help="Allow HF Hub downloads (off by default).")
+    p.add_argument("--resume", action="store_true", default=False, help="Resume from existing --out checkpoint JSON.")
     p.add_argument("--out", default="artifacts/ocr9_tier2_m5.json")
     p.add_argument("--md-out", default=None)
     return p
@@ -1955,19 +2185,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     stage_b_ocr_suites = _parse_csv(args.stage_b_ocr_suites)
     stage_b_kie_suites = _parse_csv(args.stage_b_kie_suites)
 
-    report: dict[str, Any] = {
-        "schema_version": 1,
-        "ticket": "OCR-9",
-        "stage": args.stage,
-        "lockfile_sha256": lock_sha,
-        "local_files_only": local_files_only,
-        "staging_status": build_staging_status(
-            cache_dir=cache_dir,
-            lock=lock,
-            max_items=args.max_items,
-            local_files_only=local_files_only,
-        ),
-    }
+    out_path = Path(args.out)
+    md_path = Path(args.md_out) if args.md_out else None
+
+    report: dict[str, Any] = {}
+    if args.resume and out_path.is_file():
+        try:
+            loaded_prev = json.loads(out_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_prev, dict):
+                report = loaded_prev
+                print(f"[ocr9] loaded checkpoint for --resume from {out_path}", flush=True)
+        except Exception as exc:
+            print(f"[ocr9] ignoring unreadable resume file {out_path}: {exc}", flush=True)
+
+    report.update(
+        {
+            "schema_version": 1,
+            "ticket": "OCR-9",
+            "stage": args.stage,
+            "lockfile_sha256": lock_sha,
+            "local_files_only": local_files_only,
+            "staging_status": build_staging_status(
+                cache_dir=cache_dir,
+                lock=lock,
+                max_items=args.max_items,
+                local_files_only=local_files_only,
+            ),
+        }
+    )
+
+    def _checkpoint() -> None:
+        _atomic_write_receipt(report, out_path, md_path)
 
     if args.dry_run:
         report["dry_run"] = run_dry_run(
@@ -1998,7 +2246,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     local_files_only=local_files_only,
                     include_raster_breakdown=not bool(args.no_raster_breakdown),
                 )
+                _checkpoint()
             if args.stage in ("b", "all"):
+                existing_sb = report.setdefault("stage_b", {})
                 report["stage_b"] = run_stage_b(
                     ocr_suites=stage_b_ocr_suites,
                     kie_suites=stage_b_kie_suites,
@@ -2014,18 +2264,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     kie_max_tokens=int(args.kie_max_tokens),
                     max_items=args.max_items,
                     local_files_only=local_files_only,
+                    existing_stage_b=existing_sb if isinstance(existing_sb, dict) else None,
+                    checkpoint_fn=_checkpoint,
                 )
 
-    clean_report = _sanitize_receipt_obj(report)
-    out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(clean_report, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+    _checkpoint()
     print(f"[ocr9] wrote {out_path}")
-
-    if args.md_out:
-        md_path = Path(args.md_out)
-        md_path.parent.mkdir(parents=True, exist_ok=True)
-        md_path.write_text(render_markdown_receipt(clean_report), encoding="utf-8")
+    if md_path is not None:
         print(f"[ocr9] wrote {md_path}")
     return 0
 

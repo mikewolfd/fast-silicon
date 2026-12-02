@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -305,24 +306,120 @@ def test_extractbench_readiness_and_kie_metadata(tmp_path: Path) -> None:
     assert km["mpp_linear_stats"]["w4a8_layers"] == 32
 
 
-def test_resolve_kie_model_spec_local_only(tmp_path: Path) -> None:
+def _write_fake_safetensors(path: Path, keys: list[str]) -> None:
+    hdr_obj = {k: {"dtype": "F16", "shape": [1], "data_offsets": [0, 2]} for k in keys}
+    hdr_bytes = json.dumps(hdr_obj).encode("utf-8")
+    path.write_bytes(struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + b"\x00\x00")
+
+
+def test_resolve_kie_model_spec_local_only_and_safetensors_vision_header(tmp_path: Path) -> None:
     assert ocr9.resolve_kie_model_spec("none")["status"] == "disabled"
 
-    # Fake complete local snapshot directory.
-    snap = tmp_path / "fake_vlm"
-    snap.mkdir()
-    (snap / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}), encoding="utf-8")
-    (snap / "tokenizer.json").write_text("{}", encoding="utf-8")
-    (snap / "model.safetensors").write_bytes(b"0000")
+    # 1. Fake VLM snapshot with real vision tensor keys inside .safetensors header.
+    snap_vlm = tmp_path / "fake_vlm"
+    snap_vlm.mkdir()
+    (snap_vlm / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}), encoding="utf-8")
+    (snap_vlm / "tokenizer.json").write_text("{}", encoding="utf-8")
+    _write_fake_safetensors(
+        snap_vlm / "model.safetensors",
+        ["language_model.model.embed_tokens.weight", "visual.patch_embed.proj.weight"],
+    )
 
-    ok = ocr9.resolve_kie_model_spec(str(snap), local_files_only=True)
+    ok = ocr9.resolve_kie_model_spec(str(snap_vlm), local_files_only=True)
     assert ok["available"] is True
     assert ok["status"] == "ready"
     assert ok["model_type"] == "qwen3_5"
+    assert ok["safetensors_vision_check"]["vision_tensor_keys"] == 1
+    assert ok["safetensors_vision_check"]["total_tensor_keys"] == 2
+
+    # 2. Text-only snapshot whose index.json falsely lists vision_tower.* but .safetensors has 0 vision keys.
+    snap_txt = tmp_path / "fake_text_only"
+    snap_txt.mkdir()
+    (snap_txt / "config.json").write_text(json.dumps({"model_type": "qwen3_5", "vision_config": {}}), encoding="utf-8")
+    (snap_txt / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (snap_txt / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"vision_tower.patch_embed.weight": "model.safetensors"}}),
+        encoding="utf-8",
+    )
+    _write_fake_safetensors(
+        snap_txt / "model.safetensors",
+        ["language_model.model.embed_tokens.weight", "language_model.lm_head.weight"],
+    )
+
+    bad_vis = ocr9.resolve_kie_model_spec(str(snap_txt), local_files_only=True, require_vision_weights=True)
+    assert bad_vis["available"] is False
+    assert bad_vis["status"] == "missing_vision_weights"
+    assert bad_vis["safetensors_vision_check"]["vision_tensor_keys"] == 0
+    assert bad_vis["safetensors_vision_check"]["total_tensor_keys"] == 2
 
     missing = ocr9.resolve_kie_model_spec(str(tmp_path / "does_not_exist"), local_files_only=True)
     assert missing["available"] is False
     assert missing["status"] == "missing_local_model"
+
+
+def test_atomic_checkpoint_resume_and_chunked_puredoc_loading(tmp_path: Path) -> None:
+    out_json = tmp_path / "ckpt.json"
+    out_md = tmp_path / "ckpt.md"
+    prior = {
+        "schema_version": 1,
+        "ticket": "OCR-9",
+        "staging_status": {
+            "local_files_only": True,
+            "nuextract3": "not_staged_locally",
+            "qwen3.5-4b-optiq": "text_only_no_vision_weights_on_disk",
+            "extractbench": "skipped_missing_pdfs (0/80)",
+        },
+        "stage_b": {
+            "kie_models": {
+                "ovisocr3-8bit": {
+                    "model_label": "ovisocr3-8bit",
+                    "suites": {"cord_v2": {"status": "ok", "n_items": 100, "wall_s": 94.5, "peak_gb": 2.5, "metrics": {"grounded_field_f1": 0.24, "valid_schema_rate": 1.0}, "kie_metadata": {"field_boxes_page_coverage": 0.97}}},
+                }
+            }
+        },
+    }
+    ocr9._atomic_write_receipt(prior, out_json, out_md)
+    loaded = json.loads(out_json.read_text(encoding="utf-8"))
+    assert loaded["staging_status"]["qwen3.5-4b-optiq"] == "text_only_no_vision_weights_on_disk"
+    assert "text_only_no_vision_weights_on_disk" in out_md.read_text(encoding="utf-8")
+
+    # Verify _run_kie_model_sweep skips already-completed suites cleanly without loading MLX/engine.
+    resumed = ocr9._run_kie_model_sweep(
+        "ovisocr3-8bit",
+        str(tmp_path / "unused_model"),
+        ["cord_v2"],
+        cache_dir=tmp_path,
+        lock={},
+        dpi=150,
+        batch_size=2,
+        max_tokens=256,
+        max_items=None,
+        local_files_only=True,
+        existing_report=loaded["stage_b"]["kie_models"]["ovisocr3-8bit"],
+    )
+    assert resumed["suites"]["cord_v2"]["status"] == "ok"
+
+    # Verify _run_fast_ocr_suite passes path strings in bounded chunks for puredocbench_legal_gov.
+    recorded_chunks: list[list[str]] = []
+
+    class _FakeOCR:
+        def ocr_images(self, sources, *, batch_size=8):
+            assert all(isinstance(s, str) for s in sources)
+            assert len(sources) <= batch_size
+            recorded_chunks.append(list(sources))
+            return [SimpleNamespace(text="ok", finish_reason="stop", backend_used="ovis", metadata={}) for _ in sources]
+
+    fake_items = [{"image_path": str(tmp_path / f"img_{i}.png")} for i in range(5)]
+    outs, _wall, _peak = ocr9._run_fast_ocr_suite(
+        _FakeOCR(),
+        "puredocbench_legal_gov",
+        fake_items,
+        dpi=150,
+        batch_size=2,
+        raster_only=False,
+    )
+    assert len(outs) == 5
+    assert [len(c) for c in recorded_chunks] == [2, 2, 1]
 
 
 def test_dry_run_cli_and_markdown_receipt_hygiene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -353,11 +450,13 @@ def test_dry_run_cli_and_markdown_receipt_hygiene(tmp_path: Path, monkeypatch: p
     assert payload["ticket"] == "OCR-9"
     assert payload["local_files_only"] is True
     assert payload["staging_status"]["nuextract3"] == "not_staged_locally"
+    assert "qwen3.5-4b-optiq" in payload["staging_status"]
     assert payload["staging_status"]["extractbench"].startswith("skipped_missing_")
     assert payload["dry_run"]["mode"] == "dry_run"
 
     md_text = out_md.read_text(encoding="utf-8")
     assert "not_staged_locally" in md_text
+    assert "qwen3.5-4b-optiq" in md_text
     assert "\u2014" not in md_text
     assert "\u2013" not in md_text
     home_str = str(Path.home())
