@@ -1,0 +1,147 @@
+{
+  "schema_version": 1,
+  "track": "reapo2",
+  "ticket": "fs-c6fv",
+  "min_runs": 3,
+  "max_eval_rounds": 25,
+  "dev_fraction": 0.5,
+  "default_model": "mlx-community/Qwen3.5-9B-OptiQ-4bit",
+  "excluded_targets": [
+    "OvisOCR3-8bit OCR prompts",
+    "Qwen3.5-4B vision (text-only on disk)",
+    "NuExtract3 (not staged locally)",
+    "extractbench PDFs (0/80 staged)"
+  ],
+  "control_arms": {
+    "sigma_full": {
+      "nw": 15,
+      "include_traces": true
+    },
+    "sigma_trimmed": {
+      "nw": 5,
+      "include_traces": true
+    },
+    "score_only": {
+      "nw": 0,
+      "include_traces": false
+    }
+  },
+  "gate": {
+    "min_suites_passing": 2,
+    "min_delta_pp": 2.0,
+    "require_ci_low_gt_zero": true,
+    "allow_sibling_regression": false,
+    "max_eval_rounds": 25,
+    "must_beat_controls": [
+      "score_only",
+      "sigma_trimmed"
+    ]
+  },
+  "suites": {
+    "ifbench_test": {
+      "dataset_key": "reapo2_ifbench_test_v1",
+      "tier": "tier1",
+      "dev_fraction": 0.5,
+      "group_by_context": false,
+      "stratum_field": "primary_family",
+      "signature": {
+        "signature_id": "reapo2_ifbench_prompt_v1",
+        "description": "Verifiable instruction-following system and self-check prompt for IFBench constraints.",
+        "fields": [
+          {
+            "name": "system_prompt",
+            "description": "High-level assistant behavior emphasizing exact constraint compliance over verbosity.",
+            "editable": true,
+            "max_chars": 2400
+          },
+          {
+            "name": "constraint_checklist",
+            "description": "Pre-generation checklist covering format, counts, keywords, casing, punctuation, and boundaries.",
+            "editable": true,
+            "max_chars": 800
+          },
+          {
+            "name": "output_contract",
+            "description": "Immutable instruction-following contract.",
+            "editable": false
+          }
+        ]
+      },
+      "initial_values": {
+        "system_prompt": "You are a precise assistant that strictly satisfies every formatting, length, keyword, structural, and stylistic instruction stated by the user.",
+        "constraint_checklist": "Check every explicit constraint before answering: exact counts, required or forbidden words, formatting delimiters, capitalization, and start/end rules.",
+        "output_contract": "Respond directly to the user prompt while satisfying every explicit constraint."
+      }
+    },
+    "jsonschemabench": {
+      "dataset_key": "reapo2_jsonschemabench_v1",
+      "tier": "tier1",
+      "dev_fraction": 0.5,
+      "group_by_context": false,
+      "stratum_field": "subset",
+      "signature": {
+        "signature_id": "reapo2_jsonschemabench_prompt_v1",
+        "description": "Strict JSON Schema generation prompt across complex GitHub and Kubernetes schemas.",
+        "fields": [
+          {
+            "name": "system_prompt",
+            "description": "Structured JSON generator system instruction.",
+            "editable": true,
+            "max_chars": 2400
+          },
+          {
+            "name": "schema_adherence_rubric",
+            "description": "Rules for handling required properties, types, enums, additionalProperties, patterns, and refs.",
+            "editable": true,
+            "max_chars": 800
+          },
+          {
+            "name": "output_contract",
+            "description": "Immutable strict JSON output contract.",
+            "editable": false
+          }
+        ]
+      },
+      "initial_values": {
+        "system_prompt": "You generate strictly valid JSON instances that conform to arbitrary JSON Schema specifications.",
+        "schema_adherence_rubric": "Verify every required field, value type, enum value, pattern regex, numeric bound, and additionalProperties constraint before emitting JSON.",
+        "output_contract": "Return only a valid JSON value matching the provided JSON Schema with no extra prose."
+      }
+    },
+    "liquidai_extraction": {
+      "dataset_key": "reapo2_liquidai_extraction_v1",
+      "tier": "tier1",
+      "dev_fraction": 0.5,
+      "group_by_context": true,
+      "stratum_field": "doc_type",
+      "signature": {
+        "signature_id": "reapo2_liquidai_extraction_prompt_v1",
+        "description": "Text-based structured key-value extraction prompt for LiquidAI structured-extraction suite.",
+        "fields": [
+          {
+            "name": "system_prompt",
+            "description": "Grounded document extraction instructions preventing hallucinated or misformatted fields.",
+            "editable": true,
+            "max_chars": 2400
+          },
+          {
+            "name": "extraction_rubric",
+            "description": "Guidance for exact value normalization, null/missing fields, and schema compliance.",
+            "editable": true,
+            "max_chars": 800
+          },
+          {
+            "name": "output_contract",
+            "description": "Immutable structured JSON extraction contract.",
+            "editable": false
+          }
+        ]
+      },
+      "initial_values": {
+        "system_prompt": "You are a precise structured information extractor. Extract only facts explicitly supported by the source document according to the target JSON schema.",
+        "extraction_rubric": "Match every schema field name, nested structure, date/numeric format, and nullability rule; leave absent fields null rather than guessing.",
+        "output_contract": "Return only a valid JSON object matching the schema and grounded in the source document."
+      }
+    }
+  }
+}

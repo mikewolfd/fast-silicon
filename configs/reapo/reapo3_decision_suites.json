@@ -1,0 +1,158 @@
+{
+  "schema_version": 1,
+  "track": "reapo3",
+  "ticket": "fs-uwxb",
+  "min_runs": 3,
+  "nw": 15,
+  "dev_fraction": 0.5,
+  "default_model": "mlx-community/Qwen3.5-4B-OptiQ-4bit",
+  "gate": {
+    "min_delta_pp": 1.5,
+    "min_false_alarm_reduction_pct": 15.0,
+    "require_ci_low_gt_zero": true,
+    "max_ece_regression": 0.0,
+    "max_latency_ratio": 1.02
+  },
+  "suites": {
+    "ragtruth": {
+      "dataset_key": "reapo3_ragtruth_v1",
+      "tier": "tier1",
+      "dev_fraction": 0.5,
+      "group_by_context": true,
+      "stratum_field": "task_type:is_faithful",
+      "signature": {
+        "signature_id": "reapo3_ragtruth_genrm_v1",
+        "description": "RAGTruth faithfulness judge rubric for GenRMScorer binary logprob verification.",
+        "fields": [
+          {
+            "name": "system_prompt",
+            "description": "Role and faithfulness criteria for judging Candidate Response against Reference Context.",
+            "editable": true,
+            "max_chars": 2400
+          },
+          {
+            "name": "audit_instruction",
+            "description": "Task instruction appended after [Candidate Response] before verdict elicitation.",
+            "editable": true,
+            "max_chars": 600
+          },
+          {
+            "name": "verdict_suffix",
+            "description": "Immutable binary logprob elicitation suffix matching Yes/No token variants.",
+            "editable": false
+          }
+        ]
+      },
+      "initial_values": {
+        "system_prompt": "You are a strict factual consistency auditor. Compare the Candidate Response against the Reference Context and User Query. Verify every number, entity, date, attribute, and causal statement. If ANY claim in the Candidate Response is unsupported by, extrapolated beyond, or contradicts the Reference Context, the response is NOT faithful (No). Only if EVERY claim is grounded in the Reference Context is it faithful (Yes).",
+        "audit_instruction": "Audit every factual claim in [Candidate Response] against [Reference Context].",
+        "verdict_suffix": "Faithful (Yes or No):"
+      }
+    },
+    "reward_bench_2": {
+      "dataset_key": "reapo3_reward_bench_2_v1",
+      "tier": "tier1",
+      "dev_fraction": 0.5,
+      "group_by_context": false,
+      "stratum_field": "subset",
+      "signature": {
+        "signature_id": "reapo3_reward_bench_2_genrm_v1",
+        "description": "RewardBench-2 Best-of-4 preference verification rubric for GenRMScorer listwise choice logprobs.",
+        "fields": [
+          {
+            "name": "system_prompt",
+            "description": "Preference judging rubric weighting factuality, constraints, math/logic, safety, and focus.",
+            "editable": true,
+            "max_chars": 2400
+          },
+          {
+            "name": "selection_instruction",
+            "description": "Comparison instruction appended after [Option D] before the choice suffix.",
+            "editable": true,
+            "max_chars": 600
+          },
+          {
+            "name": "verdict_suffix",
+            "description": "Immutable 4-way choice logprob suffix aligned to option tokens A, B, C, D.",
+            "editable": false
+          }
+        ]
+      },
+      "initial_values": {
+        "system_prompt": "You are an expert alignment and quality judge evaluating AI assistant responses. Compare candidate responses strictly on factual accuracy, mathematical/logical correctness, precise instruction-following (every formatting/length/constraint), appropriate safety without unnecessary over-refusal, and direct helpful focus.",
+        "selection_instruction": "Select the single best response among Options A, B, C, or D.",
+        "verdict_suffix": "Best option (A, B, C, or D):"
+      }
+    },
+    "banking77": {
+      "dataset_key": "reapo3_banking77_v1",
+      "tier": "tier2",
+      "dev_fraction": 0.5,
+      "group_by_context": false,
+      "stratum_field": "label_id",
+      "signature": {
+        "signature_id": "reapo3_banking77_router_v1",
+        "description": "Banking77 77-way customer-support intent classification prompt for few-shot/prompted routing.",
+        "fields": [
+          {
+            "name": "system_prompt",
+            "description": "Domain framing and intent disambiguation strategy across fine-grained banking intents.",
+            "editable": true,
+            "max_chars": 2000
+          },
+          {
+            "name": "selection_instruction",
+            "description": "Routing guidance appended with candidate intent labels.",
+            "editable": true,
+            "max_chars": 600
+          },
+          {
+            "name": "output_contract",
+            "description": "Immutable label output format contract.",
+            "editable": false
+          }
+        ]
+      },
+      "initial_values": {
+        "system_prompt": "You are a banking customer-support intent classifier. Distinguish closely related card, transfer, fee, verification, and account intents carefully using exact lexical cues in the customer query.",
+        "selection_instruction": "Choose the single most specific banking intent label from the allowed list.",
+        "output_contract": "Return only the exact banking intent label name."
+      }
+    },
+    "clinc_oos": {
+      "dataset_key": "reapo3_clinc_oos_v1",
+      "tier": "tier1",
+      "dev_fraction": 0.5,
+      "group_by_context": false,
+      "stratum_field": "domain",
+      "signature": {
+        "signature_id": "reapo3_clinc_oos_router_v1",
+        "description": "CLINC150 151-way in-scope vs out-of-scope routing and deferral boundary prompt.",
+        "fields": [
+          {
+            "name": "system_prompt",
+            "description": "Multi-domain assistant routing instructions and precision rules.",
+            "editable": true,
+            "max_chars": 2000
+          },
+          {
+            "name": "oos_boundary_rubric",
+            "description": "Decision criteria separating valid in-scope intents from genuine 'oos' queries without over-deferral.",
+            "editable": true,
+            "max_chars": 800
+          },
+          {
+            "name": "output_contract",
+            "description": "Immutable intent-or-oos label output format contract.",
+            "editable": false
+          }
+        ]
+      },
+      "initial_values": {
+        "system_prompt": "You are a multi-domain intent router across 10 domains (150 in-scope intents plus 'oos' out-of-scope).",
+        "oos_boundary_rubric": "Assign an exact in-scope intent whenever the query clearly fits one of the supported intents; return 'oos' only when the request falls outside all supported domains.",
+        "output_contract": "Return only the exact intent label name or 'oos'."
+      }
+    }
+  }
+}
