@@ -11,6 +11,7 @@ from pathlib import Path
 import plistlib
 import platform
 import re
+import struct
 import threading
 import time
 from typing import Any, Callable, Literal, Sequence
@@ -31,6 +32,34 @@ from .types import OCRBox, OCRLine, OCRResult, OCRTimings, OutputFormat, PageAna
 _BAND_OVERLAP = 0.02
 _BAND_EDGE = 0.005
 _RUNNER_BIND_LOCK = threading.Lock()
+_TIFF_RGB_HEADER_BYTES = 140
+_TIFF_MAX_RGB_BYTES = (1 << 32) - 1 - _TIFF_RGB_HEADER_BYTES
+
+
+def _build_uncompressed_rgb_tiff_header(width: int, height: int) -> bytes:
+    """Build a 140-byte little-endian baseline uncompressed 24-bit RGB TIFF header."""
+    w = int(width)
+    h = int(height)
+    nbytes = w * h * 3
+    entries = (
+        (256, 4, 1, w),       # ImageWidth (LONG)
+        (257, 4, 1, h),       # ImageLength (LONG)
+        (258, 3, 3, 134),     # BitsPerSample (3x SHORT at offset 134 -> 8, 8, 8)
+        (259, 3, 1, 1),       # Compression = 1 (None)
+        (262, 3, 1, 2),       # PhotometricInterpretation = 2 (RGB)
+        (273, 4, 1, 140),     # StripOffsets = 140
+        (277, 3, 1, 3),       # SamplesPerPixel = 3
+        (278, 4, 1, h),       # RowsPerStrip = height
+        (279, 4, 1, nbytes),  # StripByteCounts = w * h * 3
+        (284, 3, 1, 1),       # PlanarConfiguration = 1 (Chunky RGB)
+    )
+    return b"".join(
+        (
+            struct.pack("<2sHIH", b"II", 42, 8, len(entries)),
+            *(struct.pack("<HHII", tag, typ, cnt, val) for tag, typ, cnt, val in entries),
+            struct.pack("<IHHH", 0, 8, 8, 8),
+        )
+    )
 _CURRENCY_RE = re.compile(
     r"(?:\$|USD)\s*\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?\b|\b\d{1,3}(?:,\d{3})+\.\d{2}\b|\b\d+\.\d{2}\b"
 )
@@ -149,11 +178,18 @@ class _NativeVisionRunner:
             self.revision: int | None = int(rev_fn()) if callable(rev_fn) else None
             self._tls.request = probe_req
             # Warm PyObjC lazy bridge & selector bindings on the main thread before any worker threads start.
-            warm_cg = self._make_cgimage(bytes(12), 2, 2)
-            warm_handler = self._vn_handler_cls.alloc().initWithCGImage_options_(warm_cg, None)
-            _ = getattr(warm_handler, "performRequests_error_", None)
+            if self._ns_mutable_data_cls is not None:
+                warm_data = self._make_tiff_nsdata(bytes(12), 2, 2)
+                warm_handler = self._vn_handler_cls.alloc().initWithData_options_(warm_data, None)
+                _ = getattr(warm_handler, "performRequests_error_", None)
+                del warm_handler, warm_data
+            else:
+                warm_cg = self._make_cgimage(bytes(12), 2, 2)
+                warm_handler = self._vn_handler_cls.alloc().initWithCGImage_options_(warm_cg, None)
+                _ = getattr(warm_handler, "performRequests_error_", None)
+                del warm_handler, warm_cg
             _ = getattr(probe_req, "results", None)
-            del warm_handler, warm_cg, probe_req
+            del probe_req
 
     def _bind_objc_symbols(self) -> None:
         """Eagerly resolve all PyObjC lazy-imported symbols onto `self` so worker threads never race `funcmap.pop`."""
@@ -161,7 +197,8 @@ class _NativeVisionRunner:
         f = self.foundation
         v = self.vision
         o = self.objc
-        self._ns_data_cls = f.NSData
+        self._ns_data_cls = getattr(f, "NSData", None)
+        self._ns_mutable_data_cls = getattr(f, "NSMutableData", None)
         self._cg_provider_create = q.CGDataProviderCreateWithCFData
         self._cg_colorspace_rgb = q.CGColorSpaceCreateDeviceRGB
         self._cg_image_create = q.CGImageCreate
@@ -215,6 +252,23 @@ class _NativeVisionRunner:
             tls.request = req
         return req
 
+    def _make_tiff_nsdata(
+        self,
+        rgb_bytes: bytes | bytearray | memoryview,
+        width: int,
+        height: int,
+    ) -> Any:
+        """Wrap contiguous RGB bytes with a 140-byte uncompressed TIFF header in owned `NSMutableData`."""
+        buf: bytes | bytearray | memoryview = rgb_bytes
+        if isinstance(buf, memoryview) and not buf.c_contiguous:
+            buf = bytes(buf)
+        nbytes = len(buf)
+        hdr = _build_uncompressed_rgb_tiff_header(width, height)
+        ns_data = self._ns_mutable_data_cls.alloc().initWithCapacity_(len(hdr) + nbytes)
+        ns_data.appendBytes_length_(hdr, len(hdr))
+        ns_data.appendBytes_length_(buf, nbytes)
+        return ns_data
+
     def _make_cgimage(self, rgb_bytes: bytes | bytearray | memoryview, width: int, height: int) -> Any:
         buf: bytes | bytearray | memoryview = rgb_bytes
         if isinstance(buf, memoryview) and not buf.c_contiguous:
@@ -250,8 +304,14 @@ class _NativeVisionRunner:
     ) -> tuple[list[tuple[str, float, list[float]]], list[tuple[float, float]]]:
         """Run one isolated Vision request; caller must wrap in `objc.autorelease_pool()`."""
         req = self._get_request()
-        cg_img = self._make_cgimage(rgb_bytes, width, height)
-        handler = self._vn_handler_cls.alloc().initWithCGImage_options_(cg_img, None)
+        ns_data = None
+        cg_img = None
+        if self._ns_mutable_data_cls is not None and len(rgb_bytes) <= _TIFF_MAX_RGB_BYTES:
+            ns_data = self._make_tiff_nsdata(rgb_bytes, width, height)
+            handler = self._vn_handler_cls.alloc().initWithData_options_(ns_data, None)
+        else:
+            cg_img = self._make_cgimage(rgb_bytes, width, height)
+            handler = self._vn_handler_cls.alloc().initWithCGImage_options_(cg_img, None)
         try:
             done = handler.performRequests_error_([req], None)
             ok, error = done if isinstance(done, tuple) else (bool(done), None)
@@ -275,7 +335,7 @@ class _NativeVisionRunner:
                 vecs.append(((float(tr.x) - float(tl.x)) * fw, (float(tr.y) - float(tl.y)) * fh))
             return out, vecs
         finally:
-            del handler, cg_img
+            del handler, ns_data, cg_img
 
     def recognize_with_vectors(
         self,

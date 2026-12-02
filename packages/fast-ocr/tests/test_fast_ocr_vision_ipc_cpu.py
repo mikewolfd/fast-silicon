@@ -19,7 +19,11 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from fast_ocr.apple_vision import AppleVisionOCR, _NativeVisionRunner
+from fast_ocr.apple_vision import (
+    AppleVisionOCR,
+    _NativeVisionRunner,
+    _build_uncompressed_rgb_tiff_header,
+)
 import fast_ocr.pipeline as pipe_mod
 from fast_ocr.types import OCRResult
 
@@ -95,8 +99,23 @@ class _DeterministicRunner(_NativeVisionRunner):
         return dets, [vec] * len(dets)
 
 
+def test_uncompressed_rgb_tiff_header_roundtrip_even_and_odd_dims_cpu() -> None:
+    """Verify the 140-byte baseline RGB TIFF header decodes pixel-identically for even and odd widths."""
+    rng = np.random.default_rng(17)
+    for w, h in ((64, 48), (1001, 77), (17, 19)):
+        arr = rng.integers(0, 256, size=(h, w, 3), dtype=np.uint8)
+        raw = arr.tobytes()
+        hdr = _build_uncompressed_rgb_tiff_header(w, h)
+        assert len(hdr) == 140
+        with io.BytesIO(hdr + raw) as bio, Image.open(bio) as decoded:
+            assert decoded.format == "TIFF"
+            assert decoded.mode == "RGB"
+            assert decoded.size == (w, h)
+            assert np.array_equal(np.asarray(decoded, dtype=np.uint8), arr)
+
+
 def test_native_vision_runner_deterministic_nsdata_teardown_and_request_reuse_cpu() -> None:
-    """Verify `NSData.alloc().initWithBytes_length_` teardown before pool exit, request reuse, and `object.__new__`."""
+    """Verify `NSMutableData` + `initWithData_options_` teardown before pool exit, request reuse, and `object.__new__`."""
     uninit = object.__new__(_NativeVisionRunner)
     assert uninit.last_vectors == []
     uninit.last_vectors = [(1.0, 2.0)]
@@ -107,11 +126,17 @@ def test_native_vision_runner_deterministic_nsdata_teardown_and_request_reuse_cp
     pool_exit_count = 0
     alive_buffers_at_pool_exit: list[int] = []
     request_ids: set[int] = set()
-    alloc_init_calls = 0
+    init_with_data_calls = 0
+    init_with_cgimage_calls = 0
 
-    class _TrackedObj:
-        def __init__(self, tag: str) -> None:
-            self.tag = tag
+    class _TrackedMutableData:
+        def __init__(self, cap: int) -> None:
+            self.cap = cap
+            self.buf = bytearray()
+
+        def appendBytes_length_(self, data: bytes | memoryview, n: int) -> None:
+            assert len(data) == n
+            self.buf.extend(bytes(data))
 
     class _FakePoint:
         def __init__(self, x: float, y: float) -> None:
@@ -162,11 +187,13 @@ def test_native_vision_runner_deterministic_nsdata_teardown_and_request_reuse_cp
             return self._results
 
     class _FakeHandler:
-        def __init__(self, cg_img: _TrackedObj) -> None:
-            self._cg_img = cg_img
+        def __init__(self, tiff_data: _TrackedMutableData) -> None:
+            self._tiff_data = tiff_data
 
         def performRequests_error_(self, reqs: list[_FakeReq], _err: Any) -> tuple[bool, None]:
-            reqs[0]._results = [_FakeObs(f"tag-{self._cg_img.tag}")]
+            # First pixel byte sits immediately after the 140-byte TIFF header
+            tag_byte = self._tiff_data.buf[140]
+            reqs[0]._results = [_FakeObs(f"tiff-b{tag_byte}")]
             return True, None
 
     thread_refs = threading.local()
@@ -189,16 +216,15 @@ def test_native_vision_runner_deterministic_nsdata_teardown_and_request_reuse_cp
                     pool_exit_count += 1
 
     class _FakeFoundation:
-        class NSData:
+        NSData = object()
+
+        class NSMutableData:
             @staticmethod
             def alloc() -> Any:
                 class _Alloc:
                     @staticmethod
-                    def initWithBytes_length_(buf: bytes | memoryview, _n: int) -> _TrackedObj:
-                        nonlocal alloc_init_calls
-                        with live_lock:
-                            alloc_init_calls += 1
-                        obj = _TrackedObj(f"b{int(buf[0])}")
+                    def initWithCapacity_(cap: int) -> _TrackedMutableData:
+                        obj = _TrackedMutableData(cap)
                         thread_refs.refs.append(weakref.ref(obj))
                         return obj
 
@@ -210,23 +236,16 @@ def test_native_vision_runner_deterministic_nsdata_teardown_and_request_reuse_cp
         kCGRenderingIntentDefault = 0
 
         @staticmethod
-        def CGDataProviderCreateWithCFData(ns_data: _TrackedObj) -> _TrackedObj:
-            obj = _TrackedObj(ns_data.tag)
-            thread_refs.refs.append(weakref.ref(obj))
-            return obj
+        def CGDataProviderCreateWithCFData(_ns_data: Any) -> Any:
+            raise AssertionError("CGDataProviderCreateWithCFData must not be called on normal TIFF data path")
 
         @staticmethod
-        def CGColorSpaceCreateDeviceRGB() -> _TrackedObj:
-            obj = _TrackedObj("rgb")
-            thread_refs.refs.append(weakref.ref(obj))
-            return obj
+        def CGColorSpaceCreateDeviceRGB() -> Any:
+            raise AssertionError("CGColorSpaceCreateDeviceRGB must not be called on normal TIFF data path")
 
         @staticmethod
-        def CGImageCreate(_w: int, _h: int, *_rest: Any) -> _TrackedObj:
-            provider = _rest[5]
-            obj = _TrackedObj(provider.tag)
-            thread_refs.refs.append(weakref.ref(obj))
-            return obj
+        def CGImageCreate(*_a: Any) -> Any:
+            raise AssertionError("CGImageCreate must not be called on normal TIFF data path")
 
     class _FakeVision:
         class VNRecognizeTextRequest:
@@ -247,10 +266,20 @@ def test_native_vision_runner_deterministic_nsdata_teardown_and_request_reuse_cp
             def alloc() -> Any:
                 class _Alloc:
                     @staticmethod
-                    def initWithCGImage_options_(cg_img: _TrackedObj, _opts: Any) -> _FakeHandler:
-                        h = _FakeHandler(cg_img)
+                    def initWithData_options_(data: _TrackedMutableData, _opts: Any) -> _FakeHandler:
+                        nonlocal init_with_data_calls
+                        with live_lock:
+                            init_with_data_calls += 1
+                        h = _FakeHandler(data)
                         thread_refs.refs.append(weakref.ref(h))
                         return h
+
+                    @staticmethod
+                    def initWithCGImage_options_(_cg: Any, _opts: Any) -> Any:
+                        nonlocal init_with_cgimage_calls
+                        with live_lock:
+                            init_with_cgimage_calls += 1
+                        raise AssertionError("initWithCGImage_options_ must not be called on normal TIFF data path")
 
                 return _Alloc
 
@@ -265,7 +294,7 @@ def test_native_vision_runner_deterministic_nsdata_teardown_and_request_reuse_cp
     runner._tls = threading.local()
     runner.revision = 3
 
-    # Test with sliced memoryview too (Guardrail 3B-1)
+    # Test with sliced memoryview across 6 pages (Guardrail 3B-1 + zero per-page buffer retention)
     shm = shared_memory.SharedMemory(create=True, size=20 * 10 * 3 + 64)
     try:
         for i in range(6):
@@ -276,13 +305,15 @@ def test_native_vision_runner_deterministic_nsdata_teardown_and_request_reuse_cp
             finally:
                 mv.release()
                 del mv
-            assert dets[0][0] == f"tag-b{i}"
+            assert dets[0][0] == f"tiff-b{i}"
     finally:
         shm.close()
         shm.unlink()
 
-    assert alloc_init_calls == 6
+    assert init_with_data_calls == 6
+    assert init_with_cgimage_calls == 0
     assert pool_enter_count == 6 and pool_exit_count == 6
+    # Every NSMutableData and VNImageRequestHandler must be freed BEFORE autorelease_pool exits!
     assert alive_buffers_at_pool_exit == [0] * 6
     # Single-thread/worker reuses ONE VNRecognizeTextRequest (no per-page request churn)
     assert len(request_ids) == 1
@@ -369,6 +400,17 @@ def test_native_vision_runner_nonreentrant_lazyimport_pop_regression_cpu() -> No
         def alloc() -> Any:
             return type("_A", (), {"initWithBytes_length_": staticmethod(lambda b, _n: int(b[0]))})
 
+    class _NSMutableData:
+        def __init__(self) -> None:
+            self.buf = bytearray()
+
+        def appendBytes_length_(self, b: bytes, _n: int) -> None:
+            self.buf.extend(b)
+
+        @staticmethod
+        def alloc() -> Any:
+            return type("_A", (), {"initWithCapacity_": staticmethod(lambda _cap: _NSMutableData())})
+
     class _ReqCls:
         @staticmethod
         def alloc() -> Any:
@@ -377,13 +419,20 @@ def test_native_vision_runner_nonreentrant_lazyimport_pop_regression_cpu() -> No
     class _HandlerCls:
         @staticmethod
         def alloc() -> Any:
-            return type("_A", (), {"initWithCGImage_options_": staticmethod(lambda cg, _o: _Handler(cg))})
+            return type(
+                "_A",
+                (),
+                {
+                    "initWithData_options_": staticmethod(lambda d, _o: _Handler(int(d.buf[140]))),
+                    "initWithCGImage_options_": staticmethod(lambda cg, _o: _Handler(cg)),
+                },
+            )
 
     @contextmanager
     def _pool():
         yield
 
-    lazy_f = _NonReentrantLazyModule({"NSData": _NSData})
+    lazy_f = _NonReentrantLazyModule({"NSData": _NSData, "NSMutableData": _NSMutableData})
     lazy_q = _NonReentrantLazyModule(
         {
             "CGDataProviderCreateWithCFData": lambda d: d,
