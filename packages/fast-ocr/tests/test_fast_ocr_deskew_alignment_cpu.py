@@ -912,16 +912,23 @@ def test_parse_money_value_space_dot_thousands_and_stacked_cells() -> None:
     assert parse_money_value("28.749.98") == pytest.approx(28749.98)
 
     # Ambiguous / non-thousands / multi-line strings MUST be rejected by single-value parser.
-    for bad in ("35 56", "12 34.56", "0 123.45", "0.100.12", "199.20\n656.40", r"199.20\n656.40"):
+    for bad in ("35 56", "12 34.56", "0 123.45", "0.100.12", "199.20\n", "199.20\n656.40", r"199.20\n656.40"):
         assert parse_money_value(bad) is None
 
-    # Multi-line stacked amounts support both real newlines and literal `\\n`.
+    # Multi-line stacked amounts support real newlines, literal `\\n`, and `<br>`.
     assert parse_cell_money_values("199.20\n1,631.32\n656.40") == pytest.approx((199.20, 1631.32, 656.40))
     assert parse_cell_money_values(r"199.20\n1,631.32\n656.40") == pytest.approx((199.20, 1631.32, 656.40))
+    assert parse_cell_money_values("22.00<br>10.00") == pytest.approx((22.00, 10.00))
     assert parse_cell_money_values(r"1 234.56\n2 345.67") == pytest.approx((1234.56, 2345.67))
     # Any malformed line inside a stacked cell fails closed to ().
     assert parse_cell_money_values("199.20\n1,631 32") == ()
     assert parse_cell_money_values(r"199.20\nN/A") == ()
+
+    # Inline total extraction also supports space/dot thousands.
+    from fast_ocr.table_qa import _extract_inline_money
+
+    assert _extract_inline_money("TOTALS: 2 140.56") == pytest.approx(2140.56)
+    assert _extract_inline_money("TOTALS: 28.749.98") == pytest.approx(28749.98)
 
 
 def test_stacked_amounts_space_thousands_and_multiline_parents_never_widen_tables() -> None:
@@ -995,6 +1002,49 @@ def test_stacked_amounts_space_thousands_and_multiline_parents_never_widen_table
     rep_miss = audit_table_alignment(genuine_missing_html)
     assert rep_miss.ok is False
     assert any(iss.kind == "detail_missing_amount" and iss.row_index == 3 for iss in rep_miss.issues)
+
+    # Single-line malformed numeric amount (`1,631 32`) must also refuse to widen the 7-col table.
+    single_bad_html = partial_html.replace("199.20\\n1,631 32", "1,631 32")
+    assert audit_table_alignment(single_bad_html).ok is False
+    out_sb, meta_sb = recover_truncated_table_amounts(single_bad_html, vision_lines)
+    assert out_sb is single_bad_html and meta_sb is None
+
+    # 1-child multi-line parent whose single child exceeds prior rows passes when proven by next TOTAL row.
+    one_child_proven_html = (
+        "<table><thead><tr><th>DOCUMENT NO.</th><th>DATE POSTED</th><th>PAYEE NAME</th>"
+        "<th>START</th><th>END</th><th>DESCRIPTION</th><th>AMOUNT ($)</th></tr></thead><tbody>"
+        "<tr><td>DOC000301</td><td>10/27/2025</td><td>ALPHA A</td><td>09/24/2025</td><td>09/24/2025</td><td>TAXI</td><td>20.00</td></tr>"
+        "<tr><td>DOC000302</td><td>10/28/2025</td><td>BETA B</td><td>09/25/2025</td><td>09/25/2025</td><td>PARKING</td><td>15.00</td></tr>"
+        "<tr><td>DOC000303</td><td>10/29/2025</td><td>GAMMA C</td><td>09/26/2025</td><td>09/27/2025</td><td>ITINERARY A TO B</td><td></td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>AIRFARE</td><td>450.00</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>TRAVEL TOTALS</td><td>485.00</td></tr>"
+        "</tbody></table>"
+    )
+    rep_one_child = audit_table_alignment(one_child_proven_html)
+    assert rep_one_child.ok is True and rep_one_child.subtotals_verified == 1
+
+    # Edge-case false-negative guards: 1 prior row before non-TOTAL subtotal, and all-credit negative section.
+    one_prior_missing_html = (
+        "<table><thead><tr><th>DOCUMENT NO.</th><th>DATE POSTED</th><th>PAYEE NAME</th>"
+        "<th>START</th><th>END</th><th>DESCRIPTION</th><th>AMOUNT ($)</th></tr></thead><tbody>"
+        "<tr><td>DOC000401</td><td>10/27/2025</td><td>ALPHA A</td><td>09/24/2025</td><td>09/24/2025</td><td>TRANSPORT</td><td>100.00</td></tr>"
+        "<tr><td>DOC000402</td><td>10/28/2025</td><td>BETA B</td><td>09/25/2025</td><td>09/25/2025</td><td>TRANSPORT</td><td></td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>TRAVEL CATEGORY</td><td>250.00</td></tr>"
+        "<tr><td>DOC000403</td><td>10/29/2025</td><td>GAMMA C</td><td>09/26/2025</td><td>09/26/2025</td><td>OTHER</td><td>50.00</td></tr>"
+        "</tbody></table>"
+    )
+    assert any(iss.kind == "detail_missing_amount" and iss.row_index == 2 for iss in audit_table_alignment(one_prior_missing_html).issues)
+
+    neg_credit_missing_html = (
+        "<table><thead><tr><th>DOCUMENT NO.</th><th>DATE POSTED</th><th>PAYEE NAME</th>"
+        "<th>START</th><th>END</th><th>DESCRIPTION</th><th>AMOUNT ($)</th></tr></thead><tbody>"
+        "<tr><td>DOC000501</td><td>10/27/2025</td><td>ALPHA A</td><td>09/24/2025</td><td>09/24/2025</td><td>REFUND</td><td>-100.00</td></tr>"
+        "<tr><td>DOC000502</td><td>10/28/2025</td><td>BETA B</td><td>09/25/2025</td><td>09/25/2025</td><td>REFUND</td><td>-200.00</td></tr>"
+        "<tr><td>DOC000503</td><td>10/29/2025</td><td>GAMMA C</td><td>09/26/2025</td><td>09/26/2025</td><td>REFUND</td><td></td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>REFUNDS CATEGORY</td><td>-450.00</td></tr>"
+        "</tbody></table>"
+    )
+    assert any(iss.kind == "detail_missing_amount" and iss.row_index == 3 for iss in audit_table_alignment(neg_credit_missing_html).issues)
 
 
 

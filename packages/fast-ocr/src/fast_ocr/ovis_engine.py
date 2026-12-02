@@ -1678,11 +1678,14 @@ class FastOvisOCREngine:
                 temperature=temperature,
                 pre_analysis=vision_res,
                 auto_loop_recover=do_loop_recover,
+                strip_headers_footers=do_strip_hf,
+                normalize_faded_scans=do_norm_scan,
                 continue_on_truncation=do_cont_trunc,
                 collect_logprob_confidence=collect_logprob_confidence,
                 _force_loop_breaker=retry_lb,
                 _loop_retry_depth=int(_loop_retry_depth) + 1,
                 _post_cap_retries=int(_post_cap_retries) + (1 if post_cap_abort else 0),
+                _vertical_split_retry_depth=int(_vertical_split_retry_depth),
             )
             rt = retry_res.timings
             merged_dec_ms = decode_ms + float(rt.decode_ms)
@@ -1730,47 +1733,8 @@ class FastOvisOCREngine:
                     line_rotation_cw=hf_rot,
                 )
             validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
-            pre_rec_rendered = rendered
-            if vision_res is not None and vision_res.lines:
-                rec_rot = (int(rot_cw) - int(vision_res.rotation_applied_cw)) % 360
-                rendered, table_qa_rec_meta = recover_truncated_table_amounts(
-                    pre_rec_rendered,
-                    vision_res.lines,
-                    line_rotation_cw=rec_rot,
-                )
-                if (
-                    rec_rot != 0
-                    and (table_qa_rec_meta is None or not table_qa_rec_meta.get("qa_ok_after"))
-                    and any(
-                        iss.kind == "detail_missing_amount"
-                        or (iss.kind == "subtotal_mismatch" and iss.actual is None)
-                        for iss in audit_table_alignment(rendered).issues
-                    )
-                ):
-                    try:
-                        upright_vis = self._get_vision_prepass().recognize_image(
-                            oriented_img,
-                            page_index=page_index,
-                            output_format="raw",
-                        )
-                        up_rendered, up_meta = recover_truncated_table_amounts(
-                            pre_rec_rendered,
-                            upright_vis.lines,
-                            line_rotation_cw=0,
-                        )
-                        if up_meta is not None and (
-                            table_qa_rec_meta is None
-                            or int(up_meta["issues_after"]) < int(table_qa_rec_meta["issues_after"])
-                        ):
-                            rendered = up_rendered
-                            table_qa_rec_meta = dict(up_meta, upright_vision_fallback=True)
-                    except Exception:
-                        pass
-                if table_qa_rec_meta is not None:
-                    validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
         else:
             rendered = raw_text
-            pre_rec_rendered = raw_text
         conf_summary = conf_session.finish() if conf_session is not None else None
         post_ms = (time.perf_counter() - t_post0) * 1000.0
 
@@ -1854,16 +1818,57 @@ class FastOvisOCREngine:
                 if fmt == "markdown" and schema is None and zoom_meta and zoom_meta.get("appended"):
                     validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
 
+        pre_rec_rendered = rendered
+        if fmt == "markdown" and schema is None and vision_res is not None and vision_res.lines:
+            t_tqa0 = time.perf_counter()
+            rec_rot = (int(rot_cw) - int(vision_res.rotation_applied_cw)) % 360
+            rendered, table_qa_rec_meta = recover_truncated_table_amounts(
+                pre_rec_rendered,
+                vision_res.lines,
+                line_rotation_cw=rec_rot,
+            )
+            if (
+                rec_rot != 0
+                and (table_qa_rec_meta is None or not table_qa_rec_meta.get("qa_ok_after"))
+                and any(
+                    iss.kind == "detail_missing_amount"
+                    or (iss.kind == "subtotal_mismatch" and iss.actual is None)
+                    for iss in audit_table_alignment(rendered).issues
+                )
+            ):
+                try:
+                    upright_vis = self._get_vision_prepass().recognize_image(
+                        oriented_img,
+                        page_index=page_index,
+                        output_format="raw",
+                    )
+                    up_rendered, up_meta = recover_truncated_table_amounts(
+                        pre_rec_rendered,
+                        upright_vis.lines,
+                        line_rotation_cw=0,
+                    )
+                    if up_meta is not None and (
+                        table_qa_rec_meta is None
+                        or int(up_meta["issues_after"]) < int(table_qa_rec_meta["issues_after"])
+                    ):
+                        rendered = up_rendered
+                        table_qa_rec_meta = dict(up_meta, upright_vision_fallback=True)
+                except Exception:
+                    pass
+            if table_qa_rec_meta is not None:
+                validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
+            post_ms += (time.perf_counter() - t_tqa0) * 1000.0
+
         if (
             int(_vertical_split_retry_depth) == 0
             and int(_continuation_depth) == 0
+            and int(_loop_retry_depth) == 0
             and fmt == "markdown"
             and tmode == "html"
             and schema is None
             and float(temperature) <= 0.0
         ):
-            split_check_text = pre_rec_rendered if table_qa_rec_meta is not None else rendered
-            split_issues_before = detect_vertical_split_tables(split_check_text)
+            split_issues_before = detect_vertical_split_tables(pre_rec_rendered)
             if split_issues_before:
                 retry_norm_scan = do_norm_scan
                 retry_crop = do_crop
@@ -1902,15 +1907,23 @@ class FastOvisOCREngine:
                         normalize_faded_scans=retry_norm_scan,
                         continue_on_truncation=do_cont_trunc,
                         collect_logprob_confidence=collect_logprob_confidence,
+                        _loop_retry_depth=int(_loop_retry_depth),
+                        _post_cap_retries=int(_post_cap_retries),
                         _vertical_split_retry_depth=1,
                     )
-                    retry_check_text = (
-                        canonicalize_markdown(retry_res.raw_text, table_mode=tmode)
-                        if (retry_res.metadata.get("table_qa_recovery") and retry_res.raw_text)
-                        else retry_res.text
-                    )
-                    split_issues_after = detect_vertical_split_tables(retry_check_text)
-                    if len(split_issues_after) < len(split_issues_before):
+                    rt_tqa = retry_res.metadata.get("table_qa_recovery")
+                    if isinstance(rt_tqa, dict) and "split_issues_before" in rt_tqa:
+                        split_count_after = int(rt_tqa["split_issues_before"])
+                        tables_after = len(parse_tables_from_text(retry_res.text))
+                    else:
+                        retry_check_text = (
+                            canonicalize_markdown(retry_res.raw_text, table_mode=tmode)
+                            if (isinstance(rt_tqa, dict) and retry_res.raw_text)
+                            else retry_res.text
+                        )
+                        split_count_after = len(detect_vertical_split_tables(retry_check_text))
+                        tables_after = len(parse_tables_from_text(retry_check_text))
+                    if split_count_after < len(split_issues_before):
                         rt = retry_res.timings
                         merged_dec = decode_ms + float(rt.decode_ms)
                         merged_gen = int(rt.generated_tokens)
@@ -1918,14 +1931,7 @@ class FastOvisOCREngine:
                         merged_vit = vit_ms + float(rt.vit_ms)
                         merged_pf = prefill_ms + float(rt.prefill_ms)
                         merged_post = post_ms + float(rt.postprocess_ms)
-                        merged_total = (
-                            merged_prep
-                            + vision_ms
-                            + merged_vit
-                            + merged_pf
-                            + merged_dec
-                            + merged_post
-                        )
+                        merged_total = (time.perf_counter() - t_total0) * 1000.0
                         merged_timings = replace(
                             rt,
                             preprocess_ms=round(merged_prep, 3),
@@ -1946,10 +1952,10 @@ class FastOvisOCREngine:
                             merged_meta["deskew"] = deskew_meta
                         merged_meta["vertical_split_b1_fallback"] = True
                         merged_meta["vertical_split_recovery"] = {
-                            "tables_before": len(parse_tables_from_text(split_check_text)),
-                            "tables_after": len(parse_tables_from_text(retry_check_text)),
+                            "tables_before": len(parse_tables_from_text(pre_rec_rendered)),
+                            "tables_after": tables_after,
                             "split_issues_before": len(split_issues_before),
-                            "split_issues_after": len(split_issues_after),
+                            "split_issues_after": split_count_after,
                             "retry_variant": retry_variant,
                         }
                         return replace(
@@ -2218,6 +2224,8 @@ class FastOvisOCREngine:
                 draft_k=draft_k,
                 max_tokens=min(max_tokens, 2048),
                 temperature=temperature,
+                normalize_faded_scans=False,
+                _vertical_split_retry_depth=1,
             )
             z_results.append(z_res)
             used_boxes.append(list(zoom_box))
@@ -2919,6 +2927,8 @@ class FastOvisOCREngine:
                     temperature=temperature,
                     pre_analysis=(None if retry_rot_reset else vision_res),
                     auto_loop_recover=True,
+                    strip_headers_footers=do_strip_hf,
+                    normalize_faded_scans=do_norm_scan,
                     continue_on_truncation=do_cont_trunc,
                     collect_logprob_confidence=collect_logprob_confidence,
                     _force_loop_breaker=retry_lb,
@@ -3142,7 +3152,7 @@ class FastOvisOCREngine:
                 if split_issues_before:
                     retry_norm_scan = do_norm_scan
                     retry_crop = do_crop
-                    retry_variant = "b1_fp32"
+                    retry_variant = "b1_fp32" if (use_gdn_mode == "fp32" or lm_hidden <= 1536) else "b1_rerun"
                     if use_gdn_mode == "fp32":
                         if norm_scan_metas[i] is not None:
                             retry_norm_scan = False
@@ -3185,13 +3195,19 @@ class FastOvisOCREngine:
                         )
                     finally:
                         self.gdn_state_mode = orig_gdn_attr
-                    b1_check_text = (
-                        canonicalize_markdown(b1_res.raw_text, table_mode=tmode)
-                        if (b1_res.metadata.get("table_qa_recovery") and b1_res.raw_text)
-                        else b1_res.text
-                    )
-                    split_issues_after = detect_vertical_split_tables(b1_check_text)
-                    if len(split_issues_after) < len(split_issues_before):
+                    b1_tqa = b1_res.metadata.get("table_qa_recovery")
+                    if isinstance(b1_tqa, dict) and "split_issues_before" in b1_tqa:
+                        split_count_after = int(b1_tqa["split_issues_before"])
+                        tables_after = len(parse_tables_from_text(b1_res.text))
+                    else:
+                        b1_check_text = (
+                            canonicalize_markdown(b1_res.raw_text, table_mode=tmode)
+                            if (isinstance(b1_tqa, dict) and b1_res.raw_text)
+                            else b1_res.text
+                        )
+                        split_count_after = len(detect_vertical_split_tables(b1_check_text))
+                        tables_after = len(parse_tables_from_text(b1_check_text))
+                    if split_count_after < len(split_issues_before):
                         bt = b1_res.timings
                         merged_dec = dec_ms + float(bt.decode_ms)
                         merged_gen = int(bt.generated_tokens)
@@ -3228,9 +3244,9 @@ class FastOvisOCREngine:
                         merged_meta["vertical_split_b1_fallback"] = True
                         merged_meta["vertical_split_recovery"] = {
                             "tables_before": len(parse_tables_from_text(pre_rec_rendered)),
-                            "tables_after": len(parse_tables_from_text(b1_check_text)),
+                            "tables_after": tables_after,
                             "split_issues_before": len(split_issues_before),
-                            "split_issues_after": len(split_issues_after),
+                            "split_issues_after": split_count_after,
                             "retry_variant": retry_variant,
                         }
                         results.append(

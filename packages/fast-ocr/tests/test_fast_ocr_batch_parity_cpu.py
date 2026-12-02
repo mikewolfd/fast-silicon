@@ -518,6 +518,22 @@ def test_detect_vertical_split_tables_4plus4_tp_and_zero_fp_cpu() -> None:
     assert splits[0].kind == "vertical_table_split"
     assert splits[0].table_index == 1
 
+    # Hyphenated/ISO dates and alphanumeric descriptions in col 2 MUST NOT veto 4+4 split detection.
+    iso_4plus4 = (
+        "<table>"
+        "<tr><td>01-10</td><td>P1</td><td>VCH000101</td><td>VENDOR A</td></tr>"
+        "<tr><td>01-11</td><td>P1</td><td>VCH000102</td><td>VENDOR B</td></tr>"
+        "<tr><td>01-12</td><td>P1</td><td>VCH000103</td><td>VENDOR C</td></tr>"
+        "<tr><td>01-13</td><td>P1</td><td>VCH000104</td><td>VENDOR D</td></tr>"
+        "</table>\n\n"
+        "<table>"
+        "<tr><td>2025-01-01</td><td>2025-01-05</td><td>ROOM101</td><td>50.00</td></tr>"
+        "<tr><td>01-02-25</td><td>01-06-25</td><td>PO-1234</td><td>75.00</td></tr>"
+        "</table>"
+    )
+    iso_splits = detect_vertical_split_tables(iso_4plus4)
+    assert len(iso_splits) == 1 and iso_splits[0].table_index == 0
+
     # Zero FP #6: 4-col non-financial schedule followed by standalone 4-col invoice (not a date-pair right half).
     sched_plus_invoice = (
         "<table>"
@@ -533,7 +549,7 @@ def test_detect_vertical_split_tables_4plus4_tp_and_zero_fp_cpu() -> None:
     )
     assert detect_vertical_split_tables(sched_plus_invoice) == []
 
-    # Zero FP #7: 4-col non-financial schedule followed by standalone 4-col table with PAYEE header.
+    # Zero FP #7: 4-col non-financial schedule followed by standalone 4-col table with PAYEE header (both <th> and <td>).
     sched_plus_payee_hdr = (
         "<table>"
         "<tr><td>01-14</td><td>S1</td><td>LOG000101</td><td>ROOM A</td></tr>"
@@ -547,6 +563,25 @@ def test_detect_vertical_split_tables_4plus4_tp_and_zero_fp_cpu() -> None:
         "</tbody></table>"
     )
     assert detect_vertical_split_tables(sched_plus_payee_hdr) == []
+    assert detect_vertical_split_tables(sched_plus_payee_hdr.replace("<th>", "<td>").replace("</th>", "</td>").replace("<thead>", "").replace("</thead>", "")) == []
+
+    # Zero FP #8: clean itemized multi-line travel ledger (blank-amount parents + priced children) + 2-col summary table.
+    itemized_plus_summary = (
+        "<table><thead><tr><th>DOC</th><th>POSTED</th><th>PAYEE</th><th>START</th><th>END</th><th>DESC</th><th>AMOUNT</th></tr></thead><tbody>"
+        "<tr><td>DOC000101</td><td>10/01/25</td><td>ALPHA A</td><td>09/01/25</td><td>09/02/25</td><td>TRIP A</td><td></td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>PER DIEM</td><td>50.00</td></tr>"
+        "<tr><td>DOC000102</td><td>10/02/25</td><td>BETA B</td><td>09/03/25</td><td>09/04/25</td><td>TRIP B</td><td></td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>AIRFARE</td><td>150.00</td></tr>"
+        "<tr><td>DOC000103</td><td>10/03/25</td><td>GAMMA C</td><td>09/05/25</td><td>09/06/25</td><td>TRIP C</td><td></td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>PER DIEM</td><td>75.00</td></tr>"
+        "<tr><td>DOC000104</td><td>10/04/25</td><td>DELTA D</td><td>09/07/25</td><td>09/08/25</td><td>TRIP D</td><td></td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>LODGING</td><td>125.00</td></tr>"
+        "<tr><td></td><td></td><td></td><td></td><td></td><td>TRAVEL TOTALS</td><td>400.00</td></tr>"
+        "</tbody></table>\n\n"
+        "<table><tr><td>TRAVEL</td><td>400.00</td></tr><tr><td>SUPPLIES</td><td>50.00</td></tr></table>"
+    )
+    assert detect_vertical_split_tables(itemized_plus_summary) == []
+    assert audit_table_alignment(itemized_plus_summary).ok is True
 
 
 def test_ocr_images_detects_vertical_split_before_tqa_recovery_and_varies_preprocess_cpu(

@@ -26,8 +26,10 @@ _MONEY_RE = re.compile(
     r"(?P<neg_paren_end>\))?\s*(?P<neg_trail>-)?\s*$"
 )
 _INLINE_MONEY_RE = re.compile(
-    r"(?<![A-Za-z0-9.])(?P<neg_lead>-)?\$?(?P<num>(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2})(?![A-Za-z0-9.])"
+    r"(?<![A-Za-z0-9.])(?P<neg_lead>-)?\$?"
+    r"(?P<num>(?:[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d{0,2}(?: \d{3})+|[1-9]\d{0,2}(?:\.\d{3})+|\d+)\.\d{2})(?![A-Za-z0-9.])"
 )
+_NUMERIC_ONLY_MALFORMED_RE = re.compile(r"^\s*[-+$()0-9,.\s]+\s*$")
 _VISION_SPACE_DEC_RE = re.compile(
     r"^\s*(?P<neg>-)?\$?(?P<int>(?:\d{1,3}(?:[.,\s]\d{3})*|\d+))\s+(?P<frac>\d{2})\s*$"
 )
@@ -134,8 +136,8 @@ class TableAlignmentReport:
 
 
 def _split_cell_lines(cell: str) -> list[str]:
-    """Split a table cell on both real newlines and literal `\\n` sequences emitted by OCR VLMs."""
-    normalized = str(cell or "").replace("\\n", "\n")
+    """Split a table cell on real newlines, literal `\\n`, and HTML `<br>` line breaks."""
+    normalized = re.sub(r"<br\s*/?>", "\n", str(cell or "").replace("\\n", "\n"), flags=re.IGNORECASE)
     return [ln.strip() for ln in normalized.splitlines() if ln.strip()]
 
 
@@ -143,8 +145,11 @@ def parse_money_value(cell: str) -> float | None:
     """Parse a standalone 2-decimal accounting amount string, returning `None` for non-amounts."""
     if not cell:
         return None
-    s = str(cell).strip()
-    if not s or "\n" in s or "\r" in s or "\\n" in s:
+    raw = str(cell)
+    if "\n" in raw or "\r" in raw or "\\n" in raw or "<br" in raw.lower():
+        return None
+    s = raw.strip()
+    if not s:
         return None
     m = _MONEY_RE.match(s)
     if not m:
@@ -171,7 +176,7 @@ def parse_cell_money_values(cell: str) -> tuple[float, ...]:
     raw = str(cell).strip()
     if not raw:
         return ()
-    if "\n" not in raw and "\r" not in raw and "\\n" not in raw:
+    if "\n" not in raw and "\r" not in raw and "\\n" not in raw and "<br" not in raw.lower():
         val = parse_money_value(raw)
         return (val,) if val is not None else ()
     lines = _split_cell_lines(raw)
@@ -194,11 +199,30 @@ def _cell_money_sum(cell: str) -> float | None:
     return round(float(sum(vals)), 2)
 
 
-def _cell_has_partial_money_line(cell: str) -> bool:
-    """Return True when a multi-line cell already carries at least one standalone 2-decimal amount."""
-    if not cell or ("\n" not in cell and "\r" not in cell and "\\n" not in cell):
+def _cell_looks_like_corrupted_amount(cell: str) -> bool:
+    """Return True when a non-empty rightmost cell already holds numeric/money-like text rather than description prose.
+
+    Guards `recover_truncated_table_amounts()` against widening a healthy N-column table to N+1 columns
+    when a single row's existing amount cell had an OCR glitch (e.g. `'1,631 32'` or `'199.20\\n1,631 32'`).
+    """
+    if not cell or not str(cell).strip():
         return False
-    return any(parse_money_value(ln) is not None for ln in _split_cell_lines(cell))
+    lines = _split_cell_lines(cell)
+    if not lines:
+        return False
+    if any(parse_money_value(ln) is not None for ln in lines):
+        return True
+    # Single-line numeric-only malformed amount (e.g. '1,631 32', '12,345.6', '$99 00'):
+    # must contain at least one digit and zero letters, and not look like a date token.
+    if len(lines) == 1:
+        s = lines[0]
+        if (
+            not _is_date_token(s)
+            and any(ch.isdigit() for ch in s)
+            and bool(_NUMERIC_ONLY_MALFORMED_RE.match(s))
+        ):
+            return True
+    return False
 
 
 def _extract_inline_money(cell: str) -> float | None:
@@ -207,8 +231,11 @@ def _extract_inline_money(cell: str) -> float | None:
     if not matches:
         return None
     m = matches[-1]
+    num_raw = m.group("num")
+    int_part, frac_part = num_raw.rsplit(".", 1)
+    int_clean = re.sub(r"[,.\s]", "", int_part)
     try:
-        val = float(m.group("num").replace(",", ""))
+        val = float(f"{int_clean}.{frac_part}")
     except ValueError:
         return None
     if not math.isfinite(val):
@@ -693,7 +720,6 @@ def _audit_single_table(
         check_missing_detail_amts = bool(detail_with_amt >= 2 or has_any_total_amt or header_declared_money_only)
 
         first_money_col = money_cols[0]
-        last_money_col = money_cols[-1]
 
         def _is_blank_left_priced_child(cand_row: Sequence[str]) -> bool:
             if _row_has_total_label(cand_row):
@@ -706,17 +732,50 @@ def _audit_single_table(
                 return False
             return any(_cell_money_sum(cand_row[ci]) is not None for ci in money_cols)
 
-        run_sec_sum = 0.0
-        run_sec_cnt = 0
+        def _first_populated_money_col(cand_row: Sequence[str]) -> tuple[int, float] | None:
+            for ci in reversed(money_cols):
+                v = _cell_money_sum(cand_row[ci])
+                if v is not None:
+                    return ci, v
+            return None
+
+        def _section_balances_to_total(start_local_i: int, col_idx: int, prefix_sum: float) -> bool:
+            """Return True when the enclosing section closes with an explicit TOTAL row matching its priced items."""
+            running = prefix_sum
+            for scan_i in range(start_local_i + 1, len(data_rows)):
+                scan_row = data_rows[scan_i]
+                if all(not c.strip() for c in scan_row):
+                    return False
+                if _row_is_section_heading_candidate(scan_row, is_detail_ledger=True) and not inline_summary_flags[scan_i]:
+                    return False
+                if _row_has_total_label(scan_row):
+                    tot_val = parse_money_value(scan_row[col_idx])
+                    if tot_val is None:
+                        for t_ci in range(n_cols - 1, -1, -1):
+                            tot_val = _extract_inline_money(scan_row[t_ci])
+                            if tot_val is not None:
+                                break
+                    return tot_val is not None and abs(running - tot_val) <= float(tolerance)
+                v_scan = _cell_money_sum(scan_row[col_idx])
+                if v_scan is not None:
+                    running += v_scan
+            return False
+
+        run_sec_sums: dict[int, float] = {ci: 0.0 for ci in money_cols}
+        run_sec_cnts: dict[int, int] = {ci: 0 for ci in money_cols}
+
+        def _reset_run_sec() -> None:
+            for ci in money_cols:
+                run_sec_sums[ci] = 0.0
+                run_sec_cnts[ci] = 0
+
         for local_i, row in enumerate(data_rows):
             abs_i = data_start + local_i
             if all(not c.strip() for c in row) or _row_has_total_label(row):
-                run_sec_sum = 0.0
-                run_sec_cnt = 0
+                _reset_run_sec()
                 continue
             if _row_is_section_heading_candidate(row, is_detail_ledger=True) and not inline_summary_flags[local_i]:
-                run_sec_sum = 0.0
-                run_sec_cnt = 0
+                _reset_run_sec()
                 right_has_total = any(_TOTAL_KEYWORD_RE.search(c) for c in row[1:] if c)
                 right_amounts = [
                     v
@@ -739,14 +798,15 @@ def _audit_single_table(
                         )
                     )
             elif detail_flags[local_i] and check_missing_detail_amts:
-                row_amts = [
-                    v
+                row_col_vals = [
+                    (ci, v)
                     for ci in money_cols
                     if (v := _cell_money_sum(row[ci])) is not None
                 ]
-                if row_amts:
-                    run_sec_sum += row_amts[-1]
-                    run_sec_cnt += 1
+                if row_col_vals:
+                    for ci, v in row_col_vals:
+                        run_sec_sums[ci] += v
+                        run_sec_cnts[ci] += 1
                 else:
                     # Multi-line itemized parent rows (e.g. travel voucher itinerary header with empty
                     # amount cell followed immediately by blank-left priced child lines) are intentionally blank.
@@ -759,16 +819,23 @@ def _audit_single_table(
                         if local_i + 2 < len(data_rows) and _is_blank_left_priced_child(data_rows[local_i + 2]):
                             is_multiline_parent = True
                         else:
-                            nxt_amt = _cell_money_sum(data_rows[local_i + 1][last_money_col])
-                            looks_like_subtotal = bool(
-                                run_sec_cnt >= 2
-                                and nxt_amt is not None
-                                and (
-                                    abs(nxt_amt - run_sec_sum) <= float(tolerance)
-                                    or (run_sec_sum > 0.0 and nxt_amt >= run_sec_sum - float(tolerance))
-                                )
-                            )
-                            is_multiline_parent = not looks_like_subtotal
+                            nxt_pop = _first_populated_money_col(data_rows[local_i + 1])
+                            if nxt_pop is not None:
+                                nxt_ci, nxt_amt = nxt_pop
+                                col_sum = run_sec_sums[nxt_ci]
+                                col_cnt = run_sec_cnts[nxt_ci]
+                                if _section_balances_to_total(local_i, nxt_ci, col_sum):
+                                    is_multiline_parent = True
+                                else:
+                                    looks_like_subtotal = bool(
+                                        col_cnt >= 1
+                                        and (
+                                            abs(nxt_amt - col_sum) <= float(tolerance)
+                                            or (col_sum > 0.0 and nxt_amt >= col_sum - float(tolerance))
+                                            or (col_sum < 0.0 and nxt_amt <= col_sum + float(tolerance))
+                                        )
+                                    )
+                                    is_multiline_parent = not looks_like_subtotal
                     if not is_multiline_parent:
                         issues.append(
                             TableAlignmentIssue(
@@ -780,10 +847,11 @@ def _audit_single_table(
                             )
                         )
             else:
-                v_last = _cell_money_sum(row[last_money_col])
-                if v_last is not None:
-                    run_sec_sum += v_last
-                    run_sec_cnt += 1
+                for ci in money_cols:
+                    v_ci = _cell_money_sum(row[ci])
+                    if v_ci is not None:
+                        run_sec_sums[ci] += v_ci
+                        run_sec_cnts[ci] += 1
 
     # 3. Vertical subtotal check: sum(preceding section rows) == printed TOTAL/SUBTOTAL row.
     section_rows_money: list[dict[int, float]] = []
@@ -1018,20 +1086,28 @@ def _detect_vertical_split_issues(tables: Sequence[ParsedTable]) -> list[TableAl
         detail_count = sum(1 for f in detail_flags if f)
 
         if n_cols >= 4 and len(data_rows) >= 4 and detail_count >= 3:
-            detail_missing = sum(
-                1
-                for r, is_d in zip(data_rows, detail_flags)
-                if is_d and not any(_cell_money_sum(c) is not None for c in r)
-            )
-            if detail_missing >= 3 and (detail_missing * 2) >= detail_count:
-                first_miss_abs = next(
-                    (
-                        data_start + li
-                        for li, (r, is_d) in enumerate(zip(data_rows, detail_flags))
-                        if is_d and not any(_cell_money_sum(c) is not None for c in r)
-                    ),
-                    data_start,
+            def _is_parent_followed_by_priced_child(li: int) -> bool:
+                r = data_rows[li]
+                if r[-1].strip() or li + 1 >= len(data_rows):
+                    return False
+                nxt = data_rows[li + 1]
+                return (
+                    (not _row_has_total_label(nxt))
+                    and all(not c.strip() for c in nxt[: max(2, n_cols - 2)])
+                    and bool(nxt[-2].strip())
+                    and _cell_money_sum(nxt[-1]) is not None
                 )
+
+            missing_indices = [
+                li
+                for li, (r, is_d) in enumerate(zip(data_rows, detail_flags))
+                if is_d
+                and not any(_cell_money_sum(c) is not None for c in r)
+                and not _is_parent_followed_by_priced_child(li)
+            ]
+            detail_missing = len(missing_indices)
+            if detail_missing >= 3 and (detail_missing * 2) >= detail_count:
+                first_miss_abs = data_start + missing_indices[0]
                 left_candidates.append((idx, tbl, first_miss_abs, detail_missing, detail_count))
                 continue
 
@@ -1044,13 +1120,16 @@ def _detect_vertical_split_issues(tables: Sequence[ParsedTable]) -> list[TableAl
             if non_total_money_rows >= 2:
                 right_candidates.append((idx, tbl, non_total_money_rows))
         elif n_cols == 4:
+            # Skip date tokens (including hyphenated/ISO dates like '01-01-25' or '2025-01-01')
+            # and check only leading identifier columns 0..1 so description codes in col 2 do not veto.
             has_voucher_col = any(
                 _VOUCHER_CODE_RE.match(r[ci].strip())
                 for r in data_rows
-                for ci in range(3)
-                if r[ci].strip()
+                for ci in range(2)
+                if r[ci].strip() and not _is_date_token(r[ci])
             )
-            hdr_blob = " ".join(" ".join(hr) for hr in rows[:data_start])
+            hdr_rows_check = list(rows[:data_start]) + ([rows[0]] if data_start == 0 and rows else [])
+            hdr_blob = " ".join(" ".join(hr) for hr in hdr_rows_check)
             has_standalone_hdr = bool(re.search(r"\b(?:payee|vendor|voucher)\b", hdr_blob, re.IGNORECASE))
             if not has_voucher_col and not has_standalone_hdr:
                 date_pair_money_rows = sum(
@@ -1066,6 +1145,7 @@ def _detect_vertical_split_issues(tables: Sequence[ParsedTable]) -> list[TableAl
                     for r in data_rows
                     if (not _row_has_total_label(r))
                     and (not r[0].strip())
+                    and (not r[1].strip())
                     and _cell_money_sum(r[3]) is not None
                 )
                 if date_pair_money_rows >= 2 or (detail_count == 0 and blank_lead_money_rows >= 2):
@@ -1494,8 +1574,8 @@ def recover_truncated_table_amounts(
             for ri in row_indices:
                 if ri < 0 or ri >= len(parsed.rows):
                     continue
-                if parsed.rows[ri] and _cell_has_partial_money_line(parsed.rows[ri][-1]):
-                    # Never widen a healthy table over a partially-corrupted stacked amount cell.
+                if parsed.rows[ri] and _cell_looks_like_corrupted_amount(parsed.rows[ri][-1]):
+                    # Never widen a healthy table over a partially-corrupted or malformed amount cell.
                     continue
                 bi = _match_row_to_vision_band(
                     parsed.rows[ri],
@@ -1514,7 +1594,7 @@ def recover_truncated_table_amounts(
             for idx_pos, ri in enumerate(row_indices):
                 if ri in matched_band_by_row or ri < 0 or ri >= len(parsed.rows):
                     continue
-                if parsed.rows[ri] and _cell_has_partial_money_line(parsed.rows[ri][-1]):
+                if parsed.rows[ri] and _cell_looks_like_corrupted_amount(parsed.rows[ri][-1]):
                     continue
                 prev_ri = row_indices[idx_pos - 1] if idx_pos > 0 else None
                 next_ri = row_indices[idx_pos + 1] if idx_pos + 1 < len(row_indices) else None
@@ -1568,6 +1648,7 @@ def recover_truncated_table_amounts(
         "recovered_rows": int(total_recovered),
         "issues_before": len(before.issues),
         "issues_after": len(after.issues),
+        "split_issues_before": sum(1 for iss in before.issues if iss.kind == "vertical_table_split"),
         "qa_ok_after": bool(after.ok),
         "subtotals_verified_after": int(after.subtotals_verified),
     }
