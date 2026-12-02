@@ -12,7 +12,7 @@ import re
 import shutil
 import threading
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 import numpy as np
 from PIL import Image, ImageOps
@@ -113,24 +113,32 @@ def _supports_kwarg(fn: Any, name: str) -> bool:
     return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+_STDLIB_PROCESS_POOL_EXECUTOR = ProcessPoolExecutor
 _DEFAULT_PROCESS_POOL_EXECUTOR = ProcessPoolExecutor
+_DEFAULT_THREAD_POOL_EXECUTOR = ThreadPoolExecutor
 _VISION_POOL_LOCK = threading.Lock()
 _VISION_POOL: ProcessPoolExecutor | None = None
 _VISION_POOL_WORKERS: int = 0
+_VISION_THREAD_POOL: ThreadPoolExecutor | None = None
+_VISION_THREAD_POOL_WORKERS: int = 0
 _WORKER_OCR_CACHE: dict[tuple[str, int, bool, tuple[str, ...], bool, int], AppleVisionOCR] = {}
 
 
 def _shutdown_vision_pool() -> None:
-    global _VISION_POOL, _VISION_POOL_WORKERS
+    global _VISION_POOL, _VISION_POOL_WORKERS, _VISION_THREAD_POOL, _VISION_THREAD_POOL_WORKERS
     with _VISION_POOL_LOCK:
-        pool = _VISION_POOL
+        proc_pool = _VISION_POOL
         _VISION_POOL = None
         _VISION_POOL_WORKERS = 0
-    if pool is not None:
-        try:
-            pool.shutdown(wait=False, cancel_futures=True)
-        except Exception:
-            pass
+        thr_pool = _VISION_THREAD_POOL
+        _VISION_THREAD_POOL = None
+        _VISION_THREAD_POOL_WORKERS = 0
+    for pool in (proc_pool, thr_pool):
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
 
 
 atexit.register(_shutdown_vision_pool)
@@ -157,6 +165,59 @@ def _get_or_create_vision_pool(max_workers: int) -> ProcessPoolExecutor:
         _VISION_POOL = pool
         _VISION_POOL_WORKERS = req
         return pool
+
+
+def _get_or_create_vision_thread_pool(max_workers: int) -> tuple[ThreadPoolExecutor, int]:
+    global _VISION_THREAD_POOL, _VISION_THREAD_POOL_WORKERS
+    req = max(1, int(max_workers))
+    with _VISION_POOL_LOCK:
+        pool = _VISION_THREAD_POOL
+        if (
+            pool is not None
+            and _VISION_THREAD_POOL_WORKERS >= req
+            and not bool(getattr(pool, "_shutdown", False))
+        ):
+            return pool, _VISION_THREAD_POOL_WORKERS
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+        try:
+            pool = _DEFAULT_THREAD_POOL_EXECUTOR(max_workers=req, thread_name_prefix="fast-ocr-vision")
+        except TypeError:
+            pool = _DEFAULT_THREAD_POOL_EXECUTOR(max_workers=req)
+        _VISION_THREAD_POOL = pool
+        _VISION_THREAD_POOL_WORKERS = req
+        return pool, req
+
+
+def _recognize_vision_source_in_thread(
+    vision: AppleVisionOCR,
+    src: Any,
+    page_idx: int,
+    output_format: OutputFormat,
+) -> OCRResult:
+    """Recognize one source in-process on a worker thread, closing worker-decoded PIL images."""
+    if isinstance(src, (bytes, bytearray, memoryview)):
+        with io.BytesIO(bytes(src)) as bio, Image.open(bio) as opened:
+            transposed = ImageOps.exif_transpose(opened)
+            pil_im = transposed.convert("RGB") if transposed.mode != "RGB" else transposed
+            try:
+                return vision.recognize_image(pil_im, page_index=int(page_idx), output_format=output_format)
+            finally:
+                if pil_im is not transposed:
+                    pil_im.close()
+                if transposed is not opened:
+                    transposed.close()
+    if isinstance(src, (str, Path)):
+        return vision.recognize_image(str(Path(src).expanduser()), page_index=int(page_idx), output_format=output_format)
+    if isinstance(src, np.ndarray):
+        arr = np.asarray(src)
+        if arr.dtype != np.uint8:
+            arr = np.clip(arr, 0, 255).astype(np.uint8)
+        return vision.recognize_image(arr, page_index=int(page_idx), output_format=output_format)
+    return vision.recognize_image(src, page_index=int(page_idx), output_format=output_format)
 
 
 def _estimate_source_pixels(src: Any) -> int:
@@ -242,8 +303,11 @@ def run_vision_batch_parallel(
     workers: int | None = None,
     min_batch: int = 4,
     min_total_pixels: int = 2_000_000,
+    executor: Literal["thread", "process"] = "thread",
 ) -> list[OCRResult] | None:
-    """Dispatch `>= min_batch` full-page Apple Vision requests across a reusable `ProcessPoolExecutor`, else `None`."""
+    """Dispatch `>= min_batch` full-page Apple Vision requests across a reusable thread pool (zero pickle IPC), else `None`."""
+    if executor not in ("thread", "process"):
+        raise ValueError(f"Unsupported vision batch executor {executor!r}; expected 'thread' or 'process'")
     if len(sources) < min_batch:
         return None
     if not isinstance(vision, AppleVisionOCR):
@@ -253,6 +317,51 @@ def run_vision_batch_parallel(
         return None
     if sum(_estimate_source_pixels(src) for src in sources) < min_total_pixels:
         return None
+
+    for src in sources:
+        if not isinstance(src, (str, Path, bytes, bytearray, memoryview, np.ndarray, Image.Image)):
+            return None
+
+    use_process_pool = (
+        executor == "process"
+        or ProcessPoolExecutor is not _STDLIB_PROCESS_POOL_EXECUTOR
+        or _DEFAULT_PROCESS_POOL_EXECUTOR is not _STDLIB_PROCESS_POOL_EXECUTOR
+    )
+
+    if not use_process_pool:
+        eff_workers = 4 if workers is None else int(workers)
+        n_workers = max(1, min(eff_workers, len(sources)))
+        if n_workers <= 1:
+            return None
+        for src in sources:
+            if isinstance(src, Image.Image):
+                src.load()
+        try:
+            vision._get_engine()
+        except (OSError, PermissionError, RuntimeError):
+            return None
+
+        indexed_sources = list(zip((int(i) for i in page_indices), sources))
+        sem: threading.Semaphore | None = None
+
+        def _run_one(item: tuple[int, Any]) -> OCRResult:
+            page_idx, src = item
+            if sem is not None:
+                with sem:
+                    return _recognize_vision_source_in_thread(vision, src, page_idx, output_format)
+            return _recognize_vision_source_in_thread(vision, src, page_idx, output_format)
+
+        try:
+            if ThreadPoolExecutor is not _DEFAULT_THREAD_POOL_EXECUTOR:
+                with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                    return list(pool.map(_run_one, indexed_sources))
+            pool, pool_workers = _get_or_create_vision_thread_pool(n_workers)
+            if pool_workers > n_workers:
+                sem = threading.Semaphore(n_workers)
+            return list(pool.map(_run_one, indexed_sources))
+        except (OSError, PermissionError, RuntimeError):
+            _shutdown_vision_pool()
+            return None
 
     payloads: list[Any] = []
     for src in sources:
