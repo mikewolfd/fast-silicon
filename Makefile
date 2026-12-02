@@ -87,6 +87,7 @@ test-cpu: hw-check
 		packages/fast-ocr/tests/test_fast_ocr_ovisocr3_default_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_reading_order_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_zoom_recover_cpu.py \
+		packages/fast-ocr/tests/test_fast_ocr_conf_zoom_trunc_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_regions_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_whitepatch_vocab_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_confidence_splice_cpu.py \
