@@ -1,0 +1,4637 @@
+{
+  "schema_version": 1,
+  "ticket": "OCR-9",
+  "stage": "all",
+  "hardware": "Apple M5 (24 GB)",
+  "lockfile_sha256": "ff085dcb74c47c7fec3aeba202bee75fcfa3d946cbe133e0d2854e3f2d18bfff",
+  "local_files_only": true,
+  "staging_status": {
+    "local_files_only": true,
+    "nuextract3": "not_staged_locally",
+    "qwen3.5-4b-optiq": "text_only_no_vision_weights_on_disk",
+    "extractbench": "skipped_missing_pdfs (0/80)"
+  },
+  "stage_a": {
+    "model_path": "$HOME/.cache/fast-silicon/ovisocr3_8bit",
+    "rounds": 1,
+    "dpi": 150,
+    "batch_size": 8,
+    "suites": {
+      "us_gov_ocr": {
+        "n_items": 31,
+        "arms": {
+          "base": {
+            "n_runs": 2,
+            "mean_wall_s": 121.859,
+            "peak_gb": 2.3539,
+            "routing_counts": {
+              "ane_regions": 0,
+              "native_splice": 0,
+              "native_bypass": 2,
+              "apple_vision_only": 13,
+              "full_vlm": 16
+            },
+            "metrics": {
+              "primary": 0.64414,
+              "us_gov_overall": 0.64414,
+              "text_edit_distance": 0.4073,
+              "reading_order_sim": 0.907445,
+              "table_teds": 0.69558,
+              "valid_markdown_rate": 1.0,
+              "repeat_loop_count": 0
+            },
+            "table_qa": {
+              "pages_audited": 31,
+              "pages_with_tables": 5,
+              "pages_clean": 31,
+              "pages_with_issues": 0,
+              "tables_checked": 13,
+              "rows_checked": 351,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0,
+              "total_issues": 0,
+              "issue_counts_by_kind": {
+                "heading_with_amount": 0,
+                "detail_missing_amount": 0,
+                "subtotal_mismatch": 0,
+                "horizontal_balance_mismatch": 0
+              },
+              "by_category": {
+                "executive:govinfo_budget": {
+                  "pages_audited": 3,
+                  "pages_with_tables": 3,
+                  "tables_checked": 3,
+                  "rows_checked": 118,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "executive:govinfo_fr": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "executive:loc_btp": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 1,
+                  "tables_checked": 9,
+                  "rows_checked": 230,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "judicial:govinfo_uscourts": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "judicial:scotus_opinions": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "legislative:govinfo_bills": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "legislative:govinfo_plaw": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 1,
+                  "tables_checked": 1,
+                  "rows_checked": 3,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "legislative:govinfo_uscode": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                }
+              },
+              "sample_issues": []
+            },
+            "runs": [
+              {
+                "wall_s": 121.888,
+                "peak_gb": 2.3305,
+                "routing_counts": {
+                  "ane_regions": 0,
+                  "native_splice": 0,
+                  "native_bypass": 2,
+                  "apple_vision_only": 13,
+                  "full_vlm": 16
+                },
+                "metrics": {
+                  "primary": 0.64414,
+                  "us_gov_overall": 0.64414,
+                  "text_edit_distance": 0.4073,
+                  "reading_order_sim": 0.907445,
+                  "table_teds": 0.69558,
+                  "valid_markdown_rate": 1.0,
+                  "repeat_loop_count": 0
+                },
+                "table_qa": {
+                  "pages_audited": 31,
+                  "pages_with_tables": 5,
+                  "pages_clean": 31,
+                  "pages_with_issues": 0,
+                  "tables_checked": 13,
+                  "rows_checked": 351,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0,
+                  "total_issues": 0,
+                  "issue_counts_by_kind": {
+                    "heading_with_amount": 0,
+                    "detail_missing_amount": 0,
+                    "subtotal_mismatch": 0,
+                    "horizontal_balance_mismatch": 0
+                  },
+                  "by_category": {
+                    "executive:govinfo_budget": {
+                      "pages_audited": 3,
+                      "pages_with_tables": 3,
+                      "tables_checked": 3,
+                      "rows_checked": 118,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "executive:govinfo_fr": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "executive:loc_btp": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 1,
+                      "tables_checked": 9,
+                      "rows_checked": 230,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "judicial:govinfo_uscourts": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "judicial:scotus_opinions": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "legislative:govinfo_bills": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "legislative:govinfo_plaw": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 3,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "legislative:govinfo_uscode": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    }
+                  },
+                  "sample_issues": []
+                }
+              },
+              {
+                "wall_s": 121.83,
+                "peak_gb": 2.3539,
+                "routing_counts": {
+                  "ane_regions": 0,
+                  "native_splice": 0,
+                  "native_bypass": 2,
+                  "apple_vision_only": 13,
+                  "full_vlm": 16
+                },
+                "metrics": {
+                  "primary": 0.64414,
+                  "us_gov_overall": 0.64414,
+                  "text_edit_distance": 0.4073,
+                  "reading_order_sim": 0.907445,
+                  "table_teds": 0.69558,
+                  "valid_markdown_rate": 1.0,
+                  "repeat_loop_count": 0
+                },
+                "table_qa": {
+                  "pages_audited": 31,
+                  "pages_with_tables": 5,
+                  "pages_clean": 31,
+                  "pages_with_issues": 0,
+                  "tables_checked": 13,
+                  "rows_checked": 351,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0,
+                  "total_issues": 0,
+                  "issue_counts_by_kind": {
+                    "heading_with_amount": 0,
+                    "detail_missing_amount": 0,
+                    "subtotal_mismatch": 0,
+                    "horizontal_balance_mismatch": 0
+                  },
+                  "by_category": {
+                    "executive:govinfo_budget": {
+                      "pages_audited": 3,
+                      "pages_with_tables": 3,
+                      "tables_checked": 3,
+                      "rows_checked": 118,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "executive:govinfo_fr": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "executive:loc_btp": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 1,
+                      "tables_checked": 9,
+                      "rows_checked": 230,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "judicial:govinfo_uscourts": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "judicial:scotus_opinions": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "legislative:govinfo_bills": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "legislative:govinfo_plaw": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 3,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "legislative:govinfo_uscode": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    }
+                  },
+                  "sample_issues": []
+                }
+              }
+            ]
+          },
+          "region_routing": {
+            "n_runs": 2,
+            "mean_wall_s": 122.294,
+            "peak_gb": 2.3539,
+            "routing_counts": {
+              "ane_regions": 0,
+              "native_splice": 0,
+              "native_bypass": 2,
+              "apple_vision_only": 13,
+              "full_vlm": 16
+            },
+            "metrics": {
+              "primary": 0.64414,
+              "us_gov_overall": 0.64414,
+              "text_edit_distance": 0.4073,
+              "reading_order_sim": 0.907445,
+              "table_teds": 0.69558,
+              "valid_markdown_rate": 1.0,
+              "repeat_loop_count": 0
+            },
+            "table_qa": {
+              "pages_audited": 31,
+              "pages_with_tables": 5,
+              "pages_clean": 31,
+              "pages_with_issues": 0,
+              "tables_checked": 13,
+              "rows_checked": 351,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0,
+              "total_issues": 0,
+              "issue_counts_by_kind": {
+                "heading_with_amount": 0,
+                "detail_missing_amount": 0,
+                "subtotal_mismatch": 0,
+                "horizontal_balance_mismatch": 0
+              },
+              "by_category": {
+                "executive:govinfo_budget": {
+                  "pages_audited": 3,
+                  "pages_with_tables": 3,
+                  "tables_checked": 3,
+                  "rows_checked": 118,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "executive:govinfo_fr": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "executive:loc_btp": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 1,
+                  "tables_checked": 9,
+                  "rows_checked": 230,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "judicial:govinfo_uscourts": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "judicial:scotus_opinions": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "legislative:govinfo_bills": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "legislative:govinfo_plaw": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 1,
+                  "tables_checked": 1,
+                  "rows_checked": 3,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "legislative:govinfo_uscode": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                }
+              },
+              "sample_issues": []
+            },
+            "runs": [
+              {
+                "wall_s": 122.558,
+                "peak_gb": 2.3539,
+                "routing_counts": {
+                  "ane_regions": 0,
+                  "native_splice": 0,
+                  "native_bypass": 2,
+                  "apple_vision_only": 13,
+                  "full_vlm": 16
+                },
+                "metrics": {
+                  "primary": 0.64414,
+                  "us_gov_overall": 0.64414,
+                  "text_edit_distance": 0.4073,
+                  "reading_order_sim": 0.907445,
+                  "table_teds": 0.69558,
+                  "valid_markdown_rate": 1.0,
+                  "repeat_loop_count": 0
+                },
+                "table_qa": {
+                  "pages_audited": 31,
+                  "pages_with_tables": 5,
+                  "pages_clean": 31,
+                  "pages_with_issues": 0,
+                  "tables_checked": 13,
+                  "rows_checked": 351,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0,
+                  "total_issues": 0,
+                  "issue_counts_by_kind": {
+                    "heading_with_amount": 0,
+                    "detail_missing_amount": 0,
+                    "subtotal_mismatch": 0,
+                    "horizontal_balance_mismatch": 0
+                  },
+                  "by_category": {
+                    "executive:govinfo_budget": {
+                      "pages_audited": 3,
+                      "pages_with_tables": 3,
+                      "tables_checked": 3,
+                      "rows_checked": 118,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "executive:govinfo_fr": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "executive:loc_btp": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 1,
+                      "tables_checked": 9,
+                      "rows_checked": 230,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "judicial:govinfo_uscourts": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "judicial:scotus_opinions": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "legislative:govinfo_bills": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "legislative:govinfo_plaw": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 3,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "legislative:govinfo_uscode": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    }
+                  },
+                  "sample_issues": []
+                }
+              },
+              {
+                "wall_s": 122.03,
+                "peak_gb": 2.3539,
+                "routing_counts": {
+                  "ane_regions": 0,
+                  "native_splice": 0,
+                  "native_bypass": 2,
+                  "apple_vision_only": 13,
+                  "full_vlm": 16
+                },
+                "metrics": {
+                  "primary": 0.64414,
+                  "us_gov_overall": 0.64414,
+                  "text_edit_distance": 0.4073,
+                  "reading_order_sim": 0.907445,
+                  "table_teds": 0.69558,
+                  "valid_markdown_rate": 1.0,
+                  "repeat_loop_count": 0
+                },
+                "table_qa": {
+                  "pages_audited": 31,
+                  "pages_with_tables": 5,
+                  "pages_clean": 31,
+                  "pages_with_issues": 0,
+                  "tables_checked": 13,
+                  "rows_checked": 351,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0,
+                  "total_issues": 0,
+                  "issue_counts_by_kind": {
+                    "heading_with_amount": 0,
+                    "detail_missing_amount": 0,
+                    "subtotal_mismatch": 0,
+                    "horizontal_balance_mismatch": 0
+                  },
+                  "by_category": {
+                    "executive:govinfo_budget": {
+                      "pages_audited": 3,
+                      "pages_with_tables": 3,
+                      "tables_checked": 3,
+                      "rows_checked": 118,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "executive:govinfo_fr": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "executive:loc_btp": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 1,
+                      "tables_checked": 9,
+                      "rows_checked": 230,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "judicial:govinfo_uscourts": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "judicial:scotus_opinions": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "legislative:govinfo_bills": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "legislative:govinfo_plaw": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 3,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "legislative:govinfo_uscode": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    }
+                  },
+                  "sample_issues": []
+                }
+              }
+            ]
+          }
+        }
+      },
+      "olmocr_bench": {
+        "n_items": 42,
+        "arms": {
+          "base": {
+            "n_runs": 2,
+            "mean_wall_s": 227.968,
+            "peak_gb": 2.3788,
+            "routing_counts": {
+              "ane_regions": 0,
+              "native_splice": 0,
+              "native_bypass": 2,
+              "apple_vision_only": 4,
+              "full_vlm": 36
+            },
+            "metrics": {
+              "primary": 0.72467,
+              "overall_macro": 0.72467,
+              "overall_no_hf": 0.720448,
+              "valid_markdown_rate": 1.0,
+              "repeat_loop_count": 0
+            },
+            "table_qa": {
+              "pages_audited": 42,
+              "pages_with_tables": 8,
+              "pages_clean": 42,
+              "pages_with_issues": 0,
+              "tables_checked": 14,
+              "rows_checked": 189,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0,
+              "total_issues": 0,
+              "issue_counts_by_kind": {
+                "heading_with_amount": 0,
+                "detail_missing_amount": 0,
+                "subtotal_mismatch": 0,
+                "horizontal_balance_mismatch": 0
+              },
+              "by_category": {
+                "arxiv_math": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "headers_footers": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 1,
+                  "tables_checked": 1,
+                  "rows_checked": 11,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "long_tiny_text": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "multi_column": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 1,
+                  "tables_checked": 1,
+                  "rows_checked": 5,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "old_scans": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "old_scans_math": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "table_tests": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 6,
+                  "tables_checked": 12,
+                  "rows_checked": 173,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                }
+              },
+              "sample_issues": []
+            },
+            "runs": [
+              {
+                "wall_s": 228.06,
+                "peak_gb": 2.3788,
+                "routing_counts": {
+                  "ane_regions": 0,
+                  "native_splice": 0,
+                  "native_bypass": 2,
+                  "apple_vision_only": 4,
+                  "full_vlm": 36
+                },
+                "metrics": {
+                  "primary": 0.72467,
+                  "overall_macro": 0.72467,
+                  "overall_no_hf": 0.720448,
+                  "valid_markdown_rate": 1.0,
+                  "repeat_loop_count": 0
+                },
+                "table_qa": {
+                  "pages_audited": 42,
+                  "pages_with_tables": 8,
+                  "pages_clean": 42,
+                  "pages_with_issues": 0,
+                  "tables_checked": 14,
+                  "rows_checked": 189,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0,
+                  "total_issues": 0,
+                  "issue_counts_by_kind": {
+                    "heading_with_amount": 0,
+                    "detail_missing_amount": 0,
+                    "subtotal_mismatch": 0,
+                    "horizontal_balance_mismatch": 0
+                  },
+                  "by_category": {
+                    "arxiv_math": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "headers_footers": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 11,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "long_tiny_text": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "multi_column": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 5,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "old_scans": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "old_scans_math": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "table_tests": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 6,
+                      "tables_checked": 12,
+                      "rows_checked": 173,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    }
+                  },
+                  "sample_issues": []
+                }
+              },
+              {
+                "wall_s": 227.876,
+                "peak_gb": 2.3759,
+                "routing_counts": {
+                  "ane_regions": 0,
+                  "native_splice": 0,
+                  "native_bypass": 2,
+                  "apple_vision_only": 4,
+                  "full_vlm": 36
+                },
+                "metrics": {
+                  "primary": 0.72467,
+                  "overall_macro": 0.72467,
+                  "overall_no_hf": 0.720448,
+                  "valid_markdown_rate": 1.0,
+                  "repeat_loop_count": 0
+                },
+                "table_qa": {
+                  "pages_audited": 42,
+                  "pages_with_tables": 8,
+                  "pages_clean": 42,
+                  "pages_with_issues": 0,
+                  "tables_checked": 14,
+                  "rows_checked": 189,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0,
+                  "total_issues": 0,
+                  "issue_counts_by_kind": {
+                    "heading_with_amount": 0,
+                    "detail_missing_amount": 0,
+                    "subtotal_mismatch": 0,
+                    "horizontal_balance_mismatch": 0
+                  },
+                  "by_category": {
+                    "arxiv_math": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "headers_footers": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 11,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "long_tiny_text": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "multi_column": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 5,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "old_scans": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "old_scans_math": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "table_tests": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 6,
+                      "tables_checked": 12,
+                      "rows_checked": 173,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    }
+                  },
+                  "sample_issues": []
+                }
+              }
+            ]
+          },
+          "region_routing": {
+            "n_runs": 2,
+            "mean_wall_s": 226.129,
+            "peak_gb": 2.3759,
+            "routing_counts": {
+              "ane_regions": 1,
+              "native_splice": 0,
+              "native_bypass": 2,
+              "apple_vision_only": 4,
+              "full_vlm": 35
+            },
+            "metrics": {
+              "primary": 0.72467,
+              "overall_macro": 0.72467,
+              "overall_no_hf": 0.720448,
+              "valid_markdown_rate": 1.0,
+              "repeat_loop_count": 0
+            },
+            "table_qa": {
+              "pages_audited": 42,
+              "pages_with_tables": 8,
+              "pages_clean": 42,
+              "pages_with_issues": 0,
+              "tables_checked": 16,
+              "rows_checked": 195,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0,
+              "total_issues": 0,
+              "issue_counts_by_kind": {
+                "heading_with_amount": 0,
+                "detail_missing_amount": 0,
+                "subtotal_mismatch": 0,
+                "horizontal_balance_mismatch": 0
+              },
+              "by_category": {
+                "arxiv_math": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "headers_footers": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 1,
+                  "tables_checked": 1,
+                  "rows_checked": 11,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "long_tiny_text": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "multi_column": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 1,
+                  "tables_checked": 1,
+                  "rows_checked": 5,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "old_scans": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "old_scans_math": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "table_tests": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 6,
+                  "tables_checked": 14,
+                  "rows_checked": 179,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                }
+              },
+              "sample_issues": []
+            },
+            "runs": [
+              {
+                "wall_s": 226.172,
+                "peak_gb": 2.3759,
+                "routing_counts": {
+                  "ane_regions": 1,
+                  "native_splice": 0,
+                  "native_bypass": 2,
+                  "apple_vision_only": 4,
+                  "full_vlm": 35
+                },
+                "metrics": {
+                  "primary": 0.72467,
+                  "overall_macro": 0.72467,
+                  "overall_no_hf": 0.720448,
+                  "valid_markdown_rate": 1.0,
+                  "repeat_loop_count": 0
+                },
+                "table_qa": {
+                  "pages_audited": 42,
+                  "pages_with_tables": 8,
+                  "pages_clean": 42,
+                  "pages_with_issues": 0,
+                  "tables_checked": 16,
+                  "rows_checked": 195,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0,
+                  "total_issues": 0,
+                  "issue_counts_by_kind": {
+                    "heading_with_amount": 0,
+                    "detail_missing_amount": 0,
+                    "subtotal_mismatch": 0,
+                    "horizontal_balance_mismatch": 0
+                  },
+                  "by_category": {
+                    "arxiv_math": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "headers_footers": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 11,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "long_tiny_text": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "multi_column": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 5,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "old_scans": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "old_scans_math": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "table_tests": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 6,
+                      "tables_checked": 14,
+                      "rows_checked": 179,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    }
+                  },
+                  "sample_issues": []
+                }
+              },
+              {
+                "wall_s": 226.085,
+                "peak_gb": 2.3759,
+                "routing_counts": {
+                  "ane_regions": 1,
+                  "native_splice": 0,
+                  "native_bypass": 2,
+                  "apple_vision_only": 4,
+                  "full_vlm": 35
+                },
+                "metrics": {
+                  "primary": 0.72467,
+                  "overall_macro": 0.72467,
+                  "overall_no_hf": 0.720448,
+                  "valid_markdown_rate": 1.0,
+                  "repeat_loop_count": 0
+                },
+                "table_qa": {
+                  "pages_audited": 42,
+                  "pages_with_tables": 8,
+                  "pages_clean": 42,
+                  "pages_with_issues": 0,
+                  "tables_checked": 16,
+                  "rows_checked": 195,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0,
+                  "total_issues": 0,
+                  "issue_counts_by_kind": {
+                    "heading_with_amount": 0,
+                    "detail_missing_amount": 0,
+                    "subtotal_mismatch": 0,
+                    "horizontal_balance_mismatch": 0
+                  },
+                  "by_category": {
+                    "arxiv_math": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "headers_footers": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 11,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "long_tiny_text": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "multi_column": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 5,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "old_scans": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "old_scans_math": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "table_tests": {
+                      "pages_audited": 6,
+                      "pages_with_tables": 6,
+                      "tables_checked": 14,
+                      "rows_checked": 179,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    }
+                  },
+                  "sample_issues": []
+                }
+              }
+            ]
+          }
+        }
+      },
+      "omnidocbench_en": {
+        "n_items": 24,
+        "arms": {
+          "base": {
+            "n_runs": 2,
+            "mean_wall_s": 135.512,
+            "peak_gb": 2.7304,
+            "routing_counts": {
+              "ane_regions": 0,
+              "native_splice": 0,
+              "native_bypass": 0,
+              "apple_vision_only": 5,
+              "full_vlm": 19
+            },
+            "metrics": {
+              "primary": 0.707703,
+              "omnidoc_overall": 0.707703,
+              "text_edit_distance": 0.255744,
+              "reading_order_sim": 0.998635,
+              "table_teds": 0.760372,
+              "formula_norm_sim": 0.61848,
+              "valid_markdown_rate": 1.0,
+              "repeat_loop_count": 0
+            },
+            "table_qa": {
+              "pages_audited": 24,
+              "pages_with_tables": 7,
+              "pages_clean": 22,
+              "pages_with_issues": 2,
+              "tables_checked": 8,
+              "rows_checked": 157,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0,
+              "total_issues": 36,
+              "issue_counts_by_kind": {
+                "heading_with_amount": 0,
+                "detail_missing_amount": 25,
+                "subtotal_mismatch": 11,
+                "horizontal_balance_mismatch": 0
+              },
+              "by_category": {
+                "PPT2PDF": {
+                  "pages_audited": 3,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "academic_literature": {
+                  "pages_audited": 5,
+                  "pages_with_tables": 2,
+                  "tables_checked": 2,
+                  "rows_checked": 86,
+                  "pages_with_issues": 1,
+                  "issue_count": 11,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "book": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 1,
+                  "tables_checked": 2,
+                  "rows_checked": 14,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "colorful_textbook": {
+                  "pages_audited": 2,
+                  "pages_with_tables": 1,
+                  "tables_checked": 1,
+                  "rows_checked": 8,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "exam_paper": {
+                  "pages_audited": 3,
+                  "pages_with_tables": 1,
+                  "tables_checked": 1,
+                  "rows_checked": 3,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "magazine": {
+                  "pages_audited": 3,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "newspaper": {
+                  "pages_audited": 3,
+                  "pages_with_tables": 1,
+                  "tables_checked": 1,
+                  "rows_checked": 11,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "research_report": {
+                  "pages_audited": 1,
+                  "pages_with_tables": 1,
+                  "tables_checked": 1,
+                  "rows_checked": 35,
+                  "pages_with_issues": 1,
+                  "issue_count": 25,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                }
+              },
+              "sample_issues": [
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 36,
+                  "message": "Column 1 subtotal mismatch: sum=36.67 != printed=48.13",
+                  "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                  "expected": 36.67,
+                  "actual": 48.13
+                },
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 36,
+                  "message": "Column 2 subtotal mismatch: sum=3.91 != printed=5.27",
+                  "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                  "expected": 3.91,
+                  "actual": 5.27
+                },
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 36,
+                  "message": "Column 3 subtotal mismatch: sum=38.06 != printed=50.81",
+                  "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                  "expected": 38.06,
+                  "actual": 50.81
+                },
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 36,
+                  "message": "Column 4 subtotal mismatch: sum=4.30 != printed=3.78",
+                  "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                  "expected": 4.3,
+                  "actual": 3.78
+                },
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 36,
+                  "message": "Column 5 subtotal mismatch: sum=36.63 != printed=48.63",
+                  "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                  "expected": 36.63,
+                  "actual": 48.63
+                },
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 36,
+                  "message": "Column 6 subtotal mismatch: sum=2.71 != printed=5.10",
+                  "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                  "expected": 2.71,
+                  "actual": 5.1
+                },
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 41,
+                  "message": "Column 1 subtotal mismatch: sum=36.66 != printed=47.94",
+                  "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                  "expected": 36.66,
+                  "actual": 47.94
+                },
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 41,
+                  "message": "Column 2 subtotal mismatch: sum=3.54 != printed=5.55",
+                  "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                  "expected": 3.54,
+                  "actual": 5.55
+                },
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 41,
+                  "message": "Column 3 subtotal mismatch: sum=38.55 != printed=47.27",
+                  "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                  "expected": 38.55,
+                  "actual": 47.27
+                },
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 41,
+                  "message": "Column 4 subtotal mismatch: sum=7.03 != printed=6.69",
+                  "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                  "expected": 7.03,
+                  "actual": 6.69
+                },
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 41,
+                  "message": "Column 5 subtotal mismatch: sum=36.04 != printed=47.83",
+                  "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                  "expected": 36.04,
+                  "actual": 47.83
+                },
+                {
+                  "item_id": "page-458ab820-615f-42fe-af33-3a8fb15ad691.png",
+                  "category": "research_report",
+                  "kind": "detail_missing_amount",
+                  "table_index": 0,
+                  "row_index": 10,
+                  "message": "Structured detail row has empty amount column",
+                  "row_preview": "10D820K | 10D820KJ | 50 | 65 | 82(74-90) | 135 | 25 | 2500 | 3500 | 16.8 | 17.0 | 0.4 | 1200"
+                }
+              ]
+            },
+            "runs": [
+              {
+                "wall_s": 135.68,
+                "peak_gb": 2.7303,
+                "routing_counts": {
+                  "ane_regions": 0,
+                  "native_splice": 0,
+                  "native_bypass": 0,
+                  "apple_vision_only": 5,
+                  "full_vlm": 19
+                },
+                "metrics": {
+                  "primary": 0.707703,
+                  "omnidoc_overall": 0.707703,
+                  "text_edit_distance": 0.255744,
+                  "reading_order_sim": 0.998635,
+                  "table_teds": 0.760372,
+                  "formula_norm_sim": 0.61848,
+                  "valid_markdown_rate": 1.0,
+                  "repeat_loop_count": 0
+                },
+                "table_qa": {
+                  "pages_audited": 24,
+                  "pages_with_tables": 7,
+                  "pages_clean": 22,
+                  "pages_with_issues": 2,
+                  "tables_checked": 8,
+                  "rows_checked": 157,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0,
+                  "total_issues": 36,
+                  "issue_counts_by_kind": {
+                    "heading_with_amount": 0,
+                    "detail_missing_amount": 25,
+                    "subtotal_mismatch": 11,
+                    "horizontal_balance_mismatch": 0
+                  },
+                  "by_category": {
+                    "PPT2PDF": {
+                      "pages_audited": 3,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "academic_literature": {
+                      "pages_audited": 5,
+                      "pages_with_tables": 2,
+                      "tables_checked": 2,
+                      "rows_checked": 86,
+                      "pages_with_issues": 1,
+                      "issue_count": 11,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "book": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 1,
+                      "tables_checked": 2,
+                      "rows_checked": 14,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "colorful_textbook": {
+                      "pages_audited": 2,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 8,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "exam_paper": {
+                      "pages_audited": 3,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 3,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "magazine": {
+                      "pages_audited": 3,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "newspaper": {
+                      "pages_audited": 3,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 11,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "research_report": {
+                      "pages_audited": 1,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 35,
+                      "pages_with_issues": 1,
+                      "issue_count": 25,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    }
+                  },
+                  "sample_issues": [
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 1 subtotal mismatch: sum=36.67 != printed=48.13",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 36.67,
+                      "actual": 48.13
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 2 subtotal mismatch: sum=3.91 != printed=5.27",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 3.91,
+                      "actual": 5.27
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 3 subtotal mismatch: sum=38.06 != printed=50.81",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 38.06,
+                      "actual": 50.81
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 4 subtotal mismatch: sum=4.30 != printed=3.78",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 4.3,
+                      "actual": 3.78
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 5 subtotal mismatch: sum=36.63 != printed=48.63",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 36.63,
+                      "actual": 48.63
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 6 subtotal mismatch: sum=2.71 != printed=5.10",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 2.71,
+                      "actual": 5.1
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 41,
+                      "message": "Column 1 subtotal mismatch: sum=36.66 != printed=47.94",
+                      "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                      "expected": 36.66,
+                      "actual": 47.94
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 41,
+                      "message": "Column 2 subtotal mismatch: sum=3.54 != printed=5.55",
+                      "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                      "expected": 3.54,
+                      "actual": 5.55
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 41,
+                      "message": "Column 3 subtotal mismatch: sum=38.55 != printed=47.27",
+                      "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                      "expected": 38.55,
+                      "actual": 47.27
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 41,
+                      "message": "Column 4 subtotal mismatch: sum=7.03 != printed=6.69",
+                      "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                      "expected": 7.03,
+                      "actual": 6.69
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 41,
+                      "message": "Column 5 subtotal mismatch: sum=36.04 != printed=47.83",
+                      "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                      "expected": 36.04,
+                      "actual": 47.83
+                    },
+                    {
+                      "item_id": "page-458ab820-615f-42fe-af33-3a8fb15ad691.png",
+                      "category": "research_report",
+                      "kind": "detail_missing_amount",
+                      "table_index": 0,
+                      "row_index": 10,
+                      "message": "Structured detail row has empty amount column",
+                      "row_preview": "10D820K | 10D820KJ | 50 | 65 | 82(74-90) | 135 | 25 | 2500 | 3500 | 16.8 | 17.0 | 0.4 | 1200"
+                    }
+                  ]
+                }
+              },
+              {
+                "wall_s": 135.344,
+                "peak_gb": 2.7304,
+                "routing_counts": {
+                  "ane_regions": 0,
+                  "native_splice": 0,
+                  "native_bypass": 0,
+                  "apple_vision_only": 5,
+                  "full_vlm": 19
+                },
+                "metrics": {
+                  "primary": 0.707703,
+                  "omnidoc_overall": 0.707703,
+                  "text_edit_distance": 0.255744,
+                  "reading_order_sim": 0.998635,
+                  "table_teds": 0.760372,
+                  "formula_norm_sim": 0.61848,
+                  "valid_markdown_rate": 1.0,
+                  "repeat_loop_count": 0
+                },
+                "table_qa": {
+                  "pages_audited": 24,
+                  "pages_with_tables": 7,
+                  "pages_clean": 22,
+                  "pages_with_issues": 2,
+                  "tables_checked": 8,
+                  "rows_checked": 157,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0,
+                  "total_issues": 36,
+                  "issue_counts_by_kind": {
+                    "heading_with_amount": 0,
+                    "detail_missing_amount": 25,
+                    "subtotal_mismatch": 11,
+                    "horizontal_balance_mismatch": 0
+                  },
+                  "by_category": {
+                    "PPT2PDF": {
+                      "pages_audited": 3,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "academic_literature": {
+                      "pages_audited": 5,
+                      "pages_with_tables": 2,
+                      "tables_checked": 2,
+                      "rows_checked": 86,
+                      "pages_with_issues": 1,
+                      "issue_count": 11,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "book": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 1,
+                      "tables_checked": 2,
+                      "rows_checked": 14,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "colorful_textbook": {
+                      "pages_audited": 2,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 8,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "exam_paper": {
+                      "pages_audited": 3,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 3,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "magazine": {
+                      "pages_audited": 3,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "newspaper": {
+                      "pages_audited": 3,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 11,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "research_report": {
+                      "pages_audited": 1,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 35,
+                      "pages_with_issues": 1,
+                      "issue_count": 25,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    }
+                  },
+                  "sample_issues": [
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 1 subtotal mismatch: sum=36.67 != printed=48.13",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 36.67,
+                      "actual": 48.13
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 2 subtotal mismatch: sum=3.91 != printed=5.27",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 3.91,
+                      "actual": 5.27
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 3 subtotal mismatch: sum=38.06 != printed=50.81",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 38.06,
+                      "actual": 50.81
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 4 subtotal mismatch: sum=4.30 != printed=3.78",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 4.3,
+                      "actual": 3.78
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 5 subtotal mismatch: sum=36.63 != printed=48.63",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 36.63,
+                      "actual": 48.63
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 6 subtotal mismatch: sum=2.71 != printed=5.10",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 2.71,
+                      "actual": 5.1
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 41,
+                      "message": "Column 1 subtotal mismatch: sum=36.66 != printed=47.94",
+                      "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                      "expected": 36.66,
+                      "actual": 47.94
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 41,
+                      "message": "Column 2 subtotal mismatch: sum=3.54 != printed=5.55",
+                      "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                      "expected": 3.54,
+                      "actual": 5.55
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 41,
+                      "message": "Column 3 subtotal mismatch: sum=38.55 != printed=47.27",
+                      "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                      "expected": 38.55,
+                      "actual": 47.27
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 41,
+                      "message": "Column 4 subtotal mismatch: sum=7.03 != printed=6.69",
+                      "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                      "expected": 7.03,
+                      "actual": 6.69
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 41,
+                      "message": "Column 5 subtotal mismatch: sum=36.04 != printed=47.83",
+                      "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                      "expected": 36.04,
+                      "actual": 47.83
+                    },
+                    {
+                      "item_id": "page-458ab820-615f-42fe-af33-3a8fb15ad691.png",
+                      "category": "research_report",
+                      "kind": "detail_missing_amount",
+                      "table_index": 0,
+                      "row_index": 10,
+                      "message": "Structured detail row has empty amount column",
+                      "row_preview": "10D820K | 10D820KJ | 50 | 65 | 82(74-90) | 135 | 25 | 2500 | 3500 | 16.8 | 17.0 | 0.4 | 1200"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "region_routing": {
+            "n_runs": 2,
+            "mean_wall_s": 135.373,
+            "peak_gb": 2.7304,
+            "routing_counts": {
+              "ane_regions": 0,
+              "native_splice": 0,
+              "native_bypass": 0,
+              "apple_vision_only": 5,
+              "full_vlm": 19
+            },
+            "metrics": {
+              "primary": 0.707703,
+              "omnidoc_overall": 0.707703,
+              "text_edit_distance": 0.255744,
+              "reading_order_sim": 0.998635,
+              "table_teds": 0.760372,
+              "formula_norm_sim": 0.61848,
+              "valid_markdown_rate": 1.0,
+              "repeat_loop_count": 0
+            },
+            "table_qa": {
+              "pages_audited": 24,
+              "pages_with_tables": 7,
+              "pages_clean": 22,
+              "pages_with_issues": 2,
+              "tables_checked": 8,
+              "rows_checked": 157,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0,
+              "total_issues": 36,
+              "issue_counts_by_kind": {
+                "heading_with_amount": 0,
+                "detail_missing_amount": 25,
+                "subtotal_mismatch": 11,
+                "horizontal_balance_mismatch": 0
+              },
+              "by_category": {
+                "PPT2PDF": {
+                  "pages_audited": 3,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "academic_literature": {
+                  "pages_audited": 5,
+                  "pages_with_tables": 2,
+                  "tables_checked": 2,
+                  "rows_checked": 86,
+                  "pages_with_issues": 1,
+                  "issue_count": 11,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "book": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 1,
+                  "tables_checked": 2,
+                  "rows_checked": 14,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "colorful_textbook": {
+                  "pages_audited": 2,
+                  "pages_with_tables": 1,
+                  "tables_checked": 1,
+                  "rows_checked": 8,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "exam_paper": {
+                  "pages_audited": 3,
+                  "pages_with_tables": 1,
+                  "tables_checked": 1,
+                  "rows_checked": 3,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "magazine": {
+                  "pages_audited": 3,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "newspaper": {
+                  "pages_audited": 3,
+                  "pages_with_tables": 1,
+                  "tables_checked": 1,
+                  "rows_checked": 11,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "research_report": {
+                  "pages_audited": 1,
+                  "pages_with_tables": 1,
+                  "tables_checked": 1,
+                  "rows_checked": 35,
+                  "pages_with_issues": 1,
+                  "issue_count": 25,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                }
+              },
+              "sample_issues": [
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 36,
+                  "message": "Column 1 subtotal mismatch: sum=36.67 != printed=48.13",
+                  "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                  "expected": 36.67,
+                  "actual": 48.13
+                },
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 36,
+                  "message": "Column 2 subtotal mismatch: sum=3.91 != printed=5.27",
+                  "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                  "expected": 3.91,
+                  "actual": 5.27
+                },
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 36,
+                  "message": "Column 3 subtotal mismatch: sum=38.06 != printed=50.81",
+                  "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                  "expected": 38.06,
+                  "actual": 50.81
+                },
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 36,
+                  "message": "Column 4 subtotal mismatch: sum=4.30 != printed=3.78",
+                  "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                  "expected": 4.3,
+                  "actual": 3.78
+                },
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 36,
+                  "message": "Column 5 subtotal mismatch: sum=36.63 != printed=48.63",
+                  "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                  "expected": 36.63,
+                  "actual": 48.63
+                },
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 36,
+                  "message": "Column 6 subtotal mismatch: sum=2.71 != printed=5.10",
+                  "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                  "expected": 2.71,
+                  "actual": 5.1
+                },
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 41,
+                  "message": "Column 1 subtotal mismatch: sum=36.66 != printed=47.94",
+                  "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                  "expected": 36.66,
+                  "actual": 47.94
+                },
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 41,
+                  "message": "Column 2 subtotal mismatch: sum=3.54 != printed=5.55",
+                  "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                  "expected": 3.54,
+                  "actual": 5.55
+                },
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 41,
+                  "message": "Column 3 subtotal mismatch: sum=38.55 != printed=47.27",
+                  "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                  "expected": 38.55,
+                  "actual": 47.27
+                },
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 41,
+                  "message": "Column 4 subtotal mismatch: sum=7.03 != printed=6.69",
+                  "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                  "expected": 7.03,
+                  "actual": 6.69
+                },
+                {
+                  "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                  "category": "academic_literature",
+                  "kind": "subtotal_mismatch",
+                  "table_index": 0,
+                  "row_index": 41,
+                  "message": "Column 5 subtotal mismatch: sum=36.04 != printed=47.83",
+                  "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                  "expected": 36.04,
+                  "actual": 47.83
+                },
+                {
+                  "item_id": "page-458ab820-615f-42fe-af33-3a8fb15ad691.png",
+                  "category": "research_report",
+                  "kind": "detail_missing_amount",
+                  "table_index": 0,
+                  "row_index": 10,
+                  "message": "Structured detail row has empty amount column",
+                  "row_preview": "10D820K | 10D820KJ | 50 | 65 | 82(74-90) | 135 | 25 | 2500 | 3500 | 16.8 | 17.0 | 0.4 | 1200"
+                }
+              ]
+            },
+            "runs": [
+              {
+                "wall_s": 135.41,
+                "peak_gb": 2.7304,
+                "routing_counts": {
+                  "ane_regions": 0,
+                  "native_splice": 0,
+                  "native_bypass": 0,
+                  "apple_vision_only": 5,
+                  "full_vlm": 19
+                },
+                "metrics": {
+                  "primary": 0.707703,
+                  "omnidoc_overall": 0.707703,
+                  "text_edit_distance": 0.255744,
+                  "reading_order_sim": 0.998635,
+                  "table_teds": 0.760372,
+                  "formula_norm_sim": 0.61848,
+                  "valid_markdown_rate": 1.0,
+                  "repeat_loop_count": 0
+                },
+                "table_qa": {
+                  "pages_audited": 24,
+                  "pages_with_tables": 7,
+                  "pages_clean": 22,
+                  "pages_with_issues": 2,
+                  "tables_checked": 8,
+                  "rows_checked": 157,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0,
+                  "total_issues": 36,
+                  "issue_counts_by_kind": {
+                    "heading_with_amount": 0,
+                    "detail_missing_amount": 25,
+                    "subtotal_mismatch": 11,
+                    "horizontal_balance_mismatch": 0
+                  },
+                  "by_category": {
+                    "PPT2PDF": {
+                      "pages_audited": 3,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "academic_literature": {
+                      "pages_audited": 5,
+                      "pages_with_tables": 2,
+                      "tables_checked": 2,
+                      "rows_checked": 86,
+                      "pages_with_issues": 1,
+                      "issue_count": 11,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "book": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 1,
+                      "tables_checked": 2,
+                      "rows_checked": 14,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "colorful_textbook": {
+                      "pages_audited": 2,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 8,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "exam_paper": {
+                      "pages_audited": 3,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 3,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "magazine": {
+                      "pages_audited": 3,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "newspaper": {
+                      "pages_audited": 3,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 11,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "research_report": {
+                      "pages_audited": 1,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 35,
+                      "pages_with_issues": 1,
+                      "issue_count": 25,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    }
+                  },
+                  "sample_issues": [
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 1 subtotal mismatch: sum=36.67 != printed=48.13",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 36.67,
+                      "actual": 48.13
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 2 subtotal mismatch: sum=3.91 != printed=5.27",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 3.91,
+                      "actual": 5.27
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 3 subtotal mismatch: sum=38.06 != printed=50.81",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 38.06,
+                      "actual": 50.81
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 4 subtotal mismatch: sum=4.30 != printed=3.78",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 4.3,
+                      "actual": 3.78
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 5 subtotal mismatch: sum=36.63 != printed=48.63",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 36.63,
+                      "actual": 48.63
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 6 subtotal mismatch: sum=2.71 != printed=5.10",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 2.71,
+                      "actual": 5.1
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 41,
+                      "message": "Column 1 subtotal mismatch: sum=36.66 != printed=47.94",
+                      "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                      "expected": 36.66,
+                      "actual": 47.94
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 41,
+                      "message": "Column 2 subtotal mismatch: sum=3.54 != printed=5.55",
+                      "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                      "expected": 3.54,
+                      "actual": 5.55
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 41,
+                      "message": "Column 3 subtotal mismatch: sum=38.55 != printed=47.27",
+                      "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                      "expected": 38.55,
+                      "actual": 47.27
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 41,
+                      "message": "Column 4 subtotal mismatch: sum=7.03 != printed=6.69",
+                      "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                      "expected": 7.03,
+                      "actual": 6.69
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 41,
+                      "message": "Column 5 subtotal mismatch: sum=36.04 != printed=47.83",
+                      "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                      "expected": 36.04,
+                      "actual": 47.83
+                    },
+                    {
+                      "item_id": "page-458ab820-615f-42fe-af33-3a8fb15ad691.png",
+                      "category": "research_report",
+                      "kind": "detail_missing_amount",
+                      "table_index": 0,
+                      "row_index": 10,
+                      "message": "Structured detail row has empty amount column",
+                      "row_preview": "10D820K | 10D820KJ | 50 | 65 | 82(74-90) | 135 | 25 | 2500 | 3500 | 16.8 | 17.0 | 0.4 | 1200"
+                    }
+                  ]
+                }
+              },
+              {
+                "wall_s": 135.337,
+                "peak_gb": 2.7304,
+                "routing_counts": {
+                  "ane_regions": 0,
+                  "native_splice": 0,
+                  "native_bypass": 0,
+                  "apple_vision_only": 5,
+                  "full_vlm": 19
+                },
+                "metrics": {
+                  "primary": 0.707703,
+                  "omnidoc_overall": 0.707703,
+                  "text_edit_distance": 0.255744,
+                  "reading_order_sim": 0.998635,
+                  "table_teds": 0.760372,
+                  "formula_norm_sim": 0.61848,
+                  "valid_markdown_rate": 1.0,
+                  "repeat_loop_count": 0
+                },
+                "table_qa": {
+                  "pages_audited": 24,
+                  "pages_with_tables": 7,
+                  "pages_clean": 22,
+                  "pages_with_issues": 2,
+                  "tables_checked": 8,
+                  "rows_checked": 157,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0,
+                  "total_issues": 36,
+                  "issue_counts_by_kind": {
+                    "heading_with_amount": 0,
+                    "detail_missing_amount": 25,
+                    "subtotal_mismatch": 11,
+                    "horizontal_balance_mismatch": 0
+                  },
+                  "by_category": {
+                    "PPT2PDF": {
+                      "pages_audited": 3,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "academic_literature": {
+                      "pages_audited": 5,
+                      "pages_with_tables": 2,
+                      "tables_checked": 2,
+                      "rows_checked": 86,
+                      "pages_with_issues": 1,
+                      "issue_count": 11,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "book": {
+                      "pages_audited": 4,
+                      "pages_with_tables": 1,
+                      "tables_checked": 2,
+                      "rows_checked": 14,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "colorful_textbook": {
+                      "pages_audited": 2,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 8,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "exam_paper": {
+                      "pages_audited": 3,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 3,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "magazine": {
+                      "pages_audited": 3,
+                      "pages_with_tables": 0,
+                      "tables_checked": 0,
+                      "rows_checked": 0,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "newspaper": {
+                      "pages_audited": 3,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 11,
+                      "pages_with_issues": 0,
+                      "issue_count": 0,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    },
+                    "research_report": {
+                      "pages_audited": 1,
+                      "pages_with_tables": 1,
+                      "tables_checked": 1,
+                      "rows_checked": 35,
+                      "pages_with_issues": 1,
+                      "issue_count": 25,
+                      "subtotals_verified": 0,
+                      "horizontal_rows_verified": 0
+                    }
+                  },
+                  "sample_issues": [
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 1 subtotal mismatch: sum=36.67 != printed=48.13",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 36.67,
+                      "actual": 48.13
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 2 subtotal mismatch: sum=3.91 != printed=5.27",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 3.91,
+                      "actual": 5.27
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 3 subtotal mismatch: sum=38.06 != printed=50.81",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 38.06,
+                      "actual": 50.81
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 4 subtotal mismatch: sum=4.30 != printed=3.78",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 4.3,
+                      "actual": 3.78
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 5 subtotal mismatch: sum=36.63 != printed=48.63",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 36.63,
+                      "actual": 48.63
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 36,
+                      "message": "Column 6 subtotal mismatch: sum=2.71 != printed=5.10",
+                      "row_preview": "Ravens total (maximum 60) | 48.13 | 5.27 | 50.81 | 3.78 | 48.63 | 5.10",
+                      "expected": 2.71,
+                      "actual": 5.1
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 41,
+                      "message": "Column 1 subtotal mismatch: sum=36.66 != printed=47.94",
+                      "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                      "expected": 36.66,
+                      "actual": 47.94
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 41,
+                      "message": "Column 2 subtotal mismatch: sum=3.54 != printed=5.55",
+                      "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                      "expected": 3.54,
+                      "actual": 5.55
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 41,
+                      "message": "Column 3 subtotal mismatch: sum=38.55 != printed=47.27",
+                      "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                      "expected": 38.55,
+                      "actual": 47.27
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 41,
+                      "message": "Column 4 subtotal mismatch: sum=7.03 != printed=6.69",
+                      "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                      "expected": 7.03,
+                      "actual": 6.69
+                    },
+                    {
+                      "item_id": "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+                      "category": "academic_literature",
+                      "kind": "subtotal_mismatch",
+                      "table_index": 0,
+                      "row_index": 41,
+                      "message": "Column 5 subtotal mismatch: sum=36.04 != printed=47.83",
+                      "row_preview": "Ravens total (maximum 60) | 47.94 | 5.55 | 47.27 | 6.69 | 47.83 | 6.20",
+                      "expected": 36.04,
+                      "actual": 47.83
+                    },
+                    {
+                      "item_id": "page-458ab820-615f-42fe-af33-3a8fb15ad691.png",
+                      "category": "research_report",
+                      "kind": "detail_missing_amount",
+                      "table_index": 0,
+                      "row_index": 10,
+                      "message": "Structured detail row has empty amount column",
+                      "row_preview": "10D820K | 10D820KJ | 50 | 65 | 82(74-90) | 135 | 25 | 2500 | 3500 | 16.8 | 17.0 | 0.4 | 1200"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "raster_breakdown": {
+      "us_gov_ocr": {
+        "n_items": 31,
+        "arms": {
+          "base": {
+            "wall_s": 132.438,
+            "peak_gb": 2.4608,
+            "routing_counts": {
+              "ane_regions": 0,
+              "native_splice": 0,
+              "native_bypass": 0,
+              "apple_vision_only": 15,
+              "full_vlm": 16
+            },
+            "metrics": {
+              "primary": 0.597321,
+              "us_gov_overall": 0.597321,
+              "text_edit_distance": 0.410791,
+              "reading_order_sim": 0.906618,
+              "table_teds": 0.605433,
+              "valid_markdown_rate": 1.0,
+              "repeat_loop_count": 0
+            },
+            "table_qa": {
+              "pages_audited": 31,
+              "pages_with_tables": 6,
+              "pages_clean": 31,
+              "pages_with_issues": 0,
+              "tables_checked": 14,
+              "rows_checked": 303,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0,
+              "total_issues": 0,
+              "issue_counts_by_kind": {
+                "heading_with_amount": 0,
+                "detail_missing_amount": 0,
+                "subtotal_mismatch": 0,
+                "horizontal_balance_mismatch": 0
+              },
+              "by_category": {
+                "executive:govinfo_budget": {
+                  "pages_audited": 3,
+                  "pages_with_tables": 3,
+                  "tables_checked": 3,
+                  "rows_checked": 118,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "executive:govinfo_fr": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 1,
+                  "tables_checked": 1,
+                  "rows_checked": 6,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "executive:loc_btp": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 1,
+                  "tables_checked": 9,
+                  "rows_checked": 176,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "judicial:govinfo_uscourts": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "judicial:scotus_opinions": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "legislative:govinfo_bills": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "legislative:govinfo_plaw": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 1,
+                  "tables_checked": 1,
+                  "rows_checked": 3,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "legislative:govinfo_uscode": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                }
+              },
+              "sample_issues": []
+            }
+          },
+          "region_routing": {
+            "wall_s": 132.057,
+            "peak_gb": 2.4805,
+            "routing_counts": {
+              "ane_regions": 0,
+              "native_splice": 0,
+              "native_bypass": 0,
+              "apple_vision_only": 15,
+              "full_vlm": 16
+            },
+            "metrics": {
+              "primary": 0.597321,
+              "us_gov_overall": 0.597321,
+              "text_edit_distance": 0.410791,
+              "reading_order_sim": 0.906618,
+              "table_teds": 0.605433,
+              "valid_markdown_rate": 1.0,
+              "repeat_loop_count": 0
+            },
+            "table_qa": {
+              "pages_audited": 31,
+              "pages_with_tables": 6,
+              "pages_clean": 31,
+              "pages_with_issues": 0,
+              "tables_checked": 14,
+              "rows_checked": 303,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0,
+              "total_issues": 0,
+              "issue_counts_by_kind": {
+                "heading_with_amount": 0,
+                "detail_missing_amount": 0,
+                "subtotal_mismatch": 0,
+                "horizontal_balance_mismatch": 0
+              },
+              "by_category": {
+                "executive:govinfo_budget": {
+                  "pages_audited": 3,
+                  "pages_with_tables": 3,
+                  "tables_checked": 3,
+                  "rows_checked": 118,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "executive:govinfo_fr": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 1,
+                  "tables_checked": 1,
+                  "rows_checked": 6,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "executive:loc_btp": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 1,
+                  "tables_checked": 9,
+                  "rows_checked": 176,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "judicial:govinfo_uscourts": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "judicial:scotus_opinions": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "legislative:govinfo_bills": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "legislative:govinfo_plaw": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 1,
+                  "tables_checked": 1,
+                  "rows_checked": 3,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "legislative:govinfo_uscode": {
+                  "pages_audited": 4,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                }
+              },
+              "sample_issues": []
+            }
+          }
+        },
+        "e2e_speedup_x": 1.0029,
+        "quality_delta_pp": 0.0
+      },
+      "olmocr_bench": {
+        "n_items": 42,
+        "arms": {
+          "base": {
+            "wall_s": 149.663,
+            "peak_gb": 2.3363,
+            "routing_counts": {
+              "ane_regions": 0,
+              "native_splice": 0,
+              "native_bypass": 0,
+              "apple_vision_only": 6,
+              "full_vlm": 36
+            },
+            "metrics": {
+              "primary": 0.712765,
+              "overall_macro": 0.712765,
+              "overall_no_hf": 0.720448,
+              "valid_markdown_rate": 1.0,
+              "repeat_loop_count": 0
+            },
+            "table_qa": {
+              "pages_audited": 42,
+              "pages_with_tables": 9,
+              "pages_clean": 42,
+              "pages_with_issues": 0,
+              "tables_checked": 15,
+              "rows_checked": 192,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0,
+              "total_issues": 0,
+              "issue_counts_by_kind": {
+                "heading_with_amount": 0,
+                "detail_missing_amount": 0,
+                "subtotal_mismatch": 0,
+                "horizontal_balance_mismatch": 0
+              },
+              "by_category": {
+                "arxiv_math": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "headers_footers": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 2,
+                  "tables_checked": 2,
+                  "rows_checked": 14,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "long_tiny_text": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "multi_column": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 1,
+                  "tables_checked": 1,
+                  "rows_checked": 5,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "old_scans": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "old_scans_math": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "table_tests": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 6,
+                  "tables_checked": 12,
+                  "rows_checked": 173,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                }
+              },
+              "sample_issues": []
+            }
+          },
+          "region_routing": {
+            "wall_s": 147.613,
+            "peak_gb": 2.3363,
+            "routing_counts": {
+              "ane_regions": 1,
+              "native_splice": 0,
+              "native_bypass": 0,
+              "apple_vision_only": 6,
+              "full_vlm": 35
+            },
+            "metrics": {
+              "primary": 0.712765,
+              "overall_macro": 0.712765,
+              "overall_no_hf": 0.720448,
+              "valid_markdown_rate": 1.0,
+              "repeat_loop_count": 0
+            },
+            "table_qa": {
+              "pages_audited": 42,
+              "pages_with_tables": 9,
+              "pages_clean": 42,
+              "pages_with_issues": 0,
+              "tables_checked": 17,
+              "rows_checked": 198,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0,
+              "total_issues": 0,
+              "issue_counts_by_kind": {
+                "heading_with_amount": 0,
+                "detail_missing_amount": 0,
+                "subtotal_mismatch": 0,
+                "horizontal_balance_mismatch": 0
+              },
+              "by_category": {
+                "arxiv_math": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "headers_footers": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 2,
+                  "tables_checked": 2,
+                  "rows_checked": 14,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "long_tiny_text": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "multi_column": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 1,
+                  "tables_checked": 1,
+                  "rows_checked": 5,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "old_scans": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "old_scans_math": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 0,
+                  "tables_checked": 0,
+                  "rows_checked": 0,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                },
+                "table_tests": {
+                  "pages_audited": 6,
+                  "pages_with_tables": 6,
+                  "tables_checked": 14,
+                  "rows_checked": 179,
+                  "pages_with_issues": 0,
+                  "issue_count": 0,
+                  "subtotals_verified": 0,
+                  "horizontal_rows_verified": 0
+                }
+              },
+              "sample_issues": []
+            }
+          }
+        },
+        "e2e_speedup_x": 1.0139,
+        "quality_delta_pp": 0.0
+      }
+    },
+    "promotion": {
+      "decision": "KEEP_OPT_IN",
+      "promote_to_default": false,
+      "required_suites": [
+        "us_gov_ocr",
+        "olmocr_bench",
+        "omnidocbench_en"
+      ],
+      "min_speedup_x": 1.25,
+      "min_quality_delta": 0.0,
+      "combined_base_wall_s": 485.339,
+      "combined_region_routing_wall_s": 483.796,
+      "combined_e2e_speedup_x": 1.0032,
+      "quality_regressions": [],
+      "routed_page_summary": {
+        "total_region_routed": 1,
+        "ane_regions": 1,
+        "native_splice": 0,
+        "native_bypass": 4
+      },
+      "per_suite": {
+        "us_gov_ocr": {
+          "base_wall_s": 121.859,
+          "region_routing_wall_s": 122.294,
+          "e2e_speedup_x": 0.9964,
+          "base_primary": 0.64414,
+          "region_routing_primary": 0.64414,
+          "quality_delta": 0.0,
+          "quality_delta_pp": 0.0,
+          "ane_regions_pages": 0,
+          "native_splice_pages": 0,
+          "native_bypass_pages": 2
+        },
+        "olmocr_bench": {
+          "base_wall_s": 227.968,
+          "region_routing_wall_s": 226.129,
+          "e2e_speedup_x": 1.0081,
+          "base_primary": 0.72467,
+          "region_routing_primary": 0.72467,
+          "quality_delta": 0.0,
+          "quality_delta_pp": 0.0,
+          "ane_regions_pages": 1,
+          "native_splice_pages": 0,
+          "native_bypass_pages": 2
+        },
+        "omnidocbench_en": {
+          "base_wall_s": 135.512,
+          "region_routing_wall_s": 135.373,
+          "e2e_speedup_x": 1.001,
+          "base_primary": 0.707703,
+          "region_routing_primary": 0.707703,
+          "quality_delta": 0.0,
+          "quality_delta_pp": 0.0,
+          "ane_regions_pages": 0,
+          "native_splice_pages": 0,
+          "native_bypass_pages": 0
+        }
+      },
+      "reasons": [
+        "combined_e2e_speedup=1.003x < 1.25x"
+      ]
+    }
+  },
+  "stage_b": {
+    "ocr_model_path": "$HOME/.cache/fast-silicon/ovisocr3_8bit",
+    "kie_model_spec": {
+      "requested": "none",
+      "available": false,
+      "status": "disabled",
+      "receipt_path": null,
+      "resolved_repo": null,
+      "reason": "Disabled by caller"
+    },
+    "ocr_suites": {
+      "us_gov_ocr": {
+        "status": "ok",
+        "wall_s": 121.529,
+        "pages_per_sec": 0.2551,
+        "peak_gb": 2.3304,
+        "routing_counts": {
+          "ane_regions": 0,
+          "native_splice": 0,
+          "native_bypass": 2,
+          "apple_vision_only": 13,
+          "full_vlm": 16
+        },
+        "n_items": 31,
+        "n_valid": 31,
+        "metrics": {
+          "primary": 0.64414,
+          "us_gov_overall": 0.64414,
+          "text_edit_distance": 0.4073,
+          "reading_order_sim": 0.907445,
+          "table_teds": 0.69558,
+          "valid_markdown_rate": 1.0,
+          "repeat_loop_count": 0
+        },
+        "breakdowns": {
+          "by_branch": {
+            "executive": {
+              "n_pages": 11,
+              "n_valid": 11,
+              "score": 0.529397
+            },
+            "judicial": {
+              "n_pages": 8,
+              "n_valid": 8,
+              "score": 0.905688
+            },
+            "legislative": {
+              "n_pages": 12,
+              "n_valid": 12,
+              "score": 0.518748
+            }
+          },
+          "by_source": {
+            "govinfo_budget": {
+              "n_pages": 3,
+              "n_valid": 3,
+              "score": 0.469568
+            },
+            "govinfo_fr": {
+              "n_pages": 4,
+              "n_valid": 4,
+              "score": 0.58233
+            },
+            "loc_btp": {
+              "n_pages": 4,
+              "n_valid": 4,
+              "score": 0.521335
+            },
+            "govinfo_uscourts": {
+              "n_pages": 4,
+              "n_valid": 4,
+              "score": 0.840313
+            },
+            "scotus_opinions": {
+              "n_pages": 4,
+              "n_valid": 4,
+              "score": 0.971063
+            },
+            "govinfo_bills": {
+              "n_pages": 4,
+              "n_valid": 4,
+              "score": 0.233047
+            },
+            "govinfo_plaw": {
+              "n_pages": 4,
+              "n_valid": 4,
+              "score": 0.740212
+            },
+            "govinfo_uscode": {
+              "n_pages": 4,
+              "n_valid": 4,
+              "score": 0.582986
+            }
+          }
+        },
+        "table_qa": {
+          "pages_audited": 31,
+          "pages_with_tables": 5,
+          "pages_clean": 31,
+          "pages_with_issues": 0,
+          "tables_checked": 13,
+          "rows_checked": 351,
+          "subtotals_verified": 0,
+          "horizontal_rows_verified": 0,
+          "total_issues": 0,
+          "issue_counts_by_kind": {
+            "heading_with_amount": 0,
+            "detail_missing_amount": 0,
+            "subtotal_mismatch": 0,
+            "horizontal_balance_mismatch": 0
+          },
+          "by_category": {
+            "executive:govinfo_budget": {
+              "pages_audited": 3,
+              "pages_with_tables": 3,
+              "tables_checked": 3,
+              "rows_checked": 118,
+              "pages_with_issues": 0,
+              "issue_count": 0,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0
+            },
+            "executive:govinfo_fr": {
+              "pages_audited": 4,
+              "pages_with_tables": 0,
+              "tables_checked": 0,
+              "rows_checked": 0,
+              "pages_with_issues": 0,
+              "issue_count": 0,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0
+            },
+            "executive:loc_btp": {
+              "pages_audited": 4,
+              "pages_with_tables": 1,
+              "tables_checked": 9,
+              "rows_checked": 230,
+              "pages_with_issues": 0,
+              "issue_count": 0,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0
+            },
+            "judicial:govinfo_uscourts": {
+              "pages_audited": 4,
+              "pages_with_tables": 0,
+              "tables_checked": 0,
+              "rows_checked": 0,
+              "pages_with_issues": 0,
+              "issue_count": 0,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0
+            },
+            "judicial:scotus_opinions": {
+              "pages_audited": 4,
+              "pages_with_tables": 0,
+              "tables_checked": 0,
+              "rows_checked": 0,
+              "pages_with_issues": 0,
+              "issue_count": 0,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0
+            },
+            "legislative:govinfo_bills": {
+              "pages_audited": 4,
+              "pages_with_tables": 0,
+              "tables_checked": 0,
+              "rows_checked": 0,
+              "pages_with_issues": 0,
+              "issue_count": 0,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0
+            },
+            "legislative:govinfo_plaw": {
+              "pages_audited": 4,
+              "pages_with_tables": 1,
+              "tables_checked": 1,
+              "rows_checked": 3,
+              "pages_with_issues": 0,
+              "issue_count": 0,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0
+            },
+            "legislative:govinfo_uscode": {
+              "pages_audited": 4,
+              "pages_with_tables": 0,
+              "tables_checked": 0,
+              "rows_checked": 0,
+              "pages_with_issues": 0,
+              "issue_count": 0,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0
+            }
+          },
+          "sample_issues": []
+        },
+        "error_taxonomy": {
+          "n_items": 31,
+          "clean_pass_rate": 0.3226,
+          "tag_counts": {
+            "clean_pass": 10,
+            "low_text_fidelity": 21,
+            "missing_tounicode_garbled": 3
+          },
+          "by_category": {
+            "executive:govinfo_budget": {
+              "n_items": 3,
+              "n_valid": 3,
+              "mean_score": 0.469568,
+              "clean_pass_rate": 0.0,
+              "tag_counts": {
+                "low_text_fidelity": 3,
+                "missing_tounicode_garbled": 3
+              }
+            },
+            "executive:govinfo_fr": {
+              "n_items": 4,
+              "n_valid": 4,
+              "mean_score": 0.58233,
+              "clean_pass_rate": 0.25,
+              "tag_counts": {
+                "clean_pass": 1,
+                "low_text_fidelity": 3
+              }
+            },
+            "executive:loc_btp": {
+              "n_items": 4,
+              "n_valid": 4,
+              "mean_score": 0.521335,
+              "clean_pass_rate": 0.0,
+              "tag_counts": {
+                "low_text_fidelity": 4
+              }
+            },
+            "judicial:govinfo_uscourts": {
+              "n_items": 4,
+              "n_valid": 4,
+              "mean_score": 0.840313,
+              "clean_pass_rate": 0.75,
+              "tag_counts": {
+                "clean_pass": 3,
+                "low_text_fidelity": 1
+              }
+            },
+            "judicial:scotus_opinions": {
+              "n_items": 4,
+              "n_valid": 4,
+              "mean_score": 0.971063,
+              "clean_pass_rate": 1.0,
+              "tag_counts": {
+                "clean_pass": 4
+              }
+            },
+            "legislative:govinfo_bills": {
+              "n_items": 4,
+              "n_valid": 4,
+              "mean_score": 0.233047,
+              "clean_pass_rate": 0.0,
+              "tag_counts": {
+                "low_text_fidelity": 4
+              }
+            },
+            "legislative:govinfo_plaw": {
+              "n_items": 4,
+              "n_valid": 4,
+              "mean_score": 0.740212,
+              "clean_pass_rate": 0.25,
+              "tag_counts": {
+                "clean_pass": 1,
+                "low_text_fidelity": 3
+              }
+            },
+            "legislative:govinfo_uscode": {
+              "n_items": 4,
+              "n_valid": 4,
+              "mean_score": 0.582986,
+              "clean_pass_rate": 0.25,
+              "tag_counts": {
+                "clean_pass": 1,
+                "low_text_fidelity": 3
+              }
+            }
+          }
+        }
+      },
+      "doclaynet_gov": {
+        "status": "ok",
+        "wall_s": 183.778,
+        "pages_per_sec": 0.4897,
+        "peak_gb": 2.3947,
+        "routing_counts": {
+          "ane_regions": 0,
+          "native_splice": 0,
+          "native_bypass": 25,
+          "apple_vision_only": 15,
+          "full_vlm": 50
+        },
+        "n_items": 90,
+        "n_valid": 90,
+        "metrics": {
+          "primary": 0.64799,
+          "doclaynet_overall": 0.64799,
+          "text_edit_distance": 0.499546,
+          "reading_order_sim": 0.795526,
+          "header_footer_leak_rate": 0.534722,
+          "valid_markdown_rate": 1.0,
+          "repeat_loop_count": 0
+        },
+        "breakdowns": {},
+        "table_qa": {
+          "pages_audited": 90,
+          "pages_with_tables": 12,
+          "pages_clean": 90,
+          "pages_with_issues": 0,
+          "tables_checked": 17,
+          "rows_checked": 118,
+          "subtotals_verified": 0,
+          "horizontal_rows_verified": 0,
+          "total_issues": 0,
+          "issue_counts_by_kind": {
+            "heading_with_amount": 0,
+            "detail_missing_amount": 0,
+            "subtotal_mismatch": 0,
+            "horizontal_balance_mismatch": 0
+          },
+          "by_category": {
+            "government_tenders": {
+              "pages_audited": 22,
+              "pages_with_tables": 6,
+              "tables_checked": 9,
+              "rows_checked": 30,
+              "pages_with_issues": 0,
+              "issue_count": 0,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0
+            },
+            "laws_and_regulations": {
+              "pages_audited": 53,
+              "pages_with_tables": 4,
+              "tables_checked": 5,
+              "rows_checked": 43,
+              "pages_with_issues": 0,
+              "issue_count": 0,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0
+            },
+            "patents": {
+              "pages_audited": 15,
+              "pages_with_tables": 2,
+              "tables_checked": 3,
+              "rows_checked": 45,
+              "pages_with_issues": 0,
+              "issue_count": 0,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0
+            }
+          },
+          "sample_issues": []
+        },
+        "error_taxonomy": {
+          "n_items": 90,
+          "clean_pass_rate": 0.2889,
+          "tag_counts": {
+            "clean_pass": 26,
+            "low_text_fidelity": 64
+          },
+          "by_category": {
+            "government_tenders": {
+              "n_items": 22,
+              "n_valid": 22,
+              "mean_score": 0.717689,
+              "clean_pass_rate": 0.4091,
+              "tag_counts": {
+                "clean_pass": 9,
+                "low_text_fidelity": 13
+              }
+            },
+            "laws_and_regulations": {
+              "n_items": 53,
+              "n_valid": 53,
+              "mean_score": 0.641203,
+              "clean_pass_rate": 0.2264,
+              "tag_counts": {
+                "clean_pass": 12,
+                "low_text_fidelity": 41
+              }
+            },
+            "patents": {
+              "n_items": 15,
+              "n_valid": 15,
+              "mean_score": 0.569745,
+              "clean_pass_rate": 0.3333,
+              "tag_counts": {
+                "clean_pass": 5,
+                "low_text_fidelity": 10
+              }
+            }
+          }
+        }
+      },
+      "puredocbench_legal_gov:clean": {
+        "status": "ok",
+        "wall_s": 1706.789,
+        "pages_per_sec": 0.0422,
+        "peak_gb": 7.6814,
+        "routing_counts": {
+          "ane_regions": 0,
+          "native_splice": 0,
+          "native_bypass": 0,
+          "apple_vision_only": 2,
+          "full_vlm": 70
+        },
+        "n_items": 72,
+        "n_valid": 72,
+        "metrics": {
+          "primary": 0.888279,
+          "puredocbench_overall": 0.888279,
+          "text_edit_distance": 0.129172,
+          "reading_order_sim": 0.984103,
+          "table_teds": 0.905729,
+          "formula_norm_sim": null,
+          "valid_markdown_rate": 1.0,
+          "repeat_loop_count": 0
+        },
+        "breakdowns": {
+          "tracks": [
+            "clean"
+          ],
+          "domains": [
+            "03_legal_gov"
+          ]
+        },
+        "table_qa": {
+          "pages_audited": 72,
+          "pages_with_tables": 64,
+          "pages_clean": 69,
+          "pages_with_issues": 3,
+          "tables_checked": 178,
+          "rows_checked": 1196,
+          "subtotals_verified": 3,
+          "horizontal_rows_verified": 0,
+          "total_issues": 13,
+          "issue_counts_by_kind": {
+            "heading_with_amount": 0,
+            "detail_missing_amount": 5,
+            "subtotal_mismatch": 8,
+            "horizontal_balance_mismatch": 0
+          },
+          "by_category": {
+            "01_gov_document": {
+              "pages_audited": 10,
+              "pages_with_tables": 9,
+              "tables_checked": 18,
+              "rows_checked": 163,
+              "pages_with_issues": 0,
+              "issue_count": 0,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0
+            },
+            "02_court_document": {
+              "pages_audited": 6,
+              "pages_with_tables": 5,
+              "tables_checked": 9,
+              "rows_checked": 45,
+              "pages_with_issues": 0,
+              "issue_count": 0,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0
+            },
+            "03_notarial_document": {
+              "pages_audited": 16,
+              "pages_with_tables": 15,
+              "tables_checked": 38,
+              "rows_checked": 242,
+              "pages_with_issues": 2,
+              "issue_count": 8,
+              "subtotals_verified": 1,
+              "horizontal_rows_verified": 0
+            },
+            "04_license_permit": {
+              "pages_audited": 7,
+              "pages_with_tables": 6,
+              "tables_checked": 17,
+              "rows_checked": 113,
+              "pages_with_issues": 0,
+              "issue_count": 0,
+              "subtotals_verified": 2,
+              "horizontal_rows_verified": 0
+            },
+            "05_legislation": {
+              "pages_audited": 17,
+              "pages_with_tables": 13,
+              "tables_checked": 28,
+              "rows_checked": 218,
+              "pages_with_issues": 1,
+              "issue_count": 5,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0
+            },
+            "06_accident_report": {
+              "pages_audited": 16,
+              "pages_with_tables": 16,
+              "tables_checked": 68,
+              "rows_checked": 415,
+              "pages_with_issues": 0,
+              "issue_count": 0,
+              "subtotals_verified": 0,
+              "horizontal_rows_verified": 0
+            }
+          },
+          "sample_issues": [
+            {
+              "item_id": "03_legal_gov/03_notarial_document/notarial_document_004_US_Escrow_Agreement",
+              "category": "03_notarial_document",
+              "kind": "subtotal_mismatch",
+              "table_index": 2,
+              "row_index": 19,
+              "message": "Section subtotal mismatch: sum=2640097.50 != printed=237192.50",
+              "row_preview": "Estimated Buyer's Total Cash Needed at Closing | $237,192.50",
+              "expected": 2640097.5,
+              "actual": 237192.5
+            },
+            {
+              "item_id": "03_legal_gov/03_notarial_document/notarial_document_014_US_Promissory_Note",
+              "category": "03_notarial_document",
+              "kind": "subtotal_mismatch",
+              "table_index": 2,
+              "row_index": 6,
+              "message": "Column 3 subtotal mismatch: sum=75625.00 != printed=226875.00",
+              "row_preview": "Interest-only subtotal | $0.00 | $226,875.00 | $226,875.00 | $2,750,000.00",
+              "expected": 75625.0,
+              "actual": 226875.0
+            },
+            {
+              "item_id": "03_legal_gov/03_notarial_document/notarial_document_014_US_Promissory_Note",
+              "category": "03_notarial_document",
+              "kind": "subtotal_mismatch",
+              "table_index": 2,
+              "row_index": 6,
+              "message": "Column 4 subtotal mismatch: sum=75625.00 != printed=226875.00",
+              "row_preview": "Interest-only subtotal | $0.00 | $226,875.00 | $226,875.00 | $2,750,000.00",
+              "expected": 75625.0,
+              "actual": 226875.0
+            },
+            {
+              "item_id": "03_legal_gov/03_notarial_document/notarial_document_014_US_Promissory_Note",
+              "category": "03_notarial_document",
+              "kind": "subtotal_mismatch",
+              "table_index": 2,
+              "row_index": 6,
+              "message": "Column 5 subtotal mismatch: sum=11000000.00 != printed=2750000.00",
+              "row_preview": "Interest-only subtotal | $0.00 | $226,875.00 | $226,875.00 | $2,750,000.00",
+              "expected": 11000000.0,
+              "actual": 2750000.0
+            },
+            {
+              "item_id": "03_legal_gov/03_notarial_document/notarial_document_014_US_Promissory_Note",
+              "category": "03_notarial_document",
+              "kind": "subtotal_mismatch",
+              "table_index": 2,
+              "row_index": 11,
+              "message": "Column 2 subtotal mismatch: sum=157503.32 != printed=2750000.00",
+              "row_preview": "Grand Total (60 months) | $2,750,000.00 | $539,951.64 | $3,289,951.64 | $0.00",
+              "expected": 157503.32,
+              "actual": 2750000.0
+            },
+            {
+              "item_id": "03_legal_gov/03_notarial_document/notarial_document_014_US_Promissory_Note",
+              "category": "03_notarial_document",
+              "kind": "subtotal_mismatch",
+              "table_index": 2,
+              "row_index": 11,
+              "message": "Column 3 subtotal mismatch: sum=37938.97 != printed=539951.64",
+              "row_preview": "Grand Total (60 months) | $2,750,000.00 | $539,951.64 | $3,289,951.64 | $0.00",
+              "expected": 37938.97,
+              "actual": 539951.64
+            },
+            {
+              "item_id": "03_legal_gov/03_notarial_document/notarial_document_014_US_Promissory_Note",
+              "category": "03_notarial_document",
+              "kind": "subtotal_mismatch",
+              "table_index": 2,
+              "row_index": 11,
+              "message": "Column 4 subtotal mismatch: sum=195442.29 != printed=3289951.64",
+              "row_preview": "Grand Total (60 months) | $2,750,000.00 | $539,951.64 | $3,289,951.64 | $0.00",
+              "expected": 195442.29,
+              "actual": 3289951.64
+            },
+            {
+              "item_id": "03_legal_gov/03_notarial_document/notarial_document_014_US_Promissory_Note",
+              "category": "03_notarial_document",
+              "kind": "subtotal_mismatch",
+              "table_index": 2,
+              "row_index": 11,
+              "message": "Column 5 subtotal mismatch: sum=5360958.62 != printed=0.00",
+              "row_preview": "Grand Total (60 months) | $2,750,000.00 | $539,951.64 | $3,289,951.64 | $0.00",
+              "expected": 5360958.62,
+              "actual": 0.0
+            },
+            {
+              "item_id": "03_legal_gov/05_legislation/legislation_014_Tax_Code_Section_EN",
+              "category": "05_legislation",
+              "kind": "detail_missing_amount",
+              "table_index": 0,
+              "row_index": 1,
+              "message": "Structured detail row has empty amount column",
+              "row_preview": "2021 | $1,050,000 | $2,620,000 | $3,670,000"
+            },
+            {
+              "item_id": "03_legal_gov/05_legislation/legislation_014_Tax_Code_Section_EN",
+              "category": "05_legislation",
+              "kind": "detail_missing_amount",
+              "table_index": 0,
+              "row_index": 2,
+              "message": "Structured detail row has empty amount column",
+              "row_preview": "2022 | $1,080,000 | $2,700,000 | $3,780,000"
+            },
+            {
+              "item_id": "03_legal_gov/05_legislation/legislation_014_Tax_Code_Section_EN",
+              "category": "05_legislation",
+              "kind": "detail_missing_amount",
+              "table_index": 0,
+              "row_index": 3,
+              "message": "Structured detail row has empty amount column",
+              "row_preview": "2023 | $1,160,000 | $2,890,000 | $4,050,000"
+            },
+            {
+              "item_id": "03_legal_gov/05_legislation/legislation_014_Tax_Code_Section_EN",
+              "category": "05_legislation",
+              "kind": "detail_missing_amount",
+              "table_index": 0,
+              "row_index": 4,
+              "message": "Structured detail row has empty amount column",
+              "row_preview": "2024 | $1,160,000 | $2,890,000 | $4,050,000"
+            }
+          ]
+        },
+        "error_taxonomy": {
+          "n_items": 72,
+          "clean_pass_rate": 0.8472,
+          "tag_counts": {
+            "clean_pass": 61,
+            "low_text_fidelity": 8,
+            "subtotal_mismatch": 2,
+            "table_alignment_issue": 1
+          },
+          "by_category": {
+            "01_gov_document": {
+              "n_items": 10,
+              "n_valid": 10,
+              "mean_score": 0.924515,
+              "clean_pass_rate": 1.0,
+              "tag_counts": {
+                "clean_pass": 10
+              }
+            },
+            "02_court_document": {
+              "n_items": 6,
+              "n_valid": 6,
+              "mean_score": 0.899583,
+              "clean_pass_rate": 0.8333,
+              "tag_counts": {
+                "clean_pass": 5,
+                "low_text_fidelity": 1
+              }
+            },
+            "03_notarial_document": {
+              "n_items": 16,
+              "n_valid": 16,
+              "mean_score": 0.952088,
+              "clean_pass_rate": 0.875,
+              "tag_counts": {
+                "clean_pass": 14,
+                "subtotal_mismatch": 2
+              }
+            },
+            "04_license_permit": {
+              "n_items": 7,
+              "n_valid": 7,
+              "mean_score": 0.726378,
+              "clean_pass_rate": 0.5714,
+              "tag_counts": {
+                "clean_pass": 4,
+                "low_text_fidelity": 3
+              }
+            },
+            "05_legislation": {
+              "n_items": 17,
+              "n_valid": 17,
+              "mean_score": 0.884852,
+              "clean_pass_rate": 0.8235,
+              "tag_counts": {
+                "clean_pass": 14,
+                "low_text_fidelity": 2,
+                "table_alignment_issue": 1
+              }
+            },
+            "06_accident_report": {
+              "n_items": 16,
+              "n_valid": 16,
+              "mean_score": 0.852302,
+              "clean_pass_rate": 0.875,
+              "tag_counts": {
+                "clean_pass": 14,
+                "low_text_fidelity": 2
+              }
+            }
+          }
+        }
+      }
+    },
+    "missing_tounicode_recovery": {
+      "n_pages": 4,
+      "target_latency_envelope_s": [
+        0.33,
+        1.55
+      ],
+      "text_mode": {
+        "mean_wall_s": 0.3867,
+        "min_wall_s": 0.2792,
+        "max_wall_s": 0.6882,
+        "within_envelope_count": 1,
+        "within_155s_cap": 4,
+        "mean_text_sim": 0.27149
+      },
+      "markdown_mode": {
+        "mean_wall_s": 0.2985,
+        "mean_text_sim": 0.341913,
+        "false_pipe_table_pages": 1,
+        "total_pipe_tables": 7
+      },
+      "pages": [
+        {
+          "suite": "us_gov_ocr",
+          "item_id": "budget:BUDGET-2027-PER-4-9_p3",
+          "source": "executive:govinfo_budget",
+          "native_garbled_ratio": 0.3096,
+          "native_control_chars": 1995,
+          "gold_has_tables": true,
+          "text_wall_s": 0.6882,
+          "markdown_wall_s": 0.3146,
+          "text_sim": 0.025765,
+          "markdown_sim": 0.205793,
+          "text_chars": 5356,
+          "markdown_tables_detected": 1,
+          "markdown_false_tables": 0
+        },
+        {
+          "suite": "us_gov_ocr",
+          "item_id": "budget:BUDGET-2027-PER-4-6_p36",
+          "source": "executive:govinfo_budget",
+          "native_garbled_ratio": 0.2715,
+          "native_control_chars": 778,
+          "gold_has_tables": true,
+          "text_wall_s": 0.2792,
+          "markdown_wall_s": 0.2845,
+          "text_sim": 0.039521,
+          "markdown_sim": 0.107143,
+          "text_chars": 2505,
+          "markdown_tables_detected": 3,
+          "markdown_false_tables": 0
+        },
+        {
+          "suite": "us_gov_ocr",
+          "item_id": "budget:BUDGET-2027-PER-4-9_p1",
+          "source": "executive:govinfo_budget",
+          "native_garbled_ratio": 0.2951,
+          "native_control_chars": 1635,
+          "gold_has_tables": true,
+          "text_wall_s": 0.2792,
+          "markdown_wall_s": 0.2901,
+          "text_sim": 0.020675,
+          "markdown_sim": 0.054718,
+          "text_chars": 4740,
+          "markdown_tables_detected": 1,
+          "markdown_false_tables": 0
+        },
+        {
+          "suite": "olmocr_bench",
+          "item_id": "multi_column:multi_column/0b65b6a5c9e4533f7c7859dcbb1eede86907_page_4_pg1.pdf",
+          "source": "multi_column",
+          "native_garbled_ratio": 0.7402,
+          "native_control_chars": 3563,
+          "gold_has_tables": false,
+          "text_wall_s": 0.3004,
+          "markdown_wall_s": 0.3047,
+          "text_sim": 1.0,
+          "markdown_sim": 1.0,
+          "text_chars": 5878,
+          "markdown_tables_detected": 2,
+          "markdown_false_tables": 2
+        }
+      ]
+    },
+    "kie_models": {
+      "ovisocr3-8bit": {
+        "model_label": "ovisocr3-8bit",
+        "model_path": "$HOME/.cache/fast-silicon/ovisocr3_8bit",
+        "suites": {
+          "vrdu_ad_buy": {
+            "status": "ok",
+            "wall_s": 362.073,
+            "pages_per_sec": 0.2762,
+            "peak_gb": 3.9862,
+            "llguidance": true,
+            "kie_metadata": {
+              "n_items": 100,
+              "field_boxes_page_coverage": 0.99,
+              "pages_with_field_boxes": 99,
+              "total_aligned_field_boxes": 2471,
+              "logprob_confidence_page_coverage": 0.05,
+              "pages_with_logprob_confidence": 5,
+              "mean_logprob": -0.08466,
+              "mean_p05_logprob": -0.13804,
+              "mean_min_window_logprob": -0.62857,
+              "mpp_linear_stats": {
+                "enabled": true,
+                "allow_w8a8": false,
+                "packed_modules": 0,
+                "packed_bytes": 0,
+                "max_pack_bytes": 7215545057,
+                "w4_calls": 0,
+                "w8_calls": 0,
+                "shared_quant_calls": 0,
+                "budget_skips": 0
+              }
+            },
+            "n_items": 100,
+            "n_valid": 87,
+            "metrics": {
+              "primary": 0.598203,
+              "grounded_field_f1": 0.598203,
+              "valid_json_rate": 1.0,
+              "valid_schema_rate": 0.87,
+              "repeat_loop_count": 1,
+              "anls": 0.599816
+            },
+            "error_taxonomy": {
+              "n_items": 100,
+              "clean_pass_rate": 0.29,
+              "tag_counts": {
+                "clean_pass": 29,
+                "kie_field_miss": 71,
+                "repeat_loop": 1
+              },
+              "by_category": {
+                "rich": {
+                  "n_items": 98,
+                  "n_valid": 85,
+                  "mean_score": 0.603268,
+                  "clean_pass_rate": 0.2959,
+                  "tag_counts": {
+                    "clean_pass": 29,
+                    "kie_field_miss": 69,
+                    "repeat_loop": 1
+                  }
+                },
+                "sparse": {
+                  "n_items": 2,
+                  "n_valid": 2,
+                  "mean_score": 0.35,
+                  "clean_pass_rate": 0.0,
+                  "tag_counts": {
+                    "kie_field_miss": 2
+                  }
+                }
+              }
+            }
+          },
+          "vrdu_registration": {
+            "status": "ok",
+            "wall_s": 132.709,
+            "pages_per_sec": 0.7535,
+            "peak_gb": 2.4146,
+            "llguidance": true,
+            "kie_metadata": {
+              "n_items": 100,
+              "field_boxes_page_coverage": 0.99,
+              "pages_with_field_boxes": 99,
+              "total_aligned_field_boxes": 455,
+              "logprob_confidence_page_coverage": 0.0,
+              "pages_with_logprob_confidence": 0,
+              "mean_logprob": null,
+              "mean_p05_logprob": null,
+              "mean_min_window_logprob": null,
+              "mpp_linear_stats": {
+                "enabled": true,
+                "allow_w8a8": false,
+                "packed_modules": 0,
+                "packed_bytes": 0,
+                "max_pack_bytes": 7215545057,
+                "w4_calls": 0,
+                "w8_calls": 0,
+                "shared_quant_calls": 0,
+                "budget_skips": 0
+              }
+            },
+            "n_items": 100,
+            "n_valid": 51,
+            "metrics": {
+              "primary": 0.171023,
+              "grounded_field_f1": 0.171023,
+              "valid_json_rate": 1.0,
+              "valid_schema_rate": 0.51,
+              "repeat_loop_count": 0,
+              "anls": 0.170774
+            },
+            "error_taxonomy": {
+              "n_items": 100,
+              "clean_pass_rate": 0.0,
+              "tag_counts": {
+                "kie_field_miss": 100
+              },
+              "by_category": {
+                "rich": {
+                  "n_items": 7,
+                  "n_valid": 0,
+                  "mean_score": 0.0,
+                  "clean_pass_rate": 0.0,
+                  "tag_counts": {
+                    "kie_field_miss": 7
+                  }
+                },
+                "sparse": {
+                  "n_items": 93,
+                  "n_valid": 51,
+                  "mean_score": 0.183895,
+                  "clean_pass_rate": 0.0,
+                  "tag_counts": {
+                    "kie_field_miss": 93
+                  }
+                }
+              }
+            }
+          },
+          "cord_v2": {
+            "status": "ok",
+            "wall_s": 142.0,
+            "pages_per_sec": 0.7042,
+            "peak_gb": 2.2244,
+            "llguidance": true,
+            "kie_metadata": {
+              "n_items": 100,
+              "field_boxes_page_coverage": 0.97,
+              "pages_with_field_boxes": 97,
+              "total_aligned_field_boxes": 1436,
+              "logprob_confidence_page_coverage": 0.03,
+              "pages_with_logprob_confidence": 3,
+              "mean_logprob": -0.35928,
+              "mean_p05_logprob": -2.78811,
+              "mean_min_window_logprob": -0.87501,
+              "mpp_linear_stats": {
+                "enabled": true,
+                "allow_w8a8": false,
+                "packed_modules": 0,
+                "packed_bytes": 0,
+                "max_pack_bytes": 7215545057,
+                "w4_calls": 0,
+                "w8_calls": 0,
+                "shared_quant_calls": 0,
+                "budget_skips": 0
+              }
+            },
+            "n_items": 100,
+            "n_valid": 100,
+            "metrics": {
+              "primary": 0.239955,
+              "grounded_field_f1": 0.239955,
+              "valid_json_rate": 1.0,
+              "valid_schema_rate": 1.0,
+              "repeat_loop_count": 0,
+              "anls": 0.263755
+            },
+            "error_taxonomy": {
+              "n_items": 100,
+              "clean_pass_rate": 0.0,
+              "tag_counts": {
+                "kie_field_miss": 100
+              },
+              "by_category": {
+                "cord_v2": {
+                  "n_items": 100,
+                  "n_valid": 100,
+                  "mean_score": 0.239955,
+                  "clean_pass_rate": 0.0,
+                  "tag_counts": {
+                    "kie_field_miss": 100
+                  }
+                }
+              }
+            }
+          },
+          "extractbench": {
+            "status": "skipped_missing_pdfs",
+            "n_items": 80,
+            "staged_pdfs": 0,
+            "missing_pdfs": 80,
+            "sample_missing_ids": [
+              "short/passcoag-2020-w2-p0003-r4",
+              "short/nport__bullfinch_fund_inc",
+              "short/arif-2024",
+              "short/13f__radnor_capital_management_llc",
+              "short/fort_bend_operativeiq_invoice",
+              "short/593338187_200912_990PF-p0036",
+              "short/grafton_isotrope_invoice_19503",
+              "short/07021-2016-p0016",
+              "short/ROGER-WINFIELD-SCOTT-FOUNDATION-INC-2009-580655183-p0023",
+              "short/passcoag-2020-w2-p0002-r3"
+            ]
+          }
+        },
+        "mpp_linear_stats": {
+          "enabled": true,
+          "allow_w8a8": false,
+          "packed_modules": 0,
+          "packed_bytes": 0,
+          "max_pack_bytes": 7215545057,
+          "w4_calls": 0,
+          "w8_calls": 0,
+          "shared_quant_calls": 0,
+          "budget_skips": 0
+        }
+      },
+      "qwen3.5-9b-optiq": {
+        "model_label": "qwen3.5-9b-optiq",
+        "model_path": "$HOME/.cache/huggingface/hub/models--mlx-community--Qwen3.5-9B-OptiQ-4bit/snapshots/10a7fc93870c02a14b6bd5ddef4a7f6ada5f111f",
+        "suites": {
+          "vrdu_ad_buy": {
+            "status": "ok",
+            "wall_s": 2392.175,
+            "pages_per_sec": 0.0418,
+            "peak_gb": 12.7144,
+            "llguidance": true,
+            "kie_metadata": {
+              "n_items": 100,
+              "field_boxes_page_coverage": 0.99,
+              "pages_with_field_boxes": 99,
+              "total_aligned_field_boxes": 3014,
+              "logprob_confidence_page_coverage": 0.06,
+              "pages_with_logprob_confidence": 6,
+              "mean_logprob": -0.02903,
+              "mean_p05_logprob": -0.17127,
+              "mean_min_window_logprob": -0.20917,
+              "mpp_linear_stats": {
+                "enabled": true,
+                "allow_w8a8": false,
+                "packed_modules": 0,
+                "packed_bytes": 0,
+                "max_pack_bytes": 7215545057,
+                "w4_calls": 0,
+                "w8_calls": 0,
+                "shared_quant_calls": 0,
+                "budget_skips": 0
+              }
+            },
+            "n_items": 100,
+            "n_valid": 75,
+            "metrics": {
+              "primary": 0.449053,
+              "grounded_field_f1": 0.449053,
+              "valid_json_rate": 0.99,
+              "valid_schema_rate": 0.75,
+              "repeat_loop_count": 0,
+              "anls": 0.478668
+            },
+            "error_taxonomy": {
+              "n_items": 100,
+              "clean_pass_rate": 0.1,
+              "tag_counts": {
+                "clean_pass": 10,
+                "json_parse_fail": 1,
+                "kie_field_miss": 90,
+                "truncation_length": 1
+              },
+              "by_category": {
+                "rich": {
+                  "n_items": 98,
+                  "n_valid": 74,
+                  "mean_score": 0.454136,
+                  "clean_pass_rate": 0.102,
+                  "tag_counts": {
+                    "clean_pass": 10,
+                    "json_parse_fail": 1,
+                    "kie_field_miss": 88,
+                    "truncation_length": 1
+                  }
+                },
+                "sparse": {
+                  "n_items": 2,
+                  "n_valid": 1,
+                  "mean_score": 0.2,
+                  "clean_pass_rate": 0.0,
+                  "tag_counts": {
+                    "kie_field_miss": 2
+                  }
+                }
+              }
+            }
+          },
+          "vrdu_registration": {
+            "status": "ok",
+            "wall_s": 705.321,
+            "pages_per_sec": 0.1418,
+            "peak_gb": 10.1663,
+            "llguidance": true,
+            "kie_metadata": {
+              "n_items": 100,
+              "field_boxes_page_coverage": 1.0,
+              "pages_with_field_boxes": 100,
+              "total_aligned_field_boxes": 213,
+              "logprob_confidence_page_coverage": 0.0,
+              "pages_with_logprob_confidence": 0,
+              "mean_logprob": null,
+              "mean_p05_logprob": null,
+              "mean_min_window_logprob": null,
+              "mpp_linear_stats": {
+                "enabled": true,
+                "allow_w8a8": false,
+                "packed_modules": 0,
+                "packed_bytes": 0,
+                "max_pack_bytes": 7215545057,
+                "w4_calls": 0,
+                "w8_calls": 0,
+                "shared_quant_calls": 0,
+                "budget_skips": 0
+              }
+            },
+            "n_items": 100,
+            "n_valid": 0,
+            "metrics": {
+              "primary": 0.0,
+              "grounded_field_f1": 0.0,
+              "valid_json_rate": 1.0,
+              "valid_schema_rate": 0.0,
+              "repeat_loop_count": 0,
+              "anls": 0.0
+            },
+            "error_taxonomy": {
+              "n_items": 100,
+              "clean_pass_rate": 0.0,
+              "tag_counts": {
+                "kie_field_miss": 100
+              },
+              "by_category": {
+                "rich": {
+                  "n_items": 7,
+                  "n_valid": 0,
+                  "mean_score": 0.0,
+                  "clean_pass_rate": 0.0,
+                  "tag_counts": {
+                    "kie_field_miss": 7
+                  }
+                },
+                "sparse": {
+                  "n_items": 93,
+                  "n_valid": 0,
+                  "mean_score": 0.0,
+                  "clean_pass_rate": 0.0,
+                  "tag_counts": {
+                    "kie_field_miss": 93
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
