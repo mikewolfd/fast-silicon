@@ -94,6 +94,7 @@ class RenderedPDFPage:
     lines: tuple[OCRLine, ...] = ()
     image_area_ratio: float = 0.0
     max_image_area_ratio: float = 0.0
+    form_widget_count: int = 0
 
 
 def rotate_box_normalized(
@@ -1642,6 +1643,47 @@ def _count_pdf_page_paths(page: object) -> int:
         return 0
 
 
+def _get_pdf_doc_formtype(doc: object) -> int:
+    """Safely return the PDFium document form type constant (0 when unavailable or plain PDF)."""
+    try:
+        fn = getattr(doc, "get_formtype", None)
+        return int(fn()) if callable(fn) else 0
+    except Exception:
+        return 0
+
+
+def _count_pdf_page_form_widgets(page: object, *, doc_formtype: int = 0) -> int:
+    """Count AcroForm/signature `/Widget` annotations on a `pypdfium2` page (and flag XFA documents)."""
+    try:
+        import pypdfium2.raw as pdfium_raw
+
+        raw_page = getattr(page, "raw", None)
+        widget_count = 0
+        if raw_page is not None:
+            widget_subtype = int(pdfium_raw.FPDF_ANNOT_WIDGET)
+            n_annots = int(pdfium_raw.FPDFPage_GetAnnotCount(raw_page))
+            for annot_idx in range(max(0, n_annots)):
+                annot = pdfium_raw.FPDFPage_GetAnnot(raw_page, annot_idx)
+                if not annot:
+                    continue
+                try:
+                    if int(pdfium_raw.FPDFAnnot_GetSubtype(annot)) == widget_subtype:
+                        widget_count += 1
+                finally:
+                    pdfium_raw.FPDFPage_CloseAnnot(annot)
+
+        xfa_types = tuple(
+            int(getattr(pdfium_raw, name))
+            for name in ("FORMTYPE_XFA_FULL", "FORMTYPE_XFA_FOREGROUND")
+            if hasattr(pdfium_raw, name)
+        )
+        if int(doc_formtype) in xfa_types:
+            return max(1, widget_count)
+        return widget_count
+    except Exception:
+        return 0
+
+
 def _resolve_pdf_page_box(page: object, width_pt: float, height_pt: float) -> tuple[float, float, float, float] | None:
     """Resolve `(left, bottom, right, top)` PDFium page bounds cleanly across API versions and rotations."""
     get_bbox = getattr(page, "get_bbox", None)
@@ -1856,6 +1898,7 @@ def extract_native_pdf_text(
 
     doc = pdfium.PdfDocument(str(Path(pdf_path).expanduser()))
     try:
+        doc_formtype = _get_pdf_doc_formtype(doc)
         n_pages = len(doc)
         indices = list(range(n_pages)) if page_indices is None else [int(i) for i in page_indices]
         out: list[RenderedPDFPage] = []
@@ -1902,6 +1945,7 @@ def extract_native_pdf_text(
                         lines=page_lines,
                         image_area_ratio=img_area_ratio,
                         max_image_area_ratio=max_img_area_ratio,
+                        form_widget_count=_count_pdf_page_form_widgets(page, doc_formtype=doc_formtype),
                     )
                 )
             finally:
@@ -1925,6 +1969,7 @@ def render_pdf_pages(
     doc = pdfium.PdfDocument(str(Path(pdf_path).expanduser()))
     try:
         doc.init_forms()
+        doc_formtype = _get_pdf_doc_formtype(doc)
         n_pages = len(doc)
         indices = list(range(n_pages)) if page_indices is None else [int(i) for i in page_indices]
         out: list[RenderedPDFPage] = []
@@ -1974,6 +2019,7 @@ def render_pdf_pages(
                         effective_dpi=eff_dpi,
                         native_control_char_count=ctrl_count,
                         native_body_char_count=body_count,
+                        form_widget_count=_count_pdf_page_form_widgets(page, doc_formtype=doc_formtype),
                     )
                 )
             finally:

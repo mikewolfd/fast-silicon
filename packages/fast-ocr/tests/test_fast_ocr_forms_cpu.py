@@ -426,3 +426,247 @@ def test_render_pdf_pages_guards_close_forms_when_formenv_none_or_init_fails(
     assert len(docs_seen) == 1
     assert docs_seen[0].raw is None
     assert fail_events == ["doc.init_forms(raise)", "doc.close"]
+
+
+def _native_text_stream_ops(lines: tuple[str, ...] | list[str]) -> bytes:
+    """Encode clean native Helvetica PDF text operators with >= 120 chars when given prose lines."""
+    ops = ["BT", "/F1 12 Tf", "50 720 Td"]
+    for idx, line in enumerate(lines):
+        escaped = str(line).replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        if idx > 0:
+            ops.append("0 -16 Td")
+        ops.append(f"({escaped}) Tj")
+    ops.append("ET")
+    return "\n".join(ops).encode("ascii")
+
+
+def _make_born_digital_multipage_form_pdf(
+    page_kinds: list[str],
+    *,
+    page_size: tuple[int, int] = (612, 792),
+) -> bytes:
+    """Build a born-digital zero-image PDF with rich native text plus per-page annot kinds.
+
+    Supported `page_kinds`: `"plain"`, `"link"`, `"acroform_tx"`, `"sig"`.
+    """
+    w, h = page_size
+    objects: list[bytes] = []
+
+    def add_obj(body: bytes) -> int:
+        objects.append(body)
+        return len(objects)
+
+    add_obj(b"")  # 1: Catalog
+    add_obj(b"")  # 2: Pages
+    font_num = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+
+    page_nums: list[int] = []
+    form_field_refs: list[int] = []
+    has_sig = False
+    for page_idx, kind in enumerate(page_kinds):
+        prose_lines = [
+            f"Application Section {page_idx + 1}: Certified Borrower Statement and Review Notice.",
+            "This born-digital form template contains complete printed instructions and borrower declarations.",
+            "Please inspect rendered signature boxes and interactive form fields before automated approval.",
+        ]
+        stream = _native_text_stream_ops(prose_lines)
+        content_num = add_obj(
+            f"<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"\nendstream"
+        )
+        # Reserve Page object number now so widgets can point `/P` if needed.
+        page_placeholder_idx = len(objects)
+        objects.append(b"")
+        page_num = page_placeholder_idx + 1
+        annot_refs: list[str] = []
+
+        if kind == "link":
+            link_num = add_obj(
+                b"<< /Type /Annot /Subtype /Link /Rect [50 660 220 680] "
+                b"/Border [0 0 0] /A << /S /URI /URI (https://example.org/help) >> >>"
+            )
+            annot_refs.append(f"{link_num} 0 R")
+        elif kind == "acroform_tx":
+            tx_num = add_obj(
+                f"<< /Type /Annot /Subtype /Widget /FT /Tx /T (Field{page_idx}) "
+                f"/V (APPROVED 2026) /DA (/F1 18 Tf 0 g) "
+                f"/Rect [100 500 350 560] /F 4 /P {page_num} 0 R >>".encode("ascii")
+            )
+            annot_refs.append(f"{tx_num} 0 R")
+            form_field_refs.append(tx_num)
+        elif kind == "sig":
+            has_sig = True
+            ap_stream = b"0 0 0 rg 10 10 180 40 re f"
+            ap_num = add_obj(
+                f"<< /Type /XObject /Subtype /Form /BBox [0 0 200 60] "
+                f"/Length {len(ap_stream)} >>\nstream\n".encode("ascii")
+                + ap_stream
+                + b"\nendstream"
+            )
+            sig_num = add_obj(
+                f"<< /Type /Annot /Subtype /Widget /FT /Sig /T (Sig{page_idx}) "
+                f"/Rect [100 420 300 480] /F 4 /P {page_num} 0 R /AP << /N {ap_num} 0 R >> >>".encode("ascii")
+            )
+            annot_refs.append(f"{sig_num} 0 R")
+            form_field_refs.append(sig_num)
+        elif kind != "plain":
+            raise ValueError(f"Unsupported page_kind={kind!r}")
+
+        annots_part = f" /Annots [{' '.join(annot_refs)}]" if annot_refs else ""
+        objects[page_placeholder_idx] = (
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] "
+            f"/Resources << /Font << /F1 {font_num} 0 R >> >> "
+            f"/Contents {content_num} 0 R{annots_part} >>"
+        ).encode("ascii")
+        page_nums.append(page_num)
+
+    if form_field_refs:
+        fields_str = " ".join(f"{n} 0 R" for n in form_field_refs)
+        sig_flags = " /SigFlags 3" if has_sig else ""
+        acro_num = add_obj(
+            f"<< /Fields [{fields_str}]{sig_flags} /NeedAppearances true "
+            f"/DR << /Font << /F1 {font_num} 0 R >> >> /DA (/F1 18 Tf 0 g) >>".encode("ascii")
+        )
+        objects[0] = f"<< /Type /Catalog /Pages 2 0 R /AcroForm {acro_num} 0 R >>".encode("ascii")
+    else:
+        objects[0] = b"<< /Type /Catalog /Pages 2 0 R >>"
+
+    kids = " ".join(f"{n} 0 R" for n in page_nums)
+    objects[1] = f"<< /Type /Pages /Kids [{kids}] /Count {len(page_nums)} >>".encode("ascii")
+    return _build_pdf(objects)
+
+
+class _FormTestVisionStub:
+    """Minimal AppleVisionOCR test double capturing rasterized page images."""
+
+    def __init__(self) -> None:
+        from fast_ocr.types import OCRResult, PageAnalysis
+
+        self.called_pages: list[int] = []
+        self.captured_images: dict[int, object] = {}
+        self._OCRResult = OCRResult
+        self._PageAnalysis = PageAnalysis
+
+    def recognize_image(self, _img: object, *, page_index: int = 0, output_format: str = "markdown"):
+        self.called_pages.append(int(page_index))
+        self.captured_images[int(page_index)] = _img.copy() if hasattr(_img, "copy") else _img
+        pa = self._PageAnalysis(
+            width=612,
+            height=792,
+            line_count=4,
+            char_count=200,
+            digit_ratio=0.05,
+            currency_hits=0,
+            mean_confidence=0.98,
+            low_conf_line_ratio=0.0,
+            median_line_height=0.02,
+            inferred_rotation_cw=0,
+            ink_crop_box_px=None,
+            ink_area_ratio=0.5,
+            estimated_columns=1,
+            table_score=0.0,
+            needs_vlm=False,
+            escalation_reasons=(),
+        )
+        return self._OCRResult(
+            text=f"Visual form OCR page {page_index}",
+            raw_text=f"Visual form OCR page {page_index}",
+            backend_used="apple-vision",
+            page_index=int(page_index),
+            output_format=output_format,  # type: ignore[arg-type]
+            analysis=pa,
+        )
+
+
+def test_born_digital_acroform_text_field_disqualifies_native_bypass_cpu(tmp_path: Path) -> None:
+    """Born-digital >= 80-char zero-image PDF with an AcroForm `/Tx` widget must skip Tier-0 native bypass."""
+    from fast_ocr.pipeline import FastOCR
+    from fast_ocr.preprocess import extract_native_pdf_text
+
+    pdf_path = tmp_path / "born_digital_acroform_tx.pdf"
+    pdf_path.write_bytes(_make_born_digital_multipage_form_pdf(["acroform_tx"]))
+
+    native_pages = extract_native_pdf_text(pdf_path)
+    assert len(native_pages) == 1
+    assert native_pages[0].native_char_count >= 120
+    assert native_pages[0].image_count == 0
+    assert native_pages[0].form_widget_count == 1
+
+    vision = _FormTestVisionStub()
+    with FastOCR(backend="auto", vision_ocr=vision) as pipe:
+        results = pipe.ocr_pdf(pdf_path, dpi=150)
+
+    assert len(results) == 1
+    assert results[0].backend_used != "native"
+    assert results[0].backend_used.startswith("apple-vision")
+    assert vision.called_pages == [0]
+    arr = np.asarray(vision.captured_images[0])
+    px0, py0, px1, py1 = _pdf_rect_to_px_box((100, 500, 350, 560), (612, 792), arr.shape)
+    assert int((arr.min(axis=2) < 200)[py0:py1, px0:px1].sum()) > 500
+
+
+def test_born_digital_signature_widget_disqualifies_native_bypass_cpu(tmp_path: Path) -> None:
+    """Born-digital >= 80-char zero-image PDF with a `/Sig` widget must skip Tier-0 native bypass."""
+    from fast_ocr.pipeline import FastOCR
+    from fast_ocr.preprocess import extract_native_pdf_text
+
+    pdf_path = tmp_path / "born_digital_sig.pdf"
+    pdf_path.write_bytes(_make_born_digital_multipage_form_pdf(["sig"]))
+
+    native_pages = extract_native_pdf_text(pdf_path)
+    assert len(native_pages) == 1
+    assert native_pages[0].native_char_count >= 120
+    assert native_pages[0].image_count == 0
+    assert native_pages[0].form_widget_count == 1
+
+    vision = _FormTestVisionStub()
+    with FastOCR(backend="auto", vision_ocr=vision) as pipe:
+        results = pipe.ocr_pdf(pdf_path, dpi=150)
+
+    assert len(results) == 1
+    assert results[0].backend_used != "native"
+    assert results[0].backend_used.startswith("apple-vision")
+    assert vision.called_pages == [0]
+    arr = np.asarray(vision.captured_images[0])
+    px0, py0, px1, py1 = _pdf_rect_to_px_box((100, 420, 300, 480), (612, 792), arr.shape)
+    assert int((arr.min(axis=2) < 128)[py0:py1, px0:px1].sum()) > 5_000
+
+
+def test_multipage_pdf_bypasses_link_page_and_only_rasterizes_form_widget_page_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Page 0 with `/Link` annotation stays on Tier-0 native bypass; only page 1 with `/Widget` rasterizes."""
+    from fast_ocr.pipeline import AutoOCRPipeline, FastOCR
+    from fast_ocr.preprocess import extract_native_pdf_text
+
+    pdf_path = tmp_path / "mixed_link_and_acroform.pdf"
+    pdf_path.write_bytes(_make_born_digital_multipage_form_pdf(["link", "acroform_tx"]))
+
+    native_pages = extract_native_pdf_text(pdf_path)
+    assert len(native_pages) == 2
+    assert native_pages[0].native_char_count >= 120
+    assert native_pages[0].image_count == 0
+    assert native_pages[0].form_widget_count == 0
+    assert native_pages[1].native_char_count >= 120
+    assert native_pages[1].image_count == 0
+    assert native_pages[1].form_widget_count == 1
+
+    raster_calls: list[list[int] | None] = []
+    orig_run_raster = AutoOCRPipeline._run_raster_pdf_pages
+
+    def _spy_run_raster(self, *args, **kwargs):
+        idxs = kwargs.get("page_indices")
+        raster_calls.append(list(idxs) if idxs is not None else None)
+        return orig_run_raster(self, *args, **kwargs)
+
+    monkeypatch.setattr(AutoOCRPipeline, "_run_raster_pdf_pages", _spy_run_raster)
+
+    vision = _FormTestVisionStub()
+    with FastOCR(backend="auto", vision_ocr=vision) as pipe:
+        results = pipe.ocr_pdf(pdf_path, dpi=150)
+
+    assert [r.page_index for r in results] == [0, 1]
+    assert results[0].backend_used == "native"
+    assert results[1].backend_used.startswith("apple-vision")
+    assert raster_calls == [[1]]
+    assert vision.called_pages == [1]

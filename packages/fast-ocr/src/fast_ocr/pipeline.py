@@ -2391,10 +2391,12 @@ class AutoOCRPipeline:
                     p.image_area_ratio >= _NATIVE_SCAN_IMAGE_AREA_RATIO
                     or p.max_image_area_ratio >= _NATIVE_SCAN_IMAGE_AREA_RATIO
                 )
+                has_form_widgets = int(getattr(p, "form_widget_count", 0) or 0) > 0
                 can_native_eligible = (
                     is_clean
                     and not is_dense_outlined_vector
                     and not is_full_page_scan
+                    and not has_form_widgets
                     and (
                         eff_chars >= _NATIVE_MIN_CHARS
                         or (eff_chars > 0 and p.image_count == 0 and p.path_count < _NATIVE_OUTLINED_TEXT_MAX_PATHS)
