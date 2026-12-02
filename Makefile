@@ -44,6 +44,9 @@ guard:
 	$(PYTHON) -m pytest -q packages/fast-shared/tests/test_ir_dtype_guard_cpu.py -k test_clean_pass_on_fast_repos
 
 test-cpu: hw-check
+	@set +e; \
+	rc1=0; rc2=0; rc3=0; rc4=0; \
+	echo "==> [test-cpu 1/4] core CPU suites"; \
 	$(PYTHON) -m pytest -v \
 		packages/fast-shared/tests/test_ir_dtype_guard_cpu.py \
 		packages/fast-shared/tests/test_argmax_cpu.py \
@@ -107,15 +110,30 @@ test-cpu: hw-check
 		tests/test_setup_all_cpu.py \
 		tests/test_benchmark_suites_cpu.py \
 		tests/test_leak_check_cpu.py \
-		-k "not mpp_matmul and not _gpu"
-	$(PYTHON) -m pytest -v packages/fast-shared/tests/test_prefix_tree_cpu.py
+		-k "not mpp_matmul and not _gpu"; \
+	rc1=$$?; \
+	echo "==> [test-cpu 2/4] prefix_tree CPU"; \
+	$(PYTHON) -m pytest -v packages/fast-shared/tests/test_prefix_tree_cpu.py; \
+	rc2=$$?; \
+	echo "==> [test-cpu 3/4] bge / embeddinggemma-2 / gemma4 CPU subsets"; \
 	$(PYTHON) -m pytest -v \
 		packages/fast-bge-small/tests/test_fast_bge_small.py \
 		packages/fast-embeddinggemma-2/tests/test_fast_embeddinggemma_2.py \
 		packages/fast-gemma4/tests/test_fast_gemma4.py \
 		packages/fast-gemma4/tests/test_ane_hybrid_and_writer.py \
-		-k "test_slice_ocr_pages_utf8 or _cpu"
-	$(PYTHON) -m pytest -v packages/fast-pplx/tests -m "not gpu_ane"
+		-k "test_slice_ocr_pages_utf8 or _cpu"; \
+	rc3=$$?; \
+	echo "==> [test-cpu 4/4] fast-pplx CPU"; \
+	$(PYTHON) -m pytest -v packages/fast-pplx/tests -m "not gpu_ane"; \
+	rc4=$$?; \
+	echo "=== test-cpu group summary ==="; \
+	echo "  group 1 (core CPU suites): exit $$rc1"; \
+	echo "  group 2 (prefix_tree CPU): exit $$rc2"; \
+	echo "  group 3 (bge/emb2/gemma4 _cpu): exit $$rc3"; \
+	echo "  group 4 (fast-pplx CPU): exit $$rc4"; \
+	if [ $$rc1 -ne 0 ] || [ $$rc2 -ne 0 ] || [ $$rc3 -ne 0 ] || [ $$rc4 -ne 0 ]; then \
+		exit 1; \
+	fi
 
 test-hw: hw-check
 	@for pkg in fast-shared fast-bge-small fast-embeddinggemma-2 fast-gpt-oss fast-gemma4 fast-decision-models fast-pplx fast-qwen3 fast-ocr; do \
