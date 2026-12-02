@@ -125,3 +125,35 @@ def test_select_batch_images_and_dry_run_cli_cpu(tmp_path: Path) -> None:
     assert doc["ocr_kwargs"]["table_mode"] == "html"
     assert doc["ocr_kwargs"]["deskew"] == "auto"
     assert doc["ocr_kwargs"]["latin_only"] is True
+
+
+def test_single_frame_vision_proxy_splits_batched_grids_cpu() -> None:
+    import numpy as np
+
+    mod = _load_bisect_module()
+
+    class _FakeVision:
+        spatial_merge_size = 2
+
+        def __init__(self) -> None:
+            self.seen_grids: list[list[tuple[int, int, int]]] = []
+
+        def __call__(self, pixel_values: np.ndarray, grid_thw: list[tuple[int, int, int]]) -> np.ndarray:
+            self.seen_grids.append(list(grid_thw))
+            return pixel_values[:, :2] + float(len(self.seen_grids))
+
+    fake = _FakeVision()
+    proxy = mod._SingleFrameVisionProxy(fake)
+    assert proxy.spatial_merge_size == 2
+
+    grids = [(1, 2, 2), (1, 2, 2), (1, 2, 4)]
+    total_patches = sum(t * h * w for t, h, w in grids)
+    px = np.arange(total_patches * 3, dtype=np.float32).reshape(total_patches, 3)
+
+    out = proxy(px, grids)
+    assert fake.seen_grids == [[(1, 2, 2)], [(1, 2, 2)], [(1, 2, 4)]]
+    assert proxy.single_frame_calls == 3
+    assert out.shape == (total_patches, 2)
+    assert np.allclose(out[:4], px[:4, :2] + 1.0)
+    assert np.allclose(out[4:8], px[4:8, :2] + 2.0)
+    assert np.allclose(out[8:], px[8:, :2] + 3.0)

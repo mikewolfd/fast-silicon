@@ -174,6 +174,36 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:16]
 
 
+class _SingleFrameVisionProxy:
+    """Class-level callable proxy splitting multi-grid ViT calls into single-frame calls."""
+
+    def __init__(self, vision_model: Any) -> None:
+        self._vision_model = vision_model
+        self.single_frame_calls: int = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._vision_model, name)
+
+    def __call__(self, pixel_values: Any, grid_thw: Sequence[tuple[int, int, int]]) -> Any:
+        if len(grid_thw) <= 1:
+            self.single_frame_calls += 1
+            return self._vision_model(pixel_values, grid_thw)
+        parts: list[Any] = []
+        cursor = 0
+        for g in grid_thw:
+            n_patch = int(g[0]) * int(g[1]) * int(g[2])
+            self.single_frame_calls += 1
+            parts.append(self._vision_model(pixel_values[cursor : cursor + n_patch], [g]))
+            cursor += n_patch
+        if type(parts[0]).__module__.startswith("numpy"):
+            import numpy as np
+
+            return np.concatenate(parts, axis=0)
+        import mlx.core as mx
+
+        return mx.concatenate(parts, axis=0)
+
+
 def _run_stage0_prefill_parity(
     engine: Any,
     batch_paths: Sequence[Path],
@@ -512,19 +542,26 @@ def _run_arm_batch(
     override_prefill_chunk_size: int | None = None,
 ) -> tuple[Any, list[int], float, dict[str, Any]]:
     """Run one batched `ocr_images` arm capturing exact target `generated_ids` and resolved modes."""
-    import mlx.core as mx
     import fast_ocr.ovis_engine as oe
     from fast_qwen3.gdn_kernels import resolve_gdn_state_mode
 
     orig_gdn = engine.gdn_state_mode
     orig_bmg = oe.batched_multimodal_generate
-    orig_vis_call = engine.vision_model.__call__
 
-    captured: dict[str, Any] = {"gen_ids": [], "mm_stats": {}, "resolved_kv_mode": None}
+    captured: dict[str, Any] = {
+        "gen_ids": [],
+        "mm_stats": {},
+        "resolved_kv_mode": None,
+        "single_frame_vit_calls": 0,
+    }
 
     def _wrapped_bmg(*args: Any, **kwargs: Any) -> Any:
         if override_prefill_chunk_size is not None:
             kwargs["prefill_chunk_size"] = int(override_prefill_chunk_size)
+        vit_proxy: _SingleFrameVisionProxy | None = None
+        if force_single_frame_vit and kwargs.get("vision_model") is not None:
+            vit_proxy = _SingleFrameVisionProxy(kwargs["vision_model"])
+            kwargs["vision_model"] = vit_proxy
         orig_kv_res = kwargs.get("kv_i8_resolver")
         if callable(orig_kv_res):
             def _tap_kv(b_s: int, ctx: int) -> Any:
@@ -535,23 +572,12 @@ def _run_arm_batch(
         mm_results, mm_stats = orig_bmg(*args, **kwargs)
         captured["gen_ids"] = [int(x) for x in mm_results[target_slot].generated_ids]
         captured["mm_stats"] = dict(mm_stats)
+        if vit_proxy is not None:
+            captured["single_frame_vit_calls"] = int(vit_proxy.single_frame_calls)
         return mm_results, mm_stats
-
-    def _single_frame_vis_call(pixel_values: Any, grid_thw: Sequence[tuple[int, int, int]]) -> Any:
-        if len(grid_thw) <= 1:
-            return orig_vis_call(pixel_values, grid_thw)
-        parts: list[Any] = []
-        cursor = 0
-        for g in grid_thw:
-            n_patch = int(g[0]) * int(g[1]) * int(g[2])
-            parts.append(orig_vis_call(pixel_values[cursor : cursor + n_patch], [g]))
-            cursor += n_patch
-        return mx.concatenate(parts, axis=0)
 
     engine.gdn_state_mode = gdn_state_mode
     oe.batched_multimodal_generate = _wrapped_bmg
-    if force_single_frame_vit:
-        engine.vision_model.__call__ = _single_frame_vis_call  # type: ignore[method-assign]
     t0 = time.perf_counter()
     try:
         res_list = engine.ocr_images(
@@ -574,8 +600,6 @@ def _run_arm_batch(
     finally:
         wall_s = time.perf_counter() - t0
         oe.batched_multimodal_generate = orig_bmg
-        if force_single_frame_vit:
-            engine.vision_model.__call__ = orig_vis_call  # type: ignore[method-assign]
         engine.gdn_state_mode = orig_gdn
 
     res = res_list[target_slot]
@@ -603,6 +627,7 @@ def _run_arm_batch(
         "speculative": speculative,
         "compact_active": bool(compact_active),
         "force_single_frame_vit": bool(force_single_frame_vit),
+        "single_frame_vit_calls": int(captured["single_frame_vit_calls"]),
         "wave_stats": mm_stats,
     }
     return res, gen_ids, wall_s, meta
