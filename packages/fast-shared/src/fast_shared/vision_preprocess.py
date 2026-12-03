@@ -25,6 +25,26 @@ class QwenVisionInputs:
     num_visual_tokens: int
 
 
+def ensure_rgb_white_background(image: Image.Image) -> Image.Image:
+    """Return an RGB `PIL.Image`, compositing RGBA/LA/palette transparency onto a white background."""
+    from PIL import Image as _PILImage
+
+    info = image.info or {}
+    if image.mode == "RGB" and "transparency" not in info:
+        return image
+    if "A" in image.getbands() or "transparency" in info:
+        rgba = image.convert("RGBA")
+        white_bg = _PILImage.new("RGBA", rgba.size, (255, 255, 255, 255))
+        try:
+            composited = _PILImage.alpha_composite(white_bg, rgba)
+            return composited.convert("RGB")
+        finally:
+            white_bg.close()
+            if rgba is not image:
+                rgba.close()
+    return image.convert("RGB")
+
+
 def load_image(source: str | Path | Image.Image | np.ndarray) -> Image.Image:
     """Load an image source into an EXIF-transposed RGB `PIL.Image` (lazy-imports `PIL`)."""
     from PIL import Image as _PILImage
@@ -32,17 +52,25 @@ def load_image(source: str | Path | Image.Image | np.ndarray) -> Image.Image:
 
     if isinstance(source, _PILImage.Image):
         img = _PILImageOps.exif_transpose(source)
-        return img.convert("RGB") if img.mode != "RGB" else img
+        rgb = ensure_rgb_white_background(img)
+        if img is not source and rgb is not img:
+            img.close()
+        return rgb
     if isinstance(source, np.ndarray):
         arr = source
         if arr.ndim == 2:
             arr = np.stack([arr, arr, arr], axis=-1)
-        elif arr.shape[-1] == 4:
-            arr = arr[:, :, :3]
+        elif arr.ndim == 3 and arr.shape[-1] == 4:
+            alpha = arr[..., 3:4].astype(np.float32) / 255.0
+            arr = np.round(arr[..., :3].astype(np.float32) * alpha + 255.0 * (1.0 - alpha)).clip(0, 255).astype(np.uint8)
         return _PILImage.fromarray(np.ascontiguousarray(arr, dtype=np.uint8), mode="RGB")
     with _PILImage.open(Path(source).expanduser()) as opened:
         transposed = _PILImageOps.exif_transpose(opened)
-        return transposed.convert("RGB")
+        rgb = ensure_rgb_white_background(transposed)
+        out = rgb.copy() if rgb is opened else rgb
+        if transposed is not opened and transposed is not rgb:
+            transposed.close()
+        return out
 
 
 def rotate_image_cw(image: Image.Image, degrees_cw: int) -> Image.Image:

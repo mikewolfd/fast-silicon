@@ -67,6 +67,13 @@ _MATH_SYMBOL_RE = re.compile(
     r"[=±×÷≤≥≠≈∞∑∏∫∂∇√∈∉⊂⊃∪∩→←⇒⇔∀∃αβγδεζηθλμνξπρστφχψωΓΔΘΛΞΠΣΦΨΩ^_\\]|"
     r"\b(?:sin|cos|tan|log|ln|exp|lim|sup|inf|min|max|arg|det|dim|ker)\b"
 )
+_ALGEBRAIC_EQ_RE = re.compile(
+    r"(?<![A-Za-z0-9_/:?&])"
+    r"(?:\([A-Za-z0-9+\-*/,\s]{1,10}\)[A-Za-z0-9']*|[A-Za-z]{1,2}[0-9']{0,2})"
+    r"\s*=\s*"
+    r"[-+]?(?:\[[^\]]{1,12}\]|[A-Za-z0-9(\\][A-Za-z0-9_^\[\]()+\-*/']{0,12})"
+    r"(?![A-Za-z]{4,})"
+)
 
 
 def _same_line(box_a: list[float], box_b: list[float]) -> bool:
@@ -737,6 +744,10 @@ def analyze_page_from_lines(
     confs = [float(ln.confidence) for ln in lines]
     mean_conf = float(np.mean(confs)) if confs else 0.0
     low_conf_ratio = (sum(1 for c in confs if c < 0.75) / max(1, len(confs))) if confs else 0.0
+    catastrophic_low_conf = any(
+        float(ln.confidence) <= 0.50 and len(re.sub(r"\s+", "", ln.text)) >= 16
+        for ln in lines
+    )
     heights = [ln.box.height for ln in lines if ln.box.height > 0.0]
     med_h = float(np.median(heights)) if heights else 0.0
 
@@ -752,17 +763,19 @@ def analyze_page_from_lines(
     estimated_columns = 1
     multi_cell_bands = 0
     formula_bands = 0
+    equation_bands = 0
     total_math_hits = 0
 
-    def _accumulate_band(band: Sequence[OCRLine]) -> tuple[bool, int]:
+    def _accumulate_band(band: Sequence[OCRLine]) -> tuple[bool, int, int]:
         band_txt = " ".join(c.text.strip() for c in band if c.text.strip())
         m_hits = len(_MATH_SYMBOL_RE.findall(band_txt))
+        eq_hits = len(_ALGEBRAIC_EQ_RE.findall(band_txt))
         is_formula = False
         if band_txt:
             b_conf = float(np.mean([float(c.confidence) for c in band]))
             if m_hits >= 3 or (m_hits >= 1 and b_conf < 0.72):
                 is_formula = True
-        return is_formula, m_hits
+        return is_formula, m_hits, eq_hits
 
     if len(layout_lines) >= 6:
         # Count distinct horizontal bands that contain multiple horizontally separated detections
@@ -775,10 +788,12 @@ def analyze_page_from_lines(
             if not cur_band or abs(cy - 0.5 * (cur_band[0].box.y0 + cur_band[0].box.y1)) <= band_tol:
                 cur_band.append(ln)
             else:
-                is_f, m_hits = _accumulate_band(cur_band)
+                is_f, m_hits, eq_hits = _accumulate_band(cur_band)
                 total_math_hits += m_hits
                 if is_f:
                     formula_bands += 1
+                if eq_hits >= 1:
+                    equation_bands += 1
                 if len(cur_band) >= 2:
                     # Check distinct non-overlapping x intervals
                     cur_sorted = sorted(cur_band, key=lambda c: c.box.x0)
@@ -792,10 +807,12 @@ def analyze_page_from_lines(
                         max_cells_in_band = max(max_cells_in_band, sep)
                 cur_band = [ln]
         if cur_band:
-            is_f, m_hits = _accumulate_band(cur_band)
+            is_f, m_hits, eq_hits = _accumulate_band(cur_band)
             total_math_hits += m_hits
             if is_f:
                 formula_bands += 1
+            if eq_hits >= 1:
+                equation_bands += 1
         if len(cur_band) >= 2:
             cur_sorted = sorted(cur_band, key=lambda c: c.box.x0)
             sep = sum(
@@ -810,10 +827,12 @@ def analyze_page_from_lines(
         table_score = min(1.0, (multi_cell_bands / 6.0) * 0.6 + min(1.0, currency_hits / 8.0) * 0.4)
     else:
         for ln in layout_lines:
-            is_f, m_hits = _accumulate_band((ln,))
+            is_f, m_hits, eq_hits = _accumulate_band((ln,))
             total_math_hits += m_hits
             if is_f:
                 formula_bands += 1
+            if eq_hits >= 1:
+                equation_bands += 1
         table_score = 0.0
 
     crop_box = detect_ink_bbox(image) if image is not None else None
@@ -835,9 +854,14 @@ def analyze_page_from_lines(
         reasons.append("two_column_layout")
     if digit_ratio >= 0.28 and n_lines >= 10:
         reasons.append("high_digit_density")
-    if low_conf_ratio >= 0.20 and n_lines >= 5:
+    if (low_conf_ratio >= 0.20 and n_lines >= 5) or (catastrophic_low_conf and n_lines >= 5):
         reasons.append("low_vision_confidence")
-    if formula_bands >= 2 or (formula_bands >= 1 and total_math_hits >= 4):
+    if (
+        formula_bands >= 2
+        or (formula_bands >= 1 and total_math_hits >= 4)
+        or equation_bands >= 3
+        or (equation_bands >= 2 and total_math_hits >= 4)
+    ):
         reasons.append("formula_or_math")
     if (
         width > 0

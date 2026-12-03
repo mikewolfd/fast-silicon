@@ -39,6 +39,7 @@ from .preprocess import (
     RenderedPDFPage,
     _is_standalone_page_number_line,
     check_text_hygiene,
+    ensure_rgb_white_background,
     extract_native_pdf_text,
     extract_pdf_horizontal_dividers,
     load_image,
@@ -58,6 +59,7 @@ from .region_router import (
     _row_is_formula_like,
     _row_is_table_like,
     analyze_digital_pdf_splice,
+    compute_adaptive_upscale_dpi,
     extract_escalation_regions,
     merge_region_markdown,
 )
@@ -306,7 +308,7 @@ def _write_source_to_shm_slot(
         except Exception:
             exif_orient = 1
         transposed = ImageOps.exif_transpose(src) if exif_orient != 1 else src
-        rgb_im = transposed.convert("RGB") if transposed.mode != "RGB" else transposed
+        rgb_im = ensure_rgb_white_background(transposed)
         try:
             w, h = int(rgb_im.width), int(rgb_im.height)
             nbytes = w * h * 3
@@ -350,6 +352,36 @@ def _get_worker_ocr(
     return ocr
 
 
+def _decode_bytes_to_rgb_white(raw_bytes: bytes) -> Image.Image:
+    """Decode encoded image bytes with EXIF orientation and white-background transparency compositing."""
+    with io.BytesIO(raw_bytes) as bio, Image.open(bio) as opened:
+        transposed = ImageOps.exif_transpose(opened)
+        rgb = ensure_rgb_white_background(transposed)
+        out = rgb.copy() if rgb is opened else rgb
+        if transposed is not opened and transposed is not rgb:
+            transposed.close()
+        return out
+
+
+def _open_bytes_for_vision(
+    ocr: AppleVisionOCR,
+    raw_bytes: bytes,
+    *,
+    page_index: int,
+    output_format: OutputFormat,
+) -> OCRResult:
+    with io.BytesIO(raw_bytes) as bio, Image.open(bio) as opened:
+        transposed = ImageOps.exif_transpose(opened)
+        pil_im = ensure_rgb_white_background(transposed)
+        try:
+            return ocr.recognize_image(pil_im, page_index=int(page_index), output_format=output_format)
+        finally:
+            if pil_im is not transposed:
+                pil_im.close()
+            if transposed is not opened:
+                transposed.close()
+
+
 def _recognize_vision_shm_item(
     args: tuple[str, int, bool, tuple[str, ...], bool, int, OutputFormat, int, Any, tuple[str, ...]],
 ) -> OCRResult:
@@ -388,28 +420,10 @@ def _recognize_vision_shm_item(
         finally:
             mv.release()
             del mv
-        with io.BytesIO(raw) as bio, Image.open(bio) as opened:
-            transposed = ImageOps.exif_transpose(opened)
-            pil_im = transposed.convert("RGB") if transposed.mode != "RGB" else transposed
-            try:
-                return ocr.recognize_image(pil_im, page_index=int(page_idx), output_format=output_format)
-            finally:
-                if pil_im is not transposed:
-                    pil_im.close()
-                if transposed is not opened:
-                    transposed.close()
+        return _open_bytes_for_vision(ocr, raw, page_index=int(page_idx), output_format=output_format)
     if kind == "bytes":
         _, raw = item
-        with io.BytesIO(raw) as bio, Image.open(bio) as opened:
-            transposed = ImageOps.exif_transpose(opened)
-            pil_im = transposed.convert("RGB") if transposed.mode != "RGB" else transposed
-            try:
-                return ocr.recognize_image(pil_im, page_index=int(page_idx), output_format=output_format)
-            finally:
-                if pil_im is not transposed:
-                    pil_im.close()
-                if transposed is not opened:
-                    transposed.close()
+        return _open_bytes_for_vision(ocr, raw, page_index=int(page_idx), output_format=output_format)
     if kind == "path":
         _, path_str = item
         return ocr.recognize_image(path_str, page_index=int(page_idx), output_format=output_format)
@@ -570,16 +584,7 @@ def _recognize_vision_worker_chunk(
             finally:
                 pil_im.close()
         elif isinstance(item, (bytes, bytearray, memoryview)):
-            with io.BytesIO(bytes(item)) as bio, Image.open(bio) as opened:
-                transposed = ImageOps.exif_transpose(opened)
-                pil_im = transposed.convert("RGB") if transposed.mode != "RGB" else transposed
-                try:
-                    results.append(ocr.recognize_image(pil_im, page_index=page_idx, output_format=output_format))
-                finally:
-                    if pil_im is not transposed:
-                        pil_im.close()
-                    if transposed is not opened:
-                        transposed.close()
+            results.append(_open_bytes_for_vision(ocr, bytes(item), page_index=page_idx, output_format=output_format))
         else:
             results.append(ocr.recognize_image(item, page_index=page_idx, output_format=output_format))
     return results
@@ -658,20 +663,14 @@ def run_vision_batch_parallel(
         elif isinstance(src, (bytes, bytearray, memoryview)):
             payloads.append(bytes(src))
         elif isinstance(src, np.ndarray):
-            arr = np.asarray(src)
-            if arr.dtype != np.uint8:
-                arr = np.clip(arr, 0, 255).astype(np.uint8)
-            pil_im = Image.fromarray(arr)
-            rgb_im = pil_im.convert("RGB") if pil_im.mode != "RGB" else pil_im
+            pil_im = load_image(src)
             try:
-                payloads.append(("rgb", rgb_im.tobytes(), int(rgb_im.width), int(rgb_im.height)))
+                payloads.append(("rgb", pil_im.tobytes(), int(pil_im.width), int(pil_im.height)))
             finally:
-                if rgb_im is not pil_im:
-                    rgb_im.close()
                 pil_im.close()
         elif isinstance(src, Image.Image):
             transposed = ImageOps.exif_transpose(src)
-            rgb_im = transposed.convert("RGB") if transposed.mode != "RGB" else transposed
+            rgb_im = ensure_rgb_white_background(transposed)
             try:
                 payloads.append(("rgb", rgb_im.tobytes(), int(rgb_im.width), int(rgb_im.height)))
             finally:
@@ -1727,12 +1726,7 @@ class AutoOCRPipeline:
             )
 
         # If deskew is active (`auto` or `on`) in `auto` mode, run once upfront so ANE Vision and VLM share identical coordinates.
-        deskew_active = self.deskew != "off"
-        eff_sources: Sequence[Any] = (
-            [self._maybe_deskew_source(src)[0] for src in sources] if deskew_active else sources
-        )
-        if self.normalize_faded_scans:
-            eff_sources = [self._maybe_normalize_faded_source(src)[0] for src in eff_sources]
+        eff_sources, deskew_active = self._prepare_auto_images(sources)
 
         # `auto` mode: pipeline ANE Vision pre-analysis of batch `k + 1` while VLM runs escalated pages of batch `k`
         batches: list[tuple[Sequence[Any], list[int]]] = [
@@ -2094,6 +2088,100 @@ class AutoOCRPipeline:
             out[pos] = replace(new_r, timings=merged_timings, metadata=meta)
         return out
 
+    def _prepare_auto_images(
+        self,
+        sources: Sequence[str | Path | Image.Image | np.ndarray],
+    ) -> tuple[list[str | Path | Image.Image | np.ndarray], bool]:
+        """Apply configured upfront deskew and faded-scan normalization once before Vision/VLM."""
+        deskew_active = self.deskew != "off"
+        eff: list[Any] = (
+            [self._maybe_deskew_source(src)[0] for src in sources] if deskew_active else list(sources)
+        )
+        if self.normalize_faded_scans:
+            eff = [self._maybe_normalize_faded_source(src)[0] for src in eff]
+        return eff, deskew_active
+
+    def _apply_adaptive_pdf_upscale(
+        self,
+        pdf_path: str | Path,
+        imgs: list[Any],
+        idxs: Sequence[int],
+        vis_results: list[OCRResult],
+        *,
+        base_dpi: int,
+        output_format: OutputFormat,
+        max_pixels: int | None,
+        apply_pre_filters: bool,
+    ) -> tuple[list[Any], list[OCRResult], dict[int, int], dict[int, float]]:
+        """Re-render only escalated tiny-print dense PDF pages at adaptive high DPI and refresh Vision."""
+        out_imgs = list(imgs)
+        out_vis = list(vis_results)
+        upscale_dpis: dict[int, int] = {}
+        extra_ms_by_idx: dict[int, float] = {}
+        if not self.adaptive_resolution:
+            return out_imgs, out_vis, upscale_dpis, extra_ms_by_idx
+
+        px_budget = min(int(max_pixels), 3_145_728) if max_pixels is not None else 3_145_728
+        for pos, (im, idx, v_res) in enumerate(zip(out_imgs, idxs, out_vis)):
+            an = getattr(v_res, "analysis", None)
+            if an is None or not getattr(an, "needs_vlm", False):
+                continue
+            if not hasattr(im, "size"):
+                continue
+            up_dpi = compute_adaptive_upscale_dpi(
+                an,
+                im.size,
+                base_dpi=int(base_dpi),
+                max_pixels=px_budget,
+            )
+            if up_dpi is None:
+                continue
+            hi_im_list, _hi_idxs, up_ren_ms = self._render_pdf_subset(
+                pdf_path,
+                dpi=int(up_dpi),
+                page_indices=[int(idx)],
+                max_pixels=max_pixels,
+            )
+            if not hi_im_list:
+                continue
+            hi_im = hi_im_list[0]
+            if apply_pre_filters:
+                hi_list, _ = self._prepare_auto_images([hi_im])
+                hi_im = hi_list[0]
+            refreshed = self._run_vision_batch(
+                [hi_im],
+                [int(idx)],
+                output_format=output_format,
+                apply_deskew=False if apply_pre_filters else True,
+            )
+            out_imgs[pos] = hi_im
+            if refreshed:
+                out_vis[pos] = refreshed[0]
+            upscale_dpis[int(idx)] = int(up_dpi)
+            extra_ms_by_idx[int(idx)] = float(up_ren_ms)
+        return out_imgs, out_vis, upscale_dpis, extra_ms_by_idx
+
+    @staticmethod
+    def _attach_upscale_metadata(
+        results: Sequence[OCRResult],
+        *,
+        base_dpi: int,
+        upscale_dpis: Mapping[int, int],
+    ) -> list[OCRResult]:
+        if not upscale_dpis:
+            return list(results)
+        out: list[OCRResult] = []
+        for r in results:
+            up = upscale_dpis.get(int(r.page_index))
+            if up is None:
+                out.append(r)
+                continue
+            meta = dict(r.metadata)
+            meta["adaptive_upscale_dpi"] = int(up)
+            meta["adaptive_base_dpi"] = int(base_dpi)
+            out.append(replace(r, metadata=meta))
+        return out
+
     def _run_raster_pdf_pages(
         self,
         pdf_path: str | Path,
@@ -2121,14 +2209,50 @@ class AutoOCRPipeline:
             )
             if not imgs:
                 return []
-            ocr_outs = self.ocr_images(
-                imgs,
-                page_indices=img_idxs,
-                output_format=output_format,
-                table_mode=table_mode,
-                batch_size=batch_size,
-                native_pdf_texts=native_pdf_texts,
-            )
+            if self.backend == "auto" and self.adaptive_resolution:
+                eff_imgs, deskew_active = self._prepare_auto_images(imgs)
+                vis_results = self._run_vision_batch(
+                    eff_imgs,
+                    img_idxs,
+                    output_format=output_format,
+                    apply_deskew=False,
+                )
+                eff_imgs, vis_results, upscale_dpis, extra_ms = self._apply_adaptive_pdf_upscale(
+                    pdf_path,
+                    eff_imgs,
+                    img_idxs,
+                    vis_results,
+                    base_dpi=int(dpi),
+                    output_format=output_format,
+                    max_pixels=max_pixels,
+                    apply_pre_filters=True,
+                )
+                bs = max(1, int(batch_size))
+                ocr_outs: list[OCRResult] = []
+                for start in range(0, len(eff_imgs), bs):
+                    ocr_outs.extend(
+                        self._resolve_auto_batch(
+                            eff_imgs[start : start + bs],
+                            img_idxs[start : start + bs],
+                            vis_results[start : start + bs],
+                            output_format=output_format,
+                            table_mode=table_mode,
+                            batch_size=bs,
+                            native_pdf_texts=native_pdf_texts,
+                            deskew_already_applied=deskew_active,
+                        )
+                    )
+                ocr_outs = self._attach_upscale_metadata(ocr_outs, base_dpi=int(dpi), upscale_dpis=upscale_dpis)
+            else:
+                extra_ms = {}
+                ocr_outs = self.ocr_images(
+                    imgs,
+                    page_indices=img_idxs,
+                    output_format=output_format,
+                    table_mode=table_mode,
+                    batch_size=batch_size,
+                    native_pdf_texts=native_pdf_texts,
+                )
             ocr_outs = self._maybe_escalate_low_confidence_pdf_pages(
                 pdf_path,
                 ocr_outs,
@@ -2139,7 +2263,10 @@ class AutoOCRPipeline:
                 max_pixels=max_pixels,
                 native_pdf_texts=native_pdf_texts,
             )
-            return [self._fold_pdf_overhead(r, preprocess_extra_ms=per_page_ren) for r in ocr_outs]
+            return [
+                self._fold_pdf_overhead(r, preprocess_extra_ms=per_page_ren + extra_ms.get(int(r.page_index), 0.0))
+                for r in ocr_outs
+            ]
 
         # Two-stage ANE triage: render non-native pages at `triage_dpi` first, and re-render only escalated pages at `dpi`.
         low_imgs, low_idxs, per_page_low = self._render_pdf_subset(
@@ -2198,6 +2325,16 @@ class AutoOCRPipeline:
                 )
                 for p_e, hi_r in zip(refresh_pos, refreshed):
                     esc_vis[p_e] = hi_r
+            hi_imgs, esc_vis, upscale_dpis, extra_hi_ms = self._apply_adaptive_pdf_upscale(
+                pdf_path,
+                hi_imgs,
+                hi_idxs,
+                esc_vis,
+                base_dpi=int(dpi),
+                output_format=output_format,
+                max_pixels=max_pixels,
+                apply_pre_filters=False,
+            )
             bs = max(1, int(batch_size))
             chunk_outs = self._dispatch_escalated_vlm(
                 hi_imgs,
@@ -2208,6 +2345,7 @@ class AutoOCRPipeline:
                 batch_size=bs,
                 native_pdf_texts=native_pdf_texts,
             )
+            chunk_outs = self._attach_upscale_metadata(chunk_outs, base_dpi=int(dpi), upscale_dpis=upscale_dpis)
             chunk_outs = self._maybe_escalate_low_confidence_pdf_pages(
                 pdf_path,
                 chunk_outs,
@@ -2221,7 +2359,7 @@ class AutoOCRPipeline:
             for res in chunk_outs:
                 by_page[res.page_index] = self._fold_pdf_overhead(
                     res,
-                    preprocess_extra_ms=per_page_low + per_page_hi,
+                    preprocess_extra_ms=per_page_low + per_page_hi + extra_hi_ms.get(int(res.page_index), 0.0),
                     triage_dpi=eff_triage,
                 )
 
@@ -2764,8 +2902,7 @@ class AutoOCRPipeline:
                         try:
                             if isinstance(raw_val, dict):
                                 if raw_val.get("bytes") is not None:
-                                    with io.BytesIO(bytes(raw_val["bytes"])) as bio, Image.open(bio) as im:
-                                        rgb = ImageOps.exif_transpose(im).convert("RGB")
+                                    rgb = _decode_bytes_to_rgb_white(bytes(raw_val["bytes"]))
                                     opened_images.append(rgb)
                                     img_src: Image.Image | Path = rgb
                                 elif raw_val.get("path"):
@@ -2773,8 +2910,7 @@ class AutoOCRPipeline:
                                 else:
                                     raise ValueError(f"Unsupported image dict at row {r_idx}: keys={list(raw_val)}")
                             elif isinstance(raw_val, (bytes, bytearray, memoryview)):
-                                with io.BytesIO(bytes(raw_val)) as bio, Image.open(bio) as im:
-                                    rgb = ImageOps.exif_transpose(im).convert("RGB")
+                                rgb = _decode_bytes_to_rgb_white(bytes(raw_val))
                                 opened_images.append(rgb)
                                 img_src = rgb
                             else:

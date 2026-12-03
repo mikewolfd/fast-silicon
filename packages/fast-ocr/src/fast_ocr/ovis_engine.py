@@ -86,6 +86,7 @@ from .region_router import (
     REGION_CROP_MIN_PIXELS,
     build_ordered_pld_corpus,
     compute_adaptive_max_pixels,
+    compute_adaptive_min_pixels,
 )
 from .types import (
     LogprobConfidence,
@@ -995,15 +996,8 @@ class FastOvisOCREngine:
         if do_crop:
             img, crop_box = crop_to_ink(img, pad_px=self.crop_pad_px)
 
-        eff_min_pixels = _resolve_ovis_min_pixels(
-            img.size,
-            min_pixels=min_pixels,
-            max_pixels=max_pixels,
-            output_format=fmt,
-            schema=schema,
-        )
         if max_pixels is not None:
-            eff_max_pixels = max(eff_min_pixels, int(max_pixels))
+            eff_max_pixels = max(65_536 if min_pixels is None else max(1024, int(min_pixels)), int(max_pixels))
         elif do_adaptive and vision_res is not None and vision_res.analysis is not None:
             eff_max_pixels = compute_adaptive_max_pixels(
                 vision_res.analysis,
@@ -1013,6 +1007,31 @@ class FastOvisOCREngine:
             )
         else:
             eff_max_pixels = 16_777_216
+
+        eff_min_pixels = _resolve_ovis_min_pixels(
+            img.size,
+            min_pixels=min_pixels,
+            max_pixels=max_pixels,
+            output_format=fmt,
+            schema=schema,
+        )
+        if (
+            do_adaptive
+            and min_pixels is None
+            and max_pixels is None
+            and fmt == "markdown"
+            and schema is None
+            and vision_res is not None
+            and vision_res.analysis is not None
+        ):
+            up_min = compute_adaptive_min_pixels(
+                vision_res.analysis,
+                oriented_img.size,
+                max_pixels=eff_max_pixels,
+            )
+            if up_min is not None:
+                eff_min_pixels = max(eff_min_pixels, min(eff_max_pixels, up_min))
+        eff_max_pixels = max(eff_min_pixels, eff_max_pixels)
 
         if eff_min_pixels == 65_536 and eff_max_pixels == 16_777_216:
             vi = build_qwen_vision_inputs(img)
@@ -2748,16 +2767,32 @@ class FastOvisOCREngine:
 
         eff_min_px_per_item = min_px_per_item
         if min_px_scalar is None and min_px_per_item is None:
-            auto_mins = [
-                _resolve_ovis_min_pixels(
+            auto_mins: list[int] = []
+            for i in range(n_items):
+                base_min_i = _resolve_ovis_min_pixels(
                     proc_imgs[i].size,
                     min_pixels=None,
                     max_pixels=_item_max_px(i),
                     output_format=fmt,
                     schema=schema_seq[i],
                 )
-                for i in range(n_items)
-            ]
+                if (
+                    do_adaptive
+                    and _item_max_px(i) is None
+                    and fmt == "markdown"
+                    and schema_seq[i] is None
+                    and pre_seq[i] is not None
+                    and pre_seq[i].analysis is not None
+                ):
+                    item_cap = adaptive_caps[i] if adaptive_caps[i] is not None else eff_max_pixels
+                    up_min = compute_adaptive_min_pixels(
+                        pre_seq[i].analysis,
+                        oriented_imgs[i].size,
+                        max_pixels=item_cap,
+                    )
+                    if up_min is not None:
+                        base_min_i = max(base_min_i, min(item_cap, up_min))
+                auto_mins.append(base_min_i)
             if any(m != eff_min_pixels for m in auto_mins):
                 eff_min_px_per_item = auto_mins
 

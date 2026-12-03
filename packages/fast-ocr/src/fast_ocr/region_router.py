@@ -170,6 +170,92 @@ def compute_adaptive_max_pixels(
     return max(int(min_max_pixels), min(eff_cap, target_px))
 
 
+def _compute_adaptive_upscale_factor(
+    analysis: PageAnalysis | None,
+    image_size: tuple[int, int],
+    *,
+    target_line_height_px: float,
+    trigger_line_height_px: float,
+    min_lines: int,
+    max_pixels: int,
+    max_ratio: float | None = None,
+) -> float | None:
+    """Return multiplicative linear scale factor > 1.0 for tiny-print dense pages, else `None`."""
+    w, h = int(image_size[0]), int(image_size[1])
+    if w <= 0 or h <= 0 or analysis is None:
+        return None
+    line_count = int(getattr(analysis, "line_count", 0) or 0)
+    med_lh = float(getattr(analysis, "median_line_height", 0.0) or 0.0)
+    rot_cw = int(getattr(analysis, "inferred_rotation_cw", 0) or 0)
+    if line_count < int(min_lines) or med_lh <= 0.0 or (rot_cw % 180) != 0:
+        return None
+    area = w * h
+    if area >= int(max_pixels):
+        return None
+    line_h_px = med_lh * float(h)
+    if line_h_px >= float(trigger_line_height_px):
+        return None
+    s_lh = float(target_line_height_px) / max(1.0, line_h_px)
+    s_px = math.sqrt(float(max_pixels) / float(area))
+    scale = min(s_lh, s_px)
+    if max_ratio is not None:
+        scale = min(scale, float(max_ratio))
+    return scale if scale > 1.0 else None
+
+
+def compute_adaptive_upscale_dpi(
+    analysis: PageAnalysis | None,
+    image_size: tuple[int, int],
+    *,
+    base_dpi: int,
+    target_line_height_px: float = 24.0,
+    trigger_line_height_px: float = 18.0,
+    min_lines: int = 40,
+    max_dpi: int = 360,
+    max_pixels: int = 3_145_728,
+) -> int | None:
+    """Compute upward PDF render DPI for tiny-print dense pages (fine-route analog), else `None`."""
+    if int(base_dpi) <= 0 or int(base_dpi) >= int(max_dpi):
+        return None
+    scale = _compute_adaptive_upscale_factor(
+        analysis,
+        image_size,
+        target_line_height_px=target_line_height_px,
+        trigger_line_height_px=trigger_line_height_px,
+        min_lines=min_lines,
+        max_pixels=max_pixels,
+        max_ratio=float(max_dpi) / float(base_dpi),
+    )
+    if scale is None:
+        return None
+    target_dpi = int(round(float(base_dpi) * scale))
+    return target_dpi if target_dpi >= int(base_dpi) + 30 else None
+
+
+def compute_adaptive_min_pixels(
+    analysis: PageAnalysis | None,
+    image_size: tuple[int, int],
+    *,
+    target_line_height_px: float = 24.0,
+    trigger_line_height_px: float = 18.0,
+    min_lines: int = 40,
+    max_pixels: int = 3_145_728,
+) -> int | None:
+    """Compute upward `min_pixels` target for tiny-print dense raster scans (fine-route analog), else `None`."""
+    scale = _compute_adaptive_upscale_factor(
+        analysis,
+        image_size,
+        target_line_height_px=target_line_height_px,
+        trigger_line_height_px=trigger_line_height_px,
+        min_lines=min_lines,
+        max_pixels=max_pixels,
+    )
+    if scale is None or scale < 1.20:
+        return None
+    w, h = int(image_size[0]), int(image_size[1])
+    return min(int(max_pixels), int(round((float(w) * scale) * (float(h) * scale))))
+
+
 def estimate_visual_tokens(
     image_size: tuple[int, int],
     *,

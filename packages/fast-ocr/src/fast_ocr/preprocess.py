@@ -16,6 +16,7 @@ from fast_shared.vision_preprocess import (
     build_qwen_vision_inputs,
     crop_to_ink,
     detect_ink_bbox,
+    ensure_rgb_white_background,
     load_image,
     rotate_image_cw,
     smart_resize_qwen,
@@ -2002,7 +2003,13 @@ def render_pdf_pages(
                 )
                 bmp = page.render(scale=float(eff_dpi) / 72.0, rotation=0, may_draw_forms=True)
                 try:
-                    pil_img = bmp.to_pil().convert("RGB")
+                    raw_pil = bmp.to_pil()
+                    try:
+                        pil_img = ensure_rgb_white_background(raw_pil)
+                        if pil_img is raw_pil:
+                            pil_img = raw_pil.copy()
+                    finally:
+                        raw_pil.close()
                 finally:
                     bmp.close()
                 out.append(
