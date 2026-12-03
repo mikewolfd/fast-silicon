@@ -78,7 +78,7 @@ from .types import (
 
 _VALID_BACKENDS = frozenset({"apple-vision", "ovis", "auto"})
 _VALID_OUTPUT_FORMATS = frozenset({"markdown", "raw", "text"})
-_VALID_TABLE_MODES = frozenset({"gfm", "html"})
+_VALID_TABLE_MODES = frozenset({"gfm", "html", "hybrid"})
 _VALID_SPECULATIVE_MODES = frozenset({"auto", "off", "self", "vision+self"})
 _VALID_LEVELS = frozenset({"accurate", "fast"})
 
@@ -1433,7 +1433,7 @@ class AutoOCRPipeline:
         for pos, page_idx, v_res, rot_cw, segs, start_c, end_c in page_plans:
             sub = crop_results[start_c:end_c]
             merged = merge_region_markdown(segs, [r.text for r in sub], table_mode=table_mode)
-            validation = validate_markdown(merged, allow_html_tables=(table_mode == "html"))
+            validation = validate_markdown(merged, allow_html_tables=(table_mode in ("html", "hybrid")))
             vis_ms = float(v_res.timings.apple_vision_ms)
             prep_ms = sum(float(r.timings.preprocess_ms) for r in sub)
             vit_ms = sum(float(r.timings.vit_ms) for r in sub)
@@ -1564,7 +1564,7 @@ class AutoOCRPipeline:
             sub = crop_results[start_c:end_c]
             t_post0 = time.perf_counter()
             merged = merge_region_markdown(segs, [r.text for r in sub], table_mode=table_mode)
-            validation = validate_markdown(merged, allow_html_tables=(table_mode == "html"))
+            validation = validate_markdown(merged, allow_html_tables=(table_mode in ("html", "hybrid")))
             post_ms = (time.perf_counter() - t_post0) * 1000.0 + sum(float(r.timings.postprocess_ms) for r in sub)
             prep_ms = inspect_ms_per_page + per_page_render + sum(float(r.timings.preprocess_ms) for r in sub)
             vit_ms = sum(float(r.timings.vit_ms) for r in sub)
@@ -1912,7 +1912,7 @@ class AutoOCRPipeline:
             rendered = _format_native_pdf_markdown(raw_text, table_mode=table_mode)
             if self.strip_headers_footers and len([ln for ln in rendered.splitlines() if ln.strip()]) >= 2:
                 rendered = strip_running_headers_footers(rendered, vision_lines=ordered_lines)
-            validation = validate_markdown(rendered, allow_html_tables=(table_mode == "html"))
+            validation = validate_markdown(rendered, allow_html_tables=(table_mode in ("html", "hybrid")))
         else:
             rendered = raw_text
         post_ms = (time.perf_counter() - t0) * 1000.0
@@ -2392,7 +2392,7 @@ class AutoOCRPipeline:
                 if new_txt != res.text:
                     meta = dict(res.metadata)
                     meta["multipage_hf_stripped"] = True
-                    val = validate_markdown(new_txt, allow_html_tables=(table_mode == "html"))
+                    val = validate_markdown(new_txt, allow_html_tables=(table_mode in ("html", "hybrid")))
                     out[pos] = replace(res, text=new_txt, markdown_validation=val, metadata=meta)
 
         # 2. Opt-in structural PDF packet boundary detection (zero MLX, fail-safe PDFium divider scan)

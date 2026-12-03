@@ -45,7 +45,12 @@ from fast_qwen3.multimodal_batch import (
 from fast_qwen3.tokenizer import ENDOFTEXT, IM_END, IM_START, THINK_CLOSE, THINK_OPEN, FastQwen3Tokenizer, QwenVocabRemapper
 
 from .apple_vision import AppleVisionOCR, deskew_document_image, normalize_deskew_mode
-from .markdown_struct import DynamicTableRowGrammar, canonicalize_markdown, validate_markdown
+from .markdown_struct import (
+    DynamicTableRowGrammar,
+    canonicalize_markdown,
+    extract_and_strip_bbox_img_tags,
+    validate_markdown,
+)
 from .mrope import compute_mrope_positions, precompute_mrope_trig
 from .numeric_recovery import (
     align_json_values_to_lines,
@@ -91,6 +96,7 @@ from .region_router import (
 from .types import (
     LogprobConfidence,
     MarkdownTableMode,
+    MarkdownValidation,
     OCRResult,
     OCRTimings,
     OutputFormat,
@@ -166,6 +172,32 @@ def _attach_row_alignment_qa(
         "vision_anchored": bool(vision_res is not None and vision_res.lines),
         "issues": [iss.to_dict() for iss in drift_issues],
     }
+
+
+def _render_postprocessed_markdown(
+    raw_text: str,
+    *,
+    table_mode: MarkdownTableMode,
+    strip_headers_footers: bool,
+    vision_res: OCRResult | None,
+    rot_cw: int,
+) -> tuple[str, list[dict[str, Any]], MarkdownValidation]:
+    """Canonicalize VLM output, extract figure bboxes before HF stripping, strip edge furniture, and validate."""
+    rendered = canonicalize_markdown(raw_text, table_mode=table_mode)
+    rendered, figure_boxes = extract_and_strip_bbox_img_tags(rendered)
+    if strip_headers_footers:
+        hf_rot = (
+            ((int(rot_cw) - int(vision_res.rotation_applied_cw)) % 360)
+            if vision_res is not None
+            else 0
+        )
+        rendered = strip_running_headers_footers(
+            rendered,
+            vision_lines=(vision_res.lines if vision_res is not None else None),
+            line_rotation_cw=hf_rot,
+        )
+    validation = validate_markdown(rendered, allow_html_tables=(table_mode in ("html", "hybrid")))
+    return rendered, figure_boxes, validation
 
 
 def _languages_use_latin_only(languages: Sequence[str] | None) -> bool:
@@ -1770,16 +1802,15 @@ class FastOvisOCREngine:
         raw_text = self.tokenizer.decode(gen_ids, skip_special_tokens=True)
         validation = None
         table_qa_rec_meta: dict[str, Any] | None = None
+        figure_boxes: list[dict[str, Any]] = []
         if fmt == "markdown" and schema is None:
-            rendered = canonicalize_markdown(raw_text, table_mode=tmode)
-            if do_strip_hf:
-                hf_rot = ((int(rot_cw) - int(vision_res.rotation_applied_cw)) % 360) if vision_res is not None else 0
-                rendered = strip_running_headers_footers(
-                    rendered,
-                    vision_lines=(vision_res.lines if vision_res is not None else None),
-                    line_rotation_cw=hf_rot,
-                )
-            validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
+            rendered, figure_boxes, validation = _render_postprocessed_markdown(
+                raw_text,
+                table_mode=tmode,
+                strip_headers_footers=do_strip_hf,
+                vision_res=vision_res,
+                rot_cw=rot_cw,
+            )
         else:
             rendered = raw_text
         conf_summary = conf_session.finish() if conf_session is not None else None
@@ -1827,7 +1858,7 @@ class FastOvisOCREngine:
                     decode_tps = total_gen / (decode_ms / 1000.0)
                 if c_res.finish_reason == "stop":
                     hit_eos = True
-                validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
+                validation = validate_markdown(rendered, allow_html_tables=(tmode in ("html", "hybrid")))
 
         zoom_meta: dict[str, Any] | None = None
         if do_zoom and vision_res is not None and vision_res.lines:
@@ -1863,7 +1894,7 @@ class FastOvisOCREngine:
                 if decode_ms > 0.0:
                     decode_tps = total_gen / (decode_ms / 1000.0)
                 if fmt == "markdown" and schema is None and zoom_meta and zoom_meta.get("appended"):
-                    validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
+                    validation = validate_markdown(rendered, allow_html_tables=(tmode in ("html", "hybrid")))
 
         pre_rec_rendered = rendered
         if fmt == "markdown" and schema is None and vision_res is not None and vision_res.lines:
@@ -1903,7 +1934,7 @@ class FastOvisOCREngine:
                 except Exception:
                     pass
             if table_qa_rec_meta is not None:
-                validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
+                validation = validate_markdown(rendered, allow_html_tables=(tmode in ("html", "hybrid")))
             post_ms += (time.perf_counter() - t_tqa0) * 1000.0
 
         if (
@@ -1911,7 +1942,7 @@ class FastOvisOCREngine:
             and int(_continuation_depth) == 0
             and int(_loop_retry_depth) == 0
             and fmt == "markdown"
-            and tmode == "html"
+            and tmode in ("html", "hybrid")
             and schema is None
             and float(temperature) <= 0.0
         ):
@@ -2024,6 +2055,8 @@ class FastOvisOCREngine:
             metadata["adaptive_max_pixels"] = int(eff_max_pixels)
         if deskew_meta is not None:
             metadata["deskew"] = deskew_meta
+        if figure_boxes:
+            metadata["figures"] = figure_boxes
         if schema is not None and vision_res is not None:
             line_rot = (int(rot_cw) - int(vision_res.rotation_applied_cw)) % 360
             metadata["field_boxes"] = align_json_values_to_lines(
@@ -3042,20 +3075,15 @@ class FastOvisOCREngine:
             t_post0 = time.perf_counter()
             raw_text = decode_fn(gen_ids)
             validation = None
+            figure_boxes_i: list[dict[str, Any]] = []
             if fmt == "markdown" and schema_seq[i] is None:
-                rendered = canonicalize_markdown(raw_text, table_mode=tmode)
-                if do_strip_hf:
-                    hf_rot = (
-                        ((int(rot_cws[i]) - int(vision_res.rotation_applied_cw)) % 360)
-                        if vision_res is not None
-                        else 0
-                    )
-                    rendered = strip_running_headers_footers(
-                        rendered,
-                        vision_lines=(vision_res.lines if vision_res is not None else None),
-                        line_rotation_cw=hf_rot,
-                    )
-                validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
+                rendered, figure_boxes_i, validation = _render_postprocessed_markdown(
+                    raw_text,
+                    table_mode=tmode,
+                    strip_headers_footers=do_strip_hf,
+                    vision_res=vision_res,
+                    rot_cw=rot_cws[i],
+                )
             else:
                 rendered = raw_text
             post_ms = (time.perf_counter() - t_post0) * 1000.0
@@ -3121,7 +3149,7 @@ class FastOvisOCREngine:
                             decode_tps = total_gen / (dec_ms / 1000.0)
                         if c_res.finish_reason == "stop":
                             eff_finish_reason = "stop"
-                        validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
+                        validation = validate_markdown(rendered, allow_html_tables=(tmode in ("html", "hybrid")))
 
             mm_tel = getattr(mm_res, "telemetry", None)
             conf_summary_i: LogprobConfidence | None = (
@@ -3169,7 +3197,7 @@ class FastOvisOCREngine:
                     if dec_ms > 0.0:
                         decode_tps = total_gen / (dec_ms / 1000.0)
                     if fmt == "markdown" and schema_seq[i] is None and zoom_meta and zoom_meta.get("appended"):
-                        validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
+                        validation = validate_markdown(rendered, allow_html_tables=(tmode in ("html", "hybrid")))
 
             table_qa_rec_meta: dict[str, Any] | None = None
             pre_rec_rendered = rendered
@@ -3209,11 +3237,11 @@ class FastOvisOCREngine:
                     except Exception:
                         pass
                 if table_qa_rec_meta is not None:
-                    validation = validate_markdown(rendered, allow_html_tables=(tmode == "html"))
+                    validation = validate_markdown(rendered, allow_html_tables=(tmode in ("html", "hybrid")))
 
             if (
                 fmt == "markdown"
-                and tmode == "html"
+                and tmode in ("html", "hybrid")
                 and schema_seq[i] is None
                 and float(temperature) <= 0.0
             ):
@@ -3344,6 +3372,8 @@ class FastOvisOCREngine:
                 metadata["adaptive_max_pixels"] = int(adaptive_caps[i])  # type: ignore[arg-type]
             if deskew_metas[i] is not None:
                 metadata["deskew"] = deskew_metas[i]
+            if figure_boxes_i:
+                metadata["figures"] = figure_boxes_i
             if schema_seq[i] is not None and vision_res is not None:
                 line_rot = (int(rot_cws[i]) - int(vision_res.rotation_applied_cw)) % 360
                 metadata["field_boxes"] = align_json_values_to_lines(

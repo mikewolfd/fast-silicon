@@ -74,6 +74,20 @@ _LEADING_MEASURE_WORDS: frozenset[str] = frozenset({
     "percent", "usd", "eur", "cases", "patients", "samples", "tables", "figures",
 })
 _MD_DECOR_EDGE_RE = re.compile(r"^(?:#{1,6}\s+|>\s+)")
+_GPO_AUTH_BLOCK_RE = re.compile(
+    r"^AUTHENTICATED\s+U\.?\s*S\.?\s+GOVERNMENT\s+INFORMATION(?:\s+GPO)?$",
+    re.IGNORECASE,
+)
+_BOTTOM_FURNITURE_RES = (
+    re.compile(r"^(?:https?://|www\.)\S+$", re.IGNORECASE),
+    re.compile(r"^(?:Product\s+)?Datasheet\s*/\s*Rev\.?\S*$", re.IGNORECASE),
+)
+
+
+def _is_bottom_furniture_line(clean_line: str) -> bool:
+    if not clean_line or len(clean_line) > 160:
+        return False
+    return any(pat.match(clean_line) for pat in _BOTTOM_FURNITURE_RES)
 
 
 @dataclass(frozen=True)
@@ -639,8 +653,19 @@ def strip_running_headers_footers(
             s = nxt
         return s.strip("*_`~").strip()
 
-    # Scan top edge inward (max 4 non-empty lines); stop as soon as a kept body line is hit.
-    for pos, idx in enumerate(ne_indices[:4]):
+    # Strip stacked top-edge GPO authentication stamp sequence when body text follows.
+    top_start_pos = 0
+    for cand_k in (4, 3):
+        if len(ne_indices) > cand_k and not any(protected[ne_indices[p]] for p in range(cand_k)):
+            joined_top = " ".join(_clean_edge(lines[ne_indices[p]]) for p in range(cand_k)).strip()
+            if _GPO_AUTH_BLOCK_RE.match(joined_top):
+                for p in range(cand_k):
+                    drop_mask[ne_indices[p]] = True
+                top_start_pos = cand_k
+                break
+
+    # Scan top edge inward (max 4 non-empty lines after badge); stop as soon as a kept body line is hit.
+    for pos, idx in enumerate(ne_indices[top_start_pos : top_start_pos + 4]):
         if protected[idx]:
             break
         clean = _clean_edge(lines[idx])
@@ -669,6 +694,7 @@ def strip_running_headers_footers(
         is_hit = (
             _is_hf_boilerplate_line(clean)
             or _is_standalone_page_number_line(clean)
+            or (not is_ref_entry and _is_bottom_furniture_line(clean))
             or (not is_ref_entry and _matches_spatial_candidate(norm, bot_spatial))
         )
         if is_hit:

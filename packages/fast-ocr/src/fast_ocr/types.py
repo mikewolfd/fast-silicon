@@ -8,7 +8,7 @@ from typing import Any, Literal, Sequence
 
 OCRBackend = Literal["apple-vision", "ovis", "auto"]
 OutputFormat = Literal["markdown", "raw", "text"]
-MarkdownTableMode = Literal["gfm", "html"]
+MarkdownTableMode = Literal["gfm", "html", "hybrid"]
 SpeculativeMode = Literal["auto", "off", "self", "vision+self"]
 ZoomRecoverMode = bool | Literal["metadata", "append", "auto", "confidence"]
 

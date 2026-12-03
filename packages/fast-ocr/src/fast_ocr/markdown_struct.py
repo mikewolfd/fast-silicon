@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from html.parser import HTMLParser
+import html
 import math
 import re
 from typing import Any, Sequence
@@ -20,6 +21,54 @@ _HTML_TABLE_RE = re.compile(r"<table\b[^>]*>.*?</table>", re.IGNORECASE | re.DOT
 _HTML_TAG_PAIR_RE = re.compile(r"<(/?)(table|tr|td|th)\b[^>]*>", re.IGNORECASE)
 _GFM_SEP_CELL_RE = re.compile(r"^:?-{1,}:?$")
 _UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)\|")
+_BBOX_IMG_TAG_RE = re.compile(
+    r"<img\s+[^>]*src\s*=\s*([\"'])(images/bbox_(\d+)_(\d+)_(\d+)_(\d+)\.[a-z0-9]+)\1[^>]*/?>",
+    re.IGNORECASE,
+)
+_SPLIT_FORBIDDEN_CAPTION_RE = re.compile(
+    r"^(?:Table|Figure|Fig\.|Exhibit|Schedule|Appendix|Section|Chapter|Note)\b",
+    re.IGNORECASE,
+)
+_SHORT_CODE_CELL_RE = re.compile(r"^[A-Z0-9][A-Z0-9\-/.]{1,12}$")
+_GENERIC_HEADER_CODES = frozenset({"CODE", "ITEM", "NAME", "DESCRIPTION", "NOTES", "TOTAL", "HEADER", "COL"})
+
+
+def extract_and_strip_bbox_img_tags(text: str) -> tuple[str, list[dict[str, Any]]]:
+    """Extract Ovis synthetic `<img src="images/bbox_..."/>` boxes into metadata and strip tags from text."""
+    if not text or "images/bbox_" not in text.lower():
+        return text, []
+
+    figures: list[dict[str, Any]] = []
+
+    def _collect(match: re.Match[str]) -> str:
+        src = str(match.group(2))
+        coords = [int(match.group(i)) for i in (3, 4, 5, 6)]
+        figures.append(
+            {
+                "bbox_norm": [round(max(0.0, min(1.0, c / 1000.0)), 4) for c in coords],
+                "bbox_1000": coords,
+                "src": src,
+            }
+        )
+        return ""
+
+    stripped = _BBOX_IMG_TAG_RE.sub(_collect, text)
+    if not figures:
+        return text, []
+    lines = [ln.rstrip() for ln in stripped.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    collapsed: list[str] = []
+    blank_run = 0
+    for ln in lines:
+        if ln.strip() == "":
+            blank_run += 1
+            if blank_run <= 1 and collapsed:
+                collapsed.append("")
+        else:
+            blank_run = 0
+            collapsed.append(ln)
+    while collapsed and collapsed[-1] == "":
+        collapsed.pop()
+    return "\n".join(collapsed), figures
 
 
 def _escape_gfm_cell(text: str) -> str:
@@ -117,6 +166,8 @@ class _HtmlTableParser(HTMLParser):
         self._cell_colspan = 1
         self._cell_rowspan = 1
         self._occupied: dict[tuple[int, int], tuple[str, bool, int, bool]] = {}
+        self._cell_records: list[tuple[int, int, int, int, str, bool]] = []
+        self.has_spans: bool = False
         self._cur_row_idx = -1
         self._cur_col = 0
 
@@ -140,10 +191,13 @@ class _HtmlTableParser(HTMLParser):
         while (r, self._cur_col) in self._occupied:
             self._cur_col += 1
         c = self._cur_col
+        if self._cell_colspan > 1 or self._cell_rowspan > 1:
+            self.has_spans = True
+        self._cell_records.append(
+            (r, c, self._cell_rowspan, self._cell_colspan, text, self._cell_is_th)
+        )
         for dr in range(self._cell_rowspan):
             for dc in range(self._cell_colspan):
-                # Preserve text at origin cell (dr==0, dc==0); keep horizontal colspan text for
-                # grouped `<th>` multi-row headers only, leaving body `colspan` & `rowspan` continuations empty.
                 cell_txt = text if dr == 0 else ""
                 self._occupied[(r + dr, c + dc)] = (
                     cell_txt,
@@ -199,9 +253,7 @@ class _HtmlTableParser(HTMLParser):
         self._flush_cell()
         self._in_tr = False
 
-    def materialize(self) -> tuple[list[list[str]], int]:
-        if not self._occupied:
-            return [], 0
+    def _compute_dimensions(self) -> tuple[int, int, int, bool]:
         max_r = max(r for r, _ in self._occupied) + 1
         max_c = max(c for _, c in self._occupied) + 1
         header_rows = 0
@@ -211,24 +263,98 @@ class _HtmlTableParser(HTMLParser):
                 header_rows = r + 1
             else:
                 break
+        propagate_td_row0 = False
+        if header_rows == 0 and max_r >= 3:
+            row0_recs = [rec for rec in self._cell_records if rec[0] == 0]
+            if any(1 < rec[3] < max_c for rec in row0_recs):
+                row1_recs = [rec for rec in self._cell_records if rec[0] == 1]
+                r0_vals = [rec[4].strip() for rec in row0_recs if rec[4].strip()]
+                r1_vals = [rec[4].strip() for rec in row1_recs if rec[4].strip()]
+                r0_nums = sum(1 for v in r0_vals if _NUMERIC_CELL_RE.match(v))
+                r1_nums = sum(1 for v in r1_vals if _NUMERIC_CELL_RE.match(v))
+                if r0_vals and r0_nums * 2 < len(r0_vals) and (not r1_vals or r1_nums * 2 < len(r1_vals)):
+                    propagate_td_row0 = True
+        return max_r, max_c, header_rows, propagate_td_row0
+
+    def _kept_column_count(self, grid: list[list[str]], max_c: int) -> int:
+        non_empty_cols = [c for c in range(max_c) if any(grid[r][c] != "" for r in range(len(grid)))]
+        return (max(non_empty_cols) + 1) if non_empty_cols else max_c
+
+    def materialize(self) -> tuple[list[list[str]], int]:
+        if not self._occupied:
+            return [], 0
+        max_r, max_c, header_rows, propagate_td_row0 = self._compute_dimensions()
         effective_hdr = max(1, header_rows) if max_r > 1 else 1
         grid: list[list[str]] = [[""] * max_c for _ in range(max_r)]
         for (r, c), (txt, is_th, colspan, is_origin) in self._occupied.items():
-            if is_origin or (is_th and header_rows > 1 and r < header_rows and colspan < max_c):
+            if (
+                is_origin
+                or (is_th and header_rows > 1 and r < header_rows and colspan < max_c)
+                or (propagate_td_row0 and r == 0 and 1 < colspan < max_c)
+            ):
                 grid[r][c] = txt
-        # Drop completely empty trailing ghost columns
-        non_empty_cols = [c for c in range(max_c) if any(grid[r][c] != "" for r in range(max_r))]
-        if non_empty_cols:
-            last_c = max(non_empty_cols) + 1
-            grid = [row[:last_c] for row in grid]
+        keep_c = self._kept_column_count(grid, max_c)
+        if keep_c < max_c:
+            grid = [row[:keep_c] for row in grid]
         return grid, min(effective_hdr, max(1, len(grid) - 1))
+
+    def render_html(self) -> str:
+        """Render parsed HTML table preserving real `colspan` and `rowspan` attributes."""
+        grid, _ = self.materialize()
+        if not grid:
+            return ""
+        max_r, max_c, header_rows, _ = self._compute_dimensions()
+        keep_c = len(grid[0])
+
+        by_row: dict[int, list[tuple[int, int, int, str, bool]]] = {r: [] for r in range(max_r)}
+        for r, c, rs, cs, txt, is_th in self._cell_records:
+            if r >= max_r or c >= keep_c:
+                continue
+            eff_rs = min(rs, max_r - r)
+            eff_cs = min(cs, keep_c - c)
+            by_row[r].append((c, eff_rs, eff_cs, txt, is_th))
+
+        eff_hdr = header_rows if header_rows > 0 and max_r > header_rows else 0
+        if eff_hdr > 0:
+            for r in range(eff_hdr):
+                for _c, eff_rs, _eff_cs, _txt, _is_th in by_row.get(r, ()):
+                    if r + eff_rs > eff_hdr:
+                        eff_hdr = 0
+                        break
+                if eff_hdr == 0:
+                    break
+
+        def _row_html(r: int) -> str:
+            cells = sorted(by_row.get(r, ()), key=lambda item: item[0])
+            segs: list[str] = []
+            for _c, rs, cs, txt, is_th in cells:
+                tag = "th" if (is_th or r < eff_hdr) else "td"
+                attrs = ""
+                if cs > 1:
+                    attrs += f' colspan="{cs}"'
+                if rs > 1:
+                    attrs += f' rowspan="{rs}"'
+                segs.append(f"<{tag}{attrs}>{html.escape(txt)}</{tag}>")
+            return f"<tr>{''.join(segs)}</tr>"
+
+        parts = ["<table>"]
+        if eff_hdr > 0:
+            parts.append("<thead>")
+            for r in range(eff_hdr):
+                parts.append(_row_html(r))
+            parts.append("</thead>")
+        if eff_hdr < max_r:
+            parts.append("<tbody>")
+            for r in range(eff_hdr, max_r):
+                parts.append(_row_html(r))
+            parts.append("</tbody>")
+        parts.append("</table>")
+        return "\n".join(parts)
 
 
 def _render_html_table_grid(grid: list[list[str]], header_rows: int) -> str:
     if not grid:
         return ""
-    import html
-
     parts = ["<table>"]
     if header_rows > 0:
         parts.append("<thead>")
@@ -244,6 +370,168 @@ def _render_html_table_grid(grid: list[list[str]], header_rows: int) -> str:
         parts.append("</tbody>")
     parts.append("</table>")
     return "\n".join(parts)
+
+
+def _is_valid_split_banner(line: str) -> bool:
+    s = line.strip()
+    if len(s) < 3 or len(s) > 120:
+        return False
+    if s[0] in "#-*+>|`<~$":
+        return False
+    if s[-1] in ".?!":
+        return False
+    if _SPLIT_FORBIDDEN_CAPTION_RE.match(s):
+        return False
+    return any(ch.isalpha() for ch in s)
+
+
+def _cell_has_numeric_signal(val: str) -> bool:
+    s = val.strip()
+    if not s:
+        return False
+    if "$" in s:
+        return True
+    return bool(_NUMERIC_CELL_RE.match(s))
+
+
+def _cell_is_short_code(val: str) -> bool:
+    s = val.strip()
+    return bool(_SHORT_CODE_CELL_RE.match(s)) and s.upper() not in _GENERIC_HEADER_CODES
+
+
+def _is_continuation_table_row(
+    t2_row0: Sequence[str],
+    t1_rows: Sequence[Sequence[str]],
+    *,
+    t2_row0_all_th: bool,
+    banner: str,
+) -> bool:
+    if t2_row0_all_th or not t2_row0 or len(t1_rows) < 2:
+        return False
+    norm_t2 = [c.strip().lower() for c in t2_row0]
+    for r_idx in range(min(2, len(t1_rows))):
+        if norm_t2 == [c.strip().lower() for c in t1_rows[r_idx]]:
+            return False
+
+    t1_body = t1_rows[1:]
+    n_cols = len(t2_row0)
+    has_numeric_cont = any(
+        _cell_has_numeric_signal(t2_row0[c])
+        and any(c < len(br) and _cell_has_numeric_signal(br[c]) for br in t1_body)
+        for c in range(n_cols)
+    )
+    has_code_cont = _cell_is_short_code(t2_row0[0]) and any(
+        len(br) > 0 and _cell_is_short_code(br[0]) for br in t1_body
+    )
+    b_clean = banner.strip()
+    is_upper_banner = (
+        b_clean.upper() == b_clean
+        and len(re.findall(r"[A-Za-z]{2,}", b_clean)) >= 3
+        and (any(any(ch.isdigit() for ch in c) for c in t2_row0) or max(len(c.strip()) for c in t2_row0) >= 12)
+    )
+    return bool(has_numeric_cont or has_code_cont or is_upper_banner)
+
+
+def _merge_banner_split_html_tables(txt: str) -> str:
+    """Re-join consecutive same-column HTML tables separated only by one banner divider line."""
+    cur = txt
+    for _ in range(16):
+        matches = list(_HTML_TABLE_RE.finditer(cur))
+        if len(matches) < 2:
+            break
+        merged_any = False
+        for k in range(len(matches) - 1):
+            m1, m2 = matches[k], matches[k + 1]
+            gap_lines = [ln.strip() for ln in cur[m1.end() : m2.start()].splitlines() if ln.strip()]
+            if len(gap_lines) != 1 or not _is_valid_split_banner(gap_lines[0]):
+                continue
+            banner = gap_lines[0]
+            p1, p2 = _HtmlTableParser(), _HtmlTableParser()
+            p1.feed(m1.group(0))
+            p1.close()
+            p2.feed(m2.group(0))
+            p2.close()
+            g1, _ = p1.materialize()
+            g2, _ = p2.materialize()
+            if not g1 or not g2 or len(g1) < 2 or len(g1[0]) < 2 or len(g1[0]) != len(g2[0]):
+                continue
+            row0_all_th = bool(p2._cell_records) and all(rec[5] for rec in p2._cell_records if rec[0] == 0)
+            if not _is_continuation_table_row(g2[0], g1, t2_row0_all_th=row0_all_th, banner=banner):
+                continue
+
+            cols = len(g1[0])
+            inner2 = re.sub(r"^\s*<table\b[^>]*>|</table>\s*$", "", m2.group(0), flags=re.IGNORECASE)
+            inner2 = re.sub(r"</?(?:thead|tbody)\b[^>]*>", "", inner2, flags=re.IGNORECASE).strip()
+            banner_tr = f'<tr><td colspan="{cols}">{html.escape(banner)}</td></tr>'
+            t1_str = m1.group(0)
+            m_close = re.search(r"</tbody>\s*</table>\s*$", t1_str, re.IGNORECASE)
+            if m_close is None:
+                m_close = re.search(r"</table>\s*$", t1_str, re.IGNORECASE)
+            if m_close is None:
+                continue
+            merged_t1 = t1_str[: m_close.start()] + "\n" + banner_tr + "\n" + inner2 + "\n" + t1_str[m_close.start() :]
+            cur = cur[: m1.start()] + merged_t1 + cur[m2.end() :]
+            merged_any = True
+            break
+        if not merged_any:
+            break
+    return cur
+
+
+def _merge_banner_split_gfm_tables(lines: list[str]) -> list[str]:
+    """Re-join consecutive same-column GFM pipe tables separated only by one banner divider line."""
+    cur = list(lines)
+    for _ in range(16):
+        spans: list[tuple[int, int, list[list[str]]]] = []
+        i = 0
+        n = len(cur)
+        open_fence: tuple[str, int] | None = None
+        while i < n:
+            ln = cur[i]
+            m_f = _FENCE_RE.match(ln)
+            if m_f:
+                marker, rest = m_f.group(1), m_f.group(2)
+                if open_fence is None:
+                    open_fence = (marker[0], len(marker))
+                elif marker[0] == open_fence[0] and len(marker) >= open_fence[1] and not rest.strip():
+                    open_fence = None
+                i += 1
+                continue
+            if open_fence is None and i + 1 < n and "|" in ln and "|" in cur[i + 1]:
+                sep_raw = _split_gfm_row_cells(cur[i + 1])
+                if sep_raw and all(_GFM_SEP_CELL_RE.match(c) for c in sep_raw):
+                    t_rows = [_split_gfm_row_cells(ln)]
+                    j = i + 2
+                    while j < n and cur[j].strip().startswith("|") and "|" in cur[j].strip()[1:]:
+                        t_rows.append(_split_gfm_row_cells(cur[j]))
+                        j += 1
+                    n_cols = len(sep_raw)
+                    t_rows = [(r + [""] * (n_cols - len(r)))[:n_cols] for r in t_rows]
+                    spans.append((i, j, t_rows))
+                    i = j
+                    continue
+            i += 1
+
+        merged_any = False
+        for k in range(len(spans) - 1):
+            s1, e1, rows1 = spans[k]
+            s2, e2, rows2 = spans[k + 1]
+            gap_lines = [cur[gi].strip() for gi in range(e1, s2) if cur[gi].strip()]
+            if len(gap_lines) != 1 or not _is_valid_split_banner(gap_lines[0]):
+                continue
+            banner = gap_lines[0]
+            if len(rows1) < 2 or len(rows2) < 1 or len(rows1[0]) < 2 or len(rows1[0]) != len(rows2[0]):
+                continue
+            if not _is_continuation_table_row(rows2[0], rows1, t2_row0_all_th=False, banner=banner):
+                continue
+            cols = len(rows1[0])
+            combined = rows1 + [[banner] + [""] * (cols - 1)] + rows2
+            cur = cur[:s1] + _format_gfm_table(combined, header_rows=1) + cur[e2:]
+            merged_any = True
+            break
+        if not merged_any:
+            break
+    return cur
 
 
 def _canonicalize_gfm_tables_in_lines(lines: list[str]) -> list[str]:
@@ -304,9 +592,13 @@ def canonicalize_markdown(
         grid, header_rows = parser.materialize()
         if not grid:
             return ""
-        if table_mode == "html":
-            return "\n\n" + _render_html_table_grid(grid, header_rows) + "\n\n"
+        if table_mode == "html" or (table_mode == "hybrid" and parser.has_spans):
+            rendered_html = parser.render_html()
+            return "\n\n" + (rendered_html or _render_html_table_grid(grid, header_rows)) + "\n\n"
         return "\n\n" + "\n".join(_format_gfm_table(grid, header_rows=header_rows)) + "\n\n"
+
+    # Re-join consecutive same-column HTML tables split only by one standalone section banner line
+    txt = _merge_banner_split_html_tables(txt)
 
     # Recover any truncated trailing `<table...>` missing its closing `</table>` before replacing closed tables
     low = txt.lower()
@@ -344,6 +636,7 @@ def canonicalize_markdown(
         norm_lines.append("$$")
 
     norm_lines = _canonicalize_gfm_tables_in_lines(norm_lines)
+    norm_lines = _merge_banner_split_gfm_tables(norm_lines)
 
     # Collapse 3+ consecutive blank lines down to 1 blank line
     collapsed: list[str] = []

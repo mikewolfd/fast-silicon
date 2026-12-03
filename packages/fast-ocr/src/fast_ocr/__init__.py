@@ -15,6 +15,7 @@ from .apple_vision import (
 from .markdown_struct import (
     DynamicTableRowGrammar,
     canonicalize_markdown,
+    extract_and_strip_bbox_img_tags,
     synthesize_markdown_from_lines,
     validate_markdown,
 )
@@ -164,6 +165,7 @@ __all__ = [
     "detect_vertical_split_tables",
     "estimate_scan_skew_angle",
     "estimate_visual_tokens",
+    "extract_and_strip_bbox_img_tags",
     "extract_escalation_regions",
     "extract_normalized_numbers",
     "extract_pdf_horizontal_dividers",
