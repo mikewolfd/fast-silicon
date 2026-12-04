@@ -981,17 +981,34 @@ def _split_top_level_latex_rows(body: str) -> list[str]:
     return parts
 
 
-def _append_extracted_equation(eqs: list[str], raw_body: str) -> None:
+def split_splittable_equation(raw_body: str) -> list[str]:
+    """Split a multi-row alignment environment into its rows; otherwise return the equation as-is.
+
+    Applied to BOTH predictions and gold so neither side is penalized for the
+    equation-vs-row granularity choice (fs-nuok): splitting only predictions made a
+    correct fused answer lose to a gold list of rows, and vice versa.
+    """
     stripped = raw_body.strip()
+    # Gold annotation strings keep their math delimiters (predictions arrive as
+    # already-extracted bodies); peel them like canonicalize_latex does so the
+    # environment wrapper is visible to the splitter.
+    for delim in ("$$", r"\[", r"\]", r"\(", r"\)", "$"):
+        if stripped.startswith(delim):
+            stripped = stripped[len(delim) :].strip()
+        if stripped.endswith(delim):
+            stripped = stripped[: -len(delim)].strip()
     if not stripped:
-        return
+        return []
     m_wrap = _SPLITTABLE_ENV_WRAP_RE.match(stripped)
     if m_wrap:
         rows = _split_top_level_latex_rows(m_wrap.group(2))
         if rows:
-            eqs.extend(rows)
-            return
-    eqs.append(stripped)
+            return rows
+    return [stripped]
+
+
+def _append_extracted_equation(eqs: list[str], raw_body: str) -> None:
+    eqs.extend(split_splittable_equation(raw_body))
 
 
 def extract_latex_equations(text: str) -> list[str]:
@@ -1418,7 +1435,13 @@ def evaluate_omnidocbench(
         text_blocks = list(page.get("text_blocks") or [])
         gold_tables = [parse_html_table(str(t.get("html") or "")) for t in (page.get("tables") or [])]
         gold_tables = [gt for gt in gold_tables if gt.n_rows > 0 and gt.n_cols > 0]
-        gold_eqs = [canonicalize_latex(str(e.get("latex") or "")) for e in (page.get("equations") or [])]
+        # Split fused gold alignment rows exactly as extract_latex_equations splits
+        # predictions, so the bipartite match compares like granularities (fs-nuok).
+        gold_eqs = [
+            canonicalize_latex(part)
+            for e in (page.get("equations") or [])
+            for part in split_splittable_equation(str(e.get("latex") or ""))
+        ]
         gold_eqs = [ge for ge in gold_eqs if ge]
 
         components: list[float] = []

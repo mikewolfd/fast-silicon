@@ -152,6 +152,7 @@ from .ocr import (
     parse_gfm_table_lines,
     parse_html_table,
     run_olmocr_unit_test,
+    split_splittable_equation,
     validate_ocr_markdown,
 )
 from .retrieval import (
@@ -337,6 +338,7 @@ __all__ = [
     "slice_gold_to_page_prefix",
     "span_overlap_length",
     "split_sentences",
+    "split_splittable_equation",
     "stage_tier_datasets",
     "stage_us_gov_ocr",
     "stratified_sha256_sample",

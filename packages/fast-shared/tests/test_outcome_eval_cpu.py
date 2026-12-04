@@ -2368,3 +2368,51 @@ def test_extract_latex_equations_splits_multiline_align_and_preserves_nested_cas
     ev = evaluate_omnidocbench([gold_page], [pred_md])
     assert ev["formula_norm_sim"] == pytest.approx(1.0)
     assert ev["omnidoc_overall"] == pytest.approx(1.0)
+
+
+def test_omnidocbench_gold_fused_align_rows_split_symmetrically() -> None:
+    """fs-nuok: gold-side fused alignment environments split exactly like predictions.
+
+    The landed fs-lhbz change split only predictions, so a page whose GOLD held one
+    fused aligned block scored a correct prediction below 1.0 (putnam-2002 regressed
+    0.747 -> 0.624). Splitting both sides restores granularity-independent scoring.
+    """
+    from fast_shared.outcome_eval.ocr import evaluate_omnidocbench, split_splittable_equation
+
+    fused_gold_page = {
+        "image_name": "putnam_like.png",
+        "equations": [
+            {
+                "category_type": "equation_isolated",
+                "latex": "$$\\begin{aligned}\nA &= x + y \\\\[4pt]\nB &= z + w\n\\end{aligned}$$",
+                "order": 1,
+            },
+        ],
+    }
+
+    # Prediction as the same fused aligned block: both sides split -> perfect score.
+    pred_fused = "$$\n\\begin{aligned}\nA &= x + y \\\\\nB &= z + w\n\\end{aligned}\n$$"
+    ev_fused = evaluate_omnidocbench([fused_gold_page], [pred_fused])
+    assert ev_fused["formula_norm_sim"] == pytest.approx(1.0)
+
+    # Prediction as separate display equations: gold rows now match 1:1 as well.
+    pred_rows = "$$A = x + y$$\n\n$$B = z + w$$"
+    ev_rows = evaluate_omnidocbench([fused_gold_page], [pred_rows])
+    assert ev_rows["formula_norm_sim"] == pytest.approx(1.0)
+
+    # The helper peels gold math delimiters before matching the environment wrapper.
+    parts = split_splittable_equation(str(fused_gold_page["equations"][0]["latex"]))
+    assert [canonicalize_latex(p) for p in parts] == [
+        canonicalize_latex("A = x + y"),
+        canonicalize_latex("B = z + w"),
+    ]
+    assert split_splittable_equation("$$E = mc^2$$") == ["E = mc^2"]
+    assert split_splittable_equation("   ") == []
+
+    # Pages whose gold has no fused rows are untouched: plain gold vs plain pred.
+    plain_page = {
+        "image_name": "plain.png",
+        "equations": [{"category_type": "equation_isolated", "latex": "$$E = mc^2$$", "order": 1}],
+    }
+    ev_plain = evaluate_omnidocbench([plain_page], ["$$E = mc^2$$"])
+    assert ev_plain["formula_norm_sim"] == pytest.approx(1.0)
