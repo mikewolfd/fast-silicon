@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 from typing import Any
 
 import mlx.core as mx
@@ -240,6 +240,11 @@ def verify_draft_sequence_b1(
     ) = None,
     need_conf: bool = False,
     vocab_limit: int | None = None,
+    slice_fallback_margin: float | None = None,
+    slice_leading_k: int | None = None,
+    slice_byte_fallback_ids: AbstractSet[int] | None = None,
+    on_slice_fallback: Callable[[], None] | None = None,
+    on_slice_tail_hit: Callable[[], None] | None = None,
 ) -> tuple[list[int], mx.array, int]:
     """Verify `K` draft tokens on `target_model` (`B=1`) in one `L_q = K + 1` pass with exact GDN rollback.
 
@@ -278,7 +283,8 @@ def verify_draft_sequence_b1(
         logits_2d = logits[0]
         if vocab_limit is not None and int(logits_2d.shape[-1]) > int(vocab_limit):
             logits_2d = logits_2d[:, : int(vocab_limit)]
-        if need_conf:
+        use_slice_fb = slice_fallback_margin is not None
+        if need_conf or use_slice_fb:
             idx_mx, stats_mx = gpu_argmax_conf(logits_2d)
             mx.eval(hidden, idx_mx, stats_mx)  # guard: allow-eval
             idx_list = idx_mx.tolist()  # guard: allow-sync
@@ -289,18 +295,48 @@ def verify_draft_sequence_b1(
             idx_list = idx_mx.tolist()  # guard: allow-sync
             stats_list = None
 
-        def _lazy_row_np(step_i: int) -> np.ndarray:
-            row_f32 = logits_2d[step_i].astype(mx.float32)
+        def _lazy_row_np(row_src: mx.array) -> np.ndarray:
+            row_f32 = row_src.astype(mx.float32)
             mx.eval(row_f32)  # guard: allow-eval
             return np.asarray(row_f32)  # guard: allow-sync
 
-        for i in range(k_len):
+        def _pick_step(step_i: int) -> int:
+            raw_idx = int(idx_list[step_i])
+            raw_row = stats_list[step_i] if stats_list is not None else None
             st_i = (
-                (float(stats_list[i][0]), float(stats_list[i][1]), float(stats_list[i][2]))
-                if stats_list is not None
+                (float(raw_row[0]), float(raw_row[1]), float(raw_row[2]))
+                if (need_conf and raw_row is not None)
                 else None
             )
-            target_tok = int(pick_token_gpu_fn(i, int(idx_list[i]), st_i, lambda idx=i: _lazy_row_np(idx)))
+            row_mx = logits_2d[step_i]
+            if use_slice_fb and raw_row is not None:
+                margin_i = float(raw_row[0]) - float(raw_row[1])
+                if margin_i < float(slice_fallback_margin) or (
+                    slice_byte_fallback_ids is not None and raw_idx in slice_byte_fallback_ids
+                ):
+                    if on_slice_fallback is not None:
+                        on_slice_fallback()
+                    full_mx = target_model.project_logits(hidden[:, step_i : step_i + 1, :], full_vocab=True)
+                    full_l2d = full_mx[0]
+                    if vocab_limit is not None and int(full_l2d.shape[-1]) > int(vocab_limit):
+                        full_l2d = full_l2d[:, : int(vocab_limit)]
+                    if need_conf:
+                        fi_mx, fs_mx = gpu_argmax_conf(full_l2d)
+                        mx.eval(fi_mx, fs_mx)  # guard: allow-eval
+                        raw_idx = int(fi_mx.tolist()[0])  # guard: allow-sync
+                        fs_row = fs_mx.tolist()[0]  # guard: allow-sync
+                        st_i = (float(fs_row[0]), float(fs_row[1]), float(fs_row[2]))
+                    else:
+                        fi_mx = gpu_argmax_nan(full_l2d)
+                        mx.eval(fi_mx)  # guard: allow-eval
+                        raw_idx = int(fi_mx.tolist()[0])  # guard: allow-sync
+                    row_mx = full_l2d[0]
+                    if slice_leading_k is not None and raw_idx >= int(slice_leading_k) and on_slice_tail_hit is not None:
+                        on_slice_tail_hit()
+            return int(pick_token_gpu_fn(step_i, raw_idx, st_i, lambda r=row_mx: _lazy_row_np(r)))
+
+        for i in range(k_len):
+            target_tok = _pick_step(i)
             consumed_inputs = i + 1
             if target_tok == int(draft_tokens[i]):
                 emitted.append(target_tok)
@@ -310,14 +346,7 @@ def verify_draft_sequence_b1(
                 emitted.append(target_tok)
                 break
         else:
-            st_k = (
-                (float(stats_list[k_len][0]), float(stats_list[k_len][1]), float(stats_list[k_len][2]))
-                if stats_list is not None
-                else None
-            )
-            bonus_tok = int(
-                pick_token_gpu_fn(k_len, int(idx_list[k_len]), st_k, lambda idx=k_len: _lazy_row_np(idx))
-            )
+            bonus_tok = _pick_step(k_len)
             emitted.append(bonus_tok)
             consumed_inputs = k_len + 1
     else:

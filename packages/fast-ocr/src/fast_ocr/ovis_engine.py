@@ -409,6 +409,87 @@ def build_ocr_vocab_subset(
     return base
 
 
+_SCRIPT_HEAD_FALLBACK_MARGIN: float = 4.0
+
+
+def _is_non_latin_script_char(ch: str) -> bool:
+    """Return True for characters outside Latin, Latin Extended Additional, and math/symbol punctuation blocks."""
+    o = ord(ch)
+    if o < 0x0400:
+        return False
+    if (0x1E00 <= o <= 0x1EFF) or (0x2000 <= o <= 0x2BFF) or (0xFB00 <= o <= 0xFEFF):
+        return False
+    return True
+
+
+def _is_hard_non_latin_script_char(ch: str) -> bool:
+    """Return True for CJK, Kana, Hangul, Arabic, Hebrew, Indic, and other non-Cyrillic non-Latin scripts."""
+    return _is_non_latin_script_char(ch) and not (0x0400 <= ord(ch) <= 0x052F)
+
+
+def _has_non_latin_script(text: str) -> bool:
+    """Return True if `text` contains non-Latin scripts while ignoring Latin Extended and symbol blocks."""
+    return any(_is_non_latin_script_char(ch) for ch in (text or ""))
+
+
+def should_use_latin_head_slice(
+    vision_res: OCRResult | None,
+    *,
+    native_pdf_text: str | None = None,
+    schema: Any = None,
+    temperature: float = 0.0,
+) -> bool:
+    """Whitelist Latin leading-head routing only when Vision or native PDF proves confident ASCII/Latin text."""
+    if schema is not None or float(temperature) > 0.0:
+        return False
+    if native_pdf_text and _has_non_latin_script(native_pdf_text):
+        return False
+    vis_txt = (vision_res.raw_text or vision_res.text or "") if vision_res is not None else ""
+    if vis_txt and any(_is_hard_non_latin_script_char(ch) for ch in vis_txt):
+        return False
+
+    if native_pdf_text:
+        non_ws = [c for c in native_pdf_text if not c.isspace()]
+        if len(non_ws) >= 20:
+            ascii_alnum = sum(1 for c in non_ws if ("a" <= c <= "z") or ("A" <= c <= "Z") or ("0" <= c <= "9"))
+            if (ascii_alnum / float(len(non_ws))) >= 0.50:
+                return True
+
+    if vision_res is not None and vis_txt:
+        non_ws = [c for c in vis_txt if not c.isspace()]
+        if len(non_ws) >= 20:
+            pa = getattr(vision_res, "analysis", None)
+            mean_conf = (
+                float(getattr(pa, "mean_confidence", 0.0) or 0.0)
+                if pa is not None
+                else (
+                    float(np.mean([float(ln.confidence) for ln in vision_res.lines]))
+                    if vision_res.lines
+                    else 0.0
+                )
+            )
+            if mean_conf >= 0.70:
+                ascii_alnum = sum(1 for c in non_ws if ("a" <= c <= "z") or ("A" <= c <= "Z") or ("0" <= c <= "9"))
+                cyrillic_cnt = sum(1 for c in non_ws if _is_non_latin_script_char(c))
+                if (ascii_alnum / float(len(non_ws))) >= 0.65 and (cyrillic_cnt / float(len(non_ws))) <= 0.02:
+                    return True
+    return False
+
+
+def _collect_raw_non_ascii_byte_indices(
+    tokenizer: FastQwen3Tokenizer,
+    perm_to_old: np.ndarray,
+    leading_k: int,
+) -> frozenset[int]:
+    """Return permuted indices in `[0..leading_k)` whose standalone decode contains U+FFFD UTF-8 fragments."""
+    out: list[int] = []
+    for idx in range(int(leading_k)):
+        orig_id = int(perm_to_old[idx])
+        if "\ufffd" in tokenizer.decode([orig_id], skip_special_tokens=False):
+            out.append(idx)
+    return frozenset(out)
+
+
 def resolve_vision_rotation_cw(vision_res: OCRResult | None, *, auto_orient: bool) -> int:
     """Resolve required clockwise rotation (0/90/180/270) from either raw or auto-oriented pre-analysis."""
     if not auto_orient or vision_res is None:
@@ -751,6 +832,7 @@ class FastOvisOCREngine:
         gdn_state_mode: str = "auto",
         drop_white_patches: bool = False,
         latin_only: bool = False,
+        script_head_routing: bool = True,
         low_confidence_escape: bool = False,
         languages: Sequence[str] | None = None,
         enable_fusion: bool = True,
@@ -809,6 +891,7 @@ class FastOvisOCREngine:
         # wall 1.075x, MLX peak 1.97 -> 1.82 GB; CJK 0.10 -> 0.55 (11W/0L/2T); cap-length pages 4 -> 2.
         # The 140K Latin subset stays opt-in (latin_only=True) for known Latin-only corpora. A pruned vocab_size implies it.
         self.latin_only: bool = _resolve_latin_only(latin_only, vocab_size)
+        self.script_head_routing: bool = bool(script_head_routing)
         self.low_confidence_escape: bool = bool(low_confidence_escape)
         self.languages: tuple[str, ...] | None = tuple(languages) if languages is not None else None
         self.collect_logprob_confidence: str = _normalize_confidence_mode(collect_logprob_confidence)
@@ -861,6 +944,48 @@ class FastOvisOCREngine:
         self._old_to_new: np.ndarray | None = (
             self.vocab_remap.old_to_new if self.vocab_remap is not None else None
         )
+        self._script_head_k: int | None = None
+        self._script_byte_fallback_ids: frozenset[int] = frozenset()
+        if (
+            self.script_head_routing
+            and self.vocab_remap is None
+            and self.lm.cfg.tie_word_embeddings
+            and getattr(self.lm, "lm_head", None) is None
+            and hasattr(self.lm, "install_leading_vocab_permutation")
+            and _languages_use_latin_only(self.languages)
+        ):
+            lead_remap = build_ocr_vocab_subset(
+                self.tokenizer,
+                full_vocab_size=lm_cfg.vocab_size,
+                special_ids=specials,
+                target_size=None,
+                latin_only=True,
+                languages=None,
+            )
+            if lead_remap is not None and 0 < lead_remap.vocab_size < int(lm_cfg.vocab_size):
+                lat_keep = lead_remap.new_to_old
+                k_raw = int(lat_keep.size)
+                pad_n = (64 - (k_raw % 64)) % 64
+                if k_raw + pad_n < int(lm_cfg.vocab_size):
+                    lat_set = set(int(x) for x in lat_keep.tolist())
+                    tail_ids = np.array(
+                        [i for i in range(int(lm_cfg.vocab_size)) if i not in lat_set],
+                        dtype=np.int32,
+                    )
+                    perm_to_old = np.concatenate([lat_keep, tail_ids]).astype(np.int32)
+                    k_latin = k_raw + pad_n
+                    self.lm.install_leading_vocab_permutation(perm_to_old, k_latin)
+                    old_to_perm = np.empty(int(lm_cfg.vocab_size), dtype=np.int32)
+                    old_to_perm[perm_to_old] = np.arange(int(lm_cfg.vocab_size), dtype=np.int32)
+                    self._new_to_old = perm_to_old
+                    self._new_to_old_mx = mx.array(perm_to_old, dtype=mx.int32)
+                    self._old_to_new = old_to_perm
+                    self._script_head_k = k_latin
+                    self._script_byte_fallback_ids = _collect_raw_non_ascii_byte_indices(
+                        self.tokenizer,
+                        perm_to_old,
+                        k_latin,
+                    )
         self._vision_prepass: AppleVisionOCR | None = None
         if warmup:
             self._warmup()
@@ -988,6 +1113,8 @@ class FastOvisOCREngine:
             instruction = DEFAULT_OVIS_PROMPT
 
         mx.clear_cache()
+        if hasattr(getattr(self, "lm", None), "set_leading_vocab_slice"):
+            self.lm.set_leading_vocab_slice(False)
         t_total0 = time.perf_counter()
 
         t_prep0 = time.perf_counter()
@@ -1201,26 +1328,87 @@ class FastOvisOCREngine:
 
         vocab_limit = len(self._new_to_old) if getattr(self, "vocab_remap", None) is None else None
         need_conf = conf_session is not None
+        script_head_k = getattr(self, "_script_head_k", None)
+        byte_fb_ids: frozenset[int] = getattr(self, "_script_byte_fallback_ids", frozenset())
+        page_routed_slice = bool(
+            script_head_k is not None
+            and getattr(self, "script_head_routing", False)
+            and hasattr(self.lm, "set_leading_vocab_slice")
+            and should_use_latin_head_slice(
+                vision_res,
+                native_pdf_text=native_pdf_text,
+                schema=schema,
+                temperature=temperature,
+            )
+        )
+        page_slice_active = page_routed_slice
+        slice_fallback_steps = 0
+        slice_tail_latched = False
+        if hasattr(self.lm, "set_leading_vocab_slice"):
+            self.lm.set_leading_vocab_slice(page_slice_active)
+
+        def _on_slice_fallback() -> None:
+            nonlocal slice_fallback_steps
+            slice_fallback_steps += 1
+
+        def _on_slice_tail_hit() -> None:
+            nonlocal page_slice_active, slice_tail_latched
+            page_slice_active = False
+            slice_tail_latched = True
+            if hasattr(self.lm, "set_leading_vocab_slice"):
+                self.lm.set_leading_vocab_slice(False)
 
         def _eval_logits_argmax(
             logits_mx: mx.array,
             h_keep: mx.array,
         ) -> tuple[int, tuple[float, float, float] | None, mx.array]:
+            nonlocal page_slice_active, slice_fallback_steps, slice_tail_latched
             l2d = logits_mx[0]
             if vocab_limit is not None and int(l2d.shape[-1]) > vocab_limit:
                 l2d = l2d[:, :vocab_limit]
-            if need_conf:
+            if need_conf or page_slice_active:
                 i_mx, s_mx = gpu_argmax_conf(l2d)
                 mx.eval(h_keep, i_mx, s_mx)  # guard: allow-eval
                 i_val = int(i_mx.tolist()[0])  # guard: allow-sync
                 s_row = s_mx.tolist()[0]  # guard: allow-sync
-                return i_val, (float(s_row[0]), float(s_row[1]), float(s_row[2])), l2d
+                st: tuple[float, float, float] | None = (float(s_row[0]), float(s_row[1]), float(s_row[2]))
+                if page_slice_active and (
+                    (float(s_row[0]) - float(s_row[1])) < _SCRIPT_HEAD_FALLBACK_MARGIN or i_val in byte_fb_ids
+                ):
+                    slice_fallback_steps += 1
+                    full_mx = self.lm.project_logits(h_keep, full_vocab=True)
+                    full_l2d = full_mx[0]
+                    if vocab_limit is not None and int(full_l2d.shape[-1]) > vocab_limit:
+                        full_l2d = full_l2d[:, :vocab_limit]
+                    if need_conf:
+                        fi_mx, fs_mx = gpu_argmax_conf(full_l2d)
+                        mx.eval(fi_mx, fs_mx)  # guard: allow-eval
+                        i_val = int(fi_mx.tolist()[0])  # guard: allow-sync
+                        fs_row = fs_mx.tolist()[0]  # guard: allow-sync
+                        st = (float(fs_row[0]), float(fs_row[1]), float(fs_row[2]))
+                    else:
+                        fi_mx = gpu_argmax_nan(full_l2d)
+                        mx.eval(fi_mx)  # guard: allow-eval
+                        i_val = int(fi_mx.tolist()[0])  # guard: allow-sync
+                        st = None
+                    l2d = full_l2d
+                    if script_head_k is not None and i_val >= int(script_head_k):
+                        page_slice_active = False
+                        slice_tail_latched = True
+                        if hasattr(self.lm, "set_leading_vocab_slice"):
+                            self.lm.set_leading_vocab_slice(False)
+                return i_val, (st if need_conf else None), l2d
             i_mx = gpu_argmax_nan(l2d)
             mx.eval(h_keep, i_mx)  # guard: allow-eval
             return int(i_mx.tolist()[0]), None, l2d  # guard: allow-sync
 
-        logits0_mx = self.lm.project_logits(last_h)
-        idx0_val, stats0_val, logits0_2d = _eval_logits_argmax(logits0_mx, last_h)
+        try:
+            logits0_mx = self.lm.project_logits(last_h)
+            idx0_val, stats0_val, logits0_2d = _eval_logits_argmax(logits0_mx, last_h)
+        except BaseException:
+            if hasattr(self.lm, "set_leading_vocab_slice"):
+                self.lm.set_leading_vocab_slice(False)
+            raise
         prefill_ms = (time.perf_counter() - t_prefill0) * 1000.0
 
         # Prepare grammars / drafter for decode
@@ -1325,7 +1513,7 @@ class FastOvisOCREngine:
                 if active_table_gram is not None and active_table_gram.is_active:
                     full_mask = active_table_gram.prepare_mask(vocab_size=self.tokenizer.vocab_size)
                     if full_mask is not None:
-                        active_mask = full_mask[self._new_to_old] if self.vocab_remap is not None else full_mask[: len(work)]
+                        active_mask = full_mask[self._new_to_old[: len(work)]]
                         if np.any(active_mask):
                             masked = np.where(active_mask, work, -1e9)
                             chosen_tok = int(self._new_to_old[safe_argmax_1d(masked)])
@@ -1588,6 +1776,11 @@ class FastOvisOCREngine:
                         vocab_limit=vocab_limit,
                         stop_token_ids=stop_ids,
                         rope_offset_delta=rope_delta,
+                        slice_fallback_margin=(_SCRIPT_HEAD_FALLBACK_MARGIN if page_slice_active else None),
+                        slice_leading_k=script_head_k,
+                        slice_byte_fallback_ids=(byte_fb_ids if page_slice_active else None),
+                        on_slice_fallback=_on_slice_fallback,
+                        on_slice_tail_hit=_on_slice_tail_hit,
                     )
                     accepted_draft_tokens += int(n_matched)
                     next_pending: list[int] = []
@@ -1682,6 +1875,8 @@ class FastOvisOCREngine:
                     pending_tokens.extend(used)
 
         decode_ms = (time.perf_counter() - t_dec0) * 1000.0
+        if hasattr(self.lm, "set_leading_vocab_slice"):
+            self.lm.set_leading_vocab_slice(False)
         peak_gb = float(mx.get_peak_memory() / 1e9)
         hit_length = (not hit_eos) and not (json_matcher is not None and json_matcher.is_stopped())
         tail_rep4 = max(
@@ -2085,6 +2280,13 @@ class FastOvisOCREngine:
             metadata["logprob_confidence"] = conf_summary.to_dict()
         if loop_trim is not None:
             metadata["loop_trim"] = loop_trim
+        if script_head_k is not None:
+            metadata["script_head_slice"] = {
+                "routed": bool(page_routed_slice),
+                "tail_latched_full": bool(slice_tail_latched),
+                "fallback_steps": int(slice_fallback_steps),
+                "k_latin": int(script_head_k),
+            }
 
         finish_reason = (
             "stop"
@@ -2923,6 +3125,8 @@ class FastOvisOCREngine:
             for i in range(n_items)
         ]
 
+        if hasattr(getattr(self, "lm", None), "set_leading_vocab_slice"):
+            self.lm.set_leading_vocab_slice(False)
         mm_results, mm_stats = batched_multimodal_generate(
             lm=self.lm,
             vision_model=self.vision_model,

@@ -1484,6 +1484,84 @@ class Qwen3DecoderBlock(nn.Module):
         return h + self.mlp(self.post_attention_layernorm(h))
 
 
+class PermutedTiedEmbedding(nn.Module):
+    """Zero-extra-RAM row-permuted tied embedding/lm_head supporting full or leading-slice projection."""
+
+    def __init__(
+        self,
+        orig_emb: nn.Embedding | nn.QuantizedEmbedding,
+        perm_to_old: np.ndarray,
+        leading_k: int,
+    ) -> None:
+        super().__init__()
+        perm = np.asarray(perm_to_old, dtype=np.int32)
+        vocab_sz = int(orig_emb.weight.shape[0])
+        if perm.ndim != 1 or perm.size != vocab_sz:
+            raise ValueError(f"Expected 1D permutation of length {vocab_sz}, got {perm.shape}")
+        if not (0 < int(leading_k) <= vocab_sz):
+            raise ValueError(f"leading_k={leading_k} out of bounds for vocab_size={vocab_sz}")
+
+        self.full_vocab = vocab_sz
+        self.leading_k = int(leading_k)
+        self.perm_to_old = perm
+        old_to_perm = np.empty(vocab_sz, dtype=np.int32)
+        old_to_perm[perm] = np.arange(vocab_sz, dtype=np.int32)
+        self.old_to_perm = old_to_perm
+        self.old_to_perm_mx = mx.array(old_to_perm, dtype=mx.int32)
+        self.use_leading_slice: bool = False
+
+        perm_mx = mx.array(perm, dtype=mx.int32)
+        self.is_quantized = isinstance(orig_emb, nn.QuantizedEmbedding)
+        self.weight = mx.contiguous(mx.take(orig_emb.weight, perm_mx, axis=0))
+        self.w_lead = self.weight[: self.leading_k]
+        if self.is_quantized:
+            self.dims = int(orig_emb.dims)
+            self.group_size = int(orig_emb.group_size)
+            self.bits = int(orig_emb.bits)
+            self.mode = orig_emb.mode
+            self.scales = mx.contiguous(mx.take(orig_emb.scales, perm_mx, axis=0))
+            self.s_lead = self.scales[: self.leading_k]
+            orig_biases = getattr(orig_emb, "biases", None)
+            self.biases = mx.contiguous(mx.take(orig_biases, perm_mx, axis=0)) if orig_biases is not None else None
+            self.b_lead = self.biases[: self.leading_k] if self.biases is not None else None
+            mx.eval(self.weight, self.scales, self.old_to_perm_mx)
+            if self.biases is not None:
+                mx.eval(self.biases)
+        else:
+            self.dims = int(orig_emb.weight.shape[1])
+            mx.eval(self.weight, self.old_to_perm_mx)
+
+    def __call__(self, indices: mx.array) -> mx.array:
+        mapped = mx.take(self.old_to_perm_mx, indices, axis=0)
+        if self.is_quantized:
+            return mx.dequantize(
+                mx.take(self.weight, mapped, axis=0),
+                mx.take(self.scales, mapped, axis=0),
+                mx.take(self.biases, mapped, axis=0) if self.biases is not None else None,
+                group_size=self.group_size,
+                bits=self.bits,
+                mode=self.mode,
+                dtype=mx.bfloat16,
+            )
+        return mx.take(self.weight, mapped, axis=0)
+
+    def as_linear(self, x: mx.array, *, full_vocab: bool = False) -> mx.array:
+        use_slice = self.use_leading_slice and not full_vocab
+        if self.is_quantized:
+            return mx.quantized_matmul(
+                x,
+                self.w_lead if use_slice else self.weight,
+                scales=self.s_lead if use_slice else self.scales,
+                biases=self.b_lead if use_slice else self.biases,
+                transpose=True,
+                group_size=self.group_size,
+                bits=self.bits,
+                mode=self.mode,
+            )
+        w = self.w_lead if use_slice else self.weight
+        return mx.matmul(x, w.T)
+
+
 class FastQwen3Model(nn.Module):
     """Self-contained MLX `Qwen3.5` / `Qwen3.6` causal LM with header-filtered shard loading & `lora_accel`."""
 
@@ -1707,10 +1785,40 @@ class FastQwen3Model(nn.Module):
         return self.norm(h)
 
     @property
+    def leading_vocab_k(self) -> int | None:
+        if isinstance(self.embed_tokens, PermutedTiedEmbedding):
+            return self.embed_tokens.leading_k
+        return None
+
+    def install_leading_vocab_permutation(self, perm_to_old: np.ndarray, leading_k: int) -> None:
+        """Permute tied embedding/lm_head rows in place so a leading slice can run with 0 duplicate RAM."""
+        if not self.cfg.tie_word_embeddings or self.lm_head is not None or self.vocab_remap is not None:
+            raise ValueError("Leading vocab permutation requires full untrimmed tied word embeddings")
+        old_emb = self.embed_tokens
+        if not isinstance(old_emb, (nn.Embedding, nn.QuantizedEmbedding)):
+            raise TypeError(f"Unsupported tied embedding module {type(old_emb).__name__}")
+        perm_emb = PermutedTiedEmbedding(old_emb, perm_to_old, leading_k)
+        self.embed_tokens = perm_emb
+        del old_emb
+        gc.collect()
+        mx.clear_cache()
+
+    def set_leading_vocab_slice(self, enabled: bool) -> None:
+        """Toggle leading-slice projection on an installed `PermutedTiedEmbedding`."""
+        if isinstance(self.embed_tokens, PermutedTiedEmbedding):
+            self.embed_tokens.use_leading_slice = bool(enabled)
+
+    @property
     def has_full_vocab_fallback(self) -> bool:
-        return bool(self._cold_lm_head is not None or (self.vocab_remap is not None and self.cfg.tie_word_embeddings))
+        return bool(
+            self._cold_lm_head is not None
+            or (self.vocab_remap is not None and self.cfg.tie_word_embeddings)
+            or isinstance(self.embed_tokens, PermutedTiedEmbedding)
+        )
 
     def project_logits(self, h: mx.array, *, full_vocab: bool = False) -> mx.array:
+        if isinstance(self.embed_tokens, PermutedTiedEmbedding) and self.lm_head is None and not (full_vocab and self._cold_lm_head is not None):
+            return self.embed_tokens.as_linear(h, full_vocab=full_vocab)
         if full_vocab:
             if self._cold_lm_head is not None:
                 return self._cold_lm_head(h)
@@ -1739,7 +1847,11 @@ class FastQwen3Model(nn.Module):
             proj = self.embed_tokens
 
         tids = token_ids.astype(mx.int32)
-        if isinstance(proj, (nn.QuantizedLinear, nn.QuantizedEmbedding)):
+        if isinstance(proj, PermutedTiedEmbedding):
+            tids = mx.take(proj.old_to_perm_mx, tids, axis=0)
+        if isinstance(proj, (nn.QuantizedLinear, nn.QuantizedEmbedding)) or (
+            isinstance(proj, PermutedTiedEmbedding) and proj.is_quantized
+        ):
             w_sub = mx.take(proj.weight, tids, axis=0)
             s_sub = mx.take(proj.scales, tids, axis=0)
             b_raw = getattr(proj, "biases", None)

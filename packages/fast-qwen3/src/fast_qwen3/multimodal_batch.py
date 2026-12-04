@@ -146,7 +146,7 @@ def select_next_token_1d(
     elif table_gram is not None and getattr(table_gram, "is_active", False):
         full_mask = table_gram.prepare_mask(vocab_size=vocab_size)
         if full_mask is not None:
-            active_mask = full_mask[new_to_old] if vocab_remap is not None else full_mask[: len(work)]
+            active_mask = full_mask[new_to_old[: len(work)]]
             if np.any(active_mask):
                 work = np.where(active_mask, work, -1e9)
                 argmax_idx = safe_argmax_1d(work)
