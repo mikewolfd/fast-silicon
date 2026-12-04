@@ -438,3 +438,58 @@ def test_setup_all_ocr_model_planning_and_local_staging_cpu(
     (dst / "model.safetensors").write_bytes(b"corrupted")
     with pytest.raises(RuntimeError, match="SHA-256 verification failed"):
         mod.stage_ovisocr3_8bit(dst, verify_only=True)
+
+
+def test_resolve_x4v_precedence_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fast_ocr import (
+        OVIS3_X4V_LOCAL_DIRNAME,
+        OVIS3_X4V_MODEL_DIR_ENV,
+        SCRIPT_HEAD_LEAD_FILENAME,
+        resolve_ovis3_x4v_local_dir,
+    )
+
+    fake_home = tmp_path / "home"
+    hub_root = fake_home / ".cache" / "huggingface" / "hub"
+    _make_model_dir(
+        hub_root / ("models--" + DEFAULT_OVIS_REPO.replace("/", "--")) / "snapshots" / "rev2",
+        payload=b"ovis2-weights",
+    )
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("HF_HUB_CACHE", str(hub_root))
+    for var in ("FAST_OCR_MODEL_DIR", "FAST_OCR_GFM_MODEL_DIR", "FAST_OCR_PREFER_GFM", OVIS3_MODEL_DIR_ENV, OVIS3_X4V_MODEL_DIR_ENV):
+        monkeypatch.delenv(var, raising=False)
+
+    ovis3_dir = _make_model_dir(
+        fake_home / ".cache" / "fast-silicon" / OVIS3_LOCAL_DIRNAME,
+        payload=b"ovis3-weights",
+        with_manifest=True,
+    )
+
+    # No x4v staging: the explicit preset fails with the convert hint; defaults keep the 8-bit dir.
+    with pytest.raises(FileNotFoundError, match="convert_x4v"):
+        resolve_ocr_model_dir("ovisocr3-x4v", local_files_only=True)
+    assert resolve_ovis3_x4v_local_dir() is None
+    assert resolve_ocr_model_dir("", local_files_only=True) == ovis3_dir.resolve()
+    assert resolve_paths().active_default_preset == "ovisocr3"
+
+    # Staged x4v outranks the 8-bit dir for the default and ovisocr3 presets (fs-yqqk promotion).
+    x4v_dir = _make_model_dir(
+        fake_home / ".cache" / "fast-silicon" / OVIS3_X4V_LOCAL_DIRNAME,
+        payload=b"x4v-weights",
+    )
+    (x4v_dir / SCRIPT_HEAD_LEAD_FILENAME).write_bytes(b"lead-sidecar")
+    write_model_sha256_manifest(x4v_dir)
+    assert resolve_ovis3_x4v_local_dir() == x4v_dir.resolve()
+    for preset in ("", "ovis", "ovisocr3", "ovis3", "ovisocr3-x4v", "x4v"):
+        assert resolve_ocr_model_dir(preset, local_files_only=True) == x4v_dir.resolve(), preset
+    p = resolve_paths()
+    assert p.active_default_preset == "ovisocr3-x4v"
+    assert p.ovis3_x4v_staged_dir == x4v_dir.resolve()
+    assert p.ovis3_staged_dir == ovis3_dir.resolve()
+    assert inspect_ocr_model_dir(x4v_dir)["resolved_preset"] == "ovisocr3-x4v"
+    assert inspect_ocr_model_dir(ovis3_dir, requested="ovisocr3")["resolved_preset"] == "ovisocr3-8bit"
+
+    # A staged x4v dir without its lead sidecar is broken staging and fails loudly.
+    (x4v_dir / SCRIPT_HEAD_LEAD_FILENAME).unlink()
+    with pytest.raises(FileNotFoundError, match=SCRIPT_HEAD_LEAD_FILENAME):
+        resolve_ovis3_x4v_local_dir()

@@ -223,3 +223,116 @@ def test_verify_draft_sequence_margin_and_byte_fallback_auto_latches() -> None:
     )
     assert sl_emitted == ref_emitted
     assert fb_count >= 1
+
+
+def test_permuted_tied_embedding_lead_override_x4v_cpu() -> None:
+    cfg, m = _make_tiny_tied_model(quantize=True, seed=31)
+    _, m_dense = _make_tiny_tied_model(quantize=False, seed=31)
+    bf16_w = m_dense.embed_tokens.weight
+    rng = np.random.default_rng(11)
+    perm_to_old = rng.permutation(cfg.vocab_size).astype(np.int32)
+    k_lead = 64
+    m.install_leading_vocab_permutation(perm_to_old, k_lead)
+    pe = m.embed_tokens
+    assert isinstance(pe, PermutedTiedEmbedding) and not pe.has_lead_override
+
+    h = mx.random.normal((1, 2, cfg.hidden_size), dtype=mx.bfloat16)
+    m.set_leading_vocab_slice(True)
+    base_slice = m.project_logits(h)
+    base_full = m.project_logits(h, full_vocab=True)
+    toks = mx.array([[0, 5, 63, 64, 127]], dtype=mx.int32)
+    base_lookup = pe(toks)
+    mx.eval(base_slice, base_full, base_lookup)
+
+    lead_rows = mx.take(bf16_w, mx.array(perm_to_old[:k_lead], dtype=mx.int32), axis=0)
+
+    # Same-bits override quantized from the BF16 rows must be bit-identical to the base slice views
+    # (row-wise quantization commutes with row selection).
+    w8, s8, b8 = mx.quantize(lead_rows, group_size=64, bits=8)
+    pe.attach_lead_override(w8, s8, b8, bits=8, group_size=64)
+    same_bits_slice = m.project_logits(h)
+    mx.eval(same_bits_slice)
+    assert np.max(np.abs(np.asarray(same_bits_slice.astype(mx.float32)) - np.asarray(base_slice.astype(mx.float32)))) == 0.0
+
+    # The x4v shape: a W4 override scores the slice; lookup and full-vocab fallback keep base tensors.
+    w4, s4, b4 = mx.quantize(lead_rows, group_size=64, bits=4)
+    pe.attach_lead_override(w4, s4, b4, bits=4, group_size=64)
+    ovr_slice = m.project_logits(h)
+    ovr_full = m.project_logits(h, full_vocab=True)
+    ovr_lookup = pe(toks)
+    manual = mx.quantized_matmul(h, w4, scales=s4, biases=b4, transpose=True, group_size=64, bits=4)
+    mx.eval(ovr_slice, ovr_full, ovr_lookup, manual)
+    assert ovr_slice.shape[-1] == k_lead
+    assert np.max(np.abs(np.asarray(ovr_slice.astype(mx.float32)) - np.asarray(manual.astype(mx.float32)))) == 0.0
+    assert np.max(np.abs(np.asarray(ovr_full.astype(mx.float32)) - np.asarray(base_full.astype(mx.float32)))) == 0.0
+    assert np.max(np.abs(np.asarray(ovr_lookup.astype(mx.float32)) - np.asarray(base_lookup.astype(mx.float32)))) == 0.0
+
+    # Wrong row count is rejected.
+    try:
+        pe.attach_lead_override(w4[:32], s4[:32], b4[:32], bits=4, group_size=64)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for wrong lead override row count")
+
+
+def test_attach_script_head_lead_sidecar_pins_cpu(tmp_path: Any) -> None:
+    import warnings as _warnings
+
+    from fast_ocr.ovis_engine import attach_script_head_lead_sidecar, script_head_perm_sha256
+    from fast_ocr.paths import SCRIPT_HEAD_LEAD_FILENAME
+
+    cfg, m = _make_tiny_tied_model(quantize=True, seed=37)
+    _, m_dense = _make_tiny_tied_model(quantize=False, seed=37)
+    rng = np.random.default_rng(13)
+    perm_to_old = rng.permutation(cfg.vocab_size).astype(np.int32)
+    k_lead = 64
+    m.install_leading_vocab_permutation(perm_to_old, k_lead)
+
+    # No sidecar file: a clean no-op.
+    assert attach_script_head_lead_sidecar(m, tmp_path, perm_to_old, k_lead) is False
+    assert m.embed_tokens.has_lead_override is False
+
+    lead_rows = mx.take(m_dense.embed_tokens.weight, mx.array(perm_to_old[:k_lead], dtype=mx.int32), axis=0)
+    w4, s4, b4 = mx.quantize(lead_rows, group_size=64, bits=4)
+    side = tmp_path / SCRIPT_HEAD_LEAD_FILENAME
+
+    def _write(meta: dict[str, str]) -> None:
+        mx.save_safetensors(
+            str(side),
+            {"script_head_lead.weight": w4, "script_head_lead.scales": s4, "script_head_lead.biases": b4},
+            metadata=meta,
+        )
+
+    good_meta = {
+        "k": str(k_lead),
+        "bits": "4",
+        "group_size": "64",
+        "mode": "affine",
+        "perm_sha256": script_head_perm_sha256(perm_to_old),
+    }
+
+    # A sidecar pinned to a different permutation is staging drift: skipped with a warning.
+    _write({**good_meta, "perm_sha256": "0" * 64})
+    with _warnings.catch_warnings(record=True) as caught:
+        _warnings.simplefilter("always")
+        assert attach_script_head_lead_sidecar(m, tmp_path, perm_to_old, k_lead) is False
+    assert m.embed_tokens.has_lead_override is False
+    assert any("perm_sha256" in str(w.message) for w in caught)
+
+    _write({**good_meta, "k": str(k_lead + 64)})
+    with _warnings.catch_warnings(record=True):
+        _warnings.simplefilter("always")
+        assert attach_script_head_lead_sidecar(m, tmp_path, perm_to_old, k_lead) is False
+
+    _write(good_meta)
+    assert attach_script_head_lead_sidecar(m, tmp_path, perm_to_old, k_lead) is True
+    pe = m.embed_tokens
+    assert pe.has_lead_override and pe.lead_bits == 4 and pe.lead_group_size == 64
+
+    h = mx.random.normal((1, 2, cfg.hidden_size), dtype=mx.bfloat16)
+    m.set_leading_vocab_slice(True)
+    got = m.project_logits(h)
+    manual = mx.quantized_matmul(h, w4, scales=s4, biases=b4, transpose=True, group_size=64, bits=4)
+    mx.eval(got, manual)
+    assert np.max(np.abs(np.asarray(got.astype(mx.float32)) - np.asarray(manual.astype(mx.float32)))) == 0.0

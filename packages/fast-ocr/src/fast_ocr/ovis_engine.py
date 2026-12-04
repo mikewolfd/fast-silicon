@@ -65,6 +65,7 @@ from .paths import (
     DEFAULT_OVIS_REPO,
     OCR_MODEL_PRESETS,
     OCR_PRESET_FALLBACKS,
+    SCRIPT_HEAD_LEAD_FILENAME,
     _find_local_hf_snapshot,
     resolve_ocr_model_dir,
     resolve_v7final_local_dir,
@@ -490,6 +491,97 @@ def _collect_raw_non_ascii_byte_indices(
         if "\ufffd" in tokenizer.decode([orig_id], skip_special_tokens=False):
             out.append(idx)
     return frozenset(out)
+
+
+def compute_latin_leading_permutation(
+    tokenizer: FastQwen3Tokenizer,
+    vocab_size: int,
+    special_ids: Sequence[int],
+) -> tuple[np.ndarray, int] | None:
+    """Return `(perm_to_old, k_latin)` for the leading Latin head slice, or `None` when not applicable.
+
+    The x4v converter must produce bit-identical sidecar rows for the permutation this engine installs,
+    so both call this one function.
+    """
+    lead_remap = build_ocr_vocab_subset(
+        tokenizer,
+        full_vocab_size=vocab_size,
+        special_ids=tuple(special_ids),
+        target_size=None,
+        latin_only=True,
+        languages=None,
+    )
+    if lead_remap is None or not (0 < lead_remap.vocab_size < int(vocab_size)):
+        return None
+    lat_keep = lead_remap.new_to_old
+    k_raw = int(lat_keep.size)
+    pad_n = (64 - (k_raw % 64)) % 64
+    if k_raw + pad_n >= int(vocab_size):
+        return None
+    lat_set = set(int(x) for x in lat_keep.tolist())
+    tail_ids = np.array(
+        [i for i in range(int(vocab_size)) if i not in lat_set],
+        dtype=np.int32,
+    )
+    perm_to_old = np.concatenate([lat_keep, tail_ids]).astype(np.int32)
+    return perm_to_old, k_raw + pad_n
+
+
+def script_head_perm_sha256(perm_to_old: np.ndarray) -> str:
+    """SHA-256 over the little-endian int32 bytes of `perm_to_old`, used to pin sidecar rows to a permutation."""
+    import hashlib
+
+    arr = np.ascontiguousarray(np.asarray(perm_to_old, dtype="<i4"))
+    return hashlib.sha256(arr.tobytes()).hexdigest()
+
+
+def attach_script_head_lead_sidecar(
+    lm: FastQwen3Model,
+    model_dir: Path,
+    perm_to_old: np.ndarray,
+    k_latin: int,
+) -> bool:
+    """Attach the x4v W4 leading-slice sidecar to an installed `PermutedTiedEmbedding`, verifying its pins.
+
+    A sidecar whose `k` or permutation hash does not match what this engine computed is staging drift:
+    it is skipped with a warning and the engine keeps the base-precision slice views.
+    """
+    side = Path(model_dir) / SCRIPT_HEAD_LEAD_FILENAME
+    if not side.is_file():
+        return False
+    import warnings
+
+    try:
+        tensors, meta = mx.load(str(side), return_metadata=True)
+    except Exception as exc:
+        warnings.warn(f"Failed to read {side.name}: {exc}; using base-precision head slice.", stacklevel=2)
+        return False
+    meta = meta or {}
+    want_k = str(int(k_latin))
+    want_hash = script_head_perm_sha256(perm_to_old)
+    if meta.get("k") != want_k or meta.get("perm_sha256") != want_hash:
+        warnings.warn(
+            f"{side.name} pins k={meta.get('k')}, perm_sha256={str(meta.get('perm_sha256'))[:12]}... but this "
+            f"engine computed k={want_k}, perm_sha256={want_hash[:12]}...; using base-precision head slice.",
+            stacklevel=2,
+        )
+        return False
+    emb = lm.embed_tokens
+    if not hasattr(emb, "attach_lead_override"):
+        return False
+    try:
+        emb.attach_lead_override(
+            tensors["script_head_lead.weight"],
+            tensors["script_head_lead.scales"],
+            tensors["script_head_lead.biases"],
+            bits=int(meta.get("bits", "4")),
+            group_size=int(meta.get("group_size", "64")),
+            mode=str(meta.get("mode", "affine")),
+        )
+    except (KeyError, ValueError) as exc:
+        warnings.warn(f"Invalid {side.name}: {exc}; using base-precision head slice.", stacklevel=2)
+        return False
+    return True
 
 
 def resolve_vision_rotation_cw(vision_res: OCRResult | None, *, auto_orient: bool) -> int:
@@ -956,38 +1048,26 @@ class FastOvisOCREngine:
             and hasattr(self.lm, "install_leading_vocab_permutation")
             and _languages_use_latin_only(self.languages)
         ):
-            lead_remap = build_ocr_vocab_subset(
+            lead_perm = compute_latin_leading_permutation(
                 self.tokenizer,
-                full_vocab_size=lm_cfg.vocab_size,
-                special_ids=specials,
-                target_size=None,
-                latin_only=True,
-                languages=None,
+                int(lm_cfg.vocab_size),
+                specials,
             )
-            if lead_remap is not None and 0 < lead_remap.vocab_size < int(lm_cfg.vocab_size):
-                lat_keep = lead_remap.new_to_old
-                k_raw = int(lat_keep.size)
-                pad_n = (64 - (k_raw % 64)) % 64
-                if k_raw + pad_n < int(lm_cfg.vocab_size):
-                    lat_set = set(int(x) for x in lat_keep.tolist())
-                    tail_ids = np.array(
-                        [i for i in range(int(lm_cfg.vocab_size)) if i not in lat_set],
-                        dtype=np.int32,
-                    )
-                    perm_to_old = np.concatenate([lat_keep, tail_ids]).astype(np.int32)
-                    k_latin = k_raw + pad_n
-                    self.lm.install_leading_vocab_permutation(perm_to_old, k_latin)
-                    old_to_perm = np.empty(int(lm_cfg.vocab_size), dtype=np.int32)
-                    old_to_perm[perm_to_old] = np.arange(int(lm_cfg.vocab_size), dtype=np.int32)
-                    self._new_to_old = perm_to_old
-                    self._new_to_old_mx = mx.array(perm_to_old, dtype=mx.int32)
-                    self._old_to_new = old_to_perm
-                    self._script_head_k = k_latin
-                    self._script_byte_fallback_ids = _collect_raw_non_ascii_byte_indices(
-                        self.tokenizer,
-                        perm_to_old,
-                        k_latin,
-                    )
+            if lead_perm is not None:
+                perm_to_old, k_latin = lead_perm
+                self.lm.install_leading_vocab_permutation(perm_to_old, k_latin)
+                attach_script_head_lead_sidecar(self.lm, self.model_dir, perm_to_old, k_latin)
+                old_to_perm = np.empty(int(lm_cfg.vocab_size), dtype=np.int32)
+                old_to_perm[perm_to_old] = np.arange(int(lm_cfg.vocab_size), dtype=np.int32)
+                self._new_to_old = perm_to_old
+                self._new_to_old_mx = mx.array(perm_to_old, dtype=mx.int32)
+                self._old_to_new = old_to_perm
+                self._script_head_k = k_latin
+                self._script_byte_fallback_ids = _collect_raw_non_ascii_byte_indices(
+                    self.tokenizer,
+                    perm_to_old,
+                    k_latin,
+                )
         self._vision_prepass: AppleVisionOCR | None = None
         if warmup:
             self._warmup()

@@ -1509,6 +1509,7 @@ class PermutedTiedEmbedding(nn.Module):
         self.old_to_perm = old_to_perm
         self.old_to_perm_mx = mx.array(old_to_perm, dtype=mx.int32)
         self.use_leading_slice: bool = False
+        self.has_lead_override: bool = False
 
         perm_mx = mx.array(perm, dtype=mx.int32)
         self.is_quantized = isinstance(orig_emb, nn.QuantizedEmbedding)
@@ -1545,8 +1546,51 @@ class PermutedTiedEmbedding(nn.Module):
             )
         return mx.take(self.weight, mapped, axis=0)
 
+    def attach_lead_override(
+        self,
+        weight: mx.array,
+        scales: mx.array,
+        biases: mx.array,
+        *,
+        bits: int,
+        group_size: int,
+        mode: str = "affine",
+    ) -> None:
+        """Attach a separately quantized copy of the leading-slice rows, used only by the slice projection.
+
+        Token lookup and the full-vocab fallback projection keep the base tensors, so the engine's
+        margin / raw-byte verification re-scores suspect steps at the base precision.
+        """
+        if int(weight.shape[0]) != self.leading_k or int(scales.shape[0]) != self.leading_k:
+            raise ValueError(
+                f"Lead override rows {int(weight.shape[0])}/{int(scales.shape[0])} != leading_k={self.leading_k}"
+            )
+        if int(weight.shape[-1]) * 32 != self.dims * int(bits):
+            raise ValueError(
+                f"Lead override packed width {int(weight.shape[-1])} inconsistent with dims={self.dims}, bits={bits}"
+            )
+        self.lw = weight
+        self.ls = scales
+        self.lb = biases
+        self.lead_bits = int(bits)
+        self.lead_group_size = int(group_size)
+        self.lead_mode = str(mode)
+        self.has_lead_override = True
+        mx.eval(self.lw, self.ls, self.lb)
+
     def as_linear(self, x: mx.array, *, full_vocab: bool = False) -> mx.array:
         use_slice = self.use_leading_slice and not full_vocab
+        if use_slice and self.has_lead_override:
+            return mx.quantized_matmul(
+                x,
+                self.lw,
+                scales=self.ls,
+                biases=self.lb,
+                transpose=True,
+                group_size=self.lead_group_size,
+                bits=self.lead_bits,
+                mode=self.lead_mode,
+            )
         if self.is_quantized:
             return mx.quantized_matmul(
                 x,

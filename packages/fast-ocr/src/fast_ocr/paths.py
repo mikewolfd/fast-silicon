@@ -32,6 +32,30 @@ OVIS3_CONVERSION_RECIPE: dict[str, Any] = {
     "q_mode": "affine",
 }
 
+# x4v mixed-precision OvisOCR3 (fs-yqqk, promoted 2026-12-04): the 8-bit recipe with interior MLPs
+# (layers 1..N-2) requantized W4-g64 and the tied embed/head W6-g64, both from the BF16 source, plus a
+# sidecar W4-g64 copy of the leading Latin head-slice rows (`SCRIPT_HEAD_LEAD_FILENAME`) scored on routed
+# steps with the engine's existing <4.0-margin / raw-byte fallback to the W6 full head. Measured on the
+# base M5: 1.205x vs the 8-bit stock wall, output byte-identical to the all-W6-head arm on all 22 probe
+# documents, FinTabNet and CJK unchanged, lower end-of-run memory. Stage via `python -m fast_ocr.convert_x4v`
+# on a machine holding both the staged 8-bit dir and the BF16 source snapshot. When staged it is preferred
+# over the 8-bit dir for the default and `ovisocr3` presets; GDN/attention projections stay 8-bit (a W6
+# re-scope of those is gated behind its own probe).
+OVIS3_X4V_MODEL_DIR_ENV: str = "FAST_OCR_OVIS3_X4V_MODEL_DIR"
+OVIS3_X4V_LOCAL_DIRNAME: str = "ovisocr3_x4v"
+SCRIPT_HEAD_LEAD_FILENAME: str = "script_head_lead_w4.safetensors"
+OVIS3_X4V_CONVERSION_RECIPE: dict[str, Any] = {
+    "source_repo": OVIS3_SOURCE_REPO,
+    "base_recipe": dict(OVIS3_CONVERSION_RECIPE),
+    "interior_mlp_bits": 4,
+    "interior_mlp_layers": "1..num_hidden_layers-2",
+    "tied_embed_head_bits": 6,
+    "script_head_lead_bits": 4,
+    "q_group_size": 64,
+    "q_mode": "affine",
+    "ticket": "fs-yqqk",
+}
+
 OCR_MODEL_PRESETS: dict[str, str] = {
     "ovis": DEFAULT_OVIS_REPO,
     "ovisocr2": DEFAULT_OVIS_REPO,
@@ -51,6 +75,8 @@ OCR_PRESET_FALLBACKS: dict[str, tuple[str, ...]] = {
 _GFM_PRESETS: frozenset[str] = frozenset({"ovis-gfm", "ovisocr2-gfm", "v7final"})
 OVIS3_PRESET_ALIASES: frozenset[str] = frozenset({"ovisocr3", "ovis3"})
 _OVIS3_PRESETS: frozenset[str] = OVIS3_PRESET_ALIASES
+# Presets that require the staged x4v mixed-precision conversion (no 8-bit fallback).
+_OVIS3_X4V_PRESETS: frozenset[str] = frozenset({"ovisocr3-x4v", "ovis3-x4v", "x4v"})
 # Presets that follow the default model: staged OvisOCR3, else OvisOCR2-8bit.
 _DEFAULT_OVIS_PRESETS: frozenset[str] = frozenset({"", "ovis"})
 _BASE_OVIS_PRESETS: frozenset[str] = frozenset({"", "ovis", "ovisocr2", "ovis2"})
@@ -291,6 +317,23 @@ def resolve_ovis3_local_dir(*, verify_sha256: bool = False, require_manifest: bo
     return cand
 
 
+def resolve_ovis3_x4v_local_dir(*, verify_sha256: bool = False, require_manifest: bool = False) -> Path | None:
+    """Return the staged x4v mixed-precision OvisOCR3 (`$FAST_OCR_OVIS3_X4V_MODEL_DIR` or `$HOME/.cache/fast-silicon/ovisocr3_x4v`)."""
+    cand = _resolve_staged_dir(OVIS3_X4V_MODEL_DIR_ENV, OVIS3_X4V_LOCAL_DIRNAME)
+    if cand is not None and not (cand / SCRIPT_HEAD_LEAD_FILENAME).is_file():
+        raise FileNotFoundError(
+            f"x4v model dir {cand} is missing {SCRIPT_HEAD_LEAD_FILENAME}; re-run `python -m fast_ocr.convert_x4v`."
+        )
+    if cand is not None and (verify_sha256 or require_manifest):
+        chk = verify_model_sha256_manifest(cand, require_manifest=require_manifest)
+        if not chk["ok"]:
+            raise ValueError(
+                f"OvisOCR3-x4v SHA-256 verification failed at {cand}: "
+                f"missing={chk['missing']}, mismatches={chk['mismatches']}, error={chk.get('error')}"
+            )
+    return cand
+
+
 def inspect_ocr_model_dir(
     model_dir: Path | str,
     *,
@@ -312,8 +355,15 @@ def inspect_ocr_model_dir(
         v7_dir = resolve_v7final_local_dir()
     except FileNotFoundError:
         v7_dir = None
+    x4v_dir: Path | None = None
+    try:
+        x4v_dir = resolve_ovis3_x4v_local_dir()
+    except FileNotFoundError:
+        x4v_dir = None
 
-    if req_low in _OVIS3_PRESETS or (ovis3_dir is not None and root == ovis3_dir) or root.name == OVIS3_LOCAL_DIRNAME:
+    if req_low in _OVIS3_X4V_PRESETS or (x4v_dir is not None and root == x4v_dir) or root.name == OVIS3_X4V_LOCAL_DIRNAME:
+        resolved_preset = "ovisocr3-x4v"
+    elif req_low in _OVIS3_PRESETS or (ovis3_dir is not None and root == ovis3_dir) or root.name == OVIS3_LOCAL_DIRNAME:
         resolved_preset = "ovisocr3-8bit"
     elif req_low in _GFM_PRESETS or (v7_dir is not None and root == v7_dir):
         resolved_preset = "v7final"
@@ -376,19 +426,30 @@ def resolve_ocr_model_dir(
                     raise ValueError(f"OCR model SHA-256 verification failed at {gfm_dir}: {chk}")
             return gfm_dir
 
-    if preset_key in _OVIS3_PRESETS:
+    if preset_key in _OVIS3_X4V_PRESETS:
+        x4v_dir = resolve_ovis3_x4v_local_dir(verify_sha256=verify_sha256)
+        if x4v_dir is None:
+            raise FileNotFoundError(
+                f"OvisOCR3-x4v is not staged: set {OVIS3_X4V_MODEL_DIR_ENV} or run `python -m fast_ocr.convert_x4v` "
+                f"on a machine holding the staged 8-bit dir and the {OVIS3_SOURCE_REPO} BF16 snapshot."
+            )
+        return x4v_dir
+    if preset_key in _OVIS3_PRESETS or preset_key in _DEFAULT_OVIS_PRESETS:
+        # fs-yqqk promotion (2026-12-04): the staged x4v mixed-precision conversion outranks the uniform
+        # 8-bit staging for the default and `ovisocr3` presets; `ovisocr3-8bit` is still reachable via
+        # FAST_OCR_OVIS3_MODEL_DIR pointing at it with the x4v dir absent, or an explicit directory path.
+        x4v_dir = resolve_ovis3_x4v_local_dir(verify_sha256=verify_sha256)
+        if x4v_dir is not None:
+            return x4v_dir
         ovis3_dir = resolve_ovis3_local_dir(verify_sha256=verify_sha256)
-        if ovis3_dir is None:
+        if ovis3_dir is not None:
+            return ovis3_dir
+        if preset_key in _OVIS3_PRESETS:
             raise FileNotFoundError(
                 f"OvisOCR3 is not staged: set {OVIS3_MODEL_DIR_ENV}, run "
                 f"`python scripts/setup_all.py --packages ocr --ocr-model ovisocr3`, or convert {OVIS3_SOURCE_REPO} "
                 f"into $HOME/.cache/fast-silicon/{OVIS3_LOCAL_DIRNAME} (see fast_ocr.paths)."
             )
-        return ovis3_dir
-    if preset_key in _DEFAULT_OVIS_PRESETS:
-        ovis3_dir = resolve_ovis3_local_dir(verify_sha256=verify_sha256)
-        if ovis3_dir is not None:
-            return ovis3_dir
 
     if raw:
         cand = Path(raw).expanduser()
@@ -450,6 +511,7 @@ class OCRPaths:
     active_default_preset: str
     default_fallback_repo: str = DEFAULT_OVIS_REPO
     ovis3_source_repo: str = OVIS3_SOURCE_REPO
+    ovis3_x4v_staged_dir: Path | None = None
 
     def resolve_model_dir(
         self,
@@ -473,9 +535,15 @@ def resolve_paths(*, prefer_gfm: bool | None = None) -> OCRPaths:
     ovis3_cache_dir = cache_root / OVIS3_LOCAL_DIRNAME
     ovis3_staged = resolve_ovis3_local_dir()
     v7final_staged = resolve_v7final_local_dir()
+    try:
+        x4v_staged = resolve_ovis3_x4v_local_dir()
+    except FileNotFoundError:
+        x4v_staged = None
     want_gfm = prefer_gfm if prefer_gfm is not None else _env_truthy("FAST_OCR_PREFER_GFM")
     if want_gfm and v7final_staged is not None:
         active_default = "v7final"
+    elif x4v_staged is not None:
+        active_default = "ovisocr3-x4v"
     elif ovis3_staged is not None:
         active_default = "ovisocr3"
     else:
@@ -486,4 +554,5 @@ def resolve_paths(*, prefer_gfm: bool | None = None) -> OCRPaths:
         ovis3_staged_dir=ovis3_staged,
         v7final_staged_dir=v7final_staged,
         active_default_preset=active_default,
+        ovis3_x4v_staged_dir=x4v_staged,
     )
