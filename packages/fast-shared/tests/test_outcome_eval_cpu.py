@@ -2317,3 +2317,54 @@ def test_clinc_flat_evaluator_matches_two_stage_headline_keys() -> None:
     assert r["stage1_domain_acc"] == pytest.approx(1.0)  # book_hotel is still the travel domain
     assert r["oos_auroc"] == pytest.approx(1.0) and r["oos_f1"] == pytest.approx(1.0)
     assert r["trivial"]["trivial_correct"] == pytest.approx(1.0)
+
+
+def test_extract_latex_equations_splits_multiline_align_and_preserves_nested_cases() -> None:
+    from fast_shared.outcome_eval.ocr import evaluate_omnidocbench, extract_latex_equations
+
+    # 1. Multi-line aligned / align* / gather / eqnarray / split expand to individual rows,
+    # keeping escaped `\&` intact while removing alignment `&`.
+    for env in ("aligned", "align*", "gather", "eqnarray", "split"):
+        md = (
+            f"$$\n\\begin{{{env}}}\n"
+            "A \\& B &= x + y \\\\[4pt]\n"
+            "C &= z + w\n"
+            f"\\end{{{env}}}\n$$"
+        )
+        got = extract_latex_equations(md)
+        assert len(got) == 2, f"Expected 2 split rows for {env}, got {got}"
+        assert "\\&" in got[0]
+        assert canonicalize_latex(got[0]) == canonicalize_latex("A \\& B = x + y")
+        assert canonicalize_latex(got[1]) == canonicalize_latex("C = z + w")
+
+    # 2. Nested cases inside aligned splits outer rows while keeping cases intact.
+    nested = (
+        "$$\n\\begin{aligned}\n"
+        "f(x) &= \\begin{cases} 1, & x > 0 \\\\ 0, & x \\le 0 \\end{cases} \\\\\n"
+        "g(x) &= x^2\n"
+        "\\end{aligned}\n$$"
+    )
+    got_nested = extract_latex_equations(nested)
+    assert len(got_nested) == 2
+    assert "\\begin{cases}" in got_nested[0] and "\\end{cases}" in got_nested[0]
+    assert "x^2" in got_nested[1]
+
+    # 3. Standalone cases / pmatrix / bmatrix / array MUST NOT be split.
+    for keep_env in ("cases", "pmatrix", "bmatrix", "array"):
+        inner = "{cc} a & b \\\\ c & d" if keep_env == "array" else "a & b \\\\ c & d"
+        keep_md = f"$$\n\\begin{{{keep_env}}} {inner} \\end{{{keep_env}}}\n$$"
+        got_keep = extract_latex_equations(keep_md)
+        assert len(got_keep) == 1, f"{keep_env} must not split: {got_keep}"
+
+    # 4. End-to-end OmniDocBench lifts synthetic multi-line aligned pred to 1.0 against separate gold rows.
+    gold_page = {
+        "image_name": "synth_align.png",
+        "equations": [
+            {"category_type": "equation_isolated", "latex": "$$A = x + y$$", "order": 1},
+            {"category_type": "equation_isolated", "latex": "$$B = z + w$$", "order": 2},
+        ],
+    }
+    pred_md = "$$\n\\begin{aligned}\nA &= x + y \\\\[4pt]\nB &= z + w\n\\end{aligned}\n$$"
+    ev = evaluate_omnidocbench([gold_page], [pred_md])
+    assert ev["formula_norm_sim"] == pytest.approx(1.0)
+    assert ev["omnidoc_overall"] == pytest.approx(1.0)

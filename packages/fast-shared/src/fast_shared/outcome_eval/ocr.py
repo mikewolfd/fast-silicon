@@ -924,18 +924,86 @@ def canonicalize_latex(expr: str) -> str:
     return s
 
 
+_LATEX_ENV_TOKEN_RE = re.compile(r"\\(begin|end)\s*\{([^}]+)\}")
+_SPLITTABLE_ENV_WRAP_RE = re.compile(
+    r"^\s*\\begin\{(aligned|align\*?|gather\*?|eqnarray\*?|split)\}(.*?)\\end\{\1\}\s*$",
+    re.DOTALL,
+)
+_UNESCAPED_ALIGN_TAB_RE = re.compile(r"(?<!\\)&")
+
+
+def _split_top_level_latex_rows(body: str) -> list[str]:
+    """Split on top-level ``\\\\`` outside braces and nested environments."""
+    parts: list[str] = []
+    brace_depth = 0
+    env_depth = 0
+    i = 0
+    n = len(body)
+    cur_start = 0
+    while i < n:
+        ch = body[i]
+        if ch == "\\":
+            m_env = _LATEX_ENV_TOKEN_RE.match(body, i)
+            if m_env:
+                kind = m_env.group(1)
+                env_depth = env_depth + 1 if kind == "begin" else max(0, env_depth - 1)
+                i = m_env.end()
+                continue
+            if i + 1 < n and body[i + 1] == "\\":
+                if brace_depth == 0 and env_depth == 0:
+                    seg = _UNESCAPED_ALIGN_TAB_RE.sub(" ", body[cur_start:i]).strip()
+                    if seg:
+                        parts.append(seg)
+                    j = i + 2
+                    if j < n and body[j] == "*":
+                        j += 1
+                    while j < n and body[j].isspace():
+                        j += 1
+                    if j < n and body[j] == "[":
+                        k = body.find("]", j + 1)
+                        if k != -1:
+                            j = k + 1
+                    cur_start = j
+                    i = j
+                    continue
+                i += 2
+                continue
+            i += 2 if i + 1 < n else 1
+            continue
+        if ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+        i += 1
+    tail = _UNESCAPED_ALIGN_TAB_RE.sub(" ", body[cur_start:]).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _append_extracted_equation(eqs: list[str], raw_body: str) -> None:
+    stripped = raw_body.strip()
+    if not stripped:
+        return
+    m_wrap = _SPLITTABLE_ENV_WRAP_RE.match(stripped)
+    if m_wrap:
+        rows = _split_top_level_latex_rows(m_wrap.group(2))
+        if rows:
+            eqs.extend(rows)
+            return
+    eqs.append(stripped)
+
+
 def extract_latex_equations(text: str) -> list[str]:
     """Extract display and inline LaTeX equations from Markdown OCR output."""
     eqs: list[str] = []
     for m in _DISPLAY_MATH_RE.finditer(text or ""):
         body = (m.group(1) if m.group(1) is not None else m.group(2)) or ""
-        if body.strip():
-            eqs.append(body.strip())
+        _append_extracted_equation(eqs, body)
     masked = _DISPLAY_MATH_RE.sub(" ", text or "")
     for m in _INLINE_MATH_RE.finditer(masked):
         body = (m.group(1) if m.group(1) is not None else m.group(2)) or ""
-        if body.strip():
-            eqs.append(body.strip())
+        _append_extracted_equation(eqs, body)
     return eqs
 
 
