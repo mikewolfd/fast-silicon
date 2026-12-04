@@ -593,11 +593,15 @@ def strip_running_headers_footers(
     *,
     vision_lines: Sequence[OCRLine] | None = None,
     line_rotation_cw: int = 0,
+    dropped: list[str] | None = None,
 ) -> str:
     """Strip likely running page headers and footers from leading/trailing OCR Markdown edges.
 
     Preserves tables, code fences, display math, equation numbers `(2)`, titles without running
-    page-number markers, and body prose. Never empties a non-empty document.
+    page-number markers, and body prose. Never empties a non-empty document. When ``dropped`` is
+    given, every removed line is appended to it in page order: the stripped furniture (GPO
+    authentication stamps, page numbers, footer URLs) is provenance signal for downstream
+    consumers, so callers surface it in result metadata instead of destroying it (fs-61uu audit).
     """
     if not markdown_text or not markdown_text.strip():
         return markdown_text
@@ -710,6 +714,8 @@ def strip_running_headers_footers(
     # Never delete every line of a non-empty transcription.
     if not any(ln.strip() for ln in kept):
         return markdown_text
+    if dropped is not None:
+        dropped.extend(lines[i].strip() for i in range(n) if drop_mask[i])
     while kept and not kept[0].strip():
         kept.pop(0)
     while kept and not kept[-1].strip():
@@ -905,6 +911,7 @@ def strip_multipage_headers_footers(
     vision_lines_by_page: Sequence[Sequence[OCRLine] | None] | None = None,
     min_pages: int = 3,
     min_fraction: float = 0.5,
+    dropped_by_page: list[list[str]] | None = None,
 ) -> list[str]:
     """Strip unnumbered running headers and footers repeated across a multi-page document.
 
@@ -912,9 +919,13 @@ def strip_multipage_headers_footers(
     of pages (strictly no-op when `len(pages) < 3`). Guards against stripping repeated table headers
     (`<table>`, `<thead>`, GFM pipes, multi-column headers, captions preceding tables), numbered or
     structural section titles, large-font display titles (when spatial boxes are available), and
-    unique printed page codes. Never empties a non-empty page.
+    unique printed page codes. Never empties a non-empty page. When ``dropped_by_page`` is given
+    it is reset to one list per page holding that page's removed lines in order, so callers can
+    surface stripped furniture as metadata instead of destroying it (fs-61uu audit).
     """
     n_pages = len(pages)
+    if dropped_by_page is not None:
+        dropped_by_page[:] = [[] for _ in range(n_pages)]
     if n_pages < 3:
         return list(pages)
 
@@ -1046,6 +1057,8 @@ def strip_multipage_headers_footers(
         if not any(ln.strip() for ln in kept):
             out_pages.append(page_text)
             continue
+        if dropped_by_page is not None:
+            dropped_by_page[p_idx] = [lines[i].strip() for i in range(len(lines)) if drop_mask[i]]
         while kept and not kept[0].strip():
             kept.pop(0)
         while kept and not kept[-1].strip():

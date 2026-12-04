@@ -1908,10 +1908,11 @@ class AutoOCRPipeline:
             raw_text = strip_invisible(page.native_text)
         hygiene = check_text_hygiene(raw_text, min_alpha_chars=1)
         validation = None
+        native_furniture: list[str] = []
         if output_format == "markdown":
             rendered = _format_native_pdf_markdown(raw_text, table_mode=table_mode)
             if self.strip_headers_footers and len([ln for ln in rendered.splitlines() if ln.strip()]) >= 2:
-                rendered = strip_running_headers_footers(rendered, vision_lines=ordered_lines)
+                rendered = strip_running_headers_footers(rendered, vision_lines=ordered_lines, dropped=native_furniture)
             validation = validate_markdown(rendered, allow_html_tables=(table_mode in ("html", "hybrid")))
         else:
             rendered = raw_text
@@ -1932,6 +1933,8 @@ class AutoOCRPipeline:
             "width_pt": page.width_pt,
             "height_pt": page.height_pt,
         }
+        if native_furniture:
+            meta["stripped_furniture"] = native_furniture
         if not hygiene.is_usable and hygiene.reason is not None:
             meta["native_hygiene_reason"] = hygiene.reason
         if native_analysis is not None:
@@ -2384,14 +2387,18 @@ class AutoOCRPipeline:
 
         # 1. Cross-page running header/footer stripping (strictly skipped when strip_headers_footers=False)
         if self.strip_headers_footers and output_format == "markdown" and len(out) >= 3:
+            mp_dropped: list[list[str]] = []
             stripped_texts = strip_multipage_headers_footers(
                 [r.text for r in out],
                 vision_lines_by_page=[r.lines if r.lines else None for r in out],
+                dropped_by_page=mp_dropped,
             )
             for pos, (res, new_txt) in enumerate(zip(out, stripped_texts)):
                 if new_txt != res.text:
                     meta = dict(res.metadata)
                     meta["multipage_hf_stripped"] = True
+                    if pos < len(mp_dropped) and mp_dropped[pos]:
+                        meta["stripped_furniture"] = list(meta.get("stripped_furniture") or []) + mp_dropped[pos]
                     val = validate_markdown(new_txt, allow_html_tables=(table_mode in ("html", "hybrid")))
                     out[pos] = replace(res, text=new_txt, markdown_validation=val, metadata=meta)
 

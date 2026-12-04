@@ -236,3 +236,62 @@ def test_render_postprocessed_markdown_wires_h1_h2_h3_together() -> None:
     assert len(figs) == 1 and figs[0]["bbox_1000"] == [100, 200, 400, 500]
     qa = audit_table_alignment(rendered)
     assert qa.ok is True and len(qa.issues) == 0
+
+
+def test_stripped_furniture_is_captured_not_destroyed() -> None:
+    """fs-61uu audit: stripped edge furniture (GPO stamps, page numbers, URLs) is recorded for metadata."""
+    from fast_ocr.preprocess import strip_multipage_headers_footers
+
+    gpo_doc = (
+        "AUTHENTICATED\n"
+        "U.S. GOVERNMENT\n"
+        "INFORMATION\n"
+        "GPO\n\n"
+        "# Public Law 118-167\n\n"
+        "Be it enacted that Information stays intact in body prose."
+    )
+    dropped: list[str] = []
+    cleaned = strip_running_headers_footers(gpo_doc, dropped=dropped)
+    assert "AUTHENTICATED" not in cleaned
+    # Every stripped line is preserved verbatim, in page order.
+    assert dropped == ["AUTHENTICATED", "U.S. GOVERNMENT", "INFORMATION", "GPO"]
+    # Output is identical with and without the capture list.
+    assert cleaned == strip_running_headers_footers(gpo_doc)
+
+    # No stripping -> capture list stays empty.
+    untouched = "INFORMATION\n\nBody paragraph detailing statutory reporting."
+    dropped2: list[str] = []
+    assert strip_running_headers_footers(untouched, dropped=dropped2) == untouched
+    assert dropped2 == []
+
+    # The shared Ovis renderer surfaces the same lines through its out-parameter.
+    from fast_ocr.ovis_engine import _render_postprocessed_markdown
+
+    furniture: list[str] = []
+    rendered, _figs, _val = _render_postprocessed_markdown(
+        gpo_doc,
+        table_mode="gfm",
+        strip_headers_footers=True,
+        vision_res=None,
+        rot_cw=0,
+        stripped_furniture=furniture,
+    )
+    assert "AUTHENTICATED" not in rendered
+    assert furniture == ["AUTHENTICATED", "U.S. GOVERNMENT", "INFORMATION", "GPO"]
+
+    # Multipage variant: dropped_by_page aligns positionally with the input pages.
+    pages = [
+        f"Annual Fiscal Review\n\nPage body {i} with unique prose content.\n\nOFFICE OF THE CLERK"
+        for i in range(4)
+    ]
+    by_page: list[list[str]] = []
+    out = strip_multipage_headers_footers(pages, dropped_by_page=by_page)
+    assert len(by_page) == len(pages)
+    for i, (txt, drops) in enumerate(zip(out, by_page)):
+        for ln in drops:
+            assert ln not in txt
+        assert drops == [] or all(ln in ("Annual Fiscal Review", "OFFICE OF THE CLERK") for ln in drops)
+    # Fewer than 3 pages: strict no-op, but the capture list still aligns.
+    few: list[list[str]] = []
+    assert strip_multipage_headers_footers(pages[:2], dropped_by_page=few) == pages[:2]
+    assert few == [[], []]

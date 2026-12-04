@@ -181,6 +181,7 @@ def _render_postprocessed_markdown(
     strip_headers_footers: bool,
     vision_res: OCRResult | None,
     rot_cw: int,
+    stripped_furniture: list[str] | None = None,
 ) -> tuple[str, list[dict[str, Any]], MarkdownValidation]:
     """Canonicalize VLM output, extract figure bboxes before HF stripping, strip edge furniture, and validate."""
     rendered = canonicalize_markdown(raw_text, table_mode=table_mode)
@@ -195,6 +196,7 @@ def _render_postprocessed_markdown(
             rendered,
             vision_lines=(vision_res.lines if vision_res is not None else None),
             line_rotation_cw=hf_rot,
+            dropped=stripped_furniture,
         )
     validation = validate_markdown(rendered, allow_html_tables=(table_mode in ("html", "hybrid")))
     return rendered, figure_boxes, validation
@@ -1998,6 +2000,7 @@ class FastOvisOCREngine:
         validation = None
         table_qa_rec_meta: dict[str, Any] | None = None
         figure_boxes: list[dict[str, Any]] = []
+        stripped_furniture: list[str] = []
         if fmt == "markdown" and schema is None:
             rendered, figure_boxes, validation = _render_postprocessed_markdown(
                 raw_text,
@@ -2005,6 +2008,7 @@ class FastOvisOCREngine:
                 strip_headers_footers=do_strip_hf,
                 vision_res=vision_res,
                 rot_cw=rot_cw,
+                stripped_furniture=stripped_furniture,
             )
         else:
             rendered = raw_text
@@ -2252,6 +2256,8 @@ class FastOvisOCREngine:
             metadata["deskew"] = deskew_meta
         if figure_boxes:
             metadata["figures"] = figure_boxes
+        if stripped_furniture:
+            metadata["stripped_furniture"] = stripped_furniture
         if schema is not None and vision_res is not None:
             line_rot = (int(rot_cw) - int(vision_res.rotation_applied_cw)) % 360
             metadata["field_boxes"] = align_json_values_to_lines(
@@ -2421,12 +2427,14 @@ class FastOvisOCREngine:
             _continuation_depth=1,
         )
         merged = self._stitch_continuation_markdown(rendered, c_res.text, table_mode=table_mode)
+        cont_furniture: list[str] = []
         if do_strip_hf:
             hf_rot = ((int(rot_cw) - int(vision_res.rotation_applied_cw)) % 360) if vision_res is not None else 0
             merged = strip_running_headers_footers(
                 merged,
                 vision_lines=(vision_res.lines if vision_res is not None else None),
                 line_rotation_cw=hf_rot,
+                dropped=cont_furniture,
             )
         merged_raw = f"{raw_text}\n{c_res.raw_text}" if c_res.raw_text else raw_text
         meta = {
@@ -2434,6 +2442,8 @@ class FastOvisOCREngine:
             "continuation_tokens": int(c_res.timings.generated_tokens),
             "continuation_finish_reason": str(c_res.finish_reason),
         }
+        if cont_furniture:
+            meta["stripped_furniture"] = cont_furniture
         return merged, merged_raw, c_res, meta
 
     def _run_zoom_recovery(
@@ -3280,6 +3290,7 @@ class FastOvisOCREngine:
             raw_text = decode_fn(gen_ids)
             validation = None
             figure_boxes_i: list[dict[str, Any]] = []
+            stripped_furniture_i: list[str] = []
             if fmt == "markdown" and schema_seq[i] is None:
                 rendered, figure_boxes_i, validation = _render_postprocessed_markdown(
                     raw_text,
@@ -3287,6 +3298,7 @@ class FastOvisOCREngine:
                     strip_headers_footers=do_strip_hf,
                     vision_res=vision_res,
                     rot_cw=rot_cws[i],
+                    stripped_furniture=stripped_furniture_i,
                 )
             else:
                 rendered = raw_text
@@ -3578,6 +3590,8 @@ class FastOvisOCREngine:
                 metadata["deskew"] = deskew_metas[i]
             if figure_boxes_i:
                 metadata["figures"] = figure_boxes_i
+            if stripped_furniture_i:
+                metadata["stripped_furniture"] = stripped_furniture_i
             if schema_seq[i] is not None and vision_res is not None:
                 line_rot = (int(rot_cws[i]) - int(vision_res.rotation_applied_cw)) % 360
                 metadata["field_boxes"] = align_json_values_to_lines(
