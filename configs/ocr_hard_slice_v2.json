@@ -1,0 +1,1279 @@
+{
+ "name": "ocr-hard-slice-v2",
+ "ticket": "fs-dvfd",
+ "date": "2026-12-04",
+ "scorer_commit": "aff6fd7",
+ "selection_rule": "POST-HOC variant of the pre-registered v1 slice: identical eligibility, floor, gov x2 upweight and largest-remainder quota, but stratum weight and within-stratum rank use addressable points (lost minus scorer-attributable)",
+ "quota_by_stratum": {
+  "academic_textbook": 2,
+  "cjk_in_en": 10,
+  "formula_heavy": 10,
+  "gov_archival_scan": 4,
+  "gov_digital": 13,
+  "gov_legal_photo": 27,
+  "multi_column": 9,
+  "other_dense": 9,
+  "ppt_slide": 3,
+  "table_heavy": 13
+ },
+ "exclusions": "all fs-tkab LoRA training pages excluded by id and by source page (130 ids + 36 puredocbench legal_gov train pages); content-hash cross-check passed; 9 pages sharing only a coarse source document with a training page are kept and flagged",
+ "baseline": {
+  "n": 100,
+  "mean_score": 0.807069,
+  "total_lost": 19.2931,
+  "pillar_lost": {
+   "text": 10.7492,
+   "table": 4.9371,
+   "formula": 2.1568,
+   "order": 1.45
+  },
+  "components": {
+   "text_sim": {
+    "n": 69,
+    "mean": 0.814599
+   },
+   "reading_order_sim": {
+    "n": 69,
+    "mean": 0.97959
+   },
+   "table_teds": {
+    "n": 48,
+    "mean": 0.825856
+   },
+   "formula_sim": {
+    "n": 8,
+    "mean": 0.827447
+   },
+   "olmocr_test_pass_rate": {
+    "n_pages": 21,
+    "n_tests": 145,
+    "rate": 0.834483
+   },
+   "olmocr_text_tests": {
+    "n_tests": 84,
+    "pass_rate": 0.904762
+   },
+   "olmocr_order_tests": {
+    "n_tests": 21,
+    "pass_rate": 0.714286
+   },
+   "olmocr_formula_tests": {
+    "n_tests": 40,
+    "pass_rate": 0.75
+   }
+  },
+  "suites": {
+   "fintabnet_otsl": 10,
+   "olmocr_bench": 21,
+   "omnidocbench_en": 17,
+   "puredocbench_en": 37,
+   "us_gov_ocr": 15
+  },
+  "backends": {
+   "apple-vision:accurate:b3": 14,
+   "native": 2,
+   "ovis:ovisocr3_8bit": 84
+  },
+  "wall_s_total": 1596.53,
+  "addressable_total": 17.4662,
+  "scorer_attributable_total": 1.8269,
+  "per_suite": {
+   "fintabnet_otsl": {
+    "n": 10,
+    "mean_score": 0.839196,
+    "total_lost": 1.608,
+    "pillar_lost": {
+     "table": 1.608
+    },
+    "components": {
+     "table_teds": {
+      "n": 10,
+      "mean": 0.839196
+     }
+    },
+    "suites": {
+     "fintabnet_otsl": 10
+    },
+    "backends": {
+     "ovis:ovisocr3_8bit": 10
+    },
+    "wall_s_total": 16.75
+   },
+   "olmocr_bench": {
+    "n": 21,
+    "mean_score": 0.755312,
+    "total_lost": 5.1384,
+    "pillar_lost": {
+     "text": 2.0968,
+     "formula": 1.5917,
+     "order": 1.45
+    },
+    "components": {
+     "olmocr_test_pass_rate": {
+      "n_pages": 21,
+      "n_tests": 145,
+      "rate": 0.834483
+     },
+     "olmocr_text_tests": {
+      "n_tests": 84,
+      "pass_rate": 0.904762
+     },
+     "olmocr_order_tests": {
+      "n_tests": 21,
+      "pass_rate": 0.714286
+     },
+     "olmocr_formula_tests": {
+      "n_tests": 40,
+      "pass_rate": 0.75
+     }
+    },
+    "suites": {
+     "olmocr_bench": 21
+    },
+    "backends": {
+     "apple-vision:accurate:b3": 2,
+     "native": 2,
+     "ovis:ovisocr3_8bit": 17
+    },
+    "wall_s_total": 123.09
+   },
+   "omnidocbench_en": {
+    "n": 17,
+    "mean_score": 0.831544,
+    "total_lost": 2.8638,
+    "pillar_lost": {
+     "text": 2.2248,
+     "table": 0.3239,
+     "formula": 0.3151
+    },
+    "components": {
+     "text_sim": {
+      "n": 17,
+      "mean": 0.813578
+     },
+     "reading_order_sim": {
+      "n": 17,
+      "mean": 0.998027
+     },
+     "table_teds": {
+      "n": 3,
+      "mean": 0.784097
+     },
+     "formula_sim": {
+      "n": 5,
+      "mean": 0.873978
+     }
+    },
+    "suites": {
+     "omnidocbench_en": 17
+    },
+    "backends": {
+     "apple-vision:accurate:b3": 3,
+     "ovis:ovisocr3_8bit": 14
+    },
+    "wall_s_total": 103.3
+   },
+   "puredocbench_en": {
+    "n": 37,
+    "mean_score": 0.816091,
+    "total_lost": 6.8046,
+    "pillar_lost": {
+     "text": 4.3627,
+     "table": 2.1919,
+     "formula": 0.2501
+    },
+    "components": {
+     "text_sim": {
+      "n": 37,
+      "mean": 0.797784
+     },
+     "reading_order_sim": {
+      "n": 37,
+      "mean": 0.984904
+     },
+     "table_teds": {
+      "n": 31,
+      "mean": 0.855599
+     },
+     "formula_sim": {
+      "n": 3,
+      "mean": 0.749895
+     }
+    },
+    "suites": {
+     "puredocbench_en": 37
+    },
+    "backends": {
+     "apple-vision:accurate:b3": 1,
+     "ovis:ovisocr3_8bit": 36
+    },
+    "wall_s_total": 1282.18
+   },
+   "us_gov_ocr": {
+    "n": 15,
+    "mean_score": 0.808118,
+    "total_lost": 2.8782,
+    "pillar_lost": {
+     "text": 2.0649,
+     "table": 0.8134
+    },
+    "components": {
+     "text_sim": {
+      "n": 15,
+      "mean": 0.857233
+     },
+     "reading_order_sim": {
+      "n": 15,
+      "mean": 0.945588
+     },
+     "table_teds": {
+      "n": 4,
+      "mean": 0.593322
+     }
+    },
+    "suites": {
+     "us_gov_ocr": 15
+    },
+    "backends": {
+     "apple-vision:accurate:b3": 8,
+     "ovis:ovisocr3_8bit": 7
+    },
+    "wall_s_total": 71.21
+   }
+  },
+  "per_stratum": {
+   "academic_textbook": {
+    "n": 2,
+    "mean_score": 0.92465,
+    "total_lost": 0.1507,
+    "pillar_lost": {
+     "text": 0.1507
+    },
+    "components": {
+     "text_sim": {
+      "n": 2,
+      "mean": 0.92465
+     },
+     "reading_order_sim": {
+      "n": 2,
+      "mean": 1.0
+     }
+    },
+    "suites": {
+     "omnidocbench_en": 2
+    },
+    "backends": {
+     "ovis:ovisocr3_8bit": 2
+    },
+    "wall_s_total": 16.72
+   },
+   "cjk_in_en": {
+    "n": 10,
+    "mean_score": 0.779099,
+    "total_lost": 2.209,
+    "pillar_lost": {
+     "text": 1.5861,
+     "table": 0.3729,
+     "formula": 0.2501
+    },
+    "components": {
+     "text_sim": {
+      "n": 10,
+      "mean": 0.731827
+     },
+     "reading_order_sim": {
+      "n": 10,
+      "mean": 0.951746
+     },
+     "table_teds": {
+      "n": 8,
+      "mean": 0.895199
+     },
+     "formula_sim": {
+      "n": 3,
+      "mean": 0.749895
+     }
+    },
+    "suites": {
+     "puredocbench_en": 10
+    },
+    "backends": {
+     "ovis:ovisocr3_8bit": 10
+    },
+    "wall_s_total": 382.7
+   },
+   "formula_heavy": {
+    "n": 10,
+    "mean_score": 0.782498,
+    "total_lost": 2.175,
+    "pillar_lost": {
+     "formula": 1.9067,
+     "text": 0.2683
+    },
+    "components": {
+     "text_sim": {
+      "n": 4,
+      "mean": 0.865853
+     },
+     "reading_order_sim": {
+      "n": 4,
+      "mean": 1.0
+     },
+     "formula_sim": {
+      "n": 4,
+      "mean": 0.842472
+     },
+     "olmocr_test_pass_rate": {
+      "n_pages": 6,
+      "n_tests": 40,
+      "rate": 0.75
+     },
+     "olmocr_formula_tests": {
+      "n_tests": 40,
+      "pass_rate": 0.75
+     }
+    },
+    "suites": {
+     "olmocr_bench": 6,
+     "omnidocbench_en": 4
+    },
+    "backends": {
+     "ovis:ovisocr3_8bit": 10
+    },
+    "wall_s_total": 69.4
+   },
+   "gov_archival_scan": {
+    "n": 4,
+    "mean_score": 0.521283,
+    "total_lost": 1.9149,
+    "pillar_lost": {
+     "text": 1.5815,
+     "order": 0.3333
+    },
+    "components": {
+     "text_sim": {
+      "n": 2,
+      "mean": 0.459233
+     },
+     "reading_order_sim": {
+      "n": 2,
+      "mean": 1.0
+     },
+     "olmocr_test_pass_rate": {
+      "n_pages": 2,
+      "n_tests": 12,
+      "rate": 0.583333
+     },
+     "olmocr_text_tests": {
+      "n_tests": 8,
+      "pass_rate": 0.625
+     },
+     "olmocr_order_tests": {
+      "n_tests": 4,
+      "pass_rate": 0.5
+     }
+    },
+    "suites": {
+     "olmocr_bench": 2,
+     "us_gov_ocr": 2
+    },
+    "backends": {
+     "apple-vision:accurate:b3": 1,
+     "ovis:ovisocr3_8bit": 3
+    },
+    "wall_s_total": 34.59
+   },
+   "gov_digital": {
+    "n": 13,
+    "mean_score": 0.861792,
+    "total_lost": 1.7967,
+    "pillar_lost": {
+     "text": 0.9833,
+     "table": 0.8134
+    },
+    "components": {
+     "text_sim": {
+      "n": 13,
+      "mean": 0.918463
+     },
+     "reading_order_sim": {
+      "n": 13,
+      "mean": 0.937217
+     },
+     "table_teds": {
+      "n": 4,
+      "mean": 0.593322
+     }
+    },
+    "suites": {
+     "us_gov_ocr": 13
+    },
+    "backends": {
+     "apple-vision:accurate:b3": 8,
+     "ovis:ovisocr3_8bit": 5
+    },
+    "wall_s_total": 42.29
+   },
+   "gov_legal_photo": {
+    "n": 27,
+    "mean_score": 0.829791,
+    "total_lost": 4.5956,
+    "pillar_lost": {
+     "text": 2.7766,
+     "table": 1.819
+    },
+    "components": {
+     "text_sim": {
+      "n": 27,
+      "mean": 0.822212
+     },
+     "reading_order_sim": {
+      "n": 27,
+      "mean": 0.997184
+     },
+     "table_teds": {
+      "n": 23,
+      "mean": 0.841825
+     }
+    },
+    "suites": {
+     "puredocbench_en": 27
+    },
+    "backends": {
+     "apple-vision:accurate:b3": 1,
+     "ovis:ovisocr3_8bit": 26
+    },
+    "wall_s_total": 899.49
+   },
+   "multi_column": {
+    "n": 9,
+    "mean_score": 0.841077,
+    "total_lost": 1.4303,
+    "pillar_lost": {
+     "order": 1.1167,
+     "text": 0.3136
+    },
+    "components": {
+     "text_sim": {
+      "n": 5,
+      "mean": 0.937272
+     },
+     "reading_order_sim": {
+      "n": 5,
+      "mean": 0.993292
+     },
+     "olmocr_test_pass_rate": {
+      "n_pages": 4,
+      "n_tests": 17,
+      "rate": 0.764706
+     },
+     "olmocr_order_tests": {
+      "n_tests": 17,
+      "pass_rate": 0.764706
+     }
+    },
+    "suites": {
+     "olmocr_bench": 4,
+     "omnidocbench_en": 5
+    },
+    "backends": {
+     "apple-vision:accurate:b3": 1,
+     "ovis:ovisocr3_8bit": 8
+    },
+    "wall_s_total": 68.64
+   },
+   "other_dense": {
+    "n": 9,
+    "mean_score": 0.822581,
+    "total_lost": 1.5968,
+    "pillar_lost": {
+     "text": 1.5968
+    },
+    "components": {
+     "olmocr_test_pass_rate": {
+      "n_pages": 9,
+      "n_tests": 76,
+      "rate": 0.934211
+     },
+     "olmocr_text_tests": {
+      "n_tests": 76,
+      "pass_rate": 0.934211
+     }
+    },
+    "suites": {
+     "olmocr_bench": 9
+    },
+    "backends": {
+     "apple-vision:accurate:b3": 1,
+     "native": 2,
+     "ovis:ovisocr3_8bit": 6
+    },
+    "wall_s_total": 48.32
+   },
+   "ppt_slide": {
+    "n": 3,
+    "mean_score": 0.681801,
+    "total_lost": 0.9546,
+    "pillar_lost": {
+     "text": 0.9546,
+     "formula": 0.0
+    },
+    "components": {
+     "text_sim": {
+      "n": 3,
+      "mean": 0.63566
+     },
+     "reading_order_sim": {
+      "n": 3,
+      "mean": 1.0
+     },
+     "formula_sim": {
+      "n": 1,
+      "mean": 1.0
+     }
+    },
+    "suites": {
+     "omnidocbench_en": 3
+    },
+    "backends": {
+     "apple-vision:accurate:b3": 2,
+     "ovis:ovisocr3_8bit": 1
+    },
+    "wall_s_total": 2.09
+   },
+   "table_heavy": {
+    "n": 13,
+    "mean_score": 0.810038,
+    "total_lost": 2.4695,
+    "pillar_lost": {
+     "table": 1.9319,
+     "text": 0.5376
+    },
+    "components": {
+     "text_sim": {
+      "n": 3,
+      "mean": 0.641593
+     },
+     "reading_order_sim": {
+      "n": 3,
+      "mean": 1.0
+     },
+     "table_teds": {
+      "n": 13,
+      "mean": 0.826481
+     }
+    },
+    "suites": {
+     "fintabnet_otsl": 10,
+     "omnidocbench_en": 3
+    },
+    "backends": {
+     "ovis:ovisocr3_8bit": 13
+    },
+    "wall_s_total": 32.3
+   }
+  }
+ },
+ "pages": [
+  {
+   "id": "puredocbench_en::03_legal_gov/05_legislation/legislation_002_EU_GDPR_Excerpt",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/05_legislation",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/04_license_permit/license_permit_023_ATF_FFL_Audit",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/04_license_permit",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/06_accident_report/accident_report_016_US_Police_Traffic_Report",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/06_accident_report",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/06_accident_report/accident_report_017_FDA_MedWatch_Adverse_Event",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/06_accident_report",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/06_accident_report/accident_report_020_SafeWork_NSW_Investigation",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/06_accident_report",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/04_license_permit/license_permit_019_Import_License_EN",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/04_license_permit",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/06_accident_report/accident_report_011_US_DOT_Pipeline_Incident",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/06_accident_report",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/03_notarial_document/notarial_document_021_US_Notarized_Vehicle_Bill_of_Sale",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/03_notarial_document",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/06_accident_report/accident_report_007_UK_HSE_RIDDOR",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/06_accident_report",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/03_notarial_document/notarial_document_004_US_Escrow_Agreement",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/03_notarial_document",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/06_accident_report/accident_report_018_UK_EA_Pollution_Incident",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/06_accident_report",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/04_license_permit/license_permit_015_Liquor_License_EN",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/04_license_permit",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/02_court_document/court_document_007_US_Court_Opinion",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/02_court_document",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/05_legislation/legislation_011_US_Dodd_Frank_Act",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/05_legislation",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/05_legislation/legislation_014_Tax_Code_Section_EN",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/05_legislation",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/05_legislation/legislation_010_Australia_Privacy_Act",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/05_legislation",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/03_notarial_document/notarial_document_017_UK_Statutory_Declaration",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/03_notarial_document",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/05_legislation/legislation_012_Canada_Criminal_Code",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/05_legislation",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/03_notarial_document/notarial_document_007_Certified_Translation_EN",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/03_notarial_document",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/06_accident_report/accident_report_005_Workplace_Incident_EN",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/06_accident_report",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/05_legislation/legislation_018_ACCC_Chatbot",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/05_legislation",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/03_notarial_document/notarial_document_018_US_Trust_Certification",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/03_notarial_document",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/06_accident_report/accident_report_006_NTSB_Aviation_Report",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/06_accident_report",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/03_notarial_document/notarial_document_006_Notarized_Power_of_Attorney_EN",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/03_notarial_document",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/03_notarial_document/notarial_document_011_德式公证_Urkunde_EN",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/03_notarial_document",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/02_court_document/court_document_011_UK_High_Court_Judgment",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/02_court_document",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/01_gov_document/gov_document_018_Executive_Order_EN",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/01_gov_document",
+   "stratum": "gov_legal_photo",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "us_gov_ocr::loc_btp:183605",
+   "suite": "us_gov_ocr",
+   "category": "loc_btp",
+   "stratum": "gov_archival_scan",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "olmocr_bench::old_scans:old_scans/7.pdf",
+   "suite": "olmocr_bench",
+   "category": "old_scans",
+   "stratum": "gov_archival_scan",
+   "shares_document_with_tkab_train": true
+  },
+  {
+   "id": "us_gov_ocr::loc_btp:182906",
+   "suite": "us_gov_ocr",
+   "category": "loc_btp",
+   "stratum": "gov_archival_scan",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "olmocr_bench::old_scans:old_scans/24.pdf",
+   "suite": "olmocr_bench",
+   "category": "old_scans",
+   "stratum": "gov_archival_scan",
+   "shares_document_with_tkab_train": true
+  },
+  {
+   "id": "us_gov_ocr::fr:2025-15438",
+   "suite": "us_gov_ocr",
+   "category": "govinfo_fr",
+   "stratum": "gov_digital",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "us_gov_ocr::uscourts:USCOURTS-insd-2_11-cr-00007",
+   "suite": "us_gov_ocr",
+   "category": "govinfo_uscourts",
+   "stratum": "gov_digital",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "us_gov_ocr::budget:BUDGET-2027-PER-4-6_p36",
+   "suite": "us_gov_ocr",
+   "category": "govinfo_budget",
+   "stratum": "gov_digital",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "us_gov_ocr::uscourts:USCOURTS-insd-2_23-cv-00474",
+   "suite": "us_gov_ocr",
+   "category": "govinfo_uscourts",
+   "stratum": "gov_digital",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "us_gov_ocr::uscourts:USCOURTS-insd-1_23-cv-00357",
+   "suite": "us_gov_ocr",
+   "category": "govinfo_uscourts",
+   "stratum": "gov_digital",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "us_gov_ocr::uscourts:USCOURTS-insd-2_23-cv-00517",
+   "suite": "us_gov_ocr",
+   "category": "govinfo_uscourts",
+   "stratum": "gov_digital",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "us_gov_ocr::budget:BUDGET-2027-PER-4-9_p1",
+   "suite": "us_gov_ocr",
+   "category": "govinfo_budget",
+   "stratum": "gov_digital",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "us_gov_ocr::budget:BUDGET-2027-PER-4-9_p3",
+   "suite": "us_gov_ocr",
+   "category": "govinfo_budget",
+   "stratum": "gov_digital",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "us_gov_ocr::fr:2026-23679",
+   "suite": "us_gov_ocr",
+   "category": "govinfo_fr",
+   "stratum": "gov_digital",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "us_gov_ocr::bills:BILLS-119hr4294ih",
+   "suite": "us_gov_ocr",
+   "category": "govinfo_bills",
+   "stratum": "gov_digital",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "us_gov_ocr::bills:BILLS-119hr2710ih",
+   "suite": "us_gov_ocr",
+   "category": "govinfo_bills",
+   "stratum": "gov_digital",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "us_gov_ocr::scotus:opinions_26pdf_26a560_onkq.pdf",
+   "suite": "us_gov_ocr",
+   "category": "scotus_opinions",
+   "stratum": "gov_digital",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "us_gov_ocr::bills:BILLS-119hr1532ih",
+   "suite": "us_gov_ocr",
+   "category": "govinfo_bills",
+   "stratum": "gov_digital",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "fintabnet_otsl::MKC.2013.page_59.pdf_58187.png",
+   "suite": "fintabnet_otsl",
+   "category": "table_medium_span",
+   "stratum": "table_heavy",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "fintabnet_otsl::VRSN.2007.page_68.pdf_90500.png",
+   "suite": "fintabnet_otsl",
+   "category": "table_medium_span",
+   "stratum": "table_heavy",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "omnidocbench_en::color_textbook_zhonggaokao_小学_13.人教新起点英语（4-5年级）_人教新起点五年级英语下册_课本_人教新起点英语5B电子课本_page_076.png",
+   "suite": "omnidocbench_en",
+   "category": "colorful_textbook",
+   "stratum": "table_heavy",
+   "shares_document_with_tkab_train": true
+  },
+  {
+   "id": "fintabnet_otsl::IT.2009.page_113.pdf_78676.png",
+   "suite": "fintabnet_otsl",
+   "category": "table_medium_span",
+   "stratum": "table_heavy",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "omnidocbench_en::yanbaor2_ey-global-fintech-adoption-index.pdf_30.jpg",
+   "suite": "omnidocbench_en",
+   "category": "book",
+   "stratum": "table_heavy",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "fintabnet_otsl::SYK.2017.page_3.pdf_136713.png",
+   "suite": "fintabnet_otsl",
+   "category": "table_medium_span",
+   "stratum": "table_heavy",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "fintabnet_otsl::DOV.2015.page_80.pdf_149283.png",
+   "suite": "fintabnet_otsl",
+   "category": "table_small_span",
+   "stratum": "table_heavy",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "fintabnet_otsl::DOV.2014.page_79.pdf_149217.png",
+   "suite": "fintabnet_otsl",
+   "category": "table_small_span",
+   "stratum": "table_heavy",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "fintabnet_otsl::KEY.2014.page_199.pdf_98269.png",
+   "suite": "fintabnet_otsl",
+   "category": "table_medium",
+   "stratum": "table_heavy",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "fintabnet_otsl::UNM.2007.page_113.pdf_45321.png",
+   "suite": "fintabnet_otsl",
+   "category": "table_medium_span",
+   "stratum": "table_heavy",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "fintabnet_otsl::MKC.2013.page_55.pdf_58150.png",
+   "suite": "fintabnet_otsl",
+   "category": "table_medium_span",
+   "stratum": "table_heavy",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "omnidocbench_en::docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+   "suite": "omnidocbench_en",
+   "category": "academic_literature",
+   "stratum": "table_heavy",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "fintabnet_otsl::TMO.2008.page_40.pdf_38873.png",
+   "suite": "fintabnet_otsl",
+   "category": "table_medium_span",
+   "stratum": "table_heavy",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "olmocr_bench::arxiv_math:arxiv_math/2503.09588_pg25.pdf",
+   "suite": "olmocr_bench",
+   "category": "arxiv_math",
+   "stratum": "formula_heavy",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "olmocr_bench::arxiv_math:arxiv_math/2503.09550_pg2.pdf",
+   "suite": "olmocr_bench",
+   "category": "arxiv_math",
+   "stratum": "formula_heavy",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "olmocr_bench::arxiv_math:arxiv_math/2503.07398_pg15.pdf",
+   "suite": "olmocr_bench",
+   "category": "arxiv_math",
+   "stratum": "formula_heavy",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "omnidocbench_en::page-b2cc5729-a6b2-49ba-af62-788bf069b617.png",
+   "suite": "omnidocbench_en",
+   "category": "book",
+   "stratum": "formula_heavy",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "olmocr_bench::arxiv_math:arxiv_math/2503.09367_pg9.pdf",
+   "suite": "olmocr_bench",
+   "category": "arxiv_math",
+   "stratum": "formula_heavy",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "omnidocbench_en::exam_paper_en-file-putnam-archive_1999_Solutions_1999s_page_003.png",
+   "suite": "omnidocbench_en",
+   "category": "exam_paper",
+   "stratum": "formula_heavy",
+   "shares_document_with_tkab_train": true
+  },
+  {
+   "id": "omnidocbench_en::exam_paper_en-file-putnam-archive_2002_Solutions_2002s_page_001.png",
+   "suite": "omnidocbench_en",
+   "category": "exam_paper",
+   "stratum": "formula_heavy",
+   "shares_document_with_tkab_train": true
+  },
+  {
+   "id": "omnidocbench_en::exam_paper_en-file-putnam-archive_2008_Problems_2008_page_001.png",
+   "suite": "omnidocbench_en",
+   "category": "exam_paper",
+   "stratum": "formula_heavy",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "olmocr_bench::arxiv_math:arxiv_math/2503.05960_pg4.pdf",
+   "suite": "olmocr_bench",
+   "category": "arxiv_math",
+   "stratum": "formula_heavy",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "olmocr_bench::arxiv_math:arxiv_math/2503.07410_pg12.pdf",
+   "suite": "olmocr_bench",
+   "category": "arxiv_math",
+   "stratum": "formula_heavy",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/02_court_document/court_document_022_海事法院船舶扣押令",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/02_court_document",
+   "stratum": "cjk_in_en",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/05_legislation/legislation_027_EU_AI_Act_Pyramid",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/05_legislation",
+   "stratum": "cjk_in_en",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::02_education/06_lab_report/lab_report_033_ECG_BP_Exercise",
+   "suite": "puredocbench_en",
+   "category": "02_education/06_lab_report",
+   "stratum": "cjk_in_en",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/04_license_permit/license_permit_016_NYC_Health_Decal",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/04_license_permit",
+   "stratum": "cjk_in_en",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::04_business/03_formal_letter/formal_letter_021_历史街区改造联合申诉函",
+   "suite": "puredocbench_en",
+   "category": "04_business/03_formal_letter",
+   "stratum": "cjk_in_en",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/05_legislation/legislation_019_WIPO_PLT_Dashboard",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/05_legislation",
+   "stratum": "cjk_in_en",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/04_license_permit/license_permit_017_PE_License_Portal",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/04_license_permit",
+   "stratum": "cjk_in_en",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::03_legal_gov/05_legislation/legislation_016_SEC_Exemption_Flowchart",
+   "suite": "puredocbench_en",
+   "category": "03_legal_gov/05_legislation",
+   "stratum": "cjk_in_en",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::02_education/04_school_notice/school_notice_002_联合通知_课程调整交换综合测评",
+   "suite": "puredocbench_en",
+   "category": "02_education/04_school_notice",
+   "stratum": "cjk_in_en",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "puredocbench_en::02_education/04_school_notice/school_notice_005_实验室安全整改联合通知",
+   "suite": "puredocbench_en",
+   "category": "02_education/04_school_notice",
+   "stratum": "cjk_in_en",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "olmocr_bench::headers_footers:headers_footers/fe8c6edb71bea08b67e7f8cdca813a0bbba04e6e_page_3.pdf",
+   "suite": "olmocr_bench",
+   "category": "headers_footers",
+   "stratum": "other_dense",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "olmocr_bench::headers_footers:headers_footers/6e6caf4cc9a3e734de43f29aabbb9ff0bf6f5487_page_1.pdf",
+   "suite": "olmocr_bench",
+   "category": "headers_footers",
+   "stratum": "other_dense",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "olmocr_bench::long_tiny_text:long_tiny_text/11_pg146_pg1.pdf",
+   "suite": "olmocr_bench",
+   "category": "long_tiny_text",
+   "stratum": "other_dense",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "olmocr_bench::long_tiny_text:long_tiny_text/20_pg35_pg1.pdf",
+   "suite": "olmocr_bench",
+   "category": "long_tiny_text",
+   "stratum": "other_dense",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "olmocr_bench::long_tiny_text:long_tiny_text/13_pg32_pg1.pdf",
+   "suite": "olmocr_bench",
+   "category": "long_tiny_text",
+   "stratum": "other_dense",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "olmocr_bench::long_tiny_text:long_tiny_text/17_pg17_pg1.pdf",
+   "suite": "olmocr_bench",
+   "category": "long_tiny_text",
+   "stratum": "other_dense",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "olmocr_bench::long_tiny_text:long_tiny_text/13_pg531_pg1.pdf",
+   "suite": "olmocr_bench",
+   "category": "long_tiny_text",
+   "stratum": "other_dense",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "olmocr_bench::headers_footers:headers_footers/0ccc00a50d5e4ab6920b2b6490b27d0c0f30df9d_page_29_processed.pdf",
+   "suite": "olmocr_bench",
+   "category": "headers_footers",
+   "stratum": "other_dense",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "olmocr_bench::headers_footers:headers_footers/4b6eb432bc6c5d780bd95418be74a5f98ad00feb_page_3.pdf",
+   "suite": "olmocr_bench",
+   "category": "headers_footers",
+   "stratum": "other_dense",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "olmocr_bench::multi_column:multi_column/00f6c2eea6b51fb1bf637b5f8a850588d7e2_page_8_pg1.pdf",
+   "suite": "olmocr_bench",
+   "category": "multi_column",
+   "stratum": "multi_column",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "olmocr_bench::multi_column:multi_column/0083fb2109e58be50aec2eca07fcbfe1230b_page_1_pg1.pdf",
+   "suite": "olmocr_bench",
+   "category": "multi_column",
+   "stratum": "multi_column",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "olmocr_bench::multi_column:multi_column/06df5e530c2ccb0310a3205586a37d4b9b7d_page_4_pg1.pdf",
+   "suite": "olmocr_bench",
+   "category": "multi_column",
+   "stratum": "multi_column",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "omnidocbench_en::newspaper_The Wall Street Journal - 2025-01-08@magazinesclubnew_page_009.png",
+   "suite": "omnidocbench_en",
+   "category": "newspaper",
+   "stratum": "multi_column",
+   "shares_document_with_tkab_train": true
+  },
+  {
+   "id": "omnidocbench_en::docstructbench_enbook-zlib-o.O-21353024.pdf_39.jpg",
+   "suite": "omnidocbench_en",
+   "category": "magazine",
+   "stratum": "multi_column",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "omnidocbench_en::docstructbench_00039896.1983.10545823.pdf_1.jpg",
+   "suite": "omnidocbench_en",
+   "category": "magazine",
+   "stratum": "multi_column",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "omnidocbench_en::docstructbench_llm-raw-scihub-o.O-j.ergon.2003.12.002.pdf_5.jpg",
+   "suite": "omnidocbench_en",
+   "category": "academic_literature",
+   "stratum": "multi_column",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "omnidocbench_en::newspaper_2a6b4fa088699701a6fa9ccecfb5c25d_11.jpg",
+   "suite": "omnidocbench_en",
+   "category": "newspaper",
+   "stratum": "multi_column",
+   "shares_document_with_tkab_train": true
+  },
+  {
+   "id": "olmocr_bench::multi_column:multi_column/0b128decb905a38700baf486672b8634c308_page_4_pg1.pdf",
+   "suite": "olmocr_bench",
+   "category": "multi_column",
+   "stratum": "multi_column",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "omnidocbench_en::PPT_B14_Claeys_Consistent Presentation of Images_v2_page_006.png",
+   "suite": "omnidocbench_en",
+   "category": "PPT2PDF",
+   "stratum": "ppt_slide",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "omnidocbench_en::PPT_ch7_page_142.png",
+   "suite": "omnidocbench_en",
+   "category": "PPT2PDF",
+   "stratum": "ppt_slide",
+   "shares_document_with_tkab_train": true
+  },
+  {
+   "id": "omnidocbench_en::PPT_english-studies-s6-on-the-road-resource-3_page_003.png",
+   "suite": "omnidocbench_en",
+   "category": "PPT2PDF",
+   "stratum": "ppt_slide",
+   "shares_document_with_tkab_train": true
+  },
+  {
+   "id": "omnidocbench_en::jiaocaineedrop_chap10.pdf_8.jpg",
+   "suite": "omnidocbench_en",
+   "category": "colorful_textbook",
+   "stratum": "academic_textbook",
+   "shares_document_with_tkab_train": false
+  },
+  {
+   "id": "omnidocbench_en::docstructbench_llm-raw-scihub-o.O-j.1365-2117.1999.00104.x.pdf_11.jpg",
+   "suite": "omnidocbench_en",
+   "category": "academic_literature",
+   "stratum": "academic_textbook",
+   "shares_document_with_tkab_train": false
+  }
+ ]
+}
