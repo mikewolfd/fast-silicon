@@ -545,6 +545,33 @@ def test_apple_vision_banded_dedup_escalation_and_zero_mlx() -> None:
     assert proc.returncode == 0, proc.stderr
 
 
+def test_operator_chains_escalate_vision_lines_but_not_native_text() -> None:
+    def line(text: str, x0: float, y0: float, x1: float, y1: float) -> OCRLine:
+        return OCRLine(text=text, confidence=1.0, box=OCRBox(x0, y0, x1, y1))
+
+    # Vision lines of a vector-equation slide (fs-e9sk, PPT_ch7_page_057): the operands read as plain text, the
+    # one `=` is not algebraic and no other math glyph survives, so only the operator chains flag the page.
+    slide_lines = [
+        line("Given any set of m vectors a(1) ..., a(m) (with the same", 0.06, 0.19, 0.85, 0.25),
+        line("vectors is an expression of the form", 0.06, 0.30, 0.58, 0.35),
+        line("ga(1) + c2a(2) +", 0.256, 0.348, 0.482, 0.411),
+        line("... + Cma(m)", 0.475, 0.345, 0.634, 0.411),
+        line("where c1, C2, ..., Cm are any scalars.", 0.06, 0.41, 0.57, 0.46),
+        line("(1)", 0.061, 0.516, 0.099, 0.548),
+        line("Ga(1) + (2a(2) +", 0.257, 0.514, 0.481, 0.569),
+        line(".. + cma (m) =0", 0.497, 0.513, 0.682, 0.567),
+        line("Clearly, this vector equation (1) holds if we choose all zero.", 0.06, 0.57, 0.90, 0.62),
+    ]
+    assert "formula_or_math" in analyze_page_from_lines(slide_lines, None, 1600, 1200).escalation_reasons
+    # The same lines from a PDF text layer keep native routing: that path has the real glyphs.
+    native = analyze_page_from_lines(slide_lines, None, 1600, 1200, native_text=True)
+    assert "formula_or_math" not in native.escalation_reasons
+
+    # One free-standing `+` per band (a `+`-bulleted list) and hyphenated prose stay on Vision.
+    bullets = [line(f"+ item {i} - a well-known, long-standing point", 0.08, 0.1 + i * 0.06, 0.85, 0.12 + i * 0.06) for i in range(8)]
+    assert analyze_page_from_lines(bullets, None, 1275, 1651).escalation_reasons == ()
+
+
 # 6. markdown_struct tests -----------------------------------------------------------------------
 
 

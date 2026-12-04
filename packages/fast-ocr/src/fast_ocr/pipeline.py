@@ -2521,6 +2521,7 @@ class AutoOCRPipeline:
                         None,
                         int(round(p.width_pt)),
                         int(round(p.height_pt)),
+                        native_text=True,
                     )
                     if (is_clean and p.lines)
                     else None

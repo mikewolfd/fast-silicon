@@ -74,6 +74,11 @@ _ALGEBRAIC_EQ_RE = re.compile(
     r"[-+]?(?:\[[^\]]{1,12}\]|[A-Za-z0-9(\\][A-Za-z0-9_^\[\]()+\-*/']{0,12})"
     r"(?![A-Za-z]{4,})"
 )
+# A free-standing `+` or `=` (whitespace or line edge on both sides). Two or more in one band is an operator
+# chain such as `a(1) + c2a(2) + ... + cma(m) = 0`: Vision reads the operands as plain letters and digits and
+# drops the math glyphs `_MATH_SYMBOL_RE` looks for, so on Vision lines this is often the only math signal left
+# (fs-e9sk). Bullets (`+ item`) give one hit per band and hyphens are excluded on purpose.
+_STANDALONE_OPERATOR_RE = re.compile(r"(?<!\S)[+=](?!\S)")
 
 
 def _same_line(box_a: list[float], box_b: list[float]) -> bool:
@@ -823,8 +828,13 @@ def analyze_page_from_lines(
     *,
     raw_detections: Sequence[tuple[str, float, list[float]]] = (),
     vectors: Sequence[tuple[float, float]] | None = None,
+    native_text: bool = False,
 ) -> PageAnalysis:
-    """Compute layout complexity, ink crop bbox, orientation, and VLM escalation heuristics from Vision lines."""
+    """Compute layout complexity, ink crop bbox, orientation, and VLM escalation heuristics from Vision lines.
+
+    `native_text=True` marks lines from a PDF text layer. Those keep real math glyphs, so the operator-chain
+    formula signal (which stands in for glyphs Vision drops) is skipped and native routing is unchanged.
+    """
     n_lines = len(lines)
     joined = "\n".join(ln.text for ln in lines)
     non_ws = sum(1 for c in joined if not c.isspace())
@@ -855,18 +865,22 @@ def analyze_page_from_lines(
     multi_cell_bands = 0
     formula_bands = 0
     equation_bands = 0
+    operator_bands = 0
     total_math_hits = 0
 
-    def _accumulate_band(band: Sequence[OCRLine]) -> tuple[bool, int, int]:
+    def _accumulate_band(band: Sequence[OCRLine]) -> None:
+        nonlocal formula_bands, equation_bands, operator_bands, total_math_hits
         band_txt = " ".join(c.text.strip() for c in band if c.text.strip())
         m_hits = len(_MATH_SYMBOL_RE.findall(band_txt))
-        eq_hits = len(_ALGEBRAIC_EQ_RE.findall(band_txt))
-        is_formula = False
+        total_math_hits += m_hits
         if band_txt:
             b_conf = float(np.mean([float(c.confidence) for c in band]))
             if m_hits >= 3 or (m_hits >= 1 and b_conf < 0.72):
-                is_formula = True
-        return is_formula, m_hits, eq_hits
+                formula_bands += 1
+        if _ALGEBRAIC_EQ_RE.search(band_txt):
+            equation_bands += 1
+        if len(_STANDALONE_OPERATOR_RE.findall(band_txt)) >= 2:
+            operator_bands += 1
 
     if len(layout_lines) >= 6:
         # Count distinct horizontal bands that contain multiple horizontally separated detections
@@ -879,12 +893,7 @@ def analyze_page_from_lines(
             if not cur_band or abs(cy - 0.5 * (cur_band[0].box.y0 + cur_band[0].box.y1)) <= band_tol:
                 cur_band.append(ln)
             else:
-                is_f, m_hits, eq_hits = _accumulate_band(cur_band)
-                total_math_hits += m_hits
-                if is_f:
-                    formula_bands += 1
-                if eq_hits >= 1:
-                    equation_bands += 1
+                _accumulate_band(cur_band)
                 if len(cur_band) >= 2:
                     # Check distinct non-overlapping x intervals
                     cur_sorted = sorted(cur_band, key=lambda c: c.box.x0)
@@ -898,12 +907,7 @@ def analyze_page_from_lines(
                         max_cells_in_band = max(max_cells_in_band, sep)
                 cur_band = [ln]
         if cur_band:
-            is_f, m_hits, eq_hits = _accumulate_band(cur_band)
-            total_math_hits += m_hits
-            if is_f:
-                formula_bands += 1
-            if eq_hits >= 1:
-                equation_bands += 1
+            _accumulate_band(cur_band)
         if len(cur_band) >= 2:
             cur_sorted = sorted(cur_band, key=lambda c: c.box.x0)
             sep = sum(
@@ -918,12 +922,7 @@ def analyze_page_from_lines(
         table_score = min(1.0, (multi_cell_bands / 6.0) * 0.6 + min(1.0, currency_hits / 8.0) * 0.4)
     else:
         for ln in layout_lines:
-            is_f, m_hits, eq_hits = _accumulate_band((ln,))
-            total_math_hits += m_hits
-            if is_f:
-                formula_bands += 1
-            if eq_hits >= 1:
-                equation_bands += 1
+            _accumulate_band((ln,))
         table_score = 0.0
 
     crop_box = detect_ink_bbox(image) if image is not None else None
@@ -952,6 +951,7 @@ def analyze_page_from_lines(
         or (formula_bands >= 1 and total_math_hits >= 4)
         or equation_bands >= 3
         or (equation_bands >= 2 and total_math_hits >= 4)
+        or (not native_text and operator_bands >= 2)
     ):
         reasons.append("formula_or_math")
     if (
