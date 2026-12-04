@@ -11,7 +11,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from .preprocess import clip_box, strip_invisible
-from .types import MarkdownTableMode, MarkdownValidation, OCRBox, OCRLine
+from .types import DEFAULT_TABLE_MODE, MarkdownTableMode, MarkdownValidation, OCRBox, OCRLine
 
 _LIST_BULLET_RE = re.compile(r"^(?:[-*•·]|(?:\d{1,3}|[a-zA-Z])[.)])\s+")
 _NUMERIC_CELL_RE = re.compile(r"^(?:[-+]?\$?\d{1,3}(?:,\d{3})*(?:\.\d+)?%?|\(\$?\d[\d,]*(?:\.\d+)?\)|—|-|N/?A)$", re.I)
@@ -580,7 +580,7 @@ def _canonicalize_gfm_tables_in_lines(lines: list[str]) -> list[str]:
 def canonicalize_markdown(
     raw_text: str,
     *,
-    table_mode: MarkdownTableMode = "gfm",
+    table_mode: MarkdownTableMode = DEFAULT_TABLE_MODE,
 ) -> str:
     """Convert raw OCR Markdown/HTML into cleanly balanced, strictly-rectangular Markdown (`<1 ms`)."""
     txt = raw_text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")

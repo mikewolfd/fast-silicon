@@ -21,7 +21,7 @@ from .markdown_struct import (
     synthesize_markdown_from_lines,
 )
 from .preprocess import RenderedPDFPage, rotate_box_normalized, smart_resize_qwen
-from .types import MarkdownTableMode, OCRLine, OCRResult, PageAnalysis
+from .types import DEFAULT_TABLE_MODE, MarkdownTableMode, OCRLine, OCRResult, PageAnalysis
 
 RegionKind = Literal["prose", "table", "formula"]
 
@@ -807,7 +807,7 @@ def merge_region_markdown(
     segments: Sequence[PageSegment],
     region_outputs: Sequence[str],
     *,
-    table_mode: MarkdownTableMode = "gfm",
+    table_mode: MarkdownTableMode = DEFAULT_TABLE_MODE,
 ) -> str:
     """Splice VLM outputs for escalated regions back into ANE prose segments in exact reading order."""
     parts: list[str] = []

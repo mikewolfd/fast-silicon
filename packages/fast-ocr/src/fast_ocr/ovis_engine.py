@@ -95,6 +95,7 @@ from .region_router import (
     compute_adaptive_min_pixels,
 )
 from .types import (
+    DEFAULT_TABLE_MODE,
     LogprobConfidence,
     MarkdownTableMode,
     MarkdownValidation,
@@ -123,6 +124,14 @@ DEFAULT_GFM_STRICT_PROMPT: str = (
     "single GitHub-Flavored Markdown document. Format every table strictly as a standard GFM pipe table "
     "(| col1 | col2 |). Format formulas as LaTeX. Preserve all original text and numbers verbatim."
 )
+
+
+def _default_instruction(strict_md: bool, table_mode: MarkdownTableMode) -> str:
+    """Prompt when the caller gives none. The strict grammar is a GFM column lock, so it keeps its GFM prompt
+    under the hybrid default and only an explicit html mode opts out (fs-i1hm: strict_markdown_grammar=True
+    behaves as it did when gfm was the default)."""
+    return DEFAULT_GFM_STRICT_PROMPT if (strict_md and table_mode != "html") else DEFAULT_OVIS_PROMPT
+
 
 _OCR_EXTRA_CHARS: str = (
     "\u2014\u2013\u201c\u201d\u2018\u2019\u2022\u00a7\u00b6\u00b0\u00b1\u00d7\u00f7\u20ac\u00a3\u00a5\u00a2\u00bd\u00bc\u00be\u00a9\u00ae\u2122\u2713\u2714\u2717\u2610\u2611"
@@ -903,7 +912,7 @@ class FastOvisOCREngine:
         model_path: str | Path | None = None,
         *,
         output_format: OutputFormat = "markdown",
-        table_mode: MarkdownTableMode = "gfm",
+        table_mode: MarkdownTableMode = DEFAULT_TABLE_MODE,
         strict_markdown_grammar: bool = False,
         zoom_recover: ZoomRecoverMode = False,
         crop_margins: bool = True,
@@ -1187,12 +1196,7 @@ class FastOvisOCREngine:
             else None
         )
 
-        if prompt is not None:
-            instruction = str(prompt)
-        elif strict_md and tmode == "gfm":
-            instruction = DEFAULT_GFM_STRICT_PROMPT
-        else:
-            instruction = DEFAULT_OVIS_PROMPT
+        instruction = str(prompt) if prompt is not None else _default_instruction(strict_md, tmode)
 
         mx.clear_cache()
         if hasattr(getattr(self, "lm", None), "set_leading_vocab_slice"):
@@ -2417,7 +2421,7 @@ class FastOvisOCREngine:
         prefix_md: str,
         suffix_md: str,
         *,
-        table_mode: MarkdownTableMode = "gfm",
+        table_mode: MarkdownTableMode = DEFAULT_TABLE_MODE,
     ) -> str:
         """Stitch a truncated Markdown continuation onto `prefix_md` while removing repeated overlap."""
         raw_tail = suffix_md.lstrip("\r\n")
@@ -3023,9 +3027,7 @@ class FastOvisOCREngine:
             adaptive_caps.append(adap_cap)
             prep_ms_arr.append(load_ms_each + (time.perf_counter() - t_p0) * 1000.0)
 
-        default_instruction = (
-            DEFAULT_GFM_STRICT_PROMPT if (strict_md and tmode == "gfm") else DEFAULT_OVIS_PROMPT
-        )
+        default_instruction = _default_instruction(strict_md, tmode)
         pre_ids = self.tokenizer.encode("<|im_start|>user\n<|vision_start|>", add_special_tokens=False)
         suf_cache: dict[str, list[int]] = {}
         suf_ids_per_item: list[list[int]] = []

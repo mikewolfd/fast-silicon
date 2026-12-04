@@ -1101,7 +1101,7 @@ def run_olmocr_unit_test(
     if ttype == "baseline":
         if not raw.strip():
             return False
-        if repeat_4gram_rate(raw) >= 0.15:
+        if content_repeat_rate(raw) >= 0.15:
             return False
         if bool(test_spec.get("check_disallowed_characters", False)):
             if "\ufffd" in raw or "\x00" in raw:
@@ -1223,7 +1223,7 @@ def evaluate_olmocr_bench(
     for i, page in enumerate(pages):
         pred = predictions[i] or ""
         fr = finish_reasons[i] if finish_reasons is not None else "stop"
-        rep = repeat_4gram_rate(pred)
+        rep = content_repeat_rate(pred)
         repeat_rates.append(rep)
         md_val = validate_ocr_markdown(pred, allow_html_tables=allow_html_tables)
         if md_val["valid"]:
@@ -1308,7 +1308,7 @@ def evaluate_fintabnet_otsl(
     for i, item in enumerate(items):
         pred_raw = predictions[i] or ""
         fr = finish_reasons[i] if finish_reasons is not None else "stop"
-        rep = repeat_4gram_rate(pred_raw)
+        rep = content_repeat_rate(pred_raw)
         repeat_rates.append(rep)
         md_val = validate_ocr_markdown(pred_raw, allow_html_tables=allow_html_tables)
         if md_val["valid"]:
@@ -1366,6 +1366,18 @@ def evaluate_fintabnet_otsl(
 def _table_plain_text(table: ParsedTable) -> str:
     """Cell text of a parsed table as plain prose: logical cells joined by spaces, rows by newlines."""
     return "\n".join(" ".join(c.text for c in row if c.text) for row in table.rows)
+
+
+def content_repeat_rate(md: str) -> float:
+    """``repeat_4gram_rate`` of a prediction's content, with every table flattened to its cell text.
+
+    The word tokenizer counts HTML tag names as words, so each cell of an HTML table reads ``td <value> td``:
+    a row of repeated values becomes a period-3 cycle and the markup triples the flagged share. The fs-i1hm
+    budget page (BUDGET-2027-PER-4-6 p36) scores 0.114 as GFM and 0.214 as HTML from the same gold table,
+    over the 0.15 loop line only as HTML. Flattening both forms measures what the page says, not the markup
+    it was written in; on the 280 fs-dvfd GFM predictions it changes no rate at all.
+    """
+    return repeat_4gram_rate(_strip_tables_and_images_for_prose(md, strip_tables=False))
 
 
 def _strip_tables_and_images_for_prose(md: str, *, strip_display_math: bool = False, strip_tables: bool = True) -> str:
@@ -1672,7 +1684,7 @@ def evaluate_omnidocbench(
     for i, page in enumerate(pages):
         pred = predictions[i] or ""
         fr = finish_reasons[i] if finish_reasons is not None else "stop"
-        rep = repeat_4gram_rate(pred)
+        rep = content_repeat_rate(pred)
         repeat_rates.append(rep)
         md_val = validate_ocr_markdown(pred, allow_html_tables=allow_html_tables)
         if md_val["valid"]:
@@ -2005,7 +2017,7 @@ def evaluate_doclaynet_gov(
     for i, page in enumerate(pages):
         pred = predictions[i] or ""
         fr = finish_reasons[i] if finish_reasons is not None else "stop"
-        rep = repeat_4gram_rate(pred)
+        rep = content_repeat_rate(pred)
         repeat_rates.append(rep)
         md_val = validate_ocr_markdown(pred, allow_html_tables=allow_html_tables)
         if md_val["valid"]:
@@ -2176,6 +2188,7 @@ __all__ = [
     "compute_numeric_cell_f1",
     "compute_teds",
     "compute_teds_structure",
+    "content_repeat_rate",
     "evaluate_cord_v2",
     "evaluate_doclaynet_gov",
     "evaluate_fintabnet_otsl",

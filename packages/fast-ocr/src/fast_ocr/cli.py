@@ -28,7 +28,7 @@ from .preprocess import (
     rotate_box_normalized,
     smart_resize_qwen,
 )
-from .types import OCRBox, OCRLine, OCRResult, ZoomRecoverMode, coerce_zoom_recover_setting
+from .types import DEFAULT_TABLE_MODE, OCRBox, OCRLine, OCRResult, ZoomRecoverMode, coerce_zoom_recover_setting
 
 _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
 _PDF_SUFFIXES = frozenset({".pdf"})
@@ -109,9 +109,9 @@ def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool 
     )
     p.add_argument(
         "--table-mode",
-        choices=("gfm", "html"),
-        default="gfm",
-        help="Table serialization style (`gfm` or `html`)",
+        choices=("hybrid", "gfm", "html"),
+        default=DEFAULT_TABLE_MODE,
+        help="Table serialization: `hybrid` (GFM, HTML only for spanned tables), `gfm`, or `html`",
     )
     p.add_argument(
         "--strict-markdown-grammar",

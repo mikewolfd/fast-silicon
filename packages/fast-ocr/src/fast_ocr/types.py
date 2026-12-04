@@ -9,6 +9,11 @@ from typing import Any, Literal, Sequence
 OCRBackend = Literal["apple-vision", "ovis", "auto"]
 OutputFormat = Literal["markdown", "raw", "text"]
 MarkdownTableMode = Literal["gfm", "html", "hybrid"]
+# Default table rendering (fs-i1hm, 2026-12-04): GFM pipe tables, except tables with real colspan/rowspan,
+# which stay HTML because GFM cannot express a spanned cell. Paired ABBA vs gfm on the base M5 (152 pages):
+# table TEDS +3.1 pp (36 up, 2 down by <= 0.014), no text/order/formula change, wall 0.996x. Generation is
+# identical across modes; only rendering and the HTML-only vertical-split retry (never fired) differ.
+DEFAULT_TABLE_MODE: MarkdownTableMode = "hybrid"
 SpeculativeMode = Literal["auto", "off", "self", "vision+self"]
 ZoomRecoverMode = bool | Literal["metadata", "append", "auto", "confidence"]
 
@@ -149,7 +154,7 @@ class OCRResult:
     backend_used: str
     page_index: int = 0
     output_format: OutputFormat = "markdown"
-    table_mode: MarkdownTableMode = "gfm"
+    table_mode: MarkdownTableMode = DEFAULT_TABLE_MODE
     rotation_applied_cw: int = 0
     cropped_box_px: tuple[int, int, int, int] | None = None
     lines: tuple[OCRLine, ...] = ()

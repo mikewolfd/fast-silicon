@@ -649,7 +649,8 @@ def _parse_extra_flags(extra_args: Sequence[str]) -> argparse.Namespace:
     # Category 5 (OCR) worker flags
     p.add_argument("--ocr-backend", choices=("auto", "ovis", "apple-vision"), default="auto")
     p.add_argument("--ocr-suites", default="default")
-    p.add_argument("--table-mode", choices=("gfm", "html"), default="gfm")
+    # Default follows fast_ocr.DEFAULT_TABLE_MODE (hybrid since fs-i1hm): spans stay HTML, plain grids stay GFM.
+    p.add_argument("--table-mode", choices=("gfm", "html", "hybrid"), default="hybrid")
     p.add_argument("--output-format", choices=("markdown", "raw", "text"), default="markdown")
     p.add_argument("--ocr-model", default=None)
     p.add_argument("--ocr-render-only", action="store_true", default=False)
@@ -3213,7 +3214,7 @@ def _run_cat5_worker(
     eff_label: str
     default_family: str
     eff_ocr_max_tokens = _resolve_ocr_max_tokens(pkg_name, extra)
-    allow_html_tables = (extra.table_mode == "html") or (extra.output_format != "markdown")
+    allow_html_tables = (extra.table_mode in ("html", "hybrid")) or (extra.output_format != "markdown")
     if pkg_name == "fast-ocr":
         from fast_ocr import FastOCR
 

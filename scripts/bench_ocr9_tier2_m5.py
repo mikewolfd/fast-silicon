@@ -63,7 +63,7 @@ from fast_shared.outcome_eval import (
     load_vrdu,
     resolve_cache_dir,
 )
-from fast_shared.outcome_eval.chat_reasoning import repeat_4gram_rate
+from fast_shared.outcome_eval.ocr import content_repeat_rate as repeat_4gram_rate
 from fast_shared.outcome_eval.ocr import (
     _strip_tables_and_images_for_prose,
     normalize_ocr_text,

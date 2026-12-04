@@ -31,7 +31,7 @@ def test_ocr21_td_multi_row_colspan_propagation_and_html_hybrid_modes() -> None:
     )
     doc = f"Summary text\n\n{spanned_html}\n\nBetween\n\n{rect_html}"
 
-    # 1. Default GFM propagates <td> colspan across subcolumns so Nonreprod stays under Field-born females.
+    # 1. GFM propagates <td> colspan across subcolumns so Nonreprod stays under Field-born females.
     gfm_out = canonicalize_markdown(doc, table_mode="gfm")
     assert "|  | Founder females | Field-born females | Field-born females |" in gfm_out
     assert "|  |  | Reprod | Nonreprod |" in gfm_out
@@ -72,6 +72,44 @@ def test_ocr21_td_multi_row_colspan_propagation_and_html_hybrid_modes() -> None:
     # 5. FastOCR accepts table_mode="hybrid".
     pipe = FastOCR(backend="apple-vision", table_mode="hybrid")
     assert pipe.table_mode == "hybrid"
+
+
+def test_i1hm_hybrid_is_the_default_table_mode() -> None:
+    """fs-i1hm: every entry point that lets the caller omit table_mode renders hybrid, and strict keeps GFM."""
+    import inspect
+
+    from fast_ocr import DEFAULT_TABLE_MODE, FastOvisOCREngine
+    from fast_ocr.cli import build_parser
+    from fast_ocr.ovis_engine import DEFAULT_GFM_STRICT_PROMPT, DEFAULT_OVIS_PROMPT, _default_instruction
+    from fast_ocr.types import OCRResult
+
+    assert DEFAULT_TABLE_MODE == "hybrid"
+    assert FastOCR(backend="apple-vision").table_mode == "hybrid"
+    assert inspect.signature(FastOvisOCREngine).parameters["table_mode"].default == "hybrid"
+    assert OCRResult(text="", raw_text="", backend_used="ovis").table_mode == "hybrid"
+    assert build_parser().parse_args(["run", "page.png"]).table_mode == "hybrid"
+    assert build_parser().parse_args(["run", "page.png", "--table-mode", "gfm"]).table_mode == "gfm"
+
+    # The fs-i1hm budget page header shape (BUDGET-2027-PER-4-6 p36): the spanned "Total" banner over the year
+    # columns survives only as HTML; a plain grid on the same page still renders as GFM.
+    years = "".join(f"<th>{y}</th>" for y in range(2025, 2036))
+    spanned = (
+        '<table><tr><th colspan="2"></th><th colspan="11">Total</th></tr>'
+        f"<tr><th></th><th></th>{years}</tr>"
+        "<tr><td>19</td><td>Qualified energy conservation bonds</td>" + "<td>30</td>" * 11 + "</tr></table>"
+    )
+    plain = "<table><tr><th>Item</th><th>Amount</th></tr><tr><td>Bonds</td><td>300</td></tr></table>"
+    out = canonicalize_markdown(f"{spanned}\n\n{plain}")
+    assert 'colspan="11">Total</th>' in out
+    assert "| Item | Amount |" in out
+    val = validate_markdown(out, allow_html_tables=True)
+    assert val.valid and val.html_table_count == 1 and val.gfm_table_count == 1
+
+    # strict_markdown_grammar is a GFM column lock: it keeps the GFM prompt unless html is asked for explicitly.
+    assert _default_instruction(True, "hybrid") == DEFAULT_GFM_STRICT_PROMPT
+    assert _default_instruction(True, "gfm") == DEFAULT_GFM_STRICT_PROMPT
+    assert _default_instruction(True, "html") == DEFAULT_OVIS_PROMPT
+    assert _default_instruction(False, "hybrid") == DEFAULT_OVIS_PROMPT
 
 
 def test_ocr22_banner_split_table_rejoin_and_negative_controls() -> None:

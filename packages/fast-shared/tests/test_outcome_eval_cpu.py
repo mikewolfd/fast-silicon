@@ -2815,3 +2815,69 @@ def test_gold_equation_holding_several_displays_scores_as_several_equations() ->
     # One display with text outside it is left whole, as before.
     single = {**page, "equations": [{"category_type": "equation_isolated", "order": 1, "latex": "$$a = b + c$$"}]}
     assert evaluate_omnidocbench([single], ["Key metrics\n\n$$a = b + c$$"])["formula_norm_sim"] == pytest.approx(1.0)
+
+
+def test_repeat_gate_measures_table_content_not_html_markup() -> None:
+    """fs-i1hm: an HTML table must not read as a loop where the same table in GFM does not.
+
+    Rows from the BUDGET-2027-PER-4-6 p36 tax expenditure table (the gold the engine transcribes). As HTML
+    every cell adds ``td`` tokens, so runs like "30 30 30" become period-3 cycles: the raw text rate is 0.214
+    against 0.114 for GFM. The gates must see the cell content, which is the same in both forms.
+    """
+    from fast_shared.outcome_eval.ocr import content_repeat_rate, evaluate_fintabnet_otsl, evaluate_omnidocbench
+
+    years = [str(y) for y in range(2025, 2036)] + ["2026-2035"]
+    rows = [
+        ("19", "Qualified energy conservation bonds", "30 30 30 30 30 30 30 30 30 30 30 300"),
+        ("21", "Credit for holding clean renewable energy bonds", "40 40 30 30 30 30 30 30 30 30 30 310"),
+        ("22", "Energy production credit", "0 10 10 10 10 10 10 10 10 10 10 100"),
+        ("23", "Energy investment credit", "730 500 390 220 60 40 50 40 50 40 30 1420"),
+        ("25", "Zero-emission nuclear power production credit", "0 500 470 440 670 440 320 240 350 0 0 3430"),
+        ("29", "Clean fuel production credit", "10 690 610 650 710 180 0 0 0 0 0 2840"),
+        ("30", "Clean hydrogen production credit", "470 970 1650 2400 3000 3810 4410 4710 4970 5090 4610 35620"),
+        ("31", "Tax credits for clean vehicles", "2900 790 0 0 0 0 0 0 0 0 0 790"),
+        ("32", "Tax credits for refueling property", "0 10 0 0 0 0 0 0 0 0 0 10"),
+        ("37", "Advanced energy property credit", "0 0 0 0 0 0 0 0 0 0 0 0"),
+        ("38", "Advanced manufacturing production credit", "220 3680 3000 3090 3030 2760 2340 2070 1480 360 50 21860"),
+        ("45", "Carbon oxide sequestration credit", "40 760 1170 1690 2140 2820 3340 3870 4170 4300 4360 28620"),
+        ("84", "Advanced manufacturing investment credit", "620 1780 3680 4410 4290 2750 700 60 40 20 10 17740"),
+        ("97", "Recovery Zone Bonds", "50 50 50 50 50 40 40 40 40 40 30 430"),
+        ("102", "Tax credits for post-secondary education expenses", "2570 2570 2570 2600 2570 2540 2440 2390 2350 2310 2270 24610"),
+        ("107", "Credit for holders of zone academy bonds", "30 30 30 30 30 30 30 30 30 30 30 300"),
+        ("114", "Qualified school construction bonds", "550 540 540 530 520 510 500 510 510 500 500 5160"),
+        ("119", "Adoption credit and exclusion", "0 580 430 430 430 430 440 430 440 460 470 4540"),
+        ("135", "Refundable Premium Assistance Tax Credit", "109520 89510 83660 83470 86450 89370 94540 99920 105140 110540 116310 958910"),
+        ("141", "Child credit", "42540 45170 48650 48840 51330 49710 52100 53080 55820 56770 59760 521230"),
+        ("164", "Earned income tax credit", "67730 68860 71670 73290 75730 78250 80840 83680 86340 89300 92310 800270"),
+        ("173", "Build America Bonds", "2170 2130 2090 2050 2010 1970 1930 1890 1850 1810 1770 19500"),
+    ]
+    grid = [["", "Total"] + [""] * 11, ["", ""] + years] + [[a, b, *v.split()] for a, b, v in rows]
+    html = (
+        '<table><tr><th colspan="2"></th><th colspan="12">Total</th></tr>'
+        + "<tr><th></th><th></th>" + "".join(f"<th>{y}</th>" for y in years) + "</tr>"
+        + "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in grid[2:])
+        + "</table>"
+    )
+    gfm = "\n".join(["| " + " | ".join(grid[0]) + " |", "|" + " --- |" * 14] + ["| " + " | ".join(r) + " |" for r in grid[1:]])
+
+    # The trap: the raw word tokenizer reads the markup, and only the HTML form crosses the 0.15 loop line.
+    assert repeat_4gram_rate(gfm) < 0.15 <= repeat_4gram_rate(html)
+    # The gate: the same content measures the same in both forms, below the line.
+    assert content_repeat_rate(html) == pytest.approx(content_repeat_rate(gfm), abs=0.01)
+    assert content_repeat_rate(html) < 0.15
+    assert content_repeat_rate("Plain prose with distinct words only.") == repeat_4gram_rate("Plain prose with distinct words only.")
+
+    assert run_olmocr_unit_test({"type": "baseline"}, html) is True
+    page = {"text_blocks": [], "tables": [{"html": html}], "equations": []}
+    for pred in (html, gfm):
+        ev = evaluate_omnidocbench([page], [pred])
+        assert ev["repeat_loop_count"] == 0 and ev["per_item_valid"] == [True]
+    ev_ftn = evaluate_fintabnet_otsl([{"gold_html": html}], [html])
+    assert ev_ftn["repeat_loop_count"] == 0 and ev_ftn["per_item_valid"] == [True]
+
+    # A real loop still trips the gate in either form: one row emitted twelve times.
+    loop_row = grid[2]
+    loop_html = "<table>" + ("<tr>" + "".join(f"<td>{c}</td>" for c in loop_row) + "</tr>") * 12 + "</table>"
+    loop_gfm = "\n".join(["| " + " | ".join(loop_row) + " |", "|" + " --- |" * 14] + ["| " + " | ".join(loop_row) + " |"] * 11)
+    assert content_repeat_rate(loop_html) >= 0.15 and content_repeat_rate(loop_gfm) >= 0.15
+    assert run_olmocr_unit_test({"type": "baseline"}, loop_html) is False

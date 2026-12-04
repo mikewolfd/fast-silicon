@@ -95,6 +95,7 @@ from .region_router import (
     merge_region_markdown,
 )
 from .types import (
+    DEFAULT_TABLE_MODE,
     MarkdownTableMode,
     MarkdownValidation,
     OCRBackend,
@@ -116,6 +117,7 @@ __all__ = [
     "AutoOCRPipeline",
     "DEFAULT_OVIS_GFM_REPO",
     "DEFAULT_OVIS_REPO",
+    "DEFAULT_TABLE_MODE",
     "DynamicTableRowGrammar",
     "FastOCR",
     "FastOvisOCREngine",

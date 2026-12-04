@@ -741,5 +741,24 @@
    "stratum": "academic_textbook",
    "shares_document_with_tkab_train": false
   }
- ]
+ ],
+ "baseline_hybrid_m5": {
+  "note": "Shipping default (table_mode=hybrid) measured fresh on the base M5 with the fs-i3kw scorer and gold; the main baseline above is the fs-dvfd mining corpus (M4-majority, gfm-era predictions). AV-routed pages differ per host, so compare same-host only.",
+  "gfm": {
+   "mean_score": 0.840174,
+   "total_lost": 15.98,
+   "table_teds": {
+    "n": 38,
+    "mean": 0.797
+   }
+  },
+  "hybrid": {
+   "mean_score": 0.850975,
+   "total_lost": 14.9,
+   "table_teds": {
+    "n": 38,
+    "mean": 0.8216
+   }
+  }
+ }
 }

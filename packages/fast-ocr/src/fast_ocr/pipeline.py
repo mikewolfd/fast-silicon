@@ -64,6 +64,7 @@ from .region_router import (
     merge_region_markdown,
 )
 from .types import (
+    DEFAULT_TABLE_MODE,
     MarkdownTableMode,
     OCRBackend,
     OCRLine,
@@ -734,7 +735,7 @@ def _is_likely_native_heading(line: str, *, prev_blank: bool, next_blank: bool) 
     return False
 
 
-def _format_native_pdf_markdown(raw_text: str, *, table_mode: MarkdownTableMode = "gfm") -> str:
+def _format_native_pdf_markdown(raw_text: str, *, table_mode: MarkdownTableMode = DEFAULT_TABLE_MODE) -> str:
     """Apply lightweight heading, list, de-hyphenation, and paragraph preservation to native PDF text."""
     text = strip_invisible(raw_text).replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text:
@@ -919,7 +920,7 @@ class AutoOCRPipeline:
         self,
         backend: OCRBackend = "auto",
         output_format: OutputFormat = "markdown",
-        table_mode: MarkdownTableMode = "gfm",
+        table_mode: MarkdownTableMode = DEFAULT_TABLE_MODE,
         strict_markdown_grammar: bool = False,
         zoom_recover: ZoomRecoverMode = False,
         model_path: str | Path | None = None,
@@ -2471,7 +2472,7 @@ class AutoOCRPipeline:
             triage_dpi: Optional lower DPI for initial Apple Vision layout triage.
             page_indices: Optional subset of 0-based page indices to process.
             output_format: Output format override (`"markdown"`, `"raw"`, or `"text"`).
-            table_mode: Markdown table rendering mode (`"gfm"` or `"html"`).
+            table_mode: Markdown table rendering mode (`"hybrid"`, `"gfm"` or `"html"`).
             batch_size: VLM batch size for escalated raster pages.
             use_native_text: Controls Tier-0 native PDF text bypass. When `None` (default),
                 enabled only when `self.backend == "auto"`. Clean born-digital pages (including
@@ -3254,7 +3255,7 @@ def ocr_parquet(
     prompt: str | None = None,
     schema: str | dict[str, Any] | None = None,
     output_format: OutputFormat = "markdown",
-    table_mode: MarkdownTableMode = "gfm",
+    table_mode: MarkdownTableMode = DEFAULT_TABLE_MODE,
     strict_markdown_grammar: bool = False,
     zoom_recover: ZoomRecoverMode = False,
     adaptive_resolution: bool = True,
