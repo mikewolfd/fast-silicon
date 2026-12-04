@@ -724,6 +724,97 @@ _ISOLATED_DELIMITER_TEXTS: frozenset[str] = frozenset(
 )
 
 
+def check_vision_vertical_ink_completeness(
+    lines: Sequence[OCRLine],
+    image: Image.Image,
+) -> dict[str, Any]:
+    """Check in <1 ms whether Vision dropped edge (>20% vertical ink) or interior horizontal text bands."""
+    t0 = time.perf_counter()
+    w, h = image.size
+    if w <= 0 or h <= 0 or not lines:
+        return {"ms": (time.perf_counter() - t0) * 1000.0, "incomplete": bool(not lines), "reason": "no_lines"}
+
+    sw = max(16, w // 8)
+    sh = max(16, h // 8)
+    small = image.resize((sw, sh), resample=Image.Resampling.NEAREST)
+    try:
+        sub = np.asarray(small)
+    finally:
+        if small is not image:
+            small.close()
+    if sub.ndim >= 3:
+        fg = (sub[:, :, 0] < 230) | (sub[:, :, 1] < 230) | (sub[:, :, 2] < 230)
+    else:
+        fg = sub < 230
+
+    sh = int(fg.shape[0])
+    row_frac = fg.mean(axis=1)
+    ink_rows = np.where(row_frac > 0.008)[0]
+    if ink_rows.size == 0:
+        return {"ms": (time.perf_counter() - t0) * 1000.0, "incomplete": False, "reason": "blank"}
+
+    ink_y0 = float(ink_rows[0]) / float(sh)
+    ink_y1 = float(ink_rows[-1] + 1) / float(sh)
+    ink_h = max(1e-6, ink_y1 - ink_y0)
+
+    vis_y0 = min(float(ln.box.y0) for ln in lines)
+    vis_y1 = max(float(ln.box.y1) for ln in lines)
+    edge_frac = max(max(0.0, vis_y0 - ink_y0), max(0.0, ink_y1 - vis_y1)) / ink_h
+
+    ys = sorted((float(ln.box.y0), float(ln.box.y1)) for ln in lines)
+    merged: list[tuple[float, float]] = []
+    for y0, y1 in ys:
+        if merged and y0 <= merged[-1][1] + 0.004:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], y1))
+        else:
+            merged.append((y0, y1))
+
+    med_lh = float(np.median([float(ln.box.height) for ln in lines if ln.box.height > 0.0] or [0.015]))
+    max_missed_interior_frac = 0.0
+    max_missed_rows_active = 0
+    for idx in range(1, len(merged)):
+        g0 = merged[idx - 1][1]
+        g1 = merged[idx][0]
+        if (g1 - g0) < max(0.045, 2.8 * med_lh):
+            continue
+        r0 = max(0, min(sh - 1, int(round((g0 + 0.006) * sh))))
+        r1 = max(r0 + 1, min(sh, int(round((g1 - 0.006) * sh))))
+        band_rf = row_frac[r0:r1]
+        active_text_rows = int(np.sum((band_rf >= 0.012) & (band_rf <= 0.55)))
+        solid_rows = int(np.sum(band_rf > 0.55))
+        if active_text_rows >= max(3, int(round(2.5 * med_lh * sh))) and solid_rows < active_text_rows:
+            active_frac = float(active_text_rows) / float(max(1, sh))
+            if active_frac > max_missed_interior_frac:
+                max_missed_interior_frac = active_frac
+                max_missed_rows_active = active_text_rows
+
+    reason = (
+        "edge_gap"
+        if edge_frac > 0.20
+        else ("interior_strip_drop" if max_missed_interior_frac >= 0.032 else "ok")
+    )
+    return {
+        "ms": round((time.perf_counter() - t0) * 1000.0, 4),
+        "incomplete": reason != "ok",
+        "reason": reason,
+        "edge_gap_frac": round(edge_frac, 4),
+        "missed_interior_frac": round(max_missed_interior_frac, 4),
+        "missed_rows_active": max_missed_rows_active,
+    }
+
+
+def _dets_to_ocr_lines(raw_dets: Sequence[tuple[str, float, list[float]]]) -> list[OCRLine]:
+    lines: list[OCRLine] = []
+    for txt, conf, (bx, by, bw, bh) in raw_dets:
+        # Convert Vision bottom-left [x, y, w, h] -> clamped top-left OCRBox(x0, y0, x1, y1)
+        x0 = max(0.0, min(1.0, float(bx)))
+        y0 = max(0.0, min(1.0, 1.0 - float(by) - float(bh)))
+        x1 = max(0.0, min(1.0, float(bx) + float(bw)))
+        y1 = max(0.0, min(1.0, 1.0 - float(by)))
+        lines.append(OCRLine(text=str(txt), confidence=float(conf), box=OCRBox(x0, y0, x1, y1)))
+    return lines
+
+
 def analyze_page_from_lines(
     lines: Sequence[OCRLine],
     image: Image.Image | None,
@@ -875,6 +966,10 @@ def analyze_page_from_lines(
         reasons.append("tiny_font_scan")
     if inferred_rot != 0:
         reasons.append("rotated_page")
+    if image is not None and lines:
+        cov = check_vision_vertical_ink_completeness(lines, image)
+        if cov["incomplete"]:
+            reasons.append("incomplete_vision_coverage")
 
     return PageAnalysis(
         width=int(width),
@@ -991,6 +1086,40 @@ class AppleVisionOCR:
                 )
             return self._engine
 
+    def _maybe_retry_banded_completeness(
+        self,
+        engine: Callable[[bytes, int, int], list[tuple[str, float, list[float]]]],
+        rgb_buf: bytes | bytearray | memoryview,
+        vw: int,
+        vh: int,
+        img: Image.Image,
+        lines: list[OCRLine],
+        raw_dets: list[tuple[str, float, list[float]]],
+        raw_vecs: list[tuple[float, float]] | None,
+    ) -> tuple[list[OCRLine], list[tuple[str, float, list[float]]], list[tuple[float, float]] | None, int, dict[str, Any] | None]:
+        """Retry with `bands=2` when `bands >= 3` drops edge or interior text strips on the page."""
+        if self.bands < 3 or not lines:
+            return lines, raw_dets, raw_vecs, self.bands, None
+        chk = check_vision_vertical_ink_completeness(lines, img)
+        if not chk["incomplete"]:
+            return lines, raw_dets, raw_vecs, self.bands, None
+        dets2, vecs2 = _recognize_banded_with_vectors(engine, rgb_buf, vw, vh, bands=2)
+        orig_chars = sum(len(ln.text) for ln in lines)
+        retry_chars = sum(len(str(t)) for t, _, _ in dets2)
+        adopted = retry_chars > orig_chars or len(dets2) > len(lines)
+        retry_meta = {
+            "triggered": True,
+            "adopted": bool(adopted),
+            "reason": chk["reason"],
+            "from_bands": self.bands,
+            "to_bands": 2,
+            "orig_chars": orig_chars,
+            "retry_chars": retry_chars,
+        }
+        if adopted:
+            return _dets_to_ocr_lines(dets2), dets2, vecs2, 2, retry_meta
+        return lines, raw_dets, raw_vecs, self.bands, retry_meta
+
     def recognize_image(
         self,
         source: str | Path | Image.Image | np.ndarray,
@@ -1002,19 +1131,19 @@ class AppleVisionOCR:
         t_start = time.perf_counter()
         t_prep0 = t_start
         img = load_image(source)
+        last_rgb_buf: bytes | bytearray | memoryview | None = None
         try:
             w, h = img.size
             vis_img, vis_scale = self._prepare_vision_image(img, min_long_edge=self.min_long_edge)
             vw, vh = vis_img.size
-            rgb_bytes = vis_img.tobytes()
+            last_rgb_buf = vis_img.tobytes()
             if vis_img is not img:
                 vis_img.close()
             prep_ms = (time.perf_counter() - t_prep0) * 1000.0
 
             t_vis0 = time.perf_counter()
             engine = self._get_engine()
-            raw_dets, raw_vecs = _recognize_banded_with_vectors(engine, rgb_bytes, vw, vh, bands=self.bands)
-            del rgb_bytes
+            raw_dets, raw_vecs = _recognize_banded_with_vectors(engine, last_rgb_buf, vw, vh, bands=self.bands)
             applied_rot = 0
             if self.auto_orient:
                 rot_deg = _infer_rotation_cw_from_detections(raw_dets, vectors=raw_vecs)
@@ -1026,27 +1155,26 @@ class AppleVisionOCR:
                     w, h = img.size
                     vis_img, vis_scale = self._prepare_vision_image(img, min_long_edge=self.min_long_edge)
                     vw, vh = vis_img.size
-                    rot_rgb = vis_img.tobytes()
+                    last_rgb_buf = vis_img.tobytes()
                     if vis_img is not img:
                         vis_img.close()
-                    raw_dets, raw_vecs = _recognize_banded_with_vectors(engine, rot_rgb, vw, vh, bands=self.bands)
-                    del rot_rgb
+                    raw_dets, raw_vecs = _recognize_banded_with_vectors(engine, last_rgb_buf, vw, vh, bands=self.bands)
                     applied_rot = rot_deg
+
+            lines = _dets_to_ocr_lines(raw_dets)
+            used_bands = self.bands
+            retry_meta: dict[str, Any] | None = None
+            if last_rgb_buf is not None:
+                lines, raw_dets, raw_vecs, used_bands, retry_meta = self._maybe_retry_banded_completeness(
+                    engine, last_rgb_buf, vw, vh, img, lines, raw_dets, raw_vecs
+                )
             vis_ms = (time.perf_counter() - t_vis0) * 1000.0
 
             t_post0 = time.perf_counter()
-            lines: list[OCRLine] = []
-            for txt, conf, (bx, by, bw, bh) in raw_dets:
-                # Convert Vision bottom-left [x, y, w, h] -> clamped top-left OCRBox(x0, y0, x1, y1)
-                x0 = max(0.0, min(1.0, float(bx)))
-                y0 = max(0.0, min(1.0, 1.0 - float(by) - float(bh)))
-                x1 = max(0.0, min(1.0, float(bx) + float(bw)))
-                y1 = max(0.0, min(1.0, 1.0 - float(by)))
-                lines.append(OCRLine(text=str(txt), confidence=float(conf), box=OCRBox(x0, y0, x1, y1)))
-
             raw_text = "\n".join(ln.text for ln in lines)
             analysis = analyze_page_from_lines(lines, img, w, h, raw_detections=raw_dets, vectors=raw_vecs)
         finally:
+            del last_rgb_buf
             if img is not source:
                 img.close()
 
@@ -1061,10 +1189,20 @@ class AppleVisionOCR:
 
         post_ms = (time.perf_counter() - t_post0) * 1000.0
         total_ms = (time.perf_counter() - t_start) * 1000.0
+        meta: dict[str, Any] = {
+            "bands": used_bands,
+            "level": self.level,
+            "language_correction": self.language_correction,
+            "vision_upscale": vis_scale,
+            **_get_macos_vision_provenance(),
+            "request_revision": getattr(engine, "revision", None),
+        }
+        if retry_meta is not None:
+            meta["vision_completeness_retry"] = retry_meta
         return OCRResult(
             text=rendered,
             raw_text=raw_text,
-            backend_used=f"apple-vision:{self.level}:b{self.bands}",
+            backend_used=f"apple-vision:{self.level}:b{used_bands}",
             page_index=int(page_index),
             output_format=output_format,
             table_mode="gfm",
@@ -1078,14 +1216,7 @@ class AppleVisionOCR:
                 postprocess_ms=post_ms,
                 total_ms=total_ms,
             ),
-            metadata={
-                "bands": self.bands,
-                "level": self.level,
-                "language_correction": self.language_correction,
-                "vision_upscale": vis_scale,
-                **_get_macos_vision_provenance(),
-                "request_revision": getattr(engine, "revision", None),
-            },
+            metadata=meta,
         )
 
     def recognize_rgb_buffer(
@@ -1102,20 +1233,20 @@ class AppleVisionOCR:
         t_prep0 = t_start
         w, h = int(width), int(height)
         img = Image.frombuffer("RGB", (w, h), rgb_buf, "raw", "RGB", 0, 1)
+        last_rgb_buf: bytes | bytearray | memoryview | None = None
         try:
             vis_img, vis_scale = self._prepare_vision_image(img, min_long_edge=self.min_long_edge)
             vw, vh = vis_img.size
             if vis_img is img:
-                vis_buf: bytes | bytearray | memoryview = rgb_buf
+                last_rgb_buf = rgb_buf
             else:
-                vis_buf = vis_img.tobytes()
+                last_rgb_buf = vis_img.tobytes()
                 vis_img.close()
             prep_ms = (time.perf_counter() - t_prep0) * 1000.0
 
             t_vis0 = time.perf_counter()
             engine = self._get_engine()
-            raw_dets, raw_vecs = _recognize_banded_with_vectors(engine, vis_buf, vw, vh, bands=self.bands)
-            del vis_buf
+            raw_dets, raw_vecs = _recognize_banded_with_vectors(engine, last_rgb_buf, vw, vh, bands=self.bands)
             applied_rot = 0
             if self.auto_orient:
                 rot_deg = _infer_rotation_cw_from_detections(raw_dets, vectors=raw_vecs)
@@ -1126,26 +1257,26 @@ class AppleVisionOCR:
                     w, h = img.size
                     vis_img, vis_scale = self._prepare_vision_image(img, min_long_edge=self.min_long_edge)
                     vw, vh = vis_img.size
-                    rot_rgb = vis_img.tobytes()
+                    last_rgb_buf = vis_img.tobytes()
                     if vis_img is not img:
                         vis_img.close()
-                    raw_dets, raw_vecs = _recognize_banded_with_vectors(engine, rot_rgb, vw, vh, bands=self.bands)
-                    del rot_rgb
+                    raw_dets, raw_vecs = _recognize_banded_with_vectors(engine, last_rgb_buf, vw, vh, bands=self.bands)
                     applied_rot = rot_deg
+
+            lines = _dets_to_ocr_lines(raw_dets)
+            used_bands = self.bands
+            retry_meta: dict[str, Any] | None = None
+            if last_rgb_buf is not None:
+                lines, raw_dets, raw_vecs, used_bands, retry_meta = self._maybe_retry_banded_completeness(
+                    engine, last_rgb_buf, vw, vh, img, lines, raw_dets, raw_vecs
+                )
             vis_ms = (time.perf_counter() - t_vis0) * 1000.0
 
             t_post0 = time.perf_counter()
-            lines: list[OCRLine] = []
-            for txt, conf, (bx, by, bw, bh) in raw_dets:
-                x0 = max(0.0, min(1.0, float(bx)))
-                y0 = max(0.0, min(1.0, 1.0 - float(by) - float(bh)))
-                x1 = max(0.0, min(1.0, float(bx) + float(bw)))
-                y1 = max(0.0, min(1.0, 1.0 - float(by)))
-                lines.append(OCRLine(text=str(txt), confidence=float(conf), box=OCRBox(x0, y0, x1, y1)))
-
             raw_text = "\n".join(ln.text for ln in lines)
             analysis = analyze_page_from_lines(lines, img, w, h, raw_detections=raw_dets, vectors=raw_vecs)
         finally:
+            del last_rgb_buf
             img.close()
             del img
 
@@ -1160,10 +1291,20 @@ class AppleVisionOCR:
 
         post_ms = (time.perf_counter() - t_post0) * 1000.0
         total_ms = (time.perf_counter() - t_start) * 1000.0
+        meta: dict[str, Any] = {
+            "bands": used_bands,
+            "level": self.level,
+            "language_correction": self.language_correction,
+            "vision_upscale": vis_scale,
+            **_get_macos_vision_provenance(),
+            "request_revision": getattr(engine, "revision", None),
+        }
+        if retry_meta is not None:
+            meta["vision_completeness_retry"] = retry_meta
         return OCRResult(
             text=rendered,
             raw_text=raw_text,
-            backend_used=f"apple-vision:{self.level}:b{self.bands}",
+            backend_used=f"apple-vision:{self.level}:b{used_bands}",
             page_index=int(page_index),
             output_format=output_format,
             table_mode="gfm",
@@ -1177,14 +1318,7 @@ class AppleVisionOCR:
                 postprocess_ms=post_ms,
                 total_ms=total_ms,
             ),
-            metadata={
-                "bands": self.bands,
-                "level": self.level,
-                "language_correction": self.language_correction,
-                "vision_upscale": vis_scale,
-                **_get_macos_vision_provenance(),
-                "request_revision": getattr(engine, "revision", None),
-            },
+            metadata=meta,
         )
 
     def recognize_image_batch_parallel(
