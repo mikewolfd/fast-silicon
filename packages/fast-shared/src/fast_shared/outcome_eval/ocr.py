@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import difflib
 import html
 from html.parser import HTMLParser
+from itertools import accumulate
 import json
 import re
 from typing import Any, Mapping, Sequence
@@ -32,7 +33,10 @@ _HTML_TABLE_TAG_RE = re.compile(r"<(/?)(table|tr|td|th)\b[^>]*>", re.IGNORECASE)
 _GFM_SEP_CELL_RE = re.compile(r"^:?-{1,}:?$")
 _IMAGE_RE = re.compile(r"<img\b[^>]*?/?>|!\[[^\]\n]*\]\([^)\n]*\)", re.IGNORECASE)
 _GFM_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
-_DISPLAY_MATH_RE = re.compile(r"\$\$(.+?)\$\$|\\\[(.+?)\\\]", re.DOTALL)
+# Display math may span lines but not a blank line, as in Markdown, where a blank line ends the paragraph.
+# Spanning one paired a stray "$$" inside a gold code block with the next equation's opening "$$" and
+# swallowed the prose between them (fs-i3kw: a byte-perfect transcription scored 0.665).
+_DISPLAY_MATH_RE = re.compile(r"\$\$((?:(?!\n[ \t]*\n).)+?)\$\$|\\\[((?:(?!\n[ \t]*\n).)+?)\\\]", re.DOTALL)
 _INLINE_MATH_RE = re.compile(r"(?<!\$)\$(?!\$)([^\$\n]+?)(?<!\$)\$(?!\$)|\\\((.+?)\\\)", re.DOTALL)
 _NUMERIC_TOKEN_RE = re.compile(
     r"(?:\(\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?\)|[-+]?\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?)"
@@ -1023,6 +1027,20 @@ def split_splittable_equation(raw_body: str) -> list[str]:
     return [stripped]
 
 
+def _gold_equation_parts(latex: str) -> list[str]:
+    """One gold equation annotation as the equations a prediction holding the same text yields.
+
+    A det that holds several delimited displays and nothing else ("$$a$$\n$$b$$": 4 PureDocBench dets, 0
+    OmniDocBench) is several equations, as ``extract_latex_equations`` reads them in a prediction; scored as
+    one fused equation it held byte-perfect transcriptions to formula 0.28-0.63 (fs-i3kw). Otherwise rows
+    split as ``split_splittable_equation`` splits them (fs-nuok).
+    """
+    bodies = [m.group(1) if m.group(1) is not None else m.group(2) for m in _DISPLAY_MATH_RE.finditer(latex)]
+    if len(bodies) > 1 and not _DISPLAY_MATH_RE.sub("", latex).strip():
+        return [part for body in bodies for part in split_splittable_equation(body)]
+    return split_splittable_equation(latex)
+
+
 def _append_extracted_equation(eqs: list[str], raw_body: str) -> None:
     eqs.extend(split_splittable_equation(raw_body))
 
@@ -1489,6 +1507,135 @@ def _gold_recall_similarity(gold_texts: Sequence[str], pred_norm: str) -> float:
     return found / float(total) if total else 1.0
 
 
+# Optional regions shorter than this (page numbers, one-word running heads) are removed only as a whole
+# prediction line, so "3" never matches a digit in the body; longer ones are found anywhere.
+_OPTIONAL_MIN_SUBSTRING_CHARS = 16
+_OPTIONAL_MAX_NED = 0.2
+
+
+def _gold_block_text(text: str) -> str:
+    """Gold block text with ATX heading markers removed, exactly as the prediction side removes them.
+
+    Some OmniDocBench titles carry markdown markers ("## Max Range"); the prediction prose loses its own
+    "## " to ``_MD_ATX_PREFIX_RE``, so keeping the gold's charged a byte-perfect transcription 3 characters
+    per heading (fs-i3kw: 7 of 10 OmniDoc pages whose gold-only transcription scored below 1.0).
+    """
+    return _MD_ATX_PREFIX_RE.sub("", str(text or ""))
+
+
+def _without_best_copy(text: str, spans: Sequence[tuple[int, int]], required: str) -> str:
+    """``text`` minus the one span whose removal leaves it closest (edit distance) to the required gold."""
+
+    def cut(span: tuple[int, int]) -> str:
+        return text[: span[0]] + "\n" + text[span[1] :]
+
+    if len(spans) == 1:
+        return cut(spans[0])
+    return min((cut(sp) for sp in spans), key=lambda t: levenshtein_distance(_WS_RE.sub(" ", t).strip(), required))
+
+
+def _fuzzy_span(seg: str, flat: str, max_d: int) -> tuple[int, int] | None:
+    """``(start, end)`` of the first occurrence of ``seg`` in ``flat`` within ``max_d`` edits, or None.
+
+    Myers search stops at the first end within ``max_d``, which can fall short of the occurrence's end by up
+    to ``max_d`` characters. Searching a window around it with ``max_diffs=1`` returns the end of the window's
+    closest match instead, and the same search over the reversed text before that end returns its start.
+    Both take the shortest span at the closest distance, so the span then grows over adjacent punctuation and
+    bullets ("•" for the gold's "●") where that costs nothing; never over a letter or digit.
+    """
+    ok, _, first_end = fuzzy_find_substring(seg, flat, max_diffs=max_d)
+    if not ok:
+        return None
+    lo = max(0, first_end - len(seg) - max_d)
+    _, _, end = fuzzy_find_substring(seg, flat[lo : min(len(flat), first_end + max_d)], max_diffs=1)
+    end += lo
+    back_lo = max(0, end - len(seg) - max_d)
+    _, _, back = fuzzy_find_substring(seg[::-1], flat[back_lo:end][::-1], max_diffs=1)
+    start = end - back
+    dist = levenshtein_distance(seg, flat[start:end])
+    while start > 0 and not flat[start - 1].isalnum() and levenshtein_distance(seg, flat[start - 1 : end]) <= dist:
+        start -= 1
+    while end < len(flat) and not flat[end].isalnum() and levenshtein_distance(seg, flat[start : end + 1]) <= dist:
+        end += 1
+    return start, end
+
+
+def _drop_region(text: str, seg: str, required_blocks: Sequence[str], required: str) -> str:
+    """``text`` (normalized lines) without one transcription of the optional region ``seg``.
+
+    Regions are located on the text with line breaks read as spaces (same offsets), so a region the
+    prediction wrapped over several lines is found whole.
+    """
+    lines = text.split("\n")
+    if len(seg) < _OPTIONAL_MIN_SUBSTRING_CHARS:
+        offsets = list(accumulate((len(ln) + 1 for ln in lines), initial=0))
+        spans = [(offsets[k], offsets[k] + len(ln)) for k, ln in enumerate(lines) if ln.strip() == seg]
+        return _without_best_copy(text, spans, required) if len(spans) > required_blocks.count(seg) else text
+    flat = text.replace("\n", " ")
+    need = required.count(seg)
+    if need:
+        spans = [(m.start(), m.end()) for m in re.finditer(re.escape(seg), flat)]
+        return _without_best_copy(text, spans, required) if len(spans) > need else text
+    max_d = int(_OPTIONAL_MAX_NED * len(seg))
+    if fuzzy_find_substring(seg, required, max_diffs=max_d)[0]:  # a near copy is required text
+        whole = next((k for k, ln in enumerate(lines) if ln.strip() == seg), -1)
+        return "\n".join(lines[:whole] + [""] + lines[whole + 1 :]) if whole >= 0 else text
+    at = flat.find(seg)
+    if at >= 0:
+        return text[:at] + "\n" + text[at + len(seg) :]
+    span = _fuzzy_span(seg, flat, max_d)
+    return text if span is None else text[: span[0]] + "\n" + text[span[1] :]
+
+
+def _drop_optional_text(pred_prose: str, optional_texts: Sequence[str], required_texts: Sequence[str]) -> str:
+    """Prediction prose without the text of optional gold regions, at most one transcription per region.
+
+    Optional regions are annotated page text the gold does not score (page headers, footers, page numbers,
+    footnotes; see ``omnidoc_layout_gold``): a transcription may include or omit them at no cost. Required
+    text is never taken:
+    - a region shorter than ``_OPTIONAL_MIN_SUBSTRING_CHARS`` (a page number, a one-word head) is removed
+      only as a whole prediction line, so "3" never matches a digit in the body;
+    - a region whose text the required gold also contains is removed only as an exact copy beyond the ones
+      the gold needs, the copy whose removal leaves the prediction closest to the gold;
+    - a region the required gold contains a near copy of ("ESL programs at secondary school" over "... in
+      secondary school") is removed only as an exact whole line;
+    - otherwise the region is located anywhere within ``_OPTIONAL_MAX_NED`` edit distance.
+    Regions are tried longest first, so a running head written on one line with its page number leaves the
+    number as its own line. Then a remaining line found inside a region (a footer cut short, a footnote
+    split over lines) goes too, while the region has that much of its length unclaimed, unless the required
+    gold has it.
+    """
+
+    def norm(t: str) -> str:
+        return normalize_ocr_text(t, case_sensitive=False, strip_markdown=True)
+
+    def within(part: str, hay: str) -> bool:
+        return fuzzy_find_substring(part, hay, max_diffs=int(_OPTIONAL_MAX_NED * len(part)))[0]
+
+    def tidy(t: str) -> str:  # non-empty lines joined by single breaks, so a wrapped region reads like gold
+        return "\n".join(ln for ln in (x.strip() for x in t.split("\n")) if ln)
+
+    text = tidy("\n".join(norm(ln) for ln in pred_prose.split("\n")))
+    required_blocks = [norm(t) for t in required_texts]
+    required = " ".join(b for b in required_blocks if b)
+    segs = sorted((s for s in (norm(_gold_block_text(t)) for t in optional_texts) if s), key=len, reverse=True)
+    left: list[int] = []  # per region: characters a partial transcription may still claim
+    for seg in segs:
+        dropped = tidy(_drop_region(text, seg, required_blocks, required))
+        left.append(max(0, len(seg) - (len(text) - len(dropped))))
+        text = dropped
+    lines = text.split("\n")
+    for k, ln in enumerate(lines):
+        part = ln.strip()
+        if len(part) < _OPTIONAL_MIN_SUBSTRING_CHARS:
+            continue
+        r = next((r for r, seg in enumerate(segs) if left[r] >= len(part) and within(part, seg)), -1)
+        if r >= 0 and not within(part, required):
+            lines[k] = ""
+            left[r] -= len(part)
+    return "\n".join(lines)
+
+
 def evaluate_omnidocbench(
     pages: Sequence[Mapping[str, Any]],
     predictions: Sequence[str],
@@ -1503,6 +1650,9 @@ def evaluate_omnidocbench(
     table pillars score recall of the gold within the prediction, and a degenerate prediction (empty, length
     stop, or prose 4-gram repeat rate >= 0.15) scores 0 on them. Rationale and per-source decisions:
     ``evaluate_us_gov_ocr``.
+
+    A page's ``optional_blocks`` (``omnidoc_layout_gold``) are annotated text the gold does not score, such
+    as page headers and numbers: the prediction may include or omit them at no cost (``_drop_optional_text``).
     """
     n = len(pages)
     if len(predictions) != n:
@@ -1530,15 +1680,15 @@ def evaluate_omnidocbench(
         is_valid = bool(pred.strip() and str(fr) != "length" and rep < 0.15)
         per_valid.append(is_valid)
 
-        text_blocks = list(page.get("text_blocks") or [])
+        text_blocks = [{**b, "text": _gold_block_text(b.get("text"))} for b in (page.get("text_blocks") or [])]
         gold_tables = [parse_html_table(str(t.get("html") or "")) for t in (page.get("tables") or [])]
         gold_tables = [gt for gt in gold_tables if gt.n_rows > 0 and gt.n_cols > 0]
-        # Split fused gold alignment rows exactly as extract_latex_equations splits
-        # predictions, so the bipartite match compares like granularities (fs-nuok).
+        # Split fused gold equations exactly as extract_latex_equations splits predictions, so the
+        # bipartite match compares like granularities (fs-nuok, fs-i3kw).
         gold_eqs = [
             canonicalize_latex(part)
             for e in (page.get("equations") or [])
-            for part in split_splittable_equation(str(e.get("latex") or ""))
+            for part in _gold_equation_parts(str(e.get("latex") or ""))
         ]
         gold_eqs = [ge for ge in gold_eqs if ge]
 
@@ -1553,16 +1703,16 @@ def evaluate_omnidocbench(
         recall_valid = bool(pred.strip()) and str(fr) != "length" and repeat_4gram_rate(pred_prose_raw) < 0.15
         components: list[float] = []
         if text_blocks:
+            gold_texts = [str(b.get("text") or "") for b in text_blocks]
+            gold_prose = normalize_ocr_text(" ".join(gold_texts), case_sensitive=False, strip_markdown=True)
+            optional_texts = [str(b.get("text") or "") for b in (page.get("optional_blocks") or [])]
+            if optional_texts:
+                pred_prose_raw = _drop_optional_text(pred_prose_raw, optional_texts, gold_texts)
             pred_prose = normalize_ocr_text(pred_prose_raw, case_sensitive=False, strip_markdown=True)
             if partial:
-                text_sim = _gold_recall_similarity([str(b.get("text") or "") for b in text_blocks], pred_prose)
+                text_sim = _gold_recall_similarity(gold_texts, pred_prose)
                 ned = 1.0 - (text_sim if recall_valid else 0.0)
             else:
-                gold_prose = normalize_ocr_text(
-                    " ".join(str(b.get("text") or "") for b in text_blocks),
-                    case_sensitive=False,
-                    strip_markdown=True,
-                )
                 ned = normalized_edit_distance(pred_prose, gold_prose)
             text_neds.append(ned)
             components.append(1.0 - ned)

@@ -1888,6 +1888,43 @@ def load_fintabnet_otsl(
     return out
 
 
+# OmniDocBench-format layout categories whose text the OCR scorer requires (text pillar).
+OMNIDOC_SCORED_TEXT_CATEGORIES: frozenset[str] = frozenset(
+    {"text_block", "title", "reference", "figure_caption", "table_caption", "equation_caption", "code_txt"}
+)
+
+
+def omnidoc_layout_gold(page: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Gold for one OmniDocBench-format page (OmniDocBench, PureDocBench), in annotation order.
+
+    ``text_blocks`` (``OMNIDOC_SCORED_TEXT_CATEGORIES``), ``tables`` (HTML) and ``equations`` (LaTeX) are
+    scored. ``optional_blocks`` holds every other annotated region that carries text: page headers,
+    footers, page numbers, page/table/figure footnotes, and the like. The scorer neither requires nor
+    charges their text (``evaluate_omnidocbench``). Dropping them from gold outright made a prediction that
+    transcribed visible page furniture pay for it: 4.19 points over 177 cached pages (fs-dvfd, fs-i3kw).
+    """
+    raw_dets = [d for d in (page.get("layout_dets") or []) if isinstance(d, Mapping) and not d.get("ignore")]
+    raw_dets.sort(key=lambda d: (int(d["order"]) if d.get("order") is not None else 10**9, str(d.get("anno_id") or "")))
+    gold: dict[str, list[dict[str, Any]]] = {"text_blocks": [], "tables": [], "equations": [], "optional_blocks": []}
+    for d in raw_dets:
+        ctype = str(d.get("category_type") or "")
+        order_val = d.get("order")
+        if ctype == "table":
+            html_s = str(d.get("html") or d.get("text") or "").strip()
+            if html_s:
+                gold["tables"].append({"order": order_val, "html": html_s})
+        elif ctype in ("equation_isolated", "equation_semantic"):
+            ltx = str(d.get("latex") or d.get("text") or "").strip()
+            if ltx:
+                gold["equations"].append({"category_type": ctype, "order": order_val, "latex": ltx})
+        else:
+            txt = str(d.get("text") or "").strip()
+            if txt:
+                key = "text_blocks" if ctype in OMNIDOC_SCORED_TEXT_CATEGORIES else "optional_blocks"
+                gold[key].append({"category_type": ctype, "order": order_val, "text": txt})
+    return gold
+
+
 def load_omnidocbench_en(
     *,
     tier: str = "tier1",
@@ -1931,29 +1968,8 @@ def load_omnidocbench_en(
             continue
         data_source = str(pattr.get("data_source") or pinfo.get("data_source") or "unknown").strip()
 
-        raw_dets = [d for d in (page.get("layout_dets") or []) if isinstance(d, Mapping) and not d.get("ignore")]
-        raw_dets.sort(key=lambda d: (int(d["order"]) if d.get("order") is not None else 10**9, str(d.get("anno_id") or "")))
-
-        text_blocks: list[dict[str, Any]] = []
-        tables: list[dict[str, Any]] = []
-        equations: list[dict[str, Any]] = []
-        for d in raw_dets:
-            ctype = str(d.get("category_type") or "")
-            order_val = d.get("order")
-            if ctype in ("text_block", "title", "reference", "figure_caption", "table_caption", "equation_caption", "code_txt"):
-                txt = str(d.get("text") or "").strip()
-                if txt:
-                    text_blocks.append({"category_type": ctype, "order": order_val, "text": txt})
-            elif ctype == "table":
-                html_s = str(d.get("html") or d.get("text") or "").strip()
-                if html_s:
-                    tables.append({"order": order_val, "html": html_s})
-            elif ctype in ("equation_isolated", "equation_semantic"):
-                ltx = str(d.get("latex") or d.get("text") or "").strip()
-                if ltx:
-                    equations.append({"category_type": ctype, "order": order_val, "latex": ltx})
-
-        if not (text_blocks or tables or equations):
+        gold = omnidoc_layout_gold(page)
+        if not (gold["text_blocks"] or gold["tables"] or gold["equations"]):
             continue
         items.append(
             {
@@ -1965,9 +1981,7 @@ def load_omnidocbench_en(
                 "data_source": data_source,
                 "layout": str(pattr.get("layout") or ""),
                 "subset": str(pattr.get("subset") or ""),
-                "text_blocks": text_blocks,
-                "tables": tables,
-                "equations": equations,
+                **gold,
             }
         )
 
@@ -2474,29 +2488,8 @@ def load_puredocbench_legal_gov(
             img_rel = str(m_row.get(rel_col) or pinfo.get("image_path") or "").strip()
             img_path = (eff_img_root / img_rel) if img_rel else None
 
-            raw_dets = [d for d in (page.get("layout_dets") or []) if isinstance(d, Mapping) and not d.get("ignore")]
-            raw_dets.sort(key=lambda d: (int(d["order"]) if d.get("order") is not None else 10**9, str(d.get("anno_id") or "")))
-
-            text_blocks: list[dict[str, Any]] = []
-            tables: list[dict[str, Any]] = []
-            equations: list[dict[str, Any]] = []
-            for d in raw_dets:
-                ctype = str(d.get("category_type") or "")
-                order_val = d.get("order")
-                if ctype in ("text_block", "title", "reference", "figure_caption", "table_caption", "equation_caption", "code_txt"):
-                    txt = str(d.get("text") or "").strip()
-                    if txt:
-                        text_blocks.append({"category_type": ctype, "order": order_val, "text": txt})
-                elif ctype == "table":
-                    html_s = str(d.get("html") or d.get("text") or "").strip()
-                    if html_s:
-                        tables.append({"order": order_val, "html": html_s})
-                elif ctype in ("equation_isolated", "equation_semantic"):
-                    ltx = str(d.get("latex") or d.get("text") or "").strip()
-                    if ltx:
-                        equations.append({"category_type": ctype, "order": order_val, "latex": ltx})
-
-            if not (text_blocks or tables or equations):
+            gold = omnidoc_layout_gold(page)
+            if not (gold["text_blocks"] or gold["tables"] or gold["equations"]):
                 continue
             subcat = str(m_row.get("subcategory") or Path(gt_rel).parts[1] if len(Path(gt_rel).parts) > 1 else "legal_gov")
             items.append(
@@ -2508,9 +2501,7 @@ def load_puredocbench_legal_gov(
                     "image_rel": img_rel,
                     "image_path": str(img_path) if (img_path is not None and img_path.is_file()) else None,
                     "data_source": str(pattr.get("data_source") or "synthetic_legal"),
-                    "text_blocks": text_blocks,
-                    "tables": tables,
-                    "equations": equations,
+                    **gold,
                 }
             )
 
@@ -2658,6 +2649,7 @@ __all__ = [
     "FORBIDDEN_LEGALBENCH_SUBSETS",
     "FORBIDDEN_LONGEMBED_SUBSETS",
     "OLMOCR_BENCH_CATEGORIES",
+    "OMNIDOC_SCORED_TEXT_CATEGORIES",
     "build_cord_v2_schema",
     "build_vrdu_schema",
     "compute_file_sha256",
@@ -2689,6 +2681,7 @@ __all__ = [
     "load_reward_bench_2",
     "load_vrdu",
     "normalize_cord_v2_parse",
+    "omnidoc_layout_gold",
     "read_arrow_ipc_rows",
     "read_jsonl_rows",
     "read_parquet_class_names",

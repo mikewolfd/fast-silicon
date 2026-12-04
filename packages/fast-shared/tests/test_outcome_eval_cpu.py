@@ -2066,7 +2066,8 @@ def test_gov_corpora_xml_gpotable_slicing_and_manifest(tmp_path: Path) -> None:
         ],
     }
     (cache_root / "us_gov_ocr" / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    gov_items = load_us_gov_ocr(cache_dir=cache_root, verify_checksums=True)
+    # The fixture PDF is a stub pdfium cannot open, so keep the staged slices instead of re-slicing at load.
+    gov_items = load_us_gov_ocr(cache_dir=cache_root, verify_checksums=True, reslice_gold=False)
     assert len(gov_items) == 2
 
     pred_fr = (
@@ -2603,3 +2604,214 @@ def test_us_gov_partial_gold_sources_score_recall_with_validity_guard() -> None:
     assert evaluate_us_gov_ocr([budget], [extra_table])["table_teds"] == pytest.approx(1.0)
     budget_sym = {**budget, "source": "loc_btp"}
     assert evaluate_us_gov_ocr([budget_sym], [extra_table])["table_teds"] == pytest.approx(0.5)
+
+
+def test_omnidoc_layout_gold_keeps_unscored_text_regions_optional() -> None:
+    """fs-i3kw: annotated text regions the scorer does not require become optional gold, not dropped gold.
+
+    Text-less regions (figures, ``abandon``) yield nothing: the gold records no text for them, so there is
+    nothing to make optional. A figure the engine transcribes is charged like any other text the gold does
+    not contain, whether written as a table or as lines (fs-d1u6 rule; ST-169 pdf_76 stays 0.324).
+    """
+    from fast_shared.outcome_eval import OMNIDOC_SCORED_TEXT_CATEGORIES, omnidoc_layout_gold
+
+    page = {
+        "layout_dets": [
+            {"category_type": "page_number", "order": None, "text": "12"},
+            {"category_type": "header", "order": None, "text": "Journal of Applied Widgets"},
+            {"category_type": "title", "order": 1, "text": "Results"},
+            {"category_type": "text_block", "order": 2, "text": "Widgets held up."},
+            {"category_type": "figure", "order": 3, "text": ""},
+            {"category_type": "table", "order": 4, "html": "<table><tr><td>a</td></tr></table>"},
+            {"category_type": "table_footnote", "order": 5, "text": "Source: survey."},
+            {"category_type": "equation_isolated", "order": 6, "latex": "$$x=1$$"},
+            {"category_type": "abandon", "order": None, "text": ""},
+            {"category_type": "footer", "order": None, "text": "Downloaded 2026", "ignore": True},
+        ]
+    }
+    gold = omnidoc_layout_gold(page)
+    assert [b["text"] for b in gold["text_blocks"]] == ["Results", "Widgets held up."]
+    assert len(gold["tables"]) == 1 and len(gold["equations"]) == 1
+    assert [(b["category_type"], b["text"]) for b in gold["optional_blocks"]] == [
+        ("table_footnote", "Source: survey."),
+        ("page_number", "12"),
+        ("header", "Journal of Applied Widgets"),
+    ]
+    assert {"header", "footer", "page_number", "page_footnote"}.isdisjoint(OMNIDOC_SCORED_TEXT_CATEGORIES)
+
+
+def test_optional_regions_cost_nothing_whether_transcribed_or_not() -> None:
+    """fs-i3kw: page furniture the gold annotates but does not score is free in both directions.
+
+    The loaders dropped header / footer / page-number / footnote regions from gold, so a prediction that
+    transcribed them paid for it: 4.19 points over 177 cached OmniDoc + PureDocBench pages (fs-dvfd). This
+    fixture's perfect transcription with its furniture scored text 0.489 before the fix.
+    """
+    body = ("Results", "Widget strength rose by 3 points in Table 3.", "We tested 40 widgets over two weeks.")
+    optional = [
+        {"category_type": "header", "order": None, "text": "Journal of Applied Widgets, Vol. 3"},
+        {"category_type": "page_number", "order": None, "text": "3"},
+        {"category_type": "page_footnote", "order": None, "text": "1 Corresponding author: widget lab, example university."},
+    ]
+    page = _od_page(text_blocks=body, optional_blocks=optional)
+    bare = "\n\n".join(body)
+    furniture = [str(b["text"]) for b in optional]
+
+    def sim(pred: str, pg: dict = page) -> float:
+        return evaluate_omnidocbench([pg], [pred])["text_similarity"]
+
+    assert sim(bare) == pytest.approx(1.0)
+    assert sim("\n\n".join([*furniture, *body])) == pytest.approx(1.0)  # top
+    assert sim("\n\n".join([*body, *furniture])) == pytest.approx(1.0)  # bottom
+    assert sim("\n\n".join([body[0], furniture[2], body[1], body[2]])) == pytest.approx(1.0)  # inside
+    assert sim("3 Journal of Applied Widgets, Vol. 3\n\n" + bare) == pytest.approx(1.0)  # head + number, one line
+    assert sim("Journal of Apllied Widgets, Vol 3\n\n" + bare) == pytest.approx(1.0)  # furniture misread
+    assert sim("\n\n".join([body[0], body[1] + " Journal of Apllied Widgets, Vol 3", body[2]])) == pytest.approx(1.0)  # run in
+    # A page number never matches body digits: without its own line, nothing is removed.
+    assert sim(bare.replace("Table 3", "Table")) == pytest.approx(sim(bare.replace("Table 3", "Table"), _od_page(text_blocks=body)))
+    # Errors elsewhere cost the same with or without the furniture.
+    typo = bare.replace("widgets", "wigdets")
+    assert sim(typo) < 1.0
+    assert sim("\n\n".join([furniture[0], typo, furniture[1]])) == pytest.approx(sim(typo))
+    # Each region is removed once: a looping running head pays for its extra copies.
+    looped = "\n\n".join([furniture[0]] * 3 + [bare])
+    assert sim(looped) == pytest.approx(sim("\n\n".join([furniture[0]] * 2 + [bare]), _od_page(text_blocks=body)))
+
+    # Optional text that the required gold also contains is never taken from the required copy.
+    titled = _od_page(text_blocks=body, optional_blocks=[{"category_type": "header", "order": None, "text": "Results"}])
+    assert sim(bare, titled) == pytest.approx(1.0)
+    assert sim("Results\n\n" + bare, titled) == pytest.approx(1.0)
+    # Nor from required text that only resembles a region (a running head paraphrasing a heading).
+    near = _od_page(text_blocks=body, optional_blocks=[{"category_type": "header", "order": None, "text": "We tested 40 gadgets over two weeks"}])
+    assert sim(bare, near) == pytest.approx(1.0)
+
+    # A region transcribed in part, or split over lines, is region text too; one region's worth only.
+    footer = "Advanced Widget Mathematics, 10th edition by E. Kreyszig. Copyright 2011 by Wiley and Sons"
+    cut = _od_page(text_blocks=body, optional_blocks=[{"category_type": "footer", "order": None, "text": footer}])
+    assert sim(bare + "\n\nAdvanced Widget Mathematics, 10th edition", cut) == pytest.approx(1.0)
+    assert sim(bare + "\n\nAdvanced Widget Mathematics,\n10th edition by E. Kreyszig.\nCopyright 2011 by Wiley and Sons", cut) == pytest.approx(1.0)
+    twice = bare + "\n\n" + "\n\n".join(["Advanced Widget Mathematics, 10th edition by E. Kreyszig."] * 2)
+    assert sim(twice, cut) == pytest.approx(sim(bare + "\n\nAdvanced Widget Mathematics, 10th edition by E. Kreyszig.", _od_page(text_blocks=body)))
+
+
+def test_gold_atx_heading_markers_are_stripped_like_the_prediction_side() -> None:
+    """fs-i3kw: gold titles written "## Max Range" score like the prediction's own stripped "## ".
+
+    The prediction side drops ATX markers before scoring; the gold kept them, so a byte-perfect transcription
+    lost 3 characters per heading (7 of the 10 OmniDoc pages whose gold-only transcription scored below
+    1.0; this fixture scored text 0.943).
+    """
+    page = _od_page(text_blocks=("## Max Range", "Targets beyond this range cannot be hit.", "# Cover", "Cover halves damage taken."))
+    perfect = "\n\n".join(str(b["text"]) for b in page["text_blocks"])
+    ev = evaluate_omnidocbench([page], [perfect])
+    assert ev["text_similarity"] == pytest.approx(1.0)
+    assert ev["reading_order_sim"] == pytest.approx(1.0)
+    plain = perfect.replace("## ", "").replace("# ", "")
+    assert evaluate_omnidocbench([page], [plain])["text_similarity"] == pytest.approx(1.0)
+
+
+def test_display_math_does_not_cross_a_blank_line() -> None:
+    """fs-i3kw: a stray "$$" inside one block no longer pairs with the next equation's opening "$$".
+
+    OmniDoc page-bd6eb36e's gold code block holds two inline maths that abut ("$a$$ b$"); the display-math
+    pattern ran from that "$$" across the next prose block to the following equation, so the byte-perfect
+    transcription scored 0.665 (this fixture: text 0.377, formula 0.124). A blank line ends a Markdown paragraph,
+    and display math lives inside one.
+    """
+    from fast_shared.outcome_eval import extract_latex_equations
+
+    code = "for c = 3 : N\n\n$a_{rc}^{(3)} = a_{rc}^{(2)} $$ m_{r2} a_{2c}^{(2)}$,\n\nend"
+    prose = "The new elements are written with superscript three to mark the third storage."
+    eq = "$$\\left[\\begin{array}{cc|c}a & b & c\\\\ 0 & d & e\\end{array}\\right]$$"
+    page = {
+        "image_name": "i3kw.png",
+        "text_blocks": [{"category_type": "code_txt", "order": 0, "text": code}, {"category_type": "text_block", "order": 1, "text": prose}],
+        "tables": [],
+        "equations": [{"category_type": "equation_isolated", "order": 2, "latex": eq}],
+    }
+    ev = evaluate_omnidocbench([page], ["\n\n".join([code, prose, eq])])
+    assert ev["text_similarity"] == pytest.approx(1.0)
+    assert ev["formula_norm_sim"] == pytest.approx(1.0)
+    assert "a\nb" in extract_latex_equations("$$a\nb$$")
+    assert extract_latex_equations("$$a\n\nb$$") == []
+
+
+def test_gov_slice_keeps_the_page_run_and_cuts_blocks_at_the_page_end() -> None:
+    """fs-i3kw: a page's gold is its run of the document, each block cut to what the page shows.
+
+    The probe slicer kept any block whose first 48 characters occurred anywhere on the page: boilerplate in
+    the previous document's tail, a heading repeated in another section, a phrase quoted inside an earlier
+    block, and a block that runs onto the next page. The page's own text layer scored 0.822 on Federal
+    Register 2026-23679 and 0.884 on US Code title 43 ch. 3 under recall; this fixture scored 0.905 (and the
+    unrelated page below got the first four blocks).
+    """
+    doc = [
+        "Department of Widgets",
+        "Widget safety rule for the airworthiness of all class B widgets, effective upon publication.",
+        "Summary: the department adopts a rule requiring inspection of every class B widget each year, and on",
+        "Effective Date",
+        "This rule takes effect thirty days after publication in the register.",
+        "Editorial Notes",
+        "Codification of this rule follows the widget code of 1998 as amended in later years.",
+    ]
+    gold = {"text_blocks": [{"category_type": "text_block", "order": i, "text": t} for i, t in enumerate(doc)], "tables": []}
+    previous_tail = (
+        "Effective Date\nThe previous rule takes effect at once.\nEditorial Notes\n"
+        "Codification of this rule follows the gadget code of 1990 as amended once.\n"
+    )
+    page = previous_tail + "Department of Widgets\nWidget safety rule for the airworthiness of all class B wid-\ngets, effective upon publication.\n" + (
+        "Summary: the department adopts a rule requiring inspection of every class B widget each year, and on\n"
+        "VerDate Sep 11 2014 Jkt 271001 PO 00000 Frm 00033\n"
+    )
+    doc[2] += " failure removes it from service."  # the block runs onto the next page
+    gold["text_blocks"][2]["text"] = doc[2]
+    sliced = slice_gold_to_page_prefix(gold, page, n_pdf_pages=3)
+    assert [b["order"] for b in sliced["text_blocks"]] == [0, 1, 2]
+    assert sliced["text_blocks"][2]["text"].endswith("each year, and on")
+    page_rec = {**sliced, "equations": [], "source": "govinfo_fr", "branch": "executive"}
+    transcription = page.replace("wid-\ngets", "widgets")  # what the page shows, without the line-end hyphen
+    assert evaluate_us_gov_ocr([page_rec], [transcription])["per_item_scores"][0] == pytest.approx(1.0)
+    # A page that shows none of the document keeps no gold (no fallback to the first blocks).
+    assert slice_gold_to_page_prefix(gold, "An unrelated page about gadgets only.", n_pdf_pages=3)["text_blocks"] == []
+    # Single-page documents are not sliced.
+    assert len(slice_gold_to_page_prefix(gold, page, n_pdf_pages=1)["text_blocks"]) == len(doc)
+
+
+def test_load_us_gov_ocr_reslices_cached_gold(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """fs-i3kw: paged gov items re-slice their gold from the cached raw files at load, so a slicer fix reaches
+    existing caches without re-staging (the Federal Register API serves different documents over time)."""
+    from fast_shared.outcome_eval import gov_corpora as gc
+
+    xml = "<RULE><PREAMB><AGENCY>DEPARTMENT OF WIDGETS</AGENCY><SUBJECT>Widget safety rule</SUBJECT></PREAMB><SUPLINF><P>Second page text only.</P></SUPLINF></RULE>"
+    root = tmp_path / "us_gov_ocr"
+    (root / "files" / "fr").mkdir(parents=True)
+    (root / "files" / "fr" / "w.pdf").write_bytes(b"%PDF-1.4\n")
+    (root / "files" / "fr" / "w.xml").write_text(xml, encoding="utf-8")
+    stale = [{"category_type": "text_block", "order": 2, "text": "Second page text only."}]
+    item = {"id": "fr:w", "branch": "executive", "source": "govinfo_fr", "pdf_rel": "files/fr/w.pdf", "gold_rel": "files/fr/w.xml",
+            "page_index": 0, "text_blocks": stale, "tables": [], "equations": []}
+    (root / "manifest.json").write_text(json.dumps({"schema_version": 1, "items": [item]}), encoding="utf-8")
+    monkeypatch.setattr(gc, "extract_born_digital_pdf_page_blocks", lambda path, *, page_index=0: (2, "DEPARTMENT OF WIDGETS Widget safety rule", []))
+    fresh = load_us_gov_ocr(cache_dir=tmp_path, verify_checksums=False)
+    assert [b["text"] for b in fresh[0]["text_blocks"]] == ["DEPARTMENT OF WIDGETS", "Widget safety rule"]
+    staged = load_us_gov_ocr(cache_dir=tmp_path, verify_checksums=False, reslice_gold=False)
+    assert staged[0]["text_blocks"] == stale
+
+
+def test_gold_equation_holding_several_displays_scores_as_several_equations() -> None:
+    """fs-i3kw: a gold det "$$a$$\\n$$b$$" is read as the two equations a prediction with that text yields.
+
+    Four PureDocBench dets fuse several displays; the gold side kept one fused string while the prediction
+    side extracted each display, so byte-perfect transcriptions scored formula 0.28-0.63 (this fixture 0.314).
+    """
+    fused = "$$ROI = (Gain - Cost) / Cost$$\n$$Precision = TP / (TP + FP)$$\n$$CAGR = (V_f / V_i)^{1/n} - 1$$"
+    page = {
+        "image_name": "i3kw.png",
+        "text_blocks": [{"category_type": "text_block", "order": 0, "text": "Key metrics"}],
+        "tables": [],
+        "equations": [{"category_type": "equation_isolated", "order": 1, "latex": fused}],
+    }
+    assert evaluate_omnidocbench([page], ["Key metrics\n\n" + fused])["formula_norm_sim"] == pytest.approx(1.0)
+    # One display with text outside it is left whole, as before.
+    single = {**page, "equations": [{"category_type": "equation_isolated", "order": 1, "latex": "$$a = b + c$$"}]}
+    assert evaluate_omnidocbench([single], ["Key metrics\n\n$$a = b + c$$"])["formula_norm_sim"] == pytest.approx(1.0)

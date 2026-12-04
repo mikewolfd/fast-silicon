@@ -81,6 +81,7 @@ from fast_shared.outcome_eval import (
     evaluate_puredocbench,
     evaluate_ragtruth_noul,
     evaluate_retrieval_rankings,
+    omnidoc_layout_gold,
     retrieval_coverage_errors,
     evaluate_reward_bench_2,
     evaluate_structured_extraction,
@@ -114,8 +115,7 @@ from fast_shared.outcome_eval import (
     resolve_cache_dir,
     stage_tier_datasets,
     stage_us_gov_ocr,
-    stratified_sha256_sample,
-)
+    stratified_sha256_sample,)
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _LOCK_PATH = "/tmp/m4_gpu_validation.lock"
@@ -2826,27 +2826,12 @@ def load_puredocbench_en(
 
             page = json.loads(gt_path.read_text(encoding="utf-8"))
             pattr = ((page.get("page_info") or {}).get("page_attribute") or {})
-            raw_dets = [d for d in (page.get("layout_dets") or []) if isinstance(d, Mapping) and not d.get("ignore")]
-            raw_dets.sort(key=lambda d: (int(d["order"]) if d.get("order") is not None else 10**9, str(d.get("anno_id") or "")))
-
-            text_blocks: list[dict[str, Any]] = []
-            tables: list[dict[str, Any]] = []
-            equations: list[dict[str, Any]] = []
-            for d in raw_dets:
-                ctype = str(d.get("category_type") or "")
-                order_val = d.get("order")
-                if ctype in ("text_block", "title", "reference", "figure_caption", "table_caption", "equation_caption", "code_txt"):
-                    txt = str(d.get("text") or "").strip()
-                    if txt:
-                        text_blocks.append({"category_type": ctype, "order": order_val, "text": txt})
-                elif ctype == "table":
-                    html_s = str(d.get("html") or d.get("text") or "").strip()
-                    if html_s:
-                        tables.append({"order": order_val, "html": html_s})
-                elif ctype in ("equation_isolated", "equation_semantic"):
-                    ltx = str(d.get("latex") or d.get("text") or "").strip()
-                    if ltx:
-                        equations.append({"category_type": ctype, "order": order_val, "latex": ltx})
+            # Shared gold builder (fs-i3kw): scored categories plus optional furniture blocks,
+            # so this harness scores the same gold as the fast-shared loaders.
+            gold = omnidoc_layout_gold(page)
+            text_blocks = gold["text_blocks"]
+            tables = gold["tables"]
+            equations = gold["equations"]
 
             if not (text_blocks or tables or equations):
                 continue
@@ -2864,6 +2849,7 @@ def load_puredocbench_en(
                     "text_blocks": text_blocks,
                     "tables": tables,
                     "equations": equations,
+                    "optional_blocks": gold["optional_blocks"],
                 }
             )
 

@@ -26,6 +26,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from .hub_loader import compute_file_sha256, resolve_cache_dir, stratified_sha256_sample
+from .ocr import normalize_ocr_text
 
 _USER_AGENT = "fast-silicon-outcome-eval/1.0"
 _FR_API_URL = (
@@ -239,13 +240,151 @@ def extract_born_digital_pdf_page_blocks(pdf_path: str | Path, *, page_index: in
     return n_pages, raw_text, blocks
 
 
+_SLICE_PROBE_CHARS = 48
+_SLICE_MAX_OCCURRENCES = 64
+_SLICE_RESYNC_WORDS = 6
+_SLICE_WORD_PUNCT = ".,;:!?\"'()[]-"
+# A skipped block costs half its length: it may be on the page in a form its probe cannot find (bill line
+# numbers inside its opening). Over all 94 pages of the cached paged PDFs, costs 0.25-1.0 all assign no
+# block to two pages; 0.5 keeps the most gold (fs-i3kw).
+_SLICE_SKIP_COST = 0.5
+
+
+def _slice_norm(text: str) -> str:
+    """Scorer normalization, after rejoining words pdfium split at a line-end hyphen (marked ``\\x02``).
+
+    GPO typesets a double quote as two single quotes; reading them as one keeps quoted openings locatable.
+    """
+    norm = normalize_ocr_text(re.sub(r"\x02\s*", "", text or ""), case_sensitive=False, strip_markdown=True)
+    return norm.replace("''", '"')
+
+
+def _shown_prefix(block: str, page: str, pos: int) -> tuple[int, int]:
+    """Characters of ``block`` (whole words) the page shows from ``pos`` on, and the page characters they span.
+
+    A word walk: on a mismatch it resyncs at the nearest pair of words (up to ``_SLICE_RESYNC_WORDS`` ahead
+    on either side) that agree, confirmed by the word after, so it steps over page tokens the gold lacks (bill
+    line numbers, margin notes, a running head mid-column), gold words the page drops or renders differently,
+    and words hyphenated across a line end, and stops where the page shows something else.
+    """
+    gw = block.split(" ")
+    pw = page[pos : pos + 2 * len(block) + 200].split(" ")
+    gk = [w.strip(_SLICE_WORD_PUNCT) or w for w in gw]  # "title" == "title.", "amended" == "amended-"
+    pk = [w.strip(_SLICE_WORD_PUNCT) or w for w in pw]
+    i = j = shown = span = 0
+    steps = sorted(((a, b) for a in range(_SLICE_RESYNC_WORDS + 1) for b in range(_SLICE_RESYNC_WORDS + 1)), key=sum)[1:]
+
+    def agree(x: int, y: int) -> bool:  # words x and y match, and so do the words after them
+        if x >= len(gk) or y >= len(pk) or gk[x] != pk[y]:
+            return False
+        return x + 1 >= len(gk) or y + 1 >= len(pk) or gk[x + 1] == pk[y + 1]
+
+    while i < len(gw) and j < len(pw):
+        if gk[i] == pk[j]:
+            i, j, shown, span = i + 1, j + 1, i + 1, j + 1
+        elif j + 1 < len(pw) and pw[j].endswith("-") and gw[i] in (pw[j][:-1] + pw[j + 1], pw[j] + pw[j + 1]):
+            i, j, shown, span = i + 1, j + 2, i + 1, j + 2
+        elif step := next(((a, b) for a, b in steps if agree(i + a, j + b)), None):
+            i, j = i + step[0], j + step[1]
+        else:
+            break
+    return len(" ".join(gw[:shown])), len(" ".join(pw[:span]))
+
+
+def _page_block_run(blocks: Sequence[str], page: str) -> list[tuple[int, int]]:
+    """``(block index, shown prefix length)`` for the run of gold blocks a page shows, in document order.
+
+    A page shows one contiguous stretch of its document, so the kept blocks must appear on the page in
+    document order without overlapping. Each block is a candidate wherever its first
+    ``_SLICE_PROBE_CHARS`` normalized characters occur on the page, worth the length of the prefix the page
+    shows from there; the run maximizes that worth minus ``_SLICE_SKIP_COST`` times the length of every gold
+    block it skips. Fenwick prefix maxima over page offsets keep the search O(C log P) for C candidates on a
+    page of P characters.
+    """
+    cum = [0]
+    for b in blocks:
+        cum.append(cum[-1] + len(b))
+    size = len(page) + 1
+    tree: list[tuple[float, int]] = [(float("-inf"), -1)] * (size + 1)
+
+    def update(at: int, val: tuple[float, int]) -> None:
+        k = min(at, size - 1) + 1
+        while k <= size:
+            if val[0] > tree[k][0]:
+                tree[k] = val
+            k += k & -k
+
+    def query(at: int) -> tuple[float, int]:
+        k = min(at, size - 1) + 1
+        best: tuple[float, int] = (float("-inf"), -1)
+        while k > 0:
+            if tree[k][0] > best[0]:
+                best = tree[k]
+            k -= k & -k
+        return best
+
+    cands: list[tuple[int, int]] = []
+    parent: list[int] = []
+    best_run: tuple[float, int] = (0.0, -1)
+    for i, block in enumerate(blocks):
+        probe = block[:_SLICE_PROBE_CHARS]
+        positions: list[int] = []
+        at = page.find(probe) if probe else -1
+        while at >= 0 and len(positions) <= _SLICE_MAX_OCCURRENCES:
+            if at == 0 or not page[at - 1].isalnum():  # blocks start at a word
+                positions.append(at)
+            at = page.find(probe, at + 1)
+        if len(positions) > _SLICE_MAX_OCCURRENCES:  # a probe that common places nothing
+            continue
+        inserts: list[tuple[int, tuple[float, int]]] = []
+        for pos in positions:
+            shown, span = _shown_prefix(block, page, pos)
+            prev_val, prev_id = query(pos)
+            # Stored values are run worth + cum[block + 1], so subtracting cum[i] charges the skipped blocks.
+            extend = prev_val - _SLICE_SKIP_COST * cum[i] if prev_id >= 0 else float("-inf")
+            worth = shown + max(0.0, extend)
+            cid = len(cands)
+            cands.append((i, shown))
+            parent.append(prev_id if extend > 0 else -1)
+            if worth > best_run[0]:
+                best_run = (worth, cid)
+            inserts.append((pos + span, (worth + _SLICE_SKIP_COST * cum[i + 1], cid)))  # next block starts after this span
+        for end, val in inserts:  # after the loop: one block never chains to itself
+            update(end, val)
+    run: list[tuple[int, int]] = []
+    cid = best_run[1]
+    while cid >= 0:
+        run.append(cands[cid])
+        cid = parent[cid]
+    return run[::-1]
+
+
+def _trim_to_shown(text: str, norm: str, shown: int) -> str:
+    """``text`` cut after the whole words of ``norm[:shown]`` (normalization keeps word boundaries)."""
+    if shown >= len(norm):
+        return text
+    words = norm[:shown].split(" ")
+    if norm[shown] != " ":
+        words = words[:-1]
+    return " ".join(_clean_ws(text).split(" ")[: len(words)])
+
+
 def slice_gold_to_page_prefix(
     gold: Mapping[str, Any],
     page_native_text: str,
     *,
     n_pdf_pages: int,
 ) -> dict[str, Any]:
-    """Keep only gold ``text_blocks`` & ``tables`` matching the rendered page when a PDF has >1 pages."""
+    """Keep the gold ``text_blocks`` & ``tables`` a rendered page shows when the PDF has more than one page.
+
+    Text blocks are the page's run of the document (``_page_block_run``), each cut to the part the page
+    shows. Keeping every block whose first 48 characters occurred anywhere on the page pulled in text the
+    page does not show (fs-i3kw): boilerplate that recurs in the previous document's tail on the same Federal
+    Register page, US Code headings and source-credit openings that recur across sections, and blocks that
+    run on to the next page. Under recall scoring that text was unreachable: the page's own text layer
+    scored 0.822 (FR 2026-23679) and 0.884 (US Code title 43 ch. 3). A page that shows none of the gold keeps
+    none; the former fallback to the first four blocks put them on pages that do not show them.
+    """
     if n_pdf_pages <= 1 or not page_native_text.strip():
         return {
             "text_blocks": list(gold.get("text_blocks") or []),
@@ -253,27 +392,22 @@ def slice_gold_to_page_prefix(
             "equations": list(gold.get("equations") or []),
         }
 
-    norm_page = re.sub(r"\s+", " ", page_native_text).strip().lower()
+    raw_blocks = [blk for blk in gold.get("text_blocks") or [] if _clean_ws(str(blk.get("text") or ""))]
+    norms = [_slice_norm(str(blk.get("text") or "")) for blk in raw_blocks]
     kept_blocks: list[dict[str, Any]] = []
-    for blk in gold.get("text_blocks") or []:
-        txt = _clean_ws(str(blk.get("text") or ""))
-        if not txt:
-            continue
-        probe = txt[:48].lower()
-        if len(probe) >= 12 and probe in norm_page:
-            kept_blocks.append(dict(blk))
-        elif len(txt) < 12 and txt.lower() in norm_page:
-            kept_blocks.append(dict(blk))
+    for i, shown in _page_block_run(norms, _slice_norm(page_native_text)):
+        blk = dict(raw_blocks[i])
+        blk["text"] = _trim_to_shown(str(blk.get("text") or ""), norms[i], shown)
+        if blk["text"]:
+            kept_blocks.append(blk)
 
+    norm_page = re.sub(r"\s+", " ", page_native_text).strip().lower()
     kept_tables: list[dict[str, Any]] = []
     for tbl in gold.get("tables") or []:
         plain = re.sub(r"<[^>]+>", " ", str(tbl.get("html") or ""))
         toks = [w.lower() for w in re.findall(r"[A-Za-z0-9]{3,}", plain)][:6]
         if toks and sum(1 for tok in toks if tok in norm_page) >= max(1, (len(toks) + 1) // 2):
             kept_tables.append(dict(tbl))
-
-    if not kept_blocks and (gold.get("text_blocks") or []):
-        kept_blocks = [dict(b) for b in (gold.get("text_blocks") or [])[:4]]
     return {"text_blocks": kept_blocks, "tables": kept_tables, "equations": list(gold.get("equations") or [])}
 
 
@@ -1288,14 +1422,35 @@ def stage_us_gov_ocr(
     }
 
 
+# Sources whose gold is one document's XML/HTML sliced to a single page of its PDF.
+_PAGE_SLICED_GOLD_SOURCES: frozenset[str] = frozenset({"govinfo_bills", "govinfo_plaw", "govinfo_uscode", "govinfo_fr"})
+
+
+def _slice_cached_gold(root: Path, item: Mapping[str, Any]) -> dict[str, Any]:
+    """Gold for a cached page-sliced item, re-derived from its raw XML/HTML and its PDF page."""
+    raw = (root / str(item["gold_rel"])).read_text(encoding="utf-8", errors="replace")
+    full = parse_uscode_html_gold(raw) if item.get("source") == "govinfo_uscode" else parse_govinfo_xml_gold(raw)
+    pdf = root / str(item["pdf_rel"])
+    n_pages, page_text, _ = extract_born_digital_pdf_page_blocks(pdf, page_index=int(item.get("page_index") or 0))
+    return slice_gold_to_page_prefix(full, page_text, n_pdf_pages=n_pages)
+
+
 def load_us_gov_ocr(
     *,
     branches: Sequence[str] | None = None,
     max_items: int | None = None,
     cache_dir: str | Path | None = None,
     verify_checksums: bool = True,
+    reslice_gold: bool = True,
 ) -> list[dict[str, Any]]:
-    """Load cached, SHA-256 verified paired U.S. Gov PDF<->XML items from ``cache_dir/us_gov_ocr``."""
+    """Load cached, SHA-256 verified paired U.S. Gov PDF<->XML items from ``cache_dir/us_gov_ocr``.
+
+    With ``reslice_gold`` (the default), bills, public laws, US Code and Federal Register items re-slice
+    their gold from the cached raw XML/HTML and the stored PDF page on every load, so the gold follows the
+    current slicer instead of the one that ran at staging: re-staging would change the corpus, since the
+    Federal Register API serves different documents over time. ``reslice_gold=False`` keeps the staged
+    slices from ``manifest.json``.
+    """
     root = resolve_cache_dir(cache_dir) / "us_gov_ocr"
     manifest_p = root / "manifest.json"
     if not manifest_p.is_file():
@@ -1332,6 +1487,8 @@ def load_us_gov_ocr(
                 raise FileNotFoundError(f"Missing cached U.S. Gov XML: {gold_path}")
             if compute_file_sha256(gold_path) != raw["gold_sha256"]:
                 raise ValueError(f"Checksum mismatch for {gold_path}")
+        if reslice_gold and raw.get("gold_rel") and pdf_path is not None and raw.get("source") in _PAGE_SLICED_GOLD_SOURCES:
+            raw = {**raw, **_slice_cached_gold(root, raw)}
         candidates.append(
             {
                 **raw,
