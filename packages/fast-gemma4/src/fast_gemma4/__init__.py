@@ -24,6 +24,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "GenerationBatchResult": (".engine", "GenerationBatchResult"),
     "GenerationItem": (".engine", "GenerationItem"),
     "GrammarHelper": (".grammar", "GrammarHelper"),
+    "JOINT_KIE_PREFIX": (".kie", "JOINT_KIE_PREFIX"),
     "MAX_MTP_BATCH_SIZE": (".mtp_drafter", "MAX_MTP_BATCH_SIZE"),
     "PackReport": (".packager", "PackReport"),
     "ParquetExtractSummary": (".pipeline", "ParquetExtractSummary"),
@@ -32,6 +33,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "WhitespaceGuard": (".grammar", "WhitespaceGuard"),
     "WhitespaceGuardedMatcher": (".grammar", "WhitespaceGuardedMatcher"),
     "WhitespaceProfile": (".grammar", "WhitespaceProfile"),
+    "build_joint_kie_prompt": (".kie", "build_joint_kie_prompt"),
     "extract_jsonl": (".pipeline", "extract_jsonl"),
     "extract_parquet": (".pipeline", "extract_parquet"),
     "format_gemma4_chat": (".tokenizer", "format_gemma4_chat"),
@@ -97,6 +99,7 @@ __all__ = [
     "GenerationBatchResult",
     "GenerationItem",
     "GrammarHelper",
+    "JOINT_KIE_PREFIX",
     "MAX_MTP_BATCH_SIZE",
     "PackReport",
     "ParquetExtractSummary",
@@ -105,6 +108,7 @@ __all__ = [
     "WhitespaceGuard",
     "WhitespaceGuardedMatcher",
     "WhitespaceProfile",
+    "build_joint_kie_prompt",
     "extract_jsonl",
     "extract_parquet",
     "format_gemma4_chat",
@@ -117,5 +121,4 @@ __all__ = [
     "should_use_bf16_mpp_for_mlp",
     "should_use_mtp_drafter",
     "should_use_ple_mmap",
-    "singleton_quantized_linear",
-]
+    "singleton_quantized_linear",]
