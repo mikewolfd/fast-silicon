@@ -124,6 +124,7 @@ from .metrics import (
     retrieval_coverage_errors,
 )
 from .ocr import (
+    US_GOV_PARTIAL_GOLD_SOURCES,
     ParsedTable,
     TableCell,
     anls_score,
@@ -204,6 +205,7 @@ __all__ = [
     "PPIComparisonResult",
     "ParsedTable",
     "TableCell",
+    "US_GOV_PARTIAL_GOLD_SOURCES",
     "anls_score",
     "build_banking77_flat_qdef",
     "build_bfcl_response_schema",

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 import difflib
+import html
 from html.parser import HTMLParser
 import json
 import re
@@ -29,7 +30,8 @@ _FENCE_RE = re.compile(r"^[ ]{0,3}(```+|~~~+)(.*)$")
 _HTML_TABLE_BLOCK_RE = re.compile(r"<table\b[^>]*>.*?</table>", re.IGNORECASE | re.DOTALL)
 _HTML_TABLE_TAG_RE = re.compile(r"<(/?)(table|tr|td|th)\b[^>]*>", re.IGNORECASE)
 _GFM_SEP_CELL_RE = re.compile(r"^:?-{1,}:?$")
-_IMG_TAG_RE = re.compile(r"<img\b[^>]*?/?>", re.IGNORECASE)
+_IMAGE_RE = re.compile(r"<img\b[^>]*?/?>|!\[[^\]\n]*\]\([^)\n]*\)", re.IGNORECASE)
+_GFM_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
 _DISPLAY_MATH_RE = re.compile(r"\$\$(.+?)\$\$|\\\[(.+?)\\\]", re.DOTALL)
 _INLINE_MATH_RE = re.compile(r"(?<!\$)\$(?!\$)([^\$\n]+?)(?<!\$)\$(?!\$)|\\\((.+?)\\\)", re.DOTALL)
 _NUMERIC_TOKEN_RE = re.compile(
@@ -490,6 +492,15 @@ def parse_html_table(html_str: str) -> ParsedTable:
     return parser.build()
 
 
+def _gfm_cell_text(raw: str) -> str:
+    """Render a GFM cell to the plain text an HTML ``<td>`` with the same content parses to.
+
+    ``parse_html_table`` decodes entities and turns ``<br>`` into a space, so a GFM cell must do the
+    same or the same rendered table scores lower as GFM than as HTML (fs-d1u6).
+    """
+    return " ".join(html.unescape(_GFM_BR_RE.sub(" ", raw.replace("\\|", "|"))).split())
+
+
 def parse_gfm_table_lines(lines: Sequence[str]) -> ParsedTable:
     """Parse GFM pipe-table lines (header + separator + body) into a ``ParsedTable``."""
     if len(lines) < 2 or not _is_gfm_sep_row(lines[1]):
@@ -498,6 +509,11 @@ def parse_gfm_table_lines(lines: Sequence[str]) -> ParsedTable:
     for ln in lines[2:]:
         if "|" in ln and ln.strip():
             raw_rows.append(_split_gfm_row(ln))
+    # GFM cannot express a headerless table except with an all-empty header row; drop it so the table
+    # matches its headerless HTML gold (no gold table in OmniDoc or the eval manifests opens with an
+    # all-empty row, so the reading is unambiguous on the data; fs-d1u6).
+    if len(raw_rows) > 1 and not any(_gfm_cell_text(c) for c in raw_rows[0]):
+        raw_rows = raw_rows[1:]
     n_cols = max((len(r) for r in raw_rows), default=0)
     if n_cols == 0:
         return ParsedTable(0, 0, (), (), ())
@@ -506,14 +522,14 @@ def parse_gfm_table_lines(lines: Sequence[str]) -> ParsedTable:
     grid: list[tuple[str, ...]] = []
     span_grid: list[tuple[tuple[int, int, int, int], ...]] = []
     for r_idx, row in enumerate(raw_rows):
-        padded = [re.sub(r"\\\|", "|", c).strip() for c in row] + [""] * (n_cols - len(row))
+        padded = [_gfm_cell_text(c) for c in row] + [""] * (n_cols - len(row))
         logical_rows.append(
             tuple(
-                TableCell(text=" ".join(val.split()), row=r_idx, col=c_idx, rowspan=1, colspan=1, is_header=(r_idx == 0))
+                TableCell(text=val, row=r_idx, col=c_idx, rowspan=1, colspan=1, is_header=(r_idx == 0))
                 for c_idx, val in enumerate(padded)
             )
         )
-        grid.append(tuple(" ".join(val.split()) for val in padded))
+        grid.append(tuple(padded))
         span_grid.append(tuple((0, 0, 1, 1) for _ in range(n_cols)))
     return ParsedTable(
         n_rows=len(raw_rows),
@@ -1329,9 +1345,25 @@ def evaluate_fintabnet_otsl(
 # ---------------------------------------------------------------------------
 
 
-def _strip_tables_and_images_for_prose(md: str, *, strip_display_math: bool = False) -> str:
-    s = _HTML_TABLE_BLOCK_RE.sub(" ", md or "")
-    s = _IMG_TAG_RE.sub(" ", s)
+def _table_plain_text(table: ParsedTable) -> str:
+    """Cell text of a parsed table as plain prose: logical cells joined by spaces, rows by newlines."""
+    return "\n".join(" ".join(c.text for c in row if c.text) for row in table.rows)
+
+
+def _strip_tables_and_images_for_prose(md: str, *, strip_display_math: bool = False, strip_tables: bool = True) -> str:
+    """Prediction prose for the text pillar: images and ATX markers removed, tables removed or flattened.
+
+    Strip tables only when the gold scores them in the table pillar (``strip_tables``), the same rule as
+    ``strip_display_math``. When the gold holds tabular content as prose, a prediction table is flattened to
+    its cell text instead, so the content counts the same whether it was written as a table or as lines
+    (fs-d1u6: unconditional stripping deleted gold prose the engine had set as a table, and hid extra content
+    the gold ignores whenever it happened to be formatted as a table).
+    """
+    s = _HTML_TABLE_BLOCK_RE.sub(
+        (lambda _m: " ") if strip_tables else (lambda m: "\n" + _table_plain_text(parse_html_table(m.group(0))) + "\n"),
+        md or "",
+    )
+    s = _IMAGE_RE.sub(" ", s)
     if strip_display_math:
         s = _DISPLAY_MATH_RE.sub(" ", s)
     s = _MD_ATX_PREFIX_RE.sub("", s)
@@ -1344,6 +1376,8 @@ def _strip_tables_and_images_for_prose(md: str, *, strip_display_math: bool = Fa
             j = i + 2
             while j < n and "|" in lines[j] and lines[j].strip():
                 j += 1
+            if not strip_tables:
+                kept.append(_table_plain_text(parse_gfm_table_lines(lines[i:j])))
             i = j
             continue
         kept.append(lines[i])
@@ -1352,21 +1386,44 @@ def _strip_tables_and_images_for_prose(md: str, *, strip_display_math: bool = Fa
 
 
 def _reading_order_concordance(pred_prose: str, ordered_blocks: Sequence[Mapping[str, Any]]) -> float:
-    """Pairwise reading-order concordance across located gold blocks in ``[0.0, 1.0]``."""
+    """Pairwise reading-order concordance across located gold blocks in ``[0.0, 1.0]``.
+
+    Each block is located by its first 48 normalized characters. When that probe also occurs earlier in
+    the gold text (a repeated heading such as U.S. Code "Editorial Notes", or a phrase quoted in an earlier
+    block), the block is matched to the same-numbered occurrence in the prediction. Matching the first
+    occurrence scored byte-perfect predictions below 1.0 on 20 of 94 cached OmniDoc-family pages, down to
+    0.53 on U.S. Code (fs-d1u6). Only block starts are probed, so disorder inside a single gold block is
+    not visible here.
+    """
     if len(ordered_blocks) < 2:
         return 1.0
     hay = normalize_ocr_text(pred_prose, case_sensitive=False, strip_markdown=True)
     if not hay:
         return 0.0
+    gold_texts = [
+        normalize_ocr_text(str(b.get("text") or ""), case_sensitive=False, strip_markdown=True) for b in ordered_blocks
+    ]
+    gold_joined = " ".join(gold_texts)
     positions: list[int] = []
-    for blk in ordered_blocks:
-        probe = normalize_ocr_text(str(blk.get("text") or ""), case_sensitive=False, strip_markdown=True)[:48]
+    own_start = 0
+    for text in gold_texts:
+        probe = text[:48]
+        rank = gold_joined.count(probe, 0, own_start) if probe else 0
+        own_start += len(text) + 1
         if len(probe) < 6:
             continue
         max_d = max(1, int(0.15 * len(probe)))
-        ok, _, end_idx = fuzzy_find_substring(probe, hay, max_diffs=max_d)
-        if ok:
-            positions.append(end_idx - len(probe))
+        start = 0
+        found = -1
+        for _ in range(rank + 1):
+            ok, _, end_idx = fuzzy_find_substring(probe, hay[start:], max_diffs=max_d)
+            if not ok:
+                found = -1
+                break
+            found = start + end_idx - len(probe)
+            start += end_idx
+        if found >= 0:
+            positions.append(found)
     if len(positions) < 2:
         return 1.0 if len(positions) == 1 else 0.0
     concordant = 0
@@ -1383,8 +1440,14 @@ def _bipartite_mean_match(
     preds: Sequence[Any],
     golds: Sequence[Any],
     sim_fn: Any,
+    *,
+    recall_only: bool = False,
 ) -> float:
-    """Hungarian-matched F1-style mean similarity over variable-count tables or formulas."""
+    """Hungarian-matched F1-style mean similarity over variable-count tables or formulas.
+
+    ``recall_only`` divides by the gold count, so prediction elements the gold does not cover cost nothing
+    (for gold that is partial by construction; see ``evaluate_us_gov_ocr``).
+    """
     if not golds and not preds:
         return 1.0
     if not golds or not preds:
@@ -1396,8 +1459,34 @@ def _bipartite_mean_match(
     r_ind, c_ind = linear_sum_assignment_max(mat)
     matched = float(np.sum(mat[r_ind, c_ind]))
     # Penalize omitted gold elements while tolerating extra candidate equations/inline formulas gently.
-    denom = float(max(len(golds), len(preds)))
+    denom = float(len(golds) if recall_only else max(len(golds), len(preds)))
     return float(max(0.0, min(1.0, matched / max(1.0, denom))))
+
+
+def _gold_recall_similarity(gold_texts: Sequence[str], pred_norm: str) -> float:
+    """Share of gold block text found in the prediction, weighted by block length, in ``[0.0, 1.0]``.
+
+    Each normalized gold block is located anywhere in ``pred_norm`` by exact semi-global edit distance
+    (``fuzzy_find_substring``), so prediction text between and around gold blocks is free. A block whose
+    best match is at normalized distance >= 0.5 counts as missing (the ANLS threshold ``anls_score`` uses):
+    a long prediction always offers a partial chance alignment, which would otherwise credit absent text
+    with about a third of its length. Cost per block is O(len(pred) * len(block) / 64), the same order as
+    the symmetric Levenshtein it replaces.
+    """
+    total = 0
+    found = 0.0
+    for raw in gold_texts:
+        g = normalize_ocr_text(str(raw or ""), case_sensitive=False, strip_markdown=True)
+        if not g:
+            continue
+        total += len(g)
+        # max_diffs=1 returns the exact minimum distance: 0 via the exact-substring path, else the first
+        # end position at distance 1, else the global minimum over the whole prediction.
+        _, dist, _ = fuzzy_find_substring(g, pred_norm, max_diffs=1)
+        ned = float(dist) / float(len(g))
+        if ned < 0.5:
+            found += len(g) * (1.0 - ned)
+    return found / float(total) if total else 1.0
 
 
 def evaluate_omnidocbench(
@@ -1406,11 +1495,20 @@ def evaluate_omnidocbench(
     *,
     finish_reasons: Sequence[str] | None = None,
     allow_html_tables: bool = True,
+    partial_gold: Sequence[bool] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate end-to-end page parsing on ``opendatalab/OmniDocBench`` English pages."""
+    """Evaluate end-to-end page parsing on ``opendatalab/OmniDocBench`` English pages.
+
+    ``partial_gold[i]`` marks a page whose gold covers only part of the page by construction: its text and
+    table pillars score recall of the gold within the prediction, and a degenerate prediction (empty, length
+    stop, or prose 4-gram repeat rate >= 0.15) scores 0 on them. Rationale and per-source decisions:
+    ``evaluate_us_gov_ocr``.
+    """
     n = len(pages)
     if len(predictions) != n:
         raise ValueError(f"Mismatched pages={n} vs predictions={len(predictions)}")
+    if partial_gold is not None and len(partial_gold) != n:
+        raise ValueError(f"Mismatched pages={n} vs partial_gold={len(partial_gold)}")
 
     per_valid: list[bool] = []
     per_scores: list[float] = []
@@ -1444,16 +1542,28 @@ def evaluate_omnidocbench(
         ]
         gold_eqs = [ge for ge in gold_eqs if ge]
 
+        pred_prose_raw = _strip_tables_and_images_for_prose(
+            pred, strip_display_math=bool(gold_eqs), strip_tables=bool(gold_tables)
+        )
+        partial = bool(partial_gold[i]) if partial_gold is not None else False
+        # Recall cannot see extra text, so on partial-gold pages a degenerate prediction scores 0 on the recall
+        # pillars. Repetition is measured on the prose the text pillar scores: tables are legitimately
+        # repetitive (one budget page's gold alone has a 4-gram repeat rate of 0.21), and TEDS already charges
+        # repetition inside a matched table.
+        recall_valid = bool(pred.strip()) and str(fr) != "length" and repeat_4gram_rate(pred_prose_raw) < 0.15
         components: list[float] = []
         if text_blocks:
-            gold_prose = normalize_ocr_text(
-                " ".join(str(b.get("text") or "") for b in text_blocks),
-                case_sensitive=False,
-                strip_markdown=True,
-            )
-            pred_prose_raw = _strip_tables_and_images_for_prose(pred, strip_display_math=bool(gold_eqs))
             pred_prose = normalize_ocr_text(pred_prose_raw, case_sensitive=False, strip_markdown=True)
-            ned = normalized_edit_distance(pred_prose, gold_prose)
+            if partial:
+                text_sim = _gold_recall_similarity([str(b.get("text") or "") for b in text_blocks], pred_prose)
+                ned = 1.0 - (text_sim if recall_valid else 0.0)
+            else:
+                gold_prose = normalize_ocr_text(
+                    " ".join(str(b.get("text") or "") for b in text_blocks),
+                    case_sensitive=False,
+                    strip_markdown=True,
+                )
+                ned = normalized_edit_distance(pred_prose, gold_prose)
             text_neds.append(ned)
             components.append(1.0 - ned)
             ro_sims.append(_reading_order_concordance(pred_prose_raw, text_blocks))
@@ -1464,7 +1574,10 @@ def evaluate_omnidocbench(
                 pred_tables,
                 gold_tables,
                 lambda pt, gt: compute_teds(pt, gt, structure_only=False),
+                recall_only=partial,
             )
+            if partial and not recall_valid:
+                t_sc = 0.0
             table_teds_list.append(t_sc)
             components.append(t_sc)
 
@@ -1754,8 +1867,9 @@ def evaluate_doclaynet_gov(
         table_texts = [str(t) for t in (page.get("table_texts") or []) if str(t).strip()]
         gold_parts = [str(b.get("text") or "") for b in text_blocks] + table_texts
         gold_norm = normalize_ocr_text(" ".join(gold_parts), case_sensitive=False, strip_markdown=True)
+        # Gold prose includes the table cell text, so prediction tables are flattened, not deleted (fs-d1u6).
         pred_norm = normalize_ocr_text(
-            _strip_tables_and_images_for_prose(pred, strip_display_math=False),
+            _strip_tables_and_images_for_prose(pred, strip_display_math=False, strip_tables=False),
             case_sensitive=False,
             strip_markdown=True,
         )
@@ -1818,6 +1932,28 @@ def evaluate_puredocbench(
     }
 
 
+# Gold scope per us_gov_ocr source, decided from how gov_corpora builds each source's gold (fs-d1u6).
+# Partial by construction -> recall of gold within the prediction:
+US_GOV_PARTIAL_GOLD_SOURCES: frozenset[str] = frozenset(
+    {
+        # BILLS / PLAW: XML text blocks kept only when their first 48 chars appear on the page; line numbers,
+        # stamps, running heads and margin notes are never in the XML.
+        "govinfo_bills",
+        "govinfo_plaw",
+        # USCODE: chapter HTML sliced the same way; page headers are absent, and short repeated headings or
+        # blocks that continue onto the next page can also pull in text the page does not show.
+        "govinfo_uscode",
+        # FR: document XML sliced to the page; running heads, page numbers and column furniture are absent.
+        "govinfo_fr",
+        # BUDGET: the .xlsx table plus its title and unit caption only; the page's narrative, footnote rows
+        # and running heads are excluded.
+        "govinfo_budget",
+    }
+)
+# Full-page gold -> symmetric scoring: govinfo_uscourts and scotus_opinions (the page's own PDF text layer)
+# and loc_btp (a volunteer transcription of the whole scan).
+
+
 def evaluate_us_gov_ocr(
     pages: Sequence[Mapping[str, Any]],
     predictions: Sequence[str],
@@ -1825,12 +1961,32 @@ def evaluate_us_gov_ocr(
     finish_reasons: Sequence[str] | None = None,
     allow_html_tables: bool = True,
 ) -> dict[str, Any]:
-    """Evaluate paired U.S. Gov PDF<->XML/transcription pages with branch & source breakdowns."""
+    """Evaluate paired U.S. Gov PDF<->XML/transcription pages with branch & source breakdowns.
+
+    Sources in ``US_GOV_PARTIAL_GOLD_SOURCES`` score their text and table pillars as recall of the gold
+    within the prediction; the rest keep symmetric OmniDocBench scoring.
+
+    Why one-directional is correct for those sources: their gold covers part of the page by construction
+    (see the per-source notes on the set). Bills gold is 17-22% of the page text, so a symmetric NED charged
+    a perfect full-page transcription for every line number, stamp and header the gold leaves out: the page's
+    own PDF text layer scored 0.18-0.23 on bills (fs-dvfd, 2026-12-04). Symmetric scoring there measured
+    the gold's scope, not the transcription.
+
+    What guards the other direction: recall alone cannot see extra prediction text, so on these pages a
+    degenerate prediction (empty, ``finish_reason == "length"``, or a 4-gram repeat rate >= 0.15 in the
+    prose the text pillar scores) scores 0 on the recall pillars; the gates bite here, where elsewhere they
+    only set ``per_item_valid``. Repetition is measured on prose because real tables repeat legitimately
+    (a budget page's gold alone repeats at 0.21) and TEDS already charges repetition inside a matched
+    table; an extra unmatched table is free under recall. The gates catch runaway and looping output, not
+    fluent additions: a prediction that adds plausible text the page does not have loses nothing on these
+    sources. That residual is covered by the symmetric sources and suites.
+    """
     res = evaluate_omnidocbench(
         pages,
         predictions,
         finish_reasons=finish_reasons,
         allow_html_tables=allow_html_tables,
+        partial_gold=[str(p.get("source") or "") in US_GOV_PARTIAL_GOLD_SOURCES for p in pages],
     )
     by_branch: dict[str, dict[str, Any]] = {}
     by_source: dict[str, dict[str, Any]] = {}
@@ -1850,6 +2006,8 @@ def evaluate_us_gov_ocr(
             entry["n_pages"] = len(scs)
             entry["n_valid"] = vld
             entry["score"] = round(float(np.mean(scs)) if scs else 0.0, 6)
+    for key, entry in by_source.items():
+        entry["scoring"] = "recall" if key in US_GOV_PARTIAL_GOLD_SOURCES else "symmetric"
     return {
         **res,
         "us_gov_overall": res["omnidoc_overall"],
@@ -1859,6 +2017,7 @@ def evaluate_us_gov_ocr(
 
 
 __all__ = [
+    "US_GOV_PARTIAL_GOLD_SOURCES",
     "ParsedTable",
     "TableCell",
     "anls_score",

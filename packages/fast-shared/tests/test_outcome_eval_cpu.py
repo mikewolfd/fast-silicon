@@ -24,6 +24,7 @@ from fast_shared.outcome_eval import (
     CLINC150_INTENT_TO_DOMAIN,
     CLINC_STAGE1_DOMAINS,
     INSTRUCTION_VERIFIERS,
+    US_GOV_PARTIAL_GOLD_SOURCES,
     build_bfcl_response_schema,
     build_clinc_stage1_qdef,
     build_clinc_stage2_qdef,
@@ -104,6 +105,7 @@ from fast_shared.outcome_eval import (
     normalize_vrdu_value,
     parse_bfcl_tool_calls,
     parse_govinfo_xml_gold,
+    parse_html_table,
     partition_banking77_clusters,
     project_mrl_dtype,
     read_arrow_ipc_rows,
@@ -2416,3 +2418,188 @@ def test_omnidocbench_gold_fused_align_rows_split_symmetrically() -> None:
     }
     ev_plain = evaluate_omnidocbench([plain_page], ["$$E = mc^2$$"])
     assert ev_plain["formula_norm_sim"] == pytest.approx(1.0)
+
+
+def _od_page(text_blocks: tuple[str, ...] = (), tables: tuple[str, ...] = (), **extra: object) -> dict:
+    return {
+        "image_name": "d1u6.png",
+        "text_blocks": [{"category_type": "text_block", "order": i, "text": t} for i, t in enumerate(text_blocks)],
+        "tables": [{"order": 100 + i, "html": h} for i, h in enumerate(tables)],
+        "equations": [],
+        **extra,
+    }
+
+
+def test_gfm_table_cells_render_like_html_cells() -> None:
+    """fs-d1u6: the same rendered table scores the same as GFM and as HTML.
+
+    ``parse_html_table`` decodes entities and turns ``<br>`` into a space; GFM cells did neither, and an
+    all-empty GFM header row (GFM's only way to write a headerless table) became an extra row. Before the
+    fix the GFM predictions below scored TEDS 0.829 (entities and ``<br>``) and 0.700 (blank header).
+    """
+    gold = "<table><tr><td>AT&amp;T</td><td>line one<br>line two</td></tr><tr><td>x &lt; 5</td><td>9</td></tr></table>"
+    page = _od_page(tables=(gold,))
+    gfm = "| AT&amp;T | line one<br>line two |\n| --- | --- |\n| x &lt; 5 | 9 |"
+    assert evaluate_omnidocbench([page], [gold])["table_teds"] == pytest.approx(1.0)
+    assert evaluate_omnidocbench([page], [gfm])["table_teds"] == pytest.approx(1.0)
+    assert evaluate_omnidocbench([page], ["| AT&T | line one line two |\n| --- | --- |\n| x < 5 | 9 |"])["table_teds"] == pytest.approx(1.0)
+
+    headerless = "<table><tr><td>Apple</td><td>3</td></tr><tr><td>Pear</td><td>5</td></tr></table>"
+    page_hl = _od_page(tables=(headerless,))
+    blank_header = "|  |  |\n| --- | --- |\n| Apple | 3 |\n| Pear | 5 |"
+    assert evaluate_omnidocbench([page_hl], [blank_header])["table_teds"] == pytest.approx(1.0)
+    assert evaluate_omnidocbench([page_hl], ["| Apple | 3 |\n| --- | --- |\n| Pear | 5 |"])["table_teds"] == pytest.approx(1.0)
+    # TEDS itself is symmetric in its arguments.
+    p_t, g_t = extract_tables_from_markdown(blank_header)[0], parse_html_table(headerless.replace("5", "6"))
+    assert compute_teds(p_t, g_t) == pytest.approx(compute_teds(g_t, p_t))
+
+
+def test_omnidoc_prose_flattens_pred_tables_only_when_gold_has_no_table() -> None:
+    """fs-d1u6: prediction tables count as prose unless the gold scores them in the table pillar.
+
+    Pred tables were deleted from the prose unconditionally (display math is deleted only when the gold has
+    equations), so gold prose the engine set as a table was lost (0.475 here, and 0.475 on DocLayNet, whose
+    gold prose includes table text), and extra content the gold ignores cost nothing as a table (1.0) but
+    0.615 as lines. Markdown images were kept while ``<img>`` tags were stripped (0.690).
+    """
+    blocks = ("Population of towns", "Albany 1200", "Troy 900")
+    page = _od_page(text_blocks=blocks)
+    as_lines = "Population of towns\n\nAlbany 1200\n\nTroy 900"
+    as_gfm = "Population of towns\n\n| Albany | 1200 |\n| --- | --- |\n| Troy | 900 |"
+    as_html = "Population of towns\n\n<table><tr><td>Albany</td><td>1200</td></tr><tr><td>Troy</td><td>900</td></tr></table>"
+    for pred in (as_lines, as_gfm, as_html):
+        assert evaluate_omnidocbench([page], [pred])["text_similarity"] == pytest.approx(1.0)
+    assert evaluate_omnidocbench([page], [as_lines + "\n\n![seal](seal.png)"])["text_similarity"] == pytest.approx(1.0)
+
+    # Extra content the gold ignores costs the same whether written as lines or as a table.
+    extra_lines = as_lines + "\n\nNOTARY PUBLIC\n\nCALIFORNIA"
+    extra_table = as_lines + "\n\n| NOTARY PUBLIC |\n| --- |\n| CALIFORNIA |"
+    sim_lines = evaluate_omnidocbench([page], [extra_lines])["text_similarity"]
+    assert sim_lines < 1.0
+    assert evaluate_omnidocbench([page], [extra_table])["text_similarity"] == pytest.approx(sim_lines)
+
+    # Mirror: when the gold scores the table, the prediction table leaves the prose and is scored by TEDS.
+    gold_table = "<table><tr><td>Albany</td><td>1200</td></tr><tr><td>Troy</td><td>900</td></tr></table>"
+    page_t = _od_page(text_blocks=("Population of towns",), tables=(gold_table,))
+    ev_t = evaluate_omnidocbench([page_t], [as_gfm])
+    assert ev_t["text_similarity"] == pytest.approx(1.0)
+    assert ev_t["table_teds"] == pytest.approx(1.0)
+
+    # DocLayNet gold prose holds the table cell text, so its prediction tables are always flattened.
+    dl_page = {
+        "text_blocks": [{"category_type": "Text", "order": 0, "text": "Population of towns"}],
+        "table_texts": ["Albany 1200 Troy 900"],
+        "header_footer_texts": [],
+    }
+    assert evaluate_doclaynet_gov([dl_page], [as_gfm])["text_similarity"] == pytest.approx(1.0)
+
+
+def test_reading_order_matches_repeated_probes_by_occurrence() -> None:
+    """fs-d1u6: a gold block whose probe also occurs earlier in the gold is matched to the same occurrence.
+
+    Every block was located at the first occurrence of its 48-char probe, so repeated headings (U.S. Code
+    "Editorial Notes", "Codification") and phrases quoted in an earlier block sent later blocks backwards:
+    byte-perfect predictions scored 0.53-0.69 on all four cached U.S. Code pages and below 1.0 on 20 of 94
+    cached OmniDoc-family pages; this fixture scored 0.867.
+    """
+    from fast_shared.outcome_eval.ocr import _reading_order_concordance
+
+    blocks = [
+        {"text": "Editorial Notes"},
+        {"text": "Codification of section one appears in the original act as enacted."},
+        {"text": "The Office of Personnel Management shall issue guidance under this part."},
+        {"text": "Editorial Notes"},
+        {"text": "Codification of section two follows the same reference rules here."},
+        {"text": "Office of Personnel Management guidance applies to all covered agencies."},
+    ]
+    perfect = "\n\n".join(str(b["text"]) for b in blocks)
+    assert _reading_order_concordance(perfect, blocks) == pytest.approx(1.0)
+    swapped = "\n\n".join(str(b["text"]) for b in (blocks[0], blocks[4], blocks[2], blocks[3], blocks[1], blocks[5]))
+    assert _reading_order_concordance(swapped, blocks) < 1.0
+
+
+def test_reading_order_xwst_column_fixtures_both_directions() -> None:
+    """fs-d1u6 / fs-xwst: the order pillar on the fs-xwst two- and three-column fixtures, both directions.
+
+    Correct column order scores 1.0 at line- and column-granularity gold; row-interleaved output scores
+    below 1.0 at line granularity. The pillar probes only block starts, so at column granularity the
+    interleaved output still scores 1.0: pinned here as the known blind spot, not a pass.
+    """
+    from fast_shared.outcome_eval.ocr import _reading_order_concordance
+
+    title = "ANNUAL ACOUSTIC ENGINEERING REPORT"
+    left = [
+        "Left column paragraph one examines thermal",
+        "stability across high density ceramic wafers",
+        "under repeated low frequency acoustic loads",
+        "measured inside vacuum test chambers daily.",
+    ]
+    right = [
+        "Right column paragraph one summarizes field",
+        "deployment durability over twelve months in",
+        "coastal humidity and variable wind regimes",
+        "observed by regional engineering stations.",
+    ]
+    columns_first = "\n".join([title, *left, *right])
+    interleaved = "\n".join([title, *(ln for pair in zip(left, right) for ln in pair)])
+    fine = [{"text": t} for t in [title, *left, *right]]
+    coarse = [{"text": t} for t in (title, " ".join(left), " ".join(right))]
+    assert _reading_order_concordance(columns_first, fine) == pytest.approx(1.0)
+    assert _reading_order_concordance(columns_first, coarse) == pytest.approx(1.0)
+    assert _reading_order_concordance(interleaved, fine) < 1.0
+    assert _reading_order_concordance(interleaved, coarse) == pytest.approx(1.0)  # blind spot, see docstring
+
+    cols = [[f"Column {c} row {r} carries distinct prose" for r in range(1, 4)] for c in range(1, 4)]
+    gold_3 = [{"text": "THREE COLUMN ANNUAL BRIEF"}] + [{"text": t} for col in cols for t in col]
+    col_order = "\n".join(["THREE COLUMN ANNUAL BRIEF", *(t for col in cols for t in col)])
+    row_order = "\n".join(["THREE COLUMN ANNUAL BRIEF", *(cols[c][r] for r in range(3) for c in range(3))])
+    assert _reading_order_concordance(col_order, gold_3) == pytest.approx(1.0)
+    assert _reading_order_concordance(row_order, gold_3) < 1.0
+
+
+def test_us_gov_partial_gold_sources_score_recall_with_validity_guard() -> None:
+    """fs-d1u6: born-digital govinfo sources with partial-by-construction gold score recall of the gold.
+
+    Bills gold is the title and headings only, so a byte-perfect full-page transcription scored about 0.2
+    under symmetric NED (the page's own PDF text layer: 0.18-0.23 on bills, fs-dvfd 2026-12-04; this
+    fixture 0.271). Recall fixes that; the empty / length-stop / prose-repeat gates are what still charge
+    degenerate output.
+    """
+    assert US_GOV_PARTIAL_GOLD_SOURCES == {"govinfo_bills", "govinfo_plaw", "govinfo_uscode", "govinfo_fr", "govinfo_budget"}
+    title = "To direct the Secretary of Commerce to establish a pilot program for blue catfish."
+    gold_blocks = (title, "Short title")
+    full_page = (
+        "119TH SESSION\n\n# H. R. 4294\n\n"
+        + title
+        + "\n\nIN THE HOUSE\n\nJuly 7, 2025\n\nMs. ELFRETH introduced the following bill.\n\n"
+        + "1 Be it enacted by the assembly 2 SECTION 1. SHORT TITLE. 3 This Act may be cited as the"
+        + " Watermen Support Act of 2025. 4 VerDate Sep 11 2014 Jkt 059200 PO 00000 Frm 00001"
+    )
+    bills = _od_page(text_blocks=gold_blocks, source="govinfo_bills", branch="legislative")
+    ev = evaluate_us_gov_ocr([bills], [full_page])
+    assert ev["per_item_scores"][0] == pytest.approx(1.0)
+    assert ev["per_source"]["govinfo_bills"]["scoring"] == "recall"
+    # The same gold under a full-page source keeps symmetric scoring: the extra page text is charged.
+    full_gold_src = _od_page(text_blocks=gold_blocks, source="scotus_opinions", branch="judicial")
+    ev_sym = evaluate_us_gov_ocr([full_gold_src], [full_page])
+    assert ev_sym["per_item_scores"][0] < 0.4
+    assert ev_sym["per_source"]["scotus_opinions"]["scoring"] == "symmetric"
+
+    # Recall still charges missing gold, weighted by block length.
+    assert evaluate_us_gov_ocr([bills], [full_page.replace(title, "")])["per_item_scores"][0] < 0.2
+    # Guard against the direction recall cannot see: loops, length stops and empty output score 0.
+    looped = full_page + ("\n\nThis Act may be cited as the Watermen Support Act of 2025." * 40)
+    assert evaluate_us_gov_ocr([bills], [looped])["per_item_scores"][0] == pytest.approx(0.0)
+    assert evaluate_us_gov_ocr([bills], [full_page], finish_reasons=["length"])["per_item_scores"][0] == pytest.approx(0.0)
+    assert evaluate_us_gov_ocr([bills], [""])["per_item_scores"][0] == pytest.approx(0.0)
+
+    # Budget: repetitive gold table (header "Total" x8) must not trip the repeat gate, extra prediction
+    # tables are not charged under recall, and the caption is found anywhere in the prediction.
+    table = "<table><tr>" + "<th>Total</th>" * 8 + "</tr>" + ("<tr>" + "<td>0</td>" * 8 + "</tr>") * 6 + "</table>"
+    budget = _od_page(text_blocks=("Table 10-4. Estimates of Outlay Tax Expenditures",), tables=(table,), source="govinfo_budget")
+    perfect = "Table 10-4. Estimates of Outlay Tax Expenditures\n\n" + table + "\n\nNarrative paragraph the gold omits."
+    assert evaluate_us_gov_ocr([budget], [perfect])["per_item_scores"][0] == pytest.approx(1.0)
+    extra_table = perfect + "\n\n<table><tr><td>Footnote table</td><td>1</td></tr></table>"
+    assert evaluate_us_gov_ocr([budget], [extra_table])["table_teds"] == pytest.approx(1.0)
+    budget_sym = {**budget, "source": "loc_btp"}
+    assert evaluate_us_gov_ocr([budget_sym], [extra_table])["table_teds"] == pytest.approx(0.5)
