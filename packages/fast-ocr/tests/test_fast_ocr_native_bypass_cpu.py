@@ -388,3 +388,49 @@ def test_rect_union_and_inspect_fallback_helpers() -> None:
             raise RuntimeError("unsupported pdfium build")
 
     assert _inspect_pdf_page_images(_BrokenPage(), 612.0, 792.0) == (0, 0.0, 0.0)
+
+
+def test_pdfium_soft_hyphen_0x02_normalization_and_corrupt_rejection(tmp_path: Path) -> None:
+    """Word-internal 0x02 soft hyphens clean cleanly for Tier-0, while corrupt control bursts stay rejected."""
+    from fast_ocr.preprocess import check_text_hygiene, count_control_garble_chars, render_pdf_pages, strip_invisible
+
+    soft = "constitu\x02tional docu\x02\nment wrap"
+    cleaned = strip_invisible(soft)
+    assert cleaned == "constitutional docu\nment wrap"
+    assert count_control_garble_chars(cleaned) == 0
+
+    # Corrupt bursts, standalone STX, and other C0/C1/FFFD control chars must NOT be masked.
+    for bad in ("bad\x02\x02burst", "lone \x02 stx", "\x02leading", "nul\x00byte", "rep\ufffd"):
+        stripped_bad = strip_invisible(bad)
+        assert count_control_garble_chars(stripped_bad) >= 1, f"Expected control garble detection on {bad!r}"
+    assert check_text_hygiene(strip_invisible("corrupt\x02\x02" * 20), min_alpha_chars=1).is_usable is False
+
+    # Synthetic born-digital PDF with word-internal 0x02 soft hyphens stays on Tier-0 native bypass.
+    clean_pdf = tmp_path / "soft_hyphen_born_digital.pdf"
+    lines = _make_prose_lines(14, prefix="Constitu\x02tional slip opin\x02ion")
+    _write_synthetic_pdf(clean_pdf, [{"ops": _make_text_ops(lines)}])
+    pages = extract_native_pdf_text(clean_pdf)
+    assert len(pages) == 1
+    assert pages[0].native_control_char_count == 0
+    assert "\x02" not in pages[0].native_text
+    rendered = render_pdf_pages(clean_pdf, dpi=72, page_indices=[0], include_native_text=True)
+    assert "\x02" not in rendered[0].native_text
+    assert rendered[0].native_control_char_count == 0
+
+    vision = _FakeVisionRouter(needs_vlm=False)
+    ovis = _SpyOvisEngine()
+    with FastOCR(backend="auto", vision_ocr=vision, ovis_engine=ovis) as pipe:
+        res_clean = pipe.ocr_pdf(clean_pdf, dpi=72)
+    assert len(res_clean) == 1
+    assert res_clean[0].backend_used == "native"
+    assert vision.called_pages == []
+
+    # Full-page scan PDF containing 0x02 soft hyphens in hidden 3 Tr OCR must still bypass Tier-0.
+    scan_pdf = tmp_path / "soft_hyphen_scan.pdf"
+    scan_ops = "q 580 0 0 760 16 16 cm /Im1 Do Q\n" + _make_text_ops(lines, invisible=True)
+    _write_synthetic_pdf(scan_pdf, [{"ops": scan_ops}])
+    with FastOCR(backend="auto", vision_ocr=_FakeVisionRouter(needs_vlm=True), ovis_engine=ovis) as pipe:
+        res_scan = pipe.ocr_pdf(scan_pdf, dpi=72)
+    assert len(res_scan) == 1
+    assert res_scan[0].backend_used == "ovis:mock"
+    assert ovis.seen_native_pdf_texts == [None]

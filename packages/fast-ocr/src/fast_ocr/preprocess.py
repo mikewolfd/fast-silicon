@@ -31,6 +31,7 @@ DEFAULT_MAX_PDF_PIXELS = 20_000_000
 DEFAULT_PDF_LINE_MERGE_GAP = 0.015
 
 _CONTROL_GARBLE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ufffd]")
+_PDFIUM_SOFT_HYPHEN_RE = re.compile(r"(?<=\w)\x02(?=\w|\r?\n)")
 _INVISIBLE_CHAR_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200b\u200e\u200f\u2060\ufeff\u00ad]")
 _MOJIBAKE_RE = re.compile(
     r"(?:\u00c3[\x80-\xbf\u00a0-\u00ff]"
@@ -179,8 +180,11 @@ class HygieneResult:
 
 
 def strip_invisible(text: str) -> str:
-    """Remove invisible bidirectional control characters, zero-width marks, BOM, and soft hyphens."""
-    return _INVISIBLE_CHAR_RE.sub("", text) if text else ""
+    """Remove PDFium word-internal `0x02` soft hyphens, invisible bidi/zero-width marks, BOM, and U+00AD."""
+    if not text:
+        return ""
+    cleaned = _PDFIUM_SOFT_HYPHEN_RE.sub("", text)
+    return _INVISIBLE_CHAR_RE.sub("", cleaned)
 
 
 def clip_box(box: OCRBox | Sequence[float]) -> tuple[float, float, float, float] | None:
@@ -2014,7 +2018,7 @@ def render_pdf_pages(
                 if include_native_text:
                     tp = page.get_textpage()
                     try:
-                        stripped = (tp.get_text_bounded() or "").strip()
+                        stripped = strip_invisible(tp.get_text_bounded() or "").strip()
                     finally:
                         tp.close()
                     img_count = _count_pdf_page_images(page)
