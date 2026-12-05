@@ -79,6 +79,55 @@ _ALGEBRAIC_EQ_RE = re.compile(
 # drops the math glyphs `_MATH_SYMBOL_RE` looks for, so on Vision lines this is often the only math signal left
 # (fs-e9sk). Bullets (`+ item`) give one hit per band and hyphens are excluded on purpose.
 _STANDALONE_OPERATOR_RE = re.compile(r"(?<!\S)[+=](?!\S)")
+# Anchors: a free-standing ``=`` (or one glued to a short operand, as in ``E=E0``, but never a code kwarg
+# such as ``padding=1``) or a structural math glyph. Comparison glyphs are excluded on purpose: datasheet
+# and spec tables are full of free-standing ``<=`` bounds, and inequality-only displays are rare (fs-97l8).
+_DEQ_GLYPH_RE = re.compile(r"[→←⇒⇔∑∏∫√∂]")
+_DEQ_FREE_EQ_RE = re.compile(r"(?<!\S)=(?!\S)|(?<![(,=])\b[A-Za-z][A-Za-z0-9']{0,3}=")
+_DEQ_KWARG_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}=[A-Za-z0-9'\"]")
+_DEQ_DOTTED_IDENT_RE = re.compile(r"[A-Za-z]\.[A-Za-z]")
+_DEQ_TOKEN_STRIP = ".,;:!?()[]{}'\""
+_PURE_ALPHA_TOKEN_RE = re.compile(r"^[A-Za-z]+$")
+_MATH_FUNC_WORDS = frozenset(
+    {"sin", "cos", "tan", "log", "ln", "exp", "lim", "sup", "inf", "min", "max", "arg", "det", "dim", "ker"}
+)
+
+
+def _is_display_equation_band(band_txt: str) -> bool:
+    """Whether a Vision band reads as a free-standing display equation (fs-97l8).
+
+    Vision strips most math glyphs from scanned display equations, often leaving one anchor (``=`` or an
+    arrow) among short operand tokens, so glyph counting misses pages whose equations sit one per band.
+    Prose, citation, caption, and date bands all carry words of 4+ letters, and code listings carry
+    kwarg ``=`` and dotted identifiers; display equations do not.
+    """
+    txt = band_txt.strip()
+    if len(txt) < 8:
+        return False
+    low = txt.lower()
+    if "http" in low or "www." in low or "@" in low:
+        return False
+    if _DEQ_KWARG_RE.search(txt) or _DEQ_DOTTED_IDENT_RE.search(txt):
+        return False
+    if not (_DEQ_GLYPH_RE.search(txt) or _DEQ_FREE_EQ_RE.search(txt)):
+        return False
+    if not any(ch.isdigit() for ch in txt):
+        return False
+    # A display equation carries structure beyond its anchor; figure-legend and stats labels
+    # ("a390 = 1.75", "R2 = 0.998") are bare name = number bands with no operators.
+    if not any(ch in "+-*/•×^_" for ch in txt) and not _DEQ_GLYPH_RE.search(txt):
+        return False
+    tokens = txt.split()
+    if len(tokens) < 2:
+        return False
+    for tok in tokens:
+        if tok.startswith("/"):
+            # An absolute path token (API route, file path): division never starts a math operand.
+            return False
+        word = tok.strip(_DEQ_TOKEN_STRIP)
+        if len(word) >= 4 and _PURE_ALPHA_TOKEN_RE.match(word) and word.lower() not in _MATH_FUNC_WORDS:
+            return False
+    return True
 
 
 def _same_line(box_a: list[float], box_b: list[float]) -> bool:
@@ -866,10 +915,11 @@ def analyze_page_from_lines(
     formula_bands = 0
     equation_bands = 0
     operator_bands = 0
+    display_equation_bands = 0
     total_math_hits = 0
 
     def _accumulate_band(band: Sequence[OCRLine]) -> None:
-        nonlocal formula_bands, equation_bands, operator_bands, total_math_hits
+        nonlocal formula_bands, equation_bands, operator_bands, display_equation_bands, total_math_hits
         band_txt = " ".join(c.text.strip() for c in band if c.text.strip())
         m_hits = len(_MATH_SYMBOL_RE.findall(band_txt))
         total_math_hits += m_hits
@@ -881,6 +931,8 @@ def analyze_page_from_lines(
             equation_bands += 1
         if len(_STANDALONE_OPERATOR_RE.findall(band_txt)) >= 2:
             operator_bands += 1
+        if _is_display_equation_band(band_txt):
+            display_equation_bands += 1
 
     if len(layout_lines) >= 6:
         # Count distinct horizontal bands that contain multiple horizontally separated detections
@@ -952,6 +1004,7 @@ def analyze_page_from_lines(
         or equation_bands >= 3
         or (equation_bands >= 2 and total_math_hits >= 4)
         or (not native_text and operator_bands >= 2)
+        or (not native_text and display_equation_bands >= 2)
     ):
         reasons.append("formula_or_math")
     if (

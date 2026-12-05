@@ -572,6 +572,37 @@ def test_operator_chains_escalate_vision_lines_but_not_native_text() -> None:
     assert analyze_page_from_lines(bullets, None, 1275, 1651).escalation_reasons == ()
 
 
+def test_display_equation_bands_escalate_but_code_specs_and_legends_do_not() -> None:
+    def line(text: str, y0: float) -> OCRLine:
+        return OCRLine(text=text, confidence=1.0, box=OCRBox(0.2, y0, 0.8, y0 + 0.02))
+
+    # PureDocBench academic_paper_012 (fs-97l8): two display equations, one per band, each with a single
+    # surviving anchor at full confidence - the glyph/operator-chain counters never reach their thresholds.
+    paper_lines = [
+        line("The reduction of HAuC14 by ascorbic acid proceeds via the following net reaction:", 0.50),
+        line("2 Aut +3 CoH806→ 2 Au +3 C6H606+6H+", 0.55),
+        line("UV-Vis spectra confirmed the characteristic LSPR peak shifting from 518 nm", 0.60),
+        line("E=E0• (d/do)3 - Rext(2, d)", 0.65),
+        line("where d is the particle diameter and do is the reference diameter.", 0.70),
+    ]
+    assert "formula_or_math" in analyze_page_from_lines(paper_lines, None, 2481, 3794).escalation_reasons
+    # From a PDF text layer the real glyphs survive, so native routing stays unchanged.
+    native = analyze_page_from_lines(paper_lines, None, 2481, 3794, native_text=True)
+    assert "formula_or_math" not in native.escalation_reasons
+
+    # Code listings (kwarg `=` and dotted identifiers), datasheet spec cells, bare figure-legend labels,
+    # and API migration rows must not read as display equations (fs-97l8 false-fire testbed).
+    for texts in (
+        ["nn.Conv2d(64, 128, 3, padding=1), nn.BatchNorm2d(128), nn.ReLU(),",
+         "self.classifier = nn.Sequential(nn.Linear(256, 10))"],
+        ["≤ 0.1% (1 kHz)", "≥ 10 GQ or 1000 s"],
+        ["a300 = 2.00", "аз9о = 1.75"],
+        ["GET /v2/charges/:id → /v3/payments/:id", "GET /v2/invoices → /v3/billing/invoices"],
+    ):
+        lines = [line(t, 0.3 + i * 0.1) for i, t in enumerate(texts)]
+        assert "formula_or_math" not in analyze_page_from_lines(lines, None, 2000, 2800).escalation_reasons
+
+
 # 6. markdown_struct tests -----------------------------------------------------------------------
 
 
