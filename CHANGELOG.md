@@ -4,6 +4,33 @@ All notable changes to `fast-silicon` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased] - 2026-12-05
+
+### Added
+- **`fast-qwen3` opt-in `gdn_state_mode='int8_ef4'` (`gdn_kernels.py`, `model.py`, `rolling.py`, `multimodal_rolling.py`, `fast-ocr` CLI passthrough):** INT8 block-32 GDN recurrent-state codes plus a packed 4-bit error-feedback residual (`0.5 B/elem`, shared scales, no extra DRAM scale arrays) computed inside the existing `GdnDecodeShared` Metal kernels; layer 0 stays FP32, `auto` never selects it, and the mode is decoupled from `kv_i8`. One state-I/O generator now feeds the in-place and slot-indexed kernel factories, and the six pre-existing kernels' generated Metal source is byte-identical. Base M5 (`Qwen3.5-4B` / `OvisOCR3`): state `41.6%` of FP32 (`20.94 MB` vs `50.33 MB` per slot); decode `-0.2%`/`-7.7%`/`-50%` vs `fp32` at `B=1/8/64` and `+0.5%`/`+2.3%` vs `int8_blk32` at `B=1/8` (`+5.8%`/`+7.5%` at `B=32/64`, accepted as the accuracy-for-speed trade: ef4 state drift `2.3e-3` is about `8x` below int8's `1.8e-2`); FinTabNet dense-table outputs byte-identical to the default across an ABBA quad (TEDS `0.982679` every pass); MATH-16 at `1024` tokens identical answers in all passes with `16/16` within-mode determinism. M4 Pro GPU validation owed (fs-i9yd stays open for it).
+
+### Changed
+- **Apple Vision escalates one-equation-per-band pages (`apple_vision.py`, fs-97l8):** A new display-equation band signal (a math anchor with at least one further operator, digits, and no prose words of 4+ letters; code kwargs, dotted identifiers, absolute-path tokens, and bare `name = number` legend labels rejected) fires at `>= 2` such bands on Vision lines only. Replayed over `1,729` captured Vision-line pages, the only new fires are the three variants of the known recall miss (PureDocBench `academic_paper_012`, forced-Ovis `0.475 -> 0.952`); the 100-page hard slice shows zero route flips, so committed baselines are untouched.
+
+### Fixed
+- **`doclaynet_gov` no longer charges transcribed headers/footers (`outcome_eval/ocr.py`, fs-i3kw):** annotated-but-unscored furniture is dropped from the prediction before the text distance (the OmniDoc optional-blocks rule), while `header_footer_leak_rate` still reads the un-dropped prediction. The engine writes furniture on `56%` of annotated pages, so the charge was routine: evaluator-only delta `0.6829 -> 0.7033` (`+2.04` points, text `+4.08 pp`) on identical fresh M5 predictions; perfect-transcription ceilings read `1.0` on all 90 pages with and without furniture. New harness-regime baseline `doclaynet_overall 0.7033`; the prior `0.6480` is not comparable.
+- **Gov gold rejoins pdfium line-end-hyphen markers (`outcome_eval/gov_corpora.py`, fs-i3kw):** pypdfium2 marks words split at a line-end hyphen with `\x02`; extraction, slicing, and already-staged manifests now rejoin them (12 markers on 3 pages; one scotus page moves to a perfect `1.000`). Ceiling checks are structurally blind to this class - a gold-built prediction carries the same marker and self-cancels - so the hard-slice baselines were refreshed by reproducing the stored means from per-page scores before applying the delta (`0.832154 -> 0.832191` gfm, `0.850975 -> 0.851012` hybrid).
+
+## [Unreleased] - 2026-12-04
+
+### Added
+- **`configs/ocr_hard_slice_v2.json` (fs-dvfd):** the 100-page addressable-weighted hard-slice manifest mined from real errors (gov/archival weighted) that future OCR accuracy probes gate on, with committed baselines and scorer provenance.
+- **`fast-gemma4` joint image+transcript KIE prompt (fs-nglf):** E2B key-information extraction defaults to prompting with the page image plus the OCR transcript, `+8.91 pp` grounded field F1 over image-only on 100 held-out CORD receipts.
+- **`fast-ocr` x4v mixed-precision OvisOCR3 staging (fs-yqqk):** W4-g64 MLP layers 1-22, W6-g64 tied head, and a margin-verified W4 copy of the 140,416-row Latin lead slice with raw-byte fallback; byte-identical output to the 8-bit build on all 22 test docs at `1.204x` vs stock. Promoted as the default resolution on both Macs; the weight-bytes direction is exhausted here (the W6 GDN/attention re-scope hit `1.245x` but lost `1.79 pp` on a formula page and was killed).
+
+### Changed
+- **`fast-ocr` hybrid tables by default (`DEFAULT_TABLE_MODE="hybrid"`, fs-i1hm):** merged-cell recovery over GFM, `+3.1 pp` TEDS on the hard slice (`0.840 -> 0.851`); `content_repeat_rate` replaces tag-count repeat detection, and parquet shards re-OCR once on config-hash change.
+- **Apple Vision routes operator-chain formula pages to Ovis (`apple_vision.py`, fs-e9sk):** free-standing `+`/`=` chains on Vision lines (where Vision drops the real math glyphs) escalate; native-text routing unchanged. Two rerouted pages moved `0.2825 -> 0.8397` and `0.0 -> 1.0` with zero unchanged-route score deltas.
+- **Edge furniture is recorded, not destroyed:** stripped GPO stamps and edge furniture land in OCR metadata.
+
+### Fixed
+- **OCR scorer asymmetries (fs-nuok, fs-d1u6, `outcome_eval`):** symmetric equation-row splitting in the OmniDocBench formula evaluator (gold and predictions split alike), prose table-stripping, a reading-order first-occurrence bug, and recall scoring for partial gov gold (`US_GOV_PARTIAL_GOLD_SOURCES`). Probe-12's macro moved `0.741 -> 0.787` with no model change; paired probes must score both arms with one scorer build. Loader-side gold repairs (fs-i3kw) make furniture categories optional via `omnidoc_layout_gold`, re-slice gov pages on contiguous runs, and fix gold math parity - perfect-transcription ceiling failures fell from 33 pages to 1.
+
 ## [Unreleased] - 2026-11-30
 
 ### Added
