@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fast-qwen4"
+version = "0.1.0"
+description = "Native Qwen4 tokenizer, chat encoding, and structured generation support for Apple Silicon."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "fast-shared>=0.1.0",
+    "mlx>=0.32.4",
+    "numpy>=1.26.0",
+    "tiktoken>=0.8.0",
+    "pyarrow>=18.0.0",
+    "huggingface-hub>=0.25.0",
+    "llguidance>=1.0.0",
+]
+
+[tool.uv.sources]
+fast-shared = { workspace = true }
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+fast-qwen4 = "fast_qwen4.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

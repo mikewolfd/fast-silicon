@@ -38,6 +38,7 @@ guard:
 		packages/fast-gpt-oss/src packages/fast-gpt-oss/tests \
 		packages/fast-pplx/src packages/fast-pplx/tests packages/fast-pplx/scripts \
 		packages/fast-qwen3/src packages/fast-qwen3/tests packages/fast-qwen3/scripts \
+		packages/fast-qwen4/src packages/fast-qwen4/tests \
 		packages/fast-ocr/src packages/fast-ocr/tests \
 		packages/fast-decision-models/src packages/fast-decision-models/tests packages/fast-decision-models/scripts \
 		scripts tests
@@ -83,6 +84,7 @@ test-cpu: hw-check
 		packages/fast-qwen3/tests/test_fast_qwen3_rolling_cpu.py \
 		packages/fast-qwen3/tests/test_fast_qwen3_multimodal_rolling_cpu.py \
 		packages/fast-qwen3/tests/test_ms123_guards_cpu.py \
+		packages/fast-qwen4/tests/test_fast_qwen4_tokenizer_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_adaptive_res_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_deskew_alignment_cpu.py \
@@ -145,7 +147,7 @@ test-cpu: hw-check
 	fi
 
 test-hw: hw-check
-	@for pkg in fast-shared fast-bge-small fast-embeddinggemma-2 fast-gpt-oss fast-gemma4 fast-decision-models fast-pplx fast-qwen3 fast-ocr; do \
+	@for pkg in fast-shared fast-bge-small fast-embeddinggemma-2 fast-gpt-oss fast-gemma4 fast-decision-models fast-pplx fast-qwen3 fast-qwen4 fast-ocr; do \
 		echo "==> Running full pytest suite for packages/$$pkg"; \
 		$(PYTHON) -m pytest -v packages/$$pkg/tests || exit 1; \
 	done
