@@ -100,6 +100,11 @@ def _clean_ws(text: str) -> str:
     return re.sub(r"\s+", " ", text or "").strip()
 
 
+def _rejoin_pdfium_hyphens(text: str) -> str:
+    """Rejoin words pypdfium2 split at a line-end hyphen, which it marks with ``\\x02``."""
+    return re.sub(r"\x02\s*", "", text or "")
+
+
 def gpotable_to_html(table_elem: ET.Element) -> str:
     """Convert a GovInfo Federal Register ``<GPOTABLE>`` XML subtree into normalized HTML ``<table>``."""
     parts: list[str] = ["<table>"]
@@ -223,7 +228,7 @@ def extract_born_digital_pdf_page_blocks(pdf_path: str | Path, *, page_index: in
             raise IndexError(f"page_index={page_index} out of range for {pdf_path} (n_pages={n_pages})")
         page = doc[page_index]
         tp = page.get_textpage()
-        raw_text = tp.get_text_bounded() or ""
+        raw_text = _rejoin_pdfium_hyphens(tp.get_text_bounded() or "")
         tp.close()
         page.close()
     finally:
@@ -255,7 +260,7 @@ def _slice_norm(text: str) -> str:
 
     GPO typesets a double quote as two single quotes; reading them as one keeps quoted openings locatable.
     """
-    norm = normalize_ocr_text(re.sub(r"\x02\s*", "", text or ""), case_sensitive=False, strip_markdown=True)
+    norm = normalize_ocr_text(_rejoin_pdfium_hyphens(text), case_sensitive=False, strip_markdown=True)
     return norm.replace("''", '"')
 
 
@@ -1489,6 +1494,15 @@ def load_us_gov_ocr(
                 raise ValueError(f"Checksum mismatch for {gold_path}")
         if reslice_gold and raw.get("gold_rel") and pdf_path is not None and raw.get("source") in _PAGE_SLICED_GOLD_SOURCES:
             raw = {**raw, **_slice_cached_gold(root, raw)}
+        if any("\x02" in (b.get("text") or "") for b in raw.get("text_blocks") or []):
+            # Manifests staged before the extractor rejoined pdfium's line-end-hyphen markers.
+            raw = {
+                **raw,
+                "text_blocks": [
+                    {**b, "text": _clean_ws(_rejoin_pdfium_hyphens(b.get("text") or ""))}
+                    for b in raw["text_blocks"]
+                ],
+            }
         candidates.append(
             {
                 **raw,

@@ -2,7 +2,7 @@
  "name": "ocr-hard-slice-v2",
  "ticket": "fs-dvfd",
  "date": "2026-12-04",
- "scorer_commit": "fs-i3kw gold repairs (see OCR_BENCHMARKS_AND_BASELINES.md Section 6); page list unchanged since fs-dvfd selection",
+ "scorer_commit": "fs-i3kw gold repairs incl. pdfium \\x02 hyphen rejoin (see OCR_BENCHMARKS_AND_BASELINES.md Section 6); page list unchanged since fs-dvfd selection",
  "selection_rule": "POST-HOC variant of the pre-registered v1 slice: identical eligibility, floor, gov x2 upweight and largest-remainder quota, but stratum weight and within-stratum rank use addressable points (lost minus scorer-attributable)",
  "quota_by_stratum": {
   "academic_textbook": 2,
@@ -19,12 +19,12 @@
  "exclusions": "all fs-tkab LoRA training pages excluded by id and by source page (130 ids + 36 puredocbench legal_gov train pages); content-hash cross-check passed; 9 pages sharing only a coarse source document with a training page are kept and flagged",
  "baseline": {
   "n": 100,
-  "mean_score": 0.832154,
-  "total_lost": 16.7846,
+  "mean_score": 0.832191,
+  "total_lost": 16.7809,
   "components": {
    "text_sim": {
     "n": 69,
-    "mean": 0.866651
+    "mean": 0.866705
    },
    "reading_order_sim": {
     "n": 69,
@@ -745,7 +745,7 @@
  "baseline_hybrid_m5": {
   "note": "Shipping default (table_mode=hybrid) measured fresh on the base M5 with the fs-i3kw scorer and gold; the main baseline above is the fs-dvfd mining corpus (M4-majority, gfm-era predictions). AV-routed pages differ per host, so compare same-host only.",
   "gfm": {
-   "mean_score": 0.840174,
+   "mean_score": 0.840211,
    "total_lost": 15.98,
    "table_teds": {
     "n": 38,
@@ -753,7 +753,7 @@
    }
   },
   "hybrid": {
-   "mean_score": 0.850975,
+   "mean_score": 0.851012,
    "total_lost": 14.9,
    "table_teds": {
     "n": 38,
