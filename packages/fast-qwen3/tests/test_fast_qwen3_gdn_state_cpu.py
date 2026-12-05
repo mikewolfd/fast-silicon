@@ -10,10 +10,14 @@ import pytest
 
 import fast_qwen3.gdn_kernels as gdn_kernels
 from fast_qwen3.gdn_kernels import (
+    dequantize_gdn_state,
+    dequantize_gdn_state_ef4,
     gated_delta_update_fallback,
     gdn_delta_update,
+    gdn_layer_state_mode,
     normalize_gdn_state_mode,
     quantize_gdn_state_blk32,
+    quantize_gdn_state_ef4,
     resolve_gdn_state_mode,
 )
 from fast_qwen3.kernels import dequantize_gdn_state_int8
@@ -338,7 +342,7 @@ def test_delta_slot_cache_int8_blk32_compact_and_zero_double_quant_roundtrip(
     import fast_qwen3.model as model_mod
 
     monkeypatch.setattr(model_mod, "quantize_gdn_state_int8", _forbid)
-    monkeypatch.setattr(model_mod, "dequantize_gdn_state_int8", _forbid)
+    monkeypatch.setattr(model_mod, "dequantize_gdn_state", _forbid)
     b1_cache = DeltaSlotCache(
         conv_state=mx.ones((1, 3, 16), dtype=mx.bfloat16),
         rec_codes=orig_codes[:1],
@@ -481,3 +485,206 @@ def test_make_cache_api_compat_and_gdn_modes_with_rollback(monkeypatch: pytest.M
     logits_fp32_metal = model(prompt, c_fp32_metal)
     mx.eval(logits_fp32_metal)
     assert _cos(logits_fp32, logits_fp32_metal) >= 0.9999
+
+
+def make_gdn_trace(
+    *, seed: int, b_sz: int = 1, hk: int = 2, hv: int = 4, dk: int = 64, dv: int = 64, t_len: int = 232
+) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array]:
+    """Unit-norm q/k, low-rank correlated v, and slow-to-medium decays so the state resembles a real GDN layer."""
+    rng = np.random.default_rng(seed)
+    q = rng.standard_normal((b_sz, t_len, hk, dk)).astype(np.float32)
+    k = rng.standard_normal((b_sz, t_len, hk, dk)).astype(np.float32)
+    q = q / (np.linalg.norm(q, axis=-1, keepdims=True) + 1e-6) * dk**-0.5
+    k = k / (np.linalg.norm(k, axis=-1, keepdims=True) + 1e-6)
+    basis = rng.standard_normal((hv, dv, 10)).astype(np.float32) * 0.45
+    coeff = rng.standard_normal((b_sz, t_len, hv, 10)).astype(np.float32)
+    v = np.einsum("bthc,hvc->bthv", coeff, basis) + rng.standard_normal((b_sz, t_len, hv, dv)).astype(np.float32) * 0.08
+    g = np.clip(rng.uniform(0.88, 0.992, (1, 1, hv)) + rng.uniform(-0.02, 0.005, (b_sz, t_len, hv)), 0.7, 0.998)
+    beta = rng.uniform(0.08, 0.45, (b_sz, t_len, hv))
+    return (
+        mx.array(q, dtype=mx.bfloat16),
+        mx.array(k, dtype=mx.bfloat16),
+        mx.array(v, dtype=mx.bfloat16),
+        mx.array(g.astype(np.float32)),
+        mx.array(beta.astype(np.float32), dtype=mx.bfloat16),
+    )
+
+
+def rollout_gdn(
+    trace: tuple[mx.array, ...], mode: str, *, prefill: int = 32
+) -> tuple[mx.array, mx.array]:
+    """Prefill chunk then token-by-token decode in `mode`; returns `(decode readouts, final dense state)`."""
+    q, k, v, g, beta = trace
+    _, st = gdn_delta_update(q[:, :prefill], k[:, :prefill], v[:, :prefill], g[:, :prefill], beta[:, :prefill], None, state_mode=mode)
+    ys = []
+    for t in range(prefill, int(q.shape[1])):
+        y_t, st = gdn_delta_update(
+            q[:, t : t + 1], k[:, t : t + 1], v[:, t : t + 1], g[:, t : t + 1], beta[:, t : t + 1], st, state_mode=mode
+        )
+        ys.append(y_t)
+    dense = dequantize_gdn_state(st) if isinstance(st, tuple) else st
+    y_all = mx.concatenate(ys, axis=1).astype(mx.float32)
+    mx.eval(y_all, dense)
+    return y_all, dense
+
+
+def rel_err(a: mx.array, ref: mx.array) -> float:
+    af, rf = a.astype(mx.float32), ref.astype(mx.float32)
+    return float(mx.sqrt(mx.sum((af - rf) ** 2) / mx.maximum(mx.sum(rf * rf), 1e-12)).item())
+
+
+def test_int8_ef4_mode_resolution_is_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FAST_QWEN3_GDN_STATE_MODE", raising=False)
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(gdn_kernels, "_host_phys_memory_gb", lambda: 24.0)
+    assert normalize_gdn_state_mode("INT8_EF4") == "int8_ef4"
+    assert normalize_gdn_state_mode("i8_ef4") == "int8_ef4"
+    # "auto" never picks int8_ef4 at any batch size: the default is unchanged.
+    for b in (1, 4, 8, 64, 256):
+        assert resolve_gdn_state_mode("auto", batch_size=b, head_k_dim=128) != "int8_ef4"
+    assert resolve_gdn_state_mode("int8_ef4", batch_size=1, head_k_dim=128) == "int8_ef4"
+    assert resolve_gdn_state_mode("int8_ef4", batch_size=16, head_k_dim=48) == "bf16"
+    monkeypatch.setenv("FAST_QWEN3_GDN_STATE_MODE", "int8_ef4")
+    assert resolve_gdn_state_mode("auto", batch_size=1, head_k_dim=128) == "int8_ef4"
+    assert resolve_gdn_state_mode("fp32", batch_size=1, head_k_dim=128) == "fp32"
+    assert [gdn_layer_state_mode("int8_ef4", i) for i in range(3)] == ["fp32", "int8_ef4", "int8_ef4"]
+    assert [gdn_layer_state_mode(m, 0) for m in ("fp32", "bf16", "int8_blk32")] == ["fp32", "bf16", "int8_blk32"]
+
+
+def test_int8_ef4_codec_bytes_residual_bound_and_nan_guard() -> None:
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        rng = np.random.default_rng(17)
+        x_np = rng.standard_normal((2, 8, 64, 128)).astype(np.float32)
+        x_np[0, 0, 0, 0] = np.nan
+        x_np[0, 0, 1, 5] = np.inf
+        x_np[1, 3, 4, :] = 0.0
+        x = mx.array(x_np)
+        codes, scales, ef = quantize_gdn_state_ef4(x)
+        c8, s8 = quantize_gdn_state_blk32(x)
+        mx.eval(codes, scales, ef, c8, s8)
+
+        # Codes and scales are exactly the int8_blk32 ones; the residual costs 0.5 B/elem and no extra scales.
+        assert np.array_equal(np.asarray(codes), np.asarray(c8))
+        assert np.array_equal(np.asarray(scales.view(mx.uint16)), np.asarray(s8.view(mx.uint16)))
+        assert ef.dtype == mx.uint16 and ef.shape == (2, 8, 64, 32)
+        assert ef.nbytes * 2 == x.size
+
+        sc_u16 = np.asarray(scales.view(mx.uint16))
+        ef_np = np.asarray(ef)
+        nib = np.stack([(ef_np >> s) & 0xF for s in (0, 4, 8, 12)], axis=-1).reshape(x_np.shape)
+        # NaN/Inf blocks keep the 0x7FC0 scale and carry no residual; an all-zero block carries no residual.
+        assert sc_u16[0, 0, 0, 0] == 0x7FC0 and np.all(nib[0, 0, 0, :32] == 0)
+        assert sc_u16[0, 0, 1, 0] == 0x7FC0 and np.all(nib[0, 0, 1, :32] == 0)
+        assert np.all(nib[1, 3, 4] == 0)
+        # Every element of a finite non-zero block gets a real nibble (1..15); 0 means "no residual".
+        assert np.all(nib[1, 0] >= 1) and np.all(nib[1, 0] <= 15)
+
+        # |x - deq| <= (1/28 + 0.05 * 7/14) * scale, versus 0.5 * scale for int8 alone.
+        deq = np.asarray(dequantize_gdn_state_ef4(codes, scales, ef))
+        deq8 = np.asarray(dequantize_gdn_state((c8, s8)))
+        sc_el = np.repeat(np.asarray(scales.astype(mx.float32)), 32, axis=-1)
+        fin = np.isfinite(sc_el) & np.isfinite(x_np)
+        err = np.abs(deq - x_np)[fin]
+        assert np.all(err <= (1.0 / 28.0 + 0.025) * sc_el[fin] + 1e-7)
+        assert float(np.linalg.norm(err)) < 0.15 * float(np.linalg.norm(np.abs(deq8 - x_np)[fin]))
+        # Dequantize maps a zero residual buffer to plain int8 and a 3-tuple through the EF path.
+        assert np.array_equal(
+            np.asarray(dequantize_gdn_state((codes, scales, mx.zeros_like(ef)))),
+            np.asarray(dequantize_gdn_state((c8, s8))),
+            equal_nan=True,
+        )
+        assert np.array_equal(np.asarray(dequantize_gdn_state((codes, scales, ef))), deq, equal_nan=True)
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+def test_int8_ef4_recurrence_tracks_fp32_reference_cpu() -> None:
+    """Error feedback must drift from the FP32 recurrence less than BF16 state and far less than int8 (pure MLX)."""
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        trace = make_gdn_trace(seed=2026, t_len=32 + 120)
+        y_ref, s_ref = rollout_gdn(trace, "fp32")
+        drift = {m: (rel_err(y, y_ref), rel_err(s, s_ref)) for m in ("bf16", "int8_blk32", "int8_ef4") for y, s in [rollout_gdn(trace, m)]}
+        (dy_bf, ds_bf), (dy_i8, ds_i8), (dy_ef, ds_ef) = drift["bf16"], drift["int8_blk32"], drift["int8_ef4"]
+        # Measured on this trace (2026-12-05): readout/state rel. error bf16 5.8e-3/6.4e-3, int8 1.8e-2/2.1e-2, ef4 2.3e-3/1.8e-3.
+        assert dy_ef < 0.15 * dy_i8 and ds_ef < 0.15 * ds_i8, drift
+        assert dy_ef < dy_bf and ds_ef < ds_bf, drift
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+def test_int8_ef4_cache_plumbing_layer0_fp32_kv_decoupled_and_roundtrips() -> None:
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        cfg = _tiny_qwen3_cfg(dk=64, dv=32)
+        model = FastQwen3Model(cfg, _tiny_qwen3_weights(cfg))
+        prompt = mx.array([[3, 7, 11, 15, 19, 23]] * 2, dtype=mx.int32)
+
+        # The GDN mode never changes the KV cache precision, and layer 0 stays fp32.
+        for kv in ("bf16", "q8"):
+            c = model.make_cache(kv_i8=kv, gdn_state_mode="int8_ef4", batch_size=2)
+            assert [e.state_mode for e in c if isinstance(e, DeltaSlotCache)] == ["fp32", "int8_ef4", "int8_ef4"]
+            assert [e.kv_mode for e in c if isinstance(e, GrowingKVCache)] == [kv]
+
+        c_ref = model.make_cache(gdn_state_mode="fp32", batch_size=2)
+        c_ef = model.make_cache(gdn_state_mode="int8_ef4", batch_size=2)
+        lg_ref, lg_ef = model(prompt, c_ref), model(prompt, c_ef)
+        nxt = mx.argmax(lg_ref[:, -1:], axis=-1).astype(mx.int32)
+        lg_ref, lg_ef = model(nxt, c_ref), model(nxt, c_ef)
+        mx.eval(lg_ref, lg_ef)
+        a, b = lg_ref[:, -1].astype(mx.float32), lg_ef[:, -1].astype(mx.float32)
+        cos = mx.sum(a * b, axis=-1) / (mx.sqrt(mx.sum(a * a, axis=-1) * mx.sum(b * b, axis=-1)) + 1e-12)
+        assert float(mx.min(cos).item()) >= 0.9999
+
+        l0, l1 = c_ef[0], c_ef[1]
+        assert isinstance(l0, DeltaSlotCache) and isinstance(l1, DeltaSlotCache)
+        assert l0._rec_state is not None and l0._rec_state.dtype == mx.float32 and l0.rec_ef is None
+        assert l1._rec_state is None and l1.rec_codes is not None and l1.rec_ef is not None
+        assert l1.rec_ef.dtype == mx.uint16 and l1.rec_ef.shape == (2, 4, 32, 16)
+        packed = l1._raw_rec_snapshot()
+        assert isinstance(packed, tuple) and len(packed) == 3
+        assert l1.rec_state is not None and l1.rec_state.shape == (2, 4, 32, 64)
+
+        # Speculative rollback keeps the 3-tuple layout (zero-accept restores the exact prior arrays).
+        l1.record_verify_trace = True
+        conv_w = int(l1.conv_state.shape[-1])
+        z = mx.zeros((2, 1, 2, 64), dtype=mx.bfloat16)
+        l1._verify_trace = (
+            mx.zeros((2, 4, conv_w), dtype=mx.bfloat16), z, z, mx.zeros((2, 1, 4, 32), dtype=mx.bfloat16),
+            mx.ones((2, 1, 4), dtype=mx.float32), mx.zeros((2, 1, 4), dtype=mx.bfloat16), packed,
+        )
+        l1.rollback_to_accepted(0, cfg.linear_conv_kernel_dim)
+        assert l1.rec_codes is packed[0] and l1.rec_ef is packed[2]
+
+        # Compact keeps the residual aligned with the codes.
+        compact_hybrid_cache(c_ef, [1])
+        assert int(l1.rec_codes.shape[0]) == 1 and int(l1.rec_ef.shape[0]) == 1
+        assert np.array_equal(np.asarray(l1.rec_ef), np.asarray(packed[2][1:2]))
+
+        # Snapshot stores the residual; restore is bit-exact into int8_ef4, drops it for int8_blk32, applies it for fp32.
+        snap = snapshot_hybrid_cache([1, 2, 3], c_ef)
+        assert [it[0] for it in snap.layer_states] == ["gdn_i8", "gdn_i8ef4", "gdn_i8ef4", "kv"]
+        r_ef = restore_hybrid_cache(snap, batch_size=3, gdn_state_mode="int8_ef4")
+        assert [e.state_mode for e in r_ef if isinstance(e, DeltaSlotCache)] == ["fp32", "int8_ef4", "int8_ef4"]
+        assert int(r_ef[1].rec_ef.shape[0]) == 3
+        assert np.array_equal(np.asarray(r_ef[1].rec_ef[2]), np.asarray(l1.rec_ef[0]))
+        r_i8 = restore_hybrid_cache(snap, batch_size=1, gdn_state_mode="int8_blk32")
+        assert r_i8[1].state_mode == "int8_blk32" and r_i8[1].rec_ef is None
+        assert np.array_equal(np.asarray(r_i8[1].rec_codes), np.asarray(l1.rec_codes))
+        r_fp = restore_hybrid_cache(snap, batch_size=1, gdn_state_mode="fp32")
+        assert np.array_equal(np.asarray(r_fp[1].rec_state), np.asarray(l1.rec_state))
+
+        # Dense and int8 values assigned to an int8_ef4 cache are re-encoded with a residual buffer.
+        d = DeltaSlotCache(state_mode="int8_ef4")
+        d.rec_state = mx.ones((1, 4, 32, 64), dtype=mx.float32) * 0.3
+        assert d.rec_ef is not None and d._rec_state is None
+        d.rec_state = quantize_gdn_state_blk32(mx.ones((1, 4, 32, 64), dtype=mx.float32))
+        assert d.rec_ef is not None and not bool(mx.any(d.rec_ef).item())
+        d.rec_state = None
+        assert d.rec_codes is None and d.rec_ef is None and d.rec_state is None
+    finally:
+        mx.set_default_device(prev_dev)

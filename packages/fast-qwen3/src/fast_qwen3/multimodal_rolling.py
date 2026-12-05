@@ -13,7 +13,7 @@ from fast_shared.kv_quant import KVMode
 from fast_shared.qwen35_vision import compute_mrope_positions, precompute_mrope_trig
 from fast_shared.vision_preprocess import QwenVisionInputs, build_qwen_vision_inputs, load_image
 
-from .gdn_kernels import gdn_delta_update, resolve_gdn_state_mode
+from .gdn_kernels import GDN_BLK32_STATE_MODES, gdn_delta_update, resolve_gdn_state_mode
 from .kernels import gpu_argmax_conf, gpu_argmax_nan
 from .model import DeltaSlotCache, GrowingKVCache, compact_hybrid_cache
 
@@ -102,7 +102,7 @@ def rollback_gdn_batched(
                 to_eval_zero.append(entry.conv_state)
                 entry._store_rec_output(prev_rec)
                 if isinstance(prev_rec, tuple):
-                    to_eval_zero.extend([prev_rec[0], prev_rec[1]])
+                    to_eval_zero.extend(prev_rec)
                 elif prev_rec is not None:
                     to_eval_zero.append(prev_rec)
             entry.clear_verify_trace()
@@ -140,7 +140,7 @@ def rollback_gdn_batched(
         )
         entry._store_rec_output(new_rec)
         if isinstance(new_rec, tuple):
-            to_eval.extend([new_rec[0], new_rec[1]])
+            to_eval.extend(new_rec)
         elif new_rec is not None:
             to_eval.append(new_rec)
         entry.clear_verify_trace()
@@ -189,16 +189,18 @@ def scatter_single_item_cache_into_slot(
                 ac.conv_state[slot_r : slot_r + 1] = ic.conv_state
                 to_eval.append(ac.conv_state)
 
-            if ac.state_mode == "int8_blk32":
-                if ic.rec_codes is not None and ic.rec_scales is not None:
+            if ac.state_mode in GDN_BLK32_STATE_MODES:
+                packed = ic._raw_rec_snapshot()
+                if isinstance(packed, tuple):
                     if ac.rec_codes is None or ac.rec_scales is None:
-                        _, hv, dv, dk = ic.rec_codes.shape
-                        _, _, _, nq = ic.rec_scales.shape
-                        ac.rec_codes = mx.zeros((b_slots, int(hv), int(dv), int(dk)), dtype=mx.int8)
-                        ac.rec_scales = mx.zeros((b_slots, int(hv), int(dv), int(nq)), dtype=mx.bfloat16)
-                    ac.rec_codes[slot_r : slot_r + 1] = ic.rec_codes
-                    ac.rec_scales[slot_r : slot_r + 1] = ic.rec_scales
-                    to_eval.extend([ac.rec_codes, ac.rec_scales])
+                        ac._store_rec_output(
+                            tuple(mx.zeros((b_slots, *a.shape[1:]), dtype=a.dtype) for a in packed)
+                        )
+                    dst = ac._raw_rec_snapshot()
+                    assert isinstance(dst, tuple) and len(dst) == len(packed)
+                    for d_arr, s_arr in zip(dst, packed):
+                        d_arr[slot_r : slot_r + 1] = s_arr
+                    to_eval.extend(dst)
             else:
                 if ic._rec_state is not None:
                     if ac._rec_state is None:

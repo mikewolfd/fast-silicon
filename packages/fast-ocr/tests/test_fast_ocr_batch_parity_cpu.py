@@ -106,6 +106,9 @@ def test_resolve_ovis_gdn_state_mode_compact_fp32_and_overrides_cpu(monkeypatch:
     assert resolve_ovis_gdn_state_mode("int8_blk32", batch_size=4, hidden_size=1024) == "int8_blk32"
     assert resolve_ovis_gdn_state_mode("bf16", batch_size=4, hidden_size=1024) == "bf16"
     assert resolve_ovis_gdn_state_mode("fp32", batch_size=16, hidden_size=2560) == "fp32"
+    # Opt-in int8_ef4 passes through for the compact VLM; the KV resolver never sees the GDN mode.
+    assert resolve_ovis_gdn_state_mode("int8_ef4", batch_size=1, hidden_size=1024) == "int8_ef4"
+    assert resolve_gdn_state_mode("int8_ef4", batch_size=1, head_k_dim=128) == "int8_ef4"
 
     # Explicit FAST_QWEN3_GDN_STATE_MODE env override wins over "auto", while explicit caller wins over env.
     monkeypatch.setenv("FAST_QWEN3_GDN_STATE_MODE", "int8_blk32")

@@ -172,9 +172,9 @@ def test_rolling_kv_cache_scatter_and_zero_cross_slot_leakage() -> None:
 
 
 def test_rolling_delta_slot_cache_int8_and_fp32_isolation() -> None:
-    """Verify `RollingDeltaSlotCache` slice/scatter/reset isolation in both `int8_blk32` and `fp32`."""
+    """Verify `RollingDeltaSlotCache` slice/scatter/reset isolation in `int8_blk32`, `int8_ef4`, and `fp32`."""
     b_slots, conv_k, d_conv, hv, dv, dk = 4, 4, 16, 4, 32, 32
-    for mode in ("int8_blk32", "fp32"):
+    for mode in ("int8_blk32", "int8_ef4", "fp32"):
         rc = RollingDeltaSlotCache(
             b_slots,
             conv_k,
@@ -185,6 +185,7 @@ def test_rolling_delta_slot_cache_int8_and_fp32_isolation() -> None:
             gdn_state_mode=mode,
         )
         assert rc.state_mode == mode
+        assert (rc.rec_ef is not None) == (mode == "int8_ef4")
         sub = rc.slice_for_slots([1, 3])
         assert sub.state_mode == mode
         assert sub.conv_state is not None and sub.conv_state.shape == (2, conv_k - 1, d_conv)
@@ -204,7 +205,7 @@ def test_rolling_delta_slot_cache_int8_and_fp32_isolation() -> None:
         sub_check = rc.slice_for_slots([1, 3])
         mx.eval(sub_check.conv_state, sub_check.rec_state, sub.conv_state, sub.rec_state)
         assert float(mx.max(mx.abs(sub_check.conv_state.astype(mx.float32) - sub.conv_state.astype(mx.float32))).item()) == 0.0
-        tol = 2e-2 if mode == "int8_blk32" else 0.0
+        tol = {"int8_blk32": 2e-2, "int8_ef4": 1.5e-3, "fp32": 0.0}[mode]
         assert float(mx.max(mx.abs(sub_check.rec_state.astype(mx.float32) - sub.rec_state.astype(mx.float32))).item()) <= tol
 
         # Resetting slot 1 leaves slot 3 intact
@@ -214,6 +215,32 @@ def test_rolling_delta_slot_cache_int8_and_fp32_isolation() -> None:
         mx.eval(s1.conv_state, s1.rec_state, s3.conv_state, s3.rec_state)
         assert float(mx.max(mx.abs(s1.rec_state.astype(mx.float32))).item()) == 0.0
         assert float(mx.max(mx.abs(s3.rec_state.astype(mx.float32))).item()) > 0.0
+
+
+def test_rolling_int8_ef4_layer0_fp32_matches_b1_cache() -> None:
+    """Rolling `int8_ef4` slots keep layer 0 fp32 and track the `B=1` `int8_ef4` cache through prefill and decode."""
+    cfg = _small_dense_cfg(vocab_size=320, tie=True)
+    model = FastQwen3Model(cfg, _make_synthetic_qwen3_weights(cfg, seed=11), enable_fusion=True)
+    rc = RollingHybridCache(model, b_slots=3, cap=32, gdn_state_mode="int8_ef4")
+    gdn = [e for e in rc.layer_caches if isinstance(e, RollingDeltaSlotCache)]
+    assert [e.state_mode for e in gdn] == ["fp32", "int8_ef4", "int8_ef4"]
+    assert gdn[0].rec_ef is None and all(e.rec_ef is not None for e in gdn[1:])
+    assert all(any(a is e.rec_ef for a in rc.state_arrays()) for e in gdn[1:])
+
+    p = [10, 20, 30, 40, 50]
+    c_b1 = model.make_cache(gdn_state_mode="int8_ef4")
+    h_pf_b1 = model.forward_hidden(mx.array([p], dtype=mx.int32), c_b1)
+    h_s1_b1 = model.forward_hidden(mx.array([[61]], dtype=mx.int32), c_b1)
+    h_pf_rc = rc.prefill_slots([2], [p])
+    h_s1_rc = forward_hidden_rolling(model, rc, mx.array([[61]], dtype=mx.int32), [2], [5], [6])
+    mx.eval(h_pf_b1, h_s1_b1, h_pf_rc, h_s1_rc)
+    # Same bounds as the fp32 rolling check: the slot kernel and the B=1 kernel share the state math.
+    _assert_within_bf16_steps(h_pf_rc[0], h_pf_b1[0, -1], max_steps=2.0, label="int8_ef4 prefill hidden")
+    _assert_within_bf16_steps(h_s1_rc[0, 0], h_s1_b1[0, 0], max_steps=16.0, label="int8_ef4 decode-step hidden")
+    # Untouched slots stay exactly zero in every pool, residual included.
+    for e in gdn[1:]:
+        assert e.rec_ef is not None and not bool(mx.any(e.rec_ef[:2]).item())
+        assert bool(mx.any(e.rec_ef[2]).item())
 
 
 def _bf16_step(x: float) -> float:

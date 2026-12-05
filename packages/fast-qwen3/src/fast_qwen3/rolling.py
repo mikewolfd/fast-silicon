@@ -13,9 +13,12 @@ import numpy as np
 from fast_shared.grammar import GrammarHelper, detect_catastrophic_token_loop
 
 from .gdn_kernels import (
+    GDN_BLK32_STATE_MODES,
     fused_gdn_pre_recurrence,
     gdn_delta_update_slot_indexed,
+    gdn_layer_state_mode,
     quantize_gdn_state_blk32,
+    quantize_gdn_state_ef4,
     resolve_gdn_state_mode,
 )
 from .kernels import apply_partial_rope_trig, fused_sigmoid_attn_gate
@@ -24,7 +27,6 @@ from .model import (
     FastQwen3Model,
     GrowingKVCache,
     _use_gdn_metal_override,
-    dequantize_gdn_state_int8,
 )
 
 
@@ -688,7 +690,7 @@ class RollingKVCache:
 
 
 class RollingDeltaSlotCache:
-    """Preallocated persistent GDN `conv_state` + `rec_state` (`int8_blk32` / `fp32` / `bf16`) slot buffers."""
+    """Preallocated persistent GDN `conv_state` + recurrent-state slot buffers (dense or block-32 `rec_codes`)."""
 
     def __init__(
         self,
@@ -717,16 +719,10 @@ class RollingDeltaSlotCache:
         )
         self.rec_codes: mx.array | None = None
         self.rec_scales: mx.array | None = None
+        self.rec_ef: mx.array | None = None
         self.rec_state: mx.array | None = None
-        if self.state_mode == "int8_blk32":
-            self.rec_codes = mx.zeros(
-                (self.b_slots, self.num_v_heads, self.head_v_dim, self.head_k_dim),
-                dtype=mx.int8,
-            )
-            self.rec_scales = mx.zeros(
-                (self.b_slots, self.num_v_heads, self.head_v_dim, self.head_k_dim // 32),
-                dtype=mx.bfloat16,
-            )
+        if self.state_mode in GDN_BLK32_STATE_MODES:
+            self.rec_codes, self.rec_scales, self.rec_ef = self._zero_blk32(self.b_slots)
         else:
             st_dt = mx.bfloat16 if self.state_mode == "bf16" else mx.float32
             self.rec_state = mx.zeros(
@@ -734,17 +730,41 @@ class RollingDeltaSlotCache:
                 dtype=st_dt,
             )
 
+    def _zero_blk32(self, n: int) -> tuple[mx.array, mx.array, mx.array | None]:
+        shape = (n, self.num_v_heads, self.head_v_dim)
+        return (
+            mx.zeros((*shape, self.head_k_dim), dtype=mx.int8),
+            mx.zeros((*shape, self.head_k_dim // 32), dtype=mx.bfloat16),
+            mx.zeros((*shape, self.head_k_dim // 4), dtype=mx.uint16) if self.state_mode == "int8_ef4" else None,
+        )
+
+    def _blk32_pools(self) -> tuple[mx.array, ...]:
+        assert self.rec_codes is not None and self.rec_scales is not None
+        if self.rec_ef is None:
+            return (self.rec_codes, self.rec_scales)
+        return (self.rec_codes, self.rec_scales, self.rec_ef)
+
+    def write_slots(self, slot_ids: mx.array, rec: mx.array | tuple[mx.array, ...]) -> None:
+        """Write per-slot recurrent state (`rec` in this cache's own layout) into `slot_ids` in-place."""
+        if isinstance(rec, tuple):
+            for pool, part in zip(self._blk32_pools(), rec):
+                pool[slot_ids] = part
+        else:
+            assert self.rec_state is not None
+            self.rec_state[slot_ids] = rec.astype(self.rec_state.dtype)
+
     def slice_for_slots(self, slot_ids: mx.array | Sequence[int]) -> DeltaSlotCache:
         """Materialize a `DeltaSlotCache` view for `slot_ids` to feed `GatedDeltaLayer` directly."""
         idx = slot_ids if isinstance(slot_ids, mx.array) else mx.array(slot_ids, dtype=mx.int32)
         conv = mx.take(self.conv_state, idx, axis=0)
-        if self.state_mode == "int8_blk32":
-            assert self.rec_codes is not None and self.rec_scales is not None
+        if self.state_mode in GDN_BLK32_STATE_MODES:
+            codes, scales, *ef = (mx.take(p, idx, axis=0) for p in self._blk32_pools())
             return DeltaSlotCache(
                 conv_state=conv,
-                state_mode="int8_blk32",
-                rec_codes=mx.take(self.rec_codes, idx, axis=0),
-                rec_scales=mx.take(self.rec_scales, idx, axis=0),
+                state_mode=self.state_mode,
+                rec_codes=codes,
+                rec_scales=scales,
+                rec_ef=ef[0] if ef else None,
             )
         assert self.rec_state is not None
         return DeltaSlotCache(
@@ -763,25 +783,20 @@ class RollingDeltaSlotCache:
         if sub_cache.conv_state is not None:
             self.conv_state[idx] = sub_cache.conv_state.astype(self.conv_state.dtype)
 
-        if self.state_mode == "int8_blk32":
-            assert self.rec_codes is not None and self.rec_scales is not None
-            if sub_cache.rec_codes is not None and sub_cache.rec_scales is not None:
-                self.rec_codes[idx] = sub_cache.rec_codes
-                self.rec_scales[idx] = sub_cache.rec_scales
-            elif sub_cache._rec_state is not None:
-                codes, scales = quantize_gdn_state_blk32(sub_cache._rec_state)
-                self.rec_codes[idx] = codes
-                self.rec_scales[idx] = scales
+        if self.state_mode in GDN_BLK32_STATE_MODES:
+            rec = sub_cache._raw_rec_snapshot()
+            if rec is None:
+                return
+            if not isinstance(rec, tuple):
+                rec = quantize_gdn_state_ef4(rec) if self.rec_ef is not None else quantize_gdn_state_blk32(rec)
+            elif self.rec_ef is not None and len(rec) < 3:
+                rec = (rec[0], rec[1], self._zero_blk32(int(rec[0].shape[0]))[2])
+            self.write_slots(idx, rec[: len(self._blk32_pools())])
             return
 
-        assert self.rec_state is not None
-        if sub_cache._rec_state is not None:
-            self.rec_state[idx] = sub_cache._rec_state.astype(self.rec_state.dtype)
-        elif sub_cache.rec_codes is not None and sub_cache.rec_scales is not None:
-            deq = dequantize_gdn_state_int8(
-                sub_cache.rec_codes, sub_cache.rec_scales, dtype=self.rec_state.dtype
-            )
-            self.rec_state[idx] = deq
+        dense = sub_cache.rec_state
+        if dense is not None:
+            self.write_slots(idx, dense)
 
     def reset_slots(self, slot_ids: mx.array | Sequence[int]) -> None:
         """Zero `conv_state` and recurrent state for freed/newly admitted `slot_ids`."""
@@ -792,19 +807,12 @@ class RollingDeltaSlotCache:
         self.conv_state[idx] = mx.zeros(
             (n, self.conv_depth, self.d_conv), dtype=self.conv_state.dtype
         )
-        if self.state_mode == "int8_blk32":
-            assert self.rec_codes is not None and self.rec_scales is not None
-            self.rec_codes[idx] = mx.zeros(
-                (n, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=mx.int8
-            )
-            self.rec_scales[idx] = mx.zeros(
-                (n, self.num_v_heads, self.head_v_dim, self.head_k_dim // 32), dtype=mx.bfloat16
-            )
+        if self.state_mode in GDN_BLK32_STATE_MODES:
+            self.write_slots(idx, tuple(z for z in self._zero_blk32(n) if z is not None))
         else:
             assert self.rec_state is not None
-            self.rec_state[idx] = mx.zeros(
-                (n, self.num_v_heads, self.head_v_dim, self.head_k_dim),
-                dtype=self.rec_state.dtype,
+            self.write_slots(
+                idx, mx.zeros((n, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=self.rec_state.dtype)
             )
 
 
@@ -901,7 +909,7 @@ class RollingHybridCache:
             head_k_dim=int(model.cfg.linear_key_head_dim),
         )
         self.layer_caches: list[RollingDeltaSlotCache | RollingKVCache] = []
-        for layer in model.layers:
+        for layer_idx, layer in enumerate(model.layers):
             if layer.is_linear:
                 la = layer.linear_attn
                 self.layer_caches.append(
@@ -912,7 +920,7 @@ class RollingHybridCache:
                         la.num_v_heads,
                         la.head_v_dim,
                         la.head_k_dim,
-                        gdn_state_mode=self.gdn_state_mode,
+                        gdn_state_mode=gdn_layer_state_mode(self.gdn_state_mode, layer_idx),
                     )
                 )
             else:
@@ -932,7 +940,7 @@ class RollingHybridCache:
             if isinstance(entry, RollingDeltaSlotCache):
                 arrs.append(entry.conv_state)
                 if entry.rec_codes is not None and entry.rec_scales is not None:
-                    arrs.extend((entry.rec_codes, entry.rec_scales))
+                    arrs.extend(entry._blk32_pools())
                 elif entry.rec_state is not None:
                     arrs.append(entry.rec_state)
             else:
@@ -1250,7 +1258,7 @@ def forward_hidden_rolling(
             # `scatter_from_subcache` (two full-state copies per layer per step: rolling decode took 2.3x the int8
             # time on 4B B=32, peak 17.4 GB). `FAST_QWEN3_USE_GDN_METAL=0` restores the old path.
             use_gdn_kernel = (
-                entry.state_mode == "int8_blk32"
+                entry.state_mode in GDN_BLK32_STATE_MODES
                 or (entry.state_mode in ("bf16", "fp32") and env_metal is not False)
                 or (env_metal is True)
             )
@@ -1305,28 +1313,21 @@ def forward_hidden_rolling(
                     slot_idx,
                     codes_pool=entry.rec_codes,
                     scales_pool=entry.rec_scales,
+                    ef_pool=entry.rec_ef,
                     state_pool=entry.rec_state,
                     state_mode=entry.state_mode,
                 )
                 if is_contig_full:
                     entry.conv_state = cs_new.astype(entry.conv_state.dtype)
-                    if entry.state_mode == "int8_blk32":
-                        assert isinstance(rec_new, tuple)
-                        entry.rec_codes, entry.rec_scales = rec_new
+                    if isinstance(rec_new, tuple):
+                        entry.rec_codes, entry.rec_scales = rec_new[0], rec_new[1]
+                        if len(rec_new) > 2:
+                            entry.rec_ef = rec_new[2]
                     else:
-                        assert not isinstance(rec_new, tuple)
                         entry.rec_state = rec_new
                 else:
                     entry.conv_state[slot_idx] = cs_new.astype(entry.conv_state.dtype)
-                    if entry.state_mode == "int8_blk32":
-                        assert isinstance(rec_new, tuple)
-                        assert entry.rec_codes is not None and entry.rec_scales is not None
-                        entry.rec_codes[slot_idx] = rec_new[0]
-                        entry.rec_scales[slot_idx] = rec_new[1]
-                    else:
-                        assert not isinstance(rec_new, tuple)
-                        assert entry.rec_state is not None
-                        entry.rec_state[slot_idx] = rec_new.astype(entry.rec_state.dtype)
+                    entry.write_slots(slot_idx, rec_new)
 
                 normed = la.norm(y_g, z).reshape(b_act, 1, la.value_dim)
                 delta = la.out_proj(normed)

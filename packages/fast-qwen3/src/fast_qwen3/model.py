@@ -26,9 +26,13 @@ from fast_shared.kv_quant import (
 
 from ._mpp_linear import install_qwen_mpp_linears
 from .gdn_kernels import (
+    GDN_BLK32_STATE_MODES,
+    dequantize_gdn_state,
     gdn_delta_update,
+    gdn_layer_state_mode,
     normalize_gdn_state_mode,
     quantize_gdn_state_blk32,
+    quantize_gdn_state_ef4,
     resolve_gdn_state_mode,
 )
 from .kernels import (
@@ -37,7 +41,6 @@ from .kernels import (
     apply_partial_rope_trig,
     build_additive_causal_mask,
     compute_gdn_gates,
-    dequantize_gdn_state_int8,
     detect_apple10_d256_force_fused,
     detect_rmsnorm_add_one,
     fused_sigmoid_attn_gate,
@@ -221,22 +224,20 @@ def _run_gdn_recurrence(
     v: mx.array,
     g: mx.array,
     beta: mx.array,
-    prev_rec: mx.array | tuple[mx.array, mx.array] | None,
+    prev_rec: mx.array | tuple[mx.array, ...] | None,
     *,
     state_mode: str,
-) -> tuple[mx.array, mx.array | tuple[mx.array, mx.array]]:
+) -> tuple[mx.array, mx.array | tuple[mx.array, ...]]:
     env_metal = _use_gdn_metal_override()
     use_gdn_kernel = (
-        state_mode == "int8_blk32"
+        state_mode in GDN_BLK32_STATE_MODES
         or (state_mode == "bf16" and env_metal is not False)
         or (env_metal is True)
     )
     if use_gdn_kernel:
         return gdn_delta_update(q, k, v, g, beta, prev_rec, state_mode=state_mode)
     if isinstance(prev_rec, tuple):
-        prev_dense: mx.array | None = dequantize_gdn_state_int8(
-            prev_rec[0], prev_rec[1], dtype=mx.float32
-        )
+        prev_dense: mx.array | None = dequantize_gdn_state(prev_rec, dtype=mx.float32)
     else:
         prev_dense = prev_rec
     y, new_rec = mx.fast.gated_delta_update(q, k, v, g, beta, prev_dense)
@@ -256,12 +257,14 @@ class DeltaSlotCache:
         state_mode: str = "fp32",
         rec_codes: mx.array | None = None,
         rec_scales: mx.array | None = None,
+        rec_ef: mx.array | None = None,
     ) -> None:
         self.conv_state = conv_state
         self.state_mode: str = normalize_gdn_state_mode(state_mode)
         self._rec_state: mx.array | None = None
         self.rec_codes: mx.array | None = None
         self.rec_scales: mx.array | None = None
+        self.rec_ef: mx.array | None = None
         self.record_verify_trace: bool = False
         self._verify_trace: (
             tuple[
@@ -271,80 +274,73 @@ class DeltaSlotCache:
                 mx.array,
                 mx.array,
                 mx.array,
-                mx.array | tuple[mx.array, mx.array] | None,
+                mx.array | tuple[mx.array, ...] | None,
             ]
             | None
         ) = None
         if rec_codes is not None and rec_scales is not None:
-            if self.state_mode == "int8_blk32":
-                self.rec_codes = rec_codes
-                self.rec_scales = rec_scales
-            else:
-                target_dt = mx.bfloat16 if self.state_mode == "bf16" else mx.float32
-                self._rec_state = dequantize_gdn_state_int8(rec_codes, rec_scales, dtype=target_dt)
+            self.rec_state = (rec_codes, rec_scales, rec_ef)
         elif rec_state is not None:
             self.rec_state = rec_state
 
     @property
     def rec_state(self) -> mx.array | None:
-        if self.state_mode == "int8_blk32" and self.rec_codes is not None and self.rec_scales is not None:
-            return dequantize_gdn_state_int8(self.rec_codes, self.rec_scales, dtype=mx.float32)
-        return self._rec_state
+        packed = self._raw_rec_snapshot()
+        if isinstance(packed, tuple):
+            return dequantize_gdn_state(packed, dtype=mx.float32)
+        return packed
 
     @rec_state.setter
-    def rec_state(self, value: mx.array | tuple[mx.array, mx.array] | None) -> None:
+    def rec_state(self, value: mx.array | tuple[mx.array | None, ...] | None) -> None:
+        mode = self.state_mode
         if value is None:
-            self._rec_state = None
-            self.rec_codes = None
-            self.rec_scales = None
+            self._store_rec_output(None)
             return
         if isinstance(value, tuple):
-            codes, scales = value
-            if self.state_mode == "int8_blk32":
-                self.rec_codes = codes
-                self.rec_scales = scales
-                self._rec_state = None
+            if mode == "int8_blk32":
+                self._store_rec_output((value[0], value[1]))
+            elif mode == "int8_ef4":
+                ef = value[2] if len(value) > 2 else None
+                if ef is None:
+                    ef = mx.zeros((*value[0].shape[:3], int(value[0].shape[3]) // 4), dtype=mx.uint16)
+                self._store_rec_output((value[0], value[1], ef))
             else:
-                target_dt = mx.bfloat16 if self.state_mode == "bf16" else mx.float32
-                self._rec_state = dequantize_gdn_state_int8(codes, scales, dtype=target_dt)
-                self.rec_codes = None
-                self.rec_scales = None
+                target_dt = mx.bfloat16 if mode == "bf16" else mx.float32
+                self._store_rec_output(dequantize_gdn_state(value, dtype=target_dt))
             return
         if (
-            self.state_mode == "int8_blk32"
+            mode in GDN_BLK32_STATE_MODES
             and value.ndim == 4
             and int(value.shape[-1]) >= 32
             and int(value.shape[-1]) % 32 == 0
         ):
-            self.rec_codes, self.rec_scales = quantize_gdn_state_blk32(value)
-            self._rec_state = None
+            self._store_rec_output(
+                quantize_gdn_state_ef4(value) if mode == "int8_ef4" else quantize_gdn_state_blk32(value)
+            )
+        elif mode == "bf16" and value.dtype != mx.bfloat16:
+            self._store_rec_output(value.astype(mx.bfloat16))
+        elif mode == "fp32" and value.dtype != mx.float32:
+            self._store_rec_output(value.astype(mx.float32))
         else:
-            if self.state_mode == "bf16" and value.dtype != mx.bfloat16:
-                self._rec_state = value.astype(mx.bfloat16)
-            elif self.state_mode == "fp32" and value.dtype != mx.float32:
-                self._rec_state = value.astype(mx.float32)
-            else:
-                self._rec_state = value
-            self.rec_codes = None
-            self.rec_scales = None
+            self._store_rec_output(value)
 
-    def _raw_rec_snapshot(self) -> mx.array | tuple[mx.array, mx.array] | None:
-        if self.state_mode == "int8_blk32" and self.rec_codes is not None and self.rec_scales is not None:
+    def _raw_rec_snapshot(self) -> mx.array | tuple[mx.array, ...] | None:
+        if self.state_mode in GDN_BLK32_STATE_MODES and self.rec_codes is not None and self.rec_scales is not None:
+            if self.rec_ef is not None:
+                return (self.rec_codes, self.rec_scales, self.rec_ef)
             return (self.rec_codes, self.rec_scales)
         return self._rec_state
 
-    def _store_rec_output(self, new_rec: mx.array | tuple[mx.array, mx.array] | None) -> None:
-        if new_rec is None:
-            self._rec_state = None
-            self.rec_codes = None
-            self.rec_scales = None
-        elif isinstance(new_rec, tuple):
-            self.rec_codes, self.rec_scales = new_rec
+    def _store_rec_output(self, new_rec: mx.array | tuple[mx.array, ...] | None) -> None:
+        if isinstance(new_rec, tuple):
+            self.rec_codes, self.rec_scales = new_rec[0], new_rec[1]
+            self.rec_ef = new_rec[2] if len(new_rec) > 2 else None
             self._rec_state = None
         else:
             self._rec_state = new_rec
             self.rec_codes = None
             self.rec_scales = None
+            self.rec_ef = None
 
     def clear_verify_trace(self) -> None:
         self._verify_trace = None
@@ -565,19 +561,17 @@ def snapshot_hybrid_cache(
     for entry in cache:
         if isinstance(entry, DeltaSlotCache):
             conv = mx.contiguous(entry.conv_state) if entry.conv_state is not None else None
-            if entry.state_mode == "int8_blk32" and entry.rec_codes is not None and entry.rec_scales is not None:
+            packed = entry._raw_rec_snapshot()
+            if isinstance(packed, tuple):
                 if compress_gdn_int8:
-                    codes = mx.contiguous(entry.rec_codes)
-                    scales = mx.contiguous(entry.rec_scales)
-                    if conv is not None:
-                        mx.eval(conv, codes, scales)
+                    arrs = [mx.contiguous(a) for a in packed]
+                    mx.eval(*([conv] if conv is not None else []), *arrs)
+                    if len(arrs) == 3:
+                        saved.append(("gdn_i8ef4", conv, *arrs))
                     else:
-                        mx.eval(codes, scales)
-                    saved.append(("gdn_i8", conv, codes, scales, mx.float32))
+                        saved.append(("gdn_i8", conv, *arrs, mx.float32))
                 else:
-                    rec = mx.contiguous(
-                        dequantize_gdn_state_int8(entry.rec_codes, entry.rec_scales, dtype=mx.float32)
-                    )
+                    rec = mx.contiguous(dequantize_gdn_state(packed, dtype=mx.float32))
                     if conv is not None:
                         mx.eval(conv, rec)
                     else:
@@ -631,42 +625,51 @@ def restore_hybrid_cache(
     b = max(1, int(batch_size))
     inferred_dk = 128
     for item in snapshot.layer_states:
-        if item[0] in ("gdn_i8", "gdn_raw"):
+        if item[0] in ("gdn_i8", "gdn_i8ef4", "gdn_raw"):
             inferred_dk = int(item[2].shape[-1])
             break
     restored: list[DeltaSlotCache | GrowingKVCache] = []
-    for item in snapshot.layer_states:
+    for layer_idx, item in enumerate(snapshot.layer_states):
         kind = item[0]
         if kind == "gdn_none":
             conv = item[1]
             c_b = mx.repeat(conv, b, axis=0) if (conv is not None and b > 1) else conv
-            eff_mode = resolve_gdn_state_mode(gdn_state_mode, batch_size=b, head_k_dim=inferred_dk)
+            eff_mode = gdn_layer_state_mode(
+                resolve_gdn_state_mode(gdn_state_mode, batch_size=b, head_k_dim=inferred_dk), layer_idx
+            )
             restored.append(DeltaSlotCache(conv_state=c_b, rec_state=None, state_mode=eff_mode))
-        elif kind == "gdn_i8":
-            _, conv, codes, scales, orig_dtype = item
-            dk_i = int(codes.shape[-1])
-            eff_mode = resolve_gdn_state_mode(gdn_state_mode, batch_size=b, head_k_dim=dk_i)
+        elif kind in ("gdn_i8", "gdn_i8ef4"):
+            conv, packed = item[1], (item[2], item[3], item[4] if kind == "gdn_i8ef4" else None)
+            orig_dtype = item[4] if kind == "gdn_i8" else mx.float32
+            dk_i = int(packed[0].shape[-1])
+            eff_mode = gdn_layer_state_mode(
+                resolve_gdn_state_mode(gdn_state_mode, batch_size=b, head_k_dim=dk_i), layer_idx
+            )
             c_b = mx.repeat(conv, b, axis=0) if (conv is not None and b > 1) else conv
-            if eff_mode == "int8_blk32":
-                codes_b = mx.repeat(codes, b, axis=0) if b > 1 else codes
-                scales_b = mx.repeat(scales, b, axis=0) if b > 1 else scales
+            if eff_mode in GDN_BLK32_STATE_MODES:
+                codes_b, scales_b, ef_b = (
+                    mx.repeat(a, b, axis=0) if (a is not None and b > 1) else a for a in packed
+                )
                 restored.append(
                     DeltaSlotCache(
                         conv_state=c_b,
-                        state_mode="int8_blk32",
+                        state_mode=eff_mode,
                         rec_codes=codes_b,
                         rec_scales=scales_b,
+                        rec_ef=ef_b,
                     )
                 )
             else:
                 target_dt = mx.bfloat16 if eff_mode == "bf16" else orig_dtype
-                rec1 = dequantize_gdn_state_int8(codes, scales, dtype=target_dt)
+                rec1 = dequantize_gdn_state(packed, dtype=target_dt)
                 r_b = mx.repeat(rec1, b, axis=0) if b > 1 else rec1
                 restored.append(DeltaSlotCache(conv_state=c_b, rec_state=r_b, state_mode=eff_mode))
         elif kind == "gdn_raw":
             _, conv, rec1 = item
             dk_i = int(rec1.shape[-1])
-            eff_mode = resolve_gdn_state_mode(gdn_state_mode, batch_size=b, head_k_dim=dk_i)
+            eff_mode = gdn_layer_state_mode(
+                resolve_gdn_state_mode(gdn_state_mode, batch_size=b, head_k_dim=dk_i), layer_idx
+            )
             c_b = mx.repeat(conv, b, axis=0) if (conv is not None and b > 1) else conv
             r_b = mx.repeat(rec1, b, axis=0) if b > 1 else rec1
             restored.append(DeltaSlotCache(conv_state=c_b, rec_state=r_b, state_mode=eff_mode))
@@ -716,10 +719,10 @@ def compact_hybrid_cache(
             if entry.conv_state is not None:
                 entry.conv_state = mx.take(entry.conv_state, idx_mx, axis=0)
                 to_eval.append(entry.conv_state)
-            if entry.state_mode == "int8_blk32" and entry.rec_codes is not None and entry.rec_scales is not None:
-                entry.rec_codes = mx.take(entry.rec_codes, idx_mx, axis=0)
-                entry.rec_scales = mx.take(entry.rec_scales, idx_mx, axis=0)
-                to_eval.extend([entry.rec_codes, entry.rec_scales])
+            packed = entry._raw_rec_snapshot()
+            if isinstance(packed, tuple):
+                entry._store_rec_output(tuple(mx.take(a, idx_mx, axis=0) for a in packed))
+                to_eval.extend(a for a in (entry.rec_codes, entry.rec_scales, entry.rec_ef) if a is not None)
             elif entry._rec_state is not None:
                 entry._rec_state = mx.take(entry._rec_state, idx_mx, axis=0)
                 to_eval.append(entry._rec_state)
@@ -1776,10 +1779,10 @@ class FastQwen3Model(nn.Module):
             head_k_dim=int(self.cfg.linear_key_head_dim),
         )
         return [
-            DeltaSlotCache(state_mode=resolved_gdn)
+            DeltaSlotCache(state_mode=gdn_layer_state_mode(resolved_gdn, layer_idx))
             if layer.is_linear
             else GrowingKVCache(step=kv_step, kv_i8=kv_i8)
-            for layer in self.layers
+            for layer_idx, layer in enumerate(self.layers)
         ]
 
     def precompute_rope_trig(self, pos_2d: mx.array) -> tuple[mx.array, mx.array]:

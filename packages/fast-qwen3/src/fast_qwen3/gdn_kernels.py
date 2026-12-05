@@ -1,4 +1,10 @@
-"""Threadgroup-staged `GdnDecodeShared` Metal kernels (`FP32`/`BF16`/`INT8 block-32`) and pure-MLX fallback."""
+"""Threadgroup-staged `GdnDecodeShared` Metal kernels (`FP32`/`BF16`/`INT8 block-32`/`INT8+EF4`) and pure-MLX fallback.
+
+`int8_ef4` is opt-in: block-32 `INT8` codes and `BF16` scales identical to `int8_blk32`, plus the quantization
+residual of each element stored as a signed 4-bit nibble in units of `scale / 14` (4 nibbles per `uint16`,
+`0.5 B/elem`, no extra scale arrays). The residual is added back (times `GDN_EF4_DECAY`) when the state is loaded,
+so the recurrence sees roughly 12-bit state. Layer 0 stays `fp32` (`gdn_layer_state_mode`).
+"""
 
 from __future__ import annotations
 
@@ -6,12 +12,14 @@ import os
 from typing import Any
 
 import mlx.core as mx
+import numpy as np
 
 from fast_shared.hw_check import host_phys_memory_gib
 
 from .kernels import dequantize_gdn_state_int8
 
-VALID_GDN_STATE_MODES: tuple[str, ...] = ("fp32", "bf16", "int8_blk32")
+VALID_GDN_STATE_MODES: tuple[str, ...] = ("fp32", "bf16", "int8_blk32", "int8_ef4")
+GDN_BLK32_STATE_MODES: tuple[str, ...] = ("int8_blk32", "int8_ef4")
 
 _STATE_MODE_ALIASES: dict[str, str] = {
     "fp32": "fp32",
@@ -21,7 +29,13 @@ _STATE_MODE_ALIASES: dict[str, str] = {
     "int8_blk32": "int8_blk32",
     "int8": "int8_blk32",
     "i8": "int8_blk32",
+    "int8_ef4": "int8_ef4",
+    "i8_ef4": "int8_ef4",
 }
+
+GDN_EF4_DECAY = 0.95
+# fp32 value of one residual nibble step times the decay; the Metal kernels embed this exact constant.
+_EF4_STEP = float(np.float32(GDN_EF4_DECAY) / np.float32(14.0))
 
 
 def _host_phys_memory_gb() -> float:
@@ -29,7 +43,7 @@ def _host_phys_memory_gb() -> float:
 
 
 def normalize_gdn_state_mode(mode: str) -> str:
-    """Normalize a canonical GDN live-state storage mode (`'fp32'`, `'bf16'`, or `'int8_blk32'`)."""
+    """Normalize a canonical GDN live-state storage mode (`'fp32'`, `'bf16'`, `'int8_blk32'`, or `'int8_ef4'`)."""
     key = str(mode).strip().lower()
     norm = _STATE_MODE_ALIASES.get(key)
     if norm is None:
@@ -56,7 +70,7 @@ def resolve_gdn_state_mode(
         env_raw = os.environ.get("FAST_QWEN3_GDN_STATE_MODE", "").strip()
         if env_raw and env_raw.lower() != "auto":
             chosen = normalize_gdn_state_mode(env_raw)
-            if chosen == "int8_blk32" and not blk32_ok:
+            if chosen in GDN_BLK32_STATE_MODES and not blk32_ok:
                 return "bf16" if metal_ok else "fp32"
             return chosen
         eff_host_gb = _host_phys_memory_gb() if host_gb is None else float(host_gb)
@@ -68,22 +82,27 @@ def resolve_gdn_state_mode(
         return "fp32"
 
     chosen = normalize_gdn_state_mode(raw)
-    if chosen == "int8_blk32" and not blk32_ok:
+    if chosen in GDN_BLK32_STATE_MODES and not blk32_ok:
         return "bf16" if metal_ok else "fp32"
     return chosen
 
 
-def quantize_gdn_state_blk32(state: mx.array) -> tuple[mx.array, mx.array]:
-    """Compress `[B, Hv, Dv, Dk]` GDN state into block-32 symmetric `INT8` + `BF16` scales with `NaN`/`Inf` guard."""
+def gdn_layer_state_mode(mode: str, layer_idx: int) -> str:
+    """Per-layer storage mode: `int8_ef4` keeps model layer 0 in `fp32` (its drift feeds every later layer)."""
+    return "fp32" if mode == "int8_ef4" and int(layer_idx) == 0 else mode
+
+
+def _quantize_blk32(state: mx.array, *, ef4: bool) -> tuple[mx.array, ...]:
     st = state.astype(mx.float32)
     b_sz, hv, dv, dk = (int(d) for d in st.shape)
     if dk < 32 or (dk % 32) != 0:
-        raise ValueError(f"GDN Dk must be >= 32 and divisible by 32 for int8_blk32, got {dk}")
+        raise ValueError(f"GDN Dk must be >= 32 and divisible by 32 for block-32 state, got {dk}")
     if st.size == 0:
-        return (
+        empty: tuple[mx.array, ...] = (
             mx.zeros((b_sz, hv, dv, dk), dtype=mx.int8),
             mx.zeros((b_sz, hv, dv, dk // 32), dtype=mx.bfloat16),
         )
+        return (*empty, mx.zeros((b_sz, hv, dv, dk // 4), dtype=mx.uint16)) if ef4 else empty
     blocks = st.reshape(b_sz, hv, dv, dk // 32, 32)
     finite_blk = mx.all(mx.isfinite(blocks), axis=-1)
     amax = mx.max(mx.abs(mx.where(finite_blk[..., None], blocks, 0.0)), axis=-1)
@@ -94,11 +113,267 @@ def quantize_gdn_state_blk32(state: mx.array) -> tuple[mx.array, mx.array]:
     ok = finite_blk[..., None] & (sc_f32 > 0.0)
     denom = mx.where(ok, sc_f32, 1.0)
     scaled = mx.where(ok, blocks / denom, 0.0)
-    codes = mx.clip(mx.round(scaled), -127.0, 127.0).astype(mx.int8).reshape(b_sz, hv, dv, dk)
+    q = mx.clip(mx.round(scaled), -127.0, 127.0)
+    codes = q.astype(mx.int8).reshape(b_sz, hv, dv, dk)
+    if not ef4:
+        return codes, scales
+    # Residual in units of scale/14 lies in [-7, 7] (|scaled - q| <= 0.5); nibble 0 is reserved for "no residual".
+    nib = mx.where(ok, mx.clip(mx.round((scaled - q) * 14.0), -7.0, 7.0) + 8.0, 0.0).astype(mx.uint32)
+    quads = nib.reshape(b_sz, hv, dv, dk // 4, 4)
+    packed = quads[..., 0] | (quads[..., 1] << 4) | (quads[..., 2] << 8) | (quads[..., 3] << 12)
+    return codes, scales, packed.astype(mx.uint16)
+
+
+def quantize_gdn_state_blk32(state: mx.array) -> tuple[mx.array, mx.array]:
+    """Compress `[B, Hv, Dv, Dk]` GDN state into block-32 symmetric `INT8` + `BF16` scales with `NaN`/`Inf` guard."""
+    codes, scales = _quantize_blk32(state, ef4=False)
     return codes, scales
 
 
-def _make_gdn_decode_shared_kernel(*, segmented: bool = False, state_i8: bool = False):
+def quantize_gdn_state_ef4(state: mx.array) -> tuple[mx.array, mx.array, mx.array]:
+    """`quantize_gdn_state_blk32` codes/scales plus the packed 4-bit residual (`[B, Hv, Dv, Dk // 4]` `uint16`)."""
+    codes, scales, ef = _quantize_blk32(state, ef4=True)
+    return codes, scales, ef
+
+
+def dequantize_gdn_state_ef4(
+    codes: mx.array,
+    scales: mx.array,
+    ef: mx.array,
+    *,
+    dtype: mx.Dtype = mx.float32,
+) -> mx.array:
+    """Restore `[B, Hv, Dv, Dk]` state as `(code + nibble * GDN_EF4_DECAY / 14) * scale`, matching the kernels."""
+    b_sz, hv, dv, dk = (int(d) for d in codes.shape)
+    u = ef.astype(mx.uint32)
+    nib = mx.stack([u & 0xF, (u >> 4) & 0xF, (u >> 8) & 0xF, (u >> 12) & 0xF], axis=-1).astype(mx.int32)
+    resid = mx.where(nib == 0, 0, nib - 8).astype(mx.float32).reshape(b_sz, hv, dv, dk // 32, 32)
+    c_blk = codes.astype(mx.float32).reshape(b_sz, hv, dv, dk // 32, 32)
+    step = mx.array(_EF4_STEP, dtype=mx.float32)
+    vals = (c_blk + resid * step) * scales.astype(mx.float32)[..., None]
+    return vals.reshape(b_sz, hv, dv, dk).astype(dtype)
+
+
+def dequantize_gdn_state(state: tuple[Any, ...], *, dtype: mx.Dtype = mx.float32) -> mx.array:
+    """Dense view of a block-32 `(codes, scales)` or `(codes, scales, ef4)` state tuple."""
+    if len(state) > 2 and state[2] is not None:
+        return dequantize_gdn_state_ef4(state[0], state[1], state[2], dtype=dtype)
+    return dequantize_gdn_state_int8(state[0], state[1], dtype=dtype)
+
+
+def _blk32_state(
+    state: mx.array | tuple[Any, ...] | None,
+    shape: tuple[int, int, int, int],
+    *,
+    ef4: bool,
+) -> tuple[mx.array, ...]:
+    """Coerce `None` / dense / `(codes, scales[, ef4])` state into kernel-ready block-32 arrays for one mode."""
+    b_sz, hv, dv, dk = shape
+    if state is not None and not isinstance(state, tuple):
+        return quantize_gdn_state_ef4(state) if ef4 else quantize_gdn_state_blk32(state)
+    if state is None:
+        codes = mx.zeros((b_sz, hv, dv, dk), dtype=mx.int8)
+        scales = mx.zeros((b_sz, hv, dv, dk // 32), dtype=mx.bfloat16)
+        ef = None
+    else:
+        codes = state[0] if state[0].dtype == mx.int8 else state[0].astype(mx.int8)
+        scales = state[1] if state[1].dtype == mx.bfloat16 else state[1].astype(mx.bfloat16)
+        ef = state[2] if len(state) > 2 else None
+    if not ef4:
+        return codes, scales
+    if ef is None:
+        ef = mx.zeros((*codes.shape[:3], int(codes.shape[3]) // 4), dtype=mx.uint16)
+    return codes, scales, ef
+
+
+_STATE_IO_DENSE_LOAD = """
+        if (rdv < Dv) {
+          auto rs = @IN@ + (@ROW@ * Dv + rdv) * Dk;
+          #pragma unroll
+          for (int pb = 0; pb < kQuads; ++pb) {
+            int d0 = pb * 32 + int(lane_in_row) * 4;
+            st[pb] = float4(
+                static_cast<float>(rs[d0 + 0]),
+                static_cast<float>(rs[d0 + 1]),
+                static_cast<float>(rs[d0 + 2]),
+                static_cast<float>(rs[d0 + 3]));
+          }
+        } else {
+          #pragma unroll
+          for (int pb = 0; pb < kQuads; ++pb) {
+            st[pb] = float4(0.0f);
+          }
+        }
+        """
+
+_STATE_IO_DENSE_STORE = """
+        if (rdv < Dv) {
+          auto ws = state_out + (size_t(n) * Dv + rdv) * Dk;
+          #pragma unroll
+          for (int pb = 0; pb < kQuads; ++pb) {
+            int d0 = pb * 32 + int(lane_in_row) * 4;
+            float4 v4 = st[pb];
+            ws[d0 + 0] = static_cast<StT>(v4.x);
+            ws[d0 + 1] = static_cast<StT>(v4.y);
+            ws[d0 + 2] = static_cast<StT>(v4.z);
+            ws[d0 + 3] = static_cast<StT>(v4.w);
+          }
+        }
+        """
+
+_STATE_IO_BLK32_LOAD = """
+        if (rdv < Dv) {
+          auto rc = @CODES@ + (@ROW@ * Dv + rdv) * Dk;
+          auto rs = @SCALES@ + (@ROW@ * Dv + rdv) * kQuads;@EF_PTR@
+          #pragma unroll
+          for (int pb = 0; pb < kQuads; ++pb) {
+            bfloat sc_bf = rs[pb];
+            ushort sc_bits = as_type<ushort>(sc_bf);
+            bool sc_finite = (sc_bits & 0x7f80u) < 0x7f80u;
+            int d0 = pb * 32 + int(lane_in_row) * 4;
+            if (sc_finite) {
+              float sc = float(sc_bf);@ST_FROM_CODES@
+            } else {
+              st[pb] = float4(as_type<float>(0x7fc00000u));
+            }
+          }
+        } else {
+          #pragma unroll
+          for (int pb = 0; pb < kQuads; ++pb) {
+            st[pb] = float4(0.0f);
+          }
+        }
+        """
+
+_STATE_IO_BLK32_STORE = """
+        if (rdv < Dv) {
+          auto wc = state_codes_out + (size_t(n) * Dv + rdv) * Dk;
+          auto ws = state_scales_out + (size_t(n) * Dv + rdv) * kQuads;@EF_PTR@
+          #pragma unroll
+          for (int pb = 0; pb < kQuads; ++pb) {
+            float4 v4 = st[pb];
+            uint m0 = as_type<uint>(v4.x) & 0x7fffffffu;
+            uint m1 = as_type<uint>(v4.y) & 0x7fffffffu;
+            uint m2 = as_type<uint>(v4.z) & 0x7fffffffu;
+            uint m3 = as_type<uint>(v4.w) & 0x7fffffffu;
+            uint mag = max(max(m0, m1), max(m2, m3));
+            mag = max(mag, simd_shuffle_xor(mag, 1));
+            mag = max(mag, simd_shuffle_xor(mag, 2));
+            mag = max(mag, simd_shuffle_xor(mag, 4));
+            bfloat sc_bf = (mag < 0x7f800000u)
+                ? bfloat(as_type<float>(mag) * (1.0f / 127.0f))
+                : as_type<bfloat>(ushort(0x7fc0));
+            if (lane_in_row == 0) {
+              ws[pb] = sc_bf;
+            }
+            float sc_f = float(sc_bf);
+            bool ok = (mag < 0x7f800000u) && (sc_f > 0.0f);
+            int d0 = pb * 32 + int(lane_in_row) * 4;
+            if (ok) {@CODES_FROM_ST@
+            } else {
+              wc[d0 + 0] = static_cast<int8_t>(0);
+              wc[d0 + 1] = static_cast<int8_t>(0);
+              wc[d0 + 2] = static_cast<int8_t>(0);
+              wc[d0 + 3] = static_cast<int8_t>(0);@EF_ZERO@
+            }
+          }
+        }
+        """
+
+_I8_ST_FROM_CODES = """
+              st[pb] = float4(
+                  static_cast<float>(rc[d0 + 0]) * sc,
+                  static_cast<float>(rc[d0 + 1]) * sc,
+                  static_cast<float>(rc[d0 + 2]) * sc,
+                  static_cast<float>(rc[d0 + 3]) * sc);"""
+
+_EF4_ST_FROM_CODES = """
+              ushort ef_u = re[pb * 8 + int(lane_in_row)];
+              int e0 = int(ef_u & 0xFu);
+              int e1 = int((ef_u >> 4) & 0xFu);
+              int e2 = int((ef_u >> 8) & 0xFu);
+              int e3 = int((ef_u >> 12) & 0xFu);
+              float4 r4 = float4(
+                  e0 ? float(e0 - 8) : 0.0f,
+                  e1 ? float(e1 - 8) : 0.0f,
+                  e2 ? float(e2 - 8) : 0.0f,
+                  e3 ? float(e3 - 8) : 0.0f);
+              float4 c4 = float4(
+                  static_cast<float>(rc[d0 + 0]),
+                  static_cast<float>(rc[d0 + 1]),
+                  static_cast<float>(rc[d0 + 2]),
+                  static_cast<float>(rc[d0 + 3]));
+              st[pb] = (c4 + r4 * kEfStep) * sc;"""
+
+_I8_CODES_FROM_ST = """
+              wc[d0 + 0] = static_cast<int8_t>(clamp(precise::rint(precise::divide(v4.x, sc_f)), -127.0f, 127.0f));
+              wc[d0 + 1] = static_cast<int8_t>(clamp(precise::rint(precise::divide(v4.y, sc_f)), -127.0f, 127.0f));
+              wc[d0 + 2] = static_cast<int8_t>(clamp(precise::rint(precise::divide(v4.z, sc_f)), -127.0f, 127.0f));
+              wc[d0 + 3] = static_cast<int8_t>(clamp(precise::rint(precise::divide(v4.w, sc_f)), -127.0f, 127.0f));"""
+
+_EF4_CODES_FROM_ST = """
+              float s0 = precise::divide(v4.x, sc_f);
+              float s1 = precise::divide(v4.y, sc_f);
+              float s2 = precise::divide(v4.z, sc_f);
+              float s3 = precise::divide(v4.w, sc_f);
+              float q0 = clamp(precise::rint(s0), -127.0f, 127.0f);
+              float q1 = clamp(precise::rint(s1), -127.0f, 127.0f);
+              float q2 = clamp(precise::rint(s2), -127.0f, 127.0f);
+              float q3 = clamp(precise::rint(s3), -127.0f, 127.0f);
+              wc[d0 + 0] = static_cast<int8_t>(q0);
+              wc[d0 + 1] = static_cast<int8_t>(q1);
+              wc[d0 + 2] = static_cast<int8_t>(q2);
+              wc[d0 + 3] = static_cast<int8_t>(q3);
+              int n0 = int(clamp(precise::rint((s0 - q0) * 14.0f), -7.0f, 7.0f)) + 8;
+              int n1 = int(clamp(precise::rint((s1 - q1) * 14.0f), -7.0f, 7.0f)) + 8;
+              int n2 = int(clamp(precise::rint((s2 - q2) * 14.0f), -7.0f, 7.0f)) + 8;
+              int n3 = int(clamp(precise::rint((s3 - q3) * 14.0f), -7.0f, 7.0f)) + 8;
+              we[pb * 8 + int(lane_in_row)] = ushort(n0 | (n1 << 4) | (n2 << 8) | (n3 << 12));"""
+
+
+def _gdn_state_io(state: str, *, suffix: str, row: str) -> tuple[str, str, list[str], list[str]]:
+    """Metal `(load, store, input_names, output_names)` for one state layout (`dense` / `i8` / `i8_ef4`).
+
+    `suffix` names the state inputs (`_in` in-place, `_pool` slot-indexed); `row` is the flat `batch * Hv + head`
+    index the state is read from. The store always writes row `n` of the outputs.
+    """
+    if state == "dense":
+        load = _STATE_IO_DENSE_LOAD.replace("@IN@", f"state{suffix}").replace("@ROW@", row)
+        return load, _STATE_IO_DENSE_STORE, [f"state{suffix}"], ["state_out"]
+    ef4 = state == "i8_ef4"
+    if not ef4 and state != "i8":
+        raise ValueError(f"Unknown GDN kernel state layout {state!r}")
+    ef_in = f"state_ef{suffix}"
+    load = (
+        _STATE_IO_BLK32_LOAD.replace("@CODES@", f"state_codes{suffix}")
+        .replace("@SCALES@", f"state_scales{suffix}")
+        .replace("@ROW@", row)
+        .replace(
+            "@EF_PTR@",
+            f"\n          auto re = {ef_in} + ({row} * Dv + rdv) * (kQuads * 8);"
+            f"\n          constexpr float kEfStep = {_EF4_STEP:.9g}f;"
+            if ef4
+            else "",
+        )
+        .replace("@ST_FROM_CODES@", _EF4_ST_FROM_CODES if ef4 else _I8_ST_FROM_CODES)
+    )
+    store = (
+        _STATE_IO_BLK32_STORE.replace(
+            "@EF_PTR@",
+            "\n          auto we = state_ef_out + (size_t(n) * Dv + rdv) * (kQuads * 8);" if ef4 else "",
+        )
+        .replace("@CODES_FROM_ST@", _EF4_CODES_FROM_ST if ef4 else _I8_CODES_FROM_ST)
+        .replace("@EF_ZERO@", "\n              we[pb * 8 + int(lane_in_row)] = ushort(0);" if ef4 else "")
+    )
+    inputs = [f"state_codes{suffix}", f"state_scales{suffix}"] + ([ef_in] if ef4 else [])
+    outputs = ["state_codes_out", "state_scales_out"] + (["state_ef_out"] if ef4 else [])
+    return load, store, inputs, outputs
+
+
+_STATE_KERNEL_SUFFIX: dict[str, str] = {"dense": "", "i8": "_i8", "i8_ef4": "_i8_ef4"}
+
+
+def _make_gdn_decode_shared_kernel(*, segmented: bool = False, state: str = "dense"):
     """Build threadgroup-staged `GdnDecodeShared` Metal kernel (`128` threads, `TG_DV=16`, `FP32` `g`)."""
     if not mx.metal.is_available():
         return None
@@ -129,113 +404,12 @@ def _make_gdn_decode_shared_kernel(*, segmented: bool = False, state_i8: bool = 
         else "{"
     )
 
-    if state_i8:
-        state_load_block = """
-        if (rdv < Dv) {
-          auto rc = state_codes_in + (size_t(n) * Dv + rdv) * Dk;
-          auto rs = state_scales_in + (size_t(n) * Dv + rdv) * kQuads;
-          #pragma unroll
-          for (int pb = 0; pb < kQuads; ++pb) {
-            bfloat sc_bf = rs[pb];
-            ushort sc_bits = as_type<ushort>(sc_bf);
-            bool sc_finite = (sc_bits & 0x7f80u) < 0x7f80u;
-            int d0 = pb * 32 + int(lane_in_row) * 4;
-            if (sc_finite) {
-              float sc = float(sc_bf);
-              st[pb] = float4(
-                  static_cast<float>(rc[d0 + 0]) * sc,
-                  static_cast<float>(rc[d0 + 1]) * sc,
-                  static_cast<float>(rc[d0 + 2]) * sc,
-                  static_cast<float>(rc[d0 + 3]) * sc);
-            } else {
-              st[pb] = float4(as_type<float>(0x7fc00000u));
-            }
-          }
-        } else {
-          #pragma unroll
-          for (int pb = 0; pb < kQuads; ++pb) {
-            st[pb] = float4(0.0f);
-          }
-        }
-        """
-        state_store_block = """
-        if (rdv < Dv) {
-          auto wc = state_codes_out + (size_t(n) * Dv + rdv) * Dk;
-          auto ws = state_scales_out + (size_t(n) * Dv + rdv) * kQuads;
-          #pragma unroll
-          for (int pb = 0; pb < kQuads; ++pb) {
-            float4 v4 = st[pb];
-            uint m0 = as_type<uint>(v4.x) & 0x7fffffffu;
-            uint m1 = as_type<uint>(v4.y) & 0x7fffffffu;
-            uint m2 = as_type<uint>(v4.z) & 0x7fffffffu;
-            uint m3 = as_type<uint>(v4.w) & 0x7fffffffu;
-            uint mag = max(max(m0, m1), max(m2, m3));
-            mag = max(mag, simd_shuffle_xor(mag, 1));
-            mag = max(mag, simd_shuffle_xor(mag, 2));
-            mag = max(mag, simd_shuffle_xor(mag, 4));
-            bfloat sc_bf = (mag < 0x7f800000u)
-                ? bfloat(as_type<float>(mag) * (1.0f / 127.0f))
-                : as_type<bfloat>(ushort(0x7fc0));
-            if (lane_in_row == 0) {
-              ws[pb] = sc_bf;
-            }
-            float sc_f = float(sc_bf);
-            bool ok = (mag < 0x7f800000u) && (sc_f > 0.0f);
-            int d0 = pb * 32 + int(lane_in_row) * 4;
-            if (ok) {
-              wc[d0 + 0] = static_cast<int8_t>(clamp(precise::rint(precise::divide(v4.x, sc_f)), -127.0f, 127.0f));
-              wc[d0 + 1] = static_cast<int8_t>(clamp(precise::rint(precise::divide(v4.y, sc_f)), -127.0f, 127.0f));
-              wc[d0 + 2] = static_cast<int8_t>(clamp(precise::rint(precise::divide(v4.z, sc_f)), -127.0f, 127.0f));
-              wc[d0 + 3] = static_cast<int8_t>(clamp(precise::rint(precise::divide(v4.w, sc_f)), -127.0f, 127.0f));
-            } else {
-              wc[d0 + 0] = static_cast<int8_t>(0);
-              wc[d0 + 1] = static_cast<int8_t>(0);
-              wc[d0 + 2] = static_cast<int8_t>(0);
-              wc[d0 + 3] = static_cast<int8_t>(0);
-            }
-          }
-        }
-        """
-        input_names = ["q", "k", "v", "g", "beta", "state_codes_in", "state_scales_in", "T_arr"]
-        output_names = ["y", "state_codes_out", "state_scales_out"]
-        kname = f"fast_qwen3_gdn_decode_shared{'_seg' if segmented else ''}_i8"
-    else:
-        state_load_block = """
-        if (rdv < Dv) {
-          auto rs = state_in + (size_t(n) * Dv + rdv) * Dk;
-          #pragma unroll
-          for (int pb = 0; pb < kQuads; ++pb) {
-            int d0 = pb * 32 + int(lane_in_row) * 4;
-            st[pb] = float4(
-                static_cast<float>(rs[d0 + 0]),
-                static_cast<float>(rs[d0 + 1]),
-                static_cast<float>(rs[d0 + 2]),
-                static_cast<float>(rs[d0 + 3]));
-          }
-        } else {
-          #pragma unroll
-          for (int pb = 0; pb < kQuads; ++pb) {
-            st[pb] = float4(0.0f);
-          }
-        }
-        """
-        state_store_block = """
-        if (rdv < Dv) {
-          auto ws = state_out + (size_t(n) * Dv + rdv) * Dk;
-          #pragma unroll
-          for (int pb = 0; pb < kQuads; ++pb) {
-            int d0 = pb * 32 + int(lane_in_row) * 4;
-            float4 v4 = st[pb];
-            ws[d0 + 0] = static_cast<StT>(v4.x);
-            ws[d0 + 1] = static_cast<StT>(v4.y);
-            ws[d0 + 2] = static_cast<StT>(v4.z);
-            ws[d0 + 3] = static_cast<StT>(v4.w);
-          }
-        }
-        """
-        input_names = ["q", "k", "v", "g", "beta", "state_in", "T_arr"]
-        output_names = ["y", "state_out"]
-        kname = f"fast_qwen3_gdn_decode_shared{'_seg' if segmented else ''}"
+    state_load_block, state_store_block, state_inputs, state_outputs = _gdn_state_io(
+        state, suffix="_in", row="size_t(n)"
+    )
+    input_names = ["q", "k", "v", "g", "beta", *state_inputs, "T_arr"]
+    output_names = ["y", *state_outputs]
+    kname = f"fast_qwen3_gdn_decode_shared{'_seg' if segmented else ''}{_STATE_KERNEL_SUFFIX[state]}"
 
     if segmented:
         input_names.append("flags")
@@ -399,10 +573,11 @@ def _make_gdn_decode_shared_kernel(*, segmented: bool = False, state_i8: bool = 
     )
 
 
-_GDN_DECODE_SHARED = _make_gdn_decode_shared_kernel(segmented=False, state_i8=False)
-_GDN_DECODE_SHARED_SEG = _make_gdn_decode_shared_kernel(segmented=True, state_i8=False)
-_GDN_DECODE_SHARED_I8 = _make_gdn_decode_shared_kernel(segmented=False, state_i8=True)
-_GDN_DECODE_SHARED_SEG_I8 = _make_gdn_decode_shared_kernel(segmented=True, state_i8=True)
+_GDN_DECODE_SHARED: dict[tuple[bool, str], Any] = {
+    (seg, st): _make_gdn_decode_shared_kernel(segmented=seg, state=st)
+    for seg in (False, True)
+    for st in ("dense", "i8", "i8_ef4")
+}
 
 
 @mx.compile
@@ -435,32 +610,21 @@ def _gdn_step_ops(
     return y_t.astype(q_t.dtype), state
 
 
-def _format_empty_state(
+def _state_for_mode(
     b: int,
     hv: int,
     dv: int,
     dk: int,
-    state: mx.array | tuple[mx.array, mx.array] | None,
+    state: mx.array | tuple[mx.array, ...] | None,
     mode: str,
-) -> mx.array | tuple[mx.array, mx.array]:
-    if mode == "int8_blk32" and dk >= 32 and (dk % 32 == 0):
-        if state is None:
-            return (
-                mx.zeros((b, hv, dv, dk), dtype=mx.int8),
-                mx.zeros((b, hv, dv, dk // 32), dtype=mx.bfloat16),
-            )
-        if isinstance(state, tuple):
-            c, s = state
-            return (
-                c if c.dtype == mx.int8 else c.astype(mx.int8),
-                s if s.dtype == mx.bfloat16 else s.astype(mx.bfloat16),
-            )
-        return quantize_gdn_state_blk32(state)
+) -> mx.array | tuple[mx.array, ...]:
+    if mode in GDN_BLK32_STATE_MODES and dk >= 32 and (dk % 32 == 0):
+        return _blk32_state(state, (b, hv, dv, dk), ef4=mode == "int8_ef4")
     target_dt = mx.bfloat16 if mode == "bf16" else mx.float32
     if state is None:
         return mx.zeros((b, hv, dv, dk), dtype=target_dt)
     if isinstance(state, tuple):
-        return dequantize_gdn_state_int8(state[0], state[1], dtype=target_dt)
+        return dequantize_gdn_state(state, dtype=target_dt)
     return state if state.dtype == target_dt else state.astype(target_dt)
 
 
@@ -470,11 +634,11 @@ def gated_delta_update_fallback(
     v: mx.array,
     g: mx.array,
     beta: mx.array,
-    state: mx.array | tuple[mx.array, mx.array] | None = None,
+    state: mx.array | tuple[mx.array, ...] | None = None,
     mask: mx.array | None = None,
     *,
     state_mode: str = "fp32",
-) -> tuple[mx.array, mx.array | tuple[mx.array, mx.array]]:
+) -> tuple[mx.array, mx.array | tuple[mx.array, ...]]:
     """Pure-MLX FP32-recurrence fallback for GatedDeltaNet when Metal is unavailable or `Dk % 32 != 0`."""
     mode = normalize_gdn_state_mode(state_mode)
     if g.ndim == 4 and int(g.shape[-1]) == 1:
@@ -487,14 +651,14 @@ def gated_delta_update_fallback(
     in_dtype = q.dtype
 
     if t_len == 0 or b_sz == 0:
-        return mx.zeros((b_sz, t_len, hv, dv), dtype=in_dtype), _format_empty_state(
+        return mx.zeros((b_sz, t_len, hv, dv), dtype=in_dtype), _state_for_mode(
             b_sz, hv, dv, dk, state, mode
         )
 
     if state is None:
         st_f32 = mx.zeros((b_sz, hv, dv, dk), dtype=mx.float32)
     elif isinstance(state, tuple):
-        st_f32 = dequantize_gdn_state_int8(state[0], state[1], dtype=mx.float32)
+        st_f32 = dequantize_gdn_state(state, dtype=mx.float32)
     else:
         st_f32 = state.astype(mx.float32)
 
@@ -520,8 +684,8 @@ def gated_delta_update_fallback(
         ys.append(y_t)
     y_out = mx.stack(ys, axis=1)
 
-    if mode == "int8_blk32" and dk >= 32 and (dk % 32 == 0):
-        return y_out, quantize_gdn_state_blk32(st_f32)
+    if mode in GDN_BLK32_STATE_MODES and dk >= 32 and (dk % 32 == 0):
+        return y_out, _blk32_state(st_f32, (b_sz, hv, dv, dk), ef4=mode == "int8_ef4")
     if mode == "bf16":
         return y_out, st_f32.astype(mx.bfloat16)
     return y_out, st_f32
@@ -557,126 +721,22 @@ def _select_tile_rows(t_len: int, dk: int, in_dtype: mx.Dtype) -> int:
     return _effective_gdn_tile_rows(dk, in_dtype, min(16, int(t_len)))
 
 
-_GDN_SLOT_KERNELS: dict[bool, Any] = {}
+_GDN_SLOT_KERNELS: dict[str, Any] = {}
 _FUSED_PRE_KERN: Any | None = None
 
 
-def _get_gdn_slot_kernel(*, state_i8: bool) -> Any:
-    """Lazily compile slot-indexed `GdnDecodeShared` Metal kernel (`state_i8=True/False`)."""
-    cached = _GDN_SLOT_KERNELS.get(state_i8)
+def _get_gdn_slot_kernel(*, state: str) -> Any:
+    """Lazily compile slot-indexed `GdnDecodeShared` Metal kernel (`state` = `dense` / `i8` / `i8_ef4`)."""
+    cached = _GDN_SLOT_KERNELS.get(state)
     if cached is not None:
         return cached
-    if state_i8:
-        state_load_block = """
-        uint slot_b = uint(slot_ids[b_idx]);
-        size_t n_in = size_t(slot_b) * Hv + hv_idx;
-        if (rdv < Dv) {
-          auto rc = state_codes_pool + (n_in * Dv + rdv) * Dk;
-          auto rs = state_scales_pool + (n_in * Dv + rdv) * kQuads;
-          #pragma unroll
-          for (int pb = 0; pb < kQuads; ++pb) {
-            bfloat sc_bf = rs[pb];
-            ushort sc_bits = as_type<ushort>(sc_bf);
-            bool sc_finite = (sc_bits & 0x7f80u) < 0x7f80u;
-            int d0 = pb * 32 + int(lane_in_row) * 4;
-            if (sc_finite) {
-              float sc = float(sc_bf);
-              st[pb] = float4(
-                  static_cast<float>(rc[d0 + 0]) * sc,
-                  static_cast<float>(rc[d0 + 1]) * sc,
-                  static_cast<float>(rc[d0 + 2]) * sc,
-                  static_cast<float>(rc[d0 + 3]) * sc);
-            } else {
-              st[pb] = float4(as_type<float>(0x7fc00000u));
-            }
-          }
-        } else {
-          #pragma unroll
-          for (int pb = 0; pb < kQuads; ++pb) {
-            st[pb] = float4(0.0f);
-          }
-        }
-        """
-        state_store_block = """
-        if (rdv < Dv) {
-          auto wc = state_codes_out + (size_t(n) * Dv + rdv) * Dk;
-          auto ws = state_scales_out + (size_t(n) * Dv + rdv) * kQuads;
-          #pragma unroll
-          for (int pb = 0; pb < kQuads; ++pb) {
-            float4 v4 = st[pb];
-            uint m0 = as_type<uint>(v4.x) & 0x7fffffffu;
-            uint m1 = as_type<uint>(v4.y) & 0x7fffffffu;
-            uint m2 = as_type<uint>(v4.z) & 0x7fffffffu;
-            uint m3 = as_type<uint>(v4.w) & 0x7fffffffu;
-            uint mag = max(max(m0, m1), max(m2, m3));
-            mag = max(mag, simd_shuffle_xor(mag, 1));
-            mag = max(mag, simd_shuffle_xor(mag, 2));
-            mag = max(mag, simd_shuffle_xor(mag, 4));
-            bfloat sc_bf = (mag < 0x7f800000u)
-                ? bfloat(as_type<float>(mag) * (1.0f / 127.0f))
-                : as_type<bfloat>(ushort(0x7fc0));
-            if (lane_in_row == 0) {
-              ws[pb] = sc_bf;
-            }
-            float sc_f = float(sc_bf);
-            bool ok = (mag < 0x7f800000u) && (sc_f > 0.0f);
-            int d0 = pb * 32 + int(lane_in_row) * 4;
-            if (ok) {
-              wc[d0 + 0] = static_cast<int8_t>(clamp(precise::rint(precise::divide(v4.x, sc_f)), -127.0f, 127.0f));
-              wc[d0 + 1] = static_cast<int8_t>(clamp(precise::rint(precise::divide(v4.y, sc_f)), -127.0f, 127.0f));
-              wc[d0 + 2] = static_cast<int8_t>(clamp(precise::rint(precise::divide(v4.z, sc_f)), -127.0f, 127.0f));
-              wc[d0 + 3] = static_cast<int8_t>(clamp(precise::rint(precise::divide(v4.w, sc_f)), -127.0f, 127.0f));
-            } else {
-              wc[d0 + 0] = static_cast<int8_t>(0);
-              wc[d0 + 1] = static_cast<int8_t>(0);
-              wc[d0 + 2] = static_cast<int8_t>(0);
-              wc[d0 + 3] = static_cast<int8_t>(0);
-            }
-          }
-        }
-        """
-        input_names = ["q", "k", "v", "g", "beta", "state_codes_pool", "state_scales_pool", "slot_ids", "T_arr"]
-        output_names = ["y", "state_codes_out", "state_scales_out"]
-        kname = "fast_qwen3_gdn_slot_i8"
-    else:
-        state_load_block = """
-        uint slot_b = uint(slot_ids[b_idx]);
-        size_t n_in = size_t(slot_b) * Hv + hv_idx;
-        if (rdv < Dv) {
-          auto rs = state_pool + (n_in * Dv + rdv) * Dk;
-          #pragma unroll
-          for (int pb = 0; pb < kQuads; ++pb) {
-            int d0 = pb * 32 + int(lane_in_row) * 4;
-            st[pb] = float4(
-                static_cast<float>(rs[d0 + 0]),
-                static_cast<float>(rs[d0 + 1]),
-                static_cast<float>(rs[d0 + 2]),
-                static_cast<float>(rs[d0 + 3]));
-          }
-        } else {
-          #pragma unroll
-          for (int pb = 0; pb < kQuads; ++pb) {
-            st[pb] = float4(0.0f);
-          }
-        }
-        """
-        state_store_block = """
-        if (rdv < Dv) {
-          auto ws = state_out + (size_t(n) * Dv + rdv) * Dk;
-          #pragma unroll
-          for (int pb = 0; pb < kQuads; ++pb) {
-            int d0 = pb * 32 + int(lane_in_row) * 4;
-            float4 v4 = st[pb];
-            ws[d0 + 0] = static_cast<StT>(v4.x);
-            ws[d0 + 1] = static_cast<StT>(v4.y);
-            ws[d0 + 2] = static_cast<StT>(v4.z);
-            ws[d0 + 3] = static_cast<StT>(v4.w);
-          }
-        }
-        """
-        input_names = ["q", "k", "v", "g", "beta", "state_pool", "slot_ids", "T_arr"]
-        output_names = ["y", "state_out"]
-        kname = "fast_qwen3_gdn_slot_dense"
+    load, state_store_block, state_inputs, state_outputs = _gdn_state_io(state, suffix="_pool", row="n_in")
+    state_load_block = (
+        "\n        uint slot_b = uint(slot_ids[b_idx]);\n        size_t n_in = size_t(slot_b) * Hv + hv_idx;" + load
+    )
+    input_names = ["q", "k", "v", "g", "beta", *state_inputs, "slot_ids", "T_arr"]
+    output_names = ["y", *state_outputs]
+    kname = f"fast_qwen3_gdn_slot_{state}"
 
     source = f"""
         #pragma clang fp reassociate(off)
@@ -829,7 +889,7 @@ def _get_gdn_slot_kernel(*, state_i8: bool) -> Any:
         output_names=output_names,
         source=source,
     )
-    _GDN_SLOT_KERNELS[state_i8] = kern
+    _GDN_SLOT_KERNELS[state] = kern
     return kern
 
 
@@ -1122,11 +1182,12 @@ def gdn_delta_update_slot_indexed(
     *,
     codes_pool: mx.array | None = None,
     scales_pool: mx.array | None = None,
+    ef_pool: mx.array | None = None,
     state_pool: mx.array | None = None,
     state_mode: str = "int8_blk32",
     apple10_nax: bool | None = None,
     use_kernel: bool = True,
-) -> tuple[mx.array, mx.array | tuple[mx.array, mx.array]]:
+) -> tuple[mx.array, mx.array | tuple[mx.array, ...]]:
     """Zero-copy slot-indexed `GdnDecodeShared` reading `[slot_ids]` with Apple10 `B=1,T>1` native crossover."""
     mode = normalize_gdn_state_mode(state_mode)
     if g.ndim == 4 and int(g.shape[-1]) == 1:
@@ -1141,17 +1202,19 @@ def gdn_delta_update_slot_indexed(
     v_in = v if v.dtype == in_dtype else v.astype(in_dtype)
     g_f32 = g if g.dtype == mx.float32 else g.astype(mx.float32)  # guard: allow-fp32
     slot_idx = slot_ids.astype(mx.int32) if slot_ids.dtype != mx.int32 else slot_ids
+    blk32 = mode in GDN_BLK32_STATE_MODES
+    ef4 = mode == "int8_ef4"
 
     if t_len == 0 or b_act == 0:
-        if mode == "int8_blk32":
-            return mx.zeros((b_act, t_len, hv, dv), dtype=in_dtype), (
-                mx.zeros((b_act, hv, dv, dk), dtype=mx.int8),
-                mx.zeros((b_act, hv, dv, dk // 32), dtype=mx.bfloat16),
-            )
-        st_dt = mx.bfloat16 if mode == "bf16" else mx.float32
-        return mx.zeros((b_act, t_len, hv, dv), dtype=in_dtype), mx.zeros(
-            (b_act, hv, dv, dk), dtype=st_dt
-        )
+        return mx.zeros((b_act, t_len, hv, dv), dtype=in_dtype), _state_for_mode(b_act, hv, dv, dk, None, mode)
+
+    def _slot_state() -> mx.array | tuple[mx.array, ...] | None:
+        if codes_pool is not None and scales_pool is not None and (blk32 or state_pool is None):
+            pools = (codes_pool, scales_pool) if ef_pool is None else (codes_pool, scales_pool, ef_pool)
+            return tuple(mx.take(p, slot_idx, axis=0) for p in pools)
+        if state_pool is not None:
+            return mx.take(state_pool, slot_idx, axis=0)
+        return None
 
     is_nax = _host_is_apple10_nax() if apple10_nax is None else bool(apple10_nax)
     native_b1_tgt1 = bool(
@@ -1163,30 +1226,11 @@ def gdn_delta_update_slot_indexed(
         and g_f32.ndim == 3
     )
     if native_b1_tgt1:
-        if mode == "int8_blk32" and codes_pool is not None and scales_pool is not None:
-            st_sub_f32 = dequantize_gdn_state_int8(
-                mx.take(codes_pool, slot_idx, axis=0),
-                mx.take(scales_pool, slot_idx, axis=0),
-                dtype=mx.float32,
-            )
-        elif state_pool is not None:
-            raw_sub = mx.take(state_pool, slot_idx, axis=0)
-            st_sub_f32 = raw_sub if raw_sub.dtype == mx.float32 else raw_sub.astype(mx.float32)  # guard: allow-fp32
-        elif codes_pool is not None and scales_pool is not None:
-            st_sub_f32 = dequantize_gdn_state_int8(
-                mx.take(codes_pool, slot_idx, axis=0),
-                mx.take(scales_pool, slot_idx, axis=0),
-                dtype=mx.float32,
-            )
-        else:
-            st_sub_f32 = mx.zeros((b_act, hv, dv, dk), dtype=mx.float32)  # guard: allow-fp32
+        st_sub_f32 = _state_for_mode(b_act, hv, dv, dk, _slot_state(), "fp32")
         y_nat, st_nat = mx.fast.gated_delta_update(
             q, k_in, v_in, g_f32, beta.astype(in_dtype), st_sub_f32
         )
-        if mode == "int8_blk32":
-            return y_nat.astype(in_dtype), quantize_gdn_state_blk32(st_nat)
-        st_dt = mx.bfloat16 if mode == "bf16" else mx.float32
-        return y_nat.astype(in_dtype), (st_nat if st_nat.dtype == st_dt else st_nat.astype(st_dt))
+        return y_nat.astype(in_dtype), _state_for_mode(b_act, hv, dv, dk, st_nat, mode)
 
     metal_ok = (
         use_kernel
@@ -1198,39 +1242,26 @@ def gdn_delta_update_slot_indexed(
         and g_f32.ndim == 3
     )
     if not metal_ok:
-        if mode == "int8_blk32":
-            if codes_pool is not None and scales_pool is not None:
-                st_sub: Any = (mx.take(codes_pool, slot_idx, axis=0), mx.take(scales_pool, slot_idx, axis=0))
-            elif state_pool is not None:
-                st_sub = mx.take(state_pool, slot_idx, axis=0)
-            else:
-                st_sub = None
-        else:
-            if state_pool is not None:
-                st_sub = mx.take(state_pool, slot_idx, axis=0)
-            elif codes_pool is not None and scales_pool is not None:
-                st_sub = (mx.take(codes_pool, slot_idx, axis=0), mx.take(scales_pool, slot_idx, axis=0))
-            else:
-                st_sub = None
         return gated_delta_update_fallback(
             q,
             k_in,
             v_in,
             g_f32,
             beta,
-            st_sub,
+            _slot_state(),
             state_mode=mode,
         )
 
     tile_rows = _select_tile_rows(t_len, dk, in_dtype)
     t_arr = _get_t_len_arr(t_len)
 
-    if mode == "int8_blk32":
-        if codes_pool is None or scales_pool is None:
-            raise ValueError("codes_pool and scales_pool are required for int8_blk32 slot update")
-        kern = _get_gdn_slot_kernel(state_i8=True)
-        y_out, c_out, s_out = kern(
-            inputs=[q, k_in, v_in, g_f32, beta, codes_pool, scales_pool, slot_idx, t_arr],
+    if blk32:
+        if codes_pool is None or scales_pool is None or (ef4 and ef_pool is None):
+            raise ValueError(f"codes_pool, scales_pool{' and ef_pool' if ef4 else ''} are required for {mode} slot update")
+        pools = [codes_pool, scales_pool] + ([ef_pool] if ef4 else [])
+        kern = _get_gdn_slot_kernel(state="i8_ef4" if ef4 else "i8")
+        outs = kern(
+            inputs=[q, k_in, v_in, g_f32, beta, *pools, slot_idx, t_arr],
             template=[
                 ("InT", in_dtype),
                 ("Dk", dk),
@@ -1242,17 +1273,17 @@ def gdn_delta_update_slot_indexed(
             ],
             grid=(128, (dv + 15) // 16, b_act * hv),
             threadgroup=(128, 1, 1),
-            output_shapes=[(b_act, t_len, hv, dv), (b_act, hv, dv, dk), (b_act, hv, dv, dk // 32)],
-            output_dtypes=[in_dtype, mx.int8, mx.bfloat16],
+            output_shapes=[(b_act, t_len, hv, dv)] + [(b_act, *p.shape[1:]) for p in pools],
+            output_dtypes=[in_dtype] + [p.dtype for p in pools],
         )
-        return y_out, (c_out, s_out)
+        return outs[0], tuple(outs[1:])
 
     if state_pool is None:
         raise ValueError(f"state_pool is required for {mode!r} slot update")
     st_dt = mx.bfloat16 if mode == "bf16" else mx.float32
     if state_pool.dtype != st_dt:
         state_pool = state_pool.astype(st_dt)
-    kern = _get_gdn_slot_kernel(state_i8=False)
+    kern = _get_gdn_slot_kernel(state="dense")
     y_out, st_out = kern(  # guard: allow-fp32
         inputs=[q, k_in, v_in, g_f32, beta, state_pool, slot_idx, t_arr],
         template=[
@@ -1279,13 +1310,13 @@ def gdn_delta_update(
     v: mx.array,
     g: mx.array,
     beta: mx.array,
-    state: mx.array | tuple[mx.array, mx.array] | None = None,
+    state: mx.array | tuple[mx.array, ...] | None = None,
     mask: mx.array | None = None,
     *,
     state_mode: str = "fp32",
     use_kernel: bool = True,
-) -> tuple[mx.array, mx.array | tuple[mx.array, mx.array]]:
-    """Run GatedDeltaNet recurrence via `GdnDecodeShared` (`FP32` `g`, `FP32`/`BF16`/`INT8-blk32` state) or fallback."""
+) -> tuple[mx.array, mx.array | tuple[mx.array, ...]]:
+    """Run GatedDeltaNet recurrence via `GdnDecodeShared` (`FP32` `g`; `FP32`/`BF16`/block-32 state) or fallback."""
     mode = normalize_gdn_state_mode(state_mode)
     if g.ndim == 4 and int(g.shape[-1]) == 1:
         g = mx.squeeze(g, axis=-1)
@@ -1300,7 +1331,7 @@ def gdn_delta_update(
     g_f32 = g if g.dtype == mx.float32 else g.astype(mx.float32)
 
     if t_len == 0 or b_sz == 0:
-        return mx.zeros((b_sz, t_len, hv, dv), dtype=in_dtype), _format_empty_state(
+        return mx.zeros((b_sz, t_len, hv, dv), dtype=in_dtype), _state_for_mode(
             b_sz, hv, dv, dk, state, mode
         )
 
@@ -1328,28 +1359,18 @@ def gdn_delta_update(
     t_arr = _get_t_len_arr(t_len)
     is_seg = mask is not None
 
-    if mode == "int8_blk32":
-        kern = _GDN_DECODE_SHARED_SEG_I8 if is_seg else _GDN_DECODE_SHARED_I8
+    if mode in GDN_BLK32_STATE_MODES:
+        ef4 = mode == "int8_ef4"
+        kern = _GDN_DECODE_SHARED[(is_seg, "i8_ef4" if ef4 else "i8")]
         if kern is None:
             return gated_delta_update_fallback(
                 q, k_in, v_in, g_f32, beta, state, mask, state_mode=mode
             )
-        if state is None:
-            codes_in = mx.zeros((b_sz, hv, dv, dk), dtype=mx.int8)
-            scales_in = mx.zeros((b_sz, hv, dv, dk // 32), dtype=mx.bfloat16)
-        elif isinstance(state, tuple):
-            codes_in, scales_in = state
-            if codes_in.dtype != mx.int8:
-                codes_in = codes_in.astype(mx.int8)
-            if scales_in.dtype != mx.bfloat16:
-                scales_in = scales_in.astype(mx.bfloat16)
-        else:
-            codes_in, scales_in = quantize_gdn_state_blk32(state)
-
-        inputs: list[Any] = [q, k_in, v_in, g_f32, beta, codes_in, scales_in, t_arr]
+        state_in = _blk32_state(state, (b_sz, hv, dv, dk), ef4=ef4)
+        inputs: list[Any] = [q, k_in, v_in, g_f32, beta, *state_in, t_arr]
         if is_seg and mask is not None:
             inputs.append(mask.astype(mx.uint8))
-        y_out, codes_out, scales_out = kern(
+        outs = kern(
             inputs=inputs,
             template=[
                 ("InT", in_dtype),
@@ -1362,12 +1383,12 @@ def gdn_delta_update(
             ],
             grid=(128, (dv + 15) // 16, b_sz * hv),
             threadgroup=(128, 1, 1),
-            output_shapes=[(b_sz, t_len, hv, dv), codes_in.shape, scales_in.shape],
-            output_dtypes=[in_dtype, mx.int8, mx.bfloat16],
+            output_shapes=[(b_sz, t_len, hv, dv)] + [a.shape for a in state_in],
+            output_dtypes=[in_dtype] + [a.dtype for a in state_in],
         )
-        return y_out, (codes_out, scales_out)
+        return outs[0], tuple(outs[1:])
 
-    kern = _GDN_DECODE_SHARED_SEG if is_seg else _GDN_DECODE_SHARED
+    kern = _GDN_DECODE_SHARED[(is_seg, "dense")]
     if kern is None:
         return gated_delta_update_fallback(
             q, k_in, v_in, g_f32, beta, state, mask, state_mode=mode
@@ -1376,7 +1397,7 @@ def gdn_delta_update(
     if state is None:
         state_in = mx.zeros((b_sz, hv, dv, dk), dtype=st_dt)
     elif isinstance(state, tuple):
-        state_in = dequantize_gdn_state_int8(state[0], state[1], dtype=st_dt)
+        state_in = dequantize_gdn_state(state, dtype=st_dt)
     else:
         state_in = state if state.dtype == st_dt else state.astype(st_dt)
 
@@ -1404,13 +1425,19 @@ def gdn_delta_update(
 
 
 __all__ = [
+    "GDN_BLK32_STATE_MODES",
+    "GDN_EF4_DECAY",
     "VALID_GDN_STATE_MODES",
     "_effective_gdn_tile_rows",
+    "dequantize_gdn_state",
+    "dequantize_gdn_state_ef4",
     "fused_gdn_pre_recurrence",
     "gated_delta_update_fallback",
     "gdn_delta_update",
     "gdn_delta_update_slot_indexed",
+    "gdn_layer_state_mode",
     "normalize_gdn_state_mode",
     "quantize_gdn_state_blk32",
+    "quantize_gdn_state_ef4",
     "resolve_gdn_state_mode",
 ]

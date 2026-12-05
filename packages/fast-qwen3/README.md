@@ -71,7 +71,7 @@ Measured on 24 GB Base M5 and 48 GB M4 Pro. Against stock `mlx-lm 0.32.2` on the
 | Option | Default | What it does |
 | --- | --- | --- |
 | `kv_i8` | `"auto"` | Keeps BF16 KV on short/medium calls and switches to rotated 4-bit KV (`"q4_quarot"`, 3.56x smaller) at `>=16K/32K` tokens on M5 (`Apple10 NAX`, `>=8K/16K` on M4 `Apple9` / `<=28 GB`) or high `batch*ctx` pressure (`262K/524K`). |
-| `gdn_state_mode` | `"auto"` | Keeps GDN recurrent state in `fp32` below `B=8` (`<4` on `<=28 GB`) and compresses to `int8_blk32` (`3.76x` smaller) on larger batches. |
+| `gdn_state_mode` | `"auto"` | Keeps GDN recurrent state in `fp32` below `B=8` (`<4` on `<=28 GB`) and compresses to `int8_blk32` (`3.76x` smaller) on larger batches. Opt-in `int8_ef4` adds a packed 4-bit error-feedback residual (`1.5625 B/elem`, layer 0 kept `fp32`, KV precision unchanged); `auto` never selects it. |
 | `enable_mpp_linear` / `FAST_SILICON_QWEN3_MPP_W8A8` | `"auto"` / off | Enables M5 (`Apple10 NAX`) `W4A8` prefill on large 4-bit layers at zero diff; opt-in `W8A8=1` adds `+4.1%` on 4B extraction (kept opt-in because 9B lost `-0.0045` on tool/JSON tasks). |
 | `default_enable_thinking` | `False` | Skips `<think>` chains for deterministic extraction and tools (~3.2x faster at equal accuracy). When `True`, enforces a `>=384`-token budget so reasoning doesn't truncate. |
 | `prefix_cache_mb` | `"auto"` | Reuses 256-token prompt prefixes across calls in `PrefixTree` with 2-hit admission (avoiding cold cache churn) and block-32 INT8 GDN state snapshots. |
