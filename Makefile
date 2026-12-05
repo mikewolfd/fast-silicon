@@ -45,17 +45,17 @@ guard:
 
 test-cpu: hw-check
 	@set +e; \
-	rc1=0; rc2=0; rc3=0; rc4=0; \
-	echo "==> [test-cpu 1/4] core CPU suites"; \
+	rc1=0; rc2=0; rc3=0; rc4=0; rc5=0; \
+	echo "==> [test-cpu 1/5] core CPU suites"; \
 	$(PYTHON) -m pytest -v \
 		packages/fast-shared/tests/test_ir_dtype_guard_cpu.py \
 		packages/fast-shared/tests/test_argmax_cpu.py \
 		packages/fast-shared/tests/test_fast_shared.py \
+		packages/fast-shared/tests/test_fast_shared_hoisted_cpu.py \
 		packages/fast-shared/tests/test_gemma4_vision_cpu.py \
 		packages/fast-shared/tests/test_outcome_eval_cpu.py \
 		packages/fast-shared/tests/test_ppi_metrics_cpu.py \
 		packages/fast-shared/tests/test_reapo_harness_cpu.py \
-		packages/fast-shared/tests/test_reapo_suites_cpu.py \
 		packages/fast-shared/tests/test_qwen35_vision_cpu.py \
 		packages/fast-shared/tests/test_qwen35_vision_accel_cpu.py \
 		packages/fast-shared/tests/test_runtime_lessons_cpu.py \
@@ -117,10 +117,10 @@ test-cpu: hw-check
 		tests/test_leak_check_cpu.py \
 		-k "not mpp_matmul and not _gpu"; \
 	rc1=$$?; \
-	echo "==> [test-cpu 2/4] prefix_tree CPU"; \
+	echo "==> [test-cpu 2/5] prefix_tree CPU"; \
 	$(PYTHON) -m pytest -v packages/fast-shared/tests/test_prefix_tree_cpu.py; \
 	rc2=$$?; \
-	echo "==> [test-cpu 3/4] bge / embeddinggemma-2 / gemma4 CPU subsets"; \
+	echo "==> [test-cpu 3/5] bge / embeddinggemma-2 / gemma4 CPU subsets"; \
 	$(PYTHON) -m pytest -v \
 		packages/fast-bge-small/tests/test_fast_bge_small.py \
 		packages/fast-embeddinggemma-2/tests/test_fast_embeddinggemma_2.py \
@@ -128,15 +128,19 @@ test-cpu: hw-check
 		packages/fast-gemma4/tests/test_ane_hybrid_and_writer.py \
 		-k "test_slice_ocr_pages_utf8 or _cpu"; \
 	rc3=$$?; \
-	echo "==> [test-cpu 4/4] fast-pplx CPU"; \
+	echo "==> [test-cpu 4/5] fast-pplx CPU"; \
 	$(PYTHON) -m pytest -v packages/fast-pplx/tests -m "not gpu_ane"; \
 	rc4=$$?; \
+	echo "==> [test-cpu 5/5] REAPO import isolation (no MLX)"; \
+	$(PYTHON) -m pytest -v packages/fast-shared/tests/test_reapo_suites_cpu.py; \
+	rc5=$$?; \
 	echo "=== test-cpu group summary ==="; \
 	echo "  group 1 (core CPU suites): exit $$rc1"; \
 	echo "  group 2 (prefix_tree CPU): exit $$rc2"; \
 	echo "  group 3 (bge/emb2/gemma4 _cpu): exit $$rc3"; \
 	echo "  group 4 (fast-pplx CPU): exit $$rc4"; \
-	if [ $$rc1 -ne 0 ] || [ $$rc2 -ne 0 ] || [ $$rc3 -ne 0 ] || [ $$rc4 -ne 0 ]; then \
+	echo "  group 5 (REAPO import isolation): exit $$rc5"; \
+	if [ $$rc1 -ne 0 ] || [ $$rc2 -ne 0 ] || [ $$rc3 -ne 0 ] || [ $$rc4 -ne 0 ] || [ $$rc5 -ne 0 ]; then \
 		exit 1; \
 	fi
 

@@ -2,7 +2,27 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+import mlx.core as mx
+import numpy as np
+
 from fast_shared.argmax import gpu_argmax_conf, gpu_argmax_nan, stats_to_logprob_margin
+from fast_shared.gdn_kernels import (
+    RMSNormGated,
+    _rmsnorm_gated_compiled,
+    apply_partial_rope_trig,
+    compute_gdn_gates,
+    dequantize_gdn_state_int8,
+    fused_sigmoid_attn_gate,
+    fused_swiglu,
+    normalize_gdn_qk,
+    normalize_gdn_qk_l2,
+    permute_q_proj_rows_to_q_gate,
+    quantize_gdn_state_int8,
+    split_linear_q_proj_to_q_gate,
+)
 from fast_shared.grammar import compute_loop_breaker_penalties
 from fast_shared.hw_check import detect_apple10_d256_force_fused
 from fast_shared.kv_quant import (
@@ -10,21 +30,6 @@ from fast_shared.kv_quant import (
     concat_compatible_linears,
     linear_quant_spec_key,
 )
-from fast_shared.prefix_tree import (
-    dequantize_gdn_state_block32,
-    quantize_gdn_state_block32,
-)
-from collections import OrderedDict
-from collections.abc import Mapping, Sequence
-from functools import partial
-import math
-import os
-import re
-from typing import Any
-
-import mlx.core as mx
-import mlx.nn as nn
-import numpy as np
 
 
 class QwenDoubleQuantError(ValueError):
@@ -49,138 +54,6 @@ def detect_rmsnorm_add_one(
     if any(k.startswith("model.language_model.") for k in raw_keys) and mean_val < 0.65:
         return True
     return abs(mean_val - 1.0) > abs(mean_val)
-
-
-@partial(mx.compile, shapeless=True)
-def _rmsnorm_gated_compiled(
-    y: mx.array,
-    z: mx.array,
-    weight: mx.array,
-    eps: float,
-) -> mx.array:
-    yf = mx.fast.rms_norm(y.astype(mx.float32), weight.astype(mx.float32), eps)
-    zf = nn.silu(z.astype(mx.float32))
-    return (yf * zf).astype(y.dtype)
-
-
-class RMSNormGated(nn.Module):
-    """Unshifted Gated RMSNorm (`y_norm * silu(z)` in `float32`) used inside `GatedDeltaNet`."""
-
-    def __init__(self, weight: mx.array, eps: float = 1e-6) -> None:
-        super().__init__()
-        self.weight = weight.astype(mx.bfloat16)
-        self.eps = float(eps)
-
-    def __call__(self, y: mx.array, z: mx.array) -> mx.array:
-        return _rmsnorm_gated_compiled(y, z, self.weight, self.eps)
-
-
-@partial(mx.compile, shapeless=True)
-def fused_swiglu(gate: mx.array, up: mx.array) -> mx.array:
-    return nn.silu(gate) * up
-
-
-@partial(mx.compile, shapeless=True)
-def fused_sigmoid_attn_gate(attn_out: mx.array, gate: mx.array) -> mx.array:
-    return (attn_out.astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))).astype(attn_out.dtype)
-
-
-@partial(mx.compile, shapeless=True)
-def compute_gdn_gates(
-    A_log: mx.array,
-    a: mx.array,
-    dt_bias: mx.array,
-    b: mx.array,
-) -> tuple[mx.array, mx.array]:
-    g = mx.exp(
-        -mx.exp(A_log.astype(mx.float32))
-        * nn.softplus(a.astype(mx.float32) + dt_bias.astype(mx.float32))
-    )
-    beta = mx.sigmoid(b.astype(mx.float32)).astype(a.dtype)
-    return g, beta
-
-
-@partial(mx.compile, shapeless=True)
-def normalize_gdn_qk(
-    q: mx.array,
-    k: mx.array,
-    inv_scale: float,
-    rms_eps: float,
-) -> tuple[mx.array, mx.array]:
-    """L2-normalize GDN `(q, k)` in `float32` to avoid subnormal `rms_eps` underflow."""
-    qf = mx.fast.rms_norm(q.astype(mx.float32), None, rms_eps) * (inv_scale * inv_scale)
-    kf = mx.fast.rms_norm(k.astype(mx.float32), None, rms_eps) * inv_scale
-    return qf.astype(q.dtype), kf.astype(k.dtype)
-
-
-@mx.compile
-def apply_partial_rope_trig(
-    x: mx.array,
-    cos_a: mx.array,
-    sin_a: mx.array,
-    rot_dims: int,
-) -> mx.array:
-    """Apply non-traditional (`GPT-NeoX` half-split) RoPE to the leading `rot_dims` of `x`."""
-    half = rot_dims // 2
-    x_rot, x_pass = mx.split(x, [rot_dims], axis=-1)
-    x0, x1 = mx.split(x_rot, [half], axis=-1)
-    c = cos_a.astype(x.dtype)
-    s = sin_a.astype(x.dtype)
-    y0 = x0 * c - x1 * s
-    y1 = x1 * c + x0 * s
-    return mx.concatenate([y0, y1, x_pass], axis=-1)
-
-
-def permute_q_proj_rows_to_q_gate(
-    arr: mx.array,
-    num_q_heads: int,
-    head_dim: int,
-) -> tuple[mx.array, mx.array]:
-    """Split Qwen3.5 interleaved `[num_q_heads, 2, head_dim, ...]` rows into `(query_rows, gate_rows)` (`0` ULP)."""
-    tail_shape = arr.shape[1:]
-    reshaped = arr.reshape((num_q_heads, 2, head_dim, *tail_shape))
-    q_rows = mx.contiguous(reshaped[:, 0].reshape((num_q_heads * head_dim, *tail_shape)))
-    g_rows = mx.contiguous(reshaped[:, 1].reshape((num_q_heads * head_dim, *tail_shape)))
-    return q_rows, g_rows
-
-
-def split_linear_q_proj_to_q_gate(
-    lin: nn.Module,
-    num_q_heads: int,
-    head_dim: int,
-) -> tuple[nn.Module, nn.Module]:
-    """Split a `Linear` or `QuantizedLinear` `q_proj` along axis 0 into `(q_query_lin, q_gate_lin)` with `0.0` ULP."""
-    out_half = num_q_heads * head_dim
-    if isinstance(lin, nn.QuantizedLinear):
-        in_dims = (int(lin.weight.shape[1]) * 32) // int(lin.bits)
-        wq, wg = permute_q_proj_rows_to_q_gate(lin.weight, num_q_heads, head_dim)
-        sq, sg = permute_q_proj_rows_to_q_gate(lin.scales, num_q_heads, head_dim)
-        has_b = getattr(lin, "biases", None) is not None
-        lq = nn.QuantizedLinear(in_dims, out_half, bias=False, group_size=lin.group_size, bits=lin.bits)
-        lg = nn.QuantizedLinear(in_dims, out_half, bias=False, group_size=lin.group_size, bits=lin.bits)
-        lq.weight, lq.scales = wq, sq
-        lg.weight, lg.scales = wg, sg
-        if has_b:
-            bq, bg = permute_q_proj_rows_to_q_gate(lin.biases, num_q_heads, head_dim)
-            lq.biases, lg.biases = bq, bg
-        if getattr(lin, "bias", None) is not None:
-            bi_q, bi_g = permute_q_proj_rows_to_q_gate(lin.bias, num_q_heads, head_dim)
-            lq.bias, lg.bias = bi_q, bi_g
-        return lq, lg
-
-    if isinstance(lin, nn.Linear):
-        in_dims = int(lin.weight.shape[1])
-        has_bias = "bias" in lin
-        wq, wg = permute_q_proj_rows_to_q_gate(lin.weight, num_q_heads, head_dim)
-        lq = nn.Linear(in_dims, out_half, bias=has_bias)
-        lg = nn.Linear(in_dims, out_half, bias=has_bias)
-        lq.weight, lg.weight = wq, wg
-        if has_bias:
-            bi_q, bi_g = permute_q_proj_rows_to_q_gate(lin.bias, num_q_heads, head_dim)
-            lq.bias, lg.bias = bi_q, bi_g
-        return lq, lg
-
-    raise TypeError(f"Unsupported q_proj module type: {type(lin)}")
 
 
 def build_8bit_touched_schedule(
@@ -264,23 +137,6 @@ def merge_lora_weights_safe(
             out.pop(sc_key, None)
             out.pop(stem + ".biases", None)
     return out
-
-
-def quantize_gdn_state_int8(state: mx.array) -> tuple[mx.array, mx.array]:
-    """Block-32 symmetric `INT8` compression (`3.76x` memory reduction) via `fast_shared.prefix_tree`."""
-    if int(state.shape[-1]) % 32 != 0:
-        raise ValueError(f"GDN Dk must be divisible by 32 for block-32 INT8 codec, got {state.shape[-1]}")
-    return quantize_gdn_state_block32(state)
-
-
-def dequantize_gdn_state_int8(
-    codes: mx.array,
-    scales: mx.array,
-    *,
-    dtype: mx.Dtype = mx.float32,
-) -> mx.array:
-    """Restore `[B, Hv, Dv, Dk]` GDN recurrent state from block-32 `(int8 codes, bfloat16 scales)`."""
-    return dequantize_gdn_state_block32(codes, scales, out_dtype=dtype)
 
 
 def build_additive_causal_mask(
