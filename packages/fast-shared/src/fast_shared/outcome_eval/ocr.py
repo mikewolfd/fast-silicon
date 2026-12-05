@@ -2030,11 +2030,13 @@ def evaluate_doclaynet_gov(
         gold_parts = [str(b.get("text") or "") for b in text_blocks] + table_texts
         gold_norm = normalize_ocr_text(" ".join(gold_parts), case_sensitive=False, strip_markdown=True)
         # Gold prose includes the table cell text, so prediction tables are flattened, not deleted (fs-d1u6).
-        pred_norm = normalize_ocr_text(
-            _strip_tables_and_images_for_prose(pred, strip_display_math=False, strip_tables=False),
-            case_sensitive=False,
-            strip_markdown=True,
-        )
+        pred_prose_raw = _strip_tables_and_images_for_prose(pred, strip_display_math=False, strip_tables=False)
+        pred_norm_full = normalize_ocr_text(pred_prose_raw, case_sensitive=False, strip_markdown=True)
+        hf_all = [str(h) for h in (page.get("header_footer_texts") or []) if str(h).strip()]
+        if hf_all:
+            # Headers/footers are annotated but unscored: transcribing them costs nothing (fs-i3kw).
+            pred_prose_raw = _drop_optional_text(pred_prose_raw, hf_all, gold_parts)
+        pred_norm = normalize_ocr_text(pred_prose_raw, case_sensitive=False, strip_markdown=True)
         ned = normalized_edit_distance(pred_norm, gold_norm)
         text_neds.append(ned)
         ro = _reading_order_concordance(pred, text_blocks) if text_blocks else 1.0
@@ -2045,7 +2047,7 @@ def evaluate_doclaynet_gov(
             leaked = 0
             for h in hf_texts:
                 hn = normalize_ocr_text(h, case_sensitive=False, strip_markdown=True)
-                if hn and fuzzy_find_substring(hn, pred_norm, max_diffs=1)[0]:
+                if hn and fuzzy_find_substring(hn, pred_norm_full, max_diffs=1)[0]:
                     leaked += 1
             hf_leaks.append(float(leaked) / float(len(hf_texts)))
 

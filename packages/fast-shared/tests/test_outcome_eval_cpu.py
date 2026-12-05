@@ -2495,6 +2495,34 @@ def test_omnidoc_prose_flattens_pred_tables_only_when_gold_has_no_table() -> Non
     assert evaluate_doclaynet_gov([dl_page], [as_gfm])["text_similarity"] == pytest.approx(1.0)
 
 
+def test_doclaynet_gov_headers_footers_are_free_but_leak_rate_still_reports() -> None:
+    """fs-i3kw: DocLayNet gold annotates headers/footers but does not score them, so transcribing one
+    costs nothing; the leak-rate diagnostic still measures the prediction before the removal."""
+    body = "The applicant shall file the required disclosures with the agency before the hearing date."
+    page = {
+        "text_blocks": [{"category_type": "Text", "order": 1, "text": body}],
+        "table_texts": [],
+        "header_footer_texts": ["Federal Register / Vol. 89, No. 12", "Page 4821"],
+    }
+    with_furniture = f"Federal Register / Vol. 89, No. 12\n\n{body}\n\nPage 4821"
+    ev_with = evaluate_doclaynet_gov([page], [with_furniture])
+    ev_without = evaluate_doclaynet_gov([page], [body])
+    assert ev_with["text_similarity"] == pytest.approx(1.0)
+    assert ev_with["text_similarity"] == pytest.approx(ev_without["text_similarity"])
+    assert ev_with["per_item_scores"][0] == pytest.approx(ev_without["per_item_scores"][0])
+    # The diagnostic still sees the transcribed header (>=4 chars); "Page 4821" is also >=4 chars.
+    assert ev_with["header_footer_leak_rate"] == pytest.approx(1.0)
+    assert ev_without["header_footer_leak_rate"] == pytest.approx(0.0)
+    # Required body text is never removed, even when a header shares words with it.
+    shared = {
+        "text_blocks": [{"category_type": "Text", "order": 1, "text": "Hearing date notice"}],
+        "table_texts": [],
+        "header_footer_texts": ["Hearing date notice"],
+    }
+    ev_shared = evaluate_doclaynet_gov([shared], ["Hearing date notice"])
+    assert ev_shared["text_similarity"] == pytest.approx(1.0)
+
+
 def test_reading_order_matches_repeated_probes_by_occurrence() -> None:
     """fs-d1u6: a gold block whose probe also occurs earlier in the gold is matched to the same occurrence.
 
