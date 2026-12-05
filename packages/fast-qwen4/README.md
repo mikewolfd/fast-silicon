@@ -1,7 +1,20 @@
 # fast-qwen4
 
-Native text tokenization, chat formatting, and JSON grammar support for Qwen4.
-This package does not load model weights or run generation yet.
+Native Qwen4-Exp text inference for Apple Silicon, with chat and schema-constrained JSON.
+
+```python
+from fast_qwen4 import FastQwen4Engine
+
+with FastQwen4Engine("oQ4e") as engine:
+    result = engine.chat([{"role": "user", "content": "What is a delta update?"}])
+    print(result.text)
+```
+
+Use `generate` for raw text or token IDs and `extract_json(prompt, schema)` for
+a parsed value. The loader reads one checkpoint shard at a time and skips
+vision and multi-token prediction (MTP) weights by default. The interactive
+profile reads per-layer embedding rows from disk. Pass `load_mtp=True` to expose
+the optional draft module on `engine.model.mtp`.
 
 Run `fast-qwen4 --help` for the local checkpoint and optional PLE sidecar resolver.
 The checkpoint defaults to the cached `oQ4e` preset. Use `--model` or

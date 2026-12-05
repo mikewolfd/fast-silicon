@@ -1,1 +1,31 @@
-"""Native Qwen4 tokenizer, chat protocol, and structured generation support."""
+"""Native Qwen4 text inference. Tokenizer-only imports do not initialize MLX."""
+
+from importlib import import_module
+
+_EXPORTS = {
+    "FastQwen4Engine": "engine",
+    "GenerationItem": "engine",
+    "Qwen4MemoryLimits": "engine",
+    "ColdLMHead": "model",
+    "DeltaSlotCache": "model",
+    "Qwen4Cache": "model",
+    "Qwen4Config": "model",
+    "Qwen4DecoderLayer": "model",
+    "Qwen4GatedDeltaNet": "model",
+    "Qwen4LanguageModel": "model",
+    "Qwen4MTPModule": "model",
+    "Qwen4SparseMoeBlock": "model",
+    "load_qwen4_model": "model",
+    "Qwen4Tokenizer": "tokenizer",
+    "Qwen4GrammarHelper": "grammar",
+    "Qwen4VocabRemapper": "vocab",
+}
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name):
+    if name not in _EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(f".{_EXPORTS[name]}", __name__), name)
+    globals()[name] = value
+    return value

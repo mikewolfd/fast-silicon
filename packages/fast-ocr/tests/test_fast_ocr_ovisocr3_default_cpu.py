@@ -183,10 +183,15 @@ def test_cli_ocr_model_presets_and_verify_json_cpu(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from huggingface_hub import constants
+
     fake_home = tmp_path / "home"
     hub_root = fake_home / ".cache" / "huggingface" / "hub"
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setenv("HF_HUB_CACHE", str(hub_root))
+    # The Hub SDK captures the environment at import time. Earlier tests
+    # may already have imported it with the host's real cache.
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(hub_root))
     for var in ("FAST_OCR_MODEL_DIR", "FAST_OCR_GFM_MODEL_DIR", "FAST_OCR_PREFER_GFM", OVIS3_MODEL_DIR_ENV):
         monkeypatch.delenv(var, raising=False)
 

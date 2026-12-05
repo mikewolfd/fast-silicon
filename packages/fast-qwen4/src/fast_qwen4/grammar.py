@@ -19,7 +19,7 @@ from .tokenizer import EOS_TOKEN_ID
 
 
 class Qwen4GrammarHelper(GrammarHelper):
-    """Default to a space after JSON colons and the Qwen4 chat stop token."""
+    """Default to spaced JSON and the Qwen4 chat stop token."""
 
     def __init__(
         self,
@@ -38,7 +38,7 @@ class Qwen4GrammarHelper(GrammarHelper):
             tokenizer,
             schema,
             new_to_old,
-            separators=(",", ": ") if whitespace_flexible is None else (",", ":"),
+            separators=(", ", ": ") if whitespace_flexible is None else (",", ":"),
             whitespace_flexible=whitespace_flexible,
             eos_token_id=eos_token_id
             if eos_token_id is not None
@@ -57,6 +57,12 @@ class Qwen4GrammarHelper(GrammarHelper):
         guard = WhitespaceGuard(self.max_whitespace_run, self._ws_profile)
         guard.accept_many(self.upfront_ff)
         return WhitespaceGuardedMatcher(matcher, guard)
+
+    def active_valid_mask(self, matcher):
+        """Snapshot the current grammar and whitespace mask in output-row order."""
+        with self._mask_lock:
+            matcher.unsafe_compute_mask_ptr(self._mask_ptr, self._mask_nbytes)
+            return ((self._mask_buf[self.k_word] >> self.k_bit) & 1) != 0
 
 
 __all__ = [

@@ -86,6 +86,7 @@ test-cpu: hw-check
 		packages/fast-qwen3/tests/test_ms123_guards_cpu.py \
 		packages/fast-qwen4/tests/test_fast_qwen4_tokenizer_cpu.py \
 		packages/fast-qwen4/tests/test_fast_qwen4_layers_cpu.py \
+		packages/fast-qwen4/tests/test_fast_qwen4_model_engine_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_adaptive_res_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_deskew_alignment_cpu.py \

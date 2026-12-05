@@ -1,0 +1,486 @@
+"""Read Qwen4 checkpoint shards and finish each model component as its weights arrive."""
+
+from collections import defaultdict
+import json
+from pathlib import Path
+import re
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+
+from ._head import ColdLMHead, HeadRows, restore_fp8
+from .model import Qwen4Config, Qwen4LanguageModel, _ExpertProjection
+from .paths import resolve_ple_path
+from .ple import (
+    DiskBackedShardedEmbedding,
+    NGramHasher,
+    SafeTensorMMap,
+    should_use_ple_mmap,
+)
+
+_LAYER = re.compile(r"(?:mtp\.)?layers\.\d+\.")
+_EXPERT = re.compile(r"mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.(.+)")
+
+
+def _canonical(key):
+    while key.startswith(("language_model.", "model.")):
+        key = key.split(".", 1)[1]
+    return key
+
+
+def _index(directory):
+    index = directory / "model.safetensors.index.json"
+    if index.is_file():
+        weights = json.loads(index.read_text())["weight_map"]
+        if not weights:
+            raise ValueError("Empty Qwen4 checkpoint index")
+        for name in set(weights.values()):
+            p = Path(name)
+            if p.is_absolute() or ".." in p.parts or p.suffix != ".safetensors":
+                raise ValueError(f"Invalid checkpoint shard name: {name}")
+        return {key: directory / file for key, file in weights.items()}
+    files = sorted(directory.glob("*.safetensors"))
+    if len(files) != 1:
+        raise FileNotFoundError(
+            "Expected a safetensors index or exactly one checkpoint file"
+        )
+    with SafeTensorMMap(files[0], use_mmap=False) as file:
+        return {key: files[0] for key in file.tensors if key != "__metadata__"}
+
+
+def _quant_spec(config, original, weight, scales, logical_width):
+    # Shape is authoritative when a converted checkpoint has no override.
+    if (
+        logical_width % scales.shape[-1]
+        or weight.shape[:-1] != scales.shape[:-1]
+        or weight.shape[-1] * 32 % logical_width
+    ):
+        raise ValueError(f"Invalid packed weight layout for {original}")
+    inferred = {
+        "group_size": logical_width // scales.shape[-1],
+        "bits": weight.shape[-1] * 32 // logical_width,
+    }
+    spec = dict(inferred, mode="affine")
+    for table in (config.quantization_config, config.quantization):
+        spec.update({k: table[k] for k in spec if k in table})
+        for name in (_canonical(original), original):
+            override = table.get(name, table.get(f"{name}.weight"))
+            if isinstance(override, dict):
+                spec.update({k: override[k] for k in spec if k in override})
+    if any(spec[key] != val for key, val in inferred.items()):
+        raise ValueError(
+            f"Quantization settings do not match packed weights for {original}: {spec}"
+        )
+    return spec
+
+
+def _fp8_block_size(config):
+    shape = config.quantization_config.get("weight_block_size", (128, 128))
+    if len(shape) != 2 or min(shape) < 1:
+        raise ValueError("Invalid FP8 weight block size")
+    return tuple(shape)
+
+
+def _decode_fp8(config, values):
+    if "weight_scale_inv" not in values:
+        return values
+    result = dict(values)
+    weight = result["weight"]
+    scale = result.pop("weight_scale_inv")
+    br, bc = _fp8_block_size(config)
+    if weight.dtype != mx.uint8 or scale.shape != (
+        *weight.shape[:-2],
+        (weight.shape[-2] + br - 1) // br,
+        (weight.shape[-1] + bc - 1) // bc,
+    ):
+        raise ValueError("Invalid FP8 weight or scale grid")
+    result["weight"] = restore_fp8(weight, scale, (br, bc))
+    return result
+
+
+def _shape_checked(parameters, name, expected):
+    weight = parameters["weight"]
+    if weight.shape != expected:
+        raise ValueError(f"{name}.weight expected {expected}, got {weight.shape}")
+
+
+def _replace(config, module, params, original):
+    params = _decode_fp8(config, params)
+    if "scales" in params:
+        q = _quant_spec(
+            config,
+            original,
+            params["weight"],
+            params["scales"],
+            module.weight.shape[-1],
+        )
+        if q["mode"] == "affine" and "biases" not in params:
+            raise ValueError(f"Missing affine biases for {original}")
+        if isinstance(module, nn.Linear):
+            out_dim, in_dim = module.weight.shape
+            module = nn.QuantizedLinear(in_dim, out_dim, bias="bias" in params, **q)
+        elif isinstance(module, nn.Embedding):
+            module = nn.QuantizedEmbedding(*module.weight.shape, **q)
+        elif isinstance(module, _ExpertProjection):
+            module.spec = q
+        else:
+            raise ValueError(f"Unexpected quantized module: {original}")
+        expected = (*module.weight.shape[:-1], params["weight"].shape[-1])
+        _shape_checked(params, original, expected)
+    else:
+        if isinstance(module, nn.Conv1d):
+            weight = params["weight"]
+            if weight.shape != module.weight.shape and weight.ndim == 3:
+                params = dict(params, weight=weight.swapaxes(1, 2))
+        _shape_checked(params, original, module.weight.shape)
+    expected = set(module.parameters()) - {"spec"}
+    if isinstance(module, _ExpertProjection) and module.spec:
+        expected |= {"scales"}
+        if module.spec["mode"] == "affine":
+            expected |= {"biases"}
+    if set(params) != expected:
+        raise ValueError(
+            f"{original} has parameters {set(params)}, expected {expected}"
+        )
+    for key, value in params.items():
+        module[key] = value
+    return module
+
+
+def _expert_layout(config, weights, names):
+    per_expert = defaultdict(dict)
+    for name in list(weights):
+        match = _EXPERT.fullmatch(name)
+        if match:
+            idx, projection, field = match.groups()
+            per_expert[projection].setdefault(int(idx), {})[field] = weights.pop(name)
+    if per_expert:
+        if set(per_expert) != {"gate_proj", "up_proj", "down_proj"}:
+            raise ValueError("Missing per-expert SwitchGLU projections")
+        for projection, experts in per_expert.items():
+            if sorted(experts) != list(range(config.num_experts)):
+                raise ValueError("Qwen4 expert IDs must be contiguous")
+            entries = [
+                _decode_fp8(config, experts[i]) for i in range(config.num_experts)
+            ]
+            if any(set(e) != set(entries[0]) for e in entries):
+                raise ValueError("Inconsistent per-expert weight format")
+            for field in entries[0]:
+                dst = f"mlp.switch_mlp.{projection}.{field}"
+                weights[dst] = mx.stack([e[field] for e in entries])
+                names[dst] = names.get(f"mlp.experts.0.{projection}.{field}", dst)
+
+    for name in list(weights):
+        if name.startswith("mlp.experts."):
+            dest = name.replace("mlp.experts.", "mlp.switch_mlp.", 1)
+            if dest.rsplit(".", 1)[-1] in ("gate_up_proj", "down_proj"):
+                dest += ".weight"
+            if dest in weights:
+                raise ValueError(f"Conflicting expert tensor {name}")
+            weights[dest], names[dest] = weights.pop(name), names[name]
+
+    prefix = "mlp.switch_mlp."
+    gate = _take_fields(weights, prefix + "gate_proj")
+    up = _take_fields(weights, prefix + "up_proj")
+    if gate or up:
+        gate_orig = _source_module(names[prefix + "gate_proj.weight"])
+        up_orig = _source_module(names[prefix + "up_proj.weight"])
+        gate, up = _decode_fp8(config, gate), _decode_fp8(config, up)
+        if set(gate) != set(up) or prefix + "gate_up_proj.weight" in weights:
+            raise ValueError("Gate and up expert weights must have the same layout")
+        if "scales" in gate and _quant_spec(
+            config, gate_orig, gate["weight"], gate["scales"], config.hidden_size
+        ) != _quant_spec(
+            config, up_orig, up["weight"], up["scales"], config.hidden_size
+        ):
+            raise ValueError("Gate and up expert quantization settings must match")
+        for field in gate:
+            dest = prefix + "gate_up_proj." + field
+            weights[dest] = mx.concatenate((gate[field], up[field]), axis=-2)
+            names[dest] = gate_orig + "." + field
+
+
+def _take_fields(weights, prefix):
+    marker = prefix + "."
+    return {
+        field: weights.pop(marker + field)
+        for field in ("weight", "weight_scale_inv", "bias", "scales", "biases")
+        if marker + field in weights
+    }
+
+
+def _source_module(name):
+    tail = name.rsplit(".", 1)[-1]
+    return name.rsplit(".", 1)[0] if tail in ("weight", "weight_scale_inv") else name
+
+
+def _fill(config, module, weights, names, prefix=""):
+    for key, obj in list(module.items()):
+        path = prefix + key
+        if isinstance(obj, (nn.Linear, nn.Embedding, nn.Conv1d, _ExpertProjection)):
+            params = _take_fields(weights, path)
+            if "weight" not in params:
+                raise ValueError(f"Missing Qwen4 checkpoint tensor {path}.weight")
+            module[key] = _replace(
+                config, obj, params, _source_module(names[path + ".weight"])
+            )
+        elif isinstance(obj, nn.Module):
+            _fill(config, obj, weights, names, path + ".")
+        elif isinstance(obj, mx.array):
+            value = weights.pop(path, None)
+            if value is None or value.shape != obj.shape:
+                raise ValueError(f"Missing or invalid Qwen4 checkpoint tensor {path}")
+            module[key] = value
+
+
+def _materialize(module):
+    # Private packed groups are not checkpoint parameters, but must be ready
+    # before moving to the next shard. Do not evaluate rotary metadata here.
+    pending = [module.parameters()]
+
+    def packed(child):
+        groups = getattr(child, "_packed", None)
+        if groups is not None:
+            pending.extend(group.parameters() for group in groups)
+
+    module.apply_to_modules(lambda _, child: packed(child))
+    mx.eval(*pending)  # guard: allow-eval
+
+
+def _ple_tables(model, index, ple_path, ple_mmap, profile):
+    c = model.config
+    if not c.ple_layer_ids:
+        return
+    override = resolve_ple_path(ple_path)
+    mapped = should_use_ple_mmap(ple_mmap, profile) or override is not None
+    for ordinal, layer_id in enumerate(c.ple_layer_ids):
+        layer_idx = layer_id - 1
+        prefix = f"layers.{layer_idx}.ple.ple_embedding.ngram_embedding"
+        names = [
+            (key, path)
+            for key, path in index.items()
+            if _canonical(key).startswith(prefix + ".")
+        ]
+        raw_prefix = (
+            names[0][0].split(".ngram_embedding.", 1)[0] + ".ngram_embedding"
+            if names
+            else prefix
+        )
+        sources = sorted({path for _, path in names})
+        sidecar = None
+        if override is not None:
+            if override.is_dir() or override.suffix == ".safetensors":
+                sources, raw_prefix = override, prefix
+            else:
+                sidecar = override
+        hasher = NGramHasher(
+            vocab_size=c.vocab_size,
+            ngram_size=c.ngram_size,
+            heads_per_ngram=c.heads_per_ngram,
+            vocab_size_base=c.ngram_vocab_size_base,
+            ple_layer_index=ordinal,
+            eos_token_id=c.eos_id,
+            vocab_divisor=c.make_ngram_vocab_size_divisible_by,
+        )
+        width, remainder = divmod(c.ple_embed_dim, hasher.ngram_heads)
+        if not width or remainder:
+            raise ValueError("PLE embedding width must cover all N-gram heads")
+        table = DiskBackedShardedEmbedding(
+            sources,
+            prefix=raw_prefix,
+            use_mmap=mapped,
+            sidecar=sidecar,
+            hasher=hasher,
+            row_width=width,
+            scale_quantized=False,
+        )
+        model.ple_embeddings[layer_idx] = table
+
+
+def _complete(model, component, values, names):
+    c = model.config
+    if component == "embed_tokens":
+        module = _replace(
+            c, model.embed_tokens, values, _source_module(names["weight"])
+        )
+        model.embed_tokens = module
+    else:
+        parts = component.split(".")
+        parent = model
+        for part in parts[:-1]:
+            parent = getattr(parent, part)
+        leaf = parts[-1]
+        module = (
+            parent[int(leaf)] if isinstance(parent, list) else getattr(parent, leaf)
+        )
+        if isinstance(module, nn.Linear):
+            module = _replace(c, module, values, _source_module(names["weight"]))
+            setattr(parent, leaf, module)
+        else:
+            if parts[-2:-1] == ["layers"]:
+                _expert_layout(c, values, names)
+            _fill(c, module, values, names)
+            if values:
+                raise ValueError(
+                    f"Unrecognized tensors in {component}: {sorted(values)}"
+                )
+        if hasattr(module, "pack"):
+            module.pack()
+    _materialize(module)
+
+
+def _finish_head(model, values, names, files, *, cold_head):
+    c = model.config
+    weight = values["weight"]
+    spec = None
+    if "scales" in values:
+        spec = _quant_spec(
+            c, _source_module(names["weight"]), weight, values["scales"], c.hidden_size
+        )
+    if weight.shape[0] < model.active_vocab_size:
+        raise ValueError("Checkpoint output head is smaller than the active vocabulary")
+    block = _fp8_block_size(c) if "weight_scale_inv" in values else None
+    head = HeadRows(**_decode_fp8(c, values), spec=spec)
+    rows = (
+        slice(0, model.active_vocab_size)
+        if model.sample_indices is None
+        else model.sample_indices
+    )
+    model.lm_head = head.select(rows)
+    _materialize(model.lm_head)
+    if cold_head:
+        model._cold_lm_head = ColdLMHead(
+            {field: (files[key], key) for field, key in names.items()},
+            model.active_vocab_size,
+            spec=spec,
+            fp8_block_size=block,
+        )
+
+
+def load_qwen4_model(
+    model_dir,
+    *,
+    load_mtp=False,
+    ple_mmap="auto",
+    ple_path=None,
+    profile="interactive",
+    sample_indices=None,
+    vocab_remapper=None,
+    active_vocab_size=None,
+    cold_head=True,
+    fp32_router=False,
+):
+    directory = Path(model_dir)
+    config = Qwen4Config.from_model_dir(directory)
+    index = _index(directory)
+    model = Qwen4LanguageModel(config, load_mtp=load_mtp, fp32_router=fp32_router)
+    if active_vocab_size is not None:
+        if not 0 < active_vocab_size <= config.vocab_size:
+            raise ValueError("active_vocab_size must fit the configured vocabulary")
+        model.active_vocab_size = active_vocab_size
+    if vocab_remapper is not None:
+        if sample_indices is not None:
+            raise ValueError("Pass either sample_indices or a vocabulary remapper")
+        sample_indices = vocab_remapper.new_to_old
+    if sample_indices is not None:
+        ids = np.asarray(sample_indices)
+        if (
+            ids.ndim != 1
+            or not ids.size
+            or ids.dtype.kind not in "iu"
+            or np.any((ids < 0) | (ids >= model.active_vocab_size))
+            or len(np.unique(ids)) != ids.size
+        ):
+            raise ValueError(
+                "sample_indices must be unique original token IDs in the active vocabulary"
+            )
+        model.sample_indices = ids.astype(np.int32, copy=True)
+
+    try:
+        _ple_tables(model, index, ple_path, ple_mmap, profile)
+        by_shard = defaultdict(list)
+        remaining = defaultdict(int)
+        names = defaultdict(dict)
+        pending = defaultdict(dict)
+        for original, path in index.items():
+            key = _canonical(original)
+            if key.startswith(("visual.", "vision_tower.", "vision_model.")):
+                continue
+            if key.startswith("mtp.") and not load_mtp:
+                continue
+            if ".ple.ple_embedding." in key:
+                # The table and hash metadata belong to the CPU lookup, not
+                # the MLX layer. This also covers the resident CPU profile.
+                continue
+            if match := _LAYER.match(key):
+                component = match[0][:-1]
+                field = key[match.end() :]
+            elif key.startswith("mtp."):
+                scope, leaf, field = key.split(".", 2)
+                component = f"{scope}.{leaf}"
+            else:
+                component, _, field = key.partition(".")
+            if field in names[component]:
+                raise ValueError(f"Duplicate checkpoint tensor {key}")
+            by_shard[path].append((component, field, original))
+            remaining[component] += 1
+            names[component][field] = original
+
+        required = {
+            "embed_tokens",
+            "hyper_connection_mixer",
+            *(f"layers.{i}" for i in range(config.num_hidden_layers)),
+        }
+        if not config.tie_word_embeddings:
+            required.add("lm_head")
+        if load_mtp:
+            required |= {
+                "mtp." + key
+                for key in (
+                    "pre_fc_norm_embedding",
+                    "pre_fc_norm_hidden",
+                    "fc_embedding",
+                    "fc_hidden",
+                    "hyper_connection_mixer",
+                    "layers.0",
+                )
+            }
+        if missing := required - remaining.keys():
+            raise ValueError(f"Missing Qwen4 checkpoint components: {sorted(missing)}")
+
+        for path, entries in sorted(by_shard.items()):
+            # MLX safetensors loads are lazy. Drop skipped tensors before any
+            # evaluation and finish complete components before loading more.
+            shard = mx.load(str(path))
+            touched = set()
+            for component, field, original in entries:
+                pending[component][field] = shard[original]
+                remaining[component] -= 1
+                touched.add(component)
+            del shard
+            for component in sorted(touched):
+                if remaining[component] != 0:
+                    mx.eval(pending[component])  # guard: allow-eval
+                    continue
+                values = pending.pop(component)
+                if component == "lm_head":
+                    _finish_head(
+                        model, values, names[component], index, cold_head=cold_head
+                    )
+                elif component in required:
+                    if component == "embed_tokens" and "lm_head" not in names:
+                        _finish_head(
+                            model, values, names[component], index, cold_head=cold_head
+                        )
+                    _complete(model, component, values, names[component])
+                else:
+                    raise ValueError(
+                        f"Unrecognized Qwen4 checkpoint component: {component}"
+                    )
+                del values
+            mx.clear_cache()
+        return model
+    except BaseException:
+        model.close()
+        raise

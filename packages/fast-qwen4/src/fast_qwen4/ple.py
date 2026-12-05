@@ -28,7 +28,10 @@ _EOS = 248044
 _GAMMA = 0x9E3779B97F4A7C15
 _MASK64 = (1 << 64) - 1
 _PREFIX = "layers.1.ple.ple_embedding.ngram_embedding"
-_DTYPES = {"U32": "<u4", "BF16": "<u2", "F16": "<f2", "F32": "<f4", "I8": "i1"}
+_DTYPES = {
+    "U32": "<u4", "BF16": "<u2", "F16": "<f2", "F32": "<f4", "I8": "i1",
+    "U8": "u1", "F8_E4M3": "u1",
+}
 _Q4 = ("U32", "BF16", "BF16")
 _MAGIC = b"QW4PLE01"
 _HEADER = struct.Struct("<8sQQ32s")
@@ -275,6 +278,12 @@ def _bf16_bits(x):
 
 def _decode(data, kind):
     a = np.frombuffer(data, dtype=_DTYPES[kind])
+    if kind == "F8_E4M3":
+        exp = (a >> 3) & 15
+        frac = a & 7
+        magnitude = np.ldexp(frac / 8.0 + (exp != 0), np.maximum(exp, 1).astype(int) - 7)
+        magnitude[(exp == 15) & (frac == 7)] = np.nan
+        return np.where(a & 128, -magnitude, magnitude).astype(np.float32)
     return _from_bf16(a) if kind == "BF16" else a.astype(np.float32)
 
 
@@ -309,6 +318,8 @@ class DiskBackedShardedEmbedding:
         sidecar=None,
         workers=4,
         hasher=None,
+        row_width=None,
+        scale_quantized=True,
     ):
         self.hasher = hasher
         self.use_mmap = use_mmap
@@ -322,6 +333,8 @@ class DiskBackedShardedEmbedding:
         self._resident = {}
         self._resident_side = None
         self._closed = False
+        self._expected_row_width = row_width
+        self._scale_quantized = scale_quantized
         if isinstance(source, (str, os.PathLike)):
             path = Path(source)
             source = sorted(path.glob("*.safetensors")) if path.is_dir() else [path]
@@ -350,11 +363,7 @@ class DiskBackedShardedEmbedding:
             raise
 
     def _open(self, source, prefix):
-        root = (
-            r"(?:(?:language_model\.model|model\.language_model|model)\.)?"
-            if prefix == _PREFIX
-            else ""
-        )
+        root = r"(?:(?:language_model|model)\.)*" if prefix.startswith("layers.") else ""
         prefix_re = root + re.escape(prefix)
         marker = re.compile(
             prefix_re + r"\.(?:shards\.(\d+)\.(weight|scales|biases)|shard_(\d+)(?:\.(weight))?)"
@@ -397,6 +406,7 @@ class DiskBackedShardedEmbedding:
             self._scale = _decode(scale.read(), scale.kind)[0]
 
         self._shards = []
+        self._layouts = []
         offsets = [0]
         for i in range(len(entries)):
             shard = entries[i]
@@ -407,26 +417,42 @@ class DiskBackedShardedEmbedding:
                 if set(shard) != {"weight", "scales", "biases"}:
                     raise ValueError("affine PLE requires scales and biases")
                 tensors = tuple(shard[k] for k in ("weight", "scales", "biases"))
-                width = w.shape[1] * 8
+                scale, bias = tensors[1:]
+                if len(scale.shape) != 2:
+                    raise ValueError("invalid PLE affine scale matrix")
+                width = self._expected_row_width or scale.shape[1] * 32
+                group, group_remainder = divmod(width, scale.shape[1])
+                bits, leftover = divmod(w.shape[1] * 32, width)
                 if (
-                    tuple(t.kind for t in tensors) != _Q4
-                    or width % 32
-                    or any(t.shape != (w.shape[0], width // 32) for t in tensors[1:])
+                    leftover or bits not in (3, 4, 6, 8)
+                    or group_remainder or group not in (32, 64, 128)
+                    or scale.kind not in ("BF16", "F16", "F32")
+                    or bias.kind != scale.kind or bias.shape != scale.shape
+                    or scale.shape[0] != w.shape[0]
                 ):
-                    raise ValueError("invalid 4-bit g32 PLE shard")
-            elif w.kind in ("BF16", "F16", "I8") and len(shard) == 1:
+                    raise ValueError("invalid affine g32 PLE shard")
+            elif w.kind in ("BF16", "F16", "F32", "I8", "F8_E4M3", "U8") and len(shard) == 1:
                 tensors = (w,)
                 width = w.shape[1]
+                bits = group = None
             else:
                 raise ValueError("unsupported PLE shard dtype/layout")
-            if i and self.row_width != width:
+            if (i and self.row_width != width) or (
+                self._expected_row_width is not None and self._expected_row_width != width
+            ):
                 raise ValueError("inconsistent PLE shard widths")
             self.row_width = width
             self._shards.append(tensors)
+            self._layouts.append(
+                (tuple(t.kind for t in tensors), tuple(t.row_bytes for t in tensors), bits, group)
+            )
             offsets.append(offsets[-1] + w.shape[0])
         self._offsets = tuple(offsets)
         self.row_count = offsets[-1]
-        self._all_q4 = all(len(shard) == 3 for shard in self._shards)
+        self._all_q4 = all(
+            kinds == _Q4 and bits == 4 and group == 32
+            for kinds, _, bits, group in self._layouts
+        )
         self.row_stride = self.row_width // 2 + 4 * (self.row_width // 32)
         if self.hasher is not None and self.hasher.row_count != self.row_count:
             raise ValueError(
@@ -519,11 +545,10 @@ class DiskBackedShardedEmbedding:
 
         layouts = {}
         for i, shard in enumerate(shard_ids):
-            kinds = tuple(t.kind for t in self._shards[shard])
-            layouts.setdefault(kinds, []).append(i)
-        for kinds, positions in layouts.items():
+            layouts.setdefault(self._layouts[shard], []).append(i)
+        for (kinds, sizes, width_bits, group), positions in layouts.items():
             payload = b"".join(records[i] for i in positions)
-            if kinds == _Q4:
+            if width_bits == 4 and group == 32 and kinds == _Q4:
                 raw = np.frombuffer(payload, dtype=np.uint8).reshape(
                     -1, self.row_stride
                 )
@@ -534,12 +559,28 @@ class DiskBackedShardedEmbedding:
                 )
                 values = _dequant_rows(w.view("<u4"), s.view("<u2"), b.view("<u2"))
                 bits = _bf16_bits(values)
-                if self._scale is not None:
+                if self._scale is not None and self._scale_quantized:
+                    bits = _bf16_bits(_from_bf16(bits) * self._scale)
+            elif width_bits is not None:
+                raw = np.frombuffer(payload, dtype=np.uint8).reshape(-1, sum(sizes))
+                w, s, b = np.split(raw, np.cumsum(sizes)[:-1], axis=1)
+                packed = np.ascontiguousarray(w).view("<u4")
+                pos = np.arange(self.row_width, dtype=np.uint32) * width_bits
+                words = np.pad(packed, ((0, 0), (0, 1)))
+                shift = pos % 32
+                lo = words[:, pos // 32] >> shift
+                hi = words[:, pos // 32 + 1] << (32 - shift)
+                codes = ((lo | hi) & ((1 << width_bits) - 1)).reshape(len(positions), -1, group)
+                s = _decode(s.tobytes(), kinds[1]).reshape(len(positions), -1, 1)
+                b = _decode(b.tobytes(), kinds[2]).reshape(len(positions), -1, 1)
+                bits = _bf16_bits((codes * s + b).reshape(len(positions), self.row_width))
+                if self._scale is not None and self._scale_quantized:
                     bits = _bf16_bits(_from_bf16(bits) * self._scale)
             elif kinds[0] == "BF16" and self._scale is None:
                 bits = np.frombuffer(payload, dtype="<u2").reshape(-1, self.row_width)
             else:
-                values = _decode(payload, kinds[0]).reshape(-1, self.row_width)
+                kind = "F8_E4M3" if kinds[0] == "U8" and self._scale is not None else kinds[0]
+                values = _decode(payload, kind).reshape(-1, self.row_width)
                 bits = _bf16_bits(
                     values if self._scale is None else values * self._scale
                 )
