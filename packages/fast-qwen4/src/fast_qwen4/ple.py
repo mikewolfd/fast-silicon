@@ -191,6 +191,45 @@ class _TensorRange:
             self.offset + row * self.row_bytes, count * self.row_bytes
         )
 
+    def read_row_into(self, row: int, dst: np.ndarray) -> None:
+        if row < 0 or row >= (self.shape[0] if self.shape else 1):
+            raise ValueError("row index outside safetensors tensor")
+        dt = np.dtype(_DTYPES[self.kind])
+        row_shape = self.shape[1:]
+        if dst.dtype != dt or dst.shape != row_shape:
+            raise ValueError(
+                f"destination shape/dtype {dst.shape}/{dst.dtype} != {row_shape}/{dt}"
+            )
+        byte_off = self.offset + row * self.row_bytes
+        mm = self.file._map
+        if mm is not None:
+            view = np.frombuffer(
+                mm, dtype=dt, count=math.prod(row_shape), offset=byte_off
+            ).reshape(row_shape)
+            np.copyto(dst, view)
+            del view
+            return
+        raw = self.file.read(byte_off, self.row_bytes)
+        np.copyto(dst, np.frombuffer(raw, dtype=dt).reshape(row_shape))
+
+    def read_all_into(self, dst: np.ndarray) -> None:
+        dt = np.dtype(_DTYPES[self.kind])
+        if dst.dtype != dt or dst.shape != self.shape:
+            raise ValueError(
+                f"destination shape/dtype {dst.shape}/{dst.dtype} != {self.shape}/{dt}"
+            )
+        n_elem = math.prod(self.shape)
+        mm = self.file._map
+        if mm is not None:
+            view = np.frombuffer(
+                mm, dtype=dt, count=n_elem, offset=self.offset
+            ).reshape(self.shape)
+            np.copyto(dst, view)
+            del view
+            return
+        raw = self.file.read(self.offset, n_elem * dt.itemsize)
+        np.copyto(dst, np.frombuffer(raw, dtype=dt).reshape(self.shape))
+
 
 class SafeTensorMMap:
     """Read only the header and requested byte ranges. Positional reads share no cursor."""

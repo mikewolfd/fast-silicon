@@ -40,6 +40,9 @@ _EXPORTS = {
     "FastQwen4OpenAIAdapter": "server",
     "FastQwen4Server": "server",
     "make_qwen4_handler": "server",
+    "ColdExpertLayerStore": "expert_offload",
+    "ExpertOffloadPool": "expert_offload",
+    "resolve_cold_expert_offload_ratio": "expert_offload",
 }
 __all__ = list(_EXPORTS)
 

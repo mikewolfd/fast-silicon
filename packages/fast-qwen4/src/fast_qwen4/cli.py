@@ -57,6 +57,11 @@ def _add_common_model_args(parser: argparse.ArgumentParser) -> None:
         default="auto",
         help="Live GDN recurrent state precision (default: auto -> fp32)",
     )
+    parser.add_argument(
+        "--cold-expert-offload",
+        default="auto",
+        help="Cold MoE expert mmap offload ratio: auto (0.0 >=36GB, 0.20 <=24GB), off, or float in [0.0, 0.5]",
+    )
 
 
 def _add_generation_args(
@@ -120,6 +125,18 @@ def _validate_common_args(args: argparse.Namespace) -> None:
             "--ple-mmap off cannot be combined with an effective PLE override "
             "(--ple-path or FAST_QWEN4_PLE_PATH)"
         )
+    offload = str(getattr(args, "cold_expert_offload", "auto")).strip().lower()
+    if offload not in ("auto", "off", "none", "false"):
+        try:
+            ratio = float(offload)
+        except ValueError as exc:
+            raise ValueError(
+                f"--cold-expert-offload must be auto, off, or a float in [0.0, 0.5], got {args.cold_expert_offload!r}"
+            ) from exc
+        if not math.isfinite(ratio) or ratio < 0.0 or ratio > 0.5:
+            raise ValueError(
+                f"--cold-expert-offload must be in [0.0, 0.5], got {args.cold_expert_offload!r}"
+            )
     if hasattr(args, "batch_size") and args.batch_size < 1:
         raise ValueError(f"--batch-size must be positive, got {args.batch_size}")
     if hasattr(args, "shard_rows") and args.shard_rows < 1:
@@ -201,16 +218,20 @@ def _effective_gdn_mode(mode: str) -> str:
 def _make_engine(args: argparse.Namespace, *, profile: str):
     from .engine import FastQwen4Engine
 
-    return FastQwen4Engine(
-        model_dir=args.model,
-        local_files_only=not bool(args.download),
-        vocab_out=args.vocab_profile,
-        ple_path=args.ple_path,
-        ple_mmap=args.ple_mmap,
-        profile=profile,
-        load_mtp="auto" if args.mtp == "auto" else (args.mtp == "on"),
-        gdn_state_mode=_effective_gdn_mode(args.gdn_state_mode),
-    )
+    kwargs: dict[str, Any] = {
+        "model_dir": args.model,
+        "local_files_only": not bool(args.download),
+        "vocab_out": args.vocab_profile,
+        "ple_path": args.ple_path,
+        "ple_mmap": args.ple_mmap,
+        "profile": profile,
+        "load_mtp": "auto" if args.mtp == "auto" else (args.mtp == "on"),
+        "gdn_state_mode": _effective_gdn_mode(args.gdn_state_mode),
+    }
+    offload = getattr(args, "cold_expert_offload", "auto")
+    if offload != "auto":
+        kwargs["cold_expert_offload_ratio"] = offload
+    return FastQwen4Engine(**kwargs)
 
 
 def _thinking_extra_kwargs(

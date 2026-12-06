@@ -612,6 +612,11 @@ def _parse_extra_flags(extra_args: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--gdn-state-mode", choices=("auto", "fp32", "int8_blk32", "int8_ef4"), default="fp32")
     p.add_argument("--fp32-router", action="store_true", default=False)
     p.add_argument(
+        "--cold-expert-offload",
+        default="auto",
+        help="fast-qwen4 cold MoE expert offload ratio: auto, off, or float in [0.0, 0.5]",
+    )
+    p.add_argument(
         "--pplx-doc-pooling",
         choices=("single", "maxsim_1024", "maxsim_512", "top2_512"),
         default="single",
@@ -2478,6 +2483,7 @@ def _run_qwen4_special_suite_worker(
         load_mtp=load_mtp,
         gdn_state_mode=eff_gdn,
         fp32_router=bool(extra.fp32_router),
+        cold_expert_offload_ratio=extra.cold_expert_offload,
     )
     cold_load_sec = round(time.perf_counter() - t_load0, 4)
     try:
@@ -2492,6 +2498,8 @@ def _run_qwen4_special_suite_worker(
         _mx_sync()
         _mx_reset_peak()
         _reset_qwen4_sparse_counters(eng.model)
+        if getattr(eng.model, "_expert_offload_pool", None) is not None:
+            eng.model._expert_offload_pool.reset_stats()
 
         spec = preflight["spec"]
         raw_cases = list(spec["cases"])
@@ -2689,6 +2697,12 @@ def _run_qwen4_special_suite_worker(
             "requested_gdn_state_mode": extra.gdn_state_mode,
             "effective_gdn_state_mode": eff_gdn,
             "ple_mmap": extra.ple_mmap,
+            "cold_expert_offload_ratio": float(getattr(eng.model, "_cold_expert_offload_ratio", 0.0)),
+            "cold_expert_offload_stats": (
+                eng.model._expert_offload_pool.stats()
+                if getattr(eng.model, "_expert_offload_pool", None) is not None
+                else None
+            ),
             "total_completion_tokens": total_completion_tokens,
             "decode_tok_s": decode_tok_s,
             "e2e_tok_s": e2e_tok_s,
@@ -2879,6 +2893,7 @@ def _run_llm_worker(
             load_mtp=load_mtp_opt,
             gdn_state_mode=eff_gdn,
             fp32_router=bool(extra.fp32_router),
+            cold_expert_offload_ratio=extra.cold_expert_offload,
         )
         qwen4_cold_load_sec = round(time.perf_counter() - t_q4_load, 4)
         ltok = eng.tokenizer.llguidance_tokenizer()
@@ -2953,6 +2968,14 @@ def _run_llm_worker(
             "requested_gdn_state_mode": extra.gdn_state_mode,
             "effective_gdn_state_mode": eff_gdn,
             "ple_mmap": extra.ple_mmap,
+            "cold_expert_offload_ratio": float(
+                getattr(getattr(eng, "model", None), "_cold_expert_offload_ratio", 0.0)
+            ),
+            "cold_expert_offload_stats": (
+                eng.model._expert_offload_pool.stats()
+                if getattr(getattr(eng, "model", None), "_expert_offload_pool", None) is not None
+                else None
+            ),
             "batch_size": batch_sz,
             "cold_load_sec": qwen4_cold_load_sec,
             "mlx_cache_limit_mb": extra.mlx_cache_limit_mb,
@@ -3373,6 +3396,11 @@ def _run_llm_worker(
                             "historical_omlx_speedup_vs_308s": round(308.0 / max(wall4, 1e-6), 3),
                             "mlx_peak_gib": after_work["mlx_peak_gib"],
                             "memory_phases": dict(qwen4_mem_phases),
+                            "cold_expert_offload_stats": (
+                                eng.model._expert_offload_pool.stats()
+                                if getattr(eng.model, "_expert_offload_pool", None) is not None
+                                else None
+                            ),
                             **_qwen4_layer_telemetry(eng.model, extra.gdn_state_mode),
                         }
                     )

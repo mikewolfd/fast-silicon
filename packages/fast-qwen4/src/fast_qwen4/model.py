@@ -739,13 +739,19 @@ class _ExpertProjection(nn.Module):
 
 
 class _SwitchGLU(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, *, num_experts=None):
         super().__init__()
-        e, h, i = config.num_experts, config.hidden_size, config.moe_intermediate_size
+        e = config.num_experts if num_experts is None else int(num_experts)
+        h, i = config.hidden_size, config.moe_intermediate_size
         self.gate_up_proj = _ExpertProjection(e, 2 * i, h)
         self.down_proj = _ExpertProjection(e, h, i)
+        self._offload = None
 
     def forward_sorted(self, x, experts):
+        if self._offload is not None:
+            from .expert_offload import offload_switch_glu_forward_sorted
+
+            return offload_switch_glu_forward_sorted(self, x, experts)
         order = mx.argsort(experts.reshape(-1))
         rhs = experts.reshape(-1)[order]
         lhs = order // experts.shape[-1]
@@ -755,6 +761,10 @@ class _SwitchGLU(nn.Module):
         return down, mx.argsort(order).astype(mx.uint32)
 
     def __call__(self, x, experts, *, exact=False):
+        if self._offload is not None:
+            from .expert_offload import offload_switch_glu_call
+
+            return offload_switch_glu_call(self, x, experts, exact=exact)
         if exact or experts.size < 64:
             gate, up = mx.split(
                 self.gate_up_proj(
@@ -1376,6 +1386,8 @@ class Qwen4LanguageModel(nn.Module):
         self._fast_b1_weights = None
         self._model_dir = None
         self._fp32_router = bool(fp32_router)
+        self._expert_offload_pool = None
+        self._cold_expert_offload_ratio = 0.0
 
     def _activation_dtype(self):
         return (
@@ -1937,6 +1949,9 @@ class Qwen4LanguageModel(nn.Module):
             embedding.close()
         if self._cold_lm_head is not None:
             self._cold_lm_head.close()
+        if self._expert_offload_pool is not None:
+            self._expert_offload_pool.close()
+            self._expert_offload_pool = None
 
 
 def load_qwen4_model(model_dir, **kwargs):
