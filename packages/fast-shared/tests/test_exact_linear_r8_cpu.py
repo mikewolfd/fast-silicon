@@ -167,6 +167,37 @@ def test_gpu_qmv_248_all_variants_exact_r2_to_r16(bits: int, group_size: int) ->
     assert all(key[0] <= 8 for key in _MULTI_ROW_QMV_KERNELS), "R > 8 must split into <= 8-row passes"
 
 
+@pytest.mark.parametrize("bits", (2, 4, 8))
+def test_gpu_qmv_fast_stream_double_buffer_and_subnormals_exact(bits: int) -> None:
+    """Multi-K double-buffered fast_stream matches 1-row MLX to 0.0 ULP on subnormals, +-0.0, and partial TGs."""
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU required for Metal QMV kernels")
+
+    # in_d=1536 triggers 3 K-steps (512*3) for 2/4-bit (wrapping double-buffer buf 0->1->0)
+    # and 6 K-steps for 8-bit; out_d=9 triggers an active+inactive partial threadgroup.
+    in_d, out_d = 1536, 9
+    with _use_device(mx.gpu):
+        mx.random.seed(7000 + bits)
+        w = (mx.random.normal((out_d, in_d)) * 0.25).astype(mx.bfloat16)
+        wq, sc, bi = mx.quantize(w, group_size=64, bits=bits, mode="affine")
+
+        rng = np.random.default_rng(7000 + bits)
+        raw = np.zeros((1, 8, in_d), dtype=np.uint16)
+        raw[0, 0] = rng.integers(0, 128, size=in_d, dtype=np.uint16)  # positive subnormals & +0.0
+        raw[0, 1] = rng.integers(0, 128, size=in_d, dtype=np.uint16) | 0x8000  # negative subnormals & -0.0
+        raw[0, 2] = 0x0000  # +0.0
+        raw[0, 3] = 0x8000  # -0.0
+        raw[0, 4:] = rng.integers(0x3A00, 0x4300, size=(4, in_d), dtype=np.uint16)
+        x8 = mx.array(raw).view(mx.bfloat16)
+        ref8 = _ref_qmv_bf16(x8, wq, sc, bi, group_size=64, bits=bits)
+        mx.eval(wq, sc, bi, x8, ref8)  # guard: allow-eval
+
+        for r in (4, 5, 6, 7, 8):
+            xr = mx.contiguous(x8[:, :r])
+            got = try_multi_row_qmv_exact_bf16(xr, wq, sc, bi, group_size=64, bits=bits)
+            _assert_bit_exact_bf16(got, ref8[:, :r], f"gpu fast_stream edge b{bits} R={r}")
+
+
 @pytest.mark.parametrize("bits", (3, 5, 6))
 @pytest.mark.parametrize("group_size", (32, 64, 128))
 def test_gpu_qmv_356_exact_r2_to_r16(bits: int, group_size: int) -> None:
