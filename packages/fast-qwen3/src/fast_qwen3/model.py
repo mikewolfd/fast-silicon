@@ -258,7 +258,7 @@ def _run_gdn_recurrence(
     s_len = int(q.shape[1]) if q.ndim >= 2 else 0
     dk = int(q.shape[-1]) if q.ndim >= 1 else 0
 
-    if eff_exact and s_len > 1:
+    if eff_exact and s_len >= 1:
         prev_is_fp32_compat = (
             prev_rec is None
             or isinstance(prev_rec, tuple)
@@ -267,55 +267,43 @@ def _run_gdn_recurrence(
         g_is_3d_compat = g.ndim == 3 or (g.ndim == 4 and int(g.shape[-1]) == 1)
         metal_gpu_ok = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
         if (
-            not use_gdn_kernel
-            and state_mode == "fp32"
+            state_mode == "fp32"
             and dk == 128
             and prev_is_fp32_compat
             and g_is_3d_compat
             and metal_gpu_ok
         ):
             # Single-launch exact-order FP32 Metal kernel (`_gdn_exact_decode_kernel`, 1*(R+W) state DRAM)
-            # matches `T=1` `mx.fast.gated_delta_update` to `0.0 ULP`: MLX's frontend coerces `g` and
-            # `beta` to `q.dtype` before dispatching to `seq_gated_delta_`, so matching that coercion
-            # preserves bit-exact parity across `T >= 2` on both Apple9 and Apple10.
-            g_in = g if g.dtype == q.dtype else g.astype(q.dtype)
-            beta_in = beta if beta.dtype == q.dtype else beta.astype(q.dtype)
+            # preserves full FP32 `g` precision and routes both `T=1` and `T>1` through the identical
+            # reduction tree (`0.0 ULP` across `T=1..16` on MLX 0.32.4/Apple9 and MLX 0.32.5/Apple10).
             return gdn_delta_update(
                 q,
                 k,
                 v,
-                g_in,
-                beta_in,
+                g,
+                beta,
                 prev_rec,
                 state_mode="fp32",
                 exact_order=True,
             )
-        if (
-            use_gdn_kernel
-            and state_mode == "fp32"
-            and metal_gpu_ok
-            and dk >= 32
-            and (dk % 32 == 0)
-            and g_is_3d_compat
-        ):
-            return gdn_delta_update(q, k, v, g, beta, prev_rec, state_mode=state_mode)
-        # Fallback for non-128 `dk`, quantized/BF16 states (which requantize per step), or CPU:
-        # replay sequential `T=1` steps so outputs and state match `T=1` decode to `0.0 ULP`.
-        rec = prev_rec
-        ys: list[mx.array] = []
-        for j in range(s_len):
-            yj, rec = _run_gdn_recurrence(
-                q[:, j : j + 1],
-                k[:, j : j + 1],
-                v[:, j : j + 1],
-                g[:, j : j + 1],
-                beta[:, j : j + 1],
-                rec,
-                state_mode=state_mode,
-                exact_order=False,
-            )
-            ys.append(yj)
-        return mx.concatenate(ys, axis=1), rec
+        if s_len > 1:
+            # Fallback for non-128 `dk`, quantized/BF16 states (which requantize per step), or CPU:
+            # replay sequential `T=1` steps so outputs and state match `T=1` decode to `0.0 ULP`.
+            rec = prev_rec
+            ys: list[mx.array] = []
+            for j in range(s_len):
+                yj, rec = _run_gdn_recurrence(
+                    q[:, j : j + 1],
+                    k[:, j : j + 1],
+                    v[:, j : j + 1],
+                    g[:, j : j + 1],
+                    beta[:, j : j + 1],
+                    rec,
+                    state_mode=state_mode,
+                    exact_order=False,
+                )
+                ys.append(yj)
+            return mx.concatenate(ys, axis=1), rec
 
     if use_gdn_kernel:
         return gdn_delta_update(q, k, v, g, beta, prev_rec, state_mode=state_mode)

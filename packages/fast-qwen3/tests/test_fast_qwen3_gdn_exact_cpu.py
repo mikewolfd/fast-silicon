@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 import fast_qwen3.model as q3_model
+from fast_qwen3.gdn_kernels import gated_delta_update_fallback
 from fast_qwen3.model import (
     DeltaSlotCache,
     FastQwen3Model,
@@ -54,6 +55,33 @@ def _make_qwen35_gdn_inputs(
     return q, k, v, g, beta, prev
 
 
+def _seq_exact_ref(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    g: mx.array,
+    beta: mx.array,
+    prev: mx.array | None,
+) -> tuple[mx.array, mx.array]:
+    t_len = int(q.shape[1])
+    rec: mx.array | tuple[mx.array, ...] | None = prev
+    ys: list[mx.array] = []
+    for j in range(t_len):
+        yj, rec = _run_gdn_recurrence(
+            q[:, j : j + 1],
+            k[:, j : j + 1],
+            v[:, j : j + 1],
+            g[:, j : j + 1],
+            beta[:, j : j + 1],
+            rec,
+            state_mode="fp32",
+            exact_order=True,
+        )
+        ys.append(yj)
+    assert isinstance(rec, mx.array)
+    return mx.concatenate(ys, axis=1), rec
+
+
 def _seq_mlx_ref(
     q: mx.array,
     k: mx.array,
@@ -79,25 +107,28 @@ def _seq_mlx_ref(
     return mx.concatenate(ys, axis=1), rec
 
 
-def test_run_gdn_recurrence_exact_order_t1_to_t8_bit_exact(
+def test_run_gdn_recurrence_exact_order_t1_to_t16_bit_exact_and_fp32_g_preserved(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Exact-order `_run_gdn_recurrence` matches `T=1` `mx.fast.gated_delta_update` to `0.0 ULP` across `T=1..9`."""
+    """Exact-order `_run_gdn_recurrence` preserves FP32 `g` and is `0.0 ULP` invariant across `T=1..16`."""
     monkeypatch.delenv("FAST_QWEN3_USE_GDN_METAL", raising=False)
     is_gpu = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
 
-    calls: list[tuple[int, bool]] = []
+    calls: list[tuple[int, bool, mx.Dtype]] = []
+    seen_g: list[mx.array] = []
     orig_gdn_delta = q3_model.gdn_delta_update
 
     def _spy_gdn_delta(*args: Any, **kwargs: Any) -> Any:
         q_arg = args[0]
-        calls.append((int(q_arg.shape[1]), bool(kwargs.get("exact_order", False))))
+        g_arg = args[3]
+        calls.append((int(q_arg.shape[1]), bool(kwargs.get("exact_order", False)), g_arg.dtype))
+        seen_g.append(g_arg)
         return orig_gdn_delta(*args, **kwargs)
 
     monkeypatch.setattr(q3_model, "gdn_delta_update", _spy_gdn_delta)
 
     for with_prev in (False, True):
-        for t_len in (1, 2, 3, 4, 5, 6, 7, 8, 9):
+        for t_len in (1, 2, 3, 4, 5, 6, 7, 8, 9, 16):
             q, k, v, g, beta, prev = _make_qwen35_gdn_inputs(
                 t_len=t_len,
                 hk=16,
@@ -107,9 +138,10 @@ def test_run_gdn_recurrence_exact_order_t1_to_t8_bit_exact(
                 seed=100 + t_len + (50 if with_prev else 0),
                 with_prev=with_prev,
             )
-            y_ref, rec_ref = _seq_mlx_ref(q, k, v, g, beta, prev)
+            y_ref, rec_ref = _seq_exact_ref(q, k, v, g, beta, prev)
 
             calls.clear()
+            seen_g.clear()
             y_ex, rec_ex = _run_gdn_recurrence(
                 q, k, v, g, beta, prev, state_mode="fp32", exact_order=True
             )
@@ -120,23 +152,60 @@ def test_run_gdn_recurrence_exact_order_t1_to_t8_bit_exact(
             assert _u32_diff_count(rec_ex, rec_ref) == 0, f"rec mismatch at T={t_len}, with_prev={with_prev}"
             assert _u16_diff_count(rec_ex, rec_ref) == 0
 
-            if is_gpu and t_len > 1:
-                assert calls == [(t_len, True)], f"Expected single exact_order launch at T={t_len}, got {calls}"
+            if is_gpu:
+                assert calls == [(t_len, True, mx.float32)], (
+                    f"Expected single FP32-g exact_order launch at T={t_len}, got {calls}"
+                )
+                assert _u32_diff_count(seen_g[0], g) == 0, "g must not be truncated to BF16"
             else:
                 assert calls == []
 
-    # Verify context manager enables exact_order and explicit exact_order=False overrides it cleanly.
+    # Explicitly verify FP32 gate preservation (no destructive BF16 truncation on near-1.0 decays).
+    if is_gpu:
+        q4, k4, v4, _, beta4, prev4 = _make_qwen35_gdn_inputs(t_len=4, seed=404, with_prev=True)
+        mx.random.seed(405)
+        g_near1 = mx.clip(
+            mx.array(0.996, dtype=mx.float32) + mx.random.normal((1, 4, 32)).astype(mx.float32) * 0.0015,
+            0.90,
+            0.9999,
+        )
+        g_bf16_rt = g_near1.astype(mx.bfloat16).astype(mx.float32)
+        mx.eval(g_near1, g_bf16_rt)
+        assert _u32_diff_count(g_near1, g_bf16_rt) > 0
+
+        y_fp32, rec_fp32 = _run_gdn_recurrence(
+            q4, k4, v4, g_near1, beta4, prev4, state_mode="fp32", exact_order=True
+        )
+        y_trunc, rec_trunc = _run_gdn_recurrence(
+            q4, k4, v4, g_bf16_rt, beta4, prev4, state_mode="fp32", exact_order=True
+        )
+        _, rec_fb = gated_delta_update_fallback(
+            q4, k4, v4, g_near1, beta4, prev4, state_mode="fp32"
+        )
+        assert isinstance(rec_fp32, mx.array) and isinstance(rec_trunc, mx.array) and isinstance(rec_fb, mx.array)
+        mx.eval(y_fp32, rec_fp32, y_trunc, rec_trunc, rec_fb)
+        err_fp32 = float(np.max(np.abs(np.asarray(rec_fp32) - np.asarray(rec_fb))))
+        err_trunc = float(np.max(np.abs(np.asarray(rec_trunc) - np.asarray(rec_fb))))
+        assert err_fp32 < 1e-6, f"FP32-g exact kernel drifted from FP32 fallback: {err_fp32}"
+        assert err_trunc > 1e-4, f"Expected BF16-truncated g to diverge noticeably, got {err_trunc}"
+        assert _u32_diff_count(rec_fp32, rec_trunc) > 0
+
+    # Verify context manager routes both T=1 and T=4 through exact_order and explicit False overrides it.
     q4, k4, v4, g4, beta4, prev4 = _make_qwen35_gdn_inputs(t_len=4, seed=777, with_prev=True)
-    y_ref4, rec_ref4 = _seq_mlx_ref(q4, k4, v4, g4, beta4, prev4)
+    y_ref4, rec_ref4 = _seq_exact_ref(q4, k4, v4, g4, beta4, prev4)
     calls.clear()
     with exact_gdn_order(True):
-        y_ctx, rec_ctx = _run_gdn_recurrence(q4, k4, v4, g4, beta4, prev4, state_mode="fp32")
-        assert isinstance(rec_ctx, mx.array)
-        mx.eval(y_ref4, rec_ref4, y_ctx, rec_ctx)
-        assert _u16_diff_count(y_ctx, y_ref4) == 0
-        assert _u32_diff_count(rec_ctx, rec_ref4) == 0
+        y_ctx1, rec_ctx1 = _run_gdn_recurrence(
+            q4[:, :1], k4[:, :1], v4[:, :1], g4[:, :1], beta4[:, :1], prev4, state_mode="fp32"
+        )
+        y_ctx4, rec_ctx4 = _run_gdn_recurrence(q4, k4, v4, g4, beta4, prev4, state_mode="fp32")
+        assert isinstance(rec_ctx1, mx.array) and isinstance(rec_ctx4, mx.array)
+        mx.eval(y_ref4, rec_ref4, y_ctx1, rec_ctx1, y_ctx4, rec_ctx4)
+        assert _u16_diff_count(y_ctx1, y_ref4[:, :1]) == 0
+        assert _u16_diff_count(y_ctx4, y_ref4) == 0
+        assert _u32_diff_count(rec_ctx4, rec_ref4) == 0
         if is_gpu:
-            assert calls == [(4, True)]
+            assert calls == [(1, True, mx.float32), (4, True, mx.float32)]
 
         calls.clear()
         _, _ = _run_gdn_recurrence(
@@ -144,7 +213,7 @@ def test_run_gdn_recurrence_exact_order_t1_to_t8_bit_exact(
         )
         assert calls == []
 
-    # After context exits, default reverts to exact_order=False.
+    # After context exits, default reverts to exact_order=False (native mx.fast.gated_delta_update).
     calls.clear()
     _, _ = _run_gdn_recurrence(q4, k4, v4, g4, beta4, prev4, state_mode="fp32")
     assert calls == []
@@ -153,15 +222,15 @@ def test_run_gdn_recurrence_exact_order_t1_to_t8_bit_exact(
 def test_delta_slot_cache_rollback_to_accepted_exact_order_bit_exact(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`DeltaSlotCache.rollback_to_accepted` matches fresh `T=1` replay (`0` diffs) for `keep_c in 0,1,2,3,5,7`."""
+    """`DeltaSlotCache.rollback_to_accepted` matches fresh `T=1` exact replay (`0` diffs) for `keep_c=0..7`."""
     monkeypatch.delenv("FAST_QWEN3_USE_GDN_METAL", raising=False)
     is_gpu = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
 
-    calls: list[tuple[int, bool]] = []
+    calls: list[tuple[int, bool, mx.Dtype]] = []
     orig_gdn_delta = q3_model.gdn_delta_update
 
     def _spy_gdn_delta(*args: Any, **kwargs: Any) -> Any:
-        calls.append((int(args[0].shape[1]), bool(kwargs.get("exact_order", False))))
+        calls.append((int(args[0].shape[1]), bool(kwargs.get("exact_order", False)), args[3].dtype))
         return orig_gdn_delta(*args, **kwargs)
 
     monkeypatch.setattr(q3_model, "gdn_delta_update", _spy_gdn_delta)
@@ -178,21 +247,24 @@ def test_delta_slot_cache_rollback_to_accepted_exact_order_bit_exact(
     conv_in = mx.concatenate([init_conv, qkv_steps], axis=1)
     mx.eval(init_conv, qkv_steps, conv_in)
 
-    # Precompute fresh T=1 sequential reference states for every prefix length keep_c in 0..7.
+    # Precompute fresh T=1 sequential exact reference states for every prefix length keep_c in 0..7.
     ref_states: dict[int, tuple[mx.array, mx.array]] = {0: (init_conv, prev_rec)}
     cur_conv = init_conv
-    cur_rec = prev_rec
+    cur_rec: mx.array | tuple[mx.array, ...] | None = prev_rec
     for step_idx in range(t_total):
         step_conv_in = mx.concatenate([cur_conv, qkv_steps[:, step_idx : step_idx + 1, :]], axis=1)
         cur_conv = mx.contiguous(step_conv_in[:, -(conv_k - 1) :, :])
-        _, cur_rec = mx.fast.gated_delta_update(
+        _, cur_rec = _run_gdn_recurrence(
             q[:, step_idx : step_idx + 1],
             k[:, step_idx : step_idx + 1],
             v[:, step_idx : step_idx + 1],
             g[:, step_idx : step_idx + 1],
             beta[:, step_idx : step_idx + 1],
             cur_rec,
+            state_mode="fp32",
+            exact_order=True,
         )
+        assert isinstance(cur_rec, mx.array)
         mx.eval(cur_conv, cur_rec)
         ref_states[step_idx + 1] = (cur_conv, cur_rec)
 
@@ -223,8 +295,10 @@ def test_delta_slot_cache_rollback_to_accepted_exact_order_bit_exact(
         assert _u32_diff_count(cache._rec_state, exp_rec) == 0, f"_rec_state u32 mismatch for keep_c={keep_c}"
         assert _u16_diff_count(cache._rec_state, exp_rec) == 0, f"_rec_state u16 mismatch for keep_c={keep_c}"
 
-        if is_gpu and keep_c > 1:
-            assert calls == [(keep_c, True)], f"Expected single exact_order rollback launch at keep_c={keep_c}"
+        if is_gpu and keep_c >= 1:
+            assert calls == [(keep_c, True, mx.float32)], (
+                f"Expected single FP32-g exact_order rollback launch at keep_c={keep_c}, got {calls}"
+            )
         else:
             assert calls == []
 
@@ -313,7 +387,7 @@ def test_run_gdn_recurrence_exact_order_fallback_safety(
 def test_fast_qwen3_model_forward_hidden_exact_order_and_rollback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`FastQwen3Model.forward_hidden(..., exact_order=True)` threads exact GDN through layers and rollback."""
+    """`FastQwen3Model.forward_hidden(..., exact_order=True)` routes both `T=1` & `T>1` + rollback cleanly."""
     monkeypatch.delenv("FAST_QWEN3_USE_GDN_METAL", raising=False)
     is_gpu = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
 
@@ -388,15 +462,22 @@ def test_fast_qwen3_model_forward_hidden_exact_order_and_rollback(
     _ = model.forward_hidden(prefill, cache)
     mx.eval(*(c._rec_state for c in cache if isinstance(c, DeltaSlotCache) and c._rec_state is not None))
 
-    calls: list[tuple[int, bool]] = []
+    calls: list[tuple[int, bool, mx.Dtype]] = []
     orig_gdn_delta = q3_model.gdn_delta_update
 
     def _spy_gdn_delta(*args: Any, **kwargs: Any) -> Any:
-        calls.append((int(args[0].shape[1]), bool(kwargs.get("exact_order", False))))
+        calls.append((int(args[0].shape[1]), bool(kwargs.get("exact_order", False)), args[3].dtype))
         return orig_gdn_delta(*args, **kwargs)
 
     monkeypatch.setattr(q3_model, "gdn_delta_update", _spy_gdn_delta)
 
+    # T=1 exact_order also routes through FP32-g exact_order kernel on Metal GPU.
+    h_t1 = model.forward_hidden(mx.array([[17]], dtype=mx.int32), cache, exact_order=True)
+    mx.eval(h_t1)
+    if is_gpu:
+        assert calls == [(1, True, mx.float32)]
+
+    calls.clear()
     gdn_cache = cache[0]
     assert isinstance(gdn_cache, DeltaSlotCache)
     gdn_cache.record_verify_trace = True
@@ -405,7 +486,7 @@ def test_fast_qwen3_model_forward_hidden_exact_order_and_rollback(
     mx.eval(h_ver)
     assert gdn_cache._verify_trace_exact_order is True
     if is_gpu:
-        assert calls == [(4, True)]
+        assert calls == [(4, True, mx.float32)]
 
     calls.clear()
     gdn_cache.rollback_to_accepted(3, cfg.linear_conv_kernel_dim)
@@ -414,4 +495,4 @@ def test_fast_qwen3_model_forward_hidden_exact_order_and_rollback(
     assert gdn_cache._verify_trace is None
     assert gdn_cache._verify_trace_exact_order is False
     if is_gpu:
-        assert calls == [(3, True)]
+        assert calls == [(3, True, mx.float32)]
