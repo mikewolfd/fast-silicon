@@ -8,7 +8,7 @@ so the recurrence sees roughly 12-bit state. Layer 0 stays `fp32` (`gdn_layer_st
 
 from __future__ import annotations
 
-from functools import partial
+from functools import lru_cache, partial
 import os
 from typing import Any
 
@@ -46,7 +46,11 @@ def _rmsnorm_gated_compiled(
     weight: mx.array,
     eps: float,
     activation: str = "silu",
+    bf16_exact: bool = False,
 ) -> mx.array:
+    if activation == "sigmoid" and bf16_exact:
+        yf = mx.fast.rms_norm(y, weight.astype(y.dtype), eps).astype(mx.float32)
+        return (yf * mx.sigmoid(z.astype(mx.float32))).astype(y.dtype)
     yf = mx.fast.rms_norm(y.astype(mx.float32), weight.astype(mx.float32), eps)
     zf = z.astype(mx.float32)
     zf = nn.silu(zf) if activation == "silu" else mx.sigmoid(zf)
@@ -54,18 +58,20 @@ def _rmsnorm_gated_compiled(
 
 
 class RMSNormGated(nn.Module):
-    """Apply unshifted RMSNorm and a SiLU or sigmoid gate in FP32."""
+    """Apply unshifted RMSNorm and an FP32 gate, with optional BF16 norm rounding."""
 
-    def __init__(self, weight: mx.array, eps: float = 1e-6, activation: str = "silu") -> None:
+    def __init__(self, weight: mx.array, eps: float = 1e-6, activation: str = "silu",
+                 *, bf16_exact: bool = False) -> None:
         super().__init__()
         if activation not in ("silu", "sigmoid"):
             raise ValueError(f"Unsupported RMSNormGated activation {activation!r}. Use 'silu' or 'sigmoid'.")
         self.weight = weight.astype(mx.bfloat16)
         self.eps = float(eps)
         self.activation = activation
+        self.bf16_exact = bf16_exact
 
     def __call__(self, y: mx.array, z: mx.array) -> mx.array:
-        return _rmsnorm_gated_compiled(y, z, self.weight, self.eps, self.activation)
+        return _rmsnorm_gated_compiled(y, z, self.weight, self.eps, self.activation, self.bf16_exact)
 
 
 @partial(mx.compile, shapeless=True)
@@ -84,7 +90,12 @@ def compute_gdn_gates(
     a: mx.array,
     dt_bias: mx.array,
     b: mx.array,
+    *,
+    bf16_exact: bool = False,
 ) -> tuple[mx.array, mx.array]:
+    if bf16_exact:
+        decay = nn.softplus(a + dt_bias.astype(a.dtype)).astype(mx.float32)
+        return mx.exp(-mx.exp(A_log.astype(mx.float32)) * decay), mx.sigmoid(b)
     g = mx.exp(
         -mx.exp(A_log.astype(mx.float32))
         * nn.softplus(a.astype(mx.float32) + dt_bias.astype(mx.float32))
@@ -99,8 +110,14 @@ def normalize_gdn_qk(
     k: mx.array,
     inv_scale: float,
     rms_eps: float,
+    *,
+    bf16_exact: bool = False,
 ) -> tuple[mx.array, mx.array]:
-    """Apply Qwen3's FP32 RMS normalization with extra query scaling."""
+    """Use Qwen3 FP32 RMS normalization or Qwen4 BF16 L2 normalization."""
+    if bf16_exact:
+        q = q * mx.rsqrt(mx.sum(mx.square(q), axis=-1, keepdims=True) + 1e-6)
+        k = k * mx.rsqrt(mx.sum(mx.square(k), axis=-1, keepdims=True) + 1e-6)
+        return q * inv_scale, k
     qf = mx.fast.rms_norm(q.astype(mx.float32), None, rms_eps) * (inv_scale * inv_scale)
     kf = mx.fast.rms_norm(k.astype(mx.float32), None, rms_eps) * inv_scale
     return qf.astype(q.dtype), kf.astype(k.dtype)
@@ -543,7 +560,8 @@ def _gdn_state_io(state: str, *, suffix: str, row: str) -> tuple[str, str, list[
 _STATE_KERNEL_SUFFIX: dict[str, str] = {"dense": "", "i8": "_i8", "i8_ef4": "_i8_ef4"}
 
 
-def _make_gdn_decode_shared_kernel(*, segmented: bool = False, state: str = "dense"):
+def _make_gdn_decode_shared_kernel(*, segmented: bool = False, state: str = "dense",
+                                   exact_order: bool = False):
     """Build threadgroup-staged `GdnDecodeShared` Metal kernel (`128` threads, `TG_DV=16`, `FP32` `g`)."""
     if not mx.metal.is_available():
         return None
@@ -583,6 +601,32 @@ def _make_gdn_decode_shared_kernel(*, segmented: bool = False, state: str = "den
 
     if segmented:
         input_names.append("flags")
+
+    # The reference gives each of 32 lanes a contiguous group. Eight physical
+    # lanes can keep four adjacent groups each and perform the first two
+    # butterfly levels locally before the remaining three lane shuffles.
+    coord = "int(lane_in_row) * kQuads * 4 + pb * 4" if exact_order else "pb * 32 + int(lane_in_row) * 4"
+    if exact_order:
+        kname += "_exact_order"
+        state_load_block = state_load_block.replace("pb * 32 + int(lane_in_row) * 4", coord)
+        state_store_block = state_store_block.replace("pb * 32 + int(lane_in_row) * 4", coord)
+
+    def dot_update(kind, accumulator):
+        if not exact_order:
+            return (f"{accumulator} += st[pb] * {kind}_reg[pb];",
+                    f"({accumulator}.x + {accumulator}.y) + ({accumulator}.z + {accumulator}.w)")
+        reg = f"{kind}_reg[pb]"
+        return (f"""
+            float accum = st[pb].x * {reg}.x;
+            accum = metal::fma(st[pb].y, {reg}.y, accum);
+            accum = metal::fma(st[pb].z, {reg}.z, accum);
+            {accumulator}[pb] = metal::fma(st[pb].w, {reg}.w, accum);
+            """, f"({accumulator}[0] + {accumulator}[1]) + ({accumulator}[2] + {accumulator}[3])")
+
+    k_dot, k_tree = dot_update("k", "kv_sum4")
+    q_dot, q_tree = dot_update("q", "out_sum4")
+    dot_type = "float" if exact_order else "float4"
+    dot_init = "" if exact_order else " = float4(0.0f)"
 
     source = f"""
         #pragma clang fp reassociate(off)
@@ -690,10 +734,10 @@ def _make_gdn_decode_shared_kernel(*, segmented: bool = False, state: str = "den
 
             float4 k_reg[kQuads];
             float4 q_reg[kQuads];
-            float4 kv_sum4 = float4(0.0f);
+            {dot_type} kv_sum4{"[4]" if exact_order else ""}{dot_init};
             #pragma unroll
             for (int pb = 0; pb < kQuads; ++pb) {{
-              int d0 = pb * 32 + int(lane_in_row) * 4;
+              int d0 = {coord};
               k_reg[pb] = float4(
                   static_cast<float>(kr_ptr[d0 + 0]),
                   static_cast<float>(kr_ptr[d0 + 1]),
@@ -705,22 +749,22 @@ def _make_gdn_decode_shared_kernel(*, segmented: bool = False, state: str = "den
                   static_cast<float>(qr_ptr[d0 + 2]),
                   static_cast<float>(qr_ptr[d0 + 3]));
               st[pb] *= gt;
-              kv_sum4 += st[pb] * k_reg[pb];
+              {k_dot}
             }}
-            float kv_mem = (kv_sum4.x + kv_sum4.y) + (kv_sum4.z + kv_sum4.w);
+            float kv_mem = {k_tree};
             kv_mem += simd_shuffle_xor(kv_mem, 1);
             kv_mem += simd_shuffle_xor(kv_mem, 2);
             kv_mem += simd_shuffle_xor(kv_mem, 4);
 
             float delta = (v_val - kv_mem) * bt;
 
-            float4 out_sum4 = float4(0.0f);
+            {dot_type} out_sum4{"[4]" if exact_order else ""}{dot_init};
             #pragma unroll
             for (int pb = 0; pb < kQuads; ++pb) {{
               st[pb] += k_reg[pb] * delta;
-              out_sum4 += st[pb] * q_reg[pb];
+              {q_dot}
             }}
-            float out_val = (out_sum4.x + out_sum4.y) + (out_sum4.z + out_sum4.w);
+            float out_val = {q_tree};
             out_val += simd_shuffle_xor(out_val, 1);
             out_val += simd_shuffle_xor(out_val, 2);
             out_val += simd_shuffle_xor(out_val, 4);
@@ -748,6 +792,11 @@ _GDN_DECODE_SHARED: dict[tuple[bool, str], Any] = {
     for seg in (False, True)
     for st in ("dense", "i8", "i8_ef4")
 }
+
+
+@lru_cache(maxsize=2)
+def _gdn_exact_decode_kernel(segmented):
+    return _make_gdn_decode_shared_kernel(segmented=segmented, exact_order=True)
 
 
 @mx.compile
@@ -1116,6 +1165,11 @@ def _get_fused_gdn_pre_kernel() -> Any:
             }
             float acc_bf = float(T(acc));
             float sig = 1.0f / (1.0f + metal::exp(-acc_bf));
+            if (BF16_EXACT) {
+              T den = T(1.0f + float(T(metal::precise::exp(metal::abs(acc_bf)))));
+              T inv = T(1.0f / float(den));
+              sig = acc_bf < 0.0f ? float(inv) : float(T(1.0f - float(inv)));
+            }
             vals[e] = float(T(acc_bf * sig));
           }
         } else {
@@ -1142,6 +1196,23 @@ def _get_fused_gdn_pre_kernel() -> Any:
         }
 
         if (is_q || is_k) {
+          if (BF16_EXACT) {
+            // MLX's contiguous BF16 row sum rounds each lane's local
+            // accumulation before the SIMD-wide reduction.
+            T local = T(0);
+            for (int e = 0; e < kElems; ++e)
+              local = T(float(local) + float(T(vals[e] * vals[e])));
+            T sq = T(simd_sum(float(local)));
+            T denom = T(float(sq) + float(T(1.0e-6f)));
+            T inv = T(metal::precise::rsqrt(float(denom)));
+            size_t off = ((size_t(b_idx) * t_len + t_idx) * Hk
+                          + (is_q ? head_global : head_global - Hk)) * kD + lane * kElems;
+            for (int e = 0; e < kElems; ++e) {
+              T norm = t_valid ? T(vals[e] * float(inv)) : T(0);
+              if (is_q) q_out[off + e] = T(float(norm) * float(T(inv_scale)));
+              else k_out[off + e] = norm;
+            }
+          } else {
           float sq = 0.0f;
           #pragma unroll
           for (int e = 0; e < kElems; ++e) {
@@ -1171,6 +1242,7 @@ def _get_fused_gdn_pre_kernel() -> Any:
               k_out[out_off + e] = T(vals[e] * sc);
             }
           }
+          }
         } else {
           uint h_idx = head_global - 2 * Hk;
           size_t out_off = ((size_t(b_idx) * t_len + t_idx) * Hv + h_idx) * kD + lane * kElems;
@@ -1181,11 +1253,23 @@ def _get_fused_gdn_pre_kernel() -> Any:
           if (lane == 0) {
             size_t g_off = (size_t(b_idx) * t_len + t_idx) * Hv + h_idx;
             if (t_valid) {
-              float a_v = float(a_gate[g_off]) + float(dt_bias[h_idx]);
-              float sp = (a_v > 20.0f) ? a_v : metal::log(1.0f + metal::exp(a_v));
-              g_out[g_off] = metal::exp(-metal::exp(float(A_log[h_idx])) * sp);
-              float b_v = float(b_gate[g_off]);
-              beta_out[g_off] = T(1.0f / (1.0f + metal::exp(-b_v)));
+              if (BF16_EXACT) {
+                float a_v = float(T(float(a_gate[g_off]) + float(T(dt_bias[h_idx]))));
+                T e = T(metal::exp(-metal::abs(a_v)));
+                T sp = T(metal::max(a_v, 0.0f) + float(log1p(e)));
+                g_out[g_off] = metal::precise::exp(
+                    -metal::precise::exp(float(A_log[h_idx])) * float(sp));
+                float b_v = float(b_gate[g_off]);
+                T den = T(1.0f + float(T(metal::precise::exp(metal::abs(b_v)))));
+                T inv = T(1.0f / float(den));
+                beta_out[g_off] = b_v < 0.0f ? inv : T(1.0f - float(inv));
+              } else {
+                float a_v = float(a_gate[g_off]) + float(dt_bias[h_idx]);
+                float sp = (a_v > 20.0f) ? a_v : metal::log(1.0f + metal::exp(a_v));
+                g_out[g_off] = metal::exp(-metal::exp(float(A_log[h_idx])) * sp);
+                float b_v = float(b_gate[g_off]);
+                beta_out[g_off] = T(1.0f / (1.0f + metal::exp(-b_v)));
+              }
             } else {
               g_out[g_off] = 1.0f;
               beta_out[g_off] = T(0.0f);
@@ -1214,6 +1298,41 @@ def _get_fused_gdn_pre_kernel() -> Any:
     return _FUSED_PRE_KERN
 
 
+_PRE_VLENS_CACHE: dict[tuple[int, int], mx.array] = {}
+_PRE_PARAMS_CACHE: dict[tuple[int, int, int, int], mx.array] = {}
+_PRE_FPARAMS_CACHE: dict[tuple[float, float], mx.array] = {}
+
+
+def _get_pre_vlens(b_act: int, t_len: int) -> mx.array:
+    key = (int(b_act), int(t_len))
+    arr = _PRE_VLENS_CACHE.get(key)
+    if arr is None:
+        arr = mx.full((key[0],), key[1], dtype=mx.int32)
+        if len(_PRE_VLENS_CACHE) < 128:
+            _PRE_VLENS_CACHE[key] = arr
+    return arr
+
+
+def _get_pre_params(t_len: int, hk: int, hv: int, conv_dim: int) -> mx.array:
+    key = (int(t_len), int(hk), int(hv), int(conv_dim))
+    arr = _PRE_PARAMS_CACHE.get(key)
+    if arr is None:
+        arr = mx.array(key, dtype=mx.uint32)
+        if len(_PRE_PARAMS_CACHE) < 128:
+            _PRE_PARAMS_CACHE[key] = arr
+    return arr
+
+
+def _get_pre_fparams(inv_scale: float, rms_eps: float) -> mx.array:
+    key = (float(inv_scale), float(rms_eps))
+    arr = _PRE_FPARAMS_CACHE.get(key)
+    if arr is None:
+        arr = mx.array(key, dtype=mx.float32)  # guard: allow-fp32
+        if len(_PRE_FPARAMS_CACHE) < 64:
+            _PRE_FPARAMS_CACHE[key] = arr
+    return arr
+
+
 def fused_gdn_pre_recurrence(
     qkv: mx.array,
     conv_pool: mx.array,
@@ -1231,15 +1350,17 @@ def fused_gdn_pre_recurrence(
     rms_eps: float,
     valid_lengths: mx.array | None = None,
     use_kernel: bool = True,
+    bf16_exact: bool = False,
+    conv_w_contiguous: bool = False,
 ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
     """Fused Conv1d(k=4)+SiLU+L2-QK-Norm+GDN-Gates reading `conv_pool[slot_ids]` with pure-MLX fallback."""
     b_act, t_len, conv_dim = (int(d) for d in qkv.shape)
     dt = qkv.dtype
     conv_k = int(conv_w_2d.shape[1]) if conv_w_2d.ndim == 2 else 0
     if valid_lengths is None:
-        v_lens = mx.full((b_act,), t_len, dtype=mx.int32)
+        v_lens = _get_pre_vlens(b_act, t_len)
     else:
-        v_lens = valid_lengths.astype(mx.int32)
+        v_lens = valid_lengths if valid_lengths.dtype == mx.int32 else valid_lengths.astype(mx.int32)
 
     metal_ok = (
         use_kernel
@@ -1252,20 +1373,24 @@ def fused_gdn_pre_recurrence(
         and int(head_dim) >= 32
         and (int(head_dim) % 32) == 0
         and dt in (mx.bfloat16, mx.float16)
+        and (not bf16_exact or (head_dim == 128 and dt == a_gate.dtype == b_gate.dtype == mx.bfloat16))
     )
     if metal_ok:
         slot_idx = slot_ids.astype(mx.int32) if slot_ids.dtype != mx.int32 else slot_ids
-        cw = mx.contiguous(conv_w_2d if conv_w_2d.dtype == dt else conv_w_2d.astype(dt))
+        if conv_w_contiguous and conv_w_2d.dtype == dt:
+            cw = conv_w_2d
+        else:
+            cw = mx.contiguous(conv_w_2d if conv_w_2d.dtype == dt else conv_w_2d.astype(dt))
         a_in = a_gate if a_gate.dtype == dt else a_gate.astype(dt)
         b_in = b_gate if b_gate.dtype == dt else b_gate.astype(dt)
         alog = A_log if A_log.dtype == mx.float32 else A_log.astype(mx.float32)  # guard: allow-fp32
         dtb = dt_bias if dt_bias.dtype == mx.float32 else dt_bias.astype(mx.float32)  # guard: allow-fp32
-        params = mx.array([t_len, hk, hv, conv_dim], dtype=mx.uint32)
-        fparams = mx.array([float(inv_scale), float(rms_eps)], dtype=mx.float32)  # guard: allow-fp32
+        params = _get_pre_params(t_len, hk, hv, conv_dim)
+        fparams = _get_pre_fparams(inv_scale, rms_eps)
         kern = _get_fused_gdn_pre_kernel()
-        return kern(  # guard: allow-fp32
+        outputs = kern(  # guard: allow-fp32
             inputs=[qkv, conv_pool, slot_idx, cw, a_in, b_in, alog, dtb, v_lens, params, fparams],
-            template=[("T", dt), ("HEAD_DIM", int(head_dim))],
+            template=[("T", dt), ("HEAD_DIM", int(head_dim)), ("BF16_EXACT", bf16_exact)],
             grid=(32, b_act * t_len, 2 * int(hk) + int(hv)),
             threadgroup=(32, 1, 1),
             output_shapes=[
@@ -1278,6 +1403,7 @@ def fused_gdn_pre_recurrence(
             ],
             output_dtypes=[dt, dt, dt, mx.float32, dt, dt],
         )
+        return outputs
 
     slot_idx = slot_ids.astype(mx.int32) if slot_ids.dtype != mx.int32 else slot_ids
     cs_in = mx.take(conv_pool, slot_idx, axis=0).astype(dt)
@@ -1308,13 +1434,14 @@ def fused_gdn_pre_recurrence(
         kr.reshape(b_act, t_len, int(hk), int(head_dim)),
         float(inv_scale),
         float(rms_eps),
+        bf16_exact=bf16_exact,
     )
     v_o = vr.reshape(b_act, t_len, int(hv), int(head_dim))
     q_o = mx.where(v_mask_3d[:, :, None, :], q_o, mx.zeros_like(q_o))
     k_o = mx.where(v_mask_3d[:, :, None, :], k_o, mx.zeros_like(k_o))
     v_o = mx.where(v_mask_3d[:, :, None, :], v_o, mx.zeros_like(v_o))
 
-    g_o, beta_o = compute_gdn_gates(A_log, a_gate, dt_bias, b_gate)
+    g_o, beta_o = compute_gdn_gates(A_log, a_gate, dt_bias, b_gate, bf16_exact=bf16_exact)
     v_mask_h = t_pos[:, :, 0][:, :, None] < v_lens[:, None, None]
     g_o = mx.where(v_mask_h, g_o, mx.ones_like(g_o))
     beta_o = mx.where(v_mask_h, beta_o, mx.zeros_like(beta_o))
@@ -1482,6 +1609,7 @@ def gdn_delta_update(
     *,
     state_mode: str = "fp32",
     use_kernel: bool = True,
+    exact_order: bool = False,
 ) -> tuple[mx.array, mx.array | tuple[mx.array, ...]]:
     """Run GatedDeltaNet recurrence via `GdnDecodeShared` (`FP32` `g`; `FP32`/`BF16`/block-32 state) or fallback."""
     mode = normalize_gdn_state_mode(state_mode)
@@ -1555,7 +1683,8 @@ def gdn_delta_update(
         )
         return outs[0], tuple(outs[1:])
 
-    kern = _GDN_DECODE_SHARED[(is_seg, "dense")]
+    kern = (_gdn_exact_decode_kernel(is_seg) if exact_order and dk == 128
+            else _GDN_DECODE_SHARED[(is_seg, "dense")])
     if kern is None:
         return gated_delta_update_fallback(
             q, k_in, v_in, g_f32, beta, state, mask, state_mode=mode

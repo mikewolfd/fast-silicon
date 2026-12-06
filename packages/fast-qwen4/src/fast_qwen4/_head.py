@@ -26,17 +26,43 @@ class HeadRows(nn.Module):
         self.biases = biases
         self.spec = spec
         self.bias = bias
+        self._active_size = weight.shape[0]
 
     @property
     def size(self):
-        return self.weight.shape[0]
+        return self._active_size
+
+    def pad_for_qmv(self, multiple=8):
+        """Align affine weights to the fast QMV kernel without adding token IDs."""
+        if multiple < 1:
+            raise ValueError("row alignment must be positive")
+        count = (-self.size) % multiple
+        if self.spec is None or self.spec["mode"] != "affine" or not count:
+            return self
+        if self.weight.shape[0] == self.size + count:
+            return self
+
+        def pad(x):
+            if x is None:
+                return None
+            return mx.pad(x[: self.size], [(0, count), *[(0, 0)] * (x.ndim - 1)])
+
+        head = HeadRows(
+            pad(self.weight),
+            pad(self.scales),
+            pad(self.biases),
+            spec=self.spec,
+            bias=pad(self.bias),
+        )
+        head._active_size = self.size
+        return head
 
     def select(self, indices):
         if not isinstance(indices, (slice, mx.array)):
             indices = mx.array(np.asarray(indices, dtype=np.int32))
 
         def rows(x):
-            return None if x is None else x[indices]
+            return None if x is None else x[: self.size][indices]
 
         return HeadRows(
             rows(self.weight),
@@ -58,7 +84,8 @@ class HeadRows(nn.Module):
             )
         else:
             y = x @ self.weight.T
-        return y if self.bias is None else y + self.bias
+        y = y if self.bias is None else y + self.bias
+        return y[..., : self.size]
 
     def exact_row(self, x):
         """Use shared decode kernels on the native formats they support."""
@@ -77,9 +104,10 @@ class HeadRows(nn.Module):
             )
         if result is None:
             return self(x)
-        return (
-            result.reshape(-1) if self.bias is None else result.reshape(-1) + self.bias
-        )
+        result = result.reshape(-1)
+        if self.bias is not None:
+            result = result + self.bias
+        return result[: self.size]
 
 
 def _mlx_tensor(payload, kind, shape):

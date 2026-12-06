@@ -40,6 +40,17 @@ def seed():
     mx.random.seed(2026)
 
 
+@pytest.fixture
+def cpu_device():
+    device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        yield
+    finally:
+        mx.synchronize()
+        mx.set_default_device(device)
+
+
 def rand(shape, dtype=mx.bfloat16):
     return mx.random.normal(shape, dtype=dtype)
 
@@ -75,7 +86,7 @@ def test_grouped_rmsnorm_keeps_fp32_one_plus_weight(group):
 
 
 @pytest.mark.parametrize("kind", ["dense", "quantized", "mixed"])
-def test_hyper_connection_pack_and_write(kind):
+def test_hyper_connection_pack_and_write(kind, cpu_device):
     layer = Qwen4GatedResidual(64, hc_lowrank=32)
     layer.apply(lambda w: w.astype(mx.bfloat16))
     if kind == "quantized":
@@ -240,7 +251,7 @@ def test_disk_embedding_and_prefill(tmp_path, mode, monkeypatch):
                 np.testing.assert_array_equal(
                     disk.lookup_rows_cpu(ids), packed.lookup_rows_cpu(ids)
                 )
-                assert calls == [80] * len(np.unique(ids))
+                assert calls == [80]  # The other three rows are already cached.
 
                 with DiskBackedShardedEmbedding(
                     tmp_path, sidecar=sidecar, hasher=hasher, use_mmap=False
@@ -652,7 +663,10 @@ def test_disk_embedding_resolves_checkpoint_prefixes_and_closes_non_ple_shards(
     with DiskBackedShardedEmbedding(tmp_path) as disk:
         assert len(disk._files) == 1
         assert disk.row_count == 16 and disk.row_width == 32
-        exact(bf16_from_bits(disk.lookup_rows_cpu([0, 7, 8, 15])), weights[mx.array([0, 7, 8, 15])])
+        exact(
+            bf16_from_bits(disk.lookup_rows_cpu([0, 7, 8, 15])),
+            weights[mx.array([0, 7, 8, 15])],
+        )
 
 
 def test_cached_checkpoint_ngram_hasher_parity():
@@ -666,7 +680,11 @@ def test_cached_checkpoint_ngram_hasher_parity():
     found = {}
     for shard in sorted(model_dir.glob("*.safetensors")):
         with SafeTensorMMap(shard, use_mmap=False) as mapped:
-            for suffix in ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"):
+            for suffix in (
+                "layer_multipliers",
+                "ngram_heads_vocab_sizes",
+                "ngram_heads_offsets",
+            ):
                 key = f"language_model.model.layers.1.ple.ple_embedding.{suffix}"
                 if key in mapped.tensors:
                     info = mapped.tensors[key]
@@ -675,7 +693,11 @@ def test_cached_checkpoint_ngram_hasher_parity():
                     found[suffix] = np.frombuffer(
                         mapped.read(mapped.data_offset + lo, hi - lo), dtype="<i8"
                     )
-    assert set(found) == {"layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"}
+    assert set(found) == {
+        "layer_multipliers",
+        "ngram_heads_vocab_sizes",
+        "ngram_heads_offsets",
+    }
     np.testing.assert_array_equal(hasher.layer_multipliers, found["layer_multipliers"])
     np.testing.assert_array_equal(hasher.moduli, found["ngram_heads_vocab_sizes"])
     np.testing.assert_array_equal(hasher.offsets, found["ngram_heads_offsets"])
@@ -688,3 +710,92 @@ def test_cached_checkpoint_ngram_hasher_parity():
         assert bits.shape == (1, 3, 2048)
         assert bits.dtype == np.uint16
         assert next_hist.tolist() == [[20, 30]]
+
+
+def test_fused_decode_and_prefill_kernels_bit_exact():
+    from fast_qwen4 import _decode_kernels as b1
+    from fast_qwen4.hc import _hc_read, hc_write
+    from fast_qwen4.qsa import QSASelection, Qwen4RotaryEmbedding
+
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        pytest.skip("Metal GPU required for fused BF16 epilogue kernels")
+
+    mx.random.seed(123)
+    norm = Qwen4RMSNorm(8192, group_size=2048, eps=1e-6)
+    norm.weight = rand((8192,))
+    h = rand((1, 4, 8192))
+    exact(b1.hc_norm(h, norm), norm(h))
+
+    up = rand((1, 4, 8192))
+    exact(b1.hc_read_prefill(up, h), _hc_read(up, h, 4, 2048))
+
+    branch = rand((1, 4, 2048))
+    gates = rand((1, 4, 4))
+    w_ref = hc_write(h, branch, gates)
+    w_got, n_got = b1.hc_write_norm(h, branch, gates, norm)
+    exact(w_got, w_ref)
+    exact(n_got, norm(w_ref))
+
+    experts = rand((4, 8, 2048))
+    scores = mx.softmax(rand((4, 8)), axis=-1, precise=True).astype(mx.bfloat16)
+    shared = rand((4, 2048))
+    sh_gate = mx.sigmoid(rand((4, 1)))
+    order = mx.argsort(mx.random.randint(0, 256, (32,)))
+    inv_order = mx.argsort(order).astype(mx.uint32)
+    exp_sorted = experts.reshape(32, 2048)[order][:, None, :]
+    moe_ref = (
+        (experts * scores[..., None]).sum(axis=-2) + shared * sh_gate
+    ).reshape(1, 4, 2048)
+    mw_ref = hc_write(h, moe_ref, gates)
+    mw_got, mn_got = b1.moe_write_norm_prefill(
+        h, exp_sorted, inv_order, scores, shared, sh_gate, gates, norm
+    )
+    exact(mw_got, mw_ref)
+    exact(mn_got, norm(mw_ref))
+    mw_only, mn_none = b1.moe_write_norm_prefill(
+        h, exp_sorted, inv_order, scores, shared, sh_gate, gates, None
+    )
+    assert mn_none is None
+    exact(mw_only, mw_ref)
+
+    q_gate = rand((1, 3, 16 * 512))
+    k_raw = rand((1, 3, 2 * 256))
+    q_norm = Qwen4RMSNorm(256, eps=1e-6)
+    k_norm = Qwen4RMSNorm(256, eps=1e-6)
+    q_norm.weight = rand((256,))
+    k_norm.weight = rand((256,))
+    rope = Qwen4RotaryEmbedding(64)
+    pos = mx.array([[5, 6, 7]], dtype=mx.int32)
+    q_got, g_got, k_got = b1.qsa_prep_b1(
+        q_gate, k_raw, q_norm.scale, k_norm.scale, rope.inv_freq, pos[0], 1e-6
+    )
+    q_raw, g_ref = mx.split(q_gate.reshape(1, 3, 16, 512), 2, axis=-1)
+    q_ref = rope(q_norm(q_raw).transpose(0, 2, 1, 3), pos)
+    k_ref = rope(k_norm(k_raw.reshape(1, 3, 2, 256)).transpose(0, 2, 1, 3), pos).transpose(
+        0, 2, 1, 3
+    )
+    exact(q_got, q_ref)
+    exact(g_got, g_ref.reshape(1, 3, 4096))
+    exact(k_got, k_ref)
+
+    attn_out = rand((1, 3, 4096))
+    exact(b1.qsa_gate_b1(attn_out, g_got), attn_out * mx.sigmoid(g_got))
+
+    sel = QSASelection(
+        blocks=mx.array([[[0, 2, -1, 1], [3, 0, 1, -1]]], dtype=mx.int32),
+        complete=mx.array([[4, 5]], dtype=mx.int32),
+        ends=mx.array([[18, 22]], dtype=mx.int32),
+        padding=mx.array([1], dtype=mx.int32),
+        ratio=4,
+        key_len=24,
+    )
+    mask_got = b1.qsa_build_mask(
+        sel.blocks, sel.complete, sel.ends, sel.padding, sel.key_len, sel.ratio
+    )
+    indices, valid = sel.indices()
+    safe = mx.where(valid, indices, sel.key_len)
+    dense = mx.zeros((*indices.shape[:2], sel.key_len + 1), dtype=mx.bool_)
+    mask_ref = mx.put_along_axis(dense, safe, valid, axis=-1)[..., : sel.key_len][
+        :, None
+    ]
+    exact(mask_got, mask_ref)

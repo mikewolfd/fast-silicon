@@ -10,7 +10,11 @@ from mlx.utils import tree_flatten
 import numpy as np
 import pytest
 
-from fast_shared.gdn_kernels import dequantize_gdn_state, quantize_gdn_state_blk32
+from fast_shared.gdn_kernels import (
+    dequantize_gdn_state,
+    fused_swiglu,
+    quantize_gdn_state_blk32,
+)
 from fast_qwen4 import (
     DeltaSlotCache,
     FastQwen4Engine,
@@ -149,20 +153,21 @@ def test_gdn_reference_and_storage(cfg, mode):
         tail = conv_input[:, -3:]
         raw = nn.silu(layer.conv1d(conv_input))
         q, k, v = mx.split(raw, [32, 64], axis=-1)
-        q = q.reshape(1, length, 1, 32).astype(mx.float32)
-        k = k.reshape(q.shape).astype(mx.float32)
-        q = q * mx.rsqrt(mx.sum(q * q, axis=-1, keepdims=True) + 1e-6) * 32**-0.5
-        k = k * mx.rsqrt(mx.sum(k * k, axis=-1, keepdims=True) + 1e-6)
-        q = mx.repeat(q.astype(mx.bfloat16), layer.hv, axis=2).astype(mx.float32)
-        k = mx.repeat(k.astype(mx.bfloat16), layer.hv, axis=2).astype(mx.float32)
+        q = q.reshape(1, length, 1, 32)
+        k = k.reshape(q.shape)
+        q = q * mx.rsqrt(mx.sum(mx.square(q), axis=-1, keepdims=True) + 1e-6)
+        q = q * 32**-0.5
+        k = k * mx.rsqrt(mx.sum(mx.square(k), axis=-1, keepdims=True) + 1e-6)
+        q = mx.repeat(q, layer.hv, axis=2).astype(mx.float32)
+        k = mx.repeat(k, layer.hv, axis=2).astype(mx.float32)
         v = v.reshape(1, length, layer.hv, layer.dv).astype(mx.float32)
         g = mx.exp(
             -mx.exp(layer.A_log)
-            * nn.softplus(p["a"].astype(mx.float32) + layer.dt_bias)
+            * nn.softplus(p["a"] + layer.dt_bias.astype(p["a"].dtype)).astype(
+                mx.float32
+            )
         )
-        beta = (
-            mx.sigmoid(p["b"].astype(mx.float32)).astype(mx.bfloat16).astype(mx.float32)
-        )
+        beta = mx.sigmoid(p["b"]).astype(mx.float32)
         ys = []
         for t in range(length):
             state = state * g[:, t, :, None, None]
@@ -171,15 +176,11 @@ def test_gdn_reference_and_storage(cfg, mode):
             ]
             state = state + delta[..., None] * k[:, t, :, None, :]
             ys.append(mx.sum(state * q[:, t, :, None, :], axis=-1))
-        y = mx.stack(ys, axis=1).astype(mx.bfloat16).astype(mx.float32)
+        y = mx.stack(ys, axis=1).astype(mx.bfloat16)
         z = p["z"].reshape(y.shape).astype(mx.float32)
+        normed = mx.fast.rms_norm(y, layer.norm.weight, cfg.rms_norm_eps)
         expected = layer.out_proj(
-            (
-                y
-                * mx.rsqrt(mx.mean(y * y, axis=-1, keepdims=True) + cfg.rms_norm_eps)
-                * layer.norm.weight.astype(mx.float32)
-                * mx.sigmoid(z)
-            )
+            (normed.astype(mx.float32) * mx.sigmoid(z))
             .astype(mx.bfloat16)
             .reshape(1, length, -1)
         )
@@ -717,3 +718,132 @@ def test_restores_wired_and_cache_caps(monkeypatch):
     with Qwen4MemoryLimits():
         assert limits == {"cache": 0, "wired": 1 << 30}
     assert limits == {"cache": 0, "wired": 1 << 30}
+
+
+@pytest.mark.parametrize("quantized", [False, True])
+def test_release_packed_projections(cfg, quantized):
+    model = Qwen4LanguageModel(cfg)
+    model.apply(lambda w: w.astype(mx.bfloat16))
+    if quantized:
+        nn.quantize(model, group_size=32, bits=4)
+    ids = [mx.array([[1]]), mx.array([[2, 3, 4]])]
+    expected = [model.forward_hidden(x) for x in ids]
+    model.pack()
+    assert model.layers[0].linear_attn.in_proj_qkv is not None
+    model.pack(release_sources=True)
+    assert model.layers[0].linear_attn.in_proj_qkv is None
+    assert model.layers[0].attn_hyper_connection.block_inject_weight is None
+    assert model.layers[1].self_attn.indexer.index_qk_proj is None
+    assert model.layers[0].mlp.shared_expert.up_proj is None
+    # Packing an already released model stays valid.
+    model.pack(release_sources=True)
+    for x, y in zip(ids, expected):
+        closish(model.forward_hidden(x), y)
+
+
+def test_head_padding_preserves_selection_and_argmax(cfg):
+    w, s, b = mx.quantize(rand((13, cfg.hidden_size)), group_size=32, bits=4)
+    head = HeadRows(
+        w, s, b, spec=dict(mode="affine", bits=4, group_size=32), bias=rand((13,))
+    )
+    padded = head.pad_for_qmv()
+    assert padded.weight.shape[0] == 16
+    assert padded.size == head.size == padded.select(slice(None, 16)).size == 13
+    assert padded.pad_for_qmv() is padded
+    x = rand((cfg.hidden_size,))
+    for rows in (slice(None), slice(None, None, -1), [12, 0, 4]):
+        closish(padded.select(rows)(x), head.select(rows)(x))
+    closish(padded(x), head(x))
+    closish(padded.exact_row(x), head.exact_row(x))
+    model = Qwen4LanguageModel(cfg)
+    model.lm_head = padded
+    assert model.lm_head_argmax(x)[1].item() == mx.argmax(head(x)).item()
+
+
+def test_chat_reasoning_effort_and_history(cfg, toy_dir, monkeypatch):  # noqa: F811
+    tok = Qwen4Tokenizer(toy_dir)
+    body = tok.encode("b</think>a", allow_special=True) + [tok.eos_token_id]
+    model = _ScriptedModel(cfg, tok.mapped_vocab_size, body)
+    seen = []
+    original = tok.apply_chat_template
+
+    def template(messages, **kwargs):
+        ids = original(messages, **kwargs)
+        seen.append((kwargs, ids))
+        return ids
+
+    monkeypatch.setattr(tok, "apply_chat_template", template)
+    messages = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "a", "reasoning_content": "previous thought"},
+        {"role": "user", "content": "next"},
+    ]
+    with FastQwen4Engine(model=model, tokenizer=tok) as engine:
+        answer = engine.chat(messages, reasoning_effort="low", preserve_thinking=False)
+    assert answer.message["reasoning_content"] == "b"
+    assert answer.message["content"] == "a"
+    options, ids = seen[0]
+    assert options["reasoning_effort"] == "low" and not options["preserve_thinking"]
+    assert "previous thought" not in tok.decode(ids, skip_special_tokens=False)
+
+
+def test_generate_skips_disabled_penalties(cfg, toy_dir, monkeypatch):  # noqa: F811
+    tok = Qwen4Tokenizer(toy_dir)
+    a = tok.encode("a")[0]
+    model = _ScriptedModel(cfg, tok.mapped_vocab_size, [a, a, a, tok.eos_token_id])
+    monkeypatch.setattr(
+        engine_module,
+        "compute_loop_breaker_penalties",
+        lambda *args, **kwargs: pytest.fail("called while loop_abort=False"),
+    )
+    with FastQwen4Engine(model=model, tokenizer=tok) as engine:
+        result = engine.generate("prompt", loop_abort=False)
+    assert result.token_ids == [a, a, a] and result.finish_reason == "stop"
+
+
+def test_ple_row_cache_hit_eviction_and_close(tmp_path, monkeypatch):
+    path = tmp_path / "rows.safetensors"
+    weight = rand((4, 128))
+    mx.save_safetensors(str(path), {"test.shards.0.weight": weight})
+    table = DiskBackedShardedEmbedding(path, prefix="test", max_entries=2)
+    reads = []
+    original = table._read_row
+
+    def read(row):
+        reads.append(row)
+        return original(row)
+
+    monkeypatch.setattr(table, "_read_row", read)
+    table.lookup_rows_cpu([0, 1, 0])
+    table.lookup_rows_cpu([0])
+    table.lookup_rows_cpu([2])
+    assert list(table._row_cache) == [0, 2]
+    rows = table.lookup_rows_cpu([1, 0])
+    assert reads == [0, 1, 2, 1]
+    np.testing.assert_array_equal(
+        rows, np.array(weight[mx.array([1, 0])].view(mx.uint16))
+    )
+    table.close()
+    assert not table._row_cache
+    with pytest.raises(RuntimeError, match="closed"):
+        table.lookup_rows_cpu([0])
+
+
+def test_switch_glu_contiguous_lhs_matches_indexed(cfg):
+    switch = Qwen4SparseMoeBlock(cfg).switch_mlp
+    for layer in (switch.gate_up_proj, switch.down_proj):
+        w, s, b = mx.quantize(rand(layer.weight.shape), group_size=32, bits=4)
+        layer.weight, layer.scales, layer.biases = w, s, b
+        layer.spec = dict(mode="affine", group_size=32, bits=4)
+    x = rand((36, cfg.hidden_size))
+    ids = mx.random.randint(0, cfg.num_experts, (36, cfg.num_experts_per_tok))
+    order = mx.argsort(ids.reshape(-1))
+    rhs = ids.reshape(-1)[order]
+    lhs = order // ids.shape[-1]
+    pre = switch.gate_up_proj(x[:, None], lhs, rhs)
+    gate, up = mx.split(pre, 2, axis=-1)
+    values = switch.down_proj(
+        fused_swiglu(gate, up), mx.arange(order.size, dtype=mx.uint32), rhs
+    )
+    expected = values[mx.argsort(order)].reshape(*ids.shape, cfg.hidden_size)
+    closish(switch(x, ids), expected)

@@ -27,16 +27,24 @@ class Qwen4RMSNorm(nn.Module):
         return self._scale
 
     def __call__(self, x: mx.array) -> mx.array:
-        y = x.astype(mx.float32)
+        dtype = x.dtype
         scale = self.scale
-        if self.group_size is not None:
-            y = y.reshape(*x.shape[:-1], -1, self.group_size)
-            scale = scale.reshape(-1, self.group_size)
-        return (
-            (mx.fast.rms_norm(y, None, self.eps) * scale)
-            .reshape(x.shape)
-            .astype(x.dtype)
-        )
+        if self.group_size is None:
+            return mx.fast.rms_norm(x, scale, self.eps).astype(dtype)
+        return _grouped_rms_norm(x, scale, self.group_size, self.eps)
+
+
+@mx.compile
+def _grouped_rms_norm(x, scale, group_size, eps):
+    y = x.astype(mx.float32).reshape(*x.shape[:-1], -1, group_size)
+    y = mx.fast.rms_norm(y, None, eps) * scale.reshape(-1, group_size)
+    return y.reshape(x.shape).astype(x.dtype)
+
+
+@mx.compile
+def _hc_read(up, normed, streams, hidden_size):
+    shape = (*normed.shape[:-1], streams, hidden_size)
+    return mx.mean(mx.sigmoid(up).reshape(shape) * normed.reshape(shape), axis=-2)
 
 
 def _pack_projections(projections):
@@ -57,10 +65,49 @@ def _pack_projections(projections):
     return tuple(SpecBucketedLinearGroup(group) for group in groups.values())
 
 
+def _pack_into(module, projections, *, release_sources, sources):
+    if all(linear is not None for _, linear in projections):
+        object.__setattr__(module, "_packed", _pack_projections(projections))
+    if release_sources:
+        for owner, name in sources:
+            setattr(owner, name, None)
+
+
+def _linear_rows(linear, x, rows=slice(None)):
+    all_rows = rows == slice(None) or rows == slice(0, linear.weight.shape[0])
+    if all_rows:
+        return linear(x)
+    weight = linear.weight[rows]
+    if isinstance(linear, nn.QuantizedLinear):
+        scales = linear.scales[rows]
+        biases = linear.get("biases")
+        biases = None if biases is None else biases[rows]
+        spec = dict(group_size=linear.group_size, bits=linear.bits, mode=linear.mode)
+        result = mx.quantized_matmul(
+            x, weight, scales, biases, transpose=True, **spec
+        )
+    else:
+        result = x @ weight.T
+    bias = linear.get("bias")
+    return result if bias is None else result + bias[rows]
+
+
 def _project(x, projections, packed):
     if packed is None:
-        return {name: linear(x) for name, linear in projections}
-    return {name: value for group in packed for name, value in group(x).items()}
+        return {name: _linear_rows(linear, x) for name, linear in projections}
+    if x.size == x.shape[-1]:
+        return {name: value for group in packed for name, value in group(x).items()}
+    # Keep each prefill projection's original reduction shape without retaining
+    # the unpacked checkpoint arrays.
+    out = {}
+    for group in packed:
+        for bucket, (names, stops) in zip(group.buckets, group._bucket_meta):
+            bounds = (0, *stops, bucket.weight.shape[0])
+            out.update(
+                (name, _linear_rows(bucket, x, slice(lo, hi)))
+                for name, lo, hi in zip(names, bounds, bounds[1:])
+            )
+    return out
 
 
 @mx.compile
@@ -97,20 +144,46 @@ class Qwen4GatedResidual(nn.Module):
             projections.append(("inject", self.block_inject_weight))
         return projections
 
-    def pack(self):
+    def pack(self, *, release_sources=False):
         """Call after loading or replacing the checkpoint projections."""
+        names = ["input_mix_weight_down"]
         if self.use_combine:
-            object.__setattr__(self, "_packed", _pack_projections(self._projections()))
+            names.append("block_inject_weight")
+        _pack_into(
+            self,
+            self._projections(),
+            release_sources=release_sources,
+            sources=[(self, name) for name in names],
+        )
         return self
 
     fuse = pack
+
+    def mix_from_normed(self, normed: mx.array):
+        from . import _decode_kernels as b1
+
+        projected = _project(normed, self._projections(), self._packed)
+        up = self.input_mix_weight_up(nn.silu(projected["down"] / self.hc_count))
+        if (
+            self.hc_count == 4
+            and self.hidden_size == 2048
+            and up.dtype == mx.bfloat16
+            and normed.dtype == mx.bfloat16
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+        ):
+            mixed = b1.hc_read_prefill(up, normed)
+        else:
+            mixed = _hc_read(up, normed, self.hc_count, self.hidden_size)
+        if not self.use_combine:
+            return mixed
+        return mixed, 2 * mx.sigmoid(projected["inject"] / self.hc_count)
 
     def __call__(self, hyper_input: mx.array):
         normed = self.hc_norm(hyper_input)
         projected = _project(normed, self._projections(), self._packed)
         up = self.input_mix_weight_up(nn.silu(projected["down"] / self.hc_count))
-        shape = (*normed.shape[:-1], self.hc_count, self.hidden_size)
-        mixed = mx.mean(mx.sigmoid(up).reshape(shape) * normed.reshape(shape), axis=-2)
+        mixed = _hc_read(up, normed, self.hc_count, self.hidden_size)
         if not self.use_combine:
             return mixed
         return mixed, hyper_input, 2 * mx.sigmoid(projected["inject"] / self.hc_count)

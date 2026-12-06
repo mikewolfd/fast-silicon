@@ -1,9 +1,12 @@
 """CPU-ahead Qwen4 N-gram lookup and stateful per-layer embedding (PLE)."""
 
 from bisect import bisect_right
+from collections import OrderedDict
+from threading import Lock
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from dataclasses import dataclass
+import fcntl
 from functools import lru_cache
 import hashlib
 import json
@@ -22,15 +25,20 @@ import numpy as np
 
 from fast_shared.hw_check import host_phys_memory_gib
 
-from .hc import Qwen4RMSNorm, _pack_projections, _project
+from .hc import Qwen4RMSNorm, _pack_into, _project
 
 _EOS = 248044
 _GAMMA = 0x9E3779B97F4A7C15
 _MASK64 = (1 << 64) - 1
 _PREFIX = "layers.1.ple.ple_embedding.ngram_embedding"
 _DTYPES = {
-    "U32": "<u4", "BF16": "<u2", "F16": "<f2", "F32": "<f4", "I8": "i1",
-    "U8": "u1", "F8_E4M3": "u1",
+    "U32": "<u4",
+    "BF16": "<u2",
+    "F16": "<f2",
+    "F32": "<f4",
+    "I8": "i1",
+    "U8": "u1",
+    "F8_E4M3": "u1",
 }
 _Q4 = ("U32", "BF16", "BF16")
 _MAGIC = b"QW4PLE01"
@@ -190,6 +198,11 @@ class SafeTensorMMap:
     def __init__(self, path, *, use_mmap=True):
         self.path = Path(path)
         self._fd = os.open(self.path, os.O_RDONLY)
+        if sys.platform == "darwin":
+            try:
+                fcntl.fcntl(self._fd, 45, 0)  # F_RDAHEAD = 0 for random row reads
+            except OSError:
+                pass
         self._map = None
         try:
             st = os.fstat(self._fd)
@@ -281,7 +294,9 @@ def _decode(data, kind):
     if kind == "F8_E4M3":
         exp = (a >> 3) & 15
         frac = a & 7
-        magnitude = np.ldexp(frac / 8.0 + (exp != 0), np.maximum(exp, 1).astype(int) - 7)
+        magnitude = np.ldexp(
+            frac / 8.0 + (exp != 0), np.maximum(exp, 1).astype(int) - 7
+        )
         magnitude[(exp == 15) & (frac == 7)] = np.nan
         return np.where(a & 128, -magnitude, magnitude).astype(np.float32)
     return _from_bf16(a) if kind == "BF16" else a.astype(np.float32)
@@ -316,10 +331,11 @@ class DiskBackedShardedEmbedding:
         prefix=_PREFIX,
         use_mmap=True,
         sidecar=None,
-        workers=4,
+        workers=8,
         hasher=None,
         row_width=None,
         scale_quantized=True,
+        max_entries=65536,
     ):
         self.hasher = hasher
         self.use_mmap = use_mmap
@@ -333,6 +349,11 @@ class DiskBackedShardedEmbedding:
         self._resident = {}
         self._resident_side = None
         self._closed = False
+        self._row_cache = OrderedDict()
+        self._row_cache_lock = Lock()
+        if max_entries < 0:
+            raise ValueError("row cache capacity must be nonnegative")
+        self._max_entries = max_entries
         self._expected_row_width = row_width
         self._scale_quantized = scale_quantized
         if isinstance(source, (str, os.PathLike)):
@@ -363,10 +384,13 @@ class DiskBackedShardedEmbedding:
             raise
 
     def _open(self, source, prefix):
-        root = r"(?:(?:language_model|model)\.)*" if prefix.startswith("layers.") else ""
+        root = (
+            r"(?:(?:language_model|model)\.)*" if prefix.startswith("layers.") else ""
+        )
         prefix_re = root + re.escape(prefix)
         marker = re.compile(
-            prefix_re + r"\.(?:shards\.(\d+)\.(weight|scales|biases)|shard_(\d+)(?:\.(weight))?)"
+            prefix_re
+            + r"\.(?:shards\.(\d+)\.(weight|scales|biases)|shard_(\d+)(?:\.(weight))?)"
         )
         scale_re = re.compile(prefix_re + r"\.weight_scale")
         entries = {}
@@ -377,8 +401,14 @@ class DiskBackedShardedEmbedding:
             try:
                 for name in with_file.tensors:
                     if match := marker.fullmatch(name):
-                        index = match.group(1) if match.group(1) is not None else match.group(3)
-                        column = match.group(2) if match.group(2) is not None else "weight"
+                        index = (
+                            match.group(1)
+                            if match.group(1) is not None
+                            else match.group(3)
+                        )
+                        column = (
+                            match.group(2) if match.group(2) is not None else "weight"
+                        )
                         shard = entries.setdefault(int(index), {})
                         if column in shard:
                             raise ValueError(f"duplicate PLE tensor {name}")
@@ -424,27 +454,39 @@ class DiskBackedShardedEmbedding:
                 group, group_remainder = divmod(width, scale.shape[1])
                 bits, leftover = divmod(w.shape[1] * 32, width)
                 if (
-                    leftover or bits not in (3, 4, 6, 8)
-                    or group_remainder or group not in (32, 64, 128)
+                    leftover
+                    or bits not in (3, 4, 6, 8)
+                    or group_remainder
+                    or group not in (32, 64, 128)
                     or scale.kind not in ("BF16", "F16", "F32")
-                    or bias.kind != scale.kind or bias.shape != scale.shape
+                    or bias.kind != scale.kind
+                    or bias.shape != scale.shape
                     or scale.shape[0] != w.shape[0]
                 ):
                     raise ValueError("invalid affine g32 PLE shard")
-            elif w.kind in ("BF16", "F16", "F32", "I8", "F8_E4M3", "U8") and len(shard) == 1:
+            elif (
+                w.kind in ("BF16", "F16", "F32", "I8", "F8_E4M3", "U8")
+                and len(shard) == 1
+            ):
                 tensors = (w,)
                 width = w.shape[1]
                 bits = group = None
             else:
                 raise ValueError("unsupported PLE shard dtype/layout")
             if (i and self.row_width != width) or (
-                self._expected_row_width is not None and self._expected_row_width != width
+                self._expected_row_width is not None
+                and self._expected_row_width != width
             ):
                 raise ValueError("inconsistent PLE shard widths")
             self.row_width = width
             self._shards.append(tensors)
             self._layouts.append(
-                (tuple(t.kind for t in tensors), tuple(t.row_bytes for t in tensors), bits, group)
+                (
+                    tuple(t.kind for t in tensors),
+                    tuple(t.row_bytes for t in tensors),
+                    bits,
+                    group,
+                )
             )
             offsets.append(offsets[-1] + w.shape[0])
         self._offsets = tuple(offsets)
@@ -532,14 +574,45 @@ class DiskBackedShardedEmbedding:
         if unique.size and (unique[0] < 0 or unique[-1] >= self.row_count):
             raise IndexError("PLE row outside table")
         result = np.empty((unique.size, self.row_width), dtype=np.uint16)
+        misses = []
+        with self._row_cache_lock:
+            for i, row in enumerate(unique):
+                key = int(row)
+                cached = self._row_cache.get(key)
+                if cached is None:
+                    misses.append(i)
+                else:
+                    self._row_cache.move_to_end(key)
+                    result[i] = cached
+        if misses:
+            rows = self._load_rows(unique[misses])
+            result[misses] = rows
+            if self._max_entries:
+                with self._row_cache_lock:
+                    if not self._closed:
+                        for row, bits in zip(unique[misses], rows):
+                            key = int(row)
+                            self._row_cache[key] = bits
+                            self._row_cache.move_to_end(key)
+                            if len(self._row_cache) > self._max_entries:
+                                self._row_cache.popitem(last=False)
+        return result[inverse].reshape(*ids.shape, self.row_width)
+
+    def _load_rows(self, unique):
+        result = np.empty((unique.size, self.row_width), dtype=np.uint16)
         shard_ids = np.searchsorted(self._offsets[1:], unique, side="right")
         if unique.size > 1 and self.workers > 1 and self.use_mmap:
-            groups = np.array_split(unique, min(self.workers, unique.size))
-            records = [
-                record
-                for group in self._pool_for_process().map(self._read_group, groups)
-                for record in group
-            ]
+            if unique.size <= self.workers:
+                records = list(
+                    self._pool_for_process().map(self._read_row, unique.tolist())
+                )
+            else:
+                groups = np.array_split(unique, self.workers)
+                records = [
+                    record
+                    for group in self._pool_for_process().map(self._read_group, groups)
+                    for record in group
+                ]
         else:
             records = self._read_group(unique)
 
@@ -570,22 +643,30 @@ class DiskBackedShardedEmbedding:
                 shift = pos % 32
                 lo = words[:, pos // 32] >> shift
                 hi = words[:, pos // 32 + 1] << (32 - shift)
-                codes = ((lo | hi) & ((1 << width_bits) - 1)).reshape(len(positions), -1, group)
+                codes = ((lo | hi) & ((1 << width_bits) - 1)).reshape(
+                    len(positions), -1, group
+                )
                 s = _decode(s.tobytes(), kinds[1]).reshape(len(positions), -1, 1)
                 b = _decode(b.tobytes(), kinds[2]).reshape(len(positions), -1, 1)
-                bits = _bf16_bits((codes * s + b).reshape(len(positions), self.row_width))
+                bits = _bf16_bits(
+                    (codes * s + b).reshape(len(positions), self.row_width)
+                )
                 if self._scale is not None and self._scale_quantized:
                     bits = _bf16_bits(_from_bf16(bits) * self._scale)
             elif kinds[0] == "BF16" and self._scale is None:
                 bits = np.frombuffer(payload, dtype="<u2").reshape(-1, self.row_width)
             else:
-                kind = "F8_E4M3" if kinds[0] == "U8" and self._scale is not None else kinds[0]
+                kind = (
+                    "F8_E4M3"
+                    if kinds[0] == "U8" and self._scale is not None
+                    else kinds[0]
+                )
                 values = _decode(payload, kind).reshape(-1, self.row_width)
                 bits = _bf16_bits(
                     values if self._scale is None else values * self._scale
                 )
             result[positions] = bits
-        return result[inverse].reshape(*ids.shape, self.row_width)
+        return result
 
     def prefetch_cpu(self, token_ids, prev_tokens=None):
         """Return (contiguous BF16 bits [B,T,D], next_history) without touching MLX."""
@@ -606,7 +687,9 @@ class DiskBackedShardedEmbedding:
         if self._pool is not None and self._pool_pid == os.getpid():
             self._pool.shutdown(wait=True)
         self._pool = None
-        self._closed = True
+        with self._row_cache_lock:
+            self._closed = True
+            self._row_cache.clear()
         self._resident.clear()
         self._resident_side = None
         if self._side_fd is not None:
@@ -869,8 +952,13 @@ class Qwen4PLELayer(nn.Module):
     def _projections(self):
         return [("key", self.key_proj), ("value", self.value_proj)]
 
-    def pack(self):
-        object.__setattr__(self, "_packed", _pack_projections(self._projections()))
+    def pack(self, *, release_sources=False):
+        _pack_into(
+            self,
+            self._projections(),
+            release_sources=release_sources,
+            sources=[(self, "key_proj"), (self, "value_proj")],
+        )
         return self
 
     fuse = pack
@@ -880,15 +968,23 @@ class Qwen4PLELayer(nn.Module):
         n = self.short_conv_state_len
         if state is None:
             previous = mx.zeros((batch, n, channels), dtype=x.dtype)
+            idx = None
         else:
-            slots = _slot_ids(slot_ids, batch, state.conv.shape[0])
-            idx = mx.array(slots, dtype=mx.int32)
             if state.conv.shape[1:] != (n, channels) or state.conv.dtype != x.dtype:
                 raise ValueError("PLE convolution state does not match input")
-            previous = state.conv[idx]
+            if slot_ids is None and batch == state.conv.shape[0]:
+                previous = state.conv
+                idx = None
+            else:
+                slots = _slot_ids(slot_ids, batch, state.conv.shape[0])
+                idx = mx.array(slots, dtype=mx.int32)
+                previous = state.conv[idx]
         window = mx.concatenate([previous, x], axis=1)
         if state is not None and n:
-            state.conv[idx] = window[:, -n:]
+            if idx is None:
+                state.conv = window[:, -n:]
+            else:
+                state.conv[idx] = window[:, -n:]
         return nn.silu(
             dilated_depthwise_conv1d(
                 window, self.conv1d.weight, dilation=self.conv_dilation

@@ -7,15 +7,39 @@ import math
 import mlx.core as mx
 import mlx.nn as nn
 
-from fast_shared.gdn_kernels import split_linear_q_proj_to_q_gate
 from fast_shared.hw_check import detect_apple10_d256_force_fused
 from fast_shared.kv_quant import fused_quantized_sdpa
 
-from .hc import Qwen4RMSNorm, _pack_projections, _project
+from . import _decode_kernels as b1
+from ._qsa_prefill import indexed_prefill
+from .hc import Qwen4RMSNorm, _pack_into, _project
 from .ple import _slot_ids
 
 _THETA = 10_000_000
 _SECTION = (11, 11, 10)
+# Up to 8K keys, Steel masked SDPA is both faster than per-query gather/scalar
+# indexed prefill (no K/V copy, hardware MMA) and bit-exact with canonical QSA.
+_MASKED_SDPA_MAX_KEYS = 8192
+_MASKED_SDPA_MAX_MASK_ELEMS = 512 * 8192
+_LAST_B1_POS: tuple[int, mx.array] | None = None
+_ZERO_I32: mx.array | None = None
+
+
+def _b1_pos_arr(pos: int) -> mx.array:
+    global _LAST_B1_POS
+    cached = _LAST_B1_POS
+    if cached is not None and cached[0] == pos:
+        return cached[1]
+    arr = mx.array([pos], dtype=mx.int32)
+    _LAST_B1_POS = (pos, arr)
+    return arr
+
+
+def _zero_i32() -> mx.array:
+    global _ZERO_I32
+    if _ZERO_I32 is None:
+        _ZERO_I32 = mx.zeros((1,), dtype=mx.int32)
+    return _ZERO_I32
 
 
 @mx.compile
@@ -294,6 +318,28 @@ class BatchQSAKVCache:
         for s, end in zip(slots, ends):
             self.offsets[s] = end
 
+    def append_b1(self, keys, values, index_keys, indexer):
+        """Single unpadded BF16 slot with ordinary sequential positions."""
+        pos = self.offsets[0]
+        if pos >= self.cap:
+            raise ValueError("QSA KV capacity exceeded")
+        if self._indexer is not indexer and pos:
+            raise ValueError("the same indexer must be used for a live cache")
+        self._indexer = indexer
+        self.k_buf[0, pos : pos + 1] = keys[0]
+        self.v_buf[0, pos : pos + 1] = values[0]
+        self.index_keys[0, pos : pos + 1] = index_keys[0]
+        self._positions[0, pos : pos + 1] = pos
+        end = pos + 1
+        ratio = self.compress_ratio
+        if end % ratio == 0:
+            start = end - ratio
+            raw = self.index_keys[:, start:end]
+            self.pooled_keys[:, start // ratio : start // ratio + 1] = indexer.pool(
+                raw, mx.array([[start]], dtype=mx.int32)
+            )
+        self.offsets[0] = end
+
     def trim(self, n, *, slot_ids=None):
         """Roll back up to n physical columns per chosen slot, without copying banks."""
         if not isinstance(n, int) or n < 0:
@@ -374,6 +420,20 @@ class QSASelection:
         return mx.where(valid, indices, 0), valid
 
     def build_mask(self):
+        if (
+            mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+            and self.key_len <= 8192
+            and self.ratio <= 256
+        ):
+            return b1.qsa_build_mask(
+                self.blocks,
+                self.complete,
+                self.ends,
+                self.padding,
+                self.key_len,
+                self.ratio,
+            )
         indices, valid = self.indices()
         safe = mx.where(valid, indices, self.key_len)
         dense = mx.zeros((*indices.shape[:2], self.key_len + 1), dtype=mx.bool_)
@@ -573,17 +633,14 @@ class Qwen4SparseAttention(nn.Module):
             ("index", self.indexer.index_qk_proj),
         ]
 
-    def pack(self):
-        projections = self._projections()
-        if (
-            not isinstance(self.q_proj, nn.QuantizedLinear)
-            or self.q_proj.mode == "affine"
-        ):
-            q, gate = split_linear_q_proj_to_q_gate(
-                self.q_proj, self.n_heads, self.head_dim
-            )
-            projections = [("query", q), ("gate", gate), *projections[1:]]
-        object.__setattr__(self, "_packed", _pack_projections(projections))
+    def pack(self, *, release_sources=False):
+        _pack_into(
+            self,
+            self._projections(),
+            release_sources=release_sources,
+            sources=[(self, name) for name in ("q_proj", "k_proj", "v_proj")]
+            + [(self.indexer, "index_qk_proj")],
+        )
         return self
 
     fuse = pack
@@ -606,6 +663,26 @@ class Qwen4SparseAttention(nn.Module):
         return mx.fast.scaled_dot_product_attention(
             q, k, v, scale=self.scale, mask=mask
         )
+
+    def _masked_dense(self, q, k, v, selection, mask, cache, slots, *, padded=False):
+        b, _, t, _ = q.shape
+        qsa_mask = _boolean_and_external(selection.build_mask(), mask)
+
+        def dense(bank):
+            selected = (
+                bank
+                if cache is None
+                else cache._select_rows(bank, slots, selection.key_len)
+            )
+            return selected.transpose(0, 2, 1, 3)
+
+        output = self._sdpa(
+            q, _map_bank(k, dense), _map_bank(v, dense), qsa_mask, cache
+        )
+        if mask is not None or padded:
+            valid = qsa_mask if qsa_mask.dtype == mx.bool_ else qsa_mask > -mx.inf
+            output = mx.where(mx.any(valid, axis=-1, keepdims=True), output, 0)
+        return output.transpose(0, 2, 1, 3).reshape(b, t, -1)
 
     def _sparse(self, q, k, v, selection, mask, cache, slots):
         # Flatten the query positions into the batch so SDPA sees only their
@@ -648,6 +725,97 @@ class Qwen4SparseAttention(nn.Module):
             outputs.append(output.reshape(b, width, h, d))
         return mx.concatenate(outputs, axis=1).reshape(b, t, h * d)
 
+    def _can_fast_b1(self, x, mask, cache, position_ids, slot_ids, active_mask):
+        return (
+            x.shape == (1, 1, x.shape[-1])
+            and x.dtype == mx.bfloat16
+            and mask is None
+            and position_ids is None
+            and slot_ids is None
+            and active_mask is None
+            and cache is not None
+            and cache.b_slots == 1
+            and cache.kv_mode == "bf16"
+            and cache.dtype == mx.bfloat16
+            and not cache.left_padding[0]
+            and (self.n_heads, self.n_kv_heads, self.head_dim) == (16, 2, 256)
+            and self.rotary_emb.dims == 64
+            and self.q_norm.group_size is None
+            and self.k_norm.group_size is None
+            and self.q_norm.eps == self.k_norm.eps
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+        )
+
+    def _call_fast_b1(self, x, cache):
+        ratio = self.indexer.compress_ratio
+        if cache.compress_ratio != ratio:
+            raise ValueError("QSA cache compression ratio differs from the indexer")
+        pos = cache.offsets[0]
+        key_len = pos + 1
+        complete = key_len // ratio
+        projected = _project(x, self._projections(), self._packed)
+        pos_arr = _b1_pos_arr(pos)
+        if (
+            "q" in projected
+            and projected["q"].dtype == mx.bfloat16
+            and projected["k"].dtype == mx.bfloat16
+        ):
+            q, gate, k = b1.qsa_prep_b1(
+                projected["q"],
+                projected["k"],
+                self.q_norm.scale,
+                self.k_norm.scale,
+                self.rotary_emb.inv_freq,
+                pos_arr,
+                self.q_norm.eps,
+            )
+        else:
+            positions = pos_arr[None]
+            if "query" in projected:
+                q = projected["query"].reshape(1, 1, 16, 256)
+                gate = projected["gate"]
+            else:
+                q, gate = mx.split(projected["q"].reshape(1, 1, 16, 512), 2, axis=-1)
+                gate = gate.reshape(1, 1, 4096)
+            q = self.rotary_emb(self.q_norm(q).transpose(0, 2, 1, 3), positions)
+            k = self.k_norm(projected["k"].reshape(1, 1, 2, 256))
+            k = self.rotary_emb(k.transpose(0, 2, 1, 3), positions).transpose(
+                0, 2, 1, 3
+            )
+        v = projected["v"].reshape(1, 1, 2, 256)
+        iq, ik = self.indexer.unpack(projected["index"])
+        cache.append_b1(k, v, ik, self.indexer)
+        if complete > self.indexer.block_topk:
+            positions = pos_arr[None]
+            selection = self.indexer.select(
+                iq,
+                cache.pooled_keys[:, :complete],
+                positions,
+                positions + 1,
+                _zero_i32(),
+                key_len,
+            )
+            if key_len <= _MASKED_SDPA_MAX_KEYS:
+                output = self._masked_dense(
+                    q, cache.k_buf, cache.v_buf, selection, None, cache, (0,)
+                )
+            else:
+                output = self._sparse(
+                    q, cache.k_buf, cache.v_buf, selection, None, cache, (0,)
+                )
+        else:
+            output = self._sdpa(
+                q,
+                cache.k_buf[:, :key_len].transpose(0, 2, 1, 3),
+                cache.v_buf[:, :key_len].transpose(0, 2, 1, 3),
+                None,
+                cache,
+            ).reshape(1, 1, 4096)
+        if output.dtype == mx.bfloat16 and gate.dtype == mx.bfloat16:
+            return self.o_proj(b1.qsa_gate_b1(output, gate))
+        return self.o_proj(output.astype(gate.dtype) * mx.sigmoid(gate))
+
     def __call__(
         self,
         x,
@@ -657,11 +825,16 @@ class Qwen4SparseAttention(nn.Module):
         *,
         slot_ids=None,
         active_mask=None,
+        fast_b1=False,
     ):
         """Run causal attention. Boolean or additive masks can further restrict it."""
         b, t, _ = x.shape
         if t == 0:
             return x
+        if fast_b1 and self._can_fast_b1(
+            x, mask, cache, position_ids, slot_ids, active_mask
+        ):
+            return self._call_fast_b1(x, cache)
         slots = _slot_ids(slot_ids, b, cache.b_slots if cache is not None else b)
         if isinstance(mask, str):
             if mask not in ("causal", "left_padded_decode"):
@@ -722,17 +895,45 @@ class Qwen4SparseAttention(nn.Module):
             mask = mask[..., :key_len]
 
         projected = _project(x, self._projections(), self._packed)
-        if "query" in projected:
-            q = projected["query"].reshape(b, t, self.n_heads, self.head_dim)
-            gate = projected["gate"]
-        else:
-            q, gate = mx.split(
-                projected["q"].reshape(b, t, self.n_heads, -1), 2, axis=-1
+        if (
+            b == 1
+            and positions.ndim == 2
+            and "q" in projected
+            and projected["q"].dtype == mx.bfloat16
+            and projected["k"].dtype == mx.bfloat16
+            and (self.n_heads, self.n_kv_heads, self.head_dim) == (16, 2, 256)
+            and self.rotary_emb.dims == 64
+            and self.q_norm.group_size is None
+            and self.k_norm.group_size is None
+            and self.q_norm.eps == self.k_norm.eps
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+        ):
+            q, gate, k = b1.qsa_prep_b1(
+                projected["q"],
+                projected["k"],
+                self.q_norm.scale,
+                self.k_norm.scale,
+                self.rotary_emb.inv_freq,
+                positions[0],
+                self.q_norm.eps,
             )
-            gate = gate.reshape(b, t, -1)
-        q = self.rotary_emb(self.q_norm(q).transpose(0, 2, 1, 3), positions)
-        k = self.k_norm(projected["k"].reshape(b, t, self.n_kv_heads, self.head_dim))
-        k = self.rotary_emb(k.transpose(0, 2, 1, 3), positions).transpose(0, 2, 1, 3)
+        else:
+            if "query" in projected:
+                q = projected["query"].reshape(b, t, self.n_heads, self.head_dim)
+                gate = projected["gate"]
+            else:
+                q, gate = mx.split(
+                    projected["q"].reshape(b, t, self.n_heads, -1), 2, axis=-1
+                )
+                gate = gate.reshape(b, t, -1)
+            q = self.rotary_emb(self.q_norm(q).transpose(0, 2, 1, 3), positions)
+            k = self.k_norm(
+                projected["k"].reshape(b, t, self.n_kv_heads, self.head_dim)
+            )
+            k = self.rotary_emb(k.transpose(0, 2, 1, 3), positions).transpose(
+                0, 2, 1, 3
+            )
         v = projected["v"].reshape(k.shape)
         iq, ik = self.indexer.unpack(projected["index"])
         ratio = self.indexer.compress_ratio
@@ -740,12 +941,30 @@ class Qwen4SparseAttention(nn.Module):
         if cache is not None:
             if cache.compress_ratio != ratio:
                 raise ValueError("QSA cache compression ratio differs from the indexer")
-            cache.append(
-                k, v, ik, position_ids=positions, indexer=self.indexer, slot_ids=slots
-            )
+            if fast_b1 and not padding[0]:
+                cache.append_b1(k, v, ik, self.indexer)
+            else:
+                cache.append(
+                    k,
+                    v,
+                    ik,
+                    position_ids=positions,
+                    indexer=self.indexer,
+                    slot_ids=slots,
+                )
             k, v = cache.k_buf, cache.v_buf
             q = q.astype(cache.dtype)
 
+        indexed_ok = (
+            t > 1
+            and mask is None
+            and self.head_dim == 256
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+            and not isinstance(k, tuple)
+            and q.dtype == k.dtype == v.dtype
+            and q.dtype in (mx.bfloat16, mx.float16)
+        )
         if complete > self.indexer.block_topk:
             pooled = (
                 self.indexer.pool(ik, positions)
@@ -755,7 +974,20 @@ class Qwen4SparseAttention(nn.Module):
             selection = self.indexer.select(
                 iq, pooled, positions, columns + 1, pad, key_len
             )
-            output = self._sparse(q, k, v, selection, mask, cache, slots)
+            if (
+                not isinstance(k, tuple)
+                and key_len <= _MASKED_SDPA_MAX_KEYS
+                and t * key_len <= _MASKED_SDPA_MAX_MASK_ELEMS
+            ):
+                output = self._masked_dense(
+                    q, k, v, selection, mask, cache, slots, padded=any(padding)
+                )
+            elif indexed_ok:
+                output = indexed_prefill(
+                    q, k, v, slots, columns + 1, pad, self.scale, selection
+                )
+            else:
+                output = self._sparse(q, k, v, selection, mask, cache, slots)
         else:
 
             def dense(bank):
@@ -777,4 +1009,12 @@ class Qwen4SparseAttention(nn.Module):
                 valid = causal if causal.dtype == mx.bool_ else causal > -mx.inf
                 output = mx.where(mx.any(valid, axis=-1, keepdims=True), output, 0)
             output = output.transpose(0, 2, 1, 3).reshape(b, t, -1)
+        if (
+            output.dtype == mx.bfloat16
+            and gate.dtype == mx.bfloat16
+            and output.size % 4 == 0
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+        ):
+            return self.o_proj(b1.qsa_gate_b1(output, gate))
         return self.o_proj(output.astype(gate.dtype) * mx.sigmoid(gate))

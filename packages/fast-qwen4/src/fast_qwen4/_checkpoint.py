@@ -326,7 +326,7 @@ def _complete(model, component, values, names):
                     f"Unrecognized tensors in {component}: {sorted(values)}"
                 )
         if hasattr(module, "pack"):
-            module.pack()
+            module.pack(release_sources=True)
     _materialize(module)
 
 
@@ -341,13 +341,14 @@ def _finish_head(model, values, names, files, *, cold_head):
     if weight.shape[0] < model.active_vocab_size:
         raise ValueError("Checkpoint output head is smaller than the active vocabulary")
     block = _fp8_block_size(c) if "weight_scale_inv" in values else None
-    head = HeadRows(**_decode_fp8(c, values), spec=spec)
     rows = (
         slice(0, model.active_vocab_size)
         if model.sample_indices is None
         else model.sample_indices
     )
-    model.lm_head = head.select(rows)
+    model.lm_head = (
+        HeadRows(**_decode_fp8(c, values), spec=spec).select(rows).pad_for_qmv()
+    )
     _materialize(model.lm_head)
     if cold_head:
         model._cold_lm_head = ColdLMHead(

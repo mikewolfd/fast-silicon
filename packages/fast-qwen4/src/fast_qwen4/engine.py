@@ -19,7 +19,7 @@ from fast_shared.grammar import (
 from fast_shared.hw_check import host_phys_memory_bytes
 
 from ._head import _logit_tile
-from .chat import THINK_O
+from .chat import THINK_O, Qwen4ChatEncoder
 from .grammar import Qwen4GrammarHelper
 from .model import load_qwen4_model
 from .paths import resolve_paths
@@ -260,15 +260,22 @@ class FastQwen4Engine:
 
     def _decode(self, token_id, cache):
         # PLEState hashes original IDs and maintains the previous two tokens.
+        # Delegate lookup to forward_hidden so Layer 0 GPU overlaps PLE lookup.
         tokens = np.asarray([[token_id]], dtype=np.int32)
-        embeds = {
-            i: cache.ple_states[i].lookup_cpu(table, tokens)
-            for i, table in self.model.ple_embeddings.items()
-        }
-        return self._forward(tokens, cache, embeds)
+        return self._forward(tokens, cache)
 
     def _choose(
-        self, hidden, ids, helper, matcher, *, temperature, top_p, rng, telemetry
+        self,
+        hidden,
+        ids,
+        helper,
+        matcher,
+        *,
+        temperature,
+        top_p,
+        rng,
+        telemetry,
+        loop_abort=True,
     ):
         row = hidden.reshape(-1)
         logits = None
@@ -299,11 +306,15 @@ class FastQwen4Engine:
                 idx = None
                 mx.async_eval(logits)
 
-        penalties = compute_loop_breaker_penalties(
-            ids,
-            window=96,
-            min_prior_hits=5 if helper is not None else 4,
-            stop_token_ids=self.stop_ids,
+        penalties = (
+            compute_loop_breaker_penalties(
+                ids,
+                window=96,
+                min_prior_hits=5 if helper is not None else 4,
+                stop_token_ids=self.stop_ids,
+            )
+            if loop_abort
+            else {}
         )
         argmax = -1 if idx is None else int(idx.item())
 
@@ -439,20 +450,53 @@ class FastQwen4Engine:
                 )
                 hidden = self._prefill(tokens + output, cache)
                 rng = np.random.default_rng(seed)
+                pipelined = (
+                    temperature == 0
+                    and helper is None
+                    and not collect_telemetry
+                    and not loop_abort
+                    and self.model.can_use_fast_b1_decode(cache)
+                )
+                tok_arr = None
+                if pipelined:
+                    remap = (
+                        mx.array(self.new_to_old)
+                        if self.model.sample_indices is not None
+                        else None
+                    )
+                    _, tok_arr = self.model.lm_head_argmax(hidden)
+                    mx.async_eval(tok_arr)
                 while len(output) < max_tokens:
+                    next_layer = None
                     if matcher is not None and matcher.is_stopped():
                         reason = "stop"
                         break
-                    picked, step = self._choose(
-                        hidden,
-                        output,
-                        helper,
-                        matcher,
-                        temperature=temperature,
-                        top_p=top_p,
-                        rng=rng,
-                        telemetry=collect_telemetry,
-                    )
+                    if pipelined:
+                        # The token stays on the GPU for layer 0. The host reads
+                        # the same token to check stop IDs and fetch PLE rows.
+                        if len(output) + 1 < max_tokens:
+                            safe_id = mx.maximum(tok_arr, 0)
+                            input_id = safe_id if remap is None else remap[safe_id]
+                            next_layer = self.model.start_decode_b1(
+                                input_id.reshape(1, 1), cache
+                            )
+                        idx = int(tok_arr.item())
+                        picked, step = (
+                            (int(self.new_to_old[idx]) if idx >= 0 else -1),
+                            None,
+                        )
+                    else:
+                        picked, step = self._choose(
+                            hidden,
+                            output,
+                            helper,
+                            matcher,
+                            temperature=temperature,
+                            top_p=top_p,
+                            rng=rng,
+                            telemetry=collect_telemetry,
+                            loop_abort=loop_abort,
+                        )
                     if picked < 0:
                         reason = "invalid_logits"
                         break
@@ -475,7 +519,13 @@ class FastQwen4Engine:
                     if matcher is not None and matcher.is_stopped():
                         reason = "stop"
                         break
-                    if len(output) < max_tokens:
+                    if next_layer is not None:
+                        hidden = self.model.finish_decode_b1(
+                            next_layer, cache, np.asarray([[picked]], dtype=np.int32)
+                        )
+                        _, tok_arr = self.model.lm_head_argmax(hidden)
+                        mx.async_eval(tok_arr)
+                    elif len(output) < max_tokens:
                         hidden = self._decode(picked, cache)
             if (
                 matcher is not None
@@ -486,17 +536,33 @@ class FastQwen4Engine:
             text = self.tokenizer.decode(output, skip_special_tokens=True)
             return GenerationItem(text, output, reason, stats)
 
-    def chat(self, messages, *, tools=None, enable_thinking=False, **options):
+    def chat(
+        self,
+        messages,
+        *,
+        tools=None,
+        enable_thinking=None,
+        reasoning_effort=None,
+        preserve_thinking=True,
+        **options,
+    ):
+        if enable_thinking is None and reasoning_effort is None:
+            enable_thinking = False
+        effort = Qwen4ChatEncoder.normalize_thinking_controls(
+            enable_thinking=enable_thinking, reasoning_effort=reasoning_effort
+        )
         prompt = self.tokenizer.apply_chat_template(
             messages,
             tools=tools,
             tokenize=True,
             enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            preserve_thinking=preserve_thinking,
         )
         result = self.generate(prompt, **options)
         if options.get("json_schema") is None and result.finish_reason == "stop":
             body = result.token_ids
-            if enable_thinking:
+            if effort != "off":
                 body = self.tokenizer.encode(THINK_O, allow_special=True) + body
             result.message = self.tokenizer.parse_assistant_response_ids(
                 body, tools=tools
