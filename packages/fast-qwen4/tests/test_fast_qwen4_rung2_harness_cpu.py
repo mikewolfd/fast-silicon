@@ -521,11 +521,16 @@ def test_benchmark_outcomes_qwen4_manifest_preflight_and_special_suites(
                 },
             )
 
+        chat_calls: list[dict[str, Any]] = []
+
         def chat(self, messages: list[dict[str, Any]], **kw: Any) -> Any:
+            self.chat_calls.append({"messages": messages, **kw})
+            if self.sparse_calls_to_emit > 0:
+                self._indexer.sparse_select_calls += self.sparse_calls_to_emit
             prompt = messages[0]["content"]
             clipped = prompt == "3+3"
             return SimpleNamespace(
-                text="4" if prompt == "2+2" else "6",
+                text="4" if prompt == "2+2" else ("ok" if prompt == "needle" else "6"),
                 token_ids=[4],
                 finish_reason="stop",
                 prompt_tokens=12,
@@ -562,11 +567,15 @@ def test_benchmark_outcomes_qwen4_manifest_preflight_and_special_suites(
     assert r_gdn_nosparse["gate_verdict"] == "FAIL"
     assert any("sparse QSA" in reason for reason in r_gdn_nosparse["gate_reasons"])
 
+    _SpecialSuiteFakeEngine.chat_calls.clear()
     _SpecialSuiteFakeEngine.sparse_calls_to_emit = 4
     r_gdn_ok = out._run_qwen4_special_suite_worker(suite="gdn", config_label="gdn_ok", extra=ex_gdn, local_files_only=True, home=tmp_path, host_mem_gb=48.0)[0]
     assert r_gdn_ok["gate_verdict"] == "PASS"
     assert r_gdn_ok["diagnostics"]["qsa_sparse_select_calls_total"] == 4
     assert r_gdn_ok["diagnostics"]["effective_gdn_modes_by_layer"] == {"0": "fp32"}
+    assert len(_SpecialSuiteFakeEngine.chat_calls) == 1
+    assert _SpecialSuiteFakeEngine.chat_calls[0]["enable_thinking"] is False
+    assert _SpecialSuiteFakeEngine.chat_calls[0]["messages"] == [{"role": "user", "content": "needle"}]
 
     # CoT separates generated thinking tokens, answer tokens, and inserted protocol tokens.
     ex_cot = out._parse_extra_flags(["--qwen4-suite", "cot", "--qwen4-manifest", str(good_manifest)])

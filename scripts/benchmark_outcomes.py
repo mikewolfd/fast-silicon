@@ -2612,10 +2612,11 @@ def _run_qwen4_special_suite_worker(
             scorer_fn = getattr(scorer_mod, str(scorer_meta["entrypoint"]))
             outputs: list[str] = []
             for c in cases:
-                it = eng.generate(
-                    c["prompt"],
+                it = eng.chat(
+                    [{"role": "user", "content": c["prompt"]}],
                     max_tokens=int(c.get("max_tokens", 64)),
                     temperature=0.0,
+                    enable_thinking=False,
                     speculative=False,
                 )
                 _mx_sync()

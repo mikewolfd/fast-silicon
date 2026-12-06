@@ -158,7 +158,9 @@ def _collect_cache_arrays(cache: Qwen4Cache) -> list[mx.array]:
             elif rec is not None:
                 arrs.append(rec)
     for ple in cache.ple_states.values():
-        arrs.append(ple.conv)
+        conv = getattr(ple, "conv", None)
+        if conv is not None:
+            arrs.append(conv)
     return arrs
 
 
@@ -685,6 +687,15 @@ class FastQwen4RollingEngine:
                     s.context_ids.extend(orig_prompts[s.slot_id][start:stop])
                     s.next_position += width
                     s.last_streams = out[r, width - 1 : width, :]
+                wave_arrs = _collect_cache_arrays(cache)
+                wave_arrs.extend(
+                    s.last_streams
+                    for s in cold_prefix_slots
+                    if s.last_streams is not None
+                )
+                del out
+                if wave_arrs:
+                    mx.eval(*wave_arrs)  # guard: allow-eval
 
             # Publish admitted prefixes at exact logical position 256 (one candidate at a time).
             if self.prefix_tree is not None and publish_meta:
@@ -783,6 +794,13 @@ class FastQwen4RollingEngine:
                 s.context_ids.extend(chunk_toks)
                 s.next_position += width
                 s.last_streams = out[r, width - 1 : width, :]
+            wave_arrs = _collect_cache_arrays(cache)
+            wave_arrs.extend(
+                s.last_streams for s in wave if s.last_streams is not None
+            )
+            del out
+            if wave_arrs:
+                mx.eval(*wave_arrs)  # guard: allow-eval
 
     def _run_pass(
         self,
