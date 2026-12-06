@@ -984,7 +984,7 @@ class Qwen4SparseAttention(nn.Module):
         pos = cache.offsets[0]
         key_len = pos + 1
         complete = key_len // ratio
-        projected = _project(x, self._projections(), self._packed, exact=exact)
+        projected = _project(x, self._projections(), self._packed)
         pos_arr = _b1_pos_arr(pos)
         if (
             "q" in projected
@@ -1063,7 +1063,7 @@ class Qwen4SparseAttention(nn.Module):
         b, t, _ = x.shape
         if t == 0:
             return x
-        if fast_b1 and self._can_fast_b1(
+        if fast_b1 and not exact and self._can_fast_b1(
             x, mask, cache, position_ids, slot_ids, active_mask, valid_lengths
         ):
             return self._call_fast_b1(x, cache)

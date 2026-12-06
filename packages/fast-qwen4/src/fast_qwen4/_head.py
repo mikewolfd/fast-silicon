@@ -545,7 +545,6 @@ def lm_head_topk_row(row_1d: mx.array, head: HeadRows, k: int = 16) -> mx.array:
         return order[:eff_k].astype(mx.int32)
     pool = min(head.size, max(eff_k * 4, 64))
     part = mx.argpartition(-safe, kth=pool - 1)[:pool]
-    part_vals = safe[part]
     # Sort pool by (-val, index) using two stable argsorts: first by index, then by -val.
     by_idx = part[mx.argsort(part)]
     by_idx_vals = safe[by_idx]
