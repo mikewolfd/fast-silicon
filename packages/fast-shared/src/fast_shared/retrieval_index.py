@@ -30,6 +30,8 @@ WindowAgg = Literal["maxsim", "hybrid", "top2_mean", "mean"]
 VALID_INDEX_MODES: frozenset[str] = frozenset(
     {"auto", "int8", "mrl_int8", "binary_int8", "fp16", "fp32"}
 )
+VALID_COMPRESSED_CODECS: frozenset[str] = frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b"})
+CompressedCodec = Literal["gw1b_fwht", "pq4d_c16", "e8_2b"]
 VALID_WINDOW_AGGS: frozenset[str] = frozenset({"maxsim", "hybrid", "top2_mean", "mean"})
 _AGG_MODE_TO_ID: dict[str, int] = {
     "maxsim": 0,
@@ -899,4 +901,89 @@ def build_engine_index(
         use_neon=use_neon,
         cpu_backend=cpu_backend,
         max_threads=max_threads,
+    )
+
+
+def build_compressed_index(
+    vectors: np.ndarray,
+    *,
+    codec: CompressedCodec = "gw1b_fwht",
+    doc_offsets: np.ndarray | list[int] | tuple[int, ...] | None = None,
+    fwht_seed: int = 2026,
+    include_rerank_fp16: bool = True,
+    pq_iters: int = 12,
+    use_metal: bool | None = None,
+) -> Any:
+    """Build a `.vpack v3` `CompressedVPackIndex` (`gw1b_fwht`, `pq4d_c16`, or `e8_2b`)."""
+    from .vpack_compressed import CompressedVPackIndex  # noqa: PLC0415
+
+    return CompressedVPackIndex.build(
+        vectors,
+        codec=codec,
+        doc_offsets=doc_offsets,
+        fwht_seed=fwht_seed,
+        include_rerank_fp16=include_rerank_fp16,
+        pq_iters=pq_iters,
+        use_metal=use_metal,
+    )
+
+
+def score_compressed_dense(
+    index: Any,
+    query_vecs: np.ndarray,
+    *,
+    use_metal: bool | None = None,
+) -> np.ndarray:
+    """Compute Stage-1 compressed Dense similarity scores over a `CompressedVPackIndex`."""
+    return index.score_dense(query_vecs, use_metal=use_metal)
+
+
+def search_compressed_dense(
+    index: Any,
+    query_vecs: np.ndarray,
+    k: int = 10,
+    *,
+    rerank_top_r: int = 100,
+    rerank_fp16: np.ndarray | None = None,
+    use_metal: bool | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Search a `CompressedVPackIndex` for Dense top-k (optional Stage-2 FP16 rerank, default R=100)."""
+    return index.search_dense(
+        query_vecs,
+        k=k,
+        rerank_top_r=rerank_top_r,
+        rerank_fp16=rerank_fp16,
+        use_metal=use_metal,
+    )
+
+
+def score_compressed_maxsim(
+    index: Any,
+    query_toks: np.ndarray,
+    *,
+    doc_offsets: np.ndarray | list[int] | tuple[int, ...] | None = None,
+    use_metal: bool | None = None,
+) -> np.ndarray:
+    """Compute Stage-1 compressed multi-vector `MaxSim` document scores over a `CompressedVPackIndex`."""
+    return index.score_maxsim(query_toks, doc_offsets=doc_offsets, use_metal=use_metal)
+
+
+def search_compressed_maxsim(
+    index: Any,
+    query_toks: np.ndarray,
+    k: int = 10,
+    *,
+    doc_offsets: np.ndarray | list[int] | tuple[int, ...] | None = None,
+    rerank_top_r: int = 32,
+    rerank_fp16: np.ndarray | None = None,
+    use_metal: bool | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Search a `CompressedVPackIndex` for `MaxSim` top-k (optional Stage-2 FP16 rerank, default R=32)."""
+    return index.search_maxsim(
+        query_toks,
+        k=k,
+        doc_offsets=doc_offsets,
+        rerank_top_r=rerank_top_r,
+        rerank_fp16=rerank_fp16,
+        use_metal=use_metal,
     )

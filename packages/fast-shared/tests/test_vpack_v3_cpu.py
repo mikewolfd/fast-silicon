@@ -1,0 +1,558 @@
+"""CPU + tiny-RAM Metal-parity unit tests for `.vpack v3` compressed-domain retrieval codecs.
+
+Covers:
+  1. Exact 2-pass block-128 randomized FWHT (`fwht128x2`) orthogonality & inverse across
+     `D in {384, 512, 768, 1024}`.
+  2. Round-trip `.vpack v3` write -> zero-copy `mmap` read -> Metal vs NumPy CPU score parity
+     (`<= 1e-3`) across `D = 384, 512, 768, 1024` for `gw1b_fwht`, `pq4d_c16`, and `e8_2b`
+     (both Dense and ragged multi-vector `MaxSim`, inline FP16 rerank, external sidecar rerank,
+     and Stage-1-only without rerank store).
+  3. Strict `.vpack v2` (`binary_i8`, `ivf_i8`, `flat_f16`) backward compatibility & bit-exact layout.
+  4. Anisotropic corpus recall ablation: `gw1b_fwht` beats naive `.vpack` `pack_binary_bits` by
+     `>= +15 pp` raw `R@10` and hits `>= 0.99` `R@10` & `nDCG@10` after rerank.
+  5. Empty (`N=0`), corrupt-file, symlink, alignment, and zero-FD-leak invariants.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import struct
+from typing import Any
+
+import numpy as np
+import pytest
+
+import fast_shared
+from fast_shared.refspec_bridge import (
+    CompactRetrievalSemanticIndex,
+    _VPACK_MAGIC,
+    write_vpack,
+)
+from fast_shared.retrieval_index import (
+    VALID_COMPRESSED_CODECS,
+    build_compressed_index,
+    pack_binary_bits,
+    quantize_int8_symmetric,
+    score_compressed_dense,
+    score_compressed_maxsim,
+    search_compressed_dense,
+    search_compressed_maxsim,
+)
+from fast_shared.vpack_compressed import (
+    CompressedVPackIndex,
+    VPACK_V2_SCHEMA_VERSION,
+    VPACK_V3_SCHEMA_VERSION,
+    fwht128x2,
+    fwht128x2_inverse,
+    l2_normalize_f32,
+    make_fwht_signs,
+    metal_available,
+    open_vpack_v3,
+    unpack_e8_2b_codes_np,
+    write_vpack_v3,
+)
+
+PARITY_TOL = 1e-3
+
+
+def _make_anisotropic_dense(
+    n_docs: int,
+    dim: int,
+    *,
+    n_queries: int = 48,
+    n_topics: int = 32,
+    seed: int = 42,
+) -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    dc = rng.standard_normal(dim).astype(np.float32)
+    dc /= np.linalg.norm(dc)
+    eig = np.arange(1, dim + 1, dtype=np.float32) ** np.float32(-0.55)
+    topics = l2_normalize_f32(rng.standard_normal((n_topics, dim)).astype(np.float32) * eig)
+
+    t_ids = rng.integers(0, n_topics, size=n_docs)
+    noise = l2_normalize_f32(rng.standard_normal((n_docs, dim)).astype(np.float32) * eig)
+    docs = l2_normalize_f32(0.78 * dc[None, :] + 0.36 * topics[t_ids] + 0.50 * noise)
+
+    q_t = rng.integers(0, n_topics, size=n_queries)
+    q_noise = l2_normalize_f32(rng.standard_normal((n_queries, dim)).astype(np.float32) * eig)
+    queries = l2_normalize_f32(0.78 * dc[None, :] + 0.36 * topics[q_t] + 0.50 * q_noise)
+
+    n_pos = min(10, max(1, n_docs // max(1, n_queries * 4)))
+    n_hn = min(24, max(2, n_docs // max(1, n_queries * 2) - n_pos))
+    for qi in range(n_queries):
+        slots = rng.choice(n_docs, size=min(n_pos + n_hn, n_docs), replace=False)
+        for j, idx in enumerate(slots[:n_pos]):
+            alpha = np.float32(0.60 - 0.024 * j)
+            v = alpha * queries[qi] + (np.float32(1.0) - alpha) * docs[idx]
+            docs[idx] = v / max(float(np.linalg.norm(v)), 1e-12)
+        for j, idx in enumerate(slots[n_pos:]):
+            alpha = np.float32(0.34 - 0.004 * j)
+            v = alpha * queries[qi] + (np.float32(1.0) - alpha) * docs[idx]
+            docs[idx] = v / max(float(np.linalg.norm(v)), 1e-12)
+    return docs, queries
+
+
+def _recall_ndcg_at_k(
+    pred_scores: np.ndarray,
+    exact_scores: np.ndarray,
+    *,
+    k: int = 10,
+    rerank_top_r: int = 100,
+) -> tuple[float, float, float, float]:
+    q_n, n_items = pred_scores.shape
+    eff_k = min(k, n_items)
+    eff_r = min(max(eff_k, rerank_top_r), n_items)
+    discounts = 1.0 / np.log2(np.arange(2, eff_k + 2, dtype=np.float64))
+    idcg = float(np.sum(np.arange(eff_k, 0, -1, dtype=np.float64) * discounts))
+
+    raw_recs, raw_ndcgs, rr_recs, rr_ndcgs = [], [], [], []
+    for qi in range(q_n):
+        erow = exact_scores[qi]
+        prow = pred_scores[qi]
+        gt_part = np.argpartition(-erow, eff_k - 1)[:eff_k] if eff_k < n_items else np.arange(n_items)
+        gt_ids = gt_part[np.lexsort((gt_part, -erow[gt_part]))]
+        rel_map = {int(d): float(eff_k - r) for r, d in enumerate(gt_ids)}
+        gt_set = set(rel_map)
+
+        p_part = np.argpartition(-prow, eff_k - 1)[:eff_k] if eff_k < n_items else np.arange(n_items)
+        p_ids = p_part[np.lexsort((p_part, -prow[p_part]))]
+        raw_recs.append(len({int(x) for x in p_ids} & gt_set) / float(eff_k))
+        raw_ndcgs.append(sum(rel_map.get(int(d), 0.0) * discounts[r] for r, d in enumerate(p_ids)) / idcg)
+
+        cand = np.argpartition(-prow, eff_r - 1)[:eff_r] if eff_r < n_items else np.arange(n_items)
+        rr_ids = cand[np.lexsort((cand, -erow[cand]))[:eff_k]]
+        rr_recs.append(len({int(x) for x in rr_ids} & gt_set) / float(eff_k))
+        rr_ndcgs.append(sum(rel_map.get(int(d), 0.0) * discounts[r] for r, d in enumerate(rr_ids)) / idcg)
+
+    return (
+        float(np.mean(raw_recs)),
+        float(np.mean(raw_ndcgs)),
+        float(np.mean(rr_recs)),
+        float(np.mean(rr_ndcgs)),
+    )
+
+
+@pytest.mark.parametrize("dim", [384, 512, 768, 1024])
+def test_fwht128x2_orthogonality_and_exact_inverse(dim: int) -> None:
+    rng = np.random.default_rng(100 + dim)
+    x = l2_normalize_f32(rng.standard_normal((24, dim)).astype(np.float32))
+    r1, r2 = make_fwht_signs(dim, seed=2026)
+    y = fwht128x2(x, r1, r2)
+    assert y.shape == x.shape and y.dtype == np.float32
+
+    gram_err = float(np.max(np.abs((y @ y.T) - (x @ x.T))))
+    assert gram_err < 1e-5
+
+    x_rec = fwht128x2_inverse(y, r1, r2)
+    inv_err = float(np.max(np.abs(x_rec - x)))
+    assert inv_err < 1e-5
+
+    # 1D input support
+    y1 = fwht128x2(x[0], r1, r2)
+    assert y1.shape == (dim,)
+    assert float(np.max(np.abs(y1 - y[0]))) < 1e-5
+
+
+def test_fwht128x2_rejects_invalid_dim() -> None:
+    for bad_dim in (0, 70, 100, 385):
+        with pytest.raises(ValueError, match="128"):
+            make_fwht_signs(bad_dim)
+
+
+@pytest.mark.parametrize("dim", [384, 512, 768, 1024])
+@pytest.mark.parametrize("codec", ["gw1b_fwht", "pq4d_c16", "e8_2b"])
+def test_vpack_v3_dense_roundtrip_zero_copy_and_metal_cpu_parity(
+    tmp_path: Path,
+    dim: int,
+    codec: str,
+) -> None:
+    n_docs = 96
+    n_q = 6
+    docs, queries = _make_anisotropic_dense(n_docs, dim, n_queries=n_q, seed=500 + dim)
+    rids_per_doc: list[list[int]] = [[10, 20], [55]] + [[100 + i * 3] for i in range(2, n_docs)]
+
+    # Test both inline rerank store and external sidecar rerank store
+    for use_sidecar in (False, True):
+        suffix = "sidecar" if use_sidecar else "inline"
+        vp_path = tmp_path / f"dense_{codec}_{dim}_{suffix}.vpack"
+        digest = write_vpack(
+            vp_path,
+            docs,
+            rids_per_doc,
+            mode=codec,
+            pack_sha256="sha256:" + "1" * 64,
+            pack_id="urn:ref:vocabulary-pack:" + "2" * 64,
+            source_manifest_digest="sha256:" + "3" * 64,
+            model_id="fast-silicon/test-v3",
+            fwht_seed=2026 + dim,
+            include_rerank_fp16=True,
+            rerank_sidecar=use_sidecar,
+            pq_iters=8,
+            use_metal=False,
+        )
+        if use_sidecar:
+            assert (vp_path.parent / f"{vp_path.stem}.rerank.f16").is_file()
+            # Primary .vpack file stays strictly compact (~15x for gw1b/pq4d, ~7.5x for e8_2b)
+            fp16_bytes = n_docs * dim * 2
+            assert vp_path.stat().st_size < fp16_bytes * 0.55
+
+        with CompactRetrievalSemanticIndex.from_vpack(
+            vp_path,
+            trusted_sidecar_digest=digest,
+            use_metal=False,
+        ) as sidx:
+            assert sidx.vpack_schema_version == VPACK_V3_SCHEMA_VERSION
+            assert sidx.vpack_mode == codec
+            assert sidx.mode == codec
+            assert sidx.dimensions == dim
+            assert sidx.num_docs == n_docs
+            assert sidx.num_windows == n_docs
+            assert not sidx.is_multi_window
+            assert sidx.compressed_index is not None
+            cidx = sidx.compressed_index
+
+            # Verify E8 D_8 even-parity invariant on packed codes
+            if codec == "e8_2b":
+                u_unp, _ = unpack_e8_2b_codes_np(cidx.codes_u32)
+                assert int(np.sum((np.sum(u_unp, axis=-1) & 1) != 0)) == 0
+
+            # Prove 100% zero-copy mmap for all primary arrays
+            assert sidx._mm is not None
+            mm_u8 = np.frombuffer(sidx._mm, dtype=np.uint8)
+            try:
+                assert np.shares_memory(cidx.mu_f32, mm_u8)
+                assert np.shares_memory(cidx.codes_u32, mm_u8)
+                assert np.shares_memory(sidx._rid_offsets, mm_u8)
+                assert np.shares_memory(sidx._rids, mm_u8)
+                assert np.shares_memory(sidx._rid_to_vidx_u32, mm_u8)
+                if codec == "gw1b_fwht":
+                    assert cidx.norms_f16 is not None and np.shares_memory(cidx.norms_f16, mm_u8)
+                elif codec == "pq4d_c16":
+                    assert cidx.codebook_f32 is not None and np.shares_memory(cidx.codebook_f32, mm_u8)
+                else:
+                    assert cidx.scale_bias_f16 is not None and np.shares_memory(cidx.scale_bias_f16, mm_u8)
+                if not use_sidecar:
+                    assert cidx.rerank_fp16 is not None and np.shares_memory(cidx.rerank_fp16, mm_u8)
+                else:
+                    assert sidx._vpack_handle is not None and sidx._vpack_handle._rerank_mm is not None
+                    rr_u8 = np.frombuffer(sidx._vpack_handle._rerank_mm, dtype=np.uint8)
+                    try:
+                        assert cidx.rerank_fp16 is not None and np.shares_memory(cidx.rerank_fp16, rr_u8)
+                    finally:
+                        del rr_u8
+            finally:
+                del mm_u8
+
+            # Score parity: CPU vs Metal (when Metal GPU is available)
+            cpu_scores = cidx.score_dense(queries, use_metal=False)
+            assert cpu_scores.shape == (n_q, n_docs) and cpu_scores.dtype == np.float32
+            assert np.all(np.isfinite(cpu_scores))
+            if metal_available():
+                mtl_scores = cidx.score_dense(queries, use_metal=True)
+                max_diff = float(np.max(np.abs(mtl_scores - cpu_scores)))
+                assert max_diff <= PARITY_TOL, (
+                    f"Dense parity failed for {codec} D={dim}: {max_diff:.3e} > {PARITY_TOL}"
+                )
+
+            # Deduplicated multi-RID retrieval on doc 0 -> rids [10, 20]
+            hits0 = sidx.search_rids(docs[0], top_k=5, min_cosine=0.50)
+            assert len(hits0) >= 2
+            assert {hits0[0][0], hits0[1][0]} == {10, 20}
+            assert hits0[0][1] > 0.99 and hits0[1][1] > 0.99
+
+            # vector_for_rid O(1) reconstruction + invalid rid handling
+            rec0 = sidx.vector_for_rid(10)
+            assert rec0 is not None and rec0.shape == (dim,) and rec0.dtype == np.float32
+            assert float(np.dot(rec0, docs[0])) > 0.999
+            assert sidx.vector_for_rid(77) is None
+            assert sidx.vector_for_rid(-1) is None
+            assert sidx.vector_for_rid(True) is None
+
+        # Post-close safety
+        sidx.close()
+        assert sidx.nbytes == 0
+        with pytest.raises(ValueError, match="closed"):
+            sidx.search_rids(docs[0], top_k=1)
+
+    # Also verify Stage-1-only `.vpack v3` (include_rerank_fp16=False) reconstructs via inverse FWHT
+    s1_path = tmp_path / f"dense_{codec}_{dim}_stage1_only.vpack"
+    write_vpack_v3(s1_path, docs, rids_per_doc, codec=codec, include_rerank_fp16=False, pq_iters=6, use_metal=False)
+    with CompactRetrievalSemanticIndex.from_vpack(s1_path, use_metal=False) as sidx_s1:
+        assert sidx_s1.compressed_index is not None and sidx_s1.compressed_index.rerank_fp16 is None
+        rec_approx = sidx_s1.vector_for_rid(10)
+        assert rec_approx is not None and rec_approx.shape == (dim,)
+        assert np.isclose(float(np.linalg.norm(rec_approx)), 1.0, atol=1e-4)
+        assert float(np.dot(rec_approx, docs[0])) > 0.60
+
+
+@pytest.mark.parametrize("dim", [384, 512, 768, 1024])
+@pytest.mark.parametrize("codec", ["gw1b_fwht", "pq4d_c16", "e8_2b"])
+def test_vpack_v3_maxsim_ragged_roundtrip_and_metal_cpu_parity(
+    tmp_path: Path,
+    dim: int,
+    codec: str,
+) -> None:
+    rng = np.random.default_rng(900 + dim)
+    n_docs = 40
+    # Ragged lengths including a 0-token empty document at doc_idx=5!
+    lengths = [int(rng.integers(2, 9)) for _ in range(n_docs)]
+    lengths[5] = 0
+    doc_offsets = np.zeros(n_docs + 1, dtype=np.int32)
+    np.cumsum(lengths, out=doc_offsets[1:])
+    n_toks = int(doc_offsets[-1])
+
+    dc = l2_normalize_f32(rng.standard_normal((1, dim)).astype(np.float32))[0]
+    raw_toks = 0.72 * dc[None, :] + 0.55 * l2_normalize_f32(rng.standard_normal((n_toks, dim)).astype(np.float32))
+    doc_toks = l2_normalize_f32(raw_toks)
+
+    # Plant strong multi-token needle in doc 12 for a 32-token query
+    q32 = l2_normalize_f32(0.72 * dc[None, :] + 0.55 * l2_normalize_f32(rng.standard_normal((32, dim)).astype(np.float32)))
+    j0, j1 = int(doc_offsets[12]), int(doc_offsets[13])
+    for t_off in range(j1 - j0):
+        doc_toks[j0 + t_off] = l2_normalize_f32(0.92 * q32[t_off % 32] + 0.08 * doc_toks[j0 + t_off])
+
+    rids_per_doc = [[1000 + d] for d in range(n_docs)]
+    vp_path = tmp_path / f"maxsim_{codec}_{dim}.vpack"
+    digest = write_vpack(
+        vp_path,
+        doc_toks,
+        rids_per_doc,
+        mode=codec,
+        doc_offsets=doc_offsets,
+        pack_sha256="sha256:" + "a" * 64,
+        source_manifest_digest="sha256:" + "b" * 64,
+        model_id="fast-pplx/test-maxsim",
+        include_rerank_fp16=True,
+        rerank_sidecar=True,
+        pq_iters=8,
+        use_metal=False,
+    )
+
+    with CompactRetrievalSemanticIndex.from_vpack(vp_path, trusted_sidecar_digest=digest) as sidx:
+        assert sidx.vpack_schema_version == VPACK_V3_SCHEMA_VERSION
+        assert sidx.is_multi_window
+        assert sidx.num_docs == n_docs
+        assert sidx.num_windows == n_toks
+        assert sidx._rerank_top_r == 32
+        cidx = sidx.compressed_index
+        assert cidx is not None and cidx.doc_offsets_i32 is not None
+
+        # Zero-copy doc_offsets_i32 check
+        assert sidx._mm is not None
+        mm_u8 = np.frombuffer(sidx._mm, dtype=np.uint8)
+        try:
+            assert np.shares_memory(cidx.doc_offsets_i32, mm_u8)
+        finally:
+            del mm_u8
+
+        # Check Q_toks = 1, 17, 32, and 40 (> 32 chunked path) for Metal vs CPU parity <= 1e-3
+        q40 = np.concatenate([q32, q32[:8]], axis=0)
+        for q_toks in (q32[:1], q32[:17], q32, q40):
+            sc_cpu = cidx.score_maxsim(q_toks, use_metal=False)
+            assert sc_cpu.shape == (n_docs,)
+            assert sc_cpu[5] <= -1e29  # empty doc sentinel preserved
+            if metal_available():
+                sc_mtl = cidx.score_maxsim(q_toks, use_metal=True)
+                valid_mask = np.arange(n_docs) != 5
+                max_diff = float(np.max(np.abs(sc_mtl[valid_mask] - sc_cpu[valid_mask])))
+                assert max_diff <= PARITY_TOL, (
+                    f"MaxSim parity failed for {codec} D={dim} Q={q_toks.shape[0]}: "
+                    f"{max_diff:.3e} > {PARITY_TOL}"
+                )
+                assert sc_mtl[5] <= -1e29
+
+        # End-to-end search_maxsim_rids finds planted doc 12 (rid=1012) at rank 0
+        hits = sidx.search_maxsim_rids(q32, top_k=5, rerank_top_r=32, use_metal=False)
+        assert hits and hits[0][0] == 1012
+        # Single-vector search_rids also works on multi-vector v3 indexes
+        hits_1d = sidx.search_rids(q32[0], top_k=5, min_cosine=0.5)
+        assert hits_1d and hits_1d[0][0] == 1012
+        # Empty doc 5 -> vector_for_rid returns None
+        assert sidx.vector_for_rid(1005) is None
+        assert sidx.vector_for_rid(1012) is not None
+
+
+@pytest.mark.parametrize("v2_mode,expected_idx_mode", [
+    ("binary_i8", "binary_int8"),
+    ("ivf_i8", "int8"),
+    ("flat_f16", "fp16"),
+])
+def test_vpack_v2_strict_backward_compatibility_bit_identical(
+    tmp_path: Path,
+    v2_mode: str,
+    expected_idx_mode: str,
+) -> None:
+    dim = 128
+    n_vecs = 32
+    rng = np.random.default_rng(777)
+    vecs = l2_normalize_f32(rng.standard_normal((n_vecs, dim)).astype(np.float32))
+    rids = [[10, 11], [20]] + [[30 + i] for i in range(2, n_vecs)]
+
+    p_new = tmp_path / f"v2_{v2_mode}_new.vpack"
+    digest = write_vpack(
+        p_new,
+        vecs,
+        rids,
+        mode=v2_mode,
+        pack_sha256="sha256:" + "a" * 64,
+        pack_id="urn:ref:pack:v2",
+        source_manifest_digest="sha256:" + "b" * 64,
+        model_id="BAAI/bge-small-en-v1.5",
+    )
+
+    raw = p_new.read_bytes()
+    assert raw[:8] == _VPACK_MAGIC
+    hlen = struct.unpack("<Q", raw[8:16])[0]
+    hdr = json.loads(raw[16 : 16 + hlen].decode("utf-8"))
+    assert hdr["schemaVersion"] == VPACK_V2_SCHEMA_VERSION
+    assert hdr["mode"] == v2_mode
+    assert f"sha256:{hashlib.sha256(raw).hexdigest()}" == digest
+
+    # Verify binary payload sections are bit-identical to v2 quantizers
+    secs = hdr["sections"]
+    if v2_mode == "binary_i8":
+        q_i8, s_f16 = quantize_int8_symmetric(vecs)
+        bin_u8 = pack_binary_bits(vecs, bits=dim)
+        off_v = secs["vectors"]["offset"]
+        off_s = secs["scales_f16"]["offset"]
+        off_b = secs["binary_u8"]["offset"]
+        assert raw[off_v : off_v + q_i8.nbytes] == q_i8.tobytes()
+        assert raw[off_s : off_s + s_f16.nbytes] == s_f16.tobytes()
+        assert raw[off_b : off_b + bin_u8.nbytes] == bin_u8.tobytes()
+    elif v2_mode == "ivf_i8":
+        q_i8, s_f16 = quantize_int8_symmetric(vecs)
+        off_v = secs["vectors"]["offset"]
+        off_s = secs["scales_f16"]["offset"]
+        assert raw[off_v : off_v + q_i8.nbytes] == q_i8.tobytes()
+        assert raw[off_s : off_s + s_f16.nbytes] == s_f16.tobytes()
+    else:
+        f16 = np.ascontiguousarray(vecs.astype(np.float16))
+        off_v = secs["vectors"]["offset"]
+        assert raw[off_v : off_v + f16.nbytes] == f16.tobytes()
+
+    with CompactRetrievalSemanticIndex.from_vpack(p_new, trusted_sidecar_digest=digest) as sidx:
+        assert sidx.vpack_schema_version == VPACK_V2_SCHEMA_VERSION
+        assert sidx.mode == expected_idx_mode
+        assert sidx.compressed_index is None
+        hits = sidx.search_rids(vecs[0], top_k=4, min_cosine=0.50)
+        assert {hits[0][0], hits[1][0]} == {10, 11}
+        assert hits[0][1] > 0.99
+        rec = sidx.vector_for_rid(10)
+        assert rec is not None and float(np.dot(rec, vecs[0])) > 0.995
+
+
+@pytest.mark.parametrize("dim", [384, 768])
+def test_vpack_v3_anisotropic_recall_beats_naive_binary_and_hits_99_rerank(dim: int) -> None:
+    docs, queries = _make_anisotropic_dense(1024, dim, n_queries=48, seed=2026 + dim)
+    exact_gt = (queries @ docs.T).astype(np.float32)
+
+    # Naive `.vpack` binary (`pack_binary_bits` Hamming similarity on raw anisotropic vectors)
+    d_bits = pack_binary_bits(docs, bits=dim)
+    q_bits = pack_binary_bits(queries, bits=dim)
+    bitwise_count = getattr(np, "bitwise_count", None)
+    naive_scores = np.empty((queries.shape[0], docs.shape[0]), dtype=np.float32)
+    for qi in range(queries.shape[0]):
+        x = np.bitwise_xor(d_bits, q_bits[qi : qi + 1])
+        ham = np.sum(bitwise_count(x), axis=1) if bitwise_count is not None else np.unpackbits(x, axis=1).sum(axis=1)
+        naive_scores[qi] = float(dim) - 2.0 * ham.astype(np.float32)
+    naive_r10, _, _, _ = _recall_ndcg_at_k(naive_scores, exact_gt, k=10, rerank_top_r=100)
+
+    for codec in ("gw1b_fwht", "pq4d_c16", "e8_2b"):
+        idx = CompressedVPackIndex.build(docs, codec=codec, include_rerank_fp16=True, pq_iters=10, use_metal=False)
+        scores = idx.score_dense(queries, use_metal=False)
+        raw_r10, _, rr_r10, rr_ndcg = _recall_ndcg_at_k(scores, exact_gt, k=10, rerank_top_r=100)
+        if codec == "gw1b_fwht":
+            lift_pp = (raw_r10 - naive_r10) * 100.0
+            assert lift_pp >= 15.0, (
+                f"Expected gw1b_fwht >= +15 pp over naive binary at D={dim}, got +{lift_pp:.1f} pp "
+                f"(gw={raw_r10:.4f}, naive={naive_r10:.4f})"
+            )
+            assert idx.compression_ratio_vs_fp16 >= 12.0
+        assert rr_r10 >= 0.99 and rr_ndcg >= 0.99, (
+            f"{codec} D={dim} failed >=0.99 rerank gate: R@10={rr_r10:.4f}, nDCG@10={rr_ndcg:.4f}"
+        )
+
+
+@pytest.mark.parametrize("codec", ["gw1b_fwht", "pq4d_c16", "e8_2b"])
+def test_vpack_v3_empty_and_corrupt_rejection_no_fd_leak(tmp_path: Path, codec: str) -> None:
+    dim = 384
+    empty_vecs = np.empty((0, dim), dtype=np.float32)
+    empty_vp = tmp_path / f"empty_{codec}.vpack"
+    digest = write_vpack_v3(empty_vp, empty_vecs, [], codec=codec, use_metal=False)
+    with CompactRetrievalSemanticIndex.from_vpack(empty_vp, trusted_sidecar_digest=digest) as sidx:
+        assert sidx.num_docs == 0
+        assert sidx.search_rids(np.ones(dim, dtype=np.float32), top_k=5, min_cosine=0.0) == []
+        assert sidx.vector_for_rid(0) is None
+
+    fd_dir = Path("/dev/fd")
+    fds_before = len(list(fd_dir.iterdir())) if fd_dir.is_dir() else None
+
+    vecs = l2_normalize_f32(np.random.default_rng(1).standard_normal((8, dim)).astype(np.float32))
+    valid_vp = tmp_path / f"valid_{codec}.vpack"
+    write_vpack_v3(valid_vp, vecs, [[i] for i in range(8)], codec=codec, use_metal=False)
+    valid_bytes = valid_vp.read_bytes()
+
+    # Corrupt digest
+    with pytest.raises(ValueError, match="digest mismatch"):
+        open_vpack_v3(valid_vp, trusted_sidecar_digest="sha256:" + "0" * 64)
+
+    # Truncated file
+    trunc_vp = tmp_path / f"trunc_{codec}.vpack"
+    trunc_vp.write_bytes(valid_bytes[:-32])
+    with pytest.raises(ValueError, match="bounds invalid"):
+        CompactRetrievalSemanticIndex.from_vpack(trunc_vp)
+
+    # Symlink rejected
+    sym_vp = tmp_path / f"sym_{codec}.vpack"
+    sym_vp.symlink_to(valid_vp)
+    with pytest.raises(ValueError, match="symlink"):
+        CompactRetrievalSemanticIndex.from_vpack(sym_vp)
+
+    # Unaligned section offset rejected
+    hlen = struct.unpack("<Q", valid_bytes[8:16])[0]
+    hdr = json.loads(valid_bytes[16 : 16 + hlen].decode("utf-8"))
+    orig_body = min(s["offset"] for s in hdr["sections"].values())
+    hdr["sections"]["mu_f32"]["offset"] += 2
+    new_h = json.dumps(hdr, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    unaligned_vp = tmp_path / f"unaligned_{codec}.vpack"
+    unaligned_vp.write_bytes(
+        _VPACK_MAGIC
+        + struct.pack("<Q", len(new_h))
+        + new_h
+        + b"\x00" * (orig_body - (16 + len(new_h)))
+        + valid_bytes[orig_body:]
+        + b"\x00" * 64
+    )
+    with pytest.raises(ValueError, match="4-byte aligned"):
+        CompactRetrievalSemanticIndex.from_vpack(unaligned_vp)
+
+    if fds_before is not None:
+        fds_after = len(list(fd_dir.iterdir()))
+        assert fds_after <= fds_before
+
+
+def test_fast_shared_lazy_exports_and_retrieval_index_helpers() -> None:
+    assert VALID_COMPRESSED_CODECS == frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b"})
+    # Lazy exports on fast_shared
+    assert fast_shared.CompressedVPackIndex is CompressedVPackIndex
+    assert fast_shared.write_vpack_v3 is write_vpack_v3
+    assert fast_shared.open_vpack_v3 is open_vpack_v3
+    assert fast_shared.fwht128x2 is fwht128x2
+
+    rng = np.random.default_rng(123)
+    vecs = l2_normalize_f32(rng.standard_normal((40, 384)).astype(np.float32))
+    offs = np.array([0, 8, 16, 24, 32, 40], dtype=np.int32)
+    idx = build_compressed_index(vecs, codec="gw1b_fwht", doc_offsets=offs, use_metal=False)
+
+    d_sc = score_compressed_dense(idx, vecs[0], use_metal=False)
+    assert d_sc.shape == (40,)
+    top_i, top_s = search_compressed_dense(idx, vecs[0], k=3, rerank_top_r=16, use_metal=False)
+    assert int(top_i[0]) == 0 and float(top_s[0]) > 0.99
+
+    q_toks = vecs[16:24]  # Exact tokens of doc 2
+    ms_sc = score_compressed_maxsim(idx, q_toks, use_metal=False)
+    assert ms_sc.shape == (5,)
+    ms_i, ms_s = search_compressed_maxsim(idx, q_toks, k=2, rerank_top_r=4, use_metal=False)
+    assert int(ms_i[0]) == 2 and float(ms_s[0]) > 7.9

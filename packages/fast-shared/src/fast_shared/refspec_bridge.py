@@ -59,6 +59,9 @@ _EXACT_MATCH_REASONS: frozenset[str] = frozenset(
 )
 _VPACK_MAGIC = b"RFVP0001"
 _VPACK_SCHEMA_VERSION = "2"
+_VPACK_V3_SCHEMA_VERSION = "3"
+_VPACK_V2_MODES: frozenset[str] = frozenset({"binary_i8", "ivf_i8", "flat_f16"})
+_VPACK_V3_CODECS: frozenset[str] = frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b"})
 _MISSING_VIDX = 0xFFFFFFFF
 
 
@@ -551,6 +554,10 @@ class CompactRetrievalSemanticIndex:
         self._file: Any | None = None
         self._vpack_path: Path | None = None
         self._vpack_mode: str | None = None
+        self._vpack_schema_version: str | None = None
+        self._compressed_index: Any | None = None
+        self._vpack_handle: Any | None = None
+        self._use_metal: bool | None = None
         self._closed: bool = False
 
     @classmethod
@@ -559,21 +566,25 @@ class CompactRetrievalSemanticIndex:
         vpack_path: Path | str,
         *,
         trusted_sidecar_digest: str | None = None,
-        rerank_top_r: int = 256,
+        rerank_top_r: int | None = None,
         use_neon: bool = True,
+        load_rerank_sidecar: bool = True,
+        use_metal: bool | None = None,
     ) -> CompactRetrievalSemanticIndex:
-        """Open a RefSpec v2 ``.vpack`` binary sidecar with zero-copy ``mmap`` binding.
+        """Open a RefSpec v2 or v3 ``.vpack`` binary sidecar with zero-copy ``mmap`` binding.
 
-        Supports all three ``.vpack`` storage modes directly without copying vectors or
-        building Python ``rid`` dictionaries at open time:
-          * ``binary_i8`` -> ``CompactRetrievalIndex.from_prequantized(mode="binary_int8", ...)``
-            (ARM64 NEON ``vcntq_u8`` Hamming prefilter + ``vdotq_s32`` INT8 rerank on mmap pointers)
-          * ``ivf_i8`` -> ``CompactRetrievalIndex.from_prequantized(mode="int8", ...)``
-            (exact full ARM64 NEON ``vdotq_s32`` INT8 scan on mmap pointers, zero IVF cluster misses)
-          * ``flat_f16`` -> ``CompactRetrievalIndex.from_prequantized(mode="fp16", ...)``
-            (exact FP16 scan on mmap pointers)
+        Supports all v2 modes (`schemaVersion == "2"`, unchanged) and v3 compressed-domain
+        codecs (`schemaVersion == "3"`) directly without copying vectors or building Python
+        ``rid`` dictionaries at open time:
+          * v2 ``binary_i8`` / ``ivf_i8`` / ``flat_f16`` -> ``CompactRetrievalIndex.from_prequantized``
+          * v3 ``gw1b_fwht`` / ``pq4d_c16`` / ``e8_2b`` -> ``CompressedVPackIndex`` (zero-copy mmap
+            with optional inline or sidecar FP16 rerank store; Dense + ragged ``MaxSim``)
         """
-        eff_rerank_top_r = _validate_positive_int(rerank_top_r, "rerank_top_r")
+        eff_rerank_top_r = (
+            _validate_positive_int(rerank_top_r, "rerank_top_r")
+            if rerank_top_r is not None
+            else None
+        )
         raw_path = Path(vpack_path).expanduser()
         if raw_path.is_symlink():
             raise ValueError(f"vpack path must not be a symlink: {vpack_path}")
@@ -639,10 +650,66 @@ class CompactRetrievalSemanticIndex:
                 raise ValueError(f"vpack JSON header must be an object in {resolved}")
 
             schema_version = header.get("schemaVersion")
+            if schema_version == _VPACK_V3_SCHEMA_VERSION:
+                # Close probe mmap/file before opening via zero-copy v3 reader (zero FD leak).
+                mm.close()
+                mm = None
+                file_obj.close()
+                file_obj = None  # type: ignore[assignment]
+
+                def _req_v3_str(key: str, *, allow_empty: bool = False) -> str:
+                    val = header.get(key)
+                    if not isinstance(val, str) or (not allow_empty and not val.strip()):
+                        raise ValueError(f"Invalid vpack v3 header field {key!r}: got {val!r}")
+                    return val.strip()
+
+                v3_pack_sha256 = _req_v3_str("packSha256")
+                v3_source_manifest_digest = _req_v3_str("sourceManifestDigest")
+                v3_model_id = _req_v3_str("modelId")
+                v3_pack_id = _req_v3_str("packId", allow_empty=True) if "packId" in header else ""
+
+                from .vpack_compressed import open_vpack_v3  # noqa: PLC0415
+
+                v3_handle = open_vpack_v3(
+                    resolved,
+                    trusted_sidecar_digest=None,  # Already verified above.
+                    load_rerank_sidecar=load_rerank_sidecar,
+                )
+                cidx = v3_handle.index
+                default_r = (
+                    eff_rerank_top_r
+                    if eff_rerank_top_r is not None
+                    else int(v3_handle.header.get("defaultRerankTopR", cidx.default_rerank_top_r))
+                )
+                obj = cls.__new__(cls)
+                obj._index = None  # type: ignore[assignment]
+                obj._compressed_index = cidx
+                obj._vpack_handle = v3_handle
+                obj._vpack_schema_version = _VPACK_V3_SCHEMA_VERSION
+                obj._use_metal = use_metal
+                obj._pack_sha256 = v3_pack_sha256
+                obj._pack_id = v3_pack_id
+                obj._source_manifest_digest = v3_source_manifest_digest
+                obj._model_id = v3_model_id
+                obj._agg = "maxsim"
+                obj._hybrid_alpha = 0.7
+                obj._rerank_top_r = max(1, default_r)
+                obj._rid_offsets = v3_handle.rid_offsets_u32
+                obj._rids = v3_handle.rids_u32
+                obj._rid_to_primary_window = None
+                obj._rid_to_vidx_u32 = v3_handle.rid_to_vidx_u32
+                obj._empty_doc_count = 0
+                obj._mm = v3_handle._mm
+                obj._file = v3_handle._file
+                obj._vpack_path = resolved
+                obj._vpack_mode = cidx.codec
+                obj._closed = False
+                return obj
+
             if schema_version != _VPACK_SCHEMA_VERSION:
                 raise ValueError(
                     f"Unsupported vpack schemaVersion {schema_version!r} "
-                    f"(expected {_VPACK_SCHEMA_VERSION!r}) in {resolved}"
+                    f"(expected {_VPACK_SCHEMA_VERSION!r} or {_VPACK_V3_SCHEMA_VERSION!r}) in {resolved}"
                 )
 
             vpack_mode = header.get("mode")
@@ -806,13 +873,17 @@ class CompactRetrievalSemanticIndex:
 
             obj = cls.__new__(cls)
             obj._index = index
+            obj._compressed_index = None
+            obj._vpack_handle = None
+            obj._vpack_schema_version = _VPACK_SCHEMA_VERSION
+            obj._use_metal = None
             obj._pack_sha256 = pack_sha256
             obj._pack_id = pack_id
             obj._source_manifest_digest = source_manifest_digest
             obj._model_id = model_id
             obj._agg = "maxsim"
             obj._hybrid_alpha = 0.7
-            obj._rerank_top_r = eff_rerank_top_r
+            obj._rerank_top_r = eff_rerank_top_r if eff_rerank_top_r is not None else 256
             obj._rid_offsets = rid_offsets_u32
             obj._rids = rids_u32
             obj._rid_to_primary_window = None
@@ -827,6 +898,10 @@ class CompactRetrievalSemanticIndex:
         except BaseException:
             # Release every local mmap-backed buffer view BEFORE closing mm to prevent BufferError.
             if obj is not None:
+                if getattr(obj, "_vpack_handle", None) is not None:
+                    obj._vpack_handle.close()
+                    obj._vpack_handle = None
+                obj._compressed_index = None
                 obj._rid_offsets = None  # type: ignore[assignment]
                 obj._rids = None  # type: ignore[assignment]
                 obj._rid_to_vidx_u32 = None
@@ -850,7 +925,8 @@ class CompactRetrievalSemanticIndex:
             if mm is not None:
                 with contextlib.suppress(BufferError):
                     mm.close()
-            file_obj.close()
+            if file_obj is not None:
+                file_obj.close()
             raise
 
     @classmethod
@@ -909,6 +985,8 @@ class CompactRetrievalSemanticIndex:
 
     @property
     def dimensions(self) -> int:
+        if self._compressed_index is not None:
+            return int(self._compressed_index.dim)
         return int(self._index.dim)
 
     @property
@@ -916,26 +994,46 @@ class CompactRetrievalSemanticIndex:
         return self._index
 
     @property
+    def compressed_index(self) -> Any | None:
+        return self._compressed_index
+
+    @property
+    def vpack_schema_version(self) -> str | None:
+        return self._vpack_schema_version
+
+    @property
     def mode(self) -> str:
+        if self._compressed_index is not None:
+            return str(self._compressed_index.codec)
         return self._index.mode
 
     @property
     def num_docs(self) -> int:
+        if self._compressed_index is not None:
+            return int(self._compressed_index.num_docs)
         return int(self._index.num_docs)
 
     @property
     def num_windows(self) -> int:
+        if self._compressed_index is not None:
+            return int(self._compressed_index.num_vectors)
         return int(self._index.num_windows)
 
     @property
     def is_multi_window(self) -> bool:
+        if self._compressed_index is not None:
+            return bool(self._compressed_index.is_multi_vector)
         return self._index.doc_offsets is not None
 
     @property
     def nbytes(self) -> int:
         if self._closed:
             return 0
-        total = int(self._index.nbytes)
+        total = (
+            int(self._compressed_index.nbytes)
+            if self._compressed_index is not None
+            else int(self._index.nbytes)
+        )
         for buf in (self._rid_offsets, self._rids, self._rid_to_vidx_u32):
             if buf is not None:
                 total += int(buf.nbytes)
@@ -943,6 +1041,8 @@ class CompactRetrievalSemanticIndex:
 
     @property
     def compression_ratio_vs_fp32(self) -> float:
+        if self._compressed_index is not None:
+            return float(self._compressed_index.compression_ratio_vs_fp32)
         return float(self._index.compression_ratio_vs_fp32)
 
     @property
@@ -954,6 +1054,18 @@ class CompactRetrievalSemanticIndex:
         if self._closed:
             return
         self._closed = True
+        if self._vpack_handle is not None:
+            self._rid_offsets = None  # type: ignore[assignment]
+            self._rids = None  # type: ignore[assignment]
+            self._rid_to_vidx_u32 = None
+            self._compressed_index = None
+            self._mm = None
+            self._file = None
+            try:
+                self._vpack_handle.close()
+            finally:
+                self._vpack_handle = None
+            return
         if self._mm is not None:
             # Release ALL mmap-backed NumPy buffer views on both self and self._index
             # before closing mmap (Python raises BufferError if any exported pointer survives).
@@ -984,6 +1096,33 @@ class CompactRetrievalSemanticIndex:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
+    def _expand_doc_hits_to_rids(
+        self,
+        top_doc_ids: np.ndarray,
+        top_scores: np.ndarray,
+        *,
+        top_k: int,
+        min_score: float,
+    ) -> list[tuple[int, float]]:
+        threshold = float(min_score)
+        out: list[tuple[int, float]] = []
+        seen: set[int] = set()
+        for doc_idx_raw, score_raw in zip(top_doc_ids.tolist(), top_scores.tolist()):
+            doc_idx = int(doc_idx_raw)
+            score = float(score_raw)
+            if doc_idx < 0 or not math.isfinite(score) or score < threshold:
+                continue
+            r0 = int(self._rid_offsets[doc_idx])
+            r1 = int(self._rid_offsets[doc_idx + 1])
+            for rid_val in self._rids[r0:r1]:
+                rid_int = int(rid_val)
+                if rid_int not in seen:
+                    seen.add(rid_int)
+                    out.append((rid_int, score))
+                    if len(out) >= top_k:
+                        return out
+        return out
+
     def search_rids(
         self,
         query_vector: Sequence[float],
@@ -996,6 +1135,30 @@ class CompactRetrievalSemanticIndex:
         if self._closed:
             raise ValueError("CompactRetrievalSemanticIndex is closed")
         q = np.asarray(query_vector, dtype=np.float32)
+
+        if self._compressed_index is not None:
+            cidx = self._compressed_index
+            if q.ndim != 1 or q.shape[0] != cidx.dim:
+                raise ValueError(f"query_vector must be 1D of length {cidx.dim}, got shape {q.shape}")
+            if top_k <= 0 or cidx.num_docs == 0:
+                return []
+            norm = float(np.linalg.norm(q))
+            if not math.isfinite(norm) or norm <= 1e-12:
+                return []
+            eff_k = min(cidx.num_docs, int(top_k) + self._empty_doc_count)
+            eff_r = max(self._rerank_top_r, eff_k)
+            if cidx.is_multi_vector:
+                top_doc_ids, top_scores = cidx.search_maxsim(
+                    q[None, :], k=eff_k, rerank_top_r=eff_r, use_metal=self._use_metal
+                )
+            else:
+                top_doc_ids, top_scores = cidx.search_dense(
+                    q, k=eff_k, rerank_top_r=eff_r, use_metal=self._use_metal
+                )
+            return self._expand_doc_hits_to_rids(
+                top_doc_ids, top_scores, top_k=top_k, min_score=min_cosine
+            )
+
         if q.ndim != 1 or q.shape[0] not in (self._index.dim, self._index.raw_dim):
             raise ValueError(
                 f"query_vector must be 1D of length {self._index.dim} "
@@ -1016,25 +1179,45 @@ class CompactRetrievalSemanticIndex:
             agg=self._agg,
             hybrid_alpha=self._hybrid_alpha,
         )
+        return self._expand_doc_hits_to_rids(
+            top_doc_ids, top_scores, top_k=top_k, min_score=min_cosine
+        )
 
-        threshold = float(min_cosine)
-        out: list[tuple[int, float]] = []
-        seen: set[int] = set()
-        for doc_idx_raw, score_raw in zip(top_doc_ids.tolist(), top_scores.tolist()):
-            doc_idx = int(doc_idx_raw)
-            score = float(score_raw)
-            if doc_idx < 0 or not math.isfinite(score) or score < threshold:
-                continue
-            r0 = int(self._rid_offsets[doc_idx])
-            r1 = int(self._rid_offsets[doc_idx + 1])
-            for rid_val in self._rids[r0:r1]:
-                rid_int = int(rid_val)
-                if rid_int not in seen:
-                    seen.add(rid_int)
-                    out.append((rid_int, score))
-                    if len(out) >= top_k:
-                        return out
-        return out
+    def search_maxsim_rids(
+        self,
+        query_toks: np.ndarray,
+        *,
+        top_k: int = 40,
+        min_score: float = -1e30,
+        rerank_top_r: int | None = None,
+        use_metal: bool | None = None,
+    ) -> list[tuple[int, float]]:
+        """Multi-token ``MaxSim`` search returning up to ``top_k`` ``(rid, maxsim_score)`` pairs."""
+        if self._closed:
+            raise ValueError("CompactRetrievalSemanticIndex is closed")
+        if self._compressed_index is None or not self._compressed_index.is_multi_vector:
+            raise ValueError(
+                "search_maxsim_rids requires a multi-vector `.vpack v3` index with doc_offsets"
+            )
+        cidx = self._compressed_index
+        q_arr = np.asarray(query_toks, dtype=np.float32)
+        if q_arr.ndim != 2 or q_arr.shape[1] != cidx.dim:
+            raise ValueError(f"query_toks must have shape [Q_toks, {cidx.dim}], got {q_arr.shape}")
+        if top_k <= 0 or q_arr.shape[0] == 0 or cidx.num_docs == 0:
+            return []
+        eff_k = min(cidx.num_docs, int(top_k) + self._empty_doc_count)
+        eff_r = (
+            max(eff_k, int(rerank_top_r))
+            if rerank_top_r is not None
+            else max(self._rerank_top_r, eff_k)
+        )
+        eff_metal = self._use_metal if use_metal is None else use_metal
+        top_doc_ids, top_scores = cidx.search_maxsim(
+            q_arr, k=eff_k, rerank_top_r=eff_r, use_metal=eff_metal
+        )
+        return self._expand_doc_hits_to_rids(
+            top_doc_ids, top_scores, top_k=top_k, min_score=min_score
+        )
 
     def vector_for_rid(self, rid: int) -> np.ndarray | None:
         """Reconstruct the unit-L2-normalized ``float32`` primary vector for ``rid`` in O(1), or ``None``."""
@@ -1043,6 +1226,14 @@ class CompactRetrievalSemanticIndex:
         if isinstance(rid, (bool, np.bool_)) or not isinstance(rid, (int, np.integer)):
             return None
         rid_int = int(rid)
+        if self._compressed_index is not None:
+            assert self._rid_to_vidx_u32 is not None
+            if rid_int < 0 or rid_int >= self._rid_to_vidx_u32.size:
+                return None
+            vidx = int(self._rid_to_vidx_u32[rid_int])
+            if vidx == _MISSING_VIDX or vidx >= self._compressed_index.num_vectors:
+                return None
+            return self._compressed_index.reconstruct_vector(vidx)
         if self._rid_to_vidx_u32 is not None:
             if rid_int < 0 or rid_int >= self._rid_to_vidx_u32.size:
                 return None
@@ -2638,6 +2829,173 @@ def embed_sqlite_pack_to_parquet(
     )
 
 
+def write_vpack(
+    out_path: Path | str,
+    vectors: np.ndarray,
+    rids_per_doc: Sequence[int | Sequence[int]] | None = None,
+    *,
+    mode: str = "binary_i8",
+    pack_sha256: str = "sha256:" + "0" * 64,
+    source_manifest_digest: str = "sha256:" + "0" * 64,
+    model_id: str = "unknown",
+    pack_id: str = "",
+    doc_offsets: np.ndarray | Sequence[int] | None = None,
+    fwht_seed: int = 2026,
+    include_rerank_fp16: bool = True,
+    rerank_sidecar: bool = False,
+    pq_iters: int = 12,
+    use_metal: bool | None = None,
+) -> str:
+    """Write a `.vpack` binary sidecar (`schemaVersion="2"` for v2 modes, `"3"` for v3 codecs).
+
+    Returns the `sha256:...` digest of the written `.vpack` file.
+    """
+    if mode in _VPACK_V3_CODECS:
+        from .vpack_compressed import write_vpack_v3  # noqa: PLC0415
+
+        return write_vpack_v3(
+            out_path,
+            vectors,
+            rids_per_doc,
+            codec=mode,  # type: ignore[arg-type]
+            doc_offsets=doc_offsets,
+            fwht_seed=fwht_seed,
+            include_rerank_fp16=include_rerank_fp16,
+            rerank_sidecar=rerank_sidecar,
+            pq_iters=pq_iters,
+            pack_sha256=pack_sha256,
+            source_manifest_digest=source_manifest_digest,
+            model_id=model_id,
+            pack_id=pack_id,
+            use_metal=use_metal,
+        )
+
+    if mode not in _VPACK_V2_MODES:
+        raise ValueError(
+            f"Unsupported vpack mode {mode!r}; expected one of "
+            f"{sorted(_VPACK_V2_MODES | _VPACK_V3_CODECS)}"
+        )
+    if doc_offsets is not None:
+        raise ValueError("vpack v2 modes do not support ragged doc_offsets; use a v3 codec")
+
+    target = Path(out_path).expanduser().resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    arr = np.asarray(vectors, dtype=np.float32)
+    if arr.ndim != 2:
+        raise ValueError(f"vectors must be a 2D array [N, D], got shape {arr.shape}")
+    n_vecs, dim = int(arr.shape[0]), int(arr.shape[1])
+    if n_vecs > 0:
+        norms = np.linalg.norm(arr, axis=1, keepdims=True)
+        arr = np.where(norms > 1e-12, arr / np.maximum(norms, 1e-12), np.float32(0.0))
+
+    if rids_per_doc is None:
+        norm_rids: list[tuple[int, ...]] = [(i,) for i in range(n_vecs)]
+    else:
+        if len(rids_per_doc) != n_vecs:
+            raise ValueError(f"len(rids_per_doc)={len(rids_per_doc)} != n_vecs={n_vecs}")
+        norm_rids = [
+            (int(e),) if isinstance(e, (int, np.integer)) and not isinstance(e, bool) else tuple(int(r) for r in e)
+            for e in rids_per_doc
+        ]
+
+    from .retrieval_index import pack_binary_bits, quantize_int8_symmetric  # noqa: PLC0415
+
+    sections: list[tuple[str, bytes]] = []
+    n_clusters = 0
+    if mode == "ivf_i8":
+        n_clusters = min(4, n_vecs)
+        centroids = np.ascontiguousarray(arr[:n_clusters], dtype=np.float32)
+        c_offsets = np.zeros(n_clusters + 1, dtype=np.uint32)
+        if n_clusters > 0:
+            c_offsets[1:] = n_vecs
+        q_i8, s_f16 = quantize_int8_symmetric(arr)
+        sections.append(("centroids_f32", centroids.tobytes()))
+        sections.append(("cluster_offsets_u32", c_offsets.tobytes()))
+        sections.append(("vectors", q_i8.tobytes()))
+        sections.append(("scales_f16", s_f16.tobytes()))
+    elif mode == "binary_i8":
+        q_i8, s_f16 = quantize_int8_symmetric(arr)
+        bin_u8 = pack_binary_bits(arr, bits=dim)
+        sections.append(("vectors", q_i8.tobytes()))
+        sections.append(("scales_f16", s_f16.tobytes()))
+        sections.append(("binary_u8", bin_u8.tobytes()))
+    else:
+        v_f16 = np.ascontiguousarray(arr.astype(np.float16))
+        sections.append(("vectors", v_f16.tobytes()))
+
+    rid_offsets = np.zeros(n_vecs + 1, dtype=np.uint32)
+    flat_rids: list[int] = []
+    max_rid = 0
+    for i, rids in enumerate(norm_rids):
+        for r in rids:
+            flat_rids.append(r)
+            if r > max_rid:
+                max_rid = r
+        rid_offsets[i + 1] = len(flat_rids)
+    rids_u32 = np.asarray(flat_rids, dtype=np.uint32)
+    rid_to_vidx = np.full(max_rid + 1, _MISSING_VIDX, dtype=np.uint32)
+    for vidx, rids in enumerate(norm_rids):
+        for r in rids:
+            if rid_to_vidx[r] == _MISSING_VIDX:
+                rid_to_vidx[r] = vidx
+
+    sections.append(("rid_offsets_u32", rid_offsets.tobytes()))
+    sections.append(("rids_u32", rids_u32.tobytes()))
+    sections.append(("rid_to_vidx_u32", rid_to_vidx.tobytes()))
+
+    def _align64(offset: int) -> int:
+        rem = offset % 64
+        return offset if rem == 0 else offset + (64 - rem)
+
+    base_header: dict[str, Any] = {
+        "recordType": "AtlasSemanticSidecar",
+        "schemaVersion": _VPACK_SCHEMA_VERSION,
+        "packId": pack_id,
+        "packSha256": pack_sha256,
+        "sourceManifestDigest": source_manifest_digest,
+        "modelId": model_id,
+        "mode": mode,
+        "dimensions": int(dim),
+        "uniqueVectorCount": int(n_vecs),
+        "mappedResourceCount": int(rids_u32.size),
+        "maxRid": int(max_rid),
+        "nClusters": int(n_clusters),
+        "sections": {},
+    }
+    sec_meta: dict[str, dict[str, int]] = {}
+    header_bytes = b""
+    for _ in range(8):
+        cand = dict(base_header, sections=sec_meta)
+        header_bytes = json.dumps(cand, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        cursor = _align64(len(_VPACK_MAGIC) + 8 + len(header_bytes))
+        new_meta: dict[str, dict[str, int]] = {}
+        for name, payload in sections:
+            off = _align64(cursor)
+            new_meta[name] = {"offset": off, "nbytes": len(payload)}
+            cursor = off + len(payload)
+        if new_meta == sec_meta:
+            break
+        sec_meta = new_meta
+
+    tmp_path = _mk_tmp_path(target.parent, f".{target.name}.")
+    try:
+        with tmp_path.open("wb") as handle:
+            handle.write(_VPACK_MAGIC)
+            handle.write(struct.pack("<Q", len(header_bytes)))
+            handle.write(header_bytes)
+            for name, payload in sections:
+                pad = sec_meta[name]["offset"] - handle.tell()
+                if pad > 0:
+                    handle.write(b"\x00" * pad)
+                handle.write(payload)
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    return _sha256_file(target)
+
+
 def _mk_tmp_path(directory: Path, prefix: str, suffix: str = ".tmp") -> Path:
     fd, raw_name = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=str(directory))
     os.close(fd)
@@ -2655,4 +3013,5 @@ __all__ = [
     "embed_sqlite_pack_to_parquet",
     "export_pack_concept_texts",
     "format_candidate_concept_summary",
+    "write_vpack",
 ]
