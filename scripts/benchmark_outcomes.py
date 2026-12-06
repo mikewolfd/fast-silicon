@@ -614,7 +614,7 @@ def _parse_extra_flags(extra_args: Sequence[str]) -> argparse.Namespace:
     p.add_argument(
         "--cold-expert-offload",
         default="auto",
-        help="fast-qwen4 cold MoE expert offload ratio: auto, off, or float in [0.0, 0.5]",
+        help="fast-qwen4 unified-memory LRU MoE offload ratio: auto, off, or float in [0.0, 0.75]",
     )
     p.add_argument(
         "--pplx-doc-pooling",

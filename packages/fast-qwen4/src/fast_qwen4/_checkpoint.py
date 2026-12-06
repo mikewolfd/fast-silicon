@@ -14,6 +14,7 @@ from .expert_offload import (
     ExpertOffloadPool,
     resolve_cold_expert_offload_ratio,
     select_hot_expert_ids,
+    slab_capacity_for_ratio,
 )
 from .model import (
     Qwen4Config,
@@ -254,6 +255,8 @@ def _fill(config, module, weights, names, prefix=""):
             module[key] = _replace(
                 config, obj, params, _source_module(names[path + ".weight"])
             )
+        elif isinstance(obj, _SwitchGLU) and obj._offload is not None:
+            continue
         elif isinstance(obj, nn.Module):
             _fill(config, obj, weights, names, path + ".")
         elif isinstance(obj, mx.array):
@@ -327,41 +330,35 @@ def _ple_tables(model, index, ple_path, ple_mmap, profile):
         model.ple_embeddings[layer_idx] = table
 
 
-def _slice_axis0(array, hot_ids: np.ndarray, hot_mx):
-    if hot_mx is None:
-        # `array[:H]` is a zero-copy view in MLX that retains the full `[E, ...]`
-        # parent Metal allocation (leaking ~1.13 GiB on down_proj across 40L).
-        # `mx.contiguous` allocates a standalone `[H, ...]` buffer so the parent frees.
-        return mx.contiguous(array[: int(hot_ids.size)])
-    return array[hot_mx]
-
-
-def _prepare_cold_expert_offload(
+def _attach_lru_expert_slab(
     config: Qwen4Config,
     module,
     layer_idx: int,
-    values: dict,
-    names: dict,
-    files: dict,
+    layer_sources: dict[str, tuple[Path, str]],
     pool: ExpertOffloadPool,
-    hot_ids: np.ndarray,
-):
-    hot_count = int(hot_ids.size)
-    if hot_count >= config.num_experts:
-        return config.num_experts
-    is_prefix = bool(
-        np.array_equal(hot_ids, np.arange(hot_count, dtype=np.int32))
-    )
-    hot_mx = None if is_prefix else mx.array(hot_ids)
-
-    per_expert_matches = {}
-    for name in list(values):
-        match = _EXPERT.fullmatch(name)
+    slab_capacity: int,
+    *,
+    prewarm_ids: np.ndarray | None = None,
+) -> None:
+    """Bind a fixed-capacity `[S, ...]` unified-memory LRU slab using safetensors headers only."""
+    per_expert_matches: dict[str, dict[int, dict[str, tuple[Path, str]]]] = {}
+    stacked: dict[str, tuple[Path, str]] = {}
+    for field, (path, original) in layer_sources.items():
+        match = _EXPERT.fullmatch(field)
         if match:
-            idx, projection, field = match.groups()
+            idx, projection, sub = match.groups()
             per_expert_matches.setdefault(projection, {}).setdefault(
                 int(idx), {}
-            )[field] = name
+            )[sub] = (path, original)
+            continue
+        dest = field
+        if dest.startswith("mlp.experts."):
+            dest = dest.replace("mlp.experts.", "mlp.switch_mlp.", 1)
+            if dest.rsplit(".", 1)[-1] in ("gate_up_proj", "down_proj"):
+                dest += ".weight"
+        if dest in stacked:
+            raise ValueError(f"Conflicting expert tensor {field}")
+        stacked[dest] = (path, original)
 
     if per_expert_matches:
         if set(per_expert_matches) != {"gate_proj", "up_proj", "down_proj"}:
@@ -369,8 +366,6 @@ def _prepare_cold_expert_offload(
         for projection, experts in per_expert_matches.items():
             if sorted(experts) != list(range(config.num_experts)):
                 raise ValueError("Qwen4 expert IDs must be contiguous")
-        hot_map = {int(eid): slot for slot, eid in enumerate(hot_ids)}
-        cold_sources = {"gate_proj": {}, "up_proj": {}, "down_proj": {}}
         has_fp8 = False
         gate_up_spec = None
         down_spec = None
@@ -379,8 +374,8 @@ def _prepare_cold_expert_offload(
             if "weight_scale_inv" in sample:
                 has_fp8 = True
             elif "scales" in sample:
-                w_key = sample["weight"]
-                s_key = sample["scales"]
+                w_p, w_k = sample["weight"]
+                s_p, s_k = sample["scales"]
                 logical = (
                     config.moe_intermediate_size
                     if projection == "down_proj"
@@ -388,147 +383,124 @@ def _prepare_cold_expert_offload(
                 )
                 spec = _quant_spec(
                     config,
-                    _source_module(names[w_key]),
-                    values[w_key],
-                    values[s_key],
+                    _source_module(w_k),
+                    pool.tensor_range(w_p, w_k),
+                    pool.tensor_range(s_p, s_k),
                     logical,
                 )
                 if projection == "down_proj":
                     down_spec = spec
                 else:
                     gate_up_spec = spec
-            new_hot = {}
-            for eid, fmap in experts.items():
-                if eid in hot_map:
-                    slot = hot_map[eid]
-                    for field, key in fmap.items():
-                        new_hot[(slot, field)] = (values.pop(key), names.pop(key))
-                else:
-                    cold_sources[projection][eid] = {
-                        field: (files[names[key]], names[key])
-                        for field, key in fmap.items()
-                    }
-                    for key in fmap.values():
-                        values.pop(key)
-                        names.pop(key)
-            for (slot, field), (arr, orig) in new_hot.items():
-                dst = f"mlp.experts.{slot}.{projection}.{field}"
-                values[dst] = arr
-                names[dst] = orig
         store = pool.register_layer(
             layer_idx,
             num_experts=config.num_experts,
-            hot_ids=hot_ids,
+            slab_capacity=slab_capacity,
             gate_up_mode="per_expert",
             gate_up_sources={
-                "gate_proj": cold_sources["gate_proj"],
-                "up_proj": cold_sources["up_proj"],
+                "gate_proj": per_expert_matches["gate_proj"],
+                "up_proj": per_expert_matches["up_proj"],
             },
             down_mode="per_expert",
-            down_sources=cold_sources["down_proj"],
+            down_sources=per_expert_matches["down_proj"],
             gate_up_spec=gate_up_spec,
             down_spec=down_spec,
             fp8_block_size=_fp8_block_size(config) if has_fp8 else None,
         )
-        module.mlp.switch_mlp = _SwitchGLU(config, num_experts=hot_count)
-        module.mlp.switch_mlp._offload = store
-        return hot_count
-
-    for name in list(values):
-        if name.startswith("mlp.experts."):
-            dest = name.replace("mlp.experts.", "mlp.switch_mlp.", 1)
-            if dest.rsplit(".", 1)[-1] in ("gate_up_proj", "down_proj"):
-                dest += ".weight"
-            if dest in values:
-                raise ValueError(f"Conflicting expert tensor {name}")
-            values[dest], names[dest] = values.pop(name), names[name]
-
-    prefix = "mlp.switch_mlp."
-    fields_of = ("weight", "weight_scale_inv", "bias", "scales", "biases")
-
-    def _collect(proj: str):
-        return {
-            f: prefix + proj + "." + f
-            for f in fields_of
-            if prefix + proj + "." + f in values
-        }
-
-    gate_keys = _collect("gate_proj")
-    up_keys = _collect("up_proj")
-    gu_keys = _collect("gate_up_proj")
-    down_keys = _collect("down_proj")
-    if not down_keys or (not (gate_keys and up_keys) and not gu_keys):
-        raise ValueError(
-            f"Layer {layer_idx} missing SwitchGLU tensors for cold-expert offload"
-        )
-
-    has_fp8 = any(
-        "weight_scale_inv" in d for d in (gate_keys, up_keys, gu_keys, down_keys)
-    )
-    gate_up_spec = None
-    down_spec = None
-
-    if gate_keys and up_keys:
-        if "scales" in gate_keys:
-            gate_up_spec = _quant_spec(
-                config,
-                _source_module(names[gate_keys["weight"]]),
-                values[gate_keys["weight"]],
-                values[gate_keys["scales"]],
-                config.hidden_size,
-            )
-        gu_mode = "split_stacked"
-        gu_sources = {
-            "gate_proj": {
-                f: (files[names[k]], names[k]) for f, k in gate_keys.items()
-            },
-            "up_proj": {
-                f: (files[names[k]], names[k]) for f, k in up_keys.items()
-            },
-        }
-        for k in (*gate_keys.values(), *up_keys.values()):
-            values[k] = _slice_axis0(values[k], hot_ids, hot_mx)
     else:
-        if "scales" in gu_keys:
-            gate_up_spec = _quant_spec(
-                config,
-                _source_module(names[gu_keys["weight"]]),
-                values[gu_keys["weight"]],
-                values[gu_keys["scales"]],
-                config.hidden_size,
+        prefix = "mlp.switch_mlp."
+        fields_of = ("weight", "weight_scale_inv", "bias", "scales", "biases")
+
+        def _collect(proj: str):
+            return {
+                f: stacked[prefix + proj + "." + f]
+                for f in fields_of
+                if prefix + proj + "." + f in stacked
+            }
+
+        gate_src = _collect("gate_proj")
+        up_src = _collect("up_proj")
+        gu_src = _collect("gate_up_proj")
+        down_src = _collect("down_proj")
+        if not down_src or (not (gate_src and up_src) and not gu_src):
+            raise ValueError(
+                f"Layer {layer_idx} missing SwitchGLU tensors for LRU expert offload"
             )
-        gu_mode = "fused_stacked"
-        gu_sources = {f: (files[names[k]], names[k]) for f, k in gu_keys.items()}
-        for k in gu_keys.values():
-            values[k] = _slice_axis0(values[k], hot_ids, hot_mx)
 
-    if "scales" in down_keys:
-        down_spec = _quant_spec(
-            config,
-            _source_module(names[down_keys["weight"]]),
-            values[down_keys["weight"]],
-            values[down_keys["scales"]],
-            config.moe_intermediate_size,
+        has_fp8 = any(
+            "weight_scale_inv" in d for d in (gate_src, up_src, gu_src, down_src)
         )
-    down_sources = {f: (files[names[k]], names[k]) for f, k in down_keys.items()}
-    for k in down_keys.values():
-        values[k] = _slice_axis0(values[k], hot_ids, hot_mx)
+        gate_up_spec = None
+        down_spec = None
 
-    store = pool.register_layer(
-        layer_idx,
-        num_experts=config.num_experts,
-        hot_ids=hot_ids,
-        gate_up_mode=gu_mode,
-        gate_up_sources=gu_sources,
-        down_mode="stacked",
-        down_sources=down_sources,
-        gate_up_spec=gate_up_spec,
-        down_spec=down_spec,
-        fp8_block_size=_fp8_block_size(config) if has_fp8 else None,
-    )
-    module.mlp.switch_mlp = _SwitchGLU(config, num_experts=hot_count)
-    module.mlp.switch_mlp._offload = store
-    return hot_count
+        if gate_src and up_src:
+            if set(gate_src) != set(up_src) or gu_src:
+                raise ValueError("Gate and up expert weights must have the same layout")
+            if "scales" in gate_src:
+                gw_p, gw_k = gate_src["weight"]
+                gs_p, gs_k = gate_src["scales"]
+                uw_p, uw_k = up_src["weight"]
+                us_p, us_k = up_src["scales"]
+                gate_up_spec = _quant_spec(
+                    config,
+                    _source_module(gw_k),
+                    pool.tensor_range(gw_p, gw_k),
+                    pool.tensor_range(gs_p, gs_k),
+                    config.hidden_size,
+                )
+                up_spec = _quant_spec(
+                    config,
+                    _source_module(uw_k),
+                    pool.tensor_range(uw_p, uw_k),
+                    pool.tensor_range(us_p, us_k),
+                    config.hidden_size,
+                )
+                if gate_up_spec != up_spec:
+                    raise ValueError("Gate and up expert quantization settings must match")
+            gu_mode = "split_stacked"
+            gu_sources = {"gate_proj": gate_src, "up_proj": up_src}
+        else:
+            if "scales" in gu_src:
+                gw_p, gw_k = gu_src["weight"]
+                gs_p, gs_k = gu_src["scales"]
+                gate_up_spec = _quant_spec(
+                    config,
+                    _source_module(gw_k),
+                    pool.tensor_range(gw_p, gw_k),
+                    pool.tensor_range(gs_p, gs_k),
+                    config.hidden_size,
+                )
+            gu_mode = "fused_stacked"
+            gu_sources = gu_src
+
+        if "scales" in down_src:
+            dw_p, dw_k = down_src["weight"]
+            ds_p, ds_k = down_src["scales"]
+            down_spec = _quant_spec(
+                config,
+                _source_module(dw_k),
+                pool.tensor_range(dw_p, dw_k),
+                pool.tensor_range(ds_p, ds_k),
+                config.moe_intermediate_size,
+            )
+
+        store = pool.register_layer(
+            layer_idx,
+            num_experts=config.num_experts,
+            slab_capacity=slab_capacity,
+            gate_up_mode=gu_mode,
+            gate_up_sources=gu_sources,
+            down_mode="stacked",
+            down_sources=down_src,
+            gate_up_spec=gate_up_spec,
+            down_spec=down_spec,
+            fp8_block_size=_fp8_block_size(config) if has_fp8 else None,
+        )
+
+    switch_glu = _SwitchGLU(config, num_experts=slab_capacity)
+    store.allocate_and_bind_slab(switch_glu, prewarm_ids=prewarm_ids)
+    switch_glu._offload = store
+    module.mlp.switch_mlp = switch_glu
 
 
 def _complete(
@@ -537,10 +509,10 @@ def _complete(
     values,
     names,
     *,
-    files=None,
     offload_pool=None,
-    offload_ratio=0.0,
-    offload_hot_ids=None,
+    offload_layer_sources=None,
+    offload_layer_caps=None,
+    offload_layer_prewarm=None,
 ):
     c = model.config
     if component == "embed_tokens":
@@ -561,32 +533,26 @@ def _complete(
             module = _replace(c, module, values, _source_module(names["weight"]))
             setattr(parent, leaf, module)
         else:
-            expected_experts = c.num_experts
-            if parts == ["layers", leaf]:
+            if (
+                parts == ["layers", leaf]
+                and offload_pool is not None
+                and offload_layer_caps is not None
+                and int(leaf) in offload_layer_caps
+            ):
                 layer_idx = int(leaf)
-                if offload_pool is not None and files is not None:
-                    layer_hot = (
-                        offload_hot_ids.get(layer_idx)
-                        if isinstance(offload_hot_ids, dict)
+                _attach_lru_expert_slab(
+                    c,
+                    module,
+                    layer_idx,
+                    offload_layer_sources[layer_idx],
+                    offload_pool,
+                    offload_layer_caps[layer_idx],
+                    prewarm_ids=(
+                        offload_layer_prewarm.get(layer_idx)
+                        if offload_layer_prewarm
                         else None
-                    )
-                    if offload_ratio > 0.0 or layer_hot is not None:
-                        hot_ids = select_hot_expert_ids(
-                            c.num_experts,
-                            offload_ratio,
-                            hot_expert_ids=layer_hot,
-                        )
-                        expected_experts = _prepare_cold_expert_offload(
-                            c,
-                            module,
-                            layer_idx,
-                            values,
-                            names,
-                            files,
-                            offload_pool,
-                            hot_ids,
-                        )
-                _expert_layout(c, values, names, expected_experts=expected_experts)
+                    ),
+                )
             elif parts[-2:-1] == ["layers"]:
                 _expert_layout(c, values, names)
             _fill(c, module, values, names)
@@ -643,7 +609,6 @@ def load_qwen4_model(
     cold_expert_offload_ratio="auto",
     cold_expert_hot_ids=None,
     cold_expert_use_mmap=True,
-    cold_expert_lru_slots=0,
 ):
     directory = Path(model_dir)
     config = Qwen4Config.from_model_dir(directory)
@@ -662,10 +627,7 @@ def load_qwen4_model(
     model._fp32_router = bool(fp32_router)
     model._cold_expert_offload_ratio = float(eff_offload_ratio)
     offload_pool = (
-        ExpertOffloadPool(
-            use_mmap=bool(cold_expert_use_mmap),
-            lru_slots=int(cold_expert_lru_slots),
-        )
+        ExpertOffloadPool(use_mmap=bool(cold_expert_use_mmap))
         if (eff_offload_ratio > 0.0 or hot_ids_map is not None)
         else None
     )
@@ -694,6 +656,27 @@ def load_qwen4_model(
 
     try:
         _ple_tables(model, index, ple_path, ple_mmap, profile)
+        offload_layer_caps: dict[int, int] = {}
+        offload_layer_prewarm: dict[int, np.ndarray] = {}
+        offload_layer_sources: dict[int, dict[str, tuple[Path, str]]] = defaultdict(dict)
+        if offload_pool is not None:
+            for li in range(config.num_hidden_layers):
+                if hot_ids_map is not None and li in hot_ids_map:
+                    prewarm = select_hot_expert_ids(
+                        config.num_experts,
+                        eff_offload_ratio,
+                        hot_expert_ids=hot_ids_map[li],
+                    )
+                    if int(prewarm.size) < config.num_experts:
+                        offload_layer_caps[li] = int(prewarm.size)
+                        offload_layer_prewarm[li] = prewarm
+                elif eff_offload_ratio > 0.0:
+                    cap = slab_capacity_for_ratio(
+                        config.num_experts, eff_offload_ratio
+                    )
+                    if cap < config.num_experts:
+                        offload_layer_caps[li] = cap
+
         by_shard = defaultdict(list)
         remaining = defaultdict(int)
         names = defaultdict(dict)
@@ -716,6 +699,17 @@ def load_qwen4_model(
                 component = f"{scope}.{leaf}"
             else:
                 component, _, field = key.partition(".")
+            if (
+                offload_layer_caps
+                and component.startswith("layers.")
+                and field.startswith(("mlp.switch_mlp.", "mlp.experts."))
+            ):
+                layer_idx = int(component.split(".", 1)[1])
+                if layer_idx in offload_layer_caps:
+                    if field in offload_layer_sources[layer_idx]:
+                        raise ValueError(f"Duplicate checkpoint tensor {key}")
+                    offload_layer_sources[layer_idx][field] = (path, original)
+                    continue
             if field in names[component]:
                 raise ValueError(f"Duplicate checkpoint tensor {key}")
             by_shard[path].append((component, field, original))
@@ -763,10 +757,10 @@ def load_qwen4_model(
                         component,
                         values,
                         names[component],
-                        files=index,
                         offload_pool=offload_pool,
-                        offload_ratio=eff_offload_ratio,
-                        offload_hot_ids=hot_ids_map,
+                        offload_layer_sources=offload_layer_sources,
+                        offload_layer_caps=offload_layer_caps,
+                        offload_layer_prewarm=offload_layer_prewarm,
                     )
                 else:
                     raise ValueError(

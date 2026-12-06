@@ -60,7 +60,7 @@ def _add_common_model_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--cold-expert-offload",
         default="auto",
-        help="Cold MoE expert mmap offload ratio: auto (0.0 >=36GB, 0.20 <=24GB), off, or float in [0.0, 0.5]",
+        help="Unified-memory LRU MoE offload ratio: auto (0.0 >=36GB, 0.20 <=24GB), off, or float in [0.0, 0.75]",
     )
 
 
@@ -131,11 +131,11 @@ def _validate_common_args(args: argparse.Namespace) -> None:
             ratio = float(offload)
         except ValueError as exc:
             raise ValueError(
-                f"--cold-expert-offload must be auto, off, or a float in [0.0, 0.5], got {args.cold_expert_offload!r}"
+                f"--cold-expert-offload must be auto, off, or a float in [0.0, 0.75], got {args.cold_expert_offload!r}"
             ) from exc
-        if not math.isfinite(ratio) or ratio < 0.0 or ratio > 0.5:
+        if not math.isfinite(ratio) or ratio < 0.0 or ratio > 0.75:
             raise ValueError(
-                f"--cold-expert-offload must be in [0.0, 0.5], got {args.cold_expert_offload!r}"
+                f"--cold-expert-offload must be in [0.0, 0.75], got {args.cold_expert_offload!r}"
             )
     if hasattr(args, "batch_size") and args.batch_size < 1:
         raise ValueError(f"--batch-size must be positive, got {args.batch_size}")
