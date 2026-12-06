@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import gc
 import glob
@@ -218,6 +220,23 @@ def _use_gdn_metal_override() -> bool | None:
     return None
 
 
+_GDN_EXACT_ORDER: ContextVar[bool] = ContextVar("fast_qwen3_gdn_exact_order", default=False)
+
+
+@contextmanager
+def exact_gdn_order(enabled: bool = True) -> Iterator[None]:
+    """Enable bit-exact multi-token GDN recurrence and rollback (`0.0 ULP` vs `T=1`) within a block."""
+    token = _GDN_EXACT_ORDER.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _GDN_EXACT_ORDER.reset(token)
+
+
+def _resolve_gdn_exact_order(exact_order: bool | None) -> bool:
+    return _GDN_EXACT_ORDER.get() if exact_order is None else bool(exact_order)
+
+
 def _run_gdn_recurrence(
     q: mx.array,
     k: mx.array,
@@ -227,13 +246,77 @@ def _run_gdn_recurrence(
     prev_rec: mx.array | tuple[mx.array, ...] | None,
     *,
     state_mode: str,
+    exact_order: bool | None = None,
 ) -> tuple[mx.array, mx.array | tuple[mx.array, ...]]:
+    eff_exact = _resolve_gdn_exact_order(exact_order)
     env_metal = _use_gdn_metal_override()
     use_gdn_kernel = (
         state_mode in GDN_BLK32_STATE_MODES
         or (state_mode == "bf16" and env_metal is not False)
         or (env_metal is True)
     )
+    s_len = int(q.shape[1]) if q.ndim >= 2 else 0
+    dk = int(q.shape[-1]) if q.ndim >= 1 else 0
+
+    if eff_exact and s_len > 1:
+        prev_is_fp32_compat = (
+            prev_rec is None
+            or isinstance(prev_rec, tuple)
+            or prev_rec.dtype == mx.float32
+        )
+        g_is_3d_compat = g.ndim == 3 or (g.ndim == 4 and int(g.shape[-1]) == 1)
+        metal_gpu_ok = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
+        if (
+            not use_gdn_kernel
+            and state_mode == "fp32"
+            and dk == 128
+            and prev_is_fp32_compat
+            and g_is_3d_compat
+            and metal_gpu_ok
+        ):
+            # Single-launch exact-order FP32 Metal kernel (`_gdn_exact_decode_kernel`, 1*(R+W) state DRAM)
+            # matches `T=1` `mx.fast.gated_delta_update` to `0.0 ULP`: MLX's frontend coerces `g` and
+            # `beta` to `q.dtype` before dispatching to `seq_gated_delta_`, so matching that coercion
+            # preserves bit-exact parity across `T >= 2` on both Apple9 and Apple10.
+            g_in = g if g.dtype == q.dtype else g.astype(q.dtype)
+            beta_in = beta if beta.dtype == q.dtype else beta.astype(q.dtype)
+            return gdn_delta_update(
+                q,
+                k,
+                v,
+                g_in,
+                beta_in,
+                prev_rec,
+                state_mode="fp32",
+                exact_order=True,
+            )
+        if (
+            use_gdn_kernel
+            and state_mode == "fp32"
+            and metal_gpu_ok
+            and dk >= 32
+            and (dk % 32 == 0)
+            and g_is_3d_compat
+        ):
+            return gdn_delta_update(q, k, v, g, beta, prev_rec, state_mode=state_mode)
+        # Fallback for non-128 `dk`, quantized/BF16 states (which requantize per step), or CPU:
+        # replay sequential `T=1` steps so outputs and state match `T=1` decode to `0.0 ULP`.
+        rec = prev_rec
+        ys: list[mx.array] = []
+        for j in range(s_len):
+            yj, rec = _run_gdn_recurrence(
+                q[:, j : j + 1],
+                k[:, j : j + 1],
+                v[:, j : j + 1],
+                g[:, j : j + 1],
+                beta[:, j : j + 1],
+                rec,
+                state_mode=state_mode,
+                exact_order=False,
+            )
+            ys.append(yj)
+        return mx.concatenate(ys, axis=1), rec
+
     if use_gdn_kernel:
         return gdn_delta_update(q, k, v, g, beta, prev_rec, state_mode=state_mode)
     if isinstance(prev_rec, tuple):
@@ -278,6 +361,7 @@ class DeltaSlotCache:
             ]
             | None
         ) = None
+        self._verify_trace_exact_order: bool = False
         if rec_codes is not None and rec_scales is not None:
             self.rec_state = (rec_codes, rec_scales, rec_ef)
         elif rec_state is not None:
@@ -345,12 +429,24 @@ class DeltaSlotCache:
     def clear_verify_trace(self) -> None:
         self._verify_trace = None
         self.record_verify_trace = False
+        self._verify_trace_exact_order = False
 
-    def rollback_to_accepted(self, accepted_tokens: int, conv_k: int) -> None:
+    def rollback_to_accepted(
+        self,
+        accepted_tokens: int,
+        conv_k: int,
+        *,
+        exact_order: bool | None = None,
+    ) -> None:
         """Advance pre-verify state across `accepted_tokens` using already-computed `(q, k, v, g, beta)` (`0` GEMMs)."""
         if self._verify_trace is None:
             raise RuntimeError("No verify trace recorded on DeltaSlotCache")
         conv_in, q, k, v, g, beta, prev_rec = self._verify_trace
+        eff_exact = (
+            bool(exact_order)
+            if exact_order is not None
+            else bool(self._verify_trace_exact_order or _GDN_EXACT_ORDER.get())
+        )
         n_acc = int(accepted_tokens)
         if n_acc <= 0:
             self.conv_state = mx.contiguous(conv_in[:, : conv_k - 1, :])
@@ -365,6 +461,7 @@ class DeltaSlotCache:
                 beta[:, :n_acc],
                 prev_rec,
                 state_mode=self.state_mode,
+                exact_order=eff_exact,
             )
             self._store_rec_output(new_rec)
         self.clear_verify_trace()
@@ -1150,6 +1247,7 @@ class GatedDeltaLayer(nn.Module):
         *,
         valid_token_scale: mx.array | None = None,
         valid_lengths: mx.array | None = None,
+        exact_order: bool | None = None,
     ) -> mx.array:
         b_sz, s_len, _ = x.shape
         ins = self.in_group(x)
@@ -1193,8 +1291,10 @@ class GatedDeltaLayer(nn.Module):
             g = mx.where(vmask > 0, g, mx.ones_like(g))
             beta = mx.where(vmask > 0, beta, mx.zeros_like(beta))
 
+        eff_exact = _resolve_gdn_exact_order(exact_order)
         if cache is not None and cache.record_verify_trace:
             cache._verify_trace = (conv_in, q, k, v, g, beta, prev_rec)
+            cache._verify_trace_exact_order = eff_exact
 
         state_mode = cache.state_mode if cache is not None else "fp32"
         y, new_rec = _run_gdn_recurrence(
@@ -1205,6 +1305,7 @@ class GatedDeltaLayer(nn.Module):
             beta,
             prev_rec,
             state_mode=state_mode,
+            exact_order=eff_exact,
         )
         if cache is not None:
             cache._store_rec_output(new_rec)
@@ -1468,6 +1569,7 @@ class Qwen3DecoderBlock(nn.Module):
         attn_mask: str | mx.array = "causal",
         rope_trig: tuple[mx.array, mx.array] | None = None,
         rope_offset_delta: int = 0,
+        exact_order: bool | None = None,
     ) -> mx.array:
         if self.is_linear:
             h = x + self.linear_attn(
@@ -1475,6 +1577,7 @@ class Qwen3DecoderBlock(nn.Module):
                 cache,  # type: ignore[arg-type]
                 valid_token_scale=valid_token_scale,
                 valid_lengths=valid_lengths,
+                exact_order=exact_order,
             )
         else:
             h = x + self.self_attn(
@@ -1800,6 +1903,7 @@ class FastQwen3Model(nn.Module):
         attn_mask: str | mx.array = "causal",
         rope_trig: tuple[mx.array, mx.array] | None = None,
         rope_offset_delta: int = 0,
+        exact_order: bool | None = None,
     ) -> mx.array:
         if inputs_embeds is not None:
             h = inputs_embeds
@@ -1817,6 +1921,7 @@ class FastQwen3Model(nn.Module):
                     attn_mask=attn_mask,
                     rope_trig=rope_trig,
                     rope_offset_delta=rope_offset_delta,
+                    exact_order=exact_order,
                 )
         else:
             for layer, c in zip(self.layers, cache):
@@ -1828,6 +1933,7 @@ class FastQwen3Model(nn.Module):
                     attn_mask=attn_mask,
                     rope_trig=rope_trig,
                     rope_offset_delta=rope_offset_delta,
+                    exact_order=exact_order,
                 )
         return self.norm(h)
 
@@ -1937,6 +2043,7 @@ class FastQwen3Model(nn.Module):
         attn_mask: str | mx.array = "causal",
         rope_trig: tuple[mx.array, mx.array] | None = None,
         rope_offset_delta: int = 0,
+        exact_order: bool | None = None,
     ) -> mx.array:
         h = self.forward_hidden(
             input_ids,
@@ -1947,6 +2054,7 @@ class FastQwen3Model(nn.Module):
             attn_mask=attn_mask,
             rope_trig=rope_trig,
             rope_offset_delta=rope_offset_delta,
+            exact_order=exact_order,
         )
         return self.project_logits(h)
 

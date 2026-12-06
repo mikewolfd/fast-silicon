@@ -18,6 +18,7 @@ from .model import (
     GrowingKVCache,
     HybridPrefixSnapshot,
     Qwen3Config,
+    exact_gdn_order,
     restore_hybrid_cache,
     snapshot_hybrid_cache,
 )
@@ -63,6 +64,7 @@ __all__ = [
     "SelfConsistencySelection",
     "SpecBucketedLinearGroup",
     "dequantize_gdn_state_int8",
+    "exact_gdn_order",
     "extract_jsonl",
     "extract_parquet",
     "generate_self_consistent",

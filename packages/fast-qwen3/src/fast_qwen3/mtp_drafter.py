@@ -245,6 +245,7 @@ def verify_draft_sequence_b1(
     slice_byte_fallback_ids: AbstractSet[int] | None = None,
     on_slice_fallback: Callable[[], None] | None = None,
     on_slice_tail_hit: Callable[[], None] | None = None,
+    exact_order: bool | None = None,
 ) -> tuple[list[int], mx.array, int]:
     """Verify `K` draft tokens on `target_model` (`B=1`) in one `L_q = K + 1` pass with exact GDN rollback.
 
@@ -273,7 +274,9 @@ def verify_draft_sequence_b1(
         elif isinstance(entry, DeltaSlotCache):
             entry.record_verify_trace = True
 
-    hidden = target_model.forward_hidden(inp, cache, rope_offset_delta=rope_offset_delta)
+    hidden = target_model.forward_hidden(
+        inp, cache, rope_offset_delta=rope_offset_delta, exact_order=exact_order
+    )
     logits = target_model.project_logits(hidden)
 
     emitted: list[int] = []
