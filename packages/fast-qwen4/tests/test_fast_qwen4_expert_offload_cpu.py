@@ -320,6 +320,44 @@ def test_non_prefix_hot_ids_and_fp32_router_parity(tmp_path):
         offloaded.close()
 
 
+def test_cold_expert_lru_cache_overflow_and_zero_ulp_parity(tmp_path):
+    cfg = _tiny_cfg(num_experts=16, top_k=4)
+    _save_synthetic_checkpoint(tmp_path, cfg, layout="split_stacked", quantized=True)
+
+    resident = load_qwen4_model(tmp_path, cold_expert_offload_ratio=0.0)
+    offloaded = load_qwen4_model(
+        tmp_path,
+        cold_expert_offload_ratio=0.25,
+        cold_expert_lru_slots=2,
+    )
+    try:
+        x = mx.random.normal((2, cfg.hidden_size), dtype=mx.bfloat16)
+        # Call touching ALL 4 cold experts at once (> lru_slots=2!)
+        exp_overflow = mx.array([[12, 13, 14, 15], [12, 13, 14, 15]], dtype=mx.int32)
+        y_res = resident.layers[0].mlp.switch_mlp(x, exp_overflow, exact=False)
+        y_off = offloaded.layers[0].mlp.switch_mlp(x, exp_overflow, exact=False)
+        np.testing.assert_array_equal(
+            np.asarray(y_res.astype(mx.float32)),
+            np.asarray(y_off.astype(mx.float32)),
+        )
+        # Repeat a single cached cold expert (14 or 15) -> must hit LRU with 0 fetches
+        fetched_before = offloaded._expert_offload_pool.cold_experts_fetched
+        exp_hit = mx.array([[0, 1, 2, 15]], dtype=mx.int32)
+        y_res2 = resident.layers[0].mlp.switch_mlp(x[:1], exp_hit, exact=False)
+        y_off2 = offloaded.layers[0].mlp.switch_mlp(x[:1], exp_hit, exact=False)
+        np.testing.assert_array_equal(
+            np.asarray(y_res2.astype(mx.float32)),
+            np.asarray(y_off2.astype(mx.float32)),
+        )
+        stats = offloaded._expert_offload_pool.stats()
+        assert stats["lru_slots_per_layer"] == 2
+        assert stats["lru_hits"] >= 1
+        assert stats["cold_experts_fetched"] == fetched_before
+    finally:
+        resident.close()
+        offloaded.close()
+
+
 def test_cli_cold_expert_offload_validation():
     parser = build_parser()
     for val in ("auto", "off", "0.0", "0.20", "0.35"):

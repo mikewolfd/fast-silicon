@@ -5,6 +5,7 @@ and streams cold experts on demand from the original safetensors shards with
 0.0 ULP numerical parity against fully resident `_SwitchGLU`.
 """
 
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 import math
@@ -178,6 +179,10 @@ class ColdExpertLayerStore:
         self.gate_up_spec = dict(gate_up_spec) if gate_up_spec is not None else None
         self.down_spec = dict(down_spec) if down_spec is not None else None
         self.fp8_block_size = fp8_block_size
+        self.lru_slots = max(0, int(pool.lru_slots))
+        self._lru: OrderedDict[int, tuple[dict[str, mx.array], dict[str, mx.array]]] = (
+            OrderedDict()
+        )
 
     def _read_stacked_fields(
         self,
@@ -248,10 +253,9 @@ class ColdExpertLayerStore:
         fields["weight"] = restore_fp8(fields["weight"], scale, self.fp8_block_size)
         return fields
 
-    def fetch_cold_projections(
+    def _read_projection_fields(
         self, cold_ids: np.ndarray
-    ) -> tuple[_ColdExpertProjection, _ColdExpertProjection]:
-        t0 = time.perf_counter()
+    ) -> tuple[dict[str, mx.array], dict[str, mx.array]]:
         if self._gate_up_mode == "split_stacked":
             gu_fields = self._read_split_stacked_fields(
                 self._gate_up_ranges["gate_proj"],
@@ -280,31 +284,139 @@ class ColdExpertLayerStore:
             dn_fields = self._read_per_expert_fields(self._down_ranges, cold_ids)
         else:
             raise ValueError(f"Unknown down offload mode: {self._down_mode!r}")
+        return gu_fields, dn_fields
 
-        dt = time.perf_counter() - t0
-        self.pool.cold_experts_fetched += int(cold_ids.size)
-        self.pool.fetch_seconds += dt
+    def _put_lru(
+        self, eid: int, gu_1: dict[str, mx.array], dn_1: dict[str, mx.array]
+    ) -> None:
+        if self.lru_slots <= 0:
+            return
+        self._lru[eid] = (gu_1, dn_1)
+        self._lru.move_to_end(eid)
+        while len(self._lru) > self.lru_slots:
+            self._lru.popitem(last=False)
 
-        gu = _ColdExpertProjection(
-            gu_fields["weight"],
-            scales=gu_fields.get("scales"),
-            biases=gu_fields.get("biases"),
-            spec=self.gate_up_spec,
+    def clear_lru(self) -> None:
+        self._lru.clear()
+
+    def fetch_cold_projections(
+        self, cold_ids: np.ndarray
+    ) -> tuple[_ColdExpertProjection, _ColdExpertProjection]:
+        t0 = time.perf_counter()
+        if self.lru_slots <= 0:
+            gu_fields, dn_fields = self._read_projection_fields(cold_ids)
+            self.pool.cold_experts_fetched += int(cold_ids.size)
+            self.pool.fetch_seconds += time.perf_counter() - t0
+            return (
+                _ColdExpertProjection(
+                    gu_fields["weight"],
+                    scales=gu_fields.get("scales"),
+                    biases=gu_fields.get("biases"),
+                    spec=self.gate_up_spec,
+                ),
+                _ColdExpertProjection(
+                    dn_fields["weight"],
+                    scales=dn_fields.get("scales"),
+                    biases=dn_fields.get("biases"),
+                    spec=self.down_spec,
+                ),
+            )
+
+        ids_list = [int(e) for e in cold_ids]
+        if len(ids_list) == 1:
+            eid = ids_list[0]
+            cached = self._lru.get(eid)
+            if cached is not None:
+                self._lru.move_to_end(eid)
+                self.pool.lru_hits += 1
+                gu_fields, dn_fields = cached
+            else:
+                self.pool.lru_misses += 1
+                gu_fields, dn_fields = self._read_projection_fields(cold_ids)
+                self._put_lru(eid, gu_fields, dn_fields)
+                self.pool.cold_experts_fetched += 1
+            self.pool.fetch_seconds += time.perf_counter() - t0
+            return (
+                _ColdExpertProjection(
+                    gu_fields["weight"],
+                    scales=gu_fields.get("scales"),
+                    biases=gu_fields.get("biases"),
+                    spec=self.gate_up_spec,
+                ),
+                _ColdExpertProjection(
+                    dn_fields["weight"],
+                    scales=dn_fields.get("scales"),
+                    biases=dn_fields.get("biases"),
+                    spec=self.down_spec,
+                ),
+            )
+
+        resolved: dict[int, tuple[dict[str, mx.array], dict[str, mx.array]]] = {}
+        missing: list[int] = []
+        for eid in ids_list:
+            cached = self._lru.get(eid)
+            if cached is not None:
+                self._lru.move_to_end(eid)
+                self.pool.lru_hits += 1
+                resolved[eid] = cached
+            else:
+                self.pool.lru_misses += 1
+                missing.append(eid)
+
+        if missing:
+            miss_arr = np.asarray(missing, dtype=np.int32)
+            miss_gu, miss_dn = self._read_projection_fields(miss_arr)
+            self.pool.cold_experts_fetched += len(missing)
+            # Only cache up to `lru_slots` tail misses so we never thrash-evict
+            # inside one call, and copy 1-expert slices to drop parent batch buffers.
+            keep_from = max(0, len(missing) - self.lru_slots)
+            for idx_m, eid in enumerate(missing):
+                gu_1 = {
+                    f: mx.contiguous(arr[idx_m : idx_m + 1])
+                    for f, arr in miss_gu.items()
+                }
+                dn_1 = {
+                    f: mx.contiguous(arr[idx_m : idx_m + 1])
+                    for f, arr in miss_dn.items()
+                }
+                resolved[eid] = (gu_1, dn_1)
+                if idx_m >= keep_from:
+                    self._put_lru(eid, gu_1, dn_1)
+
+        entries = [resolved[eid] for eid in ids_list]
+        gu_keys = tuple(entries[0][0].keys())
+        dn_keys = tuple(entries[0][1].keys())
+        gu_fields = {
+            f: mx.concatenate([e[0][f] for e in entries], axis=0) for f in gu_keys
+        }
+        dn_fields = {
+            f: mx.concatenate([e[1][f] for e in entries], axis=0) for f in dn_keys
+        }
+        self.pool.fetch_seconds += time.perf_counter() - t0
+        return (
+            _ColdExpertProjection(
+                gu_fields["weight"],
+                scales=gu_fields.get("scales"),
+                biases=gu_fields.get("biases"),
+                spec=self.gate_up_spec,
+            ),
+            _ColdExpertProjection(
+                dn_fields["weight"],
+                scales=dn_fields.get("scales"),
+                biases=dn_fields.get("biases"),
+                spec=self.down_spec,
+            ),
         )
-        dn = _ColdExpertProjection(
-            dn_fields["weight"],
-            scales=dn_fields.get("scales"),
-            biases=dn_fields.get("biases"),
-            spec=self.down_spec,
-        )
-        return gu, dn
 
 
 class ExpertOffloadPool:
     """Shared safetensors handle pool and telemetry for cold MoE experts."""
 
-    def __init__(self, *, use_mmap: bool = True):
+    def __init__(self, *, use_mmap: bool = True, lru_slots: int = 0):
+        if int(lru_slots) < 0:
+            raise ValueError(f"lru_slots must be non-negative, got {lru_slots!r}")
         self.use_mmap = bool(use_mmap)
+        self.lru_slots = int(lru_slots)
         self._stack = ExitStack()
         self._files: dict[Path, SafeTensorMMap] = {}
         self.layers: dict[int, ColdExpertLayerStore] = {}
@@ -312,6 +424,8 @@ class ExpertOffloadPool:
         self.all_hot_calls = 0
         self.cold_calls = 0
         self.cold_experts_fetched = 0
+        self.lru_hits = 0
+        self.lru_misses = 0
         self.fetch_seconds = 0.0
 
     def _tensor_range(self, path: Path, key: str):
@@ -394,6 +508,8 @@ class ExpertOffloadPool:
         self.all_hot_calls = 0
         self.cold_calls = 0
         self.cold_experts_fetched = 0
+        self.lru_hits = 0
+        self.lru_misses = 0
         self.fetch_seconds = 0.0
 
     def stats(self) -> dict[str, Any]:
@@ -402,6 +518,7 @@ class ExpertOffloadPool:
         cold_experts = layers[0].cold_count if layers else 0
         return {
             "use_mmap": self.use_mmap,
+            "lru_slots_per_layer": self.lru_slots,
             "mapped_shards": len(self._files),
             "offloaded_layers": len(self.layers),
             "hot_experts_per_layer": hot_experts,
@@ -410,10 +527,14 @@ class ExpertOffloadPool:
             "all_hot_calls": self.all_hot_calls,
             "cold_calls": self.cold_calls,
             "cold_experts_fetched": self.cold_experts_fetched,
+            "lru_hits": self.lru_hits,
+            "lru_misses": self.lru_misses,
             "fetch_seconds": round(self.fetch_seconds, 4),
         }
 
     def close(self) -> None:
+        for store in self.layers.values():
+            store.clear_lru()
         self.layers.clear()
         self._files.clear()
         self._stack.close()

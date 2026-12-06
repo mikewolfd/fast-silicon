@@ -329,7 +329,10 @@ def _ple_tables(model, index, ple_path, ple_mmap, profile):
 
 def _slice_axis0(array, hot_ids: np.ndarray, hot_mx):
     if hot_mx is None:
-        return array[: int(hot_ids.size)]
+        # `array[:H]` is a zero-copy view in MLX that retains the full `[E, ...]`
+        # parent Metal allocation (leaking ~1.13 GiB on down_proj across 40L).
+        # `mx.contiguous` allocates a standalone `[H, ...]` buffer so the parent frees.
+        return mx.contiguous(array[: int(hot_ids.size)])
     return array[hot_mx]
 
 
@@ -640,6 +643,7 @@ def load_qwen4_model(
     cold_expert_offload_ratio="auto",
     cold_expert_hot_ids=None,
     cold_expert_use_mmap=True,
+    cold_expert_lru_slots=0,
 ):
     directory = Path(model_dir)
     config = Qwen4Config.from_model_dir(directory)
@@ -658,7 +662,10 @@ def load_qwen4_model(
     model._fp32_router = bool(fp32_router)
     model._cold_expert_offload_ratio = float(eff_offload_ratio)
     offload_pool = (
-        ExpertOffloadPool(use_mmap=bool(cold_expert_use_mmap))
+        ExpertOffloadPool(
+            use_mmap=bool(cold_expert_use_mmap),
+            lru_slots=int(cold_expert_lru_slots),
+        )
         if (eff_offload_ratio > 0.0 or hot_ids_map is not None)
         else None
     )
