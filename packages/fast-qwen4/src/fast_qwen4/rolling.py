@@ -254,13 +254,15 @@ class FastQwen4RollingEngine:
         refill_min: int | None = None,
         max_ff_drain: int = 8,
         tail_ff_max_b: int = 2,
-        speculative: bool | None = None,
+        speculative: bool | str | None = None,
     ) -> None:
         if engine is None or getattr(engine, "model", None) is None:
             raise ValueError("FastQwen4RollingEngine requires a live FastQwen4Engine")
-        if speculative not in (None, False, True):
+        if speculative == "auto":
+            speculative = None
+        if speculative is not None and not isinstance(speculative, bool):
             raise ValueError(
-                f"speculative must be None, False, or True; got {speculative!r}"
+                f"speculative must be None, 'auto', False, or True; got {speculative!r}"
             )
         norm_gdn = normalize_gdn_state_mode(gdn_state_mode)
         if norm_gdn not in _ALLOWED_GDN_MODES:
@@ -871,7 +873,10 @@ class FastQwen4RollingEngine:
             doc_idx = sole.doc_index
             b1_state = self.extract_b1_state(sole.slot_id)
             results[doc_idx] = run_decode_mtp(
-                self.engine, b1_state, draft_k=draft_k
+                self.engine,
+                b1_state,
+                draft_k=draft_k,
+                adaptive_circuit_breaker=(self.speculative in (None, "auto")),
             )
             stats["b1_handoffs"] += 1
             stats["b1_mtp_handoffs"] += 1

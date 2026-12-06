@@ -300,6 +300,16 @@ def _flush_utf8_delta(
     return "", emitted_chars
 
 
+def _normalize_speculative(speculative: bool | str | None) -> bool | None:
+    if speculative is None or speculative == "auto":
+        return None
+    if isinstance(speculative, bool):
+        return speculative
+    raise ValueError(
+        f"speculative must be None, 'auto', False, or True; got {speculative!r}"
+    )
+
+
 def _json_brackets_open(data):
     depth = 0
     quoted = escaped = False
@@ -468,9 +478,10 @@ class FastQwen4Engine:
         self,
         *,
         has_grammar: bool,
-        speculative: bool | None,
+        speculative: bool | str | None,
     ) -> int:
         """Resolve B=1 draft depth `K` and lazily load MTP only when eligible."""
+        speculative = _normalize_speculative(speculative)
         if speculative is False:
             return 0
         if self._load_mtp_policy is False:
@@ -762,10 +773,7 @@ class FastQwen4Engine:
             or not 0 < top_p <= 1
         ):
             raise ValueError("Invalid generation limits or sampling parameters")
-        if speculative not in (None, False, True):
-            raise ValueError(
-                f"speculative must be None, False, or True; got {speculative!r}"
-            )
+        speculative = _normalize_speculative(speculative)
         with self._lock:
             if self._closed:
                 raise RuntimeError("Qwen4 engine is closed")
@@ -855,6 +863,7 @@ class FastQwen4Engine:
                             b1_state,
                             draft_k=draft_k,
                             mtp_tracker=mtp_tracker,
+                            adaptive_circuit_breaker=(speculative is None),
                         )
                         res.prompt_tokens = len(tokens)
                         res.completion_tokens = len(res.token_ids)
@@ -1203,10 +1212,7 @@ class FastQwen4Engine:
             or not 0 < top_p <= 1
         ):
             raise ValueError("Invalid generation limits or sampling parameters")
-        if speculative not in (None, False, True):
-            raise ValueError(
-                f"speculative must be None, False, or True; got {speculative!r}"
-            )
+        speculative = _normalize_speculative(speculative)
         tools = validate_tools_spec(tools)
         if tools and json_schema is not None:
             raise ValueError("Cannot combine `tools` with `json_schema`")
@@ -1382,10 +1388,7 @@ class FastQwen4Engine:
             or not (0.0 < float(top_p) <= 1.0)
         ):
             raise ValueError("Invalid generation limits or sampling parameters")
-        if speculative not in (None, False, True):
-            raise ValueError(
-                f"speculative must be None, False, or True; got {speculative!r}"
-            )
+        speculative = _normalize_speculative(speculative)
         eff_enable, eff_effort, eff_think_budget, eff_ans_max = (
             resolve_thinking_controls(
                 enable_thinking=enable_thinking,
@@ -1544,10 +1547,7 @@ class FastQwen4Engine:
             or not (0.0 < float(top_p) <= 1.0)
         ):
             raise ValueError("Invalid generation limits or sampling parameters")
-        if speculative not in (None, False, True):
-            raise ValueError(
-                f"speculative must be None, False, or True; got {speculative!r}"
-            )
+        speculative = _normalize_speculative(speculative)
         eff_enable, eff_effort, eff_think_budget, eff_ans_max = (
             resolve_thinking_controls(
                 enable_thinking=enable_thinking,

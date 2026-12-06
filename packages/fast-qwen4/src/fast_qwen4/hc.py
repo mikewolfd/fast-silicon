@@ -210,11 +210,16 @@ class Qwen4GatedResidual(nn.Module):
 
     fuse = pack
 
-    def mix_from_normed(self, normed: mx.array):
+    def mix_from_normed(self, normed: mx.array, *, exact: bool = False):
         from . import _decode_kernels as b1
 
-        projected = _project(normed, self._projections(), self._packed)
-        up = self.input_mix_weight_up(nn.silu(projected["down"] / self.hc_count))
+        projected = _project(normed, self._projections(), self._packed, exact=exact)
+        up_in = nn.silu(projected["down"] / self.hc_count)
+        up = (
+            _exact_linear(self.input_mix_weight_up, up_in)
+            if exact
+            else self.input_mix_weight_up(up_in)
+        )
         if (
             self.hc_count == 4
             and self.hidden_size == 2048

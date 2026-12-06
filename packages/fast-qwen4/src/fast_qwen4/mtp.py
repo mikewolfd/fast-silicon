@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
@@ -87,6 +89,139 @@ def recommended_mtp_draft_k(
     if _is_apple9(info):
         return 3 if has_grammar else 4
     return 0
+
+
+@dataclass(frozen=True)
+class MtpCircuitBreakerConfig:
+    """Deterministic acceptance-rate circuit breaker settings for `speculative='auto'`."""
+
+    min_rounds: int = 4
+    window_size: int = 6
+    min_tokens_per_round: float = 1.90
+    max_zero_accept_streak: int = 4
+
+    def __post_init__(self) -> None:
+        if self.min_rounds < 1:
+            raise ValueError(f"min_rounds must be >= 1; got {self.min_rounds}")
+        if self.window_size < 1:
+            raise ValueError(f"window_size must be >= 1; got {self.window_size}")
+        if self.min_tokens_per_round < 1.0:
+            raise ValueError(
+                f"min_tokens_per_round must be >= 1.0; got {self.min_tokens_per_round}"
+            )
+        if self.max_zero_accept_streak < 1:
+            raise ValueError(
+                f"max_zero_accept_streak must be >= 1; got {self.max_zero_accept_streak}"
+            )
+
+
+def recommended_mtp_breaker_config(
+    *,
+    has_grammar: bool = False,
+    single_submission: bool = False,
+    apple10_nax: bool | None = None,
+    hw: dict[str, Any] | None = None,
+) -> MtpCircuitBreakerConfig:
+    """Return chip- and mode-aware break-even circuit breaker thresholds for `auto` MTP.
+
+    - Constrained JSON (`has_grammar=True`) uses a longer warmup (`6` rounds), wider window (`8`),
+      and lower break-even threshold so short low-accept value spans between forced JSON keys
+      never prematurely suspend high-acceptance structured decoding.
+    - Apple10 (M5) MoE unconstrained decode has a higher `T=4` verify cost ratio (especially in
+      `two_sync_staged` with host-backed PLE), so its break-even threshold (`2.15` staged /
+      `1.90` single-submission) suspends low-accept prose (~`32%` accept, `~1.95` tok/round)
+      while keeping grounded/structured wins active.
+    """
+    info = hw if hw is not None else _get_host_hw()
+    is_a10 = (
+        apple10_nax
+        if apple10_nax is not None
+        else bool(supports_apple10_nax(info))
+    )
+    if has_grammar:
+        if is_a10:
+            return MtpCircuitBreakerConfig(
+                min_rounds=6,
+                window_size=8,
+                min_tokens_per_round=1.75,
+                max_zero_accept_streak=6,
+            )
+        if _is_apple9(info):
+            return MtpCircuitBreakerConfig(
+                min_rounds=6,
+                window_size=8,
+                min_tokens_per_round=1.55,
+                max_zero_accept_streak=6,
+            )
+        return MtpCircuitBreakerConfig(
+            min_rounds=6,
+            window_size=8,
+            min_tokens_per_round=1.60,
+            max_zero_accept_streak=6,
+        )
+    if is_a10:
+        return MtpCircuitBreakerConfig(
+            min_rounds=4,
+            window_size=6,
+            min_tokens_per_round=1.90 if single_submission else 2.15,
+            max_zero_accept_streak=4,
+        )
+    if _is_apple9(info):
+        return MtpCircuitBreakerConfig(
+            min_rounds=4,
+            window_size=6,
+            min_tokens_per_round=1.65 if single_submission else 1.80,
+            max_zero_accept_streak=4,
+        )
+    return MtpCircuitBreakerConfig(
+        min_rounds=4,
+        window_size=6,
+        min_tokens_per_round=1.90,
+        max_zero_accept_streak=4,
+    )
+
+
+class _MtpCircuitBreaker:
+    """Deterministic sliding-window acceptance-rate breaker for `B == 1` MTP `auto` mode."""
+
+    def __init__(self, config: MtpCircuitBreakerConfig) -> None:
+        self.config = config
+        self._window: deque[int] = deque(maxlen=config.window_size)
+        self.rounds: int = 0
+        self.zero_accept_streak: int = 0
+        self.tripped: bool = False
+        self.trip_round: int | None = None
+        self.trip_reason: str | None = None
+        self.last_trailing_tpr: float | None = None
+
+    def observe(self, drafted: int, accepted: int, *, allow_trip: bool = True) -> bool:
+        """Record one speculative round (`committed = 1 + accepted`) and return True if tripped."""
+        if self.tripped:
+            return True
+        if int(drafted) <= 0:
+            return False
+        acc = int(accepted)
+        self.rounds += 1
+        self._window.append(1 + acc)
+        if acc == 0:
+            self.zero_accept_streak += 1
+        else:
+            self.zero_accept_streak = 0
+        trailing = sum(self._window) / len(self._window)
+        self.last_trailing_tpr = trailing
+        if not allow_trip or self.rounds < self.config.min_rounds:
+            return False
+        if trailing < self.config.min_tokens_per_round:
+            self.tripped = True
+            self.trip_round = self.rounds
+            self.trip_reason = "below_breakeven"
+            return True
+        if self.zero_accept_streak >= self.config.max_zero_accept_streak:
+            self.tripped = True
+            self.trip_round = self.rounds
+            self.trip_reason = "zero_accept_streak"
+            return True
+        return False
 
 
 def can_use_single_submission_mtp(model: Qwen4LanguageModel) -> bool:
@@ -462,6 +597,8 @@ def run_decode_mtp(
     draft_k: int,
     mtp_tracker: _MtpDraftTracker | None = None,
     require_single_submission: bool = False,
+    adaptive_circuit_breaker: bool = False,
+    breaker_config: MtpCircuitBreakerConfig | None = None,
 ) -> GenerationItem:
     """Run exact `B == 1` Lightning MTP speculative decode from a `Qwen4B1State`."""
     if state.temperature > 0.0:
@@ -496,6 +633,18 @@ def run_decode_mtp(
             if helper is not None
             else ("single_submission" if single_sub else "two_sync_staged")
         )
+        breaker: _MtpCircuitBreaker | None = None
+        if adaptive_circuit_breaker or breaker_config is not None:
+            eff_breaker_cfg = (
+                breaker_config
+                if breaker_config is not None
+                else recommended_mtp_breaker_config(
+                    has_grammar=(helper is not None),
+                    single_submission=bool(helper is None and single_sub),
+                )
+            )
+            breaker = _MtpCircuitBreaker(eff_breaker_cfg)
+
         mtp_stats: dict[str, Any] = {
             "mode": mode,
             "single_submission": bool(helper is None and single_sub),
@@ -505,6 +654,14 @@ def run_decode_mtp(
             "accepted": 0,
             "ordinary_steps": 0,
             "penalty_fallbacks": 0,
+            "circuit_breaker_enabled": bool(breaker is not None),
+            "circuit_breaker_tripped": False,
+            "circuit_breaker_trip_round": None,
+            "circuit_breaker_reason": None,
+            "circuit_breaker_threshold": (
+                breaker.config.min_tokens_per_round if breaker is not None else None
+            ),
+            "circuit_breaker_trailing_tpr": None,
         }
         engine.last_mtp_stats = mtp_stats
 
@@ -800,12 +957,28 @@ def run_decode_mtp(
                     mtp_stats["rounds"] += 1
                     mtp_stats["drafted"] += k_eff
                     mtp_stats["accepted"] += accepted_drafts
+                    if breaker is not None:
+                        tripped = breaker.observe(
+                            k_eff,
+                            accepted_drafts,
+                            allow_trip=bool(not done and remaining > 0),
+                        )
+                        if breaker.last_trailing_tpr is not None:
+                            mtp_stats["circuit_breaker_trailing_tpr"] = round(
+                                breaker.last_trailing_tpr, 4
+                            )
+                        if tripped:
+                            mtp_stats["circuit_breaker_tripped"] = True
+                            mtp_stats["circuit_breaker_trip_round"] = breaker.trip_round
+                            mtp_stats["circuit_breaker_reason"] = breaker.trip_reason
                     if done:
                         reason = staged_reason
                         break
                     assert next_anchor is not None and next_seed is not None
                     anchor = next_anchor
                     seed_streams = next_seed
+                    if breaker is not None and breaker.tripped:
+                        break
                 except BaseException:
                     if tx is not None:
                         tx.rollback()
@@ -939,12 +1112,28 @@ def run_decode_mtp(
                     mtp_stats["rounds"] += 1
                     mtp_stats["drafted"] += len(draft_path)
                     mtp_stats["accepted"] += accepted_drafts
+                    if breaker is not None:
+                        tripped = breaker.observe(
+                            len(draft_path),
+                            accepted_drafts,
+                            allow_trip=bool(not done and remaining > 0),
+                        )
+                        if breaker.last_trailing_tpr is not None:
+                            mtp_stats["circuit_breaker_trailing_tpr"] = round(
+                                breaker.last_trailing_tpr, 4
+                            )
+                        if tripped:
+                            mtp_stats["circuit_breaker_tripped"] = True
+                            mtp_stats["circuit_breaker_trip_round"] = breaker.trip_round
+                            mtp_stats["circuit_breaker_reason"] = breaker.trip_reason
                     if done:
                         reason = staged_reason
                         break
                     assert next_anchor is not None and next_seed is not None
                     anchor = next_anchor
                     seed_streams = next_seed
+                    if breaker is not None and breaker.tripped:
+                        break
                 except BaseException:
                     if matcher_consumed > 0:
                         matcher.rollback(matcher_consumed)
@@ -952,6 +1141,73 @@ def run_decode_mtp(
                         tx.rollback()
                     tracker.rollback()
                     raise
+
+        if remaining > 0 and breaker is not None and breaker.tripped:
+            # Circuit breaker suspended MTP drafting for the remainder of the request:
+            # continue cleanly on the fast ordinary B=1 decode path with 100% bit-exact parity.
+            pos_matches_cache = all(
+                int(lc.offsets[0]) == p and int(lc.left_padding[0]) == 0
+                for lc in cache.layers
+                if isinstance(lc, BatchQSAKVCache)
+            )
+            while remaining > 0:
+                if matcher is not None and matcher.is_stopped():
+                    reason = "stop"
+                    break
+                if pos_matches_cache:
+                    hidden_step = engine._decode(anchor, cache)
+                else:
+                    tok_np = np.asarray([[anchor]], dtype=np.int32)
+                    hidden_step = model.forward_hidden(
+                        mx.array(tok_np, dtype=mx.int32),
+                        cache,
+                        host_token_ids=tok_np,
+                        position_ids=mx.array([[p]], dtype=mx.int32),
+                    )[:, -1, :]
+                    mx.async_eval(hidden_step)
+                context.append(anchor)
+                p += 1
+                mtp_stats["ordinary_steps"] += 1
+                picked, _ = engine._choose(
+                    hidden_step,
+                    output,
+                    helper,
+                    matcher,
+                    temperature=0.0,
+                    top_p=state.top_p,
+                    rng=state.rng,
+                    telemetry=False,
+                    loop_abort=state.loop_abort,
+                )
+                if picked < 0:
+                    reason = "invalid_logits"
+                    break
+                if matcher is not None and not matcher.validate_tokens([picked]):
+                    reason = "no_valid_token"
+                    break
+                if picked in stop_ids:
+                    reason = _stop_reason(state, picked)
+                    break
+                if matcher is not None:
+                    matcher.consume_token(picked)
+                output.append(picked)
+                remaining -= 1
+                if state.loop_abort and _is_repeat_abort(
+                    output, matcher, engine.tokenizer
+                ):
+                    reason = "loop"
+                    break
+                if matcher is not None and matcher.is_stopped():
+                    reason = "stop"
+                    break
+                if remaining <= 0:
+                    reason = (
+                        "stop"
+                        if (matcher is not None and matcher.is_accepting())
+                        else "length"
+                    )
+                    break
+                anchor = int(picked)
 
         if (
             reason == "length"
@@ -1017,11 +1273,14 @@ def _choose_verify_row(
 __all__ = [
     "MAX_MTP_DRAFT_K",
     "MAX_MTP_VERIFY_ROWS",
+    "MtpCircuitBreakerConfig",
     "_ConstrainedMtpWalker",
+    "_MtpCircuitBreaker",
     "_MtpDraftTracker",
     "build_prompt_ngrams",
     "can_use_single_submission_mtp",
     "clear_mtp_probe_cache",
+    "recommended_mtp_breaker_config",
     "recommended_mtp_draft_k",
     "run_decode_mtp",
 ]

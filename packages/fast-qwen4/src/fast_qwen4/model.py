@@ -42,6 +42,7 @@ from .qsa import BatchQSAKVCache, Qwen4SparseAttention, _detach_copy, _valid_len
 
 
 _BATCH_SLOTS_CACHE: dict[int, mx.array] = {}
+_ID_INV_ORDER_CACHE: dict[int, mx.array] = {}
 
 
 def _batch_slots(batch: int) -> mx.array:
@@ -51,6 +52,32 @@ def _batch_slots(batch: int) -> mx.array:
         if len(_BATCH_SLOTS_CACHE) < 32:
             _BATCH_SLOTS_CACHE[batch] = arr
     return arr
+
+
+def _id_inv_order(t_len: int, top_k: int = 8) -> mx.array:
+    key = int(t_len) * int(top_k)
+    arr = _ID_INV_ORDER_CACHE.get(key)
+    if arr is None:
+        arr = mx.arange(key, dtype=mx.uint32)
+        if len(_ID_INV_ORDER_CACHE) < 16:
+            _ID_INV_ORDER_CACHE[key] = arr
+    return arr
+
+
+@dataclass(frozen=True)
+class _GdnVerifyRecord:
+    """Lazy rollback/commit record for single-scan `fp32` exact GDN verification."""
+
+    orig_conv: mx.array | None
+    orig_rec: mx.array | tuple[mx.array, ...] | None
+    conv_window: mx.array
+    q: mx.array
+    k: mx.array
+    v: mx.array
+    g: mx.array
+    beta: mx.array
+    kernel_size: int
+    eff_mode: str
 
 
 def _default_rope():
@@ -469,52 +496,101 @@ class Qwen4GatedDeltaNet(nn.Module):
             )
             rec_cur = orig_rec
             eff_mode = "fp32" if cache is None else self.state_mode(cache.state_mode)
-            prefix_states = [(orig_conv, orig_rec)]
-            y_parts = []
-            for j in range(t):
-                p_j = {name: val[:, j : j + 1, :] for name, val in p.items()}
-                if self.dk == self.dv:
-                    conv_w, alog, dtb = self._pre_params(p_j["qkv"].dtype)
-                    q_j, k_j, v_j, g_j, beta_j, tail_j = fused_gdn_pre_recurrence(
-                        p_j["qkv"],
-                        conv_cur,
-                        _batch_slots(1),
-                        conv_w,
-                        p_j["a"],
-                        p_j["b"],
-                        alog,
-                        dtb,
-                        hk=self.hk,
-                        hv=self.hv,
-                        head_dim=self.dk,
-                        inv_scale=self.dk**-0.5,
-                        rms_eps=1e-6 / self.dk,
-                        valid_lengths=None,
-                        bf16_exact=True,
-                        conv_w_contiguous=True,
-                    )
-                else:
-                    q_j, k_j, v_j, g_j, beta_j, tail_j = self._unequal_heads(
-                        p_j, conv_cur, None
-                    )
-                y_j, rec_cur = gdn_delta_update(
-                    q_j,
-                    k_j,
-                    v_j,
-                    g_j,
-                    beta_j,
-                    rec_cur,
+            if t > 1 and eff_mode == "fp32" and self.dk == self.dv == 128:
+                # Single-scan exact FP32 GDN: 0.0 ULP identical to T sequential T=1 scans
+                # (no inter-step state requantization in fp32), cutting state DRAM traffic
+                # from T*(R+W) to 1*(R+W) on full accept and 2*(R+W) on partial accept.
+                conv_w, alog, dtb = self._pre_params(p["qkv"].dtype)
+                q_all, k_all, v_all, g_all, beta_all, tail_all = fused_gdn_pre_recurrence(
+                    p["qkv"],
+                    conv_cur,
+                    _batch_slots(1),
+                    conv_w,
+                    p["a"],
+                    p["b"],
+                    alog,
+                    dtb,
+                    hk=self.hk,
+                    hv=self.hv,
+                    head_dim=self.dk,
+                    inv_scale=self.dk**-0.5,
+                    rms_eps=1e-6 / self.dk,
+                    valid_lengths=None,
+                    bf16_exact=True,
+                    conv_w_contiguous=True,
+                )
+                y, rec_end = gdn_delta_update(
+                    q_all,
+                    k_all,
+                    v_all,
+                    g_all,
+                    beta_all,
+                    orig_rec,
                     state_mode=eff_mode,
                     exact_order=True,
                 )
-                conv_cur = tail_j
-                prefix_states.append((conv_cur, rec_cur))
-                y_parts.append(y_j)
-            if cache is not None:
-                cache.conv_state, cache.rec_state = conv_cur, rec_cur
-            if gdn_sink is not None:
-                gdn_sink[self.layer_idx] = prefix_states
-            y = y_parts[0] if t == 1 else mx.concatenate(y_parts, axis=1)
+                if cache is not None:
+                    cache.conv_state, cache.rec_state = tail_all, rec_end
+                if gdn_sink is not None:
+                    gdn_sink[self.layer_idx] = _GdnVerifyRecord(
+                        orig_conv=orig_conv,
+                        orig_rec=orig_rec,
+                        conv_window=mx.concatenate([conv_cur, p["qkv"]], axis=1),
+                        q=q_all,
+                        k=k_all,
+                        v=v_all,
+                        g=g_all,
+                        beta=beta_all,
+                        kernel_size=self.kernel_size,
+                        eff_mode=eff_mode,
+                    )
+            else:
+                prefix_states = [(orig_conv, orig_rec)]
+                y_parts = []
+                for j in range(t):
+                    p_j = {name: val[:, j : j + 1, :] for name, val in p.items()}
+                    if self.dk == self.dv:
+                        conv_w, alog, dtb = self._pre_params(p_j["qkv"].dtype)
+                        q_j, k_j, v_j, g_j, beta_j, tail_j = fused_gdn_pre_recurrence(
+                            p_j["qkv"],
+                            conv_cur,
+                            _batch_slots(1),
+                            conv_w,
+                            p_j["a"],
+                            p_j["b"],
+                            alog,
+                            dtb,
+                            hk=self.hk,
+                            hv=self.hv,
+                            head_dim=self.dk,
+                            inv_scale=self.dk**-0.5,
+                            rms_eps=1e-6 / self.dk,
+                            valid_lengths=None,
+                            bf16_exact=True,
+                            conv_w_contiguous=True,
+                        )
+                    else:
+                        q_j, k_j, v_j, g_j, beta_j, tail_j = self._unequal_heads(
+                            p_j, conv_cur, None
+                        )
+                    y_j, rec_cur = gdn_delta_update(
+                        q_j,
+                        k_j,
+                        v_j,
+                        g_j,
+                        beta_j,
+                        rec_cur,
+                        state_mode=eff_mode,
+                        exact_order=True,
+                    )
+                    conv_cur = tail_j
+                    prefix_states.append((conv_cur, rec_cur))
+                    y_parts.append(y_j)
+                if cache is not None:
+                    cache.conv_state, cache.rec_state = conv_cur, rec_cur
+                if gdn_sink is not None:
+                    gdn_sink[self.layer_idx] = prefix_states
+                y = y_parts[0] if t == 1 else mx.concatenate(y_parts, axis=1)
             z = p["z"].reshape(y.shape)
             if (
                 y.dtype == mx.bfloat16
@@ -1117,6 +1193,70 @@ class Qwen4DecoderLayer(nn.Module):
             return hc_write(hidden, mlp_out, gates), None
         return b1.hc_write_norm(hidden, mlp_out, gates, next_norm)
 
+    def verify_fused(
+        self,
+        hidden,
+        normed,
+        cache,
+        *,
+        ple_state=None,
+        ple_embeds_override=None,
+        position_ids=None,
+        gdn_sink=None,
+        ple_window_out=None,
+        next_norm=None,
+    ):
+        """0.0 ULP bit-exact fused `B=1, 1 <= T <= 5` verify layer reusing Metal HC/MoE epilogues."""
+        if self.ple is not None:
+            if ple_embeds_override is None:
+                raise ValueError("PLE requires token IDs or precomputed embeddings")
+            hidden = hidden + self.ple(
+                hidden,
+                ple_embeds_override.astype(hidden.dtype),
+                ple_state,
+                exact=True,
+                spec_window_out=ple_window_out,
+            )
+            normed = None
+        attn_hc = self.attn_hyper_connection
+        if normed is None:
+            normed = b1.hc_norm(hidden, attn_hc.hc_norm)
+        mixed, gates = attn_hc.mix_from_normed(normed, exact=True)
+        if self.is_linear:
+            branch = self.linear_attn(
+                mixed,
+                cache,
+                exact_verify=True,
+                gdn_sink=gdn_sink,
+            )
+        else:
+            branch = self.self_attn(
+                mixed,
+                cache=cache,
+                position_ids=position_ids,
+                exact=True,
+            )
+        mlp_hc = self.mlp_hyper_connection
+        hidden, normed = b1.hc_write_norm(hidden, branch, gates, mlp_hc.hc_norm)
+        mixed, gates = mlp_hc.mix_from_normed(normed, exact=True)
+        if not self.mlp.fp32_router:
+            y, scores, shared, shared_gate = self.mlp.components(mixed, exact=True)
+            t_len = int(hidden.shape[1])
+            return b1.moe_write_norm_prefill(
+                hidden,
+                y,
+                _id_inv_order(t_len, self.mlp.top_k),
+                scores,
+                shared,
+                shared_gate,
+                gates,
+                next_norm,
+            )
+        mlp_out = self.mlp(mixed, exact=True)
+        if next_norm is None:
+            return hc_write(hidden, mlp_out, gates), None
+        return b1.hc_write_norm(hidden, mlp_out, gates, next_norm)
+
     def __call__(
         self,
         hidden,
@@ -1306,10 +1446,29 @@ class _MtpTargetTransaction:
 
     def _commit_gdn(self, keep_count: int) -> None:
         for layer_idx, states in self.gdn_sink.items():
-            conv_c, rec_c = states[keep_count]
             layer_cache = self.cache.layers[layer_idx]
-            layer_cache.conv_state = conv_c
-            layer_cache.rec_state = rec_c
+            if isinstance(states, _GdnVerifyRecord):
+                if keep_count == self.seq_len:
+                    continue
+                k_hist = states.kernel_size - 1
+                layer_cache.conv_state = mx.contiguous(
+                    states.conv_window[:, keep_count : keep_count + k_hist, :]
+                )
+                _, rec_c = gdn_delta_update(
+                    states.q[:, :keep_count],
+                    states.k[:, :keep_count],
+                    states.v[:, :keep_count],
+                    states.g[:, :keep_count],
+                    states.beta[:, :keep_count],
+                    states.orig_rec,
+                    state_mode=states.eff_mode,
+                    exact_order=True,
+                )
+                layer_cache.rec_state = rec_c
+            else:
+                conv_c, rec_c = states[keep_count]
+                layer_cache.conv_state = conv_c
+                layer_cache.rec_state = rec_c
 
     def _commit_ple(self, keep_count: int, committed_token_ids) -> None:
         for ple_spec in self.ple_spec_states.values():
@@ -1347,10 +1506,14 @@ class _MtpTargetTransaction:
                         f"QSA layer {layer_idx} rollback trim applied {applied_int}, expected {drop}"
                     )
         for layer_idx, states in self.gdn_sink.items():
-            conv_0, rec_0 = states[0]
             layer_cache = self.cache.layers[layer_idx]
-            layer_cache.conv_state = conv_0
-            layer_cache.rec_state = rec_0
+            if isinstance(states, _GdnVerifyRecord):
+                layer_cache.conv_state = states.orig_conv
+                layer_cache.rec_state = states.orig_rec
+            else:
+                conv_0, rec_0 = states[0]
+                layer_cache.conv_state = conv_0
+                layer_cache.rec_state = rec_0
         for ple_spec in self.ple_spec_states.values():
             ple_spec.rollback()
         self._committed = False
@@ -1871,8 +2034,17 @@ class Qwen4LanguageModel(nn.Module):
             slot_id=0,
         )
         try:
+            c = self.config
             embeddings = self.embed_tokens(inputs)
-            hidden = mx.tile(embeddings, (1, 1, self.config.hc_count))
+            hidden = mx.tile(embeddings, (1, 1, c.hc_count))
+            use_fused_verify = (
+                hidden.ndim == 3
+                and hidden.dtype == mx.bfloat16
+                and (c.hidden_size, c.hc_count, c.num_experts_per_tok) == (2048, 4, 8)
+                and mx.default_device() == mx.gpu
+                and mx.metal.is_available()
+            )
+            normed = None
             for i, layer in enumerate(self.layers):
                 ple_state = cache.ple_states.get(i)
                 precomputed = None
@@ -1900,17 +2072,48 @@ class Qwen4LanguageModel(nn.Module):
                             )[0]
                         else:
                             precomputed = table.lookup_device(inputs, prev_host)
-                hidden = layer(
-                    hidden,
-                    cache.layers[i],
-                    ple_state=ple_state,
-                    ple_embeds_override=precomputed,
-                    position_ids=position_ids,
-                    exact_verify=True,
-                    gdn_sink=gdn_sink,
-                    ple_window_out=ple_spec_states.get(i),
-                )
-            mixed = self.hyper_connection_mixer(hidden, exact=True)
+                if use_fused_verify:
+                    next_hc = (
+                        self.hyper_connection_mixer
+                        if i + 1 == len(self.layers)
+                        else self.layers[i + 1].attn_hyper_connection
+                        if self.layers[i + 1].ple is None
+                        else None
+                    )
+                    hidden, normed = layer.verify_fused(
+                        hidden,
+                        normed,
+                        cache.layers[i],
+                        ple_state=ple_state,
+                        ple_embeds_override=precomputed,
+                        position_ids=position_ids,
+                        gdn_sink=gdn_sink,
+                        ple_window_out=ple_spec_states.get(i),
+                        next_norm=next_hc.hc_norm if next_hc is not None else None,
+                    )
+                    if (i + 1) % 8 == 0:
+                        mx.async_eval(
+                            hidden, normed
+                        ) if normed is not None else mx.async_eval(hidden)
+                else:
+                    hidden = layer(
+                        hidden,
+                        cache.layers[i],
+                        ple_state=ple_state,
+                        ple_embeds_override=precomputed,
+                        position_ids=position_ids,
+                        exact_verify=True,
+                        gdn_sink=gdn_sink,
+                        ple_window_out=ple_spec_states.get(i),
+                    )
+                    if mx.default_device() == mx.gpu and (i + 1) % 8 == 0:
+                        mx.async_eval(hidden)
+            if use_fused_verify:
+                if normed is None:
+                    normed = b1.hc_norm(hidden, self.hyper_connection_mixer.hc_norm)
+                mixed = self.hyper_connection_mixer.mix_from_normed(normed, exact=True)
+            else:
+                mixed = self.hyper_connection_mixer(hidden, exact=True)
             am_mx = lm_head_argmax_rows(mixed, self.lm_head)
             return (mixed, hidden), am_mx, tx
         except BaseException:

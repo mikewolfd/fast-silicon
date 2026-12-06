@@ -31,6 +31,8 @@ _EXPORTS = {
     "MTPWeightsMissingError": "_checkpoint",
     "load_qwen4_mtp": "_checkpoint",
     "lm_head_argmax_rows": "_head",
+    "MtpCircuitBreakerConfig": "mtp",
+    "recommended_mtp_breaker_config": "mtp",
     "recommended_mtp_draft_k": "mtp",
     "can_use_single_submission_mtp": "mtp",
     "run_decode_mtp": "mtp",

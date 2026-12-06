@@ -15,6 +15,7 @@ import mlx.core as mx
 
 
 _MULTI_ROW_QMV_KERNELS: dict[tuple[int, int, int, int, int, str], Any] = {}
+_MULTI_ROW_QMV_356_KERNELS: dict[tuple[int, int, int, int], Any] = {}
 _MULTI_ROW_GEMV_KERNELS: dict[tuple[int, int, int], Any] = {}
 _ADDRSPACE_CAST_HEADER = """
 inline const device uint8_t* _as_u8(const device uint32_t* p) { return (const device uint8_t*)p; }
@@ -526,6 +527,226 @@ def _get_multi_row_qmv_kernel(
     return kern
 
 
+def _get_multi_row_qmv_356_kernel(
+    n_rows: int, group_size: int, bits: int, vpt: int
+) -> Any:
+    """Shape-generic 0.0 ULP multi-row affine QMV Metal kernel for 3-, 5-, and 6-bit weights."""
+    key = (n_rows, group_size, bits, vpt)
+    kern = _MULTI_ROW_QMV_356_KERNELS.get(key)
+    if kern is not None:
+        return kern
+
+    bpt = (vpt * bits) // 8
+    blk = vpt * 32
+    step = group_size // vpt
+
+    # Match MLX quantized.h load_vector + qdot bit-for-bit (0.0 ULP exact on Apple9 & Apple10).
+    if bits == 3:
+        load_code = """
+            float s = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < VPT; i += 8) {
+                s += float(xr[i]) + float(xr[i + 1]) + float(xr[i + 2]) + float(xr[i + 3])
+                   + float(xr[i + 4]) + float(xr[i + 5]) + float(xr[i + 6]) + float(xr[i + 7]);
+                x_th[r][i]     = float(xr[i]);
+                x_th[r][i + 1] = float(xr[i + 1]) / 8.0f;
+                x_th[r][i + 2] = float(xr[i + 2]) / 64.0f;
+                x_th[r][i + 3] = float(xr[i + 3]) / 2.0f;
+                x_th[r][i + 4] = float(xr[i + 4]) / 16.0f;
+                x_th[r][i + 5] = float(xr[i + 5]) / 128.0f;
+                x_th[r][i + 6] = float(xr[i + 6]) / 4.0f;
+                x_th[r][i + 7] = float(xr[i + 7]) / 32.0f;
+            }
+            sum_x[r] = s;"""
+        n_packs = vpt // 8
+        unpack_parts: list[str] = []
+        for p in range(n_packs):
+            off_b = p * 3
+            off_x = p * 8
+            unpack_parts.append(
+                f"""
+            {{
+                auto wp = wl + {off_b};
+                uint8_t w0 = wp[0], w1 = wp[1], w2 = wp[2];
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {{
+                    acc[r] += (w0 & 0x07u) * x_th[r][{off_x} + 0];
+                    acc[r] += (w0 & 0x38u) * x_th[r][{off_x} + 1];
+                    acc[r] += (w0 & 0xc0u) * x_th[r][{off_x} + 2];
+                    acc[r] += (w1 & 0x01u) * (x_th[r][{off_x} + 2] * 256.0f);
+                    acc[r] += (w1 & 0x0eu) * x_th[r][{off_x} + 3];
+                    acc[r] += (w1 & 0x70u) * x_th[r][{off_x} + 4];
+                    acc[r] += (w1 & 0x80u) * x_th[r][{off_x} + 5];
+                    acc[r] += (w2 & 0x03u) * (x_th[r][{off_x} + 5] * 256.0f);
+                    acc[r] += (w2 & 0x1cu) * x_th[r][{off_x} + 6];
+                    acc[r] += (w2 & 0xe0u) * x_th[r][{off_x} + 7];
+                }}
+            }}"""
+            )
+    elif bits == 5:
+        load_code = """
+            float s = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < VPT; i += 8) {
+                s += float(xr[i]) + float(xr[i + 1]) + float(xr[i + 2]) + float(xr[i + 3])
+                   + float(xr[i + 4]) + float(xr[i + 5]) + float(xr[i + 6]) + float(xr[i + 7]);
+                x_th[r][i]     = float(xr[i]);
+                x_th[r][i + 1] = float(xr[i + 1]) / 32.0f;
+                x_th[r][i + 2] = float(xr[i + 2]) / 4.0f;
+                x_th[r][i + 3] = float(xr[i + 3]) / 128.0f;
+                x_th[r][i + 4] = float(xr[i + 4]) / 16.0f;
+                x_th[r][i + 5] = float(xr[i + 5]) / 2.0f;
+                x_th[r][i + 6] = float(xr[i + 6]) / 64.0f;
+                x_th[r][i + 7] = float(xr[i + 7]) / 8.0f;
+            }
+            sum_x[r] = s;"""
+        n_packs = vpt // 8
+        unpack_parts = []
+        for p in range(n_packs):
+            off_b = p * 5
+            off_x = p * 8
+            unpack_parts.append(
+                f"""
+            {{
+                auto wp = wl + {off_b};
+                uint8_t w0 = wp[0], w1 = wp[1], w2 = wp[2], w3 = wp[3], w4 = wp[4];
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {{
+                    acc[r] += (w0 & 0x1fu) * x_th[r][{off_x} + 0];
+                    acc[r] += (w0 & 0xe0u) * x_th[r][{off_x} + 1];
+                    acc[r] += (w1 & 0x03u) * (x_th[r][{off_x} + 1] * 256.0f);
+                    acc[r] += (w1 & 0x7cu) * x_th[r][{off_x} + 2];
+                    acc[r] += (w1 & 0x80u) * x_th[r][{off_x} + 3];
+                    acc[r] += (w2 & 0x0fu) * (x_th[r][{off_x} + 3] * 256.0f);
+                    acc[r] += (w2 & 0xf0u) * x_th[r][{off_x} + 4];
+                    acc[r] += (w3 & 0x01u) * (x_th[r][{off_x} + 4] * 256.0f);
+                    acc[r] += (w3 & 0x3eu) * x_th[r][{off_x} + 5];
+                    acc[r] += (w3 & 0xc0u) * x_th[r][{off_x} + 6];
+                    acc[r] += (w4 & 0x07u) * (x_th[r][{off_x} + 6] * 256.0f);
+                    acc[r] += (w4 & 0xf8u) * x_th[r][{off_x} + 7];
+                }}
+            }}"""
+            )
+    else:  # bits == 6
+        load_code = """
+            float s = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < VPT; i += 4) {
+                s += float(xr[i]) + float(xr[i + 1]) + float(xr[i + 2]) + float(xr[i + 3]);
+                x_th[r][i]     = float(xr[i]);
+                x_th[r][i + 1] = float(xr[i + 1]) / 64.0f;
+                x_th[r][i + 2] = float(xr[i + 2]) / 16.0f;
+                x_th[r][i + 3] = float(xr[i + 3]) / 4.0f;
+            }
+            sum_x[r] = s;"""
+        n_packs = vpt // 4
+        unpack_parts = []
+        for p in range(n_packs):
+            off_b = p * 3
+            off_x = p * 4
+            unpack_parts.append(
+                f"""
+            {{
+                auto wp = wl + {off_b};
+                uint8_t w0 = wp[0], w1 = wp[1], w2 = wp[2];
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {{
+                    acc[r] += (w0 & 0x3fu) * x_th[r][{off_x} + 0];
+                    acc[r] += (w0 & 0xc0u) * x_th[r][{off_x} + 1];
+                    acc[r] += (w1 & 0x0fu) * (x_th[r][{off_x} + 1] * 256.0f);
+                    acc[r] += (w1 & 0xf0u) * x_th[r][{off_x} + 2];
+                    acc[r] += (w2 & 0x03u) * (x_th[r][{off_x} + 2] * 256.0f);
+                    acc[r] += (w2 & 0xfcu) * x_th[r][{off_x} + 3];
+                }}
+            }}"""
+            )
+    unpack_code = "\n".join(unpack_parts)
+    src = f"""
+    constexpr int R = {n_rows};
+    constexpr int GS = {group_size};
+    constexpr int BITS = {bits};
+    constexpr int VPT = {vpt};
+    constexpr int BPT = {bpt};
+    constexpr int BLK = {blk};
+    constexpr int STEP = {step};
+
+    int IN_D = int(x_shape[1]);
+    int OUT_D = int(w_shape[0]);
+
+    uint tid_y = threadgroup_position_in_grid.y;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint sl = thread_index_in_simdgroup;
+
+    size_t in_w = (size_t(IN_D) * BITS) / 8;
+    int in_g = IN_D / GS;
+    int out_row = (int)tid_y * 8 + (int)sg * 4;
+    if (out_row >= OUT_D) return;
+    int last_row = min(3, OUT_D - 1 - out_row);
+
+    auto ws = _as_u8(w) + (size_t)out_row * in_w + sl * BPT;
+    auto sp = scales + (size_t)out_row * in_g + sl / STEP;
+    auto bp = biases + (size_t)out_row * in_g + sl / STEP;
+
+    float res[R][4];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {{
+        #pragma unroll
+        for (int row = 0; row < 4; ++row) {{
+            res[r][row] = 0.0f;
+        }}
+    }}
+
+    float x_th[R][VPT];
+    float sum_x[R];
+    for (int k = 0; k < IN_D; k += BLK) {{
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {{
+            auto xr = x + (size_t)r * IN_D + k + sl * VPT;
+            {load_code}
+        }}
+
+        #pragma unroll
+        for (int row = 0; row < 4; ++row) {{
+            int src_r = min(row, last_row);
+            auto wl = ws + (size_t)src_r * in_w;
+            float sv = float(*(sp + (size_t)src_r * in_g));
+            float bv = float(*(bp + (size_t)src_r * in_g));
+            float acc[R];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+            {unpack_code}
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {{
+                res[r][row] += sv * acc[r] + sum_x[r] * bv;
+            }}
+        }}
+        ws += (size_t(BLK) * BITS) / 8;
+        sp += BLK / GS;
+        bp += BLK / GS;
+    }}
+
+    #pragma unroll
+    for (int row = 0; row < 4; ++row) {{
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {{
+            float v = simd_sum(res[r][row]);
+            if (sl == 0 && row <= last_row) {{
+                out[(size_t)r * OUT_D + out_row + row] = bfloat(v);
+            }}
+        }}
+    }}
+    """
+    kern = mx.fast.metal_kernel(
+        name=f"g4_multi_qmv356_r{n_rows}_g{group_size}_b{bits}_v{vpt}",
+        input_names=["w", "scales", "biases", "x"],
+        output_names=["out"],
+        header=_ADDRSPACE_CAST_HEADER,
+        source=src,
+    )
+    _MULTI_ROW_QMV_356_KERNELS[key] = kern
+    return kern
+
+
 def try_multi_row_qmv_exact_bf16(
     x_3d: mx.array,
     weight: mx.array,
@@ -538,15 +759,38 @@ def try_multi_row_qmv_exact_bf16(
     """Try the Metal-only affine kernel for 2 to 16 rows, or return None."""
     if x_3d.ndim != 3 or x_3d.dtype != mx.bfloat16 or scales.dtype != mx.bfloat16 or biases.dtype != mx.bfloat16:
         return None
-    if bits not in (2, 4, 8) or group_size not in (32, 64, 128):
+    if bits not in (2, 3, 4, 5, 6, 8) or group_size not in (32, 64, 128):
         return None
     bsz, seq_len, in_d = (int(d) for d in x_3d.shape)
     n_rows = bsz * seq_len
     if not (2 <= n_rows <= 16):
         return None
     out_d = int(weight.shape[0])
+    if out_d < 1 or in_d < group_size or in_d % group_size != 0:
+        return None
+
+    if bits in (3, 5, 6):
+        if int(weight.shape[1]) * 32 != in_d * bits or in_d % 256 != 0:
+            return None
+        vpt_fast = 16 if bits in (3, 5) else 8
+        blk_fast = vpt_fast * 32
+        if in_d % blk_fast == 0 and out_d >= 8 and group_size >= vpt_fast:
+            vpt = vpt_fast
+        else:
+            vpt = 8
+        kern = _get_multi_row_qmv_356_kernel(n_rows, group_size, bits, vpt)
+        x_contig = mx.contiguous(x_3d).reshape(n_rows, in_d)
+        ny = (out_d + 7) // 8
+        return kern(
+            inputs=[weight, scales, biases, x_contig],
+            output_shapes=[(bsz, seq_len, out_d)],
+            output_dtypes=[mx.bfloat16],
+            grid=(32, ny * 2, 1),
+            threadgroup=(32, 2, 1),
+        )[0]
+
     pf = 32 // bits
-    if in_d < group_size or in_d % group_size != 0 or int(weight.shape[1]) * pf != in_d:
+    if int(weight.shape[1]) * pf != in_d:
         return None
 
     ppt_fast = 1 if bits <= 2 else 2
@@ -700,9 +944,8 @@ def multi_row_qmv_exact_bf16(
 ) -> mx.array | None:
     """Project BF16 rows with affine weights, keeping single-row MLX rounding.
 
-    Reuse weights across rows on Metal for supported 2-, 4-, and 8-bit shapes.
-    On CPU or for other MLX-supported configurations (including 6-bit), run
-    one native quantized matmul per row.
+    Reuse weights across rows on Metal for supported 2-, 3-, 4-, 5-, 6-, and 8-bit shapes.
+    On CPU or for other MLX-supported configurations, run one native quantized matmul per row.
     """
     if x_3d.ndim != 3 or x_3d.dtype != mx.bfloat16 or scales.dtype != mx.bfloat16 or biases.dtype != mx.bfloat16:
         return None

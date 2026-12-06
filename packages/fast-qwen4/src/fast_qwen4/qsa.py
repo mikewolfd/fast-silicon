@@ -885,7 +885,11 @@ class Qwen4SparseAttention(nn.Module):
                 k_group_size=cache.group_size,
                 v_group_size=cache.group_size,
             )
-        if self._force_fused and mx.default_device() == mx.gpu:
+        if (
+            self._force_fused
+            and mx.default_device() == mx.gpu
+            and int(q.shape[2]) * (int(q.shape[1]) // int(k.shape[1])) <= 32
+        ):
             return mx.fast.scaled_dot_product_attention(
                 q, k, v, scale=self.scale, mask=mask, force_fused=True
             )
@@ -1179,12 +1183,23 @@ class Qwen4SparseAttention(nn.Module):
         if exact and b == 1 and t > 1 and cache is not None and not is_ragged:
             if cache.compress_ratio != ratio:
                 raise ValueError("QSA cache compression ratio differs from the indexer")
-            # Ordered singleton causal attention within one layer visit: guarantees 0.0 ULP
-            # identity with sequential singleton decode across dense/sparse (2,052) and Q8 KV.
+            # Append all T keys/values and newly completed pooled blocks once (0.0 ULP
+            # identical to per-token appends), then run ordered singleton causal attention
+            # per query row to preserve 0.0 ULP identity across dense/sparse and Q8 KV.
             step_outs = []
             slot_tuple = (slots[0],)
             slot_pad = padding[0]
             slot_pad_arr = mx.array([slot_pad], dtype=mx.int32)
+            start_0 = starts[0]
+            cache.append(
+                k,
+                v,
+                ik,
+                position_ids=positions,
+                indexer=self.indexer,
+                slot_ids=slot_tuple,
+            )
+            q_cast = q.astype(cache.dtype)
             for j in range(t):
                 pos_j = (
                     positions[..., j : j + 1]
@@ -1192,20 +1207,9 @@ class Qwen4SparseAttention(nn.Module):
                     else positions[:, j : j + 1]
                 )
                 col_j = columns[:, j : j + 1]
-                k_j = k[:, j : j + 1]
-                v_j = v[:, j : j + 1]
-                ik_j = ik[:, j : j + 1]
-                q_j = q[:, :, j : j + 1, :].astype(cache.dtype)
+                q_j = q_cast[:, :, j : j + 1, :]
                 iq_j = iq[:, j : j + 1]
-                cache.append(
-                    k_j,
-                    v_j,
-                    ik_j,
-                    position_ids=pos_j,
-                    indexer=self.indexer,
-                    slot_ids=slot_tuple,
-                )
-                end_j = cache.offsets[slots[0]]
+                end_j = start_0 + j + 1
                 comp_j = max(end_j - slot_pad, 0) // ratio
                 mask_j = (
                     None
