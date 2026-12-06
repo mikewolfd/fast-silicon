@@ -16,6 +16,12 @@ import mlx.core as mx
 
 _MULTI_ROW_QMV_KERNELS: dict[tuple[int, int, int, int, int, str], Any] = {}
 _MULTI_ROW_GEMV_KERNELS: dict[tuple[int, int, int], Any] = {}
+_ADDRSPACE_CAST_HEADER = """
+inline const device uint8_t* _as_u8(const device uint32_t* p) { return (const device uint8_t*)p; }
+inline const constant uint8_t* _as_u8(const constant uint32_t* p) { return (const constant uint8_t*)p; }
+inline const device uint16_t* _as_u16(const device uint8_t* p) { return (const device uint16_t*)p; }
+inline const constant uint16_t* _as_u16(const constant uint8_t* p) { return (const constant uint16_t*)p; }
+"""
 
 
 def _get_multi_row_qmv_kernel(
@@ -46,15 +52,15 @@ def _get_multi_row_qmv_kernel(
     int in_g = IN_D / GS;
     int out_row = (int)tid_y * 64 + (int)q_gid;
 
-    const device uint32_t* wp = w + (size_t)out_row * in_w + q_lid * PPT;
-    const device bfloat* sp = scales + (size_t)out_row * in_g + q_lid / STEP;
-    const device bfloat* bp = biases + (size_t)out_row * in_g + q_lid / STEP;
+    auto wp = w + (size_t)out_row * in_w + q_lid * PPT;
+    auto sp = scales + (size_t)out_row * in_g + q_lid / STEP;
+    auto bp = biases + (size_t)out_row * in_g + q_lid / STEP;
 
     float x_th[R][VPT];
     float sum_x[R];
     #pragma unroll
     for (int r = 0; r < R; ++r) {{
-        const device bfloat* xr = x + (size_t)r * IN_D + q_lid * VPT;
+        auto xr = x + (size_t)r * IN_D + q_lid * VPT;
         float s = 0.0f;
         if (BITS == 2) {{
             #pragma unroll
@@ -96,7 +102,7 @@ def _get_multi_row_qmv_kernel(
     #pragma unroll
     for (int row = 0; row < 8; ++row) {{
         if (row * 8 + out_row < OUT_D) {{
-            const device uint8_t* wl = (const device uint8_t*)(wp + (size_t)row * in_w * 8);
+            auto wl = _as_u8(wp + (size_t)row * in_w * 8);
             float sv = float(*(sp + (size_t)row * in_g * 8));
             float bv = float(*(bp + (size_t)row * in_g * 8));
             if (BITS == 2) {{
@@ -117,7 +123,7 @@ def _get_multi_row_qmv_kernel(
                     res[r][row] += sv * acc + sum_x[r] * bv;
                 }}
             }} else if (BITS == 4) {{
-                const device uint16_t* ws16 = (const device uint16_t*)wl;
+                auto ws16 = _as_u16(wl);
                 uint16_t w_reg[VPT / 4];
                 #pragma unroll
                 for (int i = 0; i < VPT / 4; ++i) w_reg[i] = ws16[i];
@@ -187,9 +193,9 @@ def _get_multi_row_qmv_kernel(
     if (out_row >= OUT_D) return;
     int last_row = min(3, OUT_D - 1 - out_row);
 
-    const device uint8_t* ws = (const device uint8_t*)w + (size_t)out_row * in_w + sl * PPT * 4;
-    const device bfloat* sp = scales + (size_t)out_row * in_g + sl / STEP;
-    const device bfloat* bp = biases + (size_t)out_row * in_g + sl / STEP;
+    auto ws = _as_u8(w) + (size_t)out_row * in_w + sl * PPT * 4;
+    auto sp = scales + (size_t)out_row * in_g + sl / STEP;
+    auto bp = biases + (size_t)out_row * in_g + sl / STEP;
 
     float res[R][4];
     #pragma unroll
@@ -205,7 +211,7 @@ def _get_multi_row_qmv_kernel(
     for (int k = 0; k < IN_D; k += BLK) {{
         #pragma unroll
         for (int r = 0; r < R; ++r) {{
-            const device bfloat* xr = x + (size_t)r * IN_D + k + sl * VPT;
+            auto xr = x + (size_t)r * IN_D + k + sl * VPT;
             float s = 0.0f;
             if (BITS == 2) {{
                 #pragma unroll
@@ -238,7 +244,7 @@ def _get_multi_row_qmv_kernel(
         #pragma unroll
         for (int row = 0; row < 4; ++row) {{
             int src_r = min(row, last_row);
-            const device uint8_t* wl = ws + (size_t)src_r * in_w;
+            auto wl = ws + (size_t)src_r * in_w;
             float sv = float(*(sp + (size_t)src_r * in_g));
             float bv = float(*(bp + (size_t)src_r * in_g));
             if (BITS == 2) {{
@@ -259,7 +265,7 @@ def _get_multi_row_qmv_kernel(
                     res[r][row] += sv * acc + sum_x[r] * bv;
                 }}
             }} else if (BITS == 4) {{
-                const device uint16_t* ws16 = (const device uint16_t*)wl;
+                auto ws16 = _as_u16(wl);
                 uint16_t w_reg[VPT / 4];
                 #pragma unroll
                 for (int i = 0; i < VPT / 4; ++i) w_reg[i] = ws16[i];
@@ -330,9 +336,9 @@ def _get_multi_row_qmv_kernel(
     int used_out_row = (OUT_D < 8) ? out_row : min(OUT_D - 4, out_row);
     int n_rows_tile = (OUT_D < 8) ? min(4, OUT_D - out_row) : 4;
 
-    const device uint8_t* ws = (const device uint8_t*)w + (size_t)used_out_row * in_w + sl * 4;
-    const device bfloat* sp = scales + (size_t)used_out_row * in_g + sl / STEP;
-    const device bfloat* bp = biases + (size_t)used_out_row * in_g + sl / STEP;
+    auto ws = _as_u8(w) + (size_t)used_out_row * in_w + sl * 4;
+    auto sp = scales + (size_t)used_out_row * in_g + sl / STEP;
+    auto bp = biases + (size_t)used_out_row * in_g + sl / STEP;
 
     float res[R][4];
     #pragma unroll
@@ -349,7 +355,7 @@ def _get_multi_row_qmv_kernel(
     for (; k < IN_D - BLK; k += BLK) {{
         #pragma unroll
         for (int r = 0; r < R; ++r) {{
-            const device bfloat* xr = x + (size_t)r * IN_D + k + sl * VPT;
+            auto xr = x + (size_t)r * IN_D + k + sl * VPT;
             float s = 0.0f;
             if (BITS == 2) {{
                 #pragma unroll
@@ -379,7 +385,7 @@ def _get_multi_row_qmv_kernel(
             sum_x[r] = s;
         }}
         for (int row = 0; row < n_rows_tile; ++row) {{
-            const device uint8_t* wl = ws + (size_t)row * in_w;
+            auto wl = ws + (size_t)row * in_w;
             float sv = float(*(sp + (size_t)row * in_g));
             float bv = float(*(bp + (size_t)row * in_g));
             if (BITS == 2) {{
@@ -400,7 +406,7 @@ def _get_multi_row_qmv_kernel(
                     res[r][row] += sv * acc + sum_x[r] * bv;
                 }}
             }} else if (BITS == 4) {{
-                const device uint16_t* ws16 = (const device uint16_t*)wl;
+                auto ws16 = _as_u16(wl);
                 uint16_t w_reg[VPT / 4];
                 #pragma unroll
                 for (int i = 0; i < VPT / 4; ++i) w_reg[i] = ws16[i];
@@ -440,7 +446,7 @@ def _get_multi_row_qmv_kernel(
     int remaining = clamp((int)(IN_D - k - (int)sl * VPT), 0, VPT);
     if (remaining > 0) {{
         for (int r = 0; r < R; ++r) {{
-            const device bfloat* xr = x + (size_t)r * IN_D + k + sl * VPT;
+            auto xr = x + (size_t)r * IN_D + k + sl * VPT;
             float s = 0.0f;
             if (BITS == 2) {{
                 for (int i = 0; i < remaining; i += 4) {{
@@ -468,7 +474,7 @@ def _get_multi_row_qmv_kernel(
             sum_x[r] = s;
         }}
         for (int row = 0; row < n_rows_tile; ++row) {{
-            const device uint8_t* wl = ws + (size_t)row * in_w;
+            auto wl = ws + (size_t)row * in_w;
             float sv = float(*(sp + (size_t)row * in_g));
             float bv = float(*(bp + (size_t)row * in_g));
             for (int r = 0; r < R; ++r) {{
@@ -482,7 +488,7 @@ def _get_multi_row_qmv_kernel(
                                 x_th[r][4 * i + 3] * (wb & 0xc0));
                     }}
                 }} else if (BITS == 4) {{
-                    const device uint16_t* ws16 = (const device uint16_t*)wl;
+                    auto ws16 = _as_u16(wl);
                     for (int i = 0; i < remaining / 4; ++i) {{
                         uint16_t ww = ws16[i];
                         acc += (x_th[r][4 * i] * (ww & 0x000f) +
@@ -513,6 +519,7 @@ def _get_multi_row_qmv_kernel(
         name=f"g4_multi_qmv_{variant}_r{n_rows}_i{in_d}_o{out_d}_g{group_size}_b{bits}",
         input_names=["w", "scales", "biases", "x"],
         output_names=["out"],
+        header=_ADDRSPACE_CAST_HEADER,
         source=src,
     )
     _MULTI_ROW_QMV_KERNELS[key] = kern
@@ -603,7 +610,7 @@ def try_multi_row_gemv_exact_bf16(x_3d: mx.array, weight: mx.array) -> mx.array 
     if (out_row >= OUT_D) return;
     out_row = (out_row + TM <= OUT_D) ? out_row : (OUT_D - TM);
 
-    const device bfloat* mat = w + (size_t)out_row * IN_D;
+    auto mat = w + (size_t)out_row * IN_D;
     float res[R][TM];
     #pragma unroll
     for (int r = 0; r < R; ++r) {{
@@ -618,7 +625,7 @@ def try_multi_row_gemv_exact_bf16(x_3d: mx.array, weight: mx.array) -> mx.array 
         float vc[R][TN];
         #pragma unroll
         for (int r = 0; r < R; ++r) {{
-            const device bfloat* xv = x + (size_t)r * IN_D + bn;
+            auto xv = x + (size_t)r * IN_D + bn;
             #pragma unroll
             for (int tn = 0; tn < TN; ++tn) vc[r][tn] = float(xv[tn]);
         }}

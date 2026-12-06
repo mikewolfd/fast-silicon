@@ -55,6 +55,7 @@ class Qwen4B1State:
     stop_ids: frozenset[int]
     loop_abort: bool
     telemetry: tuple[tuple[float, ...], ...] | None
+    think_close_id: int | None = None
 
 
 @dataclass
@@ -197,7 +198,14 @@ def continue_b1_state(engine: FastQwen4Engine, state: Qwen4B1State) -> Generatio
                 reason = "no_valid_token"
                 break
             if picked in stop_ids:
-                reason = "stop"
+                if (
+                    state.phase == "think"
+                    and state.think_close_id is not None
+                    and picked == state.think_close_id
+                ):
+                    reason = "think_close"
+                else:
+                    reason = "stop"
                 break
             if matcher is not None:
                 matcher.consume_token(picked)
@@ -240,9 +248,14 @@ class FastQwen4RollingEngine:
         refill_min: int | None = None,
         max_ff_drain: int = 8,
         tail_ff_max_b: int = 2,
+        speculative: bool | None = None,
     ) -> None:
         if engine is None or getattr(engine, "model", None) is None:
             raise ValueError("FastQwen4RollingEngine requires a live FastQwen4Engine")
+        if speculative not in (None, False, True):
+            raise ValueError(
+                f"speculative must be None, False, or True; got {speculative!r}"
+            )
         norm_gdn = normalize_gdn_state_mode(gdn_state_mode)
         if norm_gdn not in _ALLOWED_GDN_MODES:
             raise ValueError(
@@ -287,6 +300,7 @@ class FastQwen4RollingEngine:
         self.refill_min = eff_refill_min
         self.max_ff_drain = eff_max_ff_drain
         self.tail_ff_max_b = eff_tail_ff_max_b
+        self.speculative = speculative
 
         self.prefix_tree: PrefixTree | None = (
             PrefixTree(
@@ -490,6 +504,7 @@ class FastQwen4RollingEngine:
                 if slot.telemetry is not None
                 else None
             ),
+            think_close_id=slot.think_close_id,
         )
         # Release slot from rolling scheduler so source banks cannot alias extracted state.
         run.slots[slot.slot_id] = None
@@ -812,7 +827,47 @@ class FastQwen4RollingEngine:
         )
         results: list[GenerationItem | None] = [None] * n_docs
         used_slot_counts = [0] * eff_b_slots
+        mtp_tail_checked = False
         self._active_pass = run
+
+        def _maybe_b1_handoff(cur_active: list[_SlotState]) -> bool:
+            nonlocal mtp_tail_checked
+            if run.pending or len(cur_active) != 1:
+                return False
+            sole = cur_active[0]
+            if sole.ff_q or sole.pending_input is not None or sole.finished:
+                return False
+            if self._b1_handoff_fn is not None:
+                doc_idx = sole.doc_index
+                results[doc_idx] = self._b1_handoff_fn(self, sole.slot_id)
+                stats["b1_handoffs"] += 1
+                return True
+            if (
+                mtp_tail_checked
+                or self.speculative is False
+                or run.temperature > 0.0
+                or run.collect_telemetry
+                or sole.remaining_tokens <= 1
+            ):
+                return False
+            mtp_tail_checked = True
+            draft_k = self.engine._resolve_mtp_draft_k(
+                has_grammar=(sole.helper is not None),
+                speculative=self.speculative,
+            )
+            if draft_k <= 0:
+                return False
+            from .mtp import run_decode_mtp
+
+            doc_idx = sole.doc_index
+            b1_state = self.extract_b1_state(sole.slot_id)
+            results[doc_idx] = run_decode_mtp(
+                self.engine, b1_state, draft_k=draft_k
+            )
+            stats["b1_handoffs"] += 1
+            stats["b1_mtp_handoffs"] += 1
+            return True
+
         try:
             while True:
                 # 1. Admit / refill window when threshold reached.
@@ -953,20 +1008,8 @@ class FastQwen4RollingEngine:
                 if not active_slots:
                     break
 
-                # Optional boundary hook (used by `fs-5bns` B=1 handoff & tests).
-                if (
-                    self._b1_handoff_fn is not None
-                    and not run.pending
-                    and len(active_slots) == 1
-                    and not active_slots[0].ff_q
-                    and active_slots[0].pending_input is None
-                    and not active_slots[0].finished
-                ):
-                    sole = active_slots[0]
-                    doc_idx = sole.doc_index
-                    item = self._b1_handoff_fn(self, sole.slot_id)
-                    results[doc_idx] = item
-                    stats["b1_handoffs"] += 1
+                # Boundary handoff when finite batch drains to 1 live slot at an ordinary boundary.
+                if _maybe_b1_handoff(active_slots):
                     break
 
                 # 2. Decide: harvest mid-decode forced tokens for ready slots.
@@ -1070,18 +1113,7 @@ class FastQwen4RollingEngine:
                     active_slots = [slot for slot in run.slots if slot is not None]
                     if not active_slots:
                         continue
-                    if (
-                        self._b1_handoff_fn is not None
-                        and not run.pending
-                        and len(active_slots) == 1
-                        and not active_slots[0].ff_q
-                        and active_slots[0].pending_input is None
-                        and not active_slots[0].finished
-                    ):
-                        sole = active_slots[0]
-                        doc_idx = sole.doc_index
-                        results[doc_idx] = self._b1_handoff_fn(self, sole.slot_id)
-                        stats["b1_handoffs"] += 1
+                    if _maybe_b1_handoff(active_slots):
                         break
 
                 # 3. Sample for slots that need a prediction (skip mixer & head if M_samp == 0).
@@ -1376,6 +1408,7 @@ class FastQwen4RollingEngine:
             "prefix_publish_rejected": 0,
             "thinking_passes": 0,
             "b1_handoffs": 0,
+            "b1_mtp_handoffs": 0,
         }
         if n_docs == 0:
             stats["ple_cache"] = self.ple_cache_stats()

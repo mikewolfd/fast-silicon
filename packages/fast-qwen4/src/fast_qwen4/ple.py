@@ -495,6 +495,8 @@ class DiskBackedShardedEmbedding:
     keeps just the selected table's packed/dense bytes in CPU memory.
     """
 
+    is_device_readable: bool = False
+
     def __init__(
         self,
         source,
@@ -1073,6 +1075,56 @@ class PLESnapshot:
         return self.conv.nbytes + self.prev_tokens.nbytes
 
 
+class _PLESpeculativeState:
+    """Per-round speculative PLE transaction wrapping `PLESnapshot` for exact `0..T` commit/rollback."""
+
+    def __init__(self, state: "PLEState", pre_snapshot: PLESnapshot, *, slot_id: int = 0) -> None:
+        self.state = state
+        self.pre_snapshot = pre_snapshot
+        self.slot_id = int(slot_id)
+        self.state_len = int(pre_snapshot.conv.shape[1])
+        self.context_len = int(pre_snapshot.prev_tokens.shape[1])
+        self.window: mx.array | None = None
+
+    def set_window(self, window: mx.array) -> None:
+        self.window = window
+
+    def commit(self, keep_count: int, token_ids_prefix) -> None:
+        c = int(keep_count)
+        if c < 0:
+            raise ValueError("keep_count must be nonnegative")
+        if c == 0:
+            self.rollback()
+            return
+        if self.window is None:
+            raise RuntimeError("PLE speculative convolution window was not recorded")
+        n = self.state_len
+        if c + n > int(self.window.shape[1]):
+            raise ValueError(
+                f"PLE commit keep_count={c} exceeds recorded window length {int(self.window.shape[1]) - n}"
+            )
+        if n > 0:
+            next_conv = mx.contiguous(self.window[:, c : c + n, :])
+            if self.state.conv.shape[0] == 1 and self.slot_id == 0:
+                self.state.conv = next_conv
+            else:
+                self.state.conv[mx.array([self.slot_id], dtype=mx.int32)] = next_conv
+        prefix = _host_ints(token_ids_prefix).reshape(-1)
+        if prefix.size < c:
+            raise ValueError("token_ids_prefix shorter than keep_count")
+        if self.context_len > 0:
+            hist = np.concatenate(
+                [self.pre_snapshot.prev_tokens[0], prefix[:c]], axis=0
+            )
+            self.state.prev_tokens[self.slot_id] = hist[-self.context_len :]
+
+    def rollback(self) -> None:
+        if self.state.conv.shape[0] == 1 and self.slot_id == 0:
+            self.state.restore(self.pre_snapshot)
+        else:
+            self.state.restore(self.pre_snapshot, slot_ids=(self.slot_id,))
+
+
 class PLEState:
     """Short convolution window and CPU token history for each live slot."""
 
@@ -1313,7 +1365,15 @@ class Qwen4PLELayer(nn.Module):
 
     fuse = pack
 
-    def _short_conv(self, x, state=None, slot_ids=None, valid_lengths=None):
+    def _short_conv(
+        self,
+        x,
+        state=None,
+        slot_ids=None,
+        valid_lengths=None,
+        *,
+        spec_window_out=None,
+    ):
         batch, t_len, channels = x.shape
         n = self.short_conv_state_len
         if state is None:
@@ -1330,6 +1390,8 @@ class Qwen4PLELayer(nn.Module):
                 idx = mx.array(slots, dtype=mx.int32)
                 previous = state.conv[idx]
         window = mx.concatenate([previous, x], axis=1)
+        if spec_window_out is not None:
+            spec_window_out.set_window(window)
         if state is not None and n:
             if valid_lengths is None or all(val == t_len for val in valid_lengths):
                 next_conv = window[:, -n:]
@@ -1358,6 +1420,8 @@ class Qwen4PLELayer(nn.Module):
         *,
         slot_ids=None,
         valid_lengths=None,
+        exact=False,
+        spec_window_out=None,
     ):
         b, t, _ = hidden_states.shape
         if valid_lengths is not None:
@@ -1401,7 +1465,7 @@ class Qwen4PLELayer(nn.Module):
             v_mask = None
 
         shape = (*hidden_states.shape[:-1], self.hc_count, self.hidden_size)
-        projected = _project(embeddings, self._projections(), self._packed)
+        projected = _project(embeddings, self._projections(), self._packed, exact=exact)
         keys = self.norm_key(projected["key"]).reshape(shape)
         queries = self.norm_query(hidden_states).reshape(shape)
         gate = mx.sum(keys * queries, axis=-1, keepdims=True) / math.sqrt(
@@ -1423,7 +1487,13 @@ class Qwen4PLELayer(nn.Module):
         if eff_mask is not None:
             gated = mx.where(eff_mask[..., None], gated, 0)
             normed = mx.where(eff_mask[..., None], normed, 0)
-        conv_out = self._short_conv(normed, state, slot_ids, valid_lengths=lens)
+        conv_out = self._short_conv(
+            normed,
+            state,
+            slot_ids,
+            valid_lengths=lens,
+            spec_window_out=spec_window_out,
+        )
         if v_mask is not None:
             conv_out = mx.where(v_mask[..., None], conv_out, 0)
         return gated + conv_out

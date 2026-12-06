@@ -18,6 +18,7 @@ from fast_shared.grammar import (
 )
 from fast_shared.hw_check import host_phys_memory_bytes
 
+from ._checkpoint import MTPWeightsMissingError, load_qwen4_mtp
 from ._head import _logit_tile
 from .chat import THINK_O, Qwen4ChatEncoder
 from .grammar import Qwen4GrammarHelper
@@ -145,10 +146,15 @@ class FastQwen4Engine:
         prefill_chunk_size=512,
         gdn_state_mode="fp32",
         kv_mode="bf16",
+        load_mtp="auto",
         **load_options,
     ):
         if prefill_chunk_size < 1:
             raise ValueError("prefill_chunk_size must be positive")
+        if load_mtp not in ("auto", False, True):
+            raise ValueError(
+                f"load_mtp must be 'auto', False, or True; got {load_mtp!r}"
+            )
         self._lock = RLock()
         self._limits = Qwen4MemoryLimits()
         self._closed = False
@@ -156,6 +162,10 @@ class FastQwen4Engine:
         self.prefill_chunk_size = prefill_chunk_size
         self.gdn_state_mode = gdn_state_mode
         self.kv_mode = kv_mode
+        self._load_mtp_policy = load_mtp
+        self._mtp_unavailable = False
+        self._model_dir = None
+        self.last_mtp_stats = None
         self._limits.__enter__()
         try:
             if model is None:
@@ -163,6 +173,7 @@ class FastQwen4Engine:
                 directory = paths.resolve_model_dir(
                     model_dir, local_files_only=local_files_only
                 )
+                self._model_dir = directory
                 tokenizer = tokenizer or Qwen4Tokenizer(directory)
                 if vocab_out not in (None, "full", "off"):
                     load_options["vocab_remapper"] = Qwen4VocabRemapper(
@@ -174,7 +185,11 @@ class FastQwen4Engine:
                 load_options.setdefault(
                     "active_vocab_size", tokenizer.mapped_vocab_size
                 )
+                # Defer MTP tensor loading until the first eligible B=1 request.
+                load_options["load_mtp"] = False
                 model = load_qwen4_model(directory, **load_options)
+            else:
+                self._model_dir = getattr(model, "_model_dir", None)
             self.model = model
             if tokenizer is None:
                 raise ValueError(
@@ -222,6 +237,66 @@ class FastQwen4Engine:
                 finally:
                     self._limits.__exit__(None, None, None)
 
+    def ensure_mtp_loaded(self, *, required: bool | None = None) -> bool:
+        """Lazily load `mtp.*` tensors on the first eligible `B == 1` request."""
+        with self._lock:
+            if self._closed or self.model is None:
+                raise RuntimeError("Qwen4 engine is closed")
+            if self._load_mtp_policy is False:
+                if required:
+                    raise RuntimeError("MTP loading is prohibited (load_mtp=False)")
+                return False
+            if self.model.mtp is not None:
+                return True
+            need = (self._load_mtp_policy is True) if required is None else bool(required)
+            if self._mtp_unavailable and not need:
+                return False
+            if self._model_dir is None:
+                self._mtp_unavailable = True
+                if need:
+                    raise MTPWeightsMissingError(
+                        "MTP required but prebuilt model has no mtp module or checkpoint directory"
+                    )
+                return False
+            try:
+                load_qwen4_mtp(
+                    self.model,
+                    self._model_dir,
+                    fp32_router=bool(getattr(self.model, "_fp32_router", False)),
+                )
+            except MTPWeightsMissingError:
+                self._mtp_unavailable = True
+                if need:
+                    raise
+                return False
+            return True
+
+    def _resolve_mtp_draft_k(
+        self,
+        *,
+        has_grammar: bool,
+        speculative: bool | None,
+    ) -> int:
+        """Resolve B=1 draft depth `K` and lazily load MTP only when eligible."""
+        if speculative is False:
+            return 0
+        if self._load_mtp_policy is False:
+            if speculative is True:
+                raise RuntimeError("speculative=True conflicts with load_mtp=False")
+            return 0
+        from .mtp import recommended_mtp_draft_k
+
+        chip_k = recommended_mtp_draft_k(1, has_grammar=has_grammar)
+        if chip_k < 1:
+            if speculative is True:
+                chip_k = 3 if has_grammar else 4
+            else:
+                return 0
+        required = bool(self._load_mtp_policy is True or speculative is True)
+        if not self.ensure_mtp_loaded(required=required):
+            return 0
+        return chip_k
+
     def _forward(self, tokens, cache, precomputed=None):
         inputs = mx.array(tokens, dtype=mx.int32)
         hidden = self.model.forward_hidden(
@@ -257,6 +332,60 @@ class FastQwen4Engine:
                     _, embeds[i], cache.ple_states[i].prev_tokens = next(plan)
                 hidden = self._forward(tokens[:, sl], cache, embeds)
             return hidden
+
+    def _prefill_with_streams(self, ids, cache, mtp_tracker):
+        """Prefill target cache chunkwise while warming MTP with shifted `(tok[i+1], stream[i])` pairs."""
+        tokens = np.asarray([ids], dtype=np.int32)
+        size = self.prefill_chunk_size
+        prev_stream = None
+        mtp_pos = 0
+        with ExitStack() as stack:
+            plans = {
+                i: iter(
+                    stack.enter_context(
+                        PrefillPLEPrefetcher(
+                            table,
+                            tokens,
+                            cache.ple_states[i].prev_tokens,
+                            chunk_size=size,
+                        )
+                    )
+                )
+                for i, table in self.model.ple_embeddings.items()
+            }
+            for start in range(0, len(ids), size):
+                stop = min(start + size, len(ids))
+                sl = slice(start, stop)
+                embeds = {}
+                for i, plan in plans.items():
+                    _, embeds[i], cache.ple_states[i].prev_tokens = next(plan)
+                chunk_np = tokens[:, sl]
+                _, streams_chunk = self.model.forward_hidden(
+                    mx.array(chunk_np, dtype=mx.int32),
+                    cache,
+                    host_token_ids=chunk_np,
+                    ple_embeds_override=embeds,
+                    return_streams=True,
+                )
+                chunk_ids = ids[start:stop]
+                w = len(chunk_ids)
+                if prev_stream is not None:
+                    warm_streams = (
+                        prev_stream
+                        if w == 1
+                        else mx.concatenate(
+                            [prev_stream, streams_chunk[:, :-1, :]], axis=1
+                        )
+                    )
+                    mtp_tracker.warm_chunk(chunk_ids, warm_streams, mtp_pos)
+                    mtp_pos += w
+                elif w > 1:
+                    mtp_tracker.warm_chunk(
+                        chunk_ids[1:], streams_chunk[:, :-1, :], mtp_pos
+                    )
+                    mtp_pos += w - 1
+                prev_stream = streams_chunk[:, -1:, :]
+            return prev_stream
 
     def _decode(self, token_id, cache):
         # PLEState hashes original IDs and maintains the previous two tokens.
@@ -307,6 +436,8 @@ class FastQwen4Engine:
                     mx.async_eval(idx)
             else:
                 mx.async_eval(logits)
+        elif scored_argmax is not None and temperature == 0 and not telemetry:
+            precomputed_argmax = int(scored_argmax)
         elif temperature == 0:
             result = self.model.lm_head_argmax(
                 row, telemetry=telemetry, valid_mask=mask
@@ -428,6 +559,7 @@ class FastQwen4Engine:
         whitespace_flexible=None,
         collect_telemetry=False,
         loop_abort=True,
+        speculative=None,
     ):
         """Generate from raw text or original token IDs. Chat applies the chat template."""
         if (
@@ -437,9 +569,14 @@ class FastQwen4Engine:
             or not 0 < top_p <= 1
         ):
             raise ValueError("Invalid generation limits or sampling parameters")
+        if speculative not in (None, False, True):
+            raise ValueError(
+                f"speculative must be None, False, or True; got {speculative!r}"
+            )
         with self._lock:
             if self._closed:
                 raise RuntimeError("Qwen4 engine is closed")
+            self.last_mtp_stats = None
             tokens = (
                 self.tokenizer.encode(prompt)
                 if isinstance(prompt, str)
@@ -468,6 +605,64 @@ class FastQwen4Engine:
                     raise ValueError(
                         "Prompt and generation budget exceed the configured context"
                     )
+                if (
+                    speculative is not False
+                    and temperature == 0
+                    and not collect_telemetry
+                    and (max_tokens - len(output)) > 1
+                ):
+                    draft_k = self._resolve_mtp_draft_k(
+                        has_grammar=(helper is not None),
+                        speculative=speculative,
+                    )
+                    if draft_k > 0:
+                        from .mtp import (
+                            MAX_MTP_DRAFT_K,
+                            _MtpDraftTracker,
+                            run_decode_mtp,
+                        )
+                        from .rolling import Qwen4B1State
+
+                        cache = self.model.make_cache(
+                            cap,
+                            gdn_state_mode=self.gdn_state_mode,
+                            kv_mode=self.kv_mode,
+                        )
+                        prompt_in = tokens + output
+                        mtp_tracker = _MtpDraftTracker(
+                            self.model, cap + MAX_MTP_DRAFT_K + 4
+                        )
+                        last_streams = self._prefill_with_streams(
+                            prompt_in, cache, mtp_tracker
+                        )
+                        b1_state = Qwen4B1State(
+                            doc_index=0,
+                            phase="answer",
+                            cache=cache,
+                            next_position=len(prompt_in),
+                            last_streams=last_streams,
+                            context_ids=tuple(prompt_in),
+                            output_ids=tuple(output),
+                            remaining_tokens=max_tokens - len(output),
+                            grammar=helper,
+                            matcher=matcher,
+                            rng=np.random.default_rng(seed),
+                            temperature=0.0,
+                            top_p=float(top_p),
+                            stop_ids=(
+                                self.stop_ids
+                                if helper is None
+                                else frozenset((helper.eos_token_id,))
+                            ),
+                            loop_abort=bool(loop_abort),
+                            telemetry=None,
+                        )
+                        return run_decode_mtp(
+                            self,
+                            b1_state,
+                            draft_k=draft_k,
+                            mtp_tracker=mtp_tracker,
+                        )
                 cache = self.model.make_cache(
                     cap, gdn_state_mode=self.gdn_state_mode, kv_mode=self.kv_mode
                 )
@@ -551,7 +746,8 @@ class FastQwen4Engine:
                     elif len(output) < max_tokens:
                         hidden = self._decode(picked, cache)
             if (
-                matcher is not None
+                reason == "length"
+                and matcher is not None
                 and matcher.is_accepting()
                 and len(output) >= len(helper.upfront_ff)
             ):

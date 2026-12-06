@@ -8,6 +8,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from fast_shared.exact_linear_kernels import multi_row_gemv_exact_bf16
 from fast_shared.gdn_kernels import (
     GDN_BLK32_STATE_MODES,
     RMSNormGated,
@@ -20,16 +21,23 @@ from fast_shared.gdn_kernels import (
 )
 
 from . import _decode_kernels as b1
-from ._head import ACTIVE_VOCAB_SIZE, ColdLMHead, HeadRows, _argmax_bf16_single_pass
+from ._head import (
+    ACTIVE_VOCAB_SIZE,
+    ColdLMHead,
+    HeadRows,
+    _argmax_bf16_single_pass,
+    lm_head_argmax_rows,
+)
 from .hc import (
     Qwen4GatedResidual,
     Qwen4RMSNorm,
+    _exact_linear,
     _linear_rows,
     _pack_into,
     _project,
     hc_write,
 )
-from .ple import PLEState, _slot_ids
+from .ple import PLEState, _PLESpeculativeState, _slot_ids
 from .qsa import BatchQSAKVCache, Qwen4SparseAttention, _detach_copy, _valid_lengths
 
 
@@ -438,10 +446,90 @@ class Qwen4GatedDeltaNet(nn.Module):
         valid_lengths=None,
         fast_b1=False,
         exact=None,
+        exact_verify=False,
+        gdn_sink=None,
     ):
         b, t, _ = x.shape
         if t == 0:
             return x
+        if exact_verify:
+            if b != 1 or not (1 <= t <= 5):
+                raise ValueError(
+                    f"GDN exact_verify requires B == 1 and 1 <= T <= 5; got {(b, t)}"
+                )
+            if isinstance(cache, RollingDeltaSlotCache):
+                raise ValueError("GDN exact_verify requires DeltaSlotCache, not RollingDeltaSlotCache")
+            p = _project(x, self._projections(), self._packed, exact=True)
+            orig_conv = None if cache is None else cache.conv_state
+            orig_rec = None if cache is None else cache.rec_state
+            conv_cur = (
+                mx.zeros((1, self.kernel_size - 1, self.channels), dtype=p["qkv"].dtype)
+                if orig_conv is None
+                else orig_conv
+            )
+            rec_cur = orig_rec
+            eff_mode = "fp32" if cache is None else self.state_mode(cache.state_mode)
+            prefix_states = [(orig_conv, orig_rec)]
+            y_parts = []
+            for j in range(t):
+                p_j = {name: val[:, j : j + 1, :] for name, val in p.items()}
+                if self.dk == self.dv:
+                    conv_w, alog, dtb = self._pre_params(p_j["qkv"].dtype)
+                    q_j, k_j, v_j, g_j, beta_j, tail_j = fused_gdn_pre_recurrence(
+                        p_j["qkv"],
+                        conv_cur,
+                        _batch_slots(1),
+                        conv_w,
+                        p_j["a"],
+                        p_j["b"],
+                        alog,
+                        dtb,
+                        hk=self.hk,
+                        hv=self.hv,
+                        head_dim=self.dk,
+                        inv_scale=self.dk**-0.5,
+                        rms_eps=1e-6 / self.dk,
+                        valid_lengths=None,
+                        bf16_exact=True,
+                        conv_w_contiguous=True,
+                    )
+                else:
+                    q_j, k_j, v_j, g_j, beta_j, tail_j = self._unequal_heads(
+                        p_j, conv_cur, None
+                    )
+                y_j, rec_cur = gdn_delta_update(
+                    q_j,
+                    k_j,
+                    v_j,
+                    g_j,
+                    beta_j,
+                    rec_cur,
+                    state_mode=eff_mode,
+                    exact_order=True,
+                )
+                conv_cur = tail_j
+                prefix_states.append((conv_cur, rec_cur))
+                y_parts.append(y_j)
+            if cache is not None:
+                cache.conv_state, cache.rec_state = conv_cur, rec_cur
+            if gdn_sink is not None:
+                gdn_sink[self.layer_idx] = prefix_states
+            y = y_parts[0] if t == 1 else mx.concatenate(y_parts, axis=1)
+            z = p["z"].reshape(y.shape)
+            if (
+                y.dtype == mx.bfloat16
+                and z.dtype == mx.bfloat16
+                and self.hv == 32
+                and self.dv == 128
+                and self.norm.activation == "sigmoid"
+                and self.norm.bf16_exact
+                and mx.default_device() == mx.gpu
+                and mx.metal.is_available()
+            ):
+                normed = b1.gdn_rms_gate(y, z, self.norm)
+            else:
+                normed = self.norm(y, z)
+            return _exact_linear(self.out_proj, normed.reshape(1, t, -1))
         if isinstance(cache, RollingDeltaSlotCache):
             slots = _slot_ids(slot_ids, b, cache.b_slots)
             eff_lengths = _valid_lengths(valid_lengths, b, t, active_mask)
@@ -666,8 +754,8 @@ class _SwitchGLU(nn.Module):
         down = self.down_proj(fused_swiglu(gate, up), None, rhs)
         return down, mx.argsort(order).astype(mx.uint32)
 
-    def __call__(self, x, experts):
-        if experts.size < 64:
+    def __call__(self, x, experts, *, exact=False):
+        if exact or experts.size < 64:
             gate, up = mx.split(
                 self.gate_up_proj(
                     x[:, None, None, :], None, experts, sorted_indices=False
@@ -708,9 +796,10 @@ class _SharedExpert(nn.Module):
         )
         return self
 
-    def __call__(self, x):
-        p = _project(x, self._projections(), self._packed)
-        return self.down_proj(fused_swiglu(p["gate"], p["up"]))
+    def __call__(self, x, *, exact=False):
+        p = _project(x, self._projections(), self._packed, exact=exact)
+        mid = fused_swiglu(p["gate"], p["up"])
+        return _exact_linear(self.down_proj, mid) if exact else self.down_proj(mid)
 
 
 class Qwen4SparseMoeBlock(nn.Module):
@@ -729,7 +818,7 @@ class Qwen4SparseMoeBlock(nn.Module):
         self.shared_expert.pack(release_sources=release_sources)
         return self
 
-    def route(self, x):
+    def route(self, x, *, exact=False):
         if self.fp32_router:
             weight = self.gate.weight
             if isinstance(self.gate, nn.QuantizedLinear):
@@ -742,11 +831,41 @@ class Qwen4SparseMoeBlock(nn.Module):
                     mode=self.gate.mode,
                     dtype=mx.float32,
                 )
-            logits = x.astype(mx.float32) @ weight.astype(mx.float32).T
+            w_t = weight.astype(mx.float32).T
+            if exact and x.size > x.shape[-1]:
+                flat = x.reshape(-1, x.shape[-1]).astype(mx.float32)
+                logits = mx.concatenate(
+                    [flat[j : j + 1] @ w_t for j in range(int(flat.shape[0]))],
+                    axis=0,
+                ).reshape(*x.shape[:-1], int(weight.shape[0]))
+            else:
+                logits = x.astype(mx.float32) @ w_t
         elif isinstance(self.gate, nn.QuantizedLinear):
-            logits = self.gate(x.astype(mx.bfloat16)).astype(mx.bfloat16)
+            x_bf = x.astype(mx.bfloat16)
+            logits = (
+                _exact_linear(self.gate, x_bf).astype(mx.bfloat16)
+                if exact
+                else self.gate(x_bf).astype(mx.bfloat16)
+            )
         else:
-            logits = x.astype(mx.bfloat16) @ self.gate.weight.astype(mx.bfloat16).T
+            x_bf = x.astype(mx.bfloat16)
+            w_bf = self.gate.weight.astype(mx.bfloat16)
+            if exact and x_bf.size > x_bf.shape[-1]:
+                x_3d = x_bf.reshape(1, -1, x_bf.shape[-1]) if x_bf.ndim != 3 else x_bf
+                logits_3d = multi_row_gemv_exact_bf16(x_3d, w_bf)
+                if logits_3d is not None:
+                    logits = logits_3d.reshape(*x.shape[:-1], int(w_bf.shape[0]))
+                else:
+                    flat = x_bf.reshape(-1, x_bf.shape[-1])
+                    w_t = w_bf.T
+                    logits = mx.concatenate(
+                        [flat[j : j + 1] @ w_t for j in range(int(flat.shape[0]))],
+                        axis=0,
+                    ).reshape(*x.shape[:-1], int(w_bf.shape[0]))
+            else:
+                logits = x_bf @ w_bf.T
+            if self.gate.get("bias") is not None:
+                logits = logits + self.gate.bias.astype(mx.bfloat16)
         probs = mx.softmax(logits, axis=-1, precise=True)
         indices = mx.stop_gradient(
             mx.argpartition(probs, kth=-self.top_k, axis=-1)[..., -self.top_k :]
@@ -789,7 +908,19 @@ class Qwen4SparseMoeBlock(nn.Module):
             shared_gate,
         )
 
-    def components(self, x, *, fast_b1=False):
+    def components(self, x, *, fast_b1=False, exact=False):
+        if exact:
+            x_3d = x.reshape(1, -1, x.shape[-1]) if x.ndim != 3 else x
+            indices, scores = self.route(x_3d, exact=True)
+            flat = x.reshape(-1, x.shape[-1])
+            flat_idx = indices.reshape(-1, self.top_k)
+            flat_scores = scores.reshape(-1, self.top_k)
+            y = self.switch_mlp(flat, flat_idx, exact=True)
+            shared = self.shared_expert(x_3d, exact=True).reshape(-1, x.shape[-1])
+            shared_gate = mx.sigmoid(
+                _exact_linear(self.shared_expert_gate, x_3d).reshape(-1, 1)
+            )
+            return y, flat_scores.astype(y.dtype), shared, shared_gate
         flat = x.reshape(-1, x.shape[-1])
         if fast_b1 and self._can_fast_b1_route(flat):
             logits = self.gate(flat)
@@ -805,8 +936,8 @@ class Qwen4SparseMoeBlock(nn.Module):
         shared_gate = mx.sigmoid(_linear_rows(self.shared_expert_gate, flat))
         return y, scores.astype(y.dtype), shared, shared_gate
 
-    def __call__(self, x, *, fast_b1=False):
-        y, scores, shared, shared_gate = self.components(x, fast_b1=fast_b1)
+    def __call__(self, x, *, fast_b1=False, exact=False):
+        y, scores, shared, shared_gate = self.components(x, fast_b1=fast_b1, exact=exact)
         routed = (y * scores[..., None]).sum(axis=-2)
         return (routed + shared * shared_gate).reshape(x.shape)
 
@@ -955,6 +1086,9 @@ class Qwen4DecoderLayer(nn.Module):
         active_mask=None,
         valid_lengths=None,
         exact=None,
+        exact_verify=False,
+        gdn_sink=None,
+        ple_window_out=None,
     ):
         if self.ple is not None:
             if ple_embeds_override is None:
@@ -965,8 +1099,10 @@ class Qwen4DecoderLayer(nn.Module):
                 ple_state,
                 slot_ids=slot_ids,
                 valid_lengths=valid_lengths,
+                exact=exact_verify,
+                spec_window_out=ple_window_out,
             )
-        mixed, streams, gates = self.attn_hyper_connection(hidden)
+        mixed, streams, gates = self.attn_hyper_connection(hidden, exact=exact_verify)
         if self.is_linear:
             branch = self.linear_attn(
                 mixed,
@@ -975,6 +1111,8 @@ class Qwen4DecoderLayer(nn.Module):
                 active_mask=active_mask,
                 valid_lengths=valid_lengths,
                 exact=exact,
+                exact_verify=exact_verify,
+                gdn_sink=gdn_sink,
             )
         else:
             branch = self.self_attn(
@@ -984,10 +1122,11 @@ class Qwen4DecoderLayer(nn.Module):
                 slot_ids=slot_ids,
                 active_mask=active_mask,
                 valid_lengths=valid_lengths,
+                exact=exact_verify,
             )
         hidden = hc_write(streams, branch, gates)
-        mixed, streams, gates = self.mlp_hyper_connection(hidden)
-        return hc_write(streams, self.mlp(mixed), gates)
+        mixed, streams, gates = self.mlp_hyper_connection(hidden, exact=exact_verify)
+        return hc_write(streams, self.mlp(mixed, exact=exact_verify), gates)
 
 
 def _mixer(config, *, use_combine=True):
@@ -1048,16 +1187,32 @@ class Qwen4MTPModule(nn.Module):
     def make_cache(self, capacity, batch_size=1, dtype=mx.bfloat16):
         return _qsa_cache(self.config, batch_size, capacity, dtype)
 
+    def pack(self, *, release_sources=False):
+        for layer in self.layers:
+            layer.pack(release_sources=release_sources)
+        self.hyper_connection_mixer.pack(release_sources=release_sources)
+        return self
+
     def fuse_inputs(self, token_embed, hidden_4stream):
         c = self.config
-        streams = hidden_4stream.reshape(
-            *token_embed.shape[:-1], c.hc_count * c.hidden_size
-        )
-        normed = self.pre_fc_norm_hidden(streams).reshape(
-            *streams.shape[:-1], c.hc_count, c.hidden_size
-        )
+        if token_embed.ndim != 3 or int(token_embed.shape[-1]) != c.hidden_size:
+            raise ValueError(
+                f"token_embed must have shape [B, T, {c.hidden_size}], got {token_embed.shape}"
+            )
+        b, t = int(token_embed.shape[0]), int(token_embed.shape[1])
+        expected_flat = (b, t, c.hc_count * c.hidden_size)
+        expected_split = (b, t, c.hc_count, c.hidden_size)
+        if hidden_4stream.shape == expected_flat:
+            streams = hidden_4stream
+        elif hidden_4stream.shape == expected_split:
+            streams = hidden_4stream.reshape(expected_flat)
+        else:
+            raise ValueError(
+                f"hidden_4stream must have shape {expected_flat} or {expected_split}, got {hidden_4stream.shape}"
+            )
+        normed = self.pre_fc_norm_hidden(streams).reshape(expected_split)
         emb = self.fc_embedding(self.pre_fc_norm_embedding(token_embed))
-        return (emb[..., None, :] + self.fc_hidden(normed)).reshape(streams.shape)
+        return (emb[..., None, :] + self.fc_hidden(normed)).reshape(expected_flat)
 
     def __call__(self, token_embed, hidden_4stream, cache=None, *, position_ids=None):
         h = self.layers[0](
@@ -1066,6 +1221,97 @@ class Qwen4MTPModule(nn.Module):
             position_ids=position_ids,
         )
         return self.hyper_connection_mixer(h), h
+
+
+class _MtpTargetTransaction:
+    """Atomic per-round transaction across target GDN, QSA, and PLE states."""
+
+    def __init__(
+        self,
+        cache: "Qwen4Cache",
+        seq_len: int,
+        gdn_sink: dict[int, list[tuple[mx.array | None, mx.array | tuple[mx.array, ...] | None]]],
+        qsa_saved_offsets: dict[int, tuple[BatchQSAKVCache, int]],
+        ple_spec_states: dict[int, _PLESpeculativeState],
+        *,
+        slot_id: int = 0,
+    ) -> None:
+        self.cache = cache
+        self.seq_len = int(seq_len)
+        self.gdn_sink = gdn_sink
+        self.qsa_saved_offsets = qsa_saved_offsets
+        self.ple_spec_states = ple_spec_states
+        self.slot_id = int(slot_id)
+        self._committed = False
+        self._rolled_back = False
+
+    def _commit_qsa(self, keep_count: int) -> None:
+        for layer_idx, (qsa_cache, saved_offset) in self.qsa_saved_offsets.items():
+            cur_offset = int(qsa_cache.offsets[self.slot_id])
+            drop = cur_offset - (saved_offset + keep_count)
+            if drop < 0:
+                raise RuntimeError(
+                    f"QSA layer {layer_idx} offset {cur_offset} < target {saved_offset + keep_count}"
+                )
+            if drop > 0:
+                applied = qsa_cache.trim(drop, slot_ids=(self.slot_id,))
+                applied_int = applied[0] if isinstance(applied, tuple) else int(applied)
+                if applied_int != drop:
+                    raise RuntimeError(
+                        f"QSA layer {layer_idx} trim applied {applied_int}, expected {drop}"
+                    )
+
+    def _commit_gdn(self, keep_count: int) -> None:
+        for layer_idx, states in self.gdn_sink.items():
+            conv_c, rec_c = states[keep_count]
+            layer_cache = self.cache.layers[layer_idx]
+            layer_cache.conv_state = conv_c
+            layer_cache.rec_state = rec_c
+
+    def _commit_ple(self, keep_count: int, committed_token_ids) -> None:
+        for ple_spec in self.ple_spec_states.values():
+            ple_spec.commit(keep_count, committed_token_ids)
+
+    def commit(self, keep_count: int, committed_token_ids=None) -> None:
+        if self._committed or self._rolled_back:
+            return
+        c = int(keep_count)
+        if not 0 <= c <= self.seq_len:
+            raise ValueError(f"keep_count={c} out of range [0, {self.seq_len}]")
+        if c == 0:
+            self.rollback()
+            return
+        try:
+            self._commit_qsa(c)
+            self._commit_gdn(c)
+            self._commit_ple(c, committed_token_ids)
+        except BaseException:
+            self.rollback()
+            raise
+        self._committed = True
+
+    def rollback(self) -> None:
+        if self._rolled_back:
+            return
+        for layer_idx, (qsa_cache, saved_offset) in self.qsa_saved_offsets.items():
+            cur_offset = int(qsa_cache.offsets[self.slot_id])
+            drop = cur_offset - saved_offset
+            if drop > 0:
+                applied = qsa_cache.trim(drop, slot_ids=(self.slot_id,))
+                applied_int = applied[0] if isinstance(applied, tuple) else int(applied)
+                if applied_int != drop:
+                    raise RuntimeError(
+                        f"QSA layer {layer_idx} rollback trim applied {applied_int}, expected {drop}"
+                    )
+        for layer_idx, states in self.gdn_sink.items():
+            conv_0, rec_0 = states[0]
+            layer_cache = self.cache.layers[layer_idx]
+            layer_cache.conv_state = conv_0
+            layer_cache.rec_state = rec_0
+        for ple_spec in self.ple_spec_states.values():
+            ple_spec.rollback()
+        self._committed = False
+        self._rolled_back = True
 
 
 @dataclass
@@ -1095,6 +1341,8 @@ class Qwen4LanguageModel(nn.Module):
         self._cold_lm_head = None
         self.ple_embeddings = {}
         self._fast_b1_weights = None
+        self._model_dir = None
+        self._fp32_router = bool(fp32_router)
 
     def _activation_dtype(self):
         return (
@@ -1495,6 +1743,134 @@ class Qwen4LanguageModel(nn.Module):
         )
         mixed = self.hyper_connection_mixer(hidden)
         return (mixed, hidden) if return_streams else mixed
+
+    def forward_verify_mtp(
+        self,
+        inputs: mx.array,
+        cache: Qwen4Cache,
+        *,
+        position_ids: mx.array | None = None,
+        host_token_ids=None,
+        ple_embeds_override=None,
+        ple_packed_caches=None,
+    ) -> tuple[tuple[mx.array, mx.array], mx.array, _MtpTargetTransaction]:
+        """Exact `B=1, 1 <= R <= 5` target verifier returning `((mixed, streams), am_mx, transaction)`."""
+        if inputs.ndim != 2:
+            raise ValueError(
+                f"forward_verify_mtp requires [1, T] inputs, got {inputs.shape}"
+            )
+        b, t = int(inputs.shape[0]), int(inputs.shape[1])
+        if b != 1:
+            raise ValueError(f"forward_verify_mtp requires B == 1; got B={b}")
+        if not (1 <= t <= 5):
+            raise ValueError(
+                f"forward_verify_mtp enforces 1 <= R <= 5; got R={t}"
+            )
+        if cache is None:
+            raise ValueError("forward_verify_mtp requires a live B=1 Qwen4Cache")
+        if len(cache.layers) != len(self.layers):
+            raise ValueError("cache layer count does not match model")
+
+        gdn_sink: dict[
+            int, list[tuple[mx.array | None, mx.array | tuple[mx.array, ...] | None]]
+        ] = {}
+        qsa_saved_offsets: dict[int, tuple[BatchQSAKVCache, int]] = {}
+        ple_spec_states: dict[int, _PLESpeculativeState] = {}
+
+        for i, (layer, entry) in enumerate(zip(self.layers, cache.layers)):
+            if layer.is_linear:
+                if not isinstance(entry, DeltaSlotCache):
+                    raise ValueError(
+                        "forward_verify_mtp requires DeltaSlotCache for linear layers"
+                    )
+                gdn_sink[i] = [(entry.conv_state, entry.rec_state)]
+            else:
+                if not isinstance(entry, BatchQSAKVCache) or entry.b_slots != 1:
+                    raise ValueError(
+                        "forward_verify_mtp requires B=1 BatchQSAKVCache for QSA layers"
+                    )
+                if int(entry.offsets[0]) + t > int(entry.cap):
+                    raise ValueError(
+                        f"QSA cache capacity exceeded at layer {i}: "
+                        f"offset={entry.offsets[0]} + T={t} > cap={entry.cap}"
+                    )
+                qsa_saved_offsets[i] = (entry, int(entry.offsets[0]))
+            if layer.ple is not None:
+                has_override = (
+                    isinstance(ple_embeds_override, dict) and i in ple_embeds_override
+                ) or (
+                    ple_embeds_override is not None
+                    and not isinstance(ple_embeds_override, dict)
+                )
+                if not has_override and host_token_ids is None:
+                    table = self.ple_embeddings.get(i)
+                    if table is None or not getattr(table, "is_device_readable", False):
+                        raise ValueError(
+                            "Host-backed PLE requires host_token_ids or ple_embeds_override; "
+                            "device-only verification requires a device-readable PLE backend"
+                        )
+                ple_state = cache.ple_states.get(i)
+                if ple_state is not None:
+                    ple_spec_states[i] = _PLESpeculativeState(
+                        ple_state,
+                        ple_state.snapshot(slot_ids=(0,), materialize=False),
+                        slot_id=0,
+                    )
+
+        tx = _MtpTargetTransaction(
+            cache,
+            t,
+            gdn_sink,
+            qsa_saved_offsets,
+            ple_spec_states,
+            slot_id=0,
+        )
+        try:
+            embeddings = self.embed_tokens(inputs)
+            hidden = mx.tile(embeddings, (1, 1, self.config.hc_count))
+            for i, layer in enumerate(self.layers):
+                ple_state = cache.ple_states.get(i)
+                precomputed = None
+                if layer.ple is not None:
+                    precomputed = (
+                        ple_embeds_override.get(i)
+                        if isinstance(ple_embeds_override, dict)
+                        else ple_embeds_override
+                    )
+                    if precomputed is None:
+                        table = self.ple_embeddings[i]
+                        prev_host = (
+                            ple_spec_states[i].pre_snapshot.prev_tokens
+                            if i in ple_spec_states
+                            else None
+                        )
+                        if host_token_ids is not None:
+                            p_cache = (
+                                ple_packed_caches.get(i)
+                                if isinstance(ple_packed_caches, dict)
+                                else None
+                            )
+                            precomputed = table.lookup_cpu(
+                                host_token_ids, prev_host, packed_cache=p_cache
+                            )[0]
+                        else:
+                            precomputed = table.lookup_device(inputs, prev_host)
+                hidden = layer(
+                    hidden,
+                    cache.layers[i],
+                    ple_state=ple_state,
+                    ple_embeds_override=precomputed,
+                    position_ids=position_ids,
+                    exact_verify=True,
+                    gdn_sink=gdn_sink,
+                    ple_window_out=ple_spec_states.get(i),
+                )
+            mixed = self.hyper_connection_mixer(hidden, exact=True)
+            am_mx = lm_head_argmax_rows(mixed, self.lm_head)
+            return (mixed, hidden), am_mx, tx
+        except BaseException:
+            tx.rollback()
+            raise
 
     def lm_head_slice(self, x, sample_indices=None):
         """Score active rows, or explicit original token IDs without a full matmul."""

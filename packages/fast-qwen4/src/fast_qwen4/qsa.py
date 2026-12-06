@@ -12,7 +12,7 @@ from fast_shared.kv_quant import fused_quantized_sdpa
 
 from . import _decode_kernels as b1
 from ._qsa_prefill import indexed_prefill
-from .hc import Qwen4RMSNorm, _pack_into, _project
+from .hc import Qwen4RMSNorm, _exact_linear, _pack_into, _project
 from .ple import _slot_ids
 
 _THETA = 10_000_000
@@ -984,7 +984,7 @@ class Qwen4SparseAttention(nn.Module):
         pos = cache.offsets[0]
         key_len = pos + 1
         complete = key_len // ratio
-        projected = _project(x, self._projections(), self._packed)
+        projected = _project(x, self._projections(), self._packed, exact=exact)
         pos_arr = _b1_pos_arr(pos)
         if (
             "q" in projected
@@ -1057,6 +1057,7 @@ class Qwen4SparseAttention(nn.Module):
         active_mask=None,
         valid_lengths=None,
         fast_b1=False,
+        exact=False,
     ):
         """Run causal attention. Boolean or additive masks can further restrict it."""
         b, t, _ = x.shape
@@ -1127,7 +1128,7 @@ class Qwen4SparseAttention(nn.Module):
         if mask is not None:
             mask = mask[..., :key_len]
 
-        projected = _project(x, self._projections(), self._packed)
+        projected = _project(x, self._projections(), self._packed, exact=exact)
         if (
             b == 1
             and positions.ndim == 2
@@ -1173,6 +1174,111 @@ class Qwen4SparseAttention(nn.Module):
         row_complete = [
             max(end - p, 0) // ratio for end, p in zip(row_ends, padding)
         ]
+        if exact and b == 1 and t > 1 and cache is not None and not is_ragged:
+            if cache.compress_ratio != ratio:
+                raise ValueError("QSA cache compression ratio differs from the indexer")
+            # Ordered singleton causal attention within one layer visit: guarantees 0.0 ULP
+            # identity with sequential singleton decode across dense/sparse (2,052) and Q8 KV.
+            step_outs = []
+            slot_tuple = (slots[0],)
+            slot_pad = padding[0]
+            slot_pad_arr = mx.array([slot_pad], dtype=mx.int32)
+            for j in range(t):
+                pos_j = (
+                    positions[..., j : j + 1]
+                    if positions.ndim == 3
+                    else positions[:, j : j + 1]
+                )
+                col_j = columns[:, j : j + 1]
+                k_j = k[:, j : j + 1]
+                v_j = v[:, j : j + 1]
+                ik_j = ik[:, j : j + 1]
+                q_j = q[:, :, j : j + 1, :].astype(cache.dtype)
+                iq_j = iq[:, j : j + 1]
+                cache.append(
+                    k_j,
+                    v_j,
+                    ik_j,
+                    position_ids=pos_j,
+                    indexer=self.indexer,
+                    slot_ids=slot_tuple,
+                )
+                end_j = cache.offsets[slots[0]]
+                comp_j = max(end_j - slot_pad, 0) // ratio
+                mask_j = (
+                    None
+                    if mask is None
+                    else mask[:, :, j : j + 1, :end_j]
+                )
+                if comp_j <= self.indexer.block_topk:
+                    k_dense = _map_bank(
+                        cache.k_buf,
+                        lambda bank: cache._select_rows(bank, slot_tuple, end_j).transpose(0, 2, 1, 3),
+                    )
+                    v_dense = _map_bank(
+                        cache.v_buf,
+                        lambda bank: cache._select_rows(bank, slot_tuple, end_j).transpose(0, 2, 1, 3),
+                    )
+                    if mask_j is None and slot_pad == 0:
+                        causal_j = None
+                    else:
+                        keys_ax = _steps(end_j)
+                        valid_j = (keys_ax >= slot_pad_arr[:, None, None]) & (
+                            keys_ax <= col_j[..., None]
+                        )
+                        causal_j = _boolean_and_external(valid_j[:, None], mask_j)
+                    out_j = self._sdpa(q_j, k_dense, v_dense, causal_j, cache)
+                    if isinstance(causal_j, mx.array):
+                        valid_m = (
+                            causal_j if causal_j.dtype == mx.bool_ else causal_j > -mx.inf
+                        )
+                        out_j = mx.where(mx.any(valid_m, axis=-1, keepdims=True), out_j, 0)
+                    step_outs.append(out_j.transpose(0, 2, 1, 3).reshape(1, 1, -1))
+                else:
+                    pooled_j = cache._select_rows(cache.pooled_keys, slot_tuple, comp_j)
+                    ends_j = col_j + 1
+                    sel_j = self.indexer.select(
+                        iq_j, pooled_j, pos_j, ends_j, slot_pad_arr, end_j
+                    )
+                    if (
+                        not isinstance(cache.k_buf, tuple)
+                        and end_j <= _MASKED_SDPA_MAX_KEYS
+                    ):
+                        out_j = self._masked_dense(
+                            q_j,
+                            cache.k_buf,
+                            cache.v_buf,
+                            sel_j,
+                            mask_j,
+                            cache,
+                            slot_tuple,
+                            padded=bool(slot_pad),
+                        )
+                    else:
+                        out_j = self._sparse(
+                            q_j,
+                            cache.k_buf,
+                            cache.v_buf,
+                            sel_j,
+                            mask_j,
+                            cache,
+                            slot_tuple,
+                        )
+                    step_outs.append(out_j)
+            output = mx.concatenate(step_outs, axis=1)
+            gated_out = (
+                b1.qsa_gate_b1(output, gate)
+                if (
+                    output.dtype == mx.bfloat16
+                    and gate.dtype == mx.bfloat16
+                    and output.size % 4 == 0
+                    and mx.default_device() == mx.gpu
+                    and mx.metal.is_available()
+                )
+                else output.astype(gate.dtype) * mx.sigmoid(gate)
+            )
+            return _exact_linear(self.o_proj, gated_out)
+
         if cache is not None:
             if cache.compress_ratio != ratio:
                 raise ValueError("QSA cache compression ratio differs from the indexer")
@@ -1351,16 +1457,20 @@ class Qwen4SparseAttention(nn.Module):
                 output.dtype
             )
 
-        if (
-            output.dtype == mx.bfloat16
-            and gate.dtype == mx.bfloat16
-            and output.size % 4 == 0
-            and mx.default_device() == mx.gpu
-            and mx.metal.is_available()
-        ):
-            projected_out = self.o_proj(b1.qsa_gate_b1(output, gate))
-        else:
-            projected_out = self.o_proj(output.astype(gate.dtype) * mx.sigmoid(gate))
+        gated_out = (
+            b1.qsa_gate_b1(output, gate)
+            if (
+                output.dtype == mx.bfloat16
+                and gate.dtype == mx.bfloat16
+                and output.size % 4 == 0
+                and mx.default_device() == mx.gpu
+                and mx.metal.is_available()
+            )
+            else output.astype(gate.dtype) * mx.sigmoid(gate)
+        )
+        projected_out = (
+            _exact_linear(self.o_proj, gated_out) if exact else self.o_proj(gated_out)
+        )
         if is_ragged:
             q_valid = _steps(t)[None, :] < mx.array(eff_lengths, dtype=mx.int32)[:, None]
             projected_out = mx.where(q_valid[..., None], projected_out, 0)

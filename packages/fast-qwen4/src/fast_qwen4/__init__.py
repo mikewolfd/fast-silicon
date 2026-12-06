@@ -28,6 +28,12 @@ _EXPORTS = {
     "GenerationBatchResult": "rolling",
     "Qwen4B1State": "rolling",
     "continue_b1_state": "rolling",
+    "MTPWeightsMissingError": "_checkpoint",
+    "load_qwen4_mtp": "_checkpoint",
+    "lm_head_argmax_rows": "_head",
+    "recommended_mtp_draft_k": "mtp",
+    "can_use_single_submission_mtp": "mtp",
+    "run_decode_mtp": "mtp",
 }
 __all__ = list(_EXPORTS)
 

@@ -10,7 +10,24 @@ import mlx.nn as nn
 import numpy as np
 
 from ._head import ColdLMHead, HeadRows, restore_fp8
-from .model import Qwen4Config, Qwen4LanguageModel, _ExpertProjection
+from .model import Qwen4Config, Qwen4LanguageModel, Qwen4MTPModule, _ExpertProjection
+
+
+class MTPWeightsMissingError(ValueError):
+    """Raised when a checkpoint directory has no `mtp.*` tensors at all."""
+
+
+_REQUIRED_MTP_COMPONENTS = frozenset(
+    "mtp." + key
+    for key in (
+        "pre_fc_norm_embedding",
+        "pre_fc_norm_hidden",
+        "fc_embedding",
+        "fc_hidden",
+        "hyper_connection_mixer",
+        "layers.0",
+    )
+)
 from .paths import resolve_ple_path
 from .ple import (
     DiskBackedShardedEmbedding,
@@ -376,6 +393,8 @@ def load_qwen4_model(
     config = Qwen4Config.from_model_dir(directory)
     index = _index(directory)
     model = Qwen4LanguageModel(config, load_mtp=load_mtp, fp32_router=fp32_router)
+    model._model_dir = directory
+    model._fp32_router = bool(fp32_router)
     if active_vocab_size is not None:
         if not 0 < active_vocab_size <= config.vocab_size:
             raise ValueError("active_vocab_size must fit the configured vocabulary")
@@ -436,17 +455,7 @@ def load_qwen4_model(
         if not config.tie_word_embeddings:
             required.add("lm_head")
         if load_mtp:
-            required |= {
-                "mtp." + key
-                for key in (
-                    "pre_fc_norm_embedding",
-                    "pre_fc_norm_hidden",
-                    "fc_embedding",
-                    "fc_hidden",
-                    "hyper_connection_mixer",
-                    "layers.0",
-                )
-            }
+            required |= _REQUIRED_MTP_COMPONENTS
         if missing := required - remaining.keys():
             raise ValueError(f"Missing Qwen4 checkpoint components: {sorted(missing)}")
 
@@ -485,3 +494,74 @@ def load_qwen4_model(
     except BaseException:
         model.close()
         raise
+
+
+class _MtpLoadProxy:
+    def __init__(self, config, mtp):
+        self.config = config
+        self.mtp = mtp
+
+
+def load_qwen4_mtp(model: Qwen4LanguageModel, model_dir, *, fp32_router: bool = False) -> Qwen4MTPModule:
+    """Lazily load and validate only `mtp.*` tensors from `model_dir`, publishing after completion."""
+    if model.mtp is not None:
+        return model.mtp
+    directory = Path(model_dir)
+    index = _index(directory)
+    by_shard = defaultdict(list)
+    remaining = defaultdict(int)
+    names = defaultdict(dict)
+    pending = defaultdict(dict)
+    for original, path in index.items():
+        key = _canonical(original)
+        if not key.startswith("mtp."):
+            continue
+        if match := _LAYER.match(key):
+            component = match[0][:-1]
+            field = key[match.end() :]
+        else:
+            parts = key.split(".", 2)
+            if len(parts) != 3:
+                raise ValueError(f"Malformed Qwen4 MTP tensor name: {key}")
+            component = f"{parts[0]}.{parts[1]}"
+            field = parts[2]
+        if field in names[component]:
+            raise ValueError(f"Duplicate checkpoint tensor {key}")
+        by_shard[path].append((component, field, original))
+        remaining[component] += 1
+        names[component][field] = original
+
+    if not remaining:
+        raise MTPWeightsMissingError(
+            f"No Qwen4 MTP tensors found in checkpoint directory {directory}"
+        )
+    if unknown := set(remaining.keys()) - _REQUIRED_MTP_COMPONENTS:
+        raise ValueError(f"Unrecognized Qwen4 MTP checkpoint components: {sorted(unknown)}")
+    if missing := _REQUIRED_MTP_COMPONENTS - set(remaining.keys()):
+        raise ValueError(f"Missing Qwen4 MTP checkpoint components: {sorted(missing)}")
+
+    candidate = Qwen4MTPModule(model.config, fp32_router=fp32_router)
+    proxy = _MtpLoadProxy(model.config, candidate)
+    for path, entries in sorted(by_shard.items()):
+        shard = mx.load(str(path))
+        touched = set()
+        for component, field, original in entries:
+            if original not in shard:
+                raise ValueError(f"Missing tensor {original} in shard {path}")
+            pending[component][field] = shard[original]
+            remaining[component] -= 1
+            touched.add(component)
+        del shard
+        for component in sorted(touched):
+            if remaining[component] != 0:
+                mx.eval(pending[component])  # guard: allow-eval
+                continue
+            values = pending.pop(component)
+            _complete(proxy, component, values, names[component])
+            del values
+        mx.clear_cache()
+
+    if pending:
+        raise ValueError(f"Incomplete Qwen4 MTP components: {sorted(pending)}")
+    model.mtp = candidate
+    return candidate

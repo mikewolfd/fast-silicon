@@ -378,3 +378,176 @@ def _argmax_bf16_single_pass(
     )
     summary = mx.stack((lse, entropy, best - second, mx.logsumexp(stats[:, 4])))
     return idx, mx.where(bad, mx.full_like(summary, mx.nan), summary)
+
+
+@lru_cache(maxsize=16)
+def _q6_g64_argmax_rows_kernel(n_rows: int, in_dims: int):
+    """Single-weight-pass 6-bit BF16 g64 QMV + tile argmax (`0.0 ULP` vs MLX qmv_fast).
+
+    Reads 4 six-bit codes per 3 bytes (vpt=8, step=256 = 4 g64 groups per loop step),
+    accumulates `R <= 5` rows in registers, rounds each dot to BF16 before argmax,
+    preserves lowest-index tie-breaking and NaN -> -1 sentinel, and masks odd vocab tails.
+    """
+    w_stride = (in_dims * 6) // 32
+    s_stride = in_dims // 64
+    return mx.fast.metal_kernel(
+        name=f"qwen4_q6_g64_argmax_r{n_rows}_d{in_dims}",
+        input_names=["x", "weight", "scales", "biases"],
+        output_names=["tile_winners", "tile_scores"],
+        header="""
+            inline const device uchar* _as_uchar(const device uint32_t* p) { return (const device uchar*)p; }
+            inline const constant uchar* _as_uchar(const constant uint32_t* p) { return (const constant uchar*)p; }
+        """,
+        source=f"""
+            constexpr uint R = {n_rows};
+            constexpr uint IN_D = {in_dims};
+            constexpr uint W_STRIDE = {w_stride};
+            constexpr uint S_STRIDE = {s_stride};
+            constexpr uint ROWS_PER_TILE = 64;
+            threadgroup float scores[R][ROWS_PER_TILE];
+            uint lane = thread_index_in_simdgroup;
+            uint sg = simdgroup_index_in_threadgroup;
+            uint tile = threadgroup_position_in_grid.x;
+            uint first = tile * ROWS_PER_TILE;
+            for (uint j = sg; j < ROWS_PER_TILE; j += 8) {{
+                uint row = first + j;
+                float acc[R];
+                #pragma unroll
+                for (uint r = 0; r < R; ++r) acc[r] = 0.0f;
+                if (row < ACTIVE_ROWS) {{
+                    auto w_bytes = _as_uchar(weight + (size_t)row * W_STRIDE);
+                    auto sc = scales + (size_t)row * S_STRIDE;
+                    auto bi = biases + (size_t)row * S_STRIDE;
+                    for (uint k = 0; k < IN_D; k += 256) {{
+                        uint elem = k + lane * 8;
+                        uint grp = elem / 64;
+                        float s = float(sc[grp]);
+                        float b = float(bi[grp]);
+                        uint boff0 = (elem / 4) * 3;
+                        uint v0 = uint(w_bytes[boff0]) | (uint(w_bytes[boff0 + 1]) << 8) | (uint(w_bytes[boff0 + 2]) << 16);
+                        float c0 = float(v0 & 0x3Fu);
+                        float c1 = float((v0 >> 6) & 0x3Fu);
+                        float c2 = float((v0 >> 12) & 0x3Fu);
+                        float c3 = float((v0 >> 18) & 0x3Fu);
+                        uint boff1 = boff0 + 3;
+                        uint v1 = uint(w_bytes[boff1]) | (uint(w_bytes[boff1 + 1]) << 8) | (uint(w_bytes[boff1 + 2]) << 16);
+                        float c4 = float(v1 & 0x3Fu);
+                        float c5 = float((v1 >> 6) & 0x3Fu);
+                        float c6 = float((v1 >> 12) & 0x3Fu);
+                        float c7 = float((v1 >> 18) & 0x3Fu);
+                        #pragma unroll
+                        for (uint r = 0; r < R; ++r) {{
+                            auto xr = x + (size_t)r * IN_D + elem;
+                            float x0 = float(xr[0]); float x1 = float(xr[1]);
+                            float x2 = float(xr[2]); float x3 = float(xr[3]);
+                            float x4 = float(xr[4]); float x5 = float(xr[5]);
+                            float x6 = float(xr[6]); float x7 = float(xr[7]);
+                            float dot_c = (x0 * c0 + x1 * c1 + x2 * c2 + x3 * c3)
+                                        + (x4 * c4 + x5 * c5 + x6 * c6 + x7 * c7);
+                            float sum_x = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+                            acc[r] += s * dot_c + b * sum_x;
+                        }}
+                    }}
+                }}
+                #pragma unroll
+                for (uint r = 0; r < R; ++r) {{
+                    float total = simd_sum(acc[r]);
+                    if (lane == 0) {{
+                        scores[r][j] = row < ACTIVE_ROWS ? float(bfloat(total)) : -INFINITY;
+                    }}
+                }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (thread_position_in_threadgroup.x < R) {{
+                uint r = thread_position_in_threadgroup.x;
+                uint n = (first < ACTIVE_ROWS) ? metal::min(ACTIVE_ROWS - first, ROWS_PER_TILE) : 0;
+                float best = -INFINITY;
+                bool nan_seen = false;
+                int id = int(first);
+                for (uint j = 0; j < n; ++j) {{
+                    float score = scores[r][j];
+                    if ((as_type<uint>(score) & 0x7fffffffu) > 0x7f800000u) {{
+                        nan_seen = true;
+                        continue;
+                    }}
+                    if (score > best) {{
+                        best = score;
+                        id = int(first + j);
+                    }}
+                }}
+                tile_winners[tile * R + r] = nan_seen ? -1 : id;
+                tile_scores[tile * R + r] = bfloat(best);
+            }}
+        """,
+    )
+
+
+def lm_head_argmax_rows(x: mx.array, head: HeadRows) -> mx.array:
+    """Compute exact argmax active IDs for `[B, T, H]` (`R <= 5`) without materializing `[T, V]` logits."""
+    if x.ndim != 3:
+        raise ValueError("lm_head_argmax_rows requires [B, T, H] hidden states")
+    b, t, h = (int(d) for d in x.shape)
+    n_rows = b * t
+    if n_rows < 1 or n_rows > 5:
+        raise ValueError(f"lm_head_argmax_rows enforces 1 <= R <= 5; got R={n_rows}")
+    if (
+        mx.default_device() == mx.gpu
+        and mx.metal.is_available()
+        and head.spec is not None
+        and head.spec.get("mode") == "affine"
+        and head.spec.get("bits") == 6
+        and head.spec.get("group_size") == 64
+        and head.bias is None
+        and head.biases is not None
+        and x.dtype == head.scales.dtype == head.biases.dtype == mx.bfloat16
+        and h >= 256
+        and h % 256 == 0
+        and int(head.weight.shape[1]) == (h * 6) // 32
+    ):
+        tiles = (head.size + 63) // 64
+        x_flat = mx.contiguous(x).reshape(n_rows, h)
+        tile_w, tile_s = _q6_g64_argmax_rows_kernel(n_rows, h)(
+            inputs=[x_flat, head.weight, head.scales, head.biases],
+            template=[("ACTIVE_ROWS", head.size)],
+            grid=(tiles * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(tiles, n_rows), (tiles, n_rows)],
+            output_dtypes=[mx.int32, mx.bfloat16],
+        )
+        # Reduce tiles per row: lowest-index tie-break (argmax picks first max tile), NaN -> -1.
+        best_tile = mx.argmax(tile_s.astype(mx.float32), axis=0)
+        row_idx = mx.arange(n_rows, dtype=mx.int32)
+        chosen = tile_w[best_tile, row_idx]
+        has_nan = mx.any(tile_w < 0, axis=0)
+        winners = mx.where(has_nan, mx.array(-1, dtype=mx.int32), chosen)
+        return winners.reshape(b, t)
+
+    # Exact singleton oracle / fallback: score and reduce one row at a time, stack only IDs.
+    flat = x.reshape(n_rows, h)
+    ids = [_argmax_bf16_single_pass(flat[r], head, telemetry=False)[0] for r in range(n_rows)]
+    return mx.stack(ids, axis=0).astype(mx.int32).reshape(b, t)
+
+
+def lm_head_topk_row(row_1d: mx.array, head: HeadRows, k: int = 16) -> mx.array:
+    """Return top-`k` active indices for one hidden vector with deterministic lowest-index tie-break."""
+    eff_k = min(int(k), head.size)
+    if eff_k < 1:
+        raise ValueError("top-k requires at least one candidate")
+    logits = head(row_1d.reshape(-1)).astype(mx.float32)
+    # Replace NaNs with -inf so they sort last; deterministic tie-break via lex sort on (-val, idx)
+    # using argpartition + small k-element sort, keeping lowest active index first on exact ties.
+    safe = mx.where(mx.isnan(logits), mx.array(-mx.inf, dtype=mx.float32), logits)
+    # To break ties deterministically toward lowest index even across argpartition,
+    # pull a slightly wider candidate pool when vocab > eff_k, or argsort when small.
+    if head.size <= 4096:
+        # Stable argsort on negated logits preserves ascending index on equal values.
+        order = mx.argsort(-safe)
+        return order[:eff_k].astype(mx.int32)
+    pool = min(head.size, max(eff_k * 4, 64))
+    part = mx.argpartition(-safe, kth=pool - 1)[:pool]
+    part_vals = safe[part]
+    # Sort pool by (-val, index) using two stable argsorts: first by index, then by -val.
+    by_idx = part[mx.argsort(part)]
+    by_idx_vals = safe[by_idx]
+    ordered = by_idx[mx.argsort(-by_idx_vals)]
+    return ordered[:eff_k].astype(mx.int32)

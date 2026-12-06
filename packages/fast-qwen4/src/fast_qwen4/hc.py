@@ -3,6 +3,10 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from fast_shared.exact_linear_kernels import (
+    multi_row_gemv_exact_bf16,
+    multi_row_qmv_exact_bf16,
+)
 from fast_shared.kv_quant import SpecBucketedLinearGroup
 
 
@@ -92,7 +96,54 @@ def _linear_rows(linear, x, rows=slice(None)):
     return result if bias is None else result + bias[rows]
 
 
-def _project(x, projections, packed):
+def _exact_linear(linear, x, rows=slice(None)):
+    """Project `x` with single-row MLX rounding across `R <= 5` rows without repacking."""
+    orig_shape = x.shape
+    in_dim = int(orig_shape[-1])
+    if x.size == in_dim:
+        return _linear_rows(linear, x, rows)
+    x_3d = x.reshape(1, -1, in_dim) if x.ndim != 3 else x
+    all_rows = rows == slice(None) or rows == slice(0, linear.weight.shape[0])
+    weight = linear.weight if all_rows else linear.weight[rows]
+    bias = linear.get("bias")
+    if bias is not None and not all_rows:
+        bias = bias[rows]
+    result = None
+    if isinstance(linear, nn.QuantizedLinear):
+        if linear.mode == "affine":
+            scales = linear.scales if all_rows else linear.scales[rows]
+            biases = linear.get("biases")
+            if biases is not None:
+                if not all_rows:
+                    biases = biases[rows]
+                result = multi_row_qmv_exact_bf16(
+                    x_3d,
+                    weight,
+                    scales,
+                    biases,
+                    group_size=linear.group_size,
+                    bits=linear.bits,
+                )
+    else:
+        result = multi_row_gemv_exact_bf16(x_3d, weight)
+    if result is not None:
+        if bias is not None:
+            result = result + bias
+        return result.reshape(*orig_shape[:-1], int(weight.shape[0]))
+    flat = x.reshape(-1, in_dim)
+    pieces = [_linear_rows(linear, flat[j : j + 1], rows) for j in range(int(flat.shape[0]))]
+    return mx.concatenate(pieces, axis=0).reshape(*orig_shape[:-1], int(weight.shape[0]))
+
+
+def _project(x, projections, packed, *, exact=False):
+    if exact:
+        if packed is None:
+            return {name: _exact_linear(linear, x) for name, linear in projections}
+        return {
+            name: value
+            for group in packed
+            for name, value in group(x, project_fn=_exact_linear).items()
+        }
     if packed is None:
         return {name: _linear_rows(linear, x) for name, linear in projections}
     if x.size == x.shape[-1]:
@@ -179,10 +230,15 @@ class Qwen4GatedResidual(nn.Module):
             return mixed
         return mixed, 2 * mx.sigmoid(projected["inject"] / self.hc_count)
 
-    def __call__(self, hyper_input: mx.array):
+    def __call__(self, hyper_input: mx.array, *, exact: bool = False):
         normed = self.hc_norm(hyper_input)
-        projected = _project(normed, self._projections(), self._packed)
-        up = self.input_mix_weight_up(nn.silu(projected["down"] / self.hc_count))
+        projected = _project(normed, self._projections(), self._packed, exact=exact)
+        up_in = nn.silu(projected["down"] / self.hc_count)
+        up = (
+            _exact_linear(self.input_mix_weight_up, up_in)
+            if exact
+            else self.input_mix_weight_up(up_in)
+        )
         mixed = _hc_read(up, normed, self.hc_count, self.hidden_size)
         if not self.use_combine:
             return mixed

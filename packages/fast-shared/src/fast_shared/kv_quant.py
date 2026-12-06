@@ -662,10 +662,10 @@ class SpecBucketedLinearGroup(nn.Module):
         self._lora_stacked_A = mx.contiguous(mx.concatenate(a_list, axis=0).T)
         self._lora_meta = meta
 
-    def __call__(self, x: mx.array) -> dict[str, mx.array]:
+    def __call__(self, x: mx.array, *, project_fn=None) -> dict[str, mx.array]:
         outputs: dict[str, mx.array] = {}
         for bucket_mod, (sub_names, stops) in zip(self.buckets, self._bucket_meta):
-            y = bucket_mod(x)
+            y = bucket_mod(x) if project_fn is None else project_fn(bucket_mod, x)
             if not stops:
                 outputs[sub_names[0]] = y
             else:
