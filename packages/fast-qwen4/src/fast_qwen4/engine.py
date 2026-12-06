@@ -1,26 +1,39 @@
-"""Single-request text, chat, and constrained JSON generation for Qwen4."""
+"""Single-request text, chat, batched rolling, and streaming generation for Qwen4."""
 
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 import json
+from pathlib import Path
 from threading import RLock
+from typing import Any
 
 import mlx.core as mx
 import numpy as np
 
 from fast_shared.grammar import (
+    DEFAULT_MAX_WHITESPACE_RUN,
     apply_loop_breaker_penalties_1d,
     compute_loop_breaker_penalties,
     gather_topk_stats_mlx,
     safe_argmax_1d,
     sample_unconstrained,
     try_sample_topk_row,
+    validate_json_against_schema,
 )
-from fast_shared.hw_check import host_phys_memory_bytes
+from fast_shared.hw_check import host_phys_memory_bytes, host_phys_memory_gib
 
 from ._checkpoint import MTPWeightsMissingError, load_qwen4_mtp
 from ._head import _logit_tile
-from .chat import THINK_O, Qwen4ChatEncoder
+from .chat import (
+    THINK_C,
+    THINK_O,
+    TOOL_CALL_C,
+    TOOL_CALL_O,
+    normalize_openai_tool_calls,
+    resolve_thinking_controls,
+    validate_tools_spec,
+)
 from .grammar import Qwen4GrammarHelper
 from .model import load_qwen4_model
 from .paths import resolve_paths
@@ -109,6 +122,182 @@ class GenerationItem:
     finish_reason: str
     telemetry: list[list[float]] | None = None
     message: dict | None = None
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    reasoning: str | None = None
+    parsed: Any = None
+    valid_json: bool = False
+    valid_schema: bool = False
+    tool_calls: list[dict[str, Any]] | None = None
+    thinking_tokens: int = 0
+    answer_tokens: int = 0
+    protocol_tokens: int = 0
+
+
+def _parse_schema_dict(schema: Any) -> dict[str, Any] | None:
+    if schema is None:
+        return None
+    if isinstance(schema, Mapping):
+        return dict(schema)
+    if isinstance(schema, str):
+        try:
+            loaded = json.loads(schema)
+        except ValueError:
+            return None
+        return loaded if isinstance(loaded, dict) else None
+    return None
+
+
+def _populate_json_validity(
+    item: GenerationItem,
+    *,
+    json_schema: str | Mapping[str, Any] | None,
+    grammar_helper: Qwen4GrammarHelper | None = None,
+) -> GenerationItem:
+    """Populate `parsed`, `valid_json`, and `valid_schema` from answer text and grammar."""
+    text = item.text or ""
+    parsed: Any = None
+    valid_json = False
+    valid_schema = False
+    if json_schema is not None:
+        schema_dict = _parse_schema_dict(json_schema)
+        try:
+            parsed = json.loads(text)
+            valid_json = True
+        except Exception:
+            parsed = None
+            valid_json = False
+        if valid_json:
+            schema_ok = True
+            if schema_dict is not None:
+                try:
+                    validate_json_against_schema(parsed, schema_dict)
+                except Exception:
+                    schema_ok = False
+            if schema_ok and grammar_helper is not None and item.token_ids:
+                try:
+                    schema_ok = bool(
+                        grammar_helper.validate_token_sequence(item.token_ids)
+                    )
+                except Exception:
+                    schema_ok = False
+            valid_schema = schema_ok
+    else:
+        stripped = text.strip()
+        if stripped:
+            try:
+                parsed = json.loads(stripped)
+                valid_json = True
+            except Exception:
+                parsed = None
+                valid_json = False
+        valid_schema = valid_json
+    item.parsed = parsed
+    item.valid_json = valid_json
+    item.valid_schema = valid_schema
+    return item
+
+
+def _apply_assistant_parsing(
+    item: GenerationItem,
+    tokenizer: Qwen4Tokenizer,
+    *,
+    tools: Sequence[dict] | None = None,
+    effort: str = "off",
+    reasoning_override: str | None = None,
+    is_two_pass: bool = False,
+) -> GenerationItem:
+    """Parse assistant body IDs before special-token stripping into content, reasoning, and OpenAI tool calls."""
+    body = list(item.token_ids)
+    if not is_two_pass and effort != "off":
+        body = list(tokenizer.encode(THINK_O, allow_special=True)) + body
+    try:
+        parsed_msg = tokenizer.parse_assistant_response_ids(body, tools=tools)
+    except ValueError:
+        # Incomplete <think> or <tool_call> markup: never emit a tool call ID
+        # and never promote finish_reason to "tool_calls".
+        item.tool_calls = None
+        if reasoning_override is not None:
+            item.reasoning = reasoning_override
+        item.text = tokenizer.decode(item.token_ids, skip_special_tokens=True)
+        item.message = {
+            "reasoning_content": item.reasoning,
+            "content": item.text or None,
+            "tool_calls": [],
+        }
+        return item
+
+    reasoning_text = (
+        reasoning_override
+        if reasoning_override is not None
+        else parsed_msg.get("reasoning_content")
+    )
+    if reasoning_text is not None:
+        item.reasoning = reasoning_text
+    raw_calls = parsed_msg.get("tool_calls") or []
+    content_val = parsed_msg.get("content")
+    item.text = content_val or ""
+    item.message = {
+        "reasoning_content": reasoning_text,
+        "content": content_val,
+        "tool_calls": raw_calls,
+    }
+    if raw_calls:
+        item.tool_calls = normalize_openai_tool_calls(raw_calls)
+        item.finish_reason = "tool_calls"
+    else:
+        item.tool_calls = None
+    return item
+
+
+def _infer_model_name(model_dir_arg: Any, resolved_dir: Path | None, model: Any) -> str:
+    if resolved_dir is not None:
+        path = Path(resolved_dir)
+        if (
+            path.parent.name == "snapshots"
+            and path.parent.parent.name.startswith("models--")
+        ):
+            raw = path.parent.parent.name[len("models--") :]
+            return raw.replace("--", "/", 1)
+        if path.name:
+            return path.name
+    if isinstance(model_dir_arg, str) and model_dir_arg.strip():
+        return model_dir_arg.strip()
+    existing = getattr(model, "model_name", None)
+    if isinstance(existing, str) and existing.strip():
+        return existing.strip()
+    return "fast-qwen4"
+
+
+def _prepare_messages_with_system(
+    messages: Sequence[Mapping[str, Any]],
+    system_prompt: str | None,
+) -> list[dict[str, Any]]:
+    out = [dict(m) for m in messages]
+    if system_prompt and (
+        not out or out[0].get("role") not in ("system", "developer")
+    ):
+        out.insert(0, {"role": "system", "content": str(system_prompt)})
+    return out
+
+
+def _flush_utf8_delta(
+    tokenizer: Qwen4Tokenizer,
+    token_ids: Sequence[int],
+    emitted_chars: int,
+    *,
+    final: bool = False,
+) -> tuple[str, int]:
+    """Decode incrementally while holding back incomplete trailing UTF-8 replacement chars."""
+    decoded = tokenizer.decode(list(token_ids), skip_special_tokens=True)
+    if not final and decoded.endswith("\ufffd"):
+        trimmed = decoded.rstrip("\ufffd")
+        if len(trimmed) > emitted_chars:
+            return trimmed[emitted_chars:], len(trimmed)
+        return "", emitted_chars
+    if len(decoded) > emitted_chars:
+        return decoded[emitted_chars:], len(decoded)
+    return "", emitted_chars
 
 
 def _json_brackets_open(data):
@@ -166,6 +355,8 @@ class FastQwen4Engine:
         self._mtp_unavailable = False
         self._model_dir = None
         self.last_mtp_stats = None
+        self._rolling_cache: dict[tuple[int, str], Any] = {}
+        self.model_name = "fast-qwen4"
         self._limits.__enter__()
         try:
             if model is None:
@@ -191,6 +382,7 @@ class FastQwen4Engine:
             else:
                 self._model_dir = getattr(model, "_model_dir", None)
             self.model = model
+            self.model_name = _infer_model_name(model_dir, self._model_dir, self.model)
             if tokenizer is None:
                 raise ValueError(
                     "A tokenizer is required when passing a prebuilt Qwen4 model"
@@ -228,6 +420,7 @@ class FastQwen4Engine:
         with self._lock:
             if not self._closed:
                 self._closed = True
+                self._rolling_cache.clear()
                 try:
                     if self.model is not None:
                         try:
@@ -657,11 +850,17 @@ class FastQwen4Engine:
                             loop_abort=bool(loop_abort),
                             telemetry=None,
                         )
-                        return run_decode_mtp(
+                        res = run_decode_mtp(
                             self,
                             b1_state,
                             draft_k=draft_k,
                             mtp_tracker=mtp_tracker,
+                        )
+                        res.prompt_tokens = len(tokens)
+                        res.completion_tokens = len(res.token_ids)
+                        res.answer_tokens = len(res.token_ids)
+                        return _populate_json_validity(
+                            res, json_schema=json_schema, grammar_helper=helper
                         )
                 cache = self.model.make_cache(
                     cap, gdn_state_mode=self.gdn_state_mode, kv_mode=self.kv_mode
@@ -753,7 +952,223 @@ class FastQwen4Engine:
             ):
                 reason = "stop"
             text = self.tokenizer.decode(output, skip_special_tokens=True)
-            return GenerationItem(text, output, reason, stats)
+            item = GenerationItem(
+                text,
+                output,
+                reason,
+                stats,
+                prompt_tokens=len(tokens),
+                completion_tokens=len(output),
+                answer_tokens=len(output),
+            )
+            return _populate_json_validity(
+                item, json_schema=json_schema, grammar_helper=helper
+            )
+
+    def _run_two_pass_chat_single(
+        self,
+        prompt_ids: list[int],
+        *,
+        think_budget: int,
+        answer_max: int,
+        temperature: float,
+        top_p: float,
+        seed: int | None,
+        json_schema: str | dict | None,
+        whitespace_flexible: bool | None,
+        max_whitespace_run: int = DEFAULT_MAX_WHITESPACE_RUN,
+        collect_telemetry: bool,
+        loop_abort: bool,
+        tools: Sequence[dict] | None,
+        effort: str,
+    ) -> GenerationItem:
+        """Run bounded two-pass thinking + answer on one live B=1 cache."""
+        think_close_ids = list(self.tokenizer.encode(THINK_C, allow_special=True))
+        if len(think_close_ids) != 1:
+            raise ValueError("Tokenizer must encode </think> as a single control ID")
+        think_close_id = int(think_close_ids[0])
+        cap = len(prompt_ids) + think_budget + len(think_close_ids) + answer_max
+        if cap > self.model.config.max_position_embeddings:
+            raise ValueError(
+                "Prompt and thinking/answer budget exceed the configured context"
+            )
+        self.last_mtp_stats = None
+        cache = self.model.make_cache(
+            cap, gdn_state_mode=self.gdn_state_mode, kv_mode=self.kv_mode
+        )
+        hidden = self._prefill(prompt_ids, cache)
+        rng_think = np.random.default_rng(None if seed is None else int(seed) ^ 0x51A7)
+        think_stops = self.stop_ids | frozenset((think_close_id,))
+        think_ids: list[int] = []
+        think_reason = "length"
+        while len(think_ids) < think_budget:
+            picked, _ = self._choose(
+                hidden,
+                think_ids,
+                None,
+                None,
+                temperature=temperature,
+                top_p=top_p,
+                rng=rng_think,
+                telemetry=False,
+                loop_abort=loop_abort,
+            )
+            if picked < 0:
+                think_reason = "invalid_logits"
+                break
+            if picked in think_stops:
+                think_reason = "think_close" if picked == think_close_id else "stop"
+                break
+            think_ids.append(picked)
+            if loop_abort and _is_repeat_abort(think_ids, None, self.tokenizer):
+                think_reason = "loop"
+                break
+            if len(think_ids) < think_budget:
+                hidden = self._decode(picked, cache)
+
+        think_text = self.tokenizer.decode(think_ids, skip_special_tokens=True)
+        generated_close = len(think_close_ids) if think_reason == "think_close" else 0
+        inserted_close = len(think_close_ids) if think_reason == "length" else 0
+        if think_reason not in ("think_close", "length"):
+            return GenerationItem(
+                text="",
+                token_ids=[],
+                finish_reason=think_reason,
+                telemetry=[] if collect_telemetry else None,
+                message={
+                    "reasoning_content": think_text,
+                    "content": None,
+                    "tool_calls": [],
+                },
+                prompt_tokens=len(prompt_ids),
+                completion_tokens=len(think_ids),
+                reasoning=think_text,
+                thinking_tokens=len(think_ids),
+                answer_tokens=0,
+                protocol_tokens=0,
+            )
+        if answer_max == 0:
+            return GenerationItem(
+                text="",
+                token_ids=[],
+                finish_reason="length",
+                telemetry=[] if collect_telemetry else None,
+                message={
+                    "reasoning_content": think_text,
+                    "content": None,
+                    "tool_calls": [],
+                },
+                prompt_tokens=len(prompt_ids),
+                completion_tokens=len(think_ids) + generated_close,
+                reasoning=think_text,
+                thinking_tokens=len(think_ids),
+                answer_tokens=0,
+                protocol_tokens=inserted_close,
+            )
+
+        helper = matcher = None
+        output: list[int] = []
+        if json_schema is not None:
+            helper = Qwen4GrammarHelper(
+                self.tokenizer,
+                json_schema,
+                self.new_to_old,
+                whitespace_flexible=whitespace_flexible,
+                max_whitespace_run=max_whitespace_run,
+            )
+            matcher = helper.new_matcher()
+            output = list(helper.upfront_ff[:answer_max])
+
+        stats = [] if collect_telemetry else None
+        reason = "length"
+        if len(output) < answer_max and (matcher is None or not matcher.is_stopped()):
+            bridge: list[int] = []
+            if think_reason == "length" and think_ids:
+                bridge.append(think_ids[-1])
+            bridge.extend(think_close_ids)
+            bridge.extend(output)
+            hidden = self._forward(np.asarray([bridge], dtype=np.int32), cache)
+            rng_ans = np.random.default_rng(seed)
+            ans_stops = (
+                self.stop_ids if matcher is None else frozenset((helper.eos_token_id,))
+            )
+            while len(output) < answer_max:
+                if matcher is not None and matcher.is_stopped():
+                    reason = "stop"
+                    break
+                picked, step = self._choose(
+                    hidden,
+                    output,
+                    helper,
+                    matcher,
+                    temperature=temperature,
+                    top_p=top_p,
+                    rng=rng_ans,
+                    telemetry=collect_telemetry,
+                    loop_abort=loop_abort,
+                )
+                if picked < 0:
+                    reason = "invalid_logits"
+                    break
+                if matcher is not None and not matcher.validate_tokens([picked]):
+                    reason = "no_valid_token"
+                    break
+                if picked in ans_stops:
+                    reason = "stop"
+                    break
+                if matcher is not None:
+                    matcher.consume_token(picked)
+                output.append(picked)
+                if stats is not None:
+                    stats.append(step)
+                if loop_abort and _is_repeat_abort(output, matcher, self.tokenizer):
+                    reason = "loop"
+                    break
+                if matcher is not None and matcher.is_stopped():
+                    reason = "stop"
+                    break
+                if len(output) < answer_max:
+                    hidden = self._decode(picked, cache)
+        if (
+            reason == "length"
+            and matcher is not None
+            and matcher.is_accepting()
+            and len(output) >= len(helper.upfront_ff)
+        ):
+            reason = "stop"
+
+        text = self.tokenizer.decode(output, skip_special_tokens=True)
+        item = GenerationItem(
+            text=text,
+            token_ids=output,
+            finish_reason=reason,
+            telemetry=stats,
+            prompt_tokens=len(prompt_ids),
+            completion_tokens=len(think_ids) + generated_close + len(output),
+            reasoning=think_text,
+            thinking_tokens=len(think_ids),
+            answer_tokens=len(output),
+            protocol_tokens=inserted_close,
+        )
+        if json_schema is None:
+            _apply_assistant_parsing(
+                item,
+                self.tokenizer,
+                tools=tools,
+                effort=effort,
+                reasoning_override=think_text,
+                is_two_pass=True,
+            )
+            if not item.tool_calls:
+                _populate_json_validity(item, json_schema=None)
+        else:
+            item.message = {
+                "reasoning_content": think_text,
+                "content": item.text or None,
+                "tool_calls": [],
+            }
+            _populate_json_validity(item, json_schema=json_schema, grammar_helper=helper)
+        return item
 
     def chat(
         self,
@@ -762,32 +1177,689 @@ class FastQwen4Engine:
         tools=None,
         enable_thinking=None,
         reasoning_effort=None,
+        thinking_budget_tokens=None,
+        answer_max_tokens=None,
         preserve_thinking=True,
-        **options,
+        max_tokens=512,
+        temperature=0.0,
+        top_p=1.0,
+        seed=None,
+        json_schema=None,
+        whitespace_flexible=None,
+        collect_telemetry=False,
+        loop_abort=True,
+        speculative=None,
     ):
-        if enable_thinking is None and reasoning_effort is None:
-            enable_thinking = False
-        effort = Qwen4ChatEncoder.normalize_thinking_controls(
-            enable_thinking=enable_thinking, reasoning_effort=reasoning_effort
+        eff_enable, effort, eff_think_budget, eff_ans_max = resolve_thinking_controls(
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            thinking_budget_tokens=thinking_budget_tokens,
+            answer_max_tokens=answer_max_tokens,
+            max_tokens=max_tokens,
         )
+        if (
+            not np.isfinite(temperature)
+            or temperature < 0
+            or not 0 < top_p <= 1
+        ):
+            raise ValueError("Invalid generation limits or sampling parameters")
+        if speculative not in (None, False, True):
+            raise ValueError(
+                f"speculative must be None, False, or True; got {speculative!r}"
+            )
+        tools = validate_tools_spec(tools)
+        if tools and json_schema is not None:
+            raise ValueError("Cannot combine `tools` with `json_schema`")
+
+        tmpl_enable = True if eff_enable else False
+        tmpl_effort = effort if (reasoning_effort is not None or eff_enable) else None
         prompt = self.tokenizer.apply_chat_template(
             messages,
             tools=tools,
             tokenize=True,
-            enable_thinking=enable_thinking,
-            reasoning_effort=reasoning_effort,
+            enable_thinking=tmpl_enable,
+            reasoning_effort=tmpl_effort,
             preserve_thinking=preserve_thinking,
         )
-        result = self.generate(prompt, **options)
-        if options.get("json_schema") is None and result.finish_reason == "stop":
-            body = result.token_ids
-            if effort != "off":
-                body = self.tokenizer.encode(THINK_O, allow_special=True) + body
-            result.message = self.tokenizer.parse_assistant_response_ids(
-                body, tools=tools
+        if eff_enable:
+            assert eff_think_budget is not None
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("Qwen4 engine is closed")
+                return self._run_two_pass_chat_single(
+                    prompt,
+                    think_budget=eff_think_budget,
+                    answer_max=eff_ans_max,
+                    temperature=float(temperature),
+                    top_p=float(top_p),
+                    seed=seed,
+                    json_schema=json_schema,
+                    whitespace_flexible=whitespace_flexible,
+                    collect_telemetry=bool(collect_telemetry),
+                    loop_abort=bool(loop_abort),
+                    tools=tools,
+                    effort=effort,
+                )
+
+        result = self.generate(
+            prompt,
+            max_tokens=eff_ans_max,
+            temperature=temperature,
+            top_p=top_p,
+            seed=seed,
+            json_schema=json_schema,
+            whitespace_flexible=whitespace_flexible,
+            collect_telemetry=collect_telemetry,
+            loop_abort=loop_abort,
+            speculative=speculative,
+        )
+        if json_schema is None:
+            _apply_assistant_parsing(
+                result,
+                self.tokenizer,
+                tools=tools,
+                effort=effort,
+                is_two_pass=False,
             )
-            result.text = result.message["content"] or ""
+            if not result.tool_calls:
+                _populate_json_validity(result, json_schema=None)
         return result
+
+    def _encode_batch_prompt(
+        self,
+        prompt: Any,
+        *,
+        system_prompt: str | None,
+        tools: Sequence[dict] | None,
+        use_chat_template: bool,
+        enable_thinking: bool,
+        reasoning_effort: str,
+        preserve_thinking: bool | None,
+        think_open_ids: list[int],
+    ) -> list[int]:
+        fallback_tok = self.tokenizer.bos_token_id or self.model.config.eos_id
+        is_messages = isinstance(prompt, list) and (
+            not prompt or isinstance(prompt[0], Mapping)
+        )
+        if is_messages:
+            msgs = _prepare_messages_with_system(prompt, system_prompt)
+            if use_chat_template:
+                return list(
+                    self.tokenizer.apply_chat_template(
+                        msgs,
+                        tools=tools,
+                        tokenize=True,
+                        enable_thinking=enable_thinking,
+                        reasoning_effort=reasoning_effort,
+                        preserve_thinking=preserve_thinking,
+                    )
+                )
+            joined = "\n".join(str(m.get("content") or "") for m in msgs)
+            ids = list(self.tokenizer.encode(joined)) or [fallback_tok]
+            if enable_thinking and (
+                len(ids) < len(think_open_ids)
+                or ids[-len(think_open_ids) :] != think_open_ids
+            ):
+                ids = ids + list(think_open_ids)
+            return ids
+        if isinstance(prompt, str):
+            if use_chat_template:
+                msgs = _prepare_messages_with_system(
+                    [{"role": "user", "content": prompt}], system_prompt
+                )
+                return list(
+                    self.tokenizer.apply_chat_template(
+                        msgs,
+                        tools=tools,
+                        tokenize=True,
+                        enable_thinking=enable_thinking,
+                        reasoning_effort=reasoning_effort,
+                        preserve_thinking=preserve_thinking,
+                    )
+                )
+            raw = f"{system_prompt}\n{prompt}" if system_prompt else prompt
+            ids = list(self.tokenizer.encode(raw)) or [fallback_tok]
+            if enable_thinking and (
+                len(ids) < len(think_open_ids)
+                or ids[-len(think_open_ids) :] != think_open_ids
+            ):
+                ids = ids + list(think_open_ids)
+            return ids
+        ids = [int(t) for t in prompt] or [fallback_tok]
+        if enable_thinking and (
+            len(ids) < len(think_open_ids)
+            or ids[-len(think_open_ids) :] != think_open_ids
+        ):
+            ids = ids + list(think_open_ids)
+        return ids
+
+    def generate_batch(
+        self,
+        prompts: Sequence[Any],
+        *,
+        system_prompt: str | None = None,
+        json_schema: str | dict[str, Any] | None = None,
+        per_doc_grammars: Sequence[str | dict[str, Any] | None] | None = None,
+        max_tokens: int = 512,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        seed: int | None = None,
+        batch_size: int | None = None,
+        whitespace_flexible: bool | None = None,
+        max_whitespace_run: int | None = None,
+        use_chat_template: bool = True,
+        enable_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
+        thinking_budget_tokens: int | None = None,
+        answer_max_tokens: int | None = None,
+        preserve_thinking: bool | None = True,
+        tools: Sequence[dict[str, Any]] | None = None,
+        speculative: bool | None = None,
+        collect_telemetry: bool = False,
+        loop_abort: bool = True,
+        mode: str | None = None,
+        compact: bool | None = None,
+    ):
+        """Generate a batch of text prompts or chat message lists via the rolling scheduler."""
+        from .rolling import (
+            FastQwen4RollingEngine,
+            GenerationBatchResult,
+            _default_b_slots,
+            _max_b_slots,
+        )
+
+        if mode is not None and str(mode).strip().lower() not in ("auto", "gpu"):
+            raise ValueError(f"Unsupported mode={mode!r}; expected None, 'auto', or 'gpu'")
+        if batch_size is not None and (
+            isinstance(batch_size, bool)
+            or not isinstance(batch_size, (int, np.integer))
+            or int(batch_size) < 1
+        ):
+            raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
+        if (
+            not np.isfinite(temperature)
+            or float(temperature) < 0.0
+            or not (0.0 < float(top_p) <= 1.0)
+        ):
+            raise ValueError("Invalid generation limits or sampling parameters")
+        if speculative not in (None, False, True):
+            raise ValueError(
+                f"speculative must be None, False, or True; got {speculative!r}"
+            )
+        eff_enable, eff_effort, eff_think_budget, eff_ans_max = (
+            resolve_thinking_controls(
+                enable_thinking=enable_thinking,
+                reasoning_effort=reasoning_effort,
+                thinking_budget_tokens=thinking_budget_tokens,
+                answer_max_tokens=answer_max_tokens,
+                max_tokens=max_tokens,
+            )
+        )
+        eff_ws = False if (compact is True and whitespace_flexible is None) else whitespace_flexible
+        tools = validate_tools_spec(tools)
+
+        n_docs = len(prompts)
+        if per_doc_grammars is not None:
+            if len(per_doc_grammars) != n_docs:
+                raise ValueError(
+                    f"per_doc_grammars length ({len(per_doc_grammars)}) must match prompts ({n_docs})"
+                )
+            resolved_schemas = list(per_doc_grammars)
+        else:
+            resolved_schemas = [json_schema] * n_docs
+
+        if tools and any(s is not None for s in resolved_schemas):
+            raise ValueError("Cannot combine `tools` with `json_schema` / `per_doc_grammars`")
+
+        if n_docs == 0:
+            return GenerationBatchResult(
+                items=[],
+                stats={
+                    "docs": 0,
+                    "n_docs": 0,
+                    "valid_json_count": 0,
+                    "valid_schema_count": 0,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "decode_sec": 0.0,
+                },
+            )
+
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Qwen4 engine is closed")
+
+            think_open_ids = (
+                list(self.tokenizer.encode(THINK_O, allow_special=True))
+                if eff_enable
+                else []
+            )
+            encoded_prompts = [
+                self._encode_batch_prompt(
+                    p,
+                    system_prompt=system_prompt,
+                    tools=tools,
+                    use_chat_template=bool(use_chat_template),
+                    enable_thinking=eff_enable,
+                    reasoning_effort=eff_effort,
+                    preserve_thinking=preserve_thinking,
+                    think_open_ids=think_open_ids,
+                )
+                for p in prompts
+            ]
+
+            host_gib = host_phys_memory_gib()
+            max_slots = _max_b_slots(host_gib)
+            req_slots = _default_b_slots(host_gib) if batch_size is None else int(batch_size)
+            eff_b_slots = max(1, min(req_slots, max_slots, n_docs))
+            cache_key = (eff_b_slots, self.gdn_state_mode)
+            rolling = self._rolling_cache.get(cache_key)
+            if rolling is None:
+                rolling = FastQwen4RollingEngine(
+                    self,
+                    b_slots=eff_b_slots,
+                    gdn_state_mode=self.gdn_state_mode,
+                    speculative=speculative,
+                )
+                self._rolling_cache[cache_key] = rolling
+            else:
+                rolling.speculative = speculative
+
+            res = rolling.generate_batch(
+                encoded_prompts,
+                max_tokens=eff_ans_max,
+                json_schemas=resolved_schemas,
+                whitespace_flexible=eff_ws,
+                max_whitespace_run=max_whitespace_run,
+                temperature=float(temperature),
+                top_p=float(top_p),
+                seed=seed,
+                use_chat_template=False,
+                enable_thinking=eff_enable,
+                thinking_budget_tokens=eff_think_budget,
+                answer_max_tokens=eff_ans_max,
+                reasoning_effort=eff_effort,
+                preserve_thinking=preserve_thinking,
+                collect_telemetry=bool(collect_telemetry),
+                loop_abort=bool(loop_abort),
+            )
+
+            for idx, (item, spec) in enumerate(zip(res.items, resolved_schemas)):
+                item.prompt_tokens = len(encoded_prompts[idx])
+                if spec is None:
+                    if use_chat_template:
+                        _apply_assistant_parsing(
+                            item,
+                            self.tokenizer,
+                            tools=tools,
+                            effort=eff_effort,
+                            reasoning_override=item.reasoning,
+                            is_two_pass=eff_enable,
+                        )
+                    if not item.tool_calls:
+                        _populate_json_validity(item, json_schema=None)
+
+            res.stats["docs"] = n_docs
+            res.stats["effective_b_slots"] = eff_b_slots
+            res.stats["valid_json_count"] = sum(1 for it in res.items if it.valid_json)
+            res.stats["valid_schema_count"] = sum(
+                1 for it in res.items if it.valid_schema
+            )
+            res.stats["prompt_tokens"] = sum(it.prompt_tokens for it in res.items)
+            res.stats["completion_tokens"] = sum(
+                it.completion_tokens for it in res.items
+            )
+            return res
+
+    def generate_chat_stream(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        system_prompt: str | None = None,
+        json_schema: str | dict[str, Any] | None = None,
+        max_tokens: int = 512,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        seed: int | None = None,
+        whitespace_flexible: bool | None = None,
+        max_whitespace_run: int | None = None,
+        use_chat_template: bool = True,
+        enable_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
+        thinking_budget_tokens: int | None = None,
+        answer_max_tokens: int | None = None,
+        preserve_thinking: bool | None = True,
+        tools: Sequence[dict[str, Any]] | None = None,
+        speculative: bool | None = None,
+        loop_abort: bool = True,
+        mode: str | None = None,
+        compact: bool | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream incremental reasoning, content, and buffered tool-call deltas."""
+        if mode is not None and str(mode).strip().lower() not in ("auto", "gpu"):
+            raise ValueError(f"Unsupported mode={mode!r}; expected None, 'auto', or 'gpu'")
+        if (
+            not np.isfinite(temperature)
+            or float(temperature) < 0.0
+            or not (0.0 < float(top_p) <= 1.0)
+        ):
+            raise ValueError("Invalid generation limits or sampling parameters")
+        if speculative not in (None, False, True):
+            raise ValueError(
+                f"speculative must be None, False, or True; got {speculative!r}"
+            )
+        eff_enable, eff_effort, eff_think_budget, eff_ans_max = (
+            resolve_thinking_controls(
+                enable_thinking=enable_thinking,
+                reasoning_effort=reasoning_effort,
+                thinking_budget_tokens=thinking_budget_tokens,
+                answer_max_tokens=answer_max_tokens,
+                max_tokens=max_tokens,
+            )
+        )
+        eff_ws = False if (compact is True and whitespace_flexible is None) else whitespace_flexible
+        tools = validate_tools_spec(tools)
+        if tools and json_schema is not None:
+            raise ValueError("Cannot combine `tools` with `json_schema`")
+
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Qwen4 engine is closed")
+
+            think_open_ids = (
+                list(self.tokenizer.encode(THINK_O, allow_special=True))
+                if eff_enable
+                else []
+            )
+            prompt_ids = self._encode_batch_prompt(
+                list(messages),
+                system_prompt=system_prompt,
+                tools=tools,
+                use_chat_template=bool(use_chat_template),
+                enable_thinking=eff_enable,
+                reasoning_effort=eff_effort,
+                preserve_thinking=preserve_thinking,
+                think_open_ids=think_open_ids,
+            )
+            prompt_tokens = len(prompt_ids)
+            think_close_ids: list[int] = []
+            think_close_id: int | None = None
+            if eff_enable:
+                think_close_ids = list(
+                    self.tokenizer.encode(THINK_C, allow_special=True)
+                )
+                if len(think_close_ids) != 1:
+                    raise ValueError(
+                        "Tokenizer must encode </think> as a single control ID"
+                    )
+                think_close_id = int(think_close_ids[0])
+
+            tool_open_id: int | None = None
+            tool_close_id: int | None = None
+            if json_schema is None and use_chat_template:
+                to_ids = list(self.tokenizer.encode(TOOL_CALL_O, allow_special=True))
+                tc_ids = list(self.tokenizer.encode(TOOL_CALL_C, allow_special=True))
+                if len(to_ids) == 1 and len(tc_ids) == 1:
+                    tool_open_id = int(to_ids[0])
+                    tool_close_id = int(tc_ids[0])
+
+            cap = (
+                prompt_tokens
+                + (eff_think_budget or 0)
+                + len(think_close_ids)
+                + eff_ans_max
+            )
+            if cap > self.model.config.max_position_embeddings:
+                raise ValueError(
+                    "Prompt and generation budget exceed the configured context"
+                )
+
+            eff_max_ws = (
+                DEFAULT_MAX_WHITESPACE_RUN
+                if max_whitespace_run is None
+                else int(max_whitespace_run)
+            )
+            helper = matcher = None
+            upfront: list[int] = []
+            if json_schema is not None:
+                helper = Qwen4GrammarHelper(
+                    self.tokenizer,
+                    json_schema,
+                    self.new_to_old,
+                    whitespace_flexible=eff_ws,
+                    max_whitespace_run=eff_max_ws,
+                )
+                matcher = helper.new_matcher()
+                upfront = list(helper.upfront_ff[:eff_ans_max])
+
+            cache = self.model.make_cache(
+                max(cap, 1), gdn_state_mode=self.gdn_state_mode, kv_mode=self.kv_mode
+            )
+
+            think_ids: list[int] = []
+            generated_close = 0
+            if eff_enable:
+                assert eff_think_budget is not None and think_close_id is not None
+                hidden = self._prefill(prompt_ids, cache)
+                rng_think = np.random.default_rng(
+                    None if seed is None else int(seed) ^ 0x51A7
+                )
+                think_stops = self.stop_ids | frozenset((think_close_id,))
+                think_reason = "length"
+                emitted_think = 0
+                while len(think_ids) < eff_think_budget:
+                    picked, _ = self._choose(
+                        hidden,
+                        think_ids,
+                        None,
+                        None,
+                        temperature=float(temperature),
+                        top_p=float(top_p),
+                        rng=rng_think,
+                        telemetry=False,
+                        loop_abort=bool(loop_abort),
+                    )
+                    if picked < 0:
+                        think_reason = "invalid_logits"
+                        break
+                    if picked in think_stops:
+                        think_reason = (
+                            "think_close" if picked == think_close_id else "stop"
+                        )
+                        break
+                    think_ids.append(picked)
+                    delta_r, emitted_think = _flush_utf8_delta(
+                        self.tokenizer, think_ids, emitted_think, final=False
+                    )
+                    if delta_r:
+                        yield {"reasoning": delta_r}
+                    if loop_abort and _is_repeat_abort(
+                        think_ids, None, self.tokenizer
+                    ):
+                        think_reason = "loop"
+                        break
+                    if len(think_ids) < eff_think_budget:
+                        hidden = self._decode(picked, cache)
+                tail_r, emitted_think = _flush_utf8_delta(
+                    self.tokenizer, think_ids, emitted_think, final=True
+                )
+                if tail_r:
+                    yield {"reasoning": tail_r}
+                if think_reason == "think_close":
+                    generated_close = len(think_close_ids)
+                if think_reason not in ("think_close", "length"):
+                    yield {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": len(think_ids),
+                        "finish_reason": think_reason,
+                    }
+                    return
+                if eff_ans_max == 0:
+                    yield {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": len(think_ids) + generated_close,
+                        "finish_reason": "length",
+                    }
+                    return
+                bridge: list[int] = []
+                if think_reason == "length" and think_ids:
+                    bridge.append(think_ids[-1])
+                bridge.extend(think_close_ids)
+                bridge.extend(upfront)
+                hidden = (
+                    self._forward(np.asarray([bridge], dtype=np.int32), cache)
+                    if len(upfront) < eff_ans_max
+                    and (matcher is None or not matcher.is_stopped())
+                    else None
+                )
+            else:
+                hidden = (
+                    self._prefill(prompt_ids + upfront, cache)
+                    if len(upfront) < eff_ans_max
+                    and (matcher is None or not matcher.is_stopped())
+                    else None
+                )
+
+            output: list[int] = list(upfront)
+            content_ids: list[int] = list(upfront)
+            emitted_content = 0
+            if content_ids:
+                delta_u, emitted_content = _flush_utf8_delta(
+                    self.tokenizer, content_ids, emitted_content, final=False
+                )
+                if delta_u:
+                    yield {"content": delta_u}
+
+            in_tool_call = False
+            tool_buf: list[int] = []
+            emitted_tool_calls = 0
+            incomplete_tool_markup = False
+            reason = "length"
+            rng_ans = np.random.default_rng(seed)
+            ans_stops = (
+                self.stop_ids if matcher is None else frozenset((helper.eos_token_id,))
+            )
+
+            if hidden is not None:
+                while len(output) < eff_ans_max:
+                    if matcher is not None and matcher.is_stopped():
+                        reason = "stop"
+                        break
+                    picked, _ = self._choose(
+                        hidden,
+                        output,
+                        helper,
+                        matcher,
+                        temperature=float(temperature),
+                        top_p=float(top_p),
+                        rng=rng_ans,
+                        telemetry=False,
+                        loop_abort=bool(loop_abort),
+                    )
+                    if picked < 0:
+                        reason = "invalid_logits"
+                        break
+                    if matcher is not None and not matcher.validate_tokens([picked]):
+                        reason = "no_valid_token"
+                        break
+                    if picked in ans_stops:
+                        reason = "stop"
+                        break
+                    if matcher is not None:
+                        matcher.consume_token(picked)
+                    output.append(picked)
+
+                    if tool_open_id is not None and tool_close_id is not None:
+                        if not in_tool_call and picked == tool_open_id:
+                            # Flush any buffered content bytes before entering tool markup.
+                            tail_c, emitted_content = _flush_utf8_delta(
+                                self.tokenizer,
+                                content_ids,
+                                emitted_content,
+                                final=True,
+                            )
+                            if tail_c:
+                                yield {"content": tail_c}
+                            in_tool_call = True
+                            tool_buf = [picked]
+                        elif in_tool_call:
+                            tool_buf.append(picked)
+                            if picked == tool_close_id:
+                                try:
+                                    parsed_tc = self.tokenizer.parse_assistant_response_ids(
+                                        tool_buf, tools=tools
+                                    )
+                                    raw_calls = parsed_tc.get("tool_calls") or []
+                                except ValueError:
+                                    raw_calls = []
+                                if raw_calls:
+                                    norm_calls = normalize_openai_tool_calls(raw_calls)
+                                    emitted_tool_calls += len(norm_calls)
+                                    yield {"tool_calls": norm_calls}
+                                else:
+                                    incomplete_tool_markup = True
+                                in_tool_call = False
+                                tool_buf = []
+                        else:
+                            content_ids.append(picked)
+                            delta_c, emitted_content = _flush_utf8_delta(
+                                self.tokenizer,
+                                content_ids,
+                                emitted_content,
+                                final=False,
+                            )
+                            if delta_c:
+                                yield {"content": delta_c}
+                    else:
+                        content_ids.append(picked)
+                        delta_c, emitted_content = _flush_utf8_delta(
+                            self.tokenizer,
+                            content_ids,
+                            emitted_content,
+                            final=False,
+                        )
+                        if delta_c:
+                            yield {"content": delta_c}
+
+                    if loop_abort and _is_repeat_abort(
+                        output, matcher, self.tokenizer
+                    ):
+                        reason = "loop"
+                        break
+                    if matcher is not None and matcher.is_stopped():
+                        reason = "stop"
+                        break
+                    if len(output) < eff_ans_max:
+                        hidden = self._decode(picked, cache)
+
+            if (
+                reason == "length"
+                and matcher is not None
+                and matcher.is_accepting()
+                and len(output) >= len(helper.upfront_ff)
+            ):
+                reason = "stop"
+
+            tail_c, emitted_content = _flush_utf8_delta(
+                self.tokenizer, content_ids, emitted_content, final=True
+            )
+            if tail_c:
+                yield {"content": tail_c}
+            if in_tool_call and tool_buf:
+                incomplete_tool_markup = True
+
+            if (
+                emitted_tool_calls > 0
+                and not incomplete_tool_markup
+                and reason == "stop"
+            ):
+                reason = "tool_calls"
+
+            yield {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": len(think_ids) + generated_close + len(output),
+                "finish_reason": reason,
+            }
 
     def extract_json(self, prompt, schema, **options):
         """Generate and parse one complete schema-constrained JSON value."""

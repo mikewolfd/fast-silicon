@@ -34,6 +34,12 @@ _EXPORTS = {
     "recommended_mtp_draft_k": "mtp",
     "can_use_single_submission_mtp": "mtp",
     "run_decode_mtp": "mtp",
+    "ParquetExtractSummary": "pipeline",
+    "extract_parquet": "pipeline",
+    "extract_jsonl": "pipeline",
+    "FastQwen4OpenAIAdapter": "server",
+    "FastQwen4Server": "server",
+    "make_qwen4_handler": "server",
 }
 __all__ = list(_EXPORTS)
 

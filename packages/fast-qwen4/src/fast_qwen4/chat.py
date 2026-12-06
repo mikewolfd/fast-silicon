@@ -8,10 +8,12 @@ from itertools import groupby
 import json
 import re
 from typing import Literal, Protocol
+import uuid
 
 IM_START, IM_END = "<|im_start|>", "<|im_end|>"
 THINK_O, THINK_C = "<think>", "</think>"
 TOOL_CALL_O, TOOL_CALL_C = "<tool_call>", "</tool_call>"
+DEFAULT_THINKING_BUDGET_TOKENS = 512
 ReasoningEffort = Literal["off", "low", "high", "xhigh"]
 _MEDIA = {
     "image": "<|vision_start|><|image_pad|><|vision_end|>",
@@ -468,3 +470,115 @@ def parse_assistant_response_ids(
         except ValueError:
             break
     return {"reasoning_content": reasoning, "content": content, "tool_calls": calls}
+
+
+def _check_int(value, name: str, *, min_value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < min_value:
+        kind = "positive" if min_value >= 1 else "non-negative"
+        raise ValueError(f"{name} must be a {kind} integer, got {value!r}")
+    return int(value)
+
+
+def resolve_thinking_controls(
+    *,
+    enable_thinking: bool | None = None,
+    reasoning_effort: ReasoningEffort | None = None,
+    thinking_budget_tokens: int | None = None,
+    answer_max_tokens: int | None = None,
+    max_tokens: int = 512,
+    require_positive_answer: bool = False,
+) -> tuple[bool, ReasoningEffort, int | None, int]:
+    """Resolve Qwen4 thinking flags and budgets into `(enable, effort, think_budget, answer_max)`."""
+    min_ans = 1 if require_positive_answer else 0
+    eff_max = _check_int(max_tokens, "max_tokens", min_value=min_ans)
+    eff_ans = (
+        eff_max
+        if answer_max_tokens is None
+        else _check_int(answer_max_tokens, "answer_max_tokens", min_value=min_ans)
+    )
+    budget = (
+        None
+        if thinking_budget_tokens is None
+        else _check_int(thinking_budget_tokens, "thinking_budget_tokens", min_value=0)
+    )
+    if enable_thinking is None and reasoning_effort is None:
+        if budget is not None and budget > 0:
+            return True, "high", budget, eff_ans
+        return False, "off", None, eff_ans
+
+    effort = Qwen4ChatEncoder.normalize_thinking_controls(
+        enable_thinking=enable_thinking,
+        reasoning_effort=reasoning_effort,
+    )
+    if effort == "off":
+        if budget is not None and budget > 0:
+            raise ValueError(
+                "Cannot combine reasoning_effort='off' or enable_thinking=False "
+                "with a positive thinking_budget_tokens"
+            )
+        return False, "off", None, eff_ans
+    if budget is not None and budget == 0:
+        raise ValueError(
+            "thinking_budget_tokens must be positive when thinking is enabled"
+        )
+    return (
+        True,
+        effort,
+        DEFAULT_THINKING_BUDGET_TOKENS if budget is None else budget,
+        eff_ans,
+    )
+
+
+def validate_tools_spec(tools) -> list[dict] | None:
+    """Validate an OpenAI-style function `tools` list without importing MLX."""
+    if tools is None:
+        return None
+    if not isinstance(tools, list):
+        raise ValueError("`tools` must be a list of tool definitions")
+    if not tools:
+        return None
+    for tool in tools:
+        if not isinstance(tool, dict):
+            raise ValueError(f"unsupported tool spec: {tool!r}")
+        ttype = tool.get("type")
+        if ttype is not None and ttype != "function":
+            raise ValueError(f"unsupported tool type: {ttype!r}")
+        fn = tool.get("function") if "function" in tool else tool
+        if not isinstance(fn, dict):
+            raise ValueError(f"tool definition missing function object: {tool!r}")
+        name = fn.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"tool definition requires a non-empty name: {tool!r}")
+        params = fn.get("parameters")
+        if params is not None and not isinstance(params, dict):
+            raise ValueError(
+                f"tool parameters for {name!r} must be a JSON Schema object"
+            )
+    return tools
+
+
+def normalize_openai_tool_calls(parsed_calls: Sequence[dict]) -> list[dict]:
+    """Normalize parsed Qwen4 tool calls into OpenAI `tool_calls` entries."""
+    out: list[dict] = []
+    for call in parsed_calls:
+        fn = call.get("function") if isinstance(call.get("function"), dict) else call
+        raw_args = fn.get("arguments", {})
+        args_str = (
+            raw_args
+            if isinstance(raw_args, str)
+            else json.dumps(raw_args, ensure_ascii=False)
+        )
+        call_id = call.get("id")
+        if not isinstance(call_id, str) or not call_id:
+            call_id = f"call_{uuid.uuid4().hex[:24]}"
+        out.append(
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": str(fn["name"]),
+                    "arguments": args_str,
+                },
+            }
+        )
+    return out

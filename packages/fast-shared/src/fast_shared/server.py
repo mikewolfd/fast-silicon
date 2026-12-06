@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -185,29 +185,39 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
 
     def _send_sse(self, events: Iterable[dict[str, Any]]) -> None:
         it = iter(events)
-        first_chunk: bytes | None = None
+        headers_sent = False
         try:
-            first_ev = next(it)
-        except StopIteration:
-            first_ev = None
-        if first_ev is not None:
-            first_chunk = f"data: {json.dumps(first_ev, ensure_ascii=False)}\n\n".encode("utf-8")
+            first_chunk: bytes | None = None
+            try:
+                first_ev = next(it)
+            except StopIteration:
+                first_ev = None
+            if first_ev is not None:
+                first_chunk = f"data: {json.dumps(first_ev, ensure_ascii=False)}\n\n".encode("utf-8")
 
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.close_connection = True
-        if first_chunk is not None:
-            self.wfile.write(first_chunk)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            headers_sent = True
+            if first_chunk is not None:
+                self.wfile.write(first_chunk)
+                self.wfile.flush()
+            for ev in it:
+                chunk = f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8")
+                self.wfile.write(chunk)
+                self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
-        for ev in it:
-            chunk = f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8")
-            self.wfile.write(chunk)
-            self.wfile.flush()
-        self.wfile.write(b"data: [DONE]\n\n")
-        self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            if not headers_sent:
+                raise
+        finally:
+            close_fn = getattr(it, "close", None)
+            if callable(close_fn):
+                close_fn()
 
 
 class _ReuseAddrThreadingHTTPServer(ThreadingHTTPServer):
@@ -536,6 +546,19 @@ class EmbeddingHTTPServer(ManagedHTTPServer):
         )
 
 
+def _format_sse_tool_calls(
+    tool_calls: Sequence[Mapping[str, Any]],
+    start_index: int = 0,
+) -> list[dict[str, Any]]:
+    formatted: list[dict[str, Any]] = []
+    for offset, raw_tc in enumerate(tool_calls):
+        tc = dict(raw_tc)
+        if "index" not in tc or tc["index"] is None:
+            tc["index"] = start_index + offset
+        formatted.append(tc)
+    return formatted
+
+
 def build_chat_completion(
     req_model: str,
     item: Any,
@@ -544,7 +567,14 @@ def build_chat_completion(
     extra_key: str | None = None,
 ) -> dict[str, Any]:
     """Format an OpenAI `/v1/chat/completions` JSON response."""
-    msg: dict[str, Any] = {"role": "assistant", "content": item.text}
+    tool_calls = getattr(item, "tool_calls", None)
+    has_tool_calls = isinstance(tool_calls, list) and len(tool_calls) > 0
+    content_val: str | None = item.text
+    if has_tool_calls and not content_val:
+        content_val = None
+    msg: dict[str, Any] = {"role": "assistant", "content": content_val}
+    if has_tool_calls:
+        msg["tool_calls"] = tool_calls
     reasoning = getattr(item, "reasoning", None)
     if reasoning:
         msg["reasoning"] = reasoning
@@ -642,13 +672,30 @@ def iter_chat_sse_events(
                 "choices": [{"index": 0, "delta": {"reasoning": str(reasoning)}, "finish_reason": None}],
             }
 
-        yield {
-            "id": cmpl_id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": req_model,
-            "choices": [{"index": 0, "delta": {"content": item.text}, "finish_reason": None}],
-        }
+        tool_calls = getattr(item, "tool_calls", None)
+        has_tool_calls = isinstance(tool_calls, list) and len(tool_calls) > 0
+        if item.text or not has_tool_calls:
+            yield {
+                "id": cmpl_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": req_model,
+                "choices": [{"index": 0, "delta": {"content": item.text}, "finish_reason": None}],
+            }
+        if has_tool_calls:
+            yield {
+                "id": cmpl_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": req_model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"tool_calls": _format_sse_tool_calls(tool_calls, 0)},
+                        "finish_reason": None,
+                    }
+                ],
+            }
 
         if stats_out is not None:
             stats_out.update(
@@ -689,82 +736,113 @@ def iter_chat_sse_events(
     # Peek the first chunk BEFORE emitting the assistant role header so prefill /
     # first-token generation failures surface cleanly before HTTP 200 SSE commit.
     it_stream = iter(item)
-    first_chunks: tuple[Any, ...]
+    tool_call_index = 0
     try:
-        first_raw = next(it_stream)
-        first_chunks = (first_raw,)
-    except StopIteration:
-        first_chunks = ()
+        first_chunks: tuple[Any, ...]
+        try:
+            first_raw = next(it_stream)
+            first_chunks = (first_raw,)
+        except StopIteration:
+            first_chunks = ()
 
-    yield role_event
+        yield role_event
 
-    def _iter_peeked_stream() -> Iterator[Any]:
-        yield from first_chunks
-        yield from it_stream
+        def _iter_peeked_stream() -> Iterator[Any]:
+            yield from first_chunks
+            yield from it_stream
 
-    for raw_chunk in _iter_peeked_stream():
-        delta_text: str | None = None
-        reasoning_text: str | None = None
-        if isinstance(raw_chunk, str):
-            delta_text = raw_chunk
-        elif isinstance(raw_chunk, Mapping):
-            raw_delta = raw_chunk.get("delta")
-            if isinstance(raw_delta, Mapping):
-                if raw_delta.get("content") is not None:
-                    delta_text = str(raw_delta["content"])
-                if raw_delta.get("reasoning") is not None:
-                    reasoning_text = str(raw_delta["reasoning"])
-            elif isinstance(raw_delta, str):
-                delta_text = raw_delta
+        for raw_chunk in _iter_peeked_stream():
+            delta_text: str | None = None
+            reasoning_text: str | None = None
+            tool_calls_chunk: list[Mapping[str, Any]] | None = None
+            if isinstance(raw_chunk, str):
+                delta_text = raw_chunk
+            elif isinstance(raw_chunk, Mapping):
+                raw_delta = raw_chunk.get("delta")
+                if isinstance(raw_delta, Mapping):
+                    if raw_delta.get("content") is not None:
+                        delta_text = str(raw_delta["content"])
+                    if raw_delta.get("reasoning") is not None:
+                        reasoning_text = str(raw_delta["reasoning"])
+                    if isinstance(raw_delta.get("tool_calls"), list):
+                        tool_calls_chunk = raw_delta["tool_calls"]
+                elif isinstance(raw_delta, str):
+                    delta_text = raw_delta
+                else:
+                    for k_txt in ("content", "text", "token"):
+                        if raw_chunk.get(k_txt) is not None:
+                            delta_text = str(raw_chunk[k_txt])
+                            break
+                if reasoning_text is None and raw_chunk.get("reasoning") is not None:
+                    reasoning_text = str(raw_chunk["reasoning"])
+                if tool_calls_chunk is None and isinstance(raw_chunk.get("tool_calls"), list):
+                    tool_calls_chunk = raw_chunk["tool_calls"]
+                if raw_chunk.get("prompt_tokens") is not None:
+                    prompt_toks = int(raw_chunk["prompt_tokens"])
+                if raw_chunk.get("completion_tokens") is not None:
+                    explicit_comp_toks = int(raw_chunk["completion_tokens"])
+                if raw_chunk.get("finish_reason") is not None:
+                    finish_reason = str(raw_chunk["finish_reason"])
             else:
-                for k_txt in ("content", "text", "token"):
-                    if raw_chunk.get(k_txt) is not None:
-                        delta_text = str(raw_chunk[k_txt])
+                for attr_txt in ("delta", "content", "text", "token"):
+                    val_txt = getattr(raw_chunk, attr_txt, None)
+                    if val_txt is not None:
+                        delta_text = str(val_txt)
                         break
-            if reasoning_text is None and raw_chunk.get("reasoning") is not None:
-                reasoning_text = str(raw_chunk["reasoning"])
-            if raw_chunk.get("prompt_tokens") is not None:
-                prompt_toks = int(raw_chunk["prompt_tokens"])
-            if raw_chunk.get("completion_tokens") is not None:
-                explicit_comp_toks = int(raw_chunk["completion_tokens"])
-            if raw_chunk.get("finish_reason") is not None:
-                finish_reason = str(raw_chunk["finish_reason"])
-        else:
-            for attr_txt in ("delta", "content", "text", "token"):
-                val_txt = getattr(raw_chunk, attr_txt, None)
-                if val_txt is not None:
-                    delta_text = str(val_txt)
-                    break
-            val_reas = getattr(raw_chunk, "reasoning", None)
-            if val_reas is not None:
-                reasoning_text = str(val_reas)
-            if getattr(raw_chunk, "prompt_tokens", None) is not None:
-                prompt_toks = int(raw_chunk.prompt_tokens)
-            if getattr(raw_chunk, "completion_tokens", None) is not None:
-                explicit_comp_toks = int(raw_chunk.completion_tokens)
-            if getattr(raw_chunk, "finish_reason", None) is not None:
-                finish_reason = str(raw_chunk.finish_reason)
+                val_reas = getattr(raw_chunk, "reasoning", None)
+                if val_reas is not None:
+                    reasoning_text = str(val_reas)
+                val_tcs = getattr(raw_chunk, "tool_calls", None)
+                if isinstance(val_tcs, list):
+                    tool_calls_chunk = val_tcs
+                if getattr(raw_chunk, "prompt_tokens", None) is not None:
+                    prompt_toks = int(raw_chunk.prompt_tokens)
+                if getattr(raw_chunk, "completion_tokens", None) is not None:
+                    explicit_comp_toks = int(raw_chunk.completion_tokens)
+                if getattr(raw_chunk, "finish_reason", None) is not None:
+                    finish_reason = str(raw_chunk.finish_reason)
 
-        if (delta_text or reasoning_text) and ttft_ms_opt is None:
-            ttft_ms_opt = round((time.perf_counter() - t0) * 1000.0, 3)
+            if (delta_text or reasoning_text or tool_calls_chunk) and ttft_ms_opt is None:
+                ttft_ms_opt = round((time.perf_counter() - t0) * 1000.0, 3)
 
-        if reasoning_text:
-            yield {
-                "id": cmpl_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": req_model,
-                "choices": [{"index": 0, "delta": {"reasoning": reasoning_text}, "finish_reason": None}],
-            }
-        if delta_text:
-            streamed_chunks += 1
-            yield {
-                "id": cmpl_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": req_model,
-                "choices": [{"index": 0, "delta": {"content": delta_text}, "finish_reason": None}],
-            }
+            if reasoning_text:
+                yield {
+                    "id": cmpl_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": req_model,
+                    "choices": [{"index": 0, "delta": {"reasoning": reasoning_text}, "finish_reason": None}],
+                }
+            if delta_text:
+                streamed_chunks += 1
+                yield {
+                    "id": cmpl_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": req_model,
+                    "choices": [{"index": 0, "delta": {"content": delta_text}, "finish_reason": None}],
+                }
+            if tool_calls_chunk:
+                formatted_tcs = _format_sse_tool_calls(tool_calls_chunk, tool_call_index)
+                tool_call_index += len(formatted_tcs)
+                streamed_chunks += 1
+                yield {
+                    "id": cmpl_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": req_model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"tool_calls": formatted_tcs},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+    finally:
+        close_fn = getattr(it_stream, "close", None)
+        if callable(close_fn):
+            close_fn()
 
     eff_ttft_ms = ttft_ms_opt if ttft_ms_opt is not None else round((time.perf_counter() - t0) * 1000.0, 3)
     total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -902,6 +980,19 @@ def _gen_kwargs(req: dict[str, Any], *, default_whitespace_flexible: Any = _UNSE
     return kw
 
 
+def _extra_key_value(value: Any) -> Any:
+    """Encode unhashable batch extras (such as `tools`) into order-preserving hashable keys."""
+    if isinstance(value, (bool, int, float, str, bytes, type(None))):
+        return value
+    if isinstance(value, (list, Mapping)):
+        return json.dumps(value, sort_keys=False, ensure_ascii=False, separators=(",", ":"))
+    try:
+        hash(value)
+        return value
+    except TypeError:
+        return json.dumps(value, sort_keys=False, ensure_ascii=False, separators=(",", ":"), default=repr)
+
+
 @dataclass
 class _PendingChatRequest:
     key: tuple[Any, ...]
@@ -977,7 +1068,7 @@ class ChatMicroBatcher:
             bool(enable_thinking),
             system_prompt,
             compact,
-            tuple(sorted(clean_extra.items())),
+            tuple((k, _extra_key_value(v)) for k, v in sorted(clean_extra.items())),
         )
         kwargs: dict[str, Any] = {
             "json_schema": json_schema,
@@ -1213,6 +1304,14 @@ class OpenAIChatAdapter:
             payload.update(self._extra_health(self.engine))
         return payload
 
+    def prepare_chat_kwargs(
+        self,
+        req: dict[str, Any],
+        kw: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Validate or customize chat generation kwargs before stream or batch dispatch."""
+        return kw
+
     def handle_chat_completion(
         self,
         req: dict[str, Any],
@@ -1227,6 +1326,10 @@ class OpenAIChatAdapter:
         kw = _gen_kwargs(req, default_whitespace_flexible=self.default_whitespace_flexible)
         kw["use_chat_template"] = bool(extract_request_param(req, "use_chat_template", True))
         kw.pop("batch_size", None)
+        try:
+            kw = self.prepare_chat_kwargs(req, kw)
+        except ValueError as exc:
+            return 400, {"error": {"message": str(exc), "type": "invalid_request_error"}}, False
         if bool(req.get("stream", False)):
             t0 = time.perf_counter()
             sopts = req.get("stream_options") or {}

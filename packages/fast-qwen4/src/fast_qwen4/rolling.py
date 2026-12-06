@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+import time
 from typing import Any, Literal
 
 import mlx.core as mx
@@ -21,7 +22,12 @@ from fast_shared.prefix_tree import (
 )
 
 from .chat import THINK_C, THINK_O, Qwen4ChatEncoder
-from .engine import FastQwen4Engine, GenerationItem, _is_repeat_abort
+from .engine import (
+    FastQwen4Engine,
+    GenerationItem,
+    _is_repeat_abort,
+    _populate_json_validity,
+)
 from .grammar import PerDocGrammarHelper, Qwen4GrammarHelper, compute_rolling_doc_order
 from .model import DeltaSlotSnapshot, Qwen4Cache, RollingDeltaSlotCache
 from .ple import PLESnapshot, ZipfianPackedPLECache, recommended_ple_cache_bytes
@@ -568,11 +574,14 @@ class FastQwen4RollingEngine:
         run: _ActivePass,
     ) -> None:
         text = self.engine.tokenizer.decode(slot.output_ids, skip_special_tokens=True)
+        n_out = len(slot.output_ids)
         results[slot.doc_index] = GenerationItem(
             text=text,
             token_ids=list(slot.output_ids),
             finish_reason=slot.finish_reason,
             telemetry=slot.telemetry,
+            completion_tokens=n_out,
+            answer_tokens=n_out,
         )
         run.slots[slot.slot_id] = None
 
@@ -1337,6 +1346,7 @@ class FastQwen4RollingEngine:
         json_schema: str | dict | None = None,
         json_schemas: Sequence[str | dict | None] | None = None,
         whitespace_flexible: bool | None = None,
+        max_whitespace_run: int | None = None,
         temperature: float = 0.0,
         top_p: float = 1.0,
         seed: int | None = None,
@@ -1484,13 +1494,19 @@ class FastQwen4RollingEngine:
                         )
 
             if not any_thinking:
+                t_pass0 = time.perf_counter()
                 has_any_schema = any(s is not None for s in resolved_schemas)
+                grammar_kw: dict[str, Any] = {
+                    "whitespace_flexible": whitespace_flexible,
+                }
+                if max_whitespace_run is not None:
+                    grammar_kw["max_whitespace_run"] = int(max_whitespace_run)
                 per_doc_grammar = (
                     PerDocGrammarHelper.from_schemas(
                         tok,
                         resolved_schemas,
                         self.engine.new_to_old,
-                        whitespace_flexible=whitespace_flexible,
+                        **grammar_kw,
                     )
                     if has_any_schema
                     else None
@@ -1525,6 +1541,29 @@ class FastQwen4RollingEngine:
                     pass_capacity=pass_cap,
                     stats=stats,
                 )
+                for idx, (it, spec) in enumerate(zip(items, resolved_schemas)):
+                    it.prompt_tokens = len(encoded_prompts[idx])
+                    it.answer_tokens = len(it.token_ids)
+                    it.completion_tokens = len(it.token_ids)
+                    it.thinking_tokens = 0
+                    it.protocol_tokens = 0
+                    doc_helper = (
+                        per_doc_grammar.helper_for_doc(idx)
+                        if per_doc_grammar is not None
+                        else None
+                    )
+                    _populate_json_validity(
+                        it, json_schema=spec, grammar_helper=doc_helper
+                    )
+                stats["decode_sec"] = round(time.perf_counter() - t_pass0, 6)
+                stats["docs"] = n_docs
+                stats["prompt_tokens"] = sum(it.prompt_tokens for it in items)
+                stats["completion_tokens"] = sum(it.completion_tokens for it in items)
+                stats["thinking_tokens"] = 0
+                stats["answer_tokens"] = sum(it.answer_tokens for it in items)
+                stats["protocol_tokens"] = 0
+                stats["valid_json_count"] = sum(1 for it in items if it.valid_json)
+                stats["valid_schema_count"] = sum(1 for it in items if it.valid_schema)
                 stats["ple_cache"] = self.ple_cache_stats()
                 if self.prefix_tree is not None:
                     stats["prefix_tree"] = self.prefix_tree.stats()
@@ -1532,6 +1571,7 @@ class FastQwen4RollingEngine:
 
             # Two-pass bounded thinking.
             assert think_budget is not None and think_close_id is not None
+            t_pass0 = time.perf_counter()
             stats["thinking_passes"] = 1
             think_doc_indices = [i for i, flag in enumerate(think_enabled) if flag]
             p1_prompts = [encoded_prompts[i] for i in think_doc_indices]
@@ -1567,7 +1607,7 @@ class FastQwen4RollingEngine:
             p2_prefix_lens: list[int] = []
             p2_schemas: list[str | dict | None] = []
             p2_budgets: list[int] = []
-            reasoning_by_doc: dict[int, tuple[list[int], str]] = {}
+            reasoning_by_doc: dict[int, tuple[list[int], str, int, int]] = {}
 
             think_result_by_doc = dict(zip(think_doc_indices, p1_items))
             for idx in range(n_docs):
@@ -1581,6 +1621,12 @@ class FastQwen4RollingEngine:
                 t_item = think_result_by_doc[idx]
                 t_ids = list(t_item.token_ids)
                 t_text = tok.decode(t_ids, skip_special_tokens=True)
+                gen_close = (
+                    len(think_close_ids) if t_item.finish_reason == "think_close" else 0
+                )
+                ins_close = (
+                    len(think_close_ids) if t_item.finish_reason == "length" else 0
+                )
                 if t_item.finish_reason not in ("think_close", "length"):
                     # Ordinary EOS, invalid_logits, or loop before close is terminal.
                     final_items[idx] = GenerationItem(
@@ -1593,6 +1639,12 @@ class FastQwen4RollingEngine:
                             "content": None,
                             "tool_calls": [],
                         },
+                        prompt_tokens=len(encoded_prompts[idx]),
+                        completion_tokens=len(t_ids),
+                        reasoning=t_text,
+                        thinking_tokens=len(t_ids),
+                        answer_tokens=0,
+                        protocol_tokens=0,
                     )
                     continue
                 if ans_budget_for_thinking == 0:
@@ -1606,6 +1658,12 @@ class FastQwen4RollingEngine:
                             "content": None,
                             "tool_calls": [],
                         },
+                        prompt_tokens=len(encoded_prompts[idx]),
+                        completion_tokens=len(t_ids) + gen_close,
+                        reasoning=t_text,
+                        thinking_tokens=len(t_ids),
+                        answer_tokens=0,
+                        protocol_tokens=ins_close,
                     )
                     continue
                 p2_prompt = encoded_prompts[idx] + t_ids + list(think_close_ids)
@@ -1613,7 +1671,7 @@ class FastQwen4RollingEngine:
                     raise ValueError(
                         f"Prompt {idx} pass-2 length + answer budget exceeds capacity ({cap_limit})"
                     )
-                reasoning_by_doc[idx] = (t_ids, t_text)
+                reasoning_by_doc[idx] = (t_ids, t_text, gen_close, ins_close)
                 p2_doc_indices.append(idx)
                 p2_prompts.append(p2_prompt)
                 p2_prefix_lens.append(len(encoded_prompts[idx]))
@@ -1622,12 +1680,17 @@ class FastQwen4RollingEngine:
 
             if p2_doc_indices:
                 has_p2_schema = any(s is not None for s in p2_schemas)
+                p2_grammar_kw: dict[str, Any] = {
+                    "whitespace_flexible": whitespace_flexible,
+                }
+                if max_whitespace_run is not None:
+                    p2_grammar_kw["max_whitespace_run"] = int(max_whitespace_run)
                 p2_grammar = (
                     PerDocGrammarHelper.from_schemas(
                         tok,
                         p2_schemas,
                         self.engine.new_to_old,
-                        whitespace_flexible=whitespace_flexible,
+                        **p2_grammar_kw,
                     )
                     if has_p2_schema
                     else None
@@ -1664,21 +1727,55 @@ class FastQwen4RollingEngine:
                     prefix_eligible_lens=p2_prefix_lens,
                     rng_doc_indices=p2_doc_indices,
                 )
-                for orig_idx, ans_item in zip(p2_doc_indices, p2_items):
+                for p2_pos, (orig_idx, ans_item) in enumerate(
+                    zip(p2_doc_indices, p2_items)
+                ):
+                    ans_item.prompt_tokens = len(encoded_prompts[orig_idx])
+                    ans_item.answer_tokens = len(ans_item.token_ids)
                     if orig_idx in reasoning_by_doc:
-                        _, r_text = reasoning_by_doc[orig_idx]
+                        r_ids, r_text, gen_close, ins_close = reasoning_by_doc[orig_idx]
+                        ans_item.reasoning = r_text
+                        ans_item.thinking_tokens = len(r_ids)
+                        ans_item.protocol_tokens = ins_close
+                        ans_item.completion_tokens = (
+                            len(r_ids) + gen_close + len(ans_item.token_ids)
+                        )
                         ans_item.message = {
                             "reasoning_content": r_text,
                             "content": ans_item.text or None,
                             "tool_calls": [],
                         }
+                    else:
+                        ans_item.thinking_tokens = 0
+                        ans_item.protocol_tokens = 0
+                        ans_item.completion_tokens = len(ans_item.token_ids)
+                    doc_helper = (
+                        p2_grammar.helper_for_doc(p2_pos)
+                        if p2_grammar is not None
+                        else None
+                    )
+                    _populate_json_validity(
+                        ans_item,
+                        json_schema=p2_schemas[p2_pos],
+                        grammar_helper=doc_helper,
+                    )
                     final_items[orig_idx] = ans_item
 
+            out_items = [item for item in final_items if item is not None]
+            stats["decode_sec"] = round(time.perf_counter() - t_pass0, 6)
+            stats["docs"] = n_docs
+            stats["prompt_tokens"] = sum(it.prompt_tokens for it in out_items)
+            stats["completion_tokens"] = sum(it.completion_tokens for it in out_items)
+            stats["thinking_tokens"] = sum(it.thinking_tokens for it in out_items)
+            stats["answer_tokens"] = sum(it.answer_tokens for it in out_items)
+            stats["protocol_tokens"] = sum(it.protocol_tokens for it in out_items)
+            stats["valid_json_count"] = sum(1 for it in out_items if it.valid_json)
+            stats["valid_schema_count"] = sum(1 for it in out_items if it.valid_schema)
             stats["ple_cache"] = self.ple_cache_stats()
             if self.prefix_tree is not None:
                 stats["prefix_tree"] = self.prefix_tree.stats()
             return GenerationBatchResult(
-                items=[item for item in final_items if item is not None],
+                items=out_items,
                 stats=stats,
             )
 
