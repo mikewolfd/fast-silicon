@@ -131,11 +131,11 @@ def test_whitespace_matcher_masks_and_rolls_back_both_states() -> None:
 @pytest.fixture(scope="module")
 def _linear_inputs():
     rng = np.random.default_rng(2017)
-    return rng.normal(size=(5, 128)).astype(np.float32), rng.normal(size=(24, 128)).astype(np.float32)
+    return rng.normal(size=(16, 256)).astype(np.float32), rng.normal(size=(24, 256)).astype(np.float32)
 
 
-@pytest.mark.parametrize("shape", ((1, 1), (2, 1), (1, 3), (2, 2), (1, 5)))
-@pytest.mark.parametrize("bits", (4, 8, 6))
+@pytest.mark.parametrize("shape", ((1, 1), (2, 1), (1, 3), (2, 2), (1, 5), (1, 8), (1, 9), (1, 16)))
+@pytest.mark.parametrize("bits", (2, 3, 4, 5, 6, 8))
 def test_multi_row_qmv_matches_single_row_bf16(_linear_inputs, shape, bits: int) -> None:
     x_np, w_np = _linear_inputs
     bsz, seq_len = shape
@@ -151,7 +151,7 @@ def test_multi_row_qmv_matches_single_row_bf16(_linear_inputs, shape, bits: int)
     _assert_exact(got, expected)
 
 
-@pytest.mark.parametrize("shape", ((1, 1), (2, 1), (1, 3), (2, 2), (1, 5)))
+@pytest.mark.parametrize("shape", ((1, 1), (2, 1), (1, 3), (2, 2), (1, 5), (1, 8), (1, 9), (1, 16)))
 def test_multi_row_gemv_matches_single_row_bf16(_linear_inputs, shape) -> None:
     x_np, w_np = _linear_inputs
     bsz, seq_len = shape
