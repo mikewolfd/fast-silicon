@@ -691,6 +691,7 @@ class Qwen4QSAIndexer(nn.Module):
         self.n_heads, self.head_dim = n_heads, head_dim
         self.compress_ratio, self.block_topk = compress_ratio, block_topk
         self.token_budget = compress_ratio * block_topk
+        object.__setattr__(self, "sparse_select_calls", 0)
         self.index_qk_proj = nn.Linear(
             hidden_size, (n_heads + 1) * head_dim, bias=False
         )
@@ -730,6 +731,7 @@ class Qwen4QSAIndexer(nn.Module):
         return self.rotate_pooled(mean, position_ids[..., : complete * ratio : ratio])
 
     def select(self, queries, pooled, position_ids, ends, padding, key_len):
+        object.__setattr__(self, "sparse_select_calls", int(self.sparse_select_calls) + 1)
         query = self.rotary_emb(
             self.q_layernorm(queries).transpose(0, 2, 1, 3), position_ids
         )

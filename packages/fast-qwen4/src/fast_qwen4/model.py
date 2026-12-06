@@ -899,7 +899,11 @@ class Qwen4SparseMoeBlock(nn.Module):
         indices, scores = self.route(flat)
         down, inv_order = self.switch_mlp.forward_sorted(flat, indices)
         shared = self.shared_expert(flat)
-        shared_gate = mx.sigmoid(_linear_rows(self.shared_expert_gate, flat))
+        sg_raw = _linear_rows(self.shared_expert_gate, flat)
+        if self.fp32_router:
+            shared_gate = mx.sigmoid(sg_raw.astype(mx.float32))
+            return down, inv_order, scores.astype(mx.float32), shared, shared_gate
+        shared_gate = mx.sigmoid(sg_raw)
         return (
             down,
             inv_order,
@@ -917,9 +921,15 @@ class Qwen4SparseMoeBlock(nn.Module):
             flat_scores = scores.reshape(-1, self.top_k)
             y = self.switch_mlp(flat, flat_idx, exact=True)
             shared = self.shared_expert(x_3d, exact=True).reshape(-1, x.shape[-1])
-            shared_gate = mx.sigmoid(
-                _exact_linear(self.shared_expert_gate, x_3d).reshape(-1, 1)
-            )
+            sg_raw = _exact_linear(self.shared_expert_gate, x_3d).reshape(-1, 1)
+            if self.fp32_router:
+                return (
+                    y,
+                    flat_scores.astype(mx.float32),
+                    shared,
+                    mx.sigmoid(sg_raw.astype(mx.float32)),
+                )
+            shared_gate = mx.sigmoid(sg_raw)
             return y, flat_scores.astype(y.dtype), shared, shared_gate
         flat = x.reshape(-1, x.shape[-1])
         if fast_b1 and self._can_fast_b1_route(flat):
@@ -933,11 +943,27 @@ class Qwen4SparseMoeBlock(nn.Module):
         indices, scores = self.route(flat)
         y = self.switch_mlp(flat, indices)
         shared = self.shared_expert(flat)
-        shared_gate = mx.sigmoid(_linear_rows(self.shared_expert_gate, flat))
+        sg_raw = _linear_rows(self.shared_expert_gate, flat)
+        if self.fp32_router:
+            return (
+                y,
+                scores.astype(mx.float32),
+                shared,
+                mx.sigmoid(sg_raw.astype(mx.float32)),
+            )
+        shared_gate = mx.sigmoid(sg_raw)
         return y, scores.astype(y.dtype), shared, shared_gate
 
     def __call__(self, x, *, fast_b1=False, exact=False):
         y, scores, shared, shared_gate = self.components(x, fast_b1=fast_b1, exact=exact)
+        if self.fp32_router:
+            # Opt-in FP32 router+combine ablation: accumulate weighted experts and shared
+            # expert in float32 before casting back to the residual activation dtype.
+            routed = (
+                y.astype(mx.float32) * scores.astype(mx.float32)[..., None]
+            ).sum(axis=-2)
+            combined = routed + shared.astype(mx.float32) * shared_gate.astype(mx.float32)
+            return combined.astype(y.dtype).reshape(x.shape)
         routed = (y * scores[..., None]).sum(axis=-2)
         return (routed + shared * shared_gate).reshape(x.shape)
 
@@ -1028,6 +1054,10 @@ class Qwen4DecoderLayer(nn.Module):
         mixed, gates = b1.hc_mix(mlp_hc, normed)
         if next_norm is None:
             return hc_write(hidden, self.mlp(mixed, fast_b1=True), gates), None
+        if self.mlp.fp32_router:
+            return b1.hc_write_norm(
+                hidden, self.mlp(mixed, fast_b1=True), gates, next_norm
+            )
         return b1.moe_write_norm(
             hidden, *self.mlp.components(mixed, fast_b1=True), gates, next_norm
         )
@@ -1062,7 +1092,10 @@ class Qwen4DecoderLayer(nn.Module):
         mlp_hc = self.mlp_hyper_connection
         hidden, normed = b1.hc_write_norm(hidden, branch, gates, mlp_hc.hc_norm)
         mixed, gates = mlp_hc.mix_from_normed(normed)
-        if mixed.shape[0] * mixed.shape[1] * self.mlp.top_k >= 64:
+        if (
+            not self.mlp.fp32_router
+            and mixed.shape[0] * mixed.shape[1] * self.mlp.top_k >= 64
+        ):
             down, inv_order, scores, shared, shared_gate = self.mlp.components_sorted(
                 mixed
             )

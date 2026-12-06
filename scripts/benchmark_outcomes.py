@@ -38,7 +38,9 @@ from fast_shared.bench import (
     EXIT_SKIP,
     FourBucketMemoryProbe,
     check_system_quiescence,
+    collect_daemon_four_bucket_metrics,
     collect_env_telemetry,
+    probe_mapped_files,
     run_isolated_json_worker,
     wired_limit,
     write_worker_json,
@@ -138,6 +140,7 @@ PACKAGE_SPECS: tuple[OutcomePackageSpec, ...] = (
     OutcomePackageSpec("fast-decision-models", 2, "FAST_DECISION_MODELS_HOME", "Laya-ANE & Kev-0.8B decisions (Cat 2)"),
     OutcomePackageSpec("fast-gemma4", 4, "FAST_GEMMA4_HOME", "Gemma-4 chat/IF/reasoning & structured JSON (Cat 3+4)"),
     OutcomePackageSpec("fast-qwen3", 4, "FAST_QWEN3_HOME", "Qwen3.5/3.6 hybrid GDN+GQA chat & structured JSON (Cat 3+4)"),
+    OutcomePackageSpec("fast-qwen4", 4, "FAST_QWEN4_HOME", "Qwen4-35B-A3B hybrid GDN/QSA+MoE+PLE structured JSON, MTP & long-context (Cat 4)"),
     OutcomePackageSpec("fast-gpt-oss", 4, "FAST_GPT_OSS_HOME", "GPT-OSS-20B chat/reasoning & structured JSON (Cat 3+4)"),
     OutcomePackageSpec("fast-ocr", 5, "FAST_OCR_HOME", "Apple Vision ANE + FastOvisOCREngine / NuExtract3 OCR (Cat 5)"),
 )
@@ -599,6 +602,15 @@ def _parse_extra_flags(extra_args: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--no-kv-i8", action="store_true", default=False)
     p.add_argument("--kv-mode", choices=("auto", "bf16", "q8", "q4_quarot"), default=None)
     p.add_argument("--qwen-rolling", choices=("auto", "on", "off"), default=None, help="fast-qwen3 generate_batch(rolling=...)")
+    # fast-qwen4 Rung 2 worker flags
+    p.add_argument("--qwen4-suite", choices=("cat4", "mtp", "gdn", "cot"), default="cat4")
+    p.add_argument("--qwen4-manifest", default=None, help="Pinned JSON manifest for fast-qwen4 mtp/gdn/cot suites")
+    p.add_argument("--ple-mmap", choices=("auto", "on", "off"), default="auto")
+    p.add_argument("--ple-path", default=None)
+    p.add_argument("--vocab-profile", choices=("full", "ascii_128k", "latin_141k"), default="full")
+    p.add_argument("--mtp", choices=("auto", "on", "off"), default="off")
+    p.add_argument("--gdn-state-mode", choices=("auto", "fp32", "int8_blk32", "int8_ef4"), default="fp32")
+    p.add_argument("--fp32-router", action="store_true", default=False)
     p.add_argument(
         "--pplx-doc-pooling",
         choices=("single", "maxsim_1024", "maxsim_512", "top2_512"),
@@ -2138,6 +2150,8 @@ def _outcome_llm_batch(pkg_name: str, category: int, host_mem_gb: float, request
             batch = 64 if host_mem_gb >= 36.0 else 32
     elif pkg_name in ("fast-qwen3", "public-qwen3.5", "coreai-qwen3.5-4b"):
         batch = 16 if under_36 else 32
+    elif pkg_name == "fast-qwen4":
+        batch = 8
     elif pkg_name in ("fast-gpt-oss", "public-gpt-oss"):
         batch = 8 if under_36 else 16
     else:
@@ -2147,6 +2161,558 @@ def _outcome_llm_batch(pkg_name: str, category: int, host_mem_gb: float, request
     if pkg_name == "public-gemma4":
         batch = min(max(1, batch), _STOCK_GEMMA_MAX_BATCH)
     return batch
+
+
+def _mx_memory_bytes() -> dict[str, int | None]:
+    """Read raw MLX active, cache, and peak bytes; unavailable reads return None (never 0)."""
+    out: dict[str, int | None] = {"active_bytes": None, "cache_bytes": None, "peak_bytes": None}
+    try:
+        import mlx.core as mx
+
+        if hasattr(mx, "get_active_memory"):
+            out["active_bytes"] = int(mx.get_active_memory())
+        if hasattr(mx, "get_cache_memory"):
+            out["cache_bytes"] = int(mx.get_cache_memory())
+        if hasattr(mx, "get_peak_memory"):
+            out["peak_bytes"] = int(mx.get_peak_memory())
+    except Exception:
+        pass
+    return out
+
+
+def _resolve_qwen4_model_dirs(
+    extra: argparse.Namespace,
+    home: Path,
+    *,
+    local_files_only: bool,
+) -> tuple[list[Path], Path | None, Path | None]:
+    """Resolve Qwen4 snapshot, PLE override, and underlying HF blob directories for mmap attribution."""
+    dirs: list[Path] = [home / "artifacts"] if home.exists() else []
+    model_dir: Path | None = None
+    ple_path: Path | None = None
+    try:
+        from fast_qwen4.paths import resolve_paths
+
+        paths = resolve_paths(home)
+        try:
+            ple_path = paths.resolve_ple_path(getattr(extra, "ple_path", None))
+        except FileNotFoundError:
+            ple_path = None
+        try:
+            model_dir = paths.resolve_model_dir(
+                getattr(extra, "model_dir", None),
+                local_files_only=local_files_only,
+            )
+        except FileNotFoundError:
+            model_dir = None
+    except Exception:
+        pass
+
+    seen: set[str] = set()
+    for p in list(dirs):
+        seen.add(str(p.resolve()))
+
+    def _add_dir(cand: Path | None) -> None:
+        if cand is None:
+            return
+        d = cand if cand.is_dir() else cand.parent
+        key = str(d.resolve())
+        if key not in seen:
+            seen.add(key)
+            dirs.append(d.resolve())
+
+    if model_dir is not None:
+        _add_dir(model_dir)
+        # Include resolved HF cache blob directories because VM region paths point to blob targets.
+        try:
+            for entry in model_dir.iterdir():
+                if entry.suffix == ".safetensors" or entry.name.endswith(".safetensors"):
+                    _add_dir(entry.resolve())
+        except OSError:
+            pass
+    if ple_path is not None:
+        _add_dir(ple_path)
+        _add_dir(ple_path.resolve())
+    return dirs, model_dir, ple_path
+
+
+def _collect_qwen4_memory_phase(
+    probe: FourBucketMemoryProbe,
+    model_dirs: Sequence[Path],
+    *,
+    ple_path: Path | None = None,
+) -> dict[str, Any]:
+    """Capture 4-bucket RUSAGE_INFO_V6, resolved safetensors/PLE mapped bytes, and MLX bytes."""
+    daemon_m = collect_daemon_four_bucket_metrics(probe)
+    mapped = probe_mapped_files(model_dirs or None)
+    mlx_b = _mx_memory_bytes()
+    ple_resolved = str(ple_path.resolve()) if ple_path is not None else None
+    safetensors_bytes = 0
+    ple_bytes = 0
+    other_model_bytes = 0
+    resident_by_name: dict[str, int] = {}
+    for raw_path, nbytes in (mapped.get("resident_by_path") or {}).items():
+        nb = int(nbytes)
+        if nb <= 0:
+            continue
+        p_norm = str(raw_path)
+        name = Path(p_norm).name or p_norm
+        if ple_resolved is not None and (p_norm == ple_resolved or p_norm.startswith(ple_resolved + os.sep)):
+            ple_bytes += nb
+            resident_by_name[f"ple:{name}"] = resident_by_name.get(f"ple:{name}", 0) + nb
+        elif p_norm.endswith(".safetensors") or any(p_norm.startswith(str(d)) for d in model_dirs):
+            if "ple" in name.lower():
+                ple_bytes += nb
+                resident_by_name[f"ple:{name}"] = resident_by_name.get(f"ple:{name}", 0) + nb
+            elif p_norm.endswith(".safetensors") or "/blobs/" in p_norm:
+                safetensors_bytes += nb
+                resident_by_name[f"weights:{name}"] = resident_by_name.get(f"weights:{name}", 0) + nb
+            else:
+                other_model_bytes += nb
+                resident_by_name[f"model:{name}"] = resident_by_name.get(f"model:{name}", 0) + nb
+    peak_b = mlx_b["peak_bytes"]
+    return {
+        "four_bucket_v6": daemon_m,
+        "mapped_available": bool(mapped.get("available", False)),
+        "mapped_model_bytes": int(mapped.get("model_bytes", 0)),
+        "mapped_safetensors_bytes": safetensors_bytes,
+        "mapped_ple_bytes": ple_bytes,
+        "mapped_other_model_bytes": other_model_bytes,
+        "mapped_resident_by_file": resident_by_name,
+        "mlx_active_bytes": mlx_b["active_bytes"],
+        "mlx_cache_bytes": mlx_b["cache_bytes"],
+        "mlx_peak_bytes": peak_b,
+        "mlx_peak_gib": round(float(peak_b) / float(2**30), 4) if peak_b is not None else None,
+    }
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fp:
+        for chunk in iter(lambda: fp.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _preflight_qwen4_manifest(
+    suite: str,
+    manifest_path: str | None,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Validate pinned Qwen4 Rung-2 manifest assets and hashes before loading any model weights."""
+    reasons: list[str] = []
+    if not manifest_path:
+        return None, [
+            f"Missing --qwen4-manifest for suite={suite!r}; pin fixtures and hashes in configs/qwen4-rung2-inputs.json before running."
+        ]
+    mpath = Path(manifest_path).expanduser()
+    if not mpath.is_file():
+        return None, [f"Qwen4 manifest not found: {mpath}"]
+    try:
+        data = json.loads(mpath.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, [f"Malformed Qwen4 manifest {mpath}: {exc}"]
+    if not isinstance(data, dict):
+        return None, [f"Qwen4 manifest {mpath} must be a JSON object"]
+    suites = data.get("suites")
+    if not isinstance(suites, dict) or suite not in suites:
+        return None, [f"Qwen4 manifest {mpath} does not define suite {suite!r}"]
+    spec = suites[suite]
+    if not isinstance(spec, dict):
+        return None, [f"Qwen4 manifest suite {suite!r} must be a JSON object"]
+
+    base_dir = mpath.parent
+    # Verify any declared file assets and SHA-256 checksums.
+    assets = spec.get("assets") or []
+    if not isinstance(assets, list):
+        reasons.append(f"Suite {suite!r} 'assets' must be a list")
+    else:
+        for idx, asset in enumerate(assets):
+            if not isinstance(asset, dict) or not asset.get("path"):
+                reasons.append(f"Suite {suite!r} asset[{idx}] missing 'path'")
+                continue
+            ap = Path(str(asset["path"])).expanduser()
+            if not ap.is_absolute():
+                ap = (base_dir / ap).resolve()
+            if not ap.is_file():
+                reasons.append(f"Suite {suite!r} missing asset file: {asset['path']}")
+                continue
+            exp_sha = asset.get("sha256")
+            if not isinstance(exp_sha, str) or len(exp_sha.strip()) != 64:
+                reasons.append(f"Suite {suite!r} asset[{idx}] missing 64-hex sha256 pin")
+                continue
+            got_sha = _sha256_file(ap)
+            if got_sha != exp_sha.strip().lower():
+                reasons.append(
+                    f"Suite {suite!r} asset {asset['path']} sha256 mismatch (expected {exp_sha[:12]}..., got {got_sha[:12]}...)"
+                )
+
+    cases = spec.get("cases")
+    if not isinstance(cases, list) or not cases:
+        reasons.append(f"Suite {suite!r} must declare non-empty 'cases' list")
+    else:
+        for idx, case in enumerate(cases):
+            if not isinstance(case, dict) or not case.get("id"):
+                reasons.append(f"Suite {suite!r} case[{idx}] missing 'id'")
+
+    if suite == "gdn":
+        scorer = spec.get("scorer")
+        if not isinstance(scorer, dict) or not scorer.get("module") or not scorer.get("entrypoint"):
+            reasons.append("Suite 'gdn' requires pinned scorer {'module', 'entrypoint', 'revision'}")
+        else:
+            try:
+                import importlib
+
+                mod = importlib.import_module(str(scorer["module"]))
+                fn = getattr(mod, str(scorer["entrypoint"]), None)
+                if not callable(fn):
+                    reasons.append(
+                        f"Suite 'gdn' scorer {scorer['module']}.{scorer['entrypoint']} is not callable"
+                    )
+            except Exception as exc:
+                reasons.append(
+                    f"Suite 'gdn' scorer {scorer['module']}.{scorer['entrypoint']} import failed: {exc}"
+                )
+
+    if reasons:
+        return None, reasons
+    return {
+        "manifest_sha256": _sha256_file(mpath),
+        "manifest_version": data.get("version"),
+        "suite": suite,
+        "spec": spec,
+    }, []
+
+
+def _qwen4_layer_telemetry(model: Any, requested_gdn_mode: str) -> dict[str, Any]:
+    """Read per-layer effective GDN state modes and QSA sparse selection counts."""
+    eff_gdn = "fp32" if requested_gdn_mode == "auto" else requested_gdn_mode
+    gdn_modes: dict[str, str] = {}
+    sparse_calls_by_layer: dict[str, int] = {}
+    total_sparse_calls = 0
+    for idx, layer in enumerate(getattr(model, "layers", ()) or ()):
+        lin = getattr(layer, "linear_attn", None)
+        if lin is not None and hasattr(lin, "state_mode"):
+            gdn_modes[str(idx)] = str(lin.state_mode(eff_gdn))
+        attn = getattr(layer, "self_attn", None)
+        indexer = getattr(attn, "indexer", None)
+        if indexer is not None and hasattr(indexer, "sparse_select_calls"):
+            cnt = int(getattr(indexer, "sparse_select_calls", 0))
+            sparse_calls_by_layer[str(idx)] = cnt
+            total_sparse_calls += cnt
+    return {
+        "effective_gdn_modes_by_layer": gdn_modes,
+        "qsa_sparse_select_calls_by_layer": sparse_calls_by_layer,
+        "qsa_sparse_select_calls_total": total_sparse_calls,
+    }
+
+
+def _reset_qwen4_sparse_counters(model: Any) -> None:
+    for layer in getattr(model, "layers", ()) or ():
+        indexer = getattr(getattr(layer, "self_attn", None), "indexer", None)
+        if indexer is not None and hasattr(indexer, "sparse_select_calls"):
+            object.__setattr__(indexer, "sparse_select_calls", 0)
+
+
+def _run_qwen4_special_suite_worker(
+    *,
+    suite: str,
+    config_label: str,
+    extra: argparse.Namespace,
+    local_files_only: bool,
+    home: Path,
+    host_mem_gb: float,
+) -> list[dict[str, Any]]:
+    """Run pinned fast-qwen4 Rung-2 special suites (`mtp`, `gdn`, `cot`) with preflight-before-load."""
+    eff_label = config_label or f"qwen4_{suite}_{extra.vocab_profile}_{extra.gdn_state_mode}_mtp-{extra.mtp}"
+    preflight, blocked_reasons = _preflight_qwen4_manifest(suite, getattr(extra, "qwen4_manifest", None))
+    if preflight is None:
+        return [
+            {
+                "package": "fast-qwen4",
+                "category": 4,
+                "config_label": eff_label,
+                "benchmark": f"qwen4-{suite}",
+                "status": "blocked",
+                "gate_verdict": "BLOCKED",
+                "blocked_reasons": blocked_reasons,
+                "error": "; ".join(blocked_reasons),
+                "diagnostics": {
+                    "qwen4_suite": suite,
+                    "manifest_path": getattr(extra, "qwen4_manifest", None),
+                    "blocked_reasons": blocked_reasons,
+                },
+            }
+        ]
+
+    from fast_qwen4.engine import FastQwen4Engine
+
+    model_dirs, resolved_model, resolved_ple = _resolve_qwen4_model_dirs(
+        extra, home, local_files_only=local_files_only
+    )
+    probe = FourBucketMemoryProbe(model_directories=model_dirs or None)
+    guard = DeviceMemoryGuard()
+    batch_sz = int(extra.batch_size) if extra.batch_size is not None else 1
+    eff_gdn = "fp32" if extra.gdn_state_mode == "auto" else extra.gdn_state_mode
+    load_mtp: bool | str = "auto" if extra.mtp == "auto" else (extra.mtp == "on")
+    spec_flag: bool | None = None if extra.mtp == "auto" else (extra.mtp == "on")
+
+    t_load0 = time.perf_counter()
+    eng = FastQwen4Engine(
+        model_dir=extra.model_dir,
+        home=home,
+        local_files_only=local_files_only,
+        vocab_out=extra.vocab_profile,
+        ple_path=extra.ple_path,
+        ple_mmap=extra.ple_mmap,
+        profile="batch" if batch_sz > 1 else "interactive",
+        load_mtp=load_mtp,
+        gdn_state_mode=eff_gdn,
+        fp32_router=bool(extra.fp32_router),
+    )
+    cold_load_sec = round(time.perf_counter() - t_load0, 4)
+    try:
+        guard.arm()
+        mem_after_load = _collect_qwen4_memory_phase(probe, model_dirs, ple_path=resolved_ple)
+        t_warm0 = time.perf_counter()
+        _ = eng.generate_batch(["Reply OK."], max_tokens=4, batch_size=1, speculative=False)
+        _mx_sync()
+        warmup_sec = round(time.perf_counter() - t_warm0, 4)
+        mem_after_warmup = _collect_qwen4_memory_phase(probe, model_dirs, ple_path=resolved_ple)
+
+        _mx_sync()
+        _mx_reset_peak()
+        _reset_qwen4_sparse_counters(eng.model)
+
+        spec = preflight["spec"]
+        cases = list(spec["cases"])
+        item_ids = [str(c["id"]) for c in cases]
+        t_work0 = time.perf_counter()
+        valid_flags: list[bool] = []
+        item_scores: list[float] = []
+        case_records: list[dict[str, Any]] = []
+        total_decode_sec = 0.0
+        total_completion_tokens = 0
+        total_thinking_tokens = 0
+        total_answer_tokens = 0
+        total_protocol_tokens = 0
+        natural_closes = 0
+        clipped_traces = 0
+        mtp_totals = {
+            "draft_tokens": 0,
+            "verify_calls": 0,
+            "accepted_tokens": 0,
+            "walker_engaged_cases": 0,
+        }
+
+        if suite == "mtp":
+            if batch_sz == 1:
+                for c in cases:
+                    schema = c.get("json_schema")
+                    max_toks = int(c.get("max_tokens", 128))
+                    t_c0 = time.perf_counter()
+                    it = eng.generate(
+                        c["prompt"],
+                        json_schema=schema,
+                        max_tokens=max_toks,
+                        temperature=0.0,
+                        speculative=spec_flag,
+                    )
+                    _mx_sync()
+                    dt_c = time.perf_counter() - t_c0
+                    mstats = getattr(eng, "last_mtp_stats", None) or {}
+                    total_decode_sec += float(mstats.get("decode_sec", dt_c))
+                    total_completion_tokens += int(it.completion_tokens)
+                    mtp_totals["draft_tokens"] += int(mstats.get("draft_tokens", 0) or 0)
+                    mtp_totals["verify_calls"] += int(mstats.get("verify_calls", 0) or 0)
+                    mtp_totals["accepted_tokens"] += int(mstats.get("accepted_tokens", 0) or 0)
+                    if mstats.get("walker_engaged"):
+                        mtp_totals["walker_engaged_cases"] += 1
+                    is_ok = bool(it.valid_schema) if schema is not None else bool(it.finish_reason in ("stop", "length"))
+                    valid_flags.append(is_ok)
+                    item_scores.append(1.0 if is_ok else 0.0)
+                    case_records.append(
+                        {
+                            "id": str(c["id"]),
+                            "token_ids": list(it.token_ids),
+                            "finish_reason": it.finish_reason,
+                            "valid_schema": bool(it.valid_schema) if schema is not None else None,
+                            "completion_tokens": int(it.completion_tokens),
+                            "e2e_sec": round(dt_c, 4),
+                            "mtp_stats": dict(mstats) if isinstance(mstats, Mapping) else {},
+                        }
+                    )
+            else:
+                prompts = [c["prompt"] for c in cases]
+                schemas = [c.get("json_schema") for c in cases]
+                per_doc = schemas if any(s is not None for s in schemas) else None
+                max_toks = max(int(c.get("max_tokens", 128)) for c in cases)
+                res = eng.generate_batch(
+                    prompts,
+                    per_doc_grammars=per_doc,
+                    max_tokens=max_toks,
+                    temperature=0.0,
+                    batch_size=batch_sz,
+                    speculative=spec_flag,
+                )
+                _mx_sync()
+                total_decode_sec = float(res.stats.get("decode_sec", 0.0) or 0.0)
+                mtp_totals["draft_tokens"] = int(res.stats.get("mtp_draft_tokens", 0) or 0)
+                mtp_totals["verify_calls"] = int(res.stats.get("mtp_verify_calls", 0) or 0)
+                mtp_totals["accepted_tokens"] = int(res.stats.get("mtp_accepted_tokens", 0) or 0)
+                for c, it in zip(cases, res.items):
+                    total_completion_tokens += int(it.completion_tokens)
+                    is_ok = bool(it.valid_schema) if c.get("json_schema") is not None else bool(it.finish_reason in ("stop", "length"))
+                    valid_flags.append(is_ok)
+                    item_scores.append(1.0 if is_ok else 0.0)
+                    case_records.append(
+                        {
+                            "id": str(c["id"]),
+                            "token_ids": list(it.token_ids),
+                            "finish_reason": it.finish_reason,
+                            "completion_tokens": int(it.completion_tokens),
+                        }
+                    )
+        elif suite == "gdn":
+            import importlib
+
+            scorer_meta = spec["scorer"]
+            scorer_mod = importlib.import_module(str(scorer_meta["module"]))
+            scorer_fn = getattr(scorer_mod, str(scorer_meta["entrypoint"]))
+            outputs: list[str] = []
+            for c in cases:
+                it = eng.generate(
+                    c["prompt"],
+                    max_tokens=int(c.get("max_tokens", 64)),
+                    temperature=0.0,
+                    speculative=False,
+                )
+                _mx_sync()
+                outputs.append(it.text)
+                total_completion_tokens += int(it.completion_tokens)
+                case_records.append(
+                    {
+                        "id": str(c["id"]),
+                        "target_context_tokens": c.get("target_context_tokens"),
+                        "prompt_tokens": int(it.prompt_tokens),
+                        "completion_tokens": int(it.completion_tokens),
+                        "finish_reason": it.finish_reason,
+                    }
+                )
+            scored = scorer_fn(cases, outputs)
+            valid_flags = [bool(v) for v in scored["per_item_valid"]]
+            item_scores = [float(s) for s in scored["per_item_scores"]]
+        else:  # suite == "cot"
+            for c in cases:
+                it = eng.chat(
+                    [{"role": "user", "content": c["prompt"]}],
+                    reasoning_effort=str(c.get("reasoning_effort", "low")),
+                    thinking_budget_tokens=int(c.get("thinking_budget_tokens", 512)),
+                    answer_max_tokens=int(c.get("answer_max_tokens", 256)),
+                    temperature=0.0,
+                    speculative=False,
+                )
+                _mx_sync()
+                total_completion_tokens += int(it.completion_tokens)
+                total_thinking_tokens += int(getattr(it, "thinking_tokens", 0))
+                total_answer_tokens += int(getattr(it, "answer_tokens", 0))
+                prot = int(getattr(it, "protocol_tokens", 0))
+                total_protocol_tokens += prot
+                if prot > 0:
+                    clipped_traces += 1
+                else:
+                    natural_closes += 1
+                expected = c.get("expected_substring")
+                ok = (str(expected) in it.text) if expected is not None else bool(it.text.strip())
+                valid_flags.append(bool(it.finish_reason == "stop"))
+                item_scores.append(1.0 if ok else 0.0)
+                case_records.append(
+                    {
+                        "id": str(c["id"]),
+                        "thinking_tokens": int(getattr(it, "thinking_tokens", 0)),
+                        "answer_tokens": int(getattr(it, "answer_tokens", 0)),
+                        "protocol_tokens": prot,
+                        "finish_reason": it.finish_reason,
+                        "answer_ok": ok,
+                    }
+                )
+
+        _mx_sync()
+        wall_sec = time.perf_counter() - t_work0
+        _, ref = guard.check()
+        mem_after_workload = _collect_qwen4_memory_phase(probe, model_dirs, ple_path=resolved_ple)
+        mem4 = _memory_4bucket_dict(probe)
+        layer_telem = _qwen4_layer_telemetry(eng.model, extra.gdn_state_mode)
+
+        e2e_tok_s = round(float(total_completion_tokens) / max(wall_sec, 1e-6), 2)
+        decode_tok_s = round(
+            float(total_completion_tokens) / max(total_decode_sec or wall_sec, 1e-6), 2
+        )
+        diag: dict[str, Any] = {
+            "qwen4_suite": suite,
+            "manifest_sha256": preflight["manifest_sha256"],
+            "item_ids": item_ids,
+            "cold_load_sec": cold_load_sec,
+            "warmup_sec": warmup_sec,
+            "batch_size": batch_sz,
+            "vocab_profile": extra.vocab_profile,
+            "output_vocab_size": len(getattr(eng, "new_to_old", ())),
+            "fp32_router": bool(extra.fp32_router),
+            "fp32_router_combine": bool(extra.fp32_router),
+            "requested_mtp": extra.mtp,
+            "effective_mtp_loaded": getattr(eng.model, "mtp", None) is not None,
+            "requested_gdn_state_mode": extra.gdn_state_mode,
+            "effective_gdn_state_mode": eff_gdn,
+            "ple_mmap": extra.ple_mmap,
+            "total_completion_tokens": total_completion_tokens,
+            "decode_tok_s": decode_tok_s,
+            "e2e_tok_s": e2e_tok_s,
+            "mlx_peak_gib": mem_after_workload["mlx_peak_gib"],
+            "memory_phases": {
+                "after_load": mem_after_load,
+                "after_warmup": mem_after_warmup,
+                "after_workload": mem_after_workload,
+            },
+            "device_guard_tripped": ref is not None,
+            **layer_telem,
+        }
+        if suite == "mtp":
+            diag["mtp_totals"] = mtp_totals
+            diag["b_ge_2_zero_draft_ok"] = (
+                True
+                if batch_sz < 2
+                else (mtp_totals["draft_tokens"] == 0 and mtp_totals["verify_calls"] == 0)
+            )
+        elif suite == "cot":
+            diag["generated_thinking_tokens_sum"] = total_thinking_tokens
+            diag["answer_tokens_sum"] = total_answer_tokens
+            diag["inserted_protocol_tokens_sum"] = total_protocol_tokens
+            diag["natural_closes"] = natural_closes
+            diag["clipped_traces"] = clipped_traces
+
+        rec = _build_record(
+            package="fast-qwen4",
+            category=4,
+            config_label=eff_label,
+            benchmark=f"qwen4-{suite}({len(cases)})",
+            valid_flags=valid_flags,
+            item_scores=item_scores,
+            wall_sec=wall_sec,
+            diagnostics=diag,
+            memory_4bucket_gb=mem4,
+            sub_benchmarks={"cases": case_records},
+            host_mem_gb=host_mem_gb,
+        )
+        if suite == "gdn" and layer_telem["qsa_sparse_select_calls_total"] == 0 and any(
+            int(c.get("target_context_tokens", 0) or 0) > 2048 for c in cases
+        ):
+            rec["gate_verdict"] = "FAIL"
+            rec["gate_reasons"] = [*rec.get("gate_reasons", []), "missing sparse QSA execution on >2048-token cases"]
+        if suite == "mtp" and batch_sz >= 2 and not diag["b_ge_2_zero_draft_ok"]:
+            rec["gate_verdict"] = "FAIL"
+            rec["gate_reasons"] = [*rec.get("gate_reasons", []), "MTP drafted/verified at B>=2"]
+        return [rec]
+    finally:
+        eng.close()
 
 
 def _run_llm_worker(
@@ -2170,7 +2736,12 @@ def _run_llm_worker(
 ) -> list[dict[str, Any]]:
     want_cats = {3, 4} if extra.categories == "all" else {int(x.strip()) for x in extra.categories.split(",") if x.strip()}
     model_dirs: list[Path] = [home / "artifacts"] if home.exists() else []
-    if pkg_name.startswith("public-"):
+    qwen4_ple_path: Path | None = None
+    if pkg_name == "fast-qwen4":
+        model_dirs, _, qwen4_ple_path = _resolve_qwen4_model_dirs(
+            extra, home, local_files_only=local_files_only
+        )
+    elif pkg_name.startswith("public-"):
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from _outcome_public_backends import stock_hf_model_files
 
@@ -2180,6 +2751,9 @@ def _run_llm_worker(
     probe = FourBucketMemoryProbe(model_directories=model_dirs or None)
     guard = DeviceMemoryGuard()
     guard_tripped = False
+    qwen4_cold_load_sec: float | None = None
+    qwen4_warmup_sec: float | None = None
+    qwen4_mem_phases: dict[str, Any] = {}
 
     eng: Any = None
     pub_llm: Any = None
@@ -2259,6 +2833,34 @@ def _run_llm_worker(
         mtp_tag = "_mtp" if use_mtp else ""
         kv_tag = f"_{qwen_kv}" if isinstance(qwen_kv, str) and qwen_kv != "auto" else ("_kvi8" if qwen_kv is True else "")
         eff_label = config_label or f"qwen3_{eff_mode}{kv_tag}{mtp_tag}"
+    elif pkg_name == "fast-qwen4":
+        from fast_qwen4.engine import FastQwen4Engine
+
+        eff_gdn = "fp32" if extra.gdn_state_mode == "auto" else extra.gdn_state_mode
+        load_mtp_opt: bool | str = "auto" if extra.mtp == "auto" else (extra.mtp == "on")
+        t_q4_load = time.perf_counter()
+        eng = FastQwen4Engine(
+            model_dir=extra.model_dir,
+            home=home,
+            local_files_only=local_files_only,
+            vocab_out=extra.vocab_profile,
+            ple_path=extra.ple_path,
+            ple_mmap=extra.ple_mmap,
+            profile="batch" if batch_sz > 1 else "interactive",
+            load_mtp=load_mtp_opt,
+            gdn_state_mode=eff_gdn,
+            fp32_router=bool(extra.fp32_router),
+        )
+        qwen4_cold_load_sec = round(time.perf_counter() - t_q4_load, 4)
+        ltok = eng.tokenizer.llguidance_tokenizer()
+        qwen4_mem_phases["after_load"] = _collect_qwen4_memory_phase(
+            probe, model_dirs, ple_path=qwen4_ple_path
+        )
+        router_tag = "fp32r" if extra.fp32_router else "bf16r"
+        eff_label = (
+            config_label
+            or f"qwen4_{extra.vocab_profile}_{router_tag}_{eff_gdn}_mtp-{extra.mtp}_b{batch_sz}"
+        )
     elif pkg_name == "fast-gpt-oss":
         from fast_gpt_oss.engine import FastGptOssEngine
 
@@ -2306,6 +2908,24 @@ def _run_llm_worker(
         model_settings = {
             "model_checkpoint": eng.model.model_dir.name,
             "output_vocab_size": eng.model.vocab_size,
+            "mlx_cache_limit_mb": extra.mlx_cache_limit_mb,
+        }
+    elif pkg_name == "fast-qwen4":
+        eff_gdn = "fp32" if extra.gdn_state_mode == "auto" else extra.gdn_state_mode
+        model_settings = {
+            "qwen4_suite": extra.qwen4_suite,
+            "model_name": getattr(eng, "model_name", "fast-qwen4"),
+            "vocab_profile": extra.vocab_profile,
+            "output_vocab_size": len(getattr(eng, "new_to_old", ())),
+            "fp32_router": bool(extra.fp32_router),
+            "fp32_router_combine": bool(extra.fp32_router),
+            "requested_mtp": extra.mtp,
+            "effective_mtp_loaded": getattr(getattr(eng, "model", None), "mtp", None) is not None,
+            "requested_gdn_state_mode": extra.gdn_state_mode,
+            "effective_gdn_state_mode": eff_gdn,
+            "ple_mmap": extra.ple_mmap,
+            "batch_size": batch_sz,
+            "cold_load_sec": qwen4_cold_load_sec,
             "mlx_cache_limit_mb": extra.mlx_cache_limit_mb,
         }
 
@@ -2374,12 +2994,15 @@ def _run_llm_worker(
 
         safe_grammars = None
         if per_doc_schemas is not None:
-            is_gemma = pkg_name == "fast-gemma4"
-            whitespace = {"fixed": None, "compact": False, "flexible": True}[extra.gemma_json_layout] if is_gemma else None
-            safe_grammars = _compile_required_grammars(
-                pkg_name, per_doc_schemas, eng.get_grammar if is_gemma else eng._get_grammar,
-                whitespace_flexible=whitespace,
-            )
+            if pkg_name == "fast-qwen4":
+                safe_grammars = list(per_doc_schemas)
+            else:
+                is_gemma = pkg_name == "fast-gemma4"
+                whitespace = {"fixed": None, "compact": False, "flexible": True}[extra.gemma_json_layout] if is_gemma else None
+                safe_grammars = _compile_required_grammars(
+                    pkg_name, per_doc_schemas, eng.get_grammar if is_gemma else eng._get_grammar,
+                    whitespace_flexible=whitespace,
+                )
 
         eff_max_tokens = int(max_tokens)
         if (
@@ -2413,6 +3036,12 @@ def _run_llm_worker(
             kwargs["speculative"] = True if use_mtp else False
             if extra.qwen_rolling is not None:
                 kwargs["rolling"] = {"auto": "auto", "on": True, "off": False}[extra.qwen_rolling]
+        elif pkg_name == "fast-qwen4":
+            kwargs["enable_thinking"] = False
+            kwargs["speculative"] = None if extra.mtp == "auto" else (extra.mtp == "on")
+            if category == 4 and per_doc_schemas is not None:
+                # Pass whitespace_flexible=True explicitly in Cat-4 per QW4-2d spec.
+                kwargs["whitespace_flexible"] = True
 
         res = eng.generate_batch(prompts, **kwargs)
         _mx_sync()
@@ -2428,8 +3057,15 @@ def _run_llm_worker(
     try:
         guard.arm()
         # Untimed warmup
+        t_warm0 = time.perf_counter()
         _ = _generate_batch(["Reply OK."], max_tokens=8, reasoning_effort="skip")
         _mx_sync()
+        if pkg_name == "fast-qwen4":
+            qwen4_warmup_sec = round(time.perf_counter() - t_warm0, 4)
+            model_settings["warmup_sec"] = qwen4_warmup_sec
+            qwen4_mem_phases["after_warmup"] = _collect_qwen4_memory_phase(
+                probe, model_dirs, ple_path=qwen4_ple_path
+            )
         _mx_reset_peak()
 
         # ---------------- Category 3: Chat, IF & Reasoning ----------------
@@ -2599,10 +3235,13 @@ def _run_llm_worker(
 
             lq_items = load_liquidai_extraction(tier=tier, max_items=lq_cap, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
             bfcl_items = load_bfcl_v3(tier=tier, per_split=bfcl_per, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
-            jsb_items = load_jsonschemabench(tier="tier1" if smoke else tier, per_subset=10 if smoke else None, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
-
-            # Auxiliary JSONSchemaBench llguidance compiler diagnostic (< 5s CPU)
-            jsb_diag = evaluate_jsonschemabench_compiler(jsb_items, llguidance_tokenizer=ltok)
+            if pkg_name == "fast-qwen4":
+                # Keep JSONSchemaBench compiler diagnostics out of the 50-case Cat-4 gate.
+                jsb_diag = {"compile_success_rate": None, "gct_p50_ms": None, "skipped_for_gate": True}
+            else:
+                jsb_items = load_jsonschemabench(tier="tier1" if smoke else tier, per_subset=10 if smoke else None, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
+                # Auxiliary JSONSchemaBench llguidance compiler diagnostic (< 5s CPU)
+                jsb_diag = evaluate_jsonschemabench_compiler(jsb_items, llguidance_tokenizer=ltok)
 
             if pub_llm is not None:
                 llg_modes = [False]
@@ -2687,7 +3326,27 @@ def _run_llm_worker(
                     "decode_path": sorted({p for p in map(_engaged_decode_path, (lq_st, bf_st)) if p}),
                 }
                 if model_settings:
-                    diag4.update(model_settings, json_layout=extra.gemma_json_layout if use_llg else None)
+                    if pkg_name == "fast-gemma4":
+                        diag4.update(model_settings, json_layout=extra.gemma_json_layout if use_llg else None)
+                    else:
+                        diag4.update(model_settings)
+                if pkg_name == "fast-qwen4":
+                    after_work = _collect_qwen4_memory_phase(probe, model_dirs, ple_path=qwen4_ple_path)
+                    qwen4_mem_phases["after_workload"] = after_work
+                    lq_ids_ord = [str(it.get("id", f"lq-{i}")) for i, it in enumerate(lq_items)]
+                    bf_ids_ord = [str(it.get("id", f"bfcl-{i}")) for i, it in enumerate(bfcl_items)]
+                    diag4.update(
+                        {
+                            "whitespace_flexible": True if use_llg else None,
+                            "item_ids": [*lq_ids_ord, *bf_ids_ord],
+                            "liquidai_ids": lq_ids_ord,
+                            "bfcl_ids": bf_ids_ord,
+                            "historical_omlx_speedup_vs_308s": round(308.0 / max(wall4, 1e-6), 3),
+                            "mlx_peak_gib": after_work["mlx_peak_gib"],
+                            "memory_phases": dict(qwen4_mem_phases),
+                            **_qwen4_layer_telemetry(eng.model, extra.gdn_state_mode),
+                        }
+                    )
                 diag4.update(batch_record.get(4, {}))
                 if pub_llm is not None:
                     _merge_daemon_telemetry(mem4, diag4, pub_llm.telemetry())
@@ -4709,6 +5368,15 @@ def _run_worker_main(args: argparse.Namespace) -> int:
                             "gate_verdict": "SKIP",
                         }
                     )
+        elif pkg_name == "fast-qwen4" and extra.qwen4_suite in ("mtp", "gdn", "cot"):
+            recs = _run_qwen4_special_suite_worker(
+                suite=extra.qwen4_suite,
+                config_label=args.worker_label or "",
+                extra=extra,
+                local_files_only=bool(args.local_files_only),
+                home=home,
+                host_mem_gb=host_mem,
+            )
         else:
             try:
                 recs = _run_llm_worker(
@@ -4815,6 +5483,7 @@ def _spawn_isolated_worker(
         str(_REPO_ROOT / "packages" / "fast-decision-models" / "src"),
         str(_REPO_ROOT / "packages" / "fast-gemma4" / "src"),
         str(_REPO_ROOT / "packages" / "fast-qwen3" / "src"),
+        str(_REPO_ROOT / "packages" / "fast-qwen4" / "src"),
         str(_REPO_ROOT / "packages" / "fast-bge-small" / "src"),
         str(_REPO_ROOT / "packages" / "fast-embeddinggemma-2" / "src"),
         str(_REPO_ROOT / "packages" / "fast-pplx" / "src"),
@@ -4903,6 +5572,35 @@ def _aggregate_abba_records(runs: Sequence[list[dict[str, Any]]]) -> list[dict[s
         )
         rep["abba_repeats"] = len(slot_runs)
         rep["wall_series_sec"] = [round(float(r["wall_sec"]), 4) for r in slot_runs]
+        rep["child_records"] = [
+            {
+                "repeat": idx_r,
+                "status": r.get("status"),
+                "wall_sec": r.get("wall_sec"),
+                "objective_score_e2e": r.get("objective_score_e2e"),
+                "effective_outcome_per_sec": r.get("effective_outcome_per_sec"),
+                "n_valid": r.get("n_valid"),
+                "n_items": r.get("n_items"),
+                "mlx_peak_gib": (r.get("diagnostics") or {}).get("mlx_peak_gib")
+                if isinstance(r.get("diagnostics"), Mapping)
+                else None,
+            }
+            for idx_r, r in enumerate(slot_records, 1)
+        ]
+        # Reject missing repeats or mismatched item IDs across ABBA repetitions.
+        if len(slot_runs) != len(slot_records):
+            missing = [idx_r for idx_r, r in enumerate(slot_records, 1) if r.get("status") != "ok"]
+            rep["gate_verdict"] = "FAIL"
+            rep["gate_reasons"] = [*rep.get("gate_reasons", []), f"missing ABBA repeats: {missing}"]
+        id_lists = [
+            list((r.get("diagnostics") or {}).get("item_ids"))
+            for r in slot_runs
+            if isinstance(r.get("diagnostics"), Mapping)
+            and isinstance((r.get("diagnostics") or {}).get("item_ids"), list)
+        ]
+        if len(id_lists) >= 2 and any(ids != id_lists[0] for ids in id_lists[1:]):
+            rep["gate_verdict"] = "FAIL"
+            rep["gate_reasons"] = [*rep.get("gate_reasons", []), "mismatched ordered item_ids across ABBA repeats"]
         if rep.get("category") == 5 and isinstance(rep.get("diagnostics"), Mapping):
             diag5 = dict(rep["diagnostics"])
             n_it = max(1, int(rep.get("n_items", 1) or 1))
@@ -5450,6 +6148,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     if args.skip_gpt_oss or (0 < host_mem < 23.0 and saw_group_token):
         pkg_names = [p for p in pkg_names if p not in ("fast-gpt-oss", "public-gpt-oss")]
+    if 0 < host_mem < 23.0 and saw_group_token:
+        pkg_names = [p for p in pkg_names if p != "fast-qwen4"]
 
     abba_arms = [parse_abba_arm(x) for x in (args.abba_compare or [])]
     if args.dry_run:
@@ -5592,7 +6292,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         or (r.get("category") == 1 and r.get("status") == "ok" and retrieval_coverage_errors(r))
     ]
     advisory = bool(getattr(args, "advisory_gates", False))
-    gate_failed = [] if advisory else [r for r in results if r.get("gate_verdict") == "FAIL"]
+    gate_failed = [] if advisory else [r for r in results if r.get("gate_verdict") in ("FAIL", "BLOCKED")]
     is_subset = bool(args.smoke or args.max_items is not None)
     comp_failed = [] if advisory else [
         c for c in comparisons
