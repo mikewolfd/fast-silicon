@@ -2297,6 +2297,8 @@ def _sha256_file(path: Path) -> str:
 def _preflight_qwen4_manifest(
     suite: str,
     manifest_path: str | None,
+    *,
+    cache_dir: str | Path | None = None,
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Validate pinned Qwen4 Rung-2 manifest assets and hashes before loading any model weights."""
     reasons: list[str] = []
@@ -2321,6 +2323,7 @@ def _preflight_qwen4_manifest(
         return None, [f"Qwen4 manifest suite {suite!r} must be a JSON object"]
 
     base_dir = mpath.parent
+    resolved_cache = resolve_cache_dir(str(cache_dir) if cache_dir is not None else None)
     # Verify any declared file assets and SHA-256 checksums.
     assets = spec.get("assets") or []
     if not isinstance(assets, list):
@@ -2330,7 +2333,8 @@ def _preflight_qwen4_manifest(
             if not isinstance(asset, dict) or not asset.get("path"):
                 reasons.append(f"Suite {suite!r} asset[{idx}] missing 'path'")
                 continue
-            ap = Path(str(asset["path"])).expanduser()
+            raw_asset_path = str(asset["path"]).replace("{cache_dir}", str(resolved_cache))
+            ap = Path(raw_asset_path).expanduser()
             if not ap.is_absolute():
                 ap = (base_dir / ap).resolve()
             if not ap.is_file():
@@ -2421,10 +2425,16 @@ def _run_qwen4_special_suite_worker(
     local_files_only: bool,
     home: Path,
     host_mem_gb: float,
+    cache_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Run pinned fast-qwen4 Rung-2 special suites (`mtp`, `gdn`, `cot`) with preflight-before-load."""
+    eff_cache_dir = resolve_cache_dir(str(cache_dir) if cache_dir is not None else None)
     eff_label = config_label or f"qwen4_{suite}_{extra.vocab_profile}_{extra.gdn_state_mode}_mtp-{extra.mtp}"
-    preflight, blocked_reasons = _preflight_qwen4_manifest(suite, getattr(extra, "qwen4_manifest", None))
+    preflight, blocked_reasons = _preflight_qwen4_manifest(
+        suite,
+        getattr(extra, "qwen4_manifest", None),
+        cache_dir=eff_cache_dir,
+    )
     if preflight is None:
         return [
             {
@@ -2484,8 +2494,22 @@ def _run_qwen4_special_suite_worker(
         _reset_qwen4_sparse_counters(eng.model)
 
         spec = preflight["spec"]
-        cases = list(spec["cases"])
+        raw_cases = list(spec["cases"])
+        if suite == "mtp":
+            want_mode = "b1" if batch_sz == 1 else "batch"
+            raw_cases = [
+                c for c in raw_cases if not c.get("modes") or want_mode in c["modes"]
+            ]
+        from fast_qwen4.rung2_eval import materialize_qwen4_case
+
+        cases = [
+            materialize_qwen4_case(c, getattr(eng, "tokenizer", None), cache_dir=eff_cache_dir)
+            if c.get("builder")
+            else dict(c)
+            for c in raw_cases
+        ]
         item_ids = [str(c["id"]) for c in cases]
+        gdn_breakdown: dict[str, Any] = {}
         t_work0 = time.perf_counter()
         valid_flags: list[bool] = []
         item_scores: list[float] = []
@@ -2601,6 +2625,8 @@ def _run_qwen4_special_suite_worker(
             scored = scorer_fn(cases, outputs)
             valid_flags = [bool(v) for v in scored["per_item_valid"]]
             item_scores = [float(s) for s in scored["per_item_scores"]]
+            if isinstance(scored.get("breakdown_by_suite_length"), Mapping):
+                gdn_breakdown = dict(scored["breakdown_by_suite_length"])
         else:  # suite == "cot"
             for c in cases:
                 it = eng.chat(
@@ -2689,6 +2715,9 @@ def _run_qwen4_special_suite_worker(
             diag["natural_closes"] = natural_closes
             diag["clipped_traces"] = clipped_traces
 
+        sub_payload: dict[str, Any] = {"cases": case_records}
+        if gdn_breakdown:
+            sub_payload["breakdown_by_suite_length"] = gdn_breakdown
         rec = _build_record(
             package="fast-qwen4",
             category=4,
@@ -2699,7 +2728,7 @@ def _run_qwen4_special_suite_worker(
             wall_sec=wall_sec,
             diagnostics=diag,
             memory_4bucket_gb=mem4,
-            sub_benchmarks={"cases": case_records},
+            sub_benchmarks=sub_payload,
             host_mem_gb=host_mem_gb,
         )
         if suite == "gdn" and layer_telem["qsa_sparse_select_calls_total"] == 0 and any(
@@ -5376,6 +5405,7 @@ def _run_worker_main(args: argparse.Namespace) -> int:
                 local_files_only=bool(args.local_files_only),
                 home=home,
                 host_mem_gb=host_mem,
+                cache_dir=cache_dir,
             )
         else:
             try:

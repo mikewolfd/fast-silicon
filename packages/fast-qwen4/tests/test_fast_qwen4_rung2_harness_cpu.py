@@ -615,3 +615,158 @@ def test_benchmark_outcomes_abba_preserves_children_and_rejects_missing_or_misma
     agg_bad_ids = out._aggregate_abba_records([[_rec(40.0, ["a", "b"])], [_rec(42.0, ["b", "a"])]])[0]
     assert agg_bad_ids["gate_verdict"] == "FAIL"
     assert any("mismatched ordered item_ids" in r for r in agg_bad_ids["gate_reasons"])
+
+
+def test_pinned_rung2_manifest_materialization_scoring_and_mlx_isolation(
+    tmp_path: Path,
+) -> None:
+    import os
+    import subprocess
+    from fast_qwen4 import rung2_eval as r2
+
+    repo_root = Path(__file__).resolve().parents[3]
+    manifest_path = repo_root / "configs" / "qwen4-rung2-inputs.json"
+    assert manifest_path.is_file()
+    raw_text = manifest_path.read_text(encoding="utf-8")
+    # Zero workstation paths or literal home-tilde paths in tracked manifest.
+    assert ("/" + "Users/") not in raw_text and (chr(126) + "/") not in raw_text
+    loaded = json.loads(raw_text)
+    assert loaded == r2.build_default_rung2_manifest()
+
+    out = _load_benchmark_outcomes()
+    for suite in ("mtp", "cot"):
+        pre, reasons = out._preflight_qwen4_manifest(suite, str(manifest_path))
+        assert pre is not None and not reasons, f"{suite} preflight failed: {reasons}"
+
+    # Verify gdn preflight passes if real NoLiMa cache is staged on this machine.
+    default_cache = Path.home() / ".cache" / "fast-silicon" / "outcome-benchmarks"
+    if (default_cache / "nolima" / "needlesets" / "needle_set.json").is_file():
+        pre_gdn, reasons_gdn = out._preflight_qwen4_manifest("gdn", str(manifest_path), cache_dir=default_cache)
+        assert pre_gdn is not None and not reasons_gdn, f"gdn preflight failed: {reasons_gdn}"
+
+    # Offline materialization & scoring check with a tiny whitespace tokenizer and synthetic NoLiMa cache.
+    class _WordTok:
+        def __init__(self) -> None:
+            self._w2i: dict[str, int] = {}
+            self._i2w: list[str] = []
+
+        def encode(self, text: str, allow_special: bool = False) -> list[int]:
+            toks = text.split(" ")
+            ids = []
+            for t in toks:
+                if t not in self._w2i:
+                    self._w2i[t] = len(self._i2w)
+                    self._i2w.append(t)
+                ids.append(self._w2i[t])
+            return ids
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+            return " ".join(self._i2w[i] for i in ids)
+
+    syn_cache = tmp_path / "cache"
+    (syn_cache / "nolima" / "needlesets").mkdir(parents=True)
+    (syn_cache / "nolima" / "haystack" / "rand_shuffle").mkdir(parents=True)
+    (syn_cache / "nolima" / "needlesets" / "needle_set.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "0401",
+                    "needle": "Actually, {CHAR} lives next to {1}.",
+                    "questions": {"onehop": "Which character has been to {2}?"},
+                    "character_set": ["Yuki", "Mandy"],
+                    "tests": {"T17_C02": {"input_args": ["the Kiasma museum", "Helsinki"]}},
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (syn_cache / "nolima" / "haystack" / "rand_shuffle" / "rand_book_1.txt").write_text(
+        "".join(f"Line {i} of the calm coastal archive narrative.\n" for i in range(400)),
+        encoding="utf-8",
+    )
+
+    wtok = _WordTok()
+    nl_case = r2.materialize_qwen4_case(
+        {
+            "id": "nl-1",
+            "task": "nolima",
+            "builder": "nolima",
+            "needle_id": "0401",
+            "test_id": "T17_C02",
+            "question_type": "onehop",
+            "book": "haystack/rand_shuffle/rand_book_1.txt",
+            "depth": 0.5,
+            "seed": 42,
+            "target_context_tokens": 256,
+            "metric": "contains",
+        },
+        wtok,
+        cache_dir=syn_cache,
+    )
+    assert nl_case["selected_character"] in ("Yuki", "Mandy")
+    assert nl_case["selected_character"] in nl_case["prompt"]
+    assert "Helsinki" in nl_case["prompt"]
+
+    mq_case = r2.materialize_qwen4_case(
+        {
+            "id": "mq-1",
+            "task": "mqar",
+            "builder": "mqar",
+            "book": "haystack/rand_shuffle/rand_book_1.txt",
+            "seed": 99,
+            "num_pairs": 8,
+            "num_queries": 4,
+            "target_context_tokens": 256,
+        },
+        wtok,
+        cache_dir=syn_cache,
+    )
+    assert len(mq_case["expected_pairs"]) == 4
+    for k, v in mq_case["expected_pairs"]:
+        assert f"RECORD {k} = {v}" in mq_case["prompt"]
+
+    g5k = r2.materialize_qwen4_case(
+        {"id": "5k", "builder": "hw_gate_5k_grounded", "target_context_tokens": 200},
+        wtok,
+        cache_dir=syn_cache,
+    )
+    assert "ORCHID-271" in g5k["prompt"]
+
+    # Scorer + 98% retention gate (including zero-denominator rejection).
+    mq_answer_partial = "\n".join(f"{k}: {v}" for k, v in mq_case["expected_pairs"][:3])
+    scored = r2.score_qwen4_gdn_suite(
+        [nl_case, mq_case],
+        [f"The answer is {nl_case['selected_character']}.", mq_answer_partial],
+    )
+    assert scored["per_item_scores"] == [1.0, 0.75]
+    assert scored["breakdown_by_suite_length"]["nolima_256"]["mean_score"] == 1.0
+    assert scored["breakdown_by_suite_length"]["mqar_256"]["mean_score"] == 0.75
+
+    ret_ok = r2.evaluate_gdn_retention(
+        {"nolima_8192": {"mean_score": 0.80}, "mqar_8192": {"mean_score": 0.90}},
+        {"nolima_8192": {"mean_score": 0.79}, "mqar_8192": {"mean_score": 0.89}},
+    )
+    assert ret_ok["passed"] is True
+    ret_low = r2.evaluate_gdn_retention(
+        {"nolima_8192": {"mean_score": 0.80}},
+        {"nolima_8192": {"mean_score": 0.75}},
+    )
+    assert ret_low["passed"] is False
+    ret_zero = r2.evaluate_gdn_retention(
+        {"nolima_8192": {"mean_score": 0.0}},
+        {"nolima_8192": {"mean_score": 0.0}},
+    )
+    assert ret_zero["passed"] is False and any("zero FP32 denominator" in f for f in ret_zero["failed_cells"])
+
+    # Verify importing fast_qwen4.rung2_eval does not import mlx.
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root / "packages" / "fast-qwen4" / "src")
+    proc = subprocess.run(
+        [sys.executable, "-c", "import sys, fast_qwen4.rung2_eval; assert 'mlx' not in sys.modules; print('OK')"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert proc.stdout.strip() == "OK"
+

@@ -1,0 +1,750 @@
+{
+  "version": 1,
+  "provenance": {
+    "rung1_prompts_source": "scripts/bench_qwen4_hw_gate.py",
+    "nolima_repo": "https://github.com/adobe-research/NoLiMa",
+    "nolima_repo_sha": "cb14780b249fecf2851127b2101a062c1b2c6430",
+    "nolima_dataset": "amodaresi/NoLiMa",
+    "nolima_dataset_revision": "378115b1f136b6ba78f90f78682bc55f70ec3ddd",
+    "mqar_design": "Text-level multi-query associative recall adapted from HazyResearch/zoology"
+  },
+  "suites": {
+    "mtp": {
+      "description": "Rung-1 prose, strict JSON, and 5K grounded B=1 MTP parity/speed + 8-slot B=2/B=8 bypass cases.",
+      "assets": [],
+      "cases": [
+        {
+          "id": "rung1_prose",
+          "category": "prose",
+          "modes": [
+            "b1",
+            "batch"
+          ],
+          "prompt": "Write a short story about a retired lighthouse keeper who receives a letter from the future.",
+          "max_tokens": 128
+        },
+        {
+          "id": "rung1_json_strict",
+          "category": "json",
+          "modes": [
+            "b1",
+            "batch"
+          ],
+          "prompt": "Return JSON only with keys \"name\", \"rank\", and \"active\". Name is Ada, rank is 3, and active is true.",
+          "json_schema": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "rank": {
+                "type": "integer"
+              },
+              "active": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "name",
+              "rank",
+              "active"
+            ],
+            "additionalProperties": false
+          },
+          "max_tokens": 128
+        },
+        {
+          "id": "rung1_5k_grounded",
+          "category": "5k_grounded",
+          "modes": [
+            "b1",
+            "batch"
+          ],
+          "builder": "hw_gate_5k_grounded",
+          "target_context_tokens": 5000,
+          "expected_substring": "ORCHID-271",
+          "max_tokens": 128
+        },
+        {
+          "id": "batch_slot_04",
+          "category": "prose",
+          "modes": [
+            "batch"
+          ],
+          "prompt": "Summarize three differences between hydraulic and pneumatic actuators in concise bullet points.",
+          "max_tokens": 128
+        },
+        {
+          "id": "batch_slot_05",
+          "category": "prose",
+          "modes": [
+            "batch"
+          ],
+          "prompt": "Explain why lunar eclipses only occur during a full moon in two clear paragraphs.",
+          "max_tokens": 128
+        },
+        {
+          "id": "batch_slot_06",
+          "category": "prose",
+          "modes": [
+            "batch"
+          ],
+          "prompt": "Describe how B-trees keep disk reads bounded during indexed database lookups.",
+          "max_tokens": 128
+        },
+        {
+          "id": "batch_slot_07",
+          "category": "prose",
+          "modes": [
+            "batch"
+          ],
+          "prompt": "Draft a brief status update about migrating a PostgreSQL read replica with zero downtime.",
+          "max_tokens": 128
+        },
+        {
+          "id": "batch_slot_08",
+          "category": "prose",
+          "modes": [
+            "batch"
+          ],
+          "prompt": "List four practical checks before deploying a firmware update to field sensors.",
+          "max_tokens": 128
+        }
+      ]
+    },
+    "gdn": {
+      "description": "8K/16K NoLiMa + MQAR long-context retrieval crossing QSA's 2,048 sparse threshold, plus 512-token dense controls.",
+      "assets": [
+        {
+          "path": "{cache_dir}/nolima/needlesets/needle_set.json",
+          "sha256": "b197f5633668be11aa5855144716b3009d6246c5fb05a508c37db0d08303aa99",
+          "source_repo": "amodaresi/NoLiMa",
+          "source_revision": "378115b1f136b6ba78f90f78682bc55f70ec3ddd"
+        },
+        {
+          "path": "{cache_dir}/nolima/haystack/rand_shuffle/rand_book_1.txt",
+          "sha256": "1f7bdc697141b888565c851e6c34dbd649aaf580280eae92199561c4f0e93dab",
+          "source_repo": "amodaresi/NoLiMa",
+          "source_revision": "378115b1f136b6ba78f90f78682bc55f70ec3ddd"
+        },
+        {
+          "path": "{cache_dir}/nolima/haystack/rand_shuffle/rand_book_2.txt",
+          "sha256": "e77a1c8c52b31b0cb02b4b78af2e4f662ef7baaf0cfca52d84b33c710e353357",
+          "source_repo": "amodaresi/NoLiMa",
+          "source_revision": "378115b1f136b6ba78f90f78682bc55f70ec3ddd"
+        },
+        {
+          "path": "{cache_dir}/nolima/haystack/rand_shuffle/rand_book_3.txt",
+          "sha256": "3a45fdf98871e0a0e4924037661646b6ec20ecea490e2195fbd7103582782010",
+          "source_repo": "amodaresi/NoLiMa",
+          "source_revision": "378115b1f136b6ba78f90f78682bc55f70ec3ddd"
+        },
+        {
+          "path": "{cache_dir}/nolima/haystack/rand_shuffle/rand_book_4.txt",
+          "sha256": "9cf0ee84b8969c7a6a3b607d241af6b4f4dd4d6ab13ae8464d8cd4787ad5f618",
+          "source_repo": "amodaresi/NoLiMa",
+          "source_revision": "378115b1f136b6ba78f90f78682bc55f70ec3ddd"
+        },
+        {
+          "path": "{cache_dir}/nolima/haystack/rand_shuffle/rand_book_5.txt",
+          "sha256": "0424d75836f692d04c07c14dad362828e89ff69c802c7021774a32ec289a62b9",
+          "source_repo": "amodaresi/NoLiMa",
+          "source_revision": "378115b1f136b6ba78f90f78682bc55f70ec3ddd"
+        }
+      ],
+      "scorer": {
+        "module": "fast_qwen4.rung2_eval",
+        "entrypoint": "score_qwen4_gdn_suite",
+        "revision": "cb14780b249fecf2851127b2101a062c1b2c6430"
+      },
+      "cases": [
+        {
+          "id": "nolima_512_00_0401",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0401",
+          "test_id": "T17_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_1.txt",
+          "depth": 0.15,
+          "shift": 0,
+          "seed": 4100,
+          "target_context_tokens": 512,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_512_01_0401Inv",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0401Inv",
+          "test_id": "T15_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_2.txt",
+          "depth": 0.25,
+          "shift": 97,
+          "seed": 4101,
+          "target_context_tokens": 512,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_512_02_0402",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0402",
+          "test_id": "T01_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_3.txt",
+          "depth": 0.35,
+          "shift": 194,
+          "seed": 4102,
+          "target_context_tokens": 512,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_512_03_0402Inv",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0402Inv",
+          "test_id": "T04_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_4.txt",
+          "depth": 0.5,
+          "shift": 291,
+          "seed": 4103,
+          "target_context_tokens": 512,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_8192_00_0401",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0401",
+          "test_id": "T17_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_1.txt",
+          "depth": 0.15,
+          "shift": 0,
+          "seed": 8100,
+          "target_context_tokens": 8192,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_8192_01_0401Inv",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0401Inv",
+          "test_id": "T15_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_2.txt",
+          "depth": 0.25,
+          "shift": 131,
+          "seed": 8101,
+          "target_context_tokens": 8192,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_8192_02_0402",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0402",
+          "test_id": "T01_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_3.txt",
+          "depth": 0.35,
+          "shift": 262,
+          "seed": 8102,
+          "target_context_tokens": 8192,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_8192_03_0402Inv",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0402Inv",
+          "test_id": "T04_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_4.txt",
+          "depth": 0.5,
+          "shift": 393,
+          "seed": 8103,
+          "target_context_tokens": 8192,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_8192_04_0405",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0405",
+          "test_id": "T01_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_5.txt",
+          "depth": 0.65,
+          "shift": 524,
+          "seed": 8104,
+          "target_context_tokens": 8192,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_8192_05_0405Inv",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0405Inv",
+          "test_id": "T04_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_1.txt",
+          "depth": 0.75,
+          "shift": 655,
+          "seed": 8105,
+          "target_context_tokens": 8192,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_8192_06_0408",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0408",
+          "test_id": "T01_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_2.txt",
+          "depth": 0.85,
+          "shift": 786,
+          "seed": 8106,
+          "target_context_tokens": 8192,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_8192_07_0408Inv",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0408Inv",
+          "test_id": "T04_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_3.txt",
+          "depth": 0.2,
+          "shift": 917,
+          "seed": 8107,
+          "target_context_tokens": 8192,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_8192_08_0409",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0409",
+          "test_id": "T09_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_4.txt",
+          "depth": 0.6,
+          "shift": 1048,
+          "seed": 8108,
+          "target_context_tokens": 8192,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_8192_09_0409Inv",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0409Inv",
+          "test_id": "T10_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_5.txt",
+          "depth": 0.8,
+          "shift": 1179,
+          "seed": 8109,
+          "target_context_tokens": 8192,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_16384_00_0401",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0401",
+          "test_id": "T17_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_1.txt",
+          "depth": 0.15,
+          "shift": 0,
+          "seed": 16100,
+          "target_context_tokens": 16384,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_16384_01_0401Inv",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0401Inv",
+          "test_id": "T15_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_2.txt",
+          "depth": 0.25,
+          "shift": 131,
+          "seed": 16101,
+          "target_context_tokens": 16384,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_16384_02_0402",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0402",
+          "test_id": "T01_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_3.txt",
+          "depth": 0.35,
+          "shift": 262,
+          "seed": 16102,
+          "target_context_tokens": 16384,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_16384_03_0402Inv",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0402Inv",
+          "test_id": "T04_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_4.txt",
+          "depth": 0.5,
+          "shift": 393,
+          "seed": 16103,
+          "target_context_tokens": 16384,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_16384_04_0405",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0405",
+          "test_id": "T01_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_5.txt",
+          "depth": 0.65,
+          "shift": 524,
+          "seed": 16104,
+          "target_context_tokens": 16384,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_16384_05_0405Inv",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0405Inv",
+          "test_id": "T04_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_1.txt",
+          "depth": 0.75,
+          "shift": 655,
+          "seed": 16105,
+          "target_context_tokens": 16384,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_16384_06_0408",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0408",
+          "test_id": "T01_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_2.txt",
+          "depth": 0.85,
+          "shift": 786,
+          "seed": 16106,
+          "target_context_tokens": 16384,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_16384_07_0408Inv",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0408Inv",
+          "test_id": "T04_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_3.txt",
+          "depth": 0.2,
+          "shift": 917,
+          "seed": 16107,
+          "target_context_tokens": 16384,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_16384_08_0409",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0409",
+          "test_id": "T09_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_4.txt",
+          "depth": 0.6,
+          "shift": 1048,
+          "seed": 16108,
+          "target_context_tokens": 16384,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "nolima_16384_09_0409Inv",
+          "task": "nolima",
+          "builder": "nolima",
+          "needle_id": "0409Inv",
+          "test_id": "T10_C02",
+          "question_type": "onehop",
+          "book": "haystack/rand_shuffle/rand_book_5.txt",
+          "depth": 0.8,
+          "shift": 1179,
+          "seed": 16109,
+          "target_context_tokens": 16384,
+          "max_tokens": 32,
+          "metric": "contains"
+        },
+        {
+          "id": "mqar_512_00",
+          "task": "mqar",
+          "builder": "mqar",
+          "book": "haystack/rand_shuffle/rand_book_1.txt",
+          "shift": 0,
+          "seed": 5100,
+          "num_pairs": 8,
+          "num_queries": 4,
+          "target_context_tokens": 512,
+          "max_tokens": 96
+        },
+        {
+          "id": "mqar_512_01",
+          "task": "mqar",
+          "builder": "mqar",
+          "book": "haystack/rand_shuffle/rand_book_2.txt",
+          "shift": 89,
+          "seed": 5101,
+          "num_pairs": 8,
+          "num_queries": 4,
+          "target_context_tokens": 512,
+          "max_tokens": 96
+        },
+        {
+          "id": "mqar_8192_00",
+          "task": "mqar",
+          "builder": "mqar",
+          "book": "haystack/rand_shuffle/rand_book_1.txt",
+          "shift": 0,
+          "seed": 8500,
+          "num_pairs": 16,
+          "num_queries": 4,
+          "target_context_tokens": 8192,
+          "max_tokens": 96
+        },
+        {
+          "id": "mqar_8192_01",
+          "task": "mqar",
+          "builder": "mqar",
+          "book": "haystack/rand_shuffle/rand_book_2.txt",
+          "shift": 173,
+          "seed": 8501,
+          "num_pairs": 16,
+          "num_queries": 4,
+          "target_context_tokens": 8192,
+          "max_tokens": 96
+        },
+        {
+          "id": "mqar_8192_02",
+          "task": "mqar",
+          "builder": "mqar",
+          "book": "haystack/rand_shuffle/rand_book_3.txt",
+          "shift": 346,
+          "seed": 8502,
+          "num_pairs": 16,
+          "num_queries": 4,
+          "target_context_tokens": 8192,
+          "max_tokens": 96
+        },
+        {
+          "id": "mqar_8192_03",
+          "task": "mqar",
+          "builder": "mqar",
+          "book": "haystack/rand_shuffle/rand_book_4.txt",
+          "shift": 519,
+          "seed": 8503,
+          "num_pairs": 16,
+          "num_queries": 4,
+          "target_context_tokens": 8192,
+          "max_tokens": 96
+        },
+        {
+          "id": "mqar_8192_04",
+          "task": "mqar",
+          "builder": "mqar",
+          "book": "haystack/rand_shuffle/rand_book_5.txt",
+          "shift": 692,
+          "seed": 8504,
+          "num_pairs": 16,
+          "num_queries": 4,
+          "target_context_tokens": 8192,
+          "max_tokens": 96
+        },
+        {
+          "id": "mqar_8192_05",
+          "task": "mqar",
+          "builder": "mqar",
+          "book": "haystack/rand_shuffle/rand_book_1.txt",
+          "shift": 865,
+          "seed": 8505,
+          "num_pairs": 16,
+          "num_queries": 4,
+          "target_context_tokens": 8192,
+          "max_tokens": 96
+        },
+        {
+          "id": "mqar_16384_00",
+          "task": "mqar",
+          "builder": "mqar",
+          "book": "haystack/rand_shuffle/rand_book_1.txt",
+          "shift": 0,
+          "seed": 16500,
+          "num_pairs": 16,
+          "num_queries": 4,
+          "target_context_tokens": 16384,
+          "max_tokens": 96
+        },
+        {
+          "id": "mqar_16384_01",
+          "task": "mqar",
+          "builder": "mqar",
+          "book": "haystack/rand_shuffle/rand_book_2.txt",
+          "shift": 173,
+          "seed": 16501,
+          "num_pairs": 16,
+          "num_queries": 4,
+          "target_context_tokens": 16384,
+          "max_tokens": 96
+        },
+        {
+          "id": "mqar_16384_02",
+          "task": "mqar",
+          "builder": "mqar",
+          "book": "haystack/rand_shuffle/rand_book_3.txt",
+          "shift": 346,
+          "seed": 16502,
+          "num_pairs": 16,
+          "num_queries": 4,
+          "target_context_tokens": 16384,
+          "max_tokens": 96
+        },
+        {
+          "id": "mqar_16384_03",
+          "task": "mqar",
+          "builder": "mqar",
+          "book": "haystack/rand_shuffle/rand_book_4.txt",
+          "shift": 519,
+          "seed": 16503,
+          "num_pairs": 16,
+          "num_queries": 4,
+          "target_context_tokens": 16384,
+          "max_tokens": 96
+        },
+        {
+          "id": "mqar_16384_04",
+          "task": "mqar",
+          "builder": "mqar",
+          "book": "haystack/rand_shuffle/rand_book_5.txt",
+          "shift": 692,
+          "seed": 16504,
+          "num_pairs": 16,
+          "num_queries": 4,
+          "target_context_tokens": 16384,
+          "max_tokens": 96
+        },
+        {
+          "id": "mqar_16384_05",
+          "task": "mqar",
+          "builder": "mqar",
+          "book": "haystack/rand_shuffle/rand_book_1.txt",
+          "shift": 865,
+          "seed": 16505,
+          "num_pairs": 16,
+          "num_queries": 4,
+          "target_context_tokens": 16384,
+          "max_tokens": 96
+        }
+      ]
+    },
+    "cot": {
+      "description": "Thinking-mode CoT Token Inflation Ratio benchmark (sum candidate thinking tokens / sum reference <= 1.05).",
+      "denominator_policy": {
+        "primary": "fp32_gdn",
+        "secondary_optional": "oQ6e_checkpoint"
+      },
+      "assets": [],
+      "cases": [
+        {
+          "id": "rung1_low_think_math",
+          "prompt": "Find the smallest positive integer divisible by 12, 18, and 30. Explain briefly.",
+          "reasoning_effort": "low",
+          "thinking_budget_tokens": 512,
+          "answer_max_tokens": 256,
+          "expected_substring": "180"
+        },
+        {
+          "id": "cot_arithmetic_02",
+          "prompt": "A train travels 180 miles in 3 hours and then 150 miles in 2 hours. What is its average speed for the whole trip in miles per hour? Give the final number.",
+          "reasoning_effort": "low",
+          "thinking_budget_tokens": 512,
+          "answer_max_tokens": 256,
+          "expected_substring": "66"
+        },
+        {
+          "id": "cot_combinatorics_03",
+          "prompt": "How many distinct ways can 5 different books be arranged in a row on a shelf? Show the result.",
+          "reasoning_effort": "low",
+          "thinking_budget_tokens": 512,
+          "answer_max_tokens": 256,
+          "expected_substring": "120"
+        },
+        {
+          "id": "cot_algebra_04",
+          "prompt": "Solve for x: 3x + 7 = 5x - 11. State the value of x.",
+          "reasoning_effort": "low",
+          "thinking_budget_tokens": 512,
+          "answer_max_tokens": 256,
+          "expected_substring": "9"
+        },
+        {
+          "id": "cot_number_theory_05",
+          "prompt": "What is the greatest common divisor of 84 and 126? Explain briefly.",
+          "reasoning_effort": "low",
+          "thinking_budget_tokens": 512,
+          "answer_max_tokens": 256,
+          "expected_substring": "42"
+        },
+        {
+          "id": "cot_geometry_06",
+          "prompt": "A right triangle has legs of length 9 and 12. What is the length of its hypotenuse?",
+          "reasoning_effort": "low",
+          "thinking_budget_tokens": 512,
+          "answer_max_tokens": 256,
+          "expected_substring": "15"
+        }
+      ]
+    }
+  }
+}
