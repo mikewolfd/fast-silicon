@@ -77,12 +77,17 @@ def should_use_mpp_w8a8(
     mode: str = "affine",
     apple10_nax: bool | None = None,
     allow_w8a8: bool | None = None,
+    min_n: int = 1536,
 ) -> bool:
     """Gate ``W8A8`` (`int8 * int8`) strictly to Apple10+, `>= 8M`-element prefill shapes, and explicit opt-in.
 
     Empirical Base M5 findings (`b_eff` FP32 fix still isolates dynamic `A8` noise on un-rotated activations):
     - Wide `>= 8M` matrices (`1536x12288`, `6144x1536`) win `1.16x..2.62x` micro/TTFT when opted in via
       `FAST_SILICON_MPP_W8A8=1` or `allow_w8a8=True`.
+    - Under meta-only inline XOR packing (`PACKS_META_ONLY=True`), wide-output projections win cleanly
+      (`2048x12352`: `1.08x..1.31x`, `2048x9856`: `1.10x..1.14x`) while narrow-output `>= 8M` projections
+      regress (`4096x2048`: `0.81x..1.01x`). Pass `min_n=8192` to enforce the wide-output floor while
+      keeping default `min_n=1536` backward-compatible for proven callers such as `fast-gemma4`.
     - However, un-rotated Gemma-4 GeGLU activations exhibit `125x..662x` outlier spikes (`down_proj`), causing
       per-group `A8` activation quantization on 8-bit MLPs to drift Layer-14 KV cosine below `0.9983` against
       Linear-W8 ANE (`0.997748`) and change `5/8` structured greedy outputs (`B=8` E2E `5.066s -> 5.239s`).
@@ -93,9 +98,10 @@ def should_use_mpp_w8a8(
     if not _apple10_nax_supported(apple10_nax):
         return False
     m_i, k_i, n_i = int(m), int(k), int(n)
+    eff_min_n = max(64, int(min_n))
     if mode != "affine" or int(group_size) != 64 or m_i < 32:
         return False
-    if k_i < 1536 or n_i < 1536 or (k_i % 64) != 0 or (n_i % 64) != 0:
+    if k_i < 1536 or n_i < eff_min_n or (k_i % 64) != 0 or (n_i % 64) != 0:
         return False
     return (k_i * n_i) >= 8_000_000
 
@@ -144,10 +150,20 @@ def should_use_mpp_int8_linear(
     group_size: int = 64,
     mode: str = "affine",
     apple10_nax: bool | None = None,
+    allow_w8a8: bool | None = None,
+    min_n: int | None = None,
 ) -> bool:
     """Dispatch `bits in {4, 8}` prefill gate check cleanly."""
     if int(bits) == 8:
-        return should_use_mpp_w8a8(m, k, n, group_size=group_size, mode=mode, apple10_nax=apple10_nax)
+        kw: dict[str, Any] = {
+            "group_size": group_size,
+            "mode": mode,
+            "apple10_nax": apple10_nax,
+            "allow_w8a8": allow_w8a8,
+        }
+        if min_n is not None:
+            kw["min_n"] = int(min_n)
+        return should_use_mpp_w8a8(m, k, n, **kw)
     if int(bits) == 4:
         return should_use_mpp_w4a8(m, k, n, group_size=group_size, mode=mode, apple10_nax=apple10_nax)
     return False

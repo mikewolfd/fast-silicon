@@ -21,6 +21,50 @@ from .runtime_lessons import sample_host_memory
 _TRUTHY: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _FALSY: frozenset[str] = frozenset({"0", "false", "no", "off"})
 
+# Base M5 (`Apple10 NAX`) empirical wide-output `W8A8` shape guard for inline-XOR meta-only packing:
+# - Wide-output projections win cleanly (`2048x12352`: 1.08x..1.31x; `2048x9856`: 1.10x..1.14x).
+# - Narrow-output >= 8M projections regress (`4096x2048`: 0.81x..1.01x) because per-row activation
+#   quantization + inline XOR loop overhead amortizes across too few `TN=64` output tiles.
+DEFAULT_W8A8_MIN_OUT_FEATURES: int = 8192
+DEFAULT_W8A8_MIN_IN_FEATURES: int = 1536
+DEFAULT_W8A8_MIN_ELEMENTS: int = 8_000_000
+
+
+def default_w8a8_min_out_features() -> int:
+    """Return default `W8A8` min output width (`8192` under meta-only inline XOR, else `1536`)."""
+    if bool(getattr(_metal_mpp_int8, "PACKS_META_ONLY", True)):
+        return DEFAULT_W8A8_MIN_OUT_FEATURES
+    return DEFAULT_W8A8_MIN_IN_FEATURES
+
+
+def is_wide_mpp_w8a8_shape(
+    k: int,
+    n: int,
+    *,
+    min_out_features: int | None = None,
+    min_in_features: int = DEFAULT_W8A8_MIN_IN_FEATURES,
+    min_elements: int = DEFAULT_W8A8_MIN_ELEMENTS,
+) -> bool:
+    """Return True when `(k, n)` satisfies the wide-output `W8A8` Apple10 NAX shape guard.
+
+    Defaults `min_out_features` to `8192` when `metal_mpp_int8.PACKS_META_ONLY` is active (else
+    `1536`), excluding narrow-output `>= 8M` shapes like `4096x2048` while admitting wide-output
+    shapes like `2048x12352` and `2048x9856`. Callers with proven narrow-output shapes can override
+    `min_out_features` explicitly or supply a calibrated `min_m_fn` / `is_eligible_fn`.
+    """
+    k_i, n_i = int(k), int(n)
+    if k_i <= 0 or n_i <= 0 or (k_i % 64) != 0 or (n_i % 64) != 0:
+        return False
+    eff_min_k = max(64, int(min_in_features))
+    eff_min_n = (
+        max(64, int(min_out_features))
+        if min_out_features is not None
+        else default_w8a8_min_out_features()
+    )
+    if k_i < eff_min_k or n_i < eff_min_n:
+        return False
+    return (k_i * n_i) >= max(0, int(min_elements))
+
 
 def resolve_mpp_env_bool(name: str) -> bool | None:
     """Parse a boolean environment override (`None` when unset or unrecognized)."""
@@ -52,6 +96,7 @@ class MppPackState:
         allow_w8a8: bool = False,
         enabled: bool = True,
         min_m_fn: Callable[[int, int, int], int | None] | None = None,
+        min_out_features: int | None = None,
         max_pack_bytes: int | None = None,
         min_avail_bytes: int | None = None,
     ) -> None:
@@ -60,6 +105,7 @@ class MppPackState:
         self.apple10_nax = bool(apple10_nax)
         self.allow_w8a8 = bool(allow_w8a8)
         self.min_m_fn = min_m_fn
+        self.min_out_features = None if min_out_features is None else max(0, int(min_out_features))
         self.max_pack_bytes = def_max if max_pack_bytes is None else max(0, int(max_pack_bytes))
         self.min_avail_bytes = def_min if min_avail_bytes is None else max(0, int(min_avail_bytes))
         self.packed_weights: dict[int, tuple[mx.array, mx.array, int]] = {}
@@ -79,15 +125,36 @@ class MppPackState:
     def can_pack_estimate(self, k: int, n: int, *, bits: int = 8) -> bool:
         return (self.packed_bytes + self.estimate_pack_bytes(k, n, bits=bits)) <= self.max_pack_bytes
 
-    def min_m_for(self, k: int, n: int, bits: int) -> int | None:
+    def min_m_for(
+        self,
+        k: int,
+        n: int,
+        bits: int,
+        *,
+        min_out_features: int | None = None,
+    ) -> int | None:
         b = int(bits)
+        k_i, n_i = int(k), int(n)
         if b == 8 and not self.allow_w8a8:
             return None
+        eff_min_out = (
+            max(0, int(min_out_features))
+            if min_out_features is not None
+            else self.min_out_features
+        )
         if self.min_m_fn is not None:
-            return self.min_m_fn(int(k), int(n), b)
-        if (int(k) % 64) != 0 or (int(n) % 64) != 0:
+            if b == 8 and eff_min_out is not None and n_i < eff_min_out:
+                return None
+            return self.min_m_fn(k_i, n_i, b)
+        if (k_i % 64) != 0 or (n_i % 64) != 0:
             return None
-        return 128 if b == 4 else (64 if b == 8 else None)
+        if b == 4:
+            return 128
+        if b == 8:
+            if not is_wide_mpp_w8a8_shape(k_i, n_i, min_out_features=eff_min_out):
+                return None
+            return 64
+        return None
 
     def get_or_pack(
         self,
@@ -146,6 +213,7 @@ class MppQuantizedLinear(nn.Module):
         n: int,
         state: MppPackState,
         qualifies_fn: Callable[[int], bool] | None = None,
+        min_out_features: int | None = None,
     ) -> None:
         super().__init__()
         self.linear = linear
@@ -154,6 +222,7 @@ class MppQuantizedLinear(nn.Module):
         self._mpp_n = int(n)
         self._mpp_state = state
         self._qualifies_fn = qualifies_fn
+        self._mpp_min_out_features = None if min_out_features is None else max(0, int(min_out_features))
 
         @mx.custom_function
         def _mpp_op(x_in: mx.array) -> mx.array:
@@ -233,7 +302,15 @@ class MppQuantizedLinear(nn.Module):
         st = self._mpp_state
         if not st.enabled:
             return False
-        min_m = st.min_m_for(self._mpp_k, self._mpp_n, self._mpp_bits)
+        if self._mpp_min_out_features is None:
+            min_m = st.min_m_for(self._mpp_k, self._mpp_n, self._mpp_bits)
+        else:
+            min_m = st.min_m_for(
+                self._mpp_k,
+                self._mpp_n,
+                self._mpp_bits,
+                min_out_features=self._mpp_min_out_features,
+            )
         return min_m is not None and int(m) >= int(min_m)
 
     def __call__(self, x: mx.array) -> mx.array:
@@ -306,6 +383,7 @@ def wrap_linear_if_mpp_eligible(
     *,
     is_eligible_fn: Callable[[int, int, int], bool] | None = None,
     qualifies_fn: Callable[[int, int, int, int], bool] | None = None,
+    min_out_features: int | None = None,
 ) -> Any:
     """Wrap `nn.QuantizedLinear` with `MppQuantizedLinear` when shape and quant specs qualify."""
     if not isinstance(mod, nn.QuantizedLinear):
@@ -319,16 +397,39 @@ def wrap_linear_if_mpp_eligible(
         return mod
     k = int(mod.scales.shape[-1]) * 64
     n = int(mod.weight.shape[0])
+    eff_min_out = (
+        max(0, int(min_out_features))
+        if min_out_features is not None
+        else state.min_out_features
+    )
     if is_eligible_fn is not None:
+        if bits == 8 and eff_min_out is not None and n < eff_min_out:
+            return mod
         if not is_eligible_fn(k, n, bits):
             return mod
     elif state.min_m_fn is not None:
+        if bits == 8 and eff_min_out is not None and n < eff_min_out:
+            return mod
         if state.min_m_fn(k, n, bits) is None:
             return mod
-    elif state.min_m_for(k, n, bits) is None:
-        return mod
+    else:
+        min_m = (
+            state.min_m_for(k, n, bits)
+            if min_out_features is None
+            else state.min_m_for(k, n, bits, min_out_features=min_out_features)
+        )
+        if min_m is None:
+            return mod
     q_fn = (lambda m, _k=k, _n=n, _b=bits: bool(qualifies_fn(m, _k, _n, _b))) if qualifies_fn is not None else None
-    return MppQuantizedLinear(mod, bits=bits, k=k, n=n, state=state, qualifies_fn=q_fn)
+    return MppQuantizedLinear(
+        mod,
+        bits=bits,
+        k=k,
+        n=n,
+        state=state,
+        qualifies_fn=q_fn,
+        min_out_features=min_out_features,
+    )
 
 
 def wrap_bucketed_group_if_mpp_eligible(
@@ -338,6 +439,7 @@ def wrap_bucketed_group_if_mpp_eligible(
     is_eligible_fn: Callable[[int, int, int], bool] | None = None,
     qualifies_fn: Callable[[int, int, int, int], bool] | None = None,
     min_shared_m: int = 64,
+    min_out_features: int | None = None,
 ) -> Any:
     """Wrap compatible buckets in `SpecBucketedLinearGroup` to share one `i8` activation quant pass."""
     if isinstance(group, MppBucketedLinearGroup):
@@ -350,6 +452,7 @@ def wrap_bucketed_group_if_mpp_eligible(
             state,
             is_eligible_fn=is_eligible_fn,
             qualifies_fn=qualifies_fn,
+            min_out_features=min_out_features,
         )
         for b in group.buckets
     ]
@@ -362,10 +465,11 @@ def wrap_bucketed_group_if_mpp_eligible(
 def wrap_quantized_linears_with_mpp(
     module: nn.Module,
     *,
-    min_m_fn: Callable[[int, int, int], int | None],
+    min_m_fn: Callable[[int, int, int], int | None] | None = None,
     apple10_nax: bool | None = None,
     allow_w8a8: bool = True,
     enabled: bool = True,
+    min_out_features: int | None = None,
     max_pack_bytes: int | None = None,
     min_avail_bytes: int | None = None,
     state: MppPackState | None = None,
@@ -378,12 +482,14 @@ def wrap_quantized_linears_with_mpp(
         allow_w8a8=allow_w8a8,
         enabled=enabled,
         min_m_fn=min_m_fn,
+        min_out_features=min_out_features,
         max_pack_bytes=max_pack_bytes,
         min_avail_bytes=min_avail_bytes,
     )
     if not eff_state.enabled:
         return eff_state
 
+    per_call_min_out = min_out_features if state is not None else None
     visited: set[int] = set()
 
     def _should_skip(name: str) -> bool:
@@ -408,7 +514,7 @@ def wrap_quantized_linears_with_mpp(
             if _should_skip(full):
                 continue
             if isinstance(child, nn.QuantizedLinear):
-                wrapped = wrap_linear_if_mpp_eligible(child, eff_state)
+                wrapped = wrap_linear_if_mpp_eligible(child, eff_state, min_out_features=per_call_min_out)
                 if wrapped is not child:
                     mod[attr_name] = wrapped
             elif isinstance(child, list):
@@ -421,9 +527,14 @@ def wrap_quantized_linears_with_mpp(
 
 
 __all__ = [
+    "DEFAULT_W8A8_MIN_ELEMENTS",
+    "DEFAULT_W8A8_MIN_IN_FEATURES",
+    "DEFAULT_W8A8_MIN_OUT_FEATURES",
     "MppBucketedLinearGroup",
     "MppPackState",
     "MppQuantizedLinear",
+    "default_w8a8_min_out_features",
+    "is_wide_mpp_w8a8_shape",
     "resolve_mpp_env_bool",
     "wrap_bucketed_group_if_mpp_eligible",
     "wrap_linear_if_mpp_eligible",
