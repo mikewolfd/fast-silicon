@@ -513,6 +513,10 @@ def _complete(
     offload_layer_sources=None,
     offload_layer_caps=None,
     offload_layer_prewarm=None,
+    e8_manifest=None,
+    e8_layer_set=None,
+    e8_backend="auto",
+    e8_fused_swiglu_min_rows=256,
 ):
     c = model.config
     if component == "embed_tokens":
@@ -533,8 +537,15 @@ def _complete(
             module = _replace(c, module, values, _source_module(names["weight"]))
             setattr(parent, leaf, module)
         else:
-            if (
+            is_e8_layer = (
                 parts == ["layers", leaf]
+                and e8_manifest is not None
+                and e8_layer_set is not None
+                and int(leaf) in e8_layer_set
+            )
+            if (
+                not is_e8_layer
+                and parts == ["layers", leaf]
                 and offload_pool is not None
                 and offload_layer_caps is not None
                 and int(leaf) in offload_layer_caps
@@ -553,15 +564,28 @@ def _complete(
                         else None
                     ),
                 )
-            elif parts[-2:-1] == ["layers"]:
+            elif not is_e8_layer and parts[-2:-1] == ["layers"]:
                 _expert_layout(c, values, names)
             _fill(c, module, values, names)
             if values:
                 raise ValueError(
                     f"Unrecognized tensors in {component}: {sorted(values)}"
                 )
-        if hasattr(module, "pack"):
-            module.pack(release_sources=True)
+            if hasattr(module, "pack"):
+                module.pack(release_sources=True)
+            if is_e8_layer:
+                from fast_shared.e8_lattice import load_e8_switch_glu_adapter
+
+                layer_idx = int(leaf)
+                module.mlp.switch_mlp = load_e8_switch_glu_adapter(
+                    e8_manifest.root,
+                    layer_idx,
+                    e8_manifest.layer_files[layer_idx],
+                    bits=e8_manifest.bits,
+                    symmetric=e8_manifest.symmetric,
+                    fused_swiglu_min_rows=e8_fused_swiglu_min_rows,
+                    backend=e8_backend,
+                )
     _materialize(module)
 
 
@@ -609,14 +633,50 @@ def load_qwen4_model(
     cold_expert_offload_ratio="auto",
     cold_expert_hot_ids=None,
     cold_expert_use_mmap=True,
+    e8_dir=None,
+    e8_backend="auto",
+    e8_fused_swiglu_min_rows=256,
 ):
+    if e8_backend not in ("auto", "nax", "simdgroup"):
+        raise ValueError(
+            f"Unsupported e8_backend={e8_backend!r}; expected 'auto', 'nax', or 'simdgroup'"
+        )
+    if e8_fused_swiglu_min_rows < 0:
+        raise ValueError(
+            f"e8_fused_swiglu_min_rows must be >= 0, got {e8_fused_swiglu_min_rows}"
+        )
     directory = Path(model_dir)
     config = Qwen4Config.from_model_dir(directory)
     index = _index(directory)
-    eff_offload_ratio = resolve_cold_expert_offload_ratio(
-        cold_expert_offload_ratio,
-        num_experts=config.num_experts,
+
+    e8_manifest = None
+    e8_layer_set: set[int] = set()
+    if e8_dir is not None:
+        from fast_shared.e8_lattice import discover_e8_layer_files
+
+        e8_manifest = discover_e8_layer_files(e8_dir)
+        bad_layers = [
+            li
+            for li in e8_manifest.layer_files
+            if not (0 <= li < config.num_hidden_layers)
+        ]
+        if bad_layers:
+            raise ValueError(
+                f"E8 manifest contains layer indices out of range "
+                f"[0, {config.num_hidden_layers}): {bad_layers}"
+            )
+        e8_layer_set = set(e8_manifest.layer_files)
+
+    all_layers_e8 = (
+        e8_manifest is not None and len(e8_layer_set) == config.num_hidden_layers
     )
+    if all_layers_e8 and cold_expert_offload_ratio == "auto" and cold_expert_hot_ids is None:
+        eff_offload_ratio = 0.0
+    else:
+        eff_offload_ratio = resolve_cold_expert_offload_ratio(
+            cold_expert_offload_ratio,
+            num_experts=config.num_experts,
+        )
     hot_ids_map = (
         {int(k): v for k, v in cold_expert_hot_ids.items()}
         if cold_expert_hot_ids is not None
@@ -625,13 +685,16 @@ def load_qwen4_model(
     model = Qwen4LanguageModel(config, load_mtp=load_mtp, fp32_router=fp32_router)
     model._model_dir = directory
     model._fp32_router = bool(fp32_router)
-    model._cold_expert_offload_ratio = float(eff_offload_ratio)
+    model._cold_expert_offload_ratio = 0.0 if all_layers_e8 else float(eff_offload_ratio)
     offload_pool = (
         ExpertOffloadPool(use_mmap=bool(cold_expert_use_mmap))
-        if (eff_offload_ratio > 0.0 or hot_ids_map is not None)
+        if (not all_layers_e8 and (eff_offload_ratio > 0.0 or hot_ids_map is not None))
         else None
     )
     model._expert_offload_pool = offload_pool
+    # Release placeholder lazy `_SwitchGLU` tensors on E8-replaced layers BEFORE any shard eval.
+    for li in e8_layer_set:
+        model.layers[li].mlp.switch_mlp = None
     if active_vocab_size is not None:
         if not 0 < active_vocab_size <= config.vocab_size:
             raise ValueError("active_vocab_size must fit the configured vocabulary")
@@ -661,6 +724,8 @@ def load_qwen4_model(
         offload_layer_sources: dict[int, dict[str, tuple[Path, str]]] = defaultdict(dict)
         if offload_pool is not None:
             for li in range(config.num_hidden_layers):
+                if li in e8_layer_set:
+                    continue
                 if hot_ids_map is not None and li in hot_ids_map:
                     prewarm = select_hot_expert_ids(
                         config.num_experts,
@@ -681,7 +746,10 @@ def load_qwen4_model(
         remaining = defaultdict(int)
         names = defaultdict(dict)
         pending = defaultdict(dict)
+        all_base_shards: set[Path] = set()
+        skipped_e8_moe_keys = 0
         for original, path in index.items():
+            all_base_shards.add(path)
             key = _canonical(original)
             if key.startswith(("visual.", "vision_tower.", "vision_model.")):
                 continue
@@ -699,6 +767,15 @@ def load_qwen4_model(
                 component = f"{scope}.{leaf}"
             else:
                 component, _, field = key.partition(".")
+            if (
+                e8_layer_set
+                and component.startswith("layers.")
+                and field.startswith(("mlp.switch_mlp.", "mlp.experts."))
+            ):
+                layer_idx = int(component.split(".", 1)[1])
+                if layer_idx in e8_layer_set:
+                    skipped_e8_moe_keys += 1
+                    continue
             if (
                 offload_layer_caps
                 and component.startswith("layers.")
@@ -761,6 +838,10 @@ def load_qwen4_model(
                         offload_layer_sources=offload_layer_sources,
                         offload_layer_caps=offload_layer_caps,
                         offload_layer_prewarm=offload_layer_prewarm,
+                        e8_manifest=e8_manifest,
+                        e8_layer_set=e8_layer_set,
+                        e8_backend=e8_backend,
+                        e8_fused_swiglu_min_rows=e8_fused_swiglu_min_rows,
                     )
                 else:
                     raise ValueError(
@@ -768,6 +849,26 @@ def load_qwen4_model(
                     )
                 del values
             mx.clear_cache()
+
+        if e8_manifest is not None:
+            opened_base_shards = sorted(p.name for p in by_shard.keys())
+            skipped_moe_only_shards = sorted(
+                p.name for p in (all_base_shards - set(by_shard.keys()))
+            )
+            model._e8_dir = e8_manifest.root
+            model._e8_backend = str(e8_backend)
+            model._e8_load_stats = {
+                "bits": e8_manifest.bits,
+                "symmetric": e8_manifest.symmetric,
+                "backend": str(e8_backend),
+                "fused_swiglu_min_rows": int(e8_fused_swiglu_min_rows),
+                "loaded_e8_layers": sorted(e8_layer_set),
+                "loaded_e8_layer_count": len(e8_layer_set),
+                "skipped_moe_tensor_count": skipped_e8_moe_keys,
+                "total_base_shards": len(all_base_shards),
+                "opened_base_shards": len(opened_base_shards),
+                "skipped_moe_only_shards": skipped_moe_only_shards,
+            }
         return model
     except BaseException:
         model.close()

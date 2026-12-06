@@ -1551,6 +1551,9 @@ class Qwen4LanguageModel(nn.Module):
         self._fp32_router = bool(fp32_router)
         self._expert_offload_pool = None
         self._cold_expert_offload_ratio = 0.0
+        self._e8_dir = None
+        self._e8_backend = None
+        self._e8_load_stats = None
 
     def _activation_dtype(self):
         return (
@@ -2158,7 +2161,11 @@ class Qwen4LanguageModel(nn.Module):
 
 
 def load_qwen4_model(model_dir, **kwargs):
-    """Load local checkpoint shards, materializing only tensors used by the text model."""
+    """Load local checkpoint shards, materializing only tensors used by the text model.
+
+    Pass ``e8_dir`` (and optional ``e8_backend``) to perform a zero-spike direct load of
+    Conway-Sloane E8 routed experts while skipping base MoE tensors and MoE-only shards.
+    """
     from ._checkpoint import load_qwen4_model as load
 
     return load(model_dir, **kwargs)
