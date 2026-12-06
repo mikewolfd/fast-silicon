@@ -276,9 +276,11 @@ class FastQwen4Engine:
         rng,
         telemetry,
         loop_abort=True,
+        scored_logits=None,
+        scored_argmax=None,
     ):
         row = hidden.reshape(-1)
-        logits = None
+        logits = None if scored_logits is None else scored_logits.reshape(-1)
         stats = None
         allowed = (
             helper.active_valid_mask(matcher)
@@ -286,7 +288,26 @@ class FastQwen4Engine:
             else None
         )
         mask = mx.array(allowed) if allowed is not None else None
-        if temperature == 0:
+        idx = None
+        precomputed_argmax = None
+        if logits is not None:
+            if telemetry:
+                idx, summary = _logit_tile(logits, 0, True, mask)
+                stats = mx.stack(
+                    (summary[2], summary[3], summary[0] - summary[1], summary[4])
+                )
+                stats = mx.where(idx < 0, mx.full_like(stats, mx.nan), stats)
+                mx.async_eval(idx, stats)
+            elif temperature == 0:
+                if scored_argmax is not None:
+                    precomputed_argmax = int(scored_argmax)
+                else:
+                    best_idx = mx.argmax(logits).astype(mx.int32)
+                    idx = mx.where(mx.any(mx.isnan(logits)), -1, best_idx)
+                    mx.async_eval(idx)
+            else:
+                mx.async_eval(logits)
+        elif temperature == 0:
             result = self.model.lm_head_argmax(
                 row, telemetry=telemetry, valid_mask=mask
             )
@@ -303,7 +324,6 @@ class FastQwen4Engine:
                 stats = mx.where(idx < 0, mx.full_like(stats, mx.nan), stats)
                 mx.async_eval(idx, stats)
             else:
-                idx = None
                 mx.async_eval(logits)
 
         penalties = (
@@ -316,7 +336,10 @@ class FastQwen4Engine:
             if loop_abort
             else {}
         )
-        argmax = -1 if idx is None else int(idx.item())
+        if precomputed_argmax is not None:
+            argmax = precomputed_argmax
+        else:
+            argmax = -1 if idx is None else int(idx.item())
 
         def active_logits():
             nonlocal logits

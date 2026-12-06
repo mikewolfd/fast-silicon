@@ -1,0 +1,1658 @@
+"""Continuous rolling-batch engine for Qwen4 with hybrid prefix caching and B=1 handoff."""
+
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+import mlx.core as mx
+import numpy as np
+
+from fast_shared.gdn_kernels import normalize_gdn_state_mode
+from fast_shared.hw_check import host_phys_memory_bytes, host_phys_memory_gib
+from fast_shared.prefix_tree import (
+    ROOT_KEY,
+    PrefixTree,
+    chain_key,
+    payload_nbytes,
+    recommended_prefix_budget_bytes,
+)
+
+from .chat import THINK_C, THINK_O, Qwen4ChatEncoder
+from .engine import FastQwen4Engine, GenerationItem, _is_repeat_abort
+from .grammar import PerDocGrammarHelper, Qwen4GrammarHelper, compute_rolling_doc_order
+from .model import DeltaSlotSnapshot, Qwen4Cache, RollingDeltaSlotCache
+from .ple import PLESnapshot, ZipfianPackedPLECache, recommended_ple_cache_bytes
+from .qsa import BatchQSAKVCache, QSASnapshot, _detach_copy
+
+_PREFIX_CHUNK = 256
+_ALLOWED_GDN_MODES = frozenset(("fp32", "int8_blk32", "int8_ef4"))
+
+
+@dataclass
+class GenerationBatchResult:
+    items: list[GenerationItem]
+    stats: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Qwen4B1State:
+    doc_index: int
+    phase: Literal["think", "answer"]
+    cache: Qwen4Cache
+    next_position: int
+    last_streams: mx.array  # [1, 1, hc_count * hidden_size]
+    context_ids: tuple[int, ...]  # Exactly what the model has consumed
+    output_ids: tuple[int, ...]  # Current phase, excluding stop IDs
+    remaining_tokens: int
+    grammar: Qwen4GrammarHelper | None
+    matcher: Any | None
+    rng: np.random.Generator
+    temperature: float
+    top_p: float
+    stop_ids: frozenset[int]
+    loop_abort: bool
+    telemetry: tuple[tuple[float, ...], ...] | None
+
+
+@dataclass
+class _SlotState:
+    slot_id: int
+    doc_index: int
+    phase: Literal["think", "answer"]
+    next_position: int
+    remaining_tokens: int
+    stop_ids: frozenset[int]
+    think_close_id: int | None
+    helper: Qwen4GrammarHelper | None
+    matcher: Any | None
+    rng: np.random.Generator
+    context_ids: list[int] = field(default_factory=list)
+    output_ids: list[int] = field(default_factory=list)
+    ff_q: deque[int] = field(default_factory=deque)
+    pending_input: int | None = None
+    last_streams: mx.array | None = None
+    telemetry: list[list[float]] | None = None
+    finished: bool = False
+    finish_reason: str = "length"
+
+
+@dataclass
+class _ActivePass:
+    phase: Literal["think", "answer"]
+    cache: Qwen4Cache
+    capacity: int
+    slots: list[_SlotState | None]
+    pending: list[int]
+    temperature: float
+    top_p: float
+    loop_abort: bool
+    collect_telemetry: bool
+
+
+def _default_b_slots(host_gib: float) -> int:
+    if host_gib <= 24.0:
+        return 2
+    if host_gib < 48.0:
+        return 4
+    return 8
+
+
+def _max_b_slots(host_gib: float) -> int:
+    return 8 if host_gib >= 36.0 else 4
+
+
+def _make_doc_rng(seed: int | None, doc_index: int) -> np.random.Generator:
+    if seed is None:
+        return np.random.default_rng()
+    if doc_index == 0:
+        return np.random.default_rng(int(seed))
+    return np.random.default_rng([int(seed), int(doc_index)])
+
+
+def _validate_nonneg_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+    return int(value)
+
+
+def _validate_pos_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) < 1:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return int(value)
+
+
+def _collect_cache_arrays(cache: Qwen4Cache) -> list[mx.array]:
+    arrs: list[mx.array] = []
+    for layer_cache in cache.layers:
+        if isinstance(layer_cache, BatchQSAKVCache):
+            arrs.extend(
+                layer_cache.k_buf
+                if isinstance(layer_cache.k_buf, tuple)
+                else (layer_cache.k_buf,)
+            )
+            arrs.extend(
+                layer_cache.v_buf
+                if isinstance(layer_cache.v_buf, tuple)
+                else (layer_cache.v_buf,)
+            )
+            arrs.extend(
+                (layer_cache.index_keys, layer_cache.pooled_keys, layer_cache._positions)
+            )
+        else:
+            conv = getattr(layer_cache, "conv_state", None)
+            if conv is not None:
+                arrs.append(conv)
+            rec = getattr(layer_cache, "rec_state", None)
+            if isinstance(rec, tuple):
+                arrs.extend(rec)
+            elif rec is not None:
+                arrs.append(rec)
+    for ple in cache.ple_states.values():
+        arrs.append(ple.conv)
+    return arrs
+
+
+def continue_b1_state(engine: FastQwen4Engine, state: Qwen4B1State) -> GenerationItem:
+    """Resume ordinary B=1 decode from an extracted `Qwen4B1State` without refeeding."""
+    with engine._lock:
+        if engine._closed:
+            raise RuntimeError("Qwen4 engine is closed")
+        model = engine.model
+        output = list(state.output_ids)
+        remaining = int(state.remaining_tokens)
+        helper = state.grammar
+        matcher = state.matcher
+        rng = state.rng
+        stop_ids = state.stop_ids
+        telemetry = (
+            [list(row) for row in state.telemetry]
+            if state.telemetry is not None
+            else None
+        )
+        last_streams = state.last_streams.reshape(1, 1, -1)
+        reason = "length"
+        while remaining > 0:
+            if matcher is not None and matcher.is_stopped():
+                reason = "stop"
+                break
+            mixed = model.hyper_connection_mixer(last_streams)[:, 0, :]
+            picked, step = engine._choose(
+                mixed[0],
+                output,
+                helper,
+                matcher,
+                temperature=state.temperature,
+                top_p=state.top_p,
+                rng=rng,
+                telemetry=telemetry is not None,
+                loop_abort=state.loop_abort,
+            )
+            if picked < 0:
+                reason = "invalid_logits"
+                break
+            if matcher is not None and not matcher.validate_tokens([picked]):
+                reason = "no_valid_token"
+                break
+            if picked in stop_ids:
+                reason = "stop"
+                break
+            if matcher is not None:
+                matcher.consume_token(picked)
+            output.append(picked)
+            remaining -= 1
+            if telemetry is not None and step is not None:
+                telemetry.append(step)
+            if state.loop_abort and _is_repeat_abort(output, matcher, engine.tokenizer):
+                reason = "loop"
+                break
+            if matcher is not None and matcher.is_stopped():
+                reason = "stop"
+                break
+            if remaining > 0:
+                tok_np = np.asarray([[picked]], dtype=np.int32)
+                last_streams = model.forward_streams(
+                    mx.array(tok_np, dtype=mx.int32),
+                    state.cache,
+                    host_token_ids=tok_np,
+                    exact=True,
+                )[:, -1:, :]
+        if remaining <= 0 and matcher is not None and matcher.is_accepting():
+            reason = "stop"
+        text = engine.tokenizer.decode(output, skip_special_tokens=True)
+        return GenerationItem(text, output, reason, telemetry)
+
+
+class FastQwen4RollingEngine:
+    """Continuous-batching rolling scheduler borrowing a loaded `FastQwen4Engine`."""
+
+    def __init__(
+        self,
+        engine: FastQwen4Engine,
+        *,
+        b_slots: int | None = None,
+        capacity: int | None = None,
+        gdn_state_mode: Literal["fp32", "int8_blk32", "int8_ef4"] = "int8_ef4",
+        prefix_budget_bytes: int | None = None,
+        ple_cache_bytes: int | None = None,
+        refill_min: int | None = None,
+        max_ff_drain: int = 8,
+        tail_ff_max_b: int = 2,
+    ) -> None:
+        if engine is None or getattr(engine, "model", None) is None:
+            raise ValueError("FastQwen4RollingEngine requires a live FastQwen4Engine")
+        norm_gdn = normalize_gdn_state_mode(gdn_state_mode)
+        if norm_gdn not in _ALLOWED_GDN_MODES:
+            raise ValueError(
+                f"gdn_state_mode must be one of {sorted(_ALLOWED_GDN_MODES)}, got {gdn_state_mode!r}"
+            )
+        host_bytes = host_phys_memory_bytes()
+        host_gib = host_phys_memory_gib()
+        if b_slots is None:
+            eff_b_slots = _default_b_slots(host_gib)
+        else:
+            eff_b_slots = _validate_pos_int(b_slots, "b_slots")
+            max_allowed = _max_b_slots(host_gib)
+            if eff_b_slots > max_allowed:
+                raise ValueError(
+                    f"b_slots={eff_b_slots} exceeds host cap {max_allowed} for {host_gib:.1f} GiB RAM"
+                )
+        eff_cap = None if capacity is None else _validate_pos_int(capacity, "capacity")
+        eff_prefix_budget = (
+            recommended_prefix_budget_bytes(host_bytes)
+            if prefix_budget_bytes is None
+            else _validate_nonneg_int(prefix_budget_bytes, "prefix_budget_bytes")
+        )
+        eff_ple_budget = (
+            recommended_ple_cache_bytes(host_bytes)
+            if ple_cache_bytes is None
+            else _validate_nonneg_int(ple_cache_bytes, "ple_cache_bytes")
+        )
+        eff_refill_min = (
+            max(1, eff_b_slots // 4)
+            if refill_min is None
+            else _validate_pos_int(refill_min, "refill_min")
+        )
+        eff_max_ff_drain = _validate_pos_int(max_ff_drain, "max_ff_drain")
+        eff_tail_ff_max_b = _validate_nonneg_int(tail_ff_max_b, "tail_ff_max_b")
+
+        self.engine = engine
+        self.b_slots = eff_b_slots
+        self.capacity = eff_cap
+        self.gdn_state_mode: Literal["fp32", "int8_blk32", "int8_ef4"] = norm_gdn  # type: ignore[assignment]
+        self.prefix_budget_bytes = eff_prefix_budget
+        self.ple_cache_bytes = eff_ple_budget
+        self.refill_min = eff_refill_min
+        self.max_ff_drain = eff_max_ff_drain
+        self.tail_ff_max_b = eff_tail_ff_max_b
+
+        self.prefix_tree: PrefixTree | None = (
+            PrefixTree(
+                chunk_tokens=_PREFIX_CHUNK,
+                byte_budget=eff_prefix_budget,
+                admission_min_hits=2,
+            )
+            if eff_prefix_budget > 0
+            else None
+        )
+        self.ple_packed_caches: dict[int, ZipfianPackedPLECache] = {}
+        if eff_ple_budget > 0 and engine.model.ple_embeddings:
+            eligible = [
+                (layer_idx, tbl)
+                for layer_idx, tbl in engine.model.ple_embeddings.items()
+                if getattr(tbl, "_all_q4", False)
+                and int(getattr(tbl, "row_count", 0)) < 0xFFFFFFFF
+            ]
+            if eligible:
+                per_table = eff_ple_budget // len(eligible)
+                for layer_idx, tbl in eligible:
+                    if per_table > 0:
+                        self.ple_packed_caches[layer_idx] = (
+                            ZipfianPackedPLECache.for_table(
+                                tbl, budget_bytes=per_table
+                            )
+                        )
+
+        self._active_pass: _ActivePass | None = None
+        # Internal hooks for parity controls and B=1 tail handoff (`fs-5bns` / tests).
+        self._enable_mid_ff: bool = True
+        self._b1_handoff_fn: (
+            Callable[[FastQwen4RollingEngine, int], GenerationItem] | None
+        ) = None
+        self._after_wave_hook: Callable[[FastQwen4RollingEngine], None] | None = None
+
+    def ple_cache_stats(self) -> dict[int, dict[str, int]]:
+        return {
+            layer_idx: cache.stats()
+            for layer_idx, cache in self.ple_packed_caches.items()
+        }
+
+    def _reset_slot_banks(
+        self, cache: Qwen4Cache, slot_id: int, *, left_padding: int = 0
+    ) -> None:
+        for layer_cache in cache.layers:
+            if isinstance(layer_cache, RollingDeltaSlotCache):
+                layer_cache.reset_slots((slot_id,))
+            elif isinstance(layer_cache, BatchQSAKVCache):
+                layer_cache.reset_slots((slot_id,), left_padding=left_padding)
+        for ple_state in cache.ple_states.values():
+            ple_state.reset_slots((slot_id,))
+
+    def _capture_prefix_snapshot(
+        self,
+        cache: Qwen4Cache,
+        slot_id: int,
+        last_streams_row: mx.array,
+    ) -> tuple[dict[int, QSASnapshot], dict[str, Any]]:
+        model = self.engine.model
+        qsa_snaps: dict[int, QSASnapshot] = {}
+        gdn_snaps: dict[int, DeltaSlotSnapshot] = {}
+        for i, (layer, layer_cache) in enumerate(zip(model.layers, cache.layers)):
+            if layer.is_linear:
+                assert isinstance(layer_cache, RollingDeltaSlotCache)
+                gdn_snaps[i] = layer_cache.snapshot_slot(slot_id, materialize=False)
+            else:
+                assert isinstance(layer_cache, BatchQSAKVCache)
+                stop = layer_cache.left_padding[slot_id] + _PREFIX_CHUNK
+                qsa_snaps[i] = layer_cache.snapshot_slot(
+                    slot_id, stop=stop, materialize=False
+                )
+        ple_snaps: dict[int, PLESnapshot] = {
+            i: ple_state.snapshot(slot_ids=(slot_id,), materialize=False)
+            for i, ple_state in cache.ple_states.items()
+        }
+        streams_copy = _detach_copy(last_streams_row.reshape(1, -1))
+        snap_payload = {
+            "gdn": gdn_snaps,
+            "ple": ple_snaps,
+            "last_streams": streams_copy,
+        }
+        return qsa_snaps, snap_payload
+
+    def _restore_prefix_snapshot(
+        self,
+        cache: Qwen4Cache,
+        slot_id: int,
+        qsa_snaps: dict[int, QSASnapshot],
+        snap_payload: dict[str, Any],
+    ) -> mx.array:
+        model = self.engine.model
+        gdn_snaps = snap_payload.get("gdn")
+        ple_snaps = snap_payload.get("ple")
+        last_streams = snap_payload.get("last_streams")
+        if (
+            not isinstance(qsa_snaps, dict)
+            or not isinstance(gdn_snaps, dict)
+            or not isinstance(ple_snaps, dict)
+            or not isinstance(last_streams, mx.array)
+        ):
+            raise ValueError("Invalid prefix snapshot payload structure")
+        expected_streams_width = model.config.hc_count * model.config.hidden_size
+        if last_streams.shape != (1, expected_streams_width):
+            raise ValueError("Prefix snapshot last_streams shape mismatch")
+
+        # Validate every layer's snapshot keys before mutating any bank.
+        for i, layer in enumerate(model.layers):
+            if layer.is_linear:
+                if i not in gdn_snaps:
+                    raise ValueError(f"Missing GDN snapshot for layer {i}")
+            else:
+                if i not in qsa_snaps:
+                    raise ValueError(f"Missing QSA snapshot for layer {i}")
+        for i in cache.ple_states:
+            if i not in ple_snaps:
+                raise ValueError(f"Missing PLE snapshot for layer {i}")
+
+        for i, (layer, layer_cache) in enumerate(zip(model.layers, cache.layers)):
+            if layer.is_linear:
+                assert isinstance(layer_cache, RollingDeltaSlotCache)
+                layer_cache.restore_slot(slot_id, gdn_snaps[i])
+            else:
+                assert isinstance(layer_cache, BatchQSAKVCache)
+                layer_cache.restore_slot(
+                    slot_id, qsa_snaps[i], indexer=layer.self_attn.indexer
+                )
+        for i, ple_state in cache.ple_states.items():
+            ple_state.restore(ple_snaps[i], slot_ids=(slot_id,))
+        return _detach_copy(last_streams).reshape(1, -1)
+
+    def extract_b1_state(self, slot_id: int) -> Qwen4B1State:
+        """Extract the sole surviving slot into an isolated `B=1` state and release it."""
+        run = self._active_pass
+        if run is None:
+            raise RuntimeError("No active rolling pass to extract B=1 state from")
+        if run.pending:
+            raise RuntimeError(
+                "Cannot extract B=1 state while documents await admission"
+            )
+        live = [slot for slot in run.slots if slot is not None]
+        if len(live) != 1:
+            raise RuntimeError(
+                f"Cannot extract B=1 state with {len(live)} live slots; expected 1"
+            )
+        slot = live[0]
+        if slot.slot_id != int(slot_id):
+            raise ValueError(
+                f"Slot {slot_id} is not the sole live slot (live slot is {slot.slot_id})"
+            )
+        if slot.finished:
+            raise RuntimeError("Cannot extract B=1 state from a finished slot")
+        if slot.ff_q or slot.pending_input is not None:
+            raise RuntimeError(
+                "Cannot extract B=1 state while inputs remain queued for forwarding"
+            )
+        if slot.last_streams is None:
+            raise RuntimeError("Cannot extract B=1 state without ready last_streams")
+
+        model = self.engine.model
+        b1_cap = max(slot.next_position + max(slot.remaining_tokens, 0), 1)
+        b1_layers = []
+        for i, (layer, layer_cache) in enumerate(zip(model.layers, run.cache.layers)):
+            if layer.is_linear:
+                assert isinstance(layer_cache, RollingDeltaSlotCache)
+                b1_layers.append(layer_cache.extract_b1_cache(slot.slot_id))
+            else:
+                assert isinstance(layer_cache, BatchQSAKVCache)
+                b1_layers.append(
+                    layer_cache.extract_b1_cache(
+                        slot.slot_id, b1_cap, indexer=layer.self_attn.indexer
+                    )
+                )
+        b1_ple = {
+            i: ple_state.extract_b1_state(slot.slot_id)
+            for i, ple_state in run.cache.ple_states.items()
+        }
+        b1_cache = Qwen4Cache(b1_layers, b1_ple)
+        b1_streams = _detach_copy(slot.last_streams.reshape(1, 1, -1))
+        detached = _collect_cache_arrays(b1_cache) + [b1_streams]
+        mx.eval(*detached)  # guard: allow-eval
+
+        state = Qwen4B1State(
+            doc_index=slot.doc_index,
+            phase=slot.phase,
+            cache=b1_cache,
+            next_position=slot.next_position,
+            last_streams=b1_streams,
+            context_ids=tuple(slot.context_ids),
+            output_ids=tuple(slot.output_ids),
+            remaining_tokens=slot.remaining_tokens,
+            grammar=slot.helper,
+            matcher=slot.matcher,
+            rng=slot.rng,
+            temperature=run.temperature,
+            top_p=run.top_p,
+            stop_ids=slot.stop_ids,
+            loop_abort=run.loop_abort,
+            telemetry=(
+                tuple(tuple(row) for row in slot.telemetry)
+                if slot.telemetry is not None
+                else None
+            ),
+        )
+        # Release slot from rolling scheduler so source banks cannot alias extracted state.
+        run.slots[slot.slot_id] = None
+        self._reset_slot_banks(run.cache, slot.slot_id)
+        return state
+
+    def _encode_prompts(
+        self,
+        prompts: Sequence[str | Sequence[int]],
+        *,
+        use_chat_template: bool,
+        think_enabled: Sequence[bool],
+        enable_thinking: bool | None,
+        reasoning_effort: str | None,
+        preserve_thinking: bool | None,
+        think_open_ids: list[int],
+    ) -> list[list[int]]:
+        tok = self.engine.tokenizer
+        fallback_tok = tok.bos_token_id or self.engine.model.config.eos_id
+        encoded: list[list[int]] = []
+        for idx, prompt in enumerate(prompts):
+            wants_think = bool(think_enabled[idx])
+            if isinstance(prompt, str):
+                if use_chat_template:
+                    doc_enable = True if wants_think else False
+                    doc_effort = reasoning_effort if wants_think else None
+                    ids = list(
+                        tok.apply_chat_template(
+                            [{"role": "user", "content": prompt}],
+                            tokenize=True,
+                            enable_thinking=doc_enable,
+                            reasoning_effort=doc_effort,
+                            preserve_thinking=preserve_thinking,
+                        )
+                    )
+                else:
+                    ids = list(tok.encode(prompt))
+                    if not ids:
+                        ids = [fallback_tok]
+                    if wants_think and (
+                        len(ids) < len(think_open_ids)
+                        or ids[-len(think_open_ids) :] != think_open_ids
+                    ):
+                        ids = ids + list(think_open_ids)
+            else:
+                ids = [int(t) for t in prompt]
+                if not ids:
+                    ids = [fallback_tok]
+                if wants_think and (
+                    len(ids) < len(think_open_ids)
+                    or ids[-len(think_open_ids) :] != think_open_ids
+                ):
+                    ids = ids + list(think_open_ids)
+            encoded.append(ids)
+        return encoded
+
+    def _finalize_slot(
+        self,
+        slot: _SlotState,
+        results: list[GenerationItem | None],
+        run: _ActivePass,
+    ) -> None:
+        text = self.engine.tokenizer.decode(slot.output_ids, skip_special_tokens=True)
+        results[slot.doc_index] = GenerationItem(
+            text=text,
+            token_ids=list(slot.output_ids),
+            finish_reason=slot.finish_reason,
+            telemetry=slot.telemetry,
+        )
+        run.slots[slot.slot_id] = None
+
+    def _prefill_window(
+        self,
+        window_slots: list[_SlotState],
+        orig_prompts: dict[int, list[int]],
+        prefix_eligible_lens: dict[int, int],
+        upfront_by_slot: dict[int, list[int]],
+        schema_group_by_slot: dict[int, int | None],
+        cache: Qwen4Cache,
+        stats: dict[str, Any],
+    ) -> None:
+        model = self.engine.model
+        chunk_size = self.engine.prefill_chunk_size
+        cold_prefix_slots: list[_SlotState] = []
+        publish_meta: dict[int, tuple[str, list[int]]] = {}
+        suffix_queues: dict[int, list[int]] = {}
+        in_flight_keys: set[str] = set()
+
+        for slot in window_slots:
+            orig_ids = orig_prompts[slot.slot_id]
+            prefix_elig = prefix_eligible_lens[slot.slot_id]
+            upfront = upfront_by_slot[slot.slot_id]
+            self._reset_slot_banks(cache, slot.slot_id)
+
+            hit = False
+            if self.prefix_tree is not None and prefix_elig >= _PREFIX_CHUNK:
+                match = self.prefix_tree.match(
+                    orig_ids, limit=_PREFIX_CHUNK, needs_snapshot=True
+                )
+                if (
+                    not match.is_empty
+                    and match.reused_tokens == _PREFIX_CHUNK
+                    and match.chunks
+                    and match.snapshot is not None
+                ):
+                    restored_streams = self._restore_prefix_snapshot(
+                        cache, slot.slot_id, match.chunks[0], match.snapshot
+                    )
+                    slot.next_position = _PREFIX_CHUNK
+                    slot.context_ids = list(orig_ids[:_PREFIX_CHUNK])
+                    slot.last_streams = restored_streams
+                    self.prefix_tree.record(
+                        match, restored=True, count_for_circuit_breaker=False
+                    )
+                    stats["prefix_hits"] += 1
+                    stats["prefix_reused_tokens"] += _PREFIX_CHUNK
+                    hit = True
+                else:
+                    should_pub = self.prefix_tree.admit_prefix(
+                        orig_ids, admission_min_hits=2
+                    )
+                    self.prefix_tree.record(
+                        match, restored=False, count_for_circuit_breaker=False
+                    )
+                    stats["prefix_misses"] += 1
+                    if should_pub:
+                        key = chain_key(ROOT_KEY, orig_ids[:_PREFIX_CHUNK])
+                        if (
+                            not self.prefix_tree.has_snapshot(key)
+                            and key not in in_flight_keys
+                        ):
+                            in_flight_keys.add(key)
+                            publish_meta[slot.slot_id] = (
+                                key,
+                                list(orig_ids[:_PREFIX_CHUNK]),
+                            )
+
+            if hit:
+                suffix_queues[slot.slot_id] = list(orig_ids[_PREFIX_CHUNK:]) + upfront
+            elif prefix_elig >= _PREFIX_CHUNK:
+                cold_prefix_slots.append(slot)
+                suffix_queues[slot.slot_id] = list(orig_ids[_PREFIX_CHUNK:]) + upfront
+            else:
+                suffix_queues[slot.slot_id] = list(orig_ids) + upfront
+
+        # Stage A: uniform 256-token cold prefix prefill (always split at 256 for boundary parity).
+        if cold_prefix_slots:
+            step = min(chunk_size, _PREFIX_CHUNK)
+            for start in range(0, _PREFIX_CHUNK, step):
+                stop = min(start + step, _PREFIX_CHUNK)
+                width = stop - start
+                toks_np = np.asarray(
+                    [orig_prompts[s.slot_id][start:stop] for s in cold_prefix_slots],
+                    dtype=np.int32,
+                )
+                s_ids = tuple(s.slot_id for s in cold_prefix_slots)
+                out = model.forward_streams(
+                    mx.array(toks_np, dtype=mx.int32),
+                    cache,
+                    host_token_ids=toks_np,
+                    ple_packed_caches=self.ple_packed_caches,
+                    slot_ids=s_ids,
+                    exact=None,
+                )
+                stats["prefill_waves"] += 1
+                for r, s in enumerate(cold_prefix_slots):
+                    s.context_ids.extend(orig_prompts[s.slot_id][start:stop])
+                    s.next_position += width
+                    s.last_streams = out[r, width - 1 : width, :]
+
+            # Publish admitted prefixes at exact logical position 256 (one candidate at a time).
+            if self.prefix_tree is not None and publish_meta:
+                for s in cold_prefix_slots:
+                    meta = publish_meta.get(s.slot_id)
+                    if meta is None or s.last_streams is None:
+                        continue
+                    key, tok_chunk = meta
+                    if self.prefix_tree.has_snapshot(key):
+                        continue
+                    qsa_snaps, snap_payload = self._capture_prefix_snapshot(
+                        cache, s.slot_id, s.last_streams
+                    )
+                    total_bytes = payload_nbytes(qsa_snaps) + payload_nbytes(
+                        snap_payload
+                    )
+                    if total_bytes > self.prefix_tree.byte_budget:
+                        stats["prefix_publish_rejected"] += 1
+                        continue
+                    all_arrs: list[mx.array] = []
+                    for qsnap in qsa_snaps.values():
+                        all_arrs.extend(qsnap.arrays())
+                    for gsnap in snap_payload["gdn"].values():
+                        all_arrs.extend(gsnap.arrays())
+                    for psnap in snap_payload["ple"].values():
+                        all_arrs.append(psnap.conv)
+                    all_arrs.append(snap_payload["last_streams"])
+                    mx.eval(*all_arrs)  # guard: allow-eval
+
+                    inserted_key = self.prefix_tree.insert(
+                        parent=None,
+                        depth=1,
+                        tokens=tok_chunk,
+                        chunk=qsa_snaps,
+                    )
+                    if inserted_key is None:
+                        stats["prefix_publish_rejected"] += 1
+                        continue
+                    ok = self.prefix_tree.attach_snapshot(
+                        inserted_key,
+                        snap_payload,
+                        rollback_keys_on_fail=[inserted_key],
+                    )
+                    if ok:
+                        stats["prefix_published"] += 1
+                    else:
+                        stats["prefix_publish_rejected"] += 1
+
+        # Stage B: prefill remaining suffixes, packed within the admitted window by schema & length.
+        remaining_slots = [s for s in window_slots if suffix_queues[s.slot_id]]
+        if not remaining_slots:
+            return
+        remaining_slots.sort(
+            key=lambda s: (
+                -1
+                if schema_group_by_slot[s.slot_id] is None
+                else int(schema_group_by_slot[s.slot_id]),  # type: ignore[arg-type]
+                -len(suffix_queues[s.slot_id]),
+                s.slot_id,
+            )
+        )
+        cursors = {s.slot_id: 0 for s in remaining_slots}
+        while True:
+            wave = [
+                s
+                for s in remaining_slots
+                if cursors[s.slot_id] < len(suffix_queues[s.slot_id])
+            ]
+            if not wave:
+                break
+            lens = [
+                min(chunk_size, len(suffix_queues[s.slot_id]) - cursors[s.slot_id])
+                for s in wave
+            ]
+            max_w = max(lens)
+            toks_np = np.zeros((len(wave), max_w), dtype=np.int32)
+            for r, (s, width) in enumerate(zip(wave, lens)):
+                pos = cursors[s.slot_id]
+                toks_np[r, :width] = suffix_queues[s.slot_id][pos : pos + width]
+            s_ids = tuple(s.slot_id for s in wave)
+            v_lens = tuple(lens) if any(w != max_w for w in lens) else None
+            out = model.forward_streams(
+                mx.array(toks_np, dtype=mx.int32),
+                cache,
+                host_token_ids=toks_np,
+                ple_packed_caches=self.ple_packed_caches,
+                slot_ids=s_ids,
+                valid_lengths=v_lens,
+                exact=None,
+            )
+            stats["prefill_waves"] += 1
+            for r, (s, width) in enumerate(zip(wave, lens)):
+                pos = cursors[s.slot_id]
+                chunk_toks = suffix_queues[s.slot_id][pos : pos + width]
+                cursors[s.slot_id] = pos + width
+                s.context_ids.extend(chunk_toks)
+                s.next_position += width
+                s.last_streams = out[r, width - 1 : width, :]
+
+    def _run_pass(
+        self,
+        prompt_ids_list: list[list[int]],
+        max_tokens_per_doc: list[int],
+        *,
+        phase: Literal["think", "answer"],
+        per_doc_grammar: PerDocGrammarHelper | None,
+        stop_ids_per_doc: list[frozenset[int]],
+        think_close_id: int | None,
+        temperature: float,
+        top_p: float,
+        seed: int | None,
+        collect_telemetry: bool,
+        loop_abort: bool,
+        pass_capacity: int,
+        stats: dict[str, Any],
+        prefix_eligible_lens: list[int] | None = None,
+        rng_doc_indices: list[int] | None = None,
+    ) -> list[GenerationItem]:
+        n_docs = len(prompt_ids_list)
+        if n_docs == 0:
+            return []
+        eff_prefix_lens = (
+            [len(p) for p in prompt_ids_list]
+            if prefix_eligible_lens is None
+            else prefix_eligible_lens
+        )
+        eff_rng_indices = (
+            list(range(n_docs)) if rng_doc_indices is None else rng_doc_indices
+        )
+        model = self.engine.model
+        eff_b_slots = min(self.b_slots, n_docs)
+        cache = model.make_rolling_cache(
+            pass_capacity,
+            eff_b_slots,
+            gdn_state_mode=self.gdn_state_mode,
+            kv_mode=self.engine.kv_mode,
+        )
+        base_order = compute_rolling_doc_order(
+            prompt_ids_list, b_slots=eff_b_slots, sort_by_length=True
+        )
+        run = _ActivePass(
+            phase=phase,
+            cache=cache,
+            capacity=pass_capacity,
+            slots=[None] * eff_b_slots,
+            pending=list(base_order),
+            temperature=temperature,
+            top_p=top_p,
+            loop_abort=loop_abort,
+            collect_telemetry=collect_telemetry,
+        )
+        results: list[GenerationItem | None] = [None] * n_docs
+        used_slot_counts = [0] * eff_b_slots
+        self._active_pass = run
+        try:
+            while True:
+                # 1. Admit / refill window when threshold reached.
+                free_ids = [i for i, slot in enumerate(run.slots) if slot is None]
+                n_active = eff_b_slots - len(free_ids)
+                if run.pending and free_ids and (
+                    n_active == 0
+                    or len(free_ids) >= self.refill_min
+                    or len(run.pending) <= len(free_ids)
+                ):
+                    take_n = min(len(free_ids), len(run.pending))
+                    window_docs = run.pending[:take_n]
+                    del run.pending[:take_n]
+                    stats["admission_order"].extend(window_docs)
+                    stats["refill_windows"] += 1
+
+                    to_prefill: list[_SlotState] = []
+                    orig_prompts: dict[int, list[int]] = {}
+                    slot_prefix_lens: dict[int, int] = {}
+                    upfront_by_slot: dict[int, list[int]] = {}
+                    schema_group_by_slot: dict[int, int | None] = {}
+
+                    for slot_id, doc_idx in zip(free_ids[:take_n], window_docs):
+                        if used_slot_counts[slot_id] > 0:
+                            stats["slot_reuses"] += 1
+                        used_slot_counts[slot_id] += 1
+
+                        orig_ids = prompt_ids_list[doc_idx]
+                        doc_budget = max_tokens_per_doc[doc_idx]
+                        helper = (
+                            per_doc_grammar.helper_for_doc(doc_idx)
+                            if per_doc_grammar is not None
+                            else None
+                        )
+                        matcher = (
+                            per_doc_grammar.new_matcher_for_doc(
+                                doc_idx, consume_upfront=False
+                            )
+                            if per_doc_grammar is not None
+                            else None
+                        )
+                        doc_stops = stop_ids_per_doc[doc_idx]
+                        rng_idx = eff_rng_indices[doc_idx]
+                        rng_seed = (
+                            None
+                            if seed is None
+                            else (int(seed) if phase == "answer" else int(seed) ^ 0x51A7)
+                        )
+                        slot = _SlotState(
+                            slot_id=slot_id,
+                            doc_index=doc_idx,
+                            phase=phase,
+                            next_position=0,
+                            remaining_tokens=doc_budget,
+                            stop_ids=doc_stops,
+                            think_close_id=think_close_id,
+                            helper=helper,
+                            matcher=matcher,
+                            rng=_make_doc_rng(rng_seed, rng_idx),
+                            telemetry=[] if collect_telemetry else None,
+                        )
+                        run.slots[slot_id] = slot
+
+                        upfront_accepted: list[int] = []
+                        if matcher is not None and per_doc_grammar is not None:
+                            raw_up = per_doc_grammar.upfront_ff_for_doc(doc_idx)
+                            if raw_up:
+                                free_cap = max(0, pass_capacity - len(orig_ids))
+                                up_limit = min(doc_budget, free_cap)
+                                stop_pos = None
+                                for j, tid in enumerate(raw_up):
+                                    if int(tid) in doc_stops:
+                                        stop_pos = j
+                                        break
+                                cand = (
+                                    raw_up[:stop_pos]
+                                    if stop_pos is not None
+                                    else raw_up
+                                )
+                                cand = cand[:up_limit]
+                                if cand:
+                                    n_acc = int(matcher.try_consume_tokens(cand))
+                                    if n_acc > 0:
+                                        upfront_accepted = [
+                                            int(t) for t in cand[:n_acc]
+                                        ]
+                                        slot.output_ids.extend(upfront_accepted)
+                                        slot.remaining_tokens -= n_acc
+                                        stats["upfront_ff_tokens"] += n_acc
+                                        if matcher.is_stopped():
+                                            slot.finish_reason = "stop"
+                                            slot.finished = True
+                                        elif slot.remaining_tokens <= 0:
+                                            slot.finish_reason = (
+                                                "stop"
+                                                if matcher.is_accepting()
+                                                else "length"
+                                            )
+                                            slot.finished = True
+                                elif stop_pos == 0:
+                                    slot.finish_reason = "stop"
+                                    slot.finished = True
+                        if slot.remaining_tokens <= 0 and not slot.finished:
+                            slot.finish_reason = (
+                                "stop"
+                                if (matcher is not None and matcher.is_accepting())
+                                else "length"
+                            )
+                            slot.finished = True
+
+                        if slot.finished:
+                            self._finalize_slot(slot, results, run)
+                            continue
+
+                        to_prefill.append(slot)
+                        orig_prompts[slot_id] = orig_ids
+                        slot_prefix_lens[slot_id] = eff_prefix_lens[doc_idx]
+                        upfront_by_slot[slot_id] = upfront_accepted
+                        schema_group_by_slot[slot_id] = (
+                            per_doc_grammar.schema_group_for_doc(doc_idx)
+                            if per_doc_grammar is not None
+                            else None
+                        )
+
+                    if to_prefill:
+                        self._prefill_window(
+                            to_prefill,
+                            orig_prompts,
+                            slot_prefix_lens,
+                            upfront_by_slot,
+                            schema_group_by_slot,
+                            cache,
+                            stats,
+                        )
+                    continue
+
+                active_slots = [slot for slot in run.slots if slot is not None]
+                if not active_slots:
+                    break
+
+                # Optional boundary hook (used by `fs-5bns` B=1 handoff & tests).
+                if (
+                    self._b1_handoff_fn is not None
+                    and not run.pending
+                    and len(active_slots) == 1
+                    and not active_slots[0].ff_q
+                    and active_slots[0].pending_input is None
+                    and not active_slots[0].finished
+                ):
+                    sole = active_slots[0]
+                    doc_idx = sole.doc_index
+                    item = self._b1_handoff_fn(self, sole.slot_id)
+                    results[doc_idx] = item
+                    stats["b1_handoffs"] += 1
+                    break
+
+                # 2. Decide: harvest mid-decode forced tokens for ready slots.
+                any_finished = False
+                for slot in active_slots:
+                    if (
+                        slot.finished
+                        or slot.ff_q
+                        or slot.pending_input is not None
+                    ):
+                        continue
+                    if slot.matcher is not None and slot.matcher.is_stopped():
+                        slot.finish_reason = "stop"
+                        slot.finished = True
+                        any_finished = True
+                        continue
+                    if slot.remaining_tokens <= 0:
+                        slot.finish_reason = (
+                            "stop"
+                            if (
+                                slot.matcher is not None
+                                and slot.matcher.is_accepting()
+                            )
+                            else "length"
+                        )
+                        slot.finished = True
+                        any_finished = True
+                        continue
+                    if slot.matcher is not None and self._enable_mid_ff:
+                        raw_ff = list(slot.matcher.compute_ff_tokens())
+                        if raw_ff:
+                            free_cap = max(0, pass_capacity - slot.next_position)
+                            ff_limit = min(slot.remaining_tokens, free_cap)
+                            stop_pos = None
+                            for j, tid in enumerate(raw_ff):
+                                if int(tid) in slot.stop_ids:
+                                    stop_pos = j
+                                    break
+                            if stop_pos == 0:
+                                slot.finish_reason = "stop"
+                                slot.finished = True
+                                any_finished = True
+                                continue
+                            cand = (
+                                raw_ff[:stop_pos]
+                                if stop_pos is not None
+                                else raw_ff
+                            )
+                            cand = cand[:ff_limit]
+                            if cand:
+                                n_acc = int(slot.matcher.try_consume_tokens(cand))
+                                if n_acc > 0:
+                                    accepted = [int(t) for t in cand[:n_acc]]
+                                    loop_cut = None
+                                    if loop_abort:
+                                        probe_out = list(slot.output_ids)
+                                        for j, tid in enumerate(accepted):
+                                            probe_out.append(tid)
+                                            if _is_repeat_abort(
+                                                probe_out,
+                                                slot.matcher,
+                                                self.engine.tokenizer,
+                                            ):
+                                                loop_cut = j + 1
+                                                break
+                                    if loop_cut is not None:
+                                        extra = n_acc - loop_cut
+                                        if extra > 0:
+                                            slot.matcher.rollback(extra)
+                                        accepted = accepted[:loop_cut]
+                                        slot.output_ids.extend(accepted)
+                                        slot.remaining_tokens -= len(accepted)
+                                        stats["ff_tokens"] += len(accepted)
+                                        slot.finish_reason = "loop"
+                                        slot.finished = True
+                                        any_finished = True
+                                        continue
+                                    slot.output_ids.extend(accepted)
+                                    slot.remaining_tokens -= len(accepted)
+                                    stats["ff_tokens"] += len(accepted)
+                                    if slot.matcher.is_stopped():
+                                        slot.finish_reason = "stop"
+                                        slot.finished = True
+                                        any_finished = True
+                                        continue
+                                    if slot.remaining_tokens <= 0:
+                                        slot.finish_reason = (
+                                            "stop"
+                                            if slot.matcher.is_accepting()
+                                            else "length"
+                                        )
+                                        slot.finished = True
+                                        any_finished = True
+                                        continue
+                                    slot.ff_q.extend(accepted)
+
+                if any_finished:
+                    for slot in active_slots:
+                        if slot.finished:
+                            self._finalize_slot(slot, results, run)
+                    active_slots = [slot for slot in run.slots if slot is not None]
+                    if not active_slots:
+                        continue
+                    if (
+                        self._b1_handoff_fn is not None
+                        and not run.pending
+                        and len(active_slots) == 1
+                        and not active_slots[0].ff_q
+                        and active_slots[0].pending_input is None
+                        and not active_slots[0].finished
+                    ):
+                        sole = active_slots[0]
+                        doc_idx = sole.doc_index
+                        results[doc_idx] = self._b1_handoff_fn(self, sole.slot_id)
+                        stats["b1_handoffs"] += 1
+                        break
+
+                # 3. Sample for slots that need a prediction (skip mixer & head if M_samp == 0).
+                sample_slots = [
+                    slot
+                    for slot in active_slots
+                    if not slot.finished
+                    and not slot.ff_q
+                    and slot.pending_input is None
+                ]
+                m_samp = len(sample_slots)
+                if m_samp == 0:
+                    stats["head_skips"] += 1
+                elif m_samp == 1:
+                    slot = sample_slots[0]
+                    assert slot.last_streams is not None
+                    mixed = model.hyper_connection_mixer(
+                        slot.last_streams.reshape(1, 1, -1)
+                    )[:, 0, :]
+                    picked, step_tel = self.engine._choose(
+                        mixed[0],
+                        slot.output_ids,
+                        slot.helper,
+                        slot.matcher,
+                        temperature=temperature,
+                        top_p=top_p,
+                        rng=slot.rng,
+                        telemetry=collect_telemetry,
+                        loop_abort=loop_abort,
+                    )
+                    stats["head_calls"] += 1
+                    stats["sampled_tokens"] += 1
+                    self._apply_sampled_token(
+                        slot, picked, step_tel, loop_abort=loop_abort
+                    )
+                else:
+                    streams = mx.concatenate(
+                        [s.last_streams.reshape(1, 1, -1) for s in sample_slots],  # type: ignore[union-attr]
+                        axis=0,
+                    )
+                    mixed = model.hyper_connection_mixer(streams)[:, 0, :]
+                    batch_logits = model.lm_head(mixed)
+                    stats["head_calls"] += 1
+                    stats["sampled_tokens"] += m_samp
+                    batch_argmax_host: list[int] | None = None
+                    if temperature == 0 and not collect_telemetry:
+                        batch_argmax_mx = mx.where(
+                            mx.any(mx.isnan(batch_logits), axis=-1),
+                            -1,
+                            mx.argmax(batch_logits, axis=-1).astype(mx.int32),
+                        )
+                        mx.eval(batch_argmax_mx)  # guard: allow-eval
+                        batch_argmax_host = [int(v) for v in batch_argmax_mx.tolist()]
+                    for r, slot in enumerate(sample_slots):
+                        picked, step_tel = self.engine._choose(
+                            mixed[r],
+                            slot.output_ids,
+                            slot.helper,
+                            slot.matcher,
+                            temperature=temperature,
+                            top_p=top_p,
+                            rng=slot.rng,
+                            telemetry=collect_telemetry,
+                            loop_abort=loop_abort,
+                            scored_logits=batch_logits[r],
+                            scored_argmax=(
+                                None
+                                if batch_argmax_host is None
+                                else batch_argmax_host[r]
+                            ),
+                        )
+                        self._apply_sampled_token(
+                            slot, picked, step_tel, loop_abort=loop_abort
+                        )
+
+                for slot in sample_slots:
+                    if slot.finished:
+                        self._finalize_slot(slot, results, run)
+
+                active_slots = [slot for slot in run.slots if slot is not None]
+                if not active_slots:
+                    continue
+
+                # 4. Tail drain (`exact=False`) when no docs await admission, narrow tail, and >= 3 queued FF.
+                if (
+                    not run.pending
+                    and 0 < len(active_slots) <= self.tail_ff_max_b
+                    and self.max_ff_drain > 1
+                ):
+                    drain_slots = [s for s in active_slots if len(s.ff_q) >= 3]
+                    if drain_slots:
+                        ks = [
+                            min(self.max_ff_drain, len(s.ff_q) - 1)
+                            for s in drain_slots
+                        ]
+                        max_k = max(ks)
+                        toks_np = np.zeros((len(drain_slots), max_k), dtype=np.int32)
+                        for r, (s, k) in enumerate(zip(drain_slots, ks)):
+                            q_list = list(s.ff_q)
+                            toks_np[r, :k] = q_list[:k]
+                        s_ids = tuple(s.slot_id for s in drain_slots)
+                        v_lens = tuple(ks) if any(k != max_k for k in ks) else None
+                        out = model.forward_streams(
+                            mx.array(toks_np, dtype=mx.int32),
+                            cache,
+                            host_token_ids=toks_np,
+                            ple_packed_caches=self.ple_packed_caches,
+                            slot_ids=s_ids,
+                            valid_lengths=v_lens,
+                            exact=False,
+                        )
+                        stats["tail_drains"] += 1
+                        stats["tail_drained_tokens"] += sum(ks)
+                        for r, (s, k) in enumerate(zip(drain_slots, ks)):
+                            drained = [s.ff_q.popleft() for _ in range(k)]
+                            s.context_ids.extend(drained)
+                            s.next_position += k
+                            s.last_streams = out[r, k - 1 : k, :]
+
+                # 5. Normal stepwise advance (`T = 1`, `exact = True`).
+                adv_slots: list[_SlotState] = []
+                adv_toks: list[int] = []
+                adv_from_ff: list[bool] = []
+                for slot in active_slots:
+                    if slot.pending_input is not None:
+                        adv_slots.append(slot)
+                        adv_toks.append(slot.pending_input)
+                        adv_from_ff.append(False)
+                    elif slot.ff_q:
+                        adv_slots.append(slot)
+                        adv_toks.append(slot.ff_q[0])
+                        adv_from_ff.append(True)
+
+                if adv_slots:
+                    toks_np = np.asarray([[t] for t in adv_toks], dtype=np.int32)
+                    s_ids = tuple(s.slot_id for s in adv_slots)
+                    out = model.forward_streams(
+                        mx.array(toks_np, dtype=mx.int32),
+                        cache,
+                        host_token_ids=toks_np,
+                        ple_packed_caches=self.ple_packed_caches,
+                        slot_ids=s_ids,
+                        exact=True,
+                    )
+                    if mx.default_device() == mx.gpu:
+                        mx.async_eval(out)
+                    stats["decode_waves"] += 1
+                    stats["decode_slot_steps"] += len(adv_slots)
+                    for r, (s, tok, from_ff) in enumerate(
+                        zip(adv_slots, adv_toks, adv_from_ff)
+                    ):
+                        if from_ff:
+                            s.ff_q.popleft()
+                        else:
+                            s.pending_input = None
+                        s.context_ids.append(tok)
+                        s.next_position += 1
+                        s.last_streams = out[r, 0:1, :]
+
+                if self._after_wave_hook is not None:
+                    self._after_wave_hook(self)
+        finally:
+            self._active_pass = None
+
+        return [item for item in results if item is not None]
+
+    def _apply_sampled_token(
+        self,
+        slot: _SlotState,
+        picked: int,
+        step_tel: list[float] | None,
+        *,
+        loop_abort: bool,
+    ) -> None:
+        if picked < 0:
+            slot.finish_reason = "invalid_logits"
+            slot.finished = True
+            return
+        if slot.matcher is not None and not slot.matcher.validate_tokens([picked]):
+            slot.finish_reason = "no_valid_token"
+            slot.finished = True
+            return
+        if picked in slot.stop_ids:
+            if slot.phase == "think" and picked == slot.think_close_id:
+                slot.finish_reason = "think_close"
+            else:
+                slot.finish_reason = "stop"
+            slot.finished = True
+            return
+        if slot.matcher is not None:
+            slot.matcher.consume_token(picked)
+        slot.output_ids.append(picked)
+        slot.remaining_tokens -= 1
+        if slot.telemetry is not None and step_tel is not None:
+            slot.telemetry.append(step_tel)
+        if loop_abort and _is_repeat_abort(
+            slot.output_ids, slot.matcher, self.engine.tokenizer
+        ):
+            slot.finish_reason = "loop"
+            slot.finished = True
+            return
+        if slot.matcher is not None and slot.matcher.is_stopped():
+            slot.finish_reason = "stop"
+            slot.finished = True
+            return
+        if slot.remaining_tokens <= 0:
+            slot.finish_reason = (
+                "stop"
+                if (slot.matcher is not None and slot.matcher.is_accepting())
+                else "length"
+            )
+            slot.finished = True
+            return
+        slot.pending_input = picked
+
+    def generate_batch(
+        self,
+        prompts: Sequence[str | Sequence[int]],
+        *,
+        max_tokens: int = 512,
+        json_schema: str | dict | None = None,
+        json_schemas: Sequence[str | dict | None] | None = None,
+        whitespace_flexible: bool | None = None,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        seed: int | None = None,
+        use_chat_template: bool = False,
+        enable_thinking: bool | None = None,
+        thinking_budget_tokens: int | None = None,
+        answer_max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+        preserve_thinking: bool | None = True,
+        collect_telemetry: bool = False,
+        loop_abort: bool = True,
+    ) -> GenerationBatchResult:
+        """Generate a finite batch of prompts with continuous slot refill, in input order."""
+        max_tok = _validate_nonneg_int(max_tokens, "max_tokens")
+        if (
+            not np.isfinite(temperature)
+            or float(temperature) < 0.0
+            or not (0.0 < float(top_p) <= 1.0)
+        ):
+            raise ValueError("Invalid sampling parameters")
+        eff_temp = float(temperature)
+        eff_top_p = float(top_p)
+        think_budget = (
+            None
+            if thinking_budget_tokens is None
+            else _validate_nonneg_int(thinking_budget_tokens, "thinking_budget_tokens")
+        )
+        ans_max = (
+            None
+            if answer_max_tokens is None
+            else _validate_nonneg_int(answer_max_tokens, "answer_max_tokens")
+        )
+        if enable_thinking is not None or reasoning_effort is not None:
+            Qwen4ChatEncoder.normalize_thinking_controls(
+                enable_thinking=enable_thinking, reasoning_effort=reasoning_effort
+            )
+
+        n_docs = len(prompts)
+        if json_schemas is not None:
+            if len(json_schemas) != n_docs:
+                raise ValueError(
+                    f"json_schemas length ({len(json_schemas)}) must match prompts ({n_docs})"
+                )
+            resolved_schemas = list(json_schemas)
+        else:
+            resolved_schemas = [json_schema] * n_docs
+
+        stats: dict[str, Any] = {
+            "b_slots": self.b_slots,
+            "gdn_state_mode": self.gdn_state_mode,
+            "n_docs": n_docs,
+            "admission_order": [],
+            "refill_windows": 0,
+            "slot_reuses": 0,
+            "prefill_waves": 0,
+            "decode_waves": 0,
+            "decode_slot_steps": 0,
+            "head_calls": 0,
+            "head_skips": 0,
+            "sampled_tokens": 0,
+            "upfront_ff_tokens": 0,
+            "ff_tokens": 0,
+            "tail_drains": 0,
+            "tail_drained_tokens": 0,
+            "prefix_hits": 0,
+            "prefix_misses": 0,
+            "prefix_reused_tokens": 0,
+            "prefix_published": 0,
+            "prefix_publish_rejected": 0,
+            "thinking_passes": 0,
+            "b1_handoffs": 0,
+        }
+        if n_docs == 0:
+            stats["ple_cache"] = self.ple_cache_stats()
+            return GenerationBatchResult(items=[], stats=stats)
+
+        with self.engine._lock:
+            if self.engine._closed:
+                raise RuntimeError("Qwen4 engine is closed")
+
+            tok = self.engine.tokenizer
+            model = self.engine.model
+            max_pos = int(model.config.max_position_embeddings)
+            cap_limit = (
+                max_pos if self.capacity is None else min(self.capacity, max_pos)
+            )
+
+            explicit_disable = (enable_thinking is False) or (
+                reasoning_effort == "off"
+            )
+            pos_budget = think_budget is not None and think_budget > 0
+            think_enabled = [
+                (
+                    (enable_thinking is True and pos_budget)
+                    if schema is not None
+                    else (pos_budget and not explicit_disable)
+                )
+                for schema in resolved_schemas
+            ]
+            any_thinking = any(think_enabled)
+
+            think_open_ids: list[int] = []
+            think_close_ids: list[int] = []
+            think_close_id: int | None = None
+            if any_thinking:
+                think_open_ids = list(tok.encode(THINK_O, allow_special=True))
+                think_close_ids = list(tok.encode(THINK_C, allow_special=True))
+                if not think_open_ids or len(think_close_ids) != 1:
+                    raise ValueError(
+                        "Tokenizer must encode <think> and </think> as valid control IDs"
+                    )
+                think_close_id = int(think_close_ids[0])
+
+            encoded_prompts = self._encode_prompts(
+                prompts,
+                use_chat_template=use_chat_template,
+                think_enabled=think_enabled,
+                enable_thinking=enable_thinking,
+                reasoning_effort=reasoning_effort,
+                preserve_thinking=preserve_thinking,
+                think_open_ids=think_open_ids,
+            )
+
+            # Validate ALL prompt + generation budgets upfront before mutating any slot.
+            ans_budget_for_thinking = max_tok if ans_max is None else ans_max
+            for idx, (p_ids, does_think) in enumerate(
+                zip(encoded_prompts, think_enabled)
+            ):
+                if does_think:
+                    assert think_budget is not None
+                    p1_need = len(p_ids) + think_budget + len(think_close_ids)
+                    p2_min_need = (
+                        len(p_ids) + len(think_close_ids) + ans_budget_for_thinking
+                    )
+                    if p1_need > cap_limit or p2_min_need > cap_limit:
+                        raise ValueError(
+                            f"Prompt {idx} thinking/answer budget exceeds capacity ({cap_limit})"
+                        )
+                else:
+                    need = len(p_ids) + max_tok
+                    if need > cap_limit:
+                        raise ValueError(
+                            f"Prompt {idx} length + max_tokens ({need}) exceeds capacity ({cap_limit})"
+                        )
+
+            if not any_thinking:
+                has_any_schema = any(s is not None for s in resolved_schemas)
+                per_doc_grammar = (
+                    PerDocGrammarHelper.from_schemas(
+                        tok,
+                        resolved_schemas,
+                        self.engine.new_to_old,
+                        whitespace_flexible=whitespace_flexible,
+                    )
+                    if has_any_schema
+                    else None
+                )
+                stop_ids_per_doc = [
+                    (
+                        frozenset((per_doc_grammar.helper_for_doc(i).eos_token_id,))  # type: ignore[union-attr]
+                        if (
+                            per_doc_grammar is not None
+                            and per_doc_grammar.helper_for_doc(i) is not None
+                        )
+                        else self.engine.stop_ids
+                    )
+                    for i in range(n_docs)
+                ]
+                pass_cap = max(
+                    max(len(p) + max_tok for p in encoded_prompts),
+                    1,
+                )
+                items = self._run_pass(
+                    encoded_prompts,
+                    [max_tok] * n_docs,
+                    phase="answer",
+                    per_doc_grammar=per_doc_grammar,
+                    stop_ids_per_doc=stop_ids_per_doc,
+                    think_close_id=None,
+                    temperature=eff_temp,
+                    top_p=eff_top_p,
+                    seed=seed,
+                    collect_telemetry=collect_telemetry,
+                    loop_abort=loop_abort,
+                    pass_capacity=pass_cap,
+                    stats=stats,
+                )
+                stats["ple_cache"] = self.ple_cache_stats()
+                if self.prefix_tree is not None:
+                    stats["prefix_tree"] = self.prefix_tree.stats()
+                return GenerationBatchResult(items=items, stats=stats)
+
+            # Two-pass bounded thinking.
+            assert think_budget is not None and think_close_id is not None
+            stats["thinking_passes"] = 1
+            think_doc_indices = [i for i, flag in enumerate(think_enabled) if flag]
+            p1_prompts = [encoded_prompts[i] for i in think_doc_indices]
+            p1_stop = self.engine.stop_ids | frozenset((think_close_id,))
+            p1_cap = max(
+                max(len(p) + think_budget + len(think_close_ids) for p in p1_prompts),
+                1,
+            )
+            p1_items = self._run_pass(
+                p1_prompts,
+                [think_budget] * len(think_doc_indices),
+                phase="think",
+                per_doc_grammar=None,
+                stop_ids_per_doc=[p1_stop] * len(think_doc_indices),
+                think_close_id=think_close_id,
+                temperature=eff_temp,
+                top_p=eff_top_p,
+                seed=seed,
+                collect_telemetry=False,
+                loop_abort=loop_abort,
+                pass_capacity=p1_cap,
+                stats=stats,
+                prefix_eligible_lens=[len(p) for p in p1_prompts],
+                rng_doc_indices=think_doc_indices,
+            )
+
+            # Release Pass 1 resources and clear MLX cache once before Pass 2.
+            mx.clear_cache()
+
+            final_items: list[GenerationItem | None] = [None] * n_docs
+            p2_doc_indices: list[int] = []
+            p2_prompts: list[list[int]] = []
+            p2_prefix_lens: list[int] = []
+            p2_schemas: list[str | dict | None] = []
+            p2_budgets: list[int] = []
+            reasoning_by_doc: dict[int, tuple[list[int], str]] = {}
+
+            think_result_by_doc = dict(zip(think_doc_indices, p1_items))
+            for idx in range(n_docs):
+                if not think_enabled[idx]:
+                    p2_doc_indices.append(idx)
+                    p2_prompts.append(encoded_prompts[idx])
+                    p2_prefix_lens.append(len(encoded_prompts[idx]))
+                    p2_schemas.append(resolved_schemas[idx])
+                    p2_budgets.append(max_tok)
+                    continue
+                t_item = think_result_by_doc[idx]
+                t_ids = list(t_item.token_ids)
+                t_text = tok.decode(t_ids, skip_special_tokens=True)
+                if t_item.finish_reason not in ("think_close", "length"):
+                    # Ordinary EOS, invalid_logits, or loop before close is terminal.
+                    final_items[idx] = GenerationItem(
+                        text="",
+                        token_ids=[],
+                        finish_reason=t_item.finish_reason,
+                        telemetry=[] if collect_telemetry else None,
+                        message={
+                            "reasoning_content": t_text,
+                            "content": None,
+                            "tool_calls": [],
+                        },
+                    )
+                    continue
+                if ans_budget_for_thinking == 0:
+                    final_items[idx] = GenerationItem(
+                        text="",
+                        token_ids=[],
+                        finish_reason="length",
+                        telemetry=[] if collect_telemetry else None,
+                        message={
+                            "reasoning_content": t_text,
+                            "content": None,
+                            "tool_calls": [],
+                        },
+                    )
+                    continue
+                p2_prompt = encoded_prompts[idx] + t_ids + list(think_close_ids)
+                if len(p2_prompt) + ans_budget_for_thinking > cap_limit:
+                    raise ValueError(
+                        f"Prompt {idx} pass-2 length + answer budget exceeds capacity ({cap_limit})"
+                    )
+                reasoning_by_doc[idx] = (t_ids, t_text)
+                p2_doc_indices.append(idx)
+                p2_prompts.append(p2_prompt)
+                p2_prefix_lens.append(len(encoded_prompts[idx]))
+                p2_schemas.append(resolved_schemas[idx])
+                p2_budgets.append(ans_budget_for_thinking)
+
+            if p2_doc_indices:
+                has_p2_schema = any(s is not None for s in p2_schemas)
+                p2_grammar = (
+                    PerDocGrammarHelper.from_schemas(
+                        tok,
+                        p2_schemas,
+                        self.engine.new_to_old,
+                        whitespace_flexible=whitespace_flexible,
+                    )
+                    if has_p2_schema
+                    else None
+                )
+                p2_stops = [
+                    (
+                        frozenset((p2_grammar.helper_for_doc(j).eos_token_id,))  # type: ignore[union-attr]
+                        if (
+                            p2_grammar is not None
+                            and p2_grammar.helper_for_doc(j) is not None
+                        )
+                        else self.engine.stop_ids
+                    )
+                    for j in range(len(p2_doc_indices))
+                ]
+                p2_cap = max(
+                    max(len(p) + b for p, b in zip(p2_prompts, p2_budgets)),
+                    1,
+                )
+                p2_items = self._run_pass(
+                    p2_prompts,
+                    p2_budgets,
+                    phase="answer",
+                    per_doc_grammar=p2_grammar,
+                    stop_ids_per_doc=p2_stops,
+                    think_close_id=None,
+                    temperature=eff_temp,
+                    top_p=eff_top_p,
+                    seed=seed,
+                    collect_telemetry=collect_telemetry,
+                    loop_abort=loop_abort,
+                    pass_capacity=p2_cap,
+                    stats=stats,
+                    prefix_eligible_lens=p2_prefix_lens,
+                    rng_doc_indices=p2_doc_indices,
+                )
+                for orig_idx, ans_item in zip(p2_doc_indices, p2_items):
+                    if orig_idx in reasoning_by_doc:
+                        _, r_text = reasoning_by_doc[orig_idx]
+                        ans_item.message = {
+                            "reasoning_content": r_text,
+                            "content": ans_item.text or None,
+                            "tool_calls": [],
+                        }
+                    final_items[orig_idx] = ans_item
+
+            stats["ple_cache"] = self.ple_cache_stats()
+            if self.prefix_tree is not None:
+                stats["prefix_tree"] = self.prefix_tree.stats()
+            return GenerationBatchResult(
+                items=[item for item in final_items if item is not None],
+                stats=stats,
+            )
+
+
+__all__ = [
+    "FastQwen4RollingEngine",
+    "GenerationBatchResult",
+    "Qwen4B1State",
+    "continue_b1_state",
+]

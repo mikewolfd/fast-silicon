@@ -924,14 +924,131 @@ def detect_catastrophic_token_loop(
     return None
 
 
+class SyncMatcher:
+    """Keep a document's narrow matcher aligned with a shared standard matcher without mutating on peek.
+
+    `kind_m` always decides validity, stop state, and accepting state. `compute_ff_tokens()` returns the
+    standard matcher's forced prefix whenever it is a prefix of `kind_m`'s forced tokens while synced,
+    without mutating `_synced` so speculative peeks and rollbacks preserve exact synchronization history.
+    """
+
+    __slots__ = ("kind_m", "std_m", "_synced", "_sync_history")
+
+    def __init__(self, kind_m: Any, std_m: Any) -> None:
+        self.kind_m = kind_m
+        self.std_m = std_m
+        self._synced = True
+        self._sync_history: list[tuple[bool, bool]] = []
+
+    def _record_consumed(self, tokens: Sequence[int]) -> None:
+        toks = [int(t) for t in tokens]
+        n = len(toks)
+        if n <= 0:
+            return
+        if self._synced:
+            s = int(self.std_m.try_consume_tokens(toks))
+            for i in range(n):
+                prev_synced = self._synced
+                std_did = prev_synced and (i < s)
+                self._sync_history.append((prev_synced, std_did))
+                if not std_did:
+                    self._synced = False
+        else:
+            for _ in range(n):
+                self._sync_history.append((False, False))
+
+    def try_consume_tokens(self, tokens: Sequence[int]) -> int:
+        toks = [int(t) for t in tokens]
+        n = int(self.kind_m.try_consume_tokens(toks))
+        if n <= 0:
+            return 0
+        self._record_consumed(toks[:n])
+        return n
+
+    def consume_token(self, tok_id: int) -> bool:
+        tid = int(tok_id)
+        ok = bool(self.kind_m.consume_token(tid))
+        if ok:
+            self._record_consumed([tid])
+        return ok
+
+    def consume_tokens(self, tokens: Sequence[int]) -> bool:
+        toks = [int(t) for t in tokens]
+        ok = bool(self.kind_m.consume_tokens(toks))
+        if ok:
+            self._record_consumed(toks)
+        return ok
+
+    def rollback(self, count: int) -> None:
+        n = int(count)
+        if n <= 0:
+            return
+        self.kind_m.rollback(n)
+        if n <= len(self._sync_history):
+            popped = self._sync_history[-n:]
+            del self._sync_history[-n:]
+            std_rb = sum(1 for _, did_std in popped if did_std)
+            if std_rb > 0:
+                self.std_m.rollback(std_rb)
+            self._synced = popped[0][0]
+        else:
+            all_std_rb = sum(1 for _, did_std in self._sync_history if did_std)
+            if all_std_rb > 0:
+                self.std_m.rollback(all_std_rb)
+            self._sync_history.clear()
+            self._synced = True
+
+    def compute_ff_tokens(self) -> list[int]:
+        k_ff = list(self.kind_m.compute_ff_tokens())
+        if not self._synced or not k_ff:
+            return k_ff
+        s_ff = list(self.std_m.compute_ff_tokens())
+        if len(s_ff) <= len(k_ff) and k_ff[: len(s_ff)] == s_ff:
+            return s_ff
+        return k_ff
+
+    def unsafe_compute_mask_ptr(self, ptr: int, nbytes: int) -> None:
+        self.kind_m.unsafe_compute_mask_ptr(ptr, nbytes)
+
+    def validate_tokens(self, tokens: Sequence[int]) -> bool:
+        return bool(self.kind_m.validate_tokens(list(tokens)))
+
+    def is_stopped(self) -> bool:
+        return bool(self.kind_m.is_stopped())
+
+    def is_accepting(self) -> bool:
+        return bool(self.kind_m.is_accepting())
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.kind_m, name)
+
+
+def compute_rolling_doc_order(
+    suf_ids_list: Sequence[Sequence[int]],
+    *,
+    b_slots: int = 256,
+    sort_by_length: bool = True,
+) -> list[int]:
+    """Longest-first admission order (preserving input order on ties) when docs outnumber slots."""
+    n_docs = len(suf_ids_list)
+    if n_docs == 0:
+        return []
+    eff_b_slots = max(1, min(int(b_slots), n_docs))
+    if sort_by_length and n_docs > eff_b_slots:
+        return sorted(range(n_docs), key=lambda d: -len(suf_ids_list[d]))
+    return list(range(n_docs))
+
+
 __all__ = [
     "DEFAULT_MAX_WHITESPACE_RUN",
     "GrammarHelper",
+    "SyncMatcher",
     "WhitespaceGuard",
     "WhitespaceGuardedMatcher",
     "WhitespaceProfile",
     "apply_loop_breaker_penalties_1d",
     "compute_loop_breaker_penalties",
+    "compute_rolling_doc_order",
     "detect_catastrophic_token_loop",
     "gather_topk_stats_mlx",
     "get_whitespace_profile",

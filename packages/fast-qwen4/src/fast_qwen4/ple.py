@@ -310,6 +310,177 @@ def _dequant_rows(packed, scales, biases):
     ).reshape(packed.shape[0], -1)
 
 
+_EMPTY_TAG = np.uint32(0xFFFFFFFF)
+_PACKED_CACHE_FIXED_OVERHEAD = 4096
+
+
+def _splitmix64_u64(values: np.ndarray) -> np.ndarray:
+    """Vectorized SplitMix64 hash matching scalar `_splitmix64` bit-for-bit."""
+    with np.errstate(over="ignore"):
+        v = np.asarray(values, dtype=np.uint64).copy()
+        v += np.uint64(_GAMMA)
+        v ^= v >> np.uint64(30)
+        v *= np.uint64(0xBF58476D1CE4E5B9)
+        v ^= v >> np.uint64(27)
+        v *= np.uint64(0x94D049BB133111EB)
+        v ^= v >> np.uint64(31)
+    return v
+
+
+def recommended_ple_cache_bytes(host_ram_bytes: int | None = None) -> int:
+    """Default packed-row PLE cache budget (`64 MiB` through `24 GiB`, `128 MiB` above)."""
+    if host_ram_bytes is None:
+        ram_bytes = int(host_phys_memory_gib(default=48.0) * (1 << 30))
+    else:
+        ram_bytes = int(host_ram_bytes)
+    if ram_bytes <= 0 or ram_bytes <= (24 << 30):
+        return 64 << 20
+    return 128 << 20
+
+
+class ZipfianPackedPLECache:
+    """4-way set-associative LRU packed-row cache (`80 B/row` for affine Q4 g32, 0.0 ULP decode)."""
+
+    def __init__(
+        self,
+        *,
+        budget_bytes: int,
+        row_stride: int,
+        table_fingerprint: bytes,
+        row_count: int = 0,
+    ) -> None:
+        if budget_bytes < 0:
+            raise ValueError("budget_bytes must be nonnegative")
+        if row_stride <= 0:
+            raise ValueError("row_stride must be positive")
+        self.budget_bytes = int(budget_bytes)
+        self.row_stride = int(row_stride)
+        self.table_fingerprint = bytes(table_fingerprint)
+        self.row_count = int(row_count)
+        self.bytes_per_set = 4 * (self.row_stride + 4 + 1)
+        if self.budget_bytes <= _PACKED_CACHE_FIXED_OVERHEAD or self.row_count >= 0xFFFFFFFF:
+            self.sets = 0
+        else:
+            self.sets = (self.budget_bytes - _PACKED_CACHE_FIXED_OVERHEAD) // self.bytes_per_set
+        self.capacity_rows = self.sets * 4
+        if self.sets > 0:
+            self.payload = np.empty((self.sets, 4, self.row_stride), dtype=np.uint8)
+            self.tags = np.full((self.sets, 4), _EMPTY_TAG, dtype=np.uint32)
+            self.age = np.broadcast_to(
+                np.arange(4, dtype=np.uint8), (self.sets, 4)
+            ).copy()
+        else:
+            self.payload = np.empty((0, 4, self.row_stride), dtype=np.uint8)
+            self.tags = np.empty((0, 4), dtype=np.uint32)
+            self.age = np.empty((0, 4), dtype=np.uint8)
+        self.hits = 0
+        self.misses = 0
+        self.inserts = 0
+        self.evictions = 0
+
+    @classmethod
+    def for_table(
+        cls, table: "DiskBackedShardedEmbedding", budget_bytes: int
+    ) -> "ZipfianPackedPLECache | None":
+        if not table._all_q4 or table.row_count >= 0xFFFFFFFF or budget_bytes <= 0:
+            return None
+        cache = cls(
+            budget_bytes=budget_bytes,
+            row_stride=table.row_stride,
+            table_fingerprint=table.fingerprint,
+            row_count=table.row_count,
+        )
+        return cache if cache.sets > 0 else None
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.payload.nbytes + self.tags.nbytes + self.age.nbytes)
+
+    def _set_indices(self, row_ids: np.ndarray) -> np.ndarray:
+        return (_splitmix64_u64(row_ids) % np.uint64(self.sets)).astype(np.intp)
+
+    def probe_into(self, unique_rows: np.ndarray, out_raw: np.ndarray) -> np.ndarray:
+        """Copy cache hits into `out_raw`, update LRU ages, and return miss positions."""
+        n = int(unique_rows.size)
+        if n == 0 or self.sets == 0:
+            self.misses += n
+            return np.arange(n, dtype=np.intp)
+        set_ids = self._set_indices(unique_rows)
+        tags_u32 = unique_rows.astype(np.uint32)
+        matches = self.tags[set_ids] == tags_u32[:, None]
+        hit_mask = np.any(matches, axis=1)
+        hit_pos = np.flatnonzero(hit_mask)
+        miss_pos = np.flatnonzero(~hit_mask)
+        if hit_pos.size:
+            hit_sets = set_ids[hit_pos]
+            hit_ways = np.argmax(matches[hit_pos], axis=1)
+            out_raw[hit_pos] = self.payload[hit_sets, hit_ways]
+            age = self.age
+            for s, w in zip(hit_sets.tolist(), hit_ways.tolist()):
+                old = age[s, w]
+                if old:
+                    row_age = age[s]
+                    row_age[row_age < old] += 1
+                    row_age[w] = 0
+            self.hits += int(hit_pos.size)
+        self.misses += int(miss_pos.size)
+        return miss_pos
+
+    def insert_many(self, row_ids: np.ndarray, raw_rows: np.ndarray) -> None:
+        """Insert missed packed rows into their 4-way sets (scheduler thread only)."""
+        if self.sets == 0 or row_ids.size == 0:
+            return
+        set_ids = self._set_indices(row_ids)
+        tags_u32 = row_ids.astype(np.uint32)
+        tags = self.tags
+        age = self.age
+        payload = self.payload
+        empty = _EMPTY_TAG
+        for i, (s, tag) in enumerate(zip(set_ids.tolist(), tags_u32.tolist())):
+            row_tags = tags[s]
+            row_age = age[s]
+            # Already present (e.g., collision within same insert or duplicate call).
+            w = -1
+            for cand in range(4):
+                if row_tags[cand] == tag:
+                    w = cand
+                    break
+            if w >= 0:
+                old = row_age[w]
+                if old:
+                    row_age[row_age < old] += 1
+                    row_age[w] = 0
+                payload[s, w] = raw_rows[i]
+                continue
+            for cand in range(4):
+                if row_tags[cand] == empty:
+                    w = cand
+                    break
+            if w < 0:
+                w = int(np.argmax(row_age))
+                self.evictions += 1
+            old = row_age[w]
+            row_age[row_age < old] += 1
+            row_age[w] = 0
+            row_tags[w] = tag
+            payload[s, w] = raw_rows[i]
+            self.inserts += 1
+
+    def stats(self) -> dict[str, int | float]:
+        total = self.hits + self.misses
+        return {
+            "sets": self.sets,
+            "capacity_rows": self.capacity_rows,
+            "nbytes": self.nbytes,
+            "budget_bytes": self.budget_bytes,
+            "hits": self.hits,
+            "misses": self.misses,
+            "inserts": self.inserts,
+            "evictions": self.evictions,
+            "hit_rate": (self.hits / total) if total > 0 else 0.0,
+        }
+
+
 def _read_qos():
     if sys.platform == "darwin":
         # USER_INITIATED favors performance cores without pinning worker threads.
@@ -565,7 +736,89 @@ class DiskBackedShardedEmbedding:
             self._pool_pid = pid
         return self._pool
 
-    def lookup_rows_cpu(self, row_ids):
+    def _read_sidecar_run(self, start_row: int, count: int) -> np.ndarray:
+        nbytes = count * self.row_stride
+        if self._resident_side is not None:
+            chunk, local = divmod(start_row, self._rows_per_chunk)
+            if local + count <= self._rows_per_chunk:
+                off = local * self.row_stride
+                return np.frombuffer(
+                    memoryview(self._resident_side[chunk])[off : off + nbytes],
+                    dtype=np.uint8,
+                ).reshape(count, self.row_stride)
+            out = np.empty((count, self.row_stride), dtype=np.uint8)
+            for i in range(count):
+                out[i] = np.frombuffer(self._read_row(start_row + i), dtype=np.uint8)
+            return out
+        raw = self._read_at(
+            self._side_fd, _HEADER.size + start_row * self.row_stride, nbytes
+        )
+        return np.frombuffer(raw, dtype=np.uint8).reshape(count, self.row_stride)
+
+    def _read_q4_shard_run(self, shard_idx: int, local_start: int, count: int) -> np.ndarray:
+        tensors = self._shards[shard_idx]
+        if count == 1:
+            raw = b"".join(self._read_tensor(t, local_start, 1) for t in tensors)
+            return np.frombuffer(raw, dtype=np.uint8).reshape(1, self.row_stride)
+        cols = [
+            np.frombuffer(self._read_tensor(t, local_start, count), dtype=np.uint8).reshape(
+                count, t.row_bytes
+            )
+            for t in tensors
+        ]
+        return np.concatenate(cols, axis=1)
+
+    def _read_q4_runs(self, sorted_rows: np.ndarray) -> np.ndarray:
+        """Read sorted ascending unique Q4 row IDs by coalescing contiguous runs."""
+        n = int(sorted_rows.size)
+        if n == 0:
+            return np.empty((0, self.row_stride), dtype=np.uint8)
+        shard_ids = (
+            None
+            if self._side_fd is not None
+            else np.searchsorted(self._offsets[1:], sorted_rows, side="right")
+        )
+        runs: list[tuple[int, int, int, int]] = []  # (out_pos, shard_or_-1, start_row, count)
+        i = 0
+        while i < n:
+            start_row = int(sorted_rows[i])
+            s_idx = -1 if shard_ids is None else int(shard_ids[i])
+            j = i + 1
+            while j < n and int(sorted_rows[j]) == start_row + (j - i):
+                if shard_ids is not None and int(shard_ids[j]) != s_idx:
+                    break
+                j += 1
+            runs.append((i, s_idx, start_row, j - i))
+            i = j
+
+        def _fetch_run(spec: tuple[int, int, int, int]) -> np.ndarray:
+            _, s_idx, start_row, count = spec
+            if s_idx < 0:
+                return self._read_sidecar_run(start_row, count)
+            return self._read_q4_shard_run(s_idx, start_row - self._offsets[s_idx], count)
+
+        if len(runs) > 1 and self.workers > 1 and self.use_mmap and (len(runs) >= 4 or n > 16):
+            chunks = list(self._pool_for_process().map(_fetch_run, runs))
+        else:
+            chunks = [_fetch_run(spec) for spec in runs]
+        out = np.empty((n, self.row_stride), dtype=np.uint8)
+        for (out_pos, _, _, count), chunk in zip(runs, chunks):
+            out[out_pos : out_pos + count] = chunk
+        return out
+
+    def _decode_q4_raw_rows(self, raw: np.ndarray) -> np.ndarray:
+        w, s, b = np.split(
+            raw,
+            [self.row_width // 2, self.row_width // 2 + self.row_width // 16],
+            axis=1,
+        )
+        values = _dequant_rows(w.view("<u4"), s.view("<u2"), b.view("<u2"))
+        bits = _bf16_bits(values)
+        if self._scale is not None and self._scale_quantized:
+            bits = _bf16_bits(_from_bf16(bits) * self._scale)
+        return bits
+
+    def lookup_rows_cpu(self, row_ids, *, packed_cache: ZipfianPackedPLECache | None = None):
         """Return contiguous BF16 bit patterns. This method never calls MLX."""
         if self._closed:
             raise RuntimeError("PLE table is closed")
@@ -573,6 +826,21 @@ class DiskBackedShardedEmbedding:
         unique, inverse = np.unique(ids.reshape(-1), return_inverse=True)
         if unique.size and (unique[0] < 0 or unique[-1] >= self.row_count):
             raise IndexError("PLE row outside table")
+        if packed_cache is not None:
+            if packed_cache.table_fingerprint != self.fingerprint:
+                raise ValueError("packed PLE cache belongs to a different table fingerprint")
+            if self._all_q4 and self.row_count < 0xFFFFFFFF and packed_cache.sets > 0:
+                if unique.size == 0:
+                    return np.empty((*ids.shape, self.row_width), dtype=np.uint16)
+                raw_rows = np.empty((unique.size, self.row_stride), dtype=np.uint8)
+                miss_pos = packed_cache.probe_into(unique, raw_rows)
+                if miss_pos.size:
+                    miss_ids = unique[miss_pos]
+                    miss_raw = self._read_q4_runs(miss_ids)
+                    raw_rows[miss_pos] = miss_raw
+                    packed_cache.insert_many(miss_ids, miss_raw)
+                bits = self._decode_q4_raw_rows(raw_rows)
+                return bits[inverse].reshape(*ids.shape, self.row_width)
         result = np.empty((unique.size, self.row_width), dtype=np.uint16)
         misses = []
         with self._row_cache_lock:
@@ -625,15 +893,7 @@ class DiskBackedShardedEmbedding:
                 raw = np.frombuffer(payload, dtype=np.uint8).reshape(
                     -1, self.row_stride
                 )
-                w, s, b = np.split(
-                    raw,
-                    [self.row_width // 2, self.row_width // 2 + self.row_width // 16],
-                    axis=1,
-                )
-                values = _dequant_rows(w.view("<u4"), s.view("<u2"), b.view("<u2"))
-                bits = _bf16_bits(values)
-                if self._scale is not None and self._scale_quantized:
-                    bits = _bf16_bits(_from_bf16(bits) * self._scale)
+                bits = self._decode_q4_raw_rows(raw)
             elif width_bits is not None:
                 raw = np.frombuffer(payload, dtype=np.uint8).reshape(-1, sum(sizes))
                 w, s, b = np.split(raw, np.cumsum(sizes)[:-1], axis=1)
@@ -668,19 +928,21 @@ class DiskBackedShardedEmbedding:
             result[positions] = bits
         return result
 
-    def prefetch_cpu(self, token_ids, prev_tokens=None):
+    def prefetch_cpu(self, token_ids, prev_tokens=None, *, packed_cache=None):
         """Return (contiguous BF16 bits [B,T,D], next_history) without touching MLX."""
         if self.hasher is None:
             raise ValueError("N-gram lookup requires a hasher")
         ids, next_history = self.hasher.hash(token_ids, prev_tokens)
-        rows = self.lookup_rows_cpu(ids)
+        rows = self.lookup_rows_cpu(ids, packed_cache=packed_cache)
         return rows.reshape(
             *ids.shape[:2], self.hasher.ngram_heads * self.row_width
         ), next_history
 
-    def lookup_cpu(self, token_ids, prev_tokens=None):
+    def lookup_cpu(self, token_ids, prev_tokens=None, *, packed_cache=None):
         """Submit the prefetched CPU data to MLX as one contiguous BF16 array."""
-        bits, history = self.prefetch_cpu(token_ids, prev_tokens)
+        bits, history = self.prefetch_cpu(
+            token_ids, prev_tokens, packed_cache=packed_cache
+        )
         return _mlx_bf16(bits), history
 
     def close(self):
@@ -828,23 +1090,111 @@ class PLEState:
         self.prev_tokens = np.full((b_slots, context_len), eos_token_id, dtype=np.int64)
         self.eos_token_id = eos_token_id
 
-    def lookup_cpu(self, embedding, token_ids, *, slot_ids=None):
+    def reset_slots(self, slot_ids):
+        """Zero conv windows and reset host N-gram histories to EOS for `slot_ids` only."""
+        slots = tuple(slot_ids)
+        if not slots:
+            return
+        slots = _slot_ids(slots, len(slots), self.conv.shape[0])
+        self.conv[mx.array(slots, dtype=mx.int32)] = mx.zeros(
+            (len(slots), *self.conv.shape[1:]), dtype=self.conv.dtype
+        )
+        self.prev_tokens[list(slots)] = self.eos_token_id
+
+    def extract_b1_state(self, slot_id) -> "PLEState":
+        """Copy one slot's PLE conv window and token history into an isolated `B=1` `PLEState`."""
+        s = _slot_ids((slot_id,), 1, self.conv.shape[0])[0]
+        out = PLEState(
+            1,
+            self.conv.shape[2],
+            state_len=self.conv.shape[1],
+            context_len=self.prev_tokens.shape[1],
+            eos_token_id=self.eos_token_id,
+            dtype=self.conv.dtype,
+        )
+        out.conv = mx.contiguous(mx.take(self.conv, mx.array([s], dtype=mx.int32), axis=0))
+        out.prev_tokens[:] = self.prev_tokens[s : s + 1]
+        return out
+
+    def lookup_cpu(
+        self,
+        embedding,
+        token_ids,
+        *,
+        slot_ids=None,
+        valid_lengths=None,
+        packed_cache=None,
+    ):
         tokens = _host_ints(token_ids)
         if tokens.ndim != 2:
             raise ValueError("token_ids must have shape [B,T]")
-        slots = _slot_ids(slot_ids, tokens.shape[0], self.conv.shape[0])
-        x, history = embedding.lookup_cpu(tokens, self.prev_tokens[list(slots)])
-        self.prev_tokens[list(slots)] = history
-        return x
+        b, t = tokens.shape
+        slots = _slot_ids(slot_ids, b, self.conv.shape[0])
+        if valid_lengths is None:
+            x, history = embedding.lookup_cpu(
+                tokens, self.prev_tokens[list(slots)], packed_cache=packed_cache
+            )
+            self.prev_tokens[list(slots)] = history
+            return x
+        if isinstance(valid_lengths, mx.array) or len(valid_lengths) != b:
+            raise ValueError("valid_lengths must contain one host integer per row")
+        lens = []
+        for raw in valid_lengths:
+            if isinstance(raw, bool) or not isinstance(raw, (int, np.integer)):
+                raise ValueError("valid_lengths entries must be host integers")
+            val = int(raw)
+            if not 0 <= val <= t:
+                raise ValueError(f"valid_lengths entry {val} out of range [0, {t}]")
+            lens.append(val)
+        if embedding.hasher is None:
+            raise ValueError("N-gram lookup requires a hasher")
+        embed_dim = embedding.hasher.ngram_heads * embedding.row_width
+        out_bits = np.zeros((b, t, embed_dim), dtype=np.uint16)
+        by_len: dict[int, list[int]] = {}
+        for r, val in enumerate(lens):
+            if val > 0:
+                by_len.setdefault(val, []).append(r)
+        if not by_len or t == 0:
+            return _mlx_bf16(out_bits)
+        groups = []
+        flat_parts = []
+        for val, group_rows in by_len.items():
+            sub_toks = tokens[group_rows, :val]
+            sub_prev = self.prev_tokens[[slots[r] for r in group_rows]]
+            row_ids_g, next_hist_g = embedding.hasher.hash(sub_toks, sub_prev)
+            groups.append((group_rows, val, int(row_ids_g.size), next_hist_g))
+            flat_parts.append(row_ids_g.reshape(-1))
+        all_row_ids = (
+            flat_parts[0] if len(flat_parts) == 1 else np.concatenate(flat_parts, axis=0)
+        )
+        all_bits = embedding.lookup_rows_cpu(all_row_ids, packed_cache=packed_cache)
+        cursor = 0
+        for group_rows, val, count, next_hist_g in groups:
+            chunk = all_bits[cursor : cursor + count].reshape(
+                len(group_rows), val, embed_dim
+            )
+            cursor += count
+            for j, r in enumerate(group_rows):
+                out_bits[r, :val, :] = chunk[j]
+                self.prev_tokens[slots[r]] = next_hist_g[j]
+        return _mlx_bf16(out_bits)
 
-    def snapshot(self, *, slot_ids=None):
+    def snapshot(self, *, slot_ids=None, materialize=False):
         # A separate MLX handle preserves the current lazy value across scatter.
         if slot_ids is None:
-            return PLESnapshot(self.conv[...], self.prev_tokens.copy())
-        slots = _slot_ids(slot_ids, len(slot_ids), self.conv.shape[0])
-        return PLESnapshot(
-            self.conv[mx.array(slots, dtype=mx.int32)], self.prev_tokens[list(slots)]
-        )
+            conv = mx.contiguous(
+                mx.take(self.conv, mx.arange(self.conv.shape[0], dtype=mx.int32), axis=0)
+            )
+            snap = PLESnapshot(conv, self.prev_tokens.copy())
+        else:
+            slots = _slot_ids(slot_ids, len(slot_ids), self.conv.shape[0])
+            conv = mx.contiguous(
+                mx.take(self.conv, mx.array(slots, dtype=mx.int32), axis=0)
+            )
+            snap = PLESnapshot(conv, self.prev_tokens[list(slots)].copy())
+        if materialize:
+            mx.eval(snap.conv)  # guard: allow-eval
+        return snap
 
     def restore(self, snapshot, *, slot_ids=None):
         batch = self.conv.shape[0] if slot_ids is None else len(slot_ids)
@@ -963,8 +1313,8 @@ class Qwen4PLELayer(nn.Module):
 
     fuse = pack
 
-    def _short_conv(self, x, state=None, slot_ids=None):
-        batch, _, channels = x.shape
+    def _short_conv(self, x, state=None, slot_ids=None, valid_lengths=None):
+        batch, t_len, channels = x.shape
         n = self.short_conv_state_len
         if state is None:
             previous = mx.zeros((batch, n, channels), dtype=x.dtype)
@@ -981,10 +1331,18 @@ class Qwen4PLELayer(nn.Module):
                 previous = state.conv[idx]
         window = mx.concatenate([previous, x], axis=1)
         if state is not None and n:
-            if idx is None:
-                state.conv = window[:, -n:]
+            if valid_lengths is None or all(val == t_len for val in valid_lengths):
+                next_conv = window[:, -n:]
             else:
-                state.conv[idx] = window[:, -n:]
+                taps = (
+                    mx.array(valid_lengths, dtype=mx.int32)[:, None, None]
+                    + mx.arange(n, dtype=mx.int32)[None, :, None]
+                )
+                next_conv = mx.contiguous(mx.take_along_axis(window, taps, axis=1))
+            if idx is None:
+                state.conv = next_conv
+            else:
+                state.conv[idx] = next_conv
         return nn.silu(
             dilated_depthwise_conv1d(
                 window, self.conv1d.weight, dilation=self.conv_dilation
@@ -992,8 +1350,56 @@ class Qwen4PLELayer(nn.Module):
         )
 
     def __call__(
-        self, hidden_states, embeddings, state=None, mask=None, *, slot_ids=None
+        self,
+        hidden_states,
+        embeddings,
+        state=None,
+        mask=None,
+        *,
+        slot_ids=None,
+        valid_lengths=None,
     ):
+        b, t, _ = hidden_states.shape
+        if valid_lengths is not None:
+            if isinstance(valid_lengths, mx.array) or len(valid_lengths) != b:
+                raise ValueError("valid_lengths must contain one host integer per row")
+            lens = []
+            for raw in valid_lengths:
+                if isinstance(raw, bool) or not isinstance(raw, (int, np.integer)):
+                    raise ValueError("valid_lengths entries must be host integers")
+                val = int(raw)
+                if not 0 <= val <= t:
+                    raise ValueError(f"valid_lengths entry {val} out of range [0, {t}]")
+                lens.append(val)
+            active = [i for i, val in enumerate(lens) if val > 0]
+            if len(active) != b:
+                out = mx.zeros_like(hidden_states)
+                if active:
+                    rows = mx.array(active, dtype=mx.int32)
+                    slots = (
+                        _slot_ids(slot_ids, b, state.conv.shape[0])
+                        if state is not None
+                        else tuple(range(b))
+                    )
+                    sub_mask = mask[rows] if mask is not None else None
+                    out[rows] = self(
+                        hidden_states[rows],
+                        embeddings[rows],
+                        state,
+                        sub_mask,
+                        slot_ids=tuple(slots[i] for i in active)
+                        if state is not None
+                        else None,
+                        valid_lengths=tuple(lens[i] for i in active),
+                    )
+                return out
+            v_mask = mx.arange(t, dtype=mx.int32)[None, :] < mx.array(
+                lens, dtype=mx.int32
+            )[:, None]
+        else:
+            lens = None
+            v_mask = None
+
         shape = (*hidden_states.shape[:-1], self.hc_count, self.hidden_size)
         projected = _project(embeddings, self._projections(), self._packed)
         keys = self.norm_key(projected["key"]).reshape(shape)
@@ -1006,9 +1412,18 @@ class Qwen4PLELayer(nn.Module):
             hidden_states.shape
         )
         normed = self.norm_conv(gated)
-        if mask is not None:
-            if mask.ndim != 2 or mask.dtype != mx.bool_:
+        eff_mask = mask
+        if eff_mask is not None:
+            if eff_mask.ndim != 2 or eff_mask.dtype != mx.bool_:
                 raise ValueError("PLE mask must be a [B,T] boolean array")
-            gated = mx.where(mask[..., None], gated, 0)
-            normed = mx.where(mask[..., None], normed, 0)
-        return gated + self._short_conv(normed, state, slot_ids)
+            if v_mask is not None:
+                eff_mask = eff_mask & v_mask
+        elif v_mask is not None:
+            eff_mask = v_mask
+        if eff_mask is not None:
+            gated = mx.where(eff_mask[..., None], gated, 0)
+            normed = mx.where(eff_mask[..., None], normed, 0)
+        conv_out = self._short_conv(normed, state, slot_ids, valid_lengths=lens)
+        if v_mask is not None:
+            conv_out = mx.where(v_mask[..., None], conv_out, 0)
+        return gated + conv_out

@@ -8,6 +8,7 @@ _EXPORTS = {
     "Qwen4MemoryLimits": "engine",
     "ColdLMHead": "model",
     "DeltaSlotCache": "model",
+    "DeltaSlotSnapshot": "model",
     "Qwen4Cache": "model",
     "Qwen4Config": "model",
     "Qwen4DecoderLayer": "model",
@@ -15,10 +16,18 @@ _EXPORTS = {
     "Qwen4LanguageModel": "model",
     "Qwen4MTPModule": "model",
     "Qwen4SparseMoeBlock": "model",
+    "RollingDeltaSlotCache": "model",
     "load_qwen4_model": "model",
     "Qwen4Tokenizer": "tokenizer",
+    "PerDocGrammarHelper": "grammar",
     "Qwen4GrammarHelper": "grammar",
     "Qwen4VocabRemapper": "vocab",
+    "ZipfianPackedPLECache": "ple",
+    "QSASnapshot": "qsa",
+    "FastQwen4RollingEngine": "rolling",
+    "GenerationBatchResult": "rolling",
+    "Qwen4B1State": "rolling",
+    "continue_b1_state": "rolling",
 }
 __all__ = list(_EXPORTS)
 

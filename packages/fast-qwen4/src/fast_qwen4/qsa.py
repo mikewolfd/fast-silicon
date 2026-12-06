@@ -144,6 +144,73 @@ def _steps(length):
     return mx.arange(length, dtype=mx.int32)
 
 
+def _detach_copy(arr: mx.array) -> mx.array:
+    """Create a fresh contiguous allocation that does not pin a larger source bank."""
+    if arr.size == 0:
+        return mx.zeros(arr.shape, dtype=arr.dtype)
+    return mx.contiguous(mx.take(arr, mx.arange(arr.shape[0], dtype=mx.int32), axis=0))
+
+
+def _bank_nbytes(bank) -> int:
+    if isinstance(bank, tuple):
+        return sum(int(part.nbytes) for part in bank)
+    return int(bank.nbytes)
+
+
+def _valid_lengths(valid_lengths, batch: int, length: int, active_mask=None) -> list[int]:
+    if valid_lengths is not None:
+        if isinstance(valid_lengths, mx.array) or len(valid_lengths) != batch:
+            raise ValueError("valid_lengths must contain one host integer per row")
+        lens = []
+        for raw in valid_lengths:
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                if hasattr(raw, "item") and not isinstance(raw, mx.array):
+                    raw = int(raw.item())
+                else:
+                    raise ValueError("valid_lengths entries must be host integers")
+            if not 0 <= raw <= length:
+                raise ValueError(f"valid_lengths entry {raw} out of range [0, {length}]")
+            lens.append(int(raw))
+    else:
+        lens = [length] * batch
+    if active_mask is not None:
+        if isinstance(active_mask, mx.array) or len(active_mask) != batch:
+            raise ValueError("active_mask must contain one host boolean per row")
+        lens = [val if flag else 0 for val, flag in zip(lens, active_mask)]
+    return lens
+
+
+@dataclass(frozen=True)
+class QSASnapshot:
+    """Detached single-slot QSA state (`[1, n, ...]`) accountable by `PrefixTree`."""
+
+    k: mx.array | tuple[mx.array, mx.array, mx.array]
+    v: mx.array | tuple[mx.array, mx.array, mx.array]
+    index_keys: mx.array
+    positions: mx.array
+    pooled_keys: mx.array
+    kv_mode: str = "bf16"
+    group_size: int = 64
+    compress_ratio: int = 4
+
+    @property
+    def nbytes(self) -> int:
+        return (
+            _bank_nbytes(self.k)
+            + _bank_nbytes(self.v)
+            + int(self.index_keys.nbytes)
+            + int(self.positions.nbytes)
+            + int(self.pooled_keys.nbytes)
+        )
+
+    def arrays(self) -> list[mx.array]:
+        out: list[mx.array] = []
+        out.extend(self.k if isinstance(self.k, tuple) else (self.k,))
+        out.extend(self.v if isinstance(self.v, tuple) else (self.v,))
+        out.extend((self.index_keys, self.positions, self.pooled_keys))
+        return out
+
+
 class BatchQSAKVCache:
     """Fixed-capacity [slot,time,head,dim] banks, appended via indexed scatter.
 
@@ -244,6 +311,7 @@ class BatchQSAKVCache:
         indexer=None,
         slot_ids=None,
         active_mask=None,
+        valid_lengths=None,
     ):
         """Append B,T,H,D keys/values and B,T,I raw index keys."""
         batch, length = keys.shape[:2]
@@ -254,23 +322,23 @@ class BatchQSAKVCache:
             or index_keys.shape != (batch, length, self.index_head_dim)
         ):
             raise ValueError("KV or index dimensions do not match cache")
-        if active_mask is not None:
-            if len(active_mask) != batch or isinstance(active_mask, mx.array):
-                raise ValueError("active_mask must contain one host boolean per row")
-            active = [i for i, enabled in enumerate(active_mask) if enabled]
-            if not active:
-                return
+        eff_lengths = _valid_lengths(valid_lengths, batch, length, active_mask)
+        active = [i for i, val in enumerate(eff_lengths) if val > 0]
+        if not active or not length:
+            return
+        if len(active) != batch:
             rows = mx.array(active, dtype=mx.int32)
             slots = tuple(slots[i] for i in active)
+            eff_lengths = [eff_lengths[i] for i in active]
             keys, values, index_keys = keys[rows], values[rows], index_keys[rows]
             if position_ids is not None and position_ids.ndim > 1:
                 position_ids = position_ids[..., rows, :]
-        if not length:
-            return
-        if self._indexer is not indexer and any(self.offsets):
+        if self._indexer is not indexer and any(
+            o > p for o, p in zip(self.offsets, self.left_padding)
+        ):
             raise ValueError("the same indexer must be used for a live cache")
         starts = [self.offsets[s] for s in slots]
-        ends = [start + length for start in starts]
+        ends = [start + val for start, val in zip(starts, eff_lengths)]
         if max(ends) > self.cap:
             raise ValueError("QSA KV capacity exceeded")
         self._indexer = indexer
@@ -285,19 +353,31 @@ class BatchQSAKVCache:
             )
         else:
             position_ids = position_ids.transpose(1, 2, 0)
-        slot_idx = mx.array(slots, dtype=mx.int32)
-        if length == 1:
-            idx = (slot_idx, positions[:, 0])
-            self._write_kv(self.k_buf, idx, keys[:, 0])
-            self._write_kv(self.v_buf, idx, values[:, 0])
-            self.index_keys[idx] = index_keys[:, 0].astype(self.dtype)
-            self._positions[idx] = position_ids[:, 0]
+
+        uniform_len = eff_lengths[0] if len(set(eff_lengths)) == 1 else None
+        if uniform_len is not None:
+            slot_idx = mx.array(slots, dtype=mx.int32)
+            if uniform_len == 1:
+                idx = (slot_idx, positions[:, 0])
+                self._write_kv(self.k_buf, idx, keys[:, 0])
+                self._write_kv(self.v_buf, idx, values[:, 0])
+                self.index_keys[idx] = index_keys[:, 0].astype(self.dtype)
+                self._positions[idx] = position_ids[:, 0]
+            else:
+                idx = (slot_idx[:, None], positions[:, :uniform_len])
+                self._write_kv(self.k_buf, idx, keys[:, :uniform_len])
+                self._write_kv(self.v_buf, idx, values[:, :uniform_len])
+                self.index_keys[idx] = index_keys[:, :uniform_len].astype(self.dtype)
+                self._positions[idx] = position_ids[:, :uniform_len]
         else:
-            idx = (slot_idx[:, None], positions)
-            self._write_kv(self.k_buf, idx, keys)
-            self._write_kv(self.v_buf, idx, values)
-            self.index_keys[idx] = index_keys.astype(self.dtype)
-            self._positions[idx] = position_ids
+            for r, (s, start, end, val) in enumerate(
+                zip(slots, starts, ends, eff_lengths)
+            ):
+                sl = slice(start, end)
+                self._write_kv(self.k_buf, (s, sl), keys[r, :val])
+                self._write_kv(self.v_buf, (s, sl), values[r, :val])
+                self.index_keys[s, sl] = index_keys[r, :val].astype(self.dtype)
+                self._positions[s, sl] = position_ids[r, :val]
 
         blocks = []
         ratio = self.compress_ratio
@@ -317,6 +397,153 @@ class BatchQSAKVCache:
             self.pooled_keys[b, i] = mean
         for s, end in zip(slots, ends):
             self.offsets[s] = end
+
+    def reset_slots(self, slot_ids, *, left_padding=None):
+        """Reset slot offsets and left padding in place without touching capacity banks."""
+        slots = tuple(slot_ids)
+        if not slots:
+            return
+        slots = _slot_ids(slots, len(slots), self.b_slots)
+        if left_padding is None:
+            pads = [0] * len(slots)
+        elif isinstance(left_padding, int) and not isinstance(left_padding, bool):
+            pads = [int(left_padding)] * len(slots)
+        else:
+            pads = list(left_padding)
+            if len(pads) != len(slots):
+                raise ValueError("left_padding must match slot_ids length")
+        for p in pads:
+            if isinstance(p, bool) or not isinstance(p, int) or not 0 <= p < self.cap:
+                raise ValueError("invalid cache left padding")
+        for s, p in zip(slots, pads):
+            self.left_padding[s] = p
+            self.offsets[s] = p
+
+    def snapshot_slot(self, slot_id, *, stop=None, materialize=True) -> QSASnapshot:
+        """Capture a detached `[1, n, ...]` snapshot of valid columns `[pad, stop)`."""
+        s = _slot_ids((slot_id,), 1, self.b_slots)[0]
+        pad = self.left_padding[s]
+        cur_end = self.offsets[s]
+        end = cur_end if stop is None else int(stop)
+        if end < pad or end > cur_end:
+            raise ValueError(
+                f"QSA snapshot stop={end} outside live slot range [{pad}, {cur_end}]"
+            )
+        n = end - pad
+        complete = n // self.compress_ratio
+        k_snap = _map_bank(self.k_buf, lambda bank: _detach_copy(bank[s : s + 1, pad:end]))
+        v_snap = _map_bank(self.v_buf, lambda bank: _detach_copy(bank[s : s + 1, pad:end]))
+        idx_snap = _detach_copy(self.index_keys[s : s + 1, pad:end])
+        pos_snap = _detach_copy(self._positions[s : s + 1, pad:end])
+        pool_snap = _detach_copy(self.pooled_keys[s : s + 1, :complete])
+        snap = QSASnapshot(
+            k=k_snap,
+            v=v_snap,
+            index_keys=idx_snap,
+            positions=pos_snap,
+            pooled_keys=pool_snap,
+            kv_mode=self.kv_mode,
+            group_size=self.group_size,
+            compress_ratio=self.compress_ratio,
+        )
+        if materialize:
+            mx.eval(*snap.arrays())  # guard: allow-eval
+        return snap
+
+    def restore_slot(self, slot_id, snapshot: QSASnapshot, *, indexer=None) -> None:
+        """Validate and restore a detached `QSASnapshot` into `slot_id` without touching peers."""
+        s = _slot_ids((slot_id,), 1, self.b_slots)[0]
+        if not isinstance(snapshot, QSASnapshot):
+            raise TypeError("snapshot must be a QSASnapshot")
+        if (
+            snapshot.kv_mode != self.kv_mode
+            or snapshot.group_size != self.group_size
+            or snapshot.compress_ratio != self.compress_ratio
+        ):
+            raise ValueError("QSA snapshot format does not match target cache")
+        n = int(snapshot.index_keys.shape[1])
+        pad = self.left_padding[s]
+        if pad + n > self.cap:
+            raise ValueError("QSA snapshot exceeds slot capacity")
+        complete = n // self.compress_ratio
+        if (
+            snapshot.index_keys.shape != (1, n, self.index_head_dim)
+            or snapshot.index_keys.dtype != self.dtype
+            or snapshot.positions.shape != (1, n, 3)
+            or snapshot.positions.dtype != mx.int32
+            or snapshot.pooled_keys.shape != (1, complete, self.index_head_dim)
+            or snapshot.pooled_keys.dtype != self.dtype
+        ):
+            raise ValueError("QSA snapshot index/position/pool layout mismatch")
+        if self.kv_mode == "q8":
+            if (
+                not isinstance(snapshot.k, tuple)
+                or not isinstance(snapshot.v, tuple)
+                or len(snapshot.k) != 3
+                or len(snapshot.v) != 3
+            ):
+                raise ValueError("Q8 QSA snapshot must contain packed 3-tuples")
+            for target_bank, src_bank in ((self.k_buf, snapshot.k), (self.v_buf, snapshot.v)):
+                for target, part in zip(target_bank, src_bank):
+                    if part.shape != (1, n, *target.shape[2:]) or part.dtype != target.dtype:
+                        raise ValueError("Q8 QSA snapshot tensor shape/dtype mismatch")
+        else:
+            if isinstance(snapshot.k, tuple) or isinstance(snapshot.v, tuple):
+                raise ValueError("BF16 QSA cache cannot restore packed Q8 snapshot")
+            want_kv = (1, n, self.n_kv_heads, self.head_dim)
+            if (
+                snapshot.k.shape != want_kv
+                or snapshot.v.shape != want_kv
+                or snapshot.k.dtype != self.dtype
+                or snapshot.v.dtype != self.dtype
+            ):
+                raise ValueError("BF16 QSA snapshot K/V shape/dtype mismatch")
+        if indexer is not None:
+            if self._indexer is not None and self._indexer is not indexer and any(
+                o > p for i, (o, p) in enumerate(zip(self.offsets, self.left_padding)) if i != s
+            ):
+                raise ValueError("the same indexer must be used for a live cache")
+            self._indexer = indexer
+        if n > 0:
+            sl = slice(pad, pad + n)
+            if self.kv_mode == "q8":
+                for target, part in zip(self.k_buf, snapshot.k):
+                    target[s, sl] = part[0]
+                for target, part in zip(self.v_buf, snapshot.v):
+                    target[s, sl] = part[0]
+            else:
+                self.k_buf[s, sl] = snapshot.k[0]
+                self.v_buf[s, sl] = snapshot.v[0]
+            self.index_keys[s, sl] = snapshot.index_keys[0]
+            self._positions[s, sl] = snapshot.positions[0]
+            if complete > 0:
+                self.pooled_keys[s, :complete] = snapshot.pooled_keys[0]
+        self.offsets[s] = pad + n
+
+    def extract_b1_cache(self, slot_id, capacity, *, indexer=None) -> "QSAKVCache":
+        """Copy one slot's valid QSA history into an ordinary unpadded `B=1` `QSAKVCache`."""
+        s = _slot_ids((slot_id,), 1, self.b_slots)[0]
+        pad = self.left_padding[s]
+        cur_end = self.offsets[s]
+        n = max(cur_end - pad, 0)
+        eff_cap = max(int(capacity), n, 1)
+        out = QSAKVCache(
+            eff_cap,
+            self.n_kv_heads,
+            self.head_dim,
+            self.index_head_dim,
+            compress_ratio=self.compress_ratio,
+            dtype=self.dtype,
+            kv_mode=self.kv_mode,
+            group_size=self.group_size,
+        )
+        eff_indexer = self._indexer if indexer is None else indexer
+        if n > 0:
+            snap = self.snapshot_slot(s, stop=cur_end, materialize=False)
+            out.restore_slot(0, snap, indexer=eff_indexer)
+        else:
+            out._indexer = eff_indexer
+        return out
 
     def append_b1(self, keys, values, index_keys, indexer):
         """Single unpadded BF16 slot with ordinary sequential positions."""
@@ -725,7 +952,9 @@ class Qwen4SparseAttention(nn.Module):
             outputs.append(output.reshape(b, width, h, d))
         return mx.concatenate(outputs, axis=1).reshape(b, t, h * d)
 
-    def _can_fast_b1(self, x, mask, cache, position_ids, slot_ids, active_mask):
+    def _can_fast_b1(
+        self, x, mask, cache, position_ids, slot_ids, active_mask, valid_lengths=None
+    ):
         return (
             x.shape == (1, 1, x.shape[-1])
             and x.dtype == mx.bfloat16
@@ -733,6 +962,7 @@ class Qwen4SparseAttention(nn.Module):
             and position_ids is None
             and slot_ids is None
             and active_mask is None
+            and valid_lengths is None
             and cache is not None
             and cache.b_slots == 1
             and cache.kv_mode == "bf16"
@@ -825,6 +1055,7 @@ class Qwen4SparseAttention(nn.Module):
         *,
         slot_ids=None,
         active_mask=None,
+        valid_lengths=None,
         fast_b1=False,
     ):
         """Run causal attention. Boolean or additive masks can further restrict it."""
@@ -832,7 +1063,7 @@ class Qwen4SparseAttention(nn.Module):
         if t == 0:
             return x
         if fast_b1 and self._can_fast_b1(
-            x, mask, cache, position_ids, slot_ids, active_mask
+            x, mask, cache, position_ids, slot_ids, active_mask, valid_lengths
         ):
             return self._call_fast_b1(x, cache)
         slots = _slot_ids(slot_ids, b, cache.b_slots if cache is not None else b)
@@ -850,40 +1081,42 @@ class Qwen4SparseAttention(nn.Module):
             if mask.dtype != mx.bool_ and not mx.issubdtype(mask.dtype, mx.floating):
                 raise ValueError("attention mask must be boolean or floating")
 
-        if active_mask is not None:
-            if isinstance(active_mask, mx.array) or len(active_mask) != b:
-                raise ValueError("active_mask must contain one host boolean per row")
-            active = [i for i, flag in enumerate(active_mask) if flag]
-            if len(active) != b:
-                out = mx.zeros(x.shape, dtype=x.dtype)
-                if active:
-                    rows = mx.array(active, dtype=mx.int32)
-                    submask = (
-                        mask[rows]
-                        if isinstance(mask, mx.array)
-                        and mask.ndim == 4
-                        and mask.shape[0] != 1
-                        else mask
-                    )
-                    subpos = (
-                        position_ids[..., rows, :]
-                        if position_ids is not None and position_ids.ndim > 1
-                        else position_ids
-                    )
-                    out[rows] = self(
-                        x[rows],
-                        submask,
-                        cache,
-                        subpos,
-                        slot_ids=tuple(slots[i] for i in active)
-                        if cache is not None
-                        else None,
-                    )
-                return out
+        eff_lengths = _valid_lengths(valid_lengths, b, t, active_mask)
+        active = [i for i, val in enumerate(eff_lengths) if val > 0]
+        if len(active) != b:
+            out = mx.zeros(x.shape, dtype=x.dtype)
+            if active:
+                rows = mx.array(active, dtype=mx.int32)
+                submask = (
+                    mask[rows]
+                    if isinstance(mask, mx.array)
+                    and mask.ndim == 4
+                    and mask.shape[0] != 1
+                    else mask
+                )
+                subpos = (
+                    position_ids[..., rows, :]
+                    if position_ids is not None and position_ids.ndim > 1
+                    else position_ids
+                )
+                sub_lens = tuple(eff_lengths[i] for i in active)
+                out[rows] = self(
+                    x[rows],
+                    submask,
+                    cache,
+                    subpos,
+                    slot_ids=tuple(slots[i] for i in active)
+                    if cache is not None
+                    else None,
+                    valid_lengths=sub_lens if any(val != t for val in sub_lens) else None,
+                )
+            return out
 
+        is_ragged = any(val != t for val in eff_lengths)
         starts = [0] * b if cache is None else [cache.offsets[s] for s in slots]
         padding = [0] * b if cache is None else [cache.left_padding[s] for s in slots]
-        key_len = max(starts) + t
+        row_ends = [start + val for start, val in zip(starts, eff_lengths)]
+        key_len = max(row_ends)
         pad = mx.array(padding, dtype=mx.int32)
         columns = mx.array(starts, dtype=mx.int32)[:, None] + _steps(t)
         positions = (
@@ -937,11 +1170,13 @@ class Qwen4SparseAttention(nn.Module):
         v = projected["v"].reshape(k.shape)
         iq, ik = self.indexer.unpack(projected["index"])
         ratio = self.indexer.compress_ratio
-        complete = max(max(a + t - p, 0) // ratio for a, p in zip(starts, padding))
+        row_complete = [
+            max(end - p, 0) // ratio for end, p in zip(row_ends, padding)
+        ]
         if cache is not None:
             if cache.compress_ratio != ratio:
                 raise ValueError("QSA cache compression ratio differs from the indexer")
-            if fast_b1 and not padding[0]:
+            if fast_b1 and not is_ragged and not padding[0]:
                 cache.append_b1(k, v, ik, self.indexer)
             else:
                 cache.append(
@@ -951,64 +1186,171 @@ class Qwen4SparseAttention(nn.Module):
                     position_ids=positions,
                     indexer=self.indexer,
                     slot_ids=slots,
+                    valid_lengths=eff_lengths if is_ragged else None,
                 )
             k, v = cache.k_buf, cache.v_buf
             q = q.astype(cache.dtype)
 
-        indexed_ok = (
-            t > 1
-            and mask is None
-            and self.head_dim == 256
-            and mx.default_device() == mx.gpu
-            and mx.metal.is_available()
-            and not isinstance(k, tuple)
-            and q.dtype == k.dtype == v.dtype
-            and q.dtype in (mx.bfloat16, mx.float16)
-        )
-        if complete > self.indexer.block_topk:
-            pooled = (
-                self.indexer.pool(ik, positions)
-                if cache is None
-                else cache._select_rows(cache.pooled_keys, slots, complete)
+        sparse_idx = [
+            i for i, comp in enumerate(row_complete) if comp > self.indexer.block_topk
+        ]
+        dense_idx = [
+            i for i, comp in enumerate(row_complete) if comp <= self.indexer.block_topk
+        ]
+
+        def _slice_mask(sub_idx, sub_key_len):
+            if mask is None:
+                return None
+            m_sub = (
+                mask[mx.array(sub_idx, dtype=mx.int32)]
+                if len(sub_idx) != b and mask.shape[0] != 1
+                else mask
             )
-            selection = self.indexer.select(
-                iq, pooled, positions, columns + 1, pad, key_len
-            )
-            if (
-                not isinstance(k, tuple)
-                and key_len <= _MASKED_SDPA_MAX_KEYS
-                and t * key_len <= _MASKED_SDPA_MAX_MASK_ELEMS
-            ):
-                output = self._masked_dense(
-                    q, k, v, selection, mask, cache, slots, padded=any(padding)
-                )
-            elif indexed_ok:
-                output = indexed_prefill(
-                    q, k, v, slots, columns + 1, pad, self.scale, selection
-                )
-            else:
-                output = self._sparse(q, k, v, selection, mask, cache, slots)
-        else:
+            return m_sub[..., :sub_key_len]
+
+        def _run_dense(sub_idx):
+            all_rows = len(sub_idx) == b
+            rows_mx = None if all_rows else mx.array(sub_idx, dtype=mx.int32)
+            sub_b = len(sub_idx)
+            sub_slots = slots if all_rows else tuple(slots[i] for i in sub_idx)
+            sub_starts = [starts[i] for i in sub_idx]
+            sub_pad_list = [padding[i] for i in sub_idx]
+            sub_lens = [eff_lengths[i] for i in sub_idx]
+            sub_key_len = max(row_ends[i] for i in sub_idx)
+            sub_q = q if all_rows else q[rows_mx]
+            sub_cols = columns if all_rows else columns[rows_mx]
+            sub_pad = pad if all_rows else pad[rows_mx]
+            sub_mask = _slice_mask(sub_idx, sub_key_len)
+            sub_ragged = any(val != t for val in sub_lens)
 
             def dense(bank):
-                selected = (
-                    bank if cache is None else cache._select_rows(bank, slots, key_len)
-                )
+                if cache is None:
+                    selected = bank if all_rows else bank[rows_mx]
+                    selected = selected[:, :sub_key_len]
+                else:
+                    selected = cache._select_rows(bank, sub_slots, sub_key_len)
                 return selected.transpose(0, 2, 1, 3)
 
-            if mask is None and not any(padding) and min(starts) == max(starts):
+            if (
+                sub_mask is None
+                and not any(sub_pad_list)
+                and not sub_ragged
+                and min(sub_starts) == max(sub_starts)
+            ):
                 causal = "causal" if t > 1 else None
             else:
-                keys = _steps(key_len)
-                valid = (keys >= pad[:, None, None]) & (keys <= columns[..., None])
-                causal = _boolean_and_external(valid[:, None], mask)
-            output = self._sdpa(
-                q, _map_bank(k, dense), _map_bank(v, dense), causal, cache
+                keys_ax = _steps(sub_key_len)
+                valid = (keys_ax >= sub_pad[:, None, None]) & (
+                    keys_ax <= sub_cols[..., None]
+                )
+                if sub_ragged:
+                    q_valid = _steps(t)[None, :] < mx.array(sub_lens, dtype=mx.int32)[:, None]
+                    valid = valid & q_valid[..., None]
+                causal = _boolean_and_external(valid[:, None], sub_mask)
+            out_sub = self._sdpa(
+                sub_q, _map_bank(k, dense), _map_bank(v, dense), causal, cache
             )
             if isinstance(causal, mx.array):
                 valid = causal if causal.dtype == mx.bool_ else causal > -mx.inf
-                output = mx.where(mx.any(valid, axis=-1, keepdims=True), output, 0)
-            output = output.transpose(0, 2, 1, 3).reshape(b, t, -1)
+                out_sub = mx.where(mx.any(valid, axis=-1, keepdims=True), out_sub, 0)
+            return out_sub.transpose(0, 2, 1, 3).reshape(sub_b, t, -1)
+
+        def _run_sparse(sub_idx):
+            all_rows = len(sub_idx) == b
+            rows_mx = None if all_rows else mx.array(sub_idx, dtype=mx.int32)
+            sub_slots = slots if all_rows else tuple(slots[i] for i in sub_idx)
+            sub_pad_list = [padding[i] for i in sub_idx]
+            sub_lens = [eff_lengths[i] for i in sub_idx]
+            sub_ends_list = [row_ends[i] for i in sub_idx]
+            sub_complete = max(row_complete[i] for i in sub_idx)
+            sub_key_len = max(sub_ends_list)
+            sub_q = q if all_rows else q[rows_mx]
+            sub_iq = iq if all_rows else iq[rows_mx]
+            sub_ik = ik if all_rows else ik[rows_mx]
+            sub_pos = positions if all_rows else positions[..., rows_mx, :]
+            sub_cols = columns if all_rows else columns[rows_mx]
+            sub_pad = pad if all_rows else pad[rows_mx]
+            sub_mask = _slice_mask(sub_idx, sub_key_len)
+            sub_ragged = any(val != t for val in sub_lens)
+            sub_ends = sub_cols + 1
+            if sub_ragged:
+                sub_ends = mx.minimum(
+                    sub_ends, mx.array(sub_ends_list, dtype=mx.int32)[:, None]
+                )
+            pooled = (
+                self.indexer.pool(sub_ik, sub_pos)
+                if cache is None
+                else cache._select_rows(cache.pooled_keys, sub_slots, sub_complete)
+            )
+            selection = self.indexer.select(
+                sub_iq, pooled, sub_pos, sub_ends, sub_pad, sub_key_len
+            )
+            indexed_ok = (
+                t > 1
+                and sub_mask is None
+                and self.head_dim == 256
+                and mx.default_device() == mx.gpu
+                and mx.metal.is_available()
+                and not isinstance(k, tuple)
+                and sub_q.dtype == k.dtype == v.dtype
+                and sub_q.dtype in (mx.bfloat16, mx.float16)
+            )
+            if (
+                not isinstance(k, tuple)
+                and sub_key_len <= _MASKED_SDPA_MAX_KEYS
+                and t * sub_key_len <= _MASKED_SDPA_MAX_MASK_ELEMS
+            ):
+                k_src = k if (cache is not None or all_rows) else k[rows_mx, :sub_key_len]
+                v_src = v if (cache is not None or all_rows) else v[rows_mx, :sub_key_len]
+                out_sub = self._masked_dense(
+                    sub_q,
+                    k_src,
+                    v_src,
+                    selection,
+                    sub_mask,
+                    cache,
+                    sub_slots,
+                    padded=any(sub_pad_list),
+                )
+            elif indexed_ok:
+                k_src = k if (cache is not None or all_rows) else k[rows_mx, :sub_key_len]
+                v_src = v if (cache is not None or all_rows) else v[rows_mx, :sub_key_len]
+                out_sub = indexed_prefill(
+                    sub_q,
+                    k_src,
+                    v_src,
+                    sub_slots if cache is not None else tuple(range(len(sub_idx))),
+                    sub_ends,
+                    sub_pad,
+                    self.scale,
+                    selection,
+                )
+            else:
+                k_src = k if (cache is not None or all_rows) else _map_bank(k, lambda bank: bank[rows_mx, :sub_key_len])
+                v_src = v if (cache is not None or all_rows) else _map_bank(v, lambda bank: bank[rows_mx, :sub_key_len])
+                out_sub = self._sparse(
+                    sub_q, k_src, v_src, selection, sub_mask, cache, sub_slots
+                )
+            if sub_ragged:
+                q_valid = _steps(t)[None, :] < mx.array(sub_lens, dtype=mx.int32)[:, None]
+                out_sub = mx.where(q_valid[..., None], out_sub, 0)
+            return out_sub
+
+        if not sparse_idx:
+            output = _run_dense(dense_idx)
+        elif not dense_idx:
+            output = _run_sparse(sparse_idx)
+        else:
+            dense_out = _run_dense(dense_idx)
+            sparse_out = _run_sparse(sparse_idx)
+            output = mx.zeros(
+                (b, t, self.n_heads * self.head_dim), dtype=dense_out.dtype
+            )
+            output[mx.array(dense_idx, dtype=mx.int32)] = dense_out
+            output[mx.array(sparse_idx, dtype=mx.int32)] = sparse_out.astype(
+                output.dtype
+            )
+
         if (
             output.dtype == mx.bfloat16
             and gate.dtype == mx.bfloat16
@@ -1016,5 +1358,10 @@ class Qwen4SparseAttention(nn.Module):
             and mx.default_device() == mx.gpu
             and mx.metal.is_available()
         ):
-            return self.o_proj(b1.qsa_gate_b1(output, gate))
-        return self.o_proj(output.astype(gate.dtype) * mx.sigmoid(gate))
+            projected_out = self.o_proj(b1.qsa_gate_b1(output, gate))
+        else:
+            projected_out = self.o_proj(output.astype(gate.dtype) * mx.sigmoid(gate))
+        if is_ragged:
+            q_valid = _steps(t)[None, :] < mx.array(eff_lengths, dtype=mx.int32)[:, None]
+            projected_out = mx.where(q_valid[..., None], projected_out, 0)
+        return projected_out

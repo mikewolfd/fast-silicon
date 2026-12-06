@@ -940,22 +940,147 @@ def _select_tile_rows(t_len: int, dk: int, in_dtype: mx.Dtype) -> int:
     return _effective_gdn_tile_rows(dk, in_dtype, min(16, int(t_len)))
 
 
-_GDN_SLOT_KERNELS: dict[str, Any] = {}
+_GDN_SLOT_KERNELS: dict[tuple[str, bool, bool], Any] = {}
 _FUSED_PRE_KERN: Any | None = None
 
 
-def _get_gdn_slot_kernel(*, state: str) -> Any:
+def _gdn_state_raw_copy(state: str) -> str:
+    """Metal raw-byte copy from `*_pool[n_in]` to `*_out[n]` for zero-length frozen rows."""
+    if state == "dense":
+        return """
+        if (rdv < Dv) {
+          auto rs = state_pool + (n_in * Dv + rdv) * Dk;
+          auto ws = state_out + (size_t(n) * Dv + rdv) * Dk;
+          #pragma unroll
+          for (int pb = 0; pb < kQuads; ++pb) {
+            int d0 = pb * 32 + int(lane_in_row) * 4;
+            ws[d0 + 0] = rs[d0 + 0];
+            ws[d0 + 1] = rs[d0 + 1];
+            ws[d0 + 2] = rs[d0 + 2];
+            ws[d0 + 3] = rs[d0 + 3];
+          }
+        }
+        """
+    ef4 = state == "i8_ef4"
+    ef_ptrs = (
+        "\n          auto re = state_ef_pool + (n_in * Dv + rdv) * (kQuads * 8);"
+        "\n          auto we = state_ef_out + (size_t(n) * Dv + rdv) * (kQuads * 8);"
+        if ef4
+        else ""
+    )
+    ef_copy = "\n            we[pb * 8 + int(lane_in_row)] = re[pb * 8 + int(lane_in_row)];" if ef4 else ""
+    return f"""
+        if (rdv < Dv) {{
+          auto rc = state_codes_pool + (n_in * Dv + rdv) * Dk;
+          auto wc = state_codes_out + (size_t(n) * Dv + rdv) * Dk;
+          auto rs = state_scales_pool + (n_in * Dv + rdv) * kQuads;
+          auto ws = state_scales_out + (size_t(n) * Dv + rdv) * kQuads;{ef_ptrs}
+          #pragma unroll
+          for (int pb = 0; pb < kQuads; ++pb) {{
+            if (lane_in_row == 0) {{
+              ws[pb] = rs[pb];
+            }}
+            int d0 = pb * 32 + int(lane_in_row) * 4;
+            wc[d0 + 0] = rc[d0 + 0];
+            wc[d0 + 1] = rc[d0 + 1];
+            wc[d0 + 2] = rc[d0 + 2];
+            wc[d0 + 3] = rc[d0 + 3];{ef_copy}
+          }}
+        }}
+        """
+
+
+def _get_gdn_slot_kernel(*, state: str, masked: bool = False, exact_order: bool = False) -> Any:
     """Lazily compile slot-indexed `GdnDecodeShared` Metal kernel (`state` = `dense` / `i8` / `i8_ef4`)."""
-    cached = _GDN_SLOT_KERNELS.get(state)
+    eff_exact = bool(exact_order and state == "dense")
+    cache_key = (state, bool(masked), eff_exact)
+    cached = _GDN_SLOT_KERNELS.get(cache_key)
     if cached is not None:
         return cached
     load, state_store_block, state_inputs, state_outputs = _gdn_state_io(state, suffix="_pool", row="n_in")
+    coord = "int(lane_in_row) * kQuads * 4 + pb * 4" if eff_exact else "pb * 32 + int(lane_in_row) * 4"
+    if eff_exact:
+        load = load.replace("pb * 32 + int(lane_in_row) * 4", coord)
+        state_store_block = state_store_block.replace("pb * 32 + int(lane_in_row) * 4", coord)
     state_load_block = (
         "\n        uint slot_b = uint(slot_ids[b_idx]);\n        size_t n_in = size_t(slot_b) * Hv + hv_idx;" + load
     )
     input_names = ["q", "k", "v", "g", "beta", *state_inputs, "slot_ids", "T_arr"]
+    if masked:
+        input_names.append("valid_lens")
     output_names = ["y", *state_outputs]
-    kname = f"fast_qwen3_gdn_slot_{state}"
+    kname = (
+        f"fast_qwen3_gdn_slot_{state}"
+        f"{'_masked' if masked else ''}"
+        f"{'_exact_order' if eff_exact else ''}"
+    )
+
+    def dot_update(kind: str, accumulator: str) -> tuple[str, str]:
+        if not eff_exact:
+            return (
+                f"{accumulator} += st[pb] * {kind}_reg[pb];",
+                f"({accumulator}.x + {accumulator}.y) + ({accumulator}.z + {accumulator}.w)",
+            )
+        reg = f"{kind}_reg[pb]"
+        return (
+            f"""
+            float accum = st[pb].x * {reg}.x;
+            accum = metal::fma(st[pb].y, {reg}.y, accum);
+            accum = metal::fma(st[pb].z, {reg}.z, accum);
+            {accumulator}[pb] = metal::fma(st[pb].w, {reg}.w, accum);
+            """,
+            f"({accumulator}[0] + {accumulator}[1]) + ({accumulator}[2] + {accumulator}[3])",
+        )
+
+    k_dot, k_tree = dot_update("k", "kv_sum4")
+    q_dot, q_tree = dot_update("q", "out_sum4")
+    dot_type = "float" if eff_exact else "float4"
+    dot_init = "" if eff_exact else " = float4(0.0f)"
+
+    vlen_decl = "int v_len = clamp(int(valid_lens[b_idx]), 0, T);" if masked else "int v_len = T;"
+    zero_early = (
+        f"""
+        if (v_len <= 0) {{
+          uint slot_b = uint(slot_ids[b_idx]);
+          size_t n_in = size_t(slot_b) * Hv + hv_idx;
+          for (int t = 0; t < T; ++t) {{
+            if (lane_in_row == 0 && rdv < Dv) {{
+              y_base[t * total_vy_stride + rdv] = static_cast<InT>(0);
+            }}
+          }}
+          {_gdn_state_raw_copy(state)}
+          return;
+        }}
+        """
+        if masked
+        else ""
+    )
+    tile_skip = (
+        """
+          if (t_base >= v_len) {
+            for (int r = 0; r < tile_rows; ++r) {
+              if (lane_in_row == 0 && rdv < Dv) {
+                y_base[(t_base + r) * total_vy_stride + rdv] = static_cast<InT>(0);
+              }
+            }
+            continue;
+          }
+        """
+        if masked
+        else ""
+    )
+    row_skip = (
+        """
+            if (t_base + r >= v_len) {
+              if (lane_in_row == 0 && rdv < Dv) {
+                y_row[rdv] = static_cast<InT>(0);
+              }
+              continue;
+            }
+        """
+        if masked
+        else ""
+    )
 
     source = f"""
         #pragma clang fp reassociate(off)
@@ -974,6 +1099,7 @@ def _get_gdn_slot_kernel(*, state: str) -> Any:
         uint b_idx = n / Hv;
         uint hv_idx = n % Hv;
         uint hk_idx = hv_idx / (Hv / Hk);
+        {vlen_decl}
 
         uint sg = tid >> 5;
         uint lane = tid & 31u;
@@ -995,17 +1121,19 @@ def _get_gdn_slot_kernel(*, state: str) -> Any:
 
         int ldv = int(sg) * kRowsPerSg + int(row_in_sg);
         int rdv = int(row_tile) * TG_DV + ldv;
-        float4 st[kQuads];
-        {state_load_block}
-
         int total_qk_stride = Hk * Dk;
         int total_vy_stride = Hv * Dv;
         int dv_tile_base = int(row_tile) * TG_DV;
         constexpr int kQkVecs = Dk / 4;
         constexpr int kVVecs = TG_DV / 4;
+        {zero_early}
+
+        float4 st[kQuads];
+        {state_load_block}
 
         for (int t_base = 0; t_base < T; t_base += TILE_ROWS) {{
           int tile_rows = min(TILE_ROWS, T - t_base);
+          {tile_skip}
           int total_qk4 = tile_rows * kQkVecs;
           for (int idx4 = int(tid); idx4 < total_qk4; idx4 += kThreads) {{
             int r = idx4 / kQkVecs;
@@ -1050,6 +1178,7 @@ def _get_gdn_slot_kernel(*, state: str) -> Any:
 
           for (int r = 0; r < tile_rows; ++r) {{
             auto y_row = y_base + (t_base + r) * total_vy_stride;
+            {row_skip}
             float gt = sh_g[r];
             float bt = sh_b[r];
             const threadgroup InT* kr_ptr = sh_k + r * Dk;
@@ -1058,10 +1187,10 @@ def _get_gdn_slot_kernel(*, state: str) -> Any:
 
             float4 k_reg[kQuads];
             float4 q_reg[kQuads];
-            float4 kv_sum4 = float4(0.0f);
+            {dot_type} kv_sum4{"[4]" if eff_exact else ""}{dot_init};
             #pragma unroll
             for (int pb = 0; pb < kQuads; ++pb) {{
-              int d0 = pb * 32 + int(lane_in_row) * 4;
+              int d0 = {coord};
               k_reg[pb] = float4(
                   static_cast<float>(kr_ptr[d0 + 0]),
                   static_cast<float>(kr_ptr[d0 + 1]),
@@ -1073,22 +1202,22 @@ def _get_gdn_slot_kernel(*, state: str) -> Any:
                   static_cast<float>(qr_ptr[d0 + 2]),
                   static_cast<float>(qr_ptr[d0 + 3]));
               st[pb] *= gt;
-              kv_sum4 += st[pb] * k_reg[pb];
+              {k_dot}
             }}
-            float kv_mem = (kv_sum4.x + kv_sum4.y) + (kv_sum4.z + kv_sum4.w);
+            float kv_mem = {k_tree};
             kv_mem += simd_shuffle_xor(kv_mem, 1);
             kv_mem += simd_shuffle_xor(kv_mem, 2);
             kv_mem += simd_shuffle_xor(kv_mem, 4);
 
             float delta = (v_val - kv_mem) * bt;
 
-            float4 out_sum4 = float4(0.0f);
+            {dot_type} out_sum4{"[4]" if eff_exact else ""}{dot_init};
             #pragma unroll
             for (int pb = 0; pb < kQuads; ++pb) {{
               st[pb] += k_reg[pb] * delta;
-              out_sum4 += st[pb] * q_reg[pb];
+              {q_dot}
             }}
-            float out_val = (out_sum4.x + out_sum4.y) + (out_sum4.z + out_sum4.w);
+            float out_val = {q_tree};
             out_val += simd_shuffle_xor(out_val, 1);
             out_val += simd_shuffle_xor(out_val, 2);
             out_val += simd_shuffle_xor(out_val, 4);
@@ -1108,7 +1237,7 @@ def _get_gdn_slot_kernel(*, state: str) -> Any:
         output_names=output_names,
         source=source,
     )
-    _GDN_SLOT_KERNELS[state] = kern
+    _GDN_SLOT_KERNELS[cache_key] = kern
     return kern
 
 
@@ -1481,6 +1610,8 @@ def gdn_delta_update_slot_indexed(
     state_mode: str = "int8_blk32",
     apple10_nax: bool | None = None,
     use_kernel: bool = True,
+    valid_lengths: mx.array | Sequence[int] | None = None,
+    exact_order: bool = False,
 ) -> tuple[mx.array, mx.array | tuple[mx.array, ...]]:
     """Zero-copy slot-indexed `GdnDecodeShared` reading `[slot_ids]` with Apple10 `B=1,T>1` native crossover."""
     mode = normalize_gdn_state_mode(state_mode)
@@ -1499,6 +1630,16 @@ def gdn_delta_update_slot_indexed(
     blk32 = mode in GDN_BLK32_STATE_MODES
     ef4 = mode == "int8_ef4"
 
+    v_lens: mx.array | None = None
+    if valid_lengths is not None:
+        v_lens = (
+            valid_lengths.astype(mx.int32)
+            if isinstance(valid_lengths, mx.array)
+            else mx.array(valid_lengths, dtype=mx.int32)
+        )
+        if v_lens.ndim != 1 or int(v_lens.shape[0]) != b_act:
+            raise ValueError(f"valid_lengths must have shape ({b_act},), got {v_lens.shape}")
+
     if t_len == 0 or b_act == 0:
         return mx.zeros((b_act, t_len, hv, dv), dtype=in_dtype), _state_for_mode(b_act, hv, dv, dk, None, mode)
 
@@ -1514,6 +1655,8 @@ def gdn_delta_update_slot_indexed(
     native_b1_tgt1 = bool(
         b_act == 1
         and t_len > 1
+        and v_lens is None
+        and not exact_order
         and is_nax
         and mx.metal.is_available()
         and mx.default_device().type == mx.DeviceType.gpu
@@ -1536,26 +1679,40 @@ def gdn_delta_update_slot_indexed(
         and g_f32.ndim == 3
     )
     if not metal_ok:
-        return gated_delta_update_fallback(
+        orig_state = _slot_state()
+        t_mask = None if v_lens is None else (mx.arange(t_len, dtype=mx.int32)[None, :] < v_lens[:, None])
+        y_fb, st_fb = gated_delta_update_fallback(
             q,
             k_in,
             v_in,
             g_f32,
             beta,
-            _slot_state(),
+            orig_state,
+            t_mask,
             state_mode=mode,
         )
+        if v_lens is not None and orig_state is not None:
+            nz = (v_lens > 0)[:, None, None, None]
+            if isinstance(st_fb, tuple) and isinstance(orig_state, tuple) and len(st_fb) == len(orig_state):
+                st_fb = tuple(mx.where(nz, new_p, old_p) for new_p, old_p in zip(st_fb, orig_state))
+            elif not isinstance(st_fb, tuple) and not isinstance(orig_state, tuple):
+                st_fb = mx.where(nz, st_fb, orig_state.astype(st_fb.dtype))
+        return y_fb, st_fb
 
     tile_rows = _select_tile_rows(t_len, dk, in_dtype)
     t_arr = _get_t_len_arr(t_len)
+    masked = v_lens is not None
 
     if blk32:
         if codes_pool is None or scales_pool is None or (ef4 and ef_pool is None):
             raise ValueError(f"codes_pool, scales_pool{' and ef_pool' if ef4 else ''} are required for {mode} slot update")
         pools = [codes_pool, scales_pool] + ([ef_pool] if ef4 else [])
-        kern = _get_gdn_slot_kernel(state="i8_ef4" if ef4 else "i8")
+        kern = _get_gdn_slot_kernel(state="i8_ef4" if ef4 else "i8", masked=masked)
+        inputs: list[Any] = [q, k_in, v_in, g_f32, beta, *pools, slot_idx, t_arr]
+        if v_lens is not None:
+            inputs.append(v_lens)
         outs = kern(
-            inputs=[q, k_in, v_in, g_f32, beta, *pools, slot_idx, t_arr],
+            inputs=inputs,
             template=[
                 ("InT", in_dtype),
                 ("Dk", dk),
@@ -1577,9 +1734,12 @@ def gdn_delta_update_slot_indexed(
     st_dt = mx.bfloat16 if mode == "bf16" else mx.float32
     if state_pool.dtype != st_dt:
         state_pool = state_pool.astype(st_dt)
-    kern = _get_gdn_slot_kernel(state="dense")
+    kern = _get_gdn_slot_kernel(state="dense", masked=masked, exact_order=bool(exact_order and dk == 128))
+    dense_inputs: list[Any] = [q, k_in, v_in, g_f32, beta, state_pool, slot_idx, t_arr]
+    if v_lens is not None:
+        dense_inputs.append(v_lens)
     y_out, st_out = kern(  # guard: allow-fp32
-        inputs=[q, k_in, v_in, g_f32, beta, state_pool, slot_idx, t_arr],
+        inputs=dense_inputs,
         template=[
             ("InT", in_dtype),
             ("StT", st_dt),
