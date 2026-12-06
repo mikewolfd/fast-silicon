@@ -115,7 +115,7 @@ The following measurements come from the M4 Pro. Use them to choose candidates f
 | **Vocab Pruning** | Corpus-exact (`52K/262K` `-39%` weights, `0` miss) | Byte-safe tied (`150,786`, `-42%` embed/head/`PLE`) | Untied output-only (`131,072` `-34.8%` `lm_head`, keeps full `201K` input!) |
 | **Activation Dtype** | `FP16` (protect L2-pool in `FP32`) | **Forced `BF16`** (L13 hits `215K > 65,504` `FP16` overflow!) | **`FP16` core + `BF16` residuals** (safe for `43K` residual outliers + `2×` `half` ALU) |
 | **MLP Dispatch Pattern** | Packed `MPP` w/ bias+GELU/res fusion | `16<=M<=64`: `MPP_pad32 gate_up` + `MLX down`; Prefill `MPP` only when `M>=2048` | Single-launch **Hot-`MPP` + Cold-`QMV`** (power-law expert skew) + `gather_qmm(sorted_indices=True)` |
-| **Scheduler Sweet Spot** | FFD bucketed packing (`S<=512`, `96%` fill) | Continuous Rolling `B_slots=128..256` (`swa_ring_cap=512`, raised to `1024` by the tail drain; `refill_min=32`) + `EarlyExit` `ff` drains on the batched linears, the tail drain on by default (dead-ends registry: M4 Pro rolling with refills owed) | Amortize experts via real micro-batches (`B=8..64+`); watch sustained thermal + refill correctness |
+| **Scheduler Sweet Spot** | FFD bucketed packing (`S<=512`, `96%` fill) | Continuous Rolling `B_slots=128..256` (`swa_ring_cap=512`, raised to `1024` by fixed batched tail drain; `refill_min=min(32, B_slots // 4)`) + `EarlyExit` `ff` drains (`exact=False`) | Amortize experts via real micro-batches (`B=4` on `24 GB` `<=15.5 GiB` resident `256E` MoE; `B=8..64+` on `48 GB+`); watch sustained thermal + refill correctness |
 
 ### CoreAI (`macOS 27.2+`) & `CoreAI-Opt` vs. Custom MLX+CoreML Pipelines
 
