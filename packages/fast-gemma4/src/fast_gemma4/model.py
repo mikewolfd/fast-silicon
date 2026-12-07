@@ -1028,6 +1028,148 @@ def _compute_previous_kvs(layer_types: Sequence[str], num_kv_shared: int) -> lis
     return prev
 
 
+class _SplitQuantizedEmbedding(nn.Module):
+    """Asymmetric GPU-resident split PLE table (`L0..split-1` I8-g64 + `Lsplit..end` Q3/Q4-g64, `fs-ih24`).
+
+    Saves 500-660 MiB vs uniform INT8 (2.74-2.90 GiB vs BF16 on Gemma-4-E2B) while keeping
+    EarlyExit14 (`L0..first_kv_shared-2`) strictly inside the high-precision head slice with
+    zero CPU syncs and zero `np.memmap` SSD page faults.
+    """
+
+    def __init__(self, head: nn.QuantizedEmbedding, tail: nn.QuantizedEmbedding, *, head_cols: int) -> None:
+        super().__init__()
+        self.head = head
+        self.tail = tail
+        self.head_cols = int(head_cols)
+
+    def __call__(self, toks: mx.array) -> mx.array:
+        return mx.concatenate([self.head(toks), self.tail(toks)], axis=-1)
+
+    def call_prefix(self, toks: mx.array, n_cols: int) -> mx.array:
+        n_c = int(n_cols)
+        if n_c <= self.head_cols:
+            gs = int(self.head.group_size)
+            if n_c % gs == 0:
+                g_cnt = n_c // gs
+                w_cols = (int(self.head.weight.shape[1]) * g_cnt) // int(self.head.scales.shape[1])
+                b_sub = self.head.biases[toks][..., :g_cnt] if self.head.biases is not None else None
+                return mx.dequantize(
+                    self.head.weight[toks][..., :w_cols],
+                    scales=self.head.scales[toks][..., :g_cnt],
+                    biases=b_sub,
+                    group_size=gs,
+                    bits=self.head.bits,
+                    mode=self.head.mode,
+                )
+            return self.head(toks)[..., :n_c]
+        return self(toks)[..., :n_c]
+
+    def dequantize_prefix_f16(self, n_cols: int, scale: mx.array) -> mx.array:
+        n_c = int(n_cols)
+        if n_c <= self.head_cols:
+            gs = int(self.head.group_size)
+            g_cnt = n_c // gs
+            w_cols = (int(self.head.weight.shape[1]) * g_cnt) // int(self.head.scales.shape[1])
+            b_sub = self.head.biases[:, :g_cnt] if self.head.biases is not None else None
+            return (
+                mx.dequantize(
+                    self.head.weight[:, :w_cols],
+                    scales=self.head.scales[:, :g_cnt],
+                    biases=b_sub,
+                    group_size=gs,
+                    bits=self.head.bits,
+                    mode=self.head.mode,
+                )
+                * scale
+            ).astype(mx.float16)
+        full = mx.concatenate(
+            [
+                mx.dequantize(
+                    self.head.weight,
+                    self.head.scales,
+                    self.head.biases,
+                    group_size=self.head.group_size,
+                    bits=self.head.bits,
+                    mode=self.head.mode,
+                ),
+                mx.dequantize(
+                    self.tail.weight,
+                    self.tail.scales,
+                    self.tail.biases,
+                    group_size=self.tail.group_size,
+                    bits=self.tail.bits,
+                    mode=self.tail.mode,
+                ),
+            ],
+            axis=-1,
+        )
+        return (full[:, :n_c] * scale).astype(mx.float16)
+
+
+def _build_split_ple_from_raw(
+    raw: dict[str, mx.array],
+    ple_prefix: str,
+    qcfg: dict[str, Any],
+    act_dtype: mx.Dtype,
+    *,
+    split_cols: int,
+    total_cols: int,
+    head_bits: int = 8,
+    tail_bits: int = 4,
+    group_size: int = 64,
+    chunk_rows: int = 16384,
+) -> _SplitQuantizedEmbedding:
+    """Chunk-quantize an existing inline PLE table into GPU-resident `_SplitQuantizedEmbedding`."""
+    w_key = f"{ple_prefix}.weight"
+    s_key = f"{ple_prefix}.scales"
+    b_key = f"{ple_prefix}.biases"
+    has_scales = s_key in raw
+    src_bits, src_gs, src_mode = (
+        _resolve_quant_spec(raw, ple_prefix, qcfg, expected_in_f=total_cols) if has_scales else (0, 0, "")
+    )
+    vocab_rows = int(raw[w_key].shape[0])
+    tail_cols = total_cols - split_cols
+
+    hw_parts: list[mx.array] = []
+    hs_parts: list[mx.array] = []
+    hb_parts: list[mx.array] = []
+    tw_parts: list[mx.array] = []
+    ts_parts: list[mx.array] = []
+    tb_parts: list[mx.array] = []
+
+    for r0 in range(0, vocab_rows, chunk_rows):
+        r1 = min(vocab_rows, r0 + chunk_rows)
+        if has_scales:
+            sc_c = _cast_quant_scales(raw[s_key][r0:r1], src_mode, act_dtype)
+            bi_c = raw[b_key][r0:r1].astype(act_dtype) if b_key in raw else None
+            row_c = mx.dequantize(
+                raw[w_key][r0:r1], sc_c, bi_c, group_size=src_gs, bits=src_bits, mode=src_mode
+            ).astype(act_dtype)
+        else:
+            row_c = raw[w_key][r0:r1].astype(act_dtype)
+        hw, hs, hb = mx.quantize(row_c[:, :split_cols], group_size=group_size, bits=head_bits, mode="affine")
+        tw, ts, tb = mx.quantize(row_c[:, split_cols:], group_size=group_size, bits=tail_bits, mode="affine")
+        mx.eval(hw, hs, hb, tw, ts, tb)  # guard: allow-eval
+        hw_parts.append(hw)
+        hs_parts.append(hs)
+        hb_parts.append(hb)
+        tw_parts.append(tw)
+        ts_parts.append(ts)
+        tb_parts.append(tb)
+
+    head_emb = nn.QuantizedEmbedding(vocab_rows, split_cols, group_size=group_size, bits=head_bits, mode="affine")
+    head_emb.weight = mx.concatenate(hw_parts, axis=0)
+    head_emb.scales = mx.concatenate(hs_parts, axis=0)
+    head_emb.biases = mx.concatenate(hb_parts, axis=0)
+
+    tail_emb = nn.QuantizedEmbedding(vocab_rows, tail_cols, group_size=group_size, bits=tail_bits, mode="affine")
+    tail_emb.weight = mx.concatenate(tw_parts, axis=0)
+    tail_emb.scales = mx.concatenate(ts_parts, axis=0)
+    tail_emb.biases = mx.concatenate(tb_parts, axis=0)
+    mx.eval(head_emb.parameters(), tail_emb.parameters())  # guard: allow-eval
+    return _SplitQuantizedEmbedding(head_emb, tail_emb, head_cols=split_cols)
+
+
 class FastGemma4Model:
     """
     Standalone hardware-limit Gemma-4 E2B/E4B/12B/26B-A4B/31B runner for Apple Silicon (M4 / M5+):
@@ -1053,6 +1195,7 @@ class FastGemma4Model:
         kv_i8: bool | str = "auto",
         ple_mmap: bool | str = "auto",
         ple_profile: str = "auto",
+        ple_asym_bits: int | None = None,
         vec4_reduce: bool = True,
         mpp_m32_cutoff: int = 96,
         use_fused_softcap_argmax: bool = True,
@@ -1069,6 +1212,8 @@ class FastGemma4Model:
         ple_profile_norm = str(ple_profile or "auto").strip().lower()
         if ple_profile_norm not in ("auto", "interactive", "throughput"):
             raise ValueError(f"Unsupported ple_profile={ple_profile!r}")
+        if ple_asym_bits is not None and int(ple_asym_bits) not in (3, 4):
+            raise ValueError(f"Unsupported ple_asym_bits={ple_asym_bits!r}; expected None, 3, or 4")
         if vocab_out is not None and int(vocab_out) <= 0:
             raise ValueError(f"vocab_out must be a positive integer (or None), got {vocab_out!r}")
 
@@ -1099,7 +1244,10 @@ class FastGemma4Model:
             self.kv_i8 = False
         self.ple_mmap_requested: bool | str = ple_mmap if isinstance(ple_mmap, bool) else "auto"
         self.ple_profile = ple_profile_norm
+        self.ple_asym_bits: int | None = int(ple_asym_bits) if ple_asym_bits is not None else None
         self.ple_mmap_enabled = False
+        self._ple_mmap_scale_mode = "per_row_fp16"
+        self._ple_mmap_group_size = 0
         self.vec4_reduce = bool(vec4_reduce)
         self.mpp_m32_cutoff = int(mpp_m32_cutoff)
         self.use_fused_softcap_argmax = bool(use_fused_softcap_argmax)
@@ -1215,21 +1363,58 @@ class FastGemma4Model:
             ple_w_key = f"{ple_prefix}.weight"
             ple_s_key = f"{ple_prefix}.scales"
             ple_b_key = f"{ple_prefix}.biases"
+            ple_head_prefix = f"{ple_prefix}_head"
+            ple_tail_prefix = f"{ple_prefix}_tail"
+            has_split_ple = f"{ple_head_prefix}.weight" in raw and f"{ple_tail_prefix}.weight" in raw
             has_ckpt_sidecar = ckpt_sidecar_json.is_file()
             has_inline_ple = ple_w_key in raw
             ple_nbytes = sum(int(raw[k].nbytes) for k in (ple_w_key, ple_s_key, ple_b_key) if k in raw)
-            use_ple_mmap = should_use_ple_mmap(
-                ple_mmap=self.ple_mmap_requested,
-                ple_dim=self.ple_dim,
-                has_sidecar=has_ckpt_sidecar,
-                has_inline_ple_weight=has_inline_ple,
-                host_ram_gib=self._host_ram_gib,
-                hidden_size=self.hidden_size,
-                num_layers=self.num_layers,
-                ple_nbytes=ple_nbytes,
-                profile=self.ple_profile,
+            use_ple_mmap = (
+                False
+                if (has_split_ple or self.ple_asym_bits is not None)
+                else should_use_ple_mmap(
+                    ple_mmap=self.ple_mmap_requested,
+                    ple_dim=self.ple_dim,
+                    has_sidecar=has_ckpt_sidecar,
+                    has_inline_ple_weight=has_inline_ple,
+                    host_ram_gib=self._host_ram_gib,
+                    hidden_size=self.hidden_size,
+                    num_layers=self.num_layers,
+                    ple_nbytes=ple_nbytes,
+                    profile=self.ple_profile,
+                )
             )
-            if use_ple_mmap:
+            if has_split_ple:
+                ple_split_cfg = cfg.get("ple_split") if isinstance(cfg.get("ple_split"), dict) else {}
+                split_layer = int(ple_split_cfg.get("split_layer", self.first_kv_shared))
+                head_cols = split_layer * self.ple_dim
+                tail_cols = (self.num_layers - split_layer) * self.ple_dim
+                head_emb = _load_qembedding(
+                    raw, ple_head_prefix, qcfg, self.act_dtype, expected_in_f=head_cols, auto_qat_q4_0=auto_qat_q4_0
+                )
+                tail_emb = _load_qembedding(
+                    raw, ple_tail_prefix, qcfg, self.act_dtype, expected_in_f=tail_cols, auto_qat_q4_0=auto_qat_q4_0
+                )
+                assert isinstance(head_emb, nn.QuantizedEmbedding) and isinstance(tail_emb, nn.QuantizedEmbedding)
+                self.embed_tokens_per_layer = _SplitQuantizedEmbedding(head_emb, tail_emb, head_cols=head_cols)
+                self.ple_asym_bits = int(tail_emb.bits)
+            elif self.ple_asym_bits is not None and has_inline_ple and 0 < self.first_kv_shared < self.num_layers:
+                split_cols = self.first_kv_shared * self.ple_dim
+                total_cols = self.num_layers * self.ple_dim
+                self.embed_tokens_per_layer = _build_split_ple_from_raw(
+                    raw,
+                    ple_prefix,
+                    qcfg,
+                    self.act_dtype,
+                    split_cols=split_cols,
+                    total_cols=total_cols,
+                    head_bits=8,
+                    tail_bits=self.ple_asym_bits,
+                    group_size=64,
+                )
+                for _pk in (ple_w_key, ple_s_key, ple_b_key):
+                    raw.pop(_pk, None)
+            elif use_ple_mmap:
                 sidecar_json = self._resolve_or_build_ple_sidecar_json(
                     ckpt_sidecar_json=ckpt_sidecar_json,
                     has_ckpt_sidecar=has_ckpt_sidecar,
@@ -1242,6 +1427,14 @@ class FastGemma4Model:
                 sidecar_dir = sidecar_json.parent
                 sc_meta = json.loads(sidecar_json.read_text(encoding="utf-8"))
                 sc_shape = tuple(int(x) for x in sc_meta["shape"])
+                sc_mode = str(sc_meta.get("scale_mode", "per_row_fp16"))
+                sc_gs = int(sc_meta.get("group_size", 64 if sc_mode == "g64_sym_fp16" else 0))
+                if sc_mode == "g64_sym_fp16" and sc_gs > 0:
+                    sc_scales_shape = tuple(int(x) for x in sc_meta.get("scales_shape", [sc_shape[0], sc_shape[1] // sc_gs]))
+                else:
+                    sc_mode = "per_row_fp16"
+                    sc_gs = 0
+                    sc_scales_shape = (sc_shape[0],)
                 self._ple_mmap_i8 = np.memmap(
                     sidecar_dir / str(sc_meta["data_file"]),
                     dtype=np.int8,
@@ -1252,8 +1445,10 @@ class FastGemma4Model:
                     sidecar_dir / str(sc_meta["scales_file"]),
                     dtype=np.float16,
                     mode="r",
-                    shape=(sc_shape[0],),
+                    shape=sc_scales_shape,
                 )
+                self._ple_mmap_scale_mode = sc_mode
+                self._ple_mmap_group_size = sc_gs
                 self.ple_mmap_enabled = True
             else:
                 self.embed_tokens_per_layer = _load_qembedding(
@@ -1685,8 +1880,16 @@ class FastGemma4Model:
         data_name = "embed_tokens_per_layer_i8.bin"
         scales_name = "embed_tokens_per_layer_scales.bin"
         json_name = "embed_tokens_per_layer_i8.json"
+        gs_sidecar = 64
+        use_g64 = total_cols % gs_sidecar == 0
+        n_groups = total_cols // gs_sidecar if use_g64 else 1
         mm_data = np.memmap(dst_dir / data_name, dtype=np.int8, mode="w+", shape=(vocab_rows, total_cols))
-        mm_scales = np.memmap(dst_dir / scales_name, dtype=np.float16, mode="w+", shape=(vocab_rows,))
+        mm_scales = np.memmap(
+            dst_dir / scales_name,
+            dtype=np.float16,
+            mode="w+",
+            shape=((vocab_rows, n_groups) if use_g64 else (vocab_rows,)),
+        )
         try:
             for r0 in range(0, vocab_rows, chunk_rows):
                 r1 = min(vocab_rows, r0 + chunk_rows)
@@ -1695,29 +1898,41 @@ class FastGemma4Model:
                     bi_c = raw[ple_b_key][r0:r1].astype(self.act_dtype) if ple_b_key in raw else None
                     f32_c = mx.dequantize(
                         raw[ple_w_key][r0:r1], sc_c, bi_c, group_size=gs, bits=bits, mode=mode
-                    ).astype(mx.float32)
+                    ).astype(mx.float32)  # guard: allow-fp32
                 else:
-                    f32_c = raw[ple_w_key][r0:r1].astype(mx.float32)
-                row_max_c = mx.max(mx.abs(f32_c), axis=1)
-                sc_f16_c = mx.maximum(row_max_c / 127.0, 1e-6).astype(mx.float16)
-                q_i8_c = mx.clip(mx.round(f32_c / sc_f16_c.astype(mx.float32)[:, None]), -127.0, 127.0).astype(
-                    mx.int8
-                )
-                mm_data[r0:r1] = np.asarray(q_i8_c, dtype=np.int8)
-                mm_scales[r0:r1] = np.asarray(sc_f16_c, dtype=np.float16)
+                    f32_c = raw[ple_w_key][r0:r1].astype(mx.float32)  # guard: allow-fp32
+                if use_g64:
+                    f32_g = f32_c.reshape(r1 - r0, n_groups, gs_sidecar)
+                    sc_f16_c = mx.maximum(mx.max(mx.abs(f32_g), axis=2) / 127.0, 1e-6).astype(mx.float16)
+                    q_i8_c = mx.clip(
+                        mx.round(f32_g / sc_f16_c.astype(mx.float32)[:, :, None]), -127.0, 127.0  # guard: allow-fp32
+                    ).astype(mx.int8).reshape(r1 - r0, total_cols)
+                    mm_data[r0:r1] = np.asarray(q_i8_c, dtype=np.int8)
+                    mm_scales[r0:r1] = np.asarray(sc_f16_c, dtype=np.float16)
+                else:
+                    row_max_c = mx.max(mx.abs(f32_c), axis=1)
+                    sc_f16_c = mx.maximum(row_max_c / 127.0, 1e-6).astype(mx.float16)
+                    q_i8_c = mx.clip(
+                        mx.round(f32_c / sc_f16_c.astype(mx.float32)[:, None]), -127.0, 127.0  # guard: allow-fp32
+                    ).astype(mx.int8)
+                    mm_data[r0:r1] = np.asarray(q_i8_c, dtype=np.int8)
+                    mm_scales[r0:r1] = np.asarray(sc_f16_c, dtype=np.float16)
             mm_data.flush()
             mm_scales.flush()
         finally:
             del mm_data, mm_scales
 
-        meta = {
+        meta: dict[str, Any] = {
             "shape": [vocab_rows, total_cols],
             "dtype": "int8",
             "data_file": data_name,
             "scales_file": scales_name,
             "scales_dtype": "float16",
-            "scale_mode": "per_row_fp16",
+            "scales_shape": ([vocab_rows, n_groups] if use_g64 else [vocab_rows]),
+            "scale_mode": ("g64_sym_fp16" if use_g64 else "per_row_fp16"),
         }
+        if use_g64:
+            meta["group_size"] = gs_sidecar
         out_json = dst_dir / json_name
         out_json.write_text(json.dumps(meta, indent=2), encoding="utf-8")
         return out_json
@@ -1742,6 +1957,7 @@ class FastGemma4Model:
         vocab_rows = int(raw[ple_w_key].shape[0])
         total_cols = int(self.num_layers * self.ple_dim)
         expected_shape = [vocab_rows, total_cols]
+        expected_scale_mode = "g64_sym_fp16" if total_cols % 64 == 0 else "per_row_fp16"
         cache_dir = self.paths.home / "ple_sidecars" / self.paths.checkpoint_ane_key(self.model_dir)
         cache_json = cache_dir / "embed_tokens_per_layer_i8.json"
         if cache_json.is_file():
@@ -1749,6 +1965,7 @@ class FastGemma4Model:
                 sc_meta = json.loads(cache_json.read_text(encoding="utf-8"))
                 if (
                     list(sc_meta.get("shape", [])) == expected_shape
+                    and str(sc_meta.get("scale_mode", "per_row_fp16")) == expected_scale_mode
                     and (cache_dir / str(sc_meta["data_file"])).is_file()
                     and (cache_dir / str(sc_meta["scales_file"])).is_file()
                 ):
@@ -1845,6 +2062,13 @@ class FastGemma4Model:
         mx.eval(toks)
         toks_np = np.asarray(toks, dtype=np.int32)
         rows_i8 = np.ascontiguousarray(self._ple_mmap_i8[toks_np][..., :n_cols])
+        gs = int(getattr(self, "_ple_mmap_group_size", 0))
+        if getattr(self, "_ple_mmap_scale_mode", "per_row_fp16") == "g64_sym_fp16" and gs > 0 and n_cols % gs == 0:
+            n_g = n_cols // gs
+            rows_sc = np.ascontiguousarray(self._ple_mmap_scales[toks_np][..., :n_g])
+            i8_g = mx.array(rows_i8).astype(self.act_dtype).reshape(*toks.shape, n_g, gs)
+            sc_g = mx.array(rows_sc).astype(self.act_dtype)[..., None]
+            return ((i8_g * sc_g).reshape(*toks.shape, n_cols)) * self.embed_tokens_per_layer_scale
         rows_sc = np.ascontiguousarray(self._ple_mmap_scales[toks_np])
         return (
             mx.array(rows_i8).astype(self.act_dtype) * mx.array(rows_sc).astype(self.act_dtype)[..., None]
@@ -1886,7 +2110,9 @@ class FastGemma4Model:
         else:
             etpl = self.embed_tokens_per_layer
             assert etpl is not None
-            if self._etpl_14_groups > 0:
+            if isinstance(etpl, _SplitQuantizedEmbedding):
+                pli_tok = etpl.call_prefix(toks, n_cols) * self.embed_tokens_per_layer_scale
+            elif self._etpl_14_groups > 0:
                 w_sub = etpl.weight[toks][..., : self._etpl_14_wcols]
                 s_sub = etpl.scales[toks][..., : self._etpl_14_groups]
                 b_sub = etpl.biases[toks][..., : self._etpl_14_groups] if etpl.biases is not None else None
@@ -3998,14 +4224,25 @@ class FastGemma4Model:
             return np.array(w_emb, copy=True), np.zeros((int(w_emb.shape[0]), 0), dtype=np.float16)
         if getattr(self, "_ple_mmap_i8", None) is not None and getattr(self, "_ple_mmap_scales", None) is not None:
             sc = float(self.embed_tokens_per_layer_scale.item())
-            w_pli14_np = (
-                self._ple_mmap_i8[:, :n_pli_cols].astype(np.float32)
-                * self._ple_mmap_scales[:, None].astype(np.float32)
-                * sc
-            ).astype(np.float16)
+            gs = int(getattr(self, "_ple_mmap_group_size", 0))
+            if getattr(self, "_ple_mmap_scale_mode", "per_row_fp16") == "g64_sym_fp16" and gs > 0 and n_pli_cols % gs == 0:
+                n_g = n_pli_cols // gs
+                w_pli14_np = (
+                    self._ple_mmap_i8[:, :n_pli_cols].astype(np.float32).reshape(-1, n_g, gs)
+                    * self._ple_mmap_scales[:, :n_g, None].astype(np.float32)
+                    * sc
+                ).reshape(-1, n_pli_cols).astype(np.float16)
+            else:
+                w_pli14_np = (
+                    self._ple_mmap_i8[:, :n_pli_cols].astype(np.float32)
+                    * self._ple_mmap_scales[:, None].astype(np.float32)
+                    * sc
+                ).astype(np.float16)
             return np.array(w_emb, copy=True), np.ascontiguousarray(w_pli14_np)
         assert pli is not None
-        if isinstance(pli, nn.QuantizedEmbedding):
+        if isinstance(pli, _SplitQuantizedEmbedding):
+            w_pli14 = pli.dequantize_prefix_f16(n_pli_cols, self.embed_tokens_per_layer_scale)
+        elif isinstance(pli, nn.QuantizedEmbedding):
             pack_div = 32 // pli.bits
             w_words = n_pli_cols // pack_div
             g_cnt = n_pli_cols // pli.group_size
@@ -4144,7 +4381,9 @@ class FastGemma4Model:
             else:
                 etpl = self.embed_tokens_per_layer
                 assert etpl is not None
-                if self._etpl_14_groups > 0:
+                if isinstance(etpl, _SplitQuantizedEmbedding):
+                    pli_tok = etpl.call_prefix(ple_toks, n_cols) * self.embed_tokens_per_layer_scale
+                elif self._etpl_14_groups > 0:
                     w_sub = etpl.weight[ple_toks][..., : self._etpl_14_wcols]
                     s_sub = etpl.scales[ple_toks][..., : self._etpl_14_groups]
                     b_sub = etpl.biases[ple_toks][..., : self._etpl_14_groups] if etpl.biases is not None else None

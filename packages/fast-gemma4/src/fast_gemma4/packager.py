@@ -726,32 +726,107 @@ def dequantize_affine_8bit_u32(
     return dequantize_affine_u32(packed_u32, scales, biases, bits=8, group_size=group_size)
 
 
-def write_ple_int8_sidecar(dst_dir: Path, ple_f32: np.ndarray) -> str:
-    """Write clean-page mmap-ready symmetric INT8 `embed_tokens_per_layer` sidecar (`i8 + per-row fp16 scale`)."""
+def write_ple_int8_sidecar(
+    dst_dir: Path,
+    ple_f32: np.ndarray,
+    *,
+    scale_mode: str = "g64_sym_fp16",
+    group_size: int = DEFAULT_GROUP_SIZE,
+) -> str:
+    """Write clean-page mmap-ready symmetric INT8 `embed_tokens_per_layer` sidecar (`fs-ih24`).
+
+    Default `scale_mode="g64_sym_fp16"` stores one FP16 scale per `group_size=64` block
+    (`+3.1%` size on Gemma-4-E2B) to avoid the 42x Cat-4 JSON quote-outlier KL collapse of
+    single-scale `per_row_fp16`. Falls back to `per_row_fp16` when `total_ple_dim % group_size != 0`.
+    """
     if ple_f32.ndim != 2:
         raise ValueError(f"Expected 2D embed_tokens_per_layer matrix, got shape {ple_f32.shape}")
+    if scale_mode not in ("g64_sym_fp16", "per_row_fp16"):
+        raise ValueError(f"Unsupported PLE sidecar scale_mode={scale_mode!r}")
     vocab_rows, total_ple_dim = int(ple_f32.shape[0]), int(ple_f32.shape[1])
     arr = np.ascontiguousarray(ple_f32, dtype=np.float32)
-    amax = np.max(np.abs(arr), axis=1)
-    scales_f16 = np.maximum(amax / 127.0, 1e-6).astype(np.float16)
-    scales_f32 = np.maximum(scales_f16.astype(np.float32), 1e-8)
-    q_i8 = np.clip(np.rint(arr / scales_f32[:, None]), -127.0, 127.0).astype(np.int8)
+
+    eff_mode = scale_mode
+    eff_gs = int(group_size)
+    if eff_mode == "g64_sym_fp16" and (eff_gs <= 0 or total_ple_dim % eff_gs != 0):
+        eff_mode = "per_row_fp16"
+
+    if eff_mode == "g64_sym_fp16":
+        n_groups = total_ple_dim // eff_gs
+        arr_g = arr.reshape(vocab_rows, n_groups, eff_gs)
+        amax = np.max(np.abs(arr_g), axis=2)
+        scales_f16 = np.maximum(amax / 127.0, 1e-6).astype(np.float16)
+        scales_f32 = np.maximum(scales_f16.astype(np.float32), 1e-8)
+        q_i8 = np.clip(np.rint(arr_g / scales_f32[:, :, None]), -127.0, 127.0).astype(np.int8).reshape(
+            vocab_rows, total_ple_dim
+        )
+        scales_shape = [vocab_rows, n_groups]
+    else:
+        amax = np.max(np.abs(arr), axis=1)
+        scales_f16 = np.maximum(amax / 127.0, 1e-6).astype(np.float16)
+        scales_f32 = np.maximum(scales_f16.astype(np.float32), 1e-8)
+        q_i8 = np.clip(np.rint(arr / scales_f32[:, None]), -127.0, 127.0).astype(np.int8)
+        scales_shape = [vocab_rows]
 
     bin_name = "embed_tokens_per_layer_i8.bin"
     sc_name = "embed_tokens_per_layer_scales.bin"
     meta_name = "embed_tokens_per_layer_i8.json"
     (dst_dir / bin_name).write_bytes(q_i8.tobytes(order="C"))
     (dst_dir / sc_name).write_bytes(scales_f16.tobytes(order="C"))
-    meta_obj = {
+    meta_obj: dict[str, Any] = {
         "shape": [vocab_rows, total_ple_dim],
         "dtype": "int8",
         "data_file": bin_name,
         "scales_file": sc_name,
         "scales_dtype": "float16",
-        "scale_mode": "per_row_fp16",
+        "scales_shape": scales_shape,
+        "scale_mode": eff_mode,
     }
+    if eff_mode == "g64_sym_fp16":
+        meta_obj["group_size"] = eff_gs
     (dst_dir / meta_name).write_text(json.dumps(meta_obj, indent=2) + "\n", encoding="utf-8")
     return meta_name
+
+
+def pack_asymmetric_ple_tensors(
+    ple_key: str,
+    ple_tensor: RawTensor,
+    *,
+    split_cols: int,
+    head_bits: int = 8,
+    tail_bits: int = 4,
+    group_size: int = DEFAULT_GROUP_SIZE,
+) -> tuple[dict[str, RawTensor], dict[str, dict[str, int]]]:
+    """Split `embed_tokens_per_layer.weight` into `head` (`L0..split-1`, 8-bit) and `tail` (`Lsplit..end`, 3/4-bit)."""
+    if not ple_key.endswith(".weight"):
+        raise ValueError(f"Expected PLE .weight key, got {ple_key!r}")
+    if tail_bits not in (3, 4):
+        raise ValueError(f"Unsupported ple tail_bits={tail_bits}; expected 3 or 4")
+    prefix = ple_key[: -len(".weight")]
+    arr_f32 = ple_tensor.to_float32()
+    total_cols = int(arr_f32.shape[1])
+    if split_cols <= 0 or split_cols >= total_cols:
+        raise ValueError(f"split_cols={split_cols} must satisfy 0 < split_cols < {total_cols}")
+    if split_cols % group_size != 0 or (total_cols - split_cols) % group_size != 0:
+        raise ValueError(f"split_cols={split_cols} and tail={total_cols - split_cols} must be divisible by {group_size}")
+
+    hw, hs, hb = quantize_affine_bits_u32(arr_f32[:, :split_cols], bits=head_bits, group_size=group_size)
+    tw, ts, tb = quantize_affine_bits_u32(arr_f32[:, split_cols:], bits=tail_bits, group_size=group_size)
+    head_p = f"{prefix}_head"
+    tail_p = f"{prefix}_tail"
+    tensors = {
+        f"{head_p}.weight": hw,
+        f"{head_p}.scales": hs,
+        f"{head_p}.biases": hb,
+        f"{tail_p}.weight": tw,
+        f"{tail_p}.scales": ts,
+        f"{tail_p}.biases": tb,
+    }
+    meta = {
+        head_p: {"bits": int(head_bits), "group_size": int(group_size)},
+        tail_p: {"bits": int(tail_bits), "group_size": int(group_size)},
+    }
+    return tensors, meta
 
 
 # ---------------------------------------------------------------------------
@@ -1172,6 +1247,9 @@ def pack_checkpoint_dir(
     group_size: int | None = None,
     quant_mode: str = "auto",
     ple_sidecar_int8: bool = False,
+    ple_sidecar_scale_mode: str = "g64_sym_fp16",
+    ple_asym_tail_bits: int | None = None,
+    ple_split_layer: int | None = None,
     kept_old_ids: Sequence[int] | np.ndarray | None = None,
     vocab_remap_npz: str | Path | None = None,
     vocab_out: int | None = DEFAULT_KEPT_VOCAB_SIZE,
@@ -1185,6 +1263,8 @@ def pack_checkpoint_dir(
     gptq_sequential: bool = False,
     qep_alpha: float = 0.25,
     drq_beta: float = 0.0,
+    cal_prompts_json: str | Path | None = None,
+    prequantized_modules: Mapping[str, tuple[RawTensor, RawTensor, RawTensor, int]] | None = None,
 ) -> PackReport:
     """Stream-pack a safetensors checkpoint shard-by-shard with atomic staging & provenance manifest."""
     sdir = Path(src_dir)
@@ -1205,6 +1285,8 @@ def pack_checkpoint_dir(
     bits_override_arg: Mapping[str, int] | None = eff_bits_override if eff_bits_override else None
     if gptq_sequential and not (0.0 <= float(qep_alpha) <= 1.0):
         raise ValueError(f"qep_alpha must be in [0, 1], got {qep_alpha}")
+    if ple_asym_tail_bits is not None and int(ple_asym_tail_bits) not in (3, 4):
+        raise ValueError(f"ple_asym_tail_bits must be 3 or 4, got {ple_asym_tail_bits}")
 
     cfg_src = sdir / "config.json"
     cfg: dict[str, Any] | None = None
@@ -1213,6 +1295,45 @@ def pack_checkpoint_dir(
         cfg = json.loads(cfg_src.read_text(encoding="utf-8"))
         cfg_sha256 = _sha256_file(cfg_src)
         _validate_source_config(cfg, enable_quant=enable_quant)
+
+    # Resolve asymmetric PLE split layer dynamically from config (`first_kv_shared`) when requested
+    eff_ple_split_layer: int | None = None
+    eff_ple_dim: int = 0
+    if ple_asym_tail_bits is not None:
+        tcfg_src = cfg.get("text_config", cfg) if isinstance(cfg, dict) else {}
+        eff_ple_dim = int(tcfg_src.get("hidden_size_per_layer_input") or 256)
+        if ple_split_layer is not None:
+            eff_ple_split_layer = int(ple_split_layer)
+        else:
+            n_l_src = int(tcfg_src.get("num_hidden_layers") or 0)
+            n_shared_src = int(tcfg_src.get("num_kv_shared_layers") or 0)
+            if n_l_src > n_shared_src > 0:
+                eff_ple_split_layer = n_l_src - n_shared_src
+            else:
+                raise ValueError("ple_asym_tail_bits requires config num_hidden_layers/num_kv_shared_layers or explicit --ple-split-layer")
+
+    # End-to-end MixQuant/QEP sequential calibration runner (`fs-m8nv`): lazy MLX import ONLY on real checkpoints
+    eff_prequant: dict[str, tuple[RawTensor, RawTensor, RawTensor, int]] = dict(prequantized_modules or {})
+    gptq_seq_summary: dict[str, Any] | None = None
+    if (
+        gptq_sequential
+        and not eff_prequant
+        and gptq_hessians is None
+        and (sdir / "tokenizer.json").is_file()
+        and isinstance(cfg, dict)
+        and "num_hidden_layers" in cfg.get("text_config", cfg)
+    ):
+        from .gptq_calibrate import calibrate_gemma4_gptq_sequential, load_cal_prompts
+
+        eff_prequant, gptq_seq_summary = calibrate_gemma4_gptq_sequential(
+            sdir,
+            module_bits_override=bits_override_arg,
+            default_bits=3,
+            group_size=eff_gs,
+            qep_alpha=qep_alpha,
+            drq_beta=drq_beta,
+            prompts=load_cal_prompts(cal_prompts_json),
+        )
 
     # Pre-validate all kept headers before allocating staging artifacts
     hdr_meta = inspect_safetensors_headers(sdir)
@@ -1260,6 +1381,7 @@ def pack_checkpoint_dir(
         unquantized_other_keys: list[str] = []
         remapped_vocab_keys: list[str] = []
         ple_sidecar_meta_name: str | None = None
+        ple_split_meta: dict[str, int] | None = None
 
         merged_meta: dict[str, str] = {}
         part_files: list[tuple[str, list[str], int]] = []
@@ -1296,7 +1418,53 @@ def pack_checkpoint_dir(
 
                 if ple_sidecar_int8 and is_ple_table_key(k):
                     kept_keys.append(k)
-                    ple_sidecar_meta_name = write_ple_int8_sidecar(staging_dir, t.to_float32())
+                    ple_sidecar_meta_name = write_ple_int8_sidecar(
+                        staging_dir,
+                        t.to_float32(),
+                        scale_mode=ple_sidecar_scale_mode,
+                        group_size=eff_gs,
+                    )
+                    continue
+
+                if ple_asym_tail_bits is not None and eff_ple_split_layer is not None and is_ple_table_key(k):
+                    kept_keys.append(k)
+                    split_cols = int(eff_ple_split_layer) * int(eff_ple_dim)
+                    ple_tensors, ple_qmeta = pack_asymmetric_ple_tensors(
+                        k,
+                        t,
+                        split_cols=split_cols,
+                        head_bits=8,
+                        tail_bits=int(ple_asym_tail_bits),
+                        group_size=eff_gs,
+                    )
+                    for pm_k, pm_v in ple_qmeta.items():
+                        quantized_modules.append(pm_k)
+                        module_quant_meta[pm_k] = pm_v
+                    ple_split_meta = {
+                        "split_layer": int(eff_ple_split_layer),
+                        "head_bits": 8,
+                        "tail_bits": int(ple_asym_tail_bits),
+                        "group_size": int(eff_gs),
+                    }
+                    add_bytes = sum(vt.nbytes for vt in ple_tensors.values())
+                    if cur_shard and (cur_bytes + add_bytes) > max_shard_bytes:
+                        _flush_cur_shard()
+                    cur_shard.update(ple_tensors)
+                    cur_bytes += add_bytes
+                    continue
+
+                if k.endswith(".weight") and k[: -len(".weight")] in eff_prequant:
+                    kept_keys.append(k)
+                    mod_p = k[: -len(".weight")]
+                    pw, ps, pb, pbits = eff_prequant[mod_p]
+                    quantized_modules.append(mod_p)
+                    module_quant_meta[mod_p] = {"bits": int(pbits), "group_size": int(eff_gs)}
+                    item_map = {f"{mod_p}.weight": pw, f"{mod_p}.scales": ps, f"{mod_p}.biases": pb}
+                    add_bytes = sum(vt.nbytes for vt in item_map.values())
+                    if cur_shard and (cur_bytes + add_bytes) > max_shard_bytes:
+                        _flush_cur_shard()
+                    cur_shard.update(item_map)
+                    cur_bytes += add_bytes
                     continue
 
                 kept_keys.append(k)
@@ -1424,6 +1592,8 @@ def pack_checkpoint_dir(
                 cfg_out_obj.pop("quantization_config", None)
             if ple_sidecar_meta_name is not None:
                 cfg_out_obj["ple_sidecar"] = ple_sidecar_meta_name
+            if ple_split_meta is not None:
+                cfg_out_obj["ple_split"] = ple_split_meta
             if materialize_pruned_lm_head and not has_explicit_lm_head and remap_ids is not None:
                 cfg_out_obj["tie_word_embeddings"] = False
                 if isinstance(cfg_out_obj.get("text_config"), dict):
@@ -1461,9 +1631,12 @@ def pack_checkpoint_dir(
                 "mode": "affine" if enable_quant else None,
                 "keep_mlp_bf16": bool(eff_keep_mlp_bf16),
                 "ple_sidecar": ple_sidecar_meta_name,
+                "ple_sidecar_scale_mode": (ple_sidecar_scale_mode if ple_sidecar_meta_name is not None else None),
+                "ple_split": ple_split_meta,
                 "allocation_json": (str(allocation_json) if allocation_json is not None else None),
                 "module_bits_override_count": len(eff_bits_override),
                 "gptq_sequential": bool(gptq_sequential),
+                "gptq_sequential_summary": gptq_seq_summary,
                 "qep_alpha": float(qep_alpha) if gptq_sequential else 0.0,
                 "drq_beta": float(drq_beta),
                 "quantized_module_count": len(quantized_modules),
@@ -1548,6 +1721,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--qat-q4-0", action="store_true", help="Alias for --quant-mode qat_q4_0")
     parser.add_argument("--ple-sidecar-int8", action="store_true", help="Emit clean-page mmap INT8 embed_tokens_per_layer sidecar")
     parser.add_argument(
+        "--ple-sidecar-scale-mode",
+        choices=("g64_sym_fp16", "per_row_fp16"),
+        default="g64_sym_fp16",
+        help="INT8 PLE sidecar scale granularity (default: g64_sym_fp16, 42x lower Cat-4 KL than per_row_fp16)",
+    )
+    parser.add_argument(
+        "--ple-asym-tail-bits",
+        type=int,
+        choices=(3, 4),
+        default=None,
+        help="Split GPU-resident PLE into L0..(split-1) I8-g64 + L(split)..end Q3/Q4-g64 (saves 500-660 MiB vs INT8)",
+    )
+    parser.add_argument(
+        "--ple-split-layer",
+        type=int,
+        default=None,
+        help="Override asymmetric PLE split layer (default: first_kv_shared from config.json)",
+    )
+    parser.add_argument(
         "--allocation-json",
         type=Path,
         default=None,
@@ -1556,7 +1748,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--gptq-sequential",
         action="store_true",
-        help="Enable MixQuant/QEP sequential quantized-upstream GPTQ propagation metadata/policy (fs-9q0e)",
+        help="Run MixQuant/QEP sequential quantized-upstream GPTQ propagation (fs-9q0e, fs-m8nv)",
+    )
+    parser.add_argument(
+        "--cal-prompts-json",
+        type=Path,
+        default=None,
+        help="Optional JSON/JSONL calibration prompts for --gptq-sequential (default: built-in 16-prompt 4-domain set)",
     )
     parser.add_argument(
         "--qep-alpha",
@@ -1592,11 +1790,15 @@ def main(argv: list[str] | None = None) -> int:
         quantize_non_mlp_8bit=not args.no_quantize,
         quant_mode=eff_qmode,
         ple_sidecar_int8=args.ple_sidecar_int8,
+        ple_sidecar_scale_mode=args.ple_sidecar_scale_mode,
+        ple_asym_tail_bits=args.ple_asym_tail_bits,
+        ple_split_layer=args.ple_split_layer,
         vocab_remap_npz=args.vocab_remap_npz,
         vocab_out=None if args.no_vocab_remap else args.vocab_out,
         extra_files=args.extra_file,
         allocation_json=args.allocation_json,
         gptq_sequential=args.gptq_sequential,
+        cal_prompts_json=args.cal_prompts_json,
         qep_alpha=args.qep_alpha,
         drq_beta=args.drq_beta,
     )

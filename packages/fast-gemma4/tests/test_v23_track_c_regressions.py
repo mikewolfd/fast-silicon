@@ -545,3 +545,301 @@ def test_gemma4_cli_bounded_thinking_forwarding_and_json_reasoning_cpu(monkeypat
     out_obj = json.loads(capsys.readouterr().out)
     assert out_obj["text"] == "42"
     assert out_obj["reasoning"] == "computed cleanly"
+
+
+def test_speculative_loop_breaker_decode_fn_spares_structural_and_breaks_loops_cpu() -> None:
+    """Verify `decode_fn` wiring across `run_decode_batch`, `run_decode_prompt_lookup`, and `run_decode_rolling`."""
+    from types import SimpleNamespace
+    from fast_gemma4.speculative import _resolve_loop_decode_fn
+
+    # 1. All three speculative decode entrypoints expose optional `decode_fn=None`
+    for fn in (run_decode_batch, run_decode_prompt_lookup, run_decode_rolling):
+        sig = inspect.signature(fn)
+        assert "decode_fn" in sig.parameters
+        assert sig.parameters["decode_fn"].default is None
+
+    # 2. _resolve_loop_decode_fn priority: explicit > model._decode_fn > model.tokenizer > grammar.tokenizer > per_doc_grammars
+    expl = lambda seq: f"explicit:{list(seq)}"
+    m_dec = SimpleNamespace(_decode_fn=lambda seq: f"model_dec:{list(seq)}")
+    m_tok = SimpleNamespace(tokenizer=SimpleNamespace(decode=lambda ids, skip_special_tokens=True: f"m_tok:{ids}"))
+    g_tok = SimpleNamespace(tokenizer=SimpleNamespace(decode=lambda ids, skip_special_tokens=True: f"g_tok:{ids}"))
+    assert _resolve_loop_decode_fn(expl, model=m_dec, grammar=g_tok) is expl
+    assert _resolve_loop_decode_fn(None, model=m_dec, grammar=g_tok)((1, 2)) == "model_dec:[1, 2]"
+    assert _resolve_loop_decode_fn(None, model=m_tok, grammar=g_tok)((1, 2)) == "m_tok:[1, 2]"
+    assert _resolve_loop_decode_fn(None, model=SimpleNamespace(), grammar=g_tok)((1, 2)) == "g_tok:[1, 2]"
+    assert _resolve_loop_decode_fn(None, model=SimpleNamespace(), per_doc_grammars=[None, g_tok])((1, 2)) == "g_tok:[1, 2]"
+    assert _resolve_loop_decode_fn(None, model=SimpleNamespace()) is None
+
+    vocab_n = 64
+    eos_id = 0
+    alt_tok = 60
+    tok_map: dict[int, str] = {
+        0: "",
+        10: "\\frac",
+        11: "{",
+        12: "1",
+        13: "}{",
+        14: "2}",
+        15: "3}",
+        16: "4}",
+        17: "5}",
+        18: "6}",
+        20: "|",
+        21: " a ",
+        22: " b ",
+        23: "1\n",
+        24: "2\n",
+        25: "3\n",
+        26: "4\n",
+        27: "5\n",
+        28: "<td>",
+        29: "v",
+        30: "</td>",
+        31: '"k"',
+        32: '": ',
+        33: '"v',
+        34: '"',
+        35: "if ",
+        36: "x",
+        37: " == ",
+        38: "return",
+        40: "the ",
+        41: "quick ",
+        42: "brown ",
+        43: "fox",
+        44: " one ",
+        45: " two ",
+        46: " three ",
+        47: " four ",
+        48: " five ",
+        alt_tok: " alt",
+    }
+
+    class _Tok:
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            _ = skip_special_tokens
+            assert isinstance(ids, list)
+            return "".join(tok_map.get(int(t), "") for t in ids)
+
+    dec_fn = lambda seq: _Tok().decode(list(seq))
+    benign_seqs = {
+        "latex": [10, 11, 12, 13, 14, 10, 11, 12, 13, 15, 10, 11, 12, 13, 16, 10, 11, 12, 13, 17, 10, 11, 12, 13, 18, eos_id],
+        "markdown": [20, 21, 20, 22, 23, 20, 21, 20, 22, 24, 20, 21, 20, 22, 25, 20, 21, 20, 22, 26, 20, 21, 20, 22, 27, eos_id],
+        "html": [28, 29, 30, 28, 23, 28, 29, 30, 28, 24, 28, 29, 30, 28, 25, 28, 29, 30, 28, 26, 28, 29, 30, 28, 27, eos_id],
+        "json": [31, 32, 33, 34, 23, 31, 32, 33, 34, 24, 31, 32, 33, 34, 25, 31, 32, 33, 34, 26, 31, 32, 33, 34, 27, eos_id],
+        "python": [35, 36, 37, 38, 23, 35, 36, 37, 38, 24, 35, 36, 37, 38, 25, 35, 36, 37, 38, 26, 35, 36, 37, 38, 27, eos_id],
+    }
+    prose_loop = [40, 41, 42, 43, 44, 40, 41, 42, 43, 45, 40, 41, 42, 43, 46, 40, 41, 42, 43, 47, 40, 41, 42, 43, 48, eos_id]
+    periodic_p1 = [40] * 8 + [eos_id]
+    periodic_p2 = [40, 41] * 4 + [40, eos_id]
+
+    def _row_lg(target_tok: int) -> np.ndarray:
+        row = np.full((vocab_n,), -20.0, dtype=np.float32)
+        row[target_tok] = 20.0
+        row[alt_tok] = 17.0  # margin +3.0 < 8.0 penalty
+        return row
+
+    class _BatchSeqModel:
+        vocab_size = vocab_n
+        new_to_old = np.arange(vocab_n, dtype=np.int32)
+        old_to_new = np.arange(vocab_n, dtype=np.int32)
+
+        def __init__(self, seq: list[int], *, attach_tokenizer: bool = False) -> None:
+            self._seq = seq
+            self._step = 1  # step 0 is init_lg
+            if attach_tokenizer:
+                self.tokenizer = _Tok()
+
+        def compact_cache(self, cache: dict, keep_rows: list[int]) -> dict:
+            return cache
+
+        def forward_step_ragged(self, toks_mx: mx.array, cache: dict, off_cur: mx.array, *, apply_softcap: bool = True, keep_from_col: int | None = None) -> mx.array:
+            _ = (cache, apply_softcap, keep_from_col)
+            l_q = int(toks_mx.shape[1])
+            base_gen_idx = int(np.asarray(off_cur[0]).item()) - 3  # init_off=4 -> gen idx 1 on first call
+            rows = []
+            for j in range(l_q):
+                idx = base_gen_idx + j
+                nxt = self._seq[idx] if 0 <= idx < len(self._seq) else eos_id
+                rows.append(_row_lg(nxt))
+            return mx.array(np.stack(rows, axis=0)[None, :, :], dtype=mx.float32)
+
+    class _RollSeqModel:
+        window_size = 512
+        kv_i8 = True
+        vocab_size = vocab_n
+        final_logit_softcap = None
+        new_to_old = np.arange(vocab_n, dtype=np.int32)
+        old_to_new = np.arange(vocab_n, dtype=np.int32)
+
+        def __init__(self, seq: list[int]) -> None:
+            self._seq = seq
+            self._step = 0
+            self._last_tok = eos_id
+
+        def make_slot_cache(self, prefix_kv, batch_size, doc_cap_full=128, swa_ring_cap=512, kv_i8=None):
+            return {
+                "batch_size": batch_size,
+                "l_sys": 0,
+                "k_sys": [],
+                "v_sys": [],
+                "swa_cap": swa_ring_cap,
+                "full_cap": doc_cap_full,
+                "kv_i8": True,
+                "layers": [],
+            }
+
+        def prefill_slots_lazy_lg(self, sub_sufs, target_slots, cache, **kw):
+            nxt = self._seq[0]
+            self._last_tok = nxt
+            self._step = 1
+            x = mx.full((1, 1, 4), float(nxt), dtype=mx.float32)
+            am = mx.array([nxt], dtype=mx.int32)
+            return x, am, [len(s) for s in sub_sufs]
+
+        def forward_decode_step_slot(self, toks, cache, off, slots, n_keep=1, return_logits=False):
+            nxt = self._seq[self._step] if self._step < len(self._seq) else eos_id
+            self._last_tok = nxt
+            self._step += 1
+            x = mx.full((1, 1, 4), float(nxt), dtype=mx.float32)
+            am = mx.array([nxt], dtype=mx.int32)
+            return x, am
+
+        def _apply_lm_head(self, x_fb: mx.array, apply_softcap: bool = True) -> mx.array:
+            _ = apply_softcap
+            t_idx = int(round(float(np.asarray(x_fb[0, 0, 0]).item())))
+            return mx.array(_row_lg(t_idx)[None, None, :], dtype=mx.float32)
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        # 3a. run_decode_batch (both explicit decode_fn and auto-resolved model.tokenizer)
+        for name, seq in benign_seqs.items():
+            init_lg = mx.array(_row_lg(seq[0])[None, None, :], dtype=mx.float32)
+            res = run_decode_batch(
+                _BatchSeqModel(seq),  # type: ignore[arg-type]
+                frozenset({eos_id}),
+                None,
+                init_lg,
+                mx.array([4], dtype=mx.int32),
+                {"swa_cap": 16, "l_sys": 0},
+                1,
+                max_tokens=len(seq),
+                temperature=0.0,
+                compact=False,
+                tail_handoff_b=0,
+                repeat_4gram_breaker=True,
+                decode_fn=dec_fn,
+            )
+            assert res["gen_toks"][0] == seq[:-1], f"run_decode_batch deflected benign {name}"
+
+        # Verify model.tokenizer auto-resolution when decode_fn=None
+        latex_seq = benign_seqs["latex"]
+        res_auto = run_decode_batch(
+            _BatchSeqModel(latex_seq, attach_tokenizer=True),  # type: ignore[arg-type]
+            frozenset({eos_id}),
+            None,
+            mx.array(_row_lg(latex_seq[0])[None, None, :], dtype=mx.float32),
+            mx.array([4], dtype=mx.int32),
+            {"swa_cap": 16, "l_sys": 0},
+            1,
+            max_tokens=len(latex_seq),
+            temperature=0.0,
+            compact=False,
+            tail_handoff_b=0,
+            repeat_4gram_breaker=True,
+        )
+        assert res_auto["gen_toks"][0] == latex_seq[:-1]
+
+        for name, seq in (("prose_4gram", prose_loop), ("periodic_p1", periodic_p1), ("periodic_p2", periodic_p2)):
+            res = run_decode_batch(
+                _BatchSeqModel(seq),  # type: ignore[arg-type]
+                frozenset({eos_id}),
+                None,
+                mx.array(_row_lg(seq[0])[None, None, :], dtype=mx.float32),
+                mx.array([4], dtype=mx.int32),
+                {"swa_cap": 16, "l_sys": 0},
+                1,
+                max_tokens=len(seq),
+                temperature=0.0,
+                compact=False,
+                tail_handoff_b=0,
+                repeat_4gram_breaker=True,
+                decode_fn=dec_fn,
+            )
+            assert alt_tok in res["gen_toks"][0], f"run_decode_batch missed loop {name}"
+
+        # 3b. run_decode_prompt_lookup (benign LaTeX/Markdown spared; prose/periodic broken)
+        for name in ("latex", "markdown"):
+            seq = benign_seqs[name]
+            res_pl = run_decode_prompt_lookup(
+                _BatchSeqModel(seq),  # type: ignore[arg-type]
+                frozenset({eos_id}),
+                None,
+                mx.array(_row_lg(seq[0])[None, None, :], dtype=mx.float32),
+                mx.array([4], dtype=mx.int32),
+                {"swa_cap": 16, "l_sys": 0},
+                [[1, 2, 3, 4]],
+                1,
+                max_tokens=len(seq),
+                draft_k=2,
+                enable_ff_jump=False,
+                repeat_4gram_breaker=True,
+                decode_fn=dec_fn,
+            )
+            assert res_pl["gen_toks"][0] == seq[:-1], f"run_decode_prompt_lookup deflected benign {name}"
+
+        for name, seq in (("prose_4gram", prose_loop), ("periodic_p1", periodic_p1)):
+            res_pl = run_decode_prompt_lookup(
+                _BatchSeqModel(seq),  # type: ignore[arg-type]
+                frozenset({eos_id}),
+                None,
+                mx.array(_row_lg(seq[0])[None, None, :], dtype=mx.float32),
+                mx.array([4], dtype=mx.int32),
+                {"swa_cap": 16, "l_sys": 0},
+                [[1, 2, 3, 4]],
+                1,
+                max_tokens=len(seq),
+                draft_k=2,
+                enable_ff_jump=False,
+                repeat_4gram_breaker=True,
+                decode_fn=dec_fn,
+            )
+            assert alt_tok in res_pl["gen_toks"][0], f"run_decode_prompt_lookup missed loop {name}"
+
+        # 3c. run_decode_rolling (benign LaTeX/Markdown/JSON/Python spared; prose/periodic broken)
+        for name in ("latex", "markdown", "json", "python"):
+            seq = benign_seqs[name]
+            res_roll = run_decode_rolling(
+                _RollSeqModel(seq),  # type: ignore[arg-type]
+                frozenset({eos_id}),
+                None,
+                {"l_sys": 0, "k_sys": [], "v_sys": []},
+                [[1, 2]],
+                max_tokens=len(seq),
+                b_slots=1,
+                swa_ring_cap=512,
+                temperature=0.0,
+                repeat_4gram_breaker=True,
+                decode_fn=dec_fn,
+            )
+            assert res_roll["gen_toks"][0] == seq[:-1], f"run_decode_rolling deflected benign {name}"
+
+        for name, seq in (("prose_4gram", prose_loop), ("periodic_p1", periodic_p1), ("periodic_p2", periodic_p2)):
+            res_roll = run_decode_rolling(
+                _RollSeqModel(seq),  # type: ignore[arg-type]
+                frozenset({eos_id}),
+                None,
+                {"l_sys": 0, "k_sys": [], "v_sys": []},
+                [[1, 2]],
+                max_tokens=len(seq),
+                b_slots=1,
+                swa_ring_cap=512,
+                temperature=0.0,
+                repeat_4gram_breaker=True,
+                decode_fn=dec_fn,
+            )
+            assert alt_tok in res_roll["gen_toks"][0], f"run_decode_rolling missed loop {name}"
+    finally:
+        mx.set_default_device(prev_dev)
+

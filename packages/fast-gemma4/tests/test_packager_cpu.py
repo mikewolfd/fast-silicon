@@ -742,3 +742,176 @@ def test_packager_allocation_json_and_gptq_sequential_cli_cpu(tmp_path: Path) ->
     assert np.all(np.isfinite(deq["language_model.model.layers.0.self_attn.q_proj.weight"]))
     assert np.all(np.isfinite(deq["language_model.model.layers.1.self_attn.q_proj.weight"]))
 
+
+def test_ple_sidecar_g64_sym_vs_per_row_and_backward_compat_cpu(tmp_path: Path) -> None:
+    """`fs-ih24`: g64_sym_fp16 sidecar defeats inter-layer spikes & FastGemma4Model reads both modes."""
+    import mlx.core as mx
+    from fast_gemma4.model import FastGemma4Model
+    from fast_gemma4.packager import write_ple_int8_sidecar
+
+    rng = np.random.default_rng(4242)
+    V, total_cols = 32, 256
+    ple = rng.normal(0.0, 0.05, (V, total_cols)).astype(np.float32)
+    # Inject a 10x single-group spike mimicking Cat-4 JSON quote tokens
+    ple[:, 0] = 2.5
+
+    d_row = tmp_path / "row"
+    d_g64 = tmp_path / "g64"
+    d_row.mkdir()
+    d_g64.mkdir()
+    m_row_name = write_ple_int8_sidecar(d_row, ple, scale_mode="per_row_fp16")
+    m_g64_name = write_ple_int8_sidecar(d_g64, ple, scale_mode="g64_sym_fp16", group_size=64)
+
+    meta_row = json.loads((d_row / m_row_name).read_text(encoding="utf-8"))
+    meta_g64 = json.loads((d_g64 / m_g64_name).read_text(encoding="utf-8"))
+    assert meta_row["scale_mode"] == "per_row_fp16"
+    assert meta_g64["scale_mode"] == "g64_sym_fp16"
+    assert meta_g64["scales_shape"] == [V, total_cols // 64]
+
+    # Reconstruct via FastGemma4Model._gather_mmap_ple_rows on both legacy per_row and new g64 modes
+    toks = mx.array([[0, 3, 7]], dtype=mx.int32)
+    errs: dict[str, float] = {}
+    for label, d_cur, meta in (("per_row", d_row, meta_row), ("g64", d_g64, meta_g64)):
+        stub = object.__new__(FastGemma4Model)
+        stub.act_dtype = mx.bfloat16
+        stub.embed_tokens_per_layer_scale = mx.array(1.0, dtype=mx.bfloat16)
+        stub._ple_mmap_i8 = np.memmap(d_cur / meta["data_file"], dtype=np.int8, mode="r", shape=tuple(meta["shape"]))
+        stub._ple_mmap_scales = np.memmap(
+            d_cur / meta["scales_file"], dtype=np.float16, mode="r", shape=tuple(meta["scales_shape"])
+        )
+        stub._ple_mmap_scale_mode = meta["scale_mode"]
+        stub._ple_mmap_group_size = int(meta.get("group_size", 0))
+        out = stub._gather_mmap_ple_rows(toks, total_cols)
+        mx.eval(out)
+        out_np = np.asarray(out.astype(mx.float32))[0]
+        ref_np = ple[[0, 3, 7]]
+        # Compare MSE on non-outlier groups (cols 64..256)
+        errs[label] = float(np.mean((out_np[:, 64:] - ref_np[:, 64:]) ** 2))
+        # Also verify EarlyExit prefix slice (`n_cols = 128`)
+        sub = stub._gather_mmap_ple_rows(toks, 128)
+        mx.eval(sub)
+        assert sub.shape == (1, 3, 128)
+    assert errs["g64"] < errs["per_row"] * 0.05
+
+
+def test_asymmetric_split_ple_packager_and_split_embedding_cpu(tmp_path: Path) -> None:
+    """`fs-ih24`: --ple-asym-tail-bits splits PLE dynamically at first_kv_shared and round-trips cleanly."""
+    import mlx.core as mx
+    import mlx.nn as nn
+    from fast_gemma4.model import _SplitQuantizedEmbedding
+    from fast_gemma4.packager import (
+        array_to_raw_tensor,
+        main as packager_main,
+        reload_and_dequantize_dir_cpu,
+        write_safetensors_dir,
+    )
+
+    rng = np.random.default_rng(777)
+    V, n_layers, n_shared, ple_dim = 16, 4, 2, 64  # first_kv_shared = 2 -> head=128, tail=128
+    ple_w = rng.normal(0.0, 0.08, (V, n_layers * ple_dim)).astype(np.float32)
+
+    src = tmp_path / "src_ple"
+    dst = tmp_path / "dst_ple"
+    src.mkdir()
+    write_safetensors_dir(
+        src,
+        {
+            "language_model.model.embed_tokens_per_layer.weight": array_to_raw_tensor(ple_w, "BF16"),
+            "language_model.model.norm.weight": array_to_raw_tensor(np.ones((64,), dtype=np.float32), "BF16"),
+        },
+    )
+    (src / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "gemma4",
+                "text_config": {
+                    "num_hidden_layers": n_layers,
+                    "num_kv_shared_layers": n_shared,
+                    "hidden_size_per_layer_input": ple_dim,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc = packager_main([str(src), str(dst), "--no-vocab-remap", "--ple-asym-tail-bits", "3"])
+    assert rc == 0
+    deq, raw, cfg = reload_and_dequantize_dir_cpu(dst)
+    assert cfg["ple_split"] == {"split_layer": 2, "head_bits": 8, "tail_bits": 3, "group_size": 64}
+    h_key = "language_model.model.embed_tokens_per_layer_head.weight"
+    t_key = "language_model.model.embed_tokens_per_layer_tail.weight"
+    assert h_key in raw and t_key in raw
+    assert "language_model.model.embed_tokens_per_layer.weight" not in raw
+    assert raw[h_key].shape == (V, 32)  # 128 cols @ 8-bit = 32 u32
+    assert raw[t_key].shape == (V, 12)  # 128 cols @ 3-bit = 12 u32
+
+    # Build _SplitQuantizedEmbedding from packed shards and verify __call__, call_prefix, and dequantize_prefix_f16
+    def _to_qemb(prefix: str, cols: int, bits: int) -> nn.QuantizedEmbedding:
+        qe = nn.QuantizedEmbedding(V, cols, group_size=64, bits=bits, mode="affine")
+        qe.weight = mx.array(raw[f"{prefix}.weight"].array, dtype=mx.uint32)
+        qe.scales = mx.array(raw[f"{prefix}.scales"].to_float32(), dtype=mx.bfloat16)
+        qe.biases = mx.array(raw[f"{prefix}.biases"].to_float32(), dtype=mx.bfloat16)
+        return qe
+
+    split_emb = _SplitQuantizedEmbedding(
+        _to_qemb("language_model.model.embed_tokens_per_layer_head", 128, 8),
+        _to_qemb("language_model.model.embed_tokens_per_layer_tail", 128, 3),
+        head_cols=128,
+    )
+    toks = mx.array([[0, 5, 11]], dtype=mx.int32)
+    full = split_emb(toks)
+    pref = split_emb.call_prefix(toks, 64)
+    f16_pref = split_emb.dequantize_prefix_f16(64, mx.array(1.0, dtype=mx.bfloat16))
+    mx.eval(full, pref, f16_pref)
+    assert full.shape == (1, 3, 256)
+    assert pref.shape == (1, 3, 64)
+    assert f16_pref.shape == (V, 64)
+    assert float(mx.max(mx.abs(full[..., :64] - pref))) == 0.0
+    assert float(np.mean((np.asarray(full.astype(mx.float32))[0, :, :128] - ple_w[[0, 5, 11], :128]) ** 2)) < 1e-5
+
+
+def test_prequantized_mixquant_modules_and_cal_prompt_loader_cpu(tmp_path: Path) -> None:
+    """`fs-m8nv`: prequantized MixQuant-QEP tuples write bit-exact shards & load_cal_prompts parses JSON/JSONL."""
+    from fast_gemma4.gptq_calibrate import load_cal_prompts
+    from fast_gemma4.packager import (
+        array_to_raw_tensor,
+        pack_checkpoint_dir,
+        quantize_affine_bits_u32,
+        reload_and_dequantize_dir_cpu,
+        write_safetensors_dir,
+    )
+
+    assert len(load_cal_prompts(None)) == 16
+    p_json = tmp_path / "p.json"
+    p_json.write_text(json.dumps([{"prompt": "hello"}, "world"]), encoding="utf-8")
+    assert load_cal_prompts(p_json) == ["hello", "world"]
+    p_jsonl = tmp_path / "p.jsonl"
+    p_jsonl.write_text('{"prompt": "a"}\n"b"\n', encoding="utf-8")
+    assert load_cal_prompts(p_jsonl) == ["a", "b"]
+
+    rng = np.random.default_rng(1234)
+    w = rng.normal(0.0, 0.06, (16, 128)).astype(np.float32)
+    qw, qs, qb = quantize_affine_bits_u32(w, bits=3, group_size=64)
+    src = tmp_path / "src_pq"
+    dst = tmp_path / "dst_pq"
+    src.mkdir()
+    write_safetensors_dir(
+        src,
+        {
+            "language_model.model.layers.0.mlp.gate_proj.weight": array_to_raw_tensor(w, "BF16"),
+            "language_model.model.norm.weight": array_to_raw_tensor(np.ones((128,), dtype=np.float32), "BF16"),
+        },
+    )
+    (src / "config.json").write_text(json.dumps({"model_type": "gemma4"}), encoding="utf-8")
+    pack_checkpoint_dir(
+        src,
+        dst,
+        vocab_out=None,
+        prequantized_modules={"language_model.model.layers.0.mlp.gate_proj": (qw, qs, qb, 3)},
+    )
+    deq, raw, cfg = reload_and_dequantize_dir_cpu(dst)
+    assert raw["language_model.model.layers.0.mlp.gate_proj.weight"].shape == (16, 12)
+    assert np.array_equal(raw["language_model.model.layers.0.mlp.gate_proj.weight"].array, qw.array)
+    assert cfg["quantization"]["language_model.model.layers.0.mlp.gate_proj"]["bits"] == 3
+    assert np.all(np.isfinite(deq["language_model.model.layers.0.mlp.gate_proj.weight"]))
+
