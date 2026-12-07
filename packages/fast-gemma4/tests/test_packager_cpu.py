@@ -915,3 +915,86 @@ def test_prequantized_mixquant_modules_and_cal_prompt_loader_cpu(tmp_path: Path)
     assert cfg["quantization"]["language_model.model.layers.0.mlp.gate_proj"]["bits"] == 3
     assert np.all(np.isfinite(deq["language_model.model.layers.0.mlp.gate_proj.weight"]))
 
+
+def test_packager_gptq_default_damp_ratio_0p20_and_ncal_guard_cpu(tmp_path: Path) -> None:
+    """`fs-s7j4`: packager forwards `DEFAULT_GPTQ_DAMP_RATIO=0.20`, warns on `N_cal < K`, and logs provenance."""
+    import warnings
+
+    from fast_gemma4.packager import (
+        DEFAULT_GPTQ_DAMP_RATIO,
+        array_to_raw_tensor,
+        main as packager_main,
+        pack_checkpoint_tensors,
+        quantize_affine_bits_u32,
+        write_safetensors_dir,
+    )
+    from fast_shared.gptq_mlx_packer import DEFAULT_GPTQ_DAMP_RATIO as SHARED_DEFAULT_DAMP
+
+    assert DEFAULT_GPTQ_DAMP_RATIO == pytest.approx(0.20)
+    assert DEFAULT_GPTQ_DAMP_RATIO == SHARED_DEFAULT_DAMP
+
+    rng = np.random.default_rng(7404)
+    w = rng.normal(0.0, 0.08, (16, 128)).astype(np.float32)
+    z = rng.normal(0.0, 1.0, (256, 128)).astype(np.float32)
+    x_full = z.copy()
+    x_full[:, 1::2] = 0.85 * z[:, 0::2] + 0.15 * z[:, 1::2]
+
+    # Full-rank N_cal >= K emits zero warnings and matches explicit damp_ratio=0.20 bit-for-bit
+    with warnings.catch_warnings(record=True) as rec_full:
+        warnings.simplefilter("always")
+        qw_def, qs_def, qb_def = quantize_affine_bits_u32(w, bits=3, group_size=64, x_cal_f32=x_full)
+        qw_020, qs_020, qb_020 = quantize_affine_bits_u32(w, bits=3, group_size=64, x_cal_f32=x_full, damp_ratio=0.20)
+        qw_001, _, _ = quantize_affine_bits_u32(w, bits=3, group_size=64, x_cal_f32=x_full, damp_ratio=0.01)
+    assert len(rec_full) == 0
+    assert np.array_equal(qw_def.array, qw_020.array)
+    assert np.array_equal(qs_def.array, qs_020.array)
+    assert np.array_equal(qb_def.array, qb_020.array)
+    assert not np.array_equal(qw_def.array, qw_001.array)
+
+    # Underdetermined N_cal < K emits UserWarning
+    x_under = x_full[:32]
+    with pytest.warns(UserWarning, match=r"underdetermined.*N_cal >= K"):
+        quantize_affine_bits_u32(w, bits=3, group_size=64, x_cal_f32=x_under)
+
+    # pack_checkpoint_tensors forwards gptq_damp_ratio cleanly
+    raw = {"language_model.model.layers.0.mlp.gate_proj.weight": array_to_raw_tensor(w, "BF16")}
+    p_def, _ = pack_checkpoint_tensors(
+        raw,
+        strip_multimodal=False,
+        keep_mlp_bf16=False,
+        group_size=64,
+        module_bits_override={"layers.0.mlp.gate_proj": 3},
+        gptq_hessians={"layers.0.mlp.gate_proj": x_full},
+    )
+    p_001, _ = pack_checkpoint_tensors(
+        raw,
+        strip_multimodal=False,
+        keep_mlp_bf16=False,
+        group_size=64,
+        module_bits_override={"layers.0.mlp.gate_proj": 3},
+        gptq_hessians={"layers.0.mlp.gate_proj": x_full},
+        gptq_damp_ratio=0.01,
+    )
+    assert not np.array_equal(
+        p_def["language_model.model.layers.0.mlp.gate_proj.weight"].array,
+        p_001["language_model.model.layers.0.mlp.gate_proj.weight"].array,
+    )
+
+    # CLI --gptq-damp-ratio records provenance cleanly
+    src = tmp_path / "src_damp"
+    dst = tmp_path / "dst_damp"
+    src.mkdir()
+    write_safetensors_dir(
+        src,
+        {
+            "language_model.model.layers.0.mlp.gate_proj.weight": array_to_raw_tensor(w, "BF16"),
+            "language_model.model.norm.weight": array_to_raw_tensor(np.ones((128,), dtype=np.float32), "BF16"),
+        },
+    )
+    (src / "config.json").write_text(json.dumps({"model_type": "gemma4"}), encoding="utf-8")
+    rc = packager_main([str(src), str(dst), "--no-vocab-remap", "--gptq-damp-ratio", "0.15"])
+    assert rc == 0
+    prov = json.loads((dst / "provenance.json").read_text(encoding="utf-8"))
+    assert prov["quantization_policy"]["gptq_damp_ratio"] == pytest.approx(0.15)
+
+

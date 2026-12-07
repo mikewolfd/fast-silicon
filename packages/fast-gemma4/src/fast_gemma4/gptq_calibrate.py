@@ -19,6 +19,7 @@ import mlx.nn as nn
 import numpy as np
 
 from fast_shared.gptq_mlx_packer import (
+    DEFAULT_GPTQ_DAMP_RATIO,
     compute_mixquant_qep_target,
     quantize_gptq_linear,
 )
@@ -128,10 +129,12 @@ def calibrate_gemma4_gptq_sequential(
     group_size: int = 64,
     qep_alpha: float = 0.25,
     qep_damp_ratio: float = 0.05,
+    damp_ratio: float = DEFAULT_GPTQ_DAMP_RATIO,
     drq_beta: float = 0.0,
     prompts: Sequence[str] | None = None,
     seq_len: int = 64,
     max_layers: int | None = None,
+    warn_underdetermined: bool = True,
 ) -> tuple[dict[str, tuple[RawTensor, RawTensor, RawTensor, int]], dict[str, Any]]:
     """Run MixQuant/QEP sequential quantized-upstream GPTQ on a Gemma-4 checkpoint.
 
@@ -187,6 +190,7 @@ def calibrate_gemma4_gptq_sequential(
 
     prequantized: dict[str, tuple[RawTensor, RawTensor, RawTensor, int]] = {}
     max_repack_err = 0.0
+    n_underdetermined = 0
     n_layers_run = min(model.num_layers, int(max_layers)) if max_layers is not None else model.num_layers
 
     def _quant_one(
@@ -195,7 +199,7 @@ def calibrate_gemma4_gptq_sequential(
         x_hat_3d: mx.array,
         x_fp_3d: mx.array,
     ) -> nn.QuantizedLinear:
-        nonlocal max_repack_err
+        nonlocal max_repack_err, n_underdetermined
         bits = _lookup_bits(prefix, bits_map, default_bits=default_bits) or int(default_bits)
         xh = x_hat_3d.reshape(-1, int(x_hat_3d.shape[-1])).astype(mx.float32)  # guard: allow-fp32
         xf = x_fp_3d.reshape(-1, int(x_fp_3d.shape[-1])).astype(mx.float32)  # guard: allow-fp32
@@ -208,9 +212,13 @@ def calibrate_gemma4_gptq_sequential(
             bits=bits,
             group_size=group_size,
             act_dtype=model.act_dtype,
+            damp_ratio=damp_ratio,
             drq_beta=drq_beta,
+            warn_underdetermined=warn_underdetermined,
         )
         max_repack_err = max(max_repack_err, float(st["repack_max_err"]))
+        if st.get("n_cal_underdetermined"):
+            n_underdetermined += 1
         prequantized[prefix] = _ql_to_raw_tuple(ql, bits)
         return ql
 
@@ -333,9 +341,12 @@ def calibrate_gemma4_gptq_sequential(
         "num_projections": len(prequantized),
         "max_repack_err": float(max_repack_err),
         "qep_alpha": float(qep_alpha),
+        "damp_ratio": float(damp_ratio),
         "drq_beta": float(drq_beta),
         "n_prompts": len(cal_prompts),
         "seq_len": int(seq_len),
+        "n_cal_tokens": int(B * L),
+        "n_underdetermined_projections": int(n_underdetermined),
         "elapsed_s": round(time.perf_counter() - t0, 2),
     }
     return prequantized, summary

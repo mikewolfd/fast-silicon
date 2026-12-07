@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import warnings
+
 import mlx.core as mx
 import numpy as np
 import pytest
 
+import fast_shared
 from fast_shared.gptq_mlx_packer import (
+    DEFAULT_GPTQ_DAMP_RATIO,
     compute_gptq_cholesky_hinv,
     compute_mixquant_qep_target,
+    pack_gptq_layer,
     pack_q_int_mlx,
     pack_q_int_u32,
     quantize_gptq_linear,
@@ -241,7 +246,70 @@ def test_mixquant_qep_target_and_sequential_propagation_beats_teacher_forced_cpu
     assert summary["num_layers"] == 3
     assert summary["num_projections"] == 3
     assert summary["max_repack_err"] == 0.0
+    assert summary["damp_ratio"] == DEFAULT_GPTQ_DAMP_RATIO
+    assert summary["n_underdetermined_projections"] == 0
     assert summary["projections"]["layers.2.proj"]["bits"] == 4
     y_seq_final = _run_stack(seq_mods)
     mse_seq = float(np.mean((y_seq_final - h_fp) ** 2))
     assert mse_seq < mse_tf
+
+
+def test_default_gptq_damp_ratio_0p20_and_ncal_ge_k_guard_cpu() -> None:
+    """`fs-s7j4`: default `damp_ratio=0.20`, fail-closed validation, and `N_cal < K` underdetermined guard."""
+    assert DEFAULT_GPTQ_DAMP_RATIO == pytest.approx(0.20)
+    assert fast_shared.DEFAULT_GPTQ_DAMP_RATIO == pytest.approx(0.20)
+    assert fast_shared.pack_gptq_layer is pack_gptq_layer
+
+    rng = np.random.default_rng(774)
+    out_f, in_f = 24, 128
+    w = rng.normal(0.0, 0.08, (out_f, in_f)).astype(np.float32)
+
+    # 1. Full-rank N_cal == K (boundary) and N_cal > K emit ZERO warnings
+    for n_tok in (in_f, in_f * 2):
+        x_full = rng.normal(0.0, 1.0, (n_tok, in_f)).astype(np.float32)
+        with warnings.catch_warnings(record=True) as rec:
+            warnings.simplefilter("always")
+            u_def, dead_def = compute_gptq_cholesky_hinv(x_full)
+            ql_def, st_def = quantize_gptq_linear(w, x_full, bits=3, group_size=64)
+            ql_pack, st_pack = pack_gptq_layer(w, x_full, bits=4, group_size=64)
+        assert len(rec) == 0
+        assert st_def["damp_ratio"] == pytest.approx(0.20)
+        assert st_pack["damp_ratio"] == pytest.approx(0.20)
+        assert st_def["n_cal"] == n_tok
+        assert st_def["in_features"] == in_f
+        assert st_def["n_cal_underdetermined"] is False
+        assert st_def["repack_max_err"] == 0.0
+        assert st_pack["repack_max_err"] == 0.0
+
+        # Default must match explicit damp_ratio=0.20 bit-for-bit and differ from legacy 0.01
+        u_020, _ = compute_gptq_cholesky_hinv(x_full, damp_ratio=0.20)
+        u_001, _ = compute_gptq_cholesky_hinv(x_full, damp_ratio=0.01)
+        assert np.array_equal(u_def, u_020)
+        assert not np.allclose(u_def, u_001, rtol=1e-2, atol=1e-3)
+        ql_020, _ = quantize_gptq_linear(w, x_full, bits=3, group_size=64, damp_ratio=0.20)
+        assert np.array_equal(np.asarray(ql_def.weight), np.asarray(ql_020.weight))
+        assert not bool(dead_def.any())
+
+    # 2. Underdetermined N_cal < K emits UserWarning + telemetry flag; opt-out silences warning
+    x_under = rng.normal(0.0, 1.0, (in_f // 4, in_f)).astype(np.float32)
+    with pytest.warns(UserWarning, match=r"underdetermined.*N_cal >= K"):
+        ql_u, st_u = quantize_gptq_linear(w, x_under, bits=3, group_size=64)
+    assert st_u["repack_max_err"] == 0.0
+    assert st_u["damp_ratio"] == pytest.approx(0.20)
+    assert st_u["n_cal"] == in_f // 4
+    assert st_u["in_features"] == in_f
+    assert st_u["n_cal_underdetermined"] is True
+    assert ql_u.weight.shape == (out_f, (in_f * 3) // 32)
+
+    with warnings.catch_warnings(record=True) as rec_silent:
+        warnings.simplefilter("always")
+        _, st_silent = quantize_gptq_linear(w, x_under, bits=3, group_size=64, warn_underdetermined=False)
+    assert len(rec_silent) == 0
+    assert st_silent["n_cal_underdetermined"] is True
+
+    # 3. Fail-closed invalid damp_ratio checks
+    for bad in (-0.01, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="damp_ratio"):
+            compute_gptq_cholesky_hinv(x_under, damp_ratio=bad, warn_underdetermined=False)
+        with pytest.raises(ValueError, match="damp_ratio"):
+            quantize_gptq_linear(w, None, bits=4, group_size=64, damp_ratio=bad)

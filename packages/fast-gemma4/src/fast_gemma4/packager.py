@@ -38,6 +38,7 @@ DEFAULT_BITS = 8
 DEFAULT_KEPT_VOCAB_SIZE = 150786
 DEFAULT_MAX_SHARD_BYTES = 4 * 1024 * 1024 * 1024
 FP16_SCALE_MAX_ABS = 32768.0
+DEFAULT_GPTQ_DAMP_RATIO = 0.20  # synced with fast_shared.gptq_mlx_packer.DEFAULT_GPTQ_DAMP_RATIO (fs-s7j4)
 _FLOAT_SAFETENSORS_DTYPES = frozenset({"BF16", "F16", "F32", "F64"})
 _BF16_ONE_U16 = np.uint16(0x3F80)
 _BF16_MIN_POS_NORMAL_U16 = np.uint16(0x0080)
@@ -719,12 +720,15 @@ def quantize_affine_bits_u32(
     bits: int = 4,
     group_size: int = DEFAULT_GROUP_SIZE,
     x_cal_f32: np.ndarray | None = None,
+    damp_ratio: float = DEFAULT_GPTQ_DAMP_RATIO,
     drq_beta: float = 0.0,
     scale_dtype: str = "BF16",
+    warn_underdetermined: bool = True,
 ) -> tuple[RawTensor, RawTensor, RawTensor]:
     """Quantize 2D `(out_f, in_f)` weights into bit-exact MLX `uint32` `bits in {2, 3, 4, 6, 8}` affine tuples.
 
-    Delegates GPTQ (`x_cal_f32 is not None`) to `fast_shared.gptq_mlx_packer` and packs RTN directly
+    Delegates GPTQ (`x_cal_f32 is not None`) to `fast_shared.gptq_mlx_packer` using
+    `damp_ratio=DEFAULT_GPTQ_DAMP_RATIO` (`0.20`, `fs-s7j4`) and packs RTN directly
     with pre-rounded `BF16` or `F16` `(scales, biases)` guaranteeing `repack_max_err == 0.0`.
     Requests for `F16` automatically fall back to `BF16` whenever `max(|w|) > 32768.0`.
     """
@@ -749,7 +753,12 @@ def quantize_affine_bits_u32(
         if bits not in (2, 3, 4, 6, 8):
             raise ValueError(f"GPTQ path supports bits in (2, 3, 4, 6, 8), got {bits}")
         try:
-            u_hinv, dead = compute_gptq_cholesky_hinv(x_cal_f32, drq_beta=drq_beta)
+            u_hinv, dead = compute_gptq_cholesky_hinv(
+                x_cal_f32,
+                damp_ratio=damp_ratio,
+                drq_beta=drq_beta,
+                warn_underdetermined=warn_underdetermined,
+            )
         except np.linalg.LinAlgError:
             u_hinv, dead = None, None
         q_int, scales_f32, biases_f32, _, used_mx_dtype, _ = _quantize_gptq_arrays_core(
@@ -1291,6 +1300,7 @@ def _transform_kept_tensor(
     remapped_vocab_keys: list[str],
     module_bits_override: Mapping[str, int] | None = None,
     gptq_hessians: Mapping[str, np.ndarray] | None = None,
+    gptq_damp_ratio: float = DEFAULT_GPTQ_DAMP_RATIO,
     drq_beta: float = 0.0,
 ) -> dict[str, RawTensor]:
     """Transform one kept source tensor into output tensor(s) (preserving full input embeddings)."""
@@ -1343,6 +1353,7 @@ def _transform_kept_tensor(
                 bits=int(ov_bits),
                 group_size=group_size,
                 x_cal_f32=h_mat,
+                damp_ratio=gptq_damp_ratio,
                 drq_beta=drq_beta,
             )
             out[f"{prefix}.weight"] = qw
@@ -1480,6 +1491,7 @@ def pack_checkpoint_tensors(
     materialize_pruned_lm_head: bool = False,
     module_bits_override: Mapping[str, int] | None = None,
     gptq_hessians: Mapping[str, np.ndarray] | None = None,
+    gptq_damp_ratio: float = DEFAULT_GPTQ_DAMP_RATIO,
     drq_beta: float = 0.0,
 ) -> tuple[dict[str, RawTensor], PackReport]:
     """Transform a raw BF16/multi-dtype tensor dict into a stripped, packed dict."""
@@ -1532,6 +1544,7 @@ def pack_checkpoint_tensors(
             remapped_vocab_keys=remapped_vocab_keys,
             module_bits_override=module_bits_override,
             gptq_hessians=gptq_hessians,
+            gptq_damp_ratio=gptq_damp_ratio,
             drq_beta=drq_beta,
         )
         packed.update(transformed)
@@ -1554,6 +1567,7 @@ def pack_checkpoint_tensors(
                 remapped_vocab_keys=remapped_vocab_keys,
                 module_bits_override=module_bits_override,
                 gptq_hessians=gptq_hessians,
+                gptq_damp_ratio=gptq_damp_ratio,
                 drq_beta=drq_beta,
             )
             packed.update(lm_items)
@@ -1616,6 +1630,7 @@ def pack_checkpoint_dir(
     allocation_json: str | Path | None = None,
     gptq_hessians: Mapping[str, np.ndarray] | None = None,
     gptq_sequential: bool = False,
+    gptq_damp_ratio: float = DEFAULT_GPTQ_DAMP_RATIO,
     qep_alpha: float = 0.25,
     drq_beta: float = 0.0,
     cal_prompts_json: str | Path | None = None,
@@ -1704,6 +1719,7 @@ def pack_checkpoint_dir(
             default_bits=3,
             group_size=eff_gs,
             qep_alpha=qep_alpha,
+            damp_ratio=gptq_damp_ratio,
             drq_beta=drq_beta,
             prompts=load_cal_prompts(cal_prompts_json),
         )
@@ -1876,6 +1892,7 @@ def pack_checkpoint_dir(
                     remapped_vocab_keys=remapped_vocab_keys,
                     module_bits_override=bits_override_arg,
                     gptq_hessians=gptq_hessians,
+                    gptq_damp_ratio=gptq_damp_ratio,
                     drq_beta=drq_beta,
                 )
 
@@ -1899,6 +1916,7 @@ def pack_checkpoint_dir(
                             remapped_vocab_keys=remapped_vocab_keys,
                             module_bits_override=bits_override_arg,
                             gptq_hessians=gptq_hessians,
+                            gptq_damp_ratio=gptq_damp_ratio,
                             drq_beta=drq_beta,
                         )
                     )
@@ -2033,6 +2051,7 @@ def pack_checkpoint_dir(
                 "module_bits_override_count": len(eff_bits_override),
                 "gptq_sequential": bool(gptq_sequential),
                 "gptq_sequential_summary": gptq_seq_summary,
+                "gptq_damp_ratio": float(gptq_damp_ratio),
                 "qep_alpha": float(qep_alpha) if gptq_sequential else 0.0,
                 "drq_beta": float(drq_beta),
                 "quantized_module_count": len(quantized_modules),
@@ -2165,6 +2184,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Damped MixQuant/QEP cross-layer error compensation strength in [0, 1] (default: 0.25)",
     )
     parser.add_argument(
+        "--gptq-damp-ratio",
+        type=float,
+        default=DEFAULT_GPTQ_DAMP_RATIO,
+        help=f"GPTQ Hessian ridge damping ratio >= 0.0 (default: {DEFAULT_GPTQ_DAMP_RATIO:.2f}, fs-s7j4)",
+    )
+    parser.add_argument(
         "--drq-beta",
         type=float,
         default=0.0,
@@ -2201,6 +2226,7 @@ def main(argv: list[str] | None = None) -> int:
         extra_files=args.extra_file,
         allocation_json=args.allocation_json,
         gptq_sequential=args.gptq_sequential,
+        gptq_damp_ratio=args.gptq_damp_ratio,
         cal_prompts_json=args.cal_prompts_json,
         qep_alpha=args.qep_alpha,
         drq_beta=args.drq_beta,

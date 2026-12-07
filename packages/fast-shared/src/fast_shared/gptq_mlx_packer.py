@@ -19,6 +19,7 @@ Fixes the naive `mx.quantize` repacking trap (`repack_err = 0.0758`, MSE worse t
 from __future__ import annotations
 
 from typing import Any, Callable, Mapping, Sequence
+import warnings
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -26,6 +27,7 @@ import numpy as np
 
 
 FP16_SCALE_MAX_ABS: float = 32768.0
+DEFAULT_GPTQ_DAMP_RATIO: float = 0.20
 
 
 def _normalize_scale_dtype(
@@ -337,15 +339,23 @@ def _cholesky_hinv_upper_cpu(
 def compute_gptq_cholesky_hinv(
     x_cal_f32: mx.array | np.ndarray,
     *,
-    damp_ratio: float = 0.01,
+    damp_ratio: float = DEFAULT_GPTQ_DAMP_RATIO,
     drq_beta: float = 0.0,
+    warn_underdetermined: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute upper-triangular Cholesky factor `U` (`U^T U = H^{-1}`) for block-64 GPTQ.
+
+    Default `damp_ratio=DEFAULT_GPTQ_DAMP_RATIO` (`0.20`, validated by `fs-s7j4` across Gemma-4-E2B
+    and Qwen3.5-4B to cut disjoint held-out KL `-9.6%..-41.1%` vs `0.01` at zero runtime/pack cost).
+    Emits a `UserWarning` when `warn_underdetermined=True` and `N_cal < in_features` (`N_cal < K`),
+    flagging empirical Hessian nullspace rank deficiency.
 
     Supports optional `DRQ` (`arXiv:2610.11226`) OOD-robust covariance regularization
     `C = (1 - drq_beta) * H + drq_beta * mean(diag(H)) * I` (`drq_beta in [0, 1)`), and uses
     exact pure-CPU `float64` Woodbury / LAPACK `cholesky_inv` without GPU stream mixing.
     """
+    if isinstance(damp_ratio, bool) or (not np.isfinite(float(damp_ratio))) or float(damp_ratio) < 0.0:
+        raise ValueError(f"damp_ratio must be finite and >= 0.0, got {damp_ratio!r}")
     if drq_beta > 0.0 and not (0.0 <= drq_beta < 1.0):
         raise ValueError(f"drq_beta must be in [0, 1), got {drq_beta}")
 
@@ -362,6 +372,15 @@ def compute_gptq_cholesky_hinv(
         H = scale * (x_np.T @ x_np)
 
     in_d = int(H.shape[0])
+    if warn_underdetermined and n_tok < in_d:
+        nullspace_frac = float(in_d - n_tok) / float(max(1, in_d))
+        warnings.warn(
+            f"GPTQ Hessian calibration is underdetermined (N_cal={n_tok} < in_features={in_d}, "
+            f"nullspace={nullspace_frac:.1%}); collect >= {in_d} diverse calibration tokens "
+            f"(N_cal >= K) for full-rank Hessian conditioning.",
+            UserWarning,
+            stacklevel=2,
+        )
     diag = np.diag(H)
     dead = diag <= 1e-12
     has_dead = bool(np.any(dead))
@@ -589,22 +608,32 @@ def quantize_gptq_linear(
     group_size: int = 64,
     act_dtype: mx.Dtype = mx.bfloat16,
     scale_dtype: str | mx.Dtype | None = None,
-    damp_ratio: float = 0.01,
+    damp_ratio: float = DEFAULT_GPTQ_DAMP_RATIO,
     drq_beta: float = 0.0,
+    warn_underdetermined: bool = True,
 ) -> tuple[nn.QuantizedLinear, dict[str, Any]]:
     """Quantize a weight matrix via bit-exact block-`group_size` GPTQ with automatic RTN fallback.
 
-    Default `scale_dtype=None` inherits `act_dtype=mx.bfloat16` so linear `mx.quantized_matmul`
-    layers never hit MLX's silent `(x_bf16, scales_f16) -> float32` output promotion. Opt-in
-    `scale_dtype="float16"` (`"F16"`/`"fp16"`) is intended for `nn.QuantizedEmbedding`/`mx.dequantize`
-    tables and automatically falls back to `"bfloat16"` if `max(|w|) > 32768.0`.
+    Default `damp_ratio=DEFAULT_GPTQ_DAMP_RATIO` (`0.20`, `fs-s7j4`) prevents nullspace and OOD
+    covariance overfitting at zero runtime/pack overhead. Default `scale_dtype=None` inherits
+    `act_dtype=mx.bfloat16` so linear `mx.quantized_matmul` layers never hit MLX's silent
+    `(x_bf16, scales_f16) -> float32` output promotion. Opt-in `scale_dtype="float16"`
+    (`"F16"`/`"fp16"`) is intended for `nn.QuantizedEmbedding`/`mx.dequantize` tables and
+    automatically falls back to `"bfloat16"` if `max(|w|) > 32768.0`.
     """
+    if isinstance(damp_ratio, bool) or (not np.isfinite(float(damp_ratio))) or float(damp_ratio) < 0.0:
+        raise ValueError(f"damp_ratio must be finite and >= 0.0, got {damp_ratio!r}")
     w_np = np.array(w_f32, dtype=np.float32, copy=False)
+    in_d = int(w_np.shape[1])
+    n_cal_tok: int | None = int(x_cal_f32.shape[0]) if x_cal_f32 is not None else None
     used_fallback = False
     if u_hinv is None and x_cal_f32 is not None:
         try:
             u_hinv, dead = compute_gptq_cholesky_hinv(
-                x_cal_f32, damp_ratio=damp_ratio, drq_beta=drq_beta
+                x_cal_f32,
+                damp_ratio=damp_ratio,
+                drq_beta=drq_beta,
+                warn_underdetermined=warn_underdetermined,
             )
         except np.linalg.LinAlgError:
             u_hinv, dead, used_fallback = None, None, True
@@ -653,7 +682,11 @@ def quantize_gptq_linear(
         "weight_mse": weight_mse,
         "repack_max_err": repack_err,
         "used_rtn_fallback": used_fallback,
+        "damp_ratio": float(damp_ratio),
         "drq_beta": float(drq_beta),
+        "n_cal": n_cal_tok,
+        "in_features": in_d,
+        "n_cal_underdetermined": bool(n_cal_tok is not None and n_cal_tok < in_d),
         "scale_dtype": _scale_dtype_name(eff_scale_dtype),
         "scale_dtype_fallback": bool(scale_fallback),
     }
@@ -668,15 +701,17 @@ def pack_gptq_layer(
     bits: int = 4,
     group_size: int = 64,
     scale_dtype: str | mx.Dtype = "bfloat16",
-    damp_ratio: float = 0.01,
+    damp_ratio: float = DEFAULT_GPTQ_DAMP_RATIO,
     drq_beta: float = 0.0,
+    warn_underdetermined: bool = True,
 ) -> tuple[nn.QuantizedLinear, dict[str, Any]]:
     """Pack a single layer (`bits in {2, 3, 4, 6, 8}`) with bit-exact MLX `uint32` codes and guarded `scale_dtype`.
 
-    Defaults to `scale_dtype="bfloat16"` so linear `mx.quantized_matmul` layers never trigger silent
-    FP32 output promotion. Passing `scale_dtype="float16"` (`"F16"`/`"fp16"`) uses 10-bit-mantissa
-    FP16 group scales/biases (ideal for `nn.QuantizedEmbedding` / `mx.dequantize` tables) and
-    automatically falls back to `"bfloat16"` whenever `max(|w|) > 32768.0`.
+    Defaults to `damp_ratio=0.20` (`fs-s7j4`) and `scale_dtype="bfloat16"` so linear
+    `mx.quantized_matmul` layers never trigger silent FP32 output promotion. Passing
+    `scale_dtype="float16"` (`"F16"`/`"fp16"`) uses 10-bit-mantissa FP16 group scales/biases
+    (ideal for `nn.QuantizedEmbedding` / `mx.dequantize` tables) and automatically falls back
+    to `"bfloat16"` whenever `max(|w|) > 32768.0`.
     """
     return quantize_gptq_linear(
         w_f32,
@@ -689,6 +724,7 @@ def pack_gptq_layer(
         scale_dtype=scale_dtype,
         damp_ratio=damp_ratio,
         drq_beta=drq_beta,
+        warn_underdetermined=warn_underdetermined,
     )
 
 
@@ -707,8 +743,9 @@ def quantize_model_gptq_sequential(
     act_dtype: mx.Dtype = mx.bfloat16,
     qep_alpha: float = 0.25,
     qep_damp_ratio: float = 0.05,
-    damp_ratio: float = 0.01,
+    damp_ratio: float = DEFAULT_GPTQ_DAMP_RATIO,
     drq_beta: float = 0.0,
+    warn_underdetermined: bool = True,
 ) -> dict[str, Any]:
     """Propagate quantized upstream activations across layers with MixQuant/QEP compensation (`fs-9q0e`).
 
@@ -754,6 +791,7 @@ def quantize_model_gptq_sequential(
             act_dtype=act_dtype,
             damp_ratio=damp_ratio,
             drq_beta=drq_beta,
+            warn_underdetermined=warn_underdetermined,
         )
         merged = {**q_stats, **qep_info, "bits": eff_bits}
         return ql, merged
@@ -773,6 +811,10 @@ def quantize_model_gptq_sequential(
         "max_repack_err": max_repack_err,
         "qep_alpha": float(qep_alpha),
         "qep_damp_ratio": float(qep_damp_ratio),
+        "damp_ratio": float(damp_ratio),
         "drq_beta": float(drq_beta),
+        "n_underdetermined_projections": sum(
+            1 for st in per_proj.values() if bool(st.get("n_cal_underdetermined", False))
+        ),
         "projections": per_proj,
     }
