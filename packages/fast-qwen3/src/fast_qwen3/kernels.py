@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import mlx.core as mx
@@ -198,6 +198,7 @@ def find_repeated_4gram_penalties(
     min_repeats: int = 4,
     penalty: float = 8.0,
     stop_token_ids: frozenset[int] = frozenset(),
+    decode_fn: Callable[[Sequence[int]], str] | None = None,
 ) -> dict[int, float]:
     """Delegate to `fast_shared.grammar.compute_loop_breaker_penalties` (`A4_v2` `p=1..8` cycle + 4-gram breaker)."""
     return compute_loop_breaker_penalties(
@@ -206,6 +207,7 @@ def find_repeated_4gram_penalties(
         min_prior_hits=min_repeats,
         base_penalty=penalty,
         stop_token_ids=stop_token_ids,
+        decode_fn=decode_fn,
     )
 
 

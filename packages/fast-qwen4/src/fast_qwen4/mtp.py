@@ -1132,12 +1132,16 @@ def _choose_verify_row(
 
     # Unconstrained greedy prose: zero extra lm_head calls unless loop-breaker predicate fires!
     orig_id = int(engine.new_to_old[argmax_idx]) if argmax_idx >= 0 else -1
+    tok = getattr(engine, "tokenizer", None)
+    tok_decode = getattr(tok, "decode", None)
+    decode_fn = (lambda seq: tok_decode(list(seq))) if callable(tok_decode) else None
     penalties = (
         compute_loop_breaker_penalties(
             ids,
             window=96,
             min_prior_hits=4,
             stop_token_ids=state.stop_ids,
+            decode_fn=decode_fn,
         )
         if state.loop_abort
         else {}

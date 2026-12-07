@@ -299,9 +299,21 @@ def test_fast_qwen3_model_engine_kv_sketch_plumbing_cpu(tmp_path) -> None:
     assert restored[1].offset == 256
     assert restored[1]._sketch is not None and restored[1]._sketch.offset == 256
 
-    # FastQwen3Engine validation & B=1 BF16 auto-resolution
-    with pytest.raises(ValueError, match="kv_sketch_k requires kv_i8"):
-        FastQwen3Engine(model=model, tokenizer=tok, kv_i8="q8", kv_sketch_k=512, warmup=False, prefix_cache_mb=0)
+    # FastQwen3Engine validation & fs-i7h3 quantized+sketch acceptance
+    eng_q8 = FastQwen3Engine(model=model, tokenizer=tok, kv_i8="q8", kv_sketch_k=512, warmup=False, prefix_cache_mb=0)
+    try:
+        assert eng_q8._resolve_kv_i8(1, 32768) == "q8"
+    finally:
+        eng_q8.close()
+    eng_q4 = FastQwen3Engine(
+        model=model, tokenizer=tok, kv_i8="q4_quarot", kv_sketch_k=512, warmup=False, prefix_cache_mb=0
+    )
+    try:
+        assert eng_q4._resolve_kv_i8(1, 32768) == "q4_quarot"
+    finally:
+        eng_q4.close()
+    with pytest.raises(ValueError):
+        FastQwen3Engine(model=model, tokenizer=tok, kv_i8="bogus_mode", kv_sketch_k=512, warmup=False, prefix_cache_mb=0)
     with pytest.raises(ValueError, match="kv_sketch_k must exceed"):
         FastQwen3Engine(model=model, tokenizer=tok, kv_i8="bf16", kv_sketch_k=100, warmup=False, prefix_cache_mb=0)
 

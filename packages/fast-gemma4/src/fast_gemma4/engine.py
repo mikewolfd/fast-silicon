@@ -73,6 +73,30 @@ def _decode_answer_and_reasoning(tokenizer: Any, full_out_ids: Sequence[int]) ->
     return str(tokenizer.decode(list(full_out_ids), skip_special_tokens=True)), None, list(full_out_ids)
 
 
+_AUTO_ANSWER_RESERVE_MIN_MAX_TOKENS: int = 512
+_AUTO_ANSWER_RESERVE_MAX_TOKENS: int = 128
+
+
+def _resolve_auto_answer_reserve(
+    *,
+    max_tokens: int,
+    enable_thinking: bool,
+    explicit_thinking_budget: int | None,
+    explicit_reasoning_budget: int | None,
+    auto_answer_reserve: bool = True,
+) -> tuple[int, int] | None:
+    """Return `(thinking_budget, answer_reserve)` for default tail-reserve thinking, else `None`."""
+    if not auto_answer_reserve or not enable_thinking:
+        return None
+    if explicit_thinking_budget is not None or explicit_reasoning_budget is not None:
+        return None
+    eff_max = int(max_tokens)
+    if eff_max < _AUTO_ANSWER_RESERVE_MIN_MAX_TOKENS:
+        return None
+    reserve = min(_AUTO_ANSWER_RESERVE_MAX_TOKENS, eff_max // 4)
+    return eff_max - reserve, reserve
+
+
 def _compute_lcp_and_suffixes(seqs: Sequence[Sequence[int]]) -> tuple[list[int], list[list[int]]]:
     """Split token sequences into `(sys_ids, suf_ids_list)` leaving `>= 1` token per suffix."""
     if not seqs:
@@ -516,6 +540,21 @@ class FastGemma4Engine:
         except BaseException:
             self.close()
             raise
+
+    def _loop_decode_fn(self) -> Callable[[Sequence[int]], str] | None:
+        tok = getattr(self, "tokenizer", None)
+        dec = getattr(tok, "decode", None)
+        if not callable(dec):
+            return None
+
+        def _decode(tids: Sequence[int]) -> str:
+            ids = list(tids)
+            try:
+                return str(dec(ids, skip_special_tokens=True))
+            except TypeError:
+                return str(dec(ids))
+
+        return _decode
 
     def resolve_call_kv_i8(
         self,
@@ -1214,6 +1253,7 @@ class FastGemma4Engine:
                             doc_prompts=[prefill_ids],
                             doc_indices=[0],
                             apple10_nax=self._engine_apple10_nax(),
+                            decode_fn=self._loop_decode_fn(),
                         )
                     else:
                         dec_res = run_decode_batch(
@@ -1806,6 +1846,7 @@ class FastGemma4Engine:
         reasoning_budget: int | None = None,
         thinking_budget_tokens: int | None = None,
         answer_max_tokens: int | None = None,
+        auto_answer_reserve: bool = True,
         whitespace_flexible: bool | None = None,
         max_whitespace_run: int | None = None,
         kv_i8: bool | str | None = None,
@@ -1848,6 +1889,7 @@ class FastGemma4Engine:
             reasoning_budget=reasoning_budget,
             thinking_budget_tokens=thinking_budget_tokens,
             answer_max_tokens=answer_max_tokens,
+            auto_answer_reserve=auto_answer_reserve,
             whitespace_flexible=whitespace_flexible,
             max_whitespace_run=max_whitespace_run,
             kv_i8=kv_i8,
@@ -1968,6 +2010,7 @@ class FastGemma4Engine:
         enable_ff_jump: bool,
         kv_i8: bool | str | None,
         profile: str | None,
+        auto_answer_reserve_applied: bool = False,
     ) -> GenerationBatchResult:
         """Run rolling Pass-1 thinking up to `thinking_budget`, then close unclosed `<|channel>` and decode `answer_budget`."""
         t0 = time.perf_counter()
@@ -1997,6 +2040,7 @@ class FastGemma4Engine:
             reasoning_effort=reasoning_effort,
             reasoning_budget=None,
             thinking_budget_tokens=None,
+            auto_answer_reserve=False,
             use_ane_ring=use_ane_ring,
             ane_cohort_size=ane_cohort_size,
             enable_ff_jump=enable_ff_jump,
@@ -2120,6 +2164,7 @@ class FastGemma4Engine:
             {
                 "mode_used": mode_used,
                 "two_pass_thinking": True,
+                "auto_answer_reserve": bool(auto_answer_reserve_applied),
                 "thinking_budget": int(thinking_budget),
                 "answer_max_tokens": int(answer_budget),
                 "pass1_done_count": sum(1 for it in res1.items if it.finish_reason != "length"),
@@ -2161,6 +2206,7 @@ class FastGemma4Engine:
         reasoning_budget: int | None = None,
         thinking_budget_tokens: int | None = None,
         answer_max_tokens: int | None = None,
+        auto_answer_reserve: bool = True,
         whitespace_flexible: bool | None = None,
         max_whitespace_run: int | None = None,
         per_doc_grammars: Sequence[str | dict[str, Any] | Any | None] | None = None,
@@ -2233,6 +2279,27 @@ class FastGemma4Engine:
             elif eff_two_pass_budget is not None or (reasoning_budget is not None and int(reasoning_budget) > 0):
                 eff_thinking = True
 
+        auto_reserve_pair = (
+            _resolve_auto_answer_reserve(
+                max_tokens=int(max_tokens),
+                enable_thinking=eff_thinking,
+                explicit_thinking_budget=raw_two_pass,
+                explicit_reasoning_budget=reasoning_budget,
+                auto_answer_reserve=auto_answer_reserve,
+            )
+            if (
+                json_schema is None
+                and per_doc_grammars is None
+                and not collect_telemetry
+                and not collect_valid_lse
+            )
+            else None
+        )
+        auto_reserve_used = auto_reserve_pair is not None
+        auto_reserve_tokens: int | None = None
+        if auto_reserve_pair is not None:
+            eff_two_pass_budget, auto_reserve_tokens = auto_reserve_pair
+
         if (
             eff_thinking
             and eff_two_pass_budget is not None
@@ -2241,7 +2308,12 @@ class FastGemma4Engine:
             and not collect_telemetry
             and not collect_valid_lse
         ):
-            eff_answer_budget = int(answer_max_tokens) if answer_max_tokens is not None else int(max_tokens)
+            if answer_max_tokens is not None:
+                eff_answer_budget = int(answer_max_tokens)
+            elif auto_reserve_tokens is not None:
+                eff_answer_budget = int(auto_reserve_tokens)
+            else:
+                eff_answer_budget = int(max_tokens)
             return self._generate_two_pass_bounded_thinking(
                 prompts,
                 system_prompt=system_prompt,
@@ -2261,6 +2333,7 @@ class FastGemma4Engine:
                 enable_ff_jump=enable_ff_jump,
                 kv_i8=kv_i8,
                 profile=profile,
+                auto_answer_reserve_applied=auto_reserve_used,
             )
 
         with self._gpu_lock:
@@ -2404,6 +2477,7 @@ class FastGemma4Engine:
                         doc_prompts=[full_prompts[idx] for idx in w_indices],
                         doc_indices=w_indices,
                         apple10_nax=self._engine_apple10_nax(),
+                        decode_fn=self._loop_decode_fn(),
                     )
                 use_spec = (
                     False
@@ -2593,6 +2667,7 @@ class FastGemma4Engine:
                             doc_prompts=[full_prompts[d] for d in w_docs],
                             doc_indices=w_docs,
                             apple10_nax=_apple10_nax,
+                            decode_fn=self._loop_decode_fn(),
                         )
                     else:
                         wave_swa_cap = max(

@@ -6,7 +6,7 @@ import collections
 import json
 from pathlib import Path
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -37,6 +37,7 @@ from .speculative import (
     _apply_repeat_penalties_row,
     _pick_valid_token_safe,
     _repeated_4gram_penalties,
+    _resolve_loop_decode_fn,
     _seed_tables,
     _update_ngrams_from_tail,
 )
@@ -867,6 +868,7 @@ def run_decode_mtp(
     constrained_top_m: int = 16,
     apple10_nax: bool | None = None,
     repeat_4gram_breaker: bool | None = None,
+    decode_fn: Callable[[Sequence[int]], str] | None = None,
 ) -> dict[str, Any]:
     """Speculative MTP decode (`B=1..4` Apple9 / `B=1` Apple10, `T=0`) supporting constrained JSON + DFS."""
     if not (1 <= int(B) <= MAX_MTP_BATCH_SIZE):
@@ -887,6 +889,16 @@ def run_decode_mtp(
     t_dec0 = time.perf_counter()
     new_to_old = model.new_to_old
     eff_repeat_breaker = _REPEAT_4GRAM_BREAKER_DEFAULT if repeat_4gram_breaker is None else bool(repeat_4gram_breaker)
+    eff_decode_fn = (
+        _resolve_loop_decode_fn(
+            decode_fn,
+            model=model,
+            grammar=grammar,
+            per_doc_grammars=per_doc_grammars,
+        )
+        if eff_repeat_breaker
+        else None
+    )
     doc_helpers = [per_doc_grammars[b] if per_doc_grammars is not None else grammar for b in range(B)]
     if all(h is None for h in doc_helpers):
         return _run_decode_mtp_unconstrained(
@@ -903,6 +915,7 @@ def run_decode_mtp(
             t_dec0=t_dec0,
             init_am=init_am,
             repeat_4gram_breaker=eff_repeat_breaker,
+            decode_fn=eff_decode_fn,
         )
 
     orig_doc_ids = [int(doc_indices[b]) if doc_indices is not None else b for b in range(B)]
@@ -975,6 +988,7 @@ def run_decode_mtp(
             min_prior_hits=_REPEAT_4GRAM_MIN_HITS_CONSTRAINED if constrained else _REPEAT_4GRAM_MIN_HITS,
             base_penalty=_REPEAT_4GRAM_PENALTY,
             stop_token_ids=stop_token_ids,
+            decode_fn=eff_decode_fn,
         )
 
     def sample_and_queue(
@@ -1426,12 +1440,14 @@ def _run_decode_mtp_unconstrained(
     t_dec0: float,
     init_am: mx.array | None = None,
     repeat_4gram_breaker: bool | None = None,
+    decode_fn: Callable[[Sequence[int]], str] | None = None,
 ) -> dict[str, Any]:
     """Zero-sync-between-draft-and-verify unconstrained greedy MTP loop (`0.0` ULP exact to `L_q=1`)."""
     is_slot_cache = "swa_cap" in cache
     slot_mx = mx.arange(B, dtype=mx.int32)
     new_to_old = model.new_to_old
     eff_repeat_breaker = _REPEAT_4GRAM_BREAKER_DEFAULT if repeat_4gram_breaker is None else bool(repeat_4gram_breaker)
+    eff_decode_fn = _resolve_loop_decode_fn(decode_fn, model=model) if eff_repeat_breaker else None
     gen_toks: list[list[int]] = [[] for _ in range(B)]
     done = [False] * B
     active = list(range(B))
@@ -1523,6 +1539,7 @@ def _run_decode_mtp_unconstrained(
                     min_prior_hits=_REPEAT_4GRAM_MIN_HITS,
                     base_penalty=_REPEAT_4GRAM_PENALTY,
                     stop_token_ids=stop_token_ids,
+                    decode_fn=eff_decode_fn,
                 )
                 if pen and pred in pen:
                     x_cell = x_step[r : r + 1, pos : pos + 1, :]

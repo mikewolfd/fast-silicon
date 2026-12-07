@@ -153,6 +153,50 @@ _ROLLING_AUTO_MIN_B: int = 16
 _ROLLING_AUTO_MAX_B: int = 64  # largest slot count measured on the M5; raise it when a larger one is measured
 _ROLLING_AUTO_MAX_HOST_GB: int = 28
 
+_AUTO_ANSWER_RESERVE_MIN_MAX_TOKENS: int = 512
+_AUTO_ANSWER_RESERVE_MAX_TOKENS: int = 128
+
+
+def _resolve_qwen3_thinking_budget(
+    *,
+    max_tokens: int,
+    enable_thinking: bool,
+    thinking_budget_tokens: int | None,
+    default_thinking_budget: int = 0,
+    allow_short_thinking_budget: bool = False,
+    auto_answer_reserve: bool = True,
+) -> tuple[int, bool]:
+    """Resolve `(thinking_budget, bound_answer_to_total)` honoring Qwen3's 384-tok valley guard.
+
+    When `enable_thinking=True`, no explicit `thinking_budget_tokens` (or positive engine default)
+    is given, `auto_answer_reserve=True`, and `max_tokens >= 512`, reserves
+    `min(128, max_tokens // 4)` tail tokens so thinking closes cleanly before `max_tokens`
+    exhaustion (`thinking_budget >= 384`). Otherwise preserves exact legacy semantics.
+    """
+    explicit_budget = thinking_budget_tokens is not None or int(default_thinking_budget) > 0
+    if (
+        auto_answer_reserve
+        and enable_thinking
+        and not explicit_budget
+        and int(max_tokens) >= _AUTO_ANSWER_RESERVE_MIN_MAX_TOKENS
+    ):
+        eff_max = int(max_tokens)
+        reserve = min(_AUTO_ANSWER_RESERVE_MAX_TOKENS, eff_max // 4)
+        eff_think_budget = validate_thinking_budget(
+            eff_max - reserve,
+            enable_thinking=True,
+            allow_short_thinking_budget=allow_short_thinking_budget,
+        )
+        return eff_think_budget, True
+
+    raw_budget = int(default_thinking_budget) if thinking_budget_tokens is None else int(thinking_budget_tokens)
+    eff_budget = validate_thinking_budget(
+        raw_budget if raw_budget > 0 else (None if enable_thinking else 0),
+        enable_thinking=enable_thinking,
+        allow_short_thinking_budget=allow_short_thinking_budget,
+    )
+    return eff_budget, False
+
 
 class FastQwen3Engine:
     """Unified Qwen3.5 / Qwen3.6 inference & structured-extraction engine (`M4` / `M5`)."""
@@ -197,15 +241,8 @@ class FastQwen3Engine:
         if self.kv_sketch_k is not None:
             if self.kv_sketch_k <= self.kv_sketch_n_sinks + self.kv_sketch_n_local:
                 raise ValueError("kv_sketch_k must exceed kv_sketch_n_sinks + kv_sketch_n_local")
-            if isinstance(kv_i8, bool):
-                if kv_i8:
-                    raise ValueError("kv_sketch_k requires kv_i8='bf16', False, or 'auto'")
-            else:
-                kv_mode_s = str(kv_i8).strip().lower()
-                if kv_mode_s not in ("auto", "bf16", "false", "0", "none", "off"):
-                    raise ValueError(
-                        f"kv_sketch_k requires kv_i8='bf16', False, or 'auto'; got {kv_i8!r}"
-                    )
+            if not isinstance(kv_i8, bool) and str(kv_i8).strip().lower() != "auto":
+                normalize_kv_mode(kv_i8)
         self._mlx_cache_limit_mb = int(mlx_cache_limit_mb)
         self._lock = threading.RLock()
         self._grammar_cache: OrderedDict[tuple[str, bool | None], GrammarHelper] = OrderedDict()
@@ -1073,6 +1110,7 @@ class FastQwen3Engine:
         top_p: float = 1.0,
         seed: int | None = None,
         thinking_budget: int,
+        bound_answer_to_total: bool = False,
         speculative: bool | None,
         collect_telemetry: bool,
         inputs_embeds: mx.array | None = None,
@@ -1149,6 +1187,7 @@ class FastQwen3Engine:
         last_h = hidden[:, -1:, :]
         logits: mx.array | None = None
         reasoning_text: str | None = None
+        think_tokens_used = 0
         # Optional Phase 1: Two-phase budgeted thinking (`thinking_budget >= 384`)
         if thinking_budget > 0:
             logits = self.model.project_logits(last_h)
@@ -1188,6 +1227,7 @@ class FastQwen3Engine:
                 cur_h = sh[0, 0]
                 cur_logits = np.asarray(sl[0, 0].astype(mx.float32))
 
+            think_tokens_used = len(think_ids)
             raw_think = self.tokenizer.decode(think_ids, skip_special_tokens=False)
             reasoning_text = raw_think.split("</think>")[0].strip()
             close_suffix = (
@@ -1201,6 +1241,11 @@ class FastQwen3Engine:
             logits = self.model.project_logits(last_h)
             mx.eval(last_h, logits)
 
+        answer_max_tokens = (
+            max(1, int(max_tokens) - think_tokens_used)
+            if (thinking_budget > 0 and bound_answer_to_total)
+            else int(max_tokens)
+        )
         answer_ids: list[int] = list(folded_ff)
         hit_max_tokens = False
 
@@ -1214,11 +1259,11 @@ class FastQwen3Engine:
                     hit_stop_t = True
                     break
                 ff0.append(ti)
-            ff0_cap = ff0[:max_tokens]
+            ff0_cap = ff0[:answer_max_tokens]
             answer_ids.extend(ff0_cap)
-            if len(answer_ids) >= max_tokens:
+            if len(answer_ids) >= answer_max_tokens:
                 hit_max_tokens = not (
-                    len(ff0) == max_tokens and (hit_stop_t or (matcher.is_stopped() and matcher.is_accepting()))
+                    len(ff0) == answer_max_tokens and (hit_stop_t or (matcher.is_stopped() and matcher.is_accepting()))
                 )
             elif hit_stop_t or matcher.is_stopped():
                 return self._finalize_item(
@@ -1256,7 +1301,7 @@ class FastQwen3Engine:
         _decode_tokens = self._loop_decode_fn()
 
         # Sample first non-FF token from prefill logits (lazy GPU argmax when thinking_budget <= 0)
-        if len(answer_ids) < max_tokens and (matcher is None or not matcher.is_stopped()):
+        if len(answer_ids) < answer_max_tokens and (matcher is None or not matcher.is_stopped()):
             if logits is not None:
                 cur_h_1d = last_h[0, 0]
                 cur_logits_1d = np.asarray(logits[0, 0].astype(mx.float32))
@@ -1302,7 +1347,7 @@ class FastQwen3Engine:
                     if not matcher.is_stopped():
                         ff_more = [int(t) for t in matcher.compute_ff_tokens() if int(t) not in self.tokenizer.stop_token_ids]
                         if ff_more:
-                            rem = max_tokens - len(answer_ids)
+                            rem = answer_max_tokens - len(answer_ids)
                             used_ff = ff_more[:rem]
                             matcher.consume_tokens(used_ff)
                             answer_ids.extend(used_ff)
@@ -1349,8 +1394,8 @@ class FastQwen3Engine:
             else None
         )
 
-        for _step in range(max_tokens):
-            if not pending_tokens or len(answer_ids) >= max_tokens or (matcher is not None and matcher.is_stopped()):
+        for _step in range(answer_max_tokens):
+            if not pending_tokens or len(answer_ids) >= answer_max_tokens or (matcher is not None and matcher.is_stopped()):
                 break
             if len(answer_ids) >= 24 and detect_catastrophic_token_loop(answer_ids, decode_fn=_decode_tokens) is not None:
                 hit_max_tokens = True
@@ -1359,11 +1404,11 @@ class FastQwen3Engine:
             if (
                 use_spec
                 and len(pending_tokens) == 1
-                and (max_tokens - len(answer_ids)) >= 2
+                and (answer_max_tokens - len(answer_ids)) >= 2
                 and (matcher is None or not matcher.is_stopped())
             ):
                 last_tok = pending_tokens[0]
-                cap_k = min(draft_k, max_tokens - len(answer_ids) - 1)
+                cap_k = min(draft_k, answer_max_tokens - len(answer_ids) - 1)
                 drafts: list[int] = []
                 mtp_prev_off = 0
                 if self.mtp_drafter is not None and mtp_cache is not None:
@@ -1499,7 +1544,7 @@ class FastQwen3Engine:
                         if etok in self.tokenizer.stop_token_ids:
                             stopped = True
                             break
-                        if len(answer_ids) >= max_tokens:
+                        if len(answer_ids) >= answer_max_tokens:
                             hit_max_tokens = True
                             stopped = True
                             break
@@ -1522,7 +1567,7 @@ class FastQwen3Engine:
                                     if int(t) not in self.tokenizer.stop_token_ids
                                 ]
                                 if ff_more:
-                                    rem_toks = max(0, max_tokens - len(answer_ids))
+                                    rem_toks = max(0, answer_max_tokens - len(answer_ids))
                                     used_ff = ff_more[:rem_toks]
                                     if used_ff:
                                         matcher.consume_tokens(used_ff)
@@ -1587,8 +1632,8 @@ class FastQwen3Engine:
                     pending_tokens = []
                     break
                 ff_more = [int(t) for t in matcher.compute_ff_tokens() if int(t) not in self.tokenizer.stop_token_ids]
-                if ff_more and len(answer_ids) < max_tokens:
-                    rem = max_tokens - len(answer_ids)
+                if ff_more and len(answer_ids) < answer_max_tokens:
+                    rem = answer_max_tokens - len(answer_ids)
                     used_ff = ff_more[:rem]
                     matcher.consume_tokens(used_ff)
                     answer_ids.extend(used_ff)
@@ -1599,7 +1644,7 @@ class FastQwen3Engine:
             else:
                 pending_tokens = [nxt_tok]
 
-        if len(answer_ids) >= max_tokens and not (
+        if len(answer_ids) >= answer_max_tokens and not (
             matcher is not None and matcher.is_stopped() and matcher.is_accepting()
         ):
             hit_max_tokens = True
@@ -1976,6 +2021,7 @@ class FastQwen3Engine:
         enable_thinking: bool | None = None,
         thinking_budget_tokens: int | None = None,
         allow_short_thinking_budget: bool = False,
+        auto_answer_reserve: bool = True,
         reasoning_prefix_field: str | None = None,
         collect_telemetry: bool = False,
         compact_active: bool = True,
@@ -1993,11 +2039,13 @@ class FastQwen3Engine:
 
         t0 = time.perf_counter()
         eff_think = self.default_enable_thinking if enable_thinking is None else bool(enable_thinking)
-        raw_budget = self.default_thinking_budget if thinking_budget_tokens is None else int(thinking_budget_tokens)
-        eff_budget = validate_thinking_budget(
-            raw_budget if raw_budget > 0 else (None if eff_think else 0),
+        eff_budget, bound_answer_to_total = _resolve_qwen3_thinking_budget(
+            max_tokens=int(max_tokens),
             enable_thinking=eff_think,
+            thinking_budget_tokens=thinking_budget_tokens,
+            default_thinking_budget=self.default_thinking_budget,
             allow_short_thinking_budget=allow_short_thinking_budget,
+            auto_answer_reserve=auto_answer_reserve,
         )
         use_two_phase = eff_budget > 0
 
@@ -2056,6 +2104,9 @@ class FastQwen3Engine:
             norm_images = [_norm_item_images(x) for x in images]
 
         extra_stats: dict[str, Any] = {}
+        if bound_answer_to_total:
+            extra_stats["auto_answer_reserve"] = True
+            extra_stats["thinking_budget"] = eff_budget
         with self._lock:
             base_wave_bs = int(batch_size) if batch_size is not None else min(n_docs, self.default_max_b_slots)
             eff_wave_bs = self._memory_governor.adapt(
@@ -2089,6 +2140,7 @@ class FastQwen3Engine:
                                 top_p=float(top_p),
                                 seed=seed_i,
                                 thinking_budget=eff_budget,
+                                bound_answer_to_total=bound_answer_to_total,
                                 speculative=speculative,
                                 collect_telemetry=collect_telemetry,
                                 inputs_embeds=inp_emb,
@@ -2113,6 +2165,7 @@ class FastQwen3Engine:
                                 top_p=float(top_p),
                                 seed=seed_i,
                                 thinking_budget=eff_budget,
+                                bound_answer_to_total=bound_answer_to_total,
                                 speculative=speculative,
                                 collect_telemetry=collect_telemetry,
                                 fallback_counter=fb_counter,
@@ -2256,6 +2309,7 @@ class FastQwen3Engine:
                             top_p=float(top_p),
                             seed=(int(seed) + idx if seed is not None else None),
                             thinking_budget=eff_budget,
+                            bound_answer_to_total=bound_answer_to_total,
                             speculative=speculative,
                             collect_telemetry=collect_telemetry,
                             fallback_counter=fb_counter,
@@ -2650,19 +2704,20 @@ class FastQwen3Engine:
         enable_thinking: bool | None = None,
         thinking_budget_tokens: int | None = None,
         allow_short_thinking_budget: bool = False,
+        auto_answer_reserve: bool = True,
         reasoning_prefix_field: str | None = None,
         collect_telemetry: bool = False,
         **extra_kwargs: Any,
     ) -> GenerationItem:
         if images:
             eff_think = self.default_enable_thinking if enable_thinking is None else bool(enable_thinking)
-            raw_budget = (
-                self.default_thinking_budget if thinking_budget_tokens is None else int(thinking_budget_tokens)
-            )
-            eff_budget = validate_thinking_budget(
-                raw_budget if raw_budget > 0 else (None if eff_think else 0),
+            eff_budget, bound_answer_to_total = _resolve_qwen3_thinking_budget(
+                max_tokens=int(max_tokens),
                 enable_thinking=eff_think,
+                thinking_budget_tokens=thinking_budget_tokens,
+                default_thinking_budget=self.default_thinking_budget,
                 allow_short_thinking_budget=allow_short_thinking_budget,
+                auto_answer_reserve=auto_answer_reserve,
             )
             gram: GrammarHelper | None = None
             schema_obj: dict[str, Any] | None = None
@@ -2692,6 +2747,7 @@ class FastQwen3Engine:
                     top_p=float(top_p),
                     seed=seed,
                     thinking_budget=eff_budget,
+                    bound_answer_to_total=bound_answer_to_total,
                     speculative=speculative,
                     collect_telemetry=collect_telemetry,
                     inputs_embeds=inputs_embeds,
@@ -2714,6 +2770,7 @@ class FastQwen3Engine:
             enable_thinking=enable_thinking,
             thinking_budget_tokens=thinking_budget_tokens,
             allow_short_thinking_budget=allow_short_thinking_budget,
+            auto_answer_reserve=auto_answer_reserve,
             reasoning_prefix_field=reasoning_prefix_field,
             collect_telemetry=collect_telemetry,
             **extra_kwargs,
