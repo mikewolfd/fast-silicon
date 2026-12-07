@@ -52,6 +52,234 @@ from .ple import (
 
 _LAYER = re.compile(r"(?:mtp\.)?layers\.\d+\.")
 _EXPERT = re.compile(r"mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.(.+)")
+_MIXED_EXPERT_FIELDS = frozenset(
+    {
+        "gate_up_proj_q4",
+        "gate_up_proj_q3",
+        "down_proj_q4",
+        "down_proj_q3",
+        "gate_proj_q4",
+        "up_proj_q4",
+        "gate_proj_q3",
+        "up_proj_q3",
+    }
+)
+
+
+def _is_mixed_switch_glu_field(field: str) -> bool:
+    for prefix in ("mlp.switch_mlp.", "mlp.experts."):
+        if field.startswith(prefix):
+            rest = field[len(prefix) :]
+            if rest == "n_hot":
+                return True
+            head = rest.split(".", 1)[0]
+            if head in _MIXED_EXPERT_FIELDS:
+                return True
+    return False
+
+
+def _config_layer_mixed_n_hot(config: Qwen4Config, layer_idx: int | None) -> int | None:
+    """Resolve optional per-layer `n_hot` metadata from config / quantization dicts."""
+    if layer_idx is None:
+        return None
+    idx_str = str(layer_idx)
+    tables: list[dict] = []
+    for root in (
+        getattr(config, "mixed_bit_experts", None),
+        config.quantization_config,
+        config.quantization,
+    ):
+        if isinstance(root, dict) and root:
+            tables.append(root)
+            nested = root.get("mixed_bit_experts")
+            if isinstance(nested, dict) and nested:
+                tables.append(nested)
+
+    for tbl in tables:
+        for seq_key in ("n_hot_per_layer", "expert_n_hot", "n_hot"):
+            val = tbl.get(seq_key)
+            if isinstance(val, (list, tuple)) and 0 <= layer_idx < len(val):
+                return int(val[layer_idx])
+            if isinstance(val, dict):
+                if idx_str in val:
+                    return int(val[idx_str])
+                if layer_idx in val:
+                    return int(val[layer_idx])
+        layers_tbl = tbl.get("layers")
+        if isinstance(layers_tbl, dict):
+            entry = layers_tbl.get(idx_str, layers_tbl.get(layer_idx))
+            if isinstance(entry, int):
+                return int(entry)
+            if isinstance(entry, dict) and "n_hot" in entry:
+                return int(entry["n_hot"])
+        ov = tbl.get(f"layers.{layer_idx}.mlp.switch_mlp")
+        if isinstance(ov, dict) and "n_hot" in ov:
+            return int(ov["n_hot"])
+    return None
+
+
+def _build_mixed_expert_proj(
+    params: dict[str, mx.array],
+    original: str,
+    *,
+    expected_experts: int,
+    out_dim: int,
+    in_dim: int,
+    expected_bits: int,
+) -> _ExpertProjection:
+    """Validate and construct an affine `Q4_g64` or `Q3_g64` `_ExpertProjection`."""
+    expected_keys = {"weight", "scales", "biases"}
+    if set(params) != expected_keys:
+        raise ValueError(
+            f"{original} has parameters {set(params)}, expected {expected_keys}"
+        )
+    if in_dim % 64 != 0 or (in_dim * expected_bits) % 32 != 0:
+        raise ValueError(
+            f"Unsupported mixed-bit in_dim={in_dim} for bits={expected_bits} at {original}"
+        )
+    w, s, b = params["weight"], params["scales"], params["biases"]
+    exp_w = (expected_experts, out_dim, (in_dim * expected_bits) // 32)
+    exp_s = (expected_experts, out_dim, in_dim // 64)
+    if w.shape != exp_w:
+        raise ValueError(f"{original}.weight expected {exp_w}, got {w.shape}")
+    if s.shape != exp_s:
+        raise ValueError(f"{original}.scales expected {exp_s}, got {s.shape}")
+    if b.shape != exp_s:
+        raise ValueError(f"{original}.biases expected {exp_s}, got {b.shape}")
+    proj = _ExpertProjection(expected_experts, out_dim, in_dim)
+    proj.spec = {"group_size": 64, "bits": int(expected_bits), "mode": "affine"}
+    proj.weight = w
+    proj.scales = s
+    proj.biases = b
+    return proj
+
+
+def _bind_mixed_switch_glu(
+    config: Qwen4Config,
+    switch_glu: _SwitchGLU,
+    layer_idx: int | None,
+    values: dict[str, mx.array],
+    names: dict[str, str],
+) -> None:
+    """Populate offline-permuted `[0, n_hot) Q4_g64 | [n_hot, E) Q3_g64` projections."""
+    prefix = "mlp.switch_mlp."
+    for legacy in ("gate_up_proj.weight", "down_proj.weight"):
+        if prefix + legacy in values:
+            raise ValueError(
+                f"Conflicting uniform and mixed-bit SwitchGLU tensors in layer {layer_idx}"
+            )
+
+    gu_q4 = _take_fields(values, prefix + "gate_up_proj_q4")
+    gu_q3 = _take_fields(values, prefix + "gate_up_proj_q3")
+    dn_q4 = _take_fields(values, prefix + "down_proj_q4")
+    dn_q3 = _take_fields(values, prefix + "down_proj_q3")
+    n_hot_arr = values.pop(prefix + "n_hot", None)
+
+    # Treat explicit 0-expert empty shards cleanly as absent.
+    if gu_q4 and "weight" in gu_q4 and int(gu_q4["weight"].shape[0]) == 0:
+        gu_q4 = {}
+    if dn_q4 and "weight" in dn_q4 and int(dn_q4["weight"].shape[0]) == 0:
+        dn_q4 = {}
+    if gu_q3 and "weight" in gu_q3 and int(gu_q3["weight"].shape[0]) == 0:
+        gu_q3 = {}
+    if dn_q3 and "weight" in dn_q3 and int(dn_q3["weight"].shape[0]) == 0:
+        dn_q3 = {}
+
+    if bool(gu_q4) != bool(dn_q4):
+        raise ValueError(
+            f"Layer {layer_idx}: gate_up_proj_q4 and down_proj_q4 must be present together"
+        )
+    if bool(gu_q3) != bool(dn_q3):
+        raise ValueError(
+            f"Layer {layer_idx}: gate_up_proj_q3 and down_proj_q3 must be present together"
+        )
+    if not gu_q4 and not gu_q3:
+        raise ValueError(f"Layer {layer_idx}: missing mixed-bit SwitchGLU expert weights")
+
+    n_q4 = int(gu_q4["weight"].shape[0]) if gu_q4 else 0
+    n_q3 = int(gu_q3["weight"].shape[0]) if gu_q3 else 0
+    if n_q4 + n_q3 != config.num_experts:
+        raise ValueError(
+            f"Layer {layer_idx}: mixed-bit expert counts Q4({n_q4}) + Q3({n_q3}) != {config.num_experts}"
+        )
+
+    tensor_n_hot: int | None = None
+    if n_hot_arr is not None:
+        if int(n_hot_arr.size) != 1:
+            raise ValueError(
+                f"Layer {layer_idx}: mlp.switch_mlp.n_hot must be scalar/1-element, got {n_hot_arr.shape}"
+            )
+        tensor_n_hot = int(n_hot_arr.reshape(-1)[0].item())  # guard: allow-eval
+
+    cfg_n_hot = _config_layer_mixed_n_hot(config, layer_idx)
+    if tensor_n_hot is not None and cfg_n_hot is not None and tensor_n_hot != cfg_n_hot:
+        raise ValueError(
+            f"Layer {layer_idx}: checkpoint tensor n_hot={tensor_n_hot} != config n_hot={cfg_n_hot}"
+        )
+    meta_n_hot = tensor_n_hot if tensor_n_hot is not None else cfg_n_hot
+    if meta_n_hot is not None and meta_n_hot != n_q4:
+        raise ValueError(
+            f"Layer {layer_idx}: metadata n_hot={meta_n_hot} != Q4 expert count {n_q4}"
+        )
+    n_hot = n_q4
+
+    h, i = int(config.hidden_size), int(config.moe_intermediate_size)
+    gu_proj_q4 = (
+        _build_mixed_expert_proj(
+            gu_q4,
+            _source_module(names.get(prefix + "gate_up_proj_q4.weight", prefix + "gate_up_proj_q4")),
+            expected_experts=n_q4,
+            out_dim=2 * i,
+            in_dim=h,
+            expected_bits=4,
+        )
+        if gu_q4
+        else None
+    )
+    dn_proj_q4 = (
+        _build_mixed_expert_proj(
+            dn_q4,
+            _source_module(names.get(prefix + "down_proj_q4.weight", prefix + "down_proj_q4")),
+            expected_experts=n_q4,
+            out_dim=h,
+            in_dim=i,
+            expected_bits=4,
+        )
+        if dn_q4
+        else None
+    )
+    gu_proj_q3 = (
+        _build_mixed_expert_proj(
+            gu_q3,
+            _source_module(names.get(prefix + "gate_up_proj_q3.weight", prefix + "gate_up_proj_q3")),
+            expected_experts=n_q3,
+            out_dim=2 * i,
+            in_dim=h,
+            expected_bits=3,
+        )
+        if gu_q3
+        else None
+    )
+    dn_proj_q3 = (
+        _build_mixed_expert_proj(
+            dn_q3,
+            _source_module(names.get(prefix + "down_proj_q3.weight", prefix + "down_proj_q3")),
+            expected_experts=n_q3,
+            out_dim=h,
+            in_dim=i,
+            expected_bits=3,
+        )
+        if dn_q3
+        else None
+    )
+    switch_glu.configure_mixed_bit(
+        n_hot=n_hot,
+        num_experts=config.num_experts,
+        gate_up_proj_q4=gu_proj_q4,
+        gate_up_proj_q3=gu_proj_q3,
+        down_proj_q4=dn_proj_q4,
+        down_proj_q3=dn_proj_q3,
+    )
 
 
 def _canonical(key):
@@ -245,6 +473,23 @@ def _expert_layout(config, weights, names, *, expected_experts=None):
             weights[dest] = mx.concatenate((gate[field], up[field]), axis=-2)
             names[dest] = gate_orig + "." + field
 
+    for suffix in ("_q4", "_q3"):
+        gate_m = _take_fields(weights, prefix + "gate_proj" + suffix)
+        up_m = _take_fields(weights, prefix + "up_proj" + suffix)
+        if gate_m or up_m:
+            if (
+                set(gate_m) != set(up_m)
+                or prefix + "gate_up_proj" + suffix + ".weight" in weights
+            ):
+                raise ValueError(
+                    f"Gate and up mixed-bit expert weights ({suffix}) must have the same layout"
+                )
+            gate_orig = _source_module(names[prefix + "gate_proj" + suffix + ".weight"])
+            for field in gate_m:
+                dest = prefix + "gate_up_proj" + suffix + "." + field
+                weights[dest] = mx.concatenate((gate_m[field], up_m[field]), axis=-2)
+                names[dest] = gate_orig + "." + field
+
 
 def _take_fields(weights, prefix):
     marker = prefix + "."
@@ -270,7 +515,7 @@ def _fill(config, module, weights, names, prefix=""):
             module[key] = _replace(
                 config, obj, params, _source_module(names[path + ".weight"])
             )
-        elif isinstance(obj, _SwitchGLU) and obj._offload is not None:
+        elif isinstance(obj, _SwitchGLU) and (obj._offload is not None or obj.is_mixed_bit):
             continue
         elif isinstance(obj, nn.Module):
             _fill(config, obj, weights, names, path + ".")
@@ -581,6 +826,11 @@ def _complete(
                 )
             elif not is_e8_layer and parts[-2:-1] == ["layers"]:
                 _expert_layout(c, values, names)
+                if any(_is_mixed_switch_glu_field(k) for k in values):
+                    layer_idx = int(leaf) if parts == ["layers", leaf] else None
+                    _bind_mixed_switch_glu(
+                        c, module.mlp.switch_mlp, layer_idx, values, names
+                    )
             _fill(c, module, values, names)
             if values:
                 raise ValueError(
@@ -682,10 +932,26 @@ def load_qwen4_model(
             )
         e8_layer_set = set(e8_manifest.layer_files)
 
+    mixed_layer_set: set[int] = set()
+    for original in index:
+        key = _canonical(original)
+        if m_lay := _LAYER.match(key):
+            comp = m_lay[0][:-1]
+            fld = key[m_lay.end() :]
+            if comp.startswith("layers.") and _is_mixed_switch_glu_field(fld):
+                mixed_layer_set.add(int(comp.split(".", 1)[1]))
+
     all_layers_e8 = (
         e8_manifest is not None and len(e8_layer_set) == config.num_hidden_layers
     )
-    if all_layers_e8 and cold_expert_offload_ratio == "auto" and cold_expert_hot_ids is None:
+    all_layers_resident_custom = (
+        len(e8_layer_set | mixed_layer_set) == config.num_hidden_layers
+    )
+    if (
+        all_layers_resident_custom
+        and cold_expert_offload_ratio == "auto"
+        and cold_expert_hot_ids is None
+    ):
         eff_offload_ratio = 0.0
     else:
         eff_offload_ratio = resolve_cold_expert_offload_ratio(
@@ -697,19 +963,35 @@ def load_qwen4_model(
         if cold_expert_hot_ids is not None
         else None
     )
+    if mixed_layer_set and (
+        (cold_expert_offload_ratio != "auto" and eff_offload_ratio > 0.0)
+        or (hot_ids_map is not None and any(li in mixed_layer_set for li in hot_ids_map))
+    ):
+        raise ValueError(
+            "Cold-expert LRU offload is not supported on mixed-bit SwitchGLU layers; "
+            "pass cold_expert_offload_ratio=0.0."
+        )
     model = Qwen4LanguageModel(config, load_mtp=load_mtp, fp32_router=fp32_router)
     model._model_dir = directory
     model._fp32_router = bool(fp32_router)
-    model._cold_expert_offload_ratio = 0.0 if all_layers_e8 else float(eff_offload_ratio)
+    model._cold_expert_offload_ratio = (
+        0.0 if all_layers_resident_custom else float(eff_offload_ratio)
+    )
     offload_pool = (
         ExpertOffloadPool(use_mmap=bool(cold_expert_use_mmap))
-        if (not all_layers_e8 and (eff_offload_ratio > 0.0 or hot_ids_map is not None))
+        if (
+            not all_layers_resident_custom
+            and (eff_offload_ratio > 0.0 or hot_ids_map is not None)
+        )
         else None
     )
     model._expert_offload_pool = offload_pool
     # Release placeholder lazy `_SwitchGLU` tensors on E8-replaced layers BEFORE any shard eval.
     for li in e8_layer_set:
         model.layers[li].mlp.switch_mlp = None
+    for li in mixed_layer_set - e8_layer_set:
+        model.layers[li].mlp.switch_mlp.pop("gate_up_proj", None)
+        model.layers[li].mlp.switch_mlp.pop("down_proj", None)
     if active_vocab_size is not None:
         if not 0 < active_vocab_size <= config.vocab_size:
             raise ValueError("active_vocab_size must fit the configured vocabulary")
@@ -739,7 +1021,7 @@ def load_qwen4_model(
         offload_layer_sources: dict[int, dict[str, tuple[Path, str]]] = defaultdict(dict)
         if offload_pool is not None:
             for li in range(config.num_hidden_layers):
-                if li in e8_layer_set:
+                if li in e8_layer_set or li in mixed_layer_set:
                     continue
                 if hot_ids_map is not None and li in hot_ids_map:
                     prewarm = select_hot_expert_ids(

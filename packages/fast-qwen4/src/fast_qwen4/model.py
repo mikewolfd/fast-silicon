@@ -21,6 +21,10 @@ from fast_shared.gdn_kernels import (
     normalize_gdn_state_mode,
 )
 from fast_shared.moe_qmv_metal import (
+    DEFAULT_MOE_QMV_MAX_M,
+    _apply_glu_act,
+    gather_qmm_mixed_prefill,
+    moe_qmv_mixed_switch_glu,
     moe_qmv_uniform_switch_glu,
     supports_moe_qmv_metal,
 )
@@ -141,6 +145,7 @@ class Qwen4Config:
     rope_parameters: dict = field(default_factory=_default_rope)
     quantization: dict = field(default_factory=dict)
     quantization_config: dict = field(default_factory=dict)
+    mixed_bit_experts: dict = field(default_factory=dict)
     mtp: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -150,6 +155,7 @@ class Qwen4Config:
         }
         self.quantization = self.quantization or {}
         self.quantization_config = self.quantization_config or {}
+        self.mixed_bit_experts = self.mixed_bit_experts or {}
         self.mtp = self.mtp or {}
         if self.layer_types is None:
             self.layer_types = [
@@ -826,12 +832,122 @@ class _SwitchGLU(nn.Module):
         h, i = config.hidden_size, config.moe_intermediate_size
         self.gate_up_proj = _ExpertProjection(e, 2 * i, h)
         self.down_proj = _ExpertProjection(e, h, i)
+        self._num_experts = int(e)
         self._hidden_size = int(h)
         self._interm_size = int(i)
         self._offload = None
+        self._mixed_n_hot: int | None = None
+
+    @property
+    def is_mixed_bit(self) -> bool:
+        return self._mixed_n_hot is not None
+
+    @property
+    def n_hot(self) -> int | None:
+        return self._mixed_n_hot
+
+    def configure_mixed_bit(
+        self,
+        *,
+        n_hot: int,
+        num_experts: int | None = None,
+        gate_up_proj_q4: _ExpertProjection | None = None,
+        gate_up_proj_q3: _ExpertProjection | None = None,
+        down_proj_q4: _ExpertProjection | None = None,
+        down_proj_q3: _ExpertProjection | None = None,
+    ) -> "_SwitchGLU":
+        """Bind offline-permuted `[0, n_hot) Q4_g64 | [n_hot, E) Q3_g64` expert projections."""
+        total_e = self._num_experts if num_experts is None else int(num_experts)
+        n_hot_i = int(n_hot)
+        if not 0 <= n_hot_i <= total_e:
+            raise ValueError(
+                f"Mixed-bit n_hot={n_hot_i} out of bounds for num_experts={total_e}"
+            )
+        if n_hot_i > 0:
+            if gate_up_proj_q4 is None or down_proj_q4 is None:
+                raise ValueError(
+                    f"gate_up_proj_q4 and down_proj_q4 required when n_hot={n_hot_i} > 0"
+                )
+            for proj_name, proj in (
+                ("gate_up_proj_q4", gate_up_proj_q4),
+                ("down_proj_q4", down_proj_q4),
+            ):
+                spec = proj.spec or {}
+                if (
+                    spec.get("mode") != "affine"
+                    or int(spec.get("bits", 0)) != 4
+                    or int(spec.get("group_size", 0)) != 64
+                    or proj.get("biases") is None
+                ):
+                    raise ValueError(
+                        f"{proj_name} must be affine Q4_g64 with biases, got {spec}"
+                    )
+                if int(proj.weight.shape[0]) != n_hot_i:
+                    raise ValueError(
+                        f"{proj_name} has {int(proj.weight.shape[0])} experts, expected n_hot={n_hot_i}"
+                    )
+        else:
+            gate_up_proj_q4 = None
+            down_proj_q4 = None
+
+        n_cold = total_e - n_hot_i
+        if n_cold > 0:
+            if gate_up_proj_q3 is None or down_proj_q3 is None:
+                raise ValueError(
+                    f"gate_up_proj_q3 and down_proj_q3 required when n_hot={n_hot_i} < {total_e}"
+                )
+            for proj_name, proj in (
+                ("gate_up_proj_q3", gate_up_proj_q3),
+                ("down_proj_q3", down_proj_q3),
+            ):
+                spec = proj.spec or {}
+                if (
+                    spec.get("mode") != "affine"
+                    or int(spec.get("bits", 0)) != 3
+                    or int(spec.get("group_size", 0)) != 64
+                    or proj.get("biases") is None
+                ):
+                    raise ValueError(
+                        f"{proj_name} must be affine Q3_g64 with biases, got {spec}"
+                    )
+                if int(proj.weight.shape[0]) != n_cold:
+                    raise ValueError(
+                        f"{proj_name} has {int(proj.weight.shape[0])} experts, expected {n_cold}"
+                    )
+        else:
+            gate_up_proj_q3 = None
+            down_proj_q3 = None
+
+        # Drop placeholder uniform projections so lazy zeros are never materialized.
+        self.pop("gate_up_proj", None)
+        self.pop("down_proj", None)
+        self.pop("gate_up_proj_q4", None)
+        self.pop("gate_up_proj_q3", None)
+        self.pop("down_proj_q4", None)
+        self.pop("down_proj_q3", None)
+        if gate_up_proj_q4 is not None:
+            self.gate_up_proj_q4 = gate_up_proj_q4
+            self.down_proj_q4 = down_proj_q4
+        if gate_up_proj_q3 is not None:
+            self.gate_up_proj_q3 = gate_up_proj_q3
+            self.down_proj_q3 = down_proj_q3
+        self._num_experts = int(total_e)
+        self._mixed_n_hot = n_hot_i
+        return self
+
+    def _mixed_tuples(self):
+        gu_q4 = self.get("gate_up_proj_q4")
+        gu_q3 = self.get("gate_up_proj_q3")
+        dn_q4 = self.get("down_proj_q4")
+        dn_q3 = self.get("down_proj_q3")
+        h_gu = (gu_q4.weight, gu_q4.scales, gu_q4.biases) if gu_q4 is not None else None
+        c_gu = (gu_q3.weight, gu_q3.scales, gu_q3.biases) if gu_q3 is not None else None
+        h_dn = (dn_q4.weight, dn_q4.scales, dn_q4.biases) if dn_q4 is not None else None
+        c_dn = (dn_q3.weight, dn_q3.scales, dn_q3.biases) if dn_q3 is not None else None
+        return h_gu, c_gu, h_dn, c_dn
 
     def _can_qmv_metal(self, x, experts, *, exact: bool) -> int | None:
-        if exact or self._offload is not None:
+        if exact or self._offload is not None or self._mixed_n_hot is not None:
             return None
         if os.environ.get("FAST_SILICON_DISABLE_MOE_QMV_METAL", "0") == "1":
             return None
@@ -876,6 +992,78 @@ class _SwitchGLU(nn.Module):
             from .expert_offload import offload_switch_glu_forward_sorted
 
             return offload_switch_glu_forward_sorted(self, x, experts)
+        if self._mixed_n_hot is not None:
+            m_tasks = int(experts.size)
+            if m_tasks == 0:
+                return mx.zeros((0, 1, self._hidden_size), dtype=x.dtype), mx.zeros(
+                    (0,), dtype=mx.uint32
+                )
+            h_gu, c_gu, h_dn, c_dn = self._mixed_tuples()
+            metal_disabled = os.environ.get("FAST_SILICON_DISABLE_MOE_QMV_METAL", "0") == "1"
+            if (
+                m_tasks <= DEFAULT_MOE_QMV_MAX_M
+                and not metal_disabled
+                and supports_moe_qmv_metal(
+                    bits=(4, 3),
+                    group_size=64,
+                    k_dim=self._hidden_size,
+                    n_dim=2 * self._interm_size,
+                    m_tasks=m_tasks,
+                    dtype=x.dtype,
+                )
+                and supports_moe_qmv_metal(
+                    bits=(4, 3),
+                    group_size=64,
+                    k_dim=self._interm_size,
+                    n_dim=self._hidden_size,
+                    m_tasks=m_tasks,
+                    dtype=x.dtype,
+                )
+            ):
+                out = moe_qmv_mixed_switch_glu(
+                    x,
+                    *(h_gu if h_gu is not None else (None, None, None)),
+                    *(c_gu if c_gu is not None else (None, None, None)),
+                    *(h_dn if h_dn is not None else (None, None, None)),
+                    *(c_dn if c_dn is not None else (None, None, None)),
+                    experts,
+                    n_hot=self._mixed_n_hot,
+                    k_dim=self._hidden_size,
+                    interm_dim=self._interm_size,
+                    act="silu",
+                )
+                return out.reshape(m_tasks, 1, self._hidden_size), _id_inv_order(
+                    m_tasks, 1
+                )
+            flat_eids = experts.reshape(-1).astype(mx.uint32)
+            order = mx.argsort(flat_eids)
+            rhs = flat_eids[order]
+            lhs = (order // int(experts.shape[-1])).astype(mx.uint32)
+            x_flat = mx.contiguous(x.reshape(-1, self._hidden_size))
+            gu = gather_qmm_mixed_prefill(
+                x_flat,
+                rhs,
+                lhs,
+                hot_tuple=h_gu,
+                cold_tuple=c_gu,
+                n_hot=self._mixed_n_hot,
+                num_experts=self._num_experts,
+                n_dim=2 * self._interm_size,
+            )
+            g, u = mx.split(gu, 2, axis=-1)
+            mid = _apply_glu_act(g, u, "silu")
+            mid_lhs = mx.arange(m_tasks, dtype=mx.uint32)
+            down = gather_qmm_mixed_prefill(
+                mid,
+                rhs,
+                mid_lhs,
+                hot_tuple=h_dn,
+                cold_tuple=c_dn,
+                n_hot=self._mixed_n_hot,
+                num_experts=self._num_experts,
+                n_dim=self._hidden_size,
+            )
+            return down[:, None, :], mx.argsort(order).astype(mx.uint32)
         order = mx.argsort(experts.reshape(-1))
         rhs = experts.reshape(-1)[order]
         lhs = order // experts.shape[-1]
@@ -889,6 +1077,20 @@ class _SwitchGLU(nn.Module):
             from .expert_offload import offload_switch_glu_call
 
             return offload_switch_glu_call(self, x, experts, exact=exact)
+        if self._mixed_n_hot is not None:
+            h_gu, c_gu, h_dn, c_dn = self._mixed_tuples()
+            return moe_qmv_mixed_switch_glu(
+                x,
+                *(h_gu if h_gu is not None else (None, None, None)),
+                *(c_gu if c_gu is not None else (None, None, None)),
+                *(h_dn if h_dn is not None else (None, None, None)),
+                *(c_dn if c_dn is not None else (None, None, None)),
+                experts,
+                n_hot=self._mixed_n_hot,
+                k_dim=self._hidden_size,
+                interm_dim=self._interm_size,
+                act="silu",
+            )
         qmv_bits = self._can_qmv_metal(x, experts, exact=exact)
         if qmv_bits is not None:
             return moe_qmv_uniform_switch_glu(
