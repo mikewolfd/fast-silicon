@@ -31,7 +31,9 @@ from fast_shared.kv_sketch import (
     RoPEProfile,
     SketchKVCache,
     can_use_sparse_gather_4d,
+    can_use_sparse_gather_4d_quant_ht,
     sparse_gather_sdpa_4d_metal,
+    sparse_gather_sdpa_4d_quant_ht_metal,
     zero_copy_gather_disabled,
 )
 
@@ -496,8 +498,6 @@ class GrowingKVCache:
         if self.kv_sketch_k is not None:
             if self.kv_sketch_k <= self.kv_sketch_n_sinks + self.kv_sketch_n_local:
                 raise ValueError("kv_sketch_k must exceed kv_sketch_n_sinks + kv_sketch_n_local")
-            if self.kv_mode != "bf16":
-                raise ValueError("kv_sketch_k requires kv_mode='bf16'")
         self._qcache: QuantizedKVCache | None = (
             QuantizedKVCache(
                 step=self.step,
@@ -520,8 +520,8 @@ class GrowingKVCache:
             self._qcache.offset = val
         else:
             self._offset = val
-            if self._sketch is not None and val < self._sketch.offset:
-                self._sketch.rewind_to(val)
+        if self._sketch is not None and val < self._sketch.offset:
+            self._sketch.rewind_to(val)
 
     def _ensure_capacity(self, b: int, h_kv: int, needed: int, d: int, dtype: mx.Dtype) -> int:
         prev = self._offset
@@ -536,15 +536,45 @@ class GrowingKVCache:
             self.values = new_v
         return prev
 
+    def _append_sketch_post_rope(
+        self,
+        k_post_rope: mx.array,
+        *,
+        q_prefill: mx.array | None = None,
+    ) -> None:
+        if self.kv_sketch_k is None:
+            return
+        b, h_kv, _s, d = k_post_rope.shape
+        if b == 1 and d == 256:
+            if self._sketch is None:
+                self._sketch = SketchKVCache(
+                    n_kv_heads=h_kv,
+                    head_dim=d,
+                    profile=self.kv_sketch_profile,
+                    n_sinks=self.kv_sketch_n_sinks,
+                    n_local=self.kv_sketch_n_local,
+                    k_total=self.kv_sketch_k,
+                    cal_tokens=2048,
+                )
+            self._sketch.append_mx(
+                k_post_rope[0],
+                q_prefill_mx=q_prefill[0] if q_prefill is not None else None,
+            )
+        else:
+            self._sketch = None
+
     def _write_bf16(
         self,
         k: mx.array,
         v: mx.array,
         *,
         q_prefill: mx.array | None = None,
+        k_sketch: mx.array | None = None,
     ) -> int:
         if self._qcache is not None:
-            return self._qcache.write(k, v)
+            needed = self._qcache.write(k, v)
+            self._append_sketch_post_rope(k if k_sketch is None else k_sketch, q_prefill=q_prefill)
+            return needed
         b, h_kv, s, d = k.shape
         needed = self._offset + s
         prev = self._ensure_capacity(b, h_kv, needed, d, k.dtype)
@@ -552,33 +582,21 @@ class GrowingKVCache:
         self.keys[:, :, prev:needed, :] = k
         self.values[:, :, prev:needed, :] = v
         self._offset = needed
-        if self.kv_sketch_k is not None:
-            if b == 1 and d == 256:
-                if self._sketch is None:
-                    self._sketch = SketchKVCache(
-                        n_kv_heads=h_kv,
-                        head_dim=d,
-                        profile=self.kv_sketch_profile,
-                        n_sinks=self.kv_sketch_n_sinks,
-                        n_local=self.kv_sketch_n_local,
-                        k_total=self.kv_sketch_k,
-                        cal_tokens=2048,
-                    )
-                self._sketch.append_mx(
-                    k[0],
-                    q_prefill_mx=q_prefill[0] if q_prefill is not None else None,
-                )
-            else:
-                self._sketch = None
+        self._append_sketch_post_rope(k if k_sketch is None else k_sketch, q_prefill=q_prefill)
         return needed
 
     def append_cached_bf16(self, k: mx.array, v: mx.array, *, src_quarot: bool = False) -> None:
         """Append prefilled `BF16` KV slices during prefix restore, adjusting `QuaRot` basis if needed."""
+        k_post_rope = (
+            get_hadamard_bank(int(k.shape[-1])).transform(k, inverse=True)
+            if (src_quarot and self.kv_sketch_k is not None)
+            else k
+        )
         if src_quarot != self.use_quarot:
             bank = get_hadamard_bank(int(k.shape[-1]))
             k = bank.transform(k, inverse=src_quarot)
             v = bank.transform(v, inverse=src_quarot)
-        self._write_bf16(k, v)
+        self._write_bf16(k, v, k_sketch=k_post_rope)
 
     def append_cached_i8(self, kq: mx.array, ks: mx.array, vq: mx.array, vs: mx.array) -> None:
         """Legacy helper converting symmetric `INT8` + `BF16` scale slices into the active cache."""
@@ -613,6 +631,12 @@ class GrowingKVCache:
             vb_cat = mx.concatenate([ch[6] for ch in chunks], axis=2)
             if self._qcache is not None and src_mode == self.kv_mode:
                 self._qcache.append_cached_quantized(kw_cat, ks_cat, kb_cat, vw_cat, vs_cat, vb_cat)
+                if self.kv_sketch_k is not None and int(kw_cat.shape[0]) == 1:
+                    src_bits = 4 if src_mode == "q4_quarot" else 8
+                    k_sk = mx.dequantize(kw_cat, ks_cat, kb_cat, group_size=64, bits=src_bits, dtype=mx.bfloat16)
+                    if src_mode == "q4_quarot":
+                        k_sk = get_hadamard_bank(int(k_sk.shape[-1])).transform(k_sk, inverse=True)
+                    self._append_sketch_post_rope(k_sk)
                 return
             src_bits = 4 if src_mode == "q4_quarot" else 8
             k_dq = mx.dequantize(kw_cat, ks_cat, kb_cat, group_size=64, bits=src_bits, dtype=mx.bfloat16)
@@ -653,9 +677,78 @@ class GrowingKVCache:
         mask: str | mx.array | None = "causal",
         use_apple10_force_fused: bool = False,
         allow_kv_sketch: bool = True,
+        q_sketch: mx.array | None = None,
+        k_sketch: mx.array | None = None,
     ) -> mx.array:
-        """Write `(k, v)` and execute `fused_quantized_sdpa` (`q8`/`q4_quarot`) or `BF16` Flash SDPA."""
+        """Write `(k, v)` and execute `fused_quantized_sdpa` (`q8`/`q4_quarot`), quantized 4D gather, or `BF16` Flash SDPA."""
+        s_len = int(q.shape[2])
         if self._qcache is not None:
+            q_sk = q if q_sketch is None else q_sketch
+            k_sk = k if k_sketch is None else k_sketch
+            q_cal = (
+                q_sk
+                if (
+                    allow_kv_sketch
+                    and self.kv_sketch_k is not None
+                    and (self._sketch is None or not self._sketch.calibrated)
+                    and s_len > 1
+                )
+                else None
+            )
+            self._append_sketch_post_rope(k_sk, q_prefill=q_cal)
+            if (
+                allow_kv_sketch
+                and self._sketch is not None
+                and (self._sketch.calibrated or self._sketch.offset > 0)
+                and self.kv_sketch_k is not None
+                and s_len == 1
+                and int(q.shape[0]) == 1
+                and (self._qcache.offset + 1) >= max(self.kv_sketch_min_len, self.kv_sketch_k)
+                and mask in (None, "causal")
+                and abs(float(scale) - (1.0 / math.sqrt(int(q.shape[-1])))) < 1e-6
+                and self._qcache.group_size == 64
+                and self._qcache.bits in (4, 8)
+                and not zero_copy_gather_disabled()
+                and mx.metal.is_available()
+                and mx.default_device().type == mx.DeviceType.gpu
+                and q.dtype == mx.bfloat16
+            ):
+                self._qcache.write(k, v)
+                assert self._qcache.k_w is not None and self._qcache.k_s is not None and self._qcache.k_b is not None
+                assert self._qcache.v_w is not None and self._qcache.v_s is not None and self._qcache.v_b is not None
+                q_sk_2d = mx.contiguous(q_sk[0, :, 0, :])
+                surv = self._sketch.shortlist(q_sk_2d, k_total=self.kv_sketch_k)
+                q_2d = mx.contiguous(q[0, :, 0, :])
+                k_bank = (self._qcache.k_w, self._qcache.k_s, self._qcache.k_b)
+                v_bank = (self._qcache.v_w, self._qcache.v_s, self._qcache.v_b)
+                if can_use_sparse_gather_4d_quant_ht(
+                    q_2d, k_bank, v_bank, surv, bits=self._qcache.bits, group_size=self._qcache.group_size
+                ):
+                    out_2d = sparse_gather_sdpa_4d_quant_ht_metal(
+                        q_2d,
+                        k_bank,
+                        v_bank,
+                        surv,
+                        bits=self._qcache.bits,  # type: ignore[arg-type]
+                        slot_id=0,
+                        num_splits=4,
+                    )
+                    return out_2d[None, :, None, :]
+                needed = self._qcache.offset
+                eff_mask_q: str | mx.array | None = None if mask == "causal" else mask
+                from fast_shared.kv_quant import fused_quantized_sdpa  # noqa: PLC0415
+
+                return fused_quantized_sdpa(
+                    q,
+                    (k_bank[0][:, :, :needed, :], k_bank[1][:, :, :needed, :], k_bank[2][:, :, :needed, :]),
+                    (v_bank[0][:, :, :needed, :], v_bank[1][:, :, :needed, :], v_bank[2][:, :, :needed, :]),
+                    scale=scale,
+                    mask=eff_mask_q,
+                    k_bits=self._qcache.bits,
+                    k_group_size=self._qcache.group_size,
+                    v_bits=self._qcache.bits,
+                    v_group_size=self._qcache.group_size,
+                )
             return self._qcache.attend(
                 q,
                 k,
@@ -664,7 +757,6 @@ class GrowingKVCache:
                 mask=mask,
                 use_apple10_force_fused=use_apple10_force_fused,
             )
-        s_len = int(q.shape[2])
         q_cal = (
             q
             if (
@@ -727,6 +819,8 @@ class GrowingKVCache:
     def rewind_to(self, new_offset: int) -> None:
         if self._qcache is not None:
             self._qcache.rewind_to(new_offset)
+            if self._sketch is not None and int(new_offset) < self._sketch.offset:
+                self._sketch.rewind_to(int(new_offset))
             return
         if new_offset < 0 or new_offset > self._offset:
             raise ValueError(f"Invalid rewind offset {new_offset} for current offset {self._offset}")
@@ -892,6 +986,12 @@ def restore_hybrid_cache(
                     vs_b = mx.repeat(vs, b, axis=0) if b > 1 else vs
                     vb_b = mx.repeat(vb, b, axis=0) if b > 1 else vb
                     kv._qcache.append_cached_quantized(kw_b, ks_b, kb_b, vw_b, vs_b, vb_b)
+                    if kv.kv_sketch_k is not None and b == 1:
+                        src_bits = 4 if src_mode == "q4_quarot" else 8
+                        k_sk = mx.dequantize(kw, ks, kb, group_size=64, bits=src_bits, dtype=mx.bfloat16)
+                        if src_mode == "q4_quarot":
+                            k_sk = get_hadamard_bank(int(k_sk.shape[-1])).transform(k_sk, inverse=True)
+                        kv._append_sketch_post_rope(k_sk)
                 else:
                     src_bits = 4 if src_mode == "q4_quarot" else 8
                     k_dq = mx.dequantize(kw, ks, kb, group_size=64, bits=src_bits, dtype=mx.bfloat16)
@@ -1550,11 +1650,16 @@ class FullAttentionLayer(nn.Module):
         gate = parts["gate"]
 
         use_quarot = bool(cache is not None and getattr(cache, "use_quarot", False))
+        need_sketch_raw = bool(use_quarot and cache is not None and getattr(cache, "kv_sketch_k", None) is not None)
+        q_sketch_raw: mx.array | None = None
+        k_sketch_raw: mx.array | None = None
         if rope_trig is not None:
             cos_a, sin_a = rope_trig
             q = apply_partial_rope_trig(q, cos_a, sin_a, self.rot_dims)
             k = apply_partial_rope_trig(k, cos_a, sin_a, self.rot_dims)
             if use_quarot:
+                if need_sketch_raw:
+                    q_sketch_raw, k_sketch_raw = q, k
                 bank = get_hadamard_bank(self.head_dim)
                 qkv = bank.transform(mx.concatenate([q, k, v], axis=1), inverse=False)
                 q, k, v = mx.split(qkv, [self.num_q_heads, self.num_q_heads + self.num_kv_heads], axis=1)
@@ -1563,6 +1668,8 @@ class FullAttentionLayer(nn.Module):
             qk = mx.concatenate([q, k], axis=1)
             qk = self.rope(qk, offset=cache.offset + int(rope_offset_delta))
             if use_quarot:
+                if need_sketch_raw:
+                    q_sketch_raw, k_sketch_raw = mx.split(qk, [self.num_q_heads], axis=1)
                 bank = get_hadamard_bank(self.head_dim)
                 qkv = bank.transform(mx.concatenate([qk, v], axis=1), inverse=False)
                 q, k, v = mx.split(qkv, [self.num_q_heads, self.num_q_heads + self.num_kv_heads], axis=1)
@@ -1582,6 +1689,8 @@ class FullAttentionLayer(nn.Module):
                 mask=attn_mask,
                 use_apple10_force_fused=self._use_apple10_force_fused,
                 allow_kv_sketch=(rope_trig is None and int(rope_offset_delta) == 0),
+                q_sketch=q_sketch_raw,
+                k_sketch=k_sketch_raw,
             )
             if use_quarot:
                 # CRITICAL ALGEBRAIC INVARIANT: invert V FWHT-64 BEFORE elementwise `fused_sigmoid_attn_gate`!

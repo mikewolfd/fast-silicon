@@ -37,8 +37,12 @@ def test_growing_kv_cache_sketch_validation_and_default_unchanged_cpu() -> None:
     with pytest.raises(ValueError, match="kv_sketch_k must exceed"):
         GrowingKVCache(kv_sketch_k=64, kv_sketch_n_sinks=16, kv_sketch_n_local=128)
 
-    with pytest.raises(ValueError, match="requires kv_mode='bf16'"):
-        GrowingKVCache(kv_i8="q8", kv_sketch_k=512)
+    # `fs-i7h3`: `GrowingKVCache` supports `kv_sketch_k` across `bf16`, `q8`, and `q4_quarot`
+    for mode in ("q8", "q4_quarot"):
+        c_q = GrowingKVCache(kv_i8=mode, kv_sketch_k=512)
+        assert c_q.kv_mode == mode
+        assert c_q.kv_sketch_k == 512
+        assert c_q._qcache is not None
 
 
 @pytest.mark.skipif(not _has_metal(), reason="Requires Apple Silicon Metal GPU")
@@ -145,6 +149,93 @@ def test_growing_kv_cache_hist11_sparse_needle_and_rewind_metal(monkeypatch: pyt
     cache_sk.rewind_to(pre_len)
     assert cache_sk.offset == pre_len and cache_sk._sketch.offset == pre_len
     assert cache_sk.sketch_nbytes() == h_kv * pre_len * 32
+
+
+@pytest.mark.skipif(not _has_metal(), reason="Requires Apple Silicon Metal GPU")
+@pytest.mark.parametrize("kv_mode", ["q8", "q4_quarot"])
+def test_growing_kv_cache_quantized_sketch_needle_rewind_and_restore_metal(
+    kv_mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `fs-i7h3`: `GrowingKVCache(kv_i8=q8|q4_quarot, kv_sketch_k=512)` recovers needles, rewinds, and restores."""
+    from fast_qwen3.model import restore_hybrid_cache, snapshot_hybrid_cache  # noqa: PLC0415
+    from fast_shared.kv_quant import get_hadamard_bank  # noqa: PLC0415
+
+    rng = np.random.default_rng(505 if kv_mode == "q8" else 606)
+    h_q, h_kv, d, pre_len = 16, 4, 256, 2048
+    scale = 1.0 / math.sqrt(d)
+    use_quarot = kv_mode == "q4_quarot"
+    bank = get_hadamard_bank(d)
+
+    c_true = rng.standard_normal((h_kv, d)).astype(np.float32) * 1.2
+    k_pre = c_true[:, None, :] + rng.standard_normal((h_kv, pre_len, d)).astype(np.float32) * 0.25
+    k_post = _apply_partial_rope_np(k_pre, np.arange(pre_len, dtype=np.int32))
+    v_np = (rng.standard_normal((h_kv, pre_len, d)) * 0.25).astype(np.float32)
+    q_dec_np = (rng.standard_normal((h_q, d)) * 0.5).astype(np.float32)
+    for kv_h in range(h_kv):
+        k_post[kv_h, 1011] = q_dec_np[kv_h * 4 : (kv_h + 1) * 4].mean(axis=0) * 8.0
+        v_np[kv_h, 1011] = rng.standard_normal((d,)).astype(np.float32) * 3.0
+
+    cache_sk = GrowingKVCache(
+        step=256, kv_i8=kv_mode, kv_sketch_k=512, kv_sketch_min_len=2048, kv_sketch_n_sinks=16, kv_sketch_n_local=128
+    )
+    cache_dense = GrowingKVCache(step=256, kv_i8=kv_mode)
+
+    q_pre_raw = mx.array(rng.standard_normal((1, h_q, pre_len, d)).astype(np.float32) * 0.1, dtype=mx.bfloat16)
+    k_pre_raw = mx.array(k_post[None, :, :, :], dtype=mx.bfloat16)
+    v_pre_raw = mx.array(v_np[None, :, :, :], dtype=mx.bfloat16)
+    q_pre_in = bank.transform(q_pre_raw, inverse=False) if use_quarot else q_pre_raw
+    k_pre_in = bank.transform(k_pre_raw, inverse=False) if use_quarot else k_pre_raw
+    v_pre_in = bank.transform(v_pre_raw, inverse=False) if use_quarot else v_pre_raw
+
+    out_p1 = cache_sk.attend(
+        q_pre_in, k_pre_in, v_pre_in, scale=scale, mask="causal", q_sketch=q_pre_raw, k_sketch=k_pre_raw
+    )
+    out_p2 = cache_dense.attend(q_pre_in, k_pre_in, v_pre_in, scale=scale, mask="causal")
+    mx.eval(out_p1, out_p2)  # guard: allow-eval
+    assert cache_sk._sketch is not None and cache_sk._sketch.calibrated
+    assert cache_sk.sketch_nbytes() == h_kv * pre_len * 32
+
+    q_dec_raw = mx.array(q_dec_np[None, :, None, :], dtype=mx.bfloat16)
+    k_dec_raw = mx.array(rng.standard_normal((1, h_kv, 1, d)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    v_dec_raw = mx.array(rng.standard_normal((1, h_kv, 1, d)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    q_dec_in = bank.transform(q_dec_raw, inverse=False) if use_quarot else q_dec_raw
+    k_dec_in = bank.transform(k_dec_raw, inverse=False) if use_quarot else k_dec_raw
+    v_dec_in = bank.transform(v_dec_raw, inverse=False) if use_quarot else v_dec_raw
+
+    monkeypatch.delenv("FAST_SILICON_DISABLE_ZERO_COPY_GATHER", raising=False)
+    out_sk = cache_sk.attend(
+        q_dec_in, k_dec_in, v_dec_in, scale=scale, mask="causal", q_sketch=q_dec_raw, k_sketch=k_dec_raw
+    )
+    out_dn = cache_dense.attend(q_dec_in, k_dec_in, v_dec_in, scale=scale, mask="causal")
+    if use_quarot:
+        out_sk = bank.transform(out_sk, inverse=True)
+        out_dn = bank.transform(out_dn, inverse=True)
+    mx.eval(out_sk, out_dn)  # guard: allow-eval
+
+    # 1. Verify Hist11Exact explicitly shortlisted the planted needle at token 1011 on every KV head
+    surv = cache_sk._sketch.shortlist(mx.contiguous(q_dec_raw[0, :, 0, :]), k_total=512)
+    mx.eval(surv)  # guard: allow-eval
+    surv_np = np.array(surv)
+    assert surv_np.shape == (h_kv, 512)
+    for kv_h in range(h_kv):
+        assert 1011 in surv_np[kv_h], f"{kv_mode}: needle 1011 missing from KV head {kv_h} shortlist"
+
+    # 2. Verify needle-dominated sparse output matches dense quantized SDPA closely
+    sk_flat = np.array(out_sk.astype(mx.float32)).reshape(-1)  # guard: allow-fp32
+    dn_flat = np.array(out_dn.astype(mx.float32)).reshape(-1)  # guard: allow-fp32
+    cos = float(np.dot(sk_flat, dn_flat) / (np.linalg.norm(sk_flat) * np.linalg.norm(dn_flat) + 1e-12))
+    assert cos > 0.98, f"{kv_mode}+sketch decode cosine {cos:.5f} < 0.98"
+
+    # Rewind keeps both _qcache and _sketch in sync
+    cache_sk.rewind_to(pre_len)
+    assert cache_sk.offset == pre_len and cache_sk._sketch.offset == pre_len
+
+    # Prefix snapshot & restore preserves quantized KV + calibrated SketchKVCache
+    snap = snapshot_hybrid_cache([1, 2, 3], [cache_sk])
+    restored = restore_hybrid_cache(snap, batch_size=1, kv_step=256, kv_i8=kv_mode, kv_sketch_k=512, kv_sketch_min_len=2048)
+    assert isinstance(restored[0], GrowingKVCache)
+    assert restored[0].offset == pre_len
+    assert restored[0]._sketch is not None and restored[0]._sketch.offset == pre_len
 
 
 def test_fast_qwen3_model_engine_kv_sketch_plumbing_cpu(tmp_path) -> None:
