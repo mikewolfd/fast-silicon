@@ -1,4 +1,4 @@
-"""CLI entrypoints for fast-qwen4 (`generate|chat|extract-parquet|extract-jsonl|serve|bench`)."""
+"""CLI entrypoints for fast-qwen4 (`generate|chat|extract-parquet|extract-jsonl|serve|bench|pack-mixed`)."""
 
 from __future__ import annotations
 
@@ -602,6 +602,87 @@ def _cmd_bench(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
     return 0
 
 
+def _parse_force_full_layers(raw: str | None) -> list[int] | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip().lower()
+    if cleaned in ("", "none", "off"):
+        return []
+    out: list[int] = []
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        try:
+            val = int(tok)
+        except ValueError as exc:
+            raise ValueError(
+                f"--force-full-layers must be comma-separated layer ints or 'none', got {raw!r}"
+            ) from exc
+        if val < 0:
+            raise ValueError(f"--force-full-layers contains negative index {val}")
+        out.append(val)
+    return out
+
+
+def _cmd_pack_mixed(
+    args: argparse.Namespace, parser: argparse.ArgumentParser
+) -> int:
+    try:
+        if not math.isfinite(args.target_bits) or not (3.0 <= args.target_bits <= 4.0):
+            raise ValueError(
+                f"--target-bits must be in [3.0, 4.0], got {args.target_bits}"
+            )
+        if not math.isfinite(args.pi_gamma) or args.pi_gamma < 0.0:
+            raise ValueError(
+                f"--pi-gamma must be finite and >= 0, got {args.pi_gamma}"
+            )
+        if not math.isfinite(args.rtaq_reserve_frac) or not (
+            0.0 <= args.rtaq_reserve_frac <= 1.0
+        ):
+            raise ValueError(
+                f"--rtaq-reserve-frac must be in [0.0, 1.0], got {args.rtaq_reserve_frac}"
+            )
+        if not math.isfinite(args.max_shard_gb) or args.max_shard_gb <= 0.0:
+            raise ValueError(
+                f"--max-shard-gb must be finite and > 0, got {args.max_shard_gb}"
+            )
+        if args.calibration is not None and args.calibrate:
+            raise ValueError("Pass either --calibration FILE or --calibrate, not both")
+        force_full = _parse_force_full_layers(args.force_full_layers)
+        if args.model is not None and (Path(args.model).expanduser() / "config.json").is_file():
+            source_dir = Path(args.model).expanduser().resolve()
+        else:
+            paths = resolve_paths()
+            source_dir = paths.resolve_model_dir(
+                args.model, local_files_only=not bool(args.download)
+            )
+    except (FileNotFoundError, ValueError) as exc:
+        parser.error(str(exc))
+
+    from .packager import pack_mixed_bit_checkpoint
+
+    report = pack_mixed_bit_checkpoint(
+        source_dir,
+        args.output,
+        target_avg_bits=float(args.target_bits),
+        calibration_path=args.calibration,
+        run_calibration=bool(args.calibrate),
+        budget_regime=args.budget_regime,
+        pi_gamma=float(args.pi_gamma),
+        impute_unvisited=args.impute_unvisited,
+        force_full_layers=force_full,
+        rtaq_reserve_frac=float(args.rtaq_reserve_frac),
+        allow_quantized_router=bool(args.allow_quantized_router),
+        strip_vision=bool(args.strip_vision),
+        max_shard_bytes=max(1, int(round(float(args.max_shard_gb) * (1024**3)))),
+        verify_routing=not bool(args.no_verify_routing),
+        device=args.device,
+    )
+    print(json.dumps(report.to_dict(), indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="fast-qwen4",
@@ -691,6 +772,99 @@ def build_parser() -> argparse.ArgumentParser:
     p_bn.add_argument("--batch-size", type=int, default=1)
     _add_generation_args(p_bn, default_answer_tokens=64)
     p_bn.set_defaults(func=_cmd_bench, default_answer_tokens=64)
+
+    p_pm = sub.add_parser(
+        "pack-mixed",
+        help="Stream-pack an offline-permuted [hot Q4_g64 | cold Q3_g64] oQ3.25e checkpoint",
+    )
+    p_pm.add_argument(
+        "--model",
+        default=None,
+        help="Source checkpoint directory, preset (e.g. oQ4e), or Hugging Face repo",
+    )
+    p_pm.add_argument(
+        "--download",
+        action="store_true",
+        help="Allow downloading a missing source checkpoint snapshot from Hugging Face",
+    )
+    p_pm.add_argument(
+        "--output",
+        required=True,
+        help="Output directory for the packed mixed-bit checkpoint",
+    )
+    p_pm.add_argument(
+        "--target-bits",
+        type=float,
+        default=3.25,
+        help="Target average MoE expert bit-width in [3.0, 4.0] (default: 3.25)",
+    )
+    p_pm.add_argument(
+        "--calibration",
+        default=None,
+        help="Optional calibration JSON containing traffic_counts, expert_distortion, and optional rtaq_mask",
+    )
+    p_pm.add_argument(
+        "--calibrate",
+        action="store_true",
+        help="Run built-in multi-domain Zipf traffic + </think> RTAQ + shard distortion calibration before packing",
+    )
+    p_pm.add_argument(
+        "--budget-regime",
+        choices=("storage", "decode_read"),
+        default="storage",
+        help="DuoRate allocation regime: storage (pi-weighted, default) or decode_read (uniform pi)",
+    )
+    p_pm.add_argument(
+        "--pi-gamma",
+        type=float,
+        default=1.0,
+        help="Zipf routing frequency exponent (1.0=pure Zipf KKT, 0.5=dampened ProQuant/NatScale)",
+    )
+    p_pm.add_argument(
+        "--impute-unvisited",
+        choices=("median", "zero"),
+        default="median",
+        help="Unvisited expert traffic imputation (default: median per DuoRate p.156)",
+    )
+    p_pm.add_argument(
+        "--force-full-layers",
+        default=None,
+        help="Comma-separated layer indices locked to 100%% Q4 (default: 24,25 when L>=26; pass 'none' to disable)",
+    )
+    p_pm.add_argument(
+        "--rtaq-reserve-frac",
+        type=float,
+        default=0.02,
+        help="Fraction of expert slots reserved for </think>-termination experts when RTAQ scores exist (default: 0.02)",
+    )
+    p_pm.add_argument(
+        "--max-shard-gb",
+        type=float,
+        default=4.0,
+        help="Maximum output safetensors shard size in GiB (default: 4.0)",
+    )
+    p_pm.add_argument(
+        "--strip-vision",
+        action="store_true",
+        help="Drop visual/vision_tower tensors to emit a smaller text-only checkpoint",
+    )
+    p_pm.add_argument(
+        "--allow-quantized-router",
+        action="store_true",
+        help="Explicitly override the mlp.gate >= BF16 router precision guard",
+    )
+    p_pm.add_argument(
+        "--no-verify-routing",
+        action="store_true",
+        help="Skip per-layer router permutation bit-invariance verification",
+    )
+    p_pm.add_argument(
+        "--device",
+        choices=("cpu", "gpu"),
+        default="cpu",
+        help="Device for offline distortion/quantization math (default: cpu)",
+    )
+    p_pm.set_defaults(func=_cmd_pack_mixed)
 
     return parser
 
