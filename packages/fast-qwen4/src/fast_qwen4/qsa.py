@@ -1960,18 +1960,27 @@ class Qwen4SparseAttention(nn.Module):
                 selection = self.indexer.select(
                     sub_iq, pooled, sub_pos, sub_ends, sub_pad, sub_key_len
                 )
+            is_quant_bank = isinstance(k, tuple)
+            kv_dtype = k[1].dtype if is_quant_bank else k.dtype
+            v_dtype = v[1].dtype if isinstance(v, tuple) else v.dtype
+            indexed_quant_ok = (not is_quant_bank) or (
+                cache is not None
+                and isinstance(v, tuple)
+                and cache.group_size == 64
+                and cache.kv_bits in (4, 8)
+            )
             indexed_ok = (
                 t > 1
                 and sub_mask is None
                 and self.head_dim == 256
                 and mx.default_device() == mx.gpu
                 and mx.metal.is_available()
-                and not isinstance(k, tuple)
-                and sub_q.dtype == k.dtype == v.dtype
+                and indexed_quant_ok
+                and sub_q.dtype == kv_dtype == v_dtype
                 and sub_q.dtype in (mx.bfloat16, mx.float16)
             )
             if (
-                not isinstance(k, tuple)
+                not is_quant_bank
                 and sub_key_len <= _MASKED_SDPA_MAX_KEYS
                 and t * sub_key_len <= _MASKED_SDPA_MAX_MASK_ELEMS
             ):
@@ -1988,8 +1997,16 @@ class Qwen4SparseAttention(nn.Module):
                     padded=any(sub_pad_list),
                 )
             elif indexed_ok:
-                k_src = k if (cache is not None or all_rows) else k[rows_mx, :sub_key_len]
-                v_src = v if (cache is not None or all_rows) else v[rows_mx, :sub_key_len]
+                k_src = (
+                    k
+                    if (cache is not None or all_rows)
+                    else _map_bank(k, lambda bank: bank[rows_mx, :sub_key_len])
+                )
+                v_src = (
+                    v
+                    if (cache is not None or all_rows)
+                    else _map_bank(v, lambda bank: bank[rows_mx, :sub_key_len])
+                )
                 out_sub = indexed_prefill(
                     sub_q,
                     k_src,
@@ -1999,6 +2016,8 @@ class Qwen4SparseAttention(nn.Module):
                     sub_pad,
                     self.scale,
                     selection,
+                    bits=cache.kv_bits if (is_quant_bank and cache is not None) else None,
+                    use_quarot=bool(cache.use_quarot) if (is_quant_bank and cache is not None) else False,
                 )
             elif (
                 t == 1

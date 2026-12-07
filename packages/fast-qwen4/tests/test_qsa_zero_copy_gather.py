@@ -468,3 +468,139 @@ def test_qwen4_can_use_fast_b1_decode_accepts_quant_kv_and_int8_ef4_metal() -> N
             assert model.can_use_fast_b1_decode(c), f"Expected fast_b1 enabled for gdn={gdn_mode}, kv={kv_mode}"
         c_b2 = model.make_cache(64, batch_size=2, gdn_state_mode=gdn_mode, kv_mode="q8")
         assert not model.can_use_fast_b1_decode(c_b2)
+
+
+@pytest.mark.skipif(
+    not (mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu),
+    reason="Requires Apple Silicon Metal GPU",
+)
+@pytest.mark.parametrize("kv_mode", ["q8", "q4_quarot"])
+@pytest.mark.parametrize(
+    ("b_sz", "l_tot", "t_q", "pads", "slots"),
+    [
+        (1, 2052, 17, [0], (0,)),
+        (1, 4099, 64, [0], (0,)),
+        (2, 2304, 33, [3, 11], (1, 0)),
+    ],
+)
+def test_qsa_quantized_indexed_prefill_parity_and_gate_order_metal(
+    kv_mode: str,
+    b_sz: int,
+    l_tot: int,
+    t_q: int,
+    pads: list[int],
+    slots: tuple[int, ...],
+) -> None:
+    """Verify `fs-efa0`: quantized `Q8`/`Q4-QuaRot` `indexed_prefill` matches `_sparse` across padded/multi-slot shapes."""
+    from fast_qwen4._qsa_prefill import indexed_prefill  # noqa: PLC0415
+    from fast_qwen4.qsa import QSASelection  # noqa: PLC0415
+
+    layer = _make_qsa_layer()
+    rng = np.random.default_rng(1207 + l_tot + t_q + (4 if kv_mode == "q4_quarot" else 8))
+    cap = l_tot + max(pads) + 16
+    cache = BatchQSAKVCache(
+        b_sz,
+        cap,
+        n_kv_heads=2,
+        head_dim=256,
+        index_head_dim=128,
+        compress_ratio=4,
+        left_padding=pads,
+        dtype=mx.bfloat16,
+        kv_mode=kv_mode,
+        group_size=64,
+    )
+    k_raw = mx.array(rng.standard_normal((b_sz, l_tot, 2, 256)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+    v_raw = mx.array(rng.standard_normal((b_sz, l_tot, 2, 256)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+    for s in range(b_sz):
+        p = pads[s]
+        cache._write_kv(cache.k_buf, (s, slice(p, p + l_tot)), k_raw[s])
+        cache._write_kv(cache.v_buf, (s, slice(p, p + l_tot)), v_raw[s])
+        cache.offsets[s] = p + l_tot
+
+    q = mx.array(rng.standard_normal((b_sz, 16, t_q, 256)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+    ends_list = []
+    comp_list = []
+    blocks_np = np.full((b_sz, t_q, 512), -1, dtype=np.int32)
+    for bi, s in enumerate(slots):
+        p = pads[s]
+        end0 = p + l_tot - t_q + 1
+        e_row = [end0 + ti for ti in range(t_q)]
+        c_row = [max(e - p, 0) // 4 for e in e_row]
+        ends_list.append(e_row)
+        comp_list.append(c_row)
+        for ti, c in enumerate(c_row):
+            if c >= 512:
+                blocks_np[bi, ti] = rng.choice(c, size=512, replace=False).astype(np.int32)
+            else:
+                blocks_np[bi, ti, :c] = np.arange(c, dtype=np.int32)
+    ends_mx = mx.array(ends_list, dtype=mx.int32)
+    comp_mx = mx.array(comp_list, dtype=mx.int32)
+    pad_mx = mx.array([pads[s] for s in slots], dtype=mx.int32)
+    key_len = max(pads[s] + l_tot for s in slots)
+    sel = QSASelection(mx.array(blocks_np, dtype=mx.int32), comp_mx, ends_mx, pad_mx, 4, key_len)
+
+    ref = layer._sparse(q, cache.k_buf, cache.v_buf, sel, None, cache, slots)
+    cand = indexed_prefill(
+        q,
+        cache.k_buf,
+        cache.v_buf,
+        slots,
+        ends_mx,
+        pad_mx,
+        layer.scale,
+        sel,
+        bits=cache.kv_bits,
+        use_quarot=cache.use_quarot,
+    )
+    gate = mx.array(rng.standard_normal((b_sz, t_q, 4096)).astype(np.float32) * 0.5, dtype=mx.bfloat16)
+    ref_g = ref * mx.sigmoid(gate)
+    cand_g = cand * mx.sigmoid(gate)
+    mx.eval(ref, cand, ref_g, cand_g)  # guard: allow-eval
+
+    diff = float(mx.max(mx.abs(ref.astype(mx.float32) - cand.astype(mx.float32))).item())  # guard: allow-fp32
+    g_diff = float(mx.max(mx.abs(ref_g.astype(mx.float32) - cand_g.astype(mx.float32))).item())  # guard: allow-fp32
+    assert diff <= 1e-3, f"quant indexed_prefill kv_mode={kv_mode} diff={diff}"
+    assert g_diff <= 1e-3, f"post-gate diff={g_diff} (inverse FWHT must precede sigmoid gate)"
+
+
+@pytest.mark.skipif(
+    not (mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu),
+    reason="Requires Apple Silicon Metal GPU",
+)
+def test_qsa_quantized_prefill_routes_through_indexed_prefill_and_keeps_mask_fallback_metal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `Qwen4SparseAttention.__call__` dispatches quantized sparse prefill to `indexed_prefill` (and falls back when masked)."""
+    import fast_qwen4.qsa as qsa_mod  # noqa: PLC0415
+
+    layer = _make_qsa_layer()
+    rng = np.random.default_rng(4242)
+    # Build cache already past block_topk=512 (2048 tokens)
+    cache = QSAKVCache(2304, n_kv_heads=2, head_dim=256, index_head_dim=128, kv_mode="q4_quarot", group_size=64)
+    k_pre = mx.array(rng.standard_normal((1, 2060, 2, 256)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    v_pre = mx.array(rng.standard_normal((1, 2060, 2, 256)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    ik_pre = mx.array(rng.standard_normal((1, 2060, 128)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    cache.append(k_pre, v_pre, ik_pre, indexer=layer.indexer)
+
+    calls: list[tuple[int | None, bool]] = []
+    orig_ip = qsa_mod.indexed_prefill
+
+    def _wrapped_ip(*args, **kwargs):
+        calls.append((kwargs.get("bits"), bool(kwargs.get("use_quarot", False))))
+        return orig_ip(*args, **kwargs)
+
+    monkeypatch.setattr(qsa_mod, "indexed_prefill", _wrapped_ip)
+    x_chunk = mx.array(rng.standard_normal((1, 8, 2048)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    out = layer(x_chunk, cache=cache)
+    mx.eval(out)  # guard: allow-eval
+    assert calls == [(4, True)]
+
+    # Explicit external boolean mask must cleanly fall back to `_sparse` (not `indexed_prefill`)
+    calls.clear()
+    ext_mask = mx.ones((1, 1, 4, cache.offset + 4), dtype=mx.bool_)
+    x_m = mx.array(rng.standard_normal((1, 4, 2048)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    out_m = layer(x_m, mask=ext_mask, cache=cache)
+    mx.eval(out_m)  # guard: allow-eval
+    assert calls == []
+
