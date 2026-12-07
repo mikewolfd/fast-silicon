@@ -174,13 +174,19 @@ def _pick_valid_token_safe(
     top_p: float = 1.0,
     rng: np.random.Generator | None = None,
 ) -> tuple[int, bool]:
-    """Invoke `pick_valid_token` with lazy full-262,144-vocab logit fallback when pruned vocab misses."""
+    """Invoke `pick_valid_token` with lazy `O(K)` / full-262,144-vocab logit fallback when pruned vocab misses."""
     can_full = (
         x_row_mx is not None
         and getattr(model, "remapper", None) is not None
         and hasattr(model, "compute_full_vocab_logits_1d")
     )
+    can_cand = can_full and callable(getattr(model, "compute_candidate_vocab_logits_1d", None))
     lazy_full = (lambda: model.compute_full_vocab_logits_1d(x_row_mx, apply_softcap=True)) if can_full else None
+    lazy_cand = (
+        (lambda valid_ids: model.compute_candidate_vocab_logits_1d(x_row_mx, valid_ids, apply_softcap=True))
+        if can_cand
+        else None
+    )
     try:
         return g_slot.pick_valid_token(
             matcher,
@@ -191,13 +197,26 @@ def _pick_valid_token_safe(
             rng=rng,
             fallback_to_full_vocab=can_full,
             full_logits_1d=lazy_full,
+            full_candidate_logits_fn=lazy_cand,
         )
     except TypeError:
-        if temperature > 0.0:
+        try:
             return g_slot.pick_valid_token(
-                matcher, logits_1d, argmax_j, temperature=temperature, top_p=top_p, rng=rng
+                matcher,
+                logits_1d,
+                argmax_j,
+                temperature=temperature,
+                top_p=top_p,
+                rng=rng,
+                fallback_to_full_vocab=can_full,
+                full_logits_1d=lazy_full,
             )
-        return g_slot.pick_valid_token(matcher, logits_1d, argmax_j)
+        except TypeError:
+            if temperature > 0.0:
+                return g_slot.pick_valid_token(
+                    matcher, logits_1d, argmax_j, temperature=temperature, top_p=top_p, rng=rng
+                )
+            return g_slot.pick_valid_token(matcher, logits_1d, argmax_j)
 
 
 def _parse_use_ane_ring(use_ane_ring: bool | str) -> tuple[bool, bool]:

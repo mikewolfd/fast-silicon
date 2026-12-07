@@ -1001,12 +1001,40 @@ class FastQwen4Engine:
                     else raw
                 )
 
+            can_full_fallback = (
+                self.model.sample_indices is not None
+                and self.model._cold_lm_head is not None
+            )
+
             def full_logits():
                 raw = np.asarray(
                     self.model.compute_full_logits_1d(row).astype(mx.float32)
                 )
                 pad = max(0, helper.ltok.vocab_size - raw.size)
                 return np.pad(raw, (0, pad), constant_values=-np.inf) if pad else raw
+
+            def full_candidate_logits(valid_ids: np.ndarray) -> np.ndarray | None:
+                cids = np.asarray(valid_ids, dtype=np.int64).reshape(-1)
+                if cids.size == 0:
+                    return np.empty(0, dtype=np.float32)
+                cold = self.model._cold_lm_head
+                if cold is None:
+                    return None
+                head_size = int(cold.size)
+                in_bounds = (cids >= 0) & (cids < head_size)
+                if not bool(np.any(in_bounds)):
+                    return np.full(cids.size, -np.inf, dtype=np.float32)
+                ids_in = cids if bool(np.all(in_bounds)) else cids[in_bounds]
+                raw = self.model.lm_head_slice(
+                    row, sample_indices=np.ascontiguousarray(ids_in, dtype=np.int32)
+                )
+                mx.eval(raw)  # guard: allow-eval (rare cold-vocab grammar fallback)
+                scored = np.asarray(raw.reshape(-1).astype(mx.float32))
+                if bool(np.all(in_bounds)):
+                    return scored
+                out = np.full(cids.size, -np.inf, dtype=np.float32)
+                out[in_bounds] = scored
+                return out
 
             picked, _ = helper.pick_valid_token(
                 matcher,
@@ -1015,9 +1043,9 @@ class FastQwen4Engine:
                 temperature=temperature,
                 top_p=top_p,
                 rng=rng,
-                fallback_to_full_vocab=self.model.sample_indices is not None
-                and self.model._cold_lm_head is not None,
-                full_logits_1d=full_logits,
+                fallback_to_full_vocab=can_full_fallback,
+                full_logits_1d=full_logits if can_full_fallback else None,
+                full_candidate_logits_fn=full_candidate_logits if can_full_fallback else None,
             )
         elif temperature == 0:
             picked = int(self.new_to_old[argmax]) if argmax >= 0 else -1

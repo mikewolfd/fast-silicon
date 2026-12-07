@@ -1122,6 +1122,67 @@ class FastOvisOCREngine:
         suf_ids = self.tokenizer.encode(suffix, add_special_tokens=False)
         return pre_ids + ([self.image_token_id] * int(num_visual_tokens)) + suf_ids
 
+    def _resolve_uma_cand_view(self) -> Any:
+        """Return a lazy-cached zero-copy UMA candidate head view when supported (`fs-9pxn`)."""
+        if getattr(self.lm, "_cold_lm_head", None) is not None:
+            return None
+        tie = bool(getattr(getattr(self.lm, "cfg", None), "tie_word_embeddings", True))
+        head_mod = (
+            getattr(self.lm, "embed_tokens", None)
+            if (getattr(self.lm, "vocab_remap", None) is not None and tie)
+            else (getattr(self.lm, "lm_head", None) or getattr(self.lm, "embed_tokens", None))
+        )
+        if head_mod is None:
+            return None
+        cache = getattr(self, "_uma_cand_head_cache", None)
+        if cache is not None and cache[0] == id(head_mod):
+            return cache[1]
+        from fast_shared.cold_head import UmaCandidateHeadView  # noqa: PLC0415
+
+        view = UmaCandidateHeadView(head_mod)
+        eff = view if view.supported else None
+        self._uma_cand_head_cache = (id(head_mod), eff)
+        return eff
+
+    def _score_full_vocab_candidates(
+        self, hidden_1d: mx.array, valid_ids: np.ndarray
+    ) -> np.ndarray | None:
+        """Score `O(K)` full-vocab grammar candidates without scanning all `V` rows (`fs-9pxn`)."""
+        cids = np.asarray(valid_ids, dtype=np.int64).reshape(-1)
+        if cids.size == 0:
+            return np.empty(0, dtype=np.float32)
+        uma_view = self._resolve_uma_cand_view()
+        if uma_view is not None:
+            uma_out = uma_view.score_1d(hidden_1d, cids, round_to_bf16=True)
+            if uma_out is not None:
+                return uma_out
+        cand_proj = getattr(self.lm, "project_candidate_logits_fp32", None)
+        if not callable(cand_proj):
+            return None
+        cfg_v = getattr(getattr(self.lm, "cfg", None), "vocab_size", None)
+        if cfg_v is not None:
+            max_v = int(cfg_v)
+        elif getattr(self, "vocab_remap", None) is not None:
+            max_v = int(self.vocab_remap.full_vocab_size)
+        else:
+            max_v = int(len(self._new_to_old))
+        in_bounds = (cids >= 0) & (cids < max_v)
+        if not bool(np.any(in_bounds)):
+            return np.full(cids.size, -np.inf, dtype=np.float32)
+        ids_in = cids if bool(np.all(in_bounds)) else cids[in_bounds]
+        fl = cand_proj(
+            hidden_1d[None, None, :],
+            mx.array(np.ascontiguousarray(ids_in, dtype=np.int32), dtype=mx.int32),
+            full_vocab=True,
+        )
+        mx.eval(fl)  # guard: allow-eval (rare cold-vocab grammar fallback)
+        scored = np.asarray(fl[0, 0].astype(mx.float32))
+        if bool(np.all(in_bounds)):
+            return scored
+        out = np.full(cids.size, -np.inf, dtype=np.float32)
+        out[in_bounds] = scored
+        return out
+
     def ocr_image(
         self,
         source: str | Path | Image.Image | np.ndarray,
@@ -1610,10 +1671,21 @@ class FastOvisOCREngine:
                 def _lazy_full() -> np.ndarray:
                     assert hidden_1d is not None
                     fl = self.lm.project_logits(hidden_1d[None, None, :], full_vocab=True)
-                    mx.eval(fl)
+                    mx.eval(fl)  # guard: allow-eval (rare cold-vocab grammar fallback)
                     return np.asarray(fl[0, 0].astype(mx.float32))
 
+                def _lazy_full_candidates(valid_ids: np.ndarray) -> np.ndarray | None:
+                    assert hidden_1d is not None
+                    return self._score_full_vocab_candidates(hidden_1d, valid_ids)
+
                 can_fb = bool(self.lm.has_full_vocab_fallback and hidden_1d is not None)
+                can_cand = bool(
+                    can_fb
+                    and (
+                        callable(getattr(self.lm, "project_candidate_logits_fp32", None))
+                        or self._resolve_uma_cand_view() is not None
+                    )
+                )
                 tok_i, _ = json_gram.pick_valid_token(
                     active_json_matcher,
                     work,
@@ -1622,6 +1694,7 @@ class FastOvisOCREngine:
                     top_p=1.0,
                     fallback_to_full_vocab=can_fb,
                     full_logits_1d=_lazy_full if can_fb else None,
+                    full_candidate_logits_fn=_lazy_full_candidates if can_cand else None,
                 )
                 chosen_tok = int(tok_i)
             else:

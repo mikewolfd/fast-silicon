@@ -210,6 +210,8 @@ _LAZY_MLX_MODULES: dict[str, tuple[str, tuple[str, ...]]] = {
         "HeadRows",
         "SafeTensorMMap",
         "SafeTensorRange",
+        "UMA_CANDIDATE_MAX_K",
+        "UmaCandidateHeadView",
         "restore_fp8",
     ),
     ".e8_lattice": (
@@ -756,6 +758,8 @@ __all__ = [
     "OCRPLDDrafter",
     "SafeTensorMMap",
     "SafeTensorRange",
+    "UMA_CANDIDATE_MAX_K",
+    "UmaCandidateHeadView",
     "recommended_mtp_breaker_config",
     "restore_fp8",
     "OpenAIChatAdapter",
