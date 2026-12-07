@@ -167,7 +167,8 @@ def _resolve_default_base_snap(*, qlora_8bit: bool, host_ram_gib: float) -> Path
     return DEFAULT_BF16_BASE_DIR
 
 
-def main() -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build the CLI parser for `train_lora.py` (pure Python, zero MLX import)."""
     ap = argparse.ArgumentParser(description="Train a Gemma-4 E2B/E4B LoRA on token pairs, then fuse and pack BF16->8bit")
     ap.add_argument("--base-snap", type=Path, default=None, help="Base checkpoint directory (defaults to text-only pre-quantized on <36 GiB / --qlora-8bit, else BF16)")
     ap.add_argument("--pairs", type=Path, default=None, help="JSON of tokenized train/valid pairs; required unless --fuse-only")
@@ -246,6 +247,48 @@ def main() -> int:
         action="store_true",
         help="disable @mx.compile on chunked softcap+CE and AdamW updates (for A/B baselines)",
     )
+    ap.add_argument(
+        "--anti-forgetting",
+        choices=("none", "proud_clamped", "nullspace_lora", "mol_proud_clamped"),
+        default="none",
+        help="opt-in anti-forgetting subspace adapter mode from fs-c3tf (default: none = standard LoRA)",
+    )
+    ap.add_argument(
+        "--clean-anchor-pairs",
+        type=Path,
+        default=None,
+        help="JSON of tokenized clean-anchor pairs for C_clean covariance calibration when --anti-forgetting != none",
+    )
+    ap.add_argument(
+        "--clean-anchor-max-docs",
+        type=int,
+        default=64,
+        help="maximum clean-anchor documents used for FP64 C_clean calibration",
+    )
+    ap.add_argument(
+        "--nullspace-energy",
+        type=float,
+        default=0.95,
+        help="clean-anchor spectrum energy fraction suppressed by nullspace_lora P_perp",
+    )
+    ap.add_argument(
+        "--proud-gamma",
+        type=float,
+        default=0.01,
+        help="PROUD second-moment damping factor gamma (arXiv:2611.34078)",
+    )
+    ap.add_argument(
+        "--proud-lambda",
+        type=float,
+        default=0.01,
+        help="PROUD isometric Frobenius regularization weight lambda",
+    )
+    ap.add_argument(
+        "--residual-clamp-ratio",
+        type=float,
+        default=0.15,
+        help="hard per-token residual norm clamp max_ratio for proud_clamped / mol_proud_clamped",
+    )
     ap.add_argument("--val-loss-docs", type=int, default=96, help="held-out docs scored at each eval")
     ap.add_argument("--resume", action="store_true", help="continue from adapters_last + train_state.json")
     ap.add_argument("--init-adapter", type=Path, default=None, help="warm-start weights for a fresh schedule")
@@ -270,9 +313,106 @@ def main() -> int:
     ap.add_argument("--ane-variant", choices=("fp16", "w8", "both"), default="fp16", help="ANE bundle variant for Step 3")
     ap.add_argument("--calib-file", type=Path, default=None, help="Optional domain corpus for AWQ-MSE W8 calibration")
     ap.add_argument("--no-hw-lock", action="store_true", help="do not wait on the shared GPU lock (fuse/pack beside a paused run)")
+    return ap
+
+
+def resolve_anti_forgetting_config(args: argparse.Namespace) -> dict[str, Any]:
+    """Validate opt-in `--anti-forgetting` CLI options (`fs-c3tf`; zero MLX import)."""
+    mode = str(getattr(args, "anti_forgetting", "none"))
+    if mode not in ("none", "proud_clamped", "nullspace_lora", "mol_proud_clamped"):
+        raise ValueError(f"Unsupported --anti-forgetting mode: {mode!r}")
+    if mode == "none":
+        return {"mode": "none", "enabled": False}
+
+    nullspace_energy = float(args.nullspace_energy)
+    proud_gamma = float(args.proud_gamma)
+    proud_lambda = float(args.proud_lambda)
+    clamp_ratio = float(args.residual_clamp_ratio)
+    max_docs = int(args.clean_anchor_max_docs)
+
+    if not (0.0 < nullspace_energy < 1.0):
+        raise ValueError(f"--nullspace-energy must be in (0, 1), got {nullspace_energy}")
+    if proud_gamma <= 0.0:
+        raise ValueError(f"--proud-gamma must be > 0, got {proud_gamma}")
+    if proud_lambda < 0.0:
+        raise ValueError(f"--proud-lambda must be >= 0, got {proud_lambda}")
+    if clamp_ratio <= 0.0:
+        raise ValueError(f"--residual-clamp-ratio must be > 0, got {clamp_ratio}")
+    if max_docs <= 0:
+        raise ValueError(f"--clean-anchor-max-docs must be > 0, got {max_docs}")
+    if not getattr(args, "fuse_only", False) and getattr(args, "clean_anchor_pairs", None) is None:
+        raise ValueError(f"--clean-anchor-pairs is required when --anti-forgetting={mode}")
+    if mode in ("proud_clamped", "mol_proud_clamped") and not getattr(args, "train_only", False):
+        raise ValueError(
+            f"--anti-forgetting={mode} uses nonlinear per-token residual norm clamping and cannot be "
+            "statically folded into linear weights; pass --train-only (or use --anti-forgetting=nullspace_lora "
+            "for zero-overhead linear weight fusion)."
+        )
+
+    return {
+        "mode": mode,
+        "enabled": True,
+        "clean_anchor_pairs": str(args.clean_anchor_pairs) if args.clean_anchor_pairs is not None else None,
+        "clean_anchor_max_docs": max_docs,
+        "nullspace_energy": nullspace_energy,
+        "proud_gamma": proud_gamma,
+        "proud_lambda": proud_lambda,
+        "residual_clamp_ratio": clamp_ratio,
+        "linearly_mergeable": mode == "nullspace_lora",
+    }
+
+
+def project_lora_tree_grads_nullspace(grads: Any, p_perp_by_dim: dict[int, Any]) -> Any:
+    """Recursively project `lora_a` `[d_in, rank]` gradients onto matching `P_perp` (`fs-c3tf`)."""
+    if not p_perp_by_dim:
+        return grads
+    from fast_shared.subspace_adapter import project_lora_grad_nullspace_mx  # noqa: PLC0415
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, dict):
+            out: dict[Any, Any] = {}
+            for k, v in node.items():
+                if k == "lora_a" and hasattr(v, "ndim") and int(v.ndim) == 2:
+                    pp = p_perp_by_dim.get(int(v.shape[0]))
+                    out[k] = project_lora_grad_nullspace_mx(v, pp, input_axis=0) if pp is not None else v
+                else:
+                    out[k] = _walk(v)
+            return out
+        if isinstance(node, list):
+            return [_walk(x) for x in node]
+        if isinstance(node, tuple):
+            return tuple(_walk(x) for x in node)
+        return node
+
+    return _walk(grads)
+
+
+def project_lora_model_weights_nullspace(model: Any, p_perp_by_dim: dict[int, Any]) -> int:
+    """Re-project all `LoRALinear.lora_a` `[d_in, rank]` weights onto `P_perp` to suppress momentum drift."""
+    if not p_perp_by_dim:
+        return 0
+    from fast_shared.subspace_adapter import project_lora_grad_nullspace_mx  # noqa: PLC0415
+
+    projected = 0
+    for _, mod in model.named_modules():
+        la = getattr(mod, "lora_a", None)
+        if la is not None and hasattr(la, "ndim") and int(la.ndim) == 2:
+            pp = p_perp_by_dim.get(int(la.shape[0]))
+            if pp is not None:
+                mod.lora_a = project_lora_grad_nullspace_mx(la, pp, input_axis=0)
+                projected += 1
+    return projected
+
+
+def main() -> int:
+    ap = build_arg_parser()
     args = ap.parse_args()
     if args.pairs is None and not args.fuse_only:
         ap.error("--pairs is required unless --fuse-only is given")
+    try:
+        anti_cfg = resolve_anti_forgetting_config(args)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     import mlx.core as mx
     import mlx.nn as nn
@@ -502,13 +642,22 @@ def main() -> int:
 
         model.freeze()
         lora_cfg = {"rank": args.rank, "scale": args.scale, "dropout": args.dropout}
-        linear_to_lora_layers(model, num_layers=args.num_layers, config=lora_cfg)
-        n_bf16_cast = 0
-        if args.qlora_8bit or args.bf16_lora or base_info["is_prequantized"]:
-            n_bf16_cast = cast_lora_adapters_dtype(model, mx.bfloat16)
-        n_unwrapped = unwrap_kv_shared_lora(model)
-        expected_lora_modules = sum(1 for _, m in model.named_modules() if isinstance(m, LoRALinear))
-        first_lora_layer = len(model.layers) - args.num_layers
+        anti_mode = anti_cfg["mode"]
+        nullspace_p_perp_by_dim: dict[int, Any] = {}
+        terminal_subspace_adapter: Any = None
+        if anti_mode in ("proud_clamped", "mol_proud_clamped"):
+            first_lora_layer = len(model.layers) - 1
+            expected_lora_modules = 0
+            n_bf16_cast = 0
+            n_unwrapped = 0
+        else:
+            linear_to_lora_layers(model, num_layers=args.num_layers, config=lora_cfg)
+            n_bf16_cast = 0
+            if args.qlora_8bit or args.bf16_lora or base_info["is_prequantized"]:
+                n_bf16_cast = cast_lora_adapters_dtype(model, mx.bfloat16)
+            n_unwrapped = unwrap_kv_shared_lora(model)
+            expected_lora_modules = sum(1 for _, m in model.named_modules() if isinstance(m, LoRALinear))
+            first_lora_layer = len(model.layers) - args.num_layers
         mode_tag = (
             "PreQuant+QLoRA"
             if (base_info["is_prequantized"] and args.qlora_8bit)
@@ -613,12 +762,152 @@ def main() -> int:
                 prog = (opt_i - args.warmup_steps) / max(1, total_opt_steps - args.warmup_steps)
                 return args.min_lr + 0.5 * (args.lr - args.min_lr) * (1.0 + math.cos(math.pi * min(1.0, prog)))
 
+            if anti_mode != "none":
+                import numpy as np  # noqa: PLC0415
+                from fast_shared.subspace_adapter import (  # noqa: PLC0415
+                    CleanAnchorCovarianceCollector,
+                    MolDisagreementClampedAdapter,
+                    StationaryProudClampedAdapter,
+                    compute_nullspace_projector_fp64,
+                    compute_proud_basis_fp64,
+                )
+
+                anchor_raw = json.loads(args.clean_anchor_pairs.read_text(encoding="utf-8"))
+                anchor_list = anchor_raw["train"] if isinstance(anchor_raw, dict) and "train" in anchor_raw else anchor_raw
+                anchor_docs = [(list(ids), int(p_len)) for ids, p_len in anchor_list[: anti_cfg["clean_anchor_max_docs"]]]
+                if not anchor_docs:
+                    raise ValueError(f"--clean-anchor-pairs contained zero sequences: {args.clean_anchor_pairs}")
+                tm_ref = model.language_model.model
+                d_hidden = int(tm_ref.embed_tokens.weight.shape[-1])
+                cov_col = CleanAnchorCovarianceCollector(d_hidden)
+                model.eval()
+                for a_ids, _ in anchor_docs:
+                    inp_a = mx.array([a_ids[:-1]], dtype=mx.int32)
+                    h_a, _, _, _ = run_frozen_prefix(model, inp_a, len(tm_ref.layers) - 1)
+                    mx.eval(h_a)
+                    cov_col.update(np.asarray(h_a.astype(mx.float32), dtype=np.float64))
+                c_clean = cov_col.finalize()
+
+                if anti_mode == "nullspace_lora":
+                    spec = compute_nullspace_projector_fp64(c_clean, energy_threshold=anti_cfg["nullspace_energy"])
+                    nullspace_p_perp_by_dim[d_hidden] = mx.array(spec["P_perp"], dtype=mx.float32)  # guard: allow-fp32
+                    n_proj = project_lora_model_weights_nullspace(model, nullspace_p_perp_by_dim)
+                    mx.eval(model.parameters())
+                    anti_cfg["nullspace_k_tau"] = int(spec["k_tau"])
+                    anti_cfg["nullspace_projected_modules"] = int(n_proj)
+                    print(
+                        f"   [anti-forgetting=nullspace_lora] Calibrated C_clean on {cov_col.num_sequences} anchors "
+                        f"(k_tau={spec['k_tau']}/{d_hidden}, projected={n_proj} LoRA modules).",
+                        flush=True,
+                    )
+                else:
+                    # Terminal-layer stationary PROUD + mandatory hard residual norm clamp
+                    term_layer = tm_ref.layers[-1]
+                    orig_mlp = term_layer.mlp
+
+                    class _TerminalAdaptedMLP(nn.Module):
+                        def __init__(self, base_mlp: Any, adapter: Any | None = None) -> None:
+                            super().__init__()
+                            self.base_mlp = base_mlp
+                            self.adapter = adapter
+                            self.preview_dw: Any = None
+
+                        def __call__(self, x: Any) -> Any:
+                            y_base = self.base_mlp(x)
+                            if self.preview_dw is not None:
+                                return y_base + mx.matmul(x.astype(mx.float32), self.preview_dw.T).astype(y_base.dtype)  # guard: allow-fp32
+                            if self.adapter is None:
+                                return y_base
+                            delta_f32, _ = self.adapter(x, y_base)
+                            return y_base + delta_f32.astype(y_base.dtype)
+
+                    wrapper = _TerminalAdaptedMLP(orig_mlp)
+                    wrapper.base_mlp.freeze()
+                    term_layer.mlp = wrapper
+                    preview_dw = mx.zeros((d_hidden, d_hidden), dtype=mx.float32)  # guard: allow-fp32
+                    preview_batches = build_length_bucketed_batches(
+                        train_data[: min(64, len(train_data))],
+                        batch_size=args.batch_size,
+                        max_batch_tokens=args.max_batch_tokens,
+                        seed=args.seed,
+                    )[:8]
+                    g_acc = np.zeros((d_hidden, d_hidden), dtype=np.float64)
+                    n_prev = 0
+
+                    def _prev_loss(dw: Any, h_p: Any, masks_p: Any, inter_p: Any, pli_p: Any, spans_p: Any, y_p: Any) -> Any:
+                        wrapper.preview_dw = dw
+                        try:
+                            return compute_batched_tail_ce_loss(
+                                model, h_p, masks_p, inter_p, pli_p, spans_p, y_p, first_lora_layer, use_ckpt=False
+                            )
+                        finally:
+                            wrapper.preview_dw = None
+
+                    prev_grad_fn = mx.grad(_prev_loss)
+                    for pb in preview_batches:
+                        inp_p, spans_p, y_p = make_padded_batch(pb)
+                        h_p, masks_p, inter_p, pli_p = run_frozen_prefix(model, inp_p, first_lora_layer)
+                        g_dw = prev_grad_fn(preview_dw, h_p, masks_p, inter_p, pli_p, spans_p, y_p)
+                        mx.eval(g_dw)
+                        g_acc += np.asarray(g_dw.astype(mx.float32), dtype=np.float64)
+                        n_prev += 1
+                    g_preview = g_acc / float(max(1, n_prev))
+                    proud = compute_proud_basis_fp64(
+                        c_clean,
+                        g_preview,
+                        rank=args.rank,
+                        gamma=anti_cfg["proud_gamma"],
+                    )
+                    if anti_mode == "proud_clamped":
+                        terminal_subspace_adapter = StationaryProudClampedAdapter(
+                            proud["P"],
+                            d_hidden,
+                            norm_clamp_ratio=anti_cfg["residual_clamp_ratio"],
+                        )
+                    else:
+                        terminal_subspace_adapter = MolDisagreementClampedAdapter(
+                            proud["P"],
+                            d_hidden,
+                            norm_clamp_ratio=anti_cfg["residual_clamp_ratio"],
+                            seed=args.seed,
+                        )
+                    wrapper.adapter = terminal_subspace_adapter
+                    np.savez(
+                        adapter_dir / "proud_basis.npz",
+                        P_fixed=proud["P"],
+                        iso_max_err=np.float64(proud["iso_max_err"]),
+                        cost_rel_err=np.float64(proud["cost_rel_err"]),
+                        whitened_capture=np.float64(proud["whitened_capture"]),
+                    )
+                    anti_cfg["proud_iso_max_err"] = float(proud["iso_max_err"])
+                    anti_cfg["proud_cost_rel_err"] = float(proud["cost_rel_err"])
+                    anti_cfg["proud_whitened_capture"] = float(proud["whitened_capture"])
+                    print(
+                        f"   [anti-forgetting={anti_mode}] Calibrated PROUD basis r={proud['rank']} "
+                        f"(iso_err={proud['iso_max_err']:.2e}, whitened_capture={proud['whitened_capture']:.3f}, "
+                        f"clamp={anti_cfg['residual_clamp_ratio']}).",
+                        flush=True,
+                    )
+
             optimizer = optim.AdamW(learning_rate=args.lr, weight_decay=0.01)
             opt_stepper = CompiledOptimizerStep(
                 optimizer, model, max_grad_norm=1.0, compiled=use_compile
             )
-            loss_and_grad_fn = nn.value_and_grad(model, compute_batched_tail_ce_loss)
-            packed_loss_and_grad_fn = nn.value_and_grad(model, compute_packed_tail_ce_loss)
+
+            def _batched_loss_with_reg(*l_args: Any, **l_kwargs: Any) -> Any:
+                ce = compute_batched_tail_ce_loss(*l_args, **l_kwargs)
+                if terminal_subspace_adapter is not None and anti_cfg["proud_lambda"] > 0.0:
+                    ce = ce + (0.5 * float(anti_cfg["proud_lambda"])) * terminal_subspace_adapter.isometric_reg_sq()
+                return ce
+
+            def _packed_loss_with_reg(*l_args: Any, **l_kwargs: Any) -> Any:
+                ce = compute_packed_tail_ce_loss(*l_args, **l_kwargs)
+                if terminal_subspace_adapter is not None and anti_cfg["proud_lambda"] > 0.0:
+                    ce = ce + (0.5 * float(anti_cfg["proud_lambda"])) * terminal_subspace_adapter.isometric_reg_sq()
+                return ce
+
+            loss_and_grad_fn = nn.value_and_grad(model, _batched_loss_with_reg)
+            packed_loss_and_grad_fn = nn.value_and_grad(model, _packed_loss_with_reg)
 
             step = 0
             skip_batches = int(state["batches_done"])
@@ -746,7 +1035,14 @@ def main() -> int:
                 mx.eval(loss, acc_grads)
                 if acc_n >= accum or step == total_steps:
                     cur_lr = get_lr((step - 1) // accum)
-                    opt_stepper.step(model, acc_grads, lr=cur_lr, accum_divisor=acc_n)
+                    step_grads = (
+                        project_lora_tree_grads_nullspace(acc_grads, nullspace_p_perp_by_dim)
+                        if nullspace_p_perp_by_dim
+                        else acc_grads
+                    )
+                    opt_stepper.step(model, step_grads, lr=cur_lr, accum_divisor=acc_n)
+                    if nullspace_p_perp_by_dim:
+                        project_lora_model_weights_nullspace(model, nullspace_p_perp_by_dim)
                     mx.eval(model.parameters(), optimizer.state)
                     acc_grads = None
                     acc_n = 0
@@ -789,7 +1085,14 @@ def main() -> int:
                                 sys_dropout_seed=(args.seed + step) if args.dropout > 0.0 else None,
                             )
                             cur_lr = get_lr((step - 1) // accum)
-                            opt_stepper.step(model, total_grads, lr=cur_lr, accum_divisor=1)
+                            step_grads = (
+                                project_lora_tree_grads_nullspace(total_grads, nullspace_p_perp_by_dim)
+                                if nullspace_p_perp_by_dim
+                                else total_grads
+                            )
+                            opt_stepper.step(model, step_grads, lr=cur_lr, accum_divisor=1)
+                            if nullspace_p_perp_by_dim:
+                                project_lora_model_weights_nullspace(model, nullspace_p_perp_by_dim)
                             mx.eval(model.parameters(), optimizer.state)
                             running_loss += sum(per_bin_losses)
                             running_cnt += len(per_bin_losses)
@@ -839,6 +1142,7 @@ def main() -> int:
                 "shared_sys_kv": bool(args.shared_sys_kv),
                 "compiled_ce_adamw": bool(use_compile),
                 "effective_ckpt_tokens": int(eff_ckpt_tokens),
+                "anti_forgetting": anti_cfg,
                 "val_history": val_history,
             }
             (adapter_dir / "adapter_config.json").write_text(

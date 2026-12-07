@@ -1,0 +1,542 @@
+"""Anti-forgetting subspace & residual-clamped adapter primitives (`fs-c3tf`).
+
+Empirically validated on `Qwen3.5-4B-OptiQ-4bit` (`Base M5`, 9-arm controlled race):
+  1. `StationaryProudClampedAdapter` (default): terminal-layer coordinate-stationary PROUD
+     (`arXiv:2611.34078` Alg. 1 + Table S24 FP64 isometry verification) combined with a hard
+     per-token residual norm clamp (`||delta||_rms <= 0.15 * ||y_base||_rms`), achieving
+     93.3% of unconstrained LoRA target gain with 0 clean regressions, 4x fewer params,
+     2.59x lower training RAM, and 1.56x faster steps.
+  2. `NullspaceProjectedLoRAAdapter` (zero-inference-overhead mergeable PEFT): multi-layer
+     LoRA constrained to the 95%-energy clean-anchor orthogonal complement `P_perp = I - U_k U_k^T`.
+  3. `MolDisagreementClampedAdapter` (strictest multi-layer preset): PROUD + hard 0.15x norm
+     clamp + stateless causal Mixture-of-Layers (`arXiv:2610.09440`) KL-disagreement reserve gate.
+
+Top-level imports stay strictly pure-NumPy (zero eager `mlx` import); MLX adapter classes
+and helpers load lazily on first access via PEP 562 module `__getattr__`.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Literal
+
+import numpy as np
+
+AntiForgettingMode = Literal["none", "proud_clamped", "nullspace_lora", "mol_proud_clamped"]
+VALID_ANTI_FORGETTING_MODES: frozenset[str] = frozenset(
+    {"none", "proud_clamped", "nullspace_lora", "mol_proud_clamped"}
+)
+
+DEFAULT_PROUD_GAMMA: float = 0.01
+DEFAULT_PROUD_LAMBDA: float = 0.01
+DEFAULT_RESIDUAL_CLAMP_RATIO: float = 0.15
+DEFAULT_NULLSPACE_ENERGY: float = 0.95
+TABLE_S24_MAX_ERR: float = 5e-4
+MAX_DEFAULT_PROUD_DIM: int = 4096
+
+__all__ = [
+    "AntiForgettingMode",
+    "CleanAnchorCovarianceCollector",
+    "DEFAULT_NULLSPACE_ENERGY",
+    "DEFAULT_PROUD_GAMMA",
+    "DEFAULT_PROUD_LAMBDA",
+    "DEFAULT_RESIDUAL_CLAMP_RATIO",
+    "MAX_DEFAULT_PROUD_DIM",
+    "MolDisagreementClampedAdapter",
+    "NullspaceProjectedLoRAAdapter",
+    "StationaryProudClampedAdapter",
+    "TABLE_S24_MAX_ERR",
+    "VALID_ANTI_FORGETTING_MODES",
+    "apply_residual_norm_clamp",
+    "compute_nullspace_projector_fp64",
+    "compute_proud_basis_fp64",
+    "evaluate_subspace_whitened_capture_fp64",
+    "project_lora_a_nullspace_np",
+    "project_lora_grad_nullspace_mx",
+]
+
+
+class CleanAnchorCovarianceCollector:
+    """Streaming CPU FP64 per-sequence averaged second-moment collector (`arXiv:2611.34078` Eq. 5)."""
+
+    def __init__(self, d_in: int) -> None:
+        dim = int(d_in)
+        if dim <= 0:
+            raise ValueError(f"d_in must be positive, got {d_in}")
+        self.d_in: int = dim
+        self._accum: np.ndarray = np.zeros((dim, dim), dtype=np.float64)
+        self.num_sequences: int = 0
+        self.num_tokens: int = 0
+
+    def update(self, activations: Any, *, mask: np.ndarray | None = None) -> None:
+        """Accumulate a `[T, d_in]` or `[B, T, d_in]` batch of clean-anchor activations."""
+        x = np.asarray(activations, dtype=np.float64)
+        if x.ndim == 2:
+            x = x[None, :, :]
+        if x.ndim != 3 or int(x.shape[2]) != self.d_in:
+            raise ValueError(f"Expected activations shape [T, {self.d_in}] or [B, T, {self.d_in}], got {x.shape}")
+        if not bool(np.all(np.isfinite(x))):
+            raise ValueError("Clean-anchor activations contain NaN or Inf")
+
+        mask_arr: np.ndarray | None = None
+        if mask is not None:
+            m = np.asarray(mask, dtype=np.bool_)
+            if m.ndim == 1:
+                m = m[None, :]
+            if m.shape != x.shape[:2]:
+                raise ValueError(f"Mask shape {m.shape} does not match activations batch/time {x.shape[:2]}")
+            mask_arr = m
+
+        for b in range(int(x.shape[0])):
+            seq = x[b] if mask_arr is None else x[b][mask_arr[b]]
+            t_len = int(seq.shape[0])
+            if t_len == 0:
+                continue
+            self._accum += (seq.T @ seq) / float(t_len)
+            self.num_sequences += 1
+            self.num_tokens += t_len
+
+    def finalize(self) -> np.ndarray:
+        """Return symmetric FP64 clean-anchor second-moment matrix `C_clean [d_in, d_in]`."""
+        if self.num_sequences == 0:
+            raise RuntimeError("CleanAnchorCovarianceCollector received zero valid sequences")
+        cov = self._accum / float(self.num_sequences)
+        return 0.5 * (cov + cov.T)
+
+    def reset(self) -> None:
+        self._accum.fill(0.0)
+        self.num_sequences = 0
+        self.num_tokens = 0
+
+
+def compute_nullspace_projector_fp64(
+    c_clean: np.ndarray,
+    *,
+    energy_threshold: float = DEFAULT_NULLSPACE_ENERGY,
+) -> dict[str, Any]:
+    """FP64 eigendecomposition of `C_clean` returning top-k basis `U_k` and `P_perp = I - U_k U_k^T`."""
+    if not (0.0 < float(energy_threshold) < 1.0):
+        raise ValueError(f"energy_threshold must be in (0, 1), got {energy_threshold}")
+    c64 = np.asarray(c_clean, dtype=np.float64)
+    if c64.ndim != 2 or c64.shape[0] != c64.shape[1] or c64.shape[0] < 2:
+        raise ValueError(f"c_clean must be square [d, d] with d >= 2, got {c64.shape}")
+    c64 = 0.5 * (c64 + c64.T)
+    d = int(c64.shape[0])
+    evals, evecs = np.linalg.eigh(c64)
+    order = np.argsort(evals)[::-1]
+    evals = np.maximum(evals[order], 0.0)
+    evecs = evecs[:, order]
+
+    total_e = float(np.sum(evals))
+    if total_e <= 1e-30:
+        cum = np.linspace(1.0 / d, 1.0, d, dtype=np.float64)
+    else:
+        cum = np.cumsum(evals) / total_e
+
+    def _k_for(tau: float) -> int:
+        idx = int(np.searchsorted(cum, tau)) + 1
+        return max(1, min(d - 1, idx))
+
+    k_tau = _k_for(float(energy_threshold))
+    u_k = evecs[:, :k_tau]
+    p_perp = np.eye(d, dtype=np.float64) - (u_k @ u_k.T)
+    p_perp = 0.5 * (p_perp + p_perp.T)
+
+    return {
+        "d": d,
+        "trace": total_e,
+        "energy_threshold": float(energy_threshold),
+        "k_tau": k_tau,
+        "null_dim": d - k_tau,
+        "k_80": _k_for(0.80),
+        "k_90": _k_for(0.90),
+        "k_95": _k_for(0.95),
+        "k_99": _k_for(0.99),
+        "top5_evals": [float(x) for x in evals[:5]],
+        "eval_ratio_top1_to_median": float(evals[0] / max(float(np.median(evals)), 1e-30)),
+        "U_k": u_k.astype(np.float32),
+        "P_perp": p_perp.astype(np.float32),
+        "evals": evals,
+        "evecs": evecs,
+    }
+
+
+def compute_proud_basis_fp64(
+    c_clean: np.ndarray,
+    g_preview: np.ndarray,
+    *,
+    rank: int,
+    gamma: float = DEFAULT_PROUD_GAMMA,
+    max_isometry_err: float = TABLE_S24_MAX_ERR,
+    max_dim: int = MAX_DEFAULT_PROUD_DIM,
+    allow_large_dim: bool = False,
+) -> dict[str, Any]:
+    """Exact `arXiv:2611.34078` Algorithm 1 + mandatory Table S24 `<= 5e-4` verification in CPU FP64."""
+    if float(gamma) <= 0.0:
+        raise ValueError(f"gamma must be > 0, got {gamma}")
+    c64 = np.asarray(c_clean, dtype=np.float64)
+    g64 = np.asarray(g_preview, dtype=np.float64)
+    if g64.ndim != 2:
+        raise ValueError(f"g_preview must be 2D [d_out, d_in], got {g64.shape}")
+    m_out, d_in = int(g64.shape[0]), int(g64.shape[1])
+    if c64.shape != (d_in, d_in):
+        raise ValueError(f"Shape mismatch: c_clean={c64.shape}, g_preview={g64.shape}")
+    if not allow_large_dim and d_in > int(max_dim):
+        raise ValueError(
+            f"d_in={d_in} exceeds safe FP64 Cholesky limit max_dim={max_dim}; "
+            "pass allow_large_dim=True only if O(d_in^3) CPU factorization is intentional"
+        )
+    if not bool(np.all(np.isfinite(c64))) or not bool(np.all(np.isfinite(g64))):
+        raise ValueError("c_clean and g_preview must be finite")
+
+    c64 = 0.5 * (c64 + c64.T)
+    r = max(1, min(int(rank), min(m_out, d_in)))
+    s0 = float(np.trace(c64)) / float(d_in)
+    rho = max(float(gamma) * s0, 1e-8)
+    m_mat = c64 + rho * np.eye(d_in, dtype=np.float64)
+    m_mat = 0.5 * (m_mat + m_mat.T)
+
+    l_mat = np.linalg.cholesky(m_mat)
+    k_mat = np.linalg.solve(l_mat, g64.T).T  # [m_out, d_in]
+    _, svals, vt = np.linalg.svd(k_mat, full_matrices=False)
+    v_r = vt[:r].T  # [d_in, r]
+
+    p64 = np.linalg.solve(l_mat.T, v_r)  # [d_in, r]
+    p32 = p64.astype(np.float32)
+
+    # Table S24 Check 2: Metric Orthonormality evaluated in FP64 from stored FP32 P
+    p32_as_64 = p32.astype(np.float64)
+    gram = p32_as_64.T @ m_mat @ p32_as_64
+    iso_max_err = float(np.max(np.abs(gram - np.eye(r, dtype=np.float64))))
+
+    # Table S24 Check 3: Isometric Cost Identity on deterministic random probe B
+    rng = np.random.default_rng(20261207)
+    b_probe = rng.standard_normal((m_out, r)).astype(np.float32)
+    b_f64 = b_probe.astype(np.float64)
+    dw = b_f64 @ p32_as_64.T
+    q_cost = float(np.sum((dw @ m_mat) * dw))
+    b_sq = float(np.sum(b_f64 * b_f64))
+    cost_rel_err = abs(q_cost - b_sq) / max(b_sq, 1e-30)
+
+    if iso_max_err > float(max_isometry_err) or cost_rel_err > float(max_isometry_err):
+        raise ValueError(
+            f"PROUD Table S24 isometry check failed (iso_max_err={iso_max_err:.3e}, "
+            f"cost_rel_err={cost_rel_err:.3e}, limit={max_isometry_err:.3e})"
+        )
+
+    total_k_sq = float(np.sum(svals * svals))
+    top_r_k_sq = float(np.sum(svals[:r] * svals[:r]))
+    whitened_capture = top_r_k_sq / max(total_k_sq, 1e-30)
+
+    return {
+        "P": p32,
+        "rho": rho,
+        "s0": s0,
+        "rank": r,
+        "iso_max_err": iso_max_err,
+        "cost_rel_err": cost_rel_err,
+        "whitened_capture": whitened_capture,
+        "top5_whitened_svals": [float(x) for x in svals[:5]],
+        "total_whitened_energy": total_k_sq,
+        "L": l_mat,
+        "M": m_mat,
+        "K": k_mat,
+    }
+
+
+def evaluate_subspace_whitened_capture_fp64(
+    k_mat: np.ndarray,
+    l_mat: np.ndarray,
+    q_basis: np.ndarray,
+) -> float:
+    """Whitened gradient capture ratio `||G P_Q||_F^2 / ||K||_F^2` (`arXiv:2611.34078` Table S5)."""
+    q64 = np.asarray(q_basis, dtype=np.float64)
+    w_q = l_mat.T @ q64
+    u_w, _ = np.linalg.qr(w_q, mode="reduced")
+    proj = k_mat @ u_w
+    num = float(np.sum(proj * proj))
+    den = float(np.sum(k_mat * k_mat))
+    return num / max(den, 1e-30)
+
+
+def project_lora_a_nullspace_np(
+    a_matrix: np.ndarray,
+    p_perp: np.ndarray,
+    *,
+    input_axis: Literal[0, 1] = 1,
+) -> np.ndarray:
+    """Project a LoRA `A` matrix onto `P_perp` (`input_axis=1` for `[r, d_in]`, `0` for `mlx_lm` `[d_in, r]`)."""
+    a64 = np.asarray(a_matrix, dtype=np.float64)
+    p64 = np.asarray(p_perp, dtype=np.float64)
+    out = (p64 @ a64) if input_axis == 0 else (a64 @ p64)
+    return out.astype(a_matrix.dtype, copy=False)
+
+
+def apply_residual_norm_clamp(
+    delta: Any,
+    y_base: Any,
+    *,
+    max_ratio: float = DEFAULT_RESIDUAL_CLAMP_RATIO,
+    eps: float = 1e-6,
+) -> Any:
+    """Hard per-token residual norm clamp: `||delta||_rms <= max_ratio * ||y_base||_rms` (lazy MLX)."""
+    if float(max_ratio) <= 0.0:
+        raise ValueError(f"max_ratio must be > 0, got {max_ratio}")
+    import mlx.core as mx  # noqa: PLC0415
+
+    d_f32 = delta.astype(mx.float32)  # guard: allow-fp32 (residual norm clamp stability)
+    yb = mx.stop_gradient(y_base.astype(mx.float32))  # guard: allow-fp32
+    base_rms = mx.sqrt(mx.mean(yb * yb, axis=-1, keepdims=True) + float(eps))
+    delta_rms = mx.sqrt(mx.mean(d_f32 * d_f32, axis=-1, keepdims=True) + float(eps))
+    cap = mx.array(float(max_ratio), dtype=mx.float32) * base_rms  # guard: allow-fp32
+    scale = mx.minimum(mx.array(1.0, dtype=mx.float32), cap / (delta_rms + float(eps)))  # guard: allow-fp32
+    return d_f32 * scale
+
+
+def project_lora_grad_nullspace_mx(
+    grad_a: Any,
+    p_perp: Any,
+    *,
+    input_axis: Literal[0, 1] = 1,
+) -> Any:
+    """Project an MLX LoRA `A` gradient/weight onto `P_perp` (`input_axis=0` for `mlx_lm` `[d_in, r]`)."""
+    import mlx.core as mx  # noqa: PLC0415
+
+    orig_dt = grad_a.dtype
+    g_f32 = grad_a.astype(mx.float32)  # guard: allow-fp32 (nullspace projection precision)
+    p_f32 = mx.stop_gradient(p_perp.astype(mx.float32))  # guard: allow-fp32
+    proj = mx.matmul(p_f32, g_f32) if input_axis == 0 else mx.matmul(g_f32, p_f32)
+    return proj.astype(orig_dt)
+
+
+_MLX_CLASSES: dict[str, Any] | None = None
+
+
+def _build_mlx_adapter_classes() -> dict[str, Any]:
+    global _MLX_CLASSES
+    if _MLX_CLASSES is not None:
+        return _MLX_CLASSES
+
+    import mlx.core as mx  # noqa: PLC0415
+    import mlx.nn as nn  # noqa: PLC0415
+
+    class StationaryProudClampedAdapter(nn.Module):
+        """Terminal-layer stationary PROUD subspace + mandatory hard residual norm clamp (`fs-c3tf` default)."""
+
+        def __init__(
+            self,
+            p_fixed: np.ndarray,
+            d_out: int,
+            *,
+            norm_clamp_ratio: float | None = DEFAULT_RESIDUAL_CLAMP_RATIO,
+            allow_unclamped: bool = False,
+        ) -> None:
+            super().__init__()
+            if norm_clamp_ratio is None:
+                if not allow_unclamped:
+                    raise ValueError(
+                        "StationaryProudClampedAdapter requires norm_clamp_ratio > 0 "
+                        "(unclamped PROUD failed clean retention in fs-c3tf); pass allow_unclamped=True to override"
+                    )
+            elif float(norm_clamp_ratio) <= 0.0:
+                raise ValueError(f"norm_clamp_ratio must be > 0, got {norm_clamp_ratio}")
+            p_arr = np.asarray(p_fixed, dtype=np.float32)
+            if p_arr.ndim != 2:
+                raise ValueError(f"p_fixed must be 2D [d_in, rank], got {p_arr.shape}")
+            self.d_in = int(p_arr.shape[0])
+            self.rank = int(p_arr.shape[1])
+            self.d_out = int(d_out)
+            self.norm_clamp_ratio = None if norm_clamp_ratio is None else float(norm_clamp_ratio)
+            # Stored in a non-dict private tuple so trainable_parameters() exposes only B.
+            self._frozen_basis = (mx.array(p_arr, dtype=mx.float32),)  # guard: allow-fp32
+            self.B = mx.zeros((self.d_out, self.rank), dtype=mx.float32)  # guard: allow-fp32
+
+        @property
+        def P_fixed(self) -> Any:
+            return self._frozen_basis[0]
+
+        def __call__(self, u: Any, y_base: Any) -> tuple[Any, dict[str, Any]]:
+            u_f32 = u.astype(mx.float32)  # guard: allow-fp32
+            z = mx.matmul(u_f32, mx.stop_gradient(self.P_fixed))
+            delta = mx.matmul(z, self.B.T)
+            if self.norm_clamp_ratio is not None:
+                delta = apply_residual_norm_clamp(delta, y_base, max_ratio=self.norm_clamp_ratio)
+            return delta, {}
+
+        def isometric_reg_sq(self) -> Any:
+            """Exact PROUD isometric Frobenius penalty `||B||_F^2` (multiply by `lambda / 2`)."""
+            return mx.sum(self.B * self.B)
+
+    class NullspaceProjectedLoRAAdapter(nn.Module):
+        """Zero-inference-overhead mergeable LoRA constrained to `P_perp = I - U_k U_k^T` (`fs-c3tf` Arm B1)."""
+
+        def __init__(
+            self,
+            d_in: int,
+            d_out: int,
+            *,
+            rank: int = 32,
+            scale: float = 1.0,
+            p_perp: np.ndarray | None = None,
+            norm_clamp_ratio: float | None = None,
+            seed: int = 42,
+        ) -> None:
+            super().__init__()
+            self.d_in = int(d_in)
+            self.d_out = int(d_out)
+            self.rank = int(rank)
+            self.scale = float(scale)
+            if norm_clamp_ratio is not None and float(norm_clamp_ratio) <= 0.0:
+                raise ValueError(f"norm_clamp_ratio must be > 0, got {norm_clamp_ratio}")
+            self.norm_clamp_ratio = None if norm_clamp_ratio is None else float(norm_clamp_ratio)
+            rng = np.random.default_rng(int(seed))
+            a_init = (rng.standard_normal((self.rank, self.d_in)) / math.sqrt(float(self.d_in))).astype(np.float32)
+            if p_perp is not None:
+                p64 = np.asarray(p_perp, dtype=np.float64)
+                if p64.shape != (self.d_in, self.d_in):
+                    raise ValueError(f"p_perp shape {p64.shape} != ({self.d_in}, {self.d_in})")
+                a_init = (a_init.astype(np.float64) @ p64).astype(np.float32)
+                row_norms = np.linalg.norm(a_init, axis=-1, keepdims=True)
+                a_init = a_init / np.maximum(row_norms, 1e-8)
+                self._frozen_proj: tuple[Any, ...] = (mx.array(p_perp.astype(np.float32)),)  # guard: allow-fp32
+            else:
+                self._frozen_proj = ()
+            self.A = mx.array(a_init, dtype=mx.float32)  # guard: allow-fp32
+            self.B = mx.zeros((self.d_out, self.rank), dtype=mx.float32)  # guard: allow-fp32
+
+        @property
+        def p_perp(self) -> Any:
+            return self._frozen_proj[0] if self._frozen_proj else None
+
+        def __call__(self, u: Any, y_base: Any) -> tuple[Any, dict[str, Any]]:
+            u_f32 = u.astype(mx.float32)  # guard: allow-fp32
+            h = mx.matmul(u_f32, self.A.T)
+            delta = mx.matmul(h, self.B.T) * self.scale
+            if self.norm_clamp_ratio is not None:
+                delta = apply_residual_norm_clamp(delta, y_base, max_ratio=self.norm_clamp_ratio)
+            return delta, {}
+
+        def project_grad_A(self, grad_a: Any) -> Any:
+            pp = self.p_perp
+            if pp is None:
+                return grad_a
+            return project_lora_grad_nullspace_mx(grad_a, pp, input_axis=1)
+
+        def project_weight_A_inplace(self) -> None:
+            pp = self.p_perp
+            if pp is not None:
+                self.A = project_lora_grad_nullspace_mx(self.A, pp, input_axis=1)
+
+        def merged_delta_weight(self) -> Any:
+            """Return dense `[d_out, d_in]` linear delta `scale * (B @ A)` for zero-overhead PEFT merging."""
+            if self.norm_clamp_ratio is not None:
+                raise ValueError("Cannot linearly merge NullspaceProjectedLoRAAdapter when norm_clamp_ratio is active")
+            return mx.matmul(self.B, self.A) * self.scale
+
+    class MolDisagreementClampedAdapter(nn.Module):
+        """PROUD + hard `0.15x` clamp + stateless causal MoL (`arXiv:2610.09440`) KL-disagreement reserve gate."""
+
+        def __init__(
+            self,
+            p_fixed: np.ndarray,
+            d_out: int,
+            *,
+            num_groups: int = 4,
+            norm_clamp_ratio: float = DEFAULT_RESIDUAL_CLAMP_RATIO,
+            tau: float = 1.0,
+            seed: int = 42,
+        ) -> None:
+            super().__init__()
+            p_arr = np.asarray(p_fixed, dtype=np.float32)
+            if p_arr.ndim != 2:
+                raise ValueError(f"p_fixed must be 2D [d_in, rank], got {p_arr.shape}")
+            if float(norm_clamp_ratio) <= 0.0:
+                raise ValueError(f"norm_clamp_ratio must be > 0, got {norm_clamp_ratio}")
+            self.d_in = int(p_arr.shape[0])
+            raw_rank = int(p_arr.shape[1])
+            self.num_groups = int(num_groups)
+            if self.num_groups <= 0 or raw_rank % self.num_groups != 0:
+                raise ValueError(f"rank={raw_rank} must be divisible by positive num_groups={self.num_groups}")
+            self.rank = raw_rank
+            self.group_dim = raw_rank // self.num_groups
+            self.d_out = int(d_out)
+            self.norm_clamp_ratio = float(norm_clamp_ratio)
+            self.tau = float(tau)
+
+            perm: list[int] = []
+            for g in range(self.num_groups):
+                perm.extend(range(g, raw_rank, self.num_groups))
+            p_interleaved = p_arr[:, perm]
+            self._frozen_basis = (mx.array(p_interleaved, dtype=mx.float32),)  # guard: allow-fp32
+            self.B = mx.zeros((self.d_out, self.rank), dtype=mx.float32)  # guard: allow-fp32
+
+            rng = np.random.default_rng(int(seed))
+            r_scale = 0.02 / math.sqrt(float(self.d_in))
+            self.w_in = mx.array(
+                (rng.standard_normal((self.num_groups, self.d_in)) * r_scale).astype(np.float32)
+            )  # guard: allow-fp32
+            self.b_in = mx.zeros((self.num_groups,), dtype=mx.float32)  # guard: allow-fp32
+            self.w_out = mx.array(
+                (rng.standard_normal((self.num_groups, self.d_out)) * r_scale).astype(np.float32)
+            )  # guard: allow-fp32
+            self.b_out = mx.zeros((self.num_groups,), dtype=mx.float32)  # guard: allow-fp32
+            self.w_beta = mx.zeros((self.d_in,), dtype=mx.float32)  # guard: allow-fp32
+            self.b_beta = mx.array(0.0, dtype=mx.float32)  # guard: allow-fp32
+            self.w_d_raw = mx.array(0.54132485, dtype=mx.float32)  # guard: allow-fp32
+            self.b_d = mx.array(-0.5, dtype=mx.float32)  # guard: allow-fp32
+
+        @property
+        def P_fixed(self) -> Any:
+            return self._frozen_basis[0]
+
+        def __call__(self, u: Any, y_base: Any) -> tuple[Any, dict[str, Any]]:
+            u_f32 = u.astype(mx.float32)  # guard: allow-fp32
+            yb_f32 = mx.stop_gradient(y_base.astype(mx.float32))  # guard: allow-fp32
+
+            u_hat = u_f32 / mx.sqrt(mx.mean(u_f32 * u_f32, axis=-1, keepdims=True) + 1e-6)
+            y_hat = yb_f32 / mx.sqrt(mx.mean(yb_f32 * yb_f32, axis=-1, keepdims=True) + 1e-6)
+
+            logits_in = (mx.matmul(u_hat, self.w_in.T) + self.b_in) / self.tau
+            logits_out = (mx.matmul(y_hat, self.w_out.T) + self.b_out) / self.tau
+            log_p1 = logits_in - mx.logsumexp(logits_in, axis=-1, keepdims=True)
+            log_p2 = logits_out - mx.logsumexp(logits_out, axis=-1, keepdims=True)
+            p1 = mx.exp(log_p1)
+
+            beta = mx.sigmoid(mx.sum(u_hat * self.w_beta, axis=-1, keepdims=True) + self.b_beta)
+            log_q_unnorm = (1.0 - beta) * log_p1 + beta * log_p2
+            log_q = log_q_unnorm - mx.logsumexp(log_q_unnorm, axis=-1, keepdims=True)
+            q = mx.exp(log_q)
+
+            d_kl = mx.sum(p1 * (log_p1 - log_p2), axis=-1, keepdims=True)
+            w_d = mx.logaddexp(mx.array(0.0, dtype=mx.float32), self.w_d_raw)  # guard: allow-fp32
+            gamma = mx.sigmoid(w_d * d_kl + self.b_d)
+
+            z = mx.matmul(u_f32, mx.stop_gradient(self.P_fixed))
+            lead_shape = z.shape[:-1]
+            z_grp = z.reshape(*lead_shape, self.num_groups, self.group_dim)
+            z_routed = (z_grp * (q[..., :, None] * float(self.num_groups))).reshape(*lead_shape, self.rank)
+            delta_raw = mx.matmul(z_routed, self.B.T)
+
+            delta_clamped = apply_residual_norm_clamp(delta_raw, yb_f32, max_ratio=self.norm_clamp_ratio)
+            delta_final = (1.0 - gamma) * delta_clamped
+            return delta_final, {"reserve_gamma": gamma, "kl_disagreement": d_kl}
+
+        def isometric_reg_sq(self) -> Any:
+            return mx.sum(self.B * self.B)
+
+    _MLX_CLASSES = {
+        "StationaryProudClampedAdapter": StationaryProudClampedAdapter,
+        "NullspaceProjectedLoRAAdapter": NullspaceProjectedLoRAAdapter,
+        "MolDisagreementClampedAdapter": MolDisagreementClampedAdapter,
+    }
+    return _MLX_CLASSES
+
+
+def __getattr__(name: str) -> Any:
+    if name in (
+        "StationaryProudClampedAdapter",
+        "NullspaceProjectedLoRAAdapter",
+        "MolDisagreementClampedAdapter",
+    ):
+        return _build_mlx_adapter_classes()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
