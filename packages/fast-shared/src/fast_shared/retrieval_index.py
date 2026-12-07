@@ -17,6 +17,11 @@ Implements the empirically validated retrieval winners across `fast-silicon` enc
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+import json
+import os
+from pathlib import Path
+import tempfile
 from typing import Any, Literal
 
 import numpy as np
@@ -30,8 +35,10 @@ WindowAgg = Literal["maxsim", "hybrid", "top2_mean", "mean"]
 VALID_INDEX_MODES: frozenset[str] = frozenset(
     {"auto", "int8", "mrl_int8", "binary_int8", "fp16", "fp32"}
 )
-VALID_COMPRESSED_CODECS: frozenset[str] = frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b"})
-CompressedCodec = Literal["gw1b_fwht", "pq4d_c16", "e8_2b"]
+VALID_COMPRESSED_CODECS: frozenset[str] = frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"})
+CompressedCodec = Literal["gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"]
+L5EncoderMode = Literal["B2_4x2", "B2_1x1"]
+_SMALL_CORPUS_BYPASS_MAX_VECS: int = 8192
 VALID_WINDOW_AGGS: frozenset[str] = frozenset({"maxsim", "hybrid", "top2_mean", "mean"})
 _AGG_MODE_TO_ID: dict[str, int] = {
     "maxsim": 0,
@@ -904,6 +911,78 @@ def build_engine_index(
     )
 
 
+def _unwrap_compressed_index(index: Any) -> Any:
+    from .vpack_compressed import CompressedVPackIndex, VPackV3MmapHandle  # noqa: PLC0415
+
+    if isinstance(index, VPackV3MmapHandle):
+        return index.index
+    if isinstance(index, CompressedVPackIndex):
+        return index
+    raise TypeError(
+        f"Expected CompressedVPackIndex or VPackV3MmapHandle, got {type(index).__name__}"
+    )
+
+
+def _resolve_compressed_target_dim(
+    raw_dim: int,
+    *,
+    is_mrl_trained: bool,
+    mrl_dim: int | None = None,
+) -> int:
+    """Resolve target `.vpack v3` dim respecting MRL rules and block-128 divisibility."""
+    from .vpack_compressed import validate_v3_dim  # noqa: PLC0415
+
+    if mrl_dim is not None:
+        if isinstance(mrl_dim, (bool, np.bool_)) or not isinstance(mrl_dim, (int, np.integer)):
+            raise ValueError(f"mrl_dim must be a positive integer divisible by 128, got {mrl_dim!r}")
+        target = int(mrl_dim)
+        if target <= 0 or target > raw_dim:
+            raise ValueError(f"mrl_dim must be in [1, {raw_dim}], got {target}")
+        return validate_v3_dim(target)
+    if is_mrl_trained and raw_dim > 512:
+        return validate_v3_dim(512)
+    return validate_v3_dim(raw_dim)
+
+
+def _normalize_and_validate_doc_metadata(
+    num_docs: int,
+    *,
+    doc_ids: Sequence[str] | None = None,
+    doc_titles: Sequence[str | None] | None = None,
+) -> tuple[tuple[str, ...] | None, tuple[str | None, ...] | None]:
+    norm_ids: tuple[str, ...] | None = None
+    norm_titles: tuple[str | None, ...] | None = None
+    if doc_ids is not None:
+        ids_list = [str(d) for d in doc_ids]
+        if len(ids_list) != num_docs:
+            raise ValueError(f"doc_ids length ({len(ids_list)}) != num_docs ({num_docs})")
+        norm_ids = tuple(ids_list)
+    if doc_titles is not None:
+        titles_list = [None if t is None else str(t) for t in doc_titles]
+        if len(titles_list) != num_docs:
+            raise ValueError(f"doc_titles length ({len(titles_list)}) != num_docs ({num_docs})")
+        norm_titles = tuple(titles_list)
+    return norm_ids, norm_titles
+
+
+def _attach_compressed_metadata(
+    index: Any,
+    *,
+    doc_ids: Sequence[str] | None = None,
+    doc_titles: Sequence[str | None] | None = None,
+) -> Any:
+    norm_ids, norm_titles = _normalize_and_validate_doc_metadata(
+        index.num_docs, doc_ids=doc_ids, doc_titles=doc_titles
+    )
+    index.doc_ids = norm_ids
+    index.doc_titles = norm_titles
+    return index
+
+
+def _meta_sidecar_path(vpack_path: Path) -> Path:
+    return vpack_path.parent / f"{vpack_path.stem}.meta.json"
+
+
 def build_compressed_index(
     vectors: np.ndarray,
     *,
@@ -912,9 +991,11 @@ def build_compressed_index(
     fwht_seed: int = 2026,
     include_rerank_fp16: bool = True,
     pq_iters: int = 12,
+    l5_encoder: L5EncoderMode = "B2_4x2",
+    fallback_to_e8: bool = False,
     use_metal: bool | None = None,
 ) -> Any:
-    """Build a `.vpack v3` `CompressedVPackIndex` (`gw1b_fwht`, `pq4d_c16`, or `e8_2b`)."""
+    """Build a `.vpack v3` `CompressedVPackIndex` (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, or `l5_r4`)."""
     from .vpack_compressed import CompressedVPackIndex  # noqa: PLC0415
 
     return CompressedVPackIndex.build(
@@ -924,6 +1005,8 @@ def build_compressed_index(
         fwht_seed=fwht_seed,
         include_rerank_fp16=include_rerank_fp16,
         pq_iters=pq_iters,
+        l5_encoder=l5_encoder,
+        fallback_to_e8=fallback_to_e8,
         use_metal=use_metal,
     )
 
@@ -933,9 +1016,11 @@ def score_compressed_dense(
     query_vecs: np.ndarray,
     *,
     use_metal: bool | None = None,
+    query_bits: int = 4,
 ) -> np.ndarray:
     """Compute Stage-1 compressed Dense similarity scores over a `CompressedVPackIndex`."""
-    return index.score_dense(query_vecs, use_metal=use_metal)
+    cidx = _unwrap_compressed_index(index)
+    return cidx.score_dense(query_vecs, use_metal=use_metal, query_bits=query_bits)
 
 
 def search_compressed_dense(
@@ -946,15 +1031,347 @@ def search_compressed_dense(
     rerank_top_r: int = 100,
     rerank_fp16: np.ndarray | None = None,
     use_metal: bool | None = None,
+    query_bits: int = 4,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Search a `CompressedVPackIndex` for Dense top-k (optional Stage-2 FP16 rerank, default R=100)."""
-    return index.search_dense(
+    cidx = _unwrap_compressed_index(index)
+    return cidx.search_dense(
         query_vecs,
         k=k,
         rerank_top_r=rerank_top_r,
         rerank_fp16=rerank_fp16,
         use_metal=use_metal,
+        query_bits=query_bits,
     )
+
+
+def save_compressed_index(
+    out_path: Path | str,
+    index: Any,
+    rids_per_doc: Sequence[int | Sequence[int]] | None = None,
+    *,
+    include_rerank_fp16: bool = True,
+    rerank_sidecar: bool = False,
+    doc_ids: Sequence[str] | None = None,
+    doc_titles: Sequence[str | None] | None = None,
+    model_id: str = "unknown",
+    pack_id: str = "",
+) -> str:
+    """Save a `CompressedVPackIndex` as a `.vpack v3` container + optional `.meta.json` sidecar."""
+    from .vpack_compressed import write_vpack_v3  # noqa: PLC0415
+
+    cidx = _unwrap_compressed_index(index)
+    target = Path(out_path).expanduser().resolve()
+
+    eff_ids = doc_ids if doc_ids is not None else getattr(cidx, "doc_ids", None)
+    eff_titles = doc_titles if doc_titles is not None else getattr(cidx, "doc_titles", None)
+    norm_ids, norm_titles = _normalize_and_validate_doc_metadata(
+        cidx.num_docs, doc_ids=eff_ids, doc_titles=eff_titles
+    )
+
+    digest = write_vpack_v3(
+        target,
+        cidx,
+        rids_per_doc=rids_per_doc,
+        include_rerank_fp16=include_rerank_fp16,
+        rerank_sidecar=rerank_sidecar,
+        model_id=model_id,
+        pack_id=pack_id,
+    )
+
+    meta_path = _meta_sidecar_path(target)
+    if norm_ids is not None or norm_titles is not None:
+        payload = {
+            "schemaVersion": "1",
+            "vpackName": target.name,
+            "vpackSha256": digest,
+            "docCount": cidx.num_docs,
+            "docIds": list(norm_ids) if norm_ids is not None else None,
+            "docTitles": list(norm_titles) if norm_titles is not None else None,
+        }
+        raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{meta_path.name}.", suffix=".tmp", dir=str(target.parent))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            tmp_path.write_bytes(raw)
+            os.replace(tmp_path, meta_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    elif meta_path.exists() and not meta_path.is_symlink():
+        meta_path.unlink(missing_ok=True)
+    return digest
+
+
+def open_compressed_index(
+    vpack_path: Path | str,
+    *,
+    trusted_sidecar_digest: str | None = None,
+    load_rerank_sidecar: bool = True,
+    load_metadata_sidecar: bool = True,
+) -> Any:
+    """Open a `.vpack v3` index via zero-copy `mmap`, restoring optional `doc_ids`/`doc_titles`."""
+    from .vpack_compressed import open_vpack_v3  # noqa: PLC0415
+
+    handle = open_vpack_v3(
+        vpack_path,
+        trusted_sidecar_digest=trusted_sidecar_digest,
+        load_rerank_sidecar=load_rerank_sidecar,
+    )
+    try:
+        doc_ids: tuple[str, ...] | None = None
+        doc_titles: tuple[str | None, ...] | None = None
+        if load_metadata_sidecar:
+            meta_path = _meta_sidecar_path(handle.path)
+            if meta_path.is_symlink():
+                raise ValueError(f"compressed metadata sidecar must not be a symlink: {meta_path}")
+            if meta_path.is_file():
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if not isinstance(meta, dict):
+                    raise ValueError(f"Malformed metadata sidecar JSON in {meta_path}")
+                if meta.get("docCount") != handle.index.num_docs:
+                    raise ValueError(
+                        f"Metadata sidecar docCount ({meta.get('docCount')}) != index.num_docs ({handle.index.num_docs})"
+                    )
+                if trusted_sidecar_digest is not None:
+                    norm_d = trusted_sidecar_digest.strip().lower()
+                    if not norm_d.startswith("sha256:"):
+                        norm_d = f"sha256:{norm_d}"
+                    meta_sha = meta.get("vpackSha256")
+                    if isinstance(meta_sha, str) and meta_sha.strip().lower() != norm_d:
+                        raise ValueError(
+                            f"Metadata sidecar vpackSha256 mismatch: expected {norm_d}, got {meta_sha}"
+                        )
+                raw_ids = meta.get("docIds")
+                raw_titles = meta.get("docTitles")
+                doc_ids, doc_titles = _normalize_and_validate_doc_metadata(
+                    handle.index.num_docs,
+                    doc_ids=raw_ids,
+                    doc_titles=raw_titles,
+                )
+        handle.index.doc_ids = doc_ids
+        handle.index.doc_titles = doc_titles
+        return handle
+    except BaseException:
+        handle.close()
+        raise
+
+
+def _prepare_query_array_for_index(q_arr: np.ndarray, target_dim: int) -> np.ndarray:
+    from .vpack_compressed import l2_normalize_f32  # noqa: PLC0415
+
+    arr = np.asarray(q_arr, dtype=np.float32)
+    if arr.ndim not in (1, 2, 3):
+        raise ValueError(f"Query array must be 1D, 2D, or 3D, got shape {arr.shape}")
+    in_dim = int(arr.shape[-1])
+    if in_dim < target_dim:
+        raise ValueError(f"Query embedding dim {in_dim} < index dim {target_dim}")
+    if in_dim == target_dim:
+        return l2_normalize_f32(arr)
+    flat = arr.reshape(-1, in_dim)
+    trunc = truncate_and_normalize(flat, target_dim)
+    return trunc.reshape(*arr.shape[:-1], target_dim)
+
+
+def _exact_fp16_dense_small_bypass(
+    q2: np.ndarray,
+    rr_store: np.ndarray,
+    k: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact FP16 dot-product bypass when `eff_r >= n_vecs` (`fs-pr2h` small-corpus fast path)."""
+    q_n = int(q2.shape[0])
+    n_vecs = int(rr_store.shape[0])
+    eff_k = min(int(k), n_vecs)
+    q_f16 = q2.astype(np.float16).astype(np.float32)
+    rr_f32 = rr_store.astype(np.float32)
+    scores = (q_f16 @ rr_f32.T).astype(np.float32)
+    out_idx = np.full((q_n, k), -1, dtype=np.int32)
+    out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
+    all_ids = np.arange(n_vecs, dtype=np.int32)
+    for qi in range(q_n):
+        row = scores[qi]
+        if eff_k < n_vecs:
+            part = np.argpartition(-row, eff_k - 1)[:eff_k].astype(np.int32)
+            sub_sc = row[part]
+            order = np.lexsort((part, -sub_sc))
+            out_idx[qi, :eff_k] = part[order]
+            out_sc[qi, :eff_k] = sub_sc[order]
+        else:
+            order = np.lexsort((all_ids, -row))
+            out_idx[qi, :eff_k] = all_ids[order]
+            out_sc[qi, :eff_k] = row[order]
+    return out_idx, out_sc
+
+
+def _exact_fp16_maxsim_small_bypass(
+    q3: np.ndarray,
+    rr_store: np.ndarray,
+    offs: np.ndarray,
+    k: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact vectorized FP16 MaxSim bypass when `eff_r >= n_docs` and `n_vecs <= 8192` (`fs-pr2h`)."""
+    n_q, q_toks, dim = int(q3.shape[0]), int(q3.shape[1]), int(q3.shape[2])
+    n_docs = max(0, int(offs.size) - 1)
+    eff_k = min(int(k), n_docs)
+    out_idx = np.full((n_q, k), -1, dtype=np.int32)
+    out_sc = np.full((n_q, k), -1e30, dtype=np.float32)
+    if n_q == 0 or n_docs == 0:
+        return out_idx, out_sc
+
+    q_f16 = q3.astype(np.float16).astype(np.float32).reshape(n_q * q_toks, dim)
+    rr_f32 = rr_store.astype(np.float32)
+    all_sims = (q_f16 @ rr_f32.T).astype(np.float32).reshape(n_q, q_toks, rr_store.shape[0])
+
+    lens = np.diff(offs)
+    has_empty = bool(np.any(lens == 0))
+    doc_scores = np.full((n_q, n_docs), -1e30, dtype=np.float32)
+    if not has_empty and rr_store.shape[0] > 0:
+        per_tok_max = np.maximum.reduceat(all_sims, offs[:-1], axis=2)
+        doc_scores = np.sum(per_tok_max, axis=1, dtype=np.float32)
+    else:
+        nonempty = np.flatnonzero(lens > 0)
+        if nonempty.size > 0 and rr_store.shape[0] > 0:
+            starts = offs[nonempty]
+            ends = offs[nonempty + 1]
+            for d_id, j0, j1 in zip(nonempty.tolist(), starts.tolist(), ends.tolist()):
+                doc_scores[:, d_id] = np.sum(np.max(all_sims[:, :, j0:j1], axis=2), axis=1, dtype=np.float32)
+
+    all_docs = np.arange(n_docs, dtype=np.int32)
+    for qi in range(n_q):
+        row = doc_scores[qi]
+        if eff_k < n_docs:
+            part = np.argpartition(-row, eff_k - 1)[:eff_k].astype(np.int32)
+            sub_sc = row[part]
+            order = np.lexsort((part, -sub_sc))
+            out_idx[qi, :eff_k] = part[order]
+            out_sc[qi, :eff_k] = sub_sc[order]
+        else:
+            order = np.lexsort((all_docs, -row))
+            out_idx[qi, :eff_k] = all_docs[order]
+            out_sc[qi, :eff_k] = row[order]
+    return out_idx, out_sc
+
+
+def _map_indices_to_doc_ids(
+    top_idx: np.ndarray,
+    doc_ids: Sequence[str] | None,
+) -> list[str | None] | list[list[str | None]]:
+    if doc_ids is None:
+        raise ValueError("return_doc_ids=True requires `doc_ids` metadata attached to the index")
+    n_docs = len(doc_ids)
+    if top_idx.ndim == 1:
+        return [doc_ids[int(i)] if 0 <= int(i) < n_docs else None for i in top_idx.tolist()]
+    return [
+        [doc_ids[int(i)] if 0 <= int(i) < n_docs else None for i in row]
+        for row in top_idx.tolist()
+    ]
+
+
+def search_engine_compressed_vectors(
+    index: Any,
+    query_vecs: np.ndarray,
+    *,
+    k: int = 10,
+    is_mrl_trained: bool = False,
+    doc_offsets: np.ndarray | Sequence[int] | None = None,
+    rerank_top_r: int | None = None,
+    rerank_fp16: np.ndarray | None = None,
+    use_metal: bool | None = None,
+    query_bits: int = 4,
+    multivector_query: bool = False,
+    return_doc_ids: bool = False,
+    small_corpus_bypass: bool = True,
+) -> tuple[Any, np.ndarray]:
+    """Unified Dense / Multi-Vector MaxSim search over a `CompressedVPackIndex` or `VPackV3MmapHandle` (`fs-pr2h`)."""
+    del is_mrl_trained  # Kept in signature for caller symmetry; truncation follows index.dim
+    cidx = _unwrap_compressed_index(index)
+    if k <= 0:
+        raise ValueError(f"k must be positive, got {k}")
+    is_mv = cidx.is_multi_vector or doc_offsets is not None
+    eff_top_r = int(rerank_top_r) if rerank_top_r is not None else int(cidx.default_rerank_top_r)
+    q_norm = _prepare_query_array_for_index(query_vecs, cidx.dim)
+
+    if not is_mv:
+        if q_norm.ndim == 3:
+            raise ValueError(
+                f"3D multi-token query shape {q_norm.shape} requires a multi-vector index or `doc_offsets`"
+            )
+        was_1d = q_norm.ndim == 1
+        q2 = q_norm[None, :] if was_1d else q_norm
+        rr_store = rerank_fp16 if rerank_fp16 is not None else cidx.rerank_fp16
+        eff_k = min(int(k), cidx.num_vectors)
+        eff_r = min(max(eff_k, eff_top_r), cidx.num_vectors)
+        if (
+            small_corpus_bypass
+            and rr_store is not None
+            and cidx.num_vectors > 0
+            and q2.shape[0] > 0
+            and eff_r >= cidx.num_vectors
+            and cidx.num_vectors <= _SMALL_CORPUS_BYPASS_MAX_VECS
+        ):
+            top_i, top_s = _exact_fp16_dense_small_bypass(q2, rr_store, k)
+            if was_1d:
+                top_i, top_s = top_i[0], top_s[0]
+        else:
+            top_i, top_s = cidx.search_dense(
+                q_norm,
+                k=k,
+                rerank_top_r=eff_top_r,
+                rerank_fp16=rerank_fp16,
+                use_metal=use_metal,
+                query_bits=query_bits,
+            )
+    else:
+        offs = (
+            np.ascontiguousarray(doc_offsets, dtype=np.int32)
+            if doc_offsets is not None
+            else cidx.doc_offsets_i32
+        )
+        assert offs is not None
+        n_docs = max(0, int(offs.size) - 1)
+        if q_norm.ndim == 1:
+            q_in = q_norm[None, :]
+            squeeze_single = True
+        elif q_norm.ndim == 2:
+            if multivector_query:
+                q_in = q_norm
+                squeeze_single = True
+            else:
+                q_in = q_norm[:, None, :]
+                squeeze_single = False
+        else:
+            q_in = q_norm
+            squeeze_single = False
+
+        rr_store = rerank_fp16 if rerank_fp16 is not None else cidx.rerank_fp16
+        eff_k = min(int(k), n_docs) if n_docs > 0 else int(k)
+        eff_r = min(max(eff_k, eff_top_r), n_docs) if n_docs > 0 else 0
+        q3 = q_in[None, :, :] if q_in.ndim == 2 else q_in
+        if (
+            small_corpus_bypass
+            and rr_store is not None
+            and n_docs > 0
+            and q3.shape[0] > 0
+            and eff_r >= n_docs
+            and cidx.num_vectors <= _SMALL_CORPUS_BYPASS_MAX_VECS
+        ):
+            top_i, top_s = _exact_fp16_maxsim_small_bypass(q3, rr_store, offs, k)
+            if squeeze_single:
+                top_i, top_s = top_i[0], top_s[0]
+        else:
+            top_i, top_s = cidx.search_maxsim(
+                q_in,
+                k=k,
+                doc_offsets=doc_offsets,
+                rerank_top_r=eff_top_r,
+                rerank_fp16=rerank_fp16,
+                use_metal=use_metal,
+            )
+
+    if return_doc_ids:
+        return _map_indices_to_doc_ids(top_i, getattr(cidx, "doc_ids", None)), top_s
+    return top_i, top_s
 
 
 def score_compressed_maxsim(

@@ -13,8 +13,19 @@ import numpy as np
 
 from fast_shared.bench import clear_mlx_arena
 from fast_shared.cpu_kernels import CpuBackendMode
-from fast_shared.embeddings import set_mlx_cache_limit
-from fast_shared.retrieval_index import CompactRetrievalIndex, IndexMode, WindowAgg
+from fast_shared.embeddings import set_mlx_cache_limit, truncate_and_normalize
+from fast_shared.retrieval_index import (
+    CompactRetrievalIndex,
+    CompressedCodec,
+    IndexMode,
+    L5EncoderMode,
+    WindowAgg,
+    _attach_compressed_metadata,
+    _normalize_and_validate_doc_metadata,
+    _resolve_compressed_target_dim,
+    build_compressed_index as _build_compressed_index,
+    search_engine_compressed_vectors,
+)
 
 from .gpu import FastBgeSmallGPU, pack_sequences
 from .paths import ensure_prebuilt_artifacts, load_or_mmap_host_tables, require_runtime_paths, resolve_paths
@@ -813,4 +824,142 @@ class FastBgeSmall:
             hybrid_alpha=hybrid_alpha,
             cpu_backend=cpu_backend,
             max_threads=max_threads,
+        )
+
+    def build_compressed_index(
+        self,
+        corpus: Sequence[str] | Sequence[Sequence[int]] | np.ndarray,
+        *,
+        codec: CompressedCodec = "l5_r4",
+        sub_chunk_chars: int | None = None,
+        doc_ids: Sequence[str] | None = None,
+        doc_titles: Sequence[str | None] | None = None,
+        doc_offsets: np.ndarray | Sequence[int] | None = None,
+        mrl_dim: int | None = None,
+        fwht_seed: int = 2026,
+        include_rerank_fp16: bool = True,
+        pq_iters: int = 12,
+        l5_encoder: L5EncoderMode = "B2_4x2",
+        fallback_to_e8: bool = False,
+        use_metal: bool | None = None,
+        encode_mode: str | None = None,
+    ) -> Any:
+        """Build a `.vpack v3` `CompressedVPackIndex` (defaults to full `384d` + `l5_r4`; `fs-pr2h`)."""
+        from fast_shared.vpack_compressed import validate_v3_codec  # noqa: PLC0415
+
+        validate_v3_codec(codec)
+        base_dim = int(getattr(self, "dim", 384))
+        if isinstance(corpus, np.ndarray):
+            if corpus.ndim != 2:
+                raise ValueError(f"corpus ndarray must be 2D [N, D], got shape {corpus.shape}")
+            exp_docs = (len(doc_offsets) - 1) if doc_offsets is not None else int(corpus.shape[0])
+            _normalize_and_validate_doc_metadata(exp_docs, doc_ids=doc_ids, doc_titles=doc_titles)
+            target_dim = _resolve_compressed_target_dim(
+                int(corpus.shape[1]), is_mrl_trained=bool(self.is_mrl_trained), mrl_dim=mrl_dim
+            )
+            vecs = (
+                truncate_and_normalize(corpus.astype(np.float32, copy=False), target_dim)
+                if target_dim < corpus.shape[1]
+                else np.ascontiguousarray(corpus, dtype=np.float32)
+            )
+            eff_offsets = doc_offsets
+        else:
+            exp_docs = (
+                len(corpus)
+                if sub_chunk_chars is not None
+                else ((len(doc_offsets) - 1) if doc_offsets is not None else len(corpus))
+            )
+            _normalize_and_validate_doc_metadata(exp_docs, doc_ids=doc_ids, doc_titles=doc_titles)
+            target_dim = _resolve_compressed_target_dim(
+                base_dim, is_mrl_trained=bool(self.is_mrl_trained), mrl_dim=mrl_dim
+            )
+            if sub_chunk_chars is not None and corpus:
+                if not isinstance(corpus[0], str):
+                    raise TypeError("sub_chunk_chars requires a sequence of raw document strings")
+                from fast_shared.hybrid_retrieval import encode_contextual_subchunks  # noqa: PLC0415
+
+                vecs, eff_offsets = encode_contextual_subchunks(
+                    self,
+                    corpus,  # type: ignore[arg-type]
+                    doc_ids=doc_ids,
+                    doc_titles=doc_titles,
+                    sub_chunk_chars=int(sub_chunk_chars),
+                    dimensions=target_dim,
+                    encode_mode=encode_mode,
+                )
+            elif not corpus:
+                vecs = np.empty((0, target_dim), dtype=np.float32)
+                eff_offsets = (
+                    np.zeros((1,), dtype=np.int32)
+                    if (sub_chunk_chars is not None and doc_offsets is None)
+                    else doc_offsets
+                )
+            elif isinstance(corpus[0], str):
+                raw = self.encode_documents(corpus, mode=encode_mode)  # type: ignore[arg-type]
+                vecs = truncate_and_normalize(raw, target_dim) if target_dim < raw.shape[1] else raw
+                eff_offsets = doc_offsets
+            else:
+                raw = self.encode_corpus(corpus, mode=encode_mode)  # type: ignore[arg-type]
+                vecs = truncate_and_normalize(raw, target_dim) if target_dim < raw.shape[1] else raw
+                eff_offsets = doc_offsets
+
+        n_docs = (len(eff_offsets) - 1) if eff_offsets is not None else int(vecs.shape[0])
+        _normalize_and_validate_doc_metadata(n_docs, doc_ids=doc_ids, doc_titles=doc_titles)
+        idx = _build_compressed_index(
+            vecs,
+            codec=codec,
+            doc_offsets=(
+                list(eff_offsets)
+                if eff_offsets is not None and not isinstance(eff_offsets, np.ndarray)
+                else eff_offsets
+            ),
+            fwht_seed=fwht_seed,
+            include_rerank_fp16=include_rerank_fp16,
+            pq_iters=pq_iters,
+            l5_encoder=l5_encoder,
+            fallback_to_e8=fallback_to_e8,
+            use_metal=use_metal,
+        )
+        return _attach_compressed_metadata(idx, doc_ids=doc_ids, doc_titles=doc_titles)
+
+    def search_compressed(
+        self,
+        index: Any,
+        queries: str | Sequence[str] | np.ndarray,
+        k: int = 10,
+        *,
+        doc_offsets: np.ndarray | Sequence[int] | None = None,
+        rerank_top_r: int | None = None,
+        rerank_fp16: np.ndarray | None = None,
+        use_metal: bool | None = None,
+        query_bits: int = 4,
+        add_query_prefix: bool = True,
+        encode_mode: str | None = None,
+        multivector_query: bool = False,
+        return_doc_ids: bool = False,
+        small_corpus_bypass: bool = True,
+    ) -> tuple[Any, np.ndarray]:
+        """Search a `.vpack v3` compressed index preserving `BGE_QUERY_PREFIX` & batch routing (`fs-pr2h`)."""
+        if isinstance(queries, np.ndarray):
+            q_vecs = queries
+        else:
+            q_vecs = self.encode_texts(
+                queries,
+                is_query=True,
+                add_query_prefix=add_query_prefix,
+                mode=encode_mode,
+            )
+        return search_engine_compressed_vectors(
+            index,
+            q_vecs,
+            k=k,
+            is_mrl_trained=bool(self.is_mrl_trained),
+            doc_offsets=doc_offsets,
+            rerank_top_r=rerank_top_r,
+            rerank_fp16=rerank_fp16,
+            use_metal=use_metal,
+            query_bits=query_bits,
+            multivector_query=multivector_query,
+            return_doc_ids=return_doc_ids,
+            small_corpus_bypass=small_corpus_bypass,
         )

@@ -57,18 +57,22 @@ from .retrieval_index import (
     CompactRetrievalIndex,
     CompressedCodec,
     IndexMode,
+    L5EncoderMode,
     WindowAgg,
     build_compressed_index,
     build_engine_index,
     dequantize_int8_symmetric,
+    open_compressed_index,
     pack_binary_bits,
     quantize_int8_symmetric,
     resolve_index_spec,
+    save_compressed_index,
     score_compressed_dense,
     score_compressed_maxsim,
     score_document_windows,
     search_compressed_dense,
     search_compressed_maxsim,
+    search_engine_compressed_vectors,
 )
 from .refspec_bridge import (
     CompactRetrievalSemanticIndex,
@@ -174,6 +178,7 @@ from .hybrid_retrieval import (
     RetrievalMode,
     build_contextual_subchunk_index,
     compute_margin_escalation_mask,
+    encode_contextual_subchunks,
     rrf_fuse,
     rrf_fuse_batch,
     split_subchunk_spans,
@@ -1335,6 +1340,11 @@ __all__ = [
     "quantize_l5_layer_weights",
     "resolve_l5_grouped_backend",
     "rht4096_metal",
+    "L5EncoderMode",
+    "encode_contextual_subchunks",
+    "open_compressed_index",
+    "save_compressed_index",
+    "search_engine_compressed_vectors",
 ]
 
 

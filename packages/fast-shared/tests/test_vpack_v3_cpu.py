@@ -534,7 +534,7 @@ def test_vpack_v3_empty_and_corrupt_rejection_no_fd_leak(tmp_path: Path, codec: 
 
 
 def test_fast_shared_lazy_exports_and_retrieval_index_helpers() -> None:
-    assert VALID_COMPRESSED_CODECS == frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b"})
+    assert VALID_COMPRESSED_CODECS == frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"})
     # Lazy exports on fast_shared
     assert fast_shared.CompressedVPackIndex is CompressedVPackIndex
     assert fast_shared.write_vpack_v3 is write_vpack_v3

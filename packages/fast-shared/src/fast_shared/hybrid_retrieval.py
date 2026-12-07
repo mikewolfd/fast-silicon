@@ -13,6 +13,7 @@ from typing import Any, Literal, TypeVar
 import numpy as np
 
 from .cpu_kernels import CpuBackendMode, get_cpu_bm25_lib, resolve_cpu_backend
+from .embeddings import truncate_and_normalize
 from .refspec_bridge import LayaRerankFusion
 from .retrieval_index import (
     VALID_WINDOW_AGGS,
@@ -784,44 +785,25 @@ def _group_doc_indices_for_contextual(
     return groups
 
 
-def build_contextual_subchunk_index(
+def encode_contextual_subchunks(
     encoder: Any,
     doc_texts: Sequence[str],
     *,
     doc_ids: Sequence[str] | None = None,
-    doc_titles: Sequence[str] | None = None,
+    doc_titles: Sequence[str | None] | None = None,
     sub_chunk_chars: int = 256,
     context_tokens: int = 4096,
     repeat_header_tokens: int = 128,
-    index_mode: IndexMode = "int8",
-    mrl_dim: int | None = None,
-    binary_bits: int | None = None,
-    agg: WindowAgg = "maxsim",
-    hybrid_alpha: float = 0.7,
-    use_neon: bool = True,
-    cpu_backend: CpuBackendMode = "auto",
-    max_threads: int = 0,
+    dimensions: int | None = None,
     encode_mode: str | None = None,
     batch_size: int = 4,
-) -> CompactRetrievalIndex:
-    """Encode sub-chunks (`sub_chunk_chars=256`) into a multi-vector ``CompactRetrievalIndex``."""
+) -> tuple[np.ndarray, np.ndarray]:
+    """Encode sub-chunks (`sub_chunk_chars=256`) returning `(vecs [W, D], parent_offsets [N+1])` (`fs-pr2h`)."""
     n_docs = len(doc_texts)
     sub_texts, parent_offsets = split_subchunk_spans(doc_texts, sub_chunk_chars=sub_chunk_chars)
     if n_docs == 0:
-        dim = int(getattr(encoder, "dim", getattr(encoder, "max_dim", 1)))
-        return CompactRetrievalIndex(
-            np.empty((0, dim), dtype=np.float32),
-            doc_offsets=parent_offsets,
-            mode=index_mode,
-            is_mrl_trained=bool(getattr(encoder, "is_mrl_trained", False)),
-            mrl_dim=mrl_dim,
-            binary_bits=binary_bits,
-            agg=agg,
-            hybrid_alpha=hybrid_alpha,
-            use_neon=use_neon,
-            cpu_backend=cpu_backend,
-            max_threads=max_threads,
-        )
+        dim = int(dimensions if dimensions is not None else getattr(encoder, "dim", getattr(encoder, "max_dim", 1)))
+        return np.empty((0, dim), dtype=np.float32), parent_offsets
 
     tok = getattr(encoder, "tokenizer", None)
     has_contextual = (
@@ -830,7 +812,8 @@ def build_contextual_subchunk_index(
         and callable(getattr(encoder, "encode_contextual_chunks", None))
     )
     if has_contextual:
-        groups = _group_doc_indices_for_contextual(n_docs, doc_titles, doc_ids)
+        str_titles = ["" if t is None else str(t) for t in doc_titles] if doc_titles is not None else None
+        groups = _group_doc_indices_for_contextual(n_docs, str_titles, doc_ids)
         win_chunks: list[list[str]] = []
         win_meta: list[tuple[int, int]] = []
         for grp in groups:
@@ -862,6 +845,8 @@ def build_contextual_subchunk_index(
             "output_dtype": "float32",
             "normalize": True,
         }
+        if dimensions is not None:
+            ctx_kw["dimensions"] = int(dimensions)
         if encode_mode is not None:
             ctx_kw["mode"] = encode_mode
         mats = encoder.encode_contextual_chunks(win_chunks, **ctx_kw)
@@ -876,6 +861,8 @@ def build_contextual_subchunk_index(
         kw: dict[str, Any] = {}
         if encode_mode is not None:
             kw["mode"] = encode_mode
+        if dimensions is not None and getattr(encoder, "is_mrl_trained", False):
+            kw["dimensions"] = int(dimensions)
         if callable(getattr(encoder, "encode_documents", None)):
             vecs = encoder.encode_documents(sub_texts, **kw)
         elif callable(getattr(encoder, "encode_corpus", None)):
@@ -886,6 +873,44 @@ def build_contextual_subchunk_index(
             raise TypeError(
                 f"Encoder {type(encoder).__name__!r} must implement encode_documents, encode_corpus, or encode_texts"
             )
+        if dimensions is not None and vecs.shape[1] != int(dimensions):
+            vecs = truncate_and_normalize(vecs.astype(np.float32, copy=False), int(dimensions))
+    return np.ascontiguousarray(vecs, dtype=np.float32), parent_offsets
+
+
+def build_contextual_subchunk_index(
+    encoder: Any,
+    doc_texts: Sequence[str],
+    *,
+    doc_ids: Sequence[str] | None = None,
+    doc_titles: Sequence[str | None] | None = None,
+    sub_chunk_chars: int = 256,
+    context_tokens: int = 4096,
+    repeat_header_tokens: int = 128,
+    index_mode: IndexMode = "int8",
+    mrl_dim: int | None = None,
+    binary_bits: int | None = None,
+    agg: WindowAgg = "maxsim",
+    hybrid_alpha: float = 0.7,
+    use_neon: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+    encode_mode: str | None = None,
+    batch_size: int = 4,
+) -> CompactRetrievalIndex:
+    """Encode sub-chunks (`sub_chunk_chars=256`) into a multi-vector ``CompactRetrievalIndex``."""
+    vecs, parent_offsets = encode_contextual_subchunks(
+        encoder,
+        doc_texts,
+        doc_ids=doc_ids,
+        doc_titles=doc_titles,
+        sub_chunk_chars=sub_chunk_chars,
+        context_tokens=context_tokens,
+        repeat_header_tokens=repeat_header_tokens,
+        dimensions=None,
+        encode_mode=encode_mode,
+        batch_size=batch_size,
+    )
 
     return CompactRetrievalIndex(
         vecs,
