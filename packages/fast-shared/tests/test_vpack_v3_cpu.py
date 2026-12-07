@@ -1025,3 +1025,231 @@ def test_vpack_v3_universal_qtiled_dense_and_gpu_rerank(codec: str, dim: int) ->
     assert ei.shape == (3, 10) and es.shape == (3, 10)
 
 
+def _rewrite_v3_header(
+    src_bytes: bytes,
+    mutate_fn: Any,
+    *,
+    headroom: int = 256,
+) -> bytes:
+    """Rewrite a `.vpack v3` JSON header with aligned headroom while preserving binary section payloads."""
+    orig_hlen = struct.unpack("<Q", src_bytes[8:16])[0]
+    hdr = json.loads(src_bytes[16 : 16 + orig_hlen].decode("utf-8"))
+    orig_body = min(sec["offset"] for sec in hdr["sections"].values())
+    new_body = orig_body + headroom
+    for sec in hdr["sections"].values():
+        sec["offset"] += headroom
+    mutate_fn(hdr)
+    new_h = json.dumps(hdr, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    assert 16 + len(new_h) <= new_body
+    return (
+        _VPACK_MAGIC
+        + struct.pack("<Q", len(new_h))
+        + new_h
+        + b"\x00" * (new_body - (16 + len(new_h)))
+        + src_bytes[orig_body:]
+    )
+
+
+def test_vpack_v3_fail_closed_reader_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify fail-closed `.vpack v3` reader guards (`nClusters`, finiteness, section overlaps, header bounds)."""
+    import fast_shared.vpack_compressed as vpack_mod  # noqa: PLC0415
+
+    dim = 384
+    rng = np.random.default_rng(20261208)
+    vecs = l2_normalize_f32(rng.standard_normal((8, dim)).astype(np.float32))
+    rids = [[10 + i] for i in range(8)]
+
+    base_vp = tmp_path / "base_gw1b.vpack"
+    write_vpack_v3(base_vp, vecs, rids, codec="gw1b_fwht", include_rerank_fp16=True, use_metal=False)
+    base_bytes = base_vp.read_bytes()
+
+    pq_vp = tmp_path / "base_pq4d.vpack"
+    write_vpack_v3(pq_vp, vecs, rids, codec="pq4d_c16", pq_iters=6, include_rerank_fp16=False, use_metal=False)
+    pq_bytes = pq_vp.read_bytes()
+
+    empty_vp = tmp_path / "empty_gw1b.vpack"
+    write_vpack_v3(empty_vp, np.empty((0, dim), dtype=np.float32), [], codec="gw1b_fwht", use_metal=False)
+    empty_bytes = empty_vp.read_bytes()
+
+    opened_mmaps: list[Any] = []
+    orig_mmap = vpack_mod.mmap.mmap
+
+    def _tracked_mmap(*args: Any, **kwargs: Any) -> Any:
+        mm_obj = orig_mmap(*args, **kwargs)
+        opened_mmaps.append(mm_obj)
+        return mm_obj
+
+    monkeypatch.setattr(vpack_mod.mmap, "mmap", _tracked_mmap)
+
+    fd_dir = Path("/dev/fd")
+    fds_before = len(list(fd_dir.iterdir())) if fd_dir.is_dir() else None
+
+    # 1. Valid nClusters == 0 and omitted nClusters (legacy v3 compatibility) open cleanly
+    with open_vpack_v3(base_vp) as h_zero:
+        assert h_zero.header["nClusters"] == 0
+        ref_scores = h_zero.index.score_dense(vecs[0], use_metal=False)
+
+    legacy_vp = tmp_path / "legacy_missing_nclusters.vpack"
+    legacy_vp.write_bytes(_rewrite_v3_header(base_bytes, lambda h: h.pop("nClusters", None)))
+    with open_vpack_v3(legacy_vp) as h_legacy:
+        assert "nClusters" not in h_legacy.header
+        leg_scores = h_legacy.index.score_dense(vecs[0], use_metal=False)
+        np.testing.assert_array_equal(leg_scores, ref_scores)
+
+    # 2. Mutated nClusters == 16 rejected loudly via both open_vpack_v3 and CompactRetrievalSemanticIndex
+    clustered_vp = tmp_path / "bad_nclusters_16.vpack"
+    clustered_vp.write_bytes(_rewrite_v3_header(base_bytes, lambda h: h.__setitem__("nClusters", 16)))
+    with pytest.raises(ValueError, match="nClusters == 0"):
+        open_vpack_v3(clustered_vp)
+    with pytest.raises(ValueError, match="nClusters == 0"):
+        CompactRetrievalSemanticIndex.from_vpack(clustered_vp)
+
+    # 3. Negative and non-int nClusters rejected loudly
+    for tag, bad_val in (
+        ("neg", -1),
+        ("bool_true", True),
+        ("bool_false", False),
+        ("str", "0"),
+        ("float", 0.0),
+        ("none", None),
+    ):
+        bad_nc_vp = tmp_path / f"bad_nclusters_{tag}.vpack"
+        bad_nc_vp.write_bytes(_rewrite_v3_header(base_bytes, lambda h, v=bad_val: h.__setitem__("nClusters", v)))
+        with pytest.raises(ValueError, match="nClusters"):
+            open_vpack_v3(bad_nc_vp)
+
+    # 4. Corrupted mu_f32 containing NaN / +inf / -inf rejected with zero FD/mmap leak
+    base_hlen = struct.unpack("<Q", base_bytes[8:16])[0]
+    base_hdr = json.loads(base_bytes[16 : 16 + base_hlen].decode("utf-8"))
+    off_mu = int(base_hdr["sections"]["mu_f32"]["offset"])
+    for tag, bad_float in (("nan", float("nan")), ("pos_inf", float("inf")), ("neg_inf", float("-inf"))):
+        mut = bytearray(base_bytes)
+        struct.pack_into("<f", mut, off_mu + 12, bad_float)
+        bad_mu_vp = tmp_path / f"bad_mu_{tag}.vpack"
+        bad_mu_vp.write_bytes(bytes(mut))
+        with pytest.raises(ValueError, match="mu_f32 contains non-finite values"):
+            open_vpack_v3(bad_mu_vp)
+
+    # 5. Corrupted pq4d_c16 codebook_f32 containing NaN / +inf rejected with zero FD/mmap leak
+    pq_hlen = struct.unpack("<Q", pq_bytes[8:16])[0]
+    pq_hdr = json.loads(pq_bytes[16 : 16 + pq_hlen].decode("utf-8"))
+    off_cb = int(pq_hdr["sections"]["codebook_f32"]["offset"])
+    for tag, bad_float in (("nan", float("nan")), ("pos_inf", float("inf"))):
+        mut = bytearray(pq_bytes)
+        struct.pack_into("<f", mut, off_cb + 4, bad_float)
+        bad_cb_vp = tmp_path / f"bad_cb_{tag}.vpack"
+        bad_cb_vp.write_bytes(bytes(mut))
+        with pytest.raises(ValueError, match="codebook_f32 contains non-finite values"):
+            open_vpack_v3(bad_cb_vp)
+
+    # 6. Overlapping non-empty sections rejected (same start, partial overlap, oversized nbytes, extra section)
+    same_start_vp = tmp_path / "overlap_same_start.vpack"
+    same_start_vp.write_bytes(
+        _rewrite_v3_header(
+            base_bytes,
+            lambda h: h["sections"]["codes_u32"].__setitem__("offset", h["sections"]["mu_f32"]["offset"]),
+        )
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        open_vpack_v3(same_start_vp)
+
+    partial_overlap_vp = tmp_path / "overlap_partial.vpack"
+    partial_overlap_vp.write_bytes(
+        _rewrite_v3_header(
+            base_bytes,
+            lambda h: h["sections"]["codes_u32"].__setitem__(
+                "offset", h["sections"]["mu_f32"]["offset"] + 1280
+            ),
+        )
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        open_vpack_v3(partial_overlap_vp)
+
+    oversized_nbytes_vp = tmp_path / "overlap_oversized_nbytes.vpack"
+    oversized_nbytes_vp.write_bytes(
+        _rewrite_v3_header(
+            base_bytes,
+            lambda h: h["sections"]["mu_f32"].__setitem__(
+                "nbytes",
+                (h["sections"]["codes_u32"]["offset"] - h["sections"]["mu_f32"]["offset"]) + 64,
+            ),
+        )
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        open_vpack_v3(oversized_nbytes_vp)
+
+    extra_overlap_vp = tmp_path / "overlap_extra_section.vpack"
+    extra_overlap_vp.write_bytes(
+        _rewrite_v3_header(
+            base_bytes,
+            lambda h: h["sections"].__setitem__(
+                "rogue_extra", {"offset": h["sections"]["mu_f32"]["offset"] + 16, "nbytes": 16}
+            ),
+        )
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        open_vpack_v3(extra_overlap_vp)
+
+    # 7. Section starting inside the header [0, data_start) rejected (recognized, unrecognized, and empty)
+    header_collide_vp = tmp_path / "header_collide_mu.vpack"
+    header_collide_vp.write_bytes(
+        _rewrite_v3_header(base_bytes, lambda h: h["sections"]["mu_f32"].__setitem__("offset", 16))
+    )
+    with pytest.raises(ValueError, match="overlaps header"):
+        open_vpack_v3(header_collide_vp)
+
+    extra_header_collide_vp = tmp_path / "header_collide_extra.vpack"
+    extra_header_collide_vp.write_bytes(
+        _rewrite_v3_header(
+            base_bytes,
+            lambda h: h["sections"].__setitem__("rogue_hdr", {"offset": 0, "nbytes": 8}),
+        )
+    )
+    with pytest.raises(ValueError, match="overlaps header"):
+        open_vpack_v3(extra_header_collide_vp)
+
+    empty_header_collide_vp = tmp_path / "header_collide_empty_sec.vpack"
+    empty_header_collide_vp.write_bytes(
+        _rewrite_v3_header(empty_bytes, lambda h: h["sections"]["rids_u32"].__setitem__("offset", 16))
+    )
+    with pytest.raises(ValueError, match="overlaps header"):
+        open_vpack_v3(empty_header_collide_vp)
+
+    # 8. Valid empty N=0 container with zero-length sections sharing an offset opens cleanly
+    empty_hlen = struct.unpack("<Q", empty_bytes[8:16])[0]
+    empty_hdr = json.loads(empty_bytes[16 : 16 + empty_hlen].decode("utf-8"))
+    assert empty_hdr["sections"]["codes_u32"]["nbytes"] == 0
+    assert empty_hdr["sections"]["codes_u32"]["offset"] == empty_hdr["sections"]["rid_offsets_u32"]["offset"]
+    with open_vpack_v3(empty_vp) as h_empty:
+        assert h_empty.index.num_vectors == 0
+
+    # Verify ZERO leaked mmap handles and ZERO leaked file descriptors across all paths
+    assert len(opened_mmaps) > 0
+    assert all(m.closed for m in opened_mmaps), "Detected leaked unclosed mmap handle after open_vpack_v3 error"
+    if fds_before is not None:
+        fds_after = len(list(fd_dir.iterdir()))
+        assert fds_after <= fds_before
+
+
+def test_write_vpack_v3_fixpoint_non_convergence_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `write_vpack_v3` fails loudly if the header-size/offset stabilization loop does not converge."""
+    import fast_shared.vpack_compressed as vpack_mod  # noqa: PLC0415
+
+    drift = 0
+
+    def _diverging_align64(offset: int) -> int:
+        nonlocal drift
+        drift += 64
+        return ((offset + 63) & ~63) + drift
+
+    monkeypatch.setattr(vpack_mod, "_align64", _diverging_align64)
+    vecs = l2_normalize_f32(np.random.default_rng(77).standard_normal((4, 384)).astype(np.float32))
+    out_vp = tmp_path / "non_convergent.vpack"
+    with pytest.raises(RuntimeError, match="fixpoint"):
+        write_vpack_v3(out_vp, vecs, codec="gw1b_fwht", include_rerank_fp16=False, use_metal=False)
+    assert not out_vp.exists()
+
+
+

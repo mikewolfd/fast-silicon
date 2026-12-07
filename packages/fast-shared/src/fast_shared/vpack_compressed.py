@@ -4994,6 +4994,10 @@ def write_vpack_v3(
         if new_meta == sec_meta:
             break
         sec_meta = new_meta
+    else:
+        raise RuntimeError(
+            "vpack v3 header layout failed to converge to a stable offset fixpoint within 8 iterations"
+        )
 
     tmp_path = _mk_tmp_path(target.parent, f".{target.name}.")
     try:
@@ -5175,14 +5179,29 @@ def open_vpack_v3(
         n_docs = _req_int("docCount", min_val=0) if "docCount" in header else n_vecs
         mapped_count = _req_int("mappedResourceCount", min_val=0)
         max_rid = _req_int("maxRid", min_val=0)
+        n_clusters = _req_int("nClusters", min_val=0) if "nClusters" in header else 0
+        if n_clusters != 0:
+            raise ValueError(
+                f"Unsupported vpack v3 header field 'nClusters'={n_clusters}: "
+                f"vpack v3 requires nClusters == 0 (multi-chart containers require a future schema version) "
+                f"in {resolved}"
+            )
         fwht_seed = _req_int("fwhtSeed", min_val=0) if "fwhtSeed" in header else DEFAULT_FWHT_SEED
 
         secs = header.get("sections")
         if not isinstance(secs, dict):
             raise ValueError(f"vpack v3 header 'sections' must be a mapping in {resolved}")
 
-        def _checked_section(name: str, expected_bytes: int, *, align: int = 1) -> int:
-            meta = secs.get(name)
+        checked_sections: set[str] = set()
+        section_intervals: list[tuple[int, int, str]] = []
+
+        def _validate_section_meta(
+            name: str,
+            meta: Any,
+            *,
+            expected_bytes: int = 0,
+            align: int = 1,
+        ) -> tuple[int, int]:
             if not isinstance(meta, dict):
                 raise ValueError(f"vpack v3 missing or invalid section {name!r} in {resolved}")
             offset = meta.get("offset")
@@ -5194,9 +5213,13 @@ def open_vpack_v3(
                 or not isinstance(nbytes, int)
             ):
                 raise ValueError(f"vpack v3 section {name!r} offset/nbytes must be integers")
+            if offset < h_end:
+                raise ValueError(
+                    f"vpack v3 section {name!r} bounds invalid: overlaps header "
+                    f"(offset={offset}, header_end={h_end}, nbytes={nbytes}, file_size={mm_len})"
+                )
             if (
-                offset < h_end
-                or nbytes < expected_bytes
+                nbytes < expected_bytes
                 or offset + expected_bytes > mm_len
                 or offset + nbytes > mm_len
             ):
@@ -5208,6 +5231,15 @@ def open_vpack_v3(
                 raise ValueError(
                     f"vpack v3 section {name!r} offset {offset} is not {align}-byte aligned"
                 )
+            return offset, nbytes
+
+        def _checked_section(name: str, expected_bytes: int, *, align: int = 1) -> int:
+            offset, nbytes = _validate_section_meta(
+                name, secs.get(name), expected_bytes=expected_bytes, align=align
+            )
+            checked_sections.add(name)
+            if nbytes > 0:
+                section_intervals.append((offset, offset + nbytes, name))
             return offset
 
         # Validate ALL section bounds and alignments BEFORE creating any np.frombuffer views!
@@ -5245,6 +5277,27 @@ def open_vpack_v3(
         if "rerank_f16" in secs:
             off_rerank = _checked_section("rerank_f16", n_vecs * dim * 2, align=2)
 
+        # Validate any extra/unrecognized declared sections so none collide with the header or exceed EOF.
+        for sec_name, sec_meta in secs.items():
+            if not isinstance(sec_name, str):
+                raise ValueError(f"vpack v3 section key must be a string, got {sec_name!r}")
+            if sec_name in checked_sections:
+                continue
+            off_extra, nb_extra = _validate_section_meta(sec_name, sec_meta, expected_bytes=0, align=1)
+            if nb_extra > 0:
+                section_intervals.append((off_extra, off_extra + nb_extra, sec_name))
+
+        # Reject overlapping byte ranges across all non-empty declared sections.
+        section_intervals.sort(key=lambda item: (item[0], item[1], item[2]))
+        for idx in range(1, len(section_intervals)):
+            prev_start, prev_end, prev_name = section_intervals[idx - 1]
+            curr_start, curr_end, curr_name = section_intervals[idx]
+            if curr_start < prev_end:
+                raise ValueError(
+                    f"vpack v3 sections {prev_name!r} [{prev_start}, {prev_end}) and "
+                    f"{curr_name!r} [{curr_start}, {curr_end}) overlap"
+                )
+
         # Bind ZERO-COPY mmap views
         rid_offsets_u32 = np.frombuffer(mm, dtype=np.uint32, count=n_docs + 1, offset=off_rid_offsets)
         rids_u32 = np.frombuffer(mm, dtype=np.uint32, count=mapped_count, offset=off_rids)
@@ -5255,6 +5308,8 @@ def open_vpack_v3(
             raise ValueError("vpack v3 rid_offsets_u32 must be monotonically non-decreasing")
 
         mu_view = np.frombuffer(mm, dtype=np.float32, count=dim, offset=off_mu)
+        if not bool(np.all(np.isfinite(mu_view))):
+            raise ValueError("vpack v3 mu_f32 contains non-finite values")
         codes_view = np.frombuffer(mm, dtype=np.uint32, count=n_vecs * code_words, offset=off_codes).reshape(
             n_vecs, code_words
         )
@@ -5262,6 +5317,8 @@ def open_vpack_v3(
             norms_view = np.frombuffer(mm, dtype=np.float16, count=n_vecs, offset=off_norms)
         if off_cb is not None:
             cb_view = np.frombuffer(mm, dtype=np.float32, count=16 * 4, offset=off_cb).reshape(16, 4)
+            if not bool(np.all(np.isfinite(cb_view))):
+                raise ValueError("vpack v3 codebook_f32 contains non-finite values")
         if off_sb is not None:
             sb_view = np.frombuffer(mm, dtype=np.float16, count=n_vecs * 2, offset=off_sb).reshape(n_vecs, 2)
         if off_doc_offs is not None:
