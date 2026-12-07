@@ -425,8 +425,6 @@ class FastQwen3Engine:
             return "q8" if self.kv_i8_mode else "bf16"
         mode_s = str(self.kv_i8_mode).strip().lower()
         if mode_s == "auto":
-            if self.kv_sketch_k is not None and max(1, int(batch_size)) == 1:
-                return "bf16"
             q_ctx_cutoff = (
                 (16384 if self._is_low_ram else 32768)
                 if self._is_apple10

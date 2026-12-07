@@ -327,8 +327,11 @@ def test_fast_qwen3_model_engine_kv_sketch_plumbing_cpu(tmp_path) -> None:
         prefix_cache_mb=0,
     )
     try:
-        # B=1 stays BF16 even at 32K so kv_sketch_k activates cleanly; B=2 may still quantize
-        assert eng._resolve_kv_i8(1, 32768) == "bf16"
+        # fs-cn38: kv_i8="auto" + kv_sketch_k keeps short prompts/batches on BF16 (row 117)
+        # while unlocking Q4-QuaRot + SketchKVCache (3.3x KV RAM cut) at long contexts (>= 32K).
+        assert eng._resolve_kv_i8(1, 512) == "bf16"
+        assert eng._resolve_kv_i8(32, 512) == "bf16"
+        assert eng._resolve_kv_i8(1, 32768) == "q4_quarot"
         cache_e, start_pos = eng._restore_from_tree_and_advance_chunks([1, 2, 3], kv_alloc=256, use_kvi8="bf16", limit=2)
         assert start_pos == 0
         assert isinstance(cache_e[1], GrowingKVCache)
@@ -336,6 +339,21 @@ def test_fast_qwen3_model_engine_kv_sketch_plumbing_cpu(tmp_path) -> None:
         assert cache_e[1].kv_sketch_min_len == 2048
     finally:
         eng.close()
+
+    # Explicit kv_i8="bf16" override remains respected even at 32K
+    eng_bf = FastQwen3Engine(
+        model=model,
+        tokenizer=tok,
+        kv_i8="bf16",
+        kv_sketch_k=512,
+        kv_sketch_min_len=2048,
+        warmup=False,
+        prefix_cache_mb=0,
+    )
+    try:
+        assert eng_bf._resolve_kv_i8(1, 32768) == "bf16"
+    finally:
+        eng_bf.close()
 
 
 def test_fast_qwen3_mrope_guard_and_cli_kv_sketch_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
