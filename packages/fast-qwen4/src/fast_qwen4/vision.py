@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+import math
 from pathlib import Path
 import re
 from typing import Any, Callable, Mapping, Sequence
@@ -33,6 +34,10 @@ QWEN4_OCR_PROMPT: str = (
 
 _LEADING_FENCE_RE = re.compile(r"^\s*```[A-Za-z0-9_-]*\s*\n")
 _TRAILING_FENCE_RE = re.compile(r"\n\s*```\s*$")
+_OCR_WORD_RE = re.compile(r"[A-Za-z0-9]+")
+
+DEFAULT_OCR_MIN_WINDOW_MARGIN_THRESHOLD: float = 2.5
+DEFAULT_OCR_MIN_VISION_WORDS: int = 10
 
 
 class VisionWeightsMissingError(ValueError):
@@ -273,27 +278,87 @@ def qwen4_multimodal_prefill(
     return last_mixed
 
 
+def _extract_vision_text(ocr_result: Any, vision_text: str | None) -> str | None:
+    if vision_text is not None:
+        return str(vision_text)
+    lines = getattr(ocr_result, "lines", None)
+    if not lines:
+        return None
+    parts = [str(getattr(ln, "text", "")) for ln in lines]
+    joined = "\n".join(p for p in parts if p)
+    return joined or None
+
+
+def compute_ocr_word_disagreement(
+    vision_text: str | None,
+    ovis_text: str | None,
+    *,
+    min_vision_words: int = DEFAULT_OCR_MIN_VISION_WORDS,
+) -> float | None:
+    """Compute `1 - Jaccard(vision_words, ovis_words)` (`<= 0.25 ms` CPU) or `None` when Vision text is sparse."""
+    if not vision_text:
+        return None
+    av_words = {w.lower() for w in _OCR_WORD_RE.findall(vision_text)}
+    if len(av_words) < max(1, int(min_vision_words)):
+        return None
+    ov_words = {w.lower() for w in _OCR_WORD_RE.findall(ovis_text or "")}
+    union = av_words | ov_words
+    if not union:
+        return 0.0
+    return 1.0 - (len(av_words & ov_words) / float(len(union)))
+
+
 def should_escalate_ocr_result(
     ocr_result: Any,
     *,
     low_conf_threshold: float = 0.08,
     mean_margin_threshold: float = 7.0,
+    min_window_margin_threshold: float | None = DEFAULT_OCR_MIN_WINDOW_MARGIN_THRESHOLD,
+    vision_text: str | None = None,
+    word_disagree_threshold: float | None = None,
+    min_vision_words: int = DEFAULT_OCR_MIN_VISION_WORDS,
 ) -> tuple[bool, str]:
-    """Return `(should_escalate, reason)` from zero-overhead `logprob_confidence` metadata.
+    """Return `(should_escalate, reason)` from zero-overhead `logprob_confidence` + opt-in Vision disagreement.
 
-    Stage-0 M4 Pro probe showed `low_conf_frac > 0.08` separated 3/3 genuinely broken archival/photo
-    pages from 2/2 clean/math pages with 100% precision and 100% recall.
+    Disjoint Stage-0 validation (`fs-iz0d`, `N=68` unseen pages across clean digital, dense tables,
+    degraded smartphone photos, and handwriting/archival scans) promoted `0.00 ms`
+    `min_window_margin < 2.5` (`+18.2 pp` all-error recall, `+50.0 pp` confident-error recall at
+    `2.5%` clean FPR, `0/40` new clean FPs, `+0.00 MiB` swap). Unconditional `word_disagree` stays
+    strictly opt-in (`word_disagree_threshold=None`) because Tier-1 AppleVision garbles hard
+    photocopies/math where OvisOCR3 succeeds (Weak-Judge Paradox: `15.0%` clean FPR on `N=68`).
     """
     meta = getattr(ocr_result, "metadata", None) or {}
     conf = meta.get("logprob_confidence") if isinstance(meta, Mapping) else None
     if not isinstance(conf, Mapping):
         return False, "no_confidence_metadata"
+    if "n_tokens" in conf and int(conf.get("n_tokens") or 0) <= 0:
+        return False, "empty_confidence_metadata"
     lcf = conf.get("low_conf_frac")
-    if lcf is not None and float(lcf) > float(low_conf_threshold):
-        return True, f"low_conf_frac={float(lcf):.4f}>{low_conf_threshold:.2f}"
+    if lcf is not None:
+        lcf_f = float(lcf)
+        if math.isfinite(lcf_f) and lcf_f > float(low_conf_threshold):
+            return True, f"low_conf_frac={lcf_f:.4f}>{float(low_conf_threshold):.2f}"
     margin = conf.get("mean_margin")
-    if margin is not None and float(margin) < float(mean_margin_threshold):
-        return True, f"mean_margin={float(margin):.2f}<{mean_margin_threshold:.1f}"
+    if margin is not None:
+        margin_f = float(margin)
+        if math.isfinite(margin_f) and margin_f < float(mean_margin_threshold):
+            return True, f"mean_margin={margin_f:.2f}<{float(mean_margin_threshold):.1f}"
+    if min_window_margin_threshold is not None:
+        min_wm = conf.get("min_window_margin")
+        if min_wm is not None:
+            min_wm_f = float(min_wm)
+            if math.isfinite(min_wm_f) and min_wm_f < float(min_window_margin_threshold):
+                return True, f"min_window_margin={min_wm_f:.2f}<{float(min_window_margin_threshold):.2f}"
+    if word_disagree_threshold is not None:
+        eff_vision = _extract_vision_text(ocr_result, vision_text)
+        ovis_text = getattr(ocr_result, "text", None)
+        wd = compute_ocr_word_disagreement(
+            eff_vision,
+            str(ovis_text) if ovis_text is not None else "",
+            min_vision_words=min_vision_words,
+        )
+        if wd is not None and math.isfinite(wd) and wd > float(word_disagree_threshold):
+            return True, f"word_disagree={wd:.4f}>{float(word_disagree_threshold):.2f}"
     return False, "below_threshold"
 
 
@@ -306,6 +371,10 @@ def escalate_flagged_ocr_pages(
     engine_factory: Callable[..., Any] | None = None,
     low_conf_threshold: float = 0.08,
     mean_margin_threshold: float = 7.0,
+    min_window_margin_threshold: float | None = DEFAULT_OCR_MIN_WINDOW_MARGIN_THRESHOLD,
+    vision_texts: Sequence[str | None] | None = None,
+    word_disagree_threshold: float | None = None,
+    min_vision_words: int = DEFAULT_OCR_MIN_VISION_WORDS,
     max_tokens: int = 2048,
     max_pixels: int = 2_097_152,
     speculative: bool | str | None = False,
@@ -324,6 +393,10 @@ def escalate_flagged_ocr_pages(
         raise ValueError(
             f"ovis_results ({len(ovis_results)}) and images ({len(images)}) must have the same length"
         )
+    if vision_texts is not None and len(vision_texts) != len(ovis_results):
+        raise ValueError(
+            f"vision_texts ({len(vision_texts)}) and ovis_results ({len(ovis_results)}) must have the same length"
+        )
     merged = list(ovis_results)
     flagged: list[tuple[int, str]] = []
     for idx, res in enumerate(ovis_results):
@@ -331,6 +404,10 @@ def escalate_flagged_ocr_pages(
             res,
             low_conf_threshold=low_conf_threshold,
             mean_margin_threshold=mean_margin_threshold,
+            min_window_margin_threshold=min_window_margin_threshold,
+            vision_text=(vision_texts[idx] if vision_texts is not None else None),
+            word_disagree_threshold=word_disagree_threshold,
+            min_vision_words=min_vision_words,
         )
         if flag:
             flagged.append((idx, reason))
@@ -396,6 +473,8 @@ def escalate_flagged_ocr_pages(
 
 
 __all__ = [
+    "DEFAULT_OCR_MIN_VISION_WORDS",
+    "DEFAULT_OCR_MIN_WINDOW_MARGIN_THRESHOLD",
     "QWEN4_IMAGE_TOKEN_ID",
     "QWEN4_OCR_PROMPT",
     "QWEN4_VISION_END_ID",
@@ -403,6 +482,7 @@ __all__ = [
     "VisionWeightsMissingError",
     "build_multimodal_embeddings",
     "build_qwen4_multimodal_prompt",
+    "compute_ocr_word_disagreement",
     "escalate_flagged_ocr_pages",
     "load_qwen4_vision_tower",
     "qwen4_multimodal_prefill",

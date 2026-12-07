@@ -7,6 +7,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, Thr
 from dataclasses import replace
 import inspect
 import io
+import math
 from multiprocessing import shared_memory
 from pathlib import Path
 import re
@@ -92,6 +93,28 @@ _NATIVE_SCAN_IMAGE_AREA_RATIO = 0.70
 
 _NATIVE_BULLET_RE = re.compile(r"^(?:[-*•·]|(?:\d{1,3}|[a-zA-Z])[.)])\s+")
 _NATIVE_ATX_RE = re.compile(r"^#{1,6}\s+")
+_ESCALATION_WORD_RE = re.compile(r"[A-Za-z0-9]+")
+
+DEFAULT_CONFIDENCE_ESCALATE_MIN_WINDOW_MARGIN: float = 2.5
+DEFAULT_CONFIDENCE_ESCALATE_MIN_VISION_WORDS: int = 10
+
+
+def _compute_vision_ovis_word_disagreement(
+    vision_text: str | None,
+    ovis_text: str | None,
+    *,
+    min_vision_words: int = DEFAULT_CONFIDENCE_ESCALATE_MIN_VISION_WORDS,
+) -> float | None:
+    if not vision_text:
+        return None
+    av_words = {w.lower() for w in _ESCALATION_WORD_RE.findall(vision_text)}
+    if len(av_words) < max(1, int(min_vision_words)):
+        return None
+    ov_words = {w.lower() for w in _ESCALATION_WORD_RE.findall(ovis_text or "")}
+    union = av_words | ov_words
+    if not union:
+        return 0.0
+    return 1.0 - (len(av_words & ov_words) / float(len(union)))
 
 
 def _filter_accepted_kwargs(fn: Any, candidates: dict[str, Any]) -> dict[str, Any]:
@@ -954,6 +977,8 @@ class AutoOCRPipeline:
         low_confidence_escape: bool | None = None,
         confidence_escalate_dpi: int | None = None,
         confidence_escalate_threshold: float = -0.15,
+        confidence_escalate_min_window_margin: float | None = DEFAULT_CONFIDENCE_ESCALATE_MIN_WINDOW_MARGIN,
+        confidence_escalate_word_disagree: float | None = None,
         detect_packets: bool = False,
     ) -> None:
         if backend not in _VALID_BACKENDS:
@@ -1010,6 +1035,16 @@ class AutoOCRPipeline:
             else None
         )
         self.confidence_escalate_threshold: float = float(confidence_escalate_threshold)
+        self.confidence_escalate_min_window_margin: float | None = (
+            float(confidence_escalate_min_window_margin)
+            if confidence_escalate_min_window_margin is not None
+            else None
+        )
+        self.confidence_escalate_word_disagree: float | None = (
+            float(confidence_escalate_word_disagree)
+            if confidence_escalate_word_disagree is not None
+            else None
+        )
         self.detect_packets: bool = bool(detect_packets)
 
         self._vision: Any | None = vision_ocr
@@ -2023,27 +2058,78 @@ class AutoOCRPipeline:
         batch_size: int,
         max_pixels: int | None,
         native_pdf_texts: Mapping[int, str] | None = None,
+        vision_texts: Mapping[int, str] | None = None,
     ) -> list[OCRResult]:
-        """Opt-in (`confidence_escalate_dpi` set): re-render flagged low-logprob VLM pages at higher DPI."""
+        """Opt-in (`confidence_escalate_dpi` set): re-render flagged low-confidence VLM pages at higher DPI.
+
+        Uses `mean_logprob < confidence_escalate_threshold` plus zero-overhead localized
+        `min_window_margin < confidence_escalate_min_window_margin` (`fs-iz0d`: `+18.2 pp`
+        all-error recall and `+50.0 pp` confident-error recall on disjoint `N=68` at `0/40` new
+        clean FPs), plus strictly opt-in `confidence_escalate_word_disagree` (default `None`).
+        """
         esc_dpi = getattr(self, "confidence_escalate_dpi", None)
         if esc_dpi is None or int(esc_dpi) <= int(base_dpi) or not results:
             return list(results)
         thresh = float(getattr(self, "confidence_escalate_threshold", -0.15))
+        min_wm_thresh_raw = getattr(
+            self,
+            "confidence_escalate_min_window_margin",
+            DEFAULT_CONFIDENCE_ESCALATE_MIN_WINDOW_MARGIN,
+        )
+        min_wm_thresh = float(min_wm_thresh_raw) if min_wm_thresh_raw is not None else None
+        wd_thresh_raw = getattr(self, "confidence_escalate_word_disagree", None)
+        wd_thresh = float(wd_thresh_raw) if wd_thresh_raw is not None else None
 
         flagged_pos: list[int] = []
         flagged_idxs: list[int] = []
-        prior_lps: dict[int, float] = {}
+        prior_info: dict[int, dict[str, Any]] = {}
         for pos, r in enumerate(results):
             conf = r.metadata.get("logprob_confidence")
-            if (
+            if not (
                 str(r.backend_used).startswith("ovis:")
                 and isinstance(conf, Mapping)
                 and int(conf.get("n_tokens", 0)) > 0
-                and float(conf.get("mean_logprob", 0.0)) < thresh
             ):
+                continue
+            mean_lp = float(conf.get("mean_logprob", 0.0))
+            min_wm_raw = conf.get("min_window_margin")
+            min_wm = float(min_wm_raw) if min_wm_raw is not None else None
+
+            reason: str | None = None
+            prior_wd: float | None = None
+            if math.isfinite(mean_lp) and mean_lp < thresh:
+                reason = f"mean_logprob={mean_lp:.4f}<{thresh:.2f}"
+            elif (
+                min_wm_thresh is not None
+                and min_wm is not None
+                and math.isfinite(min_wm)
+                and min_wm < min_wm_thresh
+            ):
+                reason = f"min_window_margin={min_wm:.2f}<{min_wm_thresh:.2f}"
+            elif wd_thresh is not None:
+                v_txt = vision_texts.get(int(r.page_index)) if vision_texts is not None else None
+                if v_txt is None and r.lines:
+                    v_txt = "\n".join(str(ln.text) for ln in r.lines if ln.text)
+                prior_wd = _compute_vision_ovis_word_disagreement(v_txt, r.text)
+                if prior_wd is not None and math.isfinite(prior_wd) and prior_wd > wd_thresh:
+                    reason = f"word_disagree={prior_wd:.4f}>{wd_thresh:.2f}"
+
+            if reason is not None:
                 flagged_pos.append(pos)
                 flagged_idxs.append(int(r.page_index))
-                prior_lps[pos] = float(conf["mean_logprob"])
+                info_i: dict[str, Any] = {
+                    "reason": reason,
+                    "prior_mean_logprob": mean_lp,
+                }
+                if min_wm is not None and math.isfinite(min_wm):
+                    info_i["prior_min_window_margin"] = min_wm
+                if min_wm_thresh is not None:
+                    info_i["threshold_min_window_margin"] = min_wm_thresh
+                if prior_wd is not None:
+                    info_i["prior_word_disagree"] = round(prior_wd, 6)
+                if wd_thresh is not None:
+                    info_i["threshold_word_disagree"] = wd_thresh
+                prior_info[pos] = info_i
         if not flagged_pos:
             return list(results)
 
@@ -2087,7 +2173,7 @@ class AutoOCRPipeline:
                 "base_dpi": int(base_dpi),
                 "escalate_dpi": int(esc_dpi),
                 "threshold_mean_logprob": thresh,
-                "prior_mean_logprob": prior_lps[pos],
+                **prior_info[pos],
             }
             out[pos] = replace(new_r, timings=merged_timings, metadata=meta)
         return out
