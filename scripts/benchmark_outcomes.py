@@ -18,6 +18,7 @@ import gc
 import hashlib
 import html
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -37,9 +38,13 @@ from fast_shared.bench import (
     DeviceMemoryGuard,
     EXIT_SKIP,
     FourBucketMemoryProbe,
+    InsufficientUmaHeadroomError,
+    SwapWindowInfo,
     check_system_quiescence,
+    check_uma_headroom,
     collect_daemon_four_bucket_metrics,
     collect_env_telemetry,
+    locked_swap_window,
     probe_mapped_files,
     run_isolated_json_worker,
     wired_limit,
@@ -309,29 +314,39 @@ def resolve_package_home(spec: OutcomePackageSpec, base_env: Mapping[str, str] |
 
 
 @contextmanager
-def _hw_lock() -> Iterator[None]:
-    if os.environ.get("M4_GPU_LOCK_HELD") == "1":
-        yield
+def _hw_lock(
+    lock_path: str | Path | None = None,
+    *,
+    min_free_mem_gib: float | None = None,
+) -> Iterator[SwapWindowInfo | None]:
+    eff_lock_path = str(lock_path) if lock_path is not None else _LOCK_PATH
+    inherited_same_lock = (
+        os.environ.get("M4_GPU_LOCK_HELD") == "1"
+        and (lock_path is None or os.path.realpath(eff_lock_path) == os.path.realpath(_LOCK_PATH))
+    )
+    if inherited_same_lock:
+        if min_free_mem_gib is not None and float(min_free_mem_gib) > 0.0:
+            check_uma_headroom(
+                float(min_free_mem_gib),
+                label="benchmark_outcomes",
+                lock_path=eff_lock_path,
+            )
+        yield None
         return
-    import fcntl
-
-    fd = os.open(_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o666)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with locked_swap_window(
+        eff_lock_path,
+        label="benchmark_outcomes",
+        min_free_mem_gib=min_free_mem_gib,
+    ) as lock_info:
         prev = os.environ.get("M4_GPU_LOCK_HELD")
         os.environ["M4_GPU_LOCK_HELD"] = "1"
         try:
-            yield
+            yield lock_info
         finally:
             if prev is None:
                 os.environ.pop("M4_GPU_LOCK_HELD", None)
             else:
                 os.environ["M4_GPU_LOCK_HELD"] = prev
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
 
 
 def _genrm_best_of_k_order_averaged(eng: Any, items: Sequence[Mapping[str, Any]], shifts: Sequence[int]) -> list[list[float]]:
@@ -6211,6 +6226,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         pkg_names = [p for p in pkg_names if p != "fast-qwen4"]
 
     abba_arms = [parse_abba_arm(x) for x in (args.abba_compare or [])]
+    opt_lock_path = getattr(args, "lock_path", None)
+    opt_min_free_gib = getattr(args, "min_free_mem_gib", None)
     if args.dry_run:
         plan = {
             "dry_run": True,
@@ -6221,6 +6238,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             "abba_arms": [{"label": lbl, "flags": fl} for lbl, fl in abba_arms],
             "dataset_lock_sha256": lock_sha,
             "cache_dir": str(resolve_cache_dir(args.cache_dir)),
+            "lock_path": str(opt_lock_path) if opt_lock_path is not None else _LOCK_PATH,
+            "min_free_mem_gib": opt_min_free_gib,
             "environment": env_meta,
             "quiescence_warnings": quiescence,
         }
@@ -6239,70 +6258,80 @@ def _cmd_run(args: argparse.Namespace) -> int:
     cooldown = max(0.0, float(args.cooldown_sec))
     pub_py = args.public_python or os.environ.get("FAST_SILICON_PUBLIC_PYTHON") or args.python
 
-    with _hw_lock():
-        for idx, pkg in enumerate(pkg_names, 1):
-            if idx > 1 and cooldown > 0.0:
-                time.sleep(cooldown)
-            print(f"[{idx}/{len(pkg_names)}] Running outcome benchmarks for {pkg} ({args.tier})...", file=sys.stderr, flush=True)
-            worker_py = (
-                pub_py
-                if pkg.startswith(("public-", "coreai-"))
-                and pkg not in ("public-apple-vision", "public-pypdfium2", "public-tesseract")
-                else args.python
-            )
+    lock_ctx = (
+        _hw_lock()
+        if (opt_lock_path is None and opt_min_free_gib is None)
+        else _hw_lock(opt_lock_path, min_free_mem_gib=opt_min_free_gib)
+    )
+    lock_info: SwapWindowInfo | None = None
+    try:
+        with lock_ctx as lock_info:
+            for idx, pkg in enumerate(pkg_names, 1):
+                if idx > 1 and cooldown > 0.0:
+                    time.sleep(cooldown)
+                print(f"[{idx}/{len(pkg_names)}] Running outcome benchmarks for {pkg} ({args.tier})...", file=sys.stderr, flush=True)
+                worker_py = (
+                    pub_py
+                    if pkg.startswith(("public-", "coreai-"))
+                    and pkg not in ("public-apple-vision", "public-pypdfium2", "public-tesseract")
+                    else args.python
+                )
 
-            if len(abba_arms) >= 2:
-                # Interleaved A-B-B-A execution in isolated child subprocesses.
-                (lbl_a, fl_a), (lbl_b, fl_b) = abba_arms[0], abba_arms[1]
-                rounds = max(2, int(args.abba_rounds or 2))
-                schedule = ["A", "B", "B", "A"] * max(1, rounds // 2)
-                if rounds % 2 == 1:
-                    schedule.extend(["A", "B"])
-                runs_a: list[list[dict[str, Any]]] = []
-                runs_b: list[list[dict[str, Any]]] = []
-                for step_i, tag in enumerate(schedule):
-                    if step_i > 0 and cooldown > 0.0:
-                        time.sleep(cooldown)
-                    lbl, fl = (lbl_a, fl_a) if tag == "A" else (lbl_b, fl_b)
-                    print(f"  ABBA step {step_i + 1}/{len(schedule)} [{tag}:{lbl}]...", file=sys.stderr, flush=True)
+                if len(abba_arms) >= 2:
+                    # Interleaved A-B-B-A execution in isolated child subprocesses.
+                    (lbl_a, fl_a), (lbl_b, fl_b) = abba_arms[0], abba_arms[1]
+                    rounds = max(2, int(args.abba_rounds or 2))
+                    schedule = ["A", "B", "B", "A"] * max(1, rounds // 2)
+                    if rounds % 2 == 1:
+                        schedule.extend(["A", "B"])
+                    runs_a: list[list[dict[str, Any]]] = []
+                    runs_b: list[list[dict[str, Any]]] = []
+                    for step_i, tag in enumerate(schedule):
+                        if step_i > 0 and cooldown > 0.0:
+                            time.sleep(cooldown)
+                        lbl, fl = (lbl_a, fl_a) if tag == "A" else (lbl_b, fl_b)
+                        print(f"  ABBA step {step_i + 1}/{len(schedule)} [{tag}:{lbl}]...", file=sys.stderr, flush=True)
+                        recs = _spawn_isolated_worker(
+                            python_exe=worker_py, pkg_name=pkg, label=lbl, extra_flags=fl, args=args
+                        )
+                        (runs_a if tag == "A" else runs_b).append(recs)
+                    agg_a = _aggregate_abba_records(runs_a)
+                    agg_b = _aggregate_abba_records(runs_b)
+                    for ra, rb in zip(agg_a, agg_b):
+                        if ra.get("status") == "ok" and rb.get("status") == "ok":
+                            ev = evaluate_promotion_gates(
+                                ra,
+                                rb,
+                                profile=args.gate_profile,
+                                lossless_tolerance=args.lossless_tolerance,
+                                min_eot_ratio=float(args.min_eot_ratio),
+                                host_mem_gb=host_mem if host_mem > 0 else None,
+                            )
+                            rb["se_paired_vs_baseline"] = ev.to_dict()["se_paired"]
+                            rb["gate_verdict"] = ev.verdict
+                            rb["gate_reasons"] = list(ev.reasons)
+                            comparisons.append(
+                                {
+                                    "package": pkg,
+                                    "category": rb.get("category"),
+                                    "benchmark": rb.get("benchmark"),
+                                    "baseline_label": ra.get("config_label"),
+                                    "candidate_label": rb.get("config_label"),
+                                    "abba_order": schedule,
+                                    **ev.to_dict(),
+                                }
+                            )
+                    results.extend(agg_a)
+                    results.extend(agg_b)
+                else:
+                    lbl, fl = abba_arms[0] if abba_arms else ("", args.extra_args or "")
                     recs = _spawn_isolated_worker(
                         python_exe=worker_py, pkg_name=pkg, label=lbl, extra_flags=fl, args=args
                     )
-                    (runs_a if tag == "A" else runs_b).append(recs)
-                agg_a = _aggregate_abba_records(runs_a)
-                agg_b = _aggregate_abba_records(runs_b)
-                for ra, rb in zip(agg_a, agg_b):
-                    if ra.get("status") == "ok" and rb.get("status") == "ok":
-                        ev = evaluate_promotion_gates(
-                            ra,
-                            rb,
-                            profile=args.gate_profile,
-                            lossless_tolerance=args.lossless_tolerance,
-                            min_eot_ratio=float(args.min_eot_ratio),
-                            host_mem_gb=host_mem if host_mem > 0 else None,
-                        )
-                        rb["se_paired_vs_baseline"] = ev.to_dict()["se_paired"]
-                        rb["gate_verdict"] = ev.verdict
-                        rb["gate_reasons"] = list(ev.reasons)
-                        comparisons.append(
-                            {
-                                "package": pkg,
-                                "category": rb.get("category"),
-                                "benchmark": rb.get("benchmark"),
-                                "baseline_label": ra.get("config_label"),
-                                "candidate_label": rb.get("config_label"),
-                                "abba_order": schedule,
-                                **ev.to_dict(),
-                            }
-                        )
-                results.extend(agg_a)
-                results.extend(agg_b)
-            else:
-                lbl, fl = abba_arms[0] if abba_arms else ("", args.extra_args or "")
-                recs = _spawn_isolated_worker(
-                    python_exe=worker_py, pkg_name=pkg, label=lbl, extra_flags=fl, args=args
-                )
-                results.extend(recs)
+                    results.extend(recs)
+    except InsufficientUmaHeadroomError as exc:
+        print(f"UMA HEADROOM GUARD FAILED: {exc}", file=sys.stderr)
+        return 2
 
     # Quiescence is sampled again at the end: contention that starts mid-run is invisible to the start check.
     quiescence_end = check_system_quiescence()
@@ -6333,6 +6362,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "comparisons": comparisons,
         "public_comparisons": public_comparisons,
     }
+    if isinstance(lock_info, Mapping):
+        payload["lock_telemetry"] = dict(lock_info)
     md = format_outcomes_markdown(results)
 
     if args.json_out:
@@ -6358,6 +6389,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if (c.get("verdict") == "FAIL" if is_subset else c.get("verdict") != "PASS")
     ]
     return 1 if (failed or gate_failed or comp_failed) else 0
+
+
+def _parse_nonneg_float(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"must be a finite number >= 0, got {raw!r}") from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise argparse.ArgumentTypeError(f"must be finite and >= 0, got {raw!r}")
+    return val
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -6425,6 +6466,17 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("--omit-item-scores", action="store_true")
     rn.add_argument("--advisory-gates", action="store_true", help="Exit 0 even when gate_verdict == FAIL")
     rn.add_argument("--dry-run", action="store_true")
+    rn.add_argument(
+        "--lock-path",
+        default=None,
+        help=f"Optional exclusive flock path (default: {_LOCK_PATH}) wrapped with post-lock swap telemetry",
+    )
+    rn.add_argument(
+        "--min-free-mem-gib",
+        type=_parse_nonneg_float,
+        default=None,
+        help="Optional post-lock minimum available host UMA memory in GiB required before spawning workers",
+    )
     rn.add_argument("--json-out", default=None)
     rn.add_argument("--markdown-out", default=None)
     rn.set_defaults(func=_cmd_run)

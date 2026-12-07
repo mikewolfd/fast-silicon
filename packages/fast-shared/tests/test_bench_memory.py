@@ -25,6 +25,7 @@ from fast_shared.bench import (
     probe_four_bucket_memory,
     probe_mapped_files,
     probe_task_vm_info,
+    read_host_free_mem_gib,
     read_process_rusage_v6,
     summarize_cold_warm_latencies,
 )
@@ -324,6 +325,9 @@ def test_collect_daemon_four_bucket_metrics_and_cold_warm_split_cpu() -> None:
     assert empty_split["cold_to_warm_ratio"] is None
 
     # Verify fast_shared.bench / hw_check / ir_dtype_guard import cleanly without mlx or pyarrow.
+    live_free_gib = read_host_free_mem_gib()
+    if platform.system() == "Darwin":
+        assert isinstance(live_free_gib, float) and live_free_gib > 0.0
     env = dict(os.environ)
     src_root = str(Path(__file__).resolve().parents[1] / "src")
     env["PYTHONPATH"] = f"{src_root}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_root
@@ -332,7 +336,16 @@ def test_collect_daemon_four_bucket_metrics_and_cold_warm_split_cpu() -> None:
         "for m in ('mlx', 'mlx.core', 'pyarrow', 'pyarrow.compute', 'pyarrow.parquet'):\n"
         "    sys.modules[m] = None\n"
         "import fast_shared\n"
-        "from fast_shared.bench import collect_daemon_four_bucket_metrics, summarize_cold_warm_latencies\n"
+        "from fast_shared.bench import (\n"
+        "    check_uma_headroom,\n"
+        "    collect_daemon_four_bucket_metrics,\n"
+        "    locked_swap_window,\n"
+        "    optional_locked_swap_window,\n"
+        "    read_host_free_mem_gib,\n"
+        "    summarize_cold_warm_latencies,\n"
+        ")\n"
+        "free_gib = read_host_free_mem_gib()\n"
+        "assert free_gib is None or free_gib >= 0.0\n"
         "from fast_shared.hw_check import summarize_accelerator_placement\n"
         "try:\n"
         "    _ = fast_shared.make_mpp_matmul_kernel\n"

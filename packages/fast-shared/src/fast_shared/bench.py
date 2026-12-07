@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import copy
 import ctypes
 from dataclasses import dataclass
 import gc
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -1440,12 +1442,110 @@ def read_host_swap_used_mib() -> float:
     return round(val * scale, 2)
 
 
-class SwapWindowInfo(dict[str, Any]):
-    """Live telemetry mapping returned by `locked_swap_window` (`fs-mdwd`).
+class InsufficientUmaHeadroomError(RuntimeError):
+    """Raised when post-lock host available unified memory is below `min_free_mem_gib` (`fs-1u5t`)."""
 
-    Calling `.snapshot()` inside the `with` block refreshes `hold_s`, `swap_end_mib`,
-    and `swap_delta_mib` from the live system so receipts serialized before `__exit__`
-    never silently record `hold_s=0.0, swap_delta_mib=0.0`.
+    def __init__(
+        self,
+        message: str,
+        *,
+        available_gib: float,
+        required_gib: float,
+        label: str = "",
+        lock_path: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.available_gib = float(available_gib)
+        self.required_gib = float(required_gib)
+        self.label = str(label)
+        self.lock_path = str(lock_path)
+
+
+def read_host_free_mem_gib() -> float | None:
+    """Return current host available unified memory in GiB (`1024**3`), or `None` if unavailable.
+
+    On macOS, delegates to `fast_shared.runtime_lessons.sample_host_memory()` (zero-subprocess
+    Mach `host_statistics64(HOST_VM_INFO64)`). On Linux, reads `MemAvailable` from `/proc/meminfo`.
+    """
+    if platform.system() == "Darwin":
+        from .runtime_lessons import sample_host_memory
+
+        snap = sample_host_memory()
+        if snap.host_mem_bytes <= 0 and snap.source == "fallback":
+            return None
+        return round(float(snap.available_gb), 3)
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return round(float(parts[1]) / (1024.0 * 1024.0), 3)
+        except OSError:
+            return None
+    return None
+
+
+def _validate_min_free_mem_gib(min_free_mem_gib: float | None) -> float | None:
+    if min_free_mem_gib is None:
+        return None
+    req = float(min_free_mem_gib)
+    if not math.isfinite(req) or req < 0.0:
+        raise ValueError(f"min_free_mem_gib must be finite and >= 0.0, got {min_free_mem_gib!r}")
+    return req
+
+
+def check_uma_headroom(
+    min_free_mem_gib: float,
+    *,
+    label: str = "workload",
+    lock_path: str | Path = "",
+    reader: Callable[[], float | None] | None = None,
+) -> float | None:
+    """Verify host available unified memory meets `min_free_mem_gib` before multi-GB loads (`fs-1u5t`).
+
+    Returns measured available GiB (or `None` when `min_free_mem_gib == 0.0` or the OS probe is
+    unavailable). Raises `InsufficientUmaHeadroomError` with actionable remediation details when
+    available host memory is strictly below `min_free_mem_gib`.
+    """
+    req = _validate_min_free_mem_gib(min_free_mem_gib)
+    assert req is not None
+    if req <= 0.0:
+        return None
+    avail = (reader if reader is not None else read_host_free_mem_gib)()
+    if avail is None:
+        return None
+    avail_f = float(avail)
+    if not math.isfinite(avail_f):
+        return None
+    if avail_f < req:
+        lp_str = str(lock_path) if lock_path else "none"
+        raise InsufficientUmaHeadroomError(
+            f"Insufficient UMA headroom for {label!r} (lock={lp_str}): "
+            f"available={avail_f:.2f} GiB < required min_free_mem_gib={req:.2f} GiB. "
+            f"Wait for or stop competing multi-GB processes outside the lock "
+            f"(check `fast-bench-check --check-ps`), or lower `--min-free-mem-gib` "
+            f"if the workload fits safely in remaining RAM.",
+            available_gib=avail_f,
+            required_gib=req,
+            label=str(label),
+            lock_path=lp_str,
+        )
+    return round(avail_f, 3)
+
+
+_SWAP_WINDOW_LIVE_KEYS: frozenset[str] = frozenset({"hold_s", "swap_end_mib", "swap_delta_mib"})
+_SWAP_KEYS_PASS_WINDOW_S: float = 0.005
+
+
+class SwapWindowInfo(dict[str, Any]):
+    """Live telemetry mapping returned by `locked_swap_window` (`fs-mdwd`, `fs-1u5t`).
+
+    Serializing (`json.dumps(info)`, `dict(info)`, `{**info}`, `info.copy()`, `info.items()`,
+    `info.snapshot()`) or reading live fields (`hold_s`, `swap_end_mib`, `swap_delta_mib`)
+    inside the `with` block automatically refreshes from the live system so receipts serialized
+    before `__exit__` never silently record stale `hold_s=0.0, swap_delta_mib=0.0`.
     """
 
     def __init__(
@@ -1456,36 +1556,118 @@ class SwapWindowInfo(dict[str, Any]):
         t_acq: float,
         wait_s: float,
         swap_start_mib: float,
+        min_free_mem_gib: float | None = None,
+        free_mem_gib_start: float | None = None,
     ) -> None:
-        super().__init__(
-            label=label,
-            lock_path=lock_path,
-            wait_s=round(wait_s, 4),
-            hold_s=0.0,
-            swap_start_mib=swap_start_mib,
-            swap_end_mib=swap_start_mib,
-            swap_delta_mib=0.0,
-            finalized=False,
-        )
+        init_data: dict[str, Any] = {
+            "label": label,
+            "lock_path": lock_path,
+            "wait_s": round(wait_s, 4),
+            "hold_s": 0.0,
+            "swap_start_mib": swap_start_mib,
+            "swap_end_mib": swap_start_mib,
+            "swap_delta_mib": 0.0,
+            "finalized": False,
+        }
+        if min_free_mem_gib is not None:
+            init_data["min_free_mem_gib"] = round(float(min_free_mem_gib), 3)
+            init_data["free_mem_gib_start"] = (
+                round(float(free_mem_gib_start), 3) if free_mem_gib_start is not None else None
+            )
+        super().__init__(init_data)
         self._t_acq = float(t_acq)
         self._finalized = False
+        self._keys_pending: set[str] = set()
+        self._keys_refresh_t: float = 0.0
+
+    def _refresh_live(self) -> None:
+        if self._finalized:
+            return
+        swap_now = read_host_swap_used_mib()
+        swap_start = float(dict.__getitem__(self, "swap_start_mib"))
+        dict.__setitem__(self, "hold_s", round(time.perf_counter() - self._t_acq, 4))
+        dict.__setitem__(self, "swap_end_mib", swap_now)
+        dict.__setitem__(self, "swap_delta_mib", round(swap_now - swap_start, 2))
+
+    def _arm_keys_pass(self) -> None:
+        self._refresh_live()
+        if not self._finalized:
+            self._keys_pending = set(_SWAP_WINDOW_LIVE_KEYS)
+            self._keys_refresh_t = time.perf_counter()
+
+    def _maybe_refresh_for_key(self, key: Any) -> None:
+        if self._finalized or key not in _SWAP_WINDOW_LIVE_KEYS:
+            return
+        if key in self._keys_pending and (time.perf_counter() - self._keys_refresh_t) < _SWAP_KEYS_PASS_WINDOW_S:
+            self._keys_pending.discard(key)
+            return
+        self._keys_pending.clear()
+        self._refresh_live()
 
     def snapshot(self) -> dict[str, Any]:
         """Refresh `hold_s`, `swap_end_mib`, and `swap_delta_mib` in place and return a plain dict copy."""
-        if not self._finalized:
-            swap_now = read_host_swap_used_mib()
-            self["hold_s"] = round(time.perf_counter() - self._t_acq, 4)
-            self["swap_end_mib"] = swap_now
-            self["swap_delta_mib"] = round(swap_now - float(self["swap_start_mib"]), 2)
-        return dict(self)
+        self._refresh_live()
+        return dict(super().items())
 
     def finalize(self) -> dict[str, Any]:
         """Idempotently capture final post-work swap/hold telemetry and freeze values."""
         if not self._finalized:
-            self.snapshot()
+            self._refresh_live()
             self._finalized = True
-            self["finalized"] = True
-        return dict(self)
+            self._keys_pending.clear()
+            dict.__setitem__(self, "finalized", True)
+        return dict(super().items())
+
+    def keys(self) -> Any:
+        self._arm_keys_pass()
+        return super().keys()
+
+    def items(self) -> Any:
+        self._refresh_live()
+        return super().items()
+
+    def values(self) -> Any:
+        self._refresh_live()
+        return super().values()
+
+    def copy(self) -> dict[str, Any]:
+        return self.snapshot()
+
+    def __copy__(self) -> dict[str, Any]:
+        return self.snapshot()
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> dict[str, Any]:
+        return copy.deepcopy(self.snapshot(), memo)
+
+    def __iter__(self) -> Iterator[str]:
+        self._arm_keys_pass()
+        return super().__iter__()
+
+    def __getitem__(self, key: str) -> Any:
+        self._maybe_refresh_for_key(key)
+        return super().__getitem__(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        self._maybe_refresh_for_key(key)
+        return super().get(key, default)
+
+    def __repr__(self) -> str:
+        self._refresh_live()
+        return super().__repr__()
+
+    def __eq__(self, other: object) -> bool:
+        self._refresh_live()
+        return super().__eq__(other)
+
+    def __or__(self, other: Any) -> Any:
+        if not isinstance(other, Mapping):
+            return NotImplemented
+        return self.snapshot() | dict(other)
+
+    def __ror__(self, other: Any) -> Any:
+        if not isinstance(other, Mapping):
+            return NotImplemented
+        return dict(other) | self.snapshot()
 
 
 @contextmanager
@@ -1493,30 +1675,80 @@ def locked_swap_window(
     lock_path: str | Path = "/tmp/m4_gpu_validation.lock",
     *,
     label: str = "gpu_window",
+    min_free_mem_gib: float | None = None,
+    free_mem_reader: Callable[[], float | None] | None = None,
 ) -> Iterator[SwapWindowInfo]:
-    """Acquire exclusive `flock` FIRST, then sample post-lock `swap_start_mib` so wait-time host swap is excluded (`fs-wvqg`, `fs-mdwd`)."""
+    """Acquire exclusive `flock` FIRST, enforce optional `min_free_mem_gib` UMA headroom, then sample post-lock `swap_start_mib` (`fs-wvqg`, `fs-mdwd`, `fs-1u5t`)."""
     import fcntl
 
+    req_min_free = _validate_min_free_mem_gib(min_free_mem_gib)
     lp = Path(lock_path)
     lp.parent.mkdir(parents=True, exist_ok=True)
     t_req = time.perf_counter()
     fd = os.open(str(lp), os.O_CREAT | os.O_RDWR, 0o666)
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    t_acq = time.perf_counter()
-    swap_start = read_host_swap_used_mib()
-    info = SwapWindowInfo(
-        label=str(label),
-        lock_path=str(lp),
-        t_acq=t_acq,
-        wait_s=t_acq - t_req,
-        swap_start_mib=swap_start,
-    )
+    locked = False
+    info: SwapWindowInfo | None = None
     try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        locked = True
+        t_acq = time.perf_counter()
+        free_mem_start: float | None = None
+        if req_min_free is not None and req_min_free > 0.0:
+            free_mem_start = check_uma_headroom(
+                req_min_free,
+                label=str(label),
+                lock_path=str(lp),
+                reader=free_mem_reader,
+            )
+        swap_start = read_host_swap_used_mib()
+        info = SwapWindowInfo(
+            label=str(label),
+            lock_path=str(lp),
+            t_acq=t_acq,
+            wait_s=t_acq - t_req,
+            swap_start_mib=swap_start,
+            min_free_mem_gib=req_min_free,
+            free_mem_gib_start=free_mem_start,
+        )
         yield info
     finally:
-        info.finalize()
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        if info is not None:
+            info.finalize()
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
         os.close(fd)
+
+
+@contextmanager
+def optional_locked_swap_window(
+    lock_path: str | Path | None = None,
+    *,
+    label: str = "gpu_window",
+    min_free_mem_gib: float | None = None,
+    free_mem_reader: Callable[[], float | None] | None = None,
+) -> Iterator[SwapWindowInfo | None]:
+    """Wrap a workload in `locked_swap_window` when `lock_path` is provided, else enforce optional UMA headroom with zero lock overhead (`fs-1u5t`)."""
+    req_min_free = _validate_min_free_mem_gib(min_free_mem_gib)
+    if lock_path is None or not str(lock_path).strip():
+        if req_min_free is not None and req_min_free > 0.0:
+            check_uma_headroom(
+                req_min_free,
+                label=str(label),
+                lock_path="none",
+                reader=free_mem_reader,
+            )
+        yield None
+        return
+    with locked_swap_window(
+        lock_path,
+        label=label,
+        min_free_mem_gib=req_min_free,
+        free_mem_reader=free_mem_reader,
+    ) as info:
+        yield info
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -1550,10 +1782,12 @@ __all__ = [
     "DeviceMemorySnapshot",
     "EXIT_SKIP",
     "FourBucketMemoryProbe",
+    "InsufficientUmaHeadroomError",
     "SwapWindowInfo",
     "check_metal_working_set_headroom",
     "check_system_quiescence",
     "check_tensor_dtypes",
+    "check_uma_headroom",
     "clear_mlx_arena",
     "collect_daemon_four_bucket_metrics",
     "collect_env_telemetry",
@@ -1564,10 +1798,12 @@ __all__ = [
     "locked_swap_window",
     "main",
     "measure_device_memory_snapshot",
+    "optional_locked_swap_window",
     "peak_footprint_gb",
     "probe_four_bucket_memory",
     "probe_mapped_files",
     "probe_task_vm_info",
+    "read_host_free_mem_gib",
     "read_host_swap_used_mib",
     "read_process_rusage_v6",
     "run_isolated_json_worker",
