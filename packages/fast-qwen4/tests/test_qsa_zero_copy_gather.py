@@ -389,3 +389,82 @@ def test_qsa_batched_and_quantized_zero_copy_gather_matches_stock_sparse_metal(
     mx.eval(out_fast, out_ref)  # guard: allow-eval
     diff = float(np.max(np.abs(np.array(out_fast.astype(mx.float32)) - np.array(out_ref.astype(mx.float32)))))  # guard: allow-fp32
     assert diff <= 2.0e-2, f"B=2 kv_mode={kv_mode} batched zero-copy vs stock sparse diff {diff:.4e}"
+
+
+@pytest.mark.skipif(
+    not (mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu),
+    reason="Requires Apple Silicon Metal GPU",
+)
+@pytest.mark.parametrize("kv_mode", ["q8", "q4_quarot"])
+@pytest.mark.parametrize("prefill_len", [128, 2052, 8195])
+def test_qsa_fast_b1_quantized_kv_parity_metal(kv_mode: str, prefill_len: int) -> None:
+    """Verify `fs-xlcz`: `Qwen4SparseAttention._can_fast_b1` + `append_b1` + `_call_fast_b1` match `fast_b1=False` on `q8`/`q4_quarot`."""
+    layer = _make_qsa_layer()
+    layer.pack(release_sources=False)
+    rng = np.random.default_rng(707 + prefill_len)
+    cap = prefill_len + 16
+    k_pre = mx.array(rng.standard_normal((1, prefill_len, 2, 256)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    v_pre = mx.array(rng.standard_normal((1, prefill_len, 2, 256)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    ik_pre = mx.array(rng.standard_normal((1, prefill_len, 128)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    xs = [mx.array(rng.standard_normal((1, 1, 2048)).astype(np.float32) * 0.2, dtype=mx.bfloat16) for _ in range(5)]
+
+    c_ref = QSAKVCache(cap, n_kv_heads=2, head_dim=256, index_head_dim=128, kv_mode=kv_mode, group_size=64, dtype=mx.bfloat16)
+    c_b1 = QSAKVCache(cap, n_kv_heads=2, head_dim=256, index_head_dim=128, kv_mode=kv_mode, group_size=64, dtype=mx.bfloat16)
+    c_ref.append(k_pre, v_pre, ik_pre, indexer=layer.indexer)
+    c_b1.append(k_pre, v_pre, ik_pre, indexer=layer.indexer)
+
+    assert layer._can_fast_b1(xs[0], None, c_b1, None, None, None, None)
+    for x in xs:
+        y_ref = layer(x, cache=c_ref, fast_b1=False)
+        y_b1 = layer(x, cache=c_b1, fast_b1=True)
+        mx.eval(y_ref, y_b1)  # guard: allow-eval
+        diff = float(mx.max(mx.abs(y_ref.astype(mx.float32) - y_b1.astype(mx.float32))).item())  # guard: allow-fp32
+        assert diff <= 1.5e-2, f"fast_b1 kv_mode={kv_mode} L={prefill_len} diff {diff:.4e} > 1.5e-2"
+
+
+@pytest.mark.skipif(
+    not (mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu),
+    reason="Requires Apple Silicon Metal GPU",
+)
+def test_qwen4_can_use_fast_b1_decode_accepts_quant_kv_and_int8_ef4_metal() -> None:
+    """Verify `fs-xlcz`: `Qwen4LanguageModel.can_use_fast_b1_decode` accepts `q8`/`q4_quarot` + `int8_ef4` GDN."""
+    from fast_qwen4.model import Qwen4Config, Qwen4LanguageModel  # noqa: PLC0415
+
+    cfg = Qwen4Config(
+        vocab_size=256,
+        hidden_size=2048,
+        moe_intermediate_size=128,
+        shared_expert_intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        hc_count=4,
+        hc_lowrank=256,
+        linear_num_key_heads=16,
+        linear_num_value_heads=32,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        indexer_n_heads=4,
+        indexer_head_dim=128,
+        indexer_compress_ratio=4,
+        indexer_budget=64,
+        num_experts=8,
+        num_experts_per_tok=8,
+        layer_types=["linear_attention", "qwen_sparse_attention"],
+        ple_layer_ids=[],
+        max_position_embeddings=512,
+        eos_token_id=2,
+    )
+    import mlx.nn as nn  # noqa: PLC0415
+
+    model = Qwen4LanguageModel(cfg)
+    model.set_dtype(mx.bfloat16)
+    nn.quantize(model, group_size=64, bits=8)
+    model.pack(release_sources=False)
+    for gdn_mode in ("fp32", "int8_ef4"):
+        for kv_mode in ("bf16", "q8", "q4_quarot"):
+            c = model.make_cache(64, batch_size=1, gdn_state_mode=gdn_mode, kv_mode=kv_mode)
+            assert model.can_use_fast_b1_decode(c), f"Expected fast_b1 enabled for gdn={gdn_mode}, kv={kv_mode}"
+        c_b2 = model.make_cache(64, batch_size=2, gdn_state_mode=gdn_mode, kv_mode="q8")
+        assert not model.can_use_fast_b1_decode(c_b2)

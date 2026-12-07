@@ -1808,10 +1808,11 @@ class Qwen4LanguageModel(nn.Module):
             )
             self._fast_b1_weights = bool(supported)
         return self._fast_b1_weights and all(
-            isinstance(entry, DeltaSlotCache) and entry.state_mode == "fp32"
+            isinstance(entry, DeltaSlotCache)
+            and entry.state_mode in ("fp32", "int8_ef4")
             if layer.is_linear
             else entry.b_slots == 1
-            and entry.kv_mode == "bf16"
+            and entry.kv_mode in ("bf16", "q8", "q4_quarot")
             and entry.dtype == mx.bfloat16
             for layer, entry in zip(self.layers, cache.layers)
         )

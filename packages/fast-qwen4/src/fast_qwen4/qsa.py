@@ -34,6 +34,7 @@ _MASKED_SDPA_MAX_KEYS = 8192
 _MASKED_SDPA_MAX_MASK_ELEMS = 512 * 8192
 _LAST_B1_POS: tuple[int, mx.array] | None = None
 _ZERO_I32: mx.array | None = None
+_ZERO_U32: mx.array | None = None
 
 
 def _b1_pos_arr(pos: int) -> mx.array:
@@ -51,6 +52,13 @@ def _zero_i32() -> mx.array:
     if _ZERO_I32 is None:
         _ZERO_I32 = mx.zeros((1,), dtype=mx.int32)
     return _ZERO_I32
+
+
+def _zero_u32() -> mx.array:
+    global _ZERO_U32
+    if _ZERO_U32 is None:
+        _ZERO_U32 = mx.zeros((1,), dtype=mx.uint32)
+    return _ZERO_U32
 
 
 @mx.compile
@@ -842,7 +850,7 @@ class BatchQSAKVCache:
         return out
 
     def append_b1(self, keys, values, index_keys, indexer):
-        """Single unpadded BF16 slot with ordinary (or M-RoPE shifted) sequential positions."""
+        """Single unpadded slot (`bf16`, `q8`, or `q4_quarot`) with sequential (or M-RoPE shifted) positions."""
         pos = self.offsets[0]
         if pos >= self.cap:
             raise ValueError("QSA KV capacity exceeded")
@@ -850,14 +858,14 @@ class BatchQSAKVCache:
             raise ValueError("the same indexer must be used for a live cache")
         self._indexer = indexer
         rot_pos = pos + int(self.rope_offset_delta)
-        self.k_buf[0, pos : pos + 1] = keys[0]
-        self.v_buf[0, pos : pos + 1] = values[0]
+        self._write_kv(self.k_buf, (0, slice(pos, pos + 1)), keys[0])
+        self._write_kv(self.v_buf, (0, slice(pos, pos + 1)), values[0])
         if self._use_index_ring and self.index_tail_ring is not None:
             ring = self.index_tail_ring
             rpos = pos % ring
-            self.index_keys[0, rpos : rpos + 1] = index_keys[0]
+            self.index_keys[0, rpos : rpos + 1] = index_keys[0].astype(self.dtype)
         else:
-            self.index_keys[0, pos : pos + 1] = index_keys[0]
+            self.index_keys[0, pos : pos + 1] = index_keys[0].astype(self.dtype)
         self._positions[0, pos : pos + 1] = rot_pos
         end = pos + 1
         ratio = self.compress_ratio
@@ -1379,7 +1387,7 @@ class Qwen4SparseAttention(nn.Module):
             and valid_lengths is None
             and cache is not None
             and cache.b_slots == 1
-            and cache.kv_mode == "bf16"
+            and cache.kv_mode in ("bf16", "q8", "q4_quarot")
             and cache.dtype == mx.bfloat16
             and not cache.left_padding[0]
             and (self.n_heads, self.n_kv_heads, self.head_dim) == (16, 2, 256)
@@ -1432,6 +1440,7 @@ class Qwen4SparseAttention(nn.Module):
         v = projected["v"].reshape(1, 1, 2, 256)
         iq, ik = self.indexer.unpack(projected["index"])
         cache.append_b1(k, v, ik, self.indexer)
+        is_quant = isinstance(cache.k_buf, (tuple, list))
         if complete > self.indexer.block_topk:
             positions = pos_arr[None]
             ends_arr = (
@@ -1463,11 +1472,11 @@ class Qwen4SparseAttention(nn.Module):
                     _zero_i32(),
                     key_len,
                 )
-            if key_len <= _MASKED_SDPA_MAX_KEYS:
+            if (not is_quant) and key_len <= _MASKED_SDPA_MAX_KEYS:
                 output = self._masked_dense(
                     q, cache.k_buf, cache.v_buf, selection, None, cache, (0,)
                 )
-            elif can_use_qsa_zero_copy_block_gather(
+            elif (not is_quant) and can_use_qsa_zero_copy_block_gather(
                 q, cache.k_buf, cache.v_buf, selection.blocks, ratio=ratio
             ):
                 output = sparse_gather_sdpa_4d_th_qsa_blocks_metal(
@@ -1482,15 +1491,44 @@ class Qwen4SparseAttention(nn.Module):
                     pad_offset=0,
                     num_splits=8,
                 ).reshape(1, 1, self.n_heads * self.head_dim)
+            elif can_use_qsa_zero_copy_block_gather_batched(
+                q,
+                cache.k_buf,
+                cache.v_buf,
+                selection.blocks,
+                ratio=ratio,
+                group_size=cache.group_size,
+            ):
+                z0 = _zero_u32()
+                output = sparse_gather_sdpa_4d_th_qsa_blocks_batched_metal(
+                    mx.contiguous(q).reshape(1, self.n_heads, self.head_dim),
+                    cache.k_buf,
+                    cache.v_buf,
+                    mx.contiguous(selection.blocks).reshape(1, -1),
+                    z0,
+                    z0,
+                    mx.array([complete * ratio], dtype=mx.uint32),
+                    mx.array([key_len], dtype=mx.uint32),
+                    bits=cache.kv_bits,
+                    ratio=ratio,
+                    num_splits=8,
+                    use_quarot=cache.use_quarot,
+                ).reshape(1, 1, self.n_heads * self.head_dim)
             else:
                 output = self._sparse(
                     q, cache.k_buf, cache.v_buf, selection, None, cache, (0,)
                 )
         else:
+            k_dense = _map_bank(
+                cache.k_buf, lambda bank: bank[:, :key_len].transpose(0, 2, 1, 3)
+            )
+            v_dense = _map_bank(
+                cache.v_buf, lambda bank: bank[:, :key_len].transpose(0, 2, 1, 3)
+            )
             output = self._sdpa(
                 q,
-                cache.k_buf[:, :key_len].transpose(0, 2, 1, 3),
-                cache.v_buf[:, :key_len].transpose(0, 2, 1, 3),
+                k_dense,
+                v_dense,
                 None,
                 cache,
             ).reshape(1, 1, 4096)
