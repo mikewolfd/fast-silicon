@@ -2657,6 +2657,124 @@ def test_project_candidate_logits_fp32_eliminates_bf16_ulp_binning_cpu() -> None
     assert diff_bf16 == 0.0
 
 
+def test_cold_lm_head_zero_vram_parity_dense_and_quantized_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`FastQwen3Model.from_pretrained` uses zero-VRAM `ColdLMHead` when pruning untied heads (`fs-ag7o`)."""
+    from fast_qwen3 import QwenVocabRemapper
+    from fast_shared.cold_head import ColdLMHead
+
+    for mode_name, quantize_head in (("dense_bf16", False), ("quant_4bit", True)):
+        mdir = tmp_path / f"cold_{mode_name}"
+        mdir.mkdir()
+        cfg = Qwen3Config(
+            vocab_size=320,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=64,
+            tie_word_embeddings=False,
+            linear_num_value_heads=2,
+            linear_num_key_heads=2,
+            linear_key_head_dim=32,
+            linear_value_head_dim=32,
+            layer_types=["full_attention"],
+        )
+        raw_cfg: dict[str, Any] = {
+            "model_type": "qwen3_5",
+            "vocab_size": cfg.vocab_size,
+            "hidden_size": cfg.hidden_size,
+            "intermediate_size": cfg.intermediate_size,
+            "num_hidden_layers": cfg.num_hidden_layers,
+            "num_attention_heads": cfg.num_attention_heads,
+            "num_key_value_heads": cfg.num_key_value_heads,
+            "head_dim": cfg.head_dim,
+            "tie_word_embeddings": False,
+            "linear_num_value_heads": cfg.linear_num_value_heads,
+            "linear_num_key_heads": cfg.linear_num_key_heads,
+            "linear_key_head_dim": cfg.linear_key_head_dim,
+            "linear_value_head_dim": cfg.linear_value_head_dim,
+            "layer_types": list(cfg.layer_types),
+        }
+        if quantize_head:
+            raw_cfg["quantization"] = {"group_size": 64, "bits": 4, "mode": "affine"}
+        (mdir / "config.json").write_text(json.dumps(raw_cfg), encoding="utf-8")
+
+        weights = _make_synthetic_qwen3_weights(cfg, include_mtp=False)
+        lm_w = weights.pop("lm_head.weight")
+        head_tensors: dict[str, mx.array] = {}
+        if quantize_head:
+            wq, sc, bi = mx.quantize(lm_w.astype(mx.bfloat16), group_size=64, bits=4)
+            head_tensors["lm_head.weight"] = wq
+            head_tensors["lm_head.scales"] = sc.astype(mx.bfloat16)
+            head_tensors["lm_head.biases"] = bi.astype(mx.bfloat16)
+        else:
+            head_tensors["lm_head.weight"] = lm_w.astype(mx.bfloat16)
+
+        shard1 = mdir / "model-00001-of-00002.safetensors"
+        shard2 = mdir / "model-00002-of-00002.safetensors"
+        mx.save_safetensors(str(shard1), weights)
+        mx.save_safetensors(str(shard2), head_tensors)
+
+        remap = QwenVocabRemapper(
+            np.array([0, 3, 7, 15, 64, 128, 255, 319], dtype=np.int32),
+            full_vocab_size=cfg.vocab_size,
+        )
+
+        # Baseline wired head (`use_cold_lm_head=False`)
+        m_wired, _ = FastQwen3Model.from_pretrained(
+            mdir, vocab_remap=remap, enable_fusion=False, use_cold_lm_head=False
+        )
+        assert not isinstance(m_wired._cold_lm_head, ColdLMHead)
+
+        # Zero-VRAM cold head (`use_cold_lm_head=True`): must skip `mx.load` on lm_head-only shard2
+        loaded_paths: list[str] = []
+        orig_load = mx.load
+
+        def _spy_load(path: Any, *args: Any, **kwargs: Any) -> Any:
+            loaded_paths.append(Path(str(path)).name)
+            return orig_load(path, *args, **kwargs)
+
+        monkeypatch.setattr(mx, "load", _spy_load)
+        try:
+            m_cold, _ = FastQwen3Model.from_pretrained(
+                mdir, vocab_remap=remap, enable_fusion=False, use_cold_lm_head=True
+            )
+        finally:
+            monkeypatch.setattr(mx, "load", orig_load)
+
+        assert loaded_paths == ["model-00001-of-00002.safetensors"], loaded_paths
+        assert isinstance(m_cold._cold_lm_head, ColdLMHead)
+        assert m_cold._cold_lm_head.wired_bytes == 0
+        assert m_cold.has_full_vocab_fallback is True
+        assert m_cold.vocab_n == remap.vocab_size
+
+        h1 = mx.random.normal((1, 1, cfg.hidden_size)).astype(mx.bfloat16)
+        h_batch = mx.random.normal((2, 3, cfg.hidden_size)).astype(mx.bfloat16)
+        cand_ids = mx.array([319, 5, 17, 5, 290, 0], dtype=mx.int32)
+
+        for label, cold_out, wired_out in (
+            ("pruned", m_cold.project_logits(h1, full_vocab=False), m_wired.project_logits(h1, full_vocab=False)),
+            ("full_1tok", m_cold.project_logits(h1, full_vocab=True), m_wired.project_logits(h1, full_vocab=True)),
+            ("full_batch", m_cold.project_logits(h_batch, full_vocab=True), m_wired.project_logits(h_batch, full_vocab=True)),
+            (
+                "cand_fp32",
+                m_cold.project_candidate_logits_fp32(h1, cand_ids, full_vocab=True),
+                m_wired.project_candidate_logits_fp32(h1, cand_ids, full_vocab=True),
+            ),
+        ):
+            mx.eval(cold_out, wired_out)
+            assert cold_out.shape == wired_out.shape, (mode_name, label)
+            diff = float(mx.max(mx.abs(cold_out.astype(mx.float32) - wired_out.astype(mx.float32))).item())
+            assert diff <= 1e-4, f"{mode_name}/{label} diff={diff}"
+
+        m_cold.close()
+        assert m_cold._cold_lm_head is None
+        m_wired.close()
+
+
 
 
 

@@ -132,6 +132,23 @@ def select_next_token_1d(
             mx.eval(fl)  # guard: allow-eval
             return np.asarray(fl[0, 0].astype(mx.float32))
 
+        cand_proj = getattr(lm, "project_candidate_logits_fp32", None)
+        max_v = int(getattr(getattr(lm, "cfg", None), "vocab_size", 0) or 0)
+
+        def _lazy_full_candidates(valid_ids: np.ndarray) -> np.ndarray | None:
+            assert full_hidden_1d is not None
+            if not callable(cand_proj) or len(valid_ids) == 0:
+                return None
+            if max_v > 0 and int(np.max(valid_ids)) >= max_v:
+                return None
+            fl = cand_proj(
+                full_hidden_1d[None, None, :],
+                mx.array(valid_ids, dtype=mx.int32),
+                full_vocab=True,
+            )
+            mx.eval(fl)  # guard: allow-eval
+            return np.asarray(fl[0, 0].astype(mx.float32))
+
         can_fb = bool(getattr(lm, "has_full_vocab_fallback", False) and full_hidden_1d is not None)
         tok_id, _ = gram.pick_valid_token(
             matcher,
@@ -142,6 +159,9 @@ def select_next_token_1d(
             rng=rng,
             fallback_to_full_vocab=can_fb,
             full_logits_1d=_lazy_full if can_fb else None,
+            full_candidate_logits_fn=(
+                _lazy_full_candidates if (can_fb and callable(cand_proj)) else None
+            ),
         )
     elif table_gram is not None and getattr(table_gram, "is_active", False):
         full_mask = table_gram.prepare_mask(vocab_size=vocab_size)

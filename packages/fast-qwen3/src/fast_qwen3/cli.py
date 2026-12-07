@@ -24,10 +24,27 @@ def _add_common_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--mode", default="auto", choices=("auto", "gpu"))
     p.add_argument("--allow-download", action="store_true", help="Allow pulling missing snapshot from Hugging Face")
     p.add_argument("--no-warmup", action="store_true")
+    p.add_argument(
+        "--kv-sketch-k",
+        type=int,
+        default=0,
+        help="Optional B=1 32B Defl240+Hist11Exact shortlist budget (e.g. 512; 0=off)",
+    )
+    p.add_argument(
+        "--kv-sketch-min-len",
+        type=int,
+        default=16384,
+        help="Minimum sequence length before 32B KV sketch shortlisting activates (default: 16384)",
+    )
 
 
 def _make_engine(args: argparse.Namespace) -> FastQwen3Engine:
     vocab_out = int(args.vocab_out) if getattr(args, "vocab_out", 0) and int(args.vocab_out) > 0 else None
+    extra_kw: dict[str, object] = {}
+    kv_sketch_k = int(getattr(args, "kv_sketch_k", 0) or 0)
+    if kv_sketch_k > 0:
+        extra_kw["kv_sketch_k"] = kv_sketch_k
+        extra_kw["kv_sketch_min_len"] = int(getattr(args, "kv_sketch_min_len", 16384))
     return FastQwen3Engine(
         home=args.home,
         model_dir=args.model_dir,
@@ -37,6 +54,7 @@ def _make_engine(args: argparse.Namespace) -> FastQwen3Engine:
         default_mode=args.mode,
         local_files_only=not bool(args.allow_download),
         warmup=not bool(args.no_warmup),
+        **extra_kw,  # type: ignore[arg-type]
     )
 
 

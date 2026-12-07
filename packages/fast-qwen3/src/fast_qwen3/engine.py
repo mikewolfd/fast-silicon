@@ -173,6 +173,10 @@ class FastQwen3Engine:
         max_prefix_cache_entries: int = 8,
         prefix_cache_mb: int | str | None = "auto",
         kv_i8: bool | str = "auto",
+        kv_sketch_k: int | None = None,
+        kv_sketch_min_len: int = 16384,
+        kv_sketch_n_sinks: int = 16,
+        kv_sketch_n_local: int = 128,
         mlx_cache_limit_mb: int = 256,
         max_b_slots: int | None = None,
         local_files_only: bool = True,
@@ -185,6 +189,22 @@ class FastQwen3Engine:
         self.default_thinking_budget = int(default_thinking_budget)
         self.max_prefix_cache_entries = max(0, int(max_prefix_cache_entries))
         self.kv_i8_mode = kv_i8
+        self.kv_sketch_k: int | None = None if kv_sketch_k is None else int(kv_sketch_k)
+        self.kv_sketch_min_len: int = int(kv_sketch_min_len)
+        self.kv_sketch_n_sinks: int = int(kv_sketch_n_sinks)
+        self.kv_sketch_n_local: int = int(kv_sketch_n_local)
+        if self.kv_sketch_k is not None:
+            if self.kv_sketch_k <= self.kv_sketch_n_sinks + self.kv_sketch_n_local:
+                raise ValueError("kv_sketch_k must exceed kv_sketch_n_sinks + kv_sketch_n_local")
+            if isinstance(kv_i8, bool):
+                if kv_i8:
+                    raise ValueError("kv_sketch_k requires kv_i8='bf16', False, or 'auto'")
+            else:
+                kv_mode_s = str(kv_i8).strip().lower()
+                if kv_mode_s not in ("auto", "bf16", "false", "0", "none", "off"):
+                    raise ValueError(
+                        f"kv_sketch_k requires kv_i8='bf16', False, or 'auto'; got {kv_i8!r}"
+                    )
         self._mlx_cache_limit_mb = int(mlx_cache_limit_mb)
         self._lock = threading.RLock()
         self._grammar_cache: OrderedDict[tuple[str, bool | None], GrammarHelper] = OrderedDict()
@@ -323,8 +343,11 @@ class FastQwen3Engine:
             self.prefix_tree.clear()
         self._grammar_cache.clear()
         self._vision_model = None
-        if hasattr(self, "model") and hasattr(self.model, "clear_mpp_packed_weights"):
-            self.model.clear_mpp_packed_weights()
+        if hasattr(self, "model"):
+            if hasattr(self.model, "close"):
+                self.model.close()
+            elif hasattr(self.model, "clear_mpp_packed_weights"):
+                self.model.clear_mpp_packed_weights()
         gc.collect()
         prev_cl = getattr(self, "_prev_cache_limit", None)
         if prev_cl is not None and hasattr(mx, "set_cache_limit"):
@@ -348,12 +371,24 @@ class FastQwen3Engine:
     def __exit__(self, *_: Any) -> None:
         self.close()
 
+    def _kv_sketch_kwargs(self, batch_size: int = 1) -> dict[str, Any]:
+        if self.kv_sketch_k is None or int(batch_size) != 1:
+            return {}
+        return {
+            "kv_sketch_k": self.kv_sketch_k,
+            "kv_sketch_min_len": self.kv_sketch_min_len,
+            "kv_sketch_n_sinks": self.kv_sketch_n_sinks,
+            "kv_sketch_n_local": self.kv_sketch_n_local,
+        }
+
     def _resolve_kv_i8(self, batch_size: int, kv_alloc: int) -> KVMode:
         """Resolve lossless KV precision (`'bf16'` short, `'q4_quarot'` long/heavy batch `3.56x` KV & `2.13x` faster than `q8`)."""
         if isinstance(self.kv_i8_mode, bool):
             return "q8" if self.kv_i8_mode else "bf16"
         mode_s = str(self.kv_i8_mode).strip().lower()
         if mode_s == "auto":
+            if self.kv_sketch_k is not None and max(1, int(batch_size)) == 1:
+                return "bf16"
             q_ctx_cutoff = (
                 (16384 if self._is_low_ram else 32768)
                 if self._is_apple10
@@ -419,15 +454,16 @@ class FastQwen3Engine:
         """Restore longest cached `PrefixTree` branch and atomically publish newly crossed `256`-tok chunks."""
         ptree = self.prefix_tree
         ct = ptree.chunk_tokens if ptree is not None else 0
+        sketch_kw = self._kv_sketch_kwargs(1)
         if ptree is None or ct <= 0 or limit < ct:
-            return self.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8), 0
+            return self.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8, **sketch_kw), 0
 
         ids_list = [int(t) for t in token_ids]
         match = ptree.match(ids_list, limit=limit, needs_snapshot=True)
         n_full_chunks = limit // ct
         if not match.is_empty and match.snapshot is not None:
             ptree.record(match, restored=True)
-            cache = self.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8)
+            cache = self.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8, **sketch_kw)
             gdn_idx = 0
             kv_idx = 0
             for entry in cache:
@@ -448,7 +484,7 @@ class FastQwen3Engine:
             depth = len(match.keys)
             should_write = bool(ptree.should_write_snapshots()) and n_full_chunks > depth
         else:
-            cache = self.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8)
+            cache = self.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8, **sketch_kw)
             start_pos = 0
             parent_key = None
             depth = 0
@@ -597,7 +633,29 @@ class FastQwen3Engine:
                 mx.eval(fl)
                 return np.asarray(fl[0, 0].astype(mx.float32))
 
+            def _lazy_full_candidates(valid_ids: np.ndarray) -> np.ndarray | None:
+                assert full_hidden_1d is not None
+                cfg_v = getattr(getattr(self.model, "cfg", None), "vocab_size", None)
+                if cfg_v is not None:
+                    max_v = int(cfg_v)
+                elif self.model.vocab_remap is not None:
+                    max_v = int(self.model.vocab_remap.full_vocab_size)
+                else:
+                    max_v = int(len(self._new_to_old))
+                if len(valid_ids) == 0 or int(np.max(valid_ids)) >= max_v:
+                    return None
+                fl = self.model.project_candidate_logits_fp32(
+                    full_hidden_1d[None, None, :],
+                    mx.array(valid_ids, dtype=mx.int32),
+                    full_vocab=True,
+                )
+                mx.eval(fl)
+                return np.asarray(fl[0, 0].astype(mx.float32))
+
             can_fallback = bool(self.model.has_full_vocab_fallback and full_hidden_1d is not None)
+            can_cand_fallback = bool(
+                can_fallback and callable(getattr(self.model, "project_candidate_logits_fp32", None))
+            )
             tok_id, was_masked = gram.pick_valid_token(
                 matcher,
                 work,
@@ -607,6 +665,7 @@ class FastQwen3Engine:
                 rng=rng,
                 fallback_to_full_vocab=can_fallback,
                 full_logits_1d=_lazy_full if can_fallback else None,
+                full_candidate_logits_fn=_lazy_full_candidates if can_cand_fallback else None,
             )
         else:
             tok_id = sample_unconstrained(
@@ -973,7 +1032,12 @@ class FastQwen3Engine:
         use_kvi8 = self._resolve_kv_i8(1, kv_alloc)
 
         if prefix_snap is not None:
-            cache = restore_hybrid_cache(prefix_snap, batch_size=1, kv_step=kv_alloc, kv_i8=use_kvi8)
+            sketch_kw = self._kv_sketch_kwargs(1)
+            if sketch_kw:
+                sketch_kw["kv_sketch_profile"] = self.model._kv_sketch_rope_profile()
+            cache = restore_hybrid_cache(
+                prefix_snap, batch_size=1, kv_step=kv_alloc, kv_i8=use_kvi8, **sketch_kw
+            )
             run_ids = list(suffix_ids) + ext
             hidden = self._prefill_tail_chunked(cache, run_ids)
             return cache, hidden, run_ids
@@ -1048,7 +1112,7 @@ class FastQwen3Engine:
             est_mm_ctx = len(prompt_ids) + len(folded_ff) + max_tokens + 64
             kv_alloc = max(256, min(512, est_mm_ctx))
             use_kvi8 = self._resolve_kv_i8(1, est_mm_ctx)
-            cache = self.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8)
+            cache = self.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8, **self._kv_sketch_kwargs(1))
             h_mm = self.model.forward_hidden(
                 None,
                 cache,
@@ -1627,10 +1691,15 @@ class FastQwen3Engine:
         est_ctx = lcp_len + max_suf + max_tokens + 64
         kv_alloc = max(256, min(512, est_ctx))
         use_kvi8 = self._resolve_kv_i8(b_sz, est_ctx)
+        sketch_kw = self._kv_sketch_kwargs(b_sz)
         if prefix_snap is not None:
-            cache = restore_hybrid_cache(prefix_snap, batch_size=b_sz, kv_step=kv_alloc, kv_i8=use_kvi8)
+            if sketch_kw:
+                sketch_kw["kv_sketch_profile"] = self.model._kv_sketch_rope_profile()
+            cache = restore_hybrid_cache(
+                prefix_snap, batch_size=b_sz, kv_step=kv_alloc, kv_i8=use_kvi8, **sketch_kw
+            )
         else:
-            cache = self.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8, batch_size=b_sz)
+            cache = self.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8, batch_size=b_sz, **sketch_kw)
 
         # Right-padded suffixes stay contiguous with `LCP[-3:]` (`0` conv1d boundary corruption, `"causal"` SDPA!)
         if any_ragged:

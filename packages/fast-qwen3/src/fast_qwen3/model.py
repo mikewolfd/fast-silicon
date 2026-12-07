@@ -19,11 +19,20 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from fast_shared.cold_head import ColdLMHead, _TILE_ROWS as _COLD_LM_HEAD_TILE_ROWS
 from fast_shared.kv_quant import (
     KVMode,
     QuantizedKVCache,
     get_hadamard_bank,
     normalize_kv_mode,
+)
+from fast_shared.kv_sketch import (
+    ROPE_QWEN35_D256,
+    RoPEProfile,
+    SketchKVCache,
+    can_use_sparse_gather_4d,
+    sparse_gather_sdpa_4d_metal,
+    zero_copy_gather_disabled,
 )
 
 from ._mpp_linear import install_qwen_mpp_linears
@@ -456,9 +465,19 @@ class DeltaSlotCache:
 
 
 class GrowingKVCache:
-    """Chunk-allocated `O(1)` decode KV cache supporting `bf16`, fused-`qmm` `q8`, and `q4_quarot`."""
+    """Chunk-allocated `O(1)` decode KV cache supporting `bf16`, fused-`qmm` `q8`, `q4_quarot`, and opt-in 32B `Hist11Exact` sketch shortlisting."""
 
-    def __init__(self, step: int = 256, *, kv_i8: bool | str = False) -> None:
+    def __init__(
+        self,
+        step: int = 256,
+        *,
+        kv_i8: bool | str = False,
+        kv_sketch_k: int | None = None,
+        kv_sketch_min_len: int = 16384,
+        kv_sketch_n_sinks: int = 16,
+        kv_sketch_n_local: int = 128,
+        kv_sketch_profile: RoPEProfile = ROPE_QWEN35_D256,
+    ) -> None:
         self.step: int = int(step)
         self.kv_mode: KVMode = normalize_kv_mode(kv_i8)
         self.kv_i8: bool = self.kv_mode != "bf16"
@@ -468,6 +487,17 @@ class GrowingKVCache:
         self.k_scales: mx.array | None = None
         self.v_scales: mx.array | None = None
         self._offset: int = 0
+        self.kv_sketch_k: int | None = None if kv_sketch_k is None else int(kv_sketch_k)
+        self.kv_sketch_min_len: int = int(kv_sketch_min_len)
+        self.kv_sketch_n_sinks: int = int(kv_sketch_n_sinks)
+        self.kv_sketch_n_local: int = int(kv_sketch_n_local)
+        self.kv_sketch_profile: RoPEProfile = kv_sketch_profile
+        self._sketch: SketchKVCache | None = None
+        if self.kv_sketch_k is not None:
+            if self.kv_sketch_k <= self.kv_sketch_n_sinks + self.kv_sketch_n_local:
+                raise ValueError("kv_sketch_k must exceed kv_sketch_n_sinks + kv_sketch_n_local")
+            if self.kv_mode != "bf16":
+                raise ValueError("kv_sketch_k requires kv_mode='bf16'")
         self._qcache: QuantizedKVCache | None = (
             QuantizedKVCache(
                 step=self.step,
@@ -490,6 +520,8 @@ class GrowingKVCache:
             self._qcache.offset = val
         else:
             self._offset = val
+            if self._sketch is not None and val < self._sketch.offset:
+                self._sketch.rewind_to(val)
 
     def _ensure_capacity(self, b: int, h_kv: int, needed: int, d: int, dtype: mx.Dtype) -> int:
         prev = self._offset
@@ -504,7 +536,13 @@ class GrowingKVCache:
             self.values = new_v
         return prev
 
-    def _write_bf16(self, k: mx.array, v: mx.array) -> int:
+    def _write_bf16(
+        self,
+        k: mx.array,
+        v: mx.array,
+        *,
+        q_prefill: mx.array | None = None,
+    ) -> int:
         if self._qcache is not None:
             return self._qcache.write(k, v)
         b, h_kv, s, d = k.shape
@@ -514,6 +552,24 @@ class GrowingKVCache:
         self.keys[:, :, prev:needed, :] = k
         self.values[:, :, prev:needed, :] = v
         self._offset = needed
+        if self.kv_sketch_k is not None:
+            if b == 1 and d == 256:
+                if self._sketch is None:
+                    self._sketch = SketchKVCache(
+                        n_kv_heads=h_kv,
+                        head_dim=d,
+                        profile=self.kv_sketch_profile,
+                        n_sinks=self.kv_sketch_n_sinks,
+                        n_local=self.kv_sketch_n_local,
+                        k_total=self.kv_sketch_k,
+                        cal_tokens=2048,
+                    )
+                self._sketch.append_mx(
+                    k[0],
+                    q_prefill_mx=q_prefill[0] if q_prefill is not None else None,
+                )
+            else:
+                self._sketch = None
         return needed
 
     def append_cached_bf16(self, k: mx.array, v: mx.array, *, src_quarot: bool = False) -> None:
@@ -574,8 +630,14 @@ class GrowingKVCache:
         v_cat = mx.concatenate([ch[1] for ch in chunks], axis=2)
         self.append_cached_bf16(k_cat, v_cat, src_quarot=False)
 
-    def update_and_fetch(self, k: mx.array, v: mx.array) -> tuple[mx.array, mx.array]:
-        needed = self._write_bf16(k, v)
+    def update_and_fetch(
+        self,
+        k: mx.array,
+        v: mx.array,
+        *,
+        q_prefill: mx.array | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        needed = self._write_bf16(k, v, q_prefill=q_prefill)
         if self._qcache is not None:
             return self._qcache.fetch_dequantized(out_dtype=k.dtype)
         assert self.keys is not None and self.values is not None
@@ -590,6 +652,7 @@ class GrowingKVCache:
         scale: float,
         mask: str | mx.array | None = "causal",
         use_apple10_force_fused: bool = False,
+        allow_kv_sketch: bool = True,
     ) -> mx.array:
         """Write `(k, v)` and execute `fused_quantized_sdpa` (`q8`/`q4_quarot`) or `BF16` Flash SDPA."""
         if self._qcache is not None:
@@ -601,14 +664,57 @@ class GrowingKVCache:
                 mask=mask,
                 use_apple10_force_fused=use_apple10_force_fused,
             )
-        k_all, v_all = self.update_and_fetch(k, v)
         s_len = int(q.shape[2])
+        q_cal = (
+            q
+            if (
+                allow_kv_sketch
+                and self.kv_sketch_k is not None
+                and (self._sketch is None or not self._sketch.calibrated)
+                and s_len > 1
+            )
+            else None
+        )
+        k_all, v_all = self.update_and_fetch(k, v, q_prefill=q_cal)
+        if (
+            allow_kv_sketch
+            and self._sketch is not None
+            and (self._sketch.calibrated or self._sketch.offset > 0)
+            and self.kv_sketch_k is not None
+            and s_len == 1
+            and int(q.shape[0]) == 1
+            and self._offset >= max(self.kv_sketch_min_len, self.kv_sketch_k)
+            and mask in (None, "causal")
+            and abs(float(scale) - (1.0 / math.sqrt(int(q.shape[-1])))) < 1e-6
+            and self.keys is not None
+            and self.values is not None
+            and not zero_copy_gather_disabled()
+            and mx.metal.is_available()
+            and mx.default_device().type == mx.DeviceType.gpu
+            and q.dtype == self.keys.dtype == self.values.dtype == mx.bfloat16
+        ):
+            q_2d = mx.contiguous(q[0, :, 0, :])
+            surv = self._sketch.shortlist(q_2d, k_total=self.kv_sketch_k)
+            if can_use_sparse_gather_4d(q_2d, self.keys, self.values, surv, layout="ht"):
+                out_2d = sparse_gather_sdpa_4d_metal(
+                    q_2d,
+                    self.keys,
+                    self.values,
+                    surv,
+                    layout="ht",
+                    slot_id=0,
+                    num_splits=4,
+                )
+                return out_2d[None, :, None, :]
         eff_mask: str | mx.array | None = None if (s_len == 1 and mask == "causal") else mask
         if use_apple10_force_fused and int(q.shape[-1]) == 256:
             return mx.fast.scaled_dot_product_attention(
                 q, k_all, v_all, scale=scale, mask=eff_mask, force_fused=True
             )
         return mx.fast.scaled_dot_product_attention(q, k_all, v_all, scale=scale, mask=eff_mask)
+
+    def sketch_nbytes(self) -> int:
+        return self._sketch.active_nbytes() if self._sketch is not None else 0
 
     def active_nbytes(self) -> int:
         if self._qcache is not None:
@@ -625,6 +731,8 @@ class GrowingKVCache:
         if new_offset < 0 or new_offset > self._offset:
             raise ValueError(f"Invalid rewind offset {new_offset} for current offset {self._offset}")
         self._offset = int(new_offset)
+        if self._sketch is not None and new_offset < self._sketch.offset:
+            self._sketch.rewind_to(new_offset)
 
 
 @dataclass(frozen=True)
@@ -705,9 +813,15 @@ def restore_hybrid_cache(
     kv_step: int = 256,
     kv_i8: bool | str = False,
     gdn_state_mode: str = "auto",
+    kv_sketch_k: int | None = None,
+    kv_sketch_min_len: int = 16384,
+    kv_sketch_n_sinks: int = 16,
+    kv_sketch_n_local: int = 128,
+    kv_sketch_profile: RoPEProfile = ROPE_QWEN35_D256,
 ) -> list[DeltaSlotCache | GrowingKVCache]:
     """Materialize an isolated `B=batch_size` hybrid cache from a `HybridPrefixSnapshot`."""
     b = max(1, int(batch_size))
+    eff_sketch_k = kv_sketch_k if b == 1 else None
     inferred_dk = 128
     for item in snapshot.layer_states:
         if item[0] in ("gdn_i8", "gdn_i8ef4", "gdn_raw"):
@@ -760,7 +874,15 @@ def restore_hybrid_cache(
             restored.append(DeltaSlotCache(conv_state=c_b, rec_state=r_b, state_mode=eff_mode))
         elif kind == "kv_q":
             _, src_mode, off, kw, ks, kb, vw, vs, vb = item
-            kv = GrowingKVCache(step=kv_step, kv_i8=kv_i8)
+            kv = GrowingKVCache(
+                step=kv_step,
+                kv_i8=kv_i8,
+                kv_sketch_k=eff_sketch_k,
+                kv_sketch_min_len=kv_sketch_min_len,
+                kv_sketch_n_sinks=kv_sketch_n_sinks,
+                kv_sketch_n_local=kv_sketch_n_local,
+                kv_sketch_profile=kv_sketch_profile,
+            )
             if off > 0:
                 if kv._qcache is not None and kv.kv_mode == src_mode:
                     kw_b = mx.repeat(kw, b, axis=0) if b > 1 else kw
@@ -780,7 +902,15 @@ def restore_hybrid_cache(
             restored.append(kv)
         elif kind == "kv":
             _, off, ks, vs = item
-            kv = GrowingKVCache(step=kv_step, kv_i8=kv_i8)
+            kv = GrowingKVCache(
+                step=kv_step,
+                kv_i8=kv_i8,
+                kv_sketch_k=eff_sketch_k,
+                kv_sketch_min_len=kv_sketch_min_len,
+                kv_sketch_n_sinks=kv_sketch_n_sinks,
+                kv_sketch_n_local=kv_sketch_n_local,
+                kv_sketch_profile=kv_sketch_profile,
+            )
             if ks is not None and vs is not None and off > 0:
                 kb = mx.repeat(ks, b, axis=0) if b > 1 else ks
                 vb = mx.repeat(vs, b, axis=0) if b > 1 else vs
@@ -1451,6 +1581,7 @@ class FullAttentionLayer(nn.Module):
                 scale=self.scale,
                 mask=attn_mask,
                 use_apple10_force_fused=self._use_apple10_force_fused,
+                allow_kv_sketch=(rope_trig is None and int(rope_offset_delta) == 0),
             )
             if use_quarot:
                 # CRITICAL ALGEBRAIC INVARIANT: invert V FWHT-64 BEFORE elementwise `fused_sigmoid_attn_gate`!
@@ -1700,6 +1831,80 @@ class PermutedTiedEmbedding(nn.Module):
         return mx.matmul(x, w.T)
 
 
+def _project_cold_lm_head(cold: ColdLMHead, h: mx.array) -> mx.array:
+    """Project `h` (*lead, D) through disk-backed `ColdLMHead` in bounded tiles (`wired_bytes=0`)."""
+    orig_shape = tuple(int(d) for d in h.shape)
+    h_bf16 = h.astype(mx.bfloat16)
+    h_2d = h_bf16.reshape(-1, orig_shape[-1])
+    n_rows = int(h_2d.shape[0])
+    if n_rows == 0:
+        return mx.zeros((*orig_shape[:-1], cold.size), dtype=mx.bfloat16)
+    tiles: list[mx.array] = []
+    for start in range(0, cold.size, _COLD_LM_HEAD_TILE_ROWS):
+        tile = cold.rows(slice(start, start + _COLD_LM_HEAD_TILE_ROWS))
+        if tile.spec is not None:
+            if tile.scales is not None and tile.scales.dtype != mx.bfloat16:
+                tile.scales = tile.scales.astype(mx.bfloat16)
+            if tile.biases is not None and tile.biases.dtype != mx.bfloat16:
+                tile.biases = tile.biases.astype(mx.bfloat16)
+        elif tile.weight.dtype != mx.bfloat16:
+            tile.weight = tile.weight.astype(mx.bfloat16)
+        if tile.bias is not None and tile.bias.dtype != mx.bfloat16:
+            tile.bias = tile.bias.astype(mx.bfloat16)
+        if n_rows == 1:
+            y = tile.exact_row(h_2d[0]).reshape(1, -1)
+        else:
+            y = tile(h_2d)
+        mx.eval(y)  # guard: allow-eval
+        tiles.append(y)
+    return mx.concatenate(tiles, axis=-1).reshape(*orig_shape[:-1], cold.size)
+
+
+def _try_open_cold_lm_head(
+    lm_head_sources: Mapping[str, tuple[str, str]],
+    *,
+    hidden: int,
+    vocab_sz: int,
+    raw_cfg: Mapping[str, Any],
+) -> ColdLMHead | None:
+    """Open a zero-wired-RAM `ColdLMHead` from safetensor shard headers if format is supported."""
+    if "weight" not in lm_head_sources:
+        return None
+    q_cfg = raw_cfg.get("quantization")
+    q_mode = str(q_cfg.get("mode", "affine")) if isinstance(q_cfg, Mapping) else "affine"
+    if "scales" in lm_head_sources and q_mode != "affine":
+        return None
+    cold: ColdLMHead | None = None
+    try:
+        cold = ColdLMHead(lm_head_sources, vocab_sz, spec=None)
+        w_t = cold._tensors["weight"]
+        if len(w_t.shape) != 2 or int(w_t.shape[0]) < vocab_sz:
+            cold.close()
+            return None
+        if "scales" in cold._tensors:
+            sc_t = cold._tensors["scales"]
+            if (
+                len(sc_t.shape) != 2
+                or int(sc_t.shape[0]) < vocab_sz
+                or int(sc_t.shape[1]) <= 0
+                or hidden % int(sc_t.shape[1]) != 0
+                or (int(w_t.shape[1]) * 32) % hidden != 0
+            ):
+                cold.close()
+                return None
+            gs = hidden // int(sc_t.shape[1])
+            bits = (int(w_t.shape[1]) * 32) // hidden
+            cold.spec = {"group_size": gs, "bits": bits, "mode": q_mode}
+        elif int(w_t.shape[1]) != hidden:
+            cold.close()
+            return None
+        return cold
+    except (ValueError, KeyError, OSError):
+        if cold is not None:
+            cold.close()
+        return None
+
+
 class FastQwen3Model(nn.Module):
     """Self-contained MLX `Qwen3.5` / `Qwen3.6` causal LM with header-filtered shard loading & `lora_accel`."""
 
@@ -1714,6 +1919,7 @@ class FastQwen3Model(nn.Module):
         quantize_bf16_bits: int | None = None,
         quantize_group_size: int = 64,
         model_dir: Path | None = None,
+        cold_lm_head: ColdLMHead | None = None,
         enable_mpp_linear: bool | None = None,
         mpp_w8a8: bool | None = None,
         apple10_nax: bool | None = None,
@@ -1771,8 +1977,35 @@ class FastQwen3Model(nn.Module):
         nw = weights["model.norm.weight"].astype(mx.float32)
         self.norm.weight = (nw + 1.0 if norm_add_one else nw).astype(mx.bfloat16)
 
-        self._cold_lm_head: nn.Module | None = None
-        if not cfg.tie_word_embeddings and "lm_head.weight" in weights:
+        self._cold_lm_head: nn.Module | ColdLMHead | None = None
+        if (
+            not cfg.tie_word_embeddings
+            and cold_lm_head is not None
+            and vocab_remap is not None
+            and vocab_remap.vocab_size < vocab_sz
+        ):
+            self._cold_lm_head = cold_lm_head
+            sub_rows = cold_lm_head.rows(vocab_remap.new_to_old)
+            if sub_rows.spec is not None:
+                sub = nn.QuantizedLinear(
+                    hidden,
+                    vocab_remap.vocab_size,
+                    bias=False,
+                    group_size=int(sub_rows.spec["group_size"]),
+                    bits=int(sub_rows.spec["bits"]),
+                    mode=str(sub_rows.spec.get("mode", "affine")),
+                )
+                sub.weight = sub_rows.weight
+                if sub_rows.scales is not None:
+                    sub.scales = sub_rows.scales.astype(mx.bfloat16)
+                if sub_rows.biases is not None:
+                    sub.biases = sub_rows.biases.astype(mx.bfloat16)
+                self.lm_head: Any = sub
+            else:
+                sub_d = nn.Linear(hidden, vocab_remap.vocab_size, bias=False)
+                sub_d.weight = sub_rows.weight.astype(mx.bfloat16)
+                self.lm_head = sub_d
+        elif not cfg.tie_word_embeddings and "lm_head.weight" in weights:
             full_head = build_linear_from_weights(
                 weights, "lm_head", hidden, vocab_sz,
                 quantize_bf16_bits=quantize_bf16_bits, quantize_group_size=quantize_group_size,
@@ -1789,7 +2022,7 @@ class FastQwen3Model(nn.Module):
                     sub.scales = mx.take(full_head.scales, idx_arr, axis=0)
                     if getattr(full_head, "biases", None) is not None:
                         sub.biases = mx.take(full_head.biases, idx_arr, axis=0)
-                    self.lm_head: Any = sub
+                    self.lm_head = sub
                 else:
                     sub_d = nn.Linear(hidden, vocab_remap.vocab_size, bias=False)
                     sub_d.weight = mx.take(full_head.weight, idx_arr, axis=0)
@@ -1833,6 +2066,22 @@ class FastQwen3Model(nn.Module):
         st = getattr(self, "_mpp_state", None)
         return int(st.clear()) if st is not None else 0
 
+    def close(self) -> None:
+        """Release packed MPP caches and close any disk-backed `ColdLMHead` mmap handles."""
+        self.clear_mpp_packed_weights()
+        cold = getattr(self, "_cold_lm_head", None)
+        if isinstance(cold, ColdLMHead):
+            cold.close()
+            self._cold_lm_head = None
+
+    def __del__(self) -> None:
+        try:
+            cold = getattr(self, "_cold_lm_head", None)
+            if isinstance(cold, ColdLMHead):
+                cold.close()
+        except Exception:
+            pass
+
     def mpp_linear_stats(self) -> dict[str, Any]:
         """Return Apple10 NAX prefill MPP activation & lazy-pack telemetry."""
         st = getattr(self, "_mpp_state", None)
@@ -1856,6 +2105,21 @@ class FastQwen3Model(nn.Module):
             return int(self.lm_head.weight.shape[0])
         return int(self.cfg.vocab_size)
 
+    def _kv_sketch_rope_profile(self) -> RoPEProfile:
+        head_dim = int(self.cfg.head_dim)
+        rope_dims = max(2, min(head_dim, int(self.cfg.rot_dims)))
+        if rope_dims % 2 != 0:
+            rope_dims -= 1
+        theta = float(self.cfg.rope_theta)
+        if head_dim == 256 and rope_dims == 64 and theta == 10_000_000.0:
+            return ROPE_QWEN35_D256
+        return RoPEProfile(
+            name=f"qwen3_d{head_dim}_r{rope_dims}",
+            head_dim=head_dim,
+            rope_dims=rope_dims,
+            theta=theta,
+        )
+
     def make_cache(
         self,
         *,
@@ -1863,16 +2127,30 @@ class FastQwen3Model(nn.Module):
         kv_i8: bool | str = False,
         gdn_state_mode: str | None = "auto",
         batch_size: int = 1,
+        kv_sketch_k: int | None = None,
+        kv_sketch_min_len: int = 16384,
+        kv_sketch_n_sinks: int = 16,
+        kv_sketch_n_local: int = 128,
     ) -> list[DeltaSlotCache | GrowingKVCache]:
         resolved_gdn = resolve_gdn_state_mode(
             gdn_state_mode,
             batch_size=int(batch_size),
             head_k_dim=int(self.cfg.linear_key_head_dim),
         )
+        eff_sketch_k = kv_sketch_k if int(batch_size) == 1 else None
+        sketch_profile = self._kv_sketch_rope_profile() if eff_sketch_k is not None else ROPE_QWEN35_D256
         return [
             DeltaSlotCache(state_mode=gdn_layer_state_mode(resolved_gdn, layer_idx))
             if layer.is_linear
-            else GrowingKVCache(step=kv_step, kv_i8=kv_i8)
+            else GrowingKVCache(
+                step=kv_step,
+                kv_i8=kv_i8,
+                kv_sketch_k=eff_sketch_k,
+                kv_sketch_min_len=kv_sketch_min_len,
+                kv_sketch_n_sinks=kv_sketch_n_sinks,
+                kv_sketch_n_local=kv_sketch_n_local,
+                kv_sketch_profile=sketch_profile,
+            )
             for layer_idx, layer in enumerate(self.layers)
         ]
 
@@ -1962,6 +2240,8 @@ class FastQwen3Model(nn.Module):
             return self.embed_tokens.as_linear(h, full_vocab=full_vocab)
         if full_vocab:
             if self._cold_lm_head is not None:
+                if isinstance(self._cold_lm_head, ColdLMHead):
+                    return _project_cold_lm_head(self._cold_lm_head, h)
                 return self._cold_lm_head(h)
             if self.cfg.tie_word_embeddings:
                 if isinstance(self.embed_tokens, nn.QuantizedEmbedding):
@@ -1988,6 +2268,27 @@ class FastQwen3Model(nn.Module):
             proj = self.embed_tokens
 
         tids = token_ids.astype(mx.int32)
+        if isinstance(proj, ColdLMHead):
+            tids_np = np.asarray(tids, dtype=np.int64).reshape(-1)
+            sub = proj.rows(tids_np)
+            if sub.spec is not None:
+                s_sub = sub.scales.astype(mx.bfloat16) if sub.scales is not None else None
+                b_sub = sub.biases.astype(mx.bfloat16) if sub.biases is not None else None
+                w_f32 = mx.dequantize(
+                    sub.weight,
+                    s_sub,
+                    b_sub,
+                    group_size=int(sub.spec["group_size"]),
+                    bits=int(sub.spec["bits"]),
+                    mode=str(sub.spec.get("mode", "affine")),
+                    dtype=mx.float32,
+                )
+            else:
+                w_f32 = sub.weight.astype(mx.bfloat16).astype(mx.float32)
+            out = mx.matmul(h.astype(mx.float32), w_f32.T)
+            if sub.bias is not None:
+                out = out + sub.bias.astype(mx.float32)
+            return out
         if isinstance(proj, PermutedTiedEmbedding):
             tids = mx.take(proj.old_to_perm_mx, tids, axis=0)
         if isinstance(proj, (nn.QuantizedLinear, nn.QuantizedEmbedding)) or (
@@ -2205,6 +2506,7 @@ class FastQwen3Model(nn.Module):
         enable_mpp_linear: bool | None = None,
         mpp_w8a8: bool | None = None,
         apple10_nax: bool | None = None,
+        use_cold_lm_head: bool = True,
     ) -> tuple[FastQwen3Model, dict[str, mx.array]]:
         """Stream-load Qwen3.5/3.6 shards skipping `vision_tower`/`visual` shards via header inspection."""
         mdir = Path(model_dir).expanduser().resolve()
@@ -2240,58 +2542,95 @@ class FastQwen3Model(nn.Module):
         mtp_weights: dict[str, mx.array] = {}
         raw_keys_seen: list[str] = []
 
+        shard_headers: list[tuple[str, set[str]]] = []
+        lm_head_sources: dict[str, tuple[str, str]] = {}
         for sp in shards:
             hdr_keys = inspect_safetensor_header_keys(sp)
-            useful = [k for k in hdr_keys if normalize_qwen3_weight_key(k) is not None]
-            if not useful:
-                continue
-            raw_keys_seen.extend(useful)
-            loaded: dict[str, mx.array] = mx.load(sp)  # type: ignore[assignment]
-            for rk, tensor in loaded.items():
+            shard_headers.append((sp, hdr_keys))
+            for rk in hdr_keys:
                 nk = normalize_qwen3_weight_key(rk)
-                if nk is None:
-                    continue
-                if nk.startswith("mtp."):
-                    if load_mtp_tensors:
-                        mtp_weights[nk] = tensor
-                else:
-                    norm_weights[nk] = tensor
-            del loaded
-            mx.clear_cache()
+                if nk in ("lm_head.weight", "lm_head.scales", "lm_head.biases"):
+                    lm_head_sources[nk.split(".", 1)[1]] = (sp, rk)
 
-        eff_mtp_rel = cfg.mtp_file or ("optiq/mtp.safetensors" if (mdir / "optiq" / "mtp.safetensors").is_file() else None)
-        if load_mtp_tensors and eff_mtp_rel:
-            mtp_p = mdir / eff_mtp_rel
-            if mtp_p.is_file():
-                extra_mtp: dict[str, mx.array] = mx.load(str(mtp_p))  # type: ignore[assignment]
-                for rk, tensor in extra_mtp.items():
+        cold_lm_head: ColdLMHead | None = None
+        if (
+            use_cold_lm_head
+            and vocab_remap is not None
+            and vocab_remap.vocab_size < cfg.vocab_size
+            and not cfg.tie_word_embeddings
+            and (quantize_bf16_bits is None or "scales" in lm_head_sources)
+        ):
+            cold_lm_head = _try_open_cold_lm_head(
+                lm_head_sources,
+                hidden=int(cfg.hidden_size),
+                vocab_sz=int(cfg.vocab_size),
+                raw_cfg=raw_cfg,
+            )
+
+        try:
+            for sp, hdr_keys in shard_headers:
+                useful = [
+                    k
+                    for k in hdr_keys
+                    if (nk := normalize_qwen3_weight_key(k)) is not None
+                    and not (cold_lm_head is not None and nk.startswith("lm_head."))
+                ]
+                if not useful:
+                    continue
+                raw_keys_seen.extend(useful)
+                loaded: dict[str, mx.array] = mx.load(sp)  # type: ignore[assignment]
+                for rk, tensor in loaded.items():
                     nk = normalize_qwen3_weight_key(rk)
-                    if nk is not None and nk.startswith("mtp."):
-                        mtp_weights[nk] = tensor
-                    elif rk.startswith("layers.") or rk in ("fc.weight", "fc.scales", "fc.biases", "norm.weight", "pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight"):
-                        mtp_weights["mtp." + rk] = tensor
-                del extra_mtp
+                    if nk is None:
+                        continue
+                    if cold_lm_head is not None and nk.startswith("lm_head."):
+                        continue
+                    if nk.startswith("mtp."):
+                        if load_mtp_tensors:
+                            mtp_weights[nk] = tensor
+                    else:
+                        norm_weights[nk] = tensor
+                del loaded
                 mx.clear_cache()
 
-        sample_nw = norm_weights.get("model.layers.0.post_attention_layernorm.weight")
-        if sample_nw is None:
-            sample_nw = norm_weights.get("model.layers.0.input_layernorm.weight")
-        if sample_nw is None:
-            sample_nw = norm_weights["model.norm.weight"]
-        norm_add_one = detect_rmsnorm_add_one(raw_keys_seen, sample_nw)
-        model = cls(
-            cfg,
-            norm_weights,
-            norm_add_one=norm_add_one,
-            vocab_remap=vocab_remap,
-            enable_fusion=enable_fusion,
-            quantize_bf16_bits=quantize_bf16_bits,
-            quantize_group_size=quantize_group_size,
-            model_dir=mdir,
-            enable_mpp_linear=enable_mpp_linear,
-            mpp_w8a8=mpp_w8a8,
-            apple10_nax=apple10_nax,
-        )
+            eff_mtp_rel = cfg.mtp_file or ("optiq/mtp.safetensors" if (mdir / "optiq" / "mtp.safetensors").is_file() else None)
+            if load_mtp_tensors and eff_mtp_rel:
+                mtp_p = mdir / eff_mtp_rel
+                if mtp_p.is_file():
+                    extra_mtp: dict[str, mx.array] = mx.load(str(mtp_p))  # type: ignore[assignment]
+                    for rk, tensor in extra_mtp.items():
+                        nk = normalize_qwen3_weight_key(rk)
+                        if nk is not None and nk.startswith("mtp."):
+                            mtp_weights[nk] = tensor
+                        elif rk.startswith("layers.") or rk in ("fc.weight", "fc.scales", "fc.biases", "norm.weight", "pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight"):
+                            mtp_weights["mtp." + rk] = tensor
+                    del extra_mtp
+                    mx.clear_cache()
+
+            sample_nw = norm_weights.get("model.layers.0.post_attention_layernorm.weight")
+            if sample_nw is None:
+                sample_nw = norm_weights.get("model.layers.0.input_layernorm.weight")
+            if sample_nw is None:
+                sample_nw = norm_weights["model.norm.weight"]
+            norm_add_one = detect_rmsnorm_add_one(raw_keys_seen, sample_nw)
+            model = cls(
+                cfg,
+                norm_weights,
+                norm_add_one=norm_add_one,
+                vocab_remap=vocab_remap,
+                enable_fusion=enable_fusion,
+                quantize_bf16_bits=quantize_bf16_bits,
+                quantize_group_size=quantize_group_size,
+                model_dir=mdir,
+                cold_lm_head=cold_lm_head,
+                enable_mpp_linear=enable_mpp_linear,
+                mpp_w8a8=mpp_w8a8,
+                apple10_nax=apple10_nax,
+            )
+        except BaseException:
+            if cold_lm_head is not None:
+                cold_lm_head.close()
+            raise
         del norm_weights
         gc.collect()
         mx.clear_cache()
