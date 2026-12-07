@@ -15,9 +15,15 @@ discovered in Track [H1] (``fs-n899`` / Paper #4 ``research/04-where-optimal-lat
 Key components (100% pure-NumPy at import time; zero MLX import on CPU):
   1. Exact ``GF(32)`` generator matrices, coset tables, and integer membership predicate
      (``rm25_generator_matrix``, ``ebch_coset_generators``, ``l5_coset_table``, ``is_in_l5_int``).
-  2. 100%-certified SIMD-pruned exact CVP for both unbounded ``L_k`` (``nearest_l5``,
+  2. Zero-65k-table pure-NumPy CPU CVP decoders for both unbounded ``L_k`` (``nearest_l5``,
      ``nearest_bw32``) and box-bounded ``L_k cap [0, 2^R)^32`` (``nearest_l5_bounded``,
-     ``R in {3, 4, 5}``) with zero uncertified fallbacks.
+     ``R in {3, 4, 5}``):
+       - Default ``mode="exact"``: 100%-certified exact CVP via the decoupled 8x8 quarter-FHT
+         ``RM(2,5)`` decomposition (8 quartets of 8-pt FHTs + XOR-permutation bounds + exact
+         ``D_32`` parity-aware float64 refinement).
+       - Optional ``mode="fast"``: exact-bound-pruned 2-level Plotkin-Dumer ``B2_4x2`` (``L=8``)
+         soft decoder across all ``2^k`` cosets with exact ``D_32`` parity and ``<= 0.0001 dB``
+         SQNR loss.
   3. Zero-SRAM lossless algebraic bit-packing & unpacking (``pack_l5_codes``, ``unpack_l5_codes``)
      via the exact bijection ``p_i = h + 2*(c ^ u_m)_i + 4*z_i`` with 1-bit parity recovery:
        - ``R = 3``: ``53`` bits/32D vec = ``1.65625`` bpw (``48`` bits = ``1.500`` bpw for ``BW_32``)
@@ -39,6 +45,7 @@ L5_DIM: int = 32
 L5_GROUP_SIZE: int = 64
 L5_MAX_LEVEL: int = 5
 L5_VALID_BOX_BITS: tuple[int, ...] = (3, 4, 5)
+_L5_VALID_MODES: tuple[str, ...] = ("exact", "fast")
 
 # Empirically calibrated Sabin-Gray radial alpha grids for unit-RMS Gaussian / post-FWHT weights.
 DEFAULT_L5_ALPHA_GRID_R3: tuple[float, ...] = (1.60, 1.85, 2.10, 2.35, 2.60, 2.85)
@@ -59,7 +66,10 @@ _EBCH_U_GENS_CACHE: np.ndarray | None = None
 _COSET_TABLE_CACHE: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
 _H32_NP_CACHE: np.ndarray | None = None
 _H64_NP_CACHE: np.ndarray | None = None
+_ALGEBRA_TABLES_CACHE: dict[str, np.ndarray] | None = None
 _POPCOUNT_LUT8: np.ndarray = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
+_IDX32_U32: np.ndarray = np.arange(L5_DIM, dtype=np.uint32)
+_ANF_BIT_POS: tuple[int, ...] = (0, 1, 2, 4, 8, 16, 3, 5, 9, 17, 6, 10, 18, 12, 20, 24)
 
 
 def _gf32_mul(a: int, b: int) -> int:
@@ -107,6 +117,12 @@ def _validate_box_bits(box_bits: int) -> int:
     if r not in L5_VALID_BOX_BITS:
         raise ValueError(f"Expected box_bits in {L5_VALID_BOX_BITS}, got {box_bits}")
     return r
+
+
+def _validate_mode(mode: str) -> str:
+    if mode not in _L5_VALID_MODES:
+        raise ValueError(f"Expected mode in {_L5_VALID_MODES}, got {mode!r}")
+    return mode
 
 
 def _bitmask_parity_u32(mask: np.ndarray) -> np.ndarray:
@@ -312,33 +328,328 @@ def is_in_l5_int(pts: np.ndarray, *, k_level: int = L5_MAX_LEVEL) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# 2. 100%-Certified SIMD-Pruned Exact CVP Core (Unbounded & Box-Bounded)
+# 2. Zero-65k-LUT Pure-NumPy CVP Core (Exact 8x8 Quarter-FHT & Fast B2_4x2)
 # ---------------------------------------------------------------------------
 
 
-def _decode_half_cosets_exact(
-    y_half: np.ndarray,
-    *,
-    k_level: int,
-    z_max: int | None,
-    cur_best_d2: np.ndarray,
-    cur_best_z: np.ndarray,
-    cur_best_m: np.ndarray,
-    cur_best_a: np.ndarray,
-    cur_best_h: np.ndarray,
-    half_val: int,
-) -> int:
-    """100%-certified exact CVP across all ``2^k_level`` cosets for one half ``h in {0, 1}``.
+def _build_sylvester_hadamard(n: int, dtype: np.dtype | type) -> np.ndarray:
+    h = np.array([[1.0]], dtype=dtype)
+    while h.shape[0] < n:
+        h = np.block([[h, h], [h, -h]])
+    return h
 
-    Updates ``cur_best_*`` in place whenever a strictly closer lattice point is found.
-    Returns count of uncertified fallbacks (always ``0`` — every surviving candidate within
-    the rigorous float32 error cushion is evaluated in exact float64).
+
+def _get_algebra_tables() -> dict[str, np.ndarray]:
+    """Lazily construct tiny (< 16 KB total) algebraic tables for 8x8 QFHT & Plotkin-Dumer.
+
+    Avoids allocating the 10+ MB 65,536-row ``RM(2,5)`` codebook table on all hot paths.
     """
-    b_dim = y_half.shape[0]
-    cw_bin, cw_pm_f32, cw_masks = _rm25_codebooks()
-    u_bin, u_masks, _, p_bits = l5_coset_table(k_level)
+    global _ALGEBRA_TABLES_CACHE
+    if _ALGEBRA_TABLES_CACHE is not None:
+        return _ALGEBRA_TABLES_CACHE
 
-    # Coordinate-wise optimal z_tilde for b_i = 0 (grid 4*z) and b_i = 1 (grid 2 + 4*z).
+    g25 = rm25_generator_matrix()
+    idx16 = np.arange(16, dtype=np.uint32)
+    idx8 = np.arange(8, dtype=np.uint32)
+    perm8 = (idx8[:, None] ^ idx8[None, :]).astype(np.intp)
+
+    lin16 = np.array([int(np.sum(((idx16 >> b) & 1) << idx16)) for b in range(4)], dtype=np.uint32)
+    lin8 = np.array([int(np.sum(((idx8 >> b) & 1) << idx8)) for b in range(3)], dtype=np.uint32)
+
+    # RM(1,4) masks: interleaved idx = (k << 1) | a0 (Plotkin) and contiguous a0*16 + k (8x8 QFHT)
+    rm14_mask_inter = np.zeros(32, dtype=np.uint32)
+    for idx in range(32):
+        a0 = idx & 1
+        k = idx >> 1
+        m16 = 0xFFFF if a0 else 0
+        for b in range(4):
+            if (k >> b) & 1:
+                m16 ^= int(lin16[b])
+        rm14_mask_inter[idx] = m16
+
+    rm14_mask_contig = np.zeros(32, dtype=np.uint32)
+    for a0 in range(2):
+        for k in range(16):
+            rm14_mask_contig[a0 * 16 + k] = rm14_mask_inter[(k << 1) | a0]
+
+    # RM(1,3) masks: interleaved idx = (k << 1) | a0
+    rm13_mask = np.zeros(16, dtype=np.uint8)
+    for idx in range(16):
+        a0 = idx & 1
+        k = idx >> 1
+        m8 = 0xFF if a0 else 0
+        for b in range(3):
+            if (k >> b) & 1:
+                m8 ^= int(lin8[b])
+        rm13_mask[idx] = m8
+
+    # Quadratic decomposition: q_top = rows (6, 7, 10) on 8 coords, q_x3 = rows (8, 11, 13) on 16 coords
+    q_top_mask8 = np.zeros(8, dtype=np.uint32)
+    q_top_sgn8_f64 = np.ones((8, 8), dtype=np.float64)
+    for qt in range(8):
+        m8 = 0
+        for b_i, r_id in enumerate((6, 7, 10)):
+            if (qt >> b_i) & 1:
+                m8 ^= int(np.sum(g25[r_id, :8].astype(np.uint32) << idx8))
+        q_top_mask8[qt] = m8
+        q_top_sgn8_f64[qt] = np.where(((m8 >> idx8) & 1) == 1, -1.0, 1.0)
+    q_top_sgn8_f32 = q_top_sgn8_f64.astype(np.float32)
+
+    q_x3_mask16 = np.zeros(8, dtype=np.uint32)
+    for qx in range(8):
+        m16 = 0
+        for b_i, r_id in enumerate((8, 11, 13)):
+            if (qx >> b_i) & 1:
+                m16 ^= int(np.sum(g25[r_id, :16].astype(np.uint32) << idx16))
+        q_x3_mask16[qx] = m16
+
+    q_base16 = (
+        (q_top_mask8[:, None] | (q_top_mask8[:, None] << np.uint32(8))) ^ q_x3_mask16[None, :]
+    ).astype(np.uint32)
+
+    h8_f32 = _build_sylvester_hadamard(8, np.float32)
+    h8_f64 = _build_sylvester_hadamard(8, np.float64)
+    h16_f32 = _build_sylvester_hadamard(16, np.float32)
+
+    # Fused (64, 8) SoA transform: (T_SOA @ X(8, 4*BM)).reshape(8_r, 8_qt, 4_q, BM)
+    t_soa_f32 = np.ascontiguousarray(
+        (h8_f32[:, None, :] * q_top_sgn8_f32[None, :, :]).reshape(64, 8)
+    )
+    t_soa_f64 = np.ascontiguousarray(
+        (h8_f64[:, None, :] * q_top_sgn8_f64[None, :, :]).reshape(64, 8)
+    )
+
+    # Tiny 256-byte LUTs mapping 16-bit mu_half -> 5-bit linear parity mask lam5 = (lam_k << 1) | lam_0
+    mu_lo8_to_lam5 = np.zeros(256, dtype=np.uint8)
+    mu_hi8_to_lam5 = np.zeros(256, dtype=np.uint8)
+    for val in range(256):
+        l0 = val.bit_count() & 1
+        lk_lo = (
+            (((val & 0xAA).bit_count() & 1) << 0)
+            | (((val & 0xCC).bit_count() & 1) << 1)
+            | (((val & 0xF0).bit_count() & 1) << 2)
+        )
+        mu_lo8_to_lam5[val] = (lk_lo << 1) | l0
+        mu_hi8_to_lam5[val] = ((lk_lo | (l0 << 3)) << 1) | l0
+
+    # (32, 32) uint8 parity LUT for contiguous RM(1,4) indexing (a0*16 + k)
+    rm14_par_lut = np.zeros((32, 32), dtype=np.uint8)
+    for lam5 in range(32):
+        lam0 = lam5 & 1
+        lam_k = lam5 >> 1
+        for a0 in range(2):
+            for k in range(16):
+                rm14_par_lut[lam5, a0 * 16 + k] = ((k & lam_k).bit_count() ^ (a0 & lam0)) & 1
+
+    u_bin_5, _, _, _ = l5_coset_table(L5_MAX_LEVEL)
+    u_sgn_f64 = np.ascontiguousarray(np.where(u_bin_5 == 1, -1.0, 1.0).astype(np.float64))
+    u_sgn_t_f64 = np.ascontiguousarray(u_sgn_f64.T)
+    u_sgn_t_f32 = np.ascontiguousarray(u_sgn_t_f64.astype(np.float32))
+
+    tables: dict[str, np.ndarray] = {
+        "perm8": perm8,
+        "rm14_mask_inter": rm14_mask_inter,
+        "rm14_mask_contig": rm14_mask_contig,
+        "rm13_mask": rm13_mask,
+        "q_top_sgn8_f64": q_top_sgn8_f64,
+        "q_base16": q_base16,
+        "h8_f32": h8_f32,
+        "h8_f64": h8_f64,
+        "h16_f32": h16_f32,
+        "t_soa_f32": t_soa_f32,
+        "t_soa_f64": t_soa_f64,
+        "mu_lo8_to_lam5": mu_lo8_to_lam5,
+        "mu_hi8_to_lam5": mu_hi8_to_lam5,
+        "rm14_par_lut": rm14_par_lut,
+        "u_sgn_f64": u_sgn_f64,
+        "u_sgn_t_f64": u_sgn_t_f64,
+        "u_sgn_t_f32": u_sgn_t_f32,
+    }
+    for arr in tables.values():
+        arr.setflags(write=False)
+    _ALGEBRA_TABLES_CACHE = tables
+    return tables
+
+
+def _c_mask_to_rm_msg(c_mask: np.ndarray) -> np.ndarray:
+    """Canonical 16-bit ``RM(2,5)`` message extraction via 5-stage bitwise Mobius (ANF) transform."""
+    anf = np.asarray(c_mask, dtype=np.uint32).copy()
+    anf ^= (anf & np.uint32(0x55555555)) << np.uint32(1)
+    anf ^= (anf & np.uint32(0x33333333)) << np.uint32(2)
+    anf ^= (anf & np.uint32(0x0F0F0F0F)) << np.uint32(4)
+    anf ^= (anf & np.uint32(0x00FF00FF)) << np.uint32(8)
+    anf ^= (anf & np.uint32(0x0000FFFF)) << np.uint32(16)
+    msg = np.zeros_like(anf, dtype=np.uint32)
+    for out_bit, anf_bit in enumerate(_ANF_BIT_POS):
+        msg |= ((anf >> np.uint32(anf_bit)) & np.uint32(1)) << np.uint32(out_bit)
+    return msg.astype(np.uint16)
+
+
+def _minsum_f32(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Exact Plotkin min-sum combiner: ``sign(a * b) * min(|a|, |b|)``."""
+    return np.copysign(np.minimum(np.abs(a), np.abs(b)), a * b)
+
+
+def _top1_8_u8(af: np.ndarray) -> np.ndarray:
+    """Vectorized 3-stage binary tournament argmax along axis 0 for shape ``(8, N)``."""
+    a0, a1, a2, a3, a4, a5, a6, a7 = af
+    c01 = a1 > a0
+    w01 = np.where(c01, a1, a0)
+    i01 = np.where(c01, np.uint8(1), np.uint8(0))
+    c23 = a3 > a2
+    w23 = np.where(c23, a3, a2)
+    i23 = np.where(c23, np.uint8(3), np.uint8(2))
+    c45 = a5 > a4
+    w45 = np.where(c45, a5, a4)
+    i45 = np.where(c45, np.uint8(5), np.uint8(4))
+    c67 = a7 > a6
+    w67 = np.where(c67, a7, a6)
+    i67 = np.where(c67, np.uint8(7), np.uint8(6))
+    c03 = w23 > w01
+    w03 = np.where(c03, w23, w01)
+    i03 = np.where(c03, i23, i01)
+    c47 = w67 > w45
+    w47 = np.where(c47, w67, w45)
+    i47 = np.where(c47, i67, i45)
+    return np.where(w47 > w03, i47, i03)
+
+
+def _top2_8_u8(af: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized 3-stage binary tournament top-2 indices along axis 0 for shape ``(8, N)``."""
+    a0, a1, a2, a3, a4, a5, a6, a7 = af
+    c01 = a1 > a0
+    w01 = np.where(c01, a1, a0)
+    l01 = np.where(c01, a0, a1)
+    iw01 = np.where(c01, np.uint8(1), np.uint8(0))
+    il01 = np.where(c01, np.uint8(0), np.uint8(1))
+    c23 = a3 > a2
+    w23 = np.where(c23, a3, a2)
+    l23 = np.where(c23, a2, a3)
+    iw23 = np.where(c23, np.uint8(3), np.uint8(2))
+    il23 = np.where(c23, np.uint8(2), np.uint8(3))
+    c45 = a5 > a4
+    w45 = np.where(c45, a5, a4)
+    l45 = np.where(c45, a4, a5)
+    iw45 = np.where(c45, np.uint8(5), np.uint8(4))
+    il45 = np.where(c45, np.uint8(4), np.uint8(5))
+    c67 = a7 > a6
+    w67 = np.where(c67, a7, a6)
+    l67 = np.where(c67, a6, a7)
+    iw67 = np.where(c67, np.uint8(7), np.uint8(6))
+    il67 = np.where(c67, np.uint8(6), np.uint8(7))
+
+    c03 = w23 > w01
+    w03 = np.where(c03, w23, w01)
+    iw03 = np.where(c03, iw23, iw01)
+    c1 = np.where(c03, w01, w23)
+    ic1 = np.where(c03, iw01, iw23)
+    c2 = np.where(c03, l23, l01)
+    ic2 = np.where(c03, il23, il01)
+    cb = c2 > c1
+    s03 = np.where(cb, c2, c1)
+    is03 = np.where(cb, ic2, ic1)
+
+    c47 = w67 > w45
+    w47 = np.where(c47, w67, w45)
+    iw47 = np.where(c47, iw67, iw45)
+    c1 = np.where(c47, w45, w67)
+    ic1 = np.where(c47, iw45, iw67)
+    c2 = np.where(c47, l67, l45)
+    ic2 = np.where(c47, il67, il45)
+    cb = c2 > c1
+    s47 = np.where(cb, c2, c1)
+    is47 = np.where(cb, ic2, ic1)
+
+    c07 = w47 > w03
+    k0 = np.where(c07, iw47, iw03)
+    c1 = np.where(c07, w03, w47)
+    ic1 = np.where(c07, iw03, iw47)
+    c2 = np.where(c07, s47, s03)
+    ic2 = np.where(c07, is47, is03)
+    k1 = np.where(c2 > c1, ic2, ic1)
+    return k0, k1
+
+
+def _top1_16_u8(af: np.ndarray) -> np.ndarray:
+    """Vectorized 4-stage binary tournament argmax along axis 0 for shape ``(16, N)``."""
+    c = af[1::2] > af[0::2]
+    w = np.where(c, af[1::2], af[0::2])
+    idx_hi = _top1_8_u8(w)
+    ar = np.arange(af.shape[1])
+    lsb = c[idx_hi, ar].astype(np.uint8)
+    return (idx_hi << np.uint8(1)) | lsb
+
+
+def _fold_l1_xor(dL: np.ndarray, dR: np.ndarray, vid1: np.ndarray) -> np.ndarray:
+    """Direct-bit IEEE-754 sign-XOR Plotkin L1 fold ``dL + RM(1,4)_sgn(vid1) * dR``."""
+    v = vid1.astype(np.uint32)
+    p0 = (v & np.uint32(1)) << np.uint32(31)
+    sk0 = ((v >> np.uint32(1)) & np.uint32(1)) << np.uint32(31)
+    sk1 = ((v >> np.uint32(2)) & np.uint32(1)) << np.uint32(31)
+    sk2 = ((v >> np.uint32(3)) & np.uint32(1)) << np.uint32(31)
+    sk3 = ((v >> np.uint32(4)) & np.uint32(1)) << np.uint32(31)
+
+    p1 = p0 ^ sk0
+    p2 = p0 ^ sk1
+    p3 = p1 ^ sk1
+    p4 = p0 ^ sk2
+    p5 = p1 ^ sk2
+    p6 = p2 ^ sk2
+    p7 = p3 ^ sk2
+
+    ub = np.ascontiguousarray(dR).view(np.uint32)
+    out = np.empty_like(dL)
+    ps_lo = (p0, p1, p2, p3, p4, p5, p6, p7)
+    for idx in range(8):
+        pi = ps_lo[idx]
+        out[idx] = dL[idx] + (ub[idx] ^ pi).view(np.float32)
+        out[idx + 8] = dL[idx + 8] + (ub[idx + 8] ^ pi ^ sk3).view(np.float32)
+    return out
+
+
+def _fold_l2_xor(duL: np.ndarray, duR: np.ndarray, vid2: np.ndarray) -> np.ndarray:
+    """Direct-bit IEEE-754 sign-XOR Plotkin L2 fold ``duL + RM(1,3)_sgn(vid2) * duR``."""
+    v = vid2.astype(np.uint32)
+    p0 = (v & np.uint32(1)) << np.uint32(31)
+    sk0 = ((v >> np.uint32(1)) & np.uint32(1)) << np.uint32(31)
+    sk1 = ((v >> np.uint32(2)) & np.uint32(1)) << np.uint32(31)
+    sk2 = ((v >> np.uint32(3)) & np.uint32(1)) << np.uint32(31)
+
+    p1 = p0 ^ sk0
+    p2 = p0 ^ sk1
+    p3 = p1 ^ sk1
+
+    ub = np.ascontiguousarray(duR).view(np.uint32)
+    out = np.empty_like(duL)
+    ps = (p0, p1, p2, p3)
+    for idx in range(4):
+        pi = ps[idx]
+        out[idx] = duL[idx] + (ub[idx] ^ pi).view(np.float32)
+        out[idx + 4] = duL[idx + 4] + (ub[idx + 4] ^ pi ^ sk2).view(np.float32)
+    return out
+
+
+def _prep_half(
+    y_half: np.ndarray,
+    z_max: int | None,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """Exact float64 per-coordinate preparation for half ``h in {0, 1}``."""
     u0 = 0.25 * y_half
     u1 = u0 - 0.5
     if z_max is None:
@@ -348,125 +659,908 @@ def _decode_half_cosets_exact(
         r1 = u1 - z1
         e0 = 16.0 * (r0 * r0)
         e1 = 16.0 * (r1 * r1)
-        d0 = 16.0 * (1.0 - 2.0 * np.abs(r0))
-        d1 = 16.0 * (1.0 - 2.0 * np.abs(r1))
+        d0 = np.maximum(0.0, 16.0 * (1.0 - 2.0 * np.abs(r0)))
+        d1 = np.maximum(0.0, 16.0 * (1.0 - 2.0 * np.abs(r1)))
         step0 = np.where(r0 >= 0.0, 1, -1).astype(np.int64)
         step1 = np.where(r1 >= 0.0, 1, -1).astype(np.int64)
     else:
         z_hi = float(z_max)
         z0 = np.clip(np.rint(u0), 0.0, z_hi)
         z1 = np.clip(np.rint(u1), 0.0, z_hi)
-        g0 = 4.0 * z0
-        g1 = 2.0 + 4.0 * z1
-        res0 = g0 - y_half
-        res1 = g1 - y_half
+        res0 = 4.0 * z0 - y_half
+        res1 = (2.0 + 4.0 * z1) - y_half
         e0 = res0 * res0
         e1 = res1 * res1
-        # Exact bounded parity-flip costs staying strictly inside {0, ..., z_max}:
         c0_p = np.where(z0 + 1.0 <= z_hi, 16.0 + 8.0 * res0, np.inf)
         c0_m = np.where(z0 - 1.0 >= 0.0, 16.0 - 8.0 * res0, np.inf)
         use0_p = c0_p <= c0_m
-        d0 = np.minimum(c0_p, c0_m)
+        d0 = np.maximum(0.0, np.minimum(c0_p, c0_m))
         step0 = np.where(use0_p, 1, -1).astype(np.int64)
 
         c1_p = np.where(z1 + 1.0 <= z_hi, 16.0 + 8.0 * res1, np.inf)
         c1_m = np.where(z1 - 1.0 >= 0.0, 16.0 - 8.0 * res1, np.inf)
         use1_p = c1_p <= c1_m
-        d1 = np.minimum(c1_p, c1_m)
+        d1 = np.maximum(0.0, np.minimum(c1_p, c1_m))
         step1 = np.where(use1_p, 1, -1).astype(np.int64)
 
     z0_i = z0.astype(np.int64)
     z1_i = z1.astype(np.int64)
-    p0 = (z0_i & 1).astype(np.uint8)
-    p1 = (z1_i & 1).astype(np.uint8)
-
+    p0_mask = np.sum(((z0_i & 1).astype(np.uint32)) << _IDX32_U32, axis=1, dtype=np.uint32)
+    p1_mask = np.sum(((z1_i & 1).astype(np.uint32)) << _IDX32_U32, axis=1, dtype=np.uint32)
+    dp_mask = p0_mask ^ p1_mask
+    p0_par = _bitmask_parity_u32(p0_mask)
     base_f64 = 0.5 * np.sum(e0 + e1, axis=1)
     diff_f64 = 0.5 * (e1 - e0)
-    # Rigorous per-row float32 dot-product roundoff cushion (>= 800x float32 eps).
-    row_cush = np.maximum(
-        2e-3,
-        1e-4 * (np.abs(base_f64) + np.sum(np.abs(diff_f64), axis=1)),
+    d_lo = np.min(np.minimum(d0, d1), axis=1)
+    sum_abs_diff = np.sum(np.abs(diff_f64), axis=1)
+    return (
+        y_half,
+        z0_i,
+        z1_i,
+        e0,
+        e1,
+        d0,
+        d1,
+        step0,
+        step1,
+        dp_mask,
+        p0_par,
+        base_f64,
+        diff_f64,
+        d_lo,
+        sum_abs_diff,
     )
-    base_f32 = base_f64.astype(np.float32)
-    diff_f32 = diff_f64.astype(np.float32)
 
-    row_arange = np.arange(b_dim)
-    for m in range(1 << k_level):
-        um = u_bin[m]
-        um_mask = u_masks[m]
-        pm_bit = int(p_bits[m])
-        sgn_m = (1.0 - 2.0 * um.astype(np.float32)).astype(np.float32)
 
-        # Unconstrained lower bound across all 65,536 RM(2,5) codewords in 1 BLAS GEMM:
-        scores_f32 = base_f32[:, None] + ((diff_f32 * sgn_m[None, :]) @ cw_pm_f32.T)
-        j_min = np.argmin(scores_f32, axis=1)
-        s_min = scores_f32[row_arange, j_min].astype(np.float64)
+def _prep_l1_fht(
+    prep: tuple[np.ndarray, ...],
+    k_level: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    """Compute SoA coset-signed ``xd``, Level-1 ``RM(1,4)`` FHT ``fv``, and exact bound ``m_base``."""
+    alg = _get_algebra_tables()
+    diff_f64 = prep[12]
+    b_dim = diff_f64.shape[0]
+    m_cnt = 1 << k_level
+    bm_cnt = b_dim * m_cnt
+    u_sgn_t = alg["u_sgn_t_f32"][:, :m_cnt]
 
-        active = np.nonzero(s_min < cur_best_d2 + row_cush)[0]
-        if len(active) == 0:
-            continue
+    row_max = np.max(np.abs(diff_f64), axis=1)
+    if float(np.max(row_max)) > 1e15:
+        scale_1d: np.ndarray | None = np.maximum(row_max, 1e-30)
+        diff_t = np.ascontiguousarray((diff_f64 / scale_1d[:, None]).T, dtype=np.float32)
+    else:
+        scale_1d = None
+        diff_t = np.ascontiguousarray(diff_f64.T, dtype=np.float32)
 
-        # Fast exact evaluation of the argmin codeword j_min[active] first to tighten ub:
-        c_a = cw_bin[j_min[active]]  # (A, 32)
-        b_a = c_a ^ um[None, :]
-        e_a = np.where(b_a == 1, e1[active], e0[active]).sum(axis=1)
-        cur_par_a = np.where(b_a == 1, p1[active], p0[active]).sum(axis=1) & 1
-        tpar_a = pm_bit ^ _bitmask_parity_u32(cw_masks[j_min[active]] & um_mask)
-        need_flip_a = (cur_par_a ^ tpar_a).astype(bool)
-        dlt_a = np.where(b_a == 1, d1[active], d0[active]).min(axis=1)
-        sc_a = e_a + np.where(need_flip_a, dlt_a, 0.0)
+    # Exact identity: sum_j |dL_j + (-1)^{v_j} dR_j| == m_base + |fv[k]| (independent of coset m!)
+    m_base = np.sum(np.maximum(np.abs(diff_t[:16]), np.abs(diff_t[16:])), axis=0)
+    xd = (diff_t[:, :, None] * u_sgn_t[:, None, :]).reshape(L5_DIM, bm_cnt)
+    dL = xd[:16]
+    dR = xd[16:]
+    dv = _minsum_f32(dL, dR)
+    fv = alg["h16_f32"] @ dv
+    abs_fv = np.abs(fv)
+    return xd, dL, dR, fv, abs_fv, m_base, scale_1d
 
-        for idx_pos in range(len(active)):
-            i = int(active[idx_pos])
-            cush_i = float(row_cush[i])
-            ub_i = float(cur_best_d2[i])
-            win_cid = -1
-            win_flip = False
 
-            if float(sc_a[idx_pos]) < ub_i:
-                ub_i = float(sc_a[idx_pos])
-                win_cid = int(j_min[i])
-                win_flip = bool(need_flip_a[idx_pos])
+def _eval_plotkin_branches(
+    prep: tuple[np.ndarray, ...],
+    *,
+    half_val: int,
+    k_level: int,
+    vi: np.ndarray,
+    vm: np.ndarray,
+    vid1: np.ndarray,
+    dL: np.ndarray,
+    dR: np.ndarray,
+    scale_1d: np.ndarray | None,
+    l2_width: int,
+    cur_best_d2: np.ndarray,
+    cur_best_z: np.ndarray,
+    cur_best_h: np.ndarray,
+    cur_best_m: np.ndarray,
+    cur_best_cmask: np.ndarray,
+    leaf_alt: bool,
+) -> None:
+    """Evaluate sparse surviving Level-1 Plotkin branches through L2 + exact ``RM(2,3)`` leaf."""
+    s_cnt = len(vi)
+    if s_cnt == 0:
+        return
 
-            # Check ALL codewords whose float32 unconstrained score could beat ub_i:
-            extra = np.nonzero(scores_f32[i] <= ub_i + cush_i)[0]
-            if len(extra) > 0 and not (len(extra) == 1 and int(extra[0]) == int(j_min[i])):
-                cw_e = cw_bin[extra]
-                b_e = cw_e ^ um[None, :]
-                err_e = np.where(b_e == 1, e1[i], e0[i]).sum(axis=1)
-                cur_par_e = np.where(b_e == 1, p1[i], p0[i]).sum(axis=1) & 1
-                tpar_e = pm_bit ^ _bitmask_parity_u32(cw_masks[extra] & um_mask)
-                nf_e = cur_par_e ^ tpar_e
-                if np.any(nf_e):
-                    dlt_e = np.where(b_e == 1, d1[i], d0[i]).min(axis=1)
-                    err_e = err_e + np.where(nf_e == 1, dlt_e, 0.0)
-                je = int(np.argmin(err_e))
-                mv = float(err_e[je])
-                if mv < ub_i:
-                    ub_i = mv
-                    win_cid = int(extra[je])
-                    win_flip = bool(nf_e[je])
+    (
+        y_half,
+        z0_i,
+        z1_i,
+        _e0,
+        _e1,
+        d0,
+        d1,
+        step0,
+        step1,
+        dp_mask,
+        p0_par,
+        base_f64,
+        _diff_f64,
+        d_lo,
+        sum_abs_diff,
+    ) = prep
 
-            if win_cid >= 0:
-                b_win = cw_bin[win_cid] ^ um
-                z_sel = np.where(b_win == 1, z1_i[i], z0_i[i]).copy()
-                if win_flip:
-                    d_sel = np.where(b_win == 1, d1[i], d0[i])
-                    s_sel = np.where(b_win == 1, step1[i], step0[i])
-                    jf = int(np.argmin(d_sel))
-                    z_sel[jf] += int(s_sel[jf])
-                # Exact float64 squared distance from reconstructed integer coordinate:
-                p_half = 2 * b_win.astype(np.int64) + 4 * z_sel
-                diff_exact = y_half[i] - p_half.astype(np.float64)
-                d2_exact = float(np.dot(diff_exact, diff_exact))
-                if d2_exact < float(cur_best_d2[i]):
-                    cur_best_d2[i] = d2_exact
-                    cur_best_z[i] = z_sel
-                    cur_best_m[i] = m
-                    cur_best_a[i] = win_cid
-                    cur_best_h[i] = half_val
+    alg = _get_algebra_tables()
+    m_cnt = 1 << k_level
+    _, u_masks, _, p_bits = l5_coset_table(k_level)
+    rm13_mask = alg["rm13_mask"]
+    rm14_mask = alg["rm14_mask_inter"]
 
-    return 0
+    sbm = vi * m_cnt + vm
+    du = _fold_l1_xor(dL[:, sbm], dR[:, sbm], vid1)
+    duL = du[:8]
+    duR = du[8:]
+
+    # Exact Level-2 upper bound: sum_j |duL_j + (-1)^{v2_j} duR_j| == m2 + |fv2[k2]|
+    m2 = np.sum(np.maximum(np.abs(duL), np.abs(duR)), axis=0)
+    dv2 = _minsum_f32(duL, duR)
+    fv2 = alg["h8_f32"] @ dv2
+    abs_fv2 = np.abs(fv2)
+
+    ar_s = np.arange(s_cnt)
+    if l2_width == 1:
+        k2 = _top1_8_u8(abs_fv2)[None, :]
+        fv2_sel = fv2[k2[0], ar_s][None, :]
+        af2_sel = abs_fv2[k2[0], ar_s][None, :]
+    else:
+        k2_0, k2_1 = _top2_8_u8(abs_fv2)
+        k2 = np.stack((k2_0, k2_1), axis=0)
+        fv2_sel = fv2[k2, ar_s[None, :]]
+        af2_sel = abs_fv2[k2, ar_s[None, :]]
+
+    cush = np.maximum(1e-4, 2e-5 * sum_abs_diff + 1e-11 * np.abs(base_f64))
+    thresh_f64 = base_f64 - cur_best_d2 - cush
+    thresh_s = (
+        (thresh_f64[vi] / scale_1d[vi]).astype(np.float32)
+        if scale_1d is not None
+        else thresh_f64[vi].astype(np.float32)
+    )
+    keep_l2, keep_s = np.nonzero((m2[None, :] + af2_sel) > thresh_s[None, :])
+    if len(keep_s) == 0:
+        return
+
+    vi_f = vi[keep_s]
+    vm_f = vm[keep_s]
+    vid1_f = vid1[keep_s]
+    vid2_f = (k2[keep_l2, keep_s] << np.uint8(1)) | (fv2_sel[keep_l2, keep_s] < 0.0).astype(np.uint8)
+    du2 = _fold_l2_xor(duL[:, keep_s], duR[:, keep_s], vid2_f)
+
+    # Exact RM(2,3) even-parity 8-bit leaf via contiguous plane ops
+    a0, a1, a2, a3, a4, a5, a6, a7 = np.abs(du2)
+    corr = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7
+    b0, b1, b2, b3, b4, b5, b6, b7 = du2 < 0.0
+    odd = b0 ^ b1 ^ b2 ^ b3 ^ b4 ^ b5 ^ b6 ^ b7
+    u8 = (
+        b0.astype(np.uint8)
+        | (b1.astype(np.uint8) << np.uint8(1))
+        | (b2.astype(np.uint8) << np.uint8(2))
+        | (b3.astype(np.uint8) << np.uint8(3))
+        | (b4.astype(np.uint8) << np.uint8(4))
+        | (b5.astype(np.uint8) << np.uint8(5))
+        | (b6.astype(np.uint8) << np.uint8(6))
+        | (b7.astype(np.uint8) << np.uint8(7))
+    )
+
+    c01 = a1 < a0
+    m01 = np.where(c01, a1, a0)
+    i01 = np.where(c01, np.uint8(2), np.uint8(1))
+    c23 = a3 < a2
+    m23 = np.where(c23, a3, a2)
+    i23 = np.where(c23, np.uint8(8), np.uint8(4))
+    c45 = a5 < a4
+    m45 = np.where(c45, a5, a4)
+    i45 = np.where(c45, np.uint8(32), np.uint8(16))
+    c67 = a7 < a6
+    m67 = np.where(c67, a7, a6)
+    i67 = np.where(c67, np.uint8(128), np.uint8(64))
+    c03 = m23 < m01
+    m03 = np.where(c03, m23, m01)
+    i03 = np.where(c03, i23, i01)
+    c47 = m67 < m45
+    m47 = np.where(c47, m67, m45)
+    i47 = np.where(c47, i67, i45)
+    c07 = m47 < m03
+    min_a = np.where(c07, m47, m03)
+    min_bit = np.where(c07, i47, i03)
+
+    corr = np.where(odd, corr - 2.0 * min_a, corr)
+    u8 = np.where(odd, u8 ^ min_bit, u8)
+
+    thresh_f = (
+        (thresh_f64[vi_f] / scale_1d[vi_f]).astype(np.float32)
+        if scale_1d is not None
+        else thresh_f64[vi_f].astype(np.float32)
+    )
+    surv = np.nonzero(corr > thresh_f)[0]
+    if len(surv) == 0:
+        return
+
+    vi_w = vi_f[surv]
+    vm_w = vm_f[surv].astype(np.uint8)
+    u8_w = u8[surv].astype(np.uint32)
+    vm8_w = rm13_mask[vid2_f[surv]].astype(np.uint32)
+    vm16_w = rm14_mask[vid1_f[surv]]
+    cL_w = u8_w | ((u8_w ^ vm8_w) << np.uint32(8))
+    cm_w = cL_w | ((cL_w ^ vm16_w) << np.uint32(16))
+
+    um_w = u_masks[vm_w]
+    dp_w = dp_mask[vi_w]
+    mu_w = dp_w ^ um_w
+    pi_m_w = (p0_par[vi_w] ^ p_bits[vm_w] ^ _bitmask_parity_u32(um_w & dp_w)).astype(np.uint8)
+    nf_w = pi_m_w ^ _bitmask_parity_u32(cm_w & mu_w)
+
+    # 1. Zero-flip exact float64 evaluation
+    zf_pos = np.nonzero(nf_w == 0)[0]
+    if len(zf_pos) > 0:
+        vi_z = vi_w[zf_pos]
+        vm_z = vm_w[zf_pos]
+        cm_z = cm_w[zf_pos]
+        bm_z = cm_z ^ um_w[zf_pos]
+        b_bits = ((bm_z[:, None] >> _IDX32_U32[None, :]) & np.uint32(1)).astype(np.int64)
+        z_sel = np.where(b_bits == 1, z1_i[vi_z], z0_i[vi_z])
+        p_half = 2 * b_bits + 4 * z_sel
+        diff_ex = y_half[vi_z] - p_half.astype(np.float64)
+        d2_ex = np.sum(diff_ex * diff_ex, axis=1)
+        imp = d2_ex < cur_best_d2[vi_z]
+        if np.any(imp):
+            for pos in np.nonzero(imp)[0]:
+                v_i = int(vi_z[pos])
+                d2_v = float(d2_ex[pos])
+                if d2_v < float(cur_best_d2[v_i]):
+                    cur_best_d2[v_i] = d2_v
+                    cur_best_z[v_i] = z_sel[pos]
+                    cur_best_h[v_i] = half_val
+                    cur_best_m[v_i] = vm_z[pos]
+                    cur_best_cmask[v_i] = cm_z[pos]
+
+    # 2. One-flip exact float64 evaluation (+ optional 2-bit leaf_alt parity toggle)
+    of_cand = np.nonzero(nf_w == 1)[0]
+    if len(of_cand) == 0:
+        return
+
+    vi_o = vi_w[of_cand]
+    corr_o = corr[surv[of_cand]].astype(np.float64)
+    if scale_1d is not None:
+        corr_o = corr_o * scale_1d[vi_o]
+    keep_o = np.nonzero((base_f64[vi_o] - corr_o + d_lo[vi_o]) < (cur_best_d2[vi_o] + cush[vi_o]))[0]
+    if len(keep_o) > 0:
+        oc = of_cand[keep_o]
+        vi_k = vi_w[oc]
+        vm_k = vm_w[oc]
+        cm_k = cm_w[oc]
+        bm_k = cm_k ^ um_w[oc]
+        b_bits = ((bm_k[:, None] >> _IDX32_U32[None, :]) & np.uint32(1)).astype(np.int64)
+        d_sel = np.where(b_bits == 1, d1[vi_k], d0[vi_k])
+        s_sel = np.where(b_bits == 1, step1[vi_k], step0[vi_k])
+        fidx = np.argmin(d_sel, axis=1)
+        z_sel = np.where(b_bits == 1, z1_i[vi_k], z0_i[vi_k]).copy()
+        ar_k = np.arange(len(oc))
+        z_sel[ar_k, fidx] += s_sel[ar_k, fidx]
+        p_half = 2 * b_bits + 4 * z_sel
+        diff_ex = y_half[vi_k] - p_half.astype(np.float64)
+        d2_ex = np.sum(diff_ex * diff_ex, axis=1)
+        imp = d2_ex < cur_best_d2[vi_k]
+        if np.any(imp):
+            for pos in np.nonzero(imp)[0]:
+                v_i = int(vi_k[pos])
+                d2_v = float(d2_ex[pos])
+                if d2_v < float(cur_best_d2[v_i]):
+                    cur_best_d2[v_i] = d2_v
+                    cur_best_z[v_i] = z_sel[pos]
+                    cur_best_h[v_i] = half_val
+                    cur_best_m[v_i] = vm_k[pos]
+                    cur_best_cmask[v_i] = cm_k[pos]
+
+    if leaf_alt:
+        mu_o = mu_w[of_cand]
+        par_tog = (
+            (mu_o ^ (mu_o >> np.uint32(8)) ^ (mu_o >> np.uint32(16)) ^ (mu_o >> np.uint32(24)))
+            & np.uint32(0xFF)
+        ).astype(np.uint8)
+        ok_alt = np.nonzero((par_tog != 0) & (par_tog != 255))[0]
+        if len(ok_alt) > 0:
+            oa = of_cand[ok_alt]
+            du2_a = du2[:, surv[oa]]
+            u8_a = u8[surv[oa]]
+            pt_a = par_tog[ok_alt]
+            shifts8 = np.arange(8, dtype=np.uint8)[:, None]
+            bit_is_1 = ((u8_a[None, :] >> shifts8) & np.uint8(1)) == 1
+            cost = np.where(bit_is_1, -2.0 * du2_a, 2.0 * du2_a)
+            tog_1 = ((pt_a[None, :] >> shifts8) & np.uint8(1)) == 1
+            c1 = np.where(tog_1, cost, np.inf)
+            c0 = np.where(~tog_1, cost, np.inf)
+            i1 = np.argmin(c1, axis=0)
+            i0 = np.argmin(c0, axis=0)
+            ar_a = np.arange(len(oa))
+            new_corr = corr[surv[oa]] - (c1[i1, ar_a] + c0[i0, ar_a])
+            vi_a = vi_w[oa]
+            new_corr_f64 = new_corr.astype(np.float64) * (scale_1d[vi_a] if scale_1d is not None else 1.0)
+            keep_a = np.nonzero((base_f64[vi_a] - new_corr_f64) < (cur_best_d2[vi_a] + cush[vi_a]))[0]
+            if len(keep_a) > 0:
+                oa2 = oa[keep_a]
+                vi_k = vi_w[oa2]
+                vm_k = vm_w[oa2]
+                u8_new = (
+                    u8_a[keep_a].astype(np.uint32)
+                    ^ (np.uint32(1) << i1[keep_a].astype(np.uint32))
+                    ^ (np.uint32(1) << i0[keep_a].astype(np.uint32))
+                )
+                vm8_k = rm13_mask[vid2_f[surv[oa2]]].astype(np.uint32)
+                vm16_k = rm14_mask[vid1_f[surv[oa2]]]
+                cL_k = u8_new | ((u8_new ^ vm8_k) << np.uint32(8))
+                cm_k = cL_k | ((cL_k ^ vm16_k) << np.uint32(16))
+                bm_k = cm_k ^ u_masks[vm_k]
+                b_bits = ((bm_k[:, None] >> _IDX32_U32[None, :]) & np.uint32(1)).astype(np.int64)
+                z_sel = np.where(b_bits == 1, z1_i[vi_k], z0_i[vi_k])
+                p_half = 2 * b_bits + 4 * z_sel
+                diff_ex = y_half[vi_k] - p_half.astype(np.float64)
+                d2_ex = np.sum(diff_ex * diff_ex, axis=1)
+                imp = d2_ex < cur_best_d2[vi_k]
+                if np.any(imp):
+                    for pos in np.nonzero(imp)[0]:
+                        v_i = int(vi_k[pos])
+                        d2_v = float(d2_ex[pos])
+                        if d2_v < float(cur_best_d2[v_i]):
+                            cur_best_d2[v_i] = d2_v
+                            cur_best_z[v_i] = z_sel[pos]
+                            cur_best_h[v_i] = half_val
+                            cur_best_m[v_i] = vm_k[pos]
+                            cur_best_cmask[v_i] = cm_k[pos]
+
+
+def _seed_plotkin_all_cosets_1x1(
+    prep: tuple[np.ndarray, ...],
+    l1_data: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None],
+    *,
+    half_val: int,
+    k_level: int,
+    cur_best_d2: np.ndarray,
+    cur_best_z: np.ndarray,
+    cur_best_h: np.ndarray,
+    cur_best_m: np.ndarray,
+    cur_best_cmask: np.ndarray,
+) -> None:
+    """Dense contiguous ``L1=1, L2=1`` Plotkin warmup across all ``2^k`` cosets for exact CVP.
+
+    Finds the true global optimum for >91% of vectors before 8x8 quarter-FHT screening,
+    pruning ~99.95% of ``(qt, qx)`` blocks without any scatter/gather overhead.
+    """
+    (
+        y_half,
+        z0_i,
+        z1_i,
+        _e0,
+        _e1,
+        d0,
+        d1,
+        step0,
+        step1,
+        dp_mask,
+        p0_par,
+        base_f64,
+        _diff_f64,
+        d_lo,
+        sum_abs_diff,
+    ) = prep
+    _xd, dL, dR, fv, abs_fv, _m_base, scale_1d = l1_data
+    alg = _get_algebra_tables()
+    b_dim = y_half.shape[0]
+    m_cnt = 1 << k_level
+    bm_cnt = b_dim * m_cnt
+    _, u_masks, _, p_bits = l5_coset_table(k_level)
+    ar_bm = np.arange(bm_cnt)
+
+    # Level 1 (L1 = 1)
+    k1 = _top1_16_u8(abs_fv)
+    fv_sel = fv[k1, ar_bm]
+    vid1 = (k1 << np.uint8(1)) | (fv_sel < 0.0).astype(np.uint8)
+    du = _fold_l1_xor(dL, dR, vid1)
+    duL = du[:8]
+    duR = du[8:]
+
+    # Level 2 (L2 = 1)
+    dv2 = _minsum_f32(duL, duR)
+    fv2 = alg["h8_f32"] @ dv2
+    k2 = _top1_8_u8(np.abs(fv2))
+    fv2_sel = fv2[k2, ar_bm]
+    vid2 = (k2 << np.uint8(1)) | (fv2_sel < 0.0).astype(np.uint8)
+    du2 = _fold_l2_xor(duL, duR, vid2)
+
+    # Exact RM(2,3) even-parity 8-bit leaf
+    a0, a1, a2, a3, a4, a5, a6, a7 = np.abs(du2)
+    corr = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7
+    b0, b1, b2, b3, b4, b5, b6, b7 = du2 < 0.0
+    odd = b0 ^ b1 ^ b2 ^ b3 ^ b4 ^ b5 ^ b6 ^ b7
+    u8 = (
+        b0.astype(np.uint8)
+        | (b1.astype(np.uint8) << np.uint8(1))
+        | (b2.astype(np.uint8) << np.uint8(2))
+        | (b3.astype(np.uint8) << np.uint8(3))
+        | (b4.astype(np.uint8) << np.uint8(4))
+        | (b5.astype(np.uint8) << np.uint8(5))
+        | (b6.astype(np.uint8) << np.uint8(6))
+        | (b7.astype(np.uint8) << np.uint8(7))
+    )
+    c01 = a1 < a0
+    m01 = np.where(c01, a1, a0)
+    i01 = np.where(c01, np.uint8(2), np.uint8(1))
+    c23 = a3 < a2
+    m23 = np.where(c23, a3, a2)
+    i23 = np.where(c23, np.uint8(8), np.uint8(4))
+    c45 = a5 < a4
+    m45 = np.where(c45, a5, a4)
+    i45 = np.where(c45, np.uint8(32), np.uint8(16))
+    c67 = a7 < a6
+    m67 = np.where(c67, a7, a6)
+    i67 = np.where(c67, np.uint8(128), np.uint8(64))
+    c03 = m23 < m01
+    m03 = np.where(c03, m23, m01)
+    i03 = np.where(c03, i23, i01)
+    c47 = m67 < m45
+    m47 = np.where(c47, m67, m45)
+    i47 = np.where(c47, i67, i45)
+    c07 = m47 < m03
+    min_a = np.where(c07, m47, m03)
+    min_bit = np.where(c07, i47, i03)
+    corr = np.where(odd, corr - 2.0 * min_a, corr)
+    u8_32 = np.where(odd, u8 ^ min_bit, u8).astype(np.uint32)
+
+    vm8 = alg["rm13_mask"][vid2].astype(np.uint32)
+    vm16 = alg["rm14_mask_inter"][vid1]
+    c_l = u8_32 | ((u8_32 ^ vm8) << np.uint32(8))
+    c_mask = (c_l | ((c_l ^ vm16) << np.uint32(16))).reshape(b_dim, m_cnt)
+
+    mu = dp_mask[:, None] ^ u_masks[None, :]
+    pi_m = (p0_par[:, None] ^ p_bits[None, :] ^ _bitmask_parity_u32(u_masks[None, :] & dp_mask[:, None])).astype(
+        np.uint8
+    )
+    nf = pi_m ^ _bitmask_parity_u32(c_mask & mu)
+    corr_bm = corr.reshape(b_dim, m_cnt)
+
+    cush = np.maximum(1e-4, 2e-5 * sum_abs_diff + 1e-11 * np.abs(base_f64))
+    row_idx = np.arange(b_dim)
+
+    # Best zero-flip coset per vector
+    corr_zf = np.where(nf == 0, corr_bm, -np.inf)
+    m_zf = np.argmax(corr_zf, axis=1)
+    best_c_zf = corr_zf[row_idx, m_zf].astype(np.float64)
+    if scale_1d is not None:
+        best_c_zf = best_c_zf * scale_1d
+    imp_zf = (base_f64 - best_c_zf) < (cur_best_d2 + cush)
+    if np.any(imp_zf):
+        vi = np.nonzero(imp_zf)[0]
+        mm = m_zf[vi].astype(np.uint8)
+        cm = c_mask[vi, mm]
+        bm = cm ^ u_masks[mm]
+        b_bits = ((bm[:, None] >> _IDX32_U32[None, :]) & np.uint32(1)).astype(np.int64)
+        z_sel = np.where(b_bits == 1, z1_i[vi], z0_i[vi])
+        p_half = 2 * b_bits + 4 * z_sel
+        diff_ex = y_half[vi] - p_half.astype(np.float64)
+        d2_ex = np.sum(diff_ex * diff_ex, axis=1)
+        better = d2_ex < cur_best_d2[vi]
+        if np.any(better):
+            bi = vi[better]
+            cur_best_d2[bi] = d2_ex[better]
+            cur_best_z[bi] = z_sel[better]
+            cur_best_h[bi] = half_val
+            cur_best_m[bi] = mm[better]
+            cur_best_cmask[bi] = cm[better]
+
+    # Best one-flip coset per vector if its lower bound beats cur_best_d2
+    corr_of = np.where(nf == 1, corr_bm, -np.inf)
+    m_of = np.argmax(corr_of, axis=1)
+    best_c_of = corr_of[row_idx, m_of].astype(np.float64)
+    if scale_1d is not None:
+        best_c_of = best_c_of * scale_1d
+    need_of = (base_f64 - best_c_of + d_lo) < (cur_best_d2 + cush)
+    if np.any(need_of):
+        vi = np.nonzero(need_of)[0]
+        mm = m_of[vi].astype(np.uint8)
+        cm = c_mask[vi, mm]
+        bm = cm ^ u_masks[mm]
+        b_bits = ((bm[:, None] >> _IDX32_U32[None, :]) & np.uint32(1)).astype(np.int64)
+        d_sel = np.where(b_bits == 1, d1[vi], d0[vi])
+        s_sel = np.where(b_bits == 1, step1[vi], step0[vi])
+        fidx = np.argmin(d_sel, axis=1)
+        z_sel = np.where(b_bits == 1, z1_i[vi], z0_i[vi]).copy()
+        ar_v = np.arange(len(vi))
+        z_sel[ar_v, fidx] += s_sel[ar_v, fidx]
+        p_half = 2 * b_bits + 4 * z_sel
+        diff_ex = y_half[vi] - p_half.astype(np.float64)
+        d2_ex = np.sum(diff_ex * diff_ex, axis=1)
+        better = d2_ex < cur_best_d2[vi]
+        if np.any(better):
+            bi = vi[better]
+            cur_best_d2[bi] = d2_ex[better]
+            cur_best_z[bi] = z_sel[better]
+            cur_best_h[bi] = half_val
+            cur_best_m[bi] = mm[better]
+            cur_best_cmask[bi] = cm[better]
+
+
+def _seed_plotkin_top_cosets(
+    prep: tuple[np.ndarray, ...],
+    l1_data: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None],
+    *,
+    half_val: int,
+    k_level: int,
+    cur_best_d2: np.ndarray,
+    cur_best_z: np.ndarray,
+    cur_best_h: np.ndarray,
+    cur_best_m: np.ndarray,
+    cur_best_cmask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fast cross-half L=1 Plotkin seed on top-min(4, 2^k) cosets to initialize a tight upper bound."""
+    _xd, dL, dR, fv, abs_fv, _m_base, scale_1d = l1_data
+    b_dim = prep[0].shape[0]
+    m_cnt = 1 << k_level
+    bm_cnt = b_dim * m_cnt
+    ar_bm = np.arange(bm_cnt)
+
+    k1_0 = _top1_16_u8(abs_fv)
+    fv_0 = fv[k1_0, ar_bm]
+    af_0 = abs_fv[k1_0, ar_bm].reshape(b_dim, m_cnt)
+
+    k_seed = min(4, m_cnt)
+    if k_seed == m_cnt:
+        vm_s = np.tile(np.arange(m_cnt, dtype=np.intp), b_dim)
+        vi_s = np.repeat(np.arange(b_dim, dtype=np.intp), m_cnt)
+    else:
+        top_m = np.argpartition(af_0, -k_seed, axis=1)[:, -k_seed:]
+        vi_s = np.repeat(np.arange(b_dim, dtype=np.intp), k_seed)
+        vm_s = top_m.reshape(-1)
+
+    sbm = vi_s * m_cnt + vm_s
+    vid1_s = (k1_0[sbm] << np.uint8(1)) | (fv_0[sbm] < 0.0).astype(np.uint8)
+    _eval_plotkin_branches(
+        prep,
+        half_val=half_val,
+        k_level=k_level,
+        vi=vi_s,
+        vm=vm_s,
+        vid1=vid1_s,
+        dL=dL,
+        dR=dR,
+        scale_1d=scale_1d,
+        l2_width=1,
+        cur_best_d2=cur_best_d2,
+        cur_best_z=cur_best_z,
+        cur_best_h=cur_best_h,
+        cur_best_m=cur_best_m,
+        cur_best_cmask=cur_best_cmask,
+        leaf_alt=False,
+    )
+    return k1_0, fv_0, af_0
+
+
+def _plotkin2_cascade_half(
+    prep: tuple[np.ndarray, ...],
+    l1_data: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None],
+    k1_seed_info: tuple[np.ndarray, np.ndarray, np.ndarray],
+    *,
+    half_val: int,
+    k_level: int,
+    cur_best_d2: np.ndarray,
+    cur_best_z: np.ndarray,
+    cur_best_h: np.ndarray,
+    cur_best_m: np.ndarray,
+    cur_best_cmask: np.ndarray,
+) -> None:
+    """Lossless exact-bound-pruned cascading ``B2_4x2`` (``L1=4, L2=2``) pass across all ``2^k`` cosets."""
+    _xd, dL, dR, fv, abs_fv, m_base, scale_1d = l1_data
+    k1_0, fv_0, af_0 = k1_seed_info
+    base_f64 = prep[11]
+    sum_abs_diff = prep[14]
+    m_cnt = 1 << k_level
+
+    cush = np.maximum(1e-4, 2e-5 * sum_abs_diff + 1e-11 * np.abs(base_f64))
+    thresh_f64 = base_f64 - cur_best_d2 - cush
+    thresh_b = (
+        (thresh_f64 / scale_1d).astype(np.float32)
+        if scale_1d is not None
+        else thresh_f64.astype(np.float32)
+    )
+    need_af = thresh_b - m_base
+
+    # Rank-0 (k1_0 already computed in seed pass)
+    pi_cur, pm_cur = np.nonzero(af_0 > need_af[:, None])
+    if len(pi_cur) == 0:
+        return
+    pbm_cur = pi_cur * m_cnt + pm_cur
+    k_cur = k1_0[pbm_cur]
+    fv_cur = fv_0[pbm_cur]
+
+    vi_parts = [pi_cur]
+    vm_parts = [pm_cur]
+    vid1_parts = [(k_cur << np.uint8(1)) | (fv_cur < 0.0).astype(np.uint8)]
+
+    # Progressive L1=4 cascade: shrink active coset columns as |fv| descends below need_af
+    abs_cur = abs_fv[:, pbm_cur]
+    fv_mat = fv[:, pbm_cur]
+    need_cur = need_af[pi_cur]
+    for _rank in range(1, 4):
+        ar_c = np.arange(len(pi_cur))
+        abs_cur[k_cur, ar_c] = -1.0
+        k_next = _top1_16_u8(abs_cur)
+        af_next = abs_cur[k_next, ar_c]
+        keep = np.nonzero(af_next > need_cur)[0]
+        if len(keep) == 0:
+            break
+        pi_cur = pi_cur[keep]
+        pm_cur = pm_cur[keep]
+        k_cur = k_next[keep]
+        abs_cur = abs_cur[:, keep]
+        fv_mat = fv_mat[:, keep]
+        need_cur = need_cur[keep]
+        fv_next = fv_mat[k_cur, np.arange(len(keep))]
+        vi_parts.append(pi_cur)
+        vm_parts.append(pm_cur)
+        vid1_parts.append((k_cur << np.uint8(1)) | (fv_next < 0.0).astype(np.uint8))
+
+    _eval_plotkin_branches(
+        prep,
+        half_val=half_val,
+        k_level=k_level,
+        vi=np.concatenate(vi_parts),
+        vm=np.concatenate(vm_parts),
+        vid1=np.concatenate(vid1_parts),
+        dL=dL,
+        dR=dR,
+        scale_1d=scale_1d,
+        l2_width=2,
+        cur_best_d2=cur_best_d2,
+        cur_best_z=cur_best_z,
+        cur_best_h=cur_best_h,
+        cur_best_m=cur_best_m,
+        cur_best_cmask=cur_best_cmask,
+        leaf_alt=True,
+    )
+
+
+def _exact_qfht_half_certify(
+    prep: tuple[np.ndarray, ...],
+    *,
+    half_val: int,
+    k_level: int,
+    cur_best_d2: np.ndarray,
+    cur_best_z: np.ndarray,
+    cur_best_h: np.ndarray,
+    cur_best_m: np.ndarray,
+    cur_best_cmask: np.ndarray,
+    xd_f32: np.ndarray | None = None,
+) -> None:
+    """100%-certified exact CVP via decoupled 8x8 quarter-FHT ``RM(2,5)`` for one half ``h in {0, 1}``."""
+    (
+        y_half,
+        z0_i,
+        z1_i,
+        _e0,
+        _e1,
+        d0,
+        d1,
+        step0,
+        step1,
+        dp_mask,
+        p0_par,
+        base_f64,
+        diff_f64,
+        d_lo,
+        sum_abs_diff,
+    ) = prep
+
+    alg = _get_algebra_tables()
+    b_dim = y_half.shape[0]
+    m_cnt = 1 << k_level
+    bm_cnt = b_dim * m_cnt
+    _, u_masks, _, p_bits = l5_coset_table(k_level)
+    perm8 = alg["perm8"]
+
+    # Automatic float64 screening guard when sum(|diff|) > 1e15 prevents float32 overflow/precision loss
+    use_f64 = bool(np.max(sum_abs_diff) > 1e15)
+    if use_f64:
+        diff_t = np.ascontiguousarray(diff_f64.T, dtype=np.float64)
+        u_sgn_t = alg["u_sgn_t_f64"][:, :m_cnt]
+        xd_4 = (diff_t[:, :, None] * u_sgn_t[:, None, :]).reshape(4, 8, bm_cnt)
+        x_in = xd_4.transpose(1, 0, 2).reshape(8, 4 * bm_cnt)
+        a_mat = (alg["t_soa_f64"] @ x_in).reshape(8, 8, 4, bm_cnt)
+        abs_a = np.abs(a_mat)
+        cush_screen = np.maximum(1e-9, 1e-11 * (sum_abs_diff + np.abs(base_f64)))
+        thresh_scr = base_f64 - cur_best_d2 - cush_screen
+    else:
+        if xd_f32 is None:
+            diff_t = np.ascontiguousarray(diff_f64.T, dtype=np.float32)
+            u_sgn_t = alg["u_sgn_t_f32"][:, :m_cnt]
+            xd_4 = (diff_t[:, :, None] * u_sgn_t[:, None, :]).reshape(4, 8, bm_cnt)
+        else:
+            xd_4 = xd_f32.reshape(4, 8, bm_cnt)
+        x_in = xd_4.transpose(1, 0, 2).reshape(8, 4 * bm_cnt)
+        a_mat = (alg["t_soa_f32"] @ x_in).reshape(8, 8, 4, bm_cnt)
+        np.abs(a_mat, out=a_mat)
+        abs_a = a_mat
+        cush_screen = np.maximum(1e-4, 2e-5 * sum_abs_diff + 1e-11 * np.abs(base_f64))
+        thresh_scr = (base_f64 - cur_best_d2 - cush_screen).astype(np.float32)
+
+    # Level-1 certified bound over all 8 qx: max_r|A0| + max_r|A1| + max_r|A2| + max_r|A3|
+    m4 = np.maximum(abs_a[0:4], abs_a[4:8])
+    np.maximum(m4[0:2], m4[2:4], out=m4[0:2])
+    np.maximum(m4[0], m4[1], out=m4[0])
+    m1 = m4[0]
+    qt_ub = (m1[:, 0] + m1[:, 1] + m1[:, 2] + m1[:, 3]).reshape(8, b_dim, m_cnt)
+
+    sqt, si, sm = np.nonzero(qt_ub > thresh_scr[None, :, None])
+    if len(si) == 0:
+        return
+
+    # Level-2 exact qx XOR-permutation bound on surviving (qt, i, m) triplets
+    sbm = si * m_cnt + sm
+    ab0 = abs_a[:, sqt, 0, sbm].T
+    ab1 = abs_a[:, sqt, 1, sbm].T
+    ab2 = abs_a[:, sqt, 2, sbm].T
+    ab3 = abs_a[:, sqt, 3, sbm].T
+    l_ub = np.max(ab0[:, None, :] + ab1[:, perm8], axis=-1)
+    r_ub = np.max(ab2[:, None, :] + ab3[:, perm8], axis=-1)
+    hit_s, hit_qx = np.nonzero((l_ub + r_ub) > thresh_scr[si, None])
+    if len(hit_s) == 0:
+        return
+
+    vi = si[hit_s]
+    vm = sm[hit_s]
+    vqt = sqt[hit_s]
+    vqx = hit_qx
+    k_cnt = len(vi)
+
+    # Exact float64 FL (K, 16) and FR (K, 16) for surviving blocks
+    if use_f64:
+        kbm = vi * m_cnt + vm
+        a0 = a_mat[:, vqt, 0, kbm].T
+        a1 = a_mat[:, vqt, 1, kbm].T
+        a2 = a_mat[:, vqt, 2, kbm].T
+        a3 = a_mat[:, vqt, 3, kbm].T
+    else:
+        xd_k = (diff_f64[vi] * alg["u_sgn_f64"][vm]).reshape(k_cnt, 4, 8)
+        sgn_qt_k = alg["q_top_sgn8_f64"][vqt]
+        a_k = (xd_k * sgn_qt_k[:, None, :]) @ alg["h8_f64"]
+        a0, a1, a2, a3 = a_k[:, 0], a_k[:, 1], a_k[:, 2], a_k[:, 3]
+
+    perm_k = perm8[vqx]
+    ar_k = np.arange(k_cnt)[:, None]
+    a1p = a1[ar_k, perm_k]
+    a3p = a3[ar_k, perm_k]
+    fl_mat = np.concatenate([a0 + a1p, a0 - a1p], axis=-1)
+    fr_mat = np.concatenate([a2 + a3p, a2 - a3p], axis=-1)
+    v_l = np.concatenate([fl_mat, -fl_mat], axis=-1)
+    v_r = np.concatenate([fr_mat, -fr_mat], axis=-1)
+
+    # Exact D_32 parity linearity: need_flip(c, m) = pi_mq ^ pL(cL) ^ pR(cR)
+    um_k = u_masks[vm]
+    dp_k = dp_mask[vi]
+    mu_k = dp_k ^ um_k
+    pi_m_k = (p0_par[vi] ^ p_bits[vm] ^ _bitmask_parity_u32(um_k & dp_k)).astype(np.uint8)
+    mu_l = mu_k & np.uint32(0xFFFF)
+    mu_r = (mu_k >> np.uint32(16)) & np.uint32(0xFFFF)
+    q_base16_k = alg["q_base16"][vqt, vqx]
+    pi_mq = (pi_m_k ^ _bitmask_parity_u32(q_base16_k & (mu_l ^ mu_r))).astype(np.uint8)
+
+    lo_lut = alg["mu_lo8_to_lam5"]
+    hi_lut = alg["mu_hi8_to_lam5"]
+    lam_l5 = lo_lut[mu_l & np.uint32(0xFF)] ^ hi_lut[(mu_l >> np.uint32(8)) & np.uint32(0xFF)]
+    lam_r5 = lo_lut[mu_r & np.uint32(0xFF)] ^ hi_lut[(mu_r >> np.uint32(8)) & np.uint32(0xFF)]
+    par_lut = alg["rm14_par_lut"]
+    p_l = par_lut[lam_l5]
+    p_r = par_lut[lam_r5]
+
+    ar_k1 = np.arange(k_cnt)
+    vl0 = np.where(p_l == 0, v_l, -np.inf)
+    vl1 = np.where(p_l == 1, v_l, -np.inf)
+    il0 = np.argmax(vl0, axis=-1)
+    il1 = np.argmax(vl1, axis=-1)
+    bl0 = vl0[ar_k1, il0]
+    bl1 = vl1[ar_k1, il1]
+
+    vr0 = np.where(p_r == 0, v_r, -np.inf)
+    vr1 = np.where(p_r == 1, v_r, -np.inf)
+    ir0 = np.argmax(vr0, axis=-1)
+    ir1 = np.argmax(vr1, axis=-1)
+    br0 = vr0[ar_k1, ir0]
+    br1 = vr1[ar_k1, ir1]
+
+    base_k = base_f64[vi]
+    eps_f64_k = np.maximum(1e-7, 1e-11 * (np.abs(base_k) + sum_abs_diff[vi]))
+    rm14_c = alg["rm14_mask_contig"]
+
+    # 1. Exact ZERO-FLIP candidates (pL ^ pR == pi_mq)
+    zf0_sc = base_k - (bl0 + np.where(pi_mq == 1, br1, br0))
+    zf1_sc = base_k - (bl1 + np.where(pi_mq == 1, br0, br1))
+    for zf_sc, il_use, ir_use in (
+        (zf0_sc, il0, np.where(pi_mq == 1, ir1, ir0)),
+        (zf1_sc, il1, np.where(pi_mq == 1, ir0, ir1)),
+    ):
+        cand_idx = np.nonzero(zf_sc < cur_best_d2[vi] + eps_f64_k)[0]
+        if len(cand_idx) > 0:
+            v_c = vi[cand_idx]
+            m_c = vm[cand_idx]
+            qb_c = q_base16_k[cand_idx]
+            c_l = qb_c ^ rm14_c[il_use[cand_idx]]
+            c_r = qb_c ^ rm14_c[ir_use[cand_idx]]
+            cm_c = c_l | (c_r << np.uint32(16))
+            bm_c = cm_c ^ um_k[cand_idx]
+            b_bits = ((bm_c[:, None] >> _IDX32_U32[None, :]) & np.uint32(1)).astype(np.int64)
+            z_sel = np.where(b_bits == 1, z1_i[v_c], z0_i[v_c])
+            p_half = 2 * b_bits + 4 * z_sel
+            diff_ex = y_half[v_c] - p_half.astype(np.float64)
+            d2_ex = np.sum(diff_ex * diff_ex, axis=1)
+            imp = d2_ex < cur_best_d2[v_c]
+            if np.any(imp):
+                for pos in np.nonzero(imp)[0]:
+                    v_i = int(v_c[pos])
+                    d2_v = float(d2_ex[pos])
+                    if d2_v < float(cur_best_d2[v_i]):
+                        cur_best_d2[v_i] = d2_v
+                        cur_best_z[v_i] = z_sel[pos]
+                        cur_best_h[v_i] = half_val
+                        cur_best_m[v_i] = m_c[pos]
+                        cur_best_cmask[v_i] = cm_c[pos]
+
+    # 2. Exact ONE-FLIP certified check (only blocks where base - one_ub + d_lo < cur_best_d2 + eps)
+    one_ub = np.maximum(
+        bl0 + np.where(pi_mq == 1, br0, br1),
+        bl1 + np.where(pi_mq == 1, br1, br0),
+    )
+    d_lo_k = d_lo[vi]
+    need_1f = np.nonzero((base_k - one_ub + d_lo_k) < (cur_best_d2[vi] + eps_f64_k))[0]
+    if len(need_1f) == 0:
+        return
+
+    v_1 = vi[need_1f]
+    m_1 = vm[need_1f]
+    qb_1 = q_base16_k[need_1f]
+    um_1 = um_k[need_1f]
+    pi_1 = pi_mq[need_1f]
+    vl_1 = v_l[need_1f]
+    vr_1 = v_r[need_1f]
+    pl_1 = p_l[need_1f]
+    pr_1 = p_r[need_1f]
+    base_1 = base_k[need_1f]
+    dlo_1 = d_lo_k[need_1f]
+    eps_1 = eps_f64_k[need_1f]
+
+    pair_lb = base_1[:, None, None] - (vl_1[:, :, None] + vr_1[:, None, :]) + dlo_1[:, None, None]
+    is_1f = (pl_1[:, :, None] ^ pr_1[:, None, :]) != pi_1[:, None, None]
+    bt, il_p, ir_p = np.nonzero(is_1f & (pair_lb < (cur_best_d2[v_1, None, None] + eps_1[:, None, None])))
+    if len(bt) == 0:
+        return
+
+    v_p = v_1[bt]
+    m_p = m_1[bt]
+    qb_p = qb_1[bt]
+    cm_p = (qb_p ^ rm14_c[il_p]) | ((qb_p ^ rm14_c[ir_p]) << np.uint32(16))
+    bm_p = cm_p ^ um_1[bt]
+    b_bits = ((bm_p[:, None] >> _IDX32_U32[None, :]) & np.uint32(1)).astype(np.int64)
+    d_sel = np.where(b_bits == 1, d1[v_p], d0[v_p])
+    s_sel = np.where(b_bits == 1, step1[v_p], step0[v_p])
+    fidx = np.argmin(d_sel, axis=1)
+    z_sel = np.where(b_bits == 1, z1_i[v_p], z0_i[v_p]).copy()
+    ar_p = np.arange(len(bt))
+    z_sel[ar_p, fidx] += s_sel[ar_p, fidx]
+    p_half = 2 * b_bits + 4 * z_sel
+    diff_ex = y_half[v_p] - p_half.astype(np.float64)
+    d2_ex = np.sum(diff_ex * diff_ex, axis=1)
+    imp = d2_ex < cur_best_d2[v_p]
+    if np.any(imp):
+        for pos in np.nonzero(imp)[0]:
+            v_i = int(v_p[pos])
+            d2_v = float(d2_ex[pos])
+            if d2_v < float(cur_best_d2[v_i]):
+                cur_best_d2[v_i] = d2_v
+                cur_best_z[v_i] = z_sel[pos]
+                cur_best_h[v_i] = half_val
+                cur_best_m[v_i] = m_p[pos]
+                cur_best_cmask[v_i] = cm_p[pos]
 
 
 def _decode_lk_batch(
@@ -474,15 +1568,27 @@ def _decode_lk_batch(
     *,
     k_level: int,
     z_max: int | None,
-    batch_size: int = 128,
+    mode: str = "exact",
+    batch_size: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Run exact ``L_k`` CVP on ``(N, 32)`` inputs in cache-friendly batches."""
+    """Run ``L_k`` CVP on ``(N, 32)`` inputs in cache-friendly batches (zero 65k LUT)."""
+    m_mode = _validate_mode(mode)
     n_vecs = y.shape[0]
     best_d2 = np.full((n_vecs,), np.inf, dtype=np.float64)
     best_z = np.zeros((n_vecs, L5_DIM), dtype=np.int64)
     best_m = np.zeros((n_vecs,), dtype=np.uint8)
-    best_a = np.zeros((n_vecs,), dtype=np.uint16)
+    best_cmask = np.zeros((n_vecs,), dtype=np.uint32)
     best_h = np.zeros((n_vecs,), dtype=np.uint8)
+
+    if n_vecs == 0:
+        return best_d2, best_z, best_h, best_m, np.zeros((0,), dtype=np.uint16)
+
+    m_cnt = 1 << k_level
+    if batch_size is None:
+        if m_mode == "fast":
+            batch_size = min(2048, max(512, 16384 // m_cnt))
+        else:
+            batch_size = min(2048, max(256, 8192 // m_cnt))
 
     for start in range(0, n_vecs, batch_size):
         end = min(start + batch_size, n_vecs)
@@ -490,32 +1596,113 @@ def _decode_lk_batch(
         d2_b = best_d2[start:end]
         z_b = best_z[start:end]
         m_b = best_m[start:end]
-        a_b = best_a[start:end]
+        cm_b = best_cmask[start:end]
         h_b = best_h[start:end]
 
-        _decode_half_cosets_exact(
-            yb,
-            k_level=k_level,
-            z_max=z_max,
-            cur_best_d2=d2_b,
-            cur_best_z=z_b,
-            cur_best_m=m_b,
-            cur_best_a=a_b,
-            cur_best_h=h_b,
-            half_val=0,
-        )
-        _decode_half_cosets_exact(
-            yb - 1.0,
-            k_level=k_level,
-            z_max=z_max,
-            cur_best_d2=d2_b,
-            cur_best_z=z_b,
-            cur_best_m=m_b,
-            cur_best_a=a_b,
-            cur_best_h=h_b,
-            half_val=1,
-        )
+        prep0 = _prep_half(yb, z_max)
+        prep1 = _prep_half(yb - 1.0, z_max)
+        l1_0 = _prep_l1_fht(prep0, k_level)
+        l1_1 = _prep_l1_fht(prep1, k_level)
 
+        if m_mode == "exact":
+            # Dense cross-half L=1 Plotkin warmup across all 2^k cosets tightens best_d2
+            # so 8x8 quarter-FHT prunes ~99.95% of (qt, qx) blocks on both halves.
+            _seed_plotkin_all_cosets_1x1(
+                prep0,
+                l1_0,
+                half_val=0,
+                k_level=k_level,
+                cur_best_d2=d2_b,
+                cur_best_z=z_b,
+                cur_best_h=h_b,
+                cur_best_m=m_b,
+                cur_best_cmask=cm_b,
+            )
+            _seed_plotkin_all_cosets_1x1(
+                prep1,
+                l1_1,
+                half_val=1,
+                k_level=k_level,
+                cur_best_d2=d2_b,
+                cur_best_z=z_b,
+                cur_best_h=h_b,
+                cur_best_m=m_b,
+                cur_best_cmask=cm_b,
+            )
+            xd0 = l1_0[0] if l1_0[6] is None else None
+            xd1 = l1_1[0] if l1_1[6] is None else None
+            _exact_qfht_half_certify(
+                prep0,
+                half_val=0,
+                k_level=k_level,
+                cur_best_d2=d2_b,
+                cur_best_z=z_b,
+                cur_best_h=h_b,
+                cur_best_m=m_b,
+                cur_best_cmask=cm_b,
+                xd_f32=xd0,
+            )
+            _exact_qfht_half_certify(
+                prep1,
+                half_val=1,
+                k_level=k_level,
+                cur_best_d2=d2_b,
+                cur_best_z=z_b,
+                cur_best_h=h_b,
+                cur_best_m=m_b,
+                cur_best_cmask=cm_b,
+                xd_f32=xd1,
+            )
+        else:
+            # Cross-half top-4 coset seed followed by lossless exact-bound-pruned B2_4x2 cascade
+            k1_info0 = _seed_plotkin_top_cosets(
+                prep0,
+                l1_0,
+                half_val=0,
+                k_level=k_level,
+                cur_best_d2=d2_b,
+                cur_best_z=z_b,
+                cur_best_h=h_b,
+                cur_best_m=m_b,
+                cur_best_cmask=cm_b,
+            )
+            k1_info1 = _seed_plotkin_top_cosets(
+                prep1,
+                l1_1,
+                half_val=1,
+                k_level=k_level,
+                cur_best_d2=d2_b,
+                cur_best_z=z_b,
+                cur_best_h=h_b,
+                cur_best_m=m_b,
+                cur_best_cmask=cm_b,
+            )
+            _plotkin2_cascade_half(
+                prep0,
+                l1_0,
+                k1_info0,
+                half_val=0,
+                k_level=k_level,
+                cur_best_d2=d2_b,
+                cur_best_z=z_b,
+                cur_best_h=h_b,
+                cur_best_m=m_b,
+                cur_best_cmask=cm_b,
+            )
+            _plotkin2_cascade_half(
+                prep1,
+                l1_1,
+                k1_info1,
+                half_val=1,
+                k_level=k_level,
+                cur_best_d2=d2_b,
+                cur_best_z=z_b,
+                cur_best_h=h_b,
+                cur_best_m=m_b,
+                cur_best_cmask=cm_b,
+            )
+
+    best_a = _c_mask_to_rm_msg(best_cmask)
     return best_d2, best_z, best_h, best_m, best_a
 
 
@@ -527,13 +1714,12 @@ def _reconstruct_int_points(
     *,
     k_level: int,
 ) -> np.ndarray:
-    """Reconstruct exact integer lattice coordinates ``p = h + 2*(c ^ u_m) + 4*z_tilde``."""
-    cw_bin, _, _ = _rm25_codebooks()
-    u_bin, _, _, _ = l5_coset_table(k_level)
-    c_bin = cw_bin[rm_msg.astype(np.int64)]
-    u_sel = u_bin[coset_idx.astype(np.int64)]
-    b_bin = (c_bin ^ u_sel).astype(np.int64)
-    return half_bit.astype(np.int64)[..., None] + 2 * b_bin + 4 * z_tilde.astype(np.int64)
+    """Zero-SRAM exact integer lattice reconstruction ``p = h + 2*(c ^ u_m) + 4*z_tilde``."""
+    _, u_masks, _, _ = l5_coset_table(k_level)
+    c_masks = _rm25_encode_masks_zero_sram(rm_msg)
+    b_masks = c_masks ^ u_masks[coset_idx.astype(np.int64)]
+    b_bits = ((b_masks[..., None] >> _IDX32_U32) & np.uint32(1)).astype(np.int64)
+    return half_bit.astype(np.int64)[..., None] + 2 * b_bits + 4 * z_tilde.astype(np.int64)
 
 
 def nearest_l5(
@@ -541,8 +1727,9 @@ def nearest_l5(
     *,
     k_level: int = L5_MAX_LEVEL,
     unit_covolume: bool = False,
+    mode: str = "exact",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """100%-certified exact nearest point in the 32D non-unimodular lattice ``L_k``.
+    """Nearest point in the 32D non-unimodular lattice ``L_k``.
 
     Parameters
     ----------
@@ -554,12 +1741,17 @@ def nearest_l5(
         If ``True``, interprets ``x`` and returns ``y`` in unit-covolume (``det = 1``) scaling;
         if ``False`` (default), operates in exact integer scaling ``L_k subset Z^32``
         (``det(L_k) = 2^{48 - k_level}``).
+    mode:
+        ``"exact"`` (default): 100%-certified exact CVP via decoupled 8x8 quarter-FHT ``RM(2,5)``.
+        ``"fast"``: exact-bound-pruned 2-level Plotkin-Dumer ``B2_4x2`` (``L=8``) soft decoder
+        with exact ``L_k`` membership & parity.
 
     Returns
     -------
     ``(y, half_bit, coset_idx, rm_msg)`` with shapes ``(..., 32)``, ``(...)``, ``(...)``, ``(...)``.
     """
     k = _validate_k_level(k_level)
+    m_mode = _validate_mode(mode)
     v = np.asarray(x, dtype=np.float64)
     if v.shape[-1] != L5_DIM:
         raise ValueError(f"Expected last dim {L5_DIM}, got {v.shape}")
@@ -567,7 +1759,7 @@ def nearest_l5(
     scale = l5_unit_covolume_scale(k) if unit_covolume else 1.0
     v2 = v.reshape(-1, L5_DIM) / scale
 
-    _, z_tilde, h_bit, m_idx, a_msg = _decode_lk_batch(v2, k_level=k, z_max=None)
+    _, z_tilde, h_bit, m_idx, a_msg = _decode_lk_batch(v2, k_level=k, z_max=None, mode=m_mode)
     p_int = _reconstruct_int_points(z_tilde, h_bit, m_idx, a_msg, k_level=k)
     y = p_int.astype(np.float64) * scale
     return (
@@ -582,9 +1774,10 @@ def nearest_bw32(
     x: np.ndarray,
     *,
     unit_covolume: bool = False,
+    mode: str = "exact",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """100%-certified exact nearest point in ``BW_32 = L_0`` (returns ``(y, half_bit, rm_msg)``)."""
-    y, h_bit, _, a_msg = nearest_l5(x, k_level=0, unit_covolume=unit_covolume)
+    """Nearest point in ``BW_32 = L_0`` (returns ``(y, half_bit, rm_msg)``)."""
+    y, h_bit, _, a_msg = nearest_l5(x, k_level=0, unit_covolume=unit_covolume, mode=mode)
     return y, h_bit, a_msg
 
 
@@ -594,12 +1787,20 @@ def nearest_l5_bounded(
     box_bits: int = 4,
     k_level: int = L5_MAX_LEVEL,
     symmetric: bool = True,
+    mode: str = "exact",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """100%-certified exact nearest point in the algebraic bit-packed codebook ``L_k cap [0, 2^R)^32``.
+    """Nearest point in the algebraic bit-packed codebook ``L_k cap [0, 2^R)^32``.
 
     Codebook points satisfy ``y = (h + 2*(c ^ u_m) + 4*z_tilde) + shift_base`` with
     ``z_tilde in {0, ..., 2^{R-2} - 1}^32`` and exact parity
     ``sum(z_tilde) == p_m ^ parity(c & u_m) (mod 2)``.
+
+    Parameters
+    ----------
+    mode:
+        ``"exact"`` (default): 100%-certified exact CVP via decoupled 8x8 quarter-FHT ``RM(2,5)``.
+        ``"fast"``: exact-bound-pruned 2-level Plotkin-Dumer ``B2_4x2`` (``L=8``) soft decoder
+        (``<= 0.0001 dB`` SQNR loss at ``k=5``, 100% exact ``L_k`` membership & parity).
 
     Returns
     -------
@@ -607,6 +1808,7 @@ def nearest_l5_bounded(
     """
     r = _validate_box_bits(box_bits)
     k = _validate_k_level(k_level)
+    m_mode = _validate_mode(mode)
     arr = np.asarray(v, dtype=np.float64)
     if arr.shape[-1] != L5_DIM:
         raise ValueError(f"Expected last dim {L5_DIM}, got {arr.shape}")
@@ -615,7 +1817,7 @@ def nearest_l5_bounded(
     z_max = (1 << (r - 2)) - 1
     v2 = arr.reshape(-1, L5_DIM) - shift_base
 
-    _, z_tilde, h_bit, m_idx, a_msg = _decode_lk_batch(v2, k_level=k, z_max=z_max)
+    _, z_tilde, h_bit, m_idx, a_msg = _decode_lk_batch(v2, k_level=k, z_max=z_max, mode=m_mode)
     p_int = _reconstruct_int_points(z_tilde, h_bit, m_idx, a_msg, k_level=k)
     y = p_int.astype(np.float64) + shift_base
     return (
@@ -988,16 +2190,21 @@ def quantize_l5_block(
     symmetric: bool = True,
     alpha_grid: tuple[float, ...] | None = None,
     fwht_block: int = 0,
+    mode: str = "exact",
 ) -> L5QuantizedTensor:
     """Quantize ``(..., K)`` weights into bit-packed algebraic ``L_k`` codes + FP16 group gains.
 
     For each group of ``group_size`` weights (default 64 = two 32D vectors, matching ``E8`` g64),
     searches the Sabin-Gray radial scaling factor ``alpha`` minimizing reconstruction MSE on the
-    exact bounded ``L_k cap [0, 2^box_bits)^32`` codebook and stores the closed-form optimal
+    bounded ``L_k cap [0, 2^box_bits)^32`` codebook and stores the closed-form optimal
     least-squares FP16 gain ``s = <w, y> / <y, y>``.
+
+    Set ``mode="fast"`` to opt into the exact-bound-pruned 2-level Plotkin-Dumer ``B2_4x2``
+    decoder (``<= 0.0001 dB`` SQNR loss vs default ``mode="exact"``).
     """
     r = _validate_box_bits(box_bits)
     k = _validate_k_level(k_level)
+    m_mode = _validate_mode(mode)
     if group_size <= 0 or group_size % L5_DIM != 0:
         raise ValueError(f"group_size={group_size} must be a positive multiple of {L5_DIM}")
     if fwht_block not in (0, 32, 64):
@@ -1050,6 +2257,7 @@ def quantize_l5_block(
             box_bits=r,
             k_level=k,
             symmetric=symmetric,
+            mode=m_mode,
         )
         yg = y_flat.reshape(g_tot, vecs_per_group, L5_DIM)
         denom = np.sum(yg * yg, axis=(1, 2))

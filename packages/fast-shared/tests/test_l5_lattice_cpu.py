@@ -77,9 +77,7 @@ def _bruteforce_lk_d2(y_vec: np.ndarray, *, k_level: int, z_max: int | None) -> 
             err = np.where(b == 1, e1, e0).sum(axis=1)
             cpar = np.where(b == 1, p1, p0).sum(axis=1) & 1
             and_m = cw_masks & u_masks[m]
-            tpar = int(p_bits[m]) ^ (
-                np.array([bin(int(v)).count("1") & 1 for v in and_m], dtype=np.int64)
-            )
+            tpar = int(p_bits[m]) ^ (np.bitwise_count(and_m) & 1).astype(np.int64)
             nf = cpar ^ tpar
             dlt = np.where(b == 1, d1, d0).min(axis=1)
             mv = float((err + np.where(nf == 1, dlt, 0.0)).min())
@@ -367,3 +365,192 @@ def test_l5_gaussian_sqnr_beats_bw32_and_beats_e8_rate_distortion_efficiency() -
     rd_l5_r4 = st_l5_r4.sqnr_db - 6.0205999 * st_l5_r4.payload_bpw
     assert rd_l5_r3 > rd_e8_2b + 0.3, f"L5-R3 RD {rd_l5_r3:.3f} vs E8-2b RD {rd_e8_2b:.3f}"
     assert rd_l5_r4 > rd_e8_3b + 0.3, f"L5-R4 RD {rd_l5_r4:.3f} vs E8-3b RD {rd_e8_3b:.3f}"
+
+
+# ---------------------------------------------------------------------------
+# 6. Decoupled 8x8 Quarter-FHT (exact) & Plotkin-Dumer B2_4x2 (fast) CPU Suite
+# ---------------------------------------------------------------------------
+
+
+def test_hot_paths_do_not_allocate_65k_table_or_import_mlx() -> None:
+    """Neither exact nor fast CVP hot paths should allocate the 10 MB 65,536-row RM(2,5) LUT or import mlx."""
+    repo_root = Path(__file__).resolve().parents[3]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root / "packages" / "fast-shared" / "src")
+    code = (
+        "import sys, numpy as np\n"
+        "import fast_shared.l5_lattice as l5\n"
+        "rng = np.random.default_rng(7)\n"
+        "x = rng.standard_normal((16, 32)) * 3.5\n"
+        "w = rng.standard_normal((2, 128))\n"
+        "for mode in ('exact', 'fast'):\n"
+        "    l5.nearest_l5(x, k_level=5, mode=mode)\n"
+        "    l5.nearest_bw32(x, mode=mode)\n"
+        "    l5.nearest_l5_bounded(x, box_bits=4, k_level=5, mode=mode)\n"
+        "    qt = l5.quantize_l5_block(w, box_bits=4, k_level=5, fwht_block=64, mode=mode)\n"
+        "    l5.dequantize_l5_np(qt)\n"
+        "assert 'mlx' not in sys.modules, 'l5_lattice must not import mlx'\n"
+        "assert l5._RM25_CW_BIN_CACHE is None, '65k CW_bin cache allocated on hot path'\n"
+        "assert l5._RM25_CW_PM_F32_CACHE is None, '65k CW_pm cache allocated on hot path'\n"
+        "assert l5._RM25_CW_MASKS_CACHE is None, '65k CW_masks cache allocated on hot path'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+
+
+def test_c_mask_to_rm_msg_exhaustive_bijection() -> None:
+    """5-stage bitwise Mobius ANF transform must invert all 65,536 RM(2,5) codewords exactly."""
+    from fast_shared.l5_lattice import _c_mask_to_rm_msg, _rm25_encode_masks_zero_sram
+
+    _, _, cw_masks = _rm25_codebooks()
+    msgs = _c_mask_to_rm_msg(cw_masks)
+    assert msgs.dtype == np.uint16
+    assert np.array_equal(msgs, np.arange(65536, dtype=np.uint16))
+    assert np.array_equal(_rm25_encode_masks_zero_sram(msgs), cw_masks)
+
+
+@pytest.mark.parametrize("mode", ["exact", "fast"])
+def test_l5_edge_shapes_special_inputs_and_invalid_mode(mode: str) -> None:
+    """Verify empty, 1D, 3D, all-zero, all-ones, ties, asymmetric, and huge outliers."""
+    # Empty inputs
+    empty2 = np.zeros((0, L5_DIM), dtype=np.float64)
+    y0, z0, h0, m0, a0 = nearest_l5_bounded(empty2, box_bits=4, k_level=5, mode=mode)
+    assert y0.shape == (0, L5_DIM) and z0.shape == (0, L5_DIM)
+    assert h0.shape == (0,) and m0.shape == (0,) and a0.shape == (0,)
+
+    empty3 = np.zeros((2, 0, L5_DIM), dtype=np.float64)
+    yu0, hu0, mu0, au0 = nearest_l5(empty3, k_level=5, mode=mode)
+    assert yu0.shape == (2, 0, L5_DIM) and hu0.shape == (2, 0) and mu0.shape == (2, 0) and au0.shape == (2, 0)
+
+    # 1D input (single vector)
+    v1 = np.zeros((L5_DIM,), dtype=np.float64)
+    y1, z1, h1, m1, a1 = nearest_l5_bounded(v1, box_bits=4, k_level=5, symmetric=False, mode=mode)
+    assert y1.shape == (L5_DIM,) and z1.shape == (L5_DIM,)
+    assert h1.shape == () and m1.shape == () and a1.shape == ()
+    assert float(np.max(np.abs(y1))) == 0.0
+    assert bool(is_in_l5_int(y1, k_level=5))
+
+    # Special inputs: all-zeros, all-ones (diff==0 on h=0), ties, extreme bounded & unbounded outliers
+    rng = np.random.default_rng(9001)
+    special = np.vstack(
+        [
+            np.zeros((1, L5_DIM)),
+            np.ones((1, L5_DIM)),
+            np.full((1, L5_DIM), 0.5),
+            np.full((1, L5_DIM), -7.5),
+            rng.normal(0.0, 500.0, size=(2, L5_DIM)),
+            rng.normal(0.0, 1e6, size=(2, L5_DIM)),
+        ]
+    )
+    for sym in (True, False):
+        yb, zb, hb, mb, ab = nearest_l5_bounded(special, box_bits=4, k_level=5, symmetric=sym, mode=mode)
+        shift = -7.5 if sym else 0.0
+        p_int = np.rint(yb - shift).astype(np.int64)
+        assert bool(np.all(is_in_l5_int(p_int, k_level=5)))
+        assert int(p_int.min()) >= 0 and int(p_int.max()) <= 15
+        packed = pack_l5_codes(zb, hb, mb, ab, box_bits=4, k_level=5)
+        p_rec, z_rec, h_rec, m_rec, a_rec = unpack_l5_codes(packed, num_vecs=len(special), box_bits=4, k_level=5)
+        assert np.array_equal(p_rec, p_int) and np.array_equal(z_rec, zb) and np.array_equal(a_rec, ab)
+
+    yu, hu, mu, au = nearest_l5(special, k_level=5, mode=mode)
+    assert bool(np.all(is_in_l5_int(yu, k_level=5)))
+    # All-zeros and all-ones are exact L_5 lattice points (distance 0)
+    assert float(np.sum((special[0] - yu[0]) ** 2)) == 0.0
+    assert float(np.sum((special[1] - yu[1]) ** 2)) == 0.0
+
+    # Invalid mode raises ValueError
+    with pytest.raises(ValueError, match="Expected mode"):
+        nearest_l5(v1, mode="invalid")
+    with pytest.raises(ValueError, match="Expected mode"):
+        nearest_bw32(v1, mode="invalid")
+    with pytest.raises(ValueError, match="Expected mode"):
+        nearest_l5_bounded(v1, mode="invalid")
+    with pytest.raises(ValueError, match="Expected mode"):
+        quantize_l5_block(np.zeros((2, 64)), mode="invalid")
+
+
+@pytest.mark.parametrize("k_level", [0, 1, 2, 3, 4, 5])
+def test_exact_qfht_matches_bruteforce_all_k_levels_and_asymmetric(k_level: int) -> None:
+    """Verify 8x8 quarter-FHT exact mode matches exhaustive brute force across all k=0..5 and asymmetric boxes."""
+    rng = np.random.default_rng(4040 + k_level)
+    x_asym = rng.uniform(-1.0, 17.0, size=(3, L5_DIM))
+    x_asym[-1] = rng.normal(0.0, 250.0, size=(L5_DIM,))
+    y, z, h, m, a = nearest_l5_bounded(x_asym, box_bits=4, k_level=k_level, symmetric=False, mode="exact")
+    p_int = np.rint(y).astype(np.int64)
+    assert bool(np.all(is_in_l5_int(p_int, k_level=k_level)))
+    assert int(p_int.min()) >= 0 and int(p_int.max()) <= 15
+    for i in range(len(x_asym)):
+        d2_got = float(np.sum((x_asym[i] - y[i]) ** 2))
+        d2_bf = _bruteforce_lk_d2(x_asym[i], k_level=k_level, z_max=3)
+        assert abs(d2_got - d2_bf) < 1e-9, f"k={k_level} row {i}: {d2_got} vs {d2_bf}"
+
+
+@pytest.mark.parametrize("box_bits,alpha", [(3, 2.10), (4, 3.50), (5, 6.00)])
+def test_fast_mode_plotkin_b2_4x2_validity_packing_and_sqnr(box_bits: int, alpha: float) -> None:
+    """Verify mode='fast' (B2_4x2, L=8) satisfies 100% membership, lossless packing, and <= 0.001 dB SQNR loss."""
+    rng = np.random.default_rng(7000 + box_bits)
+    x = rng.standard_normal((256, L5_DIM))
+    x = (x / (np.sqrt(np.mean(x * x, axis=1, keepdims=True)) + 1e-12)) * alpha
+
+    ye, _, _, _, _ = nearest_l5_bounded(x, box_bits=box_bits, k_level=5, symmetric=True, mode="exact")
+    yf, zf, hf, mf, af = nearest_l5_bounded(x, box_bits=box_bits, k_level=5, symmetric=True, mode="fast")
+
+    shift_base = -0.5 * float((1 << box_bits) - 1)
+    pf = np.rint(yf - shift_base).astype(np.int64)
+    assert bool(np.all(is_in_l5_int(pf, k_level=5)))
+    assert int(pf.min()) >= 0 and int(pf.max()) < (1 << box_bits)
+    assert int(zf.max()) < (1 << (box_bits - 2))
+
+    # Bit-packing lossless roundtrip on fast-mode output
+    packed = pack_l5_codes(zf, hf, mf, af, box_bits=box_bits, k_level=5)
+    p_rec, z_rec, h_rec, m_rec, a_rec = unpack_l5_codes(packed, num_vecs=len(x), box_bits=box_bits, k_level=5)
+    assert np.array_equal(p_rec, pf)
+    assert np.array_equal(z_rec, zf)
+    assert np.array_equal(h_rec, hf)
+    assert np.array_equal(m_rec, mf)
+    assert np.array_equal(a_rec, af)
+
+    sig = float(np.mean(x * x))
+    mse_e = float(np.mean((x - ye) ** 2))
+    mse_f = float(np.mean((x - yf) ** 2))
+    sqnr_e = 10.0 * math.log10(sig / mse_e)
+    sqnr_f = 10.0 * math.log10(sig / mse_f)
+    assert sqnr_f >= sqnr_e - 0.001, f"R={box_bits}: fast SQNR {sqnr_f:.5f} dB vs exact {sqnr_e:.5f} dB"
+
+
+def test_quantize_l5_block_fast_mode_matches_exact_sqnr() -> None:
+    """End-to-end 6-alpha Sabin-Gray + FWHT-64 block quantization in fast mode matches exact within 0.001 dB."""
+    rng = np.random.default_rng(8080)
+    w = rng.standard_normal((16, 256))
+    qt_ex = quantize_l5_block(w, box_bits=4, k_level=5, group_size=64, fwht_block=64, mode="exact")
+    qt_fa = quantize_l5_block(w, box_bits=4, k_level=5, group_size=64, fwht_block=64, mode="fast")
+    st_ex = l5_quant_stats(w, qt_ex)
+    st_fa = l5_quant_stats(w, qt_fa)
+    assert st_fa.sqnr_db >= st_ex.sqnr_db - 0.001, f"fast {st_fa.sqnr_db:.5f} vs exact {st_ex.sqnr_db:.5f}"
+    assert np.all(np.isfinite(dequantize_l5_np(qt_fa)))
+
+
+def test_cpu_exact_and_fast_throughput_smoke() -> None:
+    """Guard against accidental regression back to the slow 65k-row dense GEMM (~360 vecs/s)."""
+    import time
+
+    rng = np.random.default_rng(9090)
+    x = rng.standard_normal((256, L5_DIM))
+    x = (x / (np.sqrt(np.mean(x * x, axis=1, keepdims=True)) + 1e-12)) * 3.50
+
+    # Warmup
+    nearest_l5_bounded(x[:32], box_bits=4, k_level=5, mode="exact")
+    nearest_l5_bounded(x[:32], box_bits=4, k_level=5, mode="fast")
+
+    for mode in ("exact", "fast"):
+        t0 = time.perf_counter()
+        nearest_l5_bounded(x, box_bits=4, k_level=5, mode=mode)
+        dt = time.perf_counter() - t0
+        vps = len(x) / max(dt, 1e-9)
+        assert vps >= 2000.0, f"mode={mode} regressed to {vps:.1f} vecs/s (expected >= 2,000 vecs/s)"
