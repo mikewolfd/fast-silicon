@@ -587,3 +587,69 @@ def test_batched_and_quantized_qsa_4d_zero_copy_gather_chaos_metal(
 
     monkeypatch.setenv("FAST_SILICON_DISABLE_ZERO_COPY_GATHER", "1")
     assert not ks.can_use_qsa_zero_copy_block_gather_batched(q_mx, k_mx, v_mx, blks_mx, ratio=ratio)
+
+
+@pytest.mark.skipif(
+    not (mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu),
+    reason="Requires Apple Silicon Metal GPU",
+)
+def test_sparse_gather_sdpa_4d_quant_ht_parity_metal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `fs-i7h3`: zero-copy 4D Split-K `layout='ht'` quantized gather (`Q8` & `Q4-QuaRot`, `-1` masks)."""
+    from fast_shared.kv_quant import get_hadamard_bank  # noqa: PLC0415
+
+    rng = np.random.default_rng(808)
+    h_q, h_kv, l_len, l_cap, d = 16, 4, 16387, 16640, 256
+    bank = get_hadamard_bank(d)
+    monkeypatch.delenv("FAST_SILICON_DISABLE_ZERO_COPY_GATHER", raising=False)
+
+    surv_np = np.stack([rng.choice(l_len, size=512, replace=False).astype(np.int32) for _ in range(h_kv)], axis=0)
+    surv_np[:, -19:] = -1
+    surv_mx = mx.array(surv_np, dtype=mx.int32)
+
+    for bits, use_quarot, tol in ((8, False, 1.5e-2), (4, True, 2.0e-2)):
+        q_raw = mx.array((rng.standard_normal((1, h_q, 1, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        k_raw = mx.array((rng.standard_normal((1, h_kv, l_len, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        v_raw = mx.array((rng.standard_normal((1, h_kv, l_len, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        if use_quarot:
+            q_in = bank.transform(q_raw, inverse=False)
+            k_in = bank.transform(k_raw, inverse=False)
+            v_in = bank.transform(v_raw, inverse=False)
+        else:
+            q_in, k_in, v_in = q_raw, k_raw, v_raw
+
+        k_pad = mx.concatenate([k_in, mx.zeros((1, h_kv, l_cap - l_len, d), dtype=mx.bfloat16)], axis=2)
+        v_pad = mx.concatenate([v_in, mx.zeros((1, h_kv, l_cap - l_len, d), dtype=mx.bfloat16)], axis=2)
+        k_q = tuple(mx.quantize(k_pad, group_size=64, bits=bits))
+        v_q = tuple(mx.quantize(v_pad, group_size=64, bits=bits))
+        q_2d = mx.contiguous(q_in[0, :, 0, :])
+
+        assert ks.can_use_sparse_gather_4d_quant_ht(q_2d, k_q, v_q, surv_mx, bits=bits, group_size=64)
+        assert not ks.can_use_sparse_gather_4d_quant_ht(q_2d, k_q, v_q, surv_mx, bits=bits, group_size=32)
+
+        got = ks.sparse_gather_sdpa_4d_quant_ht_metal(q_2d, k_q, v_q, surv_mx, bits=bits, slot_id=0, num_splits=4)
+        k_dq = mx.dequantize(*k_q, group_size=64, bits=bits, dtype=mx.bfloat16)
+        v_dq = mx.dequantize(*v_q, group_size=64, bits=bits, dtype=mx.bfloat16)
+        mx.eval(got, k_dq, v_dq, q_2d)  # guard: allow-eval
+
+        q_np = np.array(q_2d.astype(mx.float32))  # guard: allow-fp32
+        k_np = np.array(k_dq[0].astype(mx.float32))  # guard: allow-fp32
+        v_np = np.array(v_dq[0].astype(mx.float32))  # guard: allow-fp32
+        ref = np.empty((h_q, d), dtype=np.float32)
+        sc = 1.0 / math.sqrt(float(d))
+        for qh in range(h_q):
+            kvh = qh // (h_q // h_kv)
+            valid = surv_np[kvh][surv_np[kvh] >= 0]
+            logits = (k_np[kvh, valid] @ q_np[qh]) * sc
+            logits -= np.max(logits)
+            w = np.exp(logits)
+            w /= np.sum(w)
+            ref[qh] = w @ v_np[kvh, valid]
+
+        got_eval = bank.transform(got, inverse=True) if use_quarot else got
+        ref_eval = bank.transform(mx.array(ref, dtype=mx.bfloat16), inverse=True) if use_quarot else mx.array(ref, dtype=mx.bfloat16)
+        mx.eval(got_eval, ref_eval)  # guard: allow-eval
+        diff = float(mx.max(mx.abs(got_eval.astype(mx.float32) - ref_eval.astype(mx.float32))).item())  # guard: allow-fp32
+        assert diff <= tol, f"Quantized HT 4D gather bits={bits} diff {diff:.4e} > {tol}"
+
+    monkeypatch.setenv("FAST_SILICON_DISABLE_ZERO_COPY_GATHER", "1")
+    assert not ks.can_use_sparse_gather_4d_quant_ht(q_2d, k_q, v_q, surv_mx, bits=4, group_size=64)

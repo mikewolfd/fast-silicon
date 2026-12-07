@@ -647,3 +647,58 @@ def test_gw1b_4bq_rabitq_zero_rebuild_parity_and_recall_lift(dim: int) -> None:
             m_sc = idx.score_dense(queries[:4], use_metal=True, query_bits=qb)
             c_sc = idx.score_dense(queries[:4], use_metal=False, query_bits=qb)
             assert float(np.max(np.abs(m_sc - c_sc))) <= PARITY_TOL
+
+
+@pytest.mark.parametrize("dim", [384, 512, 768, 1024])
+def test_vpack_v3_gw1b_4bq_qtiled_and_gpu_rerank(dim: int) -> None:
+    """Verify `fs-bxwc`: Q-tiled `4bQ` Stage-1 + zero-copy batched FP16 Metal rerank + `n_vecs <= eff_r` bypass."""
+    import fast_shared  # noqa: PLC0415
+    from fast_shared.vpack_compressed import (  # noqa: PLC0415
+        gw1b_4bq_dense_batch_score_metal,
+        rerank_dense_fp16_batch_metal,
+    )
+
+    assert fast_shared.gw1b_4bq_dense_batch_score_metal is gw1b_4bq_dense_batch_score_metal
+    assert fast_shared.rerank_dense_fp16_batch_metal is rerank_dense_fp16_batch_metal
+    if not metal_available():
+        return
+
+    import mlx.core as mx  # noqa: PLC0415
+
+    docs, queries = _make_anisotropic_dense(512, dim, n_queries=17, seed=909 + dim)
+    idx = CompressedVPackIndex.build(docs, codec="gw1b_fwht", include_rerank_fp16=True, use_metal=False)
+
+    # Batched Stage-1 parity across non-multiple-of-4 Q=17 + Q=1
+    for q_sub in (queries[:1], queries[:17]):
+        c_s1 = idx.score_dense(q_sub, use_metal=False, query_bits=4)
+        m_s1 = idx.score_dense(q_sub, use_metal=True, query_bits=4)
+        assert float(np.max(np.abs(m_s1 - c_s1))) <= 1e-4
+
+        # Zero-copy batched rerank exact parity on identical candidate IDs
+        cand_ids = np.stack([np.argpartition(-c_s1[i], 63)[:64].astype(np.int32) for i in range(q_sub.shape[0])], axis=0)
+        assert idx.rerank_fp16 is not None
+        rr_mx = mx.array(idx.rerank_fp16, dtype=mx.float16)
+        got_rr = rerank_dense_fp16_batch_metal(
+            mx.array(q_sub, dtype=mx.float16), rr_mx, mx.array(cand_ids, dtype=mx.uint32), dim
+        )
+        mx.eval(got_rr)  # guard: allow-eval
+        got_rr_np = np.array(got_rr, dtype=np.float32)
+        for i in range(q_sub.shape[0]):
+            ref_rr = idx.rerank_fp16[cand_ids[i]].astype(np.float32) @ q_sub[i].astype(np.float16).astype(np.float32)
+            assert float(np.max(np.abs(got_rr_np[i] - ref_rr))) <= 1e-3
+
+    # End-to-end search_dense GPU vs CPU: both rerank_top_r < N (normal) and rerank_top_r >= N (exact bypass)
+    for top_r in (64, 1024):
+        ci, cs = idx.search_dense(queries[:9], k=10, rerank_top_r=top_r, use_metal=False, query_bits=4)
+        gi, gs = idx.search_dense(queries[:9], k=10, rerank_top_r=top_r, use_metal=True, query_bits=4)
+        assert ci.shape == gi.shape == (9, 10)
+        assert float(np.max(np.abs(cs - gs))) <= 1e-3
+        # Top-1 exact match on anisotropic queries
+        assert float(np.mean(ci[:, 0] == gi[:, 0])) >= 0.99
+
+    # Stage-1-only GPU search_dense (rerank_fp16=None)
+    idx_s1 = CompressedVPackIndex.build(docs, codec="gw1b_fwht", include_rerank_fp16=False, use_metal=False)
+    ci_s1, cs_s1 = idx_s1.search_dense(queries[:5], k=10, use_metal=False, query_bits=4)
+    gi_s1, gs_s1 = idx_s1.search_dense(queries[:5], k=10, use_metal=True, query_bits=4)
+    assert float(np.max(np.abs(cs_s1 - gs_s1))) <= 1e-4
+    assert np.array_equal(ci_s1, gi_s1)

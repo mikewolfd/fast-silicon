@@ -1440,13 +1440,61 @@ def read_host_swap_used_mib() -> float:
     return round(val * scale, 2)
 
 
+class SwapWindowInfo(dict[str, Any]):
+    """Live telemetry mapping returned by `locked_swap_window` (`fs-mdwd`).
+
+    Calling `.snapshot()` inside the `with` block refreshes `hold_s`, `swap_end_mib`,
+    and `swap_delta_mib` from the live system so receipts serialized before `__exit__`
+    never silently record `hold_s=0.0, swap_delta_mib=0.0`.
+    """
+
+    def __init__(
+        self,
+        *,
+        label: str,
+        lock_path: str,
+        t_acq: float,
+        wait_s: float,
+        swap_start_mib: float,
+    ) -> None:
+        super().__init__(
+            label=label,
+            lock_path=lock_path,
+            wait_s=round(wait_s, 4),
+            hold_s=0.0,
+            swap_start_mib=swap_start_mib,
+            swap_end_mib=swap_start_mib,
+            swap_delta_mib=0.0,
+            finalized=False,
+        )
+        self._t_acq = float(t_acq)
+        self._finalized = False
+
+    def snapshot(self) -> dict[str, Any]:
+        """Refresh `hold_s`, `swap_end_mib`, and `swap_delta_mib` in place and return a plain dict copy."""
+        if not self._finalized:
+            swap_now = read_host_swap_used_mib()
+            self["hold_s"] = round(time.perf_counter() - self._t_acq, 4)
+            self["swap_end_mib"] = swap_now
+            self["swap_delta_mib"] = round(swap_now - float(self["swap_start_mib"]), 2)
+        return dict(self)
+
+    def finalize(self) -> dict[str, Any]:
+        """Idempotently capture final post-work swap/hold telemetry and freeze values."""
+        if not self._finalized:
+            self.snapshot()
+            self._finalized = True
+            self["finalized"] = True
+        return dict(self)
+
+
 @contextmanager
 def locked_swap_window(
     lock_path: str | Path = "/tmp/m4_gpu_validation.lock",
     *,
     label: str = "gpu_window",
-) -> Iterator[dict[str, Any]]:
-    """Acquire exclusive `flock` FIRST, then sample post-lock `swap_start_mib` so wait-time host swap is excluded (`fs-wvqg`)."""
+) -> Iterator[SwapWindowInfo]:
+    """Acquire exclusive `flock` FIRST, then sample post-lock `swap_start_mib` so wait-time host swap is excluded (`fs-wvqg`, `fs-mdwd`)."""
     import fcntl
 
     lp = Path(lock_path)
@@ -1456,22 +1504,17 @@ def locked_swap_window(
     fcntl.flock(fd, fcntl.LOCK_EX)
     t_acq = time.perf_counter()
     swap_start = read_host_swap_used_mib()
-    info: dict[str, Any] = {
-        "label": str(label),
-        "lock_path": str(lp),
-        "wait_s": round(t_acq - t_req, 4),
-        "hold_s": 0.0,
-        "swap_start_mib": swap_start,
-        "swap_end_mib": swap_start,
-        "swap_delta_mib": 0.0,
-    }
+    info = SwapWindowInfo(
+        label=str(label),
+        lock_path=str(lp),
+        t_acq=t_acq,
+        wait_s=t_acq - t_req,
+        swap_start_mib=swap_start,
+    )
     try:
         yield info
     finally:
-        swap_end = read_host_swap_used_mib()
-        info["hold_s"] = round(time.perf_counter() - t_acq, 4)
-        info["swap_end_mib"] = swap_end
-        info["swap_delta_mib"] = round(swap_end - swap_start, 2)
+        info.finalize()
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
 
@@ -1507,6 +1550,7 @@ __all__ = [
     "DeviceMemorySnapshot",
     "EXIT_SKIP",
     "FourBucketMemoryProbe",
+    "SwapWindowInfo",
     "check_metal_working_set_headroom",
     "check_system_quiescence",
     "check_tensor_dtypes",

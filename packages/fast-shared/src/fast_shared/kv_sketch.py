@@ -327,6 +327,46 @@ def can_use_sparse_gather_4d(
     return True
 
 
+def can_use_sparse_gather_4d_quant_ht(
+    q: mx.array,
+    k_q: tuple[mx.array, mx.array, mx.array],
+    v_q: tuple[mx.array, mx.array, mx.array],
+    survivors: mx.array,
+    *,
+    bits: int,
+    group_size: int = 64,
+) -> bool:
+    """Strict runtime guard for zero-copy 4D quantized `layout='ht'` sparse-gather FlashDecoding (`fs-i7h3`)."""
+    if zero_copy_gather_disabled():
+        return False
+    if not mx.metal.is_available() or mx.default_device().type != mx.DeviceType.gpu:
+        return False
+    if bits not in (4, 8) or int(group_size) != 64:
+        return False
+    if q.dtype != mx.bfloat16 or q.ndim != 2 or int(q.shape[1]) != 256 or survivors.ndim != 2:
+        return False
+    if not (isinstance(k_q, (tuple, list)) and isinstance(v_q, (tuple, list)) and len(k_q) == 3 and len(v_q) == 3):
+        return False
+    kw, ks, kb = k_q
+    vw, vs, vb = v_q
+    if kw.ndim != 4 or vw.ndim != 4 or ks.ndim != 4 or kb.ndim != 4 or vs.ndim != 4 or vb.ndim != 4:
+        return False
+    pack_d = 64 if bits == 8 else 32
+    if kw.dtype != mx.uint32 or vw.dtype != mx.uint32:
+        return False
+    if int(kw.shape[3]) != pack_d or int(vw.shape[3]) != pack_d:
+        return False
+    if int(ks.shape[3]) != 4 or int(kb.shape[3]) != 4 or int(vs.shape[3]) != 4 or int(vb.shape[3]) != 4:
+        return False
+    h_kv = int(kw.shape[1])
+    h_q = int(q.shape[0])
+    if h_kv <= 0 or h_q % h_kv != 0:
+        return False
+    if int(survivors.shape[0]) not in (1, h_kv, h_q) or int(survivors.shape[1]) <= 0:
+        return False
+    return True
+
+
 def can_use_qsa_zero_copy_block_gather(
     q_4d_or_2d: mx.array,
     k_4d: mx.array,
@@ -655,6 +695,221 @@ def sparse_gather_sdpa_4d_metal(
         threadgroup=(32, 8, 1),
     )
     return splitk_reduce_metal(o_part, m_part, l_part, head_dim=head_dim, num_splits=num_splits)
+
+
+@lru_cache(maxsize=32)
+def _build_sparse_gather_sdpa_4d_quant_ht_kernel(
+    gqa_ratio: int,
+    bits: Literal[8, 4],
+    num_splits: int = 4,
+):
+    """Zero-copy 4D Split-K quantized `layout='ht'` FlashDecoding (`[B, H_kv, L_cap, pack_d]`, `D=256, g=64`; `fs-i7h3`)."""
+    assert bits in (8, 4)
+    scale = 1.0 / math.sqrt(256.0)
+    if bits == 8:
+        stride_decls = """
+    const size_t H_KV  = size_t(Kw_shape[1]);
+    const size_t L_CAP = size_t(Kw_shape[2]);
+    const uint grp = lane >> 3;
+    const size_t slot_h = size_t(slot_id) * H_KV + size_t(kv_h);
+    const size_t w_base_h = slot_h * L_CAP * 64u + lane * 2u;
+    const size_t s_base_h = slot_h * L_CAP * 4u + grp;
+        """
+        load_k_dot = """
+        const size_t w_off = w_base_h + size_t(tok_i) * 64u;
+        const size_t s_off = s_base_h + size_t(tok_i) * 4u;
+        const float ks = float(Ks[s_off]);
+        const float kb = float(Kb[s_off]);
+        const uint w0 = Kw[w_off + 0u];
+        const uint w1 = Kw[w_off + 1u];
+        float psum = 0.0f;
+        psum = metal::fma(q_reg[0], metal::fma(float( w0        & 0xFFu), ks, kb), psum);
+        psum = metal::fma(q_reg[1], metal::fma(float((w0 >>  8) & 0xFFu), ks, kb), psum);
+        psum = metal::fma(q_reg[2], metal::fma(float((w0 >> 16) & 0xFFu), ks, kb), psum);
+        psum = metal::fma(q_reg[3], metal::fma(float((w0 >> 24) & 0xFFu), ks, kb), psum);
+        psum = metal::fma(q_reg[4], metal::fma(float( w1        & 0xFFu), ks, kb), psum);
+        psum = metal::fma(q_reg[5], metal::fma(float((w1 >>  8) & 0xFFu), ks, kb), psum);
+        psum = metal::fma(q_reg[6], metal::fma(float((w1 >> 16) & 0xFFu), ks, kb), psum);
+        psum = metal::fma(q_reg[7], metal::fma(float((w1 >> 24) & 0xFFu), ks, kb), psum);
+        """
+        acc_v = """
+        const float vs = float(Vs[s_off]);
+        const float vb = float(Vb[s_off]);
+        const uint vw0 = Vw[w_off + 0u];
+        const uint vw1 = Vw[w_off + 1u];
+        o_reg[0] = metal::fma(o_reg[0], alpha, p * metal::fma(float( vw0        & 0xFFu), vs, vb));
+        o_reg[1] = metal::fma(o_reg[1], alpha, p * metal::fma(float((vw0 >>  8) & 0xFFu), vs, vb));
+        o_reg[2] = metal::fma(o_reg[2], alpha, p * metal::fma(float((vw0 >> 16) & 0xFFu), vs, vb));
+        o_reg[3] = metal::fma(o_reg[3], alpha, p * metal::fma(float((vw0 >> 24) & 0xFFu), vs, vb));
+        o_reg[4] = metal::fma(o_reg[4], alpha, p * metal::fma(float( vw1        & 0xFFu), vs, vb));
+        o_reg[5] = metal::fma(o_reg[5], alpha, p * metal::fma(float((vw1 >>  8) & 0xFFu), vs, vb));
+        o_reg[6] = metal::fma(o_reg[6], alpha, p * metal::fma(float((vw1 >> 16) & 0xFFu), vs, vb));
+        o_reg[7] = metal::fma(o_reg[7], alpha, p * metal::fma(float((vw1 >> 24) & 0xFFu), vs, vb));
+        """
+    else:
+        stride_decls = """
+    const size_t H_KV  = size_t(Kw_shape[1]);
+    const size_t L_CAP = size_t(Kw_shape[2]);
+    const uint grp = lane >> 3;
+    const size_t slot_h = size_t(slot_id) * H_KV + size_t(kv_h);
+    const size_t w_base_h = slot_h * L_CAP * 32u + lane;
+    const size_t s_base_h = slot_h * L_CAP * 4u + grp;
+        """
+        load_k_dot = """
+        const size_t w_off = w_base_h + size_t(tok_i) * 32u;
+        const size_t s_off = s_base_h + size_t(tok_i) * 4u;
+        const float ks = float(Ks[s_off]);
+        const float kb = float(Kb[s_off]);
+        const uint kw = Kw[w_off];
+        float psum = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            float kf = metal::fma(float((kw >> (i * 4u)) & 0xFu), ks, kb);
+            psum = metal::fma(q_reg[i], kf, psum);
+        }
+        """
+        acc_v = """
+        const float vs = float(Vs[s_off]);
+        const float vb = float(Vb[s_off]);
+        const uint vw = Vw[w_off];
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            float vf = metal::fma(float((vw >> (i * 4u)) & 0xFu), vs, vb);
+            o_reg[i] = metal::fma(o_reg[i], alpha, p * vf);
+        }
+        """
+
+    source = f"""
+    constexpr uint GQA = {gqa_ratio}u;
+    constexpr uint NUM_SPLITS = {num_splits}u;
+    constexpr float SCALE = {scale:.10f}f;
+
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint split_id = threadgroup_position_in_grid.y;
+    const uint q_h = threadgroup_position_in_grid.z;
+    const uint kv_h = q_h / GQA;
+    const uint surv_rows = survivors_shape[0];
+    const uint surv_h = (surv_rows == 1u) ? 0u : ((surv_rows == Q_shape[0]) ? q_h : kv_h);
+    const uint slot_id = uint(cfg[0]);
+    const uint top_k = survivors_shape[1];
+    const uint d0 = lane * 8u;
+    {stride_decls}
+
+    float q_reg[8];
+    const uint q_base = q_h * 256u + d0;
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) q_reg[i] = float(Q[q_base + i]);
+
+    const uint chunk = (top_k + NUM_SPLITS - 1u) / NUM_SPLITS;
+    const uint j_start = split_id * chunk;
+    const uint j_end = min(j_start + chunk, top_k);
+
+    float m_val = -1e30f;
+    float l_val = 0.0f;
+    float o_reg[8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+
+    const uint surv_base = surv_h * top_k;
+    for (uint j = j_start + sg; j < j_end; j += 8u) {{
+        const int tok_i = int(survivors[surv_base + j]);
+        if (tok_i < 0) continue;
+        {load_k_dot}
+        float score = simd_sum(psum) * SCALE;
+
+        float m_new = metal::max(m_val, score);
+        float alpha = (l_val > 0.0f) ? metal::exp(m_val - m_new) : 0.0f;
+        float p = metal::exp(score - m_new);
+        l_val = metal::fma(l_val, alpha, p);
+        m_val = m_new;
+        {acc_v}
+    }}
+
+    threadgroup float sh_m[8];
+    threadgroup float sh_l[8];
+    threadgroup float sh_o[8 * 256];
+    if (lane == 0u) {{
+        sh_m[sg] = m_val;
+        sh_l[sg] = l_val;
+    }}
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {{
+        sh_o[sg * 256u + d0 + i] = o_reg[i];
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {{
+        float m_all = -1e30f;
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) {{
+            if (sh_l[s] > 0.0f) m_all = metal::max(m_all, sh_m[s]);
+        }}
+        float l_all = 0.0f;
+        float w_sg[8];
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) {{
+            float w = (sh_l[s] > 0.0f) ? metal::exp(sh_m[s] - m_all) : 0.0f;
+            w_sg[s] = w;
+            l_all += sh_l[s] * w;
+        }}
+        const uint out_slot = q_h * NUM_SPLITS + split_id;
+        if (lane == 0u) {{
+            m_out[out_slot] = m_all;
+            l_out[out_slot] = l_all;
+        }}
+        const uint o_base = out_slot * 256u + d0;
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {{
+            float acc = 0.0f;
+            #pragma unroll
+            for (uint s = 0u; s < 8u; ++s) {{
+                acc = metal::fma(sh_o[s * 256u + d0 + i], w_sg[s], acc);
+            }}
+            o_out[o_base + i] = acc;
+        }}
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"fast_shared_sparse_gather_4d_ht_q{bits}_gqa{gqa_ratio}_sp{num_splits}",
+        input_names=["Q", "Kw", "Ks", "Kb", "Vw", "Vs", "Vb", "survivors", "cfg"],
+        output_names=["o_out", "m_out", "l_out"],
+        source=source,
+    )
+
+
+def sparse_gather_sdpa_4d_quant_ht_metal(
+    q_bf16: mx.array,
+    k_q: tuple[mx.array, mx.array, mx.array],
+    v_q: tuple[mx.array, mx.array, mx.array],
+    survivors_i32: mx.array,
+    *,
+    bits: Literal[8, 4],
+    slot_id: int = 0,
+    num_splits: int = 4,
+) -> mx.array:
+    """Zero-copy 4D Split-K quantized (`Q8`/`Q4` g64) `layout='ht'` FlashDecoding -> `[H_q, 256]` bf16 (`fs-i7h3`)."""
+    h_q = int(q_bf16.shape[0])
+    h_kv = int(k_q[0].shape[1])
+    gqa = h_q // h_kv
+    kern = _build_sparse_gather_sdpa_4d_quant_ht_kernel(gqa, bits, num_splits)
+    cfg = mx.array([int(slot_id)], dtype=mx.uint32)
+    o_part, m_part, l_part = kern(  # guard: allow-fp32
+        inputs=[
+            mx.contiguous(q_bf16),
+            k_q[0],
+            k_q[1],
+            k_q[2],
+            v_q[0],
+            v_q[1],
+            v_q[2],
+            mx.contiguous(survivors_i32.astype(mx.int32)),
+            cfg,
+        ],
+        output_shapes=[(h_q, num_splits, 256), (h_q, num_splits), (h_q, num_splits)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+        grid=(32, 8 * num_splits, h_q),
+        threadgroup=(32, 8, 1),
+    )
+    return splitk_reduce_metal(o_part, m_part, l_part, head_dim=256, num_splits=num_splits)
 
 
 @lru_cache(maxsize=16)

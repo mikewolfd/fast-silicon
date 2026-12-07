@@ -1218,6 +1218,158 @@ def gw1b_4bq_dense_score_metal(
     return scores
 
 
+@lru_cache(maxsize=32)
+def _build_gw1b_4bq_dense_qtiled_kernel(dim: int, q_tile: int = 4, batch_iters: int = 16) -> tuple[Any, int]:
+    """2D Q-tiled 4-bit RaBitQ Dense Metal kernel sharing each `d_bits` load across `q_tile` queries (`fs-bxwc`)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    d_valid = validate_v3_dim(dim)
+    if q_tile not in (4, 8):
+        raise ValueError(f"q_tile must be 4 or 8, got {q_tile}")
+    n_words = d_valid // 32
+    lanes = 8 if (n_words % 8 == 0) else 4
+    iters_k = n_words // lanes
+    vecs_per_sg = 32 // lanes
+    vecs_per_tg_iter = 4 * vecs_per_sg
+    scale_c = math.sqrt(math.pi / 2.0) / math.sqrt(float(d_valid))
+
+    acc_decls = "\n".join(
+        f"        uint h0_{q} = 0u, h1_{q} = 0u, h2_{q} = 0u, h3_{q} = 0u;" for q in range(q_tile)
+    )
+    acc_body = "\n".join(
+        f"""            h0_{q} += popcount(q_sh[({q}u * 4u + 0u) * N_WORDS + wi] ^ w);
+            h1_{q} += popcount(q_sh[({q}u * 4u + 1u) * N_WORDS + wi] ^ w);
+            h2_{q} += popcount(q_sh[({q}u * 4u + 2u) * N_WORDS + wi] ^ w);
+            h3_{q} += popcount(q_sh[({q}u * 4u + 3u) * N_WORDS + wi] ^ w);"""
+        for q in range(q_tile)
+    )
+    red_body = "\n".join(
+        f"""        h0_{q} = subwarp_sum_u32<LANES>(h0_{q});
+        h1_{q} = subwarp_sum_u32<LANES>(h1_{q});
+        h2_{q} = subwarp_sum_u32<LANES>(h2_{q});
+        h3_{q} = subwarp_sum_u32<LANES>(h3_{q});
+        if (lane_k == 0u && {q}u < q_cnt) {{
+            int acc = (int(DIM) - 2 * int(h0_{q}))
+                    + 2 * (int(DIM) - 2 * int(h1_{q}))
+                    + 4 * (int(DIM) - 2 * int(h2_{q}))
+                    + 8 * (int(DIM) - 2 * int(h3_{q}));
+            scores[(size_t)(q_base + {q}u) * N + n] = q_c[{q}] + fma(q_sc[{q}] * rd, float(acc), half_rd2);
+        }}"""
+        for q in range(q_tile)
+    )
+
+    src = f"""
+    constexpr uint DIM = {d_valid}u;
+    constexpr uint N_WORDS = {n_words}u;
+    constexpr uint Q_TILE = {q_tile}u;
+    constexpr uint LANES = {lanes}u;
+    constexpr uint ITERS_K = {iters_k}u;
+    constexpr uint VECS_PER_SG = {vecs_per_sg}u;
+    constexpr uint VECS_PER_TG_ITER = {vecs_per_tg_iter}u;
+    constexpr uint BATCH_ITERS = {batch_iters}u;
+    constexpr float SCALE_C = {scale_c:.10e}f;
+
+    const uint Q_TOT = (uint)q_delta_shape[0];
+    const uint N = (uint)d_norms_shape[0];
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sub_v = lane / LANES;
+    const uint lane_k = lane % LANES;
+
+    const uint q_base = threadgroup_position_in_grid.y * Q_TILE;
+    if (q_base >= Q_TOT) return;
+    const uint q_cnt = min(Q_TILE, Q_TOT - q_base);
+
+    threadgroup uint q_sh[Q_TILE * 4u * N_WORDS];
+    const uint total_qw = q_cnt * 4u * N_WORDS;
+    const device uint* qp_src = q_planes + (size_t)q_base * (4u * N_WORDS);
+    for (uint i = tid; i < total_qw; i += 128u) {{
+        q_sh[i] = qp_src[i];
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float q_sc[Q_TILE];
+    float q_c[Q_TILE];
+    #pragma unroll
+    for (uint qt = 0u; qt < Q_TILE; ++qt) {{
+        if (qt < q_cnt) {{
+            q_sc[qt] = q_delta[q_base + qt] * SCALE_C;
+            q_c[qt]  = q_const[q_base + qt];
+        }} else {{
+            q_sc[qt] = 0.0f;
+            q_c[qt]  = 0.0f;
+        }}
+    }}
+
+    const uint tg_base = threadgroup_position_in_grid.x * (VECS_PER_TG_ITER * BATCH_ITERS);
+    for (uint bi = 0u; bi < BATCH_ITERS; ++bi) {{
+        const uint n = tg_base + bi * VECS_PER_TG_ITER + sg * VECS_PER_SG + sub_v;
+        if (n >= N) break;
+
+        const device uint* row = d_bits + (size_t)n * N_WORDS;
+{acc_decls}
+        #pragma unroll(4)
+        for (uint it = 0u; it < ITERS_K; ++it) {{
+            const uint wi = lane_k + it * LANES;
+            const uint w = row[wi];
+{acc_body}
+        }}
+        const float rd = float(d_norms[n]);
+        const float half_rd2 = -0.5f * rd * rd;
+{red_body}
+    }}
+    """
+    kern = mx.fast.metal_kernel(
+        name=f"vpack_v3_gw1b_4bq_dense_qt{q_tile}_d{d_valid}_b{batch_iters}",
+        input_names=["q_planes", "q_delta", "q_const", "d_bits", "d_norms"],
+        output_names=["scores"],
+        header=_METAL_COMMON_HEADER,
+        source=src,
+    )
+    return kern, vecs_per_tg_iter * batch_iters
+
+
+def gw1b_4bq_dense_batch_score_metal(
+    q_planes: Any,
+    q_delta: Any,
+    q_const: Any,
+    d_bits: Any,
+    d_norms_f16: Any,
+    dim: int,
+    *,
+    q_tile: int = 4,
+) -> Any:
+    """Single-launch Q-tiled Metal 4-bit RaBitQ `gw1b_fwht` Dense scorer -> `[Q, N]` float32 (`fs-bxwc`)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    n_q = int(q_delta.shape[0])
+    n_vecs = int(d_norms_f16.shape[0])
+    if n_q == 0 or n_vecs == 0:
+        return mx.zeros((n_q, n_vecs), dtype=mx.float32)  # guard: allow-fp32
+    if n_q == 1:
+        return gw1b_4bq_dense_score_metal(
+            q_planes[0:1], q_delta[0:1], q_const[0:1], d_bits, d_norms_f16, dim
+        )[None, :]
+    kern, vecs_per_tg = _build_gw1b_4bq_dense_qtiled_kernel(dim, q_tile=q_tile)
+    n_tg_x = (n_vecs + vecs_per_tg - 1) // vecs_per_tg
+    n_tg_y = (n_q + q_tile - 1) // q_tile
+    (scores,) = kern(  # guard: allow-fp32
+        inputs=[
+            mx.contiguous(q_planes),
+            mx.contiguous(q_delta),
+            mx.contiguous(q_const),
+            d_bits,
+            d_norms_f16,
+        ],
+        output_shapes=[(n_q, n_vecs)],
+        output_dtypes=[mx.float32],
+        grid=(n_tg_x * 128, n_tg_y, 1),
+        threadgroup=(128, 1, 1),
+    )
+    return scores
+
+
 @lru_cache(maxsize=16)
 def _build_gw1b_dense_kernel(dim: int, batch_iters: int = 16) -> tuple[Any, int]:
     mx = _resolve_use_metal(True)
@@ -1816,6 +1968,75 @@ def _build_fp16_maxsim_rerank_kernel(dim: int) -> Any:
     )
 
 
+@lru_cache(maxsize=16)
+def _build_fp16_dense_rerank_batch_kernel(dim: int) -> Any:
+    """Zero-copy batched FP16 Dense rerank kernel (`0 B` `[Q, R, D]` gather buffer, `fs-bxwc`)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    d_valid = validate_v3_dim(dim)
+    n_h4 = d_valid // 4
+    src = f"""
+    constexpr uint N_H4 = {n_h4}u;
+    const uint Q_TOT = (uint)Q_f16_shape[0];
+    const uint R_TOT = (uint)cand_idx_shape[1];
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint r = threadgroup_position_in_grid.x * 4u + sg;
+    const uint qi = threadgroup_position_in_grid.y;
+    if (qi >= Q_TOT || r >= R_TOT) return;
+
+    const uint doc_id = cand_idx[(size_t)qi * R_TOT + r];
+    const device half4* q4 = reinterpret_cast<const device half4*>(Q_f16) + (size_t)qi * N_H4;
+    const device half4* d4 = reinterpret_cast<const device half4*>(docs_f16) + (size_t)doc_id * N_H4;
+
+    float acc = 0.0f;
+    #pragma unroll(4)
+    for (uint i = lane; i < N_H4; i += 32u) {{
+        float4 qv = float4(q4[i]);
+        float4 dv = float4(d4[i]);
+        acc = fma(qv.x, dv.x, acc);
+        acc = fma(qv.y, dv.y, acc);
+        acc = fma(qv.z, dv.z, acc);
+        acc = fma(qv.w, dv.w, acc);
+    }}
+    float tot = simd_sum(acc);
+    if (lane == 0u) {{
+        cand_scores[(size_t)qi * R_TOT + r] = tot;
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"vpack_v3_fp16_dense_rerank_batch_d{d_valid}",
+        input_names=["Q_f16", "docs_f16", "cand_idx"],
+        output_names=["cand_scores"],
+        header=_METAL_COMMON_HEADER,
+        source=src,
+    )
+
+
+def rerank_dense_fp16_batch_metal(
+    q_f16: Any,
+    docs_f16: Any,
+    cand_idx_u32: Any,
+    dim: int,
+) -> Any:
+    """Zero-copy batched FP16 dot-product rerank for `[Q, R]` candidate IDs -> `[Q, R]` float32 (`fs-bxwc`)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    n_q, n_r = int(cand_idx_u32.shape[0]), int(cand_idx_u32.shape[1])
+    if n_q == 0 or n_r == 0:
+        return mx.zeros((n_q, n_r), dtype=mx.float32)  # guard: allow-fp32
+    kern = _build_fp16_dense_rerank_batch_kernel(dim)
+    n_tg_x = (n_r + 3) // 4
+    (scores,) = kern(  # guard: allow-fp32
+        inputs=[mx.contiguous(q_f16), docs_f16, mx.contiguous(cand_idx_u32.astype(mx.uint32))],
+        output_shapes=[(n_q, n_r)],
+        output_dtypes=[mx.float32],
+        grid=(n_tg_x * 128, n_q, 1),
+        threadgroup=(128, 1, 1),
+    )
+    return scores
+
+
 def rerank_dense_fp16_metal(
     stage1_scores: Any,
     q_f16: Any,
@@ -2200,31 +2421,25 @@ class CompressedVPackIndex:
             q_rot, q_bits, q_norm, q_const = q_center_fwht_pack_metal(
                 q_mx, bufs["mu"], bufs["r1"], bufs["r2"]
             )
-            q_planes = q_delta = None
             if self.codec == "gw1b_fwht" and query_bits == 4:
                 q_planes, q_delta = quantize_query_4bit_planes_mlx(q_rot)
+                sc_all = gw1b_4bq_dense_batch_score_metal(
+                    q_planes, q_delta, q_const, bufs["codes"], bufs["norms"], self.dim
+                )
+                mx.eval(sc_all)  # guard: allow-eval
+                out = np.array(sc_all, dtype=np.float32)
+                return out[0] if was_1d else out
             out = np.empty((q_n, n_vecs), dtype=np.float32)
             for qi in range(q_n):
                 if self.codec == "gw1b_fwht":
-                    if query_bits == 4:
-                        assert q_planes is not None and q_delta is not None
-                        sc_mx = gw1b_4bq_dense_score_metal(
-                            q_planes[qi : qi + 1],
-                            q_delta[qi : qi + 1],
-                            q_const[qi : qi + 1],
-                            bufs["codes"],
-                            bufs["norms"],
-                            self.dim,
-                        )
-                    else:
-                        sc_mx = gw1b_dense_score_metal(
-                            q_bits[qi : qi + 1],
-                            q_norm[qi : qi + 1],
-                            q_const[qi : qi + 1],
-                            bufs["codes"],
-                            bufs["norms"],
-                            self.dim,
-                        )
+                    sc_mx = gw1b_dense_score_metal(
+                        q_bits[qi : qi + 1],
+                        q_norm[qi : qi + 1],
+                        q_const[qi : qi + 1],
+                        bufs["codes"],
+                        bufs["norms"],
+                        self.dim,
+                    )
                 elif self.codec == "pq4d_c16":
                     sc_mx = pq4d_c16_dense_score_metal(
                         q_rot[qi : qi + 1],
@@ -2376,6 +2591,50 @@ class CompressedVPackIndex:
         eff_k = min(int(k), n_vecs)
         eff_r = min(max(eff_k, int(rerank_top_r)), n_vecs)
         rr_store = rerank_fp16 if rerank_fp16 is not None else self.rerank_fp16
+
+        mx = _resolve_use_metal(use_metal)
+        if mx is not None and self.dim <= 2048 and self.codec == "gw1b_fwht" and query_bits == 4:
+            bufs = self._get_mlx_buffers(mx, need_rerank=(rerank_fp16 is None and self.rerank_fp16 is not None))
+            rr_mx = (
+                mx.array(rerank_fp16, dtype=mx.float16)
+                if rerank_fp16 is not None
+                else bufs.get("rerank_fp16")
+            )
+            q_mx = mx.array(q2, dtype=mx.float32)  # guard: allow-fp32
+            if rr_mx is not None and eff_r >= n_vecs:
+                q_f16 = q_mx.astype(mx.float16)
+                all_sc = mx.matmul(q_f16, rr_mx.T).astype(mx.float32)  # guard: allow-fp32
+                if eff_k < n_vecs:
+                    cand_mx = mx.argpartition(-all_sc, kth=eff_k - 1, axis=-1)[:, :eff_k].astype(mx.int32)
+                    cand_sc_mx = mx.take_along_axis(all_sc, cand_mx, axis=-1)
+                else:
+                    cand_mx = mx.broadcast_to(mx.arange(n_vecs, dtype=mx.int32)[None, :], (q_n, n_vecs))
+                    cand_sc_mx = all_sc
+            else:
+                q_rot, _qb, _qn, q_const = q_center_fwht_pack_metal(q_mx, bufs["mu"], bufs["r1"], bufs["r2"])
+                q_planes, q_delta = quantize_query_4bit_planes_mlx(q_rot)
+                stage1_mx = gw1b_4bq_dense_batch_score_metal(
+                    q_planes, q_delta, q_const, bufs["codes"], bufs["norms"], self.dim
+                )
+                if rr_mx is not None:
+                    cand_mx = mx.argpartition(-stage1_mx, kth=eff_r - 1, axis=-1)[:, :eff_r].astype(mx.uint32)
+                    cand_sc_mx = rerank_dense_fp16_batch_metal(q_mx.astype(mx.float16), rr_mx, cand_mx, self.dim)
+                elif eff_k < n_vecs:
+                    cand_mx = mx.argpartition(-stage1_mx, kth=eff_k - 1, axis=-1)[:, :eff_k].astype(mx.int32)
+                    cand_sc_mx = mx.take_along_axis(stage1_mx, cand_mx, axis=-1)
+                else:
+                    cand_mx = mx.broadcast_to(mx.arange(n_vecs, dtype=mx.int32)[None, :], (q_n, n_vecs))
+                    cand_sc_mx = stage1_mx
+            mx.eval(cand_mx, cand_sc_mx)  # guard: allow-eval
+            cand_ids = np.array(cand_mx, dtype=np.int32)
+            cand_sc = np.array(cand_sc_mx, dtype=np.float32)
+            out_idx = np.full((q_n, k), -1, dtype=np.int32)
+            out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
+            for qi in range(q_n):
+                order = np.lexsort((cand_ids[qi], -cand_sc[qi]))[:eff_k]
+                out_idx[qi, :eff_k] = cand_ids[qi, order]
+                out_sc[qi, :eff_k] = cand_sc[qi, order]
+            return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
         stage1 = self.score_dense(q2, use_metal=use_metal, query_bits=query_bits)
         out_idx = np.full((q_n, k), -1, dtype=np.int32)
@@ -3046,6 +3305,7 @@ __all__ = [
     "fwht128x2",
     "fwht128x2_inverse",
     "fwht128x2_mlx",
+    "gw1b_4bq_dense_batch_score_metal",
     "gw1b_4bq_dense_score_metal",
     "gw1b_4bq_score_dense_cpu",
     "gw1b_dense_score_metal",
@@ -3067,6 +3327,7 @@ __all__ = [
     "q_center_fwht_pack_metal",
     "quantize_query_4bit_planes_cpu",
     "quantize_query_4bit_planes_mlx",
+    "rerank_dense_fp16_batch_metal",
     "rerank_dense_fp16_metal",
     "rerank_maxsim_fp16_metal",
     "unpack_e8_2b_codes_np",

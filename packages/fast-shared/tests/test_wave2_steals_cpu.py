@@ -88,17 +88,29 @@ def test_locked_swap_window_samples_after_lock_acquire(tmp_path: Path, monkeypat
     assert isinstance(real_swap, float) and real_swap >= 0.0
 
     lock_file = tmp_path / "test.lock"
-    swap_vals = [1000.0, 2500.0, 2400.0]  # rises during wait, falls during active hold
+    # [pre-lock, post-lock start, live snapshot inside block, final exit]
+    swap_vals = [1000.0, 2500.0, 2625.5, 2400.0]
 
     monkeypatch.setattr(bench_mod, "read_host_swap_used_mib", lambda: swap_vals.pop(0))
     # First call is pre-lock (simulating another process raising swap while holding lock)
     assert bench_mod.read_host_swap_used_mib() == 1000.0
     with locked_swap_window(lock_file, label="unit") as info:
         time.sleep(0.01)
+        # fs-mdwd: in-block .snapshot() must capture live hold_s > 0 and live swap_delta_mib (never silent 0.0!)
+        mid = info.snapshot()
+        assert mid["finalized"] is False
+        assert mid["swap_start_mib"] == 2500.0
+        assert mid["swap_end_mib"] == 2625.5
+        assert mid["swap_delta_mib"] == 125.5
+        assert mid["hold_s"] >= 0.005
+    assert info["finalized"] is True
     assert info["swap_start_mib"] == 2500.0
     assert info["swap_end_mib"] == 2400.0
     assert info["swap_delta_mib"] == -100.0
     assert info["hold_s"] >= 0.005
+    # Subsequent snapshot/finalize calls after __exit__ are idempotent and do not re-sample
+    assert info.snapshot()["swap_end_mib"] == 2400.0
+    assert info.finalize()["swap_delta_mib"] == -100.0
 
 
 def test_is_repeat_loop_abort_and_structural_penalty_exemption() -> None:
