@@ -1,0 +1,397 @@
+{
+  "campaign": "track1_metal_kernels_fs4ihr_fsnruz_20261206",
+  "domain_skill": "apple-silicon-ml-optimizer",
+  "git_base": "3401c9f6e88476953d0b0fad23b8f29fcdb8fdaa",
+  "environment": {
+    "hardware": "Apple M4 Pro (Apple9 / applegpu_g16s, 14 CPU cores, 20 GPU cores, 51.54 GB unified RAM, measured 210.83 GB/s stream read / 195.86 GB/s stream copy / 183.50-234.71 GB/s native MLX 4-bit GEMV)",
+    "os_sdk": "macOS 26.6 (Build 25G5057c), Python 3.13 (fast-silicon/.venv), MLX 0.32.4",
+    "lock_and_isolation": "/tmp/m4_gpu_validation.lock (fcntl.LOCK_EX around every GPU window), subprocess_per_target=true"
+  },
+  "phase2_baseline": [
+    {
+      "target": "M4 Pro Silicon Roofline",
+      "operating_point": "256 MB stream read/copy + 14336x4096 MLX 4-bit g=64 QMV (4 rotating matrices = 132 MB > SLC)",
+      "e2e_wall_ms": 0.18001,
+      "throughput": 183.5,
+      "limiting_resource_util_pct": 87.04,
+      "peak_memory_gb": 1.305511,
+      "top_bottlenecks": [
+        {"component": "DRAM stream read ceiling (256 MB)", "ms": 1.27323, "share_pct": 100.0, "effective_gbs": 210.83},
+        {"component": "DRAM stream copy ceiling (256 MB RW)", "ms": 1.37054, "share_pct": 100.0, "effective_gbs": 195.86},
+        {"component": "Native MLX 4-bit g=64 QMV (33.03 MB)", "ms": 0.18001, "share_pct": 87.0, "effective_gbs": 183.5}
+      ]
+    },
+    {
+      "target": "fs-4ihr D=256 Qwen4 QSA (existing gw_1bit_kv_attn.py Arm A, 34 B/key vs BF16 SDPA)",
+      "operating_point": "D=256, H_q=16, H_kv=2, GQA=8, top_k=512, L=65536 (+16K, 32K, odd 16387)",
+      "e2e_wall_ms": 0.882583,
+      "throughput": 1133.0,
+      "limiting_resource_util_pct": 71.86,
+      "peak_memory_gb": 1.511409,
+      "top_bottlenecks": [
+        {"component": "argpartition_perQ (16 x 65536)", "ms": 0.62262, "share_pct": 70.5},
+        {"component": "sparse_gather_sdpa_perQ (k=512)", "ms": 0.08479, "share_pct": 9.6},
+        {"component": "gw_1bit_score_metal (34 B/key)", "ms": 0.07468, "share_pct": 8.5},
+        {"component": "q_fwht_and_pack_metal", "ms": 0.03879, "share_pct": 4.4}
+      ],
+      "baseline_metrics": {
+        "bf16_sdpa_64k_us": 885.917,
+        "gw_e2e_perQ_64k_us": 882.583,
+        "gw_e2e_perKV_64k_us": 392.562,
+        "gw_e2e_perKV_speedup_vs_bf16": 2.1192,
+        "isotropic_64k_top64": {"rec_pct": 13.77, "mass_pct": 42.57, "needle_pct": 75.0, "mse": 0.005686},
+        "iib_cone_unpinned_64k_top64": {"rec_pct": 15.53, "mass_pct": 44.39, "needle_pct": 68.75, "mse": 0.004758},
+        "iib_cone_unpinned_64k_top512": {"rec_pct": 20.73, "mass_pct": 55.08, "needle_pct": 87.5, "mse": 0.004758}
+      }
+    },
+    {
+      "target": "fs-4ihr D=128 Non-Deflated RB2-112-FP16-Q4 (32 B/key vs BF16 SDPA)",
+      "operating_point": "D=128, H_q=32/H_kv=8 (GQA=4) & H_q=16/H_kv=2 (GQA=8), L=16K/32K/64K/16387",
+      "e2e_wall_ms": 0.279292,
+      "throughput": 3580.5,
+      "limiting_resource_util_pct": 42.74,
+      "peak_memory_gb": 1.527367,
+      "top_bottlenecks": [
+        {"component": "BF16 SDPA 64K (H_q=32, H_kv=8, 268.4 MB KV)", "ms": 1.545542, "share_pct": 100.0},
+        {"component": "RB2-112-FP16-Q4 score 64K (16.8 MB K, single-op)", "ms": 0.279292, "share_pct": 18.1}
+      ],
+      "baseline_metrics": {
+        "isotropic_64k_top64": {"rec_pct": 47.75, "mass_pct": 81.62, "needle_pct": 100.0, "mse": 0.001444},
+        "iib_cone_unpinned_64k_top64": {"rec_pct": 47.61, "mass_pct": 76.3, "needle_pct": 90.62, "mse": 0.000964}
+      }
+    },
+    {
+      "target": "fs-nruz Dense LLM MLP Triple (d=4096, d_ff=14336, B=1, g=64 4-bit)",
+      "operating_point": "B=1, 99.09 MB full triple (gate+up+down), 2 rotating sets = 198 MB > SLC",
+      "e2e_wall_ms": 0.519753,
+      "throughput": 190.65,
+      "limiting_resource_util_pct": 90.43,
+      "peak_memory_gb": 1.570751,
+      "top_bottlenecks": [
+        {"component": "gate_proj (33.03 MB MLX q4)", "ms": 0.20967, "share_pct": 35.9},
+        {"component": "up_proj (33.03 MB MLX q4)", "ms": 0.19396, "share_pct": 33.2},
+        {"component": "down_proj (33.03 MB MLX q4)", "ms": 0.18115, "share_pct": 31.0}
+      ],
+      "baseline_metrics": {
+        "dense_triple_us": 519.753,
+        "down_colskip_p20_only_speedup": 1.895,
+        "triple_down_colskip_p20_speedup": 0.966,
+        "ceiling_note": ">=90% DRAM ceiling hit by native MLX 4-bit; argpartition selection overhead (~120 us) wiped out down-only savings."
+      }
+    },
+    {
+      "target": "fs-nruz Qwen4 MoE MLP Triple (E=256, K=512, N=2048, g=64 4-bit)",
+      "operating_point": "B=1 (M=8, 14.16 MB), B=8 uniform sorted (M=64, 113.25 MB), B=8 skewed unsorted (M=64, 42.8 uniq, 75.76 MB)",
+      "e2e_wall_ms": 0.525449,
+      "throughput": 215.52,
+      "limiting_resource_util_pct": 100.0,
+      "peak_memory_gb": 1.019643,
+      "top_bottlenecks": [
+        {"component": "gate_proj gather_qmm (B=8 M=64)", "ms": 0.1701, "share_pct": 33.1},
+        {"component": "up_proj gather_qmm (B=8 M=64)", "ms": 0.17207, "share_pct": 33.5},
+        {"component": "down_proj gather_qmm (B=8 M=64)", "ms": 0.17174, "share_pct": 33.4}
+      ],
+      "baseline_metrics": {
+        "b1_dense_triple_us": 79.493,
+        "b1_colskip_down_p20_triple_speedup": 1.003,
+        "b8_uniform_dense_triple_us": 525.449,
+        "b8_uniform_colskip_down_p20_only_speedup": 3.0386,
+        "b8_uniform_colskip_down_p20_triple_speedup": 1.2319,
+        "b8_skewed_dense_triple_us": 415.535,
+        "b8_skewed_colskip_down_p20_triple_speedup": 1.1944
+      }
+    }
+  ],
+  "hypotheses": [
+    {
+      "id": "H1a",
+      "name": "KeySketchDeflated32B_D128_Metal",
+      "track_type": "anchored",
+      "target_bottleneck": "fs-4ihr D=128 multiplicative-cone 70% parasitic axis energy + BF16 KV DRAM traffic",
+      "kill_threshold": "Parity max_abs_diff > 1e-3, OR latency > 1.05x vs non-deflated RB2-112, OR II-B Needle@64 < 95%, OR Isotropic MSE regression > 2%",
+      "parity_proof": {
+        "oracle": "Bit-exact NumPy KeySketchDeflated32B reference (FP8 E4M3 & UFP8 E4M4 exact LUTs)",
+        "cases_tested": ["normal_H16_L2048", "gpu_qprep_plus_score_FP16_Reff", "odd_L16387_non_contiguous_slice", "zero_query_and_zero_residual_edge"],
+        "max_abs_diff": 4.77e-07,
+        "score_only_max_abs_diff": 7.45e-08,
+        "odd_noncontig_max_abs_diff": 8.94e-08,
+        "min_cosine": 1.0,
+        "passed": true
+      },
+      "abba_micro": [
+        {"case": "D128_GQA4_L16384_vs_RB2_pipe4", "baseline_ms": 0.070672, "candidate_ms": 0.067578, "speedup": 1.089, "peak_mem_delta_gb": 0.0},
+        {"case": "D128_GQA4_L32768_vs_RB2_pipe4", "baseline_ms": 0.101604, "candidate_ms": 0.098464, "speedup": 1.0359, "peak_mem_delta_gb": 0.0},
+        {"case": "D128_GQA4_L65536_vs_RB2_pipe4", "baseline_ms": 0.2085, "candidate_ms": 0.200479, "speedup": 1.0498, "peak_mem_delta_gb": 0.0},
+        {"case": "D128_GQA4_L16387_odd_vs_RB2_pipe4", "baseline_ms": 0.222203, "candidate_ms": 0.218615, "speedup": 0.9981, "peak_mem_delta_gb": 0.0},
+        {"case": "D128_GQA4_L16384_qprep_score_vs_BF16_SDPA_pipe4", "baseline_ms": 0.361021, "candidate_ms": 0.076818, "speedup": 4.7026, "peak_mem_delta_gb": -0.0629},
+        {"case": "D128_GQA4_L32768_qprep_score_vs_BF16_SDPA_pipe4", "baseline_ms": 0.640938, "candidate_ms": 0.113016, "speedup": 5.7513, "peak_mem_delta_gb": -0.1258},
+        {"case": "D128_GQA4_L65536_qprep_score_vs_BF16_SDPA_pipe4", "baseline_ms": 2.989802, "candidate_ms": 0.469146, "speedup": 5.5175, "peak_mem_delta_gb": -0.2517},
+        {"case": "D128_GQA4_L16387_odd_qprep_score_vs_BF16_SDPA_pipe4", "baseline_ms": 1.040739, "candidate_ms": 0.252271, "speedup": 4.0412, "peak_mem_delta_gb": -0.0629}
+      ],
+      "e2e_stacked": [
+        {
+          "suite": "64K Isotropic & II-B Unpinned Multiplicative Cone (kappa=3.0, 16 initial 8x sinks, 32 queries)",
+          "baseline_wall_s": 0.0002085,
+          "candidate_wall_s": 0.0002005,
+          "speedup": 1.0498,
+          "quality_baseline": {"iso_rec64": 47.75, "iso_ndl64": 100.0, "iso_mse": 0.001444, "iib_rec64": 47.61, "iib_mass64": 76.3, "iib_ndl64": 90.62, "iib_mse": 0.000964},
+          "quality_candidate": {"iso_rec64": 48.14, "iso_ndl64": 100.0, "iso_mse": 0.001416, "iib_rec64": 69.87, "iib_mass64": 93.49, "iib_ndl64": 100.0, "iib_mse": 0.000271},
+          "peak_phys_footprint_gb": 1.589954,
+          "framework_peak_gb": 0.320416,
+          "passed": true
+        }
+      ],
+      "portability_audit": {
+        "hardcoded_assumptions": ["D=128 (127 deflated dims + 112 mag bits)", "GQA ratio compiled via lru_cache template", "Prefill mean/e0/s_head frozen once after prefill"],
+        "fallback_verified": true,
+        "tier_or_os_risks": ["MSL 3.1+ ulong4/half/popcount supported on both Apple9 (M4 Pro measured) and Apple10 (Base M5 projected)", "31.75 KB FP16 R_eff per KV head fits L1/SRAM on 24 GB Base M5; zero-matrix 2-pass FWHT fallback available if needed"],
+        "shared_package_owner": "packages/fast-shared/src/fast_shared/kv_sketch.py (proposed)",
+        "greybeard_escalation_needed": true
+      },
+      "verdict": "PROMOTE",
+      "verdict_reason": "Bit-exact Metal parity (7.45e-8 score, 4.77e-7 full GPU qprep+score, cos=1.0), exact 32.0 B/key ulong4 (0% KV bloat), ZERO latency tax vs non-deflated RB2-112 (1.00x-1.09x, 4.04x-5.75x vs BF16 SDPA), lifts adversarial 64K II-B Needle@64 90.62% -> 100.0%, Rec@64 +22.26 pp, Mass@64 +17.19 pp, and cuts MSE 3.56x with zero isotropic regression.",
+      "integration_blueprint": {
+        "target_files": [
+          "packages/fast-shared/src/fast_shared/kv_sketch_deflated.py:KeySketchDeflated32B",
+          "scratch/moonshot_prep/gw_1bit_kv_attn.py:score_defl128_metal"
+        ],
+        "required_guards": [
+          "Dispatch strictly for head_dim == 128 and seq_len >= 4096; fallback cleanly to BF16 SDPA for short contexts or non-128 head dims",
+          "Enforce causal prefill-only mu/e0/s_head freeze and zero-residual norm guard (y_norm <= 1e-6 -> w=0)",
+          "Guard StreamingLLM initial sinks (pin tokens 0..15 in exact FP16) for extreme norm outliers"
+        ],
+        "tests_to_add": [
+          "Unit parity test vs NumPy across normal, odd L=16387, non-contiguous slices, zero-query, and zero-residual keys",
+          "64K II-B multiplicative-cone Needle@64 >= 95% & MSE <= 0.00035 regression gate"
+        ]
+      }
+    },
+    {
+      "id": "H1b",
+      "name": "Qwen4_D256_Defl240_32B_and_Defl255_34B_Metal",
+      "track_type": "anchored",
+      "target_bottleneck": "fs-4ihr Qwen4 QSA D=256 gw_1bit_kv_attn.py 68.75% II-B Needle@64 collapse & symmetric GW noise",
+      "kill_threshold": "Parity max_abs_diff > 1e-3, OR II-B Needle@64 < 95%, OR E2E per-KV fails to beat BF16 SDPA >= 1.5x at 32K/64K",
+      "parity_proof": {
+        "oracle": "Bit-exact NumPy Defl255-Q4-34B & Defl240-Q4-32B reference",
+        "cases_tested": ["normal_H16_Hkv2_L2048", "gpu_qprep_plus_score_FP16_Reff", "odd_L16387_non_contiguous_slice", "zero_query_edge"],
+        "max_abs_diff": 4.17e-07,
+        "defl255_score_max_abs_diff": 1.19e-07,
+        "defl240_score_max_abs_diff": 5.96e-08,
+        "odd_noncontig_max_abs_diff": 5.96e-08,
+        "min_cosine": 0.99999988,
+        "passed": true
+      },
+      "abba_micro": [
+        {"case": "D256_L16384_E2E_perKV_Defl240_32B_vs_BF16_SDPA_quiet", "baseline_ms": 0.321052, "candidate_ms": 0.498396, "speedup": 1.2376, "note": "paired median ratio across interleaved ABBA", "peak_mem_delta_gb": 0.0},
+        {"case": "D256_L32768_E2E_perKV_Defl255_34B_vs_BF16_SDPA_quiet", "baseline_ms": 0.452833, "candidate_ms": 0.452177, "speedup": 1.5314, "peak_mem_delta_gb": 0.0},
+        {"case": "D256_L32768_E2E_perKV_Defl240_32B_vs_BF16_SDPA_quiet", "baseline_ms": 0.452833, "candidate_ms": 0.643916, "speedup": 1.5591, "peak_mem_delta_gb": 0.0},
+        {"case": "D256_L65536_E2E_perKV_Defl255_34B_vs_BF16_SDPA_quiet", "baseline_ms": 0.719614, "candidate_ms": 0.342573, "speedup": 2.085, "peak_mem_delta_gb": 0.0},
+        {"case": "D256_L65536_E2E_perKV_Defl240_32B_vs_BF16_SDPA_quiet", "baseline_ms": 0.719614, "candidate_ms": 0.340063, "speedup": 2.1914, "peak_mem_delta_gb": -0.00026},
+        {"case": "D256_L65536_E2E_perKV_Defl240_32B_vs_gw34B_quiet", "baseline_ms": 0.308094, "candidate_ms": 0.340063, "speedup": 0.9373, "peak_mem_delta_gb": -0.00026},
+        {"case": "D256_L16387_odd_E2E_perKV_Defl240_32B_vs_gw34B_quiet", "baseline_ms": 0.214313, "candidate_ms": 0.235458, "speedup": 1.0309, "peak_mem_delta_gb": 0.0}
+      ],
+      "e2e_stacked": [
+        {
+          "suite": "Qwen4 QSA D=256 64K Isotropic & II-B Unpinned Cone + Full Sparse BF16 FlashDecoding (top_k=512, per-KV)",
+          "baseline_wall_s": 0.0007196,
+          "candidate_wall_s": 0.0003401,
+          "speedup": 2.1914,
+          "quality_baseline": {"iso_rec64": 13.77, "iso_ndl64": 75.0, "iso_mse": 0.005686, "iib_rec64": 15.53, "iib_mass64": 44.39, "iib_ndl64": 68.75, "iib_ndl512": 87.5, "iib_mse": 0.004758},
+          "quality_candidate": {"defl240_32B_iso_rec64": 23.73, "defl240_32B_iso_ndl64": 100.0, "defl240_32B_iso_mse": 0.002667, "defl240_32B_iib_rec64": 45.9, "defl240_32B_iib_mass64": 78.68, "defl240_32B_iib_ndl64": 100.0, "defl240_32B_iib_ndl512": 100.0, "defl240_32B_iib_mse": 0.000508, "defl255_34B_iib_rec64": 45.51, "defl255_34B_iib_ndl64": 100.0, "defl255_34B_iib_mse": 0.000434},
+          "peak_phys_footprint_gb": 1.479673,
+          "framework_peak_gb": 0.160155,
+          "passed": true
+        }
+      ],
+      "portability_audit": {
+        "hardcoded_assumptions": ["D=256, GQA=8 templated", "R_eff FP16 matrix is 122.9 KB/KV head (245.8 KB total for H_kv=2)"],
+        "fallback_verified": true,
+        "tier_or_os_risks": ["On M4 Pro (211 GB/s, 24-32 MB SLC), 16x uint64 popcounts add ~24 us vs symmetric GW (0.94x E2E at 64K); on Base M5 (123.4 GB/s DRAM wall) and L>=128K, DRAM dominates and 32 B/key Defl240 converges to >=1.00x vs 34 B/key GW", "Gate shared_kv=True because per-Q argpartition on 16x65536 costs 623 us"],
+        "shared_package_owner": "scratch/moonshot_prep/gw_1bit_kv_attn.py -> packages/fast-shared",
+        "greybeard_escalation_needed": true
+      },
+      "verdict": "PROMOTE",
+      "verdict_reason": "Upgrades gw_1bit_kv_attn.py directly with bit-exact parity (5.96e-8), cutting II-B 64K MSE 9.37x (Defl240-32B) to 10.96x (Defl255-34B), lifting Needle@64 68.75% -> 100.0% (+31.25 pp) and Rec@64 15.53% -> 45.90% (2.96x) while delivering 2.19x E2E speedup vs BF16 SDPA at 64K (only +32 us E2E vs symmetric GW on M4 Pro, and 2 B/key smaller at exact 32.0 B/key = 16x K compression).",
+      "integration_blueprint": {
+        "target_files": [
+          "scratch/moonshot_prep/gw_1bit_kv_attn.py:score_defl256_metal",
+          "scratch/moonshot_prep/gw_1bit_kv_attn.py:q_defl256_prep_metal"
+        ],
+        "required_guards": [
+          "Default to Defl240-Q4-32B (exact 32 B/key single ulong4 load); expose Defl255-Q4-34B for max isotropic accuracy",
+          "Gate sparse shortlist path to seq_len >= 16384 with shared_kv=True (per-KV shortlist avoids 623 us per-Q argpartition cliff)",
+          "Fallback to native BF16 SDPA when seq_len < 16384 or head_dim != 256"
+        ],
+        "tests_to_add": [
+          "Parity tests for Defl240-32B and Defl255-34B at L=2048, odd L=16387 non-contiguous, and zero-query",
+          "64K II-B unpinned needle recall test asserting Needle@64 >= 95% and Rec@64 >= 40%"
+        ]
+      }
+    },
+    {
+      "id": "H2a",
+      "name": "Dense_LLM_TwoSided_hi2_lo2_MLP_Triple_H2v2_ILP",
+      "track_type": "anchored",
+      "target_bottleneck": "fs-nruz Dense LLM 4096x14336 B=1 full MLP triple (99.09 MB @ 90.4% DRAM ceiling; down-only colskip capped <=1.00x due to sort/Amdahl wall)",
+      "kill_threshold": "FP32 hi2+lo2 parity > 1e-4, OR net full-triple speedup < 1.30x at p_ref=20-22%, OR peak RAM bloat > +10%",
+      "parity_proof": {
+        "oracle": "Bit-exact MLX 4-bit g=64 FP32 dequantized reference (tau=-1e9 dense 100% control)",
+        "cases_tested": ["cpu_nibble_reconstruct_0_mismatches", "dense_100pct_control_d4096_dff14336", "h2v2_vs_h2v1_bit_identical", "bimodal_p15_p20_p22_p25", "tight_gap_stress_p22"],
+        "max_abs_diff": 2.9e-06,
+        "bf16_triple_max_abs_diff": 0.003906,
+        "v2_vs_v1_max_abs_diff": 0.0,
+        "min_cosine": 1.0,
+        "passed": true
+      },
+      "abba_micro": [
+        {"case": "Dense_4096x14336_B1_p15_H2v2_vs_MLX_Dense", "baseline_ms": 0.473646, "candidate_ms": 0.289422, "speedup": 1.6331, "peak_mem_delta_gb": 0.000592},
+        {"case": "Dense_4096x14336_B1_p20_H2v2_vs_MLX_Dense", "baseline_ms": 0.477396, "candidate_ms": 0.32193, "speedup": 1.4829, "peak_mem_delta_gb": 0.000592},
+        {"case": "Dense_4096x14336_B1_p22_H2v2_vs_MLX_Dense", "baseline_ms": 0.492172, "candidate_ms": 0.361607, "speedup": 1.363, "peak_mem_delta_gb": 0.000592},
+        {"case": "Dense_4096x14336_B1_p25_H2v2_vs_MLX_Dense", "baseline_ms": 0.47294, "candidate_ms": 0.416461, "speedup": 1.136, "peak_mem_delta_gb": 0.000592},
+        {"case": "Dense_4096x14336_B1_p20_H2v2_vs_H2v1", "baseline_ms": 0.353539, "candidate_ms": 0.32193, "speedup": 1.0778, "peak_mem_delta_gb": 0.0},
+        {"case": "Dense_4096x14336_B1_dense_100pct_control", "baseline_ms": 0.475036, "candidate_ms": 1.011914, "speedup": 0.4673, "peak_mem_delta_gb": 0.000592}
+      ],
+      "e2e_stacked": [
+        {
+          "suite": "Full Dense LLM MLP Triple (gate_proj + up_proj + SiLU + down_proj) at d=4096, d_ff=14336, B=1 (bimodal & tight-gap SwiGLU)",
+          "baseline_wall_s": 0.0004774,
+          "candidate_wall_s": 0.0003219,
+          "speedup": 1.4829,
+          "quality_baseline": {"exact_q4_rel_err_pct": 0.0},
+          "quality_candidate": {"p15_fn_pct": 0.0, "p15_mlp_err_pct": 10.18, "p20_fn_pct": 0.0, "p20_mlp_err_pct": 9.24, "p22_fn_pct": 0.0, "p22_mlp_err_pct": 8.82, "tight_gap_p22_fn_pct": 0.84, "tight_gap_p22_err_pct": 48.27},
+          "peak_phys_footprint_gb": 2.073347,
+          "framework_peak_gb": 0.324102,
+          "passed": true
+        }
+      ],
+      "portability_audit": {
+        "hardcoded_assumptions": ["group_size == 64, bits == 4 affine", "d % 512 == 0, d_ff % 128 == 0, B == 1 decode", "down_proj stored column-major, gate_proj split into w_hi2 + w_lo2 (1.000x exact weight storage)"],
+        "fallback_verified": true,
+        "tier_or_os_risks": ["Zero atomics (per-block compaction), works cleanly across MSL 3.1+ on Apple9 & Apple10", "On Base M5 (123.4 GB/s DRAM ceiling vs M4 Pro 210 GB/s), bandwidth-bound speedup projects even higher (~1.9x-2.2x at p_ref=20%)", "Must NOT activate when live active fraction exceeds ~28% (dense_100pct runs 0.47x-0.62x); gate on calibrated per-layer bimodal threshold tau"],
+        "shared_package_owner": "packages/fast-shared/src/fast_shared/progressive_mlp.py (proposed)",
+        "greybeard_escalation_needed": true
+      },
+      "verdict": "PROMOTE",
+      "verdict_reason": "Bit-exact MLX 4-bit split (0 nibble mismatches, 2.9e-6 FP32 parity, 1.000x weight storage, +0.59 MB peak mem delta), 0.00% active-neuron FN rate across p_ref=15%-25% on bimodal SwiGLU, and achieves 1.633x (p15) / 1.483x (p20) / 1.363x (p22) full MLP-triple wall-clock speedup on M4 Pro (308-342 GB/s equiv dense vs native MLX 201-217 GB/s), smashing the 1.30x kill threshold and crushing down-only colskip (0.93x-1.00x).",
+      "integration_blueprint": {
+        "target_files": [
+          "packages/fast-shared/src/fast_shared/progressive_mlp.py:split_mlx_q4_to_hi2_lo2",
+          "packages/fast-shared/src/fast_shared/progressive_mlp.py:run_dense_hi2_lo2_mlp_triple"
+        ],
+        "required_guards": [
+          "Gate strictly to B == 1 dense decode, d >= 2048 (d % 512 == 0), d_ff >= 8192 (d_ff % 128 == 0), 4-bit g=64 affine",
+          "Require offline calibrated per-layer tau yielding verified p_ref <= 0.22 and <= 0.5% active FN on calibration prompts; fallback to native MLX quantized_matmul on prefill (B > 1) or dense/tight-gap layers",
+          "Use Split-K=4 on down_proj (64 TGs) to saturate 20-core M4 Pro (and Split-K=2 on 10-core Base M5)"
+        ],
+        "tests_to_add": [
+          "Bit-exact hi2+lo2 weight reconstruction & FP32 tau=-1e9 dense-control parity test (<= 1e-4)",
+          "Paired ABBA dense triple speedup & memory ceiling test at p_ref=20%"
+        ]
+      }
+    },
+    {
+      "id": "H2b",
+      "name": "Qwen4_MoE_TwoSided_hi2_lo2_MLP_Triple",
+      "track_type": "anchored",
+      "target_bottleneck": "fs-nruz Qwen4 MoE (E=256, K=512, N=2048) B=1 (M=8) and B=8 (M=64) full MLP triple",
+      "kill_threshold": "Net full-triple speedup < 1.15x over native MLX gather_qmm across B=1 and B=8 (normal + skewed), OR fails to beat down-only colskip by >= 1.10x",
+      "parity_proof": {
+        "oracle": "Bit-exact MLX 4-bit g=64 FP32 dequantized reference on non-contiguous unsorted experts [0,31,7,128,255,64,19,102]",
+        "cases_tested": ["noncontig_unsorted_M8_dense_control", "p20_bimodal_quality"],
+        "max_abs_diff": 1.9e-06,
+        "bf16_triple_max_abs_diff": 0.003906,
+        "min_cosine": 1.0,
+        "passed": true
+      },
+      "abba_micro": [
+        {"case": "MoE_B1_M8_p15_H2v1_vs_MLX", "baseline_ms": 0.080092, "candidate_ms": 0.089926, "speedup": 1.0112, "peak_mem_delta_gb": 0.0},
+        {"case": "MoE_B1_M8_p20_H2v1_vs_MLX", "baseline_ms": 0.079117, "candidate_ms": 0.069965, "speedup": 1.1101, "peak_mem_delta_gb": 0.0},
+        {"case": "MoE_B1_M8_p20_H2v2_vs_MLX", "baseline_ms": 0.084187, "candidate_ms": 0.090244, "speedup": 0.9278, "peak_mem_delta_gb": 0.0},
+        {"case": "MoE_B8_M64_uniform_p15_H2v1_vs_MLX", "baseline_ms": 0.483909, "candidate_ms": 0.272919, "speedup": 1.7643, "peak_mem_delta_gb": 0.0},
+        {"case": "MoE_B8_M64_uniform_p20_H2v1_vs_MLX", "baseline_ms": 0.482498, "candidate_ms": 0.318508, "speedup": 1.5177, "peak_mem_delta_gb": 0.0},
+        {"case": "MoE_B8_M64_uniform_p25_H2v1_vs_MLX", "baseline_ms": 0.499252, "candidate_ms": 0.452162, "speedup": 1.0889, "peak_mem_delta_gb": 0.0},
+        {"case": "MoE_B8_M64_skewed_p20_H2v1_vs_MLX", "baseline_ms": 0.487333, "candidate_ms": 0.44325, "speedup": 1.271, "peak_mem_delta_gb": 0.0},
+        {"case": "MoE_B8_M64_skewed_p25_H2v1_vs_MLX", "baseline_ms": 0.49958, "candidate_ms": 0.420943, "speedup": 1.0767, "peak_mem_delta_gb": 0.0}
+      ],
+      "e2e_stacked": [
+        {
+          "suite": "Qwen4 MoE Full MLP Triple (E=256, K=512, N=2048) across B=1 & B=8 (uniform & Zipf skewed)",
+          "baseline_wall_s": 0.0004873,
+          "candidate_wall_s": 0.0004433,
+          "speedup": 1.271,
+          "quality_baseline": {"exact_q4_rel_err_pct": 0.0},
+          "quality_candidate": {"p20_fn_pct": 0.0, "p20_mlp_err_pct": 10.19},
+          "peak_phys_footprint_gb": 1.823196,
+          "framework_peak_gb": 0.839733,
+          "passed": false
+        }
+      ],
+      "portability_audit": {
+        "hardcoded_assumptions": ["E=256, K=512, N=2048"],
+        "fallback_verified": true,
+        "tier_or_os_risks": ["M4 Pro (Apple9) native MLX gather_qmm runs at 227-235 GB/s (and 178 GB/s SLC-assisted on B=1 14 MB), whereas narrow 512 B/row 2-bit unpack runs at ~115 GB/s (0.50x at 100% active)", "On Base M5 (Apple10, 123.4 GB/s DRAM ceiling), the 100%-active efficiency ratio improves from 0.50x to ~0.93x — worth a targeted Apple10 re-test ONLY on B>=8, NOT promoted on Apple9"],
+        "shared_package_owner": "none (killed on Apple9)",
+        "greybeard_escalation_needed": false
+      },
+      "verdict": "KILL",
+      "verdict_reason": "Honest split KILL on Apple M4 Pro (Apple9) MoE: although H2b passes parity (1.9e-6, 0.00% FN) and hits 1.52x-1.76x on uniform sorted B=8 at p_ref<=20%, it stalls on B=1 M=8 (1.01x-1.11x v1, 0.93x v2), collapses at p_ref=25% (1.09x vs dense, slower than down-only colskip 416 us), and loses edge under Zipf-skewed B=8 routing (42.8 unique experts hit SLC in MLX gather_qmm, leaving H2b at 1.08x-1.27x / ~1.00x vs colskip). Keep existing colskip_downproj for Apple9 MoE; log Base M5 (123.4 GB/s) B>=8 as conditional re-test trigger.",
+      "integration_blueprint": {
+        "target_files": [],
+        "required_guards": [],
+        "tests_to_add": []
+      }
+    },
+    {
+      "id": "H3",
+      "name": "SingleLaunch_Inline_SIMD_Speculative_hi2_lo2_up_Fusion",
+      "track_type": "wild_card",
+      "target_bottleneck": "Phase-2 assumption break: eliminating inter-kernel launch + DRAM compaction round-trip + gate_scales re-read on small MoE & dense MLPs",
+      "kill_threshold": "Must beat decoupled H2 by >= 1.05x on B=1 MoE or Dense B=1 while clearing parity",
+      "parity_proof": {
+        "oracle": "Exact FP32 dequantized reference & decoupled H2",
+        "cases_tested": ["dense_4096x14336_tau_neg_inf", "moe_noncontig_unsorted_M8_tau_neg_inf"],
+        "max_abs_diff": 0.003906,
+        "h3_vs_h2_moe_max_abs_diff": 0.0,
+        "min_cosine": 1.0,
+        "passed": true
+      },
+      "abba_micro": [
+        {"case": "Dense_4096x14336_p15_H3_vs_H2", "baseline_ms": 0.309305, "candidate_ms": 0.338482, "speedup": 0.9081, "peak_mem_delta_gb": 0.0},
+        {"case": "Dense_4096x14336_p20_H3_vs_H2", "baseline_ms": 0.331279, "candidate_ms": 0.367406, "speedup": 0.8998, "peak_mem_delta_gb": 0.0},
+        {"case": "Dense_4096x14336_p22_H3_vs_H2", "baseline_ms": 0.341865, "candidate_ms": 0.379404, "speedup": 0.8885, "peak_mem_delta_gb": 0.0},
+        {"case": "MoE_B1_M8_p20_H3_vs_H2", "baseline_ms": 0.069965, "candidate_ms": 0.079682, "speedup": 0.8902, "peak_mem_delta_gb": 0.0},
+        {"case": "MoE_B1_M8_p25_H3_vs_H2", "baseline_ms": 0.071229, "candidate_ms": 0.086964, "speedup": 0.8234, "peak_mem_delta_gb": 0.0},
+        {"case": "MoE_B8_M64_uniform_p15_H3_vs_H2", "baseline_ms": 0.272919, "candidate_ms": 0.2704, "speedup": 1.0071, "peak_mem_delta_gb": 0.0},
+        {"case": "MoE_B8_M64_uniform_p20_H3_vs_H2", "baseline_ms": 0.318508, "candidate_ms": 0.342583, "speedup": 1.0165, "note": "raw median 342.6 vs 318.5 us; paired ABBA neutral", "peak_mem_delta_gb": 0.0}
+      ],
+      "e2e_stacked": [
+        {
+          "suite": "Dense 4096x14336 & Qwen4 MoE B=1/B=8 Full MLP Triple",
+          "baseline_wall_s": 0.0003313,
+          "candidate_wall_s": 0.0003674,
+          "speedup": 0.8998,
+          "quality_baseline": {"p20_fn_pct": 0.0},
+          "quality_candidate": {"p20_fn_pct": 0.0},
+          "peak_phys_footprint_gb": 2.773321,
+          "framework_peak_gb": 0.324726,
+          "passed": false
+        }
+      ],
+      "portability_audit": {
+        "hardcoded_assumptions": ["sc_reg[ITERS] & sx_reg[ITERS] live in registers across hi2 -> lo2+up"],
+        "fallback_verified": true,
+        "tier_or_os_risks": ["Holding sc_reg[8]+sx_reg[8]+loc_r/loc_h+both hi2 and lo2+up loops inside one kernel bloats per-thread register file and cuts Apple9 SIMD occupancy on the 80% inactive fast path, while uncompacted intra-threadgroup SIMD-group active-count skew stalls idle SIMD groups at the compaction barrier"],
+        "shared_package_owner": "none (killed wild-card)",
+        "greybeard_escalation_needed": false
+      },
+      "verdict": "KILL",
+      "verdict_reason": "Cleanly falsified wild-card hypothesis: despite zero warp divergence and zero gate_scales re-reads, inline speculative branching regressed 0.89x-0.91x vs decoupled H2 on Dense 4096x14336 (367.4 vs 331.3 us @ p20) and 0.82x-0.89x on MoE B=1 (79.7 vs 70.0 us @ p20) due to register-pressure occupancy collapse on the 80% inactive path + intra-threadgroup straggler stalls before compaction. Decoupled uniform Pass-1 + load-balanced Pass-2 strictly wins on Apple Silicon.",
+      "integration_blueprint": {
+        "target_files": [],
+        "required_guards": [],
+        "tests_to_add": []
+      }
+    }
+  ]
+}

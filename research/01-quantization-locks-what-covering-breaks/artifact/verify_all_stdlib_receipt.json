@@ -1,0 +1,47 @@
+{
+  "status": "ALL_FOUR_THEOREMS_CERTIFIED_ZERO_DEPENDENCY_STDLIB",
+  "trust_base": "Python standard library ONLY (`python3 -S`); ZERO third-party packages, ZERO floats",
+  "total_seconds": 6.754,
+  "theorem1_e8": {
+    "status": "CERTIFIED_100_PERCENT_ZERO_DEPENDENCY_STDLIB",
+    "total_leaves_verified": 5510,
+    "interval_ldlt_matrices_verified": 46809,
+    "min_ldlt_pivot_lower_bound": "803.57271878",
+    "total_verify_seconds": 6.336
+  },
+  "theorem2_multishell": {
+    "theorem2_verified": true,
+    "c_A2_times_sqrt3": "1/12",
+    "c_E8": "223/40320",
+    "seconds": 0.0001
+  },
+  "theorem3_leech": {
+    "theorem3_verified": true,
+    "precision_bits": 256,
+    "coset_sum_2_24": true,
+    "facets_total": 16969680,
+    "bonferroni_max_vol_lb": "0.815411446124",
+    "G_ub_certified": "0.067794065493623",
+    "margin_lb_certified": "0.006052088352",
+    "c_lb_certified": "0.000548196408",
+    "negative_control_0_0677_rejected": true,
+    "seconds": 0.1752
+  },
+  "theorem4_bw16": {
+    "theorem4_verified": true,
+    "det_BW16_exact": 4096,
+    "d_min_sq_exact": 8,
+    "facets_norm8": 4320,
+    "facets_norm12": 61440,
+    "facets_total": 65760,
+    "facets_norm_ge_16": 0,
+    "aut_bw16_irred_exact": true,
+    "stab_v8_irred_exact": true,
+    "tau_min_lb": "0.073945807182",
+    "c_bw16_lb": "0.000800159498",
+    "negative_control_0_074_rejected": true,
+    "voronoi_seconds": 0.2102,
+    "irred_seconds": 0.0292,
+    "seconds": 0.2397
+  }
+}

@@ -1,0 +1,19 @@
+name = "e8_local_optimality"
+version = "0.1.0"
+keywords = ["math"]
+defaultTargets = ["E8LocalOptimality"]
+
+[leanOptions]
+pp.unicode.fun = true
+relaxedAutoImplicit = false
+
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4.git"
+rev = "v4.36.0"
+
+[[lean_lib]]
+name = "E8LocalOptimality"
+
+[[lean_lib]]
+name = "E8LocalOptimalitySpec"

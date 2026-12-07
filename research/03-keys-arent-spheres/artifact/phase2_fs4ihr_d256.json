@@ -1,0 +1,153 @@
+{
+  "mode": "fs4ihr_d256",
+  "lock": {
+    "wait_s": 0.0,
+    "hold_s": 1.6646
+  },
+  "accuracy_64k": {
+    "isotropic_64k": {
+      "gw_1bit_sabin_gray_causal_top64": {
+        "rec_at_64_pct": 13.77,
+        "mass_at_64_pct": 42.57,
+        "needle_at_64_pct": 75.0,
+        "fp32_needle_at_64_pct": 100.0,
+        "score_mse": 0.005686
+      },
+      "gw_1bit_sabin_gray_causal_top512": {
+        "rec_at_512_pct": 20.79,
+        "mass_at_512_pct": 47.05,
+        "needle_at_512_pct": 93.75,
+        "fp32_needle_at_512_pct": 100.0,
+        "score_mse": 0.005686
+      },
+      "gw_1bit_no_dc_top64": {
+        "rec_at_64_pct": 13.48,
+        "mass_at_64_pct": 42.61,
+        "needle_at_64_pct": 75.0,
+        "fp32_needle_at_64_pct": 100.0,
+        "score_mse": 0.005678
+      }
+    },
+    "iib_cone_unpinned_64k": {
+      "gw_1bit_sabin_gray_causal_top64": {
+        "rec_at_64_pct": 15.53,
+        "mass_at_64_pct": 44.39,
+        "needle_at_64_pct": 68.75,
+        "fp32_needle_at_64_pct": 100.0,
+        "score_mse": 0.004758
+      },
+      "gw_1bit_sabin_gray_causal_top512": {
+        "rec_at_512_pct": 20.73,
+        "mass_at_512_pct": 55.08,
+        "needle_at_512_pct": 87.5,
+        "fp32_needle_at_512_pct": 100.0,
+        "score_mse": 0.004758
+      },
+      "gw_1bit_no_dc_top64": {
+        "rec_at_64_pct": 12.5,
+        "mass_at_64_pct": 42.28,
+        "needle_at_64_pct": 50.0,
+        "fp32_needle_at_64_pct": 100.0,
+        "score_mse": 0.015049
+      }
+    }
+  },
+  "benchmarks": [
+    {
+      "seq_len": 16384,
+      "is_odd_boundary": false,
+      "kv_bf16_mb": 33.554,
+      "k_gw_34b_mb": 1.114,
+      "bf16_sdpa_us": 338.115,
+      "bf16_sdpa_gbs": 99.24,
+      "gw_score_us": 47.43,
+      "gw_score_eff_gbs": 45.6,
+      "gw_stages_us": {
+        "q_fwht": 40.83,
+        "score": 47.43,
+        "argpartition_perQ": 211.92,
+        "sparse_sdpa_perQ": 92.99
+      },
+      "gw_e2e_perQ_us": 472.448,
+      "gw_e2e_perQ_speedup_vs_bf16": 0.7643,
+      "gw_e2e_perKV_us": 318.385,
+      "gw_e2e_perKV_speedup_vs_bf16": 1.0855,
+      "os_peak_phys_gb": 1.038812,
+      "mlx_peak_gb": 0.042275
+    },
+    {
+      "seq_len": 32768,
+      "is_odd_boundary": false,
+      "kv_bf16_mb": 67.109,
+      "k_gw_34b_mb": 2.228,
+      "bf16_sdpa_us": 485.063,
+      "bf16_sdpa_gbs": 138.35,
+      "gw_score_us": 61.54,
+      "gw_score_eff_gbs": 70.28,
+      "gw_stages_us": {
+        "q_fwht": 47.09,
+        "score": 61.54,
+        "argpartition_perQ": 345.05,
+        "sparse_sdpa_perQ": 92.6
+      },
+      "gw_e2e_perQ_us": 551.438,
+      "gw_e2e_perQ_speedup_vs_bf16": 0.8561,
+      "gw_e2e_perKV_us": 401.802,
+      "gw_e2e_perKV_speedup_vs_bf16": 1.3624,
+      "os_peak_phys_gb": 1.177978,
+      "mlx_peak_gb": 0.084284
+    },
+    {
+      "seq_len": 65536,
+      "is_odd_boundary": false,
+      "kv_bf16_mb": 134.218,
+      "k_gw_34b_mb": 4.456,
+      "bf16_sdpa_us": 885.917,
+      "bf16_sdpa_gbs": 151.5,
+      "gw_score_us": 74.68,
+      "gw_score_eff_gbs": 115.84,
+      "gw_stages_us": {
+        "q_fwht": 38.79,
+        "score": 74.68,
+        "argpartition_perQ": 622.62,
+        "sparse_sdpa_perQ": 84.79
+      },
+      "gw_e2e_perQ_us": 882.583,
+      "gw_e2e_perQ_speedup_vs_bf16": 0.9964,
+      "gw_e2e_perKV_us": 392.562,
+      "gw_e2e_perKV_speedup_vs_bf16": 2.1192,
+      "os_peak_phys_gb": 1.432766,
+      "mlx_peak_gb": 0.168302
+    },
+    {
+      "seq_len": 16387,
+      "is_odd_boundary": true,
+      "kv_bf16_mb": 33.561,
+      "k_gw_34b_mb": 1.114,
+      "bf16_sdpa_us": 332.417,
+      "bf16_sdpa_gbs": 100.96,
+      "gw_score_us": 48.79,
+      "gw_score_eff_gbs": 44.33,
+      "gw_stages_us": {
+        "q_fwht": 42.32,
+        "score": 48.79,
+        "argpartition_perQ": 222.66,
+        "sparse_sdpa_perQ": 88.16
+      },
+      "gw_e2e_perQ_us": 425.365,
+      "gw_e2e_perQ_speedup_vs_bf16": 0.7722,
+      "gw_e2e_perKV_us": 329.896,
+      "gw_e2e_perKV_speedup_vs_bf16": 1.0538,
+      "os_peak_phys_gb": 1.511409,
+      "mlx_peak_gb": 0.042455
+    }
+  ],
+  "memory": {
+    "phys_footprint_gb": 1.195509,
+    "peak_phys_footprint_gb": 1.511409,
+    "maxrss_gb": 0.866992,
+    "mlx_active_gb": 0.033605,
+    "mlx_peak_gb": 0.061551,
+    "mlx_cache_gb": 0.0
+  }
+}

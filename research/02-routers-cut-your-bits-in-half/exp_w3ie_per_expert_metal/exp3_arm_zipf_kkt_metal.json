@@ -1,0 +1,170 @@
+{
+  "arm": "zipf_kkt_metal",
+  "model": "Qwen4-35B-A3B-oQ4e-mtp",
+  "fp32_router": false,
+  "load_and_patch_sec": 13.79,
+  "arm_meta": {
+    "avg_expert_bits": 3.2,
+    "n_hot_total": 2048,
+    "fp32_router": false,
+    "metal_cfg": {
+      "gu_bf16_xsh": true,
+      "gu_num_sgs": 2,
+      "gu_pairs_per_sg": 2,
+      "dn_bf16_xsh": true,
+      "dn_num_sgs": 4,
+      "dn_rows_per_sg": 8,
+      "b8_use_sort": false,
+      "b8_m_on_x": false,
+      "fused_swiglu_kernel": true
+    }
+  },
+  "mem_after_patch": {
+    "phys_footprint_gib": 17.6904,
+    "peak_phys_footprint_gib": 21.5156,
+    "phys_footprint_gb": 18.9949,
+    "peak_phys_footprint_gb": 23.1022,
+    "mlx_active_gib": 16.5713,
+    "mlx_peak_gib": 21.0189,
+    "mlx_cache_gib": 0.0,
+    "swap_used_mib": 8512.88,
+    "swap_delta_mib": 0.0
+  },
+  "heldout_kl_1024": {
+    "kl_frozen": 0.030144,
+    "kl_free": 0.072528,
+    "kl_flip": 0.042384,
+    "top1_agreement": 0.90625,
+    "top1_flip": 0.09375,
+    "h2_free": 0.032184
+  },
+  "can_use_fast_b1_decode": true,
+  "suites": {
+    "cat4_combined_score": 0.98286,
+    "liquidai": {
+      "n_items": 10,
+      "n_valid": 10,
+      "valid_json_rate": 1.0,
+      "valid_schema_rate": 1.0,
+      "grounded_field_f1": 0.965714,
+      "repeat_4gram_rate": 0.0,
+      "repeat_loop_count": 0
+    },
+    "bfcl_v3": {
+      "n_items": 15,
+      "n_valid": 15,
+      "overall_ast_acc": 1.0,
+      "abstention_acc": 1.0,
+      "split_accuracy": {
+        "irrelevance": 1.0,
+        "live_multiple": 1.0,
+        "multiple": 1.0,
+        "parallel_multiple": 1.0,
+        "simple": 1.0
+      },
+      "repeat_4gram_rate": 0.0,
+      "repeat_loop_count": 0
+    },
+    "retrieval_2k": {
+      "mqar_2048": {
+        "n_items": 4,
+        "mean_score": 1.0
+      },
+      "nolima_2048": {
+        "n_items": 6,
+        "mean_score": 0.833333
+      }
+    },
+    "math500": {
+      "n_items": 10,
+      "n_valid": 7,
+      "verified_accuracy": 0.7,
+      "level_accuracy": {
+        "1": 1.0,
+        "2": 1.0,
+        "3": 0.5,
+        "4": 0.0
+      },
+      "repeat_4gram_rate": 0.007508,
+      "repeat_loop_count": 0
+    }
+  },
+  "raw_outputs": {
+    "liquidai": [
+      "{\"pet_name\": \"Rocco\", \"species\": \"dog\", \"breed\": null, \"owner_name\": null, \"microchip_number\": null, \"clinic_name\": \"Veterinaria Bah\u00eda Azul\", \"vaccinations\": [{\"vaccine\": \"Polivalente canina\", \"date_given\": \"2024-05-21\", \"next_due_date\": \"2024-06-21\"}, {\"vaccine\": \"Antirr\u00e1bica\", \"date_given\": \"2024-05-21\", \"next_due_date\": \"2025-05-21\"}], \"veterinarian\": \"Dra. Julieta Cardozo\"}",
+      "{\"pet_name\": \"Tobias\", \"species\": \"dog\", \"owner_name\": null, \"microchip_number\": \"981098106452371\", \"clinic_name\": \"Cl\u00ednica Veterin\u00e1ria S\u00e3o Sebasti\u00e3o\", \"vaccinations\": [{\"vaccine\": \"Vanguard Plus (polivalente)\", \"date_given\": \"2024-02-12\", \"next_due_date\": \"2025-02-12\"}, {\"vaccine\": \"Bordetella + Parainfluenza (tosse dos canis)\", \"date_given\": \"2024-05-17\", \"next_due_date\": \"2025-05-17\"}, {\"vaccine\": \"Raiva\", \"date_given\": \"2024-02-12\", \"next_due_date\": \"2025-02-12\"}], \"veterinarian\": null}",
+      "{\"pet_name\": \"\u0e2a\u0e32\u0e22\u0e25\u0e21\", \"species\": \"horse\", \"breed\": \"\u0e25\u0e39\u0e01\u0e1c\u0e2a\u0e21\u0e44\u0e17\u0e22-\u0e1e\u0e2d\u0e19\u0e19\u0e35\u0e48\", \"owner_name\": \"\u0e01\u0e21\u0e25\u0e0a\u0e19\u0e01 \u0e18\u0e19\u0e1a\u0e14\u0e35\u0e1e\u0e07\u0e28\u0e4c\", \"clinic_name\": \"\u0e28\u0e39\u0e19\u0e22\u0e4c\u0e2a\u0e31\u0e15\u0e27\u0e41\u0e1e\u0e17\u0e22\u0e4c\u0e21\u0e49\u0e32\u0e41\u0e25\u0e30\u0e1b\u0e28\u0e38\u0e2a\u0e31\u0e15\u0e27\u0e4c\u0e1a\u0e49\u0e32\u0e19\u0e17\u0e38\u0e48\u0e07\u0e01\u0e25\u0e49\u0e27\u0e22\", \"vaccinations\": [{\"vaccine\": \"\u0e27\u0e31\u0e04\u0e0b\u0e35\u0e19\u0e44\u0e02\u0e49\u0e2b\u0e27\u0e31\u0e14\u0e21\u0e49\u0e32 (Equine Influenza)\", \"date_given\": \"2024-08-05\", \"next_due_date\": \"2025-08-05\"}], \"veterinarian\": \"\u0e2a\u0e1e.\u0e0d. \u0e2d\u0e23\u0e1e\u0e23\u0e23\u0e13 \u0e15\u0e31\u0e49\u0e07\u0e21\u0e31\u0e48\u0e19\u0e04\u0e07\"}",
+      "{\"listing_reference\": null, \"property_type\": \"house\", \"address\": \"Caherlea, Kilchreest, Co. Galway\", \"asking_price\": 495000, \"currency\": \"EUR\", \"living_area_sqm\": 186, \"plot_area_sqm\": null, \"bedrooms\": 4, \"bathrooms\": 2, \"year_built\": 1890, \"agent_name\": \"Ciara Aherne\", \"open_house_date\": \"2024-01-27\"}",
+      "{\"listing_reference\": \"GA-2047\", \"property_type\": \"house\", \"address\": \"Rua das Ac\u00e1cias, 275 - Jardim Aurora, Granja Viana, Cotia - SP\", \"asking_price\": 1485000, \"currency\": \"BRL\", \"living_area_sqm\": null, \"plot_area_sqm\": null, \"bedrooms\": 4, \"bathrooms\": null, \"year_built\": 2011, \"agent_name\": \"Alessandra Antunes\", \"open_house_date\": \"2025-05-10\"}",
+      "{\"listing_reference\":\"HY-240421-073\",\"property_type\":\"villa\",\"address\":\"\u6d59\u6c5f\u7701\u676d\u5dde\u5e02\u4e34\u5b89\u533a\u6816\u5cab\u8def77\u53f7\u4e91\u5cab\u5c71\u5e84\",\"asking_price\":8680000,\"currency\":\"CNY\",\"living_area_sqm\":286.5,\"plot_area_sqm\":612,\"bedrooms\":null,\"bathrooms\":4,\"year_built\":2019,\"agent_name\":\"\u90b5\u6e05\u664f\",\"open_house_date\":\"2024-04-27\"}",
+      "{\"service_name\": \"Panorama Garten\", \"customer_name\": \"Katrin Grafe\", \"plan\": \"Print-Abo Premium\", \"renewal_date\": \"2027-07-01\", \"renewal_price\": 7.90, \"previous_price\": 6.90, \"currency\": \"EUR\", \"billing_cycle\": \"monthly\", \"payment_card_last4\": \"4821\", \"cancel_by_date\": null}",
+      "{\"accident_date\": \"2026-11-19\", \"accident_time\": \"16:45\", \"location\": \"skrzy\u017cowanie ul. Kwiatowej z al. Niepodleg\u0142o\u015bci w Zielonej G\u00f3rze\", \"reporting_driver\": \"Marek Kowalik\", \"reporting_vehicle_plate\": \"ZG 8241M\", \"other_parties\": [{\"name\": \"Rafa\u0142 Nowicki\", \"vehicle_plate\": null, \"insurer\": null}], \"injuries\": true, \"police_attended\": true, \"estimated_damage\": 3450.00}",
+      "{\"report_number\": \"BLV-2024/0389\", \"accident_date\": \"2024-11-20\", \"accident_time\": \"16:40\", \"reporting_driver\": \"Fernando Zanchetta\", \"other_parties\": [{\"name\": \"Cleber Antunes Moreira\", \"vehicle_plate\": \"RDT2G90\", \"insurer\": \"Veredas Seguros\"}], \"injuries\": false, \"police_attended\": false, \"estimated_damage\": 3870.00, \"currency\": \"BRL\"}",
+      "{\"report_number\": \"SG-ACC-2024-11842\", \"accident_date\": \"2024-11-12\", \"accident_time\": \"07:42\", \"location\": \"\u6cdb\u5c9b\u5feb\u901f\u516c\u8def (PIE) \u5f80\u6a1f\u5b9c\u65b9\u5411\uff0c\u7b2c2\u30013\u8f66\u9053\u4e4b\u95f4\uff0c\u8fd1\u78a7\u5c71\u7b2c5\u51fa\u53e3\u8def\u6bb5\", \"reporting_driver\": \"\u9648\u7f8e\u51e4\", \"reporting_vehicle_plate\": \"SBP 7246K\", \"other_parties\": [{\"name\": \"\u90ed\u4f1f\u4f26\", \"vehicle_plate\": \"GBC 1934P\", \"insurer\": \"\u6d77\u5ce1\u8054\u4fdd\u4fdd\u9669\u6709\u9650\u516c\u53f8\"}], \"injuries\": false, \"police_attended\": true, \"estimated_damage\": 3850, \"currency\": \"SGD\"}"
+    ],
+    "bfcl": [
+      "{\"tool_calls\": [{\"name\": \"calculate_carbon_footprint\", \"arguments\": {\"daily_miles\": 20, \"meat_meals_per_week\": 3, \"annual_trash_weight\": 500}}]}",
+      "{\"tool_calls\": [{\"name\": \"number_analysis.prime_factors\", \"arguments\": {\"number\": 123456}}]}",
+      "{\"tool_calls\": [{\"name\": \"find_recipe\", \"arguments\": {\"dietary_restrictions\": \"vegan\", \"recipe_type\": \"dessert\", \"time\": 30}}]}",
+      "{\"tool_calls\": [{\"name\": \"calculate_emissions\", \"arguments\": {\"distance\": 12000, \"fuel_type\": \"gas\", \"fuel_efficiency\": 20}}]}",
+      "{\"tool_calls\": [{\"name\": \"sculpture_price.calculate\", \"arguments\": {\"material\": \"marble\", \"size\": 3}}]}",
+      "{\"tool_calls\": [{\"name\": \"calculate_bmi\", \"arguments\": {\"weight\": 85, \"height\": 180}}]}",
+      "{\"tool_calls\": [{\"name\": \"recipe_search\", \"arguments\": {\"dietary_restriction\": \"Vegetarian\", \"ingredients\": [\"potatoes\", \"carrots\", \"onions\"], \"servings\": 4}}, {\"name\": \"detailed_weather_forecast\", \"arguments\": {\"location\": \"New York\", \"duration\": 12, \"include_precipitation\": true}}, {\"name\": \"get_time_difference\", \"arguments\": {\"place1\": \"New York\", \"place2\": \"Tokyo\"}}]}",
+      "{\"tool_calls\": [{\"name\": \"locate_tallest_mountains\", \"arguments\": {\"location\": \"Tokyo\", \"radius\": 200, \"amount\": 5}}, {\"name\": \"calculate_entropy_change\", \"arguments\": {\"initial_temp\": 300, \"final_temp\": 350, \"heat_capacity\": 1.5, \"isothermal\": true}}, {\"name\": \"get_event_date\", \"arguments\": {\"event\": \"Battle of Waterloo\", \"location\": \"Belgium\"}}]}",
+      "{\"tool_calls\": [{\"name\": \"get_team_score\", \"arguments\": {\"team_name\": \"Los Angeles Lakers\", \"league\": \"NBA\", \"include_player_stats\": true}}, {\"name\": \"get_team_score\", \"arguments\": {\"team_name\": \"Manchester United\", \"league\": \"Premier League\", \"include_player_stats\": true}}, {\"name\": \"weather.humidity_forecast\", \"arguments\": {\"location\": \"New York\", \"days\": 5, \"min_humidity\": 60}}, {\"name\": \"weather.humidity_forecast\", \"arguments\": {\"location\": \"London\", \"days\": 7}}]}",
+      "{\"tool_calls\": [{\"name\": \"Services_1_FindProvider\", \"arguments\": {\"city\": \"San Jose, CA\", \"is_unisex\": true}}]}",
+      "{\"tool_calls\": [{\"name\": \"youtube.check_videos\", \"arguments\": {\"title\": \"The Secrets of the Taj Mahal\", \"publisher\": \"TravelHistory\", \"tags\": [\"Taj Mahal\", \"India\", \"architecture\"]}}]}",
+      "{\"tool_calls\": [{\"name\": \"Alarm_1_AddAlarm\", \"arguments\": {\"new_alarm_time\": \"07:30\", \"new_alarm_name\": \"Morning workout\"}}]}",
+      "{\"tool_calls\": []}",
+      "{\"tool_calls\": []}",
+      "{\"tool_calls\": []}"
+    ],
+    "retrieval_2k": [
+      "Caleb \u2014 he lives next to the Kiasma museum, which is located in Helsinki, Finland.",
+      "Based on the snippet, the only connection to Frankfurt (via the European Central Bank) is that it is \"next to where Diana lives,\" implying Diana has been to Frankfurt.\n\n**Diana**",
+      "Yuki",
+      "{\"answer\": \"He\"}",
+      "Katie",
+      "Yuki",
+      "KEY-NMXKR: VAL-ZGKFGQ\nKEY-WUZ4B: VAL-E83BNC\nKEY-EQXD5: VAL-PWUHTB\nKEY-YW25H: VAL-AAW6PD",
+      "KEY-NWBD3: VAL-5TSUFT\nKEY-E9DY6: VAL-QDJXYT\nKEY-RRMTA: VAL-4R7TF4\nKEY-FZ9B3: VAL-T5ES95",
+      "KEY-GJLDQ: VAL-RMQGB3\nKEY-CW89T: VAL-FUVCCV\nKEY-4K78Z: VAL-W4WXA8\nKEY-Z9C9W: VAL-GLEDNF",
+      "KEY-ZMYCN: VAL-ZS7N23\nKEY-BCT7H: VAL-F8G5QS\nKEY-LGXJ7: VAL-X73CJA\nKEY-MVNPE: VAL-KQRPEV"
+    ],
+    "math500": [
+      "We need to evaluate $1^{(2^{235423523})}$.\n\n**Key property:** For any real number $n$, $1^n = 1$.\n\nSince the base is 1, regardless of how large the exponent $2^{235423523}$ is, we have:\n\n$$1^{(2^{235423523})} = 1$$\n\n$$\\boxed{1}$$",
+      "A 90\u00b0 counter-clockwise rotation corresponds to multiplication by $e^{i\\pi/2} = i$.\n\n$$i(7 + 2i) = 7i + 2i^2 = 7i - 2 = -2 + 7i$$\n\n$$\\boxed{-2+7i}$$",
+      "To find the smallest possible value of $a$ such that all roots of $x^3 + ax^2 + ax + 1 = 0$ are real, we proceed step by step.\n\n**Step 1: Identify a root of the polynomial**\nLet $P(x) = x^3 + ax^2 + ax + 1$.\nObserve the sum of the coefficients: $1 + a + a + 1 = 2a + 2$. This doesn't immediately suggest a root.\nHowever, let's test $x = -1$:\n\\[ P(-1) = (-1)^3 + a(-1)^2 + a(-1) + 1 = -1 + a - a + 1 = 0 \\]\nSince $P(-1) = 0$, $x = -1$ is a root of the equation for any real number $a$.\n\n**Step 2: Factor the polynomial**\nSince $(x + 1)$ is a factor, we can perform polynomial division or factorization:\n\\[ x^3 + ax^2 + ax + 1 = (x+1)(x^2 + (a-1)x + 1) \\]\nWe can verify this expansion:\n\\[ (x+1)(x^2 + ax - x + 1) = x^3 + ax^2 - x^2 + x + x^2 + ax - x + 1 = x^3 + ax^2 + ax + 1 \\]\nThe factorization is correct.\n\n**Step 3: Analyze the condition for real roots**\nThe roots of the original cubic equation are $x_1 = -1$ and the roots of the quadratic factor:\n\\[ x^2 + (a-1)x + 1 = 0 \\]\nFor all roots of the cubic equation to be real, the roots of the quadratic equation must be real.\nThe condition for a quadratic equation $Ax^2 + Bx + C = 0$ to have real roots is that its discriminant $\\Delta$ must be non-negative ($\\Delta \\ge 0$).\n\nHere, $A = 1$, $B = a-1$, and $C = 1$.\n\\[ \\Delta = B^2 - 4AC = (a-1)^2 - 4(1)(1) \\]\n\\[ \\Delta = (a",
+      "To find the constant term in the expansion of $\\left(10x^3-\\frac{1}{2x^2}\\right)^{5}$, we use the Binomial Theorem.\n\nThe general term $T_{k+1}$ in the expansion of $(a+b)^n$ is given by:\n$$T_{k+1} = \\binom{n}{k} a^{n-k} b^k$$\n\nHere, $n=5$, $a=10x^3$, and $b=-\\frac{1}{2x^2} = -\\frac{1}{2}x^{-2}$.\n\nSubstituting these values into the general term formula:\n$$T_{k+1} = \\binom{5}{k} (10x^3)^{5-k} \\left(-\\frac{1}{2}x^{-2}\\right)^k$$\n\nGroup the constants and the $x$ terms:\n$$T_{k+1} = \\binom{5}{k} (10)^{5-k} \\left(-\\frac{1}{2}\\right)^k (x^3)^{5-k} (x^{-2})^k$$\n$$T_{k+1} = \\binom{5}{k} (10)^{5-k} \\left(-\\frac{1}{2}\\right)^k x^{3(5-k)} x^{-2k}$$\n$$T_{k+1} = \\binom{5}{k} (10)^{5-k} \\left(-\\frac{1}{2}\\right)^k x^{15-3k-2k}$$\n$$T_{k+1} = \\binom{5}{k} (10)^{5-k} \\left(-\\frac{1}{2}\\right)^k x^{15-5k}$$\n\nTo find the constant term, the exponent of $x$ must be zero:\n$$15 - 5k = 0$$\n$$5k = 15$$\n$$k = 3$$\n\nNow, substitute $k=3$ into the coefficient part of the general term:\n$$\\text{Constant Term} = \\binom{5}{3} (10)^{5-3} \\left(-\\frac{1}{2}\\right)^3$$\n\n",
+      "We need to solve $2^8 = 4^x$.\n\nRewrite $4$ as a power of $2$: $4 = 2^2$\n\nSo $4^x = (2^2)^x = 2^{2x}$\n\nSetting the exponents equal: $8 = 2x$\n\nTherefore $x = 4$.\n\n\\boxed{4}",
+      "# Solving the Battalion Selection Problem\n\nWe need to count how many different battalions can be formed by selecting soldiers from the available pool.\n\n**Given:**\n- 5 upper class soldiers available, need to choose 4\n- 10 lower class soldiers available, need to choose 8\n\n**Step 1: Choose 4 upper class soldiers from 5**\n\n$$\\binom{5}{4} = 5$$\n\n**Step 2: Choose 8 lower class soldiers from 10**\n\n$$\\binom{10}{8} = \\binom{10}{2} = \\frac{10 \\times 9}{2} = 45$$\n\n**Step 3: Total number of different battalions**\n\nSince the choices are independent, multiply:\n\n$$5 \\times 45 = 225$$\n\n$$\\boxed{225}$$",
+      "Compute $(1+2i)\\cdot 6 - 3i$:\n\n**Step 1:** Distribute the 6.\n$(1+2i)\\cdot 6 = 6 + 12i$\n\n**Step 2:** Subtract $3i$.\n$6 + 12i - 3i = 6 + 9i$\n\n$$\\boxed{6+9i}$$",
+      "To find the value of $x + y$ for the fourth vertex of the parallelogram, we utilize the property that the diagonals of a parallelogram bisect each other. This means the midpoint of one diagonal is the same as the midpoint of the other diagonal.\n\nLet the vertices be $A(5, 3)$, $B(6, 8)$, $C(7, 4)$, and $D(x, y)$.\n\n**Step 1: Determine the correct pairing of vertices.**\nThe problem states that $x > 7$. We must determine which vertex is opposite to $D(x, y)$. Let's test the possible diagonals:\n\n*   **Case 1:** $A$ and $C$ are opposite vertices (Diagonal $AC$). Then $B$ and $D$ must be the other pair (Diagonal $BD$).\n    *   Midpoint of $AC = \\left(\\frac{5+7}{2}, \\frac{3+4}{2}\\right) = (6, 3.5)$.\n    *   Midpoint of $BD = \\left(\\frac{6+x}{2}, \\frac{8+y}{2}\\right)$.\n    *   Equating the x-coordinates: $\\frac{6+x}{2} = 6 \\implies 6+x = 12 \\implies x = 6$.\n    *   Since the problem states $x > 7$, this case is **invalid**.\n\n*   **Case 2:** $A$ and $B$ are opposite vertices (Diagonal $AB$). Then $C$ and $D$ must be the other pair (Diagonal $CD$).\n    *   Midpoint of $AB = \\left(\\frac{5+6}{2}, \\frac{3+8}{2}\\right) = (5.5, 5.5)$.\n    *   Midpoint of $CD = \\left(\\frac{7+x}{2}, \\frac{4+y}{2}\\right)$.\n    *   Equating the x-coordinates: $\\frac{7+x}{2} = 5.5 \\implies 7+x = 11 \\implies x = 4$.\n    *   Since the problem states $x > 7$, this case is **invalid**.\n\n*   **Case 3:** $",
+      "We need to find $x$ such that $2^3 \\cdot 3^x = 72$.\n\n**Step 1:** Simplify $2^3 = 8$.\n\n$$8 \\cdot 3^x = 72$$\n\n**Step 2:** Divide both sides by 8.\n\n$$3^x = 9$$\n\n**Step 3:** Recognize that $9 = 3^2$.\n\n$$3^x = 3^2$$\n\n**Step 4:** Therefore $x = 2$.\n\n$$\\boxed{2}$$",
+      "Given $n \\equiv 2 \\pmod{7}$. We need to find the remainder of $(n + 2)(n + 4)(n + 6)$ when divided by 7.\n\n**Step 1: Substitute the congruence into each factor.**\nSince $n \\equiv 2 \\pmod{7}$, we can substitute $2$ for $n$ in the expression:\n$$ (n + 2)(n + 4)(n + 6) \\equiv (2 + 2)(2 + 4)(2 + 6) \\pmod{7} $$\n\n**Step 2: Simplify each term modulo 7.**\n- First term: $2 + 2 = 4$\n- Second term: $2 + 4 = 6$\n- Third term: $2 + 6 = 8 \\equiv 1 \\pmod{7}$\n\n**Step 3: Multiply the simplified terms.**\n$$ 4 \\times 6 \\times 1 = 24 $$\n\n**Step 4: Find the remainder of the result modulo 7.**\n$$ 24 = 3 \\times 7 + 3 $$\n$$ 24 \\equiv 3 \\pmod{7} $$\n\nThus, the remainder is 3.\n\n\\boxed{3}"
+    ]
+  },
+  "throughput": {
+    "total_completion_tokens": 4918,
+    "total_wall_sec_incl_prefill": 197.68,
+    "e2e_tok_s_incl_prefill": 24.88,
+    "math_decode_tok_s": 55.67,
+    "liquidai_tok_s": 25.08
+  },
+  "mem_end": {
+    "phys_footprint_gib": 17.2185,
+    "peak_phys_footprint_gib": 21.5156,
+    "phys_footprint_gb": 18.4882,
+    "peak_phys_footprint_gb": 23.1022,
+    "mlx_active_gib": 16.5739,
+    "mlx_peak_gib": 21.0189,
+    "mlx_cache_gib": 0.2501,
+    "swap_used_mib": 8504.88,
+    "swap_delta_mib": 0.0
+  },
+  "total_wall_sec": 219.33,
+  "lock_info": {
+    "wait_s": 0.0,
+    "hold_s": 218.7022
+  }
+}

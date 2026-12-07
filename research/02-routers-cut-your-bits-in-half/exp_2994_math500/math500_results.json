@@ -1,0 +1,2692 @@
+{
+  "experiment": "fs-2994_math500_full_cot",
+  "model": "Qwen3.5-4B-MLX-4bit",
+  "checkpoint": "/Users/mikewolfd/.cache/huggingface/hub/models--mlx-community--Qwen3.5-4B-MLX-4bit/snapshots/32f3e8ecf65426fc3306969496342d504bfa13f3",
+  "n_problems": 50,
+  "n_per_level": 10,
+  "max_tokens": 2048,
+  "b_slots": 16,
+  "enable_thinking": false,
+  "calibrator_layers_4b": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "calibrator_wall_sec": 12.276,
+  "calibrator_grad_parity": 0.0,
+  "problem_ids": [
+    "test/algebra/722.json",
+    "test/geometry/248.json",
+    "test/algebra/2036.json",
+    "test/counting_and_probability/134.json",
+    "test/number_theory/737.json",
+    "test/prealgebra/1747.json",
+    "test/prealgebra/1840.json",
+    "test/number_theory/1032.json",
+    "test/algebra/1072.json",
+    "test/precalculus/990.json",
+    "test/algebra/1004.json",
+    "test/precalculus/779.json",
+    "test/intermediate_algebra/1000.json",
+    "test/counting_and_probability/119.json",
+    "test/algebra/1837.json",
+    "test/prealgebra/192.json",
+    "test/counting_and_probability/666.json",
+    "test/algebra/1098.json",
+    "test/geometry/627.json",
+    "test/algebra/2193.json",
+    "test/prealgebra/307.json",
+    "test/number_theory/627.json",
+    "test/intermediate_algebra/607.json",
+    "test/prealgebra/1388.json",
+    "test/algebra/2427.json",
+    "test/algebra/567.json",
+    "test/intermediate_algebra/428.json",
+    "test/number_theory/864.json",
+    "test/algebra/187.json",
+    "test/intermediate_algebra/1388.json",
+    "test/prealgebra/105.json",
+    "test/prealgebra/930.json",
+    "test/geometry/967.json",
+    "test/precalculus/1146.json",
+    "test/counting_and_probability/525.json",
+    "test/intermediate_algebra/431.json",
+    "test/algebra/2214.json",
+    "test/number_theory/45.json",
+    "test/prealgebra/1233.json",
+    "test/intermediate_algebra/1454.json",
+    "test/number_theory/612.json",
+    "test/precalculus/285.json",
+    "test/geometry/178.json",
+    "test/precalculus/1313.json",
+    "test/prealgebra/1558.json",
+    "test/precalculus/43.json",
+    "test/algebra/1265.json",
+    "test/algebra/769.json",
+    "test/intermediate_algebra/207.json",
+    "test/algebra/305.json"
+  ],
+  "lock_wait_s": 0.0,
+  "load_sec": 0.404,
+  "total_wall_sec": 953.08,
+  "memory_end": {
+    "phys_footprint_gib": 3.4717,
+    "peak_phys_footprint_gib": 8.3581,
+    "phys_footprint_gb": 3.7278,
+    "peak_phys_footprint_gb": 8.9744,
+    "mlx_active_gib": 2.0443,
+    "mlx_peak_gib": 7.8786,
+    "mlx_cache_gib": 0.0,
+    "swap_used_mib": 8528.88,
+    "swap_delta_mib": 0.0
+  },
+  "policies": {
+    "ref_4b": {
+      "avg_mlp_bits": 4.0,
+      "layers_4b": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31
+      ],
+      "n_problems": 50,
+      "pass_at_1": 0.84,
+      "n_correct": 42,
+      "mean_tokens": 825.68,
+      "median_tokens": 594.0,
+      "p90_tokens": 2048.0,
+      "total_tokens": 41284,
+      "eos_count": 44,
+      "eos_rate": 0.88,
+      "cap_hit_count": 6,
+      "cap_hit_rate": 0.12,
+      "boxed_count": 44,
+      "boxed_rate": 0.88,
+      "wall_sec": 211.77,
+      "agg_tok_per_sec": 194.9,
+      "by_level": {
+        "L1": {
+          "n": 10,
+          "correct": 10,
+          "pass_at_1": 1.0,
+          "mean_tokens": 422.2,
+          "cap_hits": 0
+        },
+        "L2": {
+          "n": 10,
+          "correct": 9,
+          "pass_at_1": 0.9,
+          "mean_tokens": 675.9,
+          "cap_hits": 1
+        },
+        "L3": {
+          "n": 10,
+          "correct": 8,
+          "pass_at_1": 0.8,
+          "mean_tokens": 796.2,
+          "cap_hits": 1
+        },
+        "L4": {
+          "n": 10,
+          "correct": 9,
+          "pass_at_1": 0.9,
+          "mean_tokens": 1010.1,
+          "cap_hits": 1
+        },
+        "L5": {
+          "n": 10,
+          "correct": 6,
+          "pass_at_1": 0.6,
+          "mean_tokens": 1224.0,
+          "cap_hits": 3
+        }
+      }
+    },
+    "uniform_3b": {
+      "avg_mlp_bits": 3.0,
+      "layers_4b": [],
+      "n_problems": 50,
+      "pass_at_1": 0.74,
+      "n_correct": 37,
+      "mean_tokens": 971.38,
+      "median_tokens": 784.0,
+      "p90_tokens": 2048.0,
+      "total_tokens": 48569,
+      "eos_count": 40,
+      "eos_rate": 0.8,
+      "cap_hit_count": 10,
+      "cap_hit_rate": 0.2,
+      "boxed_count": 40,
+      "boxed_rate": 0.8,
+      "wall_sec": 251.33,
+      "agg_tok_per_sec": 193.2,
+      "by_level": {
+        "L1": {
+          "n": 10,
+          "correct": 10,
+          "pass_at_1": 1.0,
+          "mean_tokens": 601.1,
+          "cap_hits": 0
+        },
+        "L2": {
+          "n": 10,
+          "correct": 7,
+          "pass_at_1": 0.7,
+          "mean_tokens": 744.3,
+          "cap_hits": 1
+        },
+        "L3": {
+          "n": 10,
+          "correct": 8,
+          "pass_at_1": 0.8,
+          "mean_tokens": 954.9,
+          "cap_hits": 2
+        },
+        "L4": {
+          "n": 10,
+          "correct": 7,
+          "pass_at_1": 0.7,
+          "mean_tokens": 1183.2,
+          "cap_hits": 3
+        },
+        "L5": {
+          "n": 10,
+          "correct": 5,
+          "pass_at_1": 0.5,
+          "mean_tokens": 1373.4,
+          "cap_hits": 4
+        }
+      },
+      "cot_inflation_mean_ratio": 1.1765,
+      "cot_inflation_paired_median_ratio": 1.0847,
+      "cot_inflation_paired_mean_ratio": 1.2656,
+      "cot_inflation_both_eos_mean_ratio": 1.178,
+      "cot_inflation_both_correct_mean_ratio": 1.1866,
+      "mean_token_delta_vs_4b": 145.7,
+      "paired_longer_count": 30,
+      "paired_shorter_count": 14,
+      "divergence_forensics": {
+        "n_problems": 50,
+        "exact_seq_matches": 0,
+        "n_diverged": 50,
+        "mean_first_div_step": 16.2,
+        "median_first_div_step": 8.0,
+        "div_token_frac_H_ge_0.3": 0.88,
+        "div_token_count_H_ge_0.3": 44,
+        "div_token_median_H": 0.626,
+        "div_token_mean_H": 0.6296,
+        "agree_token_median_H": 0.0003,
+        "agree_token_mean_H": 0.0854,
+        "entropy_median_ratio_div_over_agree": 2235.44,
+        "div_token_median_margin": 1.375,
+        "agree_token_median_margin": 11.25,
+        "margin_median_ratio_agree_over_div": 8.18
+      }
+    },
+    "boundary_3.25b": {
+      "avg_mlp_bits": 3.25,
+      "layers_4b": [
+        0,
+        1,
+        2,
+        3,
+        28,
+        29,
+        30,
+        31
+      ],
+      "n_problems": 50,
+      "pass_at_1": 0.74,
+      "n_correct": 37,
+      "mean_tokens": 969.7,
+      "median_tokens": 638.0,
+      "p90_tokens": 2048.0,
+      "total_tokens": 48485,
+      "eos_count": 39,
+      "eos_rate": 0.78,
+      "cap_hit_count": 11,
+      "cap_hit_rate": 0.22,
+      "boxed_count": 40,
+      "boxed_rate": 0.8,
+      "wall_sec": 253.07,
+      "agg_tok_per_sec": 191.6,
+      "by_level": {
+        "L1": {
+          "n": 10,
+          "correct": 10,
+          "pass_at_1": 1.0,
+          "mean_tokens": 576.3,
+          "cap_hits": 1
+        },
+        "L2": {
+          "n": 10,
+          "correct": 8,
+          "pass_at_1": 0.8,
+          "mean_tokens": 751.1,
+          "cap_hits": 1
+        },
+        "L3": {
+          "n": 10,
+          "correct": 7,
+          "pass_at_1": 0.7,
+          "mean_tokens": 851.1,
+          "cap_hits": 2
+        },
+        "L4": {
+          "n": 10,
+          "correct": 7,
+          "pass_at_1": 0.7,
+          "mean_tokens": 1235.7,
+          "cap_hits": 3
+        },
+        "L5": {
+          "n": 10,
+          "correct": 5,
+          "pass_at_1": 0.5,
+          "mean_tokens": 1434.3,
+          "cap_hits": 4
+        }
+      },
+      "cot_inflation_mean_ratio": 1.1744,
+      "cot_inflation_paired_median_ratio": 1.0222,
+      "cot_inflation_paired_mean_ratio": 1.2291,
+      "cot_inflation_both_eos_mean_ratio": 1.0774,
+      "cot_inflation_both_correct_mean_ratio": 1.1057,
+      "mean_token_delta_vs_4b": 144.02,
+      "paired_longer_count": 29,
+      "paired_shorter_count": 16,
+      "divergence_forensics": {
+        "n_problems": 50,
+        "exact_seq_matches": 0,
+        "n_diverged": 50,
+        "mean_first_div_step": 13.84,
+        "median_first_div_step": 6.5,
+        "div_token_frac_H_ge_0.3": 0.88,
+        "div_token_count_H_ge_0.3": 44,
+        "div_token_median_H": 0.6572,
+        "div_token_mean_H": 0.6712,
+        "agree_token_median_H": 0.0004,
+        "agree_token_mean_H": 0.1019,
+        "entropy_median_ratio_div_over_agree": 1872.39,
+        "div_token_median_margin": 1.375,
+        "agree_token_median_margin": 11.125,
+        "margin_median_ratio_agree_over_div": 8.09
+      }
+    },
+    "hutch_fork_kkt_3.25b": {
+      "avg_mlp_bits": 3.25,
+      "layers_4b": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "n_problems": 50,
+      "pass_at_1": 0.84,
+      "n_correct": 42,
+      "mean_tokens": 947.22,
+      "median_tokens": 684.5,
+      "p90_tokens": 2048.0,
+      "total_tokens": 47361,
+      "eos_count": 42,
+      "eos_rate": 0.84,
+      "cap_hit_count": 8,
+      "cap_hit_rate": 0.16,
+      "boxed_count": 42,
+      "boxed_rate": 0.84,
+      "wall_sec": 235.87,
+      "agg_tok_per_sec": 200.8,
+      "by_level": {
+        "L1": {
+          "n": 10,
+          "correct": 10,
+          "pass_at_1": 1.0,
+          "mean_tokens": 515.6,
+          "cap_hits": 0
+        },
+        "L2": {
+          "n": 10,
+          "correct": 9,
+          "pass_at_1": 0.9,
+          "mean_tokens": 764.7,
+          "cap_hits": 1
+        },
+        "L3": {
+          "n": 10,
+          "correct": 8,
+          "pass_at_1": 0.8,
+          "mean_tokens": 1013.4,
+          "cap_hits": 2
+        },
+        "L4": {
+          "n": 10,
+          "correct": 8,
+          "pass_at_1": 0.8,
+          "mean_tokens": 1221.0,
+          "cap_hits": 2
+        },
+        "L5": {
+          "n": 10,
+          "correct": 7,
+          "pass_at_1": 0.7,
+          "mean_tokens": 1221.4,
+          "cap_hits": 3
+        }
+      },
+      "cot_inflation_mean_ratio": 1.1472,
+      "cot_inflation_paired_median_ratio": 1.0586,
+      "cot_inflation_paired_mean_ratio": 1.2162,
+      "cot_inflation_both_eos_mean_ratio": 1.2064,
+      "cot_inflation_both_correct_mean_ratio": 1.1949,
+      "mean_token_delta_vs_4b": 121.54,
+      "paired_longer_count": 31,
+      "paired_shorter_count": 15,
+      "divergence_forensics": {
+        "n_problems": 50,
+        "exact_seq_matches": 0,
+        "n_diverged": 50,
+        "mean_first_div_step": 18.3,
+        "median_first_div_step": 9.0,
+        "div_token_frac_H_ge_0.3": 0.86,
+        "div_token_count_H_ge_0.3": 43,
+        "div_token_median_H": 0.6572,
+        "div_token_mean_H": 0.6502,
+        "agree_token_median_H": 0.0004,
+        "agree_token_mean_H": 0.0973,
+        "entropy_median_ratio_div_over_agree": 1621.22,
+        "div_token_median_margin": 1.0,
+        "agree_token_median_margin": 10.875,
+        "margin_median_ratio_agree_over_div": 10.88
+      }
+    }
+  },
+  "per_problem": [
+    {
+      "index": 0,
+      "unique_id": "test/algebra/722.json",
+      "level": 1,
+      "subject": "Algebra",
+      "gold": "9901",
+      "prompt_tokens": 48,
+      "ref_4b": {
+        "pred": "9901",
+        "correct": true,
+        "n_tokens": 497,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "9901",
+        "correct": true,
+        "n_tokens": 1807,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 3,
+        "first_div_H": 0.6624,
+        "first_div_margin": 0.625
+      },
+      "boundary_3.25b": {
+        "pred": "9901",
+        "correct": true,
+        "n_tokens": 399,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 3,
+        "first_div_H": 0.6624,
+        "first_div_margin": 0.625
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "9901",
+        "correct": true,
+        "n_tokens": 1362,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 3,
+        "first_div_H": 0.6624,
+        "first_div_margin": 0.625
+      }
+    },
+    {
+      "index": 1,
+      "unique_id": "test/geometry/248.json",
+      "level": 2,
+      "subject": "Geometry",
+      "gold": "5",
+      "prompt_tokens": 216,
+      "ref_4b": {
+        "pred": "5",
+        "correct": true,
+        "n_tokens": 337,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "5",
+        "correct": true,
+        "n_tokens": 371,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 21,
+        "first_div_H": 0.7399,
+        "first_div_margin": 1.625
+      },
+      "boundary_3.25b": {
+        "pred": "5",
+        "correct": true,
+        "n_tokens": 386,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 26,
+        "first_div_H": 1.1294,
+        "first_div_margin": 0.75
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "5",
+        "correct": true,
+        "n_tokens": 391,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 26,
+        "first_div_H": 1.1294,
+        "first_div_margin": 0.75
+      }
+    },
+    {
+      "index": 2,
+      "unique_id": "test/algebra/2036.json",
+      "level": 3,
+      "subject": "Algebra",
+      "gold": "3\\sqrt{13}",
+      "prompt_tokens": 66,
+      "ref_4b": {
+        "pred": "3\\sqrt{13}",
+        "correct": true,
+        "n_tokens": 547,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "3\\sqrt{13}",
+        "correct": true,
+        "n_tokens": 586,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 29,
+        "first_div_H": 0.6084,
+        "first_div_margin": 0.875
+      },
+      "boundary_3.25b": {
+        "pred": "3\\sqrt{13}",
+        "correct": true,
+        "n_tokens": 480,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 7,
+        "first_div_H": 0.3474,
+        "first_div_margin": 2.125
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "3\\sqrt{13}",
+        "correct": true,
+        "n_tokens": 521,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 29,
+        "first_div_H": 0.6084,
+        "first_div_margin": 0.875
+      }
+    },
+    {
+      "index": 3,
+      "unique_id": "test/counting_and_probability/134.json",
+      "level": 4,
+      "subject": "Counting & Probability",
+      "gold": "720",
+      "prompt_tokens": 83,
+      "ref_4b": {
+        "pred": "720",
+        "correct": true,
+        "n_tokens": 532,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "720",
+        "correct": true,
+        "n_tokens": 625,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 2,
+        "first_div_H": 0.4471,
+        "first_div_margin": 1.625
+      },
+      "boundary_3.25b": {
+        "pred": "720",
+        "correct": true,
+        "n_tokens": 583,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 2,
+        "first_div_H": 0.4471,
+        "first_div_margin": 1.625
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "720",
+        "correct": true,
+        "n_tokens": 556,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 2,
+        "first_div_H": 0.4471,
+        "first_div_margin": 1.625
+      }
+    },
+    {
+      "index": 4,
+      "unique_id": "test/number_theory/737.json",
+      "level": 5,
+      "subject": "Number Theory",
+      "gold": "284",
+      "prompt_tokens": 103,
+      "ref_4b": {
+        "pred": "280",
+        "correct": false,
+        "n_tokens": 993,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "90",
+        "correct": false,
+        "n_tokens": 995,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 2,
+        "first_div_H": 0.392,
+        "first_div_margin": 1.875
+      },
+      "boundary_3.25b": {
+        "pred": "284",
+        "correct": true,
+        "n_tokens": 1856,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 2,
+        "first_div_H": 0.392,
+        "first_div_margin": 1.875
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "284",
+        "correct": true,
+        "n_tokens": 866,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 8,
+        "first_div_H": 0.2972,
+        "first_div_margin": 3.125
+      }
+    },
+    {
+      "index": 5,
+      "unique_id": "test/prealgebra/1747.json",
+      "level": 1,
+      "subject": "Prealgebra",
+      "gold": "1",
+      "prompt_tokens": 52,
+      "ref_4b": {
+        "pred": "1",
+        "correct": true,
+        "n_tokens": 397,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "1",
+        "correct": true,
+        "n_tokens": 320,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 3,
+        "first_div_H": 0.9345,
+        "first_div_margin": 0.25
+      },
+      "boundary_3.25b": {
+        "pred": "1",
+        "correct": true,
+        "n_tokens": 266,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 3,
+        "first_div_H": 0.9345,
+        "first_div_margin": 0.25
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "1",
+        "correct": true,
+        "n_tokens": 327,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 24,
+        "first_div_H": 0.6045,
+        "first_div_margin": 1.0
+      }
+    },
+    {
+      "index": 6,
+      "unique_id": "test/prealgebra/1840.json",
+      "level": 2,
+      "subject": "Prealgebra",
+      "gold": "78",
+      "prompt_tokens": 113,
+      "ref_4b": {
+        "pred": "78",
+        "correct": true,
+        "n_tokens": 372,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "78",
+        "correct": true,
+        "n_tokens": 412,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 37,
+        "first_div_H": 0.8114,
+        "first_div_margin": 0.375
+      },
+      "boundary_3.25b": {
+        "pred": "78",
+        "correct": true,
+        "n_tokens": 407,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 4,
+        "first_div_H": 1.2071,
+        "first_div_margin": 0.125
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "78",
+        "correct": true,
+        "n_tokens": 454,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 12,
+        "first_div_H": 0.2862,
+        "first_div_margin": 2.75
+      }
+    },
+    {
+      "index": 7,
+      "unique_id": "test/number_theory/1032.json",
+      "level": 3,
+      "subject": "Number Theory",
+      "gold": "2220",
+      "prompt_tokens": 57,
+      "ref_4b": {
+        "pred": "2220",
+        "correct": true,
+        "n_tokens": 1289,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "2220",
+        "correct": true,
+        "n_tokens": 1254,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 15,
+        "first_div_H": 0.3924,
+        "first_div_margin": 1.875
+      },
+      "boundary_3.25b": {
+        "pred": "2220",
+        "correct": true,
+        "n_tokens": 986,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 15,
+        "first_div_H": 0.3924,
+        "first_div_margin": 1.875
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 26,
+        "first_div_H": 0.9185,
+        "first_div_margin": 0.75
+      }
+    },
+    {
+      "index": 8,
+      "unique_id": "test/algebra/1072.json",
+      "level": 4,
+      "subject": "Algebra",
+      "gold": "\\frac{243}{625}",
+      "prompt_tokens": 80,
+      "ref_4b": {
+        "pred": "\\frac{243}{625}",
+        "correct": true,
+        "n_tokens": 1328,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "\\frac{243}{625}",
+        "correct": true,
+        "n_tokens": 1107,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 11,
+        "first_div_H": 0.5268,
+        "first_div_margin": 2.625
+      },
+      "boundary_3.25b": {
+        "pred": "\\frac{243}{625}",
+        "correct": true,
+        "n_tokens": 1110,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 11,
+        "first_div_H": 0.5268,
+        "first_div_margin": 2.625
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "\\frac{243}{625}",
+        "correct": true,
+        "n_tokens": 1360,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 41,
+        "first_div_H": 0.4791,
+        "first_div_margin": 1.5
+      }
+    },
+    {
+      "index": 9,
+      "unique_id": "test/precalculus/990.json",
+      "level": 5,
+      "subject": "Precalculus",
+      "gold": "6 - 5i",
+      "prompt_tokens": 223,
+      "ref_4b": {
+        "pred": "6 - 5i",
+        "correct": true,
+        "n_tokens": 846,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "6 - 5i",
+        "correct": true,
+        "n_tokens": 1055,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.0113,
+        "first_div_margin": 6.5
+      },
+      "boundary_3.25b": {
+        "pred": "6 - 5i",
+        "correct": true,
+        "n_tokens": 1009,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 11,
+        "first_div_H": 1.0769,
+        "first_div_margin": 1.5
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "6 - 5i",
+        "correct": true,
+        "n_tokens": 890,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 48,
+        "first_div_H": 0.9344,
+        "first_div_margin": 0.25
+      }
+    },
+    {
+      "index": 10,
+      "unique_id": "test/algebra/1004.json",
+      "level": 1,
+      "subject": "Algebra",
+      "gold": "4",
+      "prompt_tokens": 51,
+      "ref_4b": {
+        "pred": "4",
+        "correct": true,
+        "n_tokens": 383,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "4",
+        "correct": true,
+        "n_tokens": 315,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.6939,
+        "first_div_margin": 0.0
+      },
+      "boundary_3.25b": {
+        "pred": "4",
+        "correct": true,
+        "n_tokens": 389,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.6939,
+        "first_div_margin": 0.0
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "4",
+        "correct": true,
+        "n_tokens": 391,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.6939,
+        "first_div_margin": 0.0
+      }
+    },
+    {
+      "index": 11,
+      "unique_id": "test/precalculus/779.json",
+      "level": 2,
+      "subject": "Precalculus",
+      "gold": "-2 + 7i",
+      "prompt_tokens": 67,
+      "ref_4b": {
+        "pred": "-2 + 7i",
+        "correct": true,
+        "n_tokens": 645,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "-2 + 7i",
+        "correct": true,
+        "n_tokens": 650,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 5,
+        "first_div_H": 1.0471,
+        "first_div_margin": 0.5
+      },
+      "boundary_3.25b": {
+        "pred": "-2 + 7i",
+        "correct": true,
+        "n_tokens": 510,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 2,
+        "first_div_H": 0.6812,
+        "first_div_margin": 0.375
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "-2 + 7i",
+        "correct": true,
+        "n_tokens": 445,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 2,
+        "first_div_H": 0.6812,
+        "first_div_margin": 0.375
+      }
+    },
+    {
+      "index": 12,
+      "unique_id": "test/intermediate_algebra/1000.json",
+      "level": 3,
+      "subject": "Intermediate Algebra",
+      "gold": "3",
+      "prompt_tokens": 79,
+      "ref_4b": {
+        "pred": "3",
+        "correct": true,
+        "n_tokens": 1426,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 0,
+        "first_div_H": 0.5064,
+        "first_div_margin": 1.375
+      },
+      "boundary_3.25b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 0,
+        "first_div_H": 0.5064,
+        "first_div_margin": 1.375
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 0,
+        "first_div_H": 0.5064,
+        "first_div_margin": 1.375
+      }
+    },
+    {
+      "index": 13,
+      "unique_id": "test/counting_and_probability/119.json",
+      "level": 4,
+      "subject": "Counting & Probability",
+      "gold": "-125",
+      "prompt_tokens": 65,
+      "ref_4b": {
+        "pred": "-125",
+        "correct": true,
+        "n_tokens": 1006,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "-125",
+        "correct": true,
+        "n_tokens": 915,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 56,
+        "first_div_H": 0.653,
+        "first_div_margin": 1.25
+      },
+      "boundary_3.25b": {
+        "pred": "-125",
+        "correct": true,
+        "n_tokens": 961,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 34,
+        "first_div_H": 0.7331,
+        "first_div_margin": 1.625
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "-125",
+        "correct": true,
+        "n_tokens": 1043,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 34,
+        "first_div_H": 0.7331,
+        "first_div_margin": 1.625
+      }
+    },
+    {
+      "index": 14,
+      "unique_id": "test/algebra/1837.json",
+      "level": 5,
+      "subject": "Algebra",
+      "gold": "5",
+      "prompt_tokens": 159,
+      "ref_4b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true
+      },
+      "uniform_3b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 0,
+        "first_div_H": 0.5286,
+        "first_div_margin": 1.375
+      },
+      "boundary_3.25b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 2,
+        "first_div_H": 0.8793,
+        "first_div_margin": 1.375
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "5",
+        "correct": true,
+        "n_tokens": 1005,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 2,
+        "first_div_H": 0.8793,
+        "first_div_margin": 1.375
+      }
+    },
+    {
+      "index": 15,
+      "unique_id": "test/prealgebra/192.json",
+      "level": 1,
+      "subject": "Prealgebra",
+      "gold": "2",
+      "prompt_tokens": 54,
+      "ref_4b": {
+        "pred": "2",
+        "correct": true,
+        "n_tokens": 313,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "2",
+        "correct": true,
+        "n_tokens": 393,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.5842,
+        "first_div_margin": 1.0
+      },
+      "boundary_3.25b": {
+        "pred": "2",
+        "correct": true,
+        "n_tokens": 320,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.5842,
+        "first_div_margin": 1.0
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "2",
+        "correct": true,
+        "n_tokens": 309,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.5842,
+        "first_div_margin": 1.0
+      }
+    },
+    {
+      "index": 16,
+      "unique_id": "test/counting_and_probability/666.json",
+      "level": 2,
+      "subject": "Counting & Probability",
+      "gold": "225",
+      "prompt_tokens": 110,
+      "ref_4b": {
+        "pred": "225",
+        "correct": true,
+        "n_tokens": 628,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "225",
+        "correct": true,
+        "n_tokens": 938,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 12,
+        "first_div_H": 1.1892,
+        "first_div_margin": 0.625
+      },
+      "boundary_3.25b": {
+        "pred": "1",
+        "correct": false,
+        "n_tokens": 639,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 13,
+        "first_div_H": 1.181,
+        "first_div_margin": 1.125
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "225",
+        "correct": true,
+        "n_tokens": 799,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 12,
+        "first_div_H": 1.1892,
+        "first_div_margin": 0.625
+      }
+    },
+    {
+      "index": 17,
+      "unique_id": "test/algebra/1098.json",
+      "level": 3,
+      "subject": "Algebra",
+      "gold": "6+9i",
+      "prompt_tokens": 44,
+      "ref_4b": {
+        "pred": "6+9i",
+        "correct": true,
+        "n_tokens": 228,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "6+9i",
+        "correct": true,
+        "n_tokens": 290,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.6769,
+        "first_div_margin": 0.375
+      },
+      "boundary_3.25b": {
+        "pred": "6+9i",
+        "correct": true,
+        "n_tokens": 266,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.6769,
+        "first_div_margin": 0.375
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "6+9i",
+        "correct": true,
+        "n_tokens": 244,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.6769,
+        "first_div_margin": 0.375
+      }
+    },
+    {
+      "index": 18,
+      "unique_id": "test/geometry/627.json",
+      "level": 4,
+      "subject": "Geometry",
+      "gold": "17",
+      "prompt_tokens": 82,
+      "ref_4b": {
+        "pred": "17",
+        "correct": true,
+        "n_tokens": 1919,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 27,
+        "first_div_H": 0.6636,
+        "first_div_margin": 1.5
+      },
+      "boundary_3.25b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 27,
+        "first_div_H": 0.6636,
+        "first_div_margin": 1.5
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 25,
+        "first_div_H": 0.759,
+        "first_div_margin": 0.0
+      }
+    },
+    {
+      "index": 19,
+      "unique_id": "test/algebra/2193.json",
+      "level": 5,
+      "subject": "Algebra",
+      "gold": "x=5",
+      "prompt_tokens": 60,
+      "ref_4b": {
+        "pred": "5",
+        "correct": true,
+        "n_tokens": 603,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "5",
+        "correct": true,
+        "n_tokens": 851,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 45,
+        "first_div_H": 0.696,
+        "first_div_margin": 0.625
+      },
+      "boundary_3.25b": {
+        "pred": "5",
+        "correct": true,
+        "n_tokens": 565,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.1324,
+        "first_div_margin": 3.5
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "5",
+        "correct": true,
+        "n_tokens": 675,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 45,
+        "first_div_H": 0.696,
+        "first_div_margin": 0.625
+      }
+    },
+    {
+      "index": 20,
+      "unique_id": "test/prealgebra/307.json",
+      "level": 1,
+      "subject": "Prealgebra",
+      "gold": "240",
+      "prompt_tokens": 70,
+      "ref_4b": {
+        "pred": "240",
+        "correct": true,
+        "n_tokens": 294,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "240",
+        "correct": true,
+        "n_tokens": 378,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 6,
+        "first_div_H": 0.7263,
+        "first_div_margin": 0.75
+      },
+      "boundary_3.25b": {
+        "pred": "240",
+        "correct": true,
+        "n_tokens": 338,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 6,
+        "first_div_H": 0.7263,
+        "first_div_margin": 0.75
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "240",
+        "correct": true,
+        "n_tokens": 363,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 6,
+        "first_div_H": 0.7263,
+        "first_div_margin": 0.75
+      }
+    },
+    {
+      "index": 21,
+      "unique_id": "test/number_theory/627.json",
+      "level": 2,
+      "subject": "Number Theory",
+      "gold": "3",
+      "prompt_tokens": 73,
+      "ref_4b": {
+        "pred": "3",
+        "correct": true,
+        "n_tokens": 585,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "3",
+        "correct": true,
+        "n_tokens": 772,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 55,
+        "first_div_H": 1.6373,
+        "first_div_margin": 0.375
+      },
+      "boundary_3.25b": {
+        "pred": "3",
+        "correct": true,
+        "n_tokens": 743,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 55,
+        "first_div_H": 1.6373,
+        "first_div_margin": 0.375
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "3",
+        "correct": true,
+        "n_tokens": 694,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 51,
+        "first_div_H": 1.0556,
+        "first_div_margin": 0.25
+      }
+    },
+    {
+      "index": 22,
+      "unique_id": "test/intermediate_algebra/607.json",
+      "level": 3,
+      "subject": "Intermediate Algebra",
+      "gold": "13535",
+      "prompt_tokens": 61,
+      "ref_4b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true
+      },
+      "uniform_3b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 23,
+        "first_div_H": 0.6539,
+        "first_div_margin": 1.5
+      },
+      "boundary_3.25b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 31,
+        "first_div_H": 1.6337,
+        "first_div_margin": 0.375
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "13535",
+        "correct": true,
+        "n_tokens": 1830,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 24,
+        "first_div_H": 1.5852,
+        "first_div_margin": 0.5
+      }
+    },
+    {
+      "index": 23,
+      "unique_id": "test/prealgebra/1388.json",
+      "level": 4,
+      "subject": "Prealgebra",
+      "gold": "83",
+      "prompt_tokens": 58,
+      "ref_4b": {
+        "pred": "83",
+        "correct": true,
+        "n_tokens": 496,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "83",
+        "correct": true,
+        "n_tokens": 1317,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.1912,
+        "first_div_margin": 3.0
+      },
+      "boundary_3.25b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 1,
+        "first_div_H": 0.1912,
+        "first_div_margin": 3.0
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "83",
+        "correct": true,
+        "n_tokens": 1719,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.1912,
+        "first_div_margin": 3.0
+      }
+    },
+    {
+      "index": 24,
+      "unique_id": "test/algebra/2427.json",
+      "level": 5,
+      "subject": "Algebra",
+      "gold": "10",
+      "prompt_tokens": 135,
+      "ref_4b": {
+        "pred": "10",
+        "correct": true,
+        "n_tokens": 1343,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "10",
+        "correct": true,
+        "n_tokens": 1019,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 12,
+        "first_div_H": 1.2198,
+        "first_div_margin": 0.875
+      },
+      "boundary_3.25b": {
+        "pred": "10",
+        "correct": true,
+        "n_tokens": 1320,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 12,
+        "first_div_H": 1.2198,
+        "first_div_margin": 0.875
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "10",
+        "correct": true,
+        "n_tokens": 1336,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 12,
+        "first_div_H": 1.2198,
+        "first_div_margin": 0.875
+      }
+    },
+    {
+      "index": 25,
+      "unique_id": "test/algebra/567.json",
+      "level": 1,
+      "subject": "Algebra",
+      "gold": "1",
+      "prompt_tokens": 55,
+      "ref_4b": {
+        "pred": "1",
+        "correct": true,
+        "n_tokens": 501,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "1",
+        "correct": true,
+        "n_tokens": 638,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 29,
+        "first_div_H": 0.1693,
+        "first_div_margin": 4.625
+      },
+      "boundary_3.25b": {
+        "pred": "1",
+        "correct": true,
+        "n_tokens": 512,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 34,
+        "first_div_H": 0.076,
+        "first_div_margin": 4.25
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "1",
+        "correct": true,
+        "n_tokens": 583,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 29,
+        "first_div_H": 0.1693,
+        "first_div_margin": 4.625
+      }
+    },
+    {
+      "index": 26,
+      "unique_id": "test/intermediate_algebra/428.json",
+      "level": 2,
+      "subject": "Intermediate Algebra",
+      "gold": "3, 5, 7",
+      "prompt_tokens": 61,
+      "ref_4b": {
+        "pred": "3, 5, 7",
+        "correct": true,
+        "n_tokens": 879,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "5",
+        "correct": false,
+        "n_tokens": 1117,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 34,
+        "first_div_H": 0.5527,
+        "first_div_margin": 1.5
+      },
+      "boundary_3.25b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 34,
+        "first_div_H": 0.5527,
+        "first_div_margin": 1.5
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "3, 5, 7",
+        "correct": true,
+        "n_tokens": 1271,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 36,
+        "first_div_H": 1.0889,
+        "first_div_margin": 1.375
+      }
+    },
+    {
+      "index": 27,
+      "unique_id": "test/number_theory/864.json",
+      "level": 3,
+      "subject": "Number Theory",
+      "gold": "52_8",
+      "prompt_tokens": 55,
+      "ref_4b": {
+        "pred": "52_8",
+        "correct": true,
+        "n_tokens": 628,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "52_8",
+        "correct": true,
+        "n_tokens": 482,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.4194,
+        "first_div_margin": 1.75
+      },
+      "boundary_3.25b": {
+        "pred": "52_8",
+        "correct": true,
+        "n_tokens": 452,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.4194,
+        "first_div_margin": 1.75
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "52_8",
+        "correct": true,
+        "n_tokens": 669,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.4194,
+        "first_div_margin": 1.75
+      }
+    },
+    {
+      "index": 28,
+      "unique_id": "test/algebra/187.json",
+      "level": 4,
+      "subject": "Algebra",
+      "gold": "3",
+      "prompt_tokens": 85,
+      "ref_4b": {
+        "pred": "3",
+        "correct": true,
+        "n_tokens": 511,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "3",
+        "correct": true,
+        "n_tokens": 487,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 62,
+        "first_div_H": 0.8621,
+        "first_div_margin": 2.125
+      },
+      "boundary_3.25b": {
+        "pred": "3",
+        "correct": true,
+        "n_tokens": 868,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 20,
+        "first_div_H": 0.7517,
+        "first_div_margin": 1.375
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "3",
+        "correct": true,
+        "n_tokens": 495,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 114,
+        "first_div_H": 0.8084,
+        "first_div_margin": 0.625
+      }
+    },
+    {
+      "index": 29,
+      "unique_id": "test/intermediate_algebra/1388.json",
+      "level": 5,
+      "subject": "Intermediate Algebra",
+      "gold": "1,-2",
+      "prompt_tokens": 111,
+      "ref_4b": {
+        "pred": "-2, 1",
+        "correct": true,
+        "n_tokens": 1035,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 3,
+        "first_div_H": 0.7831,
+        "first_div_margin": 0.0
+      },
+      "boundary_3.25b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 25,
+        "first_div_H": 0.775,
+        "first_div_margin": 0.875
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 7,
+        "first_div_H": 0.5805,
+        "first_div_margin": 1.125
+      }
+    },
+    {
+      "index": 30,
+      "unique_id": "test/prealgebra/105.json",
+      "level": 1,
+      "subject": "Prealgebra",
+      "gold": "\\text{east}",
+      "prompt_tokens": 77,
+      "ref_4b": {
+        "pred": "east",
+        "correct": true,
+        "n_tokens": 414,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "East",
+        "correct": true,
+        "n_tokens": 946,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 14,
+        "first_div_H": 0.4364,
+        "first_div_margin": 2.0
+      },
+      "boundary_3.25b": {
+        "pred": "East",
+        "correct": true,
+        "n_tokens": 718,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 14,
+        "first_div_H": 0.4364,
+        "first_div_margin": 2.0
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "east",
+        "correct": true,
+        "n_tokens": 547,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 14,
+        "first_div_H": 0.4364,
+        "first_div_margin": 2.0
+      }
+    },
+    {
+      "index": 31,
+      "unique_id": "test/prealgebra/930.json",
+      "level": 2,
+      "subject": "Prealgebra",
+      "gold": "12",
+      "prompt_tokens": 143,
+      "ref_4b": {
+        "pred": "12",
+        "correct": true,
+        "n_tokens": 313,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "12",
+        "correct": true,
+        "n_tokens": 430,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.2916,
+        "first_div_margin": 2.375
+      },
+      "boundary_3.25b": {
+        "pred": "12",
+        "correct": true,
+        "n_tokens": 470,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.2916,
+        "first_div_margin": 2.375
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "12",
+        "correct": true,
+        "n_tokens": 465,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.2916,
+        "first_div_margin": 2.375
+      }
+    },
+    {
+      "index": 32,
+      "unique_id": "test/geometry/967.json",
+      "level": 3,
+      "subject": "Geometry",
+      "gold": "72",
+      "prompt_tokens": 66,
+      "ref_4b": {
+        "pred": "72",
+        "correct": true,
+        "n_tokens": 453,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "72",
+        "correct": true,
+        "n_tokens": 672,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.302,
+        "first_div_margin": 2.625
+      },
+      "boundary_3.25b": {
+        "pred": "72",
+        "correct": true,
+        "n_tokens": 443,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.302,
+        "first_div_margin": 2.625
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "72^\\circ",
+        "correct": true,
+        "n_tokens": 425,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.302,
+        "first_div_margin": 2.625
+      }
+    },
+    {
+      "index": 33,
+      "unique_id": "test/precalculus/1146.json",
+      "level": 4,
+      "subject": "Precalculus",
+      "gold": "\\frac{35}{64}",
+      "prompt_tokens": 97,
+      "ref_4b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true
+      },
+      "uniform_3b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 9,
+        "first_div_H": 0.4751,
+        "first_div_margin": 1.5
+      },
+      "boundary_3.25b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 3,
+        "first_div_H": 0.814,
+        "first_div_margin": 0.0
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 5,
+        "first_div_H": 0.6645,
+        "first_div_margin": 0.5
+      }
+    },
+    {
+      "index": 34,
+      "unique_id": "test/counting_and_probability/525.json",
+      "level": 5,
+      "subject": "Counting & Probability",
+      "gold": "144",
+      "prompt_tokens": 84,
+      "ref_4b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true
+      },
+      "uniform_3b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 2,
+        "first_div_H": 0.3396,
+        "first_div_margin": 2.125
+      },
+      "boundary_3.25b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 2,
+        "first_div_H": 0.3396,
+        "first_div_margin": 2.125
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 2,
+        "first_div_H": 0.3396,
+        "first_div_margin": 2.125
+      }
+    },
+    {
+      "index": 35,
+      "unique_id": "test/intermediate_algebra/431.json",
+      "level": 1,
+      "subject": "Intermediate Algebra",
+      "gold": "(a+5)(b+2)",
+      "prompt_tokens": 47,
+      "ref_4b": {
+        "pred": "(a+5)(b+2)",
+        "correct": true,
+        "n_tokens": 313,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "(a+5)(b+2)",
+        "correct": true,
+        "n_tokens": 311,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 37,
+        "first_div_H": 0.8689,
+        "first_div_margin": 0.0
+      },
+      "boundary_3.25b": {
+        "pred": "(a+5)(b+2)",
+        "correct": true,
+        "n_tokens": 406,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 37,
+        "first_div_H": 0.8689,
+        "first_div_margin": 0.0
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "(a+5)(b+2)",
+        "correct": true,
+        "n_tokens": 317,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 37,
+        "first_div_H": 0.8689,
+        "first_div_margin": 0.0
+      }
+    },
+    {
+      "index": 36,
+      "unique_id": "test/algebra/2214.json",
+      "level": 2,
+      "subject": "Algebra",
+      "gold": "4",
+      "prompt_tokens": 71,
+      "ref_4b": {
+        "pred": "4",
+        "correct": true,
+        "n_tokens": 626,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "0",
+        "correct": false,
+        "n_tokens": 313,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 18,
+        "first_div_H": 0.6856,
+        "first_div_margin": 0.25
+      },
+      "boundary_3.25b": {
+        "pred": "4",
+        "correct": true,
+        "n_tokens": 284,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 18,
+        "first_div_H": 0.6856,
+        "first_div_margin": 0.25
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "4",
+        "correct": true,
+        "n_tokens": 762,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 20,
+        "first_div_H": 0.704,
+        "first_div_margin": 0.125
+      }
+    },
+    {
+      "index": 37,
+      "unique_id": "test/number_theory/45.json",
+      "level": 3,
+      "subject": "Number Theory",
+      "gold": "23",
+      "prompt_tokens": 59,
+      "ref_4b": {
+        "pred": "143",
+        "correct": false,
+        "n_tokens": 499,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "23",
+        "correct": true,
+        "n_tokens": 925,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 2,
+        "first_div_H": 0.5569,
+        "first_div_margin": 1.125
+      },
+      "boundary_3.25b": {
+        "pred": "143",
+        "correct": false,
+        "n_tokens": 616,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 2,
+        "first_div_H": 0.5569,
+        "first_div_margin": 1.125
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "23",
+        "correct": true,
+        "n_tokens": 1185,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 8,
+        "first_div_H": 0.4189,
+        "first_div_margin": 2.0
+      }
+    },
+    {
+      "index": 38,
+      "unique_id": "test/prealgebra/1233.json",
+      "level": 4,
+      "subject": "Prealgebra",
+      "gold": "10",
+      "prompt_tokens": 82,
+      "ref_4b": {
+        "pred": "10\\%",
+        "correct": true,
+        "n_tokens": 571,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "10\\%",
+        "correct": true,
+        "n_tokens": 453,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.6845,
+        "first_div_margin": 0.375
+      },
+      "boundary_3.25b": {
+        "pred": "10\\%",
+        "correct": true,
+        "n_tokens": 456,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.6845,
+        "first_div_margin": 0.375
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "10\\%",
+        "correct": true,
+        "n_tokens": 467,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.6845,
+        "first_div_margin": 0.375
+      }
+    },
+    {
+      "index": 39,
+      "unique_id": "test/intermediate_algebra/1454.json",
+      "level": 5,
+      "subject": "Intermediate Algebra",
+      "gold": "70 \\sqrt{2}",
+      "prompt_tokens": 117,
+      "ref_4b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true
+      },
+      "uniform_3b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 10,
+        "first_div_H": 0.3455,
+        "first_div_margin": 2.875
+      },
+      "boundary_3.25b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 10,
+        "first_div_H": 0.3455,
+        "first_div_margin": 2.875
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 10,
+        "first_div_H": 0.3455,
+        "first_div_margin": 2.875
+      }
+    },
+    {
+      "index": 40,
+      "unique_id": "test/number_theory/612.json",
+      "level": 1,
+      "subject": "Number Theory",
+      "gold": "2",
+      "prompt_tokens": 92,
+      "ref_4b": {
+        "pred": "2",
+        "correct": true,
+        "n_tokens": 721,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "2",
+        "correct": true,
+        "n_tokens": 530,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 0,
+        "first_div_H": 0.6436,
+        "first_div_margin": 1.0
+      },
+      "boundary_3.25b": {
+        "pred": "2",
+        "correct": true,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 1,
+        "first_div_H": 0.533,
+        "first_div_margin": 1.25
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "2",
+        "correct": true,
+        "n_tokens": 571,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.533,
+        "first_div_margin": 1.25
+      }
+    },
+    {
+      "index": 41,
+      "unique_id": "test/precalculus/285.json",
+      "level": 2,
+      "subject": "Precalculus",
+      "gold": "6",
+      "prompt_tokens": 76,
+      "ref_4b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true
+      },
+      "uniform_3b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 35,
+        "first_div_H": 0.6519,
+        "first_div_margin": 0.625
+      },
+      "boundary_3.25b": {
+        "pred": "6",
+        "correct": true,
+        "n_tokens": 1693,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 35,
+        "first_div_H": 0.6519,
+        "first_div_margin": 0.625
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 35,
+        "first_div_H": 0.6519,
+        "first_div_margin": 0.625
+      }
+    },
+    {
+      "index": 42,
+      "unique_id": "test/geometry/178.json",
+      "level": 3,
+      "subject": "Geometry",
+      "gold": "2",
+      "prompt_tokens": 69,
+      "ref_4b": {
+        "pred": "2",
+        "correct": true,
+        "n_tokens": 356,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "2",
+        "correct": true,
+        "n_tokens": 740,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 0,
+        "first_div_H": 1.1545,
+        "first_div_margin": 0.125
+      },
+      "boundary_3.25b": {
+        "pred": "2",
+        "correct": true,
+        "n_tokens": 622,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 0,
+        "first_div_H": 1.1545,
+        "first_div_margin": 0.125
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "2",
+        "correct": true,
+        "n_tokens": 557,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 0,
+        "first_div_H": 1.1545,
+        "first_div_margin": 0.125
+      }
+    },
+    {
+      "index": 43,
+      "unique_id": "test/precalculus/1313.json",
+      "level": 4,
+      "subject": "Precalculus",
+      "gold": "46",
+      "prompt_tokens": 98,
+      "ref_4b": {
+        "pred": "46",
+        "correct": true,
+        "n_tokens": 771,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": null,
+        "correct": false,
+        "n_tokens": 2048,
+        "hit_eos": false,
+        "hit_cap": true,
+        "first_div_step": 51,
+        "first_div_H": 0.6855,
+        "first_div_margin": 0.25
+      },
+      "boundary_3.25b": {
+        "pred": "46",
+        "correct": true,
+        "n_tokens": 1139,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 51,
+        "first_div_H": 0.6855,
+        "first_div_margin": 0.25
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "46",
+        "correct": true,
+        "n_tokens": 1091,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 0,
+        "first_div_H": 0.9063,
+        "first_div_margin": 0.125
+      }
+    },
+    {
+      "index": 44,
+      "unique_id": "test/prealgebra/1558.json",
+      "level": 5,
+      "subject": "Prealgebra",
+      "gold": "1.25",
+      "prompt_tokens": 96,
+      "ref_4b": {
+        "pred": "1.25",
+        "correct": true,
+        "n_tokens": 562,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "1.25",
+        "correct": true,
+        "n_tokens": 838,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 7,
+        "first_div_H": 0.2371,
+        "first_div_margin": 2.75
+      },
+      "boundary_3.25b": {
+        "pred": "1.25",
+        "correct": true,
+        "n_tokens": 764,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 7,
+        "first_div_H": 0.2371,
+        "first_div_margin": 2.75
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "1.25",
+        "correct": true,
+        "n_tokens": 707,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 7,
+        "first_div_H": 0.2371,
+        "first_div_margin": 2.75
+      }
+    },
+    {
+      "index": 45,
+      "unique_id": "test/precalculus/43.json",
+      "level": 1,
+      "subject": "Precalculus",
+      "gold": "(15,-29)",
+      "prompt_tokens": 81,
+      "ref_4b": {
+        "pred": "(15, -29)",
+        "correct": true,
+        "n_tokens": 389,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "(15, -29)",
+        "correct": true,
+        "n_tokens": 373,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 16,
+        "first_div_H": 0.4833,
+        "first_div_margin": 1.5
+      },
+      "boundary_3.25b": {
+        "pred": "(15, -29)",
+        "correct": true,
+        "n_tokens": 367,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 16,
+        "first_div_H": 0.4833,
+        "first_div_margin": 1.5
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "(15, -29)",
+        "correct": true,
+        "n_tokens": 386,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 47,
+        "first_div_H": 0.8894,
+        "first_div_margin": 0.125
+      }
+    },
+    {
+      "index": 46,
+      "unique_id": "test/algebra/1265.json",
+      "level": 2,
+      "subject": "Algebra",
+      "gold": "\\frac{3}{2}",
+      "prompt_tokens": 51,
+      "ref_4b": {
+        "pred": "\\frac{3}{2}",
+        "correct": true,
+        "n_tokens": 326,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "\\frac{3}{2}",
+        "correct": true,
+        "n_tokens": 392,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.4664,
+        "first_div_margin": 1.625
+      },
+      "boundary_3.25b": {
+        "pred": "\\frac{3}{2}",
+        "correct": true,
+        "n_tokens": 331,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.4664,
+        "first_div_margin": 1.625
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "\\frac{3}{2}",
+        "correct": true,
+        "n_tokens": 318,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.4664,
+        "first_div_margin": 1.625
+      }
+    },
+    {
+      "index": 47,
+      "unique_id": "test/algebra/769.json",
+      "level": 3,
+      "subject": "Algebra",
+      "gold": "11",
+      "prompt_tokens": 58,
+      "ref_4b": {
+        "pred": "11",
+        "correct": true,
+        "n_tokens": 488,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "11",
+        "correct": true,
+        "n_tokens": 504,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.0671,
+        "first_div_margin": 4.375
+      },
+      "boundary_3.25b": {
+        "pred": "11",
+        "correct": true,
+        "n_tokens": 550,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.0671,
+        "first_div_margin": 4.375
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "11",
+        "correct": true,
+        "n_tokens": 607,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 1,
+        "first_div_H": 0.0671,
+        "first_div_margin": 4.375
+      }
+    },
+    {
+      "index": 48,
+      "unique_id": "test/intermediate_algebra/207.json",
+      "level": 4,
+      "subject": "Intermediate Algebra",
+      "gold": "-1",
+      "prompt_tokens": 88,
+      "ref_4b": {
+        "pred": "-1",
+        "correct": true,
+        "n_tokens": 919,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "-1",
+        "correct": true,
+        "n_tokens": 784,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 74,
+        "first_div_H": 1.6237,
+        "first_div_margin": 0.125
+      },
+      "boundary_3.25b": {
+        "pred": "-1",
+        "correct": true,
+        "n_tokens": 1096,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 74,
+        "first_div_H": 1.6237,
+        "first_div_margin": 0.125
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "-1",
+        "correct": true,
+        "n_tokens": 1383,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 69,
+        "first_div_H": 0.4343,
+        "first_div_margin": 2.125
+      }
+    },
+    {
+      "index": 49,
+      "unique_id": "test/algebra/305.json",
+      "level": 5,
+      "subject": "Algebra",
+      "gold": "5",
+      "prompt_tokens": 83,
+      "ref_4b": {
+        "pred": "5",
+        "correct": true,
+        "n_tokens": 714,
+        "hit_eos": true,
+        "hit_cap": false
+      },
+      "uniform_3b": {
+        "pred": "5",
+        "correct": true,
+        "n_tokens": 784,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 32,
+        "first_div_H": 0.5029,
+        "first_div_margin": 1.375
+      },
+      "boundary_3.25b": {
+        "pred": "7",
+        "correct": false,
+        "n_tokens": 637,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 32,
+        "first_div_H": 0.5029,
+        "first_div_margin": 1.375
+      },
+      "hutch_fork_kkt_3.25b": {
+        "pred": "5",
+        "correct": true,
+        "n_tokens": 591,
+        "hit_eos": true,
+        "hit_cap": false,
+        "first_div_step": 32,
+        "first_div_H": 0.5029,
+        "first_div_margin": 1.375
+      }
+    }
+  ]
+}

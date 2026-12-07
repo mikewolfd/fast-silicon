@@ -1,0 +1,163 @@
+{
+  "mode": "fs4ihr_d128",
+  "lock": {
+    "wait_s": 0.0,
+    "hold_s": 2.0774
+  },
+  "accuracy_64k": {
+    "isotropic_64k": {
+      "rb2_112_fp16_q4_top64": {
+        "rec_at_64_pct": 47.75,
+        "mass_at_64_pct": 81.62,
+        "needle_at_64_pct": 100.0,
+        "fp32_needle_at_64_pct": 100.0,
+        "score_mse": 0.001444
+      },
+      "rb2_112_fp16_q4_top512": {
+        "rec_at_512_pct": 56.77,
+        "mass_at_512_pct": 83.91,
+        "needle_at_512_pct": 100.0,
+        "fp32_needle_at_512_pct": 100.0,
+        "score_mse": 0.001444
+      }
+    },
+    "iib_cone_unpinned_64k": {
+      "rb2_112_fp16_q4_top64": {
+        "rec_at_64_pct": 47.61,
+        "mass_at_64_pct": 76.3,
+        "needle_at_64_pct": 90.62,
+        "fp32_needle_at_64_pct": 100.0,
+        "score_mse": 0.000964
+      },
+      "rb2_112_fp16_q4_top512": {
+        "rec_at_512_pct": 55.05,
+        "mass_at_512_pct": 84.49,
+        "needle_at_512_pct": 100.0,
+        "fp32_needle_at_512_pct": 100.0,
+        "score_mse": 0.000964
+      }
+    }
+  },
+  "benchmarks": [
+    {
+      "H_q": 32,
+      "H_kv": 8,
+      "GQA": 4,
+      "seq_len": 16384,
+      "is_odd_boundary": false,
+      "kv_bf16_mb": 67.109,
+      "k_rb2_32b_mb": 4.194,
+      "bf16_sdpa_us": 452.792,
+      "rb2_112_score_us": 190.313,
+      "score_speedup_vs_bf16_sdpa": 2.4098,
+      "rb2_eff_gbs": 33.06,
+      "os_peak_phys_gb": 0.821315
+    },
+    {
+      "H_q": 32,
+      "H_kv": 8,
+      "GQA": 4,
+      "seq_len": 32768,
+      "is_odd_boundary": false,
+      "kv_bf16_mb": 134.218,
+      "k_rb2_32b_mb": 8.389,
+      "bf16_sdpa_us": 746.385,
+      "rb2_112_score_us": 200.25,
+      "score_speedup_vs_bf16_sdpa": 3.7182,
+      "rb2_eff_gbs": 62.84,
+      "os_peak_phys_gb": 1.036092
+    },
+    {
+      "H_q": 32,
+      "H_kv": 8,
+      "GQA": 4,
+      "seq_len": 65536,
+      "is_odd_boundary": false,
+      "kv_bf16_mb": 268.435,
+      "k_rb2_32b_mb": 16.777,
+      "bf16_sdpa_us": 1545.542,
+      "rb2_112_score_us": 279.292,
+      "score_speedup_vs_bf16_sdpa": 5.6631,
+      "rb2_eff_gbs": 90.11,
+      "os_peak_phys_gb": 1.456113
+    },
+    {
+      "H_q": 32,
+      "H_kv": 8,
+      "GQA": 4,
+      "seq_len": 16387,
+      "is_odd_boundary": true,
+      "kv_bf16_mb": 67.121,
+      "k_rb2_32b_mb": 4.195,
+      "bf16_sdpa_us": 467.802,
+      "rb2_112_score_us": 186.813,
+      "score_speedup_vs_bf16_sdpa": 2.4718,
+      "rb2_eff_gbs": 33.68,
+      "os_peak_phys_gb": 1.527367
+    },
+    {
+      "H_q": 16,
+      "H_kv": 2,
+      "GQA": 8,
+      "seq_len": 16384,
+      "is_odd_boundary": false,
+      "kv_bf16_mb": 16.777,
+      "k_rb2_32b_mb": 1.049,
+      "bf16_sdpa_us": 249.906,
+      "rb2_112_score_us": 168.323,
+      "score_speedup_vs_bf16_sdpa": 1.5382,
+      "rb2_eff_gbs": 12.46,
+      "os_peak_phys_gb": 1.527367
+    },
+    {
+      "H_q": 16,
+      "H_kv": 2,
+      "GQA": 8,
+      "seq_len": 32768,
+      "is_odd_boundary": false,
+      "kv_bf16_mb": 33.554,
+      "k_rb2_32b_mb": 2.097,
+      "bf16_sdpa_us": 357.604,
+      "rb2_112_score_us": 177.469,
+      "score_speedup_vs_bf16_sdpa": 2.0234,
+      "rb2_eff_gbs": 23.63,
+      "os_peak_phys_gb": 1.527367
+    },
+    {
+      "H_q": 16,
+      "H_kv": 2,
+      "GQA": 8,
+      "seq_len": 65536,
+      "is_odd_boundary": false,
+      "kv_bf16_mb": 67.109,
+      "k_rb2_32b_mb": 4.194,
+      "bf16_sdpa_us": 601.739,
+      "rb2_112_score_us": 213.021,
+      "score_speedup_vs_bf16_sdpa": 2.9051,
+      "rb2_eff_gbs": 39.38,
+      "os_peak_phys_gb": 1.527367
+    },
+    {
+      "H_q": 16,
+      "H_kv": 2,
+      "GQA": 8,
+      "seq_len": 16387,
+      "is_odd_boundary": true,
+      "kv_bf16_mb": 16.78,
+      "k_rb2_32b_mb": 1.049,
+      "bf16_sdpa_us": 356.885,
+      "rb2_112_score_us": 174.219,
+      "score_speedup_vs_bf16_sdpa": 2.0166,
+      "rb2_eff_gbs": 12.04,
+      "os_peak_phys_gb": 1.527367
+    }
+  ],
+  "memory": {
+    "phys_footprint_gb": 0.672187,
+    "peak_phys_footprint_gb": 1.527367,
+    "maxrss_gb": 0.562053,
+    "mlx_active_gb": 0.0,
+    "mlx_peak_gb": 0.020011,
+    "mlx_cache_gb": 0.0
+  }
+}

@@ -1,0 +1,134 @@
+{
+  "kappa_127": {
+    "kappa_127_112": 0.1690927679423737,
+    "se": 3.961537607542849e-05,
+    "kappa_asymp": 0.17168043266264463,
+    "v0_127_112": 0.0013420060947807438
+  },
+  "regime3_exact_rng": {
+    "k=2": {
+      "fp32_single_128d": 1.0,
+      "fp32_all_in_64": 1.0,
+      "rb2_tied_q4_128d": 1.0,
+      "rb2_128d_model_untied_ratio": 0.8666666666666667,
+      "untied_plain_fp32_oracle": 1.0,
+      "untied_white_fp32_oracle": 1.0,
+      "untied_plain_q4_oracle": 1.0,
+      "untied_white_q4_oracle": 1.0,
+      "quad256_minnorm_oracle": 1.0,
+      "maxsim_2probe_128d": 1.0,
+      "maxsim_pair_128d": 1.0
+    },
+    "k=3": {
+      "fp32_single_128d": 1.0,
+      "fp32_all_in_64": 1.0,
+      "rb2_tied_q4_128d": 1.0,
+      "rb2_128d_model_untied_ratio": 0.9666666666666667,
+      "untied_plain_fp32_oracle": 1.0,
+      "untied_white_fp32_oracle": 1.0,
+      "untied_plain_q4_oracle": 1.0,
+      "untied_white_q4_oracle": 1.0,
+      "quad256_minnorm_oracle": 1.0,
+      "maxsim_2probe_128d": 1.0,
+      "maxsim_pair_128d": 1.0
+    },
+    "k=4": {
+      "fp32_single_128d": 1.0,
+      "fp32_all_in_64": 1.0,
+      "rb2_tied_q4_128d": 1.0,
+      "rb2_128d_model_untied_ratio": 0.9666666666666667,
+      "untied_plain_fp32_oracle": 1.0,
+      "untied_white_fp32_oracle": 1.0,
+      "untied_plain_q4_oracle": 1.0,
+      "untied_white_q4_oracle": 1.0,
+      "quad256_minnorm_oracle": 1.0,
+      "maxsim_2probe_128d": 1.0,
+      "maxsim_pair_128d": 1.0
+    },
+    "k=6": {
+      "fp32_single_128d": 1.0,
+      "fp32_all_in_64": 1.0,
+      "rb2_tied_q4_128d": 1.0,
+      "rb2_128d_model_untied_ratio": 0.9777777777777779,
+      "untied_plain_fp32_oracle": 1.0,
+      "untied_white_fp32_oracle": 1.0,
+      "untied_plain_q4_oracle": 1.0,
+      "untied_white_q4_oracle": 1.0,
+      "quad256_minnorm_oracle": 1.0,
+      "maxsim_2probe_128d": 1.0,
+      "maxsim_pair_128d": 1.0
+    },
+    "k=8": {
+      "fp32_single_128d": 1.0,
+      "fp32_all_in_64": 1.0,
+      "rb2_tied_q4_128d": 0.8916666666666667,
+      "rb2_128d_model_untied_ratio": 0.8541666666666666,
+      "untied_plain_fp32_oracle": 1.0,
+      "untied_white_fp32_oracle": 1.0,
+      "untied_plain_q4_oracle": 1.0,
+      "untied_white_q4_oracle": 1.0,
+      "quad256_minnorm_oracle": 1.0,
+      "maxsim_2probe_128d": 1.0,
+      "maxsim_pair_128d": 1.0
+    },
+    "k=12": {
+      "fp32_single_128d": 0.7972222222222222,
+      "fp32_all_in_64": 0.7666666666666667,
+      "rb2_tied_q4_128d": 0.3888888888888889,
+      "rb2_128d_model_untied_ratio": 0.3861111111111111,
+      "untied_plain_fp32_oracle": 1.0,
+      "untied_white_fp32_oracle": 1.0,
+      "untied_plain_q4_oracle": 1.0,
+      "untied_white_q4_oracle": 1.0,
+      "quad256_minnorm_oracle": 1.0,
+      "maxsim_2probe_128d": 0.9694444444444444,
+      "maxsim_pair_128d": 1.0
+    },
+    "k=16": {
+      "fp32_single_128d": 0.0,
+      "fp32_all_in_64": 0.0,
+      "rb2_tied_q4_128d": 0.07291666666666667,
+      "rb2_128d_model_untied_ratio": 0.041666666666666664,
+      "untied_plain_fp32_oracle": 0.9895833333333334,
+      "untied_white_fp32_oracle": 1.0,
+      "untied_plain_q4_oracle": 0.9770833333333333,
+      "untied_white_q4_oracle": 0.9979166666666667,
+      "quad256_minnorm_oracle": 1.0,
+      "maxsim_2probe_128d": 0.7458333333333333,
+      "maxsim_pair_128d": 1.0
+    },
+    "k=20": {
+      "fp32_single_128d": 0.0,
+      "fp32_all_in_64": 0.0,
+      "rb2_tied_q4_128d": 0.018333333333333333,
+      "rb2_128d_model_untied_ratio": 0.013333333333333332,
+      "untied_plain_fp32_oracle": 0.5766666666666667,
+      "untied_white_fp32_oracle": 0.885,
+      "untied_plain_q4_oracle": 0.5383333333333333,
+      "untied_white_q4_oracle": 0.7933333333333331,
+      "quad256_minnorm_oracle": 0.9666666666666667,
+      "maxsim_2probe_128d": 0.3933333333333333,
+      "maxsim_pair_128d": 1.0
+    },
+    "k=24": {
+      "fp32_single_128d": 0.0,
+      "fp32_all_in_64": 0.0,
+      "rb2_tied_q4_128d": 0.005555555555555555,
+      "rb2_128d_model_untied_ratio": 0.004166666666666667,
+      "untied_plain_fp32_oracle": 0.0013888888888888887,
+      "untied_white_fp32_oracle": 0.15138888888888888,
+      "untied_plain_q4_oracle": 0.052777777777777785,
+      "untied_white_q4_oracle": 0.18749999999999997,
+      "quad256_minnorm_oracle": 0.18055555555555555,
+      "maxsim_2probe_128d": 0.17777777777777776,
+      "maxsim_pair_128d": 1.0
+    }
+  },
+  "extreme_q0_095": {
+    "q0_095_base_rec64": 0.9645833333333333,
+    "q0_095_base_mse": 0.00036521393340080974,
+    "q0_095_defl_rec64": 0.9493055555555555,
+    "q0_095_defl_mse": 0.00030466312697778147,
+    "q0_095_defl_fp16a_mse": 2.6201670698355885e-05
+  }
+}

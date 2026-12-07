@@ -1,0 +1,1055 @@
+{
+  "model_id": "Meta-Llama-3.1-8B-Instruct-4bit",
+  "protocol": "leak_free_split_prefill_rag",
+  "lengths": [
+    8192,
+    16384
+  ],
+  "n_cases": 32,
+  "case_ids": [
+    "nolima_8192_00_0401",
+    "nolima_8192_01_0401Inv",
+    "nolima_8192_02_0402",
+    "nolima_8192_03_0402Inv",
+    "nolima_8192_04_0405",
+    "nolima_8192_05_0405Inv",
+    "nolima_8192_06_0408",
+    "nolima_8192_07_0408Inv",
+    "nolima_8192_08_0409",
+    "nolima_8192_09_0409Inv",
+    "mqar_8192_00",
+    "mqar_8192_01",
+    "mqar_8192_02",
+    "mqar_8192_03",
+    "mqar_8192_04",
+    "mqar_8192_05",
+    "nolima_16384_00_0401",
+    "nolima_16384_01_0401Inv",
+    "nolima_16384_02_0402",
+    "nolima_16384_03_0402Inv",
+    "nolima_16384_04_0405",
+    "nolima_16384_05_0405Inv",
+    "nolima_16384_06_0408",
+    "nolima_16384_07_0408Inv",
+    "nolima_16384_08_0409",
+    "nolima_16384_09_0409Inv",
+    "mqar_16384_00",
+    "mqar_16384_01",
+    "mqar_16384_02",
+    "mqar_16384_03",
+    "mqar_16384_04",
+    "mqar_16384_05"
+  ],
+  "arms": {
+    "oracle_bf16": {
+      "codec": "oracle_bf16",
+      "k_mid": 0,
+      "shared_kv": false,
+      "nolima_mean": 25.0,
+      "nolima_retention_pct": 100.0,
+      "mqar_mean": 97.92,
+      "mqar_retention_pct": 100.0,
+      "overall_mean": 52.34,
+      "overall_retention_pct": 100.0,
+      "breakdown_by_suite_length": {
+        "mqar_16384": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "mqar_8192": {
+          "n_items": 6,
+          "mean_score": 0.958333
+        },
+        "nolima_16384": {
+          "n_items": 10,
+          "mean_score": 0.2
+        },
+        "nolima_8192": {
+          "n_items": 10,
+          "mean_score": 0.3
+        }
+      },
+      "retention_gate_98pct": {
+        "passed": true,
+        "min_retention": 0.98,
+        "cells": {
+          "mqar_16384": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "mqar_8192": {
+            "fp32_score": 0.958333,
+            "candidate_score": 0.958333,
+            "retention": 1.0,
+            "passed": true
+          },
+          "nolima_16384": {
+            "fp32_score": 0.2,
+            "candidate_score": 0.2,
+            "retention": 1.0,
+            "passed": true
+          },
+          "nolima_8192": {
+            "fp32_score": 0.3,
+            "candidate_score": 0.3,
+            "retention": 1.0,
+            "passed": true
+          }
+        },
+        "failed_cells": []
+      },
+      "per_item_scores": [
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.75,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "zero_mid_control": {
+      "codec": "raw_gw_32b",
+      "k_mid": 0,
+      "shared_kv": false,
+      "nolima_mean": 0.0,
+      "nolima_retention_pct": 0.0,
+      "mqar_mean": 0.0,
+      "mqar_retention_pct": 0.0,
+      "overall_mean": 0.0,
+      "overall_retention_pct": 0.0,
+      "breakdown_by_suite_length": {
+        "mqar_16384": {
+          "n_items": 6,
+          "mean_score": 0.0
+        },
+        "mqar_8192": {
+          "n_items": 6,
+          "mean_score": 0.0
+        },
+        "nolima_16384": {
+          "n_items": 10,
+          "mean_score": 0.0
+        },
+        "nolima_8192": {
+          "n_items": 10,
+          "mean_score": 0.0
+        }
+      },
+      "retention_gate_98pct": {
+        "passed": false,
+        "min_retention": 0.98,
+        "cells": {
+          "mqar_16384": {
+            "fp32_score": 1.0,
+            "candidate_score": 0.0,
+            "retention": 0.0,
+            "passed": false
+          },
+          "mqar_8192": {
+            "fp32_score": 0.958333,
+            "candidate_score": 0.0,
+            "retention": 0.0,
+            "passed": false
+          },
+          "nolima_16384": {
+            "fp32_score": 0.2,
+            "candidate_score": 0.0,
+            "retention": 0.0,
+            "passed": false
+          },
+          "nolima_8192": {
+            "fp32_score": 0.3,
+            "candidate_score": 0.0,
+            "retention": 0.0,
+            "passed": false
+          }
+        },
+        "failed_cells": [
+          "mqar_16384: retention 0.0000 < 0.98",
+          "mqar_8192: retention 0.0000 < 0.98",
+          "nolima_16384: retention 0.0000 < 0.98",
+          "nolima_8192: retention 0.0000 < 0.98"
+        ]
+      },
+      "per_item_scores": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "raw_gw_32b_k512": {
+      "codec": "raw_gw_32b",
+      "k_mid": 368,
+      "shared_kv": false,
+      "nolima_mean": 20.0,
+      "nolima_retention_pct": 80.0,
+      "mqar_mean": 100.0,
+      "mqar_retention_pct": 102.13,
+      "overall_mean": 50.0,
+      "overall_retention_pct": 95.52,
+      "breakdown_by_suite_length": {
+        "mqar_16384": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "mqar_8192": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "nolima_16384": {
+          "n_items": 10,
+          "mean_score": 0.2
+        },
+        "nolima_8192": {
+          "n_items": 10,
+          "mean_score": 0.2
+        }
+      },
+      "retention_gate_98pct": {
+        "passed": false,
+        "min_retention": 0.98,
+        "cells": {
+          "mqar_16384": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "mqar_8192": {
+            "fp32_score": 0.958333,
+            "candidate_score": 1.0,
+            "retention": 1.043479,
+            "passed": true
+          },
+          "nolima_16384": {
+            "fp32_score": 0.2,
+            "candidate_score": 0.2,
+            "retention": 1.0,
+            "passed": true
+          },
+          "nolima_8192": {
+            "fp32_score": 0.3,
+            "candidate_score": 0.2,
+            "retention": 0.666667,
+            "passed": false
+          }
+        },
+        "failed_cells": [
+          "nolima_8192: retention 0.6667 < 0.98"
+        ]
+      },
+      "per_item_scores": [
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "centered_gw_34b_k512": {
+      "codec": "centered_gw_34b",
+      "k_mid": 368,
+      "shared_kv": false,
+      "nolima_mean": 25.0,
+      "nolima_retention_pct": 100.0,
+      "mqar_mean": 97.92,
+      "mqar_retention_pct": 100.0,
+      "overall_mean": 52.34,
+      "overall_retention_pct": 100.0,
+      "breakdown_by_suite_length": {
+        "mqar_16384": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "mqar_8192": {
+          "n_items": 6,
+          "mean_score": 0.958333
+        },
+        "nolima_16384": {
+          "n_items": 10,
+          "mean_score": 0.2
+        },
+        "nolima_8192": {
+          "n_items": 10,
+          "mean_score": 0.3
+        }
+      },
+      "retention_gate_98pct": {
+        "passed": true,
+        "min_retention": 0.98,
+        "cells": {
+          "mqar_16384": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "mqar_8192": {
+            "fp32_score": 0.958333,
+            "candidate_score": 0.958333,
+            "retention": 1.0,
+            "passed": true
+          },
+          "nolima_16384": {
+            "fp32_score": 0.2,
+            "candidate_score": 0.2,
+            "retention": 1.0,
+            "passed": true
+          },
+          "nolima_8192": {
+            "fp32_score": 0.3,
+            "candidate_score": 0.3,
+            "retention": 1.0,
+            "passed": true
+          }
+        },
+        "failed_cells": []
+      },
+      "per_item_scores": [
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        0.75,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "rb2_112_32b_k512": {
+      "codec": "rb2_112_32b",
+      "k_mid": 368,
+      "shared_kv": false,
+      "nolima_mean": 15.0,
+      "nolima_retention_pct": 60.0,
+      "mqar_mean": 97.92,
+      "mqar_retention_pct": 100.0,
+      "overall_mean": 46.09,
+      "overall_retention_pct": 88.06,
+      "breakdown_by_suite_length": {
+        "mqar_16384": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "mqar_8192": {
+          "n_items": 6,
+          "mean_score": 0.958333
+        },
+        "nolima_16384": {
+          "n_items": 10,
+          "mean_score": 0.1
+        },
+        "nolima_8192": {
+          "n_items": 10,
+          "mean_score": 0.2
+        }
+      },
+      "retention_gate_98pct": {
+        "passed": false,
+        "min_retention": 0.98,
+        "cells": {
+          "mqar_16384": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "mqar_8192": {
+            "fp32_score": 0.958333,
+            "candidate_score": 0.958333,
+            "retention": 1.0,
+            "passed": true
+          },
+          "nolima_16384": {
+            "fp32_score": 0.2,
+            "candidate_score": 0.1,
+            "retention": 0.5,
+            "passed": false
+          },
+          "nolima_8192": {
+            "fp32_score": 0.3,
+            "candidate_score": 0.2,
+            "retention": 0.666667,
+            "passed": false
+          }
+        },
+        "failed_cells": [
+          "nolima_16384: retention 0.5000 < 0.98",
+          "nolima_8192: retention 0.6667 < 0.98"
+        ]
+      },
+      "per_item_scores": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.75,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "keysketch_defl128_32b_mean_k512": {
+      "codec": "keysketch_defl128_32b_mean",
+      "k_mid": 368,
+      "shared_kv": false,
+      "nolima_mean": 15.0,
+      "nolima_retention_pct": 60.0,
+      "mqar_mean": 100.0,
+      "mqar_retention_pct": 102.13,
+      "overall_mean": 46.88,
+      "overall_retention_pct": 89.55,
+      "breakdown_by_suite_length": {
+        "mqar_16384": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "mqar_8192": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "nolima_16384": {
+          "n_items": 10,
+          "mean_score": 0.1
+        },
+        "nolima_8192": {
+          "n_items": 10,
+          "mean_score": 0.2
+        }
+      },
+      "retention_gate_98pct": {
+        "passed": false,
+        "min_retention": 0.98,
+        "cells": {
+          "mqar_16384": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "mqar_8192": {
+            "fp32_score": 0.958333,
+            "candidate_score": 1.0,
+            "retention": 1.043479,
+            "passed": true
+          },
+          "nolima_16384": {
+            "fp32_score": 0.2,
+            "candidate_score": 0.1,
+            "retention": 0.5,
+            "passed": false
+          },
+          "nolima_8192": {
+            "fp32_score": 0.3,
+            "candidate_score": 0.2,
+            "retention": 0.666667,
+            "passed": false
+          }
+        },
+        "failed_cells": [
+          "nolima_16384: retention 0.5000 < 0.98",
+          "nolima_8192: retention 0.6667 < 0.98"
+        ]
+      },
+      "per_item_scores": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "composed_carrier_defl128_32b_k512": {
+      "codec": "composed_carrier_defl128_32b",
+      "k_mid": 368,
+      "shared_kv": false,
+      "nolima_mean": 15.0,
+      "nolima_retention_pct": 60.0,
+      "mqar_mean": 100.0,
+      "mqar_retention_pct": 102.13,
+      "overall_mean": 46.88,
+      "overall_retention_pct": 89.55,
+      "breakdown_by_suite_length": {
+        "mqar_16384": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "mqar_8192": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "nolima_16384": {
+          "n_items": 10,
+          "mean_score": 0.1
+        },
+        "nolima_8192": {
+          "n_items": 10,
+          "mean_score": 0.2
+        }
+      },
+      "retention_gate_98pct": {
+        "passed": false,
+        "min_retention": 0.98,
+        "cells": {
+          "mqar_16384": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "mqar_8192": {
+            "fp32_score": 0.958333,
+            "candidate_score": 1.0,
+            "retention": 1.043479,
+            "passed": true
+          },
+          "nolima_16384": {
+            "fp32_score": 0.2,
+            "candidate_score": 0.1,
+            "retention": 0.5,
+            "passed": false
+          },
+          "nolima_8192": {
+            "fp32_score": 0.3,
+            "candidate_score": 0.2,
+            "retention": 0.666667,
+            "passed": false
+          }
+        },
+        "failed_cells": [
+          "nolima_16384: retention 0.5000 < 0.98",
+          "nolima_8192: retention 0.6667 < 0.98"
+        ]
+      },
+      "per_item_scores": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "rb2_112_32b_k256": {
+      "codec": "rb2_112_32b",
+      "k_mid": 112,
+      "shared_kv": false,
+      "nolima_mean": 25.0,
+      "nolima_retention_pct": 100.0,
+      "mqar_mean": 95.83,
+      "mqar_retention_pct": 97.87,
+      "overall_mean": 51.56,
+      "overall_retention_pct": 98.51,
+      "breakdown_by_suite_length": {
+        "mqar_16384": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "mqar_8192": {
+          "n_items": 6,
+          "mean_score": 0.916667
+        },
+        "nolima_16384": {
+          "n_items": 10,
+          "mean_score": 0.2
+        },
+        "nolima_8192": {
+          "n_items": 10,
+          "mean_score": 0.3
+        }
+      },
+      "retention_gate_98pct": {
+        "passed": false,
+        "min_retention": 0.98,
+        "cells": {
+          "mqar_16384": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "mqar_8192": {
+            "fp32_score": 0.958333,
+            "candidate_score": 0.916667,
+            "retention": 0.956522,
+            "passed": false
+          },
+          "nolima_16384": {
+            "fp32_score": 0.2,
+            "candidate_score": 0.2,
+            "retention": 1.0,
+            "passed": true
+          },
+          "nolima_8192": {
+            "fp32_score": 0.3,
+            "candidate_score": 0.3,
+            "retention": 1.0,
+            "passed": true
+          }
+        },
+        "failed_cells": [
+          "mqar_8192: retention 0.9565 < 0.98"
+        ]
+      },
+      "per_item_scores": [
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        0.75,
+        0.75,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "keysketch_defl128_32b_mean_k256": {
+      "codec": "keysketch_defl128_32b_mean",
+      "k_mid": 112,
+      "shared_kv": false,
+      "nolima_mean": 20.0,
+      "nolima_retention_pct": 80.0,
+      "mqar_mean": 95.83,
+      "mqar_retention_pct": 97.87,
+      "overall_mean": 48.44,
+      "overall_retention_pct": 92.54,
+      "breakdown_by_suite_length": {
+        "mqar_16384": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "mqar_8192": {
+          "n_items": 6,
+          "mean_score": 0.916667
+        },
+        "nolima_16384": {
+          "n_items": 10,
+          "mean_score": 0.2
+        },
+        "nolima_8192": {
+          "n_items": 10,
+          "mean_score": 0.2
+        }
+      },
+      "retention_gate_98pct": {
+        "passed": false,
+        "min_retention": 0.98,
+        "cells": {
+          "mqar_16384": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "mqar_8192": {
+            "fp32_score": 0.958333,
+            "candidate_score": 0.916667,
+            "retention": 0.956522,
+            "passed": false
+          },
+          "nolima_16384": {
+            "fp32_score": 0.2,
+            "candidate_score": 0.2,
+            "retention": 1.0,
+            "passed": true
+          },
+          "nolima_8192": {
+            "fp32_score": 0.3,
+            "candidate_score": 0.2,
+            "retention": 0.666667,
+            "passed": false
+          }
+        },
+        "failed_cells": [
+          "mqar_8192: retention 0.9565 < 0.98",
+          "nolima_8192: retention 0.6667 < 0.98"
+        ]
+      },
+      "per_item_scores": [
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.75,
+        1.0,
+        1.0,
+        1.0,
+        0.75,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "composed_carrier_defl128_32b_k256": {
+      "codec": "composed_carrier_defl128_32b",
+      "k_mid": 112,
+      "shared_kv": false,
+      "nolima_mean": 25.0,
+      "nolima_retention_pct": 100.0,
+      "mqar_mean": 95.83,
+      "mqar_retention_pct": 97.87,
+      "overall_mean": 51.56,
+      "overall_retention_pct": 98.51,
+      "breakdown_by_suite_length": {
+        "mqar_16384": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "mqar_8192": {
+          "n_items": 6,
+          "mean_score": 0.916667
+        },
+        "nolima_16384": {
+          "n_items": 10,
+          "mean_score": 0.2
+        },
+        "nolima_8192": {
+          "n_items": 10,
+          "mean_score": 0.3
+        }
+      },
+      "retention_gate_98pct": {
+        "passed": false,
+        "min_retention": 0.98,
+        "cells": {
+          "mqar_16384": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "mqar_8192": {
+            "fp32_score": 0.958333,
+            "candidate_score": 0.916667,
+            "retention": 0.956522,
+            "passed": false
+          },
+          "nolima_16384": {
+            "fp32_score": 0.2,
+            "candidate_score": 0.2,
+            "retention": 1.0,
+            "passed": true
+          },
+          "nolima_8192": {
+            "fp32_score": 0.3,
+            "candidate_score": 0.3,
+            "retention": 1.0,
+            "passed": true
+          }
+        },
+        "failed_cells": [
+          "mqar_8192: retention 0.9565 < 0.98"
+        ]
+      },
+      "per_item_scores": [
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        0.75,
+        1.0,
+        1.0,
+        1.0,
+        0.75,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    }
+  },
+  "abba_decode_tps": [
+    {
+      "seq_len": 8192,
+      "actual_prompt_tokens": 8224,
+      "oracle_dense_tps": 41.03,
+      "defl128_32b_k512_perKV_tps": 37.88,
+      "defl128_32b_k512_perKV_vs_dense": 0.9185,
+      "defl128_32b_k512_perQ_tps": 33.96,
+      "defl128_32b_k512_perQ_vs_dense": 0.8177,
+      "composed_32b_k512_perKV_tps": 35.11,
+      "composed_32b_k512_perKV_vs_dense": 0.8599,
+      "rb2_112_32b_k512_perKV_tps": 38.03,
+      "rb2_112_32b_k512_perKV_vs_dense": 0.9365
+    },
+    {
+      "seq_len": 16384,
+      "actual_prompt_tokens": 16415,
+      "oracle_dense_tps": 34.14,
+      "defl128_32b_k512_perKV_tps": 33.45,
+      "defl128_32b_k512_perKV_vs_dense": 0.9781,
+      "defl128_32b_k512_perQ_tps": 28.64,
+      "defl128_32b_k512_perQ_vs_dense": 0.8401,
+      "composed_32b_k512_perKV_tps": 30.41,
+      "composed_32b_k512_perKV_vs_dense": 0.8971,
+      "rb2_112_32b_k512_perKV_tps": 33.71,
+      "rb2_112_32b_k512_perKV_vs_dense": 0.9862
+    }
+  ],
+  "wall_s": 1946.54,
+  "lock": {
+    "wait_s": 0.0,
+    "hold_s": 1946.5445
+  },
+  "memory": {
+    "phys_footprint_gb": 5.875094,
+    "peak_phys_footprint_gb": 12.28735,
+    "maxrss_gb": 5.165646,
+    "mlx_active_gb": 0.20231,
+    "mlx_peak_gb": 11.048264,
+    "mlx_cache_gb": 0.0,
+    "swap_used_mib": 8868.25,
+    "swap_delta_mib": 0.0,
+    "swap_signed_delta_mib": -2461.94,
+    "peak_phys_footprint_gib": 11.4435
+  },
+  "kv_dtype": "mlx.core.float16",
+  "composed_axis_mode": "mu_post"
+}

@@ -1,0 +1,6 @@
+{
+  "aut_bw16_sym2_0_irreducible_exact": true,
+  "proof_method": "Exact Schur decomposition under RM(2,4) signs (15D + 120 distinct 1D) + 2-transitivity of AGL(4,2) + H_16/4 conjugation",
+  "stab_v8_perp_irreducible_exact": true,
+  "stab_v8_proof_method": "15 distinct S^0_{v_8} (dim 9, c_0=c_1=0, verified D*v_8==v_8) chars + GL_fix(e_0) transitivity on {2..15} + g_mix(e_0-e_1)=e_2+e_3"
+}

@@ -1,0 +1,19 @@
+# LaTeX build artifacts
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz
+*.toc
+
+# Lean 4 build cache
+.lake/
+
+# Large scratch / model caches & Python bytecode
+hf_scratch_cache/
+__pycache__/
+*.pyc
+*.bak

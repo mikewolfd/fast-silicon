@@ -1,0 +1,47 @@
+# Paper #3 Scope & Verification Contract (`fs-2kox` / `fs-4ihr`) — Fully Merged (v2 MLSys Polish)
+
+**Title:** *Keys Aren't Spheres: Deflating Cones and RoPE Carriers into Exact 32-Byte 1-Bit KV Attention*  
+**Author:** Michael Deeb (TealWolf Consulting LLC, Washington, DC; `Michael.deeb@tealwolf.consulting`; `github.com/mikewolfd`; `linkedin.com/in/michael-deeb`)  
+**Canonical Repository:** `https://github.com/mikewolfd/fast-silicon/tree/main/research/03-keys-arent-spheres`  
+**AI Research Assistance:** Gemini Neon xHigh and Fable 5.2 Max (geometric analysis, proof drafting, adversarial refereeing, Metal kernel engineering, benchmark scripting; human author directed and independently verified all results)  
+**Target Venues:** MLSys / ICML  
+**Package Directory:** `research/03-keys-arent-spheres/`  
+**Merge & Build Status:** `MERGED_V2` (`lint_latex.py --require-merged`: `0 errors, 0 warnings`, `40/40` verified citations; `pdflatex + bibtex`: `BUILD_EXIT=0`, `36 pages`, `0` LaTeX/BibTeX warnings, `0` overfull `\hbox`/`\vbox`es; blind `/frontier-math-prover` Pass-2 `<verdict>COMPLETE</verdict>`; all 12 tables, 3 real checkpoints across both normalization regimes, inline-fused Metal kernels, and measured `Apple9` M4 Pro + `Apple10` Base M5 receipts integrated)
+
+---
+
+## 1. Core Thesis & Verified Contributions
+
+Long-context 1-bit KV attention sketches ($32.0\,\mathrm{B/key}$ coalesced `ulong4` loads) fail under anisotropic Transformer keys because existing methods conflate three distinct geometries: (i) **pre-RoPE additive carriers** (`CarrierKV`), (ii) **post-RoPE additive centroid shifts** (`TaDA`, `RaBitQCache`, `SealKV`, `ZenMargin`), and (iii) **post-RoPE radial multiplicative cones** $k_i = r_i(\kappa\hat{\mu}+u_i)/\sqrt{\kappa^2+1}$ with varying per-key radii $r_i$, where subtracting any fixed offset still leaves $1 + \kappa^2(1 - \bar{r}^2/\E[r^2])$ residual axial energy ($70.34\%$ on $\hat{\mu}$ at $\kappa=3, \sigma_{\ln r}=0.55$). Real-checkpoint Stage-0 audits across **both normalization regimes** confirm the exact empirical split:
+- **Non-`QK-Norm`, full-RoPE (`Meta-Llama-3.1-8B-Instruct-4bit`, `32L`, `D=128`, `256` KV heads):** Raw radial CV widens `3.7×–4.8×` (`8.25%` at 16K / `8.65%` at 8K vs. `1.70%–2.22%` across all four `QK-Norm` spaces, honestly without synthetic `8×` giant sinks: `0.902×` sink/med), pre-RoPE carrier absorbs `64.92%` of *all* 128 dimensions, and standalone `KeySketchDeflated32B` (`e0 = mu`) beats non-deflated `RB2-112` in **all `32/32` layers** (`-27.6%` MSE, `+5.46 pp` Mid@64) via query-aligned cone-axis noise suppression (`||q_perp||^2` inside Theorem 1).
+- **`QK-Norm`, partial-RoPE (`Qwen3.5-4B`, `Qwen4-35B-A3B` Main KV + `D=128` Indexer):** `QK-Norm` pins raw radial CV to `1.70%–2.22%`, while leaving both a `53.58%–66.72%` pre-RoPE carrier in the 64-dim RoPE slice (`50.07%` of all energy on `Qwen4`'s `D=128` pooled Lightning Indexer) and a `7.73%–12.81%` (`9.89×–32.80×` isotropic) residual PC1.
+
+Orthogonally composing **inline-fused pre-RoPE carrier removal** with **post-RoPE Causal Rank-1 Cone Deflation** inside exact `32.0 B/key` dominates **both** regimes with zero extra DRAM reads.
+
+We deliver four fully verified pillars (Theorems 1–3 prominently in §2–§3, plain-English `\paragraph{What This Means in Practice.}` in §1):
+
+1. **Theorem 1 (Multiplicative-Cone Variance Blow-Up & Causal Rank-1 Cone Deflation at Exact `32.0 B/key`, §2):** Exact closed-form axial energy inflation $1 + \kappa^2(1-\bar{r}^2/\E[r^2])$ (`3.349×` theory vs. `3.371×` empirical) and $\Theta(\kappa|1-\bar{r}/r|/(|c_\perp|\sqrt{d}))$ noise-to-signal blow-up under additive centering alone. Peeling $a_j = \langle k_j - \mu, e_0\rangle$ into signed `FP8 E4M3FN` alongside a fused exact-Haar projection $R_{\mathrm{eff}} = R_{d-1}P_{e_0^\perp}$ inside exact `32.0 B/key` (`ulong4`) achieves exact unbiasedness, $V_0(\cQ_{112}, 127) = 0.001342$ (`Emp/Th = 0.998×` on `II-B`), strictly $\kappa$- and $r$-invariant SNR on $q \perp \hat{\mu}$, and orthogonal composition with pre-RoPE `CarrierKV`.
+2. **Theorems 2 & 3 (Sign-Rank vs. Random-Geometry Margin Capacity & Analytical $\Sigma^{-1}$ Cross-Plane Whitening, §3):** Self-contained proof that Forster's spectral bound is vacuous ($\le \frac{N}{N-2k} \approx 1.001$) for sparse top-$k$ and Gale's cyclic polytope collapses below $2^{-53}$ margin at $128\text{K}$, isolating the empirical $k \approx 12$ `LIMIT` cliff as $k^\star \approx (D_{\mathrm{feat}}-1)/(z^2+1)$ alongside Lean-verified biased 1-bit contraction (`openai/math` Family 119) and recurrent memory–sample separation (Family 140). Derives exact cross-plane covariance $\rho = -0.347405$ and closed-form $2\times 2$ inverse $\Sigma^{-1}$ (`0` extra KV bytes, `16` popcounts), separating linear 128-d LLM queries (resolved via causal Multi-Query MaxSim = `100.0%` through `k=24`) from 240-bit nonlinear queries (`99.8%` at `k=16` vs. `0.0%` FP32; `+25.5 pp` at `k=20`).
+3. **Inline-Fused RoPE Carrier Metal Systems (`Apple9` M4 Pro & `Apple10` Base M5 Measured, §4 & §5.4):**
+   - `spectral_split` (`D=256` GQA 8:1) and `phasor_tile4` (`D=128` GQA 4:1) with 64-bit modular integer phase reduction eliminate all separate `FP32` `rope_cs` DRAM reads (`33.55 MB/layer` at `128K`) at `<= 1.72e-5` max abs diff vs. `FP64` trig and `0.0` GPU drift across rolling eviction, prefix reuse, and speculative rollback.
+   - Zero OOM and `+0.0 MiB` swap through `128K` on **both** `48 GiB` M4 Pro (`<= 2.37 GiB` OS peak) and `24 GiB` Base M5 (`<= 3.27 GiB` OS peak): `D=256` E2E reaches **`2.45×`** (M4 Pro; `Defl240` `2.80×`) and **`8.06×`** (Base M5; `Defl240` **`9.22×`**); `D=128` Llama reaches **`8.78×`** / **`9.12×`** (`Defl128` `12.17×–12.69×` / `11.45×`); `D=128` Qwen4 Indexer+ReLU reaches **`7.01×`** (M4 Pro) and **`9.33×`** (Base M5) vs. Native BF16 Indexer.
+4. **Multi-Architecture Real-Checkpoint & Live E2E Receipts (§5–§6):**
+   - **16K Shootouts (§5.2):** `Composed Carrier+Defl` at exact `32.0 B/key` cuts MSE **`28.34×`** vs. Raw GW (`2.94×` vs. `RB2-112`, `0.9716` corr, `+56.47 pp` Mid@64) on `Llama-3.1-8B`, **`12.65×`** (`+38.34 pp` Block Rec@64) on `Qwen4`'s `D=128` Indexer, and **`2.69×–2.80×`** (`1.10×–1.12×` vs. `RaBitQ248`) on `D=256` Main KV.
+   - **Leak-Free `NoLiMa`/`MQAR` & Live Decode (§5.3):** Eliminates single-turn dense-prefill leakage (`zero_mid_control = 0.0%` across all 3 models) and the `8.0×` MLX 3D-slicing copy cliff via native 4D zero-copy `HT`/`TH` Metal gather. `Qwen3.5-4B` hits `100.0%` aggregate retention with **`+17.7%` (M4 Pro)** and **`+19.6%` (Base M5 `OptiQ-4bit`, `7.64 GiB` peak)** live 32K inline-fused decode speedup. `Qwen4-35B-A3B` hits **`52.12 tok/s` (`+5.0%` faster than Native QSA)** at `k=512` and `52.09 tok/s` at `k=1024` (`+20.0 pp` over Raw GW at 16K: `70%` vs. `50%`, honestly noting `k=1024` still misses 2 knife-edge 8K items including `0409` which fails Native QSA at `k=2048`), while compressing the `D=128` Lightning Indexer `8×` via **`Indexer RB2-112` achieves `100.0%` exact live retention vs. Native QSA**. `Llama-3.1-8B` hits `100.0%` MQAR at `k=512` and `100.0%` NoLiMa / `98.5%` overall retention at `k=256`.
+
+---
+
+## 2. Explicit Scope Boundaries, Verdict Ledger, & Evidence Provenance
+
+- **Promotion / Guardrail / Kill Verdict Ledger (Verbatim from `exp_real_kv/receipt.json` v2.0.0):**
+  - `PROMOTE`: `inline_fused_rope_carrier_metal` (`spectral_split` `D=256` & `phasor_tile4` `D=128`, verified on both `Apple9` M4 Pro and `Apple10` Base M5).
+  - `PROMOTE`: `keysketch_defl128_plus_carrier_32b` (`D=128` non-`QK-Norm` `Llama-3.1-8B` & `Qwen4` Lightning Indexer; `Indexer RB2-112` hits `100.0%` exact live retention vs. Native QSA).
+  - `PROMOTE_WITH_GUARDRAILS`: `composed_carrier_defl240_q4_32b` (`D=256` `QK-Norm` partial-RoPE main KV; guardrails: native 4D zero-copy gather pointers, inline-fused `spectral_split`, and for strict `>= 98%` 35B `NoLiMa` retention keep dense BF16 Main KV + `8×` compressed `Indexer RB2-112`).
+  - `NUANCED_REGIME_DEPENDENT`: `standalone_post_rope_defl240_on_qknorm` (on non-`QK-Norm` `Llama-3.1-8B` beats `RB2-112` in `32/32` layers; on `QK-Norm` `D=256` compose with pre-RoPE carrier inside exact `32.0 B/key`).
+  - `CONDITIONAL_PROMOTE`: `zen_margin_adaptive_topk` (strong Stage-2 `k` cut `12%–30%`, secondary at `L >= 64K` while Stage-1 dominates).
+  - `KILL`: `single_turn_dense_prefill_eval` (GDN/local-window leakage) and `mlx_3d_sliced_kv_gather_input` (`8.0×` MLX buffer-copy cliff).
+- **Strict Hardware & Receipt Separation:**
+  - Every `Apple9` M4 Pro (`48.0 GiB`, macOS 26.6, MLX 0.32.4) and `Apple10` Base M5 (`24.0 GiB`, macOS 27.2.1, MLX 0.32.5) figure in the paper is **directly measured** (zero remaining unmeasured projections); live `Qwen4-35B-A3B` (`22.00 GiB` peak) is M4 Pro-only due to 24 GiB Base M5 UMA headroom.
+  - All 13 raw experiment JSONs, runnable Python/Metal scripts, `receipt.json` (v2.0.0), and `summary_tables.md` live in `exp_real_kv/` and are mirrored cleanly in `artifact/exp_real_kv/` (excluding the 4.2 GB scratch HuggingFace weight cache and binary `.npz` dumps).
+- **Verified Citations Only:** `40/40` cited entries in `references.bib` (0 unused, including `dubey2024llama`), verified via live search or primary repository inspection.
+- **Repository Cleanliness:** Standalone self-contained package under `research/03-keys-arent-spheres/` (`3.6 MB`, excluding build caches, binary `.npz` dumps, and HuggingFace weight caches).

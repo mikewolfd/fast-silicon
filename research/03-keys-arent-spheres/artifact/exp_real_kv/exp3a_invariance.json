@@ -1,0 +1,47 @@
+{
+  "part": "exp3a_dynamic_state_invariance",
+  "all_passed": true,
+  "tests": {
+    "rolling_eviction_ring_slots": {
+      "defl240_d256_bit_mismatches": 0,
+      "defl240_d256_gpu_max_abs_diff": 0.0,
+      "composed_carrier_defl240_bit_mismatches": 0,
+      "composed_carrier_defl240_gpu_max_abs_diff": 0.0,
+      "keysketch_defl128_bit_mismatches": 0,
+      "keysketch_defl128_gpu_max_abs_diff": 0.0,
+      "passed": true
+    },
+    "prefix_cache_reuse": {
+      "defl240_branch_a_bit_mismatches": 0,
+      "defl240_branch_b_bit_mismatches": 0,
+      "defl240_branch_a_gpu_max_abs_diff": 0.0,
+      "defl240_branch_b_gpu_max_abs_diff": 0.0,
+      "keysketch_defl128_branch_a_bit_mismatches": 0,
+      "keysketch_defl128_branch_a_gpu_max_abs_diff": 0.0,
+      "passed": true
+    },
+    "speculative_rollback_k5_a2": {
+      "defl240_d256_bit_mismatches": 0,
+      "defl240_d256_gpu_max_abs_diff": 0.0,
+      "keysketch_defl128_bit_mismatches": 0,
+      "keysketch_defl128_gpu_max_abs_diff": 0.0,
+      "passed": true
+    }
+  },
+  "lock": {
+    "wait_s": 0.0,
+    "hold_s": 0.9325
+  },
+  "memory": {
+    "phys_footprint_gb": 0.254412,
+    "peak_phys_footprint_gb": 0.254412,
+    "maxrss_gb": 0.185188,
+    "mlx_active_gb": 0.001311,
+    "mlx_peak_gb": 0.002157,
+    "mlx_cache_gb": 0.002704,
+    "swap_used_mib": 7359.88,
+    "swap_delta_mib": 0.0,
+    "swap_signed_delta_mib": 0.0,
+    "peak_phys_footprint_gib": 0.2369
+  }
+}

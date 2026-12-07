@@ -1,0 +1,22 @@
+{
+  "challenge_module": "E8LocalOptimalitySpec",
+  "solution_module": "E8LocalOptimality",
+  "theorem_names": [
+    "E8LocalOptimality.s_over_norm_exact",
+    "E8LocalOptimality.pyramid_identity_exact",
+    "E8LocalOptimality.facet_hessian_coeffs_exact",
+    "E8LocalOptimality.strain_coeff_exact",
+    "E8LocalOptimality.strain_coeff_pos",
+    "E8LocalOptimality.weyl_order_factorization",
+    "E8LocalOptimality.simplex_bisection_cover",
+    "E8LocalOptimality.alcove_coercivity_of_cert_tree",
+    "E8LocalOptimality.e8_bloch_hessian_strictly_positive_definite"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

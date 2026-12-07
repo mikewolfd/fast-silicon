@@ -1,0 +1,65 @@
+{
+  "compare_mode": "vs_oq4e",
+  "prefill_tokens": 256,
+  "decode_steps": 64,
+  "pairs": 3,
+  "decode_tok_s": {
+    "a_med_tok_s": 56.53,
+    "b_med_tok_s": 48.73,
+    "latency_ratio_b_over_a": 0.877,
+    "speedup_b_over_a": 0.8621,
+    "a_samples": [
+      55.45,
+      18.44,
+      58.43,
+      58.44,
+      57.6,
+      52.3
+    ],
+    "b_samples": [
+      57.83,
+      34.47,
+      28.07,
+      39.63,
+      62.3,
+      63.01
+    ]
+  },
+  "prefill_tok_s": {
+    "a_med_tok_s": 382.22,
+    "b_med_tok_s": 374.38,
+    "latency_ratio_b_over_a": 1.6135,
+    "speedup_b_over_a": 0.9795,
+    "a_samples": [
+      759.72,
+      56.62,
+      707.81,
+      1.77,
+      724.49,
+      7.83
+    ],
+    "b_samples": [
+      442.69,
+      311.09,
+      2.09,
+      437.67,
+      1.96,
+      445.81
+    ]
+  },
+  "mem_end": {
+    "phys_footprint_gib": 34.0108,
+    "peak_phys_footprint_gib": 34.6243,
+    "phys_footprint_gb": 36.5188,
+    "peak_phys_footprint_gb": 37.1776,
+    "mlx_active_gib": 33.4855,
+    "mlx_peak_gib": 34.2269,
+    "mlx_cache_gib": 0.2502,
+    "swap_used_mib": 12297.0,
+    "swap_delta_mib": 416.88
+  },
+  "lock_info": {
+    "wait_s": 0.0,
+    "hold_s": 555.0949
+  }
+}

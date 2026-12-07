@@ -1,0 +1,100 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/mathlib-initiative/formalization.yaml/main/schema/formalization.schema.json
+version: "v0.4"
+
+project:
+  name: "e8-local-crystallization-and-bw16-leech-optimality"
+  description: >-
+    Computer-verified proof artifact and Lean 4.36/Mathlib kernel-verified structural
+    formalization for local crystallization of the E_8 lattice in R^8 (all lattices
+    and all periodic non-lattice quantizers) and strict lattice local optimality of
+    BW_16 (R^16) and Leech Lambda_24 (R^24) with respect to the normalized second
+    moment G.
+  authors:
+    - "Michael Deeb (TealWolf Consulting LLC, Washington, DC)"
+  ai_assistance:
+    - "Gemini Neon xHigh"
+    - "Fable 5.2 Max"
+  license: "Apache-2.0"
+
+classification:
+  arxiv:
+    - "math.MG"
+    - "cs.IT"
+  msc2020:
+    - "52C17"
+    - "11H31"
+    - "94A34"
+
+sources:
+  - title: "Quantization Locks What Covering Breaks: Local Crystallization of E_8 and Strict Lattice Optimality of BW_16 and Lambda_24"
+    authors:
+      - "Michael Deeb (TealWolf Consulting LLC, Washington, DC)"
+    id: "../main.tex"
+    type: "original-proof"
+    relationship: "formalizes"
+    note: >-
+      Primary end-to-end computer-assisted verification for ALL FOUR THEOREMS (1-4) is
+      executed by the single zero-dependency Python standard-library verifier
+      verify_all_stdlib.py (`python3 -S`, 6.76 s on 12 cores, 0 third-party packages,
+      0 floats, with negative controls on Theorems 1, 3, and 4).
+      E8LocalOptimality.lean compiles cleanly under Lean 4.36.0 + Mathlib v4.36.0,
+      matches the frozen specification E8LocalOptimalitySpec.lean (paired with
+      comparator_challenge.json) with zero signature drift, and passes vacuity checks.
+
+status:
+  scope: >-
+    See SCOPE.md for full boundary details. Theorem 1 (E_8 local crystallization),
+    Theorem 2 (Universal Multi-Shell Curvature), Theorem 3 (Lambda_24 strict lattice
+    local optimality via 50-dps outward-rounded Bonferroni cap integral), and
+    Theorem 4 (BW_16 strict lattice local optimality) are proved rigorously in main.tex
+    and verified computationally via exact symbolic/interval scripts.
+    E8LocalOptimality.lean formalizes the rational E_8 identities, binary bisection
+    covering (simplex_bisection_cover), tree induction (alcove_coercivity_of_cert_tree),
+    and conditional Bloch-wave theorem (e8_bloch_hessian_strictly_positive_definite).
+    It was live kernel-compiled with Lean 4.36.0 and Mathlib v4.36.0 via `lake build`
+    and passed full `audit_lean_proof.py --spec E8LocalOptimalitySpec.lean --run-lean
+    --vacuity-check` (0 errors, 0 warnings; zero signature drift against the frozen
+    Comparator challenge module; zero sorry/admit/axiom/native_decide; axioms strictly
+    [propext, Classical.choice, Quot.sound]).
+    External to the Lean formalization: concrete leaf discharge of e8_alcove_cert.json
+    and affine Weyl reduction (verified end-to-end by verify_all_stdlib.py and Section 3
+    of main.tex), analytic second variation (Section 2), Theorems 3-4 (verified end-to-end
+    by verify_all_stdlib.py), and empirical Section 5 32D Monte Carlo.
+  toolchain: "leanprover/lean4:v4.36.0"
+  mathlib_version: "v4.36.0"
+  main_results:
+    - declaration: "E8LocalOptimality.facet_hessian_coeffs_exact"
+      file: "E8LocalOptimality.lean"
+      sorry_count: 0
+      axioms:
+        - "propext"
+        - "Classical.choice"
+        - "Quot.sound"
+    - declaration: "E8LocalOptimality.strain_coeff_exact"
+      file: "E8LocalOptimality.lean"
+      sorry_count: 0
+      axioms:
+        - "propext"
+        - "Classical.choice"
+        - "Quot.sound"
+    - declaration: "E8LocalOptimality.simplex_bisection_cover"
+      file: "E8LocalOptimality.lean"
+      sorry_count: 0
+      axioms:
+        - "propext"
+        - "Classical.choice"
+        - "Quot.sound"
+    - declaration: "E8LocalOptimality.alcove_coercivity_of_cert_tree"
+      file: "E8LocalOptimality.lean"
+      sorry_count: 0
+      axioms:
+        - "propext"
+        - "Classical.choice"
+        - "Quot.sound"
+    - declaration: "E8LocalOptimality.e8_bloch_hessian_strictly_positive_definite"
+      file: "E8LocalOptimality.lean"
+      sorry_count: 0
+      axioms:
+        - "propext"
+        - "Classical.choice"
+        - "Quot.sound"

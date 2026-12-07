@@ -1,0 +1,159 @@
+{
+  "arm": "oq3e",
+  "model": "Qwen4-35B-A3B-oQ4e-mtp",
+  "fp32_router": false,
+  "load_and_patch_sec": 12.82,
+  "arm_meta": {
+    "avg_expert_bits": 3.0,
+    "layers_4b": [],
+    "fp32_router": false
+  },
+  "mem_after_patch": {
+    "phys_footprint_gib": 16.7516,
+    "peak_phys_footprint_gib": 21.3874,
+    "phys_footprint_gb": 17.9869,
+    "peak_phys_footprint_gb": 22.9645,
+    "mlx_active_gib": 15.8213,
+    "mlx_peak_gib": 20.7901,
+    "mlx_cache_gib": 0.0,
+    "swap_used_mib": 8520.88,
+    "swap_delta_mib": 0.0
+  },
+  "heldout_kl_1024": {
+    "kl_frozen": 0.155171,
+    "kl_free": 0.197749,
+    "kl_flip": 0.042578,
+    "top1_agreement": 0.86035,
+    "top1_flip": 0.13965,
+    "h2_free": 0.085054
+  },
+  "can_use_fast_b1_decode": true,
+  "suites": {
+    "cat4_combined_score": 0.98286,
+    "liquidai": {
+      "n_items": 10,
+      "n_valid": 10,
+      "valid_json_rate": 1.0,
+      "valid_schema_rate": 1.0,
+      "grounded_field_f1": 0.965714,
+      "repeat_4gram_rate": 0.0,
+      "repeat_loop_count": 0
+    },
+    "bfcl_v3": {
+      "n_items": 15,
+      "n_valid": 15,
+      "overall_ast_acc": 1.0,
+      "abstention_acc": 1.0,
+      "split_accuracy": {
+        "irrelevance": 1.0,
+        "live_multiple": 1.0,
+        "multiple": 1.0,
+        "parallel_multiple": 1.0,
+        "simple": 1.0
+      },
+      "repeat_4gram_rate": 0.0,
+      "repeat_loop_count": 0
+    },
+    "retrieval_2k": {
+      "mqar_2048": {
+        "n_items": 4,
+        "mean_score": 1.0
+      },
+      "nolima_2048": {
+        "n_items": 6,
+        "mean_score": 0.833333
+      }
+    },
+    "math500": {
+      "n_items": 10,
+      "n_valid": 9,
+      "verified_accuracy": 0.8,
+      "level_accuracy": {
+        "1": 1.0,
+        "2": 1.0,
+        "3": 0.5,
+        "4": 0.5
+      },
+      "repeat_4gram_rate": 0.0,
+      "repeat_loop_count": 0
+    }
+  },
+  "raw_outputs": {
+    "liquidai": [
+      "{\"pet_name\": \"Rocco\", \"species\": \"dog\", \"breed\": null, \"owner_name\": null, \"microchip_number\": null, \"clinic_name\": \"Veterinaria Bah\u00eda Azul\", \"vaccinations\": [{\"vaccine\": \"Polivalente canina\", \"date_given\": \"2024-05-21\", \"next_due_date\": \"2024-06-21\"}, {\"vaccine\": \"Antirr\u00e1bica\", \"date_given\": \"2024-05-21\", \"next_due_date\": \"2025-05-21\"}], \"veterinarian\": \"Dra. Julieta Cardozo\"}",
+      "{\"pet_name\": \"Tobias\", \"species\": \"dog\", \"owner_name\": null, \"microchip_number\": \"981098106452371\", \"clinic_name\": \"Cl\u00ednica Veterin\u00e1ria S\u00e3o Sebasti\u00e3o\", \"vaccinations\": [{\"vaccine\": \"Vanguard Plus (polivalente)\", \"date_given\": \"2024-02-12\", \"next_due_date\": \"2025-02-12\"}, {\"vaccine\": \"Bordetella + Parainfluenza (tosse dos canis)\", \"date_given\": \"2024-05-17\", \"next_due_date\": \"2025-05-17\"}, {\"vaccine\": \"Raiva\", \"date_given\": \"2024-02-12\", \"next_due_date\": \"2025-02-12\"}], \"veterinarian\": null}",
+      "{\"pet_name\":\"\u0e2a\u0e32\u0e22\u0e25\u0e21\",\"species\":\"horse\",\"breed\":\"\u0e25\u0e39\u0e01\u0e1c\u0e2a\u0e21\u0e44\u0e17\u0e22-\u0e1e\u0e2d\u0e19\u0e19\u0e35\u0e48\",\"owner_name\":\"\u0e01\u0e21\u0e25\u0e0a\u0e19\u0e01 \u0e18\u0e19\u0e1a\u0e14\u0e35\u0e1e\u0e07\u0e28\u0e4c\",\"clinic_name\":\"\u0e28\u0e39\u0e19\u0e22\u0e4c\u0e2a\u0e31\u0e15\u0e27\u0e41\u0e1e\u0e17\u0e22\u0e4c\u0e21\u0e49\u0e32\u0e41\u0e25\u0e30\u0e1b\u0e28\u0e38\u0e2a\u0e31\u0e15\u0e27\u0e4c\u0e1a\u0e49\u0e32\u0e19\u0e17\u0e38\u0e48\u0e07\u0e01\u0e25\u0e49\u0e27\u0e22\",\"vaccinations\":[{\"vaccine\":\"\u0e27\u0e31\u0e04\u0e0b\u0e35\u0e19\u0e44\u0e02\u0e49\u0e2b\u0e27\u0e31\u0e14\u0e21\u0e49\u0e32 (Equine Influenza)\",\"date_given\":\"2024-08-05\",\"next_due_date\":\"2025-08-05\"}],\"veterinarian\":\"\u0e2a\u0e1e.\u0e0d. \u0e2d\u0e23\u0e1e\u0e23\u0e23\u0e13 \u0e15\u0e31\u0e49\u0e07\u0e21\u0e31\u0e48\u0e19\u0e04\u0e07\"}",
+      "{\"listing_reference\": null, \"property_type\": \"house\", \"address\": \"Caherlea, Kilchreest, Co. Galway\", \"asking_price\": 495000, \"currency\": \"EUR\", \"living_area_sqm\": 186, \"plot_area_sqm\": null, \"bedrooms\": 4, \"bathrooms\": 2, \"year_built\": 1890, \"agent_name\": \"Ciara Aherne\", \"open_house_date\": \"2024-01-27\"}",
+      "{\"listing_reference\":\"GA-2047\",\"property_type\":\"house\",\"address\":\"Rua das Ac\u00e1cias, 275 - Jardim Aurora, Granja Viana, Cotia - SP\",\"asking_price\":1485000,\"currency\":\"BRL\",\"living_area_sqm\":null,\"plot_area_sqm\":null,\"bedrooms\":4,\"bathrooms\":null,\"year_built\":2011,\"agent_name\":\"Alessandra Antunes\",\"open_house_date\":\"2025-05-10\"}",
+      "{\"listing_reference\":\"HY-240421-073\",\"property_type\":\"villa\",\"address\":\"\u6d59\u6c5f\u7701\u676d\u5dde\u5e02\u4e34\u5b89\u533a\u6816\u5cab\u8def77\u53f7\u4e91\u5cab\u5c71\u5e84\",\"asking_price\":8680000,\"currency\":\"CNY\",\"living_area_sqm\":286.5,\"plot_area_sqm\":612,\"bedrooms\":null,\"bathrooms\":4,\"year_built\":2019,\"agent_name\":\"\u90b5\u6e05\u664f\",\"open_house_date\":\"2024-04-27\"}",
+      "{\"service_name\": \"Panorama Garten\", \"customer_name\": \"Katrin Grafe\", \"plan\": \"Print-Abo Premium\", \"renewal_date\": \"2027-07-01\", \"renewal_price\": 7.90, \"previous_price\": 6.90, \"currency\": \"EUR\", \"billing_cycle\": \"monthly\", \"payment_card_last4\": \"4821\", \"cancel_by_date\": null}",
+      "{\"accident_date\": \"2026-11-19\", \"accident_time\": \"16:45\", \"location\": \"skrzy\u017cowanie ul. Kwiatowej z al. Niepodleg\u0142o\u015bci w Zielonej G\u00f3rze\", \"reporting_driver\": \"Marek Kowalik\", \"reporting_vehicle_plate\": \"ZG 8241M\", \"other_parties\": [{\"name\": \"Rafa\u0142 Nowicki\", \"vehicle_plate\": null, \"insurer\": null}], \"injuries\": true, \"police_attended\": true, \"estimated_damage\": 3450.00}",
+      "{\"report_number\": \"BLV-2024/0389\", \"accident_date\": \"2024-11-20\", \"accident_time\": \"16:40\", \"reporting_driver\": \"Fernando Zanchetta\", \"other_parties\": [{\"name\": \"Cleber Antunes Moreira\", \"vehicle_plate\": \"RDT2G90\", \"insurer\": \"Veredas Seguros\"}], \"injuries\": false, \"police_attended\": false, \"estimated_damage\": 3870.00, \"currency\": \"BRL\"}",
+      "{\"report_number\": \"SG-ACC-2024-11842\", \"accident_date\": \"2024-11-12\", \"accident_time\": \"07:42\", \"location\": \"\u6cdb\u5c9b\u5feb\u901f\u516c\u8def (PIE) \u5f80\u6a1f\u5b9c\u65b9\u5411\uff0c\u7b2c2\u30013\u8f66\u9053\u4e4b\u95f4\uff0c\u8fd1\u78a7\u5c71\u7b2c5\u51fa\u53e3\u8def\u6bb5\", \"reporting_driver\": \"\u9648\u7f8e\u51e4\", \"reporting_vehicle_plate\": \"SBP 7246K\", \"other_parties\": [{\"name\": \"\u90ed\u4f1f\u4f26\", \"vehicle_plate\": \"GBC 1934P\", \"insurer\": \"\u6d77\u5ce1\u8054\u4fdd\u4fdd\u9669\u6709\u9650\u516c\u53f8\"}], \"injuries\": false, \"police_attended\": true, \"estimated_damage\": 3850, \"currency\": \"SGD\"}"
+    ],
+    "bfcl": [
+      "{\"tool_calls\": [{\"name\": \"calculate_carbon_footprint\", \"arguments\": {\"daily_miles\": 20, \"meat_meals_per_week\": 3, \"annual_trash_weight\": 500}}]}",
+      "{\"tool_calls\": [{\"name\": \"number_analysis.prime_factors\", \"arguments\": {\"number\": 123456}}]}",
+      "{\"tool_calls\": [{\"name\": \"find_recipe\", \"arguments\": {\"dietary_restrictions\": \"vegan\", \"recipe_type\": \"dessert\", \"time\": 30}}]}",
+      "{\n  \"tool_calls\": [\n    {\n      \"name\": \"calculate_emissions\",\n      \"arguments\": {\n        \"distance\": 12000,\n        \"fuel_type\": \"gas\",\n        \"fuel_efficiency\": 20\n      }\n    }\n  ]\n}",
+      "{\"tool_calls\": [{\"name\": \"sculpture_price.calculate\", \"arguments\": {\"material\": \"marble\", \"size\": 3}}]}",
+      "{\"tool_calls\": [{\"name\": \"calculate_bmi\", \"arguments\": {\"weight\": 85, \"height\": 180}}]}",
+      "{\n  \"tool_calls\": [\n    {\n      \"name\": \"recipe_search\",\n      \"arguments\": {\n        \"dietary_restriction\": \"Vegetarian\",\n        \"ingredients\": [\"potatoes\", \"carrots\", \"onions\"],\n        \"servings\": 4\n      }\n    },\n    {\n      \"name\": \"detailed_weather_forecast\",\n      \"arguments\": {\n        \"location\": \"New York\",\n        \"duration\": 12,\n        \"include_precipitation\": true\n      }\n    },\n    {\n      \"name\": \"get_time_difference\",\n      \"arguments\": {\n        \"place1\": \"New York\",\n        \"place2\": \"Tokyo\"\n      }\n    }\n  ]\n}",
+      "{\n  \"tool_calls\": [\n    {\n      \"name\": \"locate_tallest_mountains\",\n      \"arguments\": {\n        \"location\": \"Tokyo\",\n        \"radius\": 200,\n        \"amount\": 5\n      }\n    },\n    {\n      \"name\": \"calculate_entropy_change\",\n      \"arguments\": {\n        \"initial_temp\": 300,\n        \"final_temp\": 350,\n        \"heat_capacity\": 1.5,\n        \"isothermal\": true\n      }\n    },\n    {\n      \"name\": \"get_event_date\",\n      \"arguments\": {\n        \"event\": \"Battle of Waterloo\",\n        \"location\": \"Belgium\"\n      }\n    }\n  ]\n}",
+      "{\n  \"tool_calls\": [\n    {\n      \"name\": \"get_team_score\",\n      \"arguments\": {\n        \"team_name\": \"Los Angeles Lakers\",\n        \"league\": \"NBA\",\n        \"include_player_stats\": true\n      }\n    },\n    {\n      \"name\": \"get_team_score\",\n      \"arguments\": {\n        \"team_name\": \"Manchester United\",\n        \"league\": \"Premier League\",\n        \"include_player_stats\": true\n      }\n    },\n    {\n      \"name\": \"weather.humidity_forecast\",\n      \"arguments\": {\n        \"location\": \"New York\",\n        \"days\": 5,\n        \"min_humidity\": 60\n      }\n    },\n    {\n      \"name\": \"weather.humidity_forecast\",\n      \"arguments\": {\n        \"location\": \"London\",\n        \"days\": 7\n      }\n    }\n  ]\n}",
+      "{\"tool_calls\": [{\"name\": \"Services_1_FindProvider\", \"arguments\": {\"city\": \"San Jose, CA\", \"is_unisex\": true}}]}",
+      "{\"tool_calls\": [{\"name\": \"youtube.check_videos\", \"arguments\": {\"title\": \"The Secrets of the Taj Mahal\", \"publisher\": \"TravelHistory\", \"tags\": [\"Taj Mahal\", \"India\", \"architecture\"]}}]}",
+      "{\"tool_calls\": [{\"name\": \"Alarm_1_AddAlarm\", \"arguments\": {\"new_alarm_time\": \"07:30\", \"new_alarm_name\": \"Morning workout\"}}]}",
+      "{\"tool_calls\": []}",
+      "{\"tool_calls\": []}",
+      "{\"tool_calls\": []}"
+    ],
+    "retrieval_2k": [
+      "Based on the text provided, there is no mention of Helsinki. The text mentions Minneapolis, Bangkok, and Melbourne, but not Helsinki. Therefore, based on the snippet, it cannot be determined which character has been to Helsinki.",
+      "Diana",
+      "Yuki",
+      "He (the character Veronica mentions has been vegan for years).",
+      "Katie",
+      "Yuki",
+      "KEY-NMXKR: VAL-ZGKFGQ\nKEY-WUZ4B: VAL-E83BNC\nKEY-EQXD5: VAL-PWUHTB\nKEY-YW25H: VAL-AAW6PD",
+      "KEY-NWBD3: VAL-5TSUFT\nKEY-E9DY6: VAL-QDJXYT\nKEY-RRMTA: VAL-4R7TF4\nKEY-FZ9B3: VAL-T5ES95",
+      "KEY-GJLDQ: VAL-RMQGB3\nKEY-CW89T: VAL-FUVCCV\nKEY-4K78Z: VAL-W4WXA8\nKEY-Z9C9W: VAL-GLEDNF",
+      "KEY-ZMYCN: VAL-ZS7N23\nKEY-BCT7H: VAL-F8G5QS\nKEY-LGXJ7: VAL-X73CJA\nKEY-MVNPE: VAL-KQRPEV"
+    ],
+    "math500": [
+      "We need to evaluate $1^{(2^{235423523})}$.\n\n**Key principle:** 1 raised to *any* power (whether positive, negative, or even astronomically large) is always 1.\n\n$$1^{(2^{235423523})} = 1$$\n\nThe exponent $2^{235423523}$ is a very large number, but it doesn't matter \u2014 $1$ to the power of anything is $1$.\n\n$$\\boxed{1}$$",
+      "A 90\u00b0 counter-clockwise rotation corresponds to multiplication by $e^{i\\pi/2} = i$.\n\n$$i(7 + 2i) = 7i + 2i^2 = 7i - 2 = -2 + 7i$$\n\n\\boxed{-2 + 7i}",
+      "# Finding the smallest positive $a$ such that all roots of $x^3 + ax^2 + ax + 1 = 0$ are real\n\n## Step 1: Identify an obvious root\n\nTesting $x = -1$:\n$$(-1)^3 + a(-1)^2 + a(-1) + 1 = -1 + a - a + 1 = 0$$\n\nSo $x = -1$ is always a root. Factor out $(x+1)$:\n\n$$x^3 + ax^2 + ax + 1 = (x+1)(x^2 + (a-1)x + 1)$$\n\n## Step 2: Analyze the quadratic factor\n\nFor all roots to be real, the quadratic $x^2 + (a-1)x + 1 = 0$ must have real roots.\n\n**Discriminant condition:**\n$$\\Delta = (a-1)^2 - 4 \\geq 0$$\n$$(a-1)^2 \\geq 4$$\n$$|a-1| \\geq 2$$\n\nThis gives $a - 1 \\geq 2$ or $a - 1 \\leq -2$, i.e., $a \\geq ",
+      "I need to find the constant term in the expansion of $\\left(10x^3 - \\frac{1}{2x^2}\\right)^5$.\n\n**Using the Binomial Theorem:**\n\nThe general term in the expansion is:\n$$\\binom{5}{k}(10x^3)^{5-k}\\left(-\\frac{1}{2x^2}\\right)^k$$\n\n**Finding the power of x:**\n\nThe power of $x$ in the general term is:\n$$3(5-k) + (-2)k = 15 - 3k - 2k = 15 - 5k$$\n\n**Setting the power equal to 0 for the constant term:**\n\n$$15 - 5k = 0 \\implies k = 3$$\n\n**Computing the constant term:**\n\n$$\\binom{5}{3}(10x^3)^{2}\\left(-\\frac{1}{2x^2}\\right)^3$$\n\n$$= \\binom{5}{3} \\cdot 10^2 \\cdot x^6 \\cdot \\left(-\\frac{1}{8x^6}\\right)$$\n\n$$= 10 \\cdot 100 \\cdot \\left(-\\frac{1}{8}\\right)$$\n\n$$= 1000 \\cdot \\left(-\\frac{1}{8}\\right) = -125$$\n\n$$\\boxed{-125}$$",
+      "We need to solve $2^8 = 4^x$.\n\n**Step 1:** Express $4^x$ in terms of base 2.\n\nSince $4 = 2^2$, we have $4^x = (2^2)^x = 2^{2x}$.\n\n**Step 2:** Set the exponents equal.\n\n$2^8 = 2^{2x}$\n\n$8 = 2x$\n\n**Step 3:** Solve for $x$.\n\n$x = 4$\n\n$\\boxed{4}$",
+      "We are told:\n\n- There are **5 upper class** soldiers available.\n- There are **10 lower class** soldiers available.\n- The battle requires **exactly 4 upper class** and **8 lower class** soldiers to be sent.\n\nWe need to find **how many different battalions** (i.e., groups) can be formed by selecting exactly 4 out of 5 upper class and exactly 8 out of 10 lower class.\n\n---\n\n### Step 1: Choose 4 upper class soldiers from 5\n\nThis is a combination:  \n\\[\n\\binom{5}{4} = \\frac{5!}{4!(5-4)!} = \\frac{5 \\cdot 4!}{4! \\cdot 1} = 5\n\\]\n\n### Step 2: Choose 8 lower class soldiers from 10\n\n\\[\n\\binom{10}{8} = \\frac{10!}{8! \\cdot (10-8)!} = \\frac{10 \\cdot 9 \\cdot 8!}{8! \\cdot 2!} = \\frac{10 \\cdot 9}{2} = 45\n\\]\n\n### Step 3: Total number of different battalions\n\nSince the choices are independent, multiply:\n\n\\[\n5 \\times 45 = 225\n\\]\n\n---\n\n\u2705 Final Answer:  \n\\[\n\\boxed{225}\n\\]",
+      "$(1+2i)\\cdot 6 - 3i = 6 + 12i - 3i = 6 + 9i$\n\n$\\boxed{6+9i}$",
+      "Using the property that the diagonals of a parallelogram bisect each other, I need to find which points form diagonals.\n\nLet me label the points: A(5,3), B(6,8), C(7,4), D(x,y)\n\nFor a parallelogram, opposite sides are parallel and equal. I need to determine the correct pairing.\n\n**Testing if AB and CD are opposite sides, and BC and AD are opposite sides:**\n\nIn a parallelogram, the vector from A to B should equal the vector from D to C (or equivalently, the midpoint of diagonal AC equals the midpoint of diagonal BD).\n\nLet me try the pairing where AC and BD are diagonals:\n- Midpoint of AC = ((5+7)/2, (3+4)/2) = (6, 3.5)\n- Midpoint of BD = ((6+x)/2, (8+y)/2)\n\nSetting equal:\n- (6+x)/2 = 6 \u2192 x = 6 (but x > 7, so this doesn't work)\n\nLet me try where AB and CD are diagonals:\n- Midpoint of AB = ((5+6)/2, (3+8)/2) = (5.5, 5.5)\n- Midpoint of CD = ((7+x)/2, (4+y)/2)\n\nSetting equal:\n- (7+x)/2 = 5.5 \u2192 x = 4 (doesn't satisfy x > 7)\n\nLet me try where AD and BC are diagonals:\n- Midpoint of BC = ((6+7)/2, (8+4)/2) = (6.5, 6)\n- Midpoint of AD = ((5+x)/2, (3+y)/2)\n\nSetting equal:\n- (5+x)/2 = 6.5 \u2192 x = 8 \u2713 (satisfies x > 7)\n- (3+y)/2 = 6 \u2192 y = 9\n\nVerification: The vertices in order would be A(5,3), B(6,8), C(7,4), D(8,9).\n- Vector AB = (1,5), Vector DC = (7-8, 4-9) = (-1,-5) \u2192 AB = -DC \u2713 (opposite sides)\n- Vector BC = (1,-4",
+      "We need to solve $2^3 \\cdot 3^x = 72$.\n\n**Step 1:** Simplify $2^3 = 8$.\n\n$$8 \\cdot 3^x = 72$$\n\n**Step 2:** Divide both sides by 8.\n\n$$3^x = 9$$\n\n**Step 3:** Recognize that $9 = 3^2$.\n\n$$3^x = 3^2$$\n\n**Step 4:** Therefore $x = 2$.\n\n$$\\boxed{x=2}$$",
+      "Given $n \\equiv 2 \\pmod{7}$, I need to find the remainder of $(n+2)(n+4)(n+6)$ when divided by 7.\n\n**Step 1:** Substitute $n \\equiv 2 \\pmod{7}$ into each factor.\n\n- $n + 2 \\equiv 2 + 2 = 4 \\pmod{7}$\n- $n + 4 \\equiv 2 + 4 = 6 \\pmod{7}$\n- $n + 6 \\equiv 2 + 6 = 8 \\equiv 1 \\pmod{7}$\n\n**Step 2:** Multiply the results.\n\n$$(n+2)(n+4)(n+6) \\equiv 4 \\cdot 6 \\cdot 1 = 24 \\pmod{7}$$\n\n**Step 3:** Reduce 24 mod 7.\n\n$$24 = 3 \\cdot 7 + 3 \\implies 24 \\equiv 3 \\pmod{7}$$\n\n$$\\boxed{3}$$"
+    ]
+  },
+  "throughput": {
+    "total_completion_tokens": 4817,
+    "total_wall_sec_incl_prefill": 151.37,
+    "e2e_tok_s_incl_prefill": 31.82,
+    "math_decode_tok_s": 53.49,
+    "liquidai_tok_s": 31.44
+  },
+  "mem_end": {
+    "phys_footprint_gib": 16.4797,
+    "peak_phys_footprint_gib": 21.3874,
+    "phys_footprint_gb": 17.695,
+    "peak_phys_footprint_gb": 22.9645,
+    "mlx_active_gib": 15.8239,
+    "mlx_peak_gib": 20.7901,
+    "mlx_cache_gib": 0.2505,
+    "swap_used_mib": 8512.88,
+    "swap_delta_mib": 0.0
+  },
+  "total_wall_sec": 169.53,
+  "lock_info": {
+    "wait_s": 0.0,
+    "hold_s": 168.8127
+  }
+}

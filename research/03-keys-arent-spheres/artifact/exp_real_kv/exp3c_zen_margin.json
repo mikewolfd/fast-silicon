@@ -1,0 +1,789 @@
+{
+  "part": "exp3c_zen_margin_wildcard",
+  "models": {
+    "qwen35_4b": {
+      "n_queries": 512,
+      "seq_len": 16394,
+      "scorers": {
+        "defl240_mean": {
+          "static_unguarded_128_mass_pct": 73.2,
+          "static_unguarded_512_mass_pct": 83.25,
+          "static_guarded_208_mass_pct": 74.38,
+          "static_guarded_256_mass_pct": 76.67,
+          "static_guarded_512_mass_pct": 82.59,
+          "corr_margin_vs_loss_unguarded": -0.7259,
+          "corr_margin_vs_loss_guarded": -0.7006,
+          "unguarded_128_vs_512_sweep": [
+            {
+              "target_small_pct": 0,
+              "tau": 1000000000.0,
+              "actual_small_pct": 0.0,
+              "mean_k": 512.0,
+              "k_reduction_pct": 0.0,
+              "mean_mass_pct": 83.25,
+              "mass_retention_vs_512_pct": 100.0,
+              "p10_mass_pct": 64.39
+            },
+            {
+              "target_small_pct": 20,
+              "tau": 7.2969,
+              "actual_small_pct": 20.3,
+              "mean_k": 434.0,
+              "k_reduction_pct": 15.2,
+              "mean_mass_pct": 82.57,
+              "mass_retention_vs_512_pct": 99.18,
+              "p10_mass_pct": 64.27
+            },
+            {
+              "target_small_pct": 40,
+              "tau": 6.2188,
+              "actual_small_pct": 40.2,
+              "mean_k": 357.5,
+              "k_reduction_pct": 30.2,
+              "mean_mass_pct": 81.11,
+              "mass_retention_vs_512_pct": 97.42,
+              "p10_mass_pct": 63.01
+            },
+            {
+              "target_small_pct": 50,
+              "tau": 5.8809,
+              "actual_small_pct": 50.0,
+              "mean_k": 320.0,
+              "k_reduction_pct": 37.5,
+              "mean_mass_pct": 80.27,
+              "mass_retention_vs_512_pct": 96.42,
+              "p10_mass_pct": 62.36
+            },
+            {
+              "target_small_pct": 60,
+              "tau": 5.5535,
+              "actual_small_pct": 60.0,
+              "mean_k": 281.8,
+              "k_reduction_pct": 45.0,
+              "mean_mass_pct": 79.12,
+              "mass_retention_vs_512_pct": 95.04,
+              "p10_mass_pct": 58.83
+            },
+            {
+              "target_small_pct": 70,
+              "tau": 5.2188,
+              "actual_small_pct": 70.1,
+              "mean_k": 242.8,
+              "k_reduction_pct": 52.6,
+              "mean_mass_pct": 78.03,
+              "mass_retention_vs_512_pct": 93.73,
+              "p10_mass_pct": 57.85
+            },
+            {
+              "target_small_pct": 80,
+              "tau": 4.6891,
+              "actual_small_pct": 79.9,
+              "mean_k": 205.2,
+              "k_reduction_pct": 59.9,
+              "mean_mass_pct": 76.71,
+              "mass_retention_vs_512_pct": 92.14,
+              "p10_mass_pct": 55.37
+            },
+            {
+              "target_small_pct": 90,
+              "tau": 4.0758,
+              "actual_small_pct": 89.8,
+              "mean_k": 167.0,
+              "k_reduction_pct": 67.4,
+              "mean_mass_pct": 75.1,
+              "mass_retention_vs_512_pct": 90.2,
+              "p10_mass_pct": 52.07
+            },
+            {
+              "target_small_pct": 100,
+              "tau": -1000000000.0,
+              "actual_small_pct": 100.0,
+              "mean_k": 128.0,
+              "k_reduction_pct": 75.0,
+              "mean_mass_pct": 73.2,
+              "mass_retention_vs_512_pct": 87.93,
+              "p10_mass_pct": 46.1
+            }
+          ],
+          "guarded_208_vs_512_sweep": [
+            {
+              "target_small_pct": 0,
+              "tau": 1000000000.0,
+              "actual_small_pct": 0.0,
+              "mean_k": 512.0,
+              "k_reduction_pct": 0.0,
+              "mean_guarded_mass_pct": 82.59,
+              "mass_retention_vs_512_pct": 100.0,
+              "p10_guarded_mass_pct": 62.82
+            },
+            {
+              "target_small_pct": 20,
+              "tau": 7.0805,
+              "actual_small_pct": 20.1,
+              "mean_k": 450.8,
+              "k_reduction_pct": 11.9,
+              "mean_guarded_mass_pct": 82.15,
+              "mass_retention_vs_512_pct": 99.47,
+              "p10_guarded_mass_pct": 62.82
+            },
+            {
+              "target_small_pct": 40,
+              "tau": 5.9516,
+              "actual_small_pct": 40.0,
+              "mean_k": 390.3,
+              "k_reduction_pct": 23.8,
+              "mean_guarded_mass_pct": 81.13,
+              "mass_retention_vs_512_pct": 98.22,
+              "p10_guarded_mass_pct": 62.51
+            },
+            {
+              "target_small_pct": 50,
+              "tau": 5.5938,
+              "actual_small_pct": 50.2,
+              "mean_k": 359.4,
+              "k_reduction_pct": 29.8,
+              "mean_guarded_mass_pct": 80.46,
+              "mass_retention_vs_512_pct": 97.41,
+              "p10_guarded_mass_pct": 61.55
+            },
+            {
+              "target_small_pct": 60,
+              "tau": 5.2711,
+              "actual_small_pct": 60.0,
+              "mean_k": 329.7,
+              "k_reduction_pct": 35.6,
+              "mean_guarded_mass_pct": 79.68,
+              "mass_retention_vs_512_pct": 96.47,
+              "p10_guarded_mass_pct": 60.15
+            },
+            {
+              "target_small_pct": 70,
+              "tau": 4.8711,
+              "actual_small_pct": 70.1,
+              "mean_k": 298.8,
+              "k_reduction_pct": 41.6,
+              "mean_guarded_mass_pct": 78.74,
+              "mass_retention_vs_512_pct": 95.33,
+              "p10_guarded_mass_pct": 58.11
+            },
+            {
+              "target_small_pct": 80,
+              "tau": 4.3219,
+              "actual_small_pct": 79.9,
+              "mean_k": 269.2,
+              "k_reduction_pct": 47.4,
+              "mean_guarded_mass_pct": 77.58,
+              "mass_retention_vs_512_pct": 93.93,
+              "p10_guarded_mass_pct": 55.2
+            },
+            {
+              "target_small_pct": 90,
+              "tau": 3.6828,
+              "actual_small_pct": 89.8,
+              "mean_k": 238.9,
+              "k_reduction_pct": 53.3,
+              "mean_guarded_mass_pct": 76.08,
+              "mass_retention_vs_512_pct": 92.11,
+              "p10_guarded_mass_pct": 52.36
+            },
+            {
+              "target_small_pct": 100,
+              "tau": -1000000000.0,
+              "actual_small_pct": 100.0,
+              "mean_k": 208.0,
+              "k_reduction_pct": 59.4,
+              "mean_guarded_mass_pct": 74.38,
+              "mass_retention_vs_512_pct": 90.05,
+              "p10_guarded_mass_pct": 46.98
+            }
+          ]
+        },
+        "composed_carrier_defl240": {
+          "static_unguarded_128_mass_pct": 73.44,
+          "static_unguarded_512_mass_pct": 83.7,
+          "static_guarded_208_mass_pct": 74.66,
+          "static_guarded_256_mass_pct": 77.0,
+          "static_guarded_512_mass_pct": 83.02,
+          "corr_margin_vs_loss_unguarded": -0.7134,
+          "corr_margin_vs_loss_guarded": -0.6893,
+          "unguarded_128_vs_512_sweep": [
+            {
+              "target_small_pct": 0,
+              "tau": 1000000000.0,
+              "actual_small_pct": 0.0,
+              "mean_k": 512.0,
+              "k_reduction_pct": 0.0,
+              "mean_mass_pct": 83.7,
+              "mass_retention_vs_512_pct": 100.0,
+              "p10_mass_pct": 66.63
+            },
+            {
+              "target_small_pct": 20,
+              "tau": 7.1672,
+              "actual_small_pct": 20.1,
+              "mean_k": 434.8,
+              "k_reduction_pct": 15.1,
+              "mean_mass_pct": 82.93,
+              "mass_retention_vs_512_pct": 99.08,
+              "p10_mass_pct": 65.84
+            },
+            {
+              "target_small_pct": 40,
+              "tau": 6.2312,
+              "actual_small_pct": 40.0,
+              "mean_k": 358.2,
+              "k_reduction_pct": 30.0,
+              "mean_mass_pct": 81.51,
+              "mass_retention_vs_512_pct": 97.38,
+              "p10_mass_pct": 64.03
+            },
+            {
+              "target_small_pct": 50,
+              "tau": 5.8359,
+              "actual_small_pct": 50.0,
+              "mean_k": 320.0,
+              "k_reduction_pct": 37.5,
+              "mean_mass_pct": 80.6,
+              "mass_retention_vs_512_pct": 96.3,
+              "p10_mass_pct": 63.1
+            },
+            {
+              "target_small_pct": 60,
+              "tau": 5.4641,
+              "actual_small_pct": 60.0,
+              "mean_k": 281.8,
+              "k_reduction_pct": 45.0,
+              "mean_mass_pct": 79.53,
+              "mass_retention_vs_512_pct": 95.02,
+              "p10_mass_pct": 60.85
+            },
+            {
+              "target_small_pct": 70,
+              "tau": 5.0469,
+              "actual_small_pct": 70.5,
+              "mean_k": 241.2,
+              "k_reduction_pct": 52.9,
+              "mean_mass_pct": 78.27,
+              "mass_retention_vs_512_pct": 93.52,
+              "p10_mass_pct": 59.04
+            },
+            {
+              "target_small_pct": 80,
+              "tau": 4.625,
+              "actual_small_pct": 80.1,
+              "mean_k": 204.5,
+              "k_reduction_pct": 60.1,
+              "mean_mass_pct": 76.99,
+              "mass_retention_vs_512_pct": 91.99,
+              "p10_mass_pct": 57.7
+            },
+            {
+              "target_small_pct": 90,
+              "tau": 4.2465,
+              "actual_small_pct": 89.8,
+              "mean_k": 167.0,
+              "k_reduction_pct": 67.4,
+              "mean_mass_pct": 75.39,
+              "mass_retention_vs_512_pct": 90.07,
+              "p10_mass_pct": 53.35
+            },
+            {
+              "target_small_pct": 100,
+              "tau": -1000000000.0,
+              "actual_small_pct": 100.0,
+              "mean_k": 128.0,
+              "k_reduction_pct": 75.0,
+              "mean_mass_pct": 73.44,
+              "mass_retention_vs_512_pct": 87.75,
+              "p10_mass_pct": 47.72
+            }
+          ],
+          "guarded_208_vs_512_sweep": [
+            {
+              "target_small_pct": 0,
+              "tau": 1000000000.0,
+              "actual_small_pct": 0.0,
+              "mean_k": 512.0,
+              "k_reduction_pct": 0.0,
+              "mean_guarded_mass_pct": 83.02,
+              "mass_retention_vs_512_pct": 100.0,
+              "p10_guarded_mass_pct": 64.64
+            },
+            {
+              "target_small_pct": 20,
+              "tau": 6.9141,
+              "actual_small_pct": 20.3,
+              "mean_k": 450.2,
+              "k_reduction_pct": 12.1,
+              "mean_guarded_mass_pct": 82.5,
+              "mass_retention_vs_512_pct": 99.38,
+              "p10_guarded_mass_pct": 64.64
+            },
+            {
+              "target_small_pct": 40,
+              "tau": 5.9367,
+              "actual_small_pct": 40.0,
+              "mean_k": 390.3,
+              "k_reduction_pct": 23.8,
+              "mean_guarded_mass_pct": 81.55,
+              "mass_retention_vs_512_pct": 98.23,
+              "p10_guarded_mass_pct": 63.64
+            },
+            {
+              "target_small_pct": 50,
+              "tau": 5.5625,
+              "actual_small_pct": 50.2,
+              "mean_k": 359.4,
+              "k_reduction_pct": 29.8,
+              "mean_guarded_mass_pct": 80.75,
+              "mass_retention_vs_512_pct": 97.27,
+              "p10_guarded_mass_pct": 61.64
+            },
+            {
+              "target_small_pct": 60,
+              "tau": 5.218,
+              "actual_small_pct": 60.0,
+              "mean_k": 329.7,
+              "k_reduction_pct": 35.6,
+              "mean_guarded_mass_pct": 79.97,
+              "mass_retention_vs_512_pct": 96.33,
+              "p10_guarded_mass_pct": 60.37
+            },
+            {
+              "target_small_pct": 70,
+              "tau": 4.7812,
+              "actual_small_pct": 70.1,
+              "mean_k": 298.8,
+              "k_reduction_pct": 41.6,
+              "mean_guarded_mass_pct": 79.05,
+              "mass_retention_vs_512_pct": 95.22,
+              "p10_guarded_mass_pct": 58.44
+            },
+            {
+              "target_small_pct": 80,
+              "tau": 4.275,
+              "actual_small_pct": 79.9,
+              "mean_k": 269.2,
+              "k_reduction_pct": 47.4,
+              "mean_guarded_mass_pct": 77.93,
+              "mass_retention_vs_512_pct": 93.87,
+              "p10_guarded_mass_pct": 56.83
+            },
+            {
+              "target_small_pct": 90,
+              "tau": 3.8129,
+              "actual_small_pct": 89.8,
+              "mean_k": 238.9,
+              "k_reduction_pct": 53.3,
+              "mean_guarded_mass_pct": 76.51,
+              "mass_retention_vs_512_pct": 92.16,
+              "p10_guarded_mass_pct": 53.38
+            },
+            {
+              "target_small_pct": 100,
+              "tau": -1000000000.0,
+              "actual_small_pct": 100.0,
+              "mean_k": 208.0,
+              "k_reduction_pct": 59.4,
+              "mean_guarded_mass_pct": 74.66,
+              "mass_retention_vs_512_pct": 89.94,
+              "p10_guarded_mass_pct": 46.83
+            }
+          ]
+        }
+      }
+    },
+    "qwen4_35b": {
+      "n_queries": 640,
+      "seq_len": 16431,
+      "scorers": {
+        "defl240_mean": {
+          "static_unguarded_128_mass_pct": 69.4,
+          "static_unguarded_512_mass_pct": 79.69,
+          "static_guarded_208_mass_pct": 69.07,
+          "static_guarded_256_mass_pct": 71.77,
+          "static_guarded_512_mass_pct": 78.66,
+          "corr_margin_vs_loss_unguarded": -0.7645,
+          "corr_margin_vs_loss_guarded": -0.7295,
+          "unguarded_128_vs_512_sweep": [
+            {
+              "target_small_pct": 0,
+              "tau": 1000000000.0,
+              "actual_small_pct": 0.0,
+              "mean_k": 512.0,
+              "k_reduction_pct": 0.0,
+              "mean_mass_pct": 79.69,
+              "mass_retention_vs_512_pct": 100.0,
+              "p10_mass_pct": 51.9
+            },
+            {
+              "target_small_pct": 20,
+              "tau": 7.7148,
+              "actual_small_pct": 20.2,
+              "mean_k": 434.6,
+              "k_reduction_pct": 15.1,
+              "mean_mass_pct": 79.32,
+              "mass_retention_vs_512_pct": 99.53,
+              "p10_mass_pct": 51.9
+            },
+            {
+              "target_small_pct": 40,
+              "tau": 6.5859,
+              "actual_small_pct": 40.2,
+              "mean_k": 357.8,
+              "k_reduction_pct": 30.1,
+              "mean_mass_pct": 78.22,
+              "mass_retention_vs_512_pct": 98.15,
+              "p10_mass_pct": 51.9
+            },
+            {
+              "target_small_pct": 50,
+              "tau": 6.0566,
+              "actual_small_pct": 50.0,
+              "mean_k": 320.0,
+              "k_reduction_pct": 37.5,
+              "mean_mass_pct": 77.43,
+              "mass_retention_vs_512_pct": 97.17,
+              "p10_mass_pct": 51.68
+            },
+            {
+              "target_small_pct": 60,
+              "tau": 5.4938,
+              "actual_small_pct": 60.0,
+              "mean_k": 281.6,
+              "k_reduction_pct": 45.0,
+              "mean_mass_pct": 76.45,
+              "mass_retention_vs_512_pct": 95.93,
+              "p10_mass_pct": 50.68
+            },
+            {
+              "target_small_pct": 70,
+              "tau": 4.9061,
+              "actual_small_pct": 70.0,
+              "mean_k": 243.2,
+              "k_reduction_pct": 52.5,
+              "mean_mass_pct": 74.99,
+              "mass_retention_vs_512_pct": 94.1,
+              "p10_mass_pct": 45.91
+            },
+            {
+              "target_small_pct": 80,
+              "tau": 4.4242,
+              "actual_small_pct": 80.0,
+              "mean_k": 204.8,
+              "k_reduction_pct": 60.0,
+              "mean_mass_pct": 73.29,
+              "mass_retention_vs_512_pct": 91.97,
+              "p10_mass_pct": 41.88
+            },
+            {
+              "target_small_pct": 90,
+              "tau": 3.7109,
+              "actual_small_pct": 90.2,
+              "mean_k": 165.8,
+              "k_reduction_pct": 67.6,
+              "mean_mass_pct": 71.33,
+              "mass_retention_vs_512_pct": 89.51,
+              "p10_mass_pct": 37.93
+            },
+            {
+              "target_small_pct": 100,
+              "tau": -1000000000.0,
+              "actual_small_pct": 100.0,
+              "mean_k": 128.0,
+              "k_reduction_pct": 75.0,
+              "mean_mass_pct": 69.4,
+              "mass_retention_vs_512_pct": 87.09,
+              "p10_mass_pct": 31.62
+            }
+          ],
+          "guarded_208_vs_512_sweep": [
+            {
+              "target_small_pct": 0,
+              "tau": 1000000000.0,
+              "actual_small_pct": 0.0,
+              "mean_k": 512.0,
+              "k_reduction_pct": 0.0,
+              "mean_guarded_mass_pct": 78.66,
+              "mass_retention_vs_512_pct": 100.0,
+              "p10_guarded_mass_pct": 48.56
+            },
+            {
+              "target_small_pct": 20,
+              "tau": 7.3758,
+              "actual_small_pct": 20.0,
+              "mean_k": 451.2,
+              "k_reduction_pct": 11.9,
+              "mean_guarded_mass_pct": 78.41,
+              "mass_retention_vs_512_pct": 99.68,
+              "p10_guarded_mass_pct": 48.56
+            },
+            {
+              "target_small_pct": 40,
+              "tau": 6.2672,
+              "actual_small_pct": 40.0,
+              "mean_k": 390.4,
+              "k_reduction_pct": 23.8,
+              "mean_guarded_mass_pct": 77.48,
+              "mass_retention_vs_512_pct": 98.51,
+              "p10_guarded_mass_pct": 48.24
+            },
+            {
+              "target_small_pct": 50,
+              "tau": 5.6074,
+              "actual_small_pct": 50.0,
+              "mean_k": 360.0,
+              "k_reduction_pct": 29.7,
+              "mean_guarded_mass_pct": 76.76,
+              "mass_retention_vs_512_pct": 97.59,
+              "p10_guarded_mass_pct": 47.73
+            },
+            {
+              "target_small_pct": 60,
+              "tau": 5.0328,
+              "actual_small_pct": 60.0,
+              "mean_k": 329.6,
+              "k_reduction_pct": 35.6,
+              "mean_guarded_mass_pct": 75.82,
+              "mass_retention_vs_512_pct": 96.39,
+              "p10_guarded_mass_pct": 46.82
+            },
+            {
+              "target_small_pct": 70,
+              "tau": 4.5066,
+              "actual_small_pct": 70.0,
+              "mean_k": 299.2,
+              "k_reduction_pct": 41.6,
+              "mean_guarded_mass_pct": 74.57,
+              "mass_retention_vs_512_pct": 94.8,
+              "p10_guarded_mass_pct": 43.91
+            },
+            {
+              "target_small_pct": 80,
+              "tau": 3.8984,
+              "actual_small_pct": 80.2,
+              "mean_k": 268.3,
+              "k_reduction_pct": 47.6,
+              "mean_guarded_mass_pct": 72.89,
+              "mass_retention_vs_512_pct": 92.67,
+              "p10_guarded_mass_pct": 39.05
+            },
+            {
+              "target_small_pct": 90,
+              "tau": 3.2164,
+              "actual_small_pct": 90.0,
+              "mean_k": 238.4,
+              "k_reduction_pct": 53.4,
+              "mean_guarded_mass_pct": 71.01,
+              "mass_retention_vs_512_pct": 90.27,
+              "p10_guarded_mass_pct": 35.32
+            },
+            {
+              "target_small_pct": 100,
+              "tau": -1000000000.0,
+              "actual_small_pct": 100.0,
+              "mean_k": 208.0,
+              "k_reduction_pct": 59.4,
+              "mean_guarded_mass_pct": 69.07,
+              "mass_retention_vs_512_pct": 87.8,
+              "p10_guarded_mass_pct": 29.14
+            }
+          ]
+        },
+        "composed_carrier_defl240": {
+          "static_unguarded_128_mass_pct": 69.85,
+          "static_unguarded_512_mass_pct": 80.19,
+          "static_guarded_208_mass_pct": 69.16,
+          "static_guarded_256_mass_pct": 72.02,
+          "static_guarded_512_mass_pct": 79.05,
+          "corr_margin_vs_loss_unguarded": -0.784,
+          "corr_margin_vs_loss_guarded": -0.7781,
+          "unguarded_128_vs_512_sweep": [
+            {
+              "target_small_pct": 0,
+              "tau": 1000000000.0,
+              "actual_small_pct": 0.0,
+              "mean_k": 512.0,
+              "k_reduction_pct": 0.0,
+              "mean_mass_pct": 80.19,
+              "mass_retention_vs_512_pct": 100.0,
+              "p10_mass_pct": 52.64
+            },
+            {
+              "target_small_pct": 20,
+              "tau": 7.9148,
+              "actual_small_pct": 20.0,
+              "mean_k": 435.2,
+              "k_reduction_pct": 15.0,
+              "mean_mass_pct": 79.76,
+              "mass_retention_vs_512_pct": 99.47,
+              "p10_mass_pct": 52.64
+            },
+            {
+              "target_small_pct": 40,
+              "tau": 6.625,
+              "actual_small_pct": 40.2,
+              "mean_k": 357.8,
+              "k_reduction_pct": 30.1,
+              "mean_mass_pct": 78.73,
+              "mass_retention_vs_512_pct": 98.18,
+              "p10_mass_pct": 51.98
+            },
+            {
+              "target_small_pct": 50,
+              "tau": 6.1777,
+              "actual_small_pct": 50.0,
+              "mean_k": 320.0,
+              "k_reduction_pct": 37.5,
+              "mean_mass_pct": 77.95,
+              "mass_retention_vs_512_pct": 97.21,
+              "p10_mass_pct": 51.86
+            },
+            {
+              "target_small_pct": 60,
+              "tau": 5.5414,
+              "actual_small_pct": 60.0,
+              "mean_k": 281.6,
+              "k_reduction_pct": 45.0,
+              "mean_mass_pct": 76.95,
+              "mass_retention_vs_512_pct": 95.96,
+              "p10_mass_pct": 51.09
+            },
+            {
+              "target_small_pct": 70,
+              "tau": 4.9844,
+              "actual_small_pct": 70.2,
+              "mean_k": 242.6,
+              "k_reduction_pct": 52.6,
+              "mean_mass_pct": 75.57,
+              "mass_retention_vs_512_pct": 94.24,
+              "p10_mass_pct": 48.96
+            },
+            {
+              "target_small_pct": 80,
+              "tau": 4.4141,
+              "actual_small_pct": 80.2,
+              "mean_k": 204.2,
+              "k_reduction_pct": 60.1,
+              "mean_mass_pct": 73.85,
+              "mass_retention_vs_512_pct": 92.1,
+              "p10_mass_pct": 43.98
+            },
+            {
+              "target_small_pct": 90,
+              "tau": 3.8199,
+              "actual_small_pct": 90.0,
+              "mean_k": 166.4,
+              "k_reduction_pct": 67.5,
+              "mean_mass_pct": 71.96,
+              "mass_retention_vs_512_pct": 89.74,
+              "p10_mass_pct": 38.1
+            },
+            {
+              "target_small_pct": 100,
+              "tau": -1000000000.0,
+              "actual_small_pct": 100.0,
+              "mean_k": 128.0,
+              "k_reduction_pct": 75.0,
+              "mean_mass_pct": 69.85,
+              "mass_retention_vs_512_pct": 87.11,
+              "p10_mass_pct": 32.38
+            }
+          ],
+          "guarded_208_vs_512_sweep": [
+            {
+              "target_small_pct": 0,
+              "tau": 1000000000.0,
+              "actual_small_pct": 0.0,
+              "mean_k": 512.0,
+              "k_reduction_pct": 0.0,
+              "mean_guarded_mass_pct": 79.05,
+              "mass_retention_vs_512_pct": 100.0,
+              "p10_guarded_mass_pct": 48.92
+            },
+            {
+              "target_small_pct": 20,
+              "tau": 7.6516,
+              "actual_small_pct": 20.0,
+              "mean_k": 451.2,
+              "k_reduction_pct": 11.9,
+              "mean_guarded_mass_pct": 78.77,
+              "mass_retention_vs_512_pct": 99.64,
+              "p10_guarded_mass_pct": 48.92
+            },
+            {
+              "target_small_pct": 40,
+              "tau": 6.3406,
+              "actual_small_pct": 40.0,
+              "mean_k": 390.4,
+              "k_reduction_pct": 23.8,
+              "mean_guarded_mass_pct": 77.93,
+              "mass_retention_vs_512_pct": 98.58,
+              "p10_guarded_mass_pct": 48.78
+            },
+            {
+              "target_small_pct": 50,
+              "tau": 5.8496,
+              "actual_small_pct": 50.0,
+              "mean_k": 360.0,
+              "k_reduction_pct": 29.7,
+              "mean_guarded_mass_pct": 77.29,
+              "mass_retention_vs_512_pct": 97.78,
+              "p10_guarded_mass_pct": 47.68
+            },
+            {
+              "target_small_pct": 60,
+              "tau": 5.1453,
+              "actual_small_pct": 60.0,
+              "mean_k": 329.6,
+              "k_reduction_pct": 35.6,
+              "mean_guarded_mass_pct": 76.41,
+              "mass_retention_vs_512_pct": 96.66,
+              "p10_guarded_mass_pct": 47.2
+            },
+            {
+              "target_small_pct": 70,
+              "tau": 4.5527,
+              "actual_small_pct": 70.0,
+              "mean_k": 299.2,
+              "k_reduction_pct": 41.6,
+              "mean_guarded_mass_pct": 75.15,
+              "mass_retention_vs_512_pct": 95.06,
+              "p10_guarded_mass_pct": 45.86
+            },
+            {
+              "target_small_pct": 80,
+              "tau": 3.9352,
+              "actual_small_pct": 80.0,
+              "mean_k": 268.8,
+              "k_reduction_pct": 47.5,
+              "mean_guarded_mass_pct": 73.32,
+              "mass_retention_vs_512_pct": 92.75,
+              "p10_guarded_mass_pct": 41.11
+            },
+            {
+              "target_small_pct": 90,
+              "tau": 3.2891,
+              "actual_small_pct": 90.2,
+              "mean_k": 237.9,
+              "k_reduction_pct": 53.5,
+              "mean_guarded_mass_pct": 71.38,
+              "mass_retention_vs_512_pct": 90.29,
+              "p10_guarded_mass_pct": 35.03
+            },
+            {
+              "target_small_pct": 100,
+              "tau": -1000000000.0,
+              "actual_small_pct": 100.0,
+              "mean_k": 208.0,
+              "k_reduction_pct": 59.4,
+              "mean_guarded_mass_pct": 69.16,
+              "mass_retention_vs_512_pct": 87.48,
+              "p10_guarded_mass_pct": 28.49
+            }
+          ]
+        }
+      }
+    }
+  }
+}

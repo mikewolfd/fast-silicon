@@ -1,0 +1,65 @@
+{
+  "compare_mode": "layer_kkt_vs_oq3e",
+  "prefill_tokens": 256,
+  "decode_steps": 64,
+  "pairs": 3,
+  "decode_tok_s": {
+    "a_med_tok_s": 60.83,
+    "b_med_tok_s": 60.54,
+    "latency_ratio_b_over_a": 1.0046,
+    "speedup_b_over_a": 0.9952,
+    "a_samples": [
+      60.91,
+      60.62,
+      61.04,
+      60.74,
+      61.73,
+      60.05
+    ],
+    "b_samples": [
+      60.71,
+      61.18,
+      60.36,
+      60.87,
+      59.81,
+      60.1
+    ]
+  },
+  "prefill_tok_s": {
+    "a_med_tok_s": 763.69,
+    "b_med_tok_s": 767.39,
+    "latency_ratio_b_over_a": 0.9947,
+    "speedup_b_over_a": 1.0048,
+    "a_samples": [
+      762.97,
+      768.66,
+      764.4,
+      761.57,
+      765.65,
+      759.26
+    ],
+    "b_samples": [
+      766.71,
+      768.06,
+      768.23,
+      765.87,
+      765.82,
+      771.31
+    ]
+  },
+  "mem_end": {
+    "phys_footprint_gib": 19.7493,
+    "peak_phys_footprint_gib": 21.5907,
+    "phys_footprint_gb": 21.2057,
+    "peak_phys_footprint_gb": 23.1828,
+    "mlx_active_gib": 19.1964,
+    "mlx_peak_gib": 21.1651,
+    "mlx_cache_gib": 0.2507,
+    "swap_used_mib": 12104.94,
+    "swap_delta_mib": 0.0
+  },
+  "lock_info": {
+    "wait_s": 0.0,
+    "hold_s": 31.6223
+  }
+}

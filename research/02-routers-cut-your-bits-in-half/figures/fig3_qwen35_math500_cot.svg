@@ -1,0 +1,163 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1140" height="470" viewBox="0 0 1140 470">
+<rect width="100%" height="100%" fill="#FFFFFF"/>
+<defs>
+  <marker id="arrGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.0" markerHeight="6.0" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#009E73"/></marker>
+</defs>
+<text x="72.00" y="28.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="14.3" fill="#1A1D21" text-anchor="start" font-weight="bold">(a) Qwen3.5-4B MATH-500 CoT Pass@1 (N=50, max_tokens=2048)</text>
+<text x="72.00" y="46.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="10.8" fill="#525866" text-anchor="start" font-weight="normal">Hutchinson KKT matches 4-bit Pass@1 (84% vs. 74%, +10 pp over U3 &amp; Boundary)</text>
+<rect x="504.00" y="68.00" width="104.00" height="324.00" fill="#F5F7FA" stroke="none" stroke-width="1.00"/>
+<line x1="500.00" y1="68.00" x2="500.00" y2="392.00" stroke="#98A2B3" stroke-width="1.20" stroke-linecap="round" stroke-dasharray="4,3"/>
+<line x1="72.00" y1="392.00" x2="608.00" y2="392.00" stroke="#E4E7EC" stroke-width="1.00" stroke-linecap="round"/>
+<text x="63.00" y="396.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.0" fill="#1A1D21" text-anchor="end" font-weight="normal">0%</text>
+<line x1="72.00" y1="335.16" x2="608.00" y2="335.16" stroke="#E4E7EC" stroke-width="1.00" stroke-linecap="round"/>
+<text x="63.00" y="339.16" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.0" fill="#1A1D21" text-anchor="end" font-weight="normal">20%</text>
+<line x1="72.00" y1="278.32" x2="608.00" y2="278.32" stroke="#E4E7EC" stroke-width="1.00" stroke-linecap="round"/>
+<text x="63.00" y="282.32" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.0" fill="#1A1D21" text-anchor="end" font-weight="normal">40%</text>
+<line x1="72.00" y1="221.47" x2="608.00" y2="221.47" stroke="#E4E7EC" stroke-width="1.00" stroke-linecap="round"/>
+<text x="63.00" y="225.47" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.0" fill="#1A1D21" text-anchor="end" font-weight="normal">60%</text>
+<line x1="72.00" y1="164.63" x2="608.00" y2="164.63" stroke="#E4E7EC" stroke-width="1.00" stroke-linecap="round"/>
+<text x="63.00" y="168.63" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.0" fill="#1A1D21" text-anchor="end" font-weight="normal">80%</text>
+<line x1="72.00" y1="107.79" x2="608.00" y2="107.79" stroke="#E4E7EC" stroke-width="1.00" stroke-linecap="round"/>
+<text x="63.00" y="111.79" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.0" fill="#1A1D21" text-anchor="end" font-weight="normal">100%</text>
+<line x1="504.00" y1="153.26" x2="608.00" y2="153.26" stroke="#0072B2" stroke-width="1.10" stroke-linecap="round" stroke-dasharray="4,3" opacity="0.650"/>
+<rect x="81.25" y="107.79" width="15.50" height="284.21" fill="#0072B2" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.950"/>
+<rect x="99.25" y="107.79" width="15.50" height="284.21" fill="#D55E00" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.860"/>
+<rect x="117.25" y="107.79" width="15.50" height="284.21" fill="#CC79A7" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.860"/>
+<rect x="135.25" y="107.79" width="15.50" height="284.21" fill="#009E73" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.950"/>
+<text x="116.00" y="411.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.5" fill="#1A1D21" text-anchor="middle" font-weight="600">L1</text>
+<text x="116.00" y="424.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.0" fill="#525866" text-anchor="middle" font-weight="normal">(n=10)</text>
+<rect x="165.25" y="136.21" width="15.50" height="255.79" fill="#0072B2" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.950"/>
+<rect x="183.25" y="193.05" width="15.50" height="198.95" fill="#D55E00" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.860"/>
+<rect x="201.25" y="164.63" width="15.50" height="227.37" fill="#CC79A7" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.860"/>
+<rect x="219.25" y="136.21" width="15.50" height="255.79" fill="#009E73" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.950"/>
+<text x="200.00" y="411.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.5" fill="#1A1D21" text-anchor="middle" font-weight="600">L2</text>
+<text x="200.00" y="424.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.0" fill="#525866" text-anchor="middle" font-weight="normal">(n=10)</text>
+<rect x="249.25" y="164.63" width="15.50" height="227.37" fill="#0072B2" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.950"/>
+<rect x="267.25" y="164.63" width="15.50" height="227.37" fill="#D55E00" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.860"/>
+<rect x="285.25" y="193.05" width="15.50" height="198.95" fill="#CC79A7" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.860"/>
+<rect x="303.25" y="164.63" width="15.50" height="227.37" fill="#009E73" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.950"/>
+<text x="284.00" y="411.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.5" fill="#1A1D21" text-anchor="middle" font-weight="600">L3</text>
+<text x="284.00" y="424.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.0" fill="#525866" text-anchor="middle" font-weight="normal">(n=10)</text>
+<rect x="333.25" y="136.21" width="15.50" height="255.79" fill="#0072B2" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.950"/>
+<rect x="351.25" y="193.05" width="15.50" height="198.95" fill="#D55E00" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.860"/>
+<rect x="369.25" y="193.05" width="15.50" height="198.95" fill="#CC79A7" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.860"/>
+<rect x="387.25" y="164.63" width="15.50" height="227.37" fill="#009E73" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.950"/>
+<text x="368.00" y="411.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.5" fill="#1A1D21" text-anchor="middle" font-weight="600">L4</text>
+<text x="368.00" y="424.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.0" fill="#525866" text-anchor="middle" font-weight="normal">(n=10)</text>
+<rect x="417.25" y="221.47" width="15.50" height="170.53" fill="#0072B2" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.950"/>
+<text x="425.00" y="217.47" font-family="Helvetica Neue, Arial, sans-serif" font-size="8.6" fill="#0072B2" text-anchor="middle" font-weight="bold">60</text>
+<rect x="435.25" y="249.89" width="15.50" height="142.11" fill="#D55E00" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.860"/>
+<text x="443.00" y="245.89" font-family="Helvetica Neue, Arial, sans-serif" font-size="8.6" fill="#D55E00" text-anchor="middle" font-weight="bold">50</text>
+<rect x="453.25" y="249.89" width="15.50" height="142.11" fill="#CC79A7" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.860"/>
+<text x="461.00" y="245.89" font-family="Helvetica Neue, Arial, sans-serif" font-size="8.6" fill="#CC79A7" text-anchor="middle" font-weight="bold">50</text>
+<rect x="471.25" y="193.05" width="15.50" height="198.95" fill="#009E73" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.950"/>
+<text x="479.00" y="189.05" font-family="Helvetica Neue, Arial, sans-serif" font-size="8.6" fill="#009E73" text-anchor="middle" font-weight="bold">70</text>
+<text x="452.00" y="411.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.5" fill="#1A1D21" text-anchor="middle" font-weight="600">L5</text>
+<text x="452.00" y="424.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.0" fill="#525866" text-anchor="middle" font-weight="normal">(n=10)</text>
+<rect x="519.25" y="153.26" width="15.50" height="238.74" fill="#0072B2" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.950"/>
+<text x="527.00" y="148.26" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.8" fill="#0072B2" text-anchor="middle" font-weight="bold">84</text>
+<rect x="537.25" y="181.68" width="15.50" height="210.32" fill="#D55E00" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.860"/>
+<text x="545.00" y="176.68" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.8" fill="#D55E00" text-anchor="middle" font-weight="bold">74</text>
+<rect x="555.25" y="181.68" width="15.50" height="210.32" fill="#CC79A7" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.860"/>
+<text x="563.00" y="176.68" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.8" fill="#CC79A7" text-anchor="middle" font-weight="bold">74</text>
+<rect x="573.25" y="153.26" width="15.50" height="238.74" fill="#009E73" stroke="#FFFFFF" stroke-width="0.70" rx="2.00" opacity="0.950"/>
+<text x="581.00" y="148.26" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.8" fill="#009E73" text-anchor="middle" font-weight="bold">84</text>
+<text x="554.00" y="411.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.5" fill="#1A1D21" text-anchor="middle" font-weight="bold">Overall</text>
+<text x="554.00" y="424.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.2" fill="#1A1D21" text-anchor="middle" font-weight="bold">(N=50)</text>
+<rect x="76.00" y="71.00" width="528.00" height="25.00" fill="#FFFFFF" stroke="#D0D5DD" stroke-width="0.90" rx="4.00" opacity="0.960"/>
+<rect x="84.00" y="78.00" width="11.00" height="11.00" fill="#0072B2" stroke="none" stroke-width="1.00" rx="1.80"/>
+<text x="99.00" y="87.20" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.8" fill="#1A1D21" text-anchor="start" font-weight="normal">4b Ref (84%)</text>
+<rect x="204.00" y="78.00" width="11.00" height="11.00" fill="#D55E00" stroke="none" stroke-width="1.00" rx="1.80"/>
+<text x="219.00" y="87.20" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.8" fill="#1A1D21" text-anchor="start" font-weight="normal">Uniform 3b (74%)</text>
+<rect x="330.00" y="78.00" width="11.00" height="11.00" fill="#CC79A7" stroke="none" stroke-width="1.00" rx="1.80"/>
+<text x="345.00" y="87.20" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.8" fill="#1A1D21" text-anchor="start" font-weight="normal">Blind Bnd (74%)</text>
+<rect x="464.00" y="78.00" width="11.00" height="11.00" fill="#009E73" stroke="none" stroke-width="1.00" rx="1.80"/>
+<text x="479.00" y="87.20" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.8" fill="#009E73" text-anchor="start" font-weight="bold">Hutch. KKT (84%)</text>
+<line x1="72.00" y1="68.00" x2="72.00" y2="392.00" stroke="#2E3440" stroke-width="1.50" stroke-linecap="round"/>
+<line x1="72.00" y1="392.00" x2="608.00" y2="392.00" stroke="#2E3440" stroke-width="1.50" stroke-linecap="round"/>
+<text x="22.00" y="230.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="12.5" fill="#1A1D21" text-anchor="middle" font-weight="600" transform="rotate(-90.0 22.00 230.00)">Verified Pass@1 Accuracy (%)</text>
+<rect x="72.00" y="434.00" width="536.00" height="24.00" fill="#F5F7FA" stroke="#D0D5DD" stroke-width="0.90" rx="4.00"/>
+<text x="340.00" y="449.50" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.3" fill="#1A1D21" text-anchor="middle" font-weight="600">CoT Inflation (Cap Hits):  Ref 1.00× (12%)  |  U3 1.18× (20%)  |  Bnd 1.17× (22%)  |  KKT 1.15× (16%)  •  87.3% div. at H≥0.3</text>
+<text x="682.00" y="28.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="14.3" fill="#1A1D21" text-anchor="start" font-weight="bold">(b) Theorem 1(2) Singularity-Free Chord Bound (248K Vocab)</text>
+<text x="682.00" y="46.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="10.8" fill="#525866" text-anchor="start" font-weight="normal">Sharp <tspan font-family="STIX Two Text, Times New Roman, serif" font-style="italic">c</tspan><tspan baseline-shift="sub" font-size="7.8">H</tspan>(<tspan font-family="STIX Two Text, Times New Roman, serif" font-style="italic">ω</tspan><tspan baseline-shift="sub" font-size="7.5">max</tspan>)<tspan font-family="STIX Two Text, Times New Roman, serif" font-style="italic">E</tspan><tspan baseline-shift="sub" font-size="7.8">F</tspan> strictly dominates Linear bound &amp; holds on 5/5 bit rates</text>
+<line x1="682.00" y1="365.63" x2="1114.00" y2="365.63" stroke="#E4E7EC" stroke-width="1.00" stroke-linecap="round"/>
+<text x="672.00" y="369.63" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.0" fill="#1A1D21" text-anchor="end" font-weight="normal">10<tspan baseline-shift="super" font-size="8.6">-3</tspan></text>
+<line x1="682.00" y1="307.05" x2="1114.00" y2="307.05" stroke="#E4E7EC" stroke-width="1.00" stroke-linecap="round"/>
+<text x="672.00" y="311.05" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.0" fill="#1A1D21" text-anchor="end" font-weight="normal">10<tspan baseline-shift="super" font-size="8.6">-2</tspan></text>
+<line x1="682.00" y1="248.46" x2="1114.00" y2="248.46" stroke="#E4E7EC" stroke-width="1.00" stroke-linecap="round"/>
+<text x="672.00" y="252.46" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.0" fill="#1A1D21" text-anchor="end" font-weight="normal">10<tspan baseline-shift="super" font-size="8.6">-1</tspan></text>
+<line x1="682.00" y1="189.87" x2="1114.00" y2="189.87" stroke="#E4E7EC" stroke-width="1.00" stroke-linecap="round"/>
+<text x="672.00" y="193.87" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.0" fill="#1A1D21" text-anchor="end" font-weight="normal">10<tspan baseline-shift="super" font-size="8.6">0</tspan></text>
+<line x1="682.00" y1="131.28" x2="1114.00" y2="131.28" stroke="#E4E7EC" stroke-width="1.00" stroke-linecap="round"/>
+<text x="672.00" y="135.28" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.0" fill="#1A1D21" text-anchor="end" font-weight="normal">10<tspan baseline-shift="super" font-size="8.6">1</tspan></text>
+<line x1="682.00" y1="72.69" x2="1114.00" y2="72.69" stroke="#E4E7EC" stroke-width="1.00" stroke-linecap="round"/>
+<text x="672.00" y="76.69" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.0" fill="#1A1D21" text-anchor="end" font-weight="normal">10<tspan baseline-shift="super" font-size="8.6">2</tspan></text>
+<line x1="707.41" y1="68.00" x2="707.41" y2="392.00" stroke="#E4E7EC" stroke-width="0.85" stroke-linecap="round" stroke-dasharray="2,3"/>
+<line x1="707.41" y1="392.00" x2="707.41" y2="397.00" stroke="#2E3440" stroke-width="1.20" stroke-linecap="round"/>
+<text x="707.41" y="413.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.5" fill="#1A1D21" text-anchor="middle" font-weight="normal">2</text>
+<line x1="770.94" y1="68.00" x2="770.94" y2="392.00" stroke="#E4E7EC" stroke-width="0.85" stroke-linecap="round" stroke-dasharray="2,3"/>
+<line x1="770.94" y1="392.00" x2="770.94" y2="397.00" stroke="#2E3440" stroke-width="1.20" stroke-linecap="round"/>
+<text x="770.94" y="413.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.5" fill="#1A1D21" text-anchor="middle" font-weight="normal">3</text>
+<line x1="834.47" y1="68.00" x2="834.47" y2="392.00" stroke="#E4E7EC" stroke-width="0.85" stroke-linecap="round" stroke-dasharray="2,3"/>
+<line x1="834.47" y1="392.00" x2="834.47" y2="397.00" stroke="#2E3440" stroke-width="1.20" stroke-linecap="round"/>
+<text x="834.47" y="413.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.5" fill="#1A1D21" text-anchor="middle" font-weight="normal">4</text>
+<line x1="961.53" y1="68.00" x2="961.53" y2="392.00" stroke="#E4E7EC" stroke-width="0.85" stroke-linecap="round" stroke-dasharray="2,3"/>
+<line x1="961.53" y1="392.00" x2="961.53" y2="397.00" stroke="#2E3440" stroke-width="1.20" stroke-linecap="round"/>
+<text x="961.53" y="413.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.5" fill="#1A1D21" text-anchor="middle" font-weight="normal">6</text>
+<line x1="1088.59" y1="68.00" x2="1088.59" y2="392.00" stroke="#E4E7EC" stroke-width="0.85" stroke-linecap="round" stroke-dasharray="2,3"/>
+<line x1="1088.59" y1="392.00" x2="1088.59" y2="397.00" stroke="#2E3440" stroke-width="1.20" stroke-linecap="round"/>
+<text x="1088.59" y="413.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.5" fill="#1A1D21" text-anchor="middle" font-weight="normal">8</text>
+<polygon points="707.41,104.21 770.94,133.75 834.47,149.75 961.53,191.35 1088.59,198.95 1088.59,207.05 961.53,201.00 834.47,153.12 770.94,137.19 707.41,106.99" fill="#CC79A7" stroke="none" stroke-width="1.00" opacity="0.140"/>
+<polygon points="707.41,106.99 770.94,137.19 834.47,153.12 961.53,201.00 1088.59,207.05 1088.59,371.62 961.53,352.46 834.47,295.35 770.94,253.86 707.41,208.03" fill="#009E73" stroke="none" stroke-width="1.00" opacity="0.070"/>
+<polyline points="707.41,104.21 770.94,133.75 834.47,149.75 961.53,191.35 1088.59,198.95" fill="none" stroke="#CC79A7" stroke-width="2.10" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="6,4"/>
+<polyline points="707.41,106.99 770.94,137.19 834.47,153.12 961.53,201.00 1088.59,207.05" fill="none" stroke="#009E73" stroke-width="2.70" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="707.41,172.28 770.94,196.68 834.47,213.17 961.53,213.34 1088.59,214.62" fill="none" stroke="#E69F00" stroke-width="1.70" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2,3"/>
+<polyline points="707.41,208.03 770.94,253.86 834.47,295.35 961.53,352.46 1088.59,371.62" fill="none" stroke="#0072B2" stroke-width="2.70" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="707.41,97.87 713.44,109.16 701.38,109.16" fill="#CC79A7" stroke="#FFFFFF" stroke-width="1.20"/>
+<polygon points="770.94,127.41 776.97,138.70 764.91,138.70" fill="#CC79A7" stroke="#FFFFFF" stroke-width="1.20"/>
+<polygon points="834.47,143.40 840.50,154.69 828.44,154.69" fill="#CC79A7" stroke="#FFFFFF" stroke-width="1.20"/>
+<polygon points="961.53,185.00 967.56,196.29 955.50,196.29" fill="#CC79A7" stroke="#FFFFFF" stroke-width="1.20"/>
+<polygon points="1088.59,192.60 1094.62,203.90 1082.56,203.90" fill="#CC79A7" stroke="#FFFFFF" stroke-width="1.20"/>
+<circle cx="707.41" cy="106.99" r="5.20" fill="#009E73" stroke="#FFFFFF" stroke-width="1.40"/>
+<circle cx="770.94" cy="137.19" r="5.20" fill="#009E73" stroke="#FFFFFF" stroke-width="1.40"/>
+<circle cx="834.47" cy="153.12" r="5.20" fill="#009E73" stroke="#FFFFFF" stroke-width="1.40"/>
+<circle cx="961.53" cy="201.00" r="5.20" fill="#009E73" stroke="#FFFFFF" stroke-width="1.40"/>
+<circle cx="1088.59" cy="207.05" r="5.20" fill="#009E73" stroke="#FFFFFF" stroke-width="1.40"/>
+<polygon points="707.41,167.09 712.60,172.28 707.41,177.48 702.22,172.28" fill="#E69F00" stroke="#FFFFFF" stroke-width="1.00"/>
+<polygon points="770.94,191.49 776.13,196.68 770.94,201.87 765.75,196.68" fill="#E69F00" stroke="#FFFFFF" stroke-width="1.00"/>
+<polygon points="834.47,207.97 839.66,213.17 834.47,218.36 829.28,213.17" fill="#E69F00" stroke="#FFFFFF" stroke-width="1.00"/>
+<polygon points="961.53,208.14 966.72,213.34 961.53,218.53 956.34,213.34" fill="#E69F00" stroke="#FFFFFF" stroke-width="1.00"/>
+<polygon points="1088.59,209.43 1093.78,214.62 1088.59,219.82 1083.40,214.62" fill="#E69F00" stroke="#FFFFFF" stroke-width="1.00"/>
+<rect x="703.01" y="203.63" width="8.80" height="8.80" fill="#0072B2" stroke="#FFFFFF" stroke-width="1.40"/>
+<rect x="766.54" y="249.46" width="8.80" height="8.80" fill="#0072B2" stroke="#FFFFFF" stroke-width="1.40"/>
+<rect x="830.07" y="290.95" width="8.80" height="8.80" fill="#0072B2" stroke="#FFFFFF" stroke-width="1.40"/>
+<rect x="957.13" y="348.06" width="8.80" height="8.80" fill="#0072B2" stroke="#FFFFFF" stroke-width="1.40"/>
+<rect x="1084.19" y="367.22" width="8.80" height="8.80" fill="#0072B2" stroke="#FFFFFF" stroke-width="1.40"/>
+<text x="712.49" y="94.21" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.6" fill="#CC79A7" text-anchor="start" font-weight="bold">29.0</text>
+<text x="703.60" y="128.85" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.6" fill="#009E73" text-anchor="start" font-weight="bold">26.0</text>
+<text x="716.31" y="198.23" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.6" fill="#0072B2" text-anchor="start" font-weight="bold">0.490</text>
+<line x1="993.29" y1="168.13" x2="964.71" y2="194.30" stroke="#009E73" stroke-width="1.15" stroke-linecap="round" marker-end="url(#arrGreen)"/>
+<text x="1019.98" y="164.13" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.6" fill="#009E73" text-anchor="middle" font-weight="bold">Sharp −32% vs. Linear</text>
+<text x="964.71" y="233.50" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.3" fill="#9A6700" text-anchor="middle" font-weight="normal">FP16 FD floor on <tspan font-family="STIX Two Text, Times New Roman, serif" font-style="italic">E</tspan><tspan baseline-shift="sub" font-size="7.5">F</tspan> ≈ 0.38</text>
+<rect x="904.00" y="73.00" width="206.00" height="82.00" fill="#FFFFFF" stroke="#D0D5DD" stroke-width="1.00" rx="4.00" opacity="0.970"/>
+<line x1="912.00" y1="88.00" x2="932.00" y2="88.00" stroke="#CC79A7" stroke-width="1.80" stroke-linecap="round" stroke-dasharray="5,3"/>
+<polygon points="922.00,83.36 926.40,91.62 917.60,91.62" fill="#CC79A7" stroke="#FFFFFF" stroke-width="0.90"/>
+<text x="938.00" y="91.60" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.8" fill="#1A1D21" text-anchor="start" font-weight="normal">Linear UB: (1+<tspan font-family="STIX Two Text, Times New Roman, serif" font-style="italic">ω</tspan>/2)<tspan font-family="STIX Two Text, Times New Roman, serif" font-style="italic">E</tspan><tspan baseline-shift="sub" font-size="7.5">F</tspan></text>
+<line x1="912.00" y1="106.00" x2="932.00" y2="106.00" stroke="#009E73" stroke-width="2.40" stroke-linecap="round"/>
+<circle cx="922.00" cy="106.00" r="3.80" fill="#009E73" stroke="#FFFFFF" stroke-width="0.90"/>
+<text x="938.00" y="109.60" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.8" fill="#1A1D21" text-anchor="start" font-weight="normal">Sharp (Thm. 1): <tspan font-family="STIX Two Text, Times New Roman, serif" font-style="italic">c</tspan><tspan baseline-shift="sub" font-size="7.5">H</tspan>(<tspan font-family="STIX Two Text, Times New Roman, serif" font-style="italic">ω</tspan>)<tspan font-family="STIX Two Text, Times New Roman, serif" font-style="italic">E</tspan><tspan baseline-shift="sub" font-size="7.5">F</tspan></text>
+<line x1="912.00" y1="124.00" x2="932.00" y2="124.00" stroke="#E69F00" stroke-width="1.60" stroke-linecap="round" stroke-dasharray="2,2"/>
+<polygon points="922.00,119.87 926.13,124.00 922.00,128.13 917.87,124.00" fill="#E69F00" stroke="#FFFFFF" stroke-width="0.80"/>
+<text x="938.00" y="127.60" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.8" fill="#1A1D21" text-anchor="start" font-weight="normal">Chord Energy <tspan font-family="STIX Two Text, Times New Roman, serif" font-style="italic">E</tspan><tspan baseline-shift="sub" font-size="7.5">F</tspan> (FP16 FD)</text>
+<line x1="912.00" y1="142.00" x2="932.00" y2="142.00" stroke="#0072B2" stroke-width="2.40" stroke-linecap="round"/>
+<rect x="918.83" y="138.83" width="6.34" height="6.34" fill="#0072B2" stroke="#FFFFFF" stroke-width="0.90"/>
+<text x="938.00" y="145.60" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.8" fill="#1A1D21" text-anchor="start" font-weight="normal">Exact Held-Out KL (Qwen3.5)</text>
+<rect x="694.71" y="339.44" width="184.00" height="34.00" fill="#E6F4EF" stroke="#009E73" stroke-width="1.00" rx="4.00"/>
+<text x="702.71" y="353.44" font-family="Helvetica Neue, Arial, sans-serif" font-size="10.0" fill="#009E73" text-anchor="start" font-weight="bold">✓ 5/5 bit rates strictly verified</text>
+<text x="702.71" y="366.94" font-family="Helvetica Neue, Arial, sans-serif" font-size="9.2" fill="#525866" text-anchor="start" font-weight="normal">vs. Classical C<tspan baseline-shift="super" font-size="7.2">2</tspan> ball UB ≥ 10<tspan baseline-shift="super" font-size="7.2">13</tspan> (vacuous)</text>
+<line x1="682.00" y1="68.00" x2="682.00" y2="392.00" stroke="#2E3440" stroke-width="1.50" stroke-linecap="round"/>
+<line x1="682.00" y1="392.00" x2="1114.00" y2="392.00" stroke="#2E3440" stroke-width="1.50" stroke-linecap="round"/>
+<text x="898.00" y="438.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="11.8" fill="#1A1D21" text-anchor="middle" font-weight="600">Bit Rate <tspan font-family="STIX Two Text, Times New Roman, serif" font-style="italic">R</tspan> (bits / weight, all 32 MLP down-proj layers)</text>
+<text x="632.00" y="230.00" font-family="Helvetica Neue, Arial, sans-serif" font-size="12.0" fill="#1A1D21" text-anchor="middle" font-weight="600" transform="rotate(-90.0 632.00 230.00)">KL / Bound Value (nats, log scale)</text>
+</svg>

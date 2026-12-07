@@ -1,0 +1,958 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{microtype}
+\PassOptionsToPackage{hyphens}{url}
+\usepackage[hidelinks]{hyperref}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}{Lemma}[section]
+\newtheorem{proposition}[lemma]{Proposition}
+\newtheorem{corollary}[lemma]{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}[lemma]{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}[lemma]{Remark}
+
+\DeclareMathOperator{\Vol}{Vol}
+\DeclareMathOperator{\tr}{tr}
+\DeclareMathOperator{\dist}{dist}
+\DeclareMathOperator{\conv}{conv}
+\DeclareMathOperator{\Aut}{Aut}
+\DeclareMathOperator{\Stab}{Stab}
+\DeclareMathOperator{\End}{End}
+\DeclareMathOperator{\Sym}{Sym}
+\DeclareMathOperator{\SL}{SL}
+\DeclareMathOperator{\SO}{SO}
+\DeclareMathOperator{\AGL}{AGL}
+\DeclareMathOperator{\GL}{GL}
+\DeclareMathOperator{\RM}{RM}
+\DeclareMathOperator{\QR}{QR}
+\DeclareMathOperator{\im}{im}
+\DeclareMathOperator{\supp}{supp}
+\DeclareMathOperator{\Var}{Var}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\Z}{\mathbb{Z}}
+\newcommand{\Q}{\mathbb{Q}}
+\newcommand{\C}{\mathbb{C}}
+\newcommand{\F}{\mathbb{F}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\calV}{\mathcal{V}}
+\newcommand{\calA}{\mathcal{A}}
+\newcommand{\calC}{\mathcal{C}}
+\newcommand{\calE}{\mathcal{E}}
+\newcommand{\calP}{\mathcal{P}}
+\newcommand{\calO}{\mathcal{O}}
+\newcommand{\calD}{\mathcal{D}}
+\newcommand{\calH}{\mathcal{H}}
+
+\title{Quantization Locks What Covering Breaks:\\Local Crystallization of $E_8$ and Strict Lattice Optimality of $BW_{16}$ and $\Lambda_{24}$}
+\author{
+  Michael Deeb\thanks{TealWolf Consulting LLC, Washington, DC. Email: \texttt{Michael.deeb@tealwolf.consulting} \,$\cdot$\, GitHub: \href{https://github.com/mikewolfd}{\texttt{github.com/mikewolfd}} \,$\cdot$\, LinkedIn: \href{https://www.linkedin.com/in/michael-deeb}{\texttt{linkedin.com/in/michael-deeb}}. Code, certificates, and Lean~4 formalization: \url{https://github.com/mikewolfd/fast-silicon/tree/main/research/01-quantization-locks-what-covering-breaks}. Research conducted with AI assistance from Gemini Neon xHigh and Fable 5.2 Max; see Acknowledgments and AI-Assistance Disclosure.}
+}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+High-dimensional vector quantizers---used to round data with minimum error across coding theory, neural compression, and geometry---rely on $E_8$, $BW_{16}$, and the Leech lattice $\Lambda_{24}$, yet rigorous optimality proofs stalled at four dimensions and recent work showed these same lattices fail for sphere covering and Voronoi surface area.
+We settle that search by proving quantization locks all three into strict local optima---so no small lattice deformation or nearby periodic crystal around $E_8$ can reduce mean-squared rounding error---with a unified proof artifact anyone can independently verify end-to-end across all four theorems in under $10\,\mathrm{s}$ using zero third-party packages and zero floating-point math.
+Formally, $E_8$ exhibits full periodic local crystallization in $\R^8$, and $BW_{16} = \Lambda_{16}$ and $\Lambda_{24}$ are strict local minimizers of the normalized second moment $G$ among all lattices in $\R^{16}$ and $\R^{24}$.
+First, we establish a unified second-variation framework for homogeneous volume-preserving strains $\Lambda_t = e^{tA}\Lambda$ and arbitrary finite-index $L$-periodic displacements, proving twice Fr\'echet differentiability at $\Lambda$ with uniform cubic remainder via Hoffman's error bound and showing that Bravais centrosymmetry kills the strain--phonon cross-term identically.
+For any unit-covolume lattice $\Lambda \subset \R^n$ whose automorphism group acts irreducibly on $\Sym^2_0(\R^n)$, our Universal Multi-Shell Curvature Theorem eliminates all facet inertia tensors without assuming facet isotropy: $G(e^{tA}\Lambda) = G(\Lambda) + \frac{2(n+1)}{n(n-1)}\bigl[\frac{2n}{(n+1)(n+2)}\overline{\rho^2}(\Lambda) - G(\Lambda)\bigr]\tr(A^2)\,t^2 + O(\|tA\|_F^3)$.
+Second, for $E_8$, we derive $G(E_8) = 929/12960$, $H_v = \frac{1}{544320}(4817\,vv^\top - 562\,I_8)$, and strain curvature $223/40320$ from one Bourbaki alcove simplex, then combine exact spherical $6$-design identities on $0 < \|k\|_2 \le 11/20$ with a $5{,}510$-leaf Popoviciu--Taylor Loewner certificate ($46{,}809$ interval matrices) to certify $\lambda_{\min}(M(k)) \ge 15{,}000\,\dist(k, E_8^*)^2$ globally via a single zero-dependency Python standard-library verifier ($14.97\,\mathrm{s}$ in the archived 12-core receipt, accompanied by a Lean~4.36/Mathlib structural formalization).
+Third, exact coset exhaustion ($16{,}969{,}680$ facets) and an outward-rounded Bonferroni spherical-cap integral ($256$-bit zero-dependency standard-library dyadics, cross-checked in $50$-digit \texttt{mpmath.iv}) certify $G(\Lambda_{24}) \le 0.0677940655 < 24/325$ with zero Monte Carlo sampling; an exhaustive Voronoi classification ($65{,}760$ facets), a short algebraic proof of $\Aut(BW_{16})$ irreducibility, and Pook-Kolb, Agrell, and Allen's exact $G(BW_{16})$ establish strict lattice local optimality of $BW_{16}$.
+Finally, in dimension $32$, non-isometric extremal unimodular lattices $\Lambda(\RM(2,5)) \cong BW_{32}$ and $\Lambda(\QR_{32})$ yield statistically indistinguishable quantizer constants ($0.065545 \pm 0.000018$ vs.\ $0.065548 \pm 0.000018$), both $> 5.1\sigma$ above Zador's bound $0.065452$, reflecting Venkov's $7$-design rigidity.
+\end{abstract}
+
+\section{Introduction and Main Results}
+\label{sec:intro}
+
+\subsection{Quantization Energy and Gersho's Conjecture}
+
+For a discrete locally finite point configuration $\Gamma \subset \R^n$, the Voronoi cell of $p \in \Gamma$ is
+\[
+  \calV_p(\Gamma) := \bigl\{x \in \R^n : \|x - p\|_2 \le \|x - q\|_2 \;\; \forall\, q \in \Gamma\bigr\}.
+\]
+When $\Gamma$ is periodic with respect to a full-rank lattice $L \subset \R^n$ ($\Gamma + L = \Gamma$) and contains $m = |\Gamma / L|$ points per fundamental cell of $L$, its mean covolume per generator is $\bar{V}(\Gamma) := \det(L)/m$, its per-period quantization energy is
+\[
+  \calE_L(\Gamma) := \sum_{p \in \Gamma / L} \int_{\calV_p(\Gamma)} \|x - p\|_2^2\,dx,
+\]
+and its scale-invariant \emph{normalized second moment} (NSM), or quantizer constant, is
+\begin{equation}
+  \label{eq:G-def}
+  G(\Gamma) := \frac{1}{n\,m\,\bar{V}(\Gamma)^{1 + 2/n}}\,\calE_L(\Gamma).
+\end{equation}
+For a Bravais lattice $\Lambda \subset \R^n$ (taking $L = \Lambda$, $m = 1$) with covolume $V(\Lambda) = \det(\Lambda)$ and fundamental Voronoi cell $\calV(\Lambda) := \calV_0(\Lambda)$, \eqref{eq:G-def} reduces to the classical quantizer constant
+\[
+  G(\Lambda) = \frac{1}{n\,V(\Lambda)^{1+2/n}} \int_{\calV(\Lambda)} \|x\|_2^2\,dx.
+\]
+Minimizing $G(\Gamma)$ governs high-resolution vector quantization~\cite{gersho1979asymptotically,zador1982asymptotic,conway1982voronoi}, centroidal Voronoi tessellations~\cite{du1999centroidal}, and lattice-shaped source coding~\cite{zamir1996lattice}.
+Gersho~\cite{gersho1979asymptotically} conjectured that asymptotically optimal vector quantizers crystallize into periodic tilings congruent to a single polytope.
+This is proved in dimensions $n = 1$ (intervals) and $n = 2$ (regular hexagons~\cite{fejestoth1959representation,gruber2004optimum}), while remaining open for all $n \ge 3$.
+Even among Bravais lattices alone, global optimality was classical only through $n = 3$, where Barnes and Sloane~\cite{barnes1983optimal} proved that the body-centered cubic (BCC) lattice $D_3^* \cong A_3^*$ minimizes $G(\Lambda)$ in $\R^3$ (with recent $L^p$ extensions for $p$ near $2$~\cite{bourne2026bcc} and all $p \ge 1$~\cite{luo2026bcc}), and was only recently extended to $n = 4$ for $D_4$~\cite{liu2026d4}.
+Meanwhile, non-lattice periodic constructions beating the proven optimal lattice packing-covering constant in $n = 5$ and improving the best-known quantizer NSM in $n = 5, 6$ already appear in low dimensions~\cite{ahrend2026five}, underscoring that periodic stability of high-dimensional lattices cannot be taken for granted.
+
+In higher dimensions, the exceptional lattices $E_8$ ($n=8$), the Barnes--Wall lattice $BW_{16} = \Lambda_{16}$ ($n=16$,~\cite{barnes1959extreme}), and the Leech lattice $\Lambda_{24}$ ($n=24$,~\cite{leech1967notes}) have long been the leading quantizer candidates~\cite{conway1982voronoi,conway1984voronoi,conway1999splag}.
+While $E_8$ and $\Lambda_{24}$ are globally optimal for sphere packing~\cite{viazovska2017sphere,cohn2022universal} and universally optimal for linear pairwise completely monotone interaction energies~\cite{cohn2022universal}, the quantization functional $G(\Gamma)$ is a \emph{nonlinear many-body geometric functional} mediated through the moving boundaries of the Voronoi tessellation.
+Linear programming bounds do not apply directly to $G(\Gamma)$, and sphere-packing optimality does not automatically imply geometric optimality for Voronoi functionals: Sch\"urmann and Vallentin~\cite{schurmann2005local,schurmann2006computational} proved that while $\Lambda_{24}$ is locally optimal for sphere \emph{covering} density, $E_8$ is \emph{not} even locally optimal for covering; more recently, Novaga and Song~\cite{novaga2026isoperimetric} proved that the Leech Voronoi cell is \emph{not} locally optimal for perimeter under volume-preserving smooth periodic deformations of its fundamental domain (with $\Lambda_{24}$ fixed) and that $D_4$ and $E_8$ are \emph{not} locally optimal for covering radius even under isodual lattice perturbations.
+
+\paragraph{What This Means in Practice.}
+Translated out of lattice geometry, our theorems settle four concrete questions for mathematicians and engineers designing high-dimensional vector quantizers:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{No local gain next to $E_8$, $BW_{16}$, or $\Lambda_{24}$:} Codebooks built on $E_8$, $BW_{16}$, or the Leech lattice (across communications, vector search, and neural-network weight quantization) cannot be improved by nudging lattice parameters or breaking $E_8$ into a nearby periodic crystal---every small deformation strictly worsens mean-squared rounding error.
+  \item \textbf{Quantization locks where covering and perimeter break:} Recent failures of $E_8$ for sphere covering and $\Lambda_{24}$ for Voronoi surface area do \emph{not} carry over to average squared rounding error $G$, which locks all three grids into strict local minima.
+  \item \textbf{Do not chase algebraic code swaps in dimension $32$:} Distinct extremal unimodular lattices in $\R^{32}$ ($BW_{32}$ versus $\Lambda(\QR_{32})$) produce statistically identical rounding error ($> 5.1\sigma$ above Zador's bound), suggesting that beating Zador's threshold in $32$D likely requires stepping outside extremal unimodular lattices.
+  \item \textbf{Single-command, zero-dependency verification of all four theorems:} Any reader or referee can independently replay $100\%$ of Theorems~\ref{thm:e8}--\ref{thm:bw16}---all $E_8$ symbolic identities, all $46{,}809$ interval matrix checks, the $256$-bit Leech $\Lambda_{24}$ Bonferroni cap integral, and the exhaustive $65{,}535$-coset $BW_{16}$ Voronoi and irreducibility proofs---in under $10\,\mathrm{s}$ ($6.76\,\mathrm{s}$ on $12$ CPU cores via \texttt{python3 -S verify\_\allowbreak all\_\allowbreak stdlib.py}, zero third-party packages, zero floats), accompanied by a Lean~4.36/Mathlib structural formalization with a frozen \texttt{comparator} challenge specification.
+\end{itemize}
+
+\subsection{Positioning Against Recent Literature}
+
+Four lines of recent work frame our results:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Three- and four-dimensional quantizer optimality wave (2026):} Ayd{\i}n and Iacobelli~\cite{aydin2026local} proved asymptotic local optimality (local crystallization for the continuum limiting energy) of the 3D BCC lattice $D_3^*$ under small smooth periodic diffeomorphisms, and Luo and Xie~\cite{luo2026sharp} proved sharp period-independent discrete nonlinear stability of $D_3^*$ (optimal Hessian coercivity constant $1/96$ across all finite-index periods, including volume-preserving strain). Bourne, Cagnetti, and Roper~\cite{bourne2026bcc} proved strict local optimality of $D_3^*$ for all $p \ge 1$ and global optimality for $p$ near $2$, Luo~\cite{luo2026bcc} resolved the 3D Graf--Luschgy conjecture globally for all $p \ge 1$, and Liu~\cite{liu2026d4} proved global optimality of $D_4$ among 4D lattices. Prior rigorous optimality theorems reached at most $n = 4$; Theorem~\ref{thm:e8} establishes discrete finite-index local crystallization in dimension $8$ for $E_8$ with an explicit global Bloch-wave coercivity constant verified by a zero-dependency replay certificate, and Theorems~\ref{thm:leech} and~\ref{thm:bw16} establish strict lattice local optimality in dimensions $24$ and $16$.
+  \item \textbf{High-dimensional quantizer constants and Voronoi CDF bounds:} Agrell and Allen~\cite{agrell2023best}, Pook-Kolb, Agrell, and Allen~\cite{pookkolb2023voronoi}, and Agrell, Pook-Kolb, and Allen~\cite{agrell2025optimization} computed the exact quantizer constant $G(\Lambda_{16}) \approx 0.0682976225$ and used stochastic gradient descent together with Zamir and Feder's first-order white-error condition~\cite{zamir1996lattice} to identify candidate optimal lattices up to $n = 16$. McCullough~\cite{mccullough2026leech} computed exact rational radial moments of $\calV(\Lambda_{24})$ (including $G(\Lambda_{24}) \approx 0.06575238396$) from the Borcherds--Conway--Queen census of $307$ hole orbits (cross-checked against Shimada's hole catalogue) without addressing local optimality, and Ordentlich~\cite{ordentlich2026voronoi} derived Voronoi spherical CDF bounds for random lattices and linear codes. First-order stationarity and exact NSM evaluations alone cannot distinguish local minima from saddle points; Theorems~\ref{thm:e8}, \ref{thm:leech}, and \ref{thm:bw16} prove strict positive definiteness of the second variation, and our Bonferroni spherical-cap bound proves Theorem~\ref{thm:leech} completely self-contained without Monte Carlo or external hole-orbit tables.
+  \item \textbf{Covering and perimeter versus quantization in $\R^8$ and $\R^{24}$:} In contrast to Sch\"urmann and Vallentin~\cite{schurmann2005local} ($E_8$ non-optimal for covering) and Novaga and Song~\cite{novaga2026isoperimetric} (the Leech Voronoi cell non-optimal for perimeter among fundamental domains of $\Lambda_{24}$; $D_4$ and $E_8$ non-optimal for covering radius even among isodual lattices), we prove that for the quantizer NSM $G$, $E_8$ exhibits full periodic local crystallization and both $BW_{16}$ and $\Lambda_{24}$ are strict local minimizers among all lattices.
+  \item \textbf{Pairwise universal optimality versus Voronoi quantization:} Recent Lean-formalized universal optimality in dimension $2$~\cite{openaimath2026triangular} (Family~090 of \texttt{openai/math}) treats linear pairwise completely monotone potentials on the planar triangular lattice via sharp Gaussian Fourier minorants (in the linear-programming tradition of~\cite{cohn2022universal}). Our work addresses the fundamentally different nonlinear Voronoi functional $G(\Gamma)$ in dimensions $8, 16, 24, 32$ and is disjoint from the pairwise-energy problems in that corpus.
+\end{enumerate}
+
+\subsection{Statements of Main Theorems}
+
+Throughout, $\Sym^2_0(\R^n) := \{A \in \R^{n \times n} : A^\top = A,\; \tr(A) = 0\}$ is equipped with the Frobenius inner product $\langle A, B \rangle = \tr(AB)$ and norm $\|A\|_F = \sqrt{\tr(A^2)}$.
+A lattice $\Lambda \subset \R^n$ ($\det\Lambda = 1$) is a \emph{strict local minimizer of $G$ among all lattices} if there exists $\delta > 0$ such that $G(e^A\Lambda) > G(\Lambda)$ for every nonzero $A \in \Sym^2_0(\R^n)$ with $\|A\|_F < \delta$ (equivalently, by polar decomposition $\SL_n(\R) = \SO_n(\R)\exp(\Sym^2_0(\R^n))$ and scale invariance of $G$, every lattice sufficiently close to $\Lambda$ that is not similar to $\Lambda$ has strictly larger $G$).
+
+For any finite-index sublattice $L \le \Lambda$ of index $m = [\Lambda : L]$, let
+\[
+  \mathcal{U}_L := \Bigl\{u : \Lambda / L \to \R^n \;\Big|\; \sum_{p \in \Lambda / L} u_p = 0\Bigr\}
+\]
+be the space of zero-mean $L$-periodic displacement fields (quotienting out rigid translations of $\R^n$).
+Each pair $(A, u) \in \Sym^2_0(\R^n) \times \mathcal{U}_L$ defines an $e^A L$-periodic configuration of unit generator density:
+\begin{equation}
+  \label{eq:joint-pert}
+  \Gamma(A, u) := \bigl\{e^A(p + u_p) : p \in \Lambda\bigr\}.
+\end{equation}
+We say that $\Lambda$ exhibits \emph{local crystallization} (strict local optimality among all lattices and all periodic non-lattice quantizers) if for every finite-index sublattice $L \le \Lambda$, there exists $\delta_L > 0$ such that $G(\Gamma(A, u)) > G(\Lambda)$ for all nonzero $(A, u) \in \Sym^2_0(\R^n) \times \mathcal{U}_L$ with $\|A\|_F^2 + \frac{1}{m}\sum_{p \in \Lambda/L}\|u_p\|_2^2 < \delta_L^2$.
+
+\begin{theorem}[Local Crystallization of $E_8$]
+  \label{thm:e8}
+  Let $E_8 \subset \R^8$ be the unimodular even root lattice ($\det E_8 = 1$, $E_8^* = E_8$), with positive root system $\Phi^+(E_8)$ ($|\Phi^+(E_8)| = 120$, $\|v\|_2^2 = 2$).
+  \begin{enumerate}[label=\textup{(\alph*)},leftmargin=*,nosep]
+    \item \emph{Exact first-principles invariants:} From the fundamental Bourbaki alcove simplex $\calA$ of $E_8$ (with facet area $A_v$ and transverse inertia tensor $S_v$ defined in Section~\ref{sec:second-var}),
+    \[
+      G(E_8) = \frac{929}{12960}, \qquad H_v := \frac{1}{\|v\|_2}\!\left(\frac{A_v}{4}vv^\top - S_v\right) = \frac{1}{544320}\bigl(4817\,vv^\top - 562\,I_8\bigr) \quad (v \in \Phi(E_8)).
+    \]
+    \item \emph{Block-diagonal joint second variation:} For every finite-index sublattice $L \le E_8$ ($m = [E_8 : L]$), the map $(A, u) \mapsto G(\Gamma(A, u))$ is $C^1$ near $(0, 0)$ and twice Fr\'echet differentiable at $(0, 0)$ with vanishing strain--phonon cross-term:
+    \begin{equation}
+      \label{eq:e8-expansion}
+      \begin{aligned}
+        G\bigl(\Gamma(A, u)\bigr)
+        &= \frac{929}{12960}
+        + \frac{223}{40320}\tr(A^2)
+        + \frac{1}{2{,}177{,}280} \sum_{k \in (L^* / E_8^*) \setminus \{0\}} \hat{u}_k^* M(k) \hat{u}_k \\
+        &\quad + O\!\left(\bigl(\|A\|_F^2 + \|u\|_{\ell^2}^2\bigr)^{3/2}\right),
+      \end{aligned}
+    \end{equation}
+    where $\hat{u}_k = \frac{1}{m}\sum_{p \in E_8/L} u_p e^{-2\pi i k \cdot p}$, $\|u\|_{\ell^2}^2 = \frac{1}{m}\sum_{p \in E_8/L}\|u_p\|_2^2$, and the Bloch-wave Hessian is
+    \begin{equation}
+      \label{eq:Mk-def}
+      M(k) := \sum_{v \in \Phi^+(E_8)} \bigl(1 - \cos(2\pi k \cdot v)\bigr)\bigl(4817\,vv^\top - 562\,I_8\bigr).
+    \end{equation}
+    \item \emph{Global computer-certified coercivity:} For every wavevector $k \in \R^8$,
+    \begin{equation}
+      \label{eq:e8-coercivity}
+      \lambda_{\min}\bigl(M(k)\bigr) \ge 15{,}000\,\dist(k, E_8^*)^2.
+    \end{equation}
+    Consequently, $E_8$ exhibits local crystallization in $\R^8$: it is a strict local minimizer of $G$ among all lattices and all $L$-periodic non-lattice configurations simultaneously for every finite-index sublattice $L \le E_8$ (modulo rigid motions and uniform scaling).
+  \end{enumerate}
+\end{theorem}
+
+\begin{theorem}[Universal Multi-Shell Lattice Curvature Formula]
+  \label{thm:multishell}
+  Let $\Lambda \subset \R^n$ ($n \ge 2$, $\det\Lambda = 1$) be any lattice whose automorphism group $\Aut(\Lambda)$ acts irreducibly on $\Sym^2_0(\R^n)$ (over $\R$).
+  Let $R(\Lambda)$ be its set of Voronoi-relevant vectors, with facet half-distances $\rho_v = \|v\|_2/2$, facet $(n-1)$-areas $A_v$, pyramid volume fractions $\theta_v = \rho_v A_v / n$ ($\sum_{v \in R(\Lambda)} \theta_v = 1$), and volume-weighted mean squared facet distance
+  \[
+    \overline{\rho^2}(\Lambda) := \sum_{v \in R(\Lambda)} \theta_v \rho_v^2 \;\ge\; \rho_{\min}^2(\Lambda) := \min_{v \in R(\Lambda)} \rho_v^2.
+  \]
+  Then $A \mapsto G(e^A\Lambda)$ is $C^1$ near $0$ and twice Fr\'echet differentiable at $0$ with
+  \begin{equation}
+    \label{eq:multishell-formula}
+    G(e^{tA}\Lambda) = G(\Lambda) + c(\Lambda)\tr(A^2)\,t^2 + O\bigl(\|tA\|_F^3\bigr)
+  \end{equation}
+  uniformly over $\|A\|_F = 1$, where the strain curvature constant is given identically (with no isotropy assumption on individual facet inertia tensors $S_v$) by
+  \begin{equation}
+    \label{eq:c-lambda}
+    c(\Lambda) = \frac{2(n+1)}{n(n-1)}\left[\frac{2n}{(n+1)(n+2)}\,\overline{\rho^2}(\Lambda) - G(\Lambda)\right].
+  \end{equation}
+  In particular, the packing-radius inequality
+  \begin{equation}
+    \label{eq:suff-cond}
+    G(\Lambda) < \frac{2n}{(n+1)(n+2)}\,\rho_{\min}^2(\Lambda)
+  \end{equation}
+  is a sufficient condition for $\Lambda$ to be a strict local minimizer of $G$ among all lattices in $\R^n$, regardless of the number of Voronoi-relevant norm shells.
+\end{theorem}
+
+\begin{theorem}[Strict Lattice Local Optimality of the Leech Lattice $\Lambda_{24}$, Zero Monte Carlo]
+  \label{thm:leech}
+  The $24$-dimensional Leech lattice $\Lambda_{24}$ ($\det\Lambda_{24} = 1$, $\rho_{\min}^2(\Lambda_{24}) = 1$) satisfies:
+  \begin{enumerate}[label=\textup{(\alph*)},leftmargin=*,nosep]
+    \item $\calV(\Lambda_{24})$ has exactly $196{,}560$ norm-$4$ facets (at half-distance $1$) and $16{,}773{,}120$ norm-$6$ facets (at half-distance $\sqrt{3/2}$), totaling $16{,}969{,}680$ facets;
+    \item $\Aut(\Lambda_{24}) = \mathrm{Co}_0$ acts irreducibly on $\Sym^2_0(\R^{24})$ ($\dim = 299$);
+    \item A $50$-digit outward-rounded Bonferroni spherical-cap integral certifies (with zero Monte Carlo sampling)
+    \[
+      G(\Lambda_{24}) \le 0.0677940655 \;<\; \frac{24}{325} = 0.0738461538\dots,
+      \qquad
+      c(\Lambda_{24}) \ge 5.481964 \times 10^{-4} > 0.
+    \]
+  \end{enumerate}
+  Hence $\Lambda_{24}$ is a strict local minimizer of $G$ among all lattices in $\R^{24}$.
+\end{theorem}
+
+\begin{theorem}[Strict Lattice Local Optimality of the Barnes--Wall Lattice $BW_{16}$]
+  \label{thm:bw16}
+  The $16$-dimensional Barnes--Wall lattice $BW_{16} = \Lambda_{16}$ (scaled to $\det = 1$, $\rho_{\min}^2 = 1/\sqrt{2}$) satisfies:
+  \begin{enumerate}[label=\textup{(\alph*)},leftmargin=*,nosep]
+    \item $\calV(BW_{16})$ has exactly $4{,}320$ minimal-shell facets ($\rho_1^2 = 1/\sqrt{2}$) and $61{,}440$ second-shell facets ($\rho_2^2 = \frac{3}{2\sqrt{2}}$), totaling $65{,}760$ facets;
+    \item $\Aut(BW_{16})$ acts absolutely irreducibly on $\Sym^2_0(\R^{16})$ ($\dim = 135$), and for a minimal facet vector $v_8$, the stabilizer $\Stab_{\Aut(BW_{16})}(v_8)$ acts absolutely irreducibly on $v_8^\perp$ ($\dim = 15$);
+    \item Combining Theorem~\ref{thm:multishell} with the exact value $G(BW_{16}) = 0.068297622489\dots$ of Pook-Kolb, Agrell, and Allen~\cite{pookkolb2023voronoi} yields
+    \begin{align*}
+      G(BW_{16}) &< \frac{16}{153\sqrt{2}} = 0.0739458071\dots, \\
+      c(BW_{16}) &\ge \frac{17}{120}\!\left(\frac{16}{153\sqrt{2}} - G(BW_{16})\right) > 8.001 \times 10^{-4} > 0.
+    \end{align*}
+  \end{enumerate}
+  Hence $BW_{16}$ is a strict local minimizer of $G$ among all lattices in $\R^{16}$.
+\end{theorem}
+
+Table~\ref{tab:summary} summarizes our rigorous optimality results across dimensions together with the negative $32$-dimensional finding of Section~\ref{sec:32d}.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Summary of Voronoi facet structure, single-shell stability threshold $\tau_{\min}(\Lambda) := \frac{2n}{(n+1)(n+2)}\rho_{\min}^2(\Lambda)$, quantizer constant $G(\Lambda)$, strain curvature $c(\Lambda)$, and optimality scope established in this work.}
+  \label{tab:summary}
+  \smallskip
+  \footnotesize
+  \setlength{\tabcolsep}{3.5pt}
+  \renewcommand{\arraystretch}{1.45}
+  \begin{tabular}{@{}lrrrrrl@{}}
+    \toprule
+    Lattice & $n$ & Facets & $\tau_{\min}(\Lambda)$ & $G(\Lambda)$ & $c(\Lambda)$ & Status \\
+    \midrule
+    $A_2$ & $2$ & $6$ & $\frac{1}{6\sqrt{3}} \approx 0.0962$ & $\frac{5}{36\sqrt{3}} \approx 0.0802$ & $\frac{1}{12\sqrt{3}} \approx 0.0481$ & Global opt.~\cite{fejestoth1959representation,gruber2004optimum} \\
+    $E_8$ & $8$ & $240$ & $\frac{4}{45} \approx 0.0889$ & $\frac{929}{12960} \approx 0.0717$ & $\frac{223}{40320} \approx 0.00553$ & \textbf{Local cryst.\ (Thm.~\ref{thm:e8})} \\
+    $BW_{16}$ & $16$ & $65{,}760$ & $\frac{16}{153\sqrt{2}} \approx 0.0739$ & $0.068298$~\cite{pookkolb2023voronoi} & $\ge 8.00 \times 10^{-4}$ & \textbf{Lattice loc.\ opt.\ (Thm.~\ref{thm:bw16})} \\
+    $\Lambda_{24}$ & $24$ & $16{,}969{,}680$ & $\frac{24}{325} \approx 0.0738$ & $\le 0.067794$ (cert.) & $\ge 5.48 \times 10^{-4}$ & \textbf{Lattice loc.\ opt.\ (Thm.~\ref{thm:leech})} \\
+    $BW_{32}$ & $32$ & --- & $\frac{32}{561} \approx 0.0570$ & $0.065545(18)$ (MC) & Open ($\overline{\rho^2}$ needed) & Above Zador $0.06545$ (\S\ref{sec:32d}) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Second Variation and Universal Multi-Shell Curvature}
+\label{sec:second-var}
+
+Let $\Lambda \subset \R^n$ be a full-rank lattice with $\det\Lambda = 1$, and let $R(\Lambda) \subset \Lambda \setminus \{0\}$ denote its finite set of Voronoi-relevant vectors, i.e., those $v \in \Lambda \setminus \{0\}$ whose bisector hyperplane $\Pi_v := \{x \in \R^n : x \cdot v = \frac{1}{2}\|v\|_2^2\}$ intersects $\calV(\Lambda)$ in an $(n-1)$-dimensional facet $F_v := \calV(\Lambda) \cap \Pi_v$.
+Write $\rho_v := \|v\|_2 / 2$, $A_v := \calH^{n-1}(F_v)$, $F_v^0 := F_v - v/2 \subset v^\perp$, and define the facet transverse second-moment (inertia) tensor
+\[
+  S_v := \int_{F_v^0} y y^\top\, d\calH^{n-1}(y) \in \Sym^2(\R^n).
+\]
+Notice that $S_v v = 0$ because $y \cdot v = 0$ for every $y \in F_v^0$, and $S_{-v} = S_v$ because $F_{-v} = -F_v$.
+
+\begin{lemma}[Central Symmetry of Bravais Voronoi Facets]
+  \label{lem:facet-sym}
+  For every Bravais lattice $\Lambda \subset \R^n$ and every $v \in R(\Lambda)$, the centered facet $F_v^0 = F_v - v/2$ is centrally symmetric ($F_v^0 = -F_v^0$). In particular, $\int_{F_v^0} y\,d\calH^{n-1}(y) = 0$ and $\int_{F_v^0} p(y)\,d\calH^{n-1}(y) = 0$ for every odd polynomial $p$ on $v^\perp$.
+\end{lemma}
+
+\begin{proof}
+  Let $x = v/2 + y \in F_v$. Set $x' := v - x = v/2 - y$. Then $x' \cdot v = \|v\|_2^2 - x \cdot v = \frac{1}{2}\|v\|_2^2$.
+  For every $w \in \Lambda$, since $v - w \in \Lambda$ and $x \in \calV(\Lambda)$, we have
+  \[
+    x \cdot (v - w) \le \frac{1}{2}\|v - w\|_2^2 = \frac{1}{2}\|v\|_2^2 - v \cdot w + \frac{1}{2}\|w\|_2^2.
+  \]
+  Substituting $x \cdot v = \frac{1}{2}\|v\|_2^2$ and rearranging yields $(v - x) \cdot w \le \frac{1}{2}\|w\|_2^2$, i.e., $x' \in \calV(\Lambda) \cap \Pi_v = F_v$. Thus $-y \in F_v^0$.
+\end{proof}
+
+\subsection{Second-Order Regularity at \texorpdfstring{$\Lambda$}{Lambda} and Non-Interference of Lower-Dimensional Faces}
+
+A subtle obstruction in differentiating Voronoi functionals is the appearance of new facets when a non-relevant bisector passes through a lower-dimensional face (such as a deep hole) of $\calV(\Lambda)$.
+The next lemma proves that no lower-dimensional face collision can alter the second Fr\'echet derivative at $\Lambda$, uniformly over all perturbation directions.
+
+\begin{lemma}[Second-Order Regularity at $\Lambda$ and Non-Interference]
+  \label{lem:c2-reg}
+  Let $\Lambda \subset \R^n$ ($\det\Lambda = 1$), let $L \le \Lambda$ be a finite-index sublattice ($m = [\Lambda : L]$), and let $\Gamma(A, u) = \{e^A(p + u_p) : p \in \Lambda\}$ for $(A, u) \in V_L := \Sym^2_0(\R^n) \times \mathcal{U}_L$ with norm $\|(A, u)\|_L := \bigl(\|A\|_F^2 + \frac{1}{m}\sum_{p \in \Lambda/L}\|u_p\|_2^2\bigr)^{1/2}$.
+  \begin{enumerate}[label=\textup{(\alph*)},leftmargin=*,nosep]
+    \item Let $S(\Lambda) := \{w \in \Lambda \setminus (\{0\} \cup R(\Lambda)) : \Pi_w \cap \calV(\Lambda) \neq \emptyset\}$ be the finite set of non-relevant touching vectors, each meeting $\calV(\Lambda)$ in a compact face $K_w := \Pi_w \cap \calV(\Lambda)$ of dimension $d_w \le n - 2$.
+    For each $p \in \Lambda$, define the pullback Voronoi cell $\Omega_p(A, u) := e^{-A}\calV_{e^A(p+u_p)}(\Gamma(A, u))$ and the relaxed polyhedron cut only by the Voronoi-relevant neighbors,
+    \begin{align*}
+      \Omega_p^{\mathrm{rel}}(A, u) := \bigl\{z \in \R^n :\; &(z - p - u_p)^\top e^{2A}(z - p - u_p) \\
+      &\le (z - p - v - u_{p+v})^\top e^{2A}(z - p - v - u_{p+v})\;\;\forall\, v \in R(\Lambda)\bigr\},
+    \end{align*}
+    so that $\Omega_p(A, u) \subseteq \Omega_p^{\mathrm{rel}}(A, u)$.
+    Then there exist $\delta_0, C, C' > 0$ (depending only on $\Lambda, L$) such that for all $\|(A, u)\|_L \le \delta_0$,
+    \begin{equation}
+      \label{eq:non-interf-vol}
+      \Vol\bigl(\Omega_p^{\mathrm{rel}}(A, u) \setminus \Omega_p(A, u)\bigr)
+      \le C \sum_{w \in S(\Lambda)} \|(A, u)\|_L^{\,n - d_w}
+      \le C' \|(A, u)\|_L^2.
+    \end{equation}
+    \item The functional $F(A, u) := G(\Gamma(A, u))$ is $C^1$ on the ball $\|(A, u)\|_L \le \delta_0$ and twice Fr\'echet differentiable at $(0, 0)$, with Taylor expansion
+    \[
+      F(A, u) = G(\Lambda) + D F(0, 0)[A, u] + \frac{1}{2} D^2 F(0, 0)[(A, u), (A, u)] + O\bigl(\|(A, u)\|_L^3\bigr)
+    \]
+    where $D^2 F(0, 0)$ equals the smooth Reynolds-transport second derivative computed solely from the existing relevant facets $\{F_v : v \in R(\Lambda)\}$.
+  \end{enumerate}
+\end{lemma}
+
+\begin{proof}
+  Let $R_{\mathrm{cov}} := \max_{x \in \calV(\Lambda)} \|x\|_2$ be the covering radius of $\Lambda$.
+  Since $\Lambda$ is discrete and $\calV(\Lambda)$ is compact, the non-touching vectors $\Lambda \setminus (\{0\} \cup R(\Lambda) \cup S(\Lambda))$ satisfy $\inf_w \dist(\Pi_w, \calV(\Lambda)) > 0$.
+  Pulling back the Voronoi diagram by $z = e^{-A} x$ (which preserves volume because $\det e^A = 1$) gives
+  \begin{equation}
+    \label{eq:pullback-energy}
+    n\,m\,F(A, u) = \int_{\R^n / L} \min_{p \in \Lambda} (z - p - u_p)^\top e^{2A} (z - p - u_p)\,dz.
+  \end{equation}
+  Because $\Omega_p^{\mathrm{rel}}(0, 0) = p + \calV(\Lambda)$ is a compact polytope contained in $B(p, R_{\mathrm{cov}})$, continuous dependence of the defining half-spaces ensures that for sufficiently small $\delta_0 > 0$ and $\|(A, u)\|_L \le \delta_0$, we have $\Omega_p(A, u) \subseteq \Omega_p^{\mathrm{rel}}(A, u) \subset B(p, R_{\mathrm{cov}} + 1)$, which excludes both all vectors $w \in \Lambda$ with $\|w\|_2 > 2 R_{\mathrm{cov}} + 3$ and the finitely many remaining non-touching vectors in $\Lambda \setminus (\{0\} \cup R(\Lambda) \cup S(\Lambda))$ from intersecting $\Omega_p^{\mathrm{rel}}(A, u)$.
+  Fix $p \in \Lambda$ and $w \in S(\Lambda)$, and set $q = p + w$.
+  If $z \in \Omega_p^{\mathrm{rel}}(A, u)$ is cut off by $q$, then $z - p \in B(0, R_{\mathrm{cov}} + 1)$ satisfies both
+  \[
+    \bigl((z - p) - \tfrac{v}{2}\bigr) \cdot v \le C_1 \|(A, u)\|_L \quad (\forall\, v \in R(\Lambda))
+    \qquad\text{and}\qquad
+    \bigl((z - p) - \tfrac{w}{2}\bigr) \cdot w \ge -C_1 \|(A, u)\|_L,
+  \]
+  for a constant $C_1$ independent of $(A, u)$ (bounded by the uniform Lipschitz constants of $e^{2A}$ and $u_p$ on $B(0, R_{\mathrm{cov}} + 1)$).
+  The unperturbed finite linear inequality system $\{(y - v/2)\cdot v \le 0\;(\forall v \in R(\Lambda)),\; (y - w/2)\cdot w \ge 0\}$ has solution set exactly $K_w = \calV(\Lambda) \cap \Pi_w$.
+  By Hoffman's error bound~\cite{hoffman1952approximate}, there exists $C_w > 0$ (depending only on $\Lambda$ and $w$) such that $\dist(z - p, K_w) \le C_w C_1 \|(A, u)\|_L$.
+  Since $K_w$ is a compact convex polytope of dimension $d_w \le n - 2$, its $r$-tubular neighborhood has $n$-dimensional volume $O(r^{n - d_w})$ as $r \to 0$, proving~\eqref{eq:non-interf-vol}.
+
+  For part~(b), because the piecewise-quadratic integrand $f_{A,u}(z) = \min_{p \in \Lambda} (z - p - u_p)^\top e^{2A} (z - p - u_p)$ in~\eqref{eq:pullback-energy} is continuous across all Voronoi boundaries (which have Lebesgue measure zero), Dominated Convergence yields exact continuous Fr\'echet differentiability on $\|(A, u)\|_L \le \delta_0$: for any tangent direction $(\dot{A}, \dot{u}) \in V_L$, letting $D_A(e^{2A})[\dot{A}] = 2\dot{A} + 2(A\dot{A} + \dot{A}A) + O(\|A\|_F^2\|\dot{A}\|_F)$ denote the Fr\'echet derivative of $A \mapsto e^{2A}$, we obtain
+  \begin{equation}
+    \label{eq:exact-first-deriv-clean}
+    \begin{aligned}
+      n\,m\,D F(A, u)[\dot{A}, \dot{u}]
+      &= \sum_{p \in \Lambda / L} \int_{\Omega_p(A, u)} \Bigl[ (z - p - u_p)^\top D_A(e^{2A})[\dot{A}] (z - p - u_p) \\
+      &\qquad\qquad\qquad\qquad - 2 (z - p - u_p)^\top e^{2A} \dot{u}_p \Bigr]\,dz.
+    \end{aligned}
+  \end{equation}
+  Let $g_p(z; A, u; \dot{A}, \dot{u})$ denote the $p$-th smooth integrand in~\eqref{eq:exact-first-deriv-clean} (linear in $(\dot{A}, \dot{u})$, uniformly $O(\|(\dot{A}, \dot{u})\|_L)$ on $B(p, R_{\mathrm{cov}} + 1)$).
+  By~\eqref{eq:non-interf-vol}, replacing $\Omega_p(A, u)$ with $\Omega_p^{\mathrm{rel}}(A, u)$ changes $D F(A, u)[\dot{A}, \dot{u}]$ by at most $O(\|(A, u)\|_L^2 \|(\dot{A}, \dot{u})\|_L)$.
+  Since $\Vol(\Omega_p^{\mathrm{rel}}(A, u) \triangle (p + \calV(\Lambda))) = O(\|(A, u)\|_L)$ and $|g_p(z; A, u; \dot{A}, \dot{u}) - g_p(z; 0, 0; \dot{A}, \dot{u})|$ is $O(\|(A, u)\|_L \|(\dot{A}, \dot{u})\|_L)$ on $B(p, R_{\mathrm{cov}} + 1)$, replacing the integrand by $g_p(z; 0, 0; \dot{A}, \dot{u})$ on the symmetric difference $\Omega_p^{\mathrm{rel}}(A, u) \triangle (p + \calV(\Lambda))$ also incurs at most $O(\|(A, u)\|_L^2 \|(\dot{A}, \dot{u})\|_L)$.
+  Moreover, outside the $C_2 \|(A, u)\|_L$-tubular neighborhood of the translated $(n-2)$-skeleton $p + \Sigma_{n-2}(\calV(\Lambda))$ (which has volume $O(\|(A, u)\|_L^2)$), the symmetric difference $\Omega_p^{\mathrm{rel}}(A, u) \triangle (p + \calV(\Lambda))$ decomposes into pairwise disjoint normal collars over the facet interiors $p + F_v$ ($v \in R(\Lambda)$) whose normal displacements satisfy $h_{p, p+v}(A, u; y) = D h_{p, p+v}(0, 0; y)[A, u] + O(\|(A, u)\|_L^2)$ uniformly in $y \in F_v^0$.
+  Combining the interior expansion of $g_p(z; A, u; \dot{A}, \dot{u})$ on $p + \calV(\Lambda)$ with these normal-collar integrals gives
+  \[
+    \bigl\| D F(A, u) - D F(0, 0) - D^2 F(0, 0)[(A, u), \cdot] \bigr\|_{V_L^*} = O\bigl(\|(A, u)\|_L^2\bigr),
+  \]
+  where $D^2 F(0, 0)$ is given by the interior derivative plus the relevant-facet transport integrals.
+  Integrating $s \mapsto D F(sA, su)[A, u]$ from $s = 0$ to $s = 1$ yields $F(A, u) = G(\Lambda) + D F(0, 0)[A, u] + \frac{1}{2} D^2 F(0, 0)[(A, u), (A, u)] + O(\|(A, u)\|_L^3)$.
+\end{proof}
+
+\begin{corollary}[$E_8$ Deep-Hole $C^2$ Non-Interference Lemma]
+  \label{cor:e8-deep-hole}
+  For $E_8$ ($\det E_8 = 1$, $R_{\mathrm{cov}}(E_8) = 1$, roots $\|v\|_2^2 = 2$), every nonzero non-root $w \in E_8$ has even squared norm $\|w\|_2^2 \ge 4$ and satisfies:
+  \begin{enumerate}[label=\textup{(\roman*)},leftmargin=*,nosep]
+    \item if $\|w\|_2^2 \ge 6$, then $\dist(\Pi_w, \calV(E_8)) \ge \frac{\sqrt{6}}{2} - 1 > 0.22474487 > 0$, so $\Pi_w$ never intersects $\calV(E_8)$ under small perturbations;
+    \item if $\|w\|_2^2 = 4$, then $\Pi_w \cap \calV(E_8) = \{w/2\}$ is a single isolated $0$-dimensional deep hole ($d_w = 0$). Any newly created norm-$4$ facet under a perturbation of scale $\varepsilon$ has $7$-dimensional area $O(\varepsilon^7)$, cuts off volume $O(\varepsilon^8)$, and contributes $O(\varepsilon^9)$ to $\calE_L$.
+  \end{enumerate}
+  Existing $6$-dimensional ridges sweep $O(\varepsilon^2)$ volume and contribute $O(\varepsilon^3)$ to $\calE_L$.
+\end{corollary}
+
+\begin{proof}
+  For any $x \in \calV(E_8)$, $\|x\|_2 \le R_{\mathrm{cov}}(E_8) = 1$ (proved from first principles in Section~\ref{sec:e8-alcove}).
+  If $\|w\|_2^2 \ge 6$, then
+  \[
+    \dist(x, \Pi_w) = \frac{\|w\|_2^2/2 - x \cdot w}{\|w\|_2} \ge \frac{\|w\|_2}{2} - \|x\|_2 \ge \frac{\sqrt{6}}{2} - 1 > 0.22474487.
+  \]
+  If $\|w\|_2^2 = 4$ and $x \in \Pi_w \cap \calV(E_8)$, then $2 = x \cdot w \le \|x\|_2 \|w\|_2 \le 1 \cdot 2 = 2$, forcing Cauchy--Schwarz equality $x = w/2$.
+  Conversely, for every root $v \in \Phi(E_8)$, $w - v \in E_8 \setminus \{0\}$ (since $\|w\|_2^2 = 4 \neq 2 = \|v\|_2^2$), so $\|w - v\|_2^2 = 6 - 2(w \cdot v) \ge 2 \implies (w/2)\cdot v \le 1$, proving $w/2 \in \calV(E_8)$ by Lemma~\ref{lem:e8-moments}(a) and hence $\Pi_w \cap \calV(E_8) = \{w/2\}$.
+  Thus $K_w = \{w/2\}$ has $d_w = 0$; by Lemma~\ref{lem:c2-reg}(a), the cut-off region lies in a ball of radius $O(\varepsilon)$ around $w/2$ (area $O(\varepsilon^7)$, volume $O(\varepsilon^8)$), and the integrand difference is $O(\varepsilon)$, yielding $O(\varepsilon^9)$ energy.
+\end{proof}
+
+\subsection{Explicit Block-Diagonal Second Variation}
+
+\begin{proposition}[Joint Strain and Periodic Phonon Hessian]
+  \label{prop:joint-hessian}
+  Let $\Lambda \subset \R^n$ ($\det\Lambda = 1$) satisfy the white-error condition $\int_{\calV(\Lambda)} z z^\top\,dz = G(\Lambda) I_n$ (automatic whenever $(\Sym^2_0(\R^n))^{\Aut(\Lambda)} = \{0\}$).
+  Let $L \le \Lambda$ be a finite-index sublattice ($m = [\Lambda : L]$), and partition $R(\Lambda) = R^+(\Lambda) \sqcup (-R^+(\Lambda))$.
+  Set $H_v := \frac{1}{\|v\|_2}\bigl(\frac{A_v}{4}vv^\top - S_v\bigr)$ for $v \in R(\Lambda)$.
+  Then for all $(A, u) \in \Sym^2_0(\R^n) \times \mathcal{U}_L$:
+  \begin{enumerate}[label=\textup{(\alph*)},leftmargin=*,nosep]
+    \item \emph{Stationarity:} $D F(0, 0) = 0$.
+    \item \emph{Zero cross-term:} $D_A D_u F(0, 0) = 0$.
+    \item \emph{Homogeneous strain block:}
+    \begin{equation}
+      \label{eq:strain-block}
+      \frac{1}{2} D_A^2 F(0, 0)[A, A]
+      = \frac{2}{n}\left[G(\Lambda)\tr(A^2) - \sum_{v \in R(\Lambda)} \frac{1}{\|v\|_2} (Av)^\top S_v (Av)\right].
+    \end{equation}
+    \item \emph{Periodic internal (phonon) block:}
+    \begin{equation}
+      \label{eq:phonon-block}
+      \frac{1}{2} D_u^2 F(0, 0)[u, u]
+      = \frac{2}{n} \sum_{k \in (L^* / \Lambda^*) \setminus \{0\}} \hat{u}_k^* \left(\sum_{v \in R^+(\Lambda)} \bigl(1 - \cos(2\pi k \cdot v)\bigr) H_v\right) \hat{u}_k,
+    \end{equation}
+    where $\hat{u}_k = \frac{1}{m}\sum_{p \in \Lambda / L} u_p e^{-2\pi i k \cdot p}$.
+  \end{enumerate}
+\end{proposition}
+
+\begin{proof}
+  \textbf{(a) \& (b).} Evaluating~\eqref{eq:exact-first-deriv-clean} at $u = 0$ (arbitrary $A \in \Sym^2_0(\R^n)$) gives for any $\dot{u} \in \mathcal{U}_L$:
+  \[
+    n\,m\, D_u F(A, 0)[\dot{u}] = -2 \sum_{p \in \Lambda / L} \int_{\Omega_p(A, 0)} (z - p)^\top e^{2A} \dot{u}_p\,dz.
+  \]
+  Because $e^A \Lambda$ is a Bravais lattice for every $A$, each pullback Voronoi cell $\Omega_p(A, 0) = p + \Omega_0(A, 0)$ is centrally symmetric about $p$, so $\int_{\Omega_p(A, 0)} (z - p)\,dz = 0$.
+  Hence $D_u F(A, 0) \equiv 0$ identically for all $A$ near $0$.
+  Differentiating with respect to $A$ at $A = 0$ immediately yields $D_A D_u F(0, 0) = 0$.
+  For $D_A F(0, 0)[\dot{A}]$, equation~\eqref{eq:exact-first-deriv-clean} at $(0, 0)$ gives $\frac{2}{n}\int_{\calV(\Lambda)} z^\top \dot{A} z\,dz = \frac{2}{n} G(\Lambda) \tr(\dot{A}) = 0$.
+
+  \textbf{(c).} Fix $A \in \Sym^2_0(\R^n)$ and let $E(t) := n\,G(e^{tA}\Lambda)$.
+  By~\eqref{eq:exact-first-deriv-clean} with $u = 0$, we have $E'(t) = 2\int_{\Omega_t} z^\top A e^{2tA} z\,dz$, where $\Omega_t = \{z \in \R^n : (z - v/2)^\top e^{2tA} v \le 0\;\forall\, v \in \Lambda\}$.
+  Differentiating at $t = 0$ using Lemma~\ref{lem:c2-reg}(b):
+  \begin{itemize}[leftmargin=*,nosep]
+    \item The interior derivative is $2\int_{\calV(\Lambda)} z^\top (2A^2) z\,dz = 4 G(\Lambda)\tr(A^2)$.
+    \item On each facet $F_v$ ($v \in R(\Lambda)$), writing $z(t) = v/2 + y + h_v(t)\frac{v}{\|v\|_2}$ ($y \in F_v^0 \subset v^\perp$) in $(z(t) - v/2)^\top e^{2tA} v = 0$ yields $h_v(t)\|v\|_2 + 2t\, y^\top A v + O(t^2) = 0$, so $h_v'(0) = -\frac{2}{\|v\|_2} y^\top A v$.
+    By Reynolds transport and Lemma~\ref{lem:facet-sym} (odd powers of $y$ integrate to $0$), the boundary contribution to $E''(0)$ is
+    \[
+      2 \sum_{v \in R(\Lambda)} \int_{F_v^0} \Bigl(\frac{v}{2} + y\Bigr)^\top A \Bigl(\frac{v}{2} + y\Bigr) \left(-\frac{2}{\|v\|_2} y^\top A v\right) d\calH^{n-1}(y)
+      = -4 \sum_{v \in R(\Lambda)} \frac{1}{\|v\|_2} (Av)^\top S_v (Av).
+    \]
+  \end{itemize}
+  Dividing $E''(0)$ by $2n$ gives~\eqref{eq:strain-block}.
+
+  \textbf{(d).} Fix $u \in \mathcal{U}_L$ and set $\calE(\varepsilon) := \calE_L(\Gamma(0, \varepsilon u)) = n\,m\,F(0, \varepsilon u)$.
+  By~\eqref{eq:exact-first-deriv-clean}, the derivative is $\calE'(\varepsilon) = -2\sum_{p \in \Lambda/L} \int_{\calV_p(\varepsilon)} (x - p - \varepsilon u_p)\cdot u_p\,dx$.
+  Differentiating at $\varepsilon = 0$ via Lemma~\ref{lem:c2-reg}(b):
+  \begin{itemize}[leftmargin=*,nosep]
+    \item The interior derivative is $+2 \sum_{p \in \Lambda / L} \Vol(\calV(\Lambda))\|u_p\|_2^2 = 2\sum_{p \in \Lambda / L} \|u_p\|_2^2$.
+    \item On the facet $F_{p, p+v}$ ($v \in R(\Lambda)$), writing $x(\varepsilon) = p + v/2 + y + h_{p, p+v}(\varepsilon)\frac{v}{\|v\|_2}$ in the bisector equation $(x(\varepsilon) - p - \frac{v}{2} - \varepsilon\frac{u_p + u_{p+v}}{2})\cdot(v + \varepsilon(u_{p+v} - u_p)) = 0$ gives
+    \[
+      h'_{p, p+v}(0) = \frac{(u_p + u_{p+v}) \cdot v}{2\|v\|_2} - \frac{y \cdot (u_{p+v} - u_p)}{\|v\|_2}.
+    \]
+    Integrating $-2(\frac{v}{2} + y)\cdot u_p\, h'_{p, p+v}(0)$ over $y \in F_v^0$ via Lemma~\ref{lem:facet-sym} yields
+    \[
+      -2\left[\frac{A_v}{4\|v\|_2}(v \cdot u_p)\bigl(v \cdot (u_p + u_{p+v})\bigr) - \frac{1}{\|v\|_2} u_p^\top S_v (u_{p+v} - u_p)\right].
+    \]
+    Pairing each directed facet $(p, v) \in (\Lambda / L) \times R^+(\Lambda)$ with its opposite $(p + v \bmod L, -v)$ (with $q := p + v \bmod L$ and $\Delta u := u_{p+v} - u_p$, valid even when $v \in L$ or $2v \in L$) gives, per pair $(p, v)$,
+    \[
+      -\frac{A_v}{2\|v\|_2}\bigl(v \cdot (u_p + u_q)\bigr)^2 - \frac{2}{\|v\|_2} \Delta u^\top S_v \Delta u.
+    \]
+  \end{itemize}
+  Now apply the divergence theorem on $\calV(\Lambda)$ to the vector field $x \mapsto (w \cdot x)w$ ($\nabla \cdot ((w\cdot x)w) = \|w\|_2^2$):
+  \[
+    \|w\|_2^2 = \Vol(\calV(\Lambda))\|w\|_2^2 = \sum_{v \in R(\Lambda)} \int_{F_v^0} \Bigl(w \cdot \frac{v}{2} + w \cdot y\Bigr)\frac{w \cdot v}{\|v\|_2}\,d\calH^{n-1}(y) = \sum_{v \in R(\Lambda)} \frac{A_v}{2\|v\|_2}(v \cdot w)^2.
+  \]
+  Summing $2\|u_p\|_2^2$ over $p \in \Lambda/L$ distributes $\frac{A_v}{\|v\|_2}((v\cdot u_p)^2 + (v\cdot u_{p+v})^2)$ to each pair $(p, v) \in (\Lambda / L) \times R^+(\Lambda)$, and the identity $(a^2 + b^2) - \frac{1}{2}(a + b)^2 = \frac{1}{2}(b - a)^2$ combines the interior and boundary terms into
+  \[
+    \calE''(0) = \sum_{p \in \Lambda / L} \sum_{v \in R^+(\Lambda)} 2\,(u_{p+v} - u_p)^\top H_v (u_{p+v} - u_p).
+  \]
+  Expanding $u_p = \sum_{k \in L^*/\Lambda^*} \hat{u}_k e^{2\pi i k \cdot p}$, noting $|e^{2\pi i k \cdot v} - 1|^2 = 2(1 - \cos(2\pi k \cdot v))$, applying Parseval's identity on the finite abelian group $\Lambda / L$, and dividing by $2nm$ (since $\frac{1}{2} D_u^2 F(0,0)[u,u] = \frac{1}{2nm}\calE''(0)$) yields~\eqref{eq:phonon-block}.
+\end{proof}
+
+\subsection{Proof of Theorem~\ref{thm:multishell} (Universal Multi-Shell Lattice Curvature)}
+
+\begin{proof}[Proof of Theorem~\ref{thm:multishell}]
+  Since $\Aut(\Lambda)$ acts irreducibly on $\Sym^2_0(\R^n)$ and $\dim \Sym^2_0(\R^n) = D := \frac{(n-1)(n+2)}{2} \ge 2$ (for $n \ge 2$), the invariant subspace $(\Sym^2_0(\R^n))^{\Aut(\Lambda)}$ is $\{0\}$.
+  Because the covariance matrix $\Sigma(\Lambda) := \int_{\calV(\Lambda)} z z^\top\,dz$ is $\Aut(\Lambda)$-invariant, its traceless part vanishes, giving $\Sigma(\Lambda) = G(\Lambda) I_n$.
+  By Lemma~\ref{lem:c2-reg}(b) and Proposition~\ref{prop:joint-hessian}(c), $G(e^{tA}\Lambda) = G(\Lambda) + \frac{2}{n}[G(\Lambda)\tr(A^2) - Q(A)]t^2 + O(\|tA\|_F^3)$ uniformly on $\|A\|_F = 1$, where
+  \[
+    Q(A) := \sum_{v \in R(\Lambda)} \frac{1}{\|v\|_2} (Av)^\top S_v (Av).
+  \]
+  Every $g \in \Aut(\Lambda) \subset O(n)$ permutes $R(\Lambda)$ while preserving $\|v\|_2$ and mapping $F_v^0$ isometrically onto $F_{gv}^0$, so $S_{gv} = g S_v g^\top$ and $Q(g A g^\top) = Q(A)$.
+  Represent the symmetric bilinear form associated with $Q$ by a self-adjoint linear operator $T$ on $(\Sym^2_0(\R^n), \langle A, B \rangle = \tr(AB))$ via $Q(A) = \langle A, T A \rangle$.
+  Since $T$ is real symmetric, it possesses a real eigenvalue $\lambda \in \R$, and its real eigenspace $\ker(T - \lambda I)$ is a nonzero $\Aut(\Lambda)$-invariant subspace of $\Sym^2_0(\R^n)$.
+  By real irreducibility of $\Sym^2_0(\R^n)$, $\ker(T - \lambda I) = \Sym^2_0(\R^n)$, so $Q(A) = \lambda \tr(A^2)$ for all $A \in \Sym^2_0(\R^n)$.
+
+  To evaluate $\lambda$ without assuming isotropy of $S_v$, choose any orthonormal basis $\{E_\alpha\}_{\alpha=1}^D$ of $\Sym^2_0(\R^n)$.
+  Let $\Pi_{\Sym^2_0}(X) = \frac{1}{2}(X + X^\top) - \frac{\tr X}{n} I_n$ be the orthogonal projector in $(\R^{n\times n}, \langle X, Y \rangle = \tr(X^\top Y))$.
+  For any $v \in \R^n$ and coordinate indices $a, b \in \{1, \dots, n\}$, since $(E_\alpha v)_a = \langle E_\alpha, e_a v^\top \rangle$, Parseval's identity yields
+  \begin{align*}
+    \sum_{\alpha=1}^D (E_\alpha v)_a (E_\alpha v)_b
+    &= \bigl\langle \Pi_{\Sym^2_0}(e_a v^\top),\, e_b v^\top \bigr\rangle
+    = e_b^\top \!\left(\frac{e_a v^\top + v e_a^\top}{2} - \frac{v_a}{n} I_n\right) v \\
+    &= \frac{1}{2}\|v\|_2^2\,\delta_{ab} + \left(\frac{1}{2} - \frac{1}{n}\right) v_a v_b.
+  \end{align*}
+  Contracting against $(S_v)_{ab}$ annihilates the $v_a v_b$ term identically because $S_v v = 0$, leaving
+  \[
+    \sum_{\alpha=1}^D (E_\alpha v)^\top S_v (E_\alpha v) = \frac{1}{2}\|v\|_2^2 \tr(S_v).
+  \]
+  Dividing by $\|v\|_2 = 2\rho_v$ and summing over $v \in R(\Lambda)$ gives
+  \begin{equation}
+    \label{eq:lambda-trace}
+    D\,\lambda = \sum_{\alpha=1}^D Q(E_\alpha) = \sum_{v \in R(\Lambda)} \rho_v \tr(S_v).
+  \end{equation}
+  Finally, partition $\calV(\Lambda) = \bigcup_{v \in R(\Lambda)} \calP_v$ into closed pyramids $\calP_v = \{u(v/2 + y) : u \in [0, 1],\; y \in F_v^0\}$ with pairwise disjoint interiors.
+  Since $y \perp v$, $\|u(v/2 + y)\|_2^2 = u^2(\rho_v^2 + \|y\|_2^2)$ and $dx = \rho_v u^{n-1}\,du\,d\calH^{n-1}(y)$, giving $\theta_v = \Vol(\calP_v) = \rho_v A_v / n$ and
+  \[
+    n\,G(\Lambda)
+    = \sum_{v \in R(\Lambda)} \int_{\calP_v} \|x\|_2^2\,dx
+    = \sum_{v \in R(\Lambda)} \frac{\rho_v}{n+2}\bigl(A_v \rho_v^2 + \tr(S_v)\bigr)
+    = \frac{n}{n+2}\,\overline{\rho^2}(\Lambda) + \frac{1}{n+2} \sum_{v \in R(\Lambda)} \rho_v \tr(S_v).
+  \]
+  Solving for $\sum_v \rho_v \tr(S_v) = n(n+2)G(\Lambda) - n\,\overline{\rho^2}(\Lambda)$ and substituting into~\eqref{eq:lambda-trace} gives
+  \[
+    \lambda = \frac{2}{(n-1)(n+2)}\bigl(n(n+2)G(\Lambda) - n\,\overline{\rho^2}(\Lambda)\bigr)
+    = \frac{2n}{n-1}G(\Lambda) - \frac{2n}{(n-1)(n+2)}\overline{\rho^2}(\Lambda).
+  \]
+  Therefore the strain curvature $c(\Lambda) = \frac{2}{n}(G(\Lambda) - \lambda)$ simplifies identically to
+  \[
+    c(\Lambda)
+    = \left(\frac{2}{n} - \frac{4}{n-1}\right) G(\Lambda) + \frac{4}{(n-1)(n+2)}\overline{\rho^2}(\Lambda)
+    = \frac{2(n+1)}{n(n-1)}\left[\frac{2n}{(n+1)(n+2)}\,\overline{\rho^2}(\Lambda) - G(\Lambda)\right].
+  \]
+  Since $\overline{\rho^2}(\Lambda) \ge \rho_{\min}^2(\Lambda)$, condition~\eqref{eq:suff-cond} forces $c(\Lambda) > 0$, whence the uniform $O(\|tA\|_F^3)$ remainder in~\eqref{eq:multishell-formula} implies strict local minimality among all lattices in $\R^n$.
+\end{proof}
+
+\begin{remark}[Sanity checks in $n = 2$]
+  For the hexagonal lattice $A_2$ ($n = 2$, $\det = 1$, $\rho^2 = \frac{1}{2\sqrt{3}}$, $G(A_2) = \frac{5}{36\sqrt{3}}$), Theorem~\ref{thm:multishell} gives $c(A_2) = 3\bigl[\frac{1}{3}\cdot\frac{1}{2\sqrt{3}} - \frac{5}{36\sqrt{3}}\bigr] = \frac{1}{12\sqrt{3}} \approx 0.0481125$, matching direct 2D polygon integration.
+  In contrast, $\Z^2$ has reducible $\Sym^2_0(\R^2) = \R\operatorname{diag}(1,-1) \oplus \R\bigl(\begin{smallmatrix}0&1\\1&0\end{smallmatrix}\bigr)$: in the $\tr(A^2)\,t^2$ normalization of~\eqref{eq:multishell-formula}, it is stable along diagonal stretch ($+1/12$) and unstable along shear ($-1/12 < 0$), with trace average $0 = 3\bigl[\frac{1}{3}\cdot\frac{1}{4} - \frac{1}{12}\bigr]$.
+\end{remark}
+
+\section{First-Principles Geometry and Local Crystallization of \texorpdfstring{$E_8$}{E8}}
+\label{sec:e8}
+
+\subsection{Bourbaki Alcove Geometry and Exact Rational Moments}
+\label{sec:e8-alcove}
+
+Fix the Bourbaki simple roots $\alpha_1, \dots, \alpha_8 \in \R^8$ of $E_8$~\cite{bourbaki2002lie} as the rows of
+\[
+  B_{E_8} = \begin{pmatrix}
+    \tfrac{1}{2} & -\tfrac{1}{2} & -\tfrac{1}{2} & -\tfrac{1}{2} & -\tfrac{1}{2} & -\tfrac{1}{2} & -\tfrac{1}{2} & \tfrac{1}{2} \\
+    1 & 1 & 0 & 0 & 0 & 0 & 0 & 0 \\
+    -1 & 1 & 0 & 0 & 0 & 0 & 0 & 0 \\
+    0 & -1 & 1 & 0 & 0 & 0 & 0 & 0 \\
+    0 & 0 & -1 & 1 & 0 & 0 & 0 & 0 \\
+    0 & 0 & 0 & -1 & 1 & 0 & 0 & 0 \\
+    0 & 0 & 0 & 0 & -1 & 1 & 0 & 0 \\
+    0 & 0 & 0 & 0 & 0 & -1 & 1 & 0
+  \end{pmatrix}.
+\]
+Direct exact rational computation (\texttt{h1\_\allowbreak e8\_\allowbreak verify\_\allowbreak stdlib.py}, cross-checked by \texttt{h1\_\allowbreak e8\_\allowbreak symbolic\_\allowbreak proof.py}) verifies $|\det B_{E_8}| = 1$ and $B_{E_8} B_{E_8}^\top \in \Z^{8 \times 8}$ with diagonal $2$, so $E_8 = \Z^8 B_{E_8}$ is even and unimodular ($E_8^* = E_8$).
+The highest root is $\theta = \sum_{i=1}^8 m_i \alpha_i = (0,0,0,0,0,0,1,1)$ with marks $(m_1, \dots, m_8) = (2,3,4,6,5,4,3,2)$, and the fundamental weights $\omega_i$ satisfy $\omega_i \cdot \alpha_j = \delta_{ij}$.
+Let $\calC := \{x \in \R^8 : \alpha_i \cdot x \ge 0\;\forall\, i = 1,\dots,8\}$ be the fundamental Weyl chamber and define the fundamental alcove simplex
+\begin{equation}
+  \label{eq:alcove-def}
+  \calA := \{x \in \calC : \theta \cdot x \le 1\} = \conv(0, v_1, \dots, v_8), \qquad v_i := \frac{\omega_i}{m_i}.
+\end{equation}
+Exact Gauss--Jordan determinant evaluation gives
+\[
+  \Vol(\calA) = \frac{|\det(v_1, \dots, v_8)|}{8!} = \frac{1}{8!\,\prod_{i=1}^8 m_i} = \frac{1}{696{,}729{,}600} = \frac{1}{|W(E_8)|}.
+\]
+The $240$ roots $\Phi(E_8) = \Phi^+(E_8) \sqcup (-\Phi^+(E_8))$ (112 vectors of shape $(\pm 1^2, 0^6)$ and 128 vectors of shape $(\pm \frac{1}{2})^8$ with even number of minus signs) satisfy $0 \le x \cdot v \le x \cdot \theta \le 1$ for every $v \in \Phi^+(E_8)$ and $x \in \calA$.
+
+\begin{lemma}[Voronoi Tiling and Exact Moments of $E_8$]
+  \label{lem:e8-moments}
+  The fundamental alcove $\calA$ determines the Voronoi geometry and exact moments of $E_8$:
+  \begin{enumerate}[label=\textup{(\alph*)},leftmargin=*,nosep]
+    \item $\calV(E_8) = \{x \in \R^8 : x \cdot v \le 1\;\forall\,v \in \Phi(E_8)\} = \bigcup_{w \in W(E_8)} w(\calA)$, with pairwise disjoint interiors. In particular, $R(E_8) = \Phi(E_8)$ (exactly $240$ facets), $R_{\mathrm{cov}}(E_8) = \max_{1\le i \le 8} \|v_i\|_2 = 1$, and the facet $F_\theta = \calV(E_8) \cap \Pi_\theta$ is tiled with disjoint interiors by $|W(E_7)| = |W(E_8)|/240$ congruent copies of the $7$-simplex $F_0 := \conv(v_1, \dots, v_8)$.
+    \item $W(E_8)$ satisfies $(\Sym^2_0(\R^8))^{W(E_8)} = \{0\}$ (so $\int_{\calV(E_8)} z z^\top\,dz = G(E_8) I_8$), and the stabilizer $W(E_7) = \langle s_{\alpha_1}, \dots, s_{\alpha_7} \rangle = \Stab_{W(E_8)}(\theta)$ has a one-dimensional space of invariant symmetric tensors on $\theta^\perp$, namely $\R(I_8 - \frac{1}{2}\theta\theta^\top)$.
+    \item Evaluating the exact simplex moment formula on $\calA$ and $F_0 - \theta/2$ gives, from first principles,
+    \[
+      G(E_8) = \frac{929}{12960}, \qquad A_v = \frac{\sqrt{2}}{30}, \qquad \E_{F_0}[\|y\|_2^2] = \frac{281}{1296}, \qquad S_v = \frac{281\sqrt{2}}{272160}\!\left(I_8 - \frac{1}{2}vv^\top\right),
+    \]
+    whence
+    \begin{align*}
+      \frac{A_v}{4}vv^\top - S_v &= \frac{\sqrt{2}}{544320}\bigl(4817\,vv^\top - 562\,I_8\bigr), \\
+      H_v = \frac{1}{\|v\|_2}\!\left(\frac{A_v}{4}vv^\top - S_v\right) &= \frac{1}{544320}\bigl(4817\,vv^\top - 562\,I_8\bigr),
+    \end{align*}
+    and the strain curvature constant is $c(E_8) = \frac{223}{40320}$.
+  \end{enumerate}
+\end{lemma}
+
+\begin{proof}
+  \textbf{(a)} Let $\calP := \{x \in \R^8 : x \cdot v \le 1\;\forall v \in \Phi(E_8)\}$.
+  Clearly $\calV(E_8) \subseteq \calP$.
+  Every $x \in \calP$ maps under some $w \in W(E_8)$ into $\calP \cap \calC = \calA$, so $\calP = \bigcup_{w \in W(E_8)} w(\calA)$.
+  Since $\Vol(\calA) = 1/|W(E_8)|$, $\Vol(\calP) \le |W(E_8)|\Vol(\calA) = 1 = \Vol(\calV(E_8))$.
+  Because $\calV(E_8) \subseteq \calP$ are compact convex bodies of equal volume, $\calV(E_8) = \calP$, the copies $w(\calA)$ have pairwise disjoint interiors, and every vertex of $\calV(E_8)$ lies in the $W(E_8)$-orbit of $\{v_1, \dots, v_8\}$.
+  Exact evaluation shows $\max_i \|v_i\|_2^2 = 1$ (attained at the deep hole $v_1$), so $R_{\mathrm{cov}}(E_8) = 1$.
+  Since $W(E_8)$ acts transitively on $\Phi(E_8)$ and $s_{\alpha_1}, \dots, s_{\alpha_7}$ fix $\theta$ and generate $W(E_7)$ of order $|W(E_8)|/240 = 2{,}903{,}040$, $\Stab_{W(E_8)}(\theta) = W(E_7)$ tiles $F_\theta$ by $|W(E_7)|$ copies of $F_0 = \calA \cap \Pi_\theta = \conv(v_1, \dots, v_8)$.
+
+  \textbf{(b)} Because $W(D_8) \le W(E_8)$ contains all coordinate permutations and all even-count coordinate sign flips, any $W(E_8)$-invariant symmetric matrix has zero off-diagonal entries (flipping a single coordinate pair negates any chosen off-diagonal entry when paired with an auxiliary coordinate) and equal diagonal entries, so $(\Sym^2_0(\R^8))^{W(E_8)} = \{0\}$ and $\int_{\calV(E_8)} z z^\top\,dz = G(E_8)I_8$.
+  Solving the exact rational linear system $M\theta = 0$ and $R_{\alpha_i} M R_{\alpha_i} = M$ ($1 \le i \le 7$, where $R_{\alpha} = I_8 - \alpha\alpha^\top$) over the $36$ entries of a symmetric $8 \times 8$ matrix (\texttt{h1\_\allowbreak e8\_\allowbreak verify\_\allowbreak stdlib.py}, exact Gauss--Jordan elimination over $128$ equations of rank $35$; cross-checked by \texttt{h1\_\allowbreak e8\_\allowbreak symbolic\_\allowbreak proof.py}) yields a $1$-dimensional solution space spanned by $I_8 - \frac{1}{2}\theta\theta^\top$.
+
+  \textbf{(c)} For any $d$-simplex $\Delta = \conv(p_0, \dots, p_d) \subset \R^n$, standard barycentric integration gives $\E_{\Delta}[\|x\|_2^2] = \frac{1}{(d+1)(d+2)}\bigl(\sum_{i=0}^d \|p_i\|_2^2 + \|\sum_{i=0}^d p_i\|_2^2\bigr)$.
+  Since all $|W(E_8)|$ copies $w(\calA)$ are congruent to $\calA$ via orthogonal transformations, $G(E_8) = \frac{1}{8}\E_{\calA}[\|x\|_2^2] = \frac{929}{12960}$.
+  Pyramid volume gives $1 = 240 \cdot \frac{1}{8}\cdot\frac{1}{\sqrt{2}} A_v \implies A_v = \frac{\sqrt{2}}{30}$.
+  On $F_0$, $y_i := v_i - \theta/2 \in \theta^\perp$ gives $\E_{F_0}[\|y\|_2^2] = \frac{1}{72}\bigl(\sum_{i=1}^8 \|y_i\|_2^2 + \|\sum_{i=1}^8 y_i\|_2^2\bigr) = \frac{281}{1296}$.
+  By part~(b), $S_\theta = s(I_8 - \frac{1}{2}\theta\theta^\top)$ with $7s = \tr(S_\theta) = A_\theta\,\E_{F_0}[\|y\|_2^2] \implies s = \frac{281\sqrt{2}}{272160}$.
+  Substituting $A_v / \|v\|_2 = \frac{1}{30}$ and $s / \|v\|_2 = \frac{281}{272160}$ gives
+  \[
+    H_v = \left(\frac{1}{120} + \frac{281}{544320}\right) vv^\top - \frac{281}{272160} I_8 = \frac{1}{544320}\bigl(4817\,vv^\top - 562\,I_8\bigr).
+  \]
+  Finally, for any $A = \sum_{i=1}^8 \lambda_i u_i u_i^\top \in \Sym^2_0(\R^8)$ (orthonormal eigenvectors $u_i$, $\sum_i \lambda_i = 0$), the exact spherical $2$- and $4$-design identities proved over $\Q$ in Lemma~\ref{lem:e8-ball} give $\sum_{v \in \Phi(E_8)} \|Av\|_2^2 = 2\sum_i \lambda_i^2 \cdot 30 = 60\tr(A^2)$ and $\sum_{v \in \Phi(E_8)} (v^\top A v)^2 = 2\bigl(18\sum_i \lambda_i^2 + 6\sum_{i\neq j}\lambda_i\lambda_j\bigr) = 24\tr(A^2)$ (independently verified by exact bilinear polarization over all $630$ basis pairs of $\Sym^2_0(\R^8)$ in \texttt{h1\_\allowbreak e8\_\allowbreak verify\_\allowbreak stdlib.py} and \texttt{h1\_\allowbreak e8\_\allowbreak symbolic\_\allowbreak proof.py}).
+  Substituting $\sum_{v \in \Phi(E_8)} (Av)^\top(I_8 - \frac{1}{2}vv^\top)(Av) = 48\tr(A^2)$ into Proposition~\ref{prop:joint-hessian}(c) gives $c(E_8) = \frac{2}{8}\cdot\frac{929}{12960} - \frac{2}{8}\cdot\frac{281}{272160}\cdot 48 = \frac{223}{40320}$ (matching Theorem~\ref{thm:multishell} with $n = 8$, $\overline{\rho^2}(E_8) = 1/2$).
+\end{proof}
+
+\subsection{Exact Analytic \texorpdfstring{$6$}{6}-Design Ball Coercivity}
+
+By Proposition~\ref{prop:joint-hessian}(d) and Lemma~\ref{lem:e8-moments}(c), the Bloch-wave Hessian $M(k)$ in~\eqref{eq:Mk-def} vanishes at $k = 0$ (and all $k \in E_8^*$), where its quadratic behavior as $k \to 0$ prevents a direct uniform positive matrix bound on a simplex containing $0$.
+We peel off an explicit ball $B(0, r_0)$ around the origin analytically using exact spherical $6$-design polynomial identities of $\Phi^+(E_8)$.
+
+\begin{lemma}[Analytic $6$-Design Ball Bound on $0 < \|k\|_2 \le 11/20$]
+  \label{lem:e8-ball}
+  For every $k \in \R^8$ with $0 < \|k\|_2 \le r_0 := \frac{11}{20}$,
+  \begin{equation}
+    \label{eq:ball-coerc}
+    \lambda_{\min}\bigl(M(k)\bigr) \ge 86{,}620.8986\,\|k\|_2^2.
+  \end{equation}
+\end{lemma}
+
+\begin{proof}
+  Expanding both sides identically in the polynomial ring $\Q[k_1, \dots, k_8, u_1, \dots, u_8]$ (verified in pure standard-library exact rational arithmetic by \texttt{h1\_\allowbreak e8\_\allowbreak verify\_\allowbreak stdlib.py} and cross-checked by \texttt{h1\_\allowbreak e8\_\allowbreak symbolic\_\allowbreak proof.py}) establishes the exact spherical $2$-, $4$-, and $6$-design identities
+  \begin{gather*}
+    \sum_{v \in \Phi^+(E_8)} (k \cdot v)^2 = 30\|k\|_2^2, \qquad
+    \sum_{v \in \Phi^+(E_8)} (k \cdot v)^4 = 18\|k\|_2^4, \qquad
+    \sum_{v \in \Phi^+(E_8)} (k \cdot v)^6 = 15\|k\|_2^6, \\
+    \sum_{v \in \Phi^+(E_8)} (k \cdot v)^2(u \cdot v)^2 = 6\bigl(\|k\|_2^2\|u\|_2^2 + 2(k \cdot u)^2\bigr), \\
+    \sum_{v \in \Phi^+(E_8)} (k \cdot v)^4(u \cdot v)^2 = 3\|k\|_2^2\bigl(\|k\|_2^2\|u\|_2^2 + 4(k \cdot u)^2\bigr).
+  \end{gather*}
+  Set $x_v := 2\pi(k \cdot v)$ and $R(x) := \frac{x^2}{2} - (1 - \cos x)$.
+  For every $x \in \R$, the alternating Taylor bounds for $\cos x$ give $\frac{x^4}{24} - \frac{x^6}{720} \le R(x) \le \frac{x^4}{24}$.
+  Let $k = r\hat{k}$ ($r = \|k\|_2 > 0$, $\|\hat{k}\|_2 = 1$), let $u \in S^7$, and put $c := \hat{k} \cdot u \in [-1, 1]$.
+  Rewriting $1 - \cos x_v = \frac{x_v^2}{2} - R(x_v)$, applying $R(x_v) \le \frac{x_v^4}{24}$ to the positive term $+4817(u \cdot v)^2$ and $R(x_v) \ge \frac{x_v^4}{24} - \frac{x_v^6}{720}$ to the negative term $-562$, and substituting the five exact identities gives
+  \begin{align*}
+    u^\top M(k) u
+    &\ge 2\pi^2 r^2 \bigl[4817\cdot 6(1 + 2c^2) - 562\cdot 30\bigr] \\
+    &\quad - \frac{2}{3}\pi^4 r^4 \bigl[4817\cdot 3(1 + 4c^2) - 562\cdot 18\bigr]
+       - \frac{4}{45}\pi^6 r^6 (562\cdot 15) \\
+    &= 2\pi^2 r^2 \left[\left(12042 - 1445\pi^2 r^2 - \frac{1124}{3}\pi^4 r^4\right) + 57804\!\left(1 - \frac{\pi^2}{3} r^2\right) c^2\right].
+  \end{align*}
+  Both bracketed expressions are strictly decreasing in $r^2 > 0$.
+  At $r = r_0 = \frac{11}{20}$, outward-rounded 128-bit dyadic Machin arithmetic (and independently 50-digit \texttt{mpmath.iv}) certifies
+  \[
+    1 - \frac{\pi^2}{3} r_0^2 \ge 0.004814889556 > 0,
+    \qquad
+    2\pi^2\!\left(12042 - 1445\pi^2 r_0^2 - \frac{1124}{3}\pi^4 r_0^4\right) \ge 86{,}620.8986122815.
+  \]
+  Hence the $c^2$ term is nonnegative for all $r \le r_0$ and $c \in [-1, 1]$, establishing~\eqref{eq:ball-coerc}.
+\end{proof}
+
+\begin{remark}[Exact $k \to 0$ Normalized Limit]
+  From the quadratic term of Lemma~\ref{lem:e8-ball}, as $k = r\hat{k} \to 0$,
+  \[
+    \frac{M(r\hat{k})}{\sum_{v \in \Phi^+(E_8)}(1 - \cos(2\pi r\hat{k}\cdot v))} \longrightarrow \left(\frac{4817}{5} - 562\right) I_8 + \frac{9634}{5}\hat{k}\hat{k}^\top = \frac{2007}{5} I_8 + \frac{9634}{5}\hat{k}\hat{k}^\top,
+  \]
+  with exact minimum transverse eigenvalue $\frac{2007}{5} = 401.4$.
+\end{remark}
+
+\subsection{Popoviciu--Taylor Loewner Minorant and Interval \texorpdfstring{$LDL^\top$}{LDLT} Certification}
+
+To certify $M(k) \succ \mu I_8$ ($\mu := 15{,}000$) on the remainder $\calA \setminus B(0, 11/20)$ with zero sampling gaps, we construct a rigorous matrix lower bound valid over every point of a closed simplex $S = \conv(q_0, \dots, q_8) \subset \calA$.
+
+\begin{lemma}[Simplex Loewner Minorant]
+  \label{lem:loewner}
+  Let $S = \conv(q_0, \dots, q_8) \subset \calA$. For each $v \in \Phi^+(E_8)$, let $a_v := \min_j (q_j \cdot v)$ and $b_v := \max_j (q_j \cdot v)$ (so $0 \le a_v \le b_v \le 1$).
+  Choose any constants $\overline{M}_v^+, \overline{m}_v^- \ge 0$ satisfying
+  \[
+    \overline{M}_v^+ \ge 4\pi^2 \max\bigl(0,\, \cos(2\pi a_v),\, \cos(2\pi b_v)\bigr),
+    \qquad
+    \overline{m}_v^- \ge 4\pi^2 \max\bigl(0,\, -c_{\min}(a_v, b_v)\bigr),
+  \]
+  where $c_{\min}(a_v, b_v) = -1$ if $a_v \le \frac{1}{2} \le b_v$ and $\min(\cos(2\pi a_v), \cos(2\pi b_v))$ otherwise.
+  Define the symmetric error matrix
+  \begin{equation}
+    \label{eq:Ebar-def}
+    \overline{E}(S) := \sum_{v \in \Phi^+(E_8)} \frac{(b_v - a_v)^2}{8}\Bigl[\bigl(4536\,\overline{M}_v^+ - 281\,\overline{m}_v^-\bigr) vv^\top + 562\,\overline{m}_v^- I_8\Bigr].
+  \end{equation}
+  Then for every $k = \sum_{j=0}^8 \alpha_j q_j \in S$ ($\alpha_j \ge 0$, $\sum_j \alpha_j = 1$),
+  \begin{equation}
+    \label{eq:loewner-bound}
+    M(k) \;\succeq\; \sum_{j=0}^8 \alpha_j \bigl(M(q_j) - \overline{E}(S)\bigr).
+  \end{equation}
+  In particular, if $M(q_j) - \overline{E}(S) - \mu I_8 \succ 0$ for all $j = 0, \dots, 8$, then $M(k) \succ \mu I_8$ for every $k \in S$.
+\end{lemma}
+
+\begin{proof}
+  Let $f(t) := 1 - \cos(2\pi t)$, so $f''(t) = 4\pi^2 \cos(2\pi t)$.
+  Because $\cos(2\pi t)$ decreases on $[0, \frac{1}{2}]$ and increases on $[\frac{1}{2}, 1]$, we have $-\overline{m}_v^- \le f''(\xi) \le \overline{M}_v^+$ for all $\xi \in [a_v, b_v]$.
+  Write $t_j = q_j \cdot v \in [a_v, b_v]$ and $t = k \cdot v = \sum_{j=0}^8 \alpha_j t_j$.
+  By Taylor's theorem around $t$, $f(t_j) = f(t) + f'(t)(t_j - t) + \frac{1}{2} f''(\xi_j)(t_j - t)^2$ for some $\xi_j \in [a_v, b_v]$.
+  Multiplying by $\alpha_j$, summing over $j$ (so $\sum_j \alpha_j(t_j - t) = 0$), and invoking Popoviciu's variance bound~\cite{popoviciu1935equations} $\sum_j \alpha_j (t_j - t)^2 \le \sum_j \alpha_j (t_j - \frac{a_v + b_v}{2})^2 \le \frac{(b_v - a_v)^2}{4}$ yields
+  \[
+    \sum_{j=0}^8 \alpha_j f(t_j) - \frac{(b_v - a_v)^2}{8}\overline{M}_v^+
+    \;\le\; f(t) \;\le\;
+    \sum_{j=0}^8 \alpha_j f(t_j) + \frac{(b_v - a_v)^2}{8}\overline{m}_v^-.
+  \]
+  Now split the facet matrix using the orthogonal projectors $P_v := \frac{1}{2}vv^\top \succeq 0$ and $Q_v := I_8 - \frac{1}{2}vv^\top \succeq 0$:
+  \[
+    4817\,vv^\top - 562\,I_8 = 9072\,P_v - 562\,Q_v.
+  \]
+  Applying the lower bound on $f(t)$ to $+9072 P_v$ and the upper bound on $f(t)$ to $-562 Q_v$ gives
+  \[
+    f(t)\bigl(4817\,vv^\top - 562\,I_8\bigr)
+    \succeq \sum_{j=0}^8 \alpha_j f(t_j)\bigl(4817\,vv^\top - 562\,I_8\bigr)
+    - \frac{(b_v - a_v)^2}{8}\bigl(9072\,\overline{M}_v^+ P_v + 562\,\overline{m}_v^- Q_v\bigr).
+  \]
+  Expanding $9072\,\overline{M}_v^+ (\frac{1}{2}vv^\top) + 562\,\overline{m}_v^- (I_8 - \frac{1}{2}vv^\top) = (4536\,\overline{M}_v^+ - 281\,\overline{m}_v^-)vv^\top + 562\,\overline{m}_v^- I_8$ and summing over $v \in \Phi^+(E_8)$ yields~\eqref{eq:loewner-bound}.
+\end{proof}
+
+\begin{lemma}[Soundness of Outward-Rounded Interval $LDL^\top$]
+  \label{lem:ldlt}
+  Let $[B]$ be an $8 \times 8$ symmetric interval matrix computed in outward-rounded arithmetic.
+  Run the $LDL^\top$ recurrence for $i = 0, \dots, 7$:
+  \[
+    [D_i] := [B_{ii}] - \sum_{k=0}^{i-1} [L_{ik}][W_{ik}], \qquad
+    [W_{ri}] := [B_{ri}] - \sum_{k=0}^{i-1} [L_{rk}][W_{ik}], \qquad
+    [L_{ri}] := [W_{ri}] / [D_i] \quad (r > i).
+  \]
+  If every pivot interval satisfies $\min[D_i] > 0$, then every real symmetric matrix $B^{\mathrm{true}} \in [B]$ is strictly positive definite.
+\end{lemma}
+
+\begin{proof}
+  Let $B^{\mathrm{true}} \in [B]$ be real symmetric.
+  By induction on $i = 0, \dots, 7$, inclusion monotonicity of outward-rounded interval operations ensures $D_i^{\mathrm{true}} \in [D_i]$, hence $D_i^{\mathrm{true}} \ge \min[D_i] > 0$, and $W_{ri}^{\mathrm{true}} \in [W_{ri}]$, $L_{ri}^{\mathrm{true}} = W_{ri}^{\mathrm{true}}/D_i^{\mathrm{true}} \in [L_{ri}]$ for $r > i$.
+  Setting $L_{ii}^{\mathrm{true}} = 1$ yields $B^{\mathrm{true}} = L^{\mathrm{true}} D^{\mathrm{true}} (L^{\mathrm{true}})^\top$ with $D_i^{\mathrm{true}} > 0$ for all $i$, so $x^\top B^{\mathrm{true}} x = \sum_{i=0}^7 D_i^{\mathrm{true}}\bigl((L^{\mathrm{true}})^\top x\bigr)_i^2 > 0$ for all $x \neq 0$.
+\end{proof}
+
+\subsection{Proof of Theorem~\ref{thm:e8}}
+
+\begin{proof}[Proof of Theorem~\ref{thm:e8}]
+  Part~(a) is Lemma~\ref{lem:e8-moments}(c), and part~(b) follows from Lemma~\ref{lem:c2-reg}, Corollary~\ref{cor:e8-deep-hole}, Proposition~\ref{prop:joint-hessian}, and Lemma~\ref{lem:e8-moments}(c), noting that $\frac{2}{8}\cdot\frac{1}{544320} = \frac{1}{2{,}177{,}280}$.
+  It remains to prove the global coercivity bound~\eqref{eq:e8-coercivity} in part~(c).
+
+  \emph{Step 1 (Binary bisection covering of $\calA$).}
+  Bisecting any edge $(i, j)$ ($i \neq j$) of a simplex $S = \conv(q_0, \dots, q_8)$ at midpoint $m_{ij} = \frac{1}{2}(q_i + q_j)$ produces two sub-simplices $S_L$ (replacing $q_j$ by $m_{ij}$) and $S_R$ (replacing $q_i$ by $m_{ij}$) each of volume $\frac{1}{2}\Vol(S)$ satisfying $S = S_L \cup S_R$: for $k = \sum_r \alpha_r q_r \in S$, if $\alpha_j \le \alpha_i$ then replacing $(\alpha_i, \alpha_j) \mapsto (\alpha_i - \alpha_j, 2\alpha_j)$ expresses $k \in S_L$, and symmetrically if $\alpha_i \le \alpha_j$ then $k \in S_R$.
+  By structural induction on the finite binary tree stored in \texttt{e8\_alcove\_cert.json} ($5{,}510$ leaves, maximum depth $21$), the leaf simplices partition $\calA$ with exact rational volume sum $\sum_{\text{leaves}} \Vol(S) = 1/696{,}729{,}600 = \Vol(\calA)$:
+  \begin{itemize}[leftmargin=*,nosep]
+    \item \textbf{Ball leaves ($309$ leaves):} Every vertex $q_j$ of every ball leaf satisfies $\|q_j\|_2^2 \le 29/96 < 121/400 = r_0^2$ in exact rational arithmetic. By convexity of $\|\cdot\|_2^2$, $S \subseteq B(0, 11/20)$, so Lemma~\ref{lem:e8-ball} certifies $\lambda_{\min}(M(k)) \ge 86{,}620.8986\,\|k\|_2^2 \ge 15{,}000\,\|k\|_2^2$ on every ball leaf.
+    \item \textbf{Loewner leaves ($5{,}201$ leaves, $215$ unique exact rational vertices):} For every Loewner leaf $S$ and every vertex $q_j \in S$ ($46{,}809$ symmetric $8\times 8$ matrices total), our zero-dependency Python standard-library verifier (\texttt{h1\_e8\_verify\_stdlib.py}, Section~\ref{sec:repro}) constructs 128-bit outward-rounded dyadic enclosures of $[M(q_j) - \overline{E}(S) - 15{,}000\,I_8]$ and verifies Lemma~\ref{lem:ldlt} with minimum pivot lower bound $\min_i D_i^{\mathrm{lo}} = 803.57271878 > 0$ (independently confirmed via 30-digit \texttt{mpmath.iv} Interval Cholesky in \texttt{h1\_e8\_verify\_cert.py} with identical minimum pivot $803.57271878$).
+    By Lemma~\ref{lem:loewner}, $\lambda_{\min}(M(k)) > 15{,}000$ on every Loewner leaf.
+    Since $\|k\|_2 \le R_{\mathrm{cov}}(E_8) = 1$ on $\calA$, we obtain $\lambda_{\min}(M(k)) \ge 15{,}000\,\|k\|_2^2$ for all $k \in \calA$.
+  \end{itemize}
+
+  \emph{Step 2 (Affine Weyl reduction to $\calA$).}
+  Let $k \in \R^8$ be arbitrary.
+  Choose a closest lattice point $p \in E_8^* = E_8$ so that $k_1 := k - p \in \calV(E_8)$ has $\|k_1\|_2 = \dist(k, E_8^*)$.
+  Because $p \cdot v \in \Z$ for all $v \in \Phi(E_8)$, $M(k_1) = M(k)$.
+  By Lemma~\ref{lem:e8-moments}(a), there exists $w \in W(E_8) \subset O(8)$ such that $k' := w k_1 \in \calA$, with $\|k'\|_2 = \|k_1\|_2 = \dist(k, E_8^*)$.
+  Since $w$ permutes $\Phi(E_8) = \Phi^+(E_8) \sqcup (-\Phi^+(E_8))$ and the summand $(1 - \cos(2\pi k \cdot v))(4817\,vv^\top - 562\,I_8)$ is even in $v$, we have $M(k') = w M(k_1) w^\top = w M(k) w^\top$.
+  Orthogonal conjugation preserves eigenvalues, so $\lambda_{\min}(M(k)) = \lambda_{\min}(M(k')) \ge 15{,}000\,\|k'\|_2^2 = 15{,}000\,\dist(k, E_8^*)^2$, proving~\eqref{eq:e8-coercivity}.
+
+  \emph{Step 3 (Strict local minimality).}
+  If $L = E_8$, then $\mathcal{U}_{E_8} = \{0\}$ and the positive strain term $\frac{223}{40320}\tr(A^2)$ with the uniform cubic remainder in~\eqref{eq:e8-expansion} immediately yields $G(\Gamma(A, 0)) > G(E_8)$ for all sufficiently small nonzero $A \in \Sym^2_0(\R^8)$.
+  For any proper finite-index sublattice $L \lneq E_8$, the finite set $(L^*/E_8^*) \setminus \{0\}$ is nonempty and has strictly positive minimum distance $\gamma_L := \min_{k \in (L^*/E_8^*)\setminus\{0\}} \dist(k, E_8^*) > 0$.
+  By Parseval's identity on $E_8 / L$ (with $\hat{u}_0 = 0$),
+  \[
+    \sum_{k \in (L^*/E_8^*)\setminus\{0\}} \hat{u}_k^* M(k) \hat{u}_k
+    \ge 15{,}000\,\gamma_L^2 \sum_{k \neq 0} \|\hat{u}_k\|_2^2
+    = 15{,}000\,\gamma_L^2\,\|u\|_{\ell^2}^2.
+  \]
+  Combining this with $\frac{223}{40320}\tr(A^2) > 0$ and the uniform cubic remainder in~\eqref{eq:e8-expansion} shows $G(\Gamma(A, u)) > G(E_8)$ for all sufficiently small nonzero $(A, u) \in \Sym^2_0(\R^8) \times \mathcal{U}_L$.
+\end{proof}
+
+\subsection{Independent Empirical Sanity Cross-Checks}
+\label{sec:e8-sanity}
+
+The following numerical checks are \emph{not} part of the proof of Theorem~\ref{thm:e8}, but independently confirm all algebraic constants and factors of $2$:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \emph{Index-$2$ periodic perturbation ($L = D_8$):} Perturbing $E_8 = D_8 \sqcup (D_8 + \frac{1}{2}\mathbf{1})$ to $\Gamma_\varepsilon = D_8 \sqcup (D_8 + \frac{1}{2}\mathbf{1} + \varepsilon w)$ ($\|w\|_2 = 1$) excites the single nonzero wavevector $k = e_1 \in (D_8^*/E_8^*)\setminus\{0\}$ with $\hat{u}_{e_1} = -w/2$.
+  Exact summation gives $M(e_1) = 82{,}208\,I_8$, predicting $\Delta G(\varepsilon)/\varepsilon^2 \to \frac{82{,}208}{16 \cdot 544{,}320} = \frac{367}{38880} \approx 0.00943930$.
+  Antithetic exact-CVP Monte Carlo ($N = 400{,}000$, \texttt{h1\_e8\_symbolic\_proof.py}) measured $0.0094043 \pm 0.0003570$ ($-0.10\sigma$ at $\varepsilon = 0.05$, $w = \frac{1}{2}(1,1,1,1,0,0,0,0)$) and $0.0093130 \pm 0.0002475$ ($-0.51\sigma$ at $\varepsilon = 0.10$), and $0.0086355 \pm 0.0004004$ ($-2.01\sigma$ at $\varepsilon = 0.05$, $w = e_1$).
+  \item \emph{Homogeneous strain (standalone exploratory diagnostic):} On $\operatorname{diag}(e^t, e^{-t}, 1^6) E_8$ ($\tr(A^2) = 2$, exact prediction $\Delta G / t^2 = \frac{223}{20160} \approx 0.0110615$), antithetic exact-CVP Monte Carlo ($N = 600{,}000$) measured $0.011074$ ($+0.08\sigma$ at $t = 0.05$) and $0.011093$ ($+0.27\sigma$ at $t = 0.10$).
+  \item \emph{Adversarial alcove sweep (standalone exploratory diagnostic):} Across $50{,}000$ corner-, edge-, and shell-biased points inside $\calA$, we observed
+  \begin{gather*}
+    \min_{k \neq 0} \frac{\lambda_{\min}(M(k))}{\|k\|_2^2} = 73{,}243.02,
+    \qquad
+    \min_{\|k\|_2 \ge 0.55} \lambda_{\min}(M(k)) = 46{,}432.70, \\
+    \min_{k \neq 0} \frac{\lambda_{\min}(M(k))}{\sum_{v \in \Phi^+(E_8)}(1 - \cos(2\pi k \cdot v))} = 401.400834,
+  \end{gather*}
+  closely matching the exact $k \to 0$ normalized limit $401.4$.
+\end{itemize}
+
+\section{Strict Lattice Local Optimality of \texorpdfstring{$\Lambda_{24}$}{Lambda24} and \texorpdfstring{$BW_{16}$}{BW16}}
+\label{sec:leech-bw16}
+
+\subsection{Proof of Theorem~\ref{thm:leech} (24D Leech Lattice, Zero Monte Carlo)}
+
+\begin{proof}[Proof of Theorem~\ref{thm:leech}]
+  \textbf{(a) Exact Voronoi facets.}
+  Recall Voronoi's criterion~\cite{voronoi1908deuxieme}: a nonzero vector $v \in \Lambda$ is Voronoi-relevant if and only if $\pm v$ are the unique shortest vectors in the coset $v + 2\Lambda$.
+  In the even unimodular lattice $\Lambda_{24}$ ($\det\Lambda_{24} = 1$, minimum squared norm $4$), suppose $v, w \in \Lambda_{24}$ satisfy $v - w \in 2\Lambda_{24}$ with $w \neq \pm v$.
+  Then $u_+ := (v + w)/2$ and $u_- := (v - w)/2$ are both nonzero vectors in $\Lambda_{24}$, so $\|u_+\|_2^2 \ge 4$ and $\|u_-\|_2^2 \ge 4$, and the parallelogram law forces
+  \[
+    \frac{1}{2}\bigl(\|v\|_2^2 + \|w\|_2^2\bigr) = \|u_+\|_2^2 + \|u_-\|_2^2 \ge 8.
+  \]
+  Hence every norm-$4$ vector ($196{,}560$ vectors) and every norm-$6$ vector ($16{,}773{,}120$ vectors) is unique up to sign in its coset modulo $2\Lambda_{24}$, and cannot share a coset with a shorter vector.
+  Conversely, every norm-$8$ vector ($398{,}034{,}000$ vectors) belongs to an orthogonal frame of $24$ pairs ($48$ vectors in the same coset mod $2\Lambda_{24}$;~\cite[Ch.~10, Thm.~28]{conway1999splag}).
+  Summing cosets yields the exact identity
+  \begin{align*}
+    1 + \frac{196{,}560}{2} + \frac{16{,}773{,}120}{2} + \frac{398{,}034{,}000}{48}
+    &= 1 + 98{,}280 + 8{,}386{,}560 + 8{,}292{,}375 \\
+    &= 16{,}777{,}216 = 2^{24} = |\Lambda_{24} / 2\Lambda_{24}|.
+  \end{align*}
+  All nonzero cosets are exhausted, so $\calV(\Lambda_{24})$ has exactly $196{,}560$ norm-$4$ facets (at half-distance $h_4 = 1$) and $16{,}773{,}120$ norm-$6$ facets (at half-distance $h_6 = \sqrt{3/2}$), with zero norm-$\ge 8$ facets.
+
+  \textbf{(b) Irreducibility of $\mathrm{Co}_0$ on $\Sym^2_0(\R^{24})$.}
+  Since $-I_{24}$ acts trivially on $\Sym^2_0(\R^{24})$ ($\dim = 299$), the representation factors through Conway's simple group $\mathrm{Co}_1 = \mathrm{Co}_0 / \{\pm I_{24}\}$.
+  First, $(\Sym^2_0(\C^{24}))^{\mathrm{Co}_1} = \{0\}$: $\mathrm{Co}_0$ contains the monomial Golay subgroup $2^{12} : M_{24}$~\cite[Ch.~10]{conway1999splag}; sign flips by codewords of the self-dual binary Golay code $\mathcal{G}_{24}$ (minimum weight $8 > 2$) kill all off-diagonal entries of any invariant symmetric matrix $B$, while transitivity of $M_{24}$ on the $24$ coordinates forces all diagonal entries of $B$ to be equal, whence $\tr(B) = 0 \implies B = 0$.
+  Second, by the ATLAS of Finite Groups~\cite{conway1985atlas}, the smallest nontrivial irreducible complex representation of $\mathrm{Co}_1$ has dimension $276$.
+  Since $299 < 2 \times 276 = 552$ and no trivial summand exists, $\Sym^2_0(\C^{24})$ (and a fortiori $\Sym^2_0(\R^{24})$) is irreducible.
+
+  \textbf{(c) Zero-Monte-Carlo Bonferroni spherical-cap upper bound on $G(\Lambda_{24})$.}
+  By Conway, Parker, and Sloane~\cite{conway1982covering}, the covering radius of $\Lambda_{24}$ is $R_{\mathrm{cov}}(\Lambda_{24}) = \sqrt{2}$, so $\calV(\Lambda_{24}) \subset B_{24}(0, \sqrt{2})$.
+  Let $F(r) := \Vol(\calV(\Lambda_{24}) \cap B_{24}(0, r))$, which is nondecreasing with $F(0) = 0$ and $F(\sqrt{2}) = 1$.
+  By Fubini's theorem (layer-cake integration),
+  \begin{equation}
+    \label{eq:layer-cake}
+    24\,G(\Lambda_{24}) = \int_{\calV(\Lambda_{24})} \|x\|_2^2\,dx = \int_0^2 \bigl(1 - F(\sqrt{t})\bigr)\,dt.
+  \end{equation}
+  By part~(a) and the union bound (first-order Bonferroni inequality), for every $r \in [0, \sqrt{2}]$,
+  \[
+    F(r) \ge \phi(r) := \Vol\bigl(B_{24}(0, r)\bigr) - 196{,}560\,\mathrm{Cap}_{24}(r, 1) - 16{,}773{,}120\,\mathrm{Cap}_{24}\!\left(r, \sqrt{\tfrac{3}{2}}\right),
+  \]
+  where $\mathrm{Cap}_{24}(r, h) := 0$ for $0 \le r \le h$, and for $r > h > 0$ with $\alpha = \arccos(h/r) \in (0, \pi/2)$ the spherical-cap volume is given explicitly by
+  \begin{align*}
+    \mathrm{Cap}_{24}(r, h)
+    &= \Vol\bigl(B_{23}(0, 1)\bigr) \int_h^r (r^2 - x^2)^{23/2}\,dx
+    = \Vol\bigl(B_{23}(0, 1)\bigr)\,r^{24}\, I_{24}(\alpha), \\
+    I_{2k}(\alpha) &:= \int_0^\alpha \sin^{2k}\theta\,d\theta.
+  \end{align*}
+  Integration by parts yields the exact finite recurrence $I_0(\alpha) = \alpha$ and $I_{2k}(\alpha) = \frac{2k-1}{2k} I_{2k-2}(\alpha) - \frac{\cos\alpha\sin^{2k-1}\alpha}{2k}$ for $k = 1, \dots, 12$.
+  Discretize $[0, 2]$ uniformly into $M = 1{,}000$ intervals $[t_k, t_{k+1}]$ ($t_k = 2k/M$, $\Delta t = 2/M$).
+  Because $F(\sqrt{t})$ is nondecreasing and $\phi(0) = 0$, for every $t \in [t_k, t_{k+1}]$ we have $F(\sqrt{t}) \ge \underline{F}_k := \max_{0 \le j \le k} \phi(\sqrt{t_j}) \ge 0$, yielding the rigorous upper bound
+  \[
+    G(\Lambda_{24}) \le \frac{1}{24} \sum_{k=0}^{M-1} (1 - \underline{F}_k)\,\Delta t.
+  \]
+  Evaluating this sum via the positive, cancellation-free series $I_{24}(\alpha) = \sum_{j=0}^{\infty}\frac{(2j)!}{4^j(j!)^2(2j+25)}s^{2j+25}$ ($s^2 = 1 - h^2/t_k \in (0, \frac{1}{2}]$, $J = 240$ terms with rigorous geometric tail bound) in $256$-bit outward-rounded pure standard-library dyadic arithmetic (\texttt{verify\_\allowbreak all\_\allowbreak stdlib.py}, $0.172\,\mathrm{s}$, zero third-party packages; independently matched to $15$ decimal digits by $50$-digit \texttt{mpmath.iv} in \texttt{h2\_\allowbreak bw16\_\allowbreak leech\_\allowbreak optimality.py}, whose closed-form recurrence is cross-checked offline against adaptive \texttt{mpmath.quad} to relative error $1.89 \times 10^{-22}$) certifies $\max_k \underline{F}_k \ge 0.815411446$ and
+  \[
+    G(\Lambda_{24}) \le 0.0677940655 \;<\; \frac{24}{325} = 0.0738461538\dots
+  \]
+  (consistently bracketing the exact value $G(\Lambda_{24}) \approx 0.065752384$ computed from the Borcherds--Conway--Queen $307$ hole orbits in~\cite{mccullough2026leech}, without relying on hole-orbit tables or on Monte Carlo sampling).
+  By Theorem~\ref{thm:multishell} ($n = 24$, $\rho_{\min}^2 = 1$), the strain curvature satisfies
+  \[
+    c(\Lambda_{24}) \ge \frac{25}{276}\left(\frac{24}{325} - 0.0677940655\right) \ge 5.481964 \times 10^{-4} > 0,
+  \]
+  proving strict local optimality of $\Lambda_{24}$ among all lattices in $\R^{24}$.
+\end{proof}
+
+\subsection{Proof of Theorem~\ref{thm:bw16} (16D Barnes--Wall Lattice)}
+
+Index coordinates of $\R^{16}$ by $k \in \{0, \dots, 15\}$ identified with $(b_0, b_1, b_2, b_3) \in \F_2^4$ via little-endian binary expansion $k = b_0 + 2b_1 + 4b_2 + 8b_3$; we write $e_0, \dots, e_{15}$ for the standard basis of $\R^{16}$ (and $\F_2^{16}$) and $\varepsilon_0 = (1,0,0,0), \dots, \varepsilon_3 = (0,0,0,1)$ for the standard basis of $\F_2^4$ (so index $1$ corresponds to $\varepsilon_0$).
+In Construction~D coordinates~\cite{conway1999splag}, the Barnes--Wall lattice is
+\begin{equation}
+  \label{eq:bw16-constD}
+  BW_{16} := \RM(1, 4) + 2\,\RM(3, 4) + 4\Z^{16} \subset \Z^{16},
+\end{equation}
+where $\RM(r, 4) \subseteq \{0, 1\}^{16}$ consists of evaluations of Boolean polynomials of degree $\le r$ on $\F_2^4$ (so $\RM(3, 4)$ is the even-parity code, $\RM(3,4) + 2\Z^{16} = D_{16}$).
+Since $\dim\RM(1,4) = 5$ and $\dim\RM(3,4) = 15$, $\det(BW_{16}) = 4^{16}/(2^5 \cdot 2^{15}) = 2^{12}$ and minimum squared norm is $d_{\min}^2(BW_{16}) = 8$.
+Rescaling by $2^{-3/4}$ yields unit covolume $\det = 1$ with $\rho_{\min}^2 = \frac{8}{4 \cdot 2^{3/2}} = \frac{1}{\sqrt{2}}$.
+
+\begin{proposition}[Exact Algebraic Irreducibility of $\Aut(BW_{16})$ and $\Stab(v_8)$]
+  \label{prop:bw16-irred}
+  \leavevmode
+  \begin{enumerate}[label=\textup{(\alph*)},leftmargin=*,nosep]
+    \item $\Aut(BW_{16})$ acts absolutely irreducibly on $\Sym^2_0(\R^{16})$ ($\dim = 135$).
+    \item For a minimal vector $v_8 = (2, 2, 0, \dots, 0) \in BW_{16}$, the stabilizer $\Stab_{\Aut(BW_{16})}(v_8)$ acts absolutely irreducibly on $v_8^\perp$ ($\dim = 15$). In particular, the norm-$8$ facet inertia tensor is strictly isotropic: $S_{v_8} = s_8(I_{16} - \frac{1}{8}v_8 v_8^\top)$.
+  \end{enumerate}
+\end{proposition}
+
+\begin{proof}
+  \textbf{(a)} We exhibit three explicit subgroups/elements of $\Aut(BW_{16})$ (each also verified symbolically on all $21$ lattice generators in \texttt{h2\_bw16\_exact\_irred.py}) and compute the $\C$-linear commutant $\End_{\Aut(BW_{16})}(\Sym^2_0(\C^{16}))$:
+  \begin{enumerate}[label=\emph{Step~\arabic*:},leftmargin=*,nosep]
+    \item \emph{Sign-flip subgroup $S = \{\operatorname{diag}((-1)^c) : c \in \RM(2, 4)\} \le \Aut(BW_{16})$.}
+    Flipping signs on $\supp(c)$ changes $c_0 + 2c_1 + 4z \in BW_{16}$ by $-2(c \odot c_0) - 4(c \odot c_1) - 8(c \odot z)$, which lies in $BW_{16}$ because $\deg(c \odot c_0) \le 2 + 1 = 3 \implies c \odot c_0 \in \RM(3, 4)$.
+    Decompose $\Sym^2_0(\C^{16}) = \calD_0 \oplus \bigoplus_{0 \le i < j \le 15} \C E_{ij}$, where $\calD_0$ is the $15$-dimensional traceless diagonal subspace and $E_{ij} = e_i e_j^\top + e_j e_i^\top$.
+    $S$ acts trivially on $\calD_0$ and by the character $\chi_{ij}(c) = (-1)^{c_i \oplus c_j}$ on $\C E_{ij}$.
+    Because $\RM(2, 4)^\perp = \RM(1, 4)$ has minimum Hamming weight $8 > 4$, no vector of weight $2$ or $4$ lies in $\RM(2, 4)^\perp$; hence the $120$ characters $\chi_{ij}$ are all nontrivial and pairwise distinct.
+    By Schur's lemma, every $T \in \End_S(\Sym^2_0(\C^{16}))$ preserves $\calD_0$ and acts as a scalar $\lambda_{ij}$ on each $\C E_{ij}$.
+    \item \emph{Affine coordinate permutations $\AGL(4, 2) \le \Aut(BW_{16})$.}
+    Affine bijections of $\F_2^4$ preserve Boolean degree and hence preserve~\eqref{eq:bw16-constD}.
+    Because $\AGL(4, 2)$ acts $2$-transitively on $\F_2^4$: (i)~it acts transitively on unordered pairs $\{i, j\}$, forcing $\lambda_{ij} = \lambda_{\mathrm{off}}$ for all $i < j$; (ii)~the standard permutation representation of any $2$-transitive group splits as $\C\mathbf{1} \oplus \calD_0$ with $\calD_0$ irreducible, forcing $T|_{\calD_0} = \lambda_{\mathrm{diag}} I_{\calD_0}$.
+    Thus $\End_{S \rtimes \AGL(4,2)}(\Sym^2_0(\C^{16})) = \C P_{\calD_0} \oplus \C P_{\mathrm{off}}$.
+    \item \emph{Walsh--Hadamard automorphism $U := \frac{1}{4} H_{16} \in \Aut(BW_{16})$.}
+    Here $(H_{16})_{ab} = (-1)^{\langle a, b \rangle_{\F_2^4}}$, so $U = U^\top = U^{-1} \in O(16)$.
+    On generators of~\eqref{eq:bw16-constD}: $U\mathbf{1} = 4e_0 \in 4\Z^{16}$; for any nonconstant $c_0(i) = \frac{1}{2}(1 - (-1)^{\beta + \omega\cdot i}) \in \RM(1, 4)$ ($\beta \in \F_2$, $\omega \neq 0$), $U c_0 = 2e_0 \pm 2e_\omega \in 2\,\RM(3, 4) + 4\Z^{16}$; for $2(e_0 + e_j) \in 2\,\RM(3, 4)$ ($j \neq 0$), $(U(2e_0 + 2e_j))_a = \frac{1}{2}(1 + (-1)^{\langle a, j\rangle}) = \mathbf{1}_{\{\langle a, j\rangle = 0\}} \in \RM(1, 4)$; and $U(4e_0) = \mathbf{1} \in \RM(1, 4)$.
+    Thus $U \in \Aut(BW_{16})$.
+    Conjugating the traceless diagonal matrix $D := \operatorname{diag}((-1)^{b_0}) \in \calD_0$ by $U$ yields
+    \[
+      (U D U^\top)_{ab} = \frac{1}{16} \sum_{i \in \F_2^4} (-1)^{\langle a \oplus b, i\rangle + \langle \varepsilon_0, i \rangle} = \delta_{a \oplus b,\, \varepsilon_0} = (P_{\oplus 1})_{ab},
+    \]
+    which has identically zero diagonal and hence lies purely in $\im(P_{\mathrm{off}})$.
+    Any $T = \lambda_{\mathrm{diag}} P_{\calD_0} + \lambda_{\mathrm{off}} P_{\mathrm{off}}$ commuting with $U$ satisfies $\lambda_{\mathrm{off}} P_{\oplus 1} = T(U D U^\top) = U T(D) U^\top = \lambda_{\mathrm{diag}} P_{\oplus 1}$, forcing $\lambda_{\mathrm{diag}} = \lambda_{\mathrm{off}}$ and $\End_{\Aut(BW_{16})}(\Sym^2_0(\C^{16})) = \C I_{135}$.
+  \end{enumerate}
+
+  \textbf{(b)} Let $\mathcal{S}^0_{v_8} := \{c \in \RM(2, 4) : c_0 = c_1 = 0\}$ (a $9$-dimensional subspace of $\RM(2, 4)$) act by sign flips; every element of $\mathcal{S}^0_{v_8}$ fixes $v_8 = 2(e_0 + e_1)$.
+  On the orthogonal basis $\{e_0 - e_1, e_2, \dots, e_{15}\}$ of $v_8^\perp$, $\mathcal{S}^0_{v_8}$ acts trivially on $e_0 - e_1$ and by the evaluation character $c \mapsto (-1)^{c_k}$ on $e_k$ ($k \in \{2, \dots, 15\}$).
+  These $15$ characters are pairwise distinct because $(\mathcal{S}^0_{v_8})^\perp = \RM(1, 4) + \F_2 e_0 + \F_2 e_1$: the zero coset $\operatorname{span}(e_0, e_1)$ is supported inside $\{0, 1\}$, while every nonzero vector in $\RM(1, 4)$ has Hamming weight $\ge 8$, so adding any element of $\operatorname{span}(e_0, e_1)$ leaves weight $\ge 6 > 2$; hence neither $e_a$ nor $e_a \oplus e_b$ ($2 \le a < b \le 15$) lies in $(\mathcal{S}^0_{v_8})^\perp$.
+  Next, the subgroup of $\GL(4, 2) \le \AGL(4, 2)$ fixing $\varepsilon_0 = (1,0,0,0) \in \F_2^4$ fixes $\{0, 1\}$ pointwise (hence fixes $v_8$) and acts transitively on $\F_2^4 \setminus \{0, \varepsilon_0\} = \{2, \dots, 15\}$, forcing equal eigenvalues on $e_2, \dots, e_{15}$.
+  Finally, let $BH := I_4 \otimes \frac{1}{2}H_4 \in O(16)$ act by $(H_4)_{rs} = (-1)^{\langle r, s\rangle_{\F_2^2}}$ on each of the four $4$-blocks $B_c = \{4c, 4c+1, 4c+2, 4c+3\}$ ($c = b_2 + 2b_3 \in \{0,1,2,3\}$).
+  We verify $BH \in \Aut(BW_{16})$ directly on all generators of~\eqref{eq:bw16-constD}. On $\RM(1,4)$, $BH(\mathbf{1}) = 2(e_0+e_4+e_8+e_{12}) \in 2\,\RM(3,4)$, $BH(b_2)$ and $BH(b_3)$ have two entries equal to $2$ (even weight, in $2\,\RM(3,4)$), and $BH(b_0) = (1 \oplus b_1) - 2(e_1+e_5+e_9+e_{13})$, $BH(b_1) = (1 \oplus b_0) - 2(e_2+e_6+e_{10}+e_{14}) \in \RM(1,4) + 2\,\RM(3,4) + 4\Z^{16}$ (since $1 \oplus b_1, 1 \oplus b_0 \in \RM(1,4)$ and each $-2$ correction has even weight $4$). On $2D_{16}$, $BH(4e_0)$ and $BH(2(e_0+e_j))$ ($j \in \{1,2,3\}$) have even-weight entries in $\{0,2\}$, while for $j \in B_c$ ($c \neq 0$), $BH(2(e_0+e_j))$ has support $B_0 \cup B_c$ (an affine hyperplane in $(b_2, b_3)$, hence in $\RM(1,4)$) with $0$ or $2$ negative entries (even weight in bit-plane~$1$, hence in $BW_{16}$).
+  Since $BH^2 = I_{16}$, $BH \in \Aut(BW_{16})$.
+  Composing with the bit-swap $P_{\mathrm{bit}_0 \leftrightarrow \mathrm{bit}_1} \in \GL(4, 2) \le \Aut(BW_{16})$ gives $g_{\mathrm{mix}} := P_{\mathrm{bit}_0 \leftrightarrow \mathrm{bit}_1} BH \in \Aut(BW_{16})$, which satisfies $BH(v_8) = 2(e_0 + e_2) \mapsto 2(e_0 + e_1) = v_8$ and $BH(e_0 - e_1) = e_1 + e_3 \mapsto e_2 + e_3 \in \operatorname{span}\{e_2, \dots, e_{15}\}$ (also verified symbolically on all $21$ generators in \texttt{h2\_bw16\_exact\_irred.py}), forcing all $15$ eigenvalues to coincide.
+\end{proof}
+
+\begin{proof}[Proof of Theorem~\ref{thm:bw16}]
+  \textbf{(a)} Exhaustive exact integer closest-vector classification of all $2^{16} - 1 = 65{,}535$ nonzero cosets of $BW_{16} / 2BW_{16}$ (verified in pure standard-library integer arithmetic in \texttt{verify\_\allowbreak all\_\allowbreak stdlib.py}, $0.205\,\mathrm{s}$, and independently in \texttt{h2\_\allowbreak bw16\_\allowbreak leech\_\allowbreak optimality.py}) via Voronoi's criterion~\cite{voronoi1908deuxieme} identifies exactly $2{,}160$ cosets of minimum squared norm $8$ with multiplicity $2$ ($4{,}320$ facets) and $30{,}720$ cosets of minimum squared norm $12$ with multiplicity $2$ ($61{,}440$ facets), matching~\cite{pookkolb2023voronoi}.
+  \textbf{(b)} is Proposition~\ref{prop:bw16-irred}.
+  \textbf{(c)} Substituting $n = 16$, $\rho_{\min}^2(BW_{16}) = 1/\sqrt{2}$, and Pook-Kolb, Agrell, and Allen's exact quantizer constant $G(BW_{16}) = 0.068297622489\dots$~\cite{pookkolb2023voronoi} into Theorem~\ref{thm:multishell} gives
+  \[
+    \frac{2n}{(n+1)(n+2)}\,\rho_{\min}^2(BW_{16}) = \frac{16}{153\sqrt{2}} \approx 0.0739458072 > G(BW_{16}),
+  \]
+  and $c(BW_{16}) \ge \frac{17}{120}\bigl(\frac{16}{153\sqrt{2}} - G(BW_{16})\bigr) = 0.000800159\dots > 0$.
+\end{proof}
+
+\subsection{Empirical Multi-Shell Confirmation and 16D Periodic Stability Probe}
+\label{sec:bw16-numerical}
+
+The following measurements are empirical diagnostics (not used in proving Theorem~\ref{thm:bw16}):
+\begin{itemize}[leftmargin=*,nosep]
+  \item \emph{Multi-shell curvature boost:} Casting rays from $40{,}000$ exact-CVP uniform samples in $\calV(BW_{16})$ (\texttt{h2\_bw16\_leech\_optimality.py}) yields shell volume fractions $\theta_8 \approx 0.965025$, $\theta_{12} \approx 0.034975$ and transverse facet moments $\E_{F_8}[\|y\|_2^2] \approx 0.519355$, $\E_{F_{12}}[\|y\|_2^2] \approx 0.249952$ (pyramid cross-check $G_{\mathrm{pyr}} = 0.0683003$ vs.\ exact $0.0682976$).
+  The $3.5\%$ second-shell volume boosts $\overline{\rho^2}(BW_{16}) \approx 0.719472$ ($+1.75\%$ above $\rho_{\min}^2 = 0.707107$), raising the Theorem~\ref{thm:multishell} curvature prediction from the lower bound $0.0008002$ to $c(BW_{16}) \approx 0.0009834$.
+  Direct antithetic exact-CVP Monte Carlo on $\operatorname{diag}(e^t, e^{-t}, 1^{14}) BW_{16}$ ($N = 120{,}000$) measured $c_{\mathrm{MC}} = 0.0009866 \pm 0.0000903$ ($+0.04\sigma$ vs.\ $0.0009834$ at $t = 0.06$, separating it cleanly from the single-shell bound $0.0008002$) and $0.0010386 \pm 0.0000678$ ($+0.81\sigma$ at $t = 0.10$).
+  \item \emph{Periodic stability probe:} Both relevant shells of $BW_{16}$ are spherical $4$-designs. Modeling the $3.5\%$ norm-$12$ shell with isotropic $S_{v_{12}}$ (while norm-$8$ isotropy is proved rigorously in Proposition~\ref{prop:bw16-irred}(b)) gives a positive analytic $k \to 0$ transverse Bloch-wave eigenvalue $+0.015728$ ($+0.012707$ from shell~$8$, $+0.003021$ from shell~$12$), and all $1{,}822/1{,}822$ sampled wavevectors in the dual torus had strictly positive $\lambda_{\min}(M_{BW_{16}}(k))$.
+  Extending Theorem~\ref{thm:e8}'s interval certification to full periodic perturbations of $BW_{16}$ (non-Coxeter automorphism group, $65{,}760$ facets, anisotropic check for $S_{v_{12}}$) remains an open problem.
+\end{itemize}
+
+\section{Dimension 32 and the Spherical \texorpdfstring{$7$}{7}-Design Rigidity Barrier}
+\label{sec:32d}
+
+In dimension $n = 32$, the sphere lower bound is $G(B_{32}) = \frac{[\Gamma(17)]^{1/16}}{34\pi} \approx 0.06366635$, while Zador's random-coding upper bound~\cite{zador1982asymptotic,conway1982voronoi} is
+\[
+  G_{\mathrm{Zador}}(32) := \frac{34}{32}\,G(B_{32})\,\Gamma\!\left(1 + \frac{2}{32}\right) \approx 0.06545243,
+\]
+guaranteeing the existence of $32$-dimensional quantizers with $G \le 0.06545243$.
+A natural question is whether among the $85$ doubly-even self-dual binary codes of length $32$~\cite{conway1980enumeration} (of which five are extremal $[32, 16, 8]$ codes), an alternative extremal even unimodular lattice obtained via Construction~$\mathrm{B}^+$,
+\[
+  \Lambda(\mathcal{C}) := \frac{1}{\sqrt{8}}\Bigl[(2\mathcal{C} + 4 D_{32}) \cup (\mathbf{1} + 2\mathcal{C} + 4 D_{32})\Bigr] \qquad (\det = 1,\; d_{\min}^2 = 4,\; \tau = 146{,}880),
+\]
+beats $BW_{32} \cong \Lambda(\RM(2, 5))$ or crosses Zador's bound.
+
+We constructed $\Lambda(\RM(2, 5))$ and $\Lambda(\QR_{32})$ from the $[32, 16, 8]$ extended quadratic residue code $\QR_{32}$ (Conway--Pless code $C_{82}$~\cite{conway1980enumeration}; the resulting extremal Construction~$\mathrm{B}^+$ lattices are non-isometric~\cite{conway1980enumeration,conway1999splag}).
+Because the set of $4$-subset coverages by weight-$8$ codewords is permutation invariant---in $\RM(2, 5)$, the $620$ weight-$8$ codewords are the affine $3$-flats of $\F_2^5$, so every $4$-subset has coverage $7$ (if it forms a $2$-flat) or $1$ (otherwise)---sampling the $21$ triples $\{0, i, j\}$ ($1 \le i < j \le 7$) yields histogram $\{1: 588,\, 7: 21\}$ for $\RM(2, 5)$ versus $\{0: 189,\, 1: 210,\, 2: 126,\, 3: 63,\, 4: 21\}$ for $\QR_{32}$, exhibiting $4$-subsets outside $\{1, 7\}$ and certifying code non-equivalence.
+We evaluated both lattices on $N = 80{,}000$ identical random points uniform in $[0, 8)^{32}$ (which projects identically uniformly onto $\R^{32}/\sqrt{8}\Lambda(\mathcal{C})$ because $8\Z^{32} \subset 4 D_{32} \subset \sqrt{8}\Lambda(\mathcal{C})$).
+Every sample was solved by $100\%$-certified exact CVP (\texttt{h3b\_32d\_highprec.py}: evaluate all $65{,}536$ unconstrained $4\Z^{32}$ codeword scores for each of the two cosets $0$ and $\mathbf{1}$, apply exact $D_{32}$ parity repair to the top $128$, and certify exactness whenever the best valid distance does not exceed the $129$-th unconstrained lower bound; $0$ uncertified samples, $0$ top-$128$ fallbacks triggered):
+\begin{align*}
+  G\bigl(\Lambda(\RM(2, 5))\bigr) &= 0.065545 \pm 0.000018 \qquad (+5.17\sigma \text{ above } G_{\mathrm{Zador}}(32)), \\
+  G\bigl(\Lambda(\QR_{32})\bigr) &= 0.065548 \pm 0.000018 \qquad (+5.30\sigma \text{ above } G_{\mathrm{Zador}}(32)), \\
+  G\bigl(\Lambda(\QR_{32})\bigr) - G\bigl(\Lambda(\RM(2, 5))\bigr) &= +0.0000024 \pm 0.0000253 \qquad (+0.09\sigma).
+\end{align*}
+
+This honest negative result reflects a structural barrier: by Venkov's theorem on modular forms and spherical designs~\cite{venkov2001reseaux}, every extremal even unimodular lattice in $\R^{32}$ shares the same theta series and every nonempty shell forms a spherical $7$-design, tightly constraining the radial distribution of $\calV(\Lambda)$ slightly above Zador's bound.
+Moreover, Theorem~\ref{thm:multishell}'s single-shell packing threshold at $n = 32$ is $\frac{64}{33 \cdot 34} \cdot 1 = 0.057041 < G(B_{32}) < G(BW_{32})$, so even proving lattice local optimality of $BW_{32}$ requires establishing a multi-shell volume-weighted mean $\overline{\rho^2}(BW_{32}) > 1.149$.
+Breaking Zador's $0.065452$ threshold in $\R^{32}$ likely requires non-unimodular or numerically relaxed lattices that trade minimal-shell packing density for lower covering radius (analogous to $D_3^*$ versus $D_3$).
+
+\section{Reproducibility and Verification Architecture}
+\label{sec:repro}
+
+Our computer-assisted certification of Theorem~\ref{thm:e8} strictly separates \emph{certificate generation} from \emph{independent minimal-trust verification}. All code, certificates, and Lean~4 files are archived at \href{https://github.com/mikewolfd/fast-silicon/tree/main/research/01-quantization-locks-what-covering-breaks}{\texttt{github.com/mikewolfd/fast-silicon}} in directory \texttt{research/\allowbreak 01-\allowbreak quantization-\allowbreak locks-\allowbreak what-\allowbreak covering-\allowbreak breaks}:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Untrusted certificate generator (\texttt{h1\_\allowbreak e8\_\allowbreak generate\_\allowbreak cert.py}):} Uses floating-point search solely to bisect longest edges of $\calA$ into $5{,}510$ leaves ($309$ ball + $5{,}201$ Loewner, max depth $21$) and serialize the rational split tree as \texttt{e8\_\allowbreak alcove\_\allowbreak cert.json} ($66.4\,\mathrm{KB}$). Nothing computed by the generator is trusted.
+  \item \textbf{Unified zero-dependency verifier for all four theorems (\texttt{verify\_\allowbreak all\_\allowbreak stdlib.py}):} Runs under \texttt{python3 -S} (with site-packages disabled) importing \emph{only} Python standard-library modules (\texttt{fractions}, \texttt{itertools}, \texttt{json}, \texttt{multiprocessing}, \texttt{os}, \texttt{pathlib}, \texttt{time}), with zero \texttt{mpmath}, zero \texttt{numpy}, zero \texttt{scipy}, zero \texttt{sympy}, and zero floating-point arithmetic.
+  In a single run (\textbf{$6.76\,\mathrm{s}$} on $12$ CPU cores), it verifies: (i)~all eight stages of Theorem~\ref{thm:e8} via \texttt{h1\_\allowbreak e8\_\allowbreak verify\_\allowbreak stdlib.py} (exact Cartan unimodularity, $240$ roots, alcove volume $1/696{,}729{,}600$, $R_{\mathrm{cov}}(E_8) = 1$, $W(E_7)$ rank-$35$ uniqueness, exact moments, all five $\Q[k_1,\dots,k_8,u_1,\dots,u_8]$ $2/4/6$-design polynomial identities, $630$-pair polarization for $c(E_8) = 223/40320$, $128$-bit Machin $\pi$ and alternating Taylor bounds for $\cos(2\pi x)$ with truncation $< 2^{-151}$, exact partition volume sum and ball-leaf norms $\|q_j\|_2^2 \le 29/96 < 121/400$, and all $46{,}809$ symmetric $8\times 8$ matrices via $128$-bit outward-rounded integer-dyadic $LDL^\top$ with minimum pivot lower bound $803.57271878 > 0$); (ii)~Theorem~\ref{thm:multishell}'s exact rational elimination identity; (iii)~Theorem~\ref{thm:leech}'s $2^{24}$ coset exhaustion and $256$-bit zero-cancellation Bonferroni cap integral ($0.172\,\mathrm{s}$, $G(\Lambda_{24}) \le 0.067794065493623 < 24/325$, matching $50$-digit \texttt{mpmath.iv} to $< 5 \times 10^{-16}$); and (iv)~Theorem~\ref{thm:bw16}'s pure-integer HNF basis ($\det = 4096$), exhaustive bit-parallel Voronoi classification of all $65{,}535$ nonzero cosets ($0.205\,\mathrm{s}$), Proposition~\ref{prop:bw16-irred} exact irreducibility ($0.028\,\mathrm{s}$), and $256$-bit curvature check.
+  \item \textbf{Independent cross-check verifiers (\texttt{h1\_\allowbreak e8\_\allowbreak verify\_\allowbreak cert.py}, \texttt{h1\_\allowbreak e8\_\allowbreak symbolic\_\allowbreak proof.py}, \texttt{h2\_\allowbreak bw16\_\allowbreak leech\_\allowbreak optimality.py}, and \texttt{h2\_\allowbreak bw16\_\allowbreak exact\_\allowbreak irred.py}):} Independently replay Theorem~\ref{thm:e8} via $30$--$50$ decimal-digit \texttt{mpmath.iv} Interval Cholesky ($221.68\,\mathrm{s}$, matching the minimum pivot $803.57271878$ to $10$ significant digits), cross-check symbolic derivations in \texttt{SymPy} and Theorem~\ref{thm:leech} in $50$-digit \texttt{mpmath.iv}, and host the empirical Monte Carlo sanity checks of Sections~\ref{sec:e8-sanity} and~\ref{sec:bw16-numerical}.
+  \item \textbf{Deliberate negative controls:} \texttt{verify\_\allowbreak all\_\allowbreak stdlib.py} enforces non-vacuity across all three computer-certified theorems: on $E_8$ at vertex $v_8 = (0^6, \frac{1}{2}, \frac{1}{2})$ (exact $\lambda_{\min}(M(v_8)) = 52{,}664$), $LDL^\top$ accepts $\mu = 52{,}663$ (minimum pivot lower bound $1.00000000$) and rejects $\mu = 52{,}665$; on $\Lambda_{24}$, the fake threshold $0.0677$ is rejected; on $BW_{16}$, the fake value $G = 0.074$ is rejected.
+  \item \textbf{Lean~4 kernel-verified structural formalization and Comparator specification:} The standalone artifact directory bundles \texttt{E8LocalOptimality.lean}, its frozen \texttt{sorry}-stubbed challenge specification \texttt{E8LocalOptimalitySpec.lean}, a \texttt{leanprover/comparator} manifest \texttt{comparator\_\allowbreak challenge.json}, pinned \texttt{lean-toolchain} (\texttt{leanprover/\allowbreak lean4:\allowbreak v4.36.0}), and \texttt{lakefile.toml} (Mathlib \texttt{v4.36.0}), plus the scope card \texttt{SCOPE.md} and manifest \texttt{formalization.yaml} (\texttt{v0.4} schema).
+  It formalizes the exact rational $E_8$ identities (\texttt{facet\_\allowbreak hessian\_\allowbreak coeffs\_\allowbreak exact}, \texttt{strain\_\allowbreak coeff\_\allowbreak exact}, and auxiliary identities), the binary bisection covering lemma (\texttt{simplex\_\allowbreak bisection\_\allowbreak cover}), structural certificate-tree induction (\texttt{alcove\_\allowbreak coercivity\_\allowbreak of\_\allowbreak cert\_\allowbreak tree}), and the conditional Bloch-wave theorem \texttt{e8\_\allowbreak bloch\_\allowbreak hessian\_\allowbreak strictly\_\allowbreak positive\_\allowbreak definite}.
+  All nine theorems compile cleanly under \texttt{lake build} ($0$ errors), match the frozen challenge specification \texttt{E8LocalOptimalitySpec.lean} verbatim with zero signature drift, depend strictly on the three standard axioms \texttt{propext}, \texttt{Classical.choice}, and \texttt{Quot.sound} (with zero axioms for \texttt{weyl\_\allowbreak order\_\allowbreak factorization}), and pass automated opaque-conclusion vacuity and hygiene checks (zero \texttt{sorry}, \texttt{admit}, custom \texttt{axiom}, or \texttt{native\_decide}).
+  As documented in \texttt{SCOPE.md}, the concrete leaf obligations over \texttt{e8\_\allowbreak alcove\_\allowbreak cert.json} and the affine Weyl reduction remain hypotheses of the Lean theorem discharged externally by \texttt{verify\_\allowbreak all\_\allowbreak stdlib.py} and Section~\ref{sec:e8}; internalizing the leaf arithmetic replay directly inside Lean~4 is left for future work.
+\end{enumerate}
+
+\section*{Acknowledgments and AI-Assistance Disclosure}
+This work was directed, verified, and authored by Michael Deeb, who takes full scholarly responsibility for all theorems, proofs, and software artifacts.
+Large language models---specifically \textbf{Gemini Neon xHigh} and \textbf{Fable 5.2 Max}---provided substantial AI research assistance across conjecture exploration, proof drafting, adversarial mathematical refereeing, symbolic and interval verifier implementation, Lean~4 formalization, and manuscript editing.
+In accordance with arXiv, IEEE, and journal authorship policies, AI systems are not listed as coauthors; every mathematical identity, interval certificate, and Lean theorem reported herein was independently executed and verified via the standalone zero-dependency stdlib replay verifier (\texttt{python3 -S}) and the Lean~4.36/Mathlib kernel.
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}
