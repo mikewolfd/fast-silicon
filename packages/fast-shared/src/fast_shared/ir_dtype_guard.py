@@ -1334,6 +1334,19 @@ class _MlxAstChecker(ast.NodeVisitor):
                         call.lineno,
                         f"Transposed/non-contiguous view passed as `{iname}` to `mx.fast.metal_kernel`; materialize with `mx.contiguous(...)` first to avoid stride/copy traps.",
                     )
+                if src_text and not self._line_has_ignore(call.lineno, "const-ptr"):
+                    shp = self._infer_static_shape(elt)
+                    if shp is not None and len(shp) >= 1 and math.prod(shp) <= 1024:
+                        if re.search(
+                            rf"\bconst\s+device\s+\w+\s*\*\s*\w+\s*=\s*(?:\([^)]+\)\s*)?{re.escape(iname)}\b",
+                            src_text,
+                        ):
+                            self._emit(
+                                "MLX_METAL_SMALL_BUF_DEVICE_PTR",
+                                "error",
+                                call.lineno,
+                                f"Small static buffer `{iname}` (shape {shp}, <=4 KiB) passed to Metal kernel that binds it to `const device T*`; MLX promotes <=4 KiB inputs to `constant` address space, causing Metal compile failure. Index `{iname}[...]` directly or pass elements by value.",
+                            )
 
     def _record_coreml_assign_target(self, name: str, value_node: ast.AST) -> None:
         if self._is_mil_dynamic_expr(value_node):
@@ -1485,13 +1498,96 @@ class _MlxAstChecker(ast.NodeVisitor):
         self.dtype_stack.pop()
         self.scope_stack.pop()
 
+    def _check_unchained_loop_dce(self, stmts: Sequence[ast.stmt]) -> None:
+        """Detect `for _ in range(N): out = op(x)` followed by `mx.eval(out)` (silent MLX lazy-DCE)."""
+        for idx in range(len(stmts)):
+            st = stmts[idx]
+            if isinstance(st, (ast.If, ast.With, ast.AsyncWith, ast.Try)):
+                self._check_unchained_loop_dce(st.body)
+                if isinstance(st, ast.If) and st.orelse:
+                    self._check_unchained_loop_dce(st.orelse)
+                if isinstance(st, ast.Try):
+                    for h in st.handlers:
+                        self._check_unchained_loop_dce(h.body)
+                    if st.finalbody:
+                        self._check_unchained_loop_dce(st.finalbody)
+            if not isinstance(st, ast.For) or idx + 1 >= len(stmts):
+                continue
+            if self._line_has_ignore(st.lineno, "dce"):
+                continue
+            # Require `for ... in range(N)` with constant N >= 2
+            it = st.iter
+            if not (isinstance(it, ast.Call) and _attr_chain(it.func) == "range" and it.args):
+                continue
+            n_val = None
+            if len(it.args) == 1 and isinstance(it.args[0], ast.Constant) and isinstance(it.args[0].value, int):
+                n_val = int(it.args[0].value)
+            elif (
+                len(it.args) == 2
+                and isinstance(it.args[0], ast.Constant)
+                and isinstance(it.args[1], ast.Constant)
+                and isinstance(it.args[0].value, int)
+                and isinstance(it.args[1].value, int)
+            ):
+                n_val = int(it.args[1].value) - int(it.args[0].value)
+            if n_val is None or n_val < 2:
+                continue
+            # Check next statement is `mx.eval(...)`
+            nxt = stmts[idx + 1]
+            if not (
+                isinstance(nxt, ast.Expr)
+                and isinstance(nxt.value, ast.Call)
+                and _attr_chain(nxt.value.func) in ("mx.eval", "mx.async_eval")
+            ):
+                continue
+            eval_vars = {a.id for a in nxt.value.args if isinstance(a, ast.Name)}
+            if not eval_vars:
+                continue
+            # Skip if loop body already evaluates, appends, or references the eval'd var as an input
+            body_has_sync_or_collect = False
+            overwritten: set[str] = set()
+            loaded_in_body: set[str] = set()
+            for sub in ast.walk(ast.Module(body=st.body, type_ignores=[])):
+                if isinstance(sub, ast.Call):
+                    ch = _attr_chain(sub.func)
+                    if ch in ("mx.eval", "mx.async_eval", "mx.synchronize"):
+                        body_has_sync_or_collect = True
+                        break
+                    if isinstance(sub.func, ast.Attribute) and sub.func.attr in ("append", "extend", "update"):
+                        body_has_sync_or_collect = True
+                        break
+                elif isinstance(sub, ast.AugAssign) and isinstance(sub.target, ast.Name):
+                    loaded_in_body.add(sub.target.id)
+                elif isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                    loaded_in_body.add(sub.id)
+            if body_has_sync_or_collect:
+                continue
+            for bstmt in st.body:
+                if (
+                    isinstance(bstmt, ast.Assign)
+                    and len(bstmt.targets) == 1
+                    and isinstance(bstmt.targets[0], ast.Name)
+                    and isinstance(bstmt.value, ast.Call)
+                ):
+                    overwritten.add(bstmt.targets[0].id)
+            dce_vars = sorted((overwritten & eval_vars) - loaded_in_body)
+            if dce_vars:
+                self._emit(
+                    "MLX_BENCH_UNCHAINED_LOOP_DCE",
+                    "warning",
+                    st.lineno,
+                    f"Loop overwrites {dce_vars} across {n_val} iterations without chaining or `mx.eval` inside the loop; MLX lazy evaluation silently drops the first {n_val - 1} iterations. Chain data dependencies across iterations or collect into a list before `mx.eval(*outs)`.",
+                )
+
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._enter_function_scope(node)
+        self._check_unchained_loop_dce(node.body)
         self.generic_visit(node)
         self._exit_function_scope(node)
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
         self._enter_function_scope(node)
+        self._check_unchained_loop_dce(node.body)
         self.generic_visit(node)
         self._exit_function_scope(node)
 

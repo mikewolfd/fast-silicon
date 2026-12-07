@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import ctypes
 import json
+import re
 import threading
 from typing import Any, Callable, Sequence
 
@@ -615,6 +616,7 @@ class GrammarHelper:
         rng: np.random.Generator | None = None,
         fallback_to_full_vocab: bool = False,
         full_logits_1d: np.ndarray | Callable[[], np.ndarray] | None = None,
+        full_candidate_logits_fn: Callable[[np.ndarray], np.ndarray | None] | None = None,
     ) -> tuple[int, bool]:
         vocab_sz = int(self.ltok.vocab_size)
         if temperature <= 0.0:
@@ -643,21 +645,33 @@ class GrammarHelper:
         if not any_allowed:
             if fallback_to_full_vocab:
                 if valid_ids is not None and len(valid_ids) > 0:
-                    full_arr: np.ndarray | None = None
-                    if full_logits_1d is not None:
-                        full_arr = np.asarray(
-                            full_logits_1d() if callable(full_logits_1d) else full_logits_1d,
-                            dtype=np.float32,
-                        )
-                    else:
-                        logits_arr = np.asarray(
-                            logits_1d() if callable(logits_1d) else logits_1d,
-                            dtype=np.float32,
-                        )
-                        if len(logits_arr) >= vocab_sz:
-                            full_arr = logits_arr
-                    if full_arr is not None and len(full_arr) >= vocab_sz:
-                        cand_logits = full_arr[valid_ids]
+                    cand_logits: np.ndarray | None = None
+                    if (
+                        full_candidate_logits_fn is not None
+                        and len(valid_ids) <= 4096
+                    ):
+                        raw_cand = full_candidate_logits_fn(valid_ids)
+                        if raw_cand is not None:
+                            cand_arr = np.asarray(raw_cand, dtype=np.float32)
+                            if cand_arr.ndim == 1 and len(cand_arr) == len(valid_ids):
+                                cand_logits = cand_arr
+                    if cand_logits is None:
+                        full_arr: np.ndarray | None = None
+                        if full_logits_1d is not None:
+                            full_arr = np.asarray(
+                                full_logits_1d() if callable(full_logits_1d) else full_logits_1d,
+                                dtype=np.float32,
+                            )
+                        else:
+                            logits_arr = np.asarray(
+                                logits_1d() if callable(logits_1d) else logits_1d,
+                                dtype=np.float32,
+                            )
+                            if len(logits_arr) >= vocab_sz:
+                                full_arr = logits_arr
+                        if full_arr is not None and len(full_arr) >= vocab_sz:
+                            cand_logits = full_arr[valid_ids]
+                    if cand_logits is not None:
                         eos_allowed = int(self.eos_token_id) in {int(v) for v in valid_ids}
                         fallback_id = int(self.eos_token_id) if eos_allowed else int(valid_ids[0])
                         if temperature <= 0.0:
@@ -734,6 +748,69 @@ class GrammarHelper:
         return bool(m.is_stopped() and m.is_accepting())
 
 
+_BENIGN_STRUCTURAL_MARKERS: tuple[str, ...] = (
+    "\\frac",
+    "frac{",
+    "\\sqrt",
+    "sqrt{",
+    "\\left",
+    "\\right",
+    "\\begin",
+    "\\end",
+    "\\text",
+    "\\cdot",
+    "\\times",
+    "\\sum",
+    "\\prod",
+    "\\int",
+    "\\lim",
+    "\\log",
+    "\\sin",
+    "\\cos",
+    "\\tan",
+    "\\boxed",
+    "}{",
+    "^{",
+    "_{",
+    "\\\\",
+    "$$",
+    "<td",
+    "</td",
+    "<tr",
+    "</tr",
+    "<th",
+    "</th",
+    "|",
+    "if ",
+    "elif ",
+    "else:",
+    "return",
+    "for ",
+    "while ",
+    "def ",
+    "case ",
+    '": ',
+    '", "',
+    '":{',
+    '":[',
+)
+
+
+def _is_benign_structural_motif(txt: str) -> bool:
+    """Return True for valid LaTeX math, Markdown/HTML tables, code, JSON, or punctuation motifs."""
+    if not txt:
+        return False
+    low = txt.lower()
+    if any(m in low for m in _BENIGN_STRUCTURAL_MARKERS):
+        return True
+    compact = "".join(txt.split())
+    if not compact:
+        return True
+    if all(not ch.isalpha() for ch in compact):
+        return True
+    return False
+
+
 def compute_loop_breaker_penalties(
     token_ids: Sequence[int] | None,
     *,
@@ -741,8 +818,13 @@ def compute_loop_breaker_penalties(
     min_prior_hits: int = 4,
     base_penalty: float = 8.0,
     stop_token_ids: frozenset[int] = frozenset(),
+    decode_fn: Callable[[Sequence[int]], str] | None = None,
 ) -> dict[int, float]:
-    """Return `{next_token_id: penalty}` on cyclic (`p=1..8`) or dense 4-gram degenerate repeat loops (`A4_v2`)."""
+    """Return `{next_token_id: penalty}` on cyclic (`p=1..8`) or dense 4-gram degenerate repeat loops (`A4_v2`).
+
+    When `decode_fn` is provided, Part 2 (non-consecutive 4-gram penalty) spares benign structural
+    LaTeX/Markdown/table/code/JSON motifs while Part 1 still breaks exact back-to-back periodic cycles.
+    """
     if not token_ids:
         return {}
     n = len(token_ids)
@@ -781,6 +863,8 @@ def compute_loop_breaker_penalties(
                         hits[d] = hits.get(d, 0) + 1
             for d, cnt in hits.items():
                 if cnt >= min_prior_hits:
+                    if decode_fn is not None and _is_benign_structural_motif(decode_fn((a, b, c, d))):
+                        continue
                     pen = float(base_penalty) * float(min(cnt - min_prior_hits + 1, 3))
                     out[d] = max(out.get(d, 0.0), pen)
     return out
@@ -804,6 +888,9 @@ def apply_loop_breaker_penalties_1d(
 
 _TABLE_MARKUP_MARKERS: tuple[str, ...] = ("<td", "</td", "<tr", "</tr", "<th", "</th", "|")
 _SEPARATOR_PUNCT_CHARS: frozenset[str] = frozenset({"-", "=", "_", ".", ":", "|"})
+_DIGIT_RUN_RE = re.compile(r"\d+")
+_MULTI_WS_RE = re.compile(r"\s+")
+_ALPHA_WORD_RE = re.compile(r"[a-z]{2,}")
 
 
 def _is_table_or_separator_pattern(txt: str) -> bool:
@@ -812,6 +899,31 @@ def _is_table_or_separator_pattern(txt: str) -> bool:
         return True
     compact = "".join(txt.split())
     return bool(compact) and set(compact).issubset(_SEPARATOR_PUNCT_CHARS)
+
+
+def _has_incrementing_line_loop(tail_txt: str) -> bool:
+    """Detect incrementing-counter clause/list hallucination loops (e.g. `14. ... 15. ... 23. ...`).
+
+    Normalizes digit runs to `#` so incrementing numbers cannot defeat repetition detection,
+    while requiring long prose lines (`>= 28` chars, `>= 3` alphabetic words), `>= 6` repeats,
+    `>= 280` repeated characters, and majority tail dominance to avoid false positives on
+    legitimate numbered lists, indexes, or forms.
+    """
+    lines = [ln.strip() for ln in tail_txt.splitlines() if ln.strip()]
+    if len(lines) < 6:
+        return False
+    counts: dict[str, int] = {}
+    for ln in lines:
+        norm = _MULTI_WS_RE.sub(" ", _DIGIT_RUN_RE.sub("#", ln)).strip().lower()
+        if len(norm) < 28 or _is_table_or_separator_pattern(norm):
+            continue
+        if len(_ALPHA_WORD_RE.findall(norm)) < 3:
+            continue
+        cnt = counts.get(norm, 0) + 1
+        counts[norm] = cnt
+        if cnt >= 6 and (cnt * len(norm)) >= 280 and cnt >= (0.5 * len(lines)):
+            return True
+    return False
 
 
 def _token_tail_repeat_4gram_rate(token_ids: Sequence[int], *, tail_len: int = 256) -> float:
@@ -885,7 +997,14 @@ def detect_catastrophic_token_loop(
     eff_min_tail = max(int(min_tail_tokens), int(tail_window), 16)
     if n >= eff_min_tail:
         win = max(16, int(tail_window))
+        long_win = win * 2
         rep4 = _token_tail_repeat_4gram_rate(token_ids, tail_len=win)
+        eval_win = win
+        if n >= long_win:
+            rep4_long = _token_tail_repeat_4gram_rate(token_ids, tail_len=long_win)
+            if rep4_long > rep4:
+                rep4 = rep4_long
+                eval_win = long_win
         long_match: tuple[int, int] | None = None
         last_tok = int(token_ids[n - 1])
         for p in range(max(1, int(max_period)) + 1, int(long_max_period) + 1):
@@ -910,11 +1029,21 @@ def detect_catastrophic_token_loop(
                 long_match = (p, reps)
                 break
 
-        if long_match is not None or rep4 >= float(tail_repeat_rate_threshold):
+        inc_line_loop = False
+        tail_txt_lower: str | None = None
+        if long_match is None and rep4 < float(tail_repeat_rate_threshold) and rep4 >= 0.30 and decode_fn is not None:
+            chk_win = min(n, max(eval_win, long_win))
+            tail_txt_raw = decode_fn(token_ids[-chk_win:])
+            tail_txt_lower = tail_txt_raw.lower()
+            if not any(m in tail_txt_lower for m in _TABLE_MARKUP_MARKERS):
+                inc_line_loop = _has_incrementing_line_loop(tail_txt_raw)
+
+        if long_match is not None or rep4 >= float(tail_repeat_rate_threshold) or inc_line_loop:
             has_table_markup = False
             if decode_fn is not None:
-                tail_txt = decode_fn(token_ids[-win:]).lower()
-                has_table_markup = any(m in tail_txt for m in _TABLE_MARKUP_MARKERS)
+                if tail_txt_lower is None:
+                    tail_txt_lower = decode_fn(token_ids[-min(n, eval_win) :]).lower()
+                has_table_markup = any(m in tail_txt_lower for m in _TABLE_MARKUP_MARKERS)
             if not has_table_markup:
                 return long_match if long_match is not None else (0, n)
             if long_match is not None and long_match[1] >= 6 and (long_match[0] * long_match[1]) >= eff_min_tail:
@@ -922,6 +1051,34 @@ def detect_catastrophic_token_loop(
             if rep4 >= float(table_tail_repeat_rate_threshold):
                 return (0, n)
     return None
+
+
+def is_repeat_loop_abort(
+    token_ids: Sequence[int],
+    *,
+    min_consecutive_4gram: int = 5,
+    decode_fn: Callable[[Sequence[int]], str] | None = None,
+) -> bool:
+    """Return True only on genuine consecutive periodic cycles or catastrophic tail/line loops (`fs-noar`).
+
+    Unlike naive non-consecutive 4-gram counting (which falsely aborts LaTeX `\\frac{1}{`,
+    Markdown tables, and Python `if` chains), requires either:
+      1. Exact back-to-back repetition of the trailing 4-gram (`>= min_consecutive_4gram` times,
+         sparing table/separator punctuation via `decode_fn`), OR
+      2. Catastrophic loop detection via `detect_catastrophic_token_loop` (`p=1..64`, tail
+         4-gram collapse over >=192 tokens, or incrementing-line hallucination loops).
+    """
+    n = len(token_ids)
+    k = max(2, int(min_consecutive_4gram))
+    if n >= 4 * k:
+        gram = [int(t) for t in token_ids[n - 4 : n]]
+        if all(
+            [int(t) for t in token_ids[n - 4 * (r + 1) : n - 4 * r]] == gram
+            for r in range(1, k)
+        ):
+            if decode_fn is None or not _is_table_or_separator_pattern(decode_fn(gram).lower()):
+                return True
+    return detect_catastrophic_token_loop(token_ids, decode_fn=decode_fn) is not None
 
 
 class SyncMatcher:
@@ -1052,6 +1209,7 @@ __all__ = [
     "detect_catastrophic_token_loop",
     "gather_topk_stats_mlx",
     "get_whitespace_profile",
+    "is_repeat_loop_abort",
     "normalize_json_schema",
     "safe_argmax_1d",
     "sample_unconstrained",

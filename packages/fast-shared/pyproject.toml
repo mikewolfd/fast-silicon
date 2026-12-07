@@ -34,6 +34,7 @@ fast-silicon-probe = "fast_shared.roofline:main_probe"
 fast-silicon-audit = "fast_shared.roofline:main_audit"
 fast-bench-check = "fast_shared.bench:main"
 fast-ir-guard = "fast_shared.ir_dtype_guard:main"
+fast-hutchinson-kkt = "fast_shared.mixed_bit_calibrator:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -1520,6 +1520,11 @@ def test_olmocr_bench_all_five_test_types_and_empty_guard() -> None:
         md_good,
     ) is False
     assert canonicalize_latex(r"\left(\frac{1}{2}\right)") == canonicalize_latex(r"(\frac{1}{2})")
+    assert canonicalize_latex(r"\overline{\alpha}\colon S_0 \to S_1") == canonicalize_latex(
+        r"\overline{\alpha}: S_0 \rightarrow S_1"
+    )
+    assert canonicalize_latex(r"x \coloneqq 1") != canonicalize_latex(r"x :eqq 1")
+    assert canonicalize_latex(r"x \coloneqq 1") == canonicalize_latex(r"x\coloneqq 1")
 
     pages = [
         {"id": "p1", "category": "table_tests", "tests": [tests[3], tests[5]]},

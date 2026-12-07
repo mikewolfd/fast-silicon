@@ -913,6 +913,7 @@ def canonicalize_latex(expr: str) -> str:
     s = re.sub(r"\\le(?![A-Za-z])", r"\\leq", s)
     s = re.sub(r"\\neq(?![A-Za-z])", r"\\ne", s)
     s = re.sub(r"\\cdot(?![A-Za-z])", "*", s)
+    s = re.sub(r"\\colon(?![A-Za-z])", ":", s)
     s = s.replace("−", "-")
     s = _LATEX_WRAPPER_RE.sub("", s)
     s = _LATEX_SPACE_CMD_RE.sub("", s)

@@ -1002,6 +1002,31 @@ def test_grammar_fallback_and_temperature_was_masked_cpu() -> None:
             fallback_to_full_vocab=True,
         )
 
+    # 1d. O(K) candidate callback scores only `valid_ids` and avoids calling `full_logits_1d` (`fs-3q3o`).
+    m_pruned4 = pruned_gh.new_matcher()
+    full_scan_calls = [0]
+    cand_calls: list[list[int]] = []
+
+    def _forbidden_full_scan() -> np.ndarray:
+        full_scan_calls[0] += 1
+        return full_logits
+
+    def _cand_fn(vids: np.ndarray) -> np.ndarray:
+        cand_calls.append([int(x) for x in vids])
+        return full_logits[vids]
+
+    tok_fb4, masked_fb4 = pruned_gh.pick_valid_token(
+        m_pruned4,
+        pruned_logits,
+        0,
+        fallback_to_full_vocab=True,
+        full_logits_1d=_forbidden_full_scan,
+        full_candidate_logits_fn=_cand_fn,
+    )
+    assert tok_fb4 == 6 and masked_fb4 is True
+    assert full_scan_calls[0] == 0
+    assert len(cand_calls) == 1 and set(cand_calls[0]) == {5, 6}
+
     # 2. Temperature > 0 returns was_masked=True when unconstrained argmax is disallowed, False when allowed.
     full_gh = GrammarHelper(ltok, schema, whitespace_flexible=False, eos_token_id=0)
     m_temp = full_gh.new_matcher()
@@ -3529,22 +3554,75 @@ def test_materialize_hf_snapshot_resolves_symlinks_and_offline_guard_cpu(tmp_pat
     assert (dst_partial / "weights" / "w.bin").read_bytes() == b"weights-payload"
 
 
-def test_loop_detector_pld_drafter_and_mpp_linear_cpu() -> None:
-    """Verify shared `detect_catastrophic_token_loop`, `PromptLookupDrafter`, and `MppPackState`/`wrap_quantized_linears_with_mpp`."""
+def test_loop_detector_pld_drafter_and_mpp_linear_cpu(tmp_path: Path) -> None:
+    """Verify shared `detect_catastrophic_token_loop`, `PromptLookupDrafter`, `MtpCircuitBreaker`, `ColdLMHead`, and `MppPackState`."""
     import sys
 
     import mlx.core as mx
     import mlx.nn as nn
 
-    from fast_shared import PromptLookupDrafter, detect_catastrophic_token_loop, filter_drafts_with_grammar
+    from fast_shared import (
+        ColdLMHead,
+        HeadRows,
+        MtpCircuitBreaker,
+        MtpCircuitBreakerConfig,
+        PromptLookupDrafter,
+        detect_catastrophic_token_loop,
+        filter_drafts_with_grammar,
+        recommended_mtp_breaker_config,
+    )
     from fast_shared.mpp_linear import MppPackState, MppQuantizedLinear, wrap_quantized_linears_with_mpp
+
+    # 0. Hoisted ColdLMHead + HeadRows.pad_for_qmv(8) parity (fs-ag7o)
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        w = mx.random.normal((13, 64)).astype(mx.bfloat16)
+        qw, qs, qb = mx.quantize(w, group_size=64, bits=4)
+        mx.eval(qw, qs, qb)
+        sf_path = tmp_path / "cold_head.safetensors"
+        mx.save_safetensors(str(sf_path), {"lm_head.weight": qw, "lm_head.scales": qs, "lm_head.biases": qb})
+        spec = {"group_size": 64, "bits": 4, "mode": "affine"}
+        x = mx.random.normal((64,)).astype(mx.bfloat16)
+        ref_head = HeadRows(qw, qs, qb, spec=spec)
+        padded_head = ref_head.pad_for_qmv(8)
+        assert padded_head.size == 13 and int(padded_head.weight.shape[0]) == 16
+        y_ref = ref_head(x)
+        y_pad = padded_head(x)
+        with ColdLMHead(
+            {"weight": (sf_path, "lm_head.weight"), "scales": (sf_path, "lm_head.scales"), "biases": (sf_path, "lm_head.biases")},
+            active_vocab_size=13,
+            spec=spec,
+        ) as cold:
+            assert cold.wired_bytes == 0
+            y_cold = cold.compute_full_logits_1d(x)
+            sub = cold.rows([10, 2, 10])(x)
+            mx.eval(y_ref, y_pad, y_cold, sub)
+            assert np.allclose(np.asarray(y_ref.astype(mx.float32)), np.asarray(y_pad.astype(mx.float32)), atol=1e-4)
+            assert np.allclose(np.asarray(y_ref.astype(mx.float32)), np.asarray(y_cold.astype(mx.float32)), atol=1e-4)
+            assert np.allclose(
+                np.asarray(sub.astype(mx.float32)),
+                np.asarray(y_ref.astype(mx.float32))[[10, 2, 10]],
+                atol=1e-4,
+            )
+    finally:
+        mx.set_default_device(prev_dev)
 
     # 1. Catastrophic loop detector (p=2 repeat + table markup guard)
     assert detect_catastrophic_token_loop([1, 2, 3, 4]) is None
     assert detect_catastrophic_token_loop([10, 20] * 16) == (2, 16)
     assert detect_catastrophic_token_loop([7] * 16, decode_fn=lambda _ids: "<td>") is None
 
-    # 2. PromptLookupDrafter + grammar filter
+    # 2. PromptLookupDrafter + grammar filter + hoisted MtpCircuitBreaker (fs-ag7o)
+    from fast_shared import MtpCircuitBreaker, MtpCircuitBreakerConfig, recommended_mtp_breaker_config
+
+    cfg_m4 = recommended_mtp_breaker_config(has_grammar=False, single_submission=True, apple10_nax=False, hw={"system": "Darwin", "machine": "arm64", "gpu_family": "Apple9"})
+    assert cfg_m4.min_tokens_per_round == 1.65
+    br = MtpCircuitBreaker(MtpCircuitBreakerConfig(min_rounds=3, window_size=4, min_tokens_per_round=2.0, max_zero_accept_streak=3))
+    assert br.observe(4, 0) is False
+    assert br.observe(4, 0) is False
+    assert br.observe(4, 0) is True and br.trip_reason == "below_breakeven"
+
     drafter = PromptLookupDrafter([101, 102, 103, 104, 105, 106], max_ngram=4, min_ngram=2, max_k=3)
     assert drafter.draft([101, 102]) == [103, 104, 105]
 

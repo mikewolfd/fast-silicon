@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import resource
 import signal
 import subprocess
@@ -1422,6 +1423,59 @@ def summarize_cold_warm_latencies(
     }
 
 
+def read_host_swap_used_mib() -> float:
+    """Return current macOS host swap usage in MiB via `sysctl -n vm.swapusage` (`0.0` off-macOS)."""
+    if platform.system() != "Darwin":
+        return 0.0
+    try:
+        out = subprocess.check_output(["sysctl", "-n", "vm.swapusage"], text=True, stderr=subprocess.DEVNULL)
+    except Exception:
+        return 0.0
+    m = re.search(r"used\s*=\s*([0-9.]+)\s*([KMGTP]?)", out, re.IGNORECASE)
+    if not m:
+        return 0.0
+    val = float(m.group(1))
+    unit = m.group(2).upper()
+    scale = {"K": 1.0 / 1024.0, "M": 1.0, "G": 1024.0, "T": 1024.0 * 1024.0}.get(unit, 1.0)
+    return round(val * scale, 2)
+
+
+@contextmanager
+def locked_swap_window(
+    lock_path: str | Path = "/tmp/m4_gpu_validation.lock",
+    *,
+    label: str = "gpu_window",
+) -> Iterator[dict[str, Any]]:
+    """Acquire exclusive `flock` FIRST, then sample post-lock `swap_start_mib` so wait-time host swap is excluded (`fs-wvqg`)."""
+    import fcntl
+
+    lp = Path(lock_path)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    t_req = time.perf_counter()
+    fd = os.open(str(lp), os.O_CREAT | os.O_RDWR, 0o666)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    t_acq = time.perf_counter()
+    swap_start = read_host_swap_used_mib()
+    info: dict[str, Any] = {
+        "label": str(label),
+        "lock_path": str(lp),
+        "wait_s": round(t_acq - t_req, 4),
+        "hold_s": 0.0,
+        "swap_start_mib": swap_start,
+        "swap_end_mib": swap_start,
+        "swap_delta_mib": 0.0,
+    }
+    try:
+        yield info
+    finally:
+        swap_end = read_host_swap_used_mib()
+        info["hold_s"] = round(time.perf_counter() - t_acq, 4)
+        info["swap_end_mib"] = swap_end
+        info["swap_delta_mib"] = round(swap_end - swap_start, 2)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
 def main(argv: list[str] | None = None) -> None:
     """CLI entrypoint for `fast-bench-check` / `ab_bench_harness.py`."""
     p = argparse.ArgumentParser(description="Benchmark quiescence check & ABBA harness utilities.")
@@ -1463,12 +1517,14 @@ __all__ = [
     "evict_mapped_files",
     "get_unified_memory_footprint",
     "interleaved_abba",
+    "locked_swap_window",
     "main",
     "measure_device_memory_snapshot",
     "peak_footprint_gb",
     "probe_four_bucket_memory",
     "probe_mapped_files",
     "probe_task_vm_info",
+    "read_host_swap_used_mib",
     "read_process_rusage_v6",
     "run_isolated_json_worker",
     "summarize_cold_warm_latencies",
