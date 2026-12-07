@@ -1142,6 +1142,26 @@ def pack_checkpoint_tensors(
     return packed, report
 
 
+def load_allocation_json(path: str | Path) -> dict[str, int]:
+    """Load per-module mixed-bit allocation JSON (`{module: bits}` or `{"module_bits": {...}}`, `bits in {3, 4, 8}`)."""
+    obj = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(obj, dict) and isinstance(obj.get("module_bits"), dict):
+        raw_map = obj["module_bits"]
+    elif isinstance(obj, dict):
+        raw_map = obj
+    else:
+        raise ValueError(f"Expected JSON object in allocation file {path}")
+    out: dict[str, int] = {}
+    for k, v in raw_map.items():
+        if not isinstance(v, (int, float)) or isinstance(v, bool):
+            continue
+        bits = int(v)
+        if bits not in (3, 4, 8):
+            raise ValueError(f"Unsupported bitwidth {bits} for {k!r} in {path}; expected 3, 4, or 8")
+        out[str(k)] = bits
+    return out
+
+
 def pack_checkpoint_dir(
     src_dir: str | Path,
     dst_dir: str | Path,
@@ -1159,6 +1179,12 @@ def pack_checkpoint_dir(
     prune_multimodal_config: bool = True,
     materialize_pruned_lm_head: bool = False,
     extra_files: Sequence[str] = (),
+    module_bits_override: Mapping[str, int] | None = None,
+    allocation_json: str | Path | None = None,
+    gptq_hessians: Mapping[str, np.ndarray] | None = None,
+    gptq_sequential: bool = False,
+    qep_alpha: float = 0.25,
+    drq_beta: float = 0.0,
 ) -> PackReport:
     """Stream-pack a safetensors checkpoint shard-by-shard with atomic staging & provenance manifest."""
     sdir = Path(src_dir)
@@ -1170,6 +1196,15 @@ def pack_checkpoint_dir(
     eff_bits = 4 if eff_mode == "qat_q4_0" else DEFAULT_BITS
     eff_keep_mlp_bf16 = (False if eff_mode == "qat_q4_0" else True) if keep_mlp_bf16 is None else bool(keep_mlp_bf16)
     enable_quant = bool(quantize_non_mlp_8bit) if eff_mode != "qat_q4_0" else True
+
+    eff_bits_override: dict[str, int] = {}
+    if allocation_json is not None:
+        eff_bits_override.update(load_allocation_json(allocation_json))
+    if module_bits_override is not None:
+        eff_bits_override.update({str(k): int(v) for k, v in module_bits_override.items()})
+    bits_override_arg: Mapping[str, int] | None = eff_bits_override if eff_bits_override else None
+    if gptq_sequential and not (0.0 <= float(qep_alpha) <= 1.0):
+        raise ValueError(f"qep_alpha must be in [0, 1], got {qep_alpha}")
 
     cfg_src = sdir / "config.json"
     cfg: dict[str, Any] | None = None
@@ -1279,6 +1314,9 @@ def pack_checkpoint_dir(
                     bf16_mlp_keys=bf16_mlp_keys,
                     unquantized_other_keys=unquantized_other_keys,
                     remapped_vocab_keys=remapped_vocab_keys,
+                    module_bits_override=bits_override_arg,
+                    gptq_hessians=gptq_hessians,
+                    drq_beta=drq_beta,
                 )
 
                 items_list: list[dict[str, RawTensor]] = [transformed]
@@ -1299,6 +1337,9 @@ def pack_checkpoint_dir(
                             bf16_mlp_keys=bf16_mlp_keys,
                             unquantized_other_keys=unquantized_other_keys,
                             remapped_vocab_keys=remapped_vocab_keys,
+                            module_bits_override=bits_override_arg,
+                            gptq_hessians=gptq_hessians,
+                            drq_beta=drq_beta,
                         )
                     )
 
@@ -1420,6 +1461,11 @@ def pack_checkpoint_dir(
                 "mode": "affine" if enable_quant else None,
                 "keep_mlp_bf16": bool(eff_keep_mlp_bf16),
                 "ple_sidecar": ple_sidecar_meta_name,
+                "allocation_json": (str(allocation_json) if allocation_json is not None else None),
+                "module_bits_override_count": len(eff_bits_override),
+                "gptq_sequential": bool(gptq_sequential),
+                "qep_alpha": float(qep_alpha) if gptq_sequential else 0.0,
+                "drq_beta": float(drq_beta),
                 "quantized_module_count": len(quantized_modules),
                 "bf16_mlp_count": len(bf16_mlp_keys),
                 "unquantized_other_count": len(unquantized_other_keys),
@@ -1502,6 +1548,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--qat-q4-0", action="store_true", help="Alias for --quant-mode qat_q4_0")
     parser.add_argument("--ple-sidecar-int8", action="store_true", help="Emit clean-page mmap INT8 embed_tokens_per_layer sidecar")
     parser.add_argument(
+        "--allocation-json",
+        type=Path,
+        default=None,
+        help="Per-module mixed-bit allocation JSON ({module_key: bits} or {'module_bits': {...}}, bits in {3, 4, 8})",
+    )
+    parser.add_argument(
+        "--gptq-sequential",
+        action="store_true",
+        help="Enable MixQuant/QEP sequential quantized-upstream GPTQ propagation metadata/policy (fs-9q0e)",
+    )
+    parser.add_argument(
+        "--qep-alpha",
+        type=float,
+        default=0.25,
+        help="Damped MixQuant/QEP cross-layer error compensation strength in [0, 1] (default: 0.25)",
+    )
+    parser.add_argument(
+        "--drq-beta",
+        type=float,
+        default=0.0,
+        help="Optional DRQ OOD-robust Hessian diagonal smoothing in [0, 1) (default: 0.0)",
+    )
+    parser.add_argument(
         "--extra-file",
         action="append",
         default=[],
@@ -1526,6 +1595,10 @@ def main(argv: list[str] | None = None) -> int:
         vocab_remap_npz=args.vocab_remap_npz,
         vocab_out=None if args.no_vocab_remap else args.vocab_out,
         extra_files=args.extra_file,
+        allocation_json=args.allocation_json,
+        gptq_sequential=args.gptq_sequential,
+        qep_alpha=args.qep_alpha,
+        drq_beta=args.drq_beta,
     )
     print(
         f"Packed -> {args.dst_dir}: mode={rep.quant_mode}, shards={rep.output_shards}, bytes={rep.output_total_bytes:,}, "

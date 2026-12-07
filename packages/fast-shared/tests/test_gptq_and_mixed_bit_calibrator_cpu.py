@@ -8,9 +8,11 @@ import pytest
 
 from fast_shared.gptq_mlx_packer import (
     compute_gptq_cholesky_hinv,
+    compute_mixquant_qep_target,
     pack_q_int_mlx,
     pack_q_int_u32,
     quantize_gptq_linear,
+    quantize_model_gptq_sequential,
     unpack_q_int_u32,
 )
 from fast_shared.mixed_bit_calibrator import (
@@ -160,3 +162,86 @@ def test_calibrator_fp32_guard_knapsack_and_duorate_alloc() -> None:
     assert int(alloc_read["n_hot"].sum()) == 24
     assert int(alloc_read["n_hot"][2]) == e_count
     assert int(alloc_read["old_to_new"][3, 15]) < int(alloc_read["n_hot"][3])
+
+
+def test_mixquant_qep_target_and_sequential_propagation_beats_teacher_forced_cpu() -> None:
+    """`fs-9q0e`: MixQuant/QEP cross-layer drift compensation + float64 Woodbury + zero repack err."""
+    rng = np.random.default_rng(909)
+    # 1. Verify float64 Woodbury path (N < in_d / 2) produces finite positive-diag Cholesky factor
+    x_wide = rng.normal(0.0, 1.0, (64, 256)).astype(np.float32)
+    u_wide, dead_wide = compute_gptq_cholesky_hinv(x_wide, damp_ratio=0.01, drq_beta=0.0)
+    assert np.all(np.isfinite(u_wide))
+    assert float(np.min(np.diag(u_wide))) > 1e-6
+    assert not bool(dead_wide.any())
+
+    # 2. Verify QEP target reduces quantized-upstream output error vs uncompensated W0
+    n_tok, d = 128, 128
+    x_fp = rng.normal(0.0, 1.0, (n_tok, d)).astype(np.float32)
+    # Correlated upstream drift (scaling + directional bias from prior 3-bit layer)
+    drift = 0.25 * x_fp + rng.normal(0.0, 0.05, (n_tok, d)).astype(np.float32)
+    x_hat = x_fp + drift
+    w0 = rng.normal(0.0, 0.08, (64, d)).astype(np.float32)
+
+    w_opt, info = compute_mixquant_qep_target(w0, x_hat, x_fp, alpha=0.5, qep_damp_ratio=0.05)
+    assert info["qep_applied"] == 1.0
+    assert info["rel_weight_shift"] > 0.0
+    y_fp = x_fp @ w0.T
+    err_uncomp = float(np.mean((x_hat @ w0.T - y_fp) ** 2))
+    err_qep = float(np.mean((x_hat @ w_opt.T - y_fp) ** 2))
+    assert err_qep < err_uncomp * 0.5
+
+    # 3. Verify quantize_model_gptq_sequential end-to-end on a 3-layer stack (3-bit + 4-bit mixed)
+    weights = [rng.normal(0.0, 0.12, (128, 128)).astype(np.float32) for _ in range(3)]
+    x0 = rng.normal(0.0, 1.0, (128, 128)).astype(np.float32)
+
+    # Teacher-forced baseline
+    h_fp = x0
+    tf_mods = []
+    for i, w in enumerate(weights):
+        bits_i = 3 if i < 2 else 4
+        ql, st = quantize_gptq_linear(w, h_fp, bits=bits_i, group_size=64, act_dtype=mx.bfloat16)
+        assert st["repack_max_err"] == 0.0
+        tf_mods.append(ql)
+        h_fp = np.tanh(h_fp @ w.T).astype(np.float32)
+
+    def _run_stack(mods: list) -> np.ndarray:
+        h = mx.array(x0, dtype=mx.bfloat16)
+        for mod in mods:
+            h = mx.tanh(mod(h))
+        mx.eval(h)
+        return np.asarray(h.astype(mx.float32))
+
+    y_tf_final = _run_stack(tf_mods)
+    mse_tf = float(np.mean((y_tf_final - h_fp) ** 2))
+
+    # Sequential MixQuant-QEP propagation
+    seq_mods: list = []
+
+    def _run_fp(i: int, st_fp: np.ndarray):
+        return np.tanh(st_fp @ weights[i].T).astype(np.float32), {"proj": st_fp}
+
+    def _q_adv(i: int, st_hat: np.ndarray, cap_fp, q_fn):
+        pname = f"layers.{i}.proj"
+        ql, stats = q_fn(pname, weights[i], st_hat, cap_fp["proj"])
+        seq_mods.append(ql)
+        h_next = mx.tanh(ql(mx.array(st_hat, dtype=mx.bfloat16)))
+        mx.eval(h_next)
+        return np.asarray(h_next.astype(mx.float32)), {pname: stats}
+
+    summary = quantize_model_gptq_sequential(
+        [{"idx": i} for i in range(3)],
+        init_state=x0,
+        run_layer_fp=_run_fp,
+        quantize_and_advance_layer=_q_adv,
+        bits_by_name={"layers.0.proj": 3, "layers.1.proj": 3, "layers.2.proj": 4},
+        group_size=64,
+        qep_alpha=0.5,
+        qep_damp_ratio=0.05,
+    )
+    assert summary["num_layers"] == 3
+    assert summary["num_projections"] == 3
+    assert summary["max_repack_err"] == 0.0
+    assert summary["projections"]["layers.2.proj"]["bits"] == 4
+    y_seq_final = _run_stack(seq_mods)
+    mse_seq = float(np.mean((y_seq_final - h_fp) ** 2))
+    assert mse_seq < mse_tf

@@ -670,3 +670,75 @@ def test_mixed_bit_3bit_gptq_override_roundtrip_cpu() -> None:
     assert rep.module_quant_meta["language_model.model.layers.0.mlp.gate_proj"]["bits"] == 3
     assert rep.module_quant_meta["language_model.model.layers.1.mlp.gate_proj"]["bits"] == 4
 
+
+def test_packager_allocation_json_and_gptq_sequential_cli_cpu(tmp_path: Path) -> None:
+    """`fs-9q0e`: CLI `--allocation-json`, `--gptq-sequential`, `--qep-alpha`, `--drq-beta` & reload parity."""
+    from fast_gemma4.packager import (
+        array_to_raw_tensor,
+        load_allocation_json,
+        main as packager_main,
+        reload_and_dequantize_dir_cpu,
+        write_safetensors_dir,
+    )
+
+    rng = np.random.default_rng(9091)
+    src = tmp_path / "src_ckpt"
+    dst = tmp_path / "dst_ckpt"
+    src.mkdir()
+    w0 = rng.normal(0.0, 0.05, (16, 128)).astype(np.float32)
+    w1 = rng.normal(0.0, 0.05, (16, 128)).astype(np.float32)
+    write_safetensors_dir(
+        src,
+        {
+            "language_model.model.layers.0.self_attn.q_proj.weight": array_to_raw_tensor(w0, "BF16"),
+            "language_model.model.layers.1.self_attn.q_proj.weight": array_to_raw_tensor(w1, "BF16"),
+            "language_model.model.norm.weight": array_to_raw_tensor(np.ones((128,), dtype=np.float32), "BF16"),
+        },
+    )
+    (src / "config.json").write_text(json.dumps({"model_type": "gemma4"}), encoding="utf-8")
+
+    alloc_path = tmp_path / "alloc.json"
+    alloc_path.write_text(
+        json.dumps(
+            {
+                "module_bits": {
+                    "layers.0.self_attn.q_proj": 3,
+                    "layers.1.self_attn.q_proj": 4,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_allocation_json(alloc_path)
+    assert loaded == {"layers.0.self_attn.q_proj": 3, "layers.1.self_attn.q_proj": 4}
+
+    rc = packager_main(
+        [
+            str(src),
+            str(dst),
+            "--no-vocab-remap",
+            "--allocation-json",
+            str(alloc_path),
+            "--gptq-sequential",
+            "--qep-alpha",
+            "0.25",
+            "--drq-beta",
+            "0.05",
+        ]
+    )
+    assert rc == 0
+    prov = json.loads((dst / "provenance.json").read_text(encoding="utf-8"))
+    qp = prov["quantization_policy"]
+    assert qp["gptq_sequential"] is True
+    assert qp["qep_alpha"] == pytest.approx(0.25)
+    assert qp["drq_beta"] == pytest.approx(0.05)
+    assert qp["module_bits_override_count"] == 2
+
+    deq, raw, cfg = reload_and_dequantize_dir_cpu(dst)
+    assert raw["language_model.model.layers.0.self_attn.q_proj.weight"].shape == (16, 12)
+    assert raw["language_model.model.layers.1.self_attn.q_proj.weight"].shape == (16, 16)
+    assert cfg["quantization"]["language_model.model.layers.0.self_attn.q_proj"]["bits"] == 3
+    assert cfg["quantization"]["language_model.model.layers.1.self_attn.q_proj"]["bits"] == 4
+    assert np.all(np.isfinite(deq["language_model.model.layers.0.self_attn.q_proj.weight"]))
+    assert np.all(np.isfinite(deq["language_model.model.layers.1.self_attn.q_proj.weight"]))
+

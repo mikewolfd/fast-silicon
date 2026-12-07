@@ -270,10 +270,12 @@ _LAZY_MLX_MODULES: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
     ".gptq_mlx_packer": (
         "compute_gptq_cholesky_hinv",
+        "compute_mixquant_qep_target",
         "pack_q_int_mlx",
         "pack_q_int_u32",
         "quantize_gptq_arrays",
         "quantize_gptq_linear",
+        "quantize_model_gptq_sequential",
         "unpack_q_int_u32",
     ),
     ".mixed_bit_calibrator": (
@@ -1020,6 +1022,7 @@ __all__ = [
     "calibrate_qwen3_hutchinson_kkt",
     "certify_prop91_hellinger_chord",
     "compute_gptq_cholesky_hinv",
+    "compute_mixquant_qep_target",
     "dequantize_linear_f32",
     "gather_qmm_mixed_prefill",
     "group_range_var_f32",
@@ -1032,6 +1035,7 @@ __all__ = [
     "pack_q_int_u32",
     "quantize_gptq_arrays",
     "quantize_gptq_linear",
+    "quantize_model_gptq_sequential",
     "score_layers_empirical_kkt",
     "sharp_hellinger_c_h",
     "solve_hutchinson_kkt_allocation",
