@@ -222,3 +222,170 @@ def test_qwen4_model_engine_and_cli_indexer_mode_plumbing_cpu(monkeypatch: pytes
     args_rb = parser.parse_args(["generate", "--indexer-mode", "rb2_112_32b", "hi"])
     q4_cli._make_engine(args_rb, profile="default")
     assert seen_kwargs[-1]["indexer_mode"] == "rb2_112_32b"
+
+
+def test_qsa_rolling_index_keys_ring_0ulp_parity_trim_snapshot_and_ram_cut_cpu() -> None:
+    """Verify `fs-oxof` rolling-tail `index_keys` ring matches full buffer bit-for-bit and saves 320 MiB/slot @ 128K."""
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        from fast_qwen4.qsa import Qwen4QSAIndexer
+
+        rng = np.random.default_rng(20261207)
+        indexer = Qwen4QSAIndexer(hidden_size=256, n_heads=4, head_dim=128, compress_ratio=4, block_topk=16)
+
+        # 1. Exact 0.0 ULP parity vs legacy full buffer across B=1 and B=4 left-padded chunked appends
+        for b_slots, pads in ((1, [0]), (4, [0, 3, 7, 1])):
+            cap = 256
+            ref = BatchQSAKVCache(b_slots, cap, left_padding=pads, index_tail_ring=None)
+            ring = BatchQSAKVCache(b_slots, cap, left_padding=pads, index_tail_ring=32)
+            assert ring.index_keys.shape == (b_slots, 32, 128)
+            assert ref.index_keys.shape == (b_slots, cap, 128)
+            ref.reset_slots(tuple(range(b_slots)), left_padding=pads)
+            ring.reset_slots(tuple(range(b_slots)), left_padding=pads)
+
+            for step_len in (19, 1, 2, 3, 41, 1, 7):
+                k = mx.array(rng.standard_normal((b_slots, step_len, 2, 256)).astype(np.float32), dtype=mx.bfloat16)
+                v = mx.array(rng.standard_normal((b_slots, step_len, 2, 256)).astype(np.float32), dtype=mx.bfloat16)
+                ik = mx.array(rng.standard_normal((b_slots, step_len, 128)).astype(np.float32), dtype=mx.bfloat16)
+                ref.append(k, v, ik, indexer=indexer)
+                ring.append(k, v, ik, indexer=indexer)
+
+            mx.eval(ref.pooled_keys, ring.pooled_keys)  # guard: allow-eval
+            for s in range(b_slots):
+                comp = ref.complete_counts[s]
+                assert comp == ring.complete_counts[s]
+                diff = float(
+                    mx.max(
+                        mx.abs(
+                            ref.pooled_keys[s, :comp].astype(mx.float32)  # guard: allow-fp32
+                            - ring.pooled_keys[s, :comp].astype(mx.float32)  # guard: allow-fp32
+                        )
+                    ).item()
+                )
+                assert diff == 0.0
+                t_ref = ref.live_index_tail(s)
+                t_ring = ring.live_index_tail(s)
+                assert t_ref.shape == t_ring.shape
+                if t_ref.size > 0:
+                    assert float(mx.max(mx.abs(t_ref.astype(mx.float32) - t_ring.astype(mx.float32))).item()) == 0.0  # guard: allow-fp32
+
+            # Snapshot/restore round-trip preserves exact pooled_keys and live tail
+            snap = ring.snapshot_slot(0)
+            assert snap.index_keys.shape[1] <= 32
+            ring2 = BatchQSAKVCache(b_slots, cap, left_padding=pads, index_tail_ring=32)
+            ring2.reset_slots(tuple(range(b_slots)), left_padding=pads)
+            ring2.restore_slot(0, snap, indexer=indexer)
+            assert ring2.offsets[0] == ring.offsets[0]
+            comp0 = ring.complete_counts[0]
+            assert (
+                float(
+                    mx.max(
+                        mx.abs(
+                            ring2.pooled_keys[0, :comp0].astype(mx.float32)  # guard: allow-fp32
+                            - ring.pooled_keys[0, :comp0].astype(mx.float32)  # guard: allow-fp32
+                        )
+                    ).item()
+                )
+                == 0.0
+            )
+
+        # 2. Trim across mod-4 boundaries + append_b1 (MTP draft rejection exactness)
+        for trim_k in (1, 2, 3, 4, 7, 13):
+            ref = QSAKVCache(256, index_tail_ring=None)
+            ring = QSAKVCache(256, index_tail_ring=32)
+            k0 = mx.array(rng.standard_normal((1, 67, 2, 256)).astype(np.float32), dtype=mx.bfloat16)
+            v0 = mx.array(rng.standard_normal((1, 67, 2, 256)).astype(np.float32), dtype=mx.bfloat16)
+            ik0 = mx.array(rng.standard_normal((1, 67, 128)).astype(np.float32), dtype=mx.bfloat16)
+            ref.append(k0, v0, ik0, indexer=indexer)
+            ring.append(k0, v0, ik0, indexer=indexer)
+            ref.trim(trim_k)
+            ring.trim(trim_k)
+            for _ in range(9):
+                k1 = mx.array(rng.standard_normal((1, 1, 2, 256)).astype(np.float32), dtype=mx.bfloat16)
+                v1 = mx.array(rng.standard_normal((1, 1, 2, 256)).astype(np.float32), dtype=mx.bfloat16)
+                ik1 = mx.array(rng.standard_normal((1, 1, 128)).astype(np.float32), dtype=mx.bfloat16)
+                ref.append_b1(k1, v1, ik1, indexer)
+                ring.append_b1(k1, v1, ik1, indexer)
+            comp = ref.complete_counts[0]
+            mx.eval(ref.pooled_keys, ring.pooled_keys)  # guard: allow-eval
+            assert (
+                float(
+                    mx.max(
+                        mx.abs(
+                            ref.pooled_keys[0, :comp].astype(mx.float32)  # guard: allow-fp32
+                            - ring.pooled_keys[0, :comp].astype(mx.float32)  # guard: allow-fp32
+                        )
+                    ).item()
+                )
+                == 0.0
+            )
+
+        # 3. Fail-loudly guard when trim rolls below retained tail ring floor
+        guarded = QSAKVCache(256, index_tail_ring=16)
+        k0 = mx.array(rng.standard_normal((1, 67, 2, 256)).astype(np.float32), dtype=mx.bfloat16)
+        v0 = mx.array(rng.standard_normal((1, 67, 2, 256)).astype(np.float32), dtype=mx.bfloat16)
+        ik0 = mx.array(rng.standard_normal((1, 67, 128)).astype(np.float32), dtype=mx.bfloat16)
+        guarded.append(k0, v0, ik0, indexer=indexer)
+        with pytest.raises(ValueError, match="index_tail_ring floor"):
+            guarded.trim(20)
+
+        # 4. 10-layer 128K index_keys RAM savings check (320 MiB -> 80 KiB per slot)
+        c128k = BatchQSAKVCache(1, 131072, index_tail_ring=32)
+        assert c128k.index_keys.nbytes == 32 * 128 * 2
+        assert (131072 * 128 * 2 - c128k.index_keys.nbytes) * 10 > 319 * (1 << 20)
+    finally:
+        mx.set_default_device(prev)
+
+
+@pytest.mark.skipif(
+    not (mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu),
+    reason="Requires Apple Silicon Metal GPU",
+)
+@pytest.mark.parametrize("kv_mode", ["bf16", "q8", "q4_quarot"])
+def test_qsa_batched_and_quantized_zero_copy_gather_matches_stock_sparse_metal(
+    monkeypatch: pytest.MonkeyPatch, kv_mode: str
+) -> None:
+    """Verify `fs-gsl7` `B=2` batched + quantized (`BF16`/`Q8`/`Q4-QuaRot`) zero-copy QSA gather vs stock `_sparse`."""
+    layer = _make_qsa_layer()
+    cap = 8256
+    rng = np.random.default_rng(321)
+
+    def _build_cache() -> BatchQSAKVCache:
+        c = BatchQSAKVCache(
+            2,
+            cap,
+            n_kv_heads=2,
+            head_dim=256,
+            index_head_dim=128,
+            compress_ratio=4,
+            dtype=mx.bfloat16,
+            kv_mode=kv_mode,
+            group_size=64,
+        )
+        c.reset_slots((0, 1), left_padding=[0, 7])
+        k0 = mx.array(rng.standard_normal((1, 8195, 2, 256)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+        v0 = mx.array(rng.standard_normal((1, 8195, 2, 256)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+        ik0 = mx.array(rng.standard_normal((1, 8195, 128)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+        c.append(k0, v0, ik0, indexer=layer.indexer, slot_ids=(0,))
+        k1 = mx.array(rng.standard_normal((1, 8194, 2, 256)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+        v1 = mx.array(rng.standard_normal((1, 8194, 2, 256)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+        ik1 = mx.array(rng.standard_normal((1, 8194, 128)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+        c.append(k1, v1, ik1, indexer=layer.indexer, slot_ids=(1,))
+        return c
+
+    st = rng.bit_generator.state
+    c_fast = _build_cache()
+    rng.bit_generator.state = st
+    c_ref = _build_cache()
+
+    x2 = mx.array(rng.standard_normal((2, 1, 2048)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+    monkeypatch.delenv("FAST_SILICON_DISABLE_ZERO_COPY_GATHER", raising=False)
+    out_fast = layer(x2, cache=c_fast, slot_ids=(1, 0), fast_b1=False)
+
+    monkeypatch.setenv("FAST_SILICON_DISABLE_ZERO_COPY_GATHER", "1")
+    out_ref = layer(x2, cache=c_ref, slot_ids=(1, 0), fast_b1=False)
+
+    mx.eval(out_fast, out_ref)  # guard: allow-eval
+    diff = float(np.max(np.abs(np.array(out_fast.astype(mx.float32)) - np.array(out_ref.astype(mx.float32)))))  # guard: allow-fp32
+    assert diff <= 2.0e-2, f"B=2 kv_mode={kv_mode} batched zero-copy vs stock sparse diff {diff:.4e}"
