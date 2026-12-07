@@ -63,6 +63,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_runtime_lessons_cpu.py \
 		packages/fast-shared/tests/test_parquet_pipeline_v2_cpu.py \
 		packages/fast-shared/tests/test_croq_extractconf_cpu.py \
+		packages/fast-shared/tests/test_croq_online_group_cpu.py \
 		packages/fast-shared/tests/test_ane_ffn_cpu.py \
 		packages/fast-shared/tests/test_v23_track_b_cpu.py \
 		packages/fast-shared/tests/test_rd_winners_cpu.py \

@@ -31,9 +31,17 @@ import unicodedata
 import numpy as np
 
 from fast_shared.croq import (
+    BatchGroupConformalRouter,
     ConformalGrammarRouter,
+    GroupConformalMode,
+    OnlineConformalConfig,
+    OnlineConformalController,
     ScoreMode,
+    VALID_GROUP_CONFORMAL_MODES,
     build_enum_locked_schema,
+    compute_smooth_score_matrix,
+    raw_lac_to_smooth_q,
+    smooth_lac_to_raw_q,
 )
 from fast_shared.retrieval_index import (
     _int8_dot_scores,
@@ -308,6 +316,7 @@ def route_with_croq(
     mahalanobis_dist: Sequence[float] | np.ndarray | None = None,
     oos_score: Sequence[float] | np.ndarray | None = None,
     hygiene_results: Sequence[HygieneResult | None] | None = None,
+    q_hat_overrides: Sequence[float | None] | None = None,
 ) -> list[RoutingDecision]:
     """Convert calibrated class probabilities and optional OOS flags into CROQ union-schema decisions.
 
@@ -337,11 +346,15 @@ def route_with_croq(
         if len(oos_flags) != n:
             raise ValueError(f"is_oos length ({len(oos_flags)}) != probs rows ({n})")
 
+    if q_hat_overrides is not None and len(q_hat_overrides) != n:
+        raise ValueError(f"q_hat_overrides length ({len(q_hat_overrides)}) != probs rows ({n})")
+
     eff_field = croq_router.field_name if field_name is None else str(field_name)
     decisions: list[RoutingDecision] = []
 
     for i in range(n):
-        c_dec = croq_router.route_one(arr[i])
+        q_ov = None if q_hat_overrides is None else q_hat_overrides[i]
+        c_dec = croq_router.route_one(arr[i], q_hat_override=q_ov)
         hyg = hygiene_results[i] if hygiene_results is not None else None
         mc = float(max_cosine[i]) if max_cosine is not None else 0.0
         mg = float(margin[i]) if margin is not None else 0.0
@@ -573,6 +586,9 @@ class FewShotPrototypeRouter:
         hygiene_kwargs: Mapping[str, Any] | None = None,
         field_name: str = "category",
         encode_fn: Callable[[Sequence[str]], np.ndarray] | None = None,
+        online_conformal: OnlineConformalConfig | None = None,
+        group_conformal_mode: GroupConformalMode = "none",
+        min_group_cal_size: int = 10,
     ) -> None:
         if mrl_dim is not None and int(mrl_dim) <= 0:
             raise ValueError(f"mrl_dim must be positive or None, got {mrl_dim!r}")
@@ -582,6 +598,17 @@ class FewShotPrototypeRouter:
             raise ValueError(f"cov_shrinkage must lie in [0, 1], got {cov_shrinkage!r}")
         if int(max_union_k) < 1:
             raise ValueError(f"max_union_k must be >= 1, got {max_union_k!r}")
+        if group_conformal_mode not in VALID_GROUP_CONFORMAL_MODES:
+            raise ValueError(
+                f"Unsupported group_conformal_mode={group_conformal_mode!r}; "
+                f"choose from {VALID_GROUP_CONFORMAL_MODES}"
+            )
+        if online_conformal is not None and not isinstance(online_conformal, OnlineConformalConfig):
+            raise TypeError(
+                f"online_conformal must be OnlineConformalConfig or None, got {type(online_conformal).__name__}"
+            )
+        if isinstance(min_group_cal_size, bool) or int(min_group_cal_size) < 2:
+            raise ValueError(f"min_group_cal_size must be >= 2, got {min_group_cal_size!r}")
 
         self.mrl_dim = int(mrl_dim) if mrl_dim is not None else None
         self.use_int8 = bool(use_int8)
@@ -603,6 +630,9 @@ class FewShotPrototypeRouter:
         self.hygiene_kwargs = dict(hygiene_kwargs) if hygiene_kwargs is not None else {}
         self.field_name = str(field_name)
         self.encode_fn = encode_fn
+        self.online_conformal: OnlineConformalConfig | None = online_conformal
+        self.group_conformal_mode: GroupConformalMode = group_conformal_mode
+        self.min_group_cal_size: int = int(min_group_cal_size)
 
         # Fitted state
         self.labels_: tuple[str, ...] = ()
@@ -628,6 +658,8 @@ class FewShotPrototypeRouter:
         self.oos_bias_: float = 0.0
         self.oos_threshold_: float = 0.5
         self.croq_router_: ConformalGrammarRouter | None = None
+        self.group_croq_router_: BatchGroupConformalRouter | None = None
+        self.online_controller_: OnlineConformalController | None = None
         self.fit_stats_: dict[str, Any] = {}
 
     def check_hygiene(self, text: str | None) -> HygieneResult:
@@ -717,6 +749,7 @@ class FewShotPrototypeRouter:
         dev_embeddings: np.ndarray | None = None,
         dev_labels: Sequence[str] | None = None,
         dev_texts: Sequence[str] | None = None,
+        dev_groups: Sequence[str | Sequence[str] | None] | None = None,
     ) -> "FewShotPrototypeRouter":
         """Fit L2-normalized MRL INT8 class prototypes and pooled Mahalanobis precision."""
         usable_idx, hyg_res, usable_raw = self._filter_by_hygiene(
@@ -786,6 +819,9 @@ class FewShotPrototypeRouter:
             q_hat=1.0 - (1.0 / max(2, n_cls)),
         )
 
+        self.group_croq_router_ = None
+        self.online_controller_ = None
+
         self.fit_stats_ = {
             "n_support_total": n_total_sup,
             "n_support_usable": len(usable_idx),
@@ -799,10 +835,22 @@ class FewShotPrototypeRouter:
         if dev_embeddings is not None or dev_texts is not None:
             if dev_labels is None:
                 raise ValueError("dev_labels must be provided alongside dev_embeddings/dev_texts.")
-            self.calibrate(dev_embeddings=dev_embeddings, dev_labels=dev_labels, dev_texts=dev_texts)
+            self.calibrate(
+                dev_embeddings=dev_embeddings,
+                dev_labels=dev_labels,
+                dev_texts=dev_texts,
+                dev_groups=dev_groups,
+            )
         else:
             # Initialize feature scaler cleanly from support in-scope rows.
             self._init_default_oos_stats(sup_in)
+            if self.online_conformal is not None and self.croq_router_.q_hat is not None:
+                init_q = (
+                    raw_lac_to_smooth_q(self.croq_router_.q_hat)
+                    if self.croq_router_.score_mode == "lac"
+                    else float(self.croq_router_.q_hat)
+                )
+                self.online_controller_ = OnlineConformalController(self.online_conformal, init_q_hat=init_q)
 
         return self
 
@@ -950,6 +998,7 @@ class FewShotPrototypeRouter:
         dev_labels: Sequence[str] = (),
         *,
         dev_texts: Sequence[str] | None = None,
+        dev_groups: Sequence[str | Sequence[str] | None] | None = None,
         oos_policy: OosPolicy | None = None,
         target_oos_far: float | None = None,
         max_inscope_false_reject: float | None = None,
@@ -967,6 +1016,8 @@ class FewShotPrototypeRouter:
         n_total_dev = len(dev_texts) if dev_texts is not None else int(np.asarray(dev_embeddings).shape[0])
         if len(dev_labels) != n_total_dev:
             raise ValueError(f"dev_labels length ({len(dev_labels)}) != dev rows ({n_total_dev})")
+        if dev_groups is not None and len(dev_groups) != n_total_dev:
+            raise ValueError(f"dev_groups length ({len(dev_groups)}) != dev rows ({n_total_dev})")
         if not usable_idx:
             raise ValueError("No usable dev examples remained after hygiene filtering.")
 
@@ -1082,6 +1133,35 @@ class FewShotPrototypeRouter:
             ).fit(cal_probs, in_y.tolist())
             self.croq_router_ = croq
 
+            # Opt-in group-conditional BatchGCP/BatchMVP & Online Conformal PID/DtACI calibration.
+            self.group_croq_router_ = None
+            self.online_controller_ = None
+            in_groups: list[str | Sequence[str] | None] | None = None
+            if dev_groups is not None:
+                usable_groups = [dev_groups[i] for i in usable_idx]
+                in_groups = [usable_groups[i] for i in in_positions]
+
+            if self.group_conformal_mode != "none":
+                self.group_croq_router_ = BatchGroupConformalRouter(
+                    self.croq_router_,
+                    mode=self.group_conformal_mode,
+                    online_config=self.online_conformal,
+                    min_group_size=self.min_group_cal_size,
+                ).fit_groups(cal_probs, in_y.tolist(), cal_groups=in_groups)
+                self.online_controller_ = self.group_croq_router_.online_controller
+            elif self.online_conformal is not None:
+                cal_smat = compute_smooth_score_matrix(
+                    cal_probs,
+                    score_mode=self.croq_router_.score_mode,
+                    k_reg=self.croq_router_.k_reg,
+                    lam=self.croq_router_.lam,
+                )
+                cal_true_s = cal_smat[np.arange(in_y.shape[0]), in_y]
+                self.online_controller_ = OnlineConformalController(self.online_conformal).fit_initial(cal_true_s)
+        else:
+            self.group_croq_router_ = None
+            self.online_controller_ = None
+
         self.fit_stats_.update(
             {
                 "n_dev_total": n_total_dev,
@@ -1169,6 +1249,7 @@ class FewShotPrototypeRouter:
         base_schema: Mapping[str, Any] | str | None = None,
         field_name: str | None = None,
         candidate_labels: Sequence[str] | None = None,
+        groups: Sequence[str | Sequence[str] | None] | None = None,
     ) -> list[RoutingDecision]:
         """Run Tier-0 hygiene, 512d INT8 prototype scoring, multi-signal OOS gate, and CROQ routing.
 
@@ -1178,16 +1259,22 @@ class FewShotPrototypeRouter:
         if not self.labels_ or self.croq_router_ is None:
             raise RuntimeError("FewShotPrototypeRouter must be fitted before prediction.")
         if texts is not None and len(texts) == 0:
+            if groups is not None and len(groups) != 0:
+                raise ValueError(f"groups length ({len(groups)}) != texts length (0)")
             return []
         if texts is None:
             if embeddings is None:
                 raise ValueError("Provide at least one of `embeddings` or `texts`.")
             arr_in = np.asarray(embeddings)
             if arr_in.ndim == 2 and arr_in.shape[0] == 0:
+                if groups is not None and len(groups) != 0:
+                    raise ValueError(f"groups length ({len(groups)}) != embeddings rows (0)")
                 return []
             n_total = 1 if arr_in.ndim == 1 else int(arr_in.shape[0])
         else:
             n_total = len(texts)
+        if groups is not None and len(groups) != n_total:
+            raise ValueError(f"groups length ({len(groups)}) != input rows ({n_total})")
 
         usable_idx, hyg_res, usable_raw = self._filter_by_hygiene(
             texts, embeddings, encode_if_missing=True
@@ -1210,6 +1297,19 @@ class FewShotPrototypeRouter:
                     q_hat=self.croq_router_.q_hat,
                     n_cal=self.croq_router_.n_cal,
                 )
+
+            q_hat_overrides: list[float] | None = None
+            if self.group_croq_router_ is not None:
+                usable_groups = [groups[idx] for idx in usable_idx] if groups is not None else None
+                q_hat_overrides = self.group_croq_router_.effective_q_hats(
+                    scored["probs"],
+                    groups=usable_groups,
+                    space="raw",
+                )
+            elif self.online_controller_ is not None:
+                q_sm = self.online_controller_.predict_threshold()
+                q_raw = smooth_lac_to_raw_q(q_sm) if eff_croq.score_mode == "lac" else float(q_sm)
+                q_hat_overrides = [q_raw] * len(usable_idx)
 
             reasons_usable: list[str | None] = []
             for i in range(len(usable_idx)):
@@ -1235,6 +1335,7 @@ class FewShotPrototypeRouter:
                 mahalanobis_dist=scored["mahalanobis_dist"],
                 oos_score=scored["oos_score"],
                 hygiene_results=[hyg_res[idx] for idx in usable_idx],
+                q_hat_overrides=q_hat_overrides,
             )
 
         out: list[RoutingDecision | None] = [None] * n_total
@@ -1248,6 +1349,127 @@ class FewShotPrototypeRouter:
                 assert hyg is not None
                 out[idx] = _unusable_ocr_decision(hyg, q_val)
         return [d for d in out if d is not None]
+
+    def observe_feedback(
+        self,
+        embeddings: np.ndarray | None = None,
+        true_labels: Sequence[str] = (),
+        *,
+        texts: Sequence[str] | None = None,
+        groups: Sequence[str | Sequence[str] | None] | None = None,
+    ) -> dict[str, Any]:
+        """Advance the opt-in online conformal controller causally on verified feedback labels.
+
+        Inputs failing Tier-0 hygiene or labelled with ``oos_label`` are safely skipped without
+        perturbing the online calibration window.
+        """
+        if not self.labels_ or self.croq_router_ is None:
+            raise RuntimeError("FewShotPrototypeRouter must be fitted before observing feedback.")
+        if self.online_controller_ is None:
+            raise RuntimeError(
+                "Online conformal control is not enabled on this FewShotPrototypeRouter; "
+                "pass online_conformal=OnlineConformalConfig(...)."
+            )
+        if isinstance(true_labels, (str, bytes)):
+            raise TypeError("true_labels must be a sequence of label strings, not a single str/bytes.")
+
+        if texts is not None and len(texts) == 0:
+            if len(true_labels) != 0:
+                raise ValueError(f"true_labels length ({len(true_labels)}) != texts length (0)")
+            if groups is not None and len(groups) != 0:
+                raise ValueError(f"groups length ({len(groups)}) != texts length (0)")
+            q_sm = self.online_controller_.predict_threshold()
+            q_cur = smooth_lac_to_raw_q(q_sm) if self.croq_router_.score_mode == "lac" else float(q_sm)
+            return {
+                "n_total": 0,
+                "n_updated": 0,
+                "n_skipped_hygiene": 0,
+                "n_skipped_oos": 0,
+                "step": self.online_controller_.step,
+                "alpha_eff": self.online_controller_.alpha_eff,
+                "q_hat": q_cur,
+            }
+
+        if texts is None:
+            if embeddings is None:
+                raise ValueError("Provide at least one of `embeddings` or `texts`.")
+            arr_in = np.asarray(embeddings)
+            if arr_in.ndim == 2 and arr_in.shape[0] == 0:
+                if len(true_labels) != 0:
+                    raise ValueError(f"true_labels length ({len(true_labels)}) != embeddings rows (0)")
+                if groups is not None and len(groups) != 0:
+                    raise ValueError(f"groups length ({len(groups)}) != embeddings rows (0)")
+                q_sm = self.online_controller_.predict_threshold()
+                q_cur = smooth_lac_to_raw_q(q_sm) if self.croq_router_.score_mode == "lac" else float(q_sm)
+                return {
+                    "n_total": 0,
+                    "n_updated": 0,
+                    "n_skipped_hygiene": 0,
+                    "n_skipped_oos": 0,
+                    "step": self.online_controller_.step,
+                    "alpha_eff": self.online_controller_.alpha_eff,
+                    "q_hat": q_cur,
+                }
+            n_total = 1 if arr_in.ndim == 1 else int(arr_in.shape[0])
+        else:
+            n_total = len(texts)
+
+        if len(true_labels) != n_total:
+            raise ValueError(f"true_labels length ({len(true_labels)}) != input rows ({n_total})")
+        if groups is not None and len(groups) != n_total:
+            raise ValueError(f"groups length ({len(groups)}) != input rows ({n_total})")
+
+        usable_idx, _, usable_raw = self._filter_by_hygiene(
+            texts, embeddings, encode_if_missing=True
+        )
+        n_skipped_hygiene = n_total - len(usable_idx)
+        n_skipped_oos = 0
+        n_updated = 0
+
+        if usable_idx:
+            scored = self.score_embeddings(usable_raw)
+            probs = scored["probs"]
+            score_mode = self.croq_router_.score_mode
+            k_reg = self.croq_router_.k_reg
+            lam = self.croq_router_.lam
+
+            for pos, orig_idx in enumerate(usable_idx):
+                lbl = str(true_labels[orig_idx])
+                if lbl == self.oos_label:
+                    n_skipped_oos += 1
+                    continue
+                if lbl not in self._label_to_idx:
+                    raise KeyError(f"Unknown feedback label {lbl!r} not in fitted classes.")
+
+                grp = groups[orig_idx] if groups is not None else None
+                if self.group_croq_router_ is not None:
+                    self.group_croq_router_.update_online(probs[pos], lbl, group_id=grp)
+                else:
+                    s_row = compute_smooth_score_matrix(
+                        probs[pos : pos + 1],
+                        score_mode=score_mode,
+                        k_reg=k_reg,
+                        lam=lam,
+                    )[0]
+                    s_true = float(s_row[self._label_to_idx[lbl]])
+                    self.online_controller_.update(s_true)
+                n_updated += 1
+
+        q_sm_out = self.online_controller_.predict_threshold()
+        q_out = (
+            self.group_croq_router_.effective_q_hat(space="raw")
+            if self.group_croq_router_ is not None
+            else (smooth_lac_to_raw_q(q_sm_out) if self.croq_router_.score_mode == "lac" else float(q_sm_out))
+        )
+        return {
+            "n_total": n_total,
+            "n_updated": n_updated,
+            "n_skipped_hygiene": n_skipped_hygiene,
+            "n_skipped_oos": n_skipped_oos,
+            "step": self.online_controller_.step,
+            "alpha_eff": self.online_controller_.alpha_eff,
+            "q_hat": q_out,
+        }
 
     def quantization_fidelity(self) -> dict[str, float]:
         """Measure cosine fidelity between float32 prototypes and INT8-quantized prototypes."""
