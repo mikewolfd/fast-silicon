@@ -25,6 +25,58 @@ import mlx.nn as nn
 import numpy as np
 
 
+FP16_SCALE_MAX_ABS: float = 32768.0
+
+
+def _normalize_scale_dtype(
+    scale_dtype: str | mx.Dtype | None,
+    *,
+    default: mx.Dtype = mx.bfloat16,
+) -> mx.Dtype:
+    """Normalize scale/bias dtype specifier (`'bfloat16'`/`'float16'`/`'F16'`/`'BF16'`/`mx.Dtype`)."""
+    if scale_dtype is None:
+        return default
+    if isinstance(scale_dtype, mx.Dtype):
+        if scale_dtype in (mx.bfloat16, mx.float16, mx.float32):  # guard: allow-fp32
+            return scale_dtype
+        raise ValueError(f"Unsupported scale_dtype={scale_dtype!r}; expected bfloat16, float16, or float32")
+    if isinstance(scale_dtype, str):
+        key = scale_dtype.strip().lower()
+        if key in ("bfloat16", "bf16"):
+            return mx.bfloat16
+        if key in ("float16", "f16", "fp16"):
+            return mx.float16
+        if key in ("float32", "f32", "fp32"):
+            return mx.float32  # guard: allow-fp32
+    raise ValueError(f"Unsupported scale_dtype={scale_dtype!r}; expected 'bfloat16', 'float16', or 'float32'")
+
+
+def _resolve_safe_scale_dtype(
+    scale_dtype: str | mx.Dtype | None,
+    weight_f32: np.ndarray | None = None,
+    *,
+    default: mx.Dtype = mx.bfloat16,
+    max_fp16_abs: float = FP16_SCALE_MAX_ABS,
+) -> tuple[mx.Dtype, bool]:
+    """Resolve effective scale/bias dtype with automatic `float16 -> bfloat16` fallback when `max(|w|) > 32768.0`."""
+    req = _normalize_scale_dtype(scale_dtype, default=default)
+    if req == mx.float16 and weight_f32 is not None and weight_f32.size > 0:
+        w_arr = np.asarray(weight_f32, dtype=np.float32)
+        if (not np.isfinite(w_arr).all()) or float(np.max(np.abs(w_arr))) > float(max_fp16_abs):
+            return mx.bfloat16, True
+    return req, False
+
+
+def _scale_dtype_name(dtype: mx.Dtype) -> str:
+    if dtype == mx.float16:
+        return "float16"
+    if dtype == mx.bfloat16:
+        return "bfloat16"
+    if dtype == mx.float32:  # guard: allow-fp32
+        return "float32"
+    return str(dtype)
+
+
 def _round_bf16_np(arr_f32: np.ndarray) -> np.ndarray:
     """Bit-exact IEEE-754 RNE `float32 -> bfloat16 -> float32` in pure NumPy (zero GPU sync)."""
     arr = np.ascontiguousarray(arr_f32, dtype=np.float32)
@@ -36,25 +88,43 @@ def _round_bf16_np(arr_f32: np.ndarray) -> np.ndarray:
     return (rounded & np.uint32(0xFFFF0000)).view(np.float32)
 
 
-def _round_to_act_dtype(arr_f32: np.ndarray, act_dtype: mx.Dtype) -> np.ndarray:
-    """Round a float32 NumPy array through `act_dtype` and return exact float32 values."""
-    if act_dtype == mx.bfloat16:
+def _round_to_act_dtype(
+    arr_f32: np.ndarray,
+    act_dtype: mx.Dtype | str = mx.bfloat16,
+    *,
+    scale_dtype: str | mx.Dtype | None = None,
+) -> np.ndarray:
+    """Round a float32 NumPy array through `scale_dtype`/`act_dtype` and return exact float32 values."""
+    eff_dtype = _normalize_scale_dtype(scale_dtype if scale_dtype is not None else act_dtype)
+    if eff_dtype == mx.bfloat16:
         return _round_bf16_np(arr_f32)
-    if act_dtype == mx.float16:
+    if eff_dtype == mx.float16:
         return np.asarray(arr_f32, dtype=np.float16).astype(np.float32)
-    if act_dtype == mx.float32:
+    if eff_dtype == mx.float32:  # guard: allow-fp32
         return np.asarray(arr_f32, dtype=np.float32).copy()
-    t = mx.array(arr_f32, dtype=act_dtype).astype(mx.float32)  # guard: allow-fp32
+    t = mx.array(arr_f32, dtype=eff_dtype).astype(mx.float32)  # guard: allow-fp32
     mx.eval(t)  # guard: allow-eval
     return np.array(t, dtype=np.float32, copy=True)
 
 
+_round_act_dtype = _round_to_act_dtype
+
+
 def pack_q_int_u32(q_int: np.ndarray, *, bits: int) -> np.ndarray:
-    """Bit-pack unsigned integer codes `q_int` (`[out_d, in_d]`) into MLX affine `uint32` words."""
+    """Bit-pack unsigned integer codes `q_int` (`[out_d, in_d]`) into MLX affine `uint32` words (`bits in {2, 3, 4, 6, 8}`)."""
     if q_int.ndim != 2:
         raise ValueError(f"Expected 2D q_int, got {q_int.shape}")
     out_d, in_d = int(q_int.shape[0]), int(q_int.shape[1])
     q_u32 = np.ascontiguousarray(q_int, dtype=np.uint32)
+
+    if bits == 2:
+        if in_d % 16 != 0:
+            raise ValueError(f"in_d={in_d} must be divisible by 16 for 2-bit packing")
+        q = q_u32.reshape(out_d, in_d // 16, 16)
+        w = np.zeros((out_d, in_d // 16), dtype=np.uint32)
+        for k in range(16):
+            w |= (q[:, :, k] & np.uint32(0x3)) << np.uint32(2 * k)
+        return np.ascontiguousarray(w, dtype=np.uint32)
 
     if bits == 4:
         if in_d % 8 != 0:
@@ -103,14 +173,31 @@ def pack_q_int_u32(q_int: np.ndarray, *, bits: int) -> np.ndarray:
         w = np.stack([w0, w1, w2], axis=-1).reshape(out_d, (in_d * 3) // 32)
         return np.ascontiguousarray(w, dtype=np.uint32)
 
-    raise ValueError(f"Unsupported bits={bits}; expected 3, 4, or 8")
+    if bits == 6:
+        if in_d % 16 != 0:
+            raise ValueError(f"in_d={in_d} must be divisible by 16 for 6-bit packing")
+        # MLX affine 6-bit: 16 x 6-bit values = 96 bits packed across 3 uint32 words
+        q = q_u32.reshape(out_d, in_d // 16, 16) & np.uint32(0x3F)
+        words = [np.zeros((out_d, in_d // 16), dtype=np.uint32) for _ in range(3)]
+        for k in range(16):
+            bitpos = 6 * k
+            word = bitpos // 32
+            sh = bitpos % 32
+            val = q[:, :, k]
+            words[word] |= val << np.uint32(sh)
+            if sh > 26:
+                words[word + 1] |= val >> np.uint32(32 - sh)
+        w = np.stack(words, axis=-1).reshape(out_d, (in_d * 6) // 32)
+        return np.ascontiguousarray(w, dtype=np.uint32)
+
+    raise ValueError(f"Unsupported bits={bits}; expected 2, 3, 4, 6, or 8")
 
 
 def unpack_q_int_u32(packed_u32: np.ndarray, *, bits: int) -> np.ndarray:
     """Inverse of `pack_q_int_u32` for CPU verification and `fast_gemma4.packager` compatibility."""
     w = np.ascontiguousarray(packed_u32, dtype=np.uint32)
     out_d, cols = int(w.shape[0]), int(w.shape[1])
-    if bits in (4, 8):
+    if bits in (2, 4, 8):
         pf = 32 // bits
         mask = np.uint32((1 << bits) - 1)
         parts = [(w >> np.uint32(bits * k)) & mask for k in range(pf)]
@@ -132,7 +219,21 @@ def unpack_q_int_u32(packed_u32: np.ndarray, *, bits: int) -> np.ndarray:
                 v |= (nxt << np.uint32(32 - (bitpos % 32))) & np.uint32(0x7)
             out[:, :, k] = v
         return out.reshape(out_d, (cols // 3) * 32)
-    raise ValueError(f"Unsupported bits={bits}")
+    if bits == 6:
+        if cols % 3 != 0:
+            raise ValueError(f"6-bit packed cols={cols} must be divisible by 3")
+        tri = w.reshape(out_d, cols // 3, 3)
+        out = np.zeros((out_d, cols // 3, 16), dtype=np.uint32)
+        for k in range(16):
+            bitpos = 6 * k
+            word = bitpos // 32
+            sh = bitpos % 32
+            v = (tri[:, :, word] >> np.uint32(sh)) & np.uint32(0x3F)
+            if sh > 26:
+                v |= (tri[:, :, word + 1] << np.uint32(32 - sh)) & np.uint32(0x3F)
+            out[:, :, k] = v
+        return out.reshape(out_d, (cols // 3) * 16)
+    raise ValueError(f"Unsupported bits={bits}; expected 2, 3, 4, 6, or 8")
 
 
 def pack_q_int_mlx(
@@ -143,14 +244,16 @@ def pack_q_int_mlx(
     bits: int,
     group_size: int = 64,
     act_dtype: mx.Dtype = mx.bfloat16,
+    scale_dtype: str | mx.Dtype | None = None,
 ) -> nn.QuantizedLinear:
     """Construct a bit-exact `nn.QuantizedLinear` from GPTQ `(q_int, scales, biases)`."""
     out_d, in_d = int(q_int.shape[0]), int(q_int.shape[1])
+    eff_dtype = _normalize_scale_dtype(scale_dtype, default=act_dtype)
     w_u32 = pack_q_int_u32(q_int, bits=bits)
     ql = nn.QuantizedLinear(in_d, out_d, bias=False, group_size=group_size, bits=bits, mode="affine")
     ql.weight = mx.array(w_u32, dtype=mx.uint32)
-    ql.scales = mx.array(scales, dtype=act_dtype)
-    ql.biases = mx.array(biases, dtype=act_dtype)
+    ql.scales = mx.array(scales, dtype=eff_dtype)
+    ql.biases = mx.array(biases, dtype=eff_dtype)
     mx.eval(ql.weight, ql.scales, ql.biases)  # guard: allow-eval
     return ql
 
@@ -366,6 +469,93 @@ def compute_mixquant_qep_target(
     return w_opt, {"qep_applied": 1.0, "alpha": alpha_f, "rel_weight_shift": rel_shift}
 
 
+def _quantize_gptq_arrays_core(
+    weight_f32: np.ndarray,
+    u_hinv: np.ndarray | None,
+    dead: np.ndarray | None = None,
+    *,
+    bits: int = 3,
+    group_size: int = 64,
+    act_dtype: mx.Dtype = mx.bfloat16,
+    scale_dtype: str | mx.Dtype | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, mx.Dtype, bool]:
+    """Internal GPTQ/RTN packer returning `(q_int, scales, biases, q_val, eff_scale_dtype, fell_back)`."""
+    W_base = np.array(weight_f32, dtype=np.float32, copy=True)
+    if dead is not None and np.any(dead):
+        W_base[:, dead] = 0.0
+    out_d, in_d = int(W_base.shape[0]), int(W_base.shape[1])
+    if in_d % group_size != 0:
+        raise ValueError(f"in_d={in_d} must be divisible by group_size={group_size}")
+
+    eff_dtype, fell_back = _resolve_safe_scale_dtype(scale_dtype, W_base, default=act_dtype)
+    n_groups = in_d // group_size
+    maxq = float((1 << bits) - 1)
+
+    while True:
+        W = W_base.copy()
+        Q_int = np.zeros((out_d, in_d), dtype=np.uint32)
+        Q_val = np.zeros((out_d, in_d), dtype=np.float32)
+        scales_arr = np.zeros((out_d, n_groups), dtype=np.float32)
+        biases_arr = np.zeros((out_d, n_groups), dtype=np.float32)
+        fp16_overflow = False
+
+        for g_idx, i1 in enumerate(range(0, in_d, group_size)):
+            i2 = min(i1 + group_size, in_d)
+            cnt = i2 - i1
+            W1 = W[:, i1:i2].copy()
+
+            # Fit and round (scale, bias) to exact runtime scale dtype BEFORE compensation!
+            w_min = np.min(W1, axis=1)
+            w_max = np.max(W1, axis=1)
+            span = np.maximum(w_max - w_min, np.float32(0.0))
+            sc_raw = np.where(span > 0.0, np.maximum(span / maxq, np.float32(1e-8)), np.float32(1.0))
+            sc_act = _round_to_act_dtype(sc_raw, eff_dtype)
+            bi_act = _round_to_act_dtype(w_min, eff_dtype)
+            if eff_dtype == mx.float16 and not (np.isfinite(sc_act).all() and np.isfinite(bi_act).all()):
+                fp16_overflow = True
+                break
+            zero_sc = sc_act <= 0.0
+            if np.any(zero_sc):
+                floor_val = np.float32(np.finfo(np.float16).tiny) if eff_dtype == mx.float16 else np.float32(1e-6)
+                fallback_sc = _round_to_act_dtype(
+                    np.where(span <= 0.0, np.float32(1.0), floor_val),
+                    eff_dtype,
+                )
+                sc_act = np.where(zero_sc, fallback_sc, sc_act)
+            scales_arr[:, g_idx] = sc_act
+            biases_arr[:, g_idx] = bi_act
+            inv_scale = 1.0 / sc_act
+
+            if u_hinv is None:
+                q_k = np.clip(np.round((W1 - bi_act[:, None]) * inv_scale[:, None]), 0.0, maxq)
+                Q_int[:, i1:i2] = q_k.astype(np.uint32)
+                Q_val[:, i1:i2] = bi_act[:, None] + sc_act[:, None] * q_k
+                continue
+
+            Err1 = np.zeros_like(W1)
+            U1 = u_hinv[i1:i2, i1:i2]
+            for j in range(cnt):
+                w_col = W1[:, j]
+                d = float(U1[j, j])
+                q_k = np.clip(np.round((w_col - bi_act) * inv_scale), 0.0, maxq)
+                q_v = bi_act + sc_act * q_k
+                Q_int[:, i1 + j] = q_k.astype(np.uint32)
+                Q_val[:, i1 + j] = q_v
+                err = (w_col - q_v) / max(d, 1e-12)
+                Err1[:, j] = err
+                if j + 1 < cnt:
+                    W1[:, j + 1 :] -= np.outer(err, U1[j, j + 1 :])
+
+            if i2 < in_d:
+                W[:, i2:] -= Err1 @ u_hinv[i1:i2, i2:]
+
+        if fp16_overflow:
+            eff_dtype = mx.bfloat16
+            fell_back = True
+            continue
+        return Q_int, scales_arr, biases_arr, Q_val, eff_dtype, fell_back
+
+
 def quantize_gptq_arrays(
     weight_f32: np.ndarray,
     u_hinv: np.ndarray | None,
@@ -374,80 +564,44 @@ def quantize_gptq_arrays(
     bits: int = 3,
     group_size: int = 64,
     act_dtype: mx.Dtype = mx.bfloat16,
+    scale_dtype: str | mx.Dtype | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Run exact block-`group_size` GPTQ (or RTN fallback if `u_hinv is None`) -> `(q_int, scales, biases, q_val)`."""
-    W = np.array(weight_f32, dtype=np.float32, copy=True)
-    if dead is not None and np.any(dead):
-        W[:, dead] = 0.0
-    out_d, in_d = int(W.shape[0]), int(W.shape[1])
-    if in_d % group_size != 0:
-        raise ValueError(f"in_d={in_d} must be divisible by group_size={group_size}")
-
-    n_groups = in_d // group_size
-    Q_int = np.zeros((out_d, in_d), dtype=np.uint32)
-    Q_val = np.zeros((out_d, in_d), dtype=np.float32)
-    scales_arr = np.zeros((out_d, n_groups), dtype=np.float32)
-    biases_arr = np.zeros((out_d, n_groups), dtype=np.float32)
-    maxq = float((1 << bits) - 1)
-
-    for g_idx, i1 in enumerate(range(0, in_d, group_size)):
-        i2 = min(i1 + group_size, in_d)
-        cnt = i2 - i1
-        W1 = W[:, i1:i2].copy()
-
-        # Fit and round (scale, bias) to runtime act_dtype BEFORE compensation!
-        w_min = np.min(W1, axis=1)
-        w_max = np.max(W1, axis=1)
-        sc_raw = np.maximum((w_max - w_min) / maxq, np.float32(1e-8))
-        sc_act = _round_to_act_dtype(sc_raw, act_dtype)
-        bi_act = _round_to_act_dtype(w_min, act_dtype)
-        sc_act = np.where(sc_act > 0.0, sc_act, _round_to_act_dtype(np.full_like(sc_act, 1e-6), act_dtype))
-        scales_arr[:, g_idx] = sc_act
-        biases_arr[:, g_idx] = bi_act
-        inv_scale = 1.0 / sc_act
-
-        if u_hinv is None:
-            q_k = np.clip(np.round((W1 - bi_act[:, None]) * inv_scale[:, None]), 0.0, maxq)
-            Q_int[:, i1:i2] = q_k.astype(np.uint32)
-            Q_val[:, i1:i2] = bi_act[:, None] + sc_act[:, None] * q_k
-            continue
-
-        Err1 = np.zeros_like(W1)
-        U1 = u_hinv[i1:i2, i1:i2]
-        for j in range(cnt):
-            w_col = W1[:, j]
-            d = float(U1[j, j])
-            q_k = np.clip(np.round((w_col - bi_act) * inv_scale), 0.0, maxq)
-            q_v = bi_act + sc_act * q_k
-            Q_int[:, i1 + j] = q_k.astype(np.uint32)
-            Q_val[:, i1 + j] = q_v
-            err = (w_col - q_v) / max(d, 1e-12)
-            Err1[:, j] = err
-            if j + 1 < cnt:
-                W1[:, j + 1 :] -= np.outer(err, U1[j, j + 1 :])
-
-        if i2 < in_d:
-            W[:, i2:] -= Err1 @ u_hinv[i1:i2, i2:]
-
+    Q_int, scales_arr, biases_arr, Q_val, _, _ = _quantize_gptq_arrays_core(
+        weight_f32,
+        u_hinv,
+        dead,
+        bits=bits,
+        group_size=group_size,
+        act_dtype=act_dtype,
+        scale_dtype=scale_dtype,
+    )
     return Q_int, scales_arr, biases_arr, Q_val
 
 
 def quantize_gptq_linear(
     w_f32: mx.array | np.ndarray,
-    x_cal_f32: mx.array | np.ndarray,
+    x_cal_f32: mx.array | np.ndarray | None = None,
     *,
     u_hinv: np.ndarray | None = None,
     dead: np.ndarray | None = None,
     bits: int = 3,
     group_size: int = 64,
     act_dtype: mx.Dtype = mx.bfloat16,
+    scale_dtype: str | mx.Dtype | None = None,
     damp_ratio: float = 0.01,
     drq_beta: float = 0.0,
 ) -> tuple[nn.QuantizedLinear, dict[str, Any]]:
-    """Quantize a linear weight matrix via bit-exact block-`group_size` GPTQ with automatic RTN fallback."""
+    """Quantize a weight matrix via bit-exact block-`group_size` GPTQ with automatic RTN fallback.
+
+    Default `scale_dtype=None` inherits `act_dtype=mx.bfloat16` so linear `mx.quantized_matmul`
+    layers never hit MLX's silent `(x_bf16, scales_f16) -> float32` output promotion. Opt-in
+    `scale_dtype="float16"` (`"F16"`/`"fp16"`) is intended for `nn.QuantizedEmbedding`/`mx.dequantize`
+    tables and automatically falls back to `"bfloat16"` if `max(|w|) > 32768.0`.
+    """
     w_np = np.array(w_f32, dtype=np.float32, copy=False)
     used_fallback = False
-    if u_hinv is None:
+    if u_hinv is None and x_cal_f32 is not None:
         try:
             u_hinv, dead = compute_gptq_cholesky_hinv(
                 x_cal_f32, damp_ratio=damp_ratio, drq_beta=drq_beta
@@ -455,14 +609,26 @@ def quantize_gptq_linear(
         except np.linalg.LinAlgError:
             u_hinv, dead, used_fallback = None, None, True
 
-    q_int, scales_arr, biases_arr, q_val = quantize_gptq_arrays(
-        w_np, u_hinv, dead, bits=bits, group_size=group_size, act_dtype=act_dtype
+    q_int, scales_arr, biases_arr, q_val, eff_scale_dtype, scale_fallback = _quantize_gptq_arrays_core(
+        w_np,
+        u_hinv,
+        dead,
+        bits=bits,
+        group_size=group_size,
+        act_dtype=act_dtype,
+        scale_dtype=scale_dtype,
     )
     ql = pack_q_int_mlx(
-        q_int, scales_arr, biases_arr, bits=bits, group_size=group_size, act_dtype=act_dtype
+        q_int,
+        scales_arr,
+        biases_arr,
+        bits=bits,
+        group_size=group_size,
+        act_dtype=eff_scale_dtype,
+        scale_dtype=eff_scale_dtype,
     )
 
-    # Exact dequantized round-trip verification (FP32 scales/biases avoids BF16 scale rounding artifacts)
+    # Exact dequantized round-trip verification (FP32 scales/biases avoids runtime rounding artifacts)
     w_hat = mx.dequantize(
         ql.weight,
         ql.scales.astype(mx.float32),  # guard: allow-fp32
@@ -475,16 +641,55 @@ def quantize_gptq_linear(
     mx.eval(w_hat)  # guard: allow-eval
     w_hat_np = np.array(w_hat, dtype=np.float32)
     repack_err = float(np.max(np.abs(w_hat_np - q_val)))
+    weight_mse = float(np.mean((w_np - w_hat_np) ** 2))
 
-    x_np = np.asarray(x_cal_f32, dtype=np.float32)
-    diff = x_np @ (w_np - w_hat_np).T
-    cal_mse = float(np.mean(diff * diff))
+    cal_mse: float | None = None
+    if x_cal_f32 is not None:
+        x_np = np.asarray(x_cal_f32, dtype=np.float32)
+        diff = x_np @ (w_np - w_hat_np).T
+        cal_mse = float(np.mean(diff * diff))
     return ql, {
-        "cal_mse": cal_mse,
+        "cal_mse": cal_mse if cal_mse is not None else weight_mse,
+        "weight_mse": weight_mse,
         "repack_max_err": repack_err,
         "used_rtn_fallback": used_fallback,
         "drq_beta": float(drq_beta),
+        "scale_dtype": _scale_dtype_name(eff_scale_dtype),
+        "scale_dtype_fallback": bool(scale_fallback),
     }
+
+
+def pack_gptq_layer(
+    w_f32: mx.array | np.ndarray,
+    x_cal_f32: mx.array | np.ndarray | None = None,
+    *,
+    u_hinv: np.ndarray | None = None,
+    dead: np.ndarray | None = None,
+    bits: int = 4,
+    group_size: int = 64,
+    scale_dtype: str | mx.Dtype = "bfloat16",
+    damp_ratio: float = 0.01,
+    drq_beta: float = 0.0,
+) -> tuple[nn.QuantizedLinear, dict[str, Any]]:
+    """Pack a single layer (`bits in {2, 3, 4, 6, 8}`) with bit-exact MLX `uint32` codes and guarded `scale_dtype`.
+
+    Defaults to `scale_dtype="bfloat16"` so linear `mx.quantized_matmul` layers never trigger silent
+    FP32 output promotion. Passing `scale_dtype="float16"` (`"F16"`/`"fp16"`) uses 10-bit-mantissa
+    FP16 group scales/biases (ideal for `nn.QuantizedEmbedding` / `mx.dequantize` tables) and
+    automatically falls back to `"bfloat16"` whenever `max(|w|) > 32768.0`.
+    """
+    return quantize_gptq_linear(
+        w_f32,
+        x_cal_f32,
+        u_hinv=u_hinv,
+        dead=dead,
+        bits=bits,
+        group_size=group_size,
+        act_dtype=mx.bfloat16,
+        scale_dtype=scale_dtype,
+        damp_ratio=damp_ratio,
+        drq_beta=drq_beta,
+    )
 
 
 def quantize_model_gptq_sequential(

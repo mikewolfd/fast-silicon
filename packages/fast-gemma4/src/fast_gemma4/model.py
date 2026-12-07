@@ -51,10 +51,14 @@ from .tokenizer import DEFAULT_KEPT_VOCAB_SIZE, FULL_VOCAB_SIZE, VocabRemapper
 
 try:
     from fast_shared.moe_qmv_metal import (
+        gather_qmm_mixed_prefill,
+        moe_qmv_mixed_switch_glu,
         moe_qmv_uniform_switch_glu,
         supports_moe_qmv_metal,
     )
 except ImportError:
+    gather_qmm_mixed_prefill = None  # type: ignore[assignment]
+    moe_qmv_mixed_switch_glu = None  # type: ignore[assignment]
     moe_qmv_uniform_switch_glu = None  # type: ignore[assignment]
     supports_moe_qmv_metal = None  # type: ignore[assignment]
 
@@ -566,6 +570,7 @@ def _load_qembedding(
     *,
     expected_in_f: int | None = None,
     auto_qat_q4_0: bool = False,
+    preserve_fp16_scales: bool = False,
 ) -> nn.Module:
     w_key = f"{prefix}.weight"
     s_key = f"{prefix}.scales"
@@ -577,8 +582,20 @@ def _load_qembedding(
         emb.weight = w
         return emb
     bits, gs, mode = _resolve_quant_spec(raw, prefix, qcfg, expected_in_f=expected_in_f)
-    scales = _cast_quant_scales(raw[s_key], mode, dtype)
-    biases = raw[f"{prefix}.biases"].astype(dtype) if f"{prefix}.biases" in raw else None
+    raw_scales = raw[s_key]
+    raw_biases = raw.get(f"{prefix}.biases")
+    eff_scale_dtype = (
+        mx.float16
+        if (
+            preserve_fp16_scales
+            and mode == "affine"
+            and raw_scales.dtype == mx.float16
+            and (raw_biases is None or raw_biases.dtype == mx.float16)
+        )
+        else dtype
+    )
+    scales = _cast_quant_scales(raw_scales, mode, eff_scale_dtype)
+    biases = raw_biases.astype(eff_scale_dtype) if raw_biases is not None else None
     num_emb = int(scales.shape[0])
     dims = int(scales.shape[1]) * gs
     qemb = nn.QuantizedEmbedding(num_emb, dims, group_size=gs, bits=bits, mode=mode)
@@ -737,14 +754,288 @@ class Gemma4Router:
 
 
 class Gemma4SwitchGLU:
-    """Sparse MoE SwitchGLU using fused `gate_up_proj` + `fused_geglu_split` + sorted `lhs_indices`/`rhs_indices` `gather_qmm`."""
+    """Sparse MoE SwitchGLU supporting uniform (`_SwitchProj`) and mixed-bit `[0, n_hot) Q4_g64 | [n_hot, E) Q3_g64`."""
 
-    def __init__(self, gate_up_proj: _SwitchProj, down_proj: _SwitchProj) -> None:
-        self.gate_up_proj = gate_up_proj
-        self.down_proj = down_proj
+    def __init__(
+        self,
+        gate_up_proj: _SwitchProj | None = None,
+        down_proj: _SwitchProj | None = None,
+        *,
+        n_hot: int | None = None,
+        num_experts: int | None = None,
+        gate_up_proj_q4: _SwitchProj | None = None,
+        gate_up_proj_q3: _SwitchProj | None = None,
+        down_proj_q4: _SwitchProj | None = None,
+        down_proj_q3: _SwitchProj | None = None,
+    ) -> None:
+        self.gate_up_proj: _SwitchProj | None = gate_up_proj
+        self.down_proj: _SwitchProj | None = down_proj
+        self.gate_up_proj_q4: _SwitchProj | None = None
+        self.gate_up_proj_q3: _SwitchProj | None = None
+        self.down_proj_q4: _SwitchProj | None = None
+        self.down_proj_q3: _SwitchProj | None = None
+        self._mixed_n_hot: int | None = None
+        self._num_experts: int = int(num_experts) if num_experts is not None else 0
+        self._interm_size: int = 0
+        self._hidden_size: int = 0
+
+        if n_hot is not None or any(
+            p is not None for p in (gate_up_proj_q4, gate_up_proj_q3, down_proj_q4, down_proj_q3)
+        ):
+            if gate_up_proj is not None or down_proj is not None:
+                raise ValueError("Cannot mix uniform (gate_up_proj/down_proj) and mixed-bit Q4/Q3 projections")
+            eff_n_hot = (
+                int(n_hot)
+                if n_hot is not None
+                else (int(gate_up_proj_q4.weight.shape[0]) if gate_up_proj_q4 is not None else 0)
+            )
+            self.configure_mixed_bit(
+                n_hot=eff_n_hot,
+                num_experts=num_experts,
+                gate_up_proj_q4=gate_up_proj_q4,
+                gate_up_proj_q3=gate_up_proj_q3,
+                down_proj_q4=down_proj_q4,
+                down_proj_q3=down_proj_q3,
+            )
+        else:
+            if gate_up_proj is None or down_proj is None:
+                raise ValueError("Uniform Gemma4SwitchGLU requires both gate_up_proj and down_proj")
+            self._num_experts = int(gate_up_proj.weight.shape[0])
+            self._interm_size = int(gate_up_proj.weight.shape[1]) // 2
+            self._hidden_size = int(down_proj.weight.shape[1])
+
+    @property
+    def is_mixed_bit(self) -> bool:
+        return self._mixed_n_hot is not None
+
+    @property
+    def n_hot(self) -> int | None:
+        return self._mixed_n_hot
+
+    @property
+    def num_experts(self) -> int:
+        return self._num_experts
+
+    def configure_mixed_bit(
+        self,
+        *,
+        n_hot: int,
+        num_experts: int | None = None,
+        gate_up_proj_q4: _SwitchProj | None = None,
+        gate_up_proj_q3: _SwitchProj | None = None,
+        down_proj_q4: _SwitchProj | None = None,
+        down_proj_q3: _SwitchProj | None = None,
+    ) -> "Gemma4SwitchGLU":
+        """Bind offline-permuted `[0, n_hot) Q4_g64 | [n_hot, E) Q3_g64` expert projections (`fs-oskt`)."""
+        n_q4 = int(gate_up_proj_q4.weight.shape[0]) if gate_up_proj_q4 is not None else 0
+        n_q3 = int(gate_up_proj_q3.weight.shape[0]) if gate_up_proj_q3 is not None else 0
+        total_e = int(num_experts) if num_experts is not None else (n_q4 + n_q3)
+        n_hot_i = int(n_hot)
+        if not 0 <= n_hot_i <= total_e:
+            raise ValueError(f"Mixed-bit n_hot={n_hot_i} out of bounds for num_experts={total_e}")
+        if total_e <= 0:
+            raise ValueError("Mixed-bit Gemma4SwitchGLU requires at least 1 expert")
+
+        if n_hot_i > 0:
+            if gate_up_proj_q4 is None or down_proj_q4 is None:
+                raise ValueError(f"gate_up_proj_q4 and down_proj_q4 required when n_hot={n_hot_i} > 0")
+            for pname, proj in (("gate_up_proj_q4", gate_up_proj_q4), ("down_proj_q4", down_proj_q4)):
+                if (
+                    not proj.is_quantized
+                    or proj.mode != "affine"
+                    or int(proj.bits) != 4
+                    or int(proj.group_size) != 64
+                    or proj.biases is None
+                ):
+                    raise ValueError(
+                        f"{pname} must be affine Q4_g64 with biases, got mode={proj.mode!r}, bits={proj.bits}, gs={proj.group_size}"
+                    )
+                if int(proj.weight.shape[0]) != n_hot_i:
+                    raise ValueError(f"{pname} has {int(proj.weight.shape[0])} experts, expected n_hot={n_hot_i}")
+            if int(gate_up_proj_q4.weight.shape[1]) % 2 != 0:
+                raise ValueError(f"gate_up_proj_q4 output dim must be even, got {gate_up_proj_q4.weight.shape}")
+        else:
+            gate_up_proj_q4 = None
+            down_proj_q4 = None
+
+        n_cold = total_e - n_hot_i
+        if n_cold > 0:
+            if gate_up_proj_q3 is None or down_proj_q3 is None:
+                raise ValueError(f"gate_up_proj_q3 and down_proj_q3 required when n_hot={n_hot_i} < {total_e}")
+            for pname, proj in (("gate_up_proj_q3", gate_up_proj_q3), ("down_proj_q3", down_proj_q3)):
+                if (
+                    not proj.is_quantized
+                    or proj.mode != "affine"
+                    or int(proj.bits) != 3
+                    or int(proj.group_size) != 64
+                    or proj.biases is None
+                ):
+                    raise ValueError(
+                        f"{pname} must be affine Q3_g64 with biases, got mode={proj.mode!r}, bits={proj.bits}, gs={proj.group_size}"
+                    )
+                if int(proj.weight.shape[0]) != n_cold:
+                    raise ValueError(f"{pname} has {int(proj.weight.shape[0])} experts, expected {n_cold}")
+            if int(gate_up_proj_q3.weight.shape[1]) % 2 != 0:
+                raise ValueError(f"gate_up_proj_q3 output dim must be even, got {gate_up_proj_q3.weight.shape}")
+        else:
+            gate_up_proj_q3 = None
+            down_proj_q3 = None
+
+        gu_ref = gate_up_proj_q4 if gate_up_proj_q4 is not None else gate_up_proj_q3
+        dn_ref = down_proj_q4 if down_proj_q4 is not None else down_proj_q3
+        assert gu_ref is not None and dn_ref is not None and gu_ref.scales is not None
+        interm_dim = int(gu_ref.weight.shape[1]) // 2
+        hidden_dim = int(gu_ref.scales.shape[2]) * 64
+        if gate_up_proj_q4 is not None and gate_up_proj_q3 is not None:
+            assert gate_up_proj_q3.scales is not None and down_proj_q4 is not None and down_proj_q3 is not None
+            if (
+                int(gate_up_proj_q3.weight.shape[1]) // 2 != interm_dim
+                or int(gate_up_proj_q3.scales.shape[2]) * 64 != hidden_dim
+                or int(down_proj_q4.weight.shape[1]) != hidden_dim
+                or int(down_proj_q3.weight.shape[1]) != hidden_dim
+            ):
+                raise ValueError("Mismatched Q4/Q3 expert projection dimensions in Gemma4SwitchGLU")
+
+        self.gate_up_proj = None
+        self.down_proj = None
+        self.gate_up_proj_q4 = gate_up_proj_q4
+        self.gate_up_proj_q3 = gate_up_proj_q3
+        self.down_proj_q4 = down_proj_q4
+        self.down_proj_q3 = down_proj_q3
+        self._mixed_n_hot = n_hot_i
+        self._num_experts = total_e
+        self._interm_size = interm_dim
+        self._hidden_size = hidden_dim
+        return self
+
+    def _mixed_tuples(
+        self,
+    ) -> tuple[
+        tuple[mx.array, mx.array, mx.array] | None,
+        tuple[mx.array, mx.array, mx.array] | None,
+        tuple[mx.array, mx.array, mx.array] | None,
+        tuple[mx.array, mx.array, mx.array] | None,
+    ]:
+        h_gu = (
+            (self.gate_up_proj_q4.weight, self.gate_up_proj_q4.scales, self.gate_up_proj_q4.biases)
+            if self.gate_up_proj_q4 is not None
+            and self.gate_up_proj_q4.scales is not None
+            and self.gate_up_proj_q4.biases is not None
+            else None
+        )
+        c_gu = (
+            (self.gate_up_proj_q3.weight, self.gate_up_proj_q3.scales, self.gate_up_proj_q3.biases)
+            if self.gate_up_proj_q3 is not None
+            and self.gate_up_proj_q3.scales is not None
+            and self.gate_up_proj_q3.biases is not None
+            else None
+        )
+        h_dn = (
+            (self.down_proj_q4.weight, self.down_proj_q4.scales, self.down_proj_q4.biases)
+            if self.down_proj_q4 is not None
+            and self.down_proj_q4.scales is not None
+            and self.down_proj_q4.biases is not None
+            else None
+        )
+        c_dn = (
+            (self.down_proj_q3.weight, self.down_proj_q3.scales, self.down_proj_q3.biases)
+            if self.down_proj_q3 is not None
+            and self.down_proj_q3.scales is not None
+            and self.down_proj_q3.biases is not None
+            else None
+        )
+        return h_gu, c_gu, h_dn, c_dn
 
     def parameters(self) -> list[Any]:
+        if self._mixed_n_hot is not None:
+            return [
+                p.parameters()
+                for p in (
+                    self.gate_up_proj_q4,
+                    self.gate_up_proj_q3,
+                    self.down_proj_q4,
+                    self.down_proj_q3,
+                )
+                if p is not None
+            ]
+        assert self.gate_up_proj is not None and self.down_proj is not None
         return [self.gate_up_proj.parameters(), self.down_proj.parameters()]
+
+    def _forward_mixed_tokens(
+        self,
+        x: mx.array,
+        top_k_indices: mx.array,
+        top_k_weights: mx.array,
+        *,
+        singleton: bool = False,
+    ) -> mx.array:
+        assert self._mixed_n_hot is not None
+        orig_idx_shape = top_k_indices.shape
+        k_top = int(orig_idx_shape[-1])
+        in_dim = int(x.shape[-1])
+        m_tokens = int(x.size // in_dim) if in_dim > 0 else 0
+        m_tasks = m_tokens * k_top
+        if m_tasks == 0:
+            return mx.zeros((*orig_idx_shape[:-1], in_dim), dtype=x.dtype)
+
+        h_gu, c_gu, h_dn, c_dn = self._mixed_tuples()
+        if not singleton and moe_qmv_mixed_switch_glu is not None:
+            y = moe_qmv_mixed_switch_glu(
+                mx.contiguous(x).reshape((m_tokens, in_dim)),
+                *(h_gu if h_gu is not None else (None, None, None)),
+                *(c_gu if c_gu is not None else (None, None, None)),
+                *(h_dn if h_dn is not None else (None, None, None)),
+                *(c_dn if c_dn is not None else (None, None, None)),
+                top_k_indices.reshape((m_tokens, k_top)),
+                n_hot=self._mixed_n_hot,
+                k_dim=in_dim,
+                interm_dim=self._interm_size,
+                act="geglu",
+            ).reshape((*orig_idx_shape, in_dim))
+            return (
+                mx.expand_dims(top_k_weights.astype(mx.float32), -1) * y.astype(mx.float32)  # guard: allow-fp32
+            ).sum(axis=-2).astype(y.dtype)
+
+        if gather_qmm_mixed_prefill is None:
+            raise RuntimeError("fast_shared.moe_qmv_metal is required for mixed-bit Gemma4SwitchGLU")
+
+        x_flat = mx.contiguous(x).reshape((m_tokens, in_dim))
+        flat_experts = top_k_indices.reshape((-1,)).astype(mx.uint32)
+        order = mx.argsort(flat_experts)
+        inv_order = mx.argsort(order)
+        rhs_indices = flat_experts[order]
+        lhs_indices = (order // k_top).astype(mx.uint32)
+
+        gu = gather_qmm_mixed_prefill(
+            x_flat,
+            rhs_indices,
+            lhs_indices,
+            hot_tuple=h_gu,
+            cold_tuple=c_gu,
+            n_hot=self._mixed_n_hot,
+            num_experts=self._num_experts,
+            n_dim=2 * self._interm_size,
+        )
+        if mx.default_device() == mx.gpu:
+            act = fused_geglu_split(gu)
+        else:
+            g, u = mx.split(gu, 2, axis=-1)
+            act = (nn.gelu_approx(g.astype(mx.float32)) * u.astype(mx.float32)).astype(gu.dtype)  # guard: allow-fp32
+        down_lhs = mx.arange(m_tasks, dtype=mx.uint32)
+        y_sorted = gather_qmm_mixed_prefill(
+            act,
+            rhs_indices,
+            down_lhs,
+            hot_tuple=h_dn,
+            cold_tuple=c_dn,
+            n_hot=self._mixed_n_hot,
+            num_experts=self._num_experts,
+            n_dim=in_dim,
+        )
+        y = y_sorted[inv_order].reshape((*orig_idx_shape, in_dim))
+        return (
+            mx.expand_dims(top_k_weights.astype(mx.float32), -1) * y.astype(mx.float32)  # guard: allow-fp32
+        ).sum(axis=-2).astype(y.dtype)
 
     def _forward_tokens(
         self,
@@ -754,6 +1045,10 @@ class Gemma4SwitchGLU:
         *,
         singleton: bool = False,
     ) -> mx.array:
+        if self._mixed_n_hot is not None:
+            return self._forward_mixed_tokens(x, top_k_indices, top_k_weights, singleton=singleton)
+
+        assert self.gate_up_proj is not None and self.down_proj is not None
         orig_idx_shape = top_k_indices.shape
         k_top = int(orig_idx_shape[-1])
         in_dim = int(x.shape[-1])
@@ -864,6 +1159,106 @@ class Gemma4SwitchGLU:
         return self._forward_tokens(x, top_k_indices, top_k_weights, singleton=singleton)
 
 
+def _try_load_mixed_moe_experts(
+    raw: dict[str, mx.array],
+    lp: str,
+    qcfg: dict[str, Any],
+    dtype: mx.Dtype,
+    *,
+    hidden_size: int,
+    moe_interm: int,
+    num_experts: int,
+) -> Gemma4SwitchGLU | None:
+    """Detect and load offline-permuted `[0, n_hot) Q4_g64 | [n_hot, E) Q3_g64` MoE expert tensors."""
+    mixed_suffixes = (
+        "gate_up_proj_q4",
+        "gate_up_proj_q3",
+        "gate_proj_q4",
+        "up_proj_q4",
+        "gate_proj_q3",
+        "up_proj_q3",
+        "down_proj_q4",
+        "down_proj_q3",
+    )
+    matched_prefix: str | None = None
+    for cand_pfx in (f"{lp}.experts.switch_glu", f"{lp}.experts"):
+        if any(f"{cand_pfx}.{s}.weight" in raw for s in mixed_suffixes) or f"{cand_pfx}.n_hot" in raw:
+            matched_prefix = cand_pfx
+            break
+    if matched_prefix is None:
+        return None
+
+    for legacy in ("gate_up_proj", "gate_proj", "up_proj", "down_proj"):
+        if f"{matched_prefix}.{legacy}.weight" in raw:
+            raise ValueError(f"Conflicting uniform and mixed-bit MoE expert weights under {matched_prefix}")
+
+    def _load_opt_proj(proj_name: str, expected_in_f: int, expected_bits: int) -> _SwitchProj | None:
+        key_pfx = f"{matched_prefix}.{proj_name}"
+        w_key = f"{key_pfx}.weight"
+        if w_key not in raw:
+            return None
+        if int(raw[w_key].shape[0]) == 0:
+            return None
+        proj = _load_3d_switch_proj(raw, key_pfx, qcfg, dtype, expected_in_f=expected_in_f)
+        if not proj.is_quantized or proj.mode != "affine" or int(proj.bits) != expected_bits or int(proj.group_size) != 64:
+            raise ValueError(
+                f"{key_pfx} must be affine Q{expected_bits}_g64, got mode={proj.mode!r}, bits={proj.bits}, gs={proj.group_size}"
+            )
+        return proj
+
+    def _load_opt_gu(suffix: str, expected_bits: int) -> _SwitchProj | None:
+        fused = _load_opt_proj(f"gate_up_proj{suffix}", hidden_size, expected_bits)
+        g_p = _load_opt_proj(f"gate_proj{suffix}", hidden_size, expected_bits)
+        u_p = _load_opt_proj(f"up_proj{suffix}", hidden_size, expected_bits)
+        if fused is not None and (g_p is not None or u_p is not None):
+            raise ValueError(f"Conflicting fused and split mixed-bit {suffix} projections under {matched_prefix}")
+        if fused is not None:
+            return fused
+        if (g_p is None) != (u_p is None):
+            raise ValueError(f"Both gate_proj{suffix} and up_proj{suffix} are required under {matched_prefix}")
+        if g_p is not None and u_p is not None:
+            return _concat_switch_projs(g_p, u_p)
+        return None
+
+    gu_q4 = _load_opt_gu("_q4", 4)
+    dn_q4 = _load_opt_proj("down_proj_q4", moe_interm, 4)
+    gu_q3 = _load_opt_gu("_q3", 3)
+    dn_q3 = _load_opt_proj("down_proj_q3", moe_interm, 3)
+
+    if (gu_q4 is None) != (dn_q4 is None):
+        raise ValueError(f"{matched_prefix}: gate_up_proj_q4 and down_proj_q4 must be present together")
+    if (gu_q3 is None) != (dn_q3 is None):
+        raise ValueError(f"{matched_prefix}: gate_up_proj_q3 and down_proj_q3 must be present together")
+    if gu_q4 is None and gu_q3 is None:
+        raise ValueError(f"{matched_prefix}: missing mixed-bit MoE expert weights")
+
+    n_q4 = int(gu_q4.weight.shape[0]) if gu_q4 is not None else 0
+    n_q3 = int(gu_q3.weight.shape[0]) if gu_q3 is not None else 0
+    total_e = n_q4 + n_q3
+    if num_experts > 0 and total_e != int(num_experts):
+        raise ValueError(
+            f"{matched_prefix}: mixed-bit expert counts Q4({n_q4}) + Q3({n_q3}) != num_experts({num_experts})"
+        )
+
+    n_hot_key = f"{matched_prefix}.n_hot"
+    if n_hot_key in raw:
+        n_hot_arr = raw[n_hot_key]
+        if int(n_hot_arr.size) != 1:
+            raise ValueError(f"{n_hot_key} must be scalar/1-element, got {n_hot_arr.shape}")
+        n_hot_val = int(n_hot_arr.reshape(-1)[0].item())  # guard: allow-eval
+        if n_hot_val != n_q4:
+            raise ValueError(f"{n_hot_key}={n_hot_val} != Q4 expert count {n_q4}")
+
+    return Gemma4SwitchGLU(
+        n_hot=n_q4,
+        num_experts=total_e,
+        gate_up_proj_q4=gu_q4,
+        gate_up_proj_q3=gu_q3,
+        down_proj_q4=dn_q4,
+        down_proj_q3=dn_q3,
+    )
+
+
 def _load_moe_experts(
     raw: dict[str, mx.array],
     lp: str,
@@ -874,6 +1269,18 @@ def _load_moe_experts(
     moe_interm: int,
     num_experts: int,
 ) -> Gemma4SwitchGLU:
+    mixed = _try_load_mixed_moe_experts(
+        raw,
+        lp,
+        qcfg,
+        dtype,
+        hidden_size=hidden_size,
+        moe_interm=moe_interm,
+        num_experts=num_experts,
+    )
+    if mixed is not None:
+        return mixed
+
     sg_gate = f"{lp}.experts.switch_glu.gate_proj"
     sg_up = f"{lp}.experts.switch_glu.up_proj"
     sg_down = f"{lp}.experts.switch_glu.down_proj"
@@ -897,27 +1304,69 @@ def _load_moe_experts(
     if e_cnt == 0:
         raise KeyError(f"Missing MoE expert weights under {lp}.experts")
 
-    def _stack_expert(proj_name: str, exp_in: int) -> _SwitchProj:
-        p0 = f"{lp}.experts.0.{proj_name}"
+    def _stack_expert_subset(proj_name: str, exp_in: int, e_ids: Sequence[int]) -> _SwitchProj:
+        p0 = f"{lp}.experts.{e_ids[0]}.{proj_name}"
         has_sc = f"{p0}.scales" in raw
         has_bi = f"{p0}.biases" in raw
-        w_st = mx.stack([raw[f"{lp}.experts.{e}.{proj_name}.weight"] for e in range(e_cnt)], axis=0)
+        w_st = mx.stack([raw[f"{lp}.experts.{e}.{proj_name}.weight"] for e in e_ids], axis=0)
         if not has_sc:
             return _SwitchProj(w_st.astype(dtype))
         bits, gs, mode = _resolve_quant_spec(raw, p0, qcfg, expected_in_f=exp_in)
         s_st = _cast_quant_scales(
-            mx.stack([raw[f"{lp}.experts.{e}.{proj_name}.scales"] for e in range(e_cnt)], axis=0), mode, dtype
+            mx.stack([raw[f"{lp}.experts.{e}.{proj_name}.scales"] for e in e_ids], axis=0), mode, dtype
         )
         b_st = (
-            mx.stack([raw[f"{lp}.experts.{e}.{proj_name}.biases"] for e in range(e_cnt)], axis=0).astype(dtype)
+            mx.stack([raw[f"{lp}.experts.{e}.{proj_name}.biases"] for e in e_ids], axis=0).astype(dtype)
             if has_bi
             else None
         )
         return _SwitchProj(w_st, s_st, b_st, group_size=gs, bits=bits, mode=mode)
 
-    p_g = _stack_expert("gate_proj", hidden_size)
-    p_u = _stack_expert("up_proj", hidden_size)
-    p_d = _stack_expert("down_proj", moe_interm)
+    # Detect contiguous per-expert mixed-bit `[0, n_hot) Q4_g64 | [n_hot, E) Q3_g64` layout
+    if f"{lp}.experts.0.gate_proj.scales" in raw:
+        per_specs = [
+            _resolve_quant_spec(raw, f"{lp}.experts.{e}.gate_proj", qcfg, expected_in_f=hidden_size)
+            for e in range(e_cnt)
+        ]
+        if len(set(per_specs)) > 1:
+            q4_ids = [e for e, sp in enumerate(per_specs) if sp == (4, 64, "affine")]
+            q3_ids = [e for e, sp in enumerate(per_specs) if sp == (3, 64, "affine")]
+            if q4_ids == list(range(len(q4_ids))) and q3_ids == list(range(len(q4_ids), e_cnt)):
+                n_hot_e = len(q4_ids)
+                gu_q4 = (
+                    _concat_switch_projs(
+                        _stack_expert_subset("gate_proj", hidden_size, q4_ids),
+                        _stack_expert_subset("up_proj", hidden_size, q4_ids),
+                    )
+                    if q4_ids
+                    else None
+                )
+                dn_q4 = _stack_expert_subset("down_proj", moe_interm, q4_ids) if q4_ids else None
+                gu_q3 = (
+                    _concat_switch_projs(
+                        _stack_expert_subset("gate_proj", hidden_size, q3_ids),
+                        _stack_expert_subset("up_proj", hidden_size, q3_ids),
+                    )
+                    if q3_ids
+                    else None
+                )
+                dn_q3 = _stack_expert_subset("down_proj", moe_interm, q3_ids) if q3_ids else None
+                return Gemma4SwitchGLU(
+                    n_hot=n_hot_e,
+                    num_experts=e_cnt,
+                    gate_up_proj_q4=gu_q4,
+                    gate_up_proj_q3=gu_q3,
+                    down_proj_q4=dn_q4,
+                    down_proj_q3=dn_q3,
+                )
+            raise ValueError(
+                f"Per-expert mixed quantization under {lp}.experts must be contiguous [0..n_hot) Q4_g64 + [n_hot..E) Q3_g64"
+            )
+
+    all_ids = list(range(e_cnt))
+    p_g = _stack_expert_subset("gate_proj", hidden_size, all_ids)
+    p_u = _stack_expert_subset("up_proj", hidden_size, all_ids)
+    p_d = _stack_expert_subset("down_proj", moe_interm, all_ids)
     return Gemma4SwitchGLU(_concat_switch_projs(p_g, p_u), p_d)
 
 
@@ -1253,6 +1702,19 @@ def _permute_per_layer_model_projection(
     return pmp
 
 
+_FP16_SCALE_MAX_ABS: float = 32768.0
+
+
+def _chunk_safe_for_fp16(row_src: mx.array) -> bool:
+    """Return True iff every value in `row_src` is finite and `<= 32768.0` (safe for FP16 group scales/biases)."""
+    if row_src.size == 0:
+        return True
+    max_abs = mx.max(mx.abs(row_src))
+    all_fin = mx.all(mx.isfinite(row_src))
+    mx.eval(max_abs, all_fin)  # guard: allow-eval
+    return bool(all_fin.item()) and float(max_abs.item()) <= _FP16_SCALE_MAX_ABS
+
+
 def _build_tiered_ple_from_raw(
     raw: dict[str, mx.array],
     ple_prefix: str,
@@ -1280,30 +1742,42 @@ def _build_tiered_ple_from_raw(
 
     tiers_info = list(tier_spec["tiers"])
     tier_idx_mx = [mx.array(list(t["layers"]), dtype=mx.int32) for t in tiers_info]
-    tier_w_parts: list[list[mx.array]] = [[] for _ in tiers_info]
-    tier_s_parts: list[list[mx.array]] = [[] for _ in tiers_info]
-    tier_b_parts: list[list[mx.array]] = [[] for _ in tiers_info]
 
-    for r0 in range(0, vocab_rows, chunk_rows):
-        r1 = min(vocab_rows, r0 + chunk_rows)
-        if has_scales:
-            sc_c = _cast_quant_scales(raw[s_key][r0:r1], src_mode, act_dtype)
-            bi_c = raw[b_key][r0:r1].astype(act_dtype) if b_key in raw else None
-            row_c = mx.dequantize(
-                raw[w_key][r0:r1], sc_c, bi_c, group_size=src_gs, bits=src_bits, mode=src_mode
-            ).astype(quant_in_dtype)
-        else:
-            row_c = raw[w_key][r0:r1].astype(quant_in_dtype)
-        row_3d = row_c.reshape(r1 - r0, int(num_layers), int(ple_dim))
-        to_eval: list[mx.array] = []
-        for t_i, t_info in enumerate(tiers_info):
-            sub_c = row_3d[:, tier_idx_mx[t_i], :].reshape(r1 - r0, int(t_info["cols"]))
-            tw, ts, tb = mx.quantize(sub_c, group_size=gs, bits=int(t_info["bits"]), mode="affine")
-            tier_w_parts[t_i].append(tw)
-            tier_s_parts[t_i].append(ts)
-            tier_b_parts[t_i].append(tb)
-            to_eval.extend((tw, ts, tb))
-        mx.eval(*to_eval)  # guard: allow-eval
+    while True:
+        tier_w_parts: list[list[mx.array]] = [[] for _ in tiers_info]
+        tier_s_parts: list[list[mx.array]] = [[] for _ in tiers_info]
+        tier_b_parts: list[list[mx.array]] = [[] for _ in tiers_info]
+        fp16_overflow = False
+
+        for r0 in range(0, vocab_rows, chunk_rows):
+            r1 = min(vocab_rows, r0 + chunk_rows)
+            if has_scales:
+                sc_c = _cast_quant_scales(raw[s_key][r0:r1], src_mode, act_dtype)
+                bi_c = raw[b_key][r0:r1].astype(act_dtype) if b_key in raw else None
+                row_src = mx.dequantize(
+                    raw[w_key][r0:r1], sc_c, bi_c, group_size=src_gs, bits=src_bits, mode=src_mode
+                )
+            else:
+                row_src = raw[w_key][r0:r1]
+            if quant_in_dtype == mx.float16 and not _chunk_safe_for_fp16(row_src):
+                fp16_overflow = True
+                break
+            row_c = row_src.astype(quant_in_dtype)
+            row_3d = row_c.reshape(r1 - r0, int(num_layers), int(ple_dim))
+            to_eval: list[mx.array] = []
+            for t_i, t_info in enumerate(tiers_info):
+                sub_c = row_3d[:, tier_idx_mx[t_i], :].reshape(r1 - r0, int(t_info["cols"]))
+                tw, ts, tb = mx.quantize(sub_c, group_size=gs, bits=int(t_info["bits"]), mode="affine")
+                tier_w_parts[t_i].append(tw)
+                tier_s_parts[t_i].append(ts)
+                tier_b_parts[t_i].append(tb)
+                to_eval.extend((tw, ts, tb))
+            mx.eval(*to_eval)  # guard: allow-eval
+
+        if fp16_overflow:
+            quant_in_dtype = act_dtype
+            continue
+        break
 
     tier_mods: list[nn.QuantizedEmbedding] = []
     tier_names: list[str] = []
@@ -1344,8 +1818,14 @@ def _build_split_ple_from_raw(
     tail_bits: int = 4,
     group_size: int = 64,
     chunk_rows: int = 16384,
+    scale_dtype: str | mx.Dtype = "float16",
 ) -> _SplitQuantizedEmbedding:
-    """Chunk-quantize an existing inline PLE table into GPU-resident `_SplitQuantizedEmbedding`."""
+    """Chunk-quantize an existing inline PLE table into GPU-resident `_SplitQuantizedEmbedding`.
+
+    Defaults to `scale_dtype="float16"` (`0` extra bytes, `-30.9%` 4dom KL on Gemma-4 split PLE)
+    when `max(|row_c|) <= 32768.0`, falling back automatically to `act_dtype` (`bfloat16`) if any
+    chunk exceeds the FP16 safe range.
+    """
     w_key = f"{ple_prefix}.weight"
     s_key = f"{ple_prefix}.scales"
     b_key = f"{ple_prefix}.biases"
@@ -1355,33 +1835,48 @@ def _build_split_ple_from_raw(
     )
     vocab_rows = int(raw[w_key].shape[0])
     tail_cols = total_cols - split_cols
+    want_fp16 = (scale_dtype == mx.float16) or (
+        isinstance(scale_dtype, str) and scale_dtype.strip().lower() in ("float16", "f16", "fp16")
+    )
+    quant_in_dtype = mx.float16 if want_fp16 else act_dtype
 
-    hw_parts: list[mx.array] = []
-    hs_parts: list[mx.array] = []
-    hb_parts: list[mx.array] = []
-    tw_parts: list[mx.array] = []
-    ts_parts: list[mx.array] = []
-    tb_parts: list[mx.array] = []
+    while True:
+        hw_parts: list[mx.array] = []
+        hs_parts: list[mx.array] = []
+        hb_parts: list[mx.array] = []
+        tw_parts: list[mx.array] = []
+        ts_parts: list[mx.array] = []
+        tb_parts: list[mx.array] = []
+        fp16_overflow = False
 
-    for r0 in range(0, vocab_rows, chunk_rows):
-        r1 = min(vocab_rows, r0 + chunk_rows)
-        if has_scales:
-            sc_c = _cast_quant_scales(raw[s_key][r0:r1], src_mode, act_dtype)
-            bi_c = raw[b_key][r0:r1].astype(act_dtype) if b_key in raw else None
-            row_c = mx.dequantize(
-                raw[w_key][r0:r1], sc_c, bi_c, group_size=src_gs, bits=src_bits, mode=src_mode
-            ).astype(act_dtype)
-        else:
-            row_c = raw[w_key][r0:r1].astype(act_dtype)
-        hw, hs, hb = mx.quantize(row_c[:, :split_cols], group_size=group_size, bits=head_bits, mode="affine")
-        tw, ts, tb = mx.quantize(row_c[:, split_cols:], group_size=group_size, bits=tail_bits, mode="affine")
-        mx.eval(hw, hs, hb, tw, ts, tb)  # guard: allow-eval
-        hw_parts.append(hw)
-        hs_parts.append(hs)
-        hb_parts.append(hb)
-        tw_parts.append(tw)
-        ts_parts.append(ts)
-        tb_parts.append(tb)
+        for r0 in range(0, vocab_rows, chunk_rows):
+            r1 = min(vocab_rows, r0 + chunk_rows)
+            if has_scales:
+                sc_c = _cast_quant_scales(raw[s_key][r0:r1], src_mode, act_dtype)
+                bi_c = raw[b_key][r0:r1].astype(act_dtype) if b_key in raw else None
+                row_src = mx.dequantize(
+                    raw[w_key][r0:r1], sc_c, bi_c, group_size=src_gs, bits=src_bits, mode=src_mode
+                )
+            else:
+                row_src = raw[w_key][r0:r1]
+            if quant_in_dtype == mx.float16 and not _chunk_safe_for_fp16(row_src):
+                fp16_overflow = True
+                break
+            row_c = row_src.astype(quant_in_dtype)
+            hw, hs, hb = mx.quantize(row_c[:, :split_cols], group_size=group_size, bits=head_bits, mode="affine")
+            tw, ts, tb = mx.quantize(row_c[:, split_cols:], group_size=group_size, bits=tail_bits, mode="affine")
+            mx.eval(hw, hs, hb, tw, ts, tb)  # guard: allow-eval
+            hw_parts.append(hw)
+            hs_parts.append(hs)
+            hb_parts.append(hb)
+            tw_parts.append(tw)
+            ts_parts.append(ts)
+            tb_parts.append(tb)
+
+        if fp16_overflow:
+            quant_in_dtype = act_dtype
+            continue
+        break
 
     head_emb = nn.QuantizedEmbedding(vocab_rows, split_cols, group_size=group_size, bits=head_bits, mode="affine")
     head_emb.weight = mx.concatenate(hw_parts, axis=0)
@@ -1393,7 +1888,7 @@ def _build_split_ple_from_raw(
     tail_emb.scales = mx.concatenate(ts_parts, axis=0)
     tail_emb.biases = mx.concatenate(tb_parts, axis=0)
     mx.eval(head_emb.parameters(), tail_emb.parameters())  # guard: allow-eval
-    return _SplitQuantizedEmbedding(head_emb, tail_emb, head_cols=split_cols)
+    return _SplitQuantizedEmbedding(head_emb, tail_emb, head_cols=split_cols, out_dtype=act_dtype)
 
 
 class FastGemma4Model:
@@ -1675,14 +2170,31 @@ class FastGemma4Model:
                 split_layer = int(ple_split_cfg.get("split_layer", self.first_kv_shared))
                 head_cols = split_layer * self.ple_dim
                 tail_cols = (self.num_layers - split_layer) * self.ple_dim
+                split_sd = str(ple_split_cfg.get("scale_dtype", "")).strip().lower()
+                preserve_f16 = split_sd not in ("bfloat16", "bf16")
+                split_dtype = mx.float16 if split_sd in ("float16", "f16", "fp16") else self.act_dtype
                 head_emb = _load_qembedding(
-                    raw, ple_head_prefix, qcfg, self.act_dtype, expected_in_f=head_cols, auto_qat_q4_0=auto_qat_q4_0
+                    raw,
+                    ple_head_prefix,
+                    qcfg,
+                    split_dtype,
+                    expected_in_f=head_cols,
+                    auto_qat_q4_0=auto_qat_q4_0,
+                    preserve_fp16_scales=preserve_f16,
                 )
                 tail_emb = _load_qembedding(
-                    raw, ple_tail_prefix, qcfg, self.act_dtype, expected_in_f=tail_cols, auto_qat_q4_0=auto_qat_q4_0
+                    raw,
+                    ple_tail_prefix,
+                    qcfg,
+                    split_dtype,
+                    expected_in_f=tail_cols,
+                    auto_qat_q4_0=auto_qat_q4_0,
+                    preserve_fp16_scales=preserve_f16,
                 )
                 assert isinstance(head_emb, nn.QuantizedEmbedding) and isinstance(tail_emb, nn.QuantizedEmbedding)
-                self.embed_tokens_per_layer = _SplitQuantizedEmbedding(head_emb, tail_emb, head_cols=head_cols)
+                self.embed_tokens_per_layer = _SplitQuantizedEmbedding(
+                    head_emb, tail_emb, head_cols=head_cols, out_dtype=self.act_dtype
+                )
                 self.ple_asym_bits = int(tail_emb.bits)
             elif use_runtime_tiered:
                 assert self.ple_tier_profile_requested is not None
