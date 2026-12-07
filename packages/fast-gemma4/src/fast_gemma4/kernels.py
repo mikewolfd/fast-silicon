@@ -32,17 +32,23 @@ __all__ = [
     "fused_res_rms_norm",
     "fused_softcap_argmax_bf16",
     "gather_dequant_kv_pair_i8_bf16",
+    "gather_dequant_v_only_i8_bf16",
     "mpp_fused_geglu_bf16",
     "mpp_fused_geglu_bf16_v4",
     "mpp_linear_bf16",
     "mqa8_sdpa_prefix_ragged",
     "mqa8_sdpa_prefix_ragged_slot",
+    "mqa_sdpa_keqv_v_only_slot",
     "quantize_kv_pair_i8",
+    "quantize_v_only_i8",
+    "reconstruct_k_from_v_norm",
     "scatter_kv_i8_slot_precomputed",
     "scatter_kv_ragged",
     "scatter_kv_ragged_i8_slot",
     "scatter_kv_ragged_slot",
     "scatter_kv_slot_precomputed",
+    "scatter_v_only_i8_slot_precomputed",
+    "scatter_v_only_slot_precomputed",
 ]
 
 _EPS_F32_CACHE: dict[float, mx.array] = {}
@@ -56,10 +62,13 @@ _PLE_GEGLU_IDX_KERNELS: dict[int, tuple[object, int]] = {}
 _SOFTCAP_ARGMAX_KERNELS: dict[tuple[int, int, float], object] = {}
 _SOFTCAP_ARGMAX_TELEM_KERNELS: dict[tuple[int, int, float, bool], object] = {}
 _QKV_I8_KERNELS: dict[int, object] = {}
+_QV_ONLY_I8_KERNELS: dict[int, object] = {}
 _DEQ_KV_PAIR_KERNELS: dict[tuple[int, int], object] = {}
 _GATHER_DEQ_KV_PAIR_KERNELS: dict[tuple[int, int], object] = {}
+_GATHER_DEQ_V_ONLY_KERNELS: dict[tuple[int, int], object] = {}
 _PREFIX_RAGGED_SDPA_KERNELS: dict[tuple[int, int, int, bool], tuple[object, int]] = {}
 _PREFIX_SLOT_KERNELS: dict[tuple[int, int, int, bool, bool], tuple[object, int]] = {}
+_KEQV_V_ONLY_SLOT_KERNELS: dict[tuple[int, int, int, int, bool, bool], tuple[object, int]] = {}
 _VEC4_REDUCE_KERNELS: dict[tuple[int, int], tuple[object, int]] = {}
 _PREFIX_RAGGED_REDUCE_KERNELS: dict[int, object] = {}
 
@@ -2106,5 +2115,597 @@ def mqa8_sdpa_prefix_ragged_slot(
         output_dtypes=[mx.bfloat16, mx.float32],
         grid=(32, rows * tg_y, n_splits),
         threadgroup=(32, tg_y, 1),
+    )
+    return _reduce_split_kv(o_part, ml_part, B, L_q, D, vec4_reduce=vec4_reduce, n_q=n_q)
+
+
+# ---------------------------------------------------------------------------
+# Single-buffer `k_eq_v` V-only Global KV Kernels (`fs-eats`, `VarA_v3c_T8`)
+# ---------------------------------------------------------------------------
+
+
+def quantize_v_only_i8(v_new: mx.array) -> tuple[mx.array, mx.array]:
+    """Quantize single-buffer V `[..., D]` bfloat16 -> `(v_q int8, v_s fp16)` (`fs-eats`)."""
+    D = int(v_new.shape[-1])
+    if D <= 0 or D % 128 != 0:
+        raise ValueError(f"quantize_v_only_i8 requires head_dim divisible by 128, got {D}")
+    rows = int(v_new.size) // D
+    kern = _QV_ONLY_I8_KERNELS.get(D)
+    if kern is None:
+        nv = D // 128
+        src = f"""
+    constexpr int D = {D};
+    constexpr int NV = {nv};
+    int row = (int)threadgroup_position_in_grid.x;
+    int lane = (int)thread_position_in_threadgroup.x;
+    const device bfloat* vp = v_in + (size_t)row * D + lane * 4;
+    float4 vv[NV];
+    float vamax = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < NV; ++r) {{
+        bfloat4 vb = *(const device bfloat4*)(vp + 128 * r);
+        vv[r] = float4((float)vb[0], (float)vb[1], (float)vb[2], (float)vb[3]);
+        float4 va = abs(vv[r]);
+        vamax = max(vamax, max(max(va.x, va.y), max(va.z, va.w)));
+    }}
+    vamax = simd_max(vamax);
+    float vs = max(vamax * (1.0f / 127.0f), 1e-6f);
+    float ivs = 1.0f / vs;
+    if (lane == 0) v_s[row] = (half)vs;
+    device int8_t* vqo = v_q + (size_t)row * D + lane * 4;
+    #pragma unroll
+    for (int r = 0; r < NV; ++r) {{
+        float4 vqf = clamp(rint(vv[r] * ivs), -127.0f, 127.0f);
+        *(device vec<int8_t, 4>*)(vqo + 128 * r) = vec<int8_t, 4>(
+            (int8_t)vqf.x, (int8_t)vqf.y, (int8_t)vqf.z, (int8_t)vqf.w
+        );
+    }}
+        """
+        kern = mx.fast.metal_kernel(
+            name=f"g4_quantize_v_only_i8_d{D}",
+            input_names=["v_in"],
+            output_names=["v_q", "v_s"],
+            source=src,
+        )
+        _QV_ONLY_I8_KERNELS[D] = kern
+    s_shape = v_new.shape[:-1]
+    return kern(
+        inputs=[mx.contiguous(v_new)],
+        output_shapes=[v_new.shape, s_shape],
+        output_dtypes=[mx.int8, mx.float16],
+        grid=(rows * 32, 1, 1),
+        threadgroup=(32, 1, 1),
+    )
+
+
+def gather_dequant_v_only_i8_bf16(
+    v_c: mx.array,
+    vs_c: mx.array,
+    b_idx: mx.array,
+    p_slots: mx.array,
+) -> mx.array:
+    """Fused 2D slot+pos gather + int8->bfloat16 dequantize for V-only cache -> `vd (Bg, n_kv, L_kv, D)`."""
+    if v_c.ndim == 4:
+        n_kv, D = int(v_c.shape[2]), int(v_c.shape[3])
+    else:
+        n_kv, D = 1, int(v_c.shape[2])
+    Bg = int(b_idx.shape[0])
+    L_kv = int(p_slots.shape[0])
+    tg = D // 4
+    key = (D, n_kv)
+    kern = _GATHER_DEQ_V_ONLY_KERNELS.get(key)
+    if kern is None:
+        src = f"""
+    constexpr uint D = {D};
+    constexpr uint N_KV = {n_kv};
+    int T_cap = (int)v_c_shape[1];
+    int L_kv = (int)p_slots_shape[0];
+    uint row = threadgroup_position_in_grid.y;
+    uint tid = thread_position_in_threadgroup.x;
+    uint b = row / (N_KV * (uint)L_kv);
+    uint rem = row - b * (N_KV * (uint)L_kv);
+    uint h = rem / (uint)L_kv;
+    uint t = rem - h * (uint)L_kv;
+    int slot = b_idx[b];
+    int pos = p_slots[t];
+    size_t st_idx = ((size_t)slot * (size_t)T_cap + (size_t)pos) * N_KV + (size_t)h;
+    size_t src_base = st_idx * D + tid * 4;
+    size_t dst_base = (size_t)row * D + tid * 4;
+    float sv = (float)vs_c[st_idx];
+    char4 vv = *((const device char4*)(v_c + src_base));
+    *((device bfloat4*)(vd + dst_base)) = bfloat4(
+        (bfloat)((float)vv[0] * sv), (bfloat)((float)vv[1] * sv),
+        (bfloat)((float)vv[2] * sv), (bfloat)((float)vv[3] * sv)
+    );
+        """
+        kern = mx.fast.metal_kernel(
+            name=f"g4_gather_dequant_v_only_i8_d{D}_kv{n_kv}",
+            input_names=["v_c", "vs_c", "b_idx", "p_slots"],
+            output_names=["vd"],
+            source=src,
+        )
+        _GATHER_DEQ_V_ONLY_KERNELS[key] = kern
+    rows = Bg * n_kv * L_kv
+    return kern(
+        inputs=[v_c, vs_c, b_idx, p_slots],
+        output_shapes=[(Bg, n_kv, L_kv, D)],
+        output_dtypes=[mx.bfloat16],
+        grid=(tg, rows, 1),
+        threadgroup=(tg, 1, 1),
+    )[0]
+
+
+def scatter_v_only_slot_precomputed(
+    v_doc: mx.array,
+    v_new: mx.array,
+    slot_idx: mx.array,
+    pos_slot: mx.array,
+) -> None:
+    """Zero-overhead single-buffer BF16 V-only scatter using precomputed `slot_idx` and `pos_slot` (`fs-eats`)."""
+    B, L_q = int(v_new.shape[0]), int(v_new.shape[1])
+    if v_doc.ndim == 4:
+        n_kv, D = int(v_doc.shape[2]), int(v_doc.shape[3])
+        if v_new.ndim == 3:
+            v_new = v_new.reshape(B, L_q, n_kv, D)
+        if L_q == 1:
+            v_doc[slot_idx, pos_slot] = v_new.reshape(B, n_kv, D)
+        else:
+            s_idx = slot_idx[:, None] if slot_idx.ndim == 1 else slot_idx
+            v_doc[s_idx, pos_slot] = v_new
+        return
+    D = int(v_doc.shape[2])
+    if v_new.ndim == 4:
+        v_new = v_new.reshape(B, L_q, D)
+    if L_q == 1:
+        v_doc[slot_idx, pos_slot] = v_new.reshape(B, D)
+    else:
+        s_idx = slot_idx[:, None] if slot_idx.ndim == 1 else slot_idx
+        v_doc[s_idx, pos_slot] = v_new
+
+
+def scatter_v_only_i8_slot_precomputed(
+    v_q_doc: mx.array,
+    v_s_doc: mx.array,
+    v_new: mx.array,
+    slot_idx: mx.array,
+    pos_slot: mx.array,
+) -> None:
+    """Zero-overhead single-buffer INT8 V-only quantize + scatter using precomputed `slot_idx` and `pos_slot`."""
+    B, L_q = int(v_new.shape[0]), int(v_new.shape[1])
+    if v_q_doc.ndim == 4:
+        n_kv, D = int(v_q_doc.shape[2]), int(v_q_doc.shape[3])
+        if v_new.ndim == 3:
+            v_new = v_new.reshape(B, L_q, n_kv, D)
+        vq, vs = quantize_v_only_i8(v_new)
+        if L_q == 1:
+            v_q_doc[slot_idx, pos_slot] = vq.reshape(B, n_kv, D)
+            v_s_doc[slot_idx, pos_slot] = vs.reshape(B, n_kv)
+        else:
+            s_idx = slot_idx[:, None] if slot_idx.ndim == 1 else slot_idx
+            v_q_doc[s_idx, pos_slot] = vq
+            v_s_doc[s_idx, pos_slot] = vs
+        return
+    D = int(v_q_doc.shape[2])
+    if v_new.ndim == 4:
+        v_new = v_new.reshape(B, L_q, D)
+    vq, vs = quantize_v_only_i8(v_new)
+    if L_q == 1:
+        v_q_doc[slot_idx, pos_slot] = vq.reshape(B, D)
+        v_s_doc[slot_idx, pos_slot] = vs.reshape(B)
+    else:
+        s_idx = slot_idx[:, None] if slot_idx.ndim == 1 else slot_idx
+        v_q_doc[s_idx, pos_slot] = vq
+        v_s_doc[s_idx, pos_slot] = vs
+
+
+def reconstruct_k_from_v_norm(
+    v_bhtd: mx.array,
+    w_kn: mx.array,
+    inv_freq: mx.array,
+    pos_start: int = 0,
+    *,
+    rotary_dims: int = 128,
+) -> mx.array:
+    """Exact `K_t = RoPE_t(w_kn * V_t)` reconstruction for chunked prefill on V-only `k_eq_v` layers (`fs-eats`)."""
+    D = int(v_bhtd.shape[-1])
+    L = int(v_bhtd.shape[-2])
+    half_d = D // 2
+    half_rot = int(rotary_dims) // 2
+    out_dt = v_bhtd.dtype
+    a = v_bhtd.astype(mx.float32) * w_kn.astype(mx.float32)  # guard: allow-fp32 (exact RoPE reconstruction)
+    pos = mx.arange(int(pos_start), int(pos_start) + L, dtype=mx.float32)[:, None]  # guard: allow-fp32
+    ang = pos * inv_freq[:half_rot].astype(mx.float32)[None, :]  # guard: allow-fp32
+    c = mx.cos(ang)
+    s = mx.sin(ang)
+    a0 = a[..., :half_rot]
+    a2 = a[..., half_d : half_d + half_rot]
+    k0 = a0 * c - a2 * s
+    k2 = a2 * c + a0 * s
+    parts = [k0, a[..., half_rot:half_d], k2, a[..., half_d + half_rot :]]
+    return mx.concatenate(parts, axis=-1).astype(out_dt)
+
+
+def _build_keqv_v_only_v3c_source(
+    *,
+    head_dim: int,
+    n_q: int,
+    n_kv: int,
+    rotary_dims: int,
+    kv_i8: bool,
+    single_pass: bool,
+) -> tuple[str, int]:
+    """Winning `VarA_v3c_T8` Metal kernel (`fs-eats`): `-50%` global KV RAM, 12 KB bank-conflict-free TG staging."""
+    if head_dim != 512 or n_kv <= 0 or (n_q % n_kv) != 0 or (n_q // n_kv) != 8 or rotary_dims != 128:
+        raise ValueError(
+            f"mqa_sdpa_keqv_v_only_slot requires D=512, GQA=8, rotary_dims=128; "
+            f"got D={head_dim}, n_q={n_q}, n_kv={n_kv}, rotary_dims={rotary_dims}"
+        )
+    dv = 4
+    gqa = 8
+    rot_lanes = 16
+    tile_t = 8
+    doc_ty = "int8_t" if kv_i8 else "bfloat"
+    tg_ty = "half4" if kv_i8 else "bfloat4"
+    split_bounds = (
+        """
+    int s0 = t_lo;
+    int s1 = t_hi;"""
+        if single_pass
+        else """
+    int split_id = (int)threadgroup_position_in_grid.z;
+    int tot = t_hi - t_lo;
+    int chunk = (tot + n_splits - 1) / n_splits;
+    int s0 = t_lo + split_id * chunk;
+    int s1 = min(t_hi, s0 + chunk);"""
+    )
+    epi = (
+        """
+    size_t pb = (size_t)row * N_Q + h;
+    float il = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    device bfloat* od = out + pb * D + lane * 4;
+    #pragma unroll
+    for (int r = 0; r < DV; ++r) {
+        float4 vo = acc[r] * il;
+        *(device bfloat4*)(od + 128 * r) = bfloat4((bfloat)vo.x, (bfloat)vo.y, (bfloat)vo.z, (bfloat)vo.w);
+    }"""
+        if single_pass
+        else """
+    size_t pb = ((size_t)row * n_splits + split_id) * N_Q + h;
+    float il = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    device bfloat* od = o_part + pb * D + lane * 4;
+    #pragma unroll
+    for (int r = 0; r < DV; ++r) {
+        float4 vo = acc[r] * il;
+        *(device bfloat4*)(od + 128 * r) = bfloat4((bfloat)vo.x, (bfloat)vo.y, (bfloat)vo.z, (bfloat)vo.w);
+    }
+    if (lane == 0) {
+        ml_part[pb * 2] = m;
+        ml_part[pb * 2 + 1] = l;
+    }"""
+    )
+
+    def _to_f4(expr: str) -> str:
+        if kv_i8:
+            return f"float4({expr})"
+        return f"float4((float)({expr})[0], (float)({expr})[1], (float)({expr})[2], (float)({expr})[3])"
+
+    tg_decls = (
+        f"    threadgroup {tg_ty} tg_v[TILE_T][DV][32];\n"
+        f"    threadgroup {tg_ty} tg_k0[TILE_T][32];\n"
+        f"    threadgroup {tg_ty} tg_k2[TILE_T][32];"
+        + ("\n    threadgroup float tg_vs[TILE_T];" if kv_i8 else "")
+    )
+    doc_ptrs = (
+        f"        const device {doc_ty}* vd_b = v_doc + ((size_t)slot_row * T_cap * N_KV + kv_h) * D + lane * 4;"
+        + (
+            "\n        const device half* vs_d = v_s_doc + (size_t)slot_row * T_cap * N_KV + kv_h;"
+            if kv_i8
+            else ""
+        )
+    )
+    if kv_i8:
+        load_one = """
+                int t = t0 + sg;
+                int priv = t - L_sys;
+                int slot = (ring == 0) ? priv : ((ring_mask >= 0) ? (priv & ring_mask) : (priv % T_cap));
+                size_t off_v = (size_t)slot * (N_KV * D);
+                vec<int8_t, 4> c0 = *(const device vec<int8_t, 4>*)(vd_b + off_v);
+                vec<int8_t, 4> c1 = *(const device vec<int8_t, 4>*)(vd_b + off_v + 128);
+                vec<int8_t, 4> c2 = *(const device vec<int8_t, 4>*)(vd_b + off_v + 256);
+                vec<int8_t, 4> c3 = *(const device vec<int8_t, 4>*)(vd_b + off_v + 384);
+                half4 h0 = half4((half)c0[0], (half)c0[1], (half)c0[2], (half)c0[3]);
+                half4 h1 = half4((half)c1[0], (half)c1[1], (half)c1[2], (half)c1[3]);
+                half4 h2 = half4((half)c2[0], (half)c2[1], (half)c2[2], (half)c2[3]);
+                half4 h3 = half4((half)c3[0], (half)c3[1], (half)c3[2], (half)c3[3]);
+                tg_v[sg][0][lane] = h0;
+                tg_v[sg][1][lane] = h1;
+                tg_v[sg][2][lane] = h2;
+                tg_v[sg][3][lane] = h3;
+                if (lane == 0) tg_vs[sg] = (float)vs_d[(size_t)slot * N_KV];
+                if (is_rot_lane) {
+                    float4 freq4 = *(const device float4*)(inv_freq + lane * 4);
+                    float4 ang = (float)t * freq4;
+                    float4 c = metal::fast::cos(ang);
+                    float4 s = metal::fast::sin(ang);
+                    bfloat4 wb0 = *(const device bfloat4*)(w_kn + lane * 4);
+                    bfloat4 wb2 = *(const device bfloat4*)(w_kn + lane * 4 + 256);
+                    float4 w0 = float4((float)wb0[0], (float)wb0[1], (float)wb0[2], (float)wb0[3]);
+                    float4 w2 = float4((float)wb2[0], (float)wb2[1], (float)wb2[2], (float)wb2[3]);
+                    float4 a0 = float4(h0) * w0, a2 = float4(h2) * w2;
+                    h0 = half4(a0 * c - a2 * s);
+                    h2 = half4(a2 * c + a0 * s);
+                }
+                tg_k0[sg][lane] = h0;
+                tg_k2[sg][lane] = h2;"""
+    else:
+        load_one = """
+                int t = t0 + sg;
+                int priv = t - L_sys;
+                int slot = (ring == 0) ? priv : ((ring_mask >= 0) ? (priv & ring_mask) : (priv % T_cap));
+                size_t off_v = (size_t)slot * (N_KV * D);
+                bfloat4 v0 = *(const device bfloat4*)(vd_b + off_v);
+                bfloat4 v1 = *(const device bfloat4*)(vd_b + off_v + 128);
+                bfloat4 v2 = *(const device bfloat4*)(vd_b + off_v + 256);
+                bfloat4 v3 = *(const device bfloat4*)(vd_b + off_v + 384);
+                tg_v[sg][0][lane] = v0;
+                tg_v[sg][1][lane] = v1;
+                tg_v[sg][2][lane] = v2;
+                tg_v[sg][3][lane] = v3;
+                if (is_rot_lane) {
+                    float4 freq4 = *(const device float4*)(inv_freq + lane * 4);
+                    float4 ang = (float)t * freq4;
+                    float4 c = metal::fast::cos(ang);
+                    float4 s = metal::fast::sin(ang);
+                    bfloat4 wb0 = *(const device bfloat4*)(w_kn + lane * 4);
+                    bfloat4 wb2 = *(const device bfloat4*)(w_kn + lane * 4 + 256);
+                    float4 w0 = float4((float)wb0[0], (float)wb0[1], (float)wb0[2], (float)wb0[3]);
+                    float4 w2 = float4((float)wb2[0], (float)wb2[1], (float)wb2[2], (float)wb2[3]);
+                    float4 a0 = float4((float)v0[0], (float)v0[1], (float)v0[2], (float)v0[3]) * w0;
+                    float4 a2 = float4((float)v2[0], (float)v2[1], (float)v2[2], (float)v2[3]) * w2;
+                    float4 k0f = a0 * c - a2 * s;
+                    float4 k2f = a2 * c + a0 * s;
+                    v0 = bfloat4((bfloat)k0f.x, (bfloat)k0f.y, (bfloat)k0f.z, (bfloat)k0f.w);
+                    v2 = bfloat4((bfloat)k2f.x, (bfloat)k2f.y, (bfloat)k2f.z, (bfloat)k2f.w);
+                }
+                tg_k0[sg][lane] = v0;
+                tg_k2[sg][lane] = v2;"""
+
+    k_scale = " * tg_vs[j]" if kv_i8 else ""
+    wt_mul = " * tg_vs[j]" if kv_i8 else ""
+    dot_j = f"""
+                float4 p = fma(q[0], {_to_f4("tg_k0[j][lane]")},
+                           fma(q[1], {_to_f4("tg_v[j][1][lane]")},
+                           fma(q[2], {_to_f4("tg_k2[j][lane]")},
+                               q[3] * {_to_f4("tg_v[j][3][lane]")})));
+                float dj = simd_sum(p.x + p.y + p.z + p.w){k_scale};"""
+    acc_j = _to_f4("tg_v[j][r][lane]")
+
+    src = f"""
+    constexpr int D = {head_dim};
+    constexpr int DV = {dv};
+    constexpr int ROT_LANES = {rot_lanes};
+    constexpr int N_Q = {n_q};
+    constexpr int N_KV = {n_kv};
+    constexpr int GQA = {gqa};
+    constexpr int TILE_T = {tile_t};
+    int L_q = (int)q_in_shape[1];
+    int L_sys = meta[0];
+    int T_cap = meta[1];
+    int win = meta[2];
+    int ring = meta[3];
+    int n_splits = meta[4];
+    int ring_mask = meta[5];
+
+    int tg_y_idx = (int)threadgroup_position_in_grid.y;
+    int row = tg_y_idx / N_KV;
+    int kv_h = tg_y_idx - row * N_KV;
+    int b = row / L_q;
+    int l_q = row - b * L_q;
+    int slot_row = slot_idx[b];
+    int lane = (int)thread_position_in_threadgroup.x;
+    int sg = (int)thread_position_in_threadgroup.y;
+    int h = kv_h * GQA + sg;
+    bool is_rot_lane = (lane < ROT_LANES);
+
+    int q_pos = off_b[b] + l_q;
+    int t_hi = q_pos + 1;
+    int t_lo = (win > 0 && q_pos - win + 1 > 0) ? (q_pos - win + 1) : 0;
+{split_bounds}
+{tg_decls}
+    float4 q[DV];
+    float4 acc[DV];
+    const device bfloat* qb = q_in + ((size_t)row * N_Q + h) * D + lane * 4;
+    #pragma unroll
+    for (int r = 0; r < DV; ++r) {{
+        bfloat4 wb = *(const device bfloat4*)(w_kn + lane * 4 + 128 * r);
+        float4 wr = float4((float)wb[0], (float)wb[1], (float)wb[2], (float)wb[3]);
+        float4 wf = (is_rot_lane && (r == 0 || r == 2)) ? float4(1.0f) : wr;
+        bfloat4 vq = *(const device bfloat4*)(qb + 128 * r);
+        q[r] = float4((float)vq[0], (float)vq[1], (float)vq[2], (float)vq[3]) * wf;
+        acc[r] = float4(0.0f);
+    }}
+    float m = -1e38f;
+    float l = 0.0f;
+
+    int sys_end = min(s1, L_sys);
+    if (s0 < sys_end) {{
+        const device bfloat* vs_base = v_sys + (size_t)kv_h * D + lane * 4;
+        for (int t = s0; t < sys_end; ++t) {{
+            size_t off_v = (size_t)t * (N_KV * D);
+            float4 vv_r[DV];
+            #pragma unroll
+            for (int r = 0; r < DV; ++r) {{
+                bfloat4 vv = *(const device bfloat4*)(vs_base + off_v + 128 * r);
+                vv_r[r] = float4((float)vv[0], (float)vv[1], (float)vv[2], (float)vv[3]);
+            }}
+            float4 k0 = vv_r[0], k2 = vv_r[2];
+            if (is_rot_lane) {{
+                float4 freq4 = *(const device float4*)(inv_freq + lane * 4);
+                float4 ang = (float)t * freq4;
+                float4 c = metal::fast::cos(ang);
+                float4 s = metal::fast::sin(ang);
+                bfloat4 wb0 = *(const device bfloat4*)(w_kn + lane * 4);
+                bfloat4 wb2 = *(const device bfloat4*)(w_kn + lane * 4 + 256);
+                float4 w0 = float4((float)wb0[0], (float)wb0[1], (float)wb0[2], (float)wb0[3]);
+                float4 w2 = float4((float)wb2[0], (float)wb2[1], (float)wb2[2], (float)wb2[3]);
+                float4 a0 = vv_r[0] * w0, a2 = vv_r[2] * w2;
+                k0 = a0 * c - a2 * s;
+                k2 = a2 * c + a0 * s;
+            }}
+            float4 p = fma(q[0], k0, fma(q[1], vv_r[1], fma(q[2], k2, q[3] * vv_r[3])));
+            float d = simd_sum(p.x + p.y + p.z + p.w);
+            float nm = max(d, m);
+            float a_w = metal::fast::exp(m - nm), b_w = metal::fast::exp(d - nm);
+            l = l * a_w + b_w;
+            #pragma unroll
+            for (int r = 0; r < DV; ++r) acc[r] = fma(vv_r[r], b_w, acc[r] * a_w);
+            m = nm;
+        }}
+    }}
+
+    int doc_lo = max(s0, L_sys);
+    if (doc_lo < s1) {{
+{doc_ptrs}
+        int t0 = doc_lo;
+        for (; t0 + TILE_T <= s1; t0 += TILE_T) {{
+{load_one}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float scores[TILE_T];
+            float bm = -1e38f;
+            #pragma unroll
+            for (int j = 0; j < TILE_T; ++j) {{
+{dot_j}
+                scores[j] = dj;
+                bm = max(bm, dj);
+            }}
+            float nm = max(m, bm);
+            float a_w = metal::fast::exp(m - nm);
+            l *= a_w;
+            #pragma unroll
+            for (int r = 0; r < DV; ++r) acc[r] *= a_w;
+            #pragma unroll
+            for (int j = 0; j < TILE_T; ++j) {{
+                float b_w = metal::fast::exp(scores[j] - nm);
+                l += b_w;
+                scores[j] = b_w{wt_mul};
+            }}
+            m = nm;
+            #pragma unroll
+            for (int j = 0; j < TILE_T; ++j) {{
+                float wj = scores[j];
+                #pragma unroll
+                for (int r = 0; r < DV; ++r) {{
+                    acc[r] = fma({acc_j}, wj, acc[r]);
+                }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+        int n_tile = s1 - t0;
+        if (n_tile > 0) {{
+            if (sg < n_tile) {{
+{load_one}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float scores[TILE_T];
+            float bm = -1e38f;
+            for (int j = 0; j < n_tile; ++j) {{
+{dot_j}
+                scores[j] = dj;
+                bm = max(bm, dj);
+            }}
+            float nm = max(m, bm);
+            float a_w = metal::fast::exp(m - nm);
+            l *= a_w;
+            #pragma unroll
+            for (int r = 0; r < DV; ++r) acc[r] *= a_w;
+            for (int j = 0; j < n_tile; ++j) {{
+                float b_w = metal::fast::exp(scores[j] - nm);
+                l += b_w;
+                scores[j] = b_w{wt_mul};
+            }}
+            m = nm;
+            for (int j = 0; j < n_tile; ++j) {{
+                float wj = scores[j];
+                #pragma unroll
+                for (int r = 0; r < DV; ++r) {{
+                    acc[r] = fma({acc_j}, wj, acc[r]);
+                }}
+            }}
+        }}
+    }}
+{epi}
+    """
+    return src, gqa
+
+
+def mqa_sdpa_keqv_v_only_slot(
+    q: mx.array,
+    v_sys: mx.array,
+    v_doc: mx.array,
+    w_kn: mx.array,
+    inv_freq: mx.array,
+    off_b: mx.array,
+    slot_idx: mx.array,
+    n_splits: int,
+    meta: mx.array,
+    *,
+    v_s_doc: mx.array | None = None,
+    rotary_dims: int = 128,
+    vec4_reduce: bool = True,
+) -> mx.array:
+    """Single-buffer `k_eq_v` V-only SDPA (`-50%` global KV RAM, online 25% RoPE, `VarA_v3c_T8`, `fs-eats`)."""
+    B, L_q, n_q, D = (int(x) for x in q.shape)
+    n_splits = _validate_n_splits(n_splits)
+    n_kv = int(v_doc.shape[2]) if v_doc.ndim == 4 else 1
+    rows = B * L_q
+    kv_i8 = v_s_doc is not None
+    single_pass = n_splits == 1
+    key = (D, n_q, n_kv, int(rotary_dims), kv_i8, single_pass)
+    entry = _KEQV_V_ONLY_SLOT_KERNELS.get(key)
+    if entry is None:
+        src, gqa = _build_keqv_v_only_v3c_source(
+            head_dim=D,
+            n_q=n_q,
+            n_kv=n_kv,
+            rotary_dims=int(rotary_dims),
+            kv_i8=kv_i8,
+            single_pass=single_pass,
+        )
+        in_names = ["q_in", "v_sys", "v_doc"] + (["v_s_doc"] if kv_i8 else []) + [
+            "w_kn",
+            "inv_freq",
+            "off_b",
+            "slot_idx",
+            "meta",
+        ]
+        out_names = ["out"] if single_pass else ["o_part", "ml_part"]
+        dt_t = "i8" if kv_i8 else "bf16"
+        mode_tag = "sp" if single_pass else "part"
+        kern = mx.fast.metal_kernel(
+            name=f"g4_keqv_v_only_v3c_{dt_t}_{mode_tag}_d{D}_q{n_q}_kv{n_kv}",
+            input_names=in_names,
+            output_names=out_names,
+            source=src,
+        )
+        entry = (kern, gqa)
+        _KEQV_V_ONLY_SLOT_KERNELS[key] = entry
+    part_k, gqa = entry
+
+    q_c = mx.contiguous(q)
+    inputs = [q_c, v_sys, v_doc] + ([v_s_doc] if kv_i8 else []) + [w_kn, inv_freq, off_b, slot_idx, meta]
+    if single_pass:
+        return part_k(
+            inputs=inputs,
+            output_shapes=[(B, L_q, n_q * D)],
+            output_dtypes=[mx.bfloat16],
+            grid=(32, rows * n_kv * gqa, 1),
+            threadgroup=(32, gqa, 1),
+        )[0]
+    o_part, ml_part = part_k(
+        inputs=inputs,
+        output_shapes=[(rows, n_splits, n_q, D), (rows, n_splits, n_q, 2)],
+        output_dtypes=[mx.bfloat16, mx.float32],
+        grid=(32, rows * n_kv * gqa, n_splits),
+        threadgroup=(32, gqa, 1),
     )
     return _reduce_split_kv(o_part, ml_part, B, L_q, D, vec4_reduce=vec4_reduce, n_q=n_q)

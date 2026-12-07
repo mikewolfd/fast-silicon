@@ -29,16 +29,22 @@ from .kernels import (
     fused_res_rms_norm,
     fused_softcap_argmax_bf16,
     gather_dequant_kv_pair_i8_bf16,
+    gather_dequant_v_only_i8_bf16,
     mpp_fused_geglu_bf16,
     mpp_linear_bf16,
     mqa8_sdpa_prefix_ragged,
     mqa8_sdpa_prefix_ragged_slot,
+    mqa_sdpa_keqv_v_only_slot,
     multi_row_gemv_exact_bf16,
     multi_row_qmv_exact_bf16,
     quantize_kv_pair_i8,
+    quantize_v_only_i8,
+    reconstruct_k_from_v_norm,
     scatter_kv_i8_slot_precomputed,
     scatter_kv_ragged,
     scatter_kv_slot_precomputed,
+    scatter_v_only_i8_slot_precomputed,
+    scatter_v_only_slot_precomputed,
 )
 from .packager import (
     PLE_TIER_PROFILES,
@@ -3984,8 +3990,15 @@ class FastGemma4Model:
                 c["v"][b_idx[:, None], slots[None, :]] = v_sl
         for slot_i, l_idx in enumerate(self.full_layers):
             c = doc_layers[l_idx]
-            k_sl, v_sl = _align_layer_kv(kf_mx[:, slot_i], vf_mx[:, slot_i], kf_is_5d, c["k"].ndim == 4)
-            if use_kv_i8 and "k_s" in c:
+            k_sl, v_sl = _align_layer_kv(kf_mx[:, slot_i], vf_mx[:, slot_i], kf_is_5d, c["v"].ndim == 4)
+            if c.get("v_only", False):
+                if use_kv_i8 and "v_s" in c:
+                    vq, vs = quantize_v_only_i8(v_sl)
+                    c["v"][b_idx, priv_off : priv_off + valid_len] = vq
+                    c["v_s"][b_idx, priv_off : priv_off + valid_len] = vs
+                else:
+                    c["v"][b_idx, priv_off : priv_off + valid_len] = v_sl
+            elif use_kv_i8 and "k_s" in c:
                 kq, ks, vq, vs = quantize_kv_pair_i8(k_sl, v_sl)
                 c["k"][b_idx, priv_off : priv_off + valid_len] = kq
                 c["k_s"][b_idx, priv_off : priv_off + valid_len] = ks
@@ -3995,7 +4008,7 @@ class FastGemma4Model:
                 c["k"][b_idx, priv_off : priv_off + valid_len] = k_sl
                 c["v"][b_idx, priv_off : priv_off + valid_len] = v_sl
         if eval_cache:
-            self._eval_doc_layers(doc_layers, use_kv_i8 and bool(doc_layers and "k_s" in doc_layers[0]))
+            self._eval_doc_layers(doc_layers, use_kv_i8 and bool(doc_layers and "v_s" in doc_layers[0]))
 
     def compact_cache(self, cache: dict[str, Any], keep_indices: Sequence[int]) -> dict[str, Any]:
         idx = mx.array(keep_indices, dtype=mx.int32)
@@ -4094,11 +4107,15 @@ class FastGemma4Model:
     @staticmethod
     def _eval_doc_layers(doc_layers: list[dict[str, Any]], kv_i8: bool) -> None:
         arrs: list[mx.array] = []
-        if kv_i8:
-            for c in doc_layers:
+        for c in doc_layers:
+            if c.get("v_only", False):
+                if kv_i8 and "v_s" in c:
+                    arrs.extend((c["v"], c["v_s"]))
+                else:
+                    arrs.append(c["v"])
+            elif kv_i8 and "k_s" in c:
                 arrs.extend((c["k"], c["k_s"], c["v"], c["v_s"]))
-        else:
-            for c in doc_layers:
+            else:
                 arrs.extend((c["k"], c["v"]))
         for c in doc_layers:
             sketches = c.get("sketches")
@@ -4111,6 +4128,70 @@ class FastGemma4Model:
                     arrs.append(sk._staging_k[-1])
         mx.eval(*arrs)
 
+    def _can_use_keqv_v_only_layer(self, l: dict[str, Any], *, use_kv_i8: bool) -> bool:
+        """Strict guard for single-buffer `k_eq_v` V-only global KV (`fs-eats`, `-50%` RAM, `VarA_v3c_T8`)."""
+        if os.environ.get("FAST_GEMMA4_DISABLE_KEQV_V_ONLY", "").strip().lower() in ("1", "true", "yes"):
+            return False
+        if not (mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu):
+            return False
+        if self.act_dtype != mx.bfloat16:
+            return False
+        if not l.get("k_eq_v", False) or not l.get("is_full", False):
+            return False
+        if int(l.get("head_dim", 0)) != 512:
+            return False
+        n_q = int(l.get("n_q_heads", getattr(self, "n_q_heads", 8)))
+        n_kv = int(l.get("n_kv_heads", getattr(self, "n_kv_heads", 1)))
+        if n_kv <= 0 or (n_q % n_kv) != 0 or (n_q // n_kv) != 8:
+            return False
+        w_kn = l.get("w_kn")
+        inv_freq = l.get("inv_freq")
+        if w_kn is None or inv_freq is None or int(w_kn.shape[0]) != 512 or int(inv_freq.shape[0]) != 256:
+            return False
+
+        rot128_ok = l.get("_keqv_rot128_ok")
+        if rot128_ok is None:
+            mx.eval(inv_freq)  # guard: allow-eval (one-time cached layer rotary_dims==128 check)
+            inv_np = np.asarray(inv_freq, dtype=np.float32)
+            rot128_ok = bool(np.all(inv_np[64:] == 0.0))
+            l["_keqv_rot128_ok"] = rot128_ok
+        if not rot128_ok:
+            return False
+
+        if use_kv_i8:
+            wkn_ok = l.get("_keqv_wkn_rot_i8_ok")
+            if wkn_ok is None:
+                mx.eval(w_kn)  # guard: allow-eval (one-time cached half4 TG staging overflow guard)
+                w_np = np.asarray(w_kn.astype(mx.float32), dtype=np.float32)
+                max_rot = max(float(np.max(np.abs(w_np[:64]))), float(np.max(np.abs(w_np[256:320]))))
+                wkn_ok = bool(np.isfinite(max_rot) and max_rot <= 256.0)
+                l["_keqv_wkn_rot_i8_ok"] = wkn_ok
+            if not wkn_ok:
+                return False
+        return True
+
+    @staticmethod
+    def _scatter_slot_kv(
+        c: dict[str, Any],
+        k_rot: mx.array,
+        v_norm: mx.array,
+        slot_idx: mx.array,
+        pos_slot: mx.array,
+        use_kv_i8: bool,
+    ) -> None:
+        """Scatter step KV into either single-buffer V-only (`fs-eats`) or standard 2-buffer slot cache."""
+        if c.get("v_only", False):
+            if use_kv_i8:
+                scatter_v_only_i8_slot_precomputed(c["v"], c["v_s"], v_norm, slot_idx, pos_slot)
+            else:
+                scatter_v_only_slot_precomputed(c["v"], v_norm, slot_idx, pos_slot)
+        elif use_kv_i8:
+            scatter_kv_i8_slot_precomputed(
+                c["k"], c["k_s"], c["v"], c["v_s"], k_rot, v_norm, slot_idx, pos_slot
+            )
+        else:
+            scatter_kv_slot_precomputed(c["k"], c["v"], k_rot, v_norm, slot_idx, pos_slot)
+
     def make_slot_cache(
         self,
         prefix_kv: dict[str, Any],
@@ -4121,6 +4202,7 @@ class FastGemma4Model:
         drain_slack: int = 16,
         kv_sketch_k: int | None = None,
         kv_sketch_min_seq_len: int | None = None,
+        keqv_v_only: bool | None = None,
     ) -> dict[str, Any]:
         """Allocate fixed `B_slots` persistent KV cache `(B_slots, Cap, n_kv, D)` for continuous rolling scheduling."""
         if swa_ring_cap < self.window_size or (swa_ring_cap & (swa_ring_cap - 1)) != 0:
@@ -4133,6 +4215,12 @@ class FastGemma4Model:
             eff_sketch_k = int(kv_sketch_k)
             if eff_sketch_k < 512:
                 raise ValueError(f"kv_sketch_k must be >= 512 for Gemma-4 D=512 global layers, got {eff_sketch_k}")
+            if keqv_v_only is True:
+                raise ValueError(
+                    "keqv_v_only=True cannot be combined with kv_sketch_k (SketchKVCacheD512 reads c['k']); "
+                    "pass keqv_v_only=None/False when enabling kv_sketch_k."
+                )
+        allow_v_only = (eff_sketch_k is None) if keqv_v_only is None else bool(keqv_v_only)
         use_kv_i8 = self.kv_i8 if kv_i8 is None else bool(kv_i8)
         default_n_kv = getattr(self, "n_kv_heads", 1)
         full_cap_alloc = doc_cap_full + slack
@@ -4143,20 +4231,44 @@ class FastGemma4Model:
             sketch_cls = SketchKVCacheD512
         layers: list[dict[str, Any]] = []
         eval_arrs: list[mx.array] = []
+        any_v_only = False
         for i in range(self.first_kv_shared):
             l = self.layers[i]
             D = l["head_dim"]
             n_kv = l.get("n_kv_heads", default_n_kv)
             ring = not l["is_full"]
             cap = swa_ring_cap if ring else full_cap_alloc
-            if use_kv_i8:
-                c: dict[str, Any] = {
+            v_only = allow_v_only and (not ring) and self._can_use_keqv_v_only_layer(l, use_kv_i8=use_kv_i8)
+            if v_only:
+                any_v_only = True
+                if use_kv_i8:
+                    c: dict[str, Any] = {
+                        "k": None,
+                        "v": mx.zeros((batch_size, cap, n_kv, D), dtype=mx.int8),
+                        "v_s": mx.ones((batch_size, cap, n_kv), dtype=mx.float16),
+                        "cap": cap,
+                        "ring": False,
+                        "v_only": True,
+                    }
+                    eval_arrs.extend((c["v"], c["v_s"]))
+                else:
+                    c = {
+                        "k": None,
+                        "v": mx.zeros((batch_size, cap, n_kv, D), dtype=self.act_dtype),
+                        "cap": cap,
+                        "ring": False,
+                        "v_only": True,
+                    }
+                    eval_arrs.append(c["v"])
+            elif use_kv_i8:
+                c = {
                     "k": mx.zeros((batch_size, cap, n_kv, D), dtype=mx.int8),
                     "k_s": mx.ones((batch_size, cap, n_kv), dtype=mx.float16),
                     "v": mx.zeros((batch_size, cap, n_kv, D), dtype=mx.int8),
                     "v_s": mx.ones((batch_size, cap, n_kv), dtype=mx.float16),
                     "cap": cap,
                     "ring": ring,
+                    "v_only": False,
                 }
                 eval_arrs.extend((c["k"], c["k_s"], c["v"], c["v_s"]))
             else:
@@ -4165,9 +4277,10 @@ class FastGemma4Model:
                     "v": mx.zeros((batch_size, cap, n_kv, D), dtype=self.act_dtype),
                     "cap": cap,
                     "ring": ring,
+                    "v_only": False,
                 }
                 eval_arrs.extend((c["k"], c["v"]))
-            if sketch_cls is not None and l["is_full"] and D == 512:
+            if sketch_cls is not None and l["is_full"] and D == 512 and not v_only:
                 c["sketches"] = [
                     sketch_cls(n_kv_heads=n_kv, k_total=eff_sketch_k, chunk_step=min(2048, max(512, full_cap_alloc)))
                     for _ in range(batch_size)
@@ -4186,6 +4299,7 @@ class FastGemma4Model:
             "full_cap": full_cap_alloc,
             "drain_slack": slack,
             "kv_i8": use_kv_i8,
+            "keqv_v_only": any_v_only,
             "kv_sketch_k": eff_sketch_k,
             "kv_sketch_min_seq_len": (None if kv_sketch_min_seq_len is None else int(kv_sketch_min_seq_len)),
             "meta_cache": {},
@@ -4294,6 +4408,7 @@ class FastGemma4Model:
         if (
             sketches is not None
             and eff_k is not None
+            and c.get("k") is not None
             and l["is_full"]
             and int(l["head_dim"]) == 512
             and int(cache["l_sys"]) == 0
@@ -4348,6 +4463,23 @@ class FastGemma4Model:
                             scale=1.0,
                             num_splits=4,
                         ).reshape(1, 1, n_q * 512)
+
+        if c.get("v_only", False):
+            owner = self.layers[l["prev_kv"]]
+            return mqa_sdpa_keqv_v_only_slot(
+                q_rot,
+                v_sys_kv,
+                c["v"],
+                owner["w_kn"],
+                owner["inv_freq"],
+                off_b,
+                slot_idx,
+                ns_full,
+                meta_full,
+                v_s_doc=c.get("v_s"),
+                rotary_dims=128,
+                vec4_reduce=self.vec4_reduce,
+            )
 
         return mqa8_sdpa_prefix_ragged_slot(
             q_rot,
@@ -4433,14 +4565,7 @@ class FastGemma4Model:
                 k_rot, v_norm = fused_kv_only_norm_rope_ragged(
                     kv, l["w_kn"], l["inv_freq"], off_b, self.eps, n_kv=n_kv
                 )
-                if use_kv_i8:
-                    scatter_kv_i8_slot_precomputed(
-                        c["k"], c["k_s"], c["v"], c["v_s"], k_rot, v_norm, s_idx_sc, pos_slot
-                    )
-                else:
-                    scatter_kv_slot_precomputed(
-                        c["k"], c["v"], k_rot, v_norm, s_idx_sc, pos_slot
-                    )
+                self._scatter_slot_kv(c, k_rot, v_norm, s_idx_sc, pos_slot, use_kv_i8)
                 self._append_slot_sketch_step(c, slot_idx, pos_slot, k_rot, l_sys)
                 break
 
@@ -4452,14 +4577,7 @@ class FastGemma4Model:
             q_rot, k_rot, v_norm = fused_qkv_packed_norm_rope_ragged(
                 qkv, l["w_qn"], l["w_kn"], l["inv_freq"], off_b, self.eps, n_q=n_q, n_kv=n_kv
             )
-            if use_kv_i8:
-                scatter_kv_i8_slot_precomputed(
-                    c["k"], c["k_s"], c["v"], c["v_s"], k_rot, v_norm, s_idx_sc, pos_slot
-                )
-            else:
-                scatter_kv_slot_precomputed(
-                    c["k"], c["v"], k_rot, v_norm, s_idx_sc, pos_slot
-                )
+            self._scatter_slot_kv(c, k_rot, v_norm, s_idx_sc, pos_slot, use_kv_i8)
             self._append_slot_sketch_step(c, slot_idx, pos_slot, k_rot, l_sys)
 
             att = self._attend_slot_with_optional_sketch(
@@ -4518,14 +4636,7 @@ class FastGemma4Model:
                     k_rot, v_norm = fused_kv_only_norm_rope_ragged(
                         kv, l["w_kn"], l["inv_freq"], off_b, self.eps, n_kv=n_kv
                     )
-                    if use_kv_i8:
-                        scatter_kv_i8_slot_precomputed(
-                            c["k"], c["k_s"], c["v"], c["v_s"], k_rot, v_norm, s_idx_sc, pos_slot
-                        )
-                    else:
-                        scatter_kv_slot_precomputed(
-                            c["k"], c["v"], k_rot, v_norm, s_idx_sc, pos_slot
-                        )
+                    self._scatter_slot_kv(c, k_rot, v_norm, s_idx_sc, pos_slot, use_kv_i8)
                     self._append_slot_sketch_step(c, slot_idx, pos_slot, k_rot, l_sys)
                     x_in = mx.contiguous(x_in[:, keep_from_col:, :])
                     h = mx.contiguous(h[:, keep_from_col:, :])
@@ -4540,14 +4651,7 @@ class FastGemma4Model:
                     q_rot, k_rot, v_norm = fused_qkv_packed_norm_rope_ragged(
                         qkv, l["w_qn"], l["w_kn"], l["inv_freq"], off_b, self.eps, n_q=n_q, n_kv=n_kv
                     )
-                    if use_kv_i8:
-                        scatter_kv_i8_slot_precomputed(
-                            c["k"], c["k_s"], c["v"], c["v_s"], k_rot, v_norm, s_idx_sc, pos_slot
-                        )
-                    else:
-                        scatter_kv_slot_precomputed(
-                            c["k"], c["v"], k_rot, v_norm, s_idx_sc, pos_slot
-                        )
+                    self._scatter_slot_kv(c, k_rot, v_norm, s_idx_sc, pos_slot, use_kv_i8)
                     self._append_slot_sketch_step(c, slot_idx, pos_slot, k_rot, l_sys)
             else:
                 q_raw = self._apply_qlinear(l, "q_proj", x_in)
@@ -4631,14 +4735,7 @@ class FastGemma4Model:
                     k_rot, v_norm = fused_kv_only_norm_rope_ragged(
                         kv, l["w_kn"], l["inv_freq"], off_b, self.eps, n_kv=n_kv
                     )
-                    if use_kv_i8:
-                        scatter_kv_i8_slot_precomputed(
-                            c["k"], c["k_s"], c["v"], c["v_s"], k_rot, v_norm, s_idx_sc, pos_slot
-                        )
-                    else:
-                        scatter_kv_slot_precomputed(
-                            c["k"], c["v"], k_rot, v_norm, s_idx_sc, pos_slot
-                        )
+                    self._scatter_slot_kv(c, k_rot, v_norm, s_idx_sc, pos_slot, use_kv_i8)
                     self._append_slot_sketch_step(c, slot_idx, pos_slot, k_rot, l_sys)
                     x_in = mx.contiguous(x_in[:, keep_from_col:, :])
                     h = mx.contiguous(h[:, keep_from_col:, :])
@@ -4658,14 +4755,7 @@ class FastGemma4Model:
                     q_rot, k_rot, v_norm = fused_qkv_packed_norm_rope_ragged(
                         qkv, l["w_qn"], l["w_kn"], l["inv_freq"], off_b, self.eps, n_q=n_q, n_kv=n_kv
                     )
-                    if use_kv_i8:
-                        scatter_kv_i8_slot_precomputed(
-                            c["k"], c["k_s"], c["v"], c["v_s"], k_rot, v_norm, s_idx_sc, pos_slot
-                        )
-                    else:
-                        scatter_kv_slot_precomputed(
-                            c["k"], c["v"], k_rot, v_norm, s_idx_sc, pos_slot
-                        )
+                    self._scatter_slot_kv(c, k_rot, v_norm, s_idx_sc, pos_slot, use_kv_i8)
                     self._append_slot_sketch_step(c, slot_idx, pos_slot, k_rot, l_sys)
             else:
                 q_raw = self._apply_qlinear(l, "q_proj", x_in)
@@ -4752,14 +4842,7 @@ class FastGemma4Model:
                 q_rot, k_rot, v_norm = fused_qkv_packed_norm_rope_ragged(
                     qkv, l["w_qn"], l["w_kn"], l["inv_freq"], off_b, self.eps, n_q=n_q, n_kv=n_kv
                 )
-                if use_kv_i8:
-                    scatter_kv_i8_slot_precomputed(
-                        c["k"], c["k_s"], c["v"], c["v_s"], k_rot, v_norm, slot_idx, pos_slot
-                    )
-                else:
-                    scatter_kv_slot_precomputed(
-                        c["k"], c["v"], k_rot, v_norm, slot_idx, pos_slot
-                    )
+                self._scatter_slot_kv(c, k_rot, v_norm, slot_idx, pos_slot, use_kv_i8)
                 self._append_slot_sketch_step(c, slot_idx, pos_slot, k_rot, l_sys)
                 if i == split_idx and n_keep < B:
                     q_rot = q_rot[:n_keep]
@@ -4863,14 +4946,7 @@ class FastGemma4Model:
                     )
                     if is_slot_cache:
                         pos_slot = swa_slot if c["ring"] else full_slot
-                        if use_kv_i8:
-                            scatter_kv_i8_slot_precomputed(
-                                c["k"], c["k_s"], c["v"], c["v_s"], k_rot, v_norm, s_idx_sc, pos_slot
-                            )
-                        else:
-                            scatter_kv_slot_precomputed(
-                                c["k"], c["v"], k_rot, v_norm, s_idx_sc, pos_slot
-                            )
+                        self._scatter_slot_kv(c, k_rot, v_norm, s_idx_sc, pos_slot, use_kv_i8)
                         self._append_slot_sketch_step(c, eff_slot_idx, pos_slot, k_rot, l_sys)
                     else:
                         ring_cap = c["cap"] if c["ring"] else 0
@@ -4889,14 +4965,7 @@ class FastGemma4Model:
                     )
                     if is_slot_cache:
                         pos_slot = swa_slot if c["ring"] else full_slot
-                        if use_kv_i8:
-                            scatter_kv_i8_slot_precomputed(
-                                c["k"], c["k_s"], c["v"], c["v_s"], k_rot, v_norm, s_idx_sc, pos_slot
-                            )
-                        else:
-                            scatter_kv_slot_precomputed(
-                                c["k"], c["v"], k_rot, v_norm, s_idx_sc, pos_slot
-                            )
+                        self._scatter_slot_kv(c, k_rot, v_norm, s_idx_sc, pos_slot, use_kv_i8)
                         self._append_slot_sketch_step(c, eff_slot_idx, pos_slot, k_rot, l_sys)
                     else:
                         ring_cap = c["cap"] if c["ring"] else 0
@@ -5027,7 +5096,8 @@ class FastGemma4Model:
                 n_kv = l.get("n_kv_heads", default_n_kv)
                 c = doc_layers[i]
                 cap = c["cap"]
-                is_4d = c["k"].ndim == 4
+                is_4d = c["v"].ndim == 4
+                is_v_only = bool(c.get("v_only", False))
 
                 if i == self.first_kv_shared - 1:
                     kv = self._apply_qlinear(l, "kv_proj_only", x_in)
@@ -5039,6 +5109,13 @@ class FastGemma4Model:
                     if c["ring"]:
                         slots = mx.arange(s0, s1, dtype=mx.int32) & (cap - 1)
                         self._scatter_ring_chunk(c, b_idx, slots, self._kv_cache_values(k_store, v_store, use_kv_i8), real)
+                    elif is_v_only:
+                        if use_kv_i8:
+                            vq, vs = quantize_v_only_i8(v_store)
+                            c["v"][b_idx, s0:s1] = vq
+                            c["v_s"][b_idx, s0:s1] = vs
+                        else:
+                            c["v"][b_idx, s0:s1] = v_store
                     else:
                         if use_kv_i8:
                             kq, ks, vq, vs = quantize_kv_pair_i8(k_store, v_store)
@@ -5062,7 +5139,28 @@ class FastGemma4Model:
                 v_chunk_sdpa = v_norm.transpose(0, 2, 1, 3) if v_norm.ndim == 4 else v_norm[:, None, :, :]
 
                 if not c["ring"]:
-                    if use_kv_i8:
+                    if is_v_only:
+                        if use_kv_i8:
+                            vq, vs = quantize_v_only_i8(v_store)
+                            c["v"][b_idx, s0:s1] = vq
+                            c["v_s"][b_idx, s0:s1] = vs
+                            if s0 == 0:
+                                kd = k_chunk_sdpa
+                                vd = v_chunk_sdpa
+                            else:
+                                full_pos = mx.arange(0, s1, dtype=mx.int32)
+                                vd = gather_dequant_v_only_i8_bf16(c["v"], c["v_s"], b_idx, full_pos)
+                                kd = reconstruct_k_from_v_norm(vd, l["w_kn"], l["inv_freq"], pos_start=l_sys, rotary_dims=128)
+                        else:
+                            c["v"][b_idx, s0:s1] = v_store
+                            if s0 == 0:
+                                kd = k_chunk_sdpa
+                                vd = v_chunk_sdpa
+                            else:
+                                vp_prev = c["v"][b_idx, :s1]
+                                vd = vp_prev.transpose(0, 2, 1, 3) if is_4d else vp_prev[:, None, :, :]
+                                kd = reconstruct_k_from_v_norm(vd, l["w_kn"], l["inv_freq"], pos_start=l_sys, rotary_dims=128)
+                    elif use_kv_i8:
                         kq, ks, vq, vs = quantize_kv_pair_i8(k_store, v_store)
                         c["k"][b_idx, s0:s1] = kq
                         c["k_s"][b_idx, s0:s1] = ks
@@ -5274,12 +5372,7 @@ class FastGemma4Model:
                 q_rot, k_rot, v_norm = fused_qkv_packed_norm_rope_ragged(
                     qkv, l["w_qn"], l["w_kn"], l["inv_freq"], off_b, self.eps, n_q=n_q, n_kv=n_kv
                 )
-                if use_kv_i8:
-                    scatter_kv_i8_slot_precomputed(
-                        c["k"], c["k_s"], c["v"], c["v_s"], k_rot, v_norm, s_idx_sc, pos_slot
-                    )
-                else:
-                    scatter_kv_slot_precomputed(c["k"], c["v"], k_rot, v_norm, s_idx_sc, pos_slot)
+                self._scatter_slot_kv(c, k_rot, v_norm, s_idx_sc, pos_slot, use_kv_i8)
                 self._append_slot_sketch_step(c, slot_idx, pos_slot, k_rot, l_sys)
             else:
                 q_raw = self._apply_qlinear(l, "q_proj", x_in)
