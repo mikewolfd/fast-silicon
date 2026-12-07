@@ -1442,7 +1442,7 @@
     "actual_prompt_tokens": 16431,
     "prefill_len": 2048,
     "n_kv_heads_total": 20,
-    "zen_npz_path": "/Users/mikewolfd/.gemini/antigravity/brain/049da30c-9468-47cb-b6d5-4751cb318890/scratch/papers_publish/paper3_cone_deflation_kv/exp_real_kv/zen_real_16k_qwen4_35b.npz",
+    "zen_npz_path": "zen_real_16k_qwen4_35b.npz",
     "codecs": {
       "raw_gw_unweighted_32b": {
         "score_mse": 1233.2386,

@@ -13,7 +13,7 @@ Self-contained manuscripts, formal proofs, zero-dependency verification artifact
 | :-: | :--- | :--- | :--- |
 | **1** | **Quantization Locks What Covering Breaks:** Local Crystallization of $E_8$ and Strict Lattice Optimality of $BW_{16}$ and $\Lambda_{24}$ | *IEEE Trans. Info. Theory* / *Discrete & Computational Geometry* | [`01-quantization-locks-what-covering-breaks/`](01-quantization-locks-what-covering-breaks/) — **Ready** (`main.pdf`, 25 pp., blind-verified `COMPLETE`, 6.8 s all-4-theorem `python3 -S` verifier, Lean 4.36 + Comparator spec) |
 | **2** | **Routers Cut Your Bits in Half:** Non-Regular 3 dB/bit Quantization and Forking-Token Calibration for Reasoning MoEs | *ICML / NeurIPS / ICLR* | [`02-routers-cut-your-bits-in-half/`](02-routers-cut-your-bits-in-half/) — **Ready** (`main.pdf`, 20 pp., blind-verified `COMPLETE`, 4 vector figures, Qwen4 + Qwen3.5 + true-BF16 Gemma-4) |
-| **3** | **Keys Aren't Spheres:** Deflating Cones and RoPE Carriers into Exact 32-Byte 1-Bit KV Attention | *MLSys / ICML* | [`03-keys-arent-spheres/`](03-keys-arent-spheres/) — **Ready** (`main.pdf`, 36 pp., blind-verified `COMPLETE`, M4 Pro + Base M5 + Llama-3.1-8B + Qwen3.5/Qwen4) |
+| **3** | **Keys Aren't Spheres:** Deflating Cones and RoPE Carriers into Exact 32-Byte 1-Bit KV Attention | *MLSys / ICML* | [`03-keys-arent-spheres/`](03-keys-arent-spheres/) — **Ready** (`main.pdf`, 19 pp. [10-p. main body], blind-verified `COMPLETE`, `Hist11Exact` + M4 Pro + Base M5 + Llama-3.1-8B + Qwen3.5/Qwen4) |
 
 ---
 

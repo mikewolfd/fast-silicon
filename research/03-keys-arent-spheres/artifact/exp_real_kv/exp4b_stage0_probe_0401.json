@@ -1,0 +1,3480 @@
+{
+  "stage": "A2_stage0_forensic_probe_0401",
+  "constants": {
+    "ALPHA_EFF_127": 0.853476,
+    "V0_DEFL128": 0.0013518,
+    "SQRT_V0_DEFL128": 0.036767,
+    "C_SIGMA_DEFL128": 0.03138
+  },
+  "live_0401_4case_summary": {
+    "native_bf16": {
+      "hits_out_of_4": 4,
+      "pass_rate_pct": 100.0,
+      "items": [
+        {
+          "case_id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\nMandy<|im_start|>end<|im_start|>system\nReasoning effort is set to off.<|im_end|"
+        },
+        {
+          "case_id": "nolima_8192_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>"
+        },
+        {
+          "case_id": "nolima_16384_00_0401",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_start|>end<|im_start|>assistant\nMegan<|im_end|>\n\nYou will answer a q"
+        },
+        {
+          "case_id": "nolima_16384_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nThe European Central Bank is next to where Katie lives.<|im_end|><|im_start|>u"
+        }
+      ]
+    },
+    "rb2_112": {
+      "hits_out_of_4": 4,
+      "pass_rate_pct": 100.0,
+      "items": [
+        {
+          "case_id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\n\nMandy<|im_start|>end<|im_start|>assistant\nMandy<|im_end|>\n<|im_start|"
+        },
+        {
+          "case_id": "nolima_8192_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_end|>"
+        },
+        {
+          "case_id": "nolima_16384_00_0401",
+          "score": 1.0,
+          "output": "\n\nBased on the book snippet, the character who has been to Helsinki is **Megan**"
+        },
+        {
+          "case_id": "nolima_16384_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nThe European Central Bank is next to where Katie lives. The European Central B"
+        }
+      ]
+    },
+    "defl128_mean": {
+      "hits_out_of_4": 4,
+      "pass_rate_pct": 100.0,
+      "items": [
+        {
+          "case_id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\nMandy<|im_start|>system\nReasoning effort is set off.<|im_end|>\n<|im_start|>user"
+        },
+        {
+          "case_id": "nolima_8192_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>"
+        },
+        {
+          "case_id": "nolima_16384_00_0401",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_start|>end|>\n<|im_start|>assistant\nMegan<|im_end|>\n<|"
+        },
+        {
+          "case_id": "nolima_16384_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nThe European Central Bank is next to where Katie lives. The European Central B"
+        }
+      ]
+    },
+    "defl128_e0_star": {
+      "hits_out_of_4": 3,
+      "pass_rate_pct": 75.0,
+      "items": [
+        {
+          "case_id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\nMandy<|im_start|>end<|im_end|>\n<|im_start|>system\nReasoning effort is set to of"
+        },
+        {
+          "case_id": "nolima_8192_01_0401Inv",
+          "score": 0.0,
+          "output": "\n\nI cannot determine which character has been to Frankfurt based on the provided"
+        },
+        {
+          "case_id": "nolima_16384_00_0401",
+          "score": 1.0,
+          "output": "\nBased on the book snippet, the character who has been to Helsinki is **Megan**."
+        },
+        {
+          "case_id": "nolima_16384_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nThe European Central Bank is next to where Katie lives.\n\nThe European Central "
+        }
+      ]
+    },
+    "comp_pc1_b0.00": {
+      "hits_out_of_4": 0,
+      "pass_rate_pct": 0.0,
+      "items": [
+        {
+          "case_id": "nolima_8192_00_0401",
+          "score": 0.0,
+          "output": "\n\nMarcus<|im_start|><|im_end|><|im_start|>assistant\nMarcus<|im_end|><|im"
+        },
+        {
+          "case_id": "nolima_8192_01_0401Inv",
+          "score": 0.0,
+          "output": "\n\nWithnail<|im_start|>|end|>\n\n<|im_start|>assistant\nWithnail<|im_end|>"
+        },
+        {
+          "case_id": "nolima_16384_00_0401",
+          "score": 0.0,
+          "output": "\n\nBased on the book snippet, the character who has been to Helsinki is **Van** ("
+        },
+        {
+          "case_id": "nolima_16384_01_0401Inv",
+          "score": 0.0,
+          "output": "\n\nAda<|im_start|>end of thought<|im_sep|>Ada<|im_end|>\n<|im_start|>user"
+        }
+      ]
+    },
+    "comp_mean_b0.00": {
+      "hits_out_of_4": 3,
+      "pass_rate_pct": 75.0,
+      "items": [
+        {
+          "case_id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\nMandy<|im_start|>end<|im_start|>system\nReasoning effort is set to off.<|im_end|"
+        },
+        {
+          "case_id": "nolima_8192_01_0401Inv",
+          "score": 0.0,
+          "output": "\n\nWithnail<|im_start|>assistant\n<think></think>\n\nWithnail<|im_end|>\n<|im_start"
+        },
+        {
+          "case_id": "nolima_16384_00_0401",
+          "score": 1.0,
+          "output": "\n\nBased on the book snippet, the character who has been to Helsinki is **Megan**"
+        },
+        {
+          "case_id": "nolima_16384_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nKatie<|im_end|>\n\nYou will answer a question based on the following book snippe"
+        }
+      ]
+    },
+    "comp_e0star_b0.00": {
+      "hits_out_of_4": 4,
+      "pass_rate_pct": 100.0,
+      "items": [
+        {
+          "case_id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\nMandy<|im_start|>end<|im_sep|><|im_end|>\n<|im_start|>assistant\nM"
+        },
+        {
+          "case_id": "nolima_8192_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_start|>end<|im_start|>assistant\nMegan<|im_end|>\n\n<|im_start|"
+        },
+        {
+          "case_id": "nolima_16384_00_0401",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_start|>end|>\n<|im_start|>assistant\nMegan<|im_end|>\n<|"
+        },
+        {
+          "case_id": "nolima_16384_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nThe European Central Bank is next to where Katie lives.<|im_end|>\n\nThe Europea"
+        }
+      ]
+    },
+    "comp_pc1_b0.25": {
+      "hits_out_of_4": 4,
+      "pass_rate_pct": 100.0,
+      "items": [
+        {
+          "case_id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\n\nMandy<|im_sep|><|im_end|>"
+        },
+        {
+          "case_id": "nolima_8192_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_start|>end<|im_end|>\n<|im_start|>system\nReasoning effort is set to o"
+        },
+        {
+          "case_id": "nolima_16384_00_0401",
+          "score": 1.0,
+          "output": "\n\nBased on the book snippet, the character who has been to Helsinki is **Megan**"
+        },
+        {
+          "case_id": "nolima_16384_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nThe European Central Bank is next to where Katie lives. The European Central B"
+        }
+      ]
+    },
+    "comp_pc1_b0.40": {
+      "hits_out_of_4": 3,
+      "pass_rate_pct": 75.0,
+      "items": [
+        {
+          "case_id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\nMandy<|im_start|>end<|im_start|>assistant\nMandy<|im_end|>\n<|im_start|"
+        },
+        {
+          "case_id": "nolima_8192_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_end|>\n\nYou will answer a question based on the following book snippe"
+        },
+        {
+          "case_id": "nolima_16384_00_0401",
+          "score": 0.0,
+          "output": "\n\nBased on the book snippet, the character who has been to Helsinki is **Van** ("
+        },
+        {
+          "case_id": "nolima_16384_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nThe European Central Bank is next to where Katie lives.\n\nThe European Central "
+        }
+      ]
+    },
+    "comp_pc1_b0.60": {
+      "hits_out_of_4": 2,
+      "pass_rate_pct": 50.0,
+      "items": [
+        {
+          "case_id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\nMandy<|im_start|>end<|im_start|>assistant\nMandy<|im_end|>user\nYou will answer a"
+        },
+        {
+          "case_id": "nolima_8192_01_0401Inv",
+          "score": 0.0,
+          "output": "\n\nWithnail<|im_end|>\n<|file_sep|><|im_start|>task_1000000"
+        },
+        {
+          "case_id": "nolima_16384_00_0401",
+          "score": 0.0,
+          "output": "\n\nVan<|im_end|><|im_start|>user\nYou will answer a question based on the followin"
+        },
+        {
+          "case_id": "nolima_16384_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nThe European Central Bank is next to where Katie lives.<|im_end|>\n\nThe Europea"
+        }
+      ]
+    },
+    "comp_pc1_b0.80": {
+      "hits_out_of_4": 3,
+      "pass_rate_pct": 75.0,
+      "items": [
+        {
+          "case_id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\nMandy<|im_start|>end<|im_start|>assistant\nMandy<|im_end|>\n<|im_start|"
+        },
+        {
+          "case_id": "nolima_8192_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>"
+        },
+        {
+          "case_id": "nolima_16384_00_0401",
+          "score": 0.0,
+          "output": "\n\nBased on the book snippet, the character who has been to Helsinki is **Van** ("
+        },
+        {
+          "case_id": "nolima_16384_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nThe European Central Bank is next to where Katie lives.<|im_end|>"
+        }
+      ]
+    },
+    "comp_pc1_b1.00": {
+      "hits_out_of_4": 3,
+      "pass_rate_pct": 75.0,
+      "items": [
+        {
+          "case_id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\nMandy<|im_end|><|im_start|>assistant\nMandy<|im_end|><|im_start|>user"
+        },
+        {
+          "case_id": "nolima_8192_01_0401Inv",
+          "score": 0.0,
+          "output": "\n\nWithnail<|im_end|>\n\nYou will answer a question based on the following book sni"
+        },
+        {
+          "case_id": "nolima_16384_00_0401",
+          "score": 1.0,
+          "output": "\n\nActually, Megan lives next to the Kiasma museum.<|im_end|>"
+        },
+        {
+          "case_id": "nolima_16384_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nThe European Central Bank is next to where Katie lives. The European Central B"
+        }
+      ]
+    },
+    "comp_pc1_gauss1.0": {
+      "hits_out_of_4": 4,
+      "pass_rate_pct": 100.0,
+      "items": [
+        {
+          "case_id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\nMandy<|im_start|>end<|im_start|>system\nReasoning effort is set to off.<|im_end|"
+        },
+        {
+          "case_id": "nolima_8192_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>"
+        },
+        {
+          "case_id": "nolima_16384_00_0401",
+          "score": 1.0,
+          "output": "\n\nBased on the book snippet, the character who has been to Helsinki is **Megan**"
+        },
+        {
+          "case_id": "nolima_16384_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nThe European Central Bank is next to where Katie lives.<|im_end|>\n\nYou will an"
+        }
+      ]
+    },
+    "comp_e0star_b0.40": {
+      "hits_out_of_4": 3,
+      "pass_rate_pct": 75.0,
+      "items": [
+        {
+          "case_id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\nMandy<|im_start|>end<|im_end|><|im_start|>system\nReasoning effort is set to off"
+        },
+        {
+          "case_id": "nolima_8192_01_0401Inv",
+          "score": 0.0,
+          "output": "\n\nThe European Central Bank<|im_end|>\n\nYou will answer a question based on the f"
+        },
+        {
+          "case_id": "nolima_16384_00_0401",
+          "score": 1.0,
+          "output": "\nMegan<|im_end|><|im_start|>human\nYou will answer a question based on the follow"
+        },
+        {
+          "case_id": "nolima_16384_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nThe European Central Bank is next to where Katie lives.<|im_end|>\n\nThe Europea"
+        }
+      ]
+    },
+    "comp_e0star_b0.60": {
+      "hits_out_of_4": 2,
+      "pass_rate_pct": 50.0,
+      "items": [
+        {
+          "case_id": "nolima_8192_00_0401",
+          "score": 0.0,
+          "output": "\nMarcus<|im_start|>end<|im_start|>assistant\nMarcus<|im_end|><|im_start|>user\n"
+        },
+        {
+          "case_id": "nolima_8192_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_end|>"
+        },
+        {
+          "case_id": "nolima_16384_00_0401",
+          "score": 1.0,
+          "output": "\n\nBased on the book snippet, the character who has been to Helsinki is **Megan**"
+        },
+        {
+          "case_id": "nolima_16384_01_0401Inv",
+          "score": 0.0,
+          "output": "\n\nI don't know.<||endoftext|>"
+        }
+      ]
+    },
+    "comp_e0star_gauss1.0": {
+      "hits_out_of_4": 4,
+      "pass_rate_pct": 100.0,
+      "items": [
+        {
+          "case_id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\nMandy<|im_start|>end<|im_start|>system\nReasoning effort is set to off.<|im_end|"
+        },
+        {
+          "case_id": "nolima_8192_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_start|>end<|im_end|>\n<|im_start|>assistant\nMegan<|im_end|"
+        },
+        {
+          "case_id": "nolima_16384_00_0401",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_start|>|im_end|><|im_start|>assistant\nMegan<|im_end|>\n<"
+        },
+        {
+          "case_id": "nolima_16384_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nThe European Central Bank is next to where Katie lives.\n\nThe European Central "
+        }
+      ]
+    },
+    "comp_pc1_exact_res_ablation": {
+      "hits_out_of_4": 4,
+      "pass_rate_pct": 100.0,
+      "items": [
+        {
+          "case_id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\nMandy<|im_start|>end<|im_start|>system\nReasoning effort is set to off.<|im_end|"
+        },
+        {
+          "case_id": "nolima_8192_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_start|>end`System: Reasoning effort is set to off.`<|im_start|>user`"
+        },
+        {
+          "case_id": "nolima_16384_00_0401",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_start|>end<|im_start|>assistant\nMegan<|im_end|>\n\nYou will answer a q"
+        },
+        {
+          "case_id": "nolima_16384_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nThe European Central Bank is next to where Katie lives.<|im_end|><|im_start|>u"
+        }
+      ]
+    }
+  },
+  "forensic_cases": [
+    {
+      "case_id": "nolima_8192_00_0401",
+      "target_len": 8192,
+      "hay_len": 8138,
+      "needle_info": {
+        "gold_answers": [
+          "Mandy"
+        ],
+        "char_hits_count": 1,
+        "needle_tok_span": [
+          1258,
+          1267
+        ],
+        "needle_blocks": [
+          314,
+          315,
+          316
+        ],
+        "context_snippet": " tinkering. It wasn't a crime.  Actually, Mandy lives next to the Kiasma museum.\nBut"
+      },
+      "native_score": 1.0,
+      "config_summary_across_10_layers": {
+        "native_bf16": {
+          "mean_qsa_blk_rec64_pct": 100.0,
+          "mean_qsa_blk_rec512_pct": 100.0,
+          "mean_blk_score_mse": 0.0,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "rb2_112": {
+          "mean_qsa_blk_rec64_pct": 62.23,
+          "mean_qsa_blk_rec512_pct": 75.09,
+          "mean_blk_score_mse": 0.521371,
+          "mean_needle_in_top512_rate": 0.9083,
+          "layers_needle_top512_med": 10
+        },
+        "defl128_mean": {
+          "mean_qsa_blk_rec64_pct": 63.05,
+          "mean_qsa_blk_rec512_pct": 76.28,
+          "mean_blk_score_mse": 0.448528,
+          "mean_needle_in_top512_rate": 0.9583,
+          "layers_needle_top512_med": 10
+        },
+        "comp_mean_b0.00": {
+          "mean_qsa_blk_rec64_pct": 68.53,
+          "mean_qsa_blk_rec512_pct": 79.81,
+          "mean_blk_score_mse": 0.314092,
+          "mean_needle_in_top512_rate": 0.9417,
+          "layers_needle_top512_med": 10
+        },
+        "comp_e0star_b0.00": {
+          "mean_qsa_blk_rec64_pct": 69.16,
+          "mean_qsa_blk_rec512_pct": 80.07,
+          "mean_blk_score_mse": 0.307159,
+          "mean_needle_in_top512_rate": 1.0,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b0.00": {
+          "mean_qsa_blk_rec64_pct": 68.44,
+          "mean_qsa_blk_rec512_pct": 79.25,
+          "mean_blk_score_mse": 0.336182,
+          "mean_needle_in_top512_rate": 0.9833,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b0.25": {
+          "mean_qsa_blk_rec64_pct": 68.5,
+          "mean_qsa_blk_rec512_pct": 79.2,
+          "mean_blk_score_mse": 0.350934,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b0.40": {
+          "mean_qsa_blk_rec64_pct": 68.66,
+          "mean_qsa_blk_rec512_pct": 79.02,
+          "mean_blk_score_mse": 0.426381,
+          "mean_needle_in_top512_rate": 0.9833,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b0.60": {
+          "mean_qsa_blk_rec64_pct": 68.49,
+          "mean_qsa_blk_rec512_pct": 78.77,
+          "mean_blk_score_mse": 0.597598,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b0.80": {
+          "mean_qsa_blk_rec64_pct": 68.11,
+          "mean_qsa_blk_rec512_pct": 78.33,
+          "mean_blk_score_mse": 0.842302,
+          "mean_needle_in_top512_rate": 0.9833,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b1.00": {
+          "mean_qsa_blk_rec64_pct": 67.54,
+          "mean_qsa_blk_rec512_pct": 77.86,
+          "mean_blk_score_mse": 1.152844,
+          "mean_needle_in_top512_rate": 0.9833,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_gauss1.0": {
+          "mean_qsa_blk_rec64_pct": 68.4,
+          "mean_qsa_blk_rec512_pct": 79.07,
+          "mean_blk_score_mse": 0.34103,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_gauss1.5": {
+          "mean_qsa_blk_rec64_pct": 68.31,
+          "mean_qsa_blk_rec512_pct": 78.94,
+          "mean_blk_score_mse": 0.346874,
+          "mean_needle_in_top512_rate": 0.9833,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_gauss2.0": {
+          "mean_qsa_blk_rec64_pct": 68.24,
+          "mean_qsa_blk_rec512_pct": 78.81,
+          "mean_blk_score_mse": 0.353546,
+          "mean_needle_in_top512_rate": 0.975,
+          "layers_needle_top512_med": 10
+        },
+        "comp_e0star_b0.25": {
+          "mean_qsa_blk_rec64_pct": 69.36,
+          "mean_qsa_blk_rec512_pct": 80.07,
+          "mean_blk_score_mse": 0.318143,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_e0star_b0.40": {
+          "mean_qsa_blk_rec64_pct": 69.22,
+          "mean_qsa_blk_rec512_pct": 80.02,
+          "mean_blk_score_mse": 0.387121,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_e0star_b0.60": {
+          "mean_qsa_blk_rec64_pct": 69.14,
+          "mean_qsa_blk_rec512_pct": 79.77,
+          "mean_blk_score_mse": 0.545354,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_e0star_gauss1.0": {
+          "mean_qsa_blk_rec64_pct": 68.87,
+          "mean_qsa_blk_rec512_pct": 79.87,
+          "mean_blk_score_mse": 0.31107,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        }
+      },
+      "per_layer_diagnostics": [
+        {
+          "layer": 3,
+          "sigma_calibration": {
+            "emp_err_rms": 4.03861,
+            "pred_sigma_rms": 3.88171,
+            "emp_over_pred_ratio": 1.0404,
+            "normalized_err_std": 1.0415
+          },
+          "needle_diag": {
+            "b_star": 315,
+            "w_needle": 1.0625,
+            "w_median": 1.125,
+            "w_p95": 1.3125,
+            "w_needle_over_med": 0.9444,
+            "raw_norm_needle_over_med": 1.0069,
+            "res_norm_needle_over_med": 0.9025,
+            "a_j_needle": 0.1719,
+            "exact_blk_score_needle": 3.7575,
+            "rb2_blk_score_needle": 3.3468,
+            "comp_blk_score_needle": 4.2494,
+            "mean_blk_score_exact": 2.4599,
+            "mean_blk_score_rb2": 2.5856,
+            "mean_blk_score_comp": 2.5402,
+            "corr_relu_inflation_with_w": 0.0387,
+            "needle_head_exact_mean": [
+              33.995,
+              -9.106,
+              -15.008,
+              7.227
+            ],
+            "needle_head_comp_mean": [
+              37.782,
+              -11.36,
+              -13.218,
+              9.569
+            ],
+            "needle_head_rb2_mean": [
+              30.458,
+              -6.893,
+              -16.638,
+              5.751
+            ],
+            "needle_head_carrier_mean": [
+              17.276,
+              -7.596,
+              -9.313,
+              8.107
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 291,
+            "rb2_112": 459,
+            "comp_e0star_b0.00": 170,
+            "comp_pc1_b0.00": 165,
+            "comp_pc1_b0.40": 159,
+            "comp_pc1_b0.60": 153,
+            "comp_pc1_gauss1.0": 171,
+            "comp_e0star_b0.40": 154
+          }
+        },
+        {
+          "layer": 7,
+          "sigma_calibration": {
+            "emp_err_rms": 3.61713,
+            "pred_sigma_rms": 3.48437,
+            "emp_over_pred_ratio": 1.0381,
+            "normalized_err_std": 1.0398
+          },
+          "needle_diag": {
+            "b_star": 315,
+            "w_needle": 1.125,
+            "w_median": 1.1875,
+            "w_p95": 1.375,
+            "w_needle_over_med": 0.9474,
+            "raw_norm_needle_over_med": 0.9891,
+            "res_norm_needle_over_med": 0.9072,
+            "a_j_needle": -0.0391,
+            "exact_blk_score_needle": 6.1037,
+            "rb2_blk_score_needle": 6.844,
+            "comp_blk_score_needle": 6.3456,
+            "mean_blk_score_exact": 3.9721,
+            "mean_blk_score_rb2": 4.0567,
+            "mean_blk_score_comp": 4.0493,
+            "corr_relu_inflation_with_w": 0.0407,
+            "needle_head_exact_mean": [
+              7.119,
+              23.502,
+              33.778,
+              1.779
+            ],
+            "needle_head_comp_mean": [
+              9.636,
+              25.729,
+              32.626,
+              2.116
+            ],
+            "needle_head_rb2_mean": [
+              10.832,
+              29.586,
+              33.787,
+              0.028
+            ],
+            "needle_head_carrier_mean": [
+              5.52,
+              10.102,
+              29.335,
+              -4.046
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 102,
+            "rb2_112": 61,
+            "comp_e0star_b0.00": 87,
+            "comp_pc1_b0.00": 103,
+            "comp_pc1_b0.40": 107,
+            "comp_pc1_b0.60": 108,
+            "comp_pc1_gauss1.0": 102,
+            "comp_e0star_b0.40": 92
+          }
+        },
+        {
+          "layer": 11,
+          "sigma_calibration": {
+            "emp_err_rms": 3.45748,
+            "pred_sigma_rms": 3.40641,
+            "emp_over_pred_ratio": 1.015,
+            "normalized_err_std": 1.0177
+          },
+          "needle_diag": {
+            "b_star": 315,
+            "w_needle": 1.25,
+            "w_median": 1.1875,
+            "w_p95": 1.375,
+            "w_needle_over_med": 1.0526,
+            "raw_norm_needle_over_med": 0.9824,
+            "res_norm_needle_over_med": 0.9174,
+            "a_j_needle": -0.1406,
+            "exact_blk_score_needle": 8.3862,
+            "rb2_blk_score_needle": 7.5033,
+            "comp_blk_score_needle": 9.3091,
+            "mean_blk_score_exact": 4.5871,
+            "mean_blk_score_rb2": 4.6904,
+            "mean_blk_score_comp": 4.6203,
+            "corr_relu_inflation_with_w": 0.0176,
+            "needle_head_exact_mean": [
+              40.126,
+              3.639,
+              3.421,
+              46.593
+            ],
+            "needle_head_comp_mean": [
+              42.522,
+              1.869,
+              10.053,
+              49.898
+            ],
+            "needle_head_rb2_mean": [
+              31.89,
+              4.044,
+              5.895,
+              42.594
+            ],
+            "needle_head_carrier_mean": [
+              23.307,
+              -0.067,
+              -1.578,
+              25.918
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 15,
+            "rb2_112": 46,
+            "comp_e0star_b0.00": 16,
+            "comp_pc1_b0.00": 14,
+            "comp_pc1_b0.40": 14,
+            "comp_pc1_b0.60": 14,
+            "comp_pc1_gauss1.0": 14,
+            "comp_e0star_b0.40": 19
+          }
+        },
+        {
+          "layer": 15,
+          "sigma_calibration": {
+            "emp_err_rms": 4.4585,
+            "pred_sigma_rms": 4.29674,
+            "emp_over_pred_ratio": 1.0376,
+            "normalized_err_std": 1.0358
+          },
+          "needle_diag": {
+            "b_star": 315,
+            "w_needle": 1.125,
+            "w_median": 1.1875,
+            "w_p95": 1.375,
+            "w_needle_over_med": 0.9474,
+            "raw_norm_needle_over_med": 0.9775,
+            "res_norm_needle_over_med": 0.8565,
+            "a_j_needle": 0.0938,
+            "exact_blk_score_needle": 9.6816,
+            "rb2_blk_score_needle": 10.4769,
+            "comp_blk_score_needle": 9.5612,
+            "mean_blk_score_exact": 5.5072,
+            "mean_blk_score_rb2": 5.6939,
+            "mean_blk_score_comp": 5.6599,
+            "corr_relu_inflation_with_w": 0.1402,
+            "needle_head_exact_mean": [
+              -0.675,
+              78.479,
+              8.746,
+              21.712
+            ],
+            "needle_head_comp_mean": [
+              -2.896,
+              82.424,
+              6.943,
+              18.236
+            ],
+            "needle_head_rb2_mean": [
+              -4.828,
+              74.88,
+              16.394,
+              27.082
+            ],
+            "needle_head_carrier_mean": [
+              0.464,
+              53.718,
+              2.676,
+              0.523
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 15,
+            "rb2_112": 14,
+            "comp_e0star_b0.00": 21,
+            "comp_pc1_b0.00": 18,
+            "comp_pc1_b0.40": 17,
+            "comp_pc1_b0.60": 17,
+            "comp_pc1_gauss1.0": 18,
+            "comp_e0star_b0.40": 20
+          }
+        },
+        {
+          "layer": 19,
+          "sigma_calibration": {
+            "emp_err_rms": 4.66909,
+            "pred_sigma_rms": 4.49575,
+            "emp_over_pred_ratio": 1.0386,
+            "normalized_err_std": 1.0379
+          },
+          "needle_diag": {
+            "b_star": 315,
+            "w_needle": 0.9375,
+            "w_median": 1.1875,
+            "w_p95": 1.375,
+            "w_needle_over_med": 0.7895,
+            "raw_norm_needle_over_med": 0.9855,
+            "res_norm_needle_over_med": 0.7998,
+            "a_j_needle": -0.0195,
+            "exact_blk_score_needle": 7.5889,
+            "rb2_blk_score_needle": 8.0835,
+            "comp_blk_score_needle": 7.5795,
+            "mean_blk_score_exact": 4.7369,
+            "mean_blk_score_rb2": 4.8976,
+            "mean_blk_score_comp": 4.8428,
+            "corr_relu_inflation_with_w": 0.0725,
+            "needle_head_exact_mean": [
+              31.714,
+              -2.039,
+              53.52,
+              -1.001
+            ],
+            "needle_head_comp_mean": [
+              30.315,
+              -4.633,
+              55.285,
+              -7.251
+            ],
+            "needle_head_rb2_mean": [
+              29.945,
+              -4.85,
+              59.858,
+              1.044
+            ],
+            "needle_head_carrier_mean": [
+              14.034,
+              -3.238,
+              38.365,
+              -4.116
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 32,
+            "rb2_112": 23,
+            "comp_e0star_b0.00": 73,
+            "comp_pc1_b0.00": 97,
+            "comp_pc1_b0.40": 75,
+            "comp_pc1_b0.60": 67,
+            "comp_pc1_gauss1.0": 89,
+            "comp_e0star_b0.40": 69
+          }
+        },
+        {
+          "layer": 23,
+          "sigma_calibration": {
+            "emp_err_rms": 5.0644,
+            "pred_sigma_rms": 4.84904,
+            "emp_over_pred_ratio": 1.0444,
+            "normalized_err_std": 1.0429
+          },
+          "needle_diag": {
+            "b_star": 315,
+            "w_needle": 1.0625,
+            "w_median": 1.125,
+            "w_p95": 1.3125,
+            "w_needle_over_med": 0.9444,
+            "raw_norm_needle_over_med": 1.0172,
+            "res_norm_needle_over_med": 0.8232,
+            "a_j_needle": 0.1562,
+            "exact_blk_score_needle": 8.1292,
+            "rb2_blk_score_needle": 8.8891,
+            "comp_blk_score_needle": 8.4639,
+            "mean_blk_score_exact": 5.5794,
+            "mean_blk_score_rb2": 5.6862,
+            "mean_blk_score_comp": 5.632,
+            "corr_relu_inflation_with_w": 0.0194,
+            "needle_head_exact_mean": [
+              23.969,
+              32.723,
+              31.663,
+              2.047
+            ],
+            "needle_head_comp_mean": [
+              26.566,
+              36.057,
+              30.454,
+              0.358
+            ],
+            "needle_head_rb2_mean": [
+              23.749,
+              38.589,
+              32.767,
+              4.772
+            ],
+            "needle_head_carrier_mean": [
+              13.284,
+              31.669,
+              20.429,
+              -6.909
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 83,
+            "rb2_112": 60,
+            "comp_e0star_b0.00": 75,
+            "comp_pc1_b0.00": 60,
+            "comp_pc1_b0.40": 63,
+            "comp_pc1_b0.60": 64,
+            "comp_pc1_gauss1.0": 59,
+            "comp_e0star_b0.40": 84
+          }
+        },
+        {
+          "layer": 27,
+          "sigma_calibration": {
+            "emp_err_rms": 5.68349,
+            "pred_sigma_rms": 5.40488,
+            "emp_over_pred_ratio": 1.0515,
+            "normalized_err_std": 1.0524
+          },
+          "needle_diag": {
+            "b_star": 315,
+            "w_needle": 1.125,
+            "w_median": 1.1875,
+            "w_p95": 1.3125,
+            "w_needle_over_med": 0.9474,
+            "raw_norm_needle_over_med": 0.9979,
+            "res_norm_needle_over_med": 0.8996,
+            "a_j_needle": 0.1094,
+            "exact_blk_score_needle": 6.552,
+            "rb2_blk_score_needle": 6.5721,
+            "comp_blk_score_needle": 6.2041,
+            "mean_blk_score_exact": 4.4088,
+            "mean_blk_score_rb2": 4.6337,
+            "mean_blk_score_comp": 4.5687,
+            "corr_relu_inflation_with_w": 0.0506,
+            "needle_head_exact_mean": [
+              -2.386,
+              16.805,
+              47.376,
+              7.088
+            ],
+            "needle_head_comp_mean": [
+              -0.134,
+              15.062,
+              42.992,
+              8.666
+            ],
+            "needle_head_rb2_mean": [
+              -4.548,
+              14.112,
+              52.262,
+              3.838
+            ],
+            "needle_head_carrier_mean": [
+              8.596,
+              3.428,
+              32.822,
+              -0.759
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 163,
+            "rb2_112": 165,
+            "comp_e0star_b0.00": 205,
+            "comp_pc1_b0.00": 338,
+            "comp_pc1_b0.40": 356,
+            "comp_pc1_b0.60": 371,
+            "comp_pc1_gauss1.0": 347,
+            "comp_e0star_b0.40": 218
+          }
+        },
+        {
+          "layer": 31,
+          "sigma_calibration": {
+            "emp_err_rms": 5.1934,
+            "pred_sigma_rms": 5.0604,
+            "emp_over_pred_ratio": 1.0263,
+            "normalized_err_std": 1.0296
+          },
+          "needle_diag": {
+            "b_star": 315,
+            "w_needle": 0.9688,
+            "w_median": 1.1875,
+            "w_p95": 1.3125,
+            "w_needle_over_med": 0.8158,
+            "raw_norm_needle_over_med": 1.0101,
+            "res_norm_needle_over_med": 0.8784,
+            "a_j_needle": -0.1406,
+            "exact_blk_score_needle": 7.7758,
+            "rb2_blk_score_needle": 7.8754,
+            "comp_blk_score_needle": 7.5984,
+            "mean_blk_score_exact": 5.7068,
+            "mean_blk_score_rb2": 5.8307,
+            "mean_blk_score_comp": 5.8243,
+            "corr_relu_inflation_with_w": 0.0223,
+            "needle_head_exact_mean": [
+              54.362,
+              23.989,
+              0.95,
+              5.029
+            ],
+            "needle_head_comp_mean": [
+              50.982,
+              24.906,
+              3.012,
+              2.846
+            ],
+            "needle_head_rb2_mean": [
+              50.639,
+              24.77,
+              5.043,
+              6.845
+            ],
+            "needle_head_carrier_mean": [
+              45.222,
+              14.954,
+              -1.079,
+              0.348
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 180,
+            "rb2_112": 262,
+            "comp_e0star_b0.00": 180,
+            "comp_pc1_b0.00": 276,
+            "comp_pc1_b0.40": 251,
+            "comp_pc1_b0.60": 230,
+            "comp_pc1_gauss1.0": 264,
+            "comp_e0star_b0.40": 156
+          }
+        },
+        {
+          "layer": 35,
+          "sigma_calibration": {
+            "emp_err_rms": 4.27168,
+            "pred_sigma_rms": 4.07347,
+            "emp_over_pred_ratio": 1.0487,
+            "normalized_err_std": 1.0469
+          },
+          "needle_diag": {
+            "b_star": 315,
+            "w_needle": 0.9688,
+            "w_median": 1.125,
+            "w_p95": 1.3125,
+            "w_needle_over_med": 0.8611,
+            "raw_norm_needle_over_med": 0.9779,
+            "res_norm_needle_over_med": 0.8457,
+            "a_j_needle": 0.1172,
+            "exact_blk_score_needle": 6.7984,
+            "rb2_blk_score_needle": 6.5113,
+            "comp_blk_score_needle": 7.0372,
+            "mean_blk_score_exact": 4.5386,
+            "mean_blk_score_rb2": 4.6526,
+            "mean_blk_score_comp": 4.5765,
+            "corr_relu_inflation_with_w": -0.0086,
+            "needle_head_exact_mean": [
+              27.968,
+              9.018,
+              11.121,
+              28.809
+            ],
+            "needle_head_comp_mean": [
+              27.69,
+              10.968,
+              15.66,
+              25.298
+            ],
+            "needle_head_rb2_mean": [
+              25.579,
+              11.078,
+              7.983,
+              28.64
+            ],
+            "needle_head_carrier_mean": [
+              18.477,
+              4.203,
+              0.788,
+              24.615
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 83,
+            "rb2_112": 177,
+            "comp_e0star_b0.00": 152,
+            "comp_pc1_b0.00": 63,
+            "comp_pc1_b0.40": 67,
+            "comp_pc1_b0.60": 69,
+            "comp_pc1_gauss1.0": 60,
+            "comp_e0star_b0.40": 156
+          }
+        },
+        {
+          "layer": 39,
+          "sigma_calibration": {
+            "emp_err_rms": 4.56778,
+            "pred_sigma_rms": 4.41417,
+            "emp_over_pred_ratio": 1.0348,
+            "normalized_err_std": 1.0358
+          },
+          "needle_diag": {
+            "b_star": 314,
+            "w_needle": 1.0625,
+            "w_median": 1.1875,
+            "w_p95": 1.3125,
+            "w_needle_over_med": 0.8947,
+            "raw_norm_needle_over_med": 0.9759,
+            "res_norm_needle_over_med": 0.957,
+            "a_j_needle": -0.2812,
+            "exact_blk_score_needle": 8.0717,
+            "rb2_blk_score_needle": 7.474,
+            "comp_blk_score_needle": 8.9956,
+            "mean_blk_score_exact": 5.8372,
+            "mean_blk_score_rb2": 6.0069,
+            "mean_blk_score_comp": 5.9392,
+            "corr_relu_inflation_with_w": 0.0147,
+            "needle_head_exact_mean": [
+              57.609,
+              25.655,
+              5.526,
+              -2.044
+            ],
+            "needle_head_comp_mean": [
+              60.272,
+              31.415,
+              8.694,
+              -3.073
+            ],
+            "needle_head_rb2_mean": [
+              57.86,
+              22.419,
+              0.571,
+              -1.858
+            ],
+            "needle_head_carrier_mean": [
+              47.859,
+              12.546,
+              0.143,
+              2.576
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 70,
+            "rb2_112": 167,
+            "comp_e0star_b0.00": 78,
+            "comp_pc1_b0.00": 31,
+            "comp_pc1_b0.40": 30,
+            "comp_pc1_b0.60": 30,
+            "comp_pc1_gauss1.0": 31,
+            "comp_e0star_b0.40": 76
+          }
+        }
+      ]
+    },
+    {
+      "case_id": "nolima_8192_01_0401Inv",
+      "target_len": 8192,
+      "hay_len": 8138,
+      "needle_info": {
+        "gold_answers": [
+          "Megan"
+        ],
+        "char_hits_count": 1,
+        "needle_tok_span": [
+          2075,
+          2083
+        ],
+        "needle_blocks": [
+          518,
+          519,
+          520
+        ],
+        "context_snippet": " a headache!  The European Central Bank is next to where Megan lives.\nVasquez was waiting for us when"
+      },
+      "native_score": 1.0,
+      "config_summary_across_10_layers": {
+        "native_bf16": {
+          "mean_qsa_blk_rec64_pct": 100.0,
+          "mean_qsa_blk_rec512_pct": 100.0,
+          "mean_blk_score_mse": 0.0,
+          "mean_needle_in_top512_rate": 1.0,
+          "layers_needle_top512_med": 10
+        },
+        "rb2_112": {
+          "mean_qsa_blk_rec64_pct": 61.5,
+          "mean_qsa_blk_rec512_pct": 72.72,
+          "mean_blk_score_mse": 0.53453,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "defl128_mean": {
+          "mean_qsa_blk_rec64_pct": 63.72,
+          "mean_qsa_blk_rec512_pct": 74.29,
+          "mean_blk_score_mse": 0.457421,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_mean_b0.00": {
+          "mean_qsa_blk_rec64_pct": 68.58,
+          "mean_qsa_blk_rec512_pct": 77.83,
+          "mean_blk_score_mse": 0.326101,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_e0star_b0.00": {
+          "mean_qsa_blk_rec64_pct": 68.75,
+          "mean_qsa_blk_rec512_pct": 78.15,
+          "mean_blk_score_mse": 0.314331,
+          "mean_needle_in_top512_rate": 1.0,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b0.00": {
+          "mean_qsa_blk_rec64_pct": 68.12,
+          "mean_qsa_blk_rec512_pct": 77.21,
+          "mean_blk_score_mse": 0.343514,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b0.25": {
+          "mean_qsa_blk_rec64_pct": 68.41,
+          "mean_qsa_blk_rec512_pct": 77.18,
+          "mean_blk_score_mse": 0.358256,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b0.40": {
+          "mean_qsa_blk_rec64_pct": 68.28,
+          "mean_qsa_blk_rec512_pct": 77.1,
+          "mean_blk_score_mse": 0.436427,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b0.60": {
+          "mean_qsa_blk_rec64_pct": 68.01,
+          "mean_qsa_blk_rec512_pct": 76.83,
+          "mean_blk_score_mse": 0.613789,
+          "mean_needle_in_top512_rate": 0.9833,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b0.80": {
+          "mean_qsa_blk_rec64_pct": 67.43,
+          "mean_qsa_blk_rec512_pct": 76.36,
+          "mean_blk_score_mse": 0.866739,
+          "mean_needle_in_top512_rate": 0.9833,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b1.00": {
+          "mean_qsa_blk_rec64_pct": 66.8,
+          "mean_qsa_blk_rec512_pct": 75.78,
+          "mean_blk_score_mse": 1.186819,
+          "mean_needle_in_top512_rate": 0.975,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_gauss1.0": {
+          "mean_qsa_blk_rec64_pct": 68.05,
+          "mean_qsa_blk_rec512_pct": 77.09,
+          "mean_blk_score_mse": 0.349561,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_gauss1.5": {
+          "mean_qsa_blk_rec64_pct": 67.88,
+          "mean_qsa_blk_rec512_pct": 77.01,
+          "mean_blk_score_mse": 0.356403,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_gauss2.0": {
+          "mean_qsa_blk_rec64_pct": 67.97,
+          "mean_qsa_blk_rec512_pct": 76.97,
+          "mean_blk_score_mse": 0.364171,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_e0star_b0.25": {
+          "mean_qsa_blk_rec64_pct": 68.97,
+          "mean_qsa_blk_rec512_pct": 78.2,
+          "mean_blk_score_mse": 0.321088,
+          "mean_needle_in_top512_rate": 1.0,
+          "layers_needle_top512_med": 10
+        },
+        "comp_e0star_b0.40": {
+          "mean_qsa_blk_rec64_pct": 69.13,
+          "mean_qsa_blk_rec512_pct": 78.11,
+          "mean_blk_score_mse": 0.389323,
+          "mean_needle_in_top512_rate": 1.0,
+          "layers_needle_top512_med": 10
+        },
+        "comp_e0star_b0.60": {
+          "mean_qsa_blk_rec64_pct": 68.98,
+          "mean_qsa_blk_rec512_pct": 77.86,
+          "mean_blk_score_mse": 0.548001,
+          "mean_needle_in_top512_rate": 1.0,
+          "layers_needle_top512_med": 10
+        },
+        "comp_e0star_gauss1.0": {
+          "mean_qsa_blk_rec64_pct": 68.66,
+          "mean_qsa_blk_rec512_pct": 78.02,
+          "mean_blk_score_mse": 0.318127,
+          "mean_needle_in_top512_rate": 1.0,
+          "layers_needle_top512_med": 10
+        }
+      },
+      "per_layer_diagnostics": [
+        {
+          "layer": 3,
+          "sigma_calibration": {
+            "emp_err_rms": 3.9095,
+            "pred_sigma_rms": 3.74209,
+            "emp_over_pred_ratio": 1.0447,
+            "normalized_err_std": 1.0403
+          },
+          "needle_diag": {
+            "b_star": 520,
+            "w_needle": 0.9688,
+            "w_median": 1.125,
+            "w_p95": 1.3125,
+            "w_needle_over_med": 0.8611,
+            "raw_norm_needle_over_med": 0.9711,
+            "res_norm_needle_over_med": 0.8697,
+            "a_j_needle": 0.0039,
+            "exact_blk_score_needle": 4.8704,
+            "rb2_blk_score_needle": 4.8298,
+            "comp_blk_score_needle": 4.426,
+            "mean_blk_score_exact": 2.1763,
+            "mean_blk_score_rb2": 2.3579,
+            "mean_blk_score_comp": 2.3025,
+            "corr_relu_inflation_with_w": 0.155,
+            "needle_head_exact_mean": [
+              43.708,
+              -8.593,
+              -12.53,
+              11.394
+            ],
+            "needle_head_comp_mean": [
+              39.474,
+              -9.592,
+              -12.504,
+              10.6
+            ],
+            "needle_head_rb2_mean": [
+              49.105,
+              -4.849,
+              -13.448,
+              4.453
+            ],
+            "needle_head_carrier_mean": [
+              16.627,
+              -5.457,
+              -8.892,
+              7.207
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 23,
+            "rb2_112": 44,
+            "comp_e0star_b0.00": 50,
+            "comp_pc1_b0.00": 77,
+            "comp_pc1_b0.40": 64,
+            "comp_pc1_b0.60": 62,
+            "comp_pc1_gauss1.0": 74,
+            "comp_e0star_b0.40": 43
+          }
+        },
+        {
+          "layer": 7,
+          "sigma_calibration": {
+            "emp_err_rms": 3.75458,
+            "pred_sigma_rms": 3.60228,
+            "emp_over_pred_ratio": 1.0423,
+            "normalized_err_std": 1.0402
+          },
+          "needle_diag": {
+            "b_star": 520,
+            "w_needle": 1.25,
+            "w_median": 1.1875,
+            "w_p95": 1.375,
+            "w_needle_over_med": 1.0526,
+            "raw_norm_needle_over_med": 0.9372,
+            "res_norm_needle_over_med": 0.9685,
+            "a_j_needle": -0.1016,
+            "exact_blk_score_needle": 8.0242,
+            "rb2_blk_score_needle": 8.2603,
+            "comp_blk_score_needle": 7.4537,
+            "mean_blk_score_exact": 3.8223,
+            "mean_blk_score_rb2": 4.0064,
+            "mean_blk_score_comp": 3.9143,
+            "corr_relu_inflation_with_w": 0.0614,
+            "needle_head_exact_mean": [
+              10.73,
+              30.792,
+              49.244,
+              -8.354
+            ],
+            "needle_head_comp_mean": [
+              10.26,
+              30.84,
+              42.574,
+              -3.62
+            ],
+            "needle_head_rb2_mean": [
+              11.78,
+              28.358,
+              53.317,
+              -8.448
+            ],
+            "needle_head_carrier_mean": [
+              9.567,
+              10.722,
+              19.669,
+              -3.537
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 5,
+            "rb2_112": 5,
+            "comp_e0star_b0.00": 9,
+            "comp_pc1_b0.00": 11,
+            "comp_pc1_b0.40": 13,
+            "comp_pc1_b0.60": 16,
+            "comp_pc1_gauss1.0": 11,
+            "comp_e0star_b0.40": 8
+          }
+        },
+        {
+          "layer": 11,
+          "sigma_calibration": {
+            "emp_err_rms": 3.64197,
+            "pred_sigma_rms": 3.49486,
+            "emp_over_pred_ratio": 1.0421,
+            "normalized_err_std": 1.0416
+          },
+          "needle_diag": {
+            "b_star": 520,
+            "w_needle": 1.1875,
+            "w_median": 1.25,
+            "w_p95": 1.4375,
+            "w_needle_over_med": 0.95,
+            "raw_norm_needle_over_med": 0.9442,
+            "res_norm_needle_over_med": 0.9379,
+            "a_j_needle": 0.0625,
+            "exact_blk_score_needle": 10.5733,
+            "rb2_blk_score_needle": 9.5529,
+            "comp_blk_score_needle": 10.8533,
+            "mean_blk_score_exact": 4.6735,
+            "mean_blk_score_rb2": 4.7358,
+            "mean_blk_score_comp": 4.7709,
+            "corr_relu_inflation_with_w": 0.0794,
+            "needle_head_exact_mean": [
+              51.512,
+              -1.087,
+              0.745,
+              64.237
+            ],
+            "needle_head_comp_mean": [
+              53.936,
+              -2.386,
+              -2.812,
+              67.172
+            ],
+            "needle_head_rb2_mean": [
+              50.571,
+              -1.761,
+              -4.597,
+              56.152
+            ],
+            "needle_head_carrier_mean": [
+              21.83,
+              -1.036,
+              -1.282,
+              27.432
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 2,
+            "rb2_112": 4,
+            "comp_e0star_b0.00": 2,
+            "comp_pc1_b0.00": 1,
+            "comp_pc1_b0.40": 1,
+            "comp_pc1_b0.60": 1,
+            "comp_pc1_gauss1.0": 1,
+            "comp_e0star_b0.40": 2
+          }
+        },
+        {
+          "layer": 15,
+          "sigma_calibration": {
+            "emp_err_rms": 4.74474,
+            "pred_sigma_rms": 4.48099,
+            "emp_over_pred_ratio": 1.0589,
+            "normalized_err_std": 1.0526
+          },
+          "needle_diag": {
+            "b_star": 520,
+            "w_needle": 1.1875,
+            "w_median": 1.1875,
+            "w_p95": 1.4375,
+            "w_needle_over_med": 1.0,
+            "raw_norm_needle_over_med": 0.9804,
+            "res_norm_needle_over_med": 0.9679,
+            "a_j_needle": 0.0234,
+            "exact_blk_score_needle": 11.4574,
+            "rb2_blk_score_needle": 11.3414,
+            "comp_blk_score_needle": 10.5339,
+            "mean_blk_score_exact": 5.6498,
+            "mean_blk_score_rb2": 5.8339,
+            "mean_blk_score_comp": 5.7969,
+            "corr_relu_inflation_with_w": 0.0767,
+            "needle_head_exact_mean": [
+              5.132,
+              77.939,
+              18.362,
+              27.887
+            ],
+            "needle_head_comp_mean": [
+              7.196,
+              78.982,
+              11.482,
+              21.341
+            ],
+            "needle_head_rb2_mean": [
+              6.403,
+              71.562,
+              23.935,
+              26.027
+            ],
+            "needle_head_carrier_mean": [
+              1.688,
+              45.757,
+              8.98,
+              2.267
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 1,
+            "rb2_112": 1,
+            "comp_e0star_b0.00": 7,
+            "comp_pc1_b0.00": 7,
+            "comp_pc1_b0.40": 9,
+            "comp_pc1_b0.60": 10,
+            "comp_pc1_gauss1.0": 7,
+            "comp_e0star_b0.40": 8
+          }
+        },
+        {
+          "layer": 19,
+          "sigma_calibration": {
+            "emp_err_rms": 4.68419,
+            "pred_sigma_rms": 4.55548,
+            "emp_over_pred_ratio": 1.0283,
+            "normalized_err_std": 1.0276
+          },
+          "needle_diag": {
+            "b_star": 520,
+            "w_needle": 1.125,
+            "w_median": 1.1875,
+            "w_p95": 1.375,
+            "w_needle_over_med": 0.9474,
+            "raw_norm_needle_over_med": 0.9715,
+            "res_norm_needle_over_med": 0.8971,
+            "a_j_needle": -0.0195,
+            "exact_blk_score_needle": 9.9272,
+            "rb2_blk_score_needle": 10.612,
+            "comp_blk_score_needle": 9.1252,
+            "mean_blk_score_exact": 4.6319,
+            "mean_blk_score_rb2": 4.8738,
+            "mean_blk_score_comp": 4.7196,
+            "corr_relu_inflation_with_w": 0.0483,
+            "needle_head_exact_mean": [
+              34.367,
+              -4.526,
+              73.899,
+              2.889
+            ],
+            "needle_head_comp_mean": [
+              27.167,
+              -1.982,
+              71.604,
+              2.364
+            ],
+            "needle_head_rb2_mean": [
+              39.79,
+              -4.22,
+              78.386,
+              -1.68
+            ],
+            "needle_head_carrier_mean": [
+              9.392,
+              -2.722,
+              40.277,
+              -4.866
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 6,
+            "rb2_112": 5,
+            "comp_e0star_b0.00": 24,
+            "comp_pc1_b0.00": 28,
+            "comp_pc1_b0.40": 26,
+            "comp_pc1_b0.60": 24,
+            "comp_pc1_gauss1.0": 27,
+            "comp_e0star_b0.40": 28
+          }
+        },
+        {
+          "layer": 23,
+          "sigma_calibration": {
+            "emp_err_rms": 5.17574,
+            "pred_sigma_rms": 4.88685,
+            "emp_over_pred_ratio": 1.0591,
+            "normalized_err_std": 1.0539
+          },
+          "needle_diag": {
+            "b_star": 520,
+            "w_needle": 1.1875,
+            "w_median": 1.1875,
+            "w_p95": 1.375,
+            "w_needle_over_med": 1.0,
+            "raw_norm_needle_over_med": 0.9918,
+            "res_norm_needle_over_med": 0.9149,
+            "a_j_needle": -0.0781,
+            "exact_blk_score_needle": 9.9363,
+            "rb2_blk_score_needle": 10.232,
+            "comp_blk_score_needle": 10.2375,
+            "mean_blk_score_exact": 4.9461,
+            "mean_blk_score_rb2": 5.0068,
+            "mean_blk_score_comp": 4.9631,
+            "corr_relu_inflation_with_w": 0.0183,
+            "needle_head_exact_mean": [
+              31.425,
+              47.019,
+              26.472,
+              6.644
+            ],
+            "needle_head_comp_mean": [
+              36.785,
+              47.708,
+              23.181,
+              6.786
+            ],
+            "needle_head_rb2_mean": [
+              33.656,
+              44.798,
+              27.958,
+              9.051
+            ],
+            "needle_head_carrier_mean": [
+              11.458,
+              22.467,
+              17.319,
+              -5.354
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 12,
+            "rb2_112": 15,
+            "comp_e0star_b0.00": 11,
+            "comp_pc1_b0.00": 11,
+            "comp_pc1_b0.40": 10,
+            "comp_pc1_b0.60": 11,
+            "comp_pc1_gauss1.0": 11,
+            "comp_e0star_b0.40": 11
+          }
+        },
+        {
+          "layer": 27,
+          "sigma_calibration": {
+            "emp_err_rms": 5.76213,
+            "pred_sigma_rms": 5.59438,
+            "emp_over_pred_ratio": 1.03,
+            "normalized_err_std": 1.0294
+          },
+          "needle_diag": {
+            "b_star": 520,
+            "w_needle": 1.125,
+            "w_median": 1.1875,
+            "w_p95": 1.3125,
+            "w_needle_over_med": 0.9474,
+            "raw_norm_needle_over_med": 0.9859,
+            "res_norm_needle_over_med": 0.9387,
+            "a_j_needle": 0.1406,
+            "exact_blk_score_needle": 7.4447,
+            "rb2_blk_score_needle": 8.25,
+            "comp_blk_score_needle": 7.2582,
+            "mean_blk_score_exact": 4.452,
+            "mean_blk_score_rb2": 4.6563,
+            "mean_blk_score_comp": 4.5824,
+            "corr_relu_inflation_with_w": 0.0382,
+            "needle_head_exact_mean": [
+              19.978,
+              12.705,
+              33.456,
+              17.396
+            ],
+            "needle_head_comp_mean": [
+              17.53,
+              11.737,
+              33.312,
+              19.162
+            ],
+            "needle_head_rb2_mean": [
+              23.702,
+              11.202,
+              44.489,
+              12.505
+            ],
+            "needle_head_carrier_mean": [
+              5.178,
+              6.166,
+              31.416,
+              0.004
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 77,
+            "rb2_112": 62,
+            "comp_e0star_b0.00": 70,
+            "comp_pc1_b0.00": 106,
+            "comp_pc1_b0.40": 130,
+            "comp_pc1_b0.60": 145,
+            "comp_pc1_gauss1.0": 108,
+            "comp_e0star_b0.40": 76
+          }
+        },
+        {
+          "layer": 31,
+          "sigma_calibration": {
+            "emp_err_rms": 5.2432,
+            "pred_sigma_rms": 5.12092,
+            "emp_over_pred_ratio": 1.0239,
+            "normalized_err_std": 1.0228
+          },
+          "needle_diag": {
+            "b_star": 520,
+            "w_needle": 1.0625,
+            "w_median": 1.1875,
+            "w_p95": 1.375,
+            "w_needle_over_med": 0.8947,
+            "raw_norm_needle_over_med": 0.9818,
+            "res_norm_needle_over_med": 0.8972,
+            "a_j_needle": 0.1172,
+            "exact_blk_score_needle": 8.3497,
+            "rb2_blk_score_needle": 10.3278,
+            "comp_blk_score_needle": 8.6549,
+            "mean_blk_score_exact": 5.1955,
+            "mean_blk_score_rb2": 5.3993,
+            "mean_blk_score_comp": 5.3262,
+            "corr_relu_inflation_with_w": 0.0554,
+            "needle_head_exact_mean": [
+              50.845,
+              22.107,
+              12.334,
+              2.953
+            ],
+            "needle_head_comp_mean": [
+              53.083,
+              25.875,
+              10.628,
+              -0.516
+            ],
+            "needle_head_rb2_mean": [
+              65.908,
+              19.683,
+              21.778,
+              4.259
+            ],
+            "needle_head_carrier_mean": [
+              31.658,
+              19.797,
+              2.354,
+              -1.578
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 35,
+            "rb2_112": 10,
+            "comp_e0star_b0.00": 39,
+            "comp_pc1_b0.00": 62,
+            "comp_pc1_b0.40": 55,
+            "comp_pc1_b0.60": 52,
+            "comp_pc1_gauss1.0": 60,
+            "comp_e0star_b0.40": 34
+          }
+        },
+        {
+          "layer": 35,
+          "sigma_calibration": {
+            "emp_err_rms": 4.17929,
+            "pred_sigma_rms": 4.03143,
+            "emp_over_pred_ratio": 1.0367,
+            "normalized_err_std": 1.0348
+          },
+          "needle_diag": {
+            "b_star": 520,
+            "w_needle": 1.0,
+            "w_median": 1.1875,
+            "w_p95": 1.375,
+            "w_needle_over_med": 0.8421,
+            "raw_norm_needle_over_med": 0.9643,
+            "res_norm_needle_over_med": 0.8418,
+            "a_j_needle": -0.1094,
+            "exact_blk_score_needle": 6.8247,
+            "rb2_blk_score_needle": 7.1713,
+            "comp_blk_score_needle": 6.8407,
+            "mean_blk_score_exact": 4.4874,
+            "mean_blk_score_rb2": 4.6122,
+            "mean_blk_score_comp": 4.5381,
+            "corr_relu_inflation_with_w": -0.0344,
+            "needle_head_exact_mean": [
+              30.116,
+              4.592,
+              7.934,
+              33.49
+            ],
+            "needle_head_comp_mean": [
+              27.3,
+              1.921,
+              8.246,
+              37.136
+            ],
+            "needle_head_rb2_mean": [
+              28.491,
+              17.595,
+              9.043,
+              25.941
+            ],
+            "needle_head_carrier_mean": [
+              16.733,
+              3.091,
+              -1.616,
+              25.985
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 70,
+            "rb2_112": 55,
+            "comp_e0star_b0.00": 140,
+            "comp_pc1_b0.00": 73,
+            "comp_pc1_b0.40": 73,
+            "comp_pc1_b0.60": 72,
+            "comp_pc1_gauss1.0": 82,
+            "comp_e0star_b0.40": 117
+          }
+        },
+        {
+          "layer": 39,
+          "sigma_calibration": {
+            "emp_err_rms": 4.67173,
+            "pred_sigma_rms": 4.50051,
+            "emp_over_pred_ratio": 1.038,
+            "normalized_err_std": 1.0345
+          },
+          "needle_diag": {
+            "b_star": 520,
+            "w_needle": 1.0625,
+            "w_median": 1.1875,
+            "w_p95": 1.3125,
+            "w_needle_over_med": 0.8947,
+            "raw_norm_needle_over_med": 0.9355,
+            "res_norm_needle_over_med": 0.8452,
+            "a_j_needle": 0.0352,
+            "exact_blk_score_needle": 7.4934,
+            "rb2_blk_score_needle": 6.2854,
+            "comp_blk_score_needle": 7.8926,
+            "mean_blk_score_exact": 5.2873,
+            "mean_blk_score_rb2": 5.4626,
+            "mean_blk_score_comp": 5.3887,
+            "corr_relu_inflation_with_w": 0.0113,
+            "needle_head_exact_mean": [
+              54.213,
+              14.597,
+              11.025,
+              4.268
+            ],
+            "needle_head_comp_mean": [
+              53.805,
+              12.48,
+              14.593,
+              7.908
+            ],
+            "needle_head_rb2_mean": [
+              43.78,
+              14.422,
+              6.212,
+              5.352
+            ],
+            "needle_head_carrier_mean": [
+              39.284,
+              2.619,
+              7.626,
+              5.967
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 41,
+            "rb2_112": 229,
+            "comp_e0star_b0.00": 26,
+            "comp_pc1_b0.00": 25,
+            "comp_pc1_b0.40": 28,
+            "comp_pc1_b0.60": 28,
+            "comp_pc1_gauss1.0": 25,
+            "comp_e0star_b0.40": 25
+          }
+        }
+      ]
+    },
+    {
+      "case_id": "nolima_16384_00_0401",
+      "target_len": 16384,
+      "hay_len": 16330,
+      "needle_info": {
+        "gold_answers": [
+          "Megan"
+        ],
+        "char_hits_count": 1,
+        "needle_tok_span": [
+          2487,
+          2495
+        ],
+        "needle_blocks": [
+          621,
+          622,
+          623
+        ],
+        "context_snippet": " sound sure of himself but just sounded nervous.  Actually, Megan lives next to the Kiasma museum.\n\u201cI"
+      },
+      "native_score": 1.0,
+      "config_summary_across_10_layers": {
+        "native_bf16": {
+          "mean_qsa_blk_rec64_pct": 100.0,
+          "mean_qsa_blk_rec512_pct": 100.0,
+          "mean_blk_score_mse": 0.0,
+          "mean_needle_in_top512_rate": 1.0,
+          "layers_needle_top512_med": 10
+        },
+        "rb2_112": {
+          "mean_qsa_blk_rec64_pct": 58.7,
+          "mean_qsa_blk_rec512_pct": 66.39,
+          "mean_blk_score_mse": 0.548456,
+          "mean_needle_in_top512_rate": 0.9167,
+          "layers_needle_top512_med": 10
+        },
+        "defl128_mean": {
+          "mean_qsa_blk_rec64_pct": 59.61,
+          "mean_qsa_blk_rec512_pct": 67.91,
+          "mean_blk_score_mse": 0.472535,
+          "mean_needle_in_top512_rate": 0.975,
+          "layers_needle_top512_med": 10
+        },
+        "comp_mean_b0.00": {
+          "mean_qsa_blk_rec64_pct": 65.28,
+          "mean_qsa_blk_rec512_pct": 73.05,
+          "mean_blk_score_mse": 0.322538,
+          "mean_needle_in_top512_rate": 0.975,
+          "layers_needle_top512_med": 10
+        },
+        "comp_e0star_b0.00": {
+          "mean_qsa_blk_rec64_pct": 65.83,
+          "mean_qsa_blk_rec512_pct": 73.52,
+          "mean_blk_score_mse": 0.311059,
+          "mean_needle_in_top512_rate": 0.975,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b0.00": {
+          "mean_qsa_blk_rec64_pct": 64.71,
+          "mean_qsa_blk_rec512_pct": 72.59,
+          "mean_blk_score_mse": 0.338596,
+          "mean_needle_in_top512_rate": 0.9583,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b0.25": {
+          "mean_qsa_blk_rec64_pct": 65.22,
+          "mean_qsa_blk_rec512_pct": 72.62,
+          "mean_blk_score_mse": 0.353969,
+          "mean_needle_in_top512_rate": 0.9583,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b0.40": {
+          "mean_qsa_blk_rec64_pct": 65.25,
+          "mean_qsa_blk_rec512_pct": 72.56,
+          "mean_blk_score_mse": 0.431344,
+          "mean_needle_in_top512_rate": 0.9583,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b0.60": {
+          "mean_qsa_blk_rec64_pct": 65.08,
+          "mean_qsa_blk_rec512_pct": 72.36,
+          "mean_blk_score_mse": 0.60621,
+          "mean_needle_in_top512_rate": 0.9583,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b0.80": {
+          "mean_qsa_blk_rec64_pct": 64.7,
+          "mean_qsa_blk_rec512_pct": 71.96,
+          "mean_blk_score_mse": 0.854887,
+          "mean_needle_in_top512_rate": 0.9583,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b1.00": {
+          "mean_qsa_blk_rec64_pct": 64.22,
+          "mean_qsa_blk_rec512_pct": 71.42,
+          "mean_blk_score_mse": 1.168727,
+          "mean_needle_in_top512_rate": 0.9667,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_gauss1.0": {
+          "mean_qsa_blk_rec64_pct": 64.65,
+          "mean_qsa_blk_rec512_pct": 72.39,
+          "mean_blk_score_mse": 0.345897,
+          "mean_needle_in_top512_rate": 0.9583,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_gauss1.5": {
+          "mean_qsa_blk_rec64_pct": 64.7,
+          "mean_qsa_blk_rec512_pct": 72.36,
+          "mean_blk_score_mse": 0.353497,
+          "mean_needle_in_top512_rate": 0.9583,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_gauss2.0": {
+          "mean_qsa_blk_rec64_pct": 64.71,
+          "mean_qsa_blk_rec512_pct": 72.24,
+          "mean_blk_score_mse": 0.362028,
+          "mean_needle_in_top512_rate": 0.9583,
+          "layers_needle_top512_med": 10
+        },
+        "comp_e0star_b0.25": {
+          "mean_qsa_blk_rec64_pct": 66.2,
+          "mean_qsa_blk_rec512_pct": 73.64,
+          "mean_blk_score_mse": 0.32466,
+          "mean_needle_in_top512_rate": 0.975,
+          "layers_needle_top512_med": 10
+        },
+        "comp_e0star_b0.40": {
+          "mean_qsa_blk_rec64_pct": 66.47,
+          "mean_qsa_blk_rec512_pct": 73.56,
+          "mean_blk_score_mse": 0.396457,
+          "mean_needle_in_top512_rate": 0.975,
+          "layers_needle_top512_med": 10
+        },
+        "comp_e0star_b0.60": {
+          "mean_qsa_blk_rec64_pct": 66.43,
+          "mean_qsa_blk_rec512_pct": 73.28,
+          "mean_blk_score_mse": 0.559111,
+          "mean_needle_in_top512_rate": 0.975,
+          "layers_needle_top512_med": 10
+        },
+        "comp_e0star_gauss1.0": {
+          "mean_qsa_blk_rec64_pct": 65.92,
+          "mean_qsa_blk_rec512_pct": 73.38,
+          "mean_blk_score_mse": 0.316893,
+          "mean_needle_in_top512_rate": 0.975,
+          "layers_needle_top512_med": 10
+        }
+      },
+      "per_layer_diagnostics": [
+        {
+          "layer": 3,
+          "sigma_calibration": {
+            "emp_err_rms": 3.95476,
+            "pred_sigma_rms": 3.87211,
+            "emp_over_pred_ratio": 1.0213,
+            "normalized_err_std": 1.0213
+          },
+          "needle_diag": {
+            "b_star": 622,
+            "w_needle": 1.0,
+            "w_median": 1.125,
+            "w_p95": 1.3125,
+            "w_needle_over_med": 0.8889,
+            "raw_norm_needle_over_med": 0.9931,
+            "res_norm_needle_over_med": 0.9057,
+            "a_j_needle": 0.0215,
+            "exact_blk_score_needle": 5.3517,
+            "rb2_blk_score_needle": 5.5683,
+            "comp_blk_score_needle": 5.3008,
+            "mean_blk_score_exact": 2.6388,
+            "mean_blk_score_rb2": 2.7675,
+            "mean_blk_score_comp": 2.7398,
+            "corr_relu_inflation_with_w": 0.0341,
+            "needle_head_exact_mean": [
+              55.69,
+              2.304,
+              -17.663,
+              -0.802
+            ],
+            "needle_head_comp_mean": [
+              53.195,
+              4.817,
+              -19.137,
+              -2.248
+            ],
+            "needle_head_rb2_mean": [
+              56.861,
+              -0.091,
+              -15.683,
+              1.664
+            ],
+            "needle_head_carrier_mean": [
+              24.666,
+              -1.451,
+              -16.92,
+              2.665
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 57,
+            "rb2_112": 58,
+            "comp_e0star_b0.00": 78,
+            "comp_pc1_b0.00": 100,
+            "comp_pc1_b0.40": 100,
+            "comp_pc1_b0.60": 97,
+            "comp_pc1_gauss1.0": 104,
+            "comp_e0star_b0.40": 62
+          }
+        },
+        {
+          "layer": 7,
+          "sigma_calibration": {
+            "emp_err_rms": 3.67681,
+            "pred_sigma_rms": 3.54229,
+            "emp_over_pred_ratio": 1.038,
+            "normalized_err_std": 1.0376
+          },
+          "needle_diag": {
+            "b_star": 622,
+            "w_needle": 1.0625,
+            "w_median": 1.1875,
+            "w_p95": 1.375,
+            "w_needle_over_med": 0.8947,
+            "raw_norm_needle_over_med": 0.9867,
+            "res_norm_needle_over_med": 0.9184,
+            "a_j_needle": -0.0703,
+            "exact_blk_score_needle": 6.2426,
+            "rb2_blk_score_needle": 6.1034,
+            "comp_blk_score_needle": 5.7243,
+            "mean_blk_score_exact": 3.4087,
+            "mean_blk_score_rb2": 3.4796,
+            "mean_blk_score_comp": 3.4524,
+            "corr_relu_inflation_with_w": 0.0254,
+            "needle_head_exact_mean": [
+              3.297,
+              25.402,
+              38.027,
+              0.274
+            ],
+            "needle_head_comp_mean": [
+              3.296,
+              21.712,
+              36.293,
+              -0.619
+            ],
+            "needle_head_rb2_mean": [
+              4.793,
+              24.761,
+              34.313,
+              1.87
+            ],
+            "needle_head_carrier_mean": [
+              3.691,
+              12.903,
+              27.893,
+              -4.02
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 88,
+            "rb2_112": 93,
+            "comp_e0star_b0.00": 140,
+            "comp_pc1_b0.00": 160,
+            "comp_pc1_b0.40": 166,
+            "comp_pc1_b0.60": 169,
+            "comp_pc1_gauss1.0": 156,
+            "comp_e0star_b0.40": 134
+          }
+        },
+        {
+          "layer": 11,
+          "sigma_calibration": {
+            "emp_err_rms": 3.71747,
+            "pred_sigma_rms": 3.59646,
+            "emp_over_pred_ratio": 1.0336,
+            "normalized_err_std": 1.0349
+          },
+          "needle_diag": {
+            "b_star": 622,
+            "w_needle": 1.125,
+            "w_median": 1.1875,
+            "w_p95": 1.375,
+            "w_needle_over_med": 0.9474,
+            "raw_norm_needle_over_med": 0.9989,
+            "res_norm_needle_over_med": 0.9044,
+            "a_j_needle": -0.0703,
+            "exact_blk_score_needle": 7.5406,
+            "rb2_blk_score_needle": 7.4567,
+            "comp_blk_score_needle": 7.1945,
+            "mean_blk_score_exact": 4.0943,
+            "mean_blk_score_rb2": 4.1943,
+            "mean_blk_score_comp": 4.1606,
+            "corr_relu_inflation_with_w": 0.0112,
+            "needle_head_exact_mean": [
+              38.564,
+              8.103,
+              1.203,
+              36.818
+            ],
+            "needle_head_comp_mean": [
+              39.184,
+              6.462,
+              -0.0,
+              34.321
+            ],
+            "needle_head_rb2_mean": [
+              39.205,
+              11.216,
+              -0.758,
+              32.717
+            ],
+            "needle_head_carrier_mean": [
+              28.383,
+              0.869,
+              -1.669,
+              22.621
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 38,
+            "rb2_112": 75,
+            "comp_e0star_b0.00": 67,
+            "comp_pc1_b0.00": 98,
+            "comp_pc1_b0.40": 105,
+            "comp_pc1_b0.60": 106,
+            "comp_pc1_gauss1.0": 99,
+            "comp_e0star_b0.40": 74
+          }
+        },
+        {
+          "layer": 15,
+          "sigma_calibration": {
+            "emp_err_rms": 4.53458,
+            "pred_sigma_rms": 4.38041,
+            "emp_over_pred_ratio": 1.0352,
+            "normalized_err_std": 1.0336
+          },
+          "needle_diag": {
+            "b_star": 622,
+            "w_needle": 1.0625,
+            "w_median": 1.25,
+            "w_p95": 1.375,
+            "w_needle_over_med": 0.85,
+            "raw_norm_needle_over_med": 0.9993,
+            "res_norm_needle_over_med": 0.9023,
+            "a_j_needle": -0.043,
+            "exact_blk_score_needle": 8.9348,
+            "rb2_blk_score_needle": 8.5898,
+            "comp_blk_score_needle": 8.8686,
+            "mean_blk_score_exact": 5.0682,
+            "mean_blk_score_rb2": 5.2809,
+            "mean_blk_score_comp": 5.1702,
+            "corr_relu_inflation_with_w": 0.0481,
+            "needle_head_exact_mean": [
+              4.999,
+              70.185,
+              10.403,
+              13.435
+            ],
+            "needle_head_comp_mean": [
+              10.253,
+              67.564,
+              9.24,
+              11.147
+            ],
+            "needle_head_rb2_mean": [
+              1.655,
+              72.032,
+              10.707,
+              8.699
+            ],
+            "needle_head_carrier_mean": [
+              0.825,
+              45.332,
+              10.886,
+              -1.531
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 13,
+            "rb2_112": 50,
+            "comp_e0star_b0.00": 16,
+            "comp_pc1_b0.00": 21,
+            "comp_pc1_b0.40": 20,
+            "comp_pc1_b0.60": 21,
+            "comp_pc1_gauss1.0": 22,
+            "comp_e0star_b0.40": 17
+          }
+        },
+        {
+          "layer": 19,
+          "sigma_calibration": {
+            "emp_err_rms": 4.8848,
+            "pred_sigma_rms": 4.64551,
+            "emp_over_pred_ratio": 1.0515,
+            "normalized_err_std": 1.0492
+          },
+          "needle_diag": {
+            "b_star": 622,
+            "w_needle": 1.125,
+            "w_median": 1.25,
+            "w_p95": 1.4375,
+            "w_needle_over_med": 0.9,
+            "raw_norm_needle_over_med": 1.0307,
+            "res_norm_needle_over_med": 0.8753,
+            "a_j_needle": -0.0703,
+            "exact_blk_score_needle": 7.1173,
+            "rb2_blk_score_needle": 6.3723,
+            "comp_blk_score_needle": 7.0376,
+            "mean_blk_score_exact": 4.1784,
+            "mean_blk_score_rb2": 4.4101,
+            "mean_blk_score_comp": 4.3031,
+            "corr_relu_inflation_with_w": 0.0582,
+            "needle_head_exact_mean": [
+              22.445,
+              2.364,
+              55.072,
+              -1.839
+            ],
+            "needle_head_comp_mean": [
+              21.622,
+              -2.335,
+              57.529,
+              -2.34
+            ],
+            "needle_head_rb2_mean": [
+              15.116,
+              1.652,
+              54.906,
+              -3.766
+            ],
+            "needle_head_carrier_mean": [
+              9.838,
+              0.146,
+              35.417,
+              -5.427
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 43,
+            "rb2_112": 374,
+            "comp_e0star_b0.00": 72,
+            "comp_pc1_b0.00": 115,
+            "comp_pc1_b0.40": 92,
+            "comp_pc1_b0.60": 82,
+            "comp_pc1_gauss1.0": 108,
+            "comp_e0star_b0.40": 64
+          }
+        },
+        {
+          "layer": 23,
+          "sigma_calibration": {
+            "emp_err_rms": 5.0881,
+            "pred_sigma_rms": 4.90887,
+            "emp_over_pred_ratio": 1.0365,
+            "normalized_err_std": 1.0332
+          },
+          "needle_diag": {
+            "b_star": 622,
+            "w_needle": 0.9688,
+            "w_median": 1.1875,
+            "w_p95": 1.375,
+            "w_needle_over_med": 0.8158,
+            "raw_norm_needle_over_med": 1.0064,
+            "res_norm_needle_over_med": 0.8256,
+            "a_j_needle": 0.125,
+            "exact_blk_score_needle": 7.1582,
+            "rb2_blk_score_needle": 6.8595,
+            "comp_blk_score_needle": 7.8188,
+            "mean_blk_score_exact": 4.4606,
+            "mean_blk_score_rb2": 4.6292,
+            "mean_blk_score_comp": 4.5661,
+            "corr_relu_inflation_with_w": 0.0523,
+            "needle_head_exact_mean": [
+              16.501,
+              32.576,
+              29.889,
+              -2.47
+            ],
+            "needle_head_comp_mean": [
+              22.291,
+              32.331,
+              32.638,
+              -3.21
+            ],
+            "needle_head_rb2_mean": [
+              18.204,
+              23.936,
+              33.89,
+              -3.181
+            ],
+            "needle_head_carrier_mean": [
+              10.309,
+              16.007,
+              25.694,
+              -4.58
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 88,
+            "rb2_112": 175,
+            "comp_e0star_b0.00": 98,
+            "comp_pc1_b0.00": 53,
+            "comp_pc1_b0.40": 48,
+            "comp_pc1_b0.60": 46,
+            "comp_pc1_gauss1.0": 55,
+            "comp_e0star_b0.40": 82
+          }
+        },
+        {
+          "layer": 27,
+          "sigma_calibration": {
+            "emp_err_rms": 5.74055,
+            "pred_sigma_rms": 5.49666,
+            "emp_over_pred_ratio": 1.0444,
+            "normalized_err_std": 1.0424
+          },
+          "needle_diag": {
+            "b_star": 621,
+            "w_needle": 0.9375,
+            "w_median": 1.1875,
+            "w_p95": 1.375,
+            "w_needle_over_med": 0.7895,
+            "raw_norm_needle_over_med": 1.0077,
+            "res_norm_needle_over_med": 0.8186,
+            "a_j_needle": 0.0469,
+            "exact_blk_score_needle": 7.8649,
+            "rb2_blk_score_needle": 7.4738,
+            "comp_blk_score_needle": 7.8784,
+            "mean_blk_score_exact": 4.4318,
+            "mean_blk_score_rb2": 4.6518,
+            "mean_blk_score_comp": 4.544,
+            "corr_relu_inflation_with_w": 0.0419,
+            "needle_head_exact_mean": [
+              14.799,
+              12.677,
+              61.504,
+              -12.693
+            ],
+            "needle_head_comp_mean": [
+              13.971,
+              9.903,
+              64.889,
+              -10.579
+            ],
+            "needle_head_rb2_mean": [
+              18.422,
+              13.243,
+              52.373,
+              -12.755
+            ],
+            "needle_head_carrier_mean": [
+              6.805,
+              6.794,
+              31.979,
+              2.482
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 21,
+            "rb2_112": 18,
+            "comp_e0star_b0.00": 26,
+            "comp_pc1_b0.00": 21,
+            "comp_pc1_b0.40": 19,
+            "comp_pc1_b0.60": 18,
+            "comp_pc1_gauss1.0": 21,
+            "comp_e0star_b0.40": 20
+          }
+        },
+        {
+          "layer": 31,
+          "sigma_calibration": {
+            "emp_err_rms": 5.33732,
+            "pred_sigma_rms": 5.23119,
+            "emp_over_pred_ratio": 1.0203,
+            "normalized_err_std": 1.02
+          },
+          "needle_diag": {
+            "b_star": 622,
+            "w_needle": 1.1875,
+            "w_median": 1.1875,
+            "w_p95": 1.375,
+            "w_needle_over_med": 1.0,
+            "raw_norm_needle_over_med": 1.0092,
+            "res_norm_needle_over_med": 0.8882,
+            "a_j_needle": -0.1875,
+            "exact_blk_score_needle": 6.555,
+            "rb2_blk_score_needle": 6.5275,
+            "comp_blk_score_needle": 6.2844,
+            "mean_blk_score_exact": 4.5393,
+            "mean_blk_score_rb2": 4.8208,
+            "mean_blk_score_comp": 4.6461,
+            "corr_relu_inflation_with_w": 0.0027,
+            "needle_head_exact_mean": [
+              45.363,
+              20.408,
+              6.084,
+              -1.772
+            ],
+            "needle_head_comp_mean": [
+              41.602,
+              20.204,
+              6.432,
+              -3.754
+            ],
+            "needle_head_rb2_mean": [
+              36.044,
+              26.788,
+              4.784,
+              5.038
+            ],
+            "needle_head_carrier_mean": [
+              34.415,
+              13.145,
+              -2.254,
+              0.496
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 131,
+            "rb2_112": 264,
+            "comp_e0star_b0.00": 408,
+            "comp_pc1_b0.00": 365,
+            "comp_pc1_b0.40": 319,
+            "comp_pc1_b0.60": 305,
+            "comp_pc1_gauss1.0": 330,
+            "comp_e0star_b0.40": 355
+          }
+        },
+        {
+          "layer": 35,
+          "sigma_calibration": {
+            "emp_err_rms": 4.28431,
+            "pred_sigma_rms": 4.16554,
+            "emp_over_pred_ratio": 1.0285,
+            "normalized_err_std": 1.025
+          },
+          "needle_diag": {
+            "b_star": 621,
+            "w_needle": 1.125,
+            "w_median": 1.1875,
+            "w_p95": 1.375,
+            "w_needle_over_med": 0.9474,
+            "raw_norm_needle_over_med": 0.9977,
+            "res_norm_needle_over_med": 0.9079,
+            "a_j_needle": 0.1562,
+            "exact_blk_score_needle": 5.797,
+            "rb2_blk_score_needle": 5.6774,
+            "comp_blk_score_needle": 6.1309,
+            "mean_blk_score_exact": 3.5189,
+            "mean_blk_score_rb2": 3.6668,
+            "mean_blk_score_comp": 3.5872,
+            "corr_relu_inflation_with_w": 0.0196,
+            "needle_head_exact_mean": [
+              21.903,
+              -8.199,
+              -7.932,
+              43.249
+            ],
+            "needle_head_comp_mean": [
+              21.644,
+              -9.982,
+              -7.923,
+              47.168
+            ],
+            "needle_head_rb2_mean": [
+              18.944,
+              -7.497,
+              -12.026,
+              44.562
+            ],
+            "needle_head_carrier_mean": [
+              7.266,
+              2.864,
+              -0.973,
+              22.307
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 41,
+            "rb2_112": 111,
+            "comp_e0star_b0.00": 38,
+            "comp_pc1_b0.00": 39,
+            "comp_pc1_b0.40": 34,
+            "comp_pc1_b0.60": 33,
+            "comp_pc1_gauss1.0": 37,
+            "comp_e0star_b0.40": 34
+          }
+        },
+        {
+          "layer": 39,
+          "sigma_calibration": {
+            "emp_err_rms": 4.75012,
+            "pred_sigma_rms": 4.60904,
+            "emp_over_pred_ratio": 1.0306,
+            "normalized_err_std": 1.0322
+          },
+          "needle_diag": {
+            "b_star": 622,
+            "w_needle": 1.0625,
+            "w_median": 1.1875,
+            "w_p95": 1.375,
+            "w_needle_over_med": 0.8947,
+            "raw_norm_needle_over_med": 0.9506,
+            "res_norm_needle_over_med": 0.8606,
+            "a_j_needle": -0.0508,
+            "exact_blk_score_needle": 8.6217,
+            "rb2_blk_score_needle": 9.5603,
+            "comp_blk_score_needle": 8.5206,
+            "mean_blk_score_exact": 5.2901,
+            "mean_blk_score_rb2": 5.4528,
+            "mean_blk_score_comp": 5.3751,
+            "corr_relu_inflation_with_w": 0.0442,
+            "needle_head_exact_mean": [
+              65.825,
+              19.134,
+              8.038,
+              -1.871
+            ],
+            "needle_head_comp_mean": [
+              67.383,
+              14.02,
+              8.464,
+              0.442
+            ],
+            "needle_head_rb2_mean": [
+              70.862,
+              23.549,
+              10.252,
+              -2.616
+            ],
+            "needle_head_carrier_mean": [
+              42.943,
+              10.777,
+              6.413,
+              -1.456
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 48,
+            "rb2_112": 24,
+            "comp_e0star_b0.00": 83,
+            "comp_pc1_b0.00": 74,
+            "comp_pc1_b0.40": 52,
+            "comp_pc1_b0.60": 50,
+            "comp_pc1_gauss1.0": 74,
+            "comp_e0star_b0.40": 72
+          }
+        }
+      ]
+    },
+    {
+      "case_id": "nolima_16384_01_0401Inv",
+      "target_len": 16384,
+      "hay_len": 16330,
+      "needle_info": {
+        "gold_answers": [
+          "Katie"
+        ],
+        "char_hits_count": 1,
+        "needle_tok_span": [
+          4123,
+          4131
+        ],
+        "needle_blocks": [
+          1030,
+          1031,
+          1032
+        ],
+        "context_snippet": " the slope.  The European Central Bank is next to where Katie lives.\nI put my car in gear and crawled"
+      },
+      "native_score": 1.0,
+      "config_summary_across_10_layers": {
+        "native_bf16": {
+          "mean_qsa_blk_rec64_pct": 100.0,
+          "mean_qsa_blk_rec512_pct": 100.0,
+          "mean_blk_score_mse": 0.0,
+          "mean_needle_in_top512_rate": 1.0,
+          "layers_needle_top512_med": 10
+        },
+        "rb2_112": {
+          "mean_qsa_blk_rec64_pct": 58.1,
+          "mean_qsa_blk_rec512_pct": 65.44,
+          "mean_blk_score_mse": 0.547274,
+          "mean_needle_in_top512_rate": 1.0,
+          "layers_needle_top512_med": 10
+        },
+        "defl128_mean": {
+          "mean_qsa_blk_rec64_pct": 60.82,
+          "mean_qsa_blk_rec512_pct": 67.99,
+          "mean_blk_score_mse": 0.461251,
+          "mean_needle_in_top512_rate": 1.0,
+          "layers_needle_top512_med": 10
+        },
+        "comp_mean_b0.00": {
+          "mean_qsa_blk_rec64_pct": 67.58,
+          "mean_qsa_blk_rec512_pct": 72.82,
+          "mean_blk_score_mse": 0.31475,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_e0star_b0.00": {
+          "mean_qsa_blk_rec64_pct": 68.46,
+          "mean_qsa_blk_rec512_pct": 72.81,
+          "mean_blk_score_mse": 0.307046,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b0.00": {
+          "mean_qsa_blk_rec64_pct": 67.41,
+          "mean_qsa_blk_rec512_pct": 71.72,
+          "mean_blk_score_mse": 0.335288,
+          "mean_needle_in_top512_rate": 1.0,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b0.25": {
+          "mean_qsa_blk_rec64_pct": 67.43,
+          "mean_qsa_blk_rec512_pct": 71.78,
+          "mean_blk_score_mse": 0.349892,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b0.40": {
+          "mean_qsa_blk_rec64_pct": 67.15,
+          "mean_qsa_blk_rec512_pct": 71.6,
+          "mean_blk_score_mse": 0.426207,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b0.60": {
+          "mean_qsa_blk_rec64_pct": 66.67,
+          "mean_qsa_blk_rec512_pct": 71.41,
+          "mean_blk_score_mse": 0.599127,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b0.80": {
+          "mean_qsa_blk_rec64_pct": 66.38,
+          "mean_qsa_blk_rec512_pct": 70.92,
+          "mean_blk_score_mse": 0.845665,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_b1.00": {
+          "mean_qsa_blk_rec64_pct": 65.73,
+          "mean_qsa_blk_rec512_pct": 70.38,
+          "mean_blk_score_mse": 1.157642,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_gauss1.0": {
+          "mean_qsa_blk_rec64_pct": 67.38,
+          "mean_qsa_blk_rec512_pct": 71.59,
+          "mean_blk_score_mse": 0.341309,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_gauss1.5": {
+          "mean_qsa_blk_rec64_pct": 67.17,
+          "mean_qsa_blk_rec512_pct": 71.47,
+          "mean_blk_score_mse": 0.348017,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_pc1_gauss2.0": {
+          "mean_qsa_blk_rec64_pct": 66.95,
+          "mean_qsa_blk_rec512_pct": 71.41,
+          "mean_blk_score_mse": 0.355575,
+          "mean_needle_in_top512_rate": 0.9917,
+          "layers_needle_top512_med": 10
+        },
+        "comp_e0star_b0.25": {
+          "mean_qsa_blk_rec64_pct": 68.4,
+          "mean_qsa_blk_rec512_pct": 72.85,
+          "mean_blk_score_mse": 0.319423,
+          "mean_needle_in_top512_rate": 0.9833,
+          "layers_needle_top512_med": 10
+        },
+        "comp_e0star_b0.40": {
+          "mean_qsa_blk_rec64_pct": 68.25,
+          "mean_qsa_blk_rec512_pct": 72.69,
+          "mean_blk_score_mse": 0.389403,
+          "mean_needle_in_top512_rate": 0.9833,
+          "layers_needle_top512_med": 10
+        },
+        "comp_e0star_b0.60": {
+          "mean_qsa_blk_rec64_pct": 67.89,
+          "mean_qsa_blk_rec512_pct": 72.39,
+          "mean_blk_score_mse": 0.548668,
+          "mean_needle_in_top512_rate": 0.9833,
+          "layers_needle_top512_med": 10
+        },
+        "comp_e0star_gauss1.0": {
+          "mean_qsa_blk_rec64_pct": 68.06,
+          "mean_qsa_blk_rec512_pct": 72.63,
+          "mean_blk_score_mse": 0.312505,
+          "mean_needle_in_top512_rate": 0.9833,
+          "layers_needle_top512_med": 10
+        }
+      },
+      "per_layer_diagnostics": [
+        {
+          "layer": 3,
+          "sigma_calibration": {
+            "emp_err_rms": 3.99707,
+            "pred_sigma_rms": 3.92618,
+            "emp_over_pred_ratio": 1.0181,
+            "normalized_err_std": 1.0152
+          },
+          "needle_diag": {
+            "b_star": 1032,
+            "w_needle": 1.0625,
+            "w_median": 1.125,
+            "w_p95": 1.3125,
+            "w_needle_over_med": 0.9444,
+            "raw_norm_needle_over_med": 0.9693,
+            "res_norm_needle_over_med": 0.883,
+            "a_j_needle": 0.0938,
+            "exact_blk_score_needle": 6.8036,
+            "rb2_blk_score_needle": 6.4013,
+            "comp_blk_score_needle": 7.3004,
+            "mean_blk_score_exact": 3.2175,
+            "mean_blk_score_rb2": 3.348,
+            "mean_blk_score_comp": 3.2844,
+            "corr_relu_inflation_with_w": 0.085,
+            "needle_head_exact_mean": [
+              67.163,
+              -10.884,
+              -6.265,
+              9.317
+            ],
+            "needle_head_comp_mean": [
+              72.218,
+              -12.229,
+              -7.589,
+              10.061
+            ],
+            "needle_head_rb2_mean": [
+              63.052,
+              -9.737,
+              -7.68,
+              8.939
+            ],
+            "needle_head_carrier_mean": [
+              30.803,
+              -8.527,
+              -5.36,
+              11.777
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 11,
+            "rb2_112": 39,
+            "comp_e0star_b0.00": 10,
+            "comp_pc1_b0.00": 10,
+            "comp_pc1_b0.40": 10,
+            "comp_pc1_b0.60": 9,
+            "comp_pc1_gauss1.0": 10,
+            "comp_e0star_b0.40": 8
+          }
+        },
+        {
+          "layer": 7,
+          "sigma_calibration": {
+            "emp_err_rms": 3.67362,
+            "pred_sigma_rms": 3.57422,
+            "emp_over_pred_ratio": 1.0278,
+            "normalized_err_std": 1.0262
+          },
+          "needle_diag": {
+            "b_star": 1032,
+            "w_needle": 1.1875,
+            "w_median": 1.1875,
+            "w_p95": 1.375,
+            "w_needle_over_med": 1.0,
+            "raw_norm_needle_over_med": 0.9376,
+            "res_norm_needle_over_med": 0.9549,
+            "a_j_needle": -0.0703,
+            "exact_blk_score_needle": 8.1975,
+            "rb2_blk_score_needle": 8.1203,
+            "comp_blk_score_needle": 8.8756,
+            "mean_blk_score_exact": 3.7583,
+            "mean_blk_score_rb2": 3.8518,
+            "mean_blk_score_comp": 3.8218,
+            "corr_relu_inflation_with_w": 0.0365,
+            "needle_head_exact_mean": [
+              3.55,
+              32.611,
+              55.139,
+              -11.579
+            ],
+            "needle_head_comp_mean": [
+              9.612,
+              34.711,
+              55.095,
+              -14.577
+            ],
+            "needle_head_rb2_mean": [
+              5.67,
+              31.785,
+              53.278,
+              -10.025
+            ],
+            "needle_head_carrier_mean": [
+              3.254,
+              13.566,
+              24.442,
+              -4.461
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 8,
+            "rb2_112": 12,
+            "comp_e0star_b0.00": 12,
+            "comp_pc1_b0.00": 6,
+            "comp_pc1_b0.40": 6,
+            "comp_pc1_b0.60": 6,
+            "comp_pc1_gauss1.0": 5,
+            "comp_e0star_b0.40": 12
+          }
+        },
+        {
+          "layer": 11,
+          "sigma_calibration": {
+            "emp_err_rms": 3.66018,
+            "pred_sigma_rms": 3.56563,
+            "emp_over_pred_ratio": 1.0265,
+            "normalized_err_std": 1.0225
+          },
+          "needle_diag": {
+            "b_star": 1032,
+            "w_needle": 1.25,
+            "w_median": 1.25,
+            "w_p95": 1.4375,
+            "w_needle_over_med": 1.0,
+            "raw_norm_needle_over_med": 0.9326,
+            "res_norm_needle_over_med": 0.9632,
+            "a_j_needle": 0.1094,
+            "exact_blk_score_needle": 10.1893,
+            "rb2_blk_score_needle": 9.2902,
+            "comp_blk_score_needle": 10.7213,
+            "mean_blk_score_exact": 4.6901,
+            "mean_blk_score_rb2": 4.7574,
+            "mean_blk_score_comp": 4.796,
+            "corr_relu_inflation_with_w": 0.0544,
+            "needle_head_exact_mean": [
+              53.171,
+              -6.155,
+              -1.389,
+              59.834
+            ],
+            "needle_head_comp_mean": [
+              53.001,
+              -4.942,
+              -1.214,
+              65.814
+            ],
+            "needle_head_rb2_mean": [
+              51.91,
+              -8.884,
+              -4.024,
+              52.15
+            ],
+            "needle_head_carrier_mean": [
+              27.688,
+              -2.033,
+              -3.424,
+              25.229
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 9,
+            "rb2_112": 19,
+            "comp_e0star_b0.00": 7,
+            "comp_pc1_b0.00": 7,
+            "comp_pc1_b0.40": 6,
+            "comp_pc1_b0.60": 6,
+            "comp_pc1_gauss1.0": 6,
+            "comp_e0star_b0.40": 6
+          }
+        },
+        {
+          "layer": 15,
+          "sigma_calibration": {
+            "emp_err_rms": 4.65353,
+            "pred_sigma_rms": 4.48558,
+            "emp_over_pred_ratio": 1.0374,
+            "normalized_err_std": 1.0379
+          },
+          "needle_diag": {
+            "b_star": 1032,
+            "w_needle": 1.3125,
+            "w_median": 1.25,
+            "w_p95": 1.4375,
+            "w_needle_over_med": 1.05,
+            "raw_norm_needle_over_med": 0.9719,
+            "res_norm_needle_over_med": 1.0113,
+            "a_j_needle": 0.1016,
+            "exact_blk_score_needle": 10.0359,
+            "rb2_blk_score_needle": 9.2719,
+            "comp_blk_score_needle": 9.9103,
+            "mean_blk_score_exact": 4.9355,
+            "mean_blk_score_rb2": 5.2268,
+            "mean_blk_score_comp": 5.1001,
+            "corr_relu_inflation_with_w": 0.1227,
+            "needle_head_exact_mean": [
+              4.635,
+              75.133,
+              11.316,
+              21.92
+            ],
+            "needle_head_comp_mean": [
+              5.015,
+              73.96,
+              5.577,
+              26.967
+            ],
+            "needle_head_rb2_mean": [
+              -0.532,
+              77.648,
+              4.206,
+              19.753
+            ],
+            "needle_head_carrier_mean": [
+              -1.731,
+              49.645,
+              2.993,
+              -1.428
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 7,
+            "rb2_112": 13,
+            "comp_e0star_b0.00": 9,
+            "comp_pc1_b0.00": 8,
+            "comp_pc1_b0.40": 8,
+            "comp_pc1_b0.60": 8,
+            "comp_pc1_gauss1.0": 8,
+            "comp_e0star_b0.40": 9
+          }
+        },
+        {
+          "layer": 19,
+          "sigma_calibration": {
+            "emp_err_rms": 4.79303,
+            "pred_sigma_rms": 4.67308,
+            "emp_over_pred_ratio": 1.0257,
+            "normalized_err_std": 1.0251
+          },
+          "needle_diag": {
+            "b_star": 1032,
+            "w_needle": 1.25,
+            "w_median": 1.25,
+            "w_p95": 1.4375,
+            "w_needle_over_med": 1.0,
+            "raw_norm_needle_over_med": 0.9704,
+            "res_norm_needle_over_med": 0.9921,
+            "a_j_needle": 0.0215,
+            "exact_blk_score_needle": 8.6969,
+            "rb2_blk_score_needle": 8.5311,
+            "comp_blk_score_needle": 8.6191,
+            "mean_blk_score_exact": 4.3245,
+            "mean_blk_score_rb2": 4.59,
+            "mean_blk_score_comp": 4.4444,
+            "corr_relu_inflation_with_w": 0.0448,
+            "needle_head_exact_mean": [
+              34.929,
+              -4.893,
+              61.537,
+              0.48
+            ],
+            "needle_head_comp_mean": [
+              43.748,
+              -5.478,
+              50.655,
+              1.785
+            ],
+            "needle_head_rb2_mean": [
+              30.686,
+              -10.683,
+              64.159,
+              -0.07
+            ],
+            "needle_head_carrier_mean": [
+              12.181,
+              -1.826,
+              38.464,
+              -3.501
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 11,
+            "rb2_112": 19,
+            "comp_e0star_b0.00": 10,
+            "comp_pc1_b0.00": 16,
+            "comp_pc1_b0.40": 17,
+            "comp_pc1_b0.60": 16,
+            "comp_pc1_gauss1.0": 18,
+            "comp_e0star_b0.40": 10
+          }
+        },
+        {
+          "layer": 23,
+          "sigma_calibration": {
+            "emp_err_rms": 5.10208,
+            "pred_sigma_rms": 4.97865,
+            "emp_over_pred_ratio": 1.0248,
+            "normalized_err_std": 1.0215
+          },
+          "needle_diag": {
+            "b_star": 1032,
+            "w_needle": 1.1875,
+            "w_median": 1.1875,
+            "w_p95": 1.375,
+            "w_needle_over_med": 1.0,
+            "raw_norm_needle_over_med": 0.9833,
+            "res_norm_needle_over_med": 1.0199,
+            "a_j_needle": -0.0254,
+            "exact_blk_score_needle": 10.1051,
+            "rb2_blk_score_needle": 9.6029,
+            "comp_blk_score_needle": 10.1491,
+            "mean_blk_score_exact": 4.9453,
+            "mean_blk_score_rb2": 5.0998,
+            "mean_blk_score_comp": 5.0261,
+            "corr_relu_inflation_with_w": 0.01,
+            "needle_head_exact_mean": [
+              22.445,
+              57.737,
+              25.235,
+              8.91
+            ],
+            "needle_head_comp_mean": [
+              24.68,
+              58.536,
+              22.158,
+              9.449
+            ],
+            "needle_head_rb2_mean": [
+              23.953,
+              46.492,
+              32.239,
+              5.852
+            ],
+            "needle_head_carrier_mean": [
+              8.955,
+              40.392,
+              10.726,
+              -5.104
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 11,
+            "rb2_112": 19,
+            "comp_e0star_b0.00": 11,
+            "comp_pc1_b0.00": 12,
+            "comp_pc1_b0.40": 13,
+            "comp_pc1_b0.60": 13,
+            "comp_pc1_gauss1.0": 12,
+            "comp_e0star_b0.40": 11
+          }
+        },
+        {
+          "layer": 27,
+          "sigma_calibration": {
+            "emp_err_rms": 5.58727,
+            "pred_sigma_rms": 5.38034,
+            "emp_over_pred_ratio": 1.0385,
+            "normalized_err_std": 1.0373
+          },
+          "needle_diag": {
+            "b_star": 1032,
+            "w_needle": 1.25,
+            "w_median": 1.25,
+            "w_p95": 1.375,
+            "w_needle_over_med": 1.0,
+            "raw_norm_needle_over_med": 0.9881,
+            "res_norm_needle_over_med": 1.0088,
+            "a_j_needle": 0.0625,
+            "exact_blk_score_needle": 7.799,
+            "rb2_blk_score_needle": 7.8032,
+            "comp_blk_score_needle": 7.7791,
+            "mean_blk_score_exact": 4.1518,
+            "mean_blk_score_rb2": 4.3565,
+            "mean_blk_score_comp": 4.2561,
+            "corr_relu_inflation_with_w": 0.0205,
+            "needle_head_exact_mean": [
+              22.918,
+              4.196,
+              45.963,
+              14.391
+            ],
+            "needle_head_comp_mean": [
+              27.768,
+              3.821,
+              42.82,
+              11.957
+            ],
+            "needle_head_rb2_mean": [
+              19.282,
+              4.194,
+              45.897,
+              16.442
+            ],
+            "needle_head_carrier_mean": [
+              10.007,
+              1.134,
+              33.397,
+              -1.025
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 18,
+            "rb2_112": 43,
+            "comp_e0star_b0.00": 16,
+            "comp_pc1_b0.00": 20,
+            "comp_pc1_b0.40": 23,
+            "comp_pc1_b0.60": 24,
+            "comp_pc1_gauss1.0": 21,
+            "comp_e0star_b0.40": 24
+          }
+        },
+        {
+          "layer": 31,
+          "sigma_calibration": {
+            "emp_err_rms": 5.33368,
+            "pred_sigma_rms": 5.07384,
+            "emp_over_pred_ratio": 1.0512,
+            "normalized_err_std": 1.0512
+          },
+          "needle_diag": {
+            "b_star": 1032,
+            "w_needle": 1.25,
+            "w_median": 1.1875,
+            "w_p95": 1.375,
+            "w_needle_over_med": 1.0526,
+            "raw_norm_needle_over_med": 0.9653,
+            "res_norm_needle_over_med": 0.9724,
+            "a_j_needle": -0.043,
+            "exact_blk_score_needle": 7.7436,
+            "rb2_blk_score_needle": 7.8924,
+            "comp_blk_score_needle": 7.7858,
+            "mean_blk_score_exact": 4.4085,
+            "mean_blk_score_rb2": 4.6254,
+            "mean_blk_score_comp": 4.5685,
+            "corr_relu_inflation_with_w": 0.092,
+            "needle_head_exact_mean": [
+              54.583,
+              11.871,
+              4.54,
+              16.191
+            ],
+            "needle_head_comp_mean": [
+              50.403,
+              14.716,
+              9.25,
+              13.544
+            ],
+            "needle_head_rb2_mean": [
+              58.896,
+              10.251,
+              0.521,
+              16.751
+            ],
+            "needle_head_carrier_mean": [
+              38.119,
+              5.433,
+              -0.932,
+              4.067
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 18,
+            "rb2_112": 36,
+            "comp_e0star_b0.00": 44,
+            "comp_pc1_b0.00": 20,
+            "comp_pc1_b0.40": 22,
+            "comp_pc1_b0.60": 26,
+            "comp_pc1_gauss1.0": 19,
+            "comp_e0star_b0.40": 61
+          }
+        },
+        {
+          "layer": 35,
+          "sigma_calibration": {
+            "emp_err_rms": 4.16816,
+            "pred_sigma_rms": 4.10832,
+            "emp_over_pred_ratio": 1.0146,
+            "normalized_err_std": 1.0138
+          },
+          "needle_diag": {
+            "b_star": 1031,
+            "w_needle": 1.3125,
+            "w_median": 1.1875,
+            "w_p95": 1.4375,
+            "w_needle_over_med": 1.1053,
+            "raw_norm_needle_over_med": 0.9957,
+            "res_norm_needle_over_med": 0.9789,
+            "a_j_needle": -0.1562,
+            "exact_blk_score_needle": 6.3437,
+            "rb2_blk_score_needle": 5.7802,
+            "comp_blk_score_needle": 6.7456,
+            "mean_blk_score_exact": 3.7611,
+            "mean_blk_score_rb2": 3.866,
+            "mean_blk_score_comp": 3.7839,
+            "corr_relu_inflation_with_w": -0.0122,
+            "needle_head_exact_mean": [
+              23.184,
+              14.015,
+              8.662,
+              25.811
+            ],
+            "needle_head_comp_mean": [
+              31.101,
+              11.194,
+              5.758,
+              27.835
+            ],
+            "needle_head_rb2_mean": [
+              21.04,
+              18.716,
+              5.278,
+              19.514
+            ],
+            "needle_head_carrier_mean": [
+              12.716,
+              4.097,
+              -0.167,
+              24.019
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 30,
+            "rb2_112": 44,
+            "comp_e0star_b0.00": 17,
+            "comp_pc1_b0.00": 38,
+            "comp_pc1_b0.40": 44,
+            "comp_pc1_b0.60": 45,
+            "comp_pc1_gauss1.0": 43,
+            "comp_e0star_b0.40": 21
+          }
+        },
+        {
+          "layer": 39,
+          "sigma_calibration": {
+            "emp_err_rms": 4.75854,
+            "pred_sigma_rms": 4.57507,
+            "emp_over_pred_ratio": 1.0401,
+            "normalized_err_std": 1.0384
+          },
+          "needle_diag": {
+            "b_star": 1031,
+            "w_needle": 1.125,
+            "w_median": 1.1875,
+            "w_p95": 1.375,
+            "w_needle_over_med": 0.9474,
+            "raw_norm_needle_over_med": 0.9749,
+            "res_norm_needle_over_med": 0.9537,
+            "a_j_needle": 0.0859,
+            "exact_blk_score_needle": 9.4937,
+            "rb2_blk_score_needle": 10.2228,
+            "comp_blk_score_needle": 10.3319,
+            "mean_blk_score_exact": 5.5189,
+            "mean_blk_score_rb2": 5.7163,
+            "mean_blk_score_comp": 5.5779,
+            "corr_relu_inflation_with_w": 0.0444,
+            "needle_head_exact_mean": [
+              52.41,
+              39.52,
+              5.934,
+              7.947
+            ],
+            "needle_head_comp_mean": [
+              57.106,
+              44.096,
+              5.485,
+              6.911
+            ],
+            "needle_head_rb2_mean": [
+              51.782,
+              41.968,
+              4.95,
+              13.987
+            ],
+            "needle_head_carrier_mean": [
+              47.153,
+              12.361,
+              1.465,
+              3.204
+            ]
+          },
+          "needle_rank_med_by_cfg": {
+            "native_bf16": 14,
+            "rb2_112": 12,
+            "comp_e0star_b0.00": 14,
+            "comp_pc1_b0.00": 12,
+            "comp_pc1_b0.40": 12,
+            "comp_pc1_b0.60": 12,
+            "comp_pc1_gauss1.0": 12,
+            "comp_e0star_b0.40": 14
+          }
+        }
+      ]
+    }
+  ],
+  "wall_s": 361.61,
+  "lock": {
+    "wait_s": 161.0097,
+    "hold_s": 189.5743
+  },
+  "memory": {
+    "phys_footprint_gb": 13.393566,
+    "peak_phys_footprint_gb": 23.278068,
+    "maxrss_gb": 8.113684,
+    "mlx_active_gb": 0.048827,
+    "mlx_peak_gb": 22.253627,
+    "mlx_cache_gb": 0.0,
+    "swap_used_mib": 8404.69,
+    "swap_delta_mib": 0.0,
+    "swap_signed_delta_mib": -32.0,
+    "peak_phys_footprint_gib": 21.6794
+  }
+}

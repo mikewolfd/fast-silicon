@@ -1,0 +1,444 @@
+{
+  "wall_s": 1236.72,
+  "lock": {
+    "wait_s": 717.442,
+    "hold_s": 519.2777
+  },
+  "memory": {
+    "phys_footprint_gb": 8.243106,
+    "peak_phys_footprint_gb": 23.341785,
+    "maxrss_gb": 7.714226,
+    "mlx_active_gb": 2e-06,
+    "mlx_peak_gb": 22.614666,
+    "mlx_cache_gb": 0.0,
+    "swap_used_mib": 12856.25,
+    "swap_delta_mib": 2993.56,
+    "swap_signed_delta_mib": 2993.56,
+    "peak_phys_footprint_gib": 21.7387
+  },
+  "fs_yuek_token_match_audit": {
+    "n_cases": 8,
+    "4d_indices_exact_raw": "6/8",
+    "4d_indices_exact_answer": "8/8",
+    "4d_blocks_exact_raw": "4/8",
+    "4d_blocks_exact_answer": "8/8",
+    "rows": [
+      {
+        "id": "nolima_8192_00_0401",
+        "indices_exact_raw": false,
+        "indices_exact_answer": true,
+        "blocks_exact_raw": false,
+        "blocks_exact_answer": true,
+        "stock_ans": "Mandy",
+        "indices_ans": "Mandy",
+        "blocks_ans": "Mandy"
+      },
+      {
+        "id": "nolima_8192_01_0401Inv",
+        "indices_exact_raw": true,
+        "indices_exact_answer": true,
+        "blocks_exact_raw": false,
+        "blocks_exact_answer": true,
+        "stock_ans": "Megan",
+        "indices_ans": "Megan",
+        "blocks_ans": "Megan"
+      },
+      {
+        "id": "nolima_8192_02_0402",
+        "indices_exact_raw": true,
+        "indices_exact_answer": true,
+        "blocks_exact_raw": true,
+        "blocks_exact_answer": true,
+        "stock_ans": "Veronica",
+        "indices_ans": "Veronica",
+        "blocks_ans": "Veronica"
+      },
+      {
+        "id": "mqar_8192_00",
+        "indices_exact_raw": true,
+        "indices_exact_answer": true,
+        "blocks_exact_raw": true,
+        "blocks_exact_answer": true,
+        "stock_ans": "KEY-EDH5X: VAL-5C28HT\nKEY-QD2Z4: VAL",
+        "indices_ans": "KEY-EDH5X: VAL-5C28HT\nKEY-QD2Z4: VAL",
+        "blocks_ans": "KEY-EDH5X: VAL-5C28HT\nKEY-QD2Z4: VAL"
+      },
+      {
+        "id": "nolima_16384_00_0401",
+        "indices_exact_raw": false,
+        "indices_exact_answer": true,
+        "blocks_exact_raw": true,
+        "blocks_exact_answer": true,
+        "stock_ans": "Megan",
+        "indices_ans": "Megan",
+        "blocks_ans": "Megan"
+      },
+      {
+        "id": "nolima_16384_01_0401Inv",
+        "indices_exact_raw": true,
+        "indices_exact_answer": true,
+        "blocks_exact_raw": false,
+        "blocks_exact_answer": true,
+        "stock_ans": "The European Central Bank is next to where Katie",
+        "indices_ans": "The European Central Bank is next to where Katie",
+        "blocks_ans": "The European Central Bank is next to where Katie"
+      },
+      {
+        "id": "nolima_16384_02_0402",
+        "indices_exact_raw": true,
+        "indices_exact_answer": true,
+        "blocks_exact_raw": false,
+        "blocks_exact_answer": true,
+        "stock_ans": "Calvin",
+        "indices_ans": "Calvin",
+        "blocks_ans": "Calvin"
+      },
+      {
+        "id": "mqar_16384_00",
+        "indices_exact_raw": true,
+        "indices_exact_answer": true,
+        "blocks_exact_raw": true,
+        "blocks_exact_answer": true,
+        "stock_ans": "KEY-H86NY: VAL-PUATNT\nKEY-6748E: VAL-3",
+        "indices_ans": "KEY-H86NY: VAL-PUATNT\nKEY-6748E: VAL-3",
+        "blocks_ans": "KEY-H86NY: VAL-PUATNT\nKEY-6748E: VAL-3"
+      }
+    ]
+  },
+  "abba_decode_16k_tps": {
+    "target_len": 16384,
+    "actual_prompt_tokens": 16431,
+    "n_pairs": 3,
+    "n_steps": 48,
+    "fused_rb2_112_stock_sparse": {
+      "base_tps": 41.4,
+      "cand_tps": 44.06,
+      "speedup": 1.041,
+      "pair_speedups": [
+        1.041,
+        0.873,
+        1.068
+      ],
+      "base_samples": [
+        40.71,
+        46.64,
+        46.21,
+        37.87,
+        41.12,
+        41.67
+      ],
+      "cand_samples": [
+        44.28,
+        46.65,
+        42.76,
+        30.64,
+        44.6,
+        43.83
+      ]
+    },
+    "fused_comp_pc1_b025_stock_sparse": {
+      "base_tps": 42.53,
+      "cand_tps": 41.84,
+      "speedup": 0.9774,
+      "pair_speedups": [
+        1.0389,
+        0.9774,
+        0.7004
+      ],
+      "base_samples": [
+        40.44,
+        43.25,
+        43.42,
+        42.61,
+        39.7,
+        42.45
+      ],
+      "cand_samples": [
+        41.84,
+        45.1,
+        42.24,
+        41.84,
+        25.84,
+        31.69
+      ]
+    },
+    "fs_yuek_4d_indices": {
+      "base_tps": 40.13,
+      "cand_tps": 42.67,
+      "speedup": 1.037,
+      "pair_speedups": [
+        1.037,
+        1.1217,
+        1.0213
+      ],
+      "base_samples": [
+        44.24,
+        40.86,
+        39.4,
+        37.61,
+        35.36,
+        41.47
+      ],
+      "cand_samples": [
+        44.22,
+        44.03,
+        45.56,
+        40.82,
+        37.16,
+        41.3
+      ]
+    },
+    "fs_yuek_4d_blocks": {
+      "base_tps": 39.39,
+      "cand_tps": 42.51,
+      "speedup": 1.0876,
+      "pair_speedups": [
+        1.0876,
+        1.0354,
+        1.1622
+      ],
+      "base_samples": [
+        44.11,
+        41.79,
+        39.99,
+        38.8,
+        33.73,
+        37.78
+      ],
+      "cand_samples": [
+        44.88,
+        48.55,
+        42.82,
+        38.76,
+        40.91,
+        42.19
+      ]
+    },
+    "combined_rb2_112_plus_4d_blocks": {
+      "base_tps": 40.51,
+      "cand_tps": 43.81,
+      "speedup": 1.0635,
+      "pair_speedups": [
+        1.0635,
+        1.0005,
+        1.2883
+      ],
+      "base_samples": [
+        42.5,
+        41.48,
+        39.68,
+        41.34,
+        38.64,
+        29.95
+      ],
+      "cand_samples": [
+        44.16,
+        45.14,
+        42.61,
+        38.45,
+        44.89,
+        43.47
+      ]
+    },
+    "combined_comp_pc1_b025_plus_4d_blocks": {
+      "base_tps": 40.82,
+      "cand_tps": 43.48,
+      "speedup": 1.09,
+      "pair_speedups": [
+        1.213,
+        1.0462,
+        1.09
+      ],
+      "base_samples": [
+        27.27,
+        43.33,
+        40.69,
+        37.94,
+        42.2,
+        40.95
+      ],
+      "cand_samples": [
+        38.49,
+        47.14,
+        40.55,
+        41.7,
+        45.37,
+        45.25
+      ]
+    },
+    "memory_snapshot": {
+      "peak_phys_footprint_gib": 21.3829,
+      "swap_delta_mib_since_start": 1265.37,
+      "swap_delta_mib_window": 0.0,
+      "swap_signed_delta_mib_window": -288.25
+    }
+  },
+  "abba_decode_32k_tps": {
+    "target_len": 32768,
+    "actual_prompt_tokens": 32815,
+    "n_pairs": 3,
+    "n_steps": 48,
+    "fused_rb2_112_stock_sparse": {
+      "base_tps": 45.26,
+      "cand_tps": 48.11,
+      "speedup": 1.0411,
+      "pair_speedups": [
+        1.0411,
+        1.0396,
+        1.0594
+      ],
+      "base_samples": [
+        45.6,
+        48.07,
+        47.55,
+        43.74,
+        44.07,
+        44.92
+      ],
+      "cand_samples": [
+        48.19,
+        49.33,
+        49.17,
+        45.74,
+        46.24,
+        48.03
+      ]
+    },
+    "fused_comp_pc1_b025_stock_sparse": {
+      "base_tps": 40.8,
+      "cand_tps": 39.57,
+      "speedup": 0.9986,
+      "pair_speedups": [
+        0.9986,
+        0.9101,
+        1.0333
+      ],
+      "base_samples": [
+        42.9,
+        31.52,
+        39.8,
+        34.44,
+        41.8,
+        45.49
+      ],
+      "cand_samples": [
+        40.09,
+        34.23,
+        39.05,
+        28.5,
+        46.57,
+        43.62
+      ]
+    },
+    "fs_yuek_4d_indices": {
+      "base_tps": 42.36,
+      "cand_tps": 45.33,
+      "speedup": 1.0171,
+      "pair_speedups": [
+        1.0904,
+        1.0171,
+        0.9695
+      ],
+      "base_samples": [
+        45.15,
+        45.54,
+        43.33,
+        40.78,
+        41.4,
+        38.57
+      ],
+      "cand_samples": [
+        48.84,
+        50.06,
+        45.74,
+        39.81,
+        44.91,
+        32.62
+      ]
+    },
+    "fs_yuek_4d_blocks": {
+      "base_tps": 40.28,
+      "cand_tps": 41.27,
+      "speedup": 1.0254,
+      "pair_speedups": [
+        1.016,
+        1.0254,
+        1.1305
+      ],
+      "base_samples": [
+        40.64,
+        40.49,
+        40.08,
+        42.19,
+        38.47,
+        36.89
+      ],
+      "cand_samples": [
+        42.67,
+        39.76,
+        39.7,
+        44.67,
+        45.31,
+        39.88
+      ]
+    },
+    "combined_rb2_112_plus_4d_blocks": {
+      "base_tps": 33.9,
+      "cand_tps": 34.89,
+      "speedup": 1.1277,
+      "pair_speedups": [
+        0.7542,
+        1.1747,
+        1.1277
+      ],
+      "base_samples": [
+        35.39,
+        26.21,
+        32.42,
+        26.99,
+        40.06,
+        42.52
+      ],
+      "cand_samples": [
+        24.94,
+        21.52,
+        38.67,
+        31.12,
+        47.39,
+        45.73
+      ]
+    },
+    "combined_comp_pc1_b025_plus_4d_blocks": {
+      "base_tps": 41.4,
+      "cand_tps": 44.31,
+      "speedup": 1.105,
+      "pair_speedups": [
+        1.085,
+        1.105,
+        1.1372
+      ],
+      "base_samples": [
+        41.63,
+        41.16,
+        42.17,
+        41.78,
+        41.14,
+        27.14
+      ],
+      "cand_samples": [
+        47.04,
+        42.79,
+        45.46,
+        47.31,
+        43.16,
+        34.48
+      ]
+    },
+    "memory_snapshot": {
+      "peak_phys_footprint_gib": 21.7387,
+      "swap_delta_mib_since_start": 3009.56,
+      "swap_delta_mib_window": 1744.19,
+      "swap_signed_delta_mib_window": 1744.19
+    }
+  }
+}

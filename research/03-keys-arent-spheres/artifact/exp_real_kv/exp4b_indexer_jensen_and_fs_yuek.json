@@ -1,0 +1,2232 @@
+{
+  "model_id": "Qwen4-35B-A3B-oQ4e-mtp",
+  "protocol": "leak_free_split_prefill_rag",
+  "verdicts": {
+    "S3_jensen_debiased_relu_and_e0star_composed": {
+      "verdict": "PROMOTE",
+      "best_composed_arm": "fused_indexer_comp_pc1_b025_32b",
+      "best_composed_overall_retention_vs_qsa_pct": 100.0,
+      "best_composed_slice_0401_hits": "3/4",
+      "best_composed_98pct_gate_passed": true
+    },
+    "P2_single_launch_fused_32b_indexer": {
+      "verdict": "PROMOTE",
+      "rb2_112_verdict": "PROMOTE",
+      "comp_pc1_b025_standalone_verdict": "NUANCED",
+      "rb2_112_retention_vs_qsa_pct": 100.0,
+      "rb2_112_per_item_agreement": "32/32",
+      "rb2_112_slice_0401_hits": "4/4",
+      "comp_pc1_b025_retention_vs_qsa_pct": 100.0,
+      "comp_pc1_b025_slice_0401_hits": "3/4",
+      "rb2_112_16k_live_speedup_vs_native_qsa": 1.041,
+      "comp_pc1_b025_16k_live_speedup_vs_native_qsa": 0.9774,
+      "rb2_112_32k_live_speedup_vs_native_qsa": 1.0411,
+      "comp_pc1_b025_32k_live_speedup_vs_native_qsa": 0.9986,
+      "combined_rb2_plus_4d_blocks_16k_speedup": 1.0635,
+      "combined_comp_b025_plus_4d_blocks_16k_speedup": 1.09,
+      "combined_rb2_plus_4d_blocks_32k_speedup": 1.1277,
+      "combined_comp_b025_plus_4d_blocks_32k_speedup": 1.105,
+      "rb2_128k_10L_cold_speedup": 7.42,
+      "comp_128k_10L_cold_speedup": 5.8622
+    },
+    "fs_yuek_4d_zerocopy_qsa_sparse": {
+      "verdict": "PROMOTE",
+      "parity_all_passed_le_1p5e2": true,
+      "parity_max_abs_diff": 0.000244140625,
+      "retention_vs_stock_qsa_pct": 100.0,
+      "per_item_score_agreement_32case": "32/32",
+      "greedy_exact_raw_match_32case_4d_blocks": "13/32",
+      "greedy_audit_8case_4d_indices_raw": "6/8",
+      "greedy_audit_8case_4d_indices_answer": "8/8",
+      "greedy_audit_8case_4d_blocks_raw": "4/8",
+      "greedy_audit_8case_4d_blocks_answer": "8/8",
+      "live_16k_4d_indices_speedup": 1.037,
+      "live_16k_4d_blocks_speedup": 1.0876,
+      "live_32k_4d_indices_speedup": 1.0171,
+      "live_32k_4d_blocks_speedup": 1.0254
+    }
+  },
+  "stage0_forensic_probe_0401": {
+    "constants": {
+      "ALPHA_EFF_127": 0.853476,
+      "V0_DEFL128": 0.0013518,
+      "SQRT_V0_DEFL128": 0.036767,
+      "C_SIGMA_DEFL128": 0.03138
+    },
+    "live_0401_4case_summary": {
+      "native_bf16": {
+        "hits_out_of_4": 4,
+        "pass_rate_pct": 100.0,
+        "items": [
+          {
+            "case_id": "nolima_8192_00_0401",
+            "score": 1.0,
+            "output": "\nMandy<|im_start|>end<|im_start|>system\nReasoning effort is set to off.<|im_end|"
+          },
+          {
+            "case_id": "nolima_8192_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nMegan<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>"
+          },
+          {
+            "case_id": "nolima_16384_00_0401",
+            "score": 1.0,
+            "output": "\n\nMegan<|im_start|>end<|im_start|>assistant\nMegan<|im_end|>\n\nYou will answer a q"
+          },
+          {
+            "case_id": "nolima_16384_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nThe European Central Bank is next to where Katie lives.<|im_end|><|im_start|>u"
+          }
+        ]
+      },
+      "rb2_112": {
+        "hits_out_of_4": 4,
+        "pass_rate_pct": 100.0,
+        "items": [
+          {
+            "case_id": "nolima_8192_00_0401",
+            "score": 1.0,
+            "output": "\n\nMandy<|im_start|>end<|im_start|>assistant\nMandy<|im_end|>\n<|im_start|"
+          },
+          {
+            "case_id": "nolima_8192_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nMegan<|im_end|>"
+          },
+          {
+            "case_id": "nolima_16384_00_0401",
+            "score": 1.0,
+            "output": "\n\nBased on the book snippet, the character who has been to Helsinki is **Megan**"
+          },
+          {
+            "case_id": "nolima_16384_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nThe European Central Bank is next to where Katie lives. The European Central B"
+          }
+        ]
+      },
+      "defl128_mean": {
+        "hits_out_of_4": 4,
+        "pass_rate_pct": 100.0,
+        "items": [
+          {
+            "case_id": "nolima_8192_00_0401",
+            "score": 1.0,
+            "output": "\nMandy<|im_start|>system\nReasoning effort is set off.<|im_end|>\n<|im_start|>user"
+          },
+          {
+            "case_id": "nolima_8192_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nMegan<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>"
+          },
+          {
+            "case_id": "nolima_16384_00_0401",
+            "score": 1.0,
+            "output": "\n\nMegan<|im_start|>end|>\n<|im_start|>assistant\nMegan<|im_end|>\n<|"
+          },
+          {
+            "case_id": "nolima_16384_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nThe European Central Bank is next to where Katie lives. The European Central B"
+          }
+        ]
+      },
+      "defl128_e0_star": {
+        "hits_out_of_4": 3,
+        "pass_rate_pct": 75.0,
+        "items": [
+          {
+            "case_id": "nolima_8192_00_0401",
+            "score": 1.0,
+            "output": "\nMandy<|im_start|>end<|im_end|>\n<|im_start|>system\nReasoning effort is set to of"
+          },
+          {
+            "case_id": "nolima_8192_01_0401Inv",
+            "score": 0.0,
+            "output": "\n\nI cannot determine which character has been to Frankfurt based on the provided"
+          },
+          {
+            "case_id": "nolima_16384_00_0401",
+            "score": 1.0,
+            "output": "\nBased on the book snippet, the character who has been to Helsinki is **Megan**."
+          },
+          {
+            "case_id": "nolima_16384_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nThe European Central Bank is next to where Katie lives.\n\nThe European Central "
+          }
+        ]
+      },
+      "comp_pc1_b0.00": {
+        "hits_out_of_4": 0,
+        "pass_rate_pct": 0.0,
+        "items": [
+          {
+            "case_id": "nolima_8192_00_0401",
+            "score": 0.0,
+            "output": "\n\nMarcus<|im_start|><|im_end|><|im_start|>assistant\nMarcus<|im_end|><|im"
+          },
+          {
+            "case_id": "nolima_8192_01_0401Inv",
+            "score": 0.0,
+            "output": "\n\nWithnail<|im_start|>|end|>\n\n<|im_start|>assistant\nWithnail<|im_end|>"
+          },
+          {
+            "case_id": "nolima_16384_00_0401",
+            "score": 0.0,
+            "output": "\n\nBased on the book snippet, the character who has been to Helsinki is **Van** ("
+          },
+          {
+            "case_id": "nolima_16384_01_0401Inv",
+            "score": 0.0,
+            "output": "\n\nAda<|im_start|>end of thought<|im_sep|>Ada<|im_end|>\n<|im_start|>user"
+          }
+        ]
+      },
+      "comp_mean_b0.00": {
+        "hits_out_of_4": 3,
+        "pass_rate_pct": 75.0,
+        "items": [
+          {
+            "case_id": "nolima_8192_00_0401",
+            "score": 1.0,
+            "output": "\nMandy<|im_start|>end<|im_start|>system\nReasoning effort is set to off.<|im_end|"
+          },
+          {
+            "case_id": "nolima_8192_01_0401Inv",
+            "score": 0.0,
+            "output": "\n\nWithnail<|im_start|>assistant\n<think></think>\n\nWithnail<|im_end|>\n<|im_start"
+          },
+          {
+            "case_id": "nolima_16384_00_0401",
+            "score": 1.0,
+            "output": "\n\nBased on the book snippet, the character who has been to Helsinki is **Megan**"
+          },
+          {
+            "case_id": "nolima_16384_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nKatie<|im_end|>\n\nYou will answer a question based on the following book snippe"
+          }
+        ]
+      },
+      "comp_e0star_b0.00": {
+        "hits_out_of_4": 4,
+        "pass_rate_pct": 100.0,
+        "items": [
+          {
+            "case_id": "nolima_8192_00_0401",
+            "score": 1.0,
+            "output": "\nMandy<|im_start|>end<|im_sep|><|im_end|>\n<|im_start|>assistant\nM"
+          },
+          {
+            "case_id": "nolima_8192_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nMegan<|im_start|>end<|im_start|>assistant\nMegan<|im_end|>\n\n<|im_start|"
+          },
+          {
+            "case_id": "nolima_16384_00_0401",
+            "score": 1.0,
+            "output": "\n\nMegan<|im_start|>end|>\n<|im_start|>assistant\nMegan<|im_end|>\n<|"
+          },
+          {
+            "case_id": "nolima_16384_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nThe European Central Bank is next to where Katie lives.<|im_end|>\n\nThe Europea"
+          }
+        ]
+      },
+      "comp_pc1_b0.25": {
+        "hits_out_of_4": 4,
+        "pass_rate_pct": 100.0,
+        "items": [
+          {
+            "case_id": "nolima_8192_00_0401",
+            "score": 1.0,
+            "output": "\n\nMandy<|im_sep|><|im_end|>"
+          },
+          {
+            "case_id": "nolima_8192_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nMegan<|im_start|>end<|im_end|>\n<|im_start|>system\nReasoning effort is set to o"
+          },
+          {
+            "case_id": "nolima_16384_00_0401",
+            "score": 1.0,
+            "output": "\n\nBased on the book snippet, the character who has been to Helsinki is **Megan**"
+          },
+          {
+            "case_id": "nolima_16384_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nThe European Central Bank is next to where Katie lives. The European Central B"
+          }
+        ]
+      },
+      "comp_pc1_b0.40": {
+        "hits_out_of_4": 3,
+        "pass_rate_pct": 75.0,
+        "items": [
+          {
+            "case_id": "nolima_8192_00_0401",
+            "score": 1.0,
+            "output": "\nMandy<|im_start|>end<|im_start|>assistant\nMandy<|im_end|>\n<|im_start|"
+          },
+          {
+            "case_id": "nolima_8192_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nMegan<|im_end|>\n\nYou will answer a question based on the following book snippe"
+          },
+          {
+            "case_id": "nolima_16384_00_0401",
+            "score": 0.0,
+            "output": "\n\nBased on the book snippet, the character who has been to Helsinki is **Van** ("
+          },
+          {
+            "case_id": "nolima_16384_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nThe European Central Bank is next to where Katie lives.\n\nThe European Central "
+          }
+        ]
+      },
+      "comp_pc1_b0.60": {
+        "hits_out_of_4": 2,
+        "pass_rate_pct": 50.0,
+        "items": [
+          {
+            "case_id": "nolima_8192_00_0401",
+            "score": 1.0,
+            "output": "\nMandy<|im_start|>end<|im_start|>assistant\nMandy<|im_end|>user\nYou will answer a"
+          },
+          {
+            "case_id": "nolima_8192_01_0401Inv",
+            "score": 0.0,
+            "output": "\n\nWithnail<|im_end|>\n<|file_sep|><|im_start|>task_1000000"
+          },
+          {
+            "case_id": "nolima_16384_00_0401",
+            "score": 0.0,
+            "output": "\n\nVan<|im_end|><|im_start|>user\nYou will answer a question based on the followin"
+          },
+          {
+            "case_id": "nolima_16384_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nThe European Central Bank is next to where Katie lives.<|im_end|>\n\nThe Europea"
+          }
+        ]
+      },
+      "comp_pc1_b0.80": {
+        "hits_out_of_4": 3,
+        "pass_rate_pct": 75.0,
+        "items": [
+          {
+            "case_id": "nolima_8192_00_0401",
+            "score": 1.0,
+            "output": "\nMandy<|im_start|>end<|im_start|>assistant\nMandy<|im_end|>\n<|im_start|"
+          },
+          {
+            "case_id": "nolima_8192_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nMegan<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>"
+          },
+          {
+            "case_id": "nolima_16384_00_0401",
+            "score": 0.0,
+            "output": "\n\nBased on the book snippet, the character who has been to Helsinki is **Van** ("
+          },
+          {
+            "case_id": "nolima_16384_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nThe European Central Bank is next to where Katie lives.<|im_end|>"
+          }
+        ]
+      },
+      "comp_pc1_b1.00": {
+        "hits_out_of_4": 3,
+        "pass_rate_pct": 75.0,
+        "items": [
+          {
+            "case_id": "nolima_8192_00_0401",
+            "score": 1.0,
+            "output": "\nMandy<|im_end|><|im_start|>assistant\nMandy<|im_end|><|im_start|>user"
+          },
+          {
+            "case_id": "nolima_8192_01_0401Inv",
+            "score": 0.0,
+            "output": "\n\nWithnail<|im_end|>\n\nYou will answer a question based on the following book sni"
+          },
+          {
+            "case_id": "nolima_16384_00_0401",
+            "score": 1.0,
+            "output": "\n\nActually, Megan lives next to the Kiasma museum.<|im_end|>"
+          },
+          {
+            "case_id": "nolima_16384_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nThe European Central Bank is next to where Katie lives. The European Central B"
+          }
+        ]
+      },
+      "comp_pc1_gauss1.0": {
+        "hits_out_of_4": 4,
+        "pass_rate_pct": 100.0,
+        "items": [
+          {
+            "case_id": "nolima_8192_00_0401",
+            "score": 1.0,
+            "output": "\nMandy<|im_start|>end<|im_start|>system\nReasoning effort is set to off.<|im_end|"
+          },
+          {
+            "case_id": "nolima_8192_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nMegan<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>"
+          },
+          {
+            "case_id": "nolima_16384_00_0401",
+            "score": 1.0,
+            "output": "\n\nBased on the book snippet, the character who has been to Helsinki is **Megan**"
+          },
+          {
+            "case_id": "nolima_16384_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nThe European Central Bank is next to where Katie lives.<|im_end|>\n\nYou will an"
+          }
+        ]
+      },
+      "comp_e0star_b0.40": {
+        "hits_out_of_4": 3,
+        "pass_rate_pct": 75.0,
+        "items": [
+          {
+            "case_id": "nolima_8192_00_0401",
+            "score": 1.0,
+            "output": "\nMandy<|im_start|>end<|im_end|><|im_start|>system\nReasoning effort is set to off"
+          },
+          {
+            "case_id": "nolima_8192_01_0401Inv",
+            "score": 0.0,
+            "output": "\n\nThe European Central Bank<|im_end|>\n\nYou will answer a question based on the f"
+          },
+          {
+            "case_id": "nolima_16384_00_0401",
+            "score": 1.0,
+            "output": "\nMegan<|im_end|><|im_start|>human\nYou will answer a question based on the follow"
+          },
+          {
+            "case_id": "nolima_16384_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nThe European Central Bank is next to where Katie lives.<|im_end|>\n\nThe Europea"
+          }
+        ]
+      },
+      "comp_e0star_b0.60": {
+        "hits_out_of_4": 2,
+        "pass_rate_pct": 50.0,
+        "items": [
+          {
+            "case_id": "nolima_8192_00_0401",
+            "score": 0.0,
+            "output": "\nMarcus<|im_start|>end<|im_start|>assistant\nMarcus<|im_end|><|im_start|>user\n"
+          },
+          {
+            "case_id": "nolima_8192_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nMegan<|im_end|>"
+          },
+          {
+            "case_id": "nolima_16384_00_0401",
+            "score": 1.0,
+            "output": "\n\nBased on the book snippet, the character who has been to Helsinki is **Megan**"
+          },
+          {
+            "case_id": "nolima_16384_01_0401Inv",
+            "score": 0.0,
+            "output": "\n\nI don't know.<||endoftext|>"
+          }
+        ]
+      },
+      "comp_e0star_gauss1.0": {
+        "hits_out_of_4": 4,
+        "pass_rate_pct": 100.0,
+        "items": [
+          {
+            "case_id": "nolima_8192_00_0401",
+            "score": 1.0,
+            "output": "\nMandy<|im_start|>end<|im_start|>system\nReasoning effort is set to off.<|im_end|"
+          },
+          {
+            "case_id": "nolima_8192_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nMegan<|im_start|>end<|im_end|>\n<|im_start|>assistant\nMegan<|im_end|"
+          },
+          {
+            "case_id": "nolima_16384_00_0401",
+            "score": 1.0,
+            "output": "\n\nMegan<|im_start|>|im_end|><|im_start|>assistant\nMegan<|im_end|>\n<"
+          },
+          {
+            "case_id": "nolima_16384_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nThe European Central Bank is next to where Katie lives.\n\nThe European Central "
+          }
+        ]
+      },
+      "comp_pc1_exact_res_ablation": {
+        "hits_out_of_4": 4,
+        "pass_rate_pct": 100.0,
+        "items": [
+          {
+            "case_id": "nolima_8192_00_0401",
+            "score": 1.0,
+            "output": "\nMandy<|im_start|>end<|im_start|>system\nReasoning effort is set to off.<|im_end|"
+          },
+          {
+            "case_id": "nolima_8192_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nMegan<|im_start|>end`System: Reasoning effort is set to off.`<|im_start|>user`"
+          },
+          {
+            "case_id": "nolima_16384_00_0401",
+            "score": 1.0,
+            "output": "\n\nMegan<|im_start|>end<|im_start|>assistant\nMegan<|im_end|>\n\nYou will answer a q"
+          },
+          {
+            "case_id": "nolima_16384_01_0401Inv",
+            "score": 1.0,
+            "output": "\n\nThe European Central Bank is next to where Katie lives.<|im_end|><|im_start|>u"
+          }
+        ]
+      }
+    },
+    "memory": {
+      "phys_footprint_gb": 13.393566,
+      "peak_phys_footprint_gb": 23.278068,
+      "maxrss_gb": 8.113684,
+      "mlx_active_gb": 0.048827,
+      "mlx_peak_gb": 22.253627,
+      "mlx_cache_gb": 0.0,
+      "swap_used_mib": 8404.69,
+      "swap_delta_mib": 0.0,
+      "swap_signed_delta_mib": -32.0,
+      "peak_phys_footprint_gib": 21.6794
+    },
+    "full_probe_path": "exp4b_stage0_probe_0401.json"
+  },
+  "fused_indexer_metal_receipt": {
+    "parity": {
+      "odd_4107_t3_beta0.0": {
+        "rb2_112_2launch_max_abs_diff": 2.384185791015625e-07,
+        "rb2_112_1launch_max_abs_diff": 2.384185791015625e-07,
+        "composed_2launch_pt64_max_abs_diff": 2.980232238769531e-07,
+        "composed_2launch_pt128_max_abs_diff": 2.384185791015625e-07,
+        "composed_2launch_ss_max_abs_diff": 2.980232238769531e-07,
+        "composed_2launch_gauss_max_abs_diff": 3.5762786865234375e-07,
+        "composed_1launch_kt2_max_abs_diff": 3.5762786865234375e-07,
+        "composed_1launch_kt4_max_abs_diff": 3.5762786865234375e-07,
+        "composed_1launch_gauss_max_abs_diff": 3.5762786865234375e-07,
+        "passed_le_2e5": true
+      },
+      "odd_4107_t3_beta0.4": {
+        "rb2_112_2launch_max_abs_diff": 4.76837158203125e-07,
+        "rb2_112_1launch_max_abs_diff": 4.76837158203125e-07,
+        "composed_2launch_pt64_max_abs_diff": 4.76837158203125e-07,
+        "composed_2launch_pt128_max_abs_diff": 4.76837158203125e-07,
+        "composed_2launch_ss_max_abs_diff": 4.76837158203125e-07,
+        "composed_2launch_gauss_max_abs_diff": 4.76837158203125e-07,
+        "composed_1launch_kt2_max_abs_diff": 3.5762786865234375e-07,
+        "composed_1launch_kt4_max_abs_diff": 3.5762786865234375e-07,
+        "composed_1launch_gauss_max_abs_diff": 3.5762786865234375e-07,
+        "passed_le_2e5": true
+      },
+      "large_32768_t1_beta0.4": {
+        "rb2_112_2launch_max_abs_diff": 3.5762786865234375e-07,
+        "rb2_112_1launch_max_abs_diff": 2.384185791015625e-07,
+        "composed_2launch_pt64_max_abs_diff": 3.5762786865234375e-07,
+        "composed_2launch_pt128_max_abs_diff": 3.5762786865234375e-07,
+        "composed_2launch_ss_max_abs_diff": 2.384185791015625e-07,
+        "composed_2launch_gauss_max_abs_diff": 2.384185791015625e-07,
+        "composed_1launch_kt2_max_abs_diff": 4.76837158203125e-07,
+        "composed_1launch_kt4_max_abs_diff": 3.5762786865234375e-07,
+        "composed_1launch_gauss_max_abs_diff": 3.5762786865234375e-07,
+        "passed_le_2e5": true
+      },
+      "gpu_block_appender": {
+        "rb2_112_u64_exact_match_frac": 1.0,
+        "composed_u64_exact_match_frac": 1.0
+      },
+      "dynamic_state_invariance": {
+        "rolling_ring_max_abs_diff": 0.0,
+        "prefix_reuse_max_abs_diff": 0.0,
+        "passed_zero_drift": true
+      }
+    },
+    "abba_scaling_16k_128k": [
+      {
+        "seq_tokens": 16384,
+        "n_blocks": 4096,
+        "n_rotating_layers": 1,
+        "bf16_working_set_mb": 1.05,
+        "native_bf16_indexer_us": 156.263,
+        "rb2_2launch_us": 65.771,
+        "rb2_2launch_speedup": 2.4162,
+        "rb2_1launch_us": 65.482,
+        "rb2_1launch_speedup": 2.3317,
+        "comp_2launch_us": 85.768,
+        "comp_2launch_speedup": 1.8171,
+        "comp_1launch_us": 69.581,
+        "comp_1launch_speedup": 1.7136
+      },
+      {
+        "seq_tokens": 32768,
+        "n_blocks": 8192,
+        "n_rotating_layers": 1,
+        "bf16_working_set_mb": 2.1,
+        "native_bf16_indexer_us": 112.845,
+        "rb2_2launch_us": 59.755,
+        "rb2_2launch_speedup": 1.9517,
+        "rb2_1launch_us": 54.99,
+        "rb2_1launch_speedup": 2.0125,
+        "comp_2launch_us": 67.591,
+        "comp_2launch_speedup": 1.6718,
+        "comp_1launch_us": 66.422,
+        "comp_1launch_speedup": 1.7145
+      },
+      {
+        "seq_tokens": 65536,
+        "n_blocks": 16384,
+        "n_rotating_layers": 1,
+        "bf16_working_set_mb": 4.19,
+        "native_bf16_indexer_us": 159.638,
+        "rb2_2launch_us": 59.654,
+        "rb2_2launch_speedup": 2.6429,
+        "rb2_1launch_us": 58.852,
+        "rb2_1launch_speedup": 2.7673,
+        "comp_2launch_us": 71.2,
+        "comp_2launch_speedup": 2.2504,
+        "comp_1launch_us": 60.13,
+        "comp_1launch_speedup": 2.7184
+      },
+      {
+        "seq_tokens": 131072,
+        "n_blocks": 32768,
+        "n_rotating_layers": 1,
+        "bf16_working_set_mb": 8.39,
+        "native_bf16_indexer_us": 264.792,
+        "rb2_2launch_us": 60.367,
+        "rb2_2launch_speedup": 4.2498,
+        "rb2_1launch_us": 61.245,
+        "rb2_1launch_speedup": 4.2834,
+        "comp_2launch_us": 78.992,
+        "comp_2launch_speedup": 3.3899,
+        "comp_1launch_us": 69.464,
+        "comp_1launch_speedup": 3.8039
+      },
+      {
+        "seq_tokens": 131072,
+        "n_blocks": 32768,
+        "n_rotating_layers": 10,
+        "bf16_working_set_mb": 83.89,
+        "native_bf16_indexer_us": 242.046,
+        "rb2_2launch_us": 31.235,
+        "rb2_2launch_speedup": 7.7386,
+        "rb2_1launch_us": 32.618,
+        "rb2_1launch_speedup": 7.42,
+        "comp_2launch_us": 48.981,
+        "comp_2launch_speedup": 4.8184,
+        "comp_1launch_us": 42.145,
+        "comp_1launch_speedup": 5.8622
+      }
+    ],
+    "lock": {
+      "wait_s": 185.3509,
+      "hold_s": 3.3601
+    },
+    "memory": {
+      "phys_footprint_gb": 0.822248,
+      "peak_phys_footprint_gb": 0.822445,
+      "maxrss_gb": 0.480395,
+      "mlx_active_gb": 1.2e-05,
+      "mlx_peak_gb": 0.269257,
+      "mlx_cache_gb": 0.0,
+      "swap_used_mib": 8436.69,
+      "swap_delta_mib": 0.0,
+      "swap_signed_delta_mib": 0.0,
+      "peak_phys_footprint_gib": 0.766
+    }
+  },
+  "fs_yuek_parity_vs_stock_sparse": {
+    "L16384_rem0": {
+      "indices_sp4_max_abs_diff": 0.000244140625,
+      "indices_sp8_max_abs_diff": 0.000244140625,
+      "blocks_sp4_max_abs_diff": 0.000244140625,
+      "blocks_sp8_max_abs_diff": 0.000244140625,
+      "passed_le_1p5e2": true
+    },
+    "L16385_rem1": {
+      "indices_sp4_max_abs_diff": 0.000244140625,
+      "indices_sp8_max_abs_diff": 0.000244140625,
+      "blocks_sp4_max_abs_diff": 0.000244140625,
+      "blocks_sp8_max_abs_diff": 0.000244140625,
+      "passed_le_1p5e2": true
+    },
+    "L16386_rem2": {
+      "indices_sp4_max_abs_diff": 0.000244140625,
+      "indices_sp8_max_abs_diff": 0.000244140625,
+      "blocks_sp4_max_abs_diff": 0.000244140625,
+      "blocks_sp8_max_abs_diff": 0.000244140625,
+      "passed_le_1p5e2": true
+    },
+    "L16387_rem3": {
+      "indices_sp4_max_abs_diff": 0.0001220703125,
+      "indices_sp8_max_abs_diff": 0.0001220703125,
+      "blocks_sp4_max_abs_diff": 0.0001220703125,
+      "blocks_sp8_max_abs_diff": 0.0001220703125,
+      "passed_le_1p5e2": true
+    }
+  },
+  "fs_yuek_greedy_exact_token_match": {
+    "all_32_cases": "13/32",
+    "all_32_pct": 40.62,
+    "16k_16_cases": "3/16",
+    "16k_pct": 18.75
+  },
+  "n_cases": 32,
+  "case_ids": [
+    "nolima_8192_00_0401",
+    "nolima_8192_01_0401Inv",
+    "nolima_8192_02_0402",
+    "nolima_8192_03_0402Inv",
+    "nolima_8192_04_0405",
+    "nolima_8192_05_0405Inv",
+    "nolima_8192_06_0408",
+    "nolima_8192_07_0408Inv",
+    "nolima_8192_08_0409",
+    "nolima_8192_09_0409Inv",
+    "mqar_8192_00",
+    "mqar_8192_01",
+    "mqar_8192_02",
+    "mqar_8192_03",
+    "mqar_8192_04",
+    "mqar_8192_05",
+    "nolima_16384_00_0401",
+    "nolima_16384_01_0401Inv",
+    "nolima_16384_02_0402",
+    "nolima_16384_03_0402Inv",
+    "nolima_16384_04_0405",
+    "nolima_16384_05_0405Inv",
+    "nolima_16384_06_0408",
+    "nolima_16384_07_0408Inv",
+    "nolima_16384_08_0409",
+    "nolima_16384_09_0409Inv",
+    "mqar_16384_00",
+    "mqar_16384_01",
+    "mqar_16384_02",
+    "mqar_16384_03",
+    "mqar_16384_04",
+    "mqar_16384_05"
+  ],
+  "live_32case_arms": {
+    "native_qsa_bf16_indexer": {
+      "idx_mode": "native",
+      "sparse_mode": "stock",
+      "nolima_mean": 85.0,
+      "nolima_retention_vs_qsa_pct": 100.0,
+      "mqar_mean": 100.0,
+      "mqar_retention_vs_qsa_pct": 100.0,
+      "overall_mean": 90.62,
+      "overall_retention_vs_qsa_pct": 100.0,
+      "breakdown_by_suite_length": {
+        "mqar_16384": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "mqar_8192": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "nolima_16384": {
+          "n_items": 10,
+          "mean_score": 0.8
+        },
+        "nolima_8192": {
+          "n_items": 10,
+          "mean_score": 0.9
+        }
+      },
+      "retention_gate_98pct_vs_qsa": {
+        "passed": true,
+        "min_retention": 0.98,
+        "cells": {
+          "mqar_16384": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "mqar_8192": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "nolima_16384": {
+            "fp32_score": 0.8,
+            "candidate_score": 0.8,
+            "retention": 1.0,
+            "passed": true
+          },
+          "nolima_8192": {
+            "fp32_score": 0.9,
+            "candidate_score": 0.9,
+            "retention": 1.0,
+            "passed": true
+          }
+        },
+        "failed_cells": []
+      },
+      "slice_0401_hits": 4,
+      "slice_0401_items": [
+        {
+          "id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\nMandy<|im_start|>end<|im_start|>system\nReasoning effort is "
+        },
+        {
+          "id": "nolima_8192_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_start|>system\nReasoning effort is set to off.<|i"
+        },
+        {
+          "id": "nolima_16384_00_0401",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_start|>end<|im_start|>assistant\nMegan<|im_end|>\n"
+        },
+        {
+          "id": "nolima_16384_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nThe European Central Bank is next to where Katie lives.<|i"
+        }
+      ],
+      "per_item_scores": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "native_qsa_4d_zerocopy_blocks": {
+      "idx_mode": "native",
+      "sparse_mode": "4d_blocks",
+      "nolima_mean": 85.0,
+      "nolima_retention_vs_qsa_pct": 100.0,
+      "mqar_mean": 100.0,
+      "mqar_retention_vs_qsa_pct": 100.0,
+      "overall_mean": 90.62,
+      "overall_retention_vs_qsa_pct": 100.0,
+      "breakdown_by_suite_length": {
+        "mqar_16384": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "mqar_8192": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "nolima_16384": {
+          "n_items": 10,
+          "mean_score": 0.8
+        },
+        "nolima_8192": {
+          "n_items": 10,
+          "mean_score": 0.9
+        }
+      },
+      "retention_gate_98pct_vs_qsa": {
+        "passed": true,
+        "min_retention": 0.98,
+        "cells": {
+          "mqar_16384": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "mqar_8192": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "nolima_16384": {
+            "fp32_score": 0.8,
+            "candidate_score": 0.8,
+            "retention": 1.0,
+            "passed": true
+          },
+          "nolima_8192": {
+            "fp32_score": 0.9,
+            "candidate_score": 0.9,
+            "retention": 1.0,
+            "passed": true
+          }
+        },
+        "failed_cells": []
+      },
+      "slice_0401_hits": 4,
+      "slice_0401_items": [
+        {
+          "id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\nMandy<|im_start|>end<|im_end|><|im_start|>assistant\n<think>"
+        },
+        {
+          "id": "nolima_8192_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_start|>end<|im_start|>system\nReasoning effort is"
+        },
+        {
+          "id": "nolima_16384_00_0401",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_start|>end<|im_start|>assistant\nMegan<|im_end|>\n"
+        },
+        {
+          "id": "nolima_16384_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nThe European Central Bank is next to where Katie lives.<|i"
+        }
+      ],
+      "per_item_scores": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "fused_indexer_rb2_112_32b": {
+      "idx_mode": "fused_rb2_112",
+      "sparse_mode": "stock",
+      "nolima_mean": 85.0,
+      "nolima_retention_vs_qsa_pct": 100.0,
+      "mqar_mean": 100.0,
+      "mqar_retention_vs_qsa_pct": 100.0,
+      "overall_mean": 90.62,
+      "overall_retention_vs_qsa_pct": 100.0,
+      "breakdown_by_suite_length": {
+        "mqar_16384": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "mqar_8192": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "nolima_16384": {
+          "n_items": 10,
+          "mean_score": 0.8
+        },
+        "nolima_8192": {
+          "n_items": 10,
+          "mean_score": 0.9
+        }
+      },
+      "retention_gate_98pct_vs_qsa": {
+        "passed": true,
+        "min_retention": 0.98,
+        "cells": {
+          "mqar_16384": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "mqar_8192": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "nolima_16384": {
+            "fp32_score": 0.8,
+            "candidate_score": 0.8,
+            "retention": 1.0,
+            "passed": true
+          },
+          "nolima_8192": {
+            "fp32_score": 0.9,
+            "candidate_score": 0.9,
+            "retention": 1.0,
+            "passed": true
+          }
+        },
+        "failed_cells": []
+      },
+      "slice_0401_hits": 4,
+      "slice_0401_items": [
+        {
+          "id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\n\nMandy<|im_sep|><|im_end|>"
+        },
+        {
+          "id": "nolima_8192_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nThe European Central Bank is next to where Megan lives.<|i"
+        },
+        {
+          "id": "nolima_16384_00_0401",
+          "score": 1.0,
+          "output": "\n\nActually, Megan lives next to the Kiasma museum.<|im_end|>"
+        },
+        {
+          "id": "nolima_16384_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nThe European Central Bank is next to where Katie lives. Th"
+        }
+      ],
+      "per_item_scores": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "fused_indexer_comp_pc1_b025_32b": {
+      "idx_mode": "comp_pc1_b025",
+      "sparse_mode": "stock",
+      "nolima_mean": 85.0,
+      "nolima_retention_vs_qsa_pct": 100.0,
+      "mqar_mean": 100.0,
+      "mqar_retention_vs_qsa_pct": 100.0,
+      "overall_mean": 90.62,
+      "overall_retention_vs_qsa_pct": 100.0,
+      "breakdown_by_suite_length": {
+        "mqar_16384": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "mqar_8192": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "nolima_16384": {
+          "n_items": 10,
+          "mean_score": 0.8
+        },
+        "nolima_8192": {
+          "n_items": 10,
+          "mean_score": 0.9
+        }
+      },
+      "retention_gate_98pct_vs_qsa": {
+        "passed": true,
+        "min_retention": 0.98,
+        "cells": {
+          "mqar_16384": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "mqar_8192": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "nolima_16384": {
+            "fp32_score": 0.8,
+            "candidate_score": 0.8,
+            "retention": 1.0,
+            "passed": true
+          },
+          "nolima_8192": {
+            "fp32_score": 0.9,
+            "candidate_score": 0.9,
+            "retention": 1.0,
+            "passed": true
+          }
+        },
+        "failed_cells": []
+      },
+      "slice_0401_hits": 3,
+      "slice_0401_items": [
+        {
+          "id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\nMandy<|im_end|><|im_start|>user\nYou will answer a question "
+        },
+        {
+          "id": "nolima_8192_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_end|>"
+        },
+        {
+          "id": "nolima_16384_00_0401",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_end|><|im_start|>user\nYou will answer a question"
+        },
+        {
+          "id": "nolima_16384_01_0401Inv",
+          "score": 0.0,
+          "output": "\n\nI don't know.<|im_end|>\n\nYou will answer a question based "
+        }
+      ],
+      "per_item_scores": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "fused_indexer_comp_pc1_gauss1_32b": {
+      "idx_mode": "comp_pc1_gauss1",
+      "sparse_mode": "stock",
+      "nolima_mean": 70.0,
+      "nolima_retention_vs_qsa_pct": 82.35,
+      "mqar_mean": 100.0,
+      "mqar_retention_vs_qsa_pct": 100.0,
+      "overall_mean": 81.25,
+      "overall_retention_vs_qsa_pct": 89.66,
+      "breakdown_by_suite_length": {
+        "mqar_16384": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "mqar_8192": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "nolima_16384": {
+          "n_items": 10,
+          "mean_score": 0.5
+        },
+        "nolima_8192": {
+          "n_items": 10,
+          "mean_score": 0.9
+        }
+      },
+      "retention_gate_98pct_vs_qsa": {
+        "passed": false,
+        "min_retention": 0.98,
+        "cells": {
+          "mqar_16384": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "mqar_8192": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "nolima_16384": {
+            "fp32_score": 0.8,
+            "candidate_score": 0.5,
+            "retention": 0.625,
+            "passed": false
+          },
+          "nolima_8192": {
+            "fp32_score": 0.9,
+            "candidate_score": 0.9,
+            "retention": 1.0,
+            "passed": true
+          }
+        },
+        "failed_cells": [
+          "nolima_16384: retention 0.6250 < 0.98"
+        ]
+      },
+      "slice_0401_hits": 2,
+      "slice_0401_items": [
+        {
+          "id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\nMandy<|im_start|>end<|im_sep|><|im_start|>assistant\nMandy<|"
+        },
+        {
+          "id": "nolima_8192_01_0401Inv",
+          "score": 1.0,
+          "output": "\n\nMegan<|im_start|>system\nReasoning effort is set to off.<|i"
+        },
+        {
+          "id": "nolima_16384_00_0401",
+          "score": 0.0,
+          "output": "\nBased on the provided text, the character who has been to H"
+        },
+        {
+          "id": "nolima_16384_01_0401Inv",
+          "score": 0.0,
+          "output": "\n\nI don't know.<|im_end|>\n\nYou will answer a question based "
+        }
+      ],
+      "per_item_scores": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "fused_indexer_comp_e0star_b0_32b": {
+      "idx_mode": "comp_e0star_b0",
+      "sparse_mode": "stock",
+      "nolima_mean": 70.0,
+      "nolima_retention_vs_qsa_pct": 82.35,
+      "mqar_mean": 100.0,
+      "mqar_retention_vs_qsa_pct": 100.0,
+      "overall_mean": 81.25,
+      "overall_retention_vs_qsa_pct": 89.66,
+      "breakdown_by_suite_length": {
+        "mqar_16384": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "mqar_8192": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "nolima_16384": {
+          "n_items": 10,
+          "mean_score": 0.6
+        },
+        "nolima_8192": {
+          "n_items": 10,
+          "mean_score": 0.8
+        }
+      },
+      "retention_gate_98pct_vs_qsa": {
+        "passed": false,
+        "min_retention": 0.98,
+        "cells": {
+          "mqar_16384": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "mqar_8192": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "nolima_16384": {
+            "fp32_score": 0.8,
+            "candidate_score": 0.6,
+            "retention": 0.75,
+            "passed": false
+          },
+          "nolima_8192": {
+            "fp32_score": 0.9,
+            "candidate_score": 0.8,
+            "retention": 0.888889,
+            "passed": false
+          }
+        },
+        "failed_cells": [
+          "nolima_16384: retention 0.7500 < 0.98",
+          "nolima_8192: retention 0.8889 < 0.98"
+        ]
+      },
+      "slice_0401_hits": 2,
+      "slice_0401_items": [
+        {
+          "id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\nMandy<|im_start|>end<|im_start|>assistant\nMandy<|im_end|>\n<"
+        },
+        {
+          "id": "nolima_8192_01_0401Inv",
+          "score": 0.0,
+          "output": "\n\nWithnail<|im_start|>assistant\nYou will answer a question b"
+        },
+        {
+          "id": "nolima_16384_00_0401",
+          "score": 1.0,
+          "output": "\nMegan<|im_end|><|im_start|>human\nYou will answer a question"
+        },
+        {
+          "id": "nolima_16384_01_0401Inv",
+          "score": 0.0,
+          "output": "\n\nI don't know.<||endoftext|>"
+        }
+      ],
+      "per_item_scores": [
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "fused_indexer_comp_e0star_gauss1_32b": {
+      "idx_mode": "comp_e0star_gauss1",
+      "sparse_mode": "stock",
+      "nolima_mean": 75.0,
+      "nolima_retention_vs_qsa_pct": 88.24,
+      "mqar_mean": 100.0,
+      "mqar_retention_vs_qsa_pct": 100.0,
+      "overall_mean": 84.38,
+      "overall_retention_vs_qsa_pct": 93.1,
+      "breakdown_by_suite_length": {
+        "mqar_16384": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "mqar_8192": {
+          "n_items": 6,
+          "mean_score": 1.0
+        },
+        "nolima_16384": {
+          "n_items": 10,
+          "mean_score": 0.7
+        },
+        "nolima_8192": {
+          "n_items": 10,
+          "mean_score": 0.8
+        }
+      },
+      "retention_gate_98pct_vs_qsa": {
+        "passed": false,
+        "min_retention": 0.98,
+        "cells": {
+          "mqar_16384": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "mqar_8192": {
+            "fp32_score": 1.0,
+            "candidate_score": 1.0,
+            "retention": 1.0,
+            "passed": true
+          },
+          "nolima_16384": {
+            "fp32_score": 0.8,
+            "candidate_score": 0.7,
+            "retention": 0.875,
+            "passed": false
+          },
+          "nolima_8192": {
+            "fp32_score": 0.9,
+            "candidate_score": 0.8,
+            "retention": 0.888889,
+            "passed": false
+          }
+        },
+        "failed_cells": [
+          "nolima_16384: retention 0.8750 < 0.98",
+          "nolima_8192: retention 0.8889 < 0.98"
+        ]
+      },
+      "slice_0401_hits": 2,
+      "slice_0401_items": [
+        {
+          "id": "nolima_8192_00_0401",
+          "score": 1.0,
+          "output": "\nMandy<|im_start|>end<|im_end|>"
+        },
+        {
+          "id": "nolima_8192_01_0401Inv",
+          "score": 0.0,
+          "output": "\n\nWithnail<|im_start|>end<|im_start|>assistant\nWithnail<|im_"
+        },
+        {
+          "id": "nolima_16384_00_0401",
+          "score": 1.0,
+          "output": "\n\nBased on the book snippet, the character who has been to H"
+        },
+        {
+          "id": "nolima_16384_01_0401Inv",
+          "score": 0.0,
+          "output": "\n\nI don't know.<|im_end|>\n\nYou will answer a question based "
+        }
+      ],
+      "per_item_scores": [
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    }
+  },
+  "abba_decode_16k_tps": {
+    "target_len": 16384,
+    "actual_prompt_tokens": 16431,
+    "n_pairs": 3,
+    "n_steps": 48,
+    "fused_rb2_112_stock_sparse": {
+      "base_tps": 41.4,
+      "cand_tps": 44.06,
+      "speedup": 1.041,
+      "pair_speedups": [
+        1.041,
+        0.873,
+        1.068
+      ],
+      "base_samples": [
+        40.71,
+        46.64,
+        46.21,
+        37.87,
+        41.12,
+        41.67
+      ],
+      "cand_samples": [
+        44.28,
+        46.65,
+        42.76,
+        30.64,
+        44.6,
+        43.83
+      ]
+    },
+    "fused_comp_pc1_b025_stock_sparse": {
+      "base_tps": 42.53,
+      "cand_tps": 41.84,
+      "speedup": 0.9774,
+      "pair_speedups": [
+        1.0389,
+        0.9774,
+        0.7004
+      ],
+      "base_samples": [
+        40.44,
+        43.25,
+        43.42,
+        42.61,
+        39.7,
+        42.45
+      ],
+      "cand_samples": [
+        41.84,
+        45.1,
+        42.24,
+        41.84,
+        25.84,
+        31.69
+      ]
+    },
+    "fs_yuek_4d_indices": {
+      "base_tps": 40.13,
+      "cand_tps": 42.67,
+      "speedup": 1.037,
+      "pair_speedups": [
+        1.037,
+        1.1217,
+        1.0213
+      ],
+      "base_samples": [
+        44.24,
+        40.86,
+        39.4,
+        37.61,
+        35.36,
+        41.47
+      ],
+      "cand_samples": [
+        44.22,
+        44.03,
+        45.56,
+        40.82,
+        37.16,
+        41.3
+      ]
+    },
+    "fs_yuek_4d_blocks": {
+      "base_tps": 39.39,
+      "cand_tps": 42.51,
+      "speedup": 1.0876,
+      "pair_speedups": [
+        1.0876,
+        1.0354,
+        1.1622
+      ],
+      "base_samples": [
+        44.11,
+        41.79,
+        39.99,
+        38.8,
+        33.73,
+        37.78
+      ],
+      "cand_samples": [
+        44.88,
+        48.55,
+        42.82,
+        38.76,
+        40.91,
+        42.19
+      ]
+    },
+    "combined_rb2_112_plus_4d_blocks": {
+      "base_tps": 40.51,
+      "cand_tps": 43.81,
+      "speedup": 1.0635,
+      "pair_speedups": [
+        1.0635,
+        1.0005,
+        1.2883
+      ],
+      "base_samples": [
+        42.5,
+        41.48,
+        39.68,
+        41.34,
+        38.64,
+        29.95
+      ],
+      "cand_samples": [
+        44.16,
+        45.14,
+        42.61,
+        38.45,
+        44.89,
+        43.47
+      ]
+    },
+    "combined_comp_pc1_b025_plus_4d_blocks": {
+      "base_tps": 40.82,
+      "cand_tps": 43.48,
+      "speedup": 1.09,
+      "pair_speedups": [
+        1.213,
+        1.0462,
+        1.09
+      ],
+      "base_samples": [
+        27.27,
+        43.33,
+        40.69,
+        37.94,
+        42.2,
+        40.95
+      ],
+      "cand_samples": [
+        38.49,
+        47.14,
+        40.55,
+        41.7,
+        45.37,
+        45.25
+      ]
+    },
+    "memory_snapshot": {
+      "peak_phys_footprint_gib": 21.3829,
+      "swap_delta_mib_since_start": 1265.37,
+      "swap_delta_mib_window": 0.0,
+      "swap_signed_delta_mib_window": -288.25
+    }
+  },
+  "abba_decode_32k_tps": {
+    "target_len": 32768,
+    "actual_prompt_tokens": 32815,
+    "n_pairs": 3,
+    "n_steps": 48,
+    "fused_rb2_112_stock_sparse": {
+      "base_tps": 45.26,
+      "cand_tps": 48.11,
+      "speedup": 1.0411,
+      "pair_speedups": [
+        1.0411,
+        1.0396,
+        1.0594
+      ],
+      "base_samples": [
+        45.6,
+        48.07,
+        47.55,
+        43.74,
+        44.07,
+        44.92
+      ],
+      "cand_samples": [
+        48.19,
+        49.33,
+        49.17,
+        45.74,
+        46.24,
+        48.03
+      ]
+    },
+    "fused_comp_pc1_b025_stock_sparse": {
+      "base_tps": 40.8,
+      "cand_tps": 39.57,
+      "speedup": 0.9986,
+      "pair_speedups": [
+        0.9986,
+        0.9101,
+        1.0333
+      ],
+      "base_samples": [
+        42.9,
+        31.52,
+        39.8,
+        34.44,
+        41.8,
+        45.49
+      ],
+      "cand_samples": [
+        40.09,
+        34.23,
+        39.05,
+        28.5,
+        46.57,
+        43.62
+      ]
+    },
+    "fs_yuek_4d_indices": {
+      "base_tps": 42.36,
+      "cand_tps": 45.33,
+      "speedup": 1.0171,
+      "pair_speedups": [
+        1.0904,
+        1.0171,
+        0.9695
+      ],
+      "base_samples": [
+        45.15,
+        45.54,
+        43.33,
+        40.78,
+        41.4,
+        38.57
+      ],
+      "cand_samples": [
+        48.84,
+        50.06,
+        45.74,
+        39.81,
+        44.91,
+        32.62
+      ]
+    },
+    "fs_yuek_4d_blocks": {
+      "base_tps": 40.28,
+      "cand_tps": 41.27,
+      "speedup": 1.0254,
+      "pair_speedups": [
+        1.016,
+        1.0254,
+        1.1305
+      ],
+      "base_samples": [
+        40.64,
+        40.49,
+        40.08,
+        42.19,
+        38.47,
+        36.89
+      ],
+      "cand_samples": [
+        42.67,
+        39.76,
+        39.7,
+        44.67,
+        45.31,
+        39.88
+      ]
+    },
+    "combined_rb2_112_plus_4d_blocks": {
+      "base_tps": 33.9,
+      "cand_tps": 34.89,
+      "speedup": 1.1277,
+      "pair_speedups": [
+        0.7542,
+        1.1747,
+        1.1277
+      ],
+      "base_samples": [
+        35.39,
+        26.21,
+        32.42,
+        26.99,
+        40.06,
+        42.52
+      ],
+      "cand_samples": [
+        24.94,
+        21.52,
+        38.67,
+        31.12,
+        47.39,
+        45.73
+      ]
+    },
+    "combined_comp_pc1_b025_plus_4d_blocks": {
+      "base_tps": 41.4,
+      "cand_tps": 44.31,
+      "speedup": 1.105,
+      "pair_speedups": [
+        1.085,
+        1.105,
+        1.1372
+      ],
+      "base_samples": [
+        41.63,
+        41.16,
+        42.17,
+        41.78,
+        41.14,
+        27.14
+      ],
+      "cand_samples": [
+        47.04,
+        42.79,
+        45.46,
+        47.31,
+        43.16,
+        34.48
+      ]
+    },
+    "memory_snapshot": {
+      "peak_phys_footprint_gib": 21.7387,
+      "swap_delta_mib_since_start": 3009.56,
+      "swap_delta_mib_window": 1744.19,
+      "swap_signed_delta_mib_window": 1744.19
+    }
+  },
+  "wall_s": 1522.86,
+  "lock": {
+    "wait_s": 72.8021,
+    "hold_s": 1450.0573
+  },
+  "memory": {
+    "phys_footprint_gb": 5.506715,
+    "peak_phys_footprint_gb": 23.34575,
+    "maxrss_gb": 7.810253,
+    "mlx_active_gb": 4e-06,
+    "mlx_peak_gb": 22.602774,
+    "mlx_cache_gb": 0.0,
+    "swap_used_mib": 9092.81,
+    "swap_delta_mib": 704.12,
+    "swap_signed_delta_mib": 704.12,
+    "peak_phys_footprint_gib": 21.7424
+  },
+  "abba_decode_16k_tps_prior_contended": {
+    "target_len": 16384,
+    "actual_prompt_tokens": 16431,
+    "n_steps": 48,
+    "fused_rb2_112_stock_sparse": {
+      "base_tps": 38.65,
+      "cand_tps": 38.29,
+      "speedup": 0.991,
+      "base_samples": [
+        36.97,
+        39.74,
+        38.44,
+        38.87
+      ],
+      "cand_samples": [
+        37.41,
+        38.65,
+        38.16,
+        38.41
+      ]
+    },
+    "fused_comp_e0star_gauss1_stock_sparse": {
+      "base_tps": 37.67,
+      "cand_tps": 38.14,
+      "speedup": 1.0369,
+      "base_samples": [
+        38.21,
+        33.45,
+        38.28,
+        37.12
+      ],
+      "cand_samples": [
+        38.44,
+        38.38,
+        37.64,
+        37.9
+      ]
+    },
+    "fs_yuek_4d_indices": {
+      "base_tps": 35.84,
+      "cand_tps": 37.89,
+      "speedup": 1.0577,
+      "base_samples": [
+        37.17,
+        36.52,
+        35.16,
+        34.19
+      ],
+      "cand_samples": [
+        38.45,
+        38.87,
+        36.6,
+        37.33
+      ]
+    },
+    "fs_yuek_4d_blocks": {
+      "base_tps": 36.46,
+      "cand_tps": 37.68,
+      "speedup": 1.0422,
+      "base_samples": [
+        36.01,
+        36.49,
+        36.43,
+        37.13
+      ],
+      "cand_samples": [
+        37.1,
+        38.26,
+        36.93,
+        39.93
+      ]
+    },
+    "combined_rb2_112_plus_4d_blocks": {
+      "base_tps": 35.27,
+      "cand_tps": 40.16,
+      "speedup": 1.1433,
+      "base_samples": [
+        36.74,
+        36.26,
+        34.28,
+        33.0
+      ],
+      "cand_samples": [
+        41.15,
+        41.29,
+        39.16,
+        38.69
+      ]
+    },
+    "combined_comp_e0star_gauss1_plus_4d_blocks": {
+      "base_tps": 37.09,
+      "cand_tps": 41.26,
+      "speedup": 1.1293,
+      "base_samples": [
+        36.89,
+        37.28,
+        37.6,
+        34.19
+      ],
+      "cand_samples": [
+        40.63,
+        41.07,
+        41.62,
+        41.44
+      ]
+    },
+    "memory_snapshot": {
+      "peak_phys_footprint_gib": 21.6602,
+      "swap_delta_mib": 287.37
+    }
+  },
+  "abba_decode_32k_tps_prior_contended": {
+    "target_len": 32768,
+    "actual_prompt_tokens": 32815,
+    "n_steps": 48,
+    "fused_rb2_112_stock_sparse": {
+      "base_tps": 36.29,
+      "cand_tps": 35.93,
+      "speedup": 1.1238,
+      "base_samples": [
+        20.69,
+        36.18,
+        36.4,
+        36.57
+      ],
+      "cand_samples": [
+        36.62,
+        35.2,
+        35.64,
+        36.22
+      ]
+    },
+    "fused_comp_e0star_gauss1_stock_sparse": {
+      "base_tps": 25.89,
+      "cand_tps": 22.13,
+      "speedup": 0.8424,
+      "base_samples": [
+        33.78,
+        21.1,
+        22.79,
+        29.0
+      ],
+      "cand_samples": [
+        15.67,
+        17.29,
+        29.19,
+        26.96
+      ]
+    },
+    "fs_yuek_4d_indices": {
+      "base_tps": 27.86,
+      "cand_tps": 29.8,
+      "speedup": 1.0988,
+      "base_samples": [
+        27.76,
+        27.97,
+        30.16,
+        21.48
+      ],
+      "cand_samples": [
+        31.01,
+        28.59,
+        31.04,
+        27.23
+      ]
+    },
+    "fs_yuek_4d_blocks": {
+      "base_tps": 25.73,
+      "cand_tps": 33.23,
+      "speedup": 1.3072,
+      "base_samples": [
+        22.61,
+        27.39,
+        25.21,
+        26.25
+      ],
+      "cand_samples": [
+        32.8,
+        34.56,
+        31.53,
+        33.67
+      ]
+    },
+    "combined_rb2_112_plus_4d_blocks": {
+      "base_tps": 31.15,
+      "cand_tps": 31.46,
+      "speedup": 1.0093,
+      "base_samples": [
+        30.5,
+        31.8,
+        34.05,
+        27.94
+      ],
+      "cand_samples": [
+        24.16,
+        26.14,
+        36.78,
+        38.3
+      ]
+    },
+    "combined_comp_e0star_gauss1_plus_4d_blocks": {
+      "base_tps": 26.97,
+      "cand_tps": 28.34,
+      "speedup": 1.0739,
+      "base_samples": [
+        33.17,
+        18.97,
+        24.83,
+        29.12
+      ],
+      "cand_samples": [
+        38.9,
+        18.3,
+        27.34,
+        29.34
+      ]
+    },
+    "memory_snapshot": {
+      "peak_phys_footprint_gib": 21.7424,
+      "swap_delta_mib": 704.12
+    }
+  },
+  "fs_yuek_token_match_audit": {
+    "n_cases": 8,
+    "4d_indices_exact_raw": "6/8",
+    "4d_indices_exact_answer": "8/8",
+    "4d_blocks_exact_raw": "4/8",
+    "4d_blocks_exact_answer": "8/8",
+    "rows": [
+      {
+        "id": "nolima_8192_00_0401",
+        "indices_exact_raw": false,
+        "indices_exact_answer": true,
+        "blocks_exact_raw": false,
+        "blocks_exact_answer": true,
+        "stock_ans": "Mandy",
+        "indices_ans": "Mandy",
+        "blocks_ans": "Mandy"
+      },
+      {
+        "id": "nolima_8192_01_0401Inv",
+        "indices_exact_raw": true,
+        "indices_exact_answer": true,
+        "blocks_exact_raw": false,
+        "blocks_exact_answer": true,
+        "stock_ans": "Megan",
+        "indices_ans": "Megan",
+        "blocks_ans": "Megan"
+      },
+      {
+        "id": "nolima_8192_02_0402",
+        "indices_exact_raw": true,
+        "indices_exact_answer": true,
+        "blocks_exact_raw": true,
+        "blocks_exact_answer": true,
+        "stock_ans": "Veronica",
+        "indices_ans": "Veronica",
+        "blocks_ans": "Veronica"
+      },
+      {
+        "id": "mqar_8192_00",
+        "indices_exact_raw": true,
+        "indices_exact_answer": true,
+        "blocks_exact_raw": true,
+        "blocks_exact_answer": true,
+        "stock_ans": "KEY-EDH5X: VAL-5C28HT\nKEY-QD2Z4: VAL",
+        "indices_ans": "KEY-EDH5X: VAL-5C28HT\nKEY-QD2Z4: VAL",
+        "blocks_ans": "KEY-EDH5X: VAL-5C28HT\nKEY-QD2Z4: VAL"
+      },
+      {
+        "id": "nolima_16384_00_0401",
+        "indices_exact_raw": false,
+        "indices_exact_answer": true,
+        "blocks_exact_raw": true,
+        "blocks_exact_answer": true,
+        "stock_ans": "Megan",
+        "indices_ans": "Megan",
+        "blocks_ans": "Megan"
+      },
+      {
+        "id": "nolima_16384_01_0401Inv",
+        "indices_exact_raw": true,
+        "indices_exact_answer": true,
+        "blocks_exact_raw": false,
+        "blocks_exact_answer": true,
+        "stock_ans": "The European Central Bank is next to where Katie",
+        "indices_ans": "The European Central Bank is next to where Katie",
+        "blocks_ans": "The European Central Bank is next to where Katie"
+      },
+      {
+        "id": "nolima_16384_02_0402",
+        "indices_exact_raw": true,
+        "indices_exact_answer": true,
+        "blocks_exact_raw": false,
+        "blocks_exact_answer": true,
+        "stock_ans": "Calvin",
+        "indices_ans": "Calvin",
+        "blocks_ans": "Calvin"
+      },
+      {
+        "id": "mqar_16384_00",
+        "indices_exact_raw": true,
+        "indices_exact_answer": true,
+        "blocks_exact_raw": true,
+        "blocks_exact_answer": true,
+        "stock_ans": "KEY-H86NY: VAL-PUATNT\nKEY-6748E: VAL-3",
+        "indices_ans": "KEY-H86NY: VAL-PUATNT\nKEY-6748E: VAL-3",
+        "blocks_ans": "KEY-H86NY: VAL-PUATNT\nKEY-6748E: VAL-3"
+      }
+    ]
+  },
+  "clean_abba_subprocess_telemetry": {
+    "wall_s": 1236.72,
+    "lock": {
+      "wait_s": 717.442,
+      "hold_s": 519.2777
+    },
+    "memory": {
+      "phys_footprint_gb": 8.243106,
+      "peak_phys_footprint_gb": 23.341785,
+      "maxrss_gb": 7.714226,
+      "mlx_active_gb": 2e-06,
+      "mlx_peak_gb": 22.614666,
+      "mlx_cache_gb": 0.0,
+      "swap_used_mib": 12856.25,
+      "swap_delta_mib": 2993.56,
+      "swap_signed_delta_mib": 2993.56,
+      "peak_phys_footprint_gib": 21.7387
+    }
+  }
+}

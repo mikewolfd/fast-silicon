@@ -20,10 +20,10 @@ All CPU-only verification scripts in `artifact/` resolve sibling modules and out
 | `h1_fs4ihr_deflated.py` | Production MLX Metal kernels: **H1a** `KeySketchDeflated32B` ($D=128$, exact `32.0 B/key` `ulong4`) and **H1b** `Defl240-Q4-32B` / `Defl255-Q4-34B` ($D=256$ `Qwen4` QSA), with NumPy bit-exact parity, 64K quality uplift, and paired `ABBA` benchmarks | Apple Silicon GPU (`mlx`, `numpy`) |
 | `common_utils.py` | Shared FP8 E4M3FN & UFP8 E4M4 encoders/LUTs (bit-exact in IEEE FP16), Metal constant LUT emitter, exact Mezzadri Haar & Householder helpers, OS `RUSAGE_INFO_V6` + MLX memory telemetry, and paired `ABBA` harness | Shared helper |
 | `phase2_baselines.py` | Phase-2 baseline harness (`RB2-112` $D=128$, `gw_1bit_kv_attn` $D=256$ stage profiling exposing the `622.6 us` per-Q `argpartition` cliff, and M4 Pro rooflines) | Apple Silicon GPU (`mlx`, `numpy`) |
-| `benchmark_results.json` | Raw multi-seed 64K--128K receipt (Tables 8 and 10) | Saved receipt |
-| `fable_adjudication_results.json` | Raw `II-B` forensic anatomy and 5-regime 128K deflation receipt (Tables 8 and 9) | Saved receipt |
-| `fable_followup_results.json` | Raw $\kappa_{\mathcal{Q}_{112}}(127)$, exact RNG-matched Regime III $\Sigma^{-1}$ whitening, and $q_0=0.95$ receipt (Tables 9 and 10) | Saved receipt |
-| `h1a_d128.json`, `h1b_d256_quiet.json` | Raw Apple M4 Pro (`Apple9`) parity, 64K accuracy, and paired `ABBA` Metal receipts (Tables 11 and 12) | Saved receipts |
+| `benchmark_results.json` | Raw multi-seed 64K--128K receipt (Tables 7 and 9) | Saved receipt |
+| `fable_adjudication_results.json` | Raw `II-B` forensic anatomy and 5-regime 128K deflation receipt (Tables 7 and 8) | Saved receipt |
+| `fable_followup_results.json` | Raw $\kappa_{\mathcal{Q}_{112}}(127)$, exact RNG-matched Regime III $\Sigma^{-1}$ whitening, and $q_0=0.95$ receipt (Tables 8 and 9) | Saved receipt |
+| `h1a_d128.json`, `h1b_d256_quiet.json` | Raw Apple M4 Pro (`Apple9`) parity, 64K accuracy, and paired `ABBA` Metal receipts (Tables 10 and 11) | Saved receipts |
 | `phase2_fs4ihr_d128.json`, `phase2_fs4ihr_d256.json`, `receipt.json` | Phase-2 baseline receipts and canonical Track 1 promotion ledger | Saved receipts |
 
 ### B. Real-Checkpoint `Qwen3.5-4B`, `Qwen4-35B-A3B`, & `Meta-Llama-3.1-8B` Evaluation + Inline-Fused Cross-Silicon Metal (`artifact/exp_real_kv/`)
@@ -45,7 +45,12 @@ All CPU-only verification scripts in `artifact/` resolve sibling modules and out
 | `exp_real_kv/exp1_qwen35_4b.json`, `exp_real_kv/exp1_qwen4_35b.json`, `exp_real_kv/exp1_llama31_8b.json` | Raw Stage-0 real-key geometry and `16K` shootout receipts (Tables 2 and 3) | Saved receipts |
 | `exp_real_kv/exp2_qwen35_4b.json` | Raw archived single-turn dense-prefill & 3D-slice negative-control receipt (`KILL` Trap 1 & Trap 2 evidence) | Saved receipt |
 | `exp_real_kv/exp2_leakfree_qwen35_4b.json`, `exp_real_kv/exp2_leakfree_qwen4_35b.json`, `exp_real_kv/exp2_llama31_8b_leakfree.json`, `exp_real_kv/exp2_qwen4_indexer_and_k1024.json` | Raw leak-free split-prefill `NoLiMa`/`MQAR` accuracy, live `32 B/block` Indexer, empirical `k=1024`, and live `ABBA` decode `tok/s` receipts (Tables 4 and 5) | Saved receipts |
-| `exp_real_kv/exp3a_invariance.json`, `exp_real_kv/exp3b_scaling_16k_128k.json`, `exp_real_kv/exp3b_fused_carrier_scaling.json`, `exp_real_kv/exp3b_m5_apple10_receipt.json`, `exp_real_kv/exp3c_zen_margin.json` | Raw dynamic-state invariance (`0.0` drift), cross-silicon `16K--128K` zero-OOM scaling (Table 6), and `ZenMargin` receipts (Table 7) | Saved receipts |
+| `exp_real_kv/exp3a_invariance.json`, `exp_real_kv/exp3b_scaling_16k_128k.json`, `exp_real_kv/exp3b_fused_carrier_scaling.json`, `exp_real_kv/exp3b_m5_apple10_receipt.json`, `exp_real_kv/exp3c_zen_margin.json` | Raw dynamic-state invariance (`0.0` drift), cross-silicon `16K--128K` zero-OOM scaling (Table 6), and offline `ZenMargin` correlation receipts (Table 12) | Saved receipts |
+| `exp_real_kv/fused_tile_topk_metal.py`, `exp_real_kv/exp4c_fused_tile_topk_bench.py`, `exp_real_kv/stage0_tile_topk_parity.json`, `exp_real_kv/exp4c_fused_tile_topk_m4.json`, `exp_real_kv/exp4c_fused_tile_topk_m5.json` | Argpartition-free `Hist11Exact` / `Hist11Direct` Metal kernels, Stage-0 clustered-needle audit, and M4 Pro + Base M5 `16K--128K` + live `32K` `Qwen3.5-4B` receipts (Tables 5 and 6) | Apple Silicon GPU (`mlx`) & receipts |
+| `exp_real_kv/exp4a_query_weighted_e0.json` | Corollary 1.1 causal query-weighted optimal deflation axis $e_0^\star$ `8/8` real-stream shootout receipt (Table 3) | Saved receipt |
+| `exp_real_kv/fused_indexer_metal.py`, `exp_real_kv/qsa_zero_copy_gather_metal.py`, `exp_real_kv/fused_indexer_metal_receipt.json`, `exp_real_kv/exp4b_stage0_probe_0401.json`, `exp_real_kv/exp4b_indexer_jensen_and_fs_yuek.json`, `exp_real_kv/exp4b_clean_abba_16k_32k.json` | Single-launch `32 B/block` QSA Indexer + register-only Jensen-debiased `ReLU` (including the 40-pair Stage-0 $\sigma$-calibration forensic probe) + 4D zero-copy block gather Metal kernels and live `16K--32K` `Qwen4-35B` receipts (Tables 4--6) | Apple Silicon GPU (`mlx`) & receipts |
+| `exp_real_kv/fused_carrier_llama64_metal.py`, `exp_real_kv/exp4e_am7h_llama64_bench.py`, `exp_real_kv/exp4e_am7h_llama64_m5.json` | 64-pair full-RoPE `Llama-3.1` inline `spectral_split` Metal kernel and Base M5 `16K--128K` receipt (Table 6) | Apple Silicon GPU (`mlx`) & receipt |
+| `exp_real_kv/exp4d_zenmargin_wildcard.py`, `exp_real_kv/exp4d_zenmargin_accuracy_wildcard.json`, `exp_real_kv/exp4f_vpack_cone_screen.py`, `exp_real_kv/exp4f_vpack_cone_screen.json` | Honest negative-boundary harnesses & receipts: live 32-case `Llama-3.1-8B` `ZenMargin` refutation and L2-normalized dense embedding cone screen (§6) | Apple Silicon GPU / CPU & receipts |
 | `exp_real_kv/receipt.json`, `exp_real_kv/summary_tables.md` | Canonical aggregated real-checkpoint JSON receipt and human-readable Markdown summary | Saved receipts |
 
 > **Omitted Large Binary Caches:** The two intermediate NumPy dumps `zen_real_16k_qwen35_4b.npz` (`45.8 MB`) and `zen_real_16k_qwen4_35b.npz` (`57.6 MB`) are omitted from `artifact/exp_real_kv/` to keep the verification package lightweight. Re-running `exp1_geometry.py` (with `--model qwen35_4b` and `--model qwen4_35b`) regenerates both `.npz` files directly from the checkpoints for `exp3_scaling_and_invariance.py --part zen_margin`.
@@ -87,6 +92,11 @@ python3 exp3_scaling_and_invariance.py --part invariance --out exp3a_invariance_
 python3 exp3_scaling_and_invariance.py --part scaling --out exp3b_scaling_16k_128k_repro.json
 python3 exp3b_fused_carrier_scaling.py --out exp3b_fused_carrier_scaling_repro.json
 python3 exp3_scaling_and_invariance.py --part zen_margin --out exp3c_zen_margin_repro.json
+python3 exp4c_fused_tile_topk_bench.py --out exp4c_fused_tile_topk_repro.json
+python3 fused_indexer_metal.py
+python3 exp4e_am7h_llama64_bench.py --out exp4e_am7h_llama64_repro.json
+python3 exp4d_zenmargin_wildcard.py --out exp4d_zenmargin_repro.json
+python3 exp4f_vpack_cone_screen.py --out exp4f_vpack_cone_repro.json
 ```
 
 ### C. LaTeX Verification

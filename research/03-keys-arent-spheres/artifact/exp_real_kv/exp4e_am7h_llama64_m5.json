@@ -1,0 +1,213 @@
+{
+  "ticket": "fs-am7h",
+  "hardware": {
+    "device_name": "Apple M5",
+    "architecture": "applegpu_g17g",
+    "memory_bytes": 25769803776,
+    "macos_version": "27.2.1",
+    "mlx_version": "0.32.5"
+  },
+  "promoted_64pair_variant": "spectral_split",
+  "parity": {
+    "L16387_odd_full": {
+      "spectral_split": {
+        "max_abs_diff_vs_f64_trig": 1.52587890625e-05,
+        "zero_query_max_abs": 0.0,
+        "passed": true
+      },
+      "phasor_tile4": {
+        "max_abs_diff_vs_f64_trig": 1.52587890625e-05,
+        "zero_query_max_abs": 0.0,
+        "passed": true
+      },
+      "direct_sfu": {
+        "max_abs_diff_vs_f64_trig": 1.52587890625e-05,
+        "zero_query_max_abs": 0.0,
+        "passed": true
+      }
+    },
+    "L16387_odd_midslice": {
+      "spectral_split": {
+        "max_abs_diff_vs_f64_trig": 1.52587890625e-05,
+        "zero_query_max_abs": 0.0,
+        "passed": true
+      },
+      "phasor_tile4": {
+        "max_abs_diff_vs_f64_trig": 1.52587890625e-05,
+        "zero_query_max_abs": 0.0,
+        "passed": true
+      },
+      "direct_sfu": {
+        "max_abs_diff_vs_f64_trig": 1.52587890625e-05,
+        "zero_query_max_abs": 0.0,
+        "passed": true
+      }
+    },
+    "L65536": {
+      "spectral_split": {
+        "max_abs_diff_vs_f64_trig": 1.52587890625e-05,
+        "zero_query_max_abs": 0.0,
+        "passed": true
+      },
+      "phasor_tile4": {
+        "max_abs_diff_vs_f64_trig": 1.52587890625e-05,
+        "zero_query_max_abs": 0.0,
+        "passed": true
+      },
+      "direct_sfu": {
+        "max_abs_diff_vs_f64_trig": 1.52587890625e-05,
+        "zero_query_max_abs": 0.0,
+        "passed": true
+      }
+    },
+    "L131072": {
+      "spectral_split": {
+        "max_abs_diff_vs_f64_trig": 1.52587890625e-05,
+        "zero_query_max_abs": 0.0,
+        "passed": true
+      },
+      "phasor_tile4": {
+        "max_abs_diff_vs_f64_trig": 1.52587890625e-05,
+        "zero_query_max_abs": 0.0,
+        "passed": true
+      },
+      "direct_sfu": {
+        "max_abs_diff_vs_f64_trig": 1.52587890625e-05,
+        "zero_query_max_abs": 0.0,
+        "passed": true
+      }
+    },
+    "dynamic_state_invariance": {
+      "rolling_ring_gpu_max_abs_diff": 0.0,
+      "prefix_cache_spectral_split_max_abs_diff": 0.0,
+      "passed": true
+    }
+  },
+  "scaling_16k_128k": [
+    {
+      "seq_len": 16384,
+      "eliminated_rope_cs_read_mb": 8.389,
+      "bf16_sdpa_us": 580.91,
+      "defl128_us": 79.51,
+      "unfused_64p_us": 250.38,
+      "spectral_split_64p_us": 126.84,
+      "phasor_tile4_64p_us": 160.74,
+      "spectral_split_vs_bf16_x": 4.579,
+      "spectral_split_vs_bf16_pairs": [
+        4.4949,
+        4.5786,
+        4.6032
+      ],
+      "phasor_tile4_vs_bf16_x": 3.611,
+      "phasor_tile4_vs_bf16_pairs": [
+        3.4833,
+        3.7032,
+        3.6114
+      ],
+      "spectral_split_vs_unfused_x": 1.999,
+      "phasor_tile4_vs_unfused_x": 1.592,
+      "spectral_split_vs_phasor_h2h_x": 1.233,
+      "spectral_split_carrier_delta_us": 46.07,
+      "os_peak_phys_gib": 0.8791,
+      "swap_delta_mib": 0.0
+    },
+    {
+      "seq_len": 32768,
+      "eliminated_rope_cs_read_mb": 16.777,
+      "bf16_sdpa_us": 1080.1,
+      "defl128_us": 110.51,
+      "unfused_64p_us": 453.83,
+      "spectral_split_64p_us": 210.94,
+      "phasor_tile4_64p_us": 259.08,
+      "spectral_split_vs_bf16_x": 5.157,
+      "spectral_split_vs_bf16_pairs": [
+        5.1162,
+        5.2273,
+        5.1573
+      ],
+      "phasor_tile4_vs_bf16_x": 4.172,
+      "phasor_tile4_vs_bf16_pairs": [
+        4.1521,
+        4.2107,
+        4.1719
+      ],
+      "spectral_split_vs_unfused_x": 2.142,
+      "phasor_tile4_vs_unfused_x": 1.762,
+      "spectral_split_vs_phasor_h2h_x": 1.242,
+      "spectral_split_carrier_delta_us": 99.97,
+      "os_peak_phys_gib": 1.0664,
+      "swap_delta_mib": 0.0
+    },
+    {
+      "seq_len": 65536,
+      "eliminated_rope_cs_read_mb": 33.554,
+      "bf16_sdpa_us": 2257.15,
+      "defl128_us": 253.08,
+      "unfused_64p_us": 810.75,
+      "spectral_split_64p_us": 361.15,
+      "phasor_tile4_64p_us": 455.16,
+      "spectral_split_vs_bf16_x": 6.25,
+      "spectral_split_vs_bf16_pairs": [
+        6.2069,
+        6.2753,
+        6.2498
+      ],
+      "phasor_tile4_vs_bf16_x": 4.958,
+      "phasor_tile4_vs_bf16_pairs": [
+        4.9577,
+        5.0142,
+        4.9477
+      ],
+      "spectral_split_vs_unfused_x": 2.26,
+      "phasor_tile4_vs_unfused_x": 1.79,
+      "spectral_split_vs_phasor_h2h_x": 1.26,
+      "spectral_split_carrier_delta_us": 104.5,
+      "os_peak_phys_gib": 1.4931,
+      "swap_delta_mib": 0.0
+    },
+    {
+      "seq_len": 131072,
+      "eliminated_rope_cs_read_mb": 67.109,
+      "bf16_sdpa_us": 5232.51,
+      "defl128_us": 446.91,
+      "unfused_64p_us": 1529.26,
+      "spectral_split_64p_us": 645.25,
+      "phasor_tile4_64p_us": 829.07,
+      "spectral_split_vs_bf16_x": 8.116,
+      "spectral_split_vs_bf16_pairs": [
+        8.0618,
+        8.1222,
+        8.1156
+      ],
+      "phasor_tile4_vs_bf16_x": 6.328,
+      "phasor_tile4_vs_bf16_pairs": [
+        6.3276,
+        6.2974,
+        6.3637
+      ],
+      "spectral_split_vs_unfused_x": 2.371,
+      "phasor_tile4_vs_unfused_x": 1.842,
+      "spectral_split_vs_phasor_h2h_x": 1.293,
+      "spectral_split_carrier_delta_us": 197.84,
+      "os_peak_phys_gib": 2.3603,
+      "swap_delta_mib": 0.0
+    }
+  ],
+  "lock": {
+    "wait_s": 0.0,
+    "hold_s": 12.1331
+  },
+  "memory": {
+    "phys_footprint_gb": 0.921601,
+    "peak_phys_footprint_gb": 2.534311,
+    "maxrss_gb": 0.809681,
+    "mlx_active_gb": 0.0,
+    "mlx_peak_gb": 1.711567,
+    "mlx_cache_gb": 0.0,
+    "swap_used_mib": 440.81,
+    "swap_delta_mib": 0.0,
+    "swap_signed_delta_mib": 0.0,
+    "peak_phys_footprint_gib": 2.3603
+  },
+  "wall_s": 12.14
+}
