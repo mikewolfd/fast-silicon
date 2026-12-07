@@ -337,7 +337,10 @@ def test_fast_shared_lazy_exports_kv_sketch_and_qsa_indexer_32b_cpu() -> None:
         "encode_keys_defl240_32b_np",
         "hist11_exact_shortlist_defl240",
         "solve_query_weighted_e0_star",
+        "can_use_qsa_zero_copy_block_gather",
+        "can_use_qsa_zero_copy_block_gather_batched",
         "sparse_gather_sdpa_4d_metal",
+        "sparse_gather_sdpa_4d_th_qsa_blocks_batched_metal",
         "sparse_gather_sdpa_4d_th_qsa_blocks_metal",
         "splitk_reduce_metal",
     )
@@ -485,3 +488,102 @@ def test_sketch_cache_deferred_causal_chunk_invariance_and_e0star_metal() -> Non
     # Verify [S2] query-weighted e0* locked onto query-aligned dim 100
     assert c512.e0s_np is not None
     assert float(np.mean(np.abs(c512.e0s_np[:, 100]))) > 0.70
+
+
+@pytest.mark.skipif(
+    not (mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu),
+    reason="Requires Apple Silicon Metal GPU",
+)
+def test_batched_and_quantized_qsa_4d_zero_copy_gather_chaos_metal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `fs-gsl7` batched (`B=4`) `BF16`/`Q8 g64`/`Q4-QuaRot g64` 4D QSA gather under chaos padding."""
+    from fast_shared.kv_quant import get_hadamard_bank
+
+    rng = np.random.default_rng(777)
+    b_slots, cap, h_q, h_kv, d, n_blk, ratio = 4, 2400, 16, 2, 256, 512, 4
+    slot_list = [3, 1, 0, 2]
+    pad_list = [0, 7, 13, 3]
+    rem_list = [0, 1, 2, 3]
+    lens_list = [pad_list[i] + 2200 + rem_list[i] for i in range(4)]
+    tails_list = [pad_list[i] + ((lens_list[i] - pad_list[i]) // ratio) * ratio for i in range(4)]
+
+    q_mx = mx.array(rng.standard_normal((4, h_q, d)).astype(np.float32) * 0.35, dtype=mx.bfloat16)
+    k_mx = mx.array(rng.standard_normal((b_slots, cap, h_kv, d)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+    v_mx = mx.array(rng.standard_normal((b_slots, cap, h_kv, d)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+
+    blks_np = np.empty((4, n_blk), dtype=np.int32)
+    for b in range(4):
+        comp = (lens_list[b] - pad_list[b]) // ratio
+        picks = rng.choice(comp, size=n_blk, replace=False).astype(np.int32)
+        if b == 2:
+            picks[-17:] = -1
+        blks_np[b] = picks
+
+    blks_mx = mx.array(blks_np, dtype=mx.int32)
+    s_mx = mx.array(slot_list, dtype=mx.int32)
+    p_mx = mx.array(pad_list, dtype=mx.int32)
+    ts_mx = mx.array(tails_list, dtype=mx.int32)
+    kl_mx = mx.array(lens_list, dtype=mx.int32)
+
+    def _ref(q_in: mx.array, k_in: mx.array, v_in: mx.array) -> np.ndarray:
+        q_np = np.array(q_in.astype(mx.float32))  # guard: allow-fp32
+        k_np = np.array(k_in.astype(mx.float32))  # guard: allow-fp32
+        v_np = np.array(v_in.astype(mx.float32))  # guard: allow-fp32
+        out = np.zeros((4, h_q, d), dtype=np.float32)
+        gqa = h_q // h_kv
+        sc = 1.0 / math.sqrt(float(d))
+        for b in range(4):
+            s = slot_list[b]
+            pad = pad_list[b]
+            toks = []
+            for blk in blks_np[b]:
+                if int(blk) >= 0:
+                    toks.extend(range(pad + int(blk) * ratio, pad + (int(blk) + 1) * ratio))
+            toks.extend(range(tails_list[b], lens_list[b]))
+            idx = np.array(toks, dtype=np.int32)
+            for qh in range(h_q):
+                kh = qh // gqa
+                logits = (k_np[s, idx, kh, :] @ q_np[b, qh, :]) * sc
+                logits -= np.max(logits)
+                w = np.exp(logits)
+                w /= np.sum(w)
+                out[b, qh] = w @ v_np[s, idx, kh, :]
+        return out
+
+    monkeypatch.delenv("FAST_SILICON_DISABLE_ZERO_COPY_GATHER", raising=False)
+    assert ks.can_use_qsa_zero_copy_block_gather_batched(q_mx, k_mx, v_mx, blks_mx, ratio=ratio)
+    out_bf = ks.sparse_gather_sdpa_4d_th_qsa_blocks_batched_metal(
+        q_mx, k_mx, v_mx, blks_mx, s_mx, p_mx, ts_mx, kl_mx, bits=16, ratio=ratio
+    )
+    mx.eval(out_bf)  # guard: allow-eval
+    assert float(np.max(np.abs(np.array(out_bf.astype(mx.float32)) - _ref(q_mx, k_mx, v_mx)))) <= 1.5e-2  # guard: allow-fp32
+
+    k_q8 = tuple(mx.quantize(k_mx, group_size=64, bits=8))
+    v_q8 = tuple(mx.quantize(v_mx, group_size=64, bits=8))
+    assert ks.can_use_qsa_zero_copy_block_gather_batched(q_mx, k_q8, v_q8, blks_mx, ratio=ratio, group_size=64)
+    assert not ks.can_use_qsa_zero_copy_block_gather_batched(q_mx, k_q8, v_q8, blks_mx, ratio=ratio, group_size=32)
+    out_q8 = ks.sparse_gather_sdpa_4d_th_qsa_blocks_batched_metal(
+        q_mx, k_q8, v_q8, blks_mx, s_mx, p_mx, ts_mx, kl_mx, ratio=ratio
+    )
+    k_q8_dq = mx.dequantize(*k_q8, group_size=64, bits=8, dtype=mx.bfloat16)
+    v_q8_dq = mx.dequantize(*v_q8, group_size=64, bits=8, dtype=mx.bfloat16)
+    mx.eval(out_q8, k_q8_dq, v_q8_dq)  # guard: allow-eval
+    assert float(np.max(np.abs(np.array(out_q8.astype(mx.float32)) - _ref(q_mx, k_q8_dq, v_q8_dq)))) <= 1.5e-2  # guard: allow-fp32
+
+    bank = get_hadamard_bank(256)
+    k_q4 = tuple(mx.quantize(bank.transform(k_mx, inverse=False), group_size=64, bits=4))
+    v_q4 = tuple(mx.quantize(bank.transform(v_mx, inverse=False), group_size=64, bits=4))
+    assert ks.can_use_qsa_zero_copy_block_gather_batched(q_mx, k_q4, v_q4, blks_mx, ratio=ratio, group_size=64)
+    out_q4 = ks.sparse_gather_sdpa_4d_th_qsa_blocks_batched_metal(
+        q_mx, k_q4, v_q4, blks_mx, s_mx, p_mx, ts_mx, kl_mx, ratio=ratio, use_quarot=True
+    )
+    q_rot = bank.transform(q_mx, inverse=False)
+    k_q4_dq = mx.dequantize(*k_q4, group_size=64, bits=4, dtype=mx.bfloat16)
+    v_q4_dq = mx.dequantize(*v_q4, group_size=64, bits=4, dtype=mx.bfloat16)
+    mx.eval(out_q4, q_rot, k_q4_dq, v_q4_dq)  # guard: allow-eval
+    ref_q4 = np.array(bank.transform(mx.array(_ref(q_rot, k_q4_dq, v_q4_dq), dtype=mx.bfloat16), inverse=True).astype(mx.float32))  # guard: allow-fp32
+    assert float(np.max(np.abs(np.array(out_q4.astype(mx.float32)) - ref_q4))) <= 2.0e-2  # guard: allow-fp32
+
+    monkeypatch.setenv("FAST_SILICON_DISABLE_ZERO_COPY_GATHER", "1")
+    assert not ks.can_use_qsa_zero_copy_block_gather_batched(q_mx, k_mx, v_mx, blks_mx, ratio=ratio)

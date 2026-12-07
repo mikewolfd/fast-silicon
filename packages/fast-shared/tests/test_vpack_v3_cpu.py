@@ -556,3 +556,94 @@ def test_fast_shared_lazy_exports_and_retrieval_index_helpers() -> None:
     assert ms_sc.shape == (5,)
     ms_i, ms_s = search_compressed_maxsim(idx, q_toks, k=2, rerank_top_r=4, use_metal=False)
     assert int(ms_i[0]) == 2 and float(ms_s[0]) > 7.9
+
+
+@pytest.mark.parametrize("dim", [384, 512, 768, 1024])
+def test_gw1b_4bq_rabitq_zero_rebuild_parity_and_recall_lift(dim: int) -> None:
+    """Verify `fs-moi3` 4-bit RaBitQ asymmetric query scorer matches CPU/Metal and lifts recall with zero rebuild."""
+    from fast_shared.vpack_compressed import (
+        gw1b_4bq_dense_score_metal,
+        gw1b_4bq_score_dense_cpu,
+        pack_sign_bits_u32,
+        quantize_query_4bit_planes_cpu,
+        quantize_query_4bit_planes_mlx,
+    )
+
+    assert fast_shared.gw1b_4bq_score_dense_cpu is gw1b_4bq_score_dense_cpu
+    assert fast_shared.gw1b_4bq_dense_score_metal is gw1b_4bq_dense_score_metal
+    assert fast_shared.quantize_query_4bit_planes_cpu is quantize_query_4bit_planes_cpu
+    assert fast_shared.quantize_query_4bit_planes_mlx is quantize_query_4bit_planes_mlx
+
+    docs, queries = _make_anisotropic_dense(512, dim, n_queries=32, seed=404 + dim)
+    exact_gt = (queries @ docs.T).astype(np.float32)
+
+    idx = CompressedVPackIndex.build(docs, codec="gw1b_fwht", include_rerank_fp16=True, use_metal=False)
+    # Zero-rebuild comparison: identical on-disk codes_u32 & norms_f16 scored with 1bQ vs 4bQ
+    sc_1b = idx.score_dense(queries, use_metal=False, query_bits=1)
+    sc_4b = idx.score_dense(queries, use_metal=False, query_bits=4)
+    sc_def = idx.score_dense(queries, use_metal=False)
+    assert np.array_equal(sc_def, sc_4b)
+
+    corr_1b = float(np.mean([np.corrcoef(exact_gt[q], sc_1b[q])[0, 1] for q in range(queries.shape[0])]))
+    corr_4b = float(np.mean([np.corrcoef(exact_gt[q], sc_4b[q])[0, 1] for q in range(queries.shape[0])]))
+    raw_1b, _, rr_1b, _ = _recall_ndcg_at_k(sc_1b, exact_gt, k=10, rerank_top_r=64)
+    raw_4b, _, rr_4b, _ = _recall_ndcg_at_k(sc_4b, exact_gt, k=10, rerank_top_r=64)
+    assert (1.0 - corr_4b) < 0.65 * (1.0 - corr_1b), (
+        f"Expected 4bQ to cut residual corr error >35% at D={dim}: 4b={corr_4b:.4f}, 1b={corr_1b:.4f}"
+    )
+    assert raw_4b >= raw_1b and rr_4b >= rr_1b
+
+    with pytest.raises(ValueError, match="query_bits"):
+        idx.score_dense(queries, use_metal=False, query_bits=2)
+
+    # Adversarial zero-doc, zero-query, odd N, and empty-N checks
+    rng = np.random.default_rng(707 + dim)
+    d_adv = l2_normalize_f32(rng.standard_normal((257, dim)).astype(np.float32))
+    d_adv[0] = 0.0
+    q_adv = l2_normalize_f32(rng.standard_normal((3, dim)).astype(np.float32))
+    q_adv[1] = 0.0
+    mu = d_adv.mean(axis=0).astype(np.float32)
+    xc, qc = d_adv - mu[None, :], q_adv - mu[None, :]
+    d_rn = np.linalg.norm(xc, axis=1).astype(np.float16)
+    q_rn = np.linalg.norm(qc, axis=1).astype(np.float32)
+    q_const = (1.0 - 0.5 * q_rn * q_rn).astype(np.float32)
+    d_bits = pack_sign_bits_u32(fwht128x2(xc))
+    q_rot = fwht128x2(qc)
+    q_planes, q_delta = quantize_query_4bit_planes_cpu(q_rot)
+    ref_cpu = gw1b_4bq_score_dense_cpu(q_planes, q_delta, q_const, d_bits, d_rn, dim)
+    assert ref_cpu.shape == (3, 257) and np.all(np.isfinite(ref_cpu))
+
+    # Empty N=0
+    empty_cpu = gw1b_4bq_score_dense_cpu(
+        q_planes, q_delta, q_const, np.empty((0, dim // 32), dtype=np.uint32), np.empty((0,), dtype=np.float16), dim
+    )
+    assert empty_cpu.shape == (3, 0)
+
+    if metal_available():
+        import mlx.core as mx  # noqa: PLC0415
+
+        q_planes_mx, q_delta_mx = quantize_query_4bit_planes_mlx(mx.array(q_rot, dtype=mx.float32))  # guard: allow-fp32
+        mx.eval(q_planes_mx, q_delta_mx)  # guard: allow-eval
+        assert np.array_equal(np.array(q_planes_mx), q_planes)
+        assert float(np.max(np.abs(np.array(q_delta_mx) - q_delta))) <= 1e-6
+
+        d_bits_mx = mx.array(d_bits, dtype=mx.uint32)
+        d_rn_mx = mx.array(d_rn, dtype=mx.float16)
+        for qi in range(3):
+            got = gw1b_4bq_dense_score_metal(
+                q_planes_mx[qi : qi + 1],
+                q_delta_mx[qi : qi + 1],
+                mx.array([float(q_const[qi])], dtype=mx.float32),  # guard: allow-fp32
+                d_bits_mx,
+                d_rn_mx,
+                dim,
+            )
+            mx.eval(got)  # guard: allow-eval
+            max_diff = float(np.max(np.abs(np.array(got) - ref_cpu[qi])))
+            assert max_diff <= 1e-4, f"4bQ Metal vs CPU diff {max_diff:.3e} at D={dim}"
+
+        # End-to-end index score_dense Metal vs CPU parity for BOTH query_bits=4 and query_bits=1
+        for qb in (4, 1):
+            m_sc = idx.score_dense(queries[:4], use_metal=True, query_bits=qb)
+            c_sc = idx.score_dense(queries[:4], use_metal=False, query_bits=qb)
+            assert float(np.max(np.abs(m_sc - c_sc))) <= PARITY_TOL

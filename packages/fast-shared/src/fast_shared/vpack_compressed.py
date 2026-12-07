@@ -721,6 +721,102 @@ def prepare_queries_cpu(
     return q_rot, q_bits, q_norm, q_const
 
 
+def quantize_query_4bit_planes_cpu(q_rot: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Pack `[Q, D]` (or `[D]`) rotated query into 4 unsigned RaBitQ bitplanes `[Q, 4, D//32]` + `delta` `[Q]`.
+
+    Uses the odd symmetric 4-bit grid `{-15, -13, ..., +13, +15}` via `k_idx in 0..15` (`2*k_idx - 15`)
+    so the asymmetric inner product over existing `.vpack v3` `gw1b_fwht` 1-bit `d_bits` requires
+    zero index rebuild, zero extra disk/DRAM bytes, and zero trigonometric calls (`fs-moi3`).
+    """
+    q = np.asarray(q_rot, dtype=np.float32)
+    if q.ndim == 1:
+        q = q[None, :]
+    n_q, d = int(q.shape[0]), validate_v3_dim(int(q.shape[1]))
+    n_words = d // 32
+    if n_q == 0:
+        return np.empty((0, 4, n_words), dtype=np.uint32), np.empty((0,), dtype=np.float32)
+    q_max = np.max(np.abs(q), axis=-1)
+    delta = np.where(q_max >= np.float32(1e-12), q_max / np.float32(15.0), np.float32(0.0)).astype(np.float32)
+    safe_delta = np.maximum(delta[:, None], np.float32(1e-12))
+    k_idx = np.where(
+        delta[:, None] > np.float32(0.0),
+        np.clip(np.floor((q / safe_delta + np.float32(15.0)) * np.float32(0.5) + np.float32(0.5)), 0.0, 15.0),
+        0.0,
+    ).astype(np.uint32)
+    shifts = np.arange(32, dtype=np.uint32)
+    planes = np.empty((n_q, 4, n_words), dtype=np.uint32)
+    k_blk = k_idx.reshape(n_q, n_words, 32)
+    for bp in range(4):
+        bits = (k_blk >> np.uint32(bp)) & np.uint32(1)
+        planes[:, bp, :] = np.sum(bits << shifts, axis=-1, dtype=np.uint32)
+    return np.ascontiguousarray(planes, dtype=np.uint32), np.ascontiguousarray(delta, dtype=np.float32)
+
+
+def quantize_query_4bit_planes_mlx(q_rot: Any) -> tuple[Any, Any]:
+    """MLX GPU counterpart of `quantize_query_4bit_planes_cpu` (`[Q, 4, D//32]` uint32, `[Q]` float32)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    q = q_rot[None, :] if q_rot.ndim == 1 else q_rot
+    n_q, d = int(q.shape[0]), validate_v3_dim(int(q.shape[1]))
+    n_words = d // 32
+    if n_q == 0:
+        return (
+            mx.zeros((0, 4, n_words), dtype=mx.uint32),
+            mx.zeros((0,), dtype=mx.float32),  # guard: allow-fp32
+        )
+    q_f = q.astype(mx.float32)  # guard: allow-fp32
+    q_max = mx.max(mx.abs(q_f), axis=-1)
+    delta = mx.where(q_max >= 1e-12, q_max / 15.0, 0.0).astype(mx.float32)  # guard: allow-fp32
+    safe_delta = mx.maximum(delta[:, None], 1e-12)
+    scaled = mx.floor((q_f / safe_delta + 15.0) * 0.5 + 0.5)
+    k_idx = mx.where(delta[:, None] > 0.0, mx.clip(scaled, 0.0, 15.0), 0.0).astype(mx.uint32)
+    k_blk = k_idx.reshape(n_q, n_words, 32)
+    shifts = mx.arange(32, dtype=mx.uint32)
+    one_u32 = mx.array(1, dtype=mx.uint32)
+    planes = mx.stack(
+        [mx.sum(((k_blk >> bp) & one_u32) << shifts, axis=-1) for bp in range(4)],
+        axis=1,
+    ).astype(mx.uint32)
+    return mx.contiguous(planes), mx.contiguous(delta)
+
+
+def gw1b_4bq_score_dense_cpu(
+    q_planes_u32: np.ndarray,
+    q_delta: np.ndarray,
+    q_const: np.ndarray,
+    d_bits: np.ndarray,
+    d_norms_f16: np.ndarray,
+    dim: int,
+) -> np.ndarray:
+    """Zero-rebuild 4-bit RaBitQ asymmetric query CPU scorer over existing `gw1b_fwht` `d_bits` (`[Q, N]` float32)."""
+    q_n = int(q_planes_u32.shape[0])
+    n_docs = int(d_bits.shape[0])
+    if q_n == 0 or n_docs == 0:
+        return np.empty((q_n, n_docs), dtype=np.float32)
+    d_valid = validate_v3_dim(dim)
+    n_bytes = d_valid // 8
+    scale_c = np.float32(math.sqrt(math.pi / 2.0) / math.sqrt(float(d_valid)))
+    d_rn = d_norms_f16.astype(np.float32)
+    half_rd2 = np.float32(0.5) * d_rn * d_rn
+    bitwise_count = getattr(np, "bitwise_count", None)
+    d_bytes = None if bitwise_count is not None else np.ascontiguousarray(d_bits).view(np.uint8).reshape(n_docs, n_bytes)
+
+    scores = np.empty((q_n, n_docs), dtype=np.float32)
+    for qi in range(q_n):
+        acc = np.zeros((n_docs,), dtype=np.int32)
+        for bp in range(4):
+            if bitwise_count is not None:
+                ham = np.sum(bitwise_count(np.bitwise_xor(d_bits, q_planes_u32[qi, bp : bp + 1])), axis=-1, dtype=np.int32)
+            else:
+                assert d_bytes is not None
+                qb = np.ascontiguousarray(q_planes_u32[qi, bp]).view(np.uint8)
+                ham = np.sum(_POPCOUNT_U8[np.bitwise_xor(d_bytes, qb[None, :])], axis=-1, dtype=np.int32)
+            acc += (1 << bp) * (d_valid - 2 * ham)
+        est_ip = (scale_c * np.float32(q_delta[qi])) * acc.astype(np.float32) * d_rn
+        scores[qi] = np.float32(q_const[qi]) + est_ip - half_rd2
+    return scores
+
+
 def gw1b_score_dense_cpu(
     q_bits: np.ndarray,
     q_norm: np.ndarray,
@@ -1014,6 +1110,112 @@ def q_center_fwht_pack_metal(q_f32: Any, mu_f32: Any, r1_f32: Any, r2_f32: Any) 
         threadgroup=(256, 1, 1),
     )
     return q_c_rot, q_bits, q_norm, q_const
+
+
+@lru_cache(maxsize=16)
+def _build_gw1b_4bq_dense_kernel(dim: int, batch_iters: int = 16) -> tuple[Any, int]:
+    """Single-launch Metal 4-bit RaBitQ asymmetric query scorer over existing `gw1b_fwht` `d_bits` (`fs-moi3`)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    d_valid = validate_v3_dim(dim)
+    n_words = d_valid // 32
+    lanes = 8 if (n_words % 8 == 0) else 4
+    iters_k = n_words // lanes
+    vecs_per_sg = 32 // lanes
+    vecs_per_tg_iter = 4 * vecs_per_sg
+    scale_c = math.sqrt(math.pi / 2.0) / math.sqrt(float(d_valid))
+
+    src = f"""
+    constexpr uint DIM = {d_valid}u;
+    constexpr uint N_WORDS = {n_words}u;
+    constexpr uint LANES = {lanes}u;
+    constexpr uint ITERS_K = {iters_k}u;
+    constexpr uint VECS_PER_SG = {vecs_per_sg}u;
+    constexpr uint VECS_PER_TG_ITER = {vecs_per_tg_iter}u;
+    constexpr uint BATCH_ITERS = {batch_iters}u;
+    constexpr float SCALE_C = {scale_c:.10e}f;
+
+    const uint N = (uint)d_norms_shape[0];
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sub_v = lane / LANES;
+    const uint lane_k = lane % LANES;
+
+    // 4 query bitplanes in threadgroup SRAM (512 B at D=1024; zero extra DRAM traffic on docs)
+    threadgroup uint q_sh[4u * N_WORDS];
+    for (uint i = tid; i < 4u * N_WORDS; i += 128u) {{
+        q_sh[i] = q_planes[i];
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float q_sc = q_delta[0] * SCALE_C;
+    const float q_c = q_const[0];
+    const uint tg_base = threadgroup_position_in_grid.x * (VECS_PER_TG_ITER * BATCH_ITERS);
+
+    for (uint bi = 0u; bi < BATCH_ITERS; ++bi) {{
+        const uint n = tg_base + bi * VECS_PER_TG_ITER + sg * VECS_PER_SG + sub_v;
+        if (n >= N) break;
+
+        const device uint* row = d_bits + (size_t)n * N_WORDS;
+        uint h0 = 0u, h1 = 0u, h2 = 0u, h3 = 0u;
+        #pragma unroll(4)
+        for (uint it = 0u; it < ITERS_K; ++it) {{
+            const uint wi = lane_k + it * LANES;
+            const uint w = row[wi];
+            h0 += popcount(q_sh[0u * N_WORDS + wi] ^ w);
+            h1 += popcount(q_sh[1u * N_WORDS + wi] ^ w);
+            h2 += popcount(q_sh[2u * N_WORDS + wi] ^ w);
+            h3 += popcount(q_sh[3u * N_WORDS + wi] ^ w);
+        }}
+        h0 = subwarp_sum_u32<LANES>(h0);
+        h1 = subwarp_sum_u32<LANES>(h1);
+        h2 = subwarp_sum_u32<LANES>(h2);
+        h3 = subwarp_sum_u32<LANES>(h3);
+        if (lane_k == 0u) {{
+            int acc = (int(DIM) - 2 * int(h0))
+                    + 2 * (int(DIM) - 2 * int(h1))
+                    + 4 * (int(DIM) - 2 * int(h2))
+                    + 8 * (int(DIM) - 2 * int(h3));
+            float rd = float(d_norms[n]);
+            scores[n] = q_c + fma(q_sc * rd, float(acc), -0.5f * rd * rd);
+        }}
+    }}
+    """
+    kern = mx.fast.metal_kernel(
+        name=f"vpack_v3_gw1b_4bq_dense_d{d_valid}_b{batch_iters}",
+        input_names=["q_planes", "q_delta", "q_const", "d_bits", "d_norms"],
+        output_names=["scores"],
+        header=_METAL_COMMON_HEADER,
+        source=src,
+    )
+    return kern, vecs_per_tg_iter * batch_iters
+
+
+def gw1b_4bq_dense_score_metal(
+    q_planes: Any,
+    q_delta: Any,
+    q_const: Any,
+    d_bits: Any,
+    d_norms_f16: Any,
+    dim: int,
+) -> Any:
+    """Metal zero-rebuild 4-bit RaBitQ `gw1b_fwht` Dense scorer -> `[N]` float32 (`fs-moi3`)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    n_vecs = int(d_norms_f16.shape[0])
+    if n_vecs == 0:
+        return mx.zeros((0,), dtype=mx.float32)  # guard: allow-fp32
+    kern, vecs_per_tg = _build_gw1b_4bq_dense_kernel(dim)
+    n_tg = (n_vecs + vecs_per_tg - 1) // vecs_per_tg
+    (scores,) = kern(  # guard: allow-fp32
+        inputs=[q_planes.reshape(-1), q_delta.reshape(-1), q_const.reshape(-1), d_bits, d_norms_f16],
+        output_shapes=[(n_vecs,)],
+        output_dtypes=[mx.float32],
+        grid=(n_tg * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+    )
+    return scores
 
 
 @lru_cache(maxsize=16)
@@ -1974,8 +2176,16 @@ class CompressedVPackIndex:
         query_vecs: np.ndarray,
         *,
         use_metal: bool | None = None,
+        query_bits: int = 4,
     ) -> np.ndarray:
-        """Compute Stage-1 compressed Dense similarity scores `[Q, N]` (`[N]` if 1D query)."""
+        """Compute Stage-1 compressed Dense similarity scores `[Q, N]` (`[N]` if 1D query).
+
+        For `gw1b_fwht`, `query_bits=4` (default, `fs-moi3`) applies zero-rebuild 4-bit RaBitQ
+        asymmetric query scoring over existing on-disk 1-bit `d_bits` (`2x-5.3x` smaller rerank
+        budget at `~1.00x` Stage-1 time), while `query_bits=1` selects the legacy 1-bit symmetric scorer.
+        """
+        if query_bits not in (1, 4):
+            raise ValueError(f"query_bits must be 1 or 4, got {query_bits!r}")
         q2, was_1d = self._normalize_queries(query_vecs)
         q_n = int(q2.shape[0])
         n_vecs = self.num_vectors
@@ -1990,17 +2200,31 @@ class CompressedVPackIndex:
             q_rot, q_bits, q_norm, q_const = q_center_fwht_pack_metal(
                 q_mx, bufs["mu"], bufs["r1"], bufs["r2"]
             )
+            q_planes = q_delta = None
+            if self.codec == "gw1b_fwht" and query_bits == 4:
+                q_planes, q_delta = quantize_query_4bit_planes_mlx(q_rot)
             out = np.empty((q_n, n_vecs), dtype=np.float32)
             for qi in range(q_n):
                 if self.codec == "gw1b_fwht":
-                    sc_mx = gw1b_dense_score_metal(
-                        q_bits[qi : qi + 1],
-                        q_norm[qi : qi + 1],
-                        q_const[qi : qi + 1],
-                        bufs["codes"],
-                        bufs["norms"],
-                        self.dim,
-                    )
+                    if query_bits == 4:
+                        assert q_planes is not None and q_delta is not None
+                        sc_mx = gw1b_4bq_dense_score_metal(
+                            q_planes[qi : qi + 1],
+                            q_delta[qi : qi + 1],
+                            q_const[qi : qi + 1],
+                            bufs["codes"],
+                            bufs["norms"],
+                            self.dim,
+                        )
+                    else:
+                        sc_mx = gw1b_dense_score_metal(
+                            q_bits[qi : qi + 1],
+                            q_norm[qi : qi + 1],
+                            q_const[qi : qi + 1],
+                            bufs["codes"],
+                            bufs["norms"],
+                            self.dim,
+                        )
                 elif self.codec == "pq4d_c16":
                     sc_mx = pq4d_c16_dense_score_metal(
                         q_rot[qi : qi + 1],
@@ -2025,7 +2249,13 @@ class CompressedVPackIndex:
         )
         if self.codec == "gw1b_fwht":
             assert self.norms_f16 is not None
-            out = gw1b_score_dense_cpu(q_bits, q_norm, q_const, self.codes_u32, self.norms_f16, self.dim)
+            if query_bits == 4:
+                q_planes, q_delta = quantize_query_4bit_planes_cpu(q_rot)
+                out = gw1b_4bq_score_dense_cpu(
+                    q_planes, q_delta, q_const, self.codes_u32, self.norms_f16, self.dim
+                )
+            else:
+                out = gw1b_score_dense_cpu(q_bits, q_norm, q_const, self.codes_u32, self.norms_f16, self.dim)
         elif self.codec == "pq4d_c16":
             assert self.codebook_f32 is not None
             out = pq4d_c16_score_dense_cpu(q_rot, q_const, self.codebook_f32, self.codes_u32)
@@ -2111,10 +2341,14 @@ class CompressedVPackIndex:
                 out[qi] = np.array(sc_mx, dtype=np.float32)
             return out[0] if was_2d else out
 
-        # CPU fallback (covers all 3 codecs including `e8_2b`)
+        # CPU fallback (covers all 3 codecs including `e8_2b`; match Metal `gw1b_maxsim_score_metal` 1bQ)
         out = np.empty((n_q, n_docs), dtype=np.float32)
         for qi in range(n_q):
-            tok_scores = self.score_dense(q_normed[qi], use_metal=use_metal if self.codec == "e8_2b" else False)
+            tok_scores = self.score_dense(
+                q_normed[qi],
+                use_metal=use_metal if self.codec == "e8_2b" else False,
+                query_bits=1 if self.codec == "gw1b_fwht" else 4,
+            )
             out[qi] = maxsim_aggregate_cpu(tok_scores, offs)
         return out[0] if was_2d else out
 
@@ -2126,6 +2360,7 @@ class CompressedVPackIndex:
         rerank_top_r: int = DEFAULT_DENSE_RERANK_TOP_R,
         rerank_fp16: np.ndarray | None = None,
         use_metal: bool | None = None,
+        query_bits: int = 4,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Search Dense index returning `(top_k_indices [Q, k], top_k_scores [Q, k])`."""
         if k <= 0:
@@ -2142,7 +2377,7 @@ class CompressedVPackIndex:
         eff_r = min(max(eff_k, int(rerank_top_r)), n_vecs)
         rr_store = rerank_fp16 if rerank_fp16 is not None else self.rerank_fp16
 
-        stage1 = self.score_dense(q2, use_metal=use_metal)
+        stage1 = self.score_dense(q2, use_metal=use_metal, query_bits=query_bits)
         out_idx = np.full((q_n, k), -1, dtype=np.int32)
         out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
         all_ids = np.arange(n_vecs, dtype=np.int32)
@@ -2811,6 +3046,8 @@ __all__ = [
     "fwht128x2",
     "fwht128x2_inverse",
     "fwht128x2_mlx",
+    "gw1b_4bq_dense_score_metal",
+    "gw1b_4bq_score_dense_cpu",
     "gw1b_dense_score_metal",
     "gw1b_maxsim_score_metal",
     "gw1b_score_dense_cpu",
@@ -2828,6 +3065,8 @@ __all__ = [
     "pq4d_c16_score_dense_cpu",
     "prepare_queries_cpu",
     "q_center_fwht_pack_metal",
+    "quantize_query_4bit_planes_cpu",
+    "quantize_query_4bit_planes_mlx",
     "rerank_dense_fp16_metal",
     "rerank_maxsim_fp16_metal",
     "unpack_e8_2b_codes_np",

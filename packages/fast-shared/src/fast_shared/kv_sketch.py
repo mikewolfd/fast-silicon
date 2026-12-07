@@ -356,6 +356,60 @@ def can_use_qsa_zero_copy_block_gather(
     return True
 
 
+def can_use_qsa_zero_copy_block_gather_batched(
+    q_4d_or_3d: mx.array,
+    k_bank: mx.array | tuple[mx.array, mx.array, mx.array],
+    v_bank: mx.array | tuple[mx.array, mx.array, mx.array],
+    blocks: mx.array,
+    *,
+    ratio: int = 4,
+    group_size: int = 64,
+) -> bool:
+    """Runtime guard for batched (`B >= 1`) & quantized (`BF16`/`Q8 g64`/`Q4 g64`) 4D QSA gather (`fs-gsl7`)."""
+    if zero_copy_gather_disabled():
+        return False
+    if not mx.metal.is_available() or mx.default_device().type != mx.DeviceType.gpu:
+        return False
+    if q_4d_or_3d.dtype != mx.bfloat16 or int(ratio) < 1 or int(ratio) > 16:
+        return False
+    if q_4d_or_3d.ndim not in (3, 4) or int(q_4d_or_3d.shape[-1]) != 256:
+        return False
+    if blocks.size == 0:
+        return False
+    is_q_k = isinstance(k_bank, (tuple, list))
+    is_q_v = isinstance(v_bank, (tuple, list))
+    if is_q_k != is_q_v:
+        return False
+    if is_q_k:
+        assert isinstance(k_bank, (tuple, list)) and isinstance(v_bank, (tuple, list))
+        if len(k_bank) != 3 or len(v_bank) != 3 or int(group_size) != 64:
+            return False
+        kw, ks, kb = k_bank
+        vw, vs, vb = v_bank
+        if kw.ndim != 4 or vw.ndim != 4 or kw.dtype != mx.uint32 or vw.dtype != mx.uint32:
+            return False
+        if int(kw.shape[3]) not in (32, 64) or kw.shape != vw.shape:
+            return False
+        if ks.shape != kb.shape or vs.shape != vb.shape or ks.shape != vs.shape or int(ks.shape[3]) != 4:
+            return False
+        if ks.dtype not in (mx.bfloat16, mx.float16) or vs.dtype not in (mx.bfloat16, mx.float16):
+            return False
+        h_kv = int(kw.shape[2])
+    else:
+        assert not isinstance(k_bank, (tuple, list)) and not isinstance(v_bank, (tuple, list))
+        if k_bank.ndim != 4 or v_bank.ndim != 4:
+            return False
+        if k_bank.dtype != mx.bfloat16 or v_bank.dtype != mx.bfloat16:
+            return False
+        if int(k_bank.shape[3]) != 256 or int(v_bank.shape[3]) != 256:
+            return False
+        h_kv = int(k_bank.shape[2])
+    h_q = int(q_4d_or_3d.shape[1])
+    if h_kv <= 0 or h_q % h_kv != 0:
+        return False
+    return True
+
+
 @lru_cache(maxsize=8)
 def _build_splitk_reduce_kernel(head_dim: int, num_splits: int):
     """Single-launch Metal Split-K reduction replacing 8 MLX ops/layer (`[H_q, D]` bf16)."""
@@ -787,6 +841,315 @@ def sparse_gather_sdpa_4d_th_qsa_blocks_metal(
         threadgroup=(32, 8, 1),
     )
     return splitk_reduce_metal(o_part, m_part, l_part, head_dim=256, num_splits=num_splits)
+
+
+@lru_cache(maxsize=32)
+def _build_sparse_gather_sdpa_4d_th_qsa_blocks_batched_kernel(
+    gqa_ratio: int,
+    ratio: int = 4,
+    num_splits: int = 8,
+    bits: Literal[16, 8, 4] = 16,
+):
+    """Unified batched (`B_active >= 1`) 4D zero-copy QSA FlashDecoding (`BF16`, `Q8 g64`, `Q4 g64`; `fs-gsl7`).
+
+    Dispatches `grid.z = B_active * H_q` with per-slot `slot_ids`, `pad_offs`, `tail_starts`, and
+    `key_lens`, unpacking MLX affine `Q8`/`Q4` (`group_size=64`) directly inside SIMD registers
+    (8 elems/lane -> exact single `g=64` group, zero cross-group branches, zero gather copy).
+    """
+    assert bits in (16, 8, 4)
+    scale = 1.0 / math.sqrt(256.0)
+
+    if bits == 16:
+        in_names = ["Q", "K", "V", "blocks", "slot_ids", "pad_offs", "tail_starts", "key_lens"]
+        stride_decls = """
+    const size_t L_CAP = size_t(K_shape[1]);
+    const size_t H_KV  = size_t(K_shape[2]);
+    const size_t slot_base = size_t(slot_id) * L_CAP * H_KV * 256u;
+        """
+        load_k_and_dot = """
+            const size_t tok_base = slot_base + (size_t(tok_pos) * H_KV + kv_h) * 256u + d0;
+            float psum = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 8u; ++i) {
+                psum = metal::fma(q_reg[i], float(K[tok_base + i]), psum);
+            }
+        """
+        acc_v = """
+            #pragma unroll
+            for (uint i = 0; i < 8u; ++i) {
+                o_reg[i] = metal::fma(o_reg[i], alpha, p * float(V[tok_base + i]));
+            }
+        """
+    elif bits == 8:
+        in_names = [
+            "Q", "Kw", "Ks", "Kb", "Vw", "Vs", "Vb",
+            "blocks", "slot_ids", "pad_offs", "tail_starts", "key_lens",
+        ]
+        stride_decls = """
+    const size_t L_CAP = size_t(Kw_shape[1]);
+    const size_t H_KV  = size_t(Kw_shape[2]);
+    const uint grp = lane >> 3;
+    const size_t w_slot_base = size_t(slot_id) * L_CAP * H_KV * 64u;
+    const size_t s_slot_base = size_t(slot_id) * L_CAP * H_KV * 4u;
+        """
+        load_k_and_dot = """
+            const size_t t_idx = size_t(tok_pos) * H_KV + kv_h;
+            const size_t w_base = w_slot_base + t_idx * 64u + lane * 2u;
+            const size_t s_idx  = s_slot_base + t_idx * 4u + grp;
+            const float ks = float(Ks[s_idx]);
+            const float kb = float(Kb[s_idx]);
+            const uint w0 = Kw[w_base + 0u];
+            const uint w1 = Kw[w_base + 1u];
+            float psum = 0.0f;
+            psum = metal::fma(q_reg[0], metal::fma(float( w0        & 0xFFu), ks, kb), psum);
+            psum = metal::fma(q_reg[1], metal::fma(float((w0 >>  8) & 0xFFu), ks, kb), psum);
+            psum = metal::fma(q_reg[2], metal::fma(float((w0 >> 16) & 0xFFu), ks, kb), psum);
+            psum = metal::fma(q_reg[3], metal::fma(float((w0 >> 24) & 0xFFu), ks, kb), psum);
+            psum = metal::fma(q_reg[4], metal::fma(float( w1        & 0xFFu), ks, kb), psum);
+            psum = metal::fma(q_reg[5], metal::fma(float((w1 >>  8) & 0xFFu), ks, kb), psum);
+            psum = metal::fma(q_reg[6], metal::fma(float((w1 >> 16) & 0xFFu), ks, kb), psum);
+            psum = metal::fma(q_reg[7], metal::fma(float((w1 >> 24) & 0xFFu), ks, kb), psum);
+        """
+        acc_v = """
+            const float vs = float(Vs[s_idx]);
+            const float vb = float(Vb[s_idx]);
+            const uint vw0 = Vw[w_base + 0u];
+            const uint vw1 = Vw[w_base + 1u];
+            o_reg[0] = metal::fma(o_reg[0], alpha, p * metal::fma(float( vw0        & 0xFFu), vs, vb));
+            o_reg[1] = metal::fma(o_reg[1], alpha, p * metal::fma(float((vw0 >>  8) & 0xFFu), vs, vb));
+            o_reg[2] = metal::fma(o_reg[2], alpha, p * metal::fma(float((vw0 >> 16) & 0xFFu), vs, vb));
+            o_reg[3] = metal::fma(o_reg[3], alpha, p * metal::fma(float((vw0 >> 24) & 0xFFu), vs, vb));
+            o_reg[4] = metal::fma(o_reg[4], alpha, p * metal::fma(float( vw1        & 0xFFu), vs, vb));
+            o_reg[5] = metal::fma(o_reg[5], alpha, p * metal::fma(float((vw1 >>  8) & 0xFFu), vs, vb));
+            o_reg[6] = metal::fma(o_reg[6], alpha, p * metal::fma(float((vw1 >> 16) & 0xFFu), vs, vb));
+            o_reg[7] = metal::fma(o_reg[7], alpha, p * metal::fma(float((vw1 >> 24) & 0xFFu), vs, vb));
+        """
+    else:
+        in_names = [
+            "Q", "Kw", "Ks", "Kb", "Vw", "Vs", "Vb",
+            "blocks", "slot_ids", "pad_offs", "tail_starts", "key_lens",
+        ]
+        stride_decls = """
+    const size_t L_CAP = size_t(Kw_shape[1]);
+    const size_t H_KV  = size_t(Kw_shape[2]);
+    const uint grp = lane >> 3;
+    const size_t w_slot_base = size_t(slot_id) * L_CAP * H_KV * 32u;
+    const size_t s_slot_base = size_t(slot_id) * L_CAP * H_KV * 4u;
+        """
+        load_k_and_dot = """
+            const size_t t_idx = size_t(tok_pos) * H_KV + kv_h;
+            const size_t w_idx = w_slot_base + t_idx * 32u + lane;
+            const size_t s_idx = s_slot_base + t_idx * 4u + grp;
+            const float ks = float(Ks[s_idx]);
+            const float kb = float(Kb[s_idx]);
+            const uint kw = Kw[w_idx];
+            float psum = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 8u; ++i) {
+                float kf = metal::fma(float((kw >> (i * 4u)) & 0xFu), ks, kb);
+                psum = metal::fma(q_reg[i], kf, psum);
+            }
+        """
+        acc_v = """
+            const float vs = float(Vs[s_idx]);
+            const float vb = float(Vb[s_idx]);
+            const uint vw = Vw[w_idx];
+            #pragma unroll
+            for (uint i = 0; i < 8u; ++i) {
+                float vf = metal::fma(float((vw >> (i * 4u)) & 0xFu), vs, vb);
+                o_reg[i] = metal::fma(o_reg[i], alpha, p * vf);
+            }
+        """
+
+    source = f"""
+    constexpr uint GQA = {gqa_ratio}u;
+    constexpr uint RATIO = {ratio}u;
+    constexpr uint NUM_SPLITS = {num_splits}u;
+    constexpr float SCALE = {scale:.10f}f;
+
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint split_id = threadgroup_position_in_grid.y;
+    const uint bh = threadgroup_position_in_grid.z;
+    const uint H_Q = uint(Q_shape[1]);
+    const uint b_idx = bh / H_Q;
+    const uint q_h = bh % H_Q;
+    const uint kv_h = q_h / GQA;
+
+    const uint slot_id = uint(slot_ids[b_idx]);
+    const uint pad_off = uint(pad_offs[b_idx]);
+    const uint t_start = uint(tail_starts[b_idx]);
+    const uint t_end   = uint(key_lens[b_idx]);
+    const uint n_blocks = uint(blocks_shape[1]);
+    const size_t blk_row = size_t(b_idx) * n_blocks;
+    {stride_decls}
+    const uint d0 = lane * 8u;
+
+    float q_reg[8];
+    const size_t q_base = size_t(bh) * 256u + d0;
+    #pragma unroll
+    for (uint i = 0; i < 8u; ++i) q_reg[i] = float(Q[q_base + i]);
+
+    const uint chunk = (n_blocks + NUM_SPLITS - 1u) / NUM_SPLITS;
+    const uint b_start = split_id * chunk;
+    const uint b_end = min(b_start + chunk, n_blocks);
+
+    float m_val = -1e30f;
+    float l_val = 0.0f;
+    float o_reg[8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+
+    for (uint bi = b_start + sg; bi < b_end; bi += 8u) {{
+        const int blk_id = blocks[blk_row + bi];
+        if (blk_id < 0) continue;
+        const uint tok0 = pad_off + uint(blk_id) * RATIO;
+        #pragma unroll
+        for (uint r = 0u; r < RATIO; ++r) {{
+            const uint tok_pos = tok0 + r;
+            {load_k_and_dot}
+            float score = simd_sum(psum) * SCALE;
+            float m_new = metal::max(m_val, score);
+            float alpha = (l_val > 0.0f) ? metal::exp(m_val - m_new) : 0.0f;
+            float p = metal::exp(score - m_new);
+            l_val = metal::fma(l_val, alpha, p);
+            m_val = m_new;
+            {acc_v}
+        }}
+    }}
+
+    if (split_id == 0u && sg == 0u) {{
+        for (uint tok_pos = t_start; tok_pos < t_end; ++tok_pos) {{
+            {load_k_and_dot}
+            float score = simd_sum(psum) * SCALE;
+            float m_new = metal::max(m_val, score);
+            float alpha = (l_val > 0.0f) ? metal::exp(m_val - m_new) : 0.0f;
+            float p = metal::exp(score - m_new);
+            l_val = metal::fma(l_val, alpha, p);
+            m_val = m_new;
+            {acc_v}
+        }}
+    }}
+
+    threadgroup float sh_m[8];
+    threadgroup float sh_l[8];
+    threadgroup float sh_o[8 * 256];
+    if (lane == 0u) {{
+        sh_m[sg] = m_val;
+        sh_l[sg] = l_val;
+    }}
+    #pragma unroll
+    for (uint i = 0; i < 8u; ++i) {{
+        sh_o[sg * 256u + d0 + i] = o_reg[i];
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {{
+        float m_all = -1e30f;
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) {{
+            if (sh_l[s] > 0.0f) m_all = metal::max(m_all, sh_m[s]);
+        }}
+        float l_all = 0.0f;
+        float w_sg[8];
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) {{
+            float w = (sh_l[s] > 0.0f) ? metal::exp(sh_m[s] - m_all) : 0.0f;
+            w_sg[s] = w;
+            l_all += sh_l[s] * w;
+        }}
+        const uint out_slot = bh * NUM_SPLITS + split_id;
+        if (lane == 0u) {{
+            m_out[out_slot] = m_all;
+            l_out[out_slot] = l_all;
+        }}
+        const size_t o_base = size_t(out_slot) * 256u + d0;
+        #pragma unroll
+        for (uint i = 0; i < 8u; ++i) {{
+            float acc = 0.0f;
+            #pragma unroll
+            for (uint s = 0u; s < 8u; ++s) {{
+                acc = metal::fma(sh_o[s * 256u + d0 + i], w_sg[s], acc);
+            }}
+            o_out[o_base + i] = acc;
+        }}
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"fast_shared_sparse_gather_4d_th_qsa_batched_b{bits}_gqa{gqa_ratio}_r{ratio}_sp{num_splits}",
+        input_names=in_names,
+        output_names=["o_out", "m_out", "l_out"],
+        source=source,
+    )
+
+
+def sparse_gather_sdpa_4d_th_qsa_blocks_batched_metal(
+    q_b_hq_256: mx.array,
+    k_bank: mx.array | tuple[mx.array, mx.array, mx.array],
+    v_bank: mx.array | tuple[mx.array, mx.array, mx.array],
+    blocks_b_nb: mx.array,
+    slot_ids: mx.array,
+    pad_offs: mx.array,
+    tail_starts: mx.array,
+    key_lens: mx.array,
+    *,
+    bits: Literal[16, 8, 4] | None = None,
+    ratio: int = 4,
+    num_splits: int = 8,
+    use_quarot: bool = False,
+) -> mx.array:
+    """Batched (`B_active >= 1`) & quantized (`BF16`/`Q8 g64`/`Q4-QuaRot g64`) 4D zero-copy QSA gather (`fs-gsl7`)."""
+    b_act, h_q = int(q_b_hq_256.shape[0]), int(q_b_hq_256.shape[1])
+    is_quant = isinstance(k_bank, (tuple, list))
+    if bits is None:
+        if not is_quant:
+            eff_bits: Literal[16, 8, 4] = 16
+        else:
+            assert isinstance(k_bank, (tuple, list))
+            eff_bits = 4 if int(k_bank[0].shape[3]) == 32 else 8
+    else:
+        eff_bits = bits
+
+    if use_quarot:
+        from .kv_quant import get_hadamard_bank  # noqa: PLC0415
+
+        q_in = get_hadamard_bank(256).transform(q_b_hq_256, inverse=False)
+    else:
+        q_in = q_b_hq_256
+    q_c = mx.contiguous(q_in)
+    h_kv = int(k_bank[0].shape[2]) if is_quant else int(k_bank.shape[2])  # type: ignore[index,union-attr]
+    gqa = h_q // h_kv
+    kern = _build_sparse_gather_sdpa_4d_th_qsa_blocks_batched_kernel(
+        gqa, ratio=int(ratio), num_splits=int(num_splits), bits=eff_bits
+    )
+    blks_i32 = mx.contiguous(blocks_b_nb.astype(mx.int32))
+    s_u32 = slot_ids.astype(mx.uint32)
+    p_u32 = pad_offs.astype(mx.uint32)
+    ts_u32 = tail_starts.astype(mx.uint32)
+    kl_u32 = key_lens.astype(mx.uint32)
+    if eff_bits == 16:
+        assert not is_quant and not isinstance(v_bank, (tuple, list))
+        inputs = [q_c, k_bank, v_bank, blks_i32, s_u32, p_u32, ts_u32, kl_u32]
+    else:
+        assert is_quant and isinstance(k_bank, (tuple, list)) and isinstance(v_bank, (tuple, list))
+        inputs = [
+            q_c,
+            k_bank[0], k_bank[1], k_bank[2],
+            v_bank[0], v_bank[1], v_bank[2],
+            blks_i32, s_u32, p_u32, ts_u32, kl_u32,
+        ]
+    bh = b_act * h_q
+    o_part, m_part, l_part = kern(  # guard: allow-fp32
+        inputs=inputs,
+        output_shapes=[(bh, num_splits, 256), (bh, num_splits), (bh, num_splits)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+        grid=(32, 8 * num_splits, bh),
+        threadgroup=(32, 8, 1),
+    )
+    out = splitk_reduce_metal(o_part, m_part, l_part, head_dim=256, num_splits=num_splits).reshape(b_act, h_q, 256)
+    if use_quarot:
+        from .kv_quant import get_hadamard_bank  # noqa: PLC0415
+
+        out = get_hadamard_bank(256).transform(out, inverse=True)
+    return out
 
 
 # ---------------------------------------------------------------------------
