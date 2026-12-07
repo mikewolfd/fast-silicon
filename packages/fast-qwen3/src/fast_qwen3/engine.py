@@ -226,8 +226,14 @@ class FastQwen3Engine:
         max_b_slots: int | None = None,
         local_files_only: bool = True,
         allow_oversubscribe: bool = False,
+        l5_dir: str | Path | None = None,
+        l5_backend: str = "auto",
         warmup: bool = True,
     ) -> None:
+        if l5_backend not in ("auto", "nax", "simdgroup"):
+            raise ValueError(
+                f"Unsupported l5_backend={l5_backend!r}; expected 'auto', 'nax', or 'simdgroup'"
+            )
         self.paths: Qwen3Paths = resolve_paths(home)
         self.default_mode = str(default_mode)
         self.default_enable_thinking = bool(default_enable_thinking)
@@ -331,7 +337,10 @@ class FastQwen3Engine:
             loaded_model, mtp_w = FastQwen3Model.from_pretrained(
                 resolved_dir,
                 vocab_remap=remap,
+                load_mtp_tensors=(mtp_drafter is not False),
                 allow_oversubscribe=allow_oversubscribe,
+                l5_dir=l5_dir,
+                l5_backend=l5_backend,
             )
             self.model = loaded_model
             if mtp_drafter is False:
@@ -340,6 +349,9 @@ class FastQwen3Engine:
                 self.mtp_drafter = Qwen3MtpDrafter.from_mtp_weights(loaded_model, mtp_w)
             else:
                 self.mtp_drafter = mtp_drafter
+
+        self._l5_dir: Path | None = getattr(self.model, "_l5_dir", None)
+        self._l5_backend: str | None = getattr(self.model, "_l5_backend", None)
 
         if lora_adapter is not None:
             self.model.load_lora_adapter(lora_adapter)

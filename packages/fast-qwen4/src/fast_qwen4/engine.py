@@ -353,6 +353,9 @@ class FastQwen4Engine:
         vision_model=None,
         e8_dir: str | Path | None = None,
         e8_backend: str = "auto",
+        l5_dir: str | Path | None = None,
+        l5_backend: str = "auto",
+        l5_fused_swiglu_min_rows: int = 256,
         **load_options,
     ):
         if prefill_chunk_size < 1:
@@ -375,6 +378,14 @@ class FastQwen4Engine:
         if e8_backend not in ("auto", "nax", "simdgroup"):
             raise ValueError(
                 f"e8_backend must be 'auto', 'nax', or 'simdgroup'; got {e8_backend!r}"
+            )
+        if l5_backend not in ("auto", "nax", "simdgroup"):
+            raise ValueError(
+                f"l5_backend must be 'auto', 'nax', or 'simdgroup'; got {l5_backend!r}"
+            )
+        if l5_fused_swiglu_min_rows < 0:
+            raise ValueError(
+                f"l5_fused_swiglu_min_rows must be >= 0; got {l5_fused_swiglu_min_rows!r}"
             )
         self._lock = RLock()
         self._limits = Qwen4MemoryLimits()
@@ -419,12 +430,18 @@ class FastQwen4Engine:
                 if e8_dir is not None:
                     load_options["e8_dir"] = e8_dir
                     load_options["e8_backend"] = e8_backend
+                if l5_dir is not None:
+                    load_options["l5_dir"] = l5_dir
+                    load_options["l5_backend"] = l5_backend
+                    load_options["l5_fused_swiglu_min_rows"] = l5_fused_swiglu_min_rows
                 model = load_qwen4_model(directory, **load_options)
             else:
                 self._model_dir = getattr(model, "_model_dir", None)
             self.model = model
             self._e8_dir = getattr(model, "_e8_dir", None)
             self._e8_backend = getattr(model, "_e8_backend", None)
+            self._l5_dir = getattr(model, "_l5_dir", None)
+            self._l5_backend = getattr(model, "_l5_backend", None)
             self.model_name = _infer_model_name(model_dir, self._model_dir, self.model)
             if tokenizer is None:
                 raise ValueError(

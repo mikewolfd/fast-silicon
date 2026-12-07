@@ -2169,6 +2169,9 @@ class FastQwen3Model(nn.Module):
             allow_w8a8=mpp_w8a8,
             apple10_nax=apple10_nax,
         )
+        self._l5_dir: Path | None = None
+        self._l5_backend: str | None = None
+        self._l5_load_stats: dict[str, Any] | None = None
 
     def clear_mpp_packed_weights(self) -> int:
         """Release cached Apple10 NAX packed weight buffers under memory pressure."""
@@ -2616,8 +2619,32 @@ class FastQwen3Model(nn.Module):
         mpp_w8a8: bool | None = None,
         apple10_nax: bool | None = None,
         use_cold_lm_head: bool = True,
+        l5_dir: str | Path | None = None,
+        l5_backend: str = "auto",
     ) -> tuple[FastQwen3Model, dict[str, mx.array]]:
-        """Stream-load Qwen3.5/3.6 shards skipping `vision_tower`/`visual` shards via header inspection."""
+        """Stream-load Qwen3.5/3.6 shards skipping `vision_tower`/`visual` (and optional `l5_dir`) shards."""
+        if l5_backend not in ("auto", "nax", "simdgroup"):
+            raise ValueError(
+                f"Unsupported l5_backend={l5_backend!r}; expected 'auto', 'nax', or 'simdgroup'"
+            )
+        if l5_dir is not None:
+            from ._l5_loader import load_qwen3_model_with_l5_dir
+
+            return load_qwen3_model_with_l5_dir(
+                model_dir,
+                l5_dir=l5_dir,
+                l5_backend=l5_backend,
+                vocab_remap=vocab_remap,
+                enable_fusion=enable_fusion,
+                quantize_bf16_bits=quantize_bf16_bits,
+                quantize_group_size=quantize_group_size,
+                load_mtp_tensors=load_mtp_tensors,
+                allow_oversubscribe=allow_oversubscribe,
+                enable_mpp_linear=enable_mpp_linear,
+                mpp_w8a8=mpp_w8a8,
+                apple10_nax=apple10_nax,
+                use_cold_lm_head=use_cold_lm_head,
+            )
         mdir = Path(model_dir).expanduser().resolve()
         raw_cfg = json.loads((mdir / "config.json").read_text(encoding="utf-8"))
         cfg = Qwen3Config.from_dict(raw_cfg)

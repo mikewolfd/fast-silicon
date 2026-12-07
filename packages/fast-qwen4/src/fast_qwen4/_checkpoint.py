@@ -777,6 +777,10 @@ def _complete(
     e8_layer_set=None,
     e8_backend="auto",
     e8_fused_swiglu_min_rows=256,
+    l5_manifest=None,
+    l5_layer_set=None,
+    l5_backend="auto",
+    l5_fused_swiglu_min_rows=256,
 ):
     c = model.config
     if component == "embed_tokens":
@@ -803,8 +807,15 @@ def _complete(
                 and e8_layer_set is not None
                 and int(leaf) in e8_layer_set
             )
+            is_l5_layer = (
+                parts == ["layers", leaf]
+                and l5_manifest is not None
+                and l5_layer_set is not None
+                and int(leaf) in l5_layer_set
+            )
+            is_custom_adapter_layer = is_e8_layer or is_l5_layer
             if (
-                not is_e8_layer
+                not is_custom_adapter_layer
                 and parts == ["layers", leaf]
                 and offload_pool is not None
                 and offload_layer_caps is not None
@@ -824,7 +835,7 @@ def _complete(
                         else None
                     ),
                 )
-            elif not is_e8_layer and parts[-2:-1] == ["layers"]:
+            elif not is_custom_adapter_layer and parts[-2:-1] == ["layers"]:
                 _expert_layout(c, values, names)
                 if any(_is_mixed_switch_glu_field(k) for k in values):
                     layer_idx = int(leaf) if parts == ["layers", leaf] else None
@@ -850,6 +861,18 @@ def _complete(
                     symmetric=e8_manifest.symmetric,
                     fused_swiglu_min_rows=e8_fused_swiglu_min_rows,
                     backend=e8_backend,
+                )
+            elif is_l5_layer:
+                from fast_shared.l5_io import load_l5_switch_glu_adapter
+
+                layer_idx = int(leaf)
+                module.mlp.switch_mlp = load_l5_switch_glu_adapter(
+                    l5_manifest.root,
+                    layer_idx,
+                    l5_manifest.layer_files[layer_idx],
+                    manifest=l5_manifest,
+                    fused_swiglu_min_rows=l5_fused_swiglu_min_rows,
+                    backend=l5_backend,
                 )
     _materialize(module)
 
@@ -901,6 +924,9 @@ def load_qwen4_model(
     e8_dir=None,
     e8_backend="auto",
     e8_fused_swiglu_min_rows=256,
+    l5_dir=None,
+    l5_backend="auto",
+    l5_fused_swiglu_min_rows=256,
 ):
     if e8_backend not in ("auto", "nax", "simdgroup"):
         raise ValueError(
@@ -909,6 +935,14 @@ def load_qwen4_model(
     if e8_fused_swiglu_min_rows < 0:
         raise ValueError(
             f"e8_fused_swiglu_min_rows must be >= 0, got {e8_fused_swiglu_min_rows}"
+        )
+    if l5_backend not in ("auto", "nax", "simdgroup"):
+        raise ValueError(
+            f"Unsupported l5_backend={l5_backend!r}; expected 'auto', 'nax', or 'simdgroup'"
+        )
+    if l5_fused_swiglu_min_rows < 0:
+        raise ValueError(
+            f"l5_fused_swiglu_min_rows must be >= 0, got {l5_fused_swiglu_min_rows}"
         )
     directory = Path(model_dir)
     config = Qwen4Config.from_model_dir(directory)
@@ -932,6 +966,36 @@ def load_qwen4_model(
             )
         e8_layer_set = set(e8_manifest.layer_files)
 
+    l5_manifest = None
+    l5_layer_set: set[int] = set()
+    if l5_dir is not None:
+        from fast_shared.l5_io import discover_l5_layer_files
+
+        l5_manifest = discover_l5_layer_files(l5_dir)
+        if l5_manifest.kind not in ("moe", "mixed"):
+            raise ValueError(
+                f"Qwen4 MoE direct load requires L5 manifest kind 'moe' or 'mixed', "
+                f"got {l5_manifest.kind!r} in {l5_manifest.root}"
+            )
+        bad_l5_layers = [
+            li
+            for li in l5_manifest.layer_files
+            if not (0 <= li < config.num_hidden_layers)
+        ]
+        if bad_l5_layers:
+            raise ValueError(
+                f"L5 manifest contains layer indices out of range "
+                f"[0, {config.num_hidden_layers}): {bad_l5_layers}"
+            )
+        l5_layer_set = set(l5_manifest.layer_files)
+
+    if e8_layer_set and l5_layer_set:
+        overlap = sorted(e8_layer_set & l5_layer_set)
+        if overlap:
+            raise ValueError(
+                f"Conflicting e8_dir and l5_dir both cover layer indices: {overlap}"
+            )
+
     mixed_layer_set: set[int] = set()
     for original in index:
         key = _canonical(original)
@@ -941,11 +1005,9 @@ def load_qwen4_model(
             if comp.startswith("layers.") and _is_mixed_switch_glu_field(fld):
                 mixed_layer_set.add(int(comp.split(".", 1)[1]))
 
-    all_layers_e8 = (
-        e8_manifest is not None and len(e8_layer_set) == config.num_hidden_layers
-    )
+    custom_adapter_layers = e8_layer_set | l5_layer_set
     all_layers_resident_custom = (
-        len(e8_layer_set | mixed_layer_set) == config.num_hidden_layers
+        len(custom_adapter_layers | mixed_layer_set) == config.num_hidden_layers
     )
     if (
         all_layers_resident_custom
@@ -986,10 +1048,13 @@ def load_qwen4_model(
         else None
     )
     model._expert_offload_pool = offload_pool
-    # Release placeholder lazy `_SwitchGLU` tensors on E8-replaced layers BEFORE any shard eval.
-    for li in e8_layer_set:
+    model._l5_dir = None
+    model._l5_backend = None
+    model._l5_load_stats = None
+    # Release placeholder lazy `_SwitchGLU` tensors on E8/L5-replaced layers BEFORE any shard eval.
+    for li in custom_adapter_layers:
         model.layers[li].mlp.switch_mlp = None
-    for li in mixed_layer_set - e8_layer_set:
+    for li in mixed_layer_set - custom_adapter_layers:
         model.layers[li].mlp.switch_mlp.pop("gate_up_proj", None)
         model.layers[li].mlp.switch_mlp.pop("down_proj", None)
     if active_vocab_size is not None:
@@ -1021,7 +1086,7 @@ def load_qwen4_model(
         offload_layer_sources: dict[int, dict[str, tuple[Path, str]]] = defaultdict(dict)
         if offload_pool is not None:
             for li in range(config.num_hidden_layers):
-                if li in e8_layer_set or li in mixed_layer_set:
+                if li in custom_adapter_layers or li in mixed_layer_set:
                     continue
                 if hot_ids_map is not None and li in hot_ids_map:
                     prewarm = select_hot_expert_ids(
@@ -1045,6 +1110,7 @@ def load_qwen4_model(
         pending = defaultdict(dict)
         all_base_shards: set[Path] = set()
         skipped_e8_moe_keys = 0
+        skipped_l5_moe_keys = 0
         for original, path in index.items():
             all_base_shards.add(path)
             key = _canonical(original)
@@ -1072,6 +1138,15 @@ def load_qwen4_model(
                 layer_idx = int(component.split(".", 1)[1])
                 if layer_idx in e8_layer_set:
                     skipped_e8_moe_keys += 1
+                    continue
+            if (
+                l5_layer_set
+                and component.startswith("layers.")
+                and field.startswith(("mlp.switch_mlp.", "mlp.experts."))
+            ):
+                layer_idx = int(component.split(".", 1)[1])
+                if layer_idx in l5_layer_set:
+                    skipped_l5_moe_keys += 1
                     continue
             if (
                 offload_layer_caps
@@ -1139,6 +1214,10 @@ def load_qwen4_model(
                         e8_layer_set=e8_layer_set,
                         e8_backend=e8_backend,
                         e8_fused_swiglu_min_rows=e8_fused_swiglu_min_rows,
+                        l5_manifest=l5_manifest,
+                        l5_layer_set=l5_layer_set,
+                        l5_backend=l5_backend,
+                        l5_fused_swiglu_min_rows=l5_fused_swiglu_min_rows,
                     )
                 else:
                     raise ValueError(
@@ -1162,6 +1241,29 @@ def load_qwen4_model(
                 "loaded_e8_layers": sorted(e8_layer_set),
                 "loaded_e8_layer_count": len(e8_layer_set),
                 "skipped_moe_tensor_count": skipped_e8_moe_keys,
+                "total_base_shards": len(all_base_shards),
+                "opened_base_shards": len(opened_base_shards),
+                "skipped_moe_only_shards": skipped_moe_only_shards,
+            }
+        if l5_manifest is not None:
+            opened_base_shards = sorted(p.name for p in by_shard.keys())
+            skipped_moe_only_shards = sorted(
+                p.name for p in (all_base_shards - set(by_shard.keys()))
+            )
+            model._l5_dir = l5_manifest.root
+            model._l5_backend = str(l5_backend)
+            model._l5_load_stats = {
+                "format_version": l5_manifest.format_version,
+                "kind": l5_manifest.kind,
+                "box_bits": l5_manifest.box_bits,
+                "symmetric": l5_manifest.symmetric,
+                "use_subgain": l5_manifest.use_subgain,
+                "input_transform": l5_manifest.input_transform,
+                "backend": str(l5_backend),
+                "fused_swiglu_min_rows": int(l5_fused_swiglu_min_rows),
+                "loaded_l5_layers": sorted(l5_layer_set),
+                "loaded_l5_layer_count": len(l5_layer_set),
+                "skipped_moe_tensor_count": skipped_l5_moe_keys,
                 "total_base_shards": len(all_base_shards),
                 "opened_base_shards": len(opened_base_shards),
                 "skipped_moe_only_shards": skipped_moe_only_shards,
