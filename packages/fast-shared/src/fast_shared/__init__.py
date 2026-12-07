@@ -51,13 +51,16 @@ from .embeddings import (
     truncate_and_normalize,
 )
 from .retrieval_index import (
+    EMB2_Q512_QR_VECTOR_SPACE,
     VALID_COMPRESSED_CODECS,
     VALID_INDEX_MODES,
+    VALID_VECTOR_SPACES,
     VALID_WINDOW_AGGS,
     CompactRetrievalIndex,
     CompressedCodec,
     IndexMode,
     L5EncoderMode,
+    VectorSpace,
     WindowAgg,
     build_compressed_index,
     build_engine_index,
@@ -73,6 +76,8 @@ from .retrieval_index import (
     search_compressed_dense,
     search_compressed_maxsim,
     search_engine_compressed_vectors,
+    validate_vector_space,
+    validate_vector_space_match,
 )
 from .refspec_bridge import (
     CompactRetrievalSemanticIndex,
@@ -1383,6 +1388,11 @@ __all__ = [
     "VALID_FUSION_MODES",
     "tmm_cc_fuse",
     "tmm_cc_fuse_batch",
+    "EMB2_Q512_QR_VECTOR_SPACE",
+    "VALID_VECTOR_SPACES",
+    "VectorSpace",
+    "validate_vector_space",
+    "validate_vector_space_match",
 ]
 
 

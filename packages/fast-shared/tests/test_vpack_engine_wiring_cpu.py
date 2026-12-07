@@ -172,11 +172,13 @@ def test_zero_mlx_eager_import_for_retrieval_and_hybrid_modules() -> None:
     code = (
         "import sys; "
         "import fast_shared.retrieval_index; "
+        "import fast_shared.vpack_compressed; "
         "import fast_shared.hybrid_retrieval; "
-        "assert 'mlx' not in sys.modules and 'mlx.core' not in sys.modules"
+        "assert 'mlx' not in sys.modules and 'mlx.core' not in sys.modules; "
+        "assert 'scipy' not in sys.modules"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, f"Unexpected MLX eager import: {proc.stderr}"
+    assert proc.returncode == 0, f"Unexpected MLX/scipy eager import: {proc.stderr}"
 
 
 def test_valid_codecs_l5_fallback_and_query_bits_forwarding() -> None:
@@ -376,3 +378,97 @@ def test_h3_small_corpus_bypass_exact_parity_dense_maxsim_and_adversarial() -> N
     )
     np.testing.assert_array_equal(mi_on, mi_off)
     np.testing.assert_allclose(ms_on, ms_off, atol=1e-5)
+
+
+def test_save_and_open_compressed_index_vector_space_meta_sidecar_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `.meta.json` `vectorSpace` round-trip and fail-closed disagreement checks (`fs-8sy6`)."""
+    import fast_shared.vpack_compressed as vpack_mod  # noqa: PLC0415
+    from fast_shared.retrieval_index import EMB2_Q512_QR_VECTOR_SPACE  # noqa: PLC0415
+
+    rng = np.random.default_rng(20261209)
+    vecs = l2_normalize_f32(rng.standard_normal((16, 512)).astype(np.float32))
+    doc_ids = [f"qdoc-{i}" for i in range(16)]
+
+    # Tagged index persists vectorSpace in BOTH .vpack header AND .meta.json
+    idx_q = build_compressed_index(
+        vecs, codec="e8_2b", use_metal=False, vector_space=EMB2_Q512_QR_VECTOR_SPACE
+    )
+    vp_q = tmp_path / "q512_docs.vpack"
+    digest_q = save_compressed_index(vp_q, idx_q, doc_ids=doc_ids, model_id="emb2-q512")
+    meta_q = tmp_path / f"{vp_q.stem}.meta.json"
+    assert meta_q.is_file()
+    meta_payload = json.loads(meta_q.read_text(encoding="utf-8"))
+    assert meta_payload["vectorSpace"] == EMB2_Q512_QR_VECTOR_SPACE
+
+    with open_compressed_index(vp_q, trusted_sidecar_digest=digest_q) as h_q:
+        assert h_q.vector_space == EMB2_Q512_QR_VECTOR_SPACE
+        assert h_q.index.vector_space == EMB2_Q512_QR_VECTOR_SPACE
+        ids_out, sc_out = search_engine_compressed_vectors(
+            h_q,
+            vecs[3],
+            k=3,
+            use_metal=False,
+            return_doc_ids=True,
+            query_vector_space=EMB2_Q512_QR_VECTOR_SPACE,
+        )
+        assert ids_out[0] == "qdoc-3" and float(sc_out[0]) > 0.99
+
+    # Also persists .meta.json with vectorSpace even when doc_ids/doc_titles are omitted
+    vp_q_noid = tmp_path / "q512_noid.vpack"
+    save_compressed_index(vp_q_noid, idx_q, model_id="emb2-q512")
+    meta_q_noid = tmp_path / f"{vp_q_noid.stem}.meta.json"
+    assert meta_q_noid.is_file()
+    assert json.loads(meta_q_noid.read_text(encoding="utf-8"))["vectorSpace"] == EMB2_Q512_QR_VECTOR_SPACE
+    with open_compressed_index(vp_q_noid) as h_noid:
+        assert h_noid.vector_space == EMB2_Q512_QR_VECTOR_SPACE
+        assert h_noid.index.doc_ids is None
+
+    # Track mmaps + FDs across all failure cases below
+    opened_mmaps: list[object] = []
+    orig_mmap = vpack_mod.mmap.mmap
+
+    def _tracked_mmap(*args, **kwargs):
+        mm_obj = orig_mmap(*args, **kwargs)
+        opened_mmaps.append(mm_obj)
+        return mm_obj
+
+    monkeypatch.setattr(vpack_mod.mmap, "mmap", _tracked_mmap)
+    fd_dir = Path("/dev/fd")
+    fds_before = len(list(fd_dir.iterdir())) if fd_dir.is_dir() else None
+
+    # Case 1: .vpack header is tagged, .meta.json omits vectorSpace -> FAIL CLOSED
+    mut = dict(meta_payload)
+    mut.pop("vectorSpace", None)
+    meta_q.write_text(json.dumps(mut), encoding="utf-8")
+    with pytest.raises(ValueError, match="vectorSpace"):
+        open_compressed_index(vp_q)
+
+    # Case 2: .meta.json has null / unknown / empty vectorSpace -> FAIL CLOSED
+    for bad_vs in (None, "", "   ", "unknown_v2", True, 123):
+        mut = dict(meta_payload)
+        mut["vectorSpace"] = bad_vs
+        meta_q.write_text(json.dumps(mut), encoding="utf-8")
+        with pytest.raises(ValueError, match="vectorSpace|vector_space"):
+            open_compressed_index(vp_q)
+
+    # Case 3: .vpack header is untagged (None), .meta.json claims emb2_q512_qr_v1 -> FAIL CLOSED
+    idx_plain = build_compressed_index(vecs, codec="e8_2b", use_metal=False)
+    vp_plain = tmp_path / "plain_docs.vpack"
+    save_compressed_index(vp_plain, idx_plain, doc_ids=doc_ids, model_id="emb2-mrl")
+    meta_plain = tmp_path / f"{vp_plain.stem}.meta.json"
+    plain_meta = json.loads(meta_plain.read_text(encoding="utf-8"))
+    assert "vectorSpace" not in plain_meta
+    plain_meta["vectorSpace"] = EMB2_Q512_QR_VECTOR_SPACE
+    meta_plain.write_text(json.dumps(plain_meta), encoding="utf-8")
+    with pytest.raises(ValueError, match="disagrees"):
+        open_compressed_index(vp_plain)
+
+    assert len(opened_mmaps) > 0
+    assert all(getattr(m, "closed", False) for m in opened_mmaps)
+    if fds_before is not None:
+        fds_after = len(list(fd_dir.iterdir()))
+        assert fds_after <= fds_before
+

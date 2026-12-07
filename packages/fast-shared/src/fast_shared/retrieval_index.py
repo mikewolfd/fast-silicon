@@ -37,6 +37,12 @@ VALID_INDEX_MODES: frozenset[str] = frozenset(
 )
 VALID_COMPRESSED_CODECS: frozenset[str] = frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"})
 CompressedCodec = Literal["gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"]
+EMB2_Q512_QR_VECTOR_SPACE: str = "emb2_q512_qr_v1"
+VALID_VECTOR_SPACES: frozenset[str] = frozenset({EMB2_Q512_QR_VECTOR_SPACE})
+VectorSpace = Literal["emb2_q512_qr_v1"]
+_VECTOR_SPACE_EXPECTED_DIM: dict[str, int] = {
+    EMB2_Q512_QR_VECTOR_SPACE: 512,
+}
 L5EncoderMode = Literal["B2_4x2", "B2_1x1"]
 _SMALL_CORPUS_BYPASS_MAX_VECS: int = 8192
 VALID_WINDOW_AGGS: frozenset[str] = frozenset({"maxsim", "hybrid", "top2_mean", "mean"})
@@ -49,6 +55,50 @@ _AGG_MODE_TO_ID: dict[str, int] = {
 
 _POPCOUNT_LUT: np.ndarray = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
 _BINARY_POPCOUNT_CHUNK_ROWS: int = 32_768
+
+
+def validate_vector_space(
+    vector_space: str | None,
+    *,
+    dim: int | None = None,
+) -> str | None:
+    """Validate an optional `.vpack v3` / retrieval index vector space tag (fail-closed)."""
+    if vector_space is None:
+        return None
+    if isinstance(vector_space, (bool, np.bool_)) or not isinstance(vector_space, str):
+        raise ValueError(f"vector_space must be a non-empty string or None, got {vector_space!r}")
+    if not vector_space or not vector_space.strip() or vector_space != vector_space.strip():
+        raise ValueError(
+            f"vector_space must be a non-empty string without surrounding whitespace, got {vector_space!r}"
+        )
+    if vector_space not in VALID_VECTOR_SPACES:
+        raise ValueError(
+            f"Unsupported vector_space {vector_space!r}; expected None or one of {sorted(VALID_VECTOR_SPACES)}"
+        )
+    if dim is not None:
+        exp_dim = _VECTOR_SPACE_EXPECTED_DIM.get(vector_space)
+        if exp_dim is not None and int(dim) != exp_dim:
+            raise ValueError(
+                f"vector_space={vector_space!r} requires dim={exp_dim}, got dim={int(dim)}"
+            )
+    return vector_space
+
+
+def validate_vector_space_match(
+    index_vector_space: str | None,
+    query_vector_space: str | None,
+    *,
+    context: str = "index",
+) -> None:
+    """Fail closed whenever index and query vector spaces disagree (prevents silent recall collapse)."""
+    idx_vs = validate_vector_space(index_vector_space)
+    qry_vs = validate_vector_space(query_vector_space)
+    if idx_vs != qry_vs:
+        raise ValueError(
+            f"Vector space mismatch in {context}: index vector_space={idx_vs!r} != "
+            f"query_vector_space={qry_vs!r}. Project queries into the index's vector space "
+            f"to prevent silent similarity collapse."
+        )
 
 
 def quantize_int8_symmetric(vecs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -345,12 +395,14 @@ class CompactRetrievalIndex:
         use_neon: bool = True,
         cpu_backend: CpuBackendMode = "auto",
         max_threads: int = 0,
+        vector_space: str | None = None,
     ) -> None:
         arr = np.asarray(vectors)
         if arr.ndim != 2:
             raise ValueError(f"vectors must be a 2D array [N, D], got shape {arr.shape}")
         if agg not in VALID_WINDOW_AGGS:
             raise ValueError(f"agg must be one of {sorted(VALID_WINDOW_AGGS)}, got {agg!r}")
+        validate_vector_space(vector_space)
         resolved_backend = resolve_cpu_backend(cpu_backend, use_neon=bool(use_neon))
 
         self.raw_dim: int = int(arr.shape[1])
@@ -390,6 +442,13 @@ class CompactRetrievalIndex:
         )
         self.mode: str = resolved_mode
         self.dim: int = eff_dim
+        eff_vs = validate_vector_space(vector_space, dim=eff_dim)
+        if eff_vs is not None and eff_dim != self.raw_dim:
+            raise ValueError(
+                f"Cannot MRL-truncate vectors from raw_dim={self.raw_dim} to dim={eff_dim} "
+                f"when vector_space={eff_vs!r}; pass pre-projected {eff_dim}D vectors"
+            )
+        self.vector_space: str | None = eff_vs
 
         work = (
             truncate_and_normalize(arr.astype(np.float32, copy=False), eff_dim)
@@ -436,6 +495,7 @@ class CompactRetrievalIndex:
         use_neon: bool = True,
         cpu_backend: CpuBackendMode = "auto",
         max_threads: int = 0,
+        vector_space: str | None = None,
     ) -> "CompactRetrievalIndex":
         """Construct a ``CompactRetrievalIndex`` directly from pre-quantized arrays with zero copying.
 
@@ -449,6 +509,7 @@ class CompactRetrievalIndex:
         if isinstance(dim, (bool, np.bool_)) or not isinstance(dim, (int, np.integer)) or int(dim) <= 0:
             raise ValueError(f"dim must be a positive integer, got {dim!r}")
         eff_dim = int(dim)
+        eff_vs = validate_vector_space(vector_space, dim=eff_dim)
 
         if raw_dim is None:
             eff_raw_dim = eff_dim
@@ -460,6 +521,10 @@ class CompactRetrievalIndex:
             ):
                 raise ValueError(f"raw_dim must be an integer >= dim ({eff_dim}), got {raw_dim!r}")
             eff_raw_dim = int(raw_dim)
+        if eff_vs is not None and eff_raw_dim != eff_dim:
+            raise ValueError(
+                f"raw_dim ({eff_raw_dim}) must equal dim ({eff_dim}) when vector_space={eff_vs!r}"
+            )
 
         if agg not in VALID_WINDOW_AGGS:
             raise ValueError(f"agg must be one of {sorted(VALID_WINDOW_AGGS)}, got {agg!r}")
@@ -593,6 +658,7 @@ class CompactRetrievalIndex:
         obj.num_docs = num_docs
         obj.mode = mode
         obj.dim = eff_dim
+        obj.vector_space = eff_vs
         obj.codes_i8 = bound_codes_i8
         obj.scales_f16 = bound_scales_f16
         obj.binary_u8 = bound_binary_u8
@@ -615,14 +681,27 @@ class CompactRetrievalIndex:
             return 1.0
         return float(fp32_bytes) / float(self.nbytes)
 
-    def _prepare_queries(self, query_vecs: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
+    def _prepare_queries(
+        self,
+        query_vecs: np.ndarray,
+        *,
+        query_vector_space: str | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, bool]:
+        idx_vs = getattr(self, "vector_space", None)
+        validate_vector_space_match(idx_vs, query_vector_space, context="CompactRetrievalIndex")
         raw_q = np.asarray(query_vecs)
         was_1d = raw_q.ndim == 1
         if was_1d:
             raw_q = raw_q[None, :]
         if raw_q.ndim != 2:
             raise ValueError(f"query_vecs must be 1D or 2D, got shape {raw_q.shape}")
-        if raw_q.shape[1] < self.dim:
+        if idx_vs is not None:
+            if raw_q.shape[1] != self.dim:
+                raise ValueError(
+                    f"query_vecs dim {raw_q.shape[1]} != index dim {self.dim} for "
+                    f"vector_space={idx_vs!r} (MRL prefix truncation is disallowed)"
+                )
+        elif raw_q.shape[1] < self.dim:
             raise ValueError(f"query_vecs dim {raw_q.shape[1]} < index dim {self.dim}")
         q_trunc = truncate_and_normalize(raw_q.astype(np.float32, copy=False), self.dim)
         return raw_q, q_trunc, was_1d
@@ -633,9 +712,10 @@ class CompactRetrievalIndex:
         *,
         agg: WindowAgg | None = None,
         hybrid_alpha: float | None = None,
+        query_vector_space: str | None = None,
     ) -> np.ndarray:
         """Compute exact `[Q, N_docs]` (`[N_docs]` if 1D query) similarity scores across all docs."""
-        _, q_trunc, was_1d = self._prepare_queries(query_vecs)
+        _, q_trunc, was_1d = self._prepare_queries(query_vecs, query_vector_space=query_vector_space)
         if self.codes_i8 is not None and self.scales_f16 is not None:
             q_i8, q_sc = quantize_int8_symmetric(q_trunc)
             win_scores = _int8_dot_scores(
@@ -672,6 +752,7 @@ class CompactRetrievalIndex:
         rerank_top_r: int = 256,
         agg: WindowAgg | None = None,
         hybrid_alpha: float | None = None,
+        query_vector_space: str | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return `(top_indices, top_scores)` of shape `[Q, k]` (`[k]` when `query_vecs` is 1D)."""
         if k <= 0:
@@ -681,7 +762,7 @@ class CompactRetrievalIndex:
             raise ValueError(f"agg must be one of {sorted(VALID_WINDOW_AGGS)}, got {eff_agg!r}")
         eff_alpha = self.default_hybrid_alpha if hybrid_alpha is None else float(hybrid_alpha)
 
-        raw_q, q_trunc, was_1d = self._prepare_queries(query_vecs)
+        raw_q, q_trunc, was_1d = self._prepare_queries(query_vecs, query_vector_space=query_vector_space)
         q_n = int(q_trunc.shape[0])
         eff_k = min(int(k), max(1, self.num_docs)) if self.num_docs > 0 else int(k)
 
@@ -848,7 +929,12 @@ class CompactRetrievalIndex:
                     )
                 return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
-        scores = self.score_all(q_trunc, agg=agg, hybrid_alpha=hybrid_alpha)
+        scores = self.score_all(
+            q_trunc,
+            agg=agg,
+            hybrid_alpha=hybrid_alpha,
+            query_vector_space=query_vector_space,
+        )
         out_idx = np.full((q_n, k), -1, dtype=np.int32)
         out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
         doc_ids = np.arange(self.num_docs, dtype=np.int32)
@@ -882,6 +968,7 @@ def build_engine_index(
     cpu_backend: CpuBackendMode = "auto",
     max_threads: int = 0,
     encode_mode: str | None = None,
+    vector_space: str | None = None,
     **encode_kwargs: Any,
 ) -> CompactRetrievalIndex:
     """DRY helper that encodes `corpus` (or accepts pre-encoded `np.ndarray`) and builds `CompactRetrievalIndex`."""
@@ -908,6 +995,7 @@ def build_engine_index(
         use_neon=use_neon,
         cpu_backend=cpu_backend,
         max_threads=max_threads,
+        vector_space=vector_space,
     )
 
 
@@ -994,6 +1082,7 @@ def build_compressed_index(
     l5_encoder: L5EncoderMode = "B2_4x2",
     fallback_to_e8: bool = False,
     use_metal: bool | None = None,
+    vector_space: str | None = None,
 ) -> Any:
     """Build a `.vpack v3` `CompressedVPackIndex` (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, or `l5_r4`)."""
     from .vpack_compressed import CompressedVPackIndex  # noqa: PLC0415
@@ -1008,6 +1097,7 @@ def build_compressed_index(
         l5_encoder=l5_encoder,
         fallback_to_e8=fallback_to_e8,
         use_metal=use_metal,
+        vector_space=vector_space,
     )
 
 
@@ -1017,10 +1107,16 @@ def score_compressed_dense(
     *,
     use_metal: bool | None = None,
     query_bits: int = 4,
+    query_vector_space: str | None = None,
 ) -> np.ndarray:
     """Compute Stage-1 compressed Dense similarity scores over a `CompressedVPackIndex`."""
     cidx = _unwrap_compressed_index(index)
-    return cidx.score_dense(query_vecs, use_metal=use_metal, query_bits=query_bits)
+    return cidx.score_dense(
+        query_vecs,
+        use_metal=use_metal,
+        query_bits=query_bits,
+        query_vector_space=query_vector_space,
+    )
 
 
 def search_compressed_dense(
@@ -1032,6 +1128,7 @@ def search_compressed_dense(
     rerank_fp16: np.ndarray | None = None,
     use_metal: bool | None = None,
     query_bits: int = 4,
+    query_vector_space: str | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Search a `CompressedVPackIndex` for Dense top-k (optional Stage-2 FP16 rerank, default R=100)."""
     cidx = _unwrap_compressed_index(index)
@@ -1042,6 +1139,7 @@ def search_compressed_dense(
         rerank_fp16=rerank_fp16,
         use_metal=use_metal,
         query_bits=query_bits,
+        query_vector_space=query_vector_space,
     )
 
 
@@ -1056,12 +1154,21 @@ def save_compressed_index(
     doc_titles: Sequence[str | None] | None = None,
     model_id: str = "unknown",
     pack_id: str = "",
+    vector_space: str | None = None,
 ) -> str:
     """Save a `CompressedVPackIndex` as a `.vpack v3` container + optional `.meta.json` sidecar."""
     from .vpack_compressed import write_vpack_v3  # noqa: PLC0415
 
     cidx = _unwrap_compressed_index(index)
     target = Path(out_path).expanduser().resolve()
+
+    cidx_vs = validate_vector_space(getattr(cidx, "vector_space", None), dim=cidx.dim)
+    arg_vs = validate_vector_space(vector_space, dim=cidx.dim) if vector_space is not None else None
+    if arg_vs is not None and cidx_vs is not None and arg_vs != cidx_vs:
+        raise ValueError(
+            f"vector_space ({arg_vs!r}) disagrees with index.vector_space ({cidx_vs!r})"
+        )
+    eff_vs = arg_vs if arg_vs is not None else cidx_vs
 
     eff_ids = doc_ids if doc_ids is not None else getattr(cidx, "doc_ids", None)
     eff_titles = doc_titles if doc_titles is not None else getattr(cidx, "doc_titles", None)
@@ -1077,11 +1184,12 @@ def save_compressed_index(
         rerank_sidecar=rerank_sidecar,
         model_id=model_id,
         pack_id=pack_id,
+        vector_space=eff_vs,
     )
 
     meta_path = _meta_sidecar_path(target)
-    if norm_ids is not None or norm_titles is not None:
-        payload = {
+    if norm_ids is not None or norm_titles is not None or eff_vs is not None:
+        payload: dict[str, Any] = {
             "schemaVersion": "1",
             "vpackName": target.name,
             "vpackSha256": digest,
@@ -1089,6 +1197,8 @@ def save_compressed_index(
             "docIds": list(norm_ids) if norm_ids is not None else None,
             "docTitles": list(norm_titles) if norm_titles is not None else None,
         }
+        if eff_vs is not None:
+            payload["vectorSpace"] = eff_vs
         raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         fd, tmp_name = tempfile.mkstemp(prefix=f".{meta_path.name}.", suffix=".tmp", dir=str(target.parent))
         os.close(fd)
@@ -1134,6 +1244,20 @@ def open_compressed_index(
                     raise ValueError(
                         f"Metadata sidecar docCount ({meta.get('docCount')}) != index.num_docs ({handle.index.num_docs})"
                     )
+                if "vectorSpace" in meta:
+                    raw_meta_vs = meta["vectorSpace"]
+                    if raw_meta_vs is None:
+                        raise ValueError(
+                            f"Invalid metadata sidecar 'vectorSpace' in {meta_path}: must be a non-empty string when present, got None"
+                        )
+                    meta_vs = validate_vector_space(raw_meta_vs, dim=handle.index.dim)
+                else:
+                    meta_vs = None
+                if meta_vs != handle.index.vector_space:
+                    raise ValueError(
+                        f"Metadata sidecar vectorSpace ({meta_vs!r}) disagrees with "
+                        f"vpack header vectorSpace ({handle.index.vector_space!r}) in {meta_path}"
+                    )
                 if trusted_sidecar_digest is not None:
                     norm_d = trusted_sidecar_digest.strip().lower()
                     if not norm_d.startswith("sha256:"):
@@ -1158,13 +1282,23 @@ def open_compressed_index(
         raise
 
 
-def _prepare_query_array_for_index(q_arr: np.ndarray, target_dim: int) -> np.ndarray:
+def _prepare_query_array_for_index(
+    q_arr: np.ndarray,
+    target_dim: int,
+    *,
+    allow_truncate: bool = True,
+) -> np.ndarray:
     from .vpack_compressed import l2_normalize_f32  # noqa: PLC0415
 
     arr = np.asarray(q_arr, dtype=np.float32)
     if arr.ndim not in (1, 2, 3):
         raise ValueError(f"Query array must be 1D, 2D, or 3D, got shape {arr.shape}")
     in_dim = int(arr.shape[-1])
+    if not allow_truncate and in_dim != target_dim:
+        raise ValueError(
+            f"Query embedding dim {in_dim} != index dim {target_dim} "
+            f"(MRL prefix truncation is disallowed for tagged vector spaces)"
+        )
     if in_dim < target_dim:
         raise ValueError(f"Query embedding dim {in_dim} < index dim {target_dim}")
     if in_dim == target_dim:
@@ -1282,15 +1416,26 @@ def search_engine_compressed_vectors(
     multivector_query: bool = False,
     return_doc_ids: bool = False,
     small_corpus_bypass: bool = True,
+    query_vector_space: str | None = None,
 ) -> tuple[Any, np.ndarray]:
     """Unified Dense / Multi-Vector MaxSim search over a `CompressedVPackIndex` or `VPackV3MmapHandle` (`fs-pr2h`)."""
     del is_mrl_trained  # Kept in signature for caller symmetry; truncation follows index.dim
     cidx = _unwrap_compressed_index(index)
+    idx_vs = getattr(cidx, "vector_space", None)
+    validate_vector_space_match(
+        idx_vs,
+        query_vector_space,
+        context="search_engine_compressed_vectors",
+    )
     if k <= 0:
         raise ValueError(f"k must be positive, got {k}")
     is_mv = cidx.is_multi_vector or doc_offsets is not None
     eff_top_r = int(rerank_top_r) if rerank_top_r is not None else int(cidx.default_rerank_top_r)
-    q_norm = _prepare_query_array_for_index(query_vecs, cidx.dim)
+    q_norm = _prepare_query_array_for_index(
+        query_vecs,
+        cidx.dim,
+        allow_truncate=(idx_vs is None),
+    )
 
     if not is_mv:
         if q_norm.ndim == 3:
@@ -1321,6 +1466,7 @@ def search_engine_compressed_vectors(
                 rerank_fp16=rerank_fp16,
                 use_metal=use_metal,
                 query_bits=query_bits,
+                query_vector_space=query_vector_space,
             )
     else:
         offs = (
@@ -1367,6 +1513,7 @@ def search_engine_compressed_vectors(
                 rerank_top_r=eff_top_r,
                 rerank_fp16=rerank_fp16,
                 use_metal=use_metal,
+                query_vector_space=query_vector_space,
             )
 
     if return_doc_ids:
@@ -1380,9 +1527,16 @@ def score_compressed_maxsim(
     *,
     doc_offsets: np.ndarray | list[int] | tuple[int, ...] | None = None,
     use_metal: bool | None = None,
+    query_vector_space: str | None = None,
 ) -> np.ndarray:
     """Compute Stage-1 compressed multi-vector `MaxSim` document scores over a `CompressedVPackIndex`."""
-    return index.score_maxsim(query_toks, doc_offsets=doc_offsets, use_metal=use_metal)
+    cidx = _unwrap_compressed_index(index)
+    return cidx.score_maxsim(
+        query_toks,
+        doc_offsets=doc_offsets,
+        use_metal=use_metal,
+        query_vector_space=query_vector_space,
+    )
 
 
 def search_compressed_maxsim(
@@ -1394,13 +1548,16 @@ def search_compressed_maxsim(
     rerank_top_r: int = 32,
     rerank_fp16: np.ndarray | None = None,
     use_metal: bool | None = None,
+    query_vector_space: str | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Search a `CompressedVPackIndex` for `MaxSim` top-k (optional Stage-2 FP16 rerank, default R=32)."""
-    return index.search_maxsim(
+    cidx = _unwrap_compressed_index(index)
+    return cidx.search_maxsim(
         query_toks,
         k=k,
         doc_offsets=doc_offsets,
         rerank_top_r=rerank_top_r,
         rerank_fp16=rerank_fp16,
         use_metal=use_metal,
+        query_vector_space=query_vector_space,
     )

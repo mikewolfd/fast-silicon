@@ -1252,4 +1252,257 @@ def test_write_vpack_v3_fixpoint_non_convergence_raises(
     assert not out_vp.exists()
 
 
+@pytest.mark.parametrize("codec", ["gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"])
+def test_vpack_v3_vector_space_roundtrip_and_fail_closed_mismatch(
+    tmp_path: Path,
+    codec: str,
+) -> None:
+    """Verify fail-closed `.vpack v3` `vectorSpace` tagging, zero-copy mmap round-trip, and mismatch rejection (`fs-8sy6`)."""
+    from fast_shared.retrieval_index import (  # noqa: PLC0415
+        CompactRetrievalIndex,
+        EMB2_Q512_QR_VECTOR_SPACE,
+        VALID_VECTOR_SPACES,
+        search_engine_compressed_vectors,
+    )
+    from fast_shared.vpack_compressed import (  # noqa: PLC0415
+        EMB2_Q512_QR_VECTOR_SPACE as VPACK_EMB2_VS,
+        VALID_VECTOR_SPACES as VPACK_VALID_VS,
+    )
+
+    assert EMB2_Q512_QR_VECTOR_SPACE == "emb2_q512_qr_v1"
+    assert VPACK_EMB2_VS is EMB2_Q512_QR_VECTOR_SPACE
+    assert VPACK_VALID_VS == VALID_VECTOR_SPACES == frozenset({"emb2_q512_qr_v1"})
+
+    dim = 512
+    n_docs = 24
+    docs, queries = _make_anisotropic_dense(n_docs, dim, n_queries=4, seed=4100)
+    rids = [[100 + i] for i in range(n_docs)]
+
+    # 1. Legacy untagged file omits `vectorSpace` from JSON header completely
+    untagged_vp = tmp_path / f"untagged_{codec}.vpack"
+    write_vpack_v3(untagged_vp, docs, rids, codec=codec, include_rerank_fp16=True, use_metal=False)
+    raw_u = untagged_vp.read_bytes()
+    hdr_u = json.loads(raw_u[16 : 16 + struct.unpack("<Q", raw_u[8:16])[0]].decode("utf-8"))
+    assert "vectorSpace" not in hdr_u
+
+    with open_vpack_v3(untagged_vp) as h_u:
+        assert h_u.vector_space is None
+        assert h_u.index.vector_space is None
+        # Untagged query succeeds; tagged query fails closed!
+        sc_ok = h_u.index.score_dense(queries, use_metal=False)
+        assert sc_ok.shape == (4, n_docs)
+        with pytest.raises(ValueError, match="Vector space mismatch"):
+            h_u.index.score_dense(queries, use_metal=False, query_vector_space=EMB2_Q512_QR_VECTOR_SPACE)
+        with pytest.raises(ValueError, match="Vector space mismatch"):
+            h_u.index.search_dense(queries, k=3, use_metal=False, query_vector_space=EMB2_Q512_QR_VECTOR_SPACE)
+        with pytest.raises(ValueError, match="Vector space mismatch"):
+            search_engine_compressed_vectors(
+                h_u, queries, k=3, use_metal=False, query_vector_space=EMB2_Q512_QR_VECTOR_SPACE
+            )
+
+    # 2. Tagged `emb2_q512_qr_v1` file persists `vectorSpace` and enforces matching query_vector_space
+    tagged_vp = tmp_path / f"tagged_{codec}.vpack"
+    digest = write_vpack_v3(
+        tagged_vp,
+        docs,
+        rids,
+        codec=codec,
+        include_rerank_fp16=True,
+        rerank_sidecar=(codec == "e8_2b"),
+        use_metal=False,
+        vector_space=EMB2_Q512_QR_VECTOR_SPACE,
+    )
+    raw_t = tagged_vp.read_bytes()
+    hdr_t = json.loads(raw_t[16 : 16 + struct.unpack("<Q", raw_t[8:16])[0]].decode("utf-8"))
+    assert hdr_t["vectorSpace"] == EMB2_Q512_QR_VECTOR_SPACE
+
+    with open_vpack_v3(tagged_vp, trusted_sidecar_digest=digest) as h_t:
+        assert h_t.vector_space == EMB2_Q512_QR_VECTOR_SPACE
+        assert h_t.index.vector_space == EMB2_Q512_QR_VECTOR_SPACE
+        cidx = h_t.index
+
+        # Matching query_vector_space succeeds across all helpers
+        sc = score_compressed_dense(h_t, docs[0], use_metal=False, query_vector_space=EMB2_Q512_QR_VECTOR_SPACE)
+        assert sc.shape == (n_docs,)
+        ti, ts = search_compressed_dense(
+            h_t, docs[0], k=3, rerank_top_r=16, use_metal=False, query_vector_space=EMB2_Q512_QR_VECTOR_SPACE
+        )
+        assert int(ti[0]) == 0 and float(ts[0]) > 0.99
+        for bypass in (True, False):
+            bi, bs = search_engine_compressed_vectors(
+                h_t,
+                docs[0],
+                k=3,
+                rerank_top_r=100,
+                use_metal=False,
+                small_corpus_bypass=bypass,
+                query_vector_space=EMB2_Q512_QR_VECTOR_SPACE,
+            )
+            assert int(bi[0]) == 0 and float(bs[0]) > 0.99
+
+        # Untagged query (query_vector_space=None) MUST fail closed everywhere (no silent recall collapse!)
+        with pytest.raises(ValueError, match="Vector space mismatch"):
+            cidx.score_dense(docs[0], use_metal=False)
+        with pytest.raises(ValueError, match="Vector space mismatch"):
+            cidx.search_dense(docs[0], k=3, use_metal=False)
+        with pytest.raises(ValueError, match="Vector space mismatch"):
+            score_compressed_dense(h_t, docs[0], use_metal=False)
+        with pytest.raises(ValueError, match="Vector space mismatch"):
+            search_compressed_dense(h_t, docs[0], k=3, use_metal=False)
+        for bypass in (True, False):
+            with pytest.raises(ValueError, match="Vector space mismatch"):
+                search_engine_compressed_vectors(
+                    h_t, docs[0], k=3, rerank_top_r=100, use_metal=False, small_corpus_bypass=bypass
+                )
+        # 768D query with matching tag still fails closed (no MRL prefix truncation for tagged spaces!)
+        q_768 = np.ones((768,), dtype=np.float32)
+        with pytest.raises(ValueError, match="MRL prefix truncation is disallowed"):
+            search_engine_compressed_vectors(
+                h_t, q_768, k=3, use_metal=False, query_vector_space=EMB2_Q512_QR_VECTOR_SPACE
+            )
+
+    # Generic RefSpec reader opening a tagged v3 file also fails closed on untagged search_rids!
+    with CompactRetrievalSemanticIndex.from_vpack(tagged_vp, trusted_sidecar_digest=digest) as sidx:
+        with pytest.raises(ValueError, match="Vector space mismatch"):
+            sidx.search_rids(docs[0], top_k=3)
+
+    # Multi-vector MaxSim tagged index also enforces query_vector_space
+    if codec == "e8_2b":
+        offs = np.array([0, 4, 8, 16, 24], dtype=np.int32)
+        mv_idx = CompressedVPackIndex.build(
+            docs, codec=codec, doc_offsets=offs, use_metal=False, vector_space=EMB2_Q512_QR_VECTOR_SPACE
+        )
+        q_toks = docs[8:16]
+        ms_i, _ = search_compressed_maxsim(
+            mv_idx, q_toks, k=2, rerank_top_r=4, use_metal=False, query_vector_space=EMB2_Q512_QR_VECTOR_SPACE
+        )
+        assert int(ms_i[0]) == 2
+        with pytest.raises(ValueError, match="Vector space mismatch"):
+            score_compressed_maxsim(mv_idx, q_toks, use_metal=False)
+        with pytest.raises(ValueError, match="Vector space mismatch"):
+            search_compressed_maxsim(mv_idx, q_toks, k=2, use_metal=False)
+
+        # CompactRetrievalIndex INT8 with vector_space also fails closed on mismatch
+        c_int8 = CompactRetrievalIndex(docs, mode="int8", vector_space=EMB2_Q512_QR_VECTOR_SPACE)
+        assert c_int8.vector_space == EMB2_Q512_QR_VECTOR_SPACE and c_int8.dim == 512
+        ci, cs = c_int8.search(docs[0], k=3, query_vector_space=EMB2_Q512_QR_VECTOR_SPACE)
+        assert int(ci[0]) == 0 and float(cs[0]) > 0.98
+        with pytest.raises(ValueError, match="Vector space mismatch"):
+            c_int8.search(docs[0], k=3)
+        with pytest.raises(ValueError, match="Vector space mismatch"):
+            c_int8.score_all(docs[0])
+        with pytest.raises(ValueError, match="MRL prefix truncation is disallowed"):
+            c_int8.search(np.ones((768,), dtype=np.float32), k=3, query_vector_space=EMB2_Q512_QR_VECTOR_SPACE)
+        # Disallow MRL truncation during CompactRetrievalIndex build when vector_space is set
+        with pytest.raises(ValueError, match="Cannot MRL-truncate"):
+            CompactRetrievalIndex(
+                np.ones((4, 768), dtype=np.float32),
+                mode="mrl_int8",
+                mrl_dim=512,
+                vector_space=EMB2_Q512_QR_VECTOR_SPACE,
+            )
+
+
+def test_vpack_v3_vector_space_header_corruption_and_zero_fd_leak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `open_vpack_v3` & `write_vpack_v3` fail closed on invalid/unknown/wrong-dim `vectorSpace` with zero FD/mmap leak."""
+    import fast_shared.vpack_compressed as vpack_mod  # noqa: PLC0415
+    from fast_shared.vpack_compressed import EMB2_Q512_QR_VECTOR_SPACE  # noqa: PLC0415
+
+    vecs_512 = l2_normalize_f32(np.random.default_rng(512).standard_normal((8, 512)).astype(np.float32))
+    vecs_384 = l2_normalize_f32(np.random.default_rng(384).standard_normal((8, 384)).astype(np.float32))
+
+    # Reject invalid vector_space inputs at write time without leaving artifacts
+    for bad_vs in (True, False, 123, "", "   ", " emb2_q512_qr_v1 ", "unknown_space_v1"):
+        bad_out = tmp_path / "should_not_exist.vpack"
+        with pytest.raises(ValueError, match="vector_space"):
+            write_vpack_v3(bad_out, vecs_512, codec="gw1b_fwht", use_metal=False, vector_space=bad_vs)  # type: ignore[arg-type]
+        assert not bad_out.exists()
+
+    # Reject dim != 512 for emb2_q512_qr_v1
+    with pytest.raises(ValueError, match="requires dim=512"):
+        write_vpack_v3(
+            tmp_path / "bad_dim.vpack",
+            vecs_384,
+            codec="gw1b_fwht",
+            use_metal=False,
+            vector_space=EMB2_Q512_QR_VECTOR_SPACE,
+        )
+
+    # Empty N=0 tagged container still fails closed when queried with None
+    empty_vp = tmp_path / "empty_tagged.vpack"
+    write_vpack_v3(
+        empty_vp,
+        np.empty((0, 512), dtype=np.float32),
+        [],
+        codec="gw1b_fwht",
+        use_metal=False,
+        vector_space=EMB2_Q512_QR_VECTOR_SPACE,
+    )
+    with open_vpack_v3(empty_vp) as h_empty:
+        assert h_empty.vector_space == EMB2_Q512_QR_VECTOR_SPACE
+        with pytest.raises(ValueError, match="Vector space mismatch"):
+            h_empty.index.score_dense(vecs_512[0], use_metal=False)
+
+    # Header corruption checks with strict mmap & FD leak tracking
+    base_512_vp = tmp_path / "base_512.vpack"
+    write_vpack_v3(base_512_vp, vecs_512, codec="gw1b_fwht", include_rerank_fp16=False, use_metal=False)
+    base_512_bytes = base_512_vp.read_bytes()
+
+    base_384_vp = tmp_path / "base_384.vpack"
+    write_vpack_v3(base_384_vp, vecs_384, codec="gw1b_fwht", include_rerank_fp16=False, use_metal=False)
+    base_384_bytes = base_384_vp.read_bytes()
+
+    opened_mmaps: list[Any] = []
+    orig_mmap = vpack_mod.mmap.mmap
+
+    def _tracked_mmap(*args: Any, **kwargs: Any) -> Any:
+        mm_obj = orig_mmap(*args, **kwargs)
+        opened_mmaps.append(mm_obj)
+        return mm_obj
+
+    monkeypatch.setattr(vpack_mod.mmap, "mmap", _tracked_mmap)
+    fd_dir = Path("/dev/fd")
+    fds_before = len(list(fd_dir.iterdir())) if fd_dir.is_dir() else None
+
+    for tag, bad_val in (
+        ("none", None),
+        ("bool_true", True),
+        ("bool_false", False),
+        ("int", 42),
+        ("list", ["emb2_q512_qr_v1"]),
+        ("empty", ""),
+        ("ws", "   "),
+        ("padded", " emb2_q512_qr_v1 "),
+        ("unknown", "future_space_v9"),
+    ):
+        corrupt_vp = tmp_path / f"corrupt_vs_{tag}.vpack"
+        corrupt_vp.write_bytes(
+            _rewrite_v3_header(base_512_bytes, lambda h, v=bad_val: h.__setitem__("vectorSpace", v))
+        )
+        with pytest.raises(ValueError, match="vectorSpace|vector_space"):
+            open_vpack_v3(corrupt_vp)
+        with pytest.raises(ValueError, match="vectorSpace|vector_space"):
+            CompactRetrievalSemanticIndex.from_vpack(corrupt_vp)
+
+    # Valid vectorSpace name paired with wrong dim (384 != 512) rejected with zero leak
+    wrong_dim_vp = tmp_path / "corrupt_vs_wrong_dim.vpack"
+    wrong_dim_vp.write_bytes(
+        _rewrite_v3_header(
+            base_384_bytes, lambda h: h.__setitem__("vectorSpace", EMB2_Q512_QR_VECTOR_SPACE)
+        )
+    )
+    with pytest.raises(ValueError, match="requires dim=512"):
+        open_vpack_v3(wrong_dim_vp)
+
+    assert len(opened_mmaps) > 0
+    assert all(m.closed for m in opened_mmaps), "Leaked unclosed mmap handle after vectorSpace validation failure"
+    if fds_before is not None:
+        fds_after = len(list(fd_dir.iterdir()))
+        assert fds_after <= fds_before
+
+
+
 

@@ -43,6 +43,14 @@ from typing import Any, Literal
 
 import numpy as np
 
+from .retrieval_index import (
+    EMB2_Q512_QR_VECTOR_SPACE,
+    VALID_VECTOR_SPACES,
+    VectorSpace,
+    validate_vector_space,
+    validate_vector_space_match,
+)
+
 VPACK_MAGIC: bytes = b"RFVP0001"
 VPACK_V2_SCHEMA_VERSION: str = "2"
 VPACK_V3_SCHEMA_VERSION: str = "3"
@@ -4162,6 +4170,7 @@ class CompressedVPackIndex:
     doc_offsets_i32: np.ndarray | None = None
     rerank_fp16: np.ndarray | None = None
     rerank_sidecar_name: str | None = None
+    vector_space: str | None = None
     _r1_f32: np.ndarray = field(init=False, repr=False)
     _r2_f32: np.ndarray = field(init=False, repr=False)
     _mlx_cache: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
@@ -4169,6 +4178,7 @@ class CompressedVPackIndex:
     def __post_init__(self) -> None:
         self.codec = validate_v3_codec(self.codec)
         self.dim = validate_v3_dim(self.dim)
+        self.vector_space = validate_vector_space(self.vector_space, dim=self.dim)
         self.fwht_seed = int(self.fwht_seed)
         r1, r2 = _cached_fwht_signs(self.dim, self.fwht_seed)
         self._r1_f32 = r1
@@ -4252,13 +4262,16 @@ class CompressedVPackIndex:
         l5_encoder: Literal["B2_4x2", "B2_1x1"] = "B2_4x2",
         fallback_to_e8: bool = False,
         use_metal: bool | None = None,
+        vector_space: str | None = None,
     ) -> CompressedVPackIndex:
         """Build a `CompressedVPackIndex` from `[N, D]` embeddings (L2-normalized automatically)."""
+        validate_vector_space(vector_space)
         eff_codec = resolve_v3_codec(codec, use_metal=use_metal, fallback_to_e8=fallback_to_e8)
         arr = np.asarray(vectors, dtype=np.float32)
         if arr.ndim != 2:
             raise ValueError(f"vectors must be a 2D array [N, D], got shape {arr.shape}")
         n_vecs, dim = int(arr.shape[0]), validate_v3_dim(int(arr.shape[1]))
+        eff_vs = validate_vector_space(vector_space, dim=dim)
 
         offs_i32: np.ndarray | None = None
         if doc_offsets is not None:
@@ -4293,6 +4306,7 @@ class CompressedVPackIndex:
                     norms_f16=np.empty((0,), dtype=np.float16),
                     doc_offsets_i32=offs_i32,
                     rerank_fp16=rerank_f16,
+                    vector_space=eff_vs,
                 )
             if eff_codec == "pq4d_c16":
                 return cls(
@@ -4304,6 +4318,7 @@ class CompressedVPackIndex:
                     codebook_f32=np.zeros((16, 4), dtype=np.float32),
                     doc_offsets_i32=offs_i32,
                     rerank_fp16=rerank_f16,
+                    vector_space=eff_vs,
                 )
             if eff_codec == "l5_r4":
                 return cls(
@@ -4315,6 +4330,7 @@ class CompressedVPackIndex:
                     scale_bias_f16=np.empty((0, 2), dtype=np.float16),
                     doc_offsets_i32=offs_i32,
                     rerank_fp16=rerank_f16,
+                    vector_space=eff_vs,
                 )
             return cls(
                 codec=eff_codec,
@@ -4325,6 +4341,7 @@ class CompressedVPackIndex:
                 scale_bias_f16=np.empty((0, 2), dtype=np.float16),
                 doc_offsets_i32=offs_i32,
                 rerank_fp16=rerank_f16,
+                vector_space=eff_vs,
             )
 
         mu_f32 = np.ascontiguousarray(
@@ -4373,6 +4390,7 @@ class CompressedVPackIndex:
                 norms_f16=norms_f16,
                 doc_offsets_i32=offs_i32,
                 rerank_fp16=rerank_f16,
+                vector_space=eff_vs,
             )
 
         if eff_codec == "pq4d_c16":
@@ -4388,6 +4406,7 @@ class CompressedVPackIndex:
                 codebook_f32=cb_f32,
                 doc_offsets_i32=offs_i32,
                 rerank_fp16=rerank_f16,
+                vector_space=eff_vs,
             )
 
         if eff_codec == "l5_r4":
@@ -4403,6 +4422,7 @@ class CompressedVPackIndex:
                 scale_bias_f16=sb_f16,
                 doc_offsets_i32=offs_i32,
                 rerank_fp16=rerank_f16,
+                vector_space=eff_vs,
             )
 
         codes_u32, sb_f16 = encode_e8_2b(d_c_rot, symmetric=True, use_metal=use_metal)
@@ -4415,6 +4435,7 @@ class CompressedVPackIndex:
             scale_bias_f16=sb_f16,
             doc_offsets_i32=offs_i32,
             rerank_fp16=rerank_f16,
+            vector_space=eff_vs,
         )
 
     def _get_mlx_buffers(self, mx: Any, *, need_rerank: bool = False) -> dict[str, Any]:
@@ -4493,6 +4514,7 @@ class CompressedVPackIndex:
         *,
         use_metal: bool | None = None,
         query_bits: int = 4,
+        query_vector_space: str | None = None,
     ) -> np.ndarray:
         """Compute Stage-1 compressed Dense similarity scores `[Q, N]` (`[N]` if 1D query).
 
@@ -4500,6 +4522,11 @@ class CompressedVPackIndex:
         asymmetric query scoring over existing on-disk 1-bit `d_bits` (`2x-5.3x` smaller rerank
         budget at `~1.00x` Stage-1 time), while `query_bits=1` selects the legacy 1-bit symmetric scorer.
         """
+        validate_vector_space_match(
+            self.vector_space,
+            query_vector_space,
+            context="CompressedVPackIndex.score_dense",
+        )
         if query_bits not in (1, 4):
             raise ValueError(f"query_bits must be 1 or 4, got {query_bits!r}")
         q2, was_1d = self._normalize_queries(query_vecs)
@@ -4547,11 +4574,17 @@ class CompressedVPackIndex:
         *,
         doc_offsets: np.ndarray | Sequence[int] | None = None,
         use_metal: bool | None = None,
+        query_vector_space: str | None = None,
     ) -> np.ndarray:
         """Compute Stage-1 compressed `MaxSim` document scores.
 
         Accepts `[Q_toks, D]` (returns `[N_docs]`) or `[N_q, Q_toks, D]` (returns `[N_q, N_docs]`).
         """
+        validate_vector_space_match(
+            self.vector_space,
+            query_vector_space,
+            context="CompressedVPackIndex.score_maxsim",
+        )
         offs = (
             np.ascontiguousarray(doc_offsets, dtype=np.int32)
             if doc_offsets is not None
@@ -4625,6 +4658,7 @@ class CompressedVPackIndex:
                 q_normed[qi],
                 use_metal=use_metal if self.codec in ("e8_2b", "l5_r4") else False,
                 query_bits=1 if self.codec == "gw1b_fwht" else 4,
+                query_vector_space=query_vector_space,
             )
             out[qi] = maxsim_aggregate_cpu(tok_scores, offs)
         return out[0] if was_2d else out
@@ -4638,8 +4672,14 @@ class CompressedVPackIndex:
         rerank_fp16: np.ndarray | None = None,
         use_metal: bool | None = None,
         query_bits: int = 4,
+        query_vector_space: str | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Search Dense index returning `(top_k_indices [Q, k], top_k_scores [Q, k])`."""
+        validate_vector_space_match(
+            self.vector_space,
+            query_vector_space,
+            context="CompressedVPackIndex.search_dense",
+        )
         if k <= 0:
             raise ValueError(f"k must be positive, got {k}")
         q2, was_1d = self._normalize_queries(query_vecs)
@@ -4694,7 +4734,12 @@ class CompressedVPackIndex:
                 out_sc[qi, :eff_k] = cand_sc[qi, order]
             return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
-        stage1 = self.score_dense(q2, use_metal=use_metal, query_bits=query_bits)
+        stage1 = self.score_dense(
+            q2,
+            use_metal=use_metal,
+            query_bits=query_bits,
+            query_vector_space=query_vector_space,
+        )
         out_idx = np.full((q_n, k), -1, dtype=np.int32)
         out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
         all_ids = np.arange(n_vecs, dtype=np.int32)
@@ -4729,8 +4774,14 @@ class CompressedVPackIndex:
         rerank_top_r: int = DEFAULT_MAXSIM_RERANK_TOP_R,
         rerank_fp16: np.ndarray | None = None,
         use_metal: bool | None = None,
+        query_vector_space: str | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Search Multi-Vector `MaxSim` index returning `(top_k_docs, top_k_scores)`."""
+        validate_vector_space_match(
+            self.vector_space,
+            query_vector_space,
+            context="CompressedVPackIndex.search_maxsim",
+        )
         if k <= 0:
             raise ValueError(f"k must be positive, got {k}")
         offs = (
@@ -4756,7 +4807,12 @@ class CompressedVPackIndex:
         eff_r = min(max(eff_k, int(rerank_top_r)), n_docs)
         rr_store = rerank_fp16 if rerank_fp16 is not None else self.rerank_fp16
 
-        stage1 = self.score_maxsim(q_normed, doc_offsets=offs, use_metal=use_metal)
+        stage1 = self.score_maxsim(
+            q_normed,
+            doc_offsets=offs,
+            use_metal=use_metal,
+            query_vector_space=query_vector_space,
+        )
         out_idx = np.full((n_q, k), -1, dtype=np.int32)
         out_sc = np.full((n_q, k), -1e30, dtype=np.float32)
         all_docs = np.arange(n_docs, dtype=np.int32)
@@ -4842,6 +4898,7 @@ def write_vpack_v3(
     model_id: str = "unknown",
     pack_id: str = "",
     use_metal: bool | None = None,
+    vector_space: str | None = None,
 ) -> str:
     """Write a backward-compatible `.vpack v3` (`RFVP0001`, `schemaVersion = "3"`) container.
 
@@ -4849,12 +4906,20 @@ def write_vpack_v3(
     When `rerank_sidecar=True` and `include_rerank_fp16=True`, the FP16 rerank vectors are written
     to a sibling `<stem>.rerank.f16` file so the primary `.vpack` remains 15.7x-16.0x compressed.
     """
+    validate_vector_space(vector_space)
     target = Path(out_path).expanduser().resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
 
     if isinstance(vectors, CompressedVPackIndex):
         cidx = vectors
         eff_codec = cidx.codec
+        cidx_vs = validate_vector_space(cidx.vector_space, dim=cidx.dim)
+        arg_vs = validate_vector_space(vector_space, dim=cidx.dim) if vector_space is not None else None
+        if arg_vs is not None and cidx_vs is not None and arg_vs != cidx_vs:
+            raise ValueError(
+                f"write_vpack_v3 vector_space ({arg_vs!r}) disagrees with index.vector_space ({cidx_vs!r})"
+            )
+        eff_vector_space = arg_vs if arg_vs is not None else cidx_vs
     else:
         eff_codec = resolve_v3_codec(codec, use_metal=use_metal, fallback_to_e8=fallback_to_e8)
         cidx = CompressedVPackIndex.build(
@@ -4867,7 +4932,9 @@ def write_vpack_v3(
             l5_encoder=l5_encoder,
             fallback_to_e8=False,
             use_metal=use_metal,
+            vector_space=vector_space,
         )
+        eff_vector_space = cidx.vector_space
 
     n_vecs = cidx.num_vectors
     n_docs = cidx.num_docs
@@ -4979,6 +5046,8 @@ def write_vpack_v3(
         "builtAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "sections": {},
     }
+    if eff_vector_space is not None:
+        base_header["vectorSpace"] = eff_vector_space
 
     sec_meta: dict[str, dict[str, int]] = {}
     header_bytes = b""
@@ -5038,6 +5107,7 @@ class VPackV3MmapHandle:
         self.path = path
         self.header = header
         self.index = index
+        self.vector_space: str | None = index.vector_space
         self.rid_offsets_u32 = rid_offsets_u32
         self.rids_u32 = rids_u32
         self.rid_to_vidx_u32 = rid_to_vidx_u32
@@ -5187,6 +5257,16 @@ def open_vpack_v3(
                 f"in {resolved}"
             )
         fwht_seed = _req_int("fwhtSeed", min_val=0) if "fwhtSeed" in header else DEFAULT_FWHT_SEED
+        if "vectorSpace" in header:
+            raw_vs = header["vectorSpace"]
+            if raw_vs is None:
+                raise ValueError(
+                    f"Invalid vpack v3 header field 'vectorSpace': must be a non-empty string "
+                    f"when present (omit for untagged default), got None in {resolved}"
+                )
+            vector_space = validate_vector_space(raw_vs, dim=dim)
+        else:
+            vector_space = None
 
         secs = header.get("sections")
         if not isinstance(secs, dict):
@@ -5375,6 +5455,7 @@ def open_vpack_v3(
             doc_offsets_i32=doc_offs_view,
             rerank_fp16=rerank_view,
             rerank_sidecar_name=sidecar_name if isinstance(sidecar_name, str) else None,
+            vector_space=vector_space,
         )
         return VPackV3MmapHandle(
             path=resolved,
@@ -5418,9 +5499,11 @@ __all__ = [
     "DEFAULT_FWHT_SEED",
     "DEFAULT_MAXSIM_RERANK_TOP_R",
     "E8_DIM",
+    "EMB2_Q512_QR_VECTOR_SPACE",
     "L5_DIM",
     "L5_R4_DEFAULT_ALPHA",
     "L5_R4_WORDS_PER_128D",
+    "VALID_VECTOR_SPACES",
     "VALID_VPACK_V3_CODECS",
     "VPACK_MAGIC",
     "VPACK_V2_SCHEMA_VERSION",
@@ -5428,6 +5511,7 @@ __all__ = [
     "CompressedVPackIndex",
     "VPackV3Codec",
     "VPackV3MmapHandle",
+    "VectorSpace",
     "dequantize_e8_2b",
     "dequantize_l5_r4",
     "e8_2b_dense_score_metal",
@@ -5476,5 +5560,7 @@ __all__ = [
     "unpack_sign_bits_u32",
     "validate_v3_codec",
     "validate_v3_dim",
+    "validate_vector_space",
+    "validate_vector_space_match",
     "write_vpack_v3",
 ]
