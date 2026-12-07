@@ -28,7 +28,7 @@ from pathlib import Path
 import shutil
 import struct
 import sys
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 import uuid
 
 import numpy as np
@@ -602,6 +602,79 @@ def quantize_q4_0_sym_u32(
     )
 
 
+def quantize_affine_bits_u32(
+    weight_f32: np.ndarray,
+    *,
+    bits: int = 4,
+    group_size: int = DEFAULT_GROUP_SIZE,
+    x_cal_f32: np.ndarray | None = None,
+    drq_beta: float = 0.0,
+) -> tuple[RawTensor, RawTensor, RawTensor]:
+    """Quantize 2D `(out_f, in_f)` weights into bit-exact MLX `uint32` `bits in {3, 4, 8}` affine tuples.
+
+    Delegates to `fast_shared.gptq_mlx_packer` so pre-rounded BF16 `(scales, biases)` and direct
+    `uint32` packing guarantee `repack_max_err == 0.0` (RTN when `x_cal_f32 is None`, GPTQ when provided).
+    """
+    from fast_shared.gptq_mlx_packer import (
+        compute_gptq_cholesky_hinv,
+        pack_q_int_u32,
+        quantize_gptq_arrays,
+    )
+
+    if weight_f32.ndim != 2:
+        raise ValueError(f"Expected 2D matrix for quantization, got shape {weight_f32.shape}")
+    out_f, in_f = int(weight_f32.shape[0]), int(weight_f32.shape[1])
+    if bits not in (3, 4, 8):
+        raise ValueError(f"Unsupported bits={bits}; expected 3, 4, or 8")
+    if in_f % group_size != 0 or (in_f * bits) % 32 != 0:
+        raise ValueError(f"Input dim {in_f} incompatible with bits={bits}, group_size={group_size}")
+
+    w = np.ascontiguousarray(weight_f32, dtype=np.float32)
+    n_groups = in_f // group_size
+    if x_cal_f32 is not None:
+        try:
+            u_hinv, dead = compute_gptq_cholesky_hinv(x_cal_f32, drq_beta=drq_beta)
+        except np.linalg.LinAlgError:
+            u_hinv, dead = None, None
+        q_int, scales_f32, biases_f32, _ = quantize_gptq_arrays(
+            w, u_hinv, dead, bits=bits, group_size=group_size
+        )
+        packed_u32 = pack_q_int_u32(q_int, bits=bits)
+        scales_u16 = f32_to_bf16_u16(scales_f32)
+        biases_u16 = f32_to_bf16_u16(biases_f32)
+        return (
+            RawTensor(dtype="U32", shape=tuple(int(d) for d in packed_u32.shape), array=np.ascontiguousarray(packed_u32, dtype=np.dtype("<u4"))),
+            RawTensor(dtype="BF16", shape=(out_f, n_groups), array=np.ascontiguousarray(scales_u16, dtype=np.dtype("<u2"))),
+            RawTensor(dtype="BF16", shape=(out_f, n_groups), array=np.ascontiguousarray(biases_u16, dtype=np.dtype("<u2"))),
+        )
+
+    # RTN path with pre-rounded BF16 scales/biases (repack_max_err == 0.0)
+    maxq = float((1 << bits) - 1)
+    wg = w.reshape(out_f, n_groups, group_size)
+    biases_u16 = f32_to_bf16_u16(wg.min(axis=-1))
+    biases_f32 = bf16_u16_to_f32(biases_u16)
+    span = np.maximum(wg.max(axis=-1) - biases_f32, 0.0)
+    raw_scale = np.where(span > 0.0, span / maxq, 1.0).astype(np.float32)
+    scales_u16 = f32_to_bf16_u16(raw_scale)
+    scales_f32 = bf16_u16_to_f32(scales_u16)
+    zero_mask = scales_f32 == 0.0
+    if np.any(zero_mask):
+        fallback_u16 = np.where(span <= 0.0, _BF16_ONE_U16, _BF16_MIN_POS_NORMAL_U16)
+        scales_u16 = np.where(zero_mask, fallback_u16, scales_u16).astype(np.uint16)
+        scales_f32 = bf16_u16_to_f32(scales_u16)
+    q_int = np.clip(
+        np.rint((wg - biases_f32[:, :, None]) / scales_f32[:, :, None]),
+        0.0,
+        maxq,
+    ).astype(np.uint32).reshape(out_f, in_f)
+    packed_u32 = pack_q_int_u32(q_int, bits=bits)
+    return (
+        RawTensor(dtype="U32", shape=tuple(int(d) for d in packed_u32.shape), array=np.ascontiguousarray(packed_u32, dtype=np.dtype("<u4"))),
+        RawTensor(dtype="BF16", shape=(out_f, n_groups), array=np.ascontiguousarray(scales_u16, dtype=np.dtype("<u2"))),
+        RawTensor(dtype="BF16", shape=(out_f, n_groups), array=np.ascontiguousarray(biases_u16, dtype=np.dtype("<u2"))),
+    )
+
+
 def dequantize_affine_u32(
     packed_u32: RawTensor | np.ndarray,
     scales: RawTensor | np.ndarray,
@@ -610,18 +683,25 @@ def dequantize_affine_u32(
     bits: int = 8,
     group_size: int = DEFAULT_GROUP_SIZE,
 ) -> np.ndarray:
-    """Dequantize MLX `uint32` `bits in {2, 4, 8}` affine `(weight, scales, biases)` -> `float32 [out_f, in_f]`."""
-    if bits not in (2, 4, 8):
-        raise ValueError(f"Unsupported bits={bits}; expected 2, 4, or 8")
+    """Dequantize MLX `uint32` `bits in {2, 3, 4, 8}` affine `(weight, scales, biases)` -> `float32 [out_f, in_f]`."""
+    if bits not in (2, 3, 4, 8):
+        raise ValueError(f"Unsupported bits={bits}; expected 2, 3, 4, or 8")
     w_arr = packed_u32.array if isinstance(packed_u32, RawTensor) else packed_u32
     w_u32 = np.ascontiguousarray(w_arr, dtype=np.uint32)
     out_f, packed_cols = w_u32.shape
-    pack_factor = 32 // bits
-    in_f = packed_cols * pack_factor
-    n_groups = in_f // group_size
-    mask = np.uint32((1 << bits) - 1)
-    parts = [((w_u32 >> np.uint32(bits * i)) & mask).astype(np.float32) for i in range(pack_factor)]
-    q = np.stack(parts, axis=-1).reshape(out_f, n_groups, group_size)
+    if bits == 3:
+        from fast_shared.gptq_mlx_packer import unpack_q_int_u32
+
+        in_f = (packed_cols * 32) // 3
+        n_groups = in_f // group_size
+        q = unpack_q_int_u32(w_u32, bits=3).astype(np.float32).reshape(out_f, n_groups, group_size)
+    else:
+        pack_factor = 32 // bits
+        in_f = packed_cols * pack_factor
+        n_groups = in_f // group_size
+        mask = np.uint32((1 << bits) - 1)
+        parts = [((w_u32 >> np.uint32(bits * i)) & mask).astype(np.float32) for i in range(pack_factor)]
+        q = np.stack(parts, axis=-1).reshape(out_f, n_groups, group_size)
 
     s_f32 = (scales.to_float32() if isinstance(scales, RawTensor) else np.asarray(scales, dtype=np.float32)).reshape(
         out_f, n_groups, 1
@@ -780,6 +860,9 @@ def _transform_kept_tensor(
     bf16_mlp_keys: list[str],
     unquantized_other_keys: list[str],
     remapped_vocab_keys: list[str],
+    module_bits_override: Mapping[str, int] | None = None,
+    gptq_hessians: Mapping[str, np.ndarray] | None = None,
+    drq_beta: float = 0.0,
 ) -> dict[str, RawTensor]:
     """Transform one kept source tensor into output tensor(s) (preserving full input embeddings)."""
     enable_quant = bool(quantize_non_mlp_8bit or quant_mode == "qat_q4_0")
@@ -805,6 +888,40 @@ def _transform_kept_tensor(
         out[k] = t
         bf16_mlp_keys.append(k)
         return out
+
+    # 3. Explicit per-module mixed-bit / GPTQ override (Fork-KKT / DuoRate allocation map)
+    if (
+        module_bits_override is not None
+        and k.endswith(".weight")
+        and len(t.shape) == 2
+        and t.shape[1] % group_size == 0
+        and t.dtype in _FLOAT_SAFETENSORS_DTYPES
+    ):
+        prefix = k[: -len(".weight")]
+        canon = prefix
+        while canon.startswith(("language_model.", "model.")):
+            canon = canon.split(".", 1)[1]
+        cand_keys = (prefix, _strip_model_prefix(prefix), canon)
+        ov_bits = next((module_bits_override[ck] for ck in cand_keys if ck in module_bits_override), None)
+        if ov_bits in (3, 4, 8) and (t.shape[1] * int(ov_bits)) % 32 == 0:
+            h_mat = (
+                next((gptq_hessians[ck] for ck in cand_keys if ck in gptq_hessians), None)
+                if gptq_hessians is not None
+                else None
+            )
+            qw, qs, qb = quantize_affine_bits_u32(
+                t.to_float32(),
+                bits=int(ov_bits),
+                group_size=group_size,
+                x_cal_f32=h_mat,
+                drq_beta=drq_beta,
+            )
+            out[f"{prefix}.weight"] = qw
+            out[f"{prefix}.scales"] = qs
+            out[f"{prefix}.biases"] = qb
+            quantized_modules.append(prefix)
+            module_quant_meta[prefix] = {"group_size": int(group_size), "bits": int(ov_bits)}
+            return out
 
     # 3a. QAT symmetric `q4_0` `g32` mode (`bits=4, group_size=32`, with `8-bit` PLE gate/proj)
     if (
@@ -932,6 +1049,9 @@ def pack_checkpoint_tensors(
     kept_old_ids: np.ndarray | None = None,
     full_vocab_size: int | None = None,
     materialize_pruned_lm_head: bool = False,
+    module_bits_override: Mapping[str, int] | None = None,
+    gptq_hessians: Mapping[str, np.ndarray] | None = None,
+    drq_beta: float = 0.0,
 ) -> tuple[dict[str, RawTensor], PackReport]:
     """Transform a raw BF16/multi-dtype tensor dict into a stripped, packed dict."""
     eff_mode = _resolve_quant_mode(quant_mode, None)
@@ -981,6 +1101,9 @@ def pack_checkpoint_tensors(
             bf16_mlp_keys=bf16_mlp_keys,
             unquantized_other_keys=unquantized_other_keys,
             remapped_vocab_keys=remapped_vocab_keys,
+            module_bits_override=module_bits_override,
+            gptq_hessians=gptq_hessians,
+            drq_beta=drq_beta,
         )
         packed.update(transformed)
 
@@ -1000,6 +1123,9 @@ def pack_checkpoint_tensors(
                 bf16_mlp_keys=bf16_mlp_keys,
                 unquantized_other_keys=unquantized_other_keys,
                 remapped_vocab_keys=remapped_vocab_keys,
+                module_bits_override=module_bits_override,
+                gptq_hessians=gptq_hessians,
+                drq_beta=drq_beta,
             )
             packed.update(lm_items)
 

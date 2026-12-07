@@ -45,6 +45,15 @@ from .paths import Gemma4Paths, resolve_paths
 from .tokenizer import DEFAULT_KEPT_VOCAB_SIZE, FULL_VOCAB_SIZE, VocabRemapper
 
 try:
+    from fast_shared.moe_qmv_metal import (
+        moe_qmv_uniform_switch_glu,
+        supports_moe_qmv_metal,
+    )
+except ImportError:
+    moe_qmv_uniform_switch_glu = None  # type: ignore[assignment]
+    supports_moe_qmv_metal = None  # type: ignore[assignment]
+
+try:
     from fast_shared.metal_mpp_int8 import (
         get_or_pack_affine_module_weights,
         mpp_quantized_linear,
@@ -685,6 +694,19 @@ class Gemma4Router:
         self.scaled_norm_w = self.scaled_norm_w_f32.astype(dtype)
         self.top_k = int(top_k)
         self.eps = float(eps)
+        self.proj_w_f32_t: mx.array | None = None
+        if isinstance(proj, nn.Linear):
+            self.proj_w_f32_t = mx.contiguous(proj.weight.astype(mx.float32).T)  # guard: allow-fp32
+        elif isinstance(proj, nn.QuantizedLinear):
+            if os.environ.get("FAST_SILICON_ALLOW_QUANTIZED_ROUTER", "0") != "1":
+                msg = (
+                    f"Quantized Gemma4Router.proj detected ({proj.bits}-bit); "
+                    "quantized MoE routers degrade KL via 3 dB/bit boundary flips. "
+                    "Keep router weights in BF16/FP32 or set FAST_SILICON_ALLOW_QUANTIZED_ROUTER=1."
+                )
+                if os.environ.get("FAST_SILICON_STRICT_ROUTER_DTYPE", "0") == "1":
+                    raise ValueError(msg)
+                warnings.warn(msg, UserWarning, stacklevel=2)
 
     def parameters(self) -> list[Any]:
         return [self.proj.parameters(), self.scale, self.per_expert_scale, self.scaled_norm_w]
@@ -693,8 +715,10 @@ class Gemma4Router:
         x_f32 = x.astype(mx.float32)
         x_norm = mx.fast.rms_norm(x_f32, self.scaled_norm_w_f32, self.eps)
         if isinstance(self.proj, nn.Linear):
-            w_f32 = self.proj.weight.astype(mx.float32)
-            scores = mx.matmul(x_norm, w_f32.T)
+            w_f32_t = self.proj_w_f32_t
+            if w_f32_t is None:
+                w_f32_t = self.proj.weight.astype(mx.float32).T
+            scores = mx.matmul(x_norm, w_f32_t)
             if "bias" in self.proj and self.proj.bias is not None:
                 scores = scores + self.proj.bias.astype(mx.float32)
         elif isinstance(self.proj, nn.QuantizedLinear):
@@ -717,11 +741,75 @@ class Gemma4SwitchGLU:
     def parameters(self) -> list[Any]:
         return [self.gate_up_proj.parameters(), self.down_proj.parameters()]
 
-    def _forward_tokens(self, x: mx.array, top_k_indices: mx.array, top_k_weights: mx.array) -> mx.array:
+    def _forward_tokens(
+        self,
+        x: mx.array,
+        top_k_indices: mx.array,
+        top_k_weights: mx.array,
+        *,
+        singleton: bool = False,
+    ) -> mx.array:
         orig_idx_shape = top_k_indices.shape
         k_top = int(orig_idx_shape[-1])
         in_dim = int(x.shape[-1])
         m_tokens = int(x.size // in_dim)
+        m_tasks = m_tokens * k_top
+        min_m = 1 if os.environ.get("FAST_SILICON_MOE_QMV_B1", "0") == "1" else 16
+        gu_p, dn_p = self.gate_up_proj, self.down_proj
+        if (
+            not singleton
+            and m_tasks >= min_m
+            and moe_qmv_uniform_switch_glu is not None
+            and supports_moe_qmv_metal is not None
+            and os.environ.get("FAST_SILICON_DISABLE_MOE_QMV_METAL", "0") != "1"
+            and gu_p.is_quantized
+            and dn_p.is_quantized
+            and gu_p.mode == "affine"
+            and dn_p.mode == "affine"
+            and gu_p.biases is not None
+            and dn_p.biases is not None
+            and gu_p.bits == dn_p.bits
+            and gu_p.group_size == 64
+            and dn_p.group_size == 64
+            and int(gu_p.weight.shape[1]) % 2 == 0
+        ):
+            interm_dim = int(gu_p.weight.shape[1]) // 2
+            if (
+                supports_moe_qmv_metal(
+                    bits=int(gu_p.bits),
+                    group_size=64,
+                    k_dim=in_dim,
+                    n_dim=2 * interm_dim,
+                    m_tasks=m_tasks,
+                    dtype=x.dtype,
+                )
+                and supports_moe_qmv_metal(
+                    bits=int(dn_p.bits),
+                    group_size=64,
+                    k_dim=interm_dim,
+                    n_dim=in_dim,
+                    m_tasks=m_tasks,
+                    dtype=x.dtype,
+                )
+            ):
+                y = moe_qmv_uniform_switch_glu(
+                    mx.contiguous(x).reshape((m_tokens, in_dim)),
+                    gu_p.weight,
+                    gu_p.scales,
+                    gu_p.biases,
+                    dn_p.weight,
+                    dn_p.scales,
+                    dn_p.biases,
+                    top_k_indices.reshape((m_tokens, k_top)),
+                    bits=int(gu_p.bits),
+                    k_dim=in_dim,
+                    interm_dim=interm_dim,
+                    act="geglu",
+                ).reshape((*orig_idx_shape, in_dim))
+                return (
+                    mx.expand_dims(top_k_weights.astype(mx.float32), -1) * y.astype(mx.float32)
+                ).sum(axis=-2).astype(y.dtype)
+
         x_flat = mx.contiguous(x).reshape((m_tokens, 1, 1, in_dim))
 
         flat_experts = top_k_indices.reshape((-1,))
@@ -759,11 +847,16 @@ class Gemma4SwitchGLU:
     ) -> mx.array:
         if singleton and x.ndim == 3 and int(x.shape[1]) > 1:
             cols = [
-                self._forward_tokens(x[:, t : t + 1], top_k_indices[:, t : t + 1], top_k_weights[:, t : t + 1])
+                self._forward_tokens(
+                    x[:, t : t + 1],
+                    top_k_indices[:, t : t + 1],
+                    top_k_weights[:, t : t + 1],
+                    singleton=True,
+                )
                 for t in range(int(x.shape[1]))
             ]
             return mx.concatenate(cols, axis=1)
-        return self._forward_tokens(x, top_k_indices, top_k_weights)
+        return self._forward_tokens(x, top_k_indices, top_k_weights, singleton=singleton)
 
 
 def _load_moe_experts(

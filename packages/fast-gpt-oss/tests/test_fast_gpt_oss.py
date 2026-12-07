@@ -2075,12 +2075,23 @@ def test_streamed_shard_load_and_cold_lm_head_fallback_cpu(tmp_path: Path, monke
     ]
     assert len(clear_calls) >= 3
     assert m._cold_lm_head is not None
+    assert "cold_head" in m._cold_lm_head
+    assert m._cold_lm_head["wired_bytes"] == 0
+    assert "w" not in m._cold_lm_head
     assert int(cjk_tid) not in set(m.new_to_old.tolist())
     assert int(cjk_tid) in set(m._cold_lm_head["ids"].tolist())
     expected_vocab = m._tokenizer_vocab_size or m.full_vocab_size
-    assert int(m.lm_w.shape[0]) + int(m._cold_lm_head["w"].shape[0]) == expected_vocab
+    assert int(m.lm_w.shape[0]) + len(m._cold_lm_head["ids"]) == expected_vocab
 
-    # Verify `fallback_to_full_vocab=True` cleanly scores `_cold_lm_head` on a non-ASCII CJK `const` schema without raising ValueError!
+    # Verify `fallback_to_full_vocab=True` cleanly scores zero-VRAM `_cold_lm_head` via O(K) candidate lookup
+    # AND matches the legacy wired fallback (`use_cold_lm_head=False`) with 0.0 logit diff!
+    m_wired = FastGptOssModel(
+        mdir,
+        vocab_out=len(hot_ids),
+        vocab_remap_npz=remap_npz,
+        compile_kernels=False,
+        use_cold_lm_head=False,
+    )
     prev_dev = mx.default_device()
     mx.set_default_device(mx.cpu)
     try:
@@ -2088,6 +2099,27 @@ def test_streamed_shard_load_and_cold_lm_head_fallback_cpu(tmp_path: Path, monke
         pruned_lg = m._linear(hf_sample, m.lm_w, m.lm_s, m.lm_b, is_quant=m.lm_quant, bits=m.lm_bits, group_size=m.lm_gs)
         mx.eval(pruned_lg)
         m._last_hf_2d = hf_sample
+        m_wired._last_hf_2d = hf_sample
+
+        pruned_np = np.asarray(pruned_lg[0].astype(mx.float32))
+        full_cold = m.compute_full_logits_1d(pruned_np)
+        full_wired = m_wired.compute_full_logits_1d(pruned_np)
+        assert full_cold is not None and full_wired is not None
+        assert float(np.max(np.abs(full_cold - full_wired))) == 0.0
+
+        cand_ids = np.array([int(hot_ids[0]), int(cjk_tid)], dtype=np.int32)
+        cand_cold = m.compute_candidate_logits_1d(cand_ids, pruned_np)
+        assert cand_cold is not None
+        assert float(np.max(np.abs(cand_cold - full_wired[cand_ids]))) == 0.0
+
+        full_scan_calls = [0]
+        orig_full_fn = m.compute_full_logits_1d
+
+        def _spy_full(*args, **kwargs):
+            full_scan_calls[0] += 1
+            return orig_full_fn(*args, **kwargs)
+
+        monkeypatch.setattr(m, "compute_full_logits_1d", _spy_full)
 
         eng = FastGptOssEngine.__new__(FastGptOssEngine)
         eng.tokenizer = tok
@@ -2134,7 +2166,10 @@ def test_streamed_shard_load_and_cold_lm_head_fallback_cpu(tmp_path: Path, monke
         )
         assert picked_cold == int(cjk_tid)
         assert was_masked is True
+        assert full_scan_calls[0] == 0
     finally:
+        m.close()
+        m_wired.close()
         mx.set_default_device(prev_dev)
 
 

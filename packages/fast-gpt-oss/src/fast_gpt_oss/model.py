@@ -543,6 +543,7 @@ class FastGptOssModel:
         vocab_remap_npz: str | Path | None = None,
         tokenizer_json_path: str | Path | None = None,
         compile_kernels: bool = True,
+        use_cold_lm_head: bool = True,
     ) -> None:
         import mlx.core as mx
 
@@ -586,6 +587,7 @@ class FastGptOssModel:
             vocab_out=vocab_out,
             vocab_remap_npz=vocab_remap_npz,
             tokenizer_json_path=tokenizer_json_path,
+            use_cold_lm_head=bool(use_cold_lm_head),
         )
 
         # Infer actual MoE intermediate_size from packed down_proj if config omitted it.
@@ -704,6 +706,7 @@ class FastGptOssModel:
         vocab_out: int | None,
         vocab_remap_npz: str | Path | None,
         tokenizer_json_path: str | Path | None,
+        use_cold_lm_head: bool = True,
     ) -> None:
         """Stream safetensors shards one file at a time, releasing raw tensors + `mx.clear_cache()` per shard."""
         import mlx.core as mx
@@ -722,6 +725,7 @@ class FastGptOssModel:
         ]
 
         pending: dict[str, Any] = {}
+        lm_head_sources: dict[str, tuple[str, str]] = {}
         emb_loaded = False
         norm_loaded = False
         lm_loaded = False
@@ -730,6 +734,13 @@ class FastGptOssModel:
         for s_idx, shard_path in enumerate(shards):
             is_last = s_idx == (len(shards) - 1)
             shard_tensors = mx.load(shard_path)
+            for raw_k, field_name in (
+                ("lm_head.weight", "weight"),
+                ("lm_head.scales", "scales"),
+                ("lm_head.biases", "biases"),
+            ):
+                if raw_k in shard_tensors:
+                    lm_head_sources[field_name] = (shard_path, raw_k)
             pending.update(shard_tensors)
             del shard_tensors
             shard_eval: list[Any] = []
@@ -800,17 +811,40 @@ class FastGptOssModel:
                         cold_ids = np.flatnonzero(
                             (self.old_to_new[:effective_full] < 0)
                         ).astype(np.int32)
-                        cw = _gather_rows(lm_w, cold_ids)
-                        if not self.lm_quant:
-                            cw = cw.astype(mx.float16)
-                        cs = _gather_rows(lm_s, cold_ids) if lm_s is not None else None
-                        cb = _gather_rows(lm_b, cold_ids) if lm_b is not None else None
-                        self._cold_lm_head = {"w": cw, "s": cs, "b": cb, "ids": cold_ids}
-                        shard_eval.append(cw)
-                        if cs is not None:
-                            shard_eval.append(cs)
-                        if cb is not None:
-                            shard_eval.append(cb)
+                        if use_cold_lm_head and "weight" in lm_head_sources:
+                            from fast_shared.cold_head import ColdLMHead
+
+                            cold_spec = (
+                                {
+                                    "group_size": int(self.lm_gs),
+                                    "bits": int(self.lm_bits),
+                                    "mode": "affine",
+                                }
+                                if self.lm_quant
+                                else None
+                            )
+                            cold_head = ColdLMHead(
+                                lm_head_sources,
+                                self.full_vocab_size,
+                                spec=cold_spec,
+                            )
+                            self._cold_lm_head = {
+                                "cold_head": cold_head,
+                                "ids": cold_ids,
+                                "wired_bytes": cold_head.wired_bytes,
+                            }
+                        else:
+                            cw = _gather_rows(lm_w, cold_ids)
+                            if not self.lm_quant:
+                                cw = cw.astype(mx.float16)
+                            cs = _gather_rows(lm_s, cold_ids) if lm_s is not None else None
+                            cb = _gather_rows(lm_b, cold_ids) if lm_b is not None else None
+                            self._cold_lm_head = {"w": cw, "s": cs, "b": cb, "ids": cold_ids}
+                            shard_eval.append(cw)
+                            if cs is not None:
+                                shard_eval.append(cs)
+                            if cb is not None:
+                                shard_eval.append(cb)
                     else:
                         self._cold_lm_head = None
 
@@ -892,6 +926,110 @@ class FastGptOssModel:
             out = out + bias
         return out
 
+    def close(self) -> None:
+        """Release any disk-backed mmap handles held by `_cold_lm_head`."""
+        cold = getattr(self, "_cold_lm_head", None)
+        if isinstance(cold, dict):
+            cold_head = cold.get("cold_head")
+            if cold_head is not None and callable(getattr(cold_head, "close", None)):
+                cold_head.close()
+        self._cold_lm_head = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _project_cold_rows(self, hf_row: Any, cold_head: Any, row_ids: np.ndarray) -> Any:
+        import mlx.core as mx
+
+        sub = cold_head.rows(row_ids)
+        w = sub.weight if self.lm_quant else sub.weight.astype(mx.float16)
+        s = sub.scales.astype(mx.float16) if (self.lm_quant and sub.scales is not None) else None
+        b = sub.biases.astype(mx.float16) if (self.lm_quant and sub.biases is not None) else None
+        return self._linear(
+            hf_row,
+            w,
+            s,
+            b,
+            is_quant=self.lm_quant,
+            bits=self.lm_bits,
+            group_size=self.lm_gs,
+        )
+
+    def compute_candidate_logits_1d(
+        self,
+        candidate_ids: np.ndarray,
+        pruned_logits_1d: np.ndarray | None = None,
+        *,
+        row_idx: int = 0,
+        hf_2d: Any | None = None,
+    ) -> np.ndarray | None:
+        """Score only the requested full-vocab candidate IDs in `O(K)` using hot logits + zero-VRAM cold rows."""
+        import mlx.core as mx
+
+        cids = np.asarray(candidate_ids, dtype=np.int64).reshape(-1)
+        if cids.size == 0:
+            return np.empty(0, dtype=np.float32)
+        if int(np.min(cids)) < 0 or int(np.max(cids)) >= self.full_vocab_size:
+            return None
+        if pruned_logits_1d is not None and len(pruned_logits_1d) >= self.full_vocab_size:
+            return np.asarray(pruned_logits_1d, dtype=np.float32)[cids]
+
+        out = np.full(cids.size, -1e9, dtype=np.float32)
+        o2n = self.old_to_new
+        mapped = o2n[cids]
+        hot_mask = mapped >= 0
+        if pruned_logits_1d is not None and bool(np.any(hot_mask)):
+            out[hot_mask] = np.asarray(pruned_logits_1d, dtype=np.float32)[mapped[hot_mask]]
+            need_cold_mask = ~hot_mask
+        else:
+            need_cold_mask = np.ones(cids.size, dtype=bool)
+
+        if not bool(np.any(need_cold_mask)):
+            return out
+
+        cold = self._cold_lm_head
+        if cold is None:
+            return None
+        src_hf = hf_2d if hf_2d is not None else self._last_hf_2d
+        if src_hf is None:
+            return None
+        hf_row = src_hf.reshape(-1, self.H)[row_idx : row_idx + 1]
+        cold_cids = cids[need_cold_mask]
+        cold_head = cold.get("cold_head")
+        if cold_head is not None:
+            cold_lg = self._project_cold_rows(hf_row, cold_head, cold_cids)
+            mx.eval(cold_lg)  # guard: allow-eval
+            out[need_cold_mask] = np.asarray(cold_lg.reshape(-1).astype(mx.float32))
+            return out
+
+        # Legacy wired cold head (`use_cold_lm_head=False`)
+        if pruned_logits_1d is None:
+            return None
+        cold_ids = cold["ids"]
+        pos = np.searchsorted(cold_ids, cold_cids)
+        valid = (pos < len(cold_ids)) & (cold_ids[np.minimum(pos, max(len(cold_ids) - 1, 0))] == cold_cids)
+        if not bool(np.all(valid)):
+            return None
+        idx_mx = mx.array(pos.astype(np.int32), dtype=mx.int32)
+        cw_sub = mx.take(cold["w"], idx_mx, axis=0)
+        cs_sub = mx.take(cold["s"], idx_mx, axis=0) if cold["s"] is not None else None
+        cb_sub = mx.take(cold["b"], idx_mx, axis=0) if cold["b"] is not None else None
+        cold_lg = self._linear(
+            hf_row,
+            cw_sub,
+            cs_sub,
+            cb_sub,
+            is_quant=self.lm_quant,
+            bits=self.lm_bits,
+            group_size=self.lm_gs,
+        )
+        mx.eval(cold_lg)  # guard: allow-eval
+        out[need_cold_mask] = np.asarray(cold_lg.reshape(-1).astype(mx.float32))
+        return out
+
     def compute_full_logits_1d(
         self,
         pruned_logits_1d: np.ndarray,
@@ -911,6 +1049,17 @@ class FastGptOssModel:
         if src_hf is None:
             return None
         hf_row = src_hf.reshape(-1, self.H)[row_idx : row_idx + 1]
+        full = np.full(self.full_vocab_size, -1e9, dtype=np.float32)
+        full[self.new_to_old] = np.asarray(pruned_logits_1d, dtype=np.float32)
+        cold_head = cold.get("cold_head")
+        if cold_head is not None:
+            cold_ids = cold["ids"]
+            for s_idx in range(0, len(cold_ids), 4096):
+                chunk_ids = cold_ids[s_idx : s_idx + 4096]
+                chunk_lg = self._project_cold_rows(hf_row, cold_head, chunk_ids)
+                mx.eval(chunk_lg)  # guard: allow-eval
+                full[chunk_ids] = np.asarray(chunk_lg.reshape(-1).astype(mx.float32))
+            return full
         cold_lg = self._linear(
             hf_row,
             cold["w"],
@@ -920,9 +1069,7 @@ class FastGptOssModel:
             bits=self.lm_bits,
             group_size=self.lm_gs,
         )
-        mx.eval(cold_lg)
-        full = np.full(self.full_vocab_size, -1e9, dtype=np.float32)
-        full[self.new_to_old] = np.asarray(pruned_logits_1d, dtype=np.float32)
+        mx.eval(cold_lg)  # guard: allow-eval
         full[cold["ids"]] = np.asarray(cold_lg.reshape(-1).astype(mx.float32))
         return full
 

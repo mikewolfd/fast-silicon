@@ -622,3 +622,51 @@ def test_load_safetensors_file_accepts_null_metadata_cpu(tmp_path: Path) -> None
     tensors, meta = load_safetensors_file(p)
     assert meta == {}
     assert list(tensors) == ["w"]
+
+
+def test_mixed_bit_3bit_gptq_override_roundtrip_cpu() -> None:
+    """`fs-hmvo`: packager supports bit-exact 3-bit/4-bit GPTQ via shared `gptq_mlx_packer`."""
+    from fast_gemma4.packager import (
+        array_to_raw_tensor,
+        dequantize_affine_u32,
+        pack_checkpoint_tensors,
+        quantize_affine_bits_u32,
+    )
+
+    rng = np.random.default_rng(314)
+    w = rng.normal(0.0, 0.08, (16, 128)).astype(np.float32)
+    z = rng.normal(0.0, 1.0, (256, 128)).astype(np.float32)
+    x = z.copy()
+    x[:, 1::2] = 0.85 * z[:, 0::2] + 0.15 * z[:, 1::2]
+
+    # 3-bit GPTQ beats 3-bit RTN and round-trips through dequantize_affine_u32(bits=3)
+    qw_rtn, qs_rtn, qb_rtn = quantize_affine_bits_u32(w, bits=3, group_size=64)
+    qw_gptq, qs_gptq, qb_gptq = quantize_affine_bits_u32(w, bits=3, group_size=64, x_cal_f32=x, drq_beta=0.05)
+    assert qw_gptq.shape == (16, 12)
+    w_rtn = dequantize_affine_u32(qw_rtn, qs_rtn, qb_rtn, bits=3, group_size=64)
+    w_gptq = dequantize_affine_u32(qw_gptq, qs_gptq, qb_gptq, bits=3, group_size=64)
+    mse_rtn = float(np.mean(((w_rtn - w) @ x.T) ** 2))
+    mse_gptq = float(np.mean(((w_gptq - w) @ x.T) ** 2))
+    assert mse_gptq < mse_rtn * 0.80
+
+    # Mixed-bit override inside pack_checkpoint_tensors emits exact per-module bits
+    raw = {
+        "language_model.model.layers.0.mlp.gate_proj.weight": array_to_raw_tensor(w, "BF16"),
+        "language_model.model.layers.1.mlp.gate_proj.weight": array_to_raw_tensor(w, "BF16"),
+    }
+    packed, rep = pack_checkpoint_tensors(
+        raw,
+        strip_multimodal=False,
+        keep_mlp_bf16=False,
+        group_size=64,
+        module_bits_override={
+            "layers.0.mlp.gate_proj": 3,
+            "layers.1.mlp.gate_proj": 4,
+        },
+        gptq_hessians={"layers.0.mlp.gate_proj": x},
+    )
+    assert packed["language_model.model.layers.0.mlp.gate_proj.weight"].shape == (16, 12)
+    assert packed["language_model.model.layers.1.mlp.gate_proj.weight"].shape == (16, 16)
+    assert rep.module_quant_meta["language_model.model.layers.0.mlp.gate_proj"]["bits"] == 3
+    assert rep.module_quant_meta["language_model.model.layers.1.mlp.gate_proj"]["bits"] == 4
+

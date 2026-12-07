@@ -232,6 +232,7 @@ class FastGptOssEngine:
         warmup: bool = True,
         max_prefix_cache_entries: int = 4,
         max_grammar_cache_entries: int = 64,
+        use_cold_lm_head: bool = True,
     ) -> None:
         self.paths: GptOssPaths = resolve_paths(home)
         resolved_dir = self.paths.resolve_model_dir(
@@ -282,6 +283,7 @@ class FastGptOssEngine:
                 vocab_remap_npz=self.paths.vocab_remap_npz,
                 tokenizer_json_path=tok_json,
                 compile_kernels=True,
+                use_cold_lm_head=bool(use_cold_lm_head),
             )
             self._prefix_cache: OrderedDict[tuple[int, ...], dict[str, Any]] = OrderedDict()
             self._grammar_cache: OrderedDict[tuple[str, bool | None, int | None], GrammarHelper] = OrderedDict()
@@ -296,6 +298,9 @@ class FastGptOssEngine:
             if warmup:
                 self.warmup()
         except Exception:
+            model_obj = getattr(self, "model", None)
+            if model_obj is not None and callable(getattr(model_obj, "close", None)):
+                model_obj.close()
             self._restore_wired_limit()
             raise
 
@@ -334,6 +339,9 @@ class FastGptOssEngine:
         with self._lock:
             self._prefix_cache.clear()
             self._grammar_cache.clear()
+            model_obj = getattr(self, "model", None)
+            if model_obj is not None and callable(getattr(model_obj, "close", None)):
+                model_obj.close()
             gc.collect()
             self._restore_wired_limit()
             try:
@@ -611,8 +619,29 @@ class FastGptOssEngine:
                     return full_arr
             return _lazy_full_row()
 
+        def _lazy_full_vocab_candidates(valid_ids: np.ndarray) -> np.ndarray | None:
+            cand_fn = getattr(self.model, "compute_candidate_logits_1d", None)
+            if callable(cand_fn):
+                raw_pruned = np.array(lg_2d[row_idx].astype(mx.float32), copy=False)
+                cand_arr = cand_fn(
+                    valid_ids,
+                    raw_pruned,
+                    row_idx=row_idx,
+                    hf_2d=eval_pack.get("hf_2d"),
+                )
+                if cand_arr is not None:
+                    if penalties:
+                        cand_arr = np.array(cand_arr, copy=True)
+                        for idx_c, old_tid in enumerate(valid_ids):
+                            pen_v = penalties.get(int(old_tid))
+                            if pen_v is not None:
+                                cand_arr[idx_c] -= pen_v
+                    return cand_arr
+            return None
+
         has_cold_head = getattr(self.model, "_cold_lm_head", None) is not None
         full_logits_cb = _lazy_full_vocab_row if has_cold_head else None
+        full_cand_cb = _lazy_full_vocab_candidates if has_cold_head else None
 
         if eval_pack["mode"] == "top1":
             top1_new = int(eval_pack["top1_cpu"][row_idx])
@@ -637,6 +666,7 @@ class FastGptOssEngine:
                     rng=rng,
                     fallback_to_full_vocab=True,
                     full_logits_1d=full_logits_cb,
+                    full_candidate_logits_fn=full_cand_cb,
                 )
             if temperature <= 0.0:
                 return int(self.model.new_to_old[top1_new]), False
@@ -732,6 +762,7 @@ class FastGptOssEngine:
                     rng=rng,
                     fallback_to_full_vocab=True,
                     full_logits_1d=full_logits_cb,
+                    full_candidate_logits_fn=full_cand_cb,
                 )
 
             cum_w = np.cumsum(w_128)
@@ -765,6 +796,7 @@ class FastGptOssEngine:
                 rng=rng,
                 fallback_to_full_vocab=True,
                 full_logits_1d=full_logits_cb,
+                full_candidate_logits_fn=full_cand_cb,
             )
         row_np = _lazy_full_row()
         return (
