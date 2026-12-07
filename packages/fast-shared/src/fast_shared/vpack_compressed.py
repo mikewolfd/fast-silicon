@@ -1,4 +1,4 @@
-"""Production `.vpack v3` compressed-domain retrieval codecs (`gw1b_fwht`, `pq4d_c16`, `e8_2b`).
+"""Production `.vpack v3` compressed-domain retrieval codecs (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, `l5_r4`).
 
 Dependency-light (`numpy` + lazy `mlx`) implementation of compressed-domain Dense and
 multi-vector `MaxSim` retrieval across Apple Silicon Metal GPU and portable NumPy CPU:
@@ -8,13 +8,19 @@ multi-vector `MaxSim` retrieval across Apple Silicon Metal GPU and portable NumP
   2. Two-sided Sabin-Gray DC-mean centering (`d' = d - mu`, `q' = q - mu`) via the exact
      unit-sphere identity:
          <q, d> = (1 - 0.5 * ||q - mu||^2) - 0.5 * ||d - mu||^2 + <q - mu, d - mu>
-  3. Three backward-compatible `.vpack v3` codecs (`schemaVersion = "3"`, magic `RFVP0001`):
+  3. Four backward-compatible `.vpack v3` codecs (`schemaVersion = "3"`, magic `RFVP0001`):
      - `gw1b_fwht`: `~15.7x` vs FP16, Goemans-Williamson 1-bit `XOR+popcount` + register-resident
        `uint4` broadcast `MaxSim` kernel (`0 B` TG SRAM, `metal::fast::cos`, zero `D=1024` cliff).
      - `pq4d_c16`: `~16.0x` vs FP16, Homomorphic 4D-PQ `C=16` (`256 B` shared codebook, TG SRAM
        L2-folded ADC LUT `T[G, 16]`, zero multiplies in inner loop, Dense + `MaxSim`).
      - `e8_2b`: `~7.9x` vs FP16, `0 B` codebook Conway-Sloane algebraic `E8-2.0b` pure-register
        lattice decode (`Dense` + `MaxSim`).
+     - `l5_r4`: `~5.7x` vs FP16 (`~2.9x` smaller than `INT8`, `136 / 180 / 356 B` for
+       `384 / 512 / 1024D`), 32D `L_5` Zador-breaking lattice (`R=4`, `2.75 bpw` payload =
+       `11 uint32 / 128D` SoA with zero cross-word fields + separate FP16 `(scale, bias)` +
+       6-bit per-64D log-ratio sub-gain), delivering `+7.4 to +9.8 pp` Raw Stage-1 `R@10` over
+       `e8_2b` with zero-barrier Metal decode (`B_sep(reg)` / `A_once`) and fused `B2_4x2`/`B2_1x1`
+       Metal encoding (`28.6x` faster than `e8_2b` CPU).
 """
 
 from __future__ import annotations
@@ -25,6 +31,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import lru_cache
 import hashlib
+from itertools import combinations
 import json
 import math
 import mmap
@@ -39,13 +46,16 @@ import numpy as np
 VPACK_MAGIC: bytes = b"RFVP0001"
 VPACK_V2_SCHEMA_VERSION: str = "2"
 VPACK_V3_SCHEMA_VERSION: str = "3"
-VALID_VPACK_V3_CODECS: frozenset[str] = frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b"})
-VPackV3Codec = Literal["gw1b_fwht", "pq4d_c16", "e8_2b"]
+VALID_VPACK_V3_CODECS: frozenset[str] = frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"})
+VPackV3Codec = Literal["gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"]
 
 DEFAULT_FWHT_SEED: int = 2026
 DEFAULT_DENSE_RERANK_TOP_R: int = 100
 DEFAULT_MAXSIM_RERANK_TOP_R: int = 32
 E8_DIM: int = 8
+L5_DIM: int = 32
+L5_R4_WORDS_PER_128D: int = 11
+L5_R4_DEFAULT_ALPHA: float = 3.65
 _MISSING_VIDX: int = 0xFFFFFFFF
 
 _POPCOUNT_U8: np.ndarray = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint32)
@@ -116,6 +126,23 @@ def validate_v3_codec(codec: str) -> VPackV3Codec:
             f"Unsupported vpack v3 codec {codec!r}; expected one of {sorted(VALID_VPACK_V3_CODECS)}"
         )
     return codec  # type: ignore[return-value]
+
+
+def resolve_v3_codec(
+    codec: str,
+    *,
+    use_metal: bool | None = None,
+    fallback_to_e8: bool = False,
+) -> VPackV3Codec:
+    """Validate `codec` and optionally fall back from `l5_r4` to `e8_2b` on CPU-only hosts.
+
+    When `fallback_to_e8=True` and Metal GPU is unavailable (or `use_metal=False`), `l5_r4`
+    cleanly degrades to `e8_2b` for fast CPU-only builds while keeping `l5_r4` on Metal GPUs.
+    """
+    eff = validate_v3_codec(codec)
+    if eff == "l5_r4" and fallback_to_e8 and _resolve_use_metal(use_metal) is None:
+        return "e8_2b"
+    return eff
 
 
 def l2_normalize_f32(vecs: np.ndarray) -> np.ndarray:
@@ -702,6 +729,1094 @@ def dequantize_e8_2b(
     return np.ascontiguousarray(y2 * scales[:, None], dtype=np.float32), biases
 
 
+# ---------------------------------------------------------------------------
+# 2b. `l5_r4` 32D L_5 Lattice Codec (`l5_r4_p128_sub6`: 11 u32 / 128D + FP16 scale/bias)
+# ---------------------------------------------------------------------------
+
+
+def l5_r4_shift_base(symmetric: bool = True) -> float:
+    """Return `L_5` `R=4` box shift (`-7.5` symmetric, `0.0` asymmetric)."""
+    return -7.5 if symmetric else 0.0
+
+
+def l5_r4_words_per_vec(dim: int) -> int:
+    """Return `uint32` code words per vector for `l5_r4` (`11` words / `128D` = `2.75 bpw`)."""
+    d = validate_v3_dim(dim)
+    return (d // 128) * L5_R4_WORDS_PER_128D
+
+
+def _l5_gf32_mul(a: int, b: int) -> int:
+    res = 0
+    for _ in range(5):
+        if b & 1:
+            res ^= a
+        hi = a & 16
+        a = (a << 1) & 31
+        if hi:
+            a ^= 0b00101  # irreducible polynomial t^5 + t^2 + 1
+        b >>= 1
+    return res
+
+
+def _l5_gf32_pow(a: int, exp: int) -> int:
+    res = 1
+    base = a
+    while exp > 0:
+        if exp & 1:
+            res = _l5_gf32_mul(res, base)
+        base = _l5_gf32_mul(base, base)
+        exp >>= 1
+    return res
+
+
+def _l5_gf32_trace(a: int) -> int:
+    t = a
+    acc = a
+    for _ in range(4):
+        t = _l5_gf32_mul(t, t)
+        acc ^= t
+    return acc & 1
+
+
+def _l5_popcount_u32(arr: np.ndarray) -> np.ndarray:
+    x = np.asarray(arr, dtype=np.uint32)
+    x = x - ((x >> np.uint32(1)) & np.uint32(0x55555555))
+    x = (x & np.uint32(0x33333333)) + ((x >> np.uint32(2)) & np.uint32(0x33333333))
+    x = (x + (x >> np.uint32(4))) & np.uint32(0x0F0F0F0F)
+    return ((x * np.uint32(0x01010101)) >> np.uint32(24)).astype(np.uint32)
+
+
+@lru_cache(maxsize=1)
+def _l5_vpack_tables() -> dict[str, Any]:
+    """Build exact canonical RM(2,5), eBCH[32,21,6] coset, Plotkin, and 6-bit sub-gain tables."""
+    idx32 = np.arange(L5_DIM, dtype=np.uint32)
+    vs = np.array([(idx32 >> bit) & 1 for bit in range(5)], dtype=np.uint8)
+    g_rows = [np.ones(L5_DIM, dtype=np.uint8)]
+    for deg in (1, 2):
+        for comb in combinations(range(5), deg):
+            v = np.ones(L5_DIM, dtype=np.uint8)
+            for bit in comb:
+                v &= vs[bit]
+            g_rows.append(v)
+    g25 = np.array(g_rows, dtype=np.uint8)
+    g_masks = np.sum(g25.astype(np.uint32) << idx32[None, :], axis=-1, dtype=np.uint32)
+
+    rm_lo = np.zeros((256,), dtype=np.uint32)
+    rm_hi = np.zeros((256,), dtype=np.uint32)
+    for b in range(256):
+        mlo = np.uint32(0)
+        mhi = np.uint32(0)
+        for bit in range(8):
+            if (b >> bit) & 1:
+                mlo ^= g_masks[bit]
+                mhi ^= g_masks[bit + 8]
+        rm_lo[b] = mlo
+        rm_hi[b] = mhi
+
+    u_gens = np.array(
+        [
+            [_l5_gf32_trace(_l5_gf32_mul(1 << bit, _l5_gf32_pow(x, 11))) for x in range(L5_DIM)]
+            for bit in range(5)
+        ],
+        dtype=np.int64,
+    )
+    shifts = np.zeros((32, L5_DIM), dtype=np.int64)
+    for m in range(32):
+        acc = np.zeros(L5_DIM, dtype=np.int64)
+        for bit in range(5):
+            if (m >> bit) & 1:
+                acc += 2 * u_gens[bit]
+        shifts[m] = acc
+    u_bin = ((shifts >> 1) & 1).astype(np.uint8)
+    u_tab = np.sum(u_bin.astype(np.uint32) << idx32[None, :], axis=-1, dtype=np.uint32)
+    p_bits = (np.sum(shifts >> 2, axis=1) & 1).astype(np.uint8)
+    p_mask = int(np.sum(p_bits.astype(np.uint32) << idx32))
+
+    # Plotkin-Dumer RM(1,4) and RM(1,3) masks
+    idx16 = np.arange(16, dtype=np.uint32)
+    lin16 = [int(np.sum(((idx16 >> b) & 1) << idx16)) for b in range(4)]
+    rm14_mask = np.zeros((32,), dtype=np.uint32)
+    for idx in range(32):
+        m16 = 0xFFFF if (idx & 1) else 0
+        k = idx >> 1
+        for b in range(4):
+            if (k >> b) & 1:
+                m16 ^= lin16[b]
+        rm14_mask[idx] = np.uint32(m16)
+    rm14_bin = ((rm14_mask[:, None] >> idx16[None, :]) & np.uint32(1)).astype(np.uint8)
+
+    idx8 = np.arange(8, dtype=np.uint32)
+    lin8 = [int(np.sum(((idx8 >> b) & 1) << idx8)) for b in range(3)]
+    rm13_mask = np.zeros((16,), dtype=np.uint32)
+    for idx in range(16):
+        m8 = 0xFF if (idx & 1) else 0
+        k = idx >> 1
+        for b in range(3):
+            if (k >> b) & 1:
+                m8 ^= lin8[b]
+        rm13_mask[idx] = np.uint32(m8)
+    rm13_bin = ((rm13_mask[:, None] >> idx8[None, :]) & np.uint32(1)).astype(np.uint8)
+
+    # 6-bit per-64D log-ratio sub-gain LUT: q in 0..63 -> 2^((q - 32) / 24.0), q=32 -> 1.0f exact
+    subgain6_lut = np.array([2.0 ** ((q - 32) / 24.0) for q in range(64)], dtype=np.float32)
+    subgain6_lut[32] = np.float32(1.0)
+
+    for arr in (rm_lo, rm_hi, u_bin, u_tab, p_bits, rm14_mask, rm14_bin, rm13_mask, rm13_bin, subgain6_lut):
+        arr.setflags(write=False)
+
+    return {
+        "rm_lo": rm_lo,
+        "rm_hi": rm_hi,
+        "u_bin": u_bin,
+        "u_tab": u_tab,
+        "p_bits": p_bits,
+        "p_mask": p_mask,
+        "rm14_mask": rm14_mask,
+        "rm14_bin": rm14_bin,
+        "rm13_mask": rm13_mask,
+        "rm13_bin": rm13_bin,
+        "subgain6_lut": subgain6_lut,
+    }
+
+
+def _c_mask_to_rm_msg_np(c_mask: np.ndarray) -> np.ndarray:
+    """Canonical 16-bit RM(2,5) message extraction via 5-stage bitwise Mobius (ANF) transform."""
+    anf = np.asarray(c_mask, dtype=np.uint32).copy()
+    anf ^= (anf & np.uint32(0x55555555)) << np.uint32(1)
+    anf ^= (anf & np.uint32(0x33333333)) << np.uint32(2)
+    anf ^= (anf & np.uint32(0x0F0F0F0F)) << np.uint32(4)
+    anf ^= (anf & np.uint32(0x00FF00FF)) << np.uint32(8)
+    anf ^= (anf & np.uint32(0x0000FFFF)) << np.uint32(16)
+    bit_pos = (0, 1, 2, 4, 8, 16, 3, 5, 9, 17, 6, 10, 18, 12, 20, 24)
+    msg = np.zeros_like(anf, dtype=np.uint32)
+    for out_bit, in_bit in enumerate(bit_pos):
+        msg |= ((anf >> np.uint32(in_bit)) & np.uint32(1)) << np.uint32(out_bit)
+    return msg
+
+
+def pack_l5_r4_codes_np(
+    z_tilde: np.ndarray,
+    half_bit: np.ndarray,
+    coset_idx: np.ndarray,
+    rm_msg: np.ndarray,
+    subgain_q6: np.ndarray | None = None,
+) -> np.ndarray:
+    """Pack `L_5` `R=4` codes into zero-cross-word SoA `11 uint32 / 128D` layout (`l5_r4_p128_sub6`).
+
+    Inputs:
+      z_tilde:    `[N, B, 32]` uint8/uint32 in `0..3` (`B = D // 32`, `B % 4 == 0`)
+      half_bit:   `[N, B]` in `{0, 1}`
+      coset_idx:  `[N, B]` in `0..31`
+      rm_msg:     `[N, B]` in `0..65535`
+      subgain_q6: optional `[N, B // 2]` in `0..63` (`32 -> 1.0f` exact)
+
+    Returns:
+      `codes_u32`: `[N, 11 * (D // 128)]` contiguous uint32.
+    """
+    z = np.asarray(z_tilde, dtype=np.uint32)
+    h = np.asarray(half_bit, dtype=np.uint32)
+    m = np.asarray(coset_idx, dtype=np.uint32)
+    a = np.asarray(rm_msg, dtype=np.uint32)
+    if z.ndim != 3 or z.shape[2] != L5_DIM or z.shape[1] % 4 != 0:
+        raise ValueError(f"Expected z_tilde shape [N, B, 32] with B % 4 == 0, got {z.shape}")
+    n_vecs, b = int(z.shape[0]), int(z.shape[1])
+    c = b // 4
+    if n_vecs == 0:
+        return np.empty((0, c * L5_R4_WORDS_PER_128D), dtype=np.uint32)
+    if h.shape != (n_vecs, b) or m.shape != (n_vecs, b) or a.shape != (n_vecs, b):
+        raise ValueError("Mismatched L_5 metadata shapes")
+
+    shifts31 = np.arange(31, dtype=np.uint32)
+    shifts32 = np.arange(32, dtype=np.uint32)
+    z_lsb_31 = np.sum((z[:, :, :31] & np.uint32(1)) << shifts31, axis=-1, dtype=np.uint32)
+    w0 = z_lsb_31 | ((h & np.uint32(1)) << np.uint32(31))
+    w2 = np.sum(((z >> np.uint32(1)) & np.uint32(1)) << shifts32, axis=-1, dtype=np.uint32)
+    a16 = a & np.uint32(0xFFFF)
+    a_pair = a16[:, 0::2] | (a16[:, 1::2] << np.uint32(16))
+
+    m4 = (m & np.uint32(31)).reshape(n_vecs, c, 4)
+    if subgain_q6 is None:
+        q64 = np.full((n_vecs, c, 2), 32, dtype=np.uint32)
+    else:
+        q_arr = np.asarray(subgain_q6, dtype=np.uint32)
+        if q_arr.shape != (n_vecs, b // 2):
+            raise ValueError(f"Expected subgain_q6 shape {(n_vecs, b // 2)}, got {q_arr.shape}")
+        q64 = (q_arr & np.uint32(0x3F)).reshape(n_vecs, c, 2)
+
+    m4_sub = (
+        m4[:, :, 0]
+        | (m4[:, :, 1] << np.uint32(5))
+        | (m4[:, :, 2] << np.uint32(10))
+        | (m4[:, :, 3] << np.uint32(15))
+        | (q64[:, :, 0] << np.uint32(20))
+        | (q64[:, :, 1] << np.uint32(26))
+    )
+    return np.ascontiguousarray(np.concatenate([w0, w2, a_pair, m4_sub], axis=1), dtype=np.uint32)
+
+
+def unpack_l5_r4_codes_np(
+    packed: np.ndarray,
+    dim: int | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Exact NumPy algebraic inverse of `pack_l5_r4_codes_np`.
+
+    Returns `(p_int [N, B, 32] int16, z_tilde [N, B, 32] uint8, half_bit [N, B] uint8,
+    coset_idx [N, B] uint8, rm_msg [N, B] uint16, subgain_q6 [N, B // 2] uint8)`.
+    """
+    w = np.asarray(packed, dtype=np.uint32)
+    if w.ndim != 2 or int(w.shape[1]) % L5_R4_WORDS_PER_128D != 0:
+        raise ValueError(f"Expected packed shape [N, 11*(D//128)], got {w.shape}")
+    n_vecs, n_words = int(w.shape[0]), int(w.shape[1])
+    inferred_dim = (n_words // L5_R4_WORDS_PER_128D) * 128
+    d = validate_v3_dim(inferred_dim if dim is None else dim)
+    if d != inferred_dim:
+        raise ValueError(f"packed words {n_words} implies dim={inferred_dim}, got dim={d}")
+    b = d // L5_DIM
+    c = b // 4
+    if n_vecs == 0:
+        return (
+            np.empty((0, b, L5_DIM), dtype=np.int16),
+            np.empty((0, b, L5_DIM), dtype=np.uint8),
+            np.empty((0, b), dtype=np.uint8),
+            np.empty((0, b), dtype=np.uint8),
+            np.empty((0, b), dtype=np.uint16),
+            np.empty((0, b // 2), dtype=np.uint8),
+        )
+
+    tables = _l5_vpack_tables()
+    w0 = w[:, 0:b]
+    w2 = w[:, b : 2 * b]
+    a_pair = w[:, 2 * b : 2 * b + b // 2]
+    m4_sub = w[:, 2 * b + b // 2 : 2 * b + b // 2 + c]
+
+    h = (w0 >> np.uint32(31)) & np.uint32(1)
+    z_lsb_31 = w0 & np.uint32(0x7FFFFFFF)
+    a = np.stack([a_pair & np.uint32(0xFFFF), (a_pair >> np.uint32(16)) & np.uint32(0xFFFF)], axis=-1).reshape(
+        n_vecs, b
+    )
+    m = np.stack(
+        [
+            m4_sub & np.uint32(31),
+            (m4_sub >> np.uint32(5)) & np.uint32(31),
+            (m4_sub >> np.uint32(10)) & np.uint32(31),
+            (m4_sub >> np.uint32(15)) & np.uint32(31),
+        ],
+        axis=-1,
+    ).reshape(n_vecs, b)
+    q6 = np.stack(
+        [(m4_sub >> np.uint32(20)) & np.uint32(0x3F), (m4_sub >> np.uint32(26)) & np.uint32(0x3F)],
+        axis=-1,
+    ).reshape(n_vecs, b // 2)
+
+    c_mask = tables["rm_lo"][a & np.uint32(0xFF)] ^ tables["rm_hi"][(a >> np.uint32(8)) & np.uint32(0xFF)]
+    u_m = tables["u_tab"][m]
+    b_mask = c_mask ^ u_m
+    p_mask = np.uint32(tables["p_mask"])
+    t_par = ((p_mask >> m) & np.uint32(1)) ^ (_l5_popcount_u32(c_mask & u_m) & np.uint32(1))
+    z31_bit = (_l5_popcount_u32(z_lsb_31) & np.uint32(1)) ^ t_par
+    z_lsb = z_lsb_31 | (z31_bit << np.uint32(31))
+
+    shifts = np.arange(L5_DIM, dtype=np.uint32)
+    b_bits = ((b_mask[..., None] >> shifts) & np.uint32(1)).astype(np.int16)
+    z_bits = ((z_lsb[..., None] >> shifts) & np.uint32(1)).astype(np.uint8)
+    z_bits |= (((w2[..., None] >> shifts) & np.uint32(1)).astype(np.uint8) << np.uint8(1))
+    p_int = h.astype(np.int16)[..., None] + np.int16(2) * b_bits + np.int16(4) * z_bits.astype(np.int16)
+    return (
+        p_int,
+        z_bits,
+        h.astype(np.uint8),
+        m.astype(np.uint8),
+        a.astype(np.uint16),
+        q6.astype(np.uint8),
+    )
+
+
+def dequantize_l5_r4(
+    packed: np.ndarray,
+    scale_bias_f16: np.ndarray,
+    *,
+    dim: int | None = None,
+    symmetric: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Dequantize `.vpack v3` `l5_r4` codes -> `(d_hat [N, D] f32, bias_f32 [N])`."""
+    n_vecs = int(packed.shape[0])
+    inferred_dim = (int(packed.shape[1]) // L5_R4_WORDS_PER_128D) * 128
+    d = validate_v3_dim(inferred_dim if dim is None else dim)
+    if n_vecs == 0:
+        return np.empty((0, d), dtype=np.float32), np.empty((0,), dtype=np.float32)
+
+    p_int, _, _, _, _, q6 = unpack_l5_r4_codes_np(packed, dim=d)
+    tables = _l5_vpack_tables()
+    sh0 = np.float32(l5_r4_shift_base(symmetric))
+    y_blk = p_int.astype(np.float32) + sh0  # [N, B, 32]
+    g64 = tables["subgain6_lut"][q6]  # [N, B // 2]
+    g_blk = np.repeat(g64, 2, axis=-1)  # [N, B]
+    y_scaled = (y_blk * g_blk[..., None]).reshape(n_vecs, d)
+    scales = scale_bias_f16[:, 0].astype(np.float32)
+    biases = scale_bias_f16[:, 1].astype(np.float32)
+    return np.ascontiguousarray(y_scaled * scales[:, None], dtype=np.float32), np.ascontiguousarray(
+        biases, dtype=np.float32
+    )
+
+
+def _fht_last_axis_np(a: np.ndarray) -> np.ndarray:
+    """In-place-style exact unnormalized Fast Hadamard Transform along last axis (power-of-2)."""
+    h = np.array(a, dtype=np.float32, copy=True)
+    n = int(h.shape[-1])
+    step = 1
+    while step < n:
+        h = h.reshape(*h.shape[:-1], n // (2 * step), 2, step)
+        u = h[..., 0, :]
+        v = h[..., 1, :]
+        h = np.stack([u + v, u - v], axis=-2).reshape(*a.shape)
+        step *= 2
+    return h
+
+
+def _encode_l5_r4_blocks_cpu(
+    v_scaled: np.ndarray,
+    x_raw: np.ndarray,
+    *,
+    l1: int = 4,
+    l2: int = 2,
+    symmetric: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized pure-NumPy 2-level Plotkin-Dumer L_5 R=4 block encoder (100% certified L_5).
+
+    Returns `(z_tilde [M,32] u8, h [M] u8, m [M] u8, rm_msg [M] u16, xy [M] f32, yy [M] f32)`.
+    """
+    m_total = int(v_scaled.shape[0])
+    tables = _l5_vpack_tables()
+    u_bin = tables["u_bin"]  # (32, 32)
+    u_masks = tables["u_tab"]  # (32,)
+    p_bits = tables["p_bits"].astype(np.uint32)  # (32,)
+    rm14_mask = tables["rm14_mask"]  # (32,)
+    rm14_bin = tables["rm14_bin"]  # (32, 16)
+    rm13_mask = tables["rm13_mask"]  # (16,)
+    rm13_bin = tables["rm13_bin"]  # (16, 8)
+
+    sh_base = np.float32(l5_r4_shift_base(symmetric))
+    z_hi = np.float32(3.0)
+    inf = np.float32(1e30)
+    shifts32 = np.arange(32, dtype=np.uint32)
+    shifts8 = np.arange(8, dtype=np.uint32)
+
+    out_z = np.empty((m_total, 32), dtype=np.uint8)
+    out_h = np.empty((m_total,), dtype=np.uint8)
+    out_m = np.empty((m_total,), dtype=np.uint8)
+    out_a = np.empty((m_total,), dtype=np.uint16)
+    out_xy = np.empty((m_total,), dtype=np.float32)
+    out_yy = np.empty((m_total,), dtype=np.float32)
+
+    chunk_m = 256
+    for st in range(0, m_total, chunk_m):
+        ed = min(st + chunk_m, m_total)
+        mc = ed - st
+        v_my = v_scaled[st:ed].astype(np.float32, copy=False) - sh_base
+        xr = x_raw[st:ed].astype(np.float32, copy=False)
+
+        best_err = np.full((mc, 32), inf, dtype=np.float32)
+        best_h = np.zeros((mc, 32), dtype=np.uint8)
+        best_cmask = np.zeros((mc, 32), dtype=np.uint32)
+        best_fidx = np.full((mc, 32), -1, dtype=np.int32)
+
+        z0_arr = np.empty((2, mc, 32), dtype=np.int32)
+        z1_arr = np.empty((2, mc, 32), dtype=np.int32)
+        s0_arr = np.empty((2, mc, 32), dtype=np.int32)
+        s1_arr = np.empty((2, mc, 32), dtype=np.int32)
+
+        for h in (0, 1):
+            y = v_my - np.float32(h)
+            u0 = np.float32(0.25) * y
+            u1 = u0 - np.float32(0.5)
+            z0f = np.clip(np.rint(u0), np.float32(0.0), z_hi)
+            z1f = np.clip(np.rint(u1), np.float32(0.0), z_hi)
+            res0 = np.float32(4.0) * z0f - y
+            res1 = (np.float32(2.0) + np.float32(4.0) * z1f) - y
+            e0 = res0 * res0
+            e1 = res1 * res1
+
+            c0_p = np.where(z0f + np.float32(1.0) <= z_hi, np.float32(16.0) + np.float32(8.0) * res0, inf)
+            c0_m = np.where(z0f - np.float32(1.0) >= np.float32(0.0), np.float32(16.0) - np.float32(8.0) * res0, inf)
+            u0_p = c0_p <= c0_m
+            d0 = np.where(u0_p, c0_p, c0_m)
+
+            c1_p = np.where(z1f + np.float32(1.0) <= z_hi, np.float32(16.0) + np.float32(8.0) * res1, inf)
+            c1_m = np.where(z1f - np.float32(1.0) >= np.float32(0.0), np.float32(16.0) - np.float32(8.0) * res1, inf)
+            u1_p = c1_p <= c1_m
+            d1 = np.where(u1_p, c1_p, c1_m)
+
+            z0i = z0f.astype(np.int32)
+            z1i = z1f.astype(np.int32)
+            z0_arr[h] = z0i
+            z1_arr[h] = z1i
+            s0_arr[h] = np.where(u0_p, np.int32(1), np.int32(-1))
+            s1_arr[h] = np.where(u1_p, np.int32(1), np.int32(-1))
+
+            diff = np.float32(0.5) * (e1 - e0)
+            p0_mask = np.sum((z0i.astype(np.uint32) & np.uint32(1)) << shifts32[None, :], axis=-1, dtype=np.uint32)
+            p1_mask = np.sum((z1i.astype(np.uint32) & np.uint32(1)) << shifts32[None, :], axis=-1, dtype=np.uint32)
+            dp_mask = p0_mask ^ p1_mask
+
+            mu = dp_mask[:, None] ^ u_masks[None, :]
+            pi_m = (
+                _l5_popcount_u32(p0_mask)[:, None]
+                ^ p_bits[None, :]
+                ^ _l5_popcount_u32(u_masks[None, :] & dp_mask[:, None])
+            ) & np.uint32(1)
+
+            xd = np.where(u_bin[None, :, :] == 1, -diff[:, None, :], diff[:, None, :])  # (mc, 32, 32)
+            a1 = xd[:, :, :16]
+            b1 = xd[:, :, 16:]
+            dv = np.where(a1 * b1 < np.float32(0.0), np.float32(-1.0), np.float32(1.0)) * np.minimum(
+                np.abs(a1), np.abs(b1)
+            )
+            dv_fht = _fht_last_axis_np(dv)
+            abs_dv = np.abs(dv_fht)
+            if l1 == 1:
+                k1_all = np.argmax(abs_dv, axis=-1, keepdims=True)
+            else:
+                k1_all = np.argpartition(-abs_dv, l1 - 1, axis=-1)[:, :, :l1]
+
+            for i1 in range(l1):
+                bk = k1_all[:, :, i1].astype(np.uint32)
+                v1 = np.take_along_axis(dv_fht, bk[..., None], axis=-1)[..., 0]
+                ba0 = (v1 < np.float32(0.0)).astype(np.uint32)
+                idx1 = (bk << np.uint32(1)) | ba0
+                vm16 = rm14_mask[idx1]
+                vm16_b = rm14_bin[idx1]
+                du = a1 + np.where(vm16_b == 1, -b1, b1)
+
+                a2 = du[:, :, :8]
+                b2 = du[:, :, 8:]
+                dv2 = np.where(a2 * b2 < np.float32(0.0), np.float32(-1.0), np.float32(1.0)) * np.minimum(
+                    np.abs(a2), np.abs(b2)
+                )
+                dv2_fht = _fht_last_axis_np(dv2)
+                abs_dv2 = np.abs(dv2_fht)
+                if l2 == 1:
+                    k2_all = np.argmax(abs_dv2, axis=-1, keepdims=True)
+                else:
+                    k2_all = np.argpartition(-abs_dv2, l2 - 1, axis=-1)[:, :, :l2]
+
+                for i2 in range(l2):
+                    bk2 = k2_all[:, :, i2].astype(np.uint32)
+                    v2 = np.take_along_axis(dv2_fht, bk2[..., None], axis=-1)[..., 0]
+                    ba2 = (v2 < np.float32(0.0)).astype(np.uint32)
+                    idx2 = (bk2 << np.uint32(1)) | ba2
+                    vm8 = rm13_mask[idx2]
+                    vm8_b = rm13_bin[idx2]
+                    du2 = a2 + np.where(vm8_b == 1, -b2, b2)
+
+                    u8_bits = (du2 < np.float32(0.0)).astype(np.uint32)
+                    odd = (np.sum(u8_bits, axis=-1) & np.uint32(1)) != 0
+                    min_i = np.argmin(np.abs(du2), axis=-1)
+                    u8 = np.sum(u8_bits << shifts8[None, None, :], axis=-1, dtype=np.uint32)
+                    u8 = np.where(odd, u8 ^ (np.uint32(1) << min_i.astype(np.uint32)), u8)
+
+                    c_left = u8 | ((u8 ^ vm8) << np.uint32(8))
+                    c_mask = c_left | ((c_left ^ vm16) << np.uint32(16))
+                    b_mask = c_mask ^ u_masks[None, :]
+                    b_bits = (b_mask[..., None] >> shifts32[None, None, :]) & np.uint32(1)
+                    e_cand = np.sum(np.where(b_bits == 1, e1[:, None, :], e0[:, None, :]), axis=-1)
+                    nf = pi_m ^ (_l5_popcount_u32(c_mask & mu) & np.uint32(1))
+
+                    d_cand = np.where(b_bits == 1, d1[:, None, :], d0[:, None, :])
+                    fidx_raw = np.argmin(d_cand, axis=-1).astype(np.int32)
+                    d_min = np.take_along_axis(d_cand, fidx_raw[..., None], axis=-1)[..., 0]
+                    e_tot = np.where(nf != 0, e_cand + d_min, e_cand)
+                    fidx_tot = np.where(nf != 0, fidx_raw, np.int32(-1))
+
+                    better = e_tot < best_err
+                    best_err = np.where(better, e_tot, best_err)
+                    best_h = np.where(better, np.uint8(h), best_h)
+                    best_cmask = np.where(better, c_mask, best_cmask)
+                    best_fidx = np.where(better, fidx_tot, best_fidx)
+
+        win_m = np.argmin(best_err, axis=-1)
+        row_ar = np.arange(mc)
+        win_h = best_h[row_ar, win_m]
+        win_cm = best_cmask[row_ar, win_m]
+        win_fi = best_fidx[row_ar, win_m]
+        win_bm = win_cm ^ u_masks[win_m]
+        win_b = ((win_bm[:, None] >> shifts32[None, :]) & np.uint32(1)).astype(np.int32)
+
+        z0_sel = z0_arr[win_h, row_ar]
+        z1_sel = z1_arr[win_h, row_ar]
+        s0_sel = s0_arr[win_h, row_ar]
+        s1_sel = s1_arr[win_h, row_ar]
+        my_z = np.where(win_b == 1, z1_sel, z0_sel)
+        has_flip = win_fi >= 0
+        if bool(np.any(has_flip)):
+            fi_rows = row_ar[has_flip]
+            fi_cols = win_fi[has_flip]
+            step = np.where(win_b[fi_rows, fi_cols] == 1, s1_sel[fi_rows, fi_cols], s0_sel[fi_rows, fi_cols])
+            my_z[fi_rows, fi_cols] += step
+
+        my_y = (win_h.astype(np.float32)[:, None] + np.float32(2.0) * win_b.astype(np.float32) + np.float32(4.0) * my_z.astype(np.float32)) + sh_base
+        out_z[st:ed] = my_z.astype(np.uint8)
+        out_h[st:ed] = win_h.astype(np.uint8)
+        out_m[st:ed] = win_m.astype(np.uint8)
+        out_a[st:ed] = _c_mask_to_rm_msg_np(win_cm).astype(np.uint16)
+        out_xy[st:ed] = np.sum(xr * my_y, axis=-1, dtype=np.float32)
+        out_yy[st:ed] = np.sum(my_y * my_y, axis=-1, dtype=np.float32)
+
+    return out_z, out_h, out_m, out_a, out_xy, out_yy
+
+
+_L5_METAL_ENC_HEADER_CACHE: str | None = None
+
+
+def _build_l5_r4_encoder_header() -> str:
+    global _L5_METAL_ENC_HEADER_CACHE
+    if _L5_METAL_ENC_HEADER_CACHE is not None:
+        return _L5_METAL_ENC_HEADER_CACHE
+
+    tables = _l5_vpack_tables()
+    u_masks_str = ", ".join(f"0x{int(x):08x}u" for x in tables["u_tab"])
+    rm14_str = ", ".join(f"0x{int(x):04x}u" for x in tables["rm14_mask"])
+    rm13_str = ", ".join(f"0x{int(x):02x}u" for x in tables["rm13_mask"])
+    p_bits_mask = int(tables["p_mask"])
+
+    _L5_METAL_ENC_HEADER_CACHE = f"""
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint U_MASKS[32] = {{ {u_masks_str} }};
+constant uint P_BITS_MASK = 0x{p_bits_mask:08x}u;
+constant ushort RM14_MASK16[32] = {{ {rm14_str} }};
+constant uchar RM13_MASK8[16] = {{ {rm13_str} }};
+
+inline uint c_mask_to_rm_msg(uint c_mask) {{
+    uint anf = c_mask;
+    anf ^= (anf & 0x55555555u) << 1;
+    anf ^= (anf & 0x33333333u) << 2;
+    anf ^= (anf & 0x0F0F0F0Fu) << 4;
+    anf ^= (anf & 0x00FF00FFu) << 8;
+    anf ^= (anf & 0x0000FFFFu) << 16;
+    uint msg = 0u;
+    msg |= ((anf >>  0u) & 1u) <<  0u;
+    msg |= ((anf >>  1u) & 1u) <<  1u;
+    msg |= ((anf >>  2u) & 1u) <<  2u;
+    msg |= ((anf >>  4u) & 1u) <<  3u;
+    msg |= ((anf >>  8u) & 1u) <<  4u;
+    msg |= ((anf >> 16u) & 1u) <<  5u;
+    msg |= ((anf >>  3u) & 1u) <<  6u;
+    msg |= ((anf >>  5u) & 1u) <<  7u;
+    msg |= ((anf >>  9u) & 1u) <<  8u;
+    msg |= ((anf >> 17u) & 1u) <<  9u;
+    msg |= ((anf >>  6u) & 1u) << 10u;
+    msg |= ((anf >> 10u) & 1u) << 11u;
+    msg |= ((anf >> 18u) & 1u) << 12u;
+    msg |= ((anf >> 12u) & 1u) << 13u;
+    msg |= ((anf >> 20u) & 1u) << 14u;
+    msg |= ((anf >> 24u) & 1u) << 15u;
+    return msg;
+}}
+
+inline void fht8_f32(thread float a[8]) {{
+    float t0, t1;
+    #pragma unroll
+    for (uint i = 0u; i < 8u; i += 2u) {{ t0 = a[i]; t1 = a[i+1u]; a[i] = t0 + t1; a[i+1u] = t0 - t1; }}
+    #pragma unroll
+    for (uint i = 0u; i < 8u; i += 4u) {{
+        t0 = a[i]; t1 = a[i+2u]; a[i] = t0 + t1; a[i+2u] = t0 - t1;
+        t0 = a[i+1u]; t1 = a[i+3u]; a[i+1u] = t0 + t1; a[i+3u] = t0 - t1;
+    }}
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {{ t0 = a[i]; t1 = a[i+4u]; a[i] = t0 + t1; a[i+4u] = t0 - t1; }}
+}}
+
+inline void fht16_f32(thread float a[16]) {{
+    float t0, t1;
+    #pragma unroll
+    for (uint i = 0u; i < 16u; i += 2u) {{ t0 = a[i]; t1 = a[i+1u]; a[i] = t0 + t1; a[i+1u] = t0 - t1; }}
+    #pragma unroll
+    for (uint i = 0u; i < 16u; i += 4u) {{
+        #pragma unroll
+        for (uint j = 0u; j < 2u; ++j) {{ t0 = a[i+j]; t1 = a[i+j+2u]; a[i+j] = t0 + t1; a[i+j+2u] = t0 - t1; }}
+    }}
+    #pragma unroll
+    for (uint i = 0u; i < 16u; i += 8u) {{
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {{ t0 = a[i+j]; t1 = a[i+j+4u]; a[i+j] = t0 + t1; a[i+j+4u] = t0 - t1; }}
+    }}
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {{ t0 = a[j]; t1 = a[j+8u]; a[j] = t0 + t1; a[j+8u] = t0 - t1; }}
+}}
+
+inline float minsum_comb(float a, float b) {{
+    float s = (a * b < 0.0f) ? -1.0f : 1.0f;
+    return s * min(fabs(a), fabs(b));
+}}
+
+inline float compute_dmin_tg(
+    uint b_mask, const threadgroup float* d0_tg, const threadgroup float* d1_tg, thread int& flip_idx_out
+) {{
+    float dmin = INFINITY;
+    int fidx = 0;
+    #pragma unroll
+    for (uint i = 0u; i < 32u; ++i) {{
+        float dv = ((b_mask >> i) & 1u) ? d1_tg[i] : d0_tg[i];
+        if (dv < dmin) {{ dmin = dv; fidx = int(i); }}
+    }}
+    flip_idx_out = fidx;
+    return dmin;
+}}
+
+inline float compute_exact_e_tg(
+    uint b_mask, const threadgroup float* e0_tg, const threadgroup float* e1_tg
+) {{
+    float s = 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < 32u; ++i) {{
+        s += ((b_mask >> i) & 1u) ? e1_tg[i] : e0_tg[i];
+    }}
+    return s;
+}}
+"""
+    return _L5_METAL_ENC_HEADER_CACHE
+
+
+@lru_cache(maxsize=8)
+def _build_l5_r4_block_encoder_kernel(l1: int = 4, l2: int = 2) -> Any:
+    """Fused 32D L_5 R=4 Plotkin-Dumer Metal block encoder (`B2_4x2` / `B2_1x1`)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    src = f"""
+    constexpr uint NUM_SG = 4u;
+    threadgroup float tg_diff[NUM_SG][32];
+    threadgroup float tg_e0[NUM_SG][32];
+    threadgroup float tg_e1[NUM_SG][32];
+    threadgroup float tg_d0[NUM_SG][32];
+    threadgroup float tg_d1[NUM_SG][32];
+
+    uint n_blks_total = params[0];
+    uint blks_per_norm = params[1];
+    float z_hi = float(params[2]);
+    float shift_base = as_type<float>(params[3]);
+    float alpha = as_type<float>(params[4]);
+
+    uint tid = thread_position_in_grid.x;
+    uint blk_id = tid >> 5u;
+    uint lane = thread_position_in_threadgroup.x & 31u;
+    uint sg = thread_position_in_threadgroup.x >> 5u;
+    if (blk_id >= n_blks_total) return;
+
+    float x_raw = x_in[(size_t)blk_id * 32u + lane];
+    uint norm_id = blk_id / blks_per_norm;
+    float scale_in = alpha * inv_rms[norm_id];
+    float v_my = x_raw * scale_in - shift_base;
+
+    uchar z0_h[2], z1_h[2];
+    char s0_h[2], s1_h[2];
+
+    float best_err = INFINITY;
+    uint best_h = 0u;
+    uint best_cmask = 0u;
+    int best_fidx = -1;
+
+    uint um = U_MASKS[lane];
+    uint pm_bit = (P_BITS_MASK >> lane) & 1u;
+
+    for (uint h = 0u; h < 2u; ++h) {{
+        float y = v_my - float(h);
+        float u0 = 0.25f * y;
+        float u1 = u0 - 0.5f;
+        float z0f = clamp(metal::rint(u0), 0.0f, z_hi);
+        float z1f = clamp(metal::rint(u1), 0.0f, z_hi);
+        float res0 = 4.0f * z0f - y;
+        float res1 = (2.0f + 4.0f * z1f) - y;
+        float e0_my = res0 * res0;
+        float e1_my = res1 * res1;
+
+        float c0_p = (z0f + 1.0f <= z_hi) ? (16.0f + 8.0f * res0) : INFINITY;
+        float c0_m = (z0f - 1.0f >= 0.0f) ? (16.0f - 8.0f * res0) : INFINITY;
+        bool u0_p = (c0_p <= c0_m);
+        float d0_my = u0_p ? c0_p : c0_m;
+
+        float c1_p = (z1f + 1.0f <= z_hi) ? (16.0f + 8.0f * res1) : INFINITY;
+        float c1_m = (z1f - 1.0f >= 0.0f) ? (16.0f - 8.0f * res1) : INFINITY;
+        bool u1_p = (c1_p <= c1_m);
+        float d1_my = u1_p ? c1_p : c1_m;
+
+        uchar z0i = uchar(int(z0f));
+        uchar z1i = uchar(int(z1f));
+        z0_h[h] = z0i;
+        z1_h[h] = z1i;
+        s0_h[h] = u0_p ? char(1) : char(-1);
+        s1_h[h] = u1_p ? char(1) : char(-1);
+
+        tg_diff[sg][lane] = 0.5f * (e1_my - e0_my);
+        tg_e0[sg][lane] = e0_my;
+        tg_e1[sg][lane] = e1_my;
+        tg_d0[sg][lane] = d0_my;
+        tg_d1[sg][lane] = d1_my;
+
+        float base = simd_sum(0.5f * (e0_my + e1_my));
+        float d_lo = simd_min(min(d0_my, d1_my));
+        uint p0_mask = simd_or((z0i & 1u) ? (1u << lane) : 0u);
+        uint p1_mask = simd_or((z1i & 1u) ? (1u << lane) : 0u);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint dp_mask = p0_mask ^ p1_mask;
+        uint mu = dp_mask ^ um;
+        uint pi_m = ((popcount(p0_mask) ^ pm_bit ^ popcount(um & dp_mask)) & 1u);
+
+        float shared_best = simd_min(best_err);
+        float eps = max(2e-3f, 2e-4f * base);
+        uint par_toggle = (mu ^ (mu >> 8u) ^ (mu >> 16u) ^ (mu >> 24u)) & 0xFFu;
+
+        float xd[32];
+        #pragma unroll
+        for (uint i = 0u; i < 32u; ++i) {{
+            xd[i] = ((um >> i) & 1u) ? -tg_diff[sg][i] : tg_diff[sg][i];
+        }}
+
+        float dv[16];
+        #pragma unroll
+        for (uint i = 0u; i < 16u; ++i) {{
+            dv[i] = minsum_comb(xd[i], xd[i + 16u]);
+        }}
+        fht16_f32(dv);
+
+        uint picked1 = 0u;
+        for (uint l1_i = 0u; l1_i < {l1}u; ++l1_i) {{
+            float bv = -1.0f;
+            uint bk = 0u;
+            uint ba0 = 0u;
+            #pragma unroll
+            for (uint k = 0u; k < 16u; ++k) {{
+                if ((picked1 & (1u << k)) == 0u) {{
+                    float av = fabs(dv[k]);
+                    if (av > bv) {{ bv = av; bk = k; ba0 = (dv[k] < 0.0f) ? 1u : 0u; }}
+                }}
+            }}
+            picked1 |= (1u << bk);
+            uint vm16 = uint(RM14_MASK16[(bk << 1u) | ba0]);
+            float du[16];
+            #pragma unroll
+            for (uint i = 0u; i < 16u; ++i) {{
+                du[i] = xd[i] + (((vm16 >> i) & 1u) ? -xd[i + 16u] : xd[i + 16u]);
+            }}
+
+            float dv2[8];
+            #pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {{
+                dv2[i] = minsum_comb(du[i], du[i + 8u]);
+            }}
+            fht8_f32(dv2);
+
+            uint picked2 = 0u;
+            for (uint l2_i = 0u; l2_i < {l2}u; ++l2_i) {{
+                float bv2 = -1.0f;
+                uint bk2 = 0u;
+                uint ba2 = 0u;
+                #pragma unroll
+                for (uint k = 0u; k < 8u; ++k) {{
+                    if ((picked2 & (1u << k)) == 0u) {{
+                        float av = fabs(dv2[k]);
+                        if (av > bv2) {{ bv2 = av; bk2 = k; ba2 = (dv2[k] < 0.0f) ? 1u : 0u; }}
+                    }}
+                }}
+                picked2 |= (1u << bk2);
+                uint vm8 = uint(RM13_MASK8[(bk2 << 1u) | ba2]);
+
+                float du2[8];
+                uint u8 = 0u;
+                float min_a = INFINITY;
+                uint min_i = 0u;
+                float corr = 0.0f;
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) {{
+                    float val = du[i] + (((vm8 >> i) & 1u) ? -du[i + 8u] : du[i + 8u]);
+                    du2[i] = val;
+                    if (val < 0.0f) u8 |= (1u << i);
+                    float av = fabs(val);
+                    corr += av;
+                    if (av < min_a) {{ min_a = av; min_i = i; }}
+                }}
+                if (popcount(u8) & 1u) {{
+                    u8 ^= (1u << min_i);
+                    corr -= 2.0f * min_a;
+                }}
+                float e_unc = base - corr;
+                if (e_unc >= shared_best + eps) continue;
+
+                uint cL = u8 | ((u8 ^ vm8) << 8u);
+                uint c_mask = cL | ((cL ^ vm16) << 16u);
+                uint nf = pi_m ^ (popcount(c_mask & mu) & 1u);
+                if (nf == 0u) {{
+                    float e = compute_exact_e_tg(c_mask ^ um, tg_e0[sg], tg_e1[sg]);
+                    if (e < best_err) {{
+                        best_err = e; best_h = h; best_cmask = c_mask; best_fidx = -1;
+                        if (e < shared_best) shared_best = e;
+                    }}
+                }} else {{
+                    if (e_unc + d_lo < shared_best + eps) {{
+                        uint b_mask = c_mask ^ um;
+                        int fidx = -1;
+                        float e = compute_exact_e_tg(b_mask, tg_e0[sg], tg_e1[sg])
+                                + compute_dmin_tg(b_mask, tg_d0[sg], tg_d1[sg], fidx);
+                        if (e < best_err) {{
+                            best_err = e; best_h = h; best_cmask = c_mask; best_fidx = fidx;
+                            if (e < shared_best) shared_best = e;
+                        }}
+                    }}
+                    if (par_toggle != 0u && par_toggle != 0xFFu) {{
+                        float c1 = INFINITY, c0 = INFINITY;
+                        uint i1 = 0u, i0 = 0u;
+                        #pragma unroll
+                        for (uint i = 0u; i < 8u; ++i) {{
+                            float cf = 2.0f * (((u8 >> i) & 1u) ? -du2[i] : du2[i]);
+                            if ((par_toggle >> i) & 1u) {{ if (cf < c1) {{ c1 = cf; i1 = i; }} }}
+                            else                        {{ if (cf < c0) {{ c0 = cf; i0 = i; }} }}
+                        }}
+                        float e_alt = e_unc + c1 + c0;
+                        if (e_alt < shared_best + eps) {{
+                            uint u8_alt = u8 ^ (1u << i1) ^ (1u << i0);
+                            uint cLa = u8_alt | ((u8_alt ^ vm8) << 8u);
+                            uint cMa = cLa | ((cLa ^ vm16) << 16u);
+                            float ea = compute_exact_e_tg(cMa ^ um, tg_e0[sg], tg_e1[sg]);
+                            if (ea < best_err) {{
+                                best_err = ea; best_h = h; best_cmask = cMa; best_fidx = -1;
+                                if (ea < shared_best) shared_best = ea;
+                            }}
+                        }}
+                    }}
+                }}
+            }}
+            if ({l1}u >= 4u) {{
+                shared_best = simd_min(best_err);
+            }}
+        }}
+    }}
+
+    float g_min_err = simd_min(best_err);
+    uint win_mask = simd_or((best_err == g_min_err) ? (1u << lane) : 0u);
+    uint win_lane = ctz(win_mask);
+
+    uint win_h = simd_shuffle(best_h, win_lane);
+    uint win_cmask = simd_shuffle(best_cmask, win_lane);
+    int win_fidx = simd_shuffle(best_fidx, win_lane);
+
+    uint win_bmask = win_cmask ^ U_MASKS[win_lane];
+    uint my_b = (win_bmask >> lane) & 1u;
+    int my_z = int(my_b ? z1_h[win_h] : z0_h[win_h]);
+    if (int(lane) == win_fidx) {{
+        my_z += int(my_b ? s1_h[win_h] : s0_h[win_h]);
+    }}
+
+    float my_y = float(int(win_h) + 2 * int(my_b) + 4 * my_z) + shift_base;
+    float xy_blk = simd_sum(x_raw * my_y);
+    float yy_blk = simd_sum(my_y * my_y);
+
+    uint z_lsb_31 = simd_or((((uint(my_z) & 1u) != 0u) && (lane < 31u)) ? (1u << lane) : 0u);
+    uint z_msb_32 = simd_or((((uint(my_z) >> 1u) & 1u) != 0u) ? (1u << lane) : 0u);
+
+    if (lane == 0u) {{
+        uint rm_msg = c_mask_to_rm_msg(win_cmask);
+        out_w0[blk_id] = z_lsb_31 | ((win_h & 1u) << 31u);
+        out_w1[blk_id] = (rm_msg & 0xFFFFu) | ((win_lane & 31u) << 16u);
+        out_w2[blk_id] = z_msb_32;
+        out_stats[(size_t)blk_id * 2u] = xy_blk;
+        out_stats[(size_t)blk_id * 2u + 1u] = yy_blk;
+    }}
+"""
+    return mx.fast.metal_kernel(
+        name=f"vpack_v3_l5_r4_blkenc_b2_{l1}x{l2}",
+        input_names=["x_in", "inv_rms", "params"],
+        output_names=["out_w0", "out_w1", "out_w2", "out_stats"],
+        source=src,
+        header=_build_l5_r4_encoder_header(),
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=16)
+def _build_l5_r4_pack_finalize_kernel(dim: int) -> Any:
+    """Single-launch GPU finalizer: per-64D 6-bit sub-gain + FP16 (scale, bias) + 11 u32/128D pack."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    d = validate_v3_dim(dim)
+    b = d // L5_DIM
+    g = b // 2
+    c = b // 4
+    out_words = c * L5_R4_WORDS_PER_128D
+    src = f"""
+    uint N = params[0];
+    uint n = thread_position_in_grid.x;
+    if (n >= N) return;
+    auto w0_row = w0_in + (size_t)n * {b}u;
+    auto w1_row = w1_in + (size_t)n * {b}u;
+    auto w2_row = w2_in + (size_t)n * {b}u;
+    auto st = stats_in + (size_t)n * {2 * b}u;
+
+    float log_sum = 0.0f;
+    float s_g[{g}];
+    #pragma unroll
+    for (uint gi = 0u; gi < {g}u; ++gi) {{
+        float xy = st[(gi * 2u) * 2u] + st[(gi * 2u + 1u) * 2u];
+        float yy = st[(gi * 2u) * 2u + 1u] + st[(gi * 2u + 1u) * 2u + 1u];
+        float sgv = (yy > 1e-12f && xy > 0.0f) ? (xy / yy) : 1e-6f;
+        s_g[gi] = sgv;
+        log_sum += log2(max(sgv, 1e-7f));
+    }}
+    float log_ref = log_sum / float({g}u);
+    float sum_gxy = 0.0f, sum_g2yy = 0.0f;
+    uint q_g[{g}];
+    #pragma unroll
+    for (uint gi = 0u; gi < {g}u; ++gi) {{
+        float lrat = log2(max(s_g[gi], 1e-7f)) - log_ref;
+        int qi = clamp(int(metal::rint(32.0f + 24.0f * lrat)), 0, 63);
+        q_g[gi] = uint(qi);
+        float gf = exp2(float(qi - 32) / 24.0f);
+        float xy = st[(gi * 2u) * 2u] + st[(gi * 2u + 1u) * 2u];
+        float yy = st[(gi * 2u) * 2u + 1u] + st[(gi * 2u + 1u) * 2u + 1u];
+        sum_gxy += gf * xy;
+        sum_g2yy += (gf * gf) * yy;
+    }}
+    float s_opt = (sum_g2yy > 1e-12f) ? (sum_gxy / sum_g2yy) : 0.0f;
+    half s_h = half(s_opt);
+    float sf = float(s_h);
+    half b_h = half(-0.5f * sf * sf * sum_g2yy);
+
+    device uint* row = codes_out + (size_t)n * {out_words}u;
+    #pragma unroll
+    for (uint bi = 0u; bi < {b}u; ++bi) {{
+        row[bi] = w0_row[bi];
+        row[{b}u + bi] = w2_row[bi];
+    }}
+    #pragma unroll
+    for (uint pi = 0u; pi < {b // 2}u; ++pi) {{
+        uint a0 = w1_row[pi * 2u] & 0xFFFFu;
+        uint a1 = w1_row[pi * 2u + 1u] & 0xFFFFu;
+        row[{2 * b}u + pi] = a0 | (a1 << 16u);
+    }}
+    #pragma unroll
+    for (uint ci = 0u; ci < {c}u; ++ci) {{
+        uint m0 = (w1_row[ci * 4u + 0u] >> 16u) & 31u;
+        uint m1 = (w1_row[ci * 4u + 1u] >> 16u) & 31u;
+        uint m2 = (w1_row[ci * 4u + 2u] >> 16u) & 31u;
+        uint m3 = (w1_row[ci * 4u + 3u] >> 16u) & 31u;
+        row[{2 * b + b // 2}u + ci] =
+            m0 | (m1 << 5u) | (m2 << 10u) | (m3 << 15u) | (q_g[ci * 2u] << 20u) | (q_g[ci * 2u + 1u] << 26u);
+    }}
+    sb_out[(size_t)n * 2u] = s_h;
+    sb_out[(size_t)n * 2u + 1u] = b_h;
+"""
+    return mx.fast.metal_kernel(
+        name=f"vpack_v3_l5_r4_packfin_d{d}",
+        input_names=["w0_in", "w1_in", "w2_in", "stats_in", "params"],
+        output_names=["codes_out", "sb_out"],
+        source=src,
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        ensure_row_contiguous=True,
+    )
+
+
+def encode_l5_r4(
+    d_centered_rot: np.ndarray,
+    *,
+    symmetric: bool = True,
+    alpha: float = L5_R4_DEFAULT_ALPHA,
+    encoder: Literal["B2_4x2", "B2_1x1"] = "B2_4x2",
+    use_metal: bool | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Encode `(N, D)` centered-rotated vectors into `.vpack v3` `l5_r4` (`11 u32/128D` + FP16 `(scale, bias)`).
+
+    Uses fused 32-coset SIMDgroup Plotkin-Dumer Metal encoding (`B2_4x2` default, `B2_1x1` fast
+    mode) when Metal GPU is active, with an exact vectorized pure-NumPy Plotkin-Dumer fallback on
+    CPU-only hosts.
+    """
+    if encoder not in ("B2_4x2", "B2_1x1"):
+        raise ValueError(f"encoder must be 'B2_4x2' or 'B2_1x1', got {encoder!r}")
+    arr = np.asarray(d_centered_rot, dtype=np.float32)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D array [N, D], got shape {arr.shape}")
+    n_vecs, dim = int(arr.shape[0]), validate_v3_dim(int(arr.shape[1]))
+    n_words = l5_r4_words_per_vec(dim)
+    if n_vecs == 0:
+        return np.empty((0, n_words), dtype=np.uint32), np.empty((0, 2), dtype=np.float16)
+
+    l1, l2 = (4, 2) if encoder == "B2_4x2" else (1, 1)
+    b = dim // L5_DIM
+    g = b // 2
+    mx = _resolve_use_metal(use_metal)
+
+    if mx is not None:
+        enc_kern = _build_l5_r4_block_encoder_kernel(l1=l1, l2=l2)
+        fin_kern = _build_l5_r4_pack_finalize_kernel(dim)
+        shift_bits = struct.unpack("I", struct.pack("f", float(l5_r4_shift_base(symmetric))))[0]
+        alpha_bits = struct.unpack("I", struct.pack("f", float(alpha)))[0]
+
+        chunk_vecs = min(n_vecs, 16384)
+        codes_out = np.empty((n_vecs, n_words), dtype=np.uint32)
+        sb_out = np.empty((n_vecs, 2), dtype=np.float16)
+        for st in range(0, n_vecs, chunk_vecs):
+            ed = min(st + chunk_vecs, n_vecs)
+            c_n = ed - st
+            x_mx = mx.array(np.ascontiguousarray(arr[st:ed], dtype=np.float32), dtype=mx.float32)  # guard: allow-fp32
+            inv_rms = mx.rsqrt(mx.mean(x_mx.reshape(-1, 64) ** 2, axis=-1) + 1e-24)
+            n_blks = c_n * b
+            grid_enc = ((n_blks * 32 + 127) // 128) * 128
+            params_enc = mx.array([n_blks, 2, 3, shift_bits, alpha_bits], dtype=mx.uint32)
+            w0, w1, w2, stats = enc_kern(  # guard: allow-fp32
+                inputs=[x_mx, inv_rms, params_enc],
+                grid=(grid_enc, 1, 1),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(c_n, b), (c_n, b), (c_n, b), (c_n, b, 2)],
+                output_dtypes=[mx.uint32, mx.uint32, mx.uint32, mx.float32],
+            )
+            grid_fin = ((c_n + 127) // 128) * 128
+            params_fin = mx.array([c_n], dtype=mx.uint32)
+            c_mx, sb_mx = fin_kern(
+                inputs=[w0, w1, w2, stats, params_fin],
+                grid=(grid_fin, 1, 1),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(c_n, n_words), (c_n, 2)],
+                output_dtypes=[mx.uint32, mx.float16],
+            )
+            mx.eval(c_mx, sb_mx)  # guard: allow-eval
+            codes_out[st:ed] = np.array(c_mx, dtype=np.uint32)
+            sb_out[st:ed] = np.array(sb_mx, dtype=np.float16)
+        return codes_out, sb_out
+
+    # Pure-NumPy CPU path (identical per-64D RMS norm + Plotkin-Dumer + 6-bit sub-gain finalizer)
+    x_g64 = arr.reshape(n_vecs, g, 64)
+    inv_rms_g64 = np.float32(1.0) / np.sqrt(
+        np.mean(x_g64 * x_g64, axis=-1, keepdims=True, dtype=np.float32) + np.float32(1e-24)
+    )
+    v_scaled = (x_g64 * inv_rms_g64 * np.float32(alpha)).reshape(n_vecs * b, L5_DIM)
+    x_blks = arr.reshape(n_vecs * b, L5_DIM)
+    z_flat, h_flat, m_flat, a_flat, xy_flat, yy_flat = _encode_l5_r4_blocks_cpu(
+        v_scaled, x_blks, l1=l1, l2=l2, symmetric=symmetric
+    )
+    xy_g = xy_flat.reshape(n_vecs, g, 2).sum(axis=-1, dtype=np.float64)
+    yy_g = yy_flat.reshape(n_vecs, g, 2).sum(axis=-1, dtype=np.float64)
+    s_g = np.where((yy_g > 1e-12) & (xy_g > 0.0), xy_g / np.maximum(yy_g, 1e-12), 1e-6)
+    log_s = np.log2(np.maximum(s_g, 1e-7))
+    log_ref = np.mean(log_s, axis=-1, keepdims=True)
+    q_g = np.clip(np.rint(32.0 + 24.0 * (log_s - log_ref)), 0.0, 63.0).astype(np.uint32)
+    gf = _l5_vpack_tables()["subgain6_lut"][q_g].astype(np.float64)
+    sum_gxy = np.sum(gf * xy_g, axis=-1)
+    sum_g2yy = np.sum((gf * gf) * yy_g, axis=-1)
+    s_opt = np.where(sum_g2yy > 1e-12, sum_gxy / np.maximum(sum_g2yy, 1e-12), 0.0)
+    s_f16 = s_opt.astype(np.float16)
+    sf64 = s_f16.astype(np.float64)
+    b_f16 = (-0.5 * (sf64 * sf64) * sum_g2yy).astype(np.float16)
+
+    codes_out = pack_l5_r4_codes_np(
+        z_flat.reshape(n_vecs, b, L5_DIM),
+        h_flat.reshape(n_vecs, b),
+        m_flat.reshape(n_vecs, b),
+        a_flat.reshape(n_vecs, b),
+        subgain_q6=q_g,
+    )
+    sb_out = np.ascontiguousarray(np.stack([s_f16, b_f16], axis=-1), dtype=np.float16)
+    return codes_out, sb_out
+
+
 def prepare_queries_cpu(
     q_f32: np.ndarray,
     mu_f32: np.ndarray,
@@ -890,6 +2005,30 @@ def e8_2b_score_dense_cpu(
     if q_n == 0 or n_docs == 0:
         return np.empty((q_n, n_docs), dtype=np.float32)
     d_hat, biases = dequantize_e8_2b(codes_u32, scale_bias_f16, symmetric=symmetric)
+    return np.ascontiguousarray(
+        q_const[:, None].astype(np.float32)
+        + biases[None, :].astype(np.float32)
+        + (q_c_rot.astype(np.float32) @ d_hat.T),
+        dtype=np.float32,
+    )
+
+
+def l5_r4_score_dense_cpu(
+    q_c_rot: np.ndarray,
+    q_const: np.ndarray,
+    codes_u32: np.ndarray,
+    scale_bias_f16: np.ndarray,
+    *,
+    symmetric: bool = True,
+) -> np.ndarray:
+    """Exact NumPy CPU scorer for `.vpack v3` `l5_r4` (`[Q, N]` float32)."""
+    q_n = int(q_c_rot.shape[0])
+    n_docs = int(codes_u32.shape[0])
+    if q_n == 0 or n_docs == 0:
+        return np.empty((q_n, n_docs), dtype=np.float32)
+    d_hat, biases = dequantize_l5_r4(
+        codes_u32, scale_bias_f16, dim=int(q_c_rot.shape[1]), symmetric=symmetric
+    )
     return np.ascontiguousarray(
         q_const[:, None].astype(np.float32)
         + biases[None, :].astype(np.float32)
@@ -1685,6 +2824,406 @@ def e8_2b_dense_score_metal(
     return scores
 
 
+_L5_METAL_QUERY_HEADER_CACHE: str | None = None
+
+
+def _build_l5_r4_query_header() -> str:
+    global _L5_METAL_QUERY_HEADER_CACHE
+    if _L5_METAL_QUERY_HEADER_CACHE is not None:
+        return _L5_METAL_QUERY_HEADER_CACHE
+
+    tables = _l5_vpack_tables()
+
+    def _fmt_u32(arr: np.ndarray, per_line: int = 8) -> str:
+        vals = [f"0x{int(v):08x}u" for v in arr.reshape(-1)]
+        return ",\n    ".join(", ".join(vals[i : i + per_line]) for i in range(0, len(vals), per_line))
+
+    def _fmt_f32(arr: np.ndarray, per_line: int = 8) -> str:
+        vals = [f"{float(v):.9e}f" for v in arr.reshape(-1)]
+        return ",\n    ".join(", ".join(vals[i : i + per_line]) for i in range(0, len(vals), per_line))
+
+    _L5_METAL_QUERY_HEADER_CACHE = f"""
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint RM_LO[256] = {{
+    {_fmt_u32(tables['rm_lo'])}
+}};
+
+constant uint RM_HI[256] = {{
+    {_fmt_u32(tables['rm_hi'])}
+}};
+
+constant uint U_TAB[32] = {{
+    {_fmt_u32(tables['u_tab'])}
+}};
+
+constant float SUBGAIN6_LUT[64] = {{
+    {_fmt_f32(tables['subgain6_lut'])}
+}};
+
+constant uint L5_P_MASK = 0x{int(tables['p_mask']):08x}u;
+
+template <uint LANES>
+inline float subwarp_sum_f32(float v) {{
+    if (LANES == 32u) return simd_sum(v);
+    if (LANES >= 16u) v += simd_shuffle_xor(v, 8);
+    if (LANES >= 8u)  v += simd_shuffle_xor(v, 4);
+    if (LANES >= 4u)  v += simd_shuffle_xor(v, 2);
+    if (LANES >= 2u)  v += simd_shuffle_xor(v, 1);
+    return v;
+}}
+
+inline void recover_l5_const(
+    uint a,
+    uint m,
+    uint z_lsb_31,
+    thread uint& b_mask_out,
+    thread uint& z_lsb_out
+) {{
+    uint c_mask = RM_LO[a & 0xFFu] ^ RM_HI[(a >> 8u) & 0xFFu];
+    uint u_m = U_TAB[m];
+    b_mask_out = c_mask ^ u_m;
+    uint z31 = (popcount(z_lsb_31) ^ popcount(c_mask & u_m) ^ (L5_P_MASK >> m)) & 1u;
+    z_lsb_out = z_lsb_31 | (z31 << 31u);
+}}
+
+inline float dot4_select_f4(uint nib, float4 xv) {{
+    float a = ((nib & 1u) ? xv.x : 0.0f) + ((nib & 2u) ? xv.y : 0.0f);
+    float b = ((nib & 4u) ? xv.z : 0.0f) + ((nib & 8u) ? xv.w : 0.0f);
+    return a + b;
+}}
+
+inline float dot_l5_r4_bsep_reg(
+    uint w0, uint z_msb, uint a, uint m,
+    float4 q0, float4 q1, float4 q2, float4 q3,
+    float4 q4, float4 q5, float4 q6, float4 q7,
+    float qsum, float shift0, float shift1
+) {{
+    uint b_mask, z0_mask;
+    recover_l5_const(a, m, (w0 & 0x7FFFFFFFu), b_mask, z0_mask);
+    float db  = dot4_select_f4(b_mask,        q0) + dot4_select_f4(b_mask  >>  4u, q1)
+              + dot4_select_f4(b_mask  >>  8u, q2) + dot4_select_f4(b_mask  >> 12u, q3)
+              + dot4_select_f4(b_mask  >> 16u, q4) + dot4_select_f4(b_mask  >> 20u, q5)
+              + dot4_select_f4(b_mask  >> 24u, q6) + dot4_select_f4(b_mask  >> 28u, q7);
+    float dz0 = dot4_select_f4(z0_mask,       q0) + dot4_select_f4(z0_mask >>  4u, q1)
+              + dot4_select_f4(z0_mask >>  8u, q2) + dot4_select_f4(z0_mask >> 12u, q3)
+              + dot4_select_f4(z0_mask >> 16u, q4) + dot4_select_f4(z0_mask >> 20u, q5)
+              + dot4_select_f4(z0_mask >> 24u, q6) + dot4_select_f4(z0_mask >> 28u, q7);
+    float dz1 = dot4_select_f4(z_msb,         q0) + dot4_select_f4(z_msb   >>  4u, q1)
+              + dot4_select_f4(z_msb   >>  8u, q2) + dot4_select_f4(z_msb   >> 12u, q3)
+              + dot4_select_f4(z_msb   >> 16u, q4) + dot4_select_f4(z_msb   >> 20u, q5)
+              + dot4_select_f4(z_msb   >> 24u, q6) + dot4_select_f4(z_msb   >> 28u, q7);
+    return fma((w0 >> 31u) ? shift1 : shift0, qsum, fma(2.0f, db, fma(4.0f, dz0, 8.0f * dz1)));
+}}
+
+inline float dot_l5_r4_bsep_tg(
+    uint w0, uint z_msb, uint a, uint m,
+    const threadgroup float4* q4, float qsum, float shift0, float shift1
+) {{
+    uint b_mask, z0_mask;
+    recover_l5_const(a, m, (w0 & 0x7FFFFFFFu), b_mask, z0_mask);
+    float db = 0.0f, dz0 = 0.0f, dz1 = 0.0f;
+    #pragma unroll
+    for (uint ch = 0u; ch < 8u; ++ch) {{
+        float4 xv = q4[ch];
+        uint sh = ch << 2u;
+        db  += dot4_select_f4(b_mask  >> sh, xv);
+        dz0 += dot4_select_f4(z0_mask >> sh, xv);
+        dz1 += dot4_select_f4(z_msb   >> sh, xv);
+    }}
+    return fma((w0 >> 31u) ? shift1 : shift0, qsum, fma(2.0f, db, fma(4.0f, dz0, 8.0f * dz1)));
+}}
+
+inline void fill_nibble_lut16(float x0, float x1, float x2, float x3, threadgroup float* dst) {{
+    float s01 = x0 + x1;
+    float s23 = x2 + x3;
+    dst[ 0] = 0.0f;      dst[ 1] = x0;        dst[ 2] = x1;        dst[ 3] = s01;
+    dst[ 4] = x2;        dst[ 5] = x0 + x2;   dst[ 6] = x1 + x2;   dst[ 7] = s01 + x2;
+    dst[ 8] = x3;        dst[ 9] = x0 + x3;   dst[10] = x1 + x3;   dst[11] = s01 + x3;
+    dst[12] = s23;       dst[13] = x0 + s23;  dst[14] = x1 + s23;  dst[15] = s01 + s23;
+}}
+
+inline float dot_mask_tg_lut(uint mask, const threadgroup float* t_base) {{
+    float s0 = t_base[  0u + ((mask      ) & 0xFu)] + t_base[ 16u + ((mask >>  4u) & 0xFu)];
+    float s1 = t_base[ 32u + ((mask >>  8u) & 0xFu)] + t_base[ 48u + ((mask >> 12u) & 0xFu)];
+    float s2 = t_base[ 64u + ((mask >> 16u) & 0xFu)] + t_base[ 80u + ((mask >> 20u) & 0xFu)];
+    float s3 = t_base[ 96u + ((mask >> 24u) & 0xFu)] + t_base[112u + ((mask >> 28u)       )];
+    return (s0 + s1) + (s2 + s3);
+}}
+
+inline float dot_l5_r4_lut(
+    uint w0, uint z_msb, uint a, uint m,
+    const threadgroup float* t_base, float qsum, float shift0, float shift1
+) {{
+    uint b_mask, z0_mask;
+    recover_l5_const(a, m, (w0 & 0x7FFFFFFFu), b_mask, z0_mask);
+    float db = dot_mask_tg_lut(b_mask, t_base);
+    float dz0 = dot_mask_tg_lut(z0_mask, t_base);
+    float dz1 = dot_mask_tg_lut(z_msb, t_base);
+    return fma((w0 >> 31u) ? shift1 : shift0, qsum, fma(2.0f, db, fma(4.0f, dz0, 8.0f * dz1)));
+}}
+"""
+    return _L5_METAL_QUERY_HEADER_CACHE
+
+
+@lru_cache(maxsize=16)
+def _build_l5_r4_dense_kernel(dim: int, symmetric: bool = True, batch_iters: int = 16) -> tuple[Any, int, int]:
+    """Build zero-barrier-in-N-loop Metal Dense scorer for `.vpack v3` `l5_r4` (`fs-y0ei`).
+
+    Dispatch policy:
+      - `D in {512, 1024}` (`B in {16, 32}`): pure-register `B_sep(reg)` (0 B TG SRAM, 0 barriers,
+        8 `float4` query registers pinned per lane; `tg_simds=4` at 512D, `8` at 1024D).
+      - `D <= 1536` (`B <= 48`, e.g. `128, 256, 384, 768`): one-time prologue Four-Russians 4-bit
+        Nibble LUT `A_once(tg)` (`lanes=4`, `lut_stride=132`, 0 idle lanes, 0 barriers in N loop).
+      - `D > 1536` (e.g. `2048`): TG-resident `B_sep(tg)` (`D <= 4096`) or direct scalar `B_sep`.
+    """
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    d = validate_v3_dim(dim)
+    b = d // L5_DIM
+    n_words = l5_r4_words_per_vec(d)
+    sh0 = l5_r4_shift_base(symmetric)
+    sh1 = sh0 + 1.0
+
+    if b in (16, 32):
+        mode = "bsep_reg"
+        lanes = b
+        tg_simds = 8 if b == 32 else 4
+        tg_threads = tg_simds * 32
+        vecs_per_sg = 32 // lanes
+        vecs_per_tg_iter = tg_simds * vecs_per_sg
+        prologue = """
+    const uint q_base = lane_k * 32u;
+    float4 rq0 = float4(q_c_rot[q_base +  0u], q_c_rot[q_base +  1u], q_c_rot[q_base +  2u], q_c_rot[q_base +  3u]);
+    float4 rq1 = float4(q_c_rot[q_base +  4u], q_c_rot[q_base +  5u], q_c_rot[q_base +  6u], q_c_rot[q_base +  7u]);
+    float4 rq2 = float4(q_c_rot[q_base +  8u], q_c_rot[q_base +  9u], q_c_rot[q_base + 10u], q_c_rot[q_base + 11u]);
+    float4 rq3 = float4(q_c_rot[q_base + 12u], q_c_rot[q_base + 13u], q_c_rot[q_base + 14u], q_c_rot[q_base + 15u]);
+    float4 rq4 = float4(q_c_rot[q_base + 16u], q_c_rot[q_base + 17u], q_c_rot[q_base + 18u], q_c_rot[q_base + 19u]);
+    float4 rq5 = float4(q_c_rot[q_base + 20u], q_c_rot[q_base + 21u], q_c_rot[q_base + 22u], q_c_rot[q_base + 23u]);
+    float4 rq6 = float4(q_c_rot[q_base + 24u], q_c_rot[q_base + 25u], q_c_rot[q_base + 26u], q_c_rot[q_base + 27u]);
+    float4 rq7 = float4(q_c_rot[q_base + 28u], q_c_rot[q_base + 29u], q_c_rot[q_base + 30u], q_c_rot[q_base + 31u]);
+    float4 s01 = (rq0 + rq1) + (rq2 + rq3);
+    float4 s23 = (rq4 + rq5) + (rq6 + rq7);
+    float4 st = s01 + s23;
+    float my_qsum = (st.x + st.y) + (st.z + st.w);
+"""
+        inner_loop = f"""
+        {{
+            uint w0 = row[lane_k];
+            uint z_msb = row[{b}u + lane_k];
+            uint ap = row[{2 * b}u + (lane_k >> 1u)];
+            uint a = ((lane_k & 1u) ? (ap >> 16u) : ap) & 0xFFFFu;
+            uint m4w = row[{2 * b + b // 2}u + (lane_k >> 2u)];
+            uint m = (m4w >> ((lane_k & 3u) * 5u)) & 31u;
+            float sub_m = SUBGAIN6_LUT[(m4w >> (20u + ((lane_k >> 1u) & 1u) * 6u)) & 0x3Fu];
+            float dv = dot_l5_r4_bsep_reg(
+                w0, z_msb, a, m, rq0, rq1, rq2, rq3, rq4, rq5, rq6, rq7, my_qsum, SHIFT0, SHIFT1
+            );
+            acc = dv * sub_m;
+        }}"""
+    elif b <= 48:
+        mode = "aonce_tg"
+        lanes = 4
+        tg_simds = 4
+        tg_threads = 128
+        vecs_per_sg = 8
+        vecs_per_tg_iter = 32
+        iters_b = b // lanes
+        lut_stride = 132
+        prologue = f"""
+    threadgroup float tg_lut[{b * lut_stride}];
+    threadgroup float qsum_sh[{b}];
+    for (uint nb = tid; nb < {b * 8}u; nb += {tg_threads}u) {{
+        uint bi = nb >> 3u;
+        uint nib = nb & 7u;
+        uint q_off = (bi * 8u + nib) * 4u;
+        fill_nibble_lut16(
+            q_c_rot[q_off + 0u],
+            q_c_rot[q_off + 1u],
+            q_c_rot[q_off + 2u],
+            q_c_rot[q_off + 3u],
+            tg_lut + bi * {lut_stride}u + (nib << 4u)
+        );
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint bi = tid; bi < {b}u; bi += {tg_threads}u) {{
+        const threadgroup float* t = tg_lut + bi * {lut_stride}u;
+        qsum_sh[bi] = ((t[15] + t[31]) + (t[47] + t[63])) + ((t[79] + t[95]) + (t[111] + t[127]));
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+"""
+        inner_loop = f"""
+        #pragma unroll
+        for (uint it = 0u; it < {iters_b}u; ++it) {{
+            uint bi = lane_k + it * {lanes}u;
+            uint w0 = row[bi];
+            uint z_msb = row[{b}u + bi];
+            uint ap = row[{2 * b}u + (bi >> 1u)];
+            uint a = ((bi & 1u) ? (ap >> 16u) : ap) & 0xFFFFu;
+            uint m4w = row[{2 * b + b // 2}u + (bi >> 2u)];
+            uint m = (m4w >> ((bi & 3u) * 5u)) & 31u;
+            float sub_m = SUBGAIN6_LUT[(m4w >> (20u + ((bi >> 1u) & 1u) * 6u)) & 0x3Fu];
+            float dv = dot_l5_r4_lut(
+                w0, z_msb, a, m, tg_lut + bi * {lut_stride}u, qsum_sh[bi], SHIFT0, SHIFT1
+            );
+            acc = fma(dv, sub_m, acc);
+        }}"""
+    else:
+        mode = "bsep_tg" if d <= 4096 else "bsep_direct"
+        lanes = 16 if (b % 16 == 0) else (8 if (b % 8 == 0) else 4)
+        tg_simds = 4
+        tg_threads = 128
+        vecs_per_sg = 32 // lanes
+        vecs_per_tg_iter = tg_simds * vecs_per_sg
+        iters_b = b // lanes
+        if d <= 4096:
+            prologue = f"""
+    threadgroup float4 q_sh[{d // 4}];
+    threadgroup float qsum_sh[{b}];
+    for (uint i = tid; i < {d // 4}u; i += {tg_threads}u) {{
+        uint q_off = i * 4u;
+        q_sh[i] = float4(q_c_rot[q_off + 0u], q_c_rot[q_off + 1u], q_c_rot[q_off + 2u], q_c_rot[q_off + 3u]);
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint bi = tid; bi < {b}u; bi += {tg_threads}u) {{
+        float s = 0.0f;
+        #pragma unroll
+        for (uint ch = 0u; ch < 8u; ++ch) {{
+            float4 v = q_sh[bi * 8u + ch];
+            s += (v.x + v.y) + (v.z + v.w);
+        }}
+        qsum_sh[bi] = s;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+"""
+            inner_loop = f"""
+        #pragma unroll
+        for (uint it = 0u; it < {iters_b}u; ++it) {{
+            uint bi = lane_k + it * {lanes}u;
+            uint w0 = row[bi];
+            uint z_msb = row[{b}u + bi];
+            uint ap = row[{2 * b}u + (bi >> 1u)];
+            uint a = ((bi & 1u) ? (ap >> 16u) : ap) & 0xFFFFu;
+            uint m4w = row[{2 * b + b // 2}u + (bi >> 2u)];
+            uint m = (m4w >> ((bi & 3u) * 5u)) & 31u;
+            float sub_m = SUBGAIN6_LUT[(m4w >> (20u + ((bi >> 1u) & 1u) * 6u)) & 0x3Fu];
+            float dv = dot_l5_r4_bsep_tg(
+                w0, z_msb, a, m, q_sh + bi * 8u, qsum_sh[bi], SHIFT0, SHIFT1
+            );
+            acc = fma(dv, sub_m, acc);
+        }}"""
+        else:
+            prologue = f"""
+    threadgroup float qsum_sh[{b}];
+    for (uint bi = tid; bi < {b}u; bi += {tg_threads}u) {{
+        float s = 0.0f;
+        uint q_base = bi * 32u;
+        #pragma unroll
+        for (uint k = 0u; k < 32u; ++k) s += q_c_rot[q_base + k];
+        qsum_sh[bi] = s;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+"""
+            inner_loop = f"""
+        for (uint it = 0u; it < {iters_b}u; ++it) {{
+            uint bi = lane_k + it * {lanes}u;
+            uint w0 = row[bi];
+            uint z_msb = row[{b}u + bi];
+            uint ap = row[{2 * b}u + (bi >> 1u)];
+            uint a = ((bi & 1u) ? (ap >> 16u) : ap) & 0xFFFFu;
+            uint m4w = row[{2 * b + b // 2}u + (bi >> 2u)];
+            uint m = (m4w >> ((bi & 3u) * 5u)) & 31u;
+            float sub_m = SUBGAIN6_LUT[(m4w >> (20u + ((bi >> 1u) & 1u) * 6u)) & 0x3Fu];
+            uint b_mask, z0_mask;
+            recover_l5_const(a, m, (w0 & 0x7FFFFFFFu), b_mask, z0_mask);
+            float db = 0.0f, dz0 = 0.0f, dz1 = 0.0f;
+            uint q_base = bi * 32u;
+            #pragma unroll
+            for (uint ch = 0u; ch < 8u; ++ch) {{
+                uint off = q_base + ch * 4u;
+                float4 xv = float4(q_c_rot[off], q_c_rot[off + 1u], q_c_rot[off + 2u], q_c_rot[off + 3u]);
+                uint sh = ch << 2u;
+                db  += dot4_select_f4(b_mask  >> sh, xv);
+                dz0 += dot4_select_f4(z0_mask >> sh, xv);
+                dz1 += dot4_select_f4(z_msb   >> sh, xv);
+            }}
+            float dv = fma((w0 >> 31u) ? SHIFT1 : SHIFT0, qsum_sh[bi], fma(2.0f, db, fma(4.0f, dz0, 8.0f * dz1)));
+            acc = fma(dv, sub_m, acc);
+        }}"""
+
+    src = f"""
+    constexpr uint N_WORDS = {n_words}u;
+    constexpr uint LANES = {lanes}u;
+    constexpr uint VECS_PER_SG = {vecs_per_sg}u;
+    constexpr uint VECS_PER_TG_ITER = {vecs_per_tg_iter}u;
+    constexpr uint BATCH_ITERS = {batch_iters}u;
+    constexpr float SHIFT0 = {sh0:.6f}f;
+    constexpr float SHIFT1 = {sh1:.6f}f;
+
+    const uint N = (uint)codes_shape[0];
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sub_v = lane / LANES;
+    const uint lane_k = lane % LANES;
+{prologue}
+    const float q_c = q_const[0];
+    const uint tg_base = threadgroup_position_in_grid.x * (VECS_PER_TG_ITER * BATCH_ITERS);
+
+    for (uint bi_it = 0u; bi_it < BATCH_ITERS; ++bi_it) {{
+        const uint n = tg_base + bi_it * VECS_PER_TG_ITER + sg * VECS_PER_SG + sub_v;
+        if (n >= N) break;
+
+        auto row = codes + (size_t)n * N_WORDS;
+        float acc = 0.0f;
+{inner_loop}
+        acc = subwarp_sum_f32<LANES>(acc);
+        if (lane_k == 0u) {{
+            float sc = float(scale_bias[(size_t)n * 2u]);
+            float bi_v = float(scale_bias[(size_t)n * 2u + 1u]);
+            scores[n] = q_c + fma(acc, sc, bi_v);
+        }}
+    }}
+"""
+    kern = mx.fast.metal_kernel(
+        name=f"vpack_v3_l5_r4_dense_{mode}_d{d}_s{int(symmetric)}_b{batch_iters}",
+        input_names=["q_c_rot", "q_const", "codes", "scale_bias"],
+        output_names=["scores"],
+        header=_build_l5_r4_query_header(),
+        source=src,
+        ensure_row_contiguous=True,
+    )
+    return kern, vecs_per_tg_iter * batch_iters, tg_threads
+
+
+def l5_r4_dense_score_metal(
+    q_c_rot: Any,
+    q_const: Any,
+    codes_u32: Any,
+    scale_bias_f16: Any,
+    *,
+    symmetric: bool = True,
+) -> Any:
+    """Metal `l5_r4` (`11 u32/128D` + 6-bit sub-gain, 0 B codebook) Dense scorer -> `[N]` float32."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    n_vecs = int(codes_u32.shape[0])
+    if n_vecs == 0:
+        return mx.zeros((0,), dtype=mx.float32)  # guard: allow-fp32
+    dim = validate_v3_dim(int(q_c_rot.shape[-1]))
+    kern, vecs_per_tg, tg_threads = _build_l5_r4_dense_kernel(dim, symmetric=symmetric)
+    n_tg = (n_vecs + vecs_per_tg - 1) // vecs_per_tg
+    (scores,) = kern(  # guard: allow-fp32
+        inputs=[q_c_rot.reshape(-1), q_const.reshape(-1), codes_u32, scale_bias_f16],
+        output_shapes=[(n_vecs,)],
+        output_dtypes=[mx.float32],
+        grid=(n_tg * tg_threads, 1, 1),
+        threadgroup=(tg_threads, 1, 1),
+    )
+    return scores
+
+
 def _pad_q32_mx(mx: Any, arr: Any) -> tuple[Any, int]:
     q_toks = int(arr.shape[0])
     if q_toks <= 0 or q_toks > 32:
@@ -2113,7 +3652,7 @@ def rerank_maxsim_fp16_metal(
 
 @dataclass
 class CompressedVPackIndex:
-    """Compressed-domain retrieval index backing `.vpack v3` (`gw1b_fwht`, `pq4d_c16`, `e8_2b`).
+    """Compressed-domain retrieval index backing `.vpack v3` (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, `l5_r4`).
 
     Holds contiguous or zero-copy `mmap`-backed NumPy buffers and lazily caches Metal GPU
     mirrors when queried with `use_metal=True` (or `use_metal=None` on Apple Silicon GPU).
@@ -2217,10 +3756,12 @@ class CompressedVPackIndex:
         fwht_seed: int = DEFAULT_FWHT_SEED,
         include_rerank_fp16: bool = True,
         pq_iters: int = 12,
+        l5_encoder: Literal["B2_4x2", "B2_1x1"] = "B2_4x2",
+        fallback_to_e8: bool = False,
         use_metal: bool | None = None,
     ) -> CompressedVPackIndex:
         """Build a `CompressedVPackIndex` from `[N, D]` embeddings (L2-normalized automatically)."""
-        eff_codec = validate_v3_codec(codec)
+        eff_codec = resolve_v3_codec(codec, use_metal=use_metal, fallback_to_e8=fallback_to_e8)
         arr = np.asarray(vectors, dtype=np.float32)
         if arr.ndim != 2:
             raise ValueError(f"vectors must be a 2D array [N, D], got shape {arr.shape}")
@@ -2268,6 +3809,17 @@ class CompressedVPackIndex:
                     mu_f32=mu_f32,
                     codes_u32=np.empty((0, dim // 32), dtype=np.uint32),
                     codebook_f32=np.zeros((16, 4), dtype=np.float32),
+                    doc_offsets_i32=offs_i32,
+                    rerank_fp16=rerank_f16,
+                )
+            if eff_codec == "l5_r4":
+                return cls(
+                    codec=eff_codec,
+                    dim=dim,
+                    fwht_seed=fwht_seed,
+                    mu_f32=mu_f32,
+                    codes_u32=np.empty((0, l5_r4_words_per_vec(dim)), dtype=np.uint32),
+                    scale_bias_f16=np.empty((0, 2), dtype=np.float16),
                     doc_offsets_i32=offs_i32,
                     rerank_fp16=rerank_f16,
                 )
@@ -2341,6 +3893,21 @@ class CompressedVPackIndex:
                 mu_f32=mu_f32,
                 codes_u32=codes_u32,
                 codebook_f32=cb_f32,
+                doc_offsets_i32=offs_i32,
+                rerank_fp16=rerank_f16,
+            )
+
+        if eff_codec == "l5_r4":
+            codes_u32, sb_f16 = encode_l5_r4(
+                d_c_rot, symmetric=True, encoder=l5_encoder, use_metal=use_metal
+            )
+            return cls(
+                codec=eff_codec,
+                dim=dim,
+                fwht_seed=fwht_seed,
+                mu_f32=mu_f32,
+                codes_u32=codes_u32,
+                scale_bias_f16=sb_f16,
                 doc_offsets_i32=offs_i32,
                 rerank_fp16=rerank_f16,
             )
@@ -2448,6 +4015,13 @@ class CompressedVPackIndex:
                         bufs["cb_half_n2"],
                         bufs["codes"],
                     )
+                elif self.codec == "l5_r4":
+                    sc_mx = l5_r4_dense_score_metal(
+                        q_rot[qi : qi + 1],
+                        q_const[qi : qi + 1],
+                        bufs["codes"],
+                        bufs["scale_bias"],
+                    )
                 else:
                     sc_mx = e8_2b_dense_score_metal(
                         q_rot[qi : qi + 1],
@@ -2474,6 +4048,9 @@ class CompressedVPackIndex:
         elif self.codec == "pq4d_c16":
             assert self.codebook_f32 is not None
             out = pq4d_c16_score_dense_cpu(q_rot, q_const, self.codebook_f32, self.codes_u32)
+        elif self.codec == "l5_r4":
+            assert self.scale_bias_f16 is not None
+            out = l5_r4_score_dense_cpu(q_rot, q_const, self.codes_u32, self.scale_bias_f16)
         else:
             assert self.scale_bias_f16 is not None
             out = e8_2b_score_dense_cpu(q_rot, q_const, self.codes_u32, self.scale_bias_f16)
@@ -2556,12 +4133,12 @@ class CompressedVPackIndex:
                 out[qi] = np.array(sc_mx, dtype=np.float32)
             return out[0] if was_2d else out
 
-        # CPU fallback (covers all 3 codecs including `e8_2b`; match Metal `gw1b_maxsim_score_metal` 1bQ)
+        # CPU fallback (covers all 4 codecs including `e8_2b` & `l5_r4`; match Metal `gw1b_maxsim_score_metal` 1bQ)
         out = np.empty((n_q, n_docs), dtype=np.float32)
         for qi in range(n_q):
             tok_scores = self.score_dense(
                 q_normed[qi],
-                use_metal=use_metal if self.codec == "e8_2b" else False,
+                use_metal=use_metal if self.codec in ("e8_2b", "l5_r4") else False,
                 query_bits=1 if self.codec == "gw1b_fwht" else 4,
             )
             out[qi] = maxsim_aggregate_cpu(tok_scores, offs)
@@ -2747,6 +4324,12 @@ class CompressedVPackIndex:
             assert self.codebook_f32 is not None
             nibbles = unpack_nibbles_u32(self.codes_u32[vidx])
             d_rot_hat = self.codebook_f32[nibbles].reshape(-1).astype(np.float32)
+        elif self.codec == "l5_r4":
+            assert self.scale_bias_f16 is not None
+            d_hat, _ = dequantize_l5_r4(
+                self.codes_u32[vidx : vidx + 1], self.scale_bias_f16[vidx : vidx + 1], dim=self.dim
+            )
+            d_rot_hat = d_hat[0]
         else:
             assert self.scale_bias_f16 is not None
             d_hat, _ = dequantize_e8_2b(self.codes_u32[vidx : vidx + 1], self.scale_bias_f16[vidx : vidx + 1])
@@ -2771,6 +4354,8 @@ def write_vpack_v3(
     include_rerank_fp16: bool = True,
     rerank_sidecar: bool = False,
     pq_iters: int = 12,
+    l5_encoder: Literal["B2_4x2", "B2_1x1"] = "B2_4x2",
+    fallback_to_e8: bool = False,
     pack_sha256: str = "sha256:" + "0" * 64,
     source_manifest_digest: str = "sha256:" + "0" * 64,
     model_id: str = "unknown",
@@ -2790,7 +4375,7 @@ def write_vpack_v3(
         cidx = vectors
         eff_codec = cidx.codec
     else:
-        eff_codec = validate_v3_codec(codec)
+        eff_codec = resolve_v3_codec(codec, use_metal=use_metal, fallback_to_e8=fallback_to_e8)
         cidx = CompressedVPackIndex.build(
             vectors,
             codec=eff_codec,
@@ -2798,6 +4383,8 @@ def write_vpack_v3(
             fwht_seed=fwht_seed,
             include_rerank_fp16=include_rerank_fp16,
             pq_iters=pq_iters,
+            l5_encoder=l5_encoder,
+            fallback_to_e8=False,
             use_metal=use_metal,
         )
 
@@ -3160,6 +4747,10 @@ def open_vpack_v3(
             code_words = dim // 32
             off_codes = _checked_section("codes_u32", n_vecs * code_words * 4, align=4)
             off_cb = _checked_section("codebook_f32", 16 * 4 * 4, align=4)
+        elif codec == "l5_r4":
+            code_words = l5_r4_words_per_vec(dim)
+            off_codes = _checked_section("codes_u32", n_vecs * code_words * 4, align=4)
+            off_sb = _checked_section("scale_bias_f16", n_vecs * 2 * 2, align=2)
         else:
             code_words = dim // 16
             off_codes = _checked_section("codes_u32", n_vecs * code_words * 4, align=4)
@@ -3289,6 +4880,9 @@ __all__ = [
     "DEFAULT_FWHT_SEED",
     "DEFAULT_MAXSIM_RERANK_TOP_R",
     "E8_DIM",
+    "L5_DIM",
+    "L5_R4_DEFAULT_ALPHA",
+    "L5_R4_WORDS_PER_128D",
     "VALID_VPACK_V3_CODECS",
     "VPACK_MAGIC",
     "VPACK_V2_SCHEMA_VERSION",
@@ -3297,10 +4891,12 @@ __all__ = [
     "VPackV3Codec",
     "VPackV3MmapHandle",
     "dequantize_e8_2b",
+    "dequantize_l5_r4",
     "e8_2b_dense_score_metal",
     "e8_2b_score_dense_cpu",
     "e8_shift_base",
     "encode_e8_2b",
+    "encode_l5_r4",
     "fit_and_encode_pq4d_c16",
     "fwht128x2",
     "fwht128x2_inverse",
@@ -3312,11 +4908,16 @@ __all__ = [
     "gw1b_maxsim_score_metal",
     "gw1b_score_dense_cpu",
     "l2_normalize_f32",
+    "l5_r4_dense_score_metal",
+    "l5_r4_score_dense_cpu",
+    "l5_r4_shift_base",
+    "l5_r4_words_per_vec",
     "make_fwht_signs",
     "maxsim_aggregate_cpu",
     "metal_available",
     "open_vpack_v3",
     "pack_e8_2b_codes_np",
+    "pack_l5_r4_codes_np",
     "pack_nibbles_u32",
     "pack_sign_bits_u32",
     "pack_sign_bits_u32_mlx",
@@ -3330,7 +4931,9 @@ __all__ = [
     "rerank_dense_fp16_batch_metal",
     "rerank_dense_fp16_metal",
     "rerank_maxsim_fp16_metal",
+    "resolve_v3_codec",
     "unpack_e8_2b_codes_np",
+    "unpack_l5_r4_codes_np",
     "unpack_nibbles_u32",
     "unpack_sign_bits_u32",
     "validate_v3_codec",

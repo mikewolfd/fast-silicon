@@ -702,3 +702,287 @@ def test_vpack_v3_gw1b_4bq_qtiled_and_gpu_rerank(dim: int) -> None:
     gi_s1, gs_s1 = idx_s1.search_dense(queries[:5], k=10, use_metal=True, query_bits=4)
     assert float(np.max(np.abs(cs_s1 - gs_s1))) <= 1e-4
     assert np.array_equal(ci_s1, gi_s1)
+
+
+def test_vpack_v3_l5_r4_pack_unpack_bytes_and_lattice_cert() -> None:
+    """Verify `fs-y0ei` `l5_r4` exact byte counts, bit-exact pack/unpack, and `L_5` membership."""
+    from fast_shared.l5_lattice import is_in_l5_int  # noqa: PLC0415
+    from fast_shared.vpack_compressed import (  # noqa: PLC0415
+        L5_DIM,
+        L5_R4_WORDS_PER_128D,
+        VALID_VPACK_V3_CODECS,
+        dequantize_l5_r4,
+        encode_l5_r4,
+        l5_r4_words_per_vec,
+        pack_l5_r4_codes_np,
+        unpack_l5_r4_codes_np,
+    )
+
+    assert VALID_VPACK_V3_CODECS == frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"})
+
+    expected_total_bytes = {128: 48, 384: 136, 512: 180, 768: 268, 1024: 356}
+    for dim, exp_bytes in expected_total_bytes.items():
+        n_words = l5_r4_words_per_vec(dim)
+        assert n_words == (dim // 128) * L5_R4_WORDS_PER_128D
+        assert n_words * 4 + 4 == exp_bytes
+
+    rng = np.random.default_rng(202612)
+    for dim, n_list in ((128, (0, 1, 7)), (384, (0, 1, 7, 64, 133)), (512, (0, 1, 17, 133)), (1024, (0, 1, 7))):
+        n_words = l5_r4_words_per_vec(dim)
+        for n_vecs in n_list:
+            x = rng.standard_normal((n_vecs, dim)).astype(np.float32) * np.float32(0.15)
+            codes, sb = encode_l5_r4(x, symmetric=True, encoder="B2_4x2", use_metal=False)
+            assert codes.shape == (n_vecs, n_words) and codes.dtype == np.uint32
+            assert sb.shape == (n_vecs, 2) and sb.dtype == np.float16
+
+            p_int, z_u8, h_u8, m_u8, a_u16, q6_u8 = unpack_l5_r4_codes_np(codes, dim=dim)
+            assert p_int.shape == (n_vecs, dim // L5_DIM, L5_DIM)
+            repacked = pack_l5_r4_codes_np(z_u8, h_u8, m_u8, a_u16, subgain_q6=q6_u8)
+            assert np.array_equal(repacked, codes)
+
+            if n_vecs > 0:
+                assert int(np.min(p_int)) >= 0 and int(np.max(p_int)) <= 15
+                assert bool(np.all(is_in_l5_int(p_int.reshape(-1, L5_DIM), k_level=5)))
+                d_hat, bias = dequantize_l5_r4(codes, sb, dim=dim)
+                assert d_hat.shape == (n_vecs, dim) and d_hat.dtype == np.float32
+                assert bias.shape == (n_vecs,) and np.all(np.isfinite(d_hat)) and np.all(np.isfinite(bias))
+                # Bias must match -0.5 * ||d_hat||^2 up to FP16 rounding
+                expected_bias = (-0.5 * np.sum(d_hat * d_hat, axis=-1)).astype(np.float16).astype(np.float32)
+                assert float(np.max(np.abs(bias - expected_bias))) <= 1e-2
+
+    # Fast B2_1x1 encoder also produces certified L_5 integer codewords
+    x_fast = rng.standard_normal((19, 512)).astype(np.float32) * np.float32(0.15)
+    c_fast, sb_fast = encode_l5_r4(x_fast, encoder="B2_1x1", use_metal=False)
+    p_fast, *_ = unpack_l5_r4_codes_np(c_fast, dim=512)
+    assert c_fast.shape == (19, 44) and sb_fast.shape == (19, 2)
+    assert bool(np.all(is_in_l5_int(p_fast.reshape(-1, L5_DIM), k_level=5)))
+
+    with pytest.raises(ValueError, match="128"):
+        encode_l5_r4(np.zeros((2, 100), dtype=np.float32), use_metal=False)
+    with pytest.raises(ValueError, match="encoder"):
+        encode_l5_r4(np.zeros((2, 128), dtype=np.float32), encoder="invalid", use_metal=False)  # type: ignore[arg-type]
+
+
+def test_vpack_v3_l5_r4_cpu_score_parity_and_quality_vs_e8() -> None:
+    """Verify `l5_r4` CPU score parity vs exact FP32 dequant dot product and SQNR lift over `e8_2b`."""
+    from fast_shared.vpack_compressed import (  # noqa: PLC0415
+        dequantize_e8_2b,
+        dequantize_l5_r4,
+        encode_l5_r4,
+        l5_r4_score_dense_cpu,
+        prepare_queries_cpu,
+    )
+
+    dim = 512
+    docs, queries = _make_anisotropic_dense(256, dim, n_queries=32, seed=8080)
+    exact_gt = (queries @ docs.T).astype(np.float32)
+
+    idx_e8 = CompressedVPackIndex.build(docs, codec="e8_2b", include_rerank_fp16=True, use_metal=False)
+    idx_l5 = CompressedVPackIndex.build(docs, codec="l5_r4", include_rerank_fp16=True, use_metal=False)
+
+    assert idx_l5.codes_u32.shape == (256, 44)
+    assert idx_l5.scale_bias_f16 is not None and idx_l5.scale_bias_f16.shape == (256, 2)
+    assert idx_l5.nbytes == dim * 4 + 256 * 180
+
+    # Exact parity between l5_r4_score_dense_cpu and FP32 dequantized dot product
+    q_rot, _, _, q_const = prepare_queries_cpu(queries, idx_l5.mu_f32, idx_l5._r1_f32, idx_l5._r2_f32)
+    d_hat_l5, bias_l5 = dequantize_l5_r4(idx_l5.codes_u32, idx_l5.scale_bias_f16, dim=dim)
+    ref_scores = (q_const[:, None] + q_rot @ d_hat_l5.T + bias_l5[None, :]).astype(np.float32)
+    got_scores = l5_r4_score_dense_cpu(q_rot, q_const, idx_l5.codes_u32, idx_l5.scale_bias_f16)
+    assert float(np.max(np.abs(got_scores - ref_scores))) <= 1e-5
+
+    # Compare SQNR in centered-rotated space: l5_r4 must strongly beat e8_2b
+    d_c_rot = fwht128x2(docs - idx_l5.mu_f32[None, :], idx_l5._r1_f32, idx_l5._r2_f32)
+    assert idx_e8.scale_bias_f16 is not None
+    d_hat_e8, _ = dequantize_e8_2b(idx_e8.codes_u32, idx_e8.scale_bias_f16)
+    sig_pow = float(np.sum(d_c_rot.astype(np.float64) ** 2))
+    sqnr_e8 = 10.0 * np.log10(sig_pow / max(float(np.sum((d_c_rot - d_hat_e8).astype(np.float64) ** 2)), 1e-18))
+    sqnr_l5 = 10.0 * np.log10(sig_pow / max(float(np.sum((d_c_rot - d_hat_l5).astype(np.float64) ** 2)), 1e-18))
+    assert sqnr_l5 >= sqnr_e8 + 2.5, f"Expected l5_r4 SQNR >= e8_2b + 2.5 dB, got {sqnr_l5:.2f} vs {sqnr_e8:.2f}"
+
+    sc_e8 = idx_e8.score_dense(queries, use_metal=False)
+    sc_l5 = idx_l5.score_dense(queries, use_metal=False)
+    raw_e8, _, _, _ = _recall_ndcg_at_k(sc_e8, exact_gt, k=10, rerank_top_r=64)
+    raw_l5, _, rr_l5, ndcg_l5 = _recall_ndcg_at_k(sc_l5, exact_gt, k=10, rerank_top_r=64)
+    assert raw_l5 >= raw_e8
+    assert rr_l5 >= 0.99 and ndcg_l5 >= 0.99
+
+    # Adversarial zero-vector row + N=0 / N=1 / N=133 boundaries
+    rng = np.random.default_rng(4242)
+    x_adv = rng.standard_normal((133, 384)).astype(np.float32) * np.float32(0.1)
+    x_adv[0] = 0.0
+    c_adv, sb_adv = encode_l5_r4(x_adv, use_metal=False)
+    q_adv = rng.standard_normal((3, 384)).astype(np.float32) * np.float32(0.1)
+    qc_adv = np.array([0.8, 0.9, 1.0], dtype=np.float32)
+    sc_133 = l5_r4_score_dense_cpu(q_adv, qc_adv, c_adv, sb_adv)
+    assert sc_133.shape == (3, 133) and np.all(np.isfinite(sc_133))
+    sc_1 = l5_r4_score_dense_cpu(q_adv[:1], qc_adv[:1], c_adv[:1], sb_adv[:1])
+    assert sc_1.shape == (1, 1) and float(np.max(np.abs(sc_1[0, 0] - sc_133[0, 0]))) <= 1e-6
+    sc_0 = l5_r4_score_dense_cpu(q_adv, qc_adv, c_adv[:0], sb_adv[:0])
+    assert sc_0.shape == (3, 0)
+
+
+@pytest.mark.parametrize("dim", [128, 384, 512, 1024])
+def test_vpack_v3_l5_r4_write_open_mmap_roundtrip_and_maxsim(tmp_path: Path, dim: int) -> None:
+    """Verify `.vpack v3` `l5_r4` write -> zero-copy mmap read -> search -> reconstruct -> MaxSim."""
+    from fast_shared.vpack_compressed import l5_r4_words_per_vec  # noqa: PLC0415
+
+    n_docs = 36
+    docs, queries = _make_anisotropic_dense(n_docs, dim, n_queries=4, seed=3100 + dim)
+    rids = [[10, 20]] + [[100 + i] for i in range(1, n_docs)]
+
+    for use_sidecar in (False, True):
+        vp_path = tmp_path / f"l5_r4_{dim}_{'sidecar' if use_sidecar else 'inline'}.vpack"
+        digest = write_vpack_v3(
+            vp_path,
+            docs,
+            rids,
+            codec="l5_r4",
+            include_rerank_fp16=True,
+            rerank_sidecar=use_sidecar,
+            use_metal=False,
+        )
+        with open_vpack_v3(vp_path, trusted_sidecar_digest=digest) as handle:
+            assert handle.header["schemaVersion"] == VPACK_V3_SCHEMA_VERSION
+            assert handle.header["codec"] == "l5_r4"
+            cidx = handle.index
+            assert cidx.codec == "l5_r4"
+            assert cidx.codes_u32.shape == (n_docs, l5_r4_words_per_vec(dim))
+            assert cidx.scale_bias_f16 is not None and cidx.scale_bias_f16.shape == (n_docs, 2)
+
+            assert handle._mm is not None
+            mm_u8 = np.frombuffer(handle._mm, dtype=np.uint8)
+            try:
+                assert np.shares_memory(cidx.mu_f32, mm_u8)
+                assert np.shares_memory(cidx.codes_u32, mm_u8)
+                assert np.shares_memory(cidx.scale_bias_f16, mm_u8)
+                if not use_sidecar:
+                    assert cidx.rerank_fp16 is not None and np.shares_memory(cidx.rerank_fp16, mm_u8)
+            finally:
+                del mm_u8
+
+            top_i, top_s = cidx.search_dense(docs[0], k=3, rerank_top_r=16, use_metal=False)
+            assert int(top_i[0]) == 0 and float(top_s[0]) > 0.99
+            rec0 = cidx.reconstruct_vector(0)
+            assert rec0.shape == (dim,) and float(np.dot(rec0, docs[0])) > 0.999
+
+    # Stage-1-only (no FP16 rerank) reconstructs via inverse FWHT + dequantize_l5_r4
+    s1_path = tmp_path / f"l5_r4_{dim}_s1.vpack"
+    write_vpack_v3(s1_path, docs, rids, codec="l5_r4", include_rerank_fp16=False, use_metal=False)
+    with open_vpack_v3(s1_path) as handle:
+        cidx_s1 = handle.index
+        assert cidx_s1.rerank_fp16 is None
+        rec_s1 = cidx_s1.reconstruct_vector(0)
+        assert rec_s1.shape == (dim,) and np.isclose(float(np.linalg.norm(rec_s1)), 1.0, atol=1e-4)
+        assert float(np.dot(rec_s1, docs[0])) > 0.85
+
+    # Empty N=0 container round-trip
+    empty_path = tmp_path / f"l5_r4_{dim}_empty.vpack"
+    empty_digest = write_vpack_v3(empty_path, np.empty((0, dim), dtype=np.float32), [], codec="l5_r4", use_metal=False)
+    with open_vpack_v3(empty_path, trusted_sidecar_digest=empty_digest) as handle:
+        assert handle.index.num_vectors == 0
+        assert handle.index.codes_u32.shape == (0, l5_r4_words_per_vec(dim))
+        ei, es = handle.index.search_dense(queries[0], k=3, use_metal=False)
+        assert ei.shape == (3,) and int(ei[0]) == -1 and float(es[0]) <= -1e29
+
+    # Ragged multi-vector MaxSim with a 0-token empty document
+    if dim == 384:
+        offs = np.array([0, 4, 4, 10, 18, 24, 36], dtype=np.int32)
+        ms_path = tmp_path / "l5_r4_maxsim_384.vpack"
+        write_vpack_v3(ms_path, docs, codec="l5_r4", doc_offsets=offs, include_rerank_fp16=True, use_metal=False)
+        with open_vpack_v3(ms_path) as handle:
+            cidx_ms = handle.index
+            assert cidx_ms.is_multi_vector and cidx_ms.num_docs == 6
+            q_toks = docs[10:18]  # Exact tokens of doc 3
+            ms_sc = cidx_ms.score_maxsim(q_toks, use_metal=False)
+            assert ms_sc.shape == (6,) and ms_sc[1] <= -1e29
+            ms_i, _ = cidx_ms.search_maxsim(q_toks, k=2, rerank_top_r=4, use_metal=False)
+            assert int(ms_i[0]) == 3
+
+
+def test_vpack_v3_l5_r4_cpu_only_fallback_to_e8(tmp_path: Path) -> None:
+    """Verify AC #3: `l5_r4` cleanly falls back to `e8_2b` on CPU-only hosts when `fallback_to_e8=True`."""
+    from fast_shared.vpack_compressed import l5_r4_words_per_vec, resolve_v3_codec  # noqa: PLC0415
+
+    assert resolve_v3_codec("l5_r4", use_metal=False, fallback_to_e8=True) == "e8_2b"
+    assert resolve_v3_codec("l5_r4", use_metal=False, fallback_to_e8=False) == "l5_r4"
+    assert resolve_v3_codec("gw1b_fwht", use_metal=False, fallback_to_e8=True) == "gw1b_fwht"
+    assert resolve_v3_codec("pq4d_c16", use_metal=False, fallback_to_e8=True) == "pq4d_c16"
+    assert resolve_v3_codec("e8_2b", use_metal=False, fallback_to_e8=True) == "e8_2b"
+
+    docs, queries = _make_anisotropic_dense(24, 384, n_queries=4, seed=7171)
+
+    idx_fb = CompressedVPackIndex.build(docs, codec="l5_r4", fallback_to_e8=True, use_metal=False)
+    assert idx_fb.codec == "e8_2b"
+    assert idx_fb.codes_u32.shape == (24, 384 // 16)
+    top_i, top_s = idx_fb.search_dense(docs[0], k=3, use_metal=False)
+    assert int(top_i[0]) == 0 and float(top_s[0]) > 0.99
+
+    vp_fb = tmp_path / "l5_fallback_e8.vpack"
+    write_vpack_v3(vp_fb, docs, codec="l5_r4", fallback_to_e8=True, use_metal=False)
+    with open_vpack_v3(vp_fb) as handle:
+        assert handle.header["codec"] == "e8_2b"
+        assert handle.index.codec == "e8_2b"
+
+    # Without fallback_to_e8, CPU-only host builds and persists native l5_r4
+    vp_cpu = tmp_path / "l5_native_cpu.vpack"
+    write_vpack_v3(vp_cpu, docs, codec="l5_r4", fallback_to_e8=False, use_metal=False)
+    with open_vpack_v3(vp_cpu) as handle:
+        assert handle.header["codec"] == "l5_r4"
+        assert handle.index.codec == "l5_r4"
+        assert handle.index.codes_u32.shape == (24, l5_r4_words_per_vec(384))
+        sc = handle.index.score_dense(queries, use_metal=False)
+        assert sc.shape == (4, 24) and np.all(np.isfinite(sc))
+
+
+def test_vpack_v3_l5_r4_metal_parity_and_boundaries() -> None:
+    """Verify Metal GPU `l5_r4` encode + `B_sep(reg)` / `A_once` scoring parity (`<= 1e-4`) when Metal is active."""
+    if not metal_available():
+        return
+
+    import mlx.core as mx  # noqa: PLC0415
+    from fast_shared.l5_lattice import is_in_l5_int  # noqa: PLC0415
+    from fast_shared.vpack_compressed import (  # noqa: PLC0415
+        L5_DIM,
+        encode_l5_r4,
+        l5_r4_dense_score_metal,
+        l5_r4_score_dense_cpu,
+        unpack_l5_r4_codes_np,
+    )
+
+    rng = np.random.default_rng(9191)
+    for dim in (128, 384, 512, 768, 1024):
+        for n_vecs in (0, 1, 133):
+            x = rng.standard_normal((n_vecs, dim)).astype(np.float32) * np.float32(0.15)
+            codes, sb = encode_l5_r4(x, symmetric=True, encoder="B2_4x2", use_metal=True)
+            if n_vecs > 0:
+                p_int, *_ = unpack_l5_r4_codes_np(codes, dim=dim)
+                assert bool(np.all(is_in_l5_int(p_int.reshape(-1, L5_DIM), k_level=5)))
+
+            q_rot = rng.standard_normal((2, dim)).astype(np.float32) * np.float32(0.15)
+            q_const = np.array([0.85, 0.92], dtype=np.float32)
+            ref = l5_r4_score_dense_cpu(q_rot, q_const, codes, sb)
+
+            c_mx = mx.array(codes, dtype=mx.uint32)
+            sb_mx = mx.array(sb, dtype=mx.float16)
+            for qi in range(2):
+                got = l5_r4_dense_score_metal(
+                    mx.array(q_rot[qi : qi + 1], dtype=mx.float32),  # guard: allow-fp32
+                    mx.array(q_const[qi : qi + 1], dtype=mx.float32),  # guard: allow-fp32
+                    c_mx,
+                    sb_mx,
+                )
+                mx.eval(got)  # guard: allow-eval
+                got_np = np.array(got, dtype=np.float32)
+                assert got_np.shape == (n_vecs,)
+                if n_vecs > 0:
+                    max_diff = float(np.max(np.abs(got_np - ref[qi])))
+                    assert max_diff <= 1e-4, f"l5_r4 Metal vs CPU diff {max_diff:.3e} (D={dim}, N={n_vecs})"
+
+        # End-to-end CompressedVPackIndex Metal vs CPU parity
+        docs, queries = _make_anisotropic_dense(133, dim, n_queries=4, seed=9200 + dim)
+        idx = CompressedVPackIndex.build(docs, codec="l5_r4", include_rerank_fp16=True, use_metal=True)
+        sc_cpu = idx.score_dense(queries, use_metal=False)
+        sc_mtl = idx.score_dense(queries, use_metal=True)
+        assert float(np.max(np.abs(sc_mtl - sc_cpu))) <= 1e-4
+
