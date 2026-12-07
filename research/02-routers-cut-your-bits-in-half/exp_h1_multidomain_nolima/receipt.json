@@ -1,0 +1,164 @@
+{
+  "ticket": "fs-ujap",
+  "experiment": "H1_multidomain_zipf_and_cold_floor",
+  "verdict": "KILL",
+  "winner_arm": "h1c_floor_325",
+  "upfront_kill_gates": {
+    "strict_nolima_8k_ge_5_of_6": {
+      "value": "5/6",
+      "pass": true
+    },
+    "mqar_8k_eq_100pct": {
+      "value": 1.0,
+      "pass": true
+    },
+    "math500_n50_ge_37_of_50": {
+      "value": "37/50 (cap=1/50)",
+      "pass": true
+    },
+    "active_weight_gib_le_16_95": {
+      "value": 16.837,
+      "pass": true
+    },
+    "zero_swap_mib": {
+      "value": 2617.06,
+      "pass": false
+    },
+    "decode_tok_s": 49.06
+  },
+  "calibration": {
+    "n_cal_prompts": 32,
+    "n_cal_tokens": 4096,
+    "domains": [
+      "science_encyclopedia(8)",
+      "news_qa_prose(8)",
+      "general_instruct(4)",
+      "structured_json(4)",
+      "math_cot(8)"
+    ],
+    "cal_forward_sec": 9.0,
+    "total_wall_sec": 1849.0,
+    "unvisited_math_only": 1301,
+    "unvisited_math_only_frac": 0.12705,
+    "unvisited_multidomain": 289,
+    "unvisited_multidomain_frac": 0.02822,
+    "gini_math_only": 0.7387,
+    "gini_multidomain": 0.5311,
+    "allocations": {
+      "h1a_multi_320": {
+        "avg_bits": 3.2,
+        "n_hot_total": 2048,
+        "n_hot_min": 1,
+        "n_hot_max": 152,
+        "n_hot_L24": 152,
+        "n_hot_L25": 147,
+        "jaccard_vs_math_zipf": 0.3662,
+        "overlap_with_math_zipf_slots": 1098
+      },
+      "h1b_damp_320": {
+        "avg_bits": 3.2,
+        "n_hot_total": 2048,
+        "n_hot_min": 0,
+        "n_hot_max": 215,
+        "n_hot_L24": 215,
+        "n_hot_L25": 200,
+        "jaccard_vs_math_zipf": 0.3465,
+        "overlap_with_math_zipf_slots": 1054
+      },
+      "h1c_floor_325": {
+        "avg_bits": 3.25,
+        "n_hot_total": 2560,
+        "n_hot_min": 1,
+        "n_hot_max": 256,
+        "n_hot_L24": 256,
+        "n_hot_L25": 256,
+        "jaccard_vs_math_zipf": 0.3805,
+        "overlap_with_math_zipf_slots": 1270
+      }
+    },
+    "mem_end": {
+      "phys_footprint_gib": 21.0123,
+      "peak_phys_footprint_gib": 21.1409,
+      "phys_footprint_gb": 22.5618,
+      "peak_phys_footprint_gb": 22.6998,
+      "mlx_active_gib": 20.049,
+      "mlx_peak_gib": 20.6448,
+      "mlx_cache_gib": 0.0,
+      "swap_used_mib": 8444.69,
+      "swap_delta_mib": 0.0
+    },
+    "lock_info": {
+      "wait_s": 1831.2827,
+      "hold_s": 17.5072
+    }
+  },
+  "screen_summary": {
+    "h1a_multi_320": {
+      "avg_bits": 3.2,
+      "mlx_active_gib": 16.6496,
+      "kl_free": 0.08848,
+      "top1_agree": 0.90137,
+      "nolima_contains": "5/6",
+      "nolima_strict": "4/6",
+      "quote_leak_fp": 1,
+      "mqar": 1.0,
+      "decode_tok_s": 55.46,
+      "prefill_256_tok_s": 426.9,
+      "peak_phys_gib": 21.6303,
+      "swap_delta_mib": 0.0
+    },
+    "h1b_damp_320": {
+      "avg_bits": 3.2,
+      "mlx_active_gib": 16.6496,
+      "kl_free": 0.09699,
+      "top1_agree": 0.90137,
+      "nolima_contains": "4/6",
+      "nolima_strict": "4/6",
+      "quote_leak_fp": 0,
+      "mqar": 1.0,
+      "decode_tok_s": 58.16,
+      "prefill_256_tok_s": 570.86,
+      "peak_phys_gib": 21.4105,
+      "swap_delta_mib": 0.0
+    },
+    "h1c_floor_325": {
+      "avg_bits": 3.25,
+      "mlx_active_gib": 16.8371,
+      "kl_free": 0.08007,
+      "top1_agree": 0.89746,
+      "nolima_contains": "5/6",
+      "nolima_strict": "5/6",
+      "quote_leak_fp": 0,
+      "mqar": 1.0,
+      "decode_tok_s": 56.96,
+      "prefill_256_tok_s": 494.27,
+      "peak_phys_gib": 21.6795,
+      "swap_delta_mib": 0.0
+    }
+  },
+  "winner_confirm": {
+    "arm": "h1c_floor_325",
+    "avg_bits": 3.25,
+    "mlx_active_gib": 16.8371,
+    "kl_free": 0.08007,
+    "top1_agree": 0.89746,
+    "nolima_contains": "5/6",
+    "nolima_strict": "5/6",
+    "quote_leak_fp": 0,
+    "mqar": 1.0,
+    "math500_pass_at_1": "37/50 (74.0%)",
+    "math500_levels": {
+      "1": "10/10",
+      "2": "7/10",
+      "3": "7/10",
+      "4": "8/10",
+      "5": "5/10"
+    },
+    "math500_mean_tokens": 259.46,
+    "math500_cap_hit": "1/50",
+    "decode_tok_s": 49.06,
+    "prefill_256_tok_s": 490.34,
+    "peak_phys_gib": 21.7276,
+    "swap_delta_mib": 2617.06
+  }
+}

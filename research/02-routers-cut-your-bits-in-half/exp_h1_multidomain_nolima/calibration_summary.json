@@ -1,0 +1,66 @@
+{
+  "n_cal_prompts": 32,
+  "n_cal_tokens": 4096,
+  "domains": [
+    "science_encyclopedia(8)",
+    "news_qa_prose(8)",
+    "general_instruct(4)",
+    "structured_json(4)",
+    "math_cot(8)"
+  ],
+  "cal_forward_sec": 9.0,
+  "total_wall_sec": 1849.0,
+  "unvisited_math_only": 1301,
+  "unvisited_math_only_frac": 0.12705,
+  "unvisited_multidomain": 289,
+  "unvisited_multidomain_frac": 0.02822,
+  "gini_math_only": 0.7387,
+  "gini_multidomain": 0.5311,
+  "allocations": {
+    "h1a_multi_320": {
+      "avg_bits": 3.2,
+      "n_hot_total": 2048,
+      "n_hot_min": 1,
+      "n_hot_max": 152,
+      "n_hot_L24": 152,
+      "n_hot_L25": 147,
+      "jaccard_vs_math_zipf": 0.3662,
+      "overlap_with_math_zipf_slots": 1098
+    },
+    "h1b_damp_320": {
+      "avg_bits": 3.2,
+      "n_hot_total": 2048,
+      "n_hot_min": 0,
+      "n_hot_max": 215,
+      "n_hot_L24": 215,
+      "n_hot_L25": 200,
+      "jaccard_vs_math_zipf": 0.3465,
+      "overlap_with_math_zipf_slots": 1054
+    },
+    "h1c_floor_325": {
+      "avg_bits": 3.25,
+      "n_hot_total": 2560,
+      "n_hot_min": 1,
+      "n_hot_max": 256,
+      "n_hot_L24": 256,
+      "n_hot_L25": 256,
+      "jaccard_vs_math_zipf": 0.3805,
+      "overlap_with_math_zipf_slots": 1270
+    }
+  },
+  "mem_end": {
+    "phys_footprint_gib": 21.0123,
+    "peak_phys_footprint_gib": 21.1409,
+    "phys_footprint_gb": 22.5618,
+    "peak_phys_footprint_gb": 22.6998,
+    "mlx_active_gib": 20.049,
+    "mlx_peak_gib": 20.6448,
+    "mlx_cache_gib": 0.0,
+    "swap_used_mib": 8444.69,
+    "swap_delta_mib": 0.0
+  },
+  "lock_info": {
+    "wait_s": 1831.2827,
+    "hold_s": 17.5072
+  }
+}

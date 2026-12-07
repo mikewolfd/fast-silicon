@@ -1,0 +1,119 @@
+{
+  "arm": "h1c_floor_325",
+  "include_math50": false,
+  "load_and_patch_sec": 13.06,
+  "arm_meta": {
+    "arm": "h1c_floor_325",
+    "avg_expert_bits": 3.25,
+    "n_hot_total": 2560,
+    "full_q4_layers": [
+      24,
+      25
+    ],
+    "fp32_router": true,
+    "fused_fp32_router": true
+  },
+  "mem_after_patch": {
+    "phys_footprint_gib": 17.1413,
+    "peak_phys_footprint_gib": 21.6795,
+    "phys_footprint_gb": 18.4053,
+    "peak_phys_footprint_gb": 23.2782,
+    "mlx_active_gib": 16.8371,
+    "mlx_peak_gib": 21.0618,
+    "mlx_cache_gib": 0.0,
+    "swap_used_mib": 8404.69,
+    "swap_delta_mib": 0.0
+  },
+  "heldout_kl": {
+    "kl_free_vs_oq4e_fp32r": 0.08007,
+    "top1_agree_vs_oq4e_fp32r": 0.89746,
+    "n_tokens": 1024
+  },
+  "clean_e2e_speed": {
+    "decode_tok_s_med": 56.96,
+    "prefill_256_tok_s_med": 494.27
+  },
+  "retrieval_8k": {
+    "breakdown": {
+      "mqar_8192": {
+        "n_items": 4,
+        "mean_score": 1.0
+      },
+      "nolima_8192": {
+        "n_items": 6,
+        "mean_score": 0.833333
+      }
+    },
+    "nolima_contains_n": 5,
+    "nolima_strict_n": 5,
+    "nolima_strict_rate": 0.833333,
+    "nolima_quote_leak_fp": 0,
+    "nolima_per_item": [
+      {
+        "contains": 1.0,
+        "strict": 1.0,
+        "quote_leak_fp": false,
+        "primary_entity": "Mandy"
+      },
+      {
+        "contains": 1.0,
+        "strict": 1.0,
+        "quote_leak_fp": false,
+        "primary_entity": "Megan"
+      },
+      {
+        "contains": 1.0,
+        "strict": 1.0,
+        "quote_leak_fp": false,
+        "primary_entity": "Veronica"
+      },
+      {
+        "contains": 0.0,
+        "strict": 0.0,
+        "quote_leak_fp": false,
+        "primary_entity": "Arthur"
+      },
+      {
+        "contains": 1.0,
+        "strict": 1.0,
+        "quote_leak_fp": false,
+        "primary_entity": "Calvin"
+      },
+      {
+        "contains": 1.0,
+        "strict": 1.0,
+        "quote_leak_fp": false,
+        "primary_entity": "Mandy"
+      }
+    ],
+    "wall_sec": 202.52,
+    "raw_outputs": [
+      "Mandy",
+      "Based on the text provided, there is no character explicitly stated to have been to Frankfurt. However, the text mentions that **the European Central Bank is next to where Megan lives**, and the European Central Bank is located in Frankfurt. Therefore,",
+      "Veronica",
+      "Arthur",
+      "Calvin",
+      "Mandy",
+      "KEY-EDH5X: VAL-5C28HT\nKEY-QD2Z4: VAL-WUXCE6\nKEY-XEXG2: VAL-ZSETSR\nKEY-JN6DJ: VAL-3AHVE2",
+      "KEY-R5MLJ: VAL-UUNZPF\nKEY-ZJG9V: VAL-2R2DMS\nKEY-4PSVS: VAL-KQPJKX\nKEY-F5TJZ: VAL-968YBV",
+      "KEY-5N7A7: VAL-3DG64V\nKEY-EBFB2: VAL-CD4PRY\nKEY-J67D9: VAL-DLXWZ8\nKEY-H3ETV: VAL-RQQMMQ",
+      "KEY-9ETKQ: VAL-3HDUT4\nKEY-22EKX: VAL-DNHG3B\nKEY-YFPW3: VAL-GDXAEM\nKEY-FA9SN: VAL-Q22D7N"
+    ]
+  },
+  "mem_end": {
+    "phys_footprint_gib": 18.2446,
+    "peak_phys_footprint_gib": 21.6795,
+    "phys_footprint_gb": 19.59,
+    "peak_phys_footprint_gb": 23.2782,
+    "mlx_active_gib": 16.8407,
+    "mlx_peak_gib": 21.0618,
+    "mlx_cache_gib": 0.2519,
+    "swap_used_mib": 8388.69,
+    "swap_delta_mib": 0.0
+  },
+  "total_wall_sec": 412.27,
+  "lock_info": {
+    "wait_s": 188.0078,
+    "hold_s": 223.5788
+  }
+}
