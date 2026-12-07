@@ -117,6 +117,15 @@ class WhitespaceGuard:
         self.run = 0
         self._history.clear()
 
+    def deep_copy(self) -> WhitespaceGuard:
+        """Return an independent copy preserving whitespace-run, string/escape, and rollback history state."""
+        cloned = type(self)(self.limit, self.profile)
+        cloned.in_string = self.in_string
+        cloned.escaped = self.escaped
+        cloned.run = self.run
+        cloned._history = list(self._history)
+        return cloned
+
     def _advance_bytes(
         self,
         raw: bytes,
@@ -292,6 +301,11 @@ class WhitespaceGuardedMatcher:
 
     def is_accepting(self) -> bool:
         return bool(self._inner.is_accepting())
+
+    def deep_copy(self) -> WhitespaceGuardedMatcher:
+        """Return an independent `WhitespaceGuardedMatcher` cloning both `_inner` and `_guard`."""
+        inner_copy = self._inner.deep_copy() if self._inner is not None else None
+        return type(self)(inner_copy, self._guard.deep_copy())
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -1094,7 +1108,7 @@ class SyncMatcher:
     def __init__(self, kind_m: Any, std_m: Any) -> None:
         self.kind_m = kind_m
         self.std_m = std_m
-        self._synced = True
+        self._synced = std_m is not None
         self._sync_history: list[tuple[bool, bool]] = []
 
     def _record_consumed(self, tokens: Sequence[int]) -> None:
@@ -1102,7 +1116,7 @@ class SyncMatcher:
         n = len(toks)
         if n <= 0:
             return
-        if self._synced:
+        if self._synced and self.std_m is not None:
             s = int(self.std_m.try_consume_tokens(toks))
             for i in range(n):
                 prev_synced = self._synced
@@ -1145,19 +1159,19 @@ class SyncMatcher:
             popped = self._sync_history[-n:]
             del self._sync_history[-n:]
             std_rb = sum(1 for _, did_std in popped if did_std)
-            if std_rb > 0:
+            if std_rb > 0 and self.std_m is not None:
                 self.std_m.rollback(std_rb)
             self._synced = popped[0][0]
         else:
             all_std_rb = sum(1 for _, did_std in self._sync_history if did_std)
-            if all_std_rb > 0:
+            if all_std_rb > 0 and self.std_m is not None:
                 self.std_m.rollback(all_std_rb)
             self._sync_history.clear()
-            self._synced = True
+            self._synced = self.std_m is not None
 
     def compute_ff_tokens(self) -> list[int]:
         k_ff = list(self.kind_m.compute_ff_tokens())
-        if not self._synced or not k_ff:
+        if not self._synced or self.std_m is None or not k_ff:
             return k_ff
         s_ff = list(self.std_m.compute_ff_tokens())
         if len(s_ff) <= len(k_ff) and k_ff[: len(s_ff)] == s_ff:
@@ -1175,6 +1189,15 @@ class SyncMatcher:
 
     def is_accepting(self) -> bool:
         return bool(self.kind_m.is_accepting())
+
+    def deep_copy(self) -> SyncMatcher:
+        """Return an independent `SyncMatcher` cloning `kind_m`, `std_m`, and sync state."""
+        kind_copy = self.kind_m.deep_copy() if self.kind_m is not None else None
+        std_copy = self.std_m.deep_copy() if self.std_m is not None else None
+        cloned = type(self)(kind_copy, std_copy)
+        cloned._synced = self._synced
+        cloned._sync_history = list(self._sync_history)
+        return cloned
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.kind_m, name)
