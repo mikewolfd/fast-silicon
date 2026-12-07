@@ -50,7 +50,20 @@ _L5_VALID_MODES: tuple[str, ...] = ("exact", "fast")
 # Empirically calibrated Sabin-Gray radial alpha grids for unit-RMS Gaussian / post-FWHT weights.
 DEFAULT_L5_ALPHA_GRID_R3: tuple[float, ...] = (1.60, 1.85, 2.10, 2.35, 2.60, 2.85)
 DEFAULT_L5_ALPHA_GRID_R4: tuple[float, ...] = (2.80, 3.15, 3.50, 3.85, 4.20, 4.60)
-DEFAULT_L5_ALPHA_GRID_R5: tuple[float, ...] = (5.00, 5.50, 6.00, 6.50, 7.00, 7.60)
+DEFAULT_L5_ALPHA_GRID_R5: tuple[float, ...] = (5.00, 5.60, 6.20, 7.00, 7.80, 8.80)
+
+# Bit-planed fused-g64 layout constants (exact 2.000 / 3.000 / 4.000 bpw, zero cross-word fields).
+L5_FUSED_WORDS_PER_G64: dict[int, int] = {3: 4, 4: 6, 5: 8}
+L5_FUSED_BYTES_PER_G64: dict[int, int] = {3: 16, 4: 24, 5: 32}
+L5_FUSED_BPW: dict[int, float] = {3: 2.0, 4: 3.0, 5: 4.0}
+L5_SUBGAIN_STEP: float = 1.0 / 16.0
+
+# 6-bit signed two's-complement relative sub-gain LUT: q_u in 0..63 -> q in [-32, 31], q=0 -> 1.0f exact.
+L5_SUBGAIN_LUT: np.ndarray = np.array(
+    [np.float32(2.0 ** ((q_u if q_u < 32 else q_u - 64) * L5_SUBGAIN_STEP)) for q_u in range(64)],
+    dtype=np.float32,
+)
+L5_SUBGAIN_LUT.setflags(write=False)
 
 
 # ---------------------------------------------------------------------------
@@ -67,6 +80,7 @@ _COSET_TABLE_CACHE: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarr
 _H32_NP_CACHE: np.ndarray | None = None
 _H64_NP_CACHE: np.ndarray | None = None
 _ALGEBRA_TABLES_CACHE: dict[str, np.ndarray] | None = None
+_FUSED_CONSTANT_TABLES_CACHE: dict[str, object] | None = None
 _POPCOUNT_LUT8: np.ndarray = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
 _IDX32_U32: np.ndarray = np.arange(L5_DIM, dtype=np.uint32)
 _ANF_BIT_POS: tuple[int, ...] = (0, 1, 2, 4, 8, 16, 3, 5, 9, 17, 6, 10, 18, 12, 20, 24)
@@ -2343,16 +2357,514 @@ def l5_quant_stats(ref: np.ndarray, qt: L5QuantizedTensor) -> L5QuantStats:
     )
 
 
+# ---------------------------------------------------------------------------
+# 5. Bit-Planed Fused-g64 Codec (2.00 / 3.00 / 4.00 bpw) + 6-Bit Sub-Gain
+# ---------------------------------------------------------------------------
+
+
+def l5_fused_constant_tables() -> dict[str, object]:
+    """Build and cache compact constant tables for fused-g64 ``L_5`` pack/unpack/Metal kernels.
+
+    Uses only the 16-row ``RM(2,5)`` generator matrix and 32-entry ``eBCH`` coset table
+    (never allocates the 65,536-row codebook LUT).
+    """
+    global _FUSED_CONSTANT_TABLES_CACHE
+    if _FUSED_CONSTANT_TABLES_CACHE is not None:
+        return _FUSED_CONSTANT_TABLES_CACHE
+
+    g_masks = _rm25_gen_masks_u32()
+    rm_lo = np.zeros((256,), dtype=np.uint32)
+    rm_hi = np.zeros((256,), dtype=np.uint32)
+    for b in range(256):
+        mlo = np.uint32(0)
+        mhi = np.uint32(0)
+        for bit in range(8):
+            if (b >> bit) & 1:
+                mlo ^= g_masks[bit]
+                mhi ^= g_masks[bit + 8]
+        rm_lo[b] = mlo
+        rm_hi[b] = mhi
+
+    rm5: list[np.ndarray] = []
+    for chunk in range(3):
+        tbl = np.zeros((32,), dtype=np.uint32)
+        for b in range(32):
+            acc = np.uint32(0)
+            for bit in range(5):
+                if (b >> bit) & 1:
+                    acc ^= g_masks[chunk * 5 + bit]
+            tbl[b] = acc
+        tbl.setflags(write=False)
+        rm5.append(tbl)
+    rm_g15 = int(g_masks[15])
+
+    _, u_masks, _, p_bits = l5_coset_table(L5_MAX_LEVEL)
+    u_tab = np.asarray(u_masks, dtype=np.uint32).copy()
+    p_mask = 0
+    for m in range(32):
+        if int(p_bits[m]) & 1:
+            p_mask |= 1 << m
+
+    rm_lo.setflags(write=False)
+    rm_hi.setflags(write=False)
+    u_tab.setflags(write=False)
+
+    _FUSED_CONSTANT_TABLES_CACHE = {
+        "g_masks": g_masks,
+        "rm_lo": rm_lo,
+        "rm_hi": rm_hi,
+        "rm5_0": rm5[0],
+        "rm5_1": rm5[1],
+        "rm5_2": rm5[2],
+        "rm_g15": rm_g15,
+        "u_tab": u_tab,
+        "p_mask": p_mask,
+        "subgain_lut": L5_SUBGAIN_LUT,
+    }
+    return _FUSED_CONSTANT_TABLES_CACHE
+
+
+def pack_l5_fused_g64(
+    z_tilde: np.ndarray,
+    half_bit: np.ndarray,
+    coset_idx: np.ndarray,
+    rm_msg: np.ndarray,
+    scales: np.ndarray,
+    *,
+    box_bits: int = 4,
+    subgain_q: np.ndarray | None = None,
+) -> np.ndarray:
+    """Pack bounded ``L_5`` vectors + inline FP16 scales + 6-bit sub-gain into fused g64 ``uint32`` words.
+
+    Bit layout per g64 group (two 32D ``L_5`` vectors ``v0``, ``v1`` + inline FP16 scale + 6-bit sub-gain):
+      - ``w0``: bits ``[0..30] = z0_lsb_31``, bit ``[31] = h0``
+      - ``w1``: bits ``[0..30] = z1_lsb_31``, bit ``[31] = h1``
+      - ``w2``: bits ``[0..15] = a0``, bits ``[16..31] = a1``
+      - ``w3``: bits ``[0..15] = scale_f16``, ``[16..20] = m0``, ``[21..25] = m1``, ``[26..31] = q & 0x3F``
+      - ``box_bits == 3`` (4 words, 128b, 2.000 bpw): ``[w0, w1, w2, w3]``
+      - ``box_bits == 4`` (6 words, 192b, 3.000 bpw): ``[w0, w1, w2, w3, z0_msb, z1_msb]``
+      - ``box_bits == 5`` (8 words, 256b, 4.000 bpw): ``[w0, w1, w2, w3, z0_mid, z1_mid, z0_msb, z1_msb]``
+    """
+    r = _validate_box_bits(box_bits)
+    z = np.asarray(z_tilde, dtype=np.uint32)
+    h = np.asarray(half_bit, dtype=np.uint32)
+    m = np.asarray(coset_idx, dtype=np.uint32)
+    a = np.asarray(rm_msg, dtype=np.uint32)
+    sc = np.asarray(scales, dtype=np.float16)
+
+    if z.ndim < 2 or z.shape[-1] != L5_DIM:
+        raise ValueError(f"Expected z_tilde shape (*prefix, num_vecs, 32), got {z.shape}")
+    prefix = z.shape[:-2]
+    num_vecs = z.shape[-2]
+    if num_vecs % 2 != 0:
+        raise ValueError(f"num_vecs={num_vecs} must be even (2 vectors per g64 group)")
+    num_groups = num_vecs // 2
+    if h.shape != (*prefix, num_vecs) or m.shape != (*prefix, num_vecs) or a.shape != (*prefix, num_vecs):
+        raise ValueError("Mismatched vector metadata shapes")
+    if sc.shape != (*prefix, num_groups):
+        raise ValueError(f"Expected scales shape {(*prefix, num_groups)}, got {sc.shape}")
+
+    if subgain_q is None:
+        q_u = np.zeros((*prefix, num_groups), dtype=np.uint32)
+    else:
+        q_i = np.asarray(subgain_q, dtype=np.int32)
+        if q_i.shape != (*prefix, num_groups):
+            raise ValueError(f"Expected subgain_q shape {(*prefix, num_groups)}, got {q_i.shape}")
+        if np.any(q_i < -32) or np.any(q_i > 31):
+            raise ValueError("subgain_q out of range [-32, 31]")
+        q_u = (q_i & np.int32(0x3F)).astype(np.uint32)
+
+    z_bits = r - 2
+    z_lim = 1 << z_bits
+    if np.any(z >= np.uint32(z_lim)):
+        raise ValueError(f"z_tilde out of range 0..{z_lim - 1} for box_bits={r}")
+    if np.any(h > np.uint32(1)) or np.any(m >= np.uint32(32)) or np.any(a >= np.uint32(65536)):
+        raise ValueError("Metadata values out of valid range")
+
+    tables = l5_fused_constant_tables()
+    rm_lo = tables["rm_lo"]
+    rm_hi = tables["rm_hi"]
+    u_tab = tables["u_tab"]
+    p_mask = np.uint32(tables["p_mask"])
+
+    c_masks = rm_lo[a & np.uint32(0xFF)] ^ rm_hi[(a >> np.uint32(8)) & np.uint32(0xFF)]  # type: ignore[index]
+    u_m = u_tab[m]  # type: ignore[index]
+    p_m = (p_mask >> m) & np.uint32(1)
+    t_par = p_m ^ _bitmask_parity_u32(c_masks & u_m).astype(np.uint32)
+    cur_par = np.sum(z, axis=-1, dtype=np.uint32) & np.uint32(1)
+    if not np.all(cur_par == t_par):
+        raise ValueError("Parity mismatch: non-L_5 vector passed to pack_l5_fused_g64")
+
+    z_g = z.reshape(*prefix, num_groups, 2, L5_DIM)
+    h_g = h.reshape(*prefix, num_groups, 2)
+    m_g = m.reshape(*prefix, num_groups, 2)
+    a_g = a.reshape(*prefix, num_groups, 2)
+
+    shifts31 = _IDX32_U32[:31]
+    z0_lsb_31 = np.sum((z_g[..., 0, :31] & np.uint32(1)) << shifts31, axis=-1, dtype=np.uint32)
+    z1_lsb_31 = np.sum((z_g[..., 1, :31] & np.uint32(1)) << shifts31, axis=-1, dtype=np.uint32)
+
+    w0 = z0_lsb_31 | (h_g[..., 0] << np.uint32(31))
+    w1 = z1_lsb_31 | (h_g[..., 1] << np.uint32(31))
+    w2 = (a_g[..., 0] & np.uint32(0xFFFF)) | ((a_g[..., 1] & np.uint32(0xFFFF)) << np.uint32(16))
+
+    sc_u16 = sc.view(np.uint16).astype(np.uint32)
+    w3 = (
+        sc_u16
+        | ((m_g[..., 0] & np.uint32(31)) << np.uint32(16))
+        | ((m_g[..., 1] & np.uint32(31)) << np.uint32(21))
+        | ((q_u & np.uint32(63)) << np.uint32(26))
+    )
+
+    if r == 3:
+        words = np.stack([w0, w1, w2, w3], axis=-1)
+    elif r == 4:
+        z0_msb = np.sum(((z_g[..., 0, :] >> np.uint32(1)) & np.uint32(1)) << _IDX32_U32, axis=-1, dtype=np.uint32)
+        z1_msb = np.sum(((z_g[..., 1, :] >> np.uint32(1)) & np.uint32(1)) << _IDX32_U32, axis=-1, dtype=np.uint32)
+        words = np.stack([w0, w1, w2, w3, z0_msb, z1_msb], axis=-1)
+    else:
+        z0_mid = np.sum(((z_g[..., 0, :] >> np.uint32(1)) & np.uint32(1)) << _IDX32_U32, axis=-1, dtype=np.uint32)
+        z1_mid = np.sum(((z_g[..., 1, :] >> np.uint32(1)) & np.uint32(1)) << _IDX32_U32, axis=-1, dtype=np.uint32)
+        z0_msb = np.sum(((z_g[..., 0, :] >> np.uint32(2)) & np.uint32(1)) << _IDX32_U32, axis=-1, dtype=np.uint32)
+        z1_msb = np.sum(((z_g[..., 1, :] >> np.uint32(2)) & np.uint32(1)) << _IDX32_U32, axis=-1, dtype=np.uint32)
+        words = np.stack([w0, w1, w2, w3, z0_mid, z1_mid, z0_msb, z1_msb], axis=-1)
+
+    wpg = L5_FUSED_WORDS_PER_G64[r]
+    return np.ascontiguousarray(words.reshape(*prefix, num_groups * wpg), dtype=np.uint32)
+
+
+def unpack_l5_fused_g64(
+    fused: np.ndarray,
+    *,
+    box_bits: int = 4,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Exact algebraic inverse of ``pack_l5_fused_g64``.
+
+    Returns ``(p_int, z_tilde, half_bit, coset_idx, rm_msg, scales_f16, subgain_q)`` where
+    ``subgain_q`` is signed ``int8`` in ``[-32, 31]``.
+    """
+    r = _validate_box_bits(box_bits)
+    w = np.asarray(fused, dtype=np.uint32)
+    wpg = L5_FUSED_WORDS_PER_G64[r]
+    if w.ndim < 1 or w.shape[-1] % wpg != 0:
+        raise ValueError(f"Last dim {w.shape[-1] if w.ndim else 0} not divisible by {wpg} for box_bits={r}")
+    prefix = w.shape[:-1]
+    num_groups = w.shape[-1] // wpg
+    wg = w.reshape(*prefix, num_groups, wpg)
+
+    w0 = wg[..., 0]
+    w1 = wg[..., 1]
+    w2 = wg[..., 2]
+    w3 = wg[..., 3]
+
+    h0 = (w0 >> np.uint32(31)) & np.uint32(1)
+    h1 = (w1 >> np.uint32(31)) & np.uint32(1)
+    z0_lsb_31 = w0 & np.uint32(0x7FFFFFFF)
+    z1_lsb_31 = w1 & np.uint32(0x7FFFFFFF)
+
+    a0 = w2 & np.uint32(0xFFFF)
+    a1 = (w2 >> np.uint32(16)) & np.uint32(0xFFFF)
+
+    sc_f16 = (w3 & np.uint32(0xFFFF)).astype(np.uint16).view(np.float16)
+    m0 = (w3 >> np.uint32(16)) & np.uint32(31)
+    m1 = (w3 >> np.uint32(21)) & np.uint32(31)
+    q_u = (w3 >> np.uint32(26)) & np.uint32(63)
+    q_signed = np.where(q_u < 32, q_u.astype(np.int32), q_u.astype(np.int32) - 64).astype(np.int8)
+
+    tables = l5_fused_constant_tables()
+    rm_lo = tables["rm_lo"]
+    rm_hi = tables["rm_hi"]
+    u_tab = tables["u_tab"]
+    p_mask = np.uint32(tables["p_mask"])
+
+    def _recover_vec(
+        a_v: np.ndarray,
+        m_v: np.ndarray,
+        z_lsb_31: np.ndarray,
+        h_v: np.ndarray,
+        z_mid: np.ndarray | None,
+        z_msb: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        c_mask = rm_lo[a_v & np.uint32(0xFF)] ^ rm_hi[(a_v >> np.uint32(8)) & np.uint32(0xFF)]  # type: ignore[index]
+        u_m = u_tab[m_v]  # type: ignore[index]
+        b_mask = c_mask ^ u_m
+        t_par = ((p_mask >> m_v) & np.uint32(1)) ^ _bitmask_parity_u32(c_mask & u_m).astype(np.uint32)
+        z31_bit = _bitmask_parity_u32(z_lsb_31).astype(np.uint32) ^ t_par
+        z_lsb = z_lsb_31 | (z31_bit << np.uint32(31))
+
+        b_bits = ((b_mask[..., None] >> _IDX32_U32) & np.uint32(1)).astype(np.int16)
+        z_bits = ((z_lsb[..., None] >> _IDX32_U32) & np.uint32(1)).astype(np.uint8)
+        if z_mid is not None:
+            z_bits |= (((z_mid[..., None] >> _IDX32_U32) & np.uint32(1)).astype(np.uint8) << np.uint8(1))
+        if z_msb is not None:
+            shift_msb = np.uint8(2 if z_mid is not None else 1)
+            z_bits |= (((z_msb[..., None] >> _IDX32_U32) & np.uint32(1)).astype(np.uint8) << shift_msb)
+        p_int = h_v.astype(np.int16)[..., None] + np.int16(2) * b_bits + np.int16(4) * z_bits.astype(np.int16)
+        return p_int, z_bits
+
+    if r == 3:
+        p0, z0 = _recover_vec(a0, m0, z0_lsb_31, h0, None, None)
+        p1, z1 = _recover_vec(a1, m1, z1_lsb_31, h1, None, None)
+    elif r == 4:
+        p0, z0 = _recover_vec(a0, m0, z0_lsb_31, h0, None, wg[..., 4])
+        p1, z1 = _recover_vec(a1, m1, z1_lsb_31, h1, None, wg[..., 5])
+    else:
+        p0, z0 = _recover_vec(a0, m0, z0_lsb_31, h0, wg[..., 4], wg[..., 6])
+        p1, z1 = _recover_vec(a1, m1, z1_lsb_31, h1, wg[..., 5], wg[..., 7])
+
+    num_vecs = num_groups * 2
+    p_all = np.stack([p0, p1], axis=-2).reshape(*prefix, num_vecs, L5_DIM)
+    z_all = np.stack([z0, z1], axis=-2).reshape(*prefix, num_vecs, L5_DIM)
+    h_all = np.stack([h0, h1], axis=-1).reshape(*prefix, num_vecs).astype(np.uint8)
+    m_all = np.stack([m0, m1], axis=-1).reshape(*prefix, num_vecs).astype(np.uint8)
+    a_all = np.stack([a0, a1], axis=-1).reshape(*prefix, num_vecs).astype(np.uint16)
+    return p_all, z_all, h_all, m_all, a_all, sc_f16, q_signed
+
+
+def dequantize_l5_fused_g64_np(
+    fused: np.ndarray,
+    *,
+    box_bits: int = 4,
+    symmetric: bool = True,
+    use_subgain: bool = True,
+    fwht_block: int = 0,
+) -> np.ndarray:
+    """Exact FP32 dequantizer for bit-planed fused-g64 ``L_5`` weights."""
+    if fwht_block not in (0, 32, 64):
+        raise ValueError(f"Expected fwht_block in {{0, 32, 64}}, got {fwht_block}")
+    p_int, _, _, _, _, sc_f16, q_signed = unpack_l5_fused_g64(fused, box_bits=box_bits)
+    shift_base = _box_shift_base(box_bits, symmetric)
+    prefix = np.asarray(fused).shape[:-1]
+    num_groups = sc_f16.shape[-1]
+
+    y = p_int.astype(np.float64) + shift_base
+    y_pair = y.reshape(*prefix, num_groups, 2, L5_DIM)
+    s0 = sc_f16.astype(np.float32).astype(np.float64)
+
+    if use_subgain:
+        q_u = q_signed.astype(np.int32) & 0x3F
+        ratio = L5_SUBGAIN_LUT[q_u].astype(np.float64)
+        s1 = s0 * ratio
+    else:
+        s1 = s0
+
+    out0 = y_pair[..., 0, :] * s0[..., None]
+    out1 = y_pair[..., 1, :] * s1[..., None]
+    out = np.concatenate([out0, out1], axis=-1).reshape(*prefix, num_groups * L5_GROUP_SIZE)
+    if fwht_block == 32:
+        out = fwht32_np(out)
+    elif fwht_block == 64:
+        out = fwht64_np(out)
+    return out.astype(np.float32)
+
+
+def quantize_l5_fused_g64_np(
+    w: np.ndarray,
+    *,
+    box_bits: int = 4,
+    symmetric: bool = True,
+    alpha_grid: tuple[float, ...] | None = None,
+    fwht_block: int = 0,
+    use_subgain: bool = True,
+    mode: str = "fast",
+) -> np.ndarray:
+    """Pure-NumPy CPU quantizer emitting bit-planed fused-g64 ``L_5`` ``uint32`` weights.
+
+    Defaults to the promoted production configuration (``box_bits=4`` at ``3.000 bpw`` exact,
+    mandatory 6-bit relative sub-gain ``use_subgain=True``, and Plotkin-Dumer ``mode="fast"``).
+    """
+    r = _validate_box_bits(box_bits)
+    m_mode = _validate_mode(mode)
+    if fwht_block not in (0, 32, 64):
+        raise ValueError(f"Expected fwht_block in {{0, 32, 64}}, got {fwht_block}")
+
+    w_f64 = np.asarray(w, dtype=np.float64)
+    if w_f64.ndim < 2:
+        raise ValueError(f"Expected weight tensor with at least 2 dims (..., K), got {w_f64.shape}")
+    orig_shape = w_f64.shape
+    k_dim = orig_shape[-1]
+    if k_dim % L5_GROUP_SIZE != 0:
+        raise ValueError(f"K={k_dim} must be divisible by {L5_GROUP_SIZE}")
+    if fwht_block > 0 and k_dim % fwht_block != 0:
+        raise ValueError(f"K={k_dim} must be divisible by fwht_block={fwht_block}")
+
+    if fwht_block == 32:
+        w_proc = fwht32_np(w_f64)
+    elif fwht_block == 64:
+        w_proc = fwht64_np(w_f64)
+    else:
+        w_proc = w_f64
+
+    if alpha_grid is None:
+        if r == 3:
+            alpha_grid = DEFAULT_L5_ALPHA_GRID_R3
+        elif r == 4:
+            alpha_grid = DEFAULT_L5_ALPHA_GRID_R4
+        else:
+            alpha_grid = DEFAULT_L5_ALPHA_GRID_R5
+
+    row_prefix = orig_shape[:-1]
+    num_groups = k_dim // L5_GROUP_SIZE
+    num_vecs = num_groups * 2
+    n_rows = int(math.prod(row_prefix))
+    wg = w_proc.reshape(n_rows * num_groups, 2, L5_DIM)
+    g_tot = wg.shape[0]
+    wpg = L5_FUSED_WORDS_PER_G64[r]
+    if g_tot == 0:
+        return np.zeros((*row_prefix, num_groups * wpg), dtype=np.uint32)
+
+    if use_subgain:
+        wv = wg.reshape(g_tot * 2, L5_DIM)
+        v_tot = wv.shape[0]
+        v_rms = np.sqrt(np.mean(wv * wv, axis=1, keepdims=True)) + 1e-12
+        wn = wv / v_rms
+
+        best_v_err = np.full((v_tot,), np.inf, dtype=np.float64)
+        best_y = np.zeros((v_tot, L5_DIM), dtype=np.float64)
+        best_z = np.zeros((v_tot, L5_DIM), dtype=np.uint8)
+        best_h = np.zeros((v_tot,), dtype=np.uint8)
+        best_m = np.zeros((v_tot,), dtype=np.uint8)
+        best_a = np.zeros((v_tot,), dtype=np.uint16)
+        best_s_id = np.zeros((v_tot,), dtype=np.float64)
+
+        for alpha in alpha_grid:
+            y_v, z_v, h_v, m_v, a_v = nearest_l5_bounded(
+                wn * float(alpha),
+                box_bits=r,
+                k_level=L5_MAX_LEVEL,
+                symmetric=symmetric,
+                mode=m_mode,
+            )
+            den = np.sum(y_v * y_v, axis=1)
+            s_opt = np.where(den > 1e-12, np.sum(wv * y_v, axis=1) / np.maximum(den, 1e-12), 0.0)
+            s_f16 = np.clip(s_opt, -65504.0, 65504.0).astype(np.float16).astype(np.float64)
+            err = np.sum((wv - y_v * s_f16[:, None]) ** 2, axis=1)
+            better = err < best_v_err
+            if np.any(better):
+                best_v_err = np.where(better, err, best_v_err)
+                best_y[better] = y_v[better]
+                best_z[better] = z_v[better]
+                best_h[better] = h_v[better]
+                best_m[better] = m_v[better]
+                best_a[better] = a_v[better]
+                best_s_id[better] = s_opt[better]
+
+        y_pair = best_y.reshape(g_tot, 2, L5_DIM)
+        w0, w1 = wg[:, 0, :], wg[:, 1, :]
+        y0, y1 = y_pair[:, 0, :], y_pair[:, 1, :]
+        s_pair = best_s_id.reshape(g_tot, 2)
+        s0_id, s1_id = s_pair[:, 0], s_pair[:, 1]
+
+        wy0 = np.sum(w0 * y0, axis=1)
+        wy1 = np.sum(w1 * y1, axis=1)
+        yy0 = np.sum(y0 * y0, axis=1)
+        yy1 = np.sum(y1 * y1, axis=1)
+        ww_tot = np.sum(wg * wg, axis=(1, 2))
+
+        both_pos = (s0_id > 1e-12) & (s1_id > 1e-12)
+        log2_r = np.where(
+            both_pos,
+            np.log2(np.maximum(s1_id, 1e-30) / np.maximum(s0_id, 1e-30)),
+            0.0,
+        )
+        q_c = np.clip(np.rint(log2_r / L5_SUBGAIN_STEP), -32.0, 31.0).astype(np.int32)
+        q_c = np.where((s0_id <= 1e-12) & (s1_id > 1e-12), 31, q_c)
+        q_c = np.where((s0_id > 1e-12) & (s1_id <= 1e-12), -32, q_c)
+
+        best_g_err = np.full((g_tot,), np.inf, dtype=np.float64)
+        best_s0 = np.zeros((g_tot,), dtype=np.float16)
+        best_q = np.zeros((g_tot,), dtype=np.int8)
+
+        lut_f64 = L5_SUBGAIN_LUT.astype(np.float64)
+        for cand_q in (
+            np.clip(q_c - 1, -32, 31),
+            q_c,
+            np.clip(q_c + 1, -32, 31),
+            np.zeros((g_tot,), dtype=np.int32),
+        ):
+            ratio = lut_f64[cand_q & 0x3F]
+            num = wy0 + ratio * wy1
+            den = yy0 + (ratio * ratio) * yy1
+            s0_opt = np.where(den > 1e-12, num / np.maximum(den, 1e-12), 0.0)
+            s0_h = np.clip(s0_opt, -65504.0, 65504.0).astype(np.float16)
+            s0_f = s0_h.astype(np.float64)
+            err = ww_tot - 2.0 * s0_f * num + (s0_f * s0_f) * den
+            better = err < best_g_err
+            if np.any(better):
+                best_g_err = np.where(better, err, best_g_err)
+                best_s0 = np.where(better, s0_h, best_s0)
+                best_q = np.where(better, cand_q.astype(np.int8), best_q)
+
+        return pack_l5_fused_g64(
+            best_z.reshape(*row_prefix, num_vecs, L5_DIM),
+            best_h.reshape(*row_prefix, num_vecs),
+            best_m.reshape(*row_prefix, num_vecs),
+            best_a.reshape(*row_prefix, num_vecs),
+            best_s0.reshape(*row_prefix, num_groups),
+            box_bits=r,
+            subgain_q=best_q.reshape(*row_prefix, num_groups),
+        )
+
+    # Plain g64 (shared FP16 scale, subgain_q = 0)
+    g_rms = np.sqrt(np.mean(wg * wg, axis=(1, 2), keepdims=True)) + 1e-12
+    wn = wg / g_rms
+    best_err = np.full((g_tot,), np.inf, dtype=np.float64)
+    best_z_g = np.zeros((g_tot, 2, L5_DIM), dtype=np.uint8)
+    best_h_g = np.zeros((g_tot, 2), dtype=np.uint8)
+    best_m_g = np.zeros((g_tot, 2), dtype=np.uint8)
+    best_a_g = np.zeros((g_tot, 2), dtype=np.uint16)
+    best_s_g = np.zeros((g_tot,), dtype=np.float16)
+
+    for alpha in alpha_grid:
+        y_flat, z_flat, h_flat, m_flat, a_flat = nearest_l5_bounded(
+            (wn * float(alpha)).reshape(-1, L5_DIM),
+            box_bits=r,
+            k_level=L5_MAX_LEVEL,
+            symmetric=symmetric,
+            mode=m_mode,
+        )
+        yg = y_flat.reshape(g_tot, 2, L5_DIM)
+        denom = np.sum(yg * yg, axis=(1, 2))
+        s_opt = np.where(denom > 1e-12, np.sum(wg * yg, axis=(1, 2)) / np.maximum(denom, 1e-12), 0.0)
+        s_h = np.clip(s_opt, -65504.0, 65504.0).astype(np.float16)
+        xh = yg * s_h.astype(np.float64)[:, None, None]
+        err = np.sum((wg - xh) ** 2, axis=(1, 2))
+        better = err < best_err
+        if np.any(better):
+            best_err = np.where(better, err, best_err)
+            best_z_g[better] = z_flat.reshape(g_tot, 2, L5_DIM)[better]
+            best_h_g[better] = h_flat.reshape(g_tot, 2)[better]
+            best_m_g[better] = m_flat.reshape(g_tot, 2)[better]
+            best_a_g[better] = a_flat.reshape(g_tot, 2)[better]
+            best_s_g[better] = s_h[better]
+
+    return pack_l5_fused_g64(
+        best_z_g.reshape(*row_prefix, num_vecs, L5_DIM),
+        best_h_g.reshape(*row_prefix, num_vecs),
+        best_m_g.reshape(*row_prefix, num_vecs),
+        best_a_g.reshape(*row_prefix, num_vecs),
+        best_s_g.reshape(*row_prefix, num_groups),
+        box_bits=r,
+        subgain_q=None,
+    )
+
+
 __all__ = [
     "DEFAULT_L5_ALPHA_GRID_R3",
     "DEFAULT_L5_ALPHA_GRID_R4",
     "DEFAULT_L5_ALPHA_GRID_R5",
     "L5_DIM",
+    "L5_FUSED_BPW",
+    "L5_FUSED_BYTES_PER_G64",
+    "L5_FUSED_WORDS_PER_G64",
     "L5_GROUP_SIZE",
     "L5_MAX_LEVEL",
+    "L5_SUBGAIN_LUT",
+    "L5_SUBGAIN_STEP",
     "L5_VALID_BOX_BITS",
     "L5QuantStats",
     "L5QuantizedTensor",
+    "dequantize_l5_fused_g64_np",
     "dequantize_l5_np",
     "ebch_coset_generators",
     "fwht32_np",
@@ -2361,13 +2873,17 @@ __all__ = [
     "l5_bits_per_vector",
     "l5_coset_table",
     "l5_effective_bpw",
+    "l5_fused_constant_tables",
     "l5_quant_stats",
     "l5_unit_covolume_scale",
     "nearest_bw32",
     "nearest_l5",
     "nearest_l5_bounded",
     "pack_l5_codes",
+    "pack_l5_fused_g64",
     "quantize_l5_block",
+    "quantize_l5_fused_g64_np",
     "rm25_generator_matrix",
     "unpack_l5_codes",
+    "unpack_l5_fused_g64",
 ]

@@ -12,10 +12,15 @@ import numpy as np
 import pytest
 
 from fast_shared.l5_lattice import (
+    DEFAULT_L5_ALPHA_GRID_R5,
     L5_DIM,
+    L5_FUSED_BPW,
+    L5_FUSED_WORDS_PER_G64,
     L5_GROUP_SIZE,
     L5_MAX_LEVEL,
+    L5_SUBGAIN_LUT,
     _rm25_codebooks,
+    dequantize_l5_fused_g64_np,
     dequantize_l5_np,
     ebch_coset_generators,
     fwht32_np,
@@ -24,15 +29,19 @@ from fast_shared.l5_lattice import (
     l5_bits_per_vector,
     l5_coset_table,
     l5_effective_bpw,
+    l5_fused_constant_tables,
     l5_quant_stats,
     l5_unit_covolume_scale,
     nearest_bw32,
     nearest_l5,
     nearest_l5_bounded,
     pack_l5_codes,
+    pack_l5_fused_g64,
     quantize_l5_block,
+    quantize_l5_fused_g64_np,
     rm25_generator_matrix,
     unpack_l5_codes,
+    unpack_l5_fused_g64,
 )
 
 
@@ -554,3 +563,143 @@ def test_cpu_exact_and_fast_throughput_smoke() -> None:
         dt = time.perf_counter() - t0
         vps = len(x) / max(dt, 1e-9)
         assert vps >= 2000.0, f"mode={mode} regressed to {vps:.1f} vecs/s (expected >= 2,000 vecs/s)"
+
+
+# ---------------------------------------------------------------------------
+# 7. Bit-Planed Fused-g64 Codec, 6-Bit Sub-Gain & Extended R=5 Alpha Grid
+# ---------------------------------------------------------------------------
+
+
+def test_r5_alpha_grid_extended_and_subgain_lut_invariants() -> None:
+    """Verify extended R=5 alpha grid reaches 8.80 and 6-bit signed SUBGAIN_LUT invariants."""
+    assert DEFAULT_L5_ALPHA_GRID_R5[-1] >= 8.80
+    assert len(DEFAULT_L5_ALPHA_GRID_R5) == 6
+    assert list(DEFAULT_L5_ALPHA_GRID_R5) == sorted(DEFAULT_L5_ALPHA_GRID_R5)
+
+    assert L5_SUBGAIN_LUT.shape == (64,)
+    assert L5_SUBGAIN_LUT.dtype == np.float32
+    assert L5_SUBGAIN_LUT[0] == np.float32(1.0)
+    # q = -32 (index 32) -> 2^{-2} = 0.25 exact; q = +16 (index 16) -> 2.0 exact
+    assert L5_SUBGAIN_LUT[32] == np.float32(0.25)
+    assert L5_SUBGAIN_LUT[16] == np.float32(2.0)
+    assert abs(float(L5_SUBGAIN_LUT[31]) - 2.0 ** (31.0 / 16.0)) < 1e-6
+
+
+def test_fused_g64_constant_tables_exhaustive_rm25_and_zero_65k_hot_path() -> None:
+    """Exhaustively check RM_LO^RM_HI & RM5 tables across all 65,536 codewords + zero-65k isolation."""
+    tables = l5_fused_constant_tables()
+    _, _, cw_masks = _rm25_codebooks()
+    all_a = np.arange(65536, dtype=np.uint32)
+    rec_8 = tables["rm_lo"][all_a & np.uint32(0xFF)] ^ tables["rm_hi"][(all_a >> np.uint32(8)) & np.uint32(0xFF)]
+    assert np.array_equal(rec_8, cw_masks)
+    rec_5 = (
+        tables["rm5_0"][all_a & np.uint32(31)]
+        ^ tables["rm5_1"][(all_a >> np.uint32(5)) & np.uint32(31)]
+        ^ tables["rm5_2"][(all_a >> np.uint32(10)) & np.uint32(31)]
+        ^ np.where((all_a & np.uint32(0x8000)) != 0, np.uint32(tables["rm_g15"]), np.uint32(0))
+    )
+    assert np.array_equal(rec_5, cw_masks)
+
+    # Subprocess check: fused-g64 quantize/pack/unpack/dequantize never loads mlx or 65k LUT!
+    repo_root = Path(__file__).resolve().parents[3]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root / "packages" / "fast-shared" / "src")
+    code = (
+        "import sys, numpy as np\n"
+        "import fast_shared.l5_lattice as l5\n"
+        "rng = np.random.default_rng(19)\n"
+        "w = rng.standard_normal((4, 128))\n"
+        "f = l5.quantize_l5_fused_g64_np(w, box_bits=4, fwht_block=64, use_subgain=True, mode='fast')\n"
+        "l5.unpack_l5_fused_g64(f, box_bits=4)\n"
+        "l5.dequantize_l5_fused_g64_np(f, box_bits=4, use_subgain=True, fwht_block=64)\n"
+        "assert 'mlx' not in sys.modules\n"
+        "assert l5._RM25_CW_BIN_CACHE is None\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, check=False)
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+
+
+@pytest.mark.parametrize("box_bits", [3, 4, 5])
+def test_fused_g64_pack_unpack_roundtrip_parity_and_exact_bpw(box_bits: int) -> None:
+    """Bit-exact lossless roundtrip vs quantize_l5_block/dequantize_l5_np + exact 2/3/4 bpw."""
+    rng = np.random.default_rng(20261207 + box_bits)
+    w_src = (rng.standard_normal((8, 256)) * 0.15).astype(np.float32)
+
+    qt = quantize_l5_block(w_src, box_bits=box_bits, k_level=5, group_size=64, symmetric=True, fwht_block=0, mode="fast")
+    p_ref, z_ref, h_ref, m_ref, a_ref = unpack_l5_codes(
+        qt.codes, num_vecs=qt.num_vecs_per_row, box_bits=box_bits, k_level=5
+    )
+
+    fused = pack_l5_fused_g64(z_ref, h_ref, m_ref, a_ref, qt.scales, box_bits=box_bits, subgain_q=None)
+    assert fused.dtype == np.uint32
+    assert fused.shape == (8, (256 // 64) * L5_FUSED_WORDS_PER_G64[box_bits])
+    assert (fused.nbytes * 8.0) / float(w_src.size) == L5_FUSED_BPW[box_bits]
+
+    p_got, z_got, h_got, m_got, a_got, sc_got, q_got = unpack_l5_fused_g64(fused, box_bits=box_bits)
+    assert np.array_equal(p_got, p_ref)
+    assert np.array_equal(z_got, z_ref)
+    assert np.array_equal(h_got, h_ref)
+    assert np.array_equal(m_got, m_ref)
+    assert np.array_equal(a_got, a_ref)
+    assert np.array_equal(sc_got.view(np.uint16), qt.scales.view(np.uint16))
+    assert np.all(q_got == 0)
+
+    w_ref = dequantize_l5_np(qt)
+    w_got_plain = dequantize_l5_fused_g64_np(fused, box_bits=box_bits, symmetric=True, use_subgain=False)
+    w_got_sg = dequantize_l5_fused_g64_np(fused, box_bits=box_bits, symmetric=True, use_subgain=True)
+    assert float(np.max(np.abs(w_ref - w_got_plain))) == 0.0
+    assert float(np.max(np.abs(w_ref - w_got_sg))) == 0.0  # q=0 -> LUT[0]=1.0f exact
+
+    # Sub-gain signed [-32, 31] roundtrip
+    q_rand = rng.integers(-32, 32, size=qt.scales.shape, dtype=np.int8)
+    fused_sg = pack_l5_fused_g64(z_ref, h_ref, m_ref, a_ref, qt.scales, box_bits=box_bits, subgain_q=q_rand)
+    p_sg, _, _, _, _, sc_sg, q_sg = unpack_l5_fused_g64(fused_sg, box_bits=box_bits)
+    assert np.array_equal(p_sg, p_ref)
+    assert np.array_equal(sc_sg.view(np.uint16), qt.scales.view(np.uint16))
+    assert np.array_equal(q_sg, q_rand)
+
+    # Corrupted parity must raise ValueError
+    z_bad = z_ref.copy()
+    z_bad[0, 0, 0] ^= 1
+    with pytest.raises(ValueError, match="Parity mismatch"):
+        pack_l5_fused_g64(z_bad, h_ref, m_ref, a_ref, qt.scales, box_bits=box_bits)
+
+    # Out-of-range subgain_q must raise ValueError
+    q_oob = np.full(qt.scales.shape, 32, dtype=np.int32)
+    with pytest.raises(ValueError, match="subgain_q out of range"):
+        pack_l5_fused_g64(z_ref, h_ref, m_ref, a_ref, qt.scales, box_bits=box_bits, subgain_q=q_oob)
+
+
+@pytest.mark.parametrize("box_bits,min_sqnr", [(4, 14.0), (5, 19.8)])
+def test_quantize_l5_fused_g64_subgain_beats_plain_and_handles_edges(box_bits: int, min_sqnr: float) -> None:
+    """Mandatory 6-bit sub-gain improves SQNR on anisotropic halves and handles zero/3D tensors."""
+    rng = np.random.default_rng(7700 + box_bits)
+    # Construct weights with modest half-to-half scale variation (as in real post-FWHT LLM rows)
+    w = rng.standard_normal((2, 16, 128)).astype(np.float64)
+    w[:, :, 32:64] *= 2.0
+    w[:, :, 96:128] *= 0.5
+
+    f_plain = quantize_l5_fused_g64_np(w, box_bits=box_bits, use_subgain=False, mode="fast")
+    f_sg = quantize_l5_fused_g64_np(w, box_bits=box_bits, use_subgain=True, mode="fast")
+    w_plain = dequantize_l5_fused_g64_np(f_plain, box_bits=box_bits, use_subgain=False)
+    w_sg = dequantize_l5_fused_g64_np(f_sg, box_bits=box_bits, use_subgain=True)
+
+    sig = float(np.mean(w * w))
+    sqnr_plain = 10.0 * math.log10(sig / max(float(np.mean((w - w_plain) ** 2)), 1e-30))
+    sqnr_sg = 10.0 * math.log10(sig / max(float(np.mean((w - w_sg) ** 2)), 1e-30))
+    assert sqnr_sg >= min_sqnr
+    assert sqnr_sg > sqnr_plain + 1.0, f"R={box_bits}: sub-gain {sqnr_sg:.2f} dB should beat plain {sqnr_plain:.2f} dB"
+
+    # All-zero row + half-zero group + empty tensor
+    w_edge = np.zeros((3, 64), dtype=np.float32)
+    w_edge[1, 32:] = rng.standard_normal(32).astype(np.float32)
+    w_edge[2, :32] = rng.standard_normal(32).astype(np.float32)
+    f_edge = quantize_l5_fused_g64_np(w_edge, box_bits=box_bits, use_subgain=True, mode="fast")
+    p_edge, _, _, _, _, _, _ = unpack_l5_fused_g64(f_edge, box_bits=box_bits)
+    assert bool(np.all(is_in_l5_int(p_edge, k_level=5)))
+    w_edge_hat = dequantize_l5_fused_g64_np(f_edge, box_bits=box_bits, use_subgain=True)
+    assert float(np.max(np.abs(w_edge_hat[0]))) == 0.0
+    assert np.all(np.isfinite(w_edge_hat))
+
+    f_empty = quantize_l5_fused_g64_np(np.zeros((0, 64)), box_bits=box_bits)
+    assert f_empty.shape == (0, L5_FUSED_WORDS_PER_G64[box_bits])

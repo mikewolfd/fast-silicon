@@ -1,0 +1,4100 @@
+"""Production Apple Silicon Metal Kernels, GPU Encoder, RHT-4096 & MLX Adapters for L_5.
+
+Implements the promoted Stage-2 production stack for bit-planed fused-g64 ``L_5`` weights
+(``R=4`` ``192b = 3.000 bpw`` and ``R=5`` ``256b = 4.000 bpw``, with ``R=3`` ``128b = 2.000 bpw``
+supported for low-level codec symmetry, and mandatory 6-bit relative sub-gain enabled by default):
+
+  1. Single-pass GPU fused-g64 ``L_5`` encoder (`quantize_l5_layer_weights`) supporting:
+       - ``encoder_mode="fast"`` (default): 2-level Plotkin-Dumer ``B2_4x2`` (``L=8``) across all 32
+         ``eBCH`` cosets in lockstep (32 SIMD lanes) with fused in-register ``FWHT-64``, optimal
+         6-bit log-ratio sub-gain search, and direct ``simd_or`` bit-planed fused-g64 packing.
+       - ``encoder_mode="exact"``: 100%-exact CVP via decoupled 8x8 quarter-FHT with FP16 screening
+         and exact FP32 refinement (``A2_exact_8x8qfht_f16``).
+       - Optional ``input_transform="rht4096"`` with deterministic 512-byte bit-packed sign mask.
+       - Clean pure-CPU fallback via `fast_shared.l5_lattice` when Metal is unavailable or on CPU.
+  2. Online post-gate Randomized Hadamard Transform (`make_rht_sign_bits`, `rht4096_metal`):
+       - Single-threadgroup 512-thread ``FWHT-4096`` + bit-packed sign flip in 16 KiB SRAM
+         (generalized to power-of-2 block sizes ``64..4096`` and multi-block ``K % block_size == 0``),
+         with exact CPU fallback.
+  3. Production quantized matmul kernels (`gather_qmm_l5`, `gather_qmm_l5_grouped`, `qmm_l5`):
+       - ``M_tok = 1`` Dense & sparse MoE (``M_tok <= 4``): zero-TG-SRAM pure-FP32 ``B_sep`` QMV
+         (``RN=2`` for ``R=4``, ``RN=1`` for ``R=5``, ``RN=4`` for ``R=3``, 2 KB constant RM LUT,
+         vectorized ``uint2`` BF16 ``load_x4``, inline FP16 scale + 6-bit ``SUBGAIN_LUT``).
+       - Batched Dense (``M_tok >= 2``) & Grouped MoE (``M_tok >= 8``): Apple10 NAX Metal 4
+         ``MPP::matmul2d`` (``BK = 64 == L5_GROUP_SIZE``, lane-pair ``simd_shuffle_xor`` zero-dup
+         weight load, FP32 cooperative accumulator) with ``simdgroup_matrix<float, 8, 8>`` fallback
+         for Apple9 / FP32 and zero-SRAM sparse grouped ``B_sep`` for low expert reuse.
+  4. Drop-in MLX modules (`L5Linear`, `L5ExpertProjection`, `FastL5SwitchGLUAdapter`), reusing
+     `fwht64_metal`, `fused_swiglu_fwht64`, and `e8_build_sorted_tiles` from `fast_shared.e8_lattice`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import struct
+import time
+from typing import Any
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+
+from .e8_lattice import (
+    e8_build_sorted_tiles,
+    fused_swiglu_fwht64,
+    fwht64_metal,
+)
+from .hw_check import supports_apple10_nax, supports_metal4_bf16
+from .l5_lattice import (
+    DEFAULT_L5_ALPHA_GRID_R3,
+    DEFAULT_L5_ALPHA_GRID_R4,
+    DEFAULT_L5_ALPHA_GRID_R5,
+    L5_DIM,
+    L5_FUSED_BPW,
+    L5_FUSED_BYTES_PER_G64,
+    L5_FUSED_WORDS_PER_G64,
+    L5_GROUP_SIZE,
+    L5_MAX_LEVEL,
+    L5_SUBGAIN_LUT,
+    L5_VALID_BOX_BITS,
+    dequantize_l5_fused_g64_np,
+    l5_coset_table,
+    l5_fused_constant_tables,
+    quantize_l5_fused_g64_np,
+    rm25_generator_matrix,
+)
+
+VALID_L5_BACKENDS: tuple[str, ...] = ("auto", "nax", "simdgroup")
+VALID_L5_ENCODER_MODES: tuple[str, ...] = ("fast", "exact")
+VALID_L5_INPUT_TRANSFORMS: tuple[str, ...] = ("fwht64", "rht4096", "none")
+VALID_RHT_BLOCK_SIZES: tuple[int, ...] = (64, 128, 256, 512, 1024, 2048, 4096)
+
+DEFAULT_L5_BOX_BITS: int = 4
+DEFAULT_L5_DENSE_TILED_MIN_TOKENS: int = 2
+DEFAULT_L5_GROUPED_MIN_TOKENS: int = 8
+DEFAULT_L5_FUSED_SWIGLU_MIN_ROWS: int = 256
+DEFAULT_L5_RHT_BLOCK_SIZE: int = 4096
+DEFAULT_L5_RHT_SEED: int = 1000
+
+
+# ---------------------------------------------------------------------------
+# Hardware Capability & Device Constant Caches
+# ---------------------------------------------------------------------------
+
+_APPLE10_NAX: bool | None = None
+_METAL4_BF16: bool | None = None
+
+_PARAMS_U32_CACHE: dict[tuple[int, ...], mx.array] = {}
+_DUMMY_U32: mx.array | None = None
+_LHS_REPEAT_CACHE: dict[tuple[int, int], mx.array] = {}
+_ALPHA_CACHE: dict[tuple[float, ...], mx.array] = {}
+_RHT_SIGN_BITS_CACHE: dict[tuple[int, int], mx.array] = {}
+
+_DECODE_HEADER_CACHE: str | None = None
+_NAX_HEADER_CACHE: str | None = None
+_MMA_HEADER_CACHE: str | None = None
+_ENC_HEADER_CACHE: str | None = None
+
+_RHT_KERNELS: dict[tuple[int, str, str, bool], Any] = {}
+_ENC_KERNELS: dict[tuple[str, int, bool, bool, int], Any] = {}
+_BSEP_KERNELS: dict[tuple[int, int, int, int, bool, bool], Any] = {}
+_BSEP_MT_KERNELS: dict[tuple[int, int, int, int, int, bool, bool], Any] = {}
+_SPARSE_GRP_KERNELS: dict[tuple[int, int, int, int, bool, bool, bool], Any] = {}
+_NAX_KERNELS: dict[tuple[str, int, int, int, bool, bool, str, bool], Any] = {}
+_MMA_KERNELS: dict[tuple[str, int, int, int, bool, bool, str, bool], Any] = {}
+
+
+def _metal_active() -> bool:
+    return mx.default_device() == mx.gpu and mx.metal.is_available()
+
+
+def _is_apple10_nax() -> bool:
+    global _APPLE10_NAX
+    if _APPLE10_NAX is None:
+        _APPLE10_NAX = bool(supports_apple10_nax())
+    return _APPLE10_NAX
+
+
+def _is_metal4_bf16_supported() -> bool:
+    global _METAL4_BF16
+    if _METAL4_BF16 is None:
+        _METAL4_BF16 = bool(supports_metal4_bf16())
+    return _METAL4_BF16
+
+
+def _get_u32_params(*vals: int) -> mx.array:
+    key = tuple(int(v) for v in vals)
+    arr = _PARAMS_U32_CACHE.get(key)
+    if arr is None:
+        arr = mx.array(list(key), dtype=mx.uint32)
+        mx.eval(arr)  # guard: allow-eval
+        if len(_PARAMS_U32_CACHE) < 512:
+            _PARAMS_U32_CACHE[key] = arr
+    return arr
+
+
+def _get_dummy_u32() -> mx.array:
+    global _DUMMY_U32
+    if _DUMMY_U32 is None:
+        _DUMMY_U32 = mx.zeros((1,), dtype=mx.uint32)
+        mx.eval(_DUMMY_U32)  # guard: allow-eval
+    return _DUMMY_U32
+
+
+def _get_lhs_repeat(b_dim: int, top_k: int) -> mx.array:
+    key = (int(b_dim), int(top_k))
+    arr = _LHS_REPEAT_CACHE.get(key)
+    if arr is None:
+        arr = mx.repeat(mx.arange(b_dim, dtype=mx.uint32), top_k)
+        mx.eval(arr)  # guard: allow-eval
+        if len(_LHS_REPEAT_CACHE) < 128:
+            _LHS_REPEAT_CACHE[key] = arr
+    return arr
+
+
+def _get_alphas_mx(alpha_grid: tuple[float, ...]) -> mx.array:
+    arr = _ALPHA_CACHE.get(alpha_grid)
+    if arr is None:
+        arr = mx.array(list(alpha_grid), dtype=mx.float32)  # guard: allow-fp32
+        mx.eval(arr)  # guard: allow-eval
+        if len(_ALPHA_CACHE) < 64:
+            _ALPHA_CACHE[alpha_grid] = arr
+    return arr
+
+
+def _dtype_tag(dtype: mx.Dtype) -> str:
+    if dtype == mx.float16:
+        return "f16"
+    if dtype == mx.bfloat16:
+        return "bf16"
+    if dtype == mx.float32:
+        return "f32"
+    raise ValueError(f"Unsupported dtype {dtype}; expected float16, bfloat16, or float32")
+
+
+def _metal_type_name(dtype: mx.Dtype) -> str:
+    if dtype == mx.float16:
+        return "half"
+    if dtype == mx.bfloat16:
+        return "bfloat16_t"
+    if dtype == mx.float32:
+        return "float"
+    raise ValueError(f"Unsupported dtype {dtype}; expected float16, bfloat16, or float32")
+
+
+def _mpp_type_name(dtype: mx.Dtype) -> str:
+    if dtype == mx.float16:
+        return "half"
+    if dtype == mx.bfloat16:
+        return "bfloat"
+    if dtype == mx.float32:
+        return "float"
+    raise ValueError(f"Unsupported dtype {dtype}; expected float16, bfloat16, or float32")
+
+
+def _shift_constants(box_bits: int, symmetric: bool) -> tuple[float, float]:
+    s0 = -0.5 * float((1 << box_bits) - 1) if symmetric else 0.0
+    return s0, s0 + 1.0
+
+
+def _default_alpha_grid(box_bits: int) -> tuple[float, ...]:
+    if box_bits == 3:
+        return DEFAULT_L5_ALPHA_GRID_R3
+    if box_bits == 4:
+        return DEFAULT_L5_ALPHA_GRID_R4
+    if box_bits == 5:
+        return DEFAULT_L5_ALPHA_GRID_R5
+    raise ValueError(f"Unsupported box_bits={box_bits}; expected one of {L5_VALID_BOX_BITS}")
+
+
+def _validate_box_bits(box_bits: int) -> int:
+    r = int(box_bits)
+    if r not in L5_VALID_BOX_BITS:
+        raise ValueError(f"Unsupported box_bits={box_bits}; expected one of {L5_VALID_BOX_BITS}")
+    return r
+
+
+def _validate_input_transform(input_transform: str) -> str:
+    if input_transform not in VALID_L5_INPUT_TRANSFORMS:
+        raise ValueError(
+            f"Unsupported input_transform={input_transform!r}; expected one of {VALID_L5_INPUT_TRANSFORMS}"
+        )
+    return input_transform
+
+
+def _validate_encoder_mode(encoder_mode: str) -> str:
+    if encoder_mode not in VALID_L5_ENCODER_MODES:
+        raise ValueError(
+            f"Unsupported encoder_mode={encoder_mode!r}; expected one of {VALID_L5_ENCODER_MODES}"
+        )
+    return encoder_mode
+
+
+def _select_k_lanes(k_dim: int, max_k_lanes: int = 32) -> int:
+    """Pick the largest power-of-2 lane count ``<= max_k_lanes`` that avoids SIMD tail waste.
+
+    When ``num_groups = K // 64`` has a power-of-2 divisor ``>= 4`` (for example,
+    ``K = 2560 -> 40 groups -> k_lanes = 8``, ``K = 9216 -> 144 groups -> k_lanes = 16``,
+    ``K = 4096 -> 64 groups -> k_lanes = 32``), select that exact divisor so **zero SIMD lanes**
+    sit idle on the final loop iteration. Otherwise choose the power-of-2 ``<= min(max_k_lanes, num_groups)``
+    maximizing SIMD lane utilization (tie-breaking toward larger ``k_lanes``).
+    """
+    num_groups = k_dim // L5_GROUP_SIZE
+    cap = min(max_k_lanes, num_groups)
+    if cap <= 1:
+        return 1
+    exact_pow2 = num_groups & -num_groups
+    exact_kl = min(exact_pow2, cap)
+    if exact_kl >= 4:
+        return exact_kl
+    best_kl = 1
+    best_util = 0.0
+    kl = 1
+    while kl <= cap:
+        iters = (num_groups + kl - 1) // kl
+        util = float(num_groups) / float(iters * kl)
+        if util > best_util + 1e-9 or (abs(util - best_util) <= 1e-9 and kl > best_kl):
+            best_util = util
+            best_kl = kl
+        kl <<= 1
+    return best_kl
+
+
+def _infer_l5_fused_shape(fused: mx.array, box_bits: int) -> tuple[int, int, int, bool]:
+    """Return ``(E, N, K, is_2d)`` for 2D ``(N, K_words)`` or 3D ``(E, N, K_words)`` fused weights."""
+    r = _validate_box_bits(box_bits)
+    wpg = L5_FUSED_WORDS_PER_G64[r]
+    if fused.ndim == 2:
+        n_dim, k_words = int(fused.shape[0]), int(fused.shape[1])
+        e_dim = 1
+        is_2d = True
+    elif fused.ndim == 3:
+        e_dim, n_dim, k_words = int(fused.shape[0]), int(fused.shape[1]), int(fused.shape[2])
+        is_2d = False
+    else:
+        raise ValueError(f"Expected 2D (N, K_words) or 3D (E, N, K_words) fused array, got {fused.shape}")
+    if k_words == 0 or k_words % wpg != 0:
+        raise ValueError(
+            f"Fused last dim {k_words} must be a positive multiple of {wpg} for box_bits={r}"
+        )
+    k_dim = (k_words // wpg) * L5_GROUP_SIZE
+    return e_dim, n_dim, k_dim, is_2d
+
+
+def resolve_l5_grouped_backend(backend: str, dtype: mx.Dtype) -> str:
+    """Resolve ``backend in {'auto', 'nax', 'simdgroup'}`` to ``'nax'`` or ``'simdgroup'``."""
+    if backend == "simdgroup":
+        return "simdgroup"
+    if backend == "nax":
+        if not _is_metal4_bf16_supported():
+            raise RuntimeError(
+                "backend='nax' requested, but Metal 4 MPP BF16 is not supported on this host."
+            )
+        return "nax"
+    if backend == "auto":
+        if (
+            _is_apple10_nax()
+            and _is_metal4_bf16_supported()
+            and dtype in (mx.bfloat16, mx.float16)
+        ):
+            return "nax"
+        return "simdgroup"
+    raise ValueError(f"Unsupported backend={backend!r}; expected one of {VALID_L5_BACKENDS}")
+
+
+def _fmt_u32_array(arr: np.ndarray, per_line: int = 8) -> str:
+    vals = [f"0x{int(v):08x}u" for v in arr.reshape(-1)]
+    lines = [", ".join(vals[i : i + per_line]) for i in range(0, len(vals), per_line)]
+    return ",\n    ".join(lines)
+
+
+def _fmt_f32_array(arr: np.ndarray, per_line: int = 8) -> str:
+    vals = [f"{float(v):.9e}f" for v in arr.reshape(-1)]
+    lines = [", ".join(vals[i : i + per_line]) for i in range(0, len(vals), per_line)]
+    return ",\n    ".join(lines)
+
+
+def _l5_const_tables_metal_snippet() -> str:
+    """Shared constant-memory RM_LO/RM_HI (2 KB), U_TAB (128 B), P_MASK, and SUBGAIN_LUT (256 B)."""
+    tables = l5_fused_constant_tables()
+    rm_lo_s = _fmt_u32_array(tables["rm_lo"])  # type: ignore[arg-type]
+    rm_hi_s = _fmt_u32_array(tables["rm_hi"])  # type: ignore[arg-type]
+    u_tab_s = _fmt_u32_array(tables["u_tab"])  # type: ignore[arg-type]
+    subgain_s = _fmt_f32_array(tables["subgain_lut"])  # type: ignore[arg-type]
+    p_mask_hex = f"0x{int(tables['p_mask']):08x}u"  # type: ignore[arg-type]
+    return f"""
+constant uint RM_LO[256] = {{
+    {rm_lo_s}
+}};
+
+constant uint RM_HI[256] = {{
+    {rm_hi_s}
+}};
+
+constant uint U_TAB[32] = {{
+    {u_tab_s}
+}};
+
+constant float SUBGAIN_LUT[64] = {{
+    {subgain_s}
+}};
+
+constant uint L5_P_MASK = {p_mask_hex};
+
+inline void recover_l5_const(
+    uint a,
+    uint m,
+    uint z_lsb_31,
+    thread uint& b_mask_out,
+    thread uint& z_lsb_out
+) {{
+    uint c_mask = RM_LO[a & 0xFFu] ^ RM_HI[(a >> 8) & 0xFFu];
+    uint u_m = U_TAB[m];
+    b_mask_out = c_mask ^ u_m;
+    uint z31 = (popcount(z_lsb_31) ^ popcount(c_mask & u_m) ^ (L5_P_MASK >> m)) & 1u;
+    z_lsb_out = z_lsb_31 | (z31 << 31);
+}}
+"""
+
+
+# ---------------------------------------------------------------------------
+# 1. Online Post-Gate Randomized Hadamard Transform (`rht4096_metal`)
+# ---------------------------------------------------------------------------
+
+_RHT_HEADER = r"""
+#include <metal_stdlib>
+using namespace metal;
+"""
+
+
+def make_rht_sign_bits(
+    block_size: int = DEFAULT_L5_RHT_BLOCK_SIZE,
+    *,
+    seed: int = DEFAULT_L5_RHT_SEED,
+) -> mx.array:
+    """Create a deterministic bit-packed ``uint32`` sign table (``block_size // 32`` words).
+
+    Bit ``i`` equals ``1`` for sign ``-1.0`` and ``0`` for sign ``+1.0`` (``512 B`` for ``4096``).
+    """
+    b = int(block_size)
+    if b not in VALID_RHT_BLOCK_SIZES:
+        raise ValueError(f"Unsupported RHT block_size={block_size}; expected one of {VALID_RHT_BLOCK_SIZES}")
+    key = (b, int(seed))
+    cached = _RHT_SIGN_BITS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    rng = np.random.default_rng(int(seed))
+    signs = rng.choice(np.array([-1, 1], dtype=np.int8), size=b)
+    neg = (signs < 0).astype(np.uint32).reshape(b // 32, 32)
+    shifts = np.arange(32, dtype=np.uint32)
+    bits_u32 = np.sum(neg << shifts[None, :], axis=-1, dtype=np.uint32)
+    arr = mx.array(bits_u32, dtype=mx.uint32)
+    mx.eval(arr)  # guard: allow-eval
+    if len(_RHT_SIGN_BITS_CACHE) < 128:
+        _RHT_SIGN_BITS_CACHE[key] = arr
+    return arr
+
+
+def _unpack_sign_bits_np(sign_bits: mx.array, block_size: int) -> np.ndarray:
+    mx.eval(sign_bits)  # guard: allow-eval
+    u32 = np.asarray(sign_bits, dtype=np.uint32).reshape(-1)
+    if u32.size != block_size // 32:
+        raise ValueError(f"Expected sign_bits of length {block_size // 32}, got {u32.size}")
+    bits = ((u32[:, None] >> np.arange(32, dtype=np.uint32)[None, :]) & np.uint32(1)).reshape(block_size)
+    return np.where(bits == 1, -1.0, 1.0).astype(np.float32)
+
+
+def _get_rht_kernel(
+    block_size: int,
+    in_dtype: mx.Dtype,
+    out_dtype: mx.Dtype,
+    inverse: bool,
+) -> Any:
+    key = (block_size, _dtype_tag(in_dtype), _dtype_tag(out_dtype), inverse)
+    kern = _RHT_KERNELS.get(key)
+    if kern is not None:
+        return kern
+
+    in_t = _metal_type_name(in_dtype)
+    out_t = _metal_type_name(out_dtype)
+    tg = min(512, block_size // 2)
+    elems_per_t = block_size // tg
+    pairs_per_t = (block_size // 2) // tg
+    scale = 1.0 / math.sqrt(float(block_size))
+
+    if not inverse:
+        load_body = f"""
+    #pragma unroll
+    for (uint k = 0u; k < {elems_per_t}u; ++k) {{
+        uint idx = l + k * {tg}u;
+        uint bit = (sign_bits[idx >> 5u] >> (idx & 31u)) & 1u;
+        float s = bit ? -1.0f : 1.0f;
+        sh[idx] = float(xp[idx]) * s;
+    }}
+"""
+        store_body = f"""
+    #pragma unroll
+    for (uint k = 0u; k < {elems_per_t}u; ++k) {{
+        uint idx = l + k * {tg}u;
+        op[idx] = {out_t}(sh[idx] * {scale:.9f}f);
+    }}
+"""
+    else:
+        load_body = f"""
+    #pragma unroll
+    for (uint k = 0u; k < {elems_per_t}u; ++k) {{
+        uint idx = l + k * {tg}u;
+        sh[idx] = float(xp[idx]);
+    }}
+"""
+        store_body = f"""
+    #pragma unroll
+    for (uint k = 0u; k < {elems_per_t}u; ++k) {{
+        uint idx = l + k * {tg}u;
+        uint bit = (sign_bits[idx >> 5u] >> (idx & 31u)) & 1u;
+        float s = bit ? -1.0f : 1.0f;
+        op[idx] = {out_t}(sh[idx] * ({scale:.9f}f * s));
+    }}
+"""
+
+    src = f"""
+    threadgroup float sh[{block_size}];
+    uint blk_id = threadgroup_position_in_grid.x;
+    uint n_blk = params[0];
+    if (blk_id >= n_blk) return;
+    uint l = thread_position_in_threadgroup.x;
+    const device {in_t}* xp = x_in + (size_t)blk_id * {block_size}u;
+    device {out_t}* op = x_out + (size_t)blk_id * {block_size}u;
+{load_body}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint h = 1u; h < {block_size}u; h <<= 1u) {{
+        #pragma unroll
+        for (uint pass = 0u; pass < {pairs_per_t}u; ++pass) {{
+            uint pair_id = l + pass * {tg}u;
+            uint blk = pair_id / h;
+            uint off = pair_id - blk * h;
+            uint i0 = blk * (2u * h) + off;
+            uint i1 = i0 + h;
+            float a = sh[i0];
+            float b = sh[i1];
+            sh[i0] = a + b;
+            sh[i1] = a - b;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+{store_body}
+"""
+    inv_tag = "inv" if inverse else "fwd"
+    kern = mx.fast.metal_kernel(
+        name=f"l5_rht{block_size}_{inv_tag}_{key[1]}_{key[2]}",
+        input_names=["x_in", "sign_bits", "params"],
+        output_names=["x_out"],
+        source=src,
+        header=_RHT_HEADER,
+        ensure_row_contiguous=True,
+    )
+    _RHT_KERNELS[key] = kern
+    return kern
+
+
+def _rht_cpu(
+    x: mx.array,
+    sign_bits: mx.array,
+    *,
+    block_size: int,
+    inverse: bool,
+    out_dtype: mx.Dtype,
+) -> mx.array:
+    x_f32 = x.astype(mx.float32)  # guard: allow-fp32
+    mx.eval(x_f32)  # guard: allow-eval
+    arr = np.asarray(x_f32, dtype=np.float32).reshape(-1, block_size).copy()
+    signs = _unpack_sign_bits_np(sign_bits, block_size)
+    if not inverse:
+        arr *= signs[None, :]
+    h = 1
+    while h < block_size:
+        view = arr.reshape(-1, block_size // (2 * h), 2, h)
+        a = view[:, :, 0, :].copy()
+        b = view[:, :, 1, :].copy()
+        view[:, :, 0, :] = a + b
+        view[:, :, 1, :] = a - b
+        h *= 2
+    arr *= np.float32(1.0 / math.sqrt(float(block_size)))
+    if inverse:
+        arr *= signs[None, :]
+    return mx.array(arr.reshape(x.shape), dtype=mx.float32).astype(out_dtype)  # guard: allow-fp32
+
+
+def rht4096_metal(
+    x: mx.array,
+    sign_bits: mx.array | None = None,
+    *,
+    seed: int = DEFAULT_L5_RHT_SEED,
+    block_size: int = DEFAULT_L5_RHT_BLOCK_SIZE,
+    inverse: bool = False,
+    out_dtype: mx.Dtype | None = None,
+) -> mx.array:
+    """Apply orthogonal block-``block_size`` Randomized Hadamard Transform (default ``4096``).
+
+    Forward (``inverse=False``): ``y = FWHT_B(s * x)`` (applied identically to both weights and
+    activations so ``<RHT(x), RHT(w)> == <x, w>``). Inverse (``inverse=True``): ``x = s * FWHT_B(y)``.
+    Uses a single-TG 512-thread 16 KiB SRAM Metal kernel on GPU and exact butterfly fallback on CPU.
+    """
+    b = int(block_size)
+    if b not in VALID_RHT_BLOCK_SIZES:
+        raise ValueError(f"Unsupported block_size={block_size}; expected one of {VALID_RHT_BLOCK_SIZES}")
+    if int(x.shape[-1]) % b != 0:
+        raise ValueError(f"Last dim {x.shape[-1]} must be divisible by block_size={b}")
+    out_dt = x.dtype if out_dtype is None else out_dtype
+    if int(x.size) == 0:
+        return mx.zeros(x.shape, dtype=out_dt)
+
+    sb = make_rht_sign_bits(b, seed=seed) if sign_bits is None else sign_bits
+    if int(sb.size) != b // 32 or sb.dtype != mx.uint32:
+        raise ValueError(f"Expected uint32 sign_bits of length {b // 32}, got shape={sb.shape} dtype={sb.dtype}")
+
+    if not _metal_active():
+        return _rht_cpu(x, sb, block_size=b, inverse=inverse, out_dtype=out_dt)
+
+    x_2d = mx.contiguous(x).reshape(-1, b)
+    n_blk = int(x_2d.shape[0])
+    tg = min(512, b // 2)
+    params = _get_u32_params(n_blk)
+    kern = _get_rht_kernel(b, x.dtype, out_dt, inverse)
+    (out_2d,) = kern(
+        inputs=[x_2d, sb.reshape(-1), params],
+        grid=(n_blk * tg, 1, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(n_blk, b)],
+        output_dtypes=[out_dt],
+    )
+    return out_2d.reshape(x.shape)
+
+
+# ---------------------------------------------------------------------------
+# 2. Fast GPU Fused-g64 L_5 Encoder (`quantize_l5_layer_weights`)
+# ---------------------------------------------------------------------------
+
+
+def _build_enc_metal_header() -> str:
+    global _ENC_HEADER_CACHE
+    if _ENC_HEADER_CACHE is not None:
+        return _ENC_HEADER_CACHE
+
+    g25 = rm25_generator_matrix()
+    _, u_masks, _, p_bits = l5_coset_table(L5_MAX_LEVEL)
+    idx32 = np.arange(32, dtype=np.uint32)
+    idx16 = np.arange(16, dtype=np.uint32)
+    idx8 = np.arange(8, dtype=np.uint32)
+
+    p_bits_mask = int(np.sum(p_bits.astype(np.uint32) << idx32))
+    u_masks_str = ", ".join(f"0x{int(x):08x}u" for x in u_masks)
+    subgain_s = _fmt_f32_array(L5_SUBGAIN_LUT)
+
+    q_top_rows = (6, 7, 10)
+    q_top_m8: list[int] = []
+    for qt in range(8):
+        m8 = 0
+        for b_i, r_id in enumerate(q_top_rows):
+            if (qt >> b_i) & 1:
+                m8 ^= int(np.sum(g25[r_id, :8].astype(np.uint32) << idx8))
+        q_top_m8.append(m8)
+    q_top_str = ", ".join(f"0x{x:02x}u" for x in q_top_m8)
+
+    q_x3_rows = (8, 11, 13)
+    q_x3_m16: list[int] = []
+    for qx in range(8):
+        m16 = 0
+        for b_i, r_id in enumerate(q_x3_rows):
+            if (qx >> b_i) & 1:
+                m16 ^= int(np.sum(g25[r_id, :16].astype(np.uint32) << idx16))
+        q_x3_m16.append(m16)
+    q_x3_str = ", ".join(f"0x{x:04x}u" for x in q_x3_m16)
+
+    lin16 = [int(np.sum(((idx16 >> b) & 1) << idx16)) for b in range(4)]
+    rm14: list[int] = []
+    for idx in range(32):
+        a0 = idx & 1
+        k = idx >> 1
+        m16 = 0xFFFF if a0 else 0
+        for b in range(4):
+            if (k >> b) & 1:
+                m16 ^= lin16[b]
+        rm14.append(m16)
+    rm14_str = ", ".join(f"0x{x:04x}u" for x in rm14)
+
+    lin8 = [int(np.sum(((idx8 >> b) & 1) << idx8)) for b in range(3)]
+    rm13: list[int] = []
+    for idx in range(16):
+        a0 = idx & 1
+        k = idx >> 1
+        m8 = 0xFF if a0 else 0
+        for b in range(3):
+            if (k >> b) & 1:
+                m8 ^= lin8[b]
+        rm13.append(m8)
+    rm13_str = ", ".join(f"0x{x:02x}u" for x in rm13)
+
+    _ENC_HEADER_CACHE = f"""
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint U_MASKS[32] = {{ {u_masks_str} }};
+constant uint P_BITS_MASK = 0x{p_bits_mask:08x}u;
+constant uchar Q_TOP_MASK8[8] = {{ {q_top_str} }};
+constant ushort Q_X3_MASK16[8] = {{ {q_x3_str} }};
+constant ushort RM14_MASK16[32] = {{ {rm14_str} }};
+constant uchar RM13_MASK8[16] = {{ {rm13_str} }};
+constant float SUBGAIN_LUT[64] = {{
+    {subgain_s}
+}};
+
+inline uint c_mask_to_rm_msg(uint c_mask) {{
+    uint anf = c_mask;
+    anf ^= (anf & 0x55555555u) << 1;
+    anf ^= (anf & 0x33333333u) << 2;
+    anf ^= (anf & 0x0F0F0F0Fu) << 4;
+    anf ^= (anf & 0x00FF00FFu) << 8;
+    anf ^= (anf & 0x0000FFFFu) << 16;
+    uint msg = 0u;
+    msg |= ((anf >>  0u) & 1u) <<  0u;
+    msg |= ((anf >>  1u) & 1u) <<  1u;
+    msg |= ((anf >>  2u) & 1u) <<  2u;
+    msg |= ((anf >>  4u) & 1u) <<  3u;
+    msg |= ((anf >>  8u) & 1u) <<  4u;
+    msg |= ((anf >> 16u) & 1u) <<  5u;
+    msg |= ((anf >>  3u) & 1u) <<  6u;
+    msg |= ((anf >>  5u) & 1u) <<  7u;
+    msg |= ((anf >>  9u) & 1u) <<  8u;
+    msg |= ((anf >> 17u) & 1u) <<  9u;
+    msg |= ((anf >>  6u) & 1u) << 10u;
+    msg |= ((anf >> 10u) & 1u) << 11u;
+    msg |= ((anf >> 18u) & 1u) << 12u;
+    msg |= ((anf >> 12u) & 1u) << 13u;
+    msg |= ((anf >> 20u) & 1u) << 14u;
+    msg |= ((anf >> 24u) & 1u) << 15u;
+    return msg;
+}}
+
+inline void fht8_f32(thread float a[8]) {{
+    float t0, t1;
+    #pragma unroll
+    for (uint i = 0u; i < 8u; i += 2u) {{ t0 = a[i]; t1 = a[i+1u]; a[i] = t0 + t1; a[i+1u] = t0 - t1; }}
+    #pragma unroll
+    for (uint i = 0u; i < 8u; i += 4u) {{
+        t0 = a[i]; t1 = a[i+2u]; a[i] = t0 + t1; a[i+2u] = t0 - t1;
+        t0 = a[i+1u]; t1 = a[i+3u]; a[i+1u] = t0 + t1; a[i+3u] = t0 - t1;
+    }}
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {{ t0 = a[i]; t1 = a[i+4u]; a[i] = t0 + t1; a[i+4u] = t0 - t1; }}
+}}
+
+inline void fht8_f16(thread half a[8]) {{
+    half t0, t1;
+    #pragma unroll
+    for (uint i = 0u; i < 8u; i += 2u) {{ t0 = a[i]; t1 = a[i+1u]; a[i] = t0 + t1; a[i+1u] = t0 - t1; }}
+    #pragma unroll
+    for (uint i = 0u; i < 8u; i += 4u) {{
+        t0 = a[i]; t1 = a[i+2u]; a[i] = t0 + t1; a[i+2u] = t0 - t1;
+        t0 = a[i+1u]; t1 = a[i+3u]; a[i+1u] = t0 + t1; a[i+3u] = t0 - t1;
+    }}
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {{ t0 = a[i]; t1 = a[i+4u]; a[i] = t0 + t1; a[i+4u] = t0 - t1; }}
+}}
+
+inline void fht16_f32(thread float a[16]) {{
+    float t0, t1;
+    #pragma unroll
+    for (uint i = 0u; i < 16u; i += 2u) {{ t0 = a[i]; t1 = a[i+1u]; a[i] = t0 + t1; a[i+1u] = t0 - t1; }}
+    #pragma unroll
+    for (uint i = 0u; i < 16u; i += 4u) {{
+        #pragma unroll
+        for (uint j = 0u; j < 2u; ++j) {{ t0 = a[i+j]; t1 = a[i+j+2u]; a[i+j] = t0 + t1; a[i+j+2u] = t0 - t1; }}
+    }}
+    #pragma unroll
+    for (uint i = 0u; i < 16u; i += 8u) {{
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {{ t0 = a[i+j]; t1 = a[i+j+4u]; a[i+j] = t0 + t1; a[i+j+4u] = t0 - t1; }}
+    }}
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {{ t0 = a[j]; t1 = a[j+8u]; a[j] = t0 + t1; a[j+8u] = t0 - t1; }}
+}}
+
+inline float compute_dmin_tg(
+    uint b_mask,
+    const threadgroup float* d0_tg,
+    const threadgroup float* d1_tg,
+    thread int& flip_idx_out
+) {{
+    float dmin = INFINITY;
+    int fidx = 0;
+    #pragma unroll
+    for (uint i = 0u; i < 32u; ++i) {{
+        float dv = ((b_mask >> i) & 1u) ? d1_tg[i] : d0_tg[i];
+        if (dv < dmin) {{
+            dmin = dv;
+            fidx = int(i);
+        }}
+    }}
+    flip_idx_out = fidx;
+    return dmin;
+}}
+
+inline float compute_exact_e_tg(
+    uint b_mask,
+    const threadgroup float* e0_tg,
+    const threadgroup float* e1_tg
+) {{
+    float s = 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < 32u; ++i) {{
+        s += ((b_mask >> i) & 1u) ? e1_tg[i] : e0_tg[i];
+    }}
+    return s;
+}}
+
+inline float minsum_comb(float a, float b) {{
+    float s = (a * b < 0.0f) ? -1.0f : 1.0f;
+    return s * min(fabs(a), fabs(b));
+}}
+
+inline void fwht64_simd_inreg(thread float& x0, thread float& x1, uint lane) {{
+    #pragma unroll
+    for (uint s = 1u; s < 32u; s <<= 1u) {{
+        float o0 = simd_shuffle_xor(x0, s);
+        float o1 = simd_shuffle_xor(x1, s);
+        bool hi = (lane & s) != 0u;
+        x0 = hi ? (o0 - x0) : (x0 + o0);
+        x1 = hi ? (o1 - x1) : (x1 + o1);
+    }}
+    float a = x0 + x1;
+    float b = x0 - x1;
+    x0 = a * 0.125f;
+    x1 = b * 0.125f;
+}}
+
+inline void plotkin_l1_warmup(
+    const threadgroup float* diff_tg,
+    const threadgroup float* e0_tg,
+    const threadgroup float* e1_tg,
+    const threadgroup float* d0_tg,
+    const threadgroup float* d1_tg,
+    uint um, uint mu, uint pi_m,
+    thread float& best_err,
+    thread uint& best_h,
+    thread uint& best_cmask,
+    thread int& best_fidx,
+    uint h
+) {{
+    float xd[32];
+    #pragma unroll
+    for (uint i = 0u; i < 32u; ++i) {{
+        xd[i] = ((um >> i) & 1u) ? -diff_tg[i] : diff_tg[i];
+    }}
+    float dv[16];
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) {{
+        dv[i] = minsum_comb(xd[i], xd[i + 16u]);
+    }}
+    fht16_f32(dv);
+    float bv = -1.0f;
+    uint bid = 0u;
+    #pragma unroll
+    for (uint k = 0u; k < 16u; ++k) {{
+        float av = fabs(dv[k]);
+        if (av > bv) {{ bv = av; bid = (k << 1u) | (dv[k] < 0.0f ? 1u : 0u); }}
+    }}
+    uint vm16 = uint(RM14_MASK16[bid]);
+    float du[16];
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) {{
+        du[i] = xd[i] + (((vm16 >> i) & 1u) ? -xd[i + 16u] : xd[i + 16u]);
+    }}
+    float dv2[8];
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {{
+        dv2[i] = minsum_comb(du[i], du[i + 8u]);
+    }}
+    fht8_f32(dv2);
+    float bv2 = -1.0f;
+    uint bid2 = 0u;
+    #pragma unroll
+    for (uint k = 0u; k < 8u; ++k) {{
+        float av = fabs(dv2[k]);
+        if (av > bv2) {{ bv2 = av; bid2 = (k << 1u) | (dv2[k] < 0.0f ? 1u : 0u); }}
+    }}
+    uint vm8 = uint(RM13_MASK8[bid2]);
+    uint u8 = 0u;
+    float min_a = INFINITY;
+    uint min_i = 0u;
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {{
+        float val = du[i] + (((vm8 >> i) & 1u) ? -du[i + 8u] : du[i + 8u]);
+        if (val < 0.0f) u8 |= (1u << i);
+        float av = fabs(val);
+        if (av < min_a) {{ min_a = av; min_i = i; }}
+    }}
+    if (popcount(u8) & 1u) u8 ^= (1u << min_i);
+    uint cL = u8 | ((u8 ^ vm8) << 8u);
+    uint cR = cL ^ vm16;
+    uint c_mask = cL | (cR << 16u);
+    uint b_mask = c_mask ^ um;
+    float e = compute_exact_e_tg(b_mask, e0_tg, e1_tg);
+    uint nf = pi_m ^ (popcount(c_mask & mu) & 1u);
+    int fidx = -1;
+    if (nf != 0u) {{
+        e += compute_dmin_tg(b_mask, d0_tg, d1_tg, fidx);
+    }}
+    if (e < best_err) {{
+        best_err = e;
+        best_h = h;
+        best_cmask = c_mask;
+        best_fidx = fidx;
+    }}
+}}
+"""
+    return _ENC_HEADER_CACHE
+
+
+_ENC_B2_4X2_BODY = r"""
+            float shared_best = simd_min(best_err);
+            float eps = max(2e-3f, 2e-4f * base);
+            uint par_toggle = (mu ^ (mu >> 8u) ^ (mu >> 16u) ^ (mu >> 24u)) & 0xFFu;
+
+            float xd[32];
+            #pragma unroll
+            for (uint i = 0u; i < 32u; ++i) {
+                xd[i] = ((um >> i) & 1u) ? -tg_diff[sg][i] : tg_diff[sg][i];
+            }
+
+            float dv[16];
+            #pragma unroll
+            for (uint i = 0u; i < 16u; ++i) {
+                dv[i] = minsum_comb(xd[i], xd[i + 16u]);
+            }
+            fht16_f32(dv);
+
+            uint picked1 = 0u;
+            for (uint l1 = 0u; l1 < 4u; ++l1) {
+                float bv = -1.0f;
+                uint bk = 0u;
+                uint ba0 = 0u;
+                #pragma unroll
+                for (uint k = 0u; k < 16u; ++k) {
+                    if ((picked1 & (1u << k)) == 0u) {
+                        float av = fabs(dv[k]);
+                        if (av > bv) { bv = av; bk = k; ba0 = (dv[k] < 0.0f) ? 1u : 0u; }
+                    }
+                }
+                picked1 |= (1u << bk);
+                uint vm16 = uint(RM14_MASK16[(bk << 1u) | ba0]);
+                float du[16];
+                #pragma unroll
+                for (uint i = 0u; i < 16u; ++i) {
+                    du[i] = xd[i] + (((vm16 >> i) & 1u) ? -xd[i + 16u] : xd[i + 16u]);
+                }
+
+                float dv2[8];
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) {
+                    dv2[i] = minsum_comb(du[i], du[i + 8u]);
+                }
+                fht8_f32(dv2);
+
+                uint picked2 = 0u;
+                for (uint l2 = 0u; l2 < 2u; ++l2) {
+                    float bv2 = -1.0f;
+                    uint bk2 = 0u;
+                    uint ba2 = 0u;
+                    #pragma unroll
+                    for (uint k = 0u; k < 8u; ++k) {
+                        if ((picked2 & (1u << k)) == 0u) {
+                            float av = fabs(dv2[k]);
+                            if (av > bv2) { bv2 = av; bk2 = k; ba2 = (dv2[k] < 0.0f) ? 1u : 0u; }
+                        }
+                    }
+                    picked2 |= (1u << bk2);
+                    uint vm8 = uint(RM13_MASK8[(bk2 << 1u) | ba2]);
+
+                    float du2[8];
+                    uint u8 = 0u;
+                    float min_a = INFINITY;
+                    uint min_i = 0u;
+                    float corr = 0.0f;
+                    #pragma unroll
+                    for (uint i = 0u; i < 8u; ++i) {
+                        float val = du[i] + (((vm8 >> i) & 1u) ? -du[i + 8u] : du[i + 8u]);
+                        du2[i] = val;
+                        if (val < 0.0f) u8 |= (1u << i);
+                        float av = fabs(val);
+                        corr += av;
+                        if (av < min_a) { min_a = av; min_i = i; }
+                    }
+                    if (popcount(u8) & 1u) {
+                        u8 ^= (1u << min_i);
+                        corr -= 2.0f * min_a;
+                    }
+                    float e_unc = base - corr;
+                    if (e_unc >= shared_best + eps) continue;
+
+                    uint cL = u8 | ((u8 ^ vm8) << 8u);
+                    uint c_mask = cL | ((cL ^ vm16) << 16u);
+                    uint nf = pi_m ^ (popcount(c_mask & mu) & 1u);
+                    if (nf == 0u) {
+                        float e = compute_exact_e_tg(c_mask ^ um, tg_e0[sg], tg_e1[sg]);
+                        if (e < best_err) {
+                            best_err = e; best_h = h; best_cmask = c_mask; best_fidx = -1;
+                            if (e < shared_best) shared_best = e;
+                        }
+                    } else {
+                        if (e_unc + d_lo < shared_best + eps) {
+                            uint b_mask = c_mask ^ um;
+                            int fidx = -1;
+                            float e = compute_exact_e_tg(b_mask, tg_e0[sg], tg_e1[sg])
+                                    + compute_dmin_tg(b_mask, tg_d0[sg], tg_d1[sg], fidx);
+                            if (e < best_err) {
+                                best_err = e; best_h = h; best_cmask = c_mask; best_fidx = fidx;
+                                if (e < shared_best) shared_best = e;
+                            }
+                        }
+                        if (par_toggle != 0u && par_toggle != 0xFFu) {
+                            float c1 = INFINITY, c0 = INFINITY;
+                            uint i1 = 0u, i0 = 0u;
+                            #pragma unroll
+                            for (uint i = 0u; i < 8u; ++i) {
+                                float cf = 2.0f * (((u8 >> i) & 1u) ? -du2[i] : du2[i]);
+                                if ((par_toggle >> i) & 1u) { if (cf < c1) { c1 = cf; i1 = i; } }
+                                else                        { if (cf < c0) { c0 = cf; i0 = i; } }
+                            }
+                            float e_alt = e_unc + c1 + c0;
+                            if (e_alt < shared_best + eps) {
+                                uint u8_alt = u8 ^ (1u << i1) ^ (1u << i0);
+                                uint cLa = u8_alt | ((u8_alt ^ vm8) << 8u);
+                                uint cMa = cLa | ((cLa ^ vm16) << 16u);
+                                float ea = compute_exact_e_tg(cMa ^ um, tg_e0[sg], tg_e1[sg]);
+                                if (ea < best_err) {
+                                    best_err = ea; best_h = h; best_cmask = cMa; best_fidx = -1;
+                                    if (ea < shared_best) shared_best = ea;
+                                }
+                            }
+                        }
+                    }
+                }
+                shared_best = simd_min(best_err);
+            }
+"""
+
+_ENC_A2_EXACT_F16_BODY = r"""
+            plotkin_l1_warmup(tg_diff[sg], tg_e0[sg], tg_e1[sg], tg_d0[sg], tg_d1[sg],
+                              um, mu, pi_m, best_err, best_h, best_cmask, best_fidx, h);
+            float shared_best = simd_min(best_err);
+            float eps = max(2e-3f, 2e-4f * base);
+            float eps16 = max(0.05f, 0.015f * base);
+            half thresh16 = half(clamp(base - shared_best - eps16, -60000.0f, 60000.0f));
+
+            uint mu_L = mu & 0xFFFFu;
+            uint mu_R = (mu >> 16u) & 0xFFFFu;
+            uint lam_L0 = popcount(mu_L) & 1u;
+            uint lam_Lk = ((popcount(mu_L & 0xAAAAu) & 1u) << 0u)
+                        | ((popcount(mu_L & 0xCCCCu) & 1u) << 1u)
+                        | ((popcount(mu_L & 0xF0F0u) & 1u) << 2u)
+                        | ((popcount(mu_L & 0xFF00u) & 1u) << 3u);
+            uint lam_R0 = popcount(mu_R) & 1u;
+            uint lam_Rj = ((popcount(mu_R & 0xAAAAu) & 1u) << 0u)
+                        | ((popcount(mu_R & 0xCCCCu) & 1u) << 1u)
+                        | ((popcount(mu_R & 0xF0F0u) & 1u) << 2u)
+                        | ((popcount(mu_R & 0xFF00u) & 1u) << 3u);
+
+            half xdh[32];
+            #pragma unroll
+            for (uint i = 0u; i < 32u; ++i) {
+                xdh[i] = half(((um >> i) & 1u) ? -tg_diff[sg][i] : tg_diff[sg][i]);
+            }
+
+            for (uint qt = 0u; qt < 8u; ++qt) {
+                uint qm8 = uint(Q_TOP_MASK8[qt]);
+                half A0h[8], A1h[8], A2h[8], A3h[8];
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) {
+                    half s = ((qm8 >> i) & 1u) ? half(-1.0h) : half(1.0h);
+                    A0h[i] = s * xdh[i];
+                    A1h[i] = s * xdh[i + 8u];
+                    A2h[i] = s * xdh[i + 16u];
+                    A3h[i] = s * xdh[i + 24u];
+                }
+                fht8_f16(A0h); fht8_f16(A1h); fht8_f16(A2h); fht8_f16(A3h);
+
+                half abs0[8], abs1[8], abs2[8], abs3[8];
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) {
+                    abs0[i] = fabs(A0h[i]);
+                    abs1[i] = fabs(A1h[i]);
+                    abs2[i] = fabs(A2h[i]);
+                    abs3[i] = fabs(A3h[i]);
+                }
+
+                uint pass_mask = 0u;
+                #pragma unroll
+                for (uint qx = 0u; qx < 8u; ++qx) {
+                    half L_ub = half(-60000.0h);
+                    half R_ub = half(-60000.0h);
+                    #pragma unroll
+                    for (uint r = 0u; r < 8u; ++r) {
+                        uint rp = r ^ qx;
+                        L_ub = max(L_ub, abs0[r] + abs1[rp]);
+                        R_ub = max(R_ub, abs2[r] + abs3[rp]);
+                    }
+                    if (L_ub + R_ub > thresh16) {
+                        pass_mask |= (1u << qx);
+                    }
+                }
+
+                if (pass_mask != 0u) {
+                    float A0[8], A1[8], A2[8], A3[8];
+                    #pragma unroll
+                    for (uint i = 0u; i < 8u; ++i) {
+                        float s = ((qm8 >> i) & 1u) ? -1.0f : 1.0f;
+                        A0[i] = s * (((um >> i) & 1u) ? -tg_diff[sg][i] : tg_diff[sg][i]);
+                        A1[i] = s * (((um >> (i + 8u)) & 1u) ? -tg_diff[sg][i + 8u] : tg_diff[sg][i + 8u]);
+                        A2[i] = s * (((um >> (i + 16u)) & 1u) ? -tg_diff[sg][i + 16u] : tg_diff[sg][i + 16u]);
+                        A3[i] = s * (((um >> (i + 24u)) & 1u) ? -tg_diff[sg][i + 24u] : tg_diff[sg][i + 24u]);
+                    }
+                    fht8_f32(A0); fht8_f32(A1); fht8_f32(A2); fht8_f32(A3);
+
+                    while (pass_mask != 0u) {
+                        uint qx = ctz(pass_mask);
+                        pass_mask &= (pass_mask - 1u);
+
+                        float FL[16], FR[16];
+                        float L_ub = -INFINITY, R_ub = -INFINITY;
+                        #pragma unroll
+                        for (uint r = 0u; r < 8u; ++r) {
+                            uint rp = r ^ qx;
+                            FL[r]      = A0[r] + A1[rp];
+                            FL[r + 8u] = A0[r] - A1[rp];
+                            FR[r]      = A2[r] + A3[rp];
+                            FR[r + 8u] = A2[r] - A3[rp];
+                            L_ub = max(L_ub, max(fabs(FL[r]), fabs(FL[r + 8u])));
+                            R_ub = max(R_ub, max(fabs(FR[r]), fabs(FR[r + 8u])));
+                        }
+                        if (L_ub + R_ub <= base - shared_best - eps) continue;
+
+                        uint q_base16 = (qm8 | (qm8 << 8u)) ^ uint(Q_X3_MASK16[qx]);
+                        uint pi_mq = pi_m ^ ((popcount(q_base16 & mu_L) ^ popcount(q_base16 & mu_R)) & 1u);
+
+                        float bL0 = -INFINITY, bL1 = -INFINITY;
+                        uint idxL0 = 0u, idxL1 = 0u;
+                        #pragma unroll
+                        for (uint k = 0u; k < 16u; ++k) {
+                            uint pk0 = popcount(k & lam_Lk) & 1u;
+                            uint pk1 = pk0 ^ lam_L0;
+                            float v0 = FL[k], v1 = -v0;
+                            if (pk0 == 0u) { if (v0 > bL0) { bL0 = v0; idxL0 = (k << 1u); } }
+                            else           { if (v0 > bL1) { bL1 = v0; idxL1 = (k << 1u); } }
+                            if (pk1 == 0u) { if (v1 > bL0) { bL0 = v1; idxL0 = (k << 1u) | 1u; } }
+                            else           { if (v1 > bL1) { bL1 = v1; idxL1 = (k << 1u) | 1u; } }
+                        }
+                        float bR0 = -INFINITY, bR1 = -INFINITY;
+                        uint idxR0 = 0u, idxR1 = 0u;
+                        #pragma unroll
+                        for (uint j = 0u; j < 16u; ++j) {
+                            uint pj0 = popcount(j & lam_Rj) & 1u;
+                            uint pj1 = pj0 ^ lam_R0;
+                            float v0 = FR[j], v1 = -v0;
+                            if (pj0 == 0u) { if (v0 > bR0) { bR0 = v0; idxR0 = (j << 1u); } }
+                            else           { if (v0 > bR1) { bR1 = v0; idxR1 = (j << 1u); } }
+                            if (pj1 == 0u) { if (v1 > bR0) { bR0 = v1; idxR0 = (j << 1u) | 1u; } }
+                            else           { if (v1 > bR1) { bR1 = v1; idxR1 = (j << 1u) | 1u; } }
+                        }
+
+                        float zf0 = base - (bL0 + (pi_mq ? bR1 : bR0));
+                        if (zf0 < shared_best + eps) {
+                            uint cL = q_base16 ^ uint(RM14_MASK16[idxL0]);
+                            uint cR = q_base16 ^ uint(RM14_MASK16[pi_mq ? idxR1 : idxR0]);
+                            uint c_mask = cL | (cR << 16u);
+                            float e = compute_exact_e_tg(c_mask ^ um, tg_e0[sg], tg_e1[sg]);
+                            if (e < best_err) {
+                                best_err = e; best_h = h; best_cmask = c_mask; best_fidx = -1;
+                                if (e < shared_best) {
+                                    shared_best = e;
+                                    thresh16 = half(clamp(base - shared_best - eps16, -60000.0f, 60000.0f));
+                                }
+                            }
+                        }
+                        float zf1 = base - (bL1 + (pi_mq ? bR0 : bR1));
+                        if (zf1 < shared_best + eps) {
+                            uint cL = q_base16 ^ uint(RM14_MASK16[idxL1]);
+                            uint cR = q_base16 ^ uint(RM14_MASK16[pi_mq ? idxR0 : idxR1]);
+                            uint c_mask = cL | (cR << 16u);
+                            float e = compute_exact_e_tg(c_mask ^ um, tg_e0[sg], tg_e1[sg]);
+                            if (e < best_err) {
+                                best_err = e; best_h = h; best_cmask = c_mask; best_fidx = -1;
+                                if (e < shared_best) {
+                                    shared_best = e;
+                                    thresh16 = half(clamp(base - shared_best - eps16, -60000.0f, 60000.0f));
+                                }
+                            }
+                        }
+
+                        float one_ub = max(bL0 + (pi_mq ? bR0 : bR1), bL1 + (pi_mq ? bR1 : bR0));
+                        if (base - one_ub + d_lo < shared_best + eps) {
+                            float cut_L = base + d_lo - shared_best - R_ub - eps;
+                            float cut_R = base + d_lo - shared_best - L_ub - eps;
+                            uint fL_idx[32], fR_idx[32];
+                            float fL_val[32], fR_val[32];
+                            uchar fL_par[32], fR_par[32];
+                            uint nL = 0u, nR = 0u;
+                            for (uint k = 0u; k < 16u; ++k) {
+                                uint pk0 = popcount(k & lam_Lk) & 1u;
+                                float v0 = FL[k];
+                                if (v0 > cut_L) { fL_val[nL] = v0; fL_idx[nL] = (k << 1u); fL_par[nL] = uchar(pk0); ++nL; }
+                                if (-v0 > cut_L) { fL_val[nL] = -v0; fL_idx[nL] = (k << 1u) | 1u; fL_par[nL] = uchar(pk0 ^ lam_L0); ++nL; }
+                            }
+                            for (uint j = 0u; j < 16u; ++j) {
+                                uint pj0 = popcount(j & lam_Rj) & 1u;
+                                float v0 = FR[j];
+                                if (v0 > cut_R) { fR_val[nR] = v0; fR_idx[nR] = (j << 1u); fR_par[nR] = uchar(pj0); ++nR; }
+                                if (-v0 > cut_R) { fR_val[nR] = -v0; fR_idx[nR] = (j << 1u) | 1u; fR_par[nR] = uchar(pj0 ^ lam_R0); ++nR; }
+                            }
+                            for (uint a = 0u; a < nL; ++a) {
+                                for (uint b = 0u; b < nR; ++b) {
+                                    if ((uint(fL_par[a]) ^ uint(fR_par[b])) == pi_mq) continue;
+                                    if (base - (fL_val[a] + fR_val[b]) + d_lo >= shared_best + eps) continue;
+                                    uint cL = q_base16 ^ uint(RM14_MASK16[fL_idx[a]]);
+                                    uint cR = q_base16 ^ uint(RM14_MASK16[fR_idx[b]]);
+                                    uint c_mask = cL | (cR << 16u);
+                                    uint b_mask = c_mask ^ um;
+                                    int fidx = -1;
+                                    float e = compute_exact_e_tg(b_mask, tg_e0[sg], tg_e1[sg])
+                                            + compute_dmin_tg(b_mask, tg_d0[sg], tg_d1[sg], fidx);
+                                    if (e < best_err) {
+                                        best_err = e; best_h = h; best_cmask = c_mask; best_fidx = fidx;
+                                        if (e < shared_best) {
+                                            shared_best = e;
+                                            thresh16 = half(clamp(base - shared_best - eps16, -60000.0f, 60000.0f));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                shared_best = simd_min(best_err);
+                thresh16 = half(clamp(base - shared_best - eps16, -60000.0f, 60000.0f));
+            }
+"""
+
+
+def _emit_cvp_32d_block(body_code: str) -> str:
+    """Emit the inner 32D bounded L_5 CVP search for scalar per-lane ``v_my``."""
+    return f"""
+        uchar z0_h[2], z1_h[2];
+        char s0_h[2], s1_h[2];
+        float best_err = INFINITY;
+        uint best_h = 0u;
+        uint best_cmask = 0u;
+        int best_fidx = -1;
+
+        for (uint h = 0u; h < 2u; ++h) {{
+            float y = v_my - float(h);
+            float u0 = 0.25f * y;
+            float u1 = u0 - 0.5f;
+            float z0f = clamp(metal::rint(u0), 0.0f, z_hi);
+            float z1f = clamp(metal::rint(u1), 0.0f, z_hi);
+            float res0 = 4.0f * z0f - y;
+            float res1 = (2.0f + 4.0f * z1f) - y;
+            float e0_my = res0 * res0;
+            float e1_my = res1 * res1;
+
+            float c0_p = (z0f + 1.0f <= z_hi) ? (16.0f + 8.0f * res0) : INFINITY;
+            float c0_m = (z0f - 1.0f >= 0.0f) ? (16.0f - 8.0f * res0) : INFINITY;
+            bool u0_p = (c0_p <= c0_m);
+            float d0_my = u0_p ? c0_p : c0_m;
+
+            float c1_p = (z1f + 1.0f <= z_hi) ? (16.0f + 8.0f * res1) : INFINITY;
+            float c1_m = (z1f - 1.0f >= 0.0f) ? (16.0f - 8.0f * res1) : INFINITY;
+            bool u1_p = (c1_p <= c1_m);
+            float d1_my = u1_p ? c1_p : c1_m;
+
+            uchar z0i = uchar(int(z0f));
+            uchar z1i = uchar(int(z1f));
+            z0_h[h] = z0i;
+            z1_h[h] = z1i;
+            s0_h[h] = u0_p ? char(1) : char(-1);
+            s1_h[h] = u1_p ? char(1) : char(-1);
+
+            tg_diff[sg][lane] = 0.5f * (e1_my - e0_my);
+            tg_e0[sg][lane] = e0_my;
+            tg_e1[sg][lane] = e1_my;
+            tg_d0[sg][lane] = d0_my;
+            tg_d1[sg][lane] = d1_my;
+
+            float base = simd_sum(0.5f * (e0_my + e1_my));
+            float d_lo = simd_min(min(d0_my, d1_my));
+            uint p0_mask = simd_or((z0i & 1u) ? (1u << lane) : 0u);
+            uint p1_mask = simd_or((z1i & 1u) ? (1u << lane) : 0u);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            uint dp_mask = p0_mask ^ p1_mask;
+            uint mu = dp_mask ^ um;
+            uint pi_m = ((popcount(p0_mask) ^ pm_bit ^ popcount(um & dp_mask)) & 1u);
+{body_code}
+        }}
+
+        float g_min_err = simd_min(best_err);
+        uint win_mask = simd_or((best_err == g_min_err) ? (1u << lane) : 0u);
+        uint win_lane = ctz(win_mask);
+        uint wh = simd_shuffle(best_h, win_lane);
+        uint wcm = simd_shuffle(best_cmask, win_lane);
+        int wfidx = simd_shuffle(best_fidx, win_lane);
+
+        uint wbm = wcm ^ U_MASKS[win_lane];
+        uint my_b = (wbm >> lane) & 1u;
+        int my_z = int(my_b ? z1_h[wh] : z0_h[wh]);
+        if (int(lane) == wfidx) {{
+            my_z += int(my_b ? s1_h[wh] : s0_h[wh]);
+        }}
+        float cur_y = float(int(wh) + 2 * int(my_b) + 4 * my_z) + shift_base;
+"""
+
+
+def _get_l5_fused_enc_kernel(
+    *,
+    encoder_mode: str,
+    box_bits: int,
+    apply_fwht64: bool,
+    use_subgain: bool,
+    num_sg: int = 4,
+) -> Any:
+    key = (encoder_mode, box_bits, apply_fwht64, use_subgain, num_sg)
+    kern = _ENC_KERNELS.get(key)
+    if kern is not None:
+        return kern
+
+    body = _ENC_B2_4X2_BODY if encoder_mode == "fast" else _ENC_A2_EXACT_F16_BODY
+    cvp_blk = _emit_cvp_32d_block(body)
+    wpg = L5_FUSED_WORDS_PER_G64[box_bits]
+    fwht_stmt = "fwht64_simd_inreg(w0, w1, lane);" if apply_fwht64 else ""
+
+    if use_subgain:
+        search_blk = f"""
+    uchar win_z[2];
+    uint win_h[2], win_m[2], win_a[2];
+    float win_wy[2], win_yy[2], win_sid[2];
+
+    for (uint vi = 0u; vi < 2u; ++vi) {{
+        float wv = (vi == 0u) ? w0 : w1;
+        float v_ss = simd_sum(wv * wv);
+        float v_rms = metal::sqrt(v_ss * (1.0f / 32.0f)) + 1e-12f;
+        float wn = wv / v_rms;
+
+        float best_v_err = INFINITY;
+        uchar bz = 0u;
+        uint bh = 0u, bm = 0u, bcm = 0u;
+        float bwy = 0.0f, byy = 0.0f, bsid = 0.0f;
+
+        for (uint ai = 0u; ai < n_alphas; ++ai) {{
+            float alpha = alphas[ai];
+            float v_my = wn * alpha - shift_base;
+{cvp_blk}
+            float wy = simd_sum(wv * cur_y);
+            float yy = simd_sum(cur_y * cur_y);
+            float s_opt = (yy > 1e-12f) ? (wy / yy) : 0.0f;
+            float s_h = float(half(clamp(s_opt, -65504.0f, 65504.0f)));
+            float diff_v = wv - s_h * cur_y;
+            float err_v = simd_sum(diff_v * diff_v);
+            if (err_v < best_v_err) {{
+                best_v_err = err_v;
+                bz = uchar(my_z);
+                bh = wh;
+                bm = win_lane;
+                bcm = wcm;
+                bwy = wy;
+                byy = yy;
+                bsid = s_opt;
+            }}
+        }}
+        win_z[vi] = bz;
+        win_h[vi] = bh;
+        win_m[vi] = bm;
+        win_a[vi] = (lane == 0u) ? c_mask_to_rm_msg(bcm) : 0u;
+        win_wy[vi] = bwy;
+        win_yy[vi] = byy;
+        win_sid[vi] = bsid;
+    }}
+
+    float best_g_err = INFINITY;
+    half win_s0 = half(0.0h);
+    uint win_qu = 0u;
+    if (lane == 0u) {{
+        int qc_base = 0;
+        if (win_sid[0] > 1e-12f && win_sid[1] > 1e-12f) {{
+            float lr = metal::log2(win_sid[1] / win_sid[0]);
+            qc_base = clamp(int(metal::rint(lr * 16.0f)), -32, 31);
+        }} else if (win_sid[0] <= 1e-12f && win_sid[1] > 1e-12f) {{
+            qc_base = 31;
+        }} else if (win_sid[0] > 1e-12f && win_sid[1] <= 1e-12f) {{
+            qc_base = -32;
+        }}
+        int cands[4] = {{
+            clamp(qc_base - 1, -32, 31),
+            qc_base,
+            clamp(qc_base + 1, -32, 31),
+            0
+        }};
+        for (uint ci = 0u; ci < 4u; ++ci) {{
+            uint qu = uint(cands[ci] & 63);
+            float r = SUBGAIN_LUT[qu];
+            float num = win_wy[0] + r * win_wy[1];
+            float den = win_yy[0] + (r * r) * win_yy[1];
+            float s0_opt = (den > 1e-12f) ? (num / den) : 0.0f;
+            half s0_h = half(clamp(s0_opt, -65504.0f, 65504.0f));
+            float s0_f = float(s0_h);
+            float err_g = max(0.0f, ww_tot - 2.0f * s0_f * num + (s0_f * s0_f) * den);
+            if (err_g < best_g_err) {{
+                best_g_err = err_g;
+                win_s0 = s0_h;
+                win_qu = qu;
+            }}
+        }}
+    }}
+"""
+    else:
+        search_blk = f"""
+    float g_rms = metal::sqrt(ww_tot * (1.0f / 64.0f)) + 1e-12f;
+    float wn0 = w0 / g_rms;
+    float wn1 = w1 / g_rms;
+
+    float best_g_err = INFINITY;
+    uchar win_z[2] = {{ 0u, 0u }};
+    uint win_h[2] = {{ 0u, 0u }};
+    uint win_m[2] = {{ 0u, 0u }};
+    uint win_cm[2] = {{ 0u, 0u }};
+    half win_s0 = half(0.0h);
+    uint win_qu = 0u;
+
+    for (uint ai = 0u; ai < n_alphas; ++ai) {{
+        float alpha = alphas[ai];
+        uchar cz[2];
+        uint ch[2], cm[2], ccm[2];
+        float cy[2];
+
+        for (uint vi = 0u; vi < 2u; ++vi) {{
+            float v_my = ((vi == 0u) ? wn0 : wn1) * alpha - shift_base;
+{cvp_blk}
+            cz[vi] = uchar(my_z);
+            ch[vi] = wh;
+            cm[vi] = win_lane;
+            ccm[vi] = wcm;
+            cy[vi] = cur_y;
+        }}
+        float num = simd_sum(w0 * cy[0] + w1 * cy[1]);
+        float den = simd_sum(cy[0] * cy[0] + cy[1] * cy[1]);
+        float s_opt = (den > 1e-12f) ? (num / den) : 0.0f;
+        half s_f16 = half(clamp(s_opt, -65504.0f, 65504.0f));
+        float sf = float(s_f16);
+        float d0e = w0 - sf * cy[0];
+        float d1e = w1 - sf * cy[1];
+        float g_err = simd_sum(d0e * d0e + d1e * d1e);
+        if (g_err < best_g_err) {{
+            best_g_err = g_err;
+            win_z[0] = cz[0]; win_z[1] = cz[1];
+            win_h[0] = ch[0]; win_h[1] = ch[1];
+            win_m[0] = cm[0]; win_m[1] = cm[1];
+            win_cm[0] = ccm[0]; win_cm[1] = ccm[1];
+            win_s0 = s_f16;
+        }}
+    }}
+    uint win_a[2];
+    win_a[0] = (lane == 0u) ? c_mask_to_rm_msg(win_cm[0]) : 0u;
+    win_a[1] = (lane == 0u) ? c_mask_to_rm_msg(win_cm[1]) : 0u;
+"""
+
+    if box_bits == 3:
+        extra_planes = ""
+        extra_writes = ""
+    elif box_bits == 4:
+        extra_planes = """
+    uint z0_msb = simd_or(((z0_val & 2u) != 0u) ? (1u << lane) : 0u);
+    uint z1_msb = simd_or(((z1_val & 2u) != 0u) ? (1u << lane) : 0u);
+"""
+        extra_writes = """
+        out_fused[off + 4u] = z0_msb;
+        out_fused[off + 5u] = z1_msb;
+"""
+    else:
+        extra_planes = """
+    uint z0_mid = simd_or(((z0_val & 2u) != 0u) ? (1u << lane) : 0u);
+    uint z1_mid = simd_or(((z1_val & 2u) != 0u) ? (1u << lane) : 0u);
+    uint z0_msb = simd_or(((z0_val & 4u) != 0u) ? (1u << lane) : 0u);
+    uint z1_msb = simd_or(((z1_val & 4u) != 0u) ? (1u << lane) : 0u);
+"""
+        extra_writes = """
+        out_fused[off + 4u] = z0_mid;
+        out_fused[off + 5u] = z1_mid;
+        out_fused[off + 6u] = z0_msb;
+        out_fused[off + 7u] = z1_msb;
+"""
+
+    src = f"""
+    constexpr uint NUM_SG = {num_sg}u;
+    threadgroup float tg_diff[NUM_SG][32];
+    threadgroup float tg_e0[NUM_SG][32];
+    threadgroup float tg_e1[NUM_SG][32];
+    threadgroup float tg_d0[NUM_SG][32];
+    threadgroup float tg_d1[NUM_SG][32];
+
+    uint n_groups = params[0];
+    float z_hi = float(params[1]);
+    float shift_base = as_type<float>(params[2]);
+    uint n_alphas = params[3];
+
+    uint tid = thread_position_in_grid.x;
+    uint g = tid >> 5u;
+    uint lane = thread_position_in_threadgroup.x & 31u;
+    uint sg = thread_position_in_threadgroup.x >> 5u;
+    if (g >= n_groups) return;
+
+    float w0 = float(w_in[(size_t)g * 64u + lane]);
+    float w1 = float(w_in[(size_t)g * 64u + 32u + lane]);
+    {fwht_stmt}
+    float ww_tot = simd_sum(w0 * w0 + w1 * w1);
+
+    uint um = U_MASKS[lane];
+    uint pm_bit = (P_BITS_MASK >> lane) & 1u;
+{search_blk}
+
+    uint z0_val = uint(win_z[0]);
+    uint z1_val = uint(win_z[1]);
+    uint z0_lsb_31 = simd_or(((z0_val & 1u) != 0u && lane < 31u) ? (1u << lane) : 0u);
+    uint z1_lsb_31 = simd_or(((z1_val & 1u) != 0u && lane < 31u) ? (1u << lane) : 0u);
+{extra_planes}
+    if (lane == 0u) {{
+        uint w0_o = z0_lsb_31 | ((win_h[0] & 1u) << 31u);
+        uint w1_o = z1_lsb_31 | ((win_h[1] & 1u) << 31u);
+        uint w2_o = (win_a[0] & 0xFFFFu) | ((win_a[1] & 0xFFFFu) << 16u);
+        uint w3_o = uint(as_type<ushort>(win_s0))
+                  | ((win_m[0] & 31u) << 16u)
+                  | ((win_m[1] & 31u) << 21u)
+                  | ((win_qu & 63u) << 26u);
+        size_t off = (size_t)g * {wpg}u;
+        out_fused[off + 0u] = w0_o;
+        out_fused[off + 1u] = w1_o;
+        out_fused[off + 2u] = w2_o;
+        out_fused[off + 3u] = w3_o;
+{extra_writes}
+        stats[(size_t)g * 2u + 0u] = ww_tot;
+        stats[(size_t)g * 2u + 1u] = best_g_err;
+    }}
+"""
+    tag = f"l5_enc_{encoder_mode}_r{box_bits}_fwht{int(apply_fwht64)}_sub{int(use_subgain)}_sg{num_sg}"
+    kern = mx.fast.metal_kernel(
+        name=tag,
+        input_names=["w_in", "alphas", "params"],
+        output_names=["out_fused", "stats"],
+        source=src,
+        header=_build_enc_metal_header(),
+        ensure_row_contiguous=True,
+    )
+    _ENC_KERNELS[key] = kern
+    return kern
+
+
+@dataclass(frozen=True)
+class L5QuantLayerStats:
+    """Quantization distortion, bitrate, and timing metrics for a fused-g64 ``L_5`` layer."""
+
+    sig_sq: float
+    err_sq: float
+    sqnr_db: float
+    effective_bpw: float
+    transform_sec: float
+    quant_sec: float
+
+
+def _quantize_l5_gpu_chunk(
+    w_2d: mx.array,
+    *,
+    box_bits: int,
+    encoder_mode: str,
+    input_transform: str,
+    rht_sign_bits: mx.array | None,
+    rht_seed: int,
+    rht_block_size: int,
+    use_subgain: bool,
+    symmetric: bool,
+    alpha_grid: tuple[float, ...],
+    return_stats: bool,
+) -> tuple[mx.array, float, float, float, float]:
+    n_rows, k_dim = int(w_2d.shape[0]), int(w_2d.shape[1])
+    num_groups_per_row = k_dim // L5_GROUP_SIZE
+    total_groups = n_rows * num_groups_per_row
+    wpg = L5_FUSED_WORDS_PER_G64[box_bits]
+
+    t0 = time.perf_counter()
+    if input_transform == "rht4096":
+        w_in = rht4096_metal(
+            w_2d,
+            sign_bits=rht_sign_bits,
+            seed=rht_seed,
+            block_size=rht_block_size,
+            out_dtype=mx.float32,  # guard: allow-fp32
+        )
+        apply_fwht64 = False
+    elif input_transform == "fwht64":
+        w_in = w_2d
+        apply_fwht64 = True
+    else:
+        w_in = w_2d
+        apply_fwht64 = False
+    t1 = time.perf_counter()
+
+    z_max = (1 << (box_bits - 2)) - 1
+    shift0, _ = _shift_constants(box_bits, symmetric)
+    shift_bits = struct.unpack("I", struct.pack("f", float(shift0)))[0]
+    alphas_mx = _get_alphas_mx(alpha_grid)
+    params_mx = _get_u32_params(total_groups, z_max, shift_bits, len(alpha_grid))
+
+    num_sg = 4
+    tg = num_sg * 32
+    grid_x = ((total_groups * 32 + tg - 1) // tg) * tg
+    kern = _get_l5_fused_enc_kernel(
+        encoder_mode=encoder_mode,
+        box_bits=box_bits,
+        apply_fwht64=apply_fwht64,
+        use_subgain=use_subgain,
+        num_sg=num_sg,
+    )
+    out_fused, stats = kern(  # guard: allow-fp32
+        inputs=[w_in.reshape(total_groups, L5_GROUP_SIZE), alphas_mx, params_mx],
+        template=[("T", w_in.dtype)],
+        grid=(grid_x, 1, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(n_rows, num_groups_per_row * wpg), (total_groups, 2)],
+        output_dtypes=[mx.uint32, mx.float32],  # guard: allow-fp32
+    )
+    if not return_stats:
+        mx.eval(out_fused)  # guard: allow-eval
+        t2 = time.perf_counter()
+        return out_fused, 0.0, 0.0, t1 - t0, t2 - t1
+
+    sig_sum = mx.sum(stats[:, 0])
+    err_sum = mx.sum(stats[:, 1])
+    mx.eval(out_fused, sig_sum, err_sum)  # guard: allow-eval
+    t2 = time.perf_counter()
+    return out_fused, float(sig_sum.item()), float(err_sum.item()), t1 - t0, t2 - t1
+
+
+def quantize_l5_layer_weights(
+    w: mx.array | np.ndarray,
+    *,
+    box_bits: int = DEFAULT_L5_BOX_BITS,
+    encoder_mode: str = "fast",
+    input_transform: str = "fwht64",
+    rht_sign_bits: mx.array | None = None,
+    rht_seed: int = DEFAULT_L5_RHT_SEED,
+    rht_block_size: int = DEFAULT_L5_RHT_BLOCK_SIZE,
+    use_subgain: bool = True,
+    symmetric: bool = True,
+    alpha_grid: tuple[float, ...] | None = None,
+    chunk_rows: int = 8192,
+    return_stats: bool = False,
+) -> mx.array | tuple[mx.array, L5QuantLayerStats]:
+    """Quantize 2D ``(N, K)`` or 3D ``(E, N, K)`` weights into bit-planed fused-g64 ``L_5`` ``uint32``.
+
+    Defaults to the promoted production configuration:
+      - ``box_bits=4`` (``3.000 bpw`` exact; ``box_bits=5`` gives ``4.000 bpw`` exact),
+      - ``encoder_mode="fast"`` (``B2_4x2`` Plotkin-Dumer ``L=8``, ``<= 0.0001 dB`` loss vs exact CVP),
+      - ``use_subgain=True`` (mandatory zero-byte 6-bit relative log-ratio sub-gain),
+      - ``input_transform="fwht64"`` (opt into ``"rht4096"`` on correlated ``o_proj``/``gdn.out`` layers).
+    """
+    r = _validate_box_bits(box_bits)
+    enc_mode = _validate_encoder_mode(encoder_mode)
+    in_tf = _validate_input_transform(input_transform)
+
+    w_mx = w if isinstance(w, mx.array) else mx.array(w)
+    if w_mx.ndim not in (2, 3):
+        raise ValueError(f"Expected 2D (N, K) or 3D (E, N, K) weight tensor, got shape {w_mx.shape}")
+    orig_prefix = tuple(int(d) for d in w_mx.shape[:-1])
+    k_dim = int(w_mx.shape[-1])
+    if k_dim % L5_GROUP_SIZE != 0:
+        raise ValueError(f"K={k_dim} must be divisible by {L5_GROUP_SIZE}")
+    if in_tf == "rht4096" and k_dim % int(rht_block_size) != 0:
+        raise ValueError(f"K={k_dim} must be divisible by rht_block_size={rht_block_size}")
+
+    eff_grid = (
+        _default_alpha_grid(r)
+        if alpha_grid is None
+        else tuple(float(a) for a in alpha_grid)
+    )
+    wpg = L5_FUSED_WORDS_PER_G64[r]
+    out_words = (k_dim // L5_GROUP_SIZE) * wpg
+    out_shape = (*orig_prefix, out_words)
+    n_rows = int(math.prod(orig_prefix))
+    if n_rows == 0:
+        empty = mx.zeros(out_shape, dtype=mx.uint32)
+        if not return_stats:
+            return empty
+        return empty, L5QuantLayerStats(0.0, 0.0, 0.0, L5_FUSED_BPW[r], 0.0, 0.0)
+
+    w_2d = w_mx.reshape(n_rows, k_dim)
+    eff_sb = (
+        make_rht_sign_bits(rht_block_size, seed=rht_seed)
+        if (in_tf == "rht4096" and rht_sign_bits is None)
+        else rht_sign_bits
+    )
+
+    if _metal_active():
+        if chunk_rows <= 0 or chunk_rows >= n_rows:
+            fused_2d, sig_v, err_v, tf_s, q_s = _quantize_l5_gpu_chunk(
+                w_2d,
+                box_bits=r,
+                encoder_mode=enc_mode,
+                input_transform=in_tf,
+                rht_sign_bits=eff_sb,
+                rht_seed=rht_seed,
+                rht_block_size=rht_block_size,
+                use_subgain=use_subgain,
+                symmetric=symmetric,
+                alpha_grid=eff_grid,
+                return_stats=return_stats,
+            )
+            fused = fused_2d.reshape(out_shape)
+        else:
+            parts: list[mx.array] = []
+            sig_v = 0.0
+            err_v = 0.0
+            tf_s = 0.0
+            q_s = 0.0
+            for r0 in range(0, n_rows, chunk_rows):
+                r1 = min(n_rows, r0 + chunk_rows)
+                f_p, s_p, e_p, t_p, q_p = _quantize_l5_gpu_chunk(
+                    w_2d[r0:r1],
+                    box_bits=r,
+                    encoder_mode=enc_mode,
+                    input_transform=in_tf,
+                    rht_sign_bits=eff_sb,
+                    rht_seed=rht_seed,
+                    rht_block_size=rht_block_size,
+                    use_subgain=use_subgain,
+                    symmetric=symmetric,
+                    alpha_grid=eff_grid,
+                    return_stats=return_stats,
+                )
+                parts.append(f_p)
+                sig_v += s_p
+                err_v += e_p
+                tf_s += t_p
+                q_s += q_p
+            fused = mx.concatenate(parts, axis=0).reshape(out_shape)
+            mx.eval(fused)  # guard: allow-eval
+
+        if not return_stats:
+            return fused
+        sqnr = 10.0 * math.log10(sig_v / max(err_v, 1e-30))
+        return fused, L5QuantLayerStats(
+            sig_sq=sig_v,
+            err_sq=err_v,
+            sqnr_db=sqnr,
+            effective_bpw=L5_FUSED_BPW[r],
+            transform_sec=tf_s,
+            quant_sec=q_s,
+        )
+
+    # Pure-CPU fallback (zero Metal GPU execution)
+    t0 = time.perf_counter()
+    if in_tf == "fwht64":
+        w_rot = fwht64_metal(w_2d, out_dtype=mx.float32)  # guard: allow-fp32
+        mx.eval(w_rot)  # guard: allow-eval
+        w_np = np.asarray(w_rot, dtype=np.float32)
+    elif in_tf == "rht4096":
+        w_rot = rht4096_metal(
+            w_2d,
+            sign_bits=eff_sb,
+            seed=rht_seed,
+            block_size=rht_block_size,
+            out_dtype=mx.float32,  # guard: allow-fp32
+        )
+        mx.eval(w_rot)  # guard: allow-eval
+        w_np = np.asarray(w_rot, dtype=np.float32)
+    else:
+        w_f32 = w_2d.astype(mx.float32)  # guard: allow-fp32
+        mx.eval(w_f32)  # guard: allow-eval
+        w_np = np.asarray(w_f32, dtype=np.float32)
+    t1 = time.perf_counter()
+
+    fused_np = quantize_l5_fused_g64_np(
+        w_np,
+        box_bits=r,
+        symmetric=symmetric,
+        alpha_grid=eff_grid,
+        fwht_block=0,
+        use_subgain=use_subgain,
+        mode=enc_mode,
+    )
+    fused_mx = mx.array(fused_np, dtype=mx.uint32).reshape(out_shape)
+    mx.eval(fused_mx)  # guard: allow-eval
+    t2 = time.perf_counter()
+    if not return_stats:
+        return fused_mx
+
+    deq = dequantize_l5_fused_g64_np(
+        fused_np, box_bits=r, symmetric=symmetric, use_subgain=use_subgain
+    )
+    sig_val = float(np.sum(w_np.astype(np.float64) ** 2))
+    err_val = float(np.sum((w_np.astype(np.float64) - deq.astype(np.float64)) ** 2))
+    sqnr = 10.0 * math.log10(sig_val / max(err_val, 1e-30))
+    return fused_mx, L5QuantLayerStats(
+        sig_sq=sig_val,
+        err_sq=err_val,
+        sqnr_db=sqnr,
+        effective_bpw=L5_FUSED_BPW[r],
+        transform_sec=t1 - t0,
+        quant_sec=t2 - t1,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. Zero-TG-SRAM Pure-FP32 `B_sep` QMV Decode Kernel (`gather_qmm_l5`)
+# ---------------------------------------------------------------------------
+
+
+def _build_decode_header() -> str:
+    global _DECODE_HEADER_CACHE
+    if _DECODE_HEADER_CACHE is not None:
+        return _DECODE_HEADER_CACHE
+    const_tables = _l5_const_tables_metal_snippet()
+    _DECODE_HEADER_CACHE = f"""
+#include <metal_stdlib>
+using namespace metal;
+{const_tables}
+
+inline float4 load_x4(const device half* p) {{
+    return float4(float(p[0]), float(p[1]), float(p[2]), float(p[3]));
+}}
+
+inline float4 load_x4(const device bfloat16_t* p) {{
+    uint2 raw = *(const device uint2*)p;
+    return float4(
+        as_type<float>(raw.x << 16),
+        as_type<float>(raw.x & 0xFFFF0000u),
+        as_type<float>(raw.y << 16),
+        as_type<float>(raw.y & 0xFFFF0000u)
+    );
+}}
+
+inline float4 load_x4(const device float* p) {{
+    return *(const device float4*)p;
+}}
+
+inline float dot4_select_f4(uint nib, float4 xv) {{
+    float a = ((nib & 1u) ? xv.x : 0.0f) + ((nib & 2u) ? xv.y : 0.0f);
+    float b = ((nib & 4u) ? xv.z : 0.0f) + ((nib & 8u) ? xv.w : 0.0f);
+    return a + b;
+}}
+"""
+    return _DECODE_HEADER_CACHE
+
+
+def _emit_load_g64(box_bits: int, r: int, ptr_expr: str) -> str:
+    if box_bits == 3:
+        return (
+            f"        uint4 q_{r} = *(const device uint4*)({ptr_expr});\n"
+            f"        uint w0_{r} = q_{r}.x, w1_{r} = q_{r}.y, w2_{r} = q_{r}.z, w3_{r} = q_{r}.w;\n"
+        )
+    if box_bits == 4:
+        return (
+            f"        const device uint2* p2_{r} = (const device uint2*)({ptr_expr});\n"
+            f"        uint2 qa_{r} = p2_{r}[0], qb_{r} = p2_{r}[1], qc_{r} = p2_{r}[2];\n"
+            f"        uint w0_{r} = qa_{r}.x, w1_{r} = qa_{r}.y, w2_{r} = qb_{r}.x, w3_{r} = qb_{r}.y;\n"
+            f"        uint z0m_{r} = qc_{r}.x, z1m_{r} = qc_{r}.y;\n"
+        )
+    return (
+        f"        const device uint4* p4_{r} = (const device uint4*)({ptr_expr});\n"
+        f"        uint4 qa_{r} = p4_{r}[0], qb_{r} = p4_{r}[1];\n"
+        f"        uint w0_{r} = qa_{r}.x, w1_{r} = qa_{r}.y, w2_{r} = qa_{r}.z, w3_{r} = qa_{r}.w;\n"
+        f"        uint z0mid_{r} = qb_{r}.x, z1mid_{r} = qb_{r}.y, z0m_{r} = qb_{r}.z, z1m_{r} = qb_{r}.w;\n"
+    )
+
+
+def _emit_reduce_klanes(k_lanes: int, rn: int, prefix: str = "acc") -> str:
+    if k_lanes == 1:
+        return ""
+    if k_lanes == 32:
+        return "\n".join(f"    {prefix}{r} = simd_sum({prefix}{r});" for r in range(rn))
+    lines: list[str] = []
+    step = k_lanes >> 1
+    while step >= 1:
+        for r in range(rn):
+            lines.append(f"    {prefix}{r} += simd_shuffle_xor({prefix}{r}, {step});")
+        step >>= 1
+    return "\n".join(lines)
+
+
+def _emit_b_sep_half(box_bits: int, half_idx: int, rn: int, use_subgain: bool) -> str:
+    lines = [f"        {{ // half {half_idx}"]
+    for r in range(rn):
+        w0 = f"w{half_idx}_{r}"
+        w2 = f"w2_{r}"
+        w3 = f"w3_{r}"
+        a_expr = f"({w2} & 0xFFFFu)" if half_idx == 0 else f"({w2} >> 16)"
+        m_expr = f"(({w3} >> 16) & 31u)" if half_idx == 0 else f"(({w3} >> 21) & 31u)"
+        lines.append(f"            uint b_{r}, z0_{r};")
+        lines.append(f"            recover_l5_const({a_expr}, {m_expr}, ({w0} & 0x7FFFFFFFu), b_{r}, z0_{r});")
+        lines.append(f"            float db_{r} = 0.0f, dz0_{r} = 0.0f;")
+        if box_bits == 4:
+            lines.append(f"            float dz1_{r} = 0.0f;")
+        elif box_bits == 5:
+            lines.append(f"            float dz1_{r} = 0.0f, dz2_{r} = 0.0f;")
+
+    lines.append("            float xsum = 0.0f;")
+    lines.append(f"            const device T* x_half = x_grp + {half_idx * 32}u;")
+    lines.append("            #pragma unroll")
+    lines.append("            for (uint ch = 0u; ch < 8u; ++ch) {")
+    lines.append("                float4 xv = load_x4(x_half + (ch << 2));")
+    lines.append("                xsum += (xv.x + xv.y) + (xv.z + xv.w);")
+    lines.append("                uint sh = ch << 2;")
+    for r in range(rn):
+        lines.append(f"                db_{r}  += dot4_select_f4(b_{r} >> sh, xv);")
+        lines.append(f"                dz0_{r} += dot4_select_f4(z0_{r} >> sh, xv);")
+        if box_bits == 4:
+            lines.append(f"                dz1_{r} += dot4_select_f4(z{half_idx}m_{r} >> sh, xv);")
+        elif box_bits == 5:
+            lines.append(f"                dz1_{r} += dot4_select_f4(z{half_idx}mid_{r} >> sh, xv);")
+            lines.append(f"                dz2_{r} += dot4_select_f4(z{half_idx}m_{r} >> sh, xv);")
+    lines.append("            }")
+
+    for r in range(rn):
+        h_var = f"(w{half_idx}_{r} >> 31)"
+        lines.append(f"            float dv_{r} = fma({h_var} ? SHIFT1 : SHIFT0, xsum, fma(2.0f, db_{r}, 4.0f * dz0_{r}));")
+        if box_bits == 4:
+            lines.append(f"            dv_{r} = fma(8.0f, dz1_{r}, dv_{r});")
+        elif box_bits == 5:
+            lines.append(f"            dv_{r} = fma(8.0f, dz1_{r}, fma(16.0f, dz2_{r}, dv_{r}));")
+        if half_idx == 0 or not use_subgain:
+            lines.append(f"            acc{r} = fma(dv_{r}, sc_{r}, acc{r});")
+        else:
+            lines.append(f"            acc{r} = fma(dv_{r}, sc_{r} * SUBGAIN_LUT[w3_{r} >> 26], acc{r});")
+    lines.append("        }")
+    return "\n".join(lines)
+
+
+def _bsep_config(box_bits: int, k_dim: int) -> tuple[int, int, int]:
+    """Return optimal ``(k_lanes, rn, tg_simds)`` for Apple Silicon zero-spill ``B_sep`` QMV."""
+    if box_bits == 3:
+        return _select_k_lanes(k_dim, max_k_lanes=16), 4, 4
+    if box_bits == 4:
+        return _select_k_lanes(k_dim, max_k_lanes=32), 2, 4
+    return _select_k_lanes(k_dim, max_k_lanes=32), 1, 4
+
+
+def _get_l5_b_sep_kernel(
+    *,
+    box_bits: int,
+    k_lanes: int,
+    rn: int,
+    tg_simds: int,
+    symmetric: bool,
+    use_subgain: bool,
+) -> Any:
+    key = (box_bits, k_lanes, rn, tg_simds, symmetric, use_subgain)
+    kern = _BSEP_KERNELS.get(key)
+    if kern is not None:
+        return kern
+
+    subs_per_simd = 32 // k_lanes
+    k_lanes_shift = int(math.log2(k_lanes))
+    wpg = L5_FUSED_WORDS_PER_G64[box_bits]
+    shift0, shift1 = _shift_constants(box_bits, symmetric)
+
+    row_decls = "\n".join(f"    uint r{r}_idx = min(row0 + {r}u, N - 1u);" for r in range(rn))
+    acc_decls = "    float " + ", ".join(f"acc{r} = 0.0f" for r in range(rn)) + ";"
+    load_lines = "\n".join(
+        _emit_load_g64(box_bits, r, f"w_exp + ((size_t)r{r}_idx * num_groups + g_clamped) * {wpg}u")
+        for r in range(rn)
+    )
+    sc_decls = "\n".join(
+        f"        float sc_{r} = float(as_type<half>(ushort(w3_{r}))) * g_mask;"
+        for r in range(rn)
+    )
+    reduce_code = _emit_reduce_klanes(k_lanes, rn)
+    store_lines = "\n".join(
+        f"        if (row0 + {r}u < N) y_ptr[row0 + {r}u] = static_cast<T>(acc{r});"
+        for r in range(rn)
+    )
+
+    src = f"""
+    constexpr uint K_LANES = {k_lanes}u;
+    constexpr uint SUBS_PER_SIMD = {subs_per_simd}u;
+    constexpr uint RN = {rn}u;
+    constexpr float SHIFT0 = {shift0:.6f}f;
+    constexpr float SHIFT1 = {shift1:.6f}f;
+
+    uint N = params[0];
+    uint K = params[1];
+    uint M_tasks = params[2];
+
+    uint task_idx = threadgroup_position_in_grid.y;
+    if (task_idx >= M_tasks) return;
+
+    uint tid_in_tg = thread_position_in_threadgroup.x;
+    uint simd_id = tid_in_tg >> 5;
+    uint lane = thread_index_in_simdgroup;
+    uint lane_k = lane & (K_LANES - 1u);
+    uint sub_in_simd = lane >> {k_lanes_shift}u;
+
+    uint row_block = (threadgroup_position_in_grid.x * {tg_simds}u + simd_id) * SUBS_PER_SIMD + sub_in_simd;
+    uint row0 = row_block * RN;
+    if (row0 >= N) return;
+{row_decls}
+
+    uint tok = lhs_indices[task_idx];
+    uint exp = rhs_indices[task_idx];
+    uint num_groups = K >> 6;
+
+    const device uint* w_exp = fused + (size_t)exp * ((size_t)N * num_groups * {wpg}u);
+    const device T* x_ptr = x + (size_t)tok * K;
+{acc_decls}
+
+    for (uint g_base = 0u; g_base < num_groups; g_base += K_LANES) {{
+        uint g = g_base + lane_k;
+        bool g_valid = (g < num_groups);
+        uint g_clamped = g_valid ? g : 0u;
+        float g_mask = g_valid ? 1.0f : 0.0f;
+        const device T* x_grp = x_ptr + (size_t)g_clamped * 64u;
+{load_lines}
+{sc_decls}
+{_emit_b_sep_half(box_bits, 0, rn, use_subgain)}
+{_emit_b_sep_half(box_bits, 1, rn, use_subgain)}
+    }}
+
+{reduce_code}
+
+    if (lane_k == 0u) {{
+        device T* y_ptr = out + (size_t)task_idx * N;
+{store_lines}
+    }}
+"""
+    tag = f"l5_bsep_r{box_bits}_kl{k_lanes}_rn{rn}_sg{tg_simds}_sym{int(symmetric)}_sub{int(use_subgain)}"
+    kern = mx.fast.metal_kernel(
+        name=tag,
+        input_names=["x", "fused", "lhs_indices", "rhs_indices", "params"],
+        output_names=["out"],
+        source=src,
+        header=_build_decode_header(),
+        ensure_row_contiguous=True,
+    )
+    _BSEP_KERNELS[key] = kern
+    return kern
+
+
+def _get_l5_b_sep_mt_kernel(
+    *,
+    bm: int,
+    box_bits: int,
+    k_lanes: int,
+    rn: int,
+    tg_simds: int,
+    symmetric: bool,
+    use_subgain: bool,
+) -> Any:
+    """Zero-TG-SRAM multi-token register-tiled ``B_sep`` kernel for small-batch dense (``M=2``)."""
+    key = (bm, box_bits, k_lanes, rn, tg_simds, symmetric, use_subgain)
+    kern = _BSEP_MT_KERNELS.get(key)
+    if kern is not None:
+        return kern
+
+    subs_per_simd = 32 // k_lanes
+    k_lanes_shift = int(math.log2(k_lanes))
+    wpg = L5_FUSED_WORDS_PER_G64[box_bits]
+    shift0, shift1 = _shift_constants(box_bits, symmetric)
+
+    row_decls = "\n".join(f"    uint r{r}_idx = min(row0 + {r}u, N - 1u);" for r in range(rn))
+    acc_decls = "\n".join(
+        "    float " + ", ".join(f"acc_{r}_{m} = 0.0f" for m in range(bm)) + ";"
+        for r in range(rn)
+    )
+    xptr_decls = "\n".join(
+        f"    const device T* xp_{m} = x + (size_t)min(t_start + {m}u, M - 1u) * K;"
+        for m in range(bm)
+    )
+    load_lines = "\n".join(
+        _emit_load_g64(box_bits, r, f"fused + ((size_t)r{r}_idx * num_groups + g_clamped) * {wpg}u")
+        for r in range(rn)
+    )
+    sc_decls = "\n".join(
+        f"        float sc_{r} = float(as_type<half>(ushort(w3_{r}))) * g_mask;"
+        for r in range(rn)
+    )
+
+    def _emit_mt_half(half_idx: int) -> str:
+        lines = [f"        {{ // mt half {half_idx}"]
+        for r in range(rn):
+            w0 = f"w{half_idx}_{r}"
+            a_expr = f"(w2_{r} & 0xFFFFu)" if half_idx == 0 else f"(w2_{r} >> 16)"
+            m_expr = f"((w3_{r} >> 16) & 31u)" if half_idx == 0 else f"((w3_{r} >> 21) & 31u)"
+            lines.append(f"            uint b_{r}, z0_{r};")
+            lines.append(f"            recover_l5_const({a_expr}, {m_expr}, ({w0} & 0x7FFFFFFFu), b_{r}, z0_{r});")
+            if half_idx == 1 and use_subgain:
+                lines.append(f"            float sce_{r} = sc_{r} * SUBGAIN_LUT[w3_{r} >> 26];")
+            else:
+                lines.append(f"            float sce_{r} = sc_{r};")
+            lines.append(f"            float base_{r} = (({w0} >> 31) ? SHIFT1 : SHIFT0) * sce_{r};")
+            lines.append(f"            float s2_{r} = 2.0f * sce_{r}, s4_{r} = 4.0f * sce_{r};")
+            if box_bits >= 4:
+                lines.append(f"            float s8_{r} = 8.0f * sce_{r};")
+            if box_bits == 5:
+                lines.append(f"            float s16_{r} = 16.0f * sce_{r};")
+        lines.append("            #pragma unroll")
+        lines.append("            for (uint ch = 0u; ch < 8u; ++ch) {")
+        lines.append("                uint sh = ch << 2;")
+        for r in range(rn):
+            lines.append(f"                uint b4_{r} = b_{r} >> sh, z04_{r} = z0_{r} >> sh;")
+            lines.append(f"                float4 w4_{r} = float4(base_{r});")
+            lines.append(
+                f"                w4_{r} += select(float4(0.0f), float4(s2_{r}), "
+                f"bool4(b4_{r} & 1u, b4_{r} & 2u, b4_{r} & 4u, b4_{r} & 8u));"
+            )
+            lines.append(
+                f"                w4_{r} += select(float4(0.0f), float4(s4_{r}), "
+                f"bool4(z04_{r} & 1u, z04_{r} & 2u, z04_{r} & 4u, z04_{r} & 8u));"
+            )
+            if box_bits == 4:
+                lines.append(f"                uint z14_{r} = z{half_idx}m_{r} >> sh;")
+                lines.append(
+                    f"                w4_{r} += select(float4(0.0f), float4(s8_{r}), "
+                    f"bool4(z14_{r} & 1u, z14_{r} & 2u, z14_{r} & 4u, z14_{r} & 8u));"
+                )
+            elif box_bits == 5:
+                lines.append(f"                uint z14_{r} = z{half_idx}mid_{r} >> sh, z24_{r} = z{half_idx}m_{r} >> sh;")
+                lines.append(
+                    f"                w4_{r} += select(float4(0.0f), float4(s8_{r}), "
+                    f"bool4(z14_{r} & 1u, z14_{r} & 2u, z14_{r} & 4u, z14_{r} & 8u));"
+                )
+                lines.append(
+                    f"                w4_{r} += select(float4(0.0f), float4(s16_{r}), "
+                    f"bool4(z24_{r} & 1u, z24_{r} & 2u, z24_{r} & 4u, z24_{r} & 8u));"
+                )
+        for m in range(bm):
+            lines.append(f"                if ({m}u < t_len) {{")
+            lines.append(f"                    float4 xv = load_x4(xp_{m} + (size_t)g_clamped * 64u + {half_idx * 32}u + sh);")
+            for r in range(rn):
+                lines.append(f"                    acc_{r}_{m} += dot(w4_{r}, xv);")
+            lines.append("                }")
+        lines.append("            }")
+        lines.append("        }")
+        return "\n".join(lines)
+
+    reduce_lines: list[str] = []
+    if k_lanes == 32:
+        for r in range(rn):
+            for m in range(bm):
+                reduce_lines.append(f"    acc_{r}_{m} = simd_sum(acc_{r}_{m});")
+    elif k_lanes > 1:
+        step = k_lanes >> 1
+        while step >= 1:
+            for r in range(rn):
+                for m in range(bm):
+                    reduce_lines.append(f"    acc_{r}_{m} += simd_shuffle_xor(acc_{r}_{m}, {step});")
+            step >>= 1
+
+    store_lines: list[str] = []
+    for m in range(bm):
+        store_lines.append(f"        if ({m}u < t_len) {{")
+        store_lines.append(f"            device T* y_ptr = out + (size_t)(t_start + {m}u) * N;")
+        for r in range(rn):
+            store_lines.append(f"            if (row0 + {r}u < N) y_ptr[row0 + {r}u] = static_cast<T>(acc_{r}_{m});")
+        store_lines.append("        }")
+
+    src = f"""
+    constexpr uint K_LANES = {k_lanes}u;
+    constexpr uint SUBS_PER_SIMD = {subs_per_simd}u;
+    constexpr uint RN = {rn}u;
+    constexpr uint BM = {bm}u;
+    constexpr float SHIFT0 = {shift0:.6f}f;
+    constexpr float SHIFT1 = {shift1:.6f}f;
+
+    uint N = params[0];
+    uint K = params[1];
+    uint M = params[2];
+
+    uint t_start = threadgroup_position_in_grid.y * BM;
+    if (t_start >= M) return;
+    uint t_len = min(BM, M - t_start);
+
+    uint tid_in_tg = thread_position_in_threadgroup.x;
+    uint simd_id = tid_in_tg >> 5;
+    uint lane = thread_index_in_simdgroup;
+    uint lane_k = lane & (K_LANES - 1u);
+    uint sub_in_simd = lane >> {k_lanes_shift}u;
+
+    uint row_block = (threadgroup_position_in_grid.x * {tg_simds}u + simd_id) * SUBS_PER_SIMD + sub_in_simd;
+    uint row0 = row_block * RN;
+    if (row0 >= N) return;
+{row_decls}
+
+    uint num_groups = K >> 6;
+{xptr_decls}
+{acc_decls}
+
+    for (uint g_base = 0u; g_base < num_groups; g_base += K_LANES) {{
+        uint g = g_base + lane_k;
+        bool g_valid = (g < num_groups);
+        uint g_clamped = g_valid ? g : 0u;
+        float g_mask = g_valid ? 1.0f : 0.0f;
+{load_lines}
+{sc_decls}
+{_emit_mt_half(0)}
+{_emit_mt_half(1)}
+    }}
+
+{chr(10).join(reduce_lines)}
+
+    if (lane_k == 0u) {{
+{chr(10).join(store_lines)}
+    }}
+"""
+    tag = f"l5_bsep_mt_bm{bm}_r{box_bits}_kl{k_lanes}_rn{rn}_sg{tg_simds}_sym{int(symmetric)}_sub{int(use_subgain)}"
+    kern = mx.fast.metal_kernel(
+        name=tag,
+        input_names=["x", "fused", "params"],
+        output_names=["out"],
+        source=src,
+        header=_build_decode_header(),
+        ensure_row_contiguous=True,
+    )
+    _BSEP_MT_KERNELS[key] = kern
+    return kern
+
+
+def _gather_qmm_l5_cpu(
+    x_2d: mx.array,
+    fused: mx.array,
+    lhs_flat: mx.array | None,
+    rhs_flat: mx.array,
+    *,
+    box_bits: int,
+    symmetric: bool,
+    use_subgain: bool,
+) -> mx.array:
+    x_f32 = x_2d.astype(mx.float32)  # guard: allow-fp32
+    mx.eval(x_f32, fused, rhs_flat)  # guard: allow-eval
+    x_np = np.asarray(x_f32, dtype=np.float32)
+    rhs_np = np.asarray(rhs_flat, dtype=np.int64)
+    if lhs_flat is not None:
+        mx.eval(lhs_flat)  # guard: allow-eval
+        lhs_np = np.asarray(lhs_flat, dtype=np.int64)
+    else:
+        lhs_np = np.arange(rhs_np.shape[0], dtype=np.int64)
+    f_np = np.asarray(fused, dtype=np.uint32)
+    if f_np.ndim == 2:
+        f_np = f_np[None, :, :]
+    w_deq = dequantize_l5_fused_g64_np(
+        f_np, box_bits=box_bits, symmetric=symmetric, use_subgain=use_subgain
+    )
+    out = np.einsum("mk,mnk->mn", x_np[lhs_np], w_deq[rhs_np], optimize=True)
+    return mx.array(out, dtype=mx.float32).astype(x_2d.dtype)  # guard: allow-fp32
+
+
+def gather_qmm_l5(
+    x: mx.array,
+    fused: mx.array,
+    rhs_indices: mx.array,
+    *,
+    box_bits: int = DEFAULT_L5_BOX_BITS,
+    symmetric: bool = True,
+    use_subgain: bool = True,
+    lhs_indices: mx.array | None = None,
+) -> mx.array:
+    """Zero-TG-SRAM pure-FP32 ``B_sep`` gathered quantized matmul for bit-planed fused-g64 ``L_5``.
+
+    Optimal for single-token dense decode (``M_tok = 1``) and sparse MoE decode (``M_tok <= 4``).
+    Falls back cleanly on CPU devices.
+    """
+    _, n_dim, k_dim, is_2d = _infer_l5_fused_shape(fused, box_bits)
+    fused_3d = fused[None, :, :] if is_2d else fused
+    x_2d = x if x.ndim == 2 else x.reshape(-1, k_dim)
+    out_prefix = rhs_indices.shape
+    rhs_flat = (
+        rhs_indices
+        if (rhs_indices.ndim == 1 and rhs_indices.dtype == mx.uint32)
+        else rhs_indices.reshape(-1).astype(mx.uint32)
+    )
+    m_tasks = int(rhs_flat.size)
+    if m_tasks == 0:
+        return mx.zeros((*out_prefix, n_dim), dtype=x_2d.dtype)
+
+    if lhs_indices is None:
+        if rhs_indices.ndim == 2:
+            b_dim, top_k = int(rhs_indices.shape[0]), int(rhs_indices.shape[1])
+            if int(x_2d.shape[0]) != b_dim:
+                raise ValueError(f"x rows ({x_2d.shape[0]}) != rhs_indices batch ({b_dim})")
+            lhs_flat: mx.array | None = _get_lhs_repeat(b_dim, top_k)
+        elif rhs_indices.ndim == 1:
+            if int(x_2d.shape[0]) == 1:
+                lhs_flat = _get_lhs_repeat(1, m_tasks)
+            elif int(x_2d.shape[0]) == m_tasks:
+                lhs_flat = _get_lhs_repeat(m_tasks, 1)
+            else:
+                raise ValueError(
+                    f"Ambiguous lhs_indices for x.shape={x.shape} and rhs_indices.shape={rhs_indices.shape}"
+                )
+        else:
+            raise ValueError(f"Unsupported rhs_indices.ndim={rhs_indices.ndim}")
+    else:
+        lhs_flat = (
+            lhs_indices
+            if (lhs_indices.ndim == 1 and lhs_indices.dtype == mx.uint32)
+            else lhs_indices.reshape(-1).astype(mx.uint32)
+        )
+
+    if not _metal_active():
+        out_flat = _gather_qmm_l5_cpu(
+            x_2d,
+            fused_3d,
+            lhs_flat,
+            rhs_flat,
+            box_bits=box_bits,
+            symmetric=symmetric,
+            use_subgain=use_subgain,
+        )
+        return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
+
+    k_lanes, rn, tg_simds = _bsep_config(box_bits, k_dim)
+    tg_threads = tg_simds * 32
+    subs_per_simd = 32 // k_lanes
+    rows_per_tg = tg_simds * subs_per_simd * rn
+    n_tgs = (n_dim + rows_per_tg - 1) // rows_per_tg
+
+    params = _get_u32_params(n_dim, k_dim, m_tasks)
+    kern = _get_l5_b_sep_kernel(
+        box_bits=box_bits,
+        k_lanes=k_lanes,
+        rn=rn,
+        tg_simds=tg_simds,
+        symmetric=symmetric,
+        use_subgain=use_subgain,
+    )
+    (out_flat,) = kern(
+        inputs=[x_2d, fused_3d, lhs_flat, rhs_flat, params],
+        template=[("T", x_2d.dtype)],
+        grid=(n_tgs * tg_threads, m_tasks, 1),
+        threadgroup=(tg_threads, 1, 1),
+        output_shapes=[(m_tasks, n_dim)],
+        output_dtypes=[x_2d.dtype],
+    )
+    return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
+
+
+# ---------------------------------------------------------------------------
+# 4A. Apple10 NAX (`MPP::matmul2d`, `BK = 64`) Tiled L_5 Kernel (Dense + Grouped)
+# ---------------------------------------------------------------------------
+
+
+def _build_nax_header() -> str:
+    global _NAX_HEADER_CACHE
+    if _NAX_HEADER_CACHE is not None:
+        return _NAX_HEADER_CACHE
+    const_tables = _l5_const_tables_metal_snippet()
+    _NAX_HEADER_CACHE = f"""
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+{const_tables}
+
+inline void decode_l5_32d_r3_tg(
+    uint b_mask, uint z0_mask, float shift_val, float sc, threadgroup half* dst
+) {{
+    half4 sh_h = half4(half(shift_val));
+    half4 sc_h = half4(half(sc));
+    threadgroup half4* d4 = reinterpret_cast<threadgroup half4*>(dst);
+    #pragma unroll
+    for (uint ch = 0u; ch < 8u; ++ch) {{
+        uint sh = ch << 2;
+        uint b4 = b_mask >> sh, z04 = z0_mask >> sh;
+        half4 v = sh_h;
+        v += select(half4(0.0h), half4(2.0h), bool4(b4 & 1u, b4 & 2u, b4 & 4u, b4 & 8u));
+        v += select(half4(0.0h), half4(4.0h), bool4(z04 & 1u, z04 & 2u, z04 & 4u, z04 & 8u));
+        d4[ch] = v * sc_h;
+    }}
+}}
+
+inline void decode_l5_32d_r3_tg(
+    uint b_mask, uint z0_mask, float shift_val, float sc, threadgroup bfloat* dst
+) {{
+    float4 sh_f = float4(shift_val);
+    float4 sc_f = float4(sc);
+    threadgroup bfloat4* d4 = reinterpret_cast<threadgroup bfloat4*>(dst);
+    #pragma unroll
+    for (uint ch = 0u; ch < 8u; ++ch) {{
+        uint sh = ch << 2;
+        uint b4 = b_mask >> sh, z04 = z0_mask >> sh;
+        float4 v = sh_f;
+        v += select(float4(0.0f), float4(2.0f), bool4(b4 & 1u, b4 & 2u, b4 & 4u, b4 & 8u));
+        v += select(float4(0.0f), float4(4.0f), bool4(z04 & 1u, z04 & 2u, z04 & 4u, z04 & 8u));
+        d4[ch] = bfloat4(v * sc_f);
+    }}
+}}
+
+inline void decode_l5_32d_r4_tg(
+    uint b_mask, uint z0_mask, uint z1_mask, float shift_val, float sc, threadgroup half* dst
+) {{
+    half4 sh_h = half4(half(shift_val));
+    half4 sc_h = half4(half(sc));
+    threadgroup half4* d4 = reinterpret_cast<threadgroup half4*>(dst);
+    #pragma unroll
+    for (uint ch = 0u; ch < 8u; ++ch) {{
+        uint sh = ch << 2;
+        uint b4 = b_mask >> sh, z04 = z0_mask >> sh, z14 = z1_mask >> sh;
+        half4 v = sh_h;
+        v += select(half4(0.0h), half4(2.0h), bool4(b4 & 1u, b4 & 2u, b4 & 4u, b4 & 8u));
+        v += select(half4(0.0h), half4(4.0h), bool4(z04 & 1u, z04 & 2u, z04 & 4u, z04 & 8u));
+        v += select(half4(0.0h), half4(8.0h), bool4(z14 & 1u, z14 & 2u, z14 & 4u, z14 & 8u));
+        d4[ch] = v * sc_h;
+    }}
+}}
+
+inline void decode_l5_32d_r4_tg(
+    uint b_mask, uint z0_mask, uint z1_mask, float shift_val, float sc, threadgroup bfloat* dst
+) {{
+    float4 sh_f = float4(shift_val);
+    float4 sc_f = float4(sc);
+    threadgroup bfloat4* d4 = reinterpret_cast<threadgroup bfloat4*>(dst);
+    #pragma unroll
+    for (uint ch = 0u; ch < 8u; ++ch) {{
+        uint sh = ch << 2;
+        uint b4 = b_mask >> sh, z04 = z0_mask >> sh, z14 = z1_mask >> sh;
+        float4 v = sh_f;
+        v += select(float4(0.0f), float4(2.0f), bool4(b4 & 1u, b4 & 2u, b4 & 4u, b4 & 8u));
+        v += select(float4(0.0f), float4(4.0f), bool4(z04 & 1u, z04 & 2u, z04 & 4u, z04 & 8u));
+        v += select(float4(0.0f), float4(8.0f), bool4(z14 & 1u, z14 & 2u, z14 & 4u, z14 & 8u));
+        d4[ch] = bfloat4(v * sc_f);
+    }}
+}}
+
+inline void decode_l5_32d_r5_tg(
+    uint b_mask, uint z0_mask, uint z1_mask, uint z2_mask, float shift_val, float sc, threadgroup half* dst
+) {{
+    half4 sh_h = half4(half(shift_val));
+    half4 sc_h = half4(half(sc));
+    threadgroup half4* d4 = reinterpret_cast<threadgroup half4*>(dst);
+    #pragma unroll
+    for (uint ch = 0u; ch < 8u; ++ch) {{
+        uint sh = ch << 2;
+        uint b4 = b_mask >> sh, z04 = z0_mask >> sh, z14 = z1_mask >> sh, z24 = z2_mask >> sh;
+        half4 v = sh_h;
+        v += select(half4(0.0h), half4(2.0h), bool4(b4 & 1u, b4 & 2u, b4 & 4u, b4 & 8u));
+        v += select(half4(0.0h), half4(4.0h), bool4(z04 & 1u, z04 & 2u, z04 & 4u, z04 & 8u));
+        v += select(half4(0.0h), half4(8.0h), bool4(z14 & 1u, z14 & 2u, z14 & 4u, z14 & 8u));
+        v += select(half4(0.0h), half4(16.0h), bool4(z24 & 1u, z24 & 2u, z24 & 4u, z24 & 8u));
+        d4[ch] = v * sc_h;
+    }}
+}}
+
+inline void decode_l5_32d_r5_tg(
+    uint b_mask, uint z0_mask, uint z1_mask, uint z2_mask, float shift_val, float sc, threadgroup bfloat* dst
+) {{
+    float4 sh_f = float4(shift_val);
+    float4 sc_f = float4(sc);
+    threadgroup bfloat4* d4 = reinterpret_cast<threadgroup bfloat4*>(dst);
+    #pragma unroll
+    for (uint ch = 0u; ch < 8u; ++ch) {{
+        uint sh = ch << 2;
+        uint b4 = b_mask >> sh, z04 = z0_mask >> sh, z14 = z1_mask >> sh, z24 = z2_mask >> sh;
+        float4 v = sh_f;
+        v += select(float4(0.0f), float4(2.0f), bool4(b4 & 1u, b4 & 2u, b4 & 4u, b4 & 8u));
+        v += select(float4(0.0f), float4(4.0f), bool4(z04 & 1u, z04 & 2u, z04 & 4u, z04 & 8u));
+        v += select(float4(0.0f), float4(8.0f), bool4(z14 & 1u, z14 & 2u, z14 & 4u, z14 & 8u));
+        v += select(float4(0.0f), float4(16.0f), bool4(z24 & 1u, z24 & 2u, z24 & 4u, z24 & 8u));
+        d4[ch] = bfloat4(v * sc_f);
+    }}
+}}
+"""
+    return _NAX_HEADER_CACHE
+
+
+def _emit_lane_pair_g64_decode(box_bits: int, op_t: str, use_subgain: bool) -> str:
+    """Zero-duplicate lane-pair DRAM load + `simd_shuffle_xor(1)` + vectorized 32D decode into `dst_w`."""
+    wpg = L5_FUSED_WORDS_PER_G64[box_bits]
+    sub_stmt = "if (half_idx != 0u) sc *= SUBGAIN_LUT[w3 >> 26];" if use_subgain else ""
+
+    if box_bits == 3:
+        load_exch = f"""
+        const device uint* wp = w_exp + ((size_t)row_clamped * num_groups + g) * {wpg}u;
+        uint2 qw = row_valid ? ((const device uint2*)wp)[half_idx] : uint2(0u);
+        uint o_x = simd_shuffle_xor(qw.x, 1);
+        uint o_y = simd_shuffle_xor(qw.y, 1);
+        if (row_valid) {{
+            uint w_h = (half_idx == 0u) ? qw.x : o_y;
+            uint w2  = (half_idx == 0u) ? o_x  : qw.x;
+            uint w3  = (half_idx == 0u) ? o_y  : qw.y;
+            uint a_msg = (half_idx == 0u) ? (w2 & 0xFFFFu) : (w2 >> 16);
+            uint m_idx = (half_idx == 0u) ? ((w3 >> 16) & 31u) : ((w3 >> 21) & 31u);
+            uint b_mask, z0_mask;
+            recover_l5_const(a_msg, m_idx, (w_h & 0x7FFFFFFFu), b_mask, z0_mask);
+            float sc = float(as_type<half>(ushort(w3)));
+            {sub_stmt}
+            float shift_val = (w_h >> 31) ? SHIFT1 : SHIFT0;
+            decode_l5_32d_r3_tg(b_mask, z0_mask, shift_val, sc, dst_w);
+        }} else {{
+            threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
+            wd4[0] = uint4(0u); wd4[1] = uint4(0u); wd4[2] = uint4(0u); wd4[3] = uint4(0u);
+        }}
+"""
+    elif box_bits == 4:
+        load_exch = f"""
+        const device uint* wp = w_exp + ((size_t)row_clamped * num_groups + g) * {wpg}u + half_idx * 3u;
+        uint u0 = row_valid ? wp[0] : 0u;
+        uint u1 = row_valid ? wp[1] : 0u;
+        uint u2 = row_valid ? wp[2] : 0u;
+        uint o0 = simd_shuffle_xor(u0, 1);
+        uint o1 = simd_shuffle_xor(u1, 1);
+        uint o2 = simd_shuffle_xor(u2, 1);
+        if (row_valid) {{
+            uint w_h  = (half_idx == 0u) ? u0 : o1;
+            uint w2   = (half_idx == 0u) ? u2 : o2;
+            uint w3   = (half_idx == 0u) ? o0 : u0;
+            uint z1_m = (half_idx == 0u) ? o1 : u2;
+            uint a_msg = (half_idx == 0u) ? (w2 & 0xFFFFu) : (w2 >> 16);
+            uint m_idx = (half_idx == 0u) ? ((w3 >> 16) & 31u) : ((w3 >> 21) & 31u);
+            uint b_mask, z0_mask;
+            recover_l5_const(a_msg, m_idx, (w_h & 0x7FFFFFFFu), b_mask, z0_mask);
+            float sc = float(as_type<half>(ushort(w3)));
+            {sub_stmt}
+            float shift_val = (w_h >> 31) ? SHIFT1 : SHIFT0;
+            decode_l5_32d_r4_tg(b_mask, z0_mask, z1_m, shift_val, sc, dst_w);
+        }} else {{
+            threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
+            wd4[0] = uint4(0u); wd4[1] = uint4(0u); wd4[2] = uint4(0u); wd4[3] = uint4(0u);
+        }}
+"""
+    else:
+        load_exch = f"""
+        const device uint* wp = w_exp + ((size_t)row_clamped * num_groups + g) * {wpg}u;
+        uint4 q = row_valid ? ((const device uint4*)wp)[half_idx] : uint4(0u);
+        uint ox = simd_shuffle_xor(q.x, 1);
+        uint oy = simd_shuffle_xor(q.y, 1);
+        uint oz = simd_shuffle_xor(q.z, 1);
+        uint ow = simd_shuffle_xor(q.w, 1);
+        if (row_valid) {{
+            uint w_h    = (half_idx == 0u) ? q.x : oy;
+            uint w2     = (half_idx == 0u) ? q.z : oz;
+            uint w3     = (half_idx == 0u) ? q.w : ow;
+            uint z1_mid = (half_idx == 0u) ? ox  : q.y;
+            uint z2_msb = (half_idx == 0u) ? oz  : q.w;
+            uint a_msg = (half_idx == 0u) ? (w2 & 0xFFFFu) : (w2 >> 16);
+            uint m_idx = (half_idx == 0u) ? ((w3 >> 16) & 31u) : ((w3 >> 21) & 31u);
+            uint b_mask, z0_mask;
+            recover_l5_const(a_msg, m_idx, (w_h & 0x7FFFFFFFu), b_mask, z0_mask);
+            float sc = float(as_type<half>(ushort(w3)));
+            {sub_stmt}
+            float shift_val = (w_h >> 31) ? SHIFT1 : SHIFT0;
+            decode_l5_32d_r5_tg(b_mask, z0_mask, z1_mid, z2_msb, shift_val, sc, dst_w);
+        }} else {{
+            threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
+            wd4[0] = uint4(0u); wd4[1] = uint4(0u); wd4[2] = uint4(0u); wd4[3] = uint4(0u);
+        }}
+"""
+    return load_exch
+
+
+def _get_l5_nax_kernel(
+    mode_kind: str,  # "dense" or "grouped"
+    bm: int,
+    bn: int,
+    box_bits: int,
+    symmetric: bool,
+    use_subgain: bool,
+    dtype: mx.Dtype,
+    use_explicit_lhs: bool,
+) -> Any:
+    dtag = _dtype_tag(dtype)
+    key = (mode_kind, bm, bn, box_bits, symmetric, use_subgain, dtag, use_explicit_lhs)
+    kern = _NAX_KERNELS.get(key)
+    if kern is not None:
+        return kern
+
+    if bm not in (8, 16, 32, 64) or bn != 64:
+        raise ValueError(f"Unsupported NAX tile ({bm}, {bn}); expected BM in (8,16,32,64), BN=64")
+    op_t = "half" if dtype == mx.float16 else "bfloat"
+    out_t = _mpp_type_name(dtype)
+    shift0, shift1 = _shift_constants(box_bits, symmetric)
+    wpg = L5_FUSED_WORDS_PER_G64[box_bits]
+
+    if mode_kind == "dense":
+        tile_header = """
+    uint M = params[2];
+    uint exp = 0u;
+    uint t_start = threadgroup_position_in_grid.y * (uint)BM;
+    if (t_start >= M) return;
+    uint t_len = min((uint)BM, M - t_start);
+"""
+        tok_decl = ""
+        tok_expr = "(t_start + xm)"
+        input_names = ["x", "fused", "params"]
+    else:
+        tile_header = """
+    uint tile_idx = threadgroup_position_in_grid.y;
+    if (tile_idx >= tile_count[0]) return;
+    uint ti = tile_idx * 3u;
+    uint exp = tile_meta[ti + 0u];
+    uint t_start = tile_meta[ti + 1u];
+    uint t_len = tile_meta[ti + 2u];
+"""
+        if use_explicit_lhs:
+            tok_decl = """
+    threadgroup uint tg_toks[BM];
+    if (tid < (uint)BM) {
+        tg_toks[tid] = (tid < t_len) ? lhs_indices[t_start + tid] : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+"""
+            tok_expr = "tg_toks[xm]"
+        else:
+            tok_decl = ""
+            tok_expr = "(t_start + xm)"
+        input_names = ["x", "fused", "lhs_indices", "tile_meta", "tile_count", "params"]
+
+    if dtype in (mx.bfloat16, mx.float16):
+        if bm == 8:
+            x_copy = f"""
+        uint xm = tid >> 4;
+        uint xc = (tid & 15u) << 2;
+        if (xm < t_len) {{
+            *(threadgroup uint2*)(tg_x + xm * 64u + xc) =
+                *(const device uint2*)(x + (size_t){tok_expr} * K + k_off + xc);
+        }} else {{
+            *(threadgroup uint2*)(tg_x + xm * 64u + xc) = uint2(0u);
+        }}
+"""
+        elif bm == 16:
+            x_copy = f"""
+        uint xm = tid >> 3;
+        uint xc = (tid & 7u) << 3;
+        if (xm < t_len) {{
+            *(threadgroup uint4*)(tg_x + xm * 64u + xc) =
+                *(const device uint4*)(x + (size_t){tok_expr} * K + k_off + xc);
+        }} else {{
+            *(threadgroup uint4*)(tg_x + xm * 64u + xc) = uint4(0u);
+        }}
+"""
+        elif bm == 32:
+            x_copy = f"""
+        uint xm = tid >> 2;
+        uint xc = (tid & 3u) << 4;
+        if (xm < t_len) {{
+            const device uint4* s4 = reinterpret_cast<const device uint4*>(
+                x + (size_t){tok_expr} * K + k_off + xc
+            );
+            threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(tg_x + xm * 64u + xc);
+            d4[0] = s4[0];
+            d4[1] = s4[1];
+        }} else {{
+            threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(tg_x + xm * 64u + xc);
+            d4[0] = uint4(0u);
+            d4[1] = uint4(0u);
+        }}
+"""
+        else:
+            x_copy = f"""
+        uint xm = tid >> 1;
+        uint xc = (tid & 1u) << 5;
+        if (xm < t_len) {{
+            const device uint4* s4 = reinterpret_cast<const device uint4*>(
+                x + (size_t){tok_expr} * K + k_off + xc
+            );
+            threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(tg_x + xm * 64u + xc);
+            d4[0] = s4[0]; d4[1] = s4[1]; d4[2] = s4[2]; d4[3] = s4[3];
+        }} else {{
+            threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(tg_x + xm * 64u + xc);
+            d4[0] = uint4(0u); d4[1] = uint4(0u); d4[2] = uint4(0u); d4[3] = uint4(0u);
+        }}
+"""
+    else:
+        x_rows_shift = 4 if bm == 8 else (3 if bm == 16 else (2 if bm == 32 else 1))
+        x_elems = 4 if bm == 8 else (8 if bm == 16 else (16 if bm == 32 else 32))
+        x_copy = f"""
+        uint xm = tid >> {x_rows_shift};
+        uint xc = (tid & ((1u << {x_rows_shift}) - 1u)) * {x_elems}u;
+        if (xm < t_len) {{
+            const device float* xp = x + (size_t){tok_expr} * K + k_off + xc;
+            threadgroup {op_t}* dx = tg_x + xm * 64u + xc;
+            #pragma unroll
+            for (uint j = 0u; j < {x_elems}u; ++j) dx[j] = {op_t}(xp[j]);
+        }} else {{
+            threadgroup {op_t}* dx = tg_x + xm * 64u + xc;
+            #pragma unroll
+            for (uint j = 0u; j < {x_elems}u; ++j) dx[j] = {op_t}(0.0f);
+        }}
+"""
+
+    w_decode = _emit_lane_pair_g64_decode(box_bits, op_t, use_subgain)
+
+    src = f"""
+    constexpr int BM = {bm};
+    constexpr int BN = {bn};
+    constexpr float SHIFT0 = {shift0:.6f}f;
+    constexpr float SHIFT1 = {shift1:.6f}f;
+
+    uint N = params[0];
+    uint K = params[1];
+{tile_header}
+    uint n_base = threadgroup_position_in_grid.x * (uint)BN;
+    if (n_base >= N) return;
+
+    uint tid = thread_index_in_threadgroup;
+    uint num_groups = K >> 6;
+    const device uint* w_exp = fused + (size_t)exp * ((size_t)N * num_groups * {wpg}u);
+
+    threadgroup {op_t} tg_x[BM * 64];
+    threadgroup {op_t} tg_w[BN * 64];
+{tok_decl}
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc, execution_simdgroups<4>> mm;
+
+    auto tX = tensor<threadgroup {op_t}, extents<int32_t, 64, BM>, tensor_inline>(
+        tg_x, extents<int32_t, 64, BM>()
+    );
+    auto tW = tensor<threadgroup {op_t}, extents<int32_t, 64, BN>, tensor_inline>(
+        tg_w, extents<int32_t, 64, BN>()
+    );
+    auto cF = mm.get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
+    const uint16_t CAP = cF.get_capacity();
+    #pragma unroll
+    for (uint16_t i = 0; i < CAP; ++i) {{
+        if (cF.is_valid_element(i)) cF[i] = 0.0f;
+    }}
+
+    uint rn = tid >> 1;
+    uint half_idx = tid & 1u;
+    uint row_g = n_base + rn;
+    bool row_valid = (row_g < N);
+    uint row_clamped = row_valid ? row_g : 0u;
+    threadgroup {op_t}* dst_w = tg_w + rn * 64u + half_idx * 32u;
+
+    for (uint g = 0u; g < num_groups; ++g) {{
+        uint k_off = g << 6;
+        {{
+{x_copy}
+        }}
+        {{
+{w_decode}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mm.run(tX, tW, cF);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+
+    #pragma unroll
+    for (uint16_t i = 0; i < CAP; ++i) {{
+        if (cF.is_valid_element(i)) {{
+            auto idx = cF.get_multidimensional_index(i);
+            uint c = uint(idx[0]);
+            uint r = uint(idx[1]);
+            uint col = n_base + c;
+            if (r < t_len && col < N) {{
+                out[(size_t)(t_start + r) * N + col] = static_cast<{out_t}>(cF[i]);
+            }}
+        }}
+    }}
+"""
+    tag = (
+        f"l5_{mode_kind}_nax_bm{bm}_bn{bn}_r{box_bits}_sym{int(symmetric)}"
+        f"_sub{int(use_subgain)}_{dtag}_lhs{int(use_explicit_lhs)}"
+    )
+    kern = mx.fast.metal_kernel(
+        name=tag,
+        input_names=input_names,
+        output_names=["out"],
+        source=src,
+        header=_build_nax_header(),
+        ensure_row_contiguous=True,
+    )
+    _NAX_KERNELS[key] = kern
+    return kern
+
+
+# ---------------------------------------------------------------------------
+# 4B. Legacy `simdgroup_matrix<float, 8, 8>` Fallback Tiled Kernel (`BK=32`)
+# ---------------------------------------------------------------------------
+
+
+def _build_mma_header() -> str:
+    global _MMA_HEADER_CACHE
+    if _MMA_HEADER_CACHE is not None:
+        return _MMA_HEADER_CACHE
+    const_tables = _l5_const_tables_metal_snippet()
+    _MMA_HEADER_CACHE = f"""
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+{const_tables}
+
+inline void decode_l5_16d_r3_f32(
+    uint b_mask, uint z0_mask, uint bit_off, float base, float s2, threadgroup float* dst
+) {{
+    uint bm = b_mask >> bit_off;
+    uint z0 = z0_mask >> bit_off;
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) {{
+        uint q = ((bm >> i) & 1u) | (((z0 >> i) & 1u) << 1u);
+        dst[i] = fma(float(q), s2, base);
+    }}
+}}
+
+inline void decode_l5_16d_r4_f32(
+    uint b_mask, uint z0_mask, uint z1_mask, uint bit_off, float base, float s2, threadgroup float* dst
+) {{
+    uint bm = b_mask >> bit_off;
+    uint z0 = z0_mask >> bit_off;
+    uint z1 = z1_mask >> bit_off;
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) {{
+        uint q = ((bm >> i) & 1u) | (((z0 >> i) & 1u) << 1u) | (((z1 >> i) & 1u) << 2u);
+        dst[i] = fma(float(q), s2, base);
+    }}
+}}
+
+inline void decode_l5_16d_r5_f32(
+    uint b_mask, uint z0_mask, uint z1_mask, uint z2_mask, uint bit_off, float base, float s2, threadgroup float* dst
+) {{
+    uint bm = b_mask >> bit_off;
+    uint z0 = z0_mask >> bit_off;
+    uint z1 = z1_mask >> bit_off;
+    uint z2 = z2_mask >> bit_off;
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) {{
+        uint q = ((bm >> i) & 1u) | (((z0 >> i) & 1u) << 1u)
+               | (((z1 >> i) & 1u) << 2u) | (((z2 >> i) & 1u) << 3u);
+        dst[i] = fma(float(q), s2, base);
+    }}
+}}
+"""
+    return _MMA_HEADER_CACHE
+
+
+def _get_l5_mma_kernel(
+    mode_kind: str,  # "dense" or "grouped"
+    bm: int,
+    bn: int,
+    box_bits: int,
+    symmetric: bool,
+    use_subgain: bool,
+    dtype: mx.Dtype,
+    use_explicit_lhs: bool,
+) -> Any:
+    dtag = _dtype_tag(dtype)
+    key = (mode_kind, bm, bn, box_bits, symmetric, use_subgain, dtag, use_explicit_lhs)
+    kern = _MMA_KERNELS.get(key)
+    if kern is not None:
+        return kern
+
+    if bm not in (16, 32) or bn != 64:
+        raise ValueError(f"Unsupported MMA tile ({bm}, {bn}); expected BM in (16,32), BN=64")
+
+    n_threads = 128
+    sgs_m, sgs_n = 2, 2
+    sg_mt = (bm // sgs_m) // 8
+    sg_nt = (bn // sgs_n) // 8
+    stride = 36
+    shift0, shift1 = _shift_constants(box_bits, symmetric)
+    t_metal = _metal_type_name(dtype)
+    wpg = L5_FUSED_WORDS_PER_G64[box_bits]
+
+    x_t_per_row = 4 if bm == 32 else 8
+    x_chunk = 32 // x_t_per_row
+    x_rows_per_pass = n_threads // x_t_per_row
+
+    if mode_kind == "dense":
+        tile_header = """
+    uint M = params[2];
+    uint exp = 0u;
+    uint t_start = threadgroup_position_in_grid.y * BM;
+    if (t_start >= M) return;
+    uint t_len = min(BM, M - t_start);
+"""
+        tok_load_expr = "(t_start + tid)"
+        input_names = ["x", "fused", "params"]
+    else:
+        tile_header = """
+    uint tile_idx = threadgroup_position_in_grid.y;
+    if (tile_idx >= tile_count[0]) return;
+    uint ti = tile_idx * 3u;
+    uint exp = tile_meta[ti + 0u];
+    uint t_start = tile_meta[ti + 1u];
+    uint t_len = tile_meta[ti + 2u];
+"""
+        tok_load_expr = "lhs_indices[t_start + tid]" if use_explicit_lhs else "(t_start + tid)"
+        input_names = ["x", "fused", "lhs_indices", "tile_meta", "tile_count", "params"]
+
+    if dtype in (mx.float16, mx.bfloat16):
+        if x_chunk == 8:
+            x_load_body = f"""
+                const device uint4* xq = reinterpret_cast<const device uint4*>(xp);
+                uint4 raw = xq[0];
+                const thread {t_metal}* vx = reinterpret_cast<const thread {t_metal}*>(&raw);
+                threadgroup float* dx = &sh.mat.x[m][x_col0];
+                dx[0] = float(vx[0]); dx[1] = float(vx[1]); dx[2] = float(vx[2]); dx[3] = float(vx[3]);
+                dx[4] = float(vx[4]); dx[5] = float(vx[5]); dx[6] = float(vx[6]); dx[7] = float(vx[7]);
+"""
+        else:
+            x_load_body = f"""
+                const device uint2* xq = reinterpret_cast<const device uint2*>(xp);
+                uint2 raw = xq[0];
+                const thread {t_metal}* vx = reinterpret_cast<const thread {t_metal}*>(&raw);
+                threadgroup float* dx = &sh.mat.x[m][x_col0];
+                dx[0] = float(vx[0]); dx[1] = float(vx[1]); dx[2] = float(vx[2]); dx[3] = float(vx[3]);
+"""
+    else:
+        if x_chunk == 8:
+            x_load_body = """
+                const device float4* xq = reinterpret_cast<const device float4*>(xp);
+                float4 v0 = xq[0], v1 = xq[1];
+                threadgroup float* dx = &sh.mat.x[m][x_col0];
+                dx[0] = v0.x; dx[1] = v0.y; dx[2] = v0.z; dx[3] = v0.w;
+                dx[4] = v1.x; dx[5] = v1.y; dx[6] = v1.z; dx[7] = v1.w;
+"""
+        else:
+            x_load_body = """
+                const device float4* xq = reinterpret_cast<const device float4*>(xp);
+                float4 v0 = xq[0];
+                threadgroup float* dx = &sh.mat.x[m][x_col0];
+                dx[0] = v0.x; dx[1] = v0.y; dx[2] = v0.z; dx[3] = v0.w;
+"""
+
+    sub_stmt = "if (half_idx != 0u) sc *= SUBGAIN_LUT[w3 >> 26];" if use_subgain else ""
+    if box_bits == 3:
+        w_decode_body = f"""
+            const device uint* wp = w_exp + ((size_t)row_g * num_groups + g) * {wpg}u;
+            uint w_h = wp[half_idx];
+            uint w2 = wp[2];
+            uint w3 = wp[3];
+            uint a_msg = (half_idx == 0u) ? (w2 & 0xFFFFu) : (w2 >> 16);
+            uint m_idx = (half_idx == 0u) ? ((w3 >> 16) & 31u) : ((w3 >> 21) & 31u);
+            uint b_mask, z0_mask;
+            recover_l5_const(a_msg, m_idx, (w_h & 0x7FFFFFFFu), b_mask, z0_mask);
+            float sc = float(as_type<half>(ushort(w3)));
+            {sub_stmt}
+            float base = ((w_h >> 31) ? SHIFT1 : SHIFT0) * sc;
+            decode_l5_16d_r3_f32(b_mask, z0_mask, w_lane * 16u, base, 2.0f * sc, &sh.mat.w[rn][w_lane * 16u]);
+"""
+    elif box_bits == 4:
+        w_decode_body = f"""
+            const device uint* wp = w_exp + ((size_t)row_g * num_groups + g) * {wpg}u;
+            uint w_h = wp[half_idx];
+            uint w2 = wp[2];
+            uint w3 = wp[3];
+            uint z1_m = wp[4u + half_idx];
+            uint a_msg = (half_idx == 0u) ? (w2 & 0xFFFFu) : (w2 >> 16);
+            uint m_idx = (half_idx == 0u) ? ((w3 >> 16) & 31u) : ((w3 >> 21) & 31u);
+            uint b_mask, z0_mask;
+            recover_l5_const(a_msg, m_idx, (w_h & 0x7FFFFFFFu), b_mask, z0_mask);
+            float sc = float(as_type<half>(ushort(w3)));
+            {sub_stmt}
+            float base = ((w_h >> 31) ? SHIFT1 : SHIFT0) * sc;
+            decode_l5_16d_r4_f32(b_mask, z0_mask, z1_m, w_lane * 16u, base, 2.0f * sc, &sh.mat.w[rn][w_lane * 16u]);
+"""
+    else:
+        w_decode_body = f"""
+            const device uint* wp = w_exp + ((size_t)row_g * num_groups + g) * {wpg}u;
+            uint w_h = wp[half_idx];
+            uint w2 = wp[2];
+            uint w3 = wp[3];
+            uint z1_mid = wp[4u + half_idx];
+            uint z2_msb = wp[6u + half_idx];
+            uint a_msg = (half_idx == 0u) ? (w2 & 0xFFFFu) : (w2 >> 16);
+            uint m_idx = (half_idx == 0u) ? ((w3 >> 16) & 31u) : ((w3 >> 21) & 31u);
+            uint b_mask, z0_mask;
+            recover_l5_const(a_msg, m_idx, (w_h & 0x7FFFFFFFu), b_mask, z0_mask);
+            float sc = float(as_type<half>(ushort(w3)));
+            {sub_stmt}
+            float base = ((w_h >> 31) ? SHIFT1 : SHIFT0) * sc;
+            decode_l5_16d_r5_f32(b_mask, z0_mask, z1_mid, z2_msb, w_lane * 16u, base, 2.0f * sc, &sh.mat.w[rn][w_lane * 16u]);
+"""
+
+    src = f"""
+    constexpr uint BM = {bm}u;
+    constexpr uint BN = {bn}u;
+    constexpr uint STRIDE = {stride}u;
+    constexpr uint SG_MT = {sg_mt}u;
+    constexpr uint SG_NT = {sg_nt}u;
+    constexpr float SHIFT0 = {shift0:.6f}f;
+    constexpr float SHIFT1 = {shift1:.6f}f;
+
+    uint N = params[0];
+    uint K = params[1];
+{tile_header}
+    uint n_base = threadgroup_position_in_grid.x * BN;
+    if (n_base >= N) return;
+
+    uint tid = thread_index_in_threadgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint sg_m = sg >> 1;
+    uint sg_n = sg & 1u;
+
+    uint num_groups = K >> 6;
+    const device uint* w_exp = fused + (size_t)exp * ((size_t)N * num_groups * {wpg}u);
+
+    union TGShared {{
+        struct {{
+            float x[BM][STRIDE];
+            float w[BN][STRIDE];
+        }} mat;
+        float out[BM][BN];
+    }};
+    threadgroup TGShared sh;
+    threadgroup uint tg_toks[BM];
+
+    if (tid < BM) {{
+        tg_toks[tid] = (tid < t_len) ? {tok_load_expr} : 0u;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_matrix<float, 8, 8> acc[SG_MT][SG_NT];
+    #pragma unroll
+    for (uint im = 0u; im < SG_MT; ++im) {{
+        #pragma unroll
+        for (uint in = 0u; in < SG_NT; ++in) {{
+            acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }}
+    }}
+
+    uint x_lane = tid & ({x_t_per_row}u - 1u);
+    uint x_row0 = tid / {x_t_per_row}u;
+    uint x_col0 = x_lane * {x_chunk}u;
+
+    uint w_lane = tid & 1u;
+    uint rn = tid >> 1;
+    uint row_g = n_base + rn;
+    bool row_valid = (row_g < N);
+
+    for (uint g = 0u; g < num_groups; ++g) {{
+        #pragma unroll
+        for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {{
+            uint k_off = (g << 6) + (half_idx << 5);
+            for (uint m = x_row0; m < BM; m += {x_rows_per_pass}u) {{
+                if (m < t_len) {{
+                    const device {t_metal}* xp = x + (size_t)tg_toks[m] * K + k_off + x_col0;
+{x_load_body}
+                }} else {{
+                    #pragma unroll
+                    for (uint j = 0u; j < {x_chunk}u; ++j) {{
+                        sh.mat.x[m][x_col0 + j] = 0.0f;
+                    }}
+                }}
+            }}
+            if (row_valid) {{
+{w_decode_body}
+            }} else {{
+                #pragma unroll
+                for (uint j = 0u; j < 16u; ++j) {{
+                    sh.mat.w[rn][w_lane * 16u + j] = 0.0f;
+                }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0u; kk < 32u; kk += 8u) {{
+                simdgroup_matrix<float, 8, 8> ma[SG_MT];
+                simdgroup_matrix<float, 8, 8> mb[SG_NT];
+                #pragma unroll
+                for (uint im = 0u; im < SG_MT; ++im) {{
+                    uint rm = sg_m * (SG_MT * 8u) + im * 8u;
+                    simdgroup_load(ma[im], &sh.mat.x[rm][kk], STRIDE);
+                }}
+                #pragma unroll
+                for (uint in = 0u; in < SG_NT; ++in) {{
+                    uint rn_t = sg_n * (SG_NT * 8u) + in * 8u;
+                    simdgroup_load(mb[in], &sh.mat.w[rn_t][kk], STRIDE, ulong2(0, 0), true);
+                }}
+                #pragma unroll
+                for (uint im = 0u; im < SG_MT; ++im) {{
+                    #pragma unroll
+                    for (uint in = 0u; in < SG_NT; ++in) {{
+                        simdgroup_multiply_accumulate(acc[im][in], ma[im], mb[in], acc[im][in]);
+                    }}
+                }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+    }}
+
+    #pragma unroll
+    for (uint im = 0u; im < SG_MT; ++im) {{
+        uint rm = sg_m * (SG_MT * 8u) + im * 8u;
+        #pragma unroll
+        for (uint in = 0u; in < SG_NT; ++in) {{
+            uint rn_t = sg_n * (SG_NT * 8u) + in * 8u;
+            simdgroup_store(acc[im][in], &sh.out[rm][rn_t], BN);
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < t_len * BN; idx += 128u) {{
+        uint m = idx / BN;
+        uint col_in_tg = idx - m * BN;
+        uint col = n_base + col_in_tg;
+        if (col < N) {{
+            out[(size_t)(t_start + m) * N + col] = {t_metal}(sh.out[m][col_in_tg]);
+        }}
+    }}
+"""
+    tag = (
+        f"l5_{mode_kind}_mma_bm{bm}_bn{bn}_r{box_bits}_sym{int(symmetric)}"
+        f"_sub{int(use_subgain)}_{dtag}_lhs{int(use_explicit_lhs)}"
+    )
+    kern = mx.fast.metal_kernel(
+        name=tag,
+        input_names=input_names,
+        output_names=["out"],
+        source=src,
+        header=_build_mma_header(),
+        ensure_row_contiguous=True,
+    )
+    _MMA_KERNELS[key] = kern
+    return kern
+
+
+# ---------------------------------------------------------------------------
+# 4C. Zero-SRAM Sparse Grouped `B_sep` Kernel (`B_tile <= 4`)
+# ---------------------------------------------------------------------------
+
+
+def _get_l5_sparse_grouped_kernel(
+    b_tile: int,
+    box_bits: int,
+    k_lanes: int,
+    rn: int,
+    symmetric: bool,
+    use_subgain: bool,
+    use_explicit_lhs: bool,
+) -> Any:
+    key = (b_tile, box_bits, k_lanes, rn, symmetric, use_subgain, use_explicit_lhs)
+    kern = _SPARSE_GRP_KERNELS.get(key)
+    if kern is not None:
+        return kern
+
+    subs_per_simd = 32 // k_lanes
+    k_shift = int(math.log2(k_lanes))
+    wpg = L5_FUSED_WORDS_PER_G64[box_bits]
+    shift0, shift1 = _shift_constants(box_bits, symmetric)
+
+    tok_m1_expr = "lhs_indices[t_start]" if use_explicit_lhs else "t_start"
+    tok_mb_expr = "lhs_indices[t_start + m]" if use_explicit_lhs else "(t_start + m)"
+
+    row_decls = "\n".join(f"    uint r{r}_idx = min(row0 + {r}u, N - 1u);" for r in range(rn))
+    acc_decls = "    float " + ", ".join(f"acc{r} = 0.0f" for r in range(rn)) + ";"
+    load_lines = "\n".join(
+        _emit_load_g64(box_bits, r, f"w_exp + ((size_t)r{r}_idx * num_groups + g_clamped) * {wpg}u")
+        for r in range(rn)
+    )
+    sc_decls = "\n".join(
+        f"        float sc_{r} = float(as_type<half>(ushort(w3_{r}))) * g_mask;"
+        for r in range(rn)
+    )
+    reduce_code = _emit_reduce_klanes(k_lanes, rn)
+    store_m1 = "\n".join(
+        f"        if (row0 + {r}u < N) y_ptr[row0 + {r}u] = static_cast<T>(acc{r});"
+        for r in range(rn)
+    )
+
+    def _emit_mb_half(half_idx: int) -> str:
+        lines = [f"        {{ // mb half {half_idx}"]
+        for r in range(rn):
+            w0 = f"w{half_idx}_{r}"
+            a_expr = f"(w2_{r} & 0xFFFFu)" if half_idx == 0 else f"(w2_{r} >> 16)"
+            m_expr = f"((w3_{r} >> 16) & 31u)" if half_idx == 0 else f"((w3_{r} >> 21) & 31u)"
+            lines.append(f"            uint b_{r}, z0_{r};")
+            lines.append(f"            recover_l5_const({a_expr}, {m_expr}, ({w0} & 0x7FFFFFFFu), b_{r}, z0_{r});")
+            if half_idx == 1 and use_subgain:
+                lines.append(f"            float sce_{r} = sc_{r} * SUBGAIN_LUT[w3_{r} >> 26];")
+            else:
+                lines.append(f"            float sce_{r} = sc_{r};")
+        lines.append("            for (uint m = 0u; m < t_len; ++m) {")
+        for r in range(rn):
+            lines.append(f"                float db_{r} = 0.0f, dz0_{r} = 0.0f;")
+            if box_bits == 4:
+                lines.append(f"                float dz1_{r} = 0.0f;")
+            elif box_bits == 5:
+                lines.append(f"                float dz1_{r} = 0.0f, dz2_{r} = 0.0f;")
+        lines.append("                float xsum = 0.0f;")
+        lines.append(f"                const device T* x_half = x + (size_t)toks[m] * K + (size_t)g_clamped * 64u + {half_idx * 32}u;")
+        lines.append("                #pragma unroll")
+        lines.append("                for (uint ch = 0u; ch < 8u; ++ch) {")
+        lines.append("                    float4 xv = load_x4(x_half + (ch << 2));")
+        lines.append("                    xsum += (xv.x + xv.y) + (xv.z + xv.w);")
+        lines.append("                    uint sh = ch << 2;")
+        for r in range(rn):
+            lines.append(f"                    db_{r}  += dot4_select_f4(b_{r} >> sh, xv);")
+            lines.append(f"                    dz0_{r} += dot4_select_f4(z0_{r} >> sh, xv);")
+            if box_bits == 4:
+                lines.append(f"                    dz1_{r} += dot4_select_f4(z{half_idx}m_{r} >> sh, xv);")
+            elif box_bits == 5:
+                lines.append(f"                    dz1_{r} += dot4_select_f4(z{half_idx}mid_{r} >> sh, xv);")
+                lines.append(f"                    dz2_{r} += dot4_select_f4(z{half_idx}m_{r} >> sh, xv);")
+        lines.append("                }")
+        for r in range(rn):
+            h_var = f"(w{half_idx}_{r} >> 31)"
+            lines.append(f"                float dv_{r} = fma({h_var} ? SHIFT1 : SHIFT0, xsum, fma(2.0f, db_{r}, 4.0f * dz0_{r}));")
+            if box_bits == 4:
+                lines.append(f"                dv_{r} = fma(8.0f, dz1_{r}, dv_{r});")
+            elif box_bits == 5:
+                lines.append(f"                dv_{r} = fma(8.0f, dz1_{r}, fma(16.0f, dz2_{r}, dv_{r}));")
+            lines.append(f"                a{r}[m] = fma(dv_{r}, sce_{r}, a{r}[m]);")
+        lines.append("            }")
+        lines.append("        }")
+        return "\n".join(lines)
+
+    mb_arr_decls = "    float " + ", ".join(f"a{r}[BT]" for r in range(rn)) + ";"
+    mb_arr_inits = " ".join(f"a{r}[m] = 0.0f;" for r in range(rn))
+    mb_copy_accs = " ".join(f"float acc{r} = a{r}[m];" for r in range(rn))
+
+    src = f"""
+    constexpr uint K_LANES = {k_lanes}u;
+    constexpr uint SUBS_PER_SIMD = {subs_per_simd}u;
+    constexpr uint RN = {rn}u;
+    constexpr uint BT = {b_tile}u;
+    constexpr float SHIFT0 = {shift0:.6f}f;
+    constexpr float SHIFT1 = {shift1:.6f}f;
+
+    uint N = params[0];
+    uint K = params[1];
+    uint tile_idx = threadgroup_position_in_grid.y;
+    if (tile_idx >= tile_count[0]) return;
+
+    uint ti = tile_idx * 3u;
+    uint exp = tile_meta[ti + 0u];
+    uint t_start = tile_meta[ti + 1u];
+    uint t_len = tile_meta[ti + 2u];
+
+    uint tid = thread_position_in_threadgroup.x;
+    uint simd_id = tid >> 5;
+    uint lane = thread_index_in_simdgroup;
+    uint lane_k = lane & (K_LANES - 1u);
+    uint sub_in_simd = lane >> {k_shift}u;
+
+    uint row_block = (threadgroup_position_in_grid.x * 4u + simd_id) * SUBS_PER_SIMD + sub_in_simd;
+    uint row0 = row_block * RN;
+    if (row0 >= N) return;
+{row_decls}
+
+    uint num_groups = K >> 6;
+    const device uint* w_exp = fused + (size_t)exp * ((size_t)N * num_groups * {wpg}u);
+
+    if (t_len == 1u) {{
+        uint tok = {tok_m1_expr};
+        const device T* x_ptr = x + (size_t)tok * K;
+{acc_decls}
+        for (uint g_base = 0u; g_base < num_groups; g_base += K_LANES) {{
+            uint g = g_base + lane_k;
+            bool g_valid = (g < num_groups);
+            uint g_clamped = g_valid ? g : 0u;
+            float g_mask = g_valid ? 1.0f : 0.0f;
+            const device T* x_grp = x_ptr + (size_t)g_clamped * 64u;
+{load_lines}
+{sc_decls}
+{_emit_b_sep_half(box_bits, 0, rn, use_subgain)}
+{_emit_b_sep_half(box_bits, 1, rn, use_subgain)}
+        }}
+{reduce_code}
+        if (lane_k == 0u) {{
+            device T* y_ptr = out + (size_t)t_start * N;
+{store_m1}
+        }}
+        return;
+    }}
+
+    uint toks[BT];
+{mb_arr_decls}
+    #pragma unroll
+    for (uint m = 0u; m < BT; ++m) {{
+        {mb_arr_inits}
+        toks[m] = (m < t_len) ? {tok_mb_expr} : 0u;
+    }}
+
+    for (uint g_base = 0u; g_base < num_groups; g_base += K_LANES) {{
+        uint g = g_base + lane_k;
+        bool g_valid = (g < num_groups);
+        uint g_clamped = g_valid ? g : 0u;
+        float g_mask = g_valid ? 1.0f : 0.0f;
+{load_lines}
+{sc_decls}
+{_emit_mb_half(0)}
+{_emit_mb_half(1)}
+    }}
+
+    for (uint m = 0u; m < t_len; ++m) {{
+        {mb_copy_accs}
+{reduce_code}
+        if (lane_k == 0u) {{
+            device T* y_ptr = out + (size_t)(t_start + m) * N;
+{store_m1}
+        }}
+    }}
+"""
+    tag = (
+        f"l5_grp_reg_bt{b_tile}_r{box_bits}_kl{k_lanes}_rn{rn}_sym{int(symmetric)}"
+        f"_sub{int(use_subgain)}_lhs{int(use_explicit_lhs)}"
+    )
+    kern = mx.fast.metal_kernel(
+        name=tag,
+        input_names=["x", "fused", "lhs_indices", "tile_meta", "tile_count", "params"],
+        output_names=["out"],
+        source=src,
+        header=_build_decode_header(),
+        ensure_row_contiguous=True,
+    )
+    _SPARSE_GRP_KERNELS[key] = kern
+    return kern
+
+
+# ---------------------------------------------------------------------------
+# 5. Public Grouped & Dense Matmul Dispatch (`gather_qmm_l5_grouped`, `qmm_l5`)
+# ---------------------------------------------------------------------------
+
+
+def gather_qmm_l5_grouped(
+    x_rot: mx.array,
+    fused: mx.array,
+    lhs_indices: mx.array | None,
+    rhs_indices: mx.array,
+    *,
+    box_bits: int = DEFAULT_L5_BOX_BITS,
+    symmetric: bool = True,
+    use_subgain: bool = True,
+    sorted_indices: bool = True,
+    b_tile: int | None = None,
+    backend: str = "auto",
+) -> mx.array:
+    """Grouped-expert tiled fused-g64 ``L_5`` quantized matmul (zero host sync).
+
+    Uses Apple10 NAX ``MPP::matmul2d`` (``BK=64 == L5_GROUP_SIZE``) when available on M5+,
+    ``simdgroup_matrix<float, 8, 8>`` fallback on Apple9 / FP32, and a zero-SRAM pure-register
+    ``B_sep`` sparse grouped path when average tasks per expert is sparse (``< 2.0``).
+    """
+    e_dim, n_dim, k_dim, is_2d = _infer_l5_fused_shape(fused, box_bits)
+    fused_3d = fused[None, :, :] if is_2d else fused
+    x_2d = x_rot if x_rot.ndim == 2 else x_rot.reshape(-1, k_dim)
+    out_prefix = rhs_indices.shape
+    rhs_flat = (
+        rhs_indices
+        if (rhs_indices.ndim == 1 and rhs_indices.dtype == mx.uint32)
+        else rhs_indices.reshape(-1).astype(mx.uint32)
+    )
+    m_tasks = int(rhs_flat.size)
+    if m_tasks == 0:
+        if backend not in VALID_L5_BACKENDS:
+            raise ValueError(f"Unsupported backend={backend!r}; expected one of {VALID_L5_BACKENDS}")
+        return mx.zeros((*out_prefix, n_dim), dtype=x_2d.dtype)
+
+    if lhs_indices is None:
+        if int(x_2d.shape[0]) == m_tasks:
+            lhs_flat: mx.array | None = None
+        elif rhs_indices.ndim == 2 and int(x_2d.shape[0]) == int(rhs_indices.shape[0]):
+            lhs_flat = _get_lhs_repeat(int(rhs_indices.shape[0]), int(rhs_indices.shape[1]))
+        elif int(x_2d.shape[0]) == 1:
+            lhs_flat = _get_lhs_repeat(1, m_tasks)
+        else:
+            raise ValueError(
+                f"Ambiguous lhs_indices=None for x_rot.shape={x_rot.shape} and rhs_indices.shape={rhs_indices.shape}"
+            )
+    else:
+        lhs_flat = (
+            lhs_indices
+            if (lhs_indices.ndim == 1 and lhs_indices.dtype == mx.uint32)
+            else lhs_indices.reshape(-1).astype(mx.uint32)
+        )
+
+    inv_order: mx.array | None = None
+    if not sorted_indices:
+        order = mx.argsort(rhs_flat)
+        rhs_flat = rhs_flat[order].astype(mx.uint32)
+        if lhs_flat is None:
+            lhs_flat = order.astype(mx.uint32)
+        else:
+            lhs_flat = lhs_flat[order].astype(mx.uint32)
+        inv_order = mx.argsort(order).astype(mx.uint32)
+
+    if not _metal_active():
+        if backend not in VALID_L5_BACKENDS:
+            raise ValueError(f"Unsupported backend={backend!r}; expected one of {VALID_L5_BACKENDS}")
+        out_flat = _gather_qmm_l5_cpu(
+            x_2d,
+            fused_3d,
+            lhs_flat,
+            rhs_flat,
+            box_bits=box_bits,
+            symmetric=symmetric,
+            use_subgain=use_subgain,
+        )
+        if inv_order is not None:
+            out_flat = out_flat[inv_order]
+        return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
+
+    use_explicit_lhs = lhs_flat is not None
+    lhs_in = lhs_flat if use_explicit_lhs else _get_dummy_u32()
+    eff_backend = resolve_l5_grouped_backend(backend, x_2d.dtype)
+
+    avg_per_exp = float(m_tasks) / float(max(e_dim, 1))
+    if b_tile is None and backend == "auto" and avg_per_exp < 1.0:
+        # Very sparse MoE dispatch (`< 1.0` tasks per expert, e.g. E=128, M<=8):
+        # direct zero-SRAM `B_sep` avoids tile-builder & sparse-loop overhead (`1.23x-1.33x` faster).
+        out_flat = gather_qmm_l5(
+            x_2d,
+            fused_3d,
+            rhs_flat,
+            box_bits=box_bits,
+            symmetric=symmetric,
+            use_subgain=use_subgain,
+            lhs_indices=lhs_flat if use_explicit_lhs else _get_lhs_repeat(m_tasks, 1),
+        )
+        if inv_order is not None:
+            out_flat = out_flat[inv_order]
+        return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
+
+    if b_tile is not None:
+        if b_tile <= 4:
+            mode = "sparse"
+            eff_bt = int(b_tile)
+        elif b_tile <= 16:
+            mode = "mma"
+            eff_bt = 16
+        elif b_tile <= 32 or eff_backend != "nax":
+            mode = "mma"
+            eff_bt = 32
+        else:
+            mode = "mma"
+            eff_bt = 64
+    else:
+        if avg_per_exp < 2.0:
+            mode = "sparse"
+            eff_bt = 4
+        elif avg_per_exp < 28.0:
+            mode = "mma"
+            eff_bt = 16
+        else:
+            mode = "mma"
+            eff_bt = 32
+
+    tile_meta, tile_count, max_tiles = e8_build_sorted_tiles(
+        rhs_flat, num_experts=e_dim, b_tile=eff_bt
+    )
+    params = _get_u32_params(n_dim, k_dim, m_tasks)
+
+    if mode == "sparse":
+        k_lanes, rn, _ = _bsep_config(box_bits, k_dim)
+        subs_per_simd = 32 // k_lanes
+        rows_per_tg = 4 * subs_per_simd * rn
+        n_tgs = (n_dim + rows_per_tg - 1) // rows_per_tg
+        kern = _get_l5_sparse_grouped_kernel(
+            eff_bt, box_bits, k_lanes, rn, symmetric, use_subgain, use_explicit_lhs
+        )
+        (out_flat,) = kern(
+            inputs=[x_2d, fused_3d, lhs_in, tile_meta, tile_count, params],
+            template=[("T", x_2d.dtype)],
+            grid=(n_tgs * 128, max_tiles, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(m_tasks, n_dim)],
+            output_dtypes=[x_2d.dtype],
+        )
+    elif eff_backend == "nax":
+        bn = 64
+        n_tgs = (n_dim + bn - 1) // bn
+        kern = _get_l5_nax_kernel(
+            "grouped", eff_bt, bn, box_bits, symmetric, use_subgain, x_2d.dtype, use_explicit_lhs
+        )
+        (out_flat,) = kern(
+            inputs=[x_2d, fused_3d, lhs_in, tile_meta, tile_count, params],
+            grid=(n_tgs * 128, max_tiles, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(m_tasks, n_dim)],
+            output_dtypes=[x_2d.dtype],
+        )
+    else:
+        bn = 64
+        n_tgs = (n_dim + bn - 1) // bn
+        kern = _get_l5_mma_kernel(
+            "grouped", eff_bt, bn, box_bits, symmetric, use_subgain, x_2d.dtype, use_explicit_lhs
+        )
+        (out_flat,) = kern(
+            inputs=[x_2d, fused_3d, lhs_in, tile_meta, tile_count, params],
+            grid=(n_tgs * 128, max_tiles, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(m_tasks, n_dim)],
+            output_dtypes=[x_2d.dtype],
+        )
+
+    if inv_order is not None:
+        out_flat = out_flat[inv_order]
+    return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
+
+
+def qmm_l5(
+    x_rot: mx.array,
+    fused: mx.array,
+    *,
+    box_bits: int = DEFAULT_L5_BOX_BITS,
+    symmetric: bool = True,
+    use_subgain: bool = True,
+    backend: str = "auto",
+    tiled_min_tokens: int = DEFAULT_L5_DENSE_TILED_MIN_TOKENS,
+    dense_bm: int | None = None,
+) -> mx.array:
+    """Dense fused-g64 ``L_5`` quantized matrix multiply ``x_rot @ W_L5^T``.
+
+    Dispatch policy:
+      - ``M_tok < tiled_min_tokens`` (default ``M_tok == 1``): zero-TG-SRAM ``B_sep`` QMV.
+      - ``M_tok >= tiled_min_tokens`` (default ``M_tok >= 2``, MTP verify & prefill):
+        direct zero-tile-builder Apple10 NAX ``MPP::matmul2d`` (``BK=64``) on M5+ FP16/BF16,
+        or ``simdgroup_matrix<float, 8, 8>`` on Apple9 / FP32.
+      - CPU devices: exact NumPy FP32 dequantize + matmul fallback.
+    """
+    e_dim, n_dim, k_dim, is_2d = _infer_l5_fused_shape(fused, box_bits)
+    if e_dim != 1:
+        raise ValueError(f"qmm_l5 expects 2D (N, K_words) or (1, N, K_words) weights, got {fused.shape}")
+    if int(x_rot.shape[-1]) != k_dim:
+        raise ValueError(f"x_rot last dim {x_rot.shape[-1]} != weight K={k_dim}")
+    if backend not in VALID_L5_BACKENDS:
+        raise ValueError(f"Unsupported backend={backend!r}; expected one of {VALID_L5_BACKENDS}")
+
+    out_prefix = tuple(int(d) for d in x_rot.shape[:-1])
+    m_rows = int(math.prod(out_prefix)) if out_prefix else 1
+    if m_rows == 0:
+        return mx.zeros((*out_prefix, n_dim), dtype=x_rot.dtype)
+
+    x_2d = x_rot if x_rot.ndim == 2 else x_rot.reshape(m_rows, k_dim)
+    fused_2d = fused if is_2d else fused[0]
+
+    if not _metal_active():
+        rhs0 = mx.zeros((m_rows,), dtype=mx.uint32)
+        out_2d = _gather_qmm_l5_cpu(
+            x_2d,
+            fused_2d[None, :, :],
+            None,
+            rhs0,
+            box_bits=box_bits,
+            symmetric=symmetric,
+            use_subgain=use_subgain,
+        )
+        return out_2d.reshape(*out_prefix, n_dim)
+
+    if m_rows < max(1, int(tiled_min_tokens)):
+        rhs0 = _get_dummy_u32() if m_rows == 1 else mx.zeros((m_rows,), dtype=mx.uint32)
+        lhs0 = _get_dummy_u32() if m_rows == 1 else _get_lhs_repeat(m_rows, 1)
+        out_2d = gather_qmm_l5(
+            x_2d,
+            fused_2d[None, :, :],
+            rhs0,
+            box_bits=box_bits,
+            symmetric=symmetric,
+            use_subgain=use_subgain,
+            lhs_indices=lhs0,
+        )
+        return out_2d.reshape(*out_prefix, n_dim)
+
+    if m_rows == 2 and box_bits <= 4 and dense_bm is None and backend == "auto":
+        # Zero-TG-SRAM 2-token register-tiled `B_sep` beats NAX by `1.34x` and `E8-3b` by `1.12x` at M=2.
+        k_lanes = _select_k_lanes(k_dim, max_k_lanes=32)
+        rn = 2 if box_bits <= 4 else 1
+        tg_simds = 4
+        tg_threads = tg_simds * 32
+        subs_per_simd = 32 // k_lanes
+        rows_per_tg = tg_simds * subs_per_simd * rn
+        n_tgs = (n_dim + rows_per_tg - 1) // rows_per_tg
+        params = _get_u32_params(n_dim, k_dim, m_rows)
+        kern = _get_l5_b_sep_mt_kernel(
+            bm=2,
+            box_bits=box_bits,
+            k_lanes=k_lanes,
+            rn=rn,
+            tg_simds=tg_simds,
+            symmetric=symmetric,
+            use_subgain=use_subgain,
+        )
+        (out_2d,) = kern(
+            inputs=[x_2d, fused_2d, params],
+            template=[("T", x_2d.dtype)],
+            grid=(n_tgs * tg_threads, 1, 1),
+            threadgroup=(tg_threads, 1, 1),
+            output_shapes=[(m_rows, n_dim)],
+            output_dtypes=[x_2d.dtype],
+        )
+        return out_2d.reshape(*out_prefix, n_dim)
+
+    eff_backend = resolve_l5_grouped_backend(backend, x_2d.dtype)
+    bn = 64
+    n_tgs = (n_dim + bn - 1) // bn
+    params = _get_u32_params(n_dim, k_dim, m_rows)
+
+    if eff_backend == "nax":
+        if dense_bm is not None:
+            bm = int(dense_bm)
+        elif m_rows <= 8:
+            bm = 8
+        elif m_rows <= 16:
+            bm = 16
+        elif m_rows <= 48:
+            bm = 32
+        else:
+            bm = 64
+        m_tgs = (m_rows + bm - 1) // bm
+        kern = _get_l5_nax_kernel(
+            "dense", bm, bn, box_bits, symmetric, use_subgain, x_2d.dtype, False
+        )
+        (out_2d,) = kern(
+            inputs=[x_2d, fused_2d, params],
+            grid=(n_tgs * 128, m_tgs, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(m_rows, n_dim)],
+            output_dtypes=[x_2d.dtype],
+        )
+        return out_2d.reshape(*out_prefix, n_dim)
+
+    bm = 16 if (dense_bm == 16 or (dense_bm is None and m_rows <= 16)) else 32
+    m_tgs = (m_rows + bm - 1) // bm
+    kern = _get_l5_mma_kernel(
+        "dense", bm, bn, box_bits, symmetric, use_subgain, x_2d.dtype, False
+    )
+    (out_2d,) = kern(
+        inputs=[x_2d, fused_2d, params],
+        grid=(n_tgs * 128, m_tgs, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(m_rows, n_dim)],
+        output_dtypes=[x_2d.dtype],
+    )
+    return out_2d.reshape(*out_prefix, n_dim)
+
+
+# ---------------------------------------------------------------------------
+# 6. Drop-In MLX Modules (`L5Linear`, `L5ExpertProjection`, `FastL5SwitchGLUAdapter`)
+# ---------------------------------------------------------------------------
+
+
+def _extract_module_weight_and_bias(mod: Any) -> tuple[mx.array, mx.array | None]:
+    """Extract dense FP/BF16 weight (dequantizing if ``QuantizedLinear``) and optional bias."""
+    if hasattr(mod, "scales") and hasattr(mod, "bits") and hasattr(mod, "group_size"):
+        w = mx.dequantize(
+            mod.weight,
+            mod.scales,
+            getattr(mod, "biases", None),
+            group_size=int(mod.group_size),
+            bits=int(mod.bits),
+        )
+    else:
+        w = mod.weight
+    bias = getattr(mod, "bias", None)
+    return w, bias
+
+
+class L5Linear(nn.Module):
+    """Drop-in ``nn.Linear`` replacement backed by bit-planed fused-g64 ``L_5`` weights.
+
+    Supports ``box_bits in {4, 5}`` (``3.000 / 4.000 bpw`` exact; ``3`` allowed for codec tests),
+    ``input_transform in {"fwht64", "rht4096", "none"}``, and mandatory 6-bit sub-gain by default.
+    """
+
+    def __init__(
+        self,
+        fused: mx.array,
+        bias: mx.array | None = None,
+        *,
+        box_bits: int = DEFAULT_L5_BOX_BITS,
+        symmetric: bool = True,
+        use_subgain: bool = True,
+        input_transform: str = "fwht64",
+        rht_sign_bits: mx.array | None = None,
+        rht_seed: int = DEFAULT_L5_RHT_SEED,
+        rht_block_size: int = DEFAULT_L5_RHT_BLOCK_SIZE,
+        backend: str = "auto",
+        tiled_min_tokens: int = DEFAULT_L5_DENSE_TILED_MIN_TOKENS,
+    ) -> None:
+        super().__init__()
+        r = _validate_box_bits(box_bits)
+        in_tf = _validate_input_transform(input_transform)
+        if backend not in VALID_L5_BACKENDS:
+            raise ValueError(f"Unsupported backend={backend!r}; expected one of {VALID_L5_BACKENDS}")
+        e_dim, n_dim, k_dim, is_2d = _infer_l5_fused_shape(fused, r)
+        if e_dim != 1:
+            raise ValueError(f"L5Linear requires 2D (N, K_words) fused weights, got {fused.shape}")
+        if in_tf == "rht4096" and k_dim % int(rht_block_size) != 0:
+            raise ValueError(f"in_features={k_dim} must be divisible by rht_block_size={rht_block_size}")
+
+        self.fused = fused if is_2d else fused[0]
+        if bias is not None:
+            self.bias: mx.array | None = bias
+        else:
+            self.bias = None
+        if in_tf == "rht4096":
+            self.rht_sign_bits: mx.array | None = (
+                make_rht_sign_bits(rht_block_size, seed=rht_seed)
+                if rht_sign_bits is None
+                else rht_sign_bits
+            )
+        else:
+            self.rht_sign_bits = None
+
+        self.box_bits = r
+        self.symmetric = bool(symmetric)
+        self.use_subgain = bool(use_subgain)
+        self.input_transform = in_tf
+        self.rht_seed = int(rht_seed)
+        self.rht_block_size = int(rht_block_size)
+        self.backend = str(backend)
+        self.tiled_min_tokens = int(tiled_min_tokens)
+        self.out_features = n_dim
+        self.in_features = k_dim
+        self.spec = {
+            "mode": "l5_fused_g64",
+            "box_bits": self.box_bits,
+            "bpw": L5_FUSED_BPW[self.box_bits],
+            "group_size": L5_GROUP_SIZE,
+            "symmetric": self.symmetric,
+            "use_subgain": self.use_subgain,
+            "input_transform": self.input_transform,
+            "rht_block_size": self.rht_block_size if in_tf == "rht4096" else 0,
+            "backend": self.backend,
+        }
+
+    def transform_input(self, x: mx.array) -> mx.array:
+        if self.input_transform == "fwht64":
+            return fwht64_metal(x)
+        if self.input_transform == "rht4096":
+            return rht4096_metal(
+                x,
+                sign_bits=self.rht_sign_bits,
+                seed=self.rht_seed,
+                block_size=self.rht_block_size,
+            )
+        return x
+
+    def forward_rotated(self, x_rot: mx.array) -> mx.array:
+        y = qmm_l5(
+            x_rot,
+            self.fused,
+            box_bits=self.box_bits,
+            symmetric=self.symmetric,
+            use_subgain=self.use_subgain,
+            backend=self.backend,
+            tiled_min_tokens=self.tiled_min_tokens,
+        )
+        if self.bias is not None:
+            y = y + self.bias
+        return y
+
+    def __call__(self, x: mx.array) -> mx.array:
+        return self.forward_rotated(self.transform_input(x))
+
+    @classmethod
+    def from_linear(
+        cls,
+        linear: nn.Module,
+        *,
+        box_bits: int = DEFAULT_L5_BOX_BITS,
+        input_transform: str = "fwht64",
+        encoder_mode: str = "fast",
+        use_subgain: bool = True,
+        symmetric: bool = True,
+        rht_sign_bits: mx.array | None = None,
+        rht_seed: int = DEFAULT_L5_RHT_SEED,
+        rht_block_size: int = DEFAULT_L5_RHT_BLOCK_SIZE,
+        backend: str = "auto",
+        tiled_min_tokens: int = DEFAULT_L5_DENSE_TILED_MIN_TOKENS,
+        alpha_grid: tuple[float, ...] | None = None,
+    ) -> L5Linear:
+        """Convert an ``nn.Linear`` (or ``nn.QuantizedLinear``) into a fused-g64 ``L5Linear``."""
+        w, bias = _extract_module_weight_and_bias(linear)
+        eff_sb = (
+            make_rht_sign_bits(rht_block_size, seed=rht_seed)
+            if (input_transform == "rht4096" and rht_sign_bits is None)
+            else rht_sign_bits
+        )
+        fused = quantize_l5_layer_weights(
+            w,
+            box_bits=box_bits,
+            encoder_mode=encoder_mode,
+            input_transform=input_transform,
+            rht_sign_bits=eff_sb,
+            rht_seed=rht_seed,
+            rht_block_size=rht_block_size,
+            use_subgain=use_subgain,
+            symmetric=symmetric,
+            alpha_grid=alpha_grid,
+            return_stats=False,
+        )
+        assert isinstance(fused, mx.array)
+        return cls(
+            fused,
+            bias=bias,
+            box_bits=box_bits,
+            symmetric=symmetric,
+            use_subgain=use_subgain,
+            input_transform=input_transform,
+            rht_sign_bits=eff_sb,
+            rht_seed=rht_seed,
+            rht_block_size=rht_block_size,
+            backend=backend,
+            tiled_min_tokens=tiled_min_tokens,
+        )
+
+
+class L5ExpertProjection(nn.Module):
+    """Bit-planed fused-g64 ``L_5`` expert projection with QMV decode + grouped NAX/MMA prefill."""
+
+    def __init__(
+        self,
+        fused: mx.array,
+        *,
+        box_bits: int = DEFAULT_L5_BOX_BITS,
+        symmetric: bool = True,
+        use_subgain: bool = True,
+        input_transform: str = "fwht64",
+        rht_sign_bits: mx.array | None = None,
+        rht_seed: int = DEFAULT_L5_RHT_SEED,
+        rht_block_size: int = DEFAULT_L5_RHT_BLOCK_SIZE,
+        backend: str = "auto",
+    ) -> None:
+        super().__init__()
+        r = _validate_box_bits(box_bits)
+        in_tf = _validate_input_transform(input_transform)
+        if backend not in VALID_L5_BACKENDS:
+            raise ValueError(f"Unsupported backend={backend!r}; expected one of {VALID_L5_BACKENDS}")
+        if fused.ndim != 3:
+            raise ValueError(f"Expected 3D fused codes (E, N, K_words), got {fused.shape}")
+        e_dim, n_dim, k_dim, _ = _infer_l5_fused_shape(fused, r)
+        if in_tf == "rht4096" and k_dim % int(rht_block_size) != 0:
+            raise ValueError(f"in_dim={k_dim} must be divisible by rht_block_size={rht_block_size}")
+
+        self.fused = fused
+        if in_tf == "rht4096":
+            self.rht_sign_bits: mx.array | None = (
+                make_rht_sign_bits(rht_block_size, seed=rht_seed)
+                if rht_sign_bits is None
+                else rht_sign_bits
+            )
+        else:
+            self.rht_sign_bits = None
+
+        self.box_bits = r
+        self.symmetric = bool(symmetric)
+        self.use_subgain = bool(use_subgain)
+        self.input_transform = in_tf
+        self.rht_seed = int(rht_seed)
+        self.rht_block_size = int(rht_block_size)
+        self.backend = str(backend)
+        self.num_experts = e_dim
+        self.out_dim = n_dim
+        self.in_dim = k_dim
+        self.spec = {
+            "mode": "l5_fused_g64",
+            "box_bits": self.box_bits,
+            "bpw": L5_FUSED_BPW[self.box_bits],
+            "group_size": L5_GROUP_SIZE,
+            "symmetric": self.symmetric,
+            "use_subgain": self.use_subgain,
+            "input_transform": self.input_transform,
+            "backend": self.backend,
+        }
+
+    def transform_input(self, x: mx.array) -> mx.array:
+        if self.input_transform == "fwht64":
+            return fwht64_metal(x)
+        if self.input_transform == "rht4096":
+            return rht4096_metal(
+                x,
+                sign_bits=self.rht_sign_bits,
+                seed=self.rht_seed,
+                block_size=self.rht_block_size,
+            )
+        return x
+
+    def forward_rotated(
+        self,
+        x_rot: mx.array,
+        lhs: mx.array | None,
+        rhs: mx.array,
+    ) -> mx.array:
+        """Execute un-grouped pure-register `gather_qmm_l5` (optimal for ``M_tok <= 4``)."""
+        return gather_qmm_l5(
+            x_rot,
+            self.fused,
+            rhs,
+            box_bits=self.box_bits,
+            symmetric=self.symmetric,
+            use_subgain=self.use_subgain,
+            lhs_indices=lhs,
+        )
+
+    def forward_rotated_grouped(
+        self,
+        x_rot: mx.array,
+        lhs: mx.array | None,
+        rhs: mx.array,
+        *,
+        sorted_indices: bool = True,
+        backend: str | None = None,
+    ) -> mx.array:
+        """Execute grouped-expert tiled `gather_qmm_l5_grouped` (Apple10 NAX or simdgroup)."""
+        return gather_qmm_l5_grouped(
+            x_rot,
+            self.fused,
+            lhs,
+            rhs,
+            box_bits=self.box_bits,
+            symmetric=self.symmetric,
+            use_subgain=self.use_subgain,
+            sorted_indices=sorted_indices,
+            backend=self.backend if backend is None else backend,
+        )
+
+    def __call__(
+        self,
+        x: mx.array,
+        lhs: mx.array | None,
+        rhs: mx.array,
+        *,
+        sorted_indices: bool = True,
+    ) -> mx.array:
+        x_rot = self.transform_input(x)
+        if sorted_indices and int(rhs.size) >= 64:
+            return self.forward_rotated_grouped(x_rot, lhs, rhs, sorted_indices=True)
+        return self.forward_rotated(x_rot, lhs, rhs)
+
+    @classmethod
+    def from_weight(
+        cls,
+        weight: mx.array | np.ndarray,
+        *,
+        box_bits: int = DEFAULT_L5_BOX_BITS,
+        input_transform: str = "fwht64",
+        encoder_mode: str = "fast",
+        use_subgain: bool = True,
+        symmetric: bool = True,
+        rht_sign_bits: mx.array | None = None,
+        rht_seed: int = DEFAULT_L5_RHT_SEED,
+        rht_block_size: int = DEFAULT_L5_RHT_BLOCK_SIZE,
+        backend: str = "auto",
+        alpha_grid: tuple[float, ...] | None = None,
+        chunk_rows: int = 8192,
+    ) -> L5ExpertProjection:
+        """Quantize a 3D ``(E, N, K)`` expert weight tensor into an ``L5ExpertProjection``."""
+        eff_sb = (
+            make_rht_sign_bits(rht_block_size, seed=rht_seed)
+            if (input_transform == "rht4096" and rht_sign_bits is None)
+            else rht_sign_bits
+        )
+        fused = quantize_l5_layer_weights(
+            weight,
+            box_bits=box_bits,
+            encoder_mode=encoder_mode,
+            input_transform=input_transform,
+            rht_sign_bits=eff_sb,
+            rht_seed=rht_seed,
+            rht_block_size=rht_block_size,
+            use_subgain=use_subgain,
+            symmetric=symmetric,
+            alpha_grid=alpha_grid,
+            chunk_rows=chunk_rows,
+            return_stats=False,
+        )
+        assert isinstance(fused, mx.array)
+        return cls(
+            fused,
+            box_bits=box_bits,
+            symmetric=symmetric,
+            use_subgain=use_subgain,
+            input_transform=input_transform,
+            rht_sign_bits=eff_sb,
+            rht_seed=rht_seed,
+            rht_block_size=rht_block_size,
+            backend=backend,
+        )
+
+
+class FastL5SwitchGLUAdapter(nn.Module):
+    """Drop-in ``_SwitchGLU`` replacement combining fused-g64 ``L_5`` decode + grouped NAX/MMA prefill.
+
+    Matches `FastE8SwitchGLUAdapter` ergonomics and reuses `fwht64_metal` + `fused_swiglu_fwht64`
+    from `fast_shared.e8_lattice`.
+    """
+
+    def __init__(
+        self,
+        gate_up_proj: L5ExpertProjection,
+        down_proj: L5ExpertProjection,
+        *,
+        grouped_min_tokens: int = DEFAULT_L5_GROUPED_MIN_TOKENS,
+        fused_swiglu_min_rows: int = DEFAULT_L5_FUSED_SWIGLU_MIN_ROWS,
+        backend: str = "auto",
+        fwht_fn: Any = None,
+    ) -> None:
+        super().__init__()
+        if grouped_min_tokens < 1:
+            raise ValueError(f"grouped_min_tokens must be >= 1, got {grouped_min_tokens}")
+        if fused_swiglu_min_rows < 0:
+            raise ValueError(f"fused_swiglu_min_rows must be >= 0, got {fused_swiglu_min_rows}")
+        if backend not in VALID_L5_BACKENDS:
+            raise ValueError(f"Unsupported backend={backend!r}; expected one of {VALID_L5_BACKENDS}")
+        self.gate_up_proj = gate_up_proj
+        self.down_proj = down_proj
+        self._offload = None
+        self.grouped_min_tokens = int(grouped_min_tokens)
+        self.fused_swiglu_min_rows = int(fused_swiglu_min_rows)
+        self.backend = str(backend)
+        object.__setattr__(
+            self, "_fwht_fn", fwht64_metal if fwht_fn is None else fwht_fn
+        )
+
+    def _swiglu_rot(self, gu: mx.array) -> mx.array:
+        n_rows = int(gu.size) // int(gu.shape[-1])
+        if (
+            self.down_proj.input_transform == "fwht64"
+            and n_rows >= self.fused_swiglu_min_rows
+        ):
+            return fused_swiglu_fwht64(gu)
+        from .gdn_kernels import fused_swiglu
+
+        gate, up = mx.split(gu, 2, axis=-1)
+        act = fused_swiglu(gate, up)
+        if self.down_proj.input_transform == "fwht64":
+            return self._fwht_fn(act)
+        return self.down_proj.transform_input(act)
+
+    def forward_sorted(
+        self, x: mx.array, experts: mx.array
+    ) -> tuple[mx.array, mx.array]:
+        """Exact drop-in for ``_SwitchGLU.forward_sorted(x, experts)`` -> ``(down [M, 1, H], inv_order)``."""
+        m_tok = int(x.shape[0])
+        order = mx.argsort(experts.reshape(-1))
+        rhs = experts.reshape(-1)[order].astype(mx.uint32)
+        lhs = (order // int(experts.shape[-1])).astype(mx.uint32)
+
+        x_rot = (
+            self._fwht_fn(x)
+            if self.gate_up_proj.input_transform == "fwht64"
+            else self.gate_up_proj.transform_input(x)
+        )
+        if m_tok >= self.grouped_min_tokens:
+            gu = self.gate_up_proj.forward_rotated_grouped(
+                x_rot, lhs, rhs, sorted_indices=True, backend=self.backend
+            )
+            h_rot = self._swiglu_rot(gu)
+            down_2d = self.down_proj.forward_rotated_grouped(
+                h_rot, None, rhs, sorted_indices=True, backend=self.backend
+            )
+        else:
+            gu = self.gate_up_proj.forward_rotated(x_rot, lhs, rhs)
+            h_rot = self._swiglu_rot(gu)
+            down_2d = self.down_proj.forward_rotated(h_rot, None, rhs)
+
+        inv_order = mx.argsort(order).astype(mx.uint32)
+        return down_2d[:, None, :], inv_order
+
+    def __call__(
+        self, x: mx.array, experts: mx.array, *, exact: bool = False
+    ) -> mx.array:
+        """Exact drop-in for ``_SwitchGLU.__call__(x, experts, exact=...)`` -> ``(*experts.shape, H)``."""
+        m_tok = int(x.shape[0])
+        if exact or m_tok < self.grouped_min_tokens:
+            x_rot = (
+                self._fwht_fn(x)
+                if self.gate_up_proj.input_transform == "fwht64"
+                else self.gate_up_proj.transform_input(x)
+            )
+            gu = self.gate_up_proj.forward_rotated(x_rot, None, experts)
+            h_rot = self._swiglu_rot(gu)
+            h_rot_2d = h_rot.reshape(-1, int(h_rot.shape[-1]))
+            rhs_1d = experts.reshape(-1).astype(mx.uint32)
+            down_2d = self.down_proj.forward_rotated(h_rot_2d, None, rhs_1d)
+            return down_2d.reshape(*experts.shape, int(x.shape[-1]))
+
+        down, inv_order = self.forward_sorted(x, experts)
+        return down[inv_order].reshape(*experts.shape, int(x.shape[-1]))
+
+    @classmethod
+    def from_switch_glu(
+        cls,
+        switch_glu: Any,
+        *,
+        box_bits: int = DEFAULT_L5_BOX_BITS,
+        encoder_mode: str = "fast",
+        use_subgain: bool = True,
+        symmetric: bool = True,
+        input_transform: str = "fwht64",
+        grouped_min_tokens: int = DEFAULT_L5_GROUPED_MIN_TOKENS,
+        fused_swiglu_min_rows: int = DEFAULT_L5_FUSED_SWIGLU_MIN_ROWS,
+        backend: str = "auto",
+        alpha_grid: tuple[float, ...] | None = None,
+        chunk_rows: int = 8192,
+    ) -> FastL5SwitchGLUAdapter:
+        """Convert a ``SwitchGLU`` / ``_SwitchGLU`` module into a ``FastL5SwitchGLUAdapter``."""
+        if hasattr(switch_glu, "gate_up_proj"):
+            w_gu, _ = _extract_module_weight_and_bias(switch_glu.gate_up_proj)
+        elif hasattr(switch_glu, "gate_proj") and hasattr(switch_glu, "up_proj"):
+            w_g, _ = _extract_module_weight_and_bias(switch_glu.gate_proj)
+            w_u, _ = _extract_module_weight_and_bias(switch_glu.up_proj)
+            w_gu = mx.concatenate([w_g, w_u], axis=1)
+        else:
+            raise ValueError(
+                "Expected switch_glu with either 'gate_up_proj' or ('gate_proj', 'up_proj')"
+            )
+        w_dn, _ = _extract_module_weight_and_bias(switch_glu.down_proj)
+
+        gu_proj = L5ExpertProjection.from_weight(
+            w_gu,
+            box_bits=box_bits,
+            input_transform=input_transform,
+            encoder_mode=encoder_mode,
+            use_subgain=use_subgain,
+            symmetric=symmetric,
+            backend=backend,
+            alpha_grid=alpha_grid,
+            chunk_rows=chunk_rows,
+        )
+        dn_proj = L5ExpertProjection.from_weight(
+            w_dn,
+            box_bits=box_bits,
+            input_transform=input_transform,
+            encoder_mode=encoder_mode,
+            use_subgain=use_subgain,
+            symmetric=symmetric,
+            backend=backend,
+            alpha_grid=alpha_grid,
+            chunk_rows=chunk_rows,
+        )
+        return cls(
+            gu_proj,
+            dn_proj,
+            grouped_min_tokens=grouped_min_tokens,
+            fused_swiglu_min_rows=fused_swiglu_min_rows,
+            backend=backend,
+        )
+
+
+__all__ = [
+    "DEFAULT_L5_BOX_BITS",
+    "DEFAULT_L5_DENSE_TILED_MIN_TOKENS",
+    "DEFAULT_L5_FUSED_SWIGLU_MIN_ROWS",
+    "DEFAULT_L5_GROUPED_MIN_TOKENS",
+    "DEFAULT_L5_RHT_BLOCK_SIZE",
+    "DEFAULT_L5_RHT_SEED",
+    "FastL5SwitchGLUAdapter",
+    "L5ExpertProjection",
+    "L5Linear",
+    "L5QuantLayerStats",
+    "VALID_L5_BACKENDS",
+    "VALID_L5_ENCODER_MODES",
+    "VALID_L5_INPUT_TRANSFORMS",
+    "VALID_RHT_BLOCK_SIZES",
+    "gather_qmm_l5",
+    "gather_qmm_l5_grouped",
+    "make_rht_sign_bits",
+    "qmm_l5",
+    "quantize_l5_layer_weights",
+    "resolve_l5_grouped_backend",
+    "rht4096_metal",
+]
