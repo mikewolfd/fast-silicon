@@ -13,11 +13,14 @@ import numpy as np
 import pytest
 
 from fast_shared.e8_lattice import (
+    DEFAULT_E8_CL1152_MIN_K,
     DEFAULT_E8_FUSED_SWIGLU_MIN_ROWS,
+    E8_CL1152_WORDS_PER_TILE,
     E8_DIM,
     E8_GROUP_SIZE,
     E8ExpertProjection,
     FastE8SwitchGLUAdapter,
+    dequantize_e8_2b_cl1152_np,
     dequantize_e8_np,
     discover_e8_layer_files,
     e8_build_sorted_tiles,
@@ -25,14 +28,20 @@ from fast_shared.e8_lattice import (
     fused_swiglu_fwht64,
     fwht64_metal,
     gather_qmm_e8,
+    gather_qmm_e8_cl1152,
     gather_qmm_e8_grouped,
     load_e8_layer_tensors,
+    load_e8_switch_glu_adapter,
     nearest_e8,
     nearest_e8_bounded,
+    pack_e8_2b_cl1152,
+    pack_e8_2b_cl1152_mx,
     pack_e8_codes,
     quantize_e8_block,
     quantize_e8_layer_weights,
     resolve_e8_grouped_backend,
+    unpack_e8_2b_cl1152,
+    unpack_e8_2b_cl1152_mx,
     unpack_e8_codes,
 )
 from fast_shared.gdn_kernels import fused_swiglu
@@ -60,7 +69,23 @@ def _bf16_u16(arr: mx.array) -> np.ndarray:
 
 
 def _has_metal() -> bool:
+    if os.environ.get("FAST_SILICON_CPU_ONLY") == "1":
+        return False
     return mx.metal.is_available()
+
+
+@pytest.fixture(autouse=True)
+def _honor_cpu_only_env():
+    """Force mx.cpu for every test when FAST_SILICON_CPU_ONLY=1 (never touches host GPU)."""
+    if os.environ.get("FAST_SILICON_CPU_ONLY") == "1":
+        prev = mx.default_device()
+        mx.set_default_device(mx.cpu)
+        try:
+            yield
+        finally:
+            mx.set_default_device(prev)
+    else:
+        yield
 
 
 # ---------------------------------------------------------------------------
@@ -526,3 +551,200 @@ def test_discover_and_load_e8_layer_helpers(tmp_path: Path) -> None:
     gu_c, gu_s, dn_c, dn_s = load_e8_layer_tensors(manifest.root, 0, manifest.layer_files[0])
     assert gu_c.shape == (4, 128, 6) and gu_s.shape == (4, 128, 1)
     assert dn_c.shape == (4, 64, 6) and dn_s.shape == (4, 64, 1)
+
+
+# ---------------------------------------------------------------------------
+# 7. E8-2b Inline-Scale `cl_r4k1024` (1152 B = 9x128 B) Codec, CPU Fallback & Gating
+# ---------------------------------------------------------------------------
+
+
+def test_e8_2b_cl1152_pack_unpack_bijection_and_mx_parity() -> None:
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        rng = np.random.default_rng(20261207)
+        for e_dim, n_dim, k_dim in ((2, 7, 64), (3, 133, 192), (2, 16, 1024), (2, 8, 2048)):
+            w_np = (rng.standard_normal((e_dim, n_dim, k_dim)) * 0.2).astype(np.float32)
+            for sym in (True, False):
+                c_mx, s_mx = quantize_e8_block(w_np, bits=2, symmetric=sym, alpha_grid=(1.0,))
+                mx.eval(c_mx, s_mx)  # guard: allow-eval
+                c_np = np.asarray(c_mx, dtype=np.uint32)
+                s_np = np.asarray(s_mx, dtype=np.float16)
+
+                cl_np = pack_e8_2b_cl1152(c_np, s_np)
+                cl_mx = pack_e8_2b_cl1152_mx(c_mx, s_mx)
+                mx.eval(cl_mx)  # guard: allow-eval
+
+                assert cl_mx.dtype == mx.uint32
+                assert np.array_equal(np.asarray(cl_mx, dtype=np.uint32), cl_np)
+
+                if n_dim % 4 == 0 and k_dim % 1024 == 0:
+                    actual_bpw = (cl_np.nbytes * 8.0) / float(e_dim * n_dim * k_dim)
+                    assert actual_bpw == 2.25
+                    assert cl_np.shape == (e_dim, n_dim // 4, (k_dim // 1024) * E8_CL1152_WORDS_PER_TILE)
+
+                c_rt, s_rt = unpack_e8_2b_cl1152(cl_np, n_dim=n_dim, k_dim=k_dim)
+                assert np.array_equal(c_rt, c_np)
+                assert np.array_equal(s_rt.view(np.uint16), s_np.view(np.uint16))
+
+                c_rt_mx, s_rt_mx = unpack_e8_2b_cl1152_mx(cl_mx, n_dim=n_dim, k_dim=k_dim)
+                mx.eval(c_rt_mx, s_rt_mx)  # guard: allow-eval
+                assert c_rt_mx.dtype == mx.uint32 and s_rt_mx.dtype == mx.float16
+                assert np.array_equal(np.asarray(c_rt_mx, dtype=np.uint32), c_np)
+                assert np.array_equal(np.asarray(s_rt_mx.view(mx.uint16)), s_np.view(np.uint16))
+
+                ref_deq = dequantize_e8_np(c_np, s_np, bits=2, symmetric=sym)
+                got_deq = dequantize_e8_2b_cl1152_np(cl_np, n_dim=n_dim, k_dim=k_dim, symmetric=sym)
+                assert float(np.max(np.abs(ref_deq - got_deq))) == 0.0
+
+        with pytest.raises(ValueError, match="Expected 3D"):
+            pack_e8_2b_cl1152(np.zeros((4, 4), dtype=np.uint32), np.zeros((4, 1), dtype=np.float16))
+        with pytest.raises(ValueError, match="Shape mismatch"):
+            pack_e8_2b_cl1152_mx(mx.zeros((2, 4, 8), dtype=mx.uint32), mx.zeros((2, 4, 1), dtype=mx.float16))
+        with pytest.raises(ValueError, match="multiple of 64"):
+            unpack_e8_2b_cl1152(np.zeros((1, 1, 288), dtype=np.uint32), n_dim=4, k_dim=100)
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+@pytest.mark.parametrize("symmetric", [True, False])
+def test_gather_qmm_e8_cl1152_cpu_fallback_and_non_aligned(symmetric: bool) -> None:
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        rng = np.random.default_rng(700 + int(symmetric))
+        for e_dim, n_dim, k_dim, b_dim, top_k in ((3, 133, 192, 2, 2), (4, 16, 1024, 1, 3)):
+            w_np = (rng.standard_normal((e_dim, n_dim, k_dim)) * 0.15).astype(np.float32)
+            c_mx, s_mx = quantize_e8_block(w_np, bits=2, symmetric=symmetric, alpha_grid=(1.0,))
+            cl_mx = pack_e8_2b_cl1152_mx(c_mx, s_mx)
+            rhs_2d = mx.array(
+                np.stack([rng.choice(e_dim, size=top_k, replace=False) for _ in range(b_dim)], axis=0),
+                dtype=mx.uint32,
+            )
+            mx.eval(c_mx, s_mx, cl_mx, rhs_2d)  # guard: allow-eval
+
+            for dtype in (mx.float32, mx.float16, mx.bfloat16):
+                x_np = (rng.standard_normal((b_dim, k_dim)) * 0.25).astype(np.float32)
+                x_mx = mx.array(x_np, dtype=dtype)
+                mx.eval(x_mx)  # guard: allow-eval
+
+                y_ref = gather_qmm_e8(x_mx, c_mx, s_mx, rhs_2d, bits=2, symmetric=symmetric)
+                y_cl = gather_qmm_e8_cl1152(
+                    x_mx, cl_mx, rhs_2d, n_dim=n_dim, symmetric=symmetric
+                )
+                mx.eval(y_ref, y_cl)  # guard: allow-eval
+                assert y_cl.shape == (b_dim, top_k, n_dim) and y_cl.dtype == dtype
+                assert np.array_equal(
+                    np.asarray(y_cl.astype(mx.float32)),  # guard: allow-fp32
+                    np.asarray(y_ref.astype(mx.float32)),  # guard: allow-fp32
+                )
+
+            # Empty rhs_indices returns zero tensor with right shape and dtype
+            y_empty = gather_qmm_e8_cl1152(
+                mx.zeros((1, k_dim), dtype=mx.float16),
+                cl_mx,
+                mx.zeros((0,), dtype=mx.uint32),
+                n_dim=n_dim,
+                symmetric=symmetric,
+            )
+            mx.eval(y_empty)  # guard: allow-eval
+            assert y_empty.shape == (0, n_dim) and y_empty.dtype == mx.float16
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+def test_e8_expert_projection_and_switch_glu_cl1152_gating_cpu(tmp_path: Path) -> None:
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        rng = np.random.default_rng(20261209)
+
+        # 1. Gating checks: bits=3 and bits=2 with K < 1024 must NOT pack inline!
+        c3 = mx.zeros((2, 8, (1024 * 3) // 32), dtype=mx.uint32)
+        s3 = mx.ones((2, 8, 1024 // E8_GROUP_SIZE), dtype=mx.float16)
+        p3 = E8ExpertProjection(c3, s3, bits=3, inline_decode=True, release_separate=True)
+        assert p3.cl1152_weights is None and p3.codes is not None and p3.scales is not None
+        assert p3.pack_inline_cl1152(release_separate=True) is False
+
+        c2_small = mx.zeros((2, 13, 192 // 16), dtype=mx.uint32)
+        s2_small = mx.ones((2, 13, 192 // E8_GROUP_SIZE), dtype=mx.float16)
+        p2_small = E8ExpertProjection(
+            c2_small, s2_small, bits=2, inline_decode=True, release_separate=True
+        )
+        assert p2_small.in_dim < DEFAULT_E8_CL1152_MIN_K
+        assert p2_small.cl1152_weights is None and p2_small.codes is not None
+
+        # 2. Eligible bits=2, K=1024 projection packs inline, releases separate weights, and matches baseline!
+        e_dim, h_dim, i_dim, top_k = 4, 1024, 1024, 2
+        gu_c = mx.array(rng.integers(0, 1 << 30, size=(e_dim, 2 * i_dim, h_dim // 16), dtype=np.uint32))
+        gu_s = mx.array(rng.uniform(0.002, 0.01, size=(e_dim, 2 * i_dim, h_dim // 64)).astype(np.float16))
+        dn_c = mx.array(rng.integers(0, 1 << 30, size=(e_dim, h_dim, i_dim // 16), dtype=np.uint32))
+        dn_s = mx.array(rng.uniform(0.002, 0.01, size=(e_dim, h_dim, i_dim // 64)).astype(np.float16))
+        mx.eval(gu_c, gu_s, dn_c, dn_s)  # guard: allow-eval
+
+        proj_base = E8ExpertProjection(gu_c, gu_s, bits=2, symmetric=True)
+        proj_inline = E8ExpertProjection(
+            gu_c, gu_s, bits=2, symmetric=True, inline_decode=True, release_separate=True
+        )
+        assert proj_inline.cl1152_weights is not None
+        assert proj_inline.codes is None and proj_inline.scales is None
+        assert proj_inline.spec["inline_cl1152"] is True
+
+        proj_from = E8ExpertProjection.from_cl1152(
+            proj_inline.cl1152_weights, out_dim=2 * i_dim, in_dim=h_dim, symmetric=True
+        )
+        x_rot = mx.array((rng.standard_normal((2, h_dim)) * 0.2).astype(np.float32), dtype=mx.bfloat16)
+        rhs = mx.array([[0, 2], [1, 3]], dtype=mx.uint32)
+        mx.eval(x_rot, rhs)  # guard: allow-eval
+
+        y_base = proj_base.forward_rotated(x_rot, None, rhs)
+        y_inl = proj_inline.forward_rotated(x_rot, None, rhs)
+        y_from = proj_from.forward_rotated(x_rot, None, rhs)
+        y_grp_base = proj_base.forward_rotated_grouped(x_rot, None, rhs, sorted_indices=False)
+        y_grp_inl = proj_inline.forward_rotated_grouped(x_rot, None, rhs, sorted_indices=False)
+        mx.eval(y_base, y_inl, y_from, y_grp_base, y_grp_inl)  # guard: allow-eval
+
+        for got in (y_inl, y_from, y_grp_inl):
+            assert np.array_equal(
+                np.asarray(got.astype(mx.float32)),  # guard: allow-fp32
+                np.asarray(y_base.astype(mx.float32)),  # guard: allow-fp32
+            )
+
+        # 3. FastE8SwitchGLUAdapter.pack_inline_cl1152 + load_e8_switch_glu_adapter(bits=2)
+        ad_base = FastE8SwitchGLUAdapter(
+            E8ExpertProjection(gu_c, gu_s, bits=2, symmetric=True),
+            E8ExpertProjection(dn_c, dn_s, bits=2, symmetric=True),
+        )
+        ad_inl = FastE8SwitchGLUAdapter(
+            E8ExpertProjection(gu_c, gu_s, bits=2, symmetric=True),
+            E8ExpertProjection(dn_c, dn_s, bits=2, symmetric=True),
+        )
+        assert ad_inl.pack_inline_cl1152(release_separate=True) == (True, True)
+        assert ad_inl.gate_up_proj.codes is None and ad_inl.down_proj.codes is None
+        out_base = ad_base(x_rot, rhs)
+        out_inl = ad_inl(x_rot, rhs)
+        mx.eval(out_base, out_inl)  # guard: allow-eval
+        assert np.array_equal(
+            np.asarray(out_inl.astype(mx.float32)),  # guard: allow-fp32
+            np.asarray(out_base.astype(mx.float32)),  # guard: allow-fp32
+        )
+
+        # Verify load_e8_switch_glu_adapter keeps CPU loading clean (no Metal active)
+        sf_path = tmp_path / "e8_2b_layer_00.safetensors"
+        mx.save_safetensors(
+            str(sf_path),
+            {
+                "layers.0.mlp.switch_mlp.gate_up_proj.codes": gu_c,
+                "layers.0.mlp.switch_mlp.gate_up_proj.scales": gu_s,
+                "layers.0.mlp.switch_mlp.down_proj.codes": dn_c,
+                "layers.0.mlp.switch_mlp.down_proj.scales": dn_s,
+            },
+        )
+        ad_loaded = load_e8_switch_glu_adapter(
+            tmp_path, 0, "e8_2b_layer_00.safetensors", bits=2, symmetric=True, inline_2b=True
+        )
+        # On CPU, _metal_active() is False so inline_2b does not eagerly repack
+        assert ad_loaded.gate_up_proj.codes is not None
+        assert ad_loaded.gate_up_proj.cl1152_weights is None
+    finally:
+        mx.set_default_device(prev_dev)

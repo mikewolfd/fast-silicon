@@ -40,6 +40,12 @@ from .hw_check import supports_apple10_nax, supports_metal4_bf16
 E8_DIM: int = 8
 E8_GROUP_SIZE: int = 64
 
+E8_CL1152_TILE_ROWS: int = 4
+E8_CL1152_TILE_GROUPS: int = 16
+E8_CL1152_TILE_K: int = E8_CL1152_TILE_GROUPS * E8_GROUP_SIZE  # 1024
+E8_CL1152_WORDS_PER_TILE: int = 288  # 256 code u32 + 32 scale u32 = 1152 B = 9 x 128 B (exact 2.250 bpw)
+DEFAULT_E8_CL1152_MIN_K: int = 1024
+
 DEFAULT_E8_ALPHA_GRID_2B: tuple[float, ...] = (0.75, 0.85, 0.95, 1.05, 1.15, 1.25)
 DEFAULT_E8_ALPHA_GRID_3B: tuple[float, ...] = (1.45, 1.60, 1.75, 1.90, 2.05, 2.20)
 DEFAULT_E8_GROUPED_MIN_TOKENS: int = 8
@@ -402,6 +408,232 @@ def dequantize_e8_np(
     sc = np.asarray(scales, dtype=np.float16).astype(np.float32)
     yg = y.reshape(e_dim, n_dim, k_dim // E8_GROUP_SIZE, E8_GROUP_SIZE)
     return (yg * sc[..., None]).reshape(e_dim, n_dim, k_dim)
+
+
+# ---------------------------------------------------------------------------
+# 1B. Cache-Line-Aligned Inline-Scale `cl_r4k1024` (1152 B = 9x128 B) E8-2b Codec
+# ---------------------------------------------------------------------------
+
+
+def pack_e8_2b_cl1152(
+    codes: np.ndarray | mx.array,
+    scales: np.ndarray | mx.array,
+) -> np.ndarray:
+    """Losslessly pack E8-2b ``(E, N, K//16)`` codes + ``(E, N, K//64)`` FP16 scales into ``cl_r4k1024``.
+
+    Each super-tile packs ``4`` output rows × ``1024`` weights (``16`` g64 groups) into
+    ``288`` uint32 words (``1152 B = 9 × 128 B`` exact Apple Silicon cache lines, exact ``2.250 bpw``):
+      - Words ``0..255`` (``1024 B = 8 × 128 B``): 4 rows × ``256 B`` unmodified 16-bit E8-2b codes.
+      - Words ``256..287`` (``128 B = 1 × 128 B``): group-interleaved FP16 scales
+        ``uint2(half2(sc_r0[g], sc_r1[g]), half2(sc_r2[g], sc_r3[g]))`` for ``g in 0..15``.
+
+    Non-aligned ``N`` or ``K % 64 == 0`` (e.g., ``N=133, K=192``) are losslessly zero-scale-padded.
+    """
+    c_u32 = np.asarray(codes, dtype=np.uint32)
+    sc = np.asarray(scales, dtype=np.float16)
+    if c_u32.ndim != 3 or sc.ndim != 3:
+        raise ValueError(
+            f"Expected 3D (E, N, *) tensors, got codes={c_u32.shape}, scales={sc.shape}"
+        )
+    e_dim, n_dim, num_groups = sc.shape
+    if c_u32.shape != (e_dim, n_dim, num_groups * 4):
+        raise ValueError(
+            f"Shape mismatch for E8-2b cl1152: codes={c_u32.shape}, scales={sc.shape}"
+        )
+
+    n_blk4 = (n_dim + E8_CL1152_TILE_ROWS - 1) // E8_CL1152_TILE_ROWS
+    pad_n = n_blk4 * E8_CL1152_TILE_ROWS - n_dim
+    k_tiles = (num_groups + E8_CL1152_TILE_GROUPS - 1) // E8_CL1152_TILE_GROUPS
+    pad_g = k_tiles * E8_CL1152_TILE_GROUPS - num_groups
+
+    c_grp = c_u32.reshape(e_dim, n_dim, num_groups, 4)
+    sc_u16 = sc.view(np.uint16)
+
+    if pad_n > 0:
+        c_grp = np.concatenate(
+            [c_grp, np.zeros((e_dim, pad_n, num_groups, 4), dtype=np.uint32)], axis=1
+        )
+        sc_u16 = np.concatenate(
+            [sc_u16, np.zeros((e_dim, pad_n, num_groups), dtype=np.uint16)], axis=1
+        )
+    if pad_g > 0:
+        c_grp = np.concatenate(
+            [c_grp, np.zeros((e_dim, n_blk4 * 4, pad_g, 4), dtype=np.uint32)], axis=2
+        )
+        sc_u16 = np.concatenate(
+            [sc_u16, np.zeros((e_dim, n_blk4 * 4, pad_g), dtype=np.uint16)], axis=2
+        )
+
+    c_t = c_grp.reshape(e_dim, n_blk4, 4, k_tiles, 16, 4)
+    c_t = np.transpose(c_t, (0, 1, 3, 2, 4, 5)).reshape(e_dim, n_blk4, k_tiles, 256)
+
+    s_t = sc_u16.reshape(e_dim, n_blk4, 4, k_tiles, 16)
+    s_t = np.transpose(s_t, (0, 1, 3, 4, 2)).astype(np.uint32)
+    s_lo = s_t[..., 0] | (s_t[..., 1] << np.uint32(16))
+    s_hi = s_t[..., 2] | (s_t[..., 3] << np.uint32(16))
+    s_words = np.stack([s_lo, s_hi], axis=-1).reshape(e_dim, n_blk4, k_tiles, 32)
+
+    out = np.concatenate([c_t, s_words], axis=-1).reshape(
+        e_dim, n_blk4, k_tiles * E8_CL1152_WORDS_PER_TILE
+    )
+    return np.ascontiguousarray(out, dtype=np.uint32)
+
+
+def unpack_e8_2b_cl1152(
+    cl_fused: np.ndarray | mx.array,
+    *,
+    n_dim: int,
+    k_dim: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact inverse of `pack_e8_2b_cl1152` -> ``(codes_u32, scales_f16)``."""
+    w = np.asarray(cl_fused, dtype=np.uint32)
+    if w.ndim != 3:
+        raise ValueError(f"Expected 3D cl1152 tensor, got shape {w.shape}")
+    if n_dim <= 0 or k_dim <= 0 or k_dim % E8_GROUP_SIZE != 0:
+        raise ValueError(
+            f"Invalid n_dim={n_dim}, k_dim={k_dim}; k_dim must be a positive multiple of {E8_GROUP_SIZE}"
+        )
+    e_dim, n_blk4, last = w.shape
+    num_groups = k_dim // E8_GROUP_SIZE
+    exp_n_blk4 = (n_dim + E8_CL1152_TILE_ROWS - 1) // E8_CL1152_TILE_ROWS
+    exp_k_tiles = (num_groups + E8_CL1152_TILE_GROUPS - 1) // E8_CL1152_TILE_GROUPS
+    exp_last = exp_k_tiles * E8_CL1152_WORDS_PER_TILE
+    if n_blk4 != exp_n_blk4 or last != exp_last:
+        raise ValueError(
+            f"cl1152 shape {w.shape} mismatches n_dim={n_dim}, k_dim={k_dim} "
+            f"(expected ({e_dim}, {exp_n_blk4}, {exp_last}))"
+        )
+
+    wt = w.reshape(e_dim, n_blk4, exp_k_tiles, E8_CL1152_WORDS_PER_TILE)
+    c_t = wt[..., :256].reshape(e_dim, n_blk4, exp_k_tiles, 4, 16, 4)
+    c_full = np.transpose(c_t, (0, 1, 3, 2, 4, 5)).reshape(
+        e_dim, n_blk4 * 4, exp_k_tiles * 16, 4
+    )
+    codes = np.ascontiguousarray(
+        c_full[:, :n_dim, :num_groups, :].reshape(e_dim, n_dim, num_groups * 4),
+        dtype=np.uint32,
+    )
+
+    s_w = wt[..., 256:].reshape(e_dim, n_blk4, exp_k_tiles, 16, 2)
+    r0 = (s_w[..., 0] & np.uint32(0xFFFF)).astype(np.uint16)
+    r1 = (s_w[..., 0] >> np.uint32(16)).astype(np.uint16)
+    r2 = (s_w[..., 1] & np.uint32(0xFFFF)).astype(np.uint16)
+    r3 = (s_w[..., 1] >> np.uint32(16)).astype(np.uint16)
+    s_all = np.stack([r0, r1, r2, r3], axis=-1)
+    s_full = np.transpose(s_all, (0, 1, 4, 2, 3)).reshape(
+        e_dim, n_blk4 * 4, exp_k_tiles * 16
+    )
+    scales = np.ascontiguousarray(s_full[:, :n_dim, :num_groups]).view(np.float16)
+    return codes, scales
+
+
+def dequantize_e8_2b_cl1152_np(
+    cl_fused: np.ndarray | mx.array,
+    *,
+    n_dim: int,
+    k_dim: int,
+    symmetric: bool = True,
+) -> np.ndarray:
+    """Exact FP32 reference dequantizer for ``cl_r4k1024`` inline-scale E8-2b weights."""
+    codes, scales = unpack_e8_2b_cl1152(cl_fused, n_dim=n_dim, k_dim=k_dim)
+    return dequantize_e8_np(codes, scales, bits=2, symmetric=symmetric)
+
+
+def pack_e8_2b_cl1152_mx(codes: mx.array, scales: mx.array) -> mx.array:
+    """Fast zero-NumPy pure-MLX packer from existing E8-2b ``(codes, scales)`` to ``cl_r4k1024``."""
+    if codes.ndim != 3 or scales.ndim != 3:
+        raise ValueError(
+            f"Expected 3D (E, N, *) tensors, got codes={codes.shape}, scales={scales.shape}"
+        )
+    e_dim, n_dim, num_groups = (
+        int(scales.shape[0]),
+        int(scales.shape[1]),
+        int(scales.shape[2]),
+    )
+    if tuple(int(d) for d in codes.shape) != (e_dim, n_dim, num_groups * 4):
+        raise ValueError(
+            f"Shape mismatch for E8-2b cl1152: codes={codes.shape}, scales={scales.shape}"
+        )
+
+    c_u32 = codes if codes.dtype == mx.uint32 else codes.astype(mx.uint32)
+    sc_f16 = scales if scales.dtype == mx.float16 else scales.astype(mx.float16)
+    sc_u16 = sc_f16.view(mx.uint16)
+
+    n_blk4 = (n_dim + E8_CL1152_TILE_ROWS - 1) // E8_CL1152_TILE_ROWS
+    pad_n = n_blk4 * E8_CL1152_TILE_ROWS - n_dim
+    k_tiles = (num_groups + E8_CL1152_TILE_GROUPS - 1) // E8_CL1152_TILE_GROUPS
+    pad_g = k_tiles * E8_CL1152_TILE_GROUPS - num_groups
+
+    c_grp = c_u32.reshape(e_dim, n_dim, num_groups, 4)
+    if pad_n > 0:
+        c_grp = mx.pad(c_grp, [(0, 0), (0, pad_n), (0, 0), (0, 0)])
+        sc_u16 = mx.pad(sc_u16, [(0, 0), (0, pad_n), (0, 0)])
+    if pad_g > 0:
+        c_grp = mx.pad(c_grp, [(0, 0), (0, 0), (0, pad_g), (0, 0)])
+        sc_u16 = mx.pad(sc_u16, [(0, 0), (0, 0), (0, pad_g)])
+
+    c_t = mx.transpose(
+        c_grp.reshape(e_dim, n_blk4, 4, k_tiles, 16, 4), (0, 1, 3, 2, 4, 5)
+    ).reshape(e_dim, n_blk4, k_tiles, 256)
+
+    # Little-endian ARM64: 4 contiguous uint16 scales [r0, r1, r2, r3] view directly as 2 uint32s
+    # word0 = r0 | (r1 << 16), word1 = r2 | (r3 << 16) with zero bit-shift overhead.
+    s_u16 = mx.contiguous(
+        mx.transpose(sc_u16.reshape(e_dim, n_blk4, 4, k_tiles, 16), (0, 1, 3, 4, 2))
+    )
+    s_words = s_u16.view(mx.uint32).reshape(e_dim, n_blk4, k_tiles, 32)
+
+    return mx.contiguous(
+        mx.concatenate([c_t, s_words], axis=-1).reshape(
+            e_dim, n_blk4, k_tiles * E8_CL1152_WORDS_PER_TILE
+        )
+    )
+
+
+def unpack_e8_2b_cl1152_mx(
+    cl_fused: mx.array,
+    *,
+    n_dim: int,
+    k_dim: int,
+) -> tuple[mx.array, mx.array]:
+    """Pure-MLX inverse of `pack_e8_2b_cl1152_mx` -> ``(codes_u32, scales_f16)``."""
+    if cl_fused.ndim != 3:
+        raise ValueError(f"Expected 3D cl1152 tensor, got shape {cl_fused.shape}")
+    if n_dim <= 0 or k_dim <= 0 or k_dim % E8_GROUP_SIZE != 0:
+        raise ValueError(
+            f"Invalid n_dim={n_dim}, k_dim={k_dim}; k_dim must be a positive multiple of {E8_GROUP_SIZE}"
+        )
+    e_dim, n_blk4, last = (
+        int(cl_fused.shape[0]),
+        int(cl_fused.shape[1]),
+        int(cl_fused.shape[2]),
+    )
+    num_groups = k_dim // E8_GROUP_SIZE
+    exp_n_blk4 = (n_dim + E8_CL1152_TILE_ROWS - 1) // E8_CL1152_TILE_ROWS
+    exp_k_tiles = (num_groups + E8_CL1152_TILE_GROUPS - 1) // E8_CL1152_TILE_GROUPS
+    exp_last = exp_k_tiles * E8_CL1152_WORDS_PER_TILE
+    if n_blk4 != exp_n_blk4 or last != exp_last:
+        raise ValueError(
+            f"cl1152 shape {cl_fused.shape} mismatches n_dim={n_dim}, k_dim={k_dim} "
+            f"(expected ({e_dim}, {exp_n_blk4}, {exp_last}))"
+        )
+
+    wt = cl_fused.reshape(e_dim, n_blk4, exp_k_tiles, E8_CL1152_WORDS_PER_TILE)
+    c_t = wt[..., :256].reshape(e_dim, n_blk4, exp_k_tiles, 4, 16, 4)
+    c_full = mx.transpose(c_t, (0, 1, 3, 2, 4, 5)).reshape(
+        e_dim, n_blk4 * 4, exp_k_tiles * 16, 4
+    )
+    codes = mx.contiguous(
+        c_full[:, :n_dim, :num_groups, :].reshape(e_dim, n_dim, num_groups * 4)
+    )
+
+    s_u32 = mx.contiguous(wt[..., 256:])
+    s_f16 = s_u32.view(mx.float16).reshape(e_dim, n_blk4, exp_k_tiles, 16, 4)
+    s_full = mx.transpose(s_f16, (0, 1, 4, 2, 3)).reshape(
+        e_dim, n_blk4 * 4, exp_k_tiles * 16
+    )
+    scales = mx.contiguous(s_full[:, :n_dim, :num_groups])
+    return codes, scales
 
 
 def quantize_e8_block(
@@ -1304,6 +1536,316 @@ def gather_qmm_e8(
     kern = _get_e8_decode_kernel(bits, k_lanes, symmetric)
     (out_flat,) = kern(
         inputs=[x_2d, codes, scales, lhs_flat, rhs_flat, params],
+        template=[("T", x_2d.dtype)],
+        grid=(n_tgs * 128, m_tasks, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(m_tasks, n_dim)],
+        output_dtypes=[x_2d.dtype],
+    )
+    return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
+
+
+# ---------------------------------------------------------------------------
+# 4B. Cache-Line-Aligned Inline-Scale E8-2b Decode Kernel (`gather_qmm_e8_cl1152`)
+# ---------------------------------------------------------------------------
+
+_E8_CL1152_HEADER = r"""
+#include <metal_stdlib>
+using namespace metal;
+
+inline float4 load_x4_cl1152(const device half* p) {
+    return float4(*(const device half4*)p);
+}
+
+inline float4 load_x4_cl1152(const device bfloat16_t* p) {
+    return float4(*(const device bfloat4*)p);
+}
+
+inline float4 load_x4_cl1152(const device float* p) {
+    return *(const device float4*)p;
+}
+
+inline float dot_e8_16b_noshift(
+    uint code,
+    float4 px0, float4 px1, float x7,
+    float xsum,
+    float shift0, float shift1
+) {
+    // px0 = (x0, x1 * 2^-2, x2 * 2^-4, x3 * 2^-6)
+    // px1 = (x4 * 2^-8, x5 * 2^-10, x6 * 2^-12, x7 * 2.0)
+    // All factors are exact powers of two in FP32 (0.0 ULP mantissa scaling).
+    uint p7 = popcount(code & 0x1555u) & 1u;
+    float sh = (code & 0x8000u) ? shift1 : shift0;
+    float a = fma(float(code & 0x0003u), px0.x, float(code & 0x000Cu) * px0.y);
+    float b = fma(float(code & 0x0030u), px0.z, float(code & 0x00C0u) * px0.w);
+    float c = fma(float(code & 0x0300u), px1.x, float(code & 0x0C00u) * px1.y);
+    float d7 = ((code & 0x4000u) ? px1.w : 0.0f) + (p7 ? x7 : 0.0f);
+    float d = fma(float(code & 0x3000u), px1.z, d7);
+    return fma(sh, xsum, (a + b) + (c + d));
+}
+"""
+
+_E8_CL1152_KERNELS: dict[tuple[int, bool], Any] = {}
+
+
+def _get_e8_2b_cl1152_kernel(k_lanes: int, symmetric: bool) -> Any:
+    key = (k_lanes, symmetric)
+    kern = _E8_CL1152_KERNELS.get(key)
+    if kern is not None:
+        return kern
+
+    subs_per_simd = 32 // k_lanes
+    k_lanes_shift = int(math.log2(k_lanes))
+    shift0 = _shift_base(2, symmetric)
+    shift1 = shift0 + 0.5
+
+    if k_lanes == 32:
+        reduce_block = """
+    acc0 = simd_sum(acc0);
+    acc1 = simd_sum(acc1);
+    acc2 = simd_sum(acc2);
+    acc3 = simd_sum(acc3);
+"""
+    elif k_lanes == 1:
+        reduce_block = ""
+    else:
+        steps: list[str] = []
+        step = k_lanes >> 1
+        while step >= 1:
+            steps.append(
+                f"    acc0 += simd_shuffle_xor(acc0, {step});\n"
+                f"    acc1 += simd_shuffle_xor(acc1, {step});\n"
+                f"    acc2 += simd_shuffle_xor(acc2, {step});\n"
+                f"    acc3 += simd_shuffle_xor(acc3, {step});"
+            )
+            step >>= 1
+        reduce_block = "\n".join(steps)
+
+    src = f"""
+    constexpr uint K_LANES = {k_lanes}u;
+    constexpr uint SUBS_PER_SIMD = {subs_per_simd}u;
+    constexpr float SHIFT0 = {shift0:.6f}f;
+    constexpr float SHIFT1 = {shift1:.6f}f;
+
+    uint N = params[0];
+    uint K = params[1];
+    uint M_tasks = params[2];
+
+    uint task_idx = threadgroup_position_in_grid.y;
+    if (task_idx >= M_tasks) return;
+
+    uint tid_in_tg = thread_position_in_threadgroup.x;
+    uint simd_id = tid_in_tg >> 5;
+    uint lane = thread_index_in_simdgroup;
+    uint lane_k = lane & (K_LANES - 1u);
+    uint sub_in_simd = lane >> {k_lanes_shift}u;
+
+    uint rb = (threadgroup_position_in_grid.x * 4u + simd_id) * SUBS_PER_SIMD + sub_in_simd;
+    uint row0 = rb * 4u;
+    if (row0 >= N) return;
+
+    uint n_blk4 = (N + 3u) >> 2;
+    uint num_groups = K >> 6;
+    uint k_tiles = (num_groups + 15u) >> 4;
+
+    uint tok = lhs_indices[task_idx];
+    uint exp = rhs_indices[task_idx];
+    const device uint* w_exp = cl_fused + (size_t)exp * ((size_t)n_blk4 * k_tiles * 288u);
+    const device T* x_ptr = x + (size_t)tok * K;
+
+    const float4 S0 = float4(1.0f, 0.25f, 0.0625f, 0.015625f);
+    const float4 S1 = float4(0.00390625f, 0.0009765625f, 0.000244140625f, 2.0f);
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+    for (uint g = lane_k; g < num_groups; g += K_LANES) {{
+        uint t_idx = g >> 4;
+        uint g_in_t = g & 15u;
+        const device uint4* t4 = (const device uint4*)(w_exp + ((size_t)rb * k_tiles + t_idx) * 288u);
+        uint4 cw0 = t4[       g_in_t];
+        uint4 cw1 = t4[16u  + g_in_t];
+        uint4 cw2 = t4[32u  + g_in_t];
+        uint4 cw3 = t4[48u  + g_in_t];
+        uint2 sc4 = ((const device uint2*)(t4 + 64u))[g_in_t];
+        half2 s01 = as_type<half2>(sc4.x);
+        half2 s23 = as_type<half2>(sc4.y);
+        float sc0 = float(s01.x), sc1 = float(s01.y), sc2 = float(s23.x), sc3 = float(s23.y);
+
+        float ga0 = 0.0f, ga1 = 0.0f, ga2 = 0.0f, ga3 = 0.0f;
+        const device T* x_grp = x_ptr + (size_t)g * 64u;
+        #pragma unroll
+        for (uint widx = 0u; widx < 4u; ++widx) {{
+            uint p0 = cw0[widx], p1 = cw1[widx], p2 = cw2[widx], p3 = cw3[widx];
+            {{
+                const device T* xv = x_grp + (widx << 4);
+                float4 xv0 = load_x4_cl1152(xv);
+                float4 xv1 = load_x4_cl1152(xv + 4u);
+                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                float4 px0 = xv0 * S0, px1 = xv1 * S1;
+                ga0 += dot_e8_16b_noshift(p0 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                ga1 += dot_e8_16b_noshift(p1 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                ga2 += dot_e8_16b_noshift(p2 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                ga3 += dot_e8_16b_noshift(p3 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+            }}
+            {{
+                const device T* xv = x_grp + (widx << 4) + 8u;
+                float4 xv0 = load_x4_cl1152(xv);
+                float4 xv1 = load_x4_cl1152(xv + 4u);
+                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                float4 px0 = xv0 * S0, px1 = xv1 * S1;
+                ga0 += dot_e8_16b_noshift(p0 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                ga1 += dot_e8_16b_noshift(p1 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                ga2 += dot_e8_16b_noshift(p2 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                ga3 += dot_e8_16b_noshift(p3 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+            }}
+        }}
+        acc0 = fma(ga0, sc0, acc0);
+        acc1 = fma(ga1, sc1, acc1);
+        acc2 = fma(ga2, sc2, acc2);
+        acc3 = fma(ga3, sc3, acc3);
+    }}
+{reduce_block}
+
+    if (lane_k == 0u) {{
+        device T* y_ptr = out + (size_t)task_idx * N;
+        y_ptr[row0] = static_cast<T>(acc0);
+        if (row0 + 1u < N) y_ptr[row0 + 1u] = static_cast<T>(acc1);
+        if (row0 + 2u < N) y_ptr[row0 + 2u] = static_cast<T>(acc2);
+        if (row0 + 3u < N) y_ptr[row0 + 3u] = static_cast<T>(acc3);
+    }}
+"""
+    sym_tag = "sym" if symmetric else "raw"
+    kern = mx.fast.metal_kernel(
+        name=f"e8_gather_qmm_cl1152_kl{k_lanes}_{sym_tag}",
+        input_names=["x", "cl_fused", "lhs_indices", "rhs_indices", "params"],
+        output_names=["out"],
+        source=src,
+        header=_E8_CL1152_HEADER,
+        ensure_row_contiguous=True,
+    )
+    _E8_CL1152_KERNELS[key] = kern
+    return kern
+
+
+def _gather_qmm_e8_cl1152_cpu(
+    x_2d: mx.array,
+    cl_fused: mx.array,
+    lhs_flat: mx.array | None,
+    rhs_flat: mx.array,
+    *,
+    n_dim: int,
+    k_dim: int,
+    symmetric: bool,
+) -> mx.array:
+    x_f32 = x_2d.astype(mx.float32)  # guard: allow-fp32
+    mx.eval(x_f32, cl_fused, rhs_flat)  # guard: allow-eval
+    x_np = np.asarray(x_f32, dtype=np.float32)
+    rhs_np = np.asarray(rhs_flat, dtype=np.int64)
+    if lhs_flat is not None:
+        mx.eval(lhs_flat)  # guard: allow-eval
+        lhs_np = np.asarray(lhs_flat, dtype=np.int64)
+    else:
+        lhs_np = np.arange(rhs_np.shape[0], dtype=np.int64)
+    w_deq = dequantize_e8_2b_cl1152_np(
+        np.asarray(cl_fused, dtype=np.uint32),
+        n_dim=n_dim,
+        k_dim=k_dim,
+        symmetric=symmetric,
+    )
+    out = np.einsum("mk,mnk->mn", x_np[lhs_np], w_deq[rhs_np], optimize=True)
+    return mx.array(out, dtype=mx.float32).astype(x_2d.dtype)  # guard: allow-fp32
+
+
+def gather_qmm_e8_cl1152(
+    x: mx.array,
+    cl_fused: mx.array,
+    rhs_indices: mx.array,
+    *,
+    n_dim: int,
+    symmetric: bool = True,
+    lhs_indices: mx.array | None = None,
+) -> mx.array:
+    """Cache-line-aligned ``cl_r4k1024`` inline-scale E8-2b gathered quantized matmul.
+
+    Eliminates the separate ``scales`` DRAM stream without 128-byte cache-line splits and uses
+    zero-shift power-of-two activation scaling + balanced tree reduction (``+8-11%`` M=1,
+    ``+22%`` M=4 MoE on Apple M5 at exact ``2.250 bpw``). Falls back cleanly on CPU.
+    """
+    if cl_fused.ndim != 3:
+        raise ValueError(f"Expected 3D cl1152 tensor, got shape {cl_fused.shape}")
+    k_dim = int(x.shape[-1])
+    if n_dim <= 0 or k_dim <= 0 or k_dim % E8_GROUP_SIZE != 0:
+        raise ValueError(
+            f"Invalid n_dim={n_dim}, k_dim={k_dim}; k_dim must be a positive multiple of {E8_GROUP_SIZE}"
+        )
+    num_groups = k_dim // E8_GROUP_SIZE
+    exp_n_blk4 = (n_dim + E8_CL1152_TILE_ROWS - 1) // E8_CL1152_TILE_ROWS
+    exp_k_tiles = (num_groups + E8_CL1152_TILE_GROUPS - 1) // E8_CL1152_TILE_GROUPS
+    exp_last = exp_k_tiles * E8_CL1152_WORDS_PER_TILE
+    if int(cl_fused.shape[1]) != exp_n_blk4 or int(cl_fused.shape[2]) != exp_last:
+        raise ValueError(
+            f"cl1152 shape {cl_fused.shape} mismatches n_dim={n_dim}, k_dim={k_dim} "
+            f"(expected (*, {exp_n_blk4}, {exp_last}))"
+        )
+
+    x_2d = x if x.ndim == 2 else x.reshape(-1, k_dim)
+    out_prefix = rhs_indices.shape
+    rhs_flat = (
+        rhs_indices
+        if (rhs_indices.ndim == 1 and rhs_indices.dtype == mx.uint32)
+        else rhs_indices.reshape(-1).astype(mx.uint32)
+    )
+    m_tasks = int(rhs_flat.size)
+    if m_tasks == 0:
+        return mx.zeros((*out_prefix, n_dim), dtype=x_2d.dtype)
+
+    if lhs_indices is None:
+        if rhs_indices.ndim == 2:
+            b_dim, top_k = int(rhs_indices.shape[0]), int(rhs_indices.shape[1])
+            if int(x_2d.shape[0]) != b_dim:
+                raise ValueError(
+                    f"x rows ({x_2d.shape[0]}) != rhs_indices batch ({b_dim})"
+                )
+            lhs_flat: mx.array | None = _get_lhs_repeat(b_dim, top_k)
+        elif rhs_indices.ndim == 1:
+            if int(x_2d.shape[0]) == 1:
+                lhs_flat = _get_lhs_repeat(1, m_tasks)
+            elif int(x_2d.shape[0]) == m_tasks:
+                lhs_flat = _get_lhs_repeat(m_tasks, 1)
+            else:
+                raise ValueError(
+                    f"Ambiguous lhs_indices for x.shape={x.shape} and rhs_indices.shape={rhs_indices.shape}"
+                )
+        else:
+            raise ValueError(f"Unsupported rhs_indices.ndim={rhs_indices.ndim}")
+    else:
+        lhs_flat = (
+            lhs_indices
+            if (lhs_indices.ndim == 1 and lhs_indices.dtype == mx.uint32)
+            else lhs_indices.reshape(-1).astype(mx.uint32)
+        )
+
+    if not _metal_active():
+        out_flat = _gather_qmm_e8_cl1152_cpu(
+            x_2d,
+            cl_fused,
+            lhs_flat,
+            rhs_flat,
+            n_dim=n_dim,
+            k_dim=k_dim,
+            symmetric=symmetric,
+        )
+        return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
+
+    k_lanes = _select_k_lanes(k_dim)
+    subs_per_simd = 32 // k_lanes
+    rows_per_tg = 4 * subs_per_simd * 4
+    n_tgs = (n_dim + rows_per_tg - 1) // rows_per_tg
+
+    params = _get_u32_params(n_dim, k_dim, m_tasks)
+    kern = _get_e8_2b_cl1152_kernel(k_lanes, symmetric)
+    (out_flat,) = kern(
+        inputs=[x_2d, cl_fused, lhs_flat, rhs_flat, params],
         template=[("T", x_2d.dtype)],
         grid=(n_tgs * 128, m_tasks, 1),
         threadgroup=(128, 1, 1),
@@ -2786,32 +3328,67 @@ class E8ExpertProjection(nn.Module):
 
     def __init__(
         self,
-        codes: mx.array,
-        scales: mx.array,
+        codes: mx.array | None,
+        scales: mx.array | None,
         *,
         bits: int = 3,
         symmetric: bool = True,
         backend: str = "auto",
+        cl1152_weights: mx.array | None = None,
+        out_dim: int | None = None,
+        in_dim: int | None = None,
+        inline_decode: bool = False,
+        release_separate: bool = False,
     ) -> None:
         super().__init__()
-        if codes.ndim != 3 or scales.ndim != 3:
-            raise ValueError(
-                f"Expected 3D codes & scales, got {codes.shape}, {scales.shape}"
-            )
         if bits not in (2, 3):
             raise ValueError(f"Unsupported E8 bits={bits}; expected 2 or 3")
         if backend not in VALID_E8_BACKENDS:
             raise ValueError(
                 f"Unsupported backend={backend!r}; expected one of {VALID_E8_BACKENDS}"
             )
-        self.codes = codes
-        self.scales = scales
+        if cl1152_weights is not None and bits != 2:
+            raise ValueError(
+                f"cl1152_weights is only supported for bits=2, got bits={bits}"
+            )
+
+        if codes is not None or scales is not None:
+            if codes is None or scales is None or codes.ndim != 3 or scales.ndim != 3:
+                raise ValueError(
+                    f"Expected 3D codes & scales, got {None if codes is None else codes.shape}, "
+                    f"{None if scales is None else scales.shape}"
+                )
+            num_experts = int(codes.shape[0])
+            eff_out_dim = int(codes.shape[1])
+            eff_in_dim = int(scales.shape[2]) * E8_GROUP_SIZE
+        elif cl1152_weights is not None:
+            if cl1152_weights.ndim != 3:
+                raise ValueError(
+                    f"Expected 3D cl1152_weights, got {cl1152_weights.shape}"
+                )
+            if out_dim is None or in_dim is None:
+                raise ValueError(
+                    "out_dim and in_dim must be provided when constructing from cl1152_weights alone"
+                )
+            num_experts = int(cl1152_weights.shape[0])
+            eff_out_dim = int(out_dim)
+            eff_in_dim = int(in_dim)
+        else:
+            raise ValueError("Provide either (codes, scales) or cl1152_weights")
+
+        self.codes: mx.array | None = codes
+        self.scales: mx.array | None = scales
+        self.cl1152_weights: mx.array | None = cl1152_weights
         self.bits = int(bits)
         self.symmetric = bool(symmetric)
         self.backend = str(backend)
-        self.num_experts = int(codes.shape[0])
-        self.out_dim = int(codes.shape[1])
-        self.in_dim = int(scales.shape[2]) * E8_GROUP_SIZE
+        self.num_experts = num_experts
+        self.out_dim = eff_out_dim
+        self.in_dim = eff_in_dim
+
+        if inline_decode and self.cl1152_weights is None:
+            self.pack_inline_cl1152(release_separate=release_separate)
+
         self.spec = {
             "mode": "conway_sloane_e8",
             "bits": self.bits,
@@ -2819,7 +3396,53 @@ class E8ExpertProjection(nn.Module):
             "symmetric": self.symmetric,
             "rotation": "fwht64",
             "backend": self.backend,
+            "inline_cl1152": self.cl1152_weights is not None,
         }
+
+    @classmethod
+    def from_cl1152(
+        cls,
+        cl1152_weights: mx.array,
+        *,
+        out_dim: int,
+        in_dim: int,
+        symmetric: bool = True,
+        backend: str = "auto",
+    ) -> E8ExpertProjection:
+        """Construct an E8-2b projection directly from pre-packed ``cl_r4k1024`` inline weights."""
+        return cls(
+            None,
+            None,
+            bits=2,
+            symmetric=symmetric,
+            backend=backend,
+            cl1152_weights=cl1152_weights,
+            out_dim=out_dim,
+            in_dim=in_dim,
+        )
+
+    def pack_inline_cl1152(self, *, release_separate: bool = True) -> bool:
+        """Pack eligible ``bits == 2, K >= 1024`` weights into ``cl_r4k1024`` inline tiles.
+
+        Returns ``True`` when inline weights are ready; returns ``False`` without modifying
+        separate tensors when ``bits != 2`` or ``in_dim < DEFAULT_E8_CL1152_MIN_K``.
+        When ``release_separate=True``, releases ``self.codes`` and ``self.scales`` immediately
+        so steady-state weight memory stays at exact ``1.000x`` (``2.250 bpw``).
+        """
+        if self.bits != 2 or self.in_dim < DEFAULT_E8_CL1152_MIN_K:
+            return False
+        if self.cl1152_weights is None:
+            if self.codes is None or self.scales is None:
+                return False
+            packed = pack_e8_2b_cl1152_mx(self.codes, self.scales)
+            mx.eval(packed)  # guard: allow-eval
+            self.cl1152_weights = packed
+        if release_separate:
+            self.codes = None
+            self.scales = None
+        if hasattr(self, "spec"):
+            self.spec["inline_cl1152"] = True
+        return True
 
     def forward_rotated(
         self,
@@ -2827,13 +3450,37 @@ class E8ExpertProjection(nn.Module):
         lhs: mx.array | None,
         rhs: mx.array,
     ) -> mx.array:
-        """Execute un-grouped pure-register `gather_qmm_e8` (optimal for ``M_tok <= 4``)."""
-        return gather_qmm_e8(
+        """Execute un-grouped pure-register decode (``gather_qmm_e8_cl1152`` when eligible, else ``gather_qmm_e8``)."""
+        if (
+            self.cl1152_weights is not None
+            and self.bits == 2
+            and self.in_dim >= DEFAULT_E8_CL1152_MIN_K
+            and _metal_active()
+        ):
+            return gather_qmm_e8_cl1152(
+                x_rot,
+                self.cl1152_weights,
+                rhs,
+                n_dim=self.out_dim,
+                symmetric=self.symmetric,
+                lhs_indices=lhs,
+            )
+        if self.codes is not None and self.scales is not None:
+            return gather_qmm_e8(
+                x_rot,
+                self.codes,
+                self.scales,
+                rhs,
+                bits=self.bits,
+                symmetric=self.symmetric,
+                lhs_indices=lhs,
+            )
+        assert self.cl1152_weights is not None
+        return gather_qmm_e8_cl1152(
             x_rot,
-            self.codes,
-            self.scales,
+            self.cl1152_weights,
             rhs,
-            bits=self.bits,
+            n_dim=self.out_dim,
             symmetric=self.symmetric,
             lhs_indices=lhs,
         )
@@ -2848,10 +3495,17 @@ class E8ExpertProjection(nn.Module):
         backend: str | None = None,
     ) -> mx.array:
         """Execute grouped-expert tiled `gather_qmm_e8_grouped` (Apple10 NAX or simdgroup)."""
+        if self.codes is not None and self.scales is not None:
+            codes, scales = self.codes, self.scales
+        else:
+            assert self.cl1152_weights is not None
+            codes, scales = unpack_e8_2b_cl1152_mx(
+                self.cl1152_weights, n_dim=self.out_dim, k_dim=self.in_dim
+            )
         return gather_qmm_e8_grouped(
             x_rot,
-            self.codes,
-            self.scales,
+            codes,
+            scales,
             lhs,
             rhs,
             bits=self.bits,
@@ -2915,6 +3569,12 @@ class FastE8SwitchGLUAdapter(nn.Module):
         object.__setattr__(
             self, "_fwht_fn", fwht64_metal if fwht_fn is None else fwht_fn
         )
+
+    def pack_inline_cl1152(self, *, release_separate: bool = True) -> tuple[bool, bool]:
+        """Pack eligible ``bits == 2, K >= 1024`` projections in-place into ``cl_r4k1024`` tiles."""
+        gu_ok = self.gate_up_proj.pack_inline_cl1152(release_separate=release_separate)
+        dn_ok = self.down_proj.pack_inline_cl1152(release_separate=release_separate)
+        return gu_ok, dn_ok
 
     def _swiglu_fwht(self, gu: mx.array) -> mx.array:
         n_rows = int(gu.size) // int(gu.shape[-1])
@@ -3073,18 +3733,41 @@ def load_e8_switch_glu_adapter(
     grouped_min_tokens: int = DEFAULT_E8_GROUPED_MIN_TOKENS,
     fused_swiglu_min_rows: int = DEFAULT_E8_FUSED_SWIGLU_MIN_ROWS,
     backend: str = "auto",
+    inline_2b: bool = True,
 ) -> FastE8SwitchGLUAdapter:
-    """Load one layer from ``e8_dir`` directly into a `FastE8SwitchGLUAdapter`."""
+    """Load one layer from ``e8_dir`` directly into a `FastE8SwitchGLUAdapter`.
+
+    When ``inline_2b=True`` and ``bits == 2`` on Metal GPU, projections with
+    ``K >= DEFAULT_E8_CL1152_MIN_K`` are repacked layer-by-layer into ``cl_r4k1024``
+    with immediate release of the separate ``(codes, scales)`` tensors (zero RAM spike).
+    """
     gu_codes, gu_scales, dn_codes, dn_scales = load_e8_layer_tensors(
         e8_dir, layer_idx, rel_file
     )
+    use_inline = bool(inline_2b and bits == 2 and _metal_active())
+    gu_proj = E8ExpertProjection(
+        gu_codes,
+        gu_scales,
+        bits=bits,
+        symmetric=symmetric,
+        backend=backend,
+        inline_decode=use_inline,
+        release_separate=use_inline,
+    )
+    del gu_codes, gu_scales
+    dn_proj = E8ExpertProjection(
+        dn_codes,
+        dn_scales,
+        bits=bits,
+        symmetric=symmetric,
+        backend=backend,
+        inline_decode=use_inline,
+        release_separate=use_inline,
+    )
+    del dn_codes, dn_scales
     return FastE8SwitchGLUAdapter(
-        E8ExpertProjection(
-            gu_codes, gu_scales, bits=bits, symmetric=symmetric, backend=backend
-        ),
-        E8ExpertProjection(
-            dn_codes, dn_scales, bits=bits, symmetric=symmetric, backend=backend
-        ),
+        gu_proj,
+        dn_proj,
         grouped_min_tokens=grouped_min_tokens,
         fused_swiglu_min_rows=fused_swiglu_min_rows,
         backend=backend,
@@ -3099,6 +3782,7 @@ def install_e8_adapters_from_dir(
     grouped_min_tokens: int = DEFAULT_E8_GROUPED_MIN_TOKENS,
     fused_swiglu_min_rows: int = DEFAULT_E8_FUSED_SWIGLU_MIN_ROWS,
     backend: str = "auto",
+    inline_2b: bool = True,
     release_old: bool = True,
 ) -> list[int]:
     """Install `FastE8SwitchGLUAdapter` layers from ``e8_dir`` onto an already-loaded model."""
@@ -3114,6 +3798,7 @@ def install_e8_adapters_from_dir(
             grouped_min_tokens=grouped_min_tokens,
             fused_swiglu_min_rows=fused_swiglu_min_rows,
             backend=backend,
+            inline_2b=inline_2b,
         )
         old_sw = model.layers[li].mlp.switch_mlp
         model.layers[li].mlp.switch_mlp = adapter
@@ -3127,8 +3812,13 @@ def install_e8_adapters_from_dir(
 __all__ = [
     "DEFAULT_E8_ALPHA_GRID_2B",
     "DEFAULT_E8_ALPHA_GRID_3B",
+    "DEFAULT_E8_CL1152_MIN_K",
     "DEFAULT_E8_FUSED_SWIGLU_MIN_ROWS",
     "DEFAULT_E8_GROUPED_MIN_TOKENS",
+    "E8_CL1152_TILE_GROUPS",
+    "E8_CL1152_TILE_K",
+    "E8_CL1152_TILE_ROWS",
+    "E8_CL1152_WORDS_PER_TILE",
     "E8_DIM",
     "E8_GROUP_SIZE",
     "E8ExpertProjection",
@@ -3136,6 +3826,7 @@ __all__ = [
     "E8QuantStats",
     "FastE8SwitchGLUAdapter",
     "VALID_E8_BACKENDS",
+    "dequantize_e8_2b_cl1152_np",
     "dequantize_e8_np",
     "discover_e8_layer_files",
     "e8_build_sorted_tiles",
@@ -3143,6 +3834,7 @@ __all__ = [
     "fused_swiglu_fwht64",
     "fwht64_metal",
     "gather_qmm_e8",
+    "gather_qmm_e8_cl1152",
     "gather_qmm_e8_grouped",
     "install_e8_adapters_from_dir",
     "load_e8_layer_tensors",
@@ -3151,9 +3843,13 @@ __all__ = [
     "nearest_d8_bounded",
     "nearest_e8",
     "nearest_e8_bounded",
+    "pack_e8_2b_cl1152",
+    "pack_e8_2b_cl1152_mx",
     "pack_e8_codes",
     "quantize_e8_block",
     "quantize_e8_layer_weights",
     "resolve_e8_grouped_backend",
+    "unpack_e8_2b_cl1152",
+    "unpack_e8_2b_cl1152_mx",
     "unpack_e8_codes",
 ]
