@@ -1,7 +1,7 @@
 {
   "experiment": "fs-2994_math500_full_cot",
   "model": "Qwen3.5-4B-MLX-4bit",
-  "checkpoint": "/Users/mikewolfd/.cache/huggingface/hub/models--mlx-community--Qwen3.5-4B-MLX-4bit/snapshots/32f3e8ecf65426fc3306969496342d504bfa13f3",
+  "checkpoint": "$HF_HOME/hub/models--mlx-community--Qwen3.5-4B-MLX-4bit/snapshots/32f3e8ecf65426fc3306969496342d504bfa13f3",
   "n_problems": 50,
   "n_per_level": 10,
   "max_tokens": 2048,

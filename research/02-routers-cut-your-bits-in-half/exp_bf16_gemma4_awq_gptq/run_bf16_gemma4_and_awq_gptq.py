@@ -33,7 +33,7 @@ from typing import Any
 
 os.environ.setdefault("FAST_QWEN3_USE_GDN_METAL", "1")
 
-FAST_SILICON = Path("/Users/mikewolfd/Work/fast-silicon")
+FAST_SILICON = Path(__file__).resolve().parents[3]
 for _p in (
     FAST_SILICON / "packages" / "fast-shared" / "src",
     FAST_SILICON / "packages" / "fast-gemma4" / "src",
@@ -61,13 +61,15 @@ import numpy as np  # noqa: E402
 from tokenizers import Tokenizer  # noqa: E402
 
 OUT_DIR = PAPER_DIR / "exp_bf16_gemma4_awq_gptq"
-GEMMA4_BF16_DIR = Path(
-    "/Users/mikewolfd/.cache/huggingface/hub/models--mlx-community--gemma-4-e2b-it-bf16"
-    "/snapshots/fb0b166bbb9a0eb4b37915bfc515a197c9122f39"
+GEMMA4_BF16_DIR = (
+    Path.home()
+    / ".cache/huggingface/hub/models--mlx-community--gemma-4-e2b-it-bf16"
+    / "snapshots/fb0b166bbb9a0eb4b37915bfc515a197c9122f39"
 )
-QWEN35_DIR = Path(
-    "/Users/mikewolfd/.cache/huggingface/hub/models--mlx-community--Qwen3.5-4B-MLX-4bit"
-    "/snapshots/32f3e8ecf65426fc3306969496342d504bfa13f3"
+QWEN35_DIR = (
+    Path.home()
+    / ".cache/huggingface/hub/models--mlx-community--Qwen3.5-4B-MLX-4bit"
+    / "snapshots/32f3e8ecf65426fc3306969496342d504bfa13f3"
 )
 QWEN35_CALIB_RECEIPT = PAPER_DIR / "exp_2994_math500" / "calibration_receipt.json"
 

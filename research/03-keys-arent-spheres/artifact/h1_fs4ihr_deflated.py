@@ -41,7 +41,7 @@ import common_utils as cu
 import phase2_baselines as p2
 
 import os
-FAST_SILICON_ROOT = Path(os.environ.get("FAST_SILICON_ROOT", "/Users/mikewolfd/Work/fast-silicon"))
+FAST_SILICON_ROOT = Path(os.environ.get("FAST_SILICON_ROOT", str(Path(__file__).resolve().parents[3])))
 
 
 def pack_bits_u64_lsb(bits_bool: np.ndarray) -> np.ndarray:

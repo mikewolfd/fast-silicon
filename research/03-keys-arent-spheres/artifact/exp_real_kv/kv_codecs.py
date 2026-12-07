@@ -30,14 +30,16 @@ import h1_fs4ihr_deflated as h1  # noqa: E402
 import phase2_baselines as p2  # noqa: E402
 
 OUT_ROOT = Path(__file__).resolve().parent
-NOLIMA_CACHE_DIR = Path("/Users/mikewolfd/.cache/fast-silicon/outcome-benchmarks")
-QWEN35_4B_DIR = Path(
-    "/Users/mikewolfd/.cache/huggingface/hub/models--mlx-community--Qwen3.5-4B-MLX-4bit"
-    "/snapshots/32f3e8ecf65426fc3306969496342d504bfa13f3"
+NOLIMA_CACHE_DIR = Path.home() / ".cache/fast-silicon/outcome-benchmarks"
+QWEN35_4B_DIR = (
+    Path.home()
+    / ".cache/huggingface/hub/models--mlx-community--Qwen3.5-4B-MLX-4bit"
+    / "snapshots/32f3e8ecf65426fc3306969496342d504bfa13f3"
 )
-QWEN4_35B_DIR = Path(
-    "/Users/mikewolfd/.cache/huggingface/hub/models--mlx-community--Qwen4-35B-A3B-oQ4e-mtp"
-    "/snapshots/1818a053e7a73515b84be7661dd628c4db7e375f"
+QWEN4_35B_DIR = (
+    Path.home()
+    / ".cache/huggingface/hub/models--mlx-community--Qwen4-35B-A3B-oQ4e-mtp"
+    / "snapshots/1818a053e7a73515b84be7661dd628c4db7e375f"
 )
 
 ROPE_THETA = 10_000_000.0

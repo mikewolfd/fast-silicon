@@ -1,6 +1,6 @@
 {
   "model": "Qwen4-35B-A3B-oQ4e-mtp",
-  "checkpoint": "/Users/mikewolfd/.cache/huggingface/hub/models--mlx-community--Qwen4-35B-A3B-oQ4e-mtp/snapshots/1818a053e7a73515b84be7661dd628c4db7e375f",
+  "checkpoint": "$HF_HOME/hub/models--mlx-community--Qwen4-35B-A3B-oQ4e-mtp/snapshots/1818a053e7a73515b84be7661dd628c4db7e375f",
   "lock_wait_s": 0.0,
   "phase2_baseline": {
     "load_sec": 5.413,

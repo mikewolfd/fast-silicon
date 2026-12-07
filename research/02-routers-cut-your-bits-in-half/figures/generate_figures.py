@@ -8,7 +8,7 @@ Reads all empirical numbers programmatically from the saved JSON receipts
   2. Matching vector SVGs (.svg) and high-resolution PNG previews (.png, 2200px wide)
 
 Usage:
-  /Users/mikewolfd/Work/fast-silicon/.venv/bin/python figures/generate_figures.py
+  .venv/bin/python figures/generate_figures.py
 """
 from __future__ import annotations
 

@@ -30,7 +30,7 @@ from typing import Any
 # Default to Metal GDN outside autograd; flipped dynamically inside mx.grad
 os.environ.setdefault("FAST_QWEN3_USE_GDN_METAL", "1")
 
-_FAST_SILICON = Path("/Users/mikewolfd/Work/fast-silicon")
+_FAST_SILICON = Path(__file__).resolve().parents[3]
 for _p in (
     _FAST_SILICON / "packages" / "fast-shared" / "src",
     _FAST_SILICON / "packages" / "fast-qwen3" / "src",
@@ -44,13 +44,15 @@ import numpy as np
 from tokenizers import Tokenizer
 from fast_qwen3.model import FastQwen3Model
 
-DEFAULT_MODEL_DIR = Path(
-    "/Users/mikewolfd/.cache/huggingface/hub/models--mlx-community--Qwen3.5-4B-MLX-4bit"
-    "/snapshots/32f3e8ecf65426fc3306969496342d504bfa13f3"
+DEFAULT_MODEL_DIR = (
+    Path.home()
+    / ".cache/huggingface/hub/models--mlx-community--Qwen3.5-4B-MLX-4bit"
+    / "snapshots/32f3e8ecf65426fc3306969496342d504bfa13f3"
 )
-DEFAULT_MATH500 = Path(
-    "/Users/mikewolfd/.cache/huggingface/hub/datasets--HuggingFaceH4--MATH-500"
-    "/snapshots/6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be/test.jsonl"
+DEFAULT_MATH500 = (
+    Path.home()
+    / ".cache/huggingface/hub/datasets--HuggingFaceH4--MATH-500"
+    / "snapshots/6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be/test.jsonl"
 )
 DEFAULT_LOCK = Path("/tmp/m4_gpu_validation.lock")
 

@@ -52,7 +52,7 @@
   "exp1_fp32_router_ablation": {
     "experiment": "exp1_fp32_router_ablation",
     "model": "Qwen4-35B-A3B-oQ4e-mtp",
-    "checkpoint": "/Users/mikewolfd/.cache/huggingface/hub/models--mlx-community--Qwen4-35B-A3B-oQ4e-mtp/snapshots/1818a053e7a73515b84be7661dd628c4db7e375f",
+    "checkpoint": "$HF_HOME/hub/models--mlx-community--Qwen4-35B-A3B-oQ4e-mtp/snapshots/1818a053e7a73515b84be7661dd628c4db7e375f",
     "n_cal_tokens": 2048,
     "n_eval_tokens": 1024,
     "load_sec": 8.596,

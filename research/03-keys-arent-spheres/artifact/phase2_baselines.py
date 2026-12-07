@@ -34,7 +34,7 @@ if str(SANDBOX) not in sys.path:
 import common_utils as cu
 
 import os
-FAST_SILICON_ROOT = Path(os.environ.get("FAST_SILICON_ROOT", "/Users/mikewolfd/Work/fast-silicon"))
+FAST_SILICON_ROOT = Path(os.environ.get("FAST_SILICON_ROOT", str(Path(__file__).resolve().parents[3])))
 
 
 # ---------------------------------------------------------------------------

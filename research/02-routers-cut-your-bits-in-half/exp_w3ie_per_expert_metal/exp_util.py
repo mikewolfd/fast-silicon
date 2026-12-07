@@ -21,7 +21,7 @@ from typing import Any, Callable, Iterator
 import numpy as np
 
 # Ensure workspace fast-silicon packages are importable (strictly read-only!)
-FAST_SILICON = Path("/Users/mikewolfd/Work/fast-silicon")
+FAST_SILICON = Path(__file__).resolve().parents[3]
 for _p in (
     FAST_SILICON / "packages" / "fast-shared" / "src",
     FAST_SILICON / "packages" / "fast-qwen4" / "src",
@@ -31,13 +31,15 @@ for _p in (
 
 OUT_DIR = Path(__file__).resolve().parent
 TRACK2_DIR = OUT_DIR.parent / "exp_track2_qwen_calib"
-QWEN4_DIR = Path(
-    "/Users/mikewolfd/.cache/huggingface/hub/models--mlx-community--Qwen4-35B-A3B-oQ4e-mtp"
-    "/snapshots/1818a053e7a73515b84be7661dd628c4db7e375f"
+QWEN4_DIR = (
+    Path.home()
+    / ".cache/huggingface/hub/models--mlx-community--Qwen4-35B-A3B-oQ4e-mtp"
+    / "snapshots/1818a053e7a73515b84be7661dd628c4db7e375f"
 )
-MATH500_PATH = Path(
-    "/Users/mikewolfd/.cache/huggingface/hub/datasets--HuggingFaceH4--MATH-500"
-    "/snapshots/6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be/test.jsonl"
+MATH500_PATH = (
+    Path.home()
+    / ".cache/huggingface/hub/datasets--HuggingFaceH4--MATH-500"
+    / "snapshots/6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be/test.jsonl"
 )
 LOCK_PATH = Path("/tmp/m4_gpu_validation.lock")
 

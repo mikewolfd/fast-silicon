@@ -28,17 +28,20 @@ for _p in (
         sys.path.insert(0, str(_p))
 
 SANDBOX = Path(__file__).resolve().parent
-QWEN4_DIR = Path(
-    "/Users/mikewolfd/.cache/huggingface/hub/models--mlx-community--Qwen4-35B-A3B-oQ4e-mtp"
-    "/snapshots/1818a053e7a73515b84be7661dd628c4db7e375f"
+QWEN4_DIR = (
+    Path.home()
+    / ".cache/huggingface/hub/models--mlx-community--Qwen4-35B-A3B-oQ4e-mtp"
+    / "snapshots/1818a053e7a73515b84be7661dd628c4db7e375f"
 )
-QWEN35_DIR = Path(
-    "/Users/mikewolfd/.cache/huggingface/hub/models--mlx-community--Qwen3.5-4B-MLX-4bit"
-    "/snapshots/32f3e8ecf65426fc3306969496342d504bfa13f3"
+QWEN35_DIR = (
+    Path.home()
+    / ".cache/huggingface/hub/models--mlx-community--Qwen3.5-4B-MLX-4bit"
+    / "snapshots/32f3e8ecf65426fc3306969496342d504bfa13f3"
 )
-MATH500_PATH = Path(
-    "/Users/mikewolfd/.cache/huggingface/hub/datasets--HuggingFaceH4--MATH-500"
-    "/snapshots/6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be/test.jsonl"
+MATH500_PATH = (
+    Path.home()
+    / ".cache/huggingface/hub/datasets--HuggingFaceH4--MATH-500"
+    / "snapshots/6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be/test.jsonl"
 )
 LOCK_PATH = Path("/tmp/m4_gpu_validation.lock")
 

@@ -26,9 +26,9 @@ from typing import Any
 
 import numpy as np
 
-sys.path.insert(0, "/Users/mikewolfd/Work/fast-silicon/packages/fast-shared/src")
-sys.path.insert(0, "/Users/mikewolfd/Work/fast-silicon/packages/fast-pplx/src")
-sys.path.insert(0, "/Users/mikewolfd/Work/fast-silicon/packages/fast-embeddinggemma-2/src")
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "packages/fast-shared/src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "packages/fast-pplx/src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "packages/fast-embeddinggemma-2/src"))
 
 from fast_shared import vpack_compressed as vpc
 

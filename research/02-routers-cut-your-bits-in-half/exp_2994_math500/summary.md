@@ -1,6 +1,6 @@
 # Blocker #2 (`fs-2994`) Summary: Real `Qwen3.5-4B` Full-Length `MATH-500` CoT Evaluation (`N = 50`, `max_tokens = 2048`)
 
-- **Checkpoint:** `/Users/mikewolfd/.cache/huggingface/hub/models--mlx-community--Qwen3.5-4B-MLX-4bit/snapshots/32f3e8ecf65426fc3306969496342d504bfa13f3` (`Qwen3.5-4B-MLX-4bit`, 32 layers: 24 GDN + 8 FullAttn)
+- **Checkpoint:** `$HF_HOME/hub/models--mlx-community--Qwen3.5-4B-MLX-4bit/snapshots/32f3e8ecf65426fc3306969496342d504bfa13f3` (`Qwen3.5-4B-MLX-4bit`, 32 layers: 24 GDN + 8 FullAttn)
 - **Dataset Split:** `N = 50` strictly held-out balanced `MATH-500` problems (`10` per level `L1..L5`, `0` overlap with the 16-item Hutchinson calibration set)
 - **Prompt / Decoding:** Official Qwen3.5 non-thinking step-by-step CoT template (`enable_thinking=False`, greedy decoding, `max_tokens = 2048`, `B_slots = 16`, FP32 GDN state, zero silent loop-aborts). Pilot confirmed `enable_thinking=True` hits the 2048-token cap on 80% of 4-bit reference problems (`eos=2/10`), whereas step-by-step CoT achieves `10/10` EOS and `10/10` pass@1 with 705 mean tokens.
 - **Calibrator Receipt:** `[0, 1, 2, 3, 4, 5, 6, 7]` (top-8 from standalone `hutchinson_kkt_calibrator.py`, wall `12.276s`, `grad_parity_err = 0.0`)

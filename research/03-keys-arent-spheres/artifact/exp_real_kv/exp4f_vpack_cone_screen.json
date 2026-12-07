@@ -1,6 +1,6 @@
 {
   "ticket": "fs-24qn (Track B Stage-0 zero-Metal embedding cone screen)",
-  "machine": "focus-macbook.local",
+  "machine": "apple-m5-base",
   "models": {
     "pplx_embed_v2_1024d": {
       "NanoSciFact": {

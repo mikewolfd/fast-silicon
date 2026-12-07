@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Cross-silicon Base M5 (Apple10, 24 GB UMA) runner for Paper #3 Exp 3B Fused Carrier + Qwen3.5-4B ABBA.
 
-Runs strictly inside `/tmp/p3_m5_cross_silicon` on `focus-macbook.local` under `/tmp/m4_gpu_validation.lock`,
+Runs strictly inside `/tmp/p3_m5_cross_silicon` on Apple Base M5 (`apple-m5-base`) under `/tmp/m4_gpu_validation.lock`,
 enforcing `< 19.2 GiB` OS peak physical footprint and `+0.0 MiB` swap growth.
 """
 
@@ -27,10 +27,10 @@ import exp3b_fused_carrier_scaling as e3b  # noqa: E402
 
 def main() -> int:
     # Point Qwen3.5-4B to M5's cached OptiQ-4bit snapshot if MLX-4bit is absent
-    optiq_snap = Path(
-        "/Users/mikewolfd/.cache/huggingface/hub/"
-        "models--mlx-community--Qwen3.5-4B-OptiQ-4bit/"
-        "snapshots/4d4b423e71999777417dd587f429c9ad06e15dc0"
+    optiq_snap = (
+        Path.home()
+        / ".cache/huggingface/hub/models--mlx-community--Qwen3.5-4B-OptiQ-4bit"
+        / "snapshots/4d4b423e71999777417dd587f429c9ad06e15dc0"
     )
     if not kvc.QWEN35_4B_DIR.exists() and optiq_snap.exists():
         kvc.QWEN35_4B_DIR = optiq_snap

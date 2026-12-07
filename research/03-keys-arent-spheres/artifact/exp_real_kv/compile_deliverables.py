@@ -422,7 +422,7 @@ def main() -> None:
                 "machine": platform.machine(),
                 "macos_version": platform.mac_ver()[0],
                 "mlx_version": mx.__version__,
-                "python_executable": "/Users/mikewolfd/Work/fast-silicon/.venv/bin/python",
+                "python_executable": ".venv/bin/python",
             },
             "cross_silicon_apple10": e3b_m5["hardware"],
         },

@@ -255,10 +255,10 @@ def run_qwen35_4b_live_abba(lengths: list[int] | None = None, prefill_len: int =
         lengths = [8192, 16384, 32768]
 
     # Point Qwen3.5-4B to M5's cached OptiQ-4bit snapshot if MLX-4bit is absent
-    optiq_snap = Path(
-        "/Users/mikewolfd/.cache/huggingface/hub/"
-        "models--mlx-community--Qwen3.5-4B-OptiQ-4bit/"
-        "snapshots/4d4b423e71999777417dd587f429c9ad06e15dc0"
+    optiq_snap = (
+        Path.home()
+        / ".cache/huggingface/hub/models--mlx-community--Qwen3.5-4B-OptiQ-4bit"
+        / "snapshots/4d4b423e71999777417dd587f429c9ad06e15dc0"
     )
     if not kvc.QWEN35_4B_DIR.exists() and optiq_snap.exists():
         kvc.QWEN35_4B_DIR = optiq_snap

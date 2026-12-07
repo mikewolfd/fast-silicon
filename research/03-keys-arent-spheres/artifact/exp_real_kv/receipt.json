@@ -11,7 +11,7 @@
       "machine": "arm64",
       "macos_version": "26.6",
       "mlx_version": "0.32.4",
-      "python_executable": "/Users/mikewolfd/Work/fast-silicon/.venv/bin/python"
+      "python_executable": ".venv/bin/python"
     },
     "cross_silicon_apple10": {
       "device_name": "Apple M5",
