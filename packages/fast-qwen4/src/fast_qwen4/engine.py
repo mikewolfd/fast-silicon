@@ -16,6 +16,7 @@ from fast_shared.grammar import (
     apply_loop_breaker_penalties_1d,
     compute_loop_breaker_penalties,
     gather_topk_stats_mlx,
+    is_repeat_loop_abort,
     safe_argmax_1d,
     sample_unconstrained,
     try_sample_topk_row,
@@ -345,13 +346,28 @@ class FastQwen4Engine:
         prefill_chunk_size=512,
         gdn_state_mode="fp32",
         kv_mode="bf16",
+        indexer_mode="bf16",
+        indexer_jensen_beta: float | None = None,
         load_mtp="auto",
+        load_vision: bool = False,
+        vision_model=None,
         e8_dir: str | Path | None = None,
         e8_backend: str = "auto",
         **load_options,
     ):
         if prefill_chunk_size < 1:
             raise ValueError("prefill_chunk_size must be positive")
+        if indexer_mode not in ("bf16", "rb2_112_32b", "composed_jensen_32b"):
+            raise ValueError(
+                f"indexer_mode must be 'bf16', 'rb2_112_32b', or 'composed_jensen_32b'; got {indexer_mode!r}"
+            )
+        if indexer_jensen_beta is not None and (
+            not np.isfinite(float(indexer_jensen_beta))
+            or float(indexer_jensen_beta) < 0.0
+        ):
+            raise ValueError(
+                f"indexer_jensen_beta must be finite and >= 0; got {indexer_jensen_beta!r}"
+            )
         if load_mtp not in ("auto", False, True):
             raise ValueError(
                 f"load_mtp must be 'auto', False, or True; got {load_mtp!r}"
@@ -364,9 +380,15 @@ class FastQwen4Engine:
         self._limits = Qwen4MemoryLimits()
         self._closed = False
         self.model = None
+        self.vision_model = vision_model
+        self._load_vision_opt = bool(load_vision)
         self.prefill_chunk_size = prefill_chunk_size
         self.gdn_state_mode = gdn_state_mode
         self.kv_mode = kv_mode
+        self.indexer_mode = str(indexer_mode)
+        self.indexer_jensen_beta = (
+            None if indexer_jensen_beta is None else float(indexer_jensen_beta)
+        )
         self._load_mtp_policy = load_mtp
         self._mtp_unavailable = False
         self._model_dir = None
@@ -425,6 +447,8 @@ class FastQwen4Engine:
                     model.config.eos_id,
                 )
             )
+            if self._load_vision_opt and self.vision_model is None:
+                self.ensure_vision_loaded()
         except BaseException:
             self.close()
             raise
@@ -442,6 +466,7 @@ class FastQwen4Engine:
             if not self._closed:
                 self._closed = True
                 self._rolling_cache.clear()
+                self.vision_model = None
                 try:
                     if self.model is not None:
                         try:
@@ -484,6 +509,268 @@ class FastQwen4Engine:
                     raise
                 return False
             return True
+
+    def _make_b1_cache(self, capacity: int, *, mrope: bool = False):
+        """Allocate a `B=1` Qwen4 cache, forwarding opt-in 32 B/block QSA indexer settings."""
+        assert self.model is not None
+        eff_indexer = (
+            "bf16"
+            if (mrope and self.indexer_mode == "composed_jensen_32b")
+            else self.indexer_mode
+        )
+        if eff_indexer == "bf16":
+            return self.model.make_cache(
+                capacity,
+                gdn_state_mode=self.gdn_state_mode,
+                kv_mode=self.kv_mode,
+            )
+        return self.model.make_cache(
+            capacity,
+            gdn_state_mode=self.gdn_state_mode,
+            kv_mode=self.kv_mode,
+            indexer_mode=eff_indexer,
+            indexer_jensen_beta=self.indexer_jensen_beta,
+        )
+
+    def ensure_vision_loaded(self):
+        """Lazily load the cached Qwen4 27L vision tower when requested (`fs-ygtw`)."""
+        with self._lock:
+            if self._closed or self.model is None:
+                raise RuntimeError("Qwen4 engine is closed")
+            if self.vision_model is not None:
+                return self.vision_model
+            from .vision import VisionWeightsMissingError, load_qwen4_vision_tower
+
+            if self._model_dir is None:
+                raise VisionWeightsMissingError(
+                    "Vision tower required but prebuilt model has no vision_model or checkpoint directory"
+                )
+            self.vision_model = load_qwen4_vision_tower(self._model_dir, dtype=mx.bfloat16)
+            return self.vision_model
+
+    def generate_vlm(
+        self,
+        image,
+        prompt: str | None = None,
+        *,
+        max_tokens: int = 2048,
+        min_pixels: int = 65_536,
+        max_pixels: int = 2_097_152,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        seed: int | None = None,
+        speculative: bool | str | None = None,
+        loop_abort: bool = True,
+        strip_fences: bool = False,
+        enable_thinking: bool = False,
+    ) -> GenerationItem:
+        """Run multimodal M-RoPE VLM generation on one image with native Lightning MTP when eligible."""
+        if (
+            max_tokens < 0
+            or not np.isfinite(temperature)
+            or temperature < 0
+            or not 0 < top_p <= 1
+        ):
+            raise ValueError("Invalid generation limits or sampling parameters")
+        from PIL import Image as _PILImage
+        from fast_shared.qwen35_vision import build_qwen_vision_inputs, compute_mrope_positions
+        from .vision import (
+            QWEN4_IMAGE_TOKEN_ID,
+            QWEN4_OCR_PROMPT,
+            build_qwen4_multimodal_prompt,
+            qwen4_multimodal_prefill,
+            strip_ocr_wrapper,
+        )
+
+        speculative = _normalize_speculative(speculative)
+        prompt_text = QWEN4_OCR_PROMPT if prompt is None else str(prompt)
+        pil_img = image if isinstance(image, _PILImage.Image) else _PILImage.open(image).convert("RGB")
+        if pil_img.mode != "RGB":
+            pil_img = pil_img.convert("RGB")
+
+        with self._lock:
+            if self._closed or self.model is None:
+                raise RuntimeError("Qwen4 engine is closed")
+            self.last_mtp_stats = None
+            vis = self.ensure_vision_loaded()
+            patch_sz = int(getattr(getattr(vis, "cfg", None), "patch_size", 16))
+            merge_sz = int(getattr(vis, "spatial_merge_size", getattr(getattr(vis, "cfg", None), "spatial_merge_size", 2)))
+            v_in = build_qwen_vision_inputs(
+                pil_img,
+                patch_size=patch_sz,
+                temporal_patch_size=2,
+                merge_size=merge_sz,
+                min_pixels=int(min_pixels),
+                max_pixels=int(max_pixels),
+            )
+            grid_list = (
+                [v_in.grid_thw]
+                if isinstance(v_in.grid_thw[0], (int, np.integer))
+                else list(v_in.grid_thw)
+            )
+            v_emb = vis(mx.array(v_in.pixel_values), grid_list)
+            mx.eval(v_emb)  # guard: allow-eval
+            n_vis = int(v_emb.shape[0])
+
+            prompt_ids = build_qwen4_multimodal_prompt(
+                self.tokenizer,
+                n_vis,
+                prompt_text,
+                enable_thinking=enable_thinking,
+            )
+            pos_3d, rope_delta = compute_mrope_positions(
+                prompt_ids,
+                image_grid_thw=grid_list,
+                image_token_id=QWEN4_IMAGE_TOKEN_ID,
+                spatial_merge_size=merge_sz,
+            )
+            next_rotary_pos = len(prompt_ids) + int(rope_delta)
+            cap = len(prompt_ids) + max_tokens + 16
+            if cap > self.model.config.max_position_embeddings:
+                raise ValueError("Multimodal prompt and generation budget exceed configured context")
+
+            if (
+                speculative is not False
+                and temperature == 0
+                and max_tokens > 1
+            ):
+                draft_k = self._resolve_mtp_draft_k(
+                    has_grammar=False,
+                    speculative=speculative,
+                )
+                if draft_k > 0:
+                    from .mtp import MAX_MTP_DRAFT_K, _MtpDraftTracker, run_decode_mtp
+                    from .rolling import Qwen4B1State
+
+                    cache = self._make_b1_cache(cap, mrope=True)
+                    mtp_tracker = _MtpDraftTracker(
+                        self.model, cap + MAX_MTP_DRAFT_K + 4
+                    )
+                    _, last_streams = qwen4_multimodal_prefill(
+                        self.model,
+                        prompt_ids,
+                        v_emb,
+                        pos_3d,
+                        cache,
+                        chunk_size=self.prefill_chunk_size,
+                        mtp_tracker=mtp_tracker,
+                        return_streams=True,
+                    )
+                    b1_state = Qwen4B1State(
+                        doc_index=0,
+                        phase="answer",
+                        cache=cache,
+                        next_position=next_rotary_pos,
+                        last_streams=last_streams,
+                        context_ids=tuple(prompt_ids),
+                        output_ids=(),
+                        remaining_tokens=max_tokens,
+                        grammar=None,
+                        matcher=None,
+                        rng=np.random.default_rng(seed),
+                        temperature=0.0,
+                        top_p=float(top_p),
+                        stop_ids=self.stop_ids,
+                        loop_abort=bool(loop_abort),
+                        telemetry=None,
+                    )
+                    res = run_decode_mtp(
+                        self,
+                        b1_state,
+                        draft_k=draft_k,
+                        mtp_tracker=mtp_tracker,
+                        adaptive_circuit_breaker=(speculative is None),
+                    )
+                    res.prompt_tokens = len(prompt_ids)
+                    res.completion_tokens = len(res.token_ids)
+                    res.answer_tokens = len(res.token_ids)
+                    if strip_fences:
+                        res.text = strip_ocr_wrapper(res.text)
+                    return res
+
+            cache = self._make_b1_cache(cap, mrope=True)
+            last_mixed = qwen4_multimodal_prefill(
+                self.model,
+                prompt_ids,
+                v_emb,
+                pos_3d,
+                cache,
+                chunk_size=self.prefill_chunk_size,
+                return_streams=False,
+                rope_offset_delta=int(rope_delta),
+            )
+            hidden = last_mixed[:, -1, :]
+            rng = np.random.default_rng(seed)
+            output: list[int] = []
+            reason = "length"
+            for step in range(max_tokens):
+                picked, _ = self._choose(
+                    hidden,
+                    output,
+                    None,
+                    None,
+                    temperature=temperature,
+                    top_p=top_p,
+                    rng=rng,
+                    telemetry=False,
+                    loop_abort=loop_abort,
+                )
+                if picked in self.stop_ids:
+                    reason = "stop"
+                    break
+                output.append(picked)
+                if loop_abort and _is_repeat_abort(output, None, self.tokenizer):
+                    reason = "loop"
+                    break
+                if len(output) < max_tokens:
+                    tok_np = np.asarray([[picked]], dtype=np.int32)
+                    hidden = self.model.forward_hidden(
+                        mx.array(tok_np, dtype=mx.int32),
+                        cache,
+                        host_token_ids=tok_np,
+                    )[:, -1, :]
+            text = self.tokenizer.decode(output, skip_special_tokens=True)
+            if strip_fences:
+                text = strip_ocr_wrapper(text)
+            return GenerationItem(
+                text,
+                output,
+                reason,
+                None,
+                prompt_tokens=len(prompt_ids),
+                completion_tokens=len(output),
+                answer_tokens=len(output),
+            )
+
+    def ocr_image(
+        self,
+        image,
+        *,
+        prompt: str | None = None,
+        max_tokens: int = 2048,
+        min_pixels: int = 65_536,
+        max_pixels: int = 2_097_152,
+        speculative: bool | str | None = False,
+        loop_abort: bool = False,
+    ) -> GenerationItem:
+        """Transcribe a document image using Qwen4's strict no-preamble OCR prompt.
+
+        Defaults to `speculative=False` (serial B=1 avoids 256-expert T=5 verify fan-out on
+        long multimodal prompts; `speculative=True` remains bit-exact) and `loop_abort=False`
+        so chat's 4-gram repeat abort does not prematurely cut off ditto-mark/markdown OCR tables.
+        """
+        return self.generate_vlm(
+            image,
+            prompt=prompt,
+            max_tokens=max_tokens,
+            min_pixels=min_pixels,
+            max_pixels=max_pixels,
+            temperature=0.0,
+            speculative=speculative,
+            loop_abort=loop_abort,
+            strip_fences=True,
+            enable_thinking=False,
+        )
 
     def _resolve_mtp_draft_k(
         self,
@@ -678,6 +965,7 @@ class FastQwen4Engine:
                 window=96,
                 min_prior_hits=5 if helper is not None else 4,
                 stop_token_ids=self.stop_ids,
+                decode_fn=lambda seq: self.tokenizer.decode(list(seq)),
             )
             if loop_abort
             else {}
@@ -835,11 +1123,7 @@ class FastQwen4Engine:
                         )
                         from .rolling import Qwen4B1State
 
-                        cache = self.model.make_cache(
-                            cap,
-                            gdn_state_mode=self.gdn_state_mode,
-                            kv_mode=self.kv_mode,
-                        )
+                        cache = self._make_b1_cache(cap)
                         prompt_in = tokens + output
                         mtp_tracker = _MtpDraftTracker(
                             self.model, cap + MAX_MTP_DRAFT_K + 4
@@ -882,9 +1166,7 @@ class FastQwen4Engine:
                         return _populate_json_validity(
                             res, json_schema=json_schema, grammar_helper=helper
                         )
-                cache = self.model.make_cache(
-                    cap, gdn_state_mode=self.gdn_state_mode, kv_mode=self.kv_mode
-                )
+                cache = self._make_b1_cache(cap)
                 hidden = self._prefill(tokens + output, cache)
                 rng = np.random.default_rng(seed)
                 pipelined = (
@@ -1013,9 +1295,7 @@ class FastQwen4Engine:
                 "Prompt and thinking/answer budget exceed the configured context"
             )
         self.last_mtp_stats = None
-        cache = self.model.make_cache(
-            cap, gdn_state_mode=self.gdn_state_mode, kv_mode=self.kv_mode
-        )
+        cache = self._make_b1_cache(cap)
         hidden = self._prefill(prompt_ids, cache)
         rng_think = np.random.default_rng(None if seed is None else int(seed) ^ 0x51A7)
         think_stops = self.stop_ids | frozenset((think_close_id,))
@@ -1643,9 +1923,7 @@ class FastQwen4Engine:
                 matcher = helper.new_matcher()
                 upfront = list(helper.upfront_ff[:eff_ans_max])
 
-            cache = self.model.make_cache(
-                max(cap, 1), gdn_state_mode=self.gdn_state_mode, kv_mode=self.kv_mode
-            )
+            cache = self._make_b1_cache(max(cap, 1))
 
             think_ids: list[int] = []
             generated_close = 0
@@ -1883,20 +2161,14 @@ class FastQwen4Engine:
 
 
 def _is_repeat_abort(ids, matcher, tokenizer):
-    hits = 5 if matcher is not None else 4
-    if len(ids) < 4 * (hits + 1):
+    min_consec = 6 if matcher is not None else 5
+    if len(ids) < 4 * min_consec:
         return False
-    tail = ids[-96:]
-    gram = tail[-4:]
-    # Count non-overlapping prior copies. Penalties already handle shorter cycles.
-    count = pos = 0
-    while pos <= len(tail) - 8:
-        if tail[pos : pos + 4] == gram:
-            count += 1
-            pos += 4
-        else:
-            pos += 1
-    if count < hits:
+    if not is_repeat_loop_abort(
+        ids,
+        min_consecutive_4gram=min_consec,
+        decode_fn=lambda seq: tokenizer.decode(list(seq)),
+    ):
         return False
     if matcher is not None and not matcher.is_accepting():
         return False

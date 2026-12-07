@@ -148,6 +148,8 @@ def _collect_cache_arrays(cache: Qwen4Cache) -> list[mx.array]:
             arrs.extend(
                 (layer_cache.index_keys, layer_cache.pooled_keys, layer_cache._positions)
             )
+            if layer_cache._indexer_32b is not None:
+                arrs.extend(layer_cache._indexer_32b.arrays())
         else:
             conv = getattr(layer_cache, "conv_state", None)
             if conv is not None:

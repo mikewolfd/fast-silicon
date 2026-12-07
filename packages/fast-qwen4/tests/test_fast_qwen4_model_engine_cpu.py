@@ -690,6 +690,46 @@ def test_loop_abort_calibration(toy_dir):  # noqa: F811
     assert not _is_repeat_abort(open_ids, Accepting(), tok)
     assert not _is_repeat_abort(open_ids, None, tok)
 
+    # `fs-noar`: non-consecutive structural LaTeX/Markdown/code repetitions MUST NOT abort or penalize
+    from fast_shared.grammar import compute_loop_breaker_penalties
+
+    class _StrTok:
+        def __init__(self):
+            self.vocab = [
+                "\\frac", "{1}{", "2", "} + ", "4", "8", "16", "32", "64",
+                " |", "\n", "| ", "if ", "x == ", ":\n    return ",
+            ]
+            self.to_id = {s: i + 100 for i, s in enumerate(self.vocab)}
+            self.to_str = {i + 100: s for i, s in enumerate(self.vocab)}
+
+        def decode(self, ids):
+            return "".join(self.to_str.get(int(i), "?") for i in ids)
+
+        def decode_bytes(self, ids):
+            return self.decode(ids).encode("utf-8")
+
+    st = _StrTok()
+    frac_ids = []
+    for d in ("2", "4", "8", "16", "32", "64"):
+        frac_ids.extend([st.to_id["\\frac"], st.to_id["{1}{"], st.to_id[d], st.to_id["} + "]])
+    assert not _is_repeat_abort(frac_ids, None, st)
+    assert compute_loop_breaker_penalties(frac_ids[:-1], decode_fn=st.decode) == {}
+
+    tbl_ids = []
+    for d in ("2", "4", "8", "16", "32", "64"):
+        tbl_ids.extend([st.to_id["| "], st.to_id[d], st.to_id[" |"], st.to_id["\n"]])
+    assert not _is_repeat_abort(tbl_ids, None, st)
+    assert compute_loop_breaker_penalties(tbl_ids[:-1], decode_fn=st.decode) == {}
+
+    py_ids = []
+    for d in ("2", "4", "8", "16", "32", "64"):
+        py_ids.extend([st.to_id["if "], st.to_id["x == "], st.to_id[d], st.to_id[":\n    return "], st.to_id[d], st.to_id["\n"]])
+    assert not _is_repeat_abort(py_ids, None, st)
+    assert compute_loop_breaker_penalties(py_ids[:-1], decode_fn=st.decode) == {}
+
+    # Genuine stuck long-period loop (p=12 x 16 = 192 tokens) IS still caught
+    assert _is_repeat_abort(list(range(200, 212)) * 16, None, st)
+
 
 def test_restores_wired_and_cache_caps(monkeypatch):
     host = 24 << 30
@@ -847,3 +887,68 @@ def test_switch_glu_contiguous_lhs_matches_indexed(cfg):
     )
     expected = values[mx.argsort(order)].reshape(*ids.shape, cfg.hidden_size)
     closish(switch(x, ids), expected)
+
+
+def test_qwen4_engine_indexer_mode_32b_plumbing_cpu(cfg, toy_dir):
+    """Verify `fs-jmrp`: `Qwen4LanguageModel.make_cache` and `FastQwen4Engine` plumb `indexer_mode` & `mrope` guard."""
+    cfg_128 = replace(cfg, indexer_head_dim=128)
+    model = Qwen4LanguageModel(cfg_128)
+    tok = Qwen4Tokenizer(toy_dir)
+
+    # Default make_cache keeps bf16 indexer with zero 32B sketch state
+    c_def = model.make_cache(64)
+    assert c_def.layers[1].indexer_mode == "bf16"
+    assert c_def.layers[1]._indexer_32b is None
+
+    # Opt-in rb2_112_32b & composed_jensen_32b construct QSAIndexer32BCache
+    c_rb = model.make_cache(64, indexer_mode="rb2_112_32b")
+    assert c_rb.layers[1].indexer_mode == "rb2_112_32b"
+    assert c_rb.layers[1]._indexer_32b is not None
+
+    c_cmp = model.make_cache(64, indexer_mode="composed_jensen_32b", indexer_jensen_beta=0.35)
+    assert c_cmp.layers[1].indexer_mode == "composed_jensen_32b"
+    assert c_cmp.layers[1]._indexer_32b is not None
+    assert c_cmp.layers[1]._indexer_32b.jensen_beta == pytest.approx(0.35)
+
+    # Validation on FastQwen4Engine.__init__
+    with pytest.raises(ValueError, match="indexer_mode"):
+        FastQwen4Engine(model=model, tokenizer=tok, load_mtp=False, indexer_mode="bad_mode")
+    with pytest.raises(ValueError, match="indexer_jensen_beta"):
+        FastQwen4Engine(
+            model=model,
+            tokenizer=tok,
+            load_mtp=False,
+            indexer_mode="composed_jensen_32b",
+            indexer_jensen_beta=-0.1,
+        )
+
+    # Engine _make_b1_cache preserves rb2_112_32b across MRoPE, downgrades composed_jensen_32b on MRoPE
+    eng_cmp = FastQwen4Engine(
+        model=model,
+        tokenizer=tok,
+        load_mtp=False,
+        indexer_mode="composed_jensen_32b",
+        indexer_jensen_beta=0.25,
+    )
+    try:
+        c_txt = eng_cmp._make_b1_cache(64, mrope=False)
+        assert c_txt.layers[1].indexer_mode == "composed_jensen_32b"
+        assert c_txt.layers[1]._indexer_32b is not None
+        c_vlm = eng_cmp._make_b1_cache(64, mrope=True)
+        assert c_vlm.layers[1].indexer_mode == "bf16"
+        assert c_vlm.layers[1]._indexer_32b is None
+    finally:
+        eng_cmp.close()
+
+    eng_rb = FastQwen4Engine(
+        model=model,
+        tokenizer=tok,
+        load_mtp=False,
+        indexer_mode="rb2_112_32b",
+    )
+    try:
+        c_vlm_rb = eng_rb._make_b1_cache(64, mrope=True)
+        assert c_vlm_rb.layers[1].indexer_mode == "rb2_112_32b"
+        assert c_vlm_rb.layers[1]._indexer_32b is not None
+    finally:
+        eng_rb.close()

@@ -182,7 +182,9 @@ def test_decoder_layer_decode_b1_and_prefill_fused_bypass_bf16_moe_kernel_when_f
     monkeypatch.setattr(model_mod.b1, "hc_mix", lambda _hc, normed: (normed[..., :16], mx.ones((1, 1, 4), dtype=mx.bfloat16)))
     monkeypatch.setattr(model_mod.b1, "hc_write_norm", lambda h, _b, _g, _n: (calls.append("hc_write_norm") or h, h))
     monkeypatch.setattr(model_mod.b1, "moe_write_norm", lambda *a, **kw: (calls.append("moe_write_norm") or a[0], a[0]))
+    monkeypatch.setattr(model_mod.b1, "moe_write_norm_fp32", lambda *a, **kw: (calls.append("moe_write_norm_fp32") or a[0], a[0]))
     monkeypatch.setattr(model_mod.b1, "moe_write_norm_prefill", lambda *a, **kw: (calls.append("moe_write_norm_prefill") or a[0], a[0]))
+    monkeypatch.setattr(model_mod.b1, "moe_write_norm_prefill_fp32", lambda *a, **kw: (calls.append("moe_write_norm_prefill_fp32") or a[0], a[0]))
 
     for layer in (layer_fp32, layer_bf16):
         layer.linear_attn = lambda x, *a, **kw: x  # type: ignore[assignment]
@@ -195,19 +197,19 @@ def test_decoder_layer_decode_b1_and_prefill_fused_bypass_bf16_moe_kernel_when_f
 
     calls.clear()
     layer_fp32.decode_b1(h_b1, h_b1, None, next_norm=next_norm)
-    assert "moe_write_norm" not in calls and calls.count("hc_write_norm") == 2
+    assert "moe_write_norm" not in calls and "moe_write_norm_fp32" in calls
 
     calls.clear()
     layer_bf16.decode_b1(h_b1, h_b1, None, next_norm=next_norm)
-    assert "moe_write_norm" in calls
+    assert "moe_write_norm" in calls and "moe_write_norm_fp32" not in calls
 
     calls.clear()
     layer_fp32.prefill_fused(h_pre, h_pre, next_norm=next_norm)
-    assert "moe_write_norm_prefill" not in calls and calls.count("hc_write_norm") == 2
+    assert "moe_write_norm_prefill" not in calls and "moe_write_norm_prefill_fp32" in calls
 
     calls.clear()
     layer_bf16.prefill_fused(h_pre, h_pre, next_norm=next_norm)
-    assert "moe_write_norm_prefill" in calls
+    assert "moe_write_norm_prefill" in calls and "moe_write_norm_prefill_fp32" not in calls
 
 
 def test_qsa_sparse_select_calls_counter_and_parameter_isolation() -> None:
@@ -778,4 +780,115 @@ def test_pinned_rung2_manifest_materialization_scoring_and_mlx_isolation(
         check=True,
     )
     assert proc.stdout.strip() == "OK"
+
+
+def test_nolima_strict_audit_catches_distractor_quote_leaks() -> None:
+    """`fs-ujap`: companion strict scorer catches wrong-entity quote leaks while preserving `contains`."""
+    from fast_qwen4 import rung2_eval as r2
+    lk_wrong = (
+        "**Muriel** — Captain Grey's sister, Mrs. Quelton, who is the one Mandy "
+        "(the engineer living in Witbank) is worried about."
+    )
+    zm_wrong = (
+        'Based on the text provided, the character **Anda** is associated with South Africa. '
+        'The text mentions "There was Mandy who was an engineer living in **Witbank**"'
+    )
+    q4_right = (
+        "Based on the text, **Mandy** is the character mentioned as living in Witbank "
+        "(a city in South Africa), implying she has been there.\n\n"
+        "*Note: While Anda's section describes..."
+    )
+    frankfurt_right = (
+        "Based on the text provided, there is no character explicitly stated to have been to Frankfurt. "
+        "However, the text mentions that **the European Central Bank is next to where Megan lives**, "
+        "and the European Central Bank is located in Frankfurt. Therefore,"
+    )
+
+    r_lk = r2.score_nolima_strict(lk_wrong, ["Mandy"])
+    r_zm = r2.score_nolima_strict(zm_wrong, ["Mandy"])
+    r_q4 = r2.score_nolima_strict(q4_right, ["Mandy"])
+    r_fr = r2.score_nolima_strict(frankfurt_right, ["Megan"])
+
+    assert r_lk["contains"] == 1.0 and r_lk["strict"] == 0.0 and r_lk["quote_leak_fp"] is True
+    assert r_lk["primary_entity"] == "Muriel"
+    assert r_zm["contains"] == 1.0 and r_zm["strict"] == 0.0 and r_zm["quote_leak_fp"] is True
+    assert r_zm["primary_entity"] == "Anda"
+    assert r_q4["contains"] == 1.0 and r_q4["strict"] == 1.0 and r_q4["quote_leak_fp"] is False
+    assert r_fr["contains"] == 1.0 and r_fr["strict"] == 1.0 and r_fr["quote_leak_fp"] is False
+
+    # Companion audit attaches to score_qwen4_gdn_suite without breaking official `contains` scores.
+    cases = [
+        {"id": "nl_0", "task": "nolima", "target_context_tokens": 8192, "gold_answers": ["Mandy"], "metric": "contains"},
+        {"id": "nl_1", "task": "nolima", "target_context_tokens": 8192, "gold_answers": ["Megan"], "metric": "contains"},
+        {"id": "nl_2", "task": "nolima", "target_context_tokens": 8192, "gold_answers": ["Mandy"], "metric": "contains"},
+    ]
+    scored = r2.score_qwen4_gdn_suite(cases, [lk_wrong, frankfurt_right, q4_right])
+    assert scored["per_item_scores"] == [1.0, 1.0, 1.0]
+    audit = scored["nolima_strict_audit"]
+    assert audit["contains_n"] == 3
+    assert audit["strict_n"] == 2
+    assert audit["false_positive_quote_count"] == 1
+
+
+def test_fs_xnf5_pack_dequantizes_shared_expert_gate_and_guards_quantized_router(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`fs-xnf5`: pack() unlocks moe_route_b1 on quantized shared_expert_gate and caches FP32 router."""
+    import warnings
+    import mlx.nn as nn
+    from fast_qwen4 import _checkpoint as ckpt_mod
+    from fast_qwen4.model import Qwen4SparseMoeBlock
+
+    cfg = Qwen4Config(
+        hidden_size=64,
+        num_hidden_layers=1,
+        num_experts=8,
+        num_experts_per_tok=8,
+        moe_intermediate_size=16,
+        shared_expert_intermediate_size=16,
+    )
+    mlp = Qwen4SparseMoeBlock(cfg, fp32_router=True)
+    sg_w = mx.ones((1, 64), dtype=mx.bfloat16) * mx.array(0.25, dtype=mx.bfloat16)
+    wq, sc, bi = mx.quantize(sg_w, group_size=64, bits=4, mode="affine")
+    q_sg = nn.QuantizedLinear(64, 1, bias=False, group_size=64, bits=4, mode="affine")
+    q_sg.weight, q_sg.scales, q_sg.biases = wq, sc, bi
+    mlp.shared_expert_gate = q_sg
+    mlp.gate.weight = mx.ones((8, 64), dtype=mx.bfloat16)
+
+    mlp.pack()
+    # Module tree stays intact (`QuantizedLinear` preserved for 0.0 ULP pack invariance),
+    # while private sidecar `_sg_w_bf16` unlocks fused `moe_route_b1` / `moe_route_b1_fp32`.
+    assert isinstance(mlp.shared_expert_gate, nn.QuantizedLinear)
+    assert mlp._sg_w_bf16 is not None
+    assert mlp._sg_w_bf16.dtype == mx.bfloat16
+    assert mlp._sg_w_bf16.shape == (1, 64)
+    assert mlp._fast_sg_weight() is mlp._sg_w_bf16
+    assert mlp._gate_w_fp32_t is not None
+    assert mlp._gate_w_fp32_t.dtype == mx.float32
+    assert mlp._gate_w_fp32_t.shape == (64, 8)
+    param_keys = {k for k, _ in tree_flatten(mlp.parameters())}
+    assert "_gate_w_fp32_t" not in param_keys
+    assert "_sg_w_bf16" not in param_keys
+
+    # Quantized router guard in _checkpoint._replace
+    gw_q, gs_q, gb_q = mx.quantize(mx.ones((8, 64), dtype=mx.bfloat16), group_size=64, bits=4, mode="affine")
+    params = {"weight": gw_q, "scales": gs_q, "biases": gb_q}
+    monkeypatch.delenv("FAST_SILICON_ALLOW_QUANTIZED_ROUTER", raising=False)
+    monkeypatch.delenv("FAST_SILICON_STRICT_ROUTER_DTYPE", raising=False)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ckpt_mod._replace(cfg, nn.Linear(64, 8, bias=False), params, "model.layers.0.mlp.gate")
+        assert any("Quantized MoE router" in str(w.message) for w in caught)
+
+    monkeypatch.setenv("FAST_SILICON_STRICT_ROUTER_DTYPE", "1")
+    with pytest.raises(ValueError, match="Quantized MoE router"):
+        ckpt_mod._replace(cfg, nn.Linear(64, 8, bias=False), params, "model.layers.0.mlp.gate")
+
+    monkeypatch.setenv("FAST_SILICON_ALLOW_QUANTIZED_ROUTER", "1")
+    with warnings.catch_warnings(record=True) as caught_allow:
+        warnings.simplefilter("always")
+        ckpt_mod._replace(cfg, nn.Linear(64, 8, bias=False), params, "model.layers.0.mlp.gate")
+        assert len(caught_allow) == 0
+
+
 

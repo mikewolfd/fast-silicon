@@ -72,6 +72,7 @@ class FastQwen4OpenAIAdapter(OpenAIChatAdapter):
             default_whitespace_flexible=None,
             extra_health=lambda eng: {
                 "gdn_state_mode": getattr(eng, "gdn_state_mode", "fp32"),
+                "indexer_mode": getattr(eng, "indexer_mode", "bf16"),
                 "has_mtp": getattr(getattr(eng, "model", None), "mtp", None) is not None,
                 "vocab_out": len(getattr(eng, "new_to_old", ())),
             },

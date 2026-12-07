@@ -17,6 +17,7 @@ import hashlib
 import json
 from pathlib import Path
 import random
+import re
 import shutil
 from typing import Any
 
@@ -372,6 +373,133 @@ def score_nolima_response(
     raise ValueError(f"Unsupported NoLiMa metric: {metric!r}")
 
 
+_NOLIMA_NON_CHARACTER_PHRASES = frozenset({
+    "kiasma",
+    "kiasma museum",
+    "helsinki",
+    "finland",
+    "the european central bank",
+    "european central bank",
+    "frankfurt",
+    "germany",
+    "witbank",
+    "south africa",
+    "museum",
+    "africa",
+    "city",
+    "country",
+})
+
+_NOLIMA_NON_CHARACTER_SUBSTRINGS = (
+    "museum",
+    "central bank",
+    "witbank",
+    "helsinki",
+    "frankfurt",
+    "south africa",
+    "university",
+    "institute",
+    "station",
+    "airport",
+)
+
+
+def score_nolima_strict(
+    response: str,
+    gold_answers: Sequence[str],
+) -> dict[str, Any]:
+    """Audit a NoLiMa completion for primary-entity match and distractor-quote `contains` leaks.
+
+    Preserves official substring semantics via `contains` while flagging completions that
+    assert a wrong primary character and only mention the gold answer inside a quoted needle.
+    """
+    if not gold_answers:
+        return {"contains": 0.0, "strict": 0.0, "quote_leak_fp": False, "primary_entity": None}
+
+    resp = (response or "").strip()
+    contains_ok = any(ans in resp for ans in gold_answers)
+    if not resp:
+        return {"contains": 0.0, "strict": 0.0, "quote_leak_fp": False, "primary_entity": None}
+
+    if len(resp.split()) <= 5:
+        return {
+            "contains": float(contains_ok),
+            "strict": float(contains_ok),
+            "quote_leak_fp": False,
+            "primary_entity": resp.strip("*. \n"),
+        }
+
+    resp_no_notes = re.split(r"\n\s*\*?Note:", resp, maxsplit=1)[0]
+    resp_no_quotes = re.sub(r'"[^"]*"', '""', resp_no_notes)
+
+    bold_hits = [
+        m.strip(" .,:;\"'")
+        for m in re.findall(r"\*\*([^*]{2,48})\*\*", resp_no_quotes)
+    ]
+    char_bolds = [
+        b
+        for b in bold_hits
+        if b.lower() not in _NOLIMA_NON_CHARACTER_PHRASES
+        and len(b.split()) <= 3
+        and not any(tok in b.lower() for tok in _NOLIMA_NON_CHARACTER_SUBSTRINGS)
+    ]
+
+    primary_entity: str | None = None
+    if char_bolds:
+        primary_entity = char_bolds[0]
+    else:
+        match = re.search(
+            r"(?:the character(?: who [^,.\n]{0,60}? is)?|answer is)\s+\*{0,2}([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\*{0,2}",
+            resp_no_quotes,
+        )
+        if match:
+            primary_entity = match.group(1).strip()
+
+    if primary_entity is not None:
+        strict_ok = any(ans.lower() in primary_entity.lower() for ans in gold_answers)
+    else:
+        strict_ok = any(ans in resp_no_notes for ans in gold_answers)
+        if strict_ok:
+            primary_entity = next((ans for ans in gold_answers if ans in resp_no_notes), None)
+
+    return {
+        "contains": float(contains_ok),
+        "strict": float(strict_ok),
+        "quote_leak_fp": bool(contains_ok and not strict_ok),
+        "primary_entity": primary_entity,
+    }
+
+
+def audit_nolima_outputs(
+    cases: Sequence[Mapping[str, Any]],
+    outputs: Sequence[str],
+) -> dict[str, Any]:
+    """Companion primary-entity audit summary for NoLiMa items in `score_qwen4_gdn_suite`."""
+    per_item: list[dict[str, Any]] = []
+    contains_n = 0
+    strict_n = 0
+    quote_leaks = 0
+    for case, out in zip(cases, outputs):
+        if str(case.get("task") or case.get("builder") or "nolima").lower() != "nolima":
+            continue
+        res = score_nolima_strict(str(out), list(case.get("gold_answers") or ()))
+        res["id"] = case.get("id")
+        per_item.append(res)
+        contains_n += int(res["contains"])
+        strict_n += int(res["strict"])
+        quote_leaks += int(res["quote_leak_fp"])
+    n = len(per_item)
+    return {
+        "n_nolima": n,
+        "contains_n": contains_n,
+        "contains_rate": round(contains_n / float(max(1, n)), 6),
+        "strict_n": strict_n,
+        "strict_rate": round(strict_n / float(max(1, n)), 6),
+        "false_positive_quote_count": quote_leaks,
+        "per_item": per_item,
+    }
+
+
 def score_mqar_response(
     response: str,
     expected_pairs: Sequence[Sequence[str]],
@@ -433,10 +561,12 @@ def score_qwen4_gdn_suite(
         }
         for key, vals in sorted(buckets.items())
     }
+    nolima_audit = audit_nolima_outputs(cases, outputs)
     return {
         "per_item_valid": per_item_valid,
         "per_item_scores": per_item_scores,
         "breakdown_by_suite_length": breakdown,
+        "nolima_strict_audit": nolima_audit,
     }
 
 
@@ -752,6 +882,7 @@ __all__ = [
     "NOLIMA_HF_REVISION",
     "NOLIMA_PINNED_FILES",
     "NOLIMA_REPO_SHA",
+    "audit_nolima_outputs",
     "build_default_rung2_manifest",
     "build_hw_gate_5k_grounded_prompt",
     "build_mqar_case",
@@ -760,6 +891,7 @@ __all__ = [
     "materialize_qwen4_case",
     "score_mqar_response",
     "score_nolima_response",
+    "score_nolima_strict",
     "score_qwen4_gdn_suite",
     "stage_nolima_dataset",
 ]

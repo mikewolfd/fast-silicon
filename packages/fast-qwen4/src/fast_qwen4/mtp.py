@@ -15,6 +15,13 @@ from fast_shared.grammar import (
     compute_loop_breaker_penalties,
 )
 from fast_shared.hw_check import probe_host_hardware, supports_apple10_nax
+from fast_shared.mtp_breaker import (
+    MtpCircuitBreaker as _MtpCircuitBreaker,
+    MtpCircuitBreakerConfig,
+    clear_mtp_breaker_hw_cache,
+    is_apple9_hw as _is_apple9,
+    recommended_mtp_breaker_config as _shared_recommended_mtp_breaker_config,
+)
 
 from ._head import lm_head_argmax_rows, lm_head_topk_row
 from .engine import GenerationItem, _is_repeat_abort
@@ -36,6 +43,7 @@ def clear_mtp_probe_cache() -> None:
     """Clear the cached host hardware probe (used by tests)."""
     global _CACHED_HOST_HW
     _CACHED_HOST_HW = None
+    clear_mtp_breaker_hw_cache()
 
 
 def _get_host_hw() -> dict[str, Any]:
@@ -43,24 +51,6 @@ def _get_host_hw() -> dict[str, Any]:
     if _CACHED_HOST_HW is None:
         _CACHED_HOST_HW = probe_host_hardware()
     return _CACHED_HOST_HW
-
-
-def _is_apple9(hw: dict[str, Any]) -> bool:
-    """Positively identify Apple9 (M4-family) Silicon; a false NAX probe never implies M4."""
-    sys_name = hw.get("system")
-    machine = hw.get("machine")
-    if sys_name is not None and sys_name != "Darwin":
-        return False
-    if machine is not None and machine != "arm64":
-        return False
-    gpu_fam = str(hw.get("gpu_family") or "")
-    brand = str(hw.get("brand") or "")
-    arch = str(hw.get("mlx_architecture") or "")
-    return (
-        gpu_fam == "Apple9"
-        or "M4" in brand
-        or arch.startswith("applegpu_g16")
-    )
 
 
 def recommended_mtp_draft_k(
@@ -91,30 +81,6 @@ def recommended_mtp_draft_k(
     return 0
 
 
-@dataclass(frozen=True)
-class MtpCircuitBreakerConfig:
-    """Deterministic acceptance-rate circuit breaker settings for `speculative='auto'`."""
-
-    min_rounds: int = 4
-    window_size: int = 6
-    min_tokens_per_round: float = 1.90
-    max_zero_accept_streak: int = 4
-
-    def __post_init__(self) -> None:
-        if self.min_rounds < 1:
-            raise ValueError(f"min_rounds must be >= 1; got {self.min_rounds}")
-        if self.window_size < 1:
-            raise ValueError(f"window_size must be >= 1; got {self.window_size}")
-        if self.min_tokens_per_round < 1.0:
-            raise ValueError(
-                f"min_tokens_per_round must be >= 1.0; got {self.min_tokens_per_round}"
-            )
-        if self.max_zero_accept_streak < 1:
-            raise ValueError(
-                f"max_zero_accept_streak must be >= 1; got {self.max_zero_accept_streak}"
-            )
-
-
 def recommended_mtp_breaker_config(
     *,
     has_grammar: bool = False,
@@ -122,106 +88,13 @@ def recommended_mtp_breaker_config(
     apple10_nax: bool | None = None,
     hw: dict[str, Any] | None = None,
 ) -> MtpCircuitBreakerConfig:
-    """Return chip- and mode-aware break-even circuit breaker thresholds for `auto` MTP.
-
-    - Constrained JSON (`has_grammar=True`) uses a longer warmup (`6` rounds), wider window (`8`),
-      and lower break-even threshold so short low-accept value spans between forced JSON keys
-      never prematurely suspend high-acceptance structured decoding.
-    - Apple10 (M5) MoE unconstrained decode has a higher `T=4` verify cost ratio (especially in
-      `two_sync_staged` with host-backed PLE), so its break-even threshold (`2.15` staged /
-      `1.90` single-submission) suspends low-accept prose (~`32%` accept, `~1.95` tok/round)
-      while keeping grounded/structured wins active.
-    """
-    info = hw if hw is not None else _get_host_hw()
-    is_a10 = (
-        apple10_nax
-        if apple10_nax is not None
-        else bool(supports_apple10_nax(info))
+    """Return chip- and mode-aware break-even circuit breaker thresholds for `auto` MTP."""
+    return _shared_recommended_mtp_breaker_config(
+        has_grammar=has_grammar,
+        single_submission=single_submission,
+        apple10_nax=apple10_nax,
+        hw=hw if hw is not None else _get_host_hw(),
     )
-    if has_grammar:
-        if is_a10:
-            return MtpCircuitBreakerConfig(
-                min_rounds=6,
-                window_size=8,
-                min_tokens_per_round=1.75,
-                max_zero_accept_streak=6,
-            )
-        if _is_apple9(info):
-            return MtpCircuitBreakerConfig(
-                min_rounds=6,
-                window_size=8,
-                min_tokens_per_round=1.55,
-                max_zero_accept_streak=6,
-            )
-        return MtpCircuitBreakerConfig(
-            min_rounds=6,
-            window_size=8,
-            min_tokens_per_round=1.60,
-            max_zero_accept_streak=6,
-        )
-    if is_a10:
-        return MtpCircuitBreakerConfig(
-            min_rounds=4,
-            window_size=6,
-            min_tokens_per_round=1.90 if single_submission else 2.15,
-            max_zero_accept_streak=4,
-        )
-    if _is_apple9(info):
-        return MtpCircuitBreakerConfig(
-            min_rounds=4,
-            window_size=6,
-            min_tokens_per_round=1.65 if single_submission else 1.80,
-            max_zero_accept_streak=4,
-        )
-    return MtpCircuitBreakerConfig(
-        min_rounds=4,
-        window_size=6,
-        min_tokens_per_round=1.90,
-        max_zero_accept_streak=4,
-    )
-
-
-class _MtpCircuitBreaker:
-    """Deterministic sliding-window acceptance-rate breaker for `B == 1` MTP `auto` mode."""
-
-    def __init__(self, config: MtpCircuitBreakerConfig) -> None:
-        self.config = config
-        self._window: deque[int] = deque(maxlen=config.window_size)
-        self.rounds: int = 0
-        self.zero_accept_streak: int = 0
-        self.tripped: bool = False
-        self.trip_round: int | None = None
-        self.trip_reason: str | None = None
-        self.last_trailing_tpr: float | None = None
-
-    def observe(self, drafted: int, accepted: int, *, allow_trip: bool = True) -> bool:
-        """Record one speculative round (`committed = 1 + accepted`) and return True if tripped."""
-        if self.tripped:
-            return True
-        if int(drafted) <= 0:
-            return False
-        acc = int(accepted)
-        self.rounds += 1
-        self._window.append(1 + acc)
-        if acc == 0:
-            self.zero_accept_streak += 1
-        else:
-            self.zero_accept_streak = 0
-        trailing = sum(self._window) / len(self._window)
-        self.last_trailing_tpr = trailing
-        if not allow_trip or self.rounds < self.config.min_rounds:
-            return False
-        if trailing < self.config.min_tokens_per_round:
-            self.tripped = True
-            self.trip_round = self.rounds
-            self.trip_reason = "below_breakeven"
-            return True
-        if self.zero_accept_streak >= self.config.max_zero_accept_streak:
-            self.tripped = True
-            self.trip_round = self.rounds
-            self.trip_reason = "zero_accept_streak"
-            return True
-        return False
 
 
 def can_use_single_submission_mtp(model: Qwen4LanguageModel) -> bool:
@@ -485,6 +358,17 @@ class _MtpDraftTracker:
             int(start_rotary_pos), int(start_rotary_pos) + t, dtype=mx.int32
         )[None, :]
         self.model.mtp(emb, target_streams, cache=self.cache, position_ids=pos_mx)
+
+    def warm_chunk_embeds(
+        self,
+        embeds: mx.array,
+        target_streams: mx.array,
+        position_ids: mx.array,
+    ) -> None:
+        """Warm MTP cache with pre-spliced multimodal embeddings and explicit 1D/3D rotary positions."""
+        if int(embeds.shape[1]) <= 0:
+            return
+        self.model.mtp(embeds, target_streams, cache=self.cache, position_ids=position_ids)
 
     def begin_round(self) -> None:
         """Save round-start boundary and lazily flush any pending committed pairs."""

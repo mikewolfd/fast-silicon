@@ -2,8 +2,10 @@
 
 from collections import defaultdict
 import json
+import os
 from pathlib import Path
 import re
+import warnings
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -146,6 +148,19 @@ def _replace(config, module, params, original):
         )
         if q["mode"] == "affine" and "biases" not in params:
             raise ValueError(f"Missing affine biases for {original}")
+        canon = _canonical(original)
+        if canon.endswith(".mlp.gate") or canon.endswith(".router.proj"):
+            allow_q = os.environ.get("FAST_SILICON_ALLOW_QUANTIZED_ROUTER", "0") == "1"
+            strict_q = os.environ.get("FAST_SILICON_STRICT_ROUTER_DTYPE", "0") == "1"
+            if not allow_q:
+                msg = (
+                    f"Quantized MoE router detected at '{original}' ({q['bits']}-bit); "
+                    "quantized routers degrade KL up to 1.31x via 3 dB/bit tie flips. "
+                    "Use an FP16/BF16 router or set FAST_SILICON_ALLOW_QUANTIZED_ROUTER=1."
+                )
+                if strict_q:
+                    raise ValueError(msg)
+                warnings.warn(msg, UserWarning, stacklevel=2)
         if isinstance(module, nn.Linear):
             out_dim, in_dim = module.weight.shape
             module = nn.QuantizedLinear(in_dim, out_dim, bias="bias" in params, **q)

@@ -23,6 +23,11 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from fast_shared.cold_head import (
+    SAFETENSORS_DTYPES as _DTYPES,
+    SafeTensorMMap,
+    SafeTensorRange as _TensorRange,
+)
 from fast_shared.hw_check import host_phys_memory_gib
 
 from .hc import Qwen4RMSNorm, _pack_into, _project
@@ -31,15 +36,6 @@ _EOS = 248044
 _GAMMA = 0x9E3779B97F4A7C15
 _MASK64 = (1 << 64) - 1
 _PREFIX = "layers.1.ple.ple_embedding.ngram_embedding"
-_DTYPES = {
-    "U32": "<u4",
-    "BF16": "<u2",
-    "F16": "<f2",
-    "F32": "<f4",
-    "I8": "i1",
-    "U8": "u1",
-    "F8_E4M3": "u1",
-}
 _Q4 = ("U32", "BF16", "BF16")
 _MAGIC = b"QW4PLE01"
 _HEADER = struct.Struct("<8sQQ32s")
@@ -171,150 +167,6 @@ class NGramHasher:
             )
             blocks.append(mixed[..., None] % self.moduli[heads] + self.offsets[heads])
         return np.concatenate(blocks, axis=-1), history[:, -self.context_len :].copy()
-
-
-@dataclass(frozen=True)
-class _TensorRange:
-    file: "SafeTensorMMap"
-    offset: int
-    shape: tuple
-    kind: str
-
-    @property
-    def row_bytes(self):
-        return math.prod(self.shape[1:]) * np.dtype(_DTYPES[self.kind]).itemsize
-
-    def read(self, row=0, count=1):
-        if row < 0 or count < 0 or row + count > (self.shape[0] if self.shape else 1):
-            raise ValueError("row range outside safetensors tensor")
-        return self.file.read(
-            self.offset + row * self.row_bytes, count * self.row_bytes
-        )
-
-    def read_row_into(self, row: int, dst: np.ndarray) -> None:
-        if row < 0 or row >= (self.shape[0] if self.shape else 1):
-            raise ValueError("row index outside safetensors tensor")
-        dt = np.dtype(_DTYPES[self.kind])
-        row_shape = self.shape[1:]
-        if dst.dtype != dt or dst.shape != row_shape:
-            raise ValueError(
-                f"destination shape/dtype {dst.shape}/{dst.dtype} != {row_shape}/{dt}"
-            )
-        byte_off = self.offset + row * self.row_bytes
-        mm = self.file._map
-        if mm is not None:
-            view = np.frombuffer(
-                mm, dtype=dt, count=math.prod(row_shape), offset=byte_off
-            ).reshape(row_shape)
-            np.copyto(dst, view)
-            del view
-            return
-        raw = self.file.read(byte_off, self.row_bytes)
-        np.copyto(dst, np.frombuffer(raw, dtype=dt).reshape(row_shape))
-
-    def read_all_into(self, dst: np.ndarray) -> None:
-        dt = np.dtype(_DTYPES[self.kind])
-        if dst.dtype != dt or dst.shape != self.shape:
-            raise ValueError(
-                f"destination shape/dtype {dst.shape}/{dst.dtype} != {self.shape}/{dt}"
-            )
-        n_elem = math.prod(self.shape)
-        mm = self.file._map
-        if mm is not None:
-            view = np.frombuffer(
-                mm, dtype=dt, count=n_elem, offset=self.offset
-            ).reshape(self.shape)
-            np.copyto(dst, view)
-            del view
-            return
-        raw = self.file.read(self.offset, n_elem * dt.itemsize)
-        np.copyto(dst, np.frombuffer(raw, dtype=dt).reshape(self.shape))
-
-
-class SafeTensorMMap:
-    """Read only the header and requested byte ranges. Positional reads share no cursor."""
-
-    def __init__(self, path, *, use_mmap=True):
-        self.path = Path(path)
-        self._fd = os.open(self.path, os.O_RDONLY)
-        if sys.platform == "darwin":
-            try:
-                fcntl.fcntl(self._fd, 45, 0)  # F_RDAHEAD = 0 for random row reads
-            except OSError:
-                pass
-        self._map = None
-        try:
-            st = os.fstat(self._fd)
-            self.size = st.st_size
-            self.identity = self._identity(st)
-            (header_size,) = struct.unpack("<Q", self.read(0, 8))
-            if not 0 < header_size <= min(self.size - 8, 100_000_000):
-                raise ValueError("invalid safetensors header size")
-            header = self.read(8, header_size)
-            self.header_digest = hashlib.sha256(header).hexdigest()
-            self.tensors = json.loads(header)
-            if not isinstance(self.tensors, dict):
-                raise ValueError("invalid safetensors header")
-            self.data_offset = 8 + header_size
-            if use_mmap:
-                self.map()
-        except BaseException:
-            self.close()
-            raise
-
-    @staticmethod
-    def _identity(st):
-        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
-
-    def unchanged(self):
-        return self.identity == self._identity(os.fstat(self._fd))
-
-    def read(self, offset, size):
-        if offset < 0 or size < 0 or offset + size > self.size:
-            raise ValueError("safetensors byte range outside file")
-        if self._map is not None:
-            return self._map[offset : offset + size]
-        data = os.pread(self._fd, size, offset)
-        if len(data) != size:
-            raise OSError("short safetensors read")
-        return data
-
-    def map(self):
-        """Use read-only mmap instead of pread for this file."""
-        if self._map is None:
-            self._map = mmap.mmap(self._fd, 0, access=mmap.ACCESS_READ)
-        return self
-
-    def tensor(self, name):
-        info = self.tensors[name]
-        kind = info["dtype"]
-        shape = tuple(info["shape"])
-        lo, hi = info["data_offsets"]
-        if (
-            kind not in _DTYPES
-            or any(
-                not isinstance(d, int) or isinstance(d, bool) or d <= 0 for d in shape
-            )
-            or lo < 0
-            or hi - lo != math.prod(shape) * np.dtype(_DTYPES[kind]).itemsize
-            or self.data_offset + hi > self.size
-        ):
-            raise ValueError(f"unsupported or invalid safetensors range for {name}")
-        return _TensorRange(self, self.data_offset + lo, shape, kind)
-
-    def close(self):
-        if self._map is not None:
-            self._map.close()
-            self._map = None
-        if self._fd is not None:
-            os.close(self._fd)
-            self._fd = None
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        self.close()
 
 
 def _from_bf16(bits):

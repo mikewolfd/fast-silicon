@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field, fields, replace
 import json
+import os
 from pathlib import Path
 
 import mlx.core as mx
@@ -18,6 +19,10 @@ from fast_shared.gdn_kernels import (
     gdn_delta_update_slot_indexed,
     gdn_layer_state_mode,
     normalize_gdn_state_mode,
+)
+from fast_shared.moe_qmv_metal import (
+    moe_qmv_uniform_switch_glu,
+    supports_moe_qmv_metal,
 )
 
 from . import _decode_kernels as b1
@@ -821,7 +826,50 @@ class _SwitchGLU(nn.Module):
         h, i = config.hidden_size, config.moe_intermediate_size
         self.gate_up_proj = _ExpertProjection(e, 2 * i, h)
         self.down_proj = _ExpertProjection(e, h, i)
+        self._hidden_size = int(h)
+        self._interm_size = int(i)
         self._offload = None
+
+    def _can_qmv_metal(self, x, experts, *, exact: bool) -> int | None:
+        if exact or self._offload is not None:
+            return None
+        if os.environ.get("FAST_SILICON_DISABLE_MOE_QMV_METAL", "0") == "1":
+            return None
+        m_tasks = int(experts.size)
+        min_m = 1 if os.environ.get("FAST_SILICON_MOE_QMV_B1", "0") == "1" else 16
+        if m_tasks < min_m:
+            return None
+        gu_spec = self.gate_up_proj.spec
+        dn_spec = self.down_proj.spec
+        if gu_spec is None or dn_spec is None:
+            return None
+        if gu_spec.get("mode") != "affine" or dn_spec.get("mode") != "affine":
+            return None
+        bits = int(gu_spec.get("bits", 0))
+        if bits != int(dn_spec.get("bits", 0)) or int(gu_spec.get("group_size", 0)) != 64 or int(dn_spec.get("group_size", 0)) != 64:
+            return None
+        if self.gate_up_proj.get("biases") is None or self.down_proj.get("biases") is None:
+            return None
+        if not (
+            supports_moe_qmv_metal(
+                bits=bits,
+                group_size=64,
+                k_dim=self._hidden_size,
+                n_dim=2 * self._interm_size,
+                m_tasks=m_tasks,
+                dtype=x.dtype,
+            )
+            and supports_moe_qmv_metal(
+                bits=bits,
+                group_size=64,
+                k_dim=self._interm_size,
+                n_dim=self._hidden_size,
+                m_tasks=m_tasks,
+                dtype=x.dtype,
+            )
+        ):
+            return None
+        return bits
 
     def forward_sorted(self, x, experts):
         if self._offload is not None:
@@ -841,6 +889,22 @@ class _SwitchGLU(nn.Module):
             from .expert_offload import offload_switch_glu_call
 
             return offload_switch_glu_call(self, x, experts, exact=exact)
+        qmv_bits = self._can_qmv_metal(x, experts, exact=exact)
+        if qmv_bits is not None:
+            return moe_qmv_uniform_switch_glu(
+                x,
+                self.gate_up_proj.weight,
+                self.gate_up_proj.scales,
+                self.gate_up_proj.biases,
+                self.down_proj.weight,
+                self.down_proj.scales,
+                self.down_proj.biases,
+                experts,
+                bits=qmv_bits,
+                k_dim=self._hidden_size,
+                interm_dim=self._interm_size,
+                act="silu",
+            )
         if exact or experts.size < 64:
             gate, up = mx.split(
                 self.gate_up_proj(
@@ -899,31 +963,56 @@ class Qwen4SparseMoeBlock(nn.Module):
         self.top_k = config.num_experts_per_tok
         self.norm_topk_prob = config.norm_topk_prob
         self.fp32_router = fp32_router
+        object.__setattr__(self, "_gate_w_fp32_t", None)
+        object.__setattr__(self, "_sg_w_bf16", None)
 
     def pack(self, *, release_sources=False):
         self.shared_expert.pack(release_sources=release_sources)
+        # Pre-dequantize quantized `shared_expert_gate` into a private BF16 sidecar (+4 KiB/layer = +160 KiB)
+        # without mutating `self.shared_expert_gate` so module-tree / 0.0 ULP pack() invariants hold
+        # while fused `b1.moe_route_b1` / `b1.moe_route_b1_fp32` unlocks on all mlx-community checkpoints.
+        sg = self.shared_expert_gate
+        if isinstance(sg, nn.QuantizedLinear) and sg.get("bias") is None:
+            w_deq = mx.dequantize(
+                sg.weight,
+                sg.scales,
+                sg.get("biases"),
+                group_size=sg.group_size,
+                bits=sg.bits,
+                mode=sg.mode,
+                dtype=mx.bfloat16,
+            )
+            mx.eval(w_deq)  # guard: allow-eval
+            object.__setattr__(self, "_sg_w_bf16", w_deq)
+        # Pre-cache transposed FP32 router weights once at pack time for `fp32_router=True`.
+        if self.fp32_router and isinstance(self.gate, nn.Linear) and self.gate.get("bias") is None:
+            w_f32_t = mx.contiguous(self.gate.weight.astype(mx.float32).T)  # guard: allow-fp32
+            mx.eval(w_f32_t)  # guard: allow-eval
+            object.__setattr__(self, "_gate_w_fp32_t", w_f32_t)
         return self
 
     def route(self, x, *, exact=False):
         if self.fp32_router:
-            weight = self.gate.weight
-            if isinstance(self.gate, nn.QuantizedLinear):
-                weight = mx.dequantize(
-                    weight,
-                    self.gate.scales,
-                    self.gate.get("biases"),
-                    group_size=self.gate.group_size,
-                    bits=self.gate.bits,
-                    mode=self.gate.mode,
-                    dtype=mx.float32,
-                )
-            w_t = weight.astype(mx.float32).T
+            w_t = getattr(self, "_gate_w_fp32_t", None)
+            if w_t is None or isinstance(self.gate, nn.QuantizedLinear):
+                weight = self.gate.weight
+                if isinstance(self.gate, nn.QuantizedLinear):
+                    weight = mx.dequantize(
+                        weight,
+                        self.gate.scales,
+                        self.gate.get("biases"),
+                        group_size=self.gate.group_size,
+                        bits=self.gate.bits,
+                        mode=self.gate.mode,
+                        dtype=mx.float32,
+                    )
+                w_t = weight.astype(mx.float32).T
             if exact and x.size > x.shape[-1]:
                 flat = x.reshape(-1, x.shape[-1]).astype(mx.float32)
                 logits = mx.concatenate(
                     [flat[j : j + 1] @ w_t for j in range(int(flat.shape[0]))],
                     axis=0,
-                ).reshape(*x.shape[:-1], int(weight.shape[0]))
+                ).reshape(*x.shape[:-1], int(w_t.shape[-1]))
             else:
                 logits = x.astype(mx.float32) @ w_t
         elif isinstance(self.gate, nn.QuantizedLinear):
@@ -961,21 +1050,28 @@ class Qwen4SparseMoeBlock(nn.Module):
             scores = scores / scores.sum(axis=-1, keepdims=True)
         return indices, scores
 
+    def _fast_sg_weight(self):
+        sg_cached = getattr(self, "_sg_w_bf16", None)
+        if sg_cached is not None:
+            return sg_cached
+        if not isinstance(self.shared_expert_gate, nn.QuantizedLinear) and self.shared_expert_gate.get("bias") is None:
+            return self.shared_expert_gate.weight
+        return None
+
     def _can_fast_b1_route(self, flat):
+        sg_w = self._fast_sg_weight()
         return (
             flat.shape == (1, 2048)
             and flat.dtype == mx.bfloat16
-            and not self.fp32_router
             and self.top_k == 8
             and self.norm_topk_prob
             and not isinstance(self.gate, nn.QuantizedLinear)
             and self.gate.weight.shape == (256, 2048)
             and self.gate.weight.dtype == mx.bfloat16
             and self.gate.get("bias") is None
-            and not isinstance(self.shared_expert_gate, nn.QuantizedLinear)
-            and self.shared_expert_gate.weight.shape == (1, 2048)
-            and self.shared_expert_gate.weight.dtype == mx.bfloat16
-            and self.shared_expert_gate.get("bias") is None
+            and sg_w is not None
+            and sg_w.shape == (1, 2048)
+            and sg_w.dtype == mx.bfloat16
             and mx.default_device() == mx.gpu
             and mx.metal.is_available()
         )
@@ -1019,9 +1115,22 @@ class Qwen4SparseMoeBlock(nn.Module):
             return y, flat_scores.astype(y.dtype), shared, shared_gate
         flat = x.reshape(-1, x.shape[-1])
         if fast_b1 and self._can_fast_b1_route(flat):
+            sg_w = self._fast_sg_weight()
+            if self.fp32_router:
+                w_t = getattr(self, "_gate_w_fp32_t", None)
+                if w_t is None:
+                    w_t = mx.contiguous(self.gate.weight.astype(mx.float32).T)  # guard: allow-fp32
+                    object.__setattr__(self, "_gate_w_fp32_t", w_t)
+                logits_f32 = flat.astype(mx.float32) @ w_t
+                indices, scores, shared_gate = b1.moe_route_b1_fp32(
+                    logits_f32, flat, sg_w
+                )
+                y = self.switch_mlp(flat, indices)
+                shared = self.shared_expert(flat)
+                return y, scores, shared, shared_gate
             logits = self.gate(flat)
             indices, scores, shared_gate = b1.moe_route_b1(
-                logits, flat, self.shared_expert_gate.weight
+                logits, flat, sg_w
             )
             y = self.switch_mlp(flat, indices)
             shared = self.shared_expert(flat)
@@ -1141,8 +1250,8 @@ class Qwen4DecoderLayer(nn.Module):
         if next_norm is None:
             return hc_write(hidden, self.mlp(mixed, fast_b1=True), gates), None
         if self.mlp.fp32_router:
-            return b1.hc_write_norm(
-                hidden, self.mlp(mixed, fast_b1=True), gates, next_norm
+            return b1.moe_write_norm_fp32(
+                hidden, *self.mlp.components(mixed, fast_b1=True), gates, next_norm
             )
         return b1.moe_write_norm(
             hidden, *self.mlp.components(mixed, fast_b1=True), gates, next_norm
@@ -1178,14 +1287,16 @@ class Qwen4DecoderLayer(nn.Module):
         mlp_hc = self.mlp_hyper_connection
         hidden, normed = b1.hc_write_norm(hidden, branch, gates, mlp_hc.hc_norm)
         mixed, gates = mlp_hc.mix_from_normed(normed)
-        if (
-            not self.mlp.fp32_router
-            and mixed.shape[0] * mixed.shape[1] * self.mlp.top_k >= 64
-        ):
+        if mixed.shape[0] * mixed.shape[1] * self.mlp.top_k >= 64:
             down, inv_order, scores, shared, shared_gate = self.mlp.components_sorted(
                 mixed
             )
-            return b1.moe_write_norm_prefill(
+            write_fn = (
+                b1.moe_write_norm_prefill_fp32
+                if self.mlp.fp32_router
+                else b1.moe_write_norm_prefill
+            )
+            return write_fn(
                 hidden, down, inv_order, scores, shared, shared_gate, gates, next_norm
             )
         mlp_out = self.mlp(mixed)
@@ -1239,23 +1350,23 @@ class Qwen4DecoderLayer(nn.Module):
         mlp_hc = self.mlp_hyper_connection
         hidden, normed = b1.hc_write_norm(hidden, branch, gates, mlp_hc.hc_norm)
         mixed, gates = mlp_hc.mix_from_normed(normed, exact=True)
-        if not self.mlp.fp32_router:
-            y, scores, shared, shared_gate = self.mlp.components(mixed, exact=True)
-            t_len = int(hidden.shape[1])
-            return b1.moe_write_norm_prefill(
-                hidden,
-                y,
-                _id_inv_order(t_len, self.mlp.top_k),
-                scores,
-                shared,
-                shared_gate,
-                gates,
-                next_norm,
-            )
-        mlp_out = self.mlp(mixed, exact=True)
-        if next_norm is None:
-            return hc_write(hidden, mlp_out, gates), None
-        return b1.hc_write_norm(hidden, mlp_out, gates, next_norm)
+        y, scores, shared, shared_gate = self.mlp.components(mixed, exact=True)
+        t_len = int(hidden.shape[1])
+        write_fn = (
+            b1.moe_write_norm_prefill_fp32
+            if self.mlp.fp32_router
+            else b1.moe_write_norm_prefill
+        )
+        return write_fn(
+            hidden,
+            y,
+            _id_inv_order(t_len, self.mlp.top_k),
+            scores,
+            shared,
+            shared_gate,
+            gates,
+            next_norm,
+        )
 
     def __call__(
         self,
@@ -1322,7 +1433,16 @@ def _mixer(config, *, use_combine=True):
     )
 
 
-def _qsa_cache(config, batch_size, capacity, dtype, kv_mode="bf16"):
+def _qsa_cache(
+    config,
+    batch_size,
+    capacity,
+    dtype,
+    kv_mode="bf16",
+    *,
+    indexer_mode="bf16",
+    indexer_jensen_beta=None,
+):
     return BatchQSAKVCache(
         batch_size,
         capacity,
@@ -1332,6 +1452,8 @@ def _qsa_cache(config, batch_size, capacity, dtype, kv_mode="bf16"):
         compress_ratio=config.indexer_compress_ratio,
         dtype=dtype,
         kv_mode=kv_mode,
+        indexer_mode=indexer_mode,
+        indexer_jensen_beta=indexer_jensen_beta,
     )
 
 
@@ -1563,7 +1685,14 @@ class Qwen4LanguageModel(nn.Module):
         )
 
     def make_cache(
-        self, capacity, batch_size=1, *, gdn_state_mode="fp32", kv_mode="bf16"
+        self,
+        capacity,
+        batch_size=1,
+        *,
+        gdn_state_mode="fp32",
+        kv_mode="bf16",
+        indexer_mode="bf16",
+        indexer_jensen_beta=None,
     ):
         c = self.config
         dtype = self._activation_dtype()
@@ -1571,7 +1700,15 @@ class Qwen4LanguageModel(nn.Module):
             [
                 DeltaSlotCache(layer.linear_attn.state_mode(gdn_state_mode))
                 if layer.is_linear
-                else _qsa_cache(c, batch_size, capacity, dtype, kv_mode)
+                else _qsa_cache(
+                    c,
+                    batch_size,
+                    capacity,
+                    dtype,
+                    kv_mode,
+                    indexer_mode=indexer_mode,
+                    indexer_jensen_beta=indexer_jensen_beta,
+                )
                 for layer in self.layers
             ],
             {

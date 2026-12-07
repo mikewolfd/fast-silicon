@@ -9,6 +9,15 @@ import mlx.nn as nn
 
 from fast_shared.hw_check import detect_apple10_d256_force_fused
 from fast_shared.kv_quant import fused_quantized_sdpa
+from fast_shared.kv_sketch import (
+    can_use_qsa_zero_copy_block_gather,
+    sparse_gather_sdpa_4d_th_qsa_blocks_metal,
+)
+from fast_shared.qsa_indexer_32b import (
+    IndexerMode32B,
+    QSAIndexer32BCache,
+    QSAIndexer32BSnapshot,
+)
 
 from . import _decode_kernels as b1
 from ._qsa_prefill import indexed_prefill
@@ -192,6 +201,7 @@ class QSASnapshot:
     kv_mode: str = "bf16"
     group_size: int = 64
     compress_ratio: int = 4
+    indexer_32b: QSAIndexer32BSnapshot | None = None
 
     @property
     def nbytes(self) -> int:
@@ -201,6 +211,7 @@ class QSASnapshot:
             + int(self.index_keys.nbytes)
             + int(self.positions.nbytes)
             + int(self.pooled_keys.nbytes)
+            + (self.indexer_32b.nbytes if self.indexer_32b is not None else 0)
         )
 
     def arrays(self) -> list[mx.array]:
@@ -208,6 +219,8 @@ class QSASnapshot:
         out.extend(self.k if isinstance(self.k, tuple) else (self.k,))
         out.extend(self.v if isinstance(self.v, tuple) else (self.v,))
         out.extend((self.index_keys, self.positions, self.pooled_keys))
+        if self.indexer_32b is not None:
+            out.extend(self.indexer_32b.arrays())
         return out
 
 
@@ -233,6 +246,8 @@ class BatchQSAKVCache:
         dtype=mx.bfloat16,
         kv_mode="bf16",
         group_size=64,
+        indexer_mode: IndexerMode32B = "bf16",
+        indexer_jensen_beta: float | None = None,
     ):
         if min(b_slots, cap, n_kv_heads, head_dim, index_head_dim, compress_ratio) <= 0:
             raise ValueError("cache dimensions must be positive")
@@ -241,6 +256,10 @@ class BatchQSAKVCache:
             and (group_size not in (32, 64, 128) or head_dim % group_size)
         ):
             raise ValueError("invalid QSA KV quantization")
+        if indexer_mode not in ("bf16", "rb2_112_32b", "composed_jensen_32b"):
+            raise ValueError(f"invalid QSA indexer_mode {indexer_mode!r}")
+        if indexer_mode != "bf16" and (b_slots != 1 or index_head_dim != 128):
+            raise ValueError("32B QSA indexer requires b_slots=1 and index_head_dim=128")
         self.b_slots, self.cap = b_slots, cap
         self.n_kv_heads, self.head_dim, self.index_head_dim = (
             n_kv_heads,
@@ -253,7 +272,10 @@ class BatchQSAKVCache:
             kv_mode,
             group_size,
         )
+        self.indexer_mode: IndexerMode32B = indexer_mode
+        self.indexer_jensen_beta: float | None = indexer_jensen_beta
         self.offsets = [0] * b_slots
+        self.rope_offset_delta: int = 0
         self.left_padding = (
             [0] * b_slots if left_padding is None else list(left_padding)
         )
@@ -265,11 +287,60 @@ class BatchQSAKVCache:
         self.k_buf = self._kv_bank(shape)
         self.v_buf = self._kv_bank(shape)
         self.index_keys = mx.zeros((b_slots, cap, index_head_dim), dtype=dtype)
+        self._drop_pooled_bf16: bool = bool(
+            indexer_mode != "bf16"
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+        )
         self.pooled_keys = mx.zeros(
-            (b_slots, cap // compress_ratio, index_head_dim), dtype=dtype
+            (b_slots, 0 if self._drop_pooled_bf16 else (cap // compress_ratio), index_head_dim),
+            dtype=dtype,
         )
         self._positions = mx.zeros((b_slots, cap, 3), dtype=mx.int32)
         self._indexer = None
+        self._indexer_32b_pos_ok: bool = self.left_padding[0] == 0
+        self._indexer_32b: QSAIndexer32BCache | None = (
+            QSAIndexer32BCache(
+                mode=indexer_mode,
+                compress_ratio=compress_ratio,
+                jensen_beta=indexer_jensen_beta,
+            )
+            if indexer_mode != "bf16"
+            else None
+        )
+
+    def active_indexer_nbytes(self) -> int:
+        """Active memory footprint of pooled QSA indexer keys (`32 B/blk` when 32B active, else `256 B/blk`)."""
+        if self._indexer_32b is not None and self.pooled_keys.shape[1] == 0:
+            return self._indexer_32b.active_nbytes()
+        comp = sum(self.complete_counts)
+        return int(comp * self.index_head_dim * self.dtype.size) + (
+            self._indexer_32b.active_nbytes() if self._indexer_32b is not None else 0
+        )
+
+    def _ensure_pooled_bf16(self, indexer=None) -> mx.array:
+        """Lazily reconstruct BF16 `pooled_keys` from `index_keys` on rare fallback paths."""
+        want_blocks = self.cap // self.compress_ratio
+        if self.pooled_keys.shape[1] >= want_blocks:
+            return self.pooled_keys
+        eff_indexer = self._indexer if indexer is None else indexer
+        bank = mx.zeros((self.b_slots, want_blocks, self.index_head_dim), dtype=self.dtype)
+        ratio = self.compress_ratio
+        blocks = []
+        for s in range(self.b_slots):
+            p = self.left_padding[s]
+            comp = max(self.offsets[s] - p, 0) // ratio
+            blocks.extend((s, i, p + ratio * i) for i in range(comp))
+        if blocks:
+            b, i, first = (mx.array(col, dtype=mx.int32) for col in zip(*blocks))
+            raw = self.index_keys[b[:, None], first[:, None] + _steps(ratio)]
+            mean = mx.mean(raw.astype(mx.float32), axis=1).astype(self.dtype)
+            if eff_indexer is not None:
+                pos = self._positions[b, first].transpose(1, 0)[..., None]
+                mean = eff_indexer.rotate_pooled(mean[:, None], pos)[:, 0]
+            bank[b, i] = mean
+        self.pooled_keys = bank
+        return self.pooled_keys
 
     def _kv_bank(self, shape):
         if self.kv_mode == "bf16":
@@ -343,10 +414,15 @@ class BatchQSAKVCache:
             raise ValueError("QSA KV capacity exceeded")
         self._indexer = indexer
         positions = mx.array(starts, dtype=mx.int32)[:, None] + _steps(length)
+        raw_pos_in = position_ids
         if position_ids is None:
             padding = mx.array([self.left_padding[s] for s in slots], dtype=mx.int32)
-            position_ids = mx.maximum(positions - padding[:, None], 0)
+            delta = int(self.rope_offset_delta) if slots == (0,) else 0
+            position_ids = mx.maximum(positions - padding[:, None] + delta, 0)
         position_ids = _position_ids(position_ids, len(slots), length)
+        if self._indexer_32b is not None and self.indexer_mode == "composed_jensen_32b":
+            if (raw_pos_in is not None and raw_pos_in.ndim == 3) or int(self.rope_offset_delta) != 0:
+                self._indexer_32b_pos_ok = False
         if position_ids.ndim == 2:
             position_ids = mx.broadcast_to(
                 position_ids[..., None], (*position_ids.shape, 3)
@@ -394,7 +470,16 @@ class BatchQSAKVCache:
             if indexer is not None:
                 pos = self._positions[b, first].transpose(1, 0)[..., None]
                 mean = indexer.rotate_pooled(mean[:, None], pos)[:, 0]
-            self.pooled_keys[b, i] = mean
+            if self.pooled_keys.shape[1] > 0:
+                self.pooled_keys[b, i] = mean
+            if self._indexer_32b is not None and self.left_padding[0] == 0:
+                blk0 = blocks[0][1]
+                if blk0 < self._indexer_32b.n_blocks:
+                    self._indexer_32b.rewind_to(blk0)
+                if blk0 == self._indexer_32b.n_blocks:
+                    self._indexer_32b.append_blocks(mean)
+                else:
+                    self._indexer_32b_pos_ok = False
         for s, end in zip(slots, ends):
             self.offsets[s] = end
 
@@ -418,6 +503,15 @@ class BatchQSAKVCache:
         for s, p in zip(slots, pads):
             self.left_padding[s] = p
             self.offsets[s] = p
+        if 0 in slots:
+            self.rope_offset_delta = 0
+        if self._indexer_32b is not None and 0 in slots:
+            self._indexer_32b_pos_ok = self.left_padding[0] == 0
+            self._indexer_32b = QSAIndexer32BCache(
+                mode=self.indexer_mode,
+                compress_ratio=self.compress_ratio,
+                jensen_beta=self.indexer_jensen_beta,
+            )
 
     def snapshot_slot(self, slot_id, *, stop=None, materialize=True) -> QSASnapshot:
         """Capture a detached `[1, n, ...]` snapshot of valid columns `[pad, stop)`."""
@@ -435,7 +529,14 @@ class BatchQSAKVCache:
         v_snap = _map_bank(self.v_buf, lambda bank: _detach_copy(bank[s : s + 1, pad:end]))
         idx_snap = _detach_copy(self.index_keys[s : s + 1, pad:end])
         pos_snap = _detach_copy(self._positions[s : s + 1, pad:end])
-        pool_snap = _detach_copy(self.pooled_keys[s : s + 1, :complete])
+        idx32_snap: QSAIndexer32BSnapshot | None = None
+        if self._indexer_32b is not None and s == 0 and self.left_padding[0] == 0 and self._indexer_32b.n_blocks >= complete:
+            idx32_snap = self._indexer_32b.snapshot(complete)
+        if self.pooled_keys.shape[1] == 0 and idx32_snap is not None:
+            pool_snap = mx.zeros((1, 0, self.index_head_dim), dtype=self.dtype)
+        else:
+            pool_bank = self._ensure_pooled_bf16() if self.pooled_keys.shape[1] == 0 else self.pooled_keys
+            pool_snap = _detach_copy(pool_bank[s : s + 1, :complete])
         snap = QSASnapshot(
             k=k_snap,
             v=v_snap,
@@ -445,6 +546,7 @@ class BatchQSAKVCache:
             kv_mode=self.kv_mode,
             group_size=self.group_size,
             compress_ratio=self.compress_ratio,
+            indexer_32b=idx32_snap,
         )
         if materialize:
             mx.eval(*snap.arrays())  # guard: allow-eval
@@ -466,13 +568,24 @@ class BatchQSAKVCache:
         if pad + n > self.cap:
             raise ValueError("QSA snapshot exceeds slot capacity")
         complete = n // self.compress_ratio
+        compact_32b_snap = (
+            snapshot.indexer_32b is not None
+            and snapshot.indexer_32b.n_blocks == complete
+            and snapshot.pooled_keys.shape == (1, 0, self.index_head_dim)
+            and snapshot.pooled_keys.dtype == self.dtype
+        )
         if (
             snapshot.index_keys.shape != (1, n, self.index_head_dim)
             or snapshot.index_keys.dtype != self.dtype
             or snapshot.positions.shape != (1, n, 3)
             or snapshot.positions.dtype != mx.int32
-            or snapshot.pooled_keys.shape != (1, complete, self.index_head_dim)
-            or snapshot.pooled_keys.dtype != self.dtype
+            or (
+                not compact_32b_snap
+                and (
+                    snapshot.pooled_keys.shape != (1, complete, self.index_head_dim)
+                    or snapshot.pooled_keys.dtype != self.dtype
+                )
+            )
         ):
             raise ValueError("QSA snapshot index/position/pool layout mismatch")
         if self.kv_mode == "q8":
@@ -516,9 +629,36 @@ class BatchQSAKVCache:
                 self.v_buf[s, sl] = snapshot.v[0]
             self.index_keys[s, sl] = snapshot.index_keys[0]
             self._positions[s, sl] = snapshot.positions[0]
-            if complete > 0:
-                self.pooled_keys[s, :complete] = snapshot.pooled_keys[0]
+            if complete > 0 and self.pooled_keys.shape[1] > 0:
+                if snapshot.pooled_keys.shape[1] == complete:
+                    self.pooled_keys[s, :complete] = snapshot.pooled_keys[0]
+                else:
+                    self.offsets[s] = pad + n
+                    self.pooled_keys = mx.zeros((self.b_slots, 0, self.index_head_dim), dtype=self.dtype)
+                    self._ensure_pooled_bf16(self._indexer)
         self.offsets[s] = pad + n
+        if self._indexer_32b is not None and s == 0:
+            self._indexer_32b_pos_ok = pad == 0
+            if (
+                snapshot.indexer_32b is not None
+                and snapshot.indexer_32b.mode == self.indexer_mode
+                and snapshot.indexer_32b.compress_ratio == self.compress_ratio
+                and pad == 0
+            ):
+                self._indexer_32b.restore(snapshot.indexer_32b)
+            else:
+                self._indexer_32b = QSAIndexer32BCache(
+                    mode=self.indexer_mode,
+                    compress_ratio=self.compress_ratio,
+                    jensen_beta=self.indexer_jensen_beta,
+                )
+                if complete > 0 and pad == 0:
+                    pool_src = (
+                        snapshot.pooled_keys[0]
+                        if snapshot.pooled_keys.shape[1] == complete
+                        else self._ensure_pooled_bf16(self._indexer)[0, :complete]
+                    )
+                    self._indexer_32b.append_blocks(pool_src)
 
     def extract_b1_cache(self, slot_id, capacity, *, indexer=None) -> "QSAKVCache":
         """Copy one slot's valid QSA history into an ordinary unpadded `B=1` `QSAKVCache`."""
@@ -536,6 +676,8 @@ class BatchQSAKVCache:
             dtype=self.dtype,
             kv_mode=self.kv_mode,
             group_size=self.group_size,
+            indexer_mode=self.indexer_mode if self.b_slots == 1 else "bf16",
+            indexer_jensen_beta=self.indexer_jensen_beta if self.b_slots == 1 else None,
         )
         eff_indexer = self._indexer if indexer is None else indexer
         if n > 0:
@@ -546,25 +688,40 @@ class BatchQSAKVCache:
         return out
 
     def append_b1(self, keys, values, index_keys, indexer):
-        """Single unpadded BF16 slot with ordinary sequential positions."""
+        """Single unpadded BF16 slot with ordinary (or M-RoPE shifted) sequential positions."""
         pos = self.offsets[0]
         if pos >= self.cap:
             raise ValueError("QSA KV capacity exceeded")
         if self._indexer is not indexer and pos:
             raise ValueError("the same indexer must be used for a live cache")
         self._indexer = indexer
+        rot_pos = pos + int(self.rope_offset_delta)
         self.k_buf[0, pos : pos + 1] = keys[0]
         self.v_buf[0, pos : pos + 1] = values[0]
         self.index_keys[0, pos : pos + 1] = index_keys[0]
-        self._positions[0, pos : pos + 1] = pos
+        self._positions[0, pos : pos + 1] = rot_pos
         end = pos + 1
         ratio = self.compress_ratio
         if end % ratio == 0:
             start = end - ratio
+            blk_idx = start // ratio
             raw = self.index_keys[:, start:end]
-            self.pooled_keys[:, start // ratio : start // ratio + 1] = indexer.pool(
-                raw, mx.array([[start]], dtype=mx.int32)
-            )
+            if self.rope_offset_delta == 0:
+                pos_blk = mx.array([[start]], dtype=mx.int32)
+            else:
+                pos_blk = self._positions[0:1, start].transpose(1, 0)[..., None]
+                if self.indexer_mode == "composed_jensen_32b":
+                    self._indexer_32b_pos_ok = False
+            pooled_blk = indexer.pool(raw, pos_blk)
+            if self.pooled_keys.shape[1] > 0:
+                self.pooled_keys[:, blk_idx : blk_idx + 1] = pooled_blk
+            if self._indexer_32b is not None:
+                if blk_idx < self._indexer_32b.n_blocks:
+                    self._indexer_32b.rewind_to(blk_idx)
+                if blk_idx == self._indexer_32b.n_blocks:
+                    self._indexer_32b.append_blocks(pooled_blk[0])
+                else:
+                    self._indexer_32b_pos_ok = False
         self.offsets[0] = end
 
     def trim(self, n, *, slot_ids=None):
@@ -578,6 +735,10 @@ class BatchQSAKVCache:
             k = min(n, self.offsets[s])
             self.offsets[s] -= k
             taken.append(k)
+        if self._indexer_32b is not None and 0 in slots:
+            comp_0 = max(self.offsets[0] - self.left_padding[0], 0) // self.compress_ratio
+            if comp_0 < self._indexer_32b.n_blocks:
+                self._indexer_32b.rewind_to(comp_0)
         return tuple(taken)
 
     def _select_rows(self, bank, slots, end):
@@ -748,6 +909,61 @@ class Qwen4QSAIndexer(nn.Module):
             scores = mx.pad(
                 scores,
                 [(0, 0), (0, 0), (0, self.block_topk - pooled.shape[1])],
+                constant_values=-mx.inf,
+            )
+        blocks = mx.argpartition(scores, kth=-self.block_topk, axis=-1)[
+            ..., -self.block_topk :
+        ]
+        blocks = mx.where(blocks < complete[..., None], blocks.astype(mx.int32), -1)
+        return QSASelection(
+            blocks, complete, ends, padding, self.compress_ratio, key_len
+        )
+
+    def can_use_32b(
+        self,
+        indexer_32b: QSAIndexer32BCache | None,
+        complete_needed: int,
+        *,
+        pos_ok: bool = True,
+    ) -> bool:
+        return (
+            indexer_32b is not None
+            and (indexer_32b.calibrated or indexer_32b.n_blocks > 0)
+            and indexer_32b.n_blocks >= complete_needed
+            and self.n_heads == 4
+            and self.head_dim == 128
+            and (
+                indexer_32b.mode == "rb2_112_32b"
+                or (self.rotary_emb.dims == 64 and bool(pos_ok))
+            )
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+        )
+
+    def select_32b(
+        self,
+        queries,
+        indexer_32b: QSAIndexer32BCache,
+        position_ids,
+        ends,
+        padding,
+        key_len,
+    ):
+        """Single-launch `32 B/block` (`8x`) Metal QSA block selection (`fs-f7zm`)."""
+        object.__setattr__(
+            self, "sparse_select_calls", int(self.sparse_select_calls) + 1
+        )
+        query = self.rotary_emb(
+            self.q_layernorm(queries).transpose(0, 2, 1, 3), position_ids
+        )
+        complete = mx.maximum(ends - padding[:, None], 0) // self.compress_ratio
+        scores = indexer_32b.score_blocks(
+            mx.contiguous(query.transpose(0, 2, 1, 3)), complete[0]
+        )
+        if scores.shape[2] < self.block_topk:
+            scores = mx.pad(
+                scores,
+                [(0, 0), (0, 0), (0, self.block_topk - scores.shape[2])],
                 constant_values=-mx.inf,
             )
         blocks = mx.argpartition(scores, kth=-self.block_topk, axis=-1)[
@@ -988,10 +1204,12 @@ class Qwen4SparseAttention(nn.Module):
         if cache.compress_ratio != ratio:
             raise ValueError("QSA cache compression ratio differs from the indexer")
         pos = cache.offsets[0]
+        rope_delta = int(getattr(cache, "rope_offset_delta", 0))
+        rot_pos = pos + rope_delta
         key_len = pos + 1
         complete = key_len // ratio
         projected = _project(x, self._projections(), self._packed)
-        pos_arr = _b1_pos_arr(pos)
+        pos_arr = _b1_pos_arr(rot_pos)
         if (
             "q" in projected
             and projected["q"].dtype == mx.bfloat16
@@ -1024,18 +1242,54 @@ class Qwen4SparseAttention(nn.Module):
         cache.append_b1(k, v, ik, self.indexer)
         if complete > self.indexer.block_topk:
             positions = pos_arr[None]
-            selection = self.indexer.select(
-                iq,
-                cache.pooled_keys[:, :complete],
-                positions,
-                positions + 1,
-                _zero_i32(),
-                key_len,
+            ends_arr = (
+                positions + 1
+                if rope_delta == 0
+                else mx.array([[key_len]], dtype=mx.int32)
             )
+            if self.indexer.can_use_32b(
+                cache._indexer_32b,
+                complete,
+                pos_ok=(cache._indexer_32b_pos_ok and rope_delta == 0),
+            ):
+                assert cache._indexer_32b is not None
+                selection = self.indexer.select_32b(
+                    iq,
+                    cache._indexer_32b,
+                    positions,
+                    ends_arr,
+                    _zero_i32(),
+                    key_len,
+                )
+            else:
+                pooled_bank = cache._ensure_pooled_bf16(self.indexer)
+                selection = self.indexer.select(
+                    iq,
+                    pooled_bank[:, :complete],
+                    positions,
+                    ends_arr,
+                    _zero_i32(),
+                    key_len,
+                )
             if key_len <= _MASKED_SDPA_MAX_KEYS:
                 output = self._masked_dense(
                     q, cache.k_buf, cache.v_buf, selection, None, cache, (0,)
                 )
+            elif can_use_qsa_zero_copy_block_gather(
+                q, cache.k_buf, cache.v_buf, selection.blocks, ratio=ratio
+            ):
+                output = sparse_gather_sdpa_4d_th_qsa_blocks_metal(
+                    q.reshape(self.n_heads, self.head_dim),
+                    cache.k_buf,
+                    cache.v_buf,
+                    selection.blocks.reshape(-1),
+                    tail_start=complete * ratio,
+                    key_len=key_len,
+                    ratio=ratio,
+                    slot_id=0,
+                    pad_offset=0,
+                    num_splits=8,
+                ).reshape(1, 1, self.n_heads * self.head_dim)
             else:
                 output = self._sparse(
                     q, cache.k_buf, cache.v_buf, selection, None, cache, (0,)
@@ -1126,8 +1380,13 @@ class Qwen4SparseAttention(nn.Module):
         key_len = max(row_ends)
         pad = mx.array(padding, dtype=mx.int32)
         columns = mx.array(starts, dtype=mx.int32)[:, None] + _steps(t)
+        rope_delta = (
+            int(getattr(cache, "rope_offset_delta", 0))
+            if (cache is not None and slots == (0,))
+            else 0
+        )
         positions = (
-            mx.maximum(columns - pad[:, None], 0)
+            mx.maximum(columns - pad[:, None] + rope_delta, 0)
             if position_ids is None
             else _position_ids(position_ids, b, t)
         )
@@ -1241,11 +1500,24 @@ class Qwen4SparseAttention(nn.Module):
                         out_j = mx.where(mx.any(valid_m, axis=-1, keepdims=True), out_j, 0)
                     step_outs.append(out_j.transpose(0, 2, 1, 3).reshape(1, 1, -1))
                 else:
-                    pooled_j = cache._select_rows(cache.pooled_keys, slot_tuple, comp_j)
                     ends_j = col_j + 1
-                    sel_j = self.indexer.select(
-                        iq_j, pooled_j, pos_j, ends_j, slot_pad_arr, end_j
-                    )
+                    if (
+                        slot_tuple == (0,)
+                        and slot_pad == 0
+                        and self.indexer.can_use_32b(
+                            cache._indexer_32b, comp_j, pos_ok=cache._indexer_32b_pos_ok
+                        )
+                    ):
+                        assert cache._indexer_32b is not None
+                        sel_j = self.indexer.select_32b(
+                            iq_j, cache._indexer_32b, pos_j, ends_j, slot_pad_arr, end_j
+                        )
+                    else:
+                        pooled_bank = cache._ensure_pooled_bf16(self.indexer)
+                        pooled_j = cache._select_rows(pooled_bank, slot_tuple, comp_j)
+                        sel_j = self.indexer.select(
+                            iq_j, pooled_j, pos_j, ends_j, slot_pad_arr, end_j
+                        )
                     if (
                         not isinstance(cache.k_buf, tuple)
                         and end_j <= _MASKED_SDPA_MAX_KEYS
@@ -1260,6 +1532,25 @@ class Qwen4SparseAttention(nn.Module):
                             slot_tuple,
                             padded=bool(slot_pad),
                         )
+                    elif (
+                        mask_j is None
+                        and not isinstance(cache.k_buf, tuple)
+                        and can_use_qsa_zero_copy_block_gather(
+                            q_j, cache.k_buf, cache.v_buf, sel_j.blocks, ratio=ratio
+                        )
+                    ):
+                        out_j = sparse_gather_sdpa_4d_th_qsa_blocks_metal(
+                            q_j.reshape(self.n_heads, self.head_dim),
+                            cache.k_buf,
+                            cache.v_buf,
+                            sel_j.blocks.reshape(-1),
+                            tail_start=slot_pad + comp_j * ratio,
+                            key_len=end_j,
+                            ratio=ratio,
+                            slot_id=slot_tuple[0],
+                            pad_offset=slot_pad,
+                            num_splits=8,
+                        ).reshape(1, 1, self.n_heads * self.head_dim)
                     else:
                         out_j = self._sparse(
                             q_j,
@@ -1389,14 +1680,30 @@ class Qwen4SparseAttention(nn.Module):
                 sub_ends = mx.minimum(
                     sub_ends, mx.array(sub_ends_list, dtype=mx.int32)[:, None]
                 )
-            pooled = (
-                self.indexer.pool(sub_ik, sub_pos)
-                if cache is None
-                else cache._select_rows(cache.pooled_keys, sub_slots, sub_complete)
-            )
-            selection = self.indexer.select(
-                sub_iq, pooled, sub_pos, sub_ends, sub_pad, sub_key_len
-            )
+            if (
+                cache is not None
+                and len(sub_idx) == 1
+                and sub_slots == (0,)
+                and sub_pad_list[0] == 0
+                and self.indexer.can_use_32b(
+                    cache._indexer_32b, sub_complete, pos_ok=cache._indexer_32b_pos_ok
+                )
+            ):
+                assert cache._indexer_32b is not None
+                selection = self.indexer.select_32b(
+                    sub_iq, cache._indexer_32b, sub_pos, sub_ends, sub_pad, sub_key_len
+                )
+            else:
+                pooled = (
+                    self.indexer.pool(sub_ik, sub_pos)
+                    if cache is None
+                    else cache._select_rows(
+                        cache._ensure_pooled_bf16(self.indexer), sub_slots, sub_complete
+                    )
+                )
+                selection = self.indexer.select(
+                    sub_iq, pooled, sub_pos, sub_ends, sub_pad, sub_key_len
+                )
             indexed_ok = (
                 t > 1
                 and sub_mask is None
@@ -1437,6 +1744,31 @@ class Qwen4SparseAttention(nn.Module):
                     self.scale,
                     selection,
                 )
+            elif (
+                t == 1
+                and len(sub_idx) == 1
+                and sub_mask is None
+                and cache is not None
+                and not isinstance(k, tuple)
+                and can_use_qsa_zero_copy_block_gather(
+                    sub_q, k, v, selection.blocks, ratio=ratio
+                )
+            ):
+                slot_0 = sub_slots[0]
+                pad_0 = sub_pad_list[0]
+                end_0 = sub_ends_list[0]
+                out_sub = sparse_gather_sdpa_4d_th_qsa_blocks_metal(
+                    mx.contiguous(sub_q).reshape(self.n_heads, self.head_dim),
+                    k,
+                    v,
+                    mx.contiguous(selection.blocks).reshape(-1),
+                    tail_start=pad_0 + sub_complete * ratio,
+                    key_len=end_0,
+                    ratio=ratio,
+                    slot_id=slot_0,
+                    pad_offset=pad_0,
+                    num_splits=8,
+                ).reshape(1, 1, self.n_heads * self.head_dim)
             else:
                 k_src = k if (cache is not None or all_rows) else _map_bank(k, lambda bank: bank[rows_mx, :sub_key_len])
                 v_src = v if (cache is not None or all_rows) else _map_bank(v, lambda bank: bank[rows_mx, :sub_key_len])

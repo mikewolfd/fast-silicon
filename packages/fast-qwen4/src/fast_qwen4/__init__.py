@@ -45,6 +45,12 @@ _EXPORTS = {
     "ColdExpertLayerStore": "expert_offload",
     "ExpertOffloadPool": "expert_offload",
     "resolve_cold_expert_offload_ratio": "expert_offload",
+    "QWEN4_OCR_PROMPT": "vision",
+    "VisionWeightsMissingError": "vision",
+    "load_qwen4_vision_tower": "vision",
+    "qwen4_multimodal_prefill": "vision",
+    "should_escalate_ocr_result": "vision",
+    "escalate_flagged_ocr_pages": "vision",
 }
 __all__ = list(_EXPORTS)
 

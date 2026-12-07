@@ -62,6 +62,12 @@ def _add_common_model_args(parser: argparse.ArgumentParser) -> None:
         default="auto",
         help="Unified-memory LRU MoE offload ratio: auto (0.0 >=36GB, 0.20 <=24GB), off, or float in [0.0, 0.75]",
     )
+    parser.add_argument(
+        "--indexer-mode",
+        choices=("bf16", "rb2_112_32b", "composed_jensen_32b"),
+        default="bf16",
+        help="QSA Lightning Indexer cache mode at B=1: bf16 (default), rb2_112_32b (8x smaller, 100%% ret), or composed_jensen_32b",
+    )
 
 
 def _add_generation_args(
@@ -231,6 +237,9 @@ def _make_engine(args: argparse.Namespace, *, profile: str):
     offload = getattr(args, "cold_expert_offload", "auto")
     if offload != "auto":
         kwargs["cold_expert_offload_ratio"] = offload
+    indexer_mode = getattr(args, "indexer_mode", "bf16")
+    if indexer_mode != "bf16":
+        kwargs["indexer_mode"] = indexer_mode
     return FastQwen4Engine(**kwargs)
 
 
