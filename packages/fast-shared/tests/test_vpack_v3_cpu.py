@@ -986,3 +986,42 @@ def test_vpack_v3_l5_r4_metal_parity_and_boundaries() -> None:
         sc_mtl = idx.score_dense(queries, use_metal=True)
         assert float(np.max(np.abs(sc_mtl - sc_cpu))) <= 1e-4
 
+
+@pytest.mark.parametrize("codec", ["gw1b_fwht", "e8_2b", "pq4d_c16", "l5_r4"])
+@pytest.mark.parametrize("dim", [384, 512, 768, 1024])
+def test_vpack_v3_universal_qtiled_dense_and_gpu_rerank(codec: str, dim: int) -> None:
+    """Verify `fs-7v2y`: Q-tiled Stage-1 & unified GPU FP16 rerank across all 4 `.vpack v3` Dense codecs."""
+    if not metal_available():
+        return
+
+    docs, queries = _make_anisotropic_dense(512, dim, n_queries=17, seed=1207 + dim)
+    idx = CompressedVPackIndex.build(docs, codec=codec, include_rerank_fp16=True, use_metal=True)
+    qb = 1 if codec == "gw1b_fwht" else 4
+
+    # Stage-1 parity across Q=1, odd Q=7, and multi-tile Q=17
+    for q_sub in (queries[:1], queries[:7], queries[:17]):
+        c_s1 = idx.score_dense(q_sub, use_metal=False, query_bits=qb)
+        m_s1 = idx.score_dense(q_sub, use_metal=True, query_bits=qb)
+        assert c_s1.shape == m_s1.shape
+        assert float(np.max(np.abs(m_s1 - c_s1))) <= 5e-4
+
+    # Unified GPU search_dense parity: both rerank_top_r < N and rerank_top_r >= N exact bypass
+    for top_r in (64, 1024):
+        ci, cs = idx.search_dense(queries[:9], k=10, rerank_top_r=top_r, use_metal=False, query_bits=qb)
+        gi, gs = idx.search_dense(queries[:9], k=10, rerank_top_r=top_r, use_metal=True, query_bits=qb)
+        assert ci.shape == gi.shape == (9, 10)
+        assert float(np.max(np.abs(cs - gs))) <= 1e-3
+        assert float(np.mean(ci[:, 0] == gi[:, 0])) >= 0.99
+
+    # Stage-1-only GPU search_dense (rerank_fp16=None) + empty corpus guard
+    idx_s1 = CompressedVPackIndex.build(docs, codec=codec, include_rerank_fp16=False, use_metal=True)
+    ci_s1, cs_s1 = idx_s1.search_dense(queries[:5], k=10, use_metal=False, query_bits=qb)
+    gi_s1, gs_s1 = idx_s1.search_dense(queries[:5], k=10, use_metal=True, query_bits=qb)
+    assert float(np.max(np.abs(cs_s1 - gs_s1))) <= 5e-4
+    assert ci_s1.shape == gi_s1.shape == (5, 10)
+
+    idx_empty = CompressedVPackIndex.build(np.empty((0, dim), dtype=np.float32), codec=codec, use_metal=True)
+    ei, es = idx_empty.search_dense(queries[:3], k=10, use_metal=True, query_bits=qb)
+    assert ei.shape == (3, 10) and es.shape == (3, 10)
+
+

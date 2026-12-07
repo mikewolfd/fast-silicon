@@ -2599,6 +2599,138 @@ def gw1b_dense_score_metal(
     return scores
 
 
+@lru_cache(maxsize=32)
+def _build_gw1b_dense_qtiled_kernel(dim: int, q_tile: int = 8, batch_iters: int = 16) -> tuple[Any, int]:
+    """2D Q-tiled 1-bit `gw1b_fwht` Dense Metal kernel sharing each `d_bits` load across `q_tile` queries (`fs-7v2y`)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    d_valid = validate_v3_dim(dim)
+    if q_tile not in (4, 8):
+        raise ValueError(f"q_tile must be 4 or 8, got {q_tile}")
+    n_words = d_valid // 32
+    lanes = 8 if (n_words % 8 == 0) else 4
+    iters_k = n_words // lanes
+    vecs_per_sg = 32 // lanes
+    vecs_per_tg_iter = 4 * vecs_per_sg
+    pi_over_d = math.pi / float(d_valid)
+
+    acc_decls = "\n".join(f"        uint h_{q} = 0u;" for q in range(q_tile))
+    acc_body = "\n".join(
+        f"            h_{q} += popcount(q_sh[{q}u * N_WORDS + wi] ^ w);" for q in range(q_tile)
+    )
+    red_body = "\n".join(
+        f"""        h_{q} = subwarp_sum_u32<LANES>(h_{q});
+        if (lane_k == 0u && {q}u < q_cnt) {{
+            scores[(size_t)(q_base + {q}u) * N + n] = q_c[{q}] + fma(q_rn[{q}] * rd, cos(float(h_{q}) * PI_OVER_D), half_rd2);
+        }}"""
+        for q in range(q_tile)
+    )
+
+    src = f"""
+    constexpr uint N_WORDS = {n_words}u;
+    constexpr uint Q_TILE = {q_tile}u;
+    constexpr uint LANES = {lanes}u;
+    constexpr uint ITERS_K = {iters_k}u;
+    constexpr uint VECS_PER_SG = {vecs_per_sg}u;
+    constexpr uint VECS_PER_TG_ITER = {vecs_per_tg_iter}u;
+    constexpr uint BATCH_ITERS = {batch_iters}u;
+    constexpr float PI_OVER_D = {pi_over_d:.10f}f;
+
+    const uint Q_TOT = (uint)q_norm_shape[0];
+    const uint N = (uint)d_norms_shape[0];
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sub_v = lane / LANES;
+    const uint lane_k = lane % LANES;
+
+    const uint q_base = threadgroup_position_in_grid.y * Q_TILE;
+    if (q_base >= Q_TOT) return;
+    const uint q_cnt = min(Q_TILE, Q_TOT - q_base);
+
+    threadgroup uint q_sh[Q_TILE * N_WORDS];
+    const uint total_qw = q_cnt * N_WORDS;
+    const device uint* qb_src = q_bits + (size_t)q_base * N_WORDS;
+    for (uint i = tid; i < total_qw; i += 128u) {{
+        q_sh[i] = qb_src[i];
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float q_rn[Q_TILE];
+    float q_c[Q_TILE];
+    #pragma unroll
+    for (uint qt = 0u; qt < Q_TILE; ++qt) {{
+        if (qt < q_cnt) {{
+            q_rn[qt] = q_norm[q_base + qt];
+            q_c[qt]  = q_const[q_base + qt];
+        }} else {{
+            q_rn[qt] = 0.0f;
+            q_c[qt]  = 0.0f;
+        }}
+    }}
+
+    const uint tg_base = threadgroup_position_in_grid.x * (VECS_PER_TG_ITER * BATCH_ITERS);
+    for (uint bi = 0u; bi < BATCH_ITERS; ++bi) {{
+        const uint n = tg_base + bi * VECS_PER_TG_ITER + sg * VECS_PER_SG + sub_v;
+        if (n >= N) break;
+
+        const device uint* row = d_bits + (size_t)n * N_WORDS;
+{acc_decls}
+        #pragma unroll(4)
+        for (uint it = 0u; it < ITERS_K; ++it) {{
+            const uint wi = lane_k + it * LANES;
+            const uint w = row[wi];
+{acc_body}
+        }}
+        const float rd = float(d_norms[n]);
+        const float half_rd2 = -0.5f * rd * rd;
+{red_body}
+    }}
+    """
+    kern = mx.fast.metal_kernel(
+        name=f"vpack_v3_gw1b_1bq_dense_qt{q_tile}_d{d_valid}_b{batch_iters}",
+        input_names=["q_bits", "q_norm", "q_const", "d_bits", "d_norms"],
+        output_names=["scores"],
+        header=_METAL_COMMON_HEADER,
+        source=src,
+    )
+    return kern, vecs_per_tg_iter * batch_iters
+
+
+def gw1b_dense_batch_score_metal(
+    q_bits: Any,
+    q_norm: Any,
+    q_const: Any,
+    d_bits: Any,
+    d_norms_f16: Any,
+    dim: int,
+    *,
+    q_tile: int = 8,
+) -> Any:
+    """Single-launch Q-tiled Metal 1-bit `gw1b_fwht` Dense scorer -> `[Q, N]` float32 (`fs-7v2y`)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    n_q = int(q_norm.shape[0])
+    n_vecs = int(d_norms_f16.shape[0])
+    if n_q == 0 or n_vecs == 0:
+        return mx.zeros((n_q, n_vecs), dtype=mx.float32)  # guard: allow-fp32
+    if n_q == 1:
+        return gw1b_dense_score_metal(
+            q_bits[0:1], q_norm[0:1], q_const[0:1], d_bits, d_norms_f16, dim
+        )[None, :]
+    kern, vecs_per_tg = _build_gw1b_dense_qtiled_kernel(dim, q_tile=q_tile)
+    n_tg_x = (n_vecs + vecs_per_tg - 1) // vecs_per_tg
+    n_tg_y = (n_q + q_tile - 1) // q_tile
+    (scores,) = kern(  # guard: allow-fp32
+        inputs=[mx.contiguous(q_bits), mx.contiguous(q_norm), mx.contiguous(q_const), d_bits, d_norms_f16],
+        output_shapes=[(n_q, n_vecs)],
+        output_dtypes=[mx.float32],
+        grid=(n_tg_x * 128, n_tg_y, 1),
+        threadgroup=(128, 1, 1),
+    )
+    return scores
+
+
 @lru_cache(maxsize=16)
 def _build_pq4d_c16_dense_kernel(dim: int, batch_iters: int = 16) -> tuple[Any, int]:
     mx = _resolve_use_metal(True)
@@ -2702,6 +2834,171 @@ def pq4d_c16_dense_score_metal(
         output_shapes=[(n_vecs,)],
         output_dtypes=[mx.float32],
         grid=(n_tg * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+    )
+    return scores
+
+
+@lru_cache(maxsize=32)
+def _build_pq4d_c16_dense_qtiled_kernel(
+    dim: int, q_tile: int = 2, use_fp16_sram: bool = True, batch_iters: int = 16
+) -> tuple[Any, int]:
+    """2D Q-tiled `pq4d_c16` Dense Metal kernel with `<= 16 KiB` TG SRAM LUT (`fs-7v2y`)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    d = validate_v3_dim(dim)
+    g = d // 4
+    n_words = d // 32
+    lanes = 8 if (n_words % 8 == 0) else 4
+    iters_k = n_words // lanes
+    vecs_per_sg = 32 // lanes
+    vecs_per_tg_iter = 4 * vecs_per_sg
+    t_elems = g * 16
+
+    sram_bytes = q_tile * t_elems * (2 if use_fp16_sram else 4)
+    use_sram = sram_bytes <= 24576
+    if use_sram:
+        t_type = "half" if use_fp16_sram else "float"
+        cast_load = "half(T_src[idx])" if use_fp16_sram else "T_src[idx]"
+        lut_prep = f"""
+    threadgroup {t_type} T_sh[Q_TILE * T_ELEMS];
+    const uint tot_t = q_cnt * T_ELEMS;
+    const device float* T_src = T + (size_t)q_base * T_ELEMS;
+    for (uint idx = tid; idx < tot_t; idx += 128u) {{
+        T_sh[idx] = {cast_load};
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);"""
+        lut_expr = (
+            (lambda q, off: f"float(T_sh[{q}u * T_ELEMS + ({off})])")
+            if use_fp16_sram
+            else (lambda q, off: f"T_sh[{q}u * T_ELEMS + ({off})]")
+        )
+    else:
+        lut_prep = "    const device float* T_src = T + (size_t)q_base * T_ELEMS;"
+        lut_expr = lambda q, off: f"T_src[{q}u * T_ELEMS + ({off})]"
+
+    acc_decls = "\n".join(f"        float acc_{q} = 0.0f;" for q in range(q_tile))
+    lut_body = "\n".join(
+        f"""            if ({q}u < q_cnt) {{
+                acc_{q} += {lut_expr(q, '((g0 + 0u) << 4) + n0')};
+                acc_{q} += {lut_expr(q, '((g0 + 1u) << 4) + n1')};
+                acc_{q} += {lut_expr(q, '((g0 + 2u) << 4) + n2')};
+                acc_{q} += {lut_expr(q, '((g0 + 3u) << 4) + n3')};
+                acc_{q} += {lut_expr(q, '((g0 + 4u) << 4) + n4')};
+                acc_{q} += {lut_expr(q, '((g0 + 5u) << 4) + n5')};
+                acc_{q} += {lut_expr(q, '((g0 + 6u) << 4) + n6')};
+                acc_{q} += {lut_expr(q, '((g0 + 7u) << 4) + n7')};
+            }}"""
+        for q in range(q_tile)
+    )
+    red_body = "\n".join(
+        f"""        acc_{q} = subwarp_sum_f32<LANES>(acc_{q});
+        if (lane_k == 0u && {q}u < q_cnt) {{
+            scores[(size_t)(q_base + {q}u) * N + n] = acc_{q} + q_c[{q}];
+        }}"""
+        for q in range(q_tile)
+    )
+
+    src = f"""
+    constexpr uint N_WORDS = {n_words}u;
+    constexpr uint Q_TILE = {q_tile}u;
+    constexpr uint LANES = {lanes}u;
+    constexpr uint ITERS_K = {iters_k}u;
+    constexpr uint VECS_PER_SG = {vecs_per_sg}u;
+    constexpr uint VECS_PER_TG_ITER = {vecs_per_tg_iter}u;
+    constexpr uint BATCH_ITERS = {batch_iters}u;
+    constexpr uint T_ELEMS = {t_elems}u;
+
+    const uint Q_TOT = (uint)q_const_shape[0];
+    const uint N = (uint)codes_shape[0];
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sub_v = lane / LANES;
+    const uint lane_k = lane % LANES;
+
+    const uint q_base = threadgroup_position_in_grid.y * Q_TILE;
+    if (q_base >= Q_TOT) return;
+    const uint q_cnt = min(Q_TILE, Q_TOT - q_base);
+{lut_prep}
+    float q_c[Q_TILE];
+    #pragma unroll
+    for (uint qt = 0u; qt < Q_TILE; ++qt) {{
+        q_c[qt] = (qt < q_cnt) ? q_const[q_base + qt] : 0.0f;
+    }}
+
+    const uint tg_base = threadgroup_position_in_grid.x * (VECS_PER_TG_ITER * BATCH_ITERS);
+    for (uint bi = 0u; bi < BATCH_ITERS; ++bi) {{
+        const uint n = tg_base + bi * VECS_PER_TG_ITER + sg * VECS_PER_SG + sub_v;
+        if (n >= N) break;
+
+        const device uint* row = codes + (size_t)n * N_WORDS;
+{acc_decls}
+        #pragma unroll(4)
+        for (uint it = 0u; it < ITERS_K; ++it) {{
+            const uint wi = lane_k + it * LANES;
+            const uint w = row[wi];
+            const uint g0 = wi * 8u;
+            const uint n0 =  w        & 0xFu;
+            const uint n1 = (w >>  4) & 0xFu;
+            const uint n2 = (w >>  8) & 0xFu;
+            const uint n3 = (w >> 12) & 0xFu;
+            const uint n4 = (w >> 16) & 0xFu;
+            const uint n5 = (w >> 20) & 0xFu;
+            const uint n6 = (w >> 24) & 0xFu;
+            const uint n7 = (w >> 28) & 0xFu;
+{lut_body}
+        }}
+{red_body}
+    }}
+    """
+    kern = mx.fast.metal_kernel(
+        name=f"vpack_v3_pq4d_c16_dense_qt{q_tile}_f16s{int(use_fp16_sram)}_sr{int(use_sram)}_d{d}_b{batch_iters}",
+        input_names=["T", "q_const", "codes"],
+        output_names=["scores"],
+        header=_METAL_COMMON_HEADER,
+        source=src,
+    )
+    return kern, vecs_per_tg_iter * batch_iters
+
+
+def pq4d_c16_dense_batch_score_metal(
+    q_c_rot: Any,
+    q_const: Any,
+    codebook_f32: Any,
+    cb_half_n2: Any,
+    codes_packed_u32: Any,
+) -> Any:
+    """Single-launch Q-tiled Metal `pq4d_c16` Dense scorer -> `[Q, N]` float32 (`fs-7v2y`)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    n_q = int(q_const.shape[0])
+    n_vecs = int(codes_packed_u32.shape[0])
+    if n_q == 0 or n_vecs == 0:
+        return mx.zeros((n_q, n_vecs), dtype=mx.float32)  # guard: allow-fp32
+    if n_q == 1:
+        return pq4d_c16_dense_score_metal(
+            q_c_rot[0:1], q_const[0:1], codebook_f32, cb_half_n2, codes_packed_u32
+        )[None, :]
+    dim = validate_v3_dim(int(q_c_rot.shape[-1]))
+    g = dim // 4
+    t_lut = mx.matmul(q_c_rot.reshape(n_q, g, 4), codebook_f32.T) - cb_half_n2[None, None, :]
+    if dim <= 512:
+        q_tile, use_fp16_sram = 4, True
+    elif dim <= 1024:
+        q_tile, use_fp16_sram = 2, True
+    else:
+        q_tile, use_fp16_sram = 4, False
+    kern, vecs_per_tg = _build_pq4d_c16_dense_qtiled_kernel(
+        dim, q_tile=q_tile, use_fp16_sram=use_fp16_sram
+    )
+    n_tg_x = (n_vecs + vecs_per_tg - 1) // vecs_per_tg
+    n_tg_y = (n_q + q_tile - 1) // q_tile
+    (scores,) = kern(  # guard: allow-fp32
+        inputs=[mx.contiguous(t_lut), mx.contiguous(q_const), codes_packed_u32],
+        output_shapes=[(n_q, n_vecs)],
+        output_dtypes=[mx.float32],
+        grid=(n_tg_x * 128, n_tg_y, 1),
         threadgroup=(128, 1, 1),
     )
     return scores
@@ -2819,6 +3116,202 @@ def e8_2b_dense_score_metal(
         output_shapes=[(n_vecs,)],
         output_dtypes=[mx.float32],
         grid=(n_tg * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+    )
+    return scores
+
+
+@lru_cache(maxsize=32)
+def _build_e8_2b_dense_qtiled_kernel(
+    dim: int, symmetric: bool = True, q_tile: int = 4, batch_iters: int = 16
+) -> tuple[Any, int]:
+    """2D Q-tiled `e8_2b` Metal kernel with `<= 9 KiB` FP16 TG SRAM `q_sh` & shared E8 decode (`fs-7v2y`)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    d = validate_v3_dim(dim)
+    n_words = d // 16
+    n_e8 = d // 8
+    lanes = 16 if (n_words % 16 == 0) else 8
+    iters_k = n_words // lanes
+    vecs_per_sg = 32 // lanes
+    vecs_per_tg_iter = 4 * vecs_per_sg
+    sh0 = e8_shift_base(2, symmetric)
+    sh1 = sh0 + 0.5
+
+    acc_decls = "\n".join(f"        float acc_{q} = 0.0f;" for q in range(q_tile))
+    dot_lo = "\n".join(
+        f"""            {{
+                const uint qb = {q}u * D + d0;
+                float dv = sh_lo * qsum_sh[{q}u * N_E8 + v0];
+                dv = fma(f0, float(q_sh[qb+0u]), dv);
+                dv = fma(f1, float(q_sh[qb+1u]), dv);
+                dv = fma(f2, float(q_sh[qb+2u]), dv);
+                dv = fma(f3, float(q_sh[qb+3u]), dv);
+                dv = fma(f4, float(q_sh[qb+4u]), dv);
+                dv = fma(f5, float(q_sh[qb+5u]), dv);
+                dv = fma(f6, float(q_sh[qb+6u]), dv);
+                dv = fma(f7, float(q_sh[qb+7u]), dv);
+                acc_{q} += dv;
+            }}"""
+        for q in range(q_tile)
+    )
+    dot_hi = "\n".join(
+        f"""            {{
+                const uint qb = {q}u * D + d0 + 8u;
+                float dv = sh_hi * qsum_sh[{q}u * N_E8 + v0 + 1u];
+                dv = fma(g0, float(q_sh[qb+0u]), dv);
+                dv = fma(g1, float(q_sh[qb+1u]), dv);
+                dv = fma(g2, float(q_sh[qb+2u]), dv);
+                dv = fma(g3, float(q_sh[qb+3u]), dv);
+                dv = fma(g4, float(q_sh[qb+4u]), dv);
+                dv = fma(g5, float(q_sh[qb+5u]), dv);
+                dv = fma(g6, float(q_sh[qb+6u]), dv);
+                dv = fma(g7, float(q_sh[qb+7u]), dv);
+                acc_{q} += dv;
+            }}"""
+        for q in range(q_tile)
+    )
+    red_body = "\n".join(
+        f"""        acc_{q} = subwarp_sum_f32<LANES>(acc_{q});
+        if (lane_k == 0u && {q}u < q_cnt) {{
+            scores[(size_t)(q_base + {q}u) * N + n] = q_c[{q}] + fma(acc_{q}, sb_x, sb_y);
+        }}"""
+        for q in range(q_tile)
+    )
+
+    src = f"""
+    constexpr uint D = {d}u;
+    constexpr uint N_WORDS = {n_words}u;
+    constexpr uint N_E8 = {n_e8}u;
+    constexpr uint Q_TILE = {q_tile}u;
+    constexpr uint LANES = {lanes}u;
+    constexpr uint ITERS_K = {iters_k}u;
+    constexpr uint VECS_PER_SG = {vecs_per_sg}u;
+    constexpr uint VECS_PER_TG_ITER = {vecs_per_tg_iter}u;
+    constexpr uint BATCH_ITERS = {batch_iters}u;
+    constexpr float SHIFT0 = {sh0:.6f}f;
+    constexpr float SHIFT1 = {sh1:.6f}f;
+
+    const uint Q_TOT = (uint)q_const_shape[0];
+    const uint N = (uint)codes_shape[0];
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sub_v = lane / LANES;
+    const uint lane_k = lane % LANES;
+
+    const uint q_base = threadgroup_position_in_grid.y * Q_TILE;
+    if (q_base >= Q_TOT) return;
+    const uint q_cnt = min(Q_TILE, Q_TOT - q_base);
+
+    threadgroup half q_sh[Q_TILE * D];
+    threadgroup float qsum_sh[Q_TILE * N_E8];
+    const uint tot_qd = q_cnt * D;
+    const device float* q_src = q_c_rot + (size_t)q_base * D;
+    for (uint i = tid; i < tot_qd; i += 128u) q_sh[i] = half(q_src[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint tot_qe = q_cnt * N_E8;
+    for (uint idx = tid; idx < tot_qe; idx += 128u) {{
+        uint d0 = idx * 8u;
+        qsum_sh[idx] = ((float(q_sh[d0+0u]) + float(q_sh[d0+1u])) + (float(q_sh[d0+2u]) + float(q_sh[d0+3u])))
+                     + ((float(q_sh[d0+4u]) + float(q_sh[d0+5u])) + (float(q_sh[d0+6u]) + float(q_sh[d0+7u])));
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float q_c[Q_TILE];
+    #pragma unroll
+    for (uint qt = 0u; qt < Q_TILE; ++qt) {{
+        q_c[qt] = (qt < q_cnt) ? q_const[q_base + qt] : 0.0f;
+    }}
+
+    const device half2* sb2 = reinterpret_cast<const device half2*>(scale_bias);
+    const uint tg_base = threadgroup_position_in_grid.x * (VECS_PER_TG_ITER * BATCH_ITERS);
+    for (uint bi = 0u; bi < BATCH_ITERS; ++bi) {{
+        const uint n = tg_base + bi * VECS_PER_TG_ITER + sg * VECS_PER_SG + sub_v;
+        if (n >= N) break;
+
+        const device uint* row = codes + (size_t)n * N_WORDS;
+{acc_decls}
+        for (uint it = 0u; it < ITERS_K; ++it) {{
+            const uint wi = lane_k + it * LANES;
+            const uint w = row[wi];
+            const uint v0 = wi * 2u;
+            const uint d0 = wi * 16u;
+
+            const uint c_lo = w & 0xFFFFu;
+            const uint p7_lo = popcount(c_lo & 0x1555u) & 1u;
+            const float f0 = float((c_lo      ) & 3u);
+            const float f1 = float((c_lo >>  2) & 3u);
+            const float f2 = float((c_lo >>  4) & 3u);
+            const float f3 = float((c_lo >>  6) & 3u);
+            const float f4 = float((c_lo >>  8) & 3u);
+            const float f5 = float((c_lo >> 10) & 3u);
+            const float f6 = float((c_lo >> 12) & 3u);
+            const float f7 = float((((c_lo >> 14) & 1u) << 1) | p7_lo);
+            const float sh_lo = (c_lo & 0x8000u) ? SHIFT1 : SHIFT0;
+{dot_lo}
+
+            const uint c_hi = w >> 16;
+            const uint p7_hi = popcount(c_hi & 0x1555u) & 1u;
+            const float g0 = float((c_hi      ) & 3u);
+            const float g1 = float((c_hi >>  2) & 3u);
+            const float g2 = float((c_hi >>  4) & 3u);
+            const float g3 = float((c_hi >>  6) & 3u);
+            const float g4 = float((c_hi >>  8) & 3u);
+            const float g5 = float((c_hi >> 10) & 3u);
+            const float g6 = float((c_hi >> 12) & 3u);
+            const float g7 = float((((c_hi >> 14) & 1u) << 1) | p7_hi);
+            const float sh_hi = (c_hi & 0x8000u) ? SHIFT1 : SHIFT0;
+{dot_hi}
+        }}
+        float sb_x = 0.0f, sb_y = 0.0f;
+        if (lane_k == 0u) {{
+            half2 sb = sb2[n];
+            sb_x = float(sb.x);
+            sb_y = float(sb.y);
+        }}
+{red_body}
+    }}
+    """
+    kern = mx.fast.metal_kernel(
+        name=f"vpack_v3_e8_2b_dense_qt{q_tile}_f16q_d{d}_s{int(symmetric)}_b{batch_iters}",
+        input_names=["q_c_rot", "q_const", "codes", "scale_bias"],
+        output_names=["scores"],
+        header=_METAL_COMMON_HEADER,
+        source=src,
+    )
+    return kern, vecs_per_tg_iter * batch_iters
+
+
+def e8_2b_dense_batch_score_metal(
+    q_c_rot: Any,
+    q_const: Any,
+    codes_u32: Any,
+    scale_bias_f16: Any,
+    *,
+    symmetric: bool = True,
+) -> Any:
+    """Single-launch Q-tiled Metal `e8_2b` Dense scorer -> `[Q, N]` float32 (`fs-7v2y`)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    n_q = int(q_const.shape[0])
+    n_vecs = int(codes_u32.shape[0])
+    if n_q == 0 or n_vecs == 0:
+        return mx.zeros((n_q, n_vecs), dtype=mx.float32)  # guard: allow-fp32
+    if n_q == 1:
+        return e8_2b_dense_score_metal(
+            q_c_rot[0:1], q_const[0:1], codes_u32, scale_bias_f16, symmetric=symmetric
+        )[None, :]
+    dim = validate_v3_dim(int(q_c_rot.shape[-1]))
+    q_tile = 4 if dim <= 1024 else 2
+    kern, vecs_per_tg = _build_e8_2b_dense_qtiled_kernel(dim, symmetric=symmetric, q_tile=q_tile)
+    n_tg_x = (n_vecs + vecs_per_tg - 1) // vecs_per_tg
+    n_tg_y = (n_q + q_tile - 1) // q_tile
+    (scores,) = kern(  # guard: allow-fp32
+        inputs=[mx.contiguous(q_c_rot), mx.contiguous(q_const), codes_u32, scale_bias_f16],
+        output_shapes=[(n_q, n_vecs)],
+        output_dtypes=[mx.float32],
+        grid=(n_tg_x * 128, n_tg_y, 1),
         threadgroup=(128, 1, 1),
     )
     return scores
@@ -3959,6 +4452,41 @@ class CompressedVPackIndex:
             raise ValueError(f"Expected query shape [Q, {self.dim}] or [{self.dim}], got {q.shape}")
         return l2_normalize_f32(q), was_1d
 
+    def _score_dense_stage1_metal(self, mx: Any, bufs: dict[str, Any], q_mx: Any, *, query_bits: int) -> Any:
+        """Single-graph Metal Stage-1 Dense scorer `[Q, N]` across all `.vpack v3` codecs (`fs-bxwc`, `fs-7v2y`)."""
+        q_rot, q_bits, q_norm, q_const = q_center_fwht_pack_metal(
+            q_mx, bufs["mu"], bufs["r1"], bufs["r2"]
+        )
+        if self.codec == "gw1b_fwht":
+            if query_bits == 4:
+                q_planes, q_delta = quantize_query_4bit_planes_mlx(q_rot)
+                return gw1b_4bq_dense_batch_score_metal(
+                    q_planes, q_delta, q_const, bufs["codes"], bufs["norms"], self.dim
+                )
+            return gw1b_dense_batch_score_metal(
+                q_bits, q_norm, q_const, bufs["codes"], bufs["norms"], self.dim
+            )
+        if self.codec == "pq4d_c16":
+            return pq4d_c16_dense_batch_score_metal(
+                q_rot, q_const, bufs["codebook"], bufs["cb_half_n2"], bufs["codes"]
+            )
+        if self.codec == "l5_r4":
+            q_n = int(q_const.shape[0])
+            if q_n == 1:
+                return l5_r4_dense_score_metal(
+                    q_rot[0:1], q_const[0:1], bufs["codes"], bufs["scale_bias"]
+                )[None, :]
+            return mx.stack(
+                [
+                    l5_r4_dense_score_metal(
+                        q_rot[qi : qi + 1], q_const[qi : qi + 1], bufs["codes"], bufs["scale_bias"]
+                    )
+                    for qi in range(q_n)
+                ],
+                axis=0,
+            )
+        return e8_2b_dense_batch_score_metal(q_rot, q_const, bufs["codes"], bufs["scale_bias"])
+
     def score_dense(
         self,
         query_vecs: np.ndarray,
@@ -3985,52 +4513,9 @@ class CompressedVPackIndex:
         if mx is not None and self.dim <= 2048:
             bufs = self._get_mlx_buffers(mx)
             q_mx = mx.array(q2, dtype=mx.float32)  # guard: allow-fp32
-            q_rot, q_bits, q_norm, q_const = q_center_fwht_pack_metal(
-                q_mx, bufs["mu"], bufs["r1"], bufs["r2"]
-            )
-            if self.codec == "gw1b_fwht" and query_bits == 4:
-                q_planes, q_delta = quantize_query_4bit_planes_mlx(q_rot)
-                sc_all = gw1b_4bq_dense_batch_score_metal(
-                    q_planes, q_delta, q_const, bufs["codes"], bufs["norms"], self.dim
-                )
-                mx.eval(sc_all)  # guard: allow-eval
-                out = np.array(sc_all, dtype=np.float32)
-                return out[0] if was_1d else out
-            out = np.empty((q_n, n_vecs), dtype=np.float32)
-            for qi in range(q_n):
-                if self.codec == "gw1b_fwht":
-                    sc_mx = gw1b_dense_score_metal(
-                        q_bits[qi : qi + 1],
-                        q_norm[qi : qi + 1],
-                        q_const[qi : qi + 1],
-                        bufs["codes"],
-                        bufs["norms"],
-                        self.dim,
-                    )
-                elif self.codec == "pq4d_c16":
-                    sc_mx = pq4d_c16_dense_score_metal(
-                        q_rot[qi : qi + 1],
-                        q_const[qi : qi + 1],
-                        bufs["codebook"],
-                        bufs["cb_half_n2"],
-                        bufs["codes"],
-                    )
-                elif self.codec == "l5_r4":
-                    sc_mx = l5_r4_dense_score_metal(
-                        q_rot[qi : qi + 1],
-                        q_const[qi : qi + 1],
-                        bufs["codes"],
-                        bufs["scale_bias"],
-                    )
-                else:
-                    sc_mx = e8_2b_dense_score_metal(
-                        q_rot[qi : qi + 1],
-                        q_const[qi : qi + 1],
-                        bufs["codes"],
-                        bufs["scale_bias"],
-                    )
-                mx.eval(sc_mx)  # guard: allow-eval
-                out[qi] = np.array(sc_mx, dtype=np.float32)
+            sc_all = self._score_dense_stage1_metal(mx, bufs, q_mx, query_bits=query_bits)
+            mx.eval(sc_all)  # guard: allow-eval
+            out = np.array(sc_all, dtype=np.float32)
             return out[0] if was_1d else out
 
         q_rot, q_bits, q_norm, q_const = prepare_queries_cpu(
@@ -4170,7 +4655,7 @@ class CompressedVPackIndex:
         rr_store = rerank_fp16 if rerank_fp16 is not None else self.rerank_fp16
 
         mx = _resolve_use_metal(use_metal)
-        if mx is not None and self.dim <= 2048 and self.codec == "gw1b_fwht" and query_bits == 4:
+        if mx is not None and self.dim <= 2048:
             bufs = self._get_mlx_buffers(mx, need_rerank=(rerank_fp16 is None and self.rerank_fp16 is not None))
             rr_mx = (
                 mx.array(rerank_fp16, dtype=mx.float16)
@@ -4179,20 +4664,16 @@ class CompressedVPackIndex:
             )
             q_mx = mx.array(q2, dtype=mx.float32)  # guard: allow-fp32
             if rr_mx is not None and eff_r >= n_vecs:
-                q_f16 = q_mx.astype(mx.float16)
-                all_sc = mx.matmul(q_f16, rr_mx.T).astype(mx.float32)  # guard: allow-fp32
+                all_ids_mx = mx.broadcast_to(mx.arange(n_vecs, dtype=mx.uint32)[None, :], (q_n, n_vecs))
+                all_sc = rerank_dense_fp16_batch_metal(q_mx.astype(mx.float16), rr_mx, all_ids_mx, self.dim)
                 if eff_k < n_vecs:
                     cand_mx = mx.argpartition(-all_sc, kth=eff_k - 1, axis=-1)[:, :eff_k].astype(mx.int32)
                     cand_sc_mx = mx.take_along_axis(all_sc, cand_mx, axis=-1)
                 else:
-                    cand_mx = mx.broadcast_to(mx.arange(n_vecs, dtype=mx.int32)[None, :], (q_n, n_vecs))
+                    cand_mx = all_ids_mx.astype(mx.int32)
                     cand_sc_mx = all_sc
             else:
-                q_rot, _qb, _qn, q_const = q_center_fwht_pack_metal(q_mx, bufs["mu"], bufs["r1"], bufs["r2"])
-                q_planes, q_delta = quantize_query_4bit_planes_mlx(q_rot)
-                stage1_mx = gw1b_4bq_dense_batch_score_metal(
-                    q_planes, q_delta, q_const, bufs["codes"], bufs["norms"], self.dim
-                )
+                stage1_mx = self._score_dense_stage1_metal(mx, bufs, q_mx, query_bits=query_bits)
                 if rr_mx is not None:
                     cand_mx = mx.argpartition(-stage1_mx, kth=eff_r - 1, axis=-1)[:, :eff_r].astype(mx.uint32)
                     cand_sc_mx = rerank_dense_fp16_batch_metal(q_mx.astype(mx.float16), rr_mx, cand_mx, self.dim)
