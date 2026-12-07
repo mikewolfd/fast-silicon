@@ -1,0 +1,47 @@
+{
+  "irreducibility": {
+    "aut_bw32_sym2_0_irreducible_exact": true,
+    "sym2_0_dim": 527,
+    "num_distinct_offdiag_sign_chars": 496,
+    "agl52_ordered_pairs_reached": 992,
+    "mixing_automorphism": "I_8 otimes (H_4 / 2)",
+    "mixing_identity": "BH * diag((-1)^{i_0}) * BH^T == P_{xor 1}",
+    "proof_seconds": 0.05
+  },
+  "N_ray": 20000,
+  "exact_fallback_count": 0,
+  "avg_ray_cvp_calls": 2.781,
+  "G_mc": 0.06558306365100794,
+  "G_se": 3.543896375760045e-05,
+  "G_pyr": 0.0655628399544183,
+  "G_pyr_se": 2.324895549417883e-05,
+  "max_x2_det1": 2.4728725429614533,
+  "max_p2_det1": 2.512308023043608,
+  "rho_bar_sq": 1.12485,
+  "rho_bar_se": 0.0015303182267097258,
+  "threshold_rho_bar_sq": 1.149753084631733,
+  "c_bw32_pred": -9.45088600824785e-05,
+  "c_bw32_se": 5.817867807921706e-06,
+  "z_c_gt_0": -16.244587055380265,
+  "shells": [
+    {
+      "shell_norm2_det1": 4.0,
+      "shell_norm2_int": 32,
+      "rho_sq_det1": 1.0,
+      "hits": 15006,
+      "theta": 0.7503,
+      "theta_se": 0.003060636453419452,
+      "Ey2_det1": 1.2089487611352838
+    },
+    {
+      "shell_norm2_det1": 6.0,
+      "shell_norm2_int": 48,
+      "rho_sq_det1": 1.5,
+      "hits": 4994,
+      "theta": 0.2497,
+      "theta_se": 0.003060636453419452,
+      "Ey2_det1": 0.7897969682435689
+    }
+  ],
+  "wall_seconds": 60.3
+}

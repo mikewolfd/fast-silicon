@@ -1,0 +1,262 @@
+{
+  "M_grid_on_1_to_2": 2000,
+  "G_ub_bonf1": "[0.06776850558923638115838783144334021359896302844082165751, 0.06776850558923638115838783144334021359896302844082165751]",
+  "G_ub_bonf1_bm": "[0.06673299872625465297097655457836521524067333480335987329, 0.06673299872625465297097655457836521524067333480335987329]",
+  "p_max_certified_bonf1_bm": 32.82828053855337,
+  "p_max_certified_bonf2_bm": 34.29443975770846,
+  "continuous_certified_range_bonf1_bm": [
+    0.01,
+    32.5
+  ],
+  "continuous_boxes_bonf1_bm": 73,
+  "min_kappa_lb_bonf1_bm": 4.6268609182130465e-05,
+  "continuous_certified_range_bonf2_bm": [
+    0.01,
+    34.0
+  ],
+  "continuous_boxes_bonf2_bm": 79,
+  "min_kappa_lb_bonf2_bm": 4.6268609182130465e-05,
+  "point_table": [
+    {
+      "p": 1,
+      "kappa_lb_bonf1": 0.005282864250839202,
+      "kappa_lb_bonf1_bm": 0.0060377889797987505,
+      "kappa_lb_bonf2_bm": 0.0060377889797987505,
+      "c_p_lb_bonf2_bm": 0.00025157454082494794,
+      "certified_bonf1": true,
+      "certified_bonf1_bm": true,
+      "certified_bonf2_bm": true
+    },
+    {
+      "p": 2,
+      "kappa_lb_bonf1": 0.013212278819385793,
+      "kappa_lb_bonf1_bm": 0.015463380695433028,
+      "kappa_lb_bonf2_bm": 0.015463380695433028,
+      "c_p_lb_bonf2_bm": 0.0006443075289763762,
+      "certified_bonf1": true,
+      "certified_bonf1_bm": true,
+      "certified_bonf2_bm": true
+    },
+    {
+      "p": 3,
+      "kappa_lb_bonf1": 0.024689175198041823,
+      "kappa_lb_bonf1_bm": 0.029699076995884,
+      "kappa_lb_bonf2_bm": 0.029699076995884,
+      "c_p_lb_bonf2_bm": 0.0012374615414951667,
+      "certified_bonf1": true,
+      "certified_bonf1_bm": true,
+      "certified_bonf2_bm": true
+    },
+    {
+      "p": 4,
+      "kappa_lb_bonf1": 0.04082386621966596,
+      "kappa_lb_bonf1_bm": 0.050693567243758654,
+      "kappa_lb_bonf2_bm": 0.050693567243758654,
+      "c_p_lb_bonf2_bm": 0.002112231968489944,
+      "certified_bonf1": true,
+      "certified_bonf1_bm": true,
+      "certified_bonf2_bm": true
+    },
+    {
+      "p": 6,
+      "kappa_lb_bonf1": 0.0925294592830539,
+      "kappa_lb_bonf1_bm": 0.12451932652010927,
+      "kappa_lb_bonf2_bm": 0.12451932652010927,
+      "c_p_lb_bonf2_bm": 0.00518830527167122,
+      "certified_bonf1": true,
+      "certified_bonf1_bm": true,
+      "certified_bonf2_bm": true
+    },
+    {
+      "p": 8,
+      "kappa_lb_bonf1": 0.18026635996138113,
+      "kappa_lb_bonf1_bm": 0.2714341692179005,
+      "kappa_lb_bonf2_bm": 0.27143418770371713,
+      "c_p_lb_bonf2_bm": 0.011309757820988213,
+      "certified_bonf1": true,
+      "certified_bonf1_bm": true,
+      "certified_bonf2_bm": true
+    },
+    {
+      "p": 10,
+      "kappa_lb_bonf1": 0.3118327631395793,
+      "kappa_lb_bonf1_bm": 0.5533724868863974,
+      "kappa_lb_bonf2_bm": 0.5533816012551956,
+      "c_p_lb_bonf2_bm": 0.023057566718966485,
+      "certified_bonf1": true,
+      "certified_bonf1_bm": true,
+      "certified_bonf2_bm": true
+    },
+    {
+      "p": 12,
+      "kappa_lb_bonf1": 0.46899426663835864,
+      "kappa_lb_bonf1_bm": 1.0792753723906794,
+      "kappa_lb_bonf2_bm": 1.07945143461889,
+      "c_p_lb_bonf2_bm": 0.04497714310912041,
+      "certified_bonf1": true,
+      "certified_bonf1_bm": true,
+      "certified_bonf2_bm": true
+    },
+    {
+      "p": 14,
+      "kappa_lb_bonf1": 0.5450691577925404,
+      "kappa_lb_bonf1_bm": 2.0362706141450877,
+      "kappa_lb_bonf2_bm": 2.037834455322097,
+      "c_p_lb_bonf2_bm": 0.08490976897175405,
+      "certified_bonf1": true,
+      "certified_bonf1_bm": true,
+      "certified_bonf2_bm": true
+    },
+    {
+      "p": 16,
+      "kappa_lb_bonf1": 0.1822893154701277,
+      "kappa_lb_bonf1_bm": 3.736345985056359,
+      "kappa_lb_bonf2_bm": 3.7455503189673007,
+      "c_p_lb_bonf2_bm": 0.15606459662363753,
+      "certified_bonf1": true,
+      "certified_bonf1_bm": true,
+      "certified_bonf2_bm": true
+    },
+    {
+      "p": 18,
+      "kappa_lb_bonf1": -1.629975651228809,
+      "kappa_lb_bonf1_bm": 6.678978562665294,
+      "kappa_lb_bonf2_bm": 6.720917321353704,
+      "c_p_lb_bonf2_bm": 0.28003822172307097,
+      "certified_bonf1": false,
+      "certified_bonf1_bm": true,
+      "certified_bonf2_bm": true
+    },
+    {
+      "p": 20,
+      "kappa_lb_bonf1": -7.513394262196253,
+      "kappa_lb_bonf1_bm": 11.616394831002207,
+      "kappa_lb_bonf2_bm": 11.777070582691243,
+      "c_p_lb_bonf2_bm": 0.49071127427880185,
+      "certified_bonf1": false,
+      "certified_bonf1_bm": true,
+      "certified_bonf2_bm": true
+    },
+    {
+      "p": 24,
+      "kappa_lb_bonf1": -66.26734227628131,
+      "kappa_lb_bonf1_bm": 31.615343563754898,
+      "kappa_lb_bonf2_bm": 33.29155982032179,
+      "c_p_lb_bonf2_bm": 1.3871483258467412,
+      "certified_bonf1": false,
+      "certified_bonf1_bm": true,
+      "certified_bonf2_bm": true
+    },
+    {
+      "p": 28,
+      "kappa_lb_bonf1": -416.86883537606116,
+      "kappa_lb_bonf1_bm": 66.66118693394183,
+      "kappa_lb_bonf2_bm": 78.94426627181277,
+      "c_p_lb_bonf2_bm": 3.2893444279921984,
+      "certified_bonf1": false,
+      "certified_bonf1_bm": true,
+      "certified_bonf2_bm": true
+    },
+    {
+      "p": 30,
+      "kappa_lb_bonf1": -987.6838459439565,
+      "kappa_lb_bonf1_bm": 76.19378113276606,
+      "kappa_lb_bonf2_bm": 105.77769767601178,
+      "c_p_lb_bonf2_bm": 4.407404069833824,
+      "certified_bonf1": false,
+      "certified_bonf1_bm": true,
+      "certified_bonf2_bm": true
+    },
+    {
+      "p": 32,
+      "kappa_lb_bonf1": -2284.368328524986,
+      "kappa_lb_bonf1_bm": 43.42058972175844,
+      "kappa_lb_bonf2_bm": 110.72889624204349,
+      "c_p_lb_bonf2_bm": 4.613704010085145,
+      "certified_bonf1": false,
+      "certified_bonf1_bm": true,
+      "certified_bonf2_bm": true
+    },
+    {
+      "p": 33,
+      "kappa_lb_bonf1": -3449.393975678762,
+      "kappa_lb_bonf1_bm": -12.547181129256943,
+      "kappa_lb_bonf2_bm": 87.36716493531216,
+      "c_p_lb_bonf2_bm": 3.64029853897134,
+      "certified_bonf1": false,
+      "certified_bonf1_bm": false,
+      "certified_bonf2_bm": true
+    },
+    {
+      "p": 34,
+      "kappa_lb_bonf1": -5187.80392538859,
+      "kappa_lb_bonf1_bm": -119.27993318054823,
+      "kappa_lb_bonf2_bm": 27.780578877301956,
+      "c_p_lb_bonf2_bm": 1.1575241198875814,
+      "certified_bonf1": false,
+      "certified_bonf1_bm": false,
+      "certified_bonf2_bm": true
+    },
+    {
+      "p": 35,
+      "kappa_lb_bonf1": -7774.735016514273,
+      "kappa_lb_bonf1_bm": -307.8945232995871,
+      "kappa_lb_bonf2_bm": -93.02085668545166,
+      "c_p_lb_bonf2_bm": -3.8758690285604858,
+      "certified_bonf1": false,
+      "certified_bonf1_bm": false,
+      "certified_bonf2_bm": false
+    },
+    {
+      "p": 36,
+      "kappa_lb_bonf1": -11614.918195215483,
+      "kappa_lb_bonf1_bm": -626.0527652150731,
+      "kappa_lb_bonf2_bm": -314.0954596043134,
+      "c_p_lb_bonf2_bm": -13.087310816846394,
+      "certified_bonf1": false,
+      "certified_bonf1_bm": false,
+      "certified_bonf2_bm": false
+    },
+    {
+      "p": 40,
+      "kappa_lb_bonf1": -56390.58870736657,
+      "kappa_lb_bonf1_bm": -5307.46529980001,
+      "kappa_lb_bonf2_bm": -3989.8921870579993,
+      "c_p_lb_bonf2_bm": -166.2455077940833,
+      "certified_bonf1": false,
+      "certified_bonf1_bm": false,
+      "certified_bonf2_bm": false
+    },
+    {
+      "p": 50,
+      "kappa_lb_bonf1": -2608918.304428496,
+      "kappa_lb_bonf1_bm": -345090.8707889885,
+      "kappa_lb_bonf2_bm": -306544.7071429152,
+      "c_p_lb_bonf2_bm": -12772.696130954802,
+      "certified_bonf1": false,
+      "certified_bonf1_bm": false,
+      "certified_bonf2_bm": false
+    },
+    {
+      "p": 100,
+      "kappa_lb_bonf1": -250865049191483.75,
+      "kappa_lb_bonf1_bm": -26315717545350.504,
+      "kappa_lb_bonf2_bm": -26161021769263.402,
+      "c_p_lb_bonf2_bm": -1090042573719.3085,
+      "certified_bonf1": false,
+      "certified_bonf1_bm": false,
+      "certified_bonf2_bm": false
+    },
+    {
+      "p": 200,
+      "kappa_lb_bonf1": -8.873725467954751e+29,
+      "kappa_lb_bonf1_bm": -5.521864538922888e+28,
+      "kappa_lb_bonf2_bm": -5.5218307562417865e+28,
+      "c_p_lb_bonf2_bm": -2.3007628151007446e+27,
+      "certified_bonf1": false,
+      "certified_bonf1_bm": false,
+      "certified_bonf2_bm": false
+    }
+  ],
+  "wall_seconds": 25.014
+}

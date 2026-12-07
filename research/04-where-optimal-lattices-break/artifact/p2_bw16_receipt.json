@@ -1,0 +1,231 @@
+{
+  "ticket": "fs-r3tb",
+  "track": "P2_bw16_exact",
+  "verdict": "PROMOTE",
+  "headline": "Proved Stab_{Aut(BW_16)}(v_12) ~= Sp_6(2) acts absolutely irreducibly on v_12^perp (zero-float Q-rank 135/136), so S_{v_12} is STRICTLY ISOTROPIC just like S_{v_8}; computed 100% exact rational F_{v_12} face lattice (4,427 orbits, 8,239,670,738 proper faces, exact chi=2) and all exact rational Voronoi moments of BW_16; proved exact integer 6-design on both R_8 and R_12 (54,264 monomials each) + 50-dps analytic ball bound on 0 < ||k||_int <= 17/50; adversarial sweep (2,975 points + 180 Hellmann-Feynman GD starts) confirms M_{BW_16}(k) strictly positive definite everywhere probed (min exterior lmin = +148.47, global BZ interior min = +183.54 at ||k||^2=5/8).",
+  "proposition_4_1c_isotropy_v12": {
+    "status": "PROVED_EXACT_ZERO_FLOAT_STDLIB",
+    "verifier": "python3 -S exact_stab_v12_stdlib.py",
+    "orbit_size_R12": 61440,
+    "stab_order_exact": 1451520,
+    "sym_F_v12_order_exact": 2903040,
+    "minimal_exact_generators": 4,
+    "rank_progression_Q": [
+      16,
+      60,
+      99,
+      129,
+      135
+    ],
+    "unique_invariant_tensor": "R * (I_16 - v_12 v_12^T / 12)",
+    "S_v12_strictly_isotropic": true
+  },
+  "exact_F_v12_polytope_and_face_lattice": {
+    "facet_count": 828,
+    "facet_orbits": {
+      "type_A_R8_dot6_equiangular_36_lines": 72,
+      "type_B_R8_dot4_and_R12_dot8": 756
+    },
+    "vertex_count": 26160,
+    "vertex_orbits": [
+      {
+        "norm_y_sq": "3",
+        "norm_x_sq": "6",
+        "orbit_size": 240,
+        "I_A": 36,
+        "I_B": 126,
+        "all_65760_voronoi_verified": true
+      },
+      {
+        "norm_y_sq": "13/9",
+        "norm_x_sq": "40/9",
+        "orbit_size": 17280,
+        "I_A": 15,
+        "I_B": 14,
+        "all_65760_voronoi_verified": true
+      },
+      {
+        "norm_y_sq": "13/9",
+        "norm_x_sq": "40/9",
+        "orbit_size": 8640,
+        "I_A": 15,
+        "I_B": 14,
+        "all_65760_voronoi_verified": true
+      }
+    ],
+    "P_828_equals_F_v12_exact": true,
+    "total_orbits_k0_to_k15": 4427,
+    "orbits_by_dim": {
+      "0": 3,
+      "1": 11,
+      "2": 33,
+      "3": 122,
+      "4": 338,
+      "5": 685,
+      "6": 976,
+      "7": 986,
+      "8": 695,
+      "9": 357,
+      "10": 145,
+      "11": 51,
+      "12": 16,
+      "13": 6,
+      "14": 2,
+      "15": 1
+    },
+    "f_vector": {
+      "0": 26160,
+      "1": 1731720,
+      "2": 23526720,
+      "3": 154405440,
+      "4": 585161010,
+      "5": 1371497400,
+      "6": 2060406180,
+      "7": 2021123070,
+      "8": 1302215912,
+      "9": 547381800,
+      "10": 146444760,
+      "11": 23619330,
+      "12": 2053800,
+      "13": 76608,
+      "14": 828
+    },
+    "total_faces_sum": 8239670738,
+    "euler_characteristic_exact": 2
+  },
+  "exact_rational_voronoi_moments_bw16": {
+    "pook_kolb_G_over_sqrt2_exact": "207049815983/4287303820800",
+    "vol15_F12_over_sqrt3_int": "58176427/4925670750",
+    "m2_15_F12_over_sqrt3_int": "49171027/5910804900",
+    "theta_12_exact": "58176427/1751349600",
+    "theta_12_float": 0.03321805480756098,
+    "theta_8_exact": "1693173173/1751349600",
+    "theta_8_float": 0.966781945192439,
+    "Ey2_12_int_exact": "245855135/349058562",
+    "Ey2_12_int_float": 0.7043377867350522,
+    "Ey2_12_det1_over_sqrt2": "245855135/1396234248",
+    "Ey2_12_det1_float": 0.2490210126231399,
+    "Ey2_8_int_exact": "126880298350/86351831823",
+    "Ey2_8_int_float": 1.4693411323349037,
+    "Ey2_8_det1_over_sqrt2": "63440149175/172703663646",
+    "Ey2_8_det1_float": 0.5194905392751654,
+    "A8_over_sqrt2_int": "54181541536/7388506125",
+    "s8_over_sqrt2_int": "12492829376/17391406725",
+    "A12_over_sqrt3_int": "58176427/4925670750",
+    "s12_over_sqrt3_int": "49171027/88662073500",
+    "rho_bar_sq_int_exact": "3560875627/1751349600",
+    "rho_bar_sq_det1_float": 0.7188511370926738,
+    "c_bw16_over_sqrt2_exact": "4169244829/6052664217600",
+    "c_bw16_50dps_lb": "0.000974149956126866591",
+    "c_bw16_50dps_ub": "0.000974149956126866591",
+    "prime_11_and_8_cancellation_against_pook_kolb": {
+      "th12_times_3_plus_Ey12_den": "10508097600 = 2^6 * 3^8 * 5^2 * 7 * 11 * 13",
+      "72_U_pk_den": "59545886400 = 2^6 * 3^7 * 5^2 * 7 * 11 * 13 * 17",
+      "rem8_difference_den": "2029973400 = 2^3 * 3^8 * 5^2 * 7 * 13 * 17 (prime 11 and 2^3 cancel identically!)"
+    }
+  },
+  "exact_hessian_and_6design_certification": {
+    "H_v8_int_cvv": "1086974101216/1130441437125",
+    "H_v8_int_cI": "6246414688/17391406725",
+    "H_v12_int_cvv": "638139617/425577952800",
+    "H_v12_int_cI": "49171027/177324147000",
+    "alpha_perp_int_exact": "133415834528/1477701225",
+    "alpha_perp_int_float": 90.28606884182558,
+    "alpha_par_int_exact": "1267333802464/1196234325",
+    "alpha_par_int_float": 1059.4360786829955,
+    "universal_identity_alpha_perp_det1_eq_8c_verified_Q": true,
+    "exact_integer_6design_R8_monomials": 54264,
+    "exact_integer_6design_R8_c6": 384,
+    "exact_integer_6design_R12_monomials": 54264,
+    "exact_integer_6design_R12_c6": 18432,
+    "analytic_6design_ball_r0_int_exact": "17/50",
+    "analytic_6design_ball_r0_det1_lb": "0.571809562373",
+    "analytic_6design_ball_bracket_lb_50dps": "3.37820957077",
+    "analytic_6design_ball_quad_floor_lb_50dps": "66.6831840948",
+    "max_empirical_ball_r0_int": 0.34379815439205325
+  },
+  "parity_oracles": {
+    "ray_casting_mc_N250k": {
+      "theta_12_mc": 0.033484,
+      "theta_12_se": 0.00036,
+      "theta_12_exact": 0.03321805480756098,
+      "theta_12_z": 0.74,
+      "Ey2_12_int_mc": 0.706908,
+      "Ey2_12_int_se": 0.001628,
+      "Ey2_12_int_exact": 0.7043377867350522,
+      "Ey2_12_z": 1.58,
+      "Ey2_8_int_mc": 1.470152,
+      "Ey2_8_int_se": 0.000493,
+      "Ey2_8_int_exact": 1.4693411323349037,
+      "Ey2_8_z": 1.64
+    },
+    "periodic_crystal_antithetic_cvp_mc_N120k_at_k0_half_e0": [
+      {
+        "dir": "e_0 (long)",
+        "eps": 0.08,
+        "est": 0.003184338776104797,
+        "se": 0.00011021243135845805,
+        "exact_pred": 0.003221011372669049,
+        "z": -0.33274464697160316
+      },
+      {
+        "dir": "e_1 (trans)",
+        "eps": 0.08,
+        "est": 0.0004092318463084545,
+        "se": 0.00012506569350783717,
+        "exact_pred": 0.0005319503561161497,
+        "z": -0.9812323936780083
+      }
+    ],
+    "negative_control_2_5x_cI_lmin": -704.2387216195041
+  },
+  "adversarial_16d_periodic_probe": {
+    "total_sampled_and_high_symmetry_points": 2975,
+    "total_adversarial_gd_trajectories": 180,
+    "strictly_positive_definite_everywhere_probed": true,
+    "min_2tor_lmin": 197.20867889247836,
+    "min_exterior_lmin_ge_r0_0_34": 148.47418213048928,
+    "polished_bz_interior_minimum": {
+      "lmin": 183.54351565428038,
+      "k_norm_sq": 0.624999986464587,
+      "ratio": 14.877477326970594,
+      "grad_norm": 5.236790849792058e-05,
+      "x_preimage_rounded": [
+        1.0,
+        0.0,
+        -0.0,
+        -0.5,
+        0.0,
+        -0.5,
+        0.0,
+        -0.0,
+        -1.0,
+        1.0,
+        0.5,
+        -0.0,
+        -0.5,
+        -0.0,
+        -1.0,
+        -0.0
+      ],
+      "spectrum": [
+        183.543516,
+        303.550799,
+        303.550799,
+        303.550799,
+        303.550799,
+        303.550799,
+        303.550799,
+        303.550799,
+        303.550799,
+        303.550799,
+        303.550799,
+        303.550799,
+        303.550799,
+        303.550799,
+        303.550799,
+        303.550799
+      ]
+    }
+  }
+}

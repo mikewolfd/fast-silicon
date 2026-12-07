@@ -1,0 +1,13 @@
+{
+  "mode": "full",
+  "timings_seconds": {
+    "verify_stdlib": 1.912,
+    "p3_symbolic": 1.128,
+    "p3_a2_50dps": 3.072,
+    "p3_e8_pstar": 0.974,
+    "p3_leech_50dps": 25.115,
+    "h1_l5_hnf_audit": 18.369
+  },
+  "total_seconds": 50.571,
+  "status": "ALL_PASSED"
+}

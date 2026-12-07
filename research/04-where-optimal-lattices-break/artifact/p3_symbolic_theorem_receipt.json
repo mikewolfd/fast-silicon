@@ -1,0 +1,35 @@
+{
+  "parseval_checks": [
+    {
+      "n": 2,
+      "D": 2,
+      "identity_a": true,
+      "identity_b": true
+    },
+    {
+      "n": 3,
+      "D": 5,
+      "identity_a": true,
+      "identity_b": true
+    },
+    {
+      "n": 4,
+      "D": 9,
+      "identity_a": true,
+      "identity_b": true
+    },
+    {
+      "n": 8,
+      "D": 35,
+      "identity_a": true,
+      "identity_b": true
+    }
+  ],
+  "algebra_checks": {
+    "c2_e8_exact": "223/40320",
+    "c2_a2_exact": "sqrt(3)/36",
+    "p2_parity_exact": true,
+    "facet_form_exact": true
+  },
+  "wall_seconds": 0.362
+}
