@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import gc
 import json
@@ -49,6 +49,7 @@ from .model import (
     snapshot_hybrid_cache,
 )
 from .multimodal_batch import (
+    _make_loop_decode_fn,
     batched_multimodal_generate,
     pack_length_waves,
 )
@@ -596,6 +597,9 @@ class FastQwen3Engine:
                 self._prefix_cache.popitem(last=False)
         return snap
 
+    def _loop_decode_fn(self) -> Callable[[Sequence[int]], str] | None:
+        return _make_loop_decode_fn(getattr(self, "tokenizer", None))
+
     def _select_next_token_with_meta(
         self,
         logits_1d: np.ndarray,
@@ -620,6 +624,7 @@ class FastQwen3Engine:
                 min_prior_hits=min_hits,
                 base_penalty=8.0,
                 stop_token_ids=self.tokenizer.stop_token_ids,
+                decode_fn=self._loop_decode_fn(),
             )
             if pen:
                 old_to_new = self.model.vocab_remap.old_to_new if self.model.vocab_remap is not None else None
@@ -871,6 +876,7 @@ class FastQwen3Engine:
         picked_tid: dict[int, int] = {}
         picked_tel: dict[int, dict[str, float] | None] = {}
         mask_fallbacks = 0
+        loop_decode_fn = self._loop_decode_fn() if repeat_penalty else None
 
         if use_gpu_topk:
             assert topk_map is not None
@@ -884,6 +890,7 @@ class FastQwen3Engine:
                         min_prior_hits=4,
                         base_penalty=8.0,
                         stop_token_ids=self.tokenizer.stop_token_ids,
+                        decode_fn=loop_decode_fn,
                     )
                     has_pen = bool(pen)
                 if not has_pen:
@@ -929,6 +936,7 @@ class FastQwen3Engine:
                             min_prior_hits=min_hits,
                             base_penalty=8.0,
                             stop_token_ids=self.tokenizer.stop_token_ids,
+                            decode_fn=loop_decode_fn,
                         )
                         is_penalized = bool(pen and cand_tid in pen)
                     if not is_penalized and (m is None or bool(m.validate_tokens([cand_tid]))):
@@ -1245,8 +1253,7 @@ class FastQwen3Engine:
         old_to_new = self.model.vocab_remap.old_to_new if self.model.vocab_remap is not None else None
         mtp_cache = self.mtp_drafter.make_cache() if (use_spec and self.mtp_drafter is not None) else None
         history_ids = list(prompt_ids) + list(answer_ids)
-        def _decode_tokens(tids: Sequence[int]) -> str:
-            return self.tokenizer.decode(tids)
+        _decode_tokens = self._loop_decode_fn()
 
         # Sample first non-FF token from prefill logits (lazy GPU argmax when thinking_budget <= 0)
         if len(answer_ids) < max_tokens and (matcher is None or not matcher.is_stopped()):
@@ -1367,6 +1374,7 @@ class FastQwen3Engine:
                         min_prior_hits=3,
                         base_penalty=8.0,
                         stop_token_ids=self.tokenizer.stop_token_ids,
+                        decode_fn=_decode_tokens,
                     )
                     if not pen_near:
                         d_tok_mx = mx.array([[last_tok]], dtype=mx.int32)
@@ -1415,6 +1423,7 @@ class FastQwen3Engine:
                                 min_prior_hits=4,
                                 base_penalty=8.0,
                                 stop_token_ids=self.tokenizer.stop_token_ids,
+                                decode_fn=_decode_tokens,
                             )
                             if d_pen:
                                 dl_np, d_idx = apply_loop_breaker_penalties_1d(dl_np, d_pen, old_to_new)

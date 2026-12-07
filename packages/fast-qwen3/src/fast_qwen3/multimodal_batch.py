@@ -108,6 +108,7 @@ def select_next_token_1d(
     rng: np.random.Generator | None = None,
     repeat_penalty: bool = False,
     collect_telemetry: bool = False,
+    decode_fn: Callable[[Sequence[int]], str] | None = None,
 ) -> tuple[int, dict[str, float] | None]:
     """Sample/argmax one token from mapped logits with optional repeat penalty, JSON grammar, and table lock."""
     vocab_remap = getattr(lm, "vocab_remap", None)
@@ -121,6 +122,7 @@ def select_next_token_1d(
             min_prior_hits=min_hits,
             base_penalty=8.0,
             stop_token_ids=stop_token_ids,
+            decode_fn=decode_fn,
         )
         if pen:
             work, argmax_idx = apply_loop_breaker_penalties_1d(work, pen, old_to_new)
@@ -368,16 +370,17 @@ def _normalize_detect_loops(detect_loops: bool | Sequence[bool], n_items: int) -
 
 
 def _make_loop_decode_fn(tokenizer: Any) -> Callable[[Sequence[int]], str] | None:
-    """Build a safe token-decoding callback for table/separator exemptions, or None if unavailable."""
+    """Build a safe token-decoding callback for table/separator/structural exemptions, or None if unavailable."""
     decode_attr = getattr(tokenizer, "decode", None)
     if not callable(decode_attr):
         return None
 
     def _decode(tids: Sequence[int]) -> str:
+        ids = list(tids)
         try:
-            return str(decode_attr(tids, skip_special_tokens=True))
+            return str(decode_attr(ids, skip_special_tokens=True))
         except TypeError:
-            return str(decode_attr(tids))
+            return str(decode_attr(ids))
 
     return _decode
 
@@ -705,7 +708,7 @@ def batched_multimodal_generate(
     next_loop_check_all = [eff_loop_interval] * n_items
     evicted_loop_all: list[tuple[int, int] | None] = [None] * n_items
     loop_evictions = 0
-    loop_decode_fn = _make_loop_decode_fn(tokenizer) if any(detect_loops_all) else None
+    loop_decode_fn = _make_loop_decode_fn(tokenizer) if (any(detect_loops_all) or repeat_penalty) else None
     vocab_size = int(tokenizer.vocab_size)
     chunk_sz = max(64, int(prefill_chunk_size))
 
@@ -939,6 +942,7 @@ def batched_multimodal_generate(
                     rng=rngs_all[orig_i],
                     repeat_penalty=repeat_penalty,
                     collect_telemetry=collect_telemetry,
+                    decode_fn=loop_decode_fn,
                 )
             if tid in stop_ids:
                 done_w[w_i] = True

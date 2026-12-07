@@ -23,7 +23,7 @@ import json
 from pathlib import Path
 import threading
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 import warnings
 
 import numpy as np
@@ -87,6 +87,7 @@ def _find_repeated_4gram_penalties(
     min_prior_hits: int = _REPEAT_4GRAM_MIN_HITS,
     base_penalty: float = _REPEAT_4GRAM_PENALTY,
     stop_token_ids: frozenset[int] = frozenset(),
+    decode_fn: Callable[[Sequence[int]], str] | None = None,
 ) -> dict[int, float]:
     """Delegate to shared `compute_loop_breaker_penalties` (periodic `p=1..8` + trailing 4-gram check)."""
     return compute_loop_breaker_penalties(
@@ -95,6 +96,7 @@ def _find_repeated_4gram_penalties(
         min_prior_hits=min_prior_hits,
         base_penalty=base_penalty,
         stop_token_ids=stop_token_ids,
+        decode_fn=decode_fn,
     )
 
 
@@ -572,12 +574,24 @@ class FastGptOssEngine:
             if isinstance(raw_stops, frozenset)
             else (frozenset(raw_stops) if raw_stops is not None else frozenset())
         )
+        tok_decode = getattr(tok, "decode", None) if tok is not None else None
+        decode_fn: Callable[[Sequence[int]], str] | None = None
+        if callable(tok_decode):
+            def _decode_seq(seq: Sequence[int]) -> str:
+                ids = list(seq)
+                try:
+                    return str(tok_decode(ids, skip_special_tokens=True))
+                except TypeError:
+                    return str(tok_decode(ids))
+
+            decode_fn = _decode_seq
         penalties = compute_loop_breaker_penalties(
             recent_ids,
             window=_REPEAT_4GRAM_WINDOW,
             min_prior_hits=_REPEAT_4GRAM_MIN_HITS,
             base_penalty=_REPEAT_4GRAM_PENALTY,
             stop_token_ids=stop_ids,
+            decode_fn=decode_fn,
         )
         n2o = getattr(grammar, "new_to_old", self.model.new_to_old) if grammar is not None else self.model.new_to_old
         cached_row: list[np.ndarray | None] = [None]

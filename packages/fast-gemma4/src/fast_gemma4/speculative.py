@@ -6,7 +6,7 @@ import collections
 import queue
 import threading
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 import warnings
 
 import mlx.core as mx
@@ -66,6 +66,52 @@ _REPEAT_4GRAM_WINDOW: int = 96
 _REPEAT_4GRAM_MIN_HITS: int = 4
 _REPEAT_4GRAM_MIN_HITS_CONSTRAINED: int = 5
 _REPEAT_4GRAM_PENALTY: float = 8.0
+
+
+def _resolve_loop_decode_fn(
+    decode_fn: Callable[[Sequence[int]], str] | None,
+    *,
+    model: Any = None,
+    grammar: Any = None,
+    per_doc_grammars: Sequence[Any] | None = None,
+) -> Callable[[Sequence[int]], str] | None:
+    """Resolve an optional token-decoding callback from explicit `decode_fn`, `model`, or `grammar`."""
+    if callable(decode_fn):
+        return decode_fn
+    model_dec = getattr(model, "_decode_fn", None)
+    if callable(model_dec):
+        return model_dec
+    tok_candidates: list[Any] = [
+        getattr(model, "tokenizer", None),
+        getattr(grammar, "tokenizer", None),
+    ]
+    if per_doc_grammars is not None:
+        for g_item in per_doc_grammars:
+            if g_item is not None:
+                tok_i = getattr(g_item, "tokenizer", None)
+                if tok_i is not None:
+                    tok_candidates.append(tok_i)
+                    break
+    for tok in tok_candidates:
+        if tok is None:
+            continue
+        decode_attr = getattr(tok, "decode", None)
+        if callable(decode_attr):
+            def _decode(tids: Sequence[int], _dec: Any = decode_attr) -> str:
+                ids = list(tids)
+                try:
+                    return str(_dec(ids, skip_special_tokens=True))
+                except TypeError:
+                    return str(_dec(ids))
+
+            return _decode
+        decode_str_attr = getattr(tok, "decode_str", None)
+        if callable(decode_str_attr):
+            def _decode_str(tids: Sequence[int], _dec: Any = decode_str_attr) -> str:
+                return str(_dec(list(tids)))
+
+            return _decode_str
+    return None
 
 
 def _host_ram_gib() -> float:
@@ -282,9 +328,13 @@ def run_decode_batch(
     dual_min_batch: int = 48,
     enable_ff_jump: bool = True,
     repeat_4gram_breaker: bool | None = None,
+    decode_fn: Callable[[Sequence[int]], str] | None = None,
 ) -> dict[str, Any]:
     """Optimized batched decode: lazy init_lg argmax, eager compaction down to B=1, optional PromptLookup tail handoff."""
     eff_repeat_breaker = _REPEAT_4GRAM_BREAKER_DEFAULT if repeat_4gram_breaker is None else bool(repeat_4gram_breaker)
+    eff_decode_fn = (
+        _resolve_loop_decode_fn(decode_fn, model=model, grammar=grammar) if eff_repeat_breaker else None
+    )
     use_q4 = auto_dual_mlp_q4 and should_auto_dual_mlp_q4(model, B, temperature=temperature, min_batch=dual_min_batch)
     prev_q4 = bool(getattr(model, "_dual_q4_active", False))
     if use_q4:
@@ -391,7 +441,10 @@ def run_decode_batch(
                 return {}
             min_hits = _REPEAT_4GRAM_MIN_HITS_CONSTRAINED if constrained else _REPEAT_4GRAM_MIN_HITS
             return _repeated_4gram_penalties(
-                gen_toks[orig_b], min_prior_hits=min_hits, stop_token_ids=stop_token_ids
+                gen_toks[orig_b],
+                min_prior_hits=min_hits,
+                stop_token_ids=stop_token_ids,
+                decode_fn=eff_decode_fn,
             )
 
         def _sample_rows(logits_2d: mx.array, row_indices: Sequence[int]) -> None:
@@ -545,6 +598,7 @@ def run_decode_batch(
                     draft_k=draft_k,
                     enable_ff_jump=enable_ff_jump,
                     repeat_4gram_breaker=eff_repeat_breaker,
+                    decode_fn=eff_decode_fn,
                     state={
                         "matchers": matchers,
                         "queues": queues,
@@ -656,9 +710,13 @@ def run_decode_prompt_lookup(
     repeat_4gram_breaker: bool | None = None,
     # Optional continuation state when handed off from run_decode_batch:
     state: dict[str, Any] | None = None,
+    decode_fn: Callable[[Sequence[int]], str] | None = None,
 ) -> dict[str, Any]:
     """Optimized PromptLookup L_q<=draft_k+1 verifier + causal slice jumping (`keep_from_col`) on forced spans."""
     eff_repeat_breaker = _REPEAT_4GRAM_BREAKER_DEFAULT if repeat_4gram_breaker is None else bool(repeat_4gram_breaker)
+    eff_decode_fn = (
+        _resolve_loop_decode_fn(decode_fn, model=model, grammar=grammar) if eff_repeat_breaker else None
+    )
     t_dec0 = time.perf_counter()
     new_to_old = model.new_to_old
     old_to_new = getattr(model, "old_to_new", None)
@@ -705,7 +763,10 @@ def run_decode_prompt_lookup(
             return {}
         min_hits = _REPEAT_4GRAM_MIN_HITS_CONSTRAINED if grammar is not None else _REPEAT_4GRAM_MIN_HITS
         return _repeated_4gram_penalties(
-            gen_toks[orig_b], min_prior_hits=min_hits, stop_token_ids=stop_token_ids
+            gen_toks[orig_b],
+            min_prior_hits=min_hits,
+            stop_token_ids=stop_token_ids,
+            decode_fn=eff_decode_fn,
         )
 
     def sample_and_queue(
@@ -1041,6 +1102,7 @@ def run_decode_rolling(
     collect_telemetry: bool = False,
     collect_valid_lse: bool = False,
     repeat_4gram_breaker: bool | None = None,
+    decode_fn: Callable[[Sequence[int]], str] | None = None,
 ) -> dict[str, Any]:
     """
     Continuous length-sorted slot-refill rolling GPU (+ optional Async Hybrid ANE+GPU) scheduler:
@@ -1059,6 +1121,16 @@ def run_decode_rolling(
       - propagates `valid_schemas` directly from live matchers without re-parsing from token 0
     """
     eff_repeat_breaker = _REPEAT_4GRAM_BREAKER_DEFAULT if repeat_4gram_breaker is None else bool(repeat_4gram_breaker)
+    eff_decode_fn = (
+        _resolve_loop_decode_fn(
+            decode_fn,
+            model=model,
+            grammar=grammar,
+            per_doc_grammars=per_doc_grammars,
+        )
+        if eff_repeat_breaker
+        else None
+    )
     N = len(suf_ids_list)
     want_telem = bool(collect_telemetry or collect_valid_lse)
     if per_doc_grammars is not None and len(per_doc_grammars) != N:
@@ -1338,6 +1410,7 @@ def run_decode_rolling(
                 gen_toks[slot_doc[slot_s]],
                 min_prior_hits=min_hits,
                 stop_token_ids=stop_token_ids,
+                decode_fn=eff_decode_fn,
             )
 
         if return_logits:

@@ -829,3 +829,211 @@ def test_ovis_ocr_images_rolling_loop_handoff_and_guardrail_4b_cpu(
     assert outs_off[1].finish_reason == "stop"
     assert outs_off[2].finish_reason == "loop"
     assert outs_off[3].finish_reason == "loop"
+
+
+def test_ovis_ocr_loop_breaker_decode_fn_spares_structural_and_breaks_loops_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `FastOvisOCREngine.ocr_image(..., loop_breaker=True)` passes `decode_fn` in both GPU & CPU paths."""
+    from types import SimpleNamespace
+    import fast_ocr.ovis_engine as oe
+    from fast_shared.vision_preprocess import QwenVisionInputs
+
+    vocab_n = 64
+    eos_id = 0
+    alt_tok = 60
+    tok_map: dict[int, str] = {
+        0: "",
+        10: "\\frac",
+        11: "{",
+        12: "1",
+        13: "}{",
+        14: "2}",
+        15: "3}",
+        16: "4}",
+        17: "5}",
+        18: "6}",
+        20: "|",
+        21: " a ",
+        22: " b ",
+        23: "1\n",
+        24: "2\n",
+        25: "3\n",
+        26: "4\n",
+        27: "5\n",
+        28: "<td>",
+        29: "cell",
+        30: "</td>",
+        31: '"k"',
+        32: '": ',
+        33: '"v',
+        34: '"',
+        35: "if ",
+        36: "x",
+        37: " == ",
+        38: "return",
+        40: "the ",
+        41: "quick ",
+        42: "brown ",
+        43: "fox",
+        44: " one ",
+        45: " two ",
+        46: " three ",
+        47: " four ",
+        48: " five ",
+        alt_tok: " alt",
+    }
+
+    class _Tok:
+        vocab_size = vocab_n
+        eos_token_id = eos_id
+        stop_token_ids = frozenset({eos_id})
+
+        def encode(self, _text: str, add_special_tokens: bool = False) -> list[int]:
+            _ = add_special_tokens
+            return [1, 2]
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            _ = skip_special_tokens
+            assert isinstance(ids, list)
+            return "".join(tok_map.get(int(t), "") for t in ids)
+
+    class _StubVis:
+        spatial_merge_size = 2
+
+        def __call__(self, _px: mx.array, _grid: list[tuple[int, int, int]]) -> mx.array:
+            return mx.zeros((4, 8), dtype=mx.bfloat16)
+
+    class _SeqLM:
+        vocab_remap = None
+        has_full_vocab_fallback = False
+        cfg = SimpleNamespace(
+            vocab_size=vocab_n,
+            hidden_size=8,
+            rot_dims=4,
+            rope_theta=10000.0,
+            mrope_section=(1, 1, 0),
+            num_hidden_layers=1,
+            layer_types=["full_attention"],
+        )
+
+        def __init__(self, seq: list[int]) -> None:
+            self.vocab_n = vocab_n
+            self._seq = seq
+            self._step = 0
+
+        def make_cache(self, **_kw: Any) -> list[Any]:
+            return [SimpleNamespace(offset=0)]
+
+        def embed_tokens(self, ids: mx.array) -> mx.array:
+            return mx.zeros((int(ids.shape[0]), int(ids.shape[1]), 8), dtype=mx.bfloat16)
+
+        def forward_hidden(
+            self,
+            input_ids: mx.array | None = None,
+            cache: Any = None,
+            inputs_embeds: mx.array | None = None,
+            **_kw: Any,
+        ) -> mx.array:
+            _ = cache
+            ref = inputs_embeds if inputs_embeds is not None else input_ids
+            assert ref is not None
+            return mx.zeros((int(ref.shape[0]), int(ref.shape[1]), 8), dtype=mx.bfloat16)
+
+        def precompute_rope_trig(self, pos_mx: mx.array) -> tuple[mx.array, mx.array]:
+            sh = (int(pos_mx.shape[0]), 1, int(pos_mx.shape[1]), 4)
+            return mx.ones(sh, dtype=mx.bfloat16), mx.zeros(sh, dtype=mx.bfloat16)
+
+        def project_logits(self, h: mx.array, full_vocab: bool = False) -> mx.array:
+            _ = full_vocab
+            lg = np.full((1, int(h.shape[1]), vocab_n), -20.0, dtype=np.float32)
+            nxt = self._seq[self._step] if self._step < len(self._seq) else eos_id
+            self._step += 1
+            lg[0, -1, nxt] = 20.0
+            lg[0, -1, alt_tok] = 17.0  # margin +3.0 < 8.0 penalty
+            return mx.array(lg, dtype=mx.float32)
+
+    monkeypatch.setattr(
+        oe,
+        "build_qwen_vision_inputs",
+        lambda _img, **_kw: QwenVisionInputs(
+            pixel_values=np.zeros((1, 4, 4, 3), dtype=np.float32),
+            grid_thw=(1, 4, 4),
+            resized_height=56,
+            resized_width=56,
+            num_visual_tokens=4,
+        ),
+    )
+
+    def _run_seq(seq: list[int], *, temperature: float) -> tuple[str, list[int]]:
+        eng = FastOvisOCREngine.__new__(FastOvisOCREngine)
+        eng.model_dir = Path("toy-ovis")
+        eng.raw_config = {"text_config": {"rope_parameters": {"mrope_section": [1, 1, 0]}}}
+        eng.output_format = "raw"
+        eng.table_mode = "gfm"
+        eng.strict_markdown_grammar = False
+        eng.zoom_recover = False
+        eng.crop_margins = False
+        eng.crop_pad_px = 0
+        eng.auto_orient = False
+        eng.adaptive_resolution = False
+        eng.deskew = "off"
+        eng.speculative = "off"
+        eng.draft_k = 4
+        eng.prefill_chunk_size = 0
+        eng.max_tokens = 40
+        eng.loop_breaker = True
+        eng.auto_loop_recover = False
+        eng.strip_headers_footers = False
+        eng.normalize_faded_scans = False
+        eng.continue_on_truncation = False
+        eng.kv_i8 = "bf16"
+        eng.gdn_state_mode = "fp32"
+        eng.drop_white_patches = False
+        eng.collect_logprob_confidence = "off"
+        eng._confidence_worker = None
+        eng.image_token_id = 5
+        eng.vision_start_token_id = 3
+        eng.vision_end_token_id = 4
+        eng.video_token_id = 6
+        eng.tokenizer = _Tok()  # type: ignore[assignment]
+        eng.vocab_remap = None  # type: ignore[assignment]
+        eng._new_to_old = np.arange(vocab_n, dtype=np.int32)
+        eng._new_to_old_mx = None
+        eng._old_to_new = None
+        eng.vision_model = _StubVis()  # type: ignore[assignment]
+        eng.lm = _SeqLM(seq)  # type: ignore[assignment]
+        eng._vision_prepass = None
+        eng._build_prompt_ids = lambda nv, _inst: [1, 3] + ([5] * nv) + [4, 7]  # type: ignore[method-assign]
+        img = Image.new("RGB", (64, 64), "white")
+        res = eng.ocr_image(img, speculative="off", temperature=temperature, max_tokens=len(seq))
+        return res.raw_text, [int(t) for t in seq[:-1]]
+
+    benign_seqs = {
+        "latex": [10, 11, 12, 13, 14, 10, 11, 12, 13, 15, 10, 11, 12, 13, 16, 10, 11, 12, 13, 17, 10, 11, 12, 13, 18, eos_id],
+        "markdown": [20, 21, 20, 22, 23, 20, 21, 20, 22, 24, 20, 21, 20, 22, 25, 20, 21, 20, 22, 26, 20, 21, 20, 22, 27, eos_id],
+        "html": [28, 29, 30, 28, 23, 28, 29, 30, 28, 24, 28, 29, 30, 28, 25, 28, 29, 30, 28, 26, 28, 29, 30, 28, 27, eos_id],
+        "json": [31, 32, 33, 34, 23, 31, 32, 33, 34, 24, 31, 32, 33, 34, 25, 31, 32, 33, 34, 26, 31, 32, 33, 34, 27, eos_id],
+        "python": [35, 36, 37, 38, 23, 35, 36, 37, 38, 24, 35, 36, 37, 38, 25, 35, 36, 37, 38, 26, 35, 36, 37, 38, 27, eos_id],
+    }
+    loop_seqs = {
+        "prose_4gram": [40, 41, 42, 43, 44, 40, 41, 42, 43, 45, 40, 41, 42, 43, 46, 40, 41, 42, 43, 47, 40, 41, 42, 43, 48, eos_id],
+        "periodic_p1": [40] * 7 + [eos_id],
+        "periodic_p2": [40, 41] * 4 + [40, eos_id],
+    }
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        for temp in (0.0, 0.05):  # 0.0 -> _pick_token_gpu, 0.05 -> _pick_token
+            for name, seq in benign_seqs.items():
+                txt, ids = _run_seq(seq, temperature=temp)
+                expected = "".join(tok_map[t] for t in ids)
+                assert txt == expected, f"OvisOCR temp={temp} deflected benign {name}: {txt!r}"
+                assert " alt" not in txt
+            for name, seq in loop_seqs.items():
+                txt, _ = _run_seq(seq, temperature=temp)
+                assert " alt" in txt, f"OvisOCR temp={temp} failed to break loop {name}: {txt!r}"
+    finally:
+        mx.set_default_device(prev_dev)
+

@@ -2845,5 +2845,137 @@ def test_vocab_out_none_strips_padding_and_penalty_nan_safe_cpu(tmp_path: Path) 
     assert tok_id_nan_pen == tok.return_token_id
 
 
+def test_gpt_oss_loop_breaker_decode_fn_spares_structural_motifs_and_breaks_loops_cpu() -> None:
+    """Verify `_find_repeated_4gram_penalties` and `_sample_row_from_eval` wire `decode_fn` cleanly."""
+    from types import SimpleNamespace
+    import mlx.core as mx
+    from fast_gpt_oss.engine import FastGptOssEngine, _find_repeated_4gram_penalties
+
+    vocab_n = 64
+    eos_id = 1
+    alt_tok = 60
+    tok_map: dict[int, str] = {
+        1: "",
+        10: "\\frac",
+        11: "{",
+        12: "1",
+        13: "}{",
+        14: "2}",
+        15: "3}",
+        16: "4}",
+        20: "|",
+        21: " a ",
+        22: " b ",
+        23: "1\n",
+        24: "2\n",
+        25: "3\n",
+        28: "<td>",
+        29: "v",
+        30: "</td>",
+        31: '"k"',
+        32: '": ',
+        33: '"v',
+        34: '"',
+        35: "if ",
+        36: "x",
+        37: " == ",
+        38: "return",
+        40: "the ",
+        41: "quick ",
+        42: "brown ",
+        43: "fox",
+        44: " one ",
+        45: " two ",
+        50: "alpha",
+        51: "beta",
+        52: "gamma",
+        53: "delta",
+        54: "epsilon",
+        55: "zeta",
+        alt_tok: " alt",
+    }
+
+    class _Tok:
+        final_stop_token_ids = frozenset({eos_id})
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            _ = skip_special_tokens
+            assert isinstance(ids, list)
+            return "".join(tok_map.get(int(t), "") for t in ids)
+
+    tok = _Tok()
+    dec_fn = lambda seq: tok.decode(list(seq))
+
+    # Non-consecutive benign structural sequences (>= 2 prior hits = _REPEAT_4GRAM_MIN_HITS)
+    benign_cases = [
+        ("latex", [10, 11, 12, 13, 14, 10, 11, 12, 13, 15, 10, 11, 12], 13),
+        ("markdown", [20, 21, 20, 22, 23, 20, 21, 20, 22, 24, 20, 21, 20], 22),
+        ("html", [28, 29, 30, 28, 23, 28, 29, 30, 28, 24, 28, 29, 30], 28),
+        ("json", [31, 32, 33, 34, 23, 31, 32, 33, 34, 24, 31, 32, 33], 34),
+        ("python", [35, 36, 37, 38, 23, 35, 36, 37, 38, 24, 35, 36, 37], 38),
+    ]
+    loop_cases = [
+        ("prose_4gram", [40, 41, 42, 43, 44, 40, 41, 42, 43, 45, 40, 41, 42], 43, 5.0),
+        ("periodic_p1", [40] * 6, 40, 10.0),
+        ("periodic_p2", [40, 41] * 4, 40, 10.0),
+        ("periodic_p6", [50, 51, 52, 53, 54, 55] * 3, 50, 10.0),
+        ("periodic_p4_structural", [10, 11, 12, 13] * 3, 10, 10.0),
+    ]
+
+    for name, hist, _next_tok in benign_cases:
+        assert _find_repeated_4gram_penalties(hist, decode_fn=dec_fn) == {}, f"penalized benign {name}"
+    for name, hist, bad_tok, exp_pen in loop_cases:
+        pens = _find_repeated_4gram_penalties(hist, decode_fn=dec_fn)
+        assert pens.get(bad_tok, 0.0) == pytest.approx(exp_pen), f"missed loop {name}: {pens}"
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        eng = FastGptOssEngine.__new__(FastGptOssEngine)
+        eng.tokenizer = tok  # type: ignore[assignment]
+        eng.model = SimpleNamespace(
+            new_to_old=np.arange(vocab_n, dtype=np.int32),
+            old_to_new=np.arange(vocab_n, dtype=np.int32),
+            _cold_lm_head=None,
+        )
+
+        for name, hist, pref_tok in benign_cases:
+            lg = np.full((1, vocab_n), -20.0, dtype=np.float32)
+            lg[0, pref_tok] = 8.0
+            lg[0, alt_tok] = 5.0  # +3.0 margin < 5.0 penalty
+            pack = eng._eval_logits_for_sampling(mx.array(lg, dtype=mx.float32), temperature=0.0, top_p=1.0)
+            picked, _ = eng._sample_row_from_eval(
+                pack,
+                0,
+                grammar=None,
+                matcher=None,
+                temperature=0.0,
+                top_p=1.0,
+                rng=np.random.default_rng(0),
+                recent_ids=hist,
+            )
+            assert picked == pref_tok, f"_sample_row_from_eval penalized benign {name}"
+
+        for name, hist, bad_tok, _exp_pen in loop_cases:
+            lg = np.full((1, vocab_n), -20.0, dtype=np.float32)
+            lg[0, bad_tok] = 8.0
+            lg[0, alt_tok] = 5.0
+            pack = eng._eval_logits_for_sampling(mx.array(lg, dtype=mx.float32), temperature=0.0, top_p=1.0)
+            picked, _ = eng._sample_row_from_eval(
+                pack,
+                0,
+                grammar=None,
+                matcher=None,
+                temperature=0.0,
+                top_p=1.0,
+                rng=np.random.default_rng(0),
+                recent_ids=hist,
+            )
+            assert picked == alt_tok, f"_sample_row_from_eval missed loop {name}"
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+
 
 

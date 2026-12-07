@@ -38,6 +38,7 @@ from fast_qwen3.model import FastQwen3Model, Qwen3Config
 from fast_qwen3.mtp_drafter import verify_draft_sequence_b1
 from fast_qwen3.multimodal_batch import (
     _make_hybrid_cache,
+    _make_loop_decode_fn,
     batched_multimodal_generate,
     compute_safe_white_patch_keep_mask,
     host_phys_memory_gb,
@@ -1575,7 +1576,9 @@ class FastOvisOCREngine:
         )
 
         def _decode_tokens(tids: Sequence[int]) -> str:
-            return self.tokenizer.decode(tids, skip_special_tokens=False)
+            return self.tokenizer.decode(list(tids), skip_special_tokens=False)
+
+        _loop_decode_fn = _make_loop_decode_fn(self.tokenizer)
 
         def _pick_token(
             step_logits_1d: np.ndarray,
@@ -1596,6 +1599,7 @@ class FastOvisOCREngine:
                     min_prior_hits=4,
                     base_penalty=8.0,
                     stop_token_ids=stop_ids,
+                    decode_fn=_loop_decode_fn,
                 )
                 if pen:
                     work, argmax_idx = apply_loop_breaker_penalties_1d(work, pen, self._old_to_new)
@@ -1677,6 +1681,7 @@ class FastOvisOCREngine:
                     min_prior_hits=4,
                     base_penalty=8.0,
                     stop_token_ids=stop_ids,
+                    decode_fn=_loop_decode_fn,
                 )
                 if pen:
                     orig_top1 = int(self._new_to_old[top1_idx])

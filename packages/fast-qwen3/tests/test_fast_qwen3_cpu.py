@@ -2775,6 +2775,502 @@ def test_cold_lm_head_zero_vram_parity_dense_and_quantized_cpu(
         m_wired.close()
 
 
+def test_loop_breaker_decode_fn_spares_structural_motifs_and_catches_loops_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `decode_fn` propagation in `FastQwen3Engine` and `multimodal_batch` spares benign motifs while breaking real loops."""
+    from collections import OrderedDict
+    from types import SimpleNamespace
+    from fast_qwen3.multimodal_batch import (
+        _make_loop_decode_fn,
+        batched_multimodal_generate,
+        select_next_token_1d,
+    )
+
+    vocab_n = 64
+    eos_id = 0
+    alt_tok = 60
+    tok_map: dict[int, str] = {
+        0: "",
+        # LaTeX: \frac{1}{k}
+        10: "\\frac",
+        11: "{",
+        12: "1",
+        13: "}{",
+        14: "2}",
+        15: "3}",
+        16: "4}",
+        17: "5}",
+        18: "6}",
+        # Markdown table: | a | b |
+        20: "|",
+        21: " a ",
+        22: " b ",
+        23: "1\n",
+        24: "2\n",
+        25: "3\n",
+        26: "4\n",
+        27: "5\n",
+        # HTML table: <td>x</td><td>
+        28: "<td>",
+        29: "col",
+        30: "</td>",
+        # JSON: "key": "val"
+        31: '"key"',
+        32: '": ',
+        33: '"val',
+        34: '"',
+        # Python branches: if x == return
+        35: "if ",
+        36: "x",
+        37: " == ",
+        38: "return",
+        # Plain prose loop tokens
+        40: "the ",
+        41: "quick ",
+        42: "brown ",
+        43: "fox",
+        44: " one ",
+        45: " two ",
+        46: " three ",
+        47: " four ",
+        48: " five ",
+        # Extra tokens for p=6 cycle
+        50: "alpha ",
+        51: "beta ",
+        52: "gamma ",
+        53: "delta ",
+        54: "epsilon ",
+        55: "zeta ",
+        alt_tok: " fallback",
+    }
+
+    class _MapTokenizer:
+        vocab_size = vocab_n
+        eos_token_id = eos_id
+        stop_token_ids = frozenset({eos_id})
+
+        def decode(self, token_ids: Sequence[int], *, skip_special_tokens: bool = True) -> str:
+            _ = skip_special_tokens
+            assert isinstance(token_ids, list)
+            return "".join(tok_map.get(int(t), "") for t in token_ids)
+
+    tok = _MapTokenizer()
+    dec_fn = _make_loop_decode_fn(tok)
+    assert dec_fn is not None
+    assert dec_fn((10, 11, 12, 13)) == "\\frac{1}{"
+
+    # Non-consecutive benign structural sequences (5 prior hits >= min_prior_hits=4)
+    benign_cases: list[tuple[str, list[int], int]] = [
+        (
+            "latex_frac",
+            [10, 11, 12, 13, 14, 10, 11, 12, 13, 15, 10, 11, 12, 13, 16, 10, 11, 12, 13, 17, 10, 11, 12],
+            13,
+        ),
+        (
+            "markdown_table",
+            [20, 21, 20, 22, 23, 20, 21, 20, 22, 24, 20, 21, 20, 22, 25, 20, 21, 20, 22, 26, 20, 21, 20],
+            22,
+        ),
+        (
+            "html_table",
+            [28, 29, 30, 28, 23, 28, 29, 30, 28, 24, 28, 29, 30, 28, 25, 28, 29, 30, 28, 26, 28, 29, 30],
+            28,
+        ),
+        (
+            "json_pairs",
+            [31, 32, 33, 34, 23, 31, 32, 33, 34, 24, 31, 32, 33, 34, 25, 31, 32, 33, 34, 26, 31, 32, 33],
+            34,
+        ),
+        (
+            "python_if",
+            [35, 36, 37, 38, 23, 35, 36, 37, 38, 24, 35, 36, 37, 38, 25, 35, 36, 37, 38, 26, 35, 36, 37],
+            38,
+        ),
+    ]
+
+    # Genuine loops: non-consecutive prose 4-gram + exact consecutive periodic p=1, p=2, p=6 (and consecutive LaTeX p=4)
+    loop_cases: list[tuple[str, list[int], int]] = [
+        (
+            "prose_4gram",
+            [40, 41, 42, 43, 44, 40, 41, 42, 43, 45, 40, 41, 42, 43, 46, 40, 41, 42, 43, 47, 40, 41, 42],
+            43,
+        ),
+        ("periodic_p1", [40] * 6, 40),
+        ("periodic_p2", [40, 41] * 4, 40),
+        ("periodic_p6", [50, 51, 52, 53, 54, 55] * 3, 50),
+        ("periodic_p4_even_structural", [10, 11, 12, 13] * 3, 10),
+    ]
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        # 1. FastQwen3Engine._select_next_token_with_meta + _select_tokens_from_hidden (greedy & GPU top-K)
+        cur_logits = [np.zeros((1, vocab_n), dtype=np.float32)]
+
+        class _ProjModel:
+            vocab_remap = None
+            has_full_vocab_fallback = False
+            cfg = SimpleNamespace(vocab_size=vocab_n, hidden_size=4, is_moe=False)
+
+            def __init__(self) -> None:
+                self.vocab_n = vocab_n
+
+            def project_logits(self, h: mx.array, full_vocab: bool = False) -> mx.array:
+                _ = full_vocab
+                return mx.array(cur_logits[0][:, None, :], dtype=mx.float32)
+
+        eng = FastQwen3Engine.__new__(FastQwen3Engine)
+        eng.tokenizer = tok  # type: ignore[assignment]
+        eng.model = _ProjModel()  # type: ignore[assignment]
+        eng._new_to_old = np.arange(vocab_n, dtype=np.int32)
+        eng._new_to_old_mx = None
+
+        h_dummy = mx.zeros((1, 4), dtype=mx.float32)
+        for name, hist, pref_tok in benign_cases:
+            lg = np.full((vocab_n,), -20.0, dtype=np.float32)
+            lg[pref_tok] = 20.0
+            lg[alt_tok] = 17.0  # margin +3.0 < 8.0 penalty -> only wins if 0 penalty
+            cur_logits[0] = lg[None, :]
+
+            t_meta, _, _ = eng._select_next_token_with_meta(
+                lg,
+                full_hidden_1d=None,
+                matcher=None,
+                gram=None,
+                recent_tokens=hist,
+                temperature=0.0,
+                repeat_penalty=True,
+                collect_telemetry=False,
+            )
+            assert t_meta == pref_tok, f"meta penalized benign {name}"
+
+            t_hid_g, _, _ = eng._select_tokens_from_hidden(
+                h_dummy,
+                [0],
+                1,
+                matchers=[None],
+                grammars=[None],
+                recent_tokens_by_row=[hist],
+                rngs=[np.random.default_rng(0)],
+                temperature=0.0,
+                top_p=1.0,
+                repeat_penalty=True,
+                collect_telemetry=False,
+            )
+            assert t_hid_g[0] == pref_tok, f"hidden greedy penalized benign {name}"
+
+            t_hid_s, _, _ = eng._select_tokens_from_hidden(
+                h_dummy,
+                [0],
+                1,
+                matchers=[None],
+                grammars=[None],
+                recent_tokens_by_row=[hist],
+                rngs=[np.random.default_rng(0)],
+                temperature=0.05,
+                top_p=0.95,
+                repeat_penalty=True,
+                collect_telemetry=False,
+            )
+            assert t_hid_s[0] == pref_tok, f"hidden top-k penalized benign {name}"
+
+            t_mm, _ = select_next_token_1d(
+                lg,
+                lm=eng.model,
+                new_to_old=eng._new_to_old,
+                old_to_new=None,
+                stop_token_ids=tok.stop_token_ids,
+                vocab_size=vocab_n,
+                full_hidden_1d=None,
+                matcher=None,
+                gram=None,
+                table_gram=None,
+                recent_tokens=hist,
+                temperature=0.0,
+                repeat_penalty=True,
+                decode_fn=dec_fn,
+            )
+            assert t_mm == pref_tok, f"select_next_token_1d penalized benign {name}"
+
+        for name, hist, bad_tok in loop_cases:
+            lg = np.full((vocab_n,), -20.0, dtype=np.float32)
+            lg[bad_tok] = 20.0
+            lg[alt_tok] = 17.0
+            cur_logits[0] = lg[None, :]
+
+            t_meta, _, _ = eng._select_next_token_with_meta(
+                lg,
+                full_hidden_1d=None,
+                matcher=None,
+                gram=None,
+                recent_tokens=hist,
+                temperature=0.0,
+                repeat_penalty=True,
+                collect_telemetry=False,
+            )
+            assert t_meta == alt_tok, f"meta missed loop {name}"
+
+            t_hid_g, _, _ = eng._select_tokens_from_hidden(
+                h_dummy,
+                [0],
+                1,
+                matchers=[None],
+                grammars=[None],
+                recent_tokens_by_row=[hist],
+                rngs=[np.random.default_rng(0)],
+                temperature=0.0,
+                top_p=1.0,
+                repeat_penalty=True,
+                collect_telemetry=False,
+            )
+            assert t_hid_g[0] == alt_tok, f"hidden greedy missed loop {name}"
+
+            t_hid_s, _, _ = eng._select_tokens_from_hidden(
+                h_dummy,
+                [0],
+                1,
+                matchers=[None],
+                grammars=[None],
+                recent_tokens_by_row=[hist],
+                rngs=[np.random.default_rng(0)],
+                temperature=0.05,
+                top_p=0.95,
+                repeat_penalty=True,
+                collect_telemetry=False,
+            )
+            assert t_hid_s[0] == alt_tok, f"hidden top-k missed loop {name}"
+
+            t_mm, _ = select_next_token_1d(
+                lg,
+                lm=eng.model,
+                new_to_old=eng._new_to_old,
+                old_to_new=None,
+                stop_token_ids=tok.stop_token_ids,
+                vocab_size=vocab_n,
+                full_hidden_1d=None,
+                matcher=None,
+                gram=None,
+                table_gram=None,
+                recent_tokens=hist,
+                temperature=0.0,
+                repeat_penalty=True,
+                decode_fn=dec_fn,
+            )
+            assert t_mm == alt_tok, f"select_next_token_1d missed loop {name}"
+
+        # 2. End-to-end batched_multimodal_generate(repeat_penalty=True, detect_loops=False)
+        # verifies loop_decode_fn is constructed even when detect_loops=False.
+        latex_seq = [10, 11, 12, 13, 14, 10, 11, 12, 13, 15, 10, 11, 12, 13, 16, 10, 11, 12, 13, 17, 10, 11, 12, 13, 18, eos_id]
+        prose_seq = [40, 41, 42, 43, 44, 40, 41, 42, 43, 45, 40, 41, 42, 43, 46, 40, 41, 42, 43, 47, 40, 41, 42, 43, 48, eos_id]
+
+        class _MiniMMLM:
+            vocab_remap = None
+            has_full_vocab_fallback = False
+            cfg = SimpleNamespace(
+                vocab_size=vocab_n,
+                hidden_size=4,
+                rot_dims=4,
+                rope_theta=10000.0,
+                mrope_section=(1, 1, 0),
+                num_hidden_layers=1,
+                layer_types=["full_attention"],
+            )
+
+            def __init__(self) -> None:
+                self._seqs = [latex_seq, prose_seq]
+                self._step = [0, 0]
+
+            def make_cache(self, *, kv_step: int = 256, kv_i8: Any = False, batch_size: int = 1, **_kw: Any) -> list[Any]:
+                return [SimpleNamespace(offset=0, batch_size=batch_size, kv_i8=kv_i8)]
+
+            def embed_tokens(self, ids: mx.array) -> mx.array:
+                b, s = int(ids.shape[0]), int(ids.shape[1])
+                return mx.zeros((b, s, 4), dtype=mx.bfloat16)
+
+            def precompute_rope_trig(self, pos_mx: mx.array) -> tuple[mx.array, mx.array]:
+                sh = (int(pos_mx.shape[0]), 1, int(pos_mx.shape[1]), 4)
+                return mx.ones(sh, dtype=mx.bfloat16), mx.zeros(sh, dtype=mx.bfloat16)
+
+            def forward_hidden(self, input_ids: mx.array | None, cache: Any, inputs_embeds: mx.array | None = None, **_kw: Any) -> mx.array:
+                ref = inputs_embeds if inputs_embeds is not None else input_ids
+                assert ref is not None
+                b, s = int(ref.shape[0]), int(ref.shape[1])
+                if s > 1:
+                    self._step = [0, 0]
+                out = np.zeros((b, s, 4), dtype=np.float32)
+                for row_i in range(b):
+                    out[row_i, -1, 0] = float(row_i)
+                return mx.array(out, dtype=mx.bfloat16)
+
+            def project_logits(self, h: mx.array, full_vocab: bool = False) -> mx.array:
+                _ = full_vocab
+                h_np = np.asarray(h.astype(mx.float32))
+                b = h_np.shape[0]
+                lg = np.full((b, 1, vocab_n), -20.0, dtype=np.float32)
+                for r in range(b):
+                    seq = self._seqs[r]
+                    st = self._step[r]
+                    self._step[r] += 1
+                    nxt = seq[st] if st < len(seq) else eos_id
+                    lg[r, 0, nxt] = 20.0
+                    lg[r, 0, alt_tok] = 17.0
+                return mx.array(lg, dtype=mx.float32)
+
+        mm_res, _ = batched_multimodal_generate(
+            lm=_MiniMMLM(),
+            vision_model=None,
+            tokenizer=tok,
+            images_per_item=[None, None],
+            prompt_builder=lambda i, _vc: ([1, 2 + i], []),
+            image_token_id=63,
+            new_to_old=np.arange(vocab_n, dtype=np.int32),
+            old_to_new=None,
+            grammars=[None, None],
+            rolling=False,
+            max_tokens=30,
+            temperature=0.0,
+            repeat_penalty=True,
+            batch_size=2,
+            kv_step=64,
+            compact_active=False,
+            stop_ids=tok.stop_token_ids,
+            pad_token_id=eos_id,
+            detect_loops=False,
+        )
+        # Item 0 (LaTeX \frac{1}{k}): spared completely
+        assert mm_res[0].generated_ids == latex_seq[:-1]
+        # Item 1 (prose 4-gram repeat): 5th occurrence of token 43 is deflected to alt_tok
+        assert mm_res[1].generated_ids[23] == alt_tok
+
+        # 3. FastQwen3Engine._decode_single MTP speculative path (`pen_near` + `d_pen` call sites)
+        from fast_qwen3.model import GrowingKVCache
+
+        class _MtpStubKV(GrowingKVCache):
+            def __init__(self) -> None:
+                super().__init__(step=64)
+
+            def rewind_to(self, off: int) -> None:
+                self.offset = int(off)
+
+        class _MtpStubDrafter:
+            def __init__(self) -> None:
+                self.single_step_evals = 0
+
+            def make_cache(self) -> _MtpStubKV:
+                return _MtpStubKV()
+
+            def forward_hidden(self, tok_mx: mx.array, _prev_h: mx.array, _model: Any, cache: _MtpStubKV) -> mx.array:
+                b, s = int(tok_mx.shape[0]), int(tok_mx.shape[1])
+                start = int(cache.offset)
+                cache.offset = start + s
+                out = np.zeros((b, s, 4), dtype=np.float32)
+                for j in range(s):
+                    # Seed advances offset by prompt_len-1=3, so step 0 drafts seq[1] at offset 4 -> pos+1=5
+                    out[0, j, 0] = float(start + j + 2)
+                return mx.array(out, dtype=mx.float32)
+
+        class _MtpSeqModel:
+            vocab_remap = None
+            has_full_vocab_fallback = False
+            cfg = SimpleNamespace(
+                vocab_size=vocab_n,
+                hidden_size=4,
+                is_moe=False,
+                linear_conv_kernel_dim=4,
+                num_hidden_layers=1,
+                layer_types=["full_attention"],
+            )
+
+            def __init__(self, seq: list[int]) -> None:
+                self.vocab_n = vocab_n
+                self._seq = seq
+
+            def make_cache(self, **_kw: Any) -> list[Any]:
+                return [_MtpStubKV()]
+
+            def forward_hidden(self, ids: mx.array, cache: list[Any], **_kw: Any) -> mx.array:
+                b, s = int(ids.shape[0]), int(ids.shape[1])
+                start = int(cache[0].offset)
+                cache[0].offset = start + s
+                out = np.zeros((b, s, 4), dtype=np.float32)
+                for j in range(s):
+                    out[0, j, 0] = float(start + j + 1)
+                return mx.array(out, dtype=mx.float32)
+
+            def project_logits(self, h: mx.array, full_vocab: bool = False) -> mx.array:
+                _ = full_vocab
+                h_np = np.asarray(h.astype(mx.float32))
+                b, s, _ = h_np.shape
+                lg = np.full((b, s, vocab_n), -20.0, dtype=np.float32)
+                for j in range(s):
+                    pos = int(round(float(h_np[0, j, 0]))) - 4  # prompt_len=4
+                    nxt = self._seq[pos] if 0 <= pos < len(self._seq) else eos_id
+                    lg[0, j, nxt] = 20.0
+                    lg[0, j, alt_tok] = 17.0
+                return mx.array(lg, dtype=mx.float32)
+
+        # Align sequences with +3 prefix tokens so step 4 lands directly on `(a, b, c)` after 3 prior hits
+        # (`pen_near` at min_prior_hits=3) and step 5 lands after 4 prior hits (`d_pen` at min_prior_hits=4).
+        import fast_qwen3.engine as q3_eng_mod
+
+        orig_lb = q3_eng_mod.compute_loop_breaker_penalties
+        mtp_calls: list[tuple[int, bool]] = []
+
+        def _spy_lb(*args: Any, **kwargs: Any) -> dict[int, float]:
+            mtp_calls.append((int(kwargs.get("min_prior_hits", 4)), callable(kwargs.get("decode_fn"))))
+            return orig_lb(*args, **kwargs)
+
+        monkeypatch.setattr(q3_eng_mod, "compute_loop_breaker_penalties", _spy_lb)
+        latex_mtp_seq = [1, 2, 3] + latex_seq
+        prose_mtp_seq = [1, 2, 3] + prose_seq
+        for label, seq, expect_alt in (
+            ("latex_mtp", latex_mtp_seq, False),
+            ("prose_mtp", prose_mtp_seq, True),
+        ):
+            mtp_calls.clear()
+            eng_mtp = FastQwen3Engine.__new__(FastQwen3Engine)
+            eng_mtp.tokenizer = tok  # type: ignore[assignment]
+            eng_mtp.model = _MtpSeqModel(seq)  # type: ignore[assignment]
+            drafter_stub = _MtpStubDrafter()
+            eng_mtp.mtp_drafter = drafter_stub  # type: ignore[assignment]
+            eng_mtp._new_to_old = np.arange(vocab_n, dtype=np.int32)
+            eng_mtp._new_to_old_mx = None
+            eng_mtp.kv_i8_mode = "bf16"
+            eng_mtp.kv_sketch_k = None
+            eng_mtp.prefill_chunk_size = 512
+            eng_mtp._is_apple10 = False
+            eng_mtp._is_low_ram = False
+            eng_mtp._resolve_kv_i8 = lambda *_a, **_kw: "bf16"  # type: ignore[method-assign]
+            eng_mtp.prefix_tree = None
+            eng_mtp._prefix_cache = OrderedDict()
+            eng_mtp.max_prefix_cache_entries = 0
+            item = eng_mtp._decode_single(
+                [1, 2, 3, 4],
+                prefix_snap=None,
+                suffix_ids=[1, 2, 3, 4],
+                gram=None,
+                schema_obj=None,
+                max_tokens=len(seq),
+                temperature=0.0,
+                top_p=1.0,
+                seed=0,
+                thinking_budget=0,
+                speculative=True,
+                collect_telemetry=False,
+            )
+            assert mtp_calls and all(has_dec for _, has_dec in mtp_calls)
+            assert any(mh == 3 for mh, _ in mtp_calls), f"{label} did not hit pen_near"
+            if expect_alt:
+                assert any(mh == 4 for mh, _ in mtp_calls), f"{label} did not enter d_pen loop"
+                assert alt_tok in item.token_ids, f"MTP path missed loop {label}"
+            else:
+                assert item.token_ids == seq[:-1], f"MTP path deflected benign {label}"
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+
 
 
 
