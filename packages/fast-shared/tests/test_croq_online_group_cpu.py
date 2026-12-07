@@ -867,3 +867,15 @@ def test_p1_p2_edge_cases_atomicity_validation_and_multi_tag_groups_cpu() -> Non
     with pytest.raises(ValueError, match="l2_reg"):
         solve_pinball_regression_mm(np.ones((5, 1)), np.ones(5), 0.9, l2_reg=-1.0)
 
+
+def test_fast_shared_top_level_croq_export_parity_cpu() -> None:
+    """Every public croq symbol is re-exported cleanly at top-level fast_shared without scipy/MLX."""
+    import fast_shared
+    import fast_shared.croq as croq_mod
+
+    missing = set(croq_mod.__all__) - set(fast_shared.__all__)
+    assert not missing, f"croq symbols missing from fast_shared.__all__: {sorted(missing)}"
+    for name in croq_mod.__all__:
+        assert getattr(fast_shared, name) is getattr(croq_mod, name)
+
+
