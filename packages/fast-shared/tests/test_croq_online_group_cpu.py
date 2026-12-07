@@ -596,3 +596,274 @@ def test_fewshot_router_opt_in_online_and_group_conformal_roundtrip_cpu() -> Non
     assert len(dtaci_decs) == 8
     fb_dtaci = r_dtaci_only.observe_feedback(X_shift[:8], y_shift[:8])
     assert fb_dtaci["n_updated"] == 8 and fb_dtaci["step"] == 8
+
+
+# ---------------------------------------------------------------------------
+# 7. P0/P1/P2 Regression Coverage: Minority Hard Subgroups, raps_det, & Guards
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("p_hard", [0.05, 0.10])
+def test_minority_hard_subgroup_coverage_and_mvp_patching_cpu(p_hard: float) -> None:
+    """Verify P0-1 fix: minority 5% and 10% hard subgroups reach target `1 - alpha` and MVP patches fire."""
+    rng = np.random.default_rng(202607 + int(round(p_hard * 100)))
+    n_cls = 10
+    labels = [f"cls_{i}" for i in range(n_cls)]
+    alpha = 0.05
+    target = 1.0 - alpha
+
+    def _gen(n_easy: int, n_hard: int) -> tuple[np.ndarray, list[str], list[str]]:
+        ye = rng.integers(0, n_cls, size=n_easy)
+        le = rng.normal(0.0, 0.8, size=(n_easy, n_cls))
+        le[np.arange(n_easy), ye] += 4.5
+        yh = rng.integers(0, n_cls, size=n_hard)
+        lh = rng.normal(0.0, 1.0, size=(n_hard, n_cls))
+        lh[np.arange(n_hard), yh] += 0.8
+        probs = np.concatenate([_softmax(le), _softmax(lh)], axis=0)
+        y = [labels[int(i)] for i in ye] + [labels[int(i)] for i in yh]
+        g = ["easy"] * n_easy + ["hard"] * n_hard
+        return probs, y, g
+
+    n_cal = 2000
+    n_hard_cal = int(round(n_cal * p_hard))
+    cal_p, cal_y, cal_g = _gen(n_cal - n_hard_cal, n_hard_cal)
+    ev_p, ev_y, ev_g = _gen(1000, 400)
+
+    static_r = ConformalGrammarRouter(labels, alpha=alpha, score_mode="lac", max_lock_k=4).fit(cal_p, cal_y)
+    static_decs = static_r.route_batch(ev_p)
+    hard_idxs = [i for i, g in enumerate(ev_g) if g == "hard"]
+    static_hard_cov = sum(1 for i in hard_idxs if ev_y[i] in static_decs[i].allowed_set) / float(len(hard_idxs))
+    assert static_hard_cov < 0.70, f"Expected static pooled CROQ to under-cover minority hard group, got {static_hard_cov:.3f}"
+
+    # Both default batch_gcp and batch_mvp hit target 1 - alpha on the minority hard subgroup
+    # (in-sample exact ~0.95 and held-out within finite-sample tolerance of the subgroup oracle).
+    cal_smat = compute_smooth_score_matrix(cal_p, score_mode="lac")
+    y_cal_idx = np.array([static_r._label_to_idx[y] for y in cal_y], dtype=np.int64)
+    cal_true_s = cal_smat[np.arange(len(cal_y)), y_cal_idx]
+    h_cal_mask = np.array([g == "hard" for g in cal_g])
+
+    for mode in ("batch_gcp", "batch_mvp"):
+        r = BatchGroupConformalRouter(static_r, mode=mode, min_group_size=10).fit_groups(cal_p, cal_y, cal_g)  # type: ignore[arg-type]
+        q_hard_cal = r.effective_q_hat("hard", space="smooth")
+        cal_hard_cov = float(np.mean(cal_true_s[h_cal_mask] <= q_hard_cal + 1e-12))
+        assert cal_hard_cov >= target - 0.01, f"p_hard={p_hard} mode={mode}: cal_hard_cov={cal_hard_cov:.4f}"
+
+        ev = r.evaluate_groups(ev_p, ev_y, ev_g)
+        hard_cov = ev["per_group"]["hard"]["coverage"]
+        easy_cov = ev["per_group"]["easy"]["coverage"]
+        assert hard_cov >= target - 0.04, f"p_hard={p_hard} mode={mode}: hard_cov={hard_cov:.4f} < {target - 0.04:.4f}"
+        assert easy_cov >= target - 0.025, f"p_hard={p_hard} mode={mode}: easy_cov={easy_cov:.4f} < {target - 0.025:.4f}"
+
+    # Under explicit stronger L2 shrinkage, BatchMVP MUST actively emit mvp_patches_ (not drop them at s_hi)
+    # and lift minority hard subgroup coverage dramatically above regularized BatchGCP.
+    r_gcp_reg = BatchGroupConformalRouter(
+        static_r, mode="batch_gcp", min_group_size=10, l2_reg=0.07
+    ).fit_groups(cal_p, cal_y, cal_g)
+    r_mvp_reg = BatchGroupConformalRouter(
+        static_r, mode="batch_mvp", min_group_size=10, l2_reg=0.07
+    ).fit_groups(cal_p, cal_y, cal_g)
+    assert len(r_mvp_reg.mvp_patches_) >= 1, "Expected BatchMVP to apply subgroup patches instead of clipping at s_hi"
+    cov_gcp_reg = r_gcp_reg.evaluate_groups(ev_p, ev_y, ev_g)["per_group"]["hard"]["coverage"]
+    cov_mvp_reg = r_mvp_reg.evaluate_groups(ev_p, ev_y, ev_g)["per_group"]["hard"]["coverage"]
+    assert cov_mvp_reg > cov_gcp_reg + 0.15
+    assert cov_mvp_reg >= 0.85
+
+
+def test_raps_det_end_to_end_online_group_and_fewshot_cpu() -> None:
+    """Verify `raps_det` mode end-to-end across BatchGCP, BatchMVP, OnlineConformalController, and FewShotPrototypeRouter."""
+    rng = np.random.default_rng(909)
+    n_cls = 10
+    dim = 48
+    cats = [f"raps_{i}" for i in range(n_cls)]
+    centers = _unit_rows(rng.normal(size=(n_cls, dim)).astype(np.float32))
+
+    def _sample(n_per_cls: int, noise: float) -> tuple[np.ndarray, list[str]]:
+        vs, ls = [], []
+        for ci, c in enumerate(cats):
+            vs.append(_unit_rows(centers[ci][None, :] + rng.normal(scale=noise, size=(n_per_cls, dim)).astype(np.float32)))
+            ls.extend([c] * n_per_cls)
+        return np.concatenate(vs, axis=0), ls
+
+    X_sup, y_sup = _sample(12, 0.08)
+    X_dev_a, y_dev_a = _sample(12, 0.08)
+    X_dev_b, y_dev_b = _sample(12, 0.24)
+    X_dev = np.concatenate([X_dev_a, X_dev_b], axis=0)
+    y_dev = y_dev_a + y_dev_b
+    g_dev = ["clean"] * len(y_dev_a) + ["hard"] * len(y_dev_b)
+
+    X_test, y_test = _sample(8, 0.22)
+    g_test = ["hard"] * len(y_test)
+
+    for gmode in ("batch_gcp", "batch_mvp"):
+        fsr = FewShotPrototypeRouter(
+            mrl_dim=dim,
+            use_int8=True,
+            covariance_mode="diag",
+            croq_alpha=0.10,
+            croq_score_mode="raps_det",
+            k_reg=3,
+            lam=0.05,
+            enable_hygiene=False,
+            online_conformal=OnlineConformalConfig(alpha=0.10, mode="conformal_pid"),
+            group_conformal_mode=gmode,  # type: ignore[arg-type]
+            min_group_cal_size=10,
+        ).fit(X_sup, y_sup, dev_embeddings=X_dev, dev_labels=y_dev, dev_groups=g_dev)
+
+        assert fsr.croq_router_ is not None and fsr.croq_router_.score_mode == "raps_det"
+        assert fsr.group_croq_router_ is not None and fsr.group_croq_router_.score_mode == "raps_det"
+        decs = fsr.predict_croq(X_test, groups=g_test)
+        assert len(decs) == len(y_test)
+        assert all(math.isfinite(d.q_hat) or math.isinf(d.q_hat) for d in decs if d.q_hat is not None)
+        fb = fsr.observe_feedback(X_test[:10], y_test[:10], groups=g_test[:10])
+        assert fb["n_updated"] == 10 and fb["step"] == 10
+
+
+def test_p1_p2_edge_cases_atomicity_validation_and_multi_tag_groups_cpu() -> None:
+    """Regression tests for P1-1..P1-5 and P2 polish items."""
+    rng = np.random.default_rng(31415)
+    n_cls = 6
+    dim = 32
+    cats = [f"lbl_{i}" for i in range(n_cls)]
+    centers = _unit_rows(rng.normal(size=(n_cls, dim)).astype(np.float32))
+
+    def _sample(n_per_cls: int, noise: float) -> tuple[np.ndarray, list[str]]:
+        vs, ls = [], []
+        for ci, c in enumerate(cats):
+            vs.append(_unit_rows(centers[ci][None, :] + rng.normal(scale=noise, size=(n_per_cls, dim)).astype(np.float32)))
+            ls.extend([c] * n_per_cls)
+        return np.concatenate(vs, axis=0), ls
+
+    X_sup, y_sup = _sample(10, 0.08)
+    X_dev, y_dev = _sample(15, 0.14)
+    g_dev = ["grp_a" if i % 2 == 0 else "grp_b" for i in range(len(y_dev))]
+
+    # [P1-5] Mismatched alpha in constructor raises ValueError in both BatchGroupConformalRouter and FewShotPrototypeRouter.
+    base_croq = ConformalGrammarRouter(cats, alpha=0.05, score_mode="lac", q_hat=0.5)
+    with pytest.raises(ValueError, match="online_config.alpha"):
+        BatchGroupConformalRouter(base_croq, online_config=OnlineConformalConfig(alpha=0.10))
+    with pytest.raises(ValueError, match="online_conformal.alpha"):
+        FewShotPrototypeRouter(croq_alpha=0.05, online_conformal=OnlineConformalConfig(alpha=0.10))
+
+    # [P1-5] calibrate(..., croq_alpha=...) cleanly aligns online_controller_ & group_croq_router_ alpha.
+    fsr = FewShotPrototypeRouter(
+        mrl_dim=dim,
+        use_int8=True,
+        covariance_mode="diag",
+        croq_alpha=0.05,
+        croq_score_mode="lac",
+        enable_hygiene=False,
+        online_conformal=OnlineConformalConfig(alpha=0.05, mode="conformal_pid"),
+        group_conformal_mode="batch_gcp",
+        min_group_cal_size=10,
+    ).fit(X_sup, y_sup)
+    fsr.calibrate(X_dev, y_dev, dev_groups=g_dev, croq_alpha=0.12)
+    assert fsr.croq_router_ is not None and fsr.croq_router_.alpha == pytest.approx(0.12)
+    assert fsr.group_croq_router_ is not None and fsr.group_croq_router_.alpha == pytest.approx(0.12)
+    assert fsr.online_controller_ is not None and fsr.online_controller_.config.alpha == pytest.approx(0.12)
+
+    # [P1-1] Empty observe_feedback under group_conformal_mode != "none" returns effective_q_hat(space="raw")!
+    expected_q = fsr.group_croq_router_.effective_q_hat(space="raw")
+    fb_empty_txt = fsr.observe_feedback(texts=[], true_labels=[])
+    fb_empty_emb = fsr.observe_feedback(np.empty((0, dim), dtype=np.float32), [])
+    assert fb_empty_txt["q_hat"] == pytest.approx(expected_q, abs=1e-12)
+    assert fb_empty_emb["q_hat"] == pytest.approx(expected_q, abs=1e-12)
+    assert fb_empty_txt["n_updated"] == 0 and fb_empty_emb["n_updated"] == 0
+
+    # [P1-3] Atomicity on unknown feedback label: batch [valid, unknown] leaves online state completely unchanged!
+    step_pre = fsr.online_controller_.step
+    q_pre = fsr.online_controller_.predict_threshold()
+    alpha_pre = fsr.online_controller_.alpha_eff
+    with pytest.raises(KeyError, match="Unknown feedback label"):
+        fsr.observe_feedback(X_dev[:2], [y_dev[0], "bogus_label"], groups=["grp_a", "grp_b"])
+    assert fsr.online_controller_.step == step_pre
+    assert fsr.online_controller_.predict_threshold() == pytest.approx(q_pre, abs=1e-12)
+    assert fsr.online_controller_.alpha_eff == pytest.approx(alpha_pre, abs=1e-12)
+
+    # [P1-4] Passing single str or bytes as batch groups raises TypeError everywhere.
+    for bad_grp in ("grp_a", b"grp_a"):
+        with pytest.raises(TypeError, match="dev_groups"):
+            fsr.calibrate(X_dev[:5], y_dev[:5], dev_groups=bad_grp)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="groups"):
+            fsr.predict_croq(X_dev[:5], groups=bad_grp)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="groups"):
+            fsr.observe_feedback(X_dev[:5], y_dev[:5], groups=bad_grp)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="cal_groups"):
+            BatchGroupConformalRouter(base_croq).fit_groups(np.full((5, n_cls), 1.0 / n_cls), [0] * 5, bad_grp)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="groups"):
+            fsr.group_croq_router_.route_batch(np.full((5, n_cls), 1.0 / n_cls), groups=bad_grp)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="groups"):
+            fsr.group_croq_router_.evaluate_groups(np.full((5, n_cls), 1.0 / n_cls), [0] * 5, bad_grp)  # type: ignore[arg-type]
+
+    # [P1-2] conformal_pid with k_i == 0.0 never saturates to +-inf even after 100 consecutive misses.
+    cal_s = np.linspace(0.05, 0.95, 100)
+    ctrl_ki0 = OnlineConformalController(
+        OnlineConformalConfig(alpha=0.10, mode="conformal_pid", k_i=0.0, k_d=0.0, rho=0.99)
+    ).fit_initial(cal_s)
+    for _ in range(100):
+        ctrl_ki0.update(10.0)  # consecutive misses push err_sum / h_t >> 0.99
+    assert ctrl_ki0.alpha_eff == pytest.approx(0.10, abs=1e-12)
+    assert math.isfinite(ctrl_ki0.predict_threshold())
+
+    # [P2] Unseen test-time groups fall back cleanly to intercept; overlapping multi-tag groups work end-to-end.
+    unseen_decs = fsr.predict_croq(X_dev[:4], groups=["never_seen_group"] * 4)
+    assert len(unseen_decs) == 4
+    expected_intercept_q = fsr.group_croq_router_.effective_q_hat(group_id=None, space="raw")
+    assert all(d.q_hat == pytest.approx(expected_intercept_q, abs=1e-12) for d in unseen_decs)
+
+    multi_tags = [
+        ("domain_a", "long") if i % 3 == 0 else (("domain_b", "short") if i % 3 == 1 else ("domain_a", "short"))
+        for i in range(len(y_dev))
+    ]
+    fsr_multi = FewShotPrototypeRouter(
+        mrl_dim=dim, use_int8=True, covariance_mode="diag", croq_alpha=0.10,
+        enable_hygiene=False, group_conformal_mode="batch_mvp", min_group_cal_size=10,
+    ).fit(X_sup, y_sup, dev_embeddings=X_dev, dev_labels=y_dev, dev_groups=multi_tags)
+    assert fsr_multi.group_croq_router_ is not None
+    assert {"domain_a", "domain_b", "long", "short"} <= set(fsr_multi.group_croq_router_.group_names_)
+    multi_decs = fsr_multi.predict_croq(X_dev[:6], groups=multi_tags[:6])
+    assert len(multi_decs) == 6
+
+    # [P2] evaluate_groups([], [], []) matches ConformalGrammarRouter.evaluate([], []) keys cleanly.
+    empty_ev = fsr.group_croq_router_.evaluate_groups([], [], [])
+    assert empty_ev["n"] == 0
+    assert empty_ev["singleton_rate"] == 0.0 and empty_ev["compact_rate"] == 0.0 and empty_ev["open_fallback_rate"] == 0.0
+    assert empty_ev["worst_group_violation"] == 0.0 and empty_ev["per_group"] == {}
+
+    # [P2] route_with_croq mixed [float, None] overrides apply override selectively without mutating base router.
+    probs_pair = np.array(
+        [[0.55, 0.30, 0.05, 0.04, 0.03, 0.03], [0.55, 0.30, 0.05, 0.04, 0.03, 0.03]],
+        dtype=np.float64,
+    )
+    mixed_decs = route_with_croq(probs_pair, base_croq, q_hat_overrides=[0.75, None])
+    assert mixed_decs[0].set_size == 2 and mixed_decs[0].q_hat == pytest.approx(0.75)
+    assert mixed_decs[1].set_size == 1 and mixed_decs[1].q_hat == pytest.approx(0.50)
+
+    # [P2] window_size < 16 cal-drop, ultra-small alpha < 0.005, and hyperparameter validation.
+    win_small = _FastWeightedScoreWindow(rho=0.5, window_size=8, use_recency=True)
+    win_small.init_from_cal(np.linspace(0.0, 1.0, 20))
+    for _ in range(30):
+        win_small.push(0.5)
+    assert win_small._cal_active is False
+
+    logits_big = rng.normal(0.0, 1.0, size=(500, n_cls))
+    y_big = rng.integers(0, n_cls, size=500)
+    logits_big[np.arange(500), y_big] += 3.5
+    p_big = _softmax(logits_big)
+    r_tiny_alpha = BatchGroupConformalRouter(cats, alpha=0.002, score_mode="lac", mode="batch_mvp").fit_groups(
+        p_big, y_big.tolist(), ["g0" if i < 250 else "g1" for i in range(500)]
+    )
+    assert r_tiny_alpha.theta_ is not None and np.all(np.isfinite(r_tiny_alpha.theta_))
+
+    with pytest.raises(ValueError, match="l2_reg"):
+        BatchGroupConformalRouter(base_croq, l2_reg=-0.1)
+    with pytest.raises(ValueError, match="mvp_step_damp"):
+        BatchGroupConformalRouter(base_croq, mvp_step_damp=0.0)
+    with pytest.raises(ValueError, match="mvp_max_rounds"):
+        BatchGroupConformalRouter(base_croq, mvp_max_rounds=-1)
+    with pytest.raises(ValueError, match="mvp_n_bins"):
+        BatchGroupConformalRouter(base_croq, mvp_n_bins=-2)
+    with pytest.raises(ValueError, match="mvp_tol"):
+        BatchGroupConformalRouter(base_croq, mvp_tol=-0.01)
+    with pytest.raises(ValueError, match="l2_reg"):
+        solve_pinball_regression_mm(np.ones((5, 1)), np.ones(5), 0.9, l2_reg=-1.0)
+

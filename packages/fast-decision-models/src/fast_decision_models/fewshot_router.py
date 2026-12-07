@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import re
 from typing import Any, Literal
@@ -598,6 +598,12 @@ class FewShotPrototypeRouter:
             raise ValueError(f"cov_shrinkage must lie in [0, 1], got {cov_shrinkage!r}")
         if int(max_union_k) < 1:
             raise ValueError(f"max_union_k must be >= 1, got {max_union_k!r}")
+        if (
+            isinstance(croq_alpha, bool)
+            or not math.isfinite(float(croq_alpha))
+            or not (0.0 < float(croq_alpha) < 1.0)
+        ):
+            raise ValueError(f"croq_alpha must lie strictly in (0, 1), got {croq_alpha!r}")
         if group_conformal_mode not in VALID_GROUP_CONFORMAL_MODES:
             raise ValueError(
                 f"Unsupported group_conformal_mode={group_conformal_mode!r}; "
@@ -606,6 +612,10 @@ class FewShotPrototypeRouter:
         if online_conformal is not None and not isinstance(online_conformal, OnlineConformalConfig):
             raise TypeError(
                 f"online_conformal must be OnlineConformalConfig or None, got {type(online_conformal).__name__}"
+            )
+        if online_conformal is not None and abs(float(online_conformal.alpha) - float(croq_alpha)) > 1e-12:
+            raise ValueError(
+                f"online_conformal.alpha ({online_conformal.alpha}) must match croq_alpha ({croq_alpha})."
             )
         if isinstance(min_group_cal_size, bool) or int(min_group_cal_size) < 2:
             raise ValueError(f"min_group_cal_size must be >= 2, got {min_group_cal_size!r}")
@@ -1016,8 +1026,13 @@ class FewShotPrototypeRouter:
         n_total_dev = len(dev_texts) if dev_texts is not None else int(np.asarray(dev_embeddings).shape[0])
         if len(dev_labels) != n_total_dev:
             raise ValueError(f"dev_labels length ({len(dev_labels)}) != dev rows ({n_total_dev})")
-        if dev_groups is not None and len(dev_groups) != n_total_dev:
-            raise ValueError(f"dev_groups length ({len(dev_groups)}) != dev rows ({n_total_dev})")
+        if dev_groups is not None:
+            if isinstance(dev_groups, (str, bytes)):
+                raise TypeError(
+                    f"dev_groups must be a sequence of per-item group IDs, not a single {type(dev_groups).__name__}."
+                )
+            if len(dev_groups) != n_total_dev:
+                raise ValueError(f"dev_groups length ({len(dev_groups)}) != dev rows ({n_total_dev})")
         if not usable_idx:
             raise ValueError("No usable dev examples remained after hygiene filtering.")
 
@@ -1136,6 +1151,14 @@ class FewShotPrototypeRouter:
             # Opt-in group-conditional BatchGCP/BatchMVP & Online Conformal PID/DtACI calibration.
             self.group_croq_router_ = None
             self.online_controller_ = None
+            eff_online_cfg: OnlineConformalConfig | None = None
+            if self.online_conformal is not None:
+                eff_online_cfg = (
+                    replace(self.online_conformal, alpha=eff_alpha)
+                    if abs(float(self.online_conformal.alpha) - eff_alpha) > 1e-12
+                    else self.online_conformal
+                )
+
             in_groups: list[str | Sequence[str] | None] | None = None
             if dev_groups is not None:
                 usable_groups = [dev_groups[i] for i in usable_idx]
@@ -1145,11 +1168,11 @@ class FewShotPrototypeRouter:
                 self.group_croq_router_ = BatchGroupConformalRouter(
                     self.croq_router_,
                     mode=self.group_conformal_mode,
-                    online_config=self.online_conformal,
+                    online_config=eff_online_cfg,
                     min_group_size=self.min_group_cal_size,
                 ).fit_groups(cal_probs, in_y.tolist(), cal_groups=in_groups)
                 self.online_controller_ = self.group_croq_router_.online_controller
-            elif self.online_conformal is not None:
+            elif eff_online_cfg is not None:
                 cal_smat = compute_smooth_score_matrix(
                     cal_probs,
                     score_mode=self.croq_router_.score_mode,
@@ -1157,7 +1180,7 @@ class FewShotPrototypeRouter:
                     lam=self.croq_router_.lam,
                 )
                 cal_true_s = cal_smat[np.arange(in_y.shape[0]), in_y]
-                self.online_controller_ = OnlineConformalController(self.online_conformal).fit_initial(cal_true_s)
+                self.online_controller_ = OnlineConformalController(eff_online_cfg).fit_initial(cal_true_s)
         else:
             self.group_croq_router_ = None
             self.online_controller_ = None
@@ -1258,6 +1281,10 @@ class FewShotPrototypeRouter:
         """
         if not self.labels_ or self.croq_router_ is None:
             raise RuntimeError("FewShotPrototypeRouter must be fitted before prediction.")
+        if groups is not None and isinstance(groups, (str, bytes)):
+            raise TypeError(
+                f"groups must be a sequence of per-item group IDs, not a single {type(groups).__name__}."
+            )
         if texts is not None and len(texts) == 0:
             if groups is not None and len(groups) != 0:
                 raise ValueError(f"groups length ({len(groups)}) != texts length (0)")
@@ -1350,6 +1377,13 @@ class FewShotPrototypeRouter:
                 out[idx] = _unusable_ocr_decision(hyg, q_val)
         return [d for d in out if d is not None]
 
+    def _current_feedback_q_hat(self) -> float:
+        assert self.croq_router_ is not None and self.online_controller_ is not None
+        if self.group_croq_router_ is not None:
+            return self.group_croq_router_.effective_q_hat(space="raw")
+        q_sm = self.online_controller_.predict_threshold()
+        return smooth_lac_to_raw_q(q_sm) if self.croq_router_.score_mode == "lac" else float(q_sm)
+
     def observe_feedback(
         self,
         embeddings: np.ndarray | None = None,
@@ -1361,7 +1395,8 @@ class FewShotPrototypeRouter:
         """Advance the opt-in online conformal controller causally on verified feedback labels.
 
         Inputs failing Tier-0 hygiene or labelled with ``oos_label`` are safely skipped without
-        perturbing the online calibration window.
+        perturbing the online calibration window. Label validation runs atomically before any
+        online state mutation.
         """
         if not self.labels_ or self.croq_router_ is None:
             raise RuntimeError("FewShotPrototypeRouter must be fitted before observing feedback.")
@@ -1372,14 +1407,16 @@ class FewShotPrototypeRouter:
             )
         if isinstance(true_labels, (str, bytes)):
             raise TypeError("true_labels must be a sequence of label strings, not a single str/bytes.")
+        if groups is not None and isinstance(groups, (str, bytes)):
+            raise TypeError(
+                f"groups must be a sequence of per-item group IDs, not a single {type(groups).__name__}."
+            )
 
         if texts is not None and len(texts) == 0:
             if len(true_labels) != 0:
                 raise ValueError(f"true_labels length ({len(true_labels)}) != texts length (0)")
             if groups is not None and len(groups) != 0:
                 raise ValueError(f"groups length ({len(groups)}) != texts length (0)")
-            q_sm = self.online_controller_.predict_threshold()
-            q_cur = smooth_lac_to_raw_q(q_sm) if self.croq_router_.score_mode == "lac" else float(q_sm)
             return {
                 "n_total": 0,
                 "n_updated": 0,
@@ -1387,7 +1424,7 @@ class FewShotPrototypeRouter:
                 "n_skipped_oos": 0,
                 "step": self.online_controller_.step,
                 "alpha_eff": self.online_controller_.alpha_eff,
-                "q_hat": q_cur,
+                "q_hat": self._current_feedback_q_hat(),
             }
 
         if texts is None:
@@ -1399,8 +1436,6 @@ class FewShotPrototypeRouter:
                     raise ValueError(f"true_labels length ({len(true_labels)}) != embeddings rows (0)")
                 if groups is not None and len(groups) != 0:
                     raise ValueError(f"groups length ({len(groups)}) != embeddings rows (0)")
-                q_sm = self.online_controller_.predict_threshold()
-                q_cur = smooth_lac_to_raw_q(q_sm) if self.croq_router_.score_mode == "lac" else float(q_sm)
                 return {
                     "n_total": 0,
                     "n_updated": 0,
@@ -1408,7 +1443,7 @@ class FewShotPrototypeRouter:
                     "n_skipped_oos": 0,
                     "step": self.online_controller_.step,
                     "alpha_eff": self.online_controller_.alpha_eff,
-                    "q_hat": q_cur,
+                    "q_hat": self._current_feedback_q_hat(),
                 }
             n_total = 1 if arr_in.ndim == 1 else int(arr_in.shape[0])
         else:
@@ -1427,6 +1462,18 @@ class FewShotPrototypeRouter:
         n_updated = 0
 
         if usable_idx:
+            # Pre-validate all usable non-OOS labels atomically before mutating online state.
+            unknown_labels = sorted(
+                {
+                    str(true_labels[orig_idx])
+                    for orig_idx in usable_idx
+                    if str(true_labels[orig_idx]) != self.oos_label
+                    and str(true_labels[orig_idx]) not in self._label_to_idx
+                }
+            )
+            if unknown_labels:
+                raise KeyError(f"Unknown feedback label(s) not in fitted classes: {unknown_labels[:5]}")
+
             scored = self.score_embeddings(usable_raw)
             probs = scored["probs"]
             score_mode = self.croq_router_.score_mode
@@ -1438,8 +1485,6 @@ class FewShotPrototypeRouter:
                 if lbl == self.oos_label:
                     n_skipped_oos += 1
                     continue
-                if lbl not in self._label_to_idx:
-                    raise KeyError(f"Unknown feedback label {lbl!r} not in fitted classes.")
 
                 grp = groups[orig_idx] if groups is not None else None
                 if self.group_croq_router_ is not None:
@@ -1455,12 +1500,6 @@ class FewShotPrototypeRouter:
                     self.online_controller_.update(s_true)
                 n_updated += 1
 
-        q_sm_out = self.online_controller_.predict_threshold()
-        q_out = (
-            self.group_croq_router_.effective_q_hat(space="raw")
-            if self.group_croq_router_ is not None
-            else (smooth_lac_to_raw_q(q_sm_out) if self.croq_router_.score_mode == "lac" else float(q_sm_out))
-        )
         return {
             "n_total": n_total,
             "n_updated": n_updated,
@@ -1468,7 +1507,7 @@ class FewShotPrototypeRouter:
             "n_skipped_oos": n_skipped_oos,
             "step": self.online_controller_.step,
             "alpha_eff": self.online_controller_.alpha_eff,
-            "q_hat": q_out,
+            "q_hat": self._current_feedback_q_hat(),
         }
 
     def quantization_fidelity(self) -> dict[str, float]:

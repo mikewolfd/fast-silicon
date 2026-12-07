@@ -745,7 +745,7 @@ class _FastWeightedScoreWindow:
         self._cal_decay *= self.rho
         if self._cal_active:
             cal_mass = self._cal_decay * self._cal_base_w * float(len(self._cal_sorted))
-            if cal_mass < 1e-4 and len(self._on_sorted) >= 16:
+            if cal_mass == 0.0 or (cal_mass < 1e-4 and len(self._on_sorted) >= min(16, self.window_size)):
                 self._cal_active = False
 
         self._on_scale *= self.rho
@@ -1143,7 +1143,7 @@ class OnlineConformalController:
             return
 
         if mode == "conformal_pid":
-            if self._step == 0:
+            if self._step == 0 or cfg.k_i == 0.0:
                 u_i = 0.0
             else:
                 t_eff = float(self._step) + cfg.t0
@@ -1349,6 +1349,12 @@ def solve_pinball_regression_mm(
         raise ValueError(f"Invalid shapes phi={x.shape!r}, scores={y_raw.shape!r}.")
     if isinstance(tau, bool) or not math.isfinite(float(tau)) or not (0.0 < float(tau) < 1.0):
         raise ValueError(f"tau must lie strictly in (0, 1), got {tau!r}.")
+    if isinstance(l2_reg, bool) or not math.isfinite(float(l2_reg)) or float(l2_reg) < 0.0:
+        raise ValueError(f"l2_reg must be finite and >= 0, got {l2_reg!r}.")
+    if isinstance(iters_per_stage, bool) or int(iters_per_stage) < 1:
+        raise ValueError(f"iters_per_stage must be >= 1, got {iters_per_stage!r}.")
+    if isinstance(tol, bool) or not math.isfinite(float(tol)) or float(tol) <= 0.0:
+        raise ValueError(f"tol must be finite and > 0, got {tol!r}.")
     if not bool(np.all(np.isfinite(x))) or not bool(np.all(np.isfinite(y_raw))):
         raise ValueError("phi and scores must all be finite.")
 
@@ -1542,14 +1548,27 @@ def _normalize_group_tags(entry: str | Sequence[str] | None) -> tuple[str, ...]:
     if isinstance(entry, str):
         s = entry.strip()
         return (s,) if s else ()
+    if isinstance(entry, bytes):
+        raise TypeError("Group tag must be str or sequence of str, not bytes.")
     return tuple(dict.fromkeys(str(g).strip() for g in entry if g is not None and str(g).strip()))
 
 
+def _validate_batch_groups_arg(
+    groups: Sequence[str | Sequence[str] | None],
+    expected_len: int,
+    name: str,
+) -> None:
+    if isinstance(groups, (str, bytes)):
+        raise TypeError(f"{name} must be a sequence of per-item group IDs, not a single {type(groups).__name__}.")
+    if len(groups) != expected_len:
+        raise ValueError(f"{name} length ({len(groups)}) != input rows ({expected_len}).")
+
+
 class BatchGroupConformalRouter:
-    """Subgroup-conditional BatchGCP / two-sided BatchMVP + optional OnlineConformalController.
+    """Subgroup-conditional BatchGCP / marginally re-centered BatchMVP + optional OnlineConformalController.
 
     Uses pure-NumPy Hunter-Lange MM pinball regression (`BatchGCP`) with optional marginally
-    re-centered two-sided multivalid patching (`BatchMVP`), operating `lac` strictly in monotone
+    re-centered multivalid patching (`BatchMVP`), operating `lac` strictly in monotone
     `-log(clip(p_y, 1e-6, 1.0))` space so high-`K` tasks never cross the `q >= 1.0` cliff.
     """
 
@@ -1560,7 +1579,7 @@ class BatchGroupConformalRouter:
         mode: BatchGroupMode = "batch_gcp",
         online_config: OnlineConformalConfig | None = None,
         min_group_size: int = 10,
-        l2_reg: float = 0.07,
+        l2_reg: float | None = None,
         mvp_n_bins: int = 4,
         mvp_max_rounds: int = 3,
         mvp_step_damp: float = 0.30,
@@ -1577,6 +1596,20 @@ class BatchGroupConformalRouter:
             raise ValueError(f"Unsupported BatchGroupConformalRouter mode={mode!r}; choose 'batch_gcp' or 'batch_mvp'.")
         if isinstance(min_group_size, bool) or int(min_group_size) < 2:
             raise ValueError(f"min_group_size must be >= 2, got {min_group_size!r}.")
+        if l2_reg is not None and (isinstance(l2_reg, bool) or not math.isfinite(float(l2_reg)) or float(l2_reg) < 0.0):
+            raise ValueError(f"l2_reg must be finite and >= 0 (or None), got {l2_reg!r}.")
+        if isinstance(mvp_n_bins, bool) or int(mvp_n_bins) < 0:
+            raise ValueError(f"mvp_n_bins must be >= 0, got {mvp_n_bins!r}.")
+        if isinstance(mvp_max_rounds, bool) or int(mvp_max_rounds) < 0:
+            raise ValueError(f"mvp_max_rounds must be >= 0, got {mvp_max_rounds!r}.")
+        if (
+            isinstance(mvp_step_damp, bool)
+            or not math.isfinite(float(mvp_step_damp))
+            or not (0.0 < float(mvp_step_damp) <= 1.0)
+        ):
+            raise ValueError(f"mvp_step_damp must lie in (0, 1], got {mvp_step_damp!r}.")
+        if isinstance(mvp_tol, bool) or not math.isfinite(float(mvp_tol)) or float(mvp_tol) < 0.0:
+            raise ValueError(f"mvp_tol must be finite and >= 0, got {mvp_tol!r}.")
         if online_config is not None and not isinstance(online_config, OnlineConformalConfig):
             raise TypeError(f"online_config must be OnlineConformalConfig or None, got {type(online_config).__name__}.")
 
@@ -1639,6 +1672,11 @@ class BatchGroupConformalRouter:
             self.lam = self.base_router.lam
             self.allow_empty = self.base_router.allow_empty
 
+        if online_config is not None and abs(float(online_config.alpha) - self.alpha) > 1e-12:
+            raise ValueError(
+                f"online_config.alpha ({online_config.alpha}) must match BatchGroupConformalRouter alpha ({self.alpha})."
+            )
+
         self._label_to_idx: dict[str, int] = {lbl: idx for idx, lbl in enumerate(self.labels)}
         self.mode: BatchGroupMode = mode
         self.online_config: OnlineConformalConfig | None = online_config
@@ -1646,7 +1684,7 @@ class BatchGroupConformalRouter:
             OnlineConformalController(online_config) if online_config is not None else None
         )
         self.min_group_size: int = int(min_group_size)
-        self.l2_reg: float = float(l2_reg)
+        self.l2_reg: float | None = float(l2_reg) if l2_reg is not None else None
         self.mvp_n_bins: int = int(mvp_n_bins)
         self.mvp_max_rounds: int = int(mvp_max_rounds)
         self.mvp_step_damp: float = float(mvp_step_damp)
@@ -1688,10 +1726,16 @@ class BatchGroupConformalRouter:
             raise ValueError(f"cal_true_scores ({y_cal_s.shape[0]}) != cal_phi rows ({n}).")
 
         target = 1.0 - self.alpha
-        tau_fs = min(0.995, float(math.ceil((n + 1) * target)) / float(n))
+        tau_fs = min(1.0 - 1e-6, float(math.ceil((n + 1) * target)) / float(n))
+
+        if self.l2_reg is None:
+            max_active = float(np.max(np.sum(np.abs(phi[:, 1:]), axis=1))) if d > 1 else 0.0
+            eff_l2 = 1e-4 if max_active <= 1.0 + 1e-9 else 0.07
+        else:
+            eff_l2 = float(self.l2_reg)
 
         if n >= 2:
-            self.theta_ = solve_pinball_regression_mm(phi, y_cal_s, tau_fs, l2_reg=self.l2_reg)
+            self.theta_ = solve_pinball_regression_mm(phi, y_cal_s, tau_fs, l2_reg=eff_l2)
         else:
             theta_only = np.zeros(d, dtype=np.float64)
             theta_only[0] = float(y_cal_s[0])
@@ -1699,10 +1743,19 @@ class BatchGroupConformalRouter:
 
         q_static = split_conformal_quantile(y_cal_s, alpha=self.alpha)
         s_lo = float(np.min(y_cal_s))
-        s_hi = max(
-            float(q_static) if math.isfinite(q_static) else float(np.max(y_cal_s)),
-            float(np.quantile(y_cal_s, min(0.995, 1.0 - 0.35 * self.alpha))),
-        )
+        y_max = float(np.max(y_cal_s))
+        s_hi_cands: list[float] = [
+            float(q_static) if math.isfinite(q_static) else y_max,
+            float(np.quantile(y_cal_s, min(1.0 - 1e-6, 1.0 - 0.35 * self.alpha))),
+        ]
+        for j in range(1, d):
+            g_mask = phi[:, j] > 0.5
+            if int(np.sum(g_mask)) >= self.min_group_size:
+                y_g = y_cal_s[g_mask]
+                q_g = split_conformal_quantile(y_g, alpha=self.alpha)
+                s_hi_cands.append(float(q_g) if math.isfinite(q_g) else float(np.max(y_g)))
+                s_hi_cands.append(float(np.quantile(y_g, min(1.0 - 1e-6, 1.0 - 0.35 * self.alpha))))
+        s_hi = min(y_max, max(s_hi_cands))
         self.bounds_ = (s_lo, s_hi)
 
         self.mvp_patches_ = []
@@ -1717,7 +1770,12 @@ class BatchGroupConformalRouter:
             else:
                 self.mvp_bin_edges_ = np.empty(0, dtype=np.float64)
 
-            min_cnt = max(18, int(round(0.05 * n))) if n >= 40 else max(self.min_group_size, int(round(0.05 * n)))
+            min_cnt = (
+                max(self.min_group_size, min(18, int(round(0.05 * n))))
+                if n >= 40
+                else max(self.min_group_size, int(round(0.05 * n)))
+            )
+            q_level_target = min(1.0 - 1e-6, target)
             for _ in range(self.mvp_max_rounds):
                 best_err = self.mvp_tol
                 best_patch: tuple[int, int, float] | None = None
@@ -1732,8 +1790,9 @@ class BatchGroupConformalRouter:
                     err_g = target - cov_g
                     if err_g > best_err:
                         res_g = y_cal_s[mask] - q_work[mask]
-                        q_del = float(np.quantile(res_g, min(0.99, target)))
-                        step = self.mvp_step_damp * max(0.0, q_del)
+                        q_del = float(np.quantile(res_g, q_level_target))
+                        eff_damp = max(self.mvp_step_damp, 0.70) if err_g > 0.10 else self.mvp_step_damp
+                        step = eff_damp * max(0.0, q_del)
                         if step > 1e-6:
                             q_cand = np.clip(np.where(mask, q_work + step, q_work), s_lo, s_hi)
                             if float(np.max(np.abs(q_cand - q_work))) > 1e-6:
@@ -1752,7 +1811,7 @@ class BatchGroupConformalRouter:
                         err_b = target - cov_b
                         if err_b > best_err + 0.01:
                             res_b = y_cal_s[mask] - q_work[mask]
-                            q_del = float(np.quantile(res_b, min(0.99, target)))
+                            q_del = float(np.quantile(res_b, q_level_target))
                             step = self.mvp_step_damp * max(0.0, q_del)
                             if step > 1e-6:
                                 q_cand = np.clip(np.where(mask, q_work + step, q_work), s_lo, s_hi)
@@ -1791,6 +1850,7 @@ class BatchGroupConformalRouter:
             "n_features": d,
             "mode": self.mode,
             "score_mode": self.score_mode,
+            "eff_l2_reg": eff_l2,
             "pinball_loss_cal": round(_pinball_loss(y_cal_s - q_base_cal, target), 6),
             "n_mvp_patches": len(self.mvp_patches_),
             "marginal_shift": round(self.marginal_shift_, 6),
@@ -1833,8 +1893,8 @@ class BatchGroupConformalRouter:
         n = int(norm_p.shape[0])
         if n == 0 or y_idx.shape[0] != n:
             raise ValueError(f"cal_probs rows ({n}) != cal_labels ({y_idx.shape[0]}).")
-        if cal_groups is not None and len(cal_groups) != n:
-            raise ValueError(f"cal_groups length ({len(cal_groups)}) != cal_probs rows ({n}).")
+        if cal_groups is not None:
+            _validate_batch_groups_arg(cal_groups, n, "cal_groups")
 
         named_tags_per_row: list[tuple[str, ...]] = []
         kept_named: list[str] = []
@@ -1894,8 +1954,8 @@ class BatchGroupConformalRouter:
         probs_2d: np.ndarray | None = None,
         groups: Sequence[str | Sequence[str] | None] | None = None,
     ) -> np.ndarray:
-        if groups is not None and len(groups) != n:
-            raise ValueError(f"groups length ({len(groups)}) != input rows ({n}).")
+        if groups is not None:
+            _validate_batch_groups_arg(groups, n, "groups")
         cols: list[np.ndarray] = [np.ones(n, dtype=np.float64)]
         if self.group_names_:
             g_mat = np.zeros((n, len(self.group_names_)), dtype=np.float64)
@@ -1976,6 +2036,8 @@ class BatchGroupConformalRouter:
         """Vectorized effective thresholds across a batch of inputs."""
         norm_p = _normalize_prob_matrix(probs_2d)
         n = int(norm_p.shape[0])
+        if groups is not None:
+            _validate_batch_groups_arg(groups, n, "groups")
         if self.theta_ is None:
             q_val = self.effective_q_hat(space=space)
             return [q_val] * n
@@ -2075,22 +2137,33 @@ class BatchGroupConformalRouter:
         min_eval_group_size: int = 1,
     ) -> dict[str, Any]:
         """Evaluate overall and per-subgroup empirical coverage, worst-group violation, and set sizes."""
-        norm_p = _normalize_prob_matrix(probs_2d, n_classes=len(self.labels))
-        y_idx = self.base_router._resolve_label_indices(labels)
-        n = int(norm_p.shape[0])
-        if len(y_idx) != n or len(groups) != n:
-            raise ValueError(f"Mismatched lengths: probs={n}, labels={len(y_idx)}, groups={len(groups)}.")
+        if isinstance(groups, (str, bytes)):
+            raise TypeError(f"groups must be a sequence of per-item group IDs, not a single {type(groups).__name__}.")
+        if isinstance(labels, (str, bytes)):
+            raise TypeError(f"labels must be a sequence of labels, not a single {type(labels).__name__}.")
+        rows_raw = probs_2d.tolist() if hasattr(probs_2d, "tolist") else list(probs_2d)
         target = 1.0 - self.alpha
-        if n == 0:
+        if len(rows_raw) == 0:
+            if len(labels) != 0 or len(groups) != 0:
+                raise ValueError(f"Mismatched lengths: probs=0, labels={len(labels)}, groups={len(groups)}.")
             return {
                 "n": 0,
                 "empirical_coverage": 0.0,
                 "target_coverage": round(target, 6),
                 "mean_set_size": 0.0,
+                "singleton_rate": 0.0,
+                "compact_rate": 0.0,
+                "open_fallback_rate": 0.0,
                 "worst_group_violation": 0.0,
                 "worst_group_name": None,
                 "per_group": {},
             }
+
+        norm_p = _normalize_prob_matrix(rows_raw, n_classes=len(self.labels))
+        y_idx = self.base_router._resolve_label_indices(labels)
+        n = int(norm_p.shape[0])
+        if len(y_idx) != n or len(groups) != n:
+            raise ValueError(f"Mismatched lengths: probs={n}, labels={len(y_idx)}, groups={len(groups)}.")
 
         decs = self.route_batch(norm_p, groups=groups, phi=phi)
         covered_arr = np.array(
@@ -2152,7 +2225,7 @@ class BatchGroupConformalRouter:
             "lam": self.lam,
             "allow_empty": self.allow_empty,
             "min_group_size": self.min_group_size,
-            "l2_reg": self.l2_reg,
+            "l2_reg": float(self.l2_reg) if self.l2_reg is not None else None,
             "mvp_n_bins": self.mvp_n_bins,
             "mvp_max_rounds": self.mvp_max_rounds,
             "mvp_step_damp": self.mvp_step_damp,
@@ -2180,12 +2253,13 @@ class BatchGroupConformalRouter:
         base = ConformalGrammarRouter.from_dict(payload["base_router"])
         online_raw = payload.get("online_controller")
         online_ctrl = OnlineConformalController.from_dict(online_raw) if online_raw is not None else None
+        l2_raw = payload.get("l2_reg")
         router = cls(
             base,
             mode=payload.get("mode", "batch_gcp"),
             online_config=online_ctrl.config if online_ctrl is not None else None,
             min_group_size=int(payload.get("min_group_size", 10)),
-            l2_reg=float(payload.get("l2_reg", 0.07)),
+            l2_reg=float(l2_raw) if l2_raw is not None else None,
             mvp_n_bins=int(payload.get("mvp_n_bins", 4)),
             mvp_max_rounds=int(payload.get("mvp_max_rounds", 3)),
             mvp_step_damp=float(payload.get("mvp_step_damp", 0.30)),
