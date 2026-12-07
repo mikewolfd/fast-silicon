@@ -35,6 +35,12 @@ from fast_shared.grammar import (
     sample_unconstrained,
     validate_json_against_schema,
 )
+from fast_shared.prefix_tree import (
+    DEFAULT_CHUNK_TOKENS,
+    PrefixMatch,
+    PrefixTree,
+    recommended_prefix_budget_bytes,
+)
 
 from .grammar import GrammarHelper
 from .model import FastGptOssModel
@@ -129,6 +135,34 @@ def split_lcp_ids(prompt_ids_list: Sequence[Sequence[int]]) -> tuple[list[int], 
     return prefix, suffixes
 
 
+_AUTO_ANSWER_RESERVE_MIN_MAX_TOKENS: int = 512
+_AUTO_ANSWER_RESERVE_MAX_TOKENS: int = 128
+
+
+def _resolve_auto_answer_reserve(
+    *,
+    has_schema: bool,
+    eff_effort: str,
+    reasoning_budget: int | None,
+    max_tokens: int | None,
+    auto_answer_reserve: bool = True,
+) -> tuple[int, int] | None:
+    """Return `(analysis_budget, answer_reserve)` for default unconstrained tail-reserve, else `None`."""
+    if has_schema or not auto_answer_reserve:
+        return None
+    if eff_effort in ("skip", "none"):
+        return None
+    if reasoning_budget is not None:
+        return None
+    if max_tokens is None:
+        return None
+    eff_max = int(max_tokens)
+    if eff_max < _AUTO_ANSWER_RESERVE_MIN_MAX_TOKENS:
+        return None
+    reserve = min(_AUTO_ANSWER_RESERVE_MAX_TOKENS, eff_max // 4)
+    return eff_max - reserve, reserve
+
+
 def resolve_reasoning_params(
     *,
     has_schema: bool,
@@ -136,6 +170,8 @@ def resolve_reasoning_params(
     reasoning_budget: int | None,
     enable_thinking: bool,
     default_effort: str = "low",
+    max_tokens: int | None = None,
+    auto_answer_reserve: bool = True,
 ) -> tuple[str, int]:
     """Resolve effective `(reasoning_effort, analysis_budget)` for Harmony generation."""
     if has_schema:
@@ -164,8 +200,18 @@ def resolve_reasoning_params(
         eff = str(reasoning_effort or default_effort or "low").lower().strip()
     if eff not in _EFFORT_DEFAULT_BUDGET:
         raise ValueError(f"Unsupported reasoning_effort={reasoning_effort!r}")
-    bud = int(reasoning_budget) if reasoning_budget is not None else 0
-    return eff, max(0, bud)
+    if reasoning_budget is not None:
+        return eff, max(0, int(reasoning_budget))
+    reserve_res = _resolve_auto_answer_reserve(
+        has_schema=False,
+        eff_effort=eff,
+        reasoning_budget=None,
+        max_tokens=max_tokens,
+        auto_answer_reserve=auto_answer_reserve,
+    )
+    if reserve_res is not None:
+        return eff, reserve_res[0]
+    return eff, 0
 
 
 def recommended_max_wave_batch(memory_bytes: int | None) -> int:
@@ -233,6 +279,8 @@ class FastGptOssEngine:
         local_files_only: bool = True,
         warmup: bool = True,
         max_prefix_cache_entries: int = 4,
+        prefix_cache_mb: int | str | None = "auto",
+        prefix_chunk_tokens: int = DEFAULT_CHUNK_TOKENS,
         max_grammar_cache_entries: int = 64,
         use_cold_lm_head: bool = True,
     ) -> None:
@@ -287,10 +335,27 @@ class FastGptOssEngine:
                 compile_kernels=True,
                 use_cold_lm_head=bool(use_cold_lm_head),
             )
-            self._prefix_cache: OrderedDict[tuple[int, ...], dict[str, Any]] = OrderedDict()
             self._grammar_cache: OrderedDict[tuple[str, bool | None, int | None], GrammarHelper] = OrderedDict()
             self._max_prefix_cache = max(1, int(max_prefix_cache_entries))
             self._max_grammar_cache = max(1, int(max_grammar_cache_entries))
+            if prefix_cache_mb is None or prefix_cache_mb == 0:
+                tree_budget = 0
+                tree_admission_min_hits = 2
+            elif str(prefix_cache_mb).strip().lower() == "auto":
+                tree_budget = recommended_prefix_budget_bytes(self._host_memory_bytes)
+                tree_admission_min_hits = 2
+            else:
+                tree_budget = max(0, int(prefix_cache_mb)) << 20
+                tree_admission_min_hits = 1
+            self.prefix_tree: PrefixTree | None = (
+                PrefixTree(
+                    chunk_tokens=int(prefix_chunk_tokens),
+                    byte_budget=tree_budget,
+                    admission_min_hits=tree_admission_min_hits,
+                )
+                if tree_budget > 0
+                else None
+            )
 
             self._final_channel_seq: tuple[int, ...] = self.tokenizer.final_channel_seq
             self._start_assistant_seq: tuple[int, ...] = tuple(self.tokenizer.encode("<|start|>assistant"))
@@ -339,7 +404,12 @@ class FastGptOssEngine:
 
     def close(self) -> None:
         with self._lock:
-            self._prefix_cache.clear()
+            ptree = getattr(self, "prefix_tree", None)
+            if ptree is not None:
+                ptree.clear()
+            pc = getattr(self, "_prefix_cache", None)
+            if pc is not None:
+                pc.clear()
             self._grammar_cache.clear()
             model_obj = getattr(self, "model", None)
             if model_obj is not None and callable(getattr(model_obj, "close", None)):
@@ -403,35 +473,338 @@ class FastGptOssEngine:
 
     get_grammar = _get_grammar
 
-    def _get_or_compute_prefix(self, prefix_ids: list[int]) -> tuple[dict[str, Any], float, bool]:
+    def _can_use_prefix_tree(self) -> bool:
+        ptree = getattr(self, "prefix_tree", None)
+        if ptree is None or ptree.chunk_tokens <= 0:
+            return False
+        m = getattr(self, "model", None)
+        return bool(
+            m is not None
+            and hasattr(m, "layer_types")
+            and hasattr(m, "swa")
+            and callable(getattr(m, "make_b1_cache", None))
+            and callable(getattr(m, "forward_b1", None))
+        )
+
+    def _extract_sp_from_b1_cache(self, c1: list[dict[str, Any]], l_sys: int) -> dict[str, Any]:
+        """Extract a Hydragen `compute_shared_prefix`-compatible dict from a populated `B=1` KV cache."""
+        import mlx.core as mx
+
+        swa = int(self.model.swa)
+        n_kv = int(self.model.n_kv)
+        hd = int(self.model.hd)
+        sys_kv: list[dict[str, Any]] = []
+        to_eval: list[Any] = []
+        for lc in c1:
+            if lc["is_full"]:
+                k_out = mx.contiguous(lc["k"][0, :, :l_sys, :])
+                v_out = mx.contiguous(lc["v"][0, :, :l_sys, :])
+                sys_kv.append({"is_full": True, "k": k_out, "v": v_out, "swa_len": 0})
+                to_eval.extend((k_out, v_out))
+            else:
+                valid = min(int(lc["pos"]), swa)
+                ring_idx = mx.arange(lc["idx"] - valid, lc["idx"], dtype=mx.int32) % lc["cap"]
+                tail_k = mx.take(lc["k"][0], ring_idx, axis=1)
+                tail_v = mx.take(lc["v"][0], ring_idx, axis=1)
+                if valid == swa:
+                    k_buf, v_buf = mx.contiguous(tail_k), mx.contiguous(tail_v)
+                else:
+                    k_buf = mx.zeros((n_kv, swa, hd), dtype=mx.float16)
+                    v_buf = mx.zeros((n_kv, swa, hd), dtype=mx.float16)
+                    k_buf[:, swa - valid : swa, :] = tail_k
+                    v_buf[:, swa - valid : swa, :] = tail_v
+                sys_kv.append({"is_full": False, "k": k_buf, "v": v_buf, "swa_len": valid})
+                to_eval.extend((k_buf, v_buf))
+        if to_eval:
+            mx.eval(*to_eval)
+        return {"L_sys": l_sys, "layers": sys_kv}
+
+    def _build_sp_from_match(self, match: PrefixMatch) -> dict[str, Any]:
+        """Materialize a zero-prefix-clone Hydragen `shared_prefix` dict from a `PrefixTree` match."""
+        import mlx.core as mx
+
+        reused = int(match.reused_tokens)
+        swa = int(self.model.swa)
+        valid_swa = min(reused, swa)
+        full_idx = 0
+        swa_idx = 0
+        layers: list[dict[str, Any]] = []
+        to_eval: list[Any] = []
+        for lt in self.model.layer_types:
+            if lt == "full_attention":
+                if len(match.chunks) == 1:
+                    k_cat, v_cat = match.chunks[0][full_idx]
+                else:
+                    k_cat = mx.concatenate([ch[full_idx][0] for ch in match.chunks], axis=1)
+                    v_cat = mx.concatenate([ch[full_idx][1] for ch in match.chunks], axis=1)
+                    to_eval.extend((k_cat, v_cat))
+                layers.append({"is_full": True, "k": k_cat, "v": v_cat, "swa_len": 0})
+                full_idx += 1
+            else:
+                k_swa, v_swa = match.snapshot[swa_idx]
+                layers.append({"is_full": False, "k": k_swa, "v": v_swa, "swa_len": valid_swa})
+                swa_idx += 1
+        if to_eval:
+            mx.eval(*to_eval)
+        return {"L_sys": reused, "layers": layers}
+
+    def _restore_b1_cache_from_match(self, match: PrefixMatch, max_full_len: int) -> list[dict[str, Any]]:
+        """Allocate a mutable `B=1` KV cache and restore `PrefixTree` chunks + SWA snapshots directly."""
+        import mlx.core as mx
+
+        reused = int(match.reused_tokens)
+        ct = int(self.prefix_tree.chunk_tokens) if self.prefix_tree is not None else DEFAULT_CHUNK_TOKENS
+        swa = int(self.model.swa)
+        valid_swa = min(reused, swa)
+        c1 = self.model.make_b1_cache(max(1, int(max_full_len)))
+        full_idx = 0
+        swa_idx = 0
+        to_eval: list[Any] = []
+        for lc in c1:
+            if lc["is_full"]:
+                if len(match.chunks) == 1:
+                    k_src, v_src = match.chunks[0][full_idx]
+                    lc["k"][0, :, :reused, :] = k_src
+                    lc["v"][0, :, :reused, :] = v_src
+                else:
+                    for ch_i, ch in enumerate(match.chunks):
+                        c0 = ch_i * ct
+                        c1_end = c0 + ct
+                        lc["k"][0, :, c0:c1_end, :] = ch[full_idx][0]
+                        lc["v"][0, :, c0:c1_end, :] = ch[full_idx][1]
+                lc["pos"] = reused
+                to_eval.extend((lc["k"], lc["v"]))
+                full_idx += 1
+            else:
+                k_swa, v_swa = match.snapshot[swa_idx]
+                lc["k"][0, :, :valid_swa, :] = k_swa[:, swa - valid_swa : swa, :]
+                lc["v"][0, :, :valid_swa, :] = v_swa[:, swa - valid_swa : swa, :]
+                lc["pos"] = reused
+                lc["idx"] = valid_swa
+                to_eval.extend((lc["k"], lc["v"]))
+                swa_idx += 1
+        if to_eval:
+            mx.eval(*to_eval)
+        return c1
+
+    def _publish_chunks_into_tree(
+        self,
+        ptree: PrefixTree,
+        ids_list: list[int],
+        c1: list[dict[str, Any]],
+        *,
+        parent_key: str | None,
+        start_depth: int,
+        n_full_chunks: int,
+    ) -> int:
+        """Prefill chunks `(start_depth+1 .. n_full_chunks)` into `c1` and atomically publish KV + SWA snapshots."""
+        import mlx.core as mx
+
+        ct = int(ptree.chunk_tokens)
+        swa = int(self.model.swa)
+        n_kv = int(self.model.n_kv)
+        hd = int(self.model.hd)
+        start_pos = start_depth * ct
+        cur_parent = parent_key
+        for d in range(start_depth + 1, n_full_chunks + 1):
+            c_start = (d - 1) * ct
+            c_end = d * ct
+            c_toks = ids_list[c_start:c_end]
+            _ = self.model.forward_b1(mx.array([c_toks], dtype=mx.int32), c1, last_only=True)
+            kv_chunk: list[tuple[Any, Any]] = []
+            swa_snap: list[tuple[Any, Any]] = []
+            to_eval: list[Any] = []
+            for lc in c1:
+                if lc["is_full"]:
+                    kc = mx.contiguous(lc["k"][0, :, c_start:c_end, :])
+                    vc = mx.contiguous(lc["v"][0, :, c_start:c_end, :])
+                    kv_chunk.append((kc, vc))
+                    to_eval.extend((kc, vc))
+                else:
+                    valid = min(int(lc["pos"]), swa)
+                    ring_idx = mx.arange(lc["idx"] - valid, lc["idx"], dtype=mx.int32) % lc["cap"]
+                    tail_k = mx.take(lc["k"][0], ring_idx, axis=1)
+                    tail_v = mx.take(lc["v"][0], ring_idx, axis=1)
+                    if valid == swa:
+                        k_buf, v_buf = mx.contiguous(tail_k), mx.contiguous(tail_v)
+                    else:
+                        k_buf = mx.zeros((n_kv, swa, hd), dtype=mx.float16)
+                        v_buf = mx.zeros((n_kv, swa, hd), dtype=mx.float16)
+                        k_buf[:, swa - valid : swa, :] = tail_k
+                        v_buf[:, swa - valid : swa, :] = tail_v
+                    swa_snap.append((k_buf, v_buf))
+                    to_eval.extend((k_buf, v_buf))
+            if to_eval:
+                mx.eval(*to_eval)  # guard: allow-eval
+            new_key = ptree.insert(parent=cur_parent, tokens=c_toks, depth=d, chunk=tuple(kv_chunk))
+            if new_key is None:
+                start_pos = c_end
+                break
+            if not ptree.attach_snapshot(new_key, tuple(swa_snap), rollback_keys_on_fail=[new_key]):
+                start_pos = c_end
+                break
+            cur_parent = new_key
+            start_pos = c_end
+        if hasattr(self.model, "_last_hf_2d"):
+            self.model._last_hf_2d = None
+        return start_pos
+
+    def _prepare_b1_cache_with_tree(
+        self,
+        prompt_ids: list[int],
+        *,
+        max_full_len: int,
+        sightings: int = 1,
+    ) -> tuple[list[dict[str, Any]], int, bool]:
+        """Restore longest `PrefixTree` branch into a fresh `B=1` cache or admit-and-publish `256`-tok chunks."""
+        if not self._can_use_prefix_tree():
+            return self.model.make_b1_cache(max_full_len), 0, False
+        ptree = self.prefix_tree
+        assert ptree is not None
+        ct = int(ptree.chunk_tokens)
+        limit = len(prompt_ids) - 1
+        if limit < ct:
+            return self.model.make_b1_cache(max_full_len), 0, False
+
+        ids_list = [int(t) for t in prompt_ids]
+        match = ptree.match(ids_list, limit=limit, needs_snapshot=True)
+        n_full_chunks = limit // ct
+        if not match.is_empty and match.snapshot is not None:
+            ptree.record(match, restored=True, count_for_circuit_breaker=True)
+            c1 = self._restore_b1_cache_from_match(match, max_full_len=max_full_len)
+            start_pos = int(match.reused_tokens)
+            depth = len(match.keys)
+            if n_full_chunks > depth and ptree.should_write_snapshots():
+                start_pos = self._publish_chunks_into_tree(
+                    ptree,
+                    ids_list,
+                    c1,
+                    parent_key=match.keys[-1],
+                    start_depth=depth,
+                    n_full_chunks=n_full_chunks,
+                )
+            return c1, start_pos, True
+
+        should_write = bool(ptree.admit_prefix(ids_list, profile="auto", sightings=sightings)) if n_full_chunks > 0 else False
+        ptree.record(
+            match,
+            restored=False,
+            count_for_circuit_breaker=(
+                should_write or ptree.circuit_breaker_open or ptree.admission_min_hits <= 1
+            ),
+        )
+        c1 = self.model.make_b1_cache(max_full_len)
+        if not should_write:
+            return c1, 0, False
+        start_pos = self._publish_chunks_into_tree(
+            ptree,
+            ids_list,
+            c1,
+            parent_key=None,
+            start_depth=0,
+            n_full_chunks=n_full_chunks,
+        )
+        return c1, start_pos, False
+
+    def _get_or_compute_prefix(
+        self,
+        prefix_ids: list[int],
+        *,
+        sightings: int = 2,
+    ) -> tuple[dict[str, Any], float, bool]:
         if len(prefix_ids) < self.min_prefix_cache_tokens:
             return self.model.compute_shared_prefix([]), 0.0, False
-        key = tuple(prefix_ids)
-        cached = self._prefix_cache.get(key)
-        if cached is not None:
-            self._prefix_cache.move_to_end(key)
-            return cached, 0.0, True
+        if not self._can_use_prefix_tree():
+            t0 = time.perf_counter()
+            sp = self.model.compute_shared_prefix(prefix_ids)
+            return sp, time.perf_counter() - t0, False
+        ptree = self.prefix_tree
+        assert ptree is not None
+        ct = int(ptree.chunk_tokens)
+        if len(prefix_ids) < ct:
+            t0 = time.perf_counter()
+            sp = self.model.compute_shared_prefix(prefix_ids)
+            return sp, time.perf_counter() - t0, False
+
+        import mlx.core as mx
+
         t0 = time.perf_counter()
-        sp = self.model.compute_shared_prefix(prefix_ids)
-        dt = time.perf_counter() - t0
-        self._prefix_cache[key] = sp
-        if len(self._prefix_cache) > self._max_prefix_cache:
-            self._prefix_cache.popitem(last=False)
-        return sp, dt, False
+        ids_list = [int(t) for t in prefix_ids]
+        n_full_chunks = len(ids_list) // ct
+        limit = n_full_chunks * ct
+        match = ptree.match(ids_list, limit=limit, needs_snapshot=True)
+
+        if not match.is_empty and match.snapshot is not None:
+            ptree.record(match, restored=True, count_for_circuit_breaker=True)
+            if int(match.reused_tokens) == len(ids_list):
+                sp = self._build_sp_from_match(match)
+                return sp, time.perf_counter() - t0, True
+            c1 = self._restore_b1_cache_from_match(match, max_full_len=len(ids_list))
+            start_pos = int(match.reused_tokens)
+            depth = len(match.keys)
+            if n_full_chunks > depth and ptree.should_write_snapshots():
+                start_pos = self._publish_chunks_into_tree(
+                    ptree,
+                    ids_list,
+                    c1,
+                    parent_key=match.keys[-1],
+                    start_depth=depth,
+                    n_full_chunks=n_full_chunks,
+                )
+            tail = ids_list[start_pos:]
+            if tail:
+                mx.eval(self.model.forward_b1(mx.array([tail], dtype=mx.int32), c1, last_only=True))
+                if hasattr(self.model, "_last_hf_2d"):
+                    self.model._last_hf_2d = None
+            sp = self._extract_sp_from_b1_cache(c1, len(ids_list))
+            del c1
+            return sp, time.perf_counter() - t0, True
+
+        should_write = bool(ptree.admit_prefix(ids_list, profile="auto", sightings=sightings))
+        ptree.record(
+            match,
+            restored=False,
+            count_for_circuit_breaker=(
+                should_write or ptree.circuit_breaker_open or ptree.admission_min_hits <= 1
+            ),
+        )
+        if not should_write:
+            sp = self.model.compute_shared_prefix(ids_list)
+            return sp, time.perf_counter() - t0, False
+
+        c1 = self.model.make_b1_cache(len(ids_list))
+        start_pos = self._publish_chunks_into_tree(
+            ptree,
+            ids_list,
+            c1,
+            parent_key=None,
+            start_depth=0,
+            n_full_chunks=n_full_chunks,
+        )
+        tail = ids_list[start_pos:]
+        if tail:
+            mx.eval(self.model.forward_b1(mx.array([tail], dtype=mx.int32), c1, last_only=True))
+            if hasattr(self.model, "_last_hf_2d"):
+                self.model._last_hf_2d = None
+        sp = self._extract_sp_from_b1_cache(c1, len(ids_list))
+        del c1
+        return sp, time.perf_counter() - t0, False
 
     def _match_cached_prefix_for_single(self, ids: list[int]) -> tuple[dict[str, Any] | None, list[int]]:
         """Return longest cached shared prefix `sp` that strictly prefixes `ids`, if any."""
-        best_len = 0
-        best_key: tuple[int, ...] | None = None
-        for key in self._prefix_cache:
-            klen = len(key)
-            if 0 < klen < len(ids) and klen > best_len and tuple(ids[:klen]) == key:
-                best_len = klen
-                best_key = key
-        if best_key is None:
+        if not self._can_use_prefix_tree():
             return None, ids
-        self._prefix_cache.move_to_end(best_key)
-        return self._prefix_cache[best_key], ids[best_len:]
+        ptree = self.prefix_tree
+        assert ptree is not None
+        limit = len(ids) - 1
+        if limit < int(ptree.chunk_tokens):
+            return None, ids
+        match = ptree.match([int(t) for t in ids], limit=limit, needs_snapshot=True)
+        if match.is_empty or match.snapshot is None:
+            return None, ids
+        ptree.record(match, restored=True, count_for_circuit_breaker=True)
+        reused = int(match.reused_tokens)
+        return self._build_sp_from_match(match), ids[reused:]
 
     def encode_prompts(
         self,
@@ -863,6 +1236,17 @@ class FastGptOssEngine:
             trimmed = trimmed[: -len(sa_seq)]
         return trimmed
 
+    def _remaining_transition_ids(self, out_ids: Sequence[int]) -> tuple[list[int], int]:
+        """Return `(trans_suffix_to_inject, matched_prefix_len)` avoiding duplicate Harmony transition tokens."""
+        trans = list(getattr(self, "_trans_ids", ()))
+        if not trans:
+            return [], 0
+        max_k = min(len(out_ids), len(trans) - 1)
+        for k in range(max_k, 0, -1):
+            if list(out_ids[-k:]) == trans[:k]:
+                return trans[k:], k
+        return trans, 0
+
     def _is_unconstrained_stop(self, tok_id: int, out_ids: list[int], in_final_channel: bool) -> bool:
         if tok_id in self.tokenizer.analysis_stop_token_ids:
             return True
@@ -912,6 +1296,7 @@ class FastGptOssEngine:
         rng: np.random.Generator,
         started_in_final: bool,
         analysis_budget: int,
+        auto_answer_reserve_applied: bool = False,
     ) -> dict[str, Any]:
         import mlx.core as mx
 
@@ -921,29 +1306,38 @@ class FastGptOssEngine:
             if sel is not None:
                 eff_grammar = self._get_grammar(sel, whitespace_flexible=whitespace_flexible)
 
-        suf = list(prompt_ids[prefix_len:])
         ff_skipped = 0
         mask_hits = 0
         fallbacks = 0
         steps = 0
         ana_ids: list[int] = []
         samp_stats: dict[str, int] = {"top128_fast_hits": 0, "full_vocab_logit_copies": 0}
+        explicit_two_phase = bool(analysis_budget > 0 and not started_in_final and not auto_answer_reserve_applied)
+        cache_extra_ana = analysis_budget if explicit_two_phase else 0
 
         t0 = time.perf_counter()
         ff0_est = len(self._doc_upfront_ff(eff_grammar, doc_index)) if eff_grammar is not None else 0
         max_out_cap = max(max_tokens, ff0_est) + len(getattr(self, "_trans_ids", ())) + 32
+        b1_prefix_hit = False
         if shared_prefix is not None and prefix_len > 0:
+            suf = list(prompt_ids[prefix_len:])
             c1 = self.model.clone_b1_cache_from_prefix(
-                shared_prefix, prefix_len + len(suf) + analysis_budget + max_out_cap
+                shared_prefix, prefix_len + len(suf) + cache_extra_ana + max_out_cap
             )
+            b1_prefix_hit = True
         else:
-            c1 = self.model.make_b1_cache(len(suf) + analysis_budget + max_out_cap)
+            c1, prefix_len, b1_prefix_hit = self._prepare_b1_cache_with_tree(
+                prompt_ids,
+                max_full_len=len(prompt_ids) + cache_extra_ana + max_out_cap,
+                sightings=1,
+            )
+            suf = list(prompt_ids[prefix_len:])
 
         t_dec0 = time.perf_counter()
         t_pp = 0.0
 
-        # Case 1: Two-phase budgeted Harmony reasoning (`analysis_budget > 0`) for constrained & unconstrained!
-        if analysis_budget > 0 and not started_in_final:
+        # Case 1: Explicit two-phase budgeted Harmony reasoning (`analysis_budget > 0`) for constrained & unconstrained!
+        if explicit_two_phase:
             lg_2d = self.model.forward_b1(mx.array(suf, dtype=mx.int32)[None, :], c1, last_only=True)[0]
             eval_pack = self._eval_logits_for_sampling(lg_2d, temperature=temperature, top_p=top_p)
             t_pp = time.perf_counter() - t0
@@ -1152,7 +1546,9 @@ class FastGptOssEngine:
         out_ids = []
         finished = False
         in_final = bool(started_in_final)
-        while len(out_ids) < max_tokens:
+        cur_max_tokens = int(max_tokens)
+        reserve_triggered = False
+        while len(out_ids) < cur_max_tokens:
             tok_orig, _ = self._sample_row_from_eval(
                 eval_pack,
                 0,
@@ -1171,8 +1567,28 @@ class FastGptOssEngine:
             if should_stop:
                 finished = True
                 break
-            if len(out_ids) >= max_tokens:
+            if len(out_ids) >= cur_max_tokens:
                 break
+            if (
+                auto_answer_reserve_applied
+                and not reserve_triggered
+                and not in_final
+                and len(out_ids) >= analysis_budget
+            ):
+                reserve_triggered = True
+                trans_inj, overlap_k = self._remaining_transition_ids(out_ids)
+                pre_len = len(out_ids)
+                ana_ids = list(out_ids[:-overlap_k]) if overlap_k > 0 else list(out_ids)
+                out_ids = []
+                cur_max_tokens = max(1, int(max_tokens) - pre_len)
+                chunk = [tok_orig] + trans_inj
+                lg_2d = self.model.forward_b1(mx.array(chunk, dtype=mx.int32)[None, :], c1, last_only=True)[0]
+                eval_pack = self._eval_logits_for_sampling(
+                    lg_2d, temperature=temperature, top_p=top_p, has_grammar=False
+                )
+                in_final = True
+                steps += 1
+                continue
             lg_2d = self.model.forward_b1(mx.array([[tok_orig]], dtype=mx.int32), c1, last_only=True)[0]
             eval_pack = self._eval_logits_for_sampling(lg_2d, temperature=temperature, top_p=top_p)
             steps += 1
@@ -1182,6 +1598,10 @@ class FastGptOssEngine:
         return {
             "out_ids": out_ids,
             "ana_ids": ana_ids,
+            "two_phase_final": reserve_triggered,
+            "hit_length": bool((not finished) and (len(out_ids) >= cur_max_tokens)),
+            "prefix_hit": b1_prefix_hit,
+            "prefix_reused": int(prefix_len),
             "ff_skipped": 0,
             "mask_hits": 0,
             "fallbacks": 0,
@@ -1275,6 +1695,7 @@ class FastGptOssEngine:
         started_in_final: bool,
         analysis_budget: int = 0,
         chunk_docs: int = 8,
+        auto_answer_reserve_applied: bool = False,
     ) -> dict[str, Any]:
         import mlx.core as mx
 
@@ -1292,7 +1713,7 @@ class FastGptOssEngine:
             doc_grammars = [grammar] * b_sz
 
         prefix_ids, _ = split_lcp_ids(prompt_ids_wave)
-        sp, prefix_sec, prefix_hit = self._get_or_compute_prefix(prefix_ids)
+        sp, prefix_sec, prefix_hit = self._get_or_compute_prefix(prefix_ids, sightings=b_sz)
         l_sys = int(sp["L_sys"])
         suf_lists = [list(ids[l_sys:]) for ids in prompt_ids_wave] if l_sys > 0 else [list(ids) for ids in prompt_ids_wave]
 
@@ -1306,7 +1727,11 @@ class FastGptOssEngine:
         matchers = [self._new_doc_matcher(doc_grammars[i], i) for i in range(b_sz)]
         samp_stats: dict[str, int] = {"top128_fast_hits": 0, "full_vocab_logit_copies": 0}
         any_wave_grammar = any(g is not None for g in doc_grammars)
-        two_phase_budgeted = bool(analysis_budget > 0 and not started_in_final)
+        two_phase_budgeted = bool(analysis_budget > 0 and not started_in_final and not auto_answer_reserve_applied)
+        slot_max_tokens = [int(max_tokens)] * b_sz
+        slot_two_phase_final = [two_phase_budgeted] * b_sz
+        slot_hit_length = [False] * b_sz
+        wave_reserve_fired = False
 
         steps = 0
         t_pp = 0.0
@@ -1472,7 +1897,10 @@ class FastGptOssEngine:
                         ff_skipped[i] += len(ff0)
 
             suf_max = max(len(s) for s in suf_lists)
-            bc = self.model.alloc_batch_cache(sp, B=b_sz, suf_max=suf_max, max_dec=max_tokens)
+            alloc_max_dec = int(max_tokens) + (
+                len(getattr(self, "_trans_ids", ())) + 4 if auto_answer_reserve_applied else 0
+            )
+            bc = self.model.alloc_batch_cache(sp, B=b_sz, suf_max=suf_max, max_dec=alloc_max_dec)
 
             t_pp0 = time.perf_counter()
             lg = self.model.prefill_batch_suffixes(suf_lists, bc, chunk_docs=chunk_docs)
@@ -1583,7 +2011,8 @@ class FastGptOssEngine:
                     if should_stop:
                         finished_flags[orig_i] = True
                         continue
-                    if len(out_ids[orig_i]) >= max_tokens:
+                    if len(out_ids[orig_i]) >= slot_max_tokens[orig_i]:
+                        slot_hit_length[orig_i] = True
                         continue
                     keep_local.append(loc_i)
                     keep_orig.append(orig_i)
@@ -1601,8 +2030,15 @@ class FastGptOssEngine:
             if not b1_tail_mode:
                 if len(keep_orig) == 1 and cur_b > 1:
                     b1_orig_idx = keep_orig[0]
+                    extra_trans_room = (
+                        len(getattr(self, "_trans_ids", ()))
+                        if (auto_answer_reserve_applied and not in_final_slots[b1_orig_idx])
+                        else 0
+                    )
                     b1_cache = self.model.extract_b1_cache(
-                        bc, keep_local[0], max_rem=max_tokens - len(out_ids[b1_orig_idx]) + 8
+                        bc,
+                        keep_local[0],
+                        max_rem=slot_max_tokens[b1_orig_idx] - len(out_ids[b1_orig_idx]) + extra_trans_room + 8,
                     )
                     b1_tail_mode = True
                     del bc
@@ -1613,6 +2049,86 @@ class FastGptOssEngine:
                     compactions += 1
                     keep_local = list(range(len(keep_local)))
                     active_orig = keep_orig
+
+            if (
+                auto_answer_reserve_applied
+                and not wave_reserve_fired
+                and any(
+                    (not in_final_slots[orig_i]) and len(out_ids[orig_i]) >= analysis_budget
+                    for orig_i in keep_orig
+                )
+            ):
+                wave_reserve_fired = True
+                if b1_tail_mode:
+                    assert b1_cache is not None and b1_orig_idx is not None
+                    orig_i = b1_orig_idx
+                    trans_inj, overlap_k = self._remaining_transition_ids(out_ids[orig_i])
+                    pre_len = len(out_ids[orig_i])
+                    ana_ids[orig_i] = list(out_ids[orig_i][:-overlap_k]) if overlap_k > 0 else list(out_ids[orig_i])
+                    out_ids[orig_i] = []
+                    slot_max_tokens[orig_i] = max(1, int(max_tokens) - pre_len)
+                    slot_two_phase_final[orig_i] = True
+                    in_final_slots[orig_i] = True
+                    feed = [next_toks[0]] + trans_inj
+                    lg1_2d = self.model.forward_b1(mx.array([feed], dtype=mx.int32), b1_cache, last_only=True)[0]
+                    pack_1 = self._eval_logits_for_sampling(
+                        lg1_2d, temperature=temperature, top_p=top_p, has_grammar=False
+                    )
+                    steps += 1
+                    tok, _ = self._sample_row_from_eval(
+                        pack_1,
+                        0,
+                        grammar=None,
+                        matcher=None,
+                        temperature=temperature,
+                        top_p=top_p,
+                        rng=rng,
+                        stats_counters=samp_stats,
+                        recent_ids=out_ids[orig_i],
+                    )
+                    out_ids[orig_i].append(tok)
+                    in_fin, should_stop = self._advance_channel_and_check_stop(
+                        tok, out_ids[orig_i], in_final_slots[orig_i]
+                    )
+                    in_final_slots[orig_i] = in_fin
+                    if should_stop or len(out_ids[orig_i]) >= slot_max_tokens[orig_i]:
+                        finished_flags[orig_i] = should_stop
+                        slot_hit_length[orig_i] = (not should_stop) and (len(out_ids[orig_i]) >= slot_max_tokens[orig_i])
+                        keep_orig = []
+                        break
+                    lg1_2d = None
+                    pack_1 = None  # type: ignore[assignment]
+                    next_toks = [tok]
+                    continue
+                if len(keep_local) < int(bc["B"]):
+                    self.model.compact_batch_cache(bc, keep_local)
+                    compactions += 1
+                    keep_local = list(range(len(keep_local)))
+                    active_orig = keep_orig
+                extra_lists = []
+                for orig_i, nt in zip(keep_orig, next_toks):
+                    if not in_final_slots[orig_i]:
+                        trans_inj, overlap_k = self._remaining_transition_ids(out_ids[orig_i])
+                        pre_len = len(out_ids[orig_i])
+                        ana_ids[orig_i] = list(out_ids[orig_i][:-overlap_k]) if overlap_k > 0 else list(out_ids[orig_i])
+                        out_ids[orig_i] = []
+                        slot_max_tokens[orig_i] = max(1, int(max_tokens) - pre_len)
+                        slot_two_phase_final[orig_i] = True
+                        in_final_slots[orig_i] = True
+                        extra_lists.append([nt] + trans_inj)
+                    else:
+                        extra_lists.append([nt])
+                lg = self.model.append_batch_suffixes(extra_lists, bc, chunk_docs=chunk_docs)
+                step_pack = self._eval_logits_for_sampling(
+                    lg, temperature=temperature, top_p=top_p, has_grammar=any_wave_grammar
+                )
+                steps += 1
+                keep_local, keep_orig, next_toks = _consume_logits_step(
+                    step_pack, list(range(len(keep_orig))), keep_orig
+                )
+                lg = None
+                step_pack = None
+                continue
 
             if b1_tail_mode:
                 assert b1_cache is not None and b1_orig_idx is not None
@@ -1685,8 +2201,9 @@ class FastGptOssEngine:
                         tok, out_ids[orig_i], in_final_slots[orig_i]
                     )
                     in_final_slots[orig_i] = in_fin
-                    if should_stop or len(out_ids[orig_i]) >= max_tokens:
+                    if should_stop or len(out_ids[orig_i]) >= slot_max_tokens[orig_i]:
                         finished_flags[orig_i] = should_stop
+                        slot_hit_length[orig_i] = (not should_stop) and (len(out_ids[orig_i]) >= slot_max_tokens[orig_i])
                         keep_orig = []
                         break
                 lg1_2d = None
@@ -1756,7 +2273,9 @@ class FastGptOssEngine:
         return {
             "out_ids": out_ids,
             "ana_ids": ana_ids,
-            "two_phase_final": two_phase_budgeted,
+            "two_phase_final": any(slot_two_phase_final),
+            "two_phase_final_slots": slot_two_phase_final,
+            "hit_length_slots": slot_hit_length,
             "ff_skipped": ff_skipped,
             "mask_hits": mask_hits,
             "finished": finished_flags,
@@ -1790,6 +2309,7 @@ class FastGptOssEngine:
         enable_thinking: bool = False,
         reasoning_effort: str | None = None,
         reasoning_budget: int | None = None,
+        auto_answer_reserve: bool = True,
         compact: bool | None = None,
         collect_telemetry: bool = False,
         collect_valid_lse: bool = False,
@@ -1809,6 +2329,7 @@ class FastGptOssEngine:
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
             reasoning_budget=reasoning_budget,
+            auto_answer_reserve=auto_answer_reserve,
             compact=compact,
             collect_telemetry=collect_telemetry,
             collect_valid_lse=collect_valid_lse,
@@ -1834,6 +2355,7 @@ class FastGptOssEngine:
         enable_thinking: bool = False,
         reasoning_effort: str | None = None,
         reasoning_budget: int | None = None,
+        auto_answer_reserve: bool = True,
         compact: bool | None = None,
         chunk_docs: int = 8,
         collect_telemetry: bool = False,
@@ -1860,13 +2382,24 @@ class FastGptOssEngine:
         has_any_schema = (json_schema is not None) or (
             per_doc_grammars is not None and any(g is not None for g in per_doc_grammars)
         )
+        eff_auto_reserve = bool(auto_answer_reserve and use_chat_template)
         eff_effort, ana_budget = resolve_reasoning_params(
             has_schema=has_any_schema,
             reasoning_effort=reasoning_effort,
             reasoning_budget=reasoning_budget,
             enable_thinking=bool(enable_thinking),
             default_effort=self.default_reasoning_effort,
+            max_tokens=max_tokens,
+            auto_answer_reserve=eff_auto_reserve,
         )
+        auto_reserve_info = _resolve_auto_answer_reserve(
+            has_schema=has_any_schema,
+            eff_effort=eff_effort,
+            reasoning_budget=reasoning_budget,
+            max_tokens=max_tokens,
+            auto_answer_reserve=eff_auto_reserve,
+        )
+        auto_answer_reserve_applied = auto_reserve_info is not None
         started_in_final = eff_effort in ("skip", "none")
 
         with self._lock:
@@ -1902,6 +2435,7 @@ class FastGptOssEngine:
             all_ana_ids: list[list[int]] = [[] for _ in range(n_docs)]
             all_out_in_final: list[bool] = [bool(started_in_final)] * n_docs
             all_finished: list[bool] = [False] * n_docs
+            all_hit_length: list[bool] = [False] * n_docs
             tot_ff = 0
             tot_mask_hits = 0
             tot_pre_sec = 0.0
@@ -1921,7 +2455,7 @@ class FastGptOssEngine:
                 shared_len = 0
                 if n_docs >= 2:
                     prefix_ids, _ = split_lcp_ids(prompt_ids_list)
-                    shared_sp, prefix_sec, _ = self._get_or_compute_prefix(prefix_ids)
+                    shared_sp, prefix_sec, _ = self._get_or_compute_prefix(prefix_ids, sightings=n_docs)
                     tot_prefix_sec += prefix_sec
                     shared_len = int(shared_sp["L_sys"])
                     lcp_val = shared_len
@@ -1929,9 +2463,8 @@ class FastGptOssEngine:
                     waves.append((idx, idx + 1))
                     ids = prompt_ids_list[idx]
                     if n_docs == 1:
-                        matched_sp, _ = self._match_cached_prefix_for_single(ids)
-                        sp_use = matched_sp
-                        sp_len = int(matched_sp["L_sys"]) if matched_sp is not None else 0
+                        sp_use = None
+                        sp_len = 0
                     else:
                         sp_use = shared_sp
                         sp_len = shared_len
@@ -1948,12 +2481,16 @@ class FastGptOssEngine:
                         rng=rng,
                         started_in_final=started_in_final,
                         analysis_budget=ana_budget,
+                        auto_answer_reserve_applied=auto_answer_reserve_applied,
                     )
                     all_out_ids[idx] = res_1["out_ids"]
                     all_ana_ids[idx] = res_1["ana_ids"]
                     if res_1.get("two_phase_final"):
                         all_out_in_final[idx] = True
                     all_finished[idx] = bool(res_1["finished"])
+                    all_hit_length[idx] = bool(res_1.get("hit_length", False))
+                    if n_docs == 1:
+                        lcp_val = max(lcp_val, int(res_1.get("prefix_reused", 0)))
                     tot_ff += int(res_1["ff_skipped"])
                     tot_mask_hits += int(res_1["mask_hits"])
                     tot_pre_sec += float(res_1["prefill_sec"])
@@ -1975,27 +2512,28 @@ class FastGptOssEngine:
                     sub_grammars = [doc_grammars[i] for i in wave_orig]
                     if len(sub_ids) == 1:
                         orig_0 = wave_orig[0]
-                        matched_sp, _ = self._match_cached_prefix_for_single(sub_ids[0])
-                        sp_len = int(matched_sp["L_sys"]) if matched_sp is not None else 0
                         res_1 = self._run_b1_single(
                             sub_ids[0],
                             grammar=sub_grammars[0],
                             doc_index=orig_0,
                             whitespace_flexible=eff_ws,
-                            shared_prefix=matched_sp,
-                            prefix_len=sp_len,
+                            shared_prefix=None,
+                            prefix_len=0,
                             max_tokens=max_tokens,
                             temperature=temperature,
                             top_p=top_p,
                             rng=rng,
                             started_in_final=started_in_final,
                             analysis_budget=ana_budget,
+                            auto_answer_reserve_applied=auto_answer_reserve_applied,
                         )
                         all_out_ids[orig_0] = res_1["out_ids"]
                         all_ana_ids[orig_0] = res_1["ana_ids"]
                         if res_1.get("two_phase_final"):
                             all_out_in_final[orig_0] = True
                         all_finished[orig_0] = bool(res_1["finished"])
+                        all_hit_length[orig_0] = bool(res_1.get("hit_length", False))
+                        lcp_val = max(lcp_val, int(res_1.get("prefix_reused", 0)))
                         tot_ff += int(res_1["ff_skipped"])
                         tot_mask_hits += int(res_1["mask_hits"])
                         tot_pre_sec += float(res_1["prefill_sec"])
@@ -2018,16 +2556,23 @@ class FastGptOssEngine:
                             started_in_final=started_in_final,
                             analysis_budget=ana_budget,
                             chunk_docs=chunk_docs,
+                            auto_answer_reserve_applied=auto_answer_reserve_applied,
                         )
                         w_ana = w_res.get("ana_ids")
                         w_tp_fin = bool(w_res.get("two_phase_final", False))
+                        w_tp_fin_slots = w_res.get("two_phase_final_slots")
+                        w_hit_len_slots = w_res.get("hit_length_slots")
                         for loc_i, orig_i in enumerate(wave_orig):
                             all_out_ids[orig_i] = w_res["out_ids"][loc_i]
                             if w_ana is not None and loc_i < len(w_ana):
                                 all_ana_ids[orig_i] = w_ana[loc_i]
-                            if w_tp_fin:
+                            if (
+                                w_tp_fin_slots is not None and loc_i < len(w_tp_fin_slots) and w_tp_fin_slots[loc_i]
+                            ) or (w_tp_fin_slots is None and w_tp_fin):
                                 all_out_in_final[orig_i] = True
                             all_finished[orig_i] = bool(w_res["finished"][loc_i])
+                            if w_hit_len_slots is not None and loc_i < len(w_hit_len_slots):
+                                all_hit_length[orig_i] = bool(w_hit_len_slots[loc_i])
                             tot_ff += int(w_res["ff_skipped"][loc_i])
                             tot_mask_hits += int(w_res["mask_hits"][loc_i])
                         lcp_val = max(lcp_val, int(w_res["lcp"]))
@@ -2098,7 +2643,7 @@ class FastGptOssEngine:
                     valid_schema_cnt += 1
 
                 finish_reason = "stop" if (all_finished[idx] or (doc_g is not None and is_schema)) else (
-                    "length" if len(gen_ids) >= max_tokens else "stop"
+                    "length" if (all_hit_length[idx] or len(gen_ids) >= max_tokens) else "stop"
                 )
                 items.append(
                     GenerationItem(
@@ -2122,6 +2667,7 @@ class FastGptOssEngine:
                 "mode_used": path_mode,
                 "reasoning_effort": eff_effort,
                 "reasoning_budget": ana_budget,
+                "auto_answer_reserve": bool(auto_answer_reserve_applied),
                 "docs": n_docs,
                 "waves": len(waves),
                 "lcp": lcp_val,
@@ -2146,6 +2692,9 @@ class FastGptOssEngine:
                 "compactions": tot_compactions,
                 "peak_gb": peak_gb,
             }
+            ptree_stat = getattr(self, "prefix_tree", None)
+            if ptree_stat is not None:
+                stats["prefix_tree"] = ptree_stat.stats()
             if getattr(mx, "get_cache_memory", lambda: 0)() > (256 << 20):
                 mx.clear_cache()
             return GenerationBatchResult(items=items, stats=stats)
