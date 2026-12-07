@@ -105,7 +105,7 @@ def test_rotated_sideways_dense_financial_and_payroll_scans_keep_standard_cap(ro
 
 
 def test_rotated_owner_decision_precedence_preserved() -> None:
-    """`tiny_font_scan` and `low_confidence_escape` keep 16.78M precedence even on rotated pages."""
+    """`tiny_font_scan` keeps 8.39M (`fs-1qor`) and `low_confidence_escape` keeps 16.78M precedence even on rotated pages."""
     tiny_rot_pa = _mk_page_analysis(
         width=2000,
         height=3200,
@@ -117,7 +117,8 @@ def test_rotated_owner_decision_precedence_preserved() -> None:
         table_score=1.0,
         escalation_reasons=("financial_table", "tiny_font_scan", "rotated_page"),
     )
-    assert compute_adaptive_max_pixels(tiny_rot_pa, (3200, 2000)) == 16_777_216
+    assert compute_adaptive_max_pixels(tiny_rot_pa, (3200, 2000)) == 8_388_608
+    assert compute_adaptive_max_pixels(tiny_rot_pa, (3200, 2000), tiny_font_max_pixels=16_777_216) == 16_777_216
 
     low_conf_rot_pa = _mk_page_analysis(
         width=2000,

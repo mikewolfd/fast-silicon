@@ -1155,6 +1155,7 @@ class FastOvisOCREngine:
         _post_cap_retries: int = 0,
         _continuation_depth: int = 0,
         _vertical_split_retry_depth: int = 0,
+        _precomputed_prefill: Mapping[str, Any] | None = None,
     ) -> OCRResult:
         """Run end-to-end OCR on one image with Stage-0 crop/orient/adaptive-res, MRoPE VLM decode, PLD, and Markdown cleanup."""
         fmt: OutputFormat = output_format or self.output_format
@@ -1204,172 +1205,197 @@ class FastOvisOCREngine:
         t_total0 = time.perf_counter()
 
         t_prep0 = time.perf_counter()
-        img = load_image(source)
-        vision_res = pre_analysis
-        deskew_meta: dict[str, Any] | None = None
-        if eff_deskew != "off":
-            try:
-                img, d_meta = deskew_document_image(img, mode=eff_deskew)
-                if d_meta.get("applied"):
+        if _precomputed_prefill is not None:
+            vision_res = _precomputed_prefill["vision_res"]
+            vision_ms = float(_precomputed_prefill["vision_ms"])
+            deskew_meta: dict[str, Any] | None = _precomputed_prefill["deskew_meta"]
+            post_deskew_img = _precomputed_prefill["post_deskew_img"]
+            rot_cw = int(_precomputed_prefill["rot_cw"])
+            norm_scan_meta: dict[str, Any] | None = _precomputed_prefill["norm_scan_meta"]
+            oriented_img = _precomputed_prefill["oriented_img"]
+            crop_box: tuple[int, int, int, int] | None = _precomputed_prefill["crop_box"]
+            eff_max_pixels = int(_precomputed_prefill["eff_max_pixels"])
+            vi = _precomputed_prefill["vi"]
+            prompt_ids = _precomputed_prefill["prompt_ids"]
+            inputs_embeds = _precomputed_prefill["inputs_embeds"]
+            cos_a = _precomputed_prefill["cos_a"]
+            sin_a = _precomputed_prefill["sin_a"]
+            rope_delta = int(_precomputed_prefill["rope_delta"])
+            n_dropped_vis = int(_precomputed_prefill["n_dropped_vis"])
+            n_vis_toks = int(_precomputed_prefill["n_vis_toks"])
+            seq_len = len(prompt_ids)
+            prep_ms = 0.0
+            vit_ms = 0.0
+            t_prefill0 = time.perf_counter()
+        else:
+            img = load_image(source)
+            vision_res = pre_analysis
+            deskew_meta: dict[str, Any] | None = None
+            if eff_deskew != "off":
+                try:
+                    img, d_meta = deskew_document_image(img, mode=eff_deskew)
+                    if d_meta.get("applied"):
+                        vision_res = None
+                        deskew_meta = d_meta
+                    elif eff_deskew == "on":
+                        deskew_meta = d_meta
+                except Exception:
+                    if eff_deskew == "on":
+                        deskew_meta = {"applied": False, "reason": "deskew_error"}
+            vision_ms = float(vision_res.timings.apple_vision_ms) if vision_res is not None else 0.0
+            post_deskew_img = img
+
+            # Run lightweight ANE Vision pre-pass when needed for orientation, zoom recovery, or vision+self speculative drafting
+            if vision_res is None and (do_orient or do_zoom or spec_req in ("auto", "vision+self")):
+                try:
+                    vision_res = self._get_vision_prepass().recognize_image(img, page_index=page_index, output_format="raw")
+                    vision_ms = float(vision_res.timings.apple_vision_ms)
+                except Exception:
                     vision_res = None
-                    deskew_meta = d_meta
-                elif eff_deskew == "on":
-                    deskew_meta = d_meta
-            except Exception:
-                if eff_deskew == "on":
-                    deskew_meta = {"applied": False, "reason": "deskew_error"}
-        vision_ms = float(vision_res.timings.apple_vision_ms) if vision_res is not None else 0.0
-        post_deskew_img = img
 
-        # Run lightweight ANE Vision pre-pass when needed for orientation, zoom recovery, or vision+self speculative drafting
-        if vision_res is None and (do_orient or do_zoom or spec_req in ("auto", "vision+self")):
-            try:
-                vision_res = self._get_vision_prepass().recognize_image(img, page_index=page_index, output_format="raw")
-                vision_ms = float(vision_res.timings.apple_vision_ms)
-            except Exception:
-                vision_res = None
+            rot_cw = resolve_vision_rotation_cw(vision_res, auto_orient=do_orient)
+            if rot_cw != 0:
+                img = rotate_image_cw(img, rot_cw)
+            norm_scan_meta: dict[str, Any] | None = None
+            if do_norm_scan:
+                img, norm_scan_meta = normalize_faded_scan_image(img)
+            oriented_img = img
 
-        rot_cw = resolve_vision_rotation_cw(vision_res, auto_orient=do_orient)
-        if rot_cw != 0:
-            img = rotate_image_cw(img, rot_cw)
-        norm_scan_meta: dict[str, Any] | None = None
-        if do_norm_scan:
-            img, norm_scan_meta = normalize_faded_scan_image(img)
-        oriented_img = img
+            crop_box: tuple[int, int, int, int] | None = None
+            if do_crop:
+                img, crop_box = crop_to_ink(img, pad_px=self.crop_pad_px)
 
-        crop_box: tuple[int, int, int, int] | None = None
-        if do_crop:
-            img, crop_box = crop_to_ink(img, pad_px=self.crop_pad_px)
-
-        if max_pixels is not None:
-            eff_max_pixels = max(65_536 if min_pixels is None else max(1024, int(min_pixels)), int(max_pixels))
-        elif do_adaptive and vision_res is not None and vision_res.analysis is not None:
-            eff_max_pixels = compute_adaptive_max_pixels(
-                vision_res.analysis,
-                oriented_img.size,
-                cropped_size=img.size,
-                low_confidence_escape=bool(getattr(self, "low_confidence_escape", False)),
-            )
-        else:
-            eff_max_pixels = 16_777_216
-
-        eff_min_pixels = _resolve_ovis_min_pixels(
-            img.size,
-            min_pixels=min_pixels,
-            max_pixels=max_pixels,
-            output_format=fmt,
-            schema=schema,
-        )
-        if (
-            do_adaptive
-            and min_pixels is None
-            and max_pixels is None
-            and fmt == "markdown"
-            and schema is None
-            and vision_res is not None
-            and vision_res.analysis is not None
-        ):
-            up_min = compute_adaptive_min_pixels(
-                vision_res.analysis,
-                oriented_img.size,
-                max_pixels=eff_max_pixels,
-            )
-            if up_min is not None:
-                eff_min_pixels = max(eff_min_pixels, min(eff_max_pixels, up_min))
-        eff_max_pixels = max(eff_min_pixels, eff_max_pixels)
-
-        if eff_min_pixels == 65_536 and eff_max_pixels == 16_777_216:
-            vi = build_qwen_vision_inputs(img)
-        else:
-            vi = build_qwen_vision_inputs(img, min_pixels=eff_min_pixels, max_pixels=eff_max_pixels)
-        prompt_ids = self._build_prompt_ids(vi.num_visual_tokens, instruction)
-        pos_3d, rope_delta = compute_mrope_positions(
-            prompt_ids,
-            image_grid_thw=[vi.grid_thw],
-            image_token_id=self.image_token_id,
-            spatial_merge_size=self.vision_model.spatial_merge_size,
-        )
-        mrope_sec = self.raw_config.get("text_config", {}).get("rope_parameters", {}).get("mrope_section", (11, 11, 10))
-        cos_a, sin_a = precompute_mrope_trig(
-            pos_3d,
-            rot_dims=self.lm.cfg.rot_dims,
-            rope_theta=self.lm.cfg.rope_theta,
-            mrope_section=tuple(int(x) for x in mrope_sec),
-            dtype=mx.bfloat16,
-        )
-        patch_sz = int(getattr(getattr(self.vision_model, "cfg", None), "patch_size", 16))
-        merge_sz = int(getattr(self.vision_model, "spatial_merge_size", 2))
-        block_sz = patch_sz * merge_sz
-        keep_mask: np.ndarray | None = None
-        if (
-            eff_drop_white
-            and block_sz > 0
-            and vi.resized_height > 0
-            and vi.resized_width > 0
-            and (vi.resized_height % block_sz) == 0
-            and (vi.resized_width % block_sz) == 0
-            and ((vi.resized_height // block_sz) * (vi.resized_width // block_sz)) == vi.num_visual_tokens
-        ):
-            km = compute_safe_white_patch_keep_mask(
-                img,
-                vi.resized_height,
-                vi.resized_width,
-                patch_size=patch_sz,
-                merge_size=merge_sz,
-            )
-            if int(km.sum()) < vi.num_visual_tokens:
-                keep_mask = km
-
-        px_mx = mx.array(vi.pixel_values)
-        mx.eval(cos_a, sin_a, px_mx)
-        prep_ms = (time.perf_counter() - t_prep0) * 1000.0
-
-        t_vit0 = time.perf_counter()
-        vis_feats = self.vision_model(px_mx, [vi.grid_thw])
-        mx.eval(vis_feats)
-        vit_ms = (time.perf_counter() - t_vit0) * 1000.0
-
-        t_prefill0 = time.perf_counter()
-        img_start = prompt_ids.index(self.image_token_id)
-        n_full_vis = int(vis_feats.shape[0])
-        n_dropped_vis = 0
-        if keep_mask is not None and len(keep_mask) == n_full_vis:
-            kept_vis_idx = np.flatnonzero(keep_mask).astype(np.int32)
-            n_kept_vis = int(kept_vis_idx.size)
-            if 0 < n_kept_vis < n_full_vis:
-                n_dropped_vis = n_full_vis - n_kept_vis
-                full_seq_len = len(prompt_ids)
-                vis_feats = mx.take(vis_feats, mx.array(kept_vis_idx, dtype=mx.int32), axis=0)
-                prompt_ids = (
-                    prompt_ids[:img_start]
-                    + ([self.image_token_id] * n_kept_vis)
-                    + prompt_ids[img_start + n_full_vis :]
+            if max_pixels is not None:
+                eff_max_pixels = max(65_536 if min_pixels is None else max(1024, int(min_pixels)), int(max_pixels))
+            elif do_adaptive and vision_res is not None and vision_res.analysis is not None:
+                eff_max_pixels = compute_adaptive_max_pixels(
+                    vision_res.analysis,
+                    oriented_img.size,
+                    cropped_size=img.size,
+                    low_confidence_escape=bool(getattr(self, "low_confidence_escape", False)),
                 )
-                seq_keep = np.concatenate(
-                    [
-                        np.arange(0, img_start, dtype=np.int32),
-                        int(img_start) + kept_vis_idx,
-                        np.arange(img_start + n_full_vis, full_seq_len, dtype=np.int32),
-                    ],
-                    axis=0,
-                )
-                seq_keep_mx = mx.array(seq_keep, dtype=mx.int32)
-                cos_a = mx.take(cos_a, seq_keep_mx, axis=2)
-                sin_a = mx.take(sin_a, seq_keep_mx, axis=2)
-                rope_delta = int(rope_delta) + int(n_dropped_vis)
+            else:
+                eff_max_pixels = 16_777_216
 
-        seq_len = len(prompt_ids)
-        prompt_mx = mx.array([prompt_ids], dtype=mx.int32)
-        text_emb = self.lm.embed_tokens(prompt_mx)
-        img_end = img_start + int(vis_feats.shape[0])
-        inputs_embeds = mx.concatenate(
-            [
-                text_emb[:, :img_start, :],
-                vis_feats[None, :, :].astype(text_emb.dtype),
-                text_emb[:, img_end:, :],
-            ],
-            axis=1,
-        )
+            eff_min_pixels = _resolve_ovis_min_pixels(
+                img.size,
+                min_pixels=min_pixels,
+                max_pixels=max_pixels,
+                output_format=fmt,
+                schema=schema,
+            )
+            if (
+                do_adaptive
+                and min_pixels is None
+                and max_pixels is None
+                and fmt == "markdown"
+                and schema is None
+                and vision_res is not None
+                and vision_res.analysis is not None
+            ):
+                up_min = compute_adaptive_min_pixels(
+                    vision_res.analysis,
+                    oriented_img.size,
+                    max_pixels=eff_max_pixels,
+                )
+                if up_min is not None:
+                    eff_min_pixels = max(eff_min_pixels, min(eff_max_pixels, up_min))
+            eff_max_pixels = max(eff_min_pixels, eff_max_pixels)
+
+            if eff_min_pixels == 65_536 and eff_max_pixels == 16_777_216:
+                vi = build_qwen_vision_inputs(img)
+            else:
+                vi = build_qwen_vision_inputs(img, min_pixels=eff_min_pixels, max_pixels=eff_max_pixels)
+            prompt_ids = self._build_prompt_ids(vi.num_visual_tokens, instruction)
+            pos_3d, rope_delta = compute_mrope_positions(
+                prompt_ids,
+                image_grid_thw=[vi.grid_thw],
+                image_token_id=self.image_token_id,
+                spatial_merge_size=self.vision_model.spatial_merge_size,
+            )
+            mrope_sec = self.raw_config.get("text_config", {}).get("rope_parameters", {}).get("mrope_section", (11, 11, 10))
+            cos_a, sin_a = precompute_mrope_trig(
+                pos_3d,
+                rot_dims=self.lm.cfg.rot_dims,
+                rope_theta=self.lm.cfg.rope_theta,
+                mrope_section=tuple(int(x) for x in mrope_sec),
+                dtype=mx.bfloat16,
+            )
+            patch_sz = int(getattr(getattr(self.vision_model, "cfg", None), "patch_size", 16))
+            merge_sz = int(getattr(self.vision_model, "spatial_merge_size", 2))
+            block_sz = patch_sz * merge_sz
+            keep_mask: np.ndarray | None = None
+            if (
+                eff_drop_white
+                and block_sz > 0
+                and vi.resized_height > 0
+                and vi.resized_width > 0
+                and (vi.resized_height % block_sz) == 0
+                and (vi.resized_width % block_sz) == 0
+                and ((vi.resized_height // block_sz) * (vi.resized_width // block_sz)) == vi.num_visual_tokens
+            ):
+                km = compute_safe_white_patch_keep_mask(
+                    img,
+                    vi.resized_height,
+                    vi.resized_width,
+                    patch_size=patch_sz,
+                    merge_size=merge_sz,
+                )
+                if int(km.sum()) < vi.num_visual_tokens:
+                    keep_mask = km
+
+            px_mx = mx.array(vi.pixel_values)
+            mx.eval(cos_a, sin_a, px_mx)
+            prep_ms = (time.perf_counter() - t_prep0) * 1000.0
+
+            t_vit0 = time.perf_counter()
+            vis_feats = self.vision_model(px_mx, [vi.grid_thw])
+            mx.eval(vis_feats)
+            vit_ms = (time.perf_counter() - t_vit0) * 1000.0
+
+            t_prefill0 = time.perf_counter()
+            img_start = prompt_ids.index(self.image_token_id)
+            n_full_vis = int(vis_feats.shape[0])
+            n_dropped_vis = 0
+            if keep_mask is not None and len(keep_mask) == n_full_vis:
+                kept_vis_idx = np.flatnonzero(keep_mask).astype(np.int32)
+                n_kept_vis = int(kept_vis_idx.size)
+                if 0 < n_kept_vis < n_full_vis:
+                    n_dropped_vis = n_full_vis - n_kept_vis
+                    full_seq_len = len(prompt_ids)
+                    vis_feats = mx.take(vis_feats, mx.array(kept_vis_idx, dtype=mx.int32), axis=0)
+                    prompt_ids = (
+                        prompt_ids[:img_start]
+                        + ([self.image_token_id] * n_kept_vis)
+                        + prompt_ids[img_start + n_full_vis :]
+                    )
+                    seq_keep = np.concatenate(
+                        [
+                            np.arange(0, img_start, dtype=np.int32),
+                            int(img_start) + kept_vis_idx,
+                            np.arange(img_start + n_full_vis, full_seq_len, dtype=np.int32),
+                        ],
+                        axis=0,
+                    )
+                    seq_keep_mx = mx.array(seq_keep, dtype=mx.int32)
+                    cos_a = mx.take(cos_a, seq_keep_mx, axis=2)
+                    sin_a = mx.take(sin_a, seq_keep_mx, axis=2)
+                    rope_delta = int(rope_delta) + int(n_dropped_vis)
+
+            seq_len = len(prompt_ids)
+            n_vis_toks = int(vis_feats.shape[0])
+            prompt_mx = mx.array([prompt_ids], dtype=mx.int32)
+            text_emb = self.lm.embed_tokens(prompt_mx)
+            img_end = img_start + n_vis_toks
+            inputs_embeds = mx.concatenate(
+                [
+                    text_emb[:, :img_start, :],
+                    vis_feats[None, :, :].astype(text_emb.dtype),
+                    text_emb[:, img_end:, :],
+                ],
+                axis=1,
+            )
+            del vis_feats
 
         kv_step = max(256, min(512, seq_len + tok_cap + 64))
         head_dim = int(getattr(getattr(self.lm, "cfg", None), "head_dim", 256))
@@ -1653,13 +1679,24 @@ class FastOvisOCREngine:
                     stop_token_ids=stop_ids,
                 )
                 if pen:
-                    return _pick_token(
-                        lazy_logits_fn(),
-                        hidden_1d=hidden_1d,
-                        recent_tokens=recent_tokens,
-                        table_gram_override=table_gram_override,
-                        json_matcher_override=json_matcher_override,
+                    orig_top1 = int(self._new_to_old[top1_idx])
+                    top1_pen = float(pen.get(orig_top1, 0.0))
+                    # Penalties in `pen` are strictly positive subtractions: when top-1 is unpenalized,
+                    # or its top1-top2 margin exceeds its penalty, argmax is mathematically invariant.
+                    can_skip_pen = top1_pen <= 0.0 or (
+                        stats is not None
+                        and math.isfinite(stats[0])
+                        and stats[1] > -1e29
+                        and (float(stats[0]) - float(stats[1])) > (top1_pen + 1e-4)
                     )
+                    if not can_skip_pen:
+                        return _pick_token(
+                            lazy_logits_fn(),
+                            hidden_1d=hidden_1d,
+                            recent_tokens=recent_tokens,
+                            table_gram_override=table_gram_override,
+                            json_matcher_override=json_matcher_override,
+                        )
 
             active_json_matcher = json_matcher_override if json_matcher_override is not None else json_matcher
             if active_json_matcher is not None and json_gram is not None:
@@ -1778,6 +1815,7 @@ class FastOvisOCREngine:
             and tok_cap >= 32
         )
         loop_run: tuple[int, tuple[int, int]] | None = None  # (gen length at the run's first firing check, that hit)
+        loop_miss_streak = 0
         stopped_on_loop = False
         aborted_loop: tuple[int, int] | None = None
         next_loop_check = 16
@@ -1793,8 +1831,13 @@ class FastOvisOCREngine:
             elif guard_last_retry and len(gen_ids) >= next_loop_check:
                 hit = detect_catastrophic_token_loop(gen_ids, decode_fn=_decode_tokens)
                 if hit is None:
-                    loop_run = None
+                    if loop_run is not None:
+                        loop_miss_streak += 1
+                        if loop_miss_streak >= 3:
+                            loop_run = None
+                            loop_miss_streak = 0
                 else:
+                    loop_miss_streak = 0
                     if loop_run is None:
                         loop_run = (len(gen_ids), hit)
                     if len(gen_ids) - loop_run[0] >= _FINAL_LOOP_STOP_TOKENS:
@@ -2011,10 +2054,35 @@ class FastOvisOCREngine:
                 retry_action = "retry_uncropped"
                 retry_crop = False
                 retry_lb = False
+                reuse_prefill: dict[str, Any] | None = None
             else:
                 retry_action = "retry_loop_breaker"
                 retry_crop = False
                 retry_lb = True
+                # Same uncropped image & vision inputs: reuse ViT + MRoPE + embeddings losslessly.
+                reuse_prefill = (
+                    {
+                        "vision_res": vision_res,
+                        "vision_ms": vision_ms,
+                        "deskew_meta": deskew_meta,
+                        "post_deskew_img": post_deskew_img,
+                        "rot_cw": 0,
+                        "norm_scan_meta": norm_scan_meta,
+                        "oriented_img": oriented_img,
+                        "crop_box": None,
+                        "eff_max_pixels": eff_max_pixels,
+                        "vi": vi,
+                        "prompt_ids": prompt_ids,
+                        "inputs_embeds": inputs_embeds,
+                        "cos_a": cos_a,
+                        "sin_a": sin_a,
+                        "rope_delta": rope_delta,
+                        "n_dropped_vis": n_dropped_vis,
+                        "n_vis_toks": n_vis_toks,
+                    }
+                    if crop_box is None
+                    else None
+                )
             retry_res = self.ocr_image(
                 oriented_img,
                 page_index=page_index,
@@ -2046,6 +2114,7 @@ class FastOvisOCREngine:
                 _loop_retry_depth=int(_loop_retry_depth) + 1,
                 _post_cap_retries=int(_post_cap_retries) + (1 if post_cap_abort else 0),
                 _vertical_split_retry_depth=int(_vertical_split_retry_depth),
+                _precomputed_prefill=reuse_prefill,
             )
             rt = retry_res.timings
             merged_dec_ms = decode_ms + float(rt.decode_ms)
@@ -2405,7 +2474,7 @@ class FastOvisOCREngine:
                 total_ms=round(total_ms, 3),
                 decode_tps=round(decode_tps, 2),
                 prompt_tokens=int(seq_len),
-                visual_tokens=int(vis_feats.shape[0]),
+                visual_tokens=int(n_vis_toks),
                 generated_tokens=int(total_gen),
                 drafted_tokens=int(drafted_tokens),
                 accepted_draft_tokens=int(accepted_draft_tokens),

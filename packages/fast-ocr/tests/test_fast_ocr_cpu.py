@@ -2967,6 +2967,64 @@ def test_ovis_last_loop_retry_stops_and_trims_cpu(tmp_path: Path, monkeypatch: p
         mx.set_default_device(prev_dev)
 
 
+def test_ovis_retry_loop_breaker_reuses_vit_and_flicker_hysteresis_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify retry_loop_breaker reuses ViT on uncropped retries, keeps flicker hysteresis, and preserves GPU fast-path parity (fs-kjnd)."""
+    import fast_ocr.ovis_engine as oe
+
+    prefix = list(range(200, 240))
+    cycle = list(range(10, 22))  # p = 12
+
+    def _next_tok(state: dict[str, int], eos_id: int) -> int:
+        i = state["attempt_step"]
+        return prefix[i] if i < len(prefix) else cycle[(i - len(prefix)) % len(cycle)]
+
+    eng, _ftok, _state = _build_stub_ovis_engine(tmp_path, monkeypatch, _next_tok, eos_alt_logit=-20.0)
+    vit_calls = 0
+    orig_vm = eng.vision_model
+
+    class _CountingVM:
+        def __call__(self, px: Any, grid: Any) -> Any:
+            nonlocal vit_calls
+            vit_calls += 1
+            return orig_vm(px, grid)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(orig_vm, name)
+
+    eng.vision_model = _CountingVM()  # type: ignore[assignment]
+
+    # Flicker detector: on the last retry, inject a single transient `None` mid-loop (simulating rep4 dipping 0.60 -> 0.584).
+    orig_detect = oe.detect_catastrophic_token_loop
+    last_retry_hits = 0
+
+    def _flickering_detect(token_ids: Any, **kw: Any) -> tuple[int, int] | None:
+        nonlocal last_retry_hits
+        hit = orig_detect(token_ids, **kw)
+        if hit is not None and vit_calls >= 1:
+            last_retry_hits += 1
+            if last_retry_hits == 4:
+                return None  # single dip must NOT wipe loop_run under 3-check hysteresis
+        return hit
+
+    monkeypatch.setattr(oe, "detect_catastrophic_token_loop", _flickering_detect)
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        im = Image.new("RGB", (64, 64), "white")
+        # Uncropped initial call -> retry_loop_breaker reuses ViT (1 ViT call total across 2 attempts!)
+        res = eng.ocr_image(im, crop_margins=False, max_tokens=400, auto_loop_recover=True)
+        assert vit_calls == 1, f"Expected 1 ViT call across retry_loop_breaker, got {vit_calls}"
+        assert res.metadata["loop_recovery"]["action"] == "retry_loop_breaker"
+        assert res.metadata["loop_trim"]["action"] == "trim_last_retry"
+        assert res.metadata["loop_trim"]["decoded_tokens"] == 400
+        assert res.finish_reason == "stop"
+    finally:
+        mx.set_default_device(prev_dev)
+
+
 def test_ovis_post_cap_retry_limit_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A page that reaches the cap with a repetitive tail but no in-decode loop fire is retried once, not twice."""
     import fast_ocr.ovis_engine as oe

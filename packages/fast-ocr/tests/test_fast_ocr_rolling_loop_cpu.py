@@ -262,6 +262,76 @@ def test_detect_catastrophic_token_loop_separator_and_table_guardrails_cpu() -> 
     assert detect_catastrophic_token_loop([21] * 16, decode_fn=dec) == (1, 16)
 
 
+def test_detect_catastrophic_token_loop_incrementing_clauses_and_long_tail_cpu() -> None:
+    """Catch incrementing numbered-clause loops (fs-kjnd) without false-flagging diverse numbered lists."""
+    # Build a token mapping where each numbered GDPR-like clause is ~22 tokens with incrementing numbers.
+    vocab: dict[int, str] = {
+        1: "\n",
+        2: ". ",
+        3: "The",
+        4: " processing",
+        5: " of",
+        6: " personal",
+        7: " data",
+        8: " shall",
+        9: " be",
+        10: " subject",
+        11: " to",
+        12: " the",
+        13: " rights",
+        14: " of",
+        15: " the",
+        16: " data",
+        17: " subjects",
+        18: ".",
+        19: " right",
+        20: " subject",
+    }
+    for n in range(1, 30):
+        vocab[100 + n] = str(n)
+    dec = lambda ids: "".join(vocab.get(int(t), f" w{int(t)}") for t in ids)
+
+    # 1. Alternating singular/plural incrementing clause loop (`1. ... 12. ...`, 264 tokens):
+    #    128-token tail sits near the 0.60 boundary, while 256-token tail + digit-normalized line check catch it cleanly.
+    inc_loop: list[int] = []
+    for k in range(1, 13):
+        if k % 3 == 0:
+            body = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 19, 14, 15, 16, 20, 18, 1]
+        else:
+            body = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 1]
+        inc_loop.extend([100 + k, 2] + body)
+    assert detect_catastrophic_token_loop(inc_loop, decode_fn=dec) == (0, len(inc_loop))
+
+    # 2. Longer incrementing clause with two changing numbers per line (rep4 in [0.30, 0.60), caught by line normalizer):
+    long_vocab = dict(vocab)
+    for n in range(1, 30):
+        long_vocab[200 + n] = f" {100 + n}"
+        long_vocab[300 + n] = f" {200 + n}"
+    long_dec = lambda ids: "".join(long_vocab.get(int(t), f" tok{int(t)}") for t in ids)
+    dual_num_loop: list[int] = []
+    for k in range(1, 9):
+        dual_num_loop.extend(
+            [100 + k, 2, 3, 4, 200 + k, 5, 6, 7, 8, 9, 10, 300 + k, 11, 12, 13, 14, 15, 16, 17, 18, 1]
+        )
+    # Pad prefix so total >= 192 tokens
+    dual_num_seq = list(range(500, 560)) + dual_num_loop
+    assert detect_catastrophic_token_loop(dual_num_seq, decode_fn=long_dec) == (0, len(dual_num_seq))
+
+    # 3. Legitimate numbered list with diverse body text must NEVER false-trigger:
+    diverse_vocab = dict(vocab)
+    diverse_lines: list[int] = []
+    tid = 600
+    for k in range(1, 15):
+        diverse_lines.extend([100 + k, 2])
+        for _ in range(16):
+            diverse_vocab[tid] = f" uniqueWord{tid}"
+            diverse_lines.append(tid)
+            tid += 1
+        diverse_lines.append(1)
+    diverse_dec = lambda ids: "".join(diverse_vocab.get(int(t), "") for t in ids)
+    assert detect_catastrophic_token_loop(diverse_lines, decode_fn=diverse_dec) is None
+
+
 @pytest.mark.parametrize("use_pld", [False, True])
 @pytest.mark.parametrize("kv_mode", ["bf16", "q8", "q4_quarot"])
 def test_rolling_multimodal_loop_eviction_refill_and_sibling_parity_cpu(

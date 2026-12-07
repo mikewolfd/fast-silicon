@@ -124,15 +124,15 @@ def test_ordered_pld_corpus_and_adaptive_max_pixels() -> None:
     assert large_mp < 1_600_000
     assert estimate_visual_tokens((1700, 2200), max_pixels=large_mp) < estimate_visual_tokens((1700, 2200)) * 0.45
 
-    # Tiny-font or low-confidence escalations keep full 16.78M native budget; normal pages cap at 3.15M!
+    # Tiny-font escalations cap at 8.39M (`fs-1qor`) to avoid 12–48 MP ViT blow-up; normal pages cap at 3.15M!
     assert compute_adaptive_max_pixels(_mk_analysis(med_h=0.008), (1700, 2200)) == 3_145_728
     assert compute_adaptive_max_pixels(
         _mk_analysis(med_h=0.008, reasons=("tiny_font_scan",)),
         (1700, 2200),
-    ) == 16_777_216
+    ) == 8_388_608
     # Owner decision 2026-11-28: low_vision_confidence without tiny_font_scan takes the standard 3.15M cap (flat, not the
-    # line-height scaling), whatever other reasons the page carries; tiny-font pages keep the escape;
-    # low_confidence_escape=True restores the old bypass.
+    # line-height scaling), whatever other reasons the page carries; tiny-font pages take the 8.39M cap;
+    # low_confidence_escape=True restores the old 16.78M bypass.
     assert compute_adaptive_max_pixels(
         _mk_analysis(med_h=0.020, reasons=("low_vision_confidence",)),
         (1700, 2200),
@@ -148,7 +148,7 @@ def test_ordered_pld_corpus_and_adaptive_max_pixels() -> None:
     assert compute_adaptive_max_pixels(
         _mk_analysis(med_h=0.008, reasons=("low_vision_confidence", "tiny_font_scan")),
         (1700, 2200),
-    ) == 16_777_216
+    ) == 8_388_608
     assert compute_adaptive_max_pixels(
         _mk_analysis(med_h=0.020, reasons=("low_vision_confidence",)),
         (1700, 2200),

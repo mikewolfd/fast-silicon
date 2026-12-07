@@ -101,14 +101,18 @@ def compute_adaptive_max_pixels(
     min_max_pixels: int = 786_432,
     default_max_pixels: int = 16_777_216,
     standard_max_pixels: int = 3_145_728,
+    tiny_font_max_pixels: int = 8_388_608,
     min_scale: float = 0.25,
     low_confidence_escape: bool = False,
 ) -> int:
     """Compute a lossless `max_pixels` cap for `build_qwen_vision_inputs` from ANE `median_line_height`.
 
     Standard pages are capped at `standard_max_pixels` (`3.15M` px = `1.873x` faster `olmOCR-bench`
-    and `-1.94 GB` peak memory with zero accuracy loss); `"tiny_font_scan"` pages keep the full
-    `default_max_pixels` (`16.78M` px) bypass.
+    and `-1.94 GB` peak memory with zero accuracy loss). `"tiny_font_scan"` pages are capped at
+    `tiny_font_max_pixels` (`8.39M` px, `fs-1qor`), preventing quadratic ViT blow-up and OOD RoPE
+    degradation on 12–48 MP smartphone photos (`+2.25 pp` across 10 >10 MP photos, `+3.02 pp` on
+    24–36 MP photos, `1.90x` faster wall, `-1.21 GiB` peak Metal VRAM, `0.00 pp` delta on
+    `olmOCR` tiny-font pages).
 
     Pages with `"low_vision_confidence"` but without `"tiny_font_scan"` take the flat standard cap, whatever other
     reasons they carry (`"multi_column_table"`, `"formula_or_math"`, ...). This is an owner decision of 2026-11-28, taken
@@ -134,7 +138,9 @@ def compute_adaptive_max_pixels(
     if analysis.line_count < 6 or analysis.median_line_height <= 0.0:
         return eff_cap
     reasons = set(analysis.escalation_reasons)
-    if "tiny_font_scan" in reasons or (low_confidence_escape and "low_vision_confidence" in reasons):
+    if "tiny_font_scan" in reasons:
+        return min(int(default_max_pixels), int(tiny_font_max_pixels))
+    if low_confidence_escape and "low_vision_confidence" in reasons:
         return int(default_max_pixels)
     if "low_vision_confidence" in reasons:
         return eff_cap
