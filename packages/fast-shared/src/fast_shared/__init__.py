@@ -170,8 +170,10 @@ from .hf import DEFAULT_TOKENIZER_FILES, copy_tokenizer_files, resolve_hf_model_
 from .hybrid_retrieval import (
     DEFAULT_GENRM_RERANK_SYSTEM,
     ENGLISH_STOPWORDS,
+    VALID_FUSION_MODES,
     VALID_RETRIEVAL_MODES,
     BM25Index,
+    FusionMode,
     GenRMRerankFusion,
     HybridRetrievalPipeline,
     HybridSearchHit,
@@ -182,6 +184,8 @@ from .hybrid_retrieval import (
     rrf_fuse,
     rrf_fuse_batch,
     split_subchunk_spans,
+    tmm_cc_fuse,
+    tmm_cc_fuse_batch,
     tokenize_lexical,
 )
 from .mtp_breaker import MtpCircuitBreaker, MtpCircuitBreakerConfig, recommended_mtp_breaker_config
@@ -1371,6 +1375,10 @@ __all__ = [
     "evaluate_subspace_whitened_capture_fp64",
     "project_lora_a_nullspace_np",
     "project_lora_grad_nullspace_mx",
+    "FusionMode",
+    "VALID_FUSION_MODES",
+    "tmm_cc_fuse",
+    "tmm_cc_fuse_batch",
 ]
 
 

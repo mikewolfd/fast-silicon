@@ -69,6 +69,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_rd_winners_cpu.py \
 		packages/fast-shared/tests/test_bench_memory.py \
 		packages/fast-shared/tests/test_hybrid_rerank_cpu.py \
+		packages/fast-shared/tests/test_tmm_cc_fusion_cpu.py \
 		packages/fast-shared/tests/test_maxsim_genrm_cpu.py \
 		packages/fast-shared/tests/test_metal_mpp_int8_cpu.py \
 		packages/fast-shared/tests/test_l5_lattice_cpu.py \

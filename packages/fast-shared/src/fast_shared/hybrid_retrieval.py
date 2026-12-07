@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+import heapq
 import math
 import re
 import threading
@@ -50,6 +51,8 @@ VALID_RETRIEVAL_MODES: frozenset[str] = frozenset(
         "margin_maxsim_rerank",
     }
 )
+FusionMode = Literal["rrf", "tmm_cc"]
+VALID_FUSION_MODES: frozenset[str] = frozenset({"rrf", "tmm_cc"})
 
 # High-frequency function words only; deliberately retains negation and modal terms
 # ("no", "not", "without", "unless", "shall", "must") that govern legal/argument polarity.
@@ -696,6 +699,355 @@ def rrf_fuse_batch(
     ]
 
 
+def _validate_tmm_cc_params(
+    n_rankings: int,
+    *,
+    weights: Sequence[float] | None,
+    top_k: int | None,
+    theoretical_mins: Sequence[float | None] | None,
+    eps: float,
+) -> tuple[list[float], tuple[float | None, ...], int | None, float]:
+    eff_eps = _validate_finite_nonneg(eps, "eps")
+    eff_top_k: int | None = None
+    if top_k is not None:
+        if isinstance(top_k, (bool, np.bool_)) or not isinstance(top_k, (int, np.integer)) or int(top_k) < 0:
+            raise ValueError(f"top_k must be a non-negative integer, got {top_k!r}")
+        eff_top_k = int(top_k)
+
+    if weights is not None:
+        if len(weights) != n_rankings:
+            raise ValueError(
+                f"weights length ({len(weights)}) must match rankings length ({n_rankings})"
+            )
+        raw_weights = [_validate_finite_nonneg(w, f"weights[{i}]") for i, w in enumerate(weights)]
+        if n_rankings > 0:
+            w_sum = math.fsum(raw_weights)
+            if not math.isfinite(w_sum) or w_sum <= 0.0:
+                raise ValueError("weights must contain at least one positive finite value")
+            norm_weights = [w / w_sum for w in raw_weights]
+        else:
+            norm_weights = []
+    else:
+        norm_weights = [1.0 / float(n_rankings)] * n_rankings if n_rankings > 0 else []
+
+    if theoretical_mins is not None:
+        if len(theoretical_mins) != n_rankings:
+            raise ValueError(
+                f"theoretical_mins length ({len(theoretical_mins)}) must match rankings length ({n_rankings})"
+            )
+        parsed_tmins: list[float | None] = []
+        for i, tm in enumerate(theoretical_mins):
+            if tm is None:
+                parsed_tmins.append(None)
+            elif isinstance(tm, (bool, np.bool_)) or not isinstance(
+                tm, (int, float, np.integer, np.floating)
+            ):
+                raise ValueError(
+                    f"theoretical_mins[{i}] must be a finite number or None, got {tm!r}"
+                )
+            else:
+                tm_f = float(tm)
+                if not math.isfinite(tm_f):
+                    raise ValueError(
+                        f"theoretical_mins[{i}] must be finite or None, got {tm!r}"
+                    )
+                parsed_tmins.append(tm_f)
+        eff_tmins = tuple(parsed_tmins)
+    elif n_rankings == 2:
+        # Hybrid dense + lexical default (Bruch et al., arXiv:2210.11934v2; verified in Probe 2A):
+        # empirical min-max for dense cosine/IP top-k (ranking 0) + theoretical 0.0 floor for BM25 (ranking 1).
+        eff_tmins = (None, 0.0)
+    else:
+        eff_tmins = tuple(None for _ in range(n_rankings))
+
+    return norm_weights, eff_tmins, eff_top_k, eff_eps
+
+
+def _tmm_cc_fuse_validated(
+    rankings_with_scores: Sequence[
+        tuple[Sequence[_DocKey] | np.ndarray, Sequence[float] | np.ndarray]
+    ],
+    *,
+    norm_weights: Sequence[float],
+    eff_tmins: Sequence[float | None],
+    eff_top_k: int | None,
+    eff_eps: float,
+) -> list[tuple[_DocKey, float]]:
+    if not rankings_with_scores or eff_top_k == 0:
+        return []
+
+    fused_scores: dict[Any, float] = {}
+    all_ints = True
+    all_strs = True
+    isfinite = math.isfinite
+
+    for r_idx, (entry, weight, tmin_r) in enumerate(
+        zip(rankings_with_scores, norm_weights, eff_tmins, strict=True)
+    ):
+        if isinstance(entry, (str, bytes)) or not isinstance(entry, Sequence) or len(entry) != 2:
+            raise ValueError(
+                f"rankings_with_scores[{r_idx}] must be a (doc_ids, scores) 2-tuple"
+            )
+        raw_ids, raw_scs = entry
+        if (
+            isinstance(raw_ids, (str, bytes))
+            or isinstance(raw_scs, (str, bytes))
+            or not isinstance(raw_ids, (Sequence, np.ndarray))
+            or not isinstance(raw_scs, (Sequence, np.ndarray))
+        ):
+            raise ValueError(
+                f"rankings_with_scores[{r_idx}] doc_ids and scores must be sequences or 1D arrays, not str/bytes"
+            )
+        if isinstance(raw_ids, np.ndarray) and raw_ids.ndim != 1:
+            raise ValueError(
+                f"rankings_with_scores[{r_idx}] doc_ids array must be 1D, got shape {raw_ids.shape}"
+            )
+        if isinstance(raw_scs, np.ndarray) and raw_scs.ndim != 1:
+            raise ValueError(
+                f"rankings_with_scores[{r_idx}] scores array must be 1D, got shape {raw_scs.shape}"
+            )
+        if len(raw_ids) != len(raw_scs):
+            raise ValueError(
+                f"rankings_with_scores[{r_idx}] doc_ids length ({len(raw_ids)}) != scores length ({len(raw_scs)})"
+            )
+        if len(raw_ids) == 0:
+            continue
+
+        dedup: dict[Any, float] = {}
+        if (
+            isinstance(raw_ids, np.ndarray)
+            and isinstance(raw_scs, np.ndarray)
+            and raw_ids.dtype.kind in ("i", "u")
+            and raw_scs.dtype.kind in ("i", "u", "f")
+        ):
+            all_strs = False
+            for doc_id, sc in zip(raw_ids.tolist(), raw_scs.tolist(), strict=True):
+                if doc_id < 0:
+                    continue
+                if not isfinite(sc):
+                    raise ValueError(f"rankings_with_scores[{r_idx}] contains non-finite scores")
+                prev = dedup.get(doc_id)
+                if prev is None or sc > prev:
+                    dedup[doc_id] = float(sc)
+        else:
+            id_seq = raw_ids.tolist() if isinstance(raw_ids, np.ndarray) else raw_ids
+            sc_seq = raw_scs.tolist() if isinstance(raw_scs, np.ndarray) else raw_scs
+            for raw_id, raw_sc in zip(id_seq, sc_seq, strict=True):
+                doc_id = _normalize_doc_key(raw_id)
+                is_int = isinstance(doc_id, int) and not isinstance(doc_id, bool)
+                if is_int and doc_id < 0:
+                    continue
+                if not is_int:
+                    all_ints = False
+                if not isinstance(doc_id, str):
+                    all_strs = False
+                if isinstance(raw_sc, (bool, np.bool_)) or not isinstance(
+                    raw_sc, (int, float, np.integer, np.floating)
+                ):
+                    raise ValueError(
+                        f"rankings_with_scores[{r_idx}] score must be a finite number, got {raw_sc!r}"
+                    )
+                sc = float(raw_sc)
+                if not isfinite(sc):
+                    raise ValueError(
+                        f"rankings_with_scores[{r_idx}] contains non-finite score {raw_sc!r}"
+                    )
+                prev = dedup.get(doc_id)
+                if prev is None or sc > prev:
+                    dedup[doc_id] = sc
+
+        if not dedup:
+            continue
+
+        vals = dedup.values()
+        s_min = min(vals)
+        s_max = max(vals)
+        m_r = s_min if tmin_r is None else (tmin_r if tmin_r < s_min else s_min)
+        span = s_max - m_r
+
+        if span <= eff_eps or weight == 0.0:
+            if weight == 0.0:
+                contrib = 0.0
+            else:
+                const_norm = (
+                    (1.0 if s_max > 0.0 else 0.0)
+                    if tmin_r is None
+                    else (1.0 if s_max > m_r else 0.0)
+                )
+                contrib = weight * const_norm
+            if not fused_scores:
+                fused_scores = {doc_id: contrib for doc_id in dedup}
+            else:
+                for doc_id in dedup:
+                    fused_scores[doc_id] = fused_scores.get(doc_id, 0.0) + contrib
+        else:
+            scale = weight / span
+            if not fused_scores:
+                fused_scores = {
+                    doc_id: (
+                        0.0
+                        if (val := (sc - m_r) * scale) < 0.0
+                        else (weight if val > weight else val)
+                    )
+                    for doc_id, sc in dedup.items()
+                }
+            else:
+                for doc_id, sc in dedup.items():
+                    val = (sc - m_r) * scale
+                    if val < 0.0:
+                        val = 0.0
+                    elif val > weight:
+                        val = weight
+                    fused_scores[doc_id] = fused_scores.get(doc_id, 0.0) + val
+
+    if not fused_scores:
+        return []
+
+    limit = len(fused_scores) if eff_top_k is None else min(eff_top_k, len(fused_scores))
+    if all_ints or all_strs:
+        if limit < len(fused_scores):
+            return heapq.nsmallest(limit, fused_scores.items(), key=lambda kv: (-kv[1], kv[0]))
+        return sorted(fused_scores.items(), key=lambda kv: (-kv[1], kv[0]))
+    return sorted(fused_scores.items(), key=lambda kv: -kv[1])[:limit]
+
+
+def tmm_cc_fuse(
+    rankings_with_scores: Sequence[
+        tuple[Sequence[_DocKey] | np.ndarray, Sequence[float] | np.ndarray]
+    ],
+    *,
+    weights: Sequence[float] | None = None,
+    top_k: int | None = None,
+    theoretical_mins: Sequence[float | None] | None = None,
+    eps: float = 1e-12,
+) -> list[tuple[_DocKey, float]]:
+    """Fuse multiple scored rankings via Theoretical-Min-Max Convex Combination (TMM+CC).
+
+    Implements score-aware convex combination (Bruch et al., ``arXiv:2210.11934v2``):
+    each ranking ``r`` is normalized to ``[0, 1]`` using effective floor
+    ``m_r = min(tmin_r, min(s))`` (or empirical ``min(s)`` when ``tmin_r is None``)
+    and empirical ceiling ``M_r = max(s)``, then combined with normalized convex
+    weights ``w_r = weights[r] / sum(weights)`` over the union of non-sentinel doc IDs
+    (absent docs contribute ``0.0``).
+
+    When ``theoretical_mins is None``:
+    - For 2 rankings (standard dense + lexical hybrid), defaults to ``(None, 0.0)``
+      (empirical min-max on dense cosine/IP top-k and theoretical ``0.0`` floor on BM25).
+    - For ``M != 2`` rankings, defaults to per-ranking empirical min-max ``(None, ...)``.
+
+    Negative integer sentinels (such as ``-1`` padding) are ignored, duplicate doc IDs
+    within a single ranking retain their maximum score, and ties break deterministically
+    by ``(-fused_score, doc_id)``.
+    """
+    norm_weights, eff_tmins, eff_top_k, eff_eps = _validate_tmm_cc_params(
+        len(rankings_with_scores),
+        weights=weights,
+        top_k=top_k,
+        theoretical_mins=theoretical_mins,
+        eps=eps,
+    )
+    return _tmm_cc_fuse_validated(
+        rankings_with_scores,
+        norm_weights=norm_weights,
+        eff_tmins=eff_tmins,
+        eff_top_k=eff_top_k,
+        eff_eps=eff_eps,
+    )
+
+
+def tmm_cc_fuse_batch(
+    rankings_with_scores_per_retriever: Sequence[
+        tuple[
+            Sequence[Sequence[_DocKey] | np.ndarray] | np.ndarray,
+            Sequence[Sequence[float] | np.ndarray] | np.ndarray,
+        ]
+    ],
+    *,
+    weights: Sequence[float] | None = None,
+    top_k: int | None = None,
+    theoretical_mins: Sequence[float | None] | None = None,
+    eps: float = 1e-12,
+) -> list[list[tuple[_DocKey, float]]]:
+    """Batch wrapper over :func:`tmm_cc_fuse` across ``Q`` queries."""
+    norm_weights, eff_tmins, eff_top_k, eff_eps = _validate_tmm_cc_params(
+        len(rankings_with_scores_per_retriever),
+        weights=weights,
+        top_k=top_k,
+        theoretical_mins=theoretical_mins,
+        eps=eps,
+    )
+    if not rankings_with_scores_per_retriever:
+        return []
+
+    validated_batches: list[tuple[Any, Any]] = []
+    n_queries: int | None = None
+    for idx, entry in enumerate(rankings_with_scores_per_retriever):
+        if isinstance(entry, (str, bytes)) or not isinstance(entry, Sequence) or len(entry) != 2:
+            raise ValueError(
+                f"Retriever {idx} entry must be a (doc_ids_batch, scores_batch) 2-tuple"
+            )
+        ids_batch, sc_batch = entry
+        if (
+            isinstance(ids_batch, (str, bytes))
+            or isinstance(sc_batch, (str, bytes))
+            or not isinstance(ids_batch, (Sequence, np.ndarray))
+            or not isinstance(sc_batch, (Sequence, np.ndarray))
+        ):
+            raise ValueError(
+                f"Retriever {idx} batch doc_ids and scores must be sequences or 2D arrays"
+            )
+        if isinstance(ids_batch, np.ndarray) and ids_batch.ndim != 2:
+            raise ValueError(
+                f"Retriever {idx} doc_ids ndarray batch must be 2D [Q, K], got shape {ids_batch.shape}"
+            )
+        if isinstance(sc_batch, np.ndarray) and sc_batch.ndim != 2:
+            raise ValueError(
+                f"Retriever {idx} scores ndarray batch must be 2D [Q, K], got shape {sc_batch.shape}"
+            )
+        if len(ids_batch) != len(sc_batch):
+            raise ValueError(
+                f"Retriever {idx} doc_ids batch length ({len(ids_batch)}) != scores batch length ({len(sc_batch)})"
+            )
+        if n_queries is None:
+            n_queries = len(ids_batch)
+        elif len(ids_batch) != n_queries:
+            raise ValueError(
+                f"Retriever {idx} has {len(ids_batch)} queries, expected {n_queries}"
+            )
+        validated_batches.append((ids_batch, sc_batch))
+
+    assert n_queries is not None
+    return [
+        _tmm_cc_fuse_validated(
+            [(ids_b[qi], sc_b[qi]) for ids_b, sc_b in validated_batches],
+            norm_weights=norm_weights,
+            eff_tmins=eff_tmins,
+            eff_top_k=eff_top_k,
+            eff_eps=eff_eps,
+        )
+        for qi in range(n_queries)
+    ]
+
+
+def _compute_rrf_score_from_ranks(
+    doc_idx: int,
+    d_rank_map: Mapping[int, tuple[int, float]],
+    b_rank_map: Mapping[int, tuple[int, float]],
+    *,
+    rrf_k: float,
+    dense_weight: float,
+    bm25_weight: float,
+) -> float:
+    total = 0.0
+    d_info = d_rank_map.get(doc_idx)
+    if d_info is not None and dense_weight > 0.0:
+        total += dense_weight / (rrf_k + float(d_info[0]))
+    b_info = b_rank_map.get(doc_idx)
+    if b_info is not None and bm25_weight > 0.0:
+        total += bm25_weight / (rrf_k + float(b_info[0]))
+    return float(total)
+
+
 @dataclass(frozen=True)
 class HybridSearchHit:
     """Detailed per-hit provenance from :meth:`HybridRetrievalPipeline.search_detailed`."""
@@ -710,6 +1062,7 @@ class HybridSearchHit:
     bm25_rank: int | None = None
     laya_score: float | None = None
     rerank_decision: str | None = None
+    fusion_mode: str | None = None
 
 
 def _is_laya_reranker_instance(obj: Any) -> bool:
@@ -1253,6 +1606,7 @@ class HybridRetrievalPipeline:
         margin_gap_rank: int = 4,
         rerank_margin_threshold: float | None = None,
         neighbor_context_chars: int = 300,
+        fusion_mode: FusionMode = "rrf",
     ) -> None:
         if bm25_index.num_docs != dense_index.num_docs:
             raise ValueError(
@@ -1332,6 +1686,14 @@ class HybridRetrievalPipeline:
         self._owns_reranker: bool = False
         if reranker is not None:
             self._reranker = self._wrap_reranker(reranker)
+
+        if fusion_mode not in VALID_FUSION_MODES:
+            raise ValueError(
+                f"fusion_mode must be one of {sorted(VALID_FUSION_MODES)}, got {fusion_mode!r}"
+            )
+        if fusion_mode == "tmm_cc" and (eff_dw + eff_bw) <= 0.0:
+            raise ValueError("dense_weight + bm25_weight must be > 0 for fusion_mode='tmm_cc'")
+        self.fusion_mode: FusionMode = fusion_mode
 
     def _wrap_reranker(self, obj: Any, *, owns_backend: bool = False) -> Any:
         if _is_laya_reranker_instance(obj):
@@ -1414,6 +1776,7 @@ class HybridRetrievalPipeline:
         margin_gap_rank: int = 4,
         rerank_margin_threshold: float | None = None,
         neighbor_context_chars: int = 300,
+        fusion_mode: FusionMode = "rrf",
     ) -> HybridRetrievalPipeline:
         """Build dense ``CompactRetrievalIndex`` + ``BM25Index`` + optional MaxSim & Laya/GenRM reranker."""
         if isinstance(vectors, CompactRetrievalIndex):
@@ -1509,6 +1872,7 @@ class HybridRetrievalPipeline:
             margin_gap_rank=margin_gap_rank,
             rerank_margin_threshold=rerank_margin_threshold,
             neighbor_context_chars=neighbor_context_chars,
+            fusion_mode=fusion_mode,
         )
 
     def _effective_maxsim_index(self) -> CompactRetrievalIndex:
@@ -1539,6 +1903,14 @@ class HybridRetrievalPipeline:
             if self.doc_texts is None:
                 raise ValueError(f"mode={mode!r} requires `doc_texts` to format candidates")
         return mode
+
+    def _resolve_fusion_mode(self, fusion_mode: FusionMode | None) -> FusionMode:
+        eff = self.fusion_mode if fusion_mode is None else fusion_mode
+        if eff not in VALID_FUSION_MODES:
+            raise ValueError(
+                f"fusion_mode must be one of {sorted(VALID_FUSION_MODES)}, got {eff!r}"
+            )
+        return eff
 
     def _build_laya_candidates(
         self,
@@ -1709,7 +2081,9 @@ class HybridRetrievalPipeline:
         agg: WindowAgg | None,
         hybrid_alpha: float | None,
         collect_details: bool,
+        fusion_mode: FusionMode | None = None,
     ) -> tuple[np.ndarray, np.ndarray, list[list[HybridSearchHit]]]:
+        eff_fusion_mode = self._resolve_fusion_mode(fusion_mode)
         q_n = len(q_list)
         out_idx = np.full((q_n, eff_k), -1, dtype=np.int32)
         out_sc = np.full((q_n, eff_k), -1e30, dtype=np.float32)
@@ -1995,12 +2369,20 @@ class HybridRetrievalPipeline:
             b_row_ids = b_idx[qi]
             b_row_sc = b_sc[qi]
 
-            fused = rrf_fuse(
-                [d_row_ids, b_row_ids],
-                rrf_k=self.rrf_k,
-                weights=[self.dense_weight, self.bm25_weight],
-                top_k=base_pool,
-            )
+            if eff_fusion_mode == "rrf":
+                fused = rrf_fuse(
+                    [d_row_ids, b_row_ids],
+                    rrf_k=self.rrf_k,
+                    weights=[self.dense_weight, self.bm25_weight],
+                    top_k=base_pool,
+                )
+            else:
+                fused = tmm_cc_fuse(
+                    [(d_row_ids, d_row_sc), (b_row_ids, b_row_sc)],
+                    weights=[self.dense_weight, self.bm25_weight],
+                    top_k=base_pool,
+                    theoretical_mins=(None, 0.0),
+                )
             if not fused:
                 continue
 
@@ -2016,22 +2398,37 @@ class HybridRetrievalPipeline:
 
             if reranker is None:
                 take = min(eff_k, len(fused))
-                for pos, (di, rrf_sc) in enumerate(fused[:take]):
-                    out_idx[qi, pos] = int(di)
-                    out_sc[qi, pos] = np.float32(rrf_sc)
+                for pos, (di, fused_sc) in enumerate(fused[:take]):
+                    di_int = int(di)
+                    out_idx[qi, pos] = di_int
+                    out_sc[qi, pos] = np.float32(fused_sc)
                     if collect_details:
-                        d_info = d_rank_map.get(int(di))
-                        b_info = b_rank_map.get(int(di))
+                        d_info = d_rank_map.get(di_int)
+                        b_info = b_rank_map.get(di_int)
+                        if eff_fusion_mode == "rrf":
+                            hit_rrf_sc = float(fused_sc)
+                            hit_fusion_mode: str | None = None
+                        else:
+                            hit_rrf_sc = _compute_rrf_score_from_ranks(
+                                di_int,
+                                d_rank_map,
+                                b_rank_map,
+                                rrf_k=self.rrf_k,
+                                dense_weight=self.dense_weight,
+                                bm25_weight=self.bm25_weight,
+                            )
+                            hit_fusion_mode = eff_fusion_mode
                         details[qi].append(
                             HybridSearchHit(
-                                doc_idx=int(di),
-                                doc_id=self.doc_ids[int(di)],
-                                score=float(rrf_sc),
-                                rrf_score=float(rrf_sc),
+                                doc_idx=di_int,
+                                doc_id=self.doc_ids[di_int],
+                                score=float(fused_sc),
+                                rrf_score=hit_rrf_sc,
                                 dense_score=d_info[1] if d_info is not None else None,
                                 dense_rank=d_info[0] if d_info is not None else None,
                                 bm25_score=b_info[1] if b_info is not None else None,
                                 bm25_rank=b_info[0] if b_info is not None else None,
+                                fusion_mode=hit_fusion_mode,
                             )
                         )
                 continue
@@ -2053,7 +2450,32 @@ class HybridRetrievalPipeline:
             out_idx[qi, :take] = r_ids
             out_sc[qi, :take] = np.asarray(r_scs, dtype=np.float32)
             if collect_details:
-                details[qi] = r_hits
+                if eff_fusion_mode == "rrf":
+                    details[qi] = r_hits
+                else:
+                    details[qi] = [
+                        HybridSearchHit(
+                            doc_idx=h.doc_idx,
+                            doc_id=h.doc_id,
+                            score=h.score,
+                            rrf_score=_compute_rrf_score_from_ranks(
+                                h.doc_idx,
+                                d_rank_map,
+                                b_rank_map,
+                                rrf_k=self.rrf_k,
+                                dense_weight=self.dense_weight,
+                                bm25_weight=self.bm25_weight,
+                            ),
+                            dense_score=h.dense_score,
+                            dense_rank=h.dense_rank,
+                            bm25_score=h.bm25_score,
+                            bm25_rank=h.bm25_rank,
+                            laya_score=h.laya_score,
+                            rerank_decision=h.rerank_decision,
+                            fusion_mode=eff_fusion_mode,
+                        )
+                        for h in r_hits
+                    ]
 
         return out_idx, out_sc, details
 
@@ -2069,10 +2491,12 @@ class HybridRetrievalPipeline:
         rerank_top_k: int | None = None,
         agg: WindowAgg | None = None,
         hybrid_alpha: float | None = None,
+        fusion_mode: FusionMode | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Search and return ``(top_indices, top_scores)`` of shape ``[Q, k]`` (``[k]`` for single string)."""
         eff_k = _validate_positive_int(k, "k")
         eff_mode = self._resolve_mode(mode)
+        eff_fusion_mode = self._resolve_fusion_mode(fusion_mode)
         was_single = isinstance(queries, str)
         q_list = [queries] if was_single else list(queries)
         out_idx, out_sc, _ = self._run_batch(
@@ -2086,6 +2510,7 @@ class HybridRetrievalPipeline:
             agg=agg,
             hybrid_alpha=hybrid_alpha,
             collect_details=False,
+            fusion_mode=eff_fusion_mode,
         )
         return (out_idx[0], out_sc[0]) if was_single else (out_idx, out_sc)
 
@@ -2101,10 +2526,12 @@ class HybridRetrievalPipeline:
         rerank_top_k: int | None = None,
         agg: WindowAgg | None = None,
         hybrid_alpha: float | None = None,
+        fusion_mode: FusionMode | None = None,
     ) -> list[HybridSearchHit] | list[list[HybridSearchHit]]:
         """Search and return rich :class:`HybridSearchHit` provenance records."""
         eff_k = _validate_positive_int(k, "k")
         eff_mode = self._resolve_mode(mode)
+        eff_fusion_mode = self._resolve_fusion_mode(fusion_mode)
         was_single = isinstance(queries, str)
         q_list = [queries] if was_single else list(queries)
         _, _, details = self._run_batch(
@@ -2118,6 +2545,7 @@ class HybridRetrievalPipeline:
             agg=agg,
             hybrid_alpha=hybrid_alpha,
             collect_details=True,
+            fusion_mode=eff_fusion_mode,
         )
         return details[0] if was_single else details
 
@@ -2143,15 +2571,19 @@ __all__ = [
     "BM25Index",
     "DEFAULT_GENRM_RERANK_SYSTEM",
     "ENGLISH_STOPWORDS",
+    "FusionMode",
     "GenRMRerankFusion",
     "HybridRetrievalPipeline",
     "HybridSearchHit",
     "RetrievalMode",
+    "VALID_FUSION_MODES",
     "VALID_RETRIEVAL_MODES",
     "build_contextual_subchunk_index",
     "compute_margin_escalation_mask",
     "rrf_fuse",
     "rrf_fuse_batch",
     "split_subchunk_spans",
+    "tmm_cc_fuse",
+    "tmm_cc_fuse_batch",
     "tokenize_lexical",
 ]
