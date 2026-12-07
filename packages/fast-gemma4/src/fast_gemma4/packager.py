@@ -150,6 +150,7 @@ class PackReport:
     quant_mode: str = "8bit_bf16_mlp"
     module_quant_meta: dict[str, dict[str, int]] = field(default_factory=dict)
     ple_sidecar_path: str | None = None
+    ple_tiered_meta: dict[str, Any] | None = None
 
 
 def bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
@@ -602,6 +603,96 @@ def quantize_q4_0_sym_u32(
     )
 
 
+def _pack_q_int_u32_any(q_int: np.ndarray, *, bits: int) -> np.ndarray:
+    """Bit-pack unsigned integer codes `q_int` (`[out_d, in_d]`) into MLX affine `uint32` words (`bits in {2,3,4,6,8}`)."""
+    if q_int.ndim != 2:
+        raise ValueError(f"Expected 2D q_int, got {q_int.shape}")
+    out_d, in_d = int(q_int.shape[0]), int(q_int.shape[1])
+    q_u32 = np.ascontiguousarray(q_int, dtype=np.uint32)
+    mask = np.uint32((1 << bits) - 1)
+
+    if bits in (2, 4, 8):
+        pf = 32 // bits
+        if in_d % pf != 0:
+            raise ValueError(f"in_d={in_d} must be divisible by {pf} for {bits}-bit packing")
+        q = q_u32.reshape(out_d, in_d // pf, pf) & mask
+        w = np.zeros((out_d, in_d // pf), dtype=np.uint32)
+        for k in range(pf):
+            w |= q[:, :, k] << np.uint32(bits * k)
+        return np.ascontiguousarray(w, dtype=np.uint32)
+
+    if bits == 3:
+        if in_d % 32 != 0:
+            raise ValueError(f"in_d={in_d} must be divisible by 32 for 3-bit packing")
+        q = q_u32.reshape(out_d, in_d // 32, 32) & mask
+        words = [np.zeros((out_d, in_d // 32), dtype=np.uint32) for _ in range(3)]
+        for k in range(32):
+            bp = 3 * k
+            wd = bp // 32
+            sh = bp % 32
+            words[wd] |= q[:, :, k] << np.uint32(sh)
+            if sh > 29:
+                words[wd + 1] |= q[:, :, k] >> np.uint32(32 - sh)
+        return np.ascontiguousarray(np.stack(words, axis=-1).reshape(out_d, (in_d * 3) // 32), dtype=np.uint32)
+
+    if bits == 6:
+        if in_d % 16 != 0:
+            raise ValueError(f"in_d={in_d} must be divisible by 16 for 6-bit packing")
+        # MLX affine 6-bit: 16 x 6-bit values = 96 bits packed across 3 uint32 words
+        q = q_u32.reshape(out_d, in_d // 16, 16) & mask
+        words = [np.zeros((out_d, in_d // 16), dtype=np.uint32) for _ in range(3)]
+        for k in range(16):
+            bp = 6 * k
+            wd = bp // 32
+            sh = bp % 32
+            words[wd] |= q[:, :, k] << np.uint32(sh)
+            if sh > 26:
+                words[wd + 1] |= q[:, :, k] >> np.uint32(32 - sh)
+        return np.ascontiguousarray(np.stack(words, axis=-1).reshape(out_d, (in_d * 6) // 32), dtype=np.uint32)
+
+    raise ValueError(f"Unsupported bits={bits}; expected 2, 3, 4, 6, or 8")
+
+
+def _unpack_q_int_u32_any(packed_u32: np.ndarray, *, bits: int) -> np.ndarray:
+    """Inverse of `_pack_q_int_u32_any` for `bits in {2, 3, 4, 6, 8}`."""
+    w = np.ascontiguousarray(packed_u32, dtype=np.uint32)
+    out_d, cols = int(w.shape[0]), int(w.shape[1])
+    mask = np.uint32((1 << bits) - 1)
+    if bits in (2, 4, 8):
+        pf = 32 // bits
+        parts = [(w >> np.uint32(bits * k)) & mask for k in range(pf)]
+        return np.stack(parts, axis=-1).reshape(out_d, cols * pf)
+    if bits == 3:
+        if cols % 3 != 0:
+            raise ValueError(f"3-bit packed cols={cols} must be divisible by 3")
+        tri = w.reshape(out_d, cols // 3, 3)
+        out = np.zeros((out_d, cols // 3, 32), dtype=np.uint32)
+        for k in range(32):
+            bp = 3 * k
+            wd = bp // 32
+            sh = bp % 32
+            v = (tri[:, :, wd] >> np.uint32(sh)) & mask
+            if sh > 29:
+                v |= (tri[:, :, wd + 1] << np.uint32(32 - sh)) & mask
+            out[:, :, k] = v
+        return out.reshape(out_d, (cols // 3) * 32)
+    if bits == 6:
+        if cols % 3 != 0:
+            raise ValueError(f"6-bit packed cols={cols} must be divisible by 3")
+        tri = w.reshape(out_d, cols // 3, 3)
+        out = np.zeros((out_d, cols // 3, 16), dtype=np.uint32)
+        for k in range(16):
+            bp = 6 * k
+            wd = bp // 32
+            sh = bp % 32
+            v = (tri[:, :, wd] >> np.uint32(sh)) & mask
+            if sh > 26:
+                v |= (tri[:, :, wd + 1] << np.uint32(32 - sh)) & mask
+            out[:, :, k] = v
+        return out.reshape(out_d, (cols // 3) * 16)
+    raise ValueError(f"Unsupported bits={bits}; expected 2, 3, 4, 6, or 8")
+
+
 def quantize_affine_bits_u32(
     weight_f32: np.ndarray,
     *,
@@ -609,29 +700,34 @@ def quantize_affine_bits_u32(
     group_size: int = DEFAULT_GROUP_SIZE,
     x_cal_f32: np.ndarray | None = None,
     drq_beta: float = 0.0,
+    scale_dtype: str = "BF16",
 ) -> tuple[RawTensor, RawTensor, RawTensor]:
-    """Quantize 2D `(out_f, in_f)` weights into bit-exact MLX `uint32` `bits in {3, 4, 8}` affine tuples.
+    """Quantize 2D `(out_f, in_f)` weights into bit-exact MLX `uint32` `bits in {2, 3, 4, 6, 8}` affine tuples.
 
-    Delegates to `fast_shared.gptq_mlx_packer` so pre-rounded BF16 `(scales, biases)` and direct
-    `uint32` packing guarantee `repack_max_err == 0.0` (RTN when `x_cal_f32 is None`, GPTQ when provided).
+    Delegates GPTQ (`x_cal_f32 is not None`) to `fast_shared.gptq_mlx_packer` and packs RTN directly
+    with pre-rounded `BF16` or `F16` `(scales, biases)` guaranteeing `repack_max_err == 0.0`.
     """
-    from fast_shared.gptq_mlx_packer import (
-        compute_gptq_cholesky_hinv,
-        pack_q_int_u32,
-        quantize_gptq_arrays,
-    )
-
     if weight_f32.ndim != 2:
         raise ValueError(f"Expected 2D matrix for quantization, got shape {weight_f32.shape}")
     out_f, in_f = int(weight_f32.shape[0]), int(weight_f32.shape[1])
-    if bits not in (3, 4, 8):
-        raise ValueError(f"Unsupported bits={bits}; expected 3, 4, or 8")
+    if bits not in (2, 3, 4, 6, 8):
+        raise ValueError(f"Unsupported bits={bits}; expected 2, 3, 4, 6, or 8")
+    if scale_dtype not in ("BF16", "F16"):
+        raise ValueError(f"Unsupported scale_dtype={scale_dtype!r}; expected 'BF16' or 'F16'")
     if in_f % group_size != 0 or (in_f * bits) % 32 != 0:
         raise ValueError(f"Input dim {in_f} incompatible with bits={bits}, group_size={group_size}")
 
     w = np.ascontiguousarray(weight_f32, dtype=np.float32)
     n_groups = in_f // group_size
     if x_cal_f32 is not None:
+        from fast_shared.gptq_mlx_packer import (
+            compute_gptq_cholesky_hinv,
+            pack_q_int_u32,
+            quantize_gptq_arrays,
+        )
+
+        if bits not in (3, 4, 8):
+            raise ValueError(f"GPTQ path supports bits in (3, 4, 8), got {bits}")
         try:
             u_hinv, dead = compute_gptq_cholesky_hinv(x_cal_f32, drq_beta=drq_beta)
         except np.linalg.LinAlgError:
@@ -648,9 +744,34 @@ def quantize_affine_bits_u32(
             RawTensor(dtype="BF16", shape=(out_f, n_groups), array=np.ascontiguousarray(biases_u16, dtype=np.dtype("<u2"))),
         )
 
-    # RTN path with pre-rounded BF16 scales/biases (repack_max_err == 0.0)
+    # RTN path with pre-rounded BF16 or F16 scales/biases (repack_max_err == 0.0)
     maxq = float((1 << bits) - 1)
     wg = w.reshape(out_f, n_groups, group_size)
+    if scale_dtype == "F16":
+        biases_f16 = np.ascontiguousarray(wg.min(axis=-1).astype(np.float16), dtype=np.dtype("<f2"))
+        biases_f32 = biases_f16.astype(np.float32)
+        span = np.maximum(wg.max(axis=-1) - biases_f32, 0.0)
+        raw_scale = np.where(span > 0.0, span / maxq, 1.0).astype(np.float32)
+        scales_f16 = np.ascontiguousarray(raw_scale.astype(np.float16), dtype=np.dtype("<f2"))
+        scales_f32 = scales_f16.astype(np.float32)
+        zero_mask = scales_f32 == 0.0
+        if np.any(zero_mask):
+            fp16_min_norm = np.float16(np.finfo(np.float16).tiny)
+            fallback_f16 = np.where(span <= 0.0, np.float16(1.0), fp16_min_norm)
+            scales_f16 = np.ascontiguousarray(np.where(zero_mask, fallback_f16, scales_f16), dtype=np.dtype("<f2"))
+            scales_f32 = scales_f16.astype(np.float32)
+        q_int = np.clip(
+            np.rint((wg - biases_f32[:, :, None]) / scales_f32[:, :, None]),
+            0.0,
+            maxq,
+        ).astype(np.uint32).reshape(out_f, in_f)
+        packed_u32 = _pack_q_int_u32_any(q_int, bits=bits)
+        return (
+            RawTensor(dtype="U32", shape=tuple(int(d) for d in packed_u32.shape), array=np.ascontiguousarray(packed_u32, dtype=np.dtype("<u4"))),
+            RawTensor(dtype="F16", shape=(out_f, n_groups), array=scales_f16),
+            RawTensor(dtype="F16", shape=(out_f, n_groups), array=biases_f16),
+        )
+
     biases_u16 = f32_to_bf16_u16(wg.min(axis=-1))
     biases_f32 = bf16_u16_to_f32(biases_u16)
     span = np.maximum(wg.max(axis=-1) - biases_f32, 0.0)
@@ -667,7 +788,7 @@ def quantize_affine_bits_u32(
         0.0,
         maxq,
     ).astype(np.uint32).reshape(out_f, in_f)
-    packed_u32 = pack_q_int_u32(q_int, bits=bits)
+    packed_u32 = _pack_q_int_u32_any(q_int, bits=bits)
     return (
         RawTensor(dtype="U32", shape=tuple(int(d) for d in packed_u32.shape), array=np.ascontiguousarray(packed_u32, dtype=np.dtype("<u4"))),
         RawTensor(dtype="BF16", shape=(out_f, n_groups), array=np.ascontiguousarray(scales_u16, dtype=np.dtype("<u2"))),
@@ -683,25 +804,16 @@ def dequantize_affine_u32(
     bits: int = 8,
     group_size: int = DEFAULT_GROUP_SIZE,
 ) -> np.ndarray:
-    """Dequantize MLX `uint32` `bits in {2, 3, 4, 8}` affine `(weight, scales, biases)` -> `float32 [out_f, in_f]`."""
-    if bits not in (2, 3, 4, 8):
-        raise ValueError(f"Unsupported bits={bits}; expected 2, 3, 4, or 8")
+    """Dequantize MLX `uint32` `bits in {2, 3, 4, 6, 8}` affine `(weight, scales, biases)` -> `float32 [out_f, in_f]`."""
+    if bits not in (2, 3, 4, 6, 8):
+        raise ValueError(f"Unsupported bits={bits}; expected 2, 3, 4, 6, or 8")
     w_arr = packed_u32.array if isinstance(packed_u32, RawTensor) else packed_u32
     w_u32 = np.ascontiguousarray(w_arr, dtype=np.uint32)
     out_f, packed_cols = w_u32.shape
-    if bits == 3:
-        from fast_shared.gptq_mlx_packer import unpack_q_int_u32
-
-        in_f = (packed_cols * 32) // 3
-        n_groups = in_f // group_size
-        q = unpack_q_int_u32(w_u32, bits=3).astype(np.float32).reshape(out_f, n_groups, group_size)
-    else:
-        pack_factor = 32 // bits
-        in_f = packed_cols * pack_factor
-        n_groups = in_f // group_size
-        mask = np.uint32((1 << bits) - 1)
-        parts = [((w_u32 >> np.uint32(bits * i)) & mask).astype(np.float32) for i in range(pack_factor)]
-        q = np.stack(parts, axis=-1).reshape(out_f, n_groups, group_size)
+    q_u32 = _unpack_q_int_u32_any(w_u32, bits=bits)
+    in_f = int(q_u32.shape[1])
+    n_groups = in_f // group_size
+    q = q_u32.astype(np.float32).reshape(out_f, n_groups, group_size)
 
     s_f32 = (scales.to_float32() if isinstance(scales, RawTensor) else np.asarray(scales, dtype=np.float32)).reshape(
         out_f, n_groups, 1
@@ -827,6 +939,198 @@ def pack_asymmetric_ple_tensors(
         tail_p: {"bits": int(tail_bits), "group_size": int(group_size)},
     }
     return tensors, meta
+
+
+# ---------------------------------------------------------------------------
+# Importance-Ranked Tiered GPU-Resident PLE Profiles (`fs-w6xi`, 35L Gemma-4-E2B)
+# ---------------------------------------------------------------------------
+# All 35-layer profiles keep `L0..L13` strictly contiguous & unpermuted in slots `0..13`
+# so EarlyExit14 and CoreML ANE draft export stay 100.000% bit-exact (`max_abs_diff == 0.0`).
+# Using `float16` scales/biases (10-bit mantissa vs BF16 7-bit, identical 2 bytes/group)
+# cuts OOD multilingual/4-domain KL by 21-42% at zero extra RAM because PLE weights sit in [-1.13, +0.99].
+_E2B_EARLY14: tuple[int, ...] = tuple(range(14))
+_E2B_DEAD10: tuple[int, ...] = (14, 15, 16, 17, 18, 19, 26, 27, 30, 31)
+_E2B_DEAD14: tuple[int, ...] = (14, 15, 16, 17, 18, 19, 20, 24, 25, 26, 27, 29, 30, 31)
+_E2B_WARM5: tuple[int, ...] = (21, 22, 28, 33, 34)
+_E2B_WARM7: tuple[int, ...] = (21, 22, 23, 28, 32, 33, 34)
+_E2B_WARM11: tuple[int, ...] = (20, 21, 22, 23, 24, 25, 28, 29, 32, 33, 34)
+_E2B_HOT_LATE2: tuple[int, ...] = (23, 32)
+
+PLE_TIER_PROFILES: dict[str, dict[str, Any]] = {
+    # Balanced (default): 1,404 MiB (-336 MiB vs fs-ih24, -3.00 GiB vs BF16).
+    # Stage-0b M5: 4dom 0.0303/95.70%, Cat-4 0.0133/96.10%, Multi OOD 0.0163/96.13%, Rare OOD 0.0162/94.99%.
+    "balanced": {
+        "tiers": (
+            ("head", (*_E2B_EARLY14, *_E2B_HOT_LATE2), 6),
+            ("mid", _E2B_WARM5, 4),
+            ("tail", _E2B_DEAD14, 3),
+        ),
+        "group_size": 64,
+        "scale_dtype": "float16",
+        "early_exit_layers": 14,
+    },
+    # Compact (3-tier Q6+Q4+Q2): 1,324 MiB (-416 MiB vs fs-ih24, -3.08 GiB vs BF16).
+    # Stage-0b M5: 4dom 0.0326/94.99%, Cat-4 0.0182/96.65%, Multi OOD 0.0188/97.54%, Rare OOD 0.0258/94.11%.
+    "compact": {
+        "tiers": (
+            ("head", _E2B_EARLY14, 6),
+            ("mid", _E2B_WARM11, 4),
+            ("tail", _E2B_DEAD10, 2),
+        ),
+        "group_size": 64,
+        "scale_dtype": "float16",
+        "early_exit_layers": 14,
+    },
+    # Ultra-compact (3-tier 16Q6+5Q4+14Q2): 1,292 MiB (-448 MiB vs fs-ih24, -3.11 GiB vs BF16).
+    # Stage-0b M5: 4dom 0.0346/94.63%, Cat-4 0.0188/95.93%, Multi OOD 0.0252/96.13%, Rare OOD 0.0287/94.70%.
+    "ultra": {
+        "tiers": (
+            ("head", (*_E2B_EARLY14, *_E2B_HOT_LATE2), 6),
+            ("mid", _E2B_WARM5, 4),
+            ("tail", _E2B_DEAD14, 2),
+        ),
+        "group_size": 64,
+        "scale_dtype": "float16",
+        "early_exit_layers": 14,
+    },
+    # Quality (equal-RAM 1,740 MiB vs fs-ih24: swaps cold L14 for hot L23 in I8 head).
+    "quality": {
+        "tiers": (
+            ("head", (*_E2B_EARLY14, 23), 8),
+            ("tail", tuple(i for i in range(14, 35) if i != 23), 4),
+        ),
+        "group_size": 64,
+        "scale_dtype": "float16",
+        "early_exit_layers": 14,
+    },
+    # I8+Q4+Q2 reference profile: 1,484 MiB (-256 MiB vs fs-ih24).
+    "i8_q4_q2": {
+        "tiers": (
+            ("head", _E2B_EARLY14, 8),
+            ("mid", _E2B_WARM7, 4),
+            ("tail", _E2B_DEAD14, 2),
+        ),
+        "group_size": 64,
+        "scale_dtype": "float16",
+        "early_exit_layers": 14,
+    },
+}
+
+DEFAULT_PLE_TIER_PROFILE = "balanced"
+
+
+def resolve_ple_tier_profile(
+    profile: str,
+    *,
+    num_layers: int,
+    first_kv_shared: int,
+    ple_dim: int,
+) -> dict[str, Any] | None:
+    """Resolve a canonical 35-layer Gemma-4-E2B tiered PLE profile, returning `None` on non-35L models."""
+    norm = str(profile or "").strip().lower()
+    if norm == "auto":
+        norm = DEFAULT_PLE_TIER_PROFILE
+    if norm not in PLE_TIER_PROFILES:
+        valid = ", ".join(sorted(("auto", *PLE_TIER_PROFILES.keys())))
+        raise ValueError(f"Unsupported ple_tier_profile={profile!r}; expected one of: {valid}")
+
+    spec = PLE_TIER_PROFILES[norm]
+    gs = int(spec["group_size"])
+    ee_layers = int(spec["early_exit_layers"])
+    # Strict architectural gate: only apply 35L E2B importance map when geometry matches.
+    if int(num_layers) != 35 or int(first_kv_shared) != (ee_layers + 1) or int(ple_dim) <= 0 or int(ple_dim) % gs != 0:
+        return None
+
+    tiers_norm: list[dict[str, Any]] = []
+    layer_order: list[int] = []
+    for t_name, t_layers, t_bits in spec["tiers"]:
+        l_tuple = tuple(int(x) for x in t_layers)
+        if not l_tuple:
+            raise ValueError(f"Empty layer list in PLE tier {t_name!r}")
+        if (len(l_tuple) * int(ple_dim) * int(t_bits)) % 32 != 0:
+            raise ValueError(f"Tier {t_name!r} column count incompatible with bits={t_bits}")
+        tiers_norm.append(
+            {
+                "name": str(t_name),
+                "layers": l_tuple,
+                "bits": int(t_bits),
+                "cols": len(l_tuple) * int(ple_dim),
+            }
+        )
+        layer_order.extend(l_tuple)
+
+    if len(layer_order) != int(num_layers) or sorted(layer_order) != list(range(int(num_layers))):
+        raise ValueError(f"PLE tier profile {norm!r} is not a valid permutation of 0..{num_layers - 1}")
+    if tuple(layer_order[:ee_layers]) != tuple(range(ee_layers)):
+        raise ValueError(f"PLE tier profile {norm!r} violates EarlyExit{ee_layers} contiguous prefix invariant")
+
+    slot_of = [0] * int(num_layers)
+    for slot_i, orig_l in enumerate(layer_order):
+        slot_of[orig_l] = slot_i
+    return {
+        "profile": norm,
+        "tiers": tuple(tiers_norm),
+        "layer_order": tuple(layer_order),
+        "slot_of": tuple(slot_of),
+        "group_size": gs,
+        "scale_dtype": str(spec["scale_dtype"]),
+        "early_exit_layers": ee_layers,
+        "ple_dim": int(ple_dim),
+    }
+
+
+def pack_tiered_ple_tensors(
+    ple_key: str,
+    ple_tensor: RawTensor,
+    *,
+    tier_spec: Mapping[str, Any],
+    ple_dim: int,
+) -> tuple[dict[str, RawTensor], dict[str, dict[str, int]], dict[str, Any]]:
+    """Permute and quantize `embed_tokens_per_layer.weight` into zero-copy tiered MLX affine tensors (`fs-w6xi`)."""
+    if not ple_key.endswith(".weight"):
+        raise ValueError(f"Expected PLE .weight key, got {ple_key!r}")
+    prefix = ple_key[: -len(".weight")]
+    arr_f32 = ple_tensor.to_float32()
+    if arr_f32.ndim != 2:
+        raise ValueError(f"Expected 2D PLE matrix, got shape {arr_f32.shape}")
+    vocab_rows, total_cols = int(arr_f32.shape[0]), int(arr_f32.shape[1])
+    layer_order = tuple(int(x) for x in tier_spec["layer_order"])
+    num_layers = len(layer_order)
+    if total_cols != num_layers * int(ple_dim):
+        raise ValueError(f"PLE cols={total_cols} != num_layers({num_layers}) * ple_dim({ple_dim})")
+
+    gs = int(tier_spec["group_size"])
+    sd_name = str(tier_spec.get("scale_dtype", "float16")).strip().lower()
+    st_scale_dtype = "F16" if sd_name in ("float16", "f16", "fp16") else "BF16"
+    arr_3d = arr_f32.reshape(vocab_rows, num_layers, int(ple_dim))
+
+    tensors: dict[str, RawTensor] = {}
+    meta: dict[str, dict[str, int]] = {}
+    tiers_cfg: list[dict[str, Any]] = []
+    for t_info in tier_spec["tiers"]:
+        t_name = str(t_info["name"])
+        t_layers = [int(x) for x in t_info["layers"]]
+        t_bits = int(t_info["bits"])
+        t_cols = len(t_layers) * int(ple_dim)
+        sub_f32 = np.ascontiguousarray(arr_3d[:, t_layers, :].reshape(vocab_rows, t_cols), dtype=np.float32)
+        qw, qs, qb = quantize_affine_bits_u32(sub_f32, bits=t_bits, group_size=gs, scale_dtype=st_scale_dtype)
+        t_prefix = f"{prefix}_{t_name}"
+        tensors[f"{t_prefix}.weight"] = qw
+        tensors[f"{t_prefix}.scales"] = qs
+        tensors[f"{t_prefix}.biases"] = qb
+        meta[t_prefix] = {"bits": t_bits, "group_size": gs}
+        tiers_cfg.append({"name": t_name, "layers": t_layers, "bits": t_bits, "cols": t_cols})
+
+    ple_tiered_cfg: dict[str, Any] = {
+        "profile": str(tier_spec.get("profile", "custom")),
+        "layer_order": list(layer_order),
+        "early_exit_layers": int(tier_spec.get("early_exit_layers", 14)),
+        "group_size": gs,
+        "scale_dtype": "float16" if st_scale_dtype == "F16" else "bfloat16",
+        "ple_dim": int(ple_dim),
+        "tiers": tiers_cfg,
+    }
+    return tensors, meta, ple_tiered_cfg
 
 
 # ---------------------------------------------------------------------------
@@ -1250,6 +1554,7 @@ def pack_checkpoint_dir(
     ple_sidecar_scale_mode: str = "g64_sym_fp16",
     ple_asym_tail_bits: int | None = None,
     ple_split_layer: int | None = None,
+    ple_tier_profile: str | None = None,
     kept_old_ids: Sequence[int] | np.ndarray | None = None,
     vocab_remap_npz: str | Path | None = None,
     vocab_out: int | None = DEFAULT_KEPT_VOCAB_SIZE,
@@ -1287,6 +1592,10 @@ def pack_checkpoint_dir(
         raise ValueError(f"qep_alpha must be in [0, 1], got {qep_alpha}")
     if ple_asym_tail_bits is not None and int(ple_asym_tail_bits) not in (3, 4):
         raise ValueError(f"ple_asym_tail_bits must be 3 or 4, got {ple_asym_tail_bits}")
+    if ple_tier_profile is not None and ple_sidecar_int8:
+        raise ValueError("ple_tier_profile cannot be combined with ple_sidecar_int8")
+    if ple_tier_profile is not None and ple_asym_tail_bits is not None:
+        raise ValueError("ple_tier_profile cannot be combined with explicit ple_asym_tail_bits")
 
     cfg_src = sdir / "config.json"
     cfg: dict[str, Any] | None = None
@@ -1296,19 +1605,33 @@ def pack_checkpoint_dir(
         cfg_sha256 = _sha256_file(cfg_src)
         _validate_source_config(cfg, enable_quant=enable_quant)
 
-    # Resolve asymmetric PLE split layer dynamically from config (`first_kv_shared`) when requested
+    # Resolve tiered (`fs-w6xi`, 35L E2B) or asymmetric split (`fs-ih24`) PLE policy from config
+    eff_ple_tier_spec: dict[str, Any] | None = None
     eff_ple_split_layer: int | None = None
+    eff_ple_asym_tail_bits: int | None = int(ple_asym_tail_bits) if ple_asym_tail_bits is not None else None
     eff_ple_dim: int = 0
-    if ple_asym_tail_bits is not None:
+    if ple_tier_profile is not None or eff_ple_asym_tail_bits is not None:
         tcfg_src = cfg.get("text_config", cfg) if isinstance(cfg, dict) else {}
         eff_ple_dim = int(tcfg_src.get("hidden_size_per_layer_input") or 256)
-        if ple_split_layer is not None:
-            eff_ple_split_layer = int(ple_split_layer)
-        else:
-            n_l_src = int(tcfg_src.get("num_hidden_layers") or 0)
-            n_shared_src = int(tcfg_src.get("num_kv_shared_layers") or 0)
-            if n_l_src > n_shared_src > 0:
-                eff_ple_split_layer = n_l_src - n_shared_src
+        n_l_src = int(tcfg_src.get("num_hidden_layers") or 0)
+        n_shared_src = int(tcfg_src.get("num_kv_shared_layers") or 0)
+        first_shared_src = (n_l_src - n_shared_src) if n_l_src > n_shared_src > 0 else 0
+        if ple_tier_profile is not None:
+            eff_ple_tier_spec = resolve_ple_tier_profile(
+                ple_tier_profile,
+                num_layers=n_l_src,
+                first_kv_shared=first_shared_src,
+                ple_dim=eff_ple_dim,
+            )
+            if eff_ple_tier_spec is None and first_shared_src > 0:
+                # Non-35-layer Gemma-4 (e.g. E4B/12B/31B) cleanly falls back to fs-ih24 split PLE
+                eff_ple_asym_tail_bits = 4
+                eff_ple_split_layer = int(ple_split_layer) if ple_split_layer is not None else first_shared_src
+        if eff_ple_tier_spec is None and eff_ple_asym_tail_bits is not None:
+            if ple_split_layer is not None:
+                eff_ple_split_layer = int(ple_split_layer)
+            elif first_shared_src > 0:
+                eff_ple_split_layer = first_shared_src
             else:
                 raise ValueError("ple_asym_tail_bits requires config num_hidden_layers/num_kv_shared_layers or explicit --ple-split-layer")
 
@@ -1382,6 +1705,7 @@ def pack_checkpoint_dir(
         remapped_vocab_keys: list[str] = []
         ple_sidecar_meta_name: str | None = None
         ple_split_meta: dict[str, int] | None = None
+        ple_tiered_meta: dict[str, Any] | None = None
 
         merged_meta: dict[str, str] = {}
         part_files: list[tuple[str, list[str], int]] = []
@@ -1426,7 +1750,25 @@ def pack_checkpoint_dir(
                     )
                     continue
 
-                if ple_asym_tail_bits is not None and eff_ple_split_layer is not None and is_ple_table_key(k):
+                if eff_ple_tier_spec is not None and is_ple_table_key(k):
+                    kept_keys.append(k)
+                    ple_tensors, ple_qmeta, ple_tiered_meta = pack_tiered_ple_tensors(
+                        k,
+                        t,
+                        tier_spec=eff_ple_tier_spec,
+                        ple_dim=int(eff_ple_dim),
+                    )
+                    for pm_k, pm_v in ple_qmeta.items():
+                        quantized_modules.append(pm_k)
+                        module_quant_meta[pm_k] = pm_v
+                    add_bytes = sum(vt.nbytes for vt in ple_tensors.values())
+                    if cur_shard and (cur_bytes + add_bytes) > max_shard_bytes:
+                        _flush_cur_shard()
+                    cur_shard.update(ple_tensors)
+                    cur_bytes += add_bytes
+                    continue
+
+                if eff_ple_asym_tail_bits is not None and eff_ple_split_layer is not None and is_ple_table_key(k):
                     kept_keys.append(k)
                     split_cols = int(eff_ple_split_layer) * int(eff_ple_dim)
                     ple_tensors, ple_qmeta = pack_asymmetric_ple_tensors(
@@ -1434,7 +1776,7 @@ def pack_checkpoint_dir(
                         t,
                         split_cols=split_cols,
                         head_bits=8,
-                        tail_bits=int(ple_asym_tail_bits),
+                        tail_bits=int(eff_ple_asym_tail_bits),
                         group_size=eff_gs,
                     )
                     for pm_k, pm_v in ple_qmeta.items():
@@ -1443,7 +1785,7 @@ def pack_checkpoint_dir(
                     ple_split_meta = {
                         "split_layer": int(eff_ple_split_layer),
                         "head_bits": 8,
-                        "tail_bits": int(ple_asym_tail_bits),
+                        "tail_bits": int(eff_ple_asym_tail_bits),
                         "group_size": int(eff_gs),
                     }
                     add_bytes = sum(vt.nbytes for vt in ple_tensors.values())
@@ -1566,6 +1908,7 @@ def pack_checkpoint_dir(
             quant_mode=eff_mode,
             module_quant_meta=module_quant_meta,
             ple_sidecar_path=ple_sidecar_meta_name,
+            ple_tiered_meta=ple_tiered_meta,
         )
 
         # Write config.json preserving full input-embedding `vocab_size` (for tokenizer parity)
@@ -1594,6 +1937,8 @@ def pack_checkpoint_dir(
                 cfg_out_obj["ple_sidecar"] = ple_sidecar_meta_name
             if ple_split_meta is not None:
                 cfg_out_obj["ple_split"] = ple_split_meta
+            if ple_tiered_meta is not None:
+                cfg_out_obj["ple_tiered"] = ple_tiered_meta
             if materialize_pruned_lm_head and not has_explicit_lm_head and remap_ids is not None:
                 cfg_out_obj["tie_word_embeddings"] = False
                 if isinstance(cfg_out_obj.get("text_config"), dict):
@@ -1633,6 +1978,7 @@ def pack_checkpoint_dir(
                 "ple_sidecar": ple_sidecar_meta_name,
                 "ple_sidecar_scale_mode": (ple_sidecar_scale_mode if ple_sidecar_meta_name is not None else None),
                 "ple_split": ple_split_meta,
+                "ple_tiered": ple_tiered_meta,
                 "allocation_json": (str(allocation_json) if allocation_json is not None else None),
                 "module_bits_override_count": len(eff_bits_override),
                 "gptq_sequential": bool(gptq_sequential),
@@ -1740,6 +2086,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Override asymmetric PLE split layer (default: first_kv_shared from config.json)",
     )
     parser.add_argument(
+        "--ple-tier-profile",
+        choices=("auto", *sorted(PLE_TIER_PROFILES.keys())),
+        default=None,
+        help="Pack importance-ranked EarlyExit14-invariant tiered GPU-resident PLE (fs-w6xi; falls back to split PLE on non-35L models)",
+    )
+    parser.add_argument(
         "--allocation-json",
         type=Path,
         default=None,
@@ -1793,6 +2145,7 @@ def main(argv: list[str] | None = None) -> int:
         ple_sidecar_scale_mode=args.ple_sidecar_scale_mode,
         ple_asym_tail_bits=args.ple_asym_tail_bits,
         ple_split_layer=args.ple_split_layer,
+        ple_tier_profile=args.ple_tier_profile,
         vocab_remap_npz=args.vocab_remap_npz,
         vocab_out=None if args.no_vocab_remap else args.vocab_out,
         extra_files=args.extra_file,

@@ -40,7 +40,12 @@ from .kernels import (
     scatter_kv_ragged,
     scatter_kv_slot_precomputed,
 )
-from .packager import is_ple_gate_or_proj_key, quantize_q4_0_sym_u32
+from .packager import (
+    PLE_TIER_PROFILES,
+    is_ple_gate_or_proj_key,
+    quantize_q4_0_sym_u32,
+    resolve_ple_tier_profile,
+)
 from .paths import Gemma4Paths, resolve_paths
 from .tokenizer import DEFAULT_KEPT_VOCAB_SIZE, FULL_VOCAB_SIZE, VocabRemapper
 
@@ -1028,32 +1033,108 @@ def _compute_previous_kvs(layer_types: Sequence[str], num_kv_shared: int) -> lis
     return prev
 
 
-class _SplitQuantizedEmbedding(nn.Module):
-    """Asymmetric GPU-resident split PLE table (`L0..split-1` I8-g64 + `Lsplit..end` Q3/Q4-g64, `fs-ih24`).
+class _TieredQuantizedEmbedding(nn.Module):
+    """Multi-tier GPU-resident PLE table with EarlyExit14-invariant zero-copy slot permutation (`fs-w6xi`).
 
-    Saves 500-660 MiB vs uniform INT8 (2.74-2.90 GiB vs BF16 on Gemma-4-E2B) while keeping
-    EarlyExit14 (`L0..first_kv_shared-2`) strictly inside the high-precision head slice with
-    zero CPU syncs and zero `np.memmap` SSD page faults.
+    Stores `N >= 1` contiguous `nn.QuantizedEmbedding` tiers (e.g. `head` Q6-g64 + `mid` Q4-g64 +
+    `tail` Q3/Q2-g64 with FP16 group scales/biases). `__call__` performs only `mx.concatenate` across
+    tiers with zero runtime gather/scatter/transpose copies; consumer layers index their permuted slot
+    via `model._layer_idx_mx[orig_layer]`. Layers `0..unpermuted_prefix_layers-1` stay strictly
+    contiguous and unpermuted inside `self.head` so `EarlyExit14` and ANE export remain bit-exact.
     """
 
-    def __init__(self, head: nn.QuantizedEmbedding, tail: nn.QuantizedEmbedding, *, head_cols: int) -> None:
+    def __init__(
+        self,
+        tiers: Sequence[nn.QuantizedEmbedding],
+        *,
+        layer_order: Sequence[int] | None = None,
+        ple_dim: int = 0,
+        head_cols: int | None = None,
+        out_dtype: mx.Dtype | None = None,
+        profile: str = "custom",
+        tier_names: Sequence[str] | None = None,
+    ) -> None:
         super().__init__()
-        self.head = head
-        self.tail = tail
-        self.head_cols = int(head_cols)
+        if not tiers:
+            raise ValueError("_TieredQuantizedEmbedding requires at least one QuantizedEmbedding tier")
+        self.tiers: list[nn.QuantizedEmbedding] = list(tiers)
+        tier_col_counts = [int(t.scales.shape[1]) * int(t.group_size) for t in self.tiers]
+        self.total_cols = int(sum(tier_col_counts))
+        self.head_cols = int(head_cols) if head_cols is not None else int(tier_col_counts[0])
+        self.ple_dim = int(ple_dim)
+        self.out_dtype = out_dtype
+        self.profile = str(profile)
+        self.tier_names: tuple[str, ...] = (
+            tuple(str(n) for n in tier_names)
+            if tier_names is not None
+            else tuple(f"tier{i}" for i in range(len(self.tiers)))
+        )
+
+        if layer_order is None:
+            self.layer_order: tuple[int, ...] = ()
+            self.slot_of: tuple[int, ...] = ()
+            self.is_identity_order = True
+            self.unpermuted_prefix_cols = self.total_cols
+        else:
+            order = tuple(int(x) for x in layer_order)
+            n_l = len(order)
+            if n_l <= 0 or sorted(order) != list(range(n_l)):
+                raise ValueError(f"layer_order must be a permutation of 0..{n_l - 1}, got {order}")
+            if self.ple_dim <= 0 or n_l * self.ple_dim != self.total_cols:
+                raise ValueError(
+                    f"total_cols={self.total_cols} != len(layer_order)({n_l}) * ple_dim({self.ple_dim})"
+                )
+            slot_of = [0] * n_l
+            for s_i, orig_l in enumerate(order):
+                slot_of[orig_l] = s_i
+            unperm_l = 0
+            while unperm_l < n_l and order[unperm_l] == unperm_l:
+                unperm_l += 1
+            self.layer_order = order
+            self.slot_of = tuple(slot_of)
+            self.is_identity_order = unperm_l == n_l
+            self.unpermuted_prefix_cols = unperm_l * self.ple_dim
+
+    @property
+    def head(self) -> nn.QuantizedEmbedding:
+        return self.tiers[0]
+
+    @property
+    def tail(self) -> nn.QuantizedEmbedding:
+        return self.tiers[-1]
+
+    def nbytes_resident(self) -> int:
+        tot = 0
+        for t in self.tiers:
+            tot += int(t.weight.nbytes) + int(t.scales.nbytes)
+            if t.biases is not None:
+                tot += int(t.biases.nbytes)
+        return tot
 
     def __call__(self, toks: mx.array) -> mx.array:
-        return mx.concatenate([self.head(toks), self.tail(toks)], axis=-1)
+        if len(self.tiers) == 1:
+            out = self.tiers[0](toks)
+        else:
+            out = mx.concatenate([t(toks) for t in self.tiers], axis=-1)
+        if self.out_dtype is not None and out.dtype != self.out_dtype:
+            out = out.astype(self.out_dtype)
+        return out
 
     def call_prefix(self, toks: mx.array, n_cols: int) -> mx.array:
         n_c = int(n_cols)
-        if n_c <= self.head_cols:
+        if not self.is_identity_order and n_c > self.unpermuted_prefix_cols:
+            raise ValueError(
+                f"call_prefix requested n_cols={n_c} beyond unpermuted prefix ({self.unpermuted_prefix_cols} cols)"
+            )
+        if n_c == self.head_cols:
+            out = self.head(toks)
+        elif n_c < self.head_cols:
             gs = int(self.head.group_size)
             if n_c % gs == 0:
                 g_cnt = n_c // gs
                 w_cols = (int(self.head.weight.shape[1]) * g_cnt) // int(self.head.scales.shape[1])
                 b_sub = self.head.biases[toks][..., :g_cnt] if self.head.biases is not None else None
-                return mx.dequantize(
+                out = mx.dequantize(
                     self.head.weight[toks][..., :w_cols],
                     scales=self.head.scales[toks][..., :g_cnt],
                     biases=b_sub,
@@ -1061,18 +1142,36 @@ class _SplitQuantizedEmbedding(nn.Module):
                     bits=self.head.bits,
                     mode=self.head.mode,
                 )
-            return self.head(toks)[..., :n_c]
-        return self(toks)[..., :n_c]
+            else:
+                out = self.head(toks)[..., :n_c]
+        else:
+            out = self(toks)[..., :n_c]
+        if self.out_dtype is not None and out.dtype != self.out_dtype:
+            out = out.astype(self.out_dtype)
+        return out
 
     def dequantize_prefix_f16(self, n_cols: int, scale: mx.array) -> mx.array:
         n_c = int(n_cols)
+        if not self.is_identity_order and n_c > self.unpermuted_prefix_cols:
+            raise ValueError(
+                f"dequantize_prefix_f16 requested n_cols={n_c} beyond unpermuted prefix ({self.unpermuted_prefix_cols} cols)"
+            )
         if n_c <= self.head_cols:
             gs = int(self.head.group_size)
-            g_cnt = n_c // gs
-            w_cols = (int(self.head.weight.shape[1]) * g_cnt) // int(self.head.scales.shape[1])
-            b_sub = self.head.biases[:, :g_cnt] if self.head.biases is not None else None
-            return (
-                mx.dequantize(
+            if n_c == self.head_cols:
+                deq = mx.dequantize(
+                    self.head.weight,
+                    scales=self.head.scales,
+                    biases=self.head.biases,
+                    group_size=gs,
+                    bits=self.head.bits,
+                    mode=self.head.mode,
+                )
+            else:
+                g_cnt = n_c // gs
+                w_cols = (int(self.head.weight.shape[1]) * g_cnt) // int(self.head.scales.shape[1])
+                b_sub = self.head.biases[:, :g_cnt] if self.head.biases is not None else None
+                deq = mx.dequantize(
                     self.head.weight[:, :w_cols],
                     scales=self.head.scales[:, :g_cnt],
                     biases=b_sub,
@@ -1080,30 +1179,157 @@ class _SplitQuantizedEmbedding(nn.Module):
                     bits=self.head.bits,
                     mode=self.head.mode,
                 )
-                * scale
-            ).astype(mx.float16)
+            return (deq * scale.astype(deq.dtype)).astype(mx.float16)
         full = mx.concatenate(
             [
                 mx.dequantize(
-                    self.head.weight,
-                    self.head.scales,
-                    self.head.biases,
-                    group_size=self.head.group_size,
-                    bits=self.head.bits,
-                    mode=self.head.mode,
-                ),
-                mx.dequantize(
-                    self.tail.weight,
-                    self.tail.scales,
-                    self.tail.biases,
-                    group_size=self.tail.group_size,
-                    bits=self.tail.bits,
-                    mode=self.tail.mode,
-                ),
+                    t.weight,
+                    t.scales,
+                    t.biases,
+                    group_size=t.group_size,
+                    bits=t.bits,
+                    mode=t.mode,
+                )
+                for t in self.tiers
             ],
             axis=-1,
         )
-        return (full[:, :n_c] * scale).astype(mx.float16)
+        return (full[:, :n_c] * scale.astype(full.dtype)).astype(mx.float16)
+
+
+class _SplitQuantizedEmbedding(_TieredQuantizedEmbedding):
+    """Asymmetric 2-tier GPU-resident split PLE table (`L0..split-1` I8-g64 + `Lsplit..end` Q3/Q4-g64, `fs-ih24`).
+
+    Saves 500-660 MiB vs uniform INT8 (2.74-2.90 GiB vs BF16 on Gemma-4-E2B) while keeping
+    EarlyExit14 (`L0..first_kv_shared-2`) strictly inside the high-precision head slice with
+    zero CPU syncs and zero `np.memmap` SSD page faults.
+    """
+
+    def __init__(
+        self,
+        head: nn.QuantizedEmbedding,
+        tail: nn.QuantizedEmbedding,
+        *,
+        head_cols: int,
+        out_dtype: mx.Dtype | None = None,
+    ) -> None:
+        super().__init__(
+            [head, tail],
+            layer_order=None,
+            ple_dim=0,
+            head_cols=head_cols,
+            out_dtype=out_dtype,
+            profile="split",
+            tier_names=("head", "tail"),
+        )
+
+
+def _permute_per_layer_model_projection(
+    pmp: nn.Module,
+    layer_order: Sequence[int],
+    ple_dim: int,
+) -> nn.Module:
+    """Permute output rows of `per_layer_model_projection` once at load time into `layer_order`."""
+    order = tuple(int(x) for x in layer_order)
+    if order == tuple(range(len(order))):
+        return pmp
+    row_idx_np = np.concatenate(
+        [np.arange(orig_l * int(ple_dim), (orig_l + 1) * int(ple_dim), dtype=np.int32) for orig_l in order]
+    )
+    row_idx = mx.array(row_idx_np, dtype=mx.int32)
+    if isinstance(pmp, nn.QuantizedLinear):
+        pmp.weight = mx.contiguous(pmp.weight[row_idx])
+        pmp.scales = mx.contiguous(pmp.scales[row_idx])
+        if pmp.biases is not None:
+            pmp.biases = mx.contiguous(pmp.biases[row_idx])
+        if "bias" in pmp and pmp.bias is not None:
+            pmp.bias = mx.contiguous(pmp.bias[row_idx])
+        mx.eval(pmp.parameters())  # guard: allow-eval
+        return pmp
+    pmp.weight = mx.contiguous(pmp.weight[row_idx])
+    if "bias" in pmp and pmp.bias is not None:
+        pmp.bias = mx.contiguous(pmp.bias[row_idx])
+    mx.eval(pmp.parameters())  # guard: allow-eval
+    return pmp
+
+
+def _build_tiered_ple_from_raw(
+    raw: dict[str, mx.array],
+    ple_prefix: str,
+    qcfg: dict[str, Any],
+    act_dtype: mx.Dtype,
+    *,
+    tier_spec: dict[str, Any],
+    num_layers: int,
+    ple_dim: int,
+    chunk_rows: int = 16384,
+) -> _TieredQuantizedEmbedding:
+    """Stream-permute and quantize inline PLE weights into zero-copy `_TieredQuantizedEmbedding`."""
+    w_key = f"{ple_prefix}.weight"
+    s_key = f"{ple_prefix}.scales"
+    b_key = f"{ple_prefix}.biases"
+    total_cols = int(num_layers) * int(ple_dim)
+    has_scales = s_key in raw
+    src_bits, src_gs, src_mode = (
+        _resolve_quant_spec(raw, ple_prefix, qcfg, expected_in_f=total_cols) if has_scales else (0, 0, "")
+    )
+    vocab_rows = int(raw[w_key].shape[0])
+    gs = int(tier_spec["group_size"])
+    sd_name = str(tier_spec.get("scale_dtype", "float16")).strip().lower()
+    quant_in_dtype = mx.float16 if sd_name in ("float16", "f16", "fp16") else act_dtype
+
+    tiers_info = list(tier_spec["tiers"])
+    tier_idx_mx = [mx.array(list(t["layers"]), dtype=mx.int32) for t in tiers_info]
+    tier_w_parts: list[list[mx.array]] = [[] for _ in tiers_info]
+    tier_s_parts: list[list[mx.array]] = [[] for _ in tiers_info]
+    tier_b_parts: list[list[mx.array]] = [[] for _ in tiers_info]
+
+    for r0 in range(0, vocab_rows, chunk_rows):
+        r1 = min(vocab_rows, r0 + chunk_rows)
+        if has_scales:
+            sc_c = _cast_quant_scales(raw[s_key][r0:r1], src_mode, act_dtype)
+            bi_c = raw[b_key][r0:r1].astype(act_dtype) if b_key in raw else None
+            row_c = mx.dequantize(
+                raw[w_key][r0:r1], sc_c, bi_c, group_size=src_gs, bits=src_bits, mode=src_mode
+            ).astype(quant_in_dtype)
+        else:
+            row_c = raw[w_key][r0:r1].astype(quant_in_dtype)
+        row_3d = row_c.reshape(r1 - r0, int(num_layers), int(ple_dim))
+        to_eval: list[mx.array] = []
+        for t_i, t_info in enumerate(tiers_info):
+            sub_c = row_3d[:, tier_idx_mx[t_i], :].reshape(r1 - r0, int(t_info["cols"]))
+            tw, ts, tb = mx.quantize(sub_c, group_size=gs, bits=int(t_info["bits"]), mode="affine")
+            tier_w_parts[t_i].append(tw)
+            tier_s_parts[t_i].append(ts)
+            tier_b_parts[t_i].append(tb)
+            to_eval.extend((tw, ts, tb))
+        mx.eval(*to_eval)  # guard: allow-eval
+
+    tier_mods: list[nn.QuantizedEmbedding] = []
+    tier_names: list[str] = []
+    for t_i, t_info in enumerate(tiers_info):
+        emb = nn.QuantizedEmbedding(
+            vocab_rows,
+            int(t_info["cols"]),
+            group_size=gs,
+            bits=int(t_info["bits"]),
+            mode="affine",
+        )
+        emb.weight = mx.concatenate(tier_w_parts[t_i], axis=0)
+        emb.scales = mx.concatenate(tier_s_parts[t_i], axis=0)
+        emb.biases = mx.concatenate(tier_b_parts[t_i], axis=0)
+        tier_mods.append(emb)
+        tier_names.append(str(t_info["name"]))
+    mx.eval(*[m.parameters() for m in tier_mods])  # guard: allow-eval
+    return _TieredQuantizedEmbedding(
+        tier_mods,
+        layer_order=tier_spec["layer_order"],
+        ple_dim=int(ple_dim),
+        head_cols=int(tiers_info[0]["cols"]),
+        out_dtype=act_dtype,
+        profile=str(tier_spec.get("profile", "custom")),
+        tier_names=tier_names,
+    )
 
 
 def _build_split_ple_from_raw(
@@ -1196,6 +1422,7 @@ class FastGemma4Model:
         ple_mmap: bool | str = "auto",
         ple_profile: str = "auto",
         ple_asym_bits: int | None = None,
+        ple_tier_profile: str | None = None,
         vec4_reduce: bool = True,
         mpp_m32_cutoff: int = 96,
         use_fused_softcap_argmax: bool = True,
@@ -1214,6 +1441,19 @@ class FastGemma4Model:
             raise ValueError(f"Unsupported ple_profile={ple_profile!r}")
         if ple_asym_bits is not None and int(ple_asym_bits) not in (3, 4):
             raise ValueError(f"Unsupported ple_asym_bits={ple_asym_bits!r}; expected None, 3, or 4")
+        raw_tier_prof = (
+            os.environ.get("FAST_GEMMA4_PLE_TIER_PROFILE", "").strip()
+            if ple_tier_profile is None
+            else str(ple_tier_profile).strip()
+        )
+        tier_prof_norm = raw_tier_prof.lower() if raw_tier_prof else ""
+        if tier_prof_norm in ("", "off", "none", "false", "0"):
+            eff_tier_profile: str | None = None
+        elif tier_prof_norm in ("auto", *PLE_TIER_PROFILES.keys()):
+            eff_tier_profile = tier_prof_norm
+        else:
+            valid_tp = ", ".join(sorted(("auto", "off", *PLE_TIER_PROFILES.keys())))
+            raise ValueError(f"Unsupported ple_tier_profile={raw_tier_prof!r}; expected one of: {valid_tp}")
         if vocab_out is not None and int(vocab_out) <= 0:
             raise ValueError(f"vocab_out must be a positive integer (or None), got {vocab_out!r}")
 
@@ -1245,6 +1485,8 @@ class FastGemma4Model:
         self.ple_mmap_requested: bool | str = ple_mmap if isinstance(ple_mmap, bool) else "auto"
         self.ple_profile = ple_profile_norm
         self.ple_asym_bits: int | None = int(ple_asym_bits) if ple_asym_bits is not None else None
+        self.ple_tier_profile_requested: str | None = eff_tier_profile
+        self.ple_tier_profile: str | None = None
         self.ple_mmap_enabled = False
         self._ple_mmap_scale_mode = "per_row_fp16"
         self._ple_mmap_group_size = 0
@@ -1365,13 +1607,27 @@ class FastGemma4Model:
             ple_b_key = f"{ple_prefix}.biases"
             ple_head_prefix = f"{ple_prefix}_head"
             ple_tail_prefix = f"{ple_prefix}_tail"
-            has_split_ple = f"{ple_head_prefix}.weight" in raw and f"{ple_tail_prefix}.weight" in raw
+            ple_tiered_cfg = cfg.get("ple_tiered") if isinstance(cfg.get("ple_tiered"), dict) else None
+            has_tiered_ple = bool(
+                ple_tiered_cfg
+                and isinstance(ple_tiered_cfg.get("tiers"), list)
+                and len(ple_tiered_cfg["tiers"]) >= 1
+                and all(f"{ple_prefix}_{t['name']}.weight" in raw for t in ple_tiered_cfg["tiers"])
+            )
+            has_split_ple = (not has_tiered_ple) and (
+                f"{ple_head_prefix}.weight" in raw and f"{ple_tail_prefix}.weight" in raw
+            )
             has_ckpt_sidecar = ckpt_sidecar_json.is_file()
             has_inline_ple = ple_w_key in raw
             ple_nbytes = sum(int(raw[k].nbytes) for k in (ple_w_key, ple_s_key, ple_b_key) if k in raw)
+            use_runtime_tiered = bool(
+                self.ple_tier_profile_requested is not None
+                and self.ple_mmap_requested is not True
+                and has_inline_ple
+            )
             use_ple_mmap = (
                 False
-                if (has_split_ple or self.ple_asym_bits is not None)
+                if (has_tiered_ple or has_split_ple or use_runtime_tiered or self.ple_asym_bits is not None)
                 else should_use_ple_mmap(
                     ple_mmap=self.ple_mmap_requested,
                     ple_dim=self.ple_dim,
@@ -1384,7 +1640,37 @@ class FastGemma4Model:
                     profile=self.ple_profile,
                 )
             )
-            if has_split_ple:
+            if has_tiered_ple:
+                assert ple_tiered_cfg is not None
+                sd_name = str(ple_tiered_cfg.get("scale_dtype", "float16")).strip().lower()
+                tier_scale_dtype = mx.float16 if sd_name in ("float16", "f16", "fp16") else self.act_dtype
+                tier_mods: list[nn.QuantizedEmbedding] = []
+                tier_names: list[str] = []
+                for t_info in ple_tiered_cfg["tiers"]:
+                    t_name = str(t_info["name"])
+                    t_cols = int(t_info.get("cols", len(t_info["layers"]) * self.ple_dim))
+                    t_emb = _load_qembedding(
+                        raw,
+                        f"{ple_prefix}_{t_name}",
+                        qcfg,
+                        tier_scale_dtype,
+                        expected_in_f=t_cols,
+                        auto_qat_q4_0=auto_qat_q4_0,
+                    )
+                    assert isinstance(t_emb, nn.QuantizedEmbedding)
+                    tier_mods.append(t_emb)
+                    tier_names.append(t_name)
+                self.embed_tokens_per_layer = _TieredQuantizedEmbedding(
+                    tier_mods,
+                    layer_order=ple_tiered_cfg["layer_order"],
+                    ple_dim=self.ple_dim,
+                    head_cols=int(ple_tiered_cfg["tiers"][0].get("cols", len(ple_tiered_cfg["tiers"][0]["layers"]) * self.ple_dim)),
+                    out_dtype=self.act_dtype,
+                    profile=str(ple_tiered_cfg.get("profile", "tiered")),
+                    tier_names=tier_names,
+                )
+                self.ple_tier_profile = self.embed_tokens_per_layer.profile
+            elif has_split_ple:
                 ple_split_cfg = cfg.get("ple_split") if isinstance(cfg.get("ple_split"), dict) else {}
                 split_layer = int(ple_split_cfg.get("split_layer", self.first_kv_shared))
                 head_cols = split_layer * self.ple_dim
@@ -1398,6 +1684,55 @@ class FastGemma4Model:
                 assert isinstance(head_emb, nn.QuantizedEmbedding) and isinstance(tail_emb, nn.QuantizedEmbedding)
                 self.embed_tokens_per_layer = _SplitQuantizedEmbedding(head_emb, tail_emb, head_cols=head_cols)
                 self.ple_asym_bits = int(tail_emb.bits)
+            elif use_runtime_tiered:
+                assert self.ple_tier_profile_requested is not None
+                tier_spec = resolve_ple_tier_profile(
+                    self.ple_tier_profile_requested,
+                    num_layers=self.num_layers,
+                    first_kv_shared=self.first_kv_shared,
+                    ple_dim=self.ple_dim,
+                )
+                if tier_spec is not None:
+                    self.embed_tokens_per_layer = _build_tiered_ple_from_raw(
+                        raw,
+                        ple_prefix,
+                        qcfg,
+                        self.act_dtype,
+                        tier_spec=tier_spec,
+                        num_layers=self.num_layers,
+                        ple_dim=self.ple_dim,
+                    )
+                    self.ple_tier_profile = self.embed_tokens_per_layer.profile
+                    for _pk in (ple_w_key, ple_s_key, ple_b_key):
+                        raw.pop(_pk, None)
+                elif 0 < self.first_kv_shared < self.num_layers:
+                    # Non-35-layer Gemma-4 cleanly falls back to fs-ih24 asymmetric split PLE
+                    split_cols = self.first_kv_shared * self.ple_dim
+                    total_cols = self.num_layers * self.ple_dim
+                    fb_tail_bits = self.ple_asym_bits if self.ple_asym_bits is not None else 4
+                    self.embed_tokens_per_layer = _build_split_ple_from_raw(
+                        raw,
+                        ple_prefix,
+                        qcfg,
+                        self.act_dtype,
+                        split_cols=split_cols,
+                        total_cols=total_cols,
+                        head_bits=8,
+                        tail_bits=fb_tail_bits,
+                        group_size=64,
+                    )
+                    self.ple_asym_bits = int(fb_tail_bits)
+                    for _pk in (ple_w_key, ple_s_key, ple_b_key):
+                        raw.pop(_pk, None)
+                else:
+                    self.embed_tokens_per_layer = _load_qembedding(
+                        raw,
+                        ple_prefix,
+                        qcfg,
+                        self.act_dtype,
+                        expected_in_f=self.num_layers * self.ple_dim,
+                        auto_qat_q4_0=auto_qat_q4_0,
+                    )
             elif self.ple_asym_bits is not None and has_inline_ple and 0 < self.first_kv_shared < self.num_layers:
                 split_cols = self.first_kv_shared * self.ple_dim
                 total_cols = self.num_layers * self.ple_dim
@@ -1460,6 +1795,20 @@ class FastGemma4Model:
                     auto_qat_q4_0=auto_qat_q4_0,
                 )
 
+            etpl = self.embed_tokens_per_layer
+            if isinstance(etpl, _TieredQuantizedEmbedding) and not etpl.is_identity_order:
+                if etpl.layer_order[: self._n_early_pli_layers] != tuple(range(self._n_early_pli_layers)):
+                    raise ValueError(
+                        f"Tiered PLE violates EarlyExit{self._n_early_pli_layers} contiguous prefix invariant: "
+                        f"{etpl.layer_order[: self._n_early_pli_layers]}"
+                    )
+                if self.per_layer_model_projection is not None:
+                    self.per_layer_model_projection = _permute_per_layer_model_projection(
+                        self.per_layer_model_projection,
+                        etpl.layer_order,
+                        self.ple_dim,
+                    )
+
             n_early_pli_dim = self._n_early_pli_layers * self.ple_dim
             pmp = self.per_layer_model_projection
             if n_early_pli_dim > 0 and pmp is not None:
@@ -1480,7 +1829,6 @@ class FastGemma4Model:
                     pli_proj_14.weight = pmp.weight[:n_early_pli_dim]
                 self.pli_proj_14 = pli_proj_14
 
-            etpl = self.embed_tokens_per_layer
             if isinstance(etpl, nn.QuantizedEmbedding) and n_early_pli_dim > 0 and n_early_pli_dim % int(etpl.group_size) == 0:
                 self._etpl_14_groups = n_early_pli_dim // int(etpl.group_size)
                 self._etpl_14_wcols = (int(etpl.weight.shape[1]) * self._etpl_14_groups) // int(etpl.scales.shape[1])
@@ -1490,7 +1838,11 @@ class FastGemma4Model:
             self.per_layer_projection_norm_w = None
             self.per_layer_input_scale = None
 
-        self._layer_idx_mx = [mx.array([i], dtype=mx.int32) for i in range(self.num_layers)]
+        if isinstance(self.embed_tokens_per_layer, _TieredQuantizedEmbedding) and not self.embed_tokens_per_layer.is_identity_order:
+            slot_of = self.embed_tokens_per_layer.slot_of
+            self._layer_idx_mx = [mx.array([slot_of[i]], dtype=mx.int32) for i in range(self.num_layers)]
+        else:
+            self._layer_idx_mx = [mx.array([i], dtype=mx.int32) for i in range(self.num_layers)]
 
         # Load explicit untied/materialized `lm_head.weight` when present; otherwise share rows from tied `embed_tokens`.
         lm_prefix: str | None = None
@@ -2110,7 +2462,7 @@ class FastGemma4Model:
         else:
             etpl = self.embed_tokens_per_layer
             assert etpl is not None
-            if isinstance(etpl, _SplitQuantizedEmbedding):
+            if isinstance(etpl, _TieredQuantizedEmbedding):
                 pli_tok = etpl.call_prefix(toks, n_cols) * self.embed_tokens_per_layer_scale
             elif self._etpl_14_groups > 0:
                 w_sub = etpl.weight[toks][..., : self._etpl_14_wcols]
@@ -4240,7 +4592,7 @@ class FastGemma4Model:
                 ).astype(np.float16)
             return np.array(w_emb, copy=True), np.ascontiguousarray(w_pli14_np)
         assert pli is not None
-        if isinstance(pli, _SplitQuantizedEmbedding):
+        if isinstance(pli, _TieredQuantizedEmbedding):
             w_pli14 = pli.dequantize_prefix_f16(n_pli_cols, self.embed_tokens_per_layer_scale)
         elif isinstance(pli, nn.QuantizedEmbedding):
             pack_div = 32 // pli.bits
@@ -4381,7 +4733,7 @@ class FastGemma4Model:
             else:
                 etpl = self.embed_tokens_per_layer
                 assert etpl is not None
-                if isinstance(etpl, _SplitQuantizedEmbedding):
+                if isinstance(etpl, _TieredQuantizedEmbedding):
                     pli_tok = etpl.call_prefix(ple_toks, n_cols) * self.embed_tokens_per_layer_scale
                 elif self._etpl_14_groups > 0:
                     w_sub = etpl.weight[ple_toks][..., : self._etpl_14_wcols]
