@@ -17,3 +17,6 @@ name = "E8LocalOptimality"
 
 [[lean_lib]]
 name = "E8LocalOptimalitySpec"
+
+[[lean_lib]]
+name = "E8UnconditionalCert"

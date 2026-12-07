@@ -2,7 +2,7 @@
 
 This directory is the standalone, CPU-only reproducibility package accompanying `main.tex`. Every verification script resolves paths relative to this directory (`Path(__file__).resolve().parent`).
 
-## Quickest Independent Verification — ALL FOUR THEOREMS (Zero Third-Party Dependencies, ~7 s)
+## Quickest Independent Verification — ALL FOUR THEOREMS (Zero Third-Party Dependencies, ~15 s)
 
 To verify **100% of Theorems 1, 2, 3, and 4** ($E_8$ local crystallization, Universal Multi-Shell Curvature identity, 24D Leech $\Lambda_{24}$ Bonferroni cap bound, and 16D $BW_{16}$ exhaustive Voronoi-1908 + Proposition 4.1 irreducibility) in a single command with **zero third-party packages** and **zero floating-point arithmetic**:
 
@@ -10,13 +10,13 @@ To verify **100% of Theorems 1, 2, 3, and 4** ($E_8$ local crystallization, Univ
 python3 -S verify_all_stdlib.py
 ```
 
-Running with `-S` disables `site-packages` completely, proving that only Python standard-library modules (`fractions`, `itertools`, `json`, `multiprocessing`, `os`, `pathlib`, `time`) are used. On 12 CPU cores (`6.76 s` total), `verify_all_stdlib.py` runs:
-- **Theorem 1 (`h1_e8_verify_stdlib.py`, `6.35 s`):** all 8 stages below (exact algebra + 46,809 128-bit outward-rounded dyadic $LDL^\top$ checks + $v_8$ negative control).
+Running with `-S` disables `site-packages` completely, proving that only Python standard-library modules (`fractions`, `itertools`, `json`, `multiprocessing`, `os`, `pathlib`, `time`) are used. On 12 CPU cores (`14.51 s` total in the archived receipt `verify_all_stdlib_receipt.json`), `verify_all_stdlib.py` runs:
+- **Theorem 1 (`h1_e8_verify_stdlib.py`, `11.66 s`):** all 8 stages below (`7.33 s` symbolic + `0.42 s` vertex + `3.67 s` leaf LDL^T across 46,809 128-bit outward-rounded dyadic checks + $v_8$ negative control).
 - **Theorem 2 (`0.000 s`):** exact rational Frobenius-projector curvature identity for $n \in \{2, 8, 16, 24, 32\}$ + $A_2$/$E_8$ checks.
-- **Theorem 3 (`0.172 s`):** exact $2^{24}$ Leech coset exhaustion (`16,969,680` facets) + 256-bit (~77-digit) cancellation-free positive-series Bonferroni cap integral certifying $G(\Lambda_{24}) \le 0.067794065493623 < 24/325$ (matching 50-dps `mpmath.iv` to `< 5e-16`), plus negative control rejecting `0.0677`.
-- **Theorem 4 (`0.233 s`):** pure-integer HNF basis ($\det = 4096$), exhaustive bit-parallel Voronoi-1908 scan of all `65,535` nonzero cosets (`4,320` norm-8 + `61,440` norm-12 = `65,760` facets, `0` norm $\ge 16$), pure-`Fraction` Proposition 4.1 irreducibility proof, and 256-bit curvature certification, plus negative control rejecting `0.074`.
+- **Theorem 3 (`0.256 s`):** exact $2^{24}$ Leech coset exhaustion (`16,969,680` facets) + 256-bit (~77-digit) cancellation-free positive-series Bonferroni cap integral certifying $G(\Lambda_{24}) \le 0.067794065493623 < 24/325$ (matching 50-dps `mpmath.iv` to `< 5e-16`), plus negative control rejecting `0.0677`.
+- **Theorem 4 (`2.589 s`):** pure-integer HNF basis ($\det = 4096$), exhaustive bit-parallel Voronoi-1908 scan of all `65,535` nonzero cosets (`0.327 s`: `4,320` norm-8 + `61,440` norm-12 = `65,760` facets, `0` norm $\ge 16$), pure-`Fraction` Proposition 4.1(a)–(c) irreducibility proofs (`2.262 s`, including `exact_stab_v12_stdlib.py` in `2.217 s`, proving BOTH $S_{v_8}$ and $S_{v_{12}}$ strictly isotropic), and 256-bit curvature certification, plus negative control rejecting `0.074`.
 
-To run **Theorem 1 alone** (`~6.4–15 s`):
+To run **Theorem 1 alone** (`11.66 s` in archived receipt):
 
 ```bash
 python3 -S h1_e8_verify_stdlib.py
@@ -32,27 +32,30 @@ python3 -S h1_e8_verify_stdlib.py
 7. Replays the exact binary-bisection tree `e8_alcove_cert.json` ($5{,}510$ leaves, exact volume sum $1/696{,}729{,}600$, $309$ ball leaves with exact $\max\|q_j\|_2^2 = 29/96 < 121/400$) and certifies all $46{,}809$ symmetric $8\times 8$ Loewner matrices across the $5{,}201$ exterior leaves via 128-bit exact-integer dyadic outward-rounded $LDL^\top$ (min pivot lower bound `803.57271878 > 0`).
 8. Runs a deliberate negative control at alcove vertex $v_8 = (0^6, \frac{1}{2}, \frac{1}{2})$ (exact $\lambda_{\min}(M(v_8)) = 52{,}664$), confirming `mu = 52,663` passes (`D_i.lo = 1.00000000`) and `mu = 52,665` is rejected.
 
-## Live Lean 4 + Mathlib Kernel Verification
+## Live Lean 4 + Mathlib Pure-Kernel Verification
 
-`E8LocalOptimality.lean` compiles cleanly with **0 errors and 0 warnings** under Lean `4.36.0` (`leanprover/lean4:v4.36.0`) and Mathlib `v4.36.0` using the bundled `lean-toolchain` and `lakefile.toml`:
+Both `E8LocalOptimality.lean` (structural framework + frozen Comparator spec) and **`E8UnconditionalCert.lean`** (unconditional pure-kernel discharge of the 180-leaf $E_8$ certificate at the exact frozen spec `r0 = 11/20, c_ball = 86,620, mu = 15,000`, `30.6×` compressed from `5,510` leaves) compile cleanly with **0 errors and 0 warnings** under Lean `4.36.0` (`leanprover/lean4:v4.36.0`) and Mathlib `v4.36.0`:
 
 ```bash
 # In a working copy containing E8LocalOptimality.lean, E8LocalOptimalitySpec.lean,
-# comparator_challenge.json, lean-toolchain, and lakefile.toml:
+# E8UnconditionalCert.lean, comparator_challenge.json, lean-toolchain, and lakefile.toml:
 lake exe cache get
-lake build E8LocalOptimality
-lake build E8LocalOptimalitySpec
+lake build E8LocalOptimality E8LocalOptimalitySpec
+# Full unconditional pure-kernel E_8 alcove coercivity discharge (~6.7 min wall, 5.23 GiB RSS, -j 3):
+lake build E8UnconditionalCert
 # Optional external kernel comparator audit (when `comparator`, `lean4export`, `landrun` are on PATH):
 # lake env comparator comparator_challenge.json
 ```
 
-All 9 theorems match the frozen specification `E8LocalOptimalitySpec.lean` verbatim with zero signature drift, depend strictly on `[propext, Classical.choice, Quot.sound]` (`weyl_order_factorization` uses zero axioms), and pass `audit_lean_proof.py --spec E8LocalOptimalitySpec.lean --run-lean --vacuity-check` (`0 errors, 0 warnings`; zero `sorry`, `admit`, custom `axiom`, or `native_decide`). See [`SCOPE.md`](SCOPE.md) for the exact boundary between what is checked inside Lean and what is discharged by `verify_all_stdlib.py` and `main.tex`.
+All 9 theorems in `E8LocalOptimality.lean` match `E8LocalOptimalitySpec.lean` verbatim with zero signature drift, and `E8UnconditionalCert.lean` unconditionally discharges Lemma 3.2 (`e8_analytic_ball_bound`), Lemma 3.5 (`ldlt_outward_sound`), `e8_cert_tree_valid_mu15000`, `e8_alcove_coercivity_unconditional_mu15000`, and `e8_alcove_strict_pd_unconditional_mu15000` inside Lean 4's pure kernel (`decide +kernel`, zero `native_decide`, zero `sorry`, axioms strictly `[propext, Classical.choice, Quot.sound]`), passing `audit_lean_proof.py --run-lean --vacuity-check` (`0 errors, 0 warnings`). See [`SCOPE.md`](SCOPE.md) for the exact boundary.
 
 ## Complete File Manifest
 
 | File | Role | Dependencies |
 | :--- | :--- | :--- |
-| `verify_all_stdlib.py` | **Unified primary** zero-dependency, zero-float verifier for **ALL FOUR THEOREMS (1–4)** (`6.76 s`, negative controls on Thms 1, 3, 4) | **Python stdlib only (`-S`)** |
+| `verify_all_stdlib.py` | **Unified primary** zero-dependency, zero-float verifier for **ALL FOUR THEOREMS (1–4) + Prop. 4.1(c)** (`14.51 s`, negative controls on Thms 1, 3, 4) | **Python stdlib only (`-S`)** |
+| `exact_stab_v12_stdlib.py` | Zero-dependency, zero-float proof of Proposition 4.1(c) ($\operatorname{Stab}(v_{12}) \cong \operatorname{Sp}_6(\mathbb{F}_2)$ irreducible on $v_{12}^\perp$, exact $\mathbb{Q}$-rank `135/136`, proving $S_{v_{12}}$ strictly isotropic) | **Python stdlib only (`-S`)** |
+| `stab_v12_4gens.json` | Four exact integer matrices ($4 S_k \in \mathbb{Z}^{16\times 16}$) generating $\operatorname{Stab}_{\operatorname{Aut}(BW_{16})}(v_{12})$ irreducibility | Data artifact |
 | `verify_all_stdlib_receipt.json` | Execution receipt emitted by `python3 -S verify_all_stdlib.py` | Generated receipt |
 | `e8_alcove_cert.json` | Serialized exact binary-bisection tree (`5,510` leaves, `r0 = 11/20`, `mu = 15000`, `66.4 KB`) | Data artifact |
 | `h1_e8_verify_stdlib.py` | Zero-dependency, zero-float end-to-end verifier for 100% of Theorem 1 (8 stages: exact algebra + 128-bit dyadic $LDL^\top$) | **Python stdlib only (`-S`)** |
@@ -60,10 +63,12 @@ All 9 theorems match the frozen specification `E8LocalOptimalitySpec.lean` verba
 | `h1_e8_symbolic_proof.py` | Independent SymPy cross-check of $E_8$ derivations + index-2 periodic $D_8$ MC sanity check (§3.5) | `sympy`, `mpmath`, `numpy` |
 | `h1_e8_generate_cert.py` | Untrusted floating-point generator that builds `e8_alcove_cert.json` | `sympy`, `numpy` |
 | `E8LocalOptimality.lean` | **Kernel-verified** Lean 4.36 + Mathlib `v4.36.0` structural formalization (`9` theorems, `0` errors, `[propext, Classical.choice, Quot.sound]`, vacuity-checked) | Lean `4.36.0` + Mathlib `v4.36.0` |
+| `E8UnconditionalCert.lean` | **Unconditional pure-kernel** Lean 4.36 discharge of the 180-leaf $E_8$ alcove coercivity certificate (`r0=11/20, mu=15000`, Lemma 3.2 + Lemma 3.5 + 1,575 matrices via 64-pt FWHT & `decide +kernel`, zero `native_decide`, zero `sorry`, `6.74 min` / `5.23 GiB`) | Lean `4.36.0` + Mathlib `v4.36.0` |
+| `e8_compact_cert_mu15000.json` | Compressed 180-leaf ($5$ ball + $175$ Loewner) exact rational certificate backing `E8UnconditionalCert.lean` | Data artifact |
 | `E8LocalOptimalitySpec.lean` | Frozen `sorry`-stubbed challenge specification matching `E8LocalOptimality.lean` verbatim | Lean `4.36.0` + Mathlib `v4.36.0` |
 | `comparator_challenge.json` | `leanprover/comparator` challenge manifest listing all 9 theorems and permitted axioms | `leanprover/comparator` |
 | `lean-toolchain` | Pinned Lean toolchain (`leanprover/lean4:v4.36.0`) | Lean 4 / Lake |
-| `lakefile.toml` | Pinned Lake manifest targeting Mathlib `v4.36.0` (`E8LocalOptimality` + `E8LocalOptimalitySpec`) | Lean 4 / Lake |
+| `lakefile.toml` | Pinned Lake manifest targeting Mathlib `v4.36.0` (`E8LocalOptimality` + `E8LocalOptimalitySpec` + `E8UnconditionalCert`) | Lean 4 / Lake |
 | `lake-manifest.json` | Pinned Lake dependency lockfile for reproducible Mathlib `v4.36.0` builds | Lean 4 / Lake |
 | `h2_bw16_leech_optimality.py` | 50-dps outward-rounded Bonferroni cap proof for $\Lambda_{24}$ (Theorem 3), exhaustive Voronoi-1908 classification of $BW_{16}$ (Theorem 4), antithetic strain MC, and 16D periodic probe | `mpmath`, `sympy`, `numpy` |
 | `h2_bw16_exact_irred.py` | Exact zero-float symbolic verification of Proposition 4.1 ($\operatorname{Aut}(BW_{16})$ on $\operatorname{Sym}^2_0(\mathbb{R}^{16})$ and $\operatorname{Stab}(v_8)$ on $v_8^\perp$) | `sympy` |
@@ -77,10 +82,10 @@ All 9 theorems match the frozen specification `E8LocalOptimalitySpec.lean` verba
 ## Reproducing All Theorems & Empirical Cross-Checks
 
 ```bash
-# 1. Primary zero-dependency end-to-end Theorem 1 verifier (~10-15 s, zero 3rd-party packages):
-python3 -S h1_e8_verify_stdlib.py
+# 1. Primary zero-dependency end-to-end verifier for ALL FOUR THEOREMS (14.51 s, zero 3rd-party packages):
+python3 -S verify_all_stdlib.py
 
-# 2. Independent SymPy cross-check + empirical periodic/strain MC sanity checks (~18 s):
+# 2. Independent SymPy cross-check + index-2 periodic D_8 MC sanity check (§3.5, ~18 s):
 python3 h1_e8_symbolic_proof.py
 
 # 3. Independent mpmath.iv Interval Cholesky cross-check of Theorem 1 (~222 s):

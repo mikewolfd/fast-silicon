@@ -25,8 +25,10 @@ Run with `python3 -S verify_all_stdlib.py` (disabling site-packages completely):
       (a) Pure-integer Hermite basis (det = 4096) + exhaustive bit-parallel Voronoi-1908
           classification of all 65,535 nonzero cosets of BW_16 / 2*BW_16 proving exact facet
           counts 4,320 (norm 8) + 61,440 (norm 12) = 65,760 facets and 0 facets of norm >= 16.
-      (b) Pure-Fraction algebraic proof of Proposition 4.1: Aut(BW_16) acts absolutely
-          irreducibly on Sym^2_0(R^16) (dim 135) and Stab(v_8) on v_8^perp (dim 15).
+      (b) Pure-Fraction algebraic proof of Proposition 4.1(a)–(c): Aut(BW_16) acts absolutely
+          irreducibly on Sym^2_0(R^16) (dim 135), and both facet stabilizers Stab(v_8) and
+          Stab(v_12) (via `exact_stab_v12_stdlib.py`) act absolutely irreducibly on their
+          15D orthogonal complements (proving both S_{v_8} and S_{v_12} strictly isotropic).
       (c) 256-bit outward-rounded certification of G(BW_16) < 16/(153*sqrt(2)) and
           c(BW_16) > 8.001e-4 > 0 using Pook-Kolb-Agrell-Allen's exact G(BW_16), plus a
           deliberate negative control at G = 0.074.
@@ -40,6 +42,7 @@ from itertools import combinations
 from pathlib import Path
 
 import h1_e8_verify_stdlib as h1
+import exact_stab_v12_stdlib as bw16_v12
 
 OUT_DIR = Path(__file__).resolve().parent
 
@@ -735,6 +738,11 @@ def verify_theorem4_bw16_stdlib():
     assert matvec(g_mix, e01) == [Fraction(0), Fraction(0), Fraction(1), Fraction(1)] + [Fraction(0)] * 12
     irr_secs = time.time() - t_irr
 
+    # ---- Part 4(b2): Proposition 4.1(c) — exact zero-float Stab(v_12) isotropy on v_12^perp ----
+    t_v12 = time.time()
+    bw16_v12.main()
+    v12_secs = time.time() - t_v12
+
     # ---- Part 4(c): 256-bit dyadic curvature certification + negative control ----
     # Exact Pook-Kolb-Agrell-Allen (2023) value G(BW_16) = 0.068297622489... enclosed safely
     G_bw16_iv = (
@@ -767,6 +775,8 @@ def verify_theorem4_bw16_stdlib():
         "facets_norm_ge_16": 2 * count_other_rel,
         "aut_bw16_irred_exact": True,
         "stab_v8_irred_exact": True,
+        "stab_v12_irred_exact": True,
+        "stab_v12_seconds": round(v12_secs, 4),
         "tau_min_lb": fmt256(tau_bw16_iv[0], 12, False),
         "c_bw16_lb": fmt256(c_bw16_lb[0], 12, False),
         "negative_control_0_074_rejected": True,

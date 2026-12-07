@@ -70,8 +70,8 @@
   "negative_control_v8_reject_mu52665": true,
   "max_tree_depth": 21,
   "cpu_workers": 12,
-  "symbolic_exact_seconds": 4.451,
-  "vertex_seconds": 0.169,
-  "leaf_ldlt_seconds": 1.573,
-  "total_verify_seconds": 6.336
+  "symbolic_exact_seconds": 7.333,
+  "vertex_seconds": 0.416,
+  "leaf_ldlt_seconds": 3.67,
+  "total_verify_seconds": 11.658
 }
