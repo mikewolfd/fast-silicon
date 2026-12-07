@@ -5,11 +5,11 @@
     "c2": "223/40320",
     "c140_pos": true,
     "c142_neg": true,
-    "seconds": 0.0008
+    "seconds": 0.0014
   },
   "bw16_isotropy_and_moments": {
-    "iso_seconds": 1.7627,
-    "mom_seconds": 0.0013,
+    "iso_seconds": 2.7572,
+    "mom_seconds": 0.0005,
     "theta_12": "58176427/1751349600",
     "c_over_sqrt2": "4169244829/6052664217600"
   },
@@ -17,14 +17,14 @@
     "dim": 527,
     "chars": 496,
     "pairs": 992,
-    "seconds": 0.0496
+    "seconds": 0.0537
   },
   "l5_ebch_structure": {
     "index": 32,
     "cosets_dH6": 31,
     "A6": 32,
     "tau": 31744,
-    "seconds": 0.1111
+    "seconds": 0.1255
   },
-  "total_seconds": 1.926
+  "total_seconds": 2.939
 }

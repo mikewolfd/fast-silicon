@@ -8,10 +8,13 @@ Runs:
   2. `p3_symbolic_theorem_verify.py` (exact SymPy Universal Multi-Shell L^p Theorem)
   3. `p3_a2_z2_verify.py` (50-dps A_2 direct polygon check)
   4. `p3_e8_continuous_and_exact_table.py` (45-digit certified p_*(E_8))
-  5. `p3_leech_lp_certify.py` (50-dps zero-MC Brunn-Minkowski Lambda_24 certification p in (0, 34.0])
+  5. `p3_leech_lp_certify.py` (50-dps zero-MC Brunn-Minkowski Lambda_24 baseline p in (0, 34.0])
   6. `audit_hnf_and_invariants.py` (exact 32x32 SymPy HNF det(B_5)=2^43 + independent U@B_5 check)
 
 Pass `--fast` to skip steps 5-6 (completes in ~12s).
+Pass `--cert50` to also run the heavy Tier-2B 50-dps zero-MC certification suite
+`certify_50dps_zero_mc.py` (~1-4 min: Lambda_24 on (0, 41.5] & G in [0.065652, 0.066484],
+BW_32 G >= 0.064854, 2-line covering bounds, zero-truncation G upper bounds, and 32D Poisson barrier).
 """
 
 import argparse
@@ -35,7 +38,8 @@ def run_step(name, cmd):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--fast", action="store_true", help="Skip 26s Leech 50-dps and 31s HNF audit")
+    ap.add_argument("--fast", action="store_true", help="Skip 26s Leech baseline and 31s HNF audit")
+    ap.add_argument("--cert50", action="store_true", help="Also run Tier-2B 50-dps certifier (~1-4 min)")
     args = ap.parse_args()
 
     t0 = time.perf_counter()
@@ -46,11 +50,17 @@ def main():
     timings["p3_a2_50dps"] = run_step("3. 50-dps A_2 direct polygon check", [py, "p3_a2_z2_verify.py"])
     timings["p3_e8_pstar"] = run_step("4. 45-digit certified p_*(E_8)", [py, "p3_e8_continuous_and_exact_table.py"])
     if not args.fast:
-        timings["p3_leech_50dps"] = run_step("5. 50-dps zero-MC Leech Lambda_24 L^p certification", [py, "p3_leech_lp_certify.py"])
+        timings["p3_leech_50dps"] = run_step("5. 50-dps zero-MC Leech Lambda_24 baseline", [py, "p3_leech_lp_certify.py"])
         timings["h1_l5_hnf_audit"] = run_step("6. SymPy 32x32 HNF & independent U@B_5 audit of L_5", [py, "audit_hnf_and_invariants.py"])
+    if args.cert50:
+        timings["certify_50dps_zero_mc"] = run_step(
+            "7. Tier-2B 50-dps zero-MC suite (Lambda_24 (0, 41.5], BW_32 G_lb, 32D covering & G_ub)",
+            [py, "certify_50dps_zero_mc.py"],
+        )
 
     total = round(time.perf_counter() - t0, 3)
-    receipt = {"mode": "fast" if args.fast else "full", "timings_seconds": timings, "total_seconds": total, "status": "ALL_PASSED"}
+    mode = "fast" if args.fast else ("full+cert50" if args.cert50 else "full")
+    receipt = {"mode": mode, "timings_seconds": timings, "total_seconds": total, "status": "ALL_PASSED"}
     (HERE / "verify_all_receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print(f"\nALL PAPER #4 VERIFICATION CHECKS PASSED ({receipt['mode']}) in {total:.2f}s!")
 

@@ -1,13 +1,13 @@
 {
   "mode": "full",
   "timings_seconds": {
-    "verify_stdlib": 1.912,
-    "p3_symbolic": 1.128,
-    "p3_a2_50dps": 3.072,
-    "p3_e8_pstar": 0.974,
-    "p3_leech_50dps": 25.115,
-    "h1_l5_hnf_audit": 18.369
+    "verify_stdlib": 2.259,
+    "p3_symbolic": 0.825,
+    "p3_a2_50dps": 3.494,
+    "p3_e8_pstar": 0.877,
+    "p3_leech_50dps": 29.956,
+    "h1_l5_hnf_audit": 22.081
   },
-  "total_seconds": 50.571,
+  "total_seconds": 59.493,
   "status": "ALL_PASSED"
 }

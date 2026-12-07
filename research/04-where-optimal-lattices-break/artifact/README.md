@@ -34,8 +34,22 @@ In addition to `verify_stdlib.py`, this replays:
 - `p3_symbolic_theorem_verify.py`: Exact SymPy derivation and $p=2$ parity check of the Universal Multi-Shell $L^p$ Curvature Theorem.
 - `p3_a2_z2_verify.py`: 50-dps verification of $\kappa_p(A_2)$ against direct 2D Voronoi polygon differentiation (`max rel err <= 5.54e-21`).
 - `p3_e8_continuous_and_exact_table.py`: 80-dps outward-rounded Lagrange-remainder certification of $p_*(E_8)$ to 45 digits (`width = 1.37e-48`).
-- `p3_leech_lp_certify.py`: 50-dps zero-MC Brunn–Minkowski + Bonferroni certification of strict lattice local optimality of $\Lambda_{24}$ for all continuous $p \in (0, 34.0]$ and tighter $G(\Lambda_{24}) \le 0.06673300$.
+- `p3_leech_lp_certify.py`: 50-dps zero-MC Brunn–Minkowski + Bonferroni baseline for $\Lambda_{24}$ on $(0, 34.0]$ ($G \le 0.06673300$).
 - `audit_hnf_and_invariants.py`: Exact $32 \times 32$ SymPy integer Hermite Normal Form of $L_0, \dots, L_5$ ($\det(B_5) = 2^{43}$), bidirectional set equality $B_5\mathbb{Z}^{32} = \bigcup_{m=0}^{31}(L_0 + s_m)$, even-integral invariants of $L_5/2$, and independent $N = 4{,}000$ fundamental-parallelepiped exact-CVP cross-check.
+
+### 2B. Heavy 50-dps Zero-MC Certification Suite (~1–4 min)
+
+Run directly (or pass `--cert50` to `verify_all.py`; use `--quick` for a fast coarse-grid smoke test without overwriting the archived receipt):
+
+```bash
+python3 research/04-where-optimal-lattices-break/artifact/certify_50dps_zero_mc.py
+```
+
+Using exact integer theta series in `exact_theta_series.json` with **zero Monte Carlo, zero truncation, and zero uncertified quadrature**, this regenerates `receipt_50dps_cert.json` and independently certifies:
+- **Theorem 3 ($\Lambda_{24}$):** Exact telescoping nested-ball integer-weighted Jensen (`W3_int`), `W2_ball`, Brunn–Minkowski concavity, and 50-dps Prékopa–Leindler log-concave sphere-by-sphere Dawson–Sankoff bounds enclosing $G(\Lambda_{24}) \in [0.06565287, 0.06648346]$ and certifying $\kappa_p(\Lambda_{24}) > 0$ for all continuous real $p \in (0, 38.5]$ (zero pair counts, 46 boxes, pointwise up to $39.006$) and all continuous real $p \in (0, 41.5]$ (with $R_4$ pair counts, 50 boxes, pointwise up to $42.117$), plus the full Table 4 pointwise lower-bound ledger.
+- **Proposition 5.1(a) ($BW_{32}$ lower bound):** 50-dps sphere-by-sphere Dawson–Sankoff over the $7$-design $R_4$ pair counts proves $G(BW_{32}) \ge 0.06485474$ ($\frac{561}{32}\,G(BW_{32}) \ge 1.13698469$), surpassing Conway–Sloane (1985)'s conjectured $32$D simplex bound ($0.06440427$ / $1.129087$).
+- **Proposition 5.1(b)–(c) (32D covering bounds & zero-truncation $G_{\mathrm{ub}}$):** Exact integer check of $(2^{1/4}BW_{16})^{\oplus 2} \subset BW_{32} \subset L_5$ certifying $R_{\mathrm{cov}}^2(BW_{32}) \le 6$ and $R_{\mathrm{cov}}^2(L_5) \le 6 \cdot 2^{5/16} < 7.451147$, plus zero-truncation 50-dps upper bounds $G(L_5) \le 0.06784861 < 0.067849$, $G(BW_{32}) \le 0.06793524 < 0.067936$, and $G(E_8) \le 0.07237010$.
+- **32D Charlier–Poisson polynomial-moment barrier:** 50-dps outward-rounded enclosures of $G_{\mathrm{Pois}}^{(d)}(32)$ for $d = 1 \dots 4$, showing $d \le 3$ stays $\ge 0.065640$ ($+0.000188$ above Zador, exceeding $L_5$'s $0.000161$ margin).
 
 ### 3. Heavy Optional Monte Carlo & Face-Lattice Re-Runs
 
