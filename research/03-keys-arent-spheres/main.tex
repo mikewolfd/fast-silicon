@@ -62,7 +62,7 @@
 \begin{abstract}
 Long-context language models stall and run out of memory because streaming attention keys across $64\text{K}\text{--}128\text{K}$ tokens saturates memory bandwidth, yet naive 1-bit key hashing destroys retrieval accuracy by treating anisotropic keys as uniform spheres. We fix both bottlenecks without retraining or offline calibration: by stripping dominant directional structure before 1-bit encoding and fusing rotary carrier math with exact histogram top-$k$ selection (\texttt{Hist11Exact}) inside Metal GPU registers, our exact $32.0\,\mathrm{B/key}$ (\texttt{ulong4}) cache cuts key memory $8\text{--}16{\times}$, eliminates $64\text{K}\text{--}128\text{K}$ OOM crashes on both $48\,\mathrm{GiB}$ Apple M4 Pro and $24\,\mathrm{GiB}$ Base M5 ($+0.0\,\mathrm{MiB}$ swap), and accelerates live $32\text{K}$ \texttt{Qwen3.5-4B} decoding by $+30.1\%$ (M4 Pro, $65.62\,\mathrm{tok/s}$) and $+26.2\%$ (Base M5, $33.92\,\mathrm{tok/s}$) at $100.0\%$ leak-free retrieval retention.
 
-Auditing three production checkpoints across both normalization families (\texttt{Meta-Llama-3.1-8B}, non-\texttt{QK-Norm}; \texttt{Qwen3.5-4B} and \texttt{Qwen4-35B-A3B}, \texttt{QK-Norm}) exposes a three-regime taxonomy: varying-radius multiplicative cones leave $1 + \kappa^2(1 - \bar{r}^2/\E[r^2])$ residual axial energy under additive centering ($3.349{\times}$ theory vs.\ $3.371{\times}$ empirical), non-\texttt{QK-Norm} keys show $3.7\text{--}4.8{\times}$ wider radial CV ($8.25\%$ vs.\ $1.70\%\text{--}2.22\%$), and every checkpoint puts $53.6\%\text{--}66.7\%$ of RoPE energy in a pre-RoPE carrier. We introduce \emph{Causal Rank-1 Cone Deflation} (Theorem~\ref{thm:cone_deflation}) with a zero-byte query-weighted optimal axis $e_0^\star$ (Corollary~\ref{cor:query_weighted_axis}; winning $8/8$ real streams, up to $30.93{\times}$ lower MSE vs.\ GW), compose it orthogonally with inline-fused 32- and 64-pair pre-RoPE \texttt{CarrierKV}, and prove sharp random-geometry margin ceilings ($k^\star \approx (D_{\mathrm{feat}}-1)/(z^2+1)$, Theorem~\ref{thm:sign_rank}) plus analytical $\Sigma^{-1}$ cross-plane whitening ($\rho = -0.347405$, Theorem~\ref{thm:whitening}). In Metal, \texttt{Hist11Exact} eliminates \texttt{mx.argpartition} ($4.54{\times}$ M4 Pro / $15.67{\times}$ Base M5 $128\text{K}$ $D{=}256$ E2E; $100\%$ clustered-needle recall), 64-pair full-RoPE \texttt{spectral\_split} hits $8.12{\times}$ vs.\ \texttt{BF16} on Base M5, and register-only Jensen-debiased \texttt{ReLU} ($1$ FMA, $0$ extra bytes) lifts single-launch $32\,\mathrm{B/block}$ \texttt{Qwen4} QSA Indexing to $100.0\%$ retention ($+6.4\%\text{--}12.8\%$ live decode speedup with 4D zero-copy gather). Two honest negative results delimit scope: live \texttt{Llama-3.1-8B} refutes margin-adaptive $k$ (\texttt{ZenMargin}), and L2-normalized dense embeddings exhibit strictly isotropic post-centering cones ($0.17\%\text{--}0.90\%$).
+Auditing three production checkpoints across both normalization families (\texttt{Meta-Llama-3.1-8B}, non-\texttt{QK-Norm}; \texttt{Qwen3.5-4B} and \texttt{Qwen4-35B-A3B}, \texttt{QK-Norm}) exposes a three-regime taxonomy: varying-radius multiplicative cones leave $1 + \kappa^2(1 - \bar{r}^2/\E[r^2])$ residual axial energy under additive centering ($3.349{\times}$ theory vs.\ $3.371{\times}$ empirical), non-\texttt{QK-Norm} keys show $3.7\text{--}4.8{\times}$ wider radial CV ($8.25\%$ vs.\ $1.70\%\text{--}2.22\%$), and every checkpoint puts $53.6\%\text{--}66.7\%$ of RoPE energy in a pre-RoPE carrier. We introduce \emph{Causal Rank-1 Cone Deflation} (Theorem~\ref{thm:cone_deflation}) with a zero-byte query-weighted optimal axis $e_0^\star$ (Corollary~\ref{cor:query_weighted_axis}; winning $8/8$ real streams, up to $30.93{\times}$ lower MSE vs.\ GW), compose it orthogonally with inline-fused 32- and 64-pair pre-RoPE \texttt{CarrierKV}, and prove sharp random-geometry margin ceilings ($k^\star \approx (D_{\mathrm{feat}}-1)/(z^2+1)$, Theorem~\ref{thm:sign_rank}) plus analytical $\Sigma^{-1}$ cross-plane whitening ($\rho = -0.347405$, Theorem~\ref{thm:whitening}). In Metal, \texttt{Hist11Exact} eliminates \texttt{mx.argpartition} ($4.54{\times}$ M4 Pro / $15.67{\times}$ Base M5 $128\text{K}$ $D{=}256$ E2E; $100\%$ clustered-needle recall), 64-pair full-RoPE \texttt{spectral\_split} hits $8.12{\times}$ vs.\ \texttt{BF16} on Base M5, and register-only Jensen-debiased \texttt{ReLU} ($1$ FMA, $0$ extra bytes) lifts single-launch $32\,\mathrm{B/block}$ \texttt{Qwen4} QSA Indexing to $100.0\%$ retention ($+6.4\%\text{--}12.8\%$ live decode speedup with 4D zero-copy gather). Two honest negative results delimit scope: live \texttt{Llama-3.1-8B} refutes margin-adaptive $k$ (\texttt{ZenMargin}), and L2-normalized dense embeddings exhibit strictly isotropic post-centering cones ($0.17\%\text{--}0.90\%$). Finally, we generalize our theory in two production directions (\S\ref{sec:generalizations}): (i) for partial-RoPE $D{=}512$ models (\texttt{Gemma-4}, $d_r{=}128, d_n{=}384$), Theorem~\ref{thm:zero_trig_nope} proves that $82.1\%\text{--}99.0\%$ NoPE energy concentration bounds zero-trig carrier inflation to $+0.13\%\text{--}15.3\%$, enabling $64\,\mathrm{B/key}$ zero-trig \texttt{Defl496-Q4-64B} ($5.57{\times}$ vs.\ tuned \texttt{ns=32} \texttt{kv\_i8} / $10.69{\times}$ vs.\ \texttt{ns=8} / $8.02{\times}$ vs.\ \texttt{BF16} at $32\text{K}$ on M4 Pro; $100.0\%$ $16\text{K}/32\text{K}$ \texttt{MQAR} at $k{=}512$, while $k{=}256$ drops to $87.5\%$); and (ii) Theorem~\ref{thm:quant_sketch_composition} proves non-compounding error separation when pre-\texttt{QuaRot} sketches pair with \texttt{Q8}/\texttt{Q4-QuaRot} KV storage (plus the exact block-64 gate-commutator identity requiring inverse \texttt{FWHT-64} before \texttt{sigmoid} gating), delivering $9.13\text{--}12.05{\times}$ $32\text{K}$ SDPA speedup and $3.30\text{--}3.56{\times}$ KV RAM cuts at $100.0\%$ retention on Base M5, and $2.11\text{--}3.14{\times}$ live $16\text{K}$ \texttt{Qwen4-35B} prefill TTFT speedups ($+25\,\mathrm{pp}$ accuracy lift) on M4 Pro.
 \end{abstract}
 
 % ============================================================================
@@ -119,6 +119,7 @@ Abduchaborov~\citep{abduchaborov2026doublekv} & Block-FP4 & Radial / block & Blo
   \item \textbf{Capacity Ceilings, Cross-Plane Whitening, \& Jensen-Debiased \texttt{ReLU} (Theorems~\ref{thm:sign_rank}--\ref{thm:whitening}, \S\ref{sec:capacity_and_whitening}, \S\ref{sec:systems}):} We separate infinite-precision sign-rank from the random-geometry cliff $k^\star \approx (D_{\mathrm{feat}}-1)/(z^2+1)$, derive exact $\Sigma^{-1}$ cross-plane whitening ($\rho = -0.347405$, $+25.5\,\mathrm{pp}$ at $k{=}20$ in Q4), and introduce register-only heteroscedastic Jensen-debiased \texttt{ReLU} ($1$ FMA, $0$ extra bytes), recovering $100.0\%$ live \texttt{Qwen4} QSA Indexer retention ($+10.34\,\mathrm{pp}$).
   \item \textbf{Argpartition-Free \texttt{Hist11Exact}, 32-/64-Pair RoPE ALU, \& Single-Launch QSA Metal (\S\ref{sec:systems}):} We pair GQA-fused \texttt{ulong4} scoring with register-fused 32-/64-pair RoPE ALUs ($\le 1.72\times 10^{-5}$ \texttt{FP64} parity), replace \texttt{mx.argpartition} with 11-bit \texttt{FP16}-ordered histogram selection (\texttt{Hist11Exact}, $100\%$ clustered-needle recall), fuse $32\,\mathrm{B/block}$ QSA Indexing into one launch ($\le 4.77\times 10^{-7}$ parity), and fix MLX's $8.0{\times}$ 3D-slice copy cliff plus QSA's $41.9\,\mathrm{MB/tok}$ gather via native 4D zero-copy FlashDecoding ($0.0$ drift across serving mutations).
   \item \textbf{Multi-Architecture, Cross-Silicon $128\text{K}$, \& Honest Boundaries (\S\ref{sec:real_llm}--\S\ref{sec:discussion}):} Measured across \texttt{Llama-3.1-8B}, \texttt{Qwen3.5-4B}, and \texttt{Qwen4-35B-A3B} on M4 Pro ($48\,\mathrm{GiB}$) and Base M5 ($24\,\mathrm{GiB}$) with zero OOM and $+0.0\,\mathrm{MiB}$ swap, alongside clean refutations of live \texttt{ZenMargin} adaptive $k$ and cone deflation on L2-normalized dense embeddings.
+  \item \textbf{Zero-Trig Partial-RoPE ($D{=}512$) \& Quantized-KV Composition (Theorems~\ref{thm:zero_trig_nope}--\ref{thm:quant_sketch_composition}, \S\ref{sec:generalizations}):} We generalize exact subspace-projected deflation to $64\,\mathrm{B/key}$ zero-trig \texttt{Defl496-Q4-64B} on partial-RoPE \texttt{Gemma-4} ($82.1\%\text{--}99.0\%$ NoPE energy, $5.57\text{--}10.69{\times}$ $32\text{K}$ speedup on M4 Pro, $100.0\%$ \texttt{MQAR} at $k{=}512$ vs.\ $87.5\%$ \texttt{KILL} at $k{=}256$), and prove sharp non-compounding error composition for pre-\texttt{QuaRot} sketches paired with \texttt{Q8}/\texttt{Q4-QuaRot} KV caches and \texttt{FWHT-64} gate ordering ($9.13\text{--}12.05{\times}$ $32\text{K}$ SDPA and $3.30\text{--}3.56{\times}$ RAM cut on Base M5; $2.11\text{--}3.14{\times}$ live $16\text{K}$ prefill speedup on M4 Pro \texttt{Qwen4-35B}).
 \end{enumerate}
 
 \paragraph{What This Means in Practice.}
@@ -127,7 +128,7 @@ Four immediate takeaways for engineers serving long-context models on unified-me
   \item \textbf{Zero-OOM $64\text{K}\text{--}128\text{K}$ Without Retraining:} Each key shrinks $8\text{--}16{\times}$ into 32 bytes with zero offline calibration, scaling cleanly through $128\text{K}$ at $+0.0\,\mathrm{MiB}$ swap even inside $24\,\mathrm{GiB}$ Base M5 UMA.
   \item \textbf{Near-Roofline Decode Speedups:} Register-fused RoPE ALUs plus \texttt{Hist11Exact} reach $4.54{\times}$ (M4 Pro) / $15.67{\times}$ (Base M5) $128\text{K}$ $D{=}256$ E2E attention speedup ($8.12{\times}$ Base M5 full-RoPE 64-pair), turning compression into $+30.1\%$ / $+26.2\%$ faster live $32\text{K}$ \texttt{Qwen3.5-4B} generation.
   \item \textbf{One 32-Byte Format Across Model Families \& Serving Mutations:} Composing carrier removal with $e_0^\star$ deflation handles both \texttt{QK-Norm} and non-\texttt{QK-Norm} models ($30.9{\times}$ lower MSE on \texttt{Llama-3.1-8B}) with $0.0$ drift across eviction, prefix reuse, and speculative rollback.
-  \item \textbf{Clear Production Guardrails:} Dispatch $D{=}256$ shortlisting for $L \ge 16\text{K}$ with \texttt{Hist11Exact} and 4D zero-copy gather. On $35\text{B}$ QSA models requiring $\ge 98\%$ \texttt{NoLiMa} recall, keep dense main KV, swap in 4D zero-copy block gather ($+8.8\%$ live $16\text{K}$), and compress the $D{=}128$ Indexer $8{\times}$ via our single-launch kernel ($+6.4\%\text{--}12.8\%$ live $16\text{K}\text{--}32\text{K}$ at $100.0\%$ retention). Skip cone deflation on unit-norm dense embeddings and skip margin-adaptive $k$ on mixed literal/indirect tasks.
+  \item \textbf{Clear Production Guardrails:} Dispatch $D{=}256$ shortlisting for $L \ge 16\text{K}$ with \texttt{Hist11Exact} and 4D zero-copy gather. On $35\text{B}$ QSA models requiring $\ge 98\%$ \texttt{NoLiMa} recall, keep dense main KV, swap in 4D zero-copy block gather ($+8.8\%$ live $16\text{K}$), and compress the $D{=}128$ Indexer $8{\times}$ via our single-launch kernel ($+6.4\%\text{--}12.8\%$ live $16\text{K}\text{--}32\text{K}$ at $100.0\%$ retention). On partial-RoPE $D{=}512$ \texttt{Gemma-4}, skip Stage-1 trig via \texttt{Defl496-Q4-64B} with strict $k \ge 512$ ($k{=}256$ drops live \texttt{MQAR} to $87.5\%$). When stacking \texttt{SketchKVCache} with \texttt{Q4-QuaRot}, always hash post-RoPE \emph{pre}-\texttt{QuaRot} keys and invert \texttt{FWHT-64} before any nonlinear attention gate. Skip cone deflation on unit-norm dense embeddings and skip margin-adaptive $k$ on mixed literal/indirect tasks.
 \end{itemize}
 
 % ============================================================================
@@ -645,6 +646,175 @@ Table~\ref{tab:metal_128k_scaling} scales every geometry across $16\text{K}\text
 \paragraph{Dynamic-State Invariance \& Controlled Synthetic / \texttt{LIMIT} Verification.}
 Stress-testing serving mutations confirms exact $0$ bit mismatches and $0.0$ GPU \texttt{max\_abs\_diff} across all three mutations (rolling ring-buffer eviction, divergent prefix-cache branching, and speculative rollback $K{=}5, a{=}2$) for \texttt{Defl240}/\texttt{Defl128}, rolling eviction for unfused \texttt{Composed}, and rolling eviction + prefix branching for inline-fused \texttt{spectral\_split} (with \texttt{positions[t]}, $\le 1.72\times 10^{-5}$ vs.\ \texttt{FP64} trig across odd $L{=}16{,}387$, $64\text{K}$, $128\text{K}$, and $4{,}107$-block shapes), \texttt{Hist11Exact} ($100\%$ exact set overlap), and single-launch QSA Indexer. Full $64\text{K}\text{--}128\text{K}$ controlled benchmarks verifying Theorems~\ref{thm:cone_deflation}--\ref{thm:whitening} and Metal parity ($\le 4.77\times 10^{-7}$ max abs diff) appear in Appendix~\ref{app:synthetic_metal} (Tables~\ref{tab:regimes_1_2a}--\ref{tab:h1b_metal}): on $128\text{K}$ Regime~II-B cones, deflation cuts MSE $3.31{\times}$ and lifts Needle@64 $84.4\%\to 100.0\%$ ($+24.37\,\mathrm{pp}$ Rec@64) with zero isotropic penalty; on $64\text{K}$ \texttt{LIMIT}, $\Sigma^{-1}$ whitening lifts 16-popcount Q4 recall at $k{=}20$ by $+25.5\,\mathrm{pp}$ ($53.8\%\to 79.3\%$) and reaches $99.8\%$ at $k{=}16$ where \texttt{FP32} scores $0.0\%$.
 
+\subsection{Generalizations: Zero-Trig Partial-RoPE (\texorpdfstring{$D{=}512$}{D=512}) \& Quantized-KV Composition}
+\label{sec:generalizations}
+
+Two production deployments extend our framework beyond $D{\in}\{128,256\}$ \texttt{BF16} caches: (i) wide partial-RoPE $D{=}512$ global layers (\texttt{Gemma-4}, \texttt{partial\_rotary\_factor}${=}0.25$), and (ii) stacking \texttt{SketchKVCache} onto quantized \texttt{Q8}/\texttt{Q4-QuaRot} KV banks. Both obey sharp theorems (proved in Appendices~\ref{app:zero_trig_proof}--\ref{app:quant_comp_proof} and numerically certified across all equality and adversarial witnesses by \texttt{artifact/verify\_generalizations.py}) paired with chip-separated Apple Silicon receipts (Table~\ref{tab:generalizations}).
+
+\paragraph{1. Zero-Trig Partial-RoPE Energy Concentration ($D{=}512$).}
+In \texttt{Gemma-4} global attention ($D{=}512$, proportional RoPE pairs $(p, p{+}256)$ for $p{=}0..63$ with $\omega_p{=}10^{-6\cdot 2p/512}$, \texttt{QK-RMSNorm}, scale $\alpha{=}1.0$, $\text{GQA}{=}8$), only $d_r{=}128$ dimensions rotate while $d_n{=}384$ remain unrotated (NoPE). Theorem~\ref{thm:zero_trig_nope} decomposes the exact subspace-projected deflation variance for arbitrary $m \le d{-}1$ (\texttt{Defl240} and \texttt{Defl496}) and proves why high NoPE energy concentration makes Stage-1 RoPE trig superfluous.
+
+\begin{theorem}[Zero-Trig Partial-RoPE Energy Concentration \& Subspace-Projected Deflation]
+\label{thm:zero_trig_nope}
+Let $d = d_r + d_n \ge 3$ ($d_r \ge 2$ even, $d_n \ge 1$) with orthogonal split $\R^d = \R^{d_r} \oplus \R^{d_n}$, and set $n := d - 1 \ge 2$. Let $(t, k_{\mathrm{pre}}(t))$ be a random position--key pair (independent of $R_n$ below) with deterministic partial-RoPE $R_{\mathrm{RoPE}}(t) := \operatorname{diag}(R_r(t), I_{d_n})$ ($R_r(t) \in SO(d_r)$). Let $\E[\cdot]$ average over their joint law (and $\E_t[\cdot]$ over $t$), write $k_{\mathrm{pre}}(t) = c_{\mathrm{pre}} + r(t)$ with $c_{\mathrm{pre}} = (c_r, c_n) := \E[k_{\mathrm{pre}}(t)]$ ($\E[r(t)] = 0$), and form post-RoPE keys
+\[
+\begin{aligned}
+k(t) = (k_r(t), k_n(t)) &= (R_r(t)c_r, c_n) + (R_r(t)r_r(t), r_n(t)) \\
+&=: c(t) + k_{\mathrm{res}}(t),
+\end{aligned}
+\]
+with $0 < \E[\|k(t)\|_2^2] < \infty$. For nonzero $k, q \in \R^d$, define NoPE fractions $\eta_{\mathrm{NoPE}}(k) := \|k_n\|_2^2/\|k\|_2^2$, $\eta_{q,\mathrm{NoPE}} := \|q_n\|_2^2/\|q\|_2^2$, $\bar{\eta}_{\mathrm{NoPE}} := \E[\|k_n(t)\|_2^2]/\E[\|k(t)\|_2^2]$, and rotary-slice carrier share $\gamma_r := \|c_r\|_2^2 / \E[\|k_r(t)\|_2^2]$ ($0$ if $\E[\|k_r(t)\|_2^2]=0$), so $\|c_r\|_2^2 = \gamma_r(1 - \bar{\eta}_{\mathrm{NoPE}})\E[\|k(t)\|_2^2] =: \theta_{\mathrm{rot}}\E[\|k(t)\|_2^2]$. Fix $e_0 \in S^{d-1}$, $P := P_{e_0^\perp} \in \R^{n \times d}$, projected sign count $m \in \{2, \dots, n\}$, and the first $m$ rows $R_{m,n}$ of $R_n \sim \operatorname{Haar}(O(n))$. Set $\mu := \E[k(t)]$, $\mu_{\mathrm{res}} := \E[k_{\mathrm{res}}(t)]$, $\tilde{k}(t) := k(t) - \mu$, $\tilde{k}_{\mathrm{res}}(t) := k_{\mathrm{res}}(t) - \mu_{\mathrm{res}}$, $\bar{c}_r := \E_t[R_r(t)c_r]$, and $\delta_r(t) := (R_r(t)c_r - \bar{c}_r, 0)$, so $\tilde{k}(t) = \delta_r(t) + \tilde{k}_{\mathrm{res}}(t)$. Then:
+\begin{enumerate}[label=(\alph*),leftmargin=*,itemsep=1pt,topsep=1pt]
+  \item \emph{Exact unbiasedness and subspace-projected variance:} For any fixed $(q, k)$ with $q = q_0 e_0 + q^\perp$, $\tilde{k} := k - \mu = a e_0 + \tilde{k}^\perp$, $y := R_{m,n} P\tilde{k}$, $\widetilde{w}_m := \frac{n}{m}\frac{\sqrt{m}\|y\|_2^2}{\|y\|_1}$ (for $y \neq 0$), and $c_\perp := \langle\widehat{q^\perp}, \widehat{\tilde{k}^\perp}\rangle$ (for $q^\perp, \tilde{k}^\perp \neq 0$), the $m$-bit zero-trig estimator
+  \begin{equation}
+  \label{eq:defl_m_est}
+  \begin{aligned}
+  &\widehat{s}_{\mathrm{defl},m}(q, k) := \langle q, \mu\rangle + q_0 a \\
+  &\quad + \mathbf{1}[y \neq 0]\,\widetilde{w}_m\,m^{-1/2}\langle R_{m,n} Pq, \sgn(y)\rangle
+  \end{aligned}
+  \end{equation}
+  is strictly unbiased ($\E_{R_n}[\widehat{s}_{\mathrm{defl},m}(q, k)] = \langle q, k\rangle$) with exact variance
+  \begin{equation}
+  \label{eq:defl_m_var}
+  \begin{aligned}
+  &\Var_{R_n}\!\big(\widehat{s}_{\mathrm{defl},m}(q, k)\big) \\
+  &\quad = \|q^\perp\|_2^2\|\tilde{k}^\perp\|_2^2\big(A_{m,n}(1 - c_\perp^2) + B_{m,n} c_\perp^2\big),
+  \end{aligned}
+  \end{equation}
+  where $A_{m,n} := \frac{n}{m}\frac{\kappa_{\cQ_0}(m)}{n-1} + \frac{n(n-m)}{m(n-1)(n+2)}$ and $B_{m,n} := \frac{2(n-m)}{m(n+2)}$ (vanishing if $q^\perp{=}0$ or $\tilde{k}^\perp{=}0$, and recovering the 1-bit $\cQ_0$ case of Theorem~\ref{thm:cone_deflation}(a) at $m{=}n$). Packing $m{=}496$ signs $+$ 8b \texttt{FP8~E4M3FN} $a_j/s_{\mathrm{head}}$ $+$ 8b \texttt{UFP8~E4M4} $\widetilde{w}_{496}/s_{\mathrm{head}}$ ($s_{\mathrm{head}}$ as in Theorem~\ref{thm:cone_deflation}(c)) at $d{=}512$ gives exact $64.0\,\mathrm{B/key}$ (\texttt{Defl496-Q4-64B}, $4\times\texttt{uint4}$).
+  \item \emph{Sharp trig-omission perturbation bounds:} Static centering strips $c_n$ identically, leaving only $\delta_r(t) \in \R^{d_r}\oplus\{0\}$. For every $q \neq 0$:
+  \begin{equation}
+  \label{eq:trig_omit_bounds}
+  \begin{aligned}
+  &\big|\langle q, \delta_r(t)\rangle\big| \le \|q\|_2\sqrt{1{-}\eta_{q,\mathrm{NoPE}}}\,\|R_r(t)c_r{-}\bar{c}_r\|_2 \\
+  &\;\le 2\|q\|_2\sqrt{(1{-}\eta_{q,\mathrm{NoPE}})\theta_{\mathrm{rot}}\E[\|k(t)\|_2^2]} \;\; (\forall t), \\
+  &\E_t\!\big[\langle q, \delta_r(t)\rangle^2\big]^{1/2} \\
+  &\;\le \|q\|_2\sqrt{(1{-}\eta_{q,\mathrm{NoPE}})(\|c_r\|_2^2{-}\|\bar{c}_r\|_2^2)} \\
+  &\;\le \|q\|_2\sqrt{(1{-}\eta_{q,\mathrm{NoPE}})\theta_{\mathrm{rot}}\E[\|k(t)\|_2^2]},
+  \end{aligned}
+  \end{equation}
+  and omitting RoPE on any nonzero individual key $k(t)$ obeys
+  \begin{align}
+  &\big|\langle q, (R_{\mathrm{RoPE}}(t){-}I_d)k_{\mathrm{pre}}(t)\rangle\big| \le 2\|q\|_2\|k(t)\|_2 \nonumber \\
+  &\qquad\times\sqrt{(1{-}\eta_{q,\mathrm{NoPE}})(1{-}\eta_{\mathrm{NoPE}}(k(t)))}, \label{eq:perkey_rope_drop}
+  \end{align}
+  where all three constants ($2$, $1$, $2$) are sharp.
+  \item \emph{Zero-trig vs.\ full-carrier variance-envelope and residual-energy ratio:} Set $C_{m,n} := \max(A_{m,n}, B_{m,n})$ and let $\rho_{\mathrm{res}} := \E[\|P\tilde{k}_{\mathrm{res}}(t)\|_2^2]/\E[\|k(t)\|_2^2] > 0$. Then for every fixed $q$, $\E[\Var_{R_n}(\widehat{s}_{\mathrm{defl},m}(q, k(t)))] \le C_{m,n}\|q^\perp\|_2^2\E[\|P\tilde{k}(t)\|_2^2]$, and:
+  (i) under arbitrary $r(t)$--$t$ dependence,
+  \begin{equation}
+  \label{eq:zero_trig_mink}
+  \begin{aligned}
+  \frac{\E[\|P\tilde{k}(t)\|_2^2]}{\E[\|P\tilde{k}_{\mathrm{res}}(t)\|_2^2]}
+  &\le \left(1 + \sqrt{\frac{\|c_r\|_2^2 - \|\bar{c}_r\|_2^2}{\E[\|P\tilde{k}_{\mathrm{res}}(t)\|_2^2]}}\right)^{\!2} \\
+  &\le \left(1 + \sqrt{\frac{\theta_{\mathrm{rot}}}{\rho_{\mathrm{res}}}}\right)^{\!2};
+  \end{aligned}
+  \end{equation}
+  (ii) under conditionally zero-mean pre-RoPE residuals $\E[r(t) \mid t] = 0$, the cross-term vanishes identically, tightening to
+  \begin{equation}
+  \label{eq:zero_trig_pyth}
+  1 \le \tfrac{\E[\|P\tilde{k}(t)\|_2^2]}{\E[\|P\tilde{k}_{\mathrm{res}}(t)\|_2^2]}
+  \le 1 + \tfrac{\|c_r\|_2^2 - \|\bar{c}_r\|_2^2}{\E[\|P\tilde{k}_{\mathrm{res}}(t)\|_2^2]}
+  \le 1 + \tfrac{\theta_{\mathrm{rot}}}{\rho_{\mathrm{res}}}.
+  \end{equation}
+\end{enumerate}
+\end{theorem}
+
+\noindent\textbf{Operating-Point Verification \& Honest Scope (\texttt{Gemma-4} $D{=}512$).}
+Evaluating~\eqref{eq:defl_m_var} at $d{=}512, m{=}496$ ($200\text{K}$ spherical MC) gives $\kappa_{\cQ_0}(496){=}0.56987{\pm}0.00008$, $A_{496,511}{=}1.210{\times}10^{-3}$ (only $+8.31\%$ above full $511$-bit Haar while aligning to $64.0\,\mathrm{B/key}$), and $B_{496,511}{=}1.179{\times}10^{-4}$. Auditing real \texttt{Gemma-4} $D{=}512$ activations (\texttt{E2B-4bit}, Table~\ref{tab:generalizations}A) reveals severe NoPE dominance: $\bar{\eta}_{\mathrm{NoPE}} = \mathbf{82.1\%}$ at L4 ($\theta_{\mathrm{rot}}{=}10.90\%$), $\mathbf{93.5\%}$ at L9 ($\theta_{\mathrm{rot}}{=}2.15\%$), and $\mathbf{99.0\%}$ at L14 (shared across $5/7$ global layers; $\theta_{\mathrm{rot}}{=}0.12\%$), with high residual effective rank ($128\text{--}195$). Plugging these measurements into~\eqref{eq:zero_trig_pyth} caps zero-trig energy inflation at $\mathbf{1.0013{\times}}$ ($+0.13\%$) at L14, $\mathbf{1.0238{\times}}$ at L9, and $\mathbf{1.1527{\times}}$ at L4---sharply contrasting with full-RoPE \texttt{Llama-3.1-8B} ($\bar{\eta}_{\mathrm{NoPE}}{=}0\%$, $\theta_{\mathrm{rot}}{=}64.92\%$, ceiling $\mathbf{3.185{\times}}$, where inline RoPE carrier ALU is mandatory). Consequently, zero-trig \texttt{Defl496-Q4-64B} matches or beats full 64-pair carrier deflation on Stage-0A $32\text{K}$ \texttt{MQAR} mass@512 ($78.38\%$ vs.\ $78.05\%$) and Rank-2 \texttt{defl480} ($78.22\%$) while eliminating $100\%$ of Stage-1 trig/LUT ops.
+
+In live leak-free $16\text{K}/32\text{K}$ \texttt{MQAR} evaluation on \texttt{gemma-4-E2B-it-MLX-4bit} (\texttt{zero\_mid\_control}${=}0.0\%$), \texttt{Defl496-Q4-64B} at $k{=}512$ ($16$ sinks $+ 368$ mid $+ 128$ local) achieves $\mathbf{100.0\%}$ $16\text{K}/32\text{K}$ \texttt{MQAR} retention, $\mathbf{100.0\%}$ live needle-span hit, and $\mathbf{100.0\%}$ planted Needle@64 paired with both lossless symmetric \texttt{kv\_i8} ($514\,\mathrm{B/key}$) and \texttt{BF16} ($1{,}024\,\mathrm{B/key}$). Crucially, narrowing to $k{=}256$ exposes an \textbf{honest negative boundary (\texttt{KILL})}: live \texttt{MQAR} retention drops to $\mathbf{87.50\%}$ ($91.67\%$ $16\text{K}$ / $81.25\%$ $32\text{K}$; live needle-span hit $92.86\%$, despite $100.0\%$ synthetic planted Needle@64) with zero latency win ($142.3$ vs.\ $132.1\,\mu\mathrm{s}$ because Stage-1 dominates), so production \texttt{SketchKVCacheD512} hard-enforces $k \ge 512$. \emph{Measurement scope:} because local \texttt{26B-A4B} shards were not staged on host disk, Stage-0A/0B live activations ran on \texttt{E2B-4bit} (identical $D{=}512$, \texttt{partial\_rotary\_factor}${=}0.25$, $\text{GQA}{=}8$, $\alpha{=}1.0$, \texttt{kv\_i8}, plus $5$-layer KV sharing), while Stage-1 Metal parity ($22/22$ checks, worst \texttt{BF16} diff $1.53{\times}10^{-5}$) and $32\text{K}$ paired \texttt{ABBA} ran directly on exact \texttt{26B-A4B} ($H_q{=}16, H_{\mathrm{kv}}{=}2, D{=}512$) and \texttt{E2B/E4B} ($H_q{=}8, H_{\mathrm{kv}}{=}1, D{=}512$) shapes on Apple M4 Pro: hitting $\mathbf{5.57{\times}}$ vs.\ tuned \texttt{ns=32} dense \texttt{kv\_i8} ($\mathbf{10.69{\times}}$ vs.\ prod \texttt{ns=8}; $\mathbf{8.02{\times}}$ vs.\ \texttt{BF16}; adversarial non-contiguous \texttt{slot=3/4} $\mathbf{5.19{\times}}$) at $132.1\,\mu\mathrm{s}$ (Stage-1 $99.8\,\mu\mathrm{s}$, Stage-2 $49.5\,\mu\mathrm{s}$ isolated) and $\mathbf{3.29{\times}}$ ($\mathbf{4.27{\times}}$ vs.\ \texttt{ns=8}) on \texttt{E2B/E4B} (default gate $L \ge 16\text{K}$ for $H_{\mathrm{kv}} \ge 2$, $L \ge 32\text{K}$ for $H_{\mathrm{kv}}{=}1$; $\Delta\text{swap} \le 0$).
+
+\paragraph{2. Non-Compounding Quantized-KV + \texttt{SketchKVCache} Composition.}
+On $24\,\mathrm{GiB}$ unified-memory laptops (Base M5), pairing $32\,\mathrm{B/key}$ Stage-1 sketches with quantized Stage-2 KV storage (\texttt{Q8} or \texttt{Q4-QuaRot}~\citep{ashkboos2024quarot}, $g{=}64$) cuts total KV+sketch RAM over $3{\times}$ while preserving sparse speedups. Feeding \textbf{unquantized post-RoPE, pre-\texttt{QuaRot}} keys to \texttt{SketchKVCache} keeps quantization noise out of Stage-1 selection, and inverting block-64 \texttt{FWHT} precedes nonlinear attention gates (\texttt{qsa\_gate\_b1} / \texttt{fused\_sigmoid\_attn\_gate}); Theorem~\ref{thm:quant_sketch_composition} proves exact error separation and the block-64 commutator law.
+
+\begin{theorem}[Non-Compounding Error Composition of Quantized KV and \texttt{SketchKVCache}]
+\label{thm:quant_sketch_composition}
+Let $q \in \R^d$, $K = (k_1,\dots,k_L) \in (\R^d)^L$, $V = (v_1,\dots,v_L) \in (\R^d)^L$, scale $\alpha > 0$, $z_j := \alpha\langle q, k_j\rangle$, $p := \operatorname{softmax}(z) \in \Delta^{L-1}$, and exact dense output $o := \sum_{j=1}^L p_j v_j$. Suppose:
+(1)~Stage-1 selects a non-empty $S \subseteq [L]$ ($|S| = k \le L$) solely from unquantized post-RoPE pre-\texttt{QuaRot} $(q, K)$, with omitted tail mass $\varepsilon_{\mathrm{tail}}(S) := \sum_{j \notin S} p_j \in [0, 1)$, $p^{(S)} := \operatorname{softmax}(z_S)$ ($p^{(S)}_j = p_j/(1 - \varepsilon_{\mathrm{tail}}(S))$ on $S$), and $o_S := \sum_{j \in S} p^{(S)}_j v_j$;
+(2)~Stage-2 stores quantized KV in an orthogonal basis $H \in O(d)$ ($H = I_d$ for \texttt{Q8}; block-$g$ randomized Walsh--Hadamard $H = \operatorname{diag}(H_g D_1,\dots,H_g D_{d/g})$ with $g \mid d$, $g = 2^s$, $s \in \mathbb{Z}_{\ge 0}$, for \texttt{Q4-QuaRot}), writing $\hat{k}_j^H := Hk_j + \delta_{k,j}$, $\hat{v}_j^H := Hv_j + \delta_{v,j}$, and $q^H := Hq$; and
+(3)~Stage-2 computes $\tilde{z}_j := \alpha\langle q^H, \hat{k}_j^H\rangle$ ($j \in S$), $\tilde{p}^{(S)} := \operatorname{softmax}(\tilde{z}_S)$, $\tilde{o}^H := \sum_{j \in S} \tilde{p}^{(S)}_j \hat{v}_j^H$, and $\tilde{o} := H^\top \tilde{o}^H$.
+Set $d_{\mathrm{TV}}(a, b) := \frac{1}{2}\|a - b\|_1$, $\Delta z_j := \tilde{z}_j - z_j = \alpha\langle Hq, \delta_{k,j}\rangle$, $\omega_S(\Delta z) := \max_{j \in S}\Delta z_j - \min_{j \in S}\Delta z_j$, $\epsilon_{K,S} := \max_{j \in S}\|\delta_{k,j}\|_2$, $\epsilon_{V,S} := \max_{j \in S}\|\delta_{v,j}\|_2$, $\operatorname{diam}_2(V) := \max_{i,j \in [L]}\|v_i - v_j\|_2$, $\operatorname{diam}_2(V_S) := \max_{i,j \in S}\|v_i - v_j\|_2$, $M_V := \max_{j \in [L]}\|v_j\|_2$, and $M_{V,S} := \max_{j \in S}\|v_j\|_2$. Then:
+\begin{enumerate}[label=(\alph*),leftmargin=*,itemsep=1pt,topsep=1pt]
+  \item \emph{Zero Stage-1 compounding and sharp additive error bound:} $S$ and $\varepsilon_{\mathrm{tail}}(S)$ are strictly independent of $(H, \delta_k, \delta_v)$ (identical to dense-\texttt{BF16} Stage-1), and
+  \begin{align}
+  &\|\tilde{o} - o\|_2 \le \varepsilon_{\mathrm{tail}}(S)\,\operatorname{diam}_2(V) + \epsilon_{V,S} \nonumber \\
+  &\quad + \tanh\!\left(\tfrac{\omega_S(\Delta z)}{4}\right)\operatorname{diam}_2(V_S) \nonumber \\
+  &\;\le \varepsilon_{\mathrm{tail}}(S)\,\operatorname{diam}_2(V) + \tfrac{\alpha}{2}\|q\|_2 \epsilon_{K,S}\operatorname{diam}_2(V_S) \nonumber \\
+  &\quad + \epsilon_{V,S} \nonumber \\
+  &\;\le 2\varepsilon_{\mathrm{tail}}(S) M_V + \alpha\|q\|_2 \epsilon_{K,S} M_{V,S} + \epsilon_{V,S}, \label{eq:quant_comp_bound}
+  \end{align}
+  where $\|o_S - o\|_2 \le \varepsilon_{\mathrm{tail}}(S)\operatorname{diam}_2(V)$ and $d_{\mathrm{TV}}(\tilde{p}^{(S)}, p^{(S)}) \le \tanh(\omega_S(\Delta z)/4)$ are each individually sharp.
+  \item \emph{Group-$g$ quantization and \texttt{FWHT-64} incoherence:} For any fixed $x \in \R^d$ (independent of $H$), integer $b \ge 1$, and $g \mid d$, nearest-integer $b$-bit group-$g$ affine quantization of $x^H := Hx$ on contiguous groups $G_1,\dots,G_{d/g}$ ($|G_r| = g$) yields $\delta_x := \operatorname{Quant}(Hx) - Hx$ obeying
+  \begin{align}
+  &\|\delta_x\|_2 \le \frac{\sqrt{g}}{2(2^b{-}1)}\!\left(\sum_{r=1}^{d/g}\big(\max_{i\in G_r} x^H_i - \min_{i\in G_r} x^H_i\big)^2\right)^{\!1/2} \nonumber \\
+  &\;\le \frac{\sqrt{d}}{2^b - 1}\,\|Hx\|_\infty. \label{eq:group_quant_err}
+  \end{align}
+  For $H = \operatorname{diag}(H_g D_1,\dots,H_g D_{d/g})$ ($g = 2^s$) with normalized Sylvester Hadamard $H_g$ and independent Rademacher diagonals $D_r = \operatorname{diag}(\xi_r)$, every $\delta \in (0, 1)$ obeys
+  \begin{equation}
+  \label{eq:fwht_incoherence}
+  \P\!\left(\|Hx\|_\infty > \sqrt{\tfrac{2\ln(2d/\delta)}{g}}\,\max_{r}\|x_{G_r}\|_2\right) \le \delta,
+  \end{equation}
+  suppressing channel outliers in $\epsilon_{K,S}, \epsilon_{V,S}$ while preserving $\langle Hq, Hk_j\rangle = \langle q, k_j\rangle$ and $\|Hq\|_2 = \|q\|_2$ identically.
+  \item \emph{Mandatory inverse-\texttt{FWHT} ordering before nonlinear gates:} Let $\sigma := \sigma(g_{\mathrm{att}}) \in (0, 1)^d$ and $D_\sigma := \operatorname{diag}(\sigma)$ (e.g., \texttt{qsa\_gate\_b1} / \texttt{fused\_sigmoid\_attn\_gate}). For any $H \in O(d)$, inverting $H^\top$ before gating ($y_{\mathrm{pre}} := D_\sigma H^\top \tilde{o}^H$) contracts error: $\|y_{\mathrm{pre}} - D_\sigma o\|_2 \le \|\sigma\|_\infty\|\tilde{o} - o\|_2 \le \|\tilde{o} - o\|_2$ (with the second inequality strict whenever $\tilde{o} \neq o$). Conversely, for block-$g$ randomized Walsh--Hadamard $H = \operatorname{diag}(H_g D_1,\dots,H_g D_{d/g})$ ($g \mid d$, $g = 2^s$), gating before inverse \texttt{FWHT} ($y_{\mathrm{post}} := H^\top D_\sigma \tilde{o}^H$) injects commutator distortion $y_{\mathrm{post}} - y_{\mathrm{pre}} = (H^\top D_\sigma H - D_\sigma)\tilde{o}$ with exact Frobenius norm
+  \begin{equation}
+  \label{eq:gate_commutator}
+  \begin{aligned}
+  \|H^\top D_\sigma H - D_\sigma\|_F^2 &= 2\sum_{r=1}^{d/g}\sum_{i \in G_r}\big(\sigma_i - \bar{\sigma}_r\big)^2, \\
+  \bar{\sigma}_r &:= \frac{1}{g}\sum_{i \in G_r}\sigma_i,
+  \end{aligned}
+  \end{equation}
+  vanishing iff $\sigma$ is constant on every $g$-coordinate block, and $\|H^\top D_\sigma H - D_\sigma\|_2 \ge \max_r \max_{i \in G_r}|\sigma_i - \bar{\sigma}_r|$.
+\end{enumerate}
+\end{theorem}
+
+\noindent\textbf{Chip-Separated Quantized Receipts (Base M5 vs.\ M4 Pro).}
+Table~\ref{tab:generalizations}B separates Apple Base M5 (\texttt{Apple10}, $24\,\mathrm{GiB}$) and Apple M4 Pro (\texttt{Apple9}, $48\,\mathrm{GiB}$) results cleanly:
+(i)~\textbf{Base M5 \texttt{Qwen3.5-4B} ($D{=}256$, $g{=}64$):} Zero-copy 4D quantized sparse gather (\texttt{sparse\_gather\_sdpa\_4d\_quant\_ht\_metal}, odd-$L$ parity $2.44{\times}10^{-4}$) achieves $\mathbf{12.05{\times}}$ (\texttt{Q8}, $207.7$ vs.\ $2{,}483.9\,\mu\mathrm{s}$) and $\mathbf{9.13{\times}}$ (\texttt{Q4-QuaRot}, $205.3$ vs.\ $1{,}888.5\,\mu\mathrm{s}$) $32\text{K}$ paired \texttt{ABBA} SDPA speedup at $k{=}512$ ($11.05{\times} / 8.10{\times}$ at $k{=}1024$), cutting KV RAM $\mathbf{3.56{\times}}$ KV-only ($\mathbf{3.20{\times}}$ per-layer / $\mathbf{3.30{\times}}$ live $32\text{K}$ KV+sketch under \texttt{kv\_i8=auto}: $1{,}058.1 \to 320.6\,\mathrm{MiB}$) with $\mathbf{100.0\%}$ live \texttt{NoLiMa}/\texttt{MQAR} retention ($12/12$ identical item scores at $k{=}1024$; $5/5$ identical under \texttt{kv\_i8=auto}) and $+0.0\,\mathrm{MiB}$ swap.
+(ii)~\textbf{M4 Pro \texttt{Qwen4-35B-A3B} QSA Indexed Prefill ($D{=}256$, $g{=}64$):} Fusing quantized SIMD-register unpack with \texttt{FP32} online-softmax accumulation and post-attention inverse \texttt{FWHT-64} before \texttt{qsa\_gate\_b1} (8/8 parity cases $\le 2.44{\times}10^{-4}$, post-gate $\le 1.83{\times}10^{-4}$) delivers $\mathbf{3.14{\times}}$ (\texttt{Q8}, $32.05$ vs.\ $99.88\,\mathrm{s}$) and $\mathbf{2.11{\times}}$ (\texttt{Q4-QuaRot}, $36.08$ vs.\ $81.47\,\mathrm{s}$) live $16\text{K}$ E2E prefill TTFT speedups, cuts peak RAM by $\mathbf{-1.93 / -1.34\,\mathrm{GB}}$, and lifts live $16\text{K}$ \texttt{NoLiMa}/\texttt{MQAR} accuracy by $\mathbf{+25.0\,\mathrm{pp}}$ ($0.375 \to 0.625$ on both \texttt{Q8} and \texttt{Q4-QuaRot}) because \texttt{FP32} online accumulation avoids \texttt{BF16} gather rounding drift (with 40-layer MoE hidden cosine $0.959/0.958$ vs.\ the \texttt{BF16}-accumulating baseline; multi-model window peak $22.96\,\mathrm{GiB}$, $+632.2\,\mathrm{MiB}$ host swap).
+
+\begin{table*}[t]
+\centering
+\caption{Empirical summary for Section~\ref{sec:generalizations} generalizations (strictly chip-separated). \textbf{Panel~A:} \texttt{Gemma-4} $D{=}512$ partial-RoPE ($d_r{=}128, d_n{=}384$, $\alpha{=}1.0$) zero-trig \texttt{Defl496-Q4-64B} ($64\,\mathrm{B/key}$) on \textbf{Apple M4 Pro} (\texttt{Apple9}). \textbf{Panel~B:} Non-compounding \texttt{Q8}/\texttt{Q4-QuaRot} ($g{=}64$) + \texttt{SketchKVCache} on \textbf{Apple Base M5} (\texttt{Apple10}, $24\,\mathrm{GiB}$) and quantized QSA indexed prefill on \textbf{Apple M4 Pro} (\texttt{Apple9}, $48\,\mathrm{GiB}$).}
+\label{tab:generalizations}
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\fitwidth{\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\multicolumn{8}{c}{\textbf{Panel A: \texttt{Gemma-4} $D{=}512$ Zero-Trig \texttt{Defl496-Q4-64B} (Apple M4 Pro, \texttt{Apple9}, $22/22$ Parity $\le 1.53{\times}10^{-5}$, $\Delta\text{swap} \le 0$)}} \\
+\midrule
+\textbf{Target / Arm ($k$, Stage-2 KV)} & \textbf{NoPE / Thm.~\ref{thm:zero_trig_nope} UB} & \textbf{Stage-1/E2E ($\mu$s)} & \textbf{vs.\ \texttt{ns=32} \texttt{kv\_i8}} & \textbf{vs.\ \texttt{ns=8} \texttt{kv\_i8}} & \textbf{vs.\ \texttt{BF16}} & \textbf{Live MQAR$^\dagger$} & \textbf{Ndl-Span / Ndl@64$^\dagger$} \\
+\midrule
+\textbf{\texttt{26B-A4B} norm.\ ($k{=}512$, \texttt{kv\_i8})} & L4 $82.1\%$ ($1.153\times$) & $\mathbf{132.1}$ ($99.8$ S1) & $\mathbf{5.57\times}$ & $\mathbf{10.69\times}$ & $\mathbf{8.02\times}$ & $\mathbf{100.0\%}$ & $\mathbf{100.0\% / 100.0\%}$ \\
+\textbf{\texttt{26B-A4B} slot 3/4 ($k{=}512$, \texttt{kv\_i8})} & L9 $93.5\%$ ($1.024\times$) & $\mathbf{138.5}$ ($100.6$ S1) & $\mathbf{5.19\times}$ & $\mathbf{9.99\times}$ & $\mathbf{6.74\times}$ & $\mathbf{100.0\%}$ & $\mathbf{100.0\% / 100.0\%}$ \\
+\texttt{26B-A4B} norm.\ ($k{=}512$, \texttt{BF16}) & L14 $99.0\%$ ($1.001\times$) & $142.1$ & $5.24\times$ & --- & $7.29\times$ & $100.0\%$ & $100.0\% / 100.0\%$ \\
+\texttt{E2B/E4B} norm.\ ($H_{\mathrm{kv}}{=}1, k{=}512$, \texttt{kv\_i8}) & 5L shared L14 & $128.0$ & $3.29\times$ & $4.27\times$ & $3.02\times$ & $100.0\%$ & $100.0\% / 100.0\%$ \\
+\texttt{26B-A4B} narrow ($k{=}256$, \textbf{KILL}) & --- & $142.3$ & $5.32\times$ & --- & --- & $\mathbf{87.50\%}$ & $\mathbf{92.86\%} / 100.0\%$ \\
+\bottomrule
+\end{tabular}}
+
+\vspace{3pt}
+{\renewcommand{\arraystretch}{1.12}%
+\fitwidth{\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+\multicolumn{8}{c}{\textbf{Panel B: Quantized KV (\texttt{Q8} / \texttt{Q4-QuaRot}, $g{=}64$) + \texttt{SketchKVCache} \& QSA Indexed Prefill (Chip-Separated)}} \\
+\midrule
+\textbf{Silicon / Model} & \textbf{Regime / Mode} & \textbf{Parity Max Diff} & \textbf{Latency (Cand / Base)} & \textbf{Speedup} & \textbf{KV (+Sketch) RAM} & \textbf{Live Retention / Lift} & \textbf{Swap ($\Delta$MiB)} \\
+\midrule
+\multirow{3}{*}{\shortstack[l]{\textbf{Base M5} (\texttt{Apple10})\\ $24\,\mathrm{GiB}$ UMA\\\texttt{Qwen3.5-4B-OptiQ}}}
+ & $32\text{K}$ SDPA \texttt{Q8} + Sketch ($k{=}512$) & $2.44{\times}10^{-4}$ & $207.7 / 2483.9\,\mu\mathrm{s}$ & $\mathbf{12.05\times}$ & $1.88{\times}$ ($1.78{\times}$) & $\mathbf{100.0\%}$ ($12/12$, $k{=}1024$) & $\mathbf{+0.0}$ \\
+ & $32\text{K}$ SDPA \texttt{Q4-QuaRot} ($k{=}512$) & $2.44{\times}10^{-4}$ & $205.3 / 1888.5\,\mu\mathrm{s}$ & $\mathbf{9.13\times}$ & $\mathbf{3.56{\times}}$ ($3.20{\times}$) & $\mathbf{100.0\%}$ ($12/12$, $k{=}1024$) & $\mathbf{+0.0}$ \\
+ & Live \texttt{kv\_i8=auto} ($16\text{--}32\text{K}$) & --- & $29.53 / 29.57\,\mathrm{tok/s}$ & $1.00\times$ & $\mathbf{3.56{\times}}$ ($\mathbf{3.30{\times}}$) & $\mathbf{100.0\%}$ ($0.45\to 0.45$) & $\mathbf{+0.0}$ \\
+\midrule
+\multirow{2}{*}{\shortstack[l]{\textbf{M4 Pro} (\texttt{Apple9}, $48\,\mathrm{GiB}$)\\\texttt{Qwen4-35B-A3B}}}
+ & $16\text{K}$ QSA Prefill \texttt{Q8} (E2E TTFT) & $2.44{\times}10^{-4}$ & $32.05 / 99.88\,\mathrm{s}$ & $\mathbf{3.14\times}$ & $\mathbf{-1.93\,\mathrm{GB}}$ peak & $\mathbf{+25.0\,\mathrm{pp}}$ ($0.375{\to}0.625$) & $+632.2^\ddagger$ \\
+ & $16\text{K}$ QSA Prefill \texttt{Q4-QuaRot} & $1.83{\times}10^{-4}$ & $36.08 / 81.47\,\mathrm{s}$ & $\mathbf{2.11\times}$ & $\mathbf{-1.34\,\mathrm{GB}}$ peak & $\mathbf{+25.0\,\mathrm{pp}}$ ($0.375{\to}0.625$) & $+632.2^\ddagger$ \\
+\bottomrule
+\end{tabular}}}
+
+\vspace{2pt}
+\noindent\parbox{\linewidth}{\scriptsize $^\dagger$Stage-0A/0B live activations and leak-free $16\text{K}/32\text{K}$ \texttt{MQAR} (\texttt{zero\_mid\_control}${=}0.0\%$) ran on locally cached \texttt{gemma-4-E2B-it-MLX-4bit} ($D{=}512$, \texttt{partial\_rotary\_factor}${=}0.25$, $\text{GQA}{=}8$, $\alpha{=}1.0$); Stage-1 parity ($22/22$) and $32\text{K}$ paired \texttt{ABBA} ran at exact \texttt{26B-A4B} ($H_q{=}16, H_{\mathrm{kv}}{=}2$) and \texttt{E2B/E4B} ($H_q{=}8, H_{\mathrm{kv}}{=}1$) shapes (isolated global SDPA, not full-model \texttt{tok/s}). At $k{=}256$, live \texttt{MQAR} drops to $87.50\%$ ($91.67\%$ $16\text{K}$ / $81.25\%$ $32\text{K}$, live needle-span hit $92.86\%$, planted Needle@64 $100.0\%$). $^\ddagger$Multi-model M4 Pro validation window ($22.96\,\mathrm{GiB}$ peak); synthetic $16\text{K}/32\text{K}$ ($T{=}512$) QSA prefill ABBA speedups are $4.05{\times}/4.17{\times}$ (\texttt{Q8}) and $2.47{\times}/2.65{\times}$ (\texttt{Q4-QuaRot}); post-\texttt{qsa\_gate\_b1} parity $\le 1.83{\times}10^{-4}$ (\texttt{Q8}) / $1.53{\times}10^{-4}$ (\texttt{Q4-QuaRot}); 40-layer MoE hidden cosine $0.959/0.958$ vs.\ \texttt{BF16}-accumulating baseline.}
+\end{table*}
+
 % ============================================================================
 \section{Related Work, Honest Boundaries, \& Conclusion}
 \label{sec:discussion}
@@ -654,17 +824,18 @@ Stress-testing serving mutations confirms exact $0$ bit mismatches and $0.0$ GPU
 Sign-based inner-product estimation builds on Goemans--Williamson~\citep{goemans1995maxcut}, LSH~\citep{indyk1998ann}, SimHash~\citep{charikar2002simhash}, and shape--gain VQ~\citep{sabin1984product}. \texttt{QJL}~\citep{zandieh2025qjl} and \texttt{RaBitQ}~\citep{gao2024rabitq} introduced asymmetric rotated 1-bit estimators, refined by balanced FJLT bounds~\citep{smola2026balancedfjlt} and anisotropy space-complexity theory~\citep{chen2026anisotropy}. For 1-bit KV caches, \texttt{RaBitQCache}~\citep{li2026rabitqcache} uses additive re-centering---explicitly noting its failure on anisotropic clouds, which our Theorem~\ref{thm:cone_deflation} resolves---while \citet{yu2026binarypc} and \texttt{CALFA-KV}~\citep{tian2026calfakv} explore binary PC hashing and Fisher anchors without cone deflation or $\Sigma^{-1}$ whitening. Higher-bit (2--4b) caches tackle outliers via per-channel quantization (\texttt{KIVI}~\citep{liu2024kivi}, \texttt{KVQuant}~\citep{hooper2024kvquant}), Hadamard rotation (\texttt{QuaRot}~\citep{ashkboos2024quarot}), initial sinks (\texttt{StreamingLLM}~\citep{xiao2024streamingllm}), additive centering (\texttt{TaDA}~\citep{joshi2025tada}, \texttt{SealKV}~\citep{yang2026sealkv}, \texttt{ZenMargin}~\citep{song2026zenmargin}), selective rotation (\texttt{FlagRot}~\citep{shao2026flagrot}), spectral denoising (\texttt{eOptShrinkQ}~\citep{su2026eoptshrinkq}), and pre-RoPE carriers (\texttt{CarrierKV}~\citep{luo2026carrierkv}, which composes orthogonally with our 32\,B deflation). On Apple Silicon, \citet{abduchaborov2026doublekv} decompresses keys and OOMs at $64\text{K}$ on M5 Max, while \texttt{RotaryQuant}~\citep{lui2026rotaryquant} streams $1.5\text{--}3{\times}$ larger 3-bit keys than our $32\,\mathrm{B/key}$ sketch.
 
 \paragraph{Honest Negative Boundaries \& Limitations.}
-Five explicit guardrails delimit deployment:
+Six explicit guardrails delimit deployment:
 \begin{enumerate}[leftmargin=*,itemsep=1pt,topsep=2pt]
   \item \textbf{Honest Refutation 1 --- Live \texttt{ZenMargin} Adaptive $k$ (\texttt{KILL}):} Although Stage-1 top-1 margin anti-correlates offline with mass loss ($r=-0.713$ to $-0.784$; Table~\ref{tab:zen_margin}, Appendix~\ref{app:zen_appendix}), live 32-case \texttt{Llama-3.1-8B} evaluation (\texttt{exp4d\_\allowbreak zenmargin\_\allowbreak accuracy\_\allowbreak wildcard.json}, $+0.0\,\mathrm{MiB}$ swap) cleanly refutes adaptive $k\in\{256,512\}$ routing: the best adaptive arm scores $50.0\%$ overall ($20\%$ \texttt{NoLiMa}, $100\%$ \texttt{MQAR}, $95.52\%$ ret), losing to static $k{=}256$ ($51.56\%, 98.51\%$ ret) while running $4.81\%$ \emph{slower} than static $k{=}512$ ($24.26$ vs.\ $25.48\,\mathrm{tok/s}=0.952{\times}$). Forensic margins show literal \texttt{MQAR} queries have sharper top-64 margins (median $3.459$) than indirect \texttt{NoLiMa} queries ($3.034$), inverting the intended routing. Fixed architecture-calibrated $k$ with \texttt{Hist11Exact} is strictly preferred.
   \item \textbf{Honest Refutation 2 --- L2-Normalized Dense Embeddings (\texttt{KILL}):} A Stage-0 screen (\texttt{exp4f\_\allowbreak vpack\_\allowbreak cone\_\allowbreak screen.json}) across \texttt{pplx-embed-v2-1024d} and \texttt{EmbeddingGemma-2-512d} on four retrieval corpora (\texttt{NanoSciFact}, \texttt{NanoNFCorpus}, \texttt{LegalBench-RAG} [excl.\ \texttt{maud}], \texttt{LongEmbed 2wikimqa}) shows unit-norm embeddings carry large additive centroids ($17.0\%\text{--}68.8\%$) already removed by mean-centered \texttt{gw1b\_fwht}, leaving strictly isotropic post-centering cones ($e_0 = 0.17\%\text{--}0.90\%$, $\mathrm{PC1} = 4.55\%\text{--}6.89\%$). Cone deflation aids variable-norm KV keys, not unit-norm dense embeddings.
   \item \textbf{Extreme Cone Alignment ($q_0\ge 0.95$) \& Multi-Rank Cones:} At synthetic $q_0{=}0.95$, \texttt{FP8~E4M3} on $a_j$ lowers MSE $1.20{\times}$ ($0.000305$ vs.\ $0.000365$) with a $-1.53\,\mathrm{pp}$ Rec@64 trade-off; persistently $q_0\ge 0.95$ heads can upgrade $a_j$ to \texttt{FP16}, and multi-rank ($r\ge 2$) cones could compose with \texttt{FlagRot}~\citep{shao2026flagrot}.
   \item \textbf{$35\text{B}$ Main KV vs.\ QSA Indexer+4D Gather:} By Proposition~\ref{prop:margin_sufficiency}, any 256-bit key-only encoder on $S^{127}$ has covering floor $0.2473$, and compressed \texttt{Qwen4-35B} Main KV misses $2/10$ knife-edge $8\text{K}$ \texttt{NoLiMa} items even at $k{=}1024$. Where $\ge 98\%$ retention is mandatory, dense Main KV $+$ our $32\,\mathrm{B/blk}$ Indexer $+$ 4D block gather hits $100.0\%$ retention at $+6.4\%\text{--}12.8\%$ live speedup.
-  \item \textbf{Silicon Scope:} Both \texttt{Apple9} M4 Pro ($48\,\mathrm{GiB}$) and \texttt{Apple10} Base M5 ($24\,\mathrm{GiB}$) are directly measured through $128\text{K}$; live \texttt{Qwen4-35B} ($21.4\text{--}22.0\,\mathrm{GiB}$) ran on M4 Pro, and multi-batch CUDA ports remain future work.
+  \item \textbf{Silicon Scope:} Both \texttt{Apple9} M4 Pro ($48\,\mathrm{GiB}$) and \texttt{Apple10} Base M5 ($24\,\mathrm{GiB}$) are directly measured through $128\text{K}$; live \texttt{Qwen4-35B} ($21.4\text{--}22.0\,\mathrm{GiB}$) and \texttt{Gemma-4} $D{=}512$ ran on M4 Pro, and multi-batch CUDA ports remain future work.
+  \item \textbf{\texttt{Gemma-4} $D{=}512$ $k{=}256$ Floor \& Measurement Scope:} On $D{=}512$ $\text{GQA}{=}8$, narrowing \texttt{Defl496-Q4-64B} to $k{=}256$ drops live $16\text{K}/32\text{K}$ \texttt{MQAR} to $87.50\%$ ($92.86\%$ needle-span hit) with zero latency win, requiring $k \ge 512$; additionally, live \texttt{Gemma-4} activations ran on \texttt{E2B-4bit} (with Stage-1 Metal ABBA at exact \texttt{26B-A4B} and \texttt{E2B/E4B} shapes), and a 1-shot \texttt{26B-A4B} Stage-0B confirmation remains recommended once weights are staged locally.
 \end{enumerate}
 
 \paragraph{Conclusion.}
-Unifying non-spherical KV geometry, sharp retrieval capacity theory, and register-fused Apple Silicon Metal kernels makes exact $32.0\,\mathrm{B/key}$ 1-bit KV attention both theoretically principled and practically fast: delivering zero-OOM $128\text{K}$ scaling ($4.54{\times}$ M4 Pro / $15.67{\times}$ Base M5 $D{=}256$ E2E; $8.12{\times}$ Base M5 full-RoPE 64-pair), $+30.1\%$ / $+26.2\%$ faster live $32\text{K}$ \texttt{Qwen3.5-4B} decoding, $+12.8\%$ faster $100\%$-retention \texttt{Qwen4-35B} QSA decoding, and exact $0.0$ drift across live serving mutations.
+Unifying non-spherical KV geometry, sharp retrieval capacity theory, and register-fused Apple Silicon Metal kernels makes exact $32.0\,\mathrm{B/key}$ ($64.0\,\mathrm{B/key}$ at $D{=}512$) 1-bit KV attention both theoretically principled and practically fast: delivering zero-OOM $128\text{K}$ scaling ($4.54{\times}$ M4 Pro / $15.67{\times}$ Base M5 $D{=}256$ E2E; $8.12{\times}$ Base M5 full-RoPE 64-pair), $+30.1\%$ / $+26.2\%$ faster live $32\text{K}$ \texttt{Qwen3.5-4B} decoding, $+12.8\%$ faster $100\%$-retention \texttt{Qwen4-35B} QSA decoding, $5.57\text{--}10.69{\times}$ zero-trig $D{=}512$ \texttt{Gemma-4} speedup on M4 Pro, $9.13\text{--}12.05{\times}$ quantized-KV sparse SDPA ($3.30\text{--}3.56{\times}$ RAM cut) on Base M5, $2.11\text{--}3.14{\times}$ quantized $16\text{K}$ QSA prefill speedup on M4 Pro, and exact $0.0$ drift across live serving mutations.
 
 \section*{Acknowledgments and AI-Assistance Disclosure}
 This work was directed, verified, and authored by Michael Deeb, who takes full scholarly responsibility for all theorems, receipts, and artifacts. \textbf{Gemini Neon xHigh} and \textbf{Fable 5.2 Max} provided substantial AI research assistance across geometric analysis, proof drafting, adversarial refereeing, Metal kernel engineering, scripting, and editing. Per arXiv, MLSys, and ICML policies, AI systems are not coauthors; every theorem proof, parity check, and Apple Silicon benchmark was independently executed and audited by the human author. Code and receipts: \href{https://github.com/mikewolfd/fast-silicon/tree/main/research/03-keys-arent-spheres}{\texttt{github.com/\allowbreak mikewolfd/\allowbreak fast-silicon/\allowbreak tree/\allowbreak main/\allowbreak research/\allowbreak 03-keys-arent-spheres}}.
@@ -800,6 +971,96 @@ Let $d\ge 3$, $\tilde{k}_i:=k_i-\mu\neq 0$, $J_+:=[N]\setminus\{\star\}$ with ga
 \emph{(b)} For spherical cap $C(v,r)$ ($r\in(0,2)$, $\theta_0=2\arcsin(r/2)$), substituting $t=2\sin(\theta/2)$ bounds $\int_0^{\theta_0}\sin^{d-2}\theta\,d\theta\le\frac{r^{d-1}}{d-1}$ while $\int_0^\pi\sin^{d-2}\theta\,d\theta\ge\frac{\pi}{d-1}$, so $\sigma_{d-1}(C(v,r))\le r^{d-1}/\pi$. If every fiber had diameter $<r:=2^{-B/(d-1)}$, $\le 2^B$ caps would cover $S^{d-1}$, contradicting $1\le 2^B r^{d-1}/\pi=1/\pi<1$.
 \end{proof}
 
+\subsection{Proof of Theorem~\ref{thm:zero_trig_nope} (Zero-Trig Partial-RoPE)}
+\label{app:zero_trig_proof}
+
+\begin{proof}[Proof of Theorem~\ref{thm:zero_trig_nope}]
+First verify the carrier identity: because $R_r(t) \in SO(d_r)$ is norm-preserving and $\E[r_r(t)] = 0$,
+\[
+\E[\|k_r(t)\|_2^2] = \E[\|c_r + r_r(t)\|_2^2] = \|c_r\|_2^2 + \E[\|r_r(t)\|_2^2].
+\]
+Hence $\|c_r\|_2^2 = \gamma_r\E[\|k_r(t)\|_2^2] = \gamma_r(1 - \bar{\eta}_{\mathrm{NoPE}})\E[\|k(t)\|_2^2] = \theta_{\mathrm{rot}}\E[\|k(t)\|_2^2]$ (including $\E[\|k_r(t)\|_2^2]{=}0$, where both sides equal $0$). Since $\mu = \E[k(t)] = (\bar{c}_r, c_n) + \mu_{\mathrm{res}}$, we have $\tilde{k}(t) = (R_r(t)c_r - \bar{c}_r, 0) + (k_{\mathrm{res}}(t) - \mu_{\mathrm{res}}) = \delta_r(t) + \tilde{k}_{\mathrm{res}}(t)$.
+
+\emph{(a)} If $q^\perp{=}0$ or $\tilde{k}^\perp{=}0$, then $Pq{=}0$ or $P\tilde{k}{=}0$, so $\widehat{s}_{\mathrm{defl},m}(q, k) = \langle q, \mu\rangle + q_0 a = \langle q, k\rangle$ deterministically with zero variance. Assume $u := Pq \neq 0$ and $x := P\tilde{k} \neq 0$. Draw $Q_{\mathrm{sub}} \stackrel{d}{=} R_{m,n}$ and $U_m \sim \operatorname{Haar}(O(m))$ independently, and set $\widetilde{R}_{m,n} := U_m Q_{\mathrm{sub}}$. Since $\operatorname{diag}(U_m, I_{n-m}) \in O(n)$, left-$O(n)$ invariance of $\operatorname{Haar}(O(n))$ gives $\operatorname{diag}(U_m, I_{n-m})R_n \stackrel{d}{=} R_n$, so restricting to the first $m$ rows yields $\widetilde{R}_{m,n} \stackrel{d}{=} R_{m,n}$; we compute moments using $\widetilde{R}_{m,n}$. Set $P_S := Q_{\mathrm{sub}}^\top Q_{\mathrm{sub}} \in \R^{n \times n}$, $x_S := Q_{\mathrm{sub}} x$, and $u_S := Q_{\mathrm{sub}} u$. For any nonzero $z \in \R^n$, $\|Q_{\mathrm{sub}}\hat{z}\|_2^2$ equals $1$ if $m{=}n$ and follows $\operatorname{Beta}(m/2, (n{-}m)/2)$ if $m < n$ (since $R_n\hat{z} \stackrel{d}{=} g/\|g\|_2$ for $g \sim \mathcal{N}(0, I_n)$ gives $\|R_{m,n}\hat{z}\|_2^2 \stackrel{d}{=} \sum_{i=1}^m g_i^2 / \sum_{i=1}^n g_i^2$); hence $\mathcal{E} := \{x_S \neq 0,\, u_S \neq 0\}$ has probability $1$, and $\|U_m x_S\|_2 = \|x_S\|_2 > 0$ on $\mathcal{E}$. Moreover, $\|U_m x_S\|_1 \ge \|x_S\|_2$ bounds $\widehat{s}_{\mathrm{defl},m}$ in $L^\infty \subset L^2$.
+
+Conditioned on $Q_{\mathrm{sub}}$ on $\mathcal{E}$, the random term under $\widetilde{R}_{m,n}$ is $\frac{n}{m}\widehat{s}_{\cQ_0}(u_S, x_S)$ with $U_m \sim \operatorname{Haar}(O(m))$ ($m \ge 2$). By Lemma~\ref{lem:haar_full}(1):
+\begin{align*}
+\E[\widehat{s}_{\mathrm{defl},m} \mid Q_{\mathrm{sub}}] &= \langle q, \mu\rangle + q_0 a + \frac{n}{m}\langle u_S, x_S\rangle, \\
+\Var(\widehat{s}_{\mathrm{defl},m} \mid Q_{\mathrm{sub}}) &= \frac{n^2\kappa_{\cQ_0}(m)}{m^2(m-1)} \\
+&\quad \times \big(\|u_S\|_2^2\|x_S\|_2^2 - \langle u_S, x_S\rangle^2\big).
+\end{align*}
+Orthogonal invariance and $\Tr P_S = m$ give $\E[P_S] = \frac{m}{n}I_n$, so $\E[\frac{n}{m}\langle u_S, x_S\rangle] = \langle u, x\rangle = \langle q^\perp, \tilde{k}^\perp\rangle$, proving exact unbiasedness.
+
+For the variance, by right-$O(n)$ invariance of $Q_{\mathrm{sub}}$ rotate coordinates so $\hat{x} = e_1$ and $\hat{u} = c_\perp e_1 + s_\perp e_2$ ($s_\perp := \sqrt{1 - c_\perp^2}$). Then $\|x_S\|_2^2/\|x\|_2^2 = (P_S)_{11}$, $\|u_S\|_2^2/\|u\|_2^2 = c_\perp^2(P_S)_{11} + 2c_\perp s_\perp(P_S)_{12} + s_\perp^2(P_S)_{22}$, and $\langle u_S, x_S\rangle / (\|u\|_2\|x\|_2) = c_\perp(P_S)_{11} + s_\perp(P_S)_{12}$. The $\operatorname{Beta}(m/2, (n{-}m)/2)$ law (also valid at $m{=}n$) gives $\E[(P_S)_{11}] = \frac{m}{n}$, $\E[(P_S)_{11}^2] = \frac{m(m+2)}{n(n+2)}$, and $\Var((P_S)_{11}) = \frac{2m(n-m)}{n^2(n+2)}$. Conjugating $P_S$ by the reflection $J := \operatorname{diag}(1, -1, 1, \dots, 1) \in O(n)$ preserves the law of $P_S$ while sending $((P_S)_{11}, (P_S)_{12}) \mapsto ((P_S)_{11}, -(P_S)_{12})$, so $\E[(P_S)_{12}] = 0$ and $\Cov((P_S)_{11}, (P_S)_{12}) = 0$. Permutation invariance ($\Pi \in S_n \subset O(n)$), $P_S^2 = P_S$ ($(P_S)_{11} = \sum_{j=1}^n (P_S)_{1j}^2$), and $m^2 = \E[(\Tr P_S)^2] = n\E[(P_S)_{11}^2] + n(n{-}1)\E[(P_S)_{11}(P_S)_{22}]$ yield
+\begin{align*}
+&\E[(P_S)_{12}^2] = \frac{\E[(P_S)_{11}] - \E[(P_S)_{11}^2]}{n - 1} = \frac{m(n - m)}{n(n{-}1)(n{+}2)}, \\
+&\E[(P_S)_{11}(P_S)_{22}] = \frac{m^2 - n\E[(P_S)_{11}^2]}{n(n - 1)} = \frac{m(mn{+}m{-}2)}{n(n{-}1)(n{+}2)}.
+\end{align*}
+Thus
+\begin{align*}
+&\Var\!\left(\frac{n}{m}\langle u_S, x_S\rangle\right) \\
+&\;= \frac{n^2}{m^2}\|u\|_2^2\|x\|_2^2\Big(c_\perp^2\Var((P_S)_{11}) + (1 - c_\perp^2)\E[(P_S)_{12}^2]\Big) \\
+&\;= \|q^\perp\|_2^2\|\tilde{k}^\perp\|_2^2\!\left(\frac{n(n-m)}{m(n-1)(n+2)}(1 - c_\perp^2) + B_{m,n} c_\perp^2\right).
+\end{align*}
+Expanding $\|u_S\|_2^2\|x_S\|_2^2 - \langle u_S, x_S\rangle^2$ cancels $c_\perp^2(P_S)_{11}^2$ and $2c_\perp s_\perp(P_S)_{11}(P_S)_{12}$ identically, leaving $(1 - c_\perp^2)\|u\|_2^2\|x\|_2^2((P_S)_{11}(P_S)_{22} - (P_S)_{12}^2)$, whose expectation collapses $(n+2)$:
+\[
+\begin{aligned}
+\E\big[(P_S)_{11}(P_S)_{22} - (P_S)_{12}^2\big]
+&= \frac{m(m-1)(n+2)}{n(n-1)(n+2)} \\
+&= \frac{m(m-1)}{n(n-1)}.
+\end{aligned}
+\]
+Multiplying by $\frac{n^2}{m^2}\frac{\kappa_{\cQ_0}(m)}{m-1}$ yields $\frac{n}{m}\frac{\kappa_{\cQ_0}(m)}{n-1}(1 - c_\perp^2)\|q^\perp\|_2^2\|\tilde{k}^\perp\|_2^2$. Applying the law of total variance proves~\eqref{eq:defl_m_var}. Bit count at $d{=}512, m{=}496$: $496 + 8 + 8 = 512\,\mathrm{b} = 64.0\,\mathrm{B/key}$.
+
+\emph{(b)} Since $\delta_r(t) = (R_r(t)c_r - \bar{c}_r, 0)$ vanishes on $\R^{d_n}$, Cauchy--Schwarz yields $|\langle q, \delta_r(t)\rangle| \le \|q_r\|_2\|R_r(t)c_r - \bar{c}_r\|_2$ with $\|q_r\|_2 = \|q\|_2\sqrt{1 - \eta_{q,\mathrm{NoPE}}}$. Jensen's inequality on $\|\cdot\|_2$ and orthogonality of $R_r(t)$ give $\|\bar{c}_r\|_2 = \|\E_t[R_r(t)c_r]\|_2 \le \|c_r\|_2$, so $\|R_r(t)c_r - \bar{c}_r\|_2 \le 2\|c_r\|_2 = 2\sqrt{\theta_{\mathrm{rot}}\E[\|k(t)\|_2^2]}$. Sharpness of $2$ is approached arbitrarily closely by placing mass $1{-}\epsilon$ at $I_{d_r}$ and $\epsilon \in (0, 1)$ at $-I_{d_r} \in SO(d_r)$ ($d_r$ even) with $q_r \parallel c_r$ ($q_r, c_r \neq 0$), where $\|(-c_r) - \bar{c}_r\|_2 = (2 - 2\epsilon)\|c_r\|_2 \to 2\|c_r\|_2$. Squaring Cauchy--Schwarz pointwise and taking $\E_t$ yields $\E_t[\langle q, \delta_r(t)\rangle^2] \le \|q_r\|_2^2(\|c_r\|_2^2 - \|\bar{c}_r\|_2^2) \le \|q_r\|_2^2\|c_r\|_2^2$, attaining equality (constant $1$) under equal mass $1/2$ on $\{I_{d_r}, -I_{d_r}\}$ with $q_r \parallel c_r$ ($q_r, c_r \neq 0$). For any nonzero $k(t)$, $(R_{\mathrm{RoPE}}(t) - I_d)k_{\mathrm{pre}}(t) = ((R_r(t) - I_{d_r})k_{\mathrm{pre},r}(t), 0)$ and $\|k_{\mathrm{pre},r}(t)\|_2 = \|k(t)\|_2\sqrt{1 - \eta_{\mathrm{NoPE}}(k(t))}$, so Cauchy--Schwarz and $\|R_r(t) - I_{d_r}\|_2 \le 2$ prove~\eqref{eq:perkey_rope_drop}, with exact equality at $R_r(t) = -I_{d_r}$ and $q_r \parallel k_{\mathrm{pre},r}(t)$ ($q_r, k_{\mathrm{pre},r}(t) \neq 0$).
+
+\emph{(c)} From (a), $A_{m,n}(1 - c_\perp^2) + B_{m,n} c_\perp^2 \le C_{m,n}$ for all $c_\perp \in [-1, 1]$; taking $\E[\cdot]$ over $(t, k(t))$ gives the variance envelope. Since $P\tilde{k}(t) = P\delta_r(t) + P\tilde{k}_{\mathrm{res}}(t)$ and $\|P\|_2 = 1$, $L^2$-Minkowski gives
+\[
+\sqrt{\E[\|P\tilde{k}(t)\|_2^2]} \le \sqrt{\E[\|P\tilde{k}_{\mathrm{res}}(t)\|_2^2]} + \sqrt{\|c_r\|_2^2 - \|\bar{c}_r\|_2^2};
+\]
+dividing by $\sqrt{\E[\|P\tilde{k}_{\mathrm{res}}(t)\|_2^2]} > 0$ and squaring proves~\eqref{eq:zero_trig_mink}. Under $\E[r(t) \mid t] = 0$, the tower property yields $\mu_{\mathrm{res}} = \E_t[R_{\mathrm{RoPE}}(t)\E[r(t) \mid t]] = 0$ and $\E[\langle P\delta_r(t), P\tilde{k}_{\mathrm{res}}(t)\rangle] = \E_t[\langle P\delta_r(t), P R_{\mathrm{RoPE}}(t)\E[r(t) \mid t]\rangle] = 0$. Hence $\E[\|P\tilde{k}(t)\|_2^2] = \E[\|P\tilde{k}_{\mathrm{res}}(t)\|_2^2] + \E_t[\|P\delta_r(t)\|_2^2]$, and $0 \le \E_t[\|P\delta_r(t)\|_2^2] \le \|c_r\|_2^2 - \|\bar{c}_r\|_2^2 \le \theta_{\mathrm{rot}}\E[\|k(t)\|_2^2]$ proves~\eqref{eq:zero_trig_pyth}.
+\end{proof}
+
+\subsection{Proof of Theorem~\ref{thm:quant_sketch_composition} (Quantized-KV Composition)}
+\label{app:quant_comp_proof}
+
+\begin{proof}[Proof of Theorem~\ref{thm:quant_sketch_composition}]
+\emph{(a)} By (1), Stage-1 sees only unquantized $(q, K)$, so $S$ and $\varepsilon_{\mathrm{tail}}(S)$ have zero dependence on $(H, \delta_k, \delta_v)$. Since $S \neq \emptyset$ and $p_j > 0$, $1 - \varepsilon_{\mathrm{tail}}(S) > 0$, and $\|\tilde{o} - o\|_2 \le \|o_S - o\|_2 + \|\tilde{o} - o_S\|_2$.
+
+For the Stage-1 term: if $\varepsilon_{\mathrm{tail}}(S) = 0$, $S = [L]$ and $o_S - o = 0$. If $\varepsilon_{\mathrm{tail}}(S) > 0$, set $o_{S^c} := \varepsilon_{\mathrm{tail}}(S)^{-1}\sum_{j \notin S} p_j v_j$, so $o = (1 - \varepsilon_{\mathrm{tail}}(S))o_S + \varepsilon_{\mathrm{tail}}(S)o_{S^c}$ and
+\[
+o_S - o = \varepsilon_{\mathrm{tail}}(S)(o_S - o_{S^c}) = \sum_{i \in S}\sum_{j \notin S} p^{(S)}_i p_j (v_i - v_j),
+\]
+giving $\|o_S - o\|_2 \le \varepsilon_{\mathrm{tail}}(S)\operatorname{diam}_2(V) \le 2\varepsilon_{\mathrm{tail}}(S)M_V$ (exact equality when $v|_S = +v$ and $v|_{S^c} = -v$).
+
+For the Stage-2 term: $H^\top H = I_d$ yields $\tilde{z}_j = z_j + \alpha\langle Hq, \delta_{k,j}\rangle = z_j + \Delta z_j$ and $\tilde{o} = \sum_{j \in S}\tilde{p}^{(S)}_j(v_j + H^\top \delta_{v,j})$, so
+\[
+\|\tilde{o} - o_S\|_2 \le \left\|\sum_{j \in S}\big(\tilde{p}^{(S)}_j - p^{(S)}_j\big)v_j\right\|_2 + \sum_{j \in S}\tilde{p}^{(S)}_j\|H^\top \delta_{v,j}\|_2.
+\]
+The second sum is at most $\epsilon_{V,S}$ since $\|H^\top \delta_{v,j}\|_2 = \|\delta_{v,j}\|_2 \le \epsilon_{V,S}$. For the first, set $d_{\mathrm{TV}} := d_{\mathrm{TV}}(\tilde{p}^{(S)}, p^{(S)})$. If $d_{\mathrm{TV}} = 0$, the sum vanishes; if $d_{\mathrm{TV}} > 0$, define probability vectors $\mu^+_j := (\tilde{p}^{(S)}_j - p^{(S)}_j)_+/d_{\mathrm{TV}}$ and $\mu^-_j := (p^{(S)}_j - \tilde{p}^{(S)}_j)_+/d_{\mathrm{TV}}$ on $S$, so $\sum_{j \in S}(\tilde{p}^{(S)}_j - p^{(S)}_j)v_j = d_{\mathrm{TV}}\sum_{i,j \in S}\mu^+_i\mu^-_j(v_i - v_j)$ has norm $\le d_{\mathrm{TV}}\operatorname{diam}_2(V_S)$.
+
+To bound $d_{\mathrm{TV}}$, let $A := \{j \in S : \tilde{p}^{(S)}_j \ge p^{(S)}_j\}$ and $B := S \setminus A$, so $d_{\mathrm{TV}} = \tilde{P}_A - P_A$ ($P_A := \sum_{i\in A} p^{(S)}_i$, $\tilde{P}_A := \sum_{i\in A}\tilde{p}^{(S)}_i$). If $B = \emptyset$, $\tilde{p}^{(S)} = p^{(S)}$ and $d_{\mathrm{TV}} = 0 \le \tanh(\omega_S(\Delta z)/4)$. Otherwise $P_A \in (0, 1)$ (since $\sum_{j\in S}\tilde{p}^{(S)}_j = \sum_{j\in S} p^{(S)}_j = 1$ forces $A \neq \emptyset$). With $m_- := \min_{j\in S}\Delta z_j$, $m_+ := \max_{j\in S}\Delta z_j$, and $r := e^{m_+ - m_-} = e^{\omega_S(\Delta z)} \ge 1$, monotonicity of $(u, v) \mapsto \frac{u}{u+v}$ gives
+\[
+\tilde{P}_A = \frac{\sum_{i\in A} p^{(S)}_i e^{\Delta z_i}}{\sum_{i\in A} p^{(S)}_i e^{\Delta z_i} + \sum_{j\in B} p^{(S)}_j e^{\Delta z_j}} \le \frac{r P_A}{r P_A{+}1{-}P_A}.
+\]
+Setting $t := \sqrt{r} = e^{\omega_S(\Delta z)/2} \ge 1$ and $x := P_A \in (0, 1)$, we have $\tanh(\omega_S(\Delta z)/4) = \frac{t - 1}{t + 1}$ and the exact square identity
+\[
+\frac{t{-}1}{t{+}1} - \!\left(\frac{t^2 x}{t^2 x{+}1{-}x} - x\right)\! = \frac{(t{-}1)\big((t{+}1)x{-}1\big)^2}{(t{+}1)\big(1{+}(t^2{-}1)x\big)} \ge 0,
+\]
+proving $d_{\mathrm{TV}} \le \tanh(\omega_S(\Delta z)/4)$ with equality when $|S|{=}2$, $p^{(S)} = (\frac{1}{t+1}, \frac{t}{t+1})$, and $\Delta z_S = (\omega_S, 0)$. Using $\tanh(u) \le u$ ($u \ge 0$), Cauchy--Schwarz with $\|Hq\|_2 = \|q\|_2$, and $\operatorname{diam}_2(V_S) \le 2M_{V,S}$ yields~\eqref{eq:quant_comp_bound}.
+
+\emph{(b)} On group $G_r$, let $\ell_r := \min_{i\in G_r} x^H_i$, $u_r := \max_{i\in G_r} x^H_i$, and $\Delta_r := (u_r - \ell_r)/(2^b - 1)$. If $u_r = \ell_r$, $\delta_{x,i} = 0$; otherwise nearest-grid rounding gives $|\delta_{x,i}| \le \Delta_r/2$. Summing squares across $i \in G_r$ and $r \in [d/g]$ gives $\|\delta_x\|_2^2 \le \sum_{r=1}^{d/g} g\frac{(u_r - \ell_r)^2}{4(2^b-1)^2} \le \frac{d}{(2^b-1)^2}\|Hx\|_\infty^2$, proving~\eqref{eq:group_quant_err}. For block-$g$ Walsh--Hadamard ($H_g = g^{-1/2}W_g$, $|(W_g)_{\ell,m}| = 1$), the $\ell$-th local coordinate ($\ell \in [g]$) of block $r$ is $(Hx)_{G_r,\ell} = \sum_{m=1}^g a_{\ell,m}\xi_{r,m}$ with $a_{\ell,m} := g^{-1/2}(W_g)_{\ell,m} x_{G_r,m}$ and $\sum_{m=1}^g a_{\ell,m}^2 = \|x_{G_r}\|_2^2/g$. Since $\cosh(u) = \sum_{k=0}^\infty \frac{u^{2k}}{(2k)!} \le e^{u^2/2}$ ($(2k)! \ge 2^k k!$), independence of $\xi_{r,m}$ (with $x$ fixed) gives $\E[e^{\lambda(Hx)_{G_r,\ell}}] \le \exp(\frac{\lambda^2}{2g}\|x_{G_r}\|_2^2)$. For $t := \sqrt{\frac{2\ln(2d/\delta)}{g}}\max_r\|x_{G_r}\|_2$, either $\|x_{G_r}\|_2 = 0$ (giving probability $0$) or Chernoff at $\lambda = gt/\|x_{G_r}\|_2^2 > 0$ plus sign symmetry yields $\P(|(Hx)_{G_r,\ell}| > t) \le 2\exp(-\frac{gt^2}{2\|x_{G_r}\|_2^2}) \le \delta/d$; union bounding over all $d$ coordinates proves~\eqref{eq:fwht_incoherence}.
+
+\emph{(c)} Since $y_{\mathrm{pre}} - D_\sigma o = D_\sigma(\tilde{o} - o)$ and $\sigma \in (0, 1)^d$, $\|y_{\mathrm{pre}} - D_\sigma o\|_2 \le \|\sigma\|_\infty\|\tilde{o} - o\|_2 \le \|\tilde{o} - o\|_2$ (with the second inequality strict whenever $\tilde{o} \neq o$). For block-$g$ Walsh--Hadamard $H = \operatorname{diag}(M_1, \dots, M_{d/g})$ ($M_r := H_g D_r \in O(g)$, $(M_r)_{\ell m}^2 = 1/g$), we have $y_{\mathrm{post}} - y_{\mathrm{pre}} = (H^\top D_\sigma H - D_\sigma)\tilde{o}$. On block $r$ with $D_{\sigma,r} := \operatorname{diag}(\sigma_{G_r})$,
+\begin{align*}
+&\|M_r^\top D_{\sigma,r} M_r - D_{\sigma,r}\|_F^2 \\
+&\;= 2\Tr(D_{\sigma,r}^2) - 2\Tr(D_{\sigma,r} M_r^\top D_{\sigma,r} M_r) \\
+&\;= 2\sum_{i\in G_r}\sigma_i^2 - 2\sum_{\ell,m=1}^g (M_r)_{\ell m}^2 \sigma_{G_r,\ell}\sigma_{G_r,m} \\
+&\;= 2\sum_{i\in G_r}\sigma_i^2 - \frac{2}{g}\!\left(\sum_{i\in G_r}\sigma_i\right)^{\!2} = 2\sum_{i\in G_r}(\sigma_i - \bar{\sigma}_r)^2.
+\end{align*}
+Summing over $r = 1,\dots,d/g$ proves~\eqref{eq:gate_commutator}, vanishing iff $\sigma$ is blockwise constant. Finally, the $m$-th diagonal entry of $M_r^\top D_{\sigma,r} M_r - D_{\sigma,r}$ is $\sum_{\ell=1}^g(M_r)_{\ell m}^2\sigma_{G_r,\ell} - \sigma_{G_r,m} = \bar{\sigma}_r - \sigma_{G_r,m}$, so testing on standard basis vectors $e_j$ gives $\|H^\top D_\sigma H - D_\sigma\|_2 \ge \max_r\max_{i\in G_r}|\sigma_i - \bar{\sigma}_r|$.
+\end{proof}
+
 % ============================================================================
 \section{Bit-Level Metal \& LUT Specifications}
 \label{app:metal_specs}
@@ -811,6 +1072,7 @@ Every key record is \texttt{alignas(32)} for single-transaction \texttt{ulong4} 
 \begin{itemize}[leftmargin=*,itemsep=1pt]
   \item \textbf{$D{=}128$ (\texttt{KeySketchDeflated32B}):} \texttt{k.x} (bits $0..63$) and \texttt{k.y} (bits $0..62$) store the $127$ Plane-0 signs $s^{(0)}=\mathbf{1}[y\ge 0]$ with bit 63 of \texttt{k.y} $=0$; \texttt{k.z} ($0..63$) and \texttt{k.w} ($0..47$) store the $112$ Plane-1 signs $\tilde{s}^{(1)}_{0..111}=s^{(0)}_{0..111}\oplus\mathbf{1}[\sqrt{127}|y_{0..111}|<t^*\|y\|_2]$; \texttt{k.w} bits $48..55$ hold \texttt{FP8~E4M3FN} $a_j/s_{\mathrm{head}}$ and bits $56..63$ hold \texttt{UFP8~E4M4} $\widetilde{w}_j/s_{\mathrm{head}}$.
   \item \textbf{$D{=}256$ (\texttt{Defl240-Q4-32B} / \texttt{Defl255-Q4-34B}):} \texttt{Defl240} packs $240$ signs across \texttt{k.x}, \texttt{k.y}, \texttt{k.z}, and \texttt{k.w} ($0..47$) with $(a_j,\widetilde{w}_{240})$ in \texttt{k.w} ($48..63$). \texttt{Defl255} packs all $255$ signs in \texttt{ulong4} (bit 63 of \texttt{k.w} $=0$) plus a 2\,B \texttt{uint16} sidecar.
+  \item \textbf{$D{=}512$ (\texttt{Defl496-Q4-64B}, zero-trig):} Packs $496$ projected signs into fifteen \texttt{uint32} words ($0..479$) plus bits $0..15$ of word $15$, with \texttt{FP8~E4M3FN} $a_j/s_{\mathrm{head}}$ in bits $16..23$ and \texttt{UFP8~E4M4} $\widetilde{w}_{496}/s_{\mathrm{head}}$ in bits $24..31$ ($64.0\,\mathrm{B/key}$, loaded as $4\times\texttt{uint4}$).
   \item \textbf{Offset-Binary Query Packing \& Edge Guards:} Query prep scales $\tilde{q}_{0..111}=\lambda_0 rq_{0..111}$, $\tilde{q}_{112..126}=\mu_1 rq_{112..126}$, finds $q_{\max}=\|\tilde{q}\|_\infty$ via \texttt{simd\_max}, and packs $B_q{=}4$ planes via $k_{\mathrm{idx}}[r]=\operatorname{clamp}(\lfloor(\tilde{q}_r/\delta_q+15)/2+0.5\rfloor,0,15)$ ($\delta_q:=q_{\max}/15$). Bit 63 of \texttt{q\_hi[b]} is cleared to match \texttt{k.y} (no Plane-0 mask); \texttt{q\_hi\_m[b]} is pre-masked by \texttt{MASK48}. Edge guards enforce $q_{\max}<10^{-8}\Rightarrow q_{\mathrm{scale}}=0$ and $\|y\|_2\le 10^{-6}\Rightarrow \widetilde{w}=0$. For rolling ring eviction, an optional \texttt{positions[t]} \texttt{int32} index ($4\,\mathrm{B/tok}$) preserves exact $0.0$ drift in inline-fused RoPE ALUs.
 \end{itemize}
 

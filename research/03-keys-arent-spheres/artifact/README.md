@@ -17,6 +17,7 @@ All CPU-only verification scripts in `artifact/` resolve sibling modules and out
 | `benchmark_64k_128k.py` | Multi-seed (3 seeds) 64K--128K benchmark across Regimes I, II-A, II-B (unpinned & 16-token FP16 sink-pinned A/B), and Regime III (`LIMIT`) with literal `uint8`-packed XOR+popcount and causal prefill statistics | CPU (`numpy`) |
 | `fable_adjudication_probe.py` | Per-query `II-B` 128K needle-drop anatomy (`70.34%` axis energy, `3.371x` ratio, Haar vs.\ FWHT `cut64` spikes) and literal 255-bit (`32.0 B/key`) Causal Rank-1 Cone Deflation across 5 128K regimes | CPU (`numpy`) |
 | `fable_followup_verify.py` | Exact RNG-matched Regime III `LIMIT` ($k \in \{2,3,4,6,8,12,16,20,24\}$) verifying Theorem 3 analytical $\Sigma^{-1}$ cross-plane whitening (`UntiedWhiteQ4`: `100.0% / 99.8% / 79.3%` at `k=12/16/20`), 500,000-draw $\kappa_{\mathcal{Q}_{112}}(127)$ (`0.16909`, $V_0 = 0.001342$), and $q_0 = 0.95$ stress test | CPU (`numpy`) |
+| `verify_generalizations.py` | Deterministic 6-suite verification of Theorem 4 (exact subspace-projected deflation variance `Defl240`/`Defl496`, sharp partial-RoPE trig-omission constants, stationary & assumption-free variance-envelope ratios, and `Gemma-4` `D=512` vs.\ `Llama-3.1` operating-point non-vacuity) and Theorem 5 (non-compounding error separation, exact softmax TV `tanh(omega_S/4)` witness, group-64 `FWHT-64` incoherence, and exact block-64 gate commutator Frobenius identity) | CPU (`numpy`) |
 | `h1_fs4ihr_deflated.py` | Production MLX Metal kernels: **H1a** `KeySketchDeflated32B` ($D=128$, exact `32.0 B/key` `ulong4`) and **H1b** `Defl240-Q4-32B` / `Defl255-Q4-34B` ($D=256$ `Qwen4` QSA), with NumPy bit-exact parity, 64K quality uplift, and paired `ABBA` benchmarks | Apple Silicon GPU (`mlx`, `numpy`) |
 | `common_utils.py` | Shared FP8 E4M3FN & UFP8 E4M4 encoders/LUTs (bit-exact in IEEE FP16), Metal constant LUT emitter, exact Mezzadri Haar & Householder helpers, OS `RUSAGE_INFO_V6` + MLX memory telemetry, and paired `ABBA` harness | Shared helper |
 | `phase2_baselines.py` | Phase-2 baseline harness (`RB2-112` $D=128$, `gw_1bit_kv_attn` $D=256$ stage profiling exposing the `622.6 us` per-Q `argpartition` cliff, and M4 Pro rooflines) | Apple Silicon GPU (`mlx`, `numpy`) |
@@ -68,6 +69,7 @@ python3 symbolic_verify.py
 python3 benchmark_64k_128k.py
 python3 fable_adjudication_probe.py
 python3 fable_followup_verify.py
+python3 verify_generalizations.py
 ```
 
 ### B. Apple Silicon Metal Micro-Kernel & Real-Checkpoint Verification (Requires Apple Silicon GPU + MLX)
