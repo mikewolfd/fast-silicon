@@ -20,15 +20,58 @@ Design invariants verified on Apple M4 Pro (`exp2_metal_kernel_results.json`):
 
 from __future__ import annotations
 
-from functools import lru_cache
+from functools import lru_cache, partial
+import os
 from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
 
+__all__ = [
+    "DEFAULT_MOE_QMV_FUSED_MAX_M",
+    "DEFAULT_MOE_QMV_MAX_M",
+    "gather_qmm_mixed_prefill",
+    "moe_qmv_mixed_switch_glu",
+    "moe_qmv_uniform_switch_glu",
+    "supports_moe_qmv_metal",
+]
+
 
 DEFAULT_MOE_QMV_MAX_M: int = 64
 DEFAULT_MOE_QMV_FUSED_MAX_M: int = 16
+
+
+def _normalize_act(act: str) -> str:
+    key = str(act).lower()
+    if key == "silu":
+        return "silu"
+    if key in ("gelu", "geglu", "gelu_approx", "gelu_tanh"):
+        return "geglu"
+    raise ValueError(
+        f"Unsupported MoE activation {act!r}; expected 'silu', 'gelu', or 'geglu'"
+    )
+
+
+@lru_cache(maxsize=256)
+def _n_hot_u32_buf(n_hot: int) -> mx.array:
+    """1-element uint32 buffer promoted to Metal `constant` address space (zero JIT bloat)."""
+    return mx.array([int(n_hot)], dtype=mx.uint32)
+
+
+@partial(mx.compile, shapeless=True)
+def _fused_swiglu_f32(g: mx.array, u: mx.array) -> mx.array:
+    """Single-kernel FP32-evaluated SiLU(g)*u matching the fused Metal epilogue (1 BF16 rounding)."""
+    return (nn.silu(g.astype(mx.float32)) * u.astype(mx.float32)).astype(g.dtype)
+
+
+@partial(mx.compile, shapeless=True)
+def _fused_geglu_f32(g: mx.array, u: mx.array) -> mx.array:
+    """Single-kernel FP32-evaluated GeLU_tanh(g)*u matching the fused Metal epilogue."""
+    return (nn.gelu_approx(g.astype(mx.float32)) * u.astype(mx.float32)).astype(g.dtype)
+
+
+def _apply_glu_act(g: mx.array, u: mx.array, act_norm: str) -> mx.array:
+    return _fused_swiglu_f32(g, u) if act_norm == "silu" else _fused_geglu_f32(g, u)
 
 
 def _metal_active() -> bool:
@@ -219,6 +262,63 @@ def _q3_loop_block(cid_expr: str) -> str:
 """
 
 
+def _q4_gate_up_loop_block() -> str:
+    return """
+        const size_t e_g = size_t(eid) * size_t(N2) + size_t(out_row);
+        const size_t e_u = e_g + size_t(I);
+        auto wsg = _as_u8(w_q4) + e_g * IN_W4_B + sl * 8u;
+        auto wsu = _as_u8(w_q4) + e_u * IN_W4_B + sl * 8u;
+        auto spg = s_q4 + e_g * IN_G + (sl >> 2u);
+        auto bpg = b_q4 + e_g * IN_G + (sl >> 2u);
+        auto spu = s_q4 + e_u * IN_G + (sl >> 2u);
+        auto bpu = b_q4 + e_u * IN_G + (sl >> 2u);
+        #pragma unroll
+        for (uint it = 0u; it < ITERS; ++it) {
+            float xp[16];
+            float sx;
+            load_x16_prescaled_q4(_as_bf4(x_base + it * 512u), xp, sx);
+            #pragma unroll
+            for (uint r = 0u; r < PPS; ++r) {
+                uint2 wg = *_as_u32x2(wsg + size_t(r) * IN_W4_B);
+                g_res[r] = metal::fma(float(*(spg + size_t(r) * IN_G)), dot_q4_16_prescaled(wg, xp), metal::fma(float(*(bpg + size_t(r) * IN_G)), sx, g_res[r]));
+                uint2 wu = *_as_u32x2(wsu + size_t(r) * IN_W4_B);
+                u_res[r] = metal::fma(float(*(spu + size_t(r) * IN_G)), dot_q4_16_prescaled(wu, xp), metal::fma(float(*(bpu + size_t(r) * IN_G)), sx, u_res[r]));
+            }
+            wsg += 256u; wsu += 256u;
+            spg += 8u; bpg += 8u; spu += 8u; bpu += 8u;
+        }
+"""
+
+
+def _q3_gate_up_loop_block(cid_expr: str) -> str:
+    return f"""
+        const uint cid = {cid_expr};
+        const size_t e_g = size_t(cid) * size_t(N2) + size_t(out_row);
+        const size_t e_u = e_g + size_t(I);
+        auto wsg = _as_u8(w_q3) + e_g * IN_W3_B + sl * 6u;
+        auto wsu = _as_u8(w_q3) + e_u * IN_W3_B + sl * 6u;
+        auto spg = s_q3 + e_g * IN_G + (sl >> 2u);
+        auto bpg = b_q3 + e_g * IN_G + (sl >> 2u);
+        auto spu = s_q3 + e_u * IN_G + (sl >> 2u);
+        auto bpu = b_q3 + e_u * IN_G + (sl >> 2u);
+        #pragma unroll
+        for (uint it = 0u; it < ITERS; ++it) {{
+            float x3[20];
+            float sx;
+            load_x16_prescaled_q3(_as_bf4(x_base + it * 512u), x3, sx);
+            #pragma unroll
+            for (uint r = 0u; r < PPS; ++r) {{
+                auto wg16 = _as_u16(wsg + size_t(r) * IN_W3_B);
+                g_res[r] = metal::fma(float(*(spg + size_t(r) * IN_G)), dot_q3_16_prescaled(wg16[0], wg16[1], wg16[2], x3), metal::fma(float(*(bpg + size_t(r) * IN_G)), sx, g_res[r]));
+                auto wu16 = _as_u16(wsu + size_t(r) * IN_W3_B);
+                u_res[r] = metal::fma(float(*(spu + size_t(r) * IN_G)), dot_q3_16_prescaled(wu16[0], wu16[1], wu16[2], x3), metal::fma(float(*(bpu + size_t(r) * IN_G)), sx, u_res[r]));
+            }}
+            wsg += 192u; wsu += 192u;
+            spg += 8u; bpg += 8u; spu += 8u; bpu += 8u;
+        }}
+"""
+
+
 @lru_cache(maxsize=64)
 def _build_uniform_qmv_kernel(
     K: int,
@@ -297,66 +397,19 @@ def _build_uniform_gate_up_act_kernel(
     lhs_div: int = 8,
 ) -> Any:
     """Zero-branch uniform Q3_g64 or Q4_g64 fused gate_up + (SiLU | GeGLU) kernel for M <= 16."""
-    assert bits in (3, 4) and act in ("silu", "geglu")
+    act_norm = _normalize_act(act)
+    assert bits in (3, 4)
     tile_i = pairs_per_sg * num_sgs
     assert K % 512 == 0 and I % tile_i == 0
     iters = K // 512
-    act_fn = "act_silu_f32" if act == "silu" else "act_gelu_tanh_f32"
+    act_fn = "act_silu_f32" if act_norm == "silu" else "act_gelu_tanh_f32"
     x_row_expr = "const uint x_row = m;" if lhs_div == 1 else f"const uint x_row = m / {lhs_div}u;"
     if bits == 4:
         in_names = ["x", "w_q4", "s_q4", "b_q4", "expert_ids"]
-        loop_code = """
-        const size_t e_g = size_t(eid) * size_t(N2) + size_t(out_row);
-        const size_t e_u = e_g + size_t(I);
-        auto wsg = _as_u8(w_q4) + e_g * IN_W4_B + sl * 8u;
-        auto wsu = _as_u8(w_q4) + e_u * IN_W4_B + sl * 8u;
-        auto spg = s_q4 + e_g * IN_G + (sl >> 2u);
-        auto bpg = b_q4 + e_g * IN_G + (sl >> 2u);
-        auto spu = s_q4 + e_u * IN_G + (sl >> 2u);
-        auto bpu = b_q4 + e_u * IN_G + (sl >> 2u);
-        #pragma unroll
-        for (uint it = 0u; it < ITERS; ++it) {
-            float xp[16];
-            float sx;
-            load_x16_prescaled_q4(_as_bf4(x_base + it * 512u), xp, sx);
-            #pragma unroll
-            for (uint r = 0u; r < PPS; ++r) {
-                uint2 wg = *_as_u32x2(wsg + size_t(r) * IN_W4_B);
-                g_res[r] = metal::fma(float(*(spg + size_t(r) * IN_G)), dot_q4_16_prescaled(wg, xp), metal::fma(float(*(bpg + size_t(r) * IN_G)), sx, g_res[r]));
-                uint2 wu = *_as_u32x2(wsu + size_t(r) * IN_W4_B);
-                u_res[r] = metal::fma(float(*(spu + size_t(r) * IN_G)), dot_q4_16_prescaled(wu, xp), metal::fma(float(*(bpu + size_t(r) * IN_G)), sx, u_res[r]));
-            }
-            wsg += 256u; wsu += 256u;
-            spg += 8u; bpg += 8u; spu += 8u; bpu += 8u;
-        }
-"""
+        loop_code = _q4_gate_up_loop_block()
     else:
         in_names = ["x", "w_q3", "s_q3", "b_q3", "expert_ids"]
-        loop_code = """
-        const size_t e_g = size_t(eid) * size_t(N2) + size_t(out_row);
-        const size_t e_u = e_g + size_t(I);
-        auto wsg = _as_u8(w_q3) + e_g * IN_W3_B + sl * 6u;
-        auto wsu = _as_u8(w_q3) + e_u * IN_W3_B + sl * 6u;
-        auto spg = s_q3 + e_g * IN_G + (sl >> 2u);
-        auto bpg = b_q3 + e_g * IN_G + (sl >> 2u);
-        auto spu = s_q3 + e_u * IN_G + (sl >> 2u);
-        auto bpu = b_q3 + e_u * IN_G + (sl >> 2u);
-        #pragma unroll
-        for (uint it = 0u; it < ITERS; ++it) {
-            float x3[20];
-            float sx;
-            load_x16_prescaled_q3(_as_bf4(x_base + it * 512u), x3, sx);
-            #pragma unroll
-            for (uint r = 0u; r < PPS; ++r) {
-                auto wg16 = _as_u16(wsg + size_t(r) * IN_W3_B);
-                g_res[r] = metal::fma(float(*(spg + size_t(r) * IN_G)), dot_q3_16_prescaled(wg16[0], wg16[1], wg16[2], x3), metal::fma(float(*(bpg + size_t(r) * IN_G)), sx, g_res[r]));
-                auto wu16 = _as_u16(wsu + size_t(r) * IN_W3_B);
-                u_res[r] = metal::fma(float(*(spu + size_t(r) * IN_G)), dot_q3_16_prescaled(wu16[0], wu16[1], wu16[2], x3), metal::fma(float(*(bpu + size_t(r) * IN_G)), sx, u_res[r]));
-            }
-            wsg += 192u; wsu += 192u;
-            spg += 8u; bpg += 8u; spu += 8u; bpu += 8u;
-        }
-"""
+        loop_code = _q3_gate_up_loop_block("eid")
     source = f"""
     constexpr uint K = {K}u;
     constexpr uint I = {I}u;
@@ -395,8 +448,145 @@ def _build_uniform_gate_up_act_kernel(
     }}
     """
     return mx.fast.metal_kernel(
-        name=f"fs_moe_gu_{act}_u{bits}_k{K}_i{I}_p{pairs_per_sg}_s{num_sgs}_ld{lhs_div}",
+        name=f"fs_moe_gu_{act_norm}_u{bits}_k{K}_i{I}_p{pairs_per_sg}_s{num_sgs}_ld{lhs_div}",
         input_names=in_names,
+        output_names=["out"],
+        header=_MOE_QMV_HEADER,
+        source=source,
+    )
+
+
+@lru_cache(maxsize=64)
+def _build_mixed_qmv_kernel(
+    k_dim: int,
+    n_dim: int,
+    *,
+    rows_per_sg: int = 8,
+    num_sgs: int = 4,
+    lhs_div: int = 1,
+    out_f32: bool = False,
+) -> Any:
+    """Zero-sync mixed-bit Q4_g64 (`eid < n_hot`) + Q3_g64 (`eid >= n_hot`) Metal v2 MoE QMV kernel."""
+    tile_n = rows_per_sg * num_sgs
+    assert k_dim % 512 == 0 and n_dim % tile_n == 0
+    iters = k_dim // 512
+    out_t = "float" if out_f32 else "bfloat"
+    out_cast = "" if out_f32 else "bfloat"
+    x_row_expr = "const uint x_row = m;" if lhs_div == 1 else f"const uint x_row = m / {lhs_div}u;"
+    q4_body = _q4_loop_block()
+    q3_body = _q3_loop_block("eid - n_hot")
+    source = f"""
+    constexpr uint K = {k_dim}u;
+    constexpr uint N = {n_dim}u;
+    constexpr uint ITERS = {iters}u;
+    constexpr size_t IN_W4_B = {k_dim // 2}u;
+    constexpr size_t IN_W3_B = {(k_dim * 3) // 8}u;
+    constexpr size_t IN_G = {k_dim // 64}u;
+    constexpr uint TILE_N = {tile_n}u;
+    constexpr uint RPS = {rows_per_sg}u;
+
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint sl = thread_index_in_simdgroup;
+    const uint n_tile = threadgroup_position_in_grid.x;
+    const uint m = threadgroup_position_in_grid.y;
+    const uint eid = expert_ids[m];
+    const uint n_hot = n_hot_buf[0];
+    {x_row_expr}
+
+    const uint out_row = n_tile * TILE_N + sg * RPS;
+    auto x_base = x + size_t(x_row) * K + sl * 16u;
+
+    float res[RPS];
+    #pragma unroll
+    for (uint r = 0u; r < RPS; ++r) res[r] = 0.0f;
+
+    if (eid < n_hot) {{
+        {q4_body}
+    }} else {{
+        {q3_body}
+    }}
+
+    device {out_t}* dst = out + size_t(m) * N + out_row;
+    #pragma unroll
+    for (uint r = 0u; r < RPS; ++r) {{
+        float v = simd_sum(res[r]);
+        if (sl == 0u) dst[r] = {out_cast}(v);
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"fs_moe_qmv_mix_k{k_dim}_n{n_dim}_r{rows_per_sg}_s{num_sgs}_ld{lhs_div}_f32{int(out_f32)}",
+        input_names=["x", "w_q4", "s_q4", "b_q4", "w_q3", "s_q3", "b_q3", "expert_ids", "n_hot_buf"],
+        output_names=["out"],
+        header=_MOE_QMV_HEADER,
+        source=source,
+    )
+
+
+@lru_cache(maxsize=64)
+def _build_mixed_gate_up_act_kernel(
+    k_dim: int,
+    interm_dim: int,
+    *,
+    act: str = "silu",
+    pairs_per_sg: int = 2,
+    num_sgs: int = 2,
+    lhs_div: int = 8,
+) -> Any:
+    """Zero-sync mixed-bit Q4_g64 + Q3_g64 fused gate_up + (SiLU | GeGLU) kernel for M <= 16."""
+    act_norm = _normalize_act(act)
+    tile_i = pairs_per_sg * num_sgs
+    assert k_dim % 512 == 0 and interm_dim % tile_i == 0
+    iters = k_dim // 512
+    act_fn = "act_silu_f32" if act_norm == "silu" else "act_gelu_tanh_f32"
+    x_row_expr = "const uint x_row = m;" if lhs_div == 1 else f"const uint x_row = m / {lhs_div}u;"
+    q4_body = _q4_gate_up_loop_block()
+    q3_body = _q3_gate_up_loop_block("eid - n_hot")
+    source = f"""
+    constexpr uint K = {k_dim}u;
+    constexpr uint I = {interm_dim}u;
+    constexpr uint N2 = {2 * interm_dim}u;
+    constexpr uint ITERS = {iters}u;
+    constexpr size_t IN_W4_B = {k_dim // 2}u;
+    constexpr size_t IN_W3_B = {(k_dim * 3) // 8}u;
+    constexpr size_t IN_G = {k_dim // 64}u;
+    constexpr uint TILE_I = {tile_i}u;
+    constexpr uint PPS = {pairs_per_sg}u;
+
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint sl = thread_index_in_simdgroup;
+    const uint i_tile = threadgroup_position_in_grid.x;
+    const uint m = threadgroup_position_in_grid.y;
+    const uint eid = expert_ids[m];
+    const uint n_hot = n_hot_buf[0];
+    {x_row_expr}
+
+    const uint out_row = i_tile * TILE_I + sg * PPS;
+    auto x_base = x + size_t(x_row) * K + sl * 16u;
+
+    float g_res[PPS];
+    float u_res[PPS];
+    #pragma unroll
+    for (uint r = 0u; r < PPS; ++r) {{ g_res[r] = 0.0f; u_res[r] = 0.0f; }}
+
+    if (eid < n_hot) {{
+        {q4_body}
+    }} else {{
+        {q3_body}
+    }}
+
+    device bfloat* dst = out + size_t(m) * I + out_row;
+    #pragma unroll
+    for (uint r = 0u; r < PPS; ++r) {{
+        float gv = simd_sum(g_res[r]);
+        float uv = simd_sum(u_res[r]);
+        if (sl == 0u) {{
+            dst[r] = bfloat({act_fn}(float(bfloat(gv))) * float(bfloat(uv)));
+        }}
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"fs_moe_gu_{act_norm}_mix_k{k_dim}_i{interm_dim}_p{pairs_per_sg}_s{num_sgs}_ld{lhs_div}",
+        input_names=["x", "w_q4", "s_q4", "b_q4", "w_q3", "s_q3", "b_q3", "expert_ids", "n_hot_buf"],
         output_names=["out"],
         header=_MOE_QMV_HEADER,
         source=source,
@@ -423,6 +613,7 @@ def moe_qmv_uniform_switch_glu(
     Automatically selects fused `gate_up + act` for `M <= 16` (`B <= 2`) and unfused `gate_up` +
     `act` + `down` for `16 < M <= 64` (`B = 4..8`), skipping `argsort` / gather / scatter entirely.
     """
+    act_norm = _normalize_act(act)
     top_k = int(experts.shape[-1])
     eid_u32 = experts.reshape(-1).astype(mx.uint32)
     m_tasks = int(eid_u32.size)
@@ -430,7 +621,7 @@ def moe_qmv_uniform_switch_glu(
 
     if m_tasks <= DEFAULT_MOE_QMV_FUSED_MAX_M:
         gu_kern = _build_uniform_gate_up_act_kernel(
-            k_dim, interm_dim, bits, act=act, pairs_per_sg=2, num_sgs=2, lhs_div=top_k
+            k_dim, interm_dim, bits, act=act_norm, pairs_per_sg=2, num_sgs=2, lhs_div=top_k
         )
         i_tiles = interm_dim // 4
         mid = gu_kern(
@@ -453,7 +644,7 @@ def moe_qmv_uniform_switch_glu(
             output_dtypes=[mx.bfloat16],
         )[0]
         g, u = mx.split(gu, 2, axis=-1)
-        mid = (nn.silu(g) * u) if act == "silu" else (nn.gelu_approx(g) * u)
+        mid = _apply_glu_act(g, u, act_norm)
 
     dn_kern = _build_uniform_qmv_kernel(
         interm_dim, k_dim, bits, rows_per_sg=8, num_sgs=4, lhs_div=1
@@ -467,6 +658,308 @@ def moe_qmv_uniform_switch_glu(
         output_dtypes=[mx.bfloat16],
     )[0]
     return down.reshape(*experts.shape, k_dim)
+
+
+def _switch_glu_mixed_prefill_fallback(
+    x_flat: mx.array,
+    hot_gu: tuple[mx.array, mx.array, mx.array] | None,
+    cold_gu: tuple[mx.array, mx.array, mx.array] | None,
+    hot_dn: tuple[mx.array, mx.array, mx.array] | None,
+    cold_dn: tuple[mx.array, mx.array, mx.array] | None,
+    experts: mx.array,
+    *,
+    n_hot: int,
+    num_experts: int,
+    k_dim: int,
+    interm_dim: int,
+    act_norm: str,
+) -> mx.array:
+    """Sorted-split native `mx.gather_qmm` SwitchGLU fallback for `M > 64`, CPU, or disabled Metal."""
+    top_k = int(experts.shape[-1])
+    flat_eids = experts.reshape(-1).astype(mx.uint32)
+    m_tasks = int(flat_eids.size)
+    order = mx.argsort(flat_eids)
+    rhs_sorted = flat_eids[order]
+    lhs_sorted = (order // top_k).astype(mx.uint32)
+    gu = gather_qmm_mixed_prefill(
+        x_flat,
+        rhs_sorted,
+        lhs_sorted,
+        hot_tuple=hot_gu,
+        cold_tuple=cold_gu,
+        n_hot=n_hot,
+        num_experts=num_experts,
+        n_dim=2 * interm_dim,
+    )
+    g, u = mx.split(gu, 2, axis=-1)
+    mid = _apply_glu_act(g, u, act_norm)
+    mid_lhs = mx.arange(m_tasks, dtype=mx.uint32)
+    dn = gather_qmm_mixed_prefill(
+        mid,
+        rhs_sorted,
+        mid_lhs,
+        hot_tuple=hot_dn,
+        cold_tuple=cold_dn,
+        n_hot=n_hot,
+        num_experts=num_experts,
+        n_dim=k_dim,
+    )
+    inv_order = mx.argsort(order).astype(mx.uint32)
+    return dn[inv_order].reshape(*experts.shape, k_dim)
+
+
+def moe_qmv_mixed_switch_glu(
+    x: mx.array,
+    gu_w_q4: mx.array | None,
+    gu_s_q4: mx.array | None,
+    gu_b_q4: mx.array | None,
+    gu_w_q3: mx.array | None,
+    gu_s_q3: mx.array | None,
+    gu_b_q3: mx.array | None,
+    dn_w_q4: mx.array | None,
+    dn_s_q4: mx.array | None,
+    dn_b_q4: mx.array | None,
+    dn_w_q3: mx.array | None,
+    dn_s_q3: mx.array | None,
+    dn_b_q3: mx.array | None,
+    experts: mx.array,
+    *,
+    n_hot: int,
+    k_dim: int,
+    interm_dim: int,
+    act: str = "silu",
+) -> mx.array:
+    """Zero-sync mixed-bit `[0, n_hot) Q4_g64 | [n_hot, E) Q3_g64` Metal v2 SwitchGLU (`fs-w3ie`).
+
+    - `n_hot <= 0` (or `gu_w_q4 is None`): pure `Q3_g64` (`moe_qmv_uniform_switch_glu` for `M <= 64`,
+      or sorted native `mx.gather_qmm` for `M > 64` / fallback).
+    - `n_hot >= total_experts` (or `gu_w_q3 is None`): pure `Q4_g64` (`moe_qmv_uniform_switch_glu`
+      for `M <= 64`, or sorted native `mx.gather_qmm` for `M > 64` / fallback).
+    - `0 < n_hot < total_experts`:
+      * `M <= 64` with Metal v2 active & enabled: zero-sync Metal v2 mixed-bit QMV (fused
+        `gate_up + act` for `M <= 16`, unfused `gate_up` + `act` for `16 < M <= 64`, plus `down`).
+      * `M > 64`, CPU, unsupported shape/dtype, or `FAST_SILICON_DISABLE_MOE_QMV_METAL=1`:
+        delegates to `gather_qmm_mixed_prefill`.
+    """
+    act_norm = _normalize_act(act)
+    top_k = int(experts.shape[-1])
+    eid_u32 = experts.reshape(-1).astype(mx.uint32)
+    m_tasks = int(eid_u32.size)
+    if m_tasks == 0:
+        return mx.zeros((*experts.shape, int(k_dim)), dtype=x.dtype)
+    x_flat = mx.contiguous(x.reshape(-1, k_dim))
+    metal_disabled = os.environ.get("FAST_SILICON_DISABLE_MOE_QMV_METAL", "0") == "1"
+
+    n_q4 = int(gu_w_q4.shape[0]) if gu_w_q4 is not None else 0
+    n_q3 = int(gu_w_q3.shape[0]) if gu_w_q3 is not None else 0
+    total_experts = n_q4 + n_q3
+    n_hot_i = int(n_hot)
+
+    if n_hot_i <= 0 or gu_w_q4 is None or n_q4 == 0:
+        if (
+            gu_w_q3 is None
+            or gu_s_q3 is None
+            or gu_b_q3 is None
+            or dn_w_q3 is None
+            or dn_s_q3 is None
+            or dn_b_q3 is None
+        ):
+            raise ValueError("Q3 weight/scale/bias tensors are required when n_hot <= 0")
+        if (
+            not metal_disabled
+            and supports_moe_qmv_metal(
+                bits=3,
+                group_size=64,
+                k_dim=k_dim,
+                n_dim=2 * interm_dim,
+                m_tasks=m_tasks,
+                dtype=x_flat.dtype,
+            )
+            and supports_moe_qmv_metal(
+                bits=3,
+                group_size=64,
+                k_dim=interm_dim,
+                n_dim=k_dim,
+                m_tasks=m_tasks,
+                dtype=x_flat.dtype,
+            )
+        ):
+            return moe_qmv_uniform_switch_glu(
+                x,
+                gu_w_q3,
+                gu_s_q3,
+                gu_b_q3,
+                dn_w_q3,
+                dn_s_q3,
+                dn_b_q3,
+                experts,
+                bits=3,
+                k_dim=k_dim,
+                interm_dim=interm_dim,
+                act=act_norm,
+            )
+        return _switch_glu_mixed_prefill_fallback(
+            x_flat,
+            None,
+            (gu_w_q3, gu_s_q3, gu_b_q3),
+            None,
+            (dn_w_q3, dn_s_q3, dn_b_q3),
+            experts,
+            n_hot=0,
+            num_experts=n_q3,
+            k_dim=k_dim,
+            interm_dim=interm_dim,
+            act_norm=act_norm,
+        )
+
+    if n_hot_i >= total_experts or gu_w_q3 is None or n_q3 == 0:
+        if (
+            gu_w_q4 is None
+            or gu_s_q4 is None
+            or gu_b_q4 is None
+            or dn_w_q4 is None
+            or dn_s_q4 is None
+            or dn_b_q4 is None
+        ):
+            raise ValueError("Q4 weight/scale/bias tensors are required when n_hot >= total_experts")
+        if (
+            not metal_disabled
+            and supports_moe_qmv_metal(
+                bits=4,
+                group_size=64,
+                k_dim=k_dim,
+                n_dim=2 * interm_dim,
+                m_tasks=m_tasks,
+                dtype=x_flat.dtype,
+            )
+            and supports_moe_qmv_metal(
+                bits=4,
+                group_size=64,
+                k_dim=interm_dim,
+                n_dim=k_dim,
+                m_tasks=m_tasks,
+                dtype=x_flat.dtype,
+            )
+        ):
+            return moe_qmv_uniform_switch_glu(
+                x,
+                gu_w_q4,
+                gu_s_q4,
+                gu_b_q4,
+                dn_w_q4,
+                dn_s_q4,
+                dn_b_q4,
+                experts,
+                bits=4,
+                k_dim=k_dim,
+                interm_dim=interm_dim,
+                act=act_norm,
+            )
+        return _switch_glu_mixed_prefill_fallback(
+            x_flat,
+            (gu_w_q4, gu_s_q4, gu_b_q4),
+            None,
+            (dn_w_q4, dn_s_q4, dn_b_q4),
+            None,
+            experts,
+            n_hot=n_q4,
+            num_experts=n_q4,
+            k_dim=k_dim,
+            interm_dim=interm_dim,
+            act_norm=act_norm,
+        )
+
+    if (
+        gu_s_q4 is None
+        or gu_b_q4 is None
+        or gu_s_q3 is None
+        or gu_b_q3 is None
+        or dn_w_q4 is None
+        or dn_s_q4 is None
+        or dn_b_q4 is None
+        or dn_w_q3 is None
+        or dn_s_q3 is None
+        or dn_b_q3 is None
+    ):
+        raise ValueError("Both Q4 and Q3 weight/scale/bias tensors are required for mixed-bit dispatch")
+    if n_q4 < n_hot_i or int(dn_w_q4.shape[0]) < n_hot_i:
+        raise ValueError(
+            f"Q4 expert count ({n_q4}, {int(dn_w_q4.shape[0])}) must be >= n_hot ({n_hot_i})"
+        )
+
+    if (
+        not metal_disabled
+        and supports_moe_qmv_metal(
+            bits=(4, 3),
+            group_size=64,
+            k_dim=k_dim,
+            n_dim=2 * interm_dim,
+            m_tasks=m_tasks,
+            dtype=x_flat.dtype,
+        )
+        and supports_moe_qmv_metal(
+            bits=(4, 3),
+            group_size=64,
+            k_dim=interm_dim,
+            n_dim=k_dim,
+            m_tasks=m_tasks,
+            dtype=x_flat.dtype,
+        )
+    ):
+        n_hot_buf = _n_hot_u32_buf(n_hot_i)
+        if m_tasks <= DEFAULT_MOE_QMV_FUSED_MAX_M:
+            gu_kern = _build_mixed_gate_up_act_kernel(
+                k_dim, interm_dim, act=act_norm, pairs_per_sg=2, num_sgs=2, lhs_div=top_k
+            )
+            i_tiles = interm_dim // 4
+            mid = gu_kern(
+                inputs=[x_flat, gu_w_q4, gu_s_q4, gu_b_q4, gu_w_q3, gu_s_q3, gu_b_q3, eid_u32, n_hot_buf],
+                grid=(i_tiles * 64, m_tasks, 1),
+                threadgroup=(64, 1, 1),
+                output_shapes=[(m_tasks, interm_dim)],
+                output_dtypes=[mx.bfloat16],
+            )[0]
+        else:
+            gu_kern = _build_mixed_qmv_kernel(
+                k_dim, 2 * interm_dim, rows_per_sg=4, num_sgs=2, lhs_div=top_k
+            )
+            n_tiles = (2 * interm_dim) // 8
+            gu = gu_kern(
+                inputs=[x_flat, gu_w_q4, gu_s_q4, gu_b_q4, gu_w_q3, gu_s_q3, gu_b_q3, eid_u32, n_hot_buf],
+                grid=(n_tiles * 64, m_tasks, 1),
+                threadgroup=(64, 1, 1),
+                output_shapes=[(m_tasks, 2 * interm_dim)],
+                output_dtypes=[mx.bfloat16],
+            )[0]
+            g, u = mx.split(gu, 2, axis=-1)
+            mid = _apply_glu_act(g, u, act_norm)
+
+        dn_kern = _build_mixed_qmv_kernel(
+            interm_dim, k_dim, rows_per_sg=8, num_sgs=4, lhs_div=1
+        )
+        dn_tiles = k_dim // 32
+        down = dn_kern(
+            inputs=[mid, dn_w_q4, dn_s_q4, dn_b_q4, dn_w_q3, dn_s_q3, dn_b_q3, eid_u32, n_hot_buf],
+            grid=(dn_tiles * 128, m_tasks, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(m_tasks, k_dim)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
+        return down.reshape(*experts.shape, k_dim)
+
+    return _switch_glu_mixed_prefill_fallback(
+        x_flat,
+        (gu_w_q4, gu_s_q4, gu_b_q4),
+        (gu_w_q3, gu_s_q3, gu_b_q3),
+        (dn_w_q4, dn_s_q4, dn_b_q4),
+        (dn_w_q3, dn_s_q3, dn_b_q3),
+        experts,
+        n_hot=n_hot_i,
+        num_experts=total_experts,
+        k_dim=k_dim,
+        interm_dim=interm_dim,
+        act_norm=act_norm,
+    )
 
 
 def gather_qmm_mixed_prefill(
