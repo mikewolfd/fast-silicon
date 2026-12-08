@@ -60,7 +60,8 @@ from .calibration import (
 HygieneStatus = Literal["usable", "unusable_ocr"]
 RoutingMode = Literal["locked_singleton", "union_schema", "oos_review"]
 DecisionStatus = Literal["ok", "oos", "unusable_ocr"]
-CovarianceMode = Literal["auto", "diag", "full", "none"]
+CovarianceMode = Literal["auto", "oas_woodbury", "diag", "full", "none"]
+ScoringMetric = Literal["auto", "cosine", "mahalanobis"]
 OosPolicy = Literal["target_far", "youden", "macro_f1", "f1", "in_scope_quantile"]
 
 _MOJIBAKE_RE = re.compile(
@@ -555,6 +556,278 @@ def _select_oos_threshold(
     return fit_oos_threshold(s, y, metric="youden", fallback_threshold=0.5)
 
 
+def compute_oas_shrinkage_from_traces(
+    tr_s: float,
+    tr_s2: float,
+    dim: int,
+    dof: int,
+) -> float:
+    """Compute parameter-free Chen et al. (2010) Eq. (23) OAS shrinkage coefficient in FP64.
+
+    For sample covariance ``S = (1 / dof) R^T R`` with ``dim`` dimensions and ``dof`` effective
+    degrees of freedom, ``tr(S) = tr(R R^T) / dof`` and ``tr(S^2) = ||R R^T||_F^2 / dof^2`` are
+    algebraically identical whether formed from the ``n x n`` Gram matrix ``R R^T`` or the
+    ``D x D`` covariance matrix ``S``.
+    """
+    d = int(dim)
+    nu = int(dof)
+    if d < 1:
+        raise ValueError(f"dim must be >= 1, got {dim!r}")
+    if nu < 1:
+        raise ValueError(f"dof must be >= 1, got {dof!r}")
+    ts = float(tr_s)
+    ts2 = float(tr_s2)
+    if not (math.isfinite(ts) and math.isfinite(ts2)):
+        raise ValueError(f"tr_s and tr_s2 must be finite, got tr_s={tr_s!r}, tr_s2={tr_s2!r}")
+    if d <= 1 or ts <= 0.0:
+        return 1.0
+    p = float(d)
+    denom_inner = ts2 - (ts * ts) / p
+    if denom_inner <= 1e-30 * max(ts2, 1.0):
+        return 1.0
+    num = (1.0 - 2.0 / p) * ts2 + ts * ts
+    den = (float(nu) + 1.0 - 2.0 / p) * denom_inner
+    if den <= 0.0:
+        return 1.0
+    return float(min(1.0, max(0.0, num / den)))
+
+
+@dataclass(frozen=True)
+class OasPrecisionModel:
+    """Exact FP64 Oracle Approximating Shrinkage (OAS) precision operator.
+
+    When ``mode == "oas_woodbury"`` (``n < D``), stores ``woodbury_factor`` ``M`` of shape
+    ``[n, D]`` satisfying the exact Sherman-Morrison-Woodbury identity:
+    ``Sigma_OAS^{-1} = inv_alpha * I_D - M^T M``, where ``Sigma_OAS = alpha * I_D + beta * R^T R``,
+    ``alpha = rho * mu``, ``beta = (1 - rho) / dof``, and ``M = sqrt(beta / alpha) * L_A^{-1} R``
+    with ``L_A L_A^T = alpha * I_n + beta * R R^T``.
+    """
+
+    mode: Literal["oas_woodbury", "oas_dense", "isotropic"]
+    dim: int
+    n_samples: int
+    dof: int
+    rho: float
+    mu: float
+    alpha: float
+    inv_alpha: float
+    woodbury_factor: np.ndarray | None = None
+    precision_matrix: np.ndarray | None = None
+
+    def apply(self, x: np.ndarray) -> np.ndarray:
+        """Apply exact FP64 ``Sigma_OAS^{-1}`` to rows of ``x`` (`[D]` or `[B, D]`)."""
+        arr = np.asarray(x, dtype=np.float64)
+        squeeze = arr.ndim == 1
+        if squeeze:
+            arr = arr[None, :]
+        if arr.ndim != 2 or int(arr.shape[1]) != self.dim:
+            raise ValueError(f"Expected shape [B, {self.dim}] or [{self.dim}], got {arr.shape}")
+        if self.mode == "oas_dense" and self.precision_matrix is not None:
+            out = arr @ self.precision_matrix
+        elif self.mode == "oas_woodbury" and self.woodbury_factor is not None and self.woodbury_factor.shape[0] > 0:
+            xm = arr @ self.woodbury_factor.T
+            out = self.inv_alpha * arr - xm @ self.woodbury_factor
+        else:
+            out = self.inv_alpha * arr
+        return out[0] if squeeze else out
+
+    def mahalanobis_d2(self, queries: np.ndarray, centers: np.ndarray) -> np.ndarray:
+        """Compute exact FP64 squared Mahalanobis distances ``[B, K]`` to ``centers``."""
+        q64 = np.asarray(queries, dtype=np.float64)
+        c64 = np.asarray(centers, dtype=np.float64)
+        if q64.ndim == 1:
+            q64 = q64[None, :]
+        if c64.ndim == 1:
+            c64 = c64[None, :]
+        if q64.ndim != 2 or c64.ndim != 2 or q64.shape[1] != self.dim or c64.shape[1] != self.dim:
+            raise ValueError(f"Expected 2D arrays with width {self.dim}, got {q64.shape} and {c64.shape}")
+
+        if self.mode == "oas_dense" and self.precision_matrix is not None:
+            qp = q64 @ self.precision_matrix
+            cp = c64 @ self.precision_matrix
+            qq = np.sum(qp * q64, axis=1, keepdims=True)
+            cc = np.sum(cp * c64, axis=1, keepdims=True).T
+            return np.maximum(0.0, qq + cc - 2.0 * (qp @ c64.T))
+
+        q_norm2 = np.sum(q64 * q64, axis=1, keepdims=True)
+        c_norm2 = np.sum(c64 * c64, axis=1, keepdims=True).T
+        qc = q64 @ c64.T
+        if self.mode == "oas_woodbury" and self.woodbury_factor is not None and self.woodbury_factor.shape[0] > 0:
+            qm = q64 @ self.woodbury_factor.T
+            cm = c64 @ self.woodbury_factor.T
+            q_w = self.inv_alpha * q_norm2 - np.sum(qm * qm, axis=1, keepdims=True)
+            c_w = self.inv_alpha * c_norm2 - np.sum(cm * cm, axis=1, keepdims=True).T
+            cross = self.inv_alpha * qc - qm @ cm.T
+            return np.maximum(0.0, q_w + c_w - 2.0 * cross)
+
+        return np.maximum(0.0, self.inv_alpha * (q_norm2 + c_norm2 - 2.0 * qc))
+
+    def to_dense_precision(self) -> np.ndarray:
+        """Materialize exact FP64 dense ``[D, D]`` precision matrix ``Sigma_OAS^{-1}``."""
+        if self.mode == "oas_dense" and self.precision_matrix is not None:
+            return self.precision_matrix.copy()
+        prec = self.inv_alpha * np.eye(self.dim, dtype=np.float64)
+        if self.mode == "oas_woodbury" and self.woodbury_factor is not None and self.woodbury_factor.shape[0] > 0:
+            prec = prec - (self.woodbury_factor.T @ self.woodbury_factor)
+            prec = 0.5 * (prec + prec.T)
+        return prec
+
+    def precision_nbytes(self, dtype: Any = np.float32) -> int:
+        """Return byte footprint of stored precision parameters under ``dtype``."""
+        itemsize = int(np.dtype(dtype).itemsize)
+        if self.mode == "oas_dense" and self.precision_matrix is not None:
+            return int(self.dim * self.dim * itemsize)
+        if self.mode == "oas_woodbury" and self.woodbury_factor is not None:
+            return int(self.woodbury_factor.size * itemsize)
+        return 0
+
+
+def fit_oas_precision_fp64(
+    residuals: np.ndarray,
+    dof: int,
+    *,
+    force_mode: Literal["auto", "woodbury", "dense"] = "auto",
+    eps_floor: float = 1e-12,
+) -> OasPrecisionModel:
+    """Fit exact parameter-free FP64 OAS precision via ``O(n^2 D)`` Gram+Woodbury or dense Cholesky.
+
+    - ``force_mode="auto"`` chooses Gram+Woodbury whenever ``n < D`` and dense Cholesky when ``n >= D``.
+    - Both paths compute identical ``tr(S)``, ``tr(S^2)``, ``rho_OAS``, and ``Sigma_OAS^{-1}``.
+    """
+    if force_mode not in ("auto", "woodbury", "dense"):
+        raise ValueError(f"Unsupported force_mode={force_mode!r}")
+    r64 = np.asarray(residuals, dtype=np.float64)
+    if r64.ndim != 2 or int(r64.shape[1]) < 1:
+        raise ValueError(f"Expected 2D residuals [n, D] with D >= 1, got shape {r64.shape}")
+    if not bool(np.all(np.isfinite(r64))):
+        raise ValueError("residuals contain NaN or Inf")
+    n, d = int(r64.shape[0]), int(r64.shape[1])
+    nu = max(1, int(dof))
+    floor = max(1e-30, float(eps_floor))
+
+    if n == 0:
+        return OasPrecisionModel(
+            mode="isotropic",
+            dim=d,
+            n_samples=0,
+            dof=nu,
+            rho=1.0,
+            mu=0.0,
+            alpha=1.0,
+            inv_alpha=1.0,
+            woodbury_factor=np.zeros((0, d), dtype=np.float64),
+            precision_matrix=(np.eye(d, dtype=np.float64) if force_mode == "dense" else None),
+        )
+
+    use_woodbury = (n < d) if force_mode == "auto" else (force_mode == "woodbury")
+
+    if use_woodbury:
+        gram = r64 @ r64.T
+        gram = 0.5 * (gram + gram.T)
+        tr_s = float(np.trace(gram)) / float(nu)
+        tr_s2 = float(np.sum(gram * gram)) / float(nu * nu)
+        mu = tr_s / float(d)
+        rho = compute_oas_shrinkage_from_traces(tr_s, tr_s2, d, nu)
+        alpha = rho * mu
+        if alpha <= floor:
+            eff_alpha = 1.0 if mu <= floor else max(alpha, floor)
+            return OasPrecisionModel(
+                mode="isotropic",
+                dim=d,
+                n_samples=n,
+                dof=nu,
+                rho=1.0,
+                mu=mu,
+                alpha=eff_alpha,
+                inv_alpha=1.0 / eff_alpha,
+                woodbury_factor=np.zeros((0, d), dtype=np.float64),
+            )
+        beta = (1.0 - rho) / float(nu)
+        if beta <= 1e-30:
+            return OasPrecisionModel(
+                mode="isotropic",
+                dim=d,
+                n_samples=n,
+                dof=nu,
+                rho=rho,
+                mu=mu,
+                alpha=alpha,
+                inv_alpha=1.0 / alpha,
+                woodbury_factor=np.zeros((0, d), dtype=np.float64),
+            )
+        a_mat = beta * gram
+        a_mat[np.diag_indices(n)] += alpha
+        a_mat = 0.5 * (a_mat + a_mat.T)
+        l_a = np.linalg.cholesky(a_mat)
+        inv_l = np.linalg.inv(l_a)
+        inv_l *= math.sqrt(beta / alpha)
+        m_mat = inv_l @ r64
+        return OasPrecisionModel(
+            mode="oas_woodbury",
+            dim=d,
+            n_samples=n,
+            dof=nu,
+            rho=rho,
+            mu=mu,
+            alpha=alpha,
+            inv_alpha=1.0 / alpha,
+            woodbury_factor=np.ascontiguousarray(m_mat, dtype=np.float64),
+        )
+
+    s_mat = (r64.T @ r64) / float(nu)
+    s_mat = 0.5 * (s_mat + s_mat.T)
+    tr_s = float(np.trace(s_mat))
+    tr_s2 = float(np.sum(s_mat * s_mat))
+    mu = tr_s / float(d)
+    rho = compute_oas_shrinkage_from_traces(tr_s, tr_s2, d, nu)
+    alpha = rho * mu
+    if alpha <= floor:
+        eff_alpha = 1.0 if mu <= floor else max(alpha, floor)
+        inv_a = 1.0 / eff_alpha
+        return OasPrecisionModel(
+            mode="oas_dense" if force_mode == "dense" else "isotropic",
+            dim=d,
+            n_samples=n,
+            dof=nu,
+            rho=1.0,
+            mu=mu,
+            alpha=eff_alpha,
+            inv_alpha=inv_a,
+            woodbury_factor=(None if force_mode == "dense" else np.zeros((0, d), dtype=np.float64)),
+            precision_matrix=(inv_a * np.eye(d, dtype=np.float64) if force_mode == "dense" else None),
+        )
+    if (1.0 - rho) <= 1e-30:
+        inv_a = 1.0 / alpha
+        return OasPrecisionModel(
+            mode="oas_dense" if force_mode == "dense" else "isotropic",
+            dim=d,
+            n_samples=n,
+            dof=nu,
+            rho=rho,
+            mu=mu,
+            alpha=alpha,
+            inv_alpha=inv_a,
+            woodbury_factor=(None if force_mode == "dense" else np.zeros((0, d), dtype=np.float64)),
+            precision_matrix=(inv_a * np.eye(d, dtype=np.float64) if force_mode == "dense" else None),
+        )
+    sigma = (1.0 - rho) * s_mat
+    sigma[np.diag_indices(d)] += alpha
+    sigma = 0.5 * (sigma + sigma.T)
+    prec = np.linalg.inv(sigma)
+    prec = 0.5 * (prec + prec.T)
+    return OasPrecisionModel(
+        mode="oas_dense",
+        dim=d,
+        n_samples=n,
+        dof=nu,
+        rho=rho,
+        mu=mu,
+        alpha=alpha,
+        inv_alpha=1.0 / alpha,
+        precision_matrix=np.ascontiguousarray(prec, dtype=np.float64),
+    )
+
+
 class FewShotPrototypeRouter:
     """Few-shot 512d MRL INT8 prototype router with multi-signal OOS gate and CROQ union schemas.
 
@@ -569,6 +842,7 @@ class FewShotPrototypeRouter:
         mrl_dim: int | None = 512,
         use_int8: bool = True,
         covariance_mode: CovarianceMode = "auto",
+        scoring_metric: ScoringMetric = "auto",
         cov_shrinkage: float = 0.15,
         energy_temperature: float | None = None,
         croq_alpha: float = 0.05,
@@ -592,8 +866,10 @@ class FewShotPrototypeRouter:
     ) -> None:
         if mrl_dim is not None and int(mrl_dim) <= 0:
             raise ValueError(f"mrl_dim must be positive or None, got {mrl_dim!r}")
-        if covariance_mode not in ("auto", "diag", "full", "none"):
+        if covariance_mode not in ("auto", "oas_woodbury", "diag", "full", "none"):
             raise ValueError(f"Unsupported covariance_mode={covariance_mode!r}")
+        if scoring_metric not in ("auto", "cosine", "mahalanobis"):
+            raise ValueError(f"Unsupported scoring_metric={scoring_metric!r}")
         if not (0.0 <= float(cov_shrinkage) <= 1.0):
             raise ValueError(f"cov_shrinkage must lie in [0, 1], got {cov_shrinkage!r}")
         if int(max_union_k) < 1:
@@ -623,6 +899,7 @@ class FewShotPrototypeRouter:
         self.mrl_dim = int(mrl_dim) if mrl_dim is not None else None
         self.use_int8 = bool(use_int8)
         self.covariance_mode: CovarianceMode = covariance_mode
+        self.scoring_metric: ScoringMetric = scoring_metric
         self.cov_shrinkage = float(cov_shrinkage)
         self.energy_temperature = float(energy_temperature) if energy_temperature is not None else None
         self.croq_alpha = float(croq_alpha)
@@ -653,7 +930,14 @@ class FewShotPrototypeRouter:
         self.centroids_i8_: np.ndarray | None = None
         self.centroid_scales_f16_: np.ndarray | None = None
         self._eff_centroids_: np.ndarray | None = None
+        self._mahal_centroids_: np.ndarray | None = None
         self.resolved_cov_mode_: str = "none"
+        self.resolved_scoring_metric_: Literal["cosine", "mahalanobis"] = "cosine"
+        self.oas_rho_: float | None = None
+        self.oas_alpha_: float | None = None
+        self.woodbury_inv_alpha_: float | None = None
+        self.woodbury_factor_: np.ndarray | None = None
+        self._woodbury_cm_: np.ndarray | None = None
         self.precision_diag_: np.ndarray | None = None
         self.precision_matrix_: np.ndarray | None = None
         self._prec_centroids_: np.ndarray | None = None
@@ -790,12 +1074,15 @@ class FewShotPrototypeRouter:
 
         y_idx = np.array([self._label_to_idx[lbl] for lbl in lbl_in], dtype=np.int64)
         raw_centroids = np.zeros((n_cls, self.dim_), dtype=np.float32)
+        sup_means = np.zeros((n_cls, self.dim_), dtype=np.float64)
+        mean_centroids = np.zeros((n_cls, self.dim_), dtype=np.float32)
         counts = np.zeros(n_cls, dtype=np.int64)
         for ci, lbl in enumerate(unique_labels):
             cls_vecs = sup_in[y_idx == ci]
             counts[ci] = int(cls_vecs.shape[0])
             sum_v = np.sum(cls_vecs, axis=0, dtype=np.float64)
             denom = float(cls_vecs.shape[0])
+            sup_means[ci] = sum_v / max(1e-12, denom)
             if label_name_embeddings is not None and lbl in label_name_embeddings:
                 nm_v = truncate_and_normalize(
                     np.asarray(label_name_embeddings[lbl], dtype=np.float32).reshape(1, -1),
@@ -805,6 +1092,7 @@ class FewShotPrototypeRouter:
                 sum_v = sum_v + w_nm * nm_v.astype(np.float64)
                 denom += w_nm
             mean_v = (sum_v / max(1e-12, denom)).astype(np.float32)
+            mean_centroids[ci] = mean_v
             raw_centroids[ci] = truncate_and_normalize(mean_v, self.dim_)
 
         self.centroids_f32_ = raw_centroids
@@ -814,7 +1102,21 @@ class FewShotPrototypeRouter:
         self._eff_centroids_ = dequantize_int8_symmetric(q_i8, q_sc) if self.use_int8 else raw_centroids
 
         # Pooled shrunk Mahalanobis precision over centered support residuals.
-        self._fit_covariance(sup_in, y_idx, counts)
+        self._fit_covariance(
+            sup_in,
+            y_idx,
+            counts,
+            sup_means=sup_means,
+            mean_centroids=mean_centroids,
+        )
+        if self.scoring_metric == "cosine":
+            self.resolved_scoring_metric_ = "cosine"
+        elif self.scoring_metric == "mahalanobis":
+            self.resolved_scoring_metric_ = "mahalanobis" if self.resolved_cov_mode_ != "none" else "cosine"
+        else:
+            self.resolved_scoring_metric_ = (
+                "mahalanobis" if self.resolved_cov_mode_ in ("oas_woodbury", "oas_dense") else "cosine"
+            )
 
         # Initialize default CROQ router with a sensible neutral quantile prior to dev calibration.
         self.croq_router_ = ConformalGrammarRouter(
@@ -840,6 +1142,10 @@ class FewShotPrototypeRouter:
             "dim": self.dim_,
             "raw_dim": self.raw_dim_,
             "resolved_cov_mode": self.resolved_cov_mode_,
+            "resolved_scoring_metric": self.resolved_scoring_metric_,
+            "oas_rho": self.oas_rho_,
+            "oas_alpha": self.oas_alpha_,
+            "precision_nbytes": self.precision_nbytes(),
         }
 
         if dev_embeddings is not None or dev_texts is not None:
@@ -864,12 +1170,36 @@ class FewShotPrototypeRouter:
 
         return self
 
-    def _fit_covariance(self, sup_in: np.ndarray, y_idx: np.ndarray, counts: np.ndarray) -> None:
+    def precision_nbytes(self) -> int:
+        """Return memory footprint in bytes of the active precision representation."""
+        if self.resolved_cov_mode_ == "oas_woodbury" and self.woodbury_factor_ is not None:
+            return int(self.woodbury_factor_.nbytes)
+        if self.resolved_cov_mode_ in ("full", "oas_dense") and self.precision_matrix_ is not None:
+            return int(self.precision_matrix_.nbytes)
+        if self.resolved_cov_mode_ == "diag" and self.precision_diag_ is not None:
+            return int(self.precision_diag_.nbytes)
+        return 0
+
+    def _fit_covariance(
+        self,
+        sup_in: np.ndarray,
+        y_idx: np.ndarray,
+        counts: np.ndarray,
+        *,
+        sup_means: np.ndarray | None = None,
+        mean_centroids: np.ndarray | None = None,
+    ) -> None:
         assert self._eff_centroids_ is not None
         self.precision_diag_ = None
         self.precision_matrix_ = None
         self._prec_centroids_ = None
         self._centroid_weighted_norms_ = None
+        self.oas_rho_ = None
+        self.oas_alpha_ = None
+        self.woodbury_inv_alpha_ = None
+        self.woodbury_factor_ = None
+        self._woodbury_cm_ = None
+        self._mahal_centroids_ = None
 
         if self.covariance_mode == "none":
             self.resolved_cov_mode_ = "none"
@@ -881,13 +1211,69 @@ class FewShotPrototypeRouter:
             return
 
         keep_mask = np.isin(y_idx, multi_classes)
-        res = (sup_in[keep_mask] - self._eff_centroids_[y_idx[keep_mask]]).astype(np.float64)
-        n_res = int(res.shape[0])
+        n_res = int(np.sum(keep_mask))
         dof = max(1, n_res - len(multi_classes))
 
         eff_mode = self.covariance_mode
         if eff_mode == "auto":
-            eff_mode = "full" if n_res >= max(64, 2 * self.dim_) else "diag"
+            eff_mode = "oas_woodbury"
+
+        if eff_mode == "oas_woodbury":
+            # Center residuals around exact within-class arithmetic means (zero radial sphere bias)
+            # and compute exact parameter-free OAS via O(n^2 D) Gram+Woodbury for n < D or dense
+            # FP64 Cholesky when n >= D.
+            if sup_means is not None:
+                res_oas = sup_in[keep_mask].astype(np.float64) - sup_means[y_idx[keep_mask]]
+            else:
+                res_oas = (sup_in[keep_mask] - self._eff_centroids_[y_idx[keep_mask]]).astype(np.float64)
+            mahal_c = (
+                np.ascontiguousarray(mean_centroids, dtype=np.float32)
+                if mean_centroids is not None
+                else self._eff_centroids_
+            )
+            mahal_c64 = mahal_c.astype(np.float64)
+            try:
+                oas = fit_oas_precision_fp64(res_oas, dof, force_mode="auto")
+            except np.linalg.LinAlgError:
+                oas = None
+
+            if oas is not None:
+                self.oas_rho_ = float(oas.rho)
+                self.oas_alpha_ = float(oas.alpha)
+                self.woodbury_inv_alpha_ = float(oas.inv_alpha)
+                self._mahal_centroids_ = mahal_c
+
+                if oas.mode in ("oas_woodbury", "isotropic"):
+                    m32 = (
+                        np.ascontiguousarray(oas.woodbury_factor, dtype=np.float32)
+                        if oas.woodbury_factor is not None
+                        else np.zeros((0, self.dim_), dtype=np.float32)
+                    )
+                    self.woodbury_factor_ = m32
+                    if m32.shape[0] > 0:
+                        cm64 = mahal_c64 @ m32.astype(np.float64).T
+                        self._woodbury_cm_ = np.ascontiguousarray(cm64, dtype=np.float64)
+                        c_norms64 = oas.inv_alpha * np.sum(mahal_c64 * mahal_c64, axis=1) - np.sum(cm64 * cm64, axis=1)
+                    else:
+                        self._woodbury_cm_ = np.zeros((mahal_c.shape[0], 0), dtype=np.float64)
+                        c_norms64 = oas.inv_alpha * np.sum(mahal_c64 * mahal_c64, axis=1)
+                    self._centroid_weighted_norms_ = np.maximum(0.0, c_norms64).astype(np.float64)
+                    self.resolved_cov_mode_ = "oas_woodbury"
+                    return
+
+                assert oas.precision_matrix is not None
+                prec_f32 = np.ascontiguousarray(oas.precision_matrix, dtype=np.float32)
+                self.precision_matrix_ = prec_f32
+                prec_c64 = mahal_c64 @ oas.precision_matrix
+                self._prec_centroids_ = np.ascontiguousarray(prec_c64, dtype=np.float32)
+                self._centroid_weighted_norms_ = np.maximum(
+                    0.0, np.sum(prec_c64 * mahal_c64, axis=1)
+                ).astype(np.float64)
+                self.resolved_cov_mode_ = "oas_dense"
+                return
+            eff_mode = "diag"
+
+        res = (sup_in[keep_mask] - self._eff_centroids_[y_idx[keep_mask]]).astype(np.float64)
 
         if eff_mode == "full":
             cov = (res.T @ res) / float(dof)
@@ -919,11 +1305,11 @@ class FewShotPrototypeRouter:
         ).astype(np.float32)
         self.resolved_cov_mode_ = "diag"
 
-    def _compute_cos_and_mahal(
+    def _compute_cos_mahal_and_d2(
         self,
         q_trunc: np.ndarray,
         cand_idx: np.ndarray | None = None,
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         assert self._eff_centroids_ is not None
         assert self.centroids_i8_ is not None and self.centroid_scales_f16_ is not None
 
@@ -931,14 +1317,18 @@ class FewShotPrototypeRouter:
             c_i8 = self.centroids_i8_
             c_sc = self.centroid_scales_f16_
             c_eff = self._eff_centroids_
+            c_mahal = self._mahal_centroids_ if self._mahal_centroids_ is not None else c_eff
             c_norms = self._centroid_weighted_norms_
             p_cent = self._prec_centroids_
+            w_cm = self._woodbury_cm_
         else:
             c_i8 = self.centroids_i8_[cand_idx]
             c_sc = self.centroid_scales_f16_[cand_idx]
             c_eff = self._eff_centroids_[cand_idx]
+            c_mahal = self._mahal_centroids_[cand_idx] if self._mahal_centroids_ is not None else c_eff
             c_norms = self._centroid_weighted_norms_[cand_idx] if self._centroid_weighted_norms_ is not None else None
             p_cent = self._prec_centroids_[cand_idx] if self._prec_centroids_ is not None else None
+            w_cm = self._woodbury_cm_[cand_idx] if self._woodbury_cm_ is not None else None
 
         if self.use_int8:
             q_i8, q_sc = quantize_int8_symmetric(q_trunc)
@@ -946,49 +1336,112 @@ class FewShotPrototypeRouter:
         else:
             cos_sims = np.ascontiguousarray(q_trunc @ c_eff.T, dtype=np.float32)
 
-        if self.resolved_cov_mode_ == "full" and self.precision_matrix_ is not None and p_cent is not None and c_norms is not None:
+        if (
+            self.resolved_cov_mode_ == "oas_woodbury"
+            and self.woodbury_factor_ is not None
+            and self.woodbury_inv_alpha_ is not None
+            and w_cm is not None
+            and c_norms is not None
+        ):
+            inv_a = float(self.woodbury_inv_alpha_)
+            q64 = q_trunc.astype(np.float64)
+            c64 = c_mahal.astype(np.float64)
+            q_norm2 = np.sum(q64 * q64, axis=1, keepdims=True)
+            qc = q64 @ c64.T
+            if self.woodbury_factor_.shape[0] > 0:
+                qm = (q_trunc @ self.woodbury_factor_.T).astype(np.float64)
+                q_w = inv_a * q_norm2 - np.sum(qm * qm, axis=1, keepdims=True)
+                cross = inv_a * qc - qm @ w_cm.T
+            else:
+                q_w = inv_a * q_norm2
+                cross = inv_a * qc
+            d2 = np.maximum(0.0, q_w + c_norms[None, :] - 2.0 * cross)
+            mahal = np.sqrt(np.min(d2, axis=1)).astype(np.float64)
+        elif (
+            self.resolved_cov_mode_ == "oas_dense"
+            and self.precision_matrix_ is not None
+            and p_cent is not None
+            and c_norms is not None
+        ):
+            q64 = q_trunc.astype(np.float64)
+            qp = (q_trunc @ self.precision_matrix_).astype(np.float64)
+            qq = np.sum(qp * q64, axis=1, keepdims=True)
+            d2 = np.maximum(0.0, qq + c_norms[None, :] - 2.0 * (q64 @ p_cent.astype(np.float64).T))
+            mahal = np.sqrt(np.min(d2, axis=1)).astype(np.float64)
+        elif self.resolved_cov_mode_ == "full" and self.precision_matrix_ is not None and p_cent is not None and c_norms is not None:
             qp = q_trunc @ self.precision_matrix_
             qq = np.sum(qp * q_trunc, axis=1, keepdims=True)
-            d2 = qq + c_norms[None, :] - 2.0 * (q_trunc @ p_cent.T)
-            mahal = np.sqrt(np.maximum(0.0, np.min(d2, axis=1))).astype(np.float64)
+            d2 = np.maximum(0.0, (qq + c_norms[None, :] - 2.0 * (q_trunc @ p_cent.T)).astype(np.float64))
+            mahal = np.sqrt(np.min(d2, axis=1)).astype(np.float64)
         elif self.resolved_cov_mode_ == "diag" and self.precision_diag_ is not None and c_norms is not None:
             qp = q_trunc * self.precision_diag_[None, :]
             qq = np.sum(qp * q_trunc, axis=1, keepdims=True)
-            d2 = qq + c_norms[None, :] - 2.0 * (qp @ c_eff.T)
-            mahal = np.sqrt(np.maximum(0.0, np.min(d2, axis=1))).astype(np.float64)
+            d2 = np.maximum(0.0, (qq + c_norms[None, :] - 2.0 * (qp @ c_eff.T)).astype(np.float64))
+            mahal = np.sqrt(np.min(d2, axis=1)).astype(np.float64)
         else:
-            max_c = np.max(cos_sims, axis=1).astype(np.float64)
-            mahal = np.sqrt(np.maximum(0.0, 2.0 - 2.0 * max_c))
+            d2 = np.maximum(0.0, 2.0 - 2.0 * cos_sims.astype(np.float64))
+            mahal = np.sqrt(np.min(d2, axis=1)).astype(np.float64)
 
+        return cos_sims, mahal, d2
+
+    def _compute_cos_and_mahal(
+        self,
+        q_trunc: np.ndarray,
+        cand_idx: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        cos_sims, mahal, _ = self._compute_cos_mahal_and_d2(q_trunc, cand_idx=cand_idx)
         return cos_sims, mahal
+
+    def _class_logits_from_scores(self, cos_sims: np.ndarray, d2: np.ndarray) -> np.ndarray:
+        """Return classification logits on the cosine scale (`[-1, 1]` at the isotropic limit)."""
+        if self.resolved_scoring_metric_ != "mahalanobis":
+            return cos_sims.astype(np.float64, copy=False)
+        if self.resolved_cov_mode_ in ("oas_woodbury", "oas_dense") and self.oas_alpha_ is not None:
+            scale = 0.5 * float(self.oas_alpha_)
+        elif self.resolved_cov_mode_ == "diag" and self.precision_diag_ is not None:
+            mean_prec = max(1e-6, float(np.mean(self.precision_diag_)))
+            scale = 0.5 / mean_prec
+        elif self.resolved_cov_mode_ == "full" and self.precision_matrix_ is not None:
+            mean_prec = max(1e-6, float(np.trace(self.precision_matrix_)) / float(max(1, self.dim_)))
+            scale = 0.5 / mean_prec
+        else:
+            scale = 0.5
+        return 1.0 - scale * d2
 
     @staticmethod
     def _extract_raw_signals(
         cos_sims: np.ndarray,
         mahal: np.ndarray,
         energy_temp: float,
+        *,
+        class_logits: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         n, c_dim = cos_sims.shape
-        sims64 = cos_sims.astype(np.float64, copy=False)
-        top1_idx = np.argmax(sims64, axis=1)
+        cos64 = cos_sims.astype(np.float64, copy=False)
+        logits64 = cos64 if class_logits is None else class_logits.astype(np.float64, copy=False)
+        top1_idx = np.argmax(logits64, axis=1)
         row_ar = np.arange(n, dtype=np.int64)
-        max_cos = sims64[row_ar, top1_idx]
+        max_cos = np.max(cos64, axis=1)
+        max_logit = logits64[row_ar, top1_idx]
         if c_dim >= 2:
-            part = np.partition(sims64, c_dim - 2, axis=1)
-            second_cos = part[:, -2]
-            margin = max_cos - second_cos
+            part = np.partition(logits64, c_dim - 2, axis=1)
+            second_logit = part[:, -2]
+            margin = max_logit - second_logit
         else:
             margin = np.zeros(n, dtype=np.float64)
         inv_t = 1.0 / max(1e-4, float(energy_temp))
-        scaled = sims64 * inv_t
-        m_s = max_cos[:, None] * inv_t
-        energy = max_cos + float(energy_temp) * np.log(np.sum(np.exp(scaled - m_s), axis=1))
+        scaled = logits64 * inv_t
+        m_s = max_logit[:, None] * inv_t
+        energy = max_logit + float(energy_temp) * np.log(np.sum(np.exp(scaled - m_s), axis=1))
         return max_cos, margin, energy, mahal, top1_idx
 
     def _init_default_oos_stats(self, vecs_trunc: np.ndarray) -> None:
-        cos_s, mahal = self._compute_cos_and_mahal(vecs_trunc)
+        cos_s, mahal, d2 = self._compute_cos_mahal_and_d2(vecs_trunc)
+        class_logits = self._class_logits_from_scores(cos_s, d2)
         self._eff_energy_temp_ = float(self.energy_temperature) if self.energy_temperature is not None else 0.08
-        max_c, margin, energy, mahal, _ = self._extract_raw_signals(cos_s, mahal, self._eff_energy_temp_)
+        max_c, margin, energy, mahal, _ = self._extract_raw_signals(
+            cos_s, mahal, self._eff_energy_temp_, class_logits=class_logits
+        )
         feats = np.stack([max_c, margin, energy, -mahal], axis=1)
         self.oos_feat_mean_ = np.mean(feats, axis=0)
         self.oos_feat_std_ = np.maximum(np.std(feats, axis=0), 1e-3)
@@ -1038,7 +1491,8 @@ class FewShotPrototypeRouter:
 
         dev_trunc = self._prepare_vectors(usable_raw)
         dev_lbls = [str(dev_labels[i]) for i in usable_idx]
-        cos_sims, mahal = self._compute_cos_and_mahal(dev_trunc)
+        cos_sims, mahal, d2 = self._compute_cos_mahal_and_d2(dev_trunc)
+        class_logits = self._class_logits_from_scores(cos_sims, d2)
 
         in_positions = [i for i, lbl in enumerate(dev_lbls) if lbl != self.oos_label and lbl in self._label_to_idx]
         oos_positions = [i for i, lbl in enumerate(dev_lbls) if lbl == self.oos_label]
@@ -1047,7 +1501,7 @@ class FewShotPrototypeRouter:
             raise KeyError(f"Unknown dev label(s) not in fitted classes: {unknown_labels[:5]}")
 
         if in_positions:
-            in_sims = cos_sims[in_positions].astype(np.float64)
+            in_sims = class_logits[in_positions].astype(np.float64)
             in_y = np.array([self._label_to_idx[dev_lbls[i]] for i in in_positions], dtype=np.int64)
             if len(self.labels_) >= 2 and in_sims.shape[0] >= 2:
                 self.temperature_ = fit_multiclass_temperature(
@@ -1065,7 +1519,7 @@ class FewShotPrototypeRouter:
         )
 
         max_c, margin, energy, mahal, _ = self._extract_raw_signals(
-            cos_sims, mahal, self._eff_energy_temp_
+            cos_sims, mahal, self._eff_energy_temp_, class_logits=class_logits
         )
         feats = np.stack([max_c, margin, energy, -mahal], axis=1)
 
@@ -1117,7 +1571,7 @@ class FewShotPrototypeRouter:
         eff_mode = self.croq_score_mode if croq_score_mode is None else croq_score_mode
         eff_max_k = self.max_union_k if max_union_k is None else int(max_union_k)
         if in_positions:
-            in_sims = cos_sims[in_positions].astype(np.float64)
+            in_sims = class_logits[in_positions].astype(np.float64)
             in_y = np.array([self._label_to_idx[dev_lbls[i]] for i in in_positions], dtype=np.int64)
             cls_counts = np.bincount(in_y, minlength=len(self.labels_))
             if len(self.labels_) >= 2 and in_sims.shape[0] >= 20 and int(np.min(cls_counts)) >= 2:
@@ -1230,9 +1684,10 @@ class FewShotPrototypeRouter:
         else:
             cnt_cands = Counter()
 
-        cos_sims, mahal = self._compute_cos_and_mahal(q_trunc, cand_idx=cand_idx)
+        cos_sims, mahal, d2 = self._compute_cos_mahal_and_d2(q_trunc, cand_idx=cand_idx)
+        class_logits = self._class_logits_from_scores(cos_sims, d2)
         max_c, margin, energy, mahal, top1_local_idx = self._extract_raw_signals(
-            cos_sims, mahal, self._eff_energy_temp_
+            cos_sims, mahal, self._eff_energy_temp_, class_logits=class_logits
         )
         feats = np.stack([max_c, margin, energy, -mahal], axis=1)
         oos_prob = self._compute_oos_prob(feats)
@@ -1246,12 +1701,14 @@ class FewShotPrototypeRouter:
                     is_oos[i] = True
 
         if len(eff_labels) >= 2:
-            probs = apply_multiclass_temperature(cos_sims.astype(np.float64), self.temperature_, from_probs=False)
+            probs = apply_multiclass_temperature(class_logits, self.temperature_, from_probs=False)
         else:
             probs = np.ones((int(q_trunc.shape[0]), 1), dtype=np.float64)
 
         return {
             "cos_sims": cos_sims,
+            "class_logits": class_logits,
+            "mahalanobis_d2": d2,
             "probs": probs,
             "labels": eff_labels,
             "max_cosine": max_c,
@@ -1548,9 +2005,13 @@ __all__ = [
     "FewShotPrototypeRouter",
     "HygieneResult",
     "HygieneStatus",
+    "OasPrecisionModel",
     "OosPolicy",
     "RoutingDecision",
     "RoutingMode",
+    "ScoringMetric",
     "check_text_hygiene",
+    "compute_oas_shrinkage_from_traces",
+    "fit_oas_precision_fp64",
     "route_with_croq",
 ]

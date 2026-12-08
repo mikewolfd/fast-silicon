@@ -26,6 +26,8 @@ AntiForgettingMode = Literal["none", "proud_clamped", "nullspace_lora", "mol_pro
 VALID_ANTI_FORGETTING_MODES: frozenset[str] = frozenset(
     {"none", "proud_clamped", "nullspace_lora", "mol_proud_clamped"}
 )
+ProudShrinkageMode = Literal["fixed", "oas"]
+VALID_PROUD_SHRINKAGE_MODES: frozenset[str] = frozenset({"fixed", "oas"})
 
 DEFAULT_PROUD_GAMMA: float = 0.01
 DEFAULT_PROUD_LAMBDA: float = 0.01
@@ -44,11 +46,14 @@ __all__ = [
     "MAX_DEFAULT_PROUD_DIM",
     "MolDisagreementClampedAdapter",
     "NullspaceProjectedLoRAAdapter",
+    "ProudShrinkageMode",
     "StationaryProudClampedAdapter",
     "TABLE_S24_MAX_ERR",
     "VALID_ANTI_FORGETTING_MODES",
+    "VALID_PROUD_SHRINKAGE_MODES",
     "apply_residual_norm_clamp",
     "compute_nullspace_projector_fp64",
+    "compute_oas_shrinkage_fp64",
     "compute_proud_basis_fp64",
     "evaluate_subspace_whitened_capture_fp64",
     "project_lora_a_nullspace_np",
@@ -65,6 +70,7 @@ class CleanAnchorCovarianceCollector:
             raise ValueError(f"d_in must be positive, got {d_in}")
         self.d_in: int = dim
         self._accum: np.ndarray = np.zeros((dim, dim), dtype=np.float64)
+        self._mean_accum: np.ndarray = np.zeros(dim, dtype=np.float64)
         self.num_sequences: int = 0
         self.num_tokens: int = 0
 
@@ -93,6 +99,7 @@ class CleanAnchorCovarianceCollector:
             if t_len == 0:
                 continue
             self._accum += (seq.T @ seq) / float(t_len)
+            self._mean_accum += np.mean(seq, axis=0)
             self.num_sequences += 1
             self.num_tokens += t_len
 
@@ -103,8 +110,23 @@ class CleanAnchorCovarianceCollector:
         cov = self._accum / float(self.num_sequences)
         return 0.5 * (cov + cov.T)
 
+    def mean_activation(self) -> np.ndarray:
+        """Return per-sequence averaged FP64 activation mean `[d_in]`."""
+        if self.num_sequences == 0:
+            raise RuntimeError("CleanAnchorCovarianceCollector received zero valid sequences")
+        return (self._mean_accum / float(self.num_sequences)).copy()
+
+    def finalize_centered(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return `(C_centered, mean_vec)` removing the rank-1 mean outer product in FP64."""
+        c_clean = self.finalize()
+        mean_vec = self.mean_activation()
+        c_cent = c_clean - np.outer(mean_vec, mean_vec)
+        c_cent = 0.5 * (c_cent + c_cent.T)
+        return c_cent, mean_vec
+
     def reset(self) -> None:
         self._accum.fill(0.0)
+        self._mean_accum.fill(0.0)
         self.num_sequences = 0
         self.num_tokens = 0
 
@@ -161,19 +183,80 @@ def compute_nullspace_projector_fp64(
     }
 
 
+def compute_oas_shrinkage_fp64(
+    c_matrix: np.ndarray,
+    n_samples: int,
+) -> dict[str, float]:
+    """Compute parameter-free Chen et al. (2010) Eq. (23) OAS shrinkage for a symmetric FP64 matrix."""
+    if isinstance(n_samples, bool) or int(n_samples) < 1:
+        raise ValueError(f"n_samples must be an integer >= 1, got {n_samples!r}")
+    c64 = np.asarray(c_matrix, dtype=np.float64)
+    if c64.ndim != 2 or c64.shape[0] != c64.shape[1] or c64.shape[0] < 1:
+        raise ValueError(f"c_matrix must be square [d, d] with d >= 1, got {c64.shape}")
+    if not bool(np.all(np.isfinite(c64))):
+        raise ValueError("c_matrix must be finite")
+    c64 = 0.5 * (c64 + c64.T)
+    d = int(c64.shape[0])
+    n = float(int(n_samples))
+    tr_c = float(np.trace(c64))
+    tr_c2 = float(np.sum(c64 * c64))
+    s0 = tr_c / float(d)
+    r_eff = (tr_c * tr_c) / max(tr_c2, 1e-30) if tr_c > 0.0 else 0.0
+    if d <= 1 or tr_c <= 0.0:
+        rho_oas = 1.0
+    else:
+        p = float(d)
+        denom_inner = tr_c2 - (tr_c * tr_c) / p
+        if denom_inner <= 1e-30 * max(tr_c2, 1.0):
+            rho_oas = 1.0
+        else:
+            num = (1.0 - 2.0 / p) * tr_c2 + tr_c * tr_c
+            den = (n + 1.0 - 2.0 / p) * denom_inner
+            rho_oas = 1.0 if den <= 0.0 else float(min(1.0, max(0.0, num / den)))
+    return {
+        "rho_oas": rho_oas,
+        "s0": s0,
+        "effective_rank": r_eff,
+        "trace": tr_c,
+        "trace_sq": tr_c2,
+    }
+
+
 def compute_proud_basis_fp64(
     c_clean: np.ndarray,
     g_preview: np.ndarray,
     *,
     rank: int,
     gamma: float = DEFAULT_PROUD_GAMMA,
+    shrinkage_mode: ProudShrinkageMode = "fixed",
+    n_samples: int | None = None,
+    min_oas_rho: float = 0.0,
     max_isometry_err: float = TABLE_S24_MAX_ERR,
     max_dim: int = MAX_DEFAULT_PROUD_DIM,
     allow_large_dim: bool = False,
 ) -> dict[str, Any]:
-    """Exact `arXiv:2611.34078` Algorithm 1 + mandatory Table S24 `<= 5e-4` verification in CPU FP64."""
-    if float(gamma) <= 0.0:
-        raise ValueError(f"gamma must be > 0, got {gamma}")
+    """Exact `arXiv:2611.34078` Algorithm 1 + mandatory Table S24 `<= 5e-4` verification in CPU FP64.
+
+    Supports two whitening regularization modes:
+      - ``shrinkage_mode="fixed"`` (default, backwards-compatible): ``M = C_clean + (gamma * s0) I``.
+      - ``shrinkage_mode="oas"`` (parameter-free Chen et al. 2010 OAS, ``fs-ciex``):
+        ``M = (1 - rho_OAS) * C_clean + (rho_OAS * s0) I`` using ``n_samples`` independent
+        calibration units (e.g. ``collector.num_sequences``), preserving ``tr(M) == tr(C_clean)``
+        and curbing small-sample ``||L^{-T}||_2`` whitening blowup while composing cleanly with
+        ``StationaryProudClampedAdapter``'s mandatory ``0.15x`` RMS clamp.
+    """
+    if shrinkage_mode not in VALID_PROUD_SHRINKAGE_MODES:
+        raise ValueError(
+            f"Unsupported shrinkage_mode={shrinkage_mode!r}; choose from {sorted(VALID_PROUD_SHRINKAGE_MODES)}"
+        )
+    if shrinkage_mode == "fixed":
+        if float(gamma) <= 0.0:
+            raise ValueError(f"gamma must be > 0, got {gamma}")
+    else:
+        if n_samples is None or isinstance(n_samples, bool) or int(n_samples) < 1:
+            raise ValueError(f"n_samples must be an integer >= 1 when shrinkage_mode='oas', got {n_samples!r}")
+        if not (0.0 <= float(min_oas_rho) <= 1.0):
+            raise ValueError(f"min_oas_rho must lie in [0, 1], got {min_oas_rho!r}")
     c64 = np.asarray(c_clean, dtype=np.float64)
     g64 = np.asarray(g_preview, dtype=np.float64)
     if g64.ndim != 2:
@@ -191,9 +274,23 @@ def compute_proud_basis_fp64(
 
     c64 = 0.5 * (c64 + c64.T)
     r = max(1, min(int(rank), min(m_out, d_in)))
-    s0 = float(np.trace(c64)) / float(d_in)
-    rho = max(float(gamma) * s0, 1e-8)
-    m_mat = c64 + rho * np.eye(d_in, dtype=np.float64)
+    tr_c = float(np.trace(c64))
+    tr_c2 = float(np.sum(c64 * c64))
+    s0 = tr_c / float(d_in)
+    r_eff = (tr_c * tr_c) / max(tr_c2, 1e-30) if tr_c > 0.0 else 0.0
+
+    oas_rho: float | None = None
+    eff_n_samples: int | None = None
+    if shrinkage_mode == "oas":
+        assert n_samples is not None
+        eff_n_samples = int(n_samples)
+        oas_info = compute_oas_shrinkage_fp64(c64, eff_n_samples)
+        oas_rho = max(oas_info["rho_oas"], float(min_oas_rho))
+        rho = max(oas_rho * s0, 1e-8)
+        m_mat = (1.0 - oas_rho) * c64 + rho * np.eye(d_in, dtype=np.float64)
+    else:
+        rho = max(float(gamma) * s0, 1e-8)
+        m_mat = c64 + rho * np.eye(d_in, dtype=np.float64)
     m_mat = 0.5 * (m_mat + m_mat.T)
 
     l_mat = np.linalg.cholesky(m_mat)
@@ -231,6 +328,10 @@ def compute_proud_basis_fp64(
     return {
         "P": p32,
         "rho": rho,
+        "oas_rho": oas_rho,
+        "shrinkage_mode": shrinkage_mode,
+        "n_samples": eff_n_samples,
+        "effective_rank": r_eff,
         "s0": s0,
         "rank": r,
         "iso_max_err": iso_max_err,
