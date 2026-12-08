@@ -43,6 +43,11 @@ from .decisions import (
     expected_reward_score,
     partition_banking77_clusters,
 )
+from .external_structured import (
+    EXTERNAL_STRUCTURED_ENV_VAR,
+    evaluate_external_structured_eval,
+    load_external_structured_eval,
+)
 from .gov_corpora import (
     extract_born_digital_pdf_page_blocks,
     gpotable_to_html,
@@ -284,6 +289,8 @@ __all__ = [
     "evaluate_clinc_two_stage",
     "evaluate_cord_v2",
     "evaluate_doclaynet_gov",
+    "EXTERNAL_STRUCTURED_ENV_VAR",
+    "evaluate_external_structured_eval",
     "evaluate_fintabnet_otsl",
     "evaluate_instruction_following",
     "evaluate_jsonschemabench_compiler",
@@ -334,6 +341,7 @@ __all__ = [
     "load_clinc_oos",
     "load_cord_v2",
     "load_doclaynet_gov",
+    "load_external_structured_eval",
     "load_extractbench",
     "load_fintabnet_otsl",
     "load_hardest_manifest",

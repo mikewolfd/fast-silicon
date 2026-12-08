@@ -85,8 +85,19 @@ _LOCK_PATH = "/tmp/m4_gpu_validation.lock"
 _OUTCOMES_SCRIPT = _SCRIPTS_DIR / "benchmark_outcomes.py"
 _CAPABILITIES_SCRIPT = _SCRIPTS_DIR / "benchmark_capabilities.py"
 _QWEN4_GATE_SCRIPT = _SCRIPTS_DIR / "bench_qwen4_hw_gate.py"
+_SKYWORK_SCRIPT = _SCRIPTS_DIR / "bench_skywork_ms6.py"
 _QWEN4_RUNG2_MANIFEST = _REPO_ROOT / "configs" / "qwen4-rung2-inputs.json"
 _QWEN4_RUNG2_SUITES: tuple[str, ...] = ("mtp", "gdn", "cot")
+_LLM_PACKAGES: frozenset[str] = frozenset({
+    "fast-gemma4",
+    "fast-qwen3",
+    "fast-gpt-oss",
+    "fast-qwen4",
+    "public-gemma4",
+    "public-qwen3.5",
+    "public-gpt-oss",
+    "public-qwen4",
+})
 
 _VISION_PACKAGES: tuple[str, ...] = (
     "fast-gemma4-vision",
@@ -116,8 +127,20 @@ _PACKAGE_DEFAULT_EXTRA_FLAGS: dict[str, dict[str, str]] = {
         "public-gpt-oss": "--categories 4",
         "public-qwen4": "--categories 4",
     },
+    "long-context": {
+        "fast-pplx": "--pplx-doc-pooling maxsim_1024",
+        "fast-gemma4": "--categories 6",
+        "fast-qwen3": "--categories 6",
+        "fast-gpt-oss": "--categories 6",
+        "fast-qwen4": "--categories 6",
+        "public-gemma4": "--categories 6",
+        "public-qwen3.5": "--categories 6",
+        "public-gpt-oss": "--categories 6",
+        "public-qwen4": "--categories 6",
+    },
     "ocr-hard-fast": {},
     "ocr-hard-full": {},
+    "gov-ocr": {},
 }
 
 _STOCK_MLX_PAIR_FILTERS: tuple[tuple[str, str | None, str], ...] = (
@@ -331,16 +354,20 @@ def _resolve_plan(
         raw_profile = "text-2m"
     elif getattr(args, "medium_2m", False):
         raw_profile = "medium-2m"
+    elif getattr(args, "long_context", False):
+        raw_profile = "long-context"
     elif getattr(args, "ocr_hard_fast", False):
         raw_profile = "ocr-hard-fast"
     elif getattr(args, "ocr_hard_full", False):
         raw_profile = "ocr-hard-full"
+    elif getattr(args, "gov_ocr", False):
+        raw_profile = "gov-ocr"
     elif getattr(args, "qwen4_hard", False):
         raw_profile = "qwen4-hard"
     else:
         raw_profile = str(args.profile)
 
-    if raw_profile in ("text-2m", "medium-2m", "ocr-hard-fast", "ocr-hard-full"):
+    if raw_profile in ("text-2m", "medium-2m", "long-context", "ocr-hard-fast", "ocr-hard-full", "gov-ocr"):
         manifest_profile = raw_profile
     else:
         manifest_profile = "standard"
@@ -348,21 +375,40 @@ def _resolve_plan(
 
     stock_mlx_only = bool(getattr(args, "stock_mlx_only", False))
     stock_mlx_baseline = bool(getattr(args, "stock_mlx_baseline", False)) or stock_mlx_only
+    ext_eval_path = getattr(args, "external_structured_eval", None)
+    ext_only = bool(getattr(args, "external_only", False)) and bool(ext_eval_path)
 
-    is_ocr_only = raw_profile in ("ocr-hard-fast", "ocr-hard-full")
+    is_ocr_only = raw_profile in ("ocr-hard-fast", "ocr-hard-full", "gov-ocr")
     is_qwen4_only = raw_profile == "qwen4-hard"
+    is_lc_only = raw_profile == "long-context"
     include_cpu_vpack = (
         (not bool(args.skip_cpu_vpack))
         and (not is_ocr_only)
         and (not is_qwen4_only)
+        and (not is_lc_only)
         and (not stock_mlx_only)
+        and (not ext_only)
     )
-    include_vision = bool(args.include_vision or raw_profile == "full")
-    include_caps = bool(args.include_capabilities or raw_profile == "full") and (not stock_mlx_only)
-    include_qwen4_gate = bool(args.include_qwen4_gate or raw_profile in ("full", "qwen4-hard")) and (not stock_mlx_only)
+    include_vision = bool(args.include_vision or raw_profile == "full") and (not ext_only)
+    include_caps = bool(args.include_capabilities or raw_profile == "full") and (not stock_mlx_only) and (not ext_only)
+    include_qwen4_gate = bool(args.include_qwen4_gate or raw_profile in ("full", "qwen4-hard")) and (not stock_mlx_only) and (not ext_only)
     include_qwen4_rung2 = bool(
         getattr(args, "include_qwen4_rung2", False) or raw_profile in ("standard", "full", "qwen4-hard")
-    ) and (not stock_mlx_only)
+    ) and (not stock_mlx_only) and (not ext_only)
+    include_long_context = (
+        bool(getattr(args, "include_long_context", False))
+        or raw_profile in ("standard", "text-2m", "long-context", "qwen4-hard", "full")
+    ) and (not bool(getattr(args, "skip_long_context", False))) and (not ext_only)
+    include_kie = bool(getattr(args, "include_kie", False) or raw_profile in ("gov-ocr", "full")) and (not ext_only)
+    include_tier2 = (
+        bool(getattr(args, "include_tier2", False))
+        or raw_profile in ("standard", "full")
+    ) and (not bool(getattr(args, "skip_tier2", False))) and (not ext_only)
+    include_genrm = (
+        bool(getattr(args, "include_genrm", False))
+        or raw_profile in ("standard", "full")
+    ) and (not bool(getattr(args, "skip_genrm", False))) and (not stock_mlx_only) and (not ext_only)
+    include_skywork = bool(getattr(args, "include_skywork", False)) and (not stock_mlx_only) and (not ext_only)
 
     if getattr(args, "only_cpu", False):
         pkgs: list[str] = []
@@ -371,6 +417,11 @@ def _resolve_plan(
         include_caps = False
         include_qwen4_gate = False
         include_qwen4_rung2 = False
+        include_long_context = False
+        include_kie = False
+        include_tier2 = False
+        include_genrm = False
+        include_skywork = False
         stock_mlx_baseline = False
         stock_mlx_only = False
     elif args.packages:
@@ -379,12 +430,12 @@ def _resolve_plan(
         include_cpu_vpack = False
         for tok in raw_toks:
             if tok in ("cpu-vpack", "fast-shared-cpu"):
-                include_cpu_vpack = not stock_mlx_only
+                include_cpu_vpack = (not stock_mlx_only) and (not ext_only)
             elif tok == "all":
                 for p in prof_obj["packages"]:
                     if p not in pkgs:
                         pkgs.append(p)
-                include_cpu_vpack = (not bool(args.skip_cpu_vpack)) and (not stock_mlx_only)
+                include_cpu_vpack = (not bool(args.skip_cpu_vpack)) and (not stock_mlx_only) and (not ext_only)
             elif tok == "vision":
                 for vp in _VISION_PACKAGES:
                     if vp not in pkgs:
@@ -394,6 +445,10 @@ def _resolve_plan(
                     pkgs.append(tok)
         if "fast-qwen4" not in pkgs and not getattr(args, "include_qwen4_rung2", False):
             include_qwen4_rung2 = False
+        if "fast-decision-models" not in pkgs and not getattr(args, "include_genrm", False):
+            include_genrm = False
+    elif ext_only:
+        pkgs = [p for p in ("fast-gemma4", "fast-qwen3", "fast-gpt-oss", "fast-qwen4") if p in prof_obj["packages"] or True]
     elif is_qwen4_only:
         pkgs = ["fast-qwen4"]
     else:
@@ -402,6 +457,8 @@ def _resolve_plan(
             for vp in _VISION_PACKAGES:
                 if vp not in pkgs:
                     pkgs.append(vp)
+        if "fast-decision-models" not in pkgs and not getattr(args, "include_genrm", False):
+            include_genrm = False
 
     if args.skip_heavy or (0 < host_mem_gb < 23.0 and not args.packages and not is_qwen4_only):
         pkgs = [p for p in pkgs if p not in HEAVY_PACKAGES]
@@ -463,7 +520,7 @@ def _resolve_plan(
     )
     slice_flag = (
         manifest_profile
-        if manifest_profile in ("text-2m", "medium-2m", "ocr-hard-fast", "ocr-hard-full")
+        if manifest_profile in ("text-2m", "medium-2m", "long-context", "ocr-hard-fast", "ocr-hard-full", "gov-ocr")
         else "hardest"
     )
 
@@ -489,11 +546,18 @@ def _resolve_plan(
         "stock_mlx_baseline": stock_mlx_baseline,
         "stock_mlx_only": stock_mlx_only,
         "include_public_baselines": bool(args.include_public_baselines) and (not stock_mlx_only),
+        "include_long_context": include_long_context,
+        "include_kie": include_kie,
+        "include_tier2": include_tier2,
+        "include_genrm": include_genrm,
+        "include_skywork": include_skywork,
+        "external_structured_eval": str(ext_eval_path) if ext_eval_path else None,
+        "external_only": ext_only,
         "qwen4_rung2_suites": qwen4_rung2_suites,
         "capability_suites": cap_suites,
         "include_qwen4_gate": include_qwen4_gate,
         "dataset_item_counts": ds_counts,
-        "needs_gpu": bool(outcome_pkgs_final or qwen4_rung2_suites or cap_suites or include_qwen4_gate),
+        "needs_gpu": bool(outcome_pkgs_final or include_genrm or include_skywork or qwen4_rung2_suites or cap_suites or include_qwen4_gate),
     }
 
 
@@ -884,19 +948,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--profile",
-        choices=("standard", "text-2m", "medium-2m", "ocr-hard-fast", "ocr-hard-full", "qwen4-hard", "full"),
+        choices=("standard", "text-2m", "medium-2m", "long-context", "ocr-hard-fast", "ocr-hard-full", "gov-ocr", "qwen4-hard", "full"),
         default="standard",
-        help="standard (all 9 pkgs + 25p ocr-hard-fast + qwen4 Rung-2 + CPU/vpack), text-2m (all 7 text models incl. fast-qwen4 Cat3+4, no decisions/OCR), medium-2m (~2 min mixed Easy/Medium/Hard across all 9 pkgs), ocr-hard-fast (25p), ocr-hard-full (100p), qwen4-hard, or full",
+        help="standard (all 9 pkgs + long-context + Tier-2 + GenRM + 25p ocr-hard-fast + qwen4 Rung-2 + CPU/vpack), text-2m, medium-2m, long-context, ocr-hard-fast, ocr-hard-full, gov-ocr, qwen4-hard, or full",
     )
     p.add_argument(
         "--text-2m",
         action="store_true",
-        help="Shorthand for --profile text-2m (high accuracy/min text-only models incl. fast-qwen4, no decisions/OCR)",
+        help="Shorthand for --profile text-2m (high accuracy/min text-only models incl. fast-qwen4 & long-context, no decisions/OCR)",
     )
     p.add_argument(
         "--medium-2m",
         action="store_true",
         help="Shorthand for --profile medium-2m (~2 min mixed Easy/Medium/Hard across all 9 packages + CPU/vpack)",
+    )
+    p.add_argument(
+        "--long-context",
+        action="store_true",
+        help="Shorthand for --profile long-context (LongEmbed passkey+2wikimqa + cross-LLM 8K/16K NoLiMa+MQAR)",
     )
     p.add_argument(
         "--ocr-hard-fast",
@@ -909,9 +978,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="Shorthand for --profile ocr-hard-full (full 100-page decontaminated ocr_hard_slice_v2)",
     )
     p.add_argument(
+        "--gov-ocr",
+        action="store_true",
+        help="Shorthand for --profile gov-ocr (public U.S. Gov OCR, Layout & KIE: us_gov_ocr, PureDocBench, DocLayNet-Gov, VRDU, CORD-v2)",
+    )
+    p.add_argument(
         "--qwen4-hard",
         action="store_true",
-        help="Shorthand for --profile qwen4-hard (fast-qwen4 Cat3+4 + Rung-2 mtp/gdn/cot + HW gate)",
+        help="Shorthand for --profile qwen4-hard (fast-qwen4 Cat3+4+6 + Rung-2 mtp/gdn/cot + HW gate)",
+    )
+    p.add_argument("--include-long-context", action="store_true", help="Include cross-LLM 8K/16K NoLiMa+MQAR (Cat 6)")
+    p.add_argument("--skip-long-context", action="store_true", help="Skip cross-LLM 8K/16K NoLiMa+MQAR (Cat 6)")
+    p.add_argument("--include-kie", action="store_true", help="Include OCR-9 KIE + Gov layout suites (cord_v2, vrdu_*, doclaynet_gov) on OCR runs")
+    p.add_argument("--include-tier2", action="store_true", help="Include pinned Tier-2 datasets (banking77, cached ifeval/livebench)")
+    p.add_argument("--skip-tier2", action="store_true", help="Skip Tier-2 datasets in standard/full")
+    p.add_argument("--include-genrm", action="store_true", help="Also run fast-decision-models GenRMScorer on pinned Cat 2 slice")
+    p.add_argument("--skip-genrm", action="store_true", help="Skip GenRMScorer leg in standard/full")
+    p.add_argument("--include-skywork", action="store_true", help="Also run bench_skywork_ms6.py preference benchmark when staged")
+    p.add_argument(
+        "--external-structured-eval",
+        default=None,
+        help="Optional local structured-extraction JSONL path (or 'env' to read FAST_SILICON_EXTERNAL_EVAL_JSONL) run on every selected LLM + stock MLX baseline",
+    )
+    p.add_argument(
+        "--external-only",
+        action="store_true",
+        help="Run ONLY --external-structured-eval across the selected LLMs (0 Cat 0-6 legs)",
     )
     p.add_argument(
         "--include-qwen4-rung2",
@@ -1133,7 +1225,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                         file=sys.stderr,
                         flush=True,
                     )
-                    ef = _merge_extra_flags(default_extras.get(pkg, ""), args.extra_args or "")
+                    pkg_flags: list[str] = []
+                    base_ef = default_extras.get(pkg, "")
+                    if base_ef:
+                        pkg_flags.append(base_ef)
+                    if pkg in _LLM_PACKAGES:
+                        if plan.get("external_only"):
+                            pkg_flags.append("--categories 7")
+                        elif plan.get("include_long_context") and "--categories 6" not in base_ef:
+                            pkg_flags.append("--include-long-context")
+                        if plan.get("external_structured_eval"):
+                            pkg_flags.append(
+                                f"--external-structured-eval {shlex.quote(str(plan['external_structured_eval']))}"
+                            )
+                    if plan.get("include_tier2") and (pkg in _LLM_PACKAGES or pkg in ("fast-decision-models", "public-laya", "public-kev-0.8b")):
+                        pkg_flags.append("--include-tier2-gauntlet")
+                    if plan.get("include_kie") and pkg in ("fast-ocr", "public-ovis-mlx-vlm") and plan["profile"] != "gov-ocr":
+                        pkg_flags.append("--ocr-suites all")
+                    ef = _merge_extra_flags(" ".join(pkg_flags), args.extra_args or "")
                     eff_slice = (
                         plan["ocr_slice_override"]
                         if (pkg in ("fast-ocr", "public-ovis-mlx-vlm") and plan.get("ocr_slice_override"))
@@ -1148,6 +1257,39 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                     results.extend(recs)
                     _log_live(recs)
+
+                # GenRM decision-judge leg on the pinned Cat 2 slice
+                if plan.get("include_genrm"):
+                    if cooldown > 0.0:
+                        time.sleep(cooldown)
+                    print(
+                        f"[genrm] Running fast-decision-models GenRMScorer ({plan['profile']})...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    genrm_parts = ["--backend genrm"]
+                    if plan.get("include_tier2"):
+                        genrm_parts.append("--include-tier2-gauntlet")
+                    genrm_flags = _merge_extra_flags(" ".join(genrm_parts), args.extra_args or "")
+                    genrm_recs = _run_outcome_package_subprocess(
+                        pkg_name="fast-decision-models",
+                        slice_flag=plan["slice_flag"],
+                        manifest_path=manifest_path,
+                        extra_flags=genrm_flags,
+                        args=args,
+                    )
+                    results.extend(genrm_recs)
+                    _log_live(genrm_recs)
+
+                if plan.get("include_skywork") and _SKYWORK_SCRIPT.exists():
+                    print("[extra] Running Skywork-1.7B MS-6 preference benchmark...", file=sys.stderr, flush=True)
+                    extra_suites.append(
+                        _run_extra_script_leg(
+                            "skywork-ms6",
+                            [str(args.python), str(_SKYWORK_SCRIPT)],
+                            timeout_sec=int(args.timeout_sec),
+                        )
+                    )
 
                 # Qwen4 Rung-2 special suites (mtp, gdn 8K/16K NoLiMa+MQAR, cot) from configs/qwen4-rung2-inputs.json
                 if plan.get("qwen4_rung2_suites") and _QWEN4_RUNG2_MANIFEST.is_file():

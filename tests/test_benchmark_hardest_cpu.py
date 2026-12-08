@@ -86,6 +86,21 @@ def test_pinned_hardest_manifest_integrity_and_nesting() -> None:
         assert set(ocr_fast_ds[sname]["item_ids"]).issubset(set(ocr_full_ds[sname]["item_ids"]))
         assert std_ds[sname]["item_ids"] == ocr_fast_ds[sname]["item_ids"]
 
+    # long-context must include LongEmbed passkey+2wikimqa and 8K/16K NoLiMa+MQAR
+    lc_prof = manifest["profiles"]["long-context"]
+    assert "fast-pplx" in lc_prof["packages"] and "fast-qwen4" in lc_prof["packages"]
+    lc_ds = lc_prof["datasets"]
+    assert "longembed_passkey" in lc_ds and "longembed_2wikimqa" in lc_ds and "llm_long_context" in lc_ds
+    assert len(lc_ds["llm_long_context"]["item_ids"]) >= 12
+    assert "longembed_2wikimqa" in std_ds and "llm_long_context" in std_ds and "banking77" in std_ds
+
+    # gov-ocr must include public U.S. gov OCR, layout & KIE suites
+    gov_prof = manifest["profiles"]["gov-ocr"]
+    assert gov_prof["packages"] == ["fast-ocr"]
+    gov_ds = gov_prof["datasets"]
+    for req_gov in ("us_gov_ocr", "puredocbench_en", "doclaynet_gov", "vrdu_ad_buy", "vrdu_registration", "cord_v2"):
+        assert req_gov in gov_ds and len(gov_ds[req_gov]["item_ids"]) > 0
+
     # medium-2m must cover all 9 packages and intermix easy + medium/hard items
     med_prof = manifest["profiles"]["medium-2m"]
     assert med_prof["difficulty_profile"] == "mixed_easy_medium_hard"
@@ -311,7 +326,35 @@ def test_benchmark_hardest_dry_run_profiles(capsys: pytest.CaptureFixture[str]) 
     p_q4s = json.loads(capsys.readouterr().out)
     assert p_q4s["outcome_packages"] == ["fast-qwen4", "public-qwen4"]
 
-    # 11. benchmark_monorepo.py now includes fast-qwen4 cleanly
+    # 11. --long-context and --gov-ocr profiles + --external-only --stock-mlx-baseline
+    assert bh.main(["--long-context", "--stock-mlx-baseline", "--dry-run"]) == 0
+    p_lc = json.loads(capsys.readouterr().out)
+    assert p_lc["profile"] == "long-context"
+    assert p_lc["include_long_context"] is True
+    assert p_lc["include_cpu_vpack"] is False
+    assert "fast-pplx" in p_lc["outcome_packages"] and "public-pplx" in p_lc["outcome_packages"]
+    assert "fast-qwen4" in p_lc["outcome_packages"] and "public-qwen4" in p_lc["outcome_packages"]
+
+    assert bh.main(["--gov-ocr", "--stock-mlx-baseline", "--dry-run"]) == 0
+    p_gov = json.loads(capsys.readouterr().out)
+    assert p_gov["profile"] == "gov-ocr"
+    assert p_gov["include_kie"] is True
+    assert p_gov["outcome_packages"] == ["fast-ocr", "public-ovis-mlx-vlm"]
+
+    assert bh.main(["--external-structured-eval", "custom.jsonl", "--external-only", "--stock-mlx-baseline", "--dry-run"]) == 0
+    p_ext = json.loads(capsys.readouterr().out)
+    assert p_ext["external_only"] is True
+    assert p_ext["include_cpu_vpack"] is False
+    assert p_ext["include_genrm"] is False
+    assert "fast-qwen3" in p_ext["outcome_packages"] and "public-qwen3.5" in p_ext["outcome_packages"]
+    assert "fast-qwen4" in p_ext["outcome_packages"] and "public-qwen4" in p_ext["outcome_packages"]
+
+    # 12. standard profile enables GenRM, Tier-2, and long-context by default
+    assert p_std["include_genrm"] is True
+    assert p_std["include_tier2"] is True
+    assert p_std["include_long_context"] is True
+
+    # 13. benchmark_monorepo.py now includes fast-qwen4 cleanly
     mono = _load_script("test_mono_qwen4", "benchmark_monorepo.py")
     assert "fast-qwen4" in mono._SPEC_BY_NAME
     mono_ns = mono.build_parser().parse_args([])
@@ -381,6 +424,73 @@ def test_stock_mlx_comparison_and_markdown_rendering(
     out = json.loads(capsys.readouterr().out)
     assert len(out["stock_mlx_comparisons"]) == 1
     assert out["stock_mlx_comparisons"][0]["eot_speedup_x"] == pytest.approx(2.0, rel=0.01)
+
+
+def test_external_structured_eval_loader_and_scorer_cpu(tmp_path: Path) -> None:
+    from fast_shared.outcome_eval import (
+        evaluate_external_structured_eval,
+        load_external_structured_eval,
+    )
+
+    schema = {
+        "type": "object",
+        "required": ["status", "category", "is_bundle", "title"],
+        "properties": {
+            "status": {"type": "string", "enum": ["usable", "blank"]},
+            "category": {"type": "string", "enum": ["report", "letter"]},
+            "is_bundle": {"type": "boolean"},
+            "title": {"type": ["string", "null"]},
+        },
+        "additionalProperties": False,
+    }
+    rows = [
+        {
+            "id": "ext-1",
+            "stratum": "report",
+            "difficulty_tier": "hard",
+            "prompt": "Document: Annual Water Quality Report 2025.",
+            "source_text": "Annual Water Quality Report 2025.",
+            "schema": schema,
+            "gold": {"status": "usable", "category": "report", "is_bundle": False, "title": "Annual Water Quality Report 2025"},
+            "exact_fields": ["status", "category", "is_bundle"],
+            "tuple_fields": ["status", "category", "is_bundle"],
+            "grounding_fields": ["title"],
+            "prior_failure_count": 2,
+        },
+        {
+            "id": "ext-2",
+            "stratum": "letter",
+            "difficulty_tier": "easy",
+            "prompt": "Document: Notice of Public Meeting.",
+            "source_text": "Notice of Public Meeting.",
+            "schema": schema,
+            "gold": {"status": "usable", "category": "letter", "is_bundle": False, "title": "Notice of Public Meeting"},
+            "exact_fields": ["status", "category", "is_bundle"],
+            "tuple_fields": ["status", "category", "is_bundle"],
+            "grounding_fields": ["title"],
+            "prior_failure_count": 0,
+        },
+    ]
+    jsonl_p = tmp_path / "ext_eval.jsonl"
+    jsonl_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    loaded = load_external_structured_eval(jsonl_p)
+    assert len(loaded) == 2
+
+    # Item 1 exact + grounded (1.0); Item 2 wrong category + ungrounded title -> 0 tuple, 2/3 fields, 0 grounding
+    preds = [
+        json.dumps(rows[0]["gold"]),
+        json.dumps({"status": "usable", "category": "report", "is_bundle": False, "title": "Hallucinated Title"}),
+    ]
+    ev = evaluate_external_structured_eval(loaded, preds)
+    assert ev["n_items"] == 2
+    assert ev["valid_schema_rate"] == 1.0
+    assert ev["exact_tuple_acc"] == pytest.approx(0.5)
+    assert ev["grounding_rate"] == pytest.approx(0.5)
+    assert ev["prior_failure_slice"]["n"] == 1
+    assert ev["prior_failure_slice"]["exact_tuple_acc"] == 1.0
+    assert ev["by_difficulty_tier"]["hard"]["score"] == pytest.approx(1.0)
+    assert ev["by_difficulty_tier"]["easy"]["score"] < 0.5
 
 
 def test_benchmark_hardest_only_cpu_real_execution_and_compare(

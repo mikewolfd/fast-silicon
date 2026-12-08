@@ -11,10 +11,10 @@
     "baseline_hybrid_m5": 0.851012
   },
   "empirical_receipt_files_mined": 171,
-  "selection_policy": "Per-model empirical+metadata ranking maximizing accuracy-signal per minute: 1.35*(1-max_pkg_mean) + 1.80*within_pkg_std + 0.45*(1-overall_mean) + frontier_bonus + 0.30*meta with 50% floor cap, batch-knee B=8..16 waves, decontaminated configs/ocr_hard_slice_v2.json for Cat 5 OCR, and a ~2-minute mixed Easy/Medium/Hard interleaved profile (`medium-2m`).",
+  "selection_policy": "Per-model empirical+metadata ranking maximizing accuracy-signal per minute: 1.35*(1-max_pkg_mean) + 1.80*within_pkg_std + 0.45*(1-overall_mean) + frontier_bonus + 0.30*meta with 50% floor cap, batch-knee B=8..16 waves, decontaminated configs/ocr_hard_slice_v2.json for Cat 5 OCR, LongEmbed (passkey + 2wikimqa) & cross-LLM 8K/16K NoLiMa+MQAR long-context, public Gov OCR/KIE, and a ~2-minute mixed Easy/Medium/Hard interleaved profile (`medium-2m`).",
   "profiles": {
     "standard": {
-      "description": "Full-stack hardest gauntlet across all 9 model packages (Cat 1-5 incl. 25-page ocr-hard-fast & full fast-qwen4) + CPU/vpack kernels.",
+      "description": "Full-stack hardest gauntlet across all 9 model packages (Cat 1-6 incl. LongEmbed passkey+2wikimqa, 8K/16K NoLiMa+MQAR, 25p ocr-hard-fast, Banking77, GenRM & full fast-qwen4) + CPU/vpack kernels.",
       "packages": [
         "fast-bge-small",
         "fast-embeddinggemma-2",
@@ -31,6 +31,7 @@
       "ocr_hard_slice_variant": "fast-25p",
       "puredocbench_track": "real",
       "include_longembed_passkey": true,
+      "include_long_context": true,
       "datasets": {
         "NanoSciFact": {
           "query_ids": [
@@ -1418,6 +1419,49 @@
             ]
           }
         },
+        "longembed_2wikimqa": {
+          "query_ids": [
+            "query_0",
+            "query_107",
+            "query_121",
+            "query_133",
+            "query_140",
+            "query_15",
+            "query_155",
+            "query_156"
+          ],
+          "corpus_ids": [
+            "doc_0",
+            "doc_114",
+            "doc_130",
+            "doc_147",
+            "doc_148",
+            "doc_161",
+            "doc_166",
+            "doc_167",
+            "doc_183",
+            "doc_2",
+            "doc_209",
+            "doc_216",
+            "doc_233",
+            "doc_245",
+            "doc_250",
+            "doc_26",
+            "doc_268",
+            "doc_284",
+            "doc_31",
+            "doc_48",
+            "doc_64",
+            "doc_7",
+            "doc_80",
+            "doc_82"
+          ],
+          "stats": {
+            "n_full": 200,
+            "n_selected": 8,
+            "max_gold_chars": 73419
+          }
+        },
         "ragtruth": {
           "item_ids": [
             "9775",
@@ -1666,6 +1710,86 @@
               "emp_mean": 0.0,
               "emp_std": 0.0,
               "meta": "subset=Precise IF,chars=10112"
+            }
+          ]
+        },
+        "banking77": {
+          "item_ids": [
+            "bank77:1797",
+            "bank77:1801",
+            "bank77:192",
+            "bank77:1993",
+            "bank77:203",
+            "bank77:2214",
+            "bank77:829",
+            "bank77:856",
+            "bank77:1958",
+            "bank77:1485",
+            "bank77:2599",
+            "bank77:2306",
+            "bank77:760",
+            "bank77:651",
+            "bank77:2905",
+            "bank77:1075",
+            "bank77:1706",
+            "bank77:1092",
+            "bank77:2100",
+            "bank77:2692",
+            "bank77:1731",
+            "bank77:1638",
+            "bank77:1853",
+            "bank77:1569",
+            "bank77:2972",
+            "bank77:1330",
+            "bank77:148",
+            "bank77:462",
+            "bank77:686",
+            "bank77:904"
+          ],
+          "stats": {
+            "n_full": 1000,
+            "n_selected": 30,
+            "emp_mean_full": null,
+            "emp_mean_selected": null,
+            "emp_strongest_full": null,
+            "emp_strongest_selected": null,
+            "emp_within_std_selected": null
+          },
+          "top_reasons": [
+            {
+              "id": "bank77:1797",
+              "rank_score": 1.0,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "label=Refund_not_showing_up,chars=225"
+            },
+            {
+              "id": "bank77:1801",
+              "rank_score": 1.0,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "label=declined_card_payment,chars=266"
+            },
+            {
+              "id": "bank77:192",
+              "rank_score": 1.0,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "label=extra_charge_on_statement,chars=231"
+            },
+            {
+              "id": "bank77:1993",
+              "rank_score": 1.0,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "label=transaction_charged_twice,chars=241"
+            },
+            {
+              "id": "bank77:203",
+              "rank_score": 1.0,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "label=pending_cash_withdrawal,chars=263"
             }
           ]
         },
@@ -2083,6 +2207,31 @@
             }
           ]
         },
+        "llm_long_context": {
+          "item_ids": [
+            "nolima_8192_00_0401",
+            "nolima_8192_01_0401Inv",
+            "nolima_8192_02_0402",
+            "nolima_8192_03_0402Inv",
+            "nolima_16384_00_0401",
+            "nolima_16384_01_0401Inv",
+            "nolima_16384_02_0402",
+            "nolima_16384_03_0402Inv",
+            "mqar_8192_00",
+            "mqar_8192_01",
+            "mqar_16384_00",
+            "mqar_16384_01"
+          ],
+          "manifest_source": "qwen4-rung2-inputs.json",
+          "stats": {
+            "n_full": 38,
+            "n_selected": 12,
+            "context_lengths": [
+              8192,
+              16384
+            ]
+          }
+        },
         "olmocr_bench": {
           "item_ids": [
             "arxiv_math:arxiv_math/2503.09588_pg25.pdf",
@@ -2238,11 +2387,13 @@
         "vrdu_ad_buy": {
           "item_ids": [
             "717f24ba-51d7-3daa-89bc-d811e5be1f3a.pdf",
-            "f9a59888-b508-9792-d356-1d36de82c212.pdf"
+            "f9a59888-b508-9792-d356-1d36de82c212.pdf",
+            "dbd3ea93-a44a-4c42-df97-c4cfb6e33453.pdf",
+            "5691cccd-228d-fab4-6d9b-bbf8df92a94a.pdf"
           ],
           "stats": {
             "n_full": 20,
-            "n_selected": 2,
+            "n_selected": 4,
             "emp_mean_full": null,
             "emp_mean_selected": null,
             "emp_strongest_full": null,
@@ -2263,17 +2414,33 @@
               "emp_mean": null,
               "emp_std": null,
               "meta": "bucket=rich,gt_bytes=319"
+            },
+            {
+              "id": "dbd3ea93-a44a-4c42-df97-c4cfb6e33453.pdf",
+              "rank_score": 0.1,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "bucket=rich,gt_bytes=300"
+            },
+            {
+              "id": "5691cccd-228d-fab4-6d9b-bbf8df92a94a.pdf",
+              "rank_score": 0.097,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "bucket=rich,gt_bytes=291"
             }
           ]
         },
         "vrdu_registration": {
           "item_ids": [
             "19691101_Italian Government Tourist Board, New York_Amendment_Amendment.pdf",
-            "19671011_Austrian Tourist Office, Inc._Amendment_Amendment.pdf"
+            "19671011_Austrian Tourist Office, Inc._Amendment_Amendment.pdf",
+            "19850701_Squire Patton Boggs, LLP_Amendment_Amendment.pdf",
+            "19730301_Bermuda Tourism Authority_Amendment_Amendment.pdf"
           ],
           "stats": {
             "n_full": 20,
-            "n_selected": 2,
+            "n_selected": 4,
             "emp_mean_full": null,
             "emp_mean_selected": null,
             "emp_strongest_full": null,
@@ -2294,14 +2461,140 @@
               "emp_mean": null,
               "emp_std": null,
               "meta": "bucket=sparse,gt_bytes=215"
+            },
+            {
+              "id": "19850701_Squire Patton Boggs, LLP_Amendment_Amendment.pdf",
+              "rank_score": 0.067,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "bucket=rich,gt_bytes=201"
+            },
+            {
+              "id": "19730301_Bermuda Tourism Authority_Amendment_Amendment.pdf",
+              "rank_score": 0.065333,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "bucket=rich,gt_bytes=196"
+            }
+          ]
+        },
+        "doclaynet_gov": {
+          "item_ids": [
+            "eu_tenders:EN-Lot1 Lot2 Vol1 Sec5 d4l admingrid en.pdf:p0:3010",
+            "faa_regulations:00-80T-80.pdf:p46:3433",
+            "faa_regulations:cug-complete.pdf:p128:3668",
+            "gb_laws:uksi_20210582_en.pdf:p70:3763",
+            "patents_ep:EP3800018A1.pdf:p8:4614",
+            "patents_euv_sensitivity:9423690_AdobeOCR.pdf:p127:4659"
+          ],
+          "stats": {
+            "n_full": 90,
+            "n_selected": 6,
+            "emp_mean_full": null,
+            "emp_mean_selected": null,
+            "emp_strongest_full": null,
+            "emp_strongest_selected": null,
+            "emp_within_std_selected": null
+          },
+          "top_reasons": [
+            {
+              "id": "eu_tenders:EN-Lot1 Lot2 Vol1 Sec5 d4l admingrid en.pdf:p0:3010",
+              "rank_score": 0.562857,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "cat=government_tenders,tables=3,blocks=1"
+            },
+            {
+              "id": "faa_regulations:00-80T-80.pdf:p46:3433",
+              "rank_score": 0.520952,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "cat=laws_and_regulations,tables=2,blocks=12"
+            },
+            {
+              "id": "faa_regulations:cug-complete.pdf:p128:3668",
+              "rank_score": 0.45,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "cat=laws_and_regulations,tables=0,blocks=99"
+            },
+            {
+              "id": "gb_laws:uksi_20210582_en.pdf:p70:3763",
+              "rank_score": 0.424286,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "cat=laws_and_regulations,tables=0,blocks=33"
+            },
+            {
+              "id": "patents_ep:EP3800018A1.pdf:p8:4614",
+              "rank_score": 0.414762,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "cat=patents,tables=1,blocks=18"
+            }
+          ]
+        },
+        "puredocbench_legal_gov": {
+          "item_ids": [
+            "03_legal_gov/01_gov_document/gov_document_024_US_Federal_Register",
+            "03_legal_gov/05_legislation/legislation_008_UK_Companies_Act_Schedule",
+            "03_legal_gov/06_accident_report/accident_report_006_NTSB_Aviation_Report",
+            "03_legal_gov/06_accident_report/accident_report_011_US_DOT_Pipeline_Incident",
+            "03_legal_gov/01_gov_document/gov_document_025_EU_Commission_Decision",
+            "03_legal_gov/05_legislation/legislation_013_US_ADA_Accessibility"
+          ],
+          "stats": {
+            "n_full": 72,
+            "n_selected": 6,
+            "emp_mean_full": null,
+            "emp_mean_selected": null,
+            "emp_strongest_full": null,
+            "emp_strongest_selected": null,
+            "emp_within_std_selected": null
+          },
+          "top_reasons": [
+            {
+              "id": "03_legal_gov/01_gov_document/gov_document_024_US_Federal_Register",
+              "rank_score": 0.86,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "sub=01_gov_document,tables=3,blocks=38"
+            },
+            {
+              "id": "03_legal_gov/05_legislation/legislation_008_UK_Companies_Act_Schedule",
+              "rank_score": 0.79125,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "sub=05_legislation,tables=3,blocks=33"
+            },
+            {
+              "id": "03_legal_gov/06_accident_report/accident_report_006_NTSB_Aviation_Report",
+              "rank_score": 0.79125,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "sub=06_accident_report,tables=3,blocks=33"
+            },
+            {
+              "id": "03_legal_gov/06_accident_report/accident_report_011_US_DOT_Pipeline_Incident",
+              "rank_score": 0.7775,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "sub=06_accident_report,tables=3,blocks=32"
+            },
+            {
+              "id": "03_legal_gov/01_gov_document/gov_document_025_EU_Commission_Decision",
+              "rank_score": 0.775,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "sub=01_gov_document,tables=2,blocks=44"
             }
           ]
         }
       },
-      "manifest_sha256": "dee3916394ccc91f4baad31b3151ef6c881f42d5456d4d6901a0dabe5ed9c760"
+      "manifest_sha256": "0015414bc512027f67a4eab654b2786e534f9d5092cf79180aadfaf116e8d1f9"
     },
     "text-2m": {
-      "description": "High accuracy-per-minute text-only gauntlet sized to Apple Silicon batching waves (Cat 1 encoders + Cat 3/4 LLMs incl. fast-qwen4 + CPU/vpack; NO decisions, NO OCR).",
+      "description": "High accuracy-per-minute text-only gauntlet sized to Apple Silicon batching waves (Cat 1 encoders incl. LongEmbed passkey+2wikimqa + Cat 3/4 LLMs incl. fast-qwen4 + CPU/vpack; NO decisions, NO OCR).",
       "packages": [
         "fast-bge-small",
         "fast-embeddinggemma-2",
@@ -2314,6 +2607,7 @@
       "include_decisions": false,
       "include_ocr": false,
       "include_longembed_passkey": true,
+      "include_long_context": true,
       "datasets": {
         "NanoSciFact": {
           "query_ids": [
@@ -3209,6 +3503,39 @@
             ]
           }
         },
+        "longembed_2wikimqa": {
+          "query_ids": [
+            "query_0",
+            "query_107",
+            "query_121",
+            "query_133",
+            "query_140",
+            "query_15"
+          ],
+          "corpus_ids": [
+            "doc_0",
+            "doc_124",
+            "doc_147",
+            "doc_151",
+            "doc_161",
+            "doc_18",
+            "doc_205",
+            "doc_232",
+            "doc_245",
+            "doc_26",
+            "doc_260",
+            "doc_287",
+            "doc_44",
+            "doc_7",
+            "doc_71",
+            "doc_80"
+          ],
+          "stats": {
+            "n_full": 200,
+            "n_selected": 6,
+            "max_gold_chars": 73419
+          }
+        },
         "ifbench_test": {
           "item_ids": [
             "120",
@@ -3358,9 +3685,30 @@
             "emp_strongest_selected": null,
             "emp_within_std_selected": null
           }
+        },
+        "llm_long_context": {
+          "item_ids": [
+            "nolima_8192_00_0401",
+            "nolima_8192_01_0401Inv",
+            "nolima_16384_00_0401",
+            "nolima_16384_01_0401Inv",
+            "mqar_8192_00",
+            "mqar_8192_01",
+            "mqar_16384_00",
+            "mqar_16384_01"
+          ],
+          "manifest_source": "qwen4-rung2-inputs.json",
+          "stats": {
+            "n_full": 38,
+            "n_selected": 8,
+            "context_lengths": [
+              8192,
+              16384
+            ]
+          }
         }
       },
-      "manifest_sha256": "dc256d0aafe9afa07f03c72d88715590d8568d53da66076e1a5dcf726c754814"
+      "manifest_sha256": "41b633fdaa736bd5c00ed264ee4a65e1d304ee1de6ed535fb8c6f647465086ba"
     },
     "medium-2m": {
       "description": "Compact ~2-minute full-stack mixed-difficulty gauntlet interleaving Easy, Medium, and Hard items across all 9 packages + CPU/vpack.",
@@ -3379,6 +3727,7 @@
       "include_ocr": true,
       "difficulty_profile": "mixed_easy_medium_hard",
       "include_longembed_passkey": true,
+      "include_long_context": false,
       "datasets": {
         "NanoSciFact": {
           "query_ids": [
@@ -3871,6 +4220,31 @@
             }
           }
         },
+        "longembed_2wikimqa": {
+          "query_ids": [
+            "query_10",
+            "query_0"
+          ],
+          "corpus_ids": [
+            "doc_0",
+            "doc_142",
+            "doc_147",
+            "doc_189",
+            "doc_233",
+            "doc_278",
+            "doc_5",
+            "doc_54"
+          ],
+          "stats": {
+            "n_full": 200,
+            "n_selected": 2,
+            "difficulty_mix": {
+              "easy": 1,
+              "medium": 0,
+              "hard": 1
+            }
+          }
+        },
         "ragtruth": {
           "item_ids": [
             "13915",
@@ -3962,6 +4336,36 @@
               "easy": 4,
               "medium": 4,
               "hard": 2
+            }
+          }
+        },
+        "banking77": {
+          "item_ids": [
+            "bank77:364",
+            "bank77:1014",
+            "bank77:1797",
+            "bank77:445",
+            "bank77:1290",
+            "bank77:1801",
+            "bank77:1675",
+            "bank77:137",
+            "bank77:192",
+            "bank77:2154",
+            "bank77:1734",
+            "bank77:1682"
+          ],
+          "stats": {
+            "n_full": 1000,
+            "n_selected": 12,
+            "emp_mean_full": null,
+            "emp_mean_selected": null,
+            "emp_strongest_full": null,
+            "emp_strongest_selected": null,
+            "emp_within_std_selected": null,
+            "difficulty_mix": {
+              "easy": 5,
+              "medium": 4,
+              "hard": 3
             }
           }
         },
@@ -4113,6 +4517,29 @@
             }
           }
         },
+        "llm_long_context": {
+          "item_ids": [
+            "nolima_512_00_0401",
+            "nolima_8192_00_0401",
+            "mqar_8192_00",
+            "nolima_16384_00_0401"
+          ],
+          "manifest_source": "qwen4-rung2-inputs.json",
+          "stats": {
+            "n_full": 38,
+            "n_selected": 4,
+            "context_lengths": [
+              512,
+              8192,
+              16384
+            ],
+            "difficulty_mix": {
+              "easy": 1,
+              "medium": 2,
+              "hard": 1
+            }
+          }
+        },
         "olmocr_bench": {
           "item_ids": [
             "arxiv_math:arxiv_math/2503.05960_pg4.pdf",
@@ -4232,9 +4659,176 @@
               "hard": 1
             }
           }
+        },
+        "doclaynet_gov": {
+          "item_ids": [
+            "faa_regulations:00-80T-80.pdf:p115:3473",
+            "eu_tenders:EN-Lot1 Lot2 Vol1 Sec5 d4l admingrid en.pdf:p0:3010"
+          ],
+          "stats": {
+            "n_full": 90,
+            "n_selected": 2,
+            "emp_mean_full": null,
+            "emp_mean_selected": null,
+            "emp_strongest_full": null,
+            "emp_strongest_selected": null,
+            "emp_within_std_selected": null,
+            "difficulty_mix": {
+              "easy": 1,
+              "medium": 0,
+              "hard": 1
+            }
+          }
+        },
+        "puredocbench_legal_gov": {
+          "item_ids": [
+            "03_legal_gov/03_notarial_document/notarial_document_008_Declaration_Under_Oath_EN",
+            "03_legal_gov/01_gov_document/gov_document_024_US_Federal_Register"
+          ],
+          "stats": {
+            "n_full": 72,
+            "n_selected": 2,
+            "emp_mean_full": null,
+            "emp_mean_selected": null,
+            "emp_strongest_full": null,
+            "emp_strongest_selected": null,
+            "emp_within_std_selected": null,
+            "difficulty_mix": {
+              "easy": 1,
+              "medium": 0,
+              "hard": 1
+            }
+          }
         }
       },
-      "manifest_sha256": "9b26d73ed3951e639906ccafb979edb115fd7ad537126ddd012785eb0683186b"
+      "manifest_sha256": "7efe0723c7e973bb6506325381b18b87cd3719e2261d11cf4d0d30e1e3216c0b"
+    },
+    "long-context": {
+      "description": "Dedicated cross-stack long-context gauntlet: LongEmbed passkey (16K/32K) + 2wikimqa (multi-hop) for encoders, and 8K/16K NoLiMa + MQAR across all LLMs (and stock MLX baselines).",
+      "packages": [
+        "fast-pplx",
+        "fast-gemma4",
+        "fast-qwen3",
+        "fast-gpt-oss",
+        "fast-qwen4"
+      ],
+      "include_decisions": false,
+      "include_ocr": false,
+      "include_longembed_passkey": true,
+      "include_long_context": true,
+      "datasets": {
+        "longembed_passkey": {
+          "query_ids": [
+            "ctx32768_query12",
+            "ctx32768_query15",
+            "ctx32768_query21",
+            "ctx32768_query26",
+            "ctx16384_query13",
+            "ctx16384_query14",
+            "ctx16384_query18",
+            "ctx16384_query20"
+          ],
+          "corpus_ids": [
+            "ctx16384_doc0",
+            "ctx16384_doc1",
+            "ctx16384_doc10",
+            "ctx16384_doc11",
+            "ctx16384_doc13",
+            "ctx16384_doc14",
+            "ctx16384_doc18",
+            "ctx16384_doc20",
+            "ctx32768_doc0",
+            "ctx32768_doc1",
+            "ctx32768_doc10",
+            "ctx32768_doc11",
+            "ctx32768_doc12",
+            "ctx32768_doc15",
+            "ctx32768_doc21",
+            "ctx32768_doc26"
+          ],
+          "stats": {
+            "n_full": 200,
+            "n_selected": 8,
+            "context_lengths": [
+              16384,
+              32768
+            ]
+          }
+        },
+        "longembed_2wikimqa": {
+          "query_ids": [
+            "query_0",
+            "query_107",
+            "query_121",
+            "query_133",
+            "query_140",
+            "query_15",
+            "query_155",
+            "query_156"
+          ],
+          "corpus_ids": [
+            "doc_0",
+            "doc_114",
+            "doc_130",
+            "doc_147",
+            "doc_148",
+            "doc_161",
+            "doc_166",
+            "doc_167",
+            "doc_183",
+            "doc_2",
+            "doc_209",
+            "doc_216",
+            "doc_233",
+            "doc_245",
+            "doc_250",
+            "doc_26",
+            "doc_268",
+            "doc_284",
+            "doc_31",
+            "doc_48",
+            "doc_64",
+            "doc_7",
+            "doc_80",
+            "doc_82"
+          ],
+          "stats": {
+            "n_full": 200,
+            "n_selected": 8,
+            "max_gold_chars": 73419
+          }
+        },
+        "llm_long_context": {
+          "item_ids": [
+            "nolima_8192_00_0401",
+            "nolima_8192_01_0401Inv",
+            "nolima_8192_02_0402",
+            "nolima_8192_03_0402Inv",
+            "nolima_16384_00_0401",
+            "nolima_16384_01_0401Inv",
+            "nolima_16384_02_0402",
+            "nolima_16384_03_0402Inv",
+            "nolima_16384_04_0405",
+            "nolima_16384_05_0405Inv",
+            "mqar_8192_00",
+            "mqar_8192_01",
+            "mqar_8192_02",
+            "mqar_16384_00",
+            "mqar_16384_01",
+            "mqar_16384_02"
+          ],
+          "manifest_source": "qwen4-rung2-inputs.json",
+          "stats": {
+            "n_full": 38,
+            "n_selected": 16,
+            "context_lengths": [
+              8192,
+              16384
+            ]
+          }
+        }
+      },
+      "manifest_sha256": "bbce7cde7b01d86c5280e5835b08b8ffc28b9473df099c66b9c44f3b6b6d2e67"
     },
     "ocr-hard-fast": {
       "description": "Fast 25-page stratified decontaminated OCR hard slice drawn from configs/ocr_hard_slice_v2.json (all 10 strata, all 5 suites).",
@@ -4533,6 +5127,277 @@
         }
       },
       "manifest_sha256": "50efb7d9502e67bedfb92a1b1be7d64a7fce76024269c99f6f0258927048d881"
+    },
+    "gov-ocr": {
+      "description": "Public-domain U.S. Government OCR, Layout & KIE benchmark spanning us_gov_ocr, PureDocBench (real + legal/gov), DocLayNet-Gov, VRDU (Ad-Buy + Registration), and CORD-v2.",
+      "packages": [
+        "fast-ocr"
+      ],
+      "include_decisions": false,
+      "include_ocr": true,
+      "puredocbench_track": "real",
+      "include_longembed_passkey": false,
+      "datasets": {
+        "doclaynet_gov": {
+          "item_ids": [
+            "eu_tenders:EN-Lot1 Lot2 Vol1 Sec5 d4l admingrid en.pdf:p0:3010",
+            "faa_regulations:00-80T-80.pdf:p46:3433",
+            "faa_regulations:cug-complete.pdf:p128:3668",
+            "gb_laws:uksi_20210582_en.pdf:p70:3763",
+            "patents_ep:EP3800018A1.pdf:p8:4614",
+            "gb_laws:uksi_20210582_en.pdf:p7:3748",
+            "patents_euv_sensitivity:9423690_AdobeOCR.pdf:p127:4659",
+            "faa_regulations:cug-complete.pdf:p14:3346",
+            "faa_regulations:00-80T-80.pdf:p432:3399",
+            "eu_tenders:EN-ECHA2020_666_Tender Specifications_002.pdf:p46:3086",
+            "eu_tenders:FR-Projet de contrat-cadre 18-05-21.pdf:p10:3150",
+            "eu_tenders:EN-Draft FWC for services 0142.pdf:p5:3108"
+          ],
+          "stats": {
+            "n_full": 90,
+            "n_selected": 12,
+            "emp_mean_full": null,
+            "emp_mean_selected": null,
+            "emp_strongest_full": null,
+            "emp_strongest_selected": null,
+            "emp_within_std_selected": null
+          }
+        },
+        "puredocbench_legal_gov": {
+          "item_ids": [
+            "03_legal_gov/01_gov_document/gov_document_024_US_Federal_Register",
+            "03_legal_gov/05_legislation/legislation_008_UK_Companies_Act_Schedule",
+            "03_legal_gov/06_accident_report/accident_report_006_NTSB_Aviation_Report",
+            "03_legal_gov/06_accident_report/accident_report_011_US_DOT_Pipeline_Incident",
+            "03_legal_gov/01_gov_document/gov_document_025_EU_Commission_Decision",
+            "03_legal_gov/05_legislation/legislation_013_US_ADA_Accessibility",
+            "03_legal_gov/05_legislation/legislation_012_Canada_Criminal_Code",
+            "03_legal_gov/06_accident_report/accident_report_010_UK_MAIB_Marine_Report",
+            "03_legal_gov/03_notarial_document/notarial_document_005_UK_Affidavit_of_Service",
+            "03_legal_gov/06_accident_report/accident_report_017_FDA_MedWatch_Adverse_Event",
+            "03_legal_gov/03_notarial_document/notarial_document_004_US_Escrow_Agreement",
+            "03_legal_gov/05_legislation/legislation_009_US_Clean_Air_Act"
+          ],
+          "stats": {
+            "n_full": 72,
+            "n_selected": 12,
+            "emp_mean_full": null,
+            "emp_mean_selected": null,
+            "emp_strongest_full": null,
+            "emp_strongest_selected": null,
+            "emp_within_std_selected": null
+          }
+        },
+        "us_gov_ocr": {
+          "item_ids": [
+            "loc_btp:183605",
+            "loc_btp:182906",
+            "fr:2025-15438",
+            "uscourts:USCOURTS-insd-2_11-cr-00007",
+            "budget:BUDGET-2027-PER-4-6_p36",
+            "uscourts:USCOURTS-insd-2_23-cv-00474",
+            "uscourts:USCOURTS-insd-1_23-cv-00357",
+            "uscourts:USCOURTS-insd-2_23-cv-00517",
+            "budget:BUDGET-2027-PER-4-9_p1",
+            "budget:BUDGET-2027-PER-4-9_p3",
+            "fr:2026-23679",
+            "bills:BILLS-119hr4294ih",
+            "bills:BILLS-119hr2710ih",
+            "scotus:opinions_26pdf_26a560_onkq.pdf",
+            "bills:BILLS-119hr1532ih"
+          ],
+          "puredocbench_track": null,
+          "stats": {
+            "n_full": 15,
+            "n_selected": 15,
+            "source": "ocr_hard_slice_v2.json",
+            "strata": [
+              "gov_archival_scan",
+              "gov_digital"
+            ]
+          }
+        },
+        "puredocbench_en": {
+          "item_ids": [
+            "03_legal_gov/05_legislation/legislation_002_EU_GDPR_Excerpt",
+            "03_legal_gov/04_license_permit/license_permit_023_ATF_FFL_Audit",
+            "03_legal_gov/06_accident_report/accident_report_016_US_Police_Traffic_Report",
+            "03_legal_gov/06_accident_report/accident_report_017_FDA_MedWatch_Adverse_Event",
+            "03_legal_gov/06_accident_report/accident_report_020_SafeWork_NSW_Investigation",
+            "03_legal_gov/04_license_permit/license_permit_019_Import_License_EN",
+            "03_legal_gov/06_accident_report/accident_report_011_US_DOT_Pipeline_Incident",
+            "03_legal_gov/03_notarial_document/notarial_document_021_US_Notarized_Vehicle_Bill_of_Sale",
+            "03_legal_gov/06_accident_report/accident_report_007_UK_HSE_RIDDOR",
+            "03_legal_gov/03_notarial_document/notarial_document_004_US_Escrow_Agreement",
+            "03_legal_gov/06_accident_report/accident_report_018_UK_EA_Pollution_Incident",
+            "03_legal_gov/04_license_permit/license_permit_015_Liquor_License_EN",
+            "03_legal_gov/02_court_document/court_document_007_US_Court_Opinion",
+            "03_legal_gov/05_legislation/legislation_011_US_Dodd_Frank_Act",
+            "03_legal_gov/05_legislation/legislation_014_Tax_Code_Section_EN"
+          ],
+          "puredocbench_track": "real",
+          "stats": {
+            "n_full": 37,
+            "n_selected": 15,
+            "source": "ocr_hard_slice_v2.json",
+            "strata": [
+              "cjk_in_en",
+              "gov_legal_photo"
+            ]
+          }
+        },
+        "vrdu_ad_buy": {
+          "item_ids": [
+            "717f24ba-51d7-3daa-89bc-d811e5be1f3a.pdf",
+            "f9a59888-b508-9792-d356-1d36de82c212.pdf",
+            "dbd3ea93-a44a-4c42-df97-c4cfb6e33453.pdf",
+            "5691cccd-228d-fab4-6d9b-bbf8df92a94a.pdf"
+          ],
+          "stats": {
+            "n_full": 20,
+            "n_selected": 4,
+            "emp_mean_full": null,
+            "emp_mean_selected": null,
+            "emp_strongest_full": null,
+            "emp_strongest_selected": null,
+            "emp_within_std_selected": null
+          },
+          "top_reasons": [
+            {
+              "id": "717f24ba-51d7-3daa-89bc-d811e5be1f3a.pdf",
+              "rank_score": 0.109667,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "bucket=rich,gt_bytes=329"
+            },
+            {
+              "id": "f9a59888-b508-9792-d356-1d36de82c212.pdf",
+              "rank_score": 0.106333,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "bucket=rich,gt_bytes=319"
+            },
+            {
+              "id": "dbd3ea93-a44a-4c42-df97-c4cfb6e33453.pdf",
+              "rank_score": 0.1,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "bucket=rich,gt_bytes=300"
+            },
+            {
+              "id": "5691cccd-228d-fab4-6d9b-bbf8df92a94a.pdf",
+              "rank_score": 0.097,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "bucket=rich,gt_bytes=291"
+            }
+          ]
+        },
+        "vrdu_registration": {
+          "item_ids": [
+            "19691101_Italian Government Tourist Board, New York_Amendment_Amendment.pdf",
+            "19671011_Austrian Tourist Office, Inc._Amendment_Amendment.pdf",
+            "19850701_Squire Patton Boggs, LLP_Amendment_Amendment.pdf",
+            "19730301_Bermuda Tourism Authority_Amendment_Amendment.pdf"
+          ],
+          "stats": {
+            "n_full": 20,
+            "n_selected": 4,
+            "emp_mean_full": null,
+            "emp_mean_selected": null,
+            "emp_strongest_full": null,
+            "emp_strongest_selected": null,
+            "emp_within_std_selected": null
+          },
+          "top_reasons": [
+            {
+              "id": "19691101_Italian Government Tourist Board, New York_Amendment_Amendment.pdf",
+              "rank_score": 0.072,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "bucket=sparse,gt_bytes=216"
+            },
+            {
+              "id": "19671011_Austrian Tourist Office, Inc._Amendment_Amendment.pdf",
+              "rank_score": 0.071667,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "bucket=sparse,gt_bytes=215"
+            },
+            {
+              "id": "19850701_Squire Patton Boggs, LLP_Amendment_Amendment.pdf",
+              "rank_score": 0.067,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "bucket=rich,gt_bytes=201"
+            },
+            {
+              "id": "19730301_Bermuda Tourism Authority_Amendment_Amendment.pdf",
+              "rank_score": 0.065333,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "bucket=rich,gt_bytes=196"
+            }
+          ]
+        },
+        "cord_v2": {
+          "item_ids": [
+            "cord_test_0085",
+            "cord_test_0041",
+            "cord_test_0029",
+            "cord_test_0075",
+            "cord_test_0039",
+            "cord_test_0051"
+          ],
+          "stats": {
+            "n_full": 30,
+            "n_selected": 6,
+            "emp_mean_full": null,
+            "emp_mean_selected": null,
+            "emp_strongest_full": null,
+            "emp_strongest_selected": null,
+            "emp_within_std_selected": null
+          },
+          "top_reasons": [
+            {
+              "id": "cord_test_0085",
+              "rank_score": 0.84675,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "menu_bucket=5plus,gt_bytes=774"
+            },
+            {
+              "id": "cord_test_0041",
+              "rank_score": 0.82825,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "menu_bucket=5plus,gt_bytes=626"
+            },
+            {
+              "id": "cord_test_0029",
+              "rank_score": 0.810625,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "menu_bucket=5plus,gt_bytes=485"
+            },
+            {
+              "id": "cord_test_0075",
+              "rank_score": 0.80925,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "menu_bucket=5plus,gt_bytes=474"
+            },
+            {
+              "id": "cord_test_0039",
+              "rank_score": 0.41625,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "menu_bucket=2_4,gt_bytes=530"
+            }
+          ]
+        }
+      },
+      "manifest_sha256": "b9f511331cf11b0fa442ee0e6c6834fb7c507dcbdaa0ee8401f44997221f3913"
     }
   }
 }

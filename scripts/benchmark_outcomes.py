@@ -68,10 +68,12 @@ from fast_shared.outcome_eval import (
     compute_contextual_lift,
     compute_effective_item_scores,
     compute_outcome_metrics,
+    EXTERNAL_STRUCTURED_ENV_VAR,
     evaluate_bfcl_v3,
     evaluate_clinc_two_stage,
     evaluate_cord_v2,
     evaluate_doclaynet_gov,
+    evaluate_external_structured_eval,
     evaluate_fintabnet_otsl,
     evaluate_instruction_following,
     evaluate_jsonschemabench_compiler,
@@ -105,6 +107,7 @@ from fast_shared.outcome_eval import (
     load_clinc_oos,
     load_cord_v2,
     load_doclaynet_gov,
+    load_external_structured_eval,
     load_fintabnet_otsl,
     load_hardest_manifest,
     load_ifbench_test,
@@ -672,6 +675,13 @@ def _parse_extra_flags(extra_args: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--genrm-rb2-orders", help="Explicit historical judge retest with comma-separated shifts")
     p.add_argument("--reward-model-dir", type=Path, help="Local pinned Skywork snapshot")
     p.add_argument("--mmlu-max-tokens", type=int, default=256)
+    p.add_argument("--include-long-context", action="store_true", default=False)
+    p.add_argument("--include-tier2-gauntlet", action="store_true", default=False)
+    p.add_argument(
+        "--external-structured-eval",
+        default=None,
+        help=f"Optional local structured-extraction JSONL path (or 'env' to read {EXTERNAL_STRUCTURED_ENV_VAR})",
+    )
     p.add_argument("--kev-quant", choices=("auto", "w8", "bf16"), default="w8")
     p.add_argument("--batch-docs", type=int, default=8)
     p.add_argument(
@@ -1083,20 +1093,25 @@ def _run_cat1_worker(
             all_valid.extend(iso_valid)
             all_scores.extend(iso_scores)
 
-        # 1C: Tier-2 LongEmbed (fast-pplx / public-pplx 4K-32K), or pinned 16K/32K passkey gauntlet slice
-        run_longembed_gauntlet = (
-            gauntlet_datasets is not None
-            and "longembed_passkey" in gauntlet_datasets
-            and pkg_name in ("fast-pplx", "public-pplx")
+        # 1C: Tier-2 LongEmbed (fast-pplx / public-pplx 4K-32K), or pinned gauntlet subsets (passkey + 2wikimqa)
+        gauntlet_le_subsets = (
+            [
+                sub_name
+                for sub_name in ("passkey", "2wikimqa", "qmsum")
+                if f"longembed_{sub_name}" in gauntlet_datasets
+            ]
+            if (gauntlet_datasets is not None and pkg_name in ("fast-pplx", "public-pplx"))
+            else []
         )
+        run_longembed_gauntlet = bool(gauntlet_le_subsets)
         if (tier == "tier2" and pkg_name in ("fast-pplx", "public-pplx") and not smoke) or run_longembed_gauntlet:
             le_cfg = lock["datasets"]["longembed"]["tier2"]
             doc_pooling = str(getattr(extra, "pplx_doc_pooling", "single") or "single")
-            le_subsets = ["passkey"] if run_longembed_gauntlet else list(le_cfg["subsets"])
+            le_subsets = list(gauntlet_le_subsets) if run_longembed_gauntlet else list(le_cfg["subsets"])
             for le_sub in le_subsets:
                 ctx_lens = (
                     [16384, 32768]
-                    if run_longembed_gauntlet
+                    if (run_longembed_gauntlet and le_sub == "passkey")
                     else (le_cfg.get("passkey_context_lengths") if le_sub == "passkey" else None)
                 )
                 le_max_q = 200 if run_longembed_gauntlet else int(le_cfg.get(f"max_queries_{le_sub}", 200))
@@ -1480,11 +1495,32 @@ def _run_cat2_single_backend(
         if rb_items:
             rb_items = filter_list_by_gauntlet(rb_items, "reward_bench_2", gauntlet_datasets)
     cl_items = cl_pack_c2["items"]
-    b77_pack = (
-        load_banking77(tier=tier, max_items=max_items, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
-        if tier == "tier2" and not smoke and not throughput_only and gauntlet_datasets is None
-        else {"items": [], "label_names": []}
+    run_b77_gauntlet = (
+        gauntlet_datasets is not None
+        and "banking77" in gauntlet_datasets
+        and bool(getattr(extra, "include_tier2_gauntlet", False))
+        and not smoke
+        and not throughput_only
     )
+    if run_b77_gauntlet:
+        try:
+            b77_raw = load_banking77(
+                tier="tier2",
+                max_items=None,
+                lock=lock,
+                cache_dir=cache_dir,
+                local_files_only=local_files_only,
+            )
+            b77_pack = {
+                **b77_raw,
+                "items": filter_list_by_gauntlet(b77_raw["items"], "banking77", gauntlet_datasets),
+            }
+        except FileNotFoundError:
+            b77_pack = {"items": [], "label_names": []}
+    elif tier == "tier2" and not smoke and not throughput_only and gauntlet_datasets is None:
+        b77_pack = load_banking77(tier=tier, max_items=max_items, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
+    else:
+        b77_pack = {"items": [], "label_names": []}
 
     rt_qdef = build_ragtruth_noul_qdef()
     cl_s1_qdef = build_clinc_stage1_qdef()
@@ -2907,6 +2943,8 @@ def _run_llm_worker(
     ltok: Any = None
     eff_label = config_label
     cat_batch = {cat: _outcome_llm_batch(pkg_name, cat, host_mem_gb, extra.batch_size) for cat in (3, 4)}
+    cat_batch[6] = 1  # Keep 8K/16K long-context evaluation at B=1 so 24 GB hosts never OOM
+    cat_batch[7] = cat_batch[4]
     # The same for both categories on every engine except the stock Gemma arm, which gets its batch per call.
     batch_sz = max(cat_batch.values())
     # Per-category batch record for the Gemma pair: `batch_size` is the limit the engine or stock adapter chunked by,
@@ -3245,16 +3283,30 @@ def _run_llm_worker(
                 ifb_items = filter_list_by_gauntlet(ifb_items, "ifbench_test", gauntlet_datasets)
                 mm_items = filter_list_by_gauntlet(mm_items, "mmlu_redux_2", gauntlet_datasets)
                 math_items = filter_list_by_gauntlet(math_items, "math_500", gauntlet_datasets)
-            ife_items = (
-                load_ifeval(tier=tier, max_items=max_items, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
-                if (tier == "tier2" and not smoke and gauntlet_datasets is None)
-                else []
-            )
-            lb_items = (
-                load_livebench_reasoning(tier=tier, max_items=max_items, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
-                if (tier == "tier2" and not smoke and gauntlet_datasets is None)
-                else []
-            )
+            ife_items: list[dict[str, Any]] = []
+            lb_items: list[dict[str, Any]] = []
+            if tier == "tier2" and not smoke and gauntlet_datasets is None:
+                ife_items = load_ifeval(tier=tier, max_items=max_items, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
+                lb_items = load_livebench_reasoning(tier=tier, max_items=max_items, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
+            elif gauntlet_datasets is not None and bool(getattr(extra, "include_tier2_gauntlet", False)) and not smoke:
+                if "ifeval" in gauntlet_datasets:
+                    try:
+                        ife_items = filter_list_by_gauntlet(
+                            load_ifeval(tier="tier2", max_items=None, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only),
+                            "ifeval",
+                            gauntlet_datasets,
+                        )
+                    except FileNotFoundError:
+                        ife_items = []
+                if "livebench_reasoning" in gauntlet_datasets:
+                    try:
+                        lb_items = filter_list_by_gauntlet(
+                            load_livebench_reasoning(tier="tier2", max_items=None, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only),
+                            "livebench_reasoning",
+                            gauntlet_datasets,
+                        )
+                    except FileNotFoundError:
+                        lb_items = []
 
             t0 = time.perf_counter()
             sub3: dict[str, Any] = {}
@@ -3540,6 +3592,181 @@ def _run_llm_worker(
                         "diagnostics": diag4,
                         "memory_4bucket_gb": mem4,
                         "sub_benchmarks": sub4,
+                        "host_mem_gb": host_mem_gb,
+                    }
+                )
+
+        # Category 6: Cross-LLM Long-Context (8K/16K NoLiMa + MQAR, model-agnostic)
+        if 6 in want_cats or bool(getattr(extra, "include_long_context", False)):
+            _q4_src = str(_REPO_ROOT / "packages" / "fast-qwen4" / "src")
+            if _q4_src not in sys.path:
+                sys.path.insert(0, _q4_src)
+            from fast_qwen4.rung2_eval import materialize_qwen4_case, score_qwen4_gdn_suite
+
+            class _DeterministicWordTokenizer:
+                """Lossless whitespace-preserving token approximator for identical cross-LLM prompts."""
+
+                _tok_re = re.compile(r"\S+|\s+")
+
+                def __init__(self) -> None:
+                    self._s2i: dict[str, int] = {}
+                    self._i2s: list[str] = []
+
+                def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                    del add_special_tokens
+                    ids: list[int] = []
+                    for tok in self._tok_re.findall(text):
+                        idx = self._s2i.get(tok)
+                        if idx is None:
+                            idx = len(self._i2s)
+                            self._s2i[tok] = idx
+                            self._i2s.append(tok)
+                        ids.append(idx)
+                    return ids
+
+                def decode(self, ids: Sequence[int]) -> str:
+                    return "".join(self._i2s[i] for i in ids if 0 <= int(i) < len(self._i2s))
+
+            r2_manifest_p = (
+                Path(extra.qwen4_manifest).expanduser().resolve()
+                if getattr(extra, "qwen4_manifest", None)
+                else (_REPO_ROOT / "configs" / "qwen4-rung2-inputs.json")
+            )
+            if r2_manifest_p.is_file():
+                r2_doc = json.loads(r2_manifest_p.read_text(encoding="utf-8"))
+                all_gdn = list(((r2_doc.get("suites") or {}).get("gdn") or {}).get("cases") or [])
+                if gauntlet_datasets is not None and "llm_long_context" in gauntlet_datasets:
+                    lc_specs = filter_list_by_gauntlet(all_gdn, "llm_long_context", gauntlet_datasets)
+                else:
+                    lc_specs = [
+                        c for c in all_gdn if int(c.get("target_context_tokens") or 0) >= 8192
+                    ][: (4 if smoke else (int(max_items) if max_items else 12))]
+                if lc_specs:
+                    det_tok = _DeterministicWordTokenizer()
+                    mat_cases = [materialize_qwen4_case(c, det_tok, cache_dir=cache_dir) for c in lc_specs]
+                    _mx_reset_peak()
+                    t_lc0 = time.perf_counter()
+                    lc_outputs: list[str] = []
+                    lc_fr: list[str] = []
+                    tot_lc_comp = 0
+                    for mc in mat_cases:
+                        m_tok = int(mc.get("max_tokens") or (96 if mc.get("task") == "mqar" else 32))
+                        txs, frs, _, st_lc = _generate_batch(
+                            [str(mc["prompt"])],
+                            category=6,
+                            max_tokens=m_tok,
+                            reasoning_effort="skip",
+                            enable_thinking=False,
+                        )
+                        lc_outputs.append(txs[0] if txs else "")
+                        lc_fr.append(frs[0] if frs else "stop")
+                        tot_lc_comp += int(st_lc.get("completion_tokens", 0))
+                    _mx_sync()
+                    wall6 = time.perf_counter() - t_lc0
+                    _, ref6 = guard.check()
+                    if ref6 is not None:
+                        guard_tripped = True
+                    mem6 = _memory_4bucket_dict(probe)
+                    lc_eval = score_qwen4_gdn_suite(mat_cases, lc_outputs)
+                    per_case = list(lc_eval.get("per_case") or [])
+                    lc_scores = [float(r.get("score", 0.0)) for r in per_case]
+                    lc_valid = [bool(fr != "error") for fr in lc_fr]
+                    diag6: dict[str, Any] = {
+                        "completion_tokens": tot_lc_comp,
+                        "completion_tokens_per_sec": round(tot_lc_comp / max(wall6, 1e-6), 2),
+                        "context_lengths": sorted({int(c.get("target_context_tokens") or 0) for c in mat_cases}),
+                        "memory_guard_tripped": guard_tripped,
+                        **model_settings,
+                    }
+                    if pub_llm is not None:
+                        _merge_daemon_telemetry(mem6, diag6, pub_llm.telemetry())
+                    sub6 = {k: v for k, v in lc_eval.items() if k != "per_case"}
+                    pending_records.append(
+                        {
+                            "package": pkg_name,
+                            "category": 6,
+                            "config_label": f"{eff_label}_longctx",
+                            "benchmark": f"LongContext-NoLiMa+MQAR({len(mat_cases)})",
+                            "valid_flags": lc_valid,
+                            "item_scores": lc_scores,
+                            "wall_sec": wall6,
+                            "diagnostics": diag6,
+                            "memory_4bucket_gb": mem6,
+                            "sub_benchmarks": {"long_context": sub6},
+                            "host_mem_gb": host_mem_gb,
+                        }
+                    )
+
+        # Category 7: Generic External Structured-Extraction JSONL Eval (leak-clean plugin)
+        raw_ext_spec = getattr(extra, "external_structured_eval", None)
+        if raw_ext_spec:
+            ext_path_str = (
+                os.environ.get(EXTERNAL_STRUCTURED_ENV_VAR, "")
+                if str(raw_ext_spec).strip().lower() == "env"
+                else str(raw_ext_spec).strip()
+            )
+            if ext_path_str:
+                ext_items = load_external_structured_eval(ext_path_str, max_items=4 if smoke else max_items)
+                use_ext_llg = (pub_llm is None) and (not bool(extra.no_llguidance))
+                _mx_reset_peak()
+                t_ext0 = time.perf_counter()
+                ext_outputs = [""] * len(ext_items)
+                ext_frs = ["stop"] * len(ext_items)
+                tot_ext_comp = 0
+                tot_ext_fb = 0
+                # Group by distinct system_prompt while restoring original item order
+                by_sp: dict[str | None, list[int]] = {}
+                for i_ext, it_ext in enumerate(ext_items):
+                    sp_val = it_ext.get("system_prompt")
+                    sp_key = str(sp_val) if sp_val else None
+                    by_sp.setdefault(sp_key, []).append(i_ext)
+                for sp_key, idxs in by_sp.items():
+                    sub_prompts = [str(ext_items[i]["prompt"]) for i in idxs]
+                    sub_schemas = [ext_items[i]["schema"] for i in idxs] if use_ext_llg else None
+                    txs, frs, _, st_ext = _generate_batch(
+                        sub_prompts,
+                        system_prompt=sp_key,
+                        per_doc_schemas=sub_schemas,
+                        max_tokens=1024,
+                        reasoning_effort="skip",
+                        enable_thinking=False,
+                        category=7,
+                    )
+                    for pos, orig_i in enumerate(idxs):
+                        ext_outputs[orig_i] = txs[pos] if pos < len(txs) else ""
+                        ext_frs[orig_i] = frs[pos] if pos < len(frs) else "stop"
+                    tot_ext_comp += int(st_ext.get("completion_tokens", 0))
+                    tot_ext_fb += int(st_ext.get("mask_fallbacks", 0))
+                _mx_sync()
+                wall7 = time.perf_counter() - t_ext0
+                _, ref7 = guard.check()
+                if ref7 is not None:
+                    guard_tripped = True
+                mem7 = _memory_4bucket_dict(probe)
+                ext_eval = evaluate_external_structured_eval(ext_items, ext_outputs, finish_reasons=ext_frs)
+                diag7: dict[str, Any] = {
+                    "llguidance_enabled": use_ext_llg,
+                    "completion_tokens": tot_ext_comp,
+                    "completion_tokens_per_sec": round(tot_ext_comp / max(wall7, 1e-6), 2),
+                    "mask_fallbacks": tot_ext_fb,
+                    "memory_guard_tripped": guard_tripped,
+                    **model_settings,
+                }
+                if pub_llm is not None:
+                    _merge_daemon_telemetry(mem7, diag7, pub_llm.telemetry())
+                sub7 = {k: v for k, v in ext_eval.items() if not k.startswith("per_item_")}
+                pending_records.append(
+                    {
+                        "package": pkg_name,
+                        "category": 7,
+                        "config_label": f"{eff_label}_{'llg_on' if use_ext_llg else 'llg_off'}",
+                        "benchmark": f"External-Structured-Eval({len(ext_items)})",
+                        "valid_flags": list(ext_eval["per_item_valid"]),
+                        "item_scores": list(ext_eval["per_item_scores"]),
+                        "wall_sec": wall7,
+                        "diagnostics": diag7,
+                        "memory_4bucket_gb": mem7,
+                        "sub_benchmarks": {"external_structured": sub7},
                         "host_mem_gb": host_mem_gb,
                     }
                 )
@@ -3928,10 +4155,27 @@ def _run_cat5_worker(
     if gauntlet_datasets is not None and raw_ocr_suites == "default" and (
         pkg_name in ("fast-ocr", "fast-gemma4-vision") or pkg_name in OCR_FAMILY_PACKAGES
     ):
-        gauntlet_c5 = [
-            s for s in ("olmocr_bench", "fintabnet_otsl", "omnidocbench_en", "us_gov_ocr", "puredocbench_en")
-            if s in gauntlet_datasets
-        ]
+        if "olmocr_bench" in gauntlet_datasets:
+            # Standard / ocr-hard-fast / ocr-hard-full / medium-2m: core OCR suites
+            gauntlet_c5 = [
+                s for s in ("olmocr_bench", "fintabnet_otsl", "omnidocbench_en", "us_gov_ocr", "puredocbench_en")
+                if s in gauntlet_datasets
+            ]
+        else:
+            # Dedicated gov-ocr profile: all public Gov OCR, layout & KIE suites
+            gauntlet_c5 = [
+                s
+                for s in (
+                    "us_gov_ocr",
+                    "puredocbench_en",
+                    "puredocbench_legal_gov",
+                    "doclaynet_gov",
+                    "vrdu_ad_buy",
+                    "vrdu_registration",
+                    "cord_v2",
+                )
+                if s in gauntlet_datasets
+            ]
         if gauntlet_c5:
             suites = gauntlet_c5
     if not suites:
@@ -6636,9 +6880,9 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("--max-items", type=int, default=None, help="Optional per-sub-benchmark item cap")
     rn.add_argument(
         "--slice",
-        choices=("default", "hardest", "standard", "text-2m", "medium-2m", "ocr-hard-fast", "ocr-hard-full"),
+        choices=("default", "hardest", "standard", "text-2m", "medium-2m", "long-context", "ocr-hard-fast", "ocr-hard-full", "gov-ocr"),
         default="default",
-        help="Optional pinned gauntlet slice (hardest/standard, text-2m, medium-2m, ocr-hard-fast, ocr-hard-full)",
+        help="Optional pinned gauntlet slice (hardest/standard, text-2m, medium-2m, long-context, ocr-hard-fast, ocr-hard-full, gov-ocr)",
     )
     rn.add_argument(
         "--gauntlet-manifest",
@@ -6696,7 +6940,11 @@ def build_parser() -> argparse.ArgumentParser:
     wk.add_argument("--cache-dir", default=None)
     wk.add_argument("--local-files-only", action="store_true")
     wk.add_argument("--max-items", type=int, default=None)
-    wk.add_argument("--slice", choices=("default", "hardest", "standard", "text-2m", "medium-2m", "ocr-hard-fast", "ocr-hard-full"), default="default")
+    wk.add_argument(
+        "--slice",
+        choices=("default", "hardest", "standard", "text-2m", "medium-2m", "long-context", "ocr-hard-fast", "ocr-hard-full", "gov-ocr"),
+        default="default",
+    )
     wk.add_argument("--gauntlet-manifest", default=None)
     wk.add_argument("--smoke", action="store_true")
     wk.add_argument("--include-unconstrained-baseline", action="store_true")

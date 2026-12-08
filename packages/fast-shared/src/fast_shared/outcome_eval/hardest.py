@@ -24,14 +24,18 @@ import statistics
 from typing import Any, Mapping, Sequence
 
 from .hub_loader import (
+    load_banking77,
     load_bfcl_v3,
     load_clinc_oos,
     load_cord_v2,
+    load_doclaynet_gov,
     load_fintabnet_otsl,
     load_ifbench_test,
+    load_ifeval,
     load_jsonschemabench,
     load_legalbench_rag,
     load_liquidai_extraction,
+    load_livebench_reasoning,
     load_lockfile,
     load_longembed_subset,
     load_math_500,
@@ -39,6 +43,7 @@ from .hub_loader import (
     load_nanobeir_subset,
     load_olmocr_bench,
     load_omnidocbench_en,
+    load_puredocbench_legal_gov,
     load_ragtruth,
     load_reward_bench_2,
     load_vrdu,
@@ -48,10 +53,19 @@ from .hub_loader import (
 
 DEFAULT_HARDEST_MANIFEST_FILENAME = "hardest_gauntlet.lock.json"
 DEFAULT_OCR_HARD_SLICE_FILENAME = "ocr_hard_slice_v2.json"
+DEFAULT_QWEN4_RUNG2_FILENAME = "qwen4-rung2-inputs.json"
 HARDEST_MANIFEST_SCHEMA_VERSION = 1
 
 # Profiles supported by configs/hardest_gauntlet.lock.json
-GAUNTLET_PROFILES: tuple[str, ...] = ("standard", "text-2m", "medium-2m", "ocr-hard-fast", "ocr-hard-full")
+GAUNTLET_PROFILES: tuple[str, ...] = (
+    "standard",
+    "text-2m",
+    "medium-2m",
+    "long-context",
+    "ocr-hard-fast",
+    "ocr-hard-full",
+    "gov-ocr",
+)
 
 # Package rosters per profile (ordered shortest-first for fastest feedback)
 GAUNTLET_PROFILE_PACKAGES: dict[str, tuple[str, ...]] = {
@@ -75,6 +89,13 @@ GAUNTLET_PROFILE_PACKAGES: dict[str, tuple[str, ...]] = {
         "fast-gpt-oss",
         "fast-qwen4",
     ),
+    "long-context": (
+        "fast-pplx",
+        "fast-gemma4",
+        "fast-qwen3",
+        "fast-gpt-oss",
+        "fast-qwen4",
+    ),
     "standard": (
         "fast-bge-small",
         "fast-embeddinggemma-2",
@@ -88,6 +109,7 @@ GAUNTLET_PROFILE_PACKAGES: dict[str, tuple[str, ...]] = {
     ),
     "ocr-hard-fast": ("fast-ocr",),
     "ocr-hard-full": ("fast-ocr",),
+    "gov-ocr": ("fast-ocr",),
 }
 
 # Proportional 25-page fast quota spanning all 10 strata of configs/ocr_hard_slice_v2.json
@@ -898,6 +920,8 @@ def build_hardest_manifest(
     std_ds: dict[str, Any] = {}
     t2m_ds: dict[str, Any] = {}
     med_ds: dict[str, Any] = {}
+    lc_ds: dict[str, Any] = {}
+    gov_ocr_ds: dict[str, Any] = {}
 
     def _store_list(
         ds_name: str,
@@ -1122,6 +1146,67 @@ def build_hardest_manifest(
                 "difficulty_mix": {"easy": 0, "medium": 1, "hard": 1},
             },
         }
+        lc_ds["longembed_passkey"] = std_ds["longembed_passkey"]
+    except Exception:
+        pass
+
+    # --- Cat 1D: LongEmbed 2wikimqa (real multi-hop 4K-32K long-document retrieval) ---
+    try:
+        le2_pack = load_longembed_subset("2wikimqa", max_queries=200, **kw)
+        le2_rows: list[dict[str, Any]] = []
+        for qid in sorted(le2_pack["queries"].keys()):
+            rels = le2_pack["qrels"].get(qid) or {}
+            if not rels:
+                continue
+            gold_chars = max((len(str(le2_pack["corpus"].get(cid, ""))) for cid in rels), default=0)
+            meta_s = min(1.0, gold_chars / 60000.0)
+            le2_rows.append(
+                {
+                    "id": qid,
+                    "rank_score": round(meta_s, 6),
+                    "meta_score": round(meta_s, 4),
+                    "gold_chars": gold_chars,
+                    "emp_mean": None,
+                    "emp_max_pkg_mean": None,
+                    "emp_within_std": None,
+                    "emp_std": None,
+                }
+            )
+        if le2_rows:
+            std_2w = _select_stratified(le2_rows, min(8, len(le2_rows)))
+            t2m_2w = std_2w[: min(6, len(std_2w))]
+            med_2w, med_2w_mix = _select_mixed_difficulty(le2_rows, min(2, len(le2_rows)))
+            std_2w_qids = [r["id"] for r in std_2w]
+            t2m_2w_qids = [r["id"] for r in t2m_2w]
+            med_2w_qids = [r["id"] for r in med_2w]
+            std_ds["longembed_2wikimqa"] = {
+                "query_ids": std_2w_qids,
+                "corpus_ids": _compact_corpus_ids(std_2w_qids, le2_pack["qrels"], le2_pack["corpus"], target_corpus_size=24),
+                "stats": {
+                    "n_full": len(le2_rows),
+                    "n_selected": len(std_2w_qids),
+                    "max_gold_chars": max((r["gold_chars"] for r in std_2w), default=0),
+                },
+            }
+            t2m_ds["longembed_2wikimqa"] = {
+                "query_ids": t2m_2w_qids,
+                "corpus_ids": _compact_corpus_ids(t2m_2w_qids, le2_pack["qrels"], le2_pack["corpus"], target_corpus_size=16),
+                "stats": {
+                    "n_full": len(le2_rows),
+                    "n_selected": len(t2m_2w_qids),
+                    "max_gold_chars": max((r["gold_chars"] for r in t2m_2w), default=0),
+                },
+            }
+            med_ds["longembed_2wikimqa"] = {
+                "query_ids": med_2w_qids,
+                "corpus_ids": _compact_corpus_ids(med_2w_qids, le2_pack["qrels"], le2_pack["corpus"], target_corpus_size=8),
+                "stats": {
+                    "n_full": len(le2_rows),
+                    "n_selected": len(med_2w_qids),
+                    "difficulty_mix": med_2w_mix,
+                },
+            }
+            lc_ds["longembed_2wikimqa"] = std_ds["longembed_2wikimqa"]
     except Exception:
         pass
 
@@ -1219,6 +1304,40 @@ def build_hardest_manifest(
         std_quotas={"Factuality": 5, "Focus": 5, "Math": 5, "Precise IF": 5, "Safety": 5},
         med_max_per_stratum=2,
     )
+
+    # --- Cat 2D: Tier-2 Banking77 (77-way fine-grained intent routing) ---
+    try:
+        b77_pack = load_banking77(tier="tier2", **kw)
+        b77_rows = []
+        for it in b77_pack["items"]:
+            iid = gauntlet_item_key("banking77", it)
+            txt = str(it.get("text", ""))
+            # Shorter or multi-clause ambiguous utterances are harder for 77-way disambiguation
+            meta_s = min(1.0, 0.35 + 0.65 * (len(txt) / 220.0))
+            rs, estats = _discriminative_rank_score({}, meta_s)
+            b77_rows.append(
+                {
+                    "id": iid,
+                    "label_name": str(it.get("label_name", "")),
+                    "rank_score": rs,
+                    "meta_score": round(meta_s, 4),
+                    "meta_reason": f"label={it.get('label_name')},chars={len(txt)}",
+                    **estats,
+                }
+            )
+        if b77_rows:
+            _store_list(
+                "banking77",
+                b77_rows,
+                std_k=30,
+                t2m_k=None,
+                med_k=12,
+                stratum_key="label_name",
+                std_max_per_stratum=1,
+                med_max_per_stratum=1,
+            )
+    except Exception:
+        pass
 
     # --- Cat 3: General Chat, Instruction Following & Reasoning (batch-amortized waves for max accuracy/min) ---
     ifb_items = load_ifbench_test(tier="tier1", **kw)
@@ -1411,6 +1530,78 @@ def build_hardest_manifest(
         t2m_quotas={"Github_hard": 8, "Kubernetes": 4},
         med_max_per_stratum=3,
     )
+
+    # --- Cat 3D/3E (optional Tier-2): IFEval & LiveBench-Reasoning when cached locally ---
+    try:
+        ife_items = load_ifeval(tier="tier2", **kw)
+        ife_rows = []
+        for it in ife_items:
+            iid = gauntlet_item_key("ifeval", it)
+            n_inst = len(it.get("instruction_id_list", ()))
+            meta_s = min(1.0, n_inst / 4.0)
+            rs, estats = _discriminative_rank_score({}, meta_s)
+            ife_rows.append({"id": iid, "rank_score": rs, "meta_score": round(meta_s, 4), **estats})
+        if ife_rows:
+            _store_list("ifeval", ife_rows, std_k=12, t2m_k=None, med_k=4)
+    except Exception:
+        pass
+
+    try:
+        lbr_items = load_livebench_reasoning(tier="tier2", **kw)
+        lbr_rows = []
+        for it in lbr_items:
+            iid = gauntlet_item_key("livebench_reasoning", it)
+            task = str(it.get("task", ""))
+            meta_s = min(1.0, len(str(it.get("prompt", ""))) / 2500.0)
+            rs, estats = _discriminative_rank_score({}, meta_s)
+            lbr_rows.append({"id": iid, "task": task, "rank_score": rs, "meta_score": round(meta_s, 4), **estats})
+        if lbr_rows:
+            _store_list("livebench_reasoning", lbr_rows, std_k=10, t2m_k=None, med_k=4, stratum_key="task", std_max_per_stratum=4, med_max_per_stratum=2)
+    except Exception:
+        pass
+
+    # --- Cat 6: Cross-LLM Long-Context (8K/16K NoLiMa + MQAR from configs/qwen4-rung2-inputs.json) ---
+    q4_r2_path = repo_root / "configs" / DEFAULT_QWEN4_RUNG2_FILENAME
+    if q4_r2_path.is_file():
+        q4_r2 = json.loads(q4_r2_path.read_text(encoding="utf-8"))
+        gdn_cases = list(((q4_r2.get("suites") or {}).get("gdn") or {}).get("cases") or [])
+        n512 = [c["id"] for c in gdn_cases if c.get("task") == "nolima" and int(c.get("target_context_tokens") or 0) == 512]
+        n8k = [c["id"] for c in gdn_cases if c.get("task") == "nolima" and int(c.get("target_context_tokens") or 0) == 8192]
+        n16k = [c["id"] for c in gdn_cases if c.get("task") == "nolima" and int(c.get("target_context_tokens") or 0) == 16384]
+        m8k = [c["id"] for c in gdn_cases if c.get("task") == "mqar" and int(c.get("target_context_tokens") or 0) == 8192]
+        m16k = [c["id"] for c in gdn_cases if c.get("task") == "mqar" and int(c.get("target_context_tokens") or 0) == 16384]
+
+        std_lc_ids = n8k[:4] + n16k[:4] + m8k[:2] + m16k[:2]
+        t2m_lc_ids = n8k[:2] + n16k[:2] + m8k[:2] + m16k[:2]
+        med_lc_ids = n512[:1] + n8k[:1] + m8k[:1] + n16k[:1]
+        full_lc_ids = n8k[:4] + n16k[:6] + m8k[:3] + m16k[:3]
+
+        if std_lc_ids:
+            std_ds["llm_long_context"] = {
+                "item_ids": std_lc_ids,
+                "manifest_source": q4_r2_path.name,
+                "stats": {"n_full": len(gdn_cases), "n_selected": len(std_lc_ids), "context_lengths": [8192, 16384]},
+            }
+            t2m_ds["llm_long_context"] = {
+                "item_ids": t2m_lc_ids,
+                "manifest_source": q4_r2_path.name,
+                "stats": {"n_full": len(gdn_cases), "n_selected": len(t2m_lc_ids), "context_lengths": [8192, 16384]},
+            }
+            med_ds["llm_long_context"] = {
+                "item_ids": med_lc_ids,
+                "manifest_source": q4_r2_path.name,
+                "stats": {
+                    "n_full": len(gdn_cases),
+                    "n_selected": len(med_lc_ids),
+                    "context_lengths": [512, 8192, 16384],
+                    "difficulty_mix": {"easy": 1, "medium": 2, "hard": 1},
+                },
+            }
+            lc_ds["llm_long_context"] = {
+                "item_ids": full_lc_ids,
+                "manifest_source": q4_r2_path.name,
+                "stats": {"n_full": len(gdn_cases), "n_selected": len(full_lc_ids), "context_lengths": [8192, 16384]},
+            }
 
     # --- Cat 5: OCR & Visual KIE (backed by decontaminated configs/ocr_hard_slice_v2.json!) ---
     # Fast (25 pages stratified across all 10 strata & 5 suites) used by `standard` and `ocr-hard-fast`.
@@ -1642,7 +1833,81 @@ def build_hardest_manifest(
                     **estats,
                 }
             )
-        _store_list(vrdu_name, v_rows, std_k=2, t2m_k=None, med_k=2)
+        _store_list(vrdu_name, v_rows, std_k=4, t2m_k=None, med_k=2)
+
+    # --- Cat 5 Public Gov Layout & Legal-Gov OCR (DocLayNet-Gov + PureDocBench-Legal-Gov) ---
+    try:
+        dl_items = load_doclaynet_gov(tier="tier2", **kw)
+        dl_rows = []
+        for it in dl_items:
+            iid = gauntlet_item_key("doclaynet_gov", it)
+            n_tabs = len(it.get("table_texts") or ())
+            n_blks = len(it.get("text_blocks") or ())
+            meta_s = min(1.0, 0.55 * min(1.0, n_tabs / 3.0) + 0.45 * min(1.0, n_blks / 35.0))
+            rs, estats = _discriminative_rank_score({}, meta_s)
+            dl_rows.append(
+                {
+                    "id": iid,
+                    "doc_category": str(it.get("doc_category", "")),
+                    "rank_score": rs,
+                    "meta_score": round(meta_s, 4),
+                    "meta_reason": f"cat={it.get('doc_category')},tables={n_tabs},blocks={n_blks}",
+                    **estats,
+                }
+            )
+        if dl_rows:
+            _store_list("doclaynet_gov", dl_rows, std_k=6, t2m_k=None, med_k=2, stratum_key="doc_category", std_max_per_stratum=3)
+            gov_dl_pick = _select_stratified(dl_rows, min(12, len(dl_rows)), stratum_key="doc_category", max_per_stratum=6)
+            gov_ocr_ds["doclaynet_gov"] = {
+                "item_ids": [r["id"] for r in gov_dl_pick],
+                "stats": _summarize_selection(dl_rows, gov_dl_pick),
+            }
+    except Exception:
+        pass
+
+    try:
+        pdb_lg_items = load_puredocbench_legal_gov(track="clean", **kw)
+        pdb_lg_rows = []
+        for it in pdb_lg_items:
+            iid = gauntlet_item_key("puredocbench_legal_gov", it)
+            n_tabs = len(it.get("tables") or ())
+            n_eqs = len(it.get("equations") or ())
+            n_blks = len(it.get("text_blocks") or ())
+            meta_s = min(1.0, 0.45 * min(1.0, (n_tabs + n_eqs) / 4.0) + 0.55 * min(1.0, n_blks / 40.0))
+            rs, estats = _discriminative_rank_score({}, meta_s)
+            pdb_lg_rows.append(
+                {
+                    "id": iid,
+                    "subcategory": str(it.get("subcategory", "")),
+                    "rank_score": rs,
+                    "meta_score": round(meta_s, 4),
+                    "meta_reason": f"sub={it.get('subcategory')},tables={n_tabs},blocks={n_blks}",
+                    **estats,
+                }
+            )
+        if pdb_lg_rows:
+            _store_list("puredocbench_legal_gov", pdb_lg_rows, std_k=6, t2m_k=None, med_k=2, stratum_key="subcategory", std_max_per_stratum=3)
+            gov_pdb_pick = _select_stratified(pdb_lg_rows, min(12, len(pdb_lg_rows)), stratum_key="subcategory", max_per_stratum=4)
+            gov_ocr_ds["puredocbench_legal_gov"] = {
+                "item_ids": [r["id"] for r in gov_pdb_pick],
+                "stats": _summarize_selection(pdb_lg_rows, gov_pdb_pick),
+            }
+    except Exception:
+        pass
+
+    # Assemble dedicated `gov-ocr` profile combining all public-domain U.S. Gov OCR, Layout & KIE suites
+    if "us_gov_ocr" in ocr_hard_full_ds:
+        gov_ocr_ds["us_gov_ocr"] = ocr_hard_full_ds["us_gov_ocr"]
+    if "puredocbench_en" in ocr_hard_full_ds:
+        pdb_full = ocr_hard_full_ds["puredocbench_en"]
+        gov_ocr_ds["puredocbench_en"] = {
+            **pdb_full,
+            "item_ids": list(pdb_full["item_ids"])[:15],
+            "stats": {**pdb_full.get("stats", {}), "n_selected": min(15, len(pdb_full["item_ids"]))},
+        }
+    for kie_name in ("vrdu_ad_buy", "vrdu_registration", "cord_v2"):
+        if kie_name in std_ds:
+            gov_ocr_ds[kie_name] = std_ds[kie_name]
 
     manifest: dict[str, Any] = {
         "schema_version": HARDEST_MANIFEST_SCHEMA_VERSION,
@@ -1654,26 +1919,29 @@ def build_hardest_manifest(
             "Per-model empirical+metadata ranking maximizing accuracy-signal per minute: "
             "1.35*(1-max_pkg_mean) + 1.80*within_pkg_std + 0.45*(1-overall_mean) + frontier_bonus + 0.30*meta "
             "with 50% floor cap, batch-knee B=8..16 waves, decontaminated configs/ocr_hard_slice_v2.json for Cat 5 OCR, "
+            "LongEmbed (passkey + 2wikimqa) & cross-LLM 8K/16K NoLiMa+MQAR long-context, public Gov OCR/KIE, "
             "and a ~2-minute mixed Easy/Medium/Hard interleaved profile (`medium-2m`)."
         ),
         "profiles": {
             "standard": {
-                "description": "Full-stack hardest gauntlet across all 9 model packages (Cat 1-5 incl. 25-page ocr-hard-fast & full fast-qwen4) + CPU/vpack kernels.",
+                "description": "Full-stack hardest gauntlet across all 9 model packages (Cat 1-6 incl. LongEmbed passkey+2wikimqa, 8K/16K NoLiMa+MQAR, 25p ocr-hard-fast, Banking77, GenRM & full fast-qwen4) + CPU/vpack kernels.",
                 "packages": list(GAUNTLET_PROFILE_PACKAGES["standard"]),
                 "include_decisions": True,
                 "include_ocr": True,
                 "ocr_hard_slice_variant": "fast-25p",
                 "puredocbench_track": "real",
                 "include_longembed_passkey": True,
+                "include_long_context": True,
                 "datasets": std_ds,
                 "manifest_sha256": _sha256_obj(std_ds),
             },
             "text-2m": {
-                "description": "High accuracy-per-minute text-only gauntlet sized to Apple Silicon batching waves (Cat 1 encoders + Cat 3/4 LLMs incl. fast-qwen4 + CPU/vpack; NO decisions, NO OCR).",
+                "description": "High accuracy-per-minute text-only gauntlet sized to Apple Silicon batching waves (Cat 1 encoders incl. LongEmbed passkey+2wikimqa + Cat 3/4 LLMs incl. fast-qwen4 + CPU/vpack; NO decisions, NO OCR).",
                 "packages": list(GAUNTLET_PROFILE_PACKAGES["text-2m"]),
                 "include_decisions": False,
                 "include_ocr": False,
                 "include_longembed_passkey": True,
+                "include_long_context": True,
                 "datasets": t2m_ds,
                 "manifest_sha256": _sha256_obj(t2m_ds),
             },
@@ -1684,8 +1952,19 @@ def build_hardest_manifest(
                 "include_ocr": True,
                 "difficulty_profile": "mixed_easy_medium_hard",
                 "include_longembed_passkey": True,
+                "include_long_context": False,
                 "datasets": med_ds,
                 "manifest_sha256": _sha256_obj(med_ds),
+            },
+            "long-context": {
+                "description": "Dedicated cross-stack long-context gauntlet: LongEmbed passkey (16K/32K) + 2wikimqa (multi-hop) for encoders, and 8K/16K NoLiMa + MQAR across all LLMs (and stock MLX baselines).",
+                "packages": list(GAUNTLET_PROFILE_PACKAGES["long-context"]),
+                "include_decisions": False,
+                "include_ocr": False,
+                "include_longembed_passkey": True,
+                "include_long_context": True,
+                "datasets": lc_ds,
+                "manifest_sha256": _sha256_obj(lc_ds),
             },
             "ocr-hard-fast": {
                 "description": "Fast 25-page stratified decontaminated OCR hard slice drawn from configs/ocr_hard_slice_v2.json (all 10 strata, all 5 suites).",
@@ -1708,6 +1987,16 @@ def build_hardest_manifest(
                 "include_longembed_passkey": False,
                 "datasets": ocr_hard_full_ds,
                 "manifest_sha256": _sha256_obj(ocr_hard_full_ds),
+            },
+            "gov-ocr": {
+                "description": "Public-domain U.S. Government OCR, Layout & KIE benchmark spanning us_gov_ocr, PureDocBench (real + legal/gov), DocLayNet-Gov, VRDU (Ad-Buy + Registration), and CORD-v2.",
+                "packages": list(GAUNTLET_PROFILE_PACKAGES["gov-ocr"]),
+                "include_decisions": False,
+                "include_ocr": True,
+                "puredocbench_track": "real",
+                "include_longembed_passkey": False,
+                "datasets": gov_ocr_ds,
+                "manifest_sha256": _sha256_obj(gov_ocr_ds),
             },
         },
     }
