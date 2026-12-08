@@ -1,0 +1,15 @@
+{
+  "n_audited_lowest_margin_orbits": 10,
+  "n_audited_orbit_vertex_pairs": 80,
+  "all_fe_upward_passed": true,
+  "min_fe_upward_certified_margin": 0.013779951126823207,
+  "max_fe_upward_cholesky_fro_residual": 1.0562264480373842e-13,
+  "min_direct_full_shell_soundness_gap": 4.5028429862536967e-07,
+  "negative_controls": {
+    "NC1_fake_radius_045_rejected": true,
+    "NC2_corrupt_delta6_012_rejected": true,
+    "NC3_dropped_orbit_checksum_caught": true,
+    "NC4_indefinite_matrix_rejected": true
+  },
+  "wall_seconds": 101.54
+}

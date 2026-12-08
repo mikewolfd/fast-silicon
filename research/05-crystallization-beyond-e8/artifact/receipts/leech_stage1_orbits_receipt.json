@@ -1,0 +1,18 @@
+{
+  "t2_orbits": 4,
+  "t2_sizes": [
+    1,
+    98280,
+    8292375,
+    8386560
+  ],
+  "t4_orbits": 31,
+  "t4_checksum_exact_4_24": "281474976710656",
+  "t8_orbits": 4951,
+  "t8_checksum_exact_8_24": "4722366482869645213696",
+  "t8_ball15_pruned": 301,
+  "t8_ext15_remaining": 4650,
+  "t8_ball16_pruned": 301,
+  "t8_ext16_remaining": 4650,
+  "wall_seconds": 248.76
+}

@@ -1,0 +1,123 @@
+{
+  "ticket": "fs-zqss",
+  "module": "verify_t8_orbits_and_ball_50dps.py",
+  "exact_lattice_and_aut": {
+    "det_B16": 4096,
+    "four_B16_dual_integral": true,
+    "quarter_Phi_BW16_equals_dual": true,
+    "aut_generators_verified_over_Q": 38,
+    "aut_generators_distinct_mod8": 38,
+    "all_generators_preserve_L5_tower": true,
+    "zero_float_in_tower_action": true
+  },
+  "tower_replay": {
+    "L1": {
+      "orbits": 3,
+      "points": 256,
+      "exact_pow256": true
+    },
+    "L2": {
+      "orbits": 6,
+      "points": 65536,
+      "exact_pow256": true
+    },
+    "L3": {
+      "orbits": 17,
+      "points": 16777216,
+      "exact_pow256": true
+    },
+    "L4": {
+      "orbits": 60,
+      "points": 4294967296,
+      "exact_pow256": true
+    },
+    "L5": {
+      "orbits": 538,
+      "points": 1099511627776,
+      "exact_pow256": true
+    },
+    "L6_T8": {
+      "orbits": 12997,
+      "points": 281474976710656,
+      "exact_8_16": true
+    }
+  },
+  "matches_stage0_cache_bit_for_bit": true,
+  "all_12997_bz_shifts_verified_in_BW16_exact": true,
+  "ball_r0_47_50dps": {
+    "r0_exact": "47/100",
+    "r_inner_exact": "3/10",
+    "inner_ball_taylor_floor_lb": "657.79777681229589252",
+    "annulus_concave_floor_lb": "61.689747281677250156",
+    "coercivity_quad_floor_lb": "61.689747281677250156",
+    "c_ang0_lb": "62.564350955342005599",
+    "c_ang1_lb": "61.689747281677250156",
+    "tier0_orbits_50dps_covered": 75,
+    "tier0_max_k_plus_R6_ub": "0.461806566066",
+    "minorant_slacks": {
+      "R8": 0.00014328612950872868,
+      "R12": 0.0003230988525571209
+    },
+    "majorant_slacks": {
+      "R8": 0.000555145902188504,
+      "R12": 0.0008292314304151754
+    }
+  },
+  "exact_dyadic_covering_lemmas": {
+    "scale_pow2": 20,
+    "R6_dyad_num": 113512,
+    "R6_dyad_float": 0.10825347900390625,
+    "delta33_num": 28378,
+    "r33_num": 109909,
+    "r33_float": 0.10481739044189453,
+    "delta481_num": 28378,
+    "r481_num": 106182,
+    "r481_float": 0.10126304626464844,
+    "proof_33ball_exact_Q": true,
+    "proof_481ball_exact_Q": true,
+    "proof_eo_lipschitz_exact_one_third": "g'(x) = -2 int_0^1 theta(1-theta) sin(phi+theta*x) dtheta => |g'(x)| <= 2*(1/6) = 1/3 for all real x, phi"
+  },
+  "const_iv_f64": {
+    "pi": [
+      3.141592653589793,
+      3.1415926535897936
+    ],
+    "twopi": [
+      6.283185307179586,
+      6.283185307179587
+    ],
+    "fourpi2": [
+      39.47841760435743,
+      39.47841760435744
+    ],
+    "cvv8": [
+      0.9615483522794878,
+      0.9615483522794879
+    ],
+    "cI8": [
+      0.3591667302576986,
+      0.35916673025769863
+    ],
+    "cvv12": [
+      0.0014994658741165879,
+      0.001499465874116588
+    ],
+    "cI12": [
+      0.0002772945920331989,
+      0.000277294592033199
+    ],
+    "r12_neg_floor": [
+      17.036979734519743,
+      17.036979734519747
+    ],
+    "r0": [
+      0.47,
+      0.47000000000000003
+    ],
+    "r0_sq": [
+      0.22089999999999999,
+      0.2209
+    ]
+  },
+  "wall_seconds": 185.284
+}

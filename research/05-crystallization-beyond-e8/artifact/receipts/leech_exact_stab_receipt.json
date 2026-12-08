@@ -1,0 +1,130 @@
+{
+  "class": "Class A (100% zero-float, python3 -S -B pure stdlib)",
+  "det_Lambda24_int": 68719476736,
+  "golay_weight_enumerator": {
+    "0": 1,
+    "8": 759,
+    "12": 2576,
+    "16": 759,
+    "24": 1
+  },
+  "v4_int": [
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    -3
+  ],
+  "v4_norm2_int": 32,
+  "v6_int": [
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    5
+  ],
+  "v6_norm2_int": 48,
+  "octad_O_for_G6": [
+    0,
+    1,
+    2,
+    13,
+    15,
+    18,
+    21,
+    22
+  ],
+  "d_idx_for_G6": 13,
+  "v4_isotropy": {
+    "generators": [
+      "P_alpha",
+      "xi_0"
+    ],
+    "ranks": [
+      24,
+      288,
+      299
+    ],
+    "v_perp_rank": [
+      275,
+      276
+    ],
+    "negative_controls": {
+      "drop_xi_0_exact_rank": 288,
+      "drop_P_alpha_witness": "2 exact linearly independent invariants (P_perp, P_perp*(G+G^T)*P_perp) => rank <= 298 < 299"
+    },
+    "seconds": 0.2174
+  },
+  "v6_isotropy": {
+    "generators": [
+      "P_alpha",
+      "G_6"
+    ],
+    "ranks": [
+      24,
+      288,
+      299
+    ],
+    "v_perp_rank": [
+      275,
+      276
+    ],
+    "negative_controls": {
+      "drop_G_6_exact_rank": 288,
+      "drop_P_alpha_witness": "2 exact linearly independent invariants (P_perp, P_perp*(G+G^T)*P_perp) => rank <= 298 < 299"
+    },
+    "seconds": 0.3284
+  },
+  "co0_sym2_0_irred": {
+    "generators": [
+      "P_alpha",
+      "P_gamma",
+      "xi_0"
+    ],
+    "ranks": [
+      286,
+      298,
+      299
+    ],
+    "seconds": 0.0051
+  },
+  "total_seconds": 0.561
+}

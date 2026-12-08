@@ -1,0 +1,22 @@
+{
+  "M_grid": 800,
+  "G_lb_sphere_ds_50dps": "0.0656528786836685",
+  "G_ub_mm_w3_bm_50dps": "0.0664550499121862",
+  "p_max_pointwise_zero_pairs": 40.67331554368138,
+  "p_max_pointwise_with_pairs": 44.23381982371211,
+  "continuous_certified_zero_pairs": [
+    0.0,
+    40.5
+  ],
+  "continuous_boxes_zero_pairs": 53,
+  "min_kappa_lb_zero_pairs": 4.7350151342443256e-05,
+  "min_kappa_over_p_0_0p01_zero_pairs": 0.004854415553655922,
+  "continuous_certified_with_pairs": [
+    0.0,
+    44.0
+  ],
+  "continuous_boxes_with_pairs": 58,
+  "min_kappa_lb_with_pairs": 4.7350151342443256e-05,
+  "min_kappa_over_p_0_0p01_with_pairs": 0.004854415553655922,
+  "wall_seconds": 23.93
+}

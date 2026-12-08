@@ -1,0 +1,33 @@
+{
+  "deep_holes": [
+    {
+      "h_exact": [
+        "-1/2",
+        "-1/2",
+        "-1/2",
+        "-1/2",
+        "-1/2",
+        "1/2",
+        "1/2",
+        "-1/2",
+        "-1/2",
+        "1/2",
+        "1/2",
+        "-1/2",
+        "3/2",
+        "-1/2",
+        "-1/2",
+        "-1/2"
+      ],
+      "n_V8_facets": 135,
+      "n_V12_facets": 240,
+      "is_centrally_symmetric": true,
+      "theta_12_inf_local": 0.064825,
+      "theta_12_inf_se_conservative": 0.0034820315729470344,
+      "cvp_cone_exact_matches": 2000,
+      "cvp_cone_total_checks": 2000,
+      "cvp_theta_12": 0.0635
+    }
+  ],
+  "wall_seconds": 13.24
+}

@@ -1,0 +1,82 @@
+{
+  "ticket": "fs-zqss",
+  "module": "verify_bw16_16d_unconditional.py",
+  "zero_float64_trust_gaps": true,
+  "workers_used": 2,
+  "t8_orbits_total": 12997,
+  "t8_orbits_certified": 12997,
+  "t8_orbits_uncertified": 0,
+  "exact_torus_checksum_8_16": 281474976710656,
+  "total_16d_leaves": 17765,
+  "ball_pruned_leaves_50dps": 75,
+  "exterior_c_outward_rounded_leaves": 17690,
+  "note_leaf_count_correction": "Stage-3 D_16 cover {0} U {delta*(+-e_i +- e_j)} has 1 + 4*C(16,2) = 481 balls per orbit; all 481 balls were evaluated per orbit in the original run, giving 8*481 = 3,848 Stage-3 leaves, 17,690 exterior leaves, and 17,765 total leaves.",
+  "global_min_c_gershgorin_margin": 0.9999999720383823,
+  "global_min_lam_pre": 3.0832539550840616e-05,
+  "global_max_H_interval_rad": 1.8376198340774863e-09,
+  "tier_breakdown": {
+    "S1_direct_201_iv": {
+      "orbits": 21,
+      "leaves": 21,
+      "ball_pruned_leaves": 0,
+      "torus_points": 24155769600,
+      "torus_pct": 0.008582,
+      "min_c_gershgorin_margin": 0.9999999891249565,
+      "min_lam_pre": 0.0011529105667723398,
+      "max_H_rad": 1.831480744840519e-09
+    },
+    "S2_33ball_iv": {
+      "orbits": 29,
+      "leaves": 957,
+      "ball_pruned_leaves": 0,
+      "torus_points": 10424574720,
+      "torus_pct": 0.003704,
+      "min_c_gershgorin_margin": 0.9999999865512059,
+      "min_lam_pre": 0.0015015013590022207,
+      "max_H_rad": 1.8366961285209982e-09
+    },
+    "S3_481ball_iv": {
+      "orbits": 8,
+      "leaves": 3848,
+      "ball_pruned_leaves": 0,
+      "torus_points": 640919520,
+      "torus_pct": 0.000228,
+      "min_c_gershgorin_margin": 0.9999999864904614,
+      "min_lam_pre": 0.0015301778756044609,
+      "max_H_rad": 1.8376198340774863e-09
+    },
+    "T0_ball_r0": {
+      "orbits": 75,
+      "leaves": 75,
+      "ball_pruned_leaves": 75,
+      "torus_points": 20818956481,
+      "torus_pct": 0.007396,
+      "min_c_gershgorin_margin": null,
+      "min_lam_pre": null,
+      "max_H_rad": null
+    },
+    "T1_R8_iv": {
+      "orbits": 8136,
+      "leaves": 8136,
+      "ball_pruned_leaves": 0,
+      "torus_points": 225206801707215,
+      "torus_pct": 80.009528,
+      "min_c_gershgorin_margin": 0.9999999855165811,
+      "min_lam_pre": 3.0832539550840616e-05,
+      "max_H_rad": 7.582912076031789e-11
+    },
+    "T2_Full_iv": {
+      "orbits": 4728,
+      "leaves": 4728,
+      "ball_pruned_leaves": 0,
+      "torus_points": 56212134783120,
+      "torus_pct": 19.970562,
+      "min_c_gershgorin_margin": 0.9999999720383823,
+      "min_lam_pre": 0.0004719615794774339,
+      "max_H_rad": 1.8371366650171694e-09
+    }
+  },
+  "uncertified_details": [],
+  "saved_audit_witnesses": 14,
+  "wall_seconds": 3951.34
+}

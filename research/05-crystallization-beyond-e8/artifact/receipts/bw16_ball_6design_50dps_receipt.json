@@ -1,0 +1,37 @@
+{
+  "class": "Class B (50-dps outward-rounded mpmath.iv, full punctured ball 0 < ||k|| <= 47/100)",
+  "r_inner_exact": "3/10",
+  "r0_outer_exact": "47/100",
+  "region_A_inner_ball_taylor": {
+    "range": "(0, 3/10]",
+    "strictly_decreasing_in_r2": true,
+    "c_ang0_lb": "657.79777681229589252",
+    "c_ang1_lb": "5870.8081741006099801",
+    "floor_lb": "657.79777681229589252"
+  },
+  "region_B_overlapping_annulus": {
+    "range": "[3/10, 47/100]",
+    "strictly_concave_in_r2": true,
+    "c_ang0_at_3_10_lb": "182.52799233284036674",
+    "c_ang0_at_47_100_lb": "62.564350955342005599",
+    "c_ang1_at_3_10_lb": "8599.7991711532463402",
+    "c_ang1_at_47_100_lb": "61.689747281677250156",
+    "floor_lb": "61.689747281677250156",
+    "minorant_slacks": {
+      "R8": 0.00014328612950872868,
+      "R12": 0.0003230988525571209
+    },
+    "majorant_slacks": {
+      "R8": 0.000555145902188504,
+      "R12": 0.0008292314304151754
+    }
+  },
+  "combined_full_ball_floor_lb": "61.689747281677250156",
+  "negative_controls": {
+    "NC1_annulus_alone_C0_negative": -696.0990298560444,
+    "NC1_rejected": true,
+    "NC2_fake_r50_100_value": -189.18956042280996,
+    "NC2_rejected": true
+  },
+  "wall_seconds": 0.288
+}

@@ -1,0 +1,287 @@
+{
+  "ticket": "fs-zqss",
+  "module": "exact_f12_bfs_farkas.py",
+  "zero_float64_prunings": true,
+  "uncertified_float64_prunings": 0,
+  "sym_generators_exact_gram_verified": 28,
+  "total_orbits": 4427,
+  "total_proper_faces": 8239670738,
+  "total_vertices": 26160,
+  "euler_characteristic": 2,
+  "exact_primal_interior_witnesses": 33558,
+  "exact_vertex_828_checks": 18,
+  "exact_farkas_dual_prunings_total": 1007,
+  "exact_farkas_dual_breakdown": {
+    "PARALLEL_EMPTY": 14,
+    "LOWER_DIM_FACE": 988,
+    "EMPTY_FACE": 5
+  },
+  "highs_fallbacks_used": 0,
+  "max_farkas_support_size": 9,
+  "max_farkas_denom_bits": 3,
+  "bit_for_bit_parity_with_paper4": true,
+  "exact_moments": {
+    "total_orbits": 4427,
+    "orbits_by_dim": {
+      "0": 3,
+      "1": 11,
+      "2": 33,
+      "3": 122,
+      "4": 338,
+      "5": 685,
+      "6": 976,
+      "7": 986,
+      "8": 695,
+      "9": 357,
+      "10": 145,
+      "11": 51,
+      "12": 16,
+      "13": 6,
+      "14": 2,
+      "15": 1
+    },
+    "f_vector_F_v12": {
+      "0": 26160,
+      "1": 1731720,
+      "2": 23526720,
+      "3": 154405440,
+      "4": 585161010,
+      "5": 1371497400,
+      "6": 2060406180,
+      "7": 2021123070,
+      "8": 1302215912,
+      "9": 547381800,
+      "10": 146444760,
+      "11": 23619330,
+      "12": 2053800,
+      "13": 76608,
+      "14": 828
+    },
+    "euler_characteristic": 2,
+    "vol15_F12_over_sqrt3": "58176427/4925670750",
+    "m2_15_F12_over_sqrt3": "49171027/5910804900",
+    "theta_12_exact": "58176427/1751349600",
+    "theta_8_exact": "1693173173/1751349600",
+    "Ey2_12_int_exact": "245855135/349058562",
+    "Ey2_12_det1_over_sqrt2": "245855135/1396234248",
+    "Ey2_8_int_from_pk": "126880298350/86351831823",
+    "Ey2_8_det1_over_sqrt2": "63440149175/172703663646",
+    "rho_bar_sq_int_exact": "3560875627/1751349600",
+    "c_bw16_over_sqrt2": "4169244829/6052664217600"
+  },
+  "vertex_orbits_verified_all_65760": [
+    {
+      "oid": 4424,
+      "y2_exact": "13/9",
+      "x2_exact": "40/9",
+      "orbit_size": 17280
+    },
+    {
+      "oid": 4425,
+      "y2_exact": "3",
+      "x2_exact": "6",
+      "orbit_size": 240
+    },
+    {
+      "oid": 4426,
+      "y2_exact": "13/9",
+      "x2_exact": "40/9",
+      "orbit_size": 8640
+    }
+  ],
+  "negative_controls": {
+    "ctrl1_trivial_self_normal_rejected": {
+      "accepted": false,
+      "reason": "trivial_fake_farkas_all_support_in_rowspace"
+    },
+    "ctrl2_true_facet_rep0_rejected_as_redundant": {
+      "accepted_farkas": false,
+      "reason": "ACTUALLY_ACTIVE"
+    },
+    "ctrl3a_perturbed_normal_rejected": {
+      "accepted": false,
+      "reason": "vector_sum_nonzero_coord_0",
+      "rep_j": 72
+    },
+    "ctrl3b_negative_lambda_rejected": {
+      "accepted": false,
+      "reason": "negative_or_zero_lams"
+    },
+    "ctrl4_transplanted_dual_on_active_facet_rejected": {
+      "accepted": false,
+      "reason": "vector_sum_nonzero_coord_0",
+      "active_rep": 1
+    }
+  },
+  "layer_stats": {
+    "15": {
+      "orbits": 1,
+      "avg_cand": 828.0,
+      "lps": 2,
+      "active_orbs": 2,
+      "farkas_certified": {},
+      "farkas_seconds": 0.0,
+      "layer_seconds": 0.48
+    },
+    "14": {
+      "orbits": 2,
+      "avg_cand": 827.0,
+      "lps": 18,
+      "active_orbs": 8,
+      "farkas_certified": {
+        "PARALLEL_EMPTY": 2,
+        "LOWER_DIM_FACE": 7,
+        "EMPTY_FACE": 3
+      },
+      "farkas_seconds": 0.06,
+      "layer_seconds": 1.038
+    },
+    "13": {
+      "orbits": 6,
+      "avg_cand": 300.33,
+      "lps": 62,
+      "active_orbs": 34,
+      "farkas_certified": {
+        "PARALLEL_EMPTY": 4,
+        "LOWER_DIM_FACE": 27,
+        "EMPTY_FACE": 1
+      },
+      "farkas_seconds": 0.095,
+      "layer_seconds": 0.935
+    },
+    "12": {
+      "orbits": 16,
+      "avg_cand": 121.69,
+      "lps": 205,
+      "active_orbs": 139,
+      "farkas_certified": {
+        "PARALLEL_EMPTY": 2,
+        "LOWER_DIM_FACE": 65,
+        "EMPTY_FACE": 1
+      },
+      "farkas_seconds": 0.378,
+      "layer_seconds": 3.154
+    },
+    "11": {
+      "orbits": 51,
+      "avg_cand": 68.39,
+      "lps": 688,
+      "active_orbs": 542,
+      "farkas_certified": {
+        "LOWER_DIM_FACE": 146,
+        "PARALLEL_EMPTY": 2
+      },
+      "farkas_seconds": 0.589,
+      "layer_seconds": 13.814
+    },
+    "10": {
+      "orbits": 145,
+      "avg_cand": 35.6,
+      "lps": 1875,
+      "active_orbs": 1704,
+      "farkas_certified": {
+        "LOWER_DIM_FACE": 171
+      },
+      "farkas_seconds": 0.815,
+      "layer_seconds": 48.198
+    },
+    "9": {
+      "orbits": 357,
+      "avg_cand": 23.12,
+      "lps": 4293,
+      "active_orbs": 4063,
+      "farkas_certified": {
+        "LOWER_DIM_FACE": 230
+      },
+      "farkas_seconds": 1.492,
+      "layer_seconds": 164.169
+    },
+    "8": {
+      "orbits": 695,
+      "avg_cand": 15.61,
+      "lps": 7057,
+      "active_orbs": 6879,
+      "farkas_certified": {
+        "LOWER_DIM_FACE": 178
+      },
+      "farkas_seconds": 1.304,
+      "layer_seconds": 313.891
+    },
+    "7": {
+      "orbits": 986,
+      "avg_cand": 11.04,
+      "lps": 8173,
+      "active_orbs": 8044,
+      "farkas_certified": {
+        "LOWER_DIM_FACE": 129,
+        "PARALLEL_EMPTY": 1
+      },
+      "farkas_seconds": 1.538,
+      "layer_seconds": 434.286
+    },
+    "6": {
+      "orbits": 976,
+      "avg_cand": 8.29,
+      "lps": 6562,
+      "active_orbs": 6536,
+      "farkas_certified": {
+        "LOWER_DIM_FACE": 26,
+        "PARALLEL_EMPTY": 1
+      },
+      "farkas_seconds": 0.109,
+      "layer_seconds": 334.401
+    },
+    "5": {
+      "orbits": 685,
+      "avg_cand": 6.54,
+      "lps": 3702,
+      "active_orbs": 3693,
+      "farkas_certified": {
+        "LOWER_DIM_FACE": 9,
+        "PARALLEL_EMPTY": 1
+      },
+      "farkas_seconds": 0.021,
+      "layer_seconds": 206.881
+    },
+    "4": {
+      "orbits": 338,
+      "avg_cand": 5.22,
+      "lps": 1440,
+      "active_orbs": 1440,
+      "farkas_certified": {
+        "PARALLEL_EMPTY": 1
+      },
+      "farkas_seconds": 0.001,
+      "layer_seconds": 116.72
+    },
+    "3": {
+      "orbits": 122,
+      "avg_cand": 4.07,
+      "lps": 390,
+      "active_orbs": 390,
+      "farkas_certified": {},
+      "farkas_seconds": 0.0,
+      "layer_seconds": 43.133
+    },
+    "2": {
+      "orbits": 33,
+      "avg_cand": 3.03,
+      "lps": 84,
+      "active_orbs": 84,
+      "farkas_certified": {},
+      "farkas_seconds": 0.0,
+      "layer_seconds": 12.527
+    },
+    "1": {
+      "orbits": 11,
+      "avg_cand": 2.0,
+      "lps": 18,
+      "active_orbs": 18,
+      "farkas_certified": {},
+      "farkas_seconds": 0.0,
+      "layer_seconds": 8.138
+    }
+  },
+  "farkas_wall_seconds": 6.404,
+  "total_wall_seconds": 1771.753
+}

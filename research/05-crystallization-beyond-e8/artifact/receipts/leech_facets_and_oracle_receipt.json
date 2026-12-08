@@ -1,0 +1,54 @@
+{
+  "class": "Class C (Exact-CVP Ray-Marching & Antithetic Periodic Crystal Oracle)",
+  "N_raymarch": 300000,
+  "fallbacks": 0,
+  "non_voronoi_hits": 0,
+  "hits_R4": 298875,
+  "hits_R6": 1125,
+  "theta_4": 0.99625,
+  "theta_6": 0.00375,
+  "theta_se": 0.00011159357060332822,
+  "E4_unim": 0.709117497301408,
+  "E4_se": 0.00013833423514464819,
+  "E6_unim": 0.30184930847787134,
+  "E6_se": 0.0011632396917426193,
+  "G_raw": 0.06575603376182065,
+  "G_raw_se": 1.0663557071052432e-05,
+  "G_ray": 0.06574866313820461,
+  "G_ray_se": 5.318164436354179e-06,
+  "G_mccullough_ref": 0.06575238,
+  "z_G_ray_vs_mccullough": -0.6988993739979101,
+  "unimodular_hessian_coeffs": {
+    "cvv4": 1.567407781672143e-05,
+    "cI4": 1.875187945762403e-06,
+    "cvv6": 4.510561788675269e-10,
+    "cI6": 2.3473062216150757e-11,
+    "rho_bar2": 1.001875,
+    "alpha_perp": 0.008952122006968245,
+    "alpha_par": 0.0883859522464108,
+    "c_leech": 0.0007460101672473537
+  },
+  "k0_2torsion_v4_evals": {
+    "min": 0.06484146126837279,
+    "max": 0.19333218799616964
+  },
+  "physical_oracle_checks": [
+    {
+      "dir": "w_long (|| k0)",
+      "eps_unim": 0.06,
+      "est_dG_over_eps2": 0.0038435209613520774,
+      "se": 0.00015551602364377362,
+      "analytic_pred": 0.0040277539165868665,
+      "z_sigma": -1.184655773200547
+    },
+    {
+      "dir": "w_trans (perp k0)",
+      "eps_unim": 0.06,
+      "est_dG_over_eps2": 0.0011899880204686688,
+      "se": 0.00015211918838709484,
+      "analytic_pred": 0.0013508637764244353,
+      "z_sigma": -1.0575638593757746
+    }
+  ],
+  "wall_seconds": 52.757
+}
