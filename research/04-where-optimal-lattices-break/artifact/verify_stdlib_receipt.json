@@ -5,11 +5,11 @@
     "c2": "223/40320",
     "c140_pos": true,
     "c142_neg": true,
-    "seconds": 0.0014
+    "seconds": 0.0011
   },
   "bw16_isotropy_and_moments": {
-    "iso_seconds": 2.7572,
-    "mom_seconds": 0.0005,
+    "iso_seconds": 2.0294,
+    "mom_seconds": 0.0011,
     "theta_12": "58176427/1751349600",
     "c_over_sqrt2": "4169244829/6052664217600"
   },
@@ -17,14 +17,33 @@
     "dim": 527,
     "chars": 496,
     "pairs": 992,
-    "seconds": 0.0537
+    "seconds": 0.0476
   },
   "l5_ebch_structure": {
     "index": 32,
     "cosets_dH6": 31,
     "A6": 32,
     "tau": 31744,
-    "seconds": 0.1255
+    "seconds": 0.109
   },
-  "total_seconds": 2.939
+  "l5_aut_and_irreps": {
+    "aut_order": 10158080,
+    "irrep_dims": [
+      31,
+      496
+    ],
+    "dim_End": 2,
+    "monomial_only": true,
+    "negative_controls": 4,
+    "seconds": 0.8707
+  },
+  "leech_deep_hole_and_harmonics": {
+    "theta6_inf": "775607743029880384086470706/6302523225223689273758408905",
+    "curvature_limit": "6009539382269750670558479134/157563080630592231843960222625",
+    "explicit_deep_holes_verified": 3,
+    "harmonic_branching_json_matched": true,
+    "negative_controls": 4,
+    "seconds": 1.1243
+  },
+  "total_seconds": 4.184
 }

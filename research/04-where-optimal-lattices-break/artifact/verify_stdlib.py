@@ -16,10 +16,20 @@ Verifies with ZERO third-party packages and ZERO floating-point arithmetic:
      split 496 distinct 1D characters, AGL(5,2) is 2-transitive on all 992 ordered
      pairs, and B_H = I_8 otimes (H_4 / 2) in Aut(BW_32) conjugates diag((-1)^{i_0})
      to pure off-diagonal P_{xor 1}.
-  5. L_5 = L_0 + sum_{j=1}^5 Z(2u_j) = sqrt(8)*Lambda_{B+}(eBCH[32,11,12])^* exact
-     GF(32) coset structure: all 31 nonzero cosets have exact Hamming distance
-     d_H = 6 (A_6 = 32), subgroup closure 2*(2u_j) in 4D_32 subset L_0, pairwise
-     disjoint cosets, and exact tau = 31,744.
+  5. L_5 = L_0 + sum_{j=1}^5 Z(2u_j) = sqrt(8)*Lambda_{B+}(eBCH[32,21,6]^perp)^* exact
+     GF(32) coset structure (where eBCH[32,21,6]^perp = span{1, Tr(ax), Tr(bx^3)} is
+     the Gold-x^3 [32,11,12] dual-BCH code): all 31 nonzero cosets have exact Hamming
+     distance d_H = 6 (A_6 = 32), subgroup closure 2*(2u_j) in 4D_32 subset L_0,
+     pairwise disjoint cosets, and exact tau = 31,744.
+  6. L_5 exact full automorphism group |Aut(L_5)| = 10,158,080 (zero non-monomial
+     automorphisms), Gold-x^3 vs narrow-sense eBCH[32,11,12] non-equivalence,
+     exact 2-irrep splitting Sym^2_0(R^32) = D_0(31) (+) O(496), exact two-eigenvalue
+     Hessian formulas, and 4/4 negative controls (`verify_l5_aut_irreps_stdlib.py`).
+  7. Leech Lambda_24 exact p -> inf deep-hole limit (Siegel mass M_24, all 23 Niemeier
+     Coxeter-number laws, theta_6^(inf) > 1/12, curvature limit +0.03814 > 0, 3 explicit
+     Golay deep-hole exact-CVP checks), exact pure-Q U_12/U_16 harmonic branching tensors
+     matching `exact_harmonic_branching_q.json`, and 4/4 negative controls
+     (`verify_leech_deep_hole_stdlib.py`).
 """
 
 from fractions import Fraction
@@ -56,14 +66,14 @@ def check_e8_lp_moments():
     assert all(ratios[i] < ratios[i + 1] for i in range(len(ratios) - 1))
     assert ratios[69] < Fraction(8, 9) < ratios[70]  # p=140 vs p=142
     dt = time.perf_counter() - t0
-    print(f"[PASS 1/5] E_8 exact rational L^p moments (91 moments, c_2=223/40320, c_140>0>c_142) [{dt:.3f}s]")
+    print(f"[PASS 1/7] E_8 exact rational L^p moments (91 moments, c_2=223/40320, c_140>0>c_142) [{dt:.3f}s]")
     return {"moments": len(M), "c2": str(c2), "c140_pos": True, "c142_neg": True, "seconds": round(dt, 4)}
 
 
 def check_bw16_isotropy_and_moments():
     t0 = time.perf_counter()
     res = subprocess.run(
-        [sys.executable, "-S", str(HERE / "exact_stab_v12_stdlib.py")],
+        [sys.executable, "-S", "-B", str(HERE / "exact_stab_v12_stdlib.py")],
         capture_output=True, text=True, check=True,
     )
     assert "Proposition 4.1(c) CERTIFIED" in res.stdout
@@ -96,8 +106,8 @@ def check_bw16_isotropy_and_moments():
     assert c_over_sqrt2 == Fraction(4169244829, 6052664217600)
     assert c_over_sqrt2 > 0
     dt_mom = time.perf_counter() - t1
-    print(f"[PASS 2/5] BW_16 Prop 4.1(c) S_{{v12}} strict isotropy (python3 -S, rank 135/136) [{dt_iso:.3f}s]")
-    print(f"[PASS 3/5] BW_16 exact rational moments, U_pyr==U_pk, prime-11 cancel, c>0 [{dt_mom:.3f}s]")
+    print(f"[PASS 2/7] BW_16 Prop 4.1(c) S_{{v12}} strict isotropy (python3 -S, rank 135/136) [{dt_iso:.3f}s]")
+    print(f"[PASS 3/7] BW_16 exact rational moments, U_pyr==U_pk, prime-11 cancel, c>0 [{dt_mom:.3f}s]")
     return {
         "iso_seconds": round(dt_iso, 4),
         "mom_seconds": round(dt_mom, 4),
@@ -198,7 +208,7 @@ def check_bw32_irreducibility_pure_stdlib():
             val = sum(H4[r][k] * D4[k] * H4[c][k] for k in range(4))
             assert val == (4 if c == (r ^ 1) else 0)
     dt = time.perf_counter() - t0
-    print(f"[PASS 4/5] BW_32 exact Sym^2_0(R^32) irreducibility (dim=527, pure stdlib) [{dt:.3f}s]")
+    print(f"[PASS 4/7] BW_32 exact Sym^2_0(R^32) irreducibility (dim=527, pure stdlib) [{dt:.3f}s]")
     return {"dim": 527, "chars": 496, "pairs": 992, "seconds": round(dt, 4)}
 
 
@@ -288,14 +298,52 @@ def check_l5_ebch_structure_pure_stdlib():
         tau_total += a6 * 32
     assert tau_total == 31744
     dt = time.perf_counter() - t0
-    print(f"[PASS 5/5] L_5 = L_0 + sum Z(2u_j) = sqrt(8)*Lambda_{{B+}}(eBCH[32,11,12])^* exact index-32 group, 31/31 d_H=6 (A_6=32), tau=31,744 [{dt:.3f}s]")
+    print(f"[PASS 5/7] L_5 = L_0 + sum Z(2u_j) = sqrt(8)*Lambda_{{B+}}(eBCH[32,21,6]^perp)^* exact index-32 group, 31/31 d_H=6 (A_6=32), tau=31,744 [{dt:.3f}s]")
     return {"index": 32, "cosets_dH6": 31, "A6": 32, "tau": tau_total, "seconds": round(dt, 4)}
+
+
+def check_l5_aut_and_irreps_pure_stdlib():
+    t0 = time.perf_counter()
+    res = subprocess.run(
+        [sys.executable, "-S", "-B", str(HERE / "verify_l5_aut_irreps_stdlib.py")],
+        capture_output=True, text=True, check=True,
+    )
+    assert "ALL 6 CLASS-A ZERO-FLOAT PURE-STDLIB CHECKS PASSED" in res.stdout
+    dt = time.perf_counter() - t0
+    print(f"[PASS 6/7] L_5 exact |Aut(L_5)|=10,158,080 (monomial only), Gold-x^3!=ns-eBCH, Sym^2_0=D_0(31)(+)O(496), 4/4 NCs [{dt:.3f}s]")
+    return {
+        "aut_order": 10158080,
+        "irrep_dims": [31, 496],
+        "dim_End": 2,
+        "monomial_only": True,
+        "negative_controls": 4,
+        "seconds": round(dt, 4),
+    }
+
+
+def check_leech_deep_hole_and_harmonics_pure_stdlib():
+    t0 = time.perf_counter()
+    res = subprocess.run(
+        [sys.executable, "-S", "-B", str(HERE / "verify_leech_deep_hole_stdlib.py")],
+        capture_output=True, text=True, check=True,
+    )
+    assert "ALL PURE-STDLIB ZERO-FLOAT CHECKS + 4 NEGATIVE CONTROLS PASSED" in res.stdout
+    dt = time.perf_counter() - t0
+    print(f"[PASS 7/7] Lambda_24 exact p->inf Case A (Siegel M_24, 23 Niemeier, theta_6^(inf)>1/12, +0.03814>0) + pure-Q U_12/U_16 branching, 4/4 NCs [{dt:.3f}s]")
+    return {
+        "theta6_inf": "775607743029880384086470706/6302523225223689273758408905",
+        "curvature_limit": "6009539382269750670558479134/157563080630592231843960222625",
+        "explicit_deep_holes_verified": 3,
+        "harmonic_branching_json_matched": True,
+        "negative_controls": 4,
+        "seconds": round(dt, 4),
+    }
 
 
 def main():
     t0 = time.perf_counter()
     print("=" * 84)
-    print("PAPER #4 ZERO-DEPENDENCY, ZERO-FLOAT PURE-STDLIB VERIFIER (`python3 -S`)")
+    print("PAPER #4 ZERO-DEPENDENCY, ZERO-FLOAT PURE-STDLIB VERIFIER (`python3 -S -B`)")
     print("=" * 84)
     receipt = {
         "python_S_zero_third_party": True,
@@ -303,11 +351,13 @@ def main():
         "bw16_isotropy_and_moments": check_bw16_isotropy_and_moments(),
         "bw32_irreducibility": check_bw32_irreducibility_pure_stdlib(),
         "l5_ebch_structure": check_l5_ebch_structure_pure_stdlib(),
+        "l5_aut_and_irreps": check_l5_aut_and_irreps_pure_stdlib(),
+        "leech_deep_hole_and_harmonics": check_leech_deep_hole_and_harmonics_pure_stdlib(),
     }
     receipt["total_seconds"] = round(time.perf_counter() - t0, 3)
     (HERE / "verify_stdlib_receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print("=" * 84)
-    print(f"ALL 5 ZERO-FLOAT PURE-STDLIB CHECKS PASSED in {receipt['total_seconds']:.3f}s!")
+    print(f"ALL 7 ZERO-FLOAT PURE-STDLIB CHECKS PASSED in {receipt['total_seconds']:.3f}s!")
     print("=" * 84)
 
 

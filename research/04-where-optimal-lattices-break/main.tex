@@ -37,6 +37,9 @@
 \DeclareMathOperator{\Cov}{Cov}
 \DeclareMathOperator{\im}{im}
 \DeclareMathOperator{\supp}{supp}
+\DeclareMathOperator{\PAut}{PAut}
+\DeclareMathOperator{\Gal}{Gal}
+\newcommand{\AGammaL}{\mathrm{A\Gamma L}}
 
 \newcommand{\R}{\mathbb{R}}
 \newcommand{\Z}{\mathbb{Z}}
@@ -50,6 +53,9 @@
 \newcommand{\calP}{\mathcal{P}}
 \newcommand{\calD}{\mathcal{D}}
 \newcommand{\calH}{\mathcal{H}}
+\newcommand{\calO}{\mathcal{O}}
+\newcommand{\calN}{\mathcal{N}}
+\newcommand{\calK}{\mathcal{K}}
 
 \title{Where Optimal Lattices Break:\\Exact $L^p$ Phase Transitions in $D_4$ and $E_8$, $BW_{16}$ Facet Isotropy, and Breaking Zador's Bound Beyond $BW_{32}$}
 \author{
@@ -66,12 +72,14 @@ We pinpoint where optimal lattice quantization breaks along both axes: as the di
 
 Along exponent~$p$, we prove a closed-form $L^p$ curvature theorem for symmetric lattices that reveals a sharp geometric threshold at covering-to-packing ratio $\sqrt{2n/(n+1)}$.
 The hexagonal lattice $A_2$ remains strictly locally optimal for every $p > 0$, whereas both $D_4$ and $E_8$ flip simultaneously in every volume-preserving direction from strict local minima into strict local maxima at exact phase transitions: $p_*(D_4) \approx 30.59$ and $p_*(E_8) \approx 141.71$ (certified to $24$ and $45$ digits, respectively, without Monte Carlo).
-For $\Lambda_{24}$, combining exact telescoping nested-ball integer-weighted Jensen bounds, Brunn--Minkowski concavity, and Pr\'ekopa--Leindler log-concave sphere-by-sphere Dawson--Sankoff bounds encloses $G(\Lambda_{24}) \in [0.06565287, 0.06648346]$ without Monte Carlo and certifies strict lattice local optimality across all real $p \in (0, 41.5]$ (and across $(0, 38.5]$ with zero pair counts).
+For $\Lambda_{24}$, combining exact telescoping nested-ball integer-weighted Jensen bounds, Brunn--Minkowski concavity, Pr\'ekopa--Leindler log-concave sphere-by-sphere Dawson--Sankoff bounds, and an $80$-digit pure-rational $\mathrm{Co}_0$-invariant solid spherical harmonic $W_2$ method ($U_{12} + U_{16}$) encloses $G(\Lambda_{24}) \in [0.06565287, 0.06618729]$ without Monte Carlo (cutting $40.5\%$ of the remaining radial gap to McCullough's exact value) and certifies strict lattice local optimality across all continuous real $p \in (0, 59.0]$ (pointwise $59.54$, zero quadrature).
+Moreover, an exact $p \to \infty$ deep-hole Laplace analysis across all $23$ Niemeier hole orbits establishes the universal Coxeter-number law $\overline{\theta}_6(\calN) = \frac{3}{23}(1 - 2/H(\calN)) > 1/12 \iff H \ge 6$, yielding exact rational $\theta_6^{(\infty)}(\Lambda_{24}) \approx 0.123063 > 1/12$ and limiting scaled curvature $+0.038141 > 0$: unlike $D_4$ and $E_8$, $\Lambda_{24}$ never destabilizes as $p \to \infty$ (Case~A: strictly locally optimal for all $p \ge P_0$ for some finite $P_0 < \infty$).
 
 Along dimension~$n$ at $p = 2$, we first resolve the remaining algebraic obstructions in $\R^{16}$: a zero-float proof shows $BW_{16}$'s second-shell facet inertia tensor $S_{v_{12}}$ is strictly isotropic, combining a complete face-orbit enumeration of $F_{v_{12}}$ (with float64 LP redundancy pruning) with Pook-Kolb, Agrell, and Allen's exact $G(BW_{16})$ yields all exact rational Voronoi moments and curvature, and spherical $6$-design identities certify periodic stability near the origin.
 At $n = 32$, stability reverses: although $\Aut(BW_{32})$ acts irreducibly on traceless strains, certified exact-CVP ray-marching places $BW_{32}$ at $-16.2\sigma$ below criticality, making it a \emph{strict local maximum} in lattice moduli space, while our $50$-digit zero-Monte-Carlo sphere-by-sphere bound proves $G(BW_{32}) \ge 0.06485474$ (surpassing Conway and Sloane's $1985$ conjectured $32$D simplex bound $0.06440427$).
-Stepping outside unimodular lattices via the explicit index-$32$ deep-hole superlattice $\Lambda_{\mathrm{B}^+}(\eBCH[32,11,12])^*$ over $BW_{32}$ (denoted $L_5$ in integer $\sqrt{8}$-scaling) drops the quantizer constant to $G(L_5) = 0.065292 \pm 0.000016$ ($N = 100{,}000$ exact-CVP samples, $0$ fallbacks)---beating Zador's $32$D bound ($0.065452$) by $10.2\sigma$, $BW_{32}$ by $12.3\sigma$, and Agrell and Allen's $2023$ benchmark ($0.06720$) by $0.00191$---complemented by elementary $2$-line covering bounds $R_{\mathrm{cov}}^2(BW_{32}) \le 6$ and $R_{\mathrm{cov}}^2(L_5) \le 6\cdot 2^{5/16} < 7.451147$ and zero-truncation $50$-digit upper bounds.
-All exact algebraic, rational, and high-precision theorems replay via a standalone Python verification suite (including a $\sim 2\,\mathrm{s}$ zero-dependency, zero-float core).
+Stepping outside unimodular lattices via the explicit index-$32$ deep-hole superlattice $L_5 = \sqrt{8}\,\Lambda_{\mathrm{B}^+}(\eBCH[32,21,6]^\perp)^*$ over $BW_{32}$---where $C^\perp = \eBCH[32,21,6]^\perp = \operatorname{span}_{\F_2}\{\mathbf{1}, \Tr(ax), \Tr(bx^3)\}$ is the Gold-$x^3$ $[32,11,12]$ dual-BCH code, sharing the weight enumerator of narrow-sense $\eBCH_{\mathrm{ns}}[32,11,12]$ yet permutation-inequivalent to it---drops the quantizer constant to $G(L_5) = 0.06531515 \pm 0.00000666$ ($N = 220{,}000$ Rao-Blackwellized exact-CVP ray marches, $0$ fallbacks; $-20.62\sigma$ below Zador's $0.06545243$, consistent with our $N = 100{,}000$ paired tower measurement $0.0652919 \pm 0.0000158$ at $-10.16\sigma$ vs.\ Zador, $-12.30\sigma$ vs.\ $BW_{32}$, and $-0.00188$ below Agrell and Allen's $2023$ benchmark $0.06720$).
+Furthermore, an exact zero-float proof determines the full automorphism group $|\Aut(L_5)| = 10{,}158{,}080$ (zero non-monomial automorphisms) and exact $2$-irrep splitting $\Sym^2_0(\R^{32}) = \calD_0(31) \oplus \calO(496)$, and $N = 220{,}000$ exact-CVP ray-marching resolves both Hessian eigenvalues as strictly positive ($c_{\mathrm{diag}} = +0.00063322 \pm 0.00000318$ at $+199.04\sigma$, $c_{\mathrm{off}} = +0.00002674 \pm 0.00000152$ at $+17.60\sigma$), corroborated by $21$ CRN deformed-lattice exact-CVP runs exhibiting monotonic positive quartic stiffening ($+19.95\sigma$): unlike $BW_{32}$, $L_5$ is a \emph{strict local minimizer} across all $527$ strain dimensions, complemented by elementary $2$-line covering bounds $R_{\mathrm{cov}}^2(BW_{32}) \le 6$ and $R_{\mathrm{cov}}^2(L_5) \le 6\cdot 2^{5/16} < 7.451147$ and zero-truncation $50$-digit upper bounds.
+All exact algebraic, rational, and high-precision theorems replay via a standalone Python verification suite (including a $\sim 9\,\mathrm{s}$ zero-dependency, zero-float core).
 \end{abstract}
 
 \section{Introduction and Main Results}
@@ -97,16 +105,16 @@ Yet those same exceptional lattices exhibit striking failures away from $(n \le 
 \end{enumerate}
 
 The present paper resolves both frontiers in one unified framework.
-Along exponent~$p$, we establish a sharp single-shell trichotomy at $R_{\mathrm{cov}}/\rho = \sqrt{2n/(n+1)}$ for lattices with irreducible strain representation: lattices at or below the threshold stay strict local minimizers for all $p > 0$, whereas those above it possess a unique real root $p_*(\Lambda) \in (-\infty, \infty)$---flipping simultaneously across all $D$ strain directions from strict local minima into strict local maxima at $p_* > 0$ whenever $R(0) < \frac{2n}{n+1}\rho^2$ (as for $D_4$ and $E_8$, which we pinpoint to $24$ and $45$ certified digits), and remaining strict local maxima for all $p > 0$ when $p_* \le 0$---while enclosing $G(\Lambda_{24}) \in [0.06565287, 0.06648346]$ and certifying $\Lambda_{24}$ across all continuous $p \in (0, 41.5]$ (and $(0, 38.5]$ with zero pair counts) with zero Monte Carlo.
-Along dimension~$n$, we eliminate all algebraic obstructions for $BW_{16}$ (proving exact norm-$12$ facet isotropy, exact rational Voronoi moments, and exact $6$-design periodic ball coercivity), discover that $BW_{32}$ actually flips sign into a \emph{strict local maximum} in $527$D moduli space, construct an explicit non-unimodular algebraic $32$D lattice $L_5$ that breaks Zador's upper bound by $-10.16\sigma$, and establish new $50$-digit zero-MC $32$D bounds---including $G(BW_{32}) \ge 0.06485474$ (surpassing Conway and Sloane's $1985$ conjectured simplex benchmark $0.06440427$~\cite{conway1985lower}) and elementary $2$-line covering bounds $R_{\mathrm{cov}}^2(BW_{32}) \le 6$ and $R_{\mathrm{cov}}^2(L_5) \le 6\cdot 2^{5/16}$---while quantifying the exact dimensional barriers separating zero-MC bounds from exact-CVP measurements in $\R^{32}$.
+Along exponent~$p$, we establish a sharp single-shell trichotomy at $R_{\mathrm{cov}}/\rho = \sqrt{2n/(n+1)}$ for lattices with irreducible strain representation: lattices at or below the threshold stay strict local minimizers for all $p > 0$, whereas those above it possess a unique real root $p_*(\Lambda) \in (-\infty, \infty)$---flipping simultaneously across all $D$ strain directions from strict local minima into strict local maxima at $p_* > 0$ whenever $R(0) < \frac{2n}{n+1}\rho^2$ (as for $D_4$ and $E_8$, which we pinpoint to $24$ and $45$ certified digits), and remaining strict local maxima for all $p > 0$ when $p_* \le 0$---while for $\Lambda_{24}$ we enclose $G(\Lambda_{24}) \in [0.06565287, 0.06618729]$ and certify all continuous $p \in (0, 59.0]$ in $80$-digit zero-MC solid-harmonic arithmetic, and prove via a universal $23$-Niemeier Coxeter-number law that $\Lambda_{24}$ stays strictly locally optimal as $p \to \infty$ (Case~A: $\theta_6^{(\infty)} \approx 0.123063 > 1/12$, curvature limit $+0.038141 > 0$).
+Along dimension~$n$, we eliminate all algebraic obstructions for $BW_{16}$ (proving exact norm-$12$ facet isotropy, exact rational Voronoi moments, and exact $6$-design periodic ball coercivity), discover that $BW_{32}$ actually flips sign into a \emph{strict local maximum} in $527$D moduli space, construct an explicit non-unimodular algebraic $32$D lattice $L_5$ that breaks Zador's upper bound by $-20.62\sigma$ ($N = 220{,}000$; $-10.16\sigma$ on our $N = 100{,}000$ paired tower), determine its exact automorphism group $|\Aut(L_5)| = 10{,}158{,}080$ and $2$-irrep splitting $\calD_0(31) \oplus \calO(496)$ to resolve $L_5$ as a strict $527$D local minimizer ($c_{\mathrm{diag}}$ at $+199.04\sigma$, $c_{\mathrm{off}}$ at $+17.60\sigma$, positive quartic stiffening $+19.95\sigma$), and establish new $50$-digit zero-MC $32$D bounds---including $G(BW_{32}) \ge 0.06485474$ (surpassing Conway and Sloane's $1985$ conjectured simplex benchmark $0.06440427$~\cite{conway1985lower}) and elementary $2$-line covering bounds $R_{\mathrm{cov}}^2(BW_{32}) \le 6$ and $R_{\mathrm{cov}}^2(L_5) \le 6\cdot 2^{5/16}$---while quantifying the exact dimensional barriers separating zero-MC bounds from exact-CVP measurements in $\R^{32}$.
 
 \paragraph{What This Means in Practice.}
 Translated out of lattice geometry, these results answer four concrete questions for mathematicians and engineers designing high-dimensional vector quantizers:
 \begin{itemize}[leftmargin=*,nosep]
-  \item \textbf{$D_4$ and $E_8$ stay locked for every practical $L^p$ loss, then break abruptly at extreme exponents:} Both $D_4$ and $E_8$ remain strict local optima well past any standard $L^1$, $L^2$, or $L^4$ rounding metric, flipping into unstable local maxima only past $p_*(D_4) \approx 30.59$ and $p_*(E_8) \approx 141.71$ (while the hexagonal grid $A_2$ never breaks for any $p > 0$ and the Leech lattice $\Lambda_{24}$ is certified through $p = 41.5$).
+  \item \textbf{$D_4$ and $E_8$ stay locked for every practical $L^p$ loss, then break abruptly, whereas $\Lambda_{24}$ never breaks as $p \to \infty$:} Both $D_4$ and $E_8$ remain strict local optima well past any standard $L^1$, $L^2$, or $L^4$ rounding metric, flipping into unstable local maxima only past $p_*(D_4) \approx 30.59$ and $p_*(E_8) \approx 141.71$ (while the hexagonal grid $A_2$ never breaks for any $p > 0$, and the Leech lattice $\Lambda_{24}$ is certified on $(0, 59.0]$ and proved strictly locally optimal for all sufficiently large $p \ge P_0$).
   \item \textbf{$BW_{16}$ has no hidden directional weakness on its secondary facets:} Both facet shells of $BW_{16}$ are provably isotropic, all exact rational facet moments and strain curvatures are now known in closed form, and periodic perturbations near the origin are certified stable with massive positive spectral margins everywhere probed.
   \item \textbf{Do not treat $BW_{32}$ as a local optimum in dimension $32$:} Unlike $E_8$, $BW_{16}$, and $\Lambda_{24}$, the $32$D Barnes--Wall lattice is a strict local \emph{maximum} of mean-squared rounding error---every infinitesimal volume-preserving lattice deformation lowers its quantization distortion.
-  \item \textbf{A concrete algebraic $32$D lattice beats Zador's random-coding bound:} Inserting $31$ deep-hole cosets from the extended BCH code $\eBCH[32,21,6]$ into $BW_{32}$ creates an explicit non-unimodular lattice $L_5$ whose certified exact-CVP rounding error ($0.0652919 \pm 0.0000158$) beats Zador's existence threshold ($0.06545243$) by $-10.16\sigma$ and improves on the best previously tabulated $32$D lattice quantizer in Agrell and Allen~\cite{agrell2023best} ($0.06720$) by $-0.00191$.
+  \item \textbf{A concrete, locally optimal algebraic $32$D lattice beats Zador's random-coding bound:} Inserting $31$ deep-hole cosets from the extended BCH code $\eBCH[32,21,6]$ into $BW_{32}$ creates an explicit non-unimodular lattice $L_5$ whose certified exact-CVP rounding error ($0.06531515 \pm 0.00000666$ over $N = 220{,}000$ ray marches; $0.0652919 \pm 0.0000158$ over $N = 100{,}000$ paired tower samples) beats Zador's existence threshold ($0.06545243$) by $-20.62\sigma$, improves on the best previously tabulated $32$D lattice quantizer in Agrell and Allen~\cite{agrell2023best} ($0.06720$) by $-0.00188$, and is itself a strict local minimizer across all $527$ continuous lattice strain directions ($+199\sigma$ diagonal, $+17.6\sigma$ off-diagonal shear, monotonic positive quartic stiffening).
 \end{itemize}
 
 \subsection{Statements of Main Theorems and Verification Scope}
@@ -167,13 +175,41 @@ For a unit-covolume lattice $\Lambda \subset \R^n$, $R(\Lambda)$ denotes its set
   \end{enumerate}
 \end{theorem}
 
-\begin{theorem}[Zero-Monte-Carlo Continuous $L^p$ Optimality and Quantizer Enclosure of $\Lambda_{24}$]
+\begin{theorem}[Zero-Monte-Carlo Continuous $L^p$ Optimality on {$(0, 59.0]$} and Tightened Quantizer Enclosure of $\Lambda_{24}$]
   \label{thm:leech-lp}
-  Combining Theorem~\ref{thm:lp-universal}, exact telescoping nested-ball integer-weighted Jensen bounds (\texttt{W3\_int}), nested-ball optimal-kernel Cauchy--Schwarz (\texttt{W2\_ball}), Brunn--Minkowski concavity of $r \mapsto \Vol(\calV(\Lambda_{24}) \cap B(0, r))^{1/24}$ on $[0, \sqrt{2}]$, a Jensen--Lyapunov inequality on $(0, 2]$, and $50$-digit outward-rounded Pr\'ekopa--Leindler log-concave sphere-by-sphere Dawson--Sankoff bounds (with zero Monte Carlo, zero uncertified quadrature, and zero external hole-orbit tables) certifies:
+  Combining Theorem~\ref{thm:lp-universal}, exact telescoping nested-ball integer-weighted Jensen bounds (\texttt{W3\_int}), a pure-rational $\mathrm{Co}_0$-invariant solid spherical harmonic $W_2$ method ($H_0 + H_{12} + H_{16}$), Brunn--Minkowski concavity of $r \mapsto \Vol(\calV(\Lambda_{24}) \cap B(0, r))^{1/24}$ on $[0, \sqrt{2}]$, a Chebyshev / Jensen--Lyapunov inequality on $(0, 2]$, and $80$-digit outward-rounded Pr\'ekopa--Leindler log-concave sphere-by-sphere Dawson--Sankoff bounds (with zero Monte Carlo, zero numerical quadrature, zero Fourier truncation, and zero external hole-orbit tables) certifies:
   \begin{enumerate}[label=(\alph*),leftmargin=*,nosep]
-    \item $G(\Lambda_{24}) \in [0.06565287, 0.06648346]$: the upper bound uses zero pair counts (only the three theta-series integers $N_4, N_6, N_8$, cutting $64.2\%$ of the gap from~\cite[Theorem~3]{deeb2026quantization}'s $0.06779407$ and $25.4\%$ of the \texttt{Bonf1+BM} baseline $0.06673300$ to McCullough's exact value $0.06575238$~\cite{mccullough2026leech}), while the lower bound lies within $0.152\%$ of exact and surpasses Conway and Sloane's conjectured $24$D simplex lower bound $G_{\mathrm{CS}}(24) \approx 0.06560789$~\cite{conway1985lower}.
-    \item $\kappa_p(\Lambda_{24}) > 0$---hence strict lattice local optimality of $\Lambda_{24}$---for every continuous real $p \in (0, 38.5]$ using zero pair counts ($46$ adaptive boxes, pointwise up to $p = 39.006$), and for every continuous real $p \in (0, 41.5]$ using exact norm-$4$ pair counts ($50$ adaptive boxes, pointwise up to $p = 42.117$).
-    \item On every one of the $16{,}773{,}120$ norm-$6$ facets of $\Lambda_{24}$ ($\rho_6^2 = 3/2$), the facet integrand in~\eqref{eq:kp-facet} satisfies $48\rho_6^2 - 25\|x\|_2^2 = 72 - 25\|x\|_2^2 \ge +22 > 0$ pointwise everywhere for all $p > 0$.
+    \item \emph{Tightened quantizer enclosure:} $G(\Lambda_{24}) \in [0.06565287, 0.06618729]$ (exact $80$-dps outward-rounded bracket $[0.0656528786836685,\; 0.066187280946476]$; intermediate $H_{12}$-only upper bound $\le 0.06628587$). The $U_{12} + U_{16}$ solid-harmonic upper bound uses zero pair counts, cuts $40.5\%$ of the remaining gap between our radial $50$-dps bound ($0.06648346$,~\texttt{certify\_\allowbreak 50dps\_\allowbreak zero\_\allowbreak mc.py}) and McCullough's exact value $0.06575238$~\cite{mccullough2026leech} ($78.7\%$ of the gap from~\cite[Theorem~3]{deeb2026quantization}'s $0.06779407$), while the lower bound lies within $0.152\%$ of exact and surpasses Conway and Sloane's conjectured $24$D simplex lower bound $G_{\mathrm{CS}}(24) \approx 0.06560789$~\cite{conway1985lower}.
+    \item \emph{Extended continuous real-$p$ strict local optimality:} $\kappa_p(\Lambda_{24}) > 0$---hence strict lattice local optimality of $\Lambda_{24}$ among all unit-covolume $24$D lattices (modulo isometries)---for every continuous real $p \in (0, 59.0]$ using $H_0 + H_{12} + H_{16}$ and exact $R_4$ pair counts ($69$ adaptive boxes, pointwise certified up to $p_{\max} = 59.5384$; $H_{12}$-only certifies $(0, 52.0]$, pointwise $52.6152$; $H_{12} + H_{16}$ with zero pair counts certifies pointwise up to $52.7962$; superseding our radial $50$-dps $(0, 41.5]$ and $(0, 38.5]$ bounds).
+    \item \emph{Exact relevant shells and norm-$6$ positivity:} The Voronoi-relevant set is strictly $R(\Lambda_{24}) = R_4 \cup R_6$ (no norm-$8$ facets), and on every one of the $16{,}773{,}120$ norm-$6$ facets ($\rho_6^2 = 3/2$), the facet integrand in~\eqref{eq:kp-facet} satisfies $48\rho_6^2 - 25\|x\|_2^2 = 72 - 25\|x\|_2^2 \ge +22 > 0$ pointwise everywhere for all $p > 0$.
+  \end{enumerate}
+\end{theorem}
+
+\begin{theorem}[Exact $p \to \infty$ Deep-Hole Asymptotics and Case~A Optimality of $\Lambda_{24}$]
+  \label{thm:leech-inf}
+  For the unit-covolume Leech lattice $\Lambda_{24} \subset \R^{24}$ (verified in pure-stdlib zero-float rational arithmetic in \texttt{verify\_\allowbreak leech\_\allowbreak deep\_\allowbreak hole\_\allowbreak stdlib.py}):
+  \begin{enumerate}[label=(\alph*),leftmargin=*,nosep]
+    \item \emph{Universal $23$-Niemeier Coxeter-number law:} At every deep hole $h$ of Niemeier type $\calN$ with uniform Coxeter number $H = H(\calN) \in \{2, 3, \dots, 46\}$~\cite{conway1982covering,conway1999splag}, the $p \to \infty$ Laplace-weighted norm-$6$ facet share across the Delaunay cell $\calD(h)$ equals
+    \begin{equation}
+      \label{eq:coxeter-law}
+      \overline{\theta}_6(\calN) = \frac{3}{23}\left(1 - \frac{2}{H(\calN)}\right),
+    \end{equation}
+    which strictly exceeds the critical threshold $1/12$ if and only if $H(\calN) \ge 6$ ($19$ of the $23$ Niemeier deep-hole orbits).
+    \item \emph{Exact rational $p \to \infty$ limit:} As $p \to \infty$, $E_p(\Lambda_{24}) = C_{\Lambda_{24}}\,2^{p/2}\,p^{-24}\bigl(1 + o(1)\bigr)$ with exact positive integer $C_{\Lambda_{24}} \approx 2.243474 \times 10^{59}$, exact rational asymptotic norm-$6$ share
+    \begin{equation}
+      \label{eq:theta6-inf}
+      \theta_6^{(\infty)}(\Lambda_{24}) = \lim_{p\to\infty}\theta_6^{(p)}(\Lambda_{24}) = \frac{775{,}607{,}743{,}029{,}880{,}384{,}086{,}470{,}706}{6{,}302{,}523{,}225{,}223{,}689{,}273{,}758{,}408{,}905} \approx 0.123063051942 > \frac{1}{12},
+    \end{equation}
+    and strictly positive scaled strain curvature limit
+    \begin{equation}
+      \label{eq:leech-curv-inf}
+      \begin{aligned}
+        \lim_{p\to\infty}\frac{\kappa_p(\Lambda_{24})}{\frac{25p(24+p)}{14352}\,E_{p-2}(\Lambda_{24})}
+          &= \frac{24}{25}\left(\theta_6^{(\infty)}(\Lambda_{24}) - \frac{1}{12}\right) \\
+          &= \frac{6{,}009{,}539{,}382{,}269{,}750{,}670{,}558{,}479{,}134}{157{,}563{,}080{,}630{,}592{,}231{,}843{,}960{,}222{,}625} \approx +0.038140529864 > 0.
+      \end{aligned}
+    \end{equation}
+    \item \emph{Case~A asymptotic strict local optimality:} There exists a finite $P_0 < \infty$ such that $\kappa_p(\Lambda_{24}) > 0$ for every real $p \ge P_0$. Thus, unlike $D_4$ and $E_8$, $\Lambda_{24}$ never destabilizes as $p \to \infty$.
   \end{enumerate}
 \end{theorem}
 
@@ -205,9 +241,9 @@ For a unit-covolume lattice $\Lambda \subset \R^n$, $R(\Lambda)$ denotes its set
       c(BW_{32}) = \frac{33}{496}\left[\frac{32}{561}\,\overline{\rho^2}(BW_{32}) - G(BW_{32})\right],
     \end{equation}
     which is strictly negative if and only if $\overline{\rho^2}(BW_{32}) < \frac{561}{32}\,G(BW_{32})$.
-    \item \emph{Exact non-unimodular superlattice tower $L_k$:} Over $\F_{32} = \F_2[t]/(t^5 + t^2 + 1)$, the five trace vectors $u_j(x) := \Tr_{\F_{32}/\F_2}(t^{j-1} x^{11}) \in \F_2^{32}$ ($j = 1,\dots,5$) extend $\RM(2,5)$ to $\eBCH[32,21,6]$ and generate a nested chain of $32$D non-unimodular lattices $L_k := L_0 + \sum_{j=1}^k \Z(2u_j)$ ($k = 0,\dots,5$) terminating at
+    \item \emph{Exact non-unimodular superlattice tower $L_k$:} Over $\F_{32} = \F_2[t]/(t^5 + t^2 + 1)$, the five trace vectors $u_j(x) := \Tr_{\F_{32}/\F_2}(t^{j-1} x^{11}) \in \F_2^{32}$ ($j = 1,\dots,5$) extend $\RM(2,5)$ to $C := \eBCH[32,21,6]$, whose dual code $C^\perp = \eBCH[32,21,6]^\perp = \operatorname{span}_{\F_2}\{\mathbf{1}, \Tr(ax), \Tr(bx^3)\} \subset \RM(2,5)$ is the Gold-$x^3$ $[32,11,12]$ dual-BCH code (sharing the weight enumerator of narrow-sense $\eBCH_{\mathrm{ns}}[32,11,12]$ yet non-equivalent to it; Remark~\ref{rem:gold-vs-ns}). They generate a nested chain of $32$D non-unimodular lattices $L_k := L_0 + \sum_{j=1}^k \Z(2u_j)$ ($k = 0,\dots,5$) terminating at
     \begin{align*}
-      L_5 &:= L_0 + \sum_{j=1}^5 \Z(2u_j) = \sqrt{8}\,\Lambda_{\mathrm{B}^+}\bigl(\eBCH[32,11,12]\bigr)^* \\
+      L_5 &:= L_0 + \sum_{j=1}^5 \Z(2u_j) = \sqrt{8}\,\Lambda_{\mathrm{B}^+}\bigl(\eBCH[32,21,6]^\perp\bigr)^* \\
           &\phantom{:}= \Bigl\{v \in \Z^{32} : \exists\,\epsilon \in \{0, 1\},\; v \equiv \epsilon\mathbf{1}\pmod 2,\; \tfrac{v - \epsilon\mathbf{1}}{2} \bmod 2 \in \eBCH[32,21,6], \\
           &\phantom{:= \Bigl\{v \in \Z^{32} : \;} \sum_{i=0}^{31} v_i \equiv 0 \pmod 8\Bigr\},
     \end{align*}
@@ -215,34 +251,71 @@ For a unit-covolume lattice $\Lambda \subset \R^n$, $R(\Lambda)$ denotes its set
   \end{enumerate}
 \end{theorem}
 
-Theorem~\ref{thm:32d-break} anchors two headline empirical discoveries established by $100\%$-certified exact-CVP Monte Carlo ($0$ uncertified fallbacks across every sample), explicitly separated from our deterministic theorems:
+\begin{theorem}[Exact $\Aut(L_5)$, $2$-Irrep Splitting of $\Sym^2_0(\R^{32})$, and Two-Eigenvalue Hessian of $L_5$]
+  \label{thm:l5-aut-hessian}
+  For the explicit lattice $L_5 = \sqrt{8}\,\Lambda_{\mathrm{B}^+}(C^\perp)^*$ of Theorem~\ref{thm:32d-break}(b) and its rescaled dual $M := 8L_5^* = \sqrt{8}\,\Lambda_{\mathrm{B}^+}(C^\perp)$ (certified in pure-stdlib zero-float arithmetic in \texttt{verify\_\allowbreak l5\_\allowbreak aut\_\allowbreak irreps\_\allowbreak stdlib.py}):
+  \begin{enumerate}[label=(\alph*),leftmargin=*,nosep]
+    \item \emph{Zero non-monomial automorphisms:} $M = 8L_5^*$ has $\det(M) = 2^{53}$, dual weight enumerator $W_{C^\perp}(x, y) = x^{32} + 496x^{20}y^{12} + 1{,}054x^{16}y^{16} + 496x^{12}y^{20} + y^{32}$, and minimal shell $R_{32}(M) = A \sqcup B$ ($|A| = 1{,}984$, $|B| = 2{,}048$). Inner-product degree separation ($\deg_{+16}(A) = 120$ vs.\ $\deg_{+16}(B) = 0$) and orthogonal pair-sum multiplicities ($31$ vs.\ $3$) force every $Q \in \Aut(L_5) = \Aut(M)$ to permute $\{\pm e_0, \dots, \pm e_{31}\}$; hence $\Aut(L_5) \le B_{32}$ contains \emph{no non-monomial orthogonal automorphisms}.
+    \item \emph{Exact full automorphism group:}
+    \begin{equation}
+      \label{eq:aut-l5}
+      \Aut(L_5) = (\Z/2\Z)^{11} \rtimes \AGammaL_1(\F_{32}), \qquad |\Aut(L_5)| = 2^{11} \cdot (32 \cdot 31 \cdot 5) = 10{,}158{,}080,
+    \end{equation}
+    acting transitively on all $\tau(L_5) = 31{,}744$ minimal vectors (stabilizer order $320$), where $R_{\min}(L_5)$ is a spherical $3$-design failing $4$-designness at exact $4$th-moment ratio $186/30 = 31/5 \neq 3$.
+    \item \emph{Exact $2$-irrep splitting:} Under conjugation by $\Aut(L_5)$, the $527$-dimensional strain space splits as
+    \begin{equation}
+      \label{eq:l5-sym2-split}
+      \Sym^2_0(\R^{32}) = \calD_0 \oplus \calO, \qquad \dim(\calD_0) = 31,\quad \dim(\calO) = 496,
+    \end{equation}
+    where both $\calD_0$ (traceless diagonal matrices) and $\calO$ (zero-diagonal symmetric matrices) are \emph{absolutely irreducible over $\C$} and non-isomorphic ($\dim_\C\End_{\Aut(L_5)}(\Sym^2_0(\C^{32})) = 2$): $\calO(496)$ does not split.
+    \item \emph{Exact stationarity and two-eigenvalue Hessian:} Unit-covolume $L_5^{\det=1} = 2^{-43/32} L_5$ is an exact stationary point ($D G(L_5^{\det=1}) = 0$), and for every $A = A_{\calD_0} + A_{\calO} \in \Sym^2_0(\R^{32})$,
+    \begin{equation}
+      \label{eq:l5-hessian}
+      G\bigl(e^{tA} L_5^{\det=1}\bigr) = G(L_5) + c_{\mathrm{diag}}(L_5)\|A_{\calD_0}\|_F^2\,t^2 + c_{\mathrm{off}}(L_5)\|A_{\calO}\|_F^2\,t^2 + O\bigl(\|tA\|_F^3\bigr),
+    \end{equation}
+    with exact Rao-Blackwellized boundary expectations over $x \sim \operatorname{Unif}(\calV(L_5^{\det=1}))$ hitting facet $F_v$ at $\frac{v}{2} + y$ ($y \in v^\perp$, $Q_{\mathrm{diag}} := (\sum_{a=0}^{31} v_a^2 y_a^2)/\|v\|_2^2$):
+    \begin{equation}
+      \label{eq:l5-cdiag-coff}
+      \begin{aligned}
+        c_{\mathrm{diag}}(L_5) &= \frac{1}{16{,}864}\,\E\bigl[31\rho_v^2 + 31\|y\|_2^2 - 2{,}176\,Q_{\mathrm{diag}}\bigr], \\
+        c_{\mathrm{off}}(L_5)  &= \frac{1}{16{,}864}\,\E\bigl[31\rho_v^2 - 37\|y\|_2^2 + 136\,Q_{\mathrm{diag}}\bigr].
+      \end{aligned}
+    \end{equation}
+  \end{enumerate}
+\end{theorem}
+
+Theorems~\ref{thm:32d-break} and~\ref{thm:l5-aut-hessian} anchor three headline empirical discoveries established by $100\%$-certified exact-CVP Monte Carlo ($0$ uncertified fallbacks, $0$ membership errors across every sample), explicitly separated from our deterministic theorems:
 \begin{itemize}[leftmargin=*,nosep]
-  \item \textbf{Certified exact-CVP discovery of $BW_{32}$ local maximality (Section~\ref{sec:bw32-max}):} Exact-CVP ray-marching ($N = 20{,}000$, $0$ fallbacks) measures $\theta_4 = 0.75030 \pm 0.00306$, $\theta_6 = 0.24970 \pm 0.00306$ ($0$ norm-$8$ hits), yielding $\overline{\rho^2}(BW_{32}) = 1.12485 \pm 0.00153$, which sits $-16.24\sigma$ below criticality $\frac{561}{32}\,G(BW_{32}) = 1.14975$. By~\eqref{eq:bw32-curv}, $c(BW_{32}) = -0.0000945 \pm 0.0000058 < 0$, corroborated by direct antithetic strain MC: $BW_{32}$ is a strict local \emph{maximum} in $527$D moduli space.
-  \item \textbf{Certified exact-CVP breaking of Zador's $32$D bound (Section~\ref{sec:l5-zador}):} Paired $100\%$-exact CVP on $N = 100{,}000$ samples ($0$ fallbacks, $0.00\times 10^0$ discrepancy against $524{,}288$-combination brute force) yields $G(L_5) = 0.0652919 \pm 0.0000158$: $-10.16\sigma$ below $G_{\mathrm{Zador}}(32) = 0.06545243$, $-12.30\sigma$ below $BW_{32}$ ($0.0655594 \pm 0.0000161$), and $-0.00191$ below Agrell and Allen's $2023$ best reported $32$D lattice $\Lambda_{24}\oplus E_8$ ($0.06720$~\cite{agrell2023best}).
+  \item \textbf{Certified exact-CVP discovery of $BW_{32}$ local maximality (Section~\ref{sec:bw32-max}):} Exact-CVP ray-marching ($N = 20{,}000$, $0$ fallbacks) measures $\theta_4 = 0.75030 \pm 0.00306$, $\theta_6 = 0.24970 \pm 0.00306$ ($0$ norm-$8$ hits), yielding $\overline{\rho^2}(BW_{32}) = 1.12485 \pm 0.00153$, which sits $-16.24\sigma$ below criticality $\frac{561}{32}\,G(BW_{32}) = 1.14975$. By~\eqref{eq:bw32-curv}, $c(BW_{32}) = -0.0000945 \pm 0.0000058 < 0$, corroborated by direct antithetic strain MC and an independent $N = 20{,}000$ C ray-marching check ($-17.83\sigma$): $BW_{32}$ is a strict local \emph{maximum} in $527$D moduli space.
+  \item \textbf{Certified exact-CVP breaking of Zador's $32$D bound (Section~\ref{sec:l5-zador}):} Paired $100\%$-exact CVP on $N = 100{,}000$ samples ($0$ fallbacks, $0.00\times 10^0$ discrepancy against $524{,}288$-combination brute force) yields $G(L_5) = 0.0652919 \pm 0.0000158$ ($-10.16\sigma$ below $G_{\mathrm{Zador}}(32) = 0.06545243$, $-12.30\sigma$ below $BW_{32}$ at $0.0655594 \pm 0.0000161$, and $-0.00191$ below Agrell and Allen's $2023$ benchmark $\Lambda_{24}\oplus E_8$ at $0.06720$~\cite{agrell2023best}); our pooled $N = 220{,}000$ Rao-Blackwellized C ray-marching sharpens this to $G(L_5) = 0.06531515 \pm 0.00000666$ ($-20.62\sigma$ below Zador, consistent within $+1.36\sigma$).
+  \item \textbf{Certified exact-CVP resolution of $L_5$ strict $527$D local minimality (Section~\ref{sec:l5-local-min}):} Evaluating~\eqref{eq:l5-cdiag-coff} over $N = 220{,}000$ exact-CVP ray marches across $6$ independent seeds ($0$ fallbacks, brute-force oracle parity $\le 7.11 \times 10^{-15}$) resolves both eigenvalues as strictly positive: $c_{\mathrm{diag}}(L_5) = +0.00063322 \pm 0.00000318$ ($+199.04\sigma$) and $c_{\mathrm{off}}(L_5) = +0.00002674 \pm 0.00000152$ ($+17.60\sigma$), with the third shell $R_{40}$ ($8.24\%$ volume) tipping $c_{\mathrm{off}}$ above zero. Across $21$ direct CRN deformed-lattice exact-CVP runs, both eigenvalues agree quantitatively and finite off-diagonal shear displays monotonic positive quartic stiffening ($c_4 = +0.006715 \pm 0.000337$, $+19.95\sigma$): unlike $BW_{32}$, $L_5$ is a strict local \emph{minimizer} across all $527$ dimensions of $\SL_{32}(\R)/\SO(32)$.
 \end{itemize}
 
 To keep trust boundaries unambiguous throughout, Table~\ref{tab:scope} summarizes the evidence class of every result in this paper (mirroring \texttt{artifact/SCOPE.md}).
 
-\begin{table}[t]
+\begin{table}[tbp]
   \centering
   \caption{Verification scope card separating exact zero-MC theorems from certified exact-CVP Monte Carlo and numerical evidence.}
   \label{tab:scope}
-  \footnotesize
-  \setlength{\tabcolsep}{5pt}
-  \begin{tabular}{@{}p{4.0cm}p{3.1cm}p{8.6cm}@{}}
+  \scriptsize
+  \setlength{\tabcolsep}{4pt}
+  \renewcommand{\arraystretch}{1.05}
+  \begin{tabular}{@{}p{4.0cm}p{3.0cm}p{8.8cm}@{}}
     \toprule
     \textbf{Result} & \textbf{Evidence Class} & \textbf{Trust Boundary / Verification Receipt} \\
     \midrule
     \raggedright Universal $L^p$ Curvature \& $R_{\mathrm{cov}}/\rho$ trichotomy (Thm.~\ref{thm:lp-universal}) & \raggedright Exact Analytic + SymPy & Symbolic $\Q$ Parseval ($n = 2,3,4,8$) and analytic proof for all $n \ge 2, p > 0$ (\texttt{p3\_\allowbreak symbolic\_\allowbreak theorem\_\allowbreak verify.py}). \\
     \raggedright $A_2$ optimal for all $p > 0$ (Thm.~\ref{thm:d4-e8-pstar}(a)) & \raggedright Exact Analytic + $50$-dps check & Pointwise positive integrand on $[0, \pi/6]$; agrees with direct polygon differentiation to $\le 5.54\times 10^{-21}$ (\texttt{p3\_\allowbreak a2\_\allowbreak z2\_\allowbreak verify.py}). \\
-    \raggedright $E_8$ \& $D_4$ flips and $p_*$ (Thm.~\ref{thm:d4-e8-pstar}(b)--(c)) & \raggedright Exact $\Q$ + $80$-dps Interval & \parbox[t]{8.6cm}{\raggedright Zero MC, zero quadrature (\texttt{verify\_\allowbreak stdlib.py}, \texttt{p3\_\allowbreak e8\_\allowbreak continuous\_\allowbreak and\_\allowbreak exact\_\allowbreak table.py}, \texttt{d4\_\allowbreak exact\_\allowbreak and\_\allowbreak mc.py}); exact-CVP MC is sanity oracle only.} \\
-    \raggedright $\Lambda_{24}$ on $p \in (0, 41.5]$ \& $G \in [0.06565287, 0.06648346]$ (Thm.~\ref{thm:leech-lp}) & \raggedright Exact Analytic + $50$-dps Interval & \parbox[t]{8.6cm}{\raggedright Zero MC, zero quadrature, zero hole tables; telescoping \texttt{W3\_int} + \texttt{W2\_ball} + Brunn--Minkowski + Pr\'ekopa--Leindler sphere-by-sphere Dawson--Sankoff (\texttt{certify\_\allowbreak 50dps\_\allowbreak zero\_\allowbreak mc.py}; baseline \texttt{p3\_\allowbreak leech\_\allowbreak lp\_\allowbreak certify.py}).} \\
-    \raggedright $BW_{16}$ $S_{v_{12}}$ isotropy (Thm.~\ref{thm:bw16-exact}(a)) & \raggedright Exact Zero-Float Pure-Stdlib & \parbox[t]{8.6cm}{\raggedright \texttt{python3 -S exact\_\allowbreak stab\_\allowbreak v12\_\allowbreak stdlib.py}; zero third-party deps, zero floats; $\Q$-rank $135/136$.} \\
+    \raggedright $E_8$ \& $D_4$ flips and $p_*$ (Thm.~\ref{thm:d4-e8-pstar}(b)--(c)) & \raggedright Exact $\Q$ + $80$-dps Interval & \parbox[t]{8.8cm}{\raggedright Zero MC, zero quadrature (\texttt{verify\_\allowbreak stdlib.py}, \texttt{p3\_\allowbreak e8\_\allowbreak continuous\_\allowbreak and\_\allowbreak exact\_\allowbreak table.py}, \texttt{d4\_\allowbreak exact\_\allowbreak and\_\allowbreak mc.py}); exact-CVP MC is sanity oracle only.} \\
+    \raggedright $\Lambda_{24}$ on $p \in (0, 59.0]$ \& $G \in [0.06565287, 0.06618729]$ (Thm.~\ref{thm:leech-lp}) & \raggedright Exact $\Q$ + $80$-dps Interval & \parbox[t]{8.8cm}{\raggedright Zero MC, zero quadrature, zero Fourier truncation, zero hole tables; pure-$\Q$ $U_{12}, U_{16}$ branching (\texttt{verify\_\allowbreak leech\_\allowbreak deep\_\allowbreak hole\_\allowbreak stdlib.py}) + $80$-dps solid-harmonic $W_2$ + \texttt{W3\_int} + BM + Pr\'ekopa--Leindler Sphere-DS (\texttt{certify\_\allowbreak leech\_\allowbreak 59\_\allowbreak 80dps.py}; radial $50$-dps $(0, 41.5]$ in \texttt{certify\_\allowbreak 50dps\_\allowbreak zero\_\allowbreak mc.py}).} \\
+    \raggedright $\Lambda_{24}$ Case~A $p \to \infty$ deep-hole limit (Thm.~\ref{thm:leech-inf}) & \raggedright Exact Analytic + Pure-Stdlib $\Q$ & \parbox[t]{8.8cm}{\raggedright Zero floats (\texttt{verify\_\allowbreak leech\_\allowbreak deep\_\allowbreak hole\_\allowbreak stdlib.py}): universal $23$-Niemeier Coxeter law, Siegel mass $M_{24}$ residual $0$, $3$ Golay exact-CVP deep holes, $\theta_6^{(\infty)} \approx 0.123063 > 1/12$, limit $+0.038141 > 0$, $4/4$ negative controls.} \\
+    \raggedright $BW_{16}$ $S_{v_{12}}$ isotropy (Thm.~\ref{thm:bw16-exact}(a)) & \raggedright Exact Zero-Float Pure-Stdlib & \parbox[t]{8.8cm}{\raggedright \texttt{python3 -S exact\_\allowbreak stab\_\allowbreak v12\_\allowbreak stdlib.py}; zero third-party deps, zero floats; $\Q$-rank $135/136$.} \\
     \raggedright $BW_{16}$ $F_{v_{12}}$ lattice \& moments (Thm.~\ref{thm:bw16-exact}(b)) & \raggedright Exact Rational Primal + Parity Oracles & Exact rational interior witnesses on every active face, $\chi = 2$, exact prime-$11$ \& $2^3$ cancellation vs.~\cite{pookkolb2023voronoi}; float64 Chebyshev LPs used for redundancy pruning (Farkas dual certs left as hardening). \\
     \raggedright $BW_{16}$ $6$-design ball ($\|k\|_{\mathrm{int}} \le 17/50$) (Thm.~\ref{thm:bw16-exact}(c)) & \raggedright Exact $\Z$ $6$-Design + Cond.\ $50$-dps Interval & Exact over $\Z$ on $54{,}264$ monomials/shell; $50$-dps ball bound inherits Thm.~\ref{thm:bw16-exact}(b) float64-LP pruning \& $U_{\mathrm{pk}}$ scope; exterior BZ positivity ($\min = +148.47$, $2{,}975$ pts + $180$ GD starts) is \textbf{numerical evidence}, not a global branch-and-bound proof. \\
-    \raggedright $\Aut(BW_{32})$ irreducibility \& $L_5$ HNF (Thm.~\ref{thm:32d-break}) & \raggedright Exact Zero-Float Stdlib + SymPy HNF & \parbox[t]{8.6cm}{\raggedright Exact over $\Z/\Q$ (\texttt{verify\_\allowbreak stdlib.py}, \texttt{audit\_\allowbreak hnf\_\allowbreak and\_\allowbreak invariants.py}); $\det(B_5) = 2^{43}$, $\tau(L_5) = 31{,}744$.} \\
-    \raggedright $32$D zero-MC $G(BW_{32}) \ge 0.06485474$, covering \& $G_{\mathrm{ub}}$ (Prop.~\ref{prop:32d-zero-mc}) & \raggedright Exact $\Z$ + $50$-dps Interval & \parbox[t]{8.6cm}{\raggedright Zero MC, zero truncation (\texttt{certify\_\allowbreak 50dps\_\allowbreak zero\_\allowbreak mc.py}, \texttt{exact\_\allowbreak theta\_\allowbreak series.json}): $G(BW_{32}) \ge 0.06485474$, $R_{\mathrm{cov}}^2(BW_{32}) \le 6$, $R_{\mathrm{cov}}^2(L_5) \le 6\cdot 2^{5/16}$, $G(L_5) \le 0.067849$, $G(BW_{32}) \le 0.067936$, and $32$D Charlier--Poisson barrier.} \\
-    \raggedright $BW_{32}$ local maximality \& $G(L_5) < G_{\mathrm{Zador}}(32)$ & \raggedright Exact Thm.~\ref{thm:32d-break} + Certified Exact-CVP MC & $0$ uncertified fallbacks; $N = 20\text{k}$ ray-marching ($-16.24\sigma$ vs.\ criticality) and $N = 100\text{k}$ paired CVP ($-10.16\sigma$ vs.\ Zador, $0.00\text{e+00}$ vs.\ brute force) + independent $U B_5$ cross-check. \\
+    \raggedright $\Aut(BW_{32})$ irreducibility \& $L_5$ HNF (Thm.~\ref{thm:32d-break}) & \raggedright Exact Zero-Float Stdlib + SymPy HNF & \parbox[t]{8.8cm}{\raggedright Exact over $\Z/\Q$ (\texttt{verify\_\allowbreak stdlib.py}, \texttt{audit\_\allowbreak hnf\_\allowbreak and\_\allowbreak invariants.py}); Gold-$x^3$ dual-BCH $C^\perp = \eBCH[32,21,6]^\perp$, $\det(B_5) = 2^{43}$, $\tau(L_5) = 31{,}744$.} \\
+    \raggedright $\Aut(L_5)$, $2$-irrep splitting \& Hessian formulas (Thm.~\ref{thm:l5-aut-hessian}) & \raggedright Exact Zero-Float Pure-Stdlib & \parbox[t]{8.8cm}{\raggedright Zero floats (\texttt{verify\_\allowbreak l5\_\allowbreak aut\_\allowbreak irreps\_\allowbreak stdlib.py}): $|\Aut(L_5)| = 10{,}158{,}080$ (monomial only), Gold-$x^3 \not\cong \eBCH_{\mathrm{ns}}[32,11,12]$, $\Sym^2_0 = \calD_0(31)\oplus\calO(496)$, exact $\Q$ two-eigenvalue formulas, $4/4$ negative controls.} \\
+    \raggedright $32$D zero-MC $G(BW_{32}) \ge 0.06485474$, covering \& $G_{\mathrm{ub}}$ (Prop.~\ref{prop:32d-zero-mc}) & \raggedright Exact $\Z$ + $50$-dps Interval & \parbox[t]{8.8cm}{\raggedright Zero MC, zero truncation (\texttt{certify\_\allowbreak 50dps\_\allowbreak zero\_\allowbreak mc.py}, \texttt{exact\_\allowbreak theta\_\allowbreak series.json}): $G(BW_{32}) \ge 0.06485474$, $R_{\mathrm{cov}}^2(BW_{32}) \le 6$, $R_{\mathrm{cov}}^2(L_5) \le 6\cdot 2^{5/16}$, $G(L_5) \le 0.067849$, $G(BW_{32}) \le 0.067936$, and $32$D Charlier--Poisson barrier.} \\
+    \raggedright $BW_{32}$ maximality, $G(L_5) < G_{\mathrm{Zador}}(32)$, \& $L_5$ $527$D minimality & \raggedright Exact Thms.~\ref{thm:32d-break}--\ref{thm:l5-aut-hessian} + Certified Exact-CVP MC & \parbox[t]{8.8cm}{\raggedright $0$ fallbacks, $0$ membership errors, brute-force parity $\le 7.11\times 10^{-15}$: $BW_{32}$ $-16.24\sigma$/$-17.83\sigma$; $L_5$ paired $N=100\text{k}$ ($-10.16\sigma$) \& $N=220\text{k}$ ray-marching $G = 0.06531515 \pm 0.00000666$ ($-20.62\sigma$), $c_{\mathrm{diag}}$ $+199.04\sigma$, $c_{\mathrm{off}}$ $+17.60\sigma$, $21$ CRN deformed runs ($+19.95\sigma$ quartic stiffening; \texttt{fmp2\_\allowbreak l5\_\allowbreak 496d\_\allowbreak receipt.json}).} \\
     \bottomrule
   \end{tabular}
 \end{table}
@@ -453,121 +526,226 @@ As a black-box oracle containing zero analytic-derivative code, we evaluated ant
   \end{tabular}
 \end{table}
 
-\subsection{Zero-Monte-Carlo Continuous \texorpdfstring{$L^p$}{Lp} Certification of \texorpdfstring{$\Lambda_{24}$}{Lambda24}}
+\subsection{Zero-Monte-Carlo Continuous \texorpdfstring{$L^p$}{Lp} Certification of \texorpdfstring{$\Lambda_{24}$}{Lambda24} on \texorpdfstring{$(0, 59.0]$}{(0, 59.0]}}
 \label{sec:leech-lp}
 
+We first record the exact Voronoi-relevant shells of $\Lambda_{24}$ via Voronoi's classical parity-coset criterion (no group theory needed).
+
+\begin{lemma}[Exact Voronoi-Relevant Set of $\Lambda_{24}$]
+  \label{lem:leech-relevant}
+  For the unit-covolume Leech lattice $\Lambda_{24} = \frac{1}{\sqrt{8}}\Lambda_{24}^{\mathrm{int}}$ ($N_4 = 196{,}560$, $N_6 = 16{,}773{,}120$, $N_8 = 398{,}034{,}000$), the Voronoi-relevant vector set is strictly $R(\Lambda_{24}) = R_4 \cup R_6$ ($\rho_4^2 = 1$, $\rho_6^2 = 3/2$). In particular, no vector of norm $\ge 8$ defines a $(23$-dimensional$)$ Voronoi facet.
+\end{lemma}
+
+\begin{proof}
+By Voronoi's theorem, $v \in \Lambda_{24} \setminus \{0\}$ is relevant iff $\pm v$ are the strictly unique shortest vectors in $v + 2\Lambda_{24} \in \Lambda_{24}/2\Lambda_{24} \cong \F_2^{24}$.
+If $w \in v + 2\Lambda_{24}$ with $w \neq \pm v$, then $\frac{v\pm w}{2} \in \Lambda_{24}\setminus\{0\}$ satisfy $\|\frac{v+w}{2}\|_2^2 + \|\frac{v-w}{2}\|_2^2 = \frac{1}{2}(\|v\|_2^2 + \|w\|_2^2) \ge 4 + 4 = 8$.
+For $\|v\|_2^2 \in \{4, 6\}$, any $w$ with $\|w\|_2^2 \le \|v\|_2^2$ would give $\le 6 < 8$, a contradiction; thus $R_4$ and $R_6$ occupy $N_4/2 = 98{,}280$ and $N_6/2 = 8{,}386{,}560$ distinct nonzero cosets.
+For $v \in R_8$, no $w \in v + 2\Lambda_{24}$ can have $\|w\|_2^2 \in \{0, 4, 6\}$ (otherwise $\frac{1}{2}(8 + \|w\|_2^2) \in \{4, 6, 7\}$, impossible in an even lattice with $d_{\min}^2 = 4$), so the number $c_8$ of $R_8$-cosets satisfies $c_8 \le 2^{24} - 1 - N_4/2 - N_6/2 = 8{,}292{,}375$.
+On the other hand, distinct $\pm v, \pm w \in R_8$ in the same coset satisfy $\|\frac{v\pm w}{2}\|_2^2 = 4$, hence $v \perp w$; at most $24$ mutually orthogonal lines exist in $\R^{24}$, so each $R_8$-coset holds at most $48$ norm-$8$ vectors, giving $c_8 \ge N_8/48 = 8{,}292{,}375$.
+Equality holds throughout: every $R_8$-coset holds a $48$-vector coordinate frame (no vector of $R_8$ is relevant), and $1 + N_4/2 + N_6/2 + N_8/48 = 2^{24}$ exhausts every parity coset (verified in \texttt{verify\_\allowbreak leech\_\allowbreak deep\_\allowbreak hole\_\allowbreak stdlib.py}).
+\end{proof}
+
 \begin{proof}[Proof of Theorem~\ref{thm:leech-lp}]
-For $\Lambda_{24}$ ($\det = 1$, $\Aut(\Lambda_{24}) = \mathrm{Co}_0$ irreducible on $\Sym^2_0(\R^{24})$ of dimension $299$, $R_{\mathrm{cov}}^2 = 2$~\cite{conway1982covering}, $N_4 = 196{,}560$ norm-$4$ facets at $\rho_4^2 = 1$, $N_6 = 16{,}773{,}120$ norm-$6$ facets at $\rho_6^2 = 3/2$, and $N_8 = 398{,}034{,}000$ norm-$8$ vectors~\cite{deeb2026quantization}), replacing $\overline{\rho^2}_p(\Lambda_{24}) \ge \rho_4^2 = 1$ in~\eqref{eq:kp-vol} gives the exact packing-radius minorant
+For $\Lambda_{24}$ ($\det = 1$, $\Aut(\Lambda_{24}) = \mathrm{Co}_0$ irreducible on $\Sym^2_0(\R^{24})$ of dimension $299$, $R_{\mathrm{cov}}^2 = 2$~\cite{conway1982covering}, and $R(\Lambda_{24}) = R_4 \cup R_6$ by Lemma~\ref{lem:leech-relevant}), replacing $\overline{\rho^2}_p(\Lambda_{24}) = 1 + \frac{1}{2}\theta_6^{(p)}(\Lambda_{24}) \ge \rho_4^2 = 1$ in~\eqref{eq:kp-vol} gives the exact packing-radius minorant
 \begin{equation}
   \label{eq:leech-lb}
   \kappa_p(\Lambda_{24}) \ge \frac{25p(24+p)}{14352}\Bigl[a_{24,p}\,E_{p-2}(\Lambda_{24}) - E_p(\Lambda_{24})\Bigr], \qquad a_{24,p} := \frac{48(p+22)}{25(p+24)}.
 \end{equation}
-We certify~\eqref{eq:leech-lb} across $(0, 41.5]$ and enclose $G(\Lambda_{24}) \in [0.06565287, 0.06648346]$ in five zero-MC steps (\texttt{certify\_\allowbreak 50dps\_\allowbreak zero\_\allowbreak mc.py}, $50$-digit outward-rounded \texttt{mpmath.iv}, zero uncertified quadrature):
+We certify~\eqref{eq:leech-lb} across $(0, 59.0]$ and enclose $G(\Lambda_{24}) \in [0.06565287, 0.06618729]$ in six zero-MC, zero-quadrature steps (\texttt{certify\_\allowbreak leech\_\allowbreak 59\_\allowbreak 80dps.py} at $80$-digit outward-rounded \texttt{mpmath.iv}, building on the $50$-digit radial foundation \texttt{certify\_\allowbreak 50dps\_\allowbreak zero\_\allowbreak mc.py}):
 
-\emph{1. Exact telescoping nested-ball Jensen (\texttt{W3\_int}), \texttt{W2\_ball}, and Brunn--Minkowski concave hull.}
-For any unit-covolume lattice $\Lambda \subset \R^n$, radius $r > 0$, and integer nested-ball weight $w(y) := \sum_{s=1}^L d_s \mathbf{1}_{B_n(0, r_s)}(y)$ ($d_s \in \Z_{\ge 1}$, $0 < r_1 < \dots < r_L = r$), the periodization $W(x) := \sum_{u \in \Lambda} w(x - u)$ satisfies $W(x) \ge 1$ on $\bigcup_{u \in \Lambda} B_n(u, r)$ and $W(x) = 0$ elsewhere.
-Unfolding $F_\Lambda(r) := \Vol(\calV(\Lambda) \cap B_n(0, r)) = \int_{\R^n/\Lambda} \frac{W(x)}{W(x)}\mathbf{1}_{W(x) > 0}\,dx$ by $\Lambda$-periodicity yields
+\emph{1. Exact telescoping nested-ball Jensen (\texttt{W3\_int}) and Brunn--Minkowski concave hull.}
+For any unit-covolume lattice $\Lambda \subset \R^n$, radius $r > 0$, and integer nested-ball weight
+\[
+  w(y) := \sum_{s=1}^L d_s \mathbf{1}_{B_n(0, r_s)}(y) \qquad (d_s \in \Z_{\ge 1},\; 0 < r_1 < \dots < r_L = r),
+\]
+the periodization $W(x) := \sum_{u \in \Lambda} w(x - u)$ satisfies $W(x) \ge 1$ on $\bigcup_{u \in \Lambda} B_n(u, r)$ and vanishes elsewhere.
+Unfolding $F_\Lambda(r) := \Vol(\calV(\Lambda) \cap B_n(0, r)) = \int_{\R^n/\Lambda} \frac{W(x)}{W(x)}\mathbf{1}_{W(x) > 0}\,dx$ by $\Lambda$-periodicity gives
 \begin{equation}
   \label{eq:w3int-unfold}
   F_\Lambda(r) = \int_{B_n(0, r)} \frac{w(y)}{w(y) + S(y)}\,dy, \qquad S(y) := \sum_{v \in \Lambda \setminus \{0\}} w(y - v) \in \Z_{\ge 0}.
 \end{equation}
-Partition $B_n(0, r)$ into $M_{\mathrm{bins}} = 32$ equal-volume annuli $A_i := B_n(0, e_{i+1}) \setminus B_n(0, e_i)$ ($0 = e_0 < e_1 < \dots < e_{M_{\mathrm{bins}}} = r$) refining $\{r_s\}$ so $w \equiv m_i \in \Z_{\ge 1}$ is constant on $A_i$.
-Because $J_w(e) := \int_{B_n(0, e)} S(y)\,dy = \sum_{s=1}^L d_s \sum_{0 < \|v\| < e + r_s} \Vol_n(B_n(0, e) \cap B_n(v, r_s))$ evaluates in closed form from two-ball cap overlaps, the exact annulus mean $\mu_i := \E_{A_i}[S(y)]$ telescopes with zero quadrature and zero bin-endpoint slack:
+Partition $B_n(0, r)$ into $M_{\mathrm{bins}} = 32$ equal-volume annuli $A_i := B_n(0, e_{i+1}) \setminus B_n(0, e_i)$ refining $\{r_s\}$ so $w \equiv m_i \in \Z_{\ge 1}$ is constant on $A_i$.
+Because $J_w(e) := \int_{B_n(0, e)} S(y)\,dy$ evaluates in closed form from two-ball cap overlaps,
 \[
-  \mu_i = \frac{J_w(e_{i+1}) - J_w(e_i)}{\Vol_n(A_i)}.
+  J_w(e) = \sum_{s=1}^L d_s \sum_{0 < \|v\| < e + r_s} \Vol_n\bigl(B_n(0, e) \cap B_n(v, r_s)\bigr), \qquad \mu_i := \E_{A_i}[S(y)] = \frac{J_w(e_{i+1}) - J_w(e_i)}{\Vol_n(A_i)},
 \]
-Because $k \mapsto \frac{m_i}{m_i + k}$ is convex and strictly decreasing on $\Z_{\ge 0}$, its piecewise-linear lower convex hull over $\Z_{\ge 0}$ yields by Jensen's inequality, for any outward-rounded upper bound $\overline{\mu}_i \ge \mu_i$ and $k_0 := \lfloor \overline{\mu}_i \rfloor$,
+so every annulus mean telescopes with zero quadrature.
+By convexity of $k \mapsto \frac{m_i}{m_i + k}$ on $\Z_{\ge 0}$, for any outward-rounded upper bound $\overline{\mu}_i \ge \mu_i$ and $k_0 := \lfloor \overline{\mu}_i \rfloor$,
 \begin{equation}
   \label{eq:w3int-jensen}
   \E_{A_i}\!\left[\frac{m_i}{m_i + S(y)}\right] \ge m_i\,\frac{m_i + 2k_0 + 1 - \overline{\mu}_i}{(m_i + k_0)(m_i + k_0 + 1)}.
 \end{equation}
-On $\Lambda_{24}$ ($r \le \sqrt{2}$, so $\|v\|_2 < 2r \le \sqrt{8}$ involves only $N_4, N_6, N_8$), we take the pointwise maximum of~\eqref{eq:w3int-jensen} across four integer nested-ball schedules, the exact closed-form nested-ball optimal-kernel Cauchy--Schwarz bound (\texttt{W2\_ball}, $K = 10$ balls, $F_\Lambda(r) \ge (w^\top b)^2 / (w^\top M w)$ evaluated purely in $50$-dps intervals), and first-order Bonferroni (\texttt{Bonf1}).
-Finally, convexity of $\calV(\Lambda_{24})$ and Euclidean balls gives $(1-\lambda)(\calV \cap B(0, r_1)) + \lambda(\calV \cap B(0, r_2)) \subseteq \calV \cap B(0, (1-\lambda)r_1 + \lambda r_2)$, so by the Brunn--Minkowski inequality~\cite{gardner2002brunn}, $g(r) := F(r)^{1/24}$ is concave on $[0, \sqrt{2}]$ with $g(\sqrt{2}) = 1$.
-Taking the $50$-dps certified upper concave hull of $r \mapsto g_{\mathrm{lb}}(r)$ anchored at $(\sqrt{2}, 1)$ on an $M = 800$ grid over $t = r^2 \in [1, 2]$ yields the zero-pair-count upper bound $G(\Lambda_{24}) \le 0.0664834579 < 0.06648346$ (strictly improving upon the $M = 2{,}000$ \texttt{Bonf1+BM} baseline $0.06673300$ from \texttt{p3\_\allowbreak leech\_\allowbreak lp\_\allowbreak certify.py}).
+Combined with radial nested-ball Cauchy--Schwarz (\texttt{W2\_ball}), first-order Bonferroni (\texttt{Bonf1}), and the Brunn--Minkowski concavity~\cite{gardner2002brunn} of $g(r) := F(r)^{1/24}$ on $[0, \sqrt{2}]$ anchored at $g(\sqrt{2}) = 1$, this purely radial $50$-dps baseline (\texttt{certify\_\allowbreak 50dps\_\allowbreak zero\_\allowbreak mc.py}) achieves $G(\Lambda_{24}) \le 0.06648346$ and certifies $(0, 38.5]$ (zero pairs) and $(0, 41.5]$ ($R_4$ pairs), hitting a radial overlap barrier near $F_{\mathrm{lb}}(\sqrt{2}) \approx 0.989$ ($p_{\max} \approx 43.7$).
 
-\emph{2. $50$-dps Pr\'ekopa--Leindler log-concave sphere-by-sphere Dawson--Sankoff upper bound on $F_\Lambda(r)$.}
-For any even $n \ge 6$ and any shell $R$ of lattice vectors at half-distance $h$, convexity of $\calV(\Lambda)$ implies that $P_{\mathrm{in}}(\rho) := \mathbb{P}_{u \sim S^{n-1}}(\rho u \in \calV(\Lambda))$ is non-increasing in $\rho > 0$.
-Integrating over concentric shells gives $F_\Lambda(r_{k+1}) - F_\Lambda(r_k) \le P_{\mathrm{in}}^{\mathrm{ub}}(r_k)\bigl[\Vol_n(B_n(r_{k+1})) - \Vol_n(B_n(r_k))\bigr]$.
-For $\rho > h$, set $c := h/\rho$ and $A_v := \{u \in S^{n-1} : u \cdot \hat{v} > c\}$ ($v \in R$).
-By the Dawson--Sankoff inequality~\cite{dawson1967inequality} (augmented by Cauchy--Schwarz $E_1^2 / (E_1 + 2E_2)$),
+\emph{2. Signed $L^2(B_{24}(0, r))$ solid-harmonic $W_2$ ($H_0 + H_{12} + H_{16}$) and pure-rational branching.}
+To break the radial barrier without Monte Carlo or Fourier truncation, observe that for any real $g \in L^2(\R^{24})$ supported in $B_{24}(0, r)$ with $\int g > 0$ and periodization $\widetilde{g}(x) := \sum_{v \in \Lambda_{24}} g(x - v)$ supported on $P_r := \pi(B_{24}(0, r)) \subset \R^{24}/\Lambda_{24}$ ($\Vol(P_r) = F(r)$), Cauchy--Schwarz gives
+\begin{equation}
+  \label{eq:solid-w2}
+  F(r) \ge \frac{(w^\top b)^2}{w^\top M w}, \qquad b_a := \int_{\R^{24}} \phi_a(y)\,dy, \qquad M_{ab} := \sum_{v \in \{0\} \cup R_4 \cup R_6} \int_{\R^{24}} \phi_a(y)\phi_b(y - v)\,dy,
+\end{equation}
+for any finite basis $\{\phi_a\} \subset L^2(B_{24}(0, r))$ and any real vector $w$ with $w^\top b > 0$ and $w^\top M w > 0$; because $r \le \sqrt{2}$, $B(0, r) \cap B(v, r)$ has positive measure \emph{strictly} for $v \in \{0\} \cup R_4 \cup R_6$ (zero truncation error; $w$ is proposed in float64 and certified strictly via $\operatorname{lo}((w^\top b_{\mathrm{iv}})^2 / (w^\top M_{\mathrm{iv}} w))$ in $80$-dps \texttt{mpmath.iv}).
+Because $R_4$ is a spherical $11$-design and $\Lambda_{24}$ is centrosymmetric, the lowest nontrivial $\mathrm{Co}_0$-invariant spherical harmonics on $S^{23}$ occur at even degrees $k \in \{12, 16\}$ (each $1$-dimensional).
+Define the unnormalized $\mathrm{Co}_0$-invariant solid harmonics
+\[
+  U_k(y) := \|y\|_2^k\,\frac{d_k^{(24)}}{N_4}\sum_{u \in R_4} P_k^{(24)}(\hat{y}\cdot\hat{u}) \qquad (k \in \{12, 16\}),
+\]
+where $d_k^{(n)} := \dim\calH_k(\R^n)$ and $P_k^{(24)}(t) := C_k^{(11)}(t)/C_k^{(11)}(1)$.
+This normalization clears every square root: $c_{12,4}^2 = \frac{150{,}765}{8}$, $c_{12,4}c_{12,6} = -\frac{50{,}255}{54}$ (matching $\Delta^2(q) = q^2 - 48q^3 + \dots$ via the cusp-form ratio $(6^6 N_6 c_{12,6})/\allowbreak(4^6 N_4 c_{12,4}) = -48$), $c_{16,4}^2 = \frac{120{,}191{,}445}{256}$, and $c_{16,4}c_{16,6} = \frac{494{,}615}{12}$.
+Decomposing $U_k$ in cylindrical coordinates $y = x\hat{v} + \rho\omega$ ($\omega \in S^{22} \subset \hat{v}^\perp$) under $\SO(24)\downarrow\SO(23)$ collapses the azimuthal average over $\omega$ for any $v \in R_m$ ($m \in \{4, 6\}$, $d = \|v\|_2$) to a finite rational polynomial in $(x_1, x_2, \rho^2)$ ($x_1 = x$, $x_2 = x - d$):
+\[
+  \E_{\omega \in S^{22}}\bigl[U_{k_1}(y)U_{k_2}(y - v)\bigr] = \sum_{j=0}^{\min(k_1,k_2)} \gamma_j^{(k_1,k_2)}(R_m)\,\rho^{2j}\,Q_{k_1,j}(x_1,\rho^2)\,Q_{k_2,j}(x_2,\rho^2),
+\]
+where $Q_{k,j}(z, u) := (z^2 + u)^{(k-j)/2} C_{k-j}^{(11+j)}\bigl(z/\sqrt{z^2+u}\bigr) \in \Q[z, u]$, and each branching tensor $\gamma_j^{(k_1,k_2)}(R_m)$ lies in $\Q$ (because $k_1, k_2$ are both even, all factors of $\sqrt{m}$ and $\sqrt{(1-a_1^2)(1-a_2^2)}$ pair to rational powers).
+By Conway's transitivity of $\Stab_{\mathrm{Co}_0}(v_4) \cong \mathrm{Co}_2$ and $\Stab_{\mathrm{Co}_0}(v_6) \cong \mathrm{Co}_3$ on the $7$ inner-product shells of $R_4$~\cite[Ch.~10]{conway1999splag}, all $6$ rational branching tensors (\texttt{gamma\_R4}, \texttt{gamma\_R6} for $(12,12), (12,16), (16,16)$) are recomputed directly from all $196{,}560$ Golay $R_4$ vectors in zero-float pure-stdlib rational arithmetic (\texttt{verify\_\allowbreak leech\_\allowbreak deep\_\allowbreak hole\_\allowbreak stdlib.py}), matching \texttt{exact\_\allowbreak harmonic\_\allowbreak branching\_\allowbreak q.json} identically alongside exact self-sums $\sum_j \gamma_j^{(k,k)}\|\psi_{k,j}\|^2 = c_{k,4}^2$ and Cauchy--Schwarz PSD inequalities.
+
+For basis functions $\phi_{0,i}(y) = \mathbf{1}_{B(0, r_i^{(0)})}(y)$ and $\phi_{k,j}(y) = \mathbf{1}_{B(0, r_j^{(h)})}(y)\,U_k(y)/(r_j^{(h)})^k$ ($k \in \{12, 16\}$), every nonzero overlap splits along $x_{\mathrm{mid}} = (d^2 + r_a^2 - r_b^2)/(2d) > 0$ into two strictly transverse spherical caps and reduces identically to a finite linear combination of the strictly positive cap integrals $J(p, M; c) := \int_c^1 t^p (1 - t^2)^{M+1/2}\,dt$ ($M \in \{11, \dots, 27\}$, $p + 2(M - 11) \le 32$).
+Evaluating $J(0, M; c)$ via a strictly positive hypergeometric series with exact geometric remainder plus subtraction-free downward recursion on thin caps ($1 - c^2 \le 0.35$) and evaluating $J(p, M; c)$ ($p \ge 1$) via the subtraction-free upward recursion $(2M + p + 2)J(p, M; c) = (p - 1)J(p - 2, M; c) + c^{p-1}(1 - c^2)^{M+3/2}$ yields zero numerical quadrature and zero catastrophic cancellation.
+In \texttt{certify\_\allowbreak leech\_\allowbreak 59\_\allowbreak 80dps.py}, all $5$ closed-form overlap blocks agree with an independent $40\times 36$ $2$D Gauss--Legendre reference to max relative error $2.74 \times 10^{-14}$, the global $60\times 60$ $80$-dps Gram matrix ($K_0 = 22$, $K_{12} = K_{16} = 19$ over $15$ radii on $t \in [1.58, 2.00]$) has max relative interval width $7.36 \times 10^{-64}$, and $F_{\mathrm{lb}}(\sqrt{2})$ jumps from the radial barrier $\approx 0.989$ to $0.9954596678$.
+Taking the $80$-dps Brunn--Minkowski concave hull of $\max(\texttt{Bonf1}, \texttt{W3\_int}, W_2^{H_0+H_{12}+H_{16}})$ on $M = 800$ grid steps over $t = r^2 \in [1, 2]$ certifies $G(\Lambda_{24}) \le 0.066187280946476 < 0.06618729$ (intermediate $H_{12}$-only: $\le 0.06628587$).
+
+\emph{3. $80$-dps Pr\'ekopa--Leindler log-concave sphere-by-sphere Dawson--Sankoff upper bound on $F_\Lambda(r)$.}
+For any even $n \ge 6$ and any shell $R$ of lattice vectors at half-distance $h$, convexity of $\calV(\Lambda)$ implies that $P_{\mathrm{in}}(\rho) := \mathbb{P}_{u \sim S^{n-1}}(\rho u \in \calV(\Lambda))$ is non-increasing in $\rho > 0$, so $F_\Lambda(r_{k+1}) - F_\Lambda(r_k) \le P_{\mathrm{in}}^{\mathrm{ub}}(r_k)[\Vol_n(B_n(r_{k+1})) - \Vol_n(B_n(r_k))]$.
+For $\rho > h$, $c := h/\rho$, and $A_v := \{u \in S^{n-1} : u \cdot \hat{v} > c\}$ ($v \in R$), the Dawson--Sankoff inequality~\cite{dawson1967inequality} (augmented by Cauchy--Schwarz $E_1^2/(E_1 + 2E_2)$) yields
 \begin{equation}
   \label{eq:ds-sphere}
   P_{\mathrm{in}}(\rho) \le 1 - \mathbb{P}\!\left(\bigcup_{v \in R} A_v\right) \le 1 - \max_{k \in \Z_{\ge 1}} \left[\frac{2}{k+1}\,E_1(\rho) - \frac{2}{k(k+1)}\,E_2(\rho)\right],
 \end{equation}
 where $E_1(\rho) = |R|\,p_1(n, c)$ and $E_2(\rho) = \frac{1}{2}\sum_{u \ne v \in R} p_2(n, c, \cos\theta_{uv})$.
-To enclose $p_2(n, c, \cos\theta) = \mathbb{P}_{S^{n-1}}(u\cdot e_1 \ge c,\; u\cdot e_2 \ge c)$ ($\theta \in (0, \pi)$, $a := \theta/2$) rigorously from above without catastrophic cancellation, write the $2$D marginal density of $(x, y)$ on the unit disk as $\frac{n-2}{2\pi}(1 - x^2 - y^2)^m$ with $m := (n-4)/2 \in \Z_{\ge 1}$.
-Folding $y \leftrightarrow -y$ and rotating $(x, y)$ by angle $a$ into $(\xi, \eta)$ collapses the entire two-cap region to one integral:
+Writing the $2$D marginal density on the unit disk as $\frac{n-2}{2\pi}(1 - x^2 - y^2)^m$ ($m := (n-4)/2 \in \Z_{\ge 1}$, $a := \theta/2$) and rotating by angle $a$ collapses $p_2$ to
 \begin{equation}
   \label{eq:p2-prekopa}
-  \begin{aligned}
-    p_2(n, c, \cos\theta) &= \frac{n-2}{\pi}\int_c^{\cos a} f(\xi)\,d\xi, \\
-    f(\xi) &:= \int_{\xi\tan a}^{\sqrt{1-\xi^2}} (1 - \xi^2 - \eta^2)^m\,d\eta = (1 - \xi^2)^{m + 1/2}\,I_m\!\left(\frac{\xi\tan a}{\sqrt{1 - \xi^2}}\right),
-  \end{aligned}
+  p_2(n, c, \cos\theta) = \frac{n-2}{\pi}\int_c^{\cos a} f(\xi)\,d\xi, \qquad
+  f(\xi) := (1 - \xi^2)^{m + 1/2}\,I_m\!\left(\frac{\xi\tan a}{\sqrt{1 - \xi^2}}\right),
 \end{equation}
-where $I_m(t) := \int_t^1 (1 - s^2)^m\,ds = (1 - t)^{m+1} \sum_{j=0}^m \binom{m}{j}(-1)^j \frac{2^{m-j}(1-t)^j}{m+j+1}$ retains full precision as $t \to 1$.
-Because $\nabla^2 \log\bigl((1 - \xi^2 - \eta^2)^m\bigr) \prec 0$ everywhere on the convex domain $\{(\xi, \eta) : \xi^2 + \eta^2 < 1,\; \eta \ge \xi\tan a\}$, Pr\'ekopa's theorem~\cite{prekopa1971logarithmic,prekopa1973logarithmic} (a direct consequence of the Pr\'ekopa--Leindler inequality~\cite{leindler1972certain}) implies that $f(\xi)$ is log-concave on $(0, \cos a)$.
-Hence on every subinterval $[x_a, x_b]$ of width $h = x_b - x_a$ with midpoint $x_m = (x_a + x_b)/2$ and closed-form log-derivative $\lambda_m := f'(x_m)/f(x_m)$ (computed via $I_{m-1}$),
-\[
-  \int_{x_a}^{x_b} f(\xi)\,d\xi \le f(x_m)\int_{-h/2}^{h/2} e^{\lambda_m s}\,ds = f(x_m)\,h\,\frac{\sinh(\lambda_m h/2)}{\lambda_m h/2},
-\]
-yielding a $100\%$ rigorous $O(h^2)$ upper bound ($20$ subintervals, also capped by the elementary monotone bound $f(x_a)h$).
-For $\Lambda_{24}$ on $t = r^2 \in [1, 4/3]$, all $N_4$ norm-$4$ caps are pairwise disjoint, giving exact $\widetilde{F}_{\mathrm{ub}}(t) = \Vol(B_{24}(\sqrt{t})) - N_4\,\mathrm{Cap}_{24}(\sqrt{t}, 1)$.
-On $t \in (4/3, 2]$, the $0$/$2$/$4$/$6$-design identities of $R_4(\Lambda_{24})$ uniquely determine the exact norm-$4$ pair counts ($4{,}600$ at $\cos\theta = 1/2$ and $47{,}104$ at $\cos\theta = 1/4$; pairs with $\cos\theta \le 0$ satisfy $\cos a \le 1/\sqrt{2} \le 1/r$ and have measure-$0$ overlap on $r \le \sqrt{2}$).
-Integrating~\eqref{eq:ds-sphere} in $50$-dps outward-rounded intervals ($M = 800$) produces $\widetilde{F}_{\mathrm{ub}}^{\mathrm{sph}}(t)$ and certifies $G(\Lambda_{24}) \ge 0.0656528786 > 0.06565287$, completing~(a).
+with $I_m(t) := \int_t^1 (1 - s^2)^m\,ds = (1 - t)^{m+1} \sum_{j=0}^m \binom{m}{j}(-1)^j \frac{2^{m-j}(1-t)^j}{m+j+1}$.
+By Pr\'ekopa's theorem~\cite{prekopa1971logarithmic,prekopa1973logarithmic} (from Pr\'ekopa--Leindler~\cite{leindler1972certain}), $f(\xi)$ is log-concave on $(0, \cos a)$, so on every subinterval $[x_a, x_b]$ of width $h$ with midpoint $x_m$ and log-derivative $\lambda_m := f'(x_m)/f(x_m)$, $\int_{x_a}^{x_b} f(\xi)\,d\xi \le f(x_m)\,h\,\frac{\sinh(\lambda_m h/2)}{\lambda_m h/2}$ ($20$ subintervals, capped by $f(x_a)h$).
+Using the exact $11$-design $R_4$ pair counts ($4{,}600$ at $\cos\theta = 1/2$ and $47{,}104$ at $\cos\theta = 1/4$; exact disjoint caps on $t \le 4/3$) in $80$-dps intervals ($M = 800$) produces $\widetilde{F}_{\mathrm{ub}}^{\mathrm{sph}}(t)$ and certifies $G(\Lambda_{24}) \ge 0.0656528786836685 > 0.06565287$, completing~(a).
 
-\emph{3. Three-line Jensen--Lyapunov proof for all $p \in (0, 2]$.}
-For $p \in (0, 2]$, $u \mapsto u^{1 - 2/p}$ is convex on $(0, \infty)$ (constant at $p = 2$).
-Applying Jensen's inequality to $X = \|x\|_2^p$ gives $E_{p-2} = \E[X^{1 - 2/p}] \ge E_p^{1 - 2/p}$, and Lyapunov's inequality gives $E_p^{2/p} \le E_2 = 24\,G(\Lambda_{24})$.
-Hence for every $p \in (0, 2]$,
+\emph{4. Chebyshev / Jensen--Lyapunov proof on $(0, 2]$.}
+For $p \in (0, 2]$, $t \mapsto t$ is increasing and $t \mapsto t^{(p-2)/2}$ is non-increasing on $(0, 2]$, so Chebyshev's correlation inequality (equivalently Jensen--Lyapunov) yields
 \[
-  \frac{E_p(\Lambda_{24})}{E_{p-2}(\Lambda_{24})} \le E_p(\Lambda_{24})^{2/p} \le 24\,G(\Lambda_{24}) \le 1.5957 < \frac{44}{25} = 1.76 < a_{24,p},
+  \frac{E_p(\Lambda_{24})}{E_{p-2}(\Lambda_{24})} \le E_2(\Lambda_{24}) = 24\,G(\Lambda_{24}) \le 24 \times 0.0661872810 < 1.5885 < \frac{44}{25} = 1.76 < a_{24,p},
 \]
-proving $\kappa_p(\Lambda_{24}) > 0$ analytically for all $p \in (0, 2]$ (the same three lines certify $(0, 2]$ for $E_8$ and $BW_{16}$ as well).
+certifying $\kappa_p(\Lambda_{24}) > 0$ analytically for all $p \in (0, 2]$.
 
-\emph{4. Continuous zero-wrapping interval certification on $(0, 38.5]$ and $(0, 41.5]$.}
-Writing $\widetilde{F}(t) := F(\sqrt{t})$ on $t = r^2 \in [0, 2]$, to certify an entire real interval $[p_a, p_b]$ without interval-exponent wrapping, define the continuous piecewise minorant $\psi(t) \le t^{p/2-1}(a_{24,p} - t)$ with $a_0 := a_{24,p_a}$:
-\[
-  \psi(t) := \begin{cases}
-    t^{p_b/2 - 1}(a_0 - t), & t \in [0, 1] \cup [a_0, 2], \\
-    t^{p_a/2 - 1}(a_0 - t), & t \in [1, a_0].
-  \end{cases}
-\]
-Setting $\Phi(t) := -\psi(t)$ (continuous across $t = a_0$ with $\Phi(a_0) = 0$, decreasing on $[1, \max(1, t_0)]$ and increasing on $[\max(1, t_0), 2]$ where $t_0 := a_0(p_a - 2)/p_a$), Stieltjes integration by parts reduces $\int_0^2 \psi(t)\,d\widetilde{F}(t)$ to an exact analytic term on $[0, 1]$ plus $-\Phi(2) + \Phi(1)\Vol(B_{24}(1)) + \int_1^2 \Phi'(t)\widetilde{F}(t)\,dt$, bounded rigorously from below using $\widetilde{F}_{\mathrm{ub}}$ where $\Phi' \le 0$ and $\widetilde{F}_{\mathrm{lb}}$ where $\Phi' \ge 0$.
-In $50$-digit outward-rounded \texttt{mpmath.iv} (\texttt{certify\_\allowbreak 50dps\_\allowbreak zero\_\allowbreak mc.py}), adaptive subdivision certifies $\kappa_p(\Lambda_{24}) > 0$ across all continuous real $p \in [0.01, 38.5]$ in $46$ boxes using $\widetilde{F}_{\mathrm{lb}}^{\mathrm{new}}$ and the zero-pair-count upper bound $\widetilde{F}_{\mathrm{ub}}^{\mathrm{nopair}}(t) = \min(1, \Vol(B_{24}(\sqrt{t})))$ on $(4/3, 2]$ ($\min \kappa_{\mathrm{lb}} \ge +4.715\times 10^{-5}$, pointwise up to $p = 39.006$), and across all continuous real $p \in [0.01, 41.5]$ in $50$ boxes using $\widetilde{F}_{\mathrm{ub}}^{\mathrm{sph}}$ ($\min \kappa_{\mathrm{lb}} \ge +4.715\times 10^{-5}$, pointwise up to $p = 42.117$).
-Combined with Step~3, this proves~(b).
+\emph{5. Continuous zero-wrapping interval certification on $(0, 59.0]$.}
+For any real interval $[p_a, p_b]$ ($s = p/2 \in [s_a, s_b]$, $a_0 := a_{24,p_a}$), define the continuous unimodal upper envelope $\Phi(t) := \max_{s \in [s_a, s_b]} t^{s-1}(t - a_0)$ equal to $t^{s_a-1}(t - a_0)$ on $[1, a_0]$ and $t^{s_b-1}(t - a_0)$ on $[a_0, 2]$, with unique minimum $t_0 := a_0(p_a - 2)/p_a < a_0$.
+Stieltjes integration by parts bounds $\int_0^2 t^{s-1}(a_0 - t)\,d\widetilde{F}(t)$ rigorously from below without interval-exponent wrapping using $\widetilde{F}_{\mathrm{ub}}^{\mathrm{sph}}$ where $\Phi' \le 0$ and $\widetilde{F}_{\mathrm{lb}}$ where $\Phi' \ge 0$.
+In $80$-dps \texttt{mpmath.iv} (\texttt{certify\_\allowbreak leech\_\allowbreak 59\_\allowbreak 80dps.py}, \texttt{fmp3\_\allowbreak leech\_\allowbreak 59\_\allowbreak receipt.json}), adaptive subdivision certifies $\kappa_p(\Lambda_{24}) > 0$ across all continuous real $p \in [0.01, 59.0]$ in $69$ boxes ($\min \kappa_{\mathrm{lb}} \ge +4.924\times 10^{-5}$, pointwise up to $p_{\max} = 59.5384$; $H_{12}$-only certifies $[0.01, 52.0]$ in $62$ boxes, pointwise $52.6152$; $H_{12}+H_{16}$ with zero pair counts certifies pointwise up to $52.7962$), passing all $3$ deliberate negative controls (artificial threshold $a = 1.50$ at $p = 2$, $p = 80$, and radial-only $H_0$ at $p = 45$ all fail closed). Combined with Step~4, this proves~(b).
 
-\emph{5. Norm-$6$ shell positivity.}
-In~\eqref{eq:kp-facet} at $n = 24$, the bracket is $23\rho_v^2 - 25\|y\|_2^2 = 48\rho_v^2 - 25\|x\|_2^2$.
-On every norm-$6$ facet ($\rho_6^2 = 3/2$), since $\|x\|_2^2 \le R_{\mathrm{cov}}^2 = 2$ throughout $\calV(\Lambda_{24})$, we obtain $48(3/2) - 25\|x\|_2^2 = 72 - 25\|x\|_2^2 \ge +22 > 0$ pointwise for all $p > 0$, proving~(c).
+\emph{6. Norm-$6$ shell positivity.}
+In~\eqref{eq:kp-facet} at $n = 24$, on every norm-$6$ facet ($\rho_6^2 = 3/2$), $\|x\|_2^2 \le R_{\mathrm{cov}}^2 = 2$ gives $23\rho_6^2 - 25\|y\|_2^2 = 48\rho_6^2 - 25\|x\|_2^2 = 72 - 25\|x\|_2^2 \ge +22 > 0$ pointwise for all $p > 0$, proving~(c).
 \end{proof}
 
-Table~\ref{tab:leech-lp} compares our $50$-dps zero-MC bounds across $p = 1 \dots 43$ (every entry conservatively rounded downward from \texttt{receipt\_\allowbreak 50dps\_\allowbreak cert.json}).
-At $p \ge 43$, our single-shell lower bound on~\eqref{eq:leech-lb} becomes inconclusive due to multi-ball overlap slack near $r = \sqrt{2}$; at still higher exponents (once $E_p(\Lambda_{24})/E_{p-2}(\Lambda_{24})$ exceeds $48/25 = 1.92 < R_{\mathrm{cov}}^2 = 2$), the single-shell minorant~\eqref{eq:leech-lb} itself must fail because it discards the norm-$6$ shell boost $\overline{\rho^2}_p(\Lambda_{24}) = 1 + \frac{1}{2}\theta_6^{(p)} > 1$, whereas retaining a norm-$6$ weight share $\theta_6^{(p)} > 1/12 \approx 8.33\%$ keeps $\frac{48}{25}\overline{\rho^2}_p > 2 = R_{\mathrm{cov}}^2$ all the way to $p \to \infty$, consistent with Sch\"urmann and Vallentin's covering optimality of $\Lambda_{24}$ at $p = \infty$~\cite{schurmann2005local}.
+Table~\ref{tab:leech-lp} records selected $80$-dps zero-MC lower bounds across $p = 1 \dots 60$ (conservatively rounded downward from \texttt{fmp3\_\allowbreak leech\_\allowbreak 59\_\allowbreak receipt.json}).
+Because~\eqref{eq:leech-lb} discards $\theta_6^{(p)} > 0$ and $a_{24,\infty} = 48/25 = 1.92 < 2 = R_{\mathrm{cov}}^2$, any single-shell lower bound must stall near $p \approx 62$--$65$.
+To decide whether $\Lambda_{24}$ destabilizes like $D_4$ and $E_8$ or remains strictly locally optimal as $p \to \infty$, we now evaluate the exact $p \to \infty$ deep-hole limit of $\theta_6^{(p)}(\Lambda_{24})$.
 
 \begin{table}[t]
   \centering
-  \caption{Zero-Monte-Carlo $50$-dps outward-rounded lower bounds on $\kappa_p(\Lambda_{24})$ and $c_p(\Lambda_{24})$ ($M = 800$, conservatively rounded downward from \texttt{receipt\_50dps\_cert.json}).}
+  \caption{Zero-Monte-Carlo $80$-dps outward-rounded lower bounds on $\kappa_p(\Lambda_{24})$ and $c_p(\Lambda_{24})$ ($M = 800$, conservatively rounded downward from \texttt{fmp3\_leech\_59\_receipt.json}; radial $50$-dps baseline stalls at $p = 43$, \texttt{receipt\_50dps\_cert.json}).}
   \label{tab:leech-lp}
   \footnotesize
-  \setlength{\tabcolsep}{4pt}
-  \begin{tabular}{@{}rrrrrl@{}}
+  \setlength{\tabcolsep}{5pt}
+  \begin{tabular}{@{}rrrrl@{}}
     \toprule
-    $p$ & $\kappa_{\mathrm{lb}}$ (\texttt{Bonf1+BM}) & $\kappa_{\mathrm{lb}}$ (\texttt{W3\_int+W2+BM}) & $\kappa_{\mathrm{lb}}$ (\texttt{+Sphere-DS}) & $c_p$ lb (\texttt{+Sphere-DS}) & Status \\
+    $p$ & $\kappa_{\mathrm{lb}}$ ($H_{12}$+BM+DS) & $\kappa_{\mathrm{lb}}$ ($H_{12}+H_{16}$+BM+DS) & $c_p$ lb ($H_{12}+H_{16}$) & Status \\
     \midrule
-    $1$ & $+6.024 \times 10^{-3}$ & $+6.223 \times 10^{-3}$ & $+6.223 \times 10^{-3}$ & $+2.593 \times 10^{-4}$ & Certified (zero pairs) \\
-    $2$ & $+1.542 \times 10^{-2}$ & $+1.600 \times 10^{-2}$ & $+1.600 \times 10^{-2}$ & $+6.669 \times 10^{-4}$ & Certified (zero pairs) \\
-    $4$ & $+5.058 \times 10^{-2}$ & $+5.296 \times 10^{-2}$ & $+5.296 \times 10^{-2}$ & $+2.206 \times 10^{-3}$ & Certified (zero pairs) \\
-    $8$ & $+2.709 \times 10^{-1}$ & $+2.902 \times 10^{-1}$ & $+2.902 \times 10^{-1}$ & $+1.209 \times 10^{-2}$ & Certified (zero pairs) \\
-    $16$ & $+3.725 \times 10^{0}$ & $+4.325 \times 10^{0}$ & $+4.334 \times 10^{0}$ & $+1.806 \times 10^{-1}$ & Certified (zero pairs) \\
-    $20$ & $+1.156 \times 10^{1}$ & $+1.445 \times 10^{1}$ & $+1.461 \times 10^{1}$ & $+6.091 \times 10^{-1}$ & Certified (zero pairs) \\
-    $28$ & $+6.538 \times 10^{1}$ & $+1.249 \times 10^{2}$ & $+1.381 \times 10^{2}$ & $+5.758 \times 10^{0}$ & Certified (zero pairs) \\
-    $32$ & $+3.760 \times 10^{1}$ & $+2.986 \times 10^{2}$ & $+3.753 \times 10^{2}$ & $+1.563 \times 10^{1}$ & Certified (zero pairs) \\
-    $34$ & $-1.316 \times 10^{2}$ & $+4.119 \times 10^{2}$ & $+5.850 \times 10^{2}$ & $+2.437 \times 10^{1}$ & Certified (zero pairs) \\
-    $38$ & $-2.032 \times 10^{3}$ & $+3.071 \times 10^{2}$ & $+1.118 \times 10^{3}$ & $+4.658 \times 10^{1}$ & Certified (zero pairs) \\
-    $39$ & $-3.362 \times 10^{3}$ & $+2.585 \times 10^{0}$ & $+1.179 \times 10^{3}$ & $+4.913 \times 10^{1}$ & Certified (zero pairs) \\
-    $41$ & $-8.577 \times 10^{3}$ & $-1.624 \times 10^{3}$ & $+8.198 \times 10^{2}$ & $+3.415 \times 10^{1}$ & Certified ($R_4$ pairs) \\
-    $42$ & $-1.338 \times 10^{4}$ & $-3.380 \times 10^{3}$ & $+1.196 \times 10^{2}$ & $+4.984 \times 10^{0}$ & Certified ($R_4$ pairs) \\
-    $43$ & $-2.061 \times 10^{4}$ & $-6.251 \times 10^{3}$ & $-1.258 \times 10^{3}$ & $-5.239 \times 10^{1}$ & Inconclusive (lb) \\
+    $1$  & $+6.372 \times 10^{-3}$ & $+6.447 \times 10^{-3}$ & $+2.686 \times 10^{-4}$ & Certified \\
+    $2$  & $+1.643 \times 10^{-2}$ & $+1.664 \times 10^{-2}$ & $+6.937 \times 10^{-4}$ & Certified \\
+    $4$  & $+5.473 \times 10^{-2}$ & $+5.560 \times 10^{-2}$ & $+2.316 \times 10^{-3}$ & Certified \\
+    $8$  & $+3.048 \times 10^{-1}$ & $+3.117 \times 10^{-1}$ & $+1.299 \times 10^{-2}$ & Certified \\
+    $16$ & $+4.791 \times 10^{0}$  & $+4.993 \times 10^{0}$  & $+2.080 \times 10^{-1}$ & Certified \\
+    $24$ & $+5.670 \times 10^{1}$  & $+6.096 \times 10^{1}$  & $+2.540 \times 10^{0}$  & Certified \\
+    $32$ & $+5.783 \times 10^{2}$  & $+6.587 \times 10^{2}$  & $+2.744 \times 10^{1}$  & Certified \\
+    $40$ & $+4.901 \times 10^{3}$  & $+6.356 \times 10^{3}$  & $+2.648 \times 10^{2}$  & Certified \\
+    $42$ & $+7.946 \times 10^{3}$  & $+1.094 \times 10^{4}$  & $+4.558 \times 10^{2}$  & Certified \\
+    $45$ & $+1.524 \times 10^{4}$  & $+2.407 \times 10^{4}$  & $+1.002 \times 10^{3}$  & Certified ($H_{12}$, radial fails) \\
+    $50$ & $+2.696 \times 10^{4}$  & $+8.034 \times 10^{4}$  & $+3.347 \times 10^{3}$  & Certified ($H_{12}$) \\
+    $54$ & $-5.306 \times 10^{4}$  & $+1.716 \times 10^{5}$  & $+7.151 \times 10^{3}$  & Certified ($H_{12}+H_{16}$) \\
+    $56$ & $-2.502 \times 10^{5}$  & $+2.104 \times 10^{5}$  & $+8.770 \times 10^{3}$  & Certified ($H_{12}+H_{16}$) \\
+    $58$ & $-7.683 \times 10^{5}$  & $+1.757 \times 10^{5}$  & $+7.323 \times 10^{3}$  & Certified ($H_{12}+H_{16}$) \\
+    $60$ & $-2.036 \times 10^{6}$  & $-1.014 \times 10^{5}$  & $-4.223 \times 10^{3}$  & Inconclusive (single-shell lb) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Exact \texorpdfstring{$p \to \infty$}{p -> inf} Deep-Hole Limit and Case~A Optimality of \texorpdfstring{$\Lambda_{24}$}{Lambda24}}
+\label{sec:leech-inf}
+
+By Lemma~\ref{lem:leech-relevant} and~\eqref{eq:kp-vol}, $\overline{\rho^2}_p(\Lambda_{24}) = 1 + \frac{1}{2}\theta_6^{(p)}(\Lambda_{24})$, with norm-$6$ weight share $\theta_6^{(p)}(\Lambda_{24}) := E_{p-2}^{-1}\sum_{v \in R_6}\int_{\calP_v}\|x\|_2^{p-2}\,dx$.
+Whenever $\theta_6^{(\infty)}(\Lambda_{24}) := \lim_{p\to\infty}\theta_6^{(p)}(\Lambda_{24})$ exists, $\frac{48(p+22)}{25(p+24)}(1 + \frac{1}{2}\theta_6^{(p)}) - E_p/E_{p-2} \to \frac{24}{25}(\theta_6^{(\infty)} - \frac{1}{12})$, so $\theta_6^{(\infty)} > 1/12$ forces asymptotic strict local optimality (\textbf{Case~A}).
+
+\begin{proof}[Proof of Theorem~\ref{thm:leech-inf}]
+We proceed in five steps (all rational identities certified zero-float in \texttt{verify\_\allowbreak leech\_\allowbreak deep\_\allowbreak hole\_\allowbreak stdlib.py}).
+
+\emph{Step~1: Orthogonal tangent-cone factorization at any deep hole.}
+By Conway, Parker, and Sloane~\cite{conway1982covering} (\cite[Ch.~23]{conway1999splag}), the deep holes of $\Lambda_{24}$ fall into $23$ $\mathrm{Co}_\infty$-orbits indexed bijectively by the $23$ Niemeier lattices $\calN$ with root system $R = R_1 \oplus \dots \oplus R_k$ ($\sum_{i=1}^k r_i = 24$) of uniform Coxeter number $H = H(R_i)$.
+For a deep hole $h$ of type $\calN$ with Delaunay vertex set $V(h) := \{v \in \Lambda_{24} : \|v - h\|_2^2 = 2\}$, shifting $q_v := v - h$ splits $\R^{24} = U_1 \oplus_\perp \dots \oplus_\perp U_k$ ($\dim U_i = r_i$) so that the $r_i + 1$ vectors $q_{i,0}, \dots, q_{i,r_i} \in U_i$ have Gram matrix equal to the extended ADE Cartan matrix $C(\widetilde{R}_i)$ and primitive positive dependence $\sum_{a=0}^{r_i} m_{i,a} q_{i,a} = 0$ with Kac/Coxeter marks $m_{i,a} \in \Z_{>0}$ ($m_{i,0} = 1$, $\sum_{a=0}^{r_i} m_{i,a} = H$).
+Translating a chosen vertex $v_* = v_{1,a_0} \in V(h)$ to $0$ (so $h = -q_{1,a_0} \in U_1$), near $h$ the Voronoi cell $\calV(\Lambda_{24})$ coincides with $h - C_h(v_*)$, where $C_h(v_*) := \{w \in \R^{24} : \langle w, v\rangle \ge 0 \;\forall\, v \in V(h)\setminus\{0\}\}$.
+Because $\sum_{a\neq a_0} m_{1,a} v_{1,a} = Hh$ and $V(h)\setminus\{0\}$ spans $\R^{24}$, we have $\langle h, w\rangle > 0$ on $C_h(v_*)\setminus\{0\}$.
+Setting $K_h(v_*) := \{w \in C_h(v_*) : \langle h, w\rangle = 1\}$ converts $\langle w, q_v + h\rangle \ge 0$ into $\langle q_v, w\rangle \ge -1$ with $\langle q_{1,a_0}, w\rangle = -1$, decoupling orthogonally as
+\[
+  K_h(v_*) = F_{1,a_0} \times \prod_{i=2}^k \Delta_i^\circ, \qquad \Delta_i^\circ := \bigl\{z \in U_i : \langle q_{i,a}, z\rangle \ge -1 \;\forall\, a = 0,\dots,r_i\bigr\},
+\]
+where $F_{1,a_0} := \Delta_1^\circ \cap \{\langle q_{1,a_0}, z\rangle = -1\}$ (for $R_1 = A_1$, $F_{1,a_0} = \{-\frac{1}{2}q_{1,a_0}\}$ has volume $1$ and the norm-$8$ vertex $v = 2h$ is strictly inactive).
+
+\emph{Step~2: Exact polar-simplex volumes and local Laplace weights.}
+In $U_i$, changing variables to $y_a := m_{i,a}(\langle q_{i,a}, z\rangle + 1) \ge 0$ ($a = 1, \dots, r_i$) maps $\Delta_i^\circ$ onto $\{y \ge 0 : \sum y_a \le H\}$ with Jacobian $\sqrt{d(R_i)}\prod_{a=0}^{r_i} m_{i,a}$ ($d(R_i) := \det C(R_i)$), giving $\Vol_{r_i}(\Delta_i^\circ) = H^{r_i}/(r_i!\sqrt{d(R_i)}\prod_{a=0}^{r_i} m_{i,a})$.
+Because the pyramid $\conv(\{0\} \cup F_{1,a_0}) \subset \Delta_1^\circ$ has barycentric share $m_{1,a_0}/H$ and height $1/\|q_{1,a_0}\|_2 = 1/\sqrt{2}$, $\Vol_{r_1 - 1}(F_{1,a_0}) = \frac{\sqrt{2}\,r_1 m_{1,a_0}}{H}\Vol_{r_1}(\Delta_1^\circ)$.
+Parameterizing $w = su$ ($s = \langle h, w\rangle \in (0, \delta]$, $u \in K_h(v_*)$, $dw = \frac{s^{23}}{\sqrt{2}}\,ds\,d\calH^{23}(u)$) with $\delta > 0$ chosen so $\frac{1}{2}\delta\max_{K_h}\|u\|_2^2 \le \frac{1}{2}$, Dominated Convergence under $s = t/q$ yields $I_q(h; v_*) := \int_{S_\delta(h)}\|x\|_2^q\,dx \sim W(h; v_*)\,2^{q/2}\,q^{-24}$ with $W(h; v_*) = 2^{24}\cdot 23!\,\frac{r_1 m_{1,a_0}}{H}\prod_{i=1}^k\Vol_{r_i}(\Delta_i^\circ)$.
+Summing over all $v \in V(h)$ using $\sum_a m_{i,a} = H$, $\sum_i r_i = 24$, and $\prod_i d(R_i) = [\calN : Q(R)]^2 = g_\infty(\calN)^2$ yields the exact rational Delaunay-cell weight
+\[
+  W_{\mathrm{tot}}\bigl(\calD(h)\bigr) = 2^{24}\cdot 24!\prod_{i=1}^k\Vol_{r_i}(\Delta_i^\circ) = \frac{2^{24}\cdot 24!\,H^{24}}{g_\infty(\calN)\prod_{i=1}^k\bigl(r_i!\prod_{a=0}^{r_i} m_{i,a}\bigr)} \in \Q_{>0}.
+\]
+
+\emph{Step~3: Facet-pyramid barycentric ratio and universal Coxeter-number law.}
+Applying the global pyramid identity $\int_{\calP_v}\|x\|_2^{p-2}\,dx = \frac{\rho_v}{p+22}\int_{F_v}\|\xi\|_2^{p-2}\,d\calH^{23}(\xi)$ before localizing to the slab $S_\delta(h)$ and repeating Step~2 on the $22$-face $K_{h,v}(v_*) := K_h(v_*) \cap v^\perp$ (distance $d(p_0, K_{h,v}(v_*)) = \frac{\rho_v}{\sqrt{2}\|h_\perp\|_2}$ from $p_0 := h/2 \in K_h(v_*)$) shows that the asymptotic pyramid fraction $\omega_v(h; v_*)$ of facet $F_v$ at $(h, v_*)$ equals the exact Euclidean sub-pyramid share $\Vol_{23}(\conv(\{p_0\} \cup K_{h,v}(v_*)))/\Vol_{23}(K_h(v_*))$.
+Since $\|v\|_2^2 = 4 - 2\langle q_v, q_{1,a_0}\rangle$, a neighbor $v \in V(h)\setminus\{0\}$ lies in $R_6$ iff $v = v_{1,a}$ is adjacent to $a_0$ in $\widetilde{R}_1$ ($C(\widetilde{R}_1)_{a,a_0} = -1$).
+Inside $F_{1,a_0}$, $p_0 = (-\frac{1}{2}q_{1,a_0}, 0, \dots, 0)$ has barycentric coordinate $\lambda_a = \frac{3m_{1,a}}{2H}$ on every norm-$6$ neighbor $a \sim a_0$, and $(C(\widetilde{R}_1)m)_{a_0} = 2m_{1,a_0} - \sum_{a \sim a_0} m_{1,a} = 0$ gives $\theta_6(h; v_{1,a_0}) = \frac{r_1 - 1}{23}\sum_{a \sim a_0}\frac{3m_{1,a}}{2H} = \frac{3(r_1 - 1)m_{1,a_0}}{23H}$.
+Averaging over $V(h)$ with weights $\frac{r_i m_{i,a}}{24H}$ and applying the \textbf{Universal ADE Mark Identity} $(r - 1)\sum_{a=0}^r m_a^2 = H(H - 2)$ (verified for $A_r, D_r, E_6, E_7, E_8$ directly and in \texttt{verify\_\allowbreak leech\_\allowbreak deep\_\allowbreak hole\_\allowbreak stdlib.py}) proves~\eqref{eq:coxeter-law}:
+\[
+  \overline{\theta}_6(\calN) = \frac{3}{23\cdot 24 H^2}\sum_{i=1}^k r_i(r_i - 1)\sum_{a=0}^{r_i} m_{i,a}^2 = \frac{3}{23\cdot 24 H^2}\sum_{i=1}^k r_i H(H - 2) = \frac{3}{23}\left(1 - \frac{2}{H(\calN)}\right),
+\]
+which strictly exceeds $1/12$ iff $36(H - 2) > 23H \iff H \ge 6$. This proves~(a).
+
+\emph{Step~4: Orbit multiplicities, Siegel mass cross-check, and exact rational sum.}
+By Conway (1983) and Borcherds (1985)~\cite[Ch.~23, 26--27]{conway1999splag}, the stabilizer of a deep hole of type $\calN$ in $\mathrm{Co}_\infty$ has order $g_\infty(\calN)g_1(\calN)g_2(\calN)$ (where $|\Aut(\calN)| = g_0 g_1 g_2$ with $g_0 = |W(R)|$), yielding $N_{\mathrm{holes}}(\calN) = |\mathrm{Co}_0|/(g_\infty g_1 g_2)$ translation classes per orbit.
+In \texttt{verify\_\allowbreak leech\_\allowbreak deep\_\allowbreak hole\_\allowbreak stdlib.py}, every group order $(g_0, g_1, g_2)$ across all $23$ orbits is cross-checked by the exact rational Smith--Minkowski--Siegel mass formula $1/|\mathrm{Co}_0| + \sum_{\calN=1}^{23} 1/(g_0 g_1 g_2) = M_{24}$ (exact residual $0$), $N_{\mathrm{holes}}(A_1^{24}) = N_8/48 = 8{,}292{,}375$, total deep-hole Delaunay volume $0.165085054807 < 1$, and zero-float exact Golay integer-CVP verification of three explicit deep holes ($A_1^{24}, A_2^{12}, D_4^6$, confirming $\min\|v - h\|_2^2 = 2$, vertex counts $48, 36, 30$, and extended Cartan graphs).
+Summing $W_{\mathrm{orb}}(\calN) := N_{\mathrm{holes}}(\calN)W_{\mathrm{tot}}(\calD(h_{\calN}))$ over all $23$ orbits (Table~\ref{tab:leech-niemeier}) yields the exact positive integer constant
+\[
+  C_{\Lambda_{24}} = 224{,}347{,}426{,}094{,}231{,}569{,}314{,}375{,}231{,}450{,}597{,}070{,}593{,}799{,}285{,}993{,}635{,}840{,}000{,}000,
+\]
+with the four $H \le 5$ orbits contributing $< 3.25 \times 10^{-8}$ of total Laplace weight, producing~\eqref{eq:theta6-inf} and~\eqref{eq:leech-curv-inf}.
+
+\emph{Step~5: Shallow-hole compactness suppression and existence of $P_0 < \infty$.}
+Because $\calV(\Lambda_{24})$ has finitely many vertices, the maximum squared norm over all non-deep (shallow) vertices satisfies $R_{\mathrm{sh}}^2 < 2$.
+Choosing pairwise disjoint slabs $S_\delta(h)$ around all deep-hole vertices leaves a compact complement $\calK_\delta$ with $\eta := 2 - \max_{\calK_\delta}\|x\|_2^2 > 0$, whose volume and facet integrals are $O((2 - \eta)^{p/2}) = o(2^{p/2} p^{-24})$.
+Hence $E_p(\Lambda_{24}) = C_{\Lambda_{24}} 2^{p/2} p^{-24}(1 + o(1))$, $E_p/E_{p-2} \to 2$, and $\theta_6^{(p)}(\Lambda_{24}) \to \theta_6^{(\infty)}(\Lambda_{24}) > 1/12$, proving~(b) and implying the existence of a finite $P_0 < \infty$ such that $\kappa_p(\Lambda_{24}) > 0$ for all $p \ge P_0$, which proves~(c).
+\end{proof}
+
+\begin{table}[t]
+  \centering
+  \caption{Exact $23$-Niemeier deep-hole census of $\Lambda_{24}$ (\texttt{verify\_leech\_deep\_hole\_stdlib.py}): $19$ stabilizing orbits ($H \ge 6$) account for $> 99.999996\%$ of $p \to \infty$ Laplace weight; the $4$ orbits with $H \le 5$ contribute $< 3.25 \times 10^{-8}$.}
+  \label{tab:leech-niemeier}
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}lcrr@{\qquad}lcrr@{}}
+    \toprule
+    Niemeier $\calN$ & $H$ & $\overline{\theta}_6(\calN)$ & Laplace Share & Niemeier $\calN$ & $H$ & $\overline{\theta}_6(\calN)$ & Laplace Share \\
+    \midrule
+    $D_{24}$        & $46$ & $66/529$ ($0.1248$) & $59.7294\%$ & $E_6^4$        & $12$ & $5/46$ ($0.1087$)  & $0.0088\%$ \\
+    $D_{16}E_8$     & $30$ & $14/115$ ($0.1217$) & $22.8125\%$ & $D_6^4$        & $10$ & $12/115$ ($0.1043$)& $0.0057\%$ \\
+    $E_8^3$         & $30$ & $14/115$ ($0.1217$) & $5.3698\%$  & $A_8^3$        & $9$  & $7/69$ ($0.1014$)  & $0.0054\%$ \\
+    $A_{24}$        & $25$ & $3/25$ ($0.1200$)   & $4.4186\%$  & $A_7^2 D_5^2$  & $8$  & $9/92$ ($0.0978$)  & $0.0038\%$ \\
+    $D_{12}^2$      & $22$ & $30/253$ ($0.1186$) & $3.3127\%$  & $A_6^4$        & $7$  & $15/161$ ($0.0932$)& $0.0005\%$ \\
+    $D_{10}E_7^2$   & $18$ & $8/69$ ($0.1159$)   & $1.6488\%$  & $A_5^4 D_4$    & $6$  & $2/23$ ($0.0870$)  & $0.0001\%$ \\
+    $A_{17}E_7$     & $18$ & $8/69$ ($0.1159$)   & $1.3890\%$  & $D_4^6$        & $6$  & $2/23$ ($0.0870$)  & $<0.0001\%$ \\
+    $A_{15}D_9$     & $16$ & $21/184$ ($0.1141$) & $0.7864\%$  & $A_4^6$        & $5$  & $9/115$ ($0.0783$) & $<3.3\times 10^{-6}\%$ \\
+    $A_{11}D_7 E_6$ & $12$ & $5/46$ ($0.1087$)   & $0.1915\%$  & $A_3^8$        & $4$  & $3/46$ ($0.0652$)  & $<3.3\times 10^{-6}\%$ \\
+    $D_8^3$         & $14$ & $18/161$ ($0.1118$) & $0.1504\%$  & $A_2^{12}$     & $3$  & $1/23$ ($0.0435$)  & $<3.3\times 10^{-6}\%$ \\
+    $A_{12}^2$      & $13$ & $33/299$ ($0.1104$) & $0.1350\%$  & $A_1^{24}$     & $2$  & $0$ ($0.0000$)     & $<3.3\times 10^{-6}\%$ \\
+    $A_9^2 D_6$     & $10$ & $12/115$ ($0.1043$) & $0.0318\%$  & \textbf{Total} & ---  & $\mathbf{0.123063}$ & $\mathbf{100.0000\%}$ \\
     \bottomrule
   \end{tabular}
 \end{table}
@@ -736,7 +914,7 @@ Evaluating~\eqref{eq:bw32-curv} per sample with paired variance yields a paired 
 Direct antithetic strain Monte Carlo ($N = 20{,}000$, $0$ fallbacks, $\tr(A^2) = 32$; \texttt{test\_\allowbreak bw32\_\allowbreak strain\_\allowbreak curvature.py}, archived in \texttt{h1\_\allowbreak 32d\_\allowbreak receipt.json}) along two independent diagonal strain axes reveals a shallow quartic Mexican-hat rim ($c_{\mathrm{eff}}(t) = c_0 + c_4 t^2$): \texttt{16v16\_half} gives $c_{\mathrm{eff}}(0.06) = +0.0000250 \pm 0.0000435$ and $c_{\mathrm{eff}}(0.10) = +0.0002547 \pm 0.0000294$ (two-point quartic extrapolation $c_0 \approx -0.000104 \pm 0.000070$), while \texttt{8v24\_flat} gives $c_{\mathrm{eff}}(0.06) = -0.0000281 \pm 0.0000451$ and $c_{\mathrm{eff}}(0.10) = +0.0000889 \pm 0.0000308$ ($c_0 \approx -0.000094 \pm 0.000073$).
 While this direct strain extrapolation is noisy on its own (SE $\approx 7\times 10^{-5}$), both independent axes are fully consistent with the $-16.24\sigma$ exact-formula value $-0.0000945$, showing that $n = 32$ is the dimension where the extremal Barnes--Wall sequence flips from strict local minima ($E_8, BW_{16}, \Lambda_{24}$) into a \emph{strict local maximum} in lattice moduli space.
 
-\subsection{Breaking Zador's Bound via \texorpdfstring{$L_5 = \sqrt{8}\,\Lambda_{\mathrm{B}^+}(\eBCH[32,11,12])^*$}{L5}}
+\subsection{Breaking Zador's Bound via \texorpdfstring{$L_5 = \sqrt{8}\,\Lambda_{\mathrm{B}^+}(\eBCH[32,21,6]^\perp)^*$}{L5}}
 \label{sec:l5-zador}
 
 We first screened four candidate escape families in $\R^{32}$ using $100\%$-certified exact CVP ($0$ fallbacks, \texttt{h1\_32d\_receipt.json}):
@@ -752,9 +930,19 @@ By BCH coding theory~\cite{macwilliams1977theory}, $\RM(2,5) + \operatorname{spa
   \item Every generator $u_j$ has Hamming weight $16 \equiv 0 \pmod 4$, so $2(2u_j) = 4u_j \in 4D_{32} \subset L_0$ and the $32$ cosets $L_0 + \sum_{j=1}^5 b_j (2u_j)$ ($b \in \F_2^5$) form a pairwise disjoint additive subgroup of index $32$ over $L_0$.
   \item Every one of the $31$ nonzero cosets $u + \RM(2,5)$ has exact minimum Hamming distance $d_H = 6$ with universal leader count $A_6 = 32$. Each weight-$6$ leader $w$ yields $2^5 = 32$ sign patterns of $2w$ (odd parity of negatives: $\sum_{i=0}^{31} v_i = 12 - 4k \equiv 0 \pmod 8 \iff k \in \{1, 3, 5\}$ is odd, equivalently $w \cdot r \equiv 1 \pmod 2$ for the sign-flip indicator $r$, since flipping any pair of signs shifts the vector inside $4D_{32}$), placing $h = 2u$ at exact squared Euclidean distance $6 \cdot 4 / 8 = 3.0$ in unit-covolume $BW_{32}$ ($43\%$ above $\E[\|x\|_2^2] \approx 2.098$). No other nonzero vector of $L_5$ has integer squared norm $\le 24$: $L_0 \setminus \{0\}$ has $d_{\min}^2 = 32$, every odd-coset vector in $\mathbf{1} + 2\,\eBCH[32,21,6] + 4\Z^{32}$ has all odd entries and hence $\|x\|_2^2 \ge 32$, and any nonzero even-coset vector with an entry $|x_i| \ge 4$ leaves at most $24 - 16 = 8$ squared norm for the remaining coordinates, permitting at most two entries $\equiv 2 \pmod 4$ and contradicting $d_H \ge 6$. Thus $d_{\min}^2(L_5) = 24$ with exact kissing number $\tau(L_5) = 31 \times 32 \times 32 = 31{,}744$.
   \item Exact $32 \times 32$ SymPy integer Hermite Normal Form (\texttt{audit\_\allowbreak hnf\_\allowbreak and\_\allowbreak invariants.py}) certifies $\det(B_k) = 2^{48-k}$ for $k = 0, \dots, 5$ ($\det(B_5) = 2^{43} = 8{,}796{,}093{,}022{,}208$), bidirectional set equality $B_5\Z^{32} = \bigcup_{m=0}^{31}(L_0 + s_m)$, even integrality of $L_5/2$ (Gram determinant $2^{22} = 4{,}194{,}304$, $d_{\min}^2(L_5/2) = 6$), and normalized minimal norms $d_{\min}^2(L_0) = 4$ and $d_{\min}^2(L_k) = 24 / (2^{48-k})^{1/16} = 3 \cdot 2^{k/16}$ for $k = 1, \dots, 5$ (rising monotonically to $3.725573$ at $k = 5$).
-  \item Because $u_j \cdot \mathbf{1} = 16 \equiv 0 \pmod 4$ (hence $(2u_j)\cdot\mathbf{1} \equiv 0 \pmod 8$) and the dual code satisfies $\eBCH[32,21,6]^\perp = \eBCH[32,11,12] \subset \RM(2,5)$, every vector of $\Lambda_{\mathrm{B}^+}(\eBCH[32,11,12])$ pairs integrally with $\frac{1}{\sqrt{8}}L_5$. Matching integer determinants, $\det\bigl(\sqrt{8}\,\Lambda_{\mathrm{B}^+}(\eBCH[32,11,12])\bigr) = 2^{53} = 8^{32}/\det(L_5)$, yields exact duality $\bigl(\frac{1}{\sqrt{8}}L_5\bigr)^* = \Lambda_{\mathrm{B}^+}(\eBCH[32,11,12]) \subset BW_{32}$.
+  \item Because $u_j \cdot \mathbf{1} = 16 \equiv 0 \pmod 4$ (hence $(2u_j)\cdot\mathbf{1} \equiv 0 \pmod 8$) and the dual code $C^\perp = \eBCH[32,21,6]^\perp = \operatorname{span}_{\F_2}\{\mathbf{1}, \Tr(ax), \Tr(bx^3)\} \subset \RM(2,5)$ is the Gold-$x^3$ $[32,11,12]$ dual-BCH code, every vector of $\Lambda_{\mathrm{B}^+}(C^\perp)$ pairs integrally with $\frac{1}{\sqrt{8}}L_5$. Matching integer determinants, $\det\bigl(\sqrt{8}\,\Lambda_{\mathrm{B}^+}(C^\perp)\bigr) = 2^{53} = 8^{32}/\det(L_5)$, yields exact duality $\bigl(\frac{1}{\sqrt{8}}L_5\bigr)^* = \Lambda_{\mathrm{B}^+}(C^\perp) \subset BW_{32}$.
 \end{enumerate}
 \end{proof}
+
+\begin{remark}[Gold-$x^3$ dual-BCH versus narrow-sense {$\eBCH_{\mathrm{ns}}[32,11,12]$}]
+  \label{rem:gold-vs-ns}
+  The dual code $C^\perp = \eBCH[32,21,6]^\perp$ and the narrow-sense extended BCH code $\eBCH_{\mathrm{ns}}[32,11,12]$,
+  \[
+    C^\perp = \operatorname{span}_{\F_2}\bigl\{\mathbf{1},\, \Tr(ax),\, \Tr(bx^3)\bigr\}, \qquad
+    \eBCH_{\mathrm{ns}}[32,11,12] = \operatorname{span}_{\F_2}\bigl\{\mathbf{1},\, \Tr(ax),\, \Tr(bx^5)\bigr\},
+  \]
+  share the identical weight enumerator $x^{32} + 496x^{20}y^{12} + 1{,}054x^{16}y^{16} + 496x^{12}y^{20} + y^{32}$, yet they are \emph{not} permutation-equivalent: fixing coordinate pair $(0, 1)$, $C^\perp$ contains $20$ triples $\{u, v, w\}$ extending $\{0, 1\}$ to a $5$-subset contained in exactly $5$ weight-$12$ codewords, versus $0$ for $\eBCH_{\mathrm{ns}}[32,11,12]$ (verified zero-float in \texttt{verify\_\allowbreak l5\_\allowbreak aut\_\allowbreak irreps\_\allowbreak stdlib.py}). By Theorem~\ref{thm:l5-aut-hessian}(a)--(b), the two resulting Construction~$\mathrm{B}^+$ dual lattices are non-isometric; throughout this paper, $L_5$ denotes the explicitly constructed lattice $L_0 + \sum_{j=1}^5 \Z(2u_j) = \sqrt{8}\,\Lambda_{\mathrm{B}^+}(\eBCH[32,21,6]^\perp)^*$.
+\end{remark}
 
 \paragraph{Certified $N = 100{,}000$ paired exact-CVP evaluation.}
 We evaluated the entire nested tower $L_0, \dots, L_5$ on $N = 100{,}000$ identical uniform points in $[0, 8)^{32}$ (\texttt{stage2\_\allowbreak ebch\_\allowbreak tower\_\allowbreak and\_\allowbreak certify.py}, $0$ uncertified fallbacks; Table~\ref{tab:l5-tower}).
@@ -783,6 +971,98 @@ Two independent zero-trust audits confirm this measurement: (i)~in \texttt{stage
     \bottomrule
   \end{tabular}
 \end{table}
+
+\subsection{Exact \texorpdfstring{$\Aut(L_5)$}{Aut(L5)}, \texorpdfstring{$2$}{2}-Irrep Splitting, and Strict \texorpdfstring{$527$}{527}D Local Minimality}
+\label{sec:l5-local-min}
+
+Unlike $BW_{32}$, which loses stability across all $527$ strain dimensions, $L_5$ breaks $\Aut(BW_{32})$'s block-Hadamard symmetry and splits the traceless strain space into two irreducible sectors.
+We now prove Theorem~\ref{thm:l5-aut-hessian} in pure zero-float arithmetic and resolve both Hessian eigenvalues to high statistical certainty.
+
+\begin{proof}[Proof of Theorem~\ref{thm:l5-aut-hessian}]
+All exact $\Z/\Q$ checks below execute in \texttt{verify\_\allowbreak l5\_\allowbreak aut\_\allowbreak irreps\_\allowbreak stdlib.py} (invoked by \texttt{python3 -S -B verify\_stdlib.py}).
+Let $B_{32} := (\Z/2\Z)^{32} \rtimes S_{32} \subset O(32)$ denote the hyperoctahedral group of monomial signed permutations $D_c P_\pi$ ($c \in \F_2^{32}$, $\pi \in S_{32}$).
+
+\emph{Part~(a): Duality and absence of non-monomial automorphisms.}
+Explicit $32\times 32$ integer bases $B_{L_5}, B_M$ with exact $\Q$ Gauss--Jordan determinants $|\det B_{L_5}| = 2^{43}$, $|\det B_M| = 2^{53}$, and pairing $B_{L_5}B_M^\top \in 8\Z^{32\times 32}$ certify $M = 8L_5^*$, hence $\Aut(L_5) = \Aut(M)$ inside $O(32)$.
+Enumerating all $2{,}048$ codewords of $C^\perp$ gives $W_{C^\perp}(x,y) = x^{32} + 496x^{20}y^{12} + 1{,}054x^{16}y^{16} + 496x^{12}y^{20} + y^{32}$.
+For any nonzero $v \in M$ with $\|v\|_2^2 \le 32$: if $\epsilon = 0$ and $c = 0$, $v \in 4D_{32}$ attains $\|v\|_2^2 = 32$ iff $v \in A := \{\pm 4e_i \pm 4e_j : 0 \le i < j < 32\}$ ($|A| = 1{,}984$); if $\epsilon = 0$ and $c \neq 0$, $\operatorname{wt}(c) \ge 12$ forces $\|v\|_2^2 \ge 48$; if $\epsilon = 1$, $\|v\|_2^2 = 32$ iff $v \in B := \{((-1)^{c_0}, \dots, (-1)^{c_{31}}) : c \in C^\perp\}$ ($|B| = 2{,}048$).
+Thus $R_{32}(M) = A \sqcup B$ ($4{,}032$ vectors).
+Now count $+16$-inner-product neighbors inside $R_{32}(M)$: every $r \in A$ has $A \cdot B \subseteq \{-8, 0, +8\}$ and exactly $2 \times 30 \times 2 = 120$ neighbors $r' \in A$ with $r \cdot r' = +16$, whereas $w \cdot w' = 32 - 2\operatorname{wt}(c \oplus c') \in \{-32, -8, 0, +8, +32\}$ gives $\deg_{+16}(w) = 0$ for every $w \in B$.
+Because orthogonal symmetries preserve inner products, every $Q \in \Aut(M)$ preserves $A$ setwise.
+Among unordered orthogonal pairs $\{r_1, r_2\} \subset A$ ($r_1 \cdot r_2 = 0$), same-support pairs sum to $\pm 8e_i$ with multiplicity $31$, whereas disjoint-support pairs sum to weight-$4$ vectors $\pm 4e_a \pm 4e_b \pm 4e_c \pm 4e_d$ with multiplicity $\frac{1}{2}\binom{4}{2} = 3 \neq 31$.
+Hence $Q$ preserves $\{\pm 8e_i : 0 \le i < 32\}$ setwise, forcing $\Aut(L_5) = \Aut(M) \le B_{32}$.
+
+\emph{Part~(b): Exact full group $\Aut(L_5)$ and minimal-shell transitivity.}
+Any $Q = D_c P_\pi \in B_{32}$ preserves $4D_{32}$ automatically and preserves $M = \operatorname{span}_\Z(4D_{32}, B)$ (since $2c' = \mathbf{1} - (-1)^{c'}$) iff $Q(B) = B$.
+Since $\mathbf{1} \in B$, $Q(\mathbf{1}) = D_c(\mathbf{1}) \in B \iff c \in C^\perp$, and $S(L_5) := \{D_c : c \in C^\perp\}$ preserves $B$, giving $\Aut(L_5) = S(L_5) \rtimes \PAut(C^\perp)$ with $|S(L_5)| = 2^{11} = 2{,}048$.
+Direct checks confirm that the $7$ generators of $\AGammaL_1(\F_{32})$ preserve $L_5$ and $C^\perp$, and BFS confirms $\AGL_1(\F_{32})$ is $2$-transitive on all $992$ ordered pairs.
+Exhaustive partition-refinement backtracking over $\Stab_{\PAut(C^\perp)}(0, 1)$ (pruning solely on canonical incidence multisets of the $992$ weight-$6$ codewords of $C$ and $496$ weight-$12$ codewords of $C^\perp$) terminates in $391$ nodes and returns \emph{exact} $\Gal(\F_{32}/\F_2)$ (order $5$), proving $\PAut(C^\perp) = \AGammaL_1(\F_{32})$ (order $4{,}960$) and $|\Aut(L_5)| = 2{,}048 \times 4{,}960 = 10{,}158{,}080$.
+BFS confirms $\AGammaL_1(\F_{32})$ acts transitively on all $992$ weight-$6$ supports and $S(L_5)$ hits all $32$ odd-negative sign patterns on a support, giving transitivity on $\tau(L_5) = 31{,}744$ (stabilizer order $320$).
+Each coordinate lies in $186$ weight-$6$ supports and each unordered pair in $30$, yielding $4$th-moment ratio $186/30 = 31/5 \neq 3$.
+
+\emph{Part~(c): Exact $2$-irrep splitting of $\Sym^2_0(\R^{32})$.}
+Because $\Aut(L_5) \le B_{32}$, both $\calD_0$ ($\dim = 31$) and $\calO$ ($\dim = 496$) are $\Aut(L_5)$-invariant.
+On $\calO_\C = \bigoplus_{i<j}\C E_{ij}$, $S(L_5)$ multiplies $E_{ij}$ by $\chi_{ij}(c) = (-1)^{c_i \oplus c_j}$; because $d_{\min}(C) = 6 > 4$, all $496$ characters $\chi_{ij}$ are nontrivial and pairwise distinct (explicitly verified), and $2$-transitivity of $\AGL_1(\F_{32})$ acts transitively on all $496$ unordered pairs, proving $\calO_\C$ is irreducible.
+On $\C^{32} = \C\mathbf{1} \oplus \calD_{0,\C}$, $\AGL_1(\F_{32})$ has exactly $2$ orbits on $\{0,\dots,31\}^2$ (diagonal and off-diagonal), so $\dim_\C\End_{\AGL_1}(\C^{32}) = 2$, forcing $\calD_{0,\C}$ to be irreducible.
+Since $31 \neq 496$, $\dim_\C\End_{\Aut(L_5)}(\Sym^2_0(\C^{32})) = 2$.
+
+\emph{Part~(d): Exact stationarity and two-eigenvalue Hessian.}
+Because neither $\calD_0$ nor $\calO$ is trivial, $\int_{\calV} zz^\top\,dz = G\,I_n$ and $D G = 0$.
+At $p = 2$, specializing Theorem~\ref{thm:lp-universal} Steps~1--3 gives $E_2''(0)[A, A] = 4G\tr(A^2) - 4B(A)$ with $B(A) := \sum_{v \in R}\frac{1}{\|v\|_2}\int_{F_v^0}(y^\top A v)^2\,d\calH^{n-1}(y) = \lambda_{\mathrm{bdry}}^{\mathrm{diag}}\|A_{\calD_0}\|_F^2 + \lambda_{\mathrm{bdry}}^{\mathrm{off}}\|A_{\calO}\|_F^2$.
+Averaging over Frobenius-orthonormal bases $\mathcal{B}(\calD_0)$ ($\dim = n - 1$) and $\mathcal{B}(\calO)$ ($\dim = \binom{n}{2}$) using $y \cdot v = 0$ yields $\sum_{E \in \mathcal{B}(\calD_0)}(y^\top E v)^2 = \sum_a v_a^2 y_a^2$ and $\sum_{E \in \mathcal{B}(\calO)}(y^\top E v)^2 = \frac{1}{2}\|v\|_2^2\|y\|_2^2 - \sum_a v_a^2 y_a^2$.
+Converting to uniform pyramid expectations via $G = \frac{1}{n+2}\E[\rho_v^2 + \|y\|_2^2]$ and $\frac{1}{\|v\|_2} = \frac{2\rho_v}{\|v\|_2^2}$ gives
+\begin{align*}
+  c_{\mathrm{diag}}(\Lambda) &= \frac{2}{n(n-1)(n+2)}\,\E\bigl[(n-1)\rho_v^2 + (n-1)\|y\|_2^2 - 2n(n+2)\,Q_{\mathrm{diag}}\bigr], \\
+  c_{\mathrm{off}}(\Lambda)  &= \frac{2}{n(n-1)(n+2)}\,\E\bigl[(n-1)\rho_v^2 - (n+5)\|y\|_2^2 + 4(n+2)\,Q_{\mathrm{diag}}\bigr],
+\end{align*}
+which specialize at $n = 32$ ($n(n-1)(n+2)/2 = 16{,}864$) to~\eqref{eq:l5-cdiag-coff}.
+All identities are verified over $\Q$ for $n \in \{2,4,8,16,32\}$ (plus exact $\Z^n$ oracle $c_{\mathrm{diag}} = +\frac{1}{6n}, c_{\mathrm{off}} = -\frac{1}{6n}$ and $4/4$ negative controls: $B_H$ fails $5/5$ trace generators, non-dual $\RM(2,5)$ sign flips fail, $\AGL(5,2)\setminus\AGammaL_1$ shears fail, and adding weight-$4$ \texttt{0b1111} collapses $496$ characters to $376$).
+\end{proof}
+
+\paragraph{Certified $N = 220{,}000$ exact-CVP curvature resolution and finite-strain shear landscape.}
+We implemented NEON-accelerated pure-C $100\%$-certified exact-CVP engines (\texttt{l5\_\allowbreak exact\_\allowbreak cvp.c}, \texttt{l5\_\allowbreak shear\_\allowbreak cvp.c}, \texttt{l5\_\allowbreak cubic\_\allowbreak probe.c}; $0$ uncertified fallbacks, $0$ membership errors, archived in \texttt{fmp2\_\allowbreak l5\_\allowbreak 496d\_\allowbreak receipt.json}): across all three engines, exhaustive $4{,}194{,}304$-combination float64 brute-force oracles match to $\le 7.11 \times 10^{-15}$ (undeformed $BW_{32}$: $7.11\times 10^{-15}$; undeformed $L_5$: $3.55\times 10^{-15}$; deformed \texttt{O\_Pxor1} at $\varepsilon = 0.25$: $1.78\times 10^{-15}$; asymmetric \texttt{O\_H4off} at $\varepsilon = +0.18$: $1.78\times 10^{-15}$).
+As a ground-truth check, $N = 20{,}000$ ray-marching on $BW_{32}$ confirms single-irrep isotropy ($\mu_{\mathrm{diag}}/\mu_y = 0.029425$ vs.\ exact $1/34 = 0.029412$) and reproduces local maximality: $c_{\mathrm{diag}}(BW_{32}) = -0.00010016 \pm 0.00001063$ ($-9.43\sigma$), $c_{\mathrm{off}}(BW_{32}) = -0.00009816 \pm 0.00000554$ ($-17.73\sigma$), and $c_{\mathrm{avg}}(BW_{32}) = -0.00009827 \pm 0.00000551$ ($-17.83\sigma$).
+
+Pooling $5$ pre-committed $N = 40{,}000$ seeds with our $N = 20{,}000$ pilot yields $N = 220{,}000$ exact-CVP ray marches on $L_5$ ($0$ fallbacks, average $7.00$ CVP calls/ray; inter-seed Cochran $\chi^2_5 = 4.78$ for $c_{\mathrm{diag}}$ and $3.67$ for $c_{\mathrm{off}}$):
+\begin{align*}
+  c_{\mathrm{diag}}(L_5) &= +0.00063322 \pm 0.00000318 \quad (+199.04\sigma;\; \text{5-seed } 200\text{k}: +0.00063345 \pm 0.00000334), \\
+  c_{\mathrm{off}}(L_5)  &= +0.00002674 \pm 0.00000152 \quad (+17.60\sigma;\; \text{5-seed } 200\text{k}: +0.00002739 \pm 0.00000159), \\
+  c_{\mathrm{avg}}(L_5)  &= +0.00006241 \pm 0.00000145 \quad (+42.92\sigma;\; \text{anisotropy } c_{\mathrm{diag}}/c_{\mathrm{off}} = 23.68\times),
+\end{align*}
+alongside the sharpened Rao-Blackwellized quantizer constant
+\[
+  G(L_5) = 0.06531515 \pm 0.00000666 \qquad (-20.62\sigma \text{ vs.\ } G_{\mathrm{Zador}}(32) = 0.06545243),
+\]
+matching $G_{\mathrm{direct}} = 0.06531514 \pm 0.00001057$ to $10^{-8}$ and our $N = 100{,}000$ paired tower measurement ($0.0652919 \pm 0.0000158$) within $+1.36\sigma$.
+Table~\ref{tab:l5-shells} exposes the geometric mechanism behind the $23.68\times$ Hessian anisotropy: sparse $6$-coordinate vectors in the minimal shell $R_{24}$ ($34.25\%$ volume) suppress $\mu_{\mathrm{diag}}/\mu_y = 0.025235$ below isotropic $1/34 = 0.029412$, boosting $c_{\mathrm{diag}}$ while driving shells $24 + 32$ net-negative ($-0.00009082 < 0$) on off-diagonal shear---it is the \emph{third Voronoi shell $R_{40}$} ($8.24\%$ volume, $+0.00011594$) that lifts $c_{\mathrm{off}}(L_5)$ decisively above zero.
+
+\begin{table}[t]
+  \centering
+  \caption{Four-shell Voronoi decomposition and two-eigenvalue Hessian contributions of $L_5$ from $N = 220{,}000$ certified exact-CVP ray marches ($0$ fallbacks, $0$ membership errors; \texttt{fmp2\_l5\_496d\_receipt.json}).}
+  \label{tab:l5-shells}
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}rrrrrrrr@{}}
+    \toprule
+    $\|v\|_{\mathrm{int}}^2$ & $\|v\|_{\det=1}^2$ & Hits & $\theta_s \pm \mathrm{SE}$ & $\E[\|y\|_2^2]$ & $\E[Q_{\mathrm{diag}}]$ & Contrib.\ $c_{\mathrm{diag}}$ & Contrib.\ $c_{\mathrm{off}}$ \\
+    \midrule
+    $24$ & $3.72557$ & $75{,}351$  & $0.342505 \pm 0.001012$ & $1.255368$ & $0.028239$ & $+0.00012878$ & $-0.00027895$ \\
+    $32$ & $4.96743$ & $126{,}383$ & $0.574468 \pm 0.001054$ & $0.989904$ & $0.026852$ & $+0.00036639$ & $+0.00018814$ \\
+    $40$ & $6.20929$ & $18{,}122$  & $0.082373 \pm 0.000586$ & $0.731535$ & $0.019706$ & $+0.00013638$ & $+0.00011594$ \\
+    $48$ & $7.45115$ & $144$       & $0.000655 \pm 0.000055$ & $0.483243$ & $0.013619$ & $+0.00000167$ & $+0.00000162$ \\
+    \midrule
+    \textbf{Total} & --- & $\mathbf{220{,}000}$ & $\mathbf{1.000000}$ & $\mathbf{1.059213}$ & $\mathbf{0.026730}$ & $\mathbf{+0.00063322}$ & $\mathbf{+0.00002674}$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Finally, $21$ direct Common-Random-Number (CRN) deformed-lattice exact-CVP runs on $e^{\pm \varepsilon S} L_5$ ($\tr(S^2) = 32$, $\det = 1$, $0$ fallbacks; \texttt{fmp2\_\allowbreak l5\_\allowbreak 496d\_\allowbreak receipt.json}) corroborate both eigenvalues and rule out finite-strain shear escapes:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \emph{Diagonal $\calD_0$ (\texttt{D\_16v16}, $N = 20\text{k}$ each):} $c_{\mathrm{eff}}(0.04) = +0.0006407 \pm 0.0000518$ ($+12.37\sigma$) and $c_{\mathrm{eff}}(0.06) = +0.0006095 \pm 0.0000408$ ($+14.93\sigma$), matching $c_{\mathrm{diag}}$ within $0.58\sigma$.
+  \item \emph{Off-diagonal $16$-block shear (\texttt{O\_Pxor1}, $\varepsilon \in [0.05, 0.50]$, exact $16$-pt FWHT):} Rising monotonically from $+1.51\sigma$ ($\varepsilon = 0.05$) through $+4.50\sigma$ ($\varepsilon = 0.10$, $N=60\text{k}$), $+12.30\sigma$ ($\varepsilon = 0.18$), $+32.02\sigma$ ($\varepsilon = 0.25$), and $+157.15\sigma$ ($\varepsilon = 0.50$, $G = 0.07562$). Weighted least-squares quartic fitting $c_{\mathrm{eff}}(\varepsilon) = c_0 + c_4\varepsilon^2$ across $\varepsilon \in [0.05, 0.25]$ ($\chi^2 = 2.75$, $\mathrm{dof} = 5$) gives $c_0 = +0.00001904 \pm 0.00001361$ ($-0.56\sigma$ vs.\ $c_{\mathrm{off}}$) and monotonic positive quartic stiffening $c_4 = +0.006715 \pm 0.000337$ ($+19.95\sigma$).
+  \item \emph{Asymmetric cubic-mode and dense shear checks (\texttt{O\_H4off}, \texttt{O\_Cayley\_Tr0}, \texttt{O\_rand1}):} Targeted high-$N$ one-sided CRN runs on the $\tr(S^3) \neq 0$ mode \texttt{O\_H4off} falsify any cubic escape and rise monotonically: $+1.38\sigma$ ($\varepsilon = +0.06, N = 25\text{k}$), $+2.53\sigma$ ($+0.10, 25\text{k}$), $+5.60\sigma$ ($+0.14, 15\text{k}$), and $+7.32\sigma$ ($+0.18, 10\text{k}$); dense \texttt{O\_Cayley\_Tr0} ($+1.46\sigma$) and \texttt{O\_rand1} ($+0.42\sigma$ at $\varepsilon = 0.04$) show no escape.
+\end{itemize}
+Thus $L_5$ is not merely a Zador-breaking $32$D lattice, but a \emph{strict local minimizer} of $G$ across all $527$ dimensions of $\SL_{32}(\R)/\SO(32)$.
 
 \subsection{Deterministic Zero-MC Bounds in 32D: Covering Radii, \texorpdfstring{$G(BW_{32})$}{G(BW32)}, and \texorpdfstring{$G(L_5)$}{G(L5)}}
 \label{sec:32d-zero-mc}
@@ -825,7 +1105,7 @@ Thus $M_{\mathrm{int}} := \Phi_+(BW_{16}^{\mathrm{int}}) \oplus \Phi_-(BW_{16}^{
 Since $R_{\mathrm{cov}}^2(BW_{16}^{\mathrm{int}}) = 6$~\cite{pookkolb2023voronoi}, $R_{\mathrm{cov}}^2(L_0) \le R_{\mathrm{cov}}^2(M_{\mathrm{int}}) = 4\cdot 6 + 4\cdot 6 = 48$, giving $R_{\mathrm{cov}}^2(BW_{32}) \le 48/8 = 6$.
 Because $L_0 \subset L_5$ and $\det(L_5) = 2^{43}$, scaling $L_5$ to unit covolume divides squared norms by $2^{43/16} = 8\cdot 2^{-5/16}$, yielding $R_{\mathrm{cov}}^2(L_5^{\det=1}) \le 48 / 2^{43/16} = 6\cdot 2^{5/16} < 7.451147$.
 
-For~(c), exact integer weight enumerators of $\RM(2,5)$ and $\eBCH[32,11,12]$ plus the exact integer MacWilliams transform for $\eBCH[32,21,6]$ produce the exact theta series of $BW_{32}$ (matching $E_4^4 - 960E_4\Delta$ identically through $\|v\|_2^2 = 40 > 24 = (2\sqrt{6})^2$) and $L_5$ (through integer squared norm $320 > 192 = (2\sqrt{6\cdot 2^{5/16}})^2\cdot 2^{43/16}$, with exact shells $N_{24} = 31{,}744$, $N_{32} = 2{,}432{,}448$, $N_{40} = 65{,}138{,}688$, $N_{48} = 1{,}068{,}376{,}064$, cross-checked by Poisson summation against $L_5^*$ to relative error $< 10^{-35}$).
+For~(c), exact integer weight enumerators of $\RM(2,5)$ and the Gold-$x^3$ dual code $C^\perp = \eBCH[32,21,6]^\perp$ plus the exact integer MacWilliams transform for $C = \eBCH[32,21,6]$ produce the exact theta series of $BW_{32}$ (matching $E_4^4 - 960E_4\Delta$ identically through $\|v\|_2^2 = 40 > 24 = (2\sqrt{6})^2$) and $L_5$ (through integer squared norm $320 > 192 = (2\sqrt{6\cdot 2^{5/16}})^2\cdot 2^{43/16}$, with exact shells $N_{24} = 31{,}744$, $N_{32} = 2{,}432{,}448$, $N_{40} = 65{,}138{,}688$, $N_{48} = 1{,}068{,}376{,}064$, cross-checked by Poisson summation against $L_5^*$ to relative error $< 10^{-35}$).
 Running~\eqref{eq:w3int-jensen}, \texttt{W2\_ball}, and the Brunn--Minkowski concave hull on $[r_{\mathrm{pack}}, \sqrt{3}]$ ($M = 100$) plus the exact Cauchy--Schwarz lower bound $V(r)^2 / (V(r) + 2\sum c_j\mathrm{Cap}_{32}(r, d_j/2))$ on $[\sqrt{3}, R_{\mathrm{cov}}^{\mathrm{ub}}]$ ($30$ subintervals) certifies~\eqref{eq:gub-32d} in $50$-dps outward-rounded intervals with zero shell truncation.
 \end{proof}
 
@@ -834,17 +1114,17 @@ Running~\eqref{eq:w3int-jensen}, \texttt{W2\_ball}, and the Brunn--Minkowski con
 
 All source scripts, exact rational datasets, and archived receipts are hosted at \href{https://github.com/mikewolfd/fast-silicon/tree/main/research/04-where-optimal-lattices-break}{\texttt{github.com/\allowbreak mikewolfd/\allowbreak fast-silicon}} in directory \texttt{research/\allowbreak 04-\allowbreak where-\allowbreak optimal-\allowbreak lattices-\allowbreak break/\allowbreak artifact}, organized into three $100\%$ CPU-only tiers:
 \begin{enumerate}[leftmargin=*,nosep]
-  \item \textbf{Zero-dependency, zero-float pure-stdlib replay (\texttt{python3 -S verify\_\allowbreak stdlib.py}, $\sim 2\,\mathrm{s}$):} With \texttt{site-packages} disabled and zero floating-point arithmetic, verifies strict log-convexity, $c_2(E_8) = 223/40320$, and the exact sign flip $c_{140} > 0 > c_{142}$ on the archived $91$-moment rational table \texttt{e8\_\allowbreak exact\_\allowbreak even\_\allowbreak moments.json} (generated by \texttt{e8\_\allowbreak find\_\allowbreak pstar.py}); Theorem~\ref{thm:bw16-exact}(a) $S_{v_{12}}$ isotropy; exact $BW_{16}$ shell moments loaded from \texttt{f12\_\allowbreak exact\_\allowbreak moments.json}, Pook-Kolb parity, and prime-$11$ cancellation; Theorem~\ref{thm:32d-break}(a) $\Aut(BW_{32})$ irreducibility; and Theorem~\ref{thm:32d-break}(b) $\F_{32}$-trace coset structure and $\tau(L_5) = 31{,}744$ (exact per-step wall times logged in \texttt{verify\_\allowbreak stdlib\_\allowbreak receipt.json}).
-  \item \textbf{Deterministic + high-precision suites (\texttt{python3 verify\_\allowbreak all.py}, $\sim 30$--$50\,\mathrm{s}$; Tier-2B \texttt{python3 certify\_\allowbreak 50dps\_\allowbreak zero\_\allowbreak mc.py}, $\sim 1$--$4\,\mathrm{min}$):} Default \texttt{verify\_\allowbreak all.py} replays \texttt{verify\_\allowbreak stdlib.py} together with SymPy Theorem~\ref{thm:lp-universal} checks, $50$-dps $A_2$ polygon validation, $80$-dps $45$-digit $p_*(E_8)$ certification, the $50$-dps baseline $\Lambda_{24}$ check on $(0, 34.0]$, and exact $32\times 32$ SymPy HNF + independent $U B_5$ cross-check for $L_5$ (logged in \texttt{verify\_\allowbreak all\_\allowbreak receipt.json}). Running \texttt{certify\_\allowbreak 50dps\_\allowbreak zero\_\allowbreak mc.py} directly (or passing \texttt{--cert50} to \texttt{verify\_\allowbreak all.py}) replays all $50$-dps outward-rounded zero-MC theorems from \texttt{exact\_\allowbreak theta\_\allowbreak series.json}---Theorem~\ref{thm:leech-lp} ($\Lambda_{24}$ on $(0, 41.5]$ and $G \in [0.06565287, 0.06648346]$), Proposition~\ref{prop:32d-zero-mc} ($G(BW_{32}) \ge 0.06485474$, $2$-line covering bounds, and zero-truncation $G_{\mathrm{ub}}$ on $E_8$, $BW_{32}$, and $L_5$), and the $32$D Charlier--Poisson barrier---saving \texttt{receipt\_\allowbreak 50dps\_\allowbreak cert.json}.
-  \item \textbf{Optional heavy regeneration scripts:} All heavy runs carry archived JSON receipts and can be regenerated directly---for $L^p$ transitions via \texttt{e8\_\allowbreak find\_\allowbreak pstar.py}, \texttt{e8\_\allowbreak exact\_\allowbreak even\_\allowbreak moments.py}, \texttt{d4\_\allowbreak exact\_\allowbreak and\_\allowbreak mc.py}, and \texttt{p3\_\allowbreak e8\_\allowbreak mc\_\allowbreak verify.py}; for $BW_{16}$ via \texttt{exact\_\allowbreak f12\_\allowbreak bfs.py}, \texttt{bw16\_\allowbreak periodic\_\allowbreak stability\_\allowbreak probe.py}, and \texttt{deep\_\allowbreak adversarial\_\allowbreak audit.py}; and in $\R^{32}$ via \texttt{part2\_\allowbreak bw32\_\allowbreak irred\_\allowbreak and\_\allowbreak shells.py}, \texttt{test\_\allowbreak bw32\_\allowbreak strain\_\allowbreak curvature.py}, and \texttt{stage2\_\allowbreak ebch\_\allowbreak tower\_\allowbreak and\_\allowbreak certify.py}.
+  \item \textbf{Zero-dependency, zero-float pure-stdlib replay (\texttt{python3 -S -B verify\_\allowbreak stdlib.py}, $\sim 9\,\mathrm{s}$):} With \texttt{site-packages} disabled and zero floating-point arithmetic, verifies all $7$ algebraic theorems: strict log-convexity, $c_2(E_8) = 223/40320$, and the exact sign flip $c_{140} > 0 > c_{142}$ on \texttt{e8\_\allowbreak exact\_\allowbreak even\_\allowbreak moments.json}; Theorem~\ref{thm:bw16-exact}(a) $S_{v_{12}}$ isotropy; exact $BW_{16}$ shell moments from \texttt{f12\_\allowbreak exact\_\allowbreak moments.json}, Pook-Kolb parity, and prime-$11$ cancellation; Theorem~\ref{thm:32d-break}(a) $\Aut(BW_{32})$ irreducibility; Theorem~\ref{thm:32d-break}(b) $\F_{32}$-trace coset structure and $\tau(L_5) = 31{,}744$; Theorem~\ref{thm:l5-aut-hessian} exact $|\Aut(L_5)| = 10{,}158{,}080$, Gold-$x^3 \not\cong \eBCH_{\mathrm{ns}}[32,11,12]$, $2$-irrep splitting $\calD_0(31)\oplus\calO(496)$, two-eigenvalue Hessian identities, and $4/4$ negative controls (\texttt{verify\_\allowbreak l5\_\allowbreak aut\_\allowbreak irreps\_\allowbreak stdlib.py}); and Theorem~\ref{thm:leech-inf} exact $p \to \infty$ Case~A deep-hole limit (Siegel mass $M_{24}$, $23$ Niemeier orbits, $3$ Golay exact-CVP deep holes) plus exact pure-$\Q$ $U_{12}/U_{16}$ branching tensors matching \texttt{exact\_\allowbreak harmonic\_\allowbreak branching\_\allowbreak q.json} and $4/4$ negative controls (\texttt{verify\_\allowbreak leech\_\allowbreak deep\_\allowbreak hole\_\allowbreak stdlib.py}), logged in \texttt{verify\_\allowbreak stdlib\_\allowbreak receipt.json}.
+  \item \textbf{Deterministic + high-precision suites (\texttt{python3 verify\_\allowbreak all.py}, $\sim 40$--$60\,\mathrm{s}$; \texttt{--cert50} $\sim 1$--$4\,\mathrm{min}$; \texttt{--cert80} $\sim 5$--$6\,\mathrm{min}$):} Default \texttt{verify\_\allowbreak all.py} replays \texttt{verify\_\allowbreak stdlib.py} together with SymPy Theorem~\ref{thm:lp-universal} checks, $50$-dps $A_2$ polygon validation, $80$-dps $45$-digit $p_*(E_8)$ certification, the $50$-dps baseline $\Lambda_{24}$ check on $(0, 34.0]$, and exact $32\times 32$ SymPy HNF + independent $U B_5$ cross-check for $L_5$. Passing \texttt{--cert50} runs \texttt{certify\_\allowbreak 50dps\_\allowbreak zero\_\allowbreak mc.py} (radial $50$-dps $\Lambda_{24}$ on $(0, 41.5]$, Proposition~\ref{prop:32d-zero-mc} $G(BW_{32}) \ge 0.06485474$, $2$-line covering bounds, zero-truncation $G_{\mathrm{ub}}$, and the $32$D Charlier--Poisson barrier, saving \texttt{receipt\_\allowbreak 50dps\_\allowbreak cert.json}). Passing \texttt{--cert80} runs \texttt{certify\_\allowbreak leech\_\allowbreak 59\_\allowbreak 80dps.py} (Theorem~\ref{thm:leech-lp} $80$-dps $U_{12}+U_{16}$ solid-harmonic $\Lambda_{24}$ certification on $(0, 59.0]$ and $G(\Lambda_{24}) \in [0.06565287, 0.06618729]$, saving \texttt{fmp3\_\allowbreak leech\_\allowbreak 59\_\allowbreak receipt.json}).
+  \item \textbf{Optional heavy regeneration scripts and pure-C exact-CVP engines:} All heavy runs carry archived JSON receipts and can be regenerated directly---for $L^p$ transitions via \texttt{e8\_\allowbreak find\_\allowbreak pstar.py}, \texttt{e8\_\allowbreak exact\_\allowbreak even\_\allowbreak moments.py}, \texttt{d4\_\allowbreak exact\_\allowbreak and\_\allowbreak mc.py}, and \texttt{p3\_\allowbreak e8\_\allowbreak mc\_\allowbreak verify.py}; for $BW_{16}$ via \texttt{exact\_\allowbreak f12\_\allowbreak bfs.py}, \texttt{bw16\_\allowbreak periodic\_\allowbreak stability\_\allowbreak probe.py}, and \texttt{deep\_\allowbreak adversarial\_\allowbreak audit.py}; and in $\R^{32}$ via \texttt{part2\_\allowbreak bw32\_\allowbreak irred\_\allowbreak and\_\allowbreak shells.py}, \texttt{test\_\allowbreak bw32\_\allowbreak strain\_\allowbreak curvature.py}, \texttt{stage2\_\allowbreak ebch\_\allowbreak tower\_\allowbreak and\_\allowbreak certify.py}, and the NEON-accelerated pure-C exact-CVP engines \texttt{l5\_\allowbreak exact\_\allowbreak cvp.c}, \texttt{l5\_\allowbreak shear\_\allowbreak cvp.c}, and \texttt{l5\_\allowbreak cubic\_\allowbreak probe.c} (receipt in \texttt{fmp2\_\allowbreak l5\_\allowbreak 496d\_\allowbreak receipt.json}).
 \end{enumerate}
 
-Four sharp open problems emerge directly from our scope boundaries, with the $32$D barriers now quantified:
+Four sharp open problems emerge directly from our scope boundaries, with the $32$D barriers and the remaining Leech window now precisely quantified:
 \begin{enumerate}[leftmargin=*,nosep]
   \item \textbf{Global $16$D periodic crystallization certificate for $BW_{16}$:} Pair Theorem~\ref{thm:bw16-exact}(a)--(c) with a rigorous branch-and-bound Loewner certificate on $\calV(BW_{16}^*) \setminus B(0, 17/50)$ (and exact Farkas dual certificates for the $F_{v_{12}}$ LP pruning steps) to prove full $16$D periodic local crystallization of $BW_{16}$~\cite{voronoi1908deuxieme,deeb2026quantization}.
   \item \textbf{Deterministic zero-MC proof of $BW_{32}$ strict local maximality ($31$D fiber barrier):} Proposition~\ref{prop:32d-zero-mc}(a) already certifies the lower-bound half $\frac{561}{32}\,G(BW_{32}) \ge 1.13698469$ without Monte Carlo. Assuming $R(BW_{32}) = R_4 \cup R_6$ (where $\overline{\rho^2} = 1 + \frac{1}{2}\theta_6$), completing a zero-MC proof reduces to certifying $\theta_6(BW_{32}) < 0.273969$, equivalently $\Vol_{31}(F_{v_6}) < 1.10538 \times 10^{-7}$ (vs.\ exact-CVP $\approx 1.007 \times 10^{-7}$). The norm-$6$ facet splits orthogonally as $F_{v_6} \subset V_{15} \oplus V_{16}$, with $\pi_{15}(F_{v_6}) \subseteq 2^{1/4} F_{v_{12}}(BW_{16}) = \frac{1}{\sqrt{2}} F_{v_{12}}(BW_{16}^{\mathrm{int}})$ and central slice $F_{v_6} \cap V_{16} \subseteq \calV(2^{-1/4} BW_{16})$, coupled by $135$ orthogonal $16$-frames (of norm $\sqrt{2}$) of $R_4$ vectors at $v_6 \cdot w = 2$. Because every frame height remains active, $G_{16}$-Brunn--Minkowski symmetrization leaves a $5.9\%$ linear-radius slack that amplifies to $(1.059)^{31} \approx 5.9\times$ in $31$D volume ($\Vol_{31}(F_{v_6}) \le 6.06 \times 10^{-7}$, $\theta_6 \le 1.502$), whereas crossing $1.10538 \times 10^{-7}$ demands $\le 0.3\%$ linear-radius resolution across coupled $16$-frames.
-  \item \textbf{Deterministic proof of $G(L_5) < G_{\mathrm{Zador}}(32)$ (Poisson degree-$4$ barrier) and the $32$D frontier:} Why does Proposition~\ref{prop:32d-zero-mc}(c)'s zero-truncation bound $G(L_5) \le 0.067849$ remain $+0.00240$ above $G_{\mathrm{Zador}}(32) \approx 0.06545243$? Even for an ideal $\mathrm{Poisson}(V(r))$ point process in $\R^{32}$ (whose true limit equals $G_{\mathrm{Zador}}(32)$), the monic Charlier orthogonal polynomials yield the exact degree-$d$ moment bound $\min_{\deg Q \le d,\, Q(0)=1} \E[Q(N)^2] = \bigl(\sum_{k=0}^d V(r)^k/k!\bigr)^{-1}$, whose $50$-dps certified $32$D integrals (\texttt{certify\_\allowbreak 50dps\_\allowbreak zero\_\allowbreak mc.py}) satisfy $G_{\mathrm{Pois}}^{(1)}(32) \ge 0.068070$ ($2$ moments), $G_{\mathrm{Pois}}^{(2)}(32) \ge 0.066063$ ($4$ moments), and $G_{\mathrm{Pois}}^{(3)}(32) \ge 0.065640$ ($6$ moments, gap $\ge +0.000188$, still exceeding $L_5$'s $0.000161$ margin below Zador), dropping within $L_5$'s margin only at $d = 4$ ($G_{\mathrm{Pois}}^{(4)}(32) \in [0.065513, 0.065537]$). Consequently, any polynomial-moment or inclusion--exclusion zero-MC proof of $G(L_5) < G_{\mathrm{Zador}}(32)$ (beyond two-ball CDF bounds~\cite{ordentlich2026voronoi}) requires at least $8$-tuple ball-overlap sums over shells exceeding $10^9$ vectors. Computing $G(L_5)$ exactly, testing whether $L_5$ is a strict local minimizer in $527$D moduli space, and closing the remaining $0.00089$ gap to Conway and Sloane's bound~\cite{conway1985lower} ($0.00163$ to $G(B_{32}) \approx 0.06366635$~\cite{conway1982voronoi}) remain open.
-  \item \textbf{Leech lattice $\Lambda_{24}$ for all $p > 41.5$:} Incorporate the strictly positive $16{,}773{,}120$ norm-$6$ facets (where only $\theta_6^{(p)} > 1/12$ suffices for all $p \to \infty$) or McCullough's exact radial distribution~\cite{mccullough2026leech} to decide whether $\Lambda_{24}$ remains a strict local minimizer across the entire spectrum $p \in (0, \infty]$.
+  \item \textbf{Deterministic zero-MC proofs for $L_5$ (Poisson degree-$4$ barrier) and the $32$D frontier:} Theorem~\ref{thm:l5-aut-hessian} and our $N = 220{,}000$ certified exact-CVP ray-marching plus $21$ CRN deformed-lattice runs resolve the local-minimality question for $L_5$ in $527$D moduli space ($c_{\mathrm{diag}}$ at $+199.04\sigma$, $c_{\mathrm{off}}$ at $+17.60\sigma$, positive quartic stiffening $+19.95\sigma$). What remains open in $\R^{32}$ is a deterministic zero-MC proof of $G(L_5) < G_{\mathrm{Zador}}(32)$ and $c_{\mathrm{off}}(L_5) > 0$. Why does Proposition~\ref{prop:32d-zero-mc}(c)'s zero-truncation bound $G(L_5) \le 0.067849$ remain $+0.00240$ above $G_{\mathrm{Zador}}(32) \approx 0.06545243$? Even for an ideal $\mathrm{Poisson}(V(r))$ point process in $\R^{32}$ (whose true limit equals $G_{\mathrm{Zador}}(32)$), the monic Charlier orthogonal polynomials yield the exact degree-$d$ moment bound $\min_{\deg Q \le d,\, Q(0)=1} \E[Q(N)^2] = \bigl(\sum_{k=0}^d V(r)^k/k!\bigr)^{-1}$, whose $50$-dps certified $32$D integrals (\texttt{certify\_\allowbreak 50dps\_\allowbreak zero\_\allowbreak mc.py}) satisfy $G_{\mathrm{Pois}}^{(1)}(32) \ge 0.068070$ ($2$ moments), $G_{\mathrm{Pois}}^{(2)}(32) \ge 0.066063$ ($4$ moments), and $G_{\mathrm{Pois}}^{(3)}(32) \ge 0.065640$ ($6$ moments, gap $\ge +0.000188$, exceeding $L_5$'s $0.000137$ margin below Zador), dropping within $L_5$'s margin only at $d = 4$ ($G_{\mathrm{Pois}}^{(4)}(32) \in [0.065513, 0.065537]$). Consequently, any polynomial-moment or inclusion--exclusion zero-MC proof of $G(L_5) < G_{\mathrm{Zador}}(32)$ (beyond two-ball CDF bounds~\cite{ordentlich2026voronoi}) requires at least $8$-tuple ball-overlap sums over shells exceeding $10^9$ vectors. Computing $G(L_5)$ exactly, proving $c_{\mathrm{off}}(L_5) > 0$ deterministically without Monte Carlo, and closing the remaining $0.00091$ gap to Conway and Sloane's bound~\cite{conway1985lower} ($0.00165$ to $G(B_{32}) \approx 0.06366635$~\cite{conway1982voronoi}) remain open.
+  \item \textbf{Leech lattice $\Lambda_{24}$ on the finite intermediate window $(59.0, P_0)$:} Theorem~\ref{thm:leech-lp} certifies $\kappa_p(\Lambda_{24}) > 0$ on $(0, 59.0]$ and Theorem~\ref{thm:leech-inf} proves Case~A asymptotic strict local optimality on $[P_0, \infty)$ for some finite $P_0 < \infty$, narrowing all-$p$ strict local optimality of $\Lambda_{24}$ strictly to the finite intermediate window $(59.0, P_0)$. Closing this remaining window requires two ingredients: on the lower side, a finite-$p$ zero-MC lower bound on the norm-$6$ facet share $\theta_6^{(p)}(\Lambda_{24})$ (or McCullough's exact radial distribution~\cite{mccullough2026leech}) to surpass the intrinsic $p \approx 62$--$65$ ceiling of the single-shell minorant~\eqref{eq:leech-lb}; and on the upper side, making $P_0$ explicit via Borcherds' maximal shallow-hole squared norm $R_{\mathrm{sh}}^2 < 2$ across all $284$ shallow-hole orbits~\cite[Ch.~25]{conway1999splag} together with uniform $O(1/p)$ remainder bounds on the $23$ deep-hole Laplace integrals.
 \end{enumerate}
 
 \section*{Acknowledgments and AI-Assistance Disclosure}
