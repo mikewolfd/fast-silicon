@@ -184,6 +184,8 @@ def test_outcome_llm_batch_policy_by_host_engine_and_category() -> None:
     # Other engines keep their category-independent defaults and the gpt-oss clamp.
     for cat in (3, 4):
         assert [pick("fast-qwen3", cat, gb, None) for gb in (0.0, 24.0, 48.0)] == [32, 16, 32]
+        assert [pick("fast-qwen4", cat, gb, None) for gb in (0.0, 24.0, 48.0)] == [8, 1, 8]
+        assert [pick("public-qwen4", cat, gb, None) for gb in (0.0, 24.0, 48.0)] == [4, 1, 4]
         assert [pick("public-gpt-oss", cat, gb, None) for gb in (0.0, 24.0, 48.0)] == [16, 8, 16]
         assert pick("fast-gpt-oss", cat, 24.0, 32) == 8 and pick("fast-gpt-oss", cat, 48.0, 32) == 32
         assert pick("coreai-gemma4", cat, 24.0, None) == 16

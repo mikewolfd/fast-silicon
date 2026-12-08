@@ -2292,7 +2292,7 @@ def _outcome_llm_batch(pkg_name: str, category: int, host_mem_gb: float, request
     elif pkg_name in ("fast-qwen3", "public-qwen3.5", "coreai-qwen3.5-4b"):
         batch = 16 if under_36 else 32
     elif pkg_name == "fast-qwen4":
-        batch = 8
+        batch = 1 if under_36 else 8
     elif pkg_name == "public-qwen4":
         batch = 1 if under_36 else 4
     elif pkg_name in ("fast-gpt-oss", "public-gpt-oss"):
