@@ -6,11 +6,13 @@ on:
     paths:
       - "packages/fast-shared/**"
       - "scripts/bench_linux_x64_embedding_ops.py"
+      - "scripts/bench_eg2_cpu_query.py"
       - ".github/workflows/linux-x64-cpu.yml"
   pull_request:
     paths:
       - "packages/fast-shared/**"
       - "scripts/bench_linux_x64_embedding_ops.py"
+      - "scripts/bench_eg2_cpu_query.py"
       - ".github/workflows/linux-x64-cpu.yml"
   workflow_dispatch:
 
@@ -206,6 +208,7 @@ jobs:
           pytest -v \
             packages/fast-shared/tests/test_linux_x64_multi_isa_cpu.py \
             packages/fast-shared/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
+            packages/fast-shared/tests/test_eg2_cpu_query_cpu.py \
             packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
             packages/fast-shared/tests/test_vpack_v3_cpu.py \
             packages/fast-shared/tests/test_hybrid_rerank_cpu.py
@@ -218,6 +221,7 @@ jobs:
           pytest -v \
             packages/fast-shared/tests/test_linux_x64_multi_isa_cpu.py \
             packages/fast-shared/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
+            packages/fast-shared/tests/test_eg2_cpu_query_cpu.py \
             packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
             packages/fast-shared/tests/test_vpack_v3_cpu.py \
             packages/fast-shared/tests/test_hybrid_rerank_cpu.py
@@ -440,3 +444,16 @@ jobs:
           FAST_SILICON_CXX: clang++
         run: |
           python scripts/bench_linux_x64_embedding_ops.py --n-docs 100000 --dims 384 1024
+
+      - name: Benchmark Route 1 & Route 2 Q8_0 EmbeddingGemma-2 query encoder on Linux x64
+        if: always()
+        env:
+          FAST_SILICON_CXX: clang++
+        run: |
+          python scripts/bench_eg2_cpu_query.py \
+            --synthetic-benchmark \
+            --layers 24,6,4,2 \
+            --seq-lens 16,24,32,48,64 \
+            --threads 3,4 \
+            --iters 7 \
+            --json-out /tmp/eg2_linux_x64_bench.json

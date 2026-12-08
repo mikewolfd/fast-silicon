@@ -1,0 +1,626 @@
+"""Pure-CPU tests for multi-ISA C++17 Q8_0 tiled EmbeddingGemma-2 query encoder.
+
+Covers:
+  1. Zero-MLX import and runtime guarantee (clean subprocess check).
+  2. Backend resolution & hardware XCR0/CPUID safety matrix + env overrides.
+  3. Synthetic parity across all available host backends (tiled SIMD, unblocked_q8,
+     portable_cpp) vs exact NumPy FP32 & Q8_0 references, arbitrary L in {2, 4, 6},
+     Matryoshka dimension slicing, SWA sliding-window masking, and multi-thread invariance.
+  4. Cross-compile with -Wall -Wextra -Werror, ZERO weak COMDAT symbols in avx512_vnni.o,
+     and objdump disassembly verifying `vpdpbusd` + `zmm` in avx512_vnni and `vfmadd231ps` +
+     `vpmovsxbd` + `ymm` (zero zmm) in avx2.
+  5. Real 24-layer EmbeddingGemma-2 weights parity (`min_cos >= 0.99990`, `mean_cos >= 0.99994`)
+     across 16 real search queries + short `ref_vecs_64.npz` fixtures (auto-skipped if weights absent).
+  6. Live x86_64 / macOS Rosetta 2 (`ROSETTA_ADVERTISE_AVX=1`) `avx2` parity on synthetic AND
+     real 24-layer EmbeddingGemma-2 weights (`min_cos >= 0.99990`, `mean_cos >= 0.99994`).
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import platform
+import shutil
+import struct
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+from fast_shared import cpu_kernels as ck
+from fast_shared import eg2_cpu_query as eq
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+REAL_WEIGHTS_NPZ = Path.home() / ".cache" / "fast-embeddinggemma-2" / "artifacts" / "weights" / "embeddinggemma_2_f16.npz"
+REAL_TOKENIZER_JSON = Path.home() / ".cache" / "fast-embeddinggemma-2" / "artifacts" / "tokenizer" / "tokenizer.json"
+REF_VECS_64_NPZ = REPO_ROOT / "packages" / "fast-embeddinggemma-2" / "tests" / "fixtures" / "ref_vecs_64.npz"
+
+REAL_SEARCH_QUERIES: tuple[str, ...] = (
+    "task: search result | query: how does AVX2 FMA tiling reduce DRAM bandwidth for quantized matmul?",
+    "task: search result | query: best practices for PostgreSQL vacuum tuning on high write workloads",
+    "task: search result | query: difference between rotary positional embeddings and ALiBi attention",
+    "task: search result | query: how to configure Linux cgroup v2 cpu.max limits in Docker containers",
+    "task: search result | query: explain sliding window attention versus full bidirectional self-attention",
+    "task: search result | query: what causes register spills in x86_64 SIMD GEMM microkernels?",
+    "task: search result | query: comparing BM25 lexical retrieval with dense bi-encoder hybrid search",
+    "task: search result | query: symptoms and treatment of vitamin D deficiency in adults",
+    "task: search result | query: how to make sourdough starter from rye flour and filtered water",
+    "task: search result | query: Federal Reserve interest rate decision impact on treasury yields",
+    "task: search result | query: Python ctypes memory alignment requirements for 512-bit AVX-512 loads",
+    "task: search result | query: troubleshooting DNS resolution timeouts on Ubuntu 24.04 systemd-resolved",
+    "task: search result | query: Matryoshka representation learning dimensionality truncation trade-offs",
+    "task: search result | query: architectural differences between AMD Zen 3 and Zen 4 vector pipelines",
+    "task: search result | query: how does pthread_atfork prevent deadlocks after os.fork in worker pools?",
+    "task: search result | query: top hiking trails near Banff National Park in late September",
+)
+
+
+def _rosetta_available() -> bool:
+    if platform.system() != "Darwin" or platform.machine().lower() != "arm64":
+        return False
+    if shutil.which("arch") is None:
+        return False
+    proc = subprocess.run(
+        ["arch", "-x86_64", "/usr/bin/uname", "-m"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode == 0 and proc.stdout.strip() == "x86_64"
+
+
+def _load_real_query_and_fixture_seqs() -> tuple[list[list[int]], list[list[int]], np.ndarray]:
+    """Return `(query_seqs_16, ref_short_seqs, ref_v_f16_short)` using real tokenizer & ref_vecs_64.npz."""
+    rz = np.load(REF_VECS_64_NPZ)
+    ids_all, lens_all, v_f16 = rz["ids"], rz["lens"], rz["v_f16"]
+    short_idx = np.where(lens_all <= 128)[0]
+    ref_short_seqs = [ids_all[int(i), : int(lens_all[int(i)])].tolist() for i in short_idx]
+    ref_v_f16_short = np.asarray(v_f16[short_idx], dtype=np.float32)
+
+    query_seqs: list[list[int]] = []
+    if REAL_TOKENIZER_JSON.is_file():
+        try:
+            from tokenizers import Tokenizer  # type: ignore[import-not-found]
+
+            tok = Tokenizer.from_file(str(REAL_TOKENIZER_JSON))
+            for q in REAL_SEARCH_QUERIES:
+                ids = list(tok.encode(q).ids)
+                if ids:
+                    query_seqs.append(ids)
+        except Exception:
+            query_seqs = []
+
+    if len(query_seqs) < 16:
+        # Fallback: 16 realistic query-length token slices from ref_vecs_64.npz
+        query_seqs = []
+        for i in range(16):
+            sl = min(int(lens_all[i]), 16 + (i % 5) * 8)
+            query_seqs.append(ids_all[i, :sl].tolist())
+
+    return query_seqs, ref_short_seqs, ref_v_f16_short
+
+
+# ---------------------------------------------------------------------------
+# 1. Zero-MLX import and runtime check
+# ---------------------------------------------------------------------------
+
+
+def test_zero_mlx_import_and_runtime() -> None:
+    code = "\n".join(
+        [
+            "import sys, numpy as np",
+            "import fast_shared.eg2_cpu_query as eq",
+            "assert 'mlx' not in sys.modules, 'mlx imported eagerly!'",
+            "cfg = eq.make_eg2_config(2, hidden_size=64, intermediate_size=128, swa_head_dim=32, full_head_dim=64, embed_dim=64)",
+            "sd = eq.make_synthetic_state_dict(cfg, seed=11)",
+            "with eq.Eg2CpuQueryEncoder.from_state_dict(sd, cfg, backend='auto', n_threads=2) as enc:",
+            "    out = enc.encode_hidden(np.ones((8, 64), dtype=np.float32))",
+            "    assert out.shape == (64,) and abs(float(np.linalg.norm(out)) - 1.0) < 1e-4",
+            "assert 'mlx' not in sys.modules, 'mlx imported at runtime!'",
+            "print('EG2_ZERO_MLX_OK')",
+        ]
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Subprocess failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "EG2_ZERO_MLX_OK" in proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# 2. Backend resolution & hardware safety guards
+# ---------------------------------------------------------------------------
+
+
+def test_backend_resolution_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(eq.EG2_BACKEND_ENV, raising=False)
+
+    isa_zen4 = {
+        "machine": "x86_64",
+        "x86_xcr0_avx": True,
+        "x86_xcr0_avx512": True,
+        "x86_fma": True,
+        "x86_avx2": True,
+        "x86_avx512_vnni": True,
+    }
+    assert eq.resolve_eg2_backend("auto", isa_info=isa_zen4) == "avx512_vnni"
+    assert eq.resolve_eg2_backend("avx2", isa_info=isa_zen4) == "avx2"
+    assert eq.resolve_eg2_backend("unblocked_q8", isa_info=isa_zen4) == "unblocked_q8"
+    assert eq.resolve_eg2_backend("portable_cpp", isa_info=isa_zen4) == "portable_cpp"
+
+    isa_zen3 = {**isa_zen4, "x86_avx512_vnni": False, "x86_xcr0_avx512": False}
+    assert eq.resolve_eg2_backend("auto", isa_info=isa_zen3) == "avx2"
+    # Unsafe avx512_vnni request downgrades cleanly to avx2
+    assert eq.resolve_eg2_backend("avx512_vnni", isa_info=isa_zen3) == "avx2"
+
+    # XCR0 blocks AVX-512 even if CPUID flags present
+    isa_xcr0_no512 = {**isa_zen4, "x86_xcr0_avx512": False}
+    assert eq.resolve_eg2_backend("auto", isa_info=isa_xcr0_no512) == "avx2"
+    assert eq.resolve_eg2_backend("avx512_vnni", isa_info=isa_xcr0_no512) == "avx2"
+
+    # XCR0 blocks all AVX -> portable_cpp
+    isa_no_avx = {**isa_zen4, "x86_xcr0_avx": False, "x86_xcr0_avx512": False}
+    assert eq.resolve_eg2_backend("auto", isa_info=isa_no_avx) == "portable_cpp"
+    assert eq.resolve_eg2_backend("avx2", isa_info=isa_no_avx) == "portable_cpp"
+
+    # ARM64 dotprod vs non-dotprod
+    assert eq.resolve_eg2_backend("auto", isa_info={"machine": "arm64", "arm_dotprod": True}) == "neon"
+    assert eq.resolve_eg2_backend("auto", isa_info={"machine": "arm64", "arm_dotprod": False}) == "portable_cpp"
+
+    # Env override
+    monkeypatch.setenv(eq.EG2_BACKEND_ENV, "unblocked_q8")
+    assert eq.resolve_eg2_backend("auto", isa_info=isa_zen4) == "unblocked_q8"
+
+    with pytest.raises(ValueError):
+        eq.resolve_eg2_backend("bogus_backend")  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# 3. Synthetic multi-backend parity (L in {2, 4, 6}, SWA window, Matryoshka, threads)
+# ---------------------------------------------------------------------------
+
+
+def _host_testable_backends() -> list[str]:
+    isa = ck.detect_cpu_isa()
+    mach = str(isa.get("machine", "")).lower()
+    backends = ["portable_cpp", "unblocked_q8"]
+    if mach in ("arm64", "aarch64") and isa.get("arm_dotprod"):
+        backends.append("neon")
+    elif mach in ("x86_64", "amd64"):
+        if isa.get("x86_avx2") and isa.get("x86_fma") and isa.get("x86_xcr0_avx"):
+            backends.append("avx2")
+        if isa.get("x86_avx512_vnni") and isa.get("x86_fma") and isa.get("x86_xcr0_avx512"):
+            backends.append("avx512_vnni")
+    return backends
+
+
+def _quantize_state_dict_q8_np(sd: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    out: dict[str, np.ndarray] = {}
+    for k, v in sd.items():
+        if v.ndim == 2 and k != "emb_proj" and (v.shape[1] % 32) == 0:
+            b = v.astype(np.float32).reshape(-1, 32)
+            mx = np.max(np.abs(b), axis=1, keepdims=True)
+            sc = mx / np.float32(127.0)
+            q = np.clip(np.rint(b / np.where(sc > 0.0, sc, np.float32(1.0))), -127.0, 127.0)
+            out[k] = (q * sc).reshape(v.shape).astype(np.float32)
+        else:
+            out[k] = v
+    return out
+
+
+def _make_well_conditioned_synthetic_sd(cfg: eq.Eg2ModelConfig, *, seed: int) -> dict[str, np.ndarray]:
+    """Synthetic weights with realistic bounded weights and residual-branch gains."""
+    sd = eq.make_synthetic_state_dict(cfg, seed=seed)
+    rng = np.random.default_rng(seed + 999)
+    for k, v in list(sd.items()):
+        if v.ndim == 2 and k != "embed_tokens":
+            scale = np.float32(1.0 / np.sqrt(v.shape[1]))
+            sd[k] = rng.uniform(-scale, scale, size=v.shape).astype(np.float32)
+        elif k.endswith(("_pa_ln", "_poff_ln", "_pple_ln")):
+            sd[k] = rng.uniform(0.15, 0.30, size=v.shape).astype(np.float32)
+        elif k.endswith("_scalar"):
+            sd[k] = rng.uniform(0.80, 0.98, size=v.shape).astype(np.float32)
+    return sd
+
+
+@pytest.mark.parametrize("num_layers", [2, 4, 6])
+def test_synthetic_parity_all_backends_and_shapes(num_layers: int) -> None:
+    cfg = eq.make_eg2_config(
+        num_layers,
+        hidden_size=128,
+        intermediate_size=256,
+        num_q_heads=4,
+        embed_dim=192,
+        swa_head_dim=64,
+        full_head_dim=128,
+        swa_kv_heads=2,
+        full_kv_heads=1,
+        sliding_window=6,  # exercises SWA window masking cleanly at S >= 16!
+    )
+    sd = _make_well_conditioned_synthetic_sd(cfg, seed=100 + num_layers)
+    sd_q8 = _quantize_state_dict_q8_np(sd)
+    rng = np.random.default_rng(200 + num_layers)
+    backends = _host_testable_backends()
+
+    for S in (1, 5, 13, 16, 24, 32):
+        h = rng.standard_normal((S, cfg.hidden_size), dtype=np.float32) * np.float32(1.5)
+        ref_full = eq.reference_forward_hidden_fp32(h, sd, cfg)
+        ref_q8 = eq.reference_forward_hidden_fp32(h, sd_q8, cfg)
+        ref_matryoshka = eq.reference_forward_hidden_fp32(h, sd, cfg, dimensions=128)
+
+        outputs_by_backend: dict[str, np.ndarray] = {}
+        for b in backends:
+            with eq.Eg2CpuQueryEncoder.from_state_dict(sd, cfg, backend=b, n_threads=3) as enc:
+                assert enc.backend == b
+                assert enc.weight_bytes > 0
+                out_t3 = enc.encode_hidden(h, n_threads=3)
+                out_t1 = enc.encode_hidden(h, n_threads=1)
+                out_m = enc.encode_hidden(h, dimensions=128, n_threads=3)
+                # Single-thread vs multi-thread determinism
+                assert float(np.max(np.abs(out_t3 - out_t1))) < 1e-5, f"thread mismatch L={num_layers} S={S} b={b}"
+                cos_full = float(np.dot(out_t3, ref_full))
+                cos_q8 = float(np.dot(out_t3, ref_q8))
+                cos_m = float(np.dot(out_m, ref_matryoshka))
+                assert cos_full >= 0.9999, f"L={num_layers} S={S} b={b} cos_full={cos_full}"
+                assert cos_q8 >= 0.99999, f"L={num_layers} S={S} b={b} cos_q8={cos_q8}"
+                assert cos_m >= 0.9999, f"L={num_layers} S={S} b={b} cos_m={cos_m}"
+                outputs_by_backend[b] = out_t3
+
+        # All backends must agree with each other to > 0.99999
+        base = outputs_by_backend["portable_cpp"]
+        for b, vec in outputs_by_backend.items():
+            assert float(np.dot(base, vec)) >= 0.99999, f"cross-backend drift {b} vs portable_cpp"
+
+
+# ---------------------------------------------------------------------------
+# 4. Cross-compile -Werror, ZERO weak COMDAT, and vpdpbusd / avx2 disassembly
+# ---------------------------------------------------------------------------
+
+
+def test_cross_compile_zero_comdat_and_vpdpbusd_disasm(tmp_path: Path) -> None:
+    cxx = ck._find_cxx_compiler()
+    assert cxx is not None
+    sys_name = platform.system()
+    host_mach = platform.machine().lower()
+
+    if sys_name == "Darwin" or host_mach in ("arm64", "aarch64"):
+        p_arm, _ = eq.build_arm64_eg2_shared_lib(
+            cache_dir=tmp_path / "arm_cache",
+            cxx=cxx,
+            system=sys_name,
+            arch="arm64" if sys_name == "Darwin" else host_mach,
+            extra_flags=["-Werror"],
+            load=(host_mach in ("arm64", "aarch64")),
+        )
+        assert p_arm.is_file()
+
+    if sys_name == "Darwin" or host_mach in ("x86_64", "amd64"):
+        p_x86, _ = eq.build_multi_isa_x86_eg2_shared_lib(
+            cache_dir=tmp_path / "x86_cache",
+            cxx=cxx,
+            system=sys_name,
+            arch="x86_64",
+            extra_flags=["-Werror"],
+            load=(host_mach in ("x86_64", "amd64")),
+        )
+        assert p_x86.is_file()
+
+        # Compile isolated tier .o files to inspect weak COMDAT & exact ISA mnemonics
+        tier_src = tmp_path / "eg2_tier.cpp"
+        tier_src.write_text(eq._EG2_TIER_CPP_SOURCE, encoding="utf-8")
+        tier_objs: dict[str, Path] = {}
+        for tier in eq.EG2_X86_TIERS:
+            obj_p = tmp_path / f"eg2_tier_{tier}.o"
+            flags = [
+                *eq.eg2_compile_flags(tier, shared=False, system=sys_name, arch="x86_64"),
+                "-c",
+                "-fPIC",
+                "-fvisibility=hidden",
+                f"-DEG2_TIER_PREFIX=eg2_tier_{tier}_",
+                "-Werror",
+            ]
+            proc = subprocess.run([cxx, *flags, str(tier_src), "-o", str(obj_p)], capture_output=True, text=True, check=False)
+            assert proc.returncode == 0, f"Tier {tier} compile failed:\n{proc.stderr}"
+            tier_objs[tier] = obj_p
+
+        # Zero weak COMDAT check on avx512_vnni tier .o
+        if shutil.which("nm"):
+            if sys_name == "Darwin":
+                nm = subprocess.run(["nm", "-g", "-m", str(tier_objs["avx512_vnni"])], check=True, capture_output=True, text=True).stdout
+                weak_syms = [ln for ln in nm.splitlines() if "weak external" in ln and "undefined" not in ln]
+            else:
+                nm = subprocess.run(["nm", "--defined-only", str(tier_objs["avx512_vnni"])], check=True, capture_output=True, text=True).stdout
+                weak_syms = [
+                    ln for ln in nm.splitlines() if (" W " in ln or " V " in ln) and " DW.ref." not in ln
+                ]
+            assert not weak_syms, f"Weak COMDAT symbols leaked into eg2_tier_avx512_vnni.o: {weak_syms[:10]}"
+
+        # Exact disassembly verification
+        if shutil.which("objdump"):
+            dis_512 = subprocess.run(["objdump", "-d", str(tier_objs["avx512_vnni"])], check=True, capture_output=True, text=True).stdout
+            assert "vpdpbusd" in dis_512, "Missing vpdpbusd instruction in avx512_vnni tier!"
+            assert "zmm" in dis_512, "Missing zmm registers in avx512_vnni tier!"
+
+            dis_avx2 = subprocess.run(["objdump", "-d", str(tier_objs["avx2"])], check=True, capture_output=True, text=True).stdout
+            assert "vfmadd231ps" in dis_avx2, "Missing vfmadd231ps in avx2 tier!"
+            assert "vpmovsxbd" in dis_avx2, "Missing vpmovsxbd in avx2 tier!"
+            assert "ymm" in dis_avx2, "Missing ymm registers in avx2 tier!"
+            assert "zmm" not in dis_avx2, "zmm leaked into avx2 tier!"
+            assert "vpdpbusd" not in dis_avx2, "vpdpbusd leaked into avx2 tier!"
+
+            dis_port = subprocess.run(["objdump", "-d", str(tier_objs["portable_cpp"])], check=True, capture_output=True, text=True).stdout
+            assert "ymm" not in dis_port and "zmm" not in dis_port, "AVX register leaked into portable_cpp tier!"
+
+
+# ---------------------------------------------------------------------------
+# 5. Real EmbeddingGemma-2 weights parity (16 search queries + ref_vecs_64)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not (REAL_WEIGHTS_NPZ.is_file() and REF_VECS_64_NPZ.is_file()),
+    reason="Real EmbeddingGemma-2 weights or ref_vecs_64.npz fixture not present on this host",
+)
+def test_real_embeddinggemma2_weights_parity_16_queries_and_ref_fixtures() -> None:
+    query_seqs, ref_short_seqs, ref_v_f16_short = _load_real_query_and_fixture_seqs()
+    all_seqs = query_seqs + ref_short_seqs
+
+    v_ref_fp32 = eq.reference_forward_npz_fp32(REAL_WEIGHTS_NPZ, all_seqs)
+    best_backend = eq.resolve_eg2_backend("auto")
+
+    for b in (best_backend, "unblocked_q8"):
+        with eq.Eg2CpuQueryEncoder.from_npz(REAL_WEIGHTS_NPZ, backend=b, n_threads=4) as enc:
+            assert enc.config.num_layers == 24
+            assert enc.backend == b
+            v_q8 = enc.encode_token_ids(all_seqs, n_threads=4)
+            assert v_q8.shape == v_ref_fp32.shape
+            cos_all = np.sum(v_q8 * v_ref_fp32, axis=1)
+            cos_q = cos_all[: len(query_seqs)]
+            cos_fix = cos_all[len(query_seqs) :]
+            cos_vs_f16 = np.sum(v_q8[len(query_seqs) :] * ref_v_f16_short, axis=1)
+            print(
+                f"[REAL_24L_{b}] all min_cos={cos_all.min():.6f} mean_cos={cos_all.mean():.6f} | "
+                f"16q min={cos_q.min():.6f} mean={cos_q.mean():.6f} | "
+                f"fix min={cos_fix.min():.6f} vs_f16_min={cos_vs_f16.min():.6f} | "
+                f"w_mb={enc.weight_bytes / 1e6:.2f}"
+            )
+            assert float(cos_all.min()) >= 0.99990, f"{b} min_cos={cos_all.min():.6f} < 0.99990"
+            assert float(cos_all.mean()) >= 0.99994, f"{b} mean_cos={cos_all.mean():.6f} < 0.99994"
+            assert float(cos_vs_f16.min()) >= 0.99990, f"{b} vs v_f16 min_cos={cos_vs_f16.min():.6f} < 0.99990"
+
+    # Also verify truncated L=6 real weights load & parity cleanly
+    v_ref_l6 = eq.reference_forward_npz_fp32(REAL_WEIGHTS_NPZ, query_seqs[:4], num_layers=6)
+    with eq.Eg2CpuQueryEncoder.from_npz(REAL_WEIGHTS_NPZ, backend=best_backend, num_layers=6, n_threads=4) as enc6:
+        v_q8_l6 = enc6.encode_token_ids(query_seqs[:4], n_threads=4)
+        cos6 = np.sum(v_q8_l6 * v_ref_l6, axis=1)
+        assert float(cos6.min()) >= 0.99990, f"L=6 real weights min_cos={cos6.min():.6f}"
+
+
+# ---------------------------------------------------------------------------
+# 6. Live x86_64 / Rosetta 2 AVX2 runtime dispatch & real-weight parity
+# ---------------------------------------------------------------------------
+
+
+_X86_EG2_RUNNER_CPP = r"""
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+extern "C" {
+const char* eg2_cpu_active_isa_name(void);
+int eg2_cpu_probe_x86_isa(uint32_t*, uint32_t*);
+void* eg2_cpu_model_load_f16_bundle(const char*, const char*);
+void eg2_cpu_model_destroy(void*);
+const char* eg2_cpu_model_backend_name(const void*);
+uint64_t eg2_cpu_model_weight_bytes(const void*);
+int eg2_cpu_model_forward_hidden_batch(void*, const float*, const int32_t*, int, int, int, float*);
+}
+
+int main(int argc, char** argv) {
+    if (argc < 6) {
+        std::fprintf(stderr, "Usage: runner <bundle.bin> <backend> <expect_active> <hidden.bin> <out.bin> [n_threads]\n");
+        return 2;
+    }
+    const char* bundle_path = argv[1];
+    const char* req_backend = argv[2];
+    const char* expect_active = argv[3];
+    const char* hidden_path = argv[4];
+    const char* out_path = argv[5];
+    const int n_threads = (argc > 6) ? std::atoi(argv[6]) : 4;
+
+    uint32_t mask = 0, xcr0 = 0;
+    eg2_cpu_probe_x86_isa(&mask, &xcr0);
+    const char* active = eg2_cpu_active_isa_name();
+    std::printf("ACTIVE=%s MASK=0x%x XCR0=0x%x\n", active, mask, xcr0);
+    if (expect_active[0] != '\0' && std::strcmp(active, expect_active) != 0) {
+        std::fprintf(stderr, "Active ISA mismatch: got %s expected %s\n", active, expect_active);
+        return 10;
+    }
+
+    // Safety guard: requesting avx512_vnni when mask lacks bit 2 MUST return nullptr (never SIGILL)
+    if ((mask & (1u << 2)) == 0u) {
+        void* bad = eg2_cpu_model_load_f16_bundle(bundle_path, "avx512_vnni");
+        if (bad != nullptr) {
+            eg2_cpu_model_destroy(bad);
+            std::fprintf(stderr, "Expected nullptr refusing unsupported avx512_vnni\n");
+            return 11;
+        }
+    }
+
+    void* model = eg2_cpu_model_load_f16_bundle(bundle_path, req_backend);
+    if (!model) {
+        std::fprintf(stderr, "Failed to load bundle with backend=%s\n", req_backend);
+        return 12;
+    }
+    const char* used_backend = eg2_cpu_model_backend_name(model);
+    std::printf("MODEL_BACKEND=%s WEIGHT_BYTES=%llu\n",
+                used_backend,
+                static_cast<unsigned long long>(eg2_cpu_model_weight_bytes(model)));
+
+    // Read hidden.bin: int32 n_seqs, int32 H, int32 out_dim, int32 lens[n_seqs], float h_concat[sum(lens)*H]
+    std::FILE* fh = std::fopen(hidden_path, "rb");
+    if (!fh) return 13;
+    int32_t hdr[3];
+    if (std::fread(hdr, sizeof(int32_t), 3, fh) != 3) return 14;
+    const int n_seqs = hdr[0], H = hdr[1], out_dim = hdr[2];
+    std::vector<int32_t> lens(n_seqs);
+    if (std::fread(lens.data(), sizeof(int32_t), n_seqs, fh) != static_cast<size_t>(n_seqs)) return 15;
+    size_t tot_toks = 0;
+    for (int i = 0; i < n_seqs; ++i) tot_toks += static_cast<size_t>(lens[i]);
+    std::vector<float> h_concat(tot_toks * static_cast<size_t>(H));
+    if (std::fread(h_concat.data(), sizeof(float), h_concat.size(), fh) != h_concat.size()) return 16;
+    std::fclose(fh);
+
+    std::vector<float> out_vecs(static_cast<size_t>(n_seqs) * static_cast<size_t>(out_dim));
+    int rc = eg2_cpu_model_forward_hidden_batch(
+        model, h_concat.data(), lens.data(), n_seqs, out_dim, n_threads, out_vecs.data()
+    );
+    eg2_cpu_model_destroy(model);
+    if (rc != 0) {
+        std::fprintf(stderr, "forward_hidden_batch failed rc=%d\n", rc);
+        return 17;
+    }
+
+    std::FILE* fo = std::fopen(out_path, "wb");
+    if (!fo) return 18;
+    if (std::fwrite(out_vecs.data(), sizeof(float), out_vecs.size(), fo) != out_vecs.size()) return 19;
+    std::fclose(fo);
+    return 0;
+}
+"""
+
+
+def _write_hidden_bin(path: Path, hidden_seqs: list[np.ndarray], out_dim: int) -> None:
+    H = int(hidden_seqs[0].shape[1])
+    lens = np.asarray([int(s.shape[0]) for s in hidden_seqs], dtype=np.int32)
+    h_cat = np.ascontiguousarray(np.concatenate(hidden_seqs, axis=0), dtype=np.float32)
+    with path.open("wb") as fp:
+        fp.write(struct.pack("<3i", len(hidden_seqs), H, out_dim))
+        fp.write(lens.tobytes())
+        fp.write(h_cat.tobytes())
+
+
+def test_rosetta_x86_64_live_avx2_parity_synthetic_and_real_weights(tmp_path: Path) -> None:
+    sys_name = platform.system()
+    host_mach = platform.machine().lower()
+    cxx = ck._find_cxx_compiler()
+    assert cxx is not None
+
+    is_native_x86 = host_mach in ("x86_64", "amd64")
+    is_rosetta = (not is_native_x86) and _rosetta_available()
+    if not (is_native_x86 or is_rosetta):
+        pytest.skip("Neither native x86_64 nor macOS Rosetta 2 available")
+
+    lib_path, _ = eq.build_multi_isa_x86_eg2_shared_lib(
+        cache_dir=tmp_path / "x86_multi_cache",
+        cxx=cxx,
+        system=sys_name,
+        arch="x86_64",
+        load=False,
+    )
+    runner_src = tmp_path / "eg2_runner.cpp"
+    runner_bin = tmp_path / "eg2_runner"
+    runner_src.write_text(_X86_EG2_RUNNER_CPP, encoding="utf-8")
+
+    compile_cmd = [cxx, "-O2", "-std=c++17", "-mno-avx"]
+    if sys_name == "Darwin":
+        compile_cmd.extend(["-arch", "x86_64"])
+    compile_cmd.extend([str(runner_src), str(lib_path), f"-Wl,-rpath,{lib_path.parent}"])
+    if sys_name == "Linux":
+        compile_cmd.append("-pthread")
+    compile_cmd.extend(["-o", str(runner_bin)])
+    subprocess.run(compile_cmd, check=True)
+
+    def _run_x86(args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        cmd = (["arch", "-x86_64", str(runner_bin), *args] if is_rosetta else [str(runner_bin), *args])
+        return subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+
+    # Part A: Synthetic 4-layer bundle test (runs everywhere, including bare Linux x86_64 CI!)
+    syn_cfg = eq.make_eg2_config(
+        4, hidden_size=128, intermediate_size=256, num_q_heads=4, embed_dim=192,
+        swa_head_dim=64, full_head_dim=128, swa_kv_heads=2, full_kv_heads=1,
+    )
+    syn_sd_f32 = _make_well_conditioned_synthetic_sd(syn_cfg, seed=77)
+    syn_sd = {k: v.astype(np.float16).astype(np.float32) for k, v in syn_sd_f32.items()}
+    syn_npz = tmp_path / "syn.npz"
+    np.savez(syn_npz, **syn_sd)
+    syn_bundle = tmp_path / "syn.f16.bin"
+    eq.export_npz_to_f16_bundle(syn_npz, syn_bundle)
+
+    rng = np.random.default_rng(77)
+    syn_hs = [rng.standard_normal((s, 128), dtype=np.float32) for s in (1, 7, 16, 24)]
+    syn_ref = np.stack([eq.reference_forward_hidden_fp32(h, syn_sd, syn_cfg) for h in syn_hs])
+    syn_hbin = tmp_path / "syn_h.bin"
+    _write_hidden_bin(syn_hbin, syn_hs, syn_cfg.embed_dim)
+
+    env_base = os.environ.copy()
+    env_base.pop(eq.EG2_BACKEND_ENV, None)
+    if is_rosetta:
+        # 1) Default Rosetta (no ROSETTA_ADVERTISE_AVX) -> portable_cpp
+        env_noavx = env_base.copy()
+        env_noavx.pop("ROSETTA_ADVERTISE_AVX", None)
+        out_p = tmp_path / "syn_port.bin"
+        p0 = _run_x86([str(syn_bundle), "auto", "portable_cpp", str(syn_hbin), str(out_p), "2"], env_noavx)
+        assert p0.returncode == 0, f"Rosetta portable_cpp failed:\n{p0.stdout}\n{p0.stderr}"
+        v0 = np.fromfile(out_p, dtype=np.float32).reshape(len(syn_hs), syn_cfg.embed_dim)
+        assert float(np.sum(v0 * syn_ref, axis=1).min()) >= 0.9999
+
+        # 2) Rosetta with ROSETTA_ADVERTISE_AVX=1 -> live x86_64 avx2!
+        env_avx2 = env_noavx.copy()
+        env_avx2["ROSETTA_ADVERTISE_AVX"] = "1"
+        out_a2 = tmp_path / "syn_avx2.bin"
+        p1 = _run_x86([str(syn_bundle), "avx2", "avx2", str(syn_hbin), str(out_a2), "3"], env_avx2)
+        assert p1.returncode == 0, f"Rosetta avx2 failed:\n{p1.stdout}\n{p1.stderr}"
+        v1 = np.fromfile(out_a2, dtype=np.float32).reshape(len(syn_hs), syn_cfg.embed_dim)
+        assert float(np.sum(v1 * syn_ref, axis=1).min()) >= 0.9999
+        assert float(np.sum(v1 * v0, axis=1).min()) >= 0.99999
+    else:
+        out_auto = tmp_path / "syn_auto.bin"
+        p0 = _run_x86([str(syn_bundle), "auto", "", str(syn_hbin), str(out_auto), "3"], env_base)
+        assert p0.returncode == 0, f"Native x86_64 auto failed:\n{p0.stdout}\n{p0.stderr}"
+        v0 = np.fromfile(out_auto, dtype=np.float32).reshape(len(syn_hs), syn_cfg.embed_dim)
+        assert float(np.sum(v0 * syn_ref, axis=1).min()) >= 0.9999
+
+    # Part B: REAL 24-layer EmbeddingGemma-2 weights live x86_64 avx2 parity!
+    if REAL_WEIGHTS_NPZ.is_file() and REF_VECS_64_NPZ.is_file():
+        query_seqs, ref_short_seqs, ref_v_f16_short = _load_real_query_and_fixture_seqs()
+        all_seqs = query_seqs + ref_short_seqs
+        v_ref_fp32 = eq.reference_forward_npz_fp32(REAL_WEIGHTS_NPZ, all_seqs)
+
+        # Gather scaled hidden states using exact FP16 embed_tokens from REAL_WEIGHTS_NPZ
+        with np.load(REAL_WEIGHTS_NPZ) as z:
+            emb_tbl = z["embed_tokens"]
+            scale_h = np.float32(np.sqrt(512.0))
+            real_hs = [
+                np.ascontiguousarray(emb_tbl[np.asarray(seq, dtype=np.int32)].astype(np.float32) * scale_h)
+                for seq in all_seqs
+            ]
+
+        real_bundle = tmp_path / "real_eg2_24l.f16.bin"
+        real_hbin = tmp_path / "real_eg2_h.bin"
+        real_out = tmp_path / "real_eg2_avx2.bin"
+        eq.export_npz_to_f16_bundle(REAL_WEIGHTS_NPZ, real_bundle)
+        _write_hidden_bin(real_hbin, real_hs, 768)
+
+        env_real = env_base.copy()
+        if is_rosetta:
+            env_real["ROSETTA_ADVERTISE_AVX"] = "1"
+        req_b = "avx2" if is_rosetta else "auto"
+        exp_a = "avx2" if is_rosetta else ""
+        pr = _run_x86([str(real_bundle), req_b, exp_a, str(real_hbin), str(real_out), "4"], env_real)
+        assert pr.returncode == 0, f"Live x86_64 real-weight parity failed:\n{pr.stdout}\n{pr.stderr}"
+        v_x86 = np.fromfile(real_out, dtype=np.float32).reshape(len(all_seqs), 768)
+        cos_all = np.sum(v_x86 * v_ref_fp32, axis=1)
+        cos_q = cos_all[: len(query_seqs)]
+        cos_fix = cos_all[len(query_seqs) :]
+        cos_vs_f16 = np.sum(v_x86[len(query_seqs) :] * ref_v_f16_short, axis=1)
+        print(
+            f"[ROSETTA_X86_AVX2_REAL_24L] {pr.stdout.strip().replace(chr(10), ' | ')} | "
+            f"all min_cos={cos_all.min():.6f} mean_cos={cos_all.mean():.6f} | "
+            f"16q min={cos_q.min():.6f} mean={cos_q.mean():.6f} | "
+            f"fix min={cos_fix.min():.6f} vs_f16_min={cos_vs_f16.min():.6f}"
+        )
+        assert float(cos_all.min()) >= 0.99990, f"x86_64 avx2 real min_cos={cos_all.min():.6f} < 0.99990"
+        assert float(cos_all.mean()) >= 0.99994, f"x86_64 avx2 real mean_cos={cos_all.mean():.6f} < 0.99994"
+        assert float(cos_vs_f16.min()) >= 0.99990, f"x86_64 avx2 vs v_f16 min_cos={cos_vs_f16.min():.6f} < 0.99990"
