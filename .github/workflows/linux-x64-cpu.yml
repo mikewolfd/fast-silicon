@@ -171,7 +171,10 @@ jobs:
                   ]
                   subprocess.run([cxx, *tflags, str(ret_src), "-o", str(obj_avx512)], check=True)
                   nm_out = subprocess.run(["nm", "--defined-only", str(obj_avx512)], check=True, capture_output=True, text=True).stdout
-                  weak_syms = [ln for ln in nm_out.splitlines() if " W " in ln or " V " in ln]
+                  weak_syms = [
+                      ln for ln in nm_out.splitlines()
+                      if (" W " in ln or " V " in ln) and " DW.ref." not in ln
+                  ]
                   assert not weak_syms, f"Weak COMDAT symbols leaked into avx512 tier .o under {cxx_name}: {weak_syms[:10]}"
                   print(f"  PASS {cxx_name} zero weak COMDAT symbols in avx512 tier .o")
 

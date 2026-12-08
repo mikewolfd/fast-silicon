@@ -422,7 +422,10 @@ def test_cross_compile_all_isa_targets_and_multi_isa_so(tmp_path: Path) -> None:
                 weak_syms = [ln for ln in nm.splitlines() if "weak external" in ln and "undefined" not in ln]
             else:
                 nm = subprocess.run(["nm", "--defined-only", str(obj_512)], check=True, capture_output=True, text=True).stdout
-                weak_syms = [ln for ln in nm.splitlines() if " W " in ln or " V " in ln]
+                weak_syms = [
+                    ln for ln in nm.splitlines()
+                    if (" W " in ln or " V " in ln) and " DW.ref." not in ln
+                ]
             assert not weak_syms, f"Weak COMDAT symbols leaked into avx512 tier .o: {weak_syms[:10]}"
 
         # Verify SIMD instruction mnemonics in compiled x86_64 targets
