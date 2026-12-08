@@ -2210,9 +2210,10 @@ class FastQwen3Model(nn.Module):
                 sub_d.weight = sub_rows.weight.astype(mx.bfloat16)
                 self.lm_head = sub_d
         elif not cfg.tie_word_embeddings and "lm_head.weight" in weights:
+            lm_bits = max(8, int(quantize_bf16_bits)) if quantize_bf16_bits is not None else None
             full_head = build_linear_from_weights(
                 weights, "lm_head", hidden, vocab_sz,
-                quantize_bf16_bits=quantize_bf16_bits, quantize_group_size=quantize_group_size,
+                quantize_bf16_bits=lm_bits, quantize_group_size=quantize_group_size,
             )
             if vocab_remap is not None and vocab_remap.vocab_size < vocab_sz:
                 self._cold_lm_head = full_head

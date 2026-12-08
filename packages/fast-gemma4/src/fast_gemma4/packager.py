@@ -30,6 +30,7 @@ import struct
 import sys
 from typing import Any, Iterable, Mapping, Sequence
 import uuid
+import warnings
 
 import numpy as np
 
@@ -227,7 +228,25 @@ def is_input_embedding_key(key: str) -> bool:
 
 
 def is_lm_head_key(key: str) -> bool:
-    return key.endswith((".lm_head.weight", "lm_head.weight"))
+    return key == "lm_head.weight" or key.endswith(".lm_head.weight")
+
+
+def is_embed_tokens_key(key: str) -> bool:
+    """Return True for main `embed_tokens.weight` (excluding `embed_tokens_per_layer.weight`)."""
+    return key == "embed_tokens.weight" or key.endswith(".embed_tokens.weight")
+
+
+def is_sensitive_vocab_weight_key(key: str) -> bool:
+    """Return True for main `embed_tokens.weight` or `lm_head.weight` (`>= 8-bit` precision floor)."""
+    return is_embed_tokens_key(key) or is_lm_head_key(key)
+
+
+def is_moe_router_key(key: str) -> bool:
+    """Return True for MoE router projection weights (`>= BF16`, never quantized by default)."""
+    return (
+        key in ("router.proj.weight", "mlp.router.weight")
+        or key.endswith((".router.proj.weight", ".mlp.router.weight"))
+    )
 
 
 def is_vocab_table_key(key: str) -> bool:
@@ -1302,6 +1321,7 @@ def _transform_kept_tensor(
     gptq_hessians: Mapping[str, np.ndarray] | None = None,
     gptq_damp_ratio: float = DEFAULT_GPTQ_DAMP_RATIO,
     drq_beta: float = 0.0,
+    allow_unsafe_low_bit_sensitive: bool = False,
 ) -> dict[str, RawTensor]:
     """Transform one kept source tensor into output tensor(s) (preserving full input embeddings)."""
     enable_quant = bool(quantize_non_mlp_8bit or quant_mode == "qat_q4_0")
@@ -1328,6 +1348,29 @@ def _transform_kept_tensor(
         bf16_mlp_keys.append(k)
         return out
 
+    # 2b. Enforce >= BF16 (no quantization) on MoE router projections (3 dB/bit router tie-cliff)
+    if not allow_unsafe_low_bit_sensitive and is_moe_router_key(k):
+        prefix = k[: -len(".weight")]
+        if module_bits_override is not None:
+            canon = prefix
+            while canon.startswith(("language_model.", "model.")):
+                canon = canon.split(".", 1)[1]
+            cand_keys = (prefix, _strip_model_prefix(prefix), canon)
+            ov_router = next((module_bits_override[ck] for ck in cand_keys if ck in module_bits_override), None)
+            if ov_router is not None:
+                warnings.warn(
+                    f"Refusing to quantize MoE router '{k}' to {ov_router}-bit; keeping unquantized BF16 "
+                    "(3 dB/bit router tie-cliff, dead-ends-registry.md:L39). "
+                    "Pass allow_unsafe_low_bit_sensitive=True to override.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        if t.dtype in ("F16", "F32", "F64"):
+            t = array_to_raw_tensor(t.to_float32(), "BF16")
+        out[k] = t
+        unquantized_other_keys.append(k)
+        return out
+
     # 3. Explicit per-module mixed-bit / GPTQ override (Fork-KKT / DuoRate allocation map)
     if (
         module_bits_override is not None
@@ -1342,28 +1385,38 @@ def _transform_kept_tensor(
             canon = canon.split(".", 1)[1]
         cand_keys = (prefix, _strip_model_prefix(prefix), canon)
         ov_bits = next((module_bits_override[ck] for ck in cand_keys if ck in module_bits_override), None)
-        if ov_bits in (3, 4, 8) and (t.shape[1] * int(ov_bits)) % 32 == 0:
-            h_mat = (
-                next((gptq_hessians[ck] for ck in cand_keys if ck in gptq_hessians), None)
-                if gptq_hessians is not None
-                else None
-            )
-            qw, qs, qb = quantize_affine_bits_u32(
-                t.to_float32(),
-                bits=int(ov_bits),
-                group_size=group_size,
-                x_cal_f32=h_mat,
-                damp_ratio=gptq_damp_ratio,
-                drq_beta=drq_beta,
-            )
-            out[f"{prefix}.weight"] = qw
-            out[f"{prefix}.scales"] = qs
-            out[f"{prefix}.biases"] = qb
-            quantized_modules.append(prefix)
-            module_quant_meta[prefix] = {"group_size": int(group_size), "bits": int(ov_bits)}
-            return out
+        if ov_bits in (3, 4, 8):
+            eff_ov_bits = int(ov_bits)
+            if not allow_unsafe_low_bit_sensitive and is_sensitive_vocab_weight_key(k) and eff_ov_bits < 8:
+                warnings.warn(
+                    f"Clamping sensitive vocab weight '{k}' override from {eff_ov_bits}-bit up to 8-bit floor; "
+                    "pass allow_unsafe_low_bit_sensitive=True to allow <8-bit embed_tokens/lm_head.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                eff_ov_bits = 8
+            if (t.shape[1] * eff_ov_bits) % 32 == 0:
+                h_mat = (
+                    next((gptq_hessians[ck] for ck in cand_keys if ck in gptq_hessians), None)
+                    if gptq_hessians is not None
+                    else None
+                )
+                qw, qs, qb = quantize_affine_bits_u32(
+                    t.to_float32(),
+                    bits=eff_ov_bits,
+                    group_size=group_size,
+                    x_cal_f32=h_mat,
+                    damp_ratio=gptq_damp_ratio,
+                    drq_beta=drq_beta,
+                )
+                out[f"{prefix}.weight"] = qw
+                out[f"{prefix}.scales"] = qs
+                out[f"{prefix}.biases"] = qb
+                quantized_modules.append(prefix)
+                module_quant_meta[prefix] = {"group_size": int(group_size), "bits": eff_ov_bits}
+                return out
 
-    # 3a. QAT symmetric `q4_0` `g32` mode (`bits=4, group_size=32`, with `8-bit` PLE gate/proj)
+    # 3a. QAT symmetric `q4_0` `g32` mode (`bits=4, group_size=32`, with `8-bit` PLE gate/proj & >=8-bit embed/lm_head)
     if (
         quant_mode == "qat_q4_0"
         and enable_quant
@@ -1373,7 +1426,10 @@ def _transform_kept_tensor(
         and t.dtype in _FLOAT_SAFETENSORS_DTYPES
     ):
         prefix = k[: -len(".weight")]
-        if is_ple_gate_or_proj_key(k) and t.shape[1] % 4 == 0:
+        if (
+            is_ple_gate_or_proj_key(k)
+            or (not allow_unsafe_low_bit_sensitive and is_sensitive_vocab_weight_key(k))
+        ) and t.shape[1] % 4 == 0:
             qw, qs, qb = quantize_affine_8bit_u32(t.to_float32(), group_size=group_size)
             out[f"{prefix}.weight"] = qw
             out[f"{prefix}.scales"] = qs
@@ -1442,7 +1498,9 @@ def _build_quantization_config(
             or ".self_attn." in k
             or ".per_layer_" in k
             or ".lm_head." in k
+            or is_lm_head_key(k)
             or "embed_tokens" in k
+            or is_moe_router_key(k)
         ):
             qcfg[k[: -len(".weight")]] = False
     meta_lookup = module_quant_meta or {}
@@ -1493,6 +1551,7 @@ def pack_checkpoint_tensors(
     gptq_hessians: Mapping[str, np.ndarray] | None = None,
     gptq_damp_ratio: float = DEFAULT_GPTQ_DAMP_RATIO,
     drq_beta: float = 0.0,
+    allow_unsafe_low_bit_sensitive: bool = False,
 ) -> tuple[dict[str, RawTensor], PackReport]:
     """Transform a raw BF16/multi-dtype tensor dict into a stripped, packed dict."""
     eff_mode = _resolve_quant_mode(quant_mode, None)
@@ -1546,6 +1605,7 @@ def pack_checkpoint_tensors(
             gptq_hessians=gptq_hessians,
             gptq_damp_ratio=gptq_damp_ratio,
             drq_beta=drq_beta,
+            allow_unsafe_low_bit_sensitive=allow_unsafe_low_bit_sensitive,
         )
         packed.update(transformed)
 
@@ -1569,6 +1629,7 @@ def pack_checkpoint_tensors(
                 gptq_hessians=gptq_hessians,
                 gptq_damp_ratio=gptq_damp_ratio,
                 drq_beta=drq_beta,
+                allow_unsafe_low_bit_sensitive=allow_unsafe_low_bit_sensitive,
             )
             packed.update(lm_items)
 
@@ -1635,6 +1696,7 @@ def pack_checkpoint_dir(
     drq_beta: float = 0.0,
     cal_prompts_json: str | Path | None = None,
     prequantized_modules: Mapping[str, tuple[RawTensor, RawTensor, RawTensor, int]] | None = None,
+    allow_unsafe_low_bit_sensitive: bool = False,
 ) -> PackReport:
     """Stream-pack a safetensors checkpoint shard-by-shard with atomic staging & provenance manifest."""
     sdir = Path(src_dir)
@@ -1862,9 +1924,20 @@ def pack_checkpoint_dir(
                     continue
 
                 if k.endswith(".weight") and k[: -len(".weight")] in eff_prequant:
-                    kept_keys.append(k)
                     mod_p = k[: -len(".weight")]
                     pw, ps, pb, pbits = eff_prequant[mod_p]
+                    if not allow_unsafe_low_bit_sensitive:
+                        if is_moe_router_key(k):
+                            raise ValueError(
+                                f"Refusing prequantized MoE router '{k}' ({pbits}-bit); keep >= BF16 "
+                                "or pass allow_unsafe_low_bit_sensitive=True."
+                            )
+                        if is_sensitive_vocab_weight_key(k) and int(pbits) < 8:
+                            raise ValueError(
+                                f"Refusing <8-bit prequantized vocab weight '{k}' ({pbits}-bit); "
+                                "require >= 8-bit or pass allow_unsafe_low_bit_sensitive=True."
+                            )
+                    kept_keys.append(k)
                     quantized_modules.append(mod_p)
                     module_quant_meta[mod_p] = {"bits": int(pbits), "group_size": int(eff_gs)}
                     item_map = {f"{mod_p}.weight": pw, f"{mod_p}.scales": ps, f"{mod_p}.biases": pb}
@@ -1894,6 +1967,7 @@ def pack_checkpoint_dir(
                     gptq_hessians=gptq_hessians,
                     gptq_damp_ratio=gptq_damp_ratio,
                     drq_beta=drq_beta,
+                    allow_unsafe_low_bit_sensitive=allow_unsafe_low_bit_sensitive,
                 )
 
                 items_list: list[dict[str, RawTensor]] = [transformed]
@@ -1918,6 +1992,7 @@ def pack_checkpoint_dir(
                             gptq_hessians=gptq_hessians,
                             gptq_damp_ratio=gptq_damp_ratio,
                             drq_beta=drq_beta,
+                            allow_unsafe_low_bit_sensitive=allow_unsafe_low_bit_sensitive,
                         )
                     )
 
@@ -2043,6 +2118,7 @@ def pack_checkpoint_dir(
                 "group_size": int(eff_gs) if enable_quant else None,
                 "mode": "affine" if enable_quant else None,
                 "keep_mlp_bf16": bool(eff_keep_mlp_bf16),
+                "allow_unsafe_low_bit_sensitive": bool(allow_unsafe_low_bit_sensitive),
                 "ple_sidecar": ple_sidecar_meta_name,
                 "ple_sidecar_scale_mode": (ple_sidecar_scale_mode if ple_sidecar_meta_name is not None else None),
                 "ple_split": ple_split_meta,
@@ -2196,6 +2272,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional DRQ OOD-robust Hessian diagonal smoothing in [0, 1) (default: 0.0)",
     )
     parser.add_argument(
+        "--allow-unsafe-low-bit-sensitive",
+        action="store_true",
+        help="Explicitly override >=BF16 MoE router and >=8-bit embed_tokens/lm_head precision guards",
+    )
+    parser.add_argument(
         "--extra-file",
         action="append",
         default=[],
@@ -2230,6 +2311,7 @@ def main(argv: list[str] | None = None) -> int:
         cal_prompts_json=args.cal_prompts_json,
         qep_alpha=args.qep_alpha,
         drq_beta=args.drq_beta,
+        allow_unsafe_low_bit_sensitive=bool(args.allow_unsafe_low_bit_sensitive),
     )
     print(
         f"Packed -> {args.dst_dir}: mode={rep.quant_mode}, shards={rep.output_shards}, bytes={rep.output_total_bytes:,}, "

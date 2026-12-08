@@ -32,7 +32,7 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator, Sequence
 
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -43,6 +43,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 _SRC_DIR = REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
+_SHARED_SRC_DIR = REPO_ROOT.parent / "fast-shared" / "src"
+if _SHARED_SRC_DIR.is_dir() and str(_SHARED_SRC_DIR) not in sys.path:
+    sys.path.append(str(_SHARED_SRC_DIR))
 
 def _resolve_hf_bf16_base_dir() -> Path:
     hub_snaps = (
@@ -312,6 +315,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--skip-ane", action="store_true", help="Skip Step 3 CoreML ANE compilation")
     ap.add_argument("--ane-variant", choices=("fp16", "w8", "both"), default="fp16", help="ANE bundle variant for Step 3")
     ap.add_argument("--calib-file", type=Path, default=None, help="Optional domain corpus for AWQ-MSE W8 calibration")
+    decontam_grp = ap.add_mutually_exclusive_group()
+    decontam_grp.add_argument(
+        "--decontaminate-benchmarks",
+        dest="decontaminate_benchmarks",
+        action="store_true",
+        help="filter tokenized train pairs against local cached outcome benchmarks (default: enabled when cache exists)",
+    )
+    decontam_grp.add_argument(
+        "--no-decontaminate-benchmarks",
+        dest="decontaminate_benchmarks",
+        action="store_false",
+        help="disable pre-training outcome-benchmark decontamination guard",
+    )
+    ap.set_defaults(decontaminate_benchmarks=True)
+    ap.add_argument(
+        "--strict-decontaminate",
+        action="store_true",
+        help="fail fast if any outcome-benchmark leak is detected in --pairs",
+    )
+    ap.add_argument(
+        "--benchmark-cache-dir",
+        type=Path,
+        default=None,
+        help="override local outcome-benchmarks cache directory for decontamination",
+    )
     ap.add_argument("--no-hw-lock", action="store_true", help="do not wait on the shared GPU lock (fuse/pack beside a paused run)")
     return ap
 
@@ -402,6 +430,104 @@ def project_lora_model_weights_nullspace(model: Any, p_perp_by_dim: dict[int, An
                 mod.lora_a = project_lora_grad_nullspace_mx(la, pp, input_axis=0)
                 projected += 1
     return projected
+
+
+def run_decontamination_guard(
+    train_data: list[tuple[list[int], int]],
+    *,
+    enabled: bool = True,
+    strict: bool = False,
+    base_snap: Path | None = None,
+    benchmark_cache_dir: Path | None = None,
+    decode_fn: Callable[[Sequence[int]], str] | None = None,
+) -> tuple[list[tuple[list[int], int]], dict[str, Any]]:
+    """Filter tokenized SFT training pairs against cached local outcome benchmarks (`fs-8n7v`)."""
+    if not enabled:
+        return train_data, {
+            "enabled": False,
+            "skipped_reason": "disabled",
+            "total_records": len(train_data),
+            "clean_records": len(train_data),
+            "dropped_records": 0,
+        }
+
+    from fast_shared.decontaminate import (  # noqa: PLC0415
+        DEFAULT_BENCHMARK_ROOT,
+        DecontaminationIndex,
+        decontaminate_tokenized_pairs,
+    )
+
+    root = Path(benchmark_cache_dir) if benchmark_cache_dir is not None else DEFAULT_BENCHMARK_ROOT
+    index = DecontaminationIndex.from_cached_benchmarks(root, strict_missing=False)
+    if not index.loaded_benchmarks:
+        if strict:
+            raise FileNotFoundError(
+                f"--strict-decontaminate requires cached outcome benchmarks under {root} "
+                f"(none found; missing: {index.missing_benchmarks})"
+            )
+        print(
+            f"[decontaminate] No cached outcome benchmarks found under {root}; skipping guard.",
+            flush=True,
+        )
+        return train_data, {
+            "enabled": True,
+            "skipped_reason": "no_cached_benchmarks",
+            "benchmark_root": str(root),
+            "loaded_benchmarks": [],
+            "missing_benchmarks": list(index.missing_benchmarks),
+            "total_records": len(train_data),
+            "clean_records": len(train_data),
+            "dropped_records": 0,
+        }
+
+    eff_decode = decode_fn
+    if eff_decode is None:
+        tok_json = (Path(base_snap) / "tokenizer.json") if base_snap is not None else None
+        if tok_json is None or not tok_json.is_file():
+            if strict:
+                raise FileNotFoundError(
+                    f"--strict-decontaminate requires tokenizer.json under --base-snap={base_snap}"
+                )
+            print(
+                f"[decontaminate] tokenizer.json not found under {base_snap}; skipping token decode guard.",
+                flush=True,
+            )
+            return train_data, {
+                "enabled": True,
+                "skipped_reason": "missing_tokenizer_json",
+                "benchmark_root": str(root),
+                "loaded_benchmarks": list(index.loaded_benchmarks),
+                "missing_benchmarks": list(index.missing_benchmarks),
+                "total_records": len(train_data),
+                "clean_records": len(train_data),
+                "dropped_records": 0,
+            }
+        from tokenizers import Tokenizer  # noqa: PLC0415
+
+        tok = Tokenizer.from_file(str(tok_json))
+        eff_decode = lambda ids: tok.decode(list(ids), skip_special_tokens=False)
+
+    clean_pairs, _flagged, summary = decontaminate_tokenized_pairs(train_data, index, eff_decode)
+    summary["enabled"] = True
+    summary["strict"] = bool(strict)
+    summary["benchmark_root"] = str(root)
+    print(
+        f"[decontaminate] Checked {summary['total_records']} train pairs against "
+        f"{len(index.loaded_benchmarks)} benchmarks ({index.total_items} items): "
+        f"dropped={summary['dropped_records']}, kept={summary['clean_records']}, "
+        f"by_benchmark={json.dumps(summary['flagged_by_benchmark'], sort_keys=True)}",
+        flush=True,
+    )
+    if strict and summary["dropped_records"] > 0:
+        raise ValueError(
+            f"Benchmark contamination detected in --pairs ({summary['dropped_records']}/{summary['total_records']} "
+            f"flagged: {summary['flagged_by_benchmark']}); clean the dataset or omit --strict-decontaminate."
+        )
+    if train_data and not clean_pairs:
+        raise ValueError(
+            "All training pairs were dropped by benchmark decontamination; refusing to train on an empty dataset."
+        )
+    return clean_pairs, summary
 
 
 def main() -> int:
@@ -686,8 +812,21 @@ def main() -> int:
             pairs = json.loads(args.pairs.read_text(encoding="utf-8"))
             train_data = [(list(ids), int(p_len)) for ids, p_len in pairs["train"]]
             val_data = [(list(ids), int(p_len)) for ids, p_len in pairs["valid"]]
-            d_stats = pairs.get("stats", {})
+            d_stats = dict(pairs.get("stats", {}))
             del pairs
+            train_data, decontam_stats = run_decontamination_guard(
+                train_data,
+                enabled=bool(args.decontaminate_benchmarks),
+                strict=bool(args.strict_decontaminate),
+                base_snap=args.base_snap,
+                benchmark_cache_dir=args.benchmark_cache_dir,
+            )
+            d_stats["decontamination"] = decontam_stats
+            if decontam_stats.get("enabled") and not decontam_stats.get("skipped_reason"):
+                (adapter_dir / "decontam_report.json").write_text(
+                    json.dumps(decontam_stats, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
             accum = max(1, args.grad_accum)
             if args.shared_sys_kv:
                 epoch_batches = [

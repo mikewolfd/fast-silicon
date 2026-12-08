@@ -292,6 +292,30 @@ def _gather_rows(arr: Any, idx: np.ndarray) -> Any:
     return arr[mx.array(idx, dtype=mx.int32)]
 
 
+def _check_quantized_router_guard(
+    router_name: str,
+    *,
+    bits: int,
+    allow_quantized_router: bool = True,
+    stacklevel: int = 3,
+) -> None:
+    """Emit explicit warning or fail fast when quantized `mlp.router` weights are loaded (`dead-ends-registry.md:L39`)."""
+    env_allow = os.environ.get("FAST_SILICON_ALLOW_QUANTIZED_ROUTER", "0") == "1"
+    env_strict = os.environ.get("FAST_SILICON_STRICT_ROUTER_DTYPE", "0") == "1"
+    msg = (
+        f"Quantized MoE router detected at '{router_name}' ({bits}-bit); "
+        "quantized routers degrade KL up to 1.31x via the 3 dB/bit router tie-cliff "
+        "(dead-ends-registry.md:L39). Keep mlp.router weights in >= BF16/FP16/FP32, "
+        "or pass allow_quantized_router=True / set FAST_SILICON_ALLOW_QUANTIZED_ROUTER=1."
+    )
+    if not allow_quantized_router:
+        raise ValueError(msg)
+    if env_strict and not env_allow:
+        raise ValueError(msg)
+    if not env_allow:
+        warnings.warn(msg, UserWarning, stacklevel=stacklevel)
+
+
 def pack_gpt_oss_layer_tensors(
     weights: dict[str, Any],
     layer_idx: int,
@@ -302,6 +326,7 @@ def pack_gpt_oss_layer_tensors(
     f16_dtype: Any = np.float16,
     f32_dtype: Any = np.float32,
     bf16_dtype: Any | None = None,
+    allow_quantized_router: bool = True,
 ) -> dict[str, Any]:
     """Pack QKV projections and Expert Gate+Up projections for a single layer.
 
@@ -366,6 +391,13 @@ def pack_gpt_oss_layer_tensors(
         tuple(r_s_raw.shape) if r_s_raw is not None else None,
         hidden_size,
     )
+    if r_quant:
+        _check_quantized_router_guard(
+            f"{p}mlp.router",
+            bits=r_bits,
+            allow_quantized_router=allow_quantized_router,
+            stacklevel=3,
+        )
 
     gu_w = _concat_arrays(
         [
@@ -425,6 +457,7 @@ def pack_gpt_oss_layer_tensors(
         "r_quant": r_quant,
         "r_bits": r_bits,
         "r_gs": r_gs,
+        "_r_quant_checked": bool(r_quant),
         "gu_w": gu_w,
         "gu_s": gu_s,
         "gu_bias": gu_bias,
@@ -550,6 +583,7 @@ class FastGptOssModel:
         tokenizer_json_path: str | Path | None = None,
         compile_kernels: bool = True,
         use_cold_lm_head: bool = True,
+        allow_quantized_router: bool = True,
     ) -> None:
         import mlx.core as mx
 
@@ -589,11 +623,13 @@ class FastGptOssModel:
 
         self._cold_lm_head: dict[str, Any] | None = None
         self._last_hf_2d: Any | None = None
+        self.allow_quantized_router = bool(allow_quantized_router)
         self._load(
             vocab_out=vocab_out,
             vocab_remap_npz=vocab_remap_npz,
             tokenizer_json_path=tokenizer_json_path,
             use_cold_lm_head=bool(use_cold_lm_head),
+            allow_quantized_router=self.allow_quantized_router,
         )
 
         # Infer actual MoE intermediate_size from packed down_proj if config omitted it.
@@ -716,6 +752,7 @@ class FastGptOssModel:
         vocab_remap_npz: str | Path | None,
         tokenizer_json_path: str | Path | None,
         use_cold_lm_head: bool = True,
+        allow_quantized_router: bool = True,
     ) -> None:
         """Stream safetensors shards one file at a time, releasing raw tensors + `mx.clear_cache()` per shard."""
         import mlx.core as mx
@@ -884,6 +921,7 @@ class FastGptOssModel:
                     f16_dtype=mx.float16,
                     f32_dtype=mx.float32,
                     bf16_dtype=mx.bfloat16,
+                    allow_quantized_router=allow_quantized_router,
                 )
                 for k_drop in [k for k in pending.keys() if k.startswith(pref)]:
                     del pending[k_drop]
@@ -1144,6 +1182,14 @@ class FastGptOssModel:
         pn, pn_f32 = self.rms_f16_and_f32(h, ld["pa_ln"])
         bias_f32 = ld["r_bias_f32"] if ld.get("r_bias_f32") is not None else ld["r_bias"].astype(mx.float32)
         if ld["r_quant"]:
+            if not ld.get("_r_quant_checked", False):
+                _check_quantized_router_guard(
+                    "mlp.router",
+                    bits=int(ld.get("r_bits", 0)),
+                    allow_quantized_router=bool(getattr(self, "allow_quantized_router", True)),
+                    stacklevel=2,
+                )
+                ld["_r_quant_checked"] = True
             rl = (
                 mx.quantized_matmul(
                     pn_f32,
