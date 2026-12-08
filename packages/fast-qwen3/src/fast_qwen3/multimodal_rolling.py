@@ -480,6 +480,7 @@ def rolling_multimodal_generate(
             kv_i8=use_kvi8,
             gdn_state_mode=eff_gdn_mode,
             batch_size=b_slots,
+            kv_bf16_window=False,
         )
 
         slot_orig_idx: list[int] = [-1] * b_slots
@@ -539,6 +540,7 @@ def rolling_multimodal_generate(
                 kv_i8=use_kvi8,
                 gdn_state_mode=eff_gdn_mode,
                 batch_size=1,
+                kv_bf16_window=False,
             )
             last_h: mx.array | None = None
             for c0 in range(0, l_i, chunk_sz):

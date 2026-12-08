@@ -479,6 +479,7 @@ class GrowingKVCache:
         kv_sketch_n_sinks: int = 16,
         kv_sketch_n_local: int = 128,
         kv_sketch_profile: RoPEProfile = ROPE_QWEN35_D256,
+        kv_bf16_window: bool = False,
     ) -> None:
         self.step: int = int(step)
         self.kv_mode: KVMode = normalize_kv_mode(kv_i8)
@@ -498,12 +499,14 @@ class GrowingKVCache:
         if self.kv_sketch_k is not None:
             if self.kv_sketch_k <= self.kv_sketch_n_sinks + self.kv_sketch_n_local:
                 raise ValueError("kv_sketch_k must exceed kv_sketch_n_sinks + kv_sketch_n_local")
+        use_window = bool(kv_bf16_window) and self.kv_sketch_k is None
         self._qcache: QuantizedKVCache | None = (
             QuantizedKVCache(
                 step=self.step,
                 bits=4 if self.use_quarot else 8,
                 group_size=64,
                 use_quarot=self.use_quarot,
+                bf16_window=use_window,
             )
             if self.kv_mode != "bf16"
             else None
@@ -517,7 +520,10 @@ class GrowingKVCache:
     def offset(self, value: int) -> None:
         val = int(value)
         if self._qcache is not None:
-            self._qcache.offset = val
+            if val <= self._qcache.offset:
+                self._qcache.rewind_to(val)
+            else:
+                self._qcache.offset = val
         else:
             self._offset = val
         if self._sketch is not None and val < self._sketch.offset:
@@ -607,6 +613,8 @@ class GrowingKVCache:
     def extract_chunk_payload(self, start: int, end: int) -> tuple[Any, ...]:
         """Extract `[start:end]` KV chunk payload for `PrefixTree` (`0` dequantization)."""
         if self._qcache is not None:
+            if self._qcache.has_bf16_window:
+                return self._qcache.extract_window_payload(start, end)
             kw, ks, kb, vw, vs, vb = self._qcache.slice_quantized(start, end)
             mx.eval(kw, ks, kb, vw, vs, vb)  # guard: allow-eval
             return (self.kv_mode.encode("ascii"), kw, ks, kb, vw, vs, vb)
@@ -621,6 +629,30 @@ class GrowingKVCache:
         if not chunks:
             return
         sample = chunks[0]
+        if len(sample) == 3 and sample[0] == b"kv_win_v1":
+            if self._qcache is not None:
+                self._qcache.append_window_payloads(chunks)
+                if self.kv_sketch_k is not None:
+                    k_dq, _ = self._qcache.fetch_dequantized(out_dtype=mx.bfloat16)
+                    if int(k_dq.shape[0]) == 1:
+                        k_sk = (
+                            get_hadamard_bank(int(k_dq.shape[-1])).transform(k_dq, inverse=True)
+                            if self.use_quarot
+                            else k_dq
+                        )
+                        self._append_sketch_post_rope(k_sk)
+                return
+            for ch in chunks:
+                _, src_bits, src_gs, _, _, _, src_quarot = QuantizedKVCache._parse_window_signature_bytes(ch[1])
+                for seg in ch[2]:
+                    if seg[0] == b"bf16":
+                        self.append_cached_bf16(seg[1], seg[2], src_quarot=src_quarot)
+                    elif seg[0] == b"quant":
+                        _, kw, ks, kb, vw, vs, vb = seg
+                        k_dq = mx.dequantize(kw, ks, kb, group_size=src_gs, bits=src_bits, dtype=mx.bfloat16)
+                        v_dq = mx.dequantize(vw, vs, vb, group_size=src_gs, bits=src_bits, dtype=mx.bfloat16)
+                        self.append_cached_bf16(k_dq, v_dq, src_quarot=src_quarot)
+            return
         if len(sample) == 7 and isinstance(sample[0], (bytes, str)):
             src_mode = sample[0].decode("ascii") if isinstance(sample[0], bytes) else str(sample[0])
             kw_cat = mx.concatenate([ch[1] for ch in chunks], axis=2)
@@ -884,10 +916,16 @@ def snapshot_hybrid_cache(
                 saved.append(("gdn_raw", conv, rec))
         elif isinstance(entry, GrowingKVCache):
             off = entry.offset
-            if off > 0 and entry._qcache is not None and entry._qcache.k_w is not None:
-                kw, ks, kb, vw, vs, vb = entry._qcache.slice_quantized(0, off)
-                mx.eval(kw, ks, kb, vw, vs, vb)
-                saved.append(("kv_q", entry.kv_mode, off, kw, ks, kb, vw, vs, vb))
+            if off > 0 and entry._qcache is not None:
+                if entry._qcache.has_bf16_window:
+                    pl = entry._qcache.extract_window_payload(0, off)
+                    saved.append(("kv_qwin", entry.kv_mode, off, pl))
+                elif entry._qcache.k_w is not None:
+                    kw, ks, kb, vw, vs, vb = entry._qcache.slice_quantized(0, off)
+                    mx.eval(kw, ks, kb, vw, vs, vb)
+                    saved.append(("kv_q", entry.kv_mode, off, kw, ks, kb, vw, vs, vb))
+                else:
+                    saved.append(("kv", 0, None, None))
             elif off > 0 and entry.keys is not None:
                 ks = mx.contiguous(entry.keys[:, :, :off, :])
                 vs = mx.contiguous(entry.values[:, :, :off, :])  # type: ignore[index]
@@ -966,6 +1004,45 @@ def restore_hybrid_cache(
             c_b = mx.repeat(conv, b, axis=0) if (conv is not None and b > 1) else conv
             r_b = mx.repeat(rec1, b, axis=0) if b > 1 else rec1
             restored.append(DeltaSlotCache(conv_state=c_b, rec_state=r_b, state_mode=eff_mode))
+        elif kind == "kv_qwin":
+            _, src_mode, off, pl = item
+            target_mode = normalize_kv_mode(kv_i8)
+            kv = GrowingKVCache(
+                step=kv_step,
+                kv_i8=kv_i8,
+                kv_sketch_k=eff_sketch_k,
+                kv_sketch_min_len=kv_sketch_min_len,
+                kv_sketch_n_sinks=kv_sketch_n_sinks,
+                kv_sketch_n_local=kv_sketch_n_local,
+                kv_sketch_profile=kv_sketch_profile,
+                kv_bf16_window=(target_mode == "q4_quarot" and eff_sketch_k is None),
+            )
+            if off > 0:
+                if kv._qcache is not None:
+                    kv._qcache.append_window_payloads([pl], repeat_batch=b)
+                    if kv.kv_sketch_k is not None and b == 1:
+                        k_dq, _ = kv._qcache.fetch_dequantized(out_dtype=mx.bfloat16)
+                        k_sk = (
+                            get_hadamard_bank(int(k_dq.shape[-1])).transform(k_dq, inverse=True)
+                            if kv.use_quarot
+                            else k_dq
+                        )
+                        kv._append_sketch_post_rope(k_sk)
+                else:
+                    _, src_bits, src_gs, _, _, _, src_quarot = QuantizedKVCache._parse_window_signature_bytes(pl[1])
+                    for seg in pl[2]:
+                        if seg[0] == b"bf16":
+                            k_s = mx.repeat(seg[1], b, axis=0) if b > 1 else seg[1]
+                            v_s = mx.repeat(seg[2], b, axis=0) if b > 1 else seg[2]
+                            kv.append_cached_bf16(k_s, v_s, src_quarot=src_quarot)
+                        elif seg[0] == b"quant":
+                            _, kw, ks, kb, vw, vs, vb = seg
+                            k_dq = mx.dequantize(kw, ks, kb, group_size=src_gs, bits=src_bits, dtype=mx.bfloat16)
+                            v_dq = mx.dequantize(vw, vs, vb, group_size=src_gs, bits=src_bits, dtype=mx.bfloat16)
+                            kb_bf = mx.repeat(k_dq, b, axis=0) if b > 1 else k_dq
+                            vb_bf = mx.repeat(v_dq, b, axis=0) if b > 1 else v_dq
+                            kv.append_cached_bf16(kb_bf, vb_bf, src_quarot=src_quarot)
+            restored.append(kv)
         elif kind == "kv_q":
             _, src_mode, off, kw, ks, kb, vw, vs, vb = item
             kv = GrowingKVCache(
@@ -1056,12 +1133,7 @@ def compact_hybrid_cache(
                 to_eval.append(entry.v_scales)
             qc = entry._qcache
             if qc is not None:
-                for attr in ("k_w", "k_s", "k_b", "v_w", "v_s", "v_b"):
-                    arr = getattr(qc, attr, None)
-                    if isinstance(arr, mx.array):
-                        sliced = mx.take(arr, idx_mx, axis=0)
-                        setattr(qc, attr, sliced)
-                        to_eval.append(sliced)
+                to_eval.extend(qc.compact_rows(idx_mx))
     if to_eval:
         mx.eval(*to_eval)  # guard: allow-eval
     return kept
@@ -2243,6 +2315,7 @@ class FastQwen3Model(nn.Module):
         kv_sketch_min_len: int = 16384,
         kv_sketch_n_sinks: int = 16,
         kv_sketch_n_local: int = 128,
+        kv_bf16_window: bool | None = None,
     ) -> list[DeltaSlotCache | GrowingKVCache]:
         resolved_gdn = resolve_gdn_state_mode(
             gdn_state_mode,
@@ -2251,6 +2324,11 @@ class FastQwen3Model(nn.Module):
         )
         eff_sketch_k = kv_sketch_k if int(batch_size) == 1 else None
         sketch_profile = self._kv_sketch_rope_profile() if eff_sketch_k is not None else ROPE_QWEN35_D256
+        eff_bf16_window = (
+            (normalize_kv_mode(kv_i8) == "q4_quarot" and eff_sketch_k is None)
+            if kv_bf16_window is None
+            else (bool(kv_bf16_window) and eff_sketch_k is None)
+        )
         return [
             DeltaSlotCache(state_mode=gdn_layer_state_mode(resolved_gdn, layer_idx))
             if layer.is_linear
@@ -2262,6 +2340,7 @@ class FastQwen3Model(nn.Module):
                 kv_sketch_n_sinks=kv_sketch_n_sinks,
                 kv_sketch_n_local=kv_sketch_n_local,
                 kv_sketch_profile=sketch_profile,
+                kv_bf16_window=eff_bf16_window,
             )
             for layer_idx, layer in enumerate(self.layers)
         ]

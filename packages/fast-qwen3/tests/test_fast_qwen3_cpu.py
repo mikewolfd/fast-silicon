@@ -1378,11 +1378,11 @@ def test_compact_hybrid_cache_pack_waves_and_generate_batch_images(
         mx.arange(4, dtype=mx.float32)[:, None, None, None] * mx.ones((4, 2, 3, 8), dtype=mx.bfloat16),
         mx.ones((4, 2, 3, 8), dtype=mx.bfloat16),
     )
-    kv_q4 = GrowingKVCache(step=16, kv_i8="q4_quarot")
+    kv_q4 = GrowingKVCache(step=16, kv_i8="q4_quarot", kv_bf16_window=True)
     kv_q4.update_and_fetch(
         (mx.arange(4, dtype=mx.float32)[:, None, None, None] + 1.0).astype(mx.bfloat16)
-        * mx.ones((4, 2, 3, 64), dtype=mx.bfloat16),
-        mx.ones((4, 2, 3, 64), dtype=mx.bfloat16),
+        * mx.ones((4, 2, 72, 64), dtype=mx.bfloat16),
+        mx.ones((4, 2, 72, 64), dtype=mx.bfloat16),
     )
     gdn = DeltaSlotCache()
     gdn.conv_state = mx.arange(4, dtype=mx.float32)[:, None, None] * mx.ones((4, 3, 8), dtype=mx.bfloat16)
@@ -1391,16 +1391,28 @@ def test_compact_hybrid_cache_pack_waves_and_generate_batch_images(
     cache_list = [gdn, kv_bf16, kv_q4]
     compact_hybrid_cache(cache_list, [1, 3])
     assert kv_q4._qcache is not None
+    assert kv_q4._qcache.has_bf16_window
+    assert kv_q4._qcache.k_sink is not None and kv_q4._qcache.k_hot is not None
     assert kv_q4._qcache.k_w is not None and kv_q4._qcache.k_s is not None and kv_q4._qcache.v_w is not None
     assert kv_bf16.keys is not None and kv_bf16.values is not None
     assert gdn.conv_state is not None and gdn.rec_state is not None
-    mx.eval(gdn.conv_state, gdn.rec_state, kv_bf16.keys, kv_q4._qcache.k_w, kv_q4._qcache.k_s)
+    mx.eval(
+        gdn.conv_state,
+        gdn.rec_state,
+        kv_bf16.keys,
+        kv_q4._qcache.k_sink,
+        kv_q4._qcache.k_w,
+        kv_q4._qcache.k_s,
+        kv_q4._qcache.k_hot,
+    )
     assert kv_bf16.keys.shape[0] == 2 and kv_bf16.values.shape[0] == 2
     assert float(kv_bf16.keys[0, 0, 0, 0].item()) == 1.0 and float(kv_bf16.keys[1, 0, 0, 0].item()) == 3.0
+    assert kv_q4._qcache.k_sink.shape[0] == 2 and kv_q4._qcache.k_hot.shape[0] == 2
     assert kv_q4._qcache.k_w.shape[0] == 2 and kv_q4._qcache.k_s.shape[0] == 2 and kv_q4._qcache.v_w.shape[0] == 2
     k_dq, _ = kv_q4._qcache.fetch_dequantized()
     mx.eval(k_dq)
     assert abs(float(k_dq[0, 0, 0, 0].item()) - 2.0) < 0.25 and abs(float(k_dq[1, 0, 0, 0].item()) - 4.0) < 0.25
+    assert abs(float(k_dq[0, 0, 10, 0].item()) - 2.0) < 0.25 and abs(float(k_dq[1, 0, 71, 0].item()) - 4.0) < 0.25
     assert gdn.conv_state.shape[0] == 2 and float(gdn.rec_state[1, 0, 0, 0].item()) == 3.0
 
     # 2. Wave packing handles out-of-order lengths, max_pad_ratio, and max_wave_tokens bounds

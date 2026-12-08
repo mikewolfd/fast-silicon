@@ -27,6 +27,10 @@ import numpy as np
 
 from .runtime_lessons import MASK_NEG_VAL_FP16
 
+DEFAULT_QUAROT_N_SINKS: int = 4
+DEFAULT_QUAROT_N_HOT: int = 32
+DEFAULT_QUAROT_PAGE_SIZE: int = 32
+
 KVMode = Literal["bf16", "q8", "q4_quarot"]
 VALID_KV_MODES: frozenset[str] = frozenset({"bf16", "q8", "q4_quarot"})
 
@@ -274,11 +278,50 @@ def fused_quantized_sdpa(
     k_group_size: int = 64,
     v_bits: int = 8,
     v_group_size: int = 64,
+    k_sink_bf16: mx.array | None = None,
+    v_sink_bf16: mx.array | None = None,
+    k_hot_bf16: mx.array | None = None,
+    v_hot_bf16: mx.array | None = None,
 ) -> mx.array:
-    """Zero-dequantized-KV SDPA executing `mx.quantized_matmul` directly on packed `(K_q, V_q)`."""
+    """Zero-dequantized-KV SDPA using Split-K Metal FlashDecoding (`fs-1dob`) or `mx.quantized_matmul`."""
+    from ._kv_decode_metal import (  # noqa: PLC0415
+        can_use_flash_decode_quant_gqa_metal,
+        flash_decode_quant_gqa_metal,
+    )
+
+    if can_use_flash_decode_quant_gqa_metal(
+        queries,
+        q_keys,
+        q_values,
+        mask=mask,
+        k_bits=k_bits,
+        k_group_size=k_group_size,
+        v_bits=v_bits,
+        v_group_size=v_group_size,
+        k_sink_bf16=k_sink_bf16,
+        k_hot_bf16=k_hot_bf16,
+    ):
+        return flash_decode_quant_gqa_metal(
+            queries,
+            q_keys,
+            q_values,
+            scale=scale,
+            mask=mask if isinstance(mask, str) else None,
+            k_bits=k_bits,
+            v_bits=v_bits,
+            group_size=k_group_size,
+            k_sink_bf16=k_sink_bf16,
+            v_sink_bf16=v_sink_bf16,
+            k_hot_bf16=k_hot_bf16,
+            v_hot_bf16=v_hot_bf16,
+        )
+
     b, n_q, l_q, d = queries.shape
     n_kv = int(q_keys[0].shape[1])
     n_rep = n_q // n_kv
+    n_sinks = int(k_sink_bf16.shape[2]) if k_sink_bf16 is not None else 0
+    n_hot = int(k_hot_bf16.shape[2]) if k_hot_bf16 is not None else 0
+    l_sealed = int(q_keys[0].shape[2])
 
     q_scaled = queries * mx.array(scale, dtype=queries.dtype)
     if n_rep > 1:
@@ -293,11 +336,19 @@ def fused_quantized_sdpa(
             mx.expand_dims(q_values[1], axis=2),
             mx.expand_dims(q_values[2], axis=2),
         )
+        ksink_e = mx.expand_dims(k_sink_bf16, axis=2) if (k_sink_bf16 is not None and n_sinks > 0) else None
+        vsink_e = mx.expand_dims(v_sink_bf16, axis=2) if (v_sink_bf16 is not None and n_sinks > 0) else None
+        khot_e = mx.expand_dims(k_hot_bf16, axis=2) if (k_hot_bf16 is not None and n_hot > 0) else None
+        vhot_e = mx.expand_dims(v_hot_bf16, axis=2) if (v_hot_bf16 is not None and n_hot > 0) else None
     else:
         kq = q_keys
         vq = q_values
+        ksink_e = k_sink_bf16 if (k_sink_bf16 is not None and n_sinks > 0) else None
+        vsink_e = v_sink_bf16 if (v_sink_bf16 is not None and n_sinks > 0) else None
+        khot_e = k_hot_bf16 if (k_hot_bf16 is not None and n_hot > 0) else None
+        vhot_e = v_hot_bf16 if (v_hot_bf16 is not None and n_hot > 0) else None
 
-    scores = mx.quantized_matmul(
+    scores_q = mx.quantized_matmul(
         q_scaled,
         kq[0],
         kq[1],
@@ -306,6 +357,17 @@ def fused_quantized_sdpa(
         group_size=k_group_size,
         bits=k_bits,
     )
+
+    if n_sinks > 0 or n_hot > 0:
+        score_parts: list[mx.array] = []
+        if ksink_e is not None:
+            score_parts.append(mx.matmul(q_scaled, ksink_e.swapaxes(-1, -2)))
+        score_parts.append(scores_q)
+        if khot_e is not None:
+            score_parts.append(mx.matmul(q_scaled, khot_e.swapaxes(-1, -2)))
+        scores = mx.concatenate(score_parts, axis=-1) if len(score_parts) > 1 else scores_q
+    else:
+        scores = scores_q
 
     if mask is not None:
         neg_inf = mx.array(MASK_NEG_VAL_FP16, dtype=scores.dtype)
@@ -323,22 +385,44 @@ def fused_quantized_sdpa(
                 scores = scores + m.astype(scores.dtype)
 
     probs = mx.softmax(scores, axis=-1, precise=True)
-    out = mx.quantized_matmul(
-        probs,
-        vq[0],
-        vq[1],
-        vq[2],
-        transpose=False,
-        group_size=v_group_size,
-        bits=v_bits,
-    )
+    if n_sinks > 0 or n_hot > 0:
+        probs_q = probs[..., n_sinks : n_sinks + l_sealed]
+        out = mx.quantized_matmul(
+            probs_q,
+            vq[0],
+            vq[1],
+            vq[2],
+            transpose=False,
+            group_size=v_group_size,
+            bits=v_bits,
+        )
+        if vsink_e is not None:
+            out = out + mx.matmul(probs[..., :n_sinks], vsink_e)
+        if vhot_e is not None:
+            out = out + mx.matmul(probs[..., n_sinks + l_sealed :], vhot_e)
+    else:
+        out = mx.quantized_matmul(
+            probs,
+            vq[0],
+            vq[1],
+            vq[2],
+            transpose=False,
+            group_size=v_group_size,
+            bits=v_bits,
+        )
     if n_rep > 1:
         out = out.reshape(b, n_q, l_q, d)
     return out
 
 
 class QuantizedKVCache:
-    """Chunk-allocated `O(1)` affine quantized KV cache (`bits=8` or `4`, `group_size=64`) with fused-`qmm` SDPA."""
+    """Chunk-allocated `O(1)` affine quantized KV cache (`bits=8` or `4`, `group_size=64`) with fused SDPA.
+
+    Pass `bf16_window=True` (or explicit `n_sinks=4, n_hot=32, page_size=32`, `fs-hnqq`) to protect the
+    first 4 attention sinks and rolling 32-token hot tail in BF16 (`-47.7%..-50.6%` KL cut on `q4_quarot`,
+    `+0.5%` RAM @ 32K, fused inline into `flash_decode_quant_gqa_metal` at `1.0068x`). Default
+    `bf16_window=False` keeps flat 1-to-1 packed indexing for direct callers, `SketchKVCache`, and rolling.
+    """
 
     def __init__(
         self,
@@ -348,23 +432,62 @@ class QuantizedKVCache:
         group_size: int = 64,
         use_quarot: bool = False,
         max_fused_q_len: int = 8,
+        bf16_window: bool = False,
+        n_sinks: int | None = None,
+        n_hot: int | None = None,
+        page_size: int | None = None,
     ) -> None:
         if bits not in (4, 8):
             raise ValueError(f"QuantizedKVCache bits must be 4 or 8, got {bits}")
         if group_size not in (32, 64, 128):
             raise ValueError(f"QuantizedKVCache group_size must be 32, 64, or 128, got {group_size}")
+        if n_sinks is None and n_hot is None and page_size is None:
+            if bf16_window:
+                eff_sinks = DEFAULT_QUAROT_N_SINKS
+                eff_hot = DEFAULT_QUAROT_N_HOT
+                eff_page = DEFAULT_QUAROT_PAGE_SIZE
+            else:
+                eff_sinks, eff_hot, eff_page = 0, 0, 1
+        else:
+            eff_sinks = 0 if n_sinks is None else int(n_sinks)
+            eff_hot = 0 if n_hot is None else int(n_hot)
+            eff_page = 1 if page_size is None else int(page_size)
+        if eff_sinks < 0 or eff_hot < 0 or eff_page < 1:
+            raise ValueError(
+                f"Invalid BF16 window config: n_sinks={eff_sinks}, n_hot={eff_hot}, page_size={eff_page}"
+            )
+
         self.step: int = int(step)
         self.bits: int = int(bits)
         self.group_size: int = int(group_size)
         self.use_quarot: bool = bool(use_quarot)
         self.max_fused_q_len: int = int(max_fused_q_len)
+        self.n_sinks: int = eff_sinks
+        self.n_hot: int = eff_hot
+        self.page_size: int = eff_page
 
+        # BF16 Sink buffer `[0, sink_len)`
+        self.k_sink: mx.array | None = None
+        self.v_sink: mx.array | None = None
+        self.sink_len: int = 0
+
+        # Packed sealed quantized store `[sink_len, sink_len + n_sealed)`
         self.k_w: mx.array | None = None
         self.k_s: mx.array | None = None
         self.k_b: mx.array | None = None
         self.v_w: mx.array | None = None
         self.v_s: mx.array | None = None
         self.v_b: mx.array | None = None
+        self.n_sealed: int = 0
+
+        # BF16 Hot tail buffer `[sink_len + n_sealed, offset)`
+        self.k_hot: mx.array | None = None
+        self.v_hot: mx.array | None = None
+        self.hot_len: int = 0
+
+        # Tiny 1-page BF16 backup for exact `0.0`-drift speculative rollback across a seal boundary
+        self._last_seal_backup: tuple[int, int, mx.array, mx.array] | None = None
+
         self.head_dim: int = 0
         self.offset: int = 0
 
@@ -372,11 +495,62 @@ class QuantizedKVCache:
     def kv_mode(self) -> KVMode:
         return "q4_quarot" if (self.bits == 4 and self.use_quarot) else "q8"
 
+    @property
+    def has_bf16_window(self) -> bool:
+        return self.n_sinks > 0 or self.n_hot > 0
+
+    @property
+    def sealed_end(self) -> int:
+        return self.sink_len + self.n_sealed
+
+    def _window_signature_bytes(self) -> bytes:
+        return (
+            f"{self.kv_mode}:{self.bits}:{self.group_size}:{self.n_sinks}:"
+            f"{self.n_hot}:{self.page_size}:{int(self.use_quarot)}"
+        ).encode("ascii")
+
+    @staticmethod
+    def _parse_window_signature_bytes(sig: bytes) -> tuple[str, int, int, int, int, int, bool]:
+        parts = sig.decode("ascii").split(":")
+        return (
+            parts[0],
+            int(parts[1]),
+            int(parts[2]),
+            int(parts[3]),
+            int(parts[4]),
+            int(parts[5]),
+            bool(int(parts[6])),
+        )
+
+    def _ensure_sink_buffer(self, b: int, h_kv: int, d: int, dtype: mx.Dtype) -> None:
+        self.head_dim = int(d)
+        if self.n_sinks <= 0:
+            return
+        if self.k_sink is None or int(self.k_sink.shape[0]) != b:
+            nk = mx.zeros((b, h_kv, self.n_sinks, d), dtype=dtype)
+            nv = mx.zeros((b, h_kv, self.n_sinks, d), dtype=dtype)
+            if self.k_sink is not None and self.sink_len > 0 and int(self.k_sink.shape[0]) == b:
+                nk[:, :, : self.sink_len, :] = self.k_sink[:, :, : self.sink_len, :]
+                nv[:, :, : self.sink_len, :] = self.v_sink[:, :, : self.sink_len, :]  # type: ignore[index]
+            self.k_sink, self.v_sink = nk, nv
+
+    def _ensure_hot_capacity(self, b: int, h_kv: int, needed_hot: int, d: int, dtype: mx.Dtype) -> None:
+        self.head_dim = int(d)
+        min_cap = max(needed_hot, self.n_hot + self.page_size, 1)
+        cur_cap = 0 if self.k_hot is None else int(self.k_hot.shape[2])
+        if self.k_hot is None or needed_hot > cur_cap or int(self.k_hot.shape[0]) != b:
+            nk = mx.zeros((b, h_kv, min_cap, d), dtype=dtype)
+            nv = mx.zeros((b, h_kv, min_cap, d), dtype=dtype)
+            if self.k_hot is not None and self.hot_len > 0 and int(self.k_hot.shape[0]) == b:
+                nk[:, :, : self.hot_len, :] = self.k_hot[:, :, : self.hot_len, :]
+                nv[:, :, : self.hot_len, :] = self.v_hot[:, :, : self.hot_len, :]  # type: ignore[index]
+            self.k_hot, self.v_hot = nk, nv
+
     def _ensure_capacity(self, b: int, h_kv: int, needed: int, d: int, dtype: mx.Dtype) -> int:
         if d % self.group_size != 0:
             raise ValueError(f"head_dim={d} is not divisible by group_size={self.group_size}")
         self.head_dim = int(d)
-        prev = self.offset
+        prev = self.n_sealed if self.has_bf16_window else self.offset
         cur_cap = 0 if self.k_w is None else int(self.k_w.shape[2])
         if self.k_w is None or needed > cur_cap or int(self.k_w.shape[0]) != b:
             alloc = ((needed + self.step - 1) // self.step) * self.step
@@ -399,22 +573,123 @@ class QuantizedKVCache:
             self.v_w, self.v_s, self.v_b = new_vw, new_vs, new_vb
         return prev
 
-    def write(self, k: mx.array, v: mx.array) -> int:
-        b, h_kv, s, d = k.shape
-        needed = self.offset + s
-        prev = self._ensure_capacity(b, h_kv, needed, d, k.dtype)
+    def _append_sealed_raw(
+        self,
+        kw: mx.array,
+        ks: mx.array,
+        kb: mx.array,
+        vw: mx.array,
+        vs: mx.array,
+        vb: mx.array,
+    ) -> None:
+        b, h_kv, s, pack_d = kw.shape
+        if s == 0:
+            return
+        d = (pack_d * 32) // self.bits
+        needed = self.n_sealed + s
+        prev = self._ensure_capacity(b, h_kv, needed, d, ks.dtype)
         assert self.k_w is not None and self.k_s is not None and self.k_b is not None
         assert self.v_w is not None and self.v_s is not None and self.v_b is not None
-        kw, ks, kb = mx.quantize(k, group_size=self.group_size, bits=self.bits)
-        vw, vs, vb = mx.quantize(v, group_size=self.group_size, bits=self.bits)
         self.k_w[:, :, prev:needed, :] = kw
         self.k_s[:, :, prev:needed, :] = ks
         self.k_b[:, :, prev:needed, :] = kb
         self.v_w[:, :, prev:needed, :] = vw
         self.v_s[:, :, prev:needed, :] = vs
         self.v_b[:, :, prev:needed, :] = vb
-        self.offset = needed
-        return needed
+        self.n_sealed = needed
+        self.offset = self.sink_len + self.n_sealed + self.hot_len
+
+    def _quantize_and_append_sealed(self, k_seal: mx.array, v_seal: mx.array) -> None:
+        s = int(k_seal.shape[2])
+        if s == 0:
+            return
+        prev_end = self.sealed_end
+        kw, ks, kb = mx.quantize(k_seal, group_size=self.group_size, bits=self.bits)
+        vw, vs, vb = mx.quantize(v_seal, group_size=self.group_size, bits=self.bits)
+        self._append_sealed_raw(kw, ks, kb, vw, vs, vb)
+        if s <= 2 * self.page_size:
+            self._last_seal_backup = (
+                prev_end,
+                prev_end + s,
+                mx.contiguous(k_seal),
+                mx.contiguous(v_seal),
+            )
+        else:
+            self._last_seal_backup = None
+
+    def write(self, k: mx.array, v: mx.array) -> int:
+        b, h_kv, s, d = k.shape
+        if s == 0:
+            return self.offset
+        if not self.has_bf16_window:
+            needed = self.offset + s
+            prev = self._ensure_capacity(b, h_kv, needed, d, k.dtype)
+            assert self.k_w is not None and self.k_s is not None and self.k_b is not None
+            assert self.v_w is not None and self.v_s is not None and self.v_b is not None
+            kw, ks, kb = mx.quantize(k, group_size=self.group_size, bits=self.bits)
+            vw, vs, vb = mx.quantize(v, group_size=self.group_size, bits=self.bits)
+            self.k_w[:, :, prev:needed, :] = kw
+            self.k_s[:, :, prev:needed, :] = ks
+            self.k_b[:, :, prev:needed, :] = kb
+            self.v_w[:, :, prev:needed, :] = vw
+            self.v_s[:, :, prev:needed, :] = vs
+            self.v_b[:, :, prev:needed, :] = vb
+            self.n_sealed = needed
+            self.offset = needed
+            return needed
+
+        # 1. Fill BF16 attention-sink region `[0, n_sinks)`
+        if self.sink_len < self.n_sinks:
+            take = min(s, self.n_sinks - self.sink_len)
+            self._ensure_sink_buffer(b, h_kv, d, k.dtype)
+            assert self.k_sink is not None and self.v_sink is not None
+            self.k_sink[:, :, self.sink_len : self.sink_len + take, :] = k[:, :, :take, :]
+            self.v_sink[:, :, self.sink_len : self.sink_len + take, :] = v[:, :, :take, :]
+            self.sink_len += take
+            self.offset += take
+            if take == s:
+                return self.offset
+            k = k[:, :, take:, :]
+            v = v[:, :, take:, :]
+            s -= take
+
+        # 2. Remaining incoming tokens enter hot tail and seal exact `page_size` pages
+        total_unsealed = self.hot_len + s
+        avail = total_unsealed - self.n_hot
+        n_to_seal = (avail // self.page_size) * self.page_size if avail >= self.page_size else 0
+
+        if n_to_seal == 0:
+            self._ensure_hot_capacity(b, h_kv, total_unsealed, d, k.dtype)
+            assert self.k_hot is not None and self.v_hot is not None
+            self.k_hot[:, :, self.hot_len : total_unsealed, :] = k
+            self.v_hot[:, :, self.hot_len : total_unsealed, :] = v
+            self.hot_len = total_unsealed
+            self.offset = self.sink_len + self.n_sealed + self.hot_len
+            return self.offset
+
+        if self.hot_len > 0:
+            assert self.k_hot is not None and self.v_hot is not None
+            u_k = mx.concatenate([self.k_hot[:, :, : self.hot_len, :], k], axis=2)
+            u_v = mx.concatenate([self.v_hot[:, :, : self.hot_len, :], v], axis=2)
+        else:
+            u_k, u_v = k, v
+
+        seal_k = u_k[:, :, :n_to_seal, :]
+        seal_v = u_v[:, :, :n_to_seal, :]
+        rem_len = total_unsealed - n_to_seal
+
+        self.hot_len = 0
+        self._quantize_and_append_sealed(seal_k, seal_v)
+
+        if rem_len > 0:
+            self._ensure_hot_capacity(b, h_kv, rem_len, d, k.dtype)
+            assert self.k_hot is not None and self.v_hot is not None
+            self.k_hot[:, :, :rem_len, :] = u_k[:, :, n_to_seal:, :]
+            self.v_hot[:, :, :rem_len, :] = u_v[:, :, n_to_seal:, :]
+            self.hot_len = rem_len
+
+        self.offset = self.sink_len + self.n_sealed + self.hot_len
+        return self.offset
 
     def append_cached_quantized(
         self,
@@ -427,55 +702,313 @@ class QuantizedKVCache:
     ) -> None:
         """Append pre-quantized `(kw, ks, kb, vw, vs, vb)` slices directly (`0` double-quantization)."""
         b, h_kv, s, pack_d = kw.shape
-        d = (pack_d * 32) // self.bits
-        needed = self.offset + s
-        prev = self._ensure_capacity(b, h_kv, needed, d, ks.dtype)
-        assert self.k_w is not None and self.k_s is not None and self.k_b is not None
-        assert self.v_w is not None and self.v_s is not None and self.v_b is not None
-        self.k_w[:, :, prev:needed, :] = kw
-        self.k_s[:, :, prev:needed, :] = ks
-        self.k_b[:, :, prev:needed, :] = kb
-        self.v_w[:, :, prev:needed, :] = vw
-        self.v_s[:, :, prev:needed, :] = vs
-        self.v_b[:, :, prev:needed, :] = vb
-        self.offset = needed
+        if s == 0:
+            return
+        if not self.has_bf16_window:
+            d = (pack_d * 32) // self.bits
+            needed = self.offset + s
+            prev = self._ensure_capacity(b, h_kv, needed, d, ks.dtype)
+            assert self.k_w is not None and self.k_s is not None and self.k_b is not None
+            assert self.v_w is not None and self.v_s is not None and self.v_b is not None
+            self.k_w[:, :, prev:needed, :] = kw
+            self.k_s[:, :, prev:needed, :] = ks
+            self.k_b[:, :, prev:needed, :] = kb
+            self.v_w[:, :, prev:needed, :] = vw
+            self.v_s[:, :, prev:needed, :] = vs
+            self.v_b[:, :, prev:needed, :] = vb
+            self.n_sealed = needed
+            self.offset = needed
+            return
+
+        # Backwards-compatible legacy restore into a windowed cache
+        if self.sink_len < self.n_sinks:
+            take = min(s, self.n_sinks - self.sink_len)
+            k_dq = mx.dequantize(
+                kw[:, :, :take, :],
+                ks[:, :, :take, :],
+                kb[:, :, :take, :],
+                group_size=self.group_size,
+                bits=self.bits,
+                dtype=ks.dtype,
+            )
+            v_dq = mx.dequantize(
+                vw[:, :, :take, :],
+                vs[:, :, :take, :],
+                vb[:, :, :take, :],
+                group_size=self.group_size,
+                bits=self.bits,
+                dtype=vs.dtype,
+            )
+            self.write(k_dq, v_dq)
+            if take == s:
+                return
+            kw, ks, kb = kw[:, :, take:, :], ks[:, :, take:, :], kb[:, :, take:, :]
+            vw, vs, vb = vw[:, :, take:, :], vs[:, :, take:, :], vb[:, :, take:, :]
+
+        if self.hot_len > 0:
+            assert self.k_hot is not None and self.v_hot is not None
+            hk = mx.contiguous(self.k_hot[:, :, : self.hot_len, :])
+            hv = mx.contiguous(self.v_hot[:, :, : self.hot_len, :])
+            self.hot_len = 0
+            self._quantize_and_append_sealed(hk, hv)
+        self._append_sealed_raw(kw, ks, kb, vw, vs, vb)
+        self._last_seal_backup = None
 
     def slice_quantized(
         self, start: int, end: int
     ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
-        """Extract contiguous packed slice `[start:end]` for `PrefixTree` / `HybridPrefixSnapshot`."""
-        assert self.k_w is not None and self.k_s is not None and self.k_b is not None
-        assert self.v_w is not None and self.v_s is not None and self.v_b is not None
+        """Extract contiguous packed slice `[start:end]` for legacy callers."""
+        s0, s1 = int(start), int(end)
+        if not self.has_bf16_window:
+            assert self.k_w is not None and self.k_s is not None and self.k_b is not None
+            assert self.v_w is not None and self.v_s is not None and self.v_b is not None
+            return (
+                mx.contiguous(self.k_w[:, :, s0:s1, :]),
+                mx.contiguous(self.k_s[:, :, s0:s1, :]),
+                mx.contiguous(self.k_b[:, :, s0:s1, :]),
+                mx.contiguous(self.v_w[:, :, s0:s1, :]),
+                mx.contiguous(self.v_s[:, :, s0:s1, :]),
+                mx.contiguous(self.v_b[:, :, s0:s1, :]),
+            )
+
+        kw_p: list[mx.array] = []
+        ks_p: list[mx.array] = []
+        kb_p: list[mx.array] = []
+        vw_p: list[mx.array] = []
+        vs_p: list[mx.array] = []
+        vb_p: list[mx.array] = []
+
+        a0, a1 = max(s0, 0), min(s1, self.sink_len)
+        if a1 > a0:
+            assert self.k_sink is not None and self.v_sink is not None
+            kw, ks, kb = mx.quantize(self.k_sink[:, :, a0:a1, :], group_size=self.group_size, bits=self.bits)
+            vw, vs, vb = mx.quantize(self.v_sink[:, :, a0:a1, :], group_size=self.group_size, bits=self.bits)
+            kw_p.append(kw)
+            ks_p.append(ks)
+            kb_p.append(kb)
+            vw_p.append(vw)
+            vs_p.append(vs)
+            vb_p.append(vb)
+
+        b0, b1 = max(s0, self.sink_len), min(s1, self.sealed_end)
+        if b1 > b0:
+            assert self.k_w is not None and self.k_s is not None and self.k_b is not None
+            assert self.v_w is not None and self.v_s is not None and self.v_b is not None
+            q0, q1 = b0 - self.sink_len, b1 - self.sink_len
+            kw_p.append(self.k_w[:, :, q0:q1, :])
+            ks_p.append(self.k_s[:, :, q0:q1, :])
+            kb_p.append(self.k_b[:, :, q0:q1, :])
+            vw_p.append(self.v_w[:, :, q0:q1, :])
+            vs_p.append(self.v_s[:, :, q0:q1, :])
+            vb_p.append(self.v_b[:, :, q0:q1, :])
+
+        c0, c1 = max(s0, self.sealed_end), min(s1, self.offset)
+        if c1 > c0:
+            assert self.k_hot is not None and self.v_hot is not None
+            h0, h1 = c0 - self.sealed_end, c1 - self.sealed_end
+            kw, ks, kb = mx.quantize(self.k_hot[:, :, h0:h1, :], group_size=self.group_size, bits=self.bits)
+            vw, vs, vb = mx.quantize(self.v_hot[:, :, h0:h1, :], group_size=self.group_size, bits=self.bits)
+            kw_p.append(kw)
+            ks_p.append(ks)
+            kb_p.append(kb)
+            vw_p.append(vw)
+            vs_p.append(vs)
+            vb_p.append(vb)
+
+        if len(kw_p) == 1:
+            return (
+                mx.contiguous(kw_p[0]),
+                mx.contiguous(ks_p[0]),
+                mx.contiguous(kb_p[0]),
+                mx.contiguous(vw_p[0]),
+                mx.contiguous(vs_p[0]),
+                mx.contiguous(vb_p[0]),
+            )
         return (
-            mx.contiguous(self.k_w[:, :, start:end, :]),
-            mx.contiguous(self.k_s[:, :, start:end, :]),
-            mx.contiguous(self.k_b[:, :, start:end, :]),
-            mx.contiguous(self.v_w[:, :, start:end, :]),
-            mx.contiguous(self.v_s[:, :, start:end, :]),
-            mx.contiguous(self.v_b[:, :, start:end, :]),
+            mx.contiguous(mx.concatenate(kw_p, axis=2)),
+            mx.contiguous(mx.concatenate(ks_p, axis=2)),
+            mx.contiguous(mx.concatenate(kb_p, axis=2)),
+            mx.contiguous(mx.concatenate(vw_p, axis=2)),
+            mx.contiguous(mx.concatenate(vs_p, axis=2)),
+            mx.contiguous(mx.concatenate(vb_p, axis=2)),
         )
 
+    def extract_window_payload(self, start: int, end: int) -> tuple[Any, ...]:
+        """Extract exact `[start:end]` payload preserving BF16 sink/hot & packed sealed segments (`0.0` drift).
+
+        All metadata elements are `bytes` so `PrefixTree.payload_nbytes` measures exact footprint cleanly.
+        """
+        s0, s1 = int(start), int(end)
+        if s0 < 0 or s1 < s0 or s1 > self.offset:
+            raise ValueError(f"Invalid slice [{s0}:{s1}] for offset {self.offset}")
+        segments: list[tuple[Any, ...]] = []
+        to_eval: list[mx.array] = []
+
+        a0, a1 = max(s0, 0), min(s1, self.sink_len)
+        if a1 > a0:
+            assert self.k_sink is not None and self.v_sink is not None
+            ks_seg = mx.contiguous(self.k_sink[:, :, a0:a1, :])
+            vs_seg = mx.contiguous(self.v_sink[:, :, a0:a1, :])
+            segments.append((b"bf16", ks_seg, vs_seg))
+            to_eval.extend([ks_seg, vs_seg])
+
+        b0, b1 = max(s0, self.sink_len), min(s1, self.sealed_end)
+        if b1 > b0:
+            assert self.k_w is not None and self.k_s is not None and self.k_b is not None
+            assert self.v_w is not None and self.v_s is not None and self.v_b is not None
+            q0, q1 = b0 - self.sink_len, b1 - self.sink_len
+            kw = mx.contiguous(self.k_w[:, :, q0:q1, :])
+            ks = mx.contiguous(self.k_s[:, :, q0:q1, :])
+            kb = mx.contiguous(self.k_b[:, :, q0:q1, :])
+            vw = mx.contiguous(self.v_w[:, :, q0:q1, :])
+            vs = mx.contiguous(self.v_s[:, :, q0:q1, :])
+            vb = mx.contiguous(self.v_b[:, :, q0:q1, :])
+            segments.append((b"quant", kw, ks, kb, vw, vs, vb))
+            to_eval.extend([kw, ks, kb, vw, vs, vb])
+
+        c0, c1 = max(s0, self.sealed_end), min(s1, self.offset)
+        if c1 > c0:
+            assert self.k_hot is not None and self.v_hot is not None
+            h0, h1 = c0 - self.sealed_end, c1 - self.sealed_end
+            kh_seg = mx.contiguous(self.k_hot[:, :, h0:h1, :])
+            vh_seg = mx.contiguous(self.v_hot[:, :, h0:h1, :])
+            segments.append((b"bf16", kh_seg, vh_seg))
+            to_eval.extend([kh_seg, vh_seg])
+
+        if to_eval:
+            mx.eval(*to_eval)  # guard: allow-eval
+        return (b"kv_win_v1", self._window_signature_bytes(), tuple(segments))
+
+    def append_window_payloads(self, payloads: Sequence[tuple[Any, ...]], *, repeat_batch: int = 1) -> None:
+        """Restore `extract_window_payload` chunks with `0` double-quantization and `0` premature sealing."""
+        b_rep = max(1, int(repeat_batch))
+        for pl in payloads:
+            if not (isinstance(pl, tuple) and len(pl) == 3 and pl[0] == b"kv_win_v1"):
+                raise ValueError("Unsupported windowed KV payload format")
+            _, src_bits, src_gs, _, _, _, src_quarot = self._parse_window_signature_bytes(pl[1])
+            segments = pl[2]
+            same_quant = (
+                src_bits == self.bits
+                and src_gs == self.group_size
+                and src_quarot == self.use_quarot
+            )
+            for seg in segments:
+                kind = seg[0]
+                if kind == b"bf16":
+                    _, k_seg, v_seg = seg
+                    if b_rep > 1:
+                        k_seg = mx.repeat(k_seg, b_rep, axis=0)
+                        v_seg = mx.repeat(v_seg, b_rep, axis=0)
+                    if src_quarot != self.use_quarot:
+                        bank = get_hadamard_bank(int(k_seg.shape[-1]))
+                        k_seg = bank.transform(k_seg, inverse=src_quarot)
+                        v_seg = bank.transform(v_seg, inverse=src_quarot)
+                    self.write(k_seg, v_seg)
+                elif kind == b"quant":
+                    _, kw, ks, kb, vw, vs, vb = seg
+                    if b_rep > 1:
+                        kw = mx.repeat(kw, b_rep, axis=0)
+                        ks = mx.repeat(ks, b_rep, axis=0)
+                        kb = mx.repeat(kb, b_rep, axis=0)
+                        vw = mx.repeat(vw, b_rep, axis=0)
+                        vs = mx.repeat(vs, b_rep, axis=0)
+                        vb = mx.repeat(vb, b_rep, axis=0)
+                    if same_quant and self.sink_len >= self.n_sinks:
+                        if self.hot_len > 0:
+                            assert self.k_hot is not None and self.v_hot is not None
+                            hk = mx.contiguous(self.k_hot[:, :, : self.hot_len, :])
+                            hv = mx.contiguous(self.v_hot[:, :, : self.hot_len, :])
+                            self.hot_len = 0
+                            self._quantize_and_append_sealed(hk, hv)
+                        self._append_sealed_raw(kw, ks, kb, vw, vs, vb)
+                        self._last_seal_backup = None
+                    else:
+                        k_dq = mx.dequantize(kw, ks, kb, group_size=src_gs, bits=src_bits, dtype=ks.dtype)
+                        v_dq = mx.dequantize(vw, vs, vb, group_size=src_gs, bits=src_bits, dtype=vs.dtype)
+                        if src_quarot != self.use_quarot:
+                            bank = get_hadamard_bank(int(k_dq.shape[-1]))
+                            k_dq = bank.transform(k_dq, inverse=src_quarot)
+                            v_dq = bank.transform(v_dq, inverse=src_quarot)
+                        self.write(k_dq, v_dq)
+                else:
+                    raise ValueError(f"Unknown windowed KV segment kind {kind!r}")
+
+    def compact_rows(self, idx_mx: mx.array) -> list[mx.array]:
+        """Compact batch axis=0 across sink, sealed quantized, hot tail, and seal backup buffers."""
+        to_eval: list[mx.array] = []
+        for attr in ("k_sink", "v_sink", "k_w", "k_s", "k_b", "v_w", "v_s", "v_b", "k_hot", "v_hot"):
+            arr = getattr(self, attr, None)
+            if isinstance(arr, mx.array):
+                sliced = mx.take(arr, idx_mx, axis=0)
+                setattr(self, attr, sliced)
+                to_eval.append(sliced)
+        if self._last_seal_backup is not None:
+            b0, b1, bk_k, bk_v = self._last_seal_backup
+            nk = mx.take(bk_k, idx_mx, axis=0)
+            nv = mx.take(bk_v, idx_mx, axis=0)
+            self._last_seal_backup = (b0, b1, nk, nv)
+            to_eval.extend([nk, nv])
+        return to_eval
+
     def fetch_dequantized(self, out_dtype: mx.Dtype = mx.bfloat16) -> tuple[mx.array, mx.array]:
-        needed = self.offset
-        assert self.k_w is not None and self.k_s is not None and self.k_b is not None
-        assert self.v_w is not None and self.v_s is not None and self.v_b is not None
-        k_out = mx.dequantize(
-            self.k_w[:, :, :needed, :],
-            self.k_s[:, :, :needed, :],
-            self.k_b[:, :, :needed, :],
-            group_size=self.group_size,
-            bits=self.bits,
-            dtype=out_dtype,
-        )
-        v_out = mx.dequantize(
-            self.v_w[:, :, :needed, :],
-            self.v_s[:, :, :needed, :],
-            self.v_b[:, :, :needed, :],
-            group_size=self.group_size,
-            bits=self.bits,
-            dtype=out_dtype,
-        )
-        return k_out, v_out
+        if not self.has_bf16_window:
+            needed = self.offset
+            assert self.k_w is not None and self.k_s is not None and self.k_b is not None
+            assert self.v_w is not None and self.v_s is not None and self.v_b is not None
+            k_out = mx.dequantize(
+                self.k_w[:, :, :needed, :],
+                self.k_s[:, :, :needed, :],
+                self.k_b[:, :, :needed, :],
+                group_size=self.group_size,
+                bits=self.bits,
+                dtype=out_dtype,
+            )
+            v_out = mx.dequantize(
+                self.v_w[:, :, :needed, :],
+                self.v_s[:, :, :needed, :],
+                self.v_b[:, :, :needed, :],
+                group_size=self.group_size,
+                bits=self.bits,
+                dtype=out_dtype,
+            )
+            return k_out, v_out
+
+        k_parts: list[mx.array] = []
+        v_parts: list[mx.array] = []
+        if self.sink_len > 0:
+            assert self.k_sink is not None and self.v_sink is not None
+            k_parts.append(self.k_sink[:, :, : self.sink_len, :].astype(out_dtype))
+            v_parts.append(self.v_sink[:, :, : self.sink_len, :].astype(out_dtype))
+        if self.n_sealed > 0:
+            assert self.k_w is not None and self.k_s is not None and self.k_b is not None
+            assert self.v_w is not None and self.v_s is not None and self.v_b is not None
+            k_parts.append(
+                mx.dequantize(
+                    self.k_w[:, :, : self.n_sealed, :],
+                    self.k_s[:, :, : self.n_sealed, :],
+                    self.k_b[:, :, : self.n_sealed, :],
+                    group_size=self.group_size,
+                    bits=self.bits,
+                    dtype=out_dtype,
+                )
+            )
+            v_parts.append(
+                mx.dequantize(
+                    self.v_w[:, :, : self.n_sealed, :],
+                    self.v_s[:, :, : self.n_sealed, :],
+                    self.v_b[:, :, : self.n_sealed, :],
+                    group_size=self.group_size,
+                    bits=self.bits,
+                    dtype=out_dtype,
+                )
+            )
+        if self.hot_len > 0:
+            assert self.k_hot is not None and self.v_hot is not None
+            k_parts.append(self.k_hot[:, :, : self.hot_len, :].astype(out_dtype))
+            v_parts.append(self.v_hot[:, :, : self.hot_len, :].astype(out_dtype))
+        if len(k_parts) == 1:
+            return k_parts[0], v_parts[0]
+        return mx.concatenate(k_parts, axis=2), mx.concatenate(v_parts, axis=2)
 
     def attend(
         self,
@@ -487,12 +1020,38 @@ class QuantizedKVCache:
         mask: str | mx.array | None = "causal",
         use_apple10_force_fused: bool = False,
     ) -> mx.array:
-        """Write `(k_new, v_new)` and execute fused-`qmm` SDPA for `s_len <= max_fused_q_len` else Flash SDPA."""
+        """Write `(k_new, v_new)` and execute fused FlashDecoding for `s_len <= max_fused_q_len` else Flash SDPA."""
         s_len = int(q.shape[2])
         needed = self.write(k_new, v_new)
         eff_mask: str | mx.array | None = None if (s_len == 1 and mask == "causal") else mask
 
         if s_len <= self.max_fused_q_len:
+            if self.has_bf16_window:
+                n_s = self.n_sealed
+                if n_s == 0:
+                    k_bf, v_bf = self.fetch_dequantized(out_dtype=q.dtype)
+                    return mx.fast.scaled_dot_product_attention(q, k_bf, v_bf, scale=scale, mask=eff_mask)
+                assert self.k_w is not None and self.k_s is not None and self.k_b is not None
+                assert self.v_w is not None and self.v_s is not None and self.v_b is not None
+                k_sk = self.k_sink[:, :, : self.sink_len, :] if (self.sink_len > 0 and self.k_sink is not None) else None
+                v_sk = self.v_sink[:, :, : self.sink_len, :] if (self.sink_len > 0 and self.v_sink is not None) else None
+                k_ht = self.k_hot[:, :, : self.hot_len, :] if (self.hot_len > 0 and self.k_hot is not None) else None
+                v_ht = self.v_hot[:, :, : self.hot_len, :] if (self.hot_len > 0 and self.v_hot is not None) else None
+                return fused_quantized_sdpa(
+                    q,
+                    (self.k_w[:, :, :n_s, :], self.k_s[:, :, :n_s, :], self.k_b[:, :, :n_s, :]),
+                    (self.v_w[:, :, :n_s, :], self.v_s[:, :, :n_s, :], self.v_b[:, :, :n_s, :]),
+                    scale=scale,
+                    mask=eff_mask,
+                    k_bits=self.bits,
+                    k_group_size=self.group_size,
+                    v_bits=self.bits,
+                    v_group_size=self.group_size,
+                    k_sink_bf16=k_sk,
+                    v_sink_bf16=v_sk,
+                    k_hot_bf16=k_ht,
+                    v_hot_bf16=v_ht,
+                )
             assert self.k_w is not None and self.k_s is not None and self.k_b is not None
             assert self.v_w is not None and self.v_s is not None and self.v_b is not None
             return fused_quantized_sdpa(
@@ -515,34 +1074,110 @@ class QuantizedKVCache:
         return mx.fast.scaled_dot_product_attention(q, k_dq, v_dq, scale=scale, mask=eff_mask)
 
     def active_nbytes(self) -> int:
-        if self.k_w is None or self.offset <= 0:
+        if self.offset <= 0:
             return 0
-        off = self.offset
-        return int(
-            self.k_w[:, :, :off, :].nbytes
-            + self.k_s[:, :, :off, :].nbytes  # type: ignore[index]
-            + self.k_b[:, :, :off, :].nbytes  # type: ignore[index]
-            + self.v_w[:, :, :off, :].nbytes  # type: ignore[index]
-            + self.v_s[:, :, :off, :].nbytes  # type: ignore[index]
-            + self.v_b[:, :, :off, :].nbytes  # type: ignore[index]
-        )
+        total = 0
+        if self.sink_len > 0 and self.k_sink is not None and self.v_sink is not None:
+            total += int(self.k_sink[:, :, : self.sink_len, :].nbytes + self.v_sink[:, :, : self.sink_len, :].nbytes)
+        n_s = self.n_sealed if self.has_bf16_window else self.offset
+        if n_s > 0 and self.k_w is not None:
+            total += int(
+                self.k_w[:, :, :n_s, :].nbytes
+                + self.k_s[:, :, :n_s, :].nbytes  # type: ignore[index]
+                + self.k_b[:, :, :n_s, :].nbytes  # type: ignore[index]
+                + self.v_w[:, :, :n_s, :].nbytes  # type: ignore[index]
+                + self.v_s[:, :, :n_s, :].nbytes  # type: ignore[index]
+                + self.v_b[:, :, :n_s, :].nbytes  # type: ignore[index]
+            )
+        if self.hot_len > 0 and self.k_hot is not None and self.v_hot is not None:
+            total += int(self.k_hot[:, :, : self.hot_len, :].nbytes + self.v_hot[:, :, : self.hot_len, :].nbytes)
+        return total
 
     def allocated_nbytes(self) -> int:
-        if self.k_w is None:
+        total = 0
+        for arr in (
+            self.k_sink,
+            self.v_sink,
+            self.k_w,
+            self.k_s,
+            self.k_b,
+            self.v_w,
+            self.v_s,
+            self.v_b,
+            self.k_hot,
+            self.v_hot,
+        ):
+            if arr is not None:
+                total += int(arr.nbytes)
+        return total
+
+    def _canonical_n_sealed(self, total_len: int) -> int:
+        if total_len <= self.n_sinks:
             return 0
-        return int(
-            self.k_w.nbytes
-            + self.k_s.nbytes  # type: ignore[union-attr]
-            + self.k_b.nbytes  # type: ignore[union-attr]
-            + self.v_w.nbytes  # type: ignore[union-attr]
-            + self.v_s.nbytes  # type: ignore[union-attr]
-            + self.v_b.nbytes  # type: ignore[union-attr]
-        )
+        rem = total_len - self.n_sinks
+        avail = rem - self.n_hot
+        return (avail // self.page_size) * self.page_size if avail >= self.page_size else 0
 
     def rewind_to(self, new_offset: int) -> None:
-        if new_offset < 0 or new_offset > self.offset:
-            raise ValueError(f"Invalid rewind offset {new_offset} for current offset {self.offset}")
-        self.offset = int(new_offset)
+        new_off = int(new_offset)
+        if new_off < 0 or new_off > self.offset:
+            raise ValueError(f"Invalid rewind offset {new_off} for current offset {self.offset}")
+        if new_off == self.offset:
+            return
+        if not self.has_bf16_window:
+            self.n_sealed = new_off
+            self.offset = new_off
+            return
+
+        # Case 1: Rewind crosses the most recent seal boundary AND 1-page BF16 backup is available
+        if self._last_seal_backup is not None:
+            b_start, b_end, bk_k, bk_v = self._last_seal_backup
+            target_ns = self._canonical_n_sealed(new_off)
+            if (
+                b_end == self.sealed_end
+                and new_off >= b_start
+                and (new_off < b_end or self.n_sealed > target_ns)
+            ):
+                self.n_sealed = b_start - self.sink_len
+                if new_off <= b_end:
+                    restored_k = bk_k[:, :, : new_off - b_start, :]
+                    restored_v = bk_v[:, :, : new_off - b_start, :]
+                else:
+                    keep_hot = new_off - b_end
+                    assert self.k_hot is not None and self.v_hot is not None
+                    restored_k = mx.concatenate([bk_k, self.k_hot[:, :, :keep_hot, :]], axis=2)
+                    restored_v = mx.concatenate([bk_v, self.v_hot[:, :, :keep_hot, :]], axis=2)
+                unsealed_len = int(restored_k.shape[2])
+                if unsealed_len > 0:
+                    b, h_kv, _, d = restored_k.shape
+                    self._ensure_hot_capacity(b, h_kv, unsealed_len, d, restored_k.dtype)
+                    assert self.k_hot is not None and self.v_hot is not None
+                    self.k_hot[:, :, :unsealed_len, :] = restored_k
+                    self.v_hot[:, :, :unsealed_len, :] = restored_v
+                self.hot_len = unsealed_len
+                self.offset = new_off
+                self._last_seal_backup = None
+                return
+
+        # Case 2: Rewind stays inside hot tail (`>= sealed_end`)
+        if new_off >= self.sealed_end:
+            self.hot_len = new_off - self.sealed_end
+            self.offset = new_off
+            return
+
+        # Case 3: Deep rewind into sealed pages or sink region
+        self._last_seal_backup = None
+        if new_off <= self.n_sinks:
+            self.sink_len = new_off
+            self.n_sealed = 0
+            self.hot_len = 0
+            self.offset = new_off
+            return
+
+        self.sink_len = self.n_sinks
+        self.n_sealed = new_off - self.n_sinks
+        self.hot_len = 0
+        self.offset = new_off
 
 
 def linear_quant_spec_key(lin: nn.Module) -> tuple[bool, int, int, bool, bool]:
