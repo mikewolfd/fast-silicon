@@ -79,7 +79,12 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_xor_trellis_cpu.py \
 		packages/fast-shared/tests/test_l5_lattice_cpu.py \
 		packages/fast-shared/tests/test_l5_wxgd_nax_cpu.py \
+		packages/fast-shared/tests/test_l5_esam_dual_grid_cpu.py \
 		packages/fast-shared/tests/test_l5_io_cpu.py \
+		packages/fast-shared/tests/test_agrapa_eprocess_cpu.py \
+		packages/fast-shared/tests/test_extractconf_telemetry_and_spans_cpu.py \
+		packages/fast-shared/tests/test_proud_oas_cpu.py \
+		packages/fast-decision-models/tests/test_oas_woodbury_router_cpu.py \
 		packages/fast-shared/tests/test_vpack_l5_compand_cpu.py \
 		packages/fast-shared/tests/test_hutchinson_kkt_calibrator_cpu.py \
 		packages/fast-shared/tests/test_gptq_and_mixed_bit_calibrator_cpu.py \

@@ -68,6 +68,14 @@ L5_SUBGAIN_LUT: np.ndarray = np.array(
 )
 L5_SUBGAIN_LUT.setflags(write=False)
 
+# Locked fs-rbq6 Arm C 1-bit w3[15] overlapping-MSB companded dual-grid constants.
+# Lower planes (c_h=1, c_b=2, c_z0=4) remain exact; only unconstrained upper plane z1 (R4) or z2 (R5) warps.
+L5_DUAL_GRID_VALID_BOX_BITS: tuple[int, ...] = (4, 5)
+L5_DUAL_GRID_MODES: dict[int, tuple[tuple[float, float], tuple[float, float]]] = {
+    4: ((5.5, 0.0), (7.0, 0.0)),
+    5: ((8.0, 16.0), (8.0, 13.5)),
+}
+
 
 # ---------------------------------------------------------------------------
 # 1. Exact GF(32) Algebra, RM(2,5) & eBCH[32,21,6] Codebook Tables
@@ -140,6 +148,57 @@ def _validate_mode(mode: str) -> str:
     if mode not in _L5_VALID_MODES:
         raise ValueError(f"Expected mode in {_L5_VALID_MODES}, got {mode!r}")
     return mode
+
+
+def _validate_dual_grid(box_bits: int, dual_grid: bool, *, symmetric: bool = True) -> bool:
+    if not isinstance(dual_grid, bool):
+        raise ValueError(f"Expected boolean for dual_grid, got {dual_grid!r}")
+    if dual_grid:
+        if int(box_bits) not in L5_DUAL_GRID_VALID_BOX_BITS:
+            raise ValueError(
+                f"dual_grid=True requires box_bits in {L5_DUAL_GRID_VALID_BOX_BITS}, got box_bits={box_bits}"
+            )
+        if not symmetric:
+            raise ValueError("dual_grid=True requires symmetric=True (positive-scale w3[15] invariant)")
+    return dual_grid
+
+
+def l5_dual_grid_plane_params(
+    box_bits: int,
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Return ``((m0_cz1, m0_cz2, m0_sh0), (m1_cz1, m1_cz2, m1_sh0))`` for locked Arm C dual-grid."""
+    r = _validate_box_bits(box_bits)
+    if r not in L5_DUAL_GRID_MODES:
+        raise ValueError(
+            f"dual_grid requires box_bits in {L5_DUAL_GRID_VALID_BOX_BITS}, got box_bits={box_bits}"
+        )
+    (cz1_0, cz2_0), (cz1_1, cz2_1) = L5_DUAL_GRID_MODES[r]
+    sh0_0 = -0.5 * (7.0 + cz1_0 + cz2_0)
+    sh0_1 = -0.5 * (7.0 + cz1_1 + cz2_1)
+    return (cz1_0, cz2_0, sh0_0), (cz1_1, cz2_1, sh0_1)
+
+
+def _warped_z_coords_f64(z_max: int | None, c_z1: float, c_z2: float) -> np.ndarray | None:
+    if z_max is None:
+        return None
+    if c_z1 == 8.0 and (z_max < 4 or c_z2 == 16.0):
+        return None
+    zv = np.arange(z_max + 1, dtype=np.int64)
+    return (
+        4.0 * (zv & 1).astype(np.float64)
+        + float(c_z1) * ((zv >> 1) & 1).astype(np.float64)
+        + float(c_z2) * ((zv >> 2) & 1).astype(np.float64)
+    )
+
+
+def _half_coords_f64(
+    b_bits: np.ndarray,
+    z_sel: np.ndarray,
+    z_coords: np.ndarray | None,
+) -> np.ndarray:
+    if z_coords is None:
+        return (2 * b_bits + 4 * z_sel).astype(np.float64)
+    return 2.0 * b_bits.astype(np.float64) + z_coords[z_sel]
 
 
 def _bitmask_parity_u32(mask: np.ndarray) -> np.ndarray:
@@ -649,6 +708,9 @@ def _fold_l2_xor(duL: np.ndarray, duR: np.ndarray, vid2: np.ndarray) -> np.ndarr
 def _prep_half(
     y_half: np.ndarray,
     z_max: int | None,
+    *,
+    c_z1: float = 8.0,
+    c_z2: float = 16.0,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -665,11 +727,52 @@ def _prep_half(
     np.ndarray,
     np.ndarray,
     np.ndarray,
+    np.ndarray | None,
 ]:
     """Exact float64 per-coordinate preparation for half ``h in {0, 1}``."""
-    u0 = 0.25 * y_half
-    u1 = u0 - 0.5
-    if z_max is None:
+    z_coords = _warped_z_coords_f64(z_max, c_z1, c_z2)
+    if z_coords is not None:
+        assert z_max is not None
+        even_z = np.arange(0, z_max + 1, 2, dtype=np.int64)
+        odd_z = np.arange(1, z_max + 1, 2, dtype=np.int64)
+        ev_c = z_coords[even_z]
+        od_c = z_coords[odd_z]
+
+        err_e0 = (ev_c[None, None, :] - y_half[:, :, None]) ** 2
+        ie0 = np.argmin(err_e0, axis=2)
+        ee0 = np.take_along_axis(err_e0, ie0[:, :, None], axis=2)[:, :, 0]
+        ze0 = even_z[ie0]
+
+        err_o0 = (od_c[None, None, :] - y_half[:, :, None]) ** 2
+        io0 = np.argmin(err_o0, axis=2)
+        eo0 = np.take_along_axis(err_o0, io0[:, :, None], axis=2)[:, :, 0]
+        zo0 = odd_z[io0]
+
+        use_e0 = ee0 <= eo0
+        z0_i = np.where(use_e0, ze0, zo0)
+        e0 = np.where(use_e0, ee0, eo0)
+        d0 = np.maximum(0.0, np.where(use_e0, eo0 - ee0, ee0 - eo0))
+        step0 = np.where(use_e0, zo0 - ze0, ze0 - zo0)
+
+        y1 = y_half - 2.0
+        err_e1 = (ev_c[None, None, :] - y1[:, :, None]) ** 2
+        ie1 = np.argmin(err_e1, axis=2)
+        ee1 = np.take_along_axis(err_e1, ie1[:, :, None], axis=2)[:, :, 0]
+        ze1 = even_z[ie1]
+
+        err_o1 = (od_c[None, None, :] - y1[:, :, None]) ** 2
+        io1 = np.argmin(err_o1, axis=2)
+        eo1 = np.take_along_axis(err_o1, io1[:, :, None], axis=2)[:, :, 0]
+        zo1 = odd_z[io1]
+
+        use_e1 = ee1 <= eo1
+        z1_i = np.where(use_e1, ze1, zo1)
+        e1 = np.where(use_e1, ee1, eo1)
+        d1 = np.maximum(0.0, np.where(use_e1, eo1 - ee1, ee1 - eo1))
+        step1 = np.where(use_e1, zo1 - ze1, ze1 - zo1)
+    elif z_max is None:
+        u0 = 0.25 * y_half
+        u1 = u0 - 0.5
         z0 = np.rint(u0)
         z1 = np.rint(u1)
         r0 = u0 - z0
@@ -680,7 +783,11 @@ def _prep_half(
         d1 = np.maximum(0.0, 16.0 * (1.0 - 2.0 * np.abs(r1)))
         step0 = np.where(r0 >= 0.0, 1, -1).astype(np.int64)
         step1 = np.where(r1 >= 0.0, 1, -1).astype(np.int64)
+        z0_i = z0.astype(np.int64)
+        z1_i = z1.astype(np.int64)
     else:
+        u0 = 0.25 * y_half
+        u1 = u0 - 0.5
         z_hi = float(z_max)
         z0 = np.clip(np.rint(u0), 0.0, z_hi)
         z1 = np.clip(np.rint(u1), 0.0, z_hi)
@@ -699,9 +806,9 @@ def _prep_half(
         use1_p = c1_p <= c1_m
         d1 = np.maximum(0.0, np.minimum(c1_p, c1_m))
         step1 = np.where(use1_p, 1, -1).astype(np.int64)
+        z0_i = z0.astype(np.int64)
+        z1_i = z1.astype(np.int64)
 
-    z0_i = z0.astype(np.int64)
-    z1_i = z1.astype(np.int64)
     p0_mask = np.sum(((z0_i & 1).astype(np.uint32)) << _IDX32_U32, axis=1, dtype=np.uint32)
     p1_mask = np.sum(((z1_i & 1).astype(np.uint32)) << _IDX32_U32, axis=1, dtype=np.uint32)
     dp_mask = p0_mask ^ p1_mask
@@ -726,16 +833,18 @@ def _prep_half(
         diff_f64,
         d_lo,
         sum_abs_diff,
+        z_coords,
     )
 
 
 def _prep_l1_fht(
-    prep: tuple[np.ndarray, ...],
+    prep: tuple[np.ndarray | None, ...],
     k_level: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     """Compute SoA coset-signed ``xd``, Level-1 ``RM(1,4)`` FHT ``fv``, and exact bound ``m_base``."""
     alg = _get_algebra_tables()
     diff_f64 = prep[12]
+    assert diff_f64 is not None
     b_dim = diff_f64.shape[0]
     m_cnt = 1 << k_level
     bm_cnt = b_dim * m_cnt
@@ -800,6 +909,7 @@ def _eval_plotkin_branches(
         _diff_f64,
         d_lo,
         sum_abs_diff,
+        z_coords,
     ) = prep
 
     alg = _get_algebra_tables()
@@ -920,8 +1030,7 @@ def _eval_plotkin_branches(
         bm_z = cm_z ^ um_w[zf_pos]
         b_bits = ((bm_z[:, None] >> _IDX32_U32[None, :]) & np.uint32(1)).astype(np.int64)
         z_sel = np.where(b_bits == 1, z1_i[vi_z], z0_i[vi_z])
-        p_half = 2 * b_bits + 4 * z_sel
-        diff_ex = y_half[vi_z] - p_half.astype(np.float64)
+        diff_ex = y_half[vi_z] - _half_coords_f64(b_bits, z_sel, z_coords)
         d2_ex = np.sum(diff_ex * diff_ex, axis=1)
         imp = d2_ex < cur_best_d2[vi_z]
         if np.any(imp):
@@ -958,8 +1067,7 @@ def _eval_plotkin_branches(
         z_sel = np.where(b_bits == 1, z1_i[vi_k], z0_i[vi_k]).copy()
         ar_k = np.arange(len(oc))
         z_sel[ar_k, fidx] += s_sel[ar_k, fidx]
-        p_half = 2 * b_bits + 4 * z_sel
-        diff_ex = y_half[vi_k] - p_half.astype(np.float64)
+        diff_ex = y_half[vi_k] - _half_coords_f64(b_bits, z_sel, z_coords)
         d2_ex = np.sum(diff_ex * diff_ex, axis=1)
         imp = d2_ex < cur_best_d2[vi_k]
         if np.any(imp):
@@ -1014,8 +1122,7 @@ def _eval_plotkin_branches(
                 bm_k = cm_k ^ u_masks[vm_k]
                 b_bits = ((bm_k[:, None] >> _IDX32_U32[None, :]) & np.uint32(1)).astype(np.int64)
                 z_sel = np.where(b_bits == 1, z1_i[vi_k], z0_i[vi_k])
-                p_half = 2 * b_bits + 4 * z_sel
-                diff_ex = y_half[vi_k] - p_half.astype(np.float64)
+                diff_ex = y_half[vi_k] - _half_coords_f64(b_bits, z_sel, z_coords)
                 d2_ex = np.sum(diff_ex * diff_ex, axis=1)
                 imp = d2_ex < cur_best_d2[vi_k]
                 if np.any(imp):
@@ -1063,6 +1170,7 @@ def _seed_plotkin_all_cosets_1x1(
         _diff_f64,
         d_lo,
         sum_abs_diff,
+        z_coords,
     ) = prep
     _xd, dL, dR, fv, abs_fv, _m_base, scale_1d = l1_data
     alg = _get_algebra_tables()
@@ -1156,8 +1264,7 @@ def _seed_plotkin_all_cosets_1x1(
         bm = cm ^ u_masks[mm]
         b_bits = ((bm[:, None] >> _IDX32_U32[None, :]) & np.uint32(1)).astype(np.int64)
         z_sel = np.where(b_bits == 1, z1_i[vi], z0_i[vi])
-        p_half = 2 * b_bits + 4 * z_sel
-        diff_ex = y_half[vi] - p_half.astype(np.float64)
+        diff_ex = y_half[vi] - _half_coords_f64(b_bits, z_sel, z_coords)
         d2_ex = np.sum(diff_ex * diff_ex, axis=1)
         better = d2_ex < cur_best_d2[vi]
         if np.any(better):
@@ -1187,8 +1294,7 @@ def _seed_plotkin_all_cosets_1x1(
         z_sel = np.where(b_bits == 1, z1_i[vi], z0_i[vi]).copy()
         ar_v = np.arange(len(vi))
         z_sel[ar_v, fidx] += s_sel[ar_v, fidx]
-        p_half = 2 * b_bits + 4 * z_sel
-        diff_ex = y_half[vi] - p_half.astype(np.float64)
+        diff_ex = y_half[vi] - _half_coords_f64(b_bits, z_sel, z_coords)
         d2_ex = np.sum(diff_ex * diff_ex, axis=1)
         better = d2_ex < cur_best_d2[vi]
         if np.any(better):
@@ -1368,6 +1474,7 @@ def _exact_qfht_half_certify(
         diff_f64,
         d_lo,
         sum_abs_diff,
+        z_coords,
     ) = prep
 
     alg = _get_algebra_tables()
@@ -1508,8 +1615,7 @@ def _exact_qfht_half_certify(
             bm_c = cm_c ^ um_k[cand_idx]
             b_bits = ((bm_c[:, None] >> _IDX32_U32[None, :]) & np.uint32(1)).astype(np.int64)
             z_sel = np.where(b_bits == 1, z1_i[v_c], z0_i[v_c])
-            p_half = 2 * b_bits + 4 * z_sel
-            diff_ex = y_half[v_c] - p_half.astype(np.float64)
+            diff_ex = y_half[v_c] - _half_coords_f64(b_bits, z_sel, z_coords)
             d2_ex = np.sum(diff_ex * diff_ex, axis=1)
             imp = d2_ex < cur_best_d2[v_c]
             if np.any(imp):
@@ -1564,8 +1670,7 @@ def _exact_qfht_half_certify(
     z_sel = np.where(b_bits == 1, z1_i[v_p], z0_i[v_p]).copy()
     ar_p = np.arange(len(bt))
     z_sel[ar_p, fidx] += s_sel[ar_p, fidx]
-    p_half = 2 * b_bits + 4 * z_sel
-    diff_ex = y_half[v_p] - p_half.astype(np.float64)
+    diff_ex = y_half[v_p] - _half_coords_f64(b_bits, z_sel, z_coords)
     d2_ex = np.sum(diff_ex * diff_ex, axis=1)
     imp = d2_ex < cur_best_d2[v_p]
     if np.any(imp):
@@ -1587,6 +1692,8 @@ def _decode_lk_batch(
     z_max: int | None,
     mode: str = "exact",
     batch_size: int | None = None,
+    c_z1: float = 8.0,
+    c_z2: float = 16.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Run ``L_k`` CVP on ``(N, 32)`` inputs in cache-friendly batches (zero 65k LUT)."""
     m_mode = _validate_mode(mode)
@@ -1616,8 +1723,8 @@ def _decode_lk_batch(
         cm_b = best_cmask[start:end]
         h_b = best_h[start:end]
 
-        prep0 = _prep_half(yb, z_max)
-        prep1 = _prep_half(yb - 1.0, z_max)
+        prep0 = _prep_half(yb, z_max, c_z1=c_z1, c_z2=c_z2)
+        prep1 = _prep_half(yb - 1.0, z_max, c_z1=c_z1, c_z2=c_z2)
         l1_0 = _prep_l1_fht(prep0, k_level)
         l1_1 = _prep_l1_fht(prep1, k_level)
 
@@ -1796,6 +1903,58 @@ def nearest_bw32(
     """Nearest point in ``BW_32 = L_0`` (returns ``(y, half_bit, rm_msg)``)."""
     y, h_bit, _, a_msg = nearest_l5(x, k_level=0, unit_covolume=unit_covolume, mode=mode)
     return y, h_bit, a_msg
+
+
+def _nearest_l5_bounded_warped(
+    v: np.ndarray,
+    *,
+    box_bits: int,
+    k_level: int = L5_MAX_LEVEL,
+    mode: str = "fast",
+    c_z1: float = 8.0,
+    c_z2: float = 16.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Nearest point in symmetric warped-MSB ``L_k`` codebook (used by Arm C ``dual_grid=True``)."""
+    r = _validate_box_bits(box_bits)
+    k = _validate_k_level(k_level)
+    m_mode = _validate_mode(mode)
+    arr = np.asarray(v, dtype=np.float64)
+    if arr.shape[-1] != L5_DIM:
+        raise ValueError(f"Expected last dim {L5_DIM}, got {arr.shape}")
+    orig_shape = arr.shape
+    cz1_eff = float(c_z1) if r >= 4 else 0.0
+    cz2_eff = float(c_z2) if r >= 5 else 0.0
+    shift_base = -0.5 * (7.0 + cz1_eff + cz2_eff)
+    z_max = (1 << (r - 2)) - 1
+    v2 = arr.reshape(-1, L5_DIM) - shift_base
+
+    _, z_tilde, h_bit, m_idx, a_msg = _decode_lk_batch(
+        v2,
+        k_level=k,
+        z_max=z_max,
+        mode=m_mode,
+        c_z1=cz1_eff if r >= 4 else 8.0,
+        c_z2=cz2_eff if r >= 5 else 16.0,
+    )
+    _, u_masks, _, _ = l5_coset_table(k)
+    c_masks = _rm25_encode_masks_zero_sram(a_msg)
+    b_masks = c_masks ^ u_masks[m_idx.astype(np.int64)]
+    b_bits = ((b_masks[..., None] >> _IDX32_U32) & np.uint32(1)).astype(np.float64)
+    z0_b = (z_tilde & 1).astype(np.float64)
+    z1_b = ((z_tilde >> 1) & 1).astype(np.float64)
+    y = shift_base + h_bit.astype(np.float64)[..., None] + 2.0 * b_bits + 4.0 * z0_b
+    if r >= 4:
+        y = y + cz1_eff * z1_b
+    if r >= 5:
+        z2_b = ((z_tilde >> 2) & 1).astype(np.float64)
+        y = y + cz2_eff * z2_b
+    return (
+        y.reshape(orig_shape),
+        z_tilde.astype(np.uint8).reshape(orig_shape),
+        h_bit.reshape(orig_shape[:-1]),
+        m_idx.reshape(orig_shape[:-1]),
+        a_msg.reshape(orig_shape[:-1]),
+    )
 
 
 def nearest_l5_bounded(
@@ -2447,6 +2606,8 @@ def pack_l5_fused_g64(
     *,
     box_bits: int = 4,
     subgain_q: np.ndarray | None = None,
+    dual_grid: bool = False,
+    mode_bits: np.ndarray | None = None,
 ) -> np.ndarray:
     """Pack bounded ``L_5`` vectors + inline FP16 scales + 6-bit sub-gain into fused g64 ``uint32`` words.
 
@@ -2454,12 +2615,16 @@ def pack_l5_fused_g64(
       - ``w0``: bits ``[0..30] = z0_lsb_31``, bit ``[31] = h0``
       - ``w1``: bits ``[0..30] = z1_lsb_31``, bit ``[31] = h1``
       - ``w2``: bits ``[0..15] = a0``, bits ``[16..31] = a1``
-      - ``w3``: bits ``[0..15] = scale_f16``, ``[16..20] = m0``, ``[21..25] = m1``, ``[26..31] = q & 0x3F``
+      - ``w3``: bits ``[0..15] = scale_f16`` (when ``dual_grid=True``: ``[0..14] = positive scale_f16``,
+        ``[15] = mode_bit``), ``[16..20] = m0``, ``[21..25] = m1``, ``[26..31] = q & 0x3F``
       - ``box_bits == 3`` (4 words, 128b, 2.000 bpw): ``[w0, w1, w2, w3]``
       - ``box_bits == 4`` (6 words, 192b, 3.000 bpw): ``[w0, w1, w2, w3, z0_msb, z1_msb]``
       - ``box_bits == 5`` (8 words, 256b, 4.000 bpw): ``[w0, w1, w2, w3, z0_mid, z1_mid, z0_msb, z1_msb]``
     """
     r = _validate_box_bits(box_bits)
+    dg = _validate_dual_grid(r, dual_grid)
+    if not dg and mode_bits is not None:
+        raise ValueError("mode_bits cannot be supplied when dual_grid=False")
     z = np.asarray(z_tilde, dtype=np.uint32)
     h = np.asarray(half_bit, dtype=np.uint32)
     m = np.asarray(coset_idx, dtype=np.uint32)
@@ -2477,6 +2642,20 @@ def pack_l5_fused_g64(
         raise ValueError("Mismatched vector metadata shapes")
     if sc.shape != (*prefix, num_groups):
         raise ValueError(f"Expected scales shape {(*prefix, num_groups)}, got {sc.shape}")
+    if dg:
+        if np.any(sc < np.float16(0.0)):
+            raise ValueError("Negative scale passed to pack_l5_fused_g64 with dual_grid=True")
+        if mode_bits is None:
+            mb_u32 = np.zeros((*prefix, num_groups), dtype=np.uint32)
+        else:
+            mb_arr = np.asarray(mode_bits, dtype=np.int32)
+            if mb_arr.shape != (*prefix, num_groups):
+                raise ValueError(f"Expected mode_bits shape {(*prefix, num_groups)}, got {mb_arr.shape}")
+            if np.any((mb_arr < 0) | (mb_arr > 1)):
+                raise ValueError("mode_bits values must be in {0, 1}")
+            mb_u32 = mb_arr.astype(np.uint32)
+    else:
+        mb_u32 = None
 
     if subgain_q is None:
         q_u = np.zeros((*prefix, num_groups), dtype=np.uint32)
@@ -2523,8 +2702,13 @@ def pack_l5_fused_g64(
     w2 = (a_g[..., 0] & np.uint32(0xFFFF)) | ((a_g[..., 1] & np.uint32(0xFFFF)) << np.uint32(16))
 
     sc_u16 = sc.view(np.uint16).astype(np.uint32)
+    if dg:
+        assert mb_u32 is not None
+        sc_field = (sc_u16 & np.uint32(0x7FFF)) | ((mb_u32 & np.uint32(1)) << np.uint32(15))
+    else:
+        sc_field = sc_u16
     w3 = (
-        sc_u16
+        sc_field
         | ((m_g[..., 0] & np.uint32(31)) << np.uint32(16))
         | ((m_g[..., 1] & np.uint32(31)) << np.uint32(21))
         | ((q_u & np.uint32(63)) << np.uint32(26))
@@ -2547,17 +2731,39 @@ def pack_l5_fused_g64(
     return np.ascontiguousarray(words.reshape(*prefix, num_groups * wpg), dtype=np.uint32)
 
 
+def extract_l5_dual_grid_modes(
+    fused: np.ndarray,
+    *,
+    box_bits: int = 4,
+) -> np.ndarray:
+    """Extract per-g64 1-bit dual-grid mode bits ``w3[15]`` (uint8 in ``{0, 1}``)."""
+    r = _validate_box_bits(box_bits)
+    _validate_dual_grid(r, True)
+    w = np.asarray(fused, dtype=np.uint32)
+    wpg = L5_FUSED_WORDS_PER_G64[r]
+    if w.ndim < 1 or w.shape[-1] % wpg != 0:
+        raise ValueError(f"Last dim {w.shape[-1] if w.ndim else 0} not divisible by {wpg} for box_bits={r}")
+    prefix = w.shape[:-1]
+    num_groups = w.shape[-1] // wpg
+    wg = w.reshape(*prefix, num_groups, wpg)
+    return ((wg[..., 3] >> np.uint32(15)) & np.uint32(1)).astype(np.uint8)
+
+
 def unpack_l5_fused_g64(
     fused: np.ndarray,
     *,
     box_bits: int = 4,
+    dual_grid: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Exact algebraic inverse of ``pack_l5_fused_g64``.
 
     Returns ``(p_int, z_tilde, half_bit, coset_idx, rm_msg, scales_f16, subgain_q)`` where
-    ``subgain_q`` is signed ``int8`` in ``[-32, 31]``.
+    ``subgain_q`` is signed ``int8`` in ``[-32, 31]``. When ``dual_grid=True``, ``w3[15]`` is
+    unmasked so ``scales_f16`` is the non-negative primary FP16 scale (use
+    ``extract_l5_dual_grid_modes`` to read ``w3[15]``).
     """
     r = _validate_box_bits(box_bits)
+    dg = _validate_dual_grid(r, dual_grid)
     w = np.asarray(fused, dtype=np.uint32)
     wpg = L5_FUSED_WORDS_PER_G64[r]
     if w.ndim < 1 or w.shape[-1] % wpg != 0:
@@ -2579,7 +2785,8 @@ def unpack_l5_fused_g64(
     a0 = w2 & np.uint32(0xFFFF)
     a1 = (w2 >> np.uint32(16)) & np.uint32(0xFFFF)
 
-    sc_f16 = (w3 & np.uint32(0xFFFF)).astype(np.uint16).view(np.float16)
+    sc_mask = np.uint32(0x7FFF) if dg else np.uint32(0xFFFF)
+    sc_f16 = (w3 & sc_mask).astype(np.uint16).view(np.float16)
     m0 = (w3 >> np.uint32(16)) & np.uint32(31)
     m1 = (w3 >> np.uint32(21)) & np.uint32(31)
     q_u = (w3 >> np.uint32(26)) & np.uint32(63)
@@ -2642,17 +2849,18 @@ def dequantize_l5_fused_g64_np(
     symmetric: bool = True,
     use_subgain: bool = True,
     fwht_block: int = 0,
+    dual_grid: bool = False,
 ) -> np.ndarray:
     """Exact FP32 dequantizer for bit-planed fused-g64 ``L_5`` weights."""
     if fwht_block not in (0, 32, 64):
         raise ValueError(f"Expected fwht_block in {{0, 32, 64}}, got {fwht_block}")
-    p_int, _, _, _, _, sc_f16, q_signed = unpack_l5_fused_g64(fused, box_bits=box_bits)
-    shift_base = _box_shift_base(box_bits, symmetric)
+    r = _validate_box_bits(box_bits)
+    dg = _validate_dual_grid(r, dual_grid, symmetric=symmetric)
+    p_int, z_tilde, h_bit, _, _, sc_f16, q_signed = unpack_l5_fused_g64(
+        fused, box_bits=r, dual_grid=dg
+    )
     prefix = np.asarray(fused).shape[:-1]
     num_groups = sc_f16.shape[-1]
-
-    y = p_int.astype(np.float64) + shift_base
-    y_pair = y.reshape(*prefix, num_groups, 2, L5_DIM)
     s0 = sc_f16.astype(np.float32).astype(np.float64)
 
     if use_subgain:
@@ -2662,8 +2870,44 @@ def dequantize_l5_fused_g64_np(
     else:
         s1 = s0
 
-    out0 = y_pair[..., 0, :] * s0[..., None]
-    out1 = y_pair[..., 1, :] * s1[..., None]
+    if not dg:
+        shift_base = _box_shift_base(r, symmetric)
+        y = p_int.astype(np.float64) + shift_base
+        y_pair = y.reshape(*prefix, num_groups, 2, L5_DIM)
+        out0 = y_pair[..., 0, :] * s0[..., None]
+        out1 = y_pair[..., 1, :] * s1[..., None]
+    else:
+        modes = extract_l5_dual_grid_modes(fused, box_bits=r)
+        (cz1_0, cz2_0, sh0_0), (cz1_1, cz2_1, sh0_1) = l5_dual_grid_plane_params(r)
+        cz1_tbl = np.array([cz1_0, cz1_1], dtype=np.float64)
+        cz2_tbl = np.array([cz2_0, cz2_1], dtype=np.float64)
+        sh0_tbl = np.array([sh0_0, sh0_1], dtype=np.float64)
+
+        b_bits = (
+            (p_int.astype(np.int32) - h_bit[..., None].astype(np.int32) - 4 * z_tilde.astype(np.int32))
+            // 2
+        ).astype(np.float64)
+        z0_b = (z_tilde & np.uint8(1)).astype(np.float64)
+        z1_b = ((z_tilde >> np.uint8(1)) & np.uint8(1)).astype(np.float64)
+        h_f = h_bit[..., None].astype(np.float64)
+
+        b_p = b_bits.reshape(*prefix, num_groups, 2, L5_DIM)
+        z0_p = z0_b.reshape(*prefix, num_groups, 2, L5_DIM)
+        z1_p = z1_b.reshape(*prefix, num_groups, 2, L5_DIM)
+        h_p = h_f.reshape(*prefix, num_groups, 2, 1)
+
+        cz1 = cz1_tbl[modes][..., None, None]
+        sh0 = sh0_tbl[modes][..., None, None]
+        y_pair = sh0 + h_p + 2.0 * b_p + 4.0 * z0_p + cz1 * z1_p
+        if r == 5:
+            z2_p = (((z_tilde >> np.uint8(2)) & np.uint8(1)).astype(np.float64)).reshape(
+                *prefix, num_groups, 2, L5_DIM
+            )
+            cz2 = cz2_tbl[modes][..., None, None]
+            y_pair = y_pair + cz2 * z2_p
+        out0 = y_pair[..., 0, :] * s0[..., None]
+        out1 = y_pair[..., 1, :] * s1[..., None]
+
     out = np.concatenate([out0, out1], axis=-1).reshape(*prefix, num_groups * L5_GROUP_SIZE)
     if fwht_block == 32:
         out = fwht32_np(out)
@@ -2681,13 +2925,17 @@ def quantize_l5_fused_g64_np(
     fwht_block: int = 0,
     use_subgain: bool = True,
     mode: str = "fast",
+    dual_grid: bool = False,
 ) -> np.ndarray:
     """Pure-NumPy CPU quantizer emitting bit-planed fused-g64 ``L_5`` ``uint32`` weights.
 
     Defaults to the promoted production configuration (``box_bits=4`` at ``3.000 bpw`` exact,
     mandatory 6-bit relative sub-gain ``use_subgain=True``, and Plotkin-Dumer ``mode="fast"``).
+    Pass ``dual_grid=True`` (``box_bits in {4, 5}``, ``symmetric=True``) to enable zero-byte
+    Arm C ``w3[15]`` overlapping-MSB companded dual-grid selection.
     """
     r = _validate_box_bits(box_bits)
+    dg = _validate_dual_grid(r, dual_grid, symmetric=symmetric)
     m_mode = _validate_mode(mode)
     if fwht_block not in (0, 32, 64):
         raise ValueError(f"Expected fwht_block in {{0, 32, 64}}, got {fwht_block}")
@@ -2732,6 +2980,177 @@ def quantize_l5_fused_g64_np(
     wpg = L5_FUSED_WORDS_PER_G64[r]
     if g_tot == 0:
         return np.zeros((*row_prefix, num_groups * wpg), dtype=np.uint32)
+
+    if dg:
+        mode_specs = l5_dual_grid_plane_params(r)
+        best_tot_err = np.full((g_tot,), np.inf, dtype=np.float64)
+        best_z_fin = np.zeros((g_tot, 2, L5_DIM), dtype=np.uint8)
+        best_h_fin = np.zeros((g_tot, 2), dtype=np.uint8)
+        best_m_fin = np.zeros((g_tot, 2), dtype=np.uint8)
+        best_a_fin = np.zeros((g_tot, 2), dtype=np.uint16)
+        best_s0_fin = np.zeros((g_tot,), dtype=np.float16)
+        best_q_fin = np.zeros((g_tot,), dtype=np.int8)
+        best_mode_fin = np.zeros((g_tot,), dtype=np.uint8)
+
+        w0, w1 = wg[:, 0, :], wg[:, 1, :]
+        ww_tot = np.sum(wg * wg, axis=(1, 2))
+        lut_f64 = L5_SUBGAIN_LUT.astype(np.float64)
+
+        if use_subgain:
+            wv = wg.reshape(g_tot * 2, L5_DIM)
+            v_tot = wv.shape[0]
+            v_rms = np.sqrt(np.mean(wv * wv, axis=1, keepdims=True)) + 1e-12
+            wn_v = wv / v_rms
+            v_linf = np.max(np.abs(wn_v), axis=1, keepdims=True) if use_gauge_r5 else None
+        else:
+            g_rms = np.sqrt(np.mean(wg * wg, axis=(1, 2), keepdims=True)) + 1e-12
+            wn_g = wg / g_rms
+            g_linf = np.max(np.abs(wn_g), axis=(1, 2), keepdims=True) if use_gauge_r5 else None
+
+        for mi, (cz1_m, cz2_m, sh0_m) in enumerate(mode_specs):
+            half_span_m = -sh0_m
+            span_ratio = half_span_m / half_span
+
+            if use_subgain:
+                v_scale = (
+                    np.where(v_linf > 1e-6, half_span_m / np.maximum(v_linf, 1e-6), 1.0)
+                    if v_linf is not None
+                    else None
+                )
+                best_v_err = np.full((v_tot,), np.inf, dtype=np.float64)
+                best_y = np.zeros((v_tot, L5_DIM), dtype=np.float64)
+                best_z = np.zeros((v_tot, L5_DIM), dtype=np.uint8)
+                best_h = np.zeros((v_tot,), dtype=np.uint8)
+                best_m = np.zeros((v_tot,), dtype=np.uint8)
+                best_a = np.zeros((v_tot,), dtype=np.uint16)
+                best_s_id = np.zeros((v_tot,), dtype=np.float64)
+
+                for alpha in eff_grid:
+                    scaled_v = (
+                        (wn_v * (v_scale * float(alpha)))
+                        if v_scale is not None
+                        else (wn_v * (float(alpha) * span_ratio))
+                    )
+                    y_v, z_v, h_v, m_v, a_v = _nearest_l5_bounded_warped(
+                        scaled_v,
+                        box_bits=r,
+                        k_level=L5_MAX_LEVEL,
+                        mode=m_mode,
+                        c_z1=cz1_m,
+                        c_z2=cz2_m,
+                    )
+                    den = np.sum(y_v * y_v, axis=1)
+                    s_opt = np.where(den > 1e-12, np.sum(wv * y_v, axis=1) / np.maximum(den, 1e-12), 0.0)
+                    s_f16 = np.clip(s_opt, 0.0, 65504.0).astype(np.float16).astype(np.float64)
+                    err = np.sum((wv - y_v * s_f16[:, None]) ** 2, axis=1)
+                    better = err < best_v_err
+                    if np.any(better):
+                        best_v_err = np.where(better, err, best_v_err)
+                        best_y[better] = y_v[better]
+                        best_z[better] = z_v[better]
+                        best_h[better] = h_v[better]
+                        best_m[better] = m_v[better]
+                        best_a[better] = a_v[better]
+                        best_s_id[better] = s_opt[better]
+
+                y_pair = best_y.reshape(g_tot, 2, L5_DIM)
+                y0, y1 = y_pair[:, 0, :], y_pair[:, 1, :]
+                s_pair = best_s_id.reshape(g_tot, 2)
+                s0_id, s1_id = s_pair[:, 0], s_pair[:, 1]
+                wy0 = np.sum(w0 * y0, axis=1)
+                wy1 = np.sum(w1 * y1, axis=1)
+                yy0 = np.sum(y0 * y0, axis=1)
+                yy1 = np.sum(y1 * y1, axis=1)
+
+                both_pos = (s0_id > 1e-12) & (s1_id > 1e-12)
+                log2_r = np.where(
+                    both_pos,
+                    np.log2(np.maximum(s1_id, 1e-30) / np.maximum(s0_id, 1e-30)),
+                    0.0,
+                )
+                q_c = np.clip(np.rint(log2_r / L5_SUBGAIN_STEP), -32.0, 31.0).astype(np.int32)
+                q_c = np.where((s0_id <= 1e-12) & (s1_id > 1e-12), 31, q_c)
+                q_c = np.where((s0_id > 1e-12) & (s1_id <= 1e-12), -32, q_c)
+
+                mode_err = np.full((g_tot,), np.inf, dtype=np.float64)
+                mode_s0 = np.zeros((g_tot,), dtype=np.float16)
+                mode_q = np.zeros((g_tot,), dtype=np.int8)
+                for cand_q in (
+                    np.clip(q_c - 1, -32, 31),
+                    q_c,
+                    np.clip(q_c + 1, -32, 31),
+                    np.zeros((g_tot,), dtype=np.int32),
+                ):
+                    ratio = lut_f64[cand_q & 0x3F]
+                    num = wy0 + ratio * wy1
+                    den = yy0 + (ratio * ratio) * yy1
+                    s0_opt = np.where(den > 1e-12, num / np.maximum(den, 1e-12), 0.0)
+                    s0_h = np.clip(s0_opt, 0.0, 65504.0).astype(np.float16)
+                    s0_f = s0_h.astype(np.float64)
+                    err = np.maximum(0.0, ww_tot - 2.0 * s0_f * num + (s0_f * s0_f) * den)
+                    better = err < mode_err
+                    if np.any(better):
+                        mode_err = np.where(better, err, mode_err)
+                        mode_s0 = np.where(better, s0_h, mode_s0)
+                        mode_q = np.where(better, cand_q.astype(np.int8), mode_q)
+
+                take = mode_err < best_tot_err
+                if np.any(take):
+                    best_tot_err = np.where(take, mode_err, best_tot_err)
+                    best_z_fin[take] = best_z.reshape(g_tot, 2, L5_DIM)[take]
+                    best_h_fin[take] = best_h.reshape(g_tot, 2)[take]
+                    best_m_fin[take] = best_m.reshape(g_tot, 2)[take]
+                    best_a_fin[take] = best_a.reshape(g_tot, 2)[take]
+                    best_s0_fin[take] = mode_s0[take]
+                    best_q_fin[take] = mode_q[take]
+                    best_mode_fin[take] = np.uint8(mi)
+            else:
+                g_scale = (
+                    np.where(g_linf > 1e-6, half_span_m / np.maximum(g_linf, 1e-6), 1.0)
+                    if g_linf is not None
+                    else None
+                )
+                for alpha in eff_grid:
+                    scaled_g = (
+                        (wn_g * (g_scale * float(alpha)))
+                        if g_scale is not None
+                        else (wn_g * (float(alpha) * span_ratio))
+                    )
+                    y_flat, z_flat, h_flat, m_flat, a_flat = _nearest_l5_bounded_warped(
+                        scaled_g.reshape(-1, L5_DIM),
+                        box_bits=r,
+                        k_level=L5_MAX_LEVEL,
+                        mode=m_mode,
+                        c_z1=cz1_m,
+                        c_z2=cz2_m,
+                    )
+                    yg = y_flat.reshape(g_tot, 2, L5_DIM)
+                    denom = np.sum(yg * yg, axis=(1, 2))
+                    s_opt = np.where(denom > 1e-12, np.sum(wg * yg, axis=(1, 2)) / np.maximum(denom, 1e-12), 0.0)
+                    s_h = np.clip(s_opt, 0.0, 65504.0).astype(np.float16)
+                    xh = yg * s_h.astype(np.float64)[:, None, None]
+                    err = np.sum((wg - xh) ** 2, axis=(1, 2))
+                    take = err < best_tot_err
+                    if np.any(take):
+                        best_tot_err = np.where(take, err, best_tot_err)
+                        best_z_fin[take] = z_flat.reshape(g_tot, 2, L5_DIM)[take]
+                        best_h_fin[take] = h_flat.reshape(g_tot, 2)[take]
+                        best_m_fin[take] = m_flat.reshape(g_tot, 2)[take]
+                        best_a_fin[take] = a_flat.reshape(g_tot, 2)[take]
+                        best_s0_fin[take] = s_h[take]
+                        best_mode_fin[take] = np.uint8(mi)
+
+        return pack_l5_fused_g64(
+            best_z_fin.reshape(*row_prefix, num_vecs, L5_DIM),
+            best_h_fin.reshape(*row_prefix, num_vecs),
+            best_m_fin.reshape(*row_prefix, num_vecs),
+            best_a_fin.reshape(*row_prefix, num_vecs),
+            best_s0_fin.reshape(*row_prefix, num_groups),
+            box_bits=r,
+            subgain_q=best_q_fin.reshape(*row_prefix, num_groups) if use_subgain else None,
+            dual_grid=True,
+            mode_bits=best_mode_fin.reshape(*row_prefix, num_groups),
+        )
 
     if use_subgain:
         wv = wg.reshape(g_tot * 2, L5_DIM)
@@ -2897,6 +3316,8 @@ __all__ = [
     "DEFAULT_L5_ALPHA_GRID_R5",
     "DEFAULT_L5_GAUGE_MULTS_R5",
     "L5_DIM",
+    "L5_DUAL_GRID_MODES",
+    "L5_DUAL_GRID_VALID_BOX_BITS",
     "L5_FUSED_BPW",
     "L5_FUSED_BYTES_PER_G64",
     "L5_FUSED_WORDS_PER_G64",
@@ -2910,11 +3331,13 @@ __all__ = [
     "dequantize_l5_fused_g64_np",
     "dequantize_l5_np",
     "ebch_coset_generators",
+    "extract_l5_dual_grid_modes",
     "fwht32_np",
     "fwht64_np",
     "is_in_l5_int",
     "l5_bits_per_vector",
     "l5_coset_table",
+    "l5_dual_grid_plane_params",
     "l5_effective_bpw",
     "l5_fused_constant_tables",
     "l5_quant_stats",

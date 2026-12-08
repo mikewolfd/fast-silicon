@@ -41,7 +41,11 @@ from .kv_quant import (
     concat_compatible_linears,
     linear_quant_spec_key,
 )
-from .l5_lattice import L5_VALID_BOX_BITS
+from .l5_lattice import (
+    L5_DUAL_GRID_VALID_BOX_BITS,
+    L5_VALID_BOX_BITS,
+    _validate_dual_grid,
+)
 from .l5_metal import (
     DEFAULT_L5_BOX_BITS,
     DEFAULT_L5_DENSE_TILED_MIN_TOKENS,
@@ -139,6 +143,23 @@ def _validate_l5_backend(backend: str) -> str:
     return backend
 
 
+def _validate_l5_dual_grid(
+    box_bits: int,
+    dual_grid: Any,
+    *,
+    symmetric: bool = True,
+    context: str = "",
+) -> bool:
+    if not isinstance(dual_grid, bool):
+        suffix = f" in {context}" if context else ""
+        raise ValueError(f"Expected boolean for dual_grid{suffix}, got {dual_grid!r}")
+    try:
+        return _validate_dual_grid(box_bits, dual_grid, symmetric=symmetric)
+    except ValueError as exc:
+        suffix = f" in {context}" if context else ""
+        raise ValueError(f"{exc}{suffix}") from exc
+
+
 def _validate_l5_rel_filename(rel: Any) -> str:
     if not isinstance(rel, str) or not rel or "\x00" in rel or "\\" in rel:
         raise ValueError(f"Invalid L5 layer safetensors filename: {rel!r}")
@@ -198,6 +219,14 @@ def _validate_projection_spec_entry(
     if "dual_grid" in entry:
         if not isinstance(entry["dual_grid"], bool):
             raise ValueError(f"Expected boolean for dual_grid in {ctx}, got {entry['dual_grid']!r}")
+        if entry["dual_grid"]:
+            if "box_bits" in entry and entry["box_bits"] not in L5_DUAL_GRID_VALID_BOX_BITS:
+                raise ValueError(
+                    f"dual_grid=True requires box_bits in {L5_DUAL_GRID_VALID_BOX_BITS} in {ctx}, "
+                    f"got box_bits={entry['box_bits']}"
+                )
+            if "symmetric" in entry and not entry["symmetric"]:
+                raise ValueError(f"dual_grid=True requires symmetric=True in {ctx}")
     return entry
 
 
@@ -346,9 +375,12 @@ def discover_l5_layer_files(
     rht_seed = _validate_int_not_bool(
         manifest.get("rht_seed", DEFAULT_L5_RHT_SEED), "rht_seed", str(manifest_p)
     )
-    raw_dg = manifest.get("dual_grid", False)
-    if not isinstance(raw_dg, bool):
-        raise ValueError(f"Expected boolean for dual_grid in {manifest_p}, got {raw_dg!r}")
+    raw_dg = _validate_l5_dual_grid(
+        box_bits,
+        manifest.get("dual_grid", False),
+        symmetric=raw_sym,
+        context=str(manifest_p),
+    )
 
     raw_files = manifest.get("layer_files")
     if not isinstance(raw_files, dict) or not raw_files:
@@ -381,9 +413,19 @@ def discover_l5_layer_files(
     proj_specs: dict[str, dict[str, Any]] = {}
     for raw_stem, raw_entry in raw_proj_specs.items():
         norm_stem = _normalize_l5_stem(str(raw_stem))
-        proj_specs[norm_stem] = _validate_projection_spec_entry(
+        validated_entry = _validate_projection_spec_entry(
             norm_stem, raw_entry, str(manifest_p)
         )
+        eff_bits = int(validated_entry.get("box_bits", box_bits))
+        eff_sym = bool(validated_entry.get("symmetric", raw_sym))
+        eff_dg = validated_entry.get("dual_grid", raw_dg)
+        _validate_l5_dual_grid(
+            eff_bits,
+            eff_dg,
+            symmetric=eff_sym,
+            context=f"projection_specs[{norm_stem!r}] ({manifest_p})",
+        )
+        proj_specs[norm_stem] = validated_entry
 
     extra_meta = {
         str(k): v for k, v in manifest.items() if str(k) not in _MANIFEST_KNOWN_KEYS
@@ -510,8 +552,9 @@ def write_l5_manifest(
         raise ValueError(f"Expected boolean for symmetric, got {symmetric!r}")
     if not isinstance(use_subgain, bool):
         raise ValueError(f"Expected boolean for use_subgain, got {use_subgain!r}")
-    if not isinstance(dual_grid, bool):
-        raise ValueError(f"Expected boolean for dual_grid, got {dual_grid!r}")
+    v_dg = _validate_l5_dual_grid(
+        v_bits, dual_grid, symmetric=symmetric, context="write_l5_manifest"
+    )
     if not layer_files:
         raise ValueError("layer_files must be non-empty")
 
@@ -527,7 +570,17 @@ def write_l5_manifest(
     if projection_specs:
         for raw_stem, raw_entry in sorted(projection_specs.items()):
             stem = _normalize_l5_stem(str(raw_stem))
-            norm_proj_specs[stem] = _validate_projection_spec_entry(stem, raw_entry)
+            validated_entry = _validate_projection_spec_entry(stem, raw_entry)
+            eff_bits = int(validated_entry.get("box_bits", v_bits))
+            eff_sym = bool(validated_entry.get("symmetric", symmetric))
+            eff_dg = validated_entry.get("dual_grid", v_dg)
+            _validate_l5_dual_grid(
+                eff_bits,
+                eff_dg,
+                symmetric=eff_sym,
+                context=f"projection_specs[{stem!r}]",
+            )
+            norm_proj_specs[stem] = validated_entry
 
     payload: dict[str, Any] = {
         "format_version": L5_MANIFEST_FORMAT_VERSION,
@@ -538,7 +591,7 @@ def write_l5_manifest(
         "input_transform": v_tf,
         "rht_block_size": v_rbs,
         "rht_seed": v_seed,
-        "dual_grid": dual_grid,
+        "dual_grid": v_dg,
         "layer_files": norm_files,
     }
     if norm_proj_specs:
@@ -602,6 +655,7 @@ def split_l5_q_proj_to_q_gate(
         box_bits=lin.box_bits,
         symmetric=lin.symmetric,
         use_subgain=lin.use_subgain,
+        dual_grid=lin.dual_grid,
         input_transform=lin.input_transform,
         rht_sign_bits=lin.rht_sign_bits,
         rht_seed=lin.rht_seed,
@@ -623,6 +677,7 @@ def l5_linear_spec_key(lin: L5Linear) -> tuple[Any, ...]:
         int(lin.box_bits),
         bool(lin.symmetric),
         bool(lin.use_subgain),
+        bool(lin.dual_grid),
         str(lin.input_transform),
         int(lin.rht_seed) if lin.input_transform == "rht4096" else 0,
         int(lin.rht_block_size) if lin.input_transform == "rht4096" else 0,
@@ -664,6 +719,7 @@ def concat_compatible_l5_linears(mods: Sequence[L5Linear]) -> L5Linear:
         box_bits=first.box_bits,
         symmetric=first.symmetric,
         use_subgain=first.use_subgain,
+        dual_grid=first.dual_grid,
         input_transform=first.input_transform,
         rht_sign_bits=first.rht_sign_bits,
         rht_seed=first.rht_seed,
@@ -823,6 +879,7 @@ def _resolve_effective_spec(
     box_bits: int | None,
     symmetric: bool | None,
     use_subgain: bool | None,
+    dual_grid: bool | None = None,
     input_transform: str | None,
     rht_block_size: int | None,
     rht_seed: int | None,
@@ -845,12 +902,22 @@ def _resolve_effective_spec(
         spec["symmetric"] = bool(symmetric)
     if use_subgain is not None:
         spec["use_subgain"] = bool(use_subgain)
+    if dual_grid is not None:
+        if not isinstance(dual_grid, bool):
+            raise ValueError(f"Expected boolean for dual_grid in {key_prefix}, got {dual_grid!r}")
+        spec["dual_grid"] = dual_grid
     if input_transform is not None:
         spec["input_transform"] = _validate_l5_input_transform(input_transform, key_prefix)
     if rht_block_size is not None:
         spec["rht_block_size"] = _validate_l5_rht_block_size(rht_block_size, key_prefix)
     if rht_seed is not None:
         spec["rht_seed"] = _validate_int_not_bool(rht_seed, "rht_seed", key_prefix)
+    spec["dual_grid"] = _validate_l5_dual_grid(
+        int(spec["box_bits"]),
+        spec.get("dual_grid", False),
+        symmetric=bool(spec["symmetric"]),
+        context=key_prefix,
+    )
     return spec
 
 
@@ -862,6 +929,7 @@ def load_l5_linear(
     box_bits: int | None = None,
     symmetric: bool | None = None,
     use_subgain: bool | None = None,
+    dual_grid: bool | None = None,
     input_transform: str | None = None,
     rht_block_size: int | None = None,
     rht_seed: int | None = None,
@@ -895,6 +963,7 @@ def load_l5_linear(
         box_bits=box_bits,
         symmetric=symmetric,
         use_subgain=use_subgain,
+        dual_grid=dual_grid,
         input_transform=input_transform,
         rht_block_size=rht_block_size,
         rht_seed=rht_seed,
@@ -905,6 +974,7 @@ def load_l5_linear(
         box_bits=int(spec["box_bits"]),
         symmetric=bool(spec["symmetric"]),
         use_subgain=bool(spec["use_subgain"]),
+        dual_grid=bool(spec["dual_grid"]),
         input_transform=str(spec["input_transform"]),
         rht_sign_bits=rht_sb,
         rht_seed=int(spec["rht_seed"]),
@@ -922,6 +992,7 @@ def _build_l5_switch_glu_from_tensors(
     box_bits: int | None = None,
     symmetric: bool | None = None,
     use_subgain: bool | None = None,
+    dual_grid: bool | None = None,
     input_transform: str | None = None,
     rht_block_size: int | None = None,
     rht_seed: int | None = None,
@@ -952,6 +1023,7 @@ def _build_l5_switch_glu_from_tensors(
         box_bits=box_bits,
         symmetric=symmetric,
         use_subgain=use_subgain,
+        dual_grid=dual_grid,
         input_transform=input_transform,
         rht_block_size=rht_block_size,
         rht_seed=rht_seed,
@@ -962,6 +1034,7 @@ def _build_l5_switch_glu_from_tensors(
         box_bits=box_bits,
         symmetric=symmetric,
         use_subgain=use_subgain,
+        dual_grid=dual_grid,
         input_transform=input_transform,
         rht_block_size=rht_block_size,
         rht_seed=rht_seed,
@@ -972,6 +1045,7 @@ def _build_l5_switch_glu_from_tensors(
         box_bits=int(gu_spec["box_bits"]),
         symmetric=bool(gu_spec["symmetric"]),
         use_subgain=bool(gu_spec["use_subgain"]),
+        dual_grid=bool(gu_spec["dual_grid"]),
         input_transform=str(gu_spec["input_transform"]),
         rht_sign_bits=tensors.get(f"{gu_stem}.rht_sign_bits"),
         rht_seed=int(gu_spec["rht_seed"]),
@@ -983,6 +1057,7 @@ def _build_l5_switch_glu_from_tensors(
         box_bits=int(dn_spec["box_bits"]),
         symmetric=bool(dn_spec["symmetric"]),
         use_subgain=bool(dn_spec["use_subgain"]),
+        dual_grid=bool(dn_spec["dual_grid"]),
         input_transform=str(dn_spec["input_transform"]),
         rht_sign_bits=tensors.get(f"{dn_stem}.rht_sign_bits"),
         rht_seed=int(dn_spec["rht_seed"]),
@@ -1007,6 +1082,7 @@ def load_l5_switch_glu_adapter(
     box_bits: int | None = None,
     symmetric: bool | None = None,
     use_subgain: bool | None = None,
+    dual_grid: bool | None = None,
     input_transform: str | None = None,
     rht_block_size: int | None = None,
     rht_seed: int | None = None,
@@ -1024,6 +1100,7 @@ def load_l5_switch_glu_adapter(
             box_bits=box_bits,
             symmetric=symmetric,
             use_subgain=use_subgain,
+            dual_grid=dual_grid,
             input_transform=input_transform,
             rht_block_size=rht_block_size,
             rht_seed=rht_seed,
@@ -1088,6 +1165,7 @@ def _split_bucket_module(
             box_bits=m.box_bits,
             symmetric=m.symmetric,
             use_subgain=m.use_subgain,
+            dual_grid=m.dual_grid,
             input_transform=m.input_transform,
             rht_sign_bits=m.rht_sign_bits,
             rht_seed=m.rht_seed,
@@ -1156,6 +1234,8 @@ def _module_spec_diff(
         diff["symmetric"] = bool(mod.symmetric)
     if bool(mod.use_subgain) != bool(defaults["use_subgain"]):
         diff["use_subgain"] = bool(mod.use_subgain)
+    if bool(mod.dual_grid) != bool(defaults.get("dual_grid", False)):
+        diff["dual_grid"] = bool(mod.dual_grid)
     if str(mod.input_transform) != str(defaults["input_transform"]):
         diff["input_transform"] = str(mod.input_transform)
     if mod.input_transform == "rht4096":
@@ -1196,6 +1276,7 @@ def _quantize_or_reuse_l5_linear(
         encoder_mode=encoder_mode,
         use_subgain=bool(spec["use_subgain"]),
         symmetric=bool(spec["symmetric"]),
+        dual_grid=bool(spec.get("dual_grid", False)),
         rht_seed=int(spec["rht_seed"]),
         rht_block_size=int(spec["rht_block_size"]),
         backend=backend,
@@ -1204,7 +1285,15 @@ def _quantize_or_reuse_l5_linear(
     diff = _module_spec_diff(l5_lin, defaults)
     if override:
         for k, v in override.items():
-            if k not in ("box_bits", "symmetric", "use_subgain", "input_transform", "rht_block_size", "rht_seed"):
+            if k not in (
+                "box_bits",
+                "symmetric",
+                "use_subgain",
+                "dual_grid",
+                "input_transform",
+                "rht_block_size",
+                "rht_seed",
+            ):
                 diff[k] = v
     return l5_lin, diff
 
@@ -1262,6 +1351,7 @@ def _quantize_or_reuse_l5_switch_glu(
         encoder_mode=encoder_mode,
         use_subgain=bool(gu_spec["use_subgain"]),
         symmetric=bool(gu_spec["symmetric"]),
+        dual_grid=bool(gu_spec.get("dual_grid", False)),
         rht_seed=int(gu_spec["rht_seed"]),
         rht_block_size=int(gu_spec["rht_block_size"]),
         backend=backend,
@@ -1276,6 +1366,7 @@ def _quantize_or_reuse_l5_switch_glu(
         encoder_mode=encoder_mode,
         use_subgain=bool(dn_spec["use_subgain"]),
         symmetric=bool(dn_spec["symmetric"]),
+        dual_grid=bool(dn_spec.get("dual_grid", False)),
         rht_seed=int(dn_spec["rht_seed"]),
         rht_block_size=int(dn_spec["rht_block_size"]),
         backend=backend,
@@ -1293,13 +1384,22 @@ def _quantize_or_reuse_l5_switch_glu(
     )
     gu_d = _module_spec_diff(gu_proj, defaults)
     dn_d = _module_spec_diff(dn_proj, defaults)
+    std_spec_keys = (
+        "box_bits",
+        "symmetric",
+        "use_subgain",
+        "dual_grid",
+        "input_transform",
+        "rht_block_size",
+        "rht_seed",
+    )
     if gu_stem in proj_overrides:
         for k, v in proj_overrides[gu_stem].items():
-            if k not in ("box_bits", "symmetric", "use_subgain", "input_transform", "rht_block_size", "rht_seed"):
+            if k not in std_spec_keys:
                 gu_d[k] = v
     if dn_stem in proj_overrides:
         for k, v in proj_overrides[dn_stem].items():
-            if k not in ("box_bits", "symmetric", "use_subgain", "input_transform", "rht_block_size", "rht_seed"):
+            if k not in std_spec_keys:
                 dn_d[k] = v
     if gu_d:
         diffs[gu_stem] = gu_d
@@ -1348,6 +1448,13 @@ def save_l5_model_dir(
     v_tf = _validate_l5_input_transform(input_transform)
     v_rbs = _validate_l5_rht_block_size(rht_block_size)
     v_seed = _validate_int_not_bool(rht_seed, "rht_seed")
+    if not isinstance(symmetric, bool):
+        raise ValueError(f"Expected boolean for symmetric, got {symmetric!r}")
+    if not isinstance(use_subgain, bool):
+        raise ValueError(f"Expected boolean for use_subgain, got {use_subgain!r}")
+    v_dg = _validate_l5_dual_grid(
+        v_bits, dual_grid, symmetric=symmetric, context="save_l5_model_dir"
+    )
     _validate_l5_backend(backend)
 
     l5_root = Path(l5_dir).expanduser().resolve()
@@ -1372,8 +1479,9 @@ def save_l5_model_dir(
 
     defaults: dict[str, Any] = {
         "box_bits": v_bits,
-        "symmetric": bool(symmetric),
-        "use_subgain": bool(use_subgain),
+        "symmetric": symmetric,
+        "use_subgain": use_subgain,
+        "dual_grid": v_dg,
         "input_transform": v_tf,
         "rht_block_size": v_rbs,
         "rht_seed": v_seed,
@@ -1382,7 +1490,17 @@ def save_l5_model_dir(
     if projection_specs:
         for raw_stem, raw_entry in projection_specs.items():
             s = _normalize_l5_stem(str(raw_stem))
-            norm_overrides[s] = _validate_projection_spec_entry(s, raw_entry)
+            validated_entry = _validate_projection_spec_entry(s, raw_entry)
+            eff_bits = int(validated_entry.get("box_bits", v_bits))
+            eff_sym = bool(validated_entry.get("symmetric", symmetric))
+            eff_dg = validated_entry.get("dual_grid", v_dg)
+            _validate_l5_dual_grid(
+                eff_bits,
+                eff_dg,
+                symmetric=eff_sym,
+                context=f"projection_specs[{s!r}]",
+            )
+            norm_overrides[s] = validated_entry
 
     layer_files: dict[int, str] = {}
     recorded_specs: dict[str, dict[str, Any]] = {}

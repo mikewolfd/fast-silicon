@@ -178,6 +178,17 @@ def test_l5_manifest_validation_and_path_traversal_guards(tmp_path: Path) -> Non
     with pytest.raises(ValueError, match="box_bits"):
         discover_l5_layer_files(d)
 
+    # Fail-closed check: dual_grid=True is forbidden for box_bits=3 (ABI locked to R4/R5)
+    with pytest.raises(ValueError, match="dual_grid"):
+        write_l5_manifest(
+            d,
+            kind="dense",
+            layer_files={0: rel},
+            box_bits=4,
+            dual_grid=True,
+            projection_specs={"layers.0.mlp.down_proj": {"box_bits": 3, "dual_grid": True}},
+        )
+
     # Forward-compatible manifest with per-projection LDLQ32 / dual-grid / 3-tier fields
     write_l5_manifest(
         d,
@@ -196,7 +207,7 @@ def test_l5_manifest_validation_and_path_traversal_guards(tmp_path: Path) -> Non
                 "input_transform": "rht4096",
                 "rht_seed": 2026,
                 "rht_block_size": 1024,
-                "dual_grid": True,
+                "dual_grid": False,
                 "dual_grid_flags": 0x1,
                 "packer": "ldlq32_b2_4x2",
                 "hessian_damping": 0.10,
@@ -216,13 +227,14 @@ def test_l5_manifest_validation_and_path_traversal_guards(tmp_path: Path) -> Non
     assert ov["input_transform"] == "rht4096"
     assert ov["rht_seed"] == 2026
     assert ov["rht_block_size"] == 1024
-    assert ov["dual_grid"] is True
+    assert ov["dual_grid"] is False
     assert ov["dual_grid_flags"] == 0x1
     assert ov["packer"] == "ldlq32_b2_4x2"
     assert ov["hessian_damping"] == pytest.approx(0.10)
 
     default_spec = loaded.resolve_projection_spec("layers.0.mlp.gate_proj")
     assert default_spec["box_bits"] == 4
+    assert default_spec["dual_grid"] is True
     assert default_spec["input_transform"] == "fwht64"
 
     # Zero-byte header discovery

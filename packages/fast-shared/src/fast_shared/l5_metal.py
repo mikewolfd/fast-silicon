@@ -52,6 +52,8 @@ from .l5_lattice import (
     DEFAULT_L5_ALPHA_GRID_R5,
     DEFAULT_L5_GAUGE_MULTS_R5,
     L5_DIM,
+    L5_DUAL_GRID_MODES,
+    L5_DUAL_GRID_VALID_BOX_BITS,
     L5_FUSED_BPW,
     L5_FUSED_BYTES_PER_G64,
     L5_FUSED_WORDS_PER_G64,
@@ -59,8 +61,10 @@ from .l5_lattice import (
     L5_MAX_LEVEL,
     L5_SUBGAIN_LUT,
     L5_VALID_BOX_BITS,
+    _validate_dual_grid,
     dequantize_l5_fused_g64_np,
     l5_coset_table,
+    l5_dual_grid_plane_params,
     l5_fused_constant_tables,
     quantize_l5_fused_g64_np,
     rm25_generator_matrix,
@@ -99,13 +103,13 @@ _MMA_HEADER_CACHE: str | None = None
 _ENC_HEADER_CACHE: str | None = None
 
 _RHT_KERNELS: dict[tuple[int, str, str, bool], Any] = {}
-_ENC_KERNELS: dict[tuple[str, int, bool, bool, int], Any] = {}
-_BSEP_KERNELS: dict[tuple[int, int, int, int, bool, bool], Any] = {}
-_BSEP_MT_KERNELS: dict[tuple[int, int, int, int, int, bool, bool], Any] = {}
-_SPARSE_GRP_KERNELS: dict[tuple[int, int, int, int, bool, bool, bool], Any] = {}
+_ENC_KERNELS: dict[tuple[Any, ...], Any] = {}
+_BSEP_KERNELS: dict[tuple[Any, ...], Any] = {}
+_BSEP_MT_KERNELS: dict[tuple[Any, ...], Any] = {}
+_SPARSE_GRP_KERNELS: dict[tuple[Any, ...], Any] = {}
 _NAX_MPP_KERNELS: dict[tuple[Any, ...], Any] = {}
 _NAX_TILE_KERNELS: dict[tuple[Any, ...], Any] = {}
-_MMA_KERNELS: dict[tuple[str, int, int, int, bool, bool, str, bool], Any] = {}
+_MMA_KERNELS: dict[tuple[Any, ...], Any] = {}
 
 
 def _metal_active() -> bool:
@@ -199,6 +203,23 @@ def _mpp_type_name(dtype: mx.Dtype) -> str:
 def _shift_constants(box_bits: int, symmetric: bool) -> tuple[float, float]:
     s0 = -0.5 * float((1 << box_bits) - 1) if symmetric else 0.0
     return s0, s0 + 1.0
+
+
+def _dual_grid_metal_consts(box_bits: int, dual_grid: bool, symmetric: bool) -> str:
+    """Emit MSL `constexpr` shift / companding constants for standard or Arm C dual-grid kernels."""
+    if not dual_grid:
+        shift0, shift1 = _shift_constants(box_bits, symmetric)
+        return (
+            f"    constexpr float SHIFT0 = {shift0:.6f}f;\n"
+            f"    constexpr float SHIFT1 = {shift1:.6f}f;"
+        )
+    (cz1_0, cz2_0, sh0_0), (cz1_1, cz2_1, sh0_1) = l5_dual_grid_plane_params(box_bits)
+    return (
+        f"    constexpr float M0_CZ1 = {cz1_0:.7f}f, M1_CZ1 = {cz1_1:.7f}f;\n"
+        f"    constexpr float M0_CZ2 = {cz2_0:.7f}f, M1_CZ2 = {cz2_1:.7f}f;\n"
+        f"    constexpr float M0_SH0 = {sh0_0:.7f}f, M1_SH0 = {sh0_1:.7f}f;\n"
+        f"    (void)M0_CZ1; (void)M1_CZ1; (void)M0_CZ2; (void)M1_CZ2; (void)M0_SH0; (void)M1_SH0;"
+    )
 
 
 def _default_alpha_grid(box_bits: int) -> tuple[float, ...]:
@@ -1189,9 +1210,10 @@ _ENC_A2_EXACT_F16_BODY = r"""
 """
 
 
-def _emit_cvp_32d_block(body_code: str) -> str:
+def _emit_cvp_32d_block(body_code: str, *, warped: bool = False) -> str:
     """Emit the inner 32D bounded L_5 CVP search for scalar per-lane ``v_my``."""
-    return f"""
+    if not warped:
+        return f"""
         uchar z0_h[2], z1_h[2];
         char s0_h[2], s1_h[2];
         float best_err = INFINITY;
@@ -1260,6 +1282,89 @@ def _emit_cvp_32d_block(body_code: str) -> str:
         }}
         float cur_y = float(int(wh) + 2 * int(my_b) + 4 * my_z) + shift_base;
 """
+    return f"""
+        uchar z0_h[2], z1_h[2], z0_alt_h[2], z1_alt_h[2];
+        float best_err = INFINITY;
+        uint best_h = 0u;
+        uint best_cmask = 0u;
+        int best_fidx = -1;
+
+        for (uint h = 0u; h < 2u; ++h) {{
+            float y = v_my - float(h);
+            float e0_ev = INFINITY, e0_od = INFINITY;
+            uchar z0_ev = 0u, z0_od = 1u;
+            float e1_ev = INFINITY, e1_od = INFINITY;
+            uchar z1_ev = 0u, z1_od = 1u;
+
+            for (uint z = 0u; z <= z_max_u; ++z) {{
+                float vz = float(z & 1u) * 4.0f
+                         + float((z >> 1u) & 1u) * m_cz1
+                         + float((z >> 2u) & 1u) * m_cz2;
+                float r0 = vz - y;
+                float e0 = r0 * r0;
+                float r1 = (vz + 2.0f) - y;
+                float e1 = r1 * r1;
+                if ((z & 1u) == 0u) {{
+                    if (e0 < e0_ev) {{ e0_ev = e0; z0_ev = uchar(z); }}
+                    if (e1 < e1_ev) {{ e1_ev = e1; z1_ev = uchar(z); }}
+                }} else {{
+                    if (e0 < e0_od) {{ e0_od = e0; z0_od = uchar(z); }}
+                    if (e1 < e1_od) {{ e1_od = e1; z1_od = uchar(z); }}
+                }}
+            }}
+
+            float e0_my, d0_my, e1_my, d1_my;
+            uchar z0i, z1i;
+            if (e0_ev <= e0_od) {{
+                e0_my = e0_ev; z0i = z0_ev; d0_my = e0_od - e0_ev; z0_alt_h[h] = z0_od;
+            }} else {{
+                e0_my = e0_od; z0i = z0_od; d0_my = e0_ev - e0_od; z0_alt_h[h] = z0_ev;
+            }}
+            if (e1_ev <= e1_od) {{
+                e1_my = e1_ev; z1i = z1_ev; d1_my = e1_od - e1_ev; z1_alt_h[h] = z1_od;
+            }} else {{
+                e1_my = e1_od; z1i = z1_od; d1_my = e1_ev - e1_od; z1_alt_h[h] = z1_ev;
+            }}
+            z0_h[h] = z0i;
+            z1_h[h] = z1i;
+
+            tg_diff[sg][lane] = 0.5f * (e1_my - e0_my);
+            tg_e0[sg][lane] = e0_my;
+            tg_e1[sg][lane] = e1_my;
+            tg_d0[sg][lane] = d0_my;
+            tg_d1[sg][lane] = d1_my;
+
+            float base = simd_sum(0.5f * (e0_my + e1_my));
+            float d_lo = simd_min(min(d0_my, d1_my));
+            uint p0_mask = simd_or((z0i & 1u) ? (1u << lane) : 0u);
+            uint p1_mask = simd_or((z1i & 1u) ? (1u << lane) : 0u);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            uint dp_mask = p0_mask ^ p1_mask;
+            uint mu = dp_mask ^ um;
+            uint pi_m = ((popcount(p0_mask) ^ pm_bit ^ popcount(um & dp_mask)) & 1u);
+{body_code}
+        }}
+
+        float g_min_err = simd_min(best_err);
+        uint win_mask = simd_or((best_err == g_min_err) ? (1u << lane) : 0u);
+        uint win_lane = ctz(win_mask);
+        uint wh = simd_shuffle(best_h, win_lane);
+        uint wcm = simd_shuffle(best_cmask, win_lane);
+        int wfidx = simd_shuffle(best_fidx, win_lane);
+
+        uint wbm = wcm ^ U_MASKS[win_lane];
+        uint my_b = (wbm >> lane) & 1u;
+        uchar my_zu = my_b ? z1_h[wh] : z0_h[wh];
+        if (int(lane) == wfidx) {{
+            my_zu = my_b ? z1_alt_h[wh] : z0_alt_h[wh];
+        }}
+        int my_z = int(my_zu);
+        float cur_y = m_sh0 + float(wh) + 2.0f * float(my_b)
+                    + 4.0f * float(my_z & 1)
+                    + m_cz1 * float((my_z >> 1) & 1)
+                    + m_cz2 * float((my_z >> 2) & 1);
+"""
 
 
 def _get_l5_fused_enc_kernel(
@@ -1270,18 +1375,207 @@ def _get_l5_fused_enc_kernel(
     use_subgain: bool,
     num_sg: int = 4,
     gauge_adaptive: bool = False,
+    dual_grid: bool = False,
 ) -> Any:
-    key = (encoder_mode, box_bits, apply_fwht64, use_subgain, num_sg, gauge_adaptive)
+    key = (encoder_mode, box_bits, apply_fwht64, use_subgain, num_sg, gauge_adaptive, dual_grid)
     kern = _ENC_KERNELS.get(key)
     if kern is not None:
         return kern
 
     body = _ENC_B2_4X2_BODY if encoder_mode == "fast" else _ENC_A2_EXACT_F16_BODY
-    cvp_blk = _emit_cvp_32d_block(body)
+    cvp_blk = _emit_cvp_32d_block(body, warped=dual_grid)
     wpg = L5_FUSED_WORDS_PER_G64[box_bits]
     fwht_stmt = "fwht64_simd_inreg(w0, w1, lane);" if apply_fwht64 else ""
 
-    if use_subgain:
+    if dual_grid:
+        (cz1_0, cz2_0, sh0_0), (cz1_1, cz2_1, sh0_1) = l5_dual_grid_plane_params(box_bits)
+        std_half_span = 0.5 * float((1 << box_bits) - 1)
+        sr0 = (-sh0_0) / std_half_span
+        sr1 = (-sh0_1) / std_half_span
+        dg_consts = f"""
+    constexpr float M0_CZ1 = {cz1_0:.7f}f, M1_CZ1 = {cz1_1:.7f}f;
+    constexpr float M0_CZ2 = {cz2_0:.7f}f, M1_CZ2 = {cz2_1:.7f}f;
+    constexpr float M0_SH0 = {sh0_0:.7f}f, M1_SH0 = {sh0_1:.7f}f;
+    constexpr float M0_SR = {sr0:.9f}f, M1_SR = {sr1:.9f}f;
+    (void)M0_SR; (void)M1_SR;
+"""
+        if use_subgain:
+            search_blk = f"""
+{dg_consts}
+    float best_g_err = INFINITY;
+    uchar win_z[2] = {{ 0u, 0u }};
+    uint win_h[2] = {{ 0u, 0u }};
+    uint win_m[2] = {{ 0u, 0u }};
+    uint win_a[2] = {{ 0u, 0u }};
+    half win_s0 = half(0.0h);
+    uint win_qu = 0u;
+    uint win_mode = 0u;
+
+    for (uint mi = 0u; mi < 2u; ++mi) {{
+        float m_cz1 = (mi == 0u) ? M0_CZ1 : M1_CZ1;
+        float m_cz2 = (mi == 0u) ? M0_CZ2 : M1_CZ2;
+        float m_sh0 = (mi == 0u) ? M0_SH0 : M1_SH0;
+        float m_sr  = (mi == 0u) ? M0_SR  : M1_SR;
+        (void)m_sr;
+
+        uchar mz[2];
+        uint mh[2], mm[2], ma[2];
+        float mwy[2], myy[2], msid[2];
+
+        for (uint vi = 0u; vi < 2u; ++vi) {{
+            float wv = (vi == 0u) ? w0 : w1;
+            float v_ss = simd_sum(wv * wv);
+            float v_rms = metal::sqrt(v_ss * (1.0f / 32.0f)) + 1e-12f;
+            float wn = wv / v_rms;
+            {"float v_linf = simd_max(metal::fabs(wn)); float a_scale = (v_linf > 1e-6f) ? ((-m_sh0) / v_linf) : 1.0f;" if gauge_adaptive else ""}
+
+            float best_v_err = INFINITY;
+            uchar bz = 0u;
+            uint bh = 0u, bm = 0u, bcm = 0u;
+            float bwy = 0.0f, byy = 0.0f, bsid = 0.0f;
+
+            for (uint ai = 0u; ai < n_alphas; ++ai) {{
+                float alpha = {"alphas[ai] * a_scale" if gauge_adaptive else "alphas[ai] * m_sr"};
+                float v_my = wn * alpha - m_sh0;
+{cvp_blk}
+                float wy = simd_sum(wv * cur_y);
+                float yy = simd_sum(cur_y * cur_y);
+                float s_opt = (yy > 1e-12f) ? (wy / yy) : 0.0f;
+                float s_h = float(half(clamp(s_opt, 0.0f, 65504.0f)));
+                float diff_v = wv - s_h * cur_y;
+                float err_v = simd_sum(diff_v * diff_v);
+                if (err_v < best_v_err) {{
+                    best_v_err = err_v;
+                    bz = uchar(my_z);
+                    bh = wh;
+                    bm = win_lane;
+                    bcm = wcm;
+                    bwy = wy;
+                    byy = yy;
+                    bsid = s_opt;
+                }}
+            }}
+            mz[vi] = bz;
+            mh[vi] = bh;
+            mm[vi] = bm;
+            ma[vi] = (lane == 0u) ? c_mask_to_rm_msg(bcm) : 0u;
+            mwy[vi] = bwy;
+            myy[vi] = byy;
+            msid[vi] = bsid;
+        }}
+
+        float mode_err = INFINITY;
+        half mode_s0 = half(0.0h);
+        uint mode_qu = 0u;
+        if (lane == 0u) {{
+            int qc_base = 0;
+            if (msid[0] > 1e-12f && msid[1] > 1e-12f) {{
+                float lr = metal::log2(msid[1] / msid[0]);
+                qc_base = clamp(int(metal::rint(lr * 16.0f)), -32, 31);
+            }} else if (msid[0] <= 1e-12f && msid[1] > 1e-12f) {{
+                qc_base = 31;
+            }} else if (msid[0] > 1e-12f && msid[1] <= 1e-12f) {{
+                qc_base = -32;
+            }}
+            int cands[4] = {{
+                clamp(qc_base - 1, -32, 31),
+                qc_base,
+                clamp(qc_base + 1, -32, 31),
+                0
+            }};
+            for (uint ci = 0u; ci < 4u; ++ci) {{
+                uint qu = uint(cands[ci] & 63);
+                float r = SUBGAIN_LUT[qu];
+                float num = mwy[0] + r * mwy[1];
+                float den = myy[0] + (r * r) * myy[1];
+                float s0_opt = (den > 1e-12f) ? (num / den) : 0.0f;
+                half s0_h = half(clamp(s0_opt, 0.0f, 65504.0f));
+                float s0_f = float(s0_h);
+                float err_g = max(0.0f, ww_tot - 2.0f * s0_f * num + (s0_f * s0_f) * den);
+                if (err_g < mode_err) {{
+                    mode_err = err_g;
+                    mode_s0 = s0_h;
+                    mode_qu = qu;
+                }}
+            }}
+        }}
+        float mode_err_all = simd_broadcast(mode_err, 0u);
+        if (mode_err_all < best_g_err) {{
+            best_g_err = mode_err_all;
+            win_z[0] = mz[0]; win_z[1] = mz[1];
+            win_h[0] = mh[0]; win_h[1] = mh[1];
+            win_m[0] = mm[0]; win_m[1] = mm[1];
+            win_a[0] = ma[0]; win_a[1] = ma[1];
+            win_s0 = mode_s0;
+            win_qu = mode_qu;
+            win_mode = mi;
+        }}
+    }}
+"""
+        else:
+            search_blk = f"""
+{dg_consts}
+    float g_rms = metal::sqrt(ww_tot * (1.0f / 64.0f)) + 1e-12f;
+    float wn0 = w0 / g_rms;
+    float wn1 = w1 / g_rms;
+    {"float g_linf = simd_max(metal::max(metal::fabs(wn0), metal::fabs(wn1)));" if gauge_adaptive else ""}
+
+    float best_g_err = INFINITY;
+    uchar win_z[2] = {{ 0u, 0u }};
+    uint win_h[2] = {{ 0u, 0u }};
+    uint win_m[2] = {{ 0u, 0u }};
+    uint win_cm[2] = {{ 0u, 0u }};
+    half win_s0 = half(0.0h);
+    uint win_qu = 0u;
+    uint win_mode = 0u;
+
+    for (uint mi = 0u; mi < 2u; ++mi) {{
+        float m_cz1 = (mi == 0u) ? M0_CZ1 : M1_CZ1;
+        float m_cz2 = (mi == 0u) ? M0_CZ2 : M1_CZ2;
+        float m_sh0 = (mi == 0u) ? M0_SH0 : M1_SH0;
+        float m_sr  = (mi == 0u) ? M0_SR  : M1_SR;
+        (void)m_sr;
+        {"float a_scale = (g_linf > 1e-6f) ? ((-m_sh0) / g_linf) : 1.0f;" if gauge_adaptive else ""}
+
+        for (uint ai = 0u; ai < n_alphas; ++ai) {{
+            float alpha = {"alphas[ai] * a_scale" if gauge_adaptive else "alphas[ai] * m_sr"};
+            uchar cz[2];
+            uint ch[2], cm[2], ccm[2];
+            float cy[2];
+
+            for (uint vi = 0u; vi < 2u; ++vi) {{
+                float v_my = ((vi == 0u) ? wn0 : wn1) * alpha - m_sh0;
+{cvp_blk}
+                cz[vi] = uchar(my_z);
+                ch[vi] = wh;
+                cm[vi] = win_lane;
+                ccm[vi] = wcm;
+                cy[vi] = cur_y;
+            }}
+            float num = simd_sum(w0 * cy[0] + w1 * cy[1]);
+            float den = simd_sum(cy[0] * cy[0] + cy[1] * cy[1]);
+            float s_opt = (den > 1e-12f) ? (num / den) : 0.0f;
+            half s_f16 = half(clamp(s_opt, 0.0f, 65504.0f));
+            float sf = float(s_f16);
+            float d0e = w0 - sf * cy[0];
+            float d1e = w1 - sf * cy[1];
+            float g_err = simd_sum(d0e * d0e + d1e * d1e);
+            if (g_err < best_g_err) {{
+                best_g_err = g_err;
+                win_z[0] = cz[0]; win_z[1] = cz[1];
+                win_h[0] = ch[0]; win_h[1] = ch[1];
+                win_m[0] = cm[0]; win_m[1] = cm[1];
+                win_cm[0] = ccm[0]; win_cm[1] = ccm[1];
+                win_s0 = s_f16;
+                win_mode = mi;
+            }}
+        }}
+    }}
+    uint win_a[2];
+    win_a[0] = (lane == 0u) ? c_mask_to_rm_msg(win_cm[0]) : 0u;
+    win_a[1] = (lane == 0u) ? c_mask_to_rm_msg(win_cm[1]) : 0u;
+"""
+    elif use_subgain:
         search_blk = f"""
     uchar win_z[2];
     uint win_h[2], win_m[2], win_a[2];
@@ -1443,6 +1737,11 @@ def _get_l5_fused_enc_kernel(
         out_fused[off + 7u] = z1_msb;
 """
 
+    w3_s0_expr = (
+        "((uint(as_type<ushort>(win_s0)) & 0x7FFFu) | ((win_mode & 1u) << 15u))"
+        if dual_grid
+        else "uint(as_type<ushort>(win_s0))"
+    )
     src = f"""
     constexpr uint NUM_SG = {num_sg}u;
     threadgroup float tg_diff[NUM_SG][32];
@@ -1452,9 +1751,11 @@ def _get_l5_fused_enc_kernel(
     threadgroup float tg_d1[NUM_SG][32];
 
     uint n_groups = params[0];
-    float z_hi = float(params[1]);
+    uint z_max_u = params[1];
+    float z_hi = float(z_max_u);
     float shift_base = as_type<float>(params[2]);
     uint n_alphas = params[3];
+    (void)z_max_u; (void)z_hi; (void)shift_base;
 
     uint tid = thread_position_in_grid.x;
     uint g = tid >> 5u;
@@ -1480,7 +1781,7 @@ def _get_l5_fused_enc_kernel(
         uint w0_o = z0_lsb_31 | ((win_h[0] & 1u) << 31u);
         uint w1_o = z1_lsb_31 | ((win_h[1] & 1u) << 31u);
         uint w2_o = (win_a[0] & 0xFFFFu) | ((win_a[1] & 0xFFFFu) << 16u);
-        uint w3_o = uint(as_type<ushort>(win_s0))
+        uint w3_o = {w3_s0_expr}
                   | ((win_m[0] & 31u) << 16u)
                   | ((win_m[1] & 31u) << 21u)
                   | ((win_qu & 63u) << 26u);
@@ -1494,7 +1795,10 @@ def _get_l5_fused_enc_kernel(
         stats[(size_t)g * 2u + 1u] = best_g_err;
     }}
 """
-    tag = f"l5_enc_{encoder_mode}_r{box_bits}_fwht{int(apply_fwht64)}_sub{int(use_subgain)}_sg{num_sg}_ga{int(gauge_adaptive)}"
+    tag = (
+        f"l5_enc_{encoder_mode}_r{box_bits}_fwht{int(apply_fwht64)}"
+        f"_sub{int(use_subgain)}_sg{num_sg}_ga{int(gauge_adaptive)}_dg{int(dual_grid)}"
+    )
     kern = mx.fast.metal_kernel(
         name=tag,
         input_names=["w_in", "alphas", "params"],
@@ -1532,6 +1836,7 @@ def _quantize_l5_gpu_chunk(
     symmetric: bool,
     alpha_grid: tuple[float, ...],
     gauge_adaptive: bool = False,
+    dual_grid: bool = False,
     return_stats: bool,
 ) -> tuple[mx.array, float, float, float, float]:
     n_rows, k_dim = int(w_2d.shape[0]), int(w_2d.shape[1])
@@ -1573,6 +1878,7 @@ def _quantize_l5_gpu_chunk(
         use_subgain=use_subgain,
         num_sg=num_sg,
         gauge_adaptive=gauge_adaptive,
+        dual_grid=dual_grid,
     )
     out_fused, stats = kern(  # guard: allow-fp32
         inputs=[w_in.reshape(total_groups, L5_GROUP_SIZE), alphas_mx, params_mx],
@@ -1605,6 +1911,7 @@ def quantize_l5_layer_weights(
     rht_block_size: int = DEFAULT_L5_RHT_BLOCK_SIZE,
     use_subgain: bool = True,
     symmetric: bool = True,
+    dual_grid: bool = False,
     alpha_grid: tuple[float, ...] | None = None,
     chunk_rows: int = 8192,
     return_stats: bool = False,
@@ -1618,6 +1925,7 @@ def quantize_l5_layer_weights(
       - ``input_transform="fwht64"`` (opt into ``"rht4096"`` on correlated ``o_proj``/``gdn.out`` layers).
     """
     r = _validate_box_bits(box_bits)
+    dg = _validate_dual_grid(r, dual_grid, symmetric=symmetric)
     enc_mode = _validate_encoder_mode(encoder_mode)
     in_tf = _validate_input_transform(input_transform)
 
@@ -1668,6 +1976,7 @@ def quantize_l5_layer_weights(
                 symmetric=symmetric,
                 alpha_grid=eff_grid,
                 gauge_adaptive=use_gauge_r5,
+                dual_grid=dg,
                 return_stats=return_stats,
             )
             fused = fused_2d.reshape(out_shape)
@@ -1691,6 +2000,7 @@ def quantize_l5_layer_weights(
                     symmetric=symmetric,
                     alpha_grid=eff_grid,
                     gauge_adaptive=use_gauge_r5,
+                    dual_grid=dg,
                     return_stats=return_stats,
                 )
                 parts.append(f_p)
@@ -1743,6 +2053,7 @@ def quantize_l5_layer_weights(
         fwht_block=0,
         use_subgain=use_subgain,
         mode=enc_mode,
+        dual_grid=dg,
     )
     fused_mx = mx.array(fused_np, dtype=mx.uint32).reshape(out_shape)
     mx.eval(fused_mx)  # guard: allow-eval
@@ -1751,7 +2062,7 @@ def quantize_l5_layer_weights(
         return fused_mx
 
     deq = dequantize_l5_fused_g64_np(
-        fused_np, box_bits=r, symmetric=symmetric, use_subgain=use_subgain
+        fused_np, box_bits=r, symmetric=symmetric, use_subgain=use_subgain, dual_grid=dg
     )
     sig_val = float(np.sum(w_np.astype(np.float64) ** 2))
     err_val = float(np.sum((w_np.astype(np.float64) - deq.astype(np.float64)) ** 2))
@@ -1843,7 +2154,13 @@ def _emit_reduce_klanes(k_lanes: int, rn: int, prefix: str = "acc") -> str:
     return "\n".join(lines)
 
 
-def _emit_b_sep_half(box_bits: int, half_idx: int, rn: int, use_subgain: bool) -> str:
+def _emit_b_sep_half(
+    box_bits: int,
+    half_idx: int,
+    rn: int,
+    use_subgain: bool,
+    dual_grid: bool = False,
+) -> str:
     lines = [f"        {{ // half {half_idx}"]
     for r in range(rn):
         w0 = f"w{half_idx}_{r}"
@@ -1878,11 +2195,31 @@ def _emit_b_sep_half(box_bits: int, half_idx: int, rn: int, use_subgain: bool) -
 
     for r in range(rn):
         h_var = f"(w{half_idx}_{r} >> 31)"
-        lines.append(f"            float dv_{r} = fma({h_var} ? SHIFT1 : SHIFT0, xsum, fma(2.0f, db_{r}, 4.0f * dz0_{r}));")
-        if box_bits == 4:
-            lines.append(f"            dv_{r} = fma(8.0f, dz1_{r}, dv_{r});")
-        elif box_bits == 5:
-            lines.append(f"            dv_{r} = fma(8.0f, dz1_{r}, fma(16.0f, dz2_{r}, dv_{r}));")
+        if dual_grid:
+            if box_bits == 4:
+                lines.append(
+                    f"            float dv_{r} = fma({h_var} ? -2.5f : -3.5f, xsum, "
+                    f"fma(2.0f, db_{r}, 4.0f * dz0_{r}));"
+                )
+                lines.append(
+                    f"            dv_{r} = fma((w3_{r} & 0x8000u) ? M1_CZ1 : M0_CZ1, "
+                    f"fma(-0.5f, xsum, dz1_{r}), dv_{r});"
+                )
+            elif box_bits == 5:
+                lines.append(
+                    f"            float dv_{r} = fma({h_var} ? -6.5f : -7.5f, xsum, "
+                    f"fma(2.0f, db_{r}, 4.0f * dz0_{r}));"
+                )
+                lines.append(
+                    f"            dv_{r} = fma(8.0f, dz1_{r}, "
+                    f"fma((w3_{r} & 0x8000u) ? M1_CZ2 : M0_CZ2, fma(-0.5f, xsum, dz2_{r}), dv_{r}));"
+                )
+        else:
+            lines.append(f"            float dv_{r} = fma({h_var} ? SHIFT1 : SHIFT0, xsum, fma(2.0f, db_{r}, 4.0f * dz0_{r}));")
+            if box_bits == 4:
+                lines.append(f"            dv_{r} = fma(8.0f, dz1_{r}, dv_{r});")
+            elif box_bits == 5:
+                lines.append(f"            dv_{r} = fma(8.0f, dz1_{r}, fma(16.0f, dz2_{r}, dv_{r}));")
         if half_idx == 0 or not use_subgain:
             lines.append(f"            acc{r} = fma(dv_{r}, sc_{r}, acc{r});")
         else:
@@ -1908,8 +2245,9 @@ def _get_l5_b_sep_kernel(
     tg_simds: int,
     symmetric: bool,
     use_subgain: bool,
+    dual_grid: bool = False,
 ) -> Any:
-    key = (box_bits, k_lanes, rn, tg_simds, symmetric, use_subgain)
+    key = (box_bits, k_lanes, rn, tg_simds, symmetric, use_subgain, dual_grid)
     kern = _BSEP_KERNELS.get(key)
     if kern is not None:
         return kern
@@ -1917,7 +2255,7 @@ def _get_l5_b_sep_kernel(
     subs_per_simd = 32 // k_lanes
     k_lanes_shift = int(math.log2(k_lanes))
     wpg = L5_FUSED_WORDS_PER_G64[box_bits]
-    shift0, shift1 = _shift_constants(box_bits, symmetric)
+    shift_consts = _dual_grid_metal_consts(box_bits, dual_grid, symmetric)
 
     row_decls = "\n".join(f"    uint r{r}_idx = min(row0 + {r}u, N - 1u);" for r in range(rn))
     acc_decls = "    float " + ", ".join(f"acc{r} = 0.0f" for r in range(rn)) + ";"
@@ -1925,8 +2263,9 @@ def _get_l5_b_sep_kernel(
         _emit_load_g64(box_bits, r, f"w_exp + ((size_t)r{r}_idx * num_groups + g_clamped) * {wpg}u")
         for r in range(rn)
     )
+    sc_mask = " & 0x7FFFu" if dual_grid else ""
     sc_decls = "\n".join(
-        f"        float sc_{r} = float(as_type<half>(ushort(w3_{r}))) * g_mask;"
+        f"        float sc_{r} = float(as_type<half>(ushort(w3_{r}{sc_mask}))) * g_mask;"
         for r in range(rn)
     )
     reduce_code = _emit_reduce_klanes(k_lanes, rn)
@@ -1939,8 +2278,7 @@ def _get_l5_b_sep_kernel(
     constexpr uint K_LANES = {k_lanes}u;
     constexpr uint SUBS_PER_SIMD = {subs_per_simd}u;
     constexpr uint RN = {rn}u;
-    constexpr float SHIFT0 = {shift0:.6f}f;
-    constexpr float SHIFT1 = {shift1:.6f}f;
+{shift_consts}
 
     uint N = params[0];
     uint K = params[1];
@@ -1976,8 +2314,8 @@ def _get_l5_b_sep_kernel(
         const device T* x_grp = x_ptr + (size_t)g_clamped * 64u;
 {load_lines}
 {sc_decls}
-{_emit_b_sep_half(box_bits, 0, rn, use_subgain)}
-{_emit_b_sep_half(box_bits, 1, rn, use_subgain)}
+{_emit_b_sep_half(box_bits, 0, rn, use_subgain, dual_grid)}
+{_emit_b_sep_half(box_bits, 1, rn, use_subgain, dual_grid)}
     }}
 
 {reduce_code}
@@ -1987,7 +2325,10 @@ def _get_l5_b_sep_kernel(
 {store_lines}
     }}
 """
-    tag = f"l5_bsep_r{box_bits}_kl{k_lanes}_rn{rn}_sg{tg_simds}_sym{int(symmetric)}_sub{int(use_subgain)}"
+    tag = (
+        f"l5_bsep_r{box_bits}_kl{k_lanes}_rn{rn}_sg{tg_simds}"
+        f"_sym{int(symmetric)}_sub{int(use_subgain)}_dg{int(dual_grid)}"
+    )
     kern = mx.fast.metal_kernel(
         name=tag,
         input_names=["x", "fused", "lhs_indices", "rhs_indices", "params"],
@@ -2009,9 +2350,10 @@ def _get_l5_b_sep_mt_kernel(
     tg_simds: int,
     symmetric: bool,
     use_subgain: bool,
+    dual_grid: bool = False,
 ) -> Any:
     """Zero-TG-SRAM multi-token register-tiled ``B_sep`` kernel for small-batch dense (``M=2``)."""
-    key = (bm, box_bits, k_lanes, rn, tg_simds, symmetric, use_subgain)
+    key = (bm, box_bits, k_lanes, rn, tg_simds, symmetric, use_subgain, dual_grid)
     kern = _BSEP_MT_KERNELS.get(key)
     if kern is not None:
         return kern
@@ -2019,7 +2361,7 @@ def _get_l5_b_sep_mt_kernel(
     subs_per_simd = 32 // k_lanes
     k_lanes_shift = int(math.log2(k_lanes))
     wpg = L5_FUSED_WORDS_PER_G64[box_bits]
-    shift0, shift1 = _shift_constants(box_bits, symmetric)
+    shift_consts = _dual_grid_metal_consts(box_bits, dual_grid, symmetric)
 
     row_decls = "\n".join(f"    uint r{r}_idx = min(row0 + {r}u, N - 1u);" for r in range(rn))
     acc_decls = "\n".join(
@@ -2034,8 +2376,9 @@ def _get_l5_b_sep_mt_kernel(
         _emit_load_g64(box_bits, r, f"fused + ((size_t)r{r}_idx * num_groups + g_clamped) * {wpg}u")
         for r in range(rn)
     )
+    sc_mask = " & 0x7FFFu" if dual_grid else ""
     sc_decls = "\n".join(
-        f"        float sc_{r} = float(as_type<half>(ushort(w3_{r}))) * g_mask;"
+        f"        float sc_{r} = float(as_type<half>(ushort(w3_{r}{sc_mask}))) * g_mask;"
         for r in range(rn)
     )
 
@@ -2051,12 +2394,23 @@ def _get_l5_b_sep_mt_kernel(
                 lines.append(f"            float sce_{r} = sc_{r} * SUBGAIN_LUT[w3_{r} >> 26];")
             else:
                 lines.append(f"            float sce_{r} = sc_{r};")
-            lines.append(f"            float base_{r} = (({w0} >> 31) ? SHIFT1 : SHIFT0) * sce_{r};")
-            lines.append(f"            float s2_{r} = 2.0f * sce_{r}, s4_{r} = 4.0f * sce_{r};")
-            if box_bits >= 4:
-                lines.append(f"            float s8_{r} = 8.0f * sce_{r};")
-            if box_bits == 5:
-                lines.append(f"            float s16_{r} = 16.0f * sce_{r};")
+            if dual_grid:
+                lines.append(f"            bool m1_{r} = (w3_{r} & 0x8000u) != 0u;")
+                lines.append(
+                    f"            float base_{r} = ((m1_{r} ? M1_SH0 : M0_SH0) + (({w0} >> 31) ? 1.0f : 0.0f)) * sce_{r};"
+                )
+                lines.append(f"            float s2_{r} = 2.0f * sce_{r}, s4_{r} = 4.0f * sce_{r};")
+                if box_bits >= 4:
+                    lines.append(f"            float s8_{r} = (m1_{r} ? M1_CZ1 : M0_CZ1) * sce_{r};")
+                if box_bits == 5:
+                    lines.append(f"            float s16_{r} = (m1_{r} ? M1_CZ2 : M0_CZ2) * sce_{r};")
+            else:
+                lines.append(f"            float base_{r} = (({w0} >> 31) ? SHIFT1 : SHIFT0) * sce_{r};")
+                lines.append(f"            float s2_{r} = 2.0f * sce_{r}, s4_{r} = 4.0f * sce_{r};")
+                if box_bits >= 4:
+                    lines.append(f"            float s8_{r} = 8.0f * sce_{r};")
+                if box_bits == 5:
+                    lines.append(f"            float s16_{r} = 16.0f * sce_{r};")
         lines.append("            #pragma unroll")
         lines.append("            for (uint ch = 0u; ch < 8u; ++ch) {")
         lines.append("                uint sh = ch << 2;")
@@ -2123,8 +2477,7 @@ def _get_l5_b_sep_mt_kernel(
     constexpr uint SUBS_PER_SIMD = {subs_per_simd}u;
     constexpr uint RN = {rn}u;
     constexpr uint BM = {bm}u;
-    constexpr float SHIFT0 = {shift0:.6f}f;
-    constexpr float SHIFT1 = {shift1:.6f}f;
+{shift_consts}
 
     uint N = params[0];
     uint K = params[1];
@@ -2166,7 +2519,10 @@ def _get_l5_b_sep_mt_kernel(
 {chr(10).join(store_lines)}
     }}
 """
-    tag = f"l5_bsep_mt_bm{bm}_r{box_bits}_kl{k_lanes}_rn{rn}_sg{tg_simds}_sym{int(symmetric)}_sub{int(use_subgain)}"
+    tag = (
+        f"l5_bsep_mt_bm{bm}_r{box_bits}_kl{k_lanes}_rn{rn}_sg{tg_simds}"
+        f"_sym{int(symmetric)}_sub{int(use_subgain)}_dg{int(dual_grid)}"
+    )
     kern = mx.fast.metal_kernel(
         name=tag,
         input_names=["x", "fused", "params"],
@@ -2188,6 +2544,7 @@ def _gather_qmm_l5_cpu(
     box_bits: int,
     symmetric: bool,
     use_subgain: bool,
+    dual_grid: bool = False,
 ) -> mx.array:
     x_f32 = x_2d.astype(mx.float32)  # guard: allow-fp32
     mx.eval(x_f32, fused, rhs_flat)  # guard: allow-eval
@@ -2202,7 +2559,11 @@ def _gather_qmm_l5_cpu(
     if f_np.ndim == 2:
         f_np = f_np[None, :, :]
     w_deq = dequantize_l5_fused_g64_np(
-        f_np, box_bits=box_bits, symmetric=symmetric, use_subgain=use_subgain
+        f_np,
+        box_bits=box_bits,
+        symmetric=symmetric,
+        use_subgain=use_subgain,
+        dual_grid=dual_grid,
     )
     out = np.einsum("mk,mnk->mn", x_np[lhs_np], w_deq[rhs_np], optimize=True)
     return mx.array(out, dtype=mx.float32).astype(x_2d.dtype)  # guard: allow-fp32
@@ -2216,6 +2577,7 @@ def gather_qmm_l5(
     box_bits: int = DEFAULT_L5_BOX_BITS,
     symmetric: bool = True,
     use_subgain: bool = True,
+    dual_grid: bool = False,
     lhs_indices: mx.array | None = None,
 ) -> mx.array:
     """Zero-TG-SRAM pure-FP32 ``B_sep`` gathered quantized matmul for bit-planed fused-g64 ``L_5``.
@@ -2224,6 +2586,7 @@ def gather_qmm_l5(
     Falls back cleanly on CPU devices.
     """
     _, n_dim, k_dim, is_2d = _infer_l5_fused_shape(fused, box_bits)
+    dg = _validate_dual_grid(box_bits, dual_grid, symmetric=symmetric)
     fused_3d = fused[None, :, :] if is_2d else fused
     x_2d = x if x.ndim == 2 else x.reshape(-1, k_dim)
     out_prefix = rhs_indices.shape
@@ -2269,6 +2632,7 @@ def gather_qmm_l5(
             box_bits=box_bits,
             symmetric=symmetric,
             use_subgain=use_subgain,
+            dual_grid=dg,
         )
         return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
 
@@ -2286,6 +2650,7 @@ def gather_qmm_l5(
         tg_simds=tg_simds,
         symmetric=symmetric,
         use_subgain=use_subgain,
+        dual_grid=dg,
     )
     (out_flat,) = kern(
         inputs=[x_2d, fused_3d, lhs_flat, rhs_flat, params],
@@ -2424,6 +2789,84 @@ inline void decode_l5_32d_r5_tg(
         v += select(float4(0.0f), float4(4.0f), bool4(z04 & 1u, z04 & 2u, z04 & 4u, z04 & 8u));
         v += select(float4(0.0f), float4(8.0f), bool4(z14 & 1u, z14 & 2u, z14 & 4u, z14 & 8u));
         v += select(float4(0.0f), float4(16.0f), bool4(z24 & 1u, z24 & 2u, z24 & 4u, z24 & 8u));
+        d4[ch] = bfloat4(v * sc_f);
+    }}
+}}
+
+inline void decode_l5_32d_r4_dg_tg(
+    uint b_mask, uint z0_mask, uint z1_mask, float shift_val, float cz1_val, float sc, threadgroup half* dst
+) {{
+    half4 sh_h = half4(half(shift_val));
+    half4 sc_h = half4(half(sc));
+    half cz1_s = half(cz1_val);
+    threadgroup half4* d4 = reinterpret_cast<threadgroup half4*>(dst);
+    L5_NAX_UNROLL
+    for (uint ch = 0u; ch < 8u; ++ch) {{
+        uint sh = ch << 2;
+        uint b4 = b_mask >> sh, z04 = z0_mask >> sh, z14 = z1_mask >> sh;
+        half4 v = sh_h;
+        v += select(half4(0.0h), half4(2.0h), bool4(b4 & 1u, b4 & 2u, b4 & 4u, b4 & 8u));
+        v += select(half4(0.0h), half4(4.0h), bool4(z04 & 1u, z04 & 2u, z04 & 4u, z04 & 8u));
+        v += select(half4(0.0h), half4(cz1_s), bool4(z14 & 1u, z14 & 2u, z14 & 4u, z14 & 8u));
+        d4[ch] = v * sc_h;
+    }}
+}}
+
+inline void decode_l5_32d_r4_dg_tg(
+    uint b_mask, uint z0_mask, uint z1_mask, float shift_val, float cz1_val, float sc, threadgroup bfloat* dst
+) {{
+    float4 sh_f = float4(shift_val);
+    float4 sc_f = float4(sc);
+    threadgroup bfloat4* d4 = reinterpret_cast<threadgroup bfloat4*>(dst);
+    L5_NAX_UNROLL
+    for (uint ch = 0u; ch < 8u; ++ch) {{
+        uint sh = ch << 2;
+        uint b4 = b_mask >> sh, z04 = z0_mask >> sh, z14 = z1_mask >> sh;
+        float4 v = sh_f;
+        v += select(float4(0.0f), float4(2.0f), bool4(b4 & 1u, b4 & 2u, b4 & 4u, b4 & 8u));
+        v += select(float4(0.0f), float4(4.0f), bool4(z04 & 1u, z04 & 2u, z04 & 4u, z04 & 8u));
+        v += select(float4(0.0f), float4(cz1_val), bool4(z14 & 1u, z14 & 2u, z14 & 4u, z14 & 8u));
+        d4[ch] = bfloat4(v * sc_f);
+    }}
+}}
+
+inline void decode_l5_32d_r5_dg_tg(
+    uint b_mask, uint z0_mask, uint z1_mask, uint z2_mask,
+    float shift_val, float cz2_val, float sc, threadgroup half* dst
+) {{
+    half4 sh_h = half4(half(shift_val));
+    half4 sc_h = half4(half(sc));
+    half cz2_s = half(cz2_val);
+    threadgroup half4* d4 = reinterpret_cast<threadgroup half4*>(dst);
+    L5_NAX_UNROLL
+    for (uint ch = 0u; ch < 8u; ++ch) {{
+        uint sh = ch << 2;
+        uint b4 = b_mask >> sh, z04 = z0_mask >> sh, z14 = z1_mask >> sh, z24 = z2_mask >> sh;
+        half4 v = sh_h;
+        v += select(half4(0.0h), half4(2.0h), bool4(b4 & 1u, b4 & 2u, b4 & 4u, b4 & 8u));
+        v += select(half4(0.0h), half4(4.0h), bool4(z04 & 1u, z04 & 2u, z04 & 4u, z04 & 8u));
+        v += select(half4(0.0h), half4(8.0h), bool4(z14 & 1u, z14 & 2u, z14 & 4u, z14 & 8u));
+        v += select(half4(0.0h), half4(cz2_s), bool4(z24 & 1u, z24 & 2u, z24 & 4u, z24 & 8u));
+        d4[ch] = v * sc_h;
+    }}
+}}
+
+inline void decode_l5_32d_r5_dg_tg(
+    uint b_mask, uint z0_mask, uint z1_mask, uint z2_mask,
+    float shift_val, float cz2_val, float sc, threadgroup bfloat* dst
+) {{
+    float4 sh_f = float4(shift_val);
+    float4 sc_f = float4(sc);
+    threadgroup bfloat4* d4 = reinterpret_cast<threadgroup bfloat4*>(dst);
+    L5_NAX_UNROLL
+    for (uint ch = 0u; ch < 8u; ++ch) {{
+        uint sh = ch << 2;
+        uint b4 = b_mask >> sh, z04 = z0_mask >> sh, z14 = z1_mask >> sh, z24 = z2_mask >> sh;
+        float4 v = sh_f;
+        v += select(float4(0.0f), float4(2.0f), bool4(b4 & 1u, b4 & 2u, b4 & 4u, b4 & 8u));
+        v += select(float4(0.0f), float4(4.0f), bool4(z04 & 1u, z04 & 2u, z04 & 4u, z04 & 8u));
+        v += select(float4(0.0f), float4(8.0f), bool4(z14 & 1u, z14 & 2u, z14 & 4u, z14 & 8u));
+        v += select(float4(0.0f), float4(cz2_val), bool4(z24 & 1u, z24 & 2u, z24 & 4u, z24 & 8u));
         d4[ch] = bfloat4(v * sc_f);
     }}
 }}
@@ -2765,9 +3208,11 @@ def _emit_l5_nax_weight_loader(
     bk_padded: int,
     op_t: str,
     use_exp_offset: bool,
+    dual_grid: bool = False,
 ) -> tuple[str, str, str]:
     """Emit coalesced L5 fused-g64 weight-unpack MSL for ``Ws[BN * bk_padded]`` (`1` or `2` t/row)."""
     r = _validate_box_bits(box_bits)
+    dg = _validate_dual_grid(r, dual_grid, symmetric=True)
     if threads_per_row not in (1, 2):
         raise ValueError(f"Unsupported threads_per_row={threads_per_row}; expected 1 or 2")
     wpg = L5_FUSED_WORDS_PER_G64[r]
@@ -2810,6 +3255,18 @@ def _emit_l5_nax_weight_loader(
         }}"""
         elif r == 4:
             # Coalesced `u2_u1` lane-pair load (1x uint2 + 1x uint + 2x simd_shuffle_xor)
+            if dg:
+                r4_dec = f"""            float sc = float(as_type<half>(ushort(w3 & 0x7FFFu)));
+            bool m1 = (w3 & 0x8000u) != 0u;
+            {sub_stmt}
+            float shift_val = (m1 ? M1_SH0 : M0_SH0) + ((w_h >> 31) ? 1.0f : 0.0f);
+            float cz1_val = m1 ? M1_CZ1 : M0_CZ1;
+            decode_l5_32d_r4_dg_tg(b_mask, z0_mask, z1_m, shift_val, cz1_val, sc, dst_w);"""
+            else:
+                r4_dec = f"""            float sc = float(as_type<half>(ushort(w3)));
+            {sub_stmt}
+            float shift_val = (w_h >> 31) ? SHIFT1 : SHIFT0;
+            decode_l5_32d_r4_tg(b_mask, z0_mask, z1_m, shift_val, sc, dst_w);"""
             body = f"""        auto wp = w_exp + ((size_t)row_clamped * num_groups + g) * {wpg}u;
         uint2 a_pair = row_valid ? l5_nax_load_u2(wp + (half_idx << 2)) : uint2(0u);
         uint b_word = row_valid ? wp[2u + half_idx] : 0u;
@@ -2825,15 +3282,24 @@ def _emit_l5_nax_weight_loader(
             uint m_idx = (half_idx == 0u) ? ((w3 >> 16) & 31u) : ((w3 >> 21) & 31u);
             uint b_mask, z0_mask;
             recover_l5_const(a_msg, m_idx, (w_h & 0x7FFFFFFFu), b_mask, z0_mask);
-            float sc = float(as_type<half>(ushort(w3)));
-            {sub_stmt}
-            float shift_val = (w_h >> 31) ? SHIFT1 : SHIFT0;
-            decode_l5_32d_r4_tg(b_mask, z0_mask, z1_m, shift_val, sc, dst_w);
+{r4_dec}
         }} else {{
             threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
             wd4[0] = uint4(0u); wd4[1] = uint4(0u); wd4[2] = uint4(0u); wd4[3] = uint4(0u);
         }}"""
         else:
+            if dg:
+                r5_dec = f"""            float sc = float(as_type<half>(ushort(w3 & 0x7FFFu)));
+            bool m1 = (w3 & 0x8000u) != 0u;
+            {sub_stmt}
+            float shift_val = (m1 ? M1_SH0 : M0_SH0) + ((w_h >> 31) ? 1.0f : 0.0f);
+            float cz2_val = m1 ? M1_CZ2 : M0_CZ2;
+            decode_l5_32d_r5_dg_tg(b_mask, z0_mask, z1_mid, z2_msb, shift_val, cz2_val, sc, dst_w);"""
+            else:
+                r5_dec = f"""            float sc = float(as_type<half>(ushort(w3)));
+            {sub_stmt}
+            float shift_val = (w_h >> 31) ? SHIFT1 : SHIFT0;
+            decode_l5_32d_r5_tg(b_mask, z0_mask, z1_mid, z2_msb, shift_val, sc, dst_w);"""
             body = f"""        auto wp = w_exp + ((size_t)row_clamped * num_groups + g) * {wpg}u;
         uint4 q = row_valid ? l5_nax_load_u4(wp + (half_idx << 2)) : uint4(0u);
         uint ox = simd_shuffle_xor(q.x, 1);
@@ -2850,10 +3316,7 @@ def _emit_l5_nax_weight_loader(
             uint m_idx = (half_idx == 0u) ? ((w3 >> 16) & 31u) : ((w3 >> 21) & 31u);
             uint b_mask, z0_mask;
             recover_l5_const(a_msg, m_idx, (w_h & 0x7FFFFFFFu), b_mask, z0_mask);
-            float sc = float(as_type<half>(ushort(w3)));
-            {sub_stmt}
-            float shift_val = (w_h >> 31) ? SHIFT1 : SHIFT0;
-            decode_l5_32d_r5_tg(b_mask, z0_mask, z1_mid, z2_msb, shift_val, sc, dst_w);
+{r5_dec}
         }} else {{
             threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
             wd4[0] = uint4(0u); wd4[1] = uint4(0u); wd4[2] = uint4(0u); wd4[3] = uint4(0u);
@@ -2887,37 +3350,57 @@ def _emit_l5_nax_weight_loader(
             for (uint z = 0u; z < 8u; ++z) wd4[z] = uint4(0u);
         }}"""
     elif r == 4:
+        if dg:
+            r4_1t = f"""            float sc0 = float(as_type<half>(ushort(w3 & 0x7FFFu)));
+            {sub1}
+            uint b0, z00, b1, z01;
+            recover_l5_const(w2 & 0xFFFFu, (w3 >> 16) & 31u, (w_h0 & 0x7FFFFFFFu), b0, z00);
+            decode_l5_32d_r4_dg_tg(b0, z00, z1_0, ((w3 & 0x8000u) ? M1_SH0 : M0_SH0) + ((w_h0 >> 31) ? 1.0f : 0.0f), (w3 & 0x8000u) ? M1_CZ1 : M0_CZ1, sc0, dst_w);
+            recover_l5_const(w2 >> 16, (w3 >> 21) & 31u, (w_h1 & 0x7FFFFFFFu), b1, z01);
+            decode_l5_32d_r4_dg_tg(b1, z01, z1_1, ((w3 & 0x8000u) ? M1_SH0 : M0_SH0) + ((w_h1 >> 31) ? 1.0f : 0.0f), (w3 & 0x8000u) ? M1_CZ1 : M0_CZ1, sc1, dst_w + 32u);"""
+        else:
+            r4_1t = f"""            float sc0 = float(as_type<half>(ushort(w3)));
+            {sub1}
+            uint b0, z00, b1, z01;
+            recover_l5_const(w2 & 0xFFFFu, (w3 >> 16) & 31u, (w_h0 & 0x7FFFFFFFu), b0, z00);
+            decode_l5_32d_r4_tg(b0, z00, z1_0, (w_h0 >> 31) ? SHIFT1 : SHIFT0, sc0, dst_w);
+            recover_l5_const(w2 >> 16, (w3 >> 21) & 31u, (w_h1 & 0x7FFFFFFFu), b1, z01);
+            decode_l5_32d_r4_tg(b1, z01, z1_1, (w_h1 >> 31) ? SHIFT1 : SHIFT0, sc1, dst_w + 32u);"""
         body = f"""        if (row_valid) {{
             auto wp = w_exp + ((size_t)row_clamped * num_groups + g) * {wpg}u;
             uint2 p0 = l5_nax_load_u2(wp + 0u);
             uint2 p1 = l5_nax_load_u2(wp + 2u);
             uint2 p2 = l5_nax_load_u2(wp + 4u);
             uint w_h0 = p0.x, w_h1 = p0.y, w2 = p1.x, w3 = p1.y, z1_0 = p2.x, z1_1 = p2.y;
-            float sc0 = float(as_type<half>(ushort(w3)));
-            {sub1}
-            uint b0, z00, b1, z01;
-            recover_l5_const(w2 & 0xFFFFu, (w3 >> 16) & 31u, (w_h0 & 0x7FFFFFFFu), b0, z00);
-            decode_l5_32d_r4_tg(b0, z00, z1_0, (w_h0 >> 31) ? SHIFT1 : SHIFT0, sc0, dst_w);
-            recover_l5_const(w2 >> 16, (w3 >> 21) & 31u, (w_h1 & 0x7FFFFFFFu), b1, z01);
-            decode_l5_32d_r4_tg(b1, z01, z1_1, (w_h1 >> 31) ? SHIFT1 : SHIFT0, sc1, dst_w + 32u);
+{r4_1t}
         }} else {{
             threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
             L5_NAX_UNROLL
             for (uint z = 0u; z < 8u; ++z) wd4[z] = uint4(0u);
         }}"""
     else:
-        body = f"""        if (row_valid) {{
-            auto wp = w_exp + ((size_t)row_clamped * num_groups + g) * {wpg}u;
-            uint4 q0 = l5_nax_load_u4(wp + 0u);
-            uint4 q1 = l5_nax_load_u4(wp + 4u);
-            uint w_h0 = q0.x, w_h1 = q0.y, w2 = q0.z, w3 = q0.w;
-            float sc0 = float(as_type<half>(ushort(w3)));
+        if dg:
+            r5_1t = f"""            float sc0 = float(as_type<half>(ushort(w3 & 0x7FFFu)));
+            {sub1}
+            uint b0, z00, b1, z01;
+            recover_l5_const(w2 & 0xFFFFu, (w3 >> 16) & 31u, (w_h0 & 0x7FFFFFFFu), b0, z00);
+            decode_l5_32d_r5_dg_tg(b0, z00, q1.x, q1.z, ((w3 & 0x8000u) ? M1_SH0 : M0_SH0) + ((w_h0 >> 31) ? 1.0f : 0.0f), (w3 & 0x8000u) ? M1_CZ2 : M0_CZ2, sc0, dst_w);
+            recover_l5_const(w2 >> 16, (w3 >> 21) & 31u, (w_h1 & 0x7FFFFFFFu), b1, z01);
+            decode_l5_32d_r5_dg_tg(b1, z01, q1.y, q1.w, ((w3 & 0x8000u) ? M1_SH0 : M0_SH0) + ((w_h1 >> 31) ? 1.0f : 0.0f), (w3 & 0x8000u) ? M1_CZ2 : M0_CZ2, sc1, dst_w + 32u);"""
+        else:
+            r5_1t = f"""            float sc0 = float(as_type<half>(ushort(w3)));
             {sub1}
             uint b0, z00, b1, z01;
             recover_l5_const(w2 & 0xFFFFu, (w3 >> 16) & 31u, (w_h0 & 0x7FFFFFFFu), b0, z00);
             decode_l5_32d_r5_tg(b0, z00, q1.x, q1.z, (w_h0 >> 31) ? SHIFT1 : SHIFT0, sc0, dst_w);
             recover_l5_const(w2 >> 16, (w3 >> 21) & 31u, (w_h1 & 0x7FFFFFFFu), b1, z01);
-            decode_l5_32d_r5_tg(b1, z01, q1.y, q1.w, (w_h1 >> 31) ? SHIFT1 : SHIFT0, sc1, dst_w + 32u);
+            decode_l5_32d_r5_tg(b1, z01, q1.y, q1.w, (w_h1 >> 31) ? SHIFT1 : SHIFT0, sc1, dst_w + 32u);"""
+        body = f"""        if (row_valid) {{
+            auto wp = w_exp + ((size_t)row_clamped * num_groups + g) * {wpg}u;
+            uint4 q0 = l5_nax_load_u4(wp + 0u);
+            uint4 q1 = l5_nax_load_u4(wp + 4u);
+            uint w_h0 = q0.x, w_h1 = q0.y, w2 = q0.z, w3 = q0.w;
+{r5_1t}
         }} else {{
             threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
             L5_NAX_UNROLL
@@ -2937,9 +3420,11 @@ def _build_l5_nax_mpp_source(
     dtype: mx.Dtype,
     relaxed: bool = True,
     bk_padded: int = L5_NAX_BK_PADDED,
+    dual_grid: bool = False,
 ) -> tuple[str, list[str], str]:
     """Build Arm 1 zero-``tg_x`` direct-device ``MPP::matmul2d`` MSL source for dense L5."""
     r = _validate_box_bits(box_bits)
+    dg = _validate_dual_grid(r, dual_grid, symmetric=symmetric)
     if dtype not in (mx.bfloat16, mx.float16):
         raise ValueError(f"Zero-tg_x MPP::matmul2d requires BF16 or FP16, got {dtype}")
     threads = num_sgs * 32
@@ -2949,7 +3434,7 @@ def _build_l5_nax_mpp_source(
     op_t = "half" if dtype == mx.float16 else "bfloat"
     out_t = _mpp_type_name(dtype)
     rel_str = "true" if relaxed else "false"
-    shift0, shift1 = _shift_constants(r, symmetric)
+    shift_consts = _dual_grid_metal_consts(r, dg, symmetric)
 
     w_ptr_decl, w_setup, w_body = _emit_l5_nax_weight_loader(
         box_bits=r,
@@ -2958,19 +3443,19 @@ def _build_l5_nax_mpp_source(
         bk_padded=bk_padded,
         op_t=op_t,
         use_exp_offset=False,
+        dual_grid=dg,
     )
     input_names = ["x", "fused", "params"]
     dtag = _dtype_tag(dtype)
     kname = (
         f"l5_nax_mpp_bm{bm}_bn{bn}_sg{num_sgs}_r{r}_sym{int(symmetric)}"
-        f"_sub{int(use_subgain)}_rel{int(relaxed)}_pad{bk_padded}_{dtag}"
+        f"_sub{int(use_subgain)}_dg{int(dg)}_rel{int(relaxed)}_pad{bk_padded}_{dtag}"
     )
 
     src = f"""
     constexpr int BM = {bm};
     constexpr int BN = {bn};
-    constexpr float SHIFT0 = {shift0:.6f}f;
-    constexpr float SHIFT1 = {shift1:.6f}f;
+{shift_consts}
 
     uint N = params[0];
     uint K = params[1];
@@ -3042,8 +3527,20 @@ def _get_l5_nax_mpp_kernel(
     dtype: mx.Dtype,
     relaxed: bool = True,
     bk_padded: int = L5_NAX_BK_PADDED,
+    dual_grid: bool = False,
 ) -> Any:
-    key = (bm, bn, num_sgs, int(box_bits), bool(symmetric), bool(use_subgain), _dtype_tag(dtype), bool(relaxed), int(bk_padded))
+    key = (
+        bm,
+        bn,
+        num_sgs,
+        int(box_bits),
+        bool(symmetric),
+        bool(use_subgain),
+        bool(dual_grid),
+        _dtype_tag(dtype),
+        bool(relaxed),
+        int(bk_padded),
+    )
     kern = _NAX_MPP_KERNELS.get(key)
     if kern is not None:
         return kern
@@ -3057,6 +3554,7 @@ def _get_l5_nax_mpp_kernel(
         dtype=dtype,
         relaxed=relaxed,
         bk_padded=bk_padded,
+        dual_grid=dual_grid,
     )
     kern = mx.fast.metal_kernel(
         name=kname,
@@ -3085,9 +3583,11 @@ def _build_l5_naxtile_source(
     use_explicit_lhs: bool = False,
     relaxed: bool = True,
     bk_padded: int = L5_NAX_BK_PADDED,
+    dual_grid: bool = False,
 ) -> tuple[str, list[str], str]:
     """Build Arm 2 zero-``tg_x`` scalar-register unrolled ``NAXTile`` MSL source for L5."""
     r = _validate_box_bits(box_bits)
+    dg = _validate_dual_grid(r, dual_grid, symmetric=symmetric)
     if mode_kind not in ("dense", "grouped"):
         raise ValueError(f"Unsupported mode_kind={mode_kind!r}; expected 'dense' or 'grouped'")
     if bm % (wm * 16) != 0 or bn % (wn * 16) != 0:
@@ -3110,7 +3610,7 @@ def _build_l5_naxtile_source(
     op_t = "half" if dtype == mx.float16 else "bfloat"
     out_t = _mpp_type_name(dtype)
     rel_str = "true" if relaxed else "false"
-    shift0, shift1 = _shift_constants(r, symmetric)
+    shift_consts = _dual_grid_metal_consts(r, dg, symmetric)
 
     if mode_kind == "dense":
         tile_header = """
@@ -3154,12 +3654,13 @@ def _build_l5_naxtile_source(
         bk_padded=bk_padded,
         op_t=op_t,
         use_exp_offset=use_exp_offset,
+        dual_grid=dg,
     )
     input_names = ["x", "fused", *extra_inputs, "params"]
     dtag = _dtype_tag(dtype)
     kname = (
         f"l5_{mode_kind}_nt_bm{bm}_bn{bn}_w{wm}x{wn}_sk{sk}_r{r}_sym{int(symmetric)}"
-        f"_sub{int(use_subgain)}_rel{int(relaxed)}_pad{bk_padded}_{dtag}_lhs{int(use_explicit_lhs)}"
+        f"_sub{int(use_subgain)}_dg{int(dg)}_rel{int(relaxed)}_pad{bk_padded}_{dtag}_lhs{int(use_explicit_lhs)}"
     )
 
     # Python-unrolled named scalar registers (ZERO C-array Dtile[] stack spills!).
@@ -3328,8 +3829,7 @@ def _build_l5_naxtile_source(
     constexpr int BK_PAD = {bk_padded};
     constexpr short SM = {sm};
     constexpr short SN = {sn};
-    constexpr float SHIFT0 = {shift0:.6f}f;
-    constexpr float SHIFT1 = {shift1:.6f}f;
+{shift_consts}
     using OutT = {out_t};
 
     uint N = params[0];
@@ -3388,6 +3888,7 @@ def _get_l5_naxtile_kernel(
     use_explicit_lhs: bool = False,
     relaxed: bool = True,
     bk_padded: int = L5_NAX_BK_PADDED,
+    dual_grid: bool = False,
 ) -> Any:
     key = (
         mode_kind,
@@ -3399,6 +3900,7 @@ def _get_l5_naxtile_kernel(
         int(box_bits),
         bool(symmetric),
         bool(use_subgain),
+        bool(dual_grid),
         _dtype_tag(dtype),
         bool(use_explicit_lhs),
         bool(relaxed),
@@ -3421,6 +3923,7 @@ def _get_l5_naxtile_kernel(
         use_explicit_lhs=use_explicit_lhs,
         relaxed=relaxed,
         bk_padded=bk_padded,
+        dual_grid=dual_grid,
     )
     kern = mx.fast.metal_kernel(
         name=kname,
@@ -3444,6 +3947,7 @@ def _run_l5_nax_dense(
     symmetric: bool,
     use_subgain: bool,
     dense_bm: int | None = None,
+    dual_grid: bool = False,
 ) -> mx.array:
     """Execute dense ``E == 1`` Apple10 zero-``tg_x`` NAX matmul without ``[0]`` weight slicing."""
     m_rows = int(x_2d.shape[0])
@@ -3464,6 +3968,7 @@ def _run_l5_nax_dense(
             dtype=x_2d.dtype,
             relaxed=plan.relaxed,
             bk_padded=plan.bk_padded,
+            dual_grid=dual_grid,
         )
     else:
         kern = _get_l5_naxtile_kernel(
@@ -3480,6 +3985,7 @@ def _run_l5_nax_dense(
             use_explicit_lhs=False,
             relaxed=plan.relaxed,
             bk_padded=plan.bk_padded,
+            dual_grid=dual_grid,
         )
 
     (out_2d,) = kern(
@@ -3547,6 +4053,42 @@ inline void decode_l5_16d_r5_f32(
         dst[i] = fma(float(q), s2, base);
     }}
 }}
+
+inline void decode_l5_16d_r4_dg_f32(
+    uint b_mask, uint z0_mask, uint z1_mask, uint bit_off,
+    float shift_val, float cz1_val, float sc, threadgroup float* dst
+) {{
+    uint bm = b_mask >> bit_off;
+    uint z0 = z0_mask >> bit_off;
+    uint z1 = z1_mask >> bit_off;
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) {{
+        float v = shift_val
+                + (((bm >> i) & 1u) ? 2.0f : 0.0f)
+                + (((z0 >> i) & 1u) ? 4.0f : 0.0f)
+                + (((z1 >> i) & 1u) ? cz1_val : 0.0f);
+        dst[i] = v * sc;
+    }}
+}}
+
+inline void decode_l5_16d_r5_dg_f32(
+    uint b_mask, uint z0_mask, uint z1_mask, uint z2_mask, uint bit_off,
+    float shift_val, float cz1_val, float cz2_val, float sc, threadgroup float* dst
+) {{
+    uint bm = b_mask >> bit_off;
+    uint z0 = z0_mask >> bit_off;
+    uint z1 = z1_mask >> bit_off;
+    uint z2 = z2_mask >> bit_off;
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) {{
+        float v = shift_val
+                + (((bm >> i) & 1u) ? 2.0f : 0.0f)
+                + (((z0 >> i) & 1u) ? 4.0f : 0.0f)
+                + (((z1 >> i) & 1u) ? cz1_val : 0.0f)
+                + (((z2 >> i) & 1u) ? cz2_val : 0.0f);
+        dst[i] = v * sc;
+    }}
+}}
 """
     return _MMA_HEADER_CACHE
 
@@ -3560,9 +4102,11 @@ def _get_l5_mma_kernel(
     use_subgain: bool,
     dtype: mx.Dtype,
     use_explicit_lhs: bool,
+    dual_grid: bool = False,
 ) -> Any:
+    dg = _validate_dual_grid(box_bits, dual_grid, symmetric=symmetric)
     dtag = _dtype_tag(dtype)
-    key = (mode_kind, bm, bn, box_bits, symmetric, use_subgain, dtag, use_explicit_lhs)
+    key = (mode_kind, bm, bn, box_bits, symmetric, use_subgain, dtag, use_explicit_lhs, dg)
     kern = _MMA_KERNELS.get(key)
     if kern is not None:
         return kern
@@ -3575,7 +4119,7 @@ def _get_l5_mma_kernel(
     sg_mt = (bm // sgs_m) // 8
     sg_nt = (bn // sgs_n) // 8
     stride = 36
-    shift0, shift1 = _shift_constants(box_bits, symmetric)
+    shift_consts = _dual_grid_metal_consts(box_bits, dg, symmetric)
     t_metal = _metal_type_name(dtype)
     wpg = L5_FUSED_WORDS_PER_G64[box_bits]
 
@@ -3657,6 +4201,18 @@ def _get_l5_mma_kernel(
             decode_l5_16d_r3_f32(b_mask, z0_mask, w_lane * 16u, base, 2.0f * sc, &sh.mat.w[rn][w_lane * 16u]);
 """
     elif box_bits == 4:
+        if dg:
+            r4_mma = f"""            float sc = float(as_type<half>(ushort(w3 & 0x7FFFu)));
+            bool m1 = (w3 & 0x8000u) != 0u;
+            {sub_stmt}
+            float shift_val = (m1 ? M1_SH0 : M0_SH0) + ((w_h >> 31) ? 1.0f : 0.0f);
+            float cz1_val = m1 ? M1_CZ1 : M0_CZ1;
+            decode_l5_16d_r4_dg_f32(b_mask, z0_mask, z1_m, w_lane * 16u, shift_val, cz1_val, sc, &sh.mat.w[rn][w_lane * 16u]);"""
+        else:
+            r4_mma = f"""            float sc = float(as_type<half>(ushort(w3)));
+            {sub_stmt}
+            float base = ((w_h >> 31) ? SHIFT1 : SHIFT0) * sc;
+            decode_l5_16d_r4_f32(b_mask, z0_mask, z1_m, w_lane * 16u, base, 2.0f * sc, &sh.mat.w[rn][w_lane * 16u]);"""
         w_decode_body = f"""
             const device uint* wp = w_exp + ((size_t)row_g * num_groups + g) * {wpg}u;
             uint w_h = wp[half_idx];
@@ -3667,12 +4223,22 @@ def _get_l5_mma_kernel(
             uint m_idx = (half_idx == 0u) ? ((w3 >> 16) & 31u) : ((w3 >> 21) & 31u);
             uint b_mask, z0_mask;
             recover_l5_const(a_msg, m_idx, (w_h & 0x7FFFFFFFu), b_mask, z0_mask);
-            float sc = float(as_type<half>(ushort(w3)));
-            {sub_stmt}
-            float base = ((w_h >> 31) ? SHIFT1 : SHIFT0) * sc;
-            decode_l5_16d_r4_f32(b_mask, z0_mask, z1_m, w_lane * 16u, base, 2.0f * sc, &sh.mat.w[rn][w_lane * 16u]);
+{r4_mma}
 """
     else:
+        if dg:
+            r5_mma = f"""            float sc = float(as_type<half>(ushort(w3 & 0x7FFFu)));
+            bool m1 = (w3 & 0x8000u) != 0u;
+            {sub_stmt}
+            float shift_val = (m1 ? M1_SH0 : M0_SH0) + ((w_h >> 31) ? 1.0f : 0.0f);
+            float cz1_val = m1 ? M1_CZ1 : M0_CZ1;
+            float cz2_val = m1 ? M1_CZ2 : M0_CZ2;
+            decode_l5_16d_r5_dg_f32(b_mask, z0_mask, z1_mid, z2_msb, w_lane * 16u, shift_val, cz1_val, cz2_val, sc, &sh.mat.w[rn][w_lane * 16u]);"""
+        else:
+            r5_mma = f"""            float sc = float(as_type<half>(ushort(w3)));
+            {sub_stmt}
+            float base = ((w_h >> 31) ? SHIFT1 : SHIFT0) * sc;
+            decode_l5_16d_r5_f32(b_mask, z0_mask, z1_mid, z2_msb, w_lane * 16u, base, 2.0f * sc, &sh.mat.w[rn][w_lane * 16u]);"""
         w_decode_body = f"""
             const device uint* wp = w_exp + ((size_t)row_g * num_groups + g) * {wpg}u;
             uint w_h = wp[half_idx];
@@ -3684,10 +4250,7 @@ def _get_l5_mma_kernel(
             uint m_idx = (half_idx == 0u) ? ((w3 >> 16) & 31u) : ((w3 >> 21) & 31u);
             uint b_mask, z0_mask;
             recover_l5_const(a_msg, m_idx, (w_h & 0x7FFFFFFFu), b_mask, z0_mask);
-            float sc = float(as_type<half>(ushort(w3)));
-            {sub_stmt}
-            float base = ((w_h >> 31) ? SHIFT1 : SHIFT0) * sc;
-            decode_l5_16d_r5_f32(b_mask, z0_mask, z1_mid, z2_msb, w_lane * 16u, base, 2.0f * sc, &sh.mat.w[rn][w_lane * 16u]);
+{r5_mma}
 """
 
     src = f"""
@@ -3696,8 +4259,7 @@ def _get_l5_mma_kernel(
     constexpr uint STRIDE = {stride}u;
     constexpr uint SG_MT = {sg_mt}u;
     constexpr uint SG_NT = {sg_nt}u;
-    constexpr float SHIFT0 = {shift0:.6f}f;
-    constexpr float SHIFT1 = {shift1:.6f}f;
+{shift_consts}
 
     uint N = params[0];
     uint K = params[1];
@@ -3819,7 +4381,7 @@ def _get_l5_mma_kernel(
 """
     tag = (
         f"l5_{mode_kind}_mma_bm{bm}_bn{bn}_r{box_bits}_sym{int(symmetric)}"
-        f"_sub{int(use_subgain)}_{dtag}_lhs{int(use_explicit_lhs)}"
+        f"_sub{int(use_subgain)}_dg{int(dg)}_{dtag}_lhs{int(use_explicit_lhs)}"
     )
     kern = mx.fast.metal_kernel(
         name=tag,
@@ -3846,8 +4408,10 @@ def _get_l5_sparse_grouped_kernel(
     symmetric: bool,
     use_subgain: bool,
     use_explicit_lhs: bool,
+    dual_grid: bool = False,
 ) -> Any:
-    key = (b_tile, box_bits, k_lanes, rn, symmetric, use_subgain, use_explicit_lhs)
+    dg = _validate_dual_grid(box_bits, dual_grid, symmetric=symmetric)
+    key = (b_tile, box_bits, k_lanes, rn, symmetric, use_subgain, use_explicit_lhs, dg)
     kern = _SPARSE_GRP_KERNELS.get(key)
     if kern is not None:
         return kern
@@ -3855,7 +4419,7 @@ def _get_l5_sparse_grouped_kernel(
     subs_per_simd = 32 // k_lanes
     k_shift = int(math.log2(k_lanes))
     wpg = L5_FUSED_WORDS_PER_G64[box_bits]
-    shift0, shift1 = _shift_constants(box_bits, symmetric)
+    shift_consts = _dual_grid_metal_consts(box_bits, dg, symmetric)
 
     tok_m1_expr = "lhs_indices[t_start]" if use_explicit_lhs else "t_start"
     tok_mb_expr = "lhs_indices[t_start + m]" if use_explicit_lhs else "(t_start + m)"
@@ -3866,8 +4430,9 @@ def _get_l5_sparse_grouped_kernel(
         _emit_load_g64(box_bits, r, f"w_exp + ((size_t)r{r}_idx * num_groups + g_clamped) * {wpg}u")
         for r in range(rn)
     )
+    sc_mask = " & 0x7FFFu" if dg else ""
     sc_decls = "\n".join(
-        f"        float sc_{r} = float(as_type<half>(ushort(w3_{r}))) * g_mask;"
+        f"        float sc_{r} = float(as_type<half>(ushort(w3_{r}{sc_mask}))) * g_mask;"
         for r in range(rn)
     )
     reduce_code = _emit_reduce_klanes(k_lanes, rn)
@@ -3888,6 +4453,14 @@ def _get_l5_sparse_grouped_kernel(
                 lines.append(f"            float sce_{r} = sc_{r} * SUBGAIN_LUT[w3_{r} >> 26];")
             else:
                 lines.append(f"            float sce_{r} = sc_{r};")
+            if dg:
+                lines.append(f"            bool m1_{r} = (w3_{r} & 0x8000u) != 0u;")
+                lines.append(
+                    f"            float sh_{r} = (m1_{r} ? M1_SH0 : M0_SH0) + (({w0} >> 31) ? 1.0f : 0.0f);"
+                )
+                lines.append(f"            float cz1_{r} = m1_{r} ? M1_CZ1 : M0_CZ1;")
+                if box_bits == 5:
+                    lines.append(f"            float cz2_{r} = m1_{r} ? M1_CZ2 : M0_CZ2;")
         lines.append("            for (uint m = 0u; m < t_len; ++m) {")
         for r in range(rn):
             lines.append(f"                float db_{r} = 0.0f, dz0_{r} = 0.0f;")
@@ -3913,11 +4486,18 @@ def _get_l5_sparse_grouped_kernel(
         lines.append("                }")
         for r in range(rn):
             h_var = f"(w{half_idx}_{r} >> 31)"
-            lines.append(f"                float dv_{r} = fma({h_var} ? SHIFT1 : SHIFT0, xsum, fma(2.0f, db_{r}, 4.0f * dz0_{r}));")
-            if box_bits == 4:
-                lines.append(f"                dv_{r} = fma(8.0f, dz1_{r}, dv_{r});")
-            elif box_bits == 5:
-                lines.append(f"                dv_{r} = fma(8.0f, dz1_{r}, fma(16.0f, dz2_{r}, dv_{r}));")
+            if dg:
+                lines.append(f"                float dv_{r} = fma(sh_{r}, xsum, fma(2.0f, db_{r}, 4.0f * dz0_{r}));")
+                if box_bits == 4:
+                    lines.append(f"                dv_{r} = fma(cz1_{r}, dz1_{r}, dv_{r});")
+                elif box_bits == 5:
+                    lines.append(f"                dv_{r} = fma(cz1_{r}, dz1_{r}, fma(cz2_{r}, dz2_{r}, dv_{r}));")
+            else:
+                lines.append(f"                float dv_{r} = fma({h_var} ? SHIFT1 : SHIFT0, xsum, fma(2.0f, db_{r}, 4.0f * dz0_{r}));")
+                if box_bits == 4:
+                    lines.append(f"                dv_{r} = fma(8.0f, dz1_{r}, dv_{r});")
+                elif box_bits == 5:
+                    lines.append(f"                dv_{r} = fma(8.0f, dz1_{r}, fma(16.0f, dz2_{r}, dv_{r}));")
             lines.append(f"                a{r}[m] = fma(dv_{r}, sce_{r}, a{r}[m]);")
         lines.append("            }")
         lines.append("        }")
@@ -3932,8 +4512,7 @@ def _get_l5_sparse_grouped_kernel(
     constexpr uint SUBS_PER_SIMD = {subs_per_simd}u;
     constexpr uint RN = {rn}u;
     constexpr uint BT = {b_tile}u;
-    constexpr float SHIFT0 = {shift0:.6f}f;
-    constexpr float SHIFT1 = {shift1:.6f}f;
+{shift_consts}
 
     uint N = params[0];
     uint K = params[1];
@@ -3971,8 +4550,8 @@ def _get_l5_sparse_grouped_kernel(
             const device T* x_grp = x_ptr + (size_t)g_clamped * 64u;
 {load_lines}
 {sc_decls}
-{_emit_b_sep_half(box_bits, 0, rn, use_subgain)}
-{_emit_b_sep_half(box_bits, 1, rn, use_subgain)}
+{_emit_b_sep_half(box_bits, 0, rn, use_subgain, dg)}
+{_emit_b_sep_half(box_bits, 1, rn, use_subgain, dg)}
         }}
 {reduce_code}
         if (lane_k == 0u) {{
@@ -4012,7 +4591,7 @@ def _get_l5_sparse_grouped_kernel(
 """
     tag = (
         f"l5_grp_reg_bt{b_tile}_r{box_bits}_kl{k_lanes}_rn{rn}_sym{int(symmetric)}"
-        f"_sub{int(use_subgain)}_lhs{int(use_explicit_lhs)}"
+        f"_sub{int(use_subgain)}_dg{int(dg)}_lhs{int(use_explicit_lhs)}"
     )
     kern = mx.fast.metal_kernel(
         name=tag,
@@ -4040,6 +4619,7 @@ def gather_qmm_l5_grouped(
     box_bits: int = DEFAULT_L5_BOX_BITS,
     symmetric: bool = True,
     use_subgain: bool = True,
+    dual_grid: bool = False,
     sorted_indices: bool = True,
     b_tile: int | None = None,
     backend: str = "auto",
@@ -4051,6 +4631,7 @@ def gather_qmm_l5_grouped(
     ``B_sep`` sparse grouped path when average tasks per expert is sparse (``< 2.0``).
     """
     e_dim, n_dim, k_dim, is_2d = _infer_l5_fused_shape(fused, box_bits)
+    dg = _validate_dual_grid(box_bits, dual_grid, symmetric=symmetric)
     fused_3d = fused[None, :, :] if is_2d else fused
     x_2d = x_rot if x_rot.ndim == 2 else x_rot.reshape(-1, k_dim)
     out_prefix = rhs_indices.shape
@@ -4104,6 +4685,7 @@ def gather_qmm_l5_grouped(
             box_bits=box_bits,
             symmetric=symmetric,
             use_subgain=use_subgain,
+            dual_grid=dg,
         )
         if inv_order is not None:
             out_flat = out_flat[inv_order]
@@ -4123,9 +4705,11 @@ def gather_qmm_l5_grouped(
                 box_bits=box_bits,
                 symmetric=symmetric,
                 use_subgain=use_subgain,
+                dual_grid=dg,
                 lhs_indices=_get_dummy_u32(),
             )
         else:
+            dg_kw = {"dual_grid": True} if dg else {}
             out_flat = _run_l5_nax_dense(
                 x_2d,
                 fused,
@@ -4134,6 +4718,7 @@ def gather_qmm_l5_grouped(
                 box_bits=box_bits,
                 symmetric=symmetric,
                 use_subgain=use_subgain,
+                **dg_kw,
             )
         if inv_order is not None:
             out_flat = out_flat[inv_order]
@@ -4150,6 +4735,7 @@ def gather_qmm_l5_grouped(
             box_bits=box_bits,
             symmetric=symmetric,
             use_subgain=use_subgain,
+            dual_grid=dg,
             lhs_indices=lhs_flat if use_explicit_lhs else _get_lhs_repeat(m_tasks, 1),
         )
         if inv_order is not None:
@@ -4173,7 +4759,7 @@ def gather_qmm_l5_grouped(
         rows_per_tg = 4 * subs_per_simd * rn
         n_tgs = (n_dim + rows_per_tg - 1) // rows_per_tg
         kern = _get_l5_sparse_grouped_kernel(
-            eff_bt, box_bits, k_lanes, rn, symmetric, use_subgain, use_explicit_lhs
+            eff_bt, box_bits, k_lanes, rn, symmetric, use_subgain, use_explicit_lhs, dual_grid=dg
         )
         (out_flat,) = kern(
             inputs=[x_2d, fused_3d, lhs_in, tile_meta, tile_count, params],
@@ -4201,6 +4787,7 @@ def gather_qmm_l5_grouped(
             use_explicit_lhs=use_explicit_lhs,
             relaxed=plan.relaxed,
             bk_padded=plan.bk_padded,
+            dual_grid=dg,
         )
         (out_flat,) = kern(
             inputs=[x_2d, fused_3d, lhs_in, tile_meta, tile_count, params],
@@ -4213,7 +4800,7 @@ def gather_qmm_l5_grouped(
         bn = 64
         n_tgs = (n_dim + bn - 1) // bn
         kern = _get_l5_mma_kernel(
-            "grouped", eff_bt, bn, box_bits, symmetric, use_subgain, x_2d.dtype, use_explicit_lhs
+            "grouped", eff_bt, bn, box_bits, symmetric, use_subgain, x_2d.dtype, use_explicit_lhs, dual_grid=dg
         )
         (out_flat,) = kern(
             inputs=[x_2d, fused_3d, lhs_in, tile_meta, tile_count, params],
@@ -4235,6 +4822,7 @@ def qmm_l5(
     box_bits: int = DEFAULT_L5_BOX_BITS,
     symmetric: bool = True,
     use_subgain: bool = True,
+    dual_grid: bool = False,
     backend: str = "auto",
     tiled_min_tokens: int = DEFAULT_L5_DENSE_TILED_MIN_TOKENS,
     dense_bm: int | None = None,
@@ -4249,6 +4837,7 @@ def qmm_l5(
       - CPU devices: exact NumPy FP32 dequantize + matmul fallback.
     """
     e_dim, n_dim, k_dim, is_2d = _infer_l5_fused_shape(fused, box_bits)
+    dg = _validate_dual_grid(box_bits, dual_grid, symmetric=symmetric)
     if e_dim != 1:
         raise ValueError(f"qmm_l5 expects 2D (N, K_words) or (1, N, K_words) weights, got {fused.shape}")
     if int(x_rot.shape[-1]) != k_dim:
@@ -4274,6 +4863,7 @@ def qmm_l5(
             box_bits=box_bits,
             symmetric=symmetric,
             use_subgain=use_subgain,
+            dual_grid=dg,
         )
         return out_2d.reshape(*out_prefix, n_dim)
 
@@ -4287,6 +4877,7 @@ def qmm_l5(
             box_bits=box_bits,
             symmetric=symmetric,
             use_subgain=use_subgain,
+            dual_grid=dg,
             lhs_indices=lhs0,
         )
         return out_2d.reshape(*out_prefix, n_dim)
@@ -4309,6 +4900,7 @@ def qmm_l5(
             tg_simds=tg_simds,
             symmetric=symmetric,
             use_subgain=use_subgain,
+            dual_grid=dg,
         )
         (out_2d,) = kern(
             inputs=[x_2d, fused, params],
@@ -4323,6 +4915,7 @@ def qmm_l5(
     eff_backend = resolve_l5_grouped_backend(backend, x_2d.dtype)
     if eff_backend == "nax":
         # Pass `fused` directly (2D or 3D `E=1`) without `[0]` slicing so MLX never copies weights.
+        dg_kw = {"dual_grid": True} if dg else {}
         out_2d = _run_l5_nax_dense(
             x_2d,
             fused,
@@ -4332,6 +4925,7 @@ def qmm_l5(
             symmetric=symmetric,
             use_subgain=use_subgain,
             dense_bm=dense_bm,
+            **dg_kw,
         )
         return out_2d.reshape(*out_prefix, n_dim)
 
@@ -4341,7 +4935,7 @@ def qmm_l5(
     bm = 16 if (dense_bm == 16 or (dense_bm is None and m_rows <= 16)) else 32
     m_tgs = (m_rows + bm - 1) // bm
     kern = _get_l5_mma_kernel(
-        "dense", bm, bn, box_bits, symmetric, use_subgain, x_2d.dtype, False
+        "dense", bm, bn, box_bits, symmetric, use_subgain, x_2d.dtype, False, dual_grid=dg
     )
     (out_2d,) = kern(
         inputs=[x_2d, fused, params],
@@ -4378,7 +4972,8 @@ class L5Linear(nn.Module):
     """Drop-in ``nn.Linear`` replacement backed by bit-planed fused-g64 ``L_5`` weights.
 
     Supports ``box_bits in {4, 5}`` (``3.000 / 4.000 bpw`` exact; ``3`` allowed for codec tests),
-    ``input_transform in {"fwht64", "rht4096", "none"}``, and mandatory 6-bit sub-gain by default.
+    ``input_transform in {"fwht64", "rht4096", "none"}``, mandatory 6-bit sub-gain by default,
+    and optional zero-byte ``w3[15]`` overlapping-MSB companded ``dual_grid`` (``box_bits in {4, 5}``).
     """
 
     def __init__(
@@ -4389,6 +4984,7 @@ class L5Linear(nn.Module):
         box_bits: int = DEFAULT_L5_BOX_BITS,
         symmetric: bool = True,
         use_subgain: bool = True,
+        dual_grid: bool = False,
         input_transform: str = "fwht64",
         rht_sign_bits: mx.array | None = None,
         rht_seed: int = DEFAULT_L5_RHT_SEED,
@@ -4398,6 +4994,7 @@ class L5Linear(nn.Module):
     ) -> None:
         super().__init__()
         r = _validate_box_bits(box_bits)
+        dg = _validate_dual_grid(r, dual_grid, symmetric=symmetric)
         in_tf = _validate_input_transform(input_transform)
         if backend not in VALID_L5_BACKENDS:
             raise ValueError(f"Unsupported backend={backend!r}; expected one of {VALID_L5_BACKENDS}")
@@ -4424,6 +5021,7 @@ class L5Linear(nn.Module):
         self.box_bits = r
         self.symmetric = bool(symmetric)
         self.use_subgain = bool(use_subgain)
+        self.dual_grid = dg
         self.input_transform = in_tf
         self.rht_seed = int(rht_seed)
         self.rht_block_size = int(rht_block_size)
@@ -4438,6 +5036,7 @@ class L5Linear(nn.Module):
             "group_size": L5_GROUP_SIZE,
             "symmetric": self.symmetric,
             "use_subgain": self.use_subgain,
+            "dual_grid": self.dual_grid,
             "input_transform": self.input_transform,
             "rht_block_size": self.rht_block_size if in_tf == "rht4096" else 0,
             "backend": self.backend,
@@ -4462,6 +5061,7 @@ class L5Linear(nn.Module):
             box_bits=self.box_bits,
             symmetric=self.symmetric,
             use_subgain=self.use_subgain,
+            dual_grid=self.dual_grid,
             backend=self.backend,
             tiled_min_tokens=self.tiled_min_tokens,
         )
@@ -4482,6 +5082,7 @@ class L5Linear(nn.Module):
         encoder_mode: str = "fast",
         use_subgain: bool = True,
         symmetric: bool = True,
+        dual_grid: bool = False,
         rht_sign_bits: mx.array | None = None,
         rht_seed: int = DEFAULT_L5_RHT_SEED,
         rht_block_size: int = DEFAULT_L5_RHT_BLOCK_SIZE,
@@ -4506,6 +5107,7 @@ class L5Linear(nn.Module):
             rht_block_size=rht_block_size,
             use_subgain=use_subgain,
             symmetric=symmetric,
+            dual_grid=dual_grid,
             alpha_grid=alpha_grid,
             return_stats=False,
         )
@@ -4516,6 +5118,7 @@ class L5Linear(nn.Module):
             box_bits=box_bits,
             symmetric=symmetric,
             use_subgain=use_subgain,
+            dual_grid=dual_grid,
             input_transform=input_transform,
             rht_sign_bits=eff_sb,
             rht_seed=rht_seed,
@@ -4535,6 +5138,7 @@ class L5ExpertProjection(nn.Module):
         box_bits: int = DEFAULT_L5_BOX_BITS,
         symmetric: bool = True,
         use_subgain: bool = True,
+        dual_grid: bool = False,
         input_transform: str = "fwht64",
         rht_sign_bits: mx.array | None = None,
         rht_seed: int = DEFAULT_L5_RHT_SEED,
@@ -4543,6 +5147,7 @@ class L5ExpertProjection(nn.Module):
     ) -> None:
         super().__init__()
         r = _validate_box_bits(box_bits)
+        dg = _validate_dual_grid(r, dual_grid, symmetric=symmetric)
         in_tf = _validate_input_transform(input_transform)
         if backend not in VALID_L5_BACKENDS:
             raise ValueError(f"Unsupported backend={backend!r}; expected one of {VALID_L5_BACKENDS}")
@@ -4565,6 +5170,7 @@ class L5ExpertProjection(nn.Module):
         self.box_bits = r
         self.symmetric = bool(symmetric)
         self.use_subgain = bool(use_subgain)
+        self.dual_grid = dg
         self.input_transform = in_tf
         self.rht_seed = int(rht_seed)
         self.rht_block_size = int(rht_block_size)
@@ -4579,6 +5185,7 @@ class L5ExpertProjection(nn.Module):
             "group_size": L5_GROUP_SIZE,
             "symmetric": self.symmetric,
             "use_subgain": self.use_subgain,
+            "dual_grid": self.dual_grid,
             "input_transform": self.input_transform,
             "backend": self.backend,
         }
@@ -4609,6 +5216,7 @@ class L5ExpertProjection(nn.Module):
             box_bits=self.box_bits,
             symmetric=self.symmetric,
             use_subgain=self.use_subgain,
+            dual_grid=self.dual_grid,
             lhs_indices=lhs,
         )
 
@@ -4630,6 +5238,7 @@ class L5ExpertProjection(nn.Module):
             box_bits=self.box_bits,
             symmetric=self.symmetric,
             use_subgain=self.use_subgain,
+            dual_grid=self.dual_grid,
             sorted_indices=sorted_indices,
             backend=self.backend if backend is None else backend,
         )
@@ -4657,6 +5266,7 @@ class L5ExpertProjection(nn.Module):
         encoder_mode: str = "fast",
         use_subgain: bool = True,
         symmetric: bool = True,
+        dual_grid: bool = False,
         rht_sign_bits: mx.array | None = None,
         rht_seed: int = DEFAULT_L5_RHT_SEED,
         rht_block_size: int = DEFAULT_L5_RHT_BLOCK_SIZE,
@@ -4680,6 +5290,7 @@ class L5ExpertProjection(nn.Module):
             rht_block_size=rht_block_size,
             use_subgain=use_subgain,
             symmetric=symmetric,
+            dual_grid=dual_grid,
             alpha_grid=alpha_grid,
             chunk_rows=chunk_rows,
             return_stats=False,
@@ -4690,6 +5301,7 @@ class L5ExpertProjection(nn.Module):
             box_bits=box_bits,
             symmetric=symmetric,
             use_subgain=use_subgain,
+            dual_grid=dual_grid,
             input_transform=input_transform,
             rht_sign_bits=eff_sb,
             rht_seed=rht_seed,
@@ -4807,6 +5419,7 @@ class FastL5SwitchGLUAdapter(nn.Module):
         encoder_mode: str = "fast",
         use_subgain: bool = True,
         symmetric: bool = True,
+        dual_grid: bool = False,
         input_transform: str = "fwht64",
         grouped_min_tokens: int = DEFAULT_L5_GROUPED_MIN_TOKENS,
         fused_swiglu_min_rows: int = DEFAULT_L5_FUSED_SWIGLU_MIN_ROWS,
@@ -4834,6 +5447,7 @@ class FastL5SwitchGLUAdapter(nn.Module):
             encoder_mode=encoder_mode,
             use_subgain=use_subgain,
             symmetric=symmetric,
+            dual_grid=dual_grid,
             backend=backend,
             alpha_grid=alpha_grid,
             chunk_rows=chunk_rows,
@@ -4845,6 +5459,7 @@ class FastL5SwitchGLUAdapter(nn.Module):
             encoder_mode=encoder_mode,
             use_subgain=use_subgain,
             symmetric=symmetric,
+            dual_grid=dual_grid,
             backend=backend,
             alpha_grid=alpha_grid,
             chunk_rows=chunk_rows,
