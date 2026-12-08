@@ -11,6 +11,7 @@ import pytest
 from fast_shared.kv_quant import (
     DEFAULT_QUAROT_N_HOT,
     DEFAULT_QUAROT_N_SINKS,
+    DEFAULT_QUAROT_N_SINKS_LEGACY,
     DEFAULT_QUAROT_PAGE_SIZE,
     QuantizedKVCache,
     fused_quantized_sdpa,
@@ -49,15 +50,23 @@ def _fp32_sdpa_ref(
 
 
 def test_quantized_kv_cache_sink_hot_window_defaults_and_invariants_cpu() -> None:
-    """Verify `fs-hnqq`: Sink4+Hot32 window, 0.0-drift chunking, rewind_to, PrefixTree, and compact_rows."""
+    """Verify `fs-hnqq` + `fs-k7w2`: Sink8+Hot32 default, Sink4+Hot32 compat, 0.0-drift chunking, rewind, PrefixTree."""
     with mx.stream(mx.cpu):
+        # Default bf16_window=True uses Sink8+Hot32 (`fs-k7w2`)
         c_q4_win = QuantizedKVCache(step=32, bits=4, group_size=64, use_quarot=True, bf16_window=True)
         assert c_q4_win.has_bf16_window
+        assert DEFAULT_QUAROT_N_SINKS == 8 and DEFAULT_QUAROT_N_SINKS_LEGACY == 4
         assert (c_q4_win.n_sinks, c_q4_win.n_hot, c_q4_win.page_size) == (
             DEFAULT_QUAROT_N_SINKS,
             DEFAULT_QUAROT_N_HOT,
             DEFAULT_QUAROT_PAGE_SIZE,
         )
+
+        # Explicit n_sinks=4 preserves full Sink4+Hot32 compatibility (`d77b08c`)
+        c_s4 = QuantizedKVCache(
+            step=32, bits=4, group_size=64, use_quarot=True, bf16_window=True, n_sinks=DEFAULT_QUAROT_N_SINKS_LEGACY
+        )
+        assert (c_s4.n_sinks, c_s4.n_hot, c_s4.page_size) == (4, 32, 32)
 
         c_q8 = QuantizedKVCache(step=32, bits=8, group_size=64, use_quarot=False)
         assert not c_q8.has_bf16_window
@@ -71,59 +80,64 @@ def test_quantized_kv_cache_sink_hot_window_defaults_and_invariants_cpu() -> Non
         k_all = mx.array(rng.standard_normal((b, h_kv, total_len, d)).astype(np.float32), dtype=mx.bfloat16)
         v_all = mx.array(rng.standard_normal((b, h_kv, total_len, d)).astype(np.float32), dtype=mx.bfloat16)
 
-        # 1. Exact 0.0-drift equivalence: 1-shot vs uneven chunked vs token-by-token decode
-        c_one = QuantizedKVCache(step=32, bits=4, group_size=64, use_quarot=True, bf16_window=True)
-        c_one.write(k_all, v_all)
+        # 1. Exact 0.0-drift equivalence across both Sink4+Hot32 and Sink8+Hot32: 1-shot vs uneven vs 1-tok
+        for n_sk in (4, 8):
+            c_one = QuantizedKVCache(step=32, bits=4, group_size=64, use_quarot=True, bf16_window=True, n_sinks=n_sk)
+            c_one.write(k_all, v_all)
 
-        c_uneven = QuantizedKVCache(step=32, bits=4, group_size=64, use_quarot=True, bf16_window=True)
-        pos = 0
-        for step_len in (2, 5, 19, 14, 33, 1, 31):
-            c_uneven.write(k_all[:, :, pos : pos + step_len, :], v_all[:, :, pos : pos + step_len, :])
-            pos += step_len
-        assert pos == total_len
+            c_uneven = QuantizedKVCache(step=32, bits=4, group_size=64, use_quarot=True, bf16_window=True, n_sinks=n_sk)
+            pos = 0
+            for step_len in (2, 5, 19, 14, 33, 1, 31):
+                c_uneven.write(k_all[:, :, pos : pos + step_len, :], v_all[:, :, pos : pos + step_len, :])
+                pos += step_len
+            assert pos == total_len
 
-        c_tok = QuantizedKVCache(step=32, bits=4, group_size=64, use_quarot=True, bf16_window=True)
-        for t in range(total_len):
-            c_tok.write(k_all[:, :, t : t + 1, :], v_all[:, :, t : t + 1, :])
+            c_tok = QuantizedKVCache(step=32, bits=4, group_size=64, use_quarot=True, bf16_window=True, n_sinks=n_sk)
+            for t in range(total_len):
+                c_tok.write(k_all[:, :, t : t + 1, :], v_all[:, :, t : t + 1, :])
 
-        k1, v1 = c_one.fetch_dequantized()
-        k2, v2 = c_uneven.fetch_dequantized()
-        k3, v3 = c_tok.fetch_dequantized()
-        mx.eval(k1, v1, k2, v2, k3, v3)
-        assert float(mx.max(mx.abs(k1 - k2)).item()) == 0.0
-        assert float(mx.max(mx.abs(v1 - v2)).item()) == 0.0
-        assert float(mx.max(mx.abs(k1 - k3)).item()) == 0.0
-        assert float(mx.max(mx.abs(v1 - v3)).item()) == 0.0
-        # Sink [0:4] and hot tail [68:105] stay exact BF16
-        assert c_one.sink_len == 4 and c_one.n_sealed == 64 and c_one.hot_len == 37
-        assert float(mx.max(mx.abs(k1[:, :, :4, :] - k_all[:, :, :4, :])).item()) == 0.0
-        assert float(mx.max(mx.abs(k1[:, :, 68:, :] - k_all[:, :, 68:, :])).item()) == 0.0
+            k1, v1 = c_one.fetch_dequantized()
+            k2, v2 = c_uneven.fetch_dequantized()
+            k3, v3 = c_tok.fetch_dequantized()
+            mx.eval(k1, v1, k2, v2, k3, v3)
+            assert float(mx.max(mx.abs(k1 - k2)).item()) == 0.0
+            assert float(mx.max(mx.abs(v1 - v2)).item()) == 0.0
+            assert float(mx.max(mx.abs(k1 - k3)).item()) == 0.0
+            assert float(mx.max(mx.abs(v1 - v3)).item()) == 0.0
+            # Sink [0:n_sk] and hot tail [n_sk+64:105] stay exact BF16
+            assert c_one.sink_len == n_sk and c_one.n_sealed == 64 and c_one.hot_len == (total_len - n_sk - 64)
+            assert float(mx.max(mx.abs(k1[:, :, :n_sk, :] - k_all[:, :, :n_sk, :])).item()) == 0.0
+            assert float(mx.max(mx.abs(k1[:, :, n_sk + 64 :, :] - k_all[:, :, n_sk + 64 :, :])).item()) == 0.0
 
-        # 2. Exact 0.0-drift rewind_to across a seal boundary (via 1-page BF16 backup)
-        # First seal happens at 4 + 32 + 32 = 68; second seal happens at 4 + 64 + 32 = 100.
-        c_rw = QuantizedKVCache(step=32, bits=4, group_size=64, use_quarot=True, bf16_window=True)
-        c_rw.write(k_all[:, :, :98, :], v_all[:, :, :98, :])  # 4 sink + 32 sealed + 62 hot
-        assert c_rw.n_sealed == 32 and c_rw.hot_len == 62
-        k_pre, v_pre = c_rw.fetch_dequantized()
-        mx.eval(k_pre, v_pre)
-        # Advance 4 tokens across the second seal boundary (98 -> 102 seals 32 more -> 64 sealed, 34 hot)
-        c_rw.write(k_all[:, :, 98:102, :], v_all[:, :, 98:102, :])
-        assert c_rw.n_sealed == 64 and c_rw.hot_len == 34
-        c_rw.rewind_to(98)
-        assert c_rw.offset == 98 and c_rw.n_sealed == 32 and c_rw.hot_len == 62
-        k_post, v_post = c_rw.fetch_dequantized()
-        mx.eval(k_post, v_post)
-        assert float(mx.max(mx.abs(k_pre - k_post)).item()) == 0.0
-        assert float(mx.max(mx.abs(v_pre - v_post)).item()) == 0.0
+        # 2. Exact 0.0-drift rewind_to across a seal boundary (Sink4+Hot32 and Sink8+Hot32)
+        for n_sk in (4, 8):
+            # Second seal boundary is at n_sk + 64 + 32 = 100 (n_sk=4) or 104 (n_sk=8)
+            pre_cut = n_sk + 64 + 30
+            post_cut = n_sk + 64 + 34
+            k_ext = mx.concatenate([k_all, k_all[:, :, :8, :]], axis=2)
+            v_ext = mx.concatenate([v_all, v_all[:, :, :8, :]], axis=2)
+            c_rw = QuantizedKVCache(step=32, bits=4, group_size=64, use_quarot=True, bf16_window=True, n_sinks=n_sk)
+            c_rw.write(k_ext[:, :, :pre_cut, :], v_ext[:, :, :pre_cut, :])
+            assert c_rw.n_sealed == 32 and c_rw.hot_len == 62
+            k_pre, v_pre = c_rw.fetch_dequantized()
+            mx.eval(k_pre, v_pre)
+            c_rw.write(k_ext[:, :, pre_cut:post_cut, :], v_ext[:, :, pre_cut:post_cut, :])
+            assert c_rw.n_sealed == 64 and c_rw.hot_len == 34
+            c_rw.rewind_to(pre_cut)
+            assert c_rw.offset == pre_cut and c_rw.n_sealed == 32 and c_rw.hot_len == 62
+            k_post, v_post = c_rw.fetch_dequantized()
+            mx.eval(k_post, v_post)
+            assert float(mx.max(mx.abs(k_pre - k_post)).item()) == 0.0
+            assert float(mx.max(mx.abs(v_pre - v_post)).item()) == 0.0
 
-        # Deep rewind into sealed region and into sink
-        c_rw.rewind_to(20)
-        assert c_rw.offset == 20 and c_rw.sink_len == 4 and c_rw.n_sealed == 16 and c_rw.hot_len == 0
-        c_rw.rewind_to(2)
-        assert c_rw.offset == 2 and c_rw.sink_len == 2 and c_rw.n_sealed == 0 and c_rw.hot_len == 0
+            # Deep rewind into sealed region and into sink
+            c_rw.rewind_to(20)
+            assert c_rw.offset == 20 and c_rw.sink_len == n_sk and c_rw.n_sealed == (20 - n_sk) and c_rw.hot_len == 0
+            c_rw.rewind_to(2)
+            assert c_rw.offset == 2 and c_rw.sink_len == 2 and c_rw.n_sealed == 0 and c_rw.hot_len == 0
 
         # 3. Exact 0.0-drift PrefixTree extract_window_payload / append_window_payloads across odd lengths
-        for cut in (3, 4, 13, 36, 37, 68, 105):
+        for cut in (3, 4, 8, 13, 36, 37, 68, 72, 105):
             c_ref = QuantizedKVCache(step=32, bits=4, group_size=64, use_quarot=True, bf16_window=True)
             c_ref.write(k_all[:, :, :cut, :], v_all[:, :, :cut, :])
             pl = c_ref.extract_window_payload(0, cut)
@@ -136,18 +150,34 @@ def test_quantized_kv_cache_sink_hot_window_defaults_and_invariants_cpu() -> Non
             assert float(mx.max(mx.abs(kr - ks)).item()) == 0.0
             assert float(mx.max(mx.abs(vr - vs)).item()) == 0.0
 
+        # Cross-restore compatibility: Sink4 payload -> Sink8 cache AND Sink8 payload -> Sink4 cache
+        c_s4_src = QuantizedKVCache(step=32, bits=4, group_size=64, use_quarot=True, bf16_window=True, n_sinks=4)
+        c_s4_src.write(k_all, v_all)
+        pl_s4 = c_s4_src.extract_window_payload(0, total_len)
+        c_s8_dst = QuantizedKVCache(step=32, bits=4, group_size=64, use_quarot=True, bf16_window=True, n_sinks=8)
+        c_s8_dst.append_window_payloads([pl_s4])
+        assert c_s8_dst.offset == total_len and c_s8_dst.sink_len == 8
+        k_s4_ref, v_s4_ref = c_s4_src.fetch_dequantized()
+        k_s8_got, v_s8_got = c_s8_dst.fetch_dequantized()
+        mx.eval(k_s4_ref, v_s4_ref, k_s8_got, v_s8_got)
+        assert float(mx.max(mx.abs(k_s4_ref - k_s8_got)).item()) == 0.0
+        assert float(mx.max(mx.abs(v_s4_ref - v_s8_got)).item()) == 0.0
+
         # Incremental multi-chunk PrefixTree restore ([0:32], [32:64], [64:105])
+        c_one_s8 = QuantizedKVCache(step=32, bits=4, group_size=64, use_quarot=True, bf16_window=True)
+        c_one_s8.write(k_all, v_all)
+        k1_s8, v1_s8 = c_one_s8.fetch_dequantized()
         chunks = [
-            c_one.extract_window_payload(0, 32),
-            c_one.extract_window_payload(32, 64),
-            c_one.extract_window_payload(64, 105),
+            c_one_s8.extract_window_payload(0, 32),
+            c_one_s8.extract_window_payload(32, 64),
+            c_one_s8.extract_window_payload(64, 105),
         ]
         c_multi = QuantizedKVCache(step=32, bits=4, group_size=64, use_quarot=True, bf16_window=True)
         c_multi.append_window_payloads(chunks)
         km, vm = c_multi.fetch_dequantized()
-        mx.eval(km, vm)
-        assert float(mx.max(mx.abs(k1 - km)).item()) == 0.0
-        assert float(mx.max(mx.abs(v1 - vm)).item()) == 0.0
+        mx.eval(k1_s8, v1_s8, km, vm)
+        assert float(mx.max(mx.abs(k1_s8 - km)).item()) == 0.0
+        assert float(mx.max(mx.abs(v1_s8 - vm)).item()) == 0.0
 
         # 4. compact_rows preserves sink + sealed + hot rows identically
         c_cmp = QuantizedKVCache(step=32, bits=4, group_size=64, use_quarot=True, bf16_window=True)
@@ -157,11 +187,11 @@ def test_quantized_kv_cache_sink_hot_window_defaults_and_invariants_cpu() -> Non
         kc, vc = c_cmp.fetch_dequantized()
         mx.eval(kc, vc)
         assert kc.shape[0] == 1
-        assert float(mx.max(mx.abs(kc[0] - k1[1])).item()) == 0.0
-        assert float(mx.max(mx.abs(vc[0] - v1[1])).item()) == 0.0
+        assert float(mx.max(mx.abs(kc[0] - k1_s8[1])).item()) == 0.0
+        assert float(mx.max(mx.abs(vc[0] - v1_s8[1])).item()) == 0.0
 
         # 5. Legacy slice_quantized + append_cached_quantized remains compatible
-        sl = c_one.slice_quantized(0, 40)
+        sl = c_one_s8.slice_quantized(0, 40)
         c_leg = QuantizedKVCache(step=32, bits=4, group_size=64, use_quarot=True, bf16_window=True)
         c_leg.append_cached_quantized(*sl)
         assert c_leg.offset == 40
