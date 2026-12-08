@@ -907,8 +907,11 @@ class IVFPQ4DIndex:
         *,
         top_k: int,
         eff_rerank_k: int,
+        cpu_backend: CpuBackendMode = "auto",
+        max_threads: int = 0,
+        polish_extra: int = 48,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Exact O(n_allowed) in-scan scorer for high-selectivity filters (1.00 exact recall!)."""
+        """Exact / C++ zero-copy bitset FastScan scorer for high-selectivity filters (high recall, zero leaks)."""
         q_n = int(q_norm.shape[0])
         n_allowed = int(allowed_vidx.size)
         out_sc = np.full((q_n, top_k), -1e30, dtype=np.float32)
@@ -918,8 +921,9 @@ class IVFPQ4DIndex:
         eff_k = min(int(top_k), n_allowed)
         allowed_doc_ids = self.doc_ids_i64[allowed_vidx]
 
-        # Exact FP16 direct scoring when rerank store is present and allowed set is small
-        if self.rerank_fp16 is not None and (eff_rerank_k >= n_allowed or (eff_rerank_k > 0 and n_allowed <= 2048)):
+        # Tiny allowed sets (<= max(eff_rerank_k, 128) rows): direct FP16 scoring takes < 0.05 ms and is 100% exact.
+        direct_fp16_cap = max(int(eff_rerank_k), 128)
+        if self.rerank_fp16 is not None and (eff_rerank_k >= n_allowed or (eff_rerank_k > 0 and n_allowed <= direct_fp16_cap)):
             sub_rr = self.rerank_fp16[allowed_vidx].astype(np.float32)
             q_f16 = q_norm.astype(np.float16).astype(np.float32)
             exact_sc = (q_f16 @ sub_rr.T).astype(np.float32)
@@ -937,7 +941,52 @@ class IVFPQ4DIndex:
                 out_id[qi, :eff_k] = c_ids[order]
             return out_sc, out_id
 
-        # Direct pq4d_c16 extraction strictly from allowed slots
+        # Zero-copy C++ bitset FastScan across allowed slots + top-stage1_k FP16 polish
+        # (avoids copying thousands of scattered FP16 mmap rows into Python/NumPy).
+        pq_filt_fn = getattr(_cpu_kernels, "pq4d_c16_search_topk_fastscan", pq4d_c16_topk_dense_fastscan)
+        if cpu_backend != "numpy" and _fn_accepts_kwarg(pq_filt_fn, "allow_bitset"):
+            total_slots = int(self.slot_doc_ids.shape[0])
+            allowed_slots = self.vec_to_slot[allowed_vidx]
+            slot_bitset = pack_allow_bitset(allowed_slots, total_slots)
+            stage1_k = (
+                min(n_allowed, max(eff_k, int(eff_rerank_k), 128))
+                if (self.rerank_fp16 is not None and eff_rerank_k > 0)
+                else eff_k
+            )
+            eff_polish = max(int(polish_extra), 48)
+            slot_i, slot_s = pq_filt_fn(
+                q_rot,
+                q_const,
+                self.codebook_f32,
+                self.packed_blocks,
+                self.slot_scale_bias_f16,
+                num_vectors=total_slots,
+                k=stage1_k,
+                polish_extra=eff_polish,
+                allow_bitset=slot_bitset,
+                cpu_backend=cpu_backend,
+                max_threads=int(max_threads),
+            )
+            for qi in range(q_n):
+                s_row = slot_i[qi]
+                valid = (s_row >= 0) & (self.slot_doc_ids[np.maximum(s_row, 0)] >= 0)
+                v_slots = s_row[valid]
+                if v_slots.size == 0:
+                    continue
+                c_ids = self.slot_doc_ids[v_slots]
+                if self.rerank_fp16 is not None and eff_rerank_k > 0:
+                    c_vidx = self.slot_vec_idx[v_slots]
+                    q_f16 = q_norm[qi].astype(np.float16).astype(np.float32)
+                    c_sc = (self.rerank_fp16[c_vidx].astype(np.float32) @ q_f16).astype(np.float32)
+                else:
+                    c_sc = slot_s[qi][valid]
+                take = min(eff_k, int(c_ids.size))
+                order = np.lexsort((c_ids, -c_sc))[:take]
+                out_sc[qi, :take] = c_sc[order]
+                out_id[qi, :take] = c_ids[order]
+            return out_sc, out_id
+
+        # Pure-NumPy fallback: direct pq4d_c16 extraction strictly from allowed slots
         slots = self.vec_to_slot[allowed_vidx]
         blk_idx = slots >> 5
         lane_idx = slots & 31
@@ -1049,6 +1098,9 @@ class IVFPQ4DIndex:
                     allowed_vidx,
                     top_k=int(top_k),
                     eff_rerank_k=eff_rerank_k,
+                    cpu_backend=cpu_backend,
+                    max_threads=eff_thr_cfg,
+                    polish_extra=polish_extra,
                 )
                 return (sc_d[0], id_d[0]) if was_1d else (sc_d, id_d)
 
@@ -1097,11 +1149,21 @@ class IVFPQ4DIndex:
         slot_doc_2d = self.slot_doc_ids.reshape(self.total_blocks, 32)
         slot_sb_3d = self.slot_scale_bias_f16.reshape(self.total_blocks, 32, 2)
 
-        # Feature-detect Wave 1 C++ block_ids fast-path if available
+        # Feature-detect Wave 1 C++ block_ids & allow_bitset fast-paths
         pq_block_fn = getattr(_cpu_kernels, "pq4d_c16_search_topk_fastscan", None)
         if not _fn_accepts_kwarg(pq_block_fn, "block_ids"):
             pq_block_fn = pq4d_c16_topk_dense_fastscan
         has_cpp_block_ids = _fn_accepts_kwarg(pq_block_fn, "block_ids") and allow_bitset is None
+        has_cpp_filtered_block_ids = (
+            allow_bitset is not None
+            and cpu_backend != "numpy"
+            and _fn_accepts_kwarg(pq_block_fn, "block_ids")
+            and _fn_accepts_kwarg(pq_block_fn, "allow_bitset")
+        )
+        slot_bitset_shared: np.ndarray | None = None
+        if has_cpp_filtered_block_ids:
+            assert allowed_vidx is not None
+            slot_bitset_shared = pack_allow_bitset(self.vec_to_slot[allowed_vidx], total_slots)
 
         if allow_bitset is not None:
             assert allowed_vidx is not None
@@ -1208,11 +1270,61 @@ class IVFPQ4DIndex:
                 out_sc[qi, :take] = c_sc[order]
                 out_id[qi, :take] = c_ids[order]
             else:
-                # In-scan bitset filter with 32-doc block-skipping (skip every block whose bitset slice is 0!)
+                # Zero-copy C++ in-scan bitset + block_ids fast-path (no packed_blocks/scale_bias copy!)
                 assert allowed_vidx is not None
                 probed_blks = np.concatenate(
                     [np.arange(b0, b1, dtype=np.int32) for b0, b1 in ranges]
                 )
+                target_k = min(int(top_k), int(allowed_vidx.size))
+                if has_cpp_filtered_block_ids and slot_bitset_shared is not None:
+                    sub_slots = int(probed_blks.size) * 32
+                    k_req = min(stage1_k, sub_slots, int(allowed_vidx.size))
+                    eff_thr = 1 if (eff_thr_cfg == 0 and sub_slots <= 8192) else eff_thr_cfg
+                    loc_i, loc_s = pq_block_fn(
+                        q_rot[qi],
+                        q_const[qi],
+                        self.codebook_f32,
+                        self.packed_blocks,
+                        self.slot_scale_bias_f16,
+                        num_vectors=total_slots,
+                        k=k_req,
+                        polish_extra=polish_extra,
+                        allow_bitset=slot_bitset_shared,
+                        block_ids=probed_blks,
+                        cpu_backend=cpu_backend,
+                        max_threads=eff_thr,
+                    )
+                    valid = (loc_i >= 0) & (self.slot_doc_ids[np.maximum(loc_i, 0)] >= 0)
+                    v_slots = loc_i[valid]
+                    if int(v_slots.size) < target_k:
+                        fb_sc, fb_id = self._score_allowed_direct(
+                            q_norm[qi : qi + 1],
+                            q_rot[qi : qi + 1],
+                            q_const[qi : qi + 1],
+                            allowed_vidx,
+                            top_k=int(top_k),
+                            eff_rerank_k=eff_rerank_k,
+                            cpu_backend=cpu_backend,
+                            max_threads=eff_thr_cfg,
+                            polish_extra=polish_extra,
+                        )
+                        out_sc[qi] = fb_sc[0]
+                        out_id[qi] = fb_id[0]
+                        continue
+                    c_ids = self.slot_doc_ids[v_slots]
+                    if self.rerank_fp16 is not None and eff_rerank_k > 0:
+                        c_vidx = self.slot_vec_idx[v_slots]
+                        q_f16 = q_norm[qi].astype(np.float16).astype(np.float32)
+                        c_sc = (self.rerank_fp16[c_vidx].astype(np.float32) @ q_f16).astype(np.float32)
+                    else:
+                        c_sc = loc_s[valid]
+                    take = min(int(top_k), int(c_ids.size))
+                    order = np.lexsort((c_ids, -c_sc))[:take]
+                    out_sc[qi, :take] = c_sc[order]
+                    out_id[qi, :take] = c_ids[order]
+                    continue
+
+                # Fallback pure-NumPy in-scan bitset filter with 32-doc block-skipping
                 blk_vidx = slot_vidx_2d[probed_blks]
                 safe_u64 = np.maximum(blk_vidx, 0).astype(np.uint64)
                 lane_ok = (blk_vidx >= 0) & (
@@ -1225,7 +1337,6 @@ class IVFPQ4DIndex:
                 n_allowed_here = int(np.sum(surv_ok))
 
                 # Adversarial filter safety: if probed lists contain fewer than min(top_k, n_allowed), backfill directly!
-                target_k = min(int(top_k), int(allowed_vidx.size))
                 if n_allowed_here < target_k:
                     fb_sc, fb_id = self._score_allowed_direct(
                         q_norm[qi : qi + 1],
@@ -1234,6 +1345,9 @@ class IVFPQ4DIndex:
                         allowed_vidx,
                         top_k=int(top_k),
                         eff_rerank_k=eff_rerank_k,
+                        cpu_backend=cpu_backend,
+                        max_threads=eff_thr_cfg,
+                        polish_extra=polish_extra,
                     )
                     out_sc[qi] = fb_sc[0]
                     out_id[qi] = fb_id[0]
