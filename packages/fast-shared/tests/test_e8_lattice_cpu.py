@@ -12,6 +12,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+import fast_shared.e8_lattice as e8_lattice_mod
 from fast_shared.e8_lattice import (
     DEFAULT_E8_CL1152_MIN_K,
     DEFAULT_E8_FUSED_SWIGLU_MIN_ROWS,
@@ -20,6 +21,7 @@ from fast_shared.e8_lattice import (
     E8_GROUP_SIZE,
     E8ExpertProjection,
     FastE8SwitchGLUAdapter,
+    _select_k_lanes,
     dequantize_e8_2b_cl1152_np,
     dequantize_e8_np,
     discover_e8_layer_files,
@@ -29,6 +31,7 @@ from fast_shared.e8_lattice import (
     fwht64_metal,
     gather_qmm_e8,
     gather_qmm_e8_cl1152,
+    gather_qmm_e8_cl1152_grouped,
     gather_qmm_e8_grouped,
     load_e8_layer_tensors,
     load_e8_switch_glu_adapter,
@@ -68,16 +71,23 @@ def _bf16_u16(arr: mx.array) -> np.ndarray:
     return np.asarray(arr_bf.view(mx.uint16))
 
 
+def _cpu_only_requested() -> bool:
+    return (
+        os.environ.get("FAST_SILICON_CPU_ONLY") == "1"
+        or os.environ.get("MLX_DEFAULT_DEVICE", "").strip().lower() == "cpu"
+    )
+
+
 def _has_metal() -> bool:
-    if os.environ.get("FAST_SILICON_CPU_ONLY") == "1":
+    if _cpu_only_requested():
         return False
     return mx.metal.is_available()
 
 
 @pytest.fixture(autouse=True)
 def _honor_cpu_only_env():
-    """Force mx.cpu for every test when FAST_SILICON_CPU_ONLY=1 (never touches host GPU)."""
-    if os.environ.get("FAST_SILICON_CPU_ONLY") == "1":
+    """Force mx.cpu for every test when FAST_SILICON_CPU_ONLY=1 or MLX_DEFAULT_DEVICE=cpu."""
+    if _cpu_only_requested():
         prev = mx.default_device()
         mx.set_default_device(mx.cpu)
         try:
@@ -746,5 +756,284 @@ def test_e8_expert_projection_and_switch_glu_cl1152_gating_cpu(tmp_path: Path) -
         # On CPU, _metal_active() is False so inline_2b does not eagerly repack
         assert ad_loaded.gate_up_proj.codes is not None
         assert ad_loaded.gate_up_proj.cl1152_weights is None
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+# ---------------------------------------------------------------------------
+# 8. Optimal Non-Pow2 `_select_k_lanes`, `avg<1.0` Bypass & Zero-Unpack `cl1152` Grouped
+# ---------------------------------------------------------------------------
+
+
+def test_select_k_lanes_non_pow2_and_cap() -> None:
+    expected = {
+        64: 1,
+        128: 2,
+        192: 1,
+        256: 4,
+        320: 2,
+        512: 8,
+        1024: 16,
+        1280: 8,
+        1536: 8,
+        2048: 32,
+        2560: 16,
+        2816: 16,
+        3072: 16,
+        3584: 32,
+        4096: 32,
+        4608: 16,
+        9216: 32,
+        11008: 32,
+    }
+    for k_dim, want in expected.items():
+        assert _select_k_lanes(k_dim) == want, (
+            f"k_dim={k_dim}: got {_select_k_lanes(k_dim)}, want {want}"
+        )
+    assert _select_k_lanes(4096, max_k_lanes=16) == 16
+    assert _select_k_lanes(2560, max_k_lanes=8) == 8
+
+
+@pytest.mark.parametrize("symmetric", [True, False])
+def test_gather_qmm_e8_cl1152_grouped_and_sparse_bypass_parity(symmetric: bool) -> None:
+    rng = np.random.default_rng(20261220 + int(symmetric))
+    prev_dev = mx.default_device()
+    devices = [mx.cpu, mx.gpu] if _has_metal() else [mx.cpu]
+    try:
+        for dev in devices:
+            mx.set_default_device(dev)
+            # Boundary (E=3, N=133, K=192) exercises k_lanes=1, non-aligned N & K, and tail masking
+            e_dim, n_dim, k_dim = 3, 133, 192
+            w_np = (rng.standard_normal((e_dim, n_dim, k_dim)) * 0.15).astype(np.float32)
+            c2, s2 = quantize_e8_block(w_np, bits=2, symmetric=symmetric, alpha_grid=(1.0,))
+            cl2 = pack_e8_2b_cl1152_mx(c2, s2)
+            c3, s3 = quantize_e8_block(w_np, bits=3, symmetric=symmetric, alpha_grid=(1.75,))
+            rhs_sorted = mx.array([0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2], dtype=mx.uint32)
+            lhs_exp = mx.array(np.arange(12, dtype=np.uint32), dtype=mx.uint32)
+            rhs_lt1 = mx.array([0, 2], dtype=mx.uint32)  # avg_per_exp = 2/3 < 1.0 bypass!
+            rhs_uns = mx.array([[0, 2], [2, 1]], dtype=mx.uint32)
+            mx.eval(c2, s2, cl2, c3, s3, rhs_sorted, lhs_exp, rhs_lt1, rhs_uns)  # guard: allow-eval
+
+            dts = (mx.float32, mx.float16, mx.bfloat16) if dev == mx.gpu else (mx.float32, mx.bfloat16)
+            for dt in dts:
+                x_mx = mx.array(
+                    (rng.standard_normal((12, k_dim)) * 0.25).astype(np.float32), dtype=dt
+                )
+                mx.eval(x_mx)  # guard: allow-eval
+                tol = 1e-5 if dt == mx.float32 else (5e-3 if dt == mx.float16 else 2e-2)
+
+                # Direct avg_per_exp < 1.0 bypass parity for both E8-3b and E8-2b cl1152
+                y3_ref = gather_qmm_e8(x_mx[:2], c3, s3, rhs_lt1, bits=3, symmetric=symmetric)
+                y3_lt1 = gather_qmm_e8_grouped(
+                    x_mx[:2], c3, s3, None, rhs_lt1, bits=3, symmetric=symmetric, sorted_indices=True
+                )
+                y2_ref = gather_qmm_e8(x_mx[:2], c2, s2, rhs_lt1, bits=2, symmetric=symmetric)
+                y2_lt1 = gather_qmm_e8_cl1152_grouped(
+                    x_mx[:2], cl2, None, rhs_lt1, n_dim=n_dim, symmetric=symmetric, sorted_indices=True
+                )
+                mx.eval(y3_ref, y3_lt1, y2_ref, y2_lt1)  # guard: allow-eval
+                assert _min_row_cos(
+                    np.asarray(y3_lt1.astype(mx.float32)),  # guard: allow-fp32
+                    np.asarray(y3_ref.astype(mx.float32)),  # guard: allow-fp32
+                ) >= 0.9999
+                assert _min_row_cos(
+                    np.asarray(y2_lt1.astype(mx.float32)),  # guard: allow-fp32
+                    np.asarray(y2_ref.astype(mx.float32)),  # guard: allow-fp32
+                ) >= 0.9999
+
+                # Grouped cl1152 across sparse, simdgroup, nax, and unsorted 2D rhs
+                y_sep_ref = gather_qmm_e8_grouped(
+                    x_mx, c2, s2, lhs_exp, rhs_sorted, bits=2, symmetric=symmetric, sorted_indices=True
+                )
+                mx.eval(y_sep_ref)  # guard: allow-eval
+                ref_f32 = np.asarray(y_sep_ref.astype(mx.float32))  # guard: allow-fp32
+
+                cfgs: list[tuple[str, int | None, mx.array | None]] = [
+                    ("auto", None, lhs_exp),
+                    ("auto", None, None),
+                    ("auto", 4, lhs_exp),
+                    ("simdgroup", 16, lhs_exp),
+                    ("simdgroup", 32, None),
+                ]
+                if dev == mx.gpu and supports_metal4_bf16() and dt in (mx.float16, mx.bfloat16):
+                    cfgs.extend([("nax", 16, lhs_exp), ("nax", 32, None), ("nax", 64, lhs_exp)])
+
+                for be, bt, l_in in cfgs:
+                    y_cl = gather_qmm_e8_cl1152_grouped(
+                        x_mx,
+                        cl2,
+                        l_in,
+                        rhs_sorted,
+                        n_dim=n_dim,
+                        symmetric=symmetric,
+                        sorted_indices=True,
+                        b_tile=bt,
+                        backend=be,
+                    )
+                    mx.eval(y_cl)  # guard: allow-eval
+                    assert y_cl.shape == (12, n_dim) and y_cl.dtype == dt
+                    got_f32 = np.asarray(y_cl.astype(mx.float32))  # guard: allow-fp32
+                    assert float(np.max(np.abs(got_f32 - ref_f32))) <= tol
+                    assert _min_row_cos(got_f32, ref_f32) >= 0.9999
+
+                # Unsorted 2D rhs_indices
+                y_u_sep = gather_qmm_e8_grouped(
+                    x_mx[:2], c2, s2, None, rhs_uns, bits=2, symmetric=symmetric, sorted_indices=False
+                )
+                y_u_cl = gather_qmm_e8_cl1152_grouped(
+                    x_mx[:2], cl2, None, rhs_uns, n_dim=n_dim, symmetric=symmetric, sorted_indices=False
+                )
+                mx.eval(y_u_sep, y_u_cl)  # guard: allow-eval
+                assert y_u_cl.shape == (2, 2, n_dim) and y_u_cl.dtype == dt
+                assert _min_row_cos(
+                    np.asarray(y_u_cl.astype(mx.float32)),  # guard: allow-fp32
+                    np.asarray(y_u_sep.astype(mx.float32)),  # guard: allow-fp32
+                ) >= 0.9999
+
+            # Empty rhs & invalid arguments
+            y_empty = gather_qmm_e8_cl1152_grouped(
+                mx.zeros((1, k_dim), dtype=mx.float16),
+                cl2,
+                None,
+                mx.zeros((0,), dtype=mx.uint32),
+                n_dim=n_dim,
+                symmetric=symmetric,
+            )
+            mx.eval(y_empty)  # guard: allow-eval
+            assert y_empty.shape == (0, n_dim) and y_empty.dtype == mx.float16
+
+            with pytest.raises(ValueError, match="Expected 3D cl1152"):
+                gather_qmm_e8_cl1152_grouped(
+                    mx.zeros((1, k_dim), dtype=mx.float16),
+                    mx.zeros((4, E8_CL1152_WORDS_PER_TILE), dtype=mx.uint32),
+                    None,
+                    mx.zeros((1,), dtype=mx.uint32),
+                    n_dim=n_dim,
+                )
+            with pytest.raises(ValueError, match="Unsupported backend"):
+                gather_qmm_e8_cl1152_grouped(
+                    mx.zeros((1, k_dim), dtype=mx.float16),
+                    cl2,
+                    None,
+                    mx.zeros((0,), dtype=mx.uint32),
+                    n_dim=n_dim,
+                    backend="invalid",
+                )
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+def test_e8_cl1152_grouped_never_calls_unpack_mx(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Guardrail: grouped prefill on cl1152 projections must NEVER allocate unpacked (codes, scales)."""
+
+    def _forbid_unpack(*_args, **_kwargs):
+        raise AssertionError("unpack_e8_2b_cl1152_mx must not be called during grouped prefill!")
+
+    monkeypatch.setattr(e8_lattice_mod, "unpack_e8_2b_cl1152_mx", _forbid_unpack)
+
+    rng = np.random.default_rng(20261221)
+    prev_dev = mx.default_device()
+    devices = [mx.cpu, mx.gpu] if _has_metal() else [mx.cpu]
+    try:
+        for dev in devices:
+            mx.set_default_device(dev)
+            e_dim, h_dim, i_dim, top_k = 8, 1024, 1024, 2
+            gu_c = mx.array(
+                rng.integers(0, 1 << 30, size=(e_dim, 2 * i_dim, h_dim // 16), dtype=np.uint32)
+            )
+            gu_s = mx.array(
+                rng.uniform(0.002, 0.01, size=(e_dim, 2 * i_dim, h_dim // 64)).astype(np.float16)
+            )
+            dn_c = mx.array(
+                rng.integers(0, 1 << 30, size=(e_dim, h_dim, i_dim // 16), dtype=np.uint32)
+            )
+            dn_s = mx.array(
+                rng.uniform(0.002, 0.01, size=(e_dim, h_dim, i_dim // 64)).astype(np.float16)
+            )
+            mx.eval(gu_c, gu_s, dn_c, dn_s)  # guard: allow-eval
+
+            ad_sep = FastE8SwitchGLUAdapter(
+                E8ExpertProjection(gu_c, gu_s, bits=2, symmetric=True),
+                E8ExpertProjection(dn_c, dn_s, bits=2, symmetric=True),
+            )
+            ad_cl = FastE8SwitchGLUAdapter(
+                E8ExpertProjection(
+                    gu_c, gu_s, bits=2, symmetric=True, inline_decode=True, release_separate=True
+                ),
+                E8ExpertProjection(
+                    dn_c, dn_s, bits=2, symmetric=True, inline_decode=True, release_separate=True
+                ),
+            )
+            assert ad_cl.gate_up_proj.codes is None and ad_cl.gate_up_proj.cl1152_weights is not None
+            assert ad_cl.down_proj.codes is None and ad_cl.down_proj.cl1152_weights is not None
+
+            # M=8 triggers grouped prefill (avg=16/8=2.0 -> NAX/simdgroup); M=2 triggers decode
+            for m_tok in (2, 8):
+                x = mx.array(
+                    (rng.standard_normal((m_tok, h_dim)) * 0.2).astype(np.float32),
+                    dtype=mx.bfloat16,
+                )
+                rhs = mx.array(
+                    np.stack(
+                        [rng.choice(e_dim, size=top_k, replace=False) for _ in range(m_tok)],
+                        axis=0,
+                    ),
+                    dtype=mx.uint32,
+                )
+                mx.eval(x, rhs)  # guard: allow-eval
+                y_sep = ad_sep(x, rhs)
+                y_cl = ad_cl(x, rhs)
+                mx.eval(y_sep, y_cl)  # guard: allow-eval
+                assert _min_row_cos(
+                    np.asarray(y_cl.astype(mx.float32)),  # guard: allow-fp32
+                    np.asarray(y_sep.astype(mx.float32)),  # guard: allow-fp32
+                ) >= 0.9999
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+def test_gather_qmm_e8_non_pow2_k_parity() -> None:
+    """Verify exact decode parity on non-power-of-2 K shapes (K=192, 1280, 1536, 2560, 2816)."""
+    rng = np.random.default_rng(20261222)
+    prev_dev = mx.default_device()
+    devices = [mx.cpu, mx.gpu] if _has_metal() else [mx.cpu]
+    try:
+        for dev in devices:
+            mx.set_default_device(dev)
+            k_list = (192, 1280, 1536, 2560, 2816) if dev == mx.gpu else (192, 2560, 2816)
+            for k_dim in k_list:
+                n_dim = 16
+                w_np = (rng.standard_normal((2, n_dim, k_dim)) * 0.1).astype(np.float32)
+                x_np = (rng.standard_normal((1, k_dim)) * 0.25).astype(np.float32)
+                rhs = mx.array([[0, 1]], dtype=mx.uint32)
+                x_mx = mx.array(x_np, dtype=mx.float32)
+
+                for bits in (2, 3):
+                    c, s = quantize_e8_block(
+                        w_np, bits=bits, symmetric=True, alpha_grid=(1.0 if bits == 2 else 1.75,)
+                    )
+                    mx.eval(c, s, x_mx, rhs)  # guard: allow-eval
+                    y_got = gather_qmm_e8(x_mx, c, s, rhs, bits=bits, symmetric=True)
+                    mx.eval(y_got)  # guard: allow-eval
+                    w_deq = dequantize_e8_np(
+                        np.asarray(c), np.asarray(s), bits=bits, symmetric=True
+                    )
+                    y_ref = np.stack(
+                        [x_np[0] @ w_deq[0].T, x_np[0] @ w_deq[1].T], axis=0
+                    )[None, :, :]
+                    got_np = np.asarray(y_got, dtype=np.float32)
+                    rel = float(
+                        np.linalg.norm(got_np - y_ref) / (float(np.linalg.norm(y_ref)) + 1e-12)
+                    )
+                    assert rel < 1e-5, f"dev={dev} bits={bits} K={k_dim}: rel={rel}"
+                    if bits == 2:
+                        cl = pack_e8_2b_cl1152_mx(c, s)
+                        y_cl = gather_qmm_e8_cl1152(x_mx, cl, rhs, n_dim=n_dim, symmetric=True)
+                        mx.eval(y_cl)  # guard: allow-eval
+                        rel_cl = float(
+                            np.linalg.norm(np.asarray(y_cl, dtype=np.float32) - y_ref)
+                            / (float(np.linalg.norm(y_ref)) + 1e-12)
+                        )
+                        assert rel_cl < 1e-5, f"dev={dev} cl1152 K={k_dim}: rel={rel_cl}"
     finally:
         mx.set_default_device(prev_dev)

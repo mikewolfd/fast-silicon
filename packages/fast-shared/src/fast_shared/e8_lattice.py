@@ -180,12 +180,36 @@ def _shift_base(bits: int, symmetric: bool) -> float:
     return -half_m + (0.25 if symmetric else 0.0)
 
 
-def _select_k_lanes(k_dim: int) -> int:
+def _select_k_lanes(k_dim: int, max_k_lanes: int = 32) -> int:
+    """Pick the optimal power-of-2 K-reduction lane count ``<= max_k_lanes``.
+
+    Starts from the largest power-of-2 ``kl_max <= min(max_k_lanes, num_groups)``
+    (preserving threadgroup parallelism, hardware ``simd_sum`` at 32 lanes, and contiguous
+    DRAM burst coalescing for ``RN=4`` kernels), and steps down one octave to
+    ``kl_half = kl_max // 2`` whenever doing so lifts SIMD lane utilization by ``>= 18%``
+    relative (for example: ``K=2560 (40g): 32->16``, ``K=2816 (44g): 32->16``,
+    ``K=1536 (24g): 16->8``, ``K=1280 (20g): 16->8``, ``K=192 (3g): 2->1``).
+    Avoids dropping to ``k_lanes=4`` on large ``K`` (which starves GPU threadgroup
+    occupancy and splits 128 B cache lines on ``RN=4`` decode) and keeps ``k_lanes=32``
+    when already ``>= 87.5%`` utilized (``K=3584, 4096, 9216, 11008``).
+    """
     num_groups = k_dim // E8_GROUP_SIZE
-    k_lanes = 1
-    while (k_lanes << 1) <= min(32, num_groups):
-        k_lanes <<= 1
-    return k_lanes
+    cap = min(max_k_lanes, num_groups)
+    if cap <= 1:
+        return 1
+    kl_max = 1
+    while (kl_max << 1) <= cap:
+        kl_max <<= 1
+    if kl_max == 1:
+        return 1
+    iters_max = (num_groups + kl_max - 1) // kl_max
+    util_max = float(num_groups) / float(iters_max * kl_max)
+    kl_half = kl_max >> 1
+    iters_half = (num_groups + kl_half - 1) // kl_half
+    util_half = float(num_groups) / float(iters_half * kl_half)
+    if util_half >= util_max * 1.18:
+        return kl_half
+    return kl_max
 
 
 # ---------------------------------------------------------------------------
@@ -1177,6 +1201,18 @@ _E8_DECODE_HEADER = r"""
 #include <metal_stdlib>
 using namespace metal;
 
+inline float4 load_x4_e8(const device half* p) {
+    return float4(*(const device half4*)p);
+}
+
+inline float4 load_x4_e8(const device bfloat16_t* p) {
+    return float4(*(const device bfloat4*)p);
+}
+
+inline float4 load_x4_e8(const device float* p) {
+    return *(const device float4*)p;
+}
+
 inline float dot_e8_16b(
     uint code,
     float x0, float x1, float x2, float x3,
@@ -1198,25 +1234,24 @@ inline float dot_e8_16b(
     return d;
 }
 
-inline float dot_e8_24b(
+inline float dot_e8_24b_noshift(
     uint code,
-    float x0, float x1, float x2, float x3,
-    float x4, float x5, float x6, float x7,
+    float4 px0, float4 px1, float x7,
     float xsum,
     float shift0, float shift1
 ) {
+    // px0 = (x0 * 2^0,   x1 * 2^-3,  x2 * 2^-6,  x3 * 2^-9)
+    // px1 = (x4 * 2^-12, x5 * 2^-15, x6 * 2^-18, x7 * 2^-20)
+    // All scaling factors are exact FP32 powers of two (0.0 ULP mantissa scaling),
+    // and every masked 24-bit integer field is < 2^23 (exact in FP32).
     uint p7 = popcount(code & 0x049249u) & 1u;
     float sh = (code & 0x800000u) ? shift1 : shift0;
-    float d = sh * xsum;
-    d = fma(float((code      ) & 7u), x0, d);
-    d = fma(float((code >>  3) & 7u), x1, d);
-    d = fma(float((code >>  6) & 7u), x2, d);
-    d = fma(float((code >>  9) & 7u), x3, d);
-    d = fma(float((code >> 12) & 7u), x4, d);
-    d = fma(float((code >> 15) & 7u), x5, d);
-    d = fma(float((code >> 18) & 7u), x6, d);
-    d = fma(float((((code >> 21) & 3u) << 1) | p7), x7, d);
-    return d;
+    float a = fma(float(code & 0x000007u), px0.x, float(code & 0x000038u) * px0.y);
+    float b = fma(float(code & 0x0001C0u), px0.z, float(code & 0x000E00u) * px0.w);
+    float c = fma(float(code & 0x007000u), px1.x, float(code & 0x038000u) * px1.y);
+    float d7 = fma(float(code & 0x600000u), px1.w, p7 ? x7 : 0.0f);
+    float d = fma(float(code & 0x1C0000u), px1.z, d7);
+    return fma(sh, xsum, (a + b) + (c + d));
 }
 """
 
@@ -1241,6 +1276,8 @@ def _get_e8_decode_kernel(bits: int, k_lanes: int, symmetric: bool) -> Any:
     acc2 = simd_sum(acc2);
     acc3 = simd_sum(acc3);
 """
+    elif k_lanes == 1:
+        reduce_block = ""
     else:
         steps: list[str] = []
         step = k_lanes >> 1
@@ -1335,22 +1372,24 @@ def _get_e8_decode_kernel(bits: int, k_lanes: int, symmetric: bool) -> Any:
             uint b3 = (half_idx == 0u) ? q3_0.y : q3_2.x;
             uint c3_w = (half_idx == 0u) ? q3_1.x : q3_2.y;
 
-            uint r0_c[4] = {{ a0 & 0xFFFFFFu, (a0 >> 24) | ((b0 & 0xFFFFu) << 8), (b0 >> 16) | ((c0_w & 0xFFu) << 16), c0_w >> 8 }};
-            uint r1_c[4] = {{ a1 & 0xFFFFFFu, (a1 >> 24) | ((b1 & 0xFFFFu) << 8), (b1 >> 16) | ((c1_w & 0xFFu) << 16), c1_w >> 8 }};
-            uint r2_c[4] = {{ a2 & 0xFFFFFFu, (a2 >> 24) | ((b2 & 0xFFFFu) << 8), (b2 >> 16) | ((c2_w & 0xFFu) << 16), c2_w >> 8 }};
-            uint r3_c[4] = {{ a3 & 0xFFFFFFu, (a3 >> 24) | ((b3 & 0xFFFFu) << 8), (b3 >> 16) | ((c3_w & 0xFFu) << 16), c3_w >> 8 }};
-
             const device T* x_half = x_grp + (half_idx << 5);
             #pragma unroll
             for (uint v = 0u; v < 4u; ++v) {{
                 const device T* xv = x_half + (v << 3);
-                float x0 = float(xv[0]), x1 = float(xv[1]), x2 = float(xv[2]), x3 = float(xv[3]);
-                float x4 = float(xv[4]), x5 = float(xv[5]), x6 = float(xv[6]), x7 = float(xv[7]);
-                float xsum = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
-                g_acc0 += dot_e8_24b(r0_c[v], x0, x1, x2, x3, x4, x5, x6, x7, xsum, SHIFT0, SHIFT1);
-                g_acc1 += dot_e8_24b(r1_c[v], x0, x1, x2, x3, x4, x5, x6, x7, xsum, SHIFT0, SHIFT1);
-                g_acc2 += dot_e8_24b(r2_c[v], x0, x1, x2, x3, x4, x5, x6, x7, xsum, SHIFT0, SHIFT1);
-                g_acc3 += dot_e8_24b(r3_c[v], x0, x1, x2, x3, x4, x5, x6, x7, xsum, SHIFT0, SHIFT1);
+                float4 px0 = load_x4_e8(xv);
+                float4 px1 = load_x4_e8(xv + 4u);
+                float xsum = ((px0.x + px0.y) + (px0.z + px0.w)) + ((px1.x + px1.y) + (px1.z + px1.w));
+                float x7 = px1.w;
+                px0 *= float4(1.0f, 0x1p-3f, 0x1p-6f, 0x1p-9f);
+                px1 *= float4(0x1p-12f, 0x1p-15f, 0x1p-18f, 0x1p-20f);
+                uint c0 = (v == 0u) ? (a0 & 0xFFFFFFu) : ((v == 1u) ? ((a0 >> 24) | ((b0 & 0xFFFFu) << 8)) : ((v == 2u) ? ((b0 >> 16) | ((c0_w & 0xFFu) << 16)) : (c0_w >> 8)));
+                uint c1 = (v == 0u) ? (a1 & 0xFFFFFFu) : ((v == 1u) ? ((a1 >> 24) | ((b1 & 0xFFFFu) << 8)) : ((v == 2u) ? ((b1 >> 16) | ((c1_w & 0xFFu) << 16)) : (c1_w >> 8)));
+                uint c2 = (v == 0u) ? (a2 & 0xFFFFFFu) : ((v == 1u) ? ((a2 >> 24) | ((b2 & 0xFFFFu) << 8)) : ((v == 2u) ? ((b2 >> 16) | ((c2_w & 0xFFu) << 16)) : (c2_w >> 8)));
+                uint c3 = (v == 0u) ? (a3 & 0xFFFFFFu) : ((v == 1u) ? ((a3 >> 24) | ((b3 & 0xFFFFu) << 8)) : ((v == 2u) ? ((b3 >> 16) | ((c3_w & 0xFFu) << 16)) : (c3_w >> 8)));
+                g_acc0 += dot_e8_24b_noshift(c0, px0, px1, x7, xsum, SHIFT0, SHIFT1);
+                g_acc1 += dot_e8_24b_noshift(c1, px0, px1, x7, xsum, SHIFT0, SHIFT1);
+                g_acc2 += dot_e8_24b_noshift(c2, px0, px1, x7, xsum, SHIFT0, SHIFT1);
+                g_acc3 += dot_e8_24b_noshift(c3, px0, px1, x7, xsum, SHIFT0, SHIFT1);
             }}
         }}
         acc0 = fma(g_acc0, float(sc_r0[g]), acc0);
@@ -2100,7 +2139,7 @@ inline void decode_e8_24b_scaled_tg(
 }
 """
 
-_NAX_KERNEL_CACHE: dict[tuple[int, int, int, bool, str, bool], Any] = {}
+_NAX_KERNEL_CACHE: dict[tuple[int, int, int, bool, str, bool, bool], Any] = {}
 
 
 def _get_nax_grouped_kernel(
@@ -2110,9 +2149,11 @@ def _get_nax_grouped_kernel(
     symmetric: bool,
     dtype: mx.Dtype,
     use_explicit_lhs: bool,
+    *,
+    cl1152: bool = False,
 ) -> Any:
     dtag = _dtype_tag(dtype)
-    key = (bm, bn, bits, symmetric, dtag, use_explicit_lhs)
+    key = (bm, bn, bits, symmetric, dtag, use_explicit_lhs, cl1152)
     kern = _NAX_KERNEL_CACHE.get(key)
     if kern is not None:
         return kern
@@ -2121,6 +2162,8 @@ def _get_nax_grouped_kernel(
         raise ValueError(f"Unsupported NAX tile ({bm}, {bn}); expected BM in (16,32,64), BN=64")
     if bits not in (2, 3):
         raise ValueError(f"Unsupported bits={bits}; expected 2 or 3")
+    if cl1152 and bits != 2:
+        raise ValueError(f"cl1152 layout is only supported for bits=2, got bits={bits}")
 
     op_t = "half" if dtype == mx.float16 else "bfloat"
     out_t = _mpp_type_name(dtype)
@@ -2208,8 +2251,42 @@ def _get_nax_grouped_kernel(
         }}
 """
 
-    if bits == 3:
-        k_words_expr = "(K >> 5) * 3u"
+    if cl1152:
+        w_ptr_setup = """
+    uint n_blk4 = (N + 3u) >> 2;
+    uint k_tiles = (num_groups + 15u) >> 4;
+    const device uint* w_exp = cl_fused + (size_t)exp * ((size_t)n_blk4 * k_tiles * 288u);
+"""
+        w_row_setup = """
+    uint row_blk = min(row_g, N - 1u) >> 2;
+    uint row_in_blk = row_g & 3u;
+    const device uint* row_tile_base = w_exp + (size_t)row_blk * k_tiles * 288u;
+    uint c_row_off = (row_in_blk << 6) + (half_idx << 1);
+    uint s_row_word = 256u + (row_in_blk >> 1);
+    bool s_hi = (row_in_blk & 1u) != 0u;
+"""
+        w_decode = f"""
+            uint t_idx = g >> 4;
+            uint g_in_t = g & 15u;
+            const device uint* tile_base = row_tile_base + (size_t)t_idx * 288u;
+            const device uint* wp = tile_base + c_row_off + (g_in_t << 2);
+            uint w0 = wp[0], w1 = wp[1];
+            half2 sc_pair = as_type<half2>(tile_base[s_row_word + (g_in_t << 1)]);
+            float sc = float(s_hi ? sc_pair.y : sc_pair.x);
+            decode_e8_16b_scaled_tg<{op_t}>(w0 & 0xFFFFu, sc, SHIFT0, SHIFT1, dst_w + 0u);
+            decode_e8_16b_scaled_tg<{op_t}>(w0 >> 16,     sc, SHIFT0, SHIFT1, dst_w + 8u);
+            decode_e8_16b_scaled_tg<{op_t}>(w1 & 0xFFFFu, sc, SHIFT0, SHIFT1, dst_w + 16u);
+            decode_e8_16b_scaled_tg<{op_t}>(w1 >> 16,     sc, SHIFT0, SHIFT1, dst_w + 24u);
+"""
+        input_names = ["x", "cl_fused", "lhs_indices", "tile_meta", "tile_count", "params"]
+        kname_mid = "cl1152_"
+    elif bits == 3:
+        w_ptr_setup = """
+    uint k_words = (K >> 5) * 3u;
+    const device uint* w_exp = codes + (size_t)exp * ((size_t)N * k_words);
+    const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
+"""
+        w_row_setup = ""
         w_decode = f"""
             const device uint* wp = w_exp + (size_t)row_g * k_words + g * 6u + half_idx * 3u;
             uint a = wp[0], b = wp[1], c = wp[2];
@@ -2219,8 +2296,15 @@ def _get_nax_grouped_kernel(
             decode_e8_24b_scaled_tg<{op_t}>((b >> 16) | ((c & 0xFFu) << 16), sc, SHIFT0, SHIFT1, dst_w + 16u);
             decode_e8_24b_scaled_tg<{op_t}>(c >> 8, sc, SHIFT0, SHIFT1, dst_w + 24u);
 """
+        input_names = ["x", "codes", "scales", "lhs_indices", "tile_meta", "tile_count", "params"]
+        kname_mid = ""
     else:
-        k_words_expr = "K >> 4"
+        w_ptr_setup = """
+    uint k_words = K >> 4;
+    const device uint* w_exp = codes + (size_t)exp * ((size_t)N * k_words);
+    const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
+"""
+        w_row_setup = ""
         w_decode = f"""
             const device uint* wp = w_exp + (size_t)row_g * k_words + (g << 2) + (half_idx << 1);
             uint w0 = wp[0], w1 = wp[1];
@@ -2230,6 +2314,8 @@ def _get_nax_grouped_kernel(
             decode_e8_16b_scaled_tg<{op_t}>(w1 & 0xFFFFu, sc, SHIFT0, SHIFT1, dst_w + 16u);
             decode_e8_16b_scaled_tg<{op_t}>(w1 >> 16,     sc, SHIFT0, SHIFT1, dst_w + 24u);
 """
+        input_names = ["x", "codes", "scales", "lhs_indices", "tile_meta", "tile_count", "params"]
+        kname_mid = ""
 
     src = f"""
     constexpr int BM = {bm};
@@ -2252,9 +2338,7 @@ def _get_nax_grouped_kernel(
 
     uint tid = thread_index_in_threadgroup;
     uint num_groups = K >> 6;
-    uint k_words = {k_words_expr};
-    const device uint* w_exp = codes + (size_t)exp * ((size_t)N * k_words);
-    const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
+{w_ptr_setup}
 
     threadgroup {op_t} tg_x[BM * 64];
     threadgroup {op_t} tg_w[BN * 64];
@@ -2283,6 +2367,7 @@ def _get_nax_grouped_kernel(
     uint row_g = n_base + rn;
     bool row_valid = (row_g < N);
     threadgroup {op_t}* dst_w = tg_w + rn * 64u + half_idx * 32u;
+{w_row_setup}
 
     for (uint g = 0u; g < num_groups; ++g) {{
         uint k_off = g << 6;
@@ -2318,8 +2403,8 @@ def _get_nax_grouped_kernel(
 """
     sym_tag = "sym" if symmetric else "raw"
     kern = mx.fast.metal_kernel(
-        name=f"e8_grp_nax_bm{bm}_bn{bn}_b{bits}_{sym_tag}_{dtag}_lhs{int(use_explicit_lhs)}",
-        input_names=["x", "codes", "scales", "lhs_indices", "tile_meta", "tile_count", "params"],
+        name=f"e8_grp_nax_{kname_mid}bm{bm}_bn{bn}_b{bits}_{sym_tag}_{dtag}_lhs{int(use_explicit_lhs)}",
+        input_names=input_names,
         output_names=["out"],
         source=src,
         header=_NAX_HEADER,
@@ -2369,7 +2454,7 @@ inline void decode_e8_24b_fma(
 }
 """
 
-_MMA_KERNEL_CACHE: dict[tuple[int, int, int, bool, str, bool], Any] = {}
+_MMA_KERNEL_CACHE: dict[tuple[int, int, int, bool, str, bool, bool], Any] = {}
 
 
 def _get_mma_grouped_kernel(
@@ -2379,9 +2464,11 @@ def _get_mma_grouped_kernel(
     symmetric: bool,
     dtype: mx.Dtype,
     use_explicit_lhs: bool,
+    *,
+    cl1152: bool = False,
 ) -> Any:
     dtag = _dtype_tag(dtype)
-    key = (bm, bn, bits, symmetric, dtag, use_explicit_lhs)
+    key = (bm, bn, bits, symmetric, dtag, use_explicit_lhs, cl1152)
     kern = _MMA_KERNEL_CACHE.get(key)
     if kern is not None:
         return kern
@@ -2390,6 +2477,8 @@ def _get_mma_grouped_kernel(
         raise ValueError(f"Unsupported MMA tile ({bm}, {bn}); expected BM in (16,32), BN=64")
     if bits not in (2, 3):
         raise ValueError(f"Unsupported bits={bits}; expected 2 or 3")
+    if cl1152 and bits != 2:
+        raise ValueError(f"cl1152 layout is only supported for bits=2, got bits={bits}")
 
     n_threads = 128
     sgs_m, sgs_n = 2, 2
@@ -2439,9 +2528,49 @@ def _get_mma_grouped_kernel(
                 dx[0] = v0.x; dx[1] = v0.y; dx[2] = v0.z; dx[3] = v0.w;
 """
 
-    if bits == 3:
-        k_words_expr = "(K >> 5) * 3u"
-        half_word_off_expr = "g * 6u + half_idx * 3u"
+    if cl1152:
+        w_ptr_setup = """
+uint n_blk4 = (N + 3u) >> 2;
+uint k_tiles = (num_groups + 15u) >> 4;
+const device uint* w_exp = cl_fused + (size_t)exp * ((size_t)n_blk4 * k_tiles * 288u);
+"""
+        w_row_setup = """
+uint row_blk = min(row_g, N - 1u) >> 2;
+uint row_in_blk = row_g & 3u;
+const device uint* row_tile_base = w_exp + (size_t)row_blk * k_tiles * 288u;
+uint c_row_off = (row_in_blk << 6) + w_lane;
+uint s_row_word = 256u + (row_in_blk >> 1);
+bool s_hi = (row_in_blk & 1u) != 0u;
+"""
+        g_sc_setup = """
+    uint t_idx = g >> 4;
+    uint g_in_t = g & 15u;
+    const device uint* tile_base = row_tile_base + (size_t)t_idx * 288u;
+    float sc = 0.0f;
+    if (row_valid) {
+        half2 sc_pair = as_type<half2>(tile_base[s_row_word + (g_in_t << 1)]);
+        sc = float(s_hi ? sc_pair.y : sc_pair.x);
+    }
+"""
+        half_word_off_stmt = ""
+        w_decode_body = """
+            uint pw = tile_base[c_row_off + (g_in_t << 2) + (half_idx << 1)];
+            decode_e8_16b_fma(pw & 0xFFFFu, sc, SHIFT0, SHIFT1, &sh.mat.w[rn][w_lane * 16u]);
+            decode_e8_16b_fma(pw >> 16,     sc, SHIFT0, SHIFT1, &sh.mat.w[rn][w_lane * 16u + 8u]);
+"""
+        input_names = ["x", "cl_fused", "lhs_indices", "tile_meta", "tile_count", "params"]
+        kname_mid = "cl1152_"
+    elif bits == 3:
+        w_ptr_setup = """
+uint k_words = (K >> 5) * 3u;
+const device uint* w_exp = codes + (size_t)exp * ((size_t)N * k_words);
+const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
+"""
+        w_row_setup = ""
+        g_sc_setup = """
+    float sc = row_valid ? float(sc_exp[(size_t)row_g * num_groups + g]) : 0.0f;
+"""
+        half_word_off_stmt = "        uint half_word_off = g * 6u + half_idx * 3u;"
         w_decode_body = """
             uint pair_base = lane & ~1u;
             const device uint* wp = w_exp + (size_t)row_g * k_words + half_word_off;
@@ -2455,14 +2584,26 @@ def _get_mma_grouped_kernel(
             decode_e8_24b_fma(c0, sc, SHIFT0, SHIFT1, &sh.mat.w[rn][w_lane * 16u]);
             decode_e8_24b_fma(c1, sc, SHIFT0, SHIFT1, &sh.mat.w[rn][w_lane * 16u + 8u]);
 """
+        input_names = ["x", "codes", "scales", "lhs_indices", "tile_meta", "tile_count", "params"]
+        kname_mid = ""
     else:
-        k_words_expr = "K >> 4"
-        half_word_off_expr = "(g << 2) + (half_idx << 1)"
+        w_ptr_setup = """
+uint k_words = K >> 4;
+const device uint* w_exp = codes + (size_t)exp * ((size_t)N * k_words);
+const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
+"""
+        w_row_setup = ""
+        g_sc_setup = """
+    float sc = row_valid ? float(sc_exp[(size_t)row_g * num_groups + g]) : 0.0f;
+"""
+        half_word_off_stmt = "        uint half_word_off = (g << 2) + (half_idx << 1);"
         w_decode_body = """
             uint pw = w_exp[(size_t)row_g * k_words + half_word_off + w_lane];
             decode_e8_16b_fma(pw & 0xFFFFu, sc, SHIFT0, SHIFT1, &sh.mat.w[rn][w_lane * 16u]);
             decode_e8_16b_fma(pw >> 16,     sc, SHIFT0, SHIFT1, &sh.mat.w[rn][w_lane * 16u + 8u]);
 """
+        input_names = ["x", "codes", "scales", "lhs_indices", "tile_meta", "tile_count", "params"]
+        kname_mid = ""
 
     tok_load_expr = "lhs_indices[t_start + tid]" if use_explicit_lhs else "(t_start + tid)"
 
@@ -2495,9 +2636,7 @@ uint sg_m = sg >> 1;
 uint sg_n = sg & 1u;
 
 uint num_groups = K >> 6;
-uint k_words = {k_words_expr};
-const device uint* w_exp = codes + (size_t)exp * ((size_t)N * k_words);
-const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
+{w_ptr_setup}
 
 union TGShared {{
     struct {{
@@ -2531,14 +2670,15 @@ uint w_lane = tid & 1u;
 uint rn = tid >> 1;
 uint row_g = n_base + rn;
 bool row_valid = (row_g < N);
+{w_row_setup}
 
 for (uint g = 0u; g < num_groups; ++g) {{
-    float sc = row_valid ? float(sc_exp[(size_t)row_g * num_groups + g]) : 0.0f;
+{g_sc_setup}
 
     #pragma unroll
     for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {{
         uint k_off = (g << 6) + (half_idx << 5);
-        uint half_word_off = {half_word_off_expr};
+{half_word_off_stmt}
 
         for (uint m = x_row0; m < BM; m += {x_rows_per_pass}u) {{
             if (m < t_len) {{
@@ -2612,8 +2752,8 @@ for (uint idx = tid; idx < t_len * BN; idx += 128u) {{
 """
     sym_tag = "sym" if symmetric else "raw"
     kern = mx.fast.metal_kernel(
-        name=f"e8_grp_mma_bm{bm}_bn{bn}_b{bits}_{sym_tag}_{dtag}_lhs{int(use_explicit_lhs)}",
-        input_names=["x", "codes", "scales", "lhs_indices", "tile_meta", "tile_count", "params"],
+        name=f"e8_grp_mma_{kname_mid}bm{bm}_bn{bn}_b{bits}_{sym_tag}_{dtag}_lhs{int(use_explicit_lhs)}",
+        input_names=input_names,
         output_names=["out"],
         source=src,
         header=_MMA_HEADER,
@@ -2630,6 +2770,18 @@ for (uint idx = tid; idx < t_len * BN; idx += 128u) {{
 _SPARSE_HEADER = r"""
 #include <metal_stdlib>
 using namespace metal;
+
+inline float4 load_x4_grp(const device half* p) {
+    return float4(*(const device half4*)p);
+}
+
+inline float4 load_x4_grp(const device bfloat16_t* p) {
+    return float4(*(const device bfloat4*)p);
+}
+
+inline float4 load_x4_grp(const device float* p) {
+    return *(const device float4*)p;
+}
 
 inline float dot_e8_16b_grp(
     uint code,
@@ -2652,29 +2804,24 @@ inline float dot_e8_16b_grp(
     return d;
 }
 
-inline float dot_e8_24b_grp(
+inline float dot_e8_24b_noshift_grp(
     uint code,
-    float x0, float x1, float x2, float x3,
-    float x4, float x5, float x6, float x7,
+    float4 px0, float4 px1, float x7,
     float xsum,
     float shift0, float shift1
 ) {
     uint p7 = popcount(code & 0x049249u) & 1u;
     float sh = (code & 0x800000u) ? shift1 : shift0;
-    float d = sh * xsum;
-    d = fma(float((code      ) & 7u), x0, d);
-    d = fma(float((code >>  3) & 7u), x1, d);
-    d = fma(float((code >>  6) & 7u), x2, d);
-    d = fma(float((code >>  9) & 7u), x3, d);
-    d = fma(float((code >> 12) & 7u), x4, d);
-    d = fma(float((code >> 15) & 7u), x5, d);
-    d = fma(float((code >> 18) & 7u), x6, d);
-    d = fma(float((((code >> 21) & 3u) << 1) | p7), x7, d);
-    return d;
+    float a = fma(float(code & 0x000007u), px0.x, float(code & 0x000038u) * px0.y);
+    float b = fma(float(code & 0x0001C0u), px0.z, float(code & 0x000E00u) * px0.w);
+    float c = fma(float(code & 0x007000u), px1.x, float(code & 0x038000u) * px1.y);
+    float d7 = fma(float(code & 0x600000u), px1.w, p7 ? x7 : 0.0f);
+    float d = fma(float(code & 0x1C0000u), px1.z, d7);
+    return fma(sh, xsum, (a + b) + (c + d));
 }
 """
 
-_SPARSE_KERNEL_CACHE: dict[tuple[int, int, int, bool, bool], Any] = {}
+_SPARSE_KERNEL_CACHE: dict[tuple[int, int, int, bool, bool, bool], Any] = {}
 
 
 def _get_sparse_grouped_kernel(
@@ -2683,11 +2830,15 @@ def _get_sparse_grouped_kernel(
     k_lanes: int,
     symmetric: bool,
     use_explicit_lhs: bool,
+    *,
+    cl1152: bool = False,
 ) -> Any:
-    key = (b_tile, bits, k_lanes, symmetric, use_explicit_lhs)
+    key = (b_tile, bits, k_lanes, symmetric, use_explicit_lhs, cl1152)
     kern = _SPARSE_KERNEL_CACHE.get(key)
     if kern is not None:
         return kern
+    if cl1152 and bits != 2:
+        raise ValueError(f"cl1152 layout is only supported for bits=2, got bits={bits}")
 
     subs_per_simd = 32 // k_lanes
     k_shift = int(math.log2(k_lanes))
@@ -2712,8 +2863,114 @@ def _get_sparse_grouped_kernel(
     tok_m1_expr = "lhs_indices[t_start]" if use_explicit_lhs else "t_start"
     tok_mb_expr = "lhs_indices[t_start + m]" if use_explicit_lhs else "(t_start + m)"
 
-    if bits == 2:
-        k_words_expr = "K >> 4"
+    if cl1152:
+        w_ptr_setup = """
+uint n_blk4 = (N + 3u) >> 2;
+uint k_tiles = (num_groups + 15u) >> 4;
+const device uint* w_exp = cl_fused + (size_t)exp * ((size_t)n_blk4 * k_tiles * 288u);
+const device uint* rb_base = w_exp + (size_t)row_block * k_tiles * 288u;
+const float4 S0 = float4(1.0f, 0.25f, 0.0625f, 0.015625f);
+const float4 S1 = float4(0.00390625f, 0.0009765625f, 0.000244140625f, 2.0f);
+"""
+        m1_body = """
+        uint t_idx = g >> 4;
+        uint g_in_t = g & 15u;
+        const device uint* tb = rb_base + (size_t)t_idx * 288u;
+        const device uint4* t4 = (const device uint4*)tb;
+        uint4 cw0 = t4[       g_in_t];
+        uint4 cw1 = t4[16u  + g_in_t];
+        uint4 cw2 = t4[32u  + g_in_t];
+        uint4 cw3 = t4[48u  + g_in_t];
+        half2 s01 = as_type<half2>(tb[256u + (g_in_t << 1)]);
+        half2 s23 = as_type<half2>(tb[257u + (g_in_t << 1)]);
+        float s0 = float(s01.x), s1 = float(s01.y), s2 = float(s23.x), s3 = float(s23.y);
+        const device T* xg = x_ptr + (g << 6);
+        #pragma unroll
+        for (uint widx = 0u; widx < 4u; ++widx) {
+            uint p0 = cw0[widx], p1 = cw1[widx], p2 = cw2[widx], p3 = cw3[widx];
+            {
+                const device T* xv = xg + (widx << 4);
+                float4 xv0 = load_x4_cl1152(xv);
+                float4 xv1 = load_x4_cl1152(xv + 4u);
+                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                float4 px0 = xv0 * S0, px1 = xv1 * S1;
+                ga0 += dot_e8_16b_noshift(p0 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                ga1 += dot_e8_16b_noshift(p1 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                ga2 += dot_e8_16b_noshift(p2 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                ga3 += dot_e8_16b_noshift(p3 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+            }
+            {
+                const device T* xv = xg + (widx << 4) + 8u;
+                float4 xv0 = load_x4_cl1152(xv);
+                float4 xv1 = load_x4_cl1152(xv + 4u);
+                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                float4 px0 = xv0 * S0, px1 = xv1 * S1;
+                ga0 += dot_e8_16b_noshift(p0 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                ga1 += dot_e8_16b_noshift(p1 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                ga2 += dot_e8_16b_noshift(p2 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                ga3 += dot_e8_16b_noshift(p3 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+            }
+        }
+        acc0 = fma(ga0, s0, acc0);
+        acc1 = fma(ga1, s1, acc1);
+        acc2 = fma(ga2, s2, acc2);
+        acc3 = fma(ga3, s3, acc3);
+"""
+        mb_body = """
+        uint t_idx = g >> 4;
+        uint g_in_t = g & 15u;
+        const device uint* tb = rb_base + (size_t)t_idx * 288u;
+        const device uint4* t4 = (const device uint4*)tb;
+        uint4 cw0 = t4[       g_in_t];
+        uint4 cw1 = t4[16u  + g_in_t];
+        uint4 cw2 = t4[32u  + g_in_t];
+        uint4 cw3 = t4[48u  + g_in_t];
+        half2 s01 = as_type<half2>(tb[256u + (g_in_t << 1)]);
+        half2 s23 = as_type<half2>(tb[257u + (g_in_t << 1)]);
+        float s0 = float(s01.x), s1 = float(s01.y), s2 = float(s23.x), s3 = float(s23.y);
+        #pragma unroll
+        for (uint widx = 0u; widx < 4u; ++widx) {
+            uint p0 = cw0[widx], p1 = cw1[widx], p2 = cw2[widx], p3 = cw3[widx];
+            uint x_lo = (g << 6) + (widx << 4);
+            for (uint m = 0u; m < t_len; ++m) {
+                const device T* xv = x + (size_t)toks[m] * K + x_lo;
+                float4 xv0 = load_x4_cl1152(xv);
+                float4 xv1 = load_x4_cl1152(xv + 4u);
+                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                float4 px0 = xv0 * S0, px1 = xv1 * S1;
+                g0[m] += dot_e8_16b_noshift(p0 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                g1[m] += dot_e8_16b_noshift(p1 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                g2[m] += dot_e8_16b_noshift(p2 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                g3[m] += dot_e8_16b_noshift(p3 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+            }
+            for (uint m = 0u; m < t_len; ++m) {
+                const device T* xv = x + (size_t)toks[m] * K + x_lo + 8u;
+                float4 xv0 = load_x4_cl1152(xv);
+                float4 xv1 = load_x4_cl1152(xv + 4u);
+                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                float4 px0 = xv0 * S0, px1 = xv1 * S1;
+                g0[m] += dot_e8_16b_noshift(p0 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                g1[m] += dot_e8_16b_noshift(p1 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                g2[m] += dot_e8_16b_noshift(p2 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                g3[m] += dot_e8_16b_noshift(p3 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+            }
+        }
+        for (uint m = 0u; m < t_len; ++m) {
+            a0[m] = fma(g0[m], s0, a0[m]);
+            a1[m] = fma(g1[m], s1, a1[m]);
+            a2[m] = fma(g2[m], s2, a2[m]);
+            a3[m] = fma(g3[m], s3, a3[m]);
+        }
+"""
+        input_names = ["x", "cl_fused", "lhs_indices", "tile_meta", "tile_count", "params"]
+        header_src = _E8_CL1152_HEADER
+        kname_mid = "cl1152_"
+    elif bits == 2:
+        w_ptr_setup = """
+uint k_words = K >> 4;
+const device uint* w_exp = codes + (size_t)exp * ((size_t)N * k_words);
+const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
+"""
         m1_body = """
         uint4 cw0 = *(const device uint4*)(w_exp + (size_t)r0 * k_words + (g << 2));
         uint4 cw1 = *(const device uint4*)(w_exp + (size_t)r1 * k_words + (g << 2));
@@ -2744,6 +3001,10 @@ def _get_sparse_grouped_kernel(
                 ga3 += dot_e8_16b_grp(p3 >> 16, x0,x1,x2,x3,x4,x5,x6,x7, xs, SHIFT0, SHIFT1);
             }
         }
+        acc0 = fma(ga0, float(sc_exp[(size_t)r0 * num_groups + g]), acc0);
+        acc1 = fma(ga1, float(sc_exp[(size_t)r1 * num_groups + g]), acc1);
+        acc2 = fma(ga2, float(sc_exp[(size_t)r2 * num_groups + g]), acc2);
+        acc3 = fma(ga3, float(sc_exp[(size_t)r3 * num_groups + g]), acc3);
 """
         mb_body = """
         uint4 cw0 = *(const device uint4*)(w_exp + (size_t)r0 * k_words + (g << 2));
@@ -2775,9 +3036,26 @@ def _get_sparse_grouped_kernel(
                 g3[m] += dot_e8_16b_grp(p3 >> 16, x0,x1,x2,x3,x4,x5,x6,x7, xs, SHIFT0, SHIFT1);
             }
         }
+        float s0 = float(sc_exp[(size_t)r0 * num_groups + g]);
+        float s1 = float(sc_exp[(size_t)r1 * num_groups + g]);
+        float s2 = float(sc_exp[(size_t)r2 * num_groups + g]);
+        float s3 = float(sc_exp[(size_t)r3 * num_groups + g]);
+        for (uint m = 0u; m < t_len; ++m) {
+            a0[m] = fma(g0[m], s0, a0[m]);
+            a1[m] = fma(g1[m], s1, a1[m]);
+            a2[m] = fma(g2[m], s2, a2[m]);
+            a3[m] = fma(g3[m], s3, a3[m]);
+        }
 """
+        input_names = ["x", "codes", "scales", "lhs_indices", "tile_meta", "tile_count", "params"]
+        header_src = _SPARSE_HEADER
+        kname_mid = ""
     else:
-        k_words_expr = "(K >> 5) * 3u"
+        w_ptr_setup = """
+uint k_words = (K >> 5) * 3u;
+const device uint* w_exp = codes + (size_t)exp * ((size_t)N * k_words);
+const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
+"""
         m1_body = """
         uint go = g * 6u;
         const device uint2* p0 = (const device uint2*)(w_exp + (size_t)r0 * k_words + go);
@@ -2789,27 +3067,34 @@ def _get_sparse_grouped_kernel(
         const device T* xg = x_ptr + (g << 6);
         #pragma unroll
         for (uint hi = 0u; hi < 2u; ++hi) {
-            uint a0=hi?q01.y:q00.x, b0=hi?q02.x:q00.y, c0=hi?q02.y:q01.x;
-            uint a1=hi?q11.y:q10.x, b1=hi?q12.x:q10.y, c1=hi?q12.y:q11.x;
-            uint a2=hi?q21.y:q20.x, b2=hi?q22.x:q20.y, c2=hi?q22.y:q21.x;
-            uint a3=hi?q31.y:q30.x, b3=hi?q32.x:q30.y, c3=hi?q32.y:q31.x;
-            uint rc0[4] = { a0&0xFFFFFFu, (a0>>24)|((b0&0xFFFFu)<<8), (b0>>16)|((c0&0xFFu)<<16), c0>>8 };
-            uint rc1[4] = { a1&0xFFFFFFu, (a1>>24)|((b1&0xFFFFu)<<8), (b1>>16)|((c1&0xFFu)<<16), c1>>8 };
-            uint rc2[4] = { a2&0xFFFFFFu, (a2>>24)|((b2&0xFFFFu)<<8), (b2>>16)|((c2&0xFFu)<<16), c2>>8 };
-            uint rc3[4] = { a3&0xFFFFFFu, (a3>>24)|((b3&0xFFFFu)<<8), (b3>>16)|((c3&0xFFu)<<16), c3>>8 };
+            uint a0=hi?q01.y:q00.x, b0=hi?q02.x:q00.y, c0_w=hi?q02.y:q01.x;
+            uint a1=hi?q11.y:q10.x, b1=hi?q12.x:q10.y, c1_w=hi?q12.y:q11.x;
+            uint a2=hi?q21.y:q20.x, b2=hi?q22.x:q20.y, c2_w=hi?q22.y:q21.x;
+            uint a3=hi?q31.y:q30.x, b3=hi?q32.x:q30.y, c3_w=hi?q32.y:q31.x;
             const device T* xh = xg + (hi << 5);
             #pragma unroll
             for (uint v = 0u; v < 4u; ++v) {
                 const device T* xv = xh + (v << 3);
-                float x0=float(xv[0]), x1=float(xv[1]), x2=float(xv[2]), x3=float(xv[3]);
-                float x4=float(xv[4]), x5=float(xv[5]), x6=float(xv[6]), x7=float(xv[7]);
-                float xs = ((x0+x1)+(x2+x3))+((x4+x5)+(x6+x7));
-                ga0 += dot_e8_24b_grp(rc0[v], x0,x1,x2,x3,x4,x5,x6,x7, xs, SHIFT0, SHIFT1);
-                ga1 += dot_e8_24b_grp(rc1[v], x0,x1,x2,x3,x4,x5,x6,x7, xs, SHIFT0, SHIFT1);
-                ga2 += dot_e8_24b_grp(rc2[v], x0,x1,x2,x3,x4,x5,x6,x7, xs, SHIFT0, SHIFT1);
-                ga3 += dot_e8_24b_grp(rc3[v], x0,x1,x2,x3,x4,x5,x6,x7, xs, SHIFT0, SHIFT1);
+                float4 px0 = load_x4_grp(xv);
+                float4 px1 = load_x4_grp(xv + 4u);
+                float xs = ((px0.x + px0.y) + (px0.z + px0.w)) + ((px1.x + px1.y) + (px1.z + px1.w));
+                float x7 = px1.w;
+                px0 *= float4(1.0f, 0x1p-3f, 0x1p-6f, 0x1p-9f);
+                px1 *= float4(0x1p-12f, 0x1p-15f, 0x1p-18f, 0x1p-20f);
+                uint rc0 = (v == 0u) ? (a0 & 0xFFFFFFu) : ((v == 1u) ? ((a0 >> 24) | ((b0 & 0xFFFFu) << 8)) : ((v == 2u) ? ((b0 >> 16) | ((c0_w & 0xFFu) << 16)) : (c0_w >> 8)));
+                uint rc1 = (v == 0u) ? (a1 & 0xFFFFFFu) : ((v == 1u) ? ((a1 >> 24) | ((b1 & 0xFFFFu) << 8)) : ((v == 2u) ? ((b1 >> 16) | ((c1_w & 0xFFu) << 16)) : (c1_w >> 8)));
+                uint rc2 = (v == 0u) ? (a2 & 0xFFFFFFu) : ((v == 1u) ? ((a2 >> 24) | ((b2 & 0xFFFFu) << 8)) : ((v == 2u) ? ((b2 >> 16) | ((c2_w & 0xFFu) << 16)) : (c2_w >> 8)));
+                uint rc3 = (v == 0u) ? (a3 & 0xFFFFFFu) : ((v == 1u) ? ((a3 >> 24) | ((b3 & 0xFFFFu) << 8)) : ((v == 2u) ? ((b3 >> 16) | ((c3_w & 0xFFu) << 16)) : (c3_w >> 8)));
+                ga0 += dot_e8_24b_noshift_grp(rc0, px0, px1, x7, xs, SHIFT0, SHIFT1);
+                ga1 += dot_e8_24b_noshift_grp(rc1, px0, px1, x7, xs, SHIFT0, SHIFT1);
+                ga2 += dot_e8_24b_noshift_grp(rc2, px0, px1, x7, xs, SHIFT0, SHIFT1);
+                ga3 += dot_e8_24b_noshift_grp(rc3, px0, px1, x7, xs, SHIFT0, SHIFT1);
             }
         }
+        acc0 = fma(ga0, float(sc_exp[(size_t)r0 * num_groups + g]), acc0);
+        acc1 = fma(ga1, float(sc_exp[(size_t)r1 * num_groups + g]), acc1);
+        acc2 = fma(ga2, float(sc_exp[(size_t)r2 * num_groups + g]), acc2);
+        acc3 = fma(ga3, float(sc_exp[(size_t)r3 * num_groups + g]), acc3);
 """
         mb_body = """
         uint go = g * 6u;
@@ -2821,31 +3106,47 @@ def _get_sparse_grouped_kernel(
         uint2 q20=p2[0], q21=p2[1], q22=p2[2], q30=p3[0], q31=p3[1], q32=p3[2];
         #pragma unroll
         for (uint hi = 0u; hi < 2u; ++hi) {
-            uint a0=hi?q01.y:q00.x, b0=hi?q02.x:q00.y, c0=hi?q02.y:q01.x;
-            uint a1=hi?q11.y:q10.x, b1=hi?q12.x:q10.y, c1=hi?q12.y:q11.x;
-            uint a2=hi?q21.y:q20.x, b2=hi?q22.x:q20.y, c2=hi?q22.y:q21.x;
-            uint a3=hi?q31.y:q30.x, b3=hi?q32.x:q30.y, c3=hi?q32.y:q31.x;
-            uint rc0[4] = { a0&0xFFFFFFu, (a0>>24)|((b0&0xFFFFu)<<8), (b0>>16)|((c0&0xFFu)<<16), c0>>8 };
-            uint rc1[4] = { a1&0xFFFFFFu, (a1>>24)|((b1&0xFFFFu)<<8), (b1>>16)|((c1&0xFFu)<<16), c1>>8 };
-            uint rc2[4] = { a2&0xFFFFFFu, (a2>>24)|((b2&0xFFFFu)<<8), (b2>>16)|((c2&0xFFu)<<16), c2>>8 };
-            uint rc3[4] = { a3&0xFFFFFFu, (a3>>24)|((b3&0xFFFFu)<<8), (b3>>16)|((c3&0xFFu)<<16), c3>>8 };
+            uint a0=hi?q01.y:q00.x, b0=hi?q02.x:q00.y, c0_w=hi?q02.y:q01.x;
+            uint a1=hi?q11.y:q10.x, b1=hi?q12.x:q10.y, c1_w=hi?q12.y:q11.x;
+            uint a2=hi?q21.y:q20.x, b2=hi?q22.x:q20.y, c2_w=hi?q22.y:q21.x;
+            uint a3=hi?q31.y:q30.x, b3=hi?q32.x:q30.y, c3_w=hi?q32.y:q31.x;
             uint xh_off = (g << 6) + (hi << 5);
             #pragma unroll
             for (uint v = 0u; v < 4u; ++v) {
                 uint xv_off = xh_off + (v << 3);
+                uint rc0 = (v == 0u) ? (a0 & 0xFFFFFFu) : ((v == 1u) ? ((a0 >> 24) | ((b0 & 0xFFFFu) << 8)) : ((v == 2u) ? ((b0 >> 16) | ((c0_w & 0xFFu) << 16)) : (c0_w >> 8)));
+                uint rc1 = (v == 0u) ? (a1 & 0xFFFFFFu) : ((v == 1u) ? ((a1 >> 24) | ((b1 & 0xFFFFu) << 8)) : ((v == 2u) ? ((b1 >> 16) | ((c1_w & 0xFFu) << 16)) : (c1_w >> 8)));
+                uint rc2 = (v == 0u) ? (a2 & 0xFFFFFFu) : ((v == 1u) ? ((a2 >> 24) | ((b2 & 0xFFFFu) << 8)) : ((v == 2u) ? ((b2 >> 16) | ((c2_w & 0xFFu) << 16)) : (c2_w >> 8)));
+                uint rc3 = (v == 0u) ? (a3 & 0xFFFFFFu) : ((v == 1u) ? ((a3 >> 24) | ((b3 & 0xFFFFu) << 8)) : ((v == 2u) ? ((b3 >> 16) | ((c3_w & 0xFFu) << 16)) : (c3_w >> 8)));
                 for (uint m = 0u; m < t_len; ++m) {
                     const device T* xv = x + (size_t)toks[m] * K + xv_off;
-                    float x0=float(xv[0]), x1=float(xv[1]), x2=float(xv[2]), x3=float(xv[3]);
-                    float x4=float(xv[4]), x5=float(xv[5]), x6=float(xv[6]), x7=float(xv[7]);
-                    float xs = ((x0+x1)+(x2+x3))+((x4+x5)+(x6+x7));
-                    g0[m] += dot_e8_24b_grp(rc0[v], x0,x1,x2,x3,x4,x5,x6,x7, xs, SHIFT0, SHIFT1);
-                    g1[m] += dot_e8_24b_grp(rc1[v], x0,x1,x2,x3,x4,x5,x6,x7, xs, SHIFT0, SHIFT1);
-                    g2[m] += dot_e8_24b_grp(rc2[v], x0,x1,x2,x3,x4,x5,x6,x7, xs, SHIFT0, SHIFT1);
-                    g3[m] += dot_e8_24b_grp(rc3[v], x0,x1,x2,x3,x4,x5,x6,x7, xs, SHIFT0, SHIFT1);
+                    float4 px0 = load_x4_grp(xv);
+                    float4 px1 = load_x4_grp(xv + 4u);
+                    float xs = ((px0.x + px0.y) + (px0.z + px0.w)) + ((px1.x + px1.y) + (px1.z + px1.w));
+                    float x7 = px1.w;
+                    px0 *= float4(1.0f, 0x1p-3f, 0x1p-6f, 0x1p-9f);
+                    px1 *= float4(0x1p-12f, 0x1p-15f, 0x1p-18f, 0x1p-20f);
+                    g0[m] += dot_e8_24b_noshift_grp(rc0, px0, px1, x7, xs, SHIFT0, SHIFT1);
+                    g1[m] += dot_e8_24b_noshift_grp(rc1, px0, px1, x7, xs, SHIFT0, SHIFT1);
+                    g2[m] += dot_e8_24b_noshift_grp(rc2, px0, px1, x7, xs, SHIFT0, SHIFT1);
+                    g3[m] += dot_e8_24b_noshift_grp(rc3, px0, px1, x7, xs, SHIFT0, SHIFT1);
                 }
             }
         }
+        float s0 = float(sc_exp[(size_t)r0 * num_groups + g]);
+        float s1 = float(sc_exp[(size_t)r1 * num_groups + g]);
+        float s2 = float(sc_exp[(size_t)r2 * num_groups + g]);
+        float s3 = float(sc_exp[(size_t)r3 * num_groups + g]);
+        for (uint m = 0u; m < t_len; ++m) {
+            a0[m] = fma(g0[m], s0, a0[m]);
+            a1[m] = fma(g1[m], s1, a1[m]);
+            a2[m] = fma(g2[m], s2, a2[m]);
+            a3[m] = fma(g3[m], s3, a3[m]);
+        }
 """
+        input_names = ["x", "codes", "scales", "lhs_indices", "tile_meta", "tile_count", "params"]
+        header_src = _SPARSE_HEADER
+        kname_mid = ""
 
     src = f"""
 constexpr uint K_LANES = {k_lanes}u;
@@ -2881,9 +3182,7 @@ uint r2 = min(row0 + 2u, N - 1u);
 uint r3 = min(row0 + 3u, N - 1u);
 
 uint num_groups = K >> 6;
-uint k_words = {k_words_expr};
-const device uint* w_exp = codes + (size_t)exp * ((size_t)N * k_words);
-const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
+{w_ptr_setup}
 
 if (t_len == 1u) {{
     uint tok = {tok_m1_expr};
@@ -2892,10 +3191,6 @@ if (t_len == 1u) {{
     for (uint g = lane_k; g < num_groups; g += K_LANES) {{
         float ga0 = 0.0f, ga1 = 0.0f, ga2 = 0.0f, ga3 = 0.0f;
         {m1_body}
-        acc0 = fma(ga0, float(sc_exp[(size_t)r0 * num_groups + g]), acc0);
-        acc1 = fma(ga1, float(sc_exp[(size_t)r1 * num_groups + g]), acc1);
-        acc2 = fma(ga2, float(sc_exp[(size_t)r2 * num_groups + g]), acc2);
-        acc3 = fma(ga3, float(sc_exp[(size_t)r3 * num_groups + g]), acc3);
     }}
     {red}
     if (lane_k == 0u) {{
@@ -2923,16 +3218,6 @@ for (uint g = lane_k; g < num_groups; g += K_LANES) {{
         g0[m] = 0.0f; g1[m] = 0.0f; g2[m] = 0.0f; g3[m] = 0.0f;
     }}
     {mb_body}
-    float s0 = float(sc_exp[(size_t)r0 * num_groups + g]);
-    float s1 = float(sc_exp[(size_t)r1 * num_groups + g]);
-    float s2 = float(sc_exp[(size_t)r2 * num_groups + g]);
-    float s3 = float(sc_exp[(size_t)r3 * num_groups + g]);
-    for (uint m = 0u; m < t_len; ++m) {{
-        a0[m] = fma(g0[m], s0, a0[m]);
-        a1[m] = fma(g1[m], s1, a1[m]);
-        a2[m] = fma(g2[m], s2, a2[m]);
-        a3[m] = fma(g3[m], s3, a3[m]);
-    }}
 }}
 
 for (uint m = 0u; m < t_len; ++m) {{
@@ -2949,11 +3234,11 @@ for (uint m = 0u; m < t_len; ++m) {{
 """
     sym_tag = "sym" if symmetric else "raw"
     kern = mx.fast.metal_kernel(
-        name=f"e8_grp_reg_bt{b_tile}_b{bits}_kl{k_lanes}_{sym_tag}_lhs{int(use_explicit_lhs)}",
-        input_names=["x", "codes", "scales", "lhs_indices", "tile_meta", "tile_count", "params"],
+        name=f"e8_grp_reg_{kname_mid}bt{b_tile}_b{bits}_kl{k_lanes}_{sym_tag}_lhs{int(use_explicit_lhs)}",
+        input_names=input_names,
         output_names=["out"],
         source=src,
-        header=_SPARSE_HEADER,
+        header=header_src,
         ensure_row_contiguous=True,
     )
     _SPARSE_KERNEL_CACHE[key] = kern
@@ -3063,6 +3348,22 @@ def gather_qmm_e8_grouped(
     eff_backend = resolve_e8_grouped_backend(backend, x_2d.dtype)
 
     avg_per_exp = float(m_tasks) / float(max(e_dim, 1))
+    if b_tile is None and backend == "auto" and avg_per_exp < 1.0:
+        # Very sparse MoE dispatch (`< 1.0` tasks per expert, e.g. E=128, M<=8):
+        # direct zero-SRAM pure-register decode avoids tile-builder & sparse-loop overhead.
+        out_flat = gather_qmm_e8(
+            x_2d,
+            codes,
+            scales,
+            rhs_flat,
+            bits=bits,
+            symmetric=symmetric,
+            lhs_indices=lhs_flat if use_explicit_lhs else _get_lhs_repeat(m_tasks, 1),
+        )
+        if inv_order is not None:
+            out_flat = out_flat[inv_order]
+        return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
+
     if b_tile is not None:
         if b_tile <= 4:
             mode = "sparse"
@@ -3129,6 +3430,199 @@ def gather_qmm_e8_grouped(
         )
         (out_flat,) = kern(
             inputs=[x_2d, codes, scales, lhs_in, tile_meta, tile_count, params],
+            grid=(n_tgs * 128, max_tiles, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(m_tasks, n_dim)],
+            output_dtypes=[x_2d.dtype],
+        )
+
+    if inv_order is not None:
+        out_flat = out_flat[inv_order]
+    return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
+
+
+def gather_qmm_e8_cl1152_grouped(
+    x_rot: mx.array,
+    cl_fused: mx.array,
+    lhs_indices: mx.array | None,
+    rhs_indices: mx.array,
+    *,
+    n_dim: int,
+    symmetric: bool = True,
+    sorted_indices: bool = True,
+    b_tile: int | None = None,
+    backend: str = "auto",
+) -> mx.array:
+    """Zero-unpack grouped-expert tiled ``cl_r4k1024`` inline-scale E8-2b matmul.
+
+    Reads directly from packed ``cl1152`` tiles across all grouped backends (direct decode
+    bypass when ``avg_per_exp < 1.0``, pure-register sparse grouped, Apple10 NAX
+    ``MPP::matmul2d``, and ``simdgroup_matrix`` fallback) without allocating unpacked
+    ``(codes, scales)`` tensors. Falls back cleanly on CPU.
+    """
+    if cl_fused.ndim != 3:
+        raise ValueError(f"Expected 3D cl1152 tensor, got shape {cl_fused.shape}")
+    e_dim = int(cl_fused.shape[0])
+    k_dim = int(x_rot.shape[-1])
+    if n_dim <= 0 or k_dim <= 0 or k_dim % E8_GROUP_SIZE != 0:
+        raise ValueError(
+            f"Invalid n_dim={n_dim}, k_dim={k_dim}; k_dim must be a positive multiple of {E8_GROUP_SIZE}"
+        )
+    num_groups = k_dim // E8_GROUP_SIZE
+    exp_n_blk4 = (n_dim + E8_CL1152_TILE_ROWS - 1) // E8_CL1152_TILE_ROWS
+    exp_k_tiles = (num_groups + E8_CL1152_TILE_GROUPS - 1) // E8_CL1152_TILE_GROUPS
+    exp_last = exp_k_tiles * E8_CL1152_WORDS_PER_TILE
+    if int(cl_fused.shape[1]) != exp_n_blk4 or int(cl_fused.shape[2]) != exp_last:
+        raise ValueError(
+            f"cl1152 shape {cl_fused.shape} mismatches n_dim={n_dim}, k_dim={k_dim} "
+            f"(expected (*, {exp_n_blk4}, {exp_last}))"
+        )
+
+    x_2d = x_rot if x_rot.ndim == 2 else x_rot.reshape(-1, k_dim)
+    out_prefix = rhs_indices.shape
+    rhs_flat = (
+        rhs_indices
+        if (rhs_indices.ndim == 1 and rhs_indices.dtype == mx.uint32)
+        else rhs_indices.reshape(-1).astype(mx.uint32)
+    )
+    m_tasks = int(rhs_flat.size)
+    if m_tasks == 0:
+        if backend not in VALID_E8_BACKENDS:
+            raise ValueError(
+                f"Unsupported backend={backend!r}; expected one of {VALID_E8_BACKENDS}"
+            )
+        return mx.zeros((*out_prefix, n_dim), dtype=x_2d.dtype)
+
+    if lhs_indices is None:
+        if int(x_2d.shape[0]) == m_tasks:
+            lhs_flat: mx.array | None = None
+        elif rhs_indices.ndim == 2 and int(x_2d.shape[0]) == int(rhs_indices.shape[0]):
+            lhs_flat = _get_lhs_repeat(int(rhs_indices.shape[0]), int(rhs_indices.shape[1]))
+        elif int(x_2d.shape[0]) == 1:
+            lhs_flat = _get_lhs_repeat(1, m_tasks)
+        else:
+            raise ValueError(
+                f"Ambiguous lhs_indices=None for x_rot.shape={x_rot.shape} and rhs_indices.shape={rhs_indices.shape}"
+            )
+    else:
+        lhs_flat = (
+            lhs_indices
+            if (lhs_indices.ndim == 1 and lhs_indices.dtype == mx.uint32)
+            else lhs_indices.reshape(-1).astype(mx.uint32)
+        )
+
+    inv_order: mx.array | None = None
+    if not sorted_indices:
+        order = mx.argsort(rhs_flat)
+        rhs_flat = rhs_flat[order].astype(mx.uint32)
+        if lhs_flat is None:
+            lhs_flat = order.astype(mx.uint32)
+        else:
+            lhs_flat = lhs_flat[order].astype(mx.uint32)
+        inv_order = mx.argsort(order).astype(mx.uint32)
+
+    if not _metal_active():
+        if backend not in VALID_E8_BACKENDS:
+            raise ValueError(
+                f"Unsupported backend={backend!r}; expected one of {VALID_E8_BACKENDS}"
+            )
+        out_flat = _gather_qmm_e8_cl1152_cpu(
+            x_2d,
+            cl_fused,
+            lhs_flat,
+            rhs_flat,
+            n_dim=n_dim,
+            k_dim=k_dim,
+            symmetric=symmetric,
+        )
+        if inv_order is not None:
+            out_flat = out_flat[inv_order]
+        return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
+
+    use_explicit_lhs = lhs_flat is not None
+    lhs_in = lhs_flat if use_explicit_lhs else _get_dummy_u32()
+    eff_backend = resolve_e8_grouped_backend(backend, x_2d.dtype)
+
+    avg_per_exp = float(m_tasks) / float(max(e_dim, 1))
+    if b_tile is None and backend == "auto" and avg_per_exp < 1.0:
+        out_flat = gather_qmm_e8_cl1152(
+            x_2d,
+            cl_fused,
+            rhs_flat,
+            n_dim=n_dim,
+            symmetric=symmetric,
+            lhs_indices=lhs_flat if use_explicit_lhs else _get_lhs_repeat(m_tasks, 1),
+        )
+        if inv_order is not None:
+            out_flat = out_flat[inv_order]
+        return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
+
+    if b_tile is not None:
+        if b_tile <= 4:
+            mode = "sparse"
+            eff_bt = int(b_tile)
+        elif b_tile <= 16:
+            mode = "mma"
+            eff_bt = 16
+        elif b_tile <= 32 or eff_backend != "nax":
+            mode = "mma"
+            eff_bt = 32
+        else:
+            mode = "mma"
+            eff_bt = 64
+    else:
+        if avg_per_exp < 2.0:
+            mode = "sparse"
+            eff_bt = 4
+        elif avg_per_exp < 28.0:
+            mode = "mma"
+            eff_bt = 16
+        else:
+            mode = "mma"
+            eff_bt = 32
+
+    tile_meta, tile_count, max_tiles = e8_build_sorted_tiles(
+        rhs_flat, num_experts=e_dim, b_tile=eff_bt
+    )
+    params = _get_u32_params(n_dim, k_dim, m_tasks)
+
+    if mode == "sparse":
+        k_lanes = _select_k_lanes(k_dim)
+        subs_per_simd = 32 // k_lanes
+        rows_per_tg = 4 * subs_per_simd * 4
+        n_tgs = (n_dim + rows_per_tg - 1) // rows_per_tg
+        kern = _get_sparse_grouped_kernel(
+            eff_bt, 2, k_lanes, symmetric, use_explicit_lhs, cl1152=True
+        )
+        (out_flat,) = kern(
+            inputs=[x_2d, cl_fused, lhs_in, tile_meta, tile_count, params],
+            template=[("T", x_2d.dtype)],
+            grid=(n_tgs * 128, max_tiles, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(m_tasks, n_dim)],
+            output_dtypes=[x_2d.dtype],
+        )
+    elif eff_backend == "nax":
+        bn = 64
+        n_tgs = (n_dim + bn - 1) // bn
+        kern = _get_nax_grouped_kernel(
+            eff_bt, bn, 2, symmetric, x_2d.dtype, use_explicit_lhs, cl1152=True
+        )
+        (out_flat,) = kern(
+            inputs=[x_2d, cl_fused, lhs_in, tile_meta, tile_count, params],
+            grid=(n_tgs * 128, max_tiles, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(m_tasks, n_dim)],
+            output_dtypes=[x_2d.dtype],
+        )
+    else:
+        bn = 64
+        n_tgs = (n_dim + bn - 1) // bn
+        kern = _get_mma_grouped_kernel(
+            eff_bt, bn, 2, symmetric, x_2d.dtype, use_explicit_lhs, cl1152=True
+        )
+        (out_flat,) = kern(
+            inputs=[x_2d, cl_fused, lhs_in, tile_meta, tile_count, params],
             grid=(n_tgs * 128, max_tiles, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(m_tasks, n_dim)],
@@ -3494,24 +3988,41 @@ class E8ExpertProjection(nn.Module):
         sorted_indices: bool = True,
         backend: str | None = None,
     ) -> mx.array:
-        """Execute grouped-expert tiled `gather_qmm_e8_grouped` (Apple10 NAX or simdgroup)."""
-        if self.codes is not None and self.scales is not None:
-            codes, scales = self.codes, self.scales
-        else:
-            assert self.cl1152_weights is not None
-            codes, scales = unpack_e8_2b_cl1152_mx(
-                self.cl1152_weights, n_dim=self.out_dim, k_dim=self.in_dim
+        """Execute grouped-expert tiled matmul (direct zero-unpack ``cl1152`` when active)."""
+        eff_backend = self.backend if backend is None else backend
+        if (
+            self.cl1152_weights is not None
+            and (
+                self.codes is None
+                or self.scales is None
+                or (
+                    self.bits == 2
+                    and self.in_dim >= DEFAULT_E8_CL1152_MIN_K
+                    and _metal_active()
+                )
             )
+        ):
+            return gather_qmm_e8_cl1152_grouped(
+                x_rot,
+                self.cl1152_weights,
+                lhs,
+                rhs,
+                n_dim=self.out_dim,
+                symmetric=self.symmetric,
+                sorted_indices=sorted_indices,
+                backend=eff_backend,
+            )
+        assert self.codes is not None and self.scales is not None
         return gather_qmm_e8_grouped(
             x_rot,
-            codes,
-            scales,
+            self.codes,
+            self.scales,
             lhs,
             rhs,
             bits=self.bits,
             symmetric=self.symmetric,
             sorted_indices=sorted_indices,
-            backend=self.backend if backend is None else backend,
+            backend=eff_backend,
         )
 
     def __call__(
@@ -3835,6 +4346,7 @@ __all__ = [
     "fwht64_metal",
     "gather_qmm_e8",
     "gather_qmm_e8_cl1152",
+    "gather_qmm_e8_cl1152_grouped",
     "gather_qmm_e8_grouped",
     "install_e8_adapters_from_dir",
     "load_e8_layer_tensors",
