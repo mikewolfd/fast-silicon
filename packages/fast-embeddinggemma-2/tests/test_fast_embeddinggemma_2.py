@@ -1575,6 +1575,104 @@ def test_emb2_query_batch_routing_inline_ane_and_build_index_cpu() -> None:
     assert idx_cpp.max_threads == 2
 
 
+def test_ane_builder_split_head_einsum_mil_cpu() -> None:
+    """Regression: EmbeddingGemma-2 ANE builder emits split-head [1, hd, 1, S] einsum with 0 matmuls/tiles."""
+    pytest.importorskip("coremltools")
+    import importlib.util
 
+    pkg_root = Path(__file__).resolve().parent.parent
+    script_path = pkg_root / "scripts" / "build_ane_models.py"
+    spec = importlib.util.spec_from_file_location("emb2_build_ane_einsum_test", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
 
+    H = 512
+    w: dict[str, np.ndarray] = {
+        "ple_proj": np.zeros((24 * H, H, 1, 1), dtype=np.float16),
+        "ple_norm": np.ones((H,), dtype=np.float16),
+        "final_norm": np.ones((1, H, 1, 1), dtype=np.float16),
+    }
+    for i in range(24):
+        q = f"l{i}_"
+        is_full = i in mod.FULL_LAYERS
+        hd = 512 if is_full else 256
+        n_kv = 1 if is_full else 2
+        w[q + "in_ln"] = np.ones((1, H, 1, 1), dtype=np.float16)
+        w[q + "qkv"] = np.zeros(((4 + 2 * n_kv) * hd, H, 1, 1), dtype=np.float16)
+        w[q + "qn"] = np.ones((1, 1, 1, hd), dtype=np.float16)
+        w[q + "kn"] = np.ones((1, 1, 1, hd), dtype=np.float16)
+        w[q + "o"] = np.zeros((H, 4 * hd, 1, 1), dtype=np.float16)
+        w[q + "pa_ln"] = np.ones((1, H, 1, 1), dtype=np.float16)
+        w[q + "pff_ln"] = np.ones((1, H, 1, 1), dtype=np.float16)
+        w[q + "gu"] = np.zeros((4096, H, 1, 1), dtype=np.float16)
+        w[q + "dn"] = np.zeros((H, 2048, 1, 1), dtype=np.float16)
+        w[q + "poff_ln"] = np.ones((1, H, 1, 1), dtype=np.float16)
+        w[q + "pg"] = np.zeros((H, H, 1, 1), dtype=np.float16)
+        w[q + "pp"] = np.zeros((H, H, 1, 1), dtype=np.float16)
+        w[q + "pple_ln"] = np.ones((1, H, 1, 1), dtype=np.float16)
+        w[q + "scalar"] = np.ones((1,), dtype=np.float16)
+
+    S = 64
+    prog = mod.build_ane_packed_w8(S, w, Path("unused"), return_mil_only=True)
+    main_fn = prog.functions["main"]
+    ops = list(main_fn.operations)
+    op_types = [op.op_type for op in ops]
+
+    # Exact input/output ABI preserved for drop-in native runner compatibility
+    in_shapes = {k: tuple(v.shape) for k, v in main_fn.inputs.items()}
+    assert in_shapes == {
+        "h_in": (1, 512, 1, S),
+        "attn_bias": (1, 1, S, S),
+        "cos_swa": (1, 1, S, 128),
+        "sin_swa": (1, 1, S, 128),
+        "cos_full": (1, 1, S, 256),
+        "sin_full": (1, 1, S, 256),
+    }
+    assert len(main_fn.outputs) == 1 and tuple(main_fn.outputs[0].shape) == (1, 512, 1, S)
+
+    # Zero 4D matmuls & zero GQA tile copies; 24L x 4H x 2 = 192 split-head einsums
+    assert op_types.count("matmul") == 0
+    assert op_types.count("tile") == 0
+    assert op_types.count("einsum") == 24 * 4 * 2
+    assert op_types.count("softmax") == 24 * 4
+    assert op_types.count("reshape") == 2  # PLE norm only; 0 attention reshapes
+    assert op_types.count("transpose") == 5 + 20 * 2 + 4 * 1  # 5 inputs + n_kv K-heads per layer
+
+    eqs = [op.equation.val for op in ops if op.op_type == "einsum"]
+    assert eqs.count("bkhd,bdhq->bkhq") == 24 * 4
+    assert eqs.count("bdhk,bkhq->bdhq") == 24 * 4
+    assert all(int(op.axis.val) == 1 for op in ops if op.op_type == "softmax")
+    assert all(-1 not in list(op.axes.val) for op in ops if op.op_type == "reduce_mean")
+
+    # Numerical check: asymmetric bias perm=[0,3,1,2] + split-head einsum matches 4D matmul GQA
+    rng = np.random.default_rng(134)
+    hd, n_q, n_kv, kv_rep, s_len = 16, 4, 2, 2, 12
+    qt = rng.standard_normal((1, n_q * hd, 1, s_len)).astype(np.float32)
+    kt = rng.standard_normal((1, n_kv * hd, 1, s_len)).astype(np.float32)
+    vt = rng.standard_normal((1, n_kv * hd, 1, s_len)).astype(np.float32)
+    # Asymmetric causal-like mask verifies [0,3,1,2] keeps (q, k) orientation exact
+    bias = np.where(np.tril(np.ones((s_len, s_len))), 0.0, -40000.0).astype(np.float32)[None, None, :, :]
+
+    q4 = qt.reshape(1, n_q, hd, s_len).transpose(0, 1, 3, 2)
+    k4 = np.repeat(kt.reshape(1, n_kv, hd, s_len).transpose(0, 1, 3, 2), kv_rep, axis=1)
+    v4 = np.repeat(vt.reshape(1, n_kv, hd, s_len).transpose(0, 1, 3, 2), kv_rep, axis=1)
+    scores_ref = np.matmul(q4, k4.transpose(0, 1, 3, 2)) + bias
+    scores_ref -= scores_ref.max(axis=-1, keepdims=True)
+    probs_ref = np.exp(scores_ref) / np.exp(scores_ref).sum(axis=-1, keepdims=True)
+    ref = np.matmul(probs_ref, v4).transpose(0, 1, 3, 2).reshape(1, n_q * hd, 1, s_len)
+
+    bias_kq = bias.transpose(0, 3, 1, 2)
+    q_h = np.split(qt, n_q, axis=1)
+    k_h = [x.transpose(0, 3, 2, 1) for x in np.split(kt, n_kv, axis=1)]
+    v_h = np.split(vt, n_kv, axis=1)
+    heads = []
+    for qi in range(n_q):
+        kvi = qi // kv_rep
+        qk = np.einsum("bkhd,bdhq->bkhq", k_h[kvi], q_h[qi]) + bias_kq
+        qk -= qk.max(axis=1, keepdims=True)
+        pr = np.exp(qk) / np.exp(qk).sum(axis=1, keepdims=True)
+        heads.append(np.einsum("bdhk,bkhq->bdhq", v_h[kvi], pr))
+    got = np.concatenate(heads, axis=1)
+    assert float(np.max(np.abs(got - ref))) < 1e-5
 

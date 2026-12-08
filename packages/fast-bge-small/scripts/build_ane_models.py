@@ -83,13 +83,39 @@ def build_bert_ane_mil(
     *,
     layer_norm_eps: float = 1e-12,
 ):
-    """Build channel-first [B, 384, 1, S] BGE-small body with Layer-11 [CLS] slice."""
+    """Build channel-first [B, 384, 1, S] BGE-small body with split-head einsum attention and Layer-11 [CLS] slice."""
     import coremltools as ct
     from coremltools.converters.mil import Builder as mb
     from coremltools.converters.mil.mil import types
 
-    scale_val = np.float16(1.0 / np.sqrt(32.0))
+    attn_scale = 1.0 / np.sqrt(32.0)
+    n_heads = 12
     ln_eps = safe_fp16_layernorm_epsilon(layer_norm_eps)
+
+    def _split_head_einsum_attn(qt, kt, vt, ext_mask_k, prefix: str):
+        q_heads = mb.split(x=qt, num_splits=n_heads, axis=1, name=f"{prefix}_spq")
+        k_heads = mb.split(x=kt, num_splits=n_heads, axis=1, name=f"{prefix}_spk")
+        v_heads = mb.split(x=vt, num_splits=n_heads, axis=1, name=f"{prefix}_spv")
+        att_heads = []
+        for hi in range(n_heads):
+            kt_i = mb.transpose(x=k_heads[hi], perm=[0, 3, 2, 1], name=f"{prefix}_kt{hi}")
+            qk_i = mb.einsum(
+                values=[kt_i, q_heads[hi]],
+                equation="bkhd,bdhq->bkhq",
+                name=f"{prefix}_qk{hi}",
+            )
+            probs_i = mb.softmax(
+                x=mb.add(x=qk_i, y=ext_mask_k, name=f"{prefix}_qkb{hi}"),
+                axis=1,
+                name=f"{prefix}_sm{hi}",
+            )
+            att_i = mb.einsum(
+                values=[v_heads[hi], probs_i],
+                equation="bdhk,bkhq->bdhq",
+                name=f"{prefix}_av{hi}",
+            )
+            att_heads.append(att_i)
+        return mb.concat(values=att_heads, axis=1, name=f"{prefix}_acat")
 
     @mb.program(
         input_specs=[
@@ -99,36 +125,25 @@ def build_bert_ane_mil(
         opset_version=ct.target.macOS15,
     )
     def bge_body(emb_sum, ext_mask):
+        ext_mask_k = mb.transpose(x=ext_mask, perm=[0, 3, 2, 1], name="ext_mask_k")
         emb_ln_w = mb.const(val=weights["embeddings.LayerNorm.weight"].astype(np.float16), name="emb_ln_w")
         emb_ln_b = mb.const(val=weights["embeddings.LayerNorm.bias"].astype(np.float16), name="emb_ln_b")
         h = mb.layer_norm(x=emb_sum, axes=[1], gamma=emb_ln_w, beta=emb_ln_b, epsilon=ln_eps)
 
         for l in range(11):
             p = f"encoder.layer.{l}."
-            wq = weights[p + "attention.self.query.weight"]
-            wk = weights[p + "attention.self.key.weight"]
-            wv = weights[p + "attention.self.value.weight"]
-            bq = weights[p + "attention.self.query.bias"]
-            bk = weights[p + "attention.self.key.bias"]
-            bv = weights[p + "attention.self.value.bias"]
+            wq = weights[p + "attention.self.query.weight"].astype(np.float32) * attn_scale
+            wk = weights[p + "attention.self.key.weight"].astype(np.float32)
+            wv = weights[p + "attention.self.value.weight"].astype(np.float32)
+            bq = weights[p + "attention.self.query.bias"].astype(np.float32) * attn_scale
+            bk = weights[p + "attention.self.key.bias"].astype(np.float32)
+            bv = weights[p + "attention.self.value.bias"].astype(np.float32)
 
             w_qkv = np.concatenate([wq, wk, wv], axis=0)[:, :, None, None].astype(np.float16)
             b_qkv = np.concatenate([bq, bk, bv], axis=0).astype(np.float16)
             qkv = mb.conv(x=h, weight=mb.const(val=w_qkv, name=f"l{l}_wqkv"), bias=mb.const(val=b_qkv, name=f"l{l}_bqkv"))
             q, k, v = mb.split(x=qkv, num_splits=3, axis=1)
-
-            q4 = mb.reshape(x=q, shape=[batch_size, 12, 32, seq_len])
-            k4 = mb.reshape(x=k, shape=[batch_size, 12, 32, seq_len])
-            v4 = mb.reshape(x=v, shape=[batch_size, 12, 32, seq_len])
-            q_t = mb.transpose(x=q4, perm=[0, 1, 3, 2])
-            scores = mb.matmul(x=q_t, y=k4)
-            scores = mb.mul(x=scores, y=mb.const(val=scale_val, name=f"l{l}_sc"))
-            scores = mb.add(x=scores, y=ext_mask)
-            probs = mb.softmax(x=scores, axis=-1)
-            v_t = mb.transpose(x=v4, perm=[0, 1, 3, 2])
-            ctx = mb.matmul(x=probs, y=v_t)
-            ctx = mb.transpose(x=ctx, perm=[0, 1, 3, 2])
-            ctx = mb.reshape(x=ctx, shape=[batch_size, 384, 1, seq_len])
+            ctx = _split_head_einsum_attn(q, k, v, ext_mask_k, f"l{l}_att")
 
             wo = weights[p + "attention.output.dense.weight"][:, :, None, None].astype(np.float16)
             bo = weights[p + "attention.output.dense.bias"].astype(np.float16)
@@ -152,8 +167,8 @@ def build_bert_ane_mil(
 
         p = "encoder.layer.11."
         h_cls = mb.slice_by_index(x=h, begin=[0, 0, 0, 0], end=[batch_size, 384, 1, 1])
-        wq = weights[p + "attention.self.query.weight"][:, :, None, None].astype(np.float16)
-        bq = weights[p + "attention.self.query.bias"].astype(np.float16)
+        wq = (weights[p + "attention.self.query.weight"].astype(np.float32) * attn_scale)[:, :, None, None].astype(np.float16)
+        bq = (weights[p + "attention.self.query.bias"].astype(np.float32) * attn_scale).astype(np.float16)
         q11 = mb.conv(x=h_cls, weight=mb.const(val=wq, name="l11_wq"), bias=mb.const(val=bq, name="l11_bq"))
 
         wk = weights[p + "attention.self.key.weight"]
@@ -165,18 +180,7 @@ def build_bert_ane_mil(
         kv11 = mb.conv(x=h, weight=mb.const(val=w_kv, name="l11_wkv"), bias=mb.const(val=b_kv, name="l11_bkv"))
         k11, v11 = mb.split(x=kv11, num_splits=2, axis=1)
 
-        q4 = mb.reshape(x=q11, shape=[batch_size, 12, 32, 1])
-        k4 = mb.reshape(x=k11, shape=[batch_size, 12, 32, seq_len])
-        v4 = mb.reshape(x=v11, shape=[batch_size, 12, 32, seq_len])
-        q_t = mb.transpose(x=q4, perm=[0, 1, 3, 2])
-        scores = mb.matmul(x=q_t, y=k4)
-        scores = mb.mul(x=scores, y=mb.const(val=scale_val, name="l11_sc"))
-        scores = mb.add(x=scores, y=ext_mask)
-        probs = mb.softmax(x=scores, axis=-1)
-        v_t = mb.transpose(x=v4, perm=[0, 1, 3, 2])
-        ctx11 = mb.matmul(x=probs, y=v_t)
-        ctx11 = mb.transpose(x=ctx11, perm=[0, 1, 3, 2])
-        ctx11 = mb.reshape(x=ctx11, shape=[batch_size, 384, 1, 1])
+        ctx11 = _split_head_einsum_attn(q11, k11, v11, ext_mask_k, "l11_att")
 
         wo11 = weights[p + "attention.output.dense.weight"][:, :, None, None].astype(np.float16)
         bo11 = weights[p + "attention.output.dense.bias"].astype(np.float16)

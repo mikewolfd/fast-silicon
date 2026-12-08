@@ -876,3 +876,92 @@ def test_bge_query_batch_routing_and_table_bind_cache_cpu(
         assert stub_ane.bind_calls == 2
 
 
+def test_ane_builder_split_head_einsum_mil_cpu() -> None:
+    """Regression: BGE-small ANE builder emits split-head [B, 32, 1, S] einsum with 0 matmuls/reshapes."""
+    pytest.importorskip("coremltools")
+    import importlib.util
+
+    pkg_root = Path(__file__).resolve().parent.parent
+    script_path = pkg_root / "scripts" / "build_ane_models.py"
+    spec = importlib.util.spec_from_file_location("bge_build_ane_einsum_test", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    weights: dict[str, np.ndarray] = {
+        "embeddings.LayerNorm.weight": np.ones((384,), dtype=np.float16),
+        "embeddings.LayerNorm.bias": np.zeros((384,), dtype=np.float16),
+    }
+    for l in range(12):
+        p = f"encoder.layer.{l}."
+        for sub in ("query", "key", "value"):
+            weights[p + f"attention.self.{sub}.weight"] = np.zeros((384, 384), dtype=np.float16)
+            weights[p + f"attention.self.{sub}.bias"] = np.zeros((384,), dtype=np.float16)
+        weights[p + "attention.output.dense.weight"] = np.zeros((384, 384), dtype=np.float16)
+        weights[p + "attention.output.dense.bias"] = np.zeros((384,), dtype=np.float16)
+        weights[p + "attention.output.LayerNorm.weight"] = np.ones((384,), dtype=np.float16)
+        weights[p + "attention.output.LayerNorm.bias"] = np.zeros((384,), dtype=np.float16)
+        weights[p + "intermediate.dense.weight"] = np.zeros((1536, 384), dtype=np.float16)
+        weights[p + "intermediate.dense.bias"] = np.zeros((1536,), dtype=np.float16)
+        weights[p + "output.dense.weight"] = np.zeros((384, 1536), dtype=np.float16)
+        weights[p + "output.dense.bias"] = np.zeros((384,), dtype=np.float16)
+        weights[p + "output.LayerNorm.weight"] = np.ones((384,), dtype=np.float16)
+        weights[p + "output.LayerNorm.bias"] = np.zeros((384,), dtype=np.float16)
+
+    for B, S in ((1, 64), (8, 256)):
+        prog = mod.build_bert_ane_mil(weights, B, S)
+        main_fn = prog.functions["main"]
+        ops = list(main_fn.operations)
+        op_types = [op.op_type for op in ops]
+
+        in_shapes = {k: tuple(v.shape) for k, v in main_fn.inputs.items()}
+        assert in_shapes == {
+            "emb_sum": (B, 384, 1, S),
+            "ext_mask": (B, 1, 1, S),
+        }
+        assert len(main_fn.outputs) == 1 and tuple(main_fn.outputs[0].shape) == (B, 384)
+
+        assert op_types.count("matmul") == 0
+        assert op_types.count("reshape") == 0
+        assert op_types.count("einsum") == 12 * 12 * 2
+        assert op_types.count("softmax") == 12 * 12
+        assert op_types.count("transpose") == 1 + 12 * 12
+
+        eqs = [op.equation.val for op in ops if op.op_type == "einsum"]
+        assert eqs.count("bkhd,bdhq->bkhq") == 12 * 12
+        assert eqs.count("bdhk,bkhq->bdhq") == 12 * 12
+        assert all(int(op.axis.val) == 1 for op in ops if op.op_type == "softmax")
+
+    # Numerical check: folded 1/sqrt(32) query scale + split-head einsum matches 4D matmul for full & CLS-only
+    rng = np.random.default_rng(134)
+    B, n_heads, hd, S = 2, 12, 32, 16
+    scale = 1.0 / np.sqrt(float(hd))
+    for sq in (S, 1):
+        q = rng.standard_normal((B, n_heads * hd, 1, sq)).astype(np.float32)
+        k = rng.standard_normal((B, n_heads * hd, 1, S)).astype(np.float32)
+        v = rng.standard_normal((B, n_heads * hd, 1, S)).astype(np.float32)
+        ext_mask = np.zeros((B, 1, 1, S), dtype=np.float32)
+        ext_mask[:, :, :, S - 4 :] = -40000.0
+
+        q4 = q.reshape(B, n_heads, hd, sq).transpose(0, 1, 3, 2)
+        k4 = k.reshape(B, n_heads, hd, S)
+        v4 = v.reshape(B, n_heads, hd, S).transpose(0, 1, 3, 2)
+        sc_ref = np.matmul(q4, k4) * scale + ext_mask
+        sc_ref -= sc_ref.max(axis=-1, keepdims=True)
+        pr_ref = np.exp(sc_ref) / np.exp(sc_ref).sum(axis=-1, keepdims=True)
+        ref = np.matmul(pr_ref, v4).transpose(0, 1, 3, 2).reshape(B, n_heads * hd, 1, sq)
+
+        ext_mask_k = ext_mask.transpose(0, 3, 2, 1)
+        q_h = np.split(q * scale, n_heads, axis=1)
+        k_h = [x.transpose(0, 3, 2, 1) for x in np.split(k, n_heads, axis=1)]
+        v_h = np.split(v, n_heads, axis=1)
+        heads = []
+        for hi in range(n_heads):
+            qk = np.einsum("bkhd,bdhq->bkhq", k_h[hi], q_h[hi]) + ext_mask_k
+            qk -= qk.max(axis=1, keepdims=True)
+            pr = np.exp(qk) / np.exp(qk).sum(axis=1, keepdims=True)
+            heads.append(np.einsum("bdhk,bkhq->bdhq", v_h[hi], pr))
+        got = np.concatenate(heads, axis=1)
+        assert float(np.max(np.abs(got - ref))) < 1e-5
+
+

@@ -14,7 +14,7 @@ import shutil
 import sys
 import tempfile
 import time
-from typing import Sequence
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -68,8 +68,15 @@ def _compile_and_install(mlmodel, out_dir: Path, name: str) -> Path:
     return out_mlmodelc
 
 
-def build_ane_packed_w8(S: int, w: dict[str, np.ndarray], out_dir: Path, *, allow_over_512: bool = False) -> Path:
-    """Build conv1x1 + W8 ANE-optimized packed sequence bundle (`emb2_pk_s{S}_w8.mlmodelc`, S <= 512)."""
+def build_ane_packed_w8(
+    S: int,
+    w: dict[str, np.ndarray],
+    out_dir: Path,
+    *,
+    allow_over_512: bool = False,
+    return_mil_only: bool = False,
+) -> Any:
+    """Build conv1x1 + split-head [1, hd, 1, S] einsum W8 ANE bundle (`emb2_pk_s{S}_w8.mlmodelc`, S <= 512)."""
     if int(S) > 512 and not allow_over_512:
         raise ValueError(
             f"ANE EmbeddingGemma-2 buckets must stay <= 512 tokens (got S={S}); S>=1024 wires >2 GB neural memory."
@@ -80,23 +87,26 @@ def build_ane_packed_w8(S: int, w: dict[str, np.ndarray], out_dir: Path, *, allo
 
     H = 512
 
-    def _rmsnorm_ch(x, weight_1xCx1x1, prefix: str):
+    def _rmsnorm_ch(x, weight_opt, prefix: str):
         eps = np.float16(FP16_MIN_NORMAL)
         msq = mb.reduce_mean(x=mb.mul(x=x, y=x, name=prefix + "_sq"), axes=[1], keep_dims=True, name=prefix + "_msq")
         rsq = mb.rsqrt(x=mb.add(x=msq, y=eps, name=prefix + "_ae"), name=prefix + "_rsq")
-        return mb.mul(x=mb.mul(x=x, y=rsq, name=prefix + "_n"), y=weight_1xCx1x1, name=prefix + "_w")
-
-    def _rmsnorm_last(x, weight_opt, prefix: str):
-        eps = np.float16(FP16_MIN_NORMAL)
-        msq = mb.reduce_mean(x=mb.mul(x=x, y=x, name=prefix + "_sq"), axes=[-1], keep_dims=True, name=prefix + "_msq")
-        xn = mb.mul(x=x, y=mb.rsqrt(x=mb.add(x=msq, y=eps, name=prefix + "_ae"), name=prefix + "_rsq"), name=prefix + "_n")
+        xn = mb.mul(x=x, y=rsq, name=prefix + "_n")
         return mb.mul(x=xn, y=weight_opt, name=prefix + "_w") if weight_opt is not None else xn
 
-    def _rope(x, cos_t, sin_t, prefix: str):
-        x0, x1 = mb.split(x=x, num_splits=2, axis=-1, name=prefix + "_sp")
-        y0 = mb.sub(x=mb.mul(x=x0, y=cos_t, name=prefix + "_c0"), y=mb.mul(x=x1, y=sin_t, name=prefix + "_s0"), name=prefix + "_y0")
-        y1 = mb.add(x=mb.mul(x=x1, y=cos_t, name=prefix + "_c1"), y=mb.mul(x=x0, y=sin_t, name=prefix + "_s1"), name=prefix + "_y1")
-        return mb.concat(values=[y0, y1], axis=-1, name=prefix + "_cat")
+    def _rope_ch(x, cos_c, sin_c, prefix: str):
+        x0, x1 = mb.split(x=x, num_splits=2, axis=1, name=prefix + "_sp")
+        y0 = mb.sub(
+            x=mb.mul(x=x0, y=cos_c, name=prefix + "_c0"),
+            y=mb.mul(x=x1, y=sin_c, name=prefix + "_s0"),
+            name=prefix + "_y0",
+        )
+        y1 = mb.add(
+            x=mb.mul(x=x1, y=cos_c, name=prefix + "_c1"),
+            y=mb.mul(x=x0, y=sin_c, name=prefix + "_s1"),
+            name=prefix + "_y1",
+        )
+        return mb.concat(values=[y0, y1], axis=1, name=prefix + "_cat")
 
     @mb.program(
         input_specs=[
@@ -110,6 +120,13 @@ def build_ane_packed_w8(S: int, w: dict[str, np.ndarray], out_dir: Path, *, allo
         opset_version=ct.target.macOS15,
     )
     def prog(h_in, attn_bias, cos_swa, sin_swa, cos_full, sin_full):
+        # Convert mask & RoPE inputs once to NCHW split-head layout ([1, K, 1, Q] and [1, hd/2, 1, S]).
+        attn_bias_kq = mb.transpose(x=attn_bias, perm=[0, 3, 1, 2], name="attn_bias_kq")
+        cos_swa_c = mb.transpose(x=cos_swa, perm=[0, 3, 1, 2], name="cos_swa_c")
+        sin_swa_c = mb.transpose(x=sin_swa, perm=[0, 3, 1, 2], name="sin_swa_c")
+        cos_full_c = mb.transpose(x=cos_full, perm=[0, 3, 1, 2], name="cos_full_c")
+        sin_full_c = mb.transpose(x=sin_full, perm=[0, 3, 1, 2], name="sin_full_c")
+
         pl = mb.mul(x=mb.conv(x=h_in, weight=w["ple_proj"], name="pl_proj"), y=np.float16(H ** -0.5), name="pl_sc")
         pl4 = mb.reshape(x=pl, shape=[1, 24, H, S], name="pl_r4")
         pl_msq = mb.reduce_mean(x=mb.mul(x=pl4, y=pl4, name="pln_sq"), axes=[2], keep_dims=True, name="pln_msq")
@@ -127,35 +144,54 @@ def build_ane_packed_w8(S: int, w: dict[str, np.ndarray], out_dir: Path, *, allo
             hd = 512 if is_full else 256
             n_kv = 1 if is_full else 2
             kv_rep = 4 if is_full else 2
-            cos_t, sin_t = (cos_full, sin_full) if is_full else (cos_swa, sin_swa)
+            cos_c, sin_c = (cos_full_c, sin_full_c) if is_full else (cos_swa_c, sin_swa_c)
 
             xn = _rmsnorm_ch(cur, w[q + "in_ln"], q + "in")
             qkv = mb.conv(x=xn, weight=w[q + "qkv"], name=q + "qkv")
             qt, kt, vt = mb.split(x=qkv, split_sizes=[4 * hd, n_kv * hd, n_kv * hd], axis=1, name=q + "spqkv")
-            qh = mb.transpose(x=mb.reshape(x=qt, shape=[1, 4, hd, S], name=q + "qr"), perm=[0, 1, 3, 2], name=q + "qt")
-            kh = mb.transpose(x=mb.reshape(x=kt, shape=[1, n_kv, hd, S], name=q + "kr"), perm=[0, 1, 3, 2], name=q + "kt")
-            vh = mb.transpose(x=mb.reshape(x=vt, shape=[1, n_kv, hd, S], name=q + "vr"), perm=[0, 1, 3, 2], name=q + "vt")
-
-            qn = _rmsnorm_last(qh, w[q + "qn"], q + "qn")
-            kn = _rmsnorm_last(kh, w[q + "kn"], q + "kn")
-            vn = _rmsnorm_last(vh, None, q + "vn")
-
-            qrp = _rope(qn, cos_t, sin_t, q + "qrp")
-            krp = _rope(kn, cos_t, sin_t, q + "krp")
+            q_heads = mb.split(x=qt, num_splits=4, axis=1, name=q + "spq")
             if n_kv == 1:
-                kr4 = mb.tile(x=krp, reps=[1, kv_rep, 1, 1], name=q + "k4")
-                vn4 = mb.tile(x=vn, reps=[1, kv_rep, 1, 1], name=q + "v4")
+                k_heads = [kt]
+                v_heads = [vt]
             else:
-                kp = mb.split(x=krp, num_splits=n_kv, axis=1, name=q + "ksp")
-                vp = mb.split(x=vn, num_splits=n_kv, axis=1, name=q + "vsp")
-                kr4 = mb.concat(values=[p for p in kp for _ in range(kv_rep)], axis=1, name=q + "k4")
-                vn4 = mb.concat(values=[p for p in vp for _ in range(kv_rep)], axis=1, name=q + "v4")
+                k_heads = list(mb.split(x=kt, num_splits=n_kv, axis=1, name=q + "spk"))
+                v_heads = list(mb.split(x=vt, num_splits=n_kv, axis=1, name=q + "spv"))
 
-            qk = mb.matmul(x=qrp, y=kr4, transpose_y=True, name=q + "qk")
-            prob = mb.softmax(x=mb.add(x=qk, y=attn_bias, name=q + "qkb"), axis=-1, name=q + "sm")
-            att = mb.matmul(x=prob, y=vn4, name=q + "att")
+            qn_w = np.ascontiguousarray(w[q + "qn"].reshape(1, hd, 1, 1), dtype=np.float16)
+            kn_w = np.ascontiguousarray(w[q + "kn"].reshape(1, hd, 1, 1), dtype=np.float16)
+
+            kt_heads = []
+            vn_heads = []
+            for kv_i in range(n_kv):
+                kn_i = _rmsnorm_ch(k_heads[kv_i], kn_w, f"{q}kn{kv_i}")
+                krp_i = _rope_ch(kn_i, cos_c, sin_c, f"{q}krp{kv_i}")
+                kt_heads.append(mb.transpose(x=krp_i, perm=[0, 3, 2, 1], name=f"{q}kt{kv_i}"))
+                vn_heads.append(_rmsnorm_ch(v_heads[kv_i], None, f"{q}vn{kv_i}"))
+
+            att_heads = []
+            for qi in range(4):
+                kv_i = qi // kv_rep
+                qn_i = _rmsnorm_ch(q_heads[qi], qn_w, f"{q}qn{qi}")
+                qrp_i = _rope_ch(qn_i, cos_c, sin_c, f"{q}qrp{qi}")
+                qk_i = mb.einsum(
+                    values=[kt_heads[kv_i], qrp_i],
+                    equation="bkhd,bdhq->bkhq",
+                    name=f"{q}qk{qi}",
+                )
+                prob_i = mb.softmax(
+                    x=mb.add(x=qk_i, y=attn_bias_kq, name=f"{q}qkb{qi}"),
+                    axis=1,
+                    name=f"{q}sm{qi}",
+                )
+                att_i = mb.einsum(
+                    values=[vn_heads[kv_i], prob_i],
+                    equation="bdhk,bkhq->bdhq",
+                    name=f"{q}att{qi}",
+                )
+                att_heads.append(att_i)
+
             ao = mb.conv(
-                x=mb.reshape(x=mb.transpose(x=att, perm=[0, 1, 3, 2], name=q + "at"), shape=[1, 4 * hd, 1, S], name=q + "ar"),
+                x=mb.concat(values=att_heads, axis=1, name=q + "acat"),
                 weight=w[q + "o"],
                 name=q + "o",
             )
@@ -174,6 +210,9 @@ def build_ane_packed_w8(S: int, w: dict[str, np.ndarray], out_dir: Path, *, allo
         # Keep NCHW [1, H, 1, S] so H17 CoreML never schedules a trailing [H,S]->[S,H] transpose onto CPU.
         return mb.identity(x=normed, name="out_h")
 
+    if return_mil_only:
+        return prog
+
     ml = ct.convert(
         prog,
         inputs=[
@@ -187,6 +226,7 @@ def build_ane_packed_w8(S: int, w: dict[str, np.ndarray], out_dir: Path, *, allo
         outputs=[ct.TensorType(name="out_h", dtype=np.float16)],
         minimum_deployment_target=ct.target.macOS15,
         compute_precision=ct.precision.FLOAT16,
+        skip_model_load=True,
     )
     m_w8 = cto.linear_quantize_weights(
         ml,
