@@ -387,3 +387,33 @@ def test_select_k_lanes_exact_divisors() -> None:
     assert _bsep_config(5, 2560) == (8, 1, 4)
     assert _bsep_config(4, 9216) == (16, 2, 4)
     assert _bsep_config(5, 9216) == (16, 1, 4)
+
+
+def test_quantize_l5_layer_weights_r5_gauge_adaptive_cpu_parity_and_override() -> None:
+    """quantize_l5_layer_weights uses R5 box-gauge default when alpha_grid=None and honors overrides."""
+    from fast_shared.l5_lattice import DEFAULT_L5_ALPHA_GRID_R5, quantize_l5_fused_g64_np
+
+    rng = np.random.default_rng(5150)
+    w_ht = (rng.standard_t(df=3.0, size=(8, 128)) * 0.1).astype(np.float32)
+
+    f_layer = quantize_l5_layer_weights(w_ht, box_bits=5, input_transform="none", use_subgain=True)
+    f_ref = quantize_l5_fused_g64_np(w_ht, box_bits=5, fwht_block=0, use_subgain=True, mode="fast")
+    assert isinstance(f_layer, mx.array)
+    mx.eval(f_layer)  # guard: allow-eval
+    assert np.array_equal(np.asarray(f_layer), f_ref)
+
+    f_override = quantize_l5_layer_weights(
+        w_ht, box_bits=5, input_transform="none", use_subgain=True, alpha_grid=DEFAULT_L5_ALPHA_GRID_R5
+    )
+    f_override_ref = quantize_l5_fused_g64_np(
+        w_ht,
+        box_bits=5,
+        fwht_block=0,
+        use_subgain=True,
+        mode="fast",
+        alpha_grid=DEFAULT_L5_ALPHA_GRID_R5,
+    )
+    assert isinstance(f_override, mx.array)
+    mx.eval(f_override)  # guard: allow-eval
+    assert np.array_equal(np.asarray(f_override), f_override_ref)
+    assert not np.array_equal(np.asarray(f_layer), np.asarray(f_override))

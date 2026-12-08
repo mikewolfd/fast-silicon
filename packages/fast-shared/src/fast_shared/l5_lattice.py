@@ -51,6 +51,9 @@ _L5_VALID_MODES: tuple[str, ...] = ("exact", "fast")
 DEFAULT_L5_ALPHA_GRID_R3: tuple[float, ...] = (1.60, 1.85, 2.10, 2.35, 2.60, 2.85)
 DEFAULT_L5_ALPHA_GRID_R4: tuple[float, ...] = (2.80, 3.15, 3.50, 3.85, 4.20, 4.60)
 DEFAULT_L5_ALPHA_GRID_R5: tuple[float, ...] = (5.00, 5.60, 6.20, 7.00, 7.80, 8.80)
+# Per-block L_inf box Minkowski gauge multipliers for symmetric L5-R5 (box_bits=5):
+# alpha_k = (15.5 / max(|wn|)) * mult_k (zero extra bytes/decode ops; +0.09..+0.11 dB LDLQ32, +0.14..+0.42 dB RTN).
+DEFAULT_L5_GAUGE_MULTS_R5: tuple[float, ...] = (0.90, 0.98, 1.06, 1.16, 1.28, 1.44)
 
 # Bit-planed fused-g64 layout constants (exact 2.000 / 3.000 / 4.000 bpw, zero cross-word fields).
 L5_FUSED_WORDS_PER_G64: dict[int, int] = {3: 4, 4: 6, 5: 8}
@@ -2250,13 +2253,23 @@ def quantize_l5_block(
     g_rms = np.sqrt(np.mean(wg * wg, axis=(1, 2), keepdims=True)) + 1e-12
     wn = wg / g_rms
 
-    if alpha_grid is None:
+    use_gauge_r5 = alpha_grid is None and r == 5 and symmetric
+    if use_gauge_r5:
+        half_span = -_box_shift_base(r, symmetric)
+        g_linf = np.max(np.abs(wn), axis=(1, 2), keepdims=True)
+        a_scale = np.where(g_linf > 1e-6, half_span / np.maximum(g_linf, 1e-6), 1.0)
+        eff_grid: tuple[float, ...] = DEFAULT_L5_GAUGE_MULTS_R5
+    elif alpha_grid is None:
+        a_scale = None
         if r == 3:
-            alpha_grid = DEFAULT_L5_ALPHA_GRID_R3
+            eff_grid = DEFAULT_L5_ALPHA_GRID_R3
         elif r == 4:
-            alpha_grid = DEFAULT_L5_ALPHA_GRID_R4
+            eff_grid = DEFAULT_L5_ALPHA_GRID_R4
         else:
-            alpha_grid = DEFAULT_L5_ALPHA_GRID_R5
+            eff_grid = DEFAULT_L5_ALPHA_GRID_R5
+    else:
+        a_scale = None
+        eff_grid = alpha_grid
 
     best_err = np.full((g_tot,), np.inf, dtype=np.float64)
     best_z = np.zeros((g_tot, vecs_per_group, L5_DIM), dtype=np.uint8)
@@ -2265,9 +2278,10 @@ def quantize_l5_block(
     best_a = np.zeros((g_tot, vecs_per_group), dtype=np.uint16)
     best_s = np.zeros((g_tot,), dtype=np.float16)
 
-    for alpha in alpha_grid:
+    for alpha in eff_grid:
+        scaled = (wn * (a_scale * float(alpha))) if a_scale is not None else (wn * float(alpha))
         y_flat, z_flat, h_flat, m_flat, a_flat = nearest_l5_bounded(
-            (wn * float(alpha)).reshape(-1, L5_DIM),
+            scaled.reshape(-1, L5_DIM),
             box_bits=r,
             k_level=k,
             symmetric=symmetric,
@@ -2695,13 +2709,19 @@ def quantize_l5_fused_g64_np(
     else:
         w_proc = w_f64
 
-    if alpha_grid is None:
+    use_gauge_r5 = alpha_grid is None and r == 5 and symmetric
+    half_span = -_box_shift_base(r, symmetric)
+    if use_gauge_r5:
+        eff_grid: tuple[float, ...] = DEFAULT_L5_GAUGE_MULTS_R5
+    elif alpha_grid is None:
         if r == 3:
-            alpha_grid = DEFAULT_L5_ALPHA_GRID_R3
+            eff_grid = DEFAULT_L5_ALPHA_GRID_R3
         elif r == 4:
-            alpha_grid = DEFAULT_L5_ALPHA_GRID_R4
+            eff_grid = DEFAULT_L5_ALPHA_GRID_R4
         else:
-            alpha_grid = DEFAULT_L5_ALPHA_GRID_R5
+            eff_grid = DEFAULT_L5_ALPHA_GRID_R5
+    else:
+        eff_grid = alpha_grid
 
     row_prefix = orig_shape[:-1]
     num_groups = k_dim // L5_GROUP_SIZE
@@ -2727,9 +2747,20 @@ def quantize_l5_fused_g64_np(
         best_a = np.zeros((v_tot,), dtype=np.uint16)
         best_s_id = np.zeros((v_tot,), dtype=np.float64)
 
-        for alpha in alpha_grid:
+        v_scale = (
+            np.where(
+                (v_linf := np.max(np.abs(wn), axis=1, keepdims=True)) > 1e-6,
+                half_span / np.maximum(v_linf, 1e-6),
+                1.0,
+            )
+            if use_gauge_r5
+            else None
+        )
+
+        for alpha in eff_grid:
+            scaled_v = (wn * (v_scale * float(alpha))) if v_scale is not None else (wn * float(alpha))
             y_v, z_v, h_v, m_v, a_v = nearest_l5_bounded(
-                wn * float(alpha),
+                scaled_v,
                 box_bits=r,
                 k_level=L5_MAX_LEVEL,
                 symmetric=symmetric,
@@ -2815,9 +2846,20 @@ def quantize_l5_fused_g64_np(
     best_a_g = np.zeros((g_tot, 2), dtype=np.uint16)
     best_s_g = np.zeros((g_tot,), dtype=np.float16)
 
-    for alpha in alpha_grid:
+    g_scale = (
+        np.where(
+            (g_linf := np.max(np.abs(wn), axis=(1, 2), keepdims=True)) > 1e-6,
+            half_span / np.maximum(g_linf, 1e-6),
+            1.0,
+        )
+        if use_gauge_r5
+        else None
+    )
+
+    for alpha in eff_grid:
+        scaled_g = (wn * (g_scale * float(alpha))) if g_scale is not None else (wn * float(alpha))
         y_flat, z_flat, h_flat, m_flat, a_flat = nearest_l5_bounded(
-            (wn * float(alpha)).reshape(-1, L5_DIM),
+            scaled_g.reshape(-1, L5_DIM),
             box_bits=r,
             k_level=L5_MAX_LEVEL,
             symmetric=symmetric,
@@ -2853,6 +2895,7 @@ __all__ = [
     "DEFAULT_L5_ALPHA_GRID_R3",
     "DEFAULT_L5_ALPHA_GRID_R4",
     "DEFAULT_L5_ALPHA_GRID_R5",
+    "DEFAULT_L5_GAUGE_MULTS_R5",
     "L5_DIM",
     "L5_FUSED_BPW",
     "L5_FUSED_BYTES_PER_G64",

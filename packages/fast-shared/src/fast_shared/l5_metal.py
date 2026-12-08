@@ -50,6 +50,7 @@ from .l5_lattice import (
     DEFAULT_L5_ALPHA_GRID_R3,
     DEFAULT_L5_ALPHA_GRID_R4,
     DEFAULT_L5_ALPHA_GRID_R5,
+    DEFAULT_L5_GAUGE_MULTS_R5,
     L5_DIM,
     L5_FUSED_BPW,
     L5_FUSED_BYTES_PER_G64,
@@ -1266,8 +1267,9 @@ def _get_l5_fused_enc_kernel(
     apply_fwht64: bool,
     use_subgain: bool,
     num_sg: int = 4,
+    gauge_adaptive: bool = False,
 ) -> Any:
-    key = (encoder_mode, box_bits, apply_fwht64, use_subgain, num_sg)
+    key = (encoder_mode, box_bits, apply_fwht64, use_subgain, num_sg, gauge_adaptive)
     kern = _ENC_KERNELS.get(key)
     if kern is not None:
         return kern
@@ -1288,6 +1290,7 @@ def _get_l5_fused_enc_kernel(
         float v_ss = simd_sum(wv * wv);
         float v_rms = metal::sqrt(v_ss * (1.0f / 32.0f)) + 1e-12f;
         float wn = wv / v_rms;
+        {"float v_linf = simd_max(metal::fabs(wn)); float a_scale = (v_linf > 1e-6f) ? ((-shift_base) / v_linf) : 1.0f;" if gauge_adaptive else ""}
 
         float best_v_err = INFINITY;
         uchar bz = 0u;
@@ -1295,7 +1298,7 @@ def _get_l5_fused_enc_kernel(
         float bwy = 0.0f, byy = 0.0f, bsid = 0.0f;
 
         for (uint ai = 0u; ai < n_alphas; ++ai) {{
-            float alpha = alphas[ai];
+            float alpha = {"alphas[ai] * a_scale" if gauge_adaptive else "alphas[ai]"};
             float v_my = wn * alpha - shift_base;
 {cvp_blk}
             float wy = simd_sum(wv * cur_y);
@@ -1365,6 +1368,7 @@ def _get_l5_fused_enc_kernel(
     float g_rms = metal::sqrt(ww_tot * (1.0f / 64.0f)) + 1e-12f;
     float wn0 = w0 / g_rms;
     float wn1 = w1 / g_rms;
+    {"float g_linf = simd_max(metal::max(metal::fabs(wn0), metal::fabs(wn1))); float a_scale = (g_linf > 1e-6f) ? ((-shift_base) / g_linf) : 1.0f;" if gauge_adaptive else ""}
 
     float best_g_err = INFINITY;
     uchar win_z[2] = {{ 0u, 0u }};
@@ -1375,7 +1379,7 @@ def _get_l5_fused_enc_kernel(
     uint win_qu = 0u;
 
     for (uint ai = 0u; ai < n_alphas; ++ai) {{
-        float alpha = alphas[ai];
+        float alpha = {"alphas[ai] * a_scale" if gauge_adaptive else "alphas[ai]"};
         uchar cz[2];
         uint ch[2], cm[2], ccm[2];
         float cy[2];
@@ -1488,7 +1492,7 @@ def _get_l5_fused_enc_kernel(
         stats[(size_t)g * 2u + 1u] = best_g_err;
     }}
 """
-    tag = f"l5_enc_{encoder_mode}_r{box_bits}_fwht{int(apply_fwht64)}_sub{int(use_subgain)}_sg{num_sg}"
+    tag = f"l5_enc_{encoder_mode}_r{box_bits}_fwht{int(apply_fwht64)}_sub{int(use_subgain)}_sg{num_sg}_ga{int(gauge_adaptive)}"
     kern = mx.fast.metal_kernel(
         name=tag,
         input_names=["w_in", "alphas", "params"],
@@ -1525,6 +1529,7 @@ def _quantize_l5_gpu_chunk(
     use_subgain: bool,
     symmetric: bool,
     alpha_grid: tuple[float, ...],
+    gauge_adaptive: bool = False,
     return_stats: bool,
 ) -> tuple[mx.array, float, float, float, float]:
     n_rows, k_dim = int(w_2d.shape[0]), int(w_2d.shape[1])
@@ -1565,6 +1570,7 @@ def _quantize_l5_gpu_chunk(
         apply_fwht64=apply_fwht64,
         use_subgain=use_subgain,
         num_sg=num_sg,
+        gauge_adaptive=gauge_adaptive,
     )
     out_fused, stats = kern(  # guard: allow-fp32
         inputs=[w_in.reshape(total_groups, L5_GROUP_SIZE), alphas_mx, params_mx],
@@ -1623,10 +1629,11 @@ def quantize_l5_layer_weights(
     if in_tf == "rht4096" and k_dim % int(rht_block_size) != 0:
         raise ValueError(f"K={k_dim} must be divisible by rht_block_size={rht_block_size}")
 
+    use_gauge_r5 = alpha_grid is None and r == 5 and symmetric
     eff_grid = (
-        _default_alpha_grid(r)
-        if alpha_grid is None
-        else tuple(float(a) for a in alpha_grid)
+        DEFAULT_L5_GAUGE_MULTS_R5
+        if use_gauge_r5
+        else (_default_alpha_grid(r) if alpha_grid is None else tuple(float(a) for a in alpha_grid))
     )
     wpg = L5_FUSED_WORDS_PER_G64[r]
     out_words = (k_dim // L5_GROUP_SIZE) * wpg
@@ -1658,6 +1665,7 @@ def quantize_l5_layer_weights(
                 use_subgain=use_subgain,
                 symmetric=symmetric,
                 alpha_grid=eff_grid,
+                gauge_adaptive=use_gauge_r5,
                 return_stats=return_stats,
             )
             fused = fused_2d.reshape(out_shape)
@@ -1680,6 +1688,7 @@ def quantize_l5_layer_weights(
                     use_subgain=use_subgain,
                     symmetric=symmetric,
                     alpha_grid=eff_grid,
+                    gauge_adaptive=use_gauge_r5,
                     return_stats=return_stats,
                 )
                 parts.append(f_p)
@@ -1728,7 +1737,7 @@ def quantize_l5_layer_weights(
         w_np,
         box_bits=r,
         symmetric=symmetric,
-        alpha_grid=eff_grid,
+        alpha_grid=None if alpha_grid is None else tuple(float(a) for a in alpha_grid),
         fwht_block=0,
         use_subgain=use_subgain,
         mode=enc_mode,

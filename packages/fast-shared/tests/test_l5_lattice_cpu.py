@@ -13,6 +13,7 @@ import pytest
 
 from fast_shared.l5_lattice import (
     DEFAULT_L5_ALPHA_GRID_R5,
+    DEFAULT_L5_GAUGE_MULTS_R5,
     L5_DIM,
     L5_FUSED_BPW,
     L5_FUSED_WORDS_PER_G64,
@@ -703,3 +704,33 @@ def test_quantize_l5_fused_g64_subgain_beats_plain_and_handles_edges(box_bits: i
 
     f_empty = quantize_l5_fused_g64_np(np.zeros((0, 64)), box_bits=box_bits)
     assert f_empty.shape == (0, L5_FUSED_WORDS_PER_G64[box_bits])
+
+
+def test_r5_box_gauge_adaptive_alpha_improves_heavy_tails_and_preserves_r4() -> None:
+    """Symmetric L5-R5 defaults to per-block L_inf box-gauge alpha while L5-R4 stays static RMS."""
+    assert len(DEFAULT_L5_GAUGE_MULTS_R5) == 6
+    assert list(DEFAULT_L5_GAUGE_MULTS_R5) == sorted(DEFAULT_L5_GAUGE_MULTS_R5)
+
+    rng = np.random.default_rng(20261207)
+    # Heavy-tailed Student-t(3) weights where fixed min_alpha=5.0 clips peaks > 3.1 sigma
+    w_ht = (rng.standard_t(df=3.0, size=(16, 128)) * 0.1).astype(np.float64)
+
+    f_r5_default = quantize_l5_fused_g64_np(w_ht, box_bits=5, use_subgain=True, mode="fast")
+    f_r5_static = quantize_l5_fused_g64_np(
+        w_ht, box_bits=5, alpha_grid=DEFAULT_L5_ALPHA_GRID_R5, use_subgain=True, mode="fast"
+    )
+    w_def = dequantize_l5_fused_g64_np(f_r5_default, box_bits=5, use_subgain=True)
+    w_stat = dequantize_l5_fused_g64_np(f_r5_static, box_bits=5, use_subgain=True)
+    sig = float(np.sum(w_ht * w_ht))
+    sqnr_def = 10.0 * math.log10(sig / max(float(np.sum((w_ht - w_def) ** 2)), 1e-30))
+    sqnr_stat = 10.0 * math.log10(sig / max(float(np.sum((w_ht - w_stat) ** 2)), 1e-30))
+    assert sqnr_def > sqnr_stat + 0.25, f"R5 gauge-adaptive {sqnr_def:.3f} dB should beat static {sqnr_stat:.3f} dB"
+
+    # L5-R4 (box_bits=4) must remain 100% bit-exact with explicit static DEFAULT_L5_ALPHA_GRID_R4
+    from fast_shared.l5_lattice import DEFAULT_L5_ALPHA_GRID_R4
+
+    f_r4_default = quantize_l5_fused_g64_np(w_ht, box_bits=4, use_subgain=True, mode="fast")
+    f_r4_static = quantize_l5_fused_g64_np(
+        w_ht, box_bits=4, alpha_grid=DEFAULT_L5_ALPHA_GRID_R4, use_subgain=True, mode="fast"
+    )
+    assert np.array_equal(f_r4_default, f_r4_static)
