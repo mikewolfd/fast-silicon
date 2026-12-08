@@ -6,6 +6,7 @@
    axioms strictly within `[propext, Classical.choice, Quot.sound]`).
 -/
 import E8LocalOptimality
+import E8WeylReduction
 import Mathlib.Analysis.Real.Pi.Bounds
 import Mathlib.Analysis.Convex.Deriv
 
@@ -17,134 +18,7 @@ open scoped BigOperators
 
 namespace E8Unconditional
 
-/-! ### Part 1: Concrete E_8 Positive Roots & Bourbaki Fundamental Alcove -/
-
-/-- All 28 ordered pairs (i, j) with 0 ≤ i < j < 8. -/
-def d8PairsList : List (Nat × Nat) :=
-  [(0,1),(0,2),(0,3),(0,4),(0,5),(0,6),(0,7),
-   (1,2),(1,3),(1,4),(1,5),(1,6),(1,7),
-   (2,3),(2,4),(2,5),(2,6),(2,7),
-   (3,4),(3,5),(3,6),(3,7),
-   (4,5),(4,6),(4,7),
-   (5,6),(5,7),
-   (6,7)]
-
-def d8Pair (idx : Fin 28) : Nat × Nat :=
-  d8PairsList.getD idx.1 (0, 1)
-
-/-- Sign in {-1, +1} of bit k in a 6-bit mask `m : Fin 64` (0 -> +1, 1 -> -1). -/
-def bitSign (m k : Nat) : Int :=
-  if (m / (2 ^ k)) % 2 == 0 then 1 else -1
-
-/-- Coordinate `c ∈ Fin 8` of the `m`-th half-integer positive root (scaled by 2, entries in {-1, +1}). -/
-def halfIntRoot2 (m : Fin 64) (c : Fin 8) : Int :=
-  if c.1 < 6 then bitSign m.1 c.1
-  else if c.1 == 6 then
-    bitSign m.1 0 * bitSign m.1 1 * bitSign m.1 2 *
-    bitSign m.1 3 * bitSign m.1 4 * bitSign m.1 5
-  else 1
-
-/-- Coordinate `c ∈ Fin 8` of the `v`-th positive root of E_8 (scaled by 2, entries in {-2,-1,0,1,2}):
-    - 0..27:   e_j + e_i  (2 at i, 2 at j)
-    - 28..55:  e_j - e_i  (-2 at i, 2 at j)
-    - 56..119: half-integer roots with last coord +1 and even number of -1s. -/
-def e8Root2 (v : Fin 120) (c : Fin 8) : Int :=
-  if h1 : v.1 < 28 then
-    let (i, j) := d8Pair ⟨v.1, h1⟩
-    if c.1 == i then 2 else if c.1 == j then 2 else 0
-  else if h2 : v.1 < 56 then
-    let (i, j) := d8Pair ⟨v.1 - 28, by omega⟩
-    if c.1 == i then -2 else if c.1 == j then 2 else 0
-  else
-    halfIntRoot2 ⟨v.1 - 56, by omega⟩ c
-
-/-- Concrete 120 positive roots of E_8 in `EuclideanSpace ℝ (Fin 8)`. -/
-noncomputable def E8PhiPos (v : Fin 120) : Vec8 :=
-  WithLp.toLp 2 (fun c : Fin 8 => (e8Root2 v c : ℝ) / 2)
-
-lemma e8Root2_norm_sq_int : ∀ v : Fin 120, ∑ c : Fin 8, (e8Root2 v c) ^ 2 = 8 := by
-  decide
-
-theorem e8PhiPos_norm_sq (v : Fin 120) : ‖E8PhiPos v‖ ^ 2 = 2 := by
-  rw [EuclideanSpace.norm_sq_eq]
-  have hcoord : ∀ c : Fin 8, ‖(E8PhiPos v).ofLp c‖ ^ 2 = ((e8Root2 v c : ℝ) ^ 2) / 4 := by
-    intro c
-    simp only [E8PhiPos, Real.norm_eq_abs, sq_abs]
-    ring
-  simp_rw [hcoord, ← Finset.sum_div]
-  have hint : (∑ c : Fin 8, (e8Root2 v c : ℝ) ^ 2) = 8 := by
-    have h := e8Root2_norm_sq_int v
-    have hcast : ((∑ c : Fin 8, (e8Root2 v c) ^ 2 : Int) : ℝ) = (8 : Int) := by exact_mod_cast h
-    simpa using hcast
-  rw [hint]
-  norm_num
-
-/-- Numerators of the 9 Bourbaki alcove vertices scaled by `ALCOVE_DEN = 120`. -/
-def e8AlcoveNum : Fin 9 → Fin 8 → Int
-  | ⟨0, _⟩, _ => 0
-  | ⟨1, _⟩, ⟨7, _⟩ => 120
-  | ⟨1, _⟩, _ => 0
-  | ⟨2, _⟩, ⟨7, _⟩ => 100
-  | ⟨2, _⟩, _ => 20
-  | ⟨3, _⟩, ⟨0, _⟩ => -15
-  | ⟨3, _⟩, ⟨7, _⟩ => 105
-  | ⟨3, _⟩, _ => 15
-  | ⟨4, _⟩, ⟨0, _⟩ => 0
-  | ⟨4, _⟩, ⟨1, _⟩ => 0
-  | ⟨4, _⟩, ⟨7, _⟩ => 100
-  | ⟨4, _⟩, _ => 20
-  | ⟨5, _⟩, ⟨0, _⟩ => 0
-  | ⟨5, _⟩, ⟨1, _⟩ => 0
-  | ⟨5, _⟩, ⟨2, _⟩ => 0
-  | ⟨5, _⟩, ⟨7, _⟩ => 96
-  | ⟨5, _⟩, _ => 24
-  | ⟨6, _⟩, ⟨4, _⟩ => 30
-  | ⟨6, _⟩, ⟨5, _⟩ => 30
-  | ⟨6, _⟩, ⟨6, _⟩ => 30
-  | ⟨6, _⟩, ⟨7, _⟩ => 90
-  | ⟨6, _⟩, _ => 0
-  | ⟨7, _⟩, ⟨5, _⟩ => 40
-  | ⟨7, _⟩, ⟨6, _⟩ => 40
-  | ⟨7, _⟩, ⟨7, _⟩ => 80
-  | ⟨7, _⟩, _ => 0
-  | ⟨8, _⟩, ⟨6, _⟩ => 60
-  | ⟨8, _⟩, ⟨7, _⟩ => 60
-  | ⟨8, _⟩, _ => 0
-
-/-- Concrete Bourbaki fundamental alcove simplex `E8Alcove : Simplex8`. -/
-noncomputable def E8Alcove (r : Fin 9) : Vec8 :=
-  WithLp.toLp 2 (fun c : Fin 8 => (e8AlcoveNum r c : ℝ) / 120)
-
-lemma e8AlcoveNum_norm_sq_le : ∀ r : Fin 9, ∑ c : Fin 8, (e8AlcoveNum r c) ^ 2 ≤ 14400 := by
-  decide
-
-theorem e8Alcove_vertex_norm_le_one (r : Fin 9) : ‖E8Alcove r‖ ≤ 1 := by
-  have hsq : ‖E8Alcove r‖ ^ 2 ≤ 1 := by
-    rw [EuclideanSpace.norm_sq_eq]
-    have hcoord : ∀ c : Fin 8, ‖(E8Alcove r).ofLp c‖ ^ 2 = ((e8AlcoveNum r c : ℝ) ^ 2) / 14400 := by
-      intro c
-      simp only [E8Alcove, Real.norm_eq_abs, sq_abs]
-      ring
-    simp_rw [hcoord, ← Finset.sum_div]
-    have hle : (∑ c : Fin 8, (e8AlcoveNum r c : ℝ) ^ 2) ≤ 14400 := by
-      have h := e8AlcoveNum_norm_sq_le r
-      have hcast : ((∑ c : Fin 8, (e8AlcoveNum r c) ^ 2 : Int) : ℝ) ≤ (14400 : Int) := by exact_mod_cast h
-      simpa using hcast
-    linarith
-  nlinarith [norm_nonneg (E8Alcove r)]
-
-theorem e8Alcove_norm_le_one (k : Vec8) (hk : InSimplex E8Alcove k) : ‖k‖ ≤ 1 := by
-  rcases hk with ⟨α, hα_nn, hα_sum, hα_comb⟩
-  rw [← hα_comb]
-  calc
-    ‖∑ r : Fin 9, α r • E8Alcove r‖
-        ≤ ∑ r : Fin 9, ‖α r • E8Alcove r‖ := norm_sum_le _ _
-    _ = ∑ r : Fin 9, α r * ‖E8Alcove r‖ := by
-        refine Finset.sum_congr rfl fun r _ => ?_
-        rw [norm_smul, Real.norm_eq_abs, abs_of_nonneg (hα_nn r)]
-    _ ≤ ∑ r : Fin 9, α r * 1 := by
-        refine Finset.sum_le_sum fun r _ => mul_le_mul_of_nonneg_left (e8Alcove_vertex_norm_le_one r) (hα_nn r)
-    _ = 1 := by simp [hα_sum]
+/-! ### Part 1: Imported from `E8WeylReduction` (`E8PhiPos`, `E8Alcove`, `InE8`, `hweyl_reduce_e8`) -/
 
 /-! ### Part 2: Exact E_8 Spherical 2-, 4-, and 6-Design Identities -/
 
@@ -473,8 +347,6 @@ lemma iso6_symm_de (a b c d e f : Fin 8) : iso6 a b c d e f = iso6 a b c e d f :
 lemma iso6_symm_ef (a b c d e f : Fin 8) : iso6 a b c d e f = iso6 a b c d f e := by
   unfold iso6; rw [deltaI_comm e f]; ring
 
-def fin8List : List (Fin 8) := [0, 1, 2, 3, 4, 5, 6, 7]
-
 def checkSorted6Fin : Bool :=
   fin8List.all fun a =>
   fin8List.all fun b => if b < a then true else
@@ -485,8 +357,6 @@ def checkSorted6Fin : Bool :=
     fastLHS6 a b c d e f == 64 * iso6 a b c d e f
 
 lemma checkSorted6Fin_ok : checkSorted6Fin = true := by decide +kernel
-
-lemma mem_fin8List (x : Fin 8) : x ∈ fin8List := by fin_cases x <;> decide
 
 lemma fastLHS6_eq_iso6_sorted (a b c d e f : Fin 8)
     (hab : a ≤ b) (hbc : b ≤ c) (hcd : c ≤ d) (hde : d ≤ e) (hef : e ≤ f) :
@@ -624,14 +494,6 @@ lemma inner_E8PhiPos (x : Vec8) (v : Fin 120) :
   refine Finset.sum_congr rfl fun c _ => ?_
   simp only [E8PhiPos, star_trivial]
   ring
-
-lemma norm_sq_vec8 (x : Vec8) : ‖x‖ ^ 2 = ∑ c : Fin 8, x.ofLp c * x.ofLp c := by
-  rw [EuclideanSpace.norm_sq_eq]
-  refine Finset.sum_congr rfl fun c _ => by simp [sq]
-
-lemma inner_vec8 (x y : Vec8) : inner ℝ x y = ∑ c : Fin 8, x.ofLp c * y.ofLp c := by
-  rw [EuclideanSpace.inner_eq_star_dotProduct, dotProduct]
-  refine Finset.sum_congr rfl fun c _ => by simp [mul_comm]
 
 lemma sum_mul_sum_eq (f g : Fin 8 → ℝ) :
     (∑ a : Fin 8, f a) * (∑ b : Fin 8, g b) = ∑ a : Fin 8, ∑ b : Fin 8, f a * g b := by
@@ -8510,5 +8372,25 @@ theorem E8Unconditional.e8_bloch_hessian_spd_instantiated_mu15000
     0 < blochForm E8PhiPos k u :=
   e8_bloch_hessian_strictly_positive_definite E8PhiPos E8Alcove E8CertTree_mu15000
     E8Unconditional.e8_cert_tree_valid_mu15000 e8Alcove_norm_le_one hweyl_reduce k u hu hnot_dual
+
+/-- ZERO-HYPOTHESIS Full-R^8 Strict Positive Definiteness of the E_8 Bloch-Wave Hessian:
+    direct instantiation of frozen spec `E8LocalOptimality.e8_bloch_hessian_strictly_positive_definite`,
+    discharging BOTH `CertTreeValid` (180-leaf pure-kernel tree) AND `hweyl_reduce`
+    (`E8Unconditional.hweyl_reduce_e8` from `E8WeylReduction.lean`). -/
+theorem E8Unconditional.e8_bloch_hessian_spd_unconditional_mu15000
+    (k u : Vec8) (hu : u ≠ 0)
+    (hnot_dual : ¬ ∀ w : Vec8, blochForm E8PhiPos k w = 0) :
+    0 < blochForm E8PhiPos k u :=
+  e8_bloch_hessian_strictly_positive_definite E8PhiPos E8Alcove E8CertTree_mu15000
+    E8Unconditional.e8_cert_tree_valid_mu15000 e8Alcove_norm_le_one
+    E8Unconditional.hweyl_reduce_e8 k u hu hnot_dual
+
+/-- ZERO-HYPOTHESIS Full-R^8 Strict Positive Definiteness directly on `R^8 \ E_8`:
+    every wavevector `k ∉ E_8` and nonzero displacement `u ≠ 0` gives `0 < blochForm E8PhiPos k u`. -/
+theorem E8Unconditional.e8_bloch_hessian_spd_outside_e8_mu15000
+    (k u : Vec8) (hk : ¬ InE8 k) (hu : u ≠ 0) :
+    0 < blochForm E8PhiPos k u :=
+  E8Unconditional.e8_bloch_hessian_spd_of_cert_tree
+    E8CertTree_mu15000 E8Unconditional.e8_cert_tree_valid_mu15000 k u hk hu
 
 end

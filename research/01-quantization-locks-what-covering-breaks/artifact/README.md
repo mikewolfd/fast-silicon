@@ -34,20 +34,21 @@ python3 -S h1_e8_verify_stdlib.py
 
 ## Live Lean 4 + Mathlib Pure-Kernel Verification
 
-Both `E8LocalOptimality.lean` (structural framework + frozen Comparator spec) and **`E8UnconditionalCert.lean`** (unconditional pure-kernel discharge of the 180-leaf $E_8$ certificate at the exact frozen spec `r0 = 11/20, c_ball = 86,620, mu = 15,000`, `30.6×` compressed from `5,510` leaves) compile cleanly with **0 errors and 0 warnings** under Lean `4.36.0` (`leanprover/lean4:v4.36.0`) and Mathlib `v4.36.0`:
+`E8LocalOptimality.lean` (structural framework + frozen Comparator spec), **`E8WeylReduction.lean`** (constructive Conway–Sloane $E_8$ nearest-point reduction + finite $W(E_8)$ Weyl-vector descent discharging `hweyl_reduce_e8` and `inE8_iff_blochForm_zero`), and **`E8UnconditionalCert.lean`** (unconditional pure-kernel discharge of the 180-leaf $E_8$ certificate at the exact frozen spec `r0 = 11/20, c_ball = 86,620, mu = 15,000`, `30.6×` compressed from `5,510` leaves, yielding the **zero-hypothesis** full-$\mathbb{R}^8 \setminus E_8$ strict positive definiteness theorem) compile cleanly under Lean `4.36.0` (`leanprover/lean4:v4.36.0`) and Mathlib `v4.36.0`:
 
 ```bash
 # In a working copy containing E8LocalOptimality.lean, E8LocalOptimalitySpec.lean,
-# E8UnconditionalCert.lean, comparator_challenge.json, lean-toolchain, and lakefile.toml:
+# E8WeylReduction.lean, E8UnconditionalCert.lean, comparator_challenge.json,
+# lean-toolchain, and lakefile.toml:
 lake exe cache get
-lake build E8LocalOptimality E8LocalOptimalitySpec
-# Full unconditional pure-kernel E_8 alcove coercivity discharge (~6.7 min wall, 5.23 GiB RSS, -j 3):
+lake build E8LocalOptimality E8LocalOptimalitySpec E8WeylReduction
+# Full zero-hypothesis pure-kernel R^8 \ E_8 Bloch-Hessian discharge (~6.7 min unloaded, 5.21 GiB RSS):
 lake build E8UnconditionalCert
 # Optional external kernel comparator audit (when `comparator`, `lean4export`, `landrun` are on PATH):
 # lake env comparator comparator_challenge.json
 ```
 
-All 9 theorems in `E8LocalOptimality.lean` match `E8LocalOptimalitySpec.lean` verbatim with zero signature drift, and `E8UnconditionalCert.lean` unconditionally discharges Lemma 3.2 (`e8_analytic_ball_bound`), Lemma 3.5 (`ldlt_outward_sound`), `e8_cert_tree_valid_mu15000`, `e8_alcove_coercivity_unconditional_mu15000`, and `e8_alcove_strict_pd_unconditional_mu15000` inside Lean 4's pure kernel (`decide +kernel`, zero `native_decide`, zero `sorry`, axioms strictly `[propext, Classical.choice, Quot.sound]`), passing `audit_lean_proof.py --run-lean --vacuity-check` (`0 errors, 0 warnings`). See [`SCOPE.md`](SCOPE.md) for the exact boundary.
+All 9 theorems in `E8LocalOptimality.lean` match `E8LocalOptimalitySpec.lean` verbatim with zero signature drift. `E8WeylReduction.lean` (`1,676` lines, `14.68 s` wall) discharges `hweyl_reduce_e8` and `inE8_iff_blochForm_zero`, and `E8UnconditionalCert.lean` (`8,396` lines) unconditionally discharges Lemma 3.2 (`e8_analytic_ball_bound`), Lemma 3.5 (`ldlt_outward_sound`), `e8_cert_tree_valid_mu15000`, `e8_alcove_coercivity_unconditional_mu15000`, `e8_alcove_strict_pd_unconditional_mu15000`, **`e8_bloch_hessian_spd_unconditional_mu15000`**, and **`e8_bloch_hessian_spd_outside_e8_mu15000`** (`∀ k u, ¬ InE8 k → u ≠ 0 → 0 < blochForm E8PhiPos k u`, **zero remaining hypotheses**) inside Lean 4's pure kernel (`decide +kernel`, zero `native_decide`, zero `sorry`, axioms strictly `[propext, Classical.choice, Quot.sound]`), passing `audit_lean_proof.py --run-lean --vacuity-check` (`0 errors, 0 warnings`). See [`SCOPE.md`](SCOPE.md) for the exact boundary.
 
 ## Complete File Manifest
 
@@ -63,12 +64,13 @@ All 9 theorems in `E8LocalOptimality.lean` match `E8LocalOptimalitySpec.lean` ve
 | `h1_e8_symbolic_proof.py` | Independent SymPy cross-check of $E_8$ derivations + index-2 periodic $D_8$ MC sanity check (§3.5) | `sympy`, `mpmath`, `numpy` |
 | `h1_e8_generate_cert.py` | Untrusted floating-point generator that builds `e8_alcove_cert.json` | `sympy`, `numpy` |
 | `E8LocalOptimality.lean` | **Kernel-verified** Lean 4.36 + Mathlib `v4.36.0` structural formalization (`9` theorems, `0` errors, `[propext, Classical.choice, Quot.sound]`, vacuity-checked) | Lean `4.36.0` + Mathlib `v4.36.0` |
-| `E8UnconditionalCert.lean` | **Unconditional pure-kernel** Lean 4.36 discharge of the 180-leaf $E_8$ alcove coercivity certificate (`r0=11/20, mu=15000`, Lemma 3.2 + Lemma 3.5 + 1,575 matrices via 64-pt FWHT & `decide +kernel`, zero `native_decide`, zero `sorry`, `6.74 min` / `5.23 GiB`) | Lean `4.36.0` + Mathlib `v4.36.0` |
+| `E8WeylReduction.lean` | **Kernel-verified** Lean 4.36 affine-Weyl alcove reduction (`1,676` lines, `14.68 s` wall): constructive Conway–Sloane $E_8$ nearest-point optimality, algebraic root classification, finite $W(E_8)$ Weyl-vector descent, Kac-mark alcove inversion (`hweyl_reduce_e8`, `inE8_iff_blochForm_zero`) | Lean `4.36.0` + Mathlib `v4.36.0` |
+| `E8UnconditionalCert.lean` | **Zero-hypothesis pure-kernel** Lean 4.36 discharge of full-$\mathbb{R}^8 \setminus E_8$ Bloch-wave positivity (`8,396` lines, `r0=11/20, mu=15000`, Lemma 3.2 + Lemma 3.5 + 180-leaf 1,575-matrix FWHT/`decide +kernel` + `E8WeylReduction` import, zero `native_decide`, zero `sorry`, `5.21 GiB` RSS) | Lean `4.36.0` + Mathlib `v4.36.0` |
 | `e8_compact_cert_mu15000.json` | Compressed 180-leaf ($5$ ball + $175$ Loewner) exact rational certificate backing `E8UnconditionalCert.lean` | Data artifact |
 | `E8LocalOptimalitySpec.lean` | Frozen `sorry`-stubbed challenge specification matching `E8LocalOptimality.lean` verbatim | Lean `4.36.0` + Mathlib `v4.36.0` |
 | `comparator_challenge.json` | `leanprover/comparator` challenge manifest listing all 9 theorems and permitted axioms | `leanprover/comparator` |
 | `lean-toolchain` | Pinned Lean toolchain (`leanprover/lean4:v4.36.0`) | Lean 4 / Lake |
-| `lakefile.toml` | Pinned Lake manifest targeting Mathlib `v4.36.0` (`E8LocalOptimality` + `E8LocalOptimalitySpec` + `E8UnconditionalCert`) | Lean 4 / Lake |
+| `lakefile.toml` | Pinned Lake manifest targeting Mathlib `v4.36.0` (`E8LocalOptimality` + `E8LocalOptimalitySpec` + `E8WeylReduction` + `E8UnconditionalCert`) | Lean 4 / Lake |
 | `lake-manifest.json` | Pinned Lake dependency lockfile for reproducible Mathlib `v4.36.0` builds | Lean 4 / Lake |
 | `h2_bw16_leech_optimality.py` | 50-dps outward-rounded Bonferroni cap proof for $\Lambda_{24}$ (Theorem 3), exhaustive Voronoi-1908 classification of $BW_{16}$ (Theorem 4), antithetic strain MC, and 16D periodic probe | `mpmath`, `sympy`, `numpy` |
 | `h2_bw16_exact_irred.py` | Exact zero-float symbolic verification of Proposition 4.1 ($\operatorname{Aut}(BW_{16})$ on $\operatorname{Sym}^2_0(\mathbb{R}^{16})$ and $\operatorname{Stab}(v_8)$ on $v_8^\perp$) | `sympy` |

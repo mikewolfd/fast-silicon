@@ -1,19 +1,19 @@
 {
   "status": "ALL_FOUR_THEOREMS_CERTIFIED_ZERO_DEPENDENCY_STDLIB",
   "trust_base": "Python standard library ONLY (`python3 -S`); ZERO third-party packages, ZERO floats",
-  "total_seconds": 14.506,
+  "total_seconds": 34.149,
   "theorem1_e8": {
     "status": "CERTIFIED_100_PERCENT_ZERO_DEPENDENCY_STDLIB",
     "total_leaves_verified": 5510,
     "interval_ldlt_matrices_verified": 46809,
     "min_ldlt_pivot_lower_bound": "803.57271878",
-    "total_verify_seconds": 11.658
+    "total_verify_seconds": 29.191
   },
   "theorem2_multishell": {
     "theorem2_verified": true,
     "c_A2_times_sqrt3": "1/12",
     "c_E8": "223/40320",
-    "seconds": 0.0001
+    "seconds": 0.0002
   },
   "theorem3_leech": {
     "theorem3_verified": true,
@@ -25,7 +25,7 @@
     "margin_lb_certified": "0.006052088352",
     "c_lb_certified": "0.000548196408",
     "negative_control_0_0677_rejected": true,
-    "seconds": 0.2559
+    "seconds": 0.4077
   },
   "theorem4_bw16": {
     "theorem4_verified": true,
@@ -38,12 +38,12 @@
     "aut_bw16_irred_exact": true,
     "stab_v8_irred_exact": true,
     "stab_v12_irred_exact": true,
-    "stab_v12_seconds": 2.2172,
+    "stab_v12_seconds": 3.9536,
     "tau_min_lb": "0.073945807182",
     "c_bw16_lb": "0.000800159498",
     "negative_control_0_074_rejected": true,
-    "voronoi_seconds": 0.3272,
-    "irred_seconds": 0.0444,
-    "seconds": 2.5892
+    "voronoi_seconds": 0.517,
+    "irred_seconds": 0.0692,
+    "seconds": 4.5406
   }
 }
