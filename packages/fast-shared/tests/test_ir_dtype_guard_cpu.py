@@ -772,3 +772,117 @@ def train_step(x):
     for_warns = [f for f in rep.warnings if f.rule_id == "MLX_SYNC_EVAL_IN_FOR_LOOP"]
     assert len(for_warns) == 1
     assert for_warns[0].line == 6
+
+
+def test_metal_small_buf_device_ptr_catches_reinterpret_cast_and_dynamic_small_rows() -> None:
+    """Verify `fs-fecx`: `MLX_METAL_SMALL_BUF_DEVICE_PTR` catches `reinterpret_cast<const device ...*>` and small-row buffers."""
+    bad_src = """
+import mlx.core as mx
+
+def _build_bad_e8_kernel(dim: int):
+    src = f'''
+    const device half2* sb2 = reinterpret_cast<const device half2*>(scale_bias);
+    const device float* q_src = q_c_rot + 0;
+    scores[0] = float(sb2[0].x) + q_src[0];
+    '''
+    kern = mx.fast.metal_kernel(
+        name=f"bad_e8_d{dim}",
+        input_names=["q_c_rot", "scale_bias"],
+        output_names=["scores"],
+        source=src,
+    )
+    return kern, 16
+
+def _build_bad_rerank_kernel(dim: int):
+    src = f'''
+    const device half4* q4 = reinterpret_cast<const device half4*>(Q_f16);
+    const device half4* d4 = reinterpret_cast<const device half4*>(docs_f16);
+    scores[0] = float(q4[0].x) * float(d4[0].x);
+    '''
+    return mx.fast.metal_kernel(
+        name=f"bad_rerank_d{dim}",
+        input_names=["Q_f16", "docs_f16"],
+        output_names=["scores"],
+        source=src,
+    )
+
+def run_bad_dynamic(q_c_rot, scale_bias, q_f16, docs_f16):
+    kern, _ = _build_bad_e8_kernel(384)
+    s1 = kern(
+        inputs=[q_c_rot, scale_bias],
+        output_shapes=[(1,)],
+        output_dtypes=[mx.float16],
+        grid=(1, 1, 1),
+        threadgroup=(1, 1, 1),
+    )[0]
+    rr_kern = _build_bad_rerank_kernel(384)
+    s2 = rr_kern(
+        inputs=[mx.contiguous(q_f16), docs_f16],
+        output_shapes=[(1,)],
+        output_dtypes=[mx.float16],
+        grid=(1, 1, 1),
+        threadgroup=(1, 1, 1),
+    )[0]
+    return s1, s2
+
+def run_bad_static_small():
+    k_inline = mx.fast.metal_kernel(
+        name="bad_static_rc",
+        input_names=["sb"],
+        output_names=["out"],
+        source="half2 v = reinterpret_cast<const device half2*>(sb)[0]; out[0] = v.x;",
+    )
+    sb_small = mx.zeros((1, 2), dtype=mx.float16)
+    return k_inline(
+        inputs=[sb_small],
+        output_shapes=[(1,)],
+        output_dtypes=[mx.float16],
+        grid=(1, 1, 1),
+        threadgroup=(1, 1, 1),
+    )[0]
+"""
+    rep = check_mlx_source(bad_src, filename="bad_small_ptr.py")
+    small_errs = [f for f in rep.errors if f.rule_id == "MLX_METAL_SMALL_BUF_DEVICE_PTR"]
+    # Expect: q_c_rot (dyn small-row), scale_bias (reinterpret_cast<const device half2*>),
+    # Q_f16 & docs_f16 (reinterpret_cast<const device half4*>), and sb_small (static <=4 KiB + reinterpret_cast).
+    assert len(small_errs) == 5, [f.format() for f in small_errs]
+    joined = "\n".join(f.message for f in small_errs)
+    assert "`scale_bias`" in joined
+    assert "`q_c_rot`" in joined
+    assert "`Q_f16`" in joined
+    assert "`docs_f16`" in joined
+    assert "`sb`" in joined
+
+    clean_src = """
+import mlx.core as mx
+
+def _build_good_e8_kernel(dim: int):
+    src = f'''
+    auto q_src = q_c_rot + 0;
+    float s = float(scale_bias[0]);
+    float b = float(scale_bias[1]);
+    scores[0] = half(fma(q_src[0], s, b));
+    '''
+    kern = mx.fast.metal_kernel(
+        name=f"good_e8_d{dim}",
+        input_names=["q_c_rot", "scale_bias"],
+        output_names=["scores"],
+        source=src,
+    )
+    return kern, 16
+
+def run_good(q_c_rot, scale_bias):
+    kern, _ = _build_good_e8_kernel(384)
+    return kern(
+        inputs=[q_c_rot, scale_bias],
+        output_shapes=[(1,)],
+        output_dtypes=[mx.float16],
+        grid=(1, 1, 1),
+        threadgroup=(1, 1, 1),
+    )[0]
+"""
+    rep_ok = check_mlx_source(clean_src, filename="good_small_ptr.py")
+    assert not any(f.rule_id == "MLX_METAL_SMALL_BUF_DEVICE_PTR" for f in rep_ok.findings), [
+        f.format() for f in rep_ok.findings
+    ]
+

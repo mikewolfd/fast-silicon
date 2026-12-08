@@ -96,6 +96,109 @@ _TENSOR_FP32_RE = re.compile(r"\btensor\s*<\s*(?:const\s+)?device\s+(?:const\s+)
 _TENSOR_BF16_RE = re.compile(r"\btensor\s*<\s*(?:const\s+)?device\s+(?:const\s+)?bfloat\b")
 _TENSOR_FP16_RE = re.compile(r"\btensor\s*<\s*(?:const\s+)?device\s+(?:const\s+)?half\b")
 
+_METAL_DTYPE_BYTES: dict[str, int] = {
+    "bool": 1,
+    "int8": 1,
+    "uint8": 1,
+    "float16": 2,
+    "bfloat16": 2,
+    "int16": 2,
+    "uint16": 2,
+    "float32": 4,
+    "int32": 4,
+    "uint32": 4,
+    "int64": 8,
+    "uint64": 8,
+}
+_SMALL_ROW_BUF_NAME_RE = re.compile(
+    r"(?:^|_)(?:scale_bias|scales|biases|norms|q_const|q_norm|q_delta|q_f16|q_c_rot|q_bits|q_planes|q_pad|params|meta|doc_offsets|cand_idx)(?:_|$)",
+    re.IGNORECASE,
+)
+
+
+def _metal_const_device_ptr_bind(src_text: str, iname: str) -> tuple[bool, bool]:
+    """Return `(has_reinterpret_cast, has_any_const_device_bind)` for Metal input `iname`.
+
+    MLX promotes `<= 4 KiB` inputs (including dynamic `N=1` single-row buffers) to `constant`
+    address space, causing Metal compilation to fail on both `const device T* p = iname...`
+    and `reinterpret_cast<const device T*>(iname...)`.
+    """
+    esc = re.escape(iname)
+    has_rc = bool(
+        re.search(
+            rf"\breinterpret_cast\s*<\s*(?:const\s+device|device\s+const)\s+[^>*]+\*\s*>\s*\(\s*{esc}\b",
+            src_text,
+        )
+    )
+    if has_rc:
+        return True, True
+    has_cc = bool(
+        re.search(
+            rf"\(\s*(?:const\s+device|device\s+const)\s+[^)*]+\*\s*\)\s*\(?\s*{esc}\b",
+            src_text,
+        )
+    )
+    if has_cc:
+        return False, True
+    has_init = bool(
+        re.search(
+            rf"\b(?:const\s+device|device\s+const)\s+[\w:]+\s*\*\s*\w+\s*=\s*(?:(?:reinterpret_cast|static_cast)\s*<[^>]+>\s*\(\s*|\([^)]+\)\s*\(?\s*)?{esc}\b",
+            src_text,
+        )
+    )
+    return False, has_init
+
+
+def _is_dynamic_small_row_expr(node: ast.AST | None) -> bool:
+    """Return True if `node` builds or slices a dynamic buffer that can be `<= 4 KiB` (e.g. `(1, D)`, `(N, 2)`, `x[0:1]`)."""
+    if node is None:
+        return False
+    if isinstance(node, ast.Call):
+        chain = _attr_chain(node.func)
+        if chain == "mx.contiguous" and node.args:
+            return _is_dynamic_small_row_expr(node.args[0])
+        if chain in ("mx.ones", "mx.zeros", "mx.empty", "mx.full", "np.ones", "np.zeros", "np.empty", "np.full"):
+            shape_arg = _kw_arg(node, "shape", 0)
+            if isinstance(shape_arg, (ast.Tuple, ast.List)) and len(shape_arg.elts) >= 2:
+                first = shape_arg.elts[0]
+                if isinstance(first, ast.Constant) and isinstance(first.value, int) and not isinstance(first.value, bool):
+                    if first.value <= 4:
+                        return True
+                if len(shape_arg.elts) == 2:
+                    last = shape_arg.elts[-1]
+                    if isinstance(last, ast.Constant) and isinstance(last.value, int) and not isinstance(last.value, bool):
+                        if last.value <= 2:
+                            return True
+        if isinstance(node.func, ast.Attribute) and node.func.attr in ("astype", "reshape"):
+            return _is_dynamic_small_row_expr(node.func.value)
+        return False
+    if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
+        sl = node.slice
+        lo = sl.lower
+        hi = sl.upper
+        if (
+            (lo is None or (isinstance(lo, ast.Constant) and isinstance(lo.value, int) and not isinstance(lo.value, bool)))
+            and isinstance(hi, ast.Constant)
+            and isinstance(hi.value, int)
+            and not isinstance(hi.value, bool)
+        ):
+            lo_val = 0 if lo is None else int(lo.value)
+            if 0 < (int(hi.value) - lo_val) <= 4:
+                return True
+        if (
+            isinstance(lo, ast.Name)
+            and isinstance(hi, ast.BinOp)
+            and isinstance(hi.op, ast.Add)
+            and isinstance(hi.left, ast.Name)
+            and hi.left.id == lo.id
+            and isinstance(hi.right, ast.Constant)
+            and isinstance(hi.right.value, int)
+            and not isinstance(hi.right.value, bool)
+            and 0 < int(hi.right.value) <= 4
+        ):
+            return True
+    return False
+
 
 def _is_const_qualified_ptr(src_text: str, device_pos: int, match_text: str) -> bool:
     """Return True only for genuinely read-only `const device T*` / `device const T*`.
@@ -264,9 +367,16 @@ def _extract_static_int_shape(node: ast.AST | None) -> tuple[int, ...] | None:
         return tuple(dims)
     if isinstance(node, ast.Call):
         chain = _attr_chain(node.func)
+        if chain == "mx.contiguous" and node.args:
+            return _extract_static_int_shape(node.args[0])
         if chain in ("mx.ones", "mx.zeros", "mx.empty", "mx.full", "np.ones", "np.zeros", "np.empty", "np.full"):
             shape_arg = _kw_arg(node, "shape", 0)
             return _extract_static_int_shape(shape_arg)
+        if chain in ("mx.array", "np.array") and node.args:
+            arg0 = node.args[0]
+            if isinstance(arg0, (ast.List, ast.Tuple)) and len(arg0.elts) >= 1:
+                if all(not isinstance(e, (ast.List, ast.Tuple)) for e in arg0.elts):
+                    return (len(arg0.elts),)
         if isinstance(node.func, ast.Attribute) and node.func.attr == "reshape" and node.args:
             if len(node.args) == 1 and isinstance(node.args[0], (ast.Tuple, ast.List)):
                 return _extract_static_int_shape(node.args[0])
@@ -410,6 +520,8 @@ class _MlxAstChecker(ast.NodeVisitor):
         self.noncontig_stack: list[set[str]] = [set()]
         self.list_consts_stack: list[dict[str, list[str]]] = [{}]
         self.str_consts: dict[str, str] = {}
+        self.str_consts_stack: list[dict[str, str]] = [{}]
+        self._dyn_small_row_stack: list[set[str]] = [set()]
         self.metal_kernels: dict[str, dict[str, Any]] = {}
         self.metal_kernel_factories: dict[str, dict[str, Any]] = {}
         self._checked_metal_defs: set[int] = set()
@@ -531,13 +643,35 @@ class _MlxAstChecker(ast.NodeVisitor):
     def _shapes(self) -> dict[str, tuple[int, ...]]:
         return self._shape_stack[-1]
 
+    def _cur_str_consts(self) -> dict[str, str]:
+        merged = dict(self.str_consts)
+        merged.update(self.str_consts_stack[-1])
+        return merged
+
+    def _is_dyn_small_row_expr(self, node: ast.AST | None) -> bool:
+        if node is None:
+            return False
+        if isinstance(node, ast.Name):
+            return node.id in self._dyn_small_row_stack[-1]
+        if isinstance(node, ast.Call):
+            chain = _attr_chain(node.func)
+            if chain == "mx.contiguous" and node.args:
+                return self._is_dyn_small_row_expr(node.args[0])
+            if isinstance(node.func, ast.Attribute) and node.func.attr in ("astype", "reshape"):
+                if self._is_dyn_small_row_expr(node.func.value):
+                    return True
+        return _is_dynamic_small_row_expr(node)
+
     def _infer_static_shape(self, node: ast.AST | None) -> tuple[int, ...] | None:
         if node is None:
             return None
         if isinstance(node, ast.Name):
             return self._shapes.get(node.id)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "astype":
-            return self._infer_static_shape(node.func.value)
+        if isinstance(node, ast.Call):
+            if _attr_chain(node.func) == "mx.contiguous" and node.args:
+                return self._infer_static_shape(node.args[0])
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "astype":
+                return self._infer_static_shape(node.func.value)
         return _extract_static_int_shape(node)
 
     def _is_non_ane_fp32_scope(self) -> bool:
@@ -1127,12 +1261,13 @@ class _MlxAstChecker(ast.NodeVisitor):
         return False
 
     def _record_metal_kernel_def(self, target_name: str, call: ast.Call) -> None:
-        in_names = _extract_str_list(_kw_arg(call, "input_names"), self.str_consts, self._list_consts)
-        out_names = _extract_str_list(_kw_arg(call, "output_names"), self.str_consts, self._list_consts)
-        src_node = _kw_arg(call, "source")
-        hdr_node = _kw_arg(call, "header")
-        src_text = _extract_const_str(src_node, self.str_consts) if src_node is not None else ""
-        hdr_text = _extract_const_str(hdr_node, self.str_consts) if hdr_node is not None else ""
+        str_map = self._cur_str_consts()
+        in_names = _extract_str_list(_kw_arg(call, "input_names", 1), str_map, self._list_consts)
+        out_names = _extract_str_list(_kw_arg(call, "output_names", 2), str_map, self._list_consts)
+        src_node = _kw_arg(call, "source", 3)
+        hdr_node = _kw_arg(call, "header", 4)
+        src_text = _extract_const_str(src_node, str_map) if src_node is not None else ""
+        hdr_text = _extract_const_str(hdr_node, str_map) if hdr_node is not None else ""
         info = {
             "name": target_name,
             "input_names": in_names,
@@ -1273,9 +1408,10 @@ class _MlxAstChecker(ast.NodeVisitor):
         if src_text and call_out_dts and not is_explicit_conv and not self._line_has_ignore(call.lineno, "ptr-mismatch"):
             if "float16" in call_out_dts and "bfloat16" not in call_out_dts and self._cur_act_dtype() != "float16":
                 has_bf16_in = "bfloat16" in call_in_dts
+                is_quant_scale_out = ("int8" in call_out_dts) or ("uint8" in call_out_dts)
                 emitted = False
                 for m in _DEVICE_BF16_PTR_RE.finditer(src_text):
-                    if not has_bf16_in or not _is_const_qualified_ptr(src_text, m.start(), m.group(0)):
+                    if not (has_bf16_in or is_quant_scale_out) or not _is_const_qualified_ptr(src_text, m.start(), m.group(0)):
                         self._emit(
                             "METAL_BF16_PTR_IN_FP16_KERNEL",
                             "error",
@@ -1335,17 +1471,32 @@ class _MlxAstChecker(ast.NodeVisitor):
                         f"Transposed/non-contiguous view passed as `{iname}` to `mx.fast.metal_kernel`; materialize with `mx.contiguous(...)` first to avoid stride/copy traps.",
                     )
                 if src_text and not self._line_has_ignore(call.lineno, "const-ptr"):
-                    shp = self._infer_static_shape(elt)
-                    if shp is not None and len(shp) >= 1 and math.prod(shp) <= 1024:
-                        if re.search(
-                            rf"\bconst\s+device\s+\w+\s*\*\s*\w+\s*=\s*(?:\([^)]+\)\s*)?{re.escape(iname)}\b",
-                            src_text,
-                        ):
+                    has_rc, has_const_dev = _metal_const_device_ptr_bind(src_text, iname)
+                    if has_const_dev:
+                        shp = self._infer_static_shape(elt)
+                        elt_dt = self._infer_expr_dtype(elt)
+                        elem_bytes = _METAL_DTYPE_BYTES.get(elt_dt or "", 4)
+                        is_static_small = (
+                            shp is not None
+                            and len(shp) >= 1
+                            and (math.prod(shp) * elem_bytes) <= 4096
+                        )
+                        is_dyn_small = shp is None and (
+                            self._is_dyn_small_row_expr(elt)
+                            or bool(_SMALL_ROW_BUF_NAME_RE.search(iname))
+                        )
+                        if is_static_small or (shp is None and has_rc) or is_dyn_small:
+                            if is_static_small:
+                                desc = f"Small static buffer `{iname}` (shape {shp}, <=4 KiB)"
+                            elif has_rc:
+                                desc = f"Dynamic buffer `{iname}` cast via `reinterpret_cast<const device ...*>`"
+                            else:
+                                desc = f"Dynamic small-row buffer `{iname}`"
                             self._emit(
                                 "MLX_METAL_SMALL_BUF_DEVICE_PTR",
                                 "error",
                                 call.lineno,
-                                f"Small static buffer `{iname}` (shape {shp}, <=4 KiB) passed to Metal kernel that binds it to `const device T*`; MLX promotes <=4 KiB inputs to `constant` address space, causing Metal compile failure. Index `{iname}[...]` directly or pass elements by value.",
+                                f"{desc} passed to Metal kernel that binds it to `const device T*`; MLX promotes <=4 KiB inputs (including N=1 / single-row buffers) to `constant` address space, causing Metal compile failure. Index `{iname}[...]` directly or use `auto` row pointers.",
                             )
 
     def _record_coreml_assign_target(self, name: str, value_node: ast.AST) -> None:
@@ -1405,6 +1556,8 @@ class _MlxAstChecker(ast.NodeVisitor):
         self.zero_d_stack.append(set())
         self.noncontig_stack.append(set())
         self.list_consts_stack.append(dict(self._list_consts))
+        self.str_consts_stack.append(dict(self.str_consts_stack[-1]))
+        self._dyn_small_row_stack.append(set())
 
         is_mb_prog, is_fp32_prog = _decorator_mb_program_info(node.decorator_list)
         is_fp32_scope = (
@@ -1436,6 +1589,7 @@ class _MlxAstChecker(ast.NodeVisitor):
             self._mil_add_eps.pop(arg.arg, None)
             self._mask_overflow_vars.pop(arg.arg, None)
             self._shapes.pop(arg.arg, None)
+            self._dyn_small_row_stack[-1].discard(arg.arg)
             if is_mb_prog:
                 self._mil_vars.add(arg.arg)
             if arg.arg in ("dt", "dtype") and arg.annotation:
@@ -1492,6 +1646,8 @@ class _MlxAstChecker(ast.NodeVisitor):
         if returns_f16_scalar:
             self._mil_f16_scalar_fns.add(node.name)
 
+        self._dyn_small_row_stack.pop()
+        self.str_consts_stack.pop()
         self.list_consts_stack.pop()
         self.noncontig_stack.pop()
         self.zero_d_stack.pop()
@@ -1628,7 +1784,7 @@ class _MlxAstChecker(ast.NodeVisitor):
                     elt.id if isinstance(elt, ast.Name) else "" for elt in tgt0.elts
                 ]
             elif isinstance(tgt0, ast.Name):
-                sl = _extract_str_list(node.value, self.str_consts, self._list_consts)
+                sl = _extract_str_list(node.value, self._cur_str_consts(), self._list_consts)
                 if sl:
                     self._list_consts[tgt0.id] = sl
                 if isinstance(node.value, ast.Call) and _attr_chain(node.value.func) == "mx.fast.metal_kernel":
@@ -1668,9 +1824,15 @@ class _MlxAstChecker(ast.NodeVisitor):
                             self.metal_kernels[elt.id] = self.metal_kernel_factories[fchain]
                 return
             if isinstance(tgt, ast.Name):
-                sval = _extract_const_str(node.value, self.str_consts)
-                if sval is not None and len(self.scope_stack) == 1:
-                    self.str_consts[tgt.id] = sval
+                sval = _extract_const_str(node.value, self._cur_str_consts())
+                if sval is not None:
+                    self.str_consts_stack[-1][tgt.id] = sval
+                    if len(self.scope_stack) == 1:
+                        self.str_consts[tgt.id] = sval
+                if self._is_dyn_small_row_expr(node.value):
+                    self._dyn_small_row_stack[-1].add(tgt.id)
+                else:
+                    self._dyn_small_row_stack[-1].discard(tgt.id)
                 dt = self._infer_expr_dtype(node.value)
                 if dt is not None:
                     self._dtypes[tgt.id] = dt
@@ -1709,6 +1871,20 @@ class _MlxAstChecker(ast.NodeVisitor):
             else:
                 self._noncontig.discard(node.target.id)
             self._record_coreml_assign_target(node.target.id, node.value)
+            if self._is_dyn_small_row_expr(node.value):
+                self._dyn_small_row_stack[-1].add(node.target.id)
+            else:
+                self._dyn_small_row_stack[-1].discard(node.target.id)
+
+    def visit_Return(self, node: ast.Return) -> None:
+        if (
+            isinstance(node.value, ast.Call)
+            and _attr_chain(node.value.func) == "mx.fast.metal_kernel"
+            and id(node.value) not in self._checked_metal_defs
+            and len(self.scope_stack) >= 2
+        ):
+            self._record_metal_kernel_def(self.scope_stack[-1], node.value)
+        self.generic_visit(node)
 
     def visit_BinOp(self, node: ast.BinOp) -> None:
         self.generic_visit(node)
@@ -1835,11 +2011,12 @@ class _MlxAstChecker(ast.NodeVisitor):
 
         # 2. Metal kernel definitions and invocations
         if chain == "mx.fast.metal_kernel" and _kw_arg(node, "output_dtypes") is None and id(node) not in self._checked_metal_defs:
-            out_names = _extract_str_list(_kw_arg(node, "output_names"), self.str_consts)
-            src_node = _kw_arg(node, "source")
-            hdr_node = _kw_arg(node, "header")
-            src_text = _extract_const_str(src_node, self.str_consts) if src_node is not None else ""
-            hdr_text = _extract_const_str(hdr_node, self.str_consts) if hdr_node is not None else ""
+            str_map = self._cur_str_consts()
+            out_names = _extract_str_list(_kw_arg(node, "output_names", 2), str_map, self._list_consts)
+            src_node = _kw_arg(node, "source", 3)
+            hdr_node = _kw_arg(node, "header", 4)
+            src_text = _extract_const_str(src_node, str_map) if src_node is not None else ""
+            hdr_text = _extract_const_str(hdr_node, str_map) if hdr_node is not None else ""
             if src_text and isinstance(node.func, ast.Attribute):
                 self._checked_metal_defs.add(id(node))
                 self._check_metal_kernel_source("<inline>", out_names, src_text, hdr_text or "", node.lineno)
@@ -1849,12 +2026,13 @@ class _MlxAstChecker(ast.NodeVisitor):
             if isinstance(node.func, ast.Name):
                 kern_info = self.metal_kernels.get(node.func.id)
             elif isinstance(node.func, ast.Call) and _attr_chain(node.func.func) == "mx.fast.metal_kernel":
+                str_map = self._cur_str_consts()
                 kern_info = {
                     "name": "<inline>",
-                    "input_names": _extract_str_list(_kw_arg(node.func, "input_names"), self.str_consts),
-                    "output_names": _extract_str_list(_kw_arg(node.func, "output_names"), self.str_consts),
-                    "source": _extract_const_str(_kw_arg(node.func, "source"), self.str_consts) or "",
-                    "header": _extract_const_str(_kw_arg(node.func, "header"), self.str_consts) or "",
+                    "input_names": _extract_str_list(_kw_arg(node.func, "input_names", 1), str_map, self._list_consts),
+                    "output_names": _extract_str_list(_kw_arg(node.func, "output_names", 2), str_map, self._list_consts),
+                    "source": _extract_const_str(_kw_arg(node.func, "source", 3), str_map) or "",
+                    "header": _extract_const_str(_kw_arg(node.func, "header", 4), str_map) or "",
                 }
             self._check_metal_kernel_call(node, kern_info)
 

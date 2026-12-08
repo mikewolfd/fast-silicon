@@ -392,10 +392,13 @@ def fit_and_encode_pq4d_c16(
     sample_blocks: int = 65536,
     seed: int = DEFAULT_FWHT_SEED + 1,
     use_metal: bool | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Fit shared 4D codebook `Q[16, 4]` float32 and encode `(N, D)` -> `(codebook, packed_u32)`.
+    return_scale_bias: bool = False,
+) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fit shared 4D codebook `Q[16, 4]` float32 and encode `(N, D)` -> `(codebook, packed_u32[, scale_bias_f16])`.
 
-    Returns `(codebook_f32 [16, 4], packed_u32 [N, D // 32])`.
+    Returns `(codebook_f32 [16, 4], packed_u32 [N, D // 32])` by default, or a 3-tuple appending
+    unbiased RaBitQ per-vector `scale_bias_f16 [N, 2]` (`(s_unb = ||x||^2 / <x, d_hat>, -0.5 * ||x||^2)`)
+    when `return_scale_bias=True`.
     """
     arr = np.asarray(d_centered_rot, dtype=np.float32)
     if arr.ndim != 2:
@@ -405,7 +408,11 @@ def fit_and_encode_pq4d_c16(
     n_words = dim // 32
     n_centroids = 16
     if n_vecs == 0:
-        return np.zeros((n_centroids, 4), dtype=np.float32), np.empty((0, n_words), dtype=np.uint32)
+        empty_cb = np.zeros((n_centroids, 4), dtype=np.float32)
+        empty_codes = np.empty((0, n_words), dtype=np.uint32)
+        if return_scale_bias:
+            return empty_cb, empty_codes, np.empty((0, 2), dtype=np.float16)
+        return empty_cb, empty_codes
 
     total_blocks = n_vecs * g
     blocks_all = arr.reshape(total_blocks, 4)
@@ -459,13 +466,36 @@ def fit_and_encode_pq4d_c16(
         shifts4 = mx.arange(8, dtype=mx.uint32) * mx.array(4, dtype=mx.uint32)
         chunk_vecs = max(256, min(n_vecs, 4096))
         packed_out = np.empty((n_vecs, n_words), dtype=np.uint32)
+        sb_out = np.empty((n_vecs, 2), dtype=np.float16) if return_scale_bias else None
         for st in range(0, n_vecs, chunk_vecs):
             ed = min(st + chunk_vecs, n_vecs)
-            blk = mx.array(arr[st:ed].reshape(-1, 4), dtype=mx.float32)  # guard: allow-fp32
+            c_n = ed - st
+            x_mx = mx.array(arr[st:ed], dtype=mx.float32)  # guard: allow-fp32
+            blk = x_mx.reshape(-1, 4)
             cid = mx.argmin(c_n2_mx - 2.0 * mx.matmul(blk, cent_t_mx), axis=-1).astype(mx.uint32)
-            pk = mx.sum(cid.reshape(ed - st, n_words, 8) << shifts4, axis=-1).astype(mx.uint32)
-            mx.eval(pk)  # guard: allow-eval
-            packed_out[st:ed] = np.array(pk, dtype=np.uint32)
+            pk = mx.sum(cid.reshape(c_n, n_words, 8) << shifts4, axis=-1).astype(mx.uint32)
+            if sb_out is not None:
+                d_hat = mx.take(cent_mx, cid, axis=0).reshape(c_n, dim)
+                x_n2 = mx.sum(x_mx * x_mx, axis=-1)
+                dh_n2 = mx.sum(d_hat * d_hat, axis=-1)
+                dot_xd = mx.sum(x_mx * d_hat, axis=-1)
+                min_dot = mx.maximum(1e-6 * mx.sqrt(mx.maximum(x_n2 * dh_n2, 0.0)), 1e-12)
+                s_opt = mx.where(dh_n2 > 1e-12, mx.clip(dot_xd / mx.maximum(dh_n2, 1e-12), 0.0, 65504.0), 0.0)
+                s_unb = mx.where(
+                    (x_n2 > 1e-12) & (dot_xd > min_dot),
+                    mx.minimum(x_n2 / mx.maximum(dot_xd, 1e-12), 65504.0),
+                    s_opt,
+                )
+                b_exact = mx.clip(-0.5 * x_n2, -65504.0, 0.0)
+                sb_mx = mx.stack([s_unb.astype(mx.float16), b_exact.astype(mx.float16)], axis=-1)
+                mx.eval(pk, sb_mx)  # guard: allow-eval
+                packed_out[st:ed] = np.array(pk, dtype=np.uint32)
+                sb_out[st:ed] = np.array(sb_mx, dtype=np.float16)
+            else:
+                mx.eval(pk)  # guard: allow-eval
+                packed_out[st:ed] = np.array(pk, dtype=np.uint32)
+        if sb_out is not None:
+            return cent_np, packed_out, sb_out
         return cent_np, packed_out
 
     # Pure-NumPy Lloyd iterations + chunked encoding
@@ -487,11 +517,34 @@ def fit_and_encode_pq4d_c16(
     cent_t = cent_np.T
     chunk_vecs = max(256, min(n_vecs, 4096))
     packed_out = np.empty((n_vecs, n_words), dtype=np.uint32)
+    sb_out_np = np.empty((n_vecs, 2), dtype=np.float16) if return_scale_bias else None
     for st in range(0, n_vecs, chunk_vecs):
         ed = min(st + chunk_vecs, n_vecs)
-        blk = arr[st:ed].reshape(-1, 4)
+        c_n = ed - st
+        x_blk = arr[st:ed]
+        blk = x_blk.reshape(-1, 4)
         cid_u8 = np.argmin(c_n2_np - np.float32(2.0) * (blk @ cent_t), axis=-1).astype(np.uint8)
-        packed_out[st:ed] = pack_nibbles_u32(cid_u8.reshape(ed - st, g))
+        cid_2d = cid_u8.reshape(c_n, g)
+        packed_out[st:ed] = pack_nibbles_u32(cid_2d)
+        if sb_out_np is not None:
+            d_hat = cent_np[cid_2d].reshape(c_n, dim)
+            x64 = x_blk.astype(np.float64)
+            dh64 = d_hat.astype(np.float64)
+            x_n2 = np.sum(x64 * x64, axis=-1)
+            dh_n2 = np.sum(dh64 * dh64, axis=-1)
+            dot_xd = np.sum(x64 * dh64, axis=-1)
+            min_dot = np.maximum(1e-6 * np.sqrt(np.maximum(x_n2 * dh_n2, 0.0)), 1e-12)
+            s_opt = np.where(dh_n2 > 1e-12, np.clip(dot_xd / np.maximum(dh_n2, 1e-12), 0.0, 65504.0), 0.0)
+            s_unb = np.where(
+                (x_n2 > 1e-12) & (dot_xd > min_dot),
+                np.minimum(x_n2 / np.maximum(dot_xd, 1e-12), 65504.0),
+                s_opt,
+            )
+            b_exact = np.clip(-0.5 * x_n2, -65504.0, 0.0)
+            sb_out_np[st:ed, 0] = s_unb.astype(np.float16)
+            sb_out_np[st:ed, 1] = b_exact.astype(np.float16)
+    if sb_out_np is not None:
+        return cent_np, packed_out, sb_out_np
     return cent_np, packed_out
 
 
@@ -641,31 +694,37 @@ def encode_e8_2b(
             ed = min(st + chunk_vecs, n_vecs)
             c_n = ed - st
             x = mx.array(arr[st:ed], dtype=mx.float32)  # guard: allow-fp32
-            rms = mx.sqrt(mx.mean(x * x, axis=-1, keepdims=True)) + 1e-12
+            x_n2 = mx.sum(x * x, axis=-1)
+            rms = mx.sqrt(x_n2 / float(dim))[:, None] + 1e-12
             xn = x / rms
 
             best_err = mx.full((c_n,), 1e30, dtype=mx.float32)  # guard: allow-fp32
             best_u = mx.zeros((c_n, n_e8, E8_DIM), dtype=mx.uint32)
             best_c = mx.zeros((c_n, n_e8), dtype=mx.uint32)
             best_s = mx.zeros((c_n,), dtype=mx.float16)
-            best_b = mx.zeros((c_n,), dtype=mx.float16)
+            exact_b = mx.clip(-0.5 * x_n2, -65504.0, 0.0).astype(mx.float16)
 
             for alpha in alpha_grid:
                 y_flat, u_flat, c_flat = _nearest_e8_bounded_mlx(mx, xn * alpha, bits=2, symmetric=symmetric)
                 y = y_flat.reshape(c_n, dim)
                 y_n2 = mx.sum(y * y, axis=-1)
-                s_opt = mx.where(y_n2 > 1e-12, mx.sum(x * y, axis=-1) / mx.maximum(y_n2, 1e-12), 0.0)
-                s_f16 = s_opt.astype(mx.float16)
-                s_f32 = s_f16.astype(mx.float32)  # guard: allow-fp32
-                err = mx.sum((x - y * s_f32[:, None]) ** 2, axis=-1)
+                dot_xy = mx.sum(x * y, axis=-1)
+                s_opt = mx.where(y_n2 > 1e-12, dot_xy / mx.maximum(y_n2, 1e-12), 0.0)
+                s_opt_f32 = s_opt.astype(mx.float16).astype(mx.float32)  # guard: allow-fp32
+                err = mx.sum((x - y * s_opt_f32[:, None]) ** 2, axis=-1)
                 better = err < best_err
-                b_f16 = (-0.5 * (s_f32 * s_f32) * y_n2).astype(mx.float16)
+                min_dot = mx.maximum(1e-6 * mx.sqrt(mx.maximum(x_n2 * y_n2, 0.0)), 1e-12)
+                s_unb = mx.where(
+                    (x_n2 > 1e-12) & (dot_xy > min_dot),
+                    mx.minimum(x_n2 / mx.maximum(dot_xy, 1e-12), 65504.0),
+                    mx.clip(s_opt, 0.0, 65504.0),
+                )
+                s_unb_f16 = s_unb.astype(mx.float16)
 
                 best_err = mx.where(better, err, best_err)
                 best_u = mx.where(better[:, None, None], u_flat.reshape(c_n, n_e8, E8_DIM), best_u)
                 best_c = mx.where(better[:, None], c_flat.reshape(c_n, n_e8), best_c)
-                best_s = mx.where(better, s_f16, best_s)
-                best_b = mx.where(better, b_f16, best_b)
+                best_s = mx.where(better, s_unb_f16, best_s)
 
             code16 = (
                 (best_u[:, :, 0] & 3)
@@ -680,7 +739,7 @@ def encode_e8_2b(
             ).astype(mx.uint32)
             pairs = code16.reshape(c_n, n_words, 2)
             pk = (pairs[:, :, 0] | (pairs[:, :, 1] << 16)).astype(mx.uint32)
-            sb = mx.stack([best_s, best_b], axis=-1)
+            sb = mx.stack([best_s, exact_b], axis=-1)
             mx.eval(pk, sb)  # guard: allow-eval
             codes_out[st:ed] = np.array(pk, dtype=np.uint32)
             sb_out[st:ed] = np.array(sb, dtype=np.float16)
@@ -691,6 +750,8 @@ def encode_e8_2b(
         ed = min(st + chunk_vecs, n_vecs)
         c_n = ed - st
         x = arr[st:ed]
+        x64 = x.astype(np.float64)
+        x_n2 = np.sum(x64 * x64, axis=-1)
         rms = np.sqrt(np.mean(x * x, axis=-1, keepdims=True)) + np.float32(1e-12)
         xn = x / rms
 
@@ -698,32 +759,36 @@ def encode_e8_2b(
         best_u = np.zeros((c_n, n_e8, E8_DIM), dtype=np.uint32)
         best_c = np.zeros((c_n, n_e8), dtype=np.uint32)
         best_s = np.zeros((c_n,), dtype=np.float16)
-        best_b = np.zeros((c_n,), dtype=np.float16)
+        exact_b = np.clip(-0.5 * x_n2, -65504.0, 0.0).astype(np.float16)
 
         for alpha in alpha_grid:
             y_flat, u_flat, c_flat = _nearest_e8_bounded_np(
                 xn * np.float32(alpha), bits=2, symmetric=symmetric
             )
             y = y_flat.reshape(c_n, dim)
-            y_n2 = np.sum(y * y, axis=-1)
-            s_opt = np.where(
-                y_n2 > 1e-12, np.sum(x * y, axis=-1) / np.maximum(y_n2, 1e-12), np.float32(0.0)
-            )
-            s_f16 = s_opt.astype(np.float16)
-            s_f32 = s_f16.astype(np.float32)
-            err = np.sum((x - y * s_f32[:, None]) ** 2, axis=-1)
+            y64 = y.astype(np.float64)
+            y_n2 = np.sum(y64 * y64, axis=-1)
+            dot_xy = np.sum(x64 * y64, axis=-1)
+            s_opt = np.where(y_n2 > 1e-12, dot_xy / np.maximum(y_n2, 1e-12), 0.0)
+            s_opt_f32 = s_opt.astype(np.float16).astype(np.float32)
+            err = np.sum((x - y * s_opt_f32[:, None]) ** 2, axis=-1)
             better = err < best_err
-            b_f16 = (np.float32(-0.5) * (s_f32 * s_f32) * y_n2).astype(np.float16)
+            min_dot = np.maximum(1e-6 * np.sqrt(np.maximum(x_n2 * y_n2, 0.0)), 1e-12)
+            s_unb = np.where(
+                (x_n2 > 1e-12) & (dot_xy > min_dot),
+                np.minimum(x_n2 / np.maximum(dot_xy, 1e-12), 65504.0),
+                np.clip(s_opt, 0.0, 65504.0),
+            )
+            s_unb_f16 = s_unb.astype(np.float16)
 
             best_err = np.where(better, err, best_err)
             best_u = np.where(better[:, None, None], u_flat.reshape(c_n, n_e8, E8_DIM), best_u)
             best_c = np.where(better[:, None], c_flat.reshape(c_n, n_e8), best_c)
-            best_s = np.where(better, s_f16, best_s)
-            best_b = np.where(better, b_f16, best_b)
+            best_s = np.where(better, s_unb_f16, best_s)
 
         codes_out[st:ed] = pack_e8_2b_codes_np(best_u, best_c)
         sb_out[st:ed, 0] = best_s
-        sb_out[st:ed, 1] = best_b
+        sb_out[st:ed, 1] = exact_b
     return codes_out, sb_out
 
 
@@ -2842,21 +2907,65 @@ def pq4d_c16_score_dense_cpu(
     q_const: np.ndarray,
     codebook_f32: np.ndarray,
     codes_packed_u32: np.ndarray,
+    scale_bias_f16: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Exact NumPy CPU scorer for `pq4d_c16` (`[Q, N]` float32)."""
+    """Exact NumPy CPU scorer for `pq4d_c16` (`[Q, N]` float32).
+
+    When `scale_bias_f16` (`[N, 2]`, `(s_unb, -0.5 * ||d_c||^2)`) is provided, uses the unbiased
+    RaBitQ per-vector rescaling path (`q_const + bias_d + scale_d * <q_rot, d_hat>`, `0` extra
+    inner-loop ops). When `scale_bias_f16 is None`, preserves exact legacy `.vpack v3` scoring.
+    """
     q_n, dim = int(q_c_rot.shape[0]), int(q_c_rot.shape[1])
     n_docs = int(codes_packed_u32.shape[0])
     if q_n == 0 or n_docs == 0:
         return np.empty((q_n, n_docs), dtype=np.float32)
+
+    # Chunked BLAS SGEMM (`q_rot @ d_hat.T`) beats Python LUT gather by 1.3x-12.8x for Q >= 3
+    # (batched retrieval & MaxSim) while bounding temporary dequant working memory to <= 16 MiB.
+    if q_n >= 3:
+        q_f32 = np.ascontiguousarray(q_c_rot, dtype=np.float32)
+        qc_f32 = np.asarray(q_const, dtype=np.float32)[:, None]
+        cb_f32 = np.ascontiguousarray(codebook_f32, dtype=np.float32)
+        c_half_n2 = (
+            None
+            if scale_bias_f16 is not None
+            else (np.float32(0.5) * np.sum(cb_f32 * cb_f32, axis=-1))
+        )
+        chunk_docs = max(256, min(n_docs, (16 << 20) // max(dim * 4, 1)))
+        scores = np.empty((q_n, n_docs), dtype=np.float32)
+        for st in range(0, n_docs, chunk_docs):
+            ed = min(st + chunk_docs, n_docs)
+            codes_u8 = unpack_nibbles_u32(codes_packed_u32[st:ed])
+            d_hat = cb_f32[codes_u8].reshape(ed - st, dim)
+            dots = q_f32 @ d_hat.T
+            if scale_bias_f16 is not None:
+                scales = scale_bias_f16[st:ed, 0].astype(np.float32)[None, :]
+                biases = scale_bias_f16[st:ed, 1].astype(np.float32)[None, :]
+                scores[:, st:ed] = qc_f32 + biases + dots * scales
+            else:
+                assert c_half_n2 is not None
+                bias_leg = -np.sum(c_half_n2[codes_u8], axis=-1, dtype=np.float32)[None, :]
+                scores[:, st:ed] = qc_f32 + bias_leg + dots
+        return scores
+
     g = dim // 4
+    codes_u8 = unpack_nibbles_u32(codes_packed_u32)
+    g_ar = np.arange(g)[None, :]
+    scores = np.empty((q_n, n_docs), dtype=np.float32)
+    if scale_bias_f16 is not None:
+        t_lut = np.einsum("qgd,cd->qgc", q_c_rot.reshape(q_n, g, 4), codebook_f32).astype(np.float32)
+        scales = scale_bias_f16[:, 0].astype(np.float32)
+        biases = scale_bias_f16[:, 1].astype(np.float32)
+        for qi in range(q_n):
+            acc = np.sum(t_lut[qi, g_ar, codes_u8], axis=-1, dtype=np.float32)
+            scores[qi] = np.float32(q_const[qi]) + biases + scales * acc
+        return scores
+
     c_half_n2 = np.float32(0.5) * np.sum(codebook_f32 * codebook_f32, axis=-1)
     t_lut = (
         np.einsum("qgd,cd->qgc", q_c_rot.reshape(q_n, g, 4), codebook_f32)
         - c_half_n2[None, None, :]
     ).astype(np.float32)
-    codes_u8 = unpack_nibbles_u32(codes_packed_u32)
-    g_ar = np.arange(g)[None, :]
-    scores = np.empty((q_n, n_docs), dtype=np.float32)
     for qi in range(q_n):
         scores[qi] = np.float32(q_const[qi]) + np.sum(
             t_lut[qi, g_ar, codes_u8], axis=-1, dtype=np.float32
@@ -3177,7 +3286,7 @@ def _build_gw1b_4bq_dense_kernel(dim: int, batch_iters: int = 16) -> tuple[Any, 
         const uint n = tg_base + bi * VECS_PER_TG_ITER + sg * VECS_PER_SG + sub_v;
         if (n >= N) break;
 
-        const device uint* row = d_bits + (size_t)n * N_WORDS;
+        auto row = d_bits + (size_t)n * N_WORDS;
         uint h0 = 0u, h1 = 0u, h2 = 0u, h3 = 0u;
         #pragma unroll(4)
         for (uint it = 0u; it < ITERS_K; ++it) {{
@@ -3303,7 +3412,7 @@ def _build_gw1b_4bq_dense_qtiled_kernel(dim: int, q_tile: int = 4, batch_iters: 
 
     threadgroup uint q_sh[Q_TILE * 4u * N_WORDS];
     const uint total_qw = q_cnt * 4u * N_WORDS;
-    const device uint* qp_src = q_planes + (size_t)q_base * (4u * N_WORDS);
+    auto qp_src = q_planes + (size_t)q_base * (4u * N_WORDS);
     for (uint i = tid; i < total_qw; i += 128u) {{
         q_sh[i] = qp_src[i];
     }}
@@ -3327,7 +3436,7 @@ def _build_gw1b_4bq_dense_qtiled_kernel(dim: int, q_tile: int = 4, batch_iters: 
         const uint n = tg_base + bi * VECS_PER_TG_ITER + sg * VECS_PER_SG + sub_v;
         if (n >= N) break;
 
-        const device uint* row = d_bits + (size_t)n * N_WORDS;
+        auto row = d_bits + (size_t)n * N_WORDS;
 {acc_decls}
         #pragma unroll(4)
         for (uint it = 0u; it < ITERS_K; ++it) {{
@@ -3429,7 +3538,7 @@ def _build_gw1b_dense_kernel(dim: int, batch_iters: int = 16) -> tuple[Any, int]
         const uint n = tg_base + bi * VECS_PER_TG_ITER + sg * VECS_PER_SG + sub_v;
         if (n >= N) break;
 
-        const device uint* row = d_bits + (size_t)n * N_WORDS;
+        auto row = d_bits + (size_t)n * N_WORDS;
         uint h = 0u;
         #pragma unroll
         for (uint it = 0u; it < ITERS_K; ++it) {{
@@ -3531,7 +3640,7 @@ def _build_gw1b_dense_qtiled_kernel(dim: int, q_tile: int = 8, batch_iters: int 
 
     threadgroup uint q_sh[Q_TILE * N_WORDS];
     const uint total_qw = q_cnt * N_WORDS;
-    const device uint* qb_src = q_bits + (size_t)q_base * N_WORDS;
+    auto qb_src = q_bits + (size_t)q_base * N_WORDS;
     for (uint i = tid; i < total_qw; i += 128u) {{
         q_sh[i] = qb_src[i];
     }}
@@ -3555,7 +3664,7 @@ def _build_gw1b_dense_qtiled_kernel(dim: int, q_tile: int = 8, batch_iters: int 
         const uint n = tg_base + bi * VECS_PER_TG_ITER + sg * VECS_PER_SG + sub_v;
         if (n >= N) break;
 
-        const device uint* row = d_bits + (size_t)n * N_WORDS;
+        auto row = d_bits + (size_t)n * N_WORDS;
 {acc_decls}
         #pragma unroll(4)
         for (uint it = 0u; it < ITERS_K; ++it) {{
@@ -3612,8 +3721,10 @@ def gw1b_dense_batch_score_metal(
     return scores
 
 
-@lru_cache(maxsize=16)
-def _build_pq4d_c16_dense_kernel(dim: int, batch_iters: int = 16) -> tuple[Any, int]:
+@lru_cache(maxsize=32)
+def _build_pq4d_c16_dense_kernel(
+    dim: int, batch_iters: int = 16, use_scale_bias: bool = False
+) -> tuple[Any, int]:
     mx = _resolve_use_metal(True)
     assert mx is not None
     d = validate_v3_dim(dim)
@@ -3636,6 +3747,21 @@ def _build_pq4d_c16_dense_kernel(dim: int, batch_iters: int = 16) -> tuple[Any, 
     else:
         lut_prep = ""
         lut_name = "T"
+
+    if use_scale_bias:
+        write_score = """        if (lane_k == 0u) {
+            const float sd = float(scale_bias[(size_t)n * 2u]);
+            const float bd = float(scale_bias[(size_t)n * 2u + 1u]);
+            scores[n] = fma(acc, sd, q_c + bd);
+        }"""
+        in_names = ["T", "q_const", "codes", "scale_bias"]
+        k_suffix = "_sb"
+    else:
+        write_score = """        if (lane_k == 0u) {
+            scores[n] = acc + q_c;
+        }"""
+        in_names = ["T", "q_const", "codes"]
+        k_suffix = ""
 
     src = f"""
     constexpr uint N_WORDS = {n_words}u;
@@ -3660,7 +3786,7 @@ def _build_pq4d_c16_dense_kernel(dim: int, batch_iters: int = 16) -> tuple[Any, 
         const uint n = tg_base + bi * VECS_PER_TG_ITER + sg * VECS_PER_SG + sub_v;
         if (n >= N) break;
 
-        const device uint* row = codes + (size_t)n * N_WORDS;
+        auto row = codes + (size_t)n * N_WORDS;
         float acc = 0.0f;
         #pragma unroll
         for (uint it = 0u; it < ITERS_K; ++it) {{
@@ -3677,19 +3803,27 @@ def _build_pq4d_c16_dense_kernel(dim: int, batch_iters: int = 16) -> tuple[Any, 
             acc += {lut_name}[((g0 + 7u) << 4) + ((w >> 28) & 0xFu)];
         }}
         acc = subwarp_sum_f32<LANES>(acc);
-        if (lane_k == 0u) {{
-            scores[n] = acc + q_c;
-        }}
+{write_score}
     }}
     """
     kern = mx.fast.metal_kernel(
-        name=f"vpack_v3_pq4d_c16_dense_d{dim}_b{batch_iters}",
-        input_names=["T", "q_const", "codes"],
+        name=f"vpack_v3_pq4d_c16_dense{k_suffix}_d{dim}_b{batch_iters}",
+        input_names=in_names,
         output_names=["scores"],
         header=_METAL_COMMON_HEADER,
         source=src,
     )
     return kern, vecs_per_tg_iter * batch_iters
+
+
+def _pq4d_build_lut_mlx(q_g4: Any, codebook_f32: Any) -> Any:
+    """Exact IEEE-754 FP32 4D dot product `[..., G, 4] x [16, 4]^T -> [..., G, 16]` (avoids Apple10 TF32 matmul drift)."""
+    return (
+        q_g4[..., 0:1] * codebook_f32[:, 0]
+        + q_g4[..., 1:2] * codebook_f32[:, 1]
+        + q_g4[..., 2:3] * codebook_f32[:, 2]
+        + q_g4[..., 3:4] * codebook_f32[:, 3]
+    )
 
 
 def pq4d_c16_dense_score_metal(
@@ -3698,8 +3832,9 @@ def pq4d_c16_dense_score_metal(
     codebook_f32: Any,
     cb_half_n2: Any,
     codes_packed_u32: Any,
+    scale_bias_f16: Any | None = None,
 ) -> Any:
-    """Metal `pq4d_c16` Dense scorer (TG SRAM LUT, zero multiplies) -> `[N]` float32."""
+    """Metal `pq4d_c16` Dense scorer (TG SRAM LUT, zero inner-loop multiplies) -> `[N]` float32."""
     mx = _resolve_use_metal(True)
     assert mx is not None
     n_vecs = int(codes_packed_u32.shape[0])
@@ -3707,11 +3842,17 @@ def pq4d_c16_dense_score_metal(
         return mx.zeros((0,), dtype=mx.float32)  # guard: allow-fp32
     dim = validate_v3_dim(int(q_c_rot.shape[-1]))
     g = dim // 4
-    t_lut = mx.matmul(q_c_rot.reshape(g, 4), codebook_f32.T) - cb_half_n2[None, :]
-    kern, vecs_per_tg = _build_pq4d_c16_dense_kernel(dim)
+    use_sb = scale_bias_f16 is not None
+    t_lut = _pq4d_build_lut_mlx(q_c_rot.reshape(g, 4), codebook_f32)
+    if not use_sb:
+        t_lut = t_lut - cb_half_n2[None, :]
+    kern, vecs_per_tg = _build_pq4d_c16_dense_kernel(dim, use_scale_bias=use_sb)
     n_tg = (n_vecs + vecs_per_tg - 1) // vecs_per_tg
+    k_inputs = [t_lut, q_const.reshape(-1), codes_packed_u32]
+    if use_sb:
+        k_inputs.append(scale_bias_f16)
     (scores,) = kern(  # guard: allow-fp32
-        inputs=[t_lut, q_const.reshape(-1), codes_packed_u32],
+        inputs=k_inputs,
         output_shapes=[(n_vecs,)],
         output_dtypes=[mx.float32],
         grid=(n_tg * 128, 1, 1),
@@ -3720,11 +3861,15 @@ def pq4d_c16_dense_score_metal(
     return scores
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=64)
 def _build_pq4d_c16_dense_qtiled_kernel(
-    dim: int, q_tile: int = 2, use_fp16_sram: bool = True, batch_iters: int = 16
+    dim: int,
+    q_tile: int = 2,
+    use_fp16_sram: bool = True,
+    batch_iters: int = 16,
+    use_scale_bias: bool = False,
 ) -> tuple[Any, int]:
-    """2D Q-tiled `pq4d_c16` Dense Metal kernel with `<= 16 KiB` TG SRAM LUT (`fs-7v2y`)."""
+    """2D Q-tiled `pq4d_c16` Dense Metal kernel with `<= 16 KiB` TG SRAM LUT (`fs-7v2y`, `fs-nwnd`)."""
     mx = _resolve_use_metal(True)
     assert mx is not None
     d = validate_v3_dim(dim)
@@ -3744,7 +3889,7 @@ def _build_pq4d_c16_dense_qtiled_kernel(
         lut_prep = f"""
     threadgroup {t_type} T_sh[Q_TILE * T_ELEMS];
     const uint tot_t = q_cnt * T_ELEMS;
-    const device float* T_src = T + (size_t)q_base * T_ELEMS;
+    auto T_src = T + (size_t)q_base * T_ELEMS;
     for (uint idx = tid; idx < tot_t; idx += 128u) {{
         T_sh[idx] = {cast_load};
     }}
@@ -3755,7 +3900,7 @@ def _build_pq4d_c16_dense_qtiled_kernel(
             else (lambda q, off: f"T_sh[{q}u * T_ELEMS + ({off})]")
         )
     else:
-        lut_prep = "    const device float* T_src = T + (size_t)q_base * T_ELEMS;"
+        lut_prep = "    auto T_src = T + (size_t)q_base * T_ELEMS;"
         lut_expr = lambda q, off: f"T_src[{q}u * T_ELEMS + ({off})]"
 
     acc_decls = "\n".join(f"        float acc_{q} = 0.0f;" for q in range(q_tile))
@@ -3772,13 +3917,29 @@ def _build_pq4d_c16_dense_qtiled_kernel(
             }}"""
         for q in range(q_tile)
     )
-    red_body = "\n".join(
-        f"""        acc_{q} = subwarp_sum_f32<LANES>(acc_{q});
+    if use_scale_bias:
+        sb_load = """        const float sd = (lane_k == 0u) ? float(scale_bias[(size_t)n * 2u]) : 0.0f;
+        const float bd = (lane_k == 0u) ? float(scale_bias[(size_t)n * 2u + 1u]) : 0.0f;"""
+        red_body = "\n".join(
+            f"""        acc_{q} = subwarp_sum_f32<LANES>(acc_{q});
+        if (lane_k == 0u && {q}u < q_cnt) {{
+            scores[(size_t)(q_base + {q}u) * N + n] = fma(acc_{q}, sd, q_c[{q}] + bd);
+        }}"""
+            for q in range(q_tile)
+        )
+        in_names = ["T", "q_const", "codes", "scale_bias"]
+        k_suffix = "_sb"
+    else:
+        sb_load = ""
+        red_body = "\n".join(
+            f"""        acc_{q} = subwarp_sum_f32<LANES>(acc_{q});
         if (lane_k == 0u && {q}u < q_cnt) {{
             scores[(size_t)(q_base + {q}u) * N + n] = acc_{q} + q_c[{q}];
         }}"""
-        for q in range(q_tile)
-    )
+            for q in range(q_tile)
+        )
+        in_names = ["T", "q_const", "codes"]
+        k_suffix = ""
 
     src = f"""
     constexpr uint N_WORDS = {n_words}u;
@@ -3813,7 +3974,7 @@ def _build_pq4d_c16_dense_qtiled_kernel(
         const uint n = tg_base + bi * VECS_PER_TG_ITER + sg * VECS_PER_SG + sub_v;
         if (n >= N) break;
 
-        const device uint* row = codes + (size_t)n * N_WORDS;
+        auto row = codes + (size_t)n * N_WORDS;
 {acc_decls}
         #pragma unroll(4)
         for (uint it = 0u; it < ITERS_K; ++it) {{
@@ -3830,12 +3991,13 @@ def _build_pq4d_c16_dense_qtiled_kernel(
             const uint n7 = (w >> 28) & 0xFu;
 {lut_body}
         }}
+{sb_load}
 {red_body}
     }}
     """
     kern = mx.fast.metal_kernel(
-        name=f"vpack_v3_pq4d_c16_dense_qt{q_tile}_f16s{int(use_fp16_sram)}_sr{int(use_sram)}_d{d}_b{batch_iters}",
-        input_names=["T", "q_const", "codes"],
+        name=f"vpack_v3_pq4d_c16_dense{k_suffix}_qt{q_tile}_f16s{int(use_fp16_sram)}_sr{int(use_sram)}_d{d}_b{batch_iters}",
+        input_names=in_names,
         output_names=["scores"],
         header=_METAL_COMMON_HEADER,
         source=src,
@@ -3849,8 +4011,9 @@ def pq4d_c16_dense_batch_score_metal(
     codebook_f32: Any,
     cb_half_n2: Any,
     codes_packed_u32: Any,
+    scale_bias_f16: Any | None = None,
 ) -> Any:
-    """Single-launch Q-tiled Metal `pq4d_c16` Dense scorer -> `[Q, N]` float32 (`fs-7v2y`)."""
+    """Single-launch Q-tiled Metal `pq4d_c16` Dense scorer -> `[Q, N]` float32 (`fs-7v2y`, `fs-nwnd`)."""
     mx = _resolve_use_metal(True)
     assert mx is not None
     n_q = int(q_const.shape[0])
@@ -3859,11 +4022,14 @@ def pq4d_c16_dense_batch_score_metal(
         return mx.zeros((n_q, n_vecs), dtype=mx.float32)  # guard: allow-fp32
     if n_q == 1:
         return pq4d_c16_dense_score_metal(
-            q_c_rot[0:1], q_const[0:1], codebook_f32, cb_half_n2, codes_packed_u32
+            q_c_rot[0:1], q_const[0:1], codebook_f32, cb_half_n2, codes_packed_u32, scale_bias_f16
         )[None, :]
     dim = validate_v3_dim(int(q_c_rot.shape[-1]))
     g = dim // 4
-    t_lut = mx.matmul(q_c_rot.reshape(n_q, g, 4), codebook_f32.T) - cb_half_n2[None, None, :]
+    use_sb = scale_bias_f16 is not None
+    t_lut = _pq4d_build_lut_mlx(q_c_rot.reshape(n_q, g, 4), codebook_f32)
+    if not use_sb:
+        t_lut = t_lut - cb_half_n2[None, None, :]
     if dim <= 512:
         q_tile, use_fp16_sram = 4, True
     elif dim <= 1024:
@@ -3871,12 +4037,15 @@ def pq4d_c16_dense_batch_score_metal(
     else:
         q_tile, use_fp16_sram = 4, False
     kern, vecs_per_tg = _build_pq4d_c16_dense_qtiled_kernel(
-        dim, q_tile=q_tile, use_fp16_sram=use_fp16_sram
+        dim, q_tile=q_tile, use_fp16_sram=use_fp16_sram, use_scale_bias=use_sb
     )
     n_tg_x = (n_vecs + vecs_per_tg - 1) // vecs_per_tg
     n_tg_y = (n_q + q_tile - 1) // q_tile
+    k_inputs = [mx.contiguous(t_lut), mx.contiguous(q_const), codes_packed_u32]
+    if use_sb:
+        k_inputs.append(scale_bias_f16)
     (scores,) = kern(  # guard: allow-fp32
-        inputs=[mx.contiguous(t_lut), mx.contiguous(q_const), codes_packed_u32],
+        inputs=k_inputs,
         output_shapes=[(n_q, n_vecs)],
         output_dtypes=[mx.float32],
         grid=(n_tg_x * 128, n_tg_y, 1),
@@ -3930,14 +4099,13 @@ def _build_e8_2b_dense_kernel(dim: int, symmetric: bool = True, batch_iters: int
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const float q_c = q_const[0];
-    const device half2* sb2 = reinterpret_cast<const device half2*>(scale_bias);
     const uint tg_base = threadgroup_position_in_grid.x * (VECS_PER_TG_ITER * BATCH_ITERS);
 
     for (uint bi = 0u; bi < BATCH_ITERS; ++bi) {{
         const uint n = tg_base + bi * VECS_PER_TG_ITER + sg * VECS_PER_SG + sub_v;
         if (n >= N) break;
 
-        const device uint* row = codes + (size_t)n * N_WORDS;
+        auto row = codes + (size_t)n * N_WORDS;
         float acc = 0.0f;
         #pragma unroll
         for (uint it = 0u; it < ITERS_K; ++it) {{
@@ -3960,8 +4128,9 @@ def _build_e8_2b_dense_kernel(dim: int, symmetric: bool = True, batch_iters: int
         }}
         acc = subwarp_sum_f32<LANES>(acc);
         if (lane_k == 0u) {{
-            half2 sb = sb2[n];
-            scores[n] = q_c + fma(acc, float(sb.x), float(sb.y));
+            const float sb_x = float(scale_bias[(size_t)n * 2u]);
+            const float sb_y = float(scale_bias[(size_t)n * 2u + 1u]);
+            scores[n] = q_c + fma(acc, sb_x, sb_y);
         }}
     }}
     """
@@ -4088,7 +4257,7 @@ def _build_e8_2b_dense_qtiled_kernel(
     threadgroup half q_sh[Q_TILE * D];
     threadgroup float qsum_sh[Q_TILE * N_E8];
     const uint tot_qd = q_cnt * D;
-    const device float* q_src = q_c_rot + (size_t)q_base * D;
+    auto q_src = q_c_rot + (size_t)q_base * D;
     for (uint i = tid; i < tot_qd; i += 128u) q_sh[i] = half(q_src[i]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint tot_qe = q_cnt * N_E8;
@@ -4105,13 +4274,12 @@ def _build_e8_2b_dense_qtiled_kernel(
         q_c[qt] = (qt < q_cnt) ? q_const[q_base + qt] : 0.0f;
     }}
 
-    const device half2* sb2 = reinterpret_cast<const device half2*>(scale_bias);
     const uint tg_base = threadgroup_position_in_grid.x * (VECS_PER_TG_ITER * BATCH_ITERS);
     for (uint bi = 0u; bi < BATCH_ITERS; ++bi) {{
         const uint n = tg_base + bi * VECS_PER_TG_ITER + sg * VECS_PER_SG + sub_v;
         if (n >= N) break;
 
-        const device uint* row = codes + (size_t)n * N_WORDS;
+        auto row = codes + (size_t)n * N_WORDS;
 {acc_decls}
         for (uint it = 0u; it < ITERS_K; ++it) {{
             const uint wi = lane_k + it * LANES;
@@ -4147,9 +4315,8 @@ def _build_e8_2b_dense_qtiled_kernel(
         }}
         float sb_x = 0.0f, sb_y = 0.0f;
         if (lane_k == 0u) {{
-            half2 sb = sb2[n];
-            sb_x = float(sb.x);
-            sb_y = float(sb.y);
+            sb_x = float(scale_bias[(size_t)n * 2u]);
+            sb_y = float(scale_bias[(size_t)n * 2u + 1u]);
         }}
 {red_body}
     }}
@@ -4669,40 +4836,58 @@ def _pad_q32_mx(mx: Any, arr: Any) -> tuple[Any, int]:
     return mx.concatenate([arr, mx.zeros(pad_shape, dtype=arr.dtype)], axis=0), q_toks
 
 
+def _pad_q16_mx(mx: Any, arr: Any) -> tuple[Any, int]:
+    q_toks = int(arr.shape[0])
+    if q_toks <= 0 or q_toks > 16:
+        raise ValueError(f"Metal MaxSim Q16 chunk expects 1 <= Q_toks <= 16, got {q_toks}")
+    if q_toks == 16:
+        return mx.contiguous(arr), 16
+    pad_shape = (16 - q_toks, *arr.shape[1:])
+    return mx.concatenate([arr, mx.zeros(pad_shape, dtype=arr.dtype)], axis=0), q_toks
+
+
 @lru_cache(maxsize=16)
 def _build_gw1b_maxsim_kernel(dim: int) -> Any:
     """Zero-cliff register-resident `uint4` broadcast GW 1-bit MaxSim kernel (0 B TG SRAM)."""
     mx = _resolve_use_metal(True)
     assert mx is not None
     d = validate_v3_dim(dim)
+    n_words = d // 32
     n_u4 = d // 128
     pi_over_d = math.pi / float(d)
 
     if n_u4 <= 8:
         q_prep = """
-    const device uint4* q_row = reinterpret_cast<const device uint4*>(q_bits) + (size_t)lane * N_U4;
+    auto q_row = q_bits + (size_t)lane * N_WORDS;
     uint4 q_reg[N_U4];
     #pragma unroll
     for (uint w4 = 0u; w4 < N_U4; ++w4) {
-        q_reg[w4] = q_row[w4];
+        const uint b = w4 * 4u;
+        q_reg[w4] = uint4(q_row[b + 0u], q_row[b + 1u], q_row[b + 2u], q_row[b + 3u]);
     }"""
         inner_loop = """
         #pragma unroll
         for (uint w4 = 0u; w4 < N_U4; ++w4) {
-            const uint4 xv = q_reg[w4] ^ row4[w4];
+            const uint b = w4 * 4u;
+            const uint4 dv = uint4(d_row[b + 0u], d_row[b + 1u], d_row[b + 2u], d_row[b + 3u]);
+            const uint4 xv = q_reg[w4] ^ dv;
             h += popcount(xv.x) + popcount(xv.y) + popcount(xv.z) + popcount(xv.w);
         }"""
     else:
         q_prep = """
-    const device uint4* q_row = reinterpret_cast<const device uint4*>(q_bits) + (size_t)lane * N_U4;"""
+    auto q_row = q_bits + (size_t)lane * N_WORDS;"""
         inner_loop = """
         #pragma unroll(4)
         for (uint w4 = 0u; w4 < N_U4; ++w4) {
-            const uint4 xv = q_row[w4] ^ row4[w4];
+            const uint b = w4 * 4u;
+            const uint4 qv = uint4(q_row[b + 0u], q_row[b + 1u], q_row[b + 2u], q_row[b + 3u]);
+            const uint4 dv = uint4(d_row[b + 0u], d_row[b + 1u], d_row[b + 2u], d_row[b + 3u]);
+            const uint4 xv = qv ^ dv;
             h += popcount(xv.x) + popcount(xv.y) + popcount(xv.z) + popcount(xv.w);
         }"""
 
     src = f"""
+    constexpr uint N_WORDS = {n_words}u;
     constexpr uint N_U4 = {n_u4}u;
     constexpr float PI_OVER_D = {pi_over_d:.10f}f;
 
@@ -4721,13 +4906,12 @@ def _build_gw1b_maxsim_kernel(dim: int) -> Any:
         return;
     }}
 {q_prep}
-    const device uint4* d_u4 = reinterpret_cast<const device uint4*>(d_bits);
     const float q_rn = q_norm[lane];
     const float q_c = q_const[lane];
     float max_i = -1e30f;
 
     for (int j = j0; j < j1; ++j) {{
-        const device uint4* row4 = d_u4 + (size_t)j * N_U4;
+        auto d_row = d_bits + (size_t)j * N_WORDS;
         uint h = 0u;
 {inner_loop}
         const float rd = float(d_norms[j]);
@@ -4788,8 +4972,75 @@ def gw1b_maxsim_score_metal(
     return acc
 
 
-@lru_cache(maxsize=16)
-def _build_pq4d_c16_maxsim_kernel(dim: int) -> Any:
+@lru_cache(maxsize=32)
+def _build_pq4d_c16_maxsim_lut_kernel(dim: int, subtract_cb_half_n2: bool = False) -> Any:
+    """Exact IEEE-754 FP32 `[G, 16, 16]` LUT builder for `pq4d_c16` MaxSim.
+
+    Computes the 4-term FMA dot product in FP32 (avoiding Apple10 NAX TF32 matmul truncation)
+    and outputs `[G, 16, 16]` (`<= 256 KiB` at `D=1024`) so the LUT stays hot in Apple GPU cache.
+    """
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    d = validate_v3_dim(dim)
+    g = d // 4
+    if subtract_cb_half_n2:
+        cbh_decl = """    threadgroup float cbh_sh[16];
+    if (tid < 16u) cbh_sh[tid] = cb_half_n2[tid];"""
+        cbh_sub = " - cbh_sh[c]"
+        in_names = ["q_pad", "codebook", "cb_half_n2"]
+        k_suffix = "_sub"
+    else:
+        cbh_decl = ""
+        cbh_sub = ""
+        in_names = ["q_pad", "codebook"]
+        k_suffix = ""
+
+    src = f"""
+    constexpr uint G = {g}u;
+    const uint tid = thread_position_in_threadgroup.x;
+    threadgroup float cb_sh[64];
+    if (tid < 64u) cb_sh[tid] = codebook[tid];
+{cbh_decl}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint idx = thread_position_in_grid.x;
+    const uint total = G * 16u;
+    if (idx >= total) return;
+
+    const uint q = idx & 15u;
+    const uint gi = idx >> 4;
+    const size_t qb = (size_t)q * (G * 4u) + gi * 4u;
+    const float q0 = q_pad[qb + 0u];
+    const float q1 = q_pad[qb + 1u];
+    const float q2 = q_pad[qb + 2u];
+    const float q3 = q_pad[qb + 3u];
+    const size_t dst = (size_t)gi * 256u + q;
+    #pragma unroll(16)
+    for (uint c = 0u; c < 16u; ++c) {{
+        const uint cb = c * 4u;
+        T_t[dst + (c << 4)] = fma(q0, cb_sh[cb + 0u],
+                              fma(q1, cb_sh[cb + 1u],
+                              fma(q2, cb_sh[cb + 2u],
+                                  q3 * cb_sh[cb + 3u]))){cbh_sub};
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"vpack_v3_pq4d_c16_maxsim_lut16{k_suffix}_d{d}",
+        input_names=in_names,
+        output_names=["T_t"],
+        header=_METAL_COMMON_HEADER,
+        source=src,
+    )
+
+
+@lru_cache(maxsize=32)
+def _build_pq4d_c16_maxsim_kernel(dim: int, use_scale_bias: bool = False) -> Any:
+    """Cache-tiled `Q_CHUNK=16`, 2-token/simdgroup FP32-LUT `pq4d_c16` MaxSim kernel.
+
+    Uses a `[G, 16, 16]` FP32 LUT (`<= 256 KiB` at `D=1024`) and per-simdgroup `codes_sh[4][16][N_WORDS]`
+    (`<= 8 KiB` TG SRAM) with zero cross-simdgroup barriers, keeping every 16-token doc tile
+    resident in L1/mid-level cache while preserving exact IEEE-754 FP32 parity across all `Q >= 1`.
+    """
     mx = _resolve_use_metal(True)
     assert mx is not None
     d = validate_v3_dim(dim)
@@ -4797,14 +5048,55 @@ def _build_pq4d_c16_maxsim_kernel(dim: int) -> Any:
     if n_words > 32:
         raise ValueError(f"Metal pq4d_c16 MaxSim supports dim <= 1024, got {d}")
 
+    k_half = 8  # J_TILE = 16 tokens split 8/8 across the two 16-lane halves of a simdgroup
+    acc_inits = " ".join(f"float acc{k} = 0.0f;" for k in range(k_half))
+    tile_body_lines: list[str] = []
+    for k in range(k_half):
+        tile_body_lines.append(
+            f"""            {{
+                const uint w = codes_sh[sg][{k * 2}u + h_id][wi];
+                acc{k} += (t_w[   0u + (( w        & 0xFu) << 4)] + t_w[ 256u + (((w >>  4) & 0xFu) << 4)])
+                        + (t_w[ 512u + (((w >>  8) & 0xFu) << 4)] + t_w[ 768u + (((w >> 12) & 0xFu) << 4)])
+                        + (t_w[1024u + (((w >> 16) & 0xFu) << 4)] + t_w[1280u + (((w >> 20) & 0xFu) << 4)])
+                        + (t_w[1536u + (((w >> 24) & 0xFu) << 4)] + t_w[1792u + (((w >> 28) & 0xFu) << 4)]);
+            }}"""
+        )
+    tile_body = "\n".join(tile_body_lines)
+
+    if use_scale_bias:
+        upd_tile = "\n".join(
+            f"""        {{
+            const int jj = j + {k * 2} + (int)h_id;
+            max_i = max(max_i, fma(acc{k}, float(scale_bias[(size_t)jj * 2u]), float(scale_bias[(size_t)jj * 2u + 1u])));
+        }}"""
+            for k in range(k_half)
+        )
+        upd_pair = """        {
+            const int jj = j + (int)h_id;
+            max_i = max(max_i, fma(acc, float(scale_bias[(size_t)jj * 2u]), float(scale_bias[(size_t)jj * 2u + 1u])));
+        }"""
+        upd_odd = """            max_i = max(max_i, fma(acc, float(scale_bias[(size_t)j * 2u]), float(scale_bias[(size_t)j * 2u + 1u])));"""
+        in_names = ["T_t", "q_const", "codes", "doc_offsets", "q_toks_param", "scale_bias"]
+        k_suffix = "_sb"
+    else:
+        upd_tile = "\n".join(f"        max_i = max(max_i, acc{k});" for k in range(k_half))
+        upd_pair = "        max_i = max(max_i, acc);"
+        upd_odd = "            max_i = max(max_i, acc);"
+        in_names = ["T_t", "q_const", "codes", "doc_offsets", "q_toks_param"]
+        k_suffix = ""
+
     src = f"""
     constexpr uint N_WORDS = {n_words}u;
+    constexpr uint J_TILE = 16u;
+    constexpr uint TG_SIMDS = 4u;
 
     const uint N_DOCS = (uint)doc_offsets_shape[0] - 1u;
     const uint Q_TOKS = q_toks_param[0];
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
-    const uint d = threadgroup_position_in_grid.x * 4u + sg;
+    const uint h_id = lane >> 4;
+    const uint ql = lane & 15u;
+    const uint d = threadgroup_position_in_grid.x * TG_SIMDS + sg;
     if (d >= N_DOCS) return;
 
     const int j0 = doc_offsets[d];
@@ -4814,35 +5106,74 @@ def _build_pq4d_c16_maxsim_kernel(dim: int) -> Any:
         return;
     }}
 
-    const float q_c = q_const[lane];
+    threadgroup uint codes_sh[TG_SIMDS][J_TILE][N_WORDS];
+    const float q_c = q_const[ql];
+    auto t_lane = T_t + ql;
     float max_i = -1e30f;
 
-    for (int j = j0; j < j1; ++j) {{
-        const uint dw = (lane < N_WORDS) ? codes[(size_t)j * N_WORDS + lane] : 0u;
-        float acc = 0.0f;
-        #pragma unroll(4)
-        for (uint wi = 0u; wi < N_WORDS; ++wi) {{
-            const uint w = simd_shuffle(dw, ushort(wi));
-            const uint g0 = wi * 8u;
-            acc += float(T_t[(((g0 + 0u) << 4) + ( w        & 0xFu)) * 32u + lane]);
-            acc += float(T_t[(((g0 + 1u) << 4) + ((w >>  4) & 0xFu)) * 32u + lane]);
-            acc += float(T_t[(((g0 + 2u) << 4) + ((w >>  8) & 0xFu)) * 32u + lane]);
-            acc += float(T_t[(((g0 + 3u) << 4) + ((w >> 12) & 0xFu)) * 32u + lane]);
-            acc += float(T_t[(((g0 + 4u) << 4) + ((w >> 16) & 0xFu)) * 32u + lane]);
-            acc += float(T_t[(((g0 + 5u) << 4) + ((w >> 20) & 0xFu)) * 32u + lane]);
-            acc += float(T_t[(((g0 + 6u) << 4) + ((w >> 24) & 0xFu)) * 32u + lane]);
-            acc += float(T_t[(((g0 + 7u) << 4) + ((w >> 28) & 0xFu)) * 32u + lane]);
+    int j = j0;
+    for (; j + (int)J_TILE - 1 < j1; j += (int)J_TILE) {{
+        for (uint k = 0u; k < J_TILE; ++k) {{
+            if (lane < N_WORDS) codes_sh[sg][k][lane] = codes[(size_t)(j + (int)k) * N_WORDS + lane];
         }}
-        max_i = max(max_i, acc);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        {acc_inits}
+        for (uint wi = 0u; wi < N_WORDS; ++wi) {{
+            auto t_w = t_lane + (wi << 11);
+{tile_body}
+        }}
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+{upd_tile}
     }}
 
-    const float final_i = (lane < Q_TOKS) ? (max_i + q_c) : 0.0f;
-    const float total = simd_sum(final_i);
-    if (lane == 0u) doc_scores[d] = total;
+    for (; j + 1 < j1; j += 2) {{
+        if (lane < N_WORDS) {{
+            codes_sh[sg][0u][lane] = codes[(size_t)j * N_WORDS + lane];
+            codes_sh[sg][1u][lane] = codes[(size_t)(j + 1) * N_WORDS + lane];
+        }}
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        float acc = 0.0f;
+        for (uint wi = 0u; wi < N_WORDS; ++wi) {{
+            const uint w = codes_sh[sg][h_id][wi];
+            auto t_w = t_lane + (wi << 11);
+            acc += (t_w[   0u + (( w        & 0xFu) << 4)] + t_w[ 256u + (((w >>  4) & 0xFu) << 4)])
+                 + (t_w[ 512u + (((w >>  8) & 0xFu) << 4)] + t_w[ 768u + (((w >> 12) & 0xFu) << 4)])
+                 + (t_w[1024u + (((w >> 16) & 0xFu) << 4)] + t_w[1280u + (((w >> 20) & 0xFu) << 4)])
+                 + (t_w[1536u + (((w >> 24) & 0xFu) << 4)] + t_w[1792u + (((w >> 28) & 0xFu) << 4)]);
+        }}
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+{upd_pair}
+    }}
+
+    if (j < j1) {{
+        if (lane < N_WORDS) codes_sh[sg][0u][lane] = codes[(size_t)j * N_WORDS + lane];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (h_id == 0u) {{
+            float acc = 0.0f;
+            for (uint wi = 0u; wi < N_WORDS; ++wi) {{
+                const uint w = codes_sh[sg][0u][wi];
+                auto t_w = t_lane + (wi << 11);
+                acc += (t_w[   0u + (( w        & 0xFu) << 4)] + t_w[ 256u + (((w >>  4) & 0xFu) << 4)])
+                     + (t_w[ 512u + (((w >>  8) & 0xFu) << 4)] + t_w[ 768u + (((w >> 12) & 0xFu) << 4)])
+                     + (t_w[1024u + (((w >> 16) & 0xFu) << 4)] + t_w[1280u + (((w >> 20) & 0xFu) << 4)])
+                     + (t_w[1536u + (((w >> 24) & 0xFu) << 4)] + t_w[1792u + (((w >> 28) & 0xFu) << 4)]);
+            }}
+{upd_odd}
+        }}
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+
+    max_i = max(max_i, simd_shuffle_xor(max_i, ushort(16)));
+    float v = (ql < Q_TOKS) ? (max_i + q_c) : 0.0f;
+    v += simd_shuffle_xor(v, ushort(8));
+    v += simd_shuffle_xor(v, ushort(4));
+    v += simd_shuffle_xor(v, ushort(2));
+    v += simd_shuffle_xor(v, ushort(1));
+    if (lane == 0u) doc_scores[d] = v;
     """
     return mx.fast.metal_kernel(
-        name=f"vpack_v3_pq4d_c16_maxsim_d{d}",
-        input_names=["T_t", "q_const", "codes", "doc_offsets", "q_toks_param"],
+        name=f"vpack_v3_pq4d_c16_maxsim_q16{k_suffix}_d{d}",
+        input_names=in_names,
         output_names=["doc_scores"],
         header=_METAL_COMMON_HEADER,
         source=src,
@@ -4856,6 +5187,7 @@ def pq4d_c16_maxsim_score_metal(
     cb_half_n2: Any,
     codes_packed_u32: Any,
     doc_offsets_i32: Any,
+    scale_bias_f16: Any | None = None,
 ) -> Any:
     """Metal `pq4d_c16` MaxSim scorer (supports arbitrary `Q_toks >= 1`) -> `[N_docs]` float32."""
     mx = _resolve_use_metal(True)
@@ -4869,18 +5201,30 @@ def pq4d_c16_maxsim_score_metal(
 
     dim = validate_v3_dim(int(q_c_rot.shape[1]))
     g = dim // 4
-    kern = _build_pq4d_c16_maxsim_kernel(dim)
+    use_sb = scale_bias_f16 is not None
+    lut_kern = _build_pq4d_c16_maxsim_lut_kernel(dim, subtract_cb_half_n2=(not use_sb))
+    kern = _build_pq4d_c16_maxsim_kernel(dim, use_scale_bias=use_sb)
+    lut_grid_x = ((g * 16 + 255) // 256) * 256
     n_tg = (n_docs + 3) // 4
     acc: Any | None = None
-    for st in range(0, total_q, 32):
-        ed = min(st + 32, total_q)
-        q_pad, qt = _pad_q32_mx(mx, q_c_rot[st:ed])
-        qc_pad, _ = _pad_q32_mx(mx, q_const[st:ed])
-        t_qgc = mx.matmul(q_pad.reshape(32, g, 4), codebook_f32.T) - cb_half_n2[None, None, :]
-        t_t_f16 = mx.contiguous(mx.transpose(t_qgc, (1, 2, 0)).astype(mx.float16))
+    for st in range(0, total_q, 16):
+        ed = min(st + 16, total_q)
+        q_pad, qt = _pad_q16_mx(mx, q_c_rot[st:ed])
+        qc_pad, _ = _pad_q16_mx(mx, q_const[st:ed])
+        lut_inputs = [q_pad, codebook_f32] if use_sb else [q_pad, codebook_f32, cb_half_n2]
+        (t_t_f32,) = lut_kern(  # guard: allow-fp32
+            inputs=lut_inputs,
+            output_shapes=[(g, 16, 16)],
+            output_dtypes=[mx.float32],
+            grid=(lut_grid_x, 1, 1),
+            threadgroup=(256, 1, 1),
+        )
         q_param = mx.array([qt], dtype=mx.uint32)
+        k_inputs = [t_t_f32, qc_pad, codes_packed_u32, doc_offsets_i32, q_param]
+        if use_sb:
+            k_inputs.append(scale_bias_f16)
         (part,) = kern(  # guard: allow-fp32
-            inputs=[t_t_f16, qc_pad, codes_packed_u32, doc_offsets_i32, q_param],
+            inputs=k_inputs,
             output_shapes=[(n_docs,)],
             output_dtypes=[mx.float32],
             grid=(n_tg * 128, 1, 1),
@@ -4899,6 +5243,7 @@ def _build_fp16_maxsim_rerank_kernel(dim: int) -> Any:
     n_h4 = d // 4
 
     src = f"""
+    constexpr uint D = {d}u;
     constexpr uint N_H4 = {n_h4}u;
 
     const uint TOP_R = (uint)cand_docs_shape[0];
@@ -4915,16 +5260,18 @@ def _build_fp16_maxsim_rerank_kernel(dim: int) -> Any:
         return;
     }}
 
-    const device half4* toks_h4 = reinterpret_cast<const device half4*>(doc_toks_f16);
-    const device half4* q_row = reinterpret_cast<const device half4*>(Q_pad) + (size_t)lane * N_H4;
+    auto q_row = Q_pad + (size_t)lane * D;
     float max_i = -1e30f;
 
     for (int j = j0; j < j1; ++j) {{
-        const device half4* d_row = toks_h4 + (size_t)j * N_H4;
+        auto d_row = doc_toks_f16 + (size_t)j * D;
         float4 acc4 = float4(0.0f);
         #pragma unroll(4)
         for (uint c = 0u; c < N_H4; ++c) {{
-            acc4 = fma(float4(d_row[c]), float4(q_row[c]), acc4);
+            const uint off = c * 4u;
+            const float4 dv = float4(d_row[off + 0u], d_row[off + 1u], d_row[off + 2u], d_row[off + 3u]);
+            const float4 qv = float4(q_row[off + 0u], q_row[off + 1u], q_row[off + 2u], q_row[off + 3u]);
+            acc4 = fma(dv, qv, acc4);
         }}
         float acc = (acc4.x + acc4.y) + (acc4.z + acc4.w);
         max_i = max(max_i, acc);
@@ -4950,6 +5297,7 @@ def _build_fp16_dense_rerank_batch_kernel(dim: int) -> Any:
     d_valid = validate_v3_dim(dim)
     n_h4 = d_valid // 4
     src = f"""
+    constexpr uint D = {d_valid}u;
     constexpr uint N_H4 = {n_h4}u;
     const uint Q_TOT = (uint)Q_f16_shape[0];
     const uint R_TOT = (uint)cand_idx_shape[1];
@@ -4960,14 +5308,15 @@ def _build_fp16_dense_rerank_batch_kernel(dim: int) -> Any:
     if (qi >= Q_TOT || r >= R_TOT) return;
 
     const uint doc_id = cand_idx[(size_t)qi * R_TOT + r];
-    const device half4* q4 = reinterpret_cast<const device half4*>(Q_f16) + (size_t)qi * N_H4;
-    const device half4* d4 = reinterpret_cast<const device half4*>(docs_f16) + (size_t)doc_id * N_H4;
+    auto q_row = Q_f16 + (size_t)qi * D;
+    auto d_row = docs_f16 + (size_t)doc_id * D;
 
     float acc = 0.0f;
     #pragma unroll(4)
     for (uint i = lane; i < N_H4; i += 32u) {{
-        float4 qv = float4(q4[i]);
-        float4 dv = float4(d4[i]);
+        const uint off = i * 4u;
+        float4 qv = float4(q_row[off + 0u], q_row[off + 1u], q_row[off + 2u], q_row[off + 3u]);
+        float4 dv = float4(d_row[off + 0u], d_row[off + 1u], d_row[off + 2u], d_row[off + 3u]);
         acc = fma(qv.x, dv.x, acc);
         acc = fma(qv.y, dv.y, acc);
         acc = fma(qv.z, dv.z, acc);
@@ -5266,6 +5615,7 @@ class CompressedVPackIndex:
                     mu_f32=mu_f32,
                     codes_u32=np.empty((0, dim // 32), dtype=np.uint32),
                     codebook_f32=np.zeros((16, 4), dtype=np.float32),
+                    scale_bias_f16=np.empty((0, 2), dtype=np.float16),
                     doc_offsets_i32=offs_i32,
                     rerank_fp16=rerank_f16,
                     vector_space=eff_vs,
@@ -5345,8 +5695,12 @@ class CompressedVPackIndex:
             )
 
         if eff_codec == "pq4d_c16":
-            cb_f32, codes_u32 = fit_and_encode_pq4d_c16(
-                d_c_rot, iters=pq_iters, seed=int(fwht_seed) + 1, use_metal=use_metal
+            cb_f32, codes_u32, sb_f16 = fit_and_encode_pq4d_c16(
+                d_c_rot,
+                iters=pq_iters,
+                seed=int(fwht_seed) + 1,
+                use_metal=use_metal,
+                return_scale_bias=True,
             )
             return cls(
                 codec=eff_codec,
@@ -5355,6 +5709,7 @@ class CompressedVPackIndex:
                 mu_f32=mu_f32,
                 codes_u32=codes_u32,
                 codebook_f32=cb_f32,
+                scale_bias_f16=sb_f16,
                 doc_offsets_i32=offs_i32,
                 rerank_fp16=rerank_f16,
                 vector_space=eff_vs,
@@ -5446,7 +5801,12 @@ class CompressedVPackIndex:
             )
         if self.codec == "pq4d_c16":
             return pq4d_c16_dense_batch_score_metal(
-                q_rot, q_const, bufs["codebook"], bufs["cb_half_n2"], bufs["codes"]
+                q_rot,
+                q_const,
+                bufs["codebook"],
+                bufs["cb_half_n2"],
+                bufs["codes"],
+                bufs.get("scale_bias"),
             )
         if self.codec == "l5_r4":
             q_n = int(q_const.shape[0])
@@ -5524,7 +5884,9 @@ class CompressedVPackIndex:
                 out = gw1b_score_dense_cpu(q_bits, q_norm, q_const, self.codes_u32, self.norms_f16, self.dim)
         elif self.codec == "pq4d_c16":
             assert self.codebook_f32 is not None
-            out = pq4d_c16_score_dense_cpu(q_rot, q_const, self.codebook_f32, self.codes_u32)
+            out = pq4d_c16_score_dense_cpu(
+                q_rot, q_const, self.codebook_f32, self.codes_u32, self.scale_bias_f16
+            )
         elif self.codec == "l5_r4":
             assert self.scale_bias_f16 is not None
             out = l5_r4_score_dense_cpu(
@@ -5616,7 +5978,13 @@ class CompressedVPackIndex:
                     )
                 else:
                     sc_mx = pq4d_c16_maxsim_score_metal(
-                        q_rot, q_const, bufs["codebook"], bufs["cb_half_n2"], bufs["codes"], offs_mx
+                        q_rot,
+                        q_const,
+                        bufs["codebook"],
+                        bufs["cb_half_n2"],
+                        bufs["codes"],
+                        offs_mx,
+                        bufs.get("scale_bias"),
                     )
                 mx.eval(sc_mx)  # guard: allow-eval
                 out[qi] = np.array(sc_mx, dtype=np.float32)
@@ -5978,6 +6346,10 @@ def write_vpack_v3(
     elif eff_codec == "pq4d_c16":
         assert cidx.codebook_f32 is not None
         sections.append(("codebook_f32", np.ascontiguousarray(cidx.codebook_f32, dtype=np.float32).tobytes()))
+        if cidx.scale_bias_f16 is not None:
+            sections.append(
+                ("scale_bias_f16", np.ascontiguousarray(cidx.scale_bias_f16, dtype=np.float16).tobytes())
+            )
     else:
         assert cidx.scale_bias_f16 is not None
         sections.append(
@@ -6349,6 +6721,8 @@ def open_vpack_v3(
             code_words = dim // 32
             off_codes = _checked_section("codes_u32", n_vecs * code_words * 4, align=4)
             off_cb = _checked_section("codebook_f32", 16 * 4 * 4, align=4)
+            if "scale_bias_f16" in secs:
+                off_sb = _checked_section("scale_bias_f16", n_vecs * 2 * 2, align=2)
         elif codec == "l5_r4":
             code_words = l5_r4_words_per_vec(dim)
             off_codes = _checked_section("codes_u32", n_vecs * code_words * 4, align=4)

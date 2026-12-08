@@ -61,7 +61,7 @@ _VPACK_MAGIC = b"RFVP0001"
 _VPACK_SCHEMA_VERSION = "2"
 _VPACK_V3_SCHEMA_VERSION = "3"
 _VPACK_V2_MODES: frozenset[str] = frozenset({"binary_i8", "ivf_i8", "flat_f16"})
-_VPACK_V3_CODECS: frozenset[str] = frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b"})
+_VPACK_V3_CODECS: frozenset[str] = frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"})
 _MISSING_VIDX = 0xFFFFFFFF
 
 
@@ -577,7 +577,7 @@ class CompactRetrievalSemanticIndex:
         codecs (`schemaVersion == "3"`) directly without copying vectors or building Python
         ``rid`` dictionaries at open time:
           * v2 ``binary_i8`` / ``ivf_i8`` / ``flat_f16`` -> ``CompactRetrievalIndex.from_prequantized``
-          * v3 ``gw1b_fwht`` / ``pq4d_c16`` / ``e8_2b`` -> ``CompressedVPackIndex`` (zero-copy mmap
+          * v3 ``gw1b_fwht`` / ``pq4d_c16`` / ``e8_2b`` / ``l5_r4`` -> ``CompressedVPackIndex`` (zero-copy mmap
             with optional inline or sidecar FP16 rerank store; Dense + ragged ``MaxSim``)
         """
         eff_rerank_top_r = (

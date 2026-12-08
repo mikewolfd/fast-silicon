@@ -231,6 +231,7 @@ def test_vpack_v3_dense_roundtrip_zero_copy_and_metal_cpu_parity(
                     assert cidx.norms_f16 is not None and np.shares_memory(cidx.norms_f16, mm_u8)
                 elif codec == "pq4d_c16":
                     assert cidx.codebook_f32 is not None and np.shares_memory(cidx.codebook_f32, mm_u8)
+                    assert cidx.scale_bias_f16 is not None and np.shares_memory(cidx.scale_bias_f16, mm_u8)
                 else:
                     assert cidx.scale_bias_f16 is not None and np.shares_memory(cidx.scale_bias_f16, mm_u8)
                 if not use_sidecar:
@@ -1502,6 +1503,173 @@ def test_vpack_v3_vector_space_header_corruption_and_zero_fd_leak(
     if fds_before is not None:
         fds_after = len(list(fd_dir.iterdir()))
         assert fds_after <= fds_before
+
+
+def test_vpack_v3_unbiased_rabitq_pq4d_and_e8_compat_calibration_and_parity(tmp_path: Path) -> None:
+    """Verify `fs-nwnd`: unbiased RaBitQ scaling for `e8_2b` (+0 B) & `pq4d_c16` (+4 B) + legacy `.vpack v3` compat."""
+    from fast_shared.vpack_compressed import (  # noqa: PLC0415
+        dequantize_e8_2b,
+        e8_2b_score_dense_cpu,
+        encode_e8_2b,
+        fit_and_encode_pq4d_c16,
+        pq4d_c16_score_dense_cpu,
+        prepare_queries_cpu,
+        unpack_nibbles_u32,
+    )
+
+    dim = 384
+    docs, queries = _make_anisotropic_dense(512, dim, n_queries=32, seed=20261210)
+    exact_gt = (queries @ docs.T).astype(np.float32)
+
+    # 1. `e8_2b` (+0 B): unbiased scale_bias_f16 cuts dot-product RMSE >= 2.5x vs legacy MMSE bias
+    idx_e8 = CompressedVPackIndex.build(docs, codec="e8_2b", include_rerank_fp16=False, use_metal=False)
+    assert idx_e8.scale_bias_f16 is not None and idx_e8.scale_bias_f16.shape == (512, 2)
+    assert idx_e8.nbytes == dim * 4 + 512 * ((dim // 16) * 4 + 4)  # +0 B overhead
+    sc_e8_unb = idx_e8.score_dense(queries, use_metal=False)
+
+    d_c_rot = fwht128x2(docs - idx_e8.mu_f32[None, :], idx_e8._r1_f32, idx_e8._r2_f32)
+    q_rot, _, _, q_const = prepare_queries_cpu(queries, idx_e8.mu_f32, idx_e8._r1_f32, idx_e8._r2_f32)
+    d_hat_unb, bias_unb = dequantize_e8_2b(idx_e8.codes_u32, idx_e8.scale_bias_f16)
+    expected_exact_bias = (-0.5 * np.sum(d_c_rot * d_c_rot, axis=-1)).astype(np.float16).astype(np.float32)
+    assert float(np.max(np.abs(bias_unb - expected_exact_bias))) <= 1e-4
+
+    # Compare against legacy MMSE `(s_opt, -0.5 * ||s_opt * y||^2)` on identical E8 codes
+    s_unb_f32 = np.maximum(idx_e8.scale_bias_f16[:, 0].astype(np.float32), 1e-12)
+    y_raw = d_hat_unb / s_unb_f32[:, None]
+    y_n2 = np.sum(y_raw * y_raw, axis=-1)
+    s_opt = (np.sum(d_c_rot * y_raw, axis=-1) / np.maximum(y_n2, 1e-12)).astype(np.float16)
+    b_old = (-0.5 * (s_opt.astype(np.float32) ** 2) * y_n2).astype(np.float16)
+    sc_e8_legacy = e8_2b_score_dense_cpu(q_rot, q_const, idx_e8.codes_u32, np.stack([s_opt, b_old], axis=-1))
+
+    rmse_e8_unb = float(np.sqrt(np.mean((sc_e8_unb - exact_gt) ** 2)))
+    rmse_e8_leg = float(np.sqrt(np.mean((sc_e8_legacy - exact_gt) ** 2)))
+    assert rmse_e8_leg / max(rmse_e8_unb, 1e-12) >= 2.5, (
+        f"Expected >= 2.5x RMSE cut on unbiased e8_2b, got {rmse_e8_leg:.5f} -> {rmse_e8_unb:.5f}"
+    )
+
+    # 2. `pq4d_c16` (+4 B): fit_and_encode 2-tuple compat + 3-tuple unbiased scale_bias_f16
+    cb2, codes2 = fit_and_encode_pq4d_c16(d_c_rot, iters=8, seed=77, use_metal=False)
+    cb3, codes3, sb3 = fit_and_encode_pq4d_c16(
+        d_c_rot, iters=8, seed=77, use_metal=False, return_scale_bias=True
+    )
+    np.testing.assert_array_equal(cb2, cb3)
+    np.testing.assert_array_equal(codes2, codes3)
+    assert sb3.shape == (512, 2) and sb3.dtype == np.float16 and np.all(np.isfinite(sb3))
+
+    idx_pq = CompressedVPackIndex.build(
+        docs, codec="pq4d_c16", include_rerank_fp16=False, pq_iters=8, use_metal=False
+    )
+    assert idx_pq.codebook_f32 is not None and idx_pq.scale_bias_f16 is not None
+    assert idx_pq.scale_bias_f16.shape == (512, 2)
+    assert idx_pq.nbytes == dim * 4 + 16 * 4 * 4 + 512 * ((dim // 32) * 4 + 4)
+
+    sc_pq_unb = idx_pq.score_dense(queries, use_metal=False)
+    sc_pq_leg = pq4d_c16_score_dense_cpu(q_rot, q_const, idx_pq.codebook_f32, idx_pq.codes_u32, None)
+    rmse_pq_unb = float(np.sqrt(np.mean((sc_pq_unb - exact_gt) ** 2)))
+    rmse_pq_leg = float(np.sqrt(np.mean((sc_pq_leg - exact_gt) ** 2)))
+    assert rmse_pq_leg / max(rmse_pq_unb, 1e-12) >= 2.5, (
+        f"Expected >= 2.5x RMSE cut on unbiased pq4d_c16, got {rmse_pq_leg:.5f} -> {rmse_pq_unb:.5f}"
+    )
+
+    # Exact mathematical identity: unbiased score == q_const + b_d + s_d * <q_rot, d_hat>
+    d_hat_pq = idx_pq.codebook_f32[unpack_nibbles_u32(idx_pq.codes_u32)].reshape(512, dim)
+    ref_pq_unb = (
+        q_const[:, None]
+        + idx_pq.scale_bias_f16[:, 1].astype(np.float32)[None, :]
+        + (q_rot @ d_hat_pq.T) * idx_pq.scale_bias_f16[:, 0].astype(np.float32)[None, :]
+    ).astype(np.float32)
+    assert float(np.max(np.abs(sc_pq_unb - ref_pq_unb))) <= 1e-5
+
+    # 3. Strict backward compatibility: legacy `.vpack v3` `pq4d_c16` file WITHOUT `scale_bias_f16`
+    pq_vp = tmp_path / "pq4d_unbiased.vpack"
+    write_vpack_v3(pq_vp, idx_pq, [[i] for i in range(512)], include_rerank_fp16=False)
+    with open_vpack_v3(pq_vp) as h_new:
+        assert "scale_bias_f16" in h_new.header["sections"]
+        assert h_new.index.scale_bias_f16 is not None
+        np.testing.assert_allclose(h_new.index.score_dense(queries, use_metal=False), sc_pq_unb, atol=1e-6)
+
+    legacy_pq_vp = tmp_path / "pq4d_legacy_no_sb.vpack"
+    legacy_pq_vp.write_bytes(
+        _rewrite_v3_header(pq_vp.read_bytes(), lambda h: h["sections"].pop("scale_bias_f16", None))
+    )
+    with open_vpack_v3(legacy_pq_vp) as h_leg:
+        assert "scale_bias_f16" not in h_leg.header["sections"]
+        assert h_leg.index.scale_bias_f16 is None
+        sc_leg_cpu = h_leg.index.score_dense(queries, use_metal=False)
+        np.testing.assert_allclose(sc_leg_cpu, sc_pq_leg, atol=1e-6)
+        if metal_available():
+            # Verify BOTH Q=1 and Q-tiled Metal paths preserve legacy unscaled scoring
+            for q_sub in (queries[:1], queries[:9]):
+                sc_leg_m = h_leg.index.score_dense(q_sub, use_metal=True)
+                sc_leg_c = h_leg.index.score_dense(q_sub, use_metal=False)
+                assert float(np.max(np.abs(sc_leg_m - sc_leg_c))) <= PARITY_TOL
+
+    # 4. Adversarial zero-vector & odd-N boundaries (`N=0, 1, 133`) for both `e8_2b` and `pq4d_c16`
+    rng = np.random.default_rng(20261211)
+    for n_adv in (0, 1, 133):
+        x_adv = rng.standard_normal((n_adv, dim)).astype(np.float32) * np.float32(0.2)
+        if n_adv > 0:
+            x_adv[0] = 0.0
+        c_e8, sb_e8 = encode_e8_2b(x_adv, use_metal=False)
+        assert c_e8.shape == (n_adv, dim // 16) and sb_e8.shape == (n_adv, 2)
+        assert np.all(np.isfinite(sb_e8))
+        if n_adv > 0:
+            assert float(sb_e8[0, 0]) == 0.0 and float(sb_e8[0, 1]) == 0.0
+
+        cb_p, c_p, sb_p = fit_and_encode_pq4d_c16(x_adv, iters=4, use_metal=False, return_scale_bias=True)
+        assert cb_p.shape == (16, 4) and c_p.shape == (n_adv, dim // 32) and sb_p.shape == (n_adv, 2)
+        assert np.all(np.isfinite(sb_p))
+        if n_adv > 0:
+            assert float(sb_p[0, 0]) == 0.0 and float(sb_p[0, 1]) == 0.0
+
+        sc_p = pq4d_c16_score_dense_cpu(q_rot[:3], q_const[:3], cb_p, c_p, sb_p)
+        assert sc_p.shape == (3, n_adv) and np.all(np.isfinite(sc_p))
+
+    if metal_available():
+        # Verify MLX vs NumPy encoder & Dense/Q-tiled/MaxSim Metal parity for unbiased `e8_2b` & `pq4d_c16`
+        c_e8_c, sb_e8_c = encode_e8_2b(d_c_rot, use_metal=False)
+        c_e8_m, sb_e8_m = encode_e8_2b(d_c_rot, use_metal=True)
+        assert float(np.max(np.abs(sb_e8_m.astype(np.float32) - sb_e8_c.astype(np.float32)))) <= 5e-3
+
+        idx_pq_m = CompressedVPackIndex.build(
+            docs, codec="pq4d_c16", include_rerank_fp16=False, pq_iters=8, use_metal=True
+        )
+        assert idx_pq_m.scale_bias_f16 is not None and np.all(np.isfinite(idx_pq_m.scale_bias_f16))
+        for q_sub in (queries[:1], queries[:17]):
+            sc_m = idx_pq_m.score_dense(q_sub, use_metal=True)
+            sc_c = idx_pq_m.score_dense(q_sub, use_metal=False)
+            assert float(np.max(np.abs(sc_m - sc_c))) <= PARITY_TOL
+
+        offs = np.array([0, 0, 8, 20, 64, 128, 256, 512], dtype=np.int32)
+        idx_pq_ms = CompressedVPackIndex(
+            codec="pq4d_c16",
+            dim=dim,
+            fwht_seed=idx_pq.fwht_seed,
+            mu_f32=idx_pq.mu_f32,
+            codes_u32=idx_pq.codes_u32,
+            codebook_f32=idx_pq.codebook_f32,
+            scale_bias_f16=idx_pq.scale_bias_f16,
+            doc_offsets_i32=offs,
+        )
+        ms_c = idx_pq_ms.score_maxsim(queries[:17], use_metal=False)
+        ms_m = idx_pq_ms.score_maxsim(queries[:17], use_metal=True)
+        assert ms_c[0] <= -1e29 and ms_m[0] <= -1e29
+        assert float(np.max(np.abs(ms_m[1:] - ms_c[1:]))) <= PARITY_TOL
+        # Legacy MaxSim (scale_bias_f16=None) Metal vs CPU parity
+        idx_pq_ms_leg = CompressedVPackIndex(
+            codec="pq4d_c16",
+            dim=dim,
+            fwht_seed=idx_pq.fwht_seed,
+            mu_f32=idx_pq.mu_f32,
+            codes_u32=idx_pq.codes_u32,
+            codebook_f32=idx_pq.codebook_f32,
+            scale_bias_f16=None,
+            doc_offsets_i32=offs,
+        )
+        ms_leg_c = idx_pq_ms_leg.score_maxsim(queries[:17], use_metal=False)
+        ms_leg_m = idx_pq_ms_leg.score_maxsim(queries[:17], use_metal=True)
+        assert float(np.max(np.abs(ms_leg_m[1:] - ms_leg_c[1:]))) <= PARITY_TOL
+
 
 
 
