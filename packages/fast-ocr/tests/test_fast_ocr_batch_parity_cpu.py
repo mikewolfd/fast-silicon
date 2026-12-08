@@ -90,23 +90,29 @@ def _make_unified_ledger_html() -> str:
 def test_resolve_ovis_gdn_state_mode_compact_fp32_and_overrides_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("FAST_QWEN3_GDN_STATE_MODE", raising=False)
 
-    # Compact OCR VLMs (H <= 1536) stay in exact fp32 through B=8 to prevent int8_blk32 logit drift.
-    assert resolve_ovis_gdn_state_mode("auto", batch_size=1, hidden_size=1024) == "fp32"
-    assert resolve_ovis_gdn_state_mode("auto", batch_size=4, hidden_size=1024) == "fp32"
-    assert resolve_ovis_gdn_state_mode("auto", batch_size=8, hidden_size=1024) == "fp32"
-    assert resolve_ovis_gdn_state_mode(None, batch_size=8, hidden_size=1536) == "fp32"
+    # Compact OCR VLMs (H <= 1536) stay in exact fp32 through B=8 on all hosts (<=28 GB and >=36 GB).
+    for host_gb in (24.0, 48.0):
+        assert resolve_ovis_gdn_state_mode("auto", batch_size=1, hidden_size=1024, host_gb=host_gb) == "fp32"
+        assert resolve_ovis_gdn_state_mode("auto", batch_size=4, hidden_size=1024, host_gb=host_gb) == "fp32"
+        assert resolve_ovis_gdn_state_mode("auto", batch_size=8, hidden_size=1024, host_gb=host_gb) == "fp32"
+        assert resolve_ovis_gdn_state_mode(None, batch_size=8, hidden_size=1536, host_gb=host_gb) == "fp32"
 
-    # Compact VLM at B > 8 (e.g. B=16 FinTabNet fast path) or larger 4B/9B models keep "auto".
-    assert resolve_ovis_gdn_state_mode("auto", batch_size=16, hidden_size=1024) == "auto"
-    assert resolve_ovis_gdn_state_mode("auto", batch_size=4, hidden_size=2560) == "auto"
-    assert resolve_ovis_gdn_state_mode("auto", batch_size=8, hidden_size=4096) == "auto"
+    # On >= 36 GB UMA, compact VLMs keep exact fp32 through B=32 (304-608 MiB fits comfortably); B > 32 defers to auto (int8_ef4).
+    assert resolve_ovis_gdn_state_mode("auto", batch_size=16, hidden_size=1024, host_gb=48.0) == "fp32"
+    assert resolve_ovis_gdn_state_mode("auto", batch_size=32, hidden_size=1024, host_gb=48.0) == "fp32"
+    assert resolve_ovis_gdn_state_mode("auto", batch_size=64, hidden_size=1024, host_gb=48.0) == "auto"
+
+    # On < 36 GB (e.g. 24 GB Base M5), B > 8 compact VLMs and larger 4B/9B models defer to "auto" -> int8_ef4 (never int8_blk32).
+    assert resolve_ovis_gdn_state_mode("auto", batch_size=16, hidden_size=1024, host_gb=24.0) == "auto"
+    assert resolve_ovis_gdn_state_mode("auto", batch_size=32, hidden_size=1024, host_gb=24.0) == "auto"
+    assert resolve_ovis_gdn_state_mode("auto", batch_size=4, hidden_size=2560, host_gb=24.0) == "auto"
+    assert resolve_ovis_gdn_state_mode("auto", batch_size=8, hidden_size=4096, host_gb=48.0) == "auto"
 
     # Explicit caller overrides are always preserved verbatim.
     assert resolve_ovis_gdn_state_mode("int8", batch_size=4, hidden_size=1024) == "int8"
     assert resolve_ovis_gdn_state_mode("int8_blk32", batch_size=4, hidden_size=1024) == "int8_blk32"
     assert resolve_ovis_gdn_state_mode("bf16", batch_size=4, hidden_size=1024) == "bf16"
     assert resolve_ovis_gdn_state_mode("fp32", batch_size=16, hidden_size=2560) == "fp32"
-    # Opt-in int8_ef4 passes through for the compact VLM; the KV resolver never sees the GDN mode.
     assert resolve_ovis_gdn_state_mode("int8_ef4", batch_size=1, hidden_size=1024) == "int8_ef4"
     assert resolve_gdn_state_mode("int8_ef4", batch_size=1, head_k_dim=128) == "int8_ef4"
 
@@ -118,10 +124,12 @@ def test_resolve_ovis_gdn_state_mode_compact_fp32_and_overrides_cpu(monkeypatch:
     monkeypatch.setenv("FAST_QWEN3_GDN_STATE_MODE", "auto")
     assert resolve_ovis_gdn_state_mode("auto", batch_size=4, hidden_size=1024) == "fp32"
 
-    # Core fast-qwen3 resolve_gdn_state_mode defaults for 4B/9B text models remain untouched.
+    # Downstream resolve_gdn_state_mode never silently drops to int8_blk32 (`fs-qwk2`).
     monkeypatch.delenv("FAST_QWEN3_GDN_STATE_MODE", raising=False)
     assert resolve_gdn_state_mode("auto", batch_size=1, head_k_dim=128, host_gb=24.0) == "fp32"
-    assert resolve_gdn_state_mode("auto", batch_size=4, head_k_dim=128, host_gb=24.0) in ("int8_blk32", "fp32")
+    assert resolve_gdn_state_mode("auto", batch_size=4, head_k_dim=128, host_gb=24.0) in ("int8_ef4", "fp32")
+    assert resolve_gdn_state_mode("auto", batch_size=16, head_k_dim=128, host_gb=24.0) in ("int8_ef4", "fp32")
+    assert resolve_gdn_state_mode("auto", batch_size=16, head_k_dim=128, host_gb=48.0) in ("int8_ef4", "fp32")
 
 
 def test_detect_vertical_split_tables_tp_and_zero_fp_controls_cpu() -> None:

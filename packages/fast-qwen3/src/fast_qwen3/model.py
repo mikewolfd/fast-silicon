@@ -873,9 +873,9 @@ def snapshot_hybrid_cache(
     prefix_tokens: Sequence[int],
     cache: Sequence[DeltaSlotCache | GrowingKVCache],
     *,
-    compress_gdn_int8: bool = True,
+    compress_gdn_int8: bool = False,
 ) -> HybridPrefixSnapshot:
-    """Snapshot a `B=1` hybrid cache with `4x` block-32 `INT8` GDN recurrent-state compression."""
+    """Snapshot a `B=1` hybrid cache, keeping shared-prefix GDN states in exact `FP32` by default (opt-in `INT8`)."""
     saved: list[Any] = []
     for entry in cache:
         if isinstance(entry, DeltaSlotCache):
@@ -1002,8 +1002,31 @@ def restore_hybrid_cache(
                 resolve_gdn_state_mode(gdn_state_mode, batch_size=b, head_k_dim=dk_i), layer_idx
             )
             c_b = mx.repeat(conv, b, axis=0) if (conv is not None and b > 1) else conv
-            r_b = mx.repeat(rec1, b, axis=0) if b > 1 else rec1
-            restored.append(DeltaSlotCache(conv_state=c_b, rec_state=r_b, state_mode=eff_mode))
+            if eff_mode in GDN_BLK32_STATE_MODES and dk_i >= 32 and (dk_i % 32 == 0):
+                if eff_mode == "int8_ef4":
+                    q_c, q_s, q_ef = quantize_gdn_state_ef4(rec1)
+                    codes_b = mx.repeat(q_c, b, axis=0) if b > 1 else q_c
+                    scales_b = mx.repeat(q_s, b, axis=0) if b > 1 else q_s
+                    ef_b = mx.repeat(q_ef, b, axis=0) if b > 1 else q_ef
+                else:
+                    q_c, q_s = quantize_gdn_state_blk32(rec1)
+                    codes_b = mx.repeat(q_c, b, axis=0) if b > 1 else q_c
+                    scales_b = mx.repeat(q_s, b, axis=0) if b > 1 else q_s
+                    ef_b = None
+                restored.append(
+                    DeltaSlotCache(
+                        conv_state=c_b,
+                        state_mode=eff_mode,
+                        rec_codes=codes_b,
+                        rec_scales=scales_b,
+                        rec_ef=ef_b,
+                    )
+                )
+            else:
+                target_dt = mx.bfloat16 if eff_mode == "bf16" else rec1.dtype
+                r1 = rec1 if rec1.dtype == target_dt else rec1.astype(target_dt)
+                r_b = mx.repeat(r1, b, axis=0) if b > 1 else r1
+                restored.append(DeltaSlotCache(conv_state=c_b, rec_state=r_b, state_mode=eff_mode))
         elif kind == "kv_qwin":
             _, src_mode, off, pl = item
             target_mode = normalize_kv_mode(kv_i8)

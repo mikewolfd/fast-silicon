@@ -67,6 +67,109 @@ def test_resolve_gdn_state_mode_reads_only_selected_env_var(monkeypatch: pytest.
     assert resolve_gdn_state_mode(**opts) == "fp32"
 
 
+def test_apple10_gdn_use_kernel_false_guard_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On Apple10 GPU when `N = B * Hv > 32`, `use_kernel=False` forces Metal if capable or fails closed."""
+    from types import SimpleNamespace
+
+    import fast_shared.gdn_kernels as gk
+
+    # 1. Helper decision table under mocked Apple10 GPU
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(mx, "default_device", lambda: SimpleNamespace(type=mx.DeviceType.gpu))
+
+    # N > 32 on Apple10 GPU + use_kernel=False + Metal-capable -> forces fused Metal kernel
+    assert (
+        gk._resolve_gdn_use_metal_kernel(
+            b_sz=2, hv=32, use_kernel=False, metal_capable=True, apple10_nax=True
+        )
+        is True
+    )
+    assert (
+        gk._resolve_gdn_use_metal_kernel(
+            b_sz=16, hv=4, use_kernel=False, metal_capable=True, apple10_nax=True
+        )
+        is True
+    )
+    # N > 32 on Apple10 GPU + not Metal-capable -> fails closed (no silent 6.16e-3 drift)
+    with pytest.raises(RuntimeError, match="Apple10 GPU pure-MLX GDN fallback is blocked"):
+        gk._resolve_gdn_use_metal_kernel(
+            b_sz=2, hv=32, use_kernel=False, metal_capable=False, apple10_nax=True
+        )
+    with pytest.raises(RuntimeError, match="Apple10 GPU pure-MLX GDN fallback is blocked"):
+        gk._resolve_gdn_use_metal_kernel(
+            b_sz=16, hv=32, use_kernel=True, metal_capable=False, apple10_nax=True
+        )
+    # N <= 32 on Apple10 GPU + use_kernel=False -> still permits fallback
+    assert (
+        gk._resolve_gdn_use_metal_kernel(
+            b_sz=1, hv=32, use_kernel=False, metal_capable=True, apple10_nax=True
+        )
+        is False
+    )
+    # Apple9 GPU (apple10_nax=False) + N > 32 + use_kernel=False -> permits fallback
+    assert (
+        gk._resolve_gdn_use_metal_kernel(
+            b_sz=16, hv=32, use_kernel=False, metal_capable=True, apple10_nax=False
+        )
+        is False
+    )
+
+    # 2. End-to-end dispatcher checks on mocked Apple10 GPU (no real GPU launch needed)
+    b_sz, t_len, hk, hv, dk_bad, dv = 2, 2, 16, 32, 48, 32
+    q_bad = mx.zeros((b_sz, t_len, hk, dk_bad), dtype=mx.bfloat16)
+    k_bad = mx.zeros((b_sz, t_len, hk, dk_bad), dtype=mx.bfloat16)
+    v_bad = mx.zeros((b_sz, t_len, hv, dv), dtype=mx.bfloat16)
+    g_bad = mx.ones((b_sz, t_len, hv), dtype=mx.float32)
+    beta_bad = mx.zeros((b_sz, t_len, hv), dtype=mx.bfloat16)
+    with pytest.raises(RuntimeError, match="Apple10 GPU pure-MLX GDN fallback is blocked"):
+        gk.gdn_delta_update(
+            q_bad, k_bad, v_bad, g_bad, beta_bad, None, state_mode="fp32", use_kernel=False, apple10_nax=True
+        )
+    with pytest.raises(RuntimeError, match="Apple10 GPU pure-MLX GDN fallback is blocked"):
+        gk.gdn_delta_update_slot_indexed(
+            q_bad,
+            k_bad,
+            v_bad,
+            g_bad,
+            beta_bad,
+            mx.array([0, 1], dtype=mx.int32),
+            state_pool=mx.zeros((2, hv, dv, dk_bad), dtype=mx.float32),
+            state_mode="fp32",
+            use_kernel=False,
+            apple10_nax=True,
+        )
+
+    # 3. On Metal-capable dk=64, use_kernel=False with N > 32 on Apple10 forces the Metal kernel (never calls fallback)
+    kern_hits: list[str] = []
+
+    def _fake_kern(**kwargs):
+        kern_hits.append("called")
+        shapes = kwargs["output_shapes"]
+        dtypes = kwargs["output_dtypes"]
+        return [mx.zeros(sh, dtype=dt) for sh, dt in zip(shapes, dtypes)]
+
+    def _forbid_fallback(*_a, **_kw):
+        raise AssertionError("gated_delta_update_fallback must NOT run on Apple10 GPU for N > 32")
+
+    monkeypatch.setitem(gk._GDN_DECODE_SHARED, (False, "dense"), _fake_kern)
+    monkeypatch.setattr(gk, "gated_delta_update_fallback", _forbid_fallback)
+    q_ok = mx.zeros((2, 2, 16, 64), dtype=mx.bfloat16)
+    k_ok = mx.zeros((2, 2, 16, 64), dtype=mx.bfloat16)
+    v_ok = mx.zeros((2, 2, 32, 32), dtype=mx.bfloat16)
+    gk.gdn_delta_update(
+        q_ok, k_ok, v_ok, g_bad, beta_bad, None, state_mode="fp32", use_kernel=False, apple10_nax=True
+    )
+    assert kern_hits == ["called"]
+
+    # 4. On explicit CPU device, use_kernel=False with N > 32 works without raising
+    monkeypatch.undo()
+    y_cpu, s_cpu = gk.gdn_delta_update(
+        q_ok, k_ok, v_ok, g_bad, beta_bad, None, state_mode="fp32", use_kernel=False, apple10_nax=True
+    )
+    mx.eval(y_cpu, s_cpu)
+    assert y_cpu.shape == (2, 2, 32, 32)
+
+
 class _Tokenizer:
     pieces = (b"}", b" ", b"  ", b'"', b"\\")
     vocab_size = len(pieces)

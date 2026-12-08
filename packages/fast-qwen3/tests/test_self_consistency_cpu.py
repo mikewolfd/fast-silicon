@@ -306,3 +306,205 @@ def test_generate_self_consistent_empty_prompts_stats_cpu() -> None:
     assert res.stats["escalated_prompts"] == 0
     assert res.stats["total_samples"] == 0
 
+
+def test_select_tokens_from_hidden_mixed_grammar_slices_host_copy_b32_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `fs-1tuc`: mixed grammar + unconstrained `B=32` batch copies ONLY constrained rows to host, preserving bit-exact outputs."""
+    import fast_qwen3.engine as fq_eng
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        b_sz = 32
+        vocab = 300
+        rng_logits = np.random.default_rng(2026)
+        mat = rng_logits.normal(-4.0, 1.0, (b_sz, vocab)).astype(np.float32)
+        # Peak each row so top-128 captures > 0.9999 mass (zero tail fallback on unconstrained rows)
+        for r in range(b_sz):
+            t1 = (r * 7 + 5) % vocab
+            t2 = (r * 7 + 11) % vocab
+            mat[r, t1] = 8.0
+            mat[r, t2] = 7.4
+
+        class _StubModel:
+            vocab_remap = None
+            has_full_vocab_fallback = False
+
+            def project_logits(self, h_3d: mx.array) -> mx.array:
+                # Encode row index in h_3d[:, 0, 0] so subsetting preserves exact row logits
+                idx = np.asarray(h_3d[:, 0, 0]).astype(np.int64)
+                return mx.array(mat[idx, None, :], dtype=mx.float32)
+
+        class _StubTok:
+            stop_token_ids = frozenset({2})
+
+        class _AllowSubsetMatcher:
+            def __init__(self, allowed: set[int]) -> None:
+                self.allowed = set(allowed)
+
+            def validate_tokens(self, toks: list[int]) -> bool:
+                return all(int(t) in self.allowed for t in toks)
+
+        class _StubGram:
+            def pick_valid_token(
+                self,
+                matcher: _AllowSubsetMatcher,
+                logits_1d: np.ndarray,
+                _argmax_idx: int,
+                *,
+                temperature: float,
+                top_p: float,
+                rng: np.random.Generator | None,
+                **_kw: Any,
+            ) -> tuple[int, bool]:
+                masked = np.full_like(logits_1d, -1e9, dtype=np.float32)
+                for tid in matcher.allowed:
+                    masked[tid] = logits_1d[tid]
+                if float(temperature) <= 0.0:
+                    return int(np.argmax(masked)), True
+                shifted = (masked.astype(np.float64) - float(np.max(masked))) / float(temperature)
+                probs = np.exp(shifted)
+                probs /= probs.sum()
+                gen = rng if rng is not None else np.random.default_rng(0)
+                return int(gen.choice(len(masked), p=probs)), True
+
+        eng = object.__new__(FastQwen3Engine)
+        eng.model = _StubModel()  # type: ignore[assignment]
+        eng.tokenizer = _StubTok()  # type: ignore[assignment]
+        eng._new_to_old = np.arange(vocab, dtype=np.int64)
+
+        h_vals = np.zeros((b_sz, 8), dtype=np.float32)
+        h_vals[:, 0] = np.arange(b_sz, dtype=np.float32)
+        h = mx.array(h_vals, dtype=mx.float32)
+
+        # Only 2 of 32 slots (rows 3 and 19) have active grammars; rows 0..31 minus {3, 19} are unconstrained.
+        constrained_rows = {3, 19}
+        gram_stub = _StubGram()
+        matchers: list[Any | None] = [
+            _AllowSubsetMatcher({(r * 7 + 11) % vocab, (r * 7 + 13) % vocab}) if r in constrained_rows else None
+            for r in range(b_sz)
+        ]
+        grammars: list[Any | None] = [gram_stub if r in constrained_rows else None for r in range(b_sz)]
+
+        # Spy on np.asarray calls inside fast_qwen3.engine to verify host copy shapes
+        orig_asarray = np.asarray
+        full_vocab_copy_shapes: list[tuple[int, ...]] = []
+
+        def _spy_asarray(a: Any, *args: Any, **kwargs: Any) -> np.ndarray:
+            arr = orig_asarray(a, *args, **kwargs)
+            if arr.ndim == 2 and arr.shape[-1] == vocab:
+                full_vocab_copy_shapes.append(tuple(int(d) for d in arr.shape))
+            return arr
+
+        monkeypatch.setattr(fq_eng.np, "asarray", _spy_asarray)
+
+        # 1. Temperature > 0.0 mixed batch: ONLY [2, vocab] copied to host (NEVER [32, vocab]!)
+        picked, tel, fb = eng._select_tokens_from_hidden(
+            h,
+            list(range(b_sz)),
+            b_sz,
+            matchers=matchers,
+            grammars=grammars,
+            recent_tokens_by_row=[[] for _ in range(b_sz)],
+            rngs=[np.random.default_rng(100 + r) for r in range(b_sz)],
+            temperature=0.6,
+            top_p=0.95,
+            repeat_penalty=True,
+            collect_telemetry=False,
+        )
+        assert full_vocab_copy_shapes == [(2, vocab)], (
+            f"Expected strictly 1 host copy of shape (2, {vocab}), got {full_vocab_copy_shapes}"
+        )
+        assert fb == 2
+        assert all(tel[r] is None for r in range(b_sz))
+
+        # Verify bit-exact parity for ALL 32 rows (both constrained and unconstrained)!
+        for r in range(b_sz):
+            if r in constrained_rows:
+                ref_tok, _, _ = eng._select_next_token_with_meta(
+                    mat[r],
+                    full_hidden_1d=None,
+                    matcher=matchers[r],
+                    gram=grammars[r],
+                    recent_tokens=[],
+                    temperature=0.6,
+                    top_p=0.95,
+                    rng=np.random.default_rng(100 + r),
+                    repeat_penalty=True,
+                    collect_telemetry=False,
+                )
+                assert picked[r] == ref_tok, f"Constrained row {r} mismatch: {picked[r]} != {ref_tok}"
+            else:
+                ref_tok = _naive_ref_row(mat[r], eng._new_to_old, 0.6, 0.95, 100 + r)
+                assert picked[r] == ref_tok, f"Unconstrained row {r} mismatch: {picked[r]} != {ref_tok}"
+
+        # 2. Temperature == 0.0 mixed batch where row 3 argmax is valid and row 19 argmax is rejected:
+        #    ONLY row 19 (shape (1, vocab)) should copy to host!
+        matchers_greedy: list[Any | None] = [None] * b_sz
+        matchers_greedy[3] = _AllowSubsetMatcher({(3 * 7 + 5) % vocab})  # argmax IS valid
+        matchers_greedy[19] = _AllowSubsetMatcher({(19 * 7 + 11) % vocab})  # argmax rejected -> fallback
+        full_vocab_copy_shapes.clear()
+        picked_g, _, fb_g = eng._select_tokens_from_hidden(
+            h,
+            list(range(b_sz)),
+            b_sz,
+            matchers=matchers_greedy,
+            grammars=grammars,
+            recent_tokens_by_row=[[] for _ in range(b_sz)],
+            rngs=[None] * b_sz,
+            temperature=0.0,
+            top_p=1.0,
+            repeat_penalty=True,
+            collect_telemetry=False,
+        )
+        assert full_vocab_copy_shapes == [(1, vocab)], f"Expected only rejected row copy, got {full_vocab_copy_shapes}"
+        assert fb_g == 1
+        assert picked_g[3] == (3 * 7 + 5) % vocab
+        assert picked_g[19] == (19 * 7 + 11) % vocab
+        for r in range(b_sz):
+            if r not in constrained_rows:
+                assert picked_g[r] == (r * 7 + 5) % vocab
+
+        # 3. Tiny vocab (V=64 <= 128) mixed batch falls back gracefully with bit-exact outputs
+        vocab_small = 64
+        mat_s = mat[:4, :vocab_small].copy()
+        mat_s[:, :] = -5.0
+        for r in range(4):
+            mat_s[r, r + 2] = 6.0
+            mat_s[r, r + 10] = 5.5
+
+        class _SmallStubModel:
+            vocab_remap = None
+            has_full_vocab_fallback = False
+
+            def project_logits(self, h_3d: mx.array) -> mx.array:
+                idx = np.asarray(h_3d[:, 0, 0]).astype(np.int64)
+                return mx.array(mat_s[idx, None, :], dtype=mx.float32)
+
+        eng_s = object.__new__(FastQwen3Engine)
+        eng_s.model = _SmallStubModel()  # type: ignore[assignment]
+        eng_s.tokenizer = _StubTok()  # type: ignore[assignment]
+        eng_s._new_to_old = np.arange(vocab_small, dtype=np.int64)
+        m_s: list[Any | None] = [_AllowSubsetMatcher({10, 11}), None, None, None]
+        g_s: list[Any | None] = [gram_stub, None, None, None]
+        picked_s, _, fb_s = eng_s._select_tokens_from_hidden(
+            h[:4],
+            [0, 1, 2, 3],
+            4,
+            matchers=m_s,
+            grammars=g_s,
+            recent_tokens_by_row=[[], [], [], []],
+            rngs=[np.random.default_rng(200 + r) for r in range(4)],
+            temperature=0.6,
+            top_p=0.95,
+            repeat_penalty=True,
+            collect_telemetry=False,
+        )
+        assert fb_s == 1
+        assert picked_s[0] in (10, 11)
+        for r in (1, 2, 3):
+            assert picked_s[r] == _naive_ref_row(mat_s[r], eng_s._new_to_old, 0.6, 0.95, 200 + r)
+    finally:
+        mx.set_default_device(prev_dev)
+

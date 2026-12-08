@@ -3282,6 +3282,119 @@ def test_loop_breaker_decode_fn_spares_structural_motifs_and_catches_loops_cpu(
         mx.set_default_device(prev_dev)
 
 
+def test_forward_hidden_no_duplicate_eval_sync_on_quantized_kv_prefill_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `forward_hidden` avoids duplicate per-layer `mx.eval(h)` syncs (scratch capping lives in `QuantizedKVCache.attend`, `fs-iw0g`)."""
+    import fast_qwen3.model as q3_model_mod
+    from fast_qwen3.model import GrowingKVCache
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        cfg = Qwen3Config(
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=8,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=64,
+            vocab_size=320,
+            tie_word_embeddings=True,
+            full_attention_interval=4,
+            linear_num_value_heads=4,
+            linear_num_key_heads=2,
+            linear_key_head_dim=32,
+            linear_value_head_dim=32,
+            linear_conv_kernel_dim=4,
+            mtp_num_hidden_layers=0,
+        )
+        model = FastQwen3Model(cfg, _make_synthetic_qwen3_weights(cfg, seed=41, include_mtp=False))
+
+        orig_eval = mx.eval
+        hidden_evals: list[tuple[int, ...]] = []
+
+        def _spy_eval(*args: Any, **kwargs: Any) -> Any:
+            if len(args) == 1 and isinstance(args[0], mx.array) and args[0].ndim == 3:
+                hidden_evals.append(tuple(int(d) for d in args[0].shape))
+            return orig_eval(*args, **kwargs)
+
+        monkeypatch.setattr(q3_model_mod.mx, "eval", _spy_eval)
+
+        for kv_mode, b_sz, pre_len, s_len in (
+            ("bf16", 16, 256, 16),
+            ("q4_quarot", 16, 240, 16),
+            ("q8", 1, 4080, 16),
+            ("q4_quarot", 16, 256, 1),
+        ):
+            cache = model.make_cache(kv_step=pre_len + s_len + 16, kv_i8=kv_mode, gdn_state_mode="fp32", batch_size=b_sz)
+            for entry in cache:
+                if isinstance(entry, GrowingKVCache) and pre_len > 0:
+                    k0 = mx.zeros((b_sz, cfg.num_key_value_heads, pre_len, cfg.head_dim), dtype=mx.bfloat16)
+                    v0 = mx.zeros((b_sz, cfg.num_key_value_heads, pre_len, cfg.head_dim), dtype=mx.bfloat16)
+                    entry.update_and_fetch(k0, v0)
+            hidden_evals.clear()
+            h_out = model.forward_hidden(mx.ones((b_sz, s_len), dtype=mx.int32), cache)
+            orig_eval(h_out)
+            assert hidden_evals == [], f"Unexpected duplicate forward_hidden eval on {kv_mode}: {hidden_evals}"
+            assert h_out.shape == (b_sz, s_len, cfg.hidden_size)
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+def test_lookup_or_build_prefix_and_prefix_tree_gdn_precision_cpu(tmp_path: Path) -> None:
+    """Verify `fs-qwk2`: `_lookup_or_build_prefix` keeps FP32 `gdn_raw`, and `PrefixTree` stores L0 FP32 + L1+ `int8_ef4` restored to FP32."""
+    from fast_qwen3.model import DeltaSlotCache
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        tok = _make_tiny_byte_tokenizer(tmp_path)
+        cfg = _small_dense_cfg(vocab_size=tok.vocab_size, tie=True)
+        model = FastQwen3Model(cfg, _make_synthetic_qwen3_weights(cfg, seed=31, include_mtp=False))
+        eng = FastQwen3Engine(
+            model=model,
+            tokenizer=tok,
+            warmup=False,
+            prefix_cache_mb=32,
+            max_prefix_cache_entries=4,
+            kv_i8="bf16",
+        )
+        try:
+            # 320+ tokens so PrefixTree (chunk_tokens=256) publishes chunk 1 AND _lookup_or_build_prefix snapshots full prefix.
+            pfx_txt = "Shared statutory instruction prefix for batch files. " * 7
+            pfx_ids = tok.encode(pfx_txt, add_special_tokens=False)
+            assert len(pfx_ids) >= 300
+
+            snap = eng._lookup_or_build_prefix(pfx_ids, sightings=16)
+            gdn_kinds = [it[0] for it in snap.layer_states if str(it[0]).startswith("gdn_")]
+            assert gdn_kinds == ["gdn_raw", "gdn_raw", "gdn_raw"], f"Shared prefix was compressed: {gdn_kinds}"
+            for it in snap.layer_states:
+                if it[0] == "gdn_raw":
+                    assert it[2].dtype == mx.float32
+
+            # Verify PrefixTree stored Layer 0 as 2-tuple exact FP32 and Layers 1..2 as 4-tuple int8_ef4
+            assert eng.prefix_tree is not None and eng.prefix_tree.snapshot_count >= 1
+            m = eng.prefix_tree.match(pfx_ids, limit=len(pfx_ids) - 1, needs_snapshot=True)
+            assert m.snapshot is not None and len(m.snapshot) == 3
+            assert len(m.snapshot[0]) == 2 and m.snapshot[0][1].dtype == mx.float32
+            assert len(m.snapshot[1]) == 4 and m.snapshot[1][3].dtype == mx.uint16
+            assert len(m.snapshot[2]) == 4 and m.snapshot[2][3].dtype == mx.uint16
+
+            # Restoring from PrefixTree populates FP32 rec_state (never truncated to bfloat16)
+            c_restored, start_pos = eng._restore_from_tree_and_advance_chunks(
+                pfx_ids, kv_alloc=512, use_kvi8="bf16", limit=len(pfx_ids) - 1, sightings=16
+            )
+            assert start_pos >= 256
+            for e in c_restored:
+                if isinstance(e, DeltaSlotCache):
+                    assert e.rec_state is not None and e.rec_state.dtype == mx.float32
+        finally:
+            eng.close()
+    finally:
+        mx.set_default_device(prev_dev)
+
+
 
 
 

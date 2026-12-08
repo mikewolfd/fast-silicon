@@ -289,12 +289,14 @@ def resolve_ovis_gdn_state_mode(
     *,
     batch_size: int,
     hidden_size: int,
+    host_gb: float | None = None,
 ) -> str:
-    """Resolve GDN state mode for Ovis OCR, keeping compact VLMs (`H <= 1536`, `B <= 8`) in `fp32`.
+    """Resolve GDN state mode for Ovis OCR, keeping compact VLMs in `fp32` where RAM allows and `int8_ef4` otherwise.
 
     Preserves explicit caller overrides and non-`'auto'` `FAST_QWEN3_GDN_STATE_MODE` env overrides.
-    Compact OCR VLMs (`~19 MB/slot` FP32 GDN state) avoid `int8_blk32` prefill/decode quantization
-    drift (`+0.625` logit shift on dense tables) while leaving 4B/9B text-engine defaults untouched.
+    Compact OCR VLMs (`~19 MB/slot` FP32 GDN state) keep exact `fp32` through `B <= 8` on all hosts
+    and through `B <= 32` (`304-608 MiB`) on `>= 36 GB` UMA hosts; larger batches or larger models
+    defer to `'auto'` (`int8_ef4` with Layer-0 FP32 protected when quantized, never silent `int8_blk32`).
     """
     raw = "" if gdn_state_mode is None else str(gdn_state_mode).strip()
     if raw and raw.lower() != "auto":
@@ -302,8 +304,13 @@ def resolve_ovis_gdn_state_mode(
     env_raw = os.environ.get("FAST_QWEN3_GDN_STATE_MODE", "").strip()
     if env_raw and env_raw.lower() != "auto":
         return env_raw
-    if int(hidden_size) <= 1536 and max(1, int(batch_size)) <= 8:
-        return "fp32"
+    b = max(1, int(batch_size))
+    if int(hidden_size) <= 1536:
+        if b <= 8:
+            return "fp32"
+        eff_host_gb = host_phys_memory_gb() if host_gb is None else float(host_gb)
+        if eff_host_gb >= 36.0 and b <= 32:
+            return "fp32"
     return "auto"
 
 

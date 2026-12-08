@@ -1,9 +1,10 @@
 """Threadgroup-staged `GdnDecodeShared` Metal kernels (`FP32`/`BF16`/`INT8 block-32`/`INT8+EF4`) and pure-MLX fallback.
 
-`int8_ef4` is opt-in: block-32 `INT8` codes and `BF16` scales identical to `int8_blk32`, plus the quantization
-residual of each element stored as a signed 4-bit nibble in units of `scale / 14` (4 nibbles per `uint16`,
-`0.5 B/elem`, no extra scale arrays). The residual is added back (times `GDN_EF4_DECAY`) when the state is loaded,
-so the recurrence sees roughly 12-bit state. Layer 0 stays `fp32` (`gdn_layer_state_mode`).
+`int8_ef4` is the `auto` quantized default for `B >= 8` (`B >= 4` on `<= 28 GB` hosts): block-32 `INT8` codes and
+`BF16` scales identical to `int8_blk32`, plus the quantization residual of each element stored as a signed 4-bit nibble
+in units of `scale / 14` (4 nibbles per `uint16`, `0.5 B/elem`, no extra scale arrays). The residual is added back
+(times `GDN_EF4_DECAY`) when the state is loaded, so the recurrence sees roughly 12-bit state. Layer 0 stays `fp32`
+(`gdn_layer_state_mode`), avoiding the `-21 dB` `int8_blk32` precision cliff; plain `int8_blk32` remains opt-in only.
 """
 
 from __future__ import annotations
@@ -263,7 +264,9 @@ def resolve_gdn_state_mode(
         eff_host_gb = _host_phys_memory_gb() if host_gb is None else float(host_gb)
         b = int(batch_size)
         if metal_ok and blk32_ok and (b >= 8 or (eff_host_gb <= 28.0 and b >= 4)):
-            return "int8_blk32"
+            # Default quantized auto mode to `int8_ef4` (Layer-0 FP32 via `gdn_layer_state_mode`),
+            # preventing the `-21 dB` `int8_blk32` precision cliff on B >= 8 batches (`fs-qwk2`).
+            return "int8_ef4"
         # At B < 8 (< 4 on 24 GB), GDN state fits comfortably in SLC and native
         # `mx.fast.gated_delta_update` avoids Metal kernel dispatch overhead on PLD T<=5 steps.
         return "fp32"
@@ -1578,6 +1581,7 @@ def fused_gdn_pre_recurrence(
 
 
 _APPLE10_NAX_GDN_CACHE: bool | None = None
+_APPLE10_GDN_FALLBACK_MAX_N = 32
 
 
 def _host_is_apple10_nax() -> bool:
@@ -1593,6 +1597,36 @@ def _host_is_apple10_nax() -> bool:
         res = False
     _APPLE10_NAX_GDN_CACHE = res
     return res
+
+
+def _resolve_gdn_use_metal_kernel(
+    *,
+    b_sz: int,
+    hv: int,
+    use_kernel: bool,
+    metal_capable: bool,
+    apple10_nax: bool | None = None,
+    context: str = "gdn_delta_update",
+) -> bool:
+    """Guard Apple10 GPU pure-MLX GDN fallback when `N = B * Hv > 32` (`fs-qwk2`).
+
+    On Base M5 (`Apple10`), MLX GPU FP32 fallback drifts up to `~6.16e-3` for `N > 32` vs
+    `~1.19e-7` for the fused Metal `GdnDecodeShared` kernel. When running on Apple10 GPU
+    with `N > 32`, force the fused Metal kernel if eligible or fail closed instead of
+    silently taking the drifting GPU fallback.
+    """
+    if mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu:
+        is_nax = _host_is_apple10_nax() if apple10_nax is None else bool(apple10_nax)
+        n_rows = int(b_sz) * int(hv)
+        if is_nax and n_rows > _APPLE10_GDN_FALLBACK_MAX_N:
+            if metal_capable:
+                return True
+            raise RuntimeError(
+                f"{context}: Apple10 GPU pure-MLX GDN fallback is blocked for "
+                f"N=B*Hv={n_rows} > {_APPLE10_GDN_FALLBACK_MAX_N} (drifts ~6.16e-3 vs "
+                "1.19e-7 fused Metal); require fused Metal kernel (Dk % 32 == 0) or run on CPU."
+            )
+    return bool(use_kernel and metal_capable)
 
 
 def gdn_delta_update_slot_indexed(
@@ -1669,15 +1703,30 @@ def gdn_delta_update_slot_indexed(
         )
         return y_nat.astype(in_dtype), _state_for_mode(b_act, hv, dv, dk, st_nat, mode)
 
-    metal_ok = (
-        use_kernel
-        and mx.metal.is_available()
+    shape_metal_capable = (
+        mx.metal.is_available()
         and mx.default_device().type == mx.DeviceType.gpu
         and dk >= 32
         and (dk % 32) == 0
         and (hv % hk) == 0
         and g_f32.ndim == 3
     )
+    pools_ready = (
+        (codes_pool is not None and scales_pool is not None and (not ef4 or ef_pool is not None))
+        if blk32
+        else (state_pool is not None)
+    )
+    if use_kernel and shape_metal_capable:
+        metal_ok = True
+    else:
+        metal_ok = _resolve_gdn_use_metal_kernel(
+            b_sz=b_act,
+            hv=hv,
+            use_kernel=use_kernel,
+            metal_capable=bool(shape_metal_capable and pools_ready),
+            apple10_nax=is_nax,
+            context="gdn_delta_update_slot_indexed",
+        )
     if not metal_ok:
         orig_state = _slot_state()
         t_mask = None if v_lens is None else (mx.arange(t_len, dtype=mx.int32)[None, :] < v_lens[:, None])
@@ -1770,6 +1819,7 @@ def gdn_delta_update(
     state_mode: str = "fp32",
     use_kernel: bool = True,
     exact_order: bool = False,
+    apple10_nax: bool | None = None,
 ) -> tuple[mx.array, mx.array | tuple[mx.array, ...]]:
     """Run GatedDeltaNet recurrence via `GdnDecodeShared` (`FP32` `g`; `FP32`/`BF16`/block-32 state) or fallback."""
     mode = normalize_gdn_state_mode(state_mode)
@@ -1790,13 +1840,36 @@ def gdn_delta_update(
             b_sz, hv, dv, dk, state, mode
         )
 
-    metal_ok = (
-        use_kernel
-        and mx.metal.is_available()
-        and mx.default_device().type == mx.DeviceType.gpu
+    is_seg = mask is not None
+    ef4 = mode == "int8_ef4"
+    on_gpu = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
+    if on_gpu:
+        if mode in GDN_BLK32_STATE_MODES:
+            kern = _GDN_DECODE_SHARED[(is_seg, "i8_ef4" if ef4 else "i8")]
+        else:
+            kern = (
+                _gdn_exact_decode_kernel(is_seg)
+                if exact_order and dk == 128
+                else _GDN_DECODE_SHARED[(is_seg, "dense")]
+            )
+    else:
+        kern = None
+
+    metal_capable = (
+        on_gpu
         and dk >= 32
         and (dk % 32 == 0)
+        and (hv % hk == 0)
         and g_f32.ndim == 3
+        and kern is not None
+    )
+    metal_ok = _resolve_gdn_use_metal_kernel(
+        b_sz=b_sz,
+        hv=hv,
+        use_kernel=use_kernel,
+        metal_capable=metal_capable,
+        apple10_nax=apple10_nax,
+        context="gdn_delta_update",
     )
     if not metal_ok:
         return gated_delta_update_fallback(
@@ -1812,15 +1885,9 @@ def gdn_delta_update(
 
     tile_rows = _select_tile_rows(t_len, dk, in_dtype)
     t_arr = _get_t_len_arr(t_len)
-    is_seg = mask is not None
 
     if mode in GDN_BLK32_STATE_MODES:
-        ef4 = mode == "int8_ef4"
-        kern = _GDN_DECODE_SHARED[(is_seg, "i8_ef4" if ef4 else "i8")]
-        if kern is None:
-            return gated_delta_update_fallback(
-                q, k_in, v_in, g_f32, beta, state, mask, state_mode=mode
-            )
+        assert kern is not None
         state_in = _blk32_state(state, (b_sz, hv, dv, dk), ef4=ef4)
         inputs: list[Any] = [q, k_in, v_in, g_f32, beta, *state_in, t_arr]
         if is_seg and mask is not None:
@@ -1843,12 +1910,7 @@ def gdn_delta_update(
         )
         return outs[0], tuple(outs[1:])
 
-    kern = (_gdn_exact_decode_kernel(is_seg) if exact_order and dk == 128
-            else _GDN_DECODE_SHARED[(is_seg, "dense")])
-    if kern is None:
-        return gated_delta_update_fallback(
-            q, k_in, v_in, g_f32, beta, state, mask, state_mode=mode
-        )
+    assert kern is not None
     st_dt = mx.bfloat16 if mode == "bf16" else mx.float32
     if state is None:
         state_in = mx.zeros((b_sz, hv, dv, dk), dtype=st_dt)

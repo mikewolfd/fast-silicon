@@ -585,3 +585,89 @@ def test_rolling_auto_routing_slot_bounds(tmp_path: Path) -> None:
         assert path(False, hi) == "static"
     finally:
         eng.close()
+
+
+def test_rolling_restore_slot_from_q4_quarot_inverts_fwht64_b16_cpu(tmp_path: Path) -> None:
+    """Verify `fs-17jb`: `restore_slot_from_hybrid_cache` inverts `FWHT-64` on `q4_quarot` across `B=16` and `_resolve_kv_i8` has no blind `B>=32` trigger."""
+    from fast_shared.kv_quant import get_hadamard_bank
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        tok = _make_tiny_byte_tokenizer(tmp_path)
+        cfg = _small_dense_cfg(vocab_size=tok.vocab_size, tie=True)
+        w = _make_synthetic_qwen3_weights(cfg, seed=23)
+        model = FastQwen3Model(cfg, w, enable_fusion=True)
+
+        # 48 tokens exercises sink + sealed Q4_QuaRot + BF16 hot window inside QuantizedKVCache.
+        prefix_ids = [12 + (i * 5) % 180 for i in range(48)]
+        c_bf16 = model.make_cache(kv_step=64, kv_i8="bf16", gdn_state_mode="fp32", batch_size=1)
+        c_q4 = model.make_cache(kv_step=64, kv_i8="q4_quarot", gdn_state_mode="fp32", batch_size=1)
+        _ = model.forward_hidden(mx.array([prefix_ids], dtype=mx.int32), c_bf16)
+        _ = model.forward_hidden(mx.array([prefix_ids], dtype=mx.int32), c_q4)
+
+        kv_q4 = next(e for e in c_q4 if hasattr(e, "_qcache"))
+        kv_bf = next(e for e in c_bf16 if hasattr(e, "keys"))
+        assert kv_q4.use_quarot is True and kv_q4._qcache is not None
+        assert kv_q4.offset == 48 and kv_bf.offset == 48
+
+        # Expected unrotated (k_dq, v_dq) from manual inverse FWHT-64
+        k_rot, v_rot = kv_q4._qcache.fetch_dequantized(out_dtype=mx.bfloat16)
+        bank = get_hadamard_bank(int(k_rot.shape[-1]))
+        k_exp = bank.transform(k_rot, inverse=True)
+        v_exp = bank.transform(v_rot, inverse=True)
+        mx.eval(k_rot, v_rot, k_exp, v_exp, kv_bf.keys, kv_bf.values)
+
+        # Restore into all B=16 slots of RollingHybridCache
+        rc_q4 = RollingHybridCache(model, b_slots=16, cap=64, gdn_state_mode="fp32")
+        rc_bf = RollingHybridCache(model, b_slots=16, cap=64, gdn_state_mode="fp32")
+        for sid in range(16):
+            assert rc_q4.restore_slot_from_hybrid_cache(sid, c_q4) == 48
+            assert rc_bf.restore_slot_from_hybrid_cache(sid, c_bf16) == 48
+
+        rkv_q4 = next(e for e in rc_q4.layer_caches if isinstance(e, RollingKVCache))
+        rkv_bf = next(e for e in rc_bf.layer_caches if isinstance(e, RollingKVCache))
+        mx.eval(rkv_q4.k_buf, rkv_q4.v_buf, rkv_bf.k_buf, rkv_bf.v_buf)
+
+        k_exp_t = k_exp[0].transpose(1, 0, 2)  # [48, n_kv, hd]
+        v_exp_t = v_exp[0].transpose(1, 0, 2)
+        k_rot_t = k_rot[0].transpose(1, 0, 2)
+        for sid in range(16):
+            # Bit-exact match against inverse-FWHT reference
+            assert float(mx.max(mx.abs(rkv_q4.k_buf[sid, :48].astype(mx.float32) - k_exp_t.astype(mx.float32))).item()) == 0.0
+            assert float(mx.max(mx.abs(rkv_q4.v_buf[sid, :48].astype(mx.float32) - v_exp_t.astype(mx.float32))).item()) == 0.0
+            # Confirm un-inverted rotated basis would have differed drastically vs BF16 reference
+            diff_inv = float(mx.mean(mx.abs(rkv_q4.k_buf[sid, :48].astype(mx.float32) - rkv_bf.k_buf[sid, :48].astype(mx.float32))).item())
+            diff_rot = float(mx.mean(mx.abs(k_rot_t.astype(mx.float32) - rkv_bf.k_buf[sid, :48].astype(mx.float32))).item())
+            assert diff_inv < 0.2 * diff_rot, f"slot {sid}: inverted diff {diff_inv} not much smaller than rotated {diff_rot}"
+
+        # Decode one next token across all 16 slots and verify hidden parity vs BF16 rolling reference
+        next_toks = mx.array([[50 + sid] for sid in range(16)], dtype=mx.int32)
+        slots = list(range(16))
+        pos = [48] * 16
+        vlens = [49] * 16
+        h_q4 = forward_hidden_rolling(model, rc_q4, next_toks, slots, pos, vlens, max_valid=49)
+        h_bf = forward_hidden_rolling(model, rc_bf, next_toks, slots, pos, vlens, max_valid=49)
+        mx.eval(h_q4, h_bf)
+        a = np.asarray(h_q4[:, 0, :].astype(mx.float32))
+        b = np.asarray(h_bf[:, 0, :].astype(mx.float32))
+        cos_per_slot = np.sum(a * b, axis=-1) / (np.linalg.norm(a, axis=-1) * np.linalg.norm(b, axis=-1) + 1e-12)
+        assert float(np.min(cos_per_slot)) >= 0.999, f"min_cos={float(np.min(cos_per_slot)):.6f}"
+
+        # Guard check: _resolve_kv_i8 never blindly forces q4_quarot on B >= 32 at short/medium ctx
+        eng = FastQwen3Engine(model=model, tokenizer=tok, kv_i8="auto", warmup=False, prefix_cache_mb=0)
+        try:
+            for is_a10 in (False, True):
+                for is_low in (False, True):
+                    eng._is_apple10 = is_a10
+                    eng._is_low_ram = is_low
+                    assert eng._resolve_kv_i8(32, 512) == "bf16"
+                    assert eng._resolve_kv_i8(32, 2048) == "bf16"
+                    assert eng._resolve_kv_i8(32, 4096) == "bf16"
+                    # Pressure-only cutoff still triggers q4_quarot cleanly when B*ctx >= cutoff
+                    p_cut = 262_144 if is_low else 524_288
+                    assert eng._resolve_kv_i8(32, p_cut // 32) == "q4_quarot"
+        finally:
+            eng.close()
+    finally:
+        mx.set_default_device(prev_dev)

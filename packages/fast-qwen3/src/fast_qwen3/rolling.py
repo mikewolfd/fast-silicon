@@ -11,6 +11,7 @@ import mlx.core as mx
 import numpy as np
 
 from fast_shared.grammar import GrammarHelper, detect_catastrophic_token_loop
+from fast_shared.kv_quant import get_hadamard_bank
 
 from .gdn_kernels import (
     GDN_BLK32_STATE_MODES,
@@ -982,6 +983,10 @@ class RollingHybridCache:
                 if off > 0:
                     if src._qcache is not None:
                         k_dq, v_dq = src._qcache.fetch_dequantized(out_dtype=mx.bfloat16)
+                        if bool(getattr(src, "use_quarot", False) or getattr(src._qcache, "use_quarot", False)):
+                            bank = get_hadamard_bank(int(k_dq.shape[-1]))
+                            k_dq = bank.transform(k_dq, inverse=True)
+                            v_dq = bank.transform(v_dq, inverse=True)
                         dst.scatter_prefill(sid, k_dq, v_dq, start_pos=0)
                     elif src.keys is not None and src.values is not None:
                         dst.scatter_prefill(sid, src.keys[:, :, :off, :], src.values[:, :, :off, :], start_pos=0)

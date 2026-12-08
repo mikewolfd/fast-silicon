@@ -110,27 +110,30 @@ def test_resolve_gdn_state_mode_matrix_and_env_override(monkeypatch: pytest.Monk
     monkeypatch.delenv("FAST_QWEN3_GDN_STATE_MODE", raising=False)
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
 
-    # 48+ GB host: batch >= 8 -> int8_blk32, batch < 8 -> fp32
+    # 48+ GB host: batch >= 8 -> int8_ef4 (Layer-0 FP32 via gdn_layer_state_mode), batch < 8 -> fp32
     monkeypatch.setattr(gdn_kernels, "_host_phys_memory_gb", lambda: 48.0)
     assert resolve_gdn_state_mode("auto", batch_size=1, head_k_dim=128) == "fp32"
     assert resolve_gdn_state_mode("auto", batch_size=4, head_k_dim=128) == "fp32"
     assert resolve_gdn_state_mode("auto", batch_size=7, head_k_dim=128) == "fp32"
-    assert resolve_gdn_state_mode("auto", batch_size=8, head_k_dim=128) == "int8_blk32"
+    assert resolve_gdn_state_mode("auto", batch_size=8, head_k_dim=128) == "int8_ef4"
+    assert resolve_gdn_state_mode("auto", batch_size=16, head_k_dim=128) == "int8_ef4"
+    assert resolve_gdn_state_mode("auto", batch_size=32, head_k_dim=128) == "int8_ef4"
 
-    # <= 28 GB host (24 GB MacBook): batch >= 4 -> int8_blk32, batch < 4 -> fp32
+    # <= 28 GB host (24 GB MacBook): batch >= 4 -> int8_ef4, batch < 4 -> fp32 (never int8_blk32)
     monkeypatch.setattr(gdn_kernels, "_host_phys_memory_gb", lambda: 24.0)
     assert resolve_gdn_state_mode("auto", batch_size=1, head_k_dim=128) == "fp32"
     assert resolve_gdn_state_mode("auto", batch_size=3, head_k_dim=128) == "fp32"
-    assert resolve_gdn_state_mode("auto", batch_size=4, head_k_dim=128) == "int8_blk32"
-    assert resolve_gdn_state_mode("auto", batch_size=8, head_k_dim=128) == "int8_blk32"
+    assert resolve_gdn_state_mode("auto", batch_size=4, head_k_dim=128) == "int8_ef4"
+    assert resolve_gdn_state_mode("auto", batch_size=8, head_k_dim=128) == "int8_ef4"
+    assert resolve_gdn_state_mode("auto", batch_size=16, head_k_dim=128) == "int8_ef4"
 
-    # Non-32 head_k_dim cannot use int8_blk32 -> auto returns fp32, explicit int8_blk32 downgrades cleanly
+    # Non-32 head_k_dim cannot use block-32 modes -> auto returns fp32, explicit int8_blk32 downgrades cleanly
     assert resolve_gdn_state_mode("auto", batch_size=16, head_k_dim=48) == "fp32"
     assert resolve_gdn_state_mode("int8_blk32", batch_size=16, head_k_dim=48) == "bf16"
 
     # Default os.sysconf path executes without error when host_gb is omitted
     monkeypatch.setattr(os, "sysconf", lambda name: 16384 if name == "SC_PAGE_SIZE" else 1572864)
-    assert resolve_gdn_state_mode("auto", batch_size=4, head_k_dim=128) == "int8_blk32"
+    assert resolve_gdn_state_mode("auto", batch_size=4, head_k_dim=128) == "int8_ef4"
 
     # Metal unavailable -> auto falls back to fp32
     monkeypatch.setattr(mx.metal, "is_available", lambda: False)
@@ -357,7 +360,7 @@ def test_delta_slot_cache_int8_blk32_compact_and_zero_double_quant_roundtrip(
         np.asarray(orig_scales[:1].view(mx.uint16)),
     )
 
-    restored = restore_hybrid_cache(snap, batch_size=8, gdn_state_mode="auto")
+    restored = restore_hybrid_cache(snap, batch_size=8, gdn_state_mode="int8_blk32")
     assert len(restored) == 1
     r_gdn = restored[0]
     assert isinstance(r_gdn, DeltaSlotCache)
@@ -402,7 +405,7 @@ def test_make_cache_api_compat_and_gdn_modes_with_rollback(monkeypatch: pytest.M
     assert all(e.state_mode == expected_b1 for e in c_default if isinstance(e, DeltaSlotCache))
     assert all(e.state_mode == expected_b1 for e in c_legacy if isinstance(e, DeltaSlotCache))
 
-    # Explicit gdn_state_mode & auto batch_size=8 -> int8_blk32
+    # Explicit gdn_state_mode & auto batch_size=8 -> int8_ef4 with Layer-0 FP32 protected
     c_fp32 = model.make_cache(gdn_state_mode="fp32")
     c_bf16 = model.make_cache(gdn_state_mode="bf16")
     c_i8 = model.make_cache(gdn_state_mode="int8_blk32")
@@ -411,7 +414,11 @@ def test_make_cache_api_compat_and_gdn_modes_with_rollback(monkeypatch: pytest.M
     assert all(e.state_mode == "bf16" for e in c_bf16 if isinstance(e, DeltaSlotCache))
     assert all(e.state_mode == "int8_blk32" for e in c_i8 if isinstance(e, DeltaSlotCache))
     if mx.metal.is_available():
-        assert all(e.state_mode == "int8_blk32" for e in c_auto8 if isinstance(e, DeltaSlotCache))
+        assert [e.state_mode for e in c_auto8 if isinstance(e, DeltaSlotCache)] == [
+            "fp32",
+            "int8_ef4",
+            "int8_ef4",
+        ]
 
     # End-to-end forward + speculative rollback under fp32, bf16, and int8_blk32
     prompt = mx.array([[3, 7, 11, 15, 19, 23]], dtype=mx.int32)
@@ -533,17 +540,25 @@ def rel_err(a: mx.array, ref: mx.array) -> float:
     return float(mx.sqrt(mx.sum((af - rf) ** 2) / mx.maximum(mx.sum(rf * rf), 1e-12)).item())
 
 
-def test_int8_ef4_mode_resolution_is_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_int8_ef4_mode_resolution_auto_default_and_no_silent_int8_blk32(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("FAST_QWEN3_GDN_STATE_MODE", raising=False)
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
-    monkeypatch.setattr(gdn_kernels, "_host_phys_memory_gb", lambda: 24.0)
     assert normalize_gdn_state_mode("INT8_EF4") == "int8_ef4"
     assert normalize_gdn_state_mode("i8_ef4") == "int8_ef4"
-    # "auto" never picks int8_ef4 at any batch size: the default is unchanged.
-    for b in (1, 4, 8, 64, 256):
-        assert resolve_gdn_state_mode("auto", batch_size=b, head_k_dim=128) != "int8_ef4"
+    # "auto" NEVER silently picks int8_blk32 at any batch size or host memory (`fs-qwk2`).
+    for host_gb in (16.0, 24.0, 32.0, 48.0, 64.0):
+        monkeypatch.setattr(gdn_kernels, "_host_phys_memory_gb", lambda gb=host_gb: gb)
+        for b in (1, 2, 4, 7, 8, 16, 32, 64, 256):
+            resolved = resolve_gdn_state_mode("auto", batch_size=b, head_k_dim=128)
+            assert resolved != "int8_blk32", (host_gb, b, resolved)
+            if b >= 8 or (host_gb <= 28.0 and b >= 4):
+                assert resolved == "int8_ef4", (host_gb, b, resolved)
+            else:
+                assert resolved == "fp32", (host_gb, b, resolved)
     assert resolve_gdn_state_mode("int8_ef4", batch_size=1, head_k_dim=128) == "int8_ef4"
     assert resolve_gdn_state_mode("int8_ef4", batch_size=16, head_k_dim=48) == "bf16"
+    # Explicit int8_blk32 remains opt-in via caller or env override.
+    assert resolve_gdn_state_mode("int8_blk32", batch_size=8, head_k_dim=128) == "int8_blk32"
     monkeypatch.setenv("FAST_QWEN3_GDN_STATE_MODE", "int8_ef4")
     assert resolve_gdn_state_mode("auto", batch_size=1, head_k_dim=128) == "int8_ef4"
     assert resolve_gdn_state_mode("fp32", batch_size=1, head_k_dim=128) == "fp32"
@@ -665,8 +680,13 @@ def test_int8_ef4_cache_plumbing_layer0_fp32_kv_decoupled_and_roundtrips() -> No
         assert int(l1.rec_codes.shape[0]) == 1 and int(l1.rec_ef.shape[0]) == 1
         assert np.array_equal(np.asarray(l1.rec_ef), np.asarray(packed[2][1:2]))
 
-        # Snapshot stores the residual; restore is bit-exact into int8_ef4, drops it for int8_blk32, applies it for fp32.
-        snap = snapshot_hybrid_cache([1, 2, 3], c_ef)
+        # Default snapshot preserves FP32 ("gdn_raw") so shared prefixes never inject INT8 drift (`fs-qwk2`).
+        snap_fp32 = snapshot_hybrid_cache([1, 2, 3], c_ef)
+        assert [it[0] for it in snap_fp32.layer_states] == ["gdn_raw", "gdn_raw", "gdn_raw", "kv"]
+        assert snap_fp32.layer_states[0][2].dtype == mx.float32
+
+        # Explicit opt-in compress_gdn_int8=True stores residual; restore is bit-exact into int8_ef4, drops it for int8_blk32, applies it for fp32.
+        snap = snapshot_hybrid_cache([1, 2, 3], c_ef, compress_gdn_int8=True)
         assert [it[0] for it in snap.layer_states] == ["gdn_i8", "gdn_i8ef4", "gdn_i8ef4", "kv"]
         r_ef = restore_hybrid_cache(snap, batch_size=3, gdn_state_mode="int8_ef4")
         assert [e.state_mode for e in r_ef if isinstance(e, DeltaSlotCache)] == ["fp32", "int8_ef4", "int8_ef4"]
@@ -686,5 +706,90 @@ def test_int8_ef4_cache_plumbing_layer0_fp32_kv_decoupled_and_roundtrips() -> No
         assert d.rec_ef is not None and not bool(mx.any(d.rec_ef).item())
         d.rec_state = None
         assert d.rec_codes is None and d.rec_ef is None and d.rec_state is None
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+def test_shared_prefix_fp32_exactness_and_b16_auto_int8_ef4_parity_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `fs-qwk2`: default shared-prefix snapshot stays bit-exact FP32, restores to B=16 with L0 FP32 + L1+ int8_ef4 (single-quant), and achieves min_cos >= 0.9998 & 0/7 greedy flips."""
+    import fast_qwen3.model as model_mod
+
+    monkeypatch.delenv("FAST_QWEN3_GDN_STATE_MODE", raising=False)
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        cfg = _tiny_qwen3_cfg(dk=64, dv=32)
+        model = FastQwen3Model(cfg, _tiny_qwen3_weights(cfg, seed=29))
+        prefix = [5 + (i * 7) % 100 for i in range(40)]
+
+        # 1. Default snapshot_hybrid_cache preserves exact FP32 GDN states (0 uint32 diffs).
+        c1 = model.make_cache(kv_step=128, gdn_state_mode="fp32", batch_size=1)
+        _ = model.forward_hidden(mx.array([prefix], dtype=mx.int32), c1)
+        snap = snapshot_hybrid_cache(prefix, c1)
+        gdn_items = [it for it in snap.layer_states if str(it[0]).startswith("gdn_")]
+        assert len(gdn_items) == 3
+        for idx, (entry, it) in enumerate(zip([e for e in c1 if isinstance(e, DeltaSlotCache)], gdn_items)):
+            assert it[0] == "gdn_raw", f"Layer {idx} was silently compressed to {it[0]}"
+            assert it[2].dtype == mx.float32
+            mx.eval(entry.rec_state, it[2])
+            assert np.array_equal(
+                np.asarray(entry.rec_state.view(mx.uint32)),
+                np.asarray(it[2].view(mx.uint32)),
+            )
+
+        # 2. Restoring into B=16 with metal_ok uses L0 FP32 + L1..2 int8_ef4 and quantizes B=1 once before repeating!
+        monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+        q_shapes: list[tuple[int, ...]] = []
+        orig_q_ef4 = model_mod.quantize_gdn_state_ef4
+
+        def _spy_q_ef4(arr: mx.array):
+            q_shapes.append(tuple(int(d) for d in arr.shape))
+            return orig_q_ef4(arr)
+
+        monkeypatch.setattr(model_mod, "quantize_gdn_state_ef4", _spy_q_ef4)
+        c16 = restore_hybrid_cache(snap, batch_size=16, kv_step=128, gdn_state_mode="auto")
+        gdn16 = [e for e in c16 if isinstance(e, DeltaSlotCache)]
+        assert [e.state_mode for e in gdn16] == ["fp32", "int8_ef4", "int8_ef4"]
+        assert q_shapes == [(1, 4, 32, 64), (1, 4, 32, 64)]  # quantized B=1 once per EF4 layer, never B=16!
+        assert gdn16[0]._rec_state is not None and gdn16[0]._rec_state.dtype == mx.float32
+        assert gdn16[1].rec_ef is not None and int(gdn16[1].rec_ef.shape[0]) == 16
+
+        # 3. 16-file batch continuation from restored FP32 snapshot matches cold B=1 FP32 (min_cos >= 0.9998)
+        #    and 7 branched children produce 0/7 greedy token flips over 8 steps.
+        suffixes = [[120 + (i * 11 + j * 3) % 150 for j in range(6)] for i in range(16)]
+        lg16 = model(mx.array(suffixes, dtype=mx.int32), c16)[:, -1, :].astype(mx.float32)
+        mx.eval(lg16)
+        min_cos = 1.0
+        for i in range(16):
+            c_ref = model.make_cache(kv_step=128, gdn_state_mode="fp32", batch_size=1)
+            lg_ref = model(mx.array([prefix + suffixes[i]], dtype=mx.int32), c_ref)[0, -1, :].astype(mx.float32)
+            mx.eval(lg_ref)
+            a, b = np.asarray(lg16[i]), np.asarray(lg_ref)
+            cos = float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
+            min_cos = min(min_cos, cos)
+        assert min_cos >= 0.9998, f"B=16 auto int8_ef4 min_cos={min_cos:.6f} < 0.9998"
+
+        # 7-child greedy continuation from restored FP32 prefix snapshot vs cold FP32 recompute: 0/7 flips.
+        flips = 0
+        for child_i in range(7):
+            suf = suffixes[child_i]
+            c_cold = model.make_cache(kv_step=128, gdn_state_mode="fp32", batch_size=1)
+            lg_c = model(mx.array([prefix + suf], dtype=mx.int32), c_cold)[0, -1, :]
+            c_res = restore_hybrid_cache(snap, batch_size=1, kv_step=128, gdn_state_mode="fp32")
+            lg_r = model(mx.array([suf], dtype=mx.int32), c_res)[0, -1, :]
+            mx.eval(lg_c, lg_r)
+            toks_c = [int(mx.argmax(lg_c).item())]
+            toks_r = [int(mx.argmax(lg_r).item())]
+            for _ in range(7):
+                lg_c = model(mx.array([[toks_c[-1]]], dtype=mx.int32), c_cold)[0, -1, :]
+                lg_r = model(mx.array([[toks_r[-1]]], dtype=mx.int32), c_res)[0, -1, :]
+                mx.eval(lg_c, lg_r)
+                toks_c.append(int(mx.argmax(lg_c).item()))
+                toks_r.append(int(mx.argmax(lg_r).item()))
+            if toks_c != toks_r:
+                flips += 1
+        assert flips == 0, f"Expected 0/7 prefix-restore greedy flips, got {flips}/7"
     finally:
         mx.set_default_device(prev_dev)

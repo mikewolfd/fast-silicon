@@ -34,11 +34,11 @@ from fast_shared.prefix_tree import (
     DEFAULT_CHUNK_TOKENS,
     PrefixTree,
     dequantize_gdn_state_block32,
-    quantize_gdn_state_block32,
     recommended_prefix_budget_bytes,
 )
 from fast_shared.runtime_lessons import LiveMemoryGovernor
 
+from .gdn_kernels import dequantize_gdn_state_ef4, quantize_gdn_state_ef4
 from .model import (
     DeltaSlotCache,
     FastQwen3Model,
@@ -516,13 +516,28 @@ class FastQwen3Engine:
             kv_idx = 0
             for entry in cache:
                 if isinstance(entry, DeltaSlotCache):
-                    conv, codes, scales = match.snapshot[gdn_idx]
+                    snap_item = match.snapshot[gdn_idx]
+                    conv = snap_item[0]
                     entry.conv_state = conv
-                    entry.rec_state = (
-                        dequantize_gdn_state_block32(codes, scales, out_dtype=mx.bfloat16)
-                        if codes is not None
-                        else None
-                    )
+                    if len(snap_item) == 4:
+                        _, codes, scales, ef = snap_item
+                        entry.rec_state = (
+                            dequantize_gdn_state_ef4(codes, scales, ef, dtype=mx.float32)
+                            if codes is not None
+                            else None
+                        )
+                    elif len(snap_item) == 3:
+                        _, codes, scales = snap_item
+                        entry.rec_state = (
+                            dequantize_gdn_state_block32(codes, scales, out_dtype=mx.float32)
+                            if codes is not None
+                            else None
+                        )
+                    else:
+                        _, rec_raw = snap_item
+                        entry.rec_state = (
+                            rec_raw if (rec_raw is None or rec_raw.dtype == mx.float32) else rec_raw.astype(mx.float32)
+                        )
                     gdn_idx += 1
                 elif isinstance(entry, GrowingKVCache):
                     entry.append_chunk_payloads([ch[kv_idx] for ch in match.chunks])
@@ -570,18 +585,27 @@ class FastQwen3Engine:
                 if new_key is None:
                     start_pos = c_end
                     break
-                gdn_snap: list[tuple[Any, Any, Any]] = []
-                for entry in cache:
+                gdn_snap: list[tuple[Any, ...]] = []
+                gdn_to_eval: list[mx.array] = []
+                for layer_idx, entry in enumerate(cache):
                     if isinstance(entry, DeltaSlotCache):
                         cv = mx.contiguous(entry.conv_state) if entry.conv_state is not None else None
-                        if entry.rec_state is not None:
-                            q_c, s_c = quantize_gdn_state_block32(entry.rec_state)
-                            mx.eval(q_c, s_c)  # guard: allow-eval
-                            gdn_snap.append((cv, q_c, s_c))
+                        if cv is not None:
+                            gdn_to_eval.append(cv)
+                        rec = entry.rec_state
+                        if rec is None:
+                            gdn_snap.append((cv, None))
+                        elif layer_idx == 0 or int(rec.shape[-1]) < 32 or (int(rec.shape[-1]) % 32) != 0:
+                            # Keep model layer 0 (and non-multiple-of-32 Dk) exact FP32 in PrefixTree (`fs-qwk2`).
+                            rec_f32 = mx.contiguous(rec if rec.dtype == mx.float32 else rec.astype(mx.float32))
+                            gdn_to_eval.append(rec_f32)
+                            gdn_snap.append((cv, rec_f32))
                         else:
-                            if cv is not None:
-                                mx.eval(cv)  # guard: allow-eval
-                            gdn_snap.append((cv, None, None))
+                            q_c, s_c, ef_c = quantize_gdn_state_ef4(rec)
+                            gdn_to_eval.extend((q_c, s_c, ef_c))
+                            gdn_snap.append((cv, q_c, s_c, ef_c))
+                if gdn_to_eval:
+                    mx.eval(*gdn_to_eval)  # guard: allow-eval
                 if not ptree.attach_snapshot(new_key, tuple(gdn_snap), rollback_keys_on_fail=[new_key]):
                     start_pos = c_end
                     break
@@ -637,7 +661,9 @@ class FastQwen3Engine:
         if tail:
             h = self._prefill_tail_chunked(c1, tail, keep_tail_hidden=1)
             mx.eval(h)
-        snap = snapshot_hybrid_cache(key, c1, compress_gdn_int8=True)
+        # Never INT8-compress the single O(1) shared-prefix GDN snapshot (`fs-qwk2`):
+        # compressing it injects INT8 drift into all B files for negligible RAM savings.
+        snap = snapshot_hybrid_cache(key, c1, compress_gdn_int8=False)
         if self.max_prefix_cache_entries > 0:
             self._prefix_cache[key] = snap
             while len(self._prefix_cache) > self.max_prefix_cache_entries:
@@ -768,6 +794,27 @@ class FastQwen3Engine:
         )
         return tok_id, tel
 
+    def _project_logits_for_rows(
+        self,
+        h_2d: mx.array,
+        need_rows: list[int],
+        row_count: int,
+    ) -> mx.array:
+        """Project active rows through `lm_head` and slice to `len(_new_to_old)` lazily on GPU."""
+        if len(need_rows) == row_count:
+            sl_raw = self.model.project_logits(h_2d[:, None, :])[:, 0, :]
+        else:
+            idx_mx = mx.array(need_rows, dtype=mx.int32)
+            sub_h = mx.take(h_2d, idx_mx, axis=0)[:, None, :]
+            sl_raw = self.model.project_logits(sub_h)[:, 0, :]
+
+        v_limit = len(self._new_to_old)
+        return (
+            sl_raw[:, :v_limit]
+            if (self.model.vocab_remap is None and int(sl_raw.shape[-1]) > v_limit)
+            else sl_raw
+        )
+
     def _project_needed_rows(
         self,
         h_2d: mx.array,
@@ -780,19 +827,7 @@ class FastQwen3Engine:
         if not need_rows:
             getattr(mx, "async_eval", mx.eval)(h_2d)
             return None, {}, {}
-        if len(need_rows) == row_count:
-            sl_raw = self.model.project_logits(h_2d[:, None, :])[:, 0, :]
-        else:
-            idx_mx = mx.array(need_rows, dtype=mx.int32)
-            sub_h = mx.take(h_2d, idx_mx, axis=0)[:, None, :]
-            sl_raw = self.model.project_logits(sub_h)[:, 0, :]
-
-        v_limit = len(self._new_to_old)
-        sl_eff = (
-            sl_raw[:, :v_limit]
-            if (self.model.vocab_remap is None and int(sl_raw.shape[-1]) > v_limit)
-            else sl_raw
-        )
+        sl_eff = self._project_logits_for_rows(h_2d, need_rows, row_count)
         if eager_fp32:
             sl_f32 = sl_eff.astype(mx.float32)
             mx.eval(h_2d, sl_f32)  # guard: allow-eval
@@ -817,19 +852,7 @@ class FastQwen3Engine:
         if not need_rows:
             getattr(mx, "async_eval", mx.eval)(h_2d)
             return None, {}
-        if len(need_rows) == row_count:
-            sl_raw = self.model.project_logits(h_2d[:, None, :])[:, 0, :]
-        else:
-            idx_mx = mx.array(need_rows, dtype=mx.int32)
-            sub_h = mx.take(h_2d, idx_mx, axis=0)[:, None, :]
-            sl_raw = self.model.project_logits(sub_h)[:, 0, :]
-
-        v_limit = len(self._new_to_old)
-        sl_eff = (
-            sl_raw[:, :v_limit]
-            if (self.model.vocab_remap is None and int(sl_raw.shape[-1]) > v_limit)
-            else sl_raw
-        )
+        sl_eff = self._project_logits_for_rows(h_2d, need_rows, row_count)
         gathered = gather_topk_stats_mlx(
             sl_eff,
             temperature=float(temperature),
@@ -882,19 +905,61 @@ class FastQwen3Engine:
         repeat_penalty: bool,
         collect_telemetry: bool,
     ) -> tuple[dict[int, int], dict[int, dict[str, float] | None], int]:
-        """Select next tokens via lazy GPU argmax or exact GPU top-K sampling, copying FP32 logits only on fallback rows."""
-        unconstrained = all(matchers[r] is None for r in need_rows)
+        """Select next tokens via lazy GPU argmax or exact GPU top-K sampling, copying FP32 logits only for constrained or fallback rows."""
+        if not need_rows:
+            getattr(mx, "async_eval", mx.eval)(h_2d)
+            return {}, {}, 0
+
+        constrained_pos_rows = [(pos, r) for pos, r in enumerate(need_rows) if matchers[r] is not None]
+        unconstrained_pos_rows = [(pos, r) for pos, r in enumerate(need_rows) if matchers[r] is None]
         use_gpu_topk = bool(
             float(temperature) > 0.0
             and not collect_telemetry
-            and unconstrained
+            and len(unconstrained_pos_rows) > 0
         )
+        mixed_grammar_topk = bool(use_gpu_topk and len(constrained_pos_rows) > 0)
         eager_fp32 = bool((float(temperature) > 0.0 and not use_gpu_topk) or collect_telemetry)
         sl_eff: mx.array | None = None
         greedy_map: dict[int, int] = {}
         logits_map: dict[int, np.ndarray] = {}
         topk_map: dict[int, tuple[np.ndarray, np.ndarray, float]] | None = None
-        if use_gpu_topk:
+        if mixed_grammar_topk:
+            # Slice grammar FP32 host copies strictly to active constrained rows (`fs-1tuc`),
+            # keeping unconstrained rows on compact GPU top-K stats in a single coalesced eval.
+            sl_eff = self._project_logits_for_rows(h_2d, need_rows, row_count)
+            c_pos_mx = mx.array([pos for pos, _ in constrained_pos_rows], dtype=mx.int32)
+            u_pos_mx = mx.array([pos for pos, _ in unconstrained_pos_rows], dtype=mx.int32)
+            c_f32 = mx.take(sl_eff, c_pos_mx, axis=0).astype(mx.float32)
+            u_sl = mx.take(sl_eff, u_pos_mx, axis=0)
+            gathered = gather_topk_stats_mlx(
+                u_sl,
+                temperature=float(temperature),
+                top_k=128,
+                sync_arrays=(h_2d, c_f32),
+            )
+            if gathered is not None:
+                c_arr = np.asarray(c_f32)
+                for idx_c, (_, r) in enumerate(constrained_pos_rows):
+                    logits_map[r] = c_arr[idx_c]
+                ti_arr, tv_arr, lse_arr = gathered
+                topk_map = {
+                    r: (ti_arr[idx_u], tv_arr[idx_u], float(lse_arr[idx_u]))
+                    for idx_u, (_, r) in enumerate(unconstrained_pos_rows)
+                }
+            else:
+                u_f32 = u_sl.astype(mx.float32)
+                mx.eval(h_2d, c_f32, u_f32)  # guard: allow-eval
+                c_arr = np.asarray(c_f32)
+                u_arr = np.asarray(u_f32)
+                for idx_c, (_, r) in enumerate(constrained_pos_rows):
+                    logits_map[r] = c_arr[idx_c]
+                for idx_u, (_, r) in enumerate(unconstrained_pos_rows):
+                    logits_map[r] = u_arr[idx_u]
+                use_gpu_topk = False
+                eager_fp32 = True
+                del sl_eff
+                sl_eff = None
+        elif use_gpu_topk:
             sl_eff, topk_map = self._project_needed_rows_topk(
                 h_2d,
                 need_rows,
@@ -917,8 +982,6 @@ class FastQwen3Engine:
                 row_count,
                 eager_fp32=eager_fp32,
             )
-        if not need_rows:
-            return {}, {}, 0
 
         picked_tid: dict[int, int] = {}
         picked_tel: dict[int, dict[str, float] | None] = {}
@@ -928,7 +991,7 @@ class FastQwen3Engine:
         if use_gpu_topk:
             assert topk_map is not None
             fb_rows_k: list[tuple[int, int]] = []
-            for pos, r in enumerate(need_rows):
+            for pos, r in unconstrained_pos_rows:
                 has_pen = False
                 if repeat_penalty:
                     pen = compute_loop_breaker_penalties(
