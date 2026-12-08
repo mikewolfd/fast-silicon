@@ -75,6 +75,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_e8_lattice_cpu.py \
 		packages/fast-shared/tests/test_e8_compand_cpu.py \
 		packages/fast-shared/tests/test_weighted_cvp_cpu.py \
+		packages/fast-shared/tests/test_xor_trellis_cpu.py \
 		packages/fast-shared/tests/test_l5_lattice_cpu.py \
 		packages/fast-shared/tests/test_l5_io_cpu.py \
 		packages/fast-shared/tests/test_hutchinson_kkt_calibrator_cpu.py \
