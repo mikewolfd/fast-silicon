@@ -426,7 +426,19 @@ def test_cpu_isa_detection_and_backend_resolution(monkeypatch: pytest.MonkeyPatc
     )
 
     assert VALID_CPU_BACKEND_MODES == frozenset(
-        {"auto", "neon_i8mm", "neon", "avx512", "avx2", "portable_cpp", "numpy"}
+        {
+            "auto",
+            "neon_i8mm",
+            "neon",
+            "avx512",
+            "avx512_vnni",
+            "avx512_bw",
+            "avx2_vnni",
+            "avx2",
+            "sse42",
+            "portable_cpp",
+            "numpy",
+        }
     )
     isa = detect_cpu_isa()
     assert int(isa["cpu_count"]) >= 1

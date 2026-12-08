@@ -1,0 +1,367 @@
+name: Linux x64 Multi-ISA CPU
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "packages/fast-shared/**"
+      - ".github/workflows/linux-x64-cpu.yml"
+  pull_request:
+    paths:
+      - "packages/fast-shared/**"
+      - ".github/workflows/linux-x64-cpu.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: linux-x64-cpu-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-x64-cpu:
+    name: Linux x86_64 Multi-ISA (g++ & clang++)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install g++, clang++, binutils, and optional qemu-user
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ clang binutils
+          sudo apt-get install -y qemu-user || true
+          g++ --version
+          clang++ --version
+          if command -v qemu-x86_64 >/dev/null 2>&1; then
+            qemu-x86_64 --version
+          fi
+
+      - name: Install fast-shared without MLX and verify MLX-free import
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e "packages/fast-shared[dev]"
+          python - <<'PY'
+          import importlib.util
+          import sys
+
+          assert importlib.util.find_spec("mlx") is None, "mlx must NOT be installed on Linux x86_64"
+          import fast_shared
+          from fast_shared import cpu_kernels as ck
+
+          assert "mlx" not in sys.modules, "mlx must never be imported on Linux x86_64"
+          isa = ck.detect_cpu_isa(refresh=True)
+          print("Host Linux x86_64 ISA:", isa)
+          assert isa["machine"] in ("x86_64", "amd64")
+          assert isa["has_cxx"] is True
+          assert isa["recommended_backend"] in ck.VALID_CPU_BACKEND_MODES
+          PY
+
+      - name: Compile-verify all x86_64 tiers + multi-ISA .so with g++ and clang++ (-Werror)
+        run: |
+          python - <<'PY'
+          import pathlib
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          from fast_shared import cpu_kernels as ck
+
+          compilers = [c for c in ("g++", "clang++") if shutil.which(c)]
+          assert len(compilers) == 2, f"Expected both g++ and clang++, got {compilers}"
+
+          tiers = (
+              "portable_cpp",
+              "sse42",
+              "avx2",
+              "avx2_vnni",
+              "avx512_bw",
+              "avx512_vnni",
+              "avx512",
+          )
+
+          for cxx_name in compilers:
+              cxx = shutil.which(cxx_name)
+              assert cxx is not None
+              print(f"=== Compiler: {cxx_name} ({cxx}) ===")
+              with tempfile.TemporaryDirectory() as td:
+                  tdp = pathlib.Path(td)
+                  ret_src = tdp / "ret.cpp"
+                  bm_src = tdp / "bm25.cpp"
+                  ret_src.write_text(ck._RETRIEVAL_CPP_SOURCE, encoding="utf-8")
+                  bm_src.write_text(ck._BM25_CPP_SOURCE, encoding="utf-8")
+
+                  for mode in tiers:
+                      flags = ck.cpu_compile_flags(
+                          mode,
+                          shared=True,
+                          system="Linux",
+                          arch="x86_64",
+                          isa_info={"x86_fma": True, "x86_f16c": True},
+                      )
+                      out = tdp / f"ret_{mode}.so"
+                      proc = subprocess.run(
+                          [cxx, *flags, "-Wall", "-Wextra", "-Werror", str(ret_src), "-o", str(out)],
+                          capture_output=True,
+                          text=True,
+                      )
+                      if proc.returncode != 0:
+                          print(f"FAIL {cxx_name} ret/{mode}:\n{proc.stderr}", file=sys.stderr)
+                          sys.exit(1)
+                      print(f"  PASS {cxx_name} ret/{mode} ({out.stat().st_size} B)")
+
+                  # Also verify AVX2 without FMA/F16C (virtualized VM variant)
+                  flags_nofma = ck.cpu_compile_flags(
+                      "avx2",
+                      shared=True,
+                      system="Linux",
+                      arch="x86_64",
+                      isa_info={"x86_fma": False, "x86_f16c": False},
+                  )
+                  out_nofma = tdp / "ret_avx2_nofma.so"
+                  subprocess.run(
+                      [cxx, *flags_nofma, "-Wall", "-Wextra", "-Werror", str(ret_src), "-o", str(out_nofma)],
+                      check=True,
+                  )
+                  print(f"  PASS {cxx_name} ret/avx2_nofma ({out_nofma.stat().st_size} B)")
+
+                  # Verify BM25 with persistent Linux thread pool
+                  bm_flags = ck.cpu_compile_flags("portable_cpp", shared=True, system="Linux", arch="x86_64")
+                  out_bm = tdp / "bm25.so"
+                  subprocess.run(
+                      [cxx, *bm_flags, "-Wall", "-Wextra", "-Werror", str(bm_src), "-o", str(out_bm)],
+                      check=True,
+                  )
+                  print(f"  PASS {cxx_name} bm25 ({out_bm.stat().st_size} B)")
+
+                  # Verify 7-tier single multi-ISA .so + runtime load + dispatch
+                  lib_path, lib = ck.build_multi_isa_x86_shared_lib(
+                      cache_dir=tdp / "multi_cache",
+                      cxx=cxx,
+                      system="Linux",
+                      arch="x86_64",
+                      extra_flags=["-Wall", "-Wextra", "-Werror"],
+                      load=True,
+                  )
+                  assert lib is not None
+                  active = lib.fast_cpu_active_isa_name().decode("ascii")
+                  print(f"  PASS {cxx_name} multi-ISA .so ({lib_path.stat().st_size} B), active={active}")
+
+                  # Verify ZERO weak COMDAT symbols in avx512 tier object
+                  obj_avx512 = tdp / "tier_avx512.o"
+                  tflags = [
+                      *ck.cpu_compile_flags(
+                          "avx512",
+                          shared=False,
+                          system="Linux",
+                          arch="x86_64",
+                          isa_info={"x86_fma": True, "x86_f16c": True},
+                      ),
+                      "-c",
+                      "-fPIC",
+                      "-fvisibility=hidden",
+                      "-DFS_SYM_PREFIX=fs_tier_avx512_",
+                      "-DFS_EXTERNAL_PARALLEL_RUNTIME=1",
+                      "-Wall",
+                      "-Wextra",
+                      "-Werror",
+                  ]
+                  subprocess.run([cxx, *tflags, str(ret_src), "-o", str(obj_avx512)], check=True)
+                  nm_out = subprocess.run(["nm", "--defined-only", str(obj_avx512)], check=True, capture_output=True, text=True).stdout
+                  weak_syms = [ln for ln in nm_out.splitlines() if " W " in ln or " V " in ln]
+                  assert not weak_syms, f"Weak COMDAT symbols leaked into avx512 tier .o under {cxx_name}: {weak_syms[:10]}"
+                  print(f"  PASS {cxx_name} zero weak COMDAT symbols in avx512 tier .o")
+
+                  # Disassembly verification of SIMD mnemonics
+                  for mode, expected in (
+                      ("sse42", ("pshufb",)),
+                      ("avx2", ("vpshufb", "vcvtph2ps")),
+                      ("avx2_vnni", ("vpdpbusd", "vcvtph2ps")),
+                      ("avx512_bw", ("vpshufb", "zmm", "vcvtph2ps")),
+                      ("avx512_vnni", ("vpdpbusd", "zmm")),
+                      ("avx512", ("vpdpbusd", "vpopcntq", "zmm")),
+                  ):
+                      dis = subprocess.run(["objdump", "-d", str(tdp / f"ret_{mode}.so")], check=True, capture_output=True, text=True).stdout
+                      for mnem in expected:
+                          assert mnem in dis, f"Missing {mnem} in {cxx_name} {mode}"
+                      if mode in ("avx512_bw", "avx512_vnni"):
+                          assert "vpopcntq" not in dis, f"vpopcntq leaked into {cxx_name} {mode}"
+                      if mode == "avx2_vnni":
+                          assert "zmm" not in dis, f"zmm leaked into {cxx_name} {mode}"
+                  print(f"  PASS {cxx_name} disassembly checks")
+          PY
+
+      - name: Optional QEMU x86_64 multi-CPU-model runtime verification
+        run: |
+          if ! command -v qemu-x86_64 >/dev/null 2>&1; then
+            echo "qemu-x86_64 not installed; skipping emulated CPU model matrix."
+            exit 0
+          fi
+          python - <<'PY'
+          import os
+          import pathlib
+          import shutil
+          import subprocess
+          import tempfile
+          from fast_shared import cpu_kernels as ck
+
+          HARNESS_CPP = r"""
+          #include <cmath>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstring>
+          #include <vector>
+
+          extern "C" {
+          const char* fast_cpu_active_isa_name(void);
+          int fast_cpu_set_runtime_isa_override(const char* tier_name);
+          void fast_cpu_int8_scores(const int8_t*, const uint16_t*, const int8_t*, const uint16_t*, int, int, int, int, float*);
+          void fast_cpu_nf4_scores(const int8_t*, const uint16_t*, const uint8_t*, const uint16_t*, int, int, int, int, float*);
+          void fast_cpu_binary_topr_rerank_int8(const uint8_t*, const int8_t*, const uint16_t*, const uint8_t*, const int8_t*, const uint16_t*, int, int, int, int, int, int, int, int32_t*, float*);
+          void fast_cpu_pq4d_c16_pack_blocks(const uint8_t*, int, int, int, uint8_t*);
+          void fast_cpu_pq4d_c16_scores(const float*, const float*, const float*, const uint8_t*, const uint16_t*, int, int, int, int, int, float*);
+          void fast_cpu_gw1b_4bq_scores(const uint8_t*, const float*, const float*, const uint8_t*, const uint16_t*, int, int, int, int, float*);
+          }
+
+          int main(int argc, char** argv) {
+              const char* expected = (argc > 1) ? argv[1] : "";
+              const char* active = fast_cpu_active_isa_name();
+              std::printf("active=%s expected=%s\n", active, expected);
+              if (expected[0] != '\0' && std::strcmp(active, expected) != 0) {
+                  std::fprintf(stderr, "MISMATCH: active=%s != expected=%s\n", active, expected);
+                  return 2;
+              }
+              const int Q = 5, N = 71, D = 128;
+              std::vector<int8_t> qi(Q * D), di(N * D);
+              std::vector<uint16_t> qsc(Q, 0x3C00u), dsc(N, 0x3C00u);
+              std::vector<uint8_t> dn(N * (D / 2)), qb(Q * (D / 8)), db(N * (D / 8));
+              for (int i = 0; i < Q * D; ++i) qi[i] = static_cast<int8_t>(((i * 37) % 201) - 100);
+              for (int i = 0; i < N * D; ++i) di[i] = static_cast<int8_t>(((i * 53 + 17) % 201) - 100);
+              for (size_t i = 0; i < dn.size(); ++i) dn[i] = static_cast<uint8_t>((i * 29 + 7) & 0xFFu);
+              for (size_t i = 0; i < qb.size(); ++i) qb[i] = static_cast<uint8_t>((i * 41 + 3) & 0xFFu);
+              for (size_t i = 0; i < db.size(); ++i) db[i] = static_cast<uint8_t>((i * 67 + 11) & 0xFFu);
+
+              std::vector<float> ref_i8(Q * N), cur_i8(Q * N);
+              std::vector<float> ref_nf4(Q * N), cur_nf4(Q * N);
+              std::vector<int32_t> ref_bi(Q * 5), cur_bi(Q * 5);
+              std::vector<float> ref_bs(Q * 5), cur_bs(Q * 5);
+              std::vector<uint8_t> packed(((N + 31) / 32) * (D / 8) * 32);
+              std::vector<float> qrot(Q * D), qconst(Q, 0.25f), cb(16 * 4);
+              for (int i = 0; i < Q * D; ++i) qrot[i] = static_cast<float>(((i * 19) % 41) - 20) * 0.05f;
+              for (int i = 0; i < 64; ++i) cb[i] = static_cast<float>(((i * 13) % 29) - 14) * 0.1f;
+              std::vector<float> ref_pq(Q * N), cur_pq(Q * N);
+              std::vector<uint8_t> qplanes(Q * 4 * (D / 8));
+              for (size_t i = 0; i < qplanes.size(); ++i) qplanes[i] = static_cast<uint8_t>((i * 73 + 5) & 0xFFu);
+              std::vector<float> qd(Q, 0.2f), ref_gw(Q * N), cur_gw(Q * N);
+
+              fast_cpu_pq4d_c16_pack_blocks(db.data(), N, D / 8, 1, packed.data());
+              fast_cpu_int8_scores(qi.data(), qsc.data(), di.data(), dsc.data(), Q, N, D, 2, cur_i8.data());
+              fast_cpu_nf4_scores(qi.data(), qsc.data(), dn.data(), dsc.data(), Q, N, D, 2, cur_nf4.data());
+              fast_cpu_binary_topr_rerank_int8(qb.data(), qi.data(), qsc.data(), db.data(), di.data(), dsc.data(), Q, N, D / 8, D, 16, 5, 2, cur_bi.data(), cur_bs.data());
+              fast_cpu_pq4d_c16_scores(qrot.data(), qconst.data(), cb.data(), packed.data(), nullptr, Q, N, D, 6, 2, cur_pq.data());
+              fast_cpu_gw1b_4bq_scores(qplanes.data(), qd.data(), qconst.data(), db.data(), dsc.data(), Q, N, D, 2, cur_gw.data());
+
+              if (fast_cpu_set_runtime_isa_override("portable_cpp") != 0) return 3;
+              fast_cpu_int8_scores(qi.data(), qsc.data(), di.data(), dsc.data(), Q, N, D, 1, ref_i8.data());
+              fast_cpu_nf4_scores(qi.data(), qsc.data(), dn.data(), dsc.data(), Q, N, D, 1, ref_nf4.data());
+              fast_cpu_binary_topr_rerank_int8(qb.data(), qi.data(), qsc.data(), db.data(), di.data(), dsc.data(), Q, N, D / 8, D, 16, 5, 1, ref_bi.data(), ref_bs.data());
+              fast_cpu_pq4d_c16_scores(qrot.data(), qconst.data(), cb.data(), packed.data(), nullptr, Q, N, D, 6, 1, ref_pq.data());
+              fast_cpu_gw1b_4bq_scores(qplanes.data(), qd.data(), qconst.data(), db.data(), dsc.data(), Q, N, D, 1, ref_gw.data());
+
+              for (int i = 0; i < Q * N; ++i) {
+                  if (std::fabs(cur_i8[i] - ref_i8[i]) > 1e-4f) { std::fprintf(stderr, "i8 diff at %d\n", i); return 4; }
+                  if (std::fabs(cur_nf4[i] - ref_nf4[i]) > 1e-4f) { std::fprintf(stderr, "nf4 diff at %d\n", i); return 5; }
+                  if (std::fabs(cur_pq[i] - ref_pq[i]) > 1e-3f) { std::fprintf(stderr, "pq diff at %d\n", i); return 6; }
+                  if (std::fabs(cur_gw[i] - ref_gw[i]) > 1e-4f) { std::fprintf(stderr, "gw diff at %d\n", i); return 7; }
+              }
+              for (int i = 0; i < Q * 5; ++i) {
+                  if (cur_bi[i] != ref_bi[i] || std::fabs(cur_bs[i] - ref_bs[i]) > 1e-4f) {
+                      std::fprintf(stderr, "bin_i8 diff at %d\n", i);
+                      return 8;
+                  }
+              }
+              return 0;
+          }
+          """
+
+          cxx = shutil.which("g++")
+          assert cxx is not None
+          avail = subprocess.run(["qemu-x86_64", "-cpu", "help"], capture_output=True, text=True).stdout
+          with tempfile.TemporaryDirectory() as td:
+              tdp = pathlib.Path(td)
+              lib_path, _ = ck.build_multi_isa_x86_shared_lib(
+                  cache_dir=tdp / "cache",
+                  cxx=cxx,
+                  system="Linux",
+                  arch="x86_64",
+                  load=False,
+              )
+              harness_src = tdp / "harness.cpp"
+              harness_bin = tdp / "harness"
+              harness_src.write_text(HARNESS_CPP, encoding="utf-8")
+              subprocess.run(
+                  [
+                      cxx, "-O2", "-std=c++17", "-mno-avx",
+                      str(harness_src), str(lib_path),
+                      f"-Wl,-rpath,{lib_path.parent}", "-pthread",
+                      "-o", str(harness_bin),
+                  ],
+                  check=True,
+              )
+
+              cases = [
+                  ("Nehalem", "sse42", {}),
+                  ("Haswell", "avx2", {}),
+                  ("Skylake-Server", "avx512_bw", {}),
+                  ("Skylake-Server", "avx2", {"FAST_SILICON_AVOID_SKYLAKE_AVX512": "1"}),
+                  ("Cascadelake-Server", "avx512_vnni", {}),
+                  ("Cascadelake-Server", "avx2", {"FAST_SILICON_AVOID_SKYLAKE_AVX512": "1"}),
+                  ("SapphireRapids", "avx512", {}),
+              ]
+              ran = 0
+              for cpu_model, expected_tier, extra_env in cases:
+                  if cpu_model not in avail:
+                      print(f"SKIP qemu model {cpu_model} (not supported by runner qemu)")
+                      continue
+                  env = os.environ.copy()
+                  env.pop("FAST_SILICON_CPU_BACKEND", None)
+                  env.pop("FAST_SILICON_AVOID_SKYLAKE_AVX512", None)
+                  env.update(extra_env)
+                  proc = subprocess.run(
+                      ["qemu-x86_64", "-cpu", cpu_model, str(harness_bin), expected_tier],
+                      env=env,
+                      capture_output=True,
+                      text=True,
+                      timeout=60,
+                  )
+                  print(f"QEMU -cpu {cpu_model} env={extra_env}: rc={proc.returncode} {proc.stdout.strip()} {proc.stderr.strip()}")
+                  assert proc.returncode == 0, f"QEMU parity failed for {cpu_model}: {proc.stderr}"
+                  ran += 1
+              assert ran >= 2, f"Expected at least 2 QEMU CPU models to run, ran {ran}"
+          PY
+
+      - name: Run pure-CPU pytest suite (g++)
+        env:
+          FAST_SILICON_CXX: g++
+        run: |
+          pytest -v \
+            packages/fast-shared/tests/test_linux_x64_multi_isa_cpu.py \
+            packages/fast-shared/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
+            packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
+            packages/fast-shared/tests/test_vpack_v3_cpu.py \
+            packages/fast-shared/tests/test_hybrid_rerank_cpu.py
+
+      - name: Run pure-CPU pytest suite (clang++ + multi-ISA mode)
+        env:
+          FAST_SILICON_CXX: clang++
+          FAST_SILICON_MULTI_ISA: "1"
+        run: |
+          pytest -v \
+            packages/fast-shared/tests/test_linux_x64_multi_isa_cpu.py \
+            packages/fast-shared/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
+            packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
+            packages/fast-shared/tests/test_vpack_v3_cpu.py \
+            packages/fast-shared/tests/test_hybrid_rerank_cpu.py

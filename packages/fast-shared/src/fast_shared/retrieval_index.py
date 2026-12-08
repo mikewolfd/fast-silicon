@@ -17,8 +17,12 @@ Implements the empirically validated retrieval winners across `fast-silicon` enc
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+import contextlib
+from functools import lru_cache
+import inspect
 import json
+import mmap
 import os
 from pathlib import Path
 import tempfile
@@ -26,6 +30,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from . import cpu_kernels as _cpu_kernels
 from .cpu_kernels import (
     NF4_DEFAULT_RHT_SEED,
     CpuBackendMode,
@@ -72,6 +77,176 @@ _AGG_MODE_TO_ID: dict[str, int] = {
 
 _POPCOUNT_LUT: np.ndarray = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
 _BINARY_POPCOUNT_CHUNK_ROWS: int = 32_768
+_COMPACT_MMAP_MAGIC: bytes = b"FSCRMM01"
+_COMPACT_MMAP_SCHEMA_VERSION: str = "1"
+_COMPACT_MMAP_ALIGN: int = 64
+
+
+def _align64(offset: int) -> int:
+    rem = offset % 64
+    return offset if rem == 0 else offset + (64 - rem)
+
+
+@lru_cache(maxsize=128)
+def _fn_accepts_kwarg_cached(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kwarg in sig.parameters
+
+
+def _fn_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    """Feature-detect optional keyword arguments on sibling kernel wrappers via cached `inspect.signature`."""
+    if fn is None:
+        return False
+    try:
+        return _fn_accepts_kwarg_cached(fn, kwarg)
+    except TypeError:
+        try:
+            return kwarg in inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+
+
+def _safe_madvise(
+    mm: mmap.mmap,
+    advice_names: Sequence[str] = ("MADV_SEQUENTIAL", "MADV_WILLNEED"),
+) -> None:
+    """Apply POSIX `madvise` hints safely across Linux/macOS/containers (never raises)."""
+    madvise_fn = getattr(mm, "madvise", None)
+    if not callable(madvise_fn):
+        return
+    for name in advice_names:
+        flag = getattr(mmap, name, None)
+        if flag is None:
+            continue
+        try:
+            madvise_fn(flag)
+        except (OSError, ValueError):
+            pass
+
+
+def pack_allow_bitset(
+    allow_ids: Sequence[int] | set[int] | frozenset[int] | Iterable[int] | np.ndarray,
+    n_docs: int,
+) -> np.ndarray:
+    """Pack integer doc IDs or a boolean `allow_mask` of length `n_docs` into `uint64[(n_docs + 63) // 64]`.
+
+    Bit `(doc_id % 64)` of word `(doc_id // 64)` is `1` iff `doc_id` is allowed.
+    Integer IDs outside `[0, n_docs)` are ignored; duplicates are idempotent.
+    """
+    if isinstance(n_docs, (bool, np.bool_)) or not isinstance(n_docs, (int, np.integer)) or int(n_docs) < 0:
+        raise ValueError(f"n_docs must be a non-negative integer, got {n_docs!r}")
+    n = int(n_docs)
+    n_words = (n + 63) // 64
+    if n == 0:
+        return np.empty((0,), dtype=np.uint64)
+
+    if isinstance(allow_ids, np.ndarray):
+        arr = allow_ids
+    elif isinstance(allow_ids, (set, frozenset)):
+        if not allow_ids:
+            return np.zeros((n_words,), dtype=np.uint64)
+        arr = np.asarray(list(allow_ids))
+    elif isinstance(allow_ids, Sequence) and not isinstance(allow_ids, (str, bytes, bytearray)):
+        arr = np.asarray(allow_ids)
+    elif isinstance(allow_ids, Iterable) and not isinstance(allow_ids, (str, bytes, bytearray)):
+        arr = np.asarray(list(allow_ids))
+    else:
+        raise TypeError(
+            f"allow_ids must be an iterable of integer doc IDs or boolean ndarray, got {type(allow_ids).__name__}"
+        )
+
+    if arr.dtype == np.bool_:
+        if arr.ndim != 1 or int(arr.shape[0]) != n:
+            raise ValueError(
+                f"Boolean allow_mask must be 1D of length n_docs={n}, got shape {arr.shape}"
+            )
+        pad = n_words * 64 - n
+        b = np.pad(arr, (0, pad), mode="constant", constant_values=False) if pad else arr
+        packed_u8 = np.ascontiguousarray(np.packbits(b, bitorder="little"), dtype=np.uint8)
+        return np.ascontiguousarray(
+            packed_u8.view("<u8").astype(np.uint64, copy=False), dtype=np.uint64
+        )
+
+    if arr.ndim > 1:
+        raise ValueError(f"allow_ids must be 1D, got shape {arr.shape}")
+    if arr.size == 0:
+        return np.zeros((n_words,), dtype=np.uint64)
+    if not np.issubdtype(arr.dtype, np.integer):
+        raise ValueError(
+            f"allow_ids must contain integers or booleans, got dtype={arr.dtype}"
+        )
+    ids_i64 = arr.astype(np.int64, copy=False)
+    valid = ids_i64[(ids_i64 >= 0) & (ids_i64 < n)]
+    if valid.size == 0:
+        return np.zeros((n_words,), dtype=np.uint64)
+    if valid.size * 16 < n:
+        out = np.zeros((n_words,), dtype=np.uint64)
+        u_ids = valid.astype(np.uint64, copy=False)
+        np.bitwise_or.at(out, u_ids >> np.uint64(6), np.uint64(1) << (u_ids & np.uint64(63)))
+        return out
+    mask = np.zeros((n,), dtype=np.bool_)
+    mask[valid] = True
+    pad = n_words * 64 - n
+    b = np.pad(mask, (0, pad), mode="constant", constant_values=False) if pad else mask
+    packed_u8 = np.ascontiguousarray(np.packbits(b, bitorder="little"), dtype=np.uint8)
+    return np.ascontiguousarray(
+        packed_u8.view("<u8").astype(np.uint64, copy=False), dtype=np.uint64
+    )
+
+
+def _resolve_allow_filter(
+    allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None,
+    allow_mask: np.ndarray | None,
+    n_docs: int,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Validate and resolve `(allow_ids, allow_mask)` -> `(allow_bitset_u64, sorted_allowed_ids_i32)`."""
+    if allow_ids is None and allow_mask is None:
+        return None, None
+    if allow_ids is not None and allow_mask is not None:
+        raise ValueError("Specify at most one of allow_ids or allow_mask, not both")
+
+    if allow_mask is not None:
+        mask_arr = np.asarray(allow_mask)
+        if mask_arr.dtype != np.bool_ or mask_arr.ndim != 1 or int(mask_arr.shape[0]) != int(n_docs):
+            raise ValueError(
+                f"allow_mask must be a 1D bool array of length {n_docs}, "
+                f"got shape={mask_arr.shape}, dtype={mask_arr.dtype}"
+            )
+        bitset = pack_allow_bitset(mask_arr, n_docs)
+        allowed_i32 = np.flatnonzero(mask_arr).astype(np.int32)
+        return bitset, allowed_i32
+
+    assert allow_ids is not None
+    if isinstance(allow_ids, np.ndarray) and allow_ids.dtype == np.bool_:
+        if allow_ids.ndim != 1 or int(allow_ids.shape[0]) != int(n_docs):
+            raise ValueError(
+                f"Boolean allow_ids must be 1D of length {n_docs}, got shape {allow_ids.shape}"
+            )
+        bitset = pack_allow_bitset(allow_ids, n_docs)
+        allowed_i32 = np.flatnonzero(allow_ids).astype(np.int32)
+        return bitset, allowed_i32
+
+    bitset = pack_allow_bitset(allow_ids, n_docs)
+    if n_docs == 0:
+        return bitset, np.empty((0,), dtype=np.int32)
+    if isinstance(allow_ids, np.ndarray):
+        arr = allow_ids
+    elif isinstance(allow_ids, (set, frozenset)):
+        arr = np.asarray(list(allow_ids), dtype=np.int64) if allow_ids else np.empty((0,), dtype=np.int64)
+    else:
+        arr = np.asarray(list(allow_ids) if not isinstance(allow_ids, Sequence) else allow_ids)
+    if arr.dtype == np.bool_:
+        return bitset, np.flatnonzero(arr).astype(np.int32)
+    if arr.size == 0:
+        return bitset, np.empty((0,), dtype=np.int32)
+    ids_i64 = arr.astype(np.int64, copy=False)
+    valid = ids_i64[(ids_i64 >= 0) & (ids_i64 < n_docs)]
+    if valid.size == 0:
+        return bitset, np.empty((0,), dtype=np.int32)
+    return bitset, np.unique(valid).astype(np.int32)
 
 
 def validate_vector_space(
@@ -752,6 +927,8 @@ class CompactRetrievalIndex:
         self.binary_bits: int = 0
         self.nf4_use_rht: bool = bool(nf4_use_rht)
         self.nf4_rht_seed: int = int(nf4_rht_seed)
+        self._mmap_handle: mmap.mmap | None = None
+        self._mmap_file: Any | None = None
 
         if resolved_mode in ("int8", "mrl_int8", "binary_int8"):
             self.codes_i8, self.scales_f16 = quantize_int8_symmetric(work)
@@ -1032,7 +1209,280 @@ class CompactRetrievalIndex:
         obj.binary_bits = eff_binary_bits
         obj.nf4_use_rht = bool(nf4_use_rht)
         obj.nf4_rht_seed = int(nf4_rht_seed)
+        obj._mmap_handle = None
+        obj._mmap_file = None
         return obj
+
+    def close(self) -> None:
+        """Release any read-only `mmap` backing views and close file handles."""
+        if getattr(self, "_mmap_handle", None) is None and getattr(self, "_mmap_file", None) is None:
+            return
+        self.codes_i8 = None
+        self.codes_nf4 = None
+        self.scales_f16 = None
+        self.binary_u8 = None
+        self.dense_vecs = None
+        self.doc_offsets = None
+        self.window_to_doc = None
+        mm = self._mmap_handle
+        self._mmap_handle = None
+        fobj = self._mmap_file
+        self._mmap_file = None
+        try:
+            if mm is not None:
+                with contextlib.suppress(BufferError):
+                    mm.close()
+        finally:
+            if fobj is not None:
+                fobj.close()
+
+    def __enter__(self) -> "CompactRetrievalIndex":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def save_mmap(self, dir_path: Path | str) -> Path:
+        """Persist this index as a 64-byte-aligned binary shard + JSON header for zero-copy multi-worker `mmap`."""
+        out_dir = Path(dir_path).expanduser().resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        bin_path = out_dir / "index.bin"
+        manifest_path = out_dir / "manifest.json"
+
+        raw_arrays: list[tuple[str, np.ndarray | None]] = [
+            ("codes_i8", self.codes_i8),
+            ("codes_nf4", self.codes_nf4),
+            ("scales_f16", self.scales_f16),
+            ("binary_u8", self.binary_u8),
+            ("dense_vecs", self.dense_vecs),
+            ("doc_offsets", self.doc_offsets),
+            ("window_to_doc", self.window_to_doc),
+        ]
+
+        sections: dict[str, dict[str, Any]] = {}
+        payloads: list[tuple[str, int, bytes]] = []
+        cursor = _COMPACT_MMAP_ALIGN  # Reserve 64-byte magic prefix so file is always >= 64B & aligned
+        for name, arr in raw_arrays:
+            if arr is None:
+                continue
+            contig = np.ascontiguousarray(arr)
+            off = _align64(cursor)
+            raw_bytes = contig.tobytes()
+            sections[name] = {
+                "offset": int(off),
+                "nbytes": int(len(raw_bytes)),
+                "dtype": contig.dtype.str,
+                "shape": [int(s) for s in contig.shape],
+            }
+            payloads.append((name, off, raw_bytes))
+            cursor = off + len(raw_bytes)
+        total_bytes = _align64(cursor)
+
+        fd_bin, tmp_bin_name = tempfile.mkstemp(prefix=".index.bin.", suffix=".tmp", dir=str(out_dir))
+        os.close(fd_bin)
+        tmp_bin = Path(tmp_bin_name)
+        try:
+            with tmp_bin.open("wb") as fh:
+                fh.write(_COMPACT_MMAP_MAGIC + b"\x00" * (_COMPACT_MMAP_ALIGN - len(_COMPACT_MMAP_MAGIC)))
+                for _, off, raw_bytes in payloads:
+                    pad = off - fh.tell()
+                    if pad > 0:
+                        fh.write(b"\x00" * pad)
+                    fh.write(raw_bytes)
+                tail_pad = total_bytes - fh.tell()
+                if tail_pad > 0:
+                    fh.write(b"\x00" * tail_pad)
+            os.replace(tmp_bin, bin_path)
+        except BaseException:
+            tmp_bin.unlink(missing_ok=True)
+            raise
+
+        manifest: dict[str, Any] = {
+            "schemaVersion": _COMPACT_MMAP_SCHEMA_VERSION,
+            "format": "compact_retrieval_mmap_v1",
+            "alignment": _COMPACT_MMAP_ALIGN,
+            "totalBytes": int(total_bytes),
+            "mode": str(self.mode),
+            "dim": int(self.dim),
+            "rawDim": int(self.raw_dim),
+            "numWindows": int(self.num_windows),
+            "numDocs": int(self.num_docs),
+            "isMrlTrained": bool(self.is_mrl_trained),
+            "defaultAgg": str(self.default_agg),
+            "defaultHybridAlpha": float(self.default_hybrid_alpha),
+            "binaryBits": int(self.binary_bits),
+            "vectorSpace": self.vector_space,
+            "nf4UseRht": bool(self.nf4_use_rht),
+            "nf4RhtSeed": int(self.nf4_rht_seed),
+            "sections": sections,
+        }
+        raw_manifest = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        fd_m, tmp_m_name = tempfile.mkstemp(prefix=".manifest.json.", suffix=".tmp", dir=str(out_dir))
+        os.close(fd_m)
+        tmp_m = Path(tmp_m_name)
+        try:
+            tmp_m.write_bytes(raw_manifest)
+            os.replace(tmp_m, manifest_path)
+        except BaseException:
+            tmp_m.unlink(missing_ok=True)
+            raise
+        return out_dir
+
+    @classmethod
+    def load_mmap(
+        cls,
+        dir_path: Path | str,
+        *,
+        use_neon: bool = True,
+        cpu_backend: CpuBackendMode = "auto",
+        max_threads: int = 0,
+        madvise: bool = True,
+        willneed: bool = False,
+    ) -> "CompactRetrievalIndex":
+        """Open a 64-byte-aligned `CompactRetrievalIndex` via read-only zero-copy `mmap` (`madvise`)."""
+        base = Path(dir_path).expanduser()
+        if base.is_symlink():
+            raise ValueError(f"CompactRetrievalIndex mmap directory must not be a symlink: {dir_path}")
+        resolved_dir = base.resolve(strict=True)
+        if not resolved_dir.is_dir():
+            raise ValueError(f"CompactRetrievalIndex mmap path is not a directory: {resolved_dir}")
+
+        manifest_path = resolved_dir / "manifest.json"
+        bin_path = resolved_dir / "index.bin"
+        if manifest_path.is_symlink() or bin_path.is_symlink():
+            raise ValueError(f"CompactRetrievalIndex mmap shards must not be symlinks in {resolved_dir}")
+        if not manifest_path.is_file() or not bin_path.is_file():
+            raise ValueError(f"Missing manifest.json or index.bin in {resolved_dir}")
+
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict) or manifest.get("schemaVersion") != _COMPACT_MMAP_SCHEMA_VERSION:
+            raise ValueError(f"Unsupported CompactRetrievalIndex mmap manifest in {manifest_path}")
+        mode = str(manifest["mode"])
+        if mode not in VALID_INDEX_MODES or mode == "auto":
+            raise ValueError(f"Invalid CompactRetrievalIndex mode {mode!r} in {manifest_path}")
+
+        dim = int(manifest["dim"])
+        raw_dim = int(manifest["rawDim"])
+        num_windows = int(manifest["numWindows"])
+        num_docs = int(manifest["numDocs"])
+        default_agg = str(manifest["defaultAgg"])
+        if default_agg not in VALID_WINDOW_AGGS:
+            raise ValueError(f"Invalid defaultAgg {default_agg!r} in {manifest_path}")
+        vector_space = validate_vector_space(manifest.get("vectorSpace"), dim=dim)
+        sections = manifest.get("sections")
+        if not isinstance(sections, dict):
+            raise ValueError(f"Invalid sections mapping in {manifest_path}")
+
+        file_obj = bin_path.open("rb")
+        mm: mmap.mmap | None = None
+        views: dict[str, np.ndarray] = {}
+        try:
+            file_size = bin_path.stat().st_size
+            if file_size < _COMPACT_MMAP_ALIGN:
+                raise ValueError(f"Truncated CompactRetrievalIndex shard ({file_size}B): {bin_path}")
+            mm = mmap.mmap(file_obj.fileno(), 0, access=mmap.ACCESS_READ)
+            if mm[: len(_COMPACT_MMAP_MAGIC)] != _COMPACT_MMAP_MAGIC:
+                raise ValueError(f"Invalid CompactRetrievalIndex mmap magic in {bin_path}")
+            if madvise:
+                hints = ("MADV_SEQUENTIAL", "MADV_WILLNEED") if willneed else ("MADV_SEQUENTIAL",)
+                _safe_madvise(mm, hints)
+            mm_len = len(mm)
+
+            intervals: list[tuple[int, int, str]] = []
+            for sec_name, meta in sections.items():
+                if not isinstance(meta, dict):
+                    raise ValueError(f"Malformed section {sec_name!r} in {manifest_path}")
+                off = meta.get("offset")
+                nb = meta.get("nbytes")
+                dt_str = meta.get("dtype")
+                shape_raw = meta.get("shape")
+                if (
+                    isinstance(off, bool)
+                    or not isinstance(off, int)
+                    or isinstance(nb, bool)
+                    or not isinstance(nb, int)
+                    or not isinstance(dt_str, str)
+                    or not isinstance(shape_raw, list)
+                ):
+                    raise ValueError(f"Malformed metadata for section {sec_name!r} in {manifest_path}")
+                if off < _COMPACT_MMAP_ALIGN or off % _COMPACT_MMAP_ALIGN != 0:
+                    raise ValueError(
+                        f"Section {sec_name!r} offset {off} is not 64-byte aligned in {bin_path}"
+                    )
+                if nb < 0 or off + nb > mm_len:
+                    raise ValueError(
+                        f"Section {sec_name!r} bounds [{off}, {off + nb}) exceed shard size {mm_len}"
+                    )
+                dt = np.dtype(dt_str)
+                shape = tuple(int(s) for s in shape_raw)
+                count = 1
+                for s in shape:
+                    if s < 0:
+                        raise ValueError(f"Negative shape dim in section {sec_name!r}: {shape}")
+                    count *= s
+                if count * dt.itemsize != nb:
+                    raise ValueError(
+                        f"Section {sec_name!r} byte count {nb} != shape {shape} * {dt.itemsize}"
+                    )
+                if nb > 0:
+                    intervals.append((off, off + nb, sec_name))
+            intervals.sort()
+            for idx in range(1, len(intervals)):
+                if intervals[idx][0] < intervals[idx - 1][1]:
+                    raise ValueError(
+                        f"Overlapping sections {intervals[idx - 1][2]!r} and {intervals[idx][2]!r}"
+                    )
+
+            for sec_name, meta in sections.items():
+                dt = np.dtype(meta["dtype"])
+                shape = tuple(int(s) for s in meta["shape"])
+                count = 1
+                for s in shape:
+                    count *= s
+                views[sec_name] = np.frombuffer(
+                    mm, dtype=dt, count=count, offset=int(meta["offset"])
+                ).reshape(shape)
+
+            resolved_backend = resolve_cpu_backend(cpu_backend, use_neon=bool(use_neon))
+            obj = cls.__new__(cls)
+            obj.raw_dim = raw_dim
+            obj.num_windows = num_windows
+            obj.is_mrl_trained = bool(manifest.get("isMrlTrained", False))
+            obj.default_agg = default_agg  # type: ignore[assignment]
+            obj.default_hybrid_alpha = float(manifest.get("defaultHybridAlpha", 0.7))
+            obj.use_neon = bool(use_neon)
+            obj.cpu_backend = cpu_backend
+            obj.max_threads = int(max_threads)
+            obj.resolved_cpu_backend = resolved_backend
+            obj.doc_offsets = views.get("doc_offsets")
+            obj.window_to_doc = views.get("window_to_doc")
+            if obj.doc_offsets is not None and obj.window_to_doc is None:
+                obj.window_to_doc = np.repeat(
+                    np.arange(obj.doc_offsets.size - 1, dtype=np.int32),
+                    np.diff(obj.doc_offsets),
+                )
+            obj.num_docs = num_docs
+            obj.mode = mode
+            obj.dim = dim
+            obj.vector_space = vector_space
+            obj.codes_i8 = views.get("codes_i8")
+            obj.codes_nf4 = views.get("codes_nf4")
+            obj.scales_f16 = views.get("scales_f16")
+            obj.binary_u8 = views.get("binary_u8")
+            obj.dense_vecs = views.get("dense_vecs")
+            obj.binary_bits = int(manifest.get("binaryBits", 0))
+            obj.nf4_use_rht = bool(manifest.get("nf4UseRht", True))
+            obj.nf4_rht_seed = int(manifest.get("nf4RhtSeed", NF4_DEFAULT_RHT_SEED))
+            obj._mmap_handle = mm
+            obj._mmap_file = file_obj
+            return obj
+        except BaseException:
+            views.clear()
+            if mm is not None:
+                with contextlib.suppress(BufferError):
+                    mm.close()
+            file_obj.close()
+            raise
 
     @property
     def nbytes(self) -> int:
@@ -1143,6 +1593,400 @@ class CompactRetrievalIndex:
             doc_scores = win_scores
         return doc_scores[0] if was_1d else doc_scores
 
+    def _search_filtered(
+        self,
+        raw_q: np.ndarray,
+        q_trunc: np.ndarray,
+        k: int,
+        *,
+        rerank_top_r: int,
+        eff_agg: WindowAgg,
+        eff_alpha: float,
+        allow_bitset: np.ndarray,
+        allowed_docs: np.ndarray,
+        query_vector_space: str | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Exact in-scan filtered Top-K across all single-vector and multi-window modes."""
+        q_n = int(q_trunc.shape[0])
+        n_allowed = int(allowed_docs.size)
+        out_idx = np.full((q_n, k), -1, dtype=np.int32)
+        out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
+        if q_n == 0 or n_allowed == 0:
+            return out_idx, out_sc
+
+        eff_k = min(int(k), n_allowed)
+
+        # Single-vector index
+        if self.doc_offsets is None:
+            if self.mode == "binary_nf4" and self.binary_u8 is not None:
+                assert self.codes_nf4 is not None and self.scales_f16 is not None
+                eff_be, _ = get_cpu_retrieval_lib(cpu_backend=self.cpu_backend, use_neon=self.use_neon)
+                self.resolved_cpu_backend = eff_be
+                q_eff = (
+                    rht_transform_cpu(
+                        q_trunc,
+                        seed=self.nf4_rht_seed,
+                        inverse=False,
+                        use_neon=self.use_neon,
+                        cpu_backend=self.cpu_backend,
+                        max_threads=self.max_threads,
+                    )
+                    if self.nf4_use_rht
+                    else q_trunc
+                )
+                q_i8, q_sc = quantize_int8_symmetric(q_eff)
+                sub_nf4 = np.ascontiguousarray(self.codes_nf4[allowed_docs], dtype=np.uint8)
+                sub_sc = np.ascontiguousarray(self.scales_f16[allowed_docs], dtype=np.float16)
+                eff_r = max(int(rerank_top_r), int(k))
+                if n_allowed <= eff_r:
+                    scores = _nf4_dot_scores(
+                        q_i8,
+                        q_sc,
+                        sub_nf4,
+                        sub_sc,
+                        self.dim,
+                        use_neon=self.use_neon,
+                        cpu_backend=self.cpu_backend,
+                        max_threads=self.max_threads,
+                    )
+                    for qi in range(q_n):
+                        row = scores[qi]
+                        part = np.argpartition(-row, eff_k - 1)[:eff_k] if eff_k < n_allowed else np.arange(n_allowed)
+                        sub_ids = allowed_docs[part]
+                        sub_vals = row[part]
+                        order = np.lexsort((sub_ids, -sub_vals))
+                        out_idx[qi, :eff_k] = sub_ids[order]
+                        out_sc[qi, :eff_k] = sub_vals[order]
+                    return out_idx, out_sc
+                q_bits = pack_binary_bits(q_eff, bits=self.binary_bits)
+                sub_bits = np.ascontiguousarray(self.binary_u8[allowed_docs], dtype=np.uint8)
+                loc_i, loc_s = _binary_topr_rerank_nf4(
+                    q_bits,
+                    q_i8,
+                    q_sc,
+                    sub_bits,
+                    sub_nf4,
+                    sub_sc,
+                    self.dim,
+                    top_r=min(eff_r, n_allowed),
+                    top_k=eff_k,
+                    use_neon=self.use_neon,
+                    cpu_backend=self.cpu_backend,
+                    max_threads=self.max_threads,
+                )
+                valid = loc_i >= 0
+                out_idx[:, :eff_k] = np.where(valid, allowed_docs[np.maximum(loc_i, 0)], np.int32(-1))
+                out_sc[:, :eff_k] = np.where(valid, loc_s, np.float32(-1e30))
+                return out_idx, out_sc
+
+            if self.mode == "binary_int8" and self.binary_u8 is not None:
+                assert self.codes_i8 is not None and self.scales_f16 is not None
+                eff_be, _ = get_cpu_retrieval_lib(cpu_backend=self.cpu_backend, use_neon=self.use_neon)
+                self.resolved_cpu_backend = eff_be
+                q_i8, q_sc = quantize_int8_symmetric(q_trunc)
+                sub_i8 = np.ascontiguousarray(self.codes_i8[allowed_docs], dtype=np.int8)
+                sub_sc = np.ascontiguousarray(self.scales_f16[allowed_docs], dtype=np.float16)
+                eff_r = max(int(rerank_top_r), int(k))
+                if n_allowed <= eff_r:
+                    scores = _int8_dot_scores(
+                        q_i8,
+                        q_sc,
+                        sub_i8,
+                        sub_sc,
+                        use_neon=self.use_neon,
+                        cpu_backend=self.cpu_backend,
+                        max_threads=self.max_threads,
+                    )
+                    for qi in range(q_n):
+                        row = scores[qi]
+                        part = np.argpartition(-row, eff_k - 1)[:eff_k] if eff_k < n_allowed else np.arange(n_allowed)
+                        sub_ids = allowed_docs[part]
+                        sub_vals = row[part]
+                        order = np.lexsort((sub_ids, -sub_vals))
+                        out_idx[qi, :eff_k] = sub_ids[order]
+                        out_sc[qi, :eff_k] = sub_vals[order]
+                    return out_idx, out_sc
+                src_q = raw_q if self.binary_bits > self.dim else q_trunc
+                q_bits = pack_binary_bits(src_q, bits=self.binary_bits)
+                sub_bits = np.ascontiguousarray(self.binary_u8[allowed_docs], dtype=np.uint8)
+                loc_i, loc_s = _binary_topr_rerank_int8(
+                    q_bits,
+                    q_i8,
+                    q_sc,
+                    sub_bits,
+                    sub_i8,
+                    sub_sc,
+                    top_r=min(eff_r, n_allowed),
+                    top_k=eff_k,
+                    use_neon=self.use_neon,
+                    cpu_backend=self.cpu_backend,
+                    max_threads=self.max_threads,
+                )
+                valid = loc_i >= 0
+                out_idx[:, :eff_k] = np.where(valid, allowed_docs[np.maximum(loc_i, 0)], np.int32(-1))
+                out_sc[:, :eff_k] = np.where(valid, loc_s, np.float32(-1e30))
+                return out_idx, out_sc
+
+            if self.codes_nf4 is not None and self.scales_f16 is not None:
+                # Feature-detect Wave 1 C++ allow_bitset wrapper when dense filter
+                nf4_fn = getattr(_cpu_kernels, "nf4_topk_dense", None)
+                if n_allowed * 4 > self.num_docs and _fn_accepts_kwarg(nf4_fn, "allow_bitset"):
+                    q_eff = (
+                        rht_transform_cpu(
+                            q_trunc,
+                            seed=self.nf4_rht_seed,
+                            inverse=False,
+                            use_neon=self.use_neon,
+                            cpu_backend=self.cpu_backend,
+                            max_threads=self.max_threads,
+                        )
+                        if self.nf4_use_rht
+                        else q_trunc
+                    )
+                    q_i8, q_sc = quantize_int8_symmetric(q_eff)
+                    return nf4_fn(
+                        q_i8,
+                        q_sc,
+                        self.codes_nf4,
+                        self.scales_f16,
+                        self.dim,
+                        k=k,
+                        allow_bitset=allow_bitset,
+                        use_neon=self.use_neon,
+                        cpu_backend=self.cpu_backend,
+                        max_threads=self.max_threads,
+                    )
+                q_eff = (
+                    rht_transform_cpu(
+                        q_trunc,
+                        seed=self.nf4_rht_seed,
+                        inverse=False,
+                        use_neon=self.use_neon,
+                        cpu_backend=self.cpu_backend,
+                        max_threads=self.max_threads,
+                    )
+                    if self.nf4_use_rht
+                    else q_trunc
+                )
+                q_i8, q_sc = quantize_int8_symmetric(q_eff)
+                if n_allowed * 4 <= self.num_docs * 3:
+                    eff_be, lib = get_cpu_retrieval_lib(cpu_backend=self.cpu_backend, use_neon=self.use_neon)
+                    self.resolved_cpu_backend = eff_be
+                    sub_nf4 = np.ascontiguousarray(self.codes_nf4[allowed_docs], dtype=np.uint8)
+                    sub_sc = np.ascontiguousarray(self.scales_f16[allowed_docs], dtype=np.float16)
+                    if lib is not None:
+                        qc = np.ascontiguousarray(q_i8, dtype=np.int8)
+                        qs_u16 = np.ascontiguousarray(q_sc, dtype=np.float16).view(np.uint16)
+                        ds_u16 = sub_sc.view(np.uint16)
+                        loc_i = np.empty((q_n, eff_k), dtype=np.int32)
+                        loc_s = np.empty((q_n, eff_k), dtype=np.float32)
+                        lib.fast_cpu_nf4_topk(
+                            qc.ctypes.data,
+                            qs_u16.ctypes.data,
+                            sub_nf4.ctypes.data,
+                            ds_u16.ctypes.data,
+                            int(q_n),
+                            int(n_allowed),
+                            int(self.dim),
+                            int(eff_k),
+                            int(self.max_threads),
+                            loc_i.ctypes.data,
+                            loc_s.ctypes.data,
+                        )
+                        valid = loc_i >= 0
+                        out_idx[:, :eff_k] = np.where(valid, allowed_docs[np.maximum(loc_i, 0)], np.int32(-1))
+                        out_sc[:, :eff_k] = np.where(valid, loc_s, np.float32(-1e30))
+                        return out_idx, out_sc
+                    scores_sub = _nf4_dot_scores(
+                        q_i8,
+                        q_sc,
+                        sub_nf4,
+                        sub_sc,
+                        self.dim,
+                        use_neon=self.use_neon,
+                        cpu_backend=self.cpu_backend,
+                        max_threads=self.max_threads,
+                    )
+                else:
+                    scores_all = _nf4_dot_scores(
+                        q_i8,
+                        q_sc,
+                        self.codes_nf4,
+                        self.scales_f16,
+                        self.dim,
+                        use_neon=self.use_neon,
+                        cpu_backend=self.cpu_backend,
+                        max_threads=self.max_threads,
+                    )
+                    scores_sub = scores_all[:, allowed_docs]
+                for qi in range(q_n):
+                    row = scores_sub[qi]
+                    part = np.argpartition(-row, eff_k - 1)[:eff_k] if eff_k < n_allowed else np.arange(n_allowed)
+                    sub_ids = allowed_docs[part]
+                    sub_vals = row[part]
+                    order = np.lexsort((sub_ids, -sub_vals))
+                    out_idx[qi, :eff_k] = sub_ids[order]
+                    out_sc[qi, :eff_k] = sub_vals[order]
+                return out_idx, out_sc
+
+            if self.codes_i8 is not None and self.scales_f16 is not None:
+                i8_fn = getattr(_cpu_kernels, "int8_topk_dense", None)
+                if n_allowed * 4 > self.num_docs and _fn_accepts_kwarg(i8_fn, "allow_bitset"):
+                    q_i8, q_sc = quantize_int8_symmetric(q_trunc)
+                    return i8_fn(
+                        q_i8,
+                        q_sc,
+                        self.codes_i8,
+                        self.scales_f16,
+                        k=k,
+                        allow_bitset=allow_bitset,
+                        use_neon=self.use_neon,
+                        cpu_backend=self.cpu_backend,
+                        max_threads=self.max_threads,
+                    )
+                q_i8, q_sc = quantize_int8_symmetric(q_trunc)
+                if n_allowed * 4 <= self.num_docs * 3:
+                    eff_be, lib = get_cpu_retrieval_lib(cpu_backend=self.cpu_backend, use_neon=self.use_neon)
+                    self.resolved_cpu_backend = eff_be
+                    sub_i8 = np.ascontiguousarray(self.codes_i8[allowed_docs], dtype=np.int8)
+                    sub_sc = np.ascontiguousarray(self.scales_f16[allowed_docs], dtype=np.float16)
+                    if lib is not None:
+                        qc = np.ascontiguousarray(q_i8, dtype=np.int8)
+                        qs_u16 = np.ascontiguousarray(q_sc, dtype=np.float16).view(np.uint16)
+                        ds_u16 = sub_sc.view(np.uint16)
+                        loc_i = np.empty((q_n, eff_k), dtype=np.int32)
+                        loc_s = np.empty((q_n, eff_k), dtype=np.float32)
+                        lib.fast_cpu_int8_topk(
+                            qc.ctypes.data,
+                            qs_u16.ctypes.data,
+                            sub_i8.ctypes.data,
+                            ds_u16.ctypes.data,
+                            int(q_n),
+                            int(n_allowed),
+                            int(self.dim),
+                            int(eff_k),
+                            int(self.max_threads),
+                            loc_i.ctypes.data,
+                            loc_s.ctypes.data,
+                        )
+                        valid = loc_i >= 0
+                        out_idx[:, :eff_k] = np.where(valid, allowed_docs[np.maximum(loc_i, 0)], np.int32(-1))
+                        out_sc[:, :eff_k] = np.where(valid, loc_s, np.float32(-1e30))
+                        return out_idx, out_sc
+                    scores_sub = _int8_dot_scores(
+                        q_i8,
+                        q_sc,
+                        sub_i8,
+                        sub_sc,
+                        use_neon=self.use_neon,
+                        cpu_backend=self.cpu_backend,
+                        max_threads=self.max_threads,
+                    )
+                else:
+                    scores_all = _int8_dot_scores(
+                        q_i8,
+                        q_sc,
+                        self.codes_i8,
+                        self.scales_f16,
+                        use_neon=self.use_neon,
+                        cpu_backend=self.cpu_backend,
+                        max_threads=self.max_threads,
+                    )
+                    scores_sub = scores_all[:, allowed_docs]
+                for qi in range(q_n):
+                    row = scores_sub[qi]
+                    part = np.argpartition(-row, eff_k - 1)[:eff_k] if eff_k < n_allowed else np.arange(n_allowed)
+                    sub_ids = allowed_docs[part]
+                    sub_vals = row[part]
+                    order = np.lexsort((sub_ids, -sub_vals))
+                    out_idx[qi, :eff_k] = sub_ids[order]
+                    out_sc[qi, :eff_k] = sub_vals[order]
+                return out_idx, out_sc
+
+            assert self.dense_vecs is not None
+            sub_dense = self.dense_vecs[allowed_docs].astype(np.float32, copy=False)
+            scores_sub = np.ascontiguousarray(q_trunc @ sub_dense.T, dtype=np.float32)
+            for qi in range(q_n):
+                row = scores_sub[qi]
+                part = np.argpartition(-row, eff_k - 1)[:eff_k] if eff_k < n_allowed else np.arange(n_allowed)
+                sub_ids = allowed_docs[part]
+                sub_vals = row[part]
+                order = np.lexsort((sub_ids, -sub_vals))
+                out_idx[qi, :eff_k] = sub_ids[order]
+                out_sc[qi, :eff_k] = sub_vals[order]
+            return out_idx, out_sc
+
+        # Multi-window index: gather ONLY windows of allowed documents for 100% in-scan filtering
+        starts = self.doc_offsets[allowed_docs]
+        ends = self.doc_offsets[allowed_docs + 1]
+        lens = ends - starts
+        sub_offsets = np.zeros((n_allowed + 1,), dtype=np.int32)
+        np.cumsum(lens, out=sub_offsets[1:])
+        total_sub_w = int(sub_offsets[-1])
+        if total_sub_w == 0:
+            return out_idx, out_sc
+
+        spans = [
+            np.arange(int(s), int(e), dtype=np.int32)
+            for s, e in zip(starts.tolist(), ends.tolist())
+            if e > s
+        ]
+        flat_w = np.concatenate(spans)
+
+        # For binary modes with high selectivity (n_allowed <= rerank_top_r), bypass binary Hamming for exact recall!
+        prequant_mode = "int8" if self.mode == "mrl_int8" else self.mode
+        bypass_binary = prequant_mode in ("binary_int8", "binary_nf4") and n_allowed <= max(
+            int(rerank_top_r), int(k)
+        )
+        eff_sub_mode = (
+            "int8"
+            if (bypass_binary and prequant_mode == "binary_int8")
+            else ("nf4_vqtbl" if (bypass_binary and prequant_mode == "binary_nf4") else prequant_mode)
+        )
+        sub_idx = CompactRetrievalIndex.from_prequantized(
+            mode=eff_sub_mode,  # type: ignore[arg-type]
+            dim=self.dim,
+            codes_i8=np.ascontiguousarray(self.codes_i8[flat_w], dtype=np.int8)
+            if self.codes_i8 is not None
+            else None,
+            codes_nf4=np.ascontiguousarray(self.codes_nf4[flat_w], dtype=np.uint8)
+            if self.codes_nf4 is not None
+            else None,
+            scales_f16=np.ascontiguousarray(self.scales_f16[flat_w], dtype=np.float16)
+            if self.scales_f16 is not None
+            else None,
+            binary_u8=np.ascontiguousarray(self.binary_u8[flat_w], dtype=np.uint8)
+            if (self.binary_u8 is not None and not bypass_binary)
+            else None,
+            binary_bits=self.binary_bits if (self.binary_u8 is not None and not bypass_binary) else None,
+            dense_vecs=np.ascontiguousarray(self.dense_vecs[flat_w])
+            if self.dense_vecs is not None
+            else None,
+            doc_offsets=sub_offsets,
+            raw_dim=self.raw_dim,
+            is_mrl_trained=self.is_mrl_trained,
+            agg=eff_agg,
+            hybrid_alpha=eff_alpha,
+            use_neon=self.use_neon,
+            cpu_backend=self.cpu_backend,
+            max_threads=self.max_threads,
+            vector_space=self.vector_space,
+            nf4_use_rht=self.nf4_use_rht,
+            nf4_rht_seed=self.nf4_rht_seed,
+        )
+        loc_i, loc_s = sub_idx.search(
+            raw_q,
+            k=eff_k,
+            rerank_top_r=rerank_top_r,
+            agg=eff_agg,
+            hybrid_alpha=eff_alpha,
+            query_vector_space=query_vector_space,
+        )
+        valid = loc_i >= 0
+        out_idx[:, :eff_k] = np.where(valid, allowed_docs[np.maximum(loc_i, 0)], np.int32(-1))
+        out_sc[:, :eff_k] = np.where(valid, loc_s, np.float32(-1e30))
+        return out_idx, out_sc
+
     def search(
         self,
         query_vecs: np.ndarray,
@@ -1152,6 +1996,8 @@ class CompactRetrievalIndex:
         agg: WindowAgg | None = None,
         hybrid_alpha: float | None = None,
         query_vector_space: str | None = None,
+        allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
+        allow_mask: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return `(top_indices, top_scores)` of shape `[Q, k]` (`[k]` when `query_vecs` is 1D)."""
         if k <= 0:
@@ -1165,10 +2011,27 @@ class CompactRetrievalIndex:
         q_n = int(q_trunc.shape[0])
         eff_k = min(int(k), max(1, self.num_docs)) if self.num_docs > 0 else int(k)
 
+        allow_bitset, allowed_docs = _resolve_allow_filter(allow_ids, allow_mask, self.num_docs)
+
         if self.num_docs == 0 or q_n == 0:
             empty_i = np.full((q_n, k), -1, dtype=np.int32)
             empty_s = np.full((q_n, k), -1e30, dtype=np.float32)
             return (empty_i[0], empty_s[0]) if was_1d else (empty_i, empty_s)
+
+        if allow_bitset is not None:
+            assert allowed_docs is not None
+            f_idx, f_sc = self._search_filtered(
+                raw_q,
+                q_trunc,
+                int(k),
+                rerank_top_r=rerank_top_r,
+                eff_agg=eff_agg,
+                eff_alpha=eff_alpha,
+                allow_bitset=allow_bitset,
+                allowed_docs=allowed_docs,
+                query_vector_space=query_vector_space,
+            )
+            return (f_idx[0], f_sc[0]) if was_1d else (f_idx, f_sc)
 
         if self.mode == "binary_nf4" and self.binary_u8 is not None and self.doc_offsets is None:
             assert self.codes_nf4 is not None and self.scales_f16 is not None
@@ -1678,7 +2541,7 @@ def build_compressed_index(
     pq_iters: int = 12,
     l5_encoder: L5EncoderMode = "B2_4x2",
     fallback_to_e8: bool = False,
-    use_metal: bool | None = None,
+    use_metal: bool | Literal["auto"] | None = None,
     vector_space: str | None = None,
 ) -> Any:
     """Build a `.vpack v3` `CompressedVPackIndex` (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, or `l5_r4`)."""
@@ -1702,7 +2565,7 @@ def score_compressed_dense(
     index: Any,
     query_vecs: np.ndarray,
     *,
-    use_metal: bool | None = None,
+    use_metal: bool | Literal["auto"] | None = None,
     query_bits: int = 4,
     query_vector_space: str | None = None,
 ) -> np.ndarray:
@@ -1723,9 +2586,11 @@ def search_compressed_dense(
     *,
     rerank_top_r: int = 100,
     rerank_fp16: np.ndarray | None = None,
-    use_metal: bool | None = None,
+    use_metal: bool | Literal["auto"] | None = None,
     query_bits: int = 4,
     query_vector_space: str | None = None,
+    allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
+    allow_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Search a `CompressedVPackIndex` for Dense top-k (optional Stage-2 FP16 rerank, default R=100)."""
     cidx = _unwrap_compressed_index(index)
@@ -1737,6 +2602,8 @@ def search_compressed_dense(
         use_metal=use_metal,
         query_bits=query_bits,
         query_vector_space=query_vector_space,
+        allow_ids=allow_ids,
+        allow_mask=allow_mask,
     )
 
 
@@ -2008,12 +2875,14 @@ def search_engine_compressed_vectors(
     doc_offsets: np.ndarray | Sequence[int] | None = None,
     rerank_top_r: int | None = None,
     rerank_fp16: np.ndarray | None = None,
-    use_metal: bool | None = None,
+    use_metal: bool | Literal["auto"] | None = None,
     query_bits: int = 4,
     multivector_query: bool = False,
     return_doc_ids: bool = False,
     small_corpus_bypass: bool = True,
     query_vector_space: str | None = None,
+    allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
+    allow_mask: np.ndarray | None = None,
 ) -> tuple[Any, np.ndarray]:
     """Unified Dense / Multi-Vector MaxSim search over a `CompressedVPackIndex` or `VPackV3MmapHandle` (`fs-pr2h`)."""
     del is_mrl_trained  # Kept in signature for caller symmetry; truncation follows index.dim
@@ -2026,6 +2895,7 @@ def search_engine_compressed_vectors(
     )
     if k <= 0:
         raise ValueError(f"k must be positive, got {k}")
+    has_filter = allow_ids is not None or allow_mask is not None
     is_mv = cidx.is_multi_vector or doc_offsets is not None
     eff_top_r = int(rerank_top_r) if rerank_top_r is not None else int(cidx.default_rerank_top_r)
     q_norm = _prepare_query_array_for_index(
@@ -2045,7 +2915,8 @@ def search_engine_compressed_vectors(
         eff_k = min(int(k), cidx.num_vectors)
         eff_r = min(max(eff_k, eff_top_r), cidx.num_vectors)
         if (
-            small_corpus_bypass
+            not has_filter
+            and small_corpus_bypass
             and rr_store is not None
             and cidx.num_vectors > 0
             and q2.shape[0] > 0
@@ -2064,6 +2935,8 @@ def search_engine_compressed_vectors(
                 use_metal=use_metal,
                 query_bits=query_bits,
                 query_vector_space=query_vector_space,
+                allow_ids=allow_ids,
+                allow_mask=allow_mask,
             )
     else:
         offs = (
@@ -2092,7 +2965,8 @@ def search_engine_compressed_vectors(
         eff_r = min(max(eff_k, eff_top_r), n_docs) if n_docs > 0 else 0
         q3 = q_in[None, :, :] if q_in.ndim == 2 else q_in
         if (
-            small_corpus_bypass
+            not has_filter
+            and small_corpus_bypass
             and rr_store is not None
             and n_docs > 0
             and q3.shape[0] > 0
@@ -2111,6 +2985,8 @@ def search_engine_compressed_vectors(
                 rerank_fp16=rerank_fp16,
                 use_metal=use_metal,
                 query_vector_space=query_vector_space,
+                allow_ids=allow_ids,
+                allow_mask=allow_mask,
             )
 
     if return_doc_ids:
@@ -2123,7 +2999,7 @@ def score_compressed_maxsim(
     query_toks: np.ndarray,
     *,
     doc_offsets: np.ndarray | list[int] | tuple[int, ...] | None = None,
-    use_metal: bool | None = None,
+    use_metal: bool | Literal["auto"] | None = None,
     query_vector_space: str | None = None,
 ) -> np.ndarray:
     """Compute Stage-1 compressed multi-vector `MaxSim` document scores over a `CompressedVPackIndex`."""
@@ -2144,8 +3020,10 @@ def search_compressed_maxsim(
     doc_offsets: np.ndarray | list[int] | tuple[int, ...] | None = None,
     rerank_top_r: int = 32,
     rerank_fp16: np.ndarray | None = None,
-    use_metal: bool | None = None,
+    use_metal: bool | Literal["auto"] | None = None,
     query_vector_space: str | None = None,
+    allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
+    allow_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Search a `CompressedVPackIndex` for `MaxSim` top-k (optional Stage-2 FP16 rerank, default R=32)."""
     cidx = _unwrap_compressed_index(index)
@@ -2157,4 +3035,6 @@ def search_compressed_maxsim(
         rerank_fp16=rerank_fp16,
         use_metal=use_metal,
         query_vector_space=query_vector_space,
+        allow_ids=allow_ids,
+        allow_mask=allow_mask,
     )

@@ -89,6 +89,8 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_vpack_l5_qtiled_cpu.py \
 		packages/fast-shared/tests/test_fs_fecx_cpu.py \
 		packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
+		packages/fast-shared/tests/test_linux_x64_multi_isa_cpu.py \
+		packages/fast-shared/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
 		packages/fast-gpt-oss/tests/test_h1w7_nax_mxfp4_and_hydragen_cpu.py \
 		packages/fast-shared/tests/test_hutchinson_kkt_calibrator_cpu.py \
 		packages/fast-shared/tests/test_gptq_and_mixed_bit_calibrator_cpu.py \
