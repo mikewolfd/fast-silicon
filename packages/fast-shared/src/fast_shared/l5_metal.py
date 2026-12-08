@@ -77,6 +77,7 @@ DEFAULT_L5_GROUPED_MIN_TOKENS: int = 8
 DEFAULT_L5_FUSED_SWIGLU_MIN_ROWS: int = 256
 DEFAULT_L5_RHT_BLOCK_SIZE: int = 4096
 DEFAULT_L5_RHT_SEED: int = 1000
+L5_NAX_BK_PADDED: int = 72
 
 
 # ---------------------------------------------------------------------------
@@ -102,7 +103,8 @@ _ENC_KERNELS: dict[tuple[str, int, bool, bool, int], Any] = {}
 _BSEP_KERNELS: dict[tuple[int, int, int, int, bool, bool], Any] = {}
 _BSEP_MT_KERNELS: dict[tuple[int, int, int, int, int, bool, bool], Any] = {}
 _SPARSE_GRP_KERNELS: dict[tuple[int, int, int, int, bool, bool, bool], Any] = {}
-_NAX_KERNELS: dict[tuple[str, int, int, int, bool, bool, str, bool], Any] = {}
+_NAX_MPP_KERNELS: dict[tuple[Any, ...], Any] = {}
+_NAX_TILE_KERNELS: dict[tuple[Any, ...], Any] = {}
 _MMA_KERNELS: dict[tuple[str, int, int, int, bool, bool, str, bool], Any] = {}
 
 
@@ -2297,7 +2299,7 @@ def gather_qmm_l5(
 
 
 # ---------------------------------------------------------------------------
-# 4A. Apple10 NAX (`MPP::matmul2d`, `BK = 64`) Tiled L_5 Kernel (Dense + Grouped)
+# 4A. Apple10 NAX Zero-`tg_x` (`MPP::matmul2d` & `NAXTile`, `BK = 64`) L_5 Kernels
 # ---------------------------------------------------------------------------
 
 
@@ -2308,10 +2310,14 @@ def _build_nax_header() -> str:
     const_tables = _l5_const_tables_metal_snippet()
     _NAX_HEADER_CACHE = f"""
 #include <metal_stdlib>
+#include <metal_simdgroup>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 using namespace mpp::tensor_ops;
+
+#define L5_NAX_UNROLL _Pragma("clang loop unroll(full)")
+#define L5_NAX_NO_UNROLL _Pragma("clang loop unroll(disable)")
 {const_tables}
 
 inline void decode_l5_32d_r3_tg(
@@ -2320,7 +2326,7 @@ inline void decode_l5_32d_r3_tg(
     half4 sh_h = half4(half(shift_val));
     half4 sc_h = half4(half(sc));
     threadgroup half4* d4 = reinterpret_cast<threadgroup half4*>(dst);
-    #pragma unroll
+    L5_NAX_UNROLL
     for (uint ch = 0u; ch < 8u; ++ch) {{
         uint sh = ch << 2;
         uint b4 = b_mask >> sh, z04 = z0_mask >> sh;
@@ -2337,7 +2343,7 @@ inline void decode_l5_32d_r3_tg(
     float4 sh_f = float4(shift_val);
     float4 sc_f = float4(sc);
     threadgroup bfloat4* d4 = reinterpret_cast<threadgroup bfloat4*>(dst);
-    #pragma unroll
+    L5_NAX_UNROLL
     for (uint ch = 0u; ch < 8u; ++ch) {{
         uint sh = ch << 2;
         uint b4 = b_mask >> sh, z04 = z0_mask >> sh;
@@ -2354,7 +2360,7 @@ inline void decode_l5_32d_r4_tg(
     half4 sh_h = half4(half(shift_val));
     half4 sc_h = half4(half(sc));
     threadgroup half4* d4 = reinterpret_cast<threadgroup half4*>(dst);
-    #pragma unroll
+    L5_NAX_UNROLL
     for (uint ch = 0u; ch < 8u; ++ch) {{
         uint sh = ch << 2;
         uint b4 = b_mask >> sh, z04 = z0_mask >> sh, z14 = z1_mask >> sh;
@@ -2372,7 +2378,7 @@ inline void decode_l5_32d_r4_tg(
     float4 sh_f = float4(shift_val);
     float4 sc_f = float4(sc);
     threadgroup bfloat4* d4 = reinterpret_cast<threadgroup bfloat4*>(dst);
-    #pragma unroll
+    L5_NAX_UNROLL
     for (uint ch = 0u; ch < 8u; ++ch) {{
         uint sh = ch << 2;
         uint b4 = b_mask >> sh, z04 = z0_mask >> sh, z14 = z1_mask >> sh;
@@ -2390,7 +2396,7 @@ inline void decode_l5_32d_r5_tg(
     half4 sh_h = half4(half(shift_val));
     half4 sc_h = half4(half(sc));
     threadgroup half4* d4 = reinterpret_cast<threadgroup half4*>(dst);
-    #pragma unroll
+    L5_NAX_UNROLL
     for (uint ch = 0u; ch < 8u; ++ch) {{
         uint sh = ch << 2;
         uint b4 = b_mask >> sh, z04 = z0_mask >> sh, z14 = z1_mask >> sh, z24 = z2_mask >> sh;
@@ -2409,7 +2415,7 @@ inline void decode_l5_32d_r5_tg(
     float4 sh_f = float4(shift_val);
     float4 sc_f = float4(sc);
     threadgroup bfloat4* d4 = reinterpret_cast<threadgroup bfloat4*>(dst);
-    #pragma unroll
+    L5_NAX_UNROLL
     for (uint ch = 0u; ch < 8u; ++ch) {{
         uint sh = ch << 2;
         uint b4 = b_mask >> sh, z04 = z0_mask >> sh, z14 = z1_mask >> sh, z24 = z2_mask >> sh;
@@ -2421,19 +2427,369 @@ inline void decode_l5_32d_r5_tg(
         d4[ch] = bfloat4(v * sc_f);
     }}
 }}
+
+inline uint2 l5_nax_load_u2(const device uint* p) {{
+    return *reinterpret_cast<const device uint2*>(p);
+}}
+
+inline uint2 l5_nax_load_u2(const constant uint* p) {{
+    return uint2(p[0], p[1]);
+}}
+
+inline uint4 l5_nax_load_u4(const device uint* p) {{
+    return *reinterpret_cast<const device uint4*>(p);
+}}
+
+inline uint4 l5_nax_load_u4(const constant uint* p) {{
+    return uint4(p[0], p[1], p[2], p[3]);
+}}
+
+inline short2 l5_nax_get_coord(ushort simd_lid) {{
+    const short qid = short(simd_lid >> 2);
+    const short fm = ((qid & 4) | (short(simd_lid >> 1) & 3));
+    const short fn = ((qid & 2) | (short(simd_lid) & 1)) * 4;
+    return short2(fn, fm);
+}}
+
+template <typename OpT>
+inline metal::vec<OpT, 4> l5_nax_load4(const device OpT* p) {{
+    return *reinterpret_cast<const device metal::vec<OpT, 4>*>(p);
+}}
+
+template <typename OpT>
+inline metal::vec<OpT, 4> l5_nax_load4(const constant OpT* p) {{
+    return metal::vec<OpT, 4>(p[0], p[1], p[2], p[3]);
+}}
+
+template <typename OpT>
+inline metal::vec<OpT, 4> l5_nax_load4(const device float* p) {{
+    const float4 v = *reinterpret_cast<const device float4*>(p);
+    return metal::vec<OpT, 4>(OpT(v.x), OpT(v.y), OpT(v.z), OpT(v.w));
+}}
+
+template <typename OpT>
+inline metal::vec<OpT, 4> l5_nax_load4(const constant float* p) {{
+    return metal::vec<OpT, 4>(OpT(p[0]), OpT(p[1]), OpT(p[2]), OpT(p[3]));
+}}
+
+template <typename OpT, typename InPtr>
+inline void l5_nax_frag_load_dev_aligned(
+    thread metal::vec<OpT, 8>& dst,
+    InPtr src,
+    int ld,
+    short2 sc,
+    short off_r,
+    short off_c
+) {{
+    const int c = int(sc.x + off_c);
+    const int r0 = int(sc.y + off_r);
+    const int r1 = r0 + 8;
+    const metal::vec<OpT, 4> v0 = l5_nax_load4<OpT>(src + (size_t)r0 * ld + c);
+    const metal::vec<OpT, 4> v1 = l5_nax_load4<OpT>(src + (size_t)r1 * ld + c);
+    dst[0] = v0[0]; dst[1] = v0[1]; dst[2] = v0[2]; dst[3] = v0[3];
+    dst[4] = v1[0]; dst[5] = v1[1]; dst[6] = v1[2]; dst[7] = v1[3];
+}}
+
+template <typename OpT, typename InPtr>
+inline void l5_nax_frag_load_dev_rows(
+    thread metal::vec<OpT, 8>& dst,
+    InPtr src,
+    int ld,
+    short2 sc,
+    short off_r,
+    short off_c,
+    short lim_r
+) {{
+    const int c = int(sc.x + off_c);
+    const short r0 = sc.y + off_r;
+    const short r1 = r0 + 8;
+    if (r0 < lim_r) {{
+        const metal::vec<OpT, 4> v0 = l5_nax_load4<OpT>(src + (size_t)r0 * ld + c);
+        dst[0] = v0[0]; dst[1] = v0[1]; dst[2] = v0[2]; dst[3] = v0[3];
+    }} else {{
+        dst[0] = OpT(0); dst[1] = OpT(0); dst[2] = OpT(0); dst[3] = OpT(0);
+    }}
+    if (r1 < lim_r) {{
+        const metal::vec<OpT, 4> v1 = l5_nax_load4<OpT>(src + (size_t)r1 * ld + c);
+        dst[4] = v1[0]; dst[5] = v1[1]; dst[6] = v1[2]; dst[7] = v1[3];
+    }} else {{
+        dst[4] = OpT(0); dst[5] = OpT(0); dst[6] = OpT(0); dst[7] = OpT(0);
+    }}
+}}
+
+template <typename OpT, typename InPtr>
+inline void l5_nax_frag_load_dev_gathered(
+    thread metal::vec<OpT, 8>& dst,
+    InPtr src_base,
+    int ld,
+    const threadgroup uint* toks_sg,
+    short2 sc,
+    short off_r,
+    short off_c,
+    short lim_r
+) {{
+    const int c = int(sc.x + off_c);
+    const short r0 = sc.y + off_r;
+    const short r1 = r0 + 8;
+    if (r0 < lim_r) {{
+        const size_t tok0 = size_t(toks_sg[r0]);
+        const metal::vec<OpT, 4> v0 = l5_nax_load4<OpT>(src_base + tok0 * ld + c);
+        dst[0] = v0[0]; dst[1] = v0[1]; dst[2] = v0[2]; dst[3] = v0[3];
+    }} else {{
+        dst[0] = OpT(0); dst[1] = OpT(0); dst[2] = OpT(0); dst[3] = OpT(0);
+    }}
+    if (r1 < lim_r) {{
+        const size_t tok1 = size_t(toks_sg[r1]);
+        const metal::vec<OpT, 4> v1 = l5_nax_load4<OpT>(src_base + tok1 * ld + c);
+        dst[4] = v1[0]; dst[5] = v1[1]; dst[6] = v1[2]; dst[7] = v1[3];
+    }} else {{
+        dst[4] = OpT(0); dst[5] = OpT(0); dst[6] = OpT(0); dst[7] = OpT(0);
+    }}
+}}
+
+template <typename OpT, int LD>
+inline void l5_nax_frag_load_tg(
+    thread metal::vec<OpT, 8>& dst,
+    const threadgroup OpT* src,
+    short2 sc,
+    short off_r,
+    short off_c
+) {{
+    const int c = int(sc.x + off_c);
+    const int r0 = int(sc.y + off_r);
+    const int r1 = r0 + 8;
+    const metal::vec<OpT, 4> v0 = *reinterpret_cast<const threadgroup metal::vec<OpT, 4>*>(src + r0 * LD + c);
+    const metal::vec<OpT, 4> v1 = *reinterpret_cast<const threadgroup metal::vec<OpT, 4>*>(src + r1 * LD + c);
+    dst[0] = v0[0]; dst[1] = v0[1]; dst[2] = v0[2]; dst[3] = v0[3];
+    dst[4] = v1[0]; dst[5] = v1[1]; dst[6] = v1[2]; dst[7] = v1[3];
+}}
+
+template <typename OutT>
+inline void l5_nax_frag_store_dev_aligned(
+    const thread metal::vec<float, 8>& src,
+    device OutT* dst,
+    int ld,
+    short2 sc,
+    short off_r,
+    short off_c
+) {{
+    const int c = int(sc.x + off_c);
+    const int r0 = int(sc.y + off_r);
+    const int r1 = r0 + 8;
+    device OutT* p0 = dst + (size_t)r0 * ld + c;
+    device OutT* p1 = dst + (size_t)r1 * ld + c;
+    L5_NAX_UNROLL
+    for (short j = 0; j < 4; ++j) {{
+        p0[j] = static_cast<OutT>(src[j]);
+        p1[j] = static_cast<OutT>(src[4 + j]);
+    }}
+}}
+
+template <typename OutT>
+inline void l5_nax_frag_store_dev_safe(
+    const thread metal::vec<float, 8>& src,
+    device OutT* dst,
+    int ld,
+    short2 sc,
+    short off_r,
+    short off_c,
+    short lim_r,
+    short lim_c
+) {{
+    const short c0 = sc.x + off_c;
+    const short r0 = sc.y + off_r;
+    const short r1 = r0 + 8;
+    if (r0 < lim_r) {{
+        device OutT* p0 = dst + (size_t)r0 * ld + c0;
+        L5_NAX_UNROLL
+        for (short j = 0; j < 4; ++j) {{
+            if (c0 + j < lim_c) p0[j] = static_cast<OutT>(src[j]);
+        }}
+    }}
+    if (r1 < lim_r) {{
+        device OutT* p1 = dst + (size_t)r1 * ld + c0;
+        L5_NAX_UNROLL
+        for (short j = 0; j < 4; ++j) {{
+            if (c0 + j < lim_c) p1[j] = static_cast<OutT>(src[4 + j]);
+        }}
+    }}
+}}
+
+template <typename AType, typename BType, bool RELAXED = true>
+inline void l5_nax_mma_16x32x16(
+    thread metal::vec<float, 8>& Cn0,
+    thread metal::vec<float, 8>& Cn1,
+    const thread metal::vec<AType, 8>& A,
+    const thread metal::vec<BType, 8>& Bn0,
+    const thread metal::vec<BType, 8>& Bn1
+) {{
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 16, false, true, RELAXED,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> gemm_op;
+    auto ct_a = gemm_op.template get_left_input_cooperative_tensor<AType, BType, float>();
+    auto ct_b = gemm_op.template get_right_input_cooperative_tensor<AType, BType, float>();
+    auto ct_c = gemm_op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(ct_a)>,
+        metal::remove_addrspace_t<decltype(ct_b)>,
+        float>();
+    L5_NAX_UNROLL
+    for (short i = 0; i < 8; ++i) {{
+        ct_a[i] = A[i];
+    }}
+    L5_NAX_UNROLL
+    for (short i = 0; i < 8; ++i) {{
+        ct_b[i] = Bn0[i];
+        ct_b[8 + i] = Bn1[i];
+    }}
+    L5_NAX_UNROLL
+    for (short i = 0; i < 8; ++i) {{
+        ct_c[i] = Cn0[i];
+        ct_c[8 + i] = Cn1[i];
+    }}
+    gemm_op.run(ct_a, ct_b, ct_c);
+    L5_NAX_UNROLL
+    for (short i = 0; i < 8; ++i) {{
+        Cn0[i] = ct_c[i];
+        Cn1[i] = ct_c[8 + i];
+    }}
+}}
 """
     return _NAX_HEADER_CACHE
 
 
-def _emit_lane_pair_g64_decode(box_bits: int, op_t: str, use_subgain: bool) -> str:
-    """Zero-duplicate lane-pair DRAM load + `simd_shuffle_xor(1)` + vectorized 32D decode into `dst_w`."""
-    wpg = L5_FUSED_WORDS_PER_G64[box_bits]
-    sub_stmt = "if (half_idx != 0u) sc *= SUBGAIN_LUT[w3 >> 26];" if use_subgain else ""
+@dataclass(frozen=True)
+class _L5NaxPlan:
+    """Tile and execution plan for Apple10 NAX zero-``tg_x`` L5 kernels."""
 
-    if box_bits == 3:
-        load_exch = f"""
-        const device uint* wp = w_exp + ((size_t)row_clamped * num_groups + g) * {wpg}u;
-        uint2 qw = row_valid ? ((const device uint2*)wp)[half_idx] : uint2(0u);
+    kind: str  # "mpp" (Arm 1) or "naxtile" (Arm 2)
+    bm: int
+    bn: int
+    num_sgs: int
+    wm: int = 0
+    wn: int = 0
+    sk: int = 32
+    relaxed: bool = True
+    bk_padded: int = L5_NAX_BK_PADDED
+
+
+def _select_l5_nax_dense_plan(
+    m_rows: int,
+    dtype: mx.Dtype,
+    *,
+    dense_bm: int | None = None,
+) -> _L5NaxPlan:
+    """Select the promoted Apple10 zero-``tg_x`` NAX plan for dense ``E == 1`` (`M >= 2`).
+
+    Metal 4 ``MPP::matmul2d`` with direct-device ``tX_dev.slice<64, BM>`` is only dispatched
+    when ``M % BM == 0`` (exact ``M == 32`` in BF16/FP16, or explicit aligned ``dense_bm``) so
+    ``tX`` never hits partial-row OOB bounds clamping inside ``mm.run``. Small batches
+    (``2 <= M <= 16``, incl. ``M == 4/8`` MTP verify & ``M == 16``) use 1-SG ``4.5 KiB``
+    ``NAXTile`` (``1.45x-1.48x`` vs HEAD with zero OOB cliff), ``17..31`` use ``BM = 32 (2x2)``,
+    ``33..96`` use ``BM = 64 (2x2)``, ``97..384`` use ``BM = 128 (4x1)``, and ``> 384`` use
+    ``BM = 64 (2x2)`` (winning on ``L5-R4``/``L5-R5`` at ``M = 512``).
+    """
+    if dense_bm is not None:
+        bm = int(dense_bm)
+        if bm == 8:
+            if dtype in (mx.bfloat16, mx.float16) and m_rows % 8 == 0:
+                return _L5NaxPlan(kind="mpp", bm=8, bn=32, num_sgs=2)
+            return _L5NaxPlan(kind="naxtile", bm=16, bn=32, num_sgs=1, wm=1, wn=1, sk=32)
+        if bm == 16:
+            return _L5NaxPlan(kind="naxtile", bm=16, bn=32, num_sgs=1, wm=1, wn=1, sk=32)
+        if bm == 32:
+            if dtype in (mx.bfloat16, mx.float16) and m_rows % 32 == 0:
+                return _L5NaxPlan(kind="mpp", bm=32, bn=64, num_sgs=4)
+            return _L5NaxPlan(kind="naxtile", bm=32, bn=64, num_sgs=4, wm=2, wn=2, sk=32)
+        if bm == 64:
+            return _L5NaxPlan(kind="naxtile", bm=64, bn=64, num_sgs=4, wm=2, wn=2, sk=32)
+        if bm == 128:
+            return _L5NaxPlan(kind="naxtile", bm=128, bn=64, num_sgs=4, wm=4, wn=1, sk=32)
+        raise ValueError(f"Unsupported dense_bm={bm}; expected one of (8, 16, 32, 64, 128)")
+
+    if dtype in (mx.bfloat16, mx.float16) and m_rows == 32:
+        return _L5NaxPlan(kind="mpp", bm=32, bn=64, num_sgs=4)
+
+    if m_rows <= 16:
+        return _L5NaxPlan(kind="naxtile", bm=16, bn=32, num_sgs=1, wm=1, wn=1, sk=32)
+    if m_rows <= 32:
+        return _L5NaxPlan(kind="naxtile", bm=32, bn=64, num_sgs=4, wm=2, wn=2, sk=32)
+    if m_rows <= 96:
+        return _L5NaxPlan(kind="naxtile", bm=64, bn=64, num_sgs=4, wm=2, wn=2, sk=32)
+    if m_rows <= 384:
+        return _L5NaxPlan(kind="naxtile", bm=128, bn=64, num_sgs=4, wm=4, wn=1, sk=32)
+    return _L5NaxPlan(kind="naxtile", bm=64, bn=64, num_sgs=4, wm=2, wn=2, sk=32)
+
+
+def _select_l5_nax_grouped_plan(b_tile: int) -> _L5NaxPlan:
+    """Select the promoted Apple10 zero-``tg_x`` ``NAXTile`` plan for grouped MoE tiles."""
+    if b_tile <= 16:
+        return _L5NaxPlan(kind="naxtile", bm=16, bn=64, num_sgs=2, wm=1, wn=2, sk=32)
+    if b_tile <= 32:
+        return _L5NaxPlan(kind="naxtile", bm=32, bn=64, num_sgs=4, wm=2, wn=2, sk=32)
+    if b_tile <= 64:
+        return _L5NaxPlan(kind="naxtile", bm=64, bn=64, num_sgs=4, wm=2, wn=2, sk=32)
+    return _L5NaxPlan(kind="naxtile", bm=128, bn=64, num_sgs=4, wm=4, wn=1, sk=32)
+
+
+def _select_l5_grouped_tile_mode(
+    *,
+    b_tile: int | None,
+    avg_per_exp: float,
+    eff_backend: str,
+) -> tuple[str, int]:
+    """Select ``(mode, eff_bt)`` for grouped L5 execution."""
+    if b_tile is not None:
+        if b_tile <= 4:
+            return "sparse", int(b_tile)
+        if b_tile <= 16:
+            return "mma", 16
+        if b_tile <= 32 or eff_backend != "nax":
+            return "mma", 32
+        if b_tile <= 64:
+            return "mma", 64
+        return "mma", 128
+    if avg_per_exp < 2.0:
+        return "sparse", 4
+    if avg_per_exp < 28.0:
+        return "mma", 16
+    return "mma", 32
+
+
+def _emit_l5_nax_weight_loader(
+    *,
+    box_bits: int,
+    use_subgain: bool,
+    threads_per_row: int,
+    bk_padded: int,
+    op_t: str,
+    use_exp_offset: bool,
+) -> tuple[str, str, str]:
+    """Emit coalesced L5 fused-g64 weight-unpack MSL for ``Ws[BN * bk_padded]`` (`1` or `2` t/row)."""
+    r = _validate_box_bits(box_bits)
+    if threads_per_row not in (1, 2):
+        raise ValueError(f"Unsupported threads_per_row={threads_per_row}; expected 1 or 2")
+    wpg = L5_FUSED_WORDS_PER_G64[r]
+
+    if use_exp_offset:
+        w_ptr_decl = f"    auto w_exp = fused + (size_t)exp * ((size_t)N * num_groups * {wpg}u);\n"
+    else:
+        w_ptr_decl = "    auto w_exp = fused;\n"
+
+    if threads_per_row == 2:
+        sub_stmt = "if (half_idx != 0u) sc *= SUBGAIN_LUT[w3 >> 26];" if use_subgain else ""
+        setup = f"""
+    uint rn = tid >> 1;
+    uint half_idx = tid & 1u;
+    uint row_g = n_base + rn;
+    bool row_valid = (row_g < N);
+    uint row_clamped = row_valid ? row_g : 0u;
+    threadgroup {op_t}* dst_w = Ws + rn * {bk_padded}u + half_idx * 32u;
+"""
+        if r == 3:
+            body = f"""        auto wp = w_exp + ((size_t)row_clamped * num_groups + g) * {wpg}u;
+        uint2 qw = row_valid ? l5_nax_load_u2(wp + (half_idx << 1)) : uint2(0u);
         uint o_x = simd_shuffle_xor(qw.x, 1);
         uint o_y = simd_shuffle_xor(qw.y, 1);
         if (row_valid) {{
@@ -2451,22 +2807,20 @@ def _emit_lane_pair_g64_decode(box_bits: int, op_t: str, use_subgain: bool) -> s
         }} else {{
             threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
             wd4[0] = uint4(0u); wd4[1] = uint4(0u); wd4[2] = uint4(0u); wd4[3] = uint4(0u);
-        }}
-"""
-    elif box_bits == 4:
-        load_exch = f"""
-        const device uint* wp = w_exp + ((size_t)row_clamped * num_groups + g) * {wpg}u + half_idx * 3u;
-        uint u0 = row_valid ? wp[0] : 0u;
-        uint u1 = row_valid ? wp[1] : 0u;
-        uint u2 = row_valid ? wp[2] : 0u;
-        uint o0 = simd_shuffle_xor(u0, 1);
-        uint o1 = simd_shuffle_xor(u1, 1);
-        uint o2 = simd_shuffle_xor(u2, 1);
+        }}"""
+        elif r == 4:
+            # Coalesced `u2_u1` lane-pair load (1x uint2 + 1x uint + 2x simd_shuffle_xor)
+            body = f"""        auto wp = w_exp + ((size_t)row_clamped * num_groups + g) * {wpg}u;
+        uint2 a_pair = row_valid ? l5_nax_load_u2(wp + (half_idx << 2)) : uint2(0u);
+        uint b_word = row_valid ? wp[2u + half_idx] : 0u;
+        uint send_a = (half_idx == 0u) ? a_pair.y : a_pair.x;
+        uint recv_a = simd_shuffle_xor(send_a, 1);
+        uint recv_b = simd_shuffle_xor(b_word, 1);
         if (row_valid) {{
-            uint w_h  = (half_idx == 0u) ? u0 : o1;
-            uint w2   = (half_idx == 0u) ? u2 : o2;
-            uint w3   = (half_idx == 0u) ? o0 : u0;
-            uint z1_m = (half_idx == 0u) ? o1 : u2;
+            uint w_h  = (half_idx == 0u) ? a_pair.x : recv_a;
+            uint w2   = (half_idx == 0u) ? b_word   : recv_b;
+            uint w3   = (half_idx == 0u) ? recv_b   : b_word;
+            uint z1_m = (half_idx == 0u) ? recv_a   : a_pair.y;
             uint a_msg = (half_idx == 0u) ? (w2 & 0xFFFFu) : (w2 >> 16);
             uint m_idx = (half_idx == 0u) ? ((w3 >> 16) & 31u) : ((w3 >> 21) & 31u);
             uint b_mask, z0_mask;
@@ -2478,12 +2832,10 @@ def _emit_lane_pair_g64_decode(box_bits: int, op_t: str, use_subgain: bool) -> s
         }} else {{
             threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
             wd4[0] = uint4(0u); wd4[1] = uint4(0u); wd4[2] = uint4(0u); wd4[3] = uint4(0u);
-        }}
-"""
-    else:
-        load_exch = f"""
-        const device uint* wp = w_exp + ((size_t)row_clamped * num_groups + g) * {wpg}u;
-        uint4 q = row_valid ? ((const device uint4*)wp)[half_idx] : uint4(0u);
+        }}"""
+        else:
+            body = f"""        auto wp = w_exp + ((size_t)row_clamped * num_groups + g) * {wpg}u;
+        uint4 q = row_valid ? l5_nax_load_u4(wp + (half_idx << 2)) : uint4(0u);
         uint ox = simd_shuffle_xor(q.x, 1);
         uint oy = simd_shuffle_xor(q.y, 1);
         uint oz = simd_shuffle_xor(q.z, 1);
@@ -2505,142 +2857,114 @@ def _emit_lane_pair_g64_decode(box_bits: int, op_t: str, use_subgain: bool) -> s
         }} else {{
             threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
             wd4[0] = uint4(0u); wd4[1] = uint4(0u); wd4[2] = uint4(0u); wd4[3] = uint4(0u);
-        }}
+        }}"""
+        return w_ptr_decl, setup, body
+
+    # threads_per_row == 1: 64 weights/thread (32t BN=32 dense small-M, 64t BN=64 MoE128)
+    sub1 = "float sc1 = sc0 * SUBGAIN_LUT[w3 >> 26];" if use_subgain else "float sc1 = sc0;"
+    setup = f"""
+    uint rn = tid;
+    uint row_g = n_base + rn;
+    bool row_valid = (row_g < N);
+    uint row_clamped = row_valid ? row_g : 0u;
+    threadgroup {op_t}* dst_w = Ws + rn * {bk_padded}u;
 """
-    return load_exch
+    if r == 3:
+        body = f"""        if (row_valid) {{
+            auto wp = w_exp + ((size_t)row_clamped * num_groups + g) * {wpg}u;
+            uint4 q = l5_nax_load_u4(wp);
+            uint w_h0 = q.x, w_h1 = q.y, w2 = q.z, w3 = q.w;
+            float sc0 = float(as_type<half>(ushort(w3)));
+            {sub1}
+            uint b0, z00, b1, z01;
+            recover_l5_const(w2 & 0xFFFFu, (w3 >> 16) & 31u, (w_h0 & 0x7FFFFFFFu), b0, z00);
+            decode_l5_32d_r3_tg(b0, z00, (w_h0 >> 31) ? SHIFT1 : SHIFT0, sc0, dst_w);
+            recover_l5_const(w2 >> 16, (w3 >> 21) & 31u, (w_h1 & 0x7FFFFFFFu), b1, z01);
+            decode_l5_32d_r3_tg(b1, z01, (w_h1 >> 31) ? SHIFT1 : SHIFT0, sc1, dst_w + 32u);
+        }} else {{
+            threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
+            L5_NAX_UNROLL
+            for (uint z = 0u; z < 8u; ++z) wd4[z] = uint4(0u);
+        }}"""
+    elif r == 4:
+        body = f"""        if (row_valid) {{
+            auto wp = w_exp + ((size_t)row_clamped * num_groups + g) * {wpg}u;
+            uint2 p0 = l5_nax_load_u2(wp + 0u);
+            uint2 p1 = l5_nax_load_u2(wp + 2u);
+            uint2 p2 = l5_nax_load_u2(wp + 4u);
+            uint w_h0 = p0.x, w_h1 = p0.y, w2 = p1.x, w3 = p1.y, z1_0 = p2.x, z1_1 = p2.y;
+            float sc0 = float(as_type<half>(ushort(w3)));
+            {sub1}
+            uint b0, z00, b1, z01;
+            recover_l5_const(w2 & 0xFFFFu, (w3 >> 16) & 31u, (w_h0 & 0x7FFFFFFFu), b0, z00);
+            decode_l5_32d_r4_tg(b0, z00, z1_0, (w_h0 >> 31) ? SHIFT1 : SHIFT0, sc0, dst_w);
+            recover_l5_const(w2 >> 16, (w3 >> 21) & 31u, (w_h1 & 0x7FFFFFFFu), b1, z01);
+            decode_l5_32d_r4_tg(b1, z01, z1_1, (w_h1 >> 31) ? SHIFT1 : SHIFT0, sc1, dst_w + 32u);
+        }} else {{
+            threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
+            L5_NAX_UNROLL
+            for (uint z = 0u; z < 8u; ++z) wd4[z] = uint4(0u);
+        }}"""
+    else:
+        body = f"""        if (row_valid) {{
+            auto wp = w_exp + ((size_t)row_clamped * num_groups + g) * {wpg}u;
+            uint4 q0 = l5_nax_load_u4(wp + 0u);
+            uint4 q1 = l5_nax_load_u4(wp + 4u);
+            uint w_h0 = q0.x, w_h1 = q0.y, w2 = q0.z, w3 = q0.w;
+            float sc0 = float(as_type<half>(ushort(w3)));
+            {sub1}
+            uint b0, z00, b1, z01;
+            recover_l5_const(w2 & 0xFFFFu, (w3 >> 16) & 31u, (w_h0 & 0x7FFFFFFFu), b0, z00);
+            decode_l5_32d_r5_tg(b0, z00, q1.x, q1.z, (w_h0 >> 31) ? SHIFT1 : SHIFT0, sc0, dst_w);
+            recover_l5_const(w2 >> 16, (w3 >> 21) & 31u, (w_h1 & 0x7FFFFFFFu), b1, z01);
+            decode_l5_32d_r5_tg(b1, z01, q1.y, q1.w, (w_h1 >> 31) ? SHIFT1 : SHIFT0, sc1, dst_w + 32u);
+        }} else {{
+            threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
+            L5_NAX_UNROLL
+            for (uint z = 0u; z < 8u; ++z) wd4[z] = uint4(0u);
+        }}"""
+    return w_ptr_decl, setup, body
 
 
-def _get_l5_nax_kernel(
-    mode_kind: str,  # "dense" or "grouped"
+def _build_l5_nax_mpp_source(
+    *,
     bm: int,
     bn: int,
+    num_sgs: int,
     box_bits: int,
     symmetric: bool,
     use_subgain: bool,
     dtype: mx.Dtype,
-    use_explicit_lhs: bool,
-) -> Any:
-    dtag = _dtype_tag(dtype)
-    key = (mode_kind, bm, bn, box_bits, symmetric, use_subgain, dtag, use_explicit_lhs)
-    kern = _NAX_KERNELS.get(key)
-    if kern is not None:
-        return kern
-
-    if bm not in (8, 16, 32, 64) or bn != 64:
-        raise ValueError(f"Unsupported NAX tile ({bm}, {bn}); expected BM in (8,16,32,64), BN=64")
+    relaxed: bool = True,
+    bk_padded: int = L5_NAX_BK_PADDED,
+) -> tuple[str, list[str], str]:
+    """Build Arm 1 zero-``tg_x`` direct-device ``MPP::matmul2d`` MSL source for dense L5."""
+    r = _validate_box_bits(box_bits)
+    if dtype not in (mx.bfloat16, mx.float16):
+        raise ValueError(f"Zero-tg_x MPP::matmul2d requires BF16 or FP16, got {dtype}")
+    threads = num_sgs * 32
+    if threads % bn != 0:
+        raise ValueError(f"threads={threads} must be divisible by bn={bn}")
+    tpr = threads // bn
     op_t = "half" if dtype == mx.float16 else "bfloat"
     out_t = _mpp_type_name(dtype)
-    shift0, shift1 = _shift_constants(box_bits, symmetric)
-    wpg = L5_FUSED_WORDS_PER_G64[box_bits]
+    rel_str = "true" if relaxed else "false"
+    shift0, shift1 = _shift_constants(r, symmetric)
 
-    if mode_kind == "dense":
-        tile_header = """
-    uint M = params[2];
-    uint exp = 0u;
-    uint t_start = threadgroup_position_in_grid.y * (uint)BM;
-    if (t_start >= M) return;
-    uint t_len = min((uint)BM, M - t_start);
-"""
-        tok_decl = ""
-        tok_expr = "(t_start + xm)"
-        input_names = ["x", "fused", "params"]
-    else:
-        tile_header = """
-    uint tile_idx = threadgroup_position_in_grid.y;
-    if (tile_idx >= tile_count[0]) return;
-    uint ti = tile_idx * 3u;
-    uint exp = tile_meta[ti + 0u];
-    uint t_start = tile_meta[ti + 1u];
-    uint t_len = tile_meta[ti + 2u];
-"""
-        if use_explicit_lhs:
-            tok_decl = """
-    threadgroup uint tg_toks[BM];
-    if (tid < (uint)BM) {
-        tg_toks[tid] = (tid < t_len) ? lhs_indices[t_start + tid] : 0u;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-"""
-            tok_expr = "tg_toks[xm]"
-        else:
-            tok_decl = ""
-            tok_expr = "(t_start + xm)"
-        input_names = ["x", "fused", "lhs_indices", "tile_meta", "tile_count", "params"]
-
-    if dtype in (mx.bfloat16, mx.float16):
-        if bm == 8:
-            x_copy = f"""
-        uint xm = tid >> 4;
-        uint xc = (tid & 15u) << 2;
-        if (xm < t_len) {{
-            *(threadgroup uint2*)(tg_x + xm * 64u + xc) =
-                *(const device uint2*)(x + (size_t){tok_expr} * K + k_off + xc);
-        }} else {{
-            *(threadgroup uint2*)(tg_x + xm * 64u + xc) = uint2(0u);
-        }}
-"""
-        elif bm == 16:
-            x_copy = f"""
-        uint xm = tid >> 3;
-        uint xc = (tid & 7u) << 3;
-        if (xm < t_len) {{
-            *(threadgroup uint4*)(tg_x + xm * 64u + xc) =
-                *(const device uint4*)(x + (size_t){tok_expr} * K + k_off + xc);
-        }} else {{
-            *(threadgroup uint4*)(tg_x + xm * 64u + xc) = uint4(0u);
-        }}
-"""
-        elif bm == 32:
-            x_copy = f"""
-        uint xm = tid >> 2;
-        uint xc = (tid & 3u) << 4;
-        if (xm < t_len) {{
-            const device uint4* s4 = reinterpret_cast<const device uint4*>(
-                x + (size_t){tok_expr} * K + k_off + xc
-            );
-            threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(tg_x + xm * 64u + xc);
-            d4[0] = s4[0];
-            d4[1] = s4[1];
-        }} else {{
-            threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(tg_x + xm * 64u + xc);
-            d4[0] = uint4(0u);
-            d4[1] = uint4(0u);
-        }}
-"""
-        else:
-            x_copy = f"""
-        uint xm = tid >> 1;
-        uint xc = (tid & 1u) << 5;
-        if (xm < t_len) {{
-            const device uint4* s4 = reinterpret_cast<const device uint4*>(
-                x + (size_t){tok_expr} * K + k_off + xc
-            );
-            threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(tg_x + xm * 64u + xc);
-            d4[0] = s4[0]; d4[1] = s4[1]; d4[2] = s4[2]; d4[3] = s4[3];
-        }} else {{
-            threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(tg_x + xm * 64u + xc);
-            d4[0] = uint4(0u); d4[1] = uint4(0u); d4[2] = uint4(0u); d4[3] = uint4(0u);
-        }}
-"""
-    else:
-        x_rows_shift = 4 if bm == 8 else (3 if bm == 16 else (2 if bm == 32 else 1))
-        x_elems = 4 if bm == 8 else (8 if bm == 16 else (16 if bm == 32 else 32))
-        x_copy = f"""
-        uint xm = tid >> {x_rows_shift};
-        uint xc = (tid & ((1u << {x_rows_shift}) - 1u)) * {x_elems}u;
-        if (xm < t_len) {{
-            const device float* xp = x + (size_t){tok_expr} * K + k_off + xc;
-            threadgroup {op_t}* dx = tg_x + xm * 64u + xc;
-            #pragma unroll
-            for (uint j = 0u; j < {x_elems}u; ++j) dx[j] = {op_t}(xp[j]);
-        }} else {{
-            threadgroup {op_t}* dx = tg_x + xm * 64u + xc;
-            #pragma unroll
-            for (uint j = 0u; j < {x_elems}u; ++j) dx[j] = {op_t}(0.0f);
-        }}
-"""
-
-    w_decode = _emit_lane_pair_g64_decode(box_bits, op_t, use_subgain)
+    w_ptr_decl, w_setup, w_body = _emit_l5_nax_weight_loader(
+        box_bits=r,
+        use_subgain=use_subgain,
+        threads_per_row=tpr,
+        bk_padded=bk_padded,
+        op_t=op_t,
+        use_exp_offset=False,
+    )
+    input_names = ["x", "fused", "params"]
+    dtag = _dtype_tag(dtype)
+    kname = (
+        f"l5_nax_mpp_bm{bm}_bn{bn}_sg{num_sgs}_r{r}_sym{int(symmetric)}"
+        f"_sub{int(use_subgain)}_rel{int(relaxed)}_pad{bk_padded}_{dtag}"
+    )
 
     src = f"""
     constexpr int BM = {bm};
@@ -2650,56 +2974,48 @@ def _get_l5_nax_kernel(
 
     uint N = params[0];
     uint K = params[1];
-{tile_header}
+    uint M = params[2];
+    uint t_start = threadgroup_position_in_grid.y * (uint)BM;
+    if (t_start >= M) return;
+    uint t_len = min((uint)BM, M - t_start);
     uint n_base = threadgroup_position_in_grid.x * (uint)BN;
     if (n_base >= N) return;
 
     uint tid = thread_index_in_threadgroup;
     uint num_groups = K >> 6;
-    const device uint* w_exp = fused + (size_t)exp * ((size_t)N * num_groups * {wpg}u);
+{w_ptr_decl}
+    threadgroup {op_t} Ws[BN * {bk_padded}];
 
-    threadgroup {op_t} tg_x[BM * 64];
-    threadgroup {op_t} tg_w[BN * 64];
-{tok_decl}
     constexpr auto desc = matmul2d_descriptor(
-        BM, BN, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate
+        BM, BN, 64, false, true, {rel_str}, matmul2d_descriptor::mode::multiply_accumulate
     );
-    matmul2d<desc, execution_simdgroups<4>> mm;
+    matmul2d<desc, execution_simdgroups<{num_sgs}>> mm;
 
-    auto tX = tensor<threadgroup {op_t}, extents<int32_t, 64, BM>, tensor_inline>(
-        tg_x, extents<int32_t, 64, BM>()
+    auto tX_dev = tensor<device {op_t}, dextents<int, 2>, tensor_inline>(
+        const_cast<device {op_t}*>(x), dextents<int, 2>{{int(K), int(M)}}, array<int, 2>{{1, int(K)}}
     );
-    auto tW = tensor<threadgroup {op_t}, extents<int32_t, 64, BN>, tensor_inline>(
-        tg_w, extents<int32_t, 64, BN>()
+    auto tX_sample = tX_dev.slice<64, BM>(0, int(t_start));
+    auto tW = tensor<threadgroup {op_t}, dextents<int, 2>, tensor_inline>(
+        Ws, dextents<int, 2>{{64, BN}}, array<int, 2>{{1, {bk_padded}}}
     );
-    auto cF = mm.get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
+
+    auto cF = mm.get_destination_cooperative_tensor<decltype(tX_sample), decltype(tW), float>();
     const uint16_t CAP = cF.get_capacity();
-    #pragma unroll
+    L5_NAX_UNROLL
     for (uint16_t i = 0; i < CAP; ++i) {{
         if (cF.is_valid_element(i)) cF[i] = 0.0f;
     }}
-
-    uint rn = tid >> 1;
-    uint half_idx = tid & 1u;
-    uint row_g = n_base + rn;
-    bool row_valid = (row_g < N);
-    uint row_clamped = row_valid ? row_g : 0u;
-    threadgroup {op_t}* dst_w = tg_w + rn * 64u + half_idx * 32u;
-
+{w_setup}
     for (uint g = 0u; g < num_groups; ++g) {{
-        uint k_off = g << 6;
-        {{
-{x_copy}
-        }}
-        {{
-{w_decode}
-        }}
+        int k_off = int(g << 6);
+{w_body}
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        mm.run(tX, tW, cF);
+        auto tX_k = tX_dev.slice<64, BM>(k_off, int(t_start));
+        mm.run(tX_k, tW, cF);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }}
 
-    #pragma unroll
+    L5_NAX_UNROLL
     for (uint16_t i = 0; i < CAP; ++i) {{
         if (cF.is_valid_element(i)) {{
             auto idx = cF.get_multidimensional_index(i);
@@ -2712,20 +3028,468 @@ def _get_l5_nax_kernel(
         }}
     }}
 """
-    tag = (
-        f"l5_{mode_kind}_nax_bm{bm}_bn{bn}_r{box_bits}_sym{int(symmetric)}"
-        f"_sub{int(use_subgain)}_{dtag}_lhs{int(use_explicit_lhs)}"
+    return src, input_names, kname
+
+
+def _get_l5_nax_mpp_kernel(
+    *,
+    bm: int,
+    bn: int,
+    num_sgs: int,
+    box_bits: int,
+    symmetric: bool,
+    use_subgain: bool,
+    dtype: mx.Dtype,
+    relaxed: bool = True,
+    bk_padded: int = L5_NAX_BK_PADDED,
+) -> Any:
+    key = (bm, bn, num_sgs, int(box_bits), bool(symmetric), bool(use_subgain), _dtype_tag(dtype), bool(relaxed), int(bk_padded))
+    kern = _NAX_MPP_KERNELS.get(key)
+    if kern is not None:
+        return kern
+    src, input_names, kname = _build_l5_nax_mpp_source(
+        bm=bm,
+        bn=bn,
+        num_sgs=num_sgs,
+        box_bits=box_bits,
+        symmetric=symmetric,
+        use_subgain=use_subgain,
+        dtype=dtype,
+        relaxed=relaxed,
+        bk_padded=bk_padded,
     )
     kern = mx.fast.metal_kernel(
-        name=tag,
+        name=kname,
         input_names=input_names,
         output_names=["out"],
         source=src,
         header=_build_nax_header(),
         ensure_row_contiguous=True,
     )
-    _NAX_KERNELS[key] = kern
+    _NAX_MPP_KERNELS[key] = kern
     return kern
+
+
+def _build_l5_naxtile_source(
+    *,
+    mode_kind: str,
+    bm: int,
+    bn: int,
+    wm: int,
+    wn: int,
+    sk: int,
+    box_bits: int,
+    symmetric: bool,
+    use_subgain: bool,
+    dtype: mx.Dtype,
+    use_explicit_lhs: bool = False,
+    relaxed: bool = True,
+    bk_padded: int = L5_NAX_BK_PADDED,
+) -> tuple[str, list[str], str]:
+    """Build Arm 2 zero-``tg_x`` scalar-register unrolled ``NAXTile`` MSL source for L5."""
+    r = _validate_box_bits(box_bits)
+    if mode_kind not in ("dense", "grouped"):
+        raise ValueError(f"Unsupported mode_kind={mode_kind!r}; expected 'dense' or 'grouped'")
+    if bm % (wm * 16) != 0 or bn % (wn * 16) != 0:
+        raise ValueError(f"Invalid NAXTile ({bm}, {bn}) for WM={wm}, WN={wn}")
+    if sk not in (16, 32):
+        raise ValueError(f"Unsupported sk={sk}; expected 16 or 32")
+
+    sm = bm // wm
+    sn = bn // wn
+    tm = sm // 16
+    tn = sn // 16
+    tk = sk // 16
+    if tn % 2 != 0:
+        raise ValueError(f"NAXTile 16x32x16 requires even TN=SN/16, got SN={sn} (TN={tn})")
+    threads = wm * wn * 32
+    if threads % bn != 0:
+        raise ValueError(f"threads={threads} must be divisible by bn={bn}")
+    tpr = threads // bn
+
+    op_t = "half" if dtype == mx.float16 else "bfloat"
+    out_t = _mpp_type_name(dtype)
+    rel_str = "true" if relaxed else "false"
+    shift0, shift1 = _shift_constants(r, symmetric)
+
+    if mode_kind == "dense":
+        tile_header = """
+    uint M = params[2];
+    uint t_start = threadgroup_position_in_grid.y * (uint)BM;
+    if (t_start >= M) return;
+    uint t_len = min((uint)BM, M - t_start);
+"""
+        tok_decl = ""
+        use_gather = False
+        extra_inputs: list[str] = []
+        use_exp_offset = False
+    else:
+        tile_header = """
+    uint tile_idx = threadgroup_position_in_grid.y;
+    if (tile_idx >= tile_count[0]) return;
+    uint ti = tile_idx * 3u;
+    uint exp = tile_meta[ti + 0u];
+    uint t_start = tile_meta[ti + 1u];
+    uint t_len = tile_meta[ti + 2u];
+"""
+        if use_explicit_lhs:
+            tok_decl = f"""
+    threadgroup uint tg_toks[BM];
+    for (uint ti_x = tid; ti_x < (uint)BM; ti_x += {threads}u) {{
+        tg_toks[ti_x] = (ti_x < t_len) ? lhs_indices[t_start + ti_x] : 0u;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+"""
+            use_gather = True
+        else:
+            tok_decl = ""
+            use_gather = False
+        extra_inputs = ["lhs_indices", "tile_meta", "tile_count"]
+        use_exp_offset = True
+
+    w_ptr_decl, w_setup, w_body = _emit_l5_nax_weight_loader(
+        box_bits=r,
+        use_subgain=use_subgain,
+        threads_per_row=tpr,
+        bk_padded=bk_padded,
+        op_t=op_t,
+        use_exp_offset=use_exp_offset,
+    )
+    input_names = ["x", "fused", *extra_inputs, "params"]
+    dtag = _dtype_tag(dtype)
+    kname = (
+        f"l5_{mode_kind}_nt_bm{bm}_bn{bn}_w{wm}x{wn}_sk{sk}_r{r}_sym{int(symmetric)}"
+        f"_sub{int(use_subgain)}_rel{int(relaxed)}_pad{bk_padded}_{dtag}_lhs{int(use_explicit_lhs)}"
+    )
+
+    # Python-unrolled named scalar registers (ZERO C-array Dtile[] stack spills!).
+    # For large tiles (`tm * tn >= 4`, e.g. BM=64 2x2 / BM=128 4x1), keep Apple MLX `nax.h`'s
+    # non-unrolled `kk1` sub-loop + `volatile int compiler_barrier` to prevent LLVM from
+    # overlapping both SK=32 halves and spilling registers (`2,242 -> 1,880 us` at M=256).
+    # For small tiles (`tm * tn <= 2`, e.g. BM=16 1x1 / MoE128 1x2 / BM=32 2x2), register pressure
+    # is tiny so unrolling `ks in (0, 32)` lets M5 pipeline loads cleanly (`1.45-1.48x` M=4..16).
+    d_decls = "\n".join(
+        f"    metal::vec<float, 8> d_{mm}_{nn} = metal::vec<float, 8>(0.0f);"
+        for mm in range(tm)
+        for nn in range(tn)
+    )
+    use_kk1_loop = (tm * tn) >= 4
+
+    def _emit_mma_body(aligned_x: bool, gathered_x: bool) -> str:
+        if use_kk1_loop:
+            lines: list[str] = [
+                "            L5_NAX_NO_UNROLL",
+                f"            for (int kk1 = 0; kk1 < 64; kk1 += {sk}) {{",
+            ]
+            for mm in range(tm):
+                for kk in range(tk):
+                    lines.append(f"                metal::vec<{op_t}, 8> a_{mm}_{kk};")
+            for nn in range(tn):
+                for kk in range(tk):
+                    lines.append(f"                metal::vec<{op_t}, 8> b_{nn}_{kk};")
+            lines.append("                volatile int compiler_barrier;")
+            for mm in range(tm):
+                for kk in range(tk):
+                    if gathered_x:
+                        lines.append(
+                            f"                l5_nax_frag_load_dev_gathered<{op_t}>("
+                            f"a_{mm}_{kk}, x + (size_t)(k_off + uint(kk1)), int(K), tg_toks + tm, "
+                            f"sc_coord, short({mm * 16}), short({kk * 16}), sgp_sm);"
+                        )
+                    elif aligned_x:
+                        lines.append(
+                            f"                l5_nax_frag_load_dev_aligned<{op_t}>("
+                            f"a_{mm}_{kk}, x_sg + (size_t)(k_off + uint(kk1)), int(K), "
+                            f"sc_coord, short({mm * 16}), short({kk * 16}));"
+                        )
+                    else:
+                        lines.append(
+                            f"                l5_nax_frag_load_dev_rows<{op_t}>("
+                            f"a_{mm}_{kk}, x_sg + (size_t)(k_off + uint(kk1)), int(K), "
+                            f"sc_coord, short({mm * 16}), short({kk * 16}), sgp_sm);"
+                        )
+            for nn in range(tn):
+                for kk in range(tk):
+                    lines.append(
+                        f"                l5_nax_frag_load_tg<{op_t}, BK_PAD>("
+                        f"b_{nn}_{kk}, Ws + (int(tn) * BK_PAD) + kk1, "
+                        f"sc_coord, short({nn * 16}), short({kk * 16}));"
+                    )
+            for mm in range(tm):
+                for nn in range(0, tn, 2):
+                    for kk in range(tk):
+                        lines.append(
+                            f"                l5_nax_mma_16x32x16<{op_t}, {op_t}, {rel_str}>("
+                            f"d_{mm}_{nn}, d_{mm}_{nn + 1}, a_{mm}_{kk}, b_{nn}_{kk}, b_{nn + 1}_{kk});"
+                        )
+            lines.append("                (void)compiler_barrier;")
+            lines.append("            }")
+            return "\n".join(lines)
+
+        lines = []
+        for ks in range(0, 64, sk):
+            lines.append("            {")
+            for mm in range(tm):
+                for kk in range(tk):
+                    lines.append(f"                metal::vec<{op_t}, 8> a_{mm}_{kk};")
+                    if gathered_x:
+                        lines.append(
+                            f"                l5_nax_frag_load_dev_gathered<{op_t}>("
+                            f"a_{mm}_{kk}, x + (size_t)(k_off + {ks}), int(K), tg_toks + tm, "
+                            f"sc_coord, short({mm * 16}), short({kk * 16}), sgp_sm);"
+                        )
+                    elif aligned_x:
+                        lines.append(
+                            f"                l5_nax_frag_load_dev_aligned<{op_t}>("
+                            f"a_{mm}_{kk}, x_sg + (size_t)(k_off + {ks}), int(K), "
+                            f"sc_coord, short({mm * 16}), short({kk * 16}));"
+                        )
+                    else:
+                        lines.append(
+                            f"                l5_nax_frag_load_dev_rows<{op_t}>("
+                            f"a_{mm}_{kk}, x_sg + (size_t)(k_off + {ks}), int(K), "
+                            f"sc_coord, short({mm * 16}), short({kk * 16}), sgp_sm);"
+                        )
+            for nn in range(tn):
+                for kk in range(tk):
+                    lines.append(f"                metal::vec<{op_t}, 8> b_{nn}_{kk};")
+                    lines.append(
+                        f"                l5_nax_frag_load_tg<{op_t}, BK_PAD>("
+                        f"b_{nn}_{kk}, Ws + (int(tn) * BK_PAD) + {ks}, "
+                        f"sc_coord, short({nn * 16}), short({kk * 16}));"
+                    )
+            for mm in range(tm):
+                for nn in range(0, tn, 2):
+                    for kk in range(tk):
+                        lines.append(
+                            f"                l5_nax_mma_16x32x16<{op_t}, {op_t}, {rel_str}>("
+                            f"d_{mm}_{nn}, d_{mm}_{nn + 1}, a_{mm}_{kk}, b_{nn}_{kk}, b_{nn + 1}_{kk});"
+                        )
+            lines.append("            }")
+        return "\n".join(lines)
+
+    if use_gather:
+        mma_gather = _emit_mma_body(aligned_x=False, gathered_x=True)
+        k_loop_dispatch = f"""
+    L5_NAX_NO_UNROLL
+    for (uint g = 0u; g < num_groups; ++g) {{
+        uint k_off = g << 6;
+{w_body}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_active) {{
+{mma_gather}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+"""
+    else:
+        mma_aligned = _emit_mma_body(aligned_x=True, gathered_x=False)
+        mma_tail = _emit_mma_body(aligned_x=False, gathered_x=False)
+        # Threadgroup-uniform branch hoisted outside K-loop (never diverges across barriers)
+        k_loop_dispatch = f"""
+    const bool tgp_aligned = (t_len == (uint)BM) && (n_base + (uint)BN <= N);
+    if (tgp_aligned) {{
+        L5_NAX_NO_UNROLL
+        for (uint g = 0u; g < num_groups; ++g) {{
+            uint k_off = g << 6;
+{w_body}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+{mma_aligned}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+    }} else {{
+        L5_NAX_NO_UNROLL
+        for (uint g = 0u; g < num_groups; ++g) {{
+            uint k_off = g << 6;
+{w_body}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg_active) {{
+{mma_tail}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+    }}
+"""
+
+    store_aligned = "\n".join(
+        f"            l5_nax_frag_store_dev_aligned<OutT>(d_{mm}_{nn}, y_sg, int(N), sc_coord, short({mm * 16}), short({nn * 16}));"
+        for mm in range(tm)
+        for nn in range(tn)
+    )
+    store_safe = "\n".join(
+        f"            l5_nax_frag_store_dev_safe<OutT>(d_{mm}_{nn}, y_sg, int(N), sc_coord, short({mm * 16}), short({nn * 16}), sgp_sm, sgp_sn);"
+        for mm in range(tm)
+        for nn in range(tn)
+    )
+
+    src = f"""
+    constexpr int BM = {bm};
+    constexpr int BN = {bn};
+    constexpr int BK_PAD = {bk_padded};
+    constexpr short SM = {sm};
+    constexpr short SN = {sn};
+    constexpr float SHIFT0 = {shift0:.6f}f;
+    constexpr float SHIFT1 = {shift1:.6f}f;
+    using OutT = {out_t};
+
+    uint N = params[0];
+    uint K = params[1];
+{tile_header}
+    uint n_base = threadgroup_position_in_grid.x * (uint)BN;
+    if (n_base >= N) return;
+
+    uint tid = thread_index_in_threadgroup;
+    ushort simd_lid = thread_index_in_simdgroup;
+    uint simd_gid = simdgroup_index_in_threadgroup;
+    uint num_groups = K >> 6;
+{w_ptr_decl}
+    threadgroup {op_t} Ws[BN * BK_PAD];
+{tok_decl}
+    const short tm = SM * short(simd_gid / {wn}u);
+    const short tn = SN * short(simd_gid % {wn}u);
+    const short sgp_sm = short(clamp(int(t_len) - int(tm), 0, int(SM)));
+    const short sgp_sn = short(clamp(int(N) - int(n_base + uint(tn)), 0, int(SN)));
+    const bool sg_active = (sgp_sm > 0) && (sgp_sn > 0);
+    const bool sg_aligned_m = (sgp_sm == SM);
+    const bool sg_aligned_n = (sgp_sn == SN);
+    const short2 sc_coord = l5_nax_get_coord(simd_lid);
+
+    auto x_sg = x + (size_t)(t_start + uint(tm)) * K;
+    (void)x_sg;
+
+{d_decls}
+{w_setup}
+{k_loop_dispatch}
+
+    if (sg_active) {{
+        device OutT* y_sg = out + (size_t)(t_start + uint(tm)) * N + (n_base + uint(tn));
+        if (sg_aligned_m && sg_aligned_n) {{
+{store_aligned}
+        }} else {{
+{store_safe}
+        }}
+    }}
+"""
+    return src, input_names, kname
+
+
+def _get_l5_naxtile_kernel(
+    *,
+    mode_kind: str,
+    bm: int,
+    bn: int,
+    wm: int,
+    wn: int,
+    sk: int,
+    box_bits: int,
+    symmetric: bool,
+    use_subgain: bool,
+    dtype: mx.Dtype,
+    use_explicit_lhs: bool = False,
+    relaxed: bool = True,
+    bk_padded: int = L5_NAX_BK_PADDED,
+) -> Any:
+    key = (
+        mode_kind,
+        int(bm),
+        int(bn),
+        int(wm),
+        int(wn),
+        int(sk),
+        int(box_bits),
+        bool(symmetric),
+        bool(use_subgain),
+        _dtype_tag(dtype),
+        bool(use_explicit_lhs),
+        bool(relaxed),
+        int(bk_padded),
+    )
+    kern = _NAX_TILE_KERNELS.get(key)
+    if kern is not None:
+        return kern
+    src, input_names, kname = _build_l5_naxtile_source(
+        mode_kind=mode_kind,
+        bm=bm,
+        bn=bn,
+        wm=wm,
+        wn=wn,
+        sk=sk,
+        box_bits=box_bits,
+        symmetric=symmetric,
+        use_subgain=use_subgain,
+        dtype=dtype,
+        use_explicit_lhs=use_explicit_lhs,
+        relaxed=relaxed,
+        bk_padded=bk_padded,
+    )
+    kern = mx.fast.metal_kernel(
+        name=kname,
+        input_names=input_names,
+        output_names=["out"],
+        source=src,
+        header=_build_nax_header(),
+        ensure_row_contiguous=True,
+    )
+    _NAX_TILE_KERNELS[key] = kern
+    return kern
+
+
+def _run_l5_nax_dense(
+    x_2d: mx.array,
+    fused: mx.array,
+    *,
+    n_dim: int,
+    k_dim: int,
+    box_bits: int,
+    symmetric: bool,
+    use_subgain: bool,
+    dense_bm: int | None = None,
+) -> mx.array:
+    """Execute dense ``E == 1`` Apple10 zero-``tg_x`` NAX matmul without ``[0]`` weight slicing."""
+    m_rows = int(x_2d.shape[0])
+    plan = _select_l5_nax_dense_plan(m_rows, x_2d.dtype, dense_bm=dense_bm)
+    params = _get_u32_params(n_dim, k_dim, m_rows)
+    n_tgs = (n_dim + plan.bn - 1) // plan.bn
+    m_tgs = (m_rows + plan.bm - 1) // plan.bm
+    threads = plan.num_sgs * 32
+
+    if plan.kind == "mpp":
+        kern = _get_l5_nax_mpp_kernel(
+            bm=plan.bm,
+            bn=plan.bn,
+            num_sgs=plan.num_sgs,
+            box_bits=box_bits,
+            symmetric=symmetric,
+            use_subgain=use_subgain,
+            dtype=x_2d.dtype,
+            relaxed=plan.relaxed,
+            bk_padded=plan.bk_padded,
+        )
+    else:
+        kern = _get_l5_naxtile_kernel(
+            mode_kind="dense",
+            bm=plan.bm,
+            bn=plan.bn,
+            wm=plan.wm,
+            wn=plan.wn,
+            sk=plan.sk,
+            box_bits=box_bits,
+            symmetric=symmetric,
+            use_subgain=use_subgain,
+            dtype=x_2d.dtype,
+            use_explicit_lhs=False,
+            relaxed=plan.relaxed,
+            bk_padded=plan.bk_padded,
+        )
+
+    (out_2d,) = kern(
+        inputs=[x_2d, fused, params],
+        grid=(n_tgs * threads, m_tgs, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[(m_rows, n_dim)],
+        output_dtypes=[x_2d.dtype],
+    )
+    return out_2d
 
 
 # ---------------------------------------------------------------------------
@@ -3349,6 +4113,32 @@ def gather_qmm_l5_grouped(
     lhs_in = lhs_flat if use_explicit_lhs else _get_dummy_u32()
     eff_backend = resolve_l5_grouped_backend(backend, x_2d.dtype)
 
+    if e_dim == 1 and not use_explicit_lhs and b_tile is None and eff_backend == "nax":
+        # Direct dense bypass: skips `e8_build_sorted_tiles` and passes `fused` directly (zero `[0]` slice).
+        if m_tasks == 1:
+            out_flat = gather_qmm_l5(
+                x_2d,
+                fused,
+                rhs_flat,
+                box_bits=box_bits,
+                symmetric=symmetric,
+                use_subgain=use_subgain,
+                lhs_indices=_get_dummy_u32(),
+            )
+        else:
+            out_flat = _run_l5_nax_dense(
+                x_2d,
+                fused,
+                n_dim=n_dim,
+                k_dim=k_dim,
+                box_bits=box_bits,
+                symmetric=symmetric,
+                use_subgain=use_subgain,
+            )
+        if inv_order is not None:
+            out_flat = out_flat[inv_order]
+        return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
+
     avg_per_exp = float(m_tasks) / float(max(e_dim, 1))
     if b_tile is None and backend == "auto" and avg_per_exp < 1.0:
         # Very sparse MoE dispatch (`< 1.0` tasks per expert, e.g. E=128, M<=8):
@@ -3366,29 +4156,11 @@ def gather_qmm_l5_grouped(
             out_flat = out_flat[inv_order]
         return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
 
-    if b_tile is not None:
-        if b_tile <= 4:
-            mode = "sparse"
-            eff_bt = int(b_tile)
-        elif b_tile <= 16:
-            mode = "mma"
-            eff_bt = 16
-        elif b_tile <= 32 or eff_backend != "nax":
-            mode = "mma"
-            eff_bt = 32
-        else:
-            mode = "mma"
-            eff_bt = 64
-    else:
-        if avg_per_exp < 2.0:
-            mode = "sparse"
-            eff_bt = 4
-        elif avg_per_exp < 28.0:
-            mode = "mma"
-            eff_bt = 16
-        else:
-            mode = "mma"
-            eff_bt = 32
+    mode, eff_bt = _select_l5_grouped_tile_mode(
+        b_tile=b_tile,
+        avg_per_exp=avg_per_exp,
+        eff_backend=eff_backend,
+    )
 
     tile_meta, tile_count, max_tiles = e8_build_sorted_tiles(
         rhs_flat, num_experts=e_dim, b_tile=eff_bt
@@ -3412,15 +4184,28 @@ def gather_qmm_l5_grouped(
             output_dtypes=[x_2d.dtype],
         )
     elif eff_backend == "nax":
-        bn = 64
-        n_tgs = (n_dim + bn - 1) // bn
-        kern = _get_l5_nax_kernel(
-            "grouped", eff_bt, bn, box_bits, symmetric, use_subgain, x_2d.dtype, use_explicit_lhs
+        plan = _select_l5_nax_grouped_plan(eff_bt)
+        threads = plan.num_sgs * 32
+        n_tgs = (n_dim + plan.bn - 1) // plan.bn
+        kern = _get_l5_naxtile_kernel(
+            mode_kind="grouped",
+            bm=plan.bm,
+            bn=plan.bn,
+            wm=plan.wm,
+            wn=plan.wn,
+            sk=plan.sk,
+            box_bits=box_bits,
+            symmetric=symmetric,
+            use_subgain=use_subgain,
+            dtype=x_2d.dtype,
+            use_explicit_lhs=use_explicit_lhs,
+            relaxed=plan.relaxed,
+            bk_padded=plan.bk_padded,
         )
         (out_flat,) = kern(
             inputs=[x_2d, fused_3d, lhs_in, tile_meta, tile_count, params],
-            grid=(n_tgs * 128, max_tiles, 1),
-            threadgroup=(128, 1, 1),
+            grid=(n_tgs * threads, max_tiles, 1),
+            threadgroup=(threads, 1, 1),
             output_shapes=[(m_tasks, n_dim)],
             output_dtypes=[x_2d.dtype],
         )
@@ -3477,13 +4262,13 @@ def qmm_l5(
         return mx.zeros((*out_prefix, n_dim), dtype=x_rot.dtype)
 
     x_2d = x_rot if x_rot.ndim == 2 else x_rot.reshape(m_rows, k_dim)
-    fused_2d = fused if is_2d else fused[0]
 
     if not _metal_active():
         rhs0 = mx.zeros((m_rows,), dtype=mx.uint32)
+        fused_cpu = fused[None, :, :] if is_2d else fused
         out_2d = _gather_qmm_l5_cpu(
             x_2d,
-            fused_2d[None, :, :],
+            fused_cpu,
             None,
             rhs0,
             box_bits=box_bits,
@@ -3497,7 +4282,7 @@ def qmm_l5(
         lhs0 = _get_dummy_u32() if m_rows == 1 else _get_lhs_repeat(m_rows, 1)
         out_2d = gather_qmm_l5(
             x_2d,
-            fused_2d[None, :, :],
+            fused,
             rhs0,
             box_bits=box_bits,
             symmetric=symmetric,
@@ -3526,7 +4311,7 @@ def qmm_l5(
             use_subgain=use_subgain,
         )
         (out_2d,) = kern(
-            inputs=[x_2d, fused_2d, params],
+            inputs=[x_2d, fused, params],
             template=[("T", x_2d.dtype)],
             grid=(n_tgs * tg_threads, 1, 1),
             threadgroup=(tg_threads, 1, 1),
@@ -3536,41 +4321,30 @@ def qmm_l5(
         return out_2d.reshape(*out_prefix, n_dim)
 
     eff_backend = resolve_l5_grouped_backend(backend, x_2d.dtype)
-    bn = 64
-    n_tgs = (n_dim + bn - 1) // bn
-    params = _get_u32_params(n_dim, k_dim, m_rows)
-
     if eff_backend == "nax":
-        if dense_bm is not None:
-            bm = int(dense_bm)
-        elif m_rows <= 8:
-            bm = 8
-        elif m_rows <= 16:
-            bm = 16
-        elif m_rows <= 48:
-            bm = 32
-        else:
-            bm = 64
-        m_tgs = (m_rows + bm - 1) // bm
-        kern = _get_l5_nax_kernel(
-            "dense", bm, bn, box_bits, symmetric, use_subgain, x_2d.dtype, False
-        )
-        (out_2d,) = kern(
-            inputs=[x_2d, fused_2d, params],
-            grid=(n_tgs * 128, m_tgs, 1),
-            threadgroup=(128, 1, 1),
-            output_shapes=[(m_rows, n_dim)],
-            output_dtypes=[x_2d.dtype],
+        # Pass `fused` directly (2D or 3D `E=1`) without `[0]` slicing so MLX never copies weights.
+        out_2d = _run_l5_nax_dense(
+            x_2d,
+            fused,
+            n_dim=n_dim,
+            k_dim=k_dim,
+            box_bits=box_bits,
+            symmetric=symmetric,
+            use_subgain=use_subgain,
+            dense_bm=dense_bm,
         )
         return out_2d.reshape(*out_prefix, n_dim)
 
+    bn = 64
+    n_tgs = (n_dim + bn - 1) // bn
+    params = _get_u32_params(n_dim, k_dim, m_rows)
     bm = 16 if (dense_bm == 16 or (dense_bm is None and m_rows <= 16)) else 32
     m_tgs = (m_rows + bm - 1) // bm
     kern = _get_l5_mma_kernel(
         "dense", bm, bn, box_bits, symmetric, use_subgain, x_2d.dtype, False
     )
     (out_2d,) = kern(
-        inputs=[x_2d, fused_2d, params],
+        inputs=[x_2d, fused, params],
         grid=(n_tgs * 128, m_tgs, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(m_rows, n_dim)],
@@ -4095,6 +4869,7 @@ __all__ = [
     "L5ExpertProjection",
     "L5Linear",
     "L5QuantLayerStats",
+    "L5_NAX_BK_PADDED",
     "VALID_L5_BACKENDS",
     "VALID_L5_ENCODER_MODES",
     "VALID_L5_INPUT_TRANSFORMS",

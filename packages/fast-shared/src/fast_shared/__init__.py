@@ -532,6 +532,7 @@ _LAZY_MLX_MODULES: dict[str, tuple[str, tuple[str, ...]]] = {
         "DEFAULT_L5_RHT_BLOCK_SIZE",
         "DEFAULT_L5_RHT_SEED",
         "FastL5SwitchGLUAdapter",
+        "L5_NAX_BK_PADDED",
         "L5ExpertProjection",
         "L5Linear",
         "L5QuantLayerStats",
@@ -1593,6 +1594,7 @@ __all__ = [
     "viterbi_encode_xor_trellis_np",
     "xort_g128_metadata",
     "E8_NAX_BK_PADDED",
+    "L5_NAX_BK_PADDED",
     "qmm_e8",
     "qmm_e8_cl1152",
 ]
