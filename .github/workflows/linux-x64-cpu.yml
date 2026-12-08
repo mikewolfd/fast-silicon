@@ -5,10 +5,12 @@ on:
     branches: [main]
     paths:
       - "packages/fast-shared/**"
+      - "scripts/bench_linux_x64_embedding_ops.py"
       - ".github/workflows/linux-x64-cpu.yml"
   pull_request:
     paths:
       - "packages/fast-shared/**"
+      - "scripts/bench_linux_x64_embedding_ops.py"
       - ".github/workflows/linux-x64-cpu.yml"
   workflow_dispatch:
 
@@ -430,3 +432,9 @@ jobs:
                       ran += 1
                   assert ran >= 2, f"Expected at least 2 QEMU downgrade models to run, ran {ran}"
           PY
+
+      - name: Benchmark Linux x64 embedding ops across host AVX tiers
+        env:
+          FAST_SILICON_CXX: clang++
+        run: |
+          python scripts/bench_linux_x64_embedding_ops.py --n-docs 100000 --dims 384 1024
