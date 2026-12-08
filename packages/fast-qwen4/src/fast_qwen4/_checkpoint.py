@@ -859,6 +859,7 @@ def _complete(
                     e8_manifest.layer_files[layer_idx],
                     bits=e8_manifest.bits,
                     symmetric=e8_manifest.symmetric,
+                    compand_mode=e8_manifest.compand_mode,
                     fused_swiglu_min_rows=e8_fused_swiglu_min_rows,
                     backend=e8_backend,
                 )

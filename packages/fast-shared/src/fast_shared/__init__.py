@@ -270,6 +270,10 @@ _LAZY_MLX_MODULES: dict[str, tuple[str, tuple[str, ...]]] = {
         "DEFAULT_E8_CL1152_MIN_K",
         "DEFAULT_E8_FUSED_SWIGLU_MIN_ROWS",
         "DEFAULT_E8_GROUPED_MIN_TOKENS",
+        "E8_2B_WC1_C_CB1",
+        "E8_2B_WC1_C_SHIFT0",
+        "E8_2B_WC1_C_SHIFT_OFFSET",
+        "E8_2B_WC1_C_SPAN_RATIO",
         "E8_CL1152_TILE_GROUPS",
         "E8_CL1152_TILE_K",
         "E8_CL1152_TILE_ROWS",
@@ -281,6 +285,7 @@ _LAZY_MLX_MODULES: dict[str, tuple[str, tuple[str, ...]]] = {
         "E8QuantStats",
         "FastE8SwitchGLUAdapter",
         "VALID_E8_BACKENDS",
+        "VALID_E8_COMPAND_MODES",
         "dequantize_e8_2b_cl1152_np",
         "dequantize_e8_np",
         "discover_e8_layer_files",
@@ -1490,6 +1495,11 @@ __all__ = [
     "validate_h_diag",
     "weighted_group_scale",
     "weighted_h_error",
+    "E8_2B_WC1_C_CB1",
+    "E8_2B_WC1_C_SHIFT0",
+    "E8_2B_WC1_C_SHIFT_OFFSET",
+    "E8_2B_WC1_C_SPAN_RATIO",
+    "VALID_E8_COMPAND_MODES",
 ]
 
 

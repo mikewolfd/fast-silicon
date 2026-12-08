@@ -51,6 +51,15 @@ DEFAULT_E8_ALPHA_GRID_3B: tuple[float, ...] = (1.45, 1.60, 1.75, 1.90, 2.05, 2.2
 DEFAULT_E8_GROUPED_MIN_TOKENS: int = 8
 DEFAULT_E8_FUSED_SWIGLU_MIN_ROWS: int = 256
 VALID_E8_BACKENDS: tuple[str, ...] = ("auto", "nax", "simdgroup")
+VALID_E8_COMPAND_MODES: tuple[str, ...] = ("none", "wc1_c")
+
+# Promoted E8-2b WC1_C parameters (fs-pstv): non-uniform bit-1 step c_b1=1.75
+# with +-0.15625 mirrored shift encoded in IEEE-754 FP16 scales[g] sign bit
+# via the exact central-negation identity C(1.75, +0.15625) == -C(1.75, -0.15625).
+E8_2B_WC1_C_CB1: float = 1.75
+E8_2B_WC1_C_SHIFT_OFFSET: float = 0.15625
+E8_2B_WC1_C_SHIFT0: float = -1.78125  # -0.5 * (1.0 + 1.75 + 0.5) - 0.15625
+E8_2B_WC1_C_SPAN_RATIO: float = 3.25 / 3.5
 
 
 # ---------------------------------------------------------------------------
@@ -180,6 +189,87 @@ def _shift_base(bits: int, symmetric: bool) -> float:
     return -half_m + (0.25 if symmetric else 0.0)
 
 
+def _validate_e8_compand_mode(
+    compand_mode: str,
+    *,
+    bits: int,
+    symmetric: bool = True,
+) -> str:
+    if compand_mode not in VALID_E8_COMPAND_MODES:
+        raise ValueError(
+            f"Unsupported compand_mode={compand_mode!r}; expected one of {VALID_E8_COMPAND_MODES}"
+        )
+    if compand_mode == "wc1_c":
+        if bits != 2:
+            raise ValueError(
+                f"compand_mode='wc1_c' is only supported for bits=2, got bits={bits}"
+            )
+        if not symmetric:
+            raise ValueError("compand_mode='wc1_c' requires symmetric=True")
+    return compand_mode
+
+
+def _e8_wc1_c_levels() -> tuple[np.ndarray, np.ndarray]:
+    l0 = np.array(
+        [
+            E8_2B_WC1_C_SHIFT0,
+            E8_2B_WC1_C_SHIFT0 + 1.0,
+            E8_2B_WC1_C_SHIFT0 + E8_2B_WC1_C_CB1,
+            E8_2B_WC1_C_SHIFT0 + 1.0 + E8_2B_WC1_C_CB1,
+        ],
+        dtype=np.float64,
+    )
+    return l0, l0 + 0.5
+
+
+def _nearest_d8_warped_4(v2: np.ndarray, levels: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact nearest point in parity-constrained ``{u in {0..3}^8 : sum(u) even}`` for arbitrary 4-level table."""
+    l0, l1, l2, l3 = float(levels[0]), float(levels[1]), float(levels[2]), float(levels[3])
+    d_e0 = (v2 - l0) ** 2
+    d_e2 = (v2 - l2) ** 2
+    u_e = np.where(d_e2 < d_e0, np.int32(2), np.int32(0))
+    c_e = np.minimum(d_e0, d_e2)
+
+    d_o1 = (v2 - l1) ** 2
+    d_o3 = (v2 - l3) ** 2
+    u_o = np.where(d_o3 < d_o1, np.int32(3), np.int32(1))
+    c_o = np.minimum(d_o1, d_o3)
+
+    pick_odd = c_o < c_e
+    u = np.where(pick_odd, u_o, u_e)
+    d2 = np.sum(np.minimum(c_e, c_o), axis=-1)
+
+    parity_odd = (np.sum(pick_odd, axis=-1) & 1) != 0
+    if np.any(parity_odd):
+        delta = np.abs(c_o[parity_odd] - c_e[parity_odd])
+        j = np.argmin(delta, axis=-1)
+        rows = np.arange(j.shape[0])
+        u_p = u[parity_odd].copy()
+        u_p[rows, j] = np.where(
+            pick_odd[parity_odd][rows, j],
+            u_e[parity_odd][rows, j],
+            u_o[parity_odd][rows, j],
+        )
+        u[parity_odd] = u_p
+        d2[parity_odd] += delta[rows, j]
+
+    y = levels[u]
+    return y, u.astype(np.uint32), d2
+
+
+def _nearest_e8_warped_2b(
+    v: np.ndarray, l0: np.ndarray, l1: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact nearest point in warped 2-bit ``E_8`` codebook ``L0 U L1`` preserving ``D_8`` bit-0 parity."""
+    v2 = np.asarray(v, dtype=np.float64).reshape(-1, E8_DIM)
+    y0, u0, d0 = _nearest_d8_warped_4(v2, l0)
+    y1, u1, d1 = _nearest_d8_warped_4(v2, l1)
+    coset = (d1 < d0).astype(np.uint32)
+    u = np.where(coset[:, None] == 1, u1, u0).astype(np.uint32)
+    y = np.where(coset[:, None] == 1, y1, y0)
+    return y, u, coset
+
+
 def _select_k_lanes(k_dim: int, max_k_lanes: int = 32) -> int:
     """Pick the optimal power-of-2 K-reduction lane count ``<= max_k_lanes``.
 
@@ -299,14 +389,22 @@ def nearest_e8_bounded(
     *,
     bits: int,
     symmetric: bool = True,
+    compand_mode: str = "none",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Exact nearest point in the algebraic bit-packed ``E_8`` codebook for ``bits in {2, 3}``.
 
-    Codebook points satisfy ``y = u + (shift_base + 0.5 * coset)`` with
-    ``u in {0..2^bits - 1}^8``, ``sum(u) == 0 (mod 2)``, and ``coset in {0, 1}``.
+    For ``compand_mode == 'none'``, codebook points satisfy ``y = u + (shift_base + 0.5 * coset)``
+    with ``u in {0..2^bits - 1}^8``, ``sum(u) == 0 (mod 2)``, and ``coset in {0, 1}``.
+    For ``bits == 2, compand_mode == 'wc1_c'``, codebook points satisfy
+    ``y = -1.78125 + (u & 1) + 1.75 * ((u >> 1) & 1) + 0.5 * coset``.
     """
     if bits not in (2, 3):
         raise ValueError(f"Unsupported bits={bits}; expected 2 or 3")
+    _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
+    if compand_mode == "wc1_c":
+        l0, l1 = _e8_wc1_c_levels()
+        return _nearest_e8_warped_2b(v, l0, l1)
+
     hi = (1 << bits) - 1
     shift_base = _shift_base(bits, symmetric)
     v2 = np.asarray(v, dtype=np.float64).reshape(-1, E8_DIM)
@@ -422,11 +520,23 @@ def dequantize_e8_np(
     *,
     bits: int = 3,
     symmetric: bool = True,
+    compand_mode: str = "none",
 ) -> np.ndarray:
     """Exact FP32 reference dequantizer for bit-packed algebraic ``E_8`` weights."""
+    _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
     u, coset = unpack_e8_codes(codes, bits=bits)
-    shift_base = _shift_base(bits, symmetric)
-    y = u.astype(np.float32) + (shift_base + 0.5 * coset.astype(np.float32))[..., None]
+    if compand_mode == "wc1_c":
+        u_lo = (u & np.uint32(1)).astype(np.float32)
+        u_b1 = ((u >> np.uint32(1)) & np.uint32(1)).astype(np.float32)
+        y = (
+            np.float32(E8_2B_WC1_C_SHIFT0)
+            + u_lo
+            + np.float32(E8_2B_WC1_C_CB1) * u_b1
+            + (np.float32(0.5) * coset.astype(np.float32))[..., None]
+        )
+    else:
+        shift_base = _shift_base(bits, symmetric)
+        y = u.astype(np.float32) + (shift_base + 0.5 * coset.astype(np.float32))[..., None]
     e_dim, n_dim, n_vecs, _ = y.shape
     k_dim = n_vecs * E8_DIM
     sc = np.asarray(scales, dtype=np.float16).astype(np.float32)
@@ -557,10 +667,14 @@ def dequantize_e8_2b_cl1152_np(
     n_dim: int,
     k_dim: int,
     symmetric: bool = True,
+    compand_mode: str = "none",
 ) -> np.ndarray:
     """Exact FP32 reference dequantizer for ``cl_r4k1024`` inline-scale E8-2b weights."""
+    _validate_e8_compand_mode(compand_mode, bits=2, symmetric=symmetric)
     codes, scales = unpack_e8_2b_cl1152(cl_fused, n_dim=n_dim, k_dim=k_dim)
-    return dequantize_e8_np(codes, scales, bits=2, symmetric=symmetric)
+    return dequantize_e8_np(
+        codes, scales, bits=2, symmetric=symmetric, compand_mode=compand_mode
+    )
 
 
 def pack_e8_2b_cl1152_mx(codes: mx.array, scales: mx.array) -> mx.array:
@@ -666,12 +780,17 @@ def quantize_e8_block(
     bits: int = 3,
     symmetric: bool = True,
     alpha_grid: tuple[float, ...] | None = None,
+    compand_mode: str = "none",
 ) -> tuple[mx.array, mx.array]:
     """Quantize ``(E, N, K)`` weights into bit-packed algebraic ``E_8`` codes + g64 FP16 gains.
 
     For each g64 group (8 consecutive 8D vectors), searches the Sabin-Gray radial scaling factor
     ``alpha`` minimizing reconstruction MSE on the exact Conway-Sloane bounded ``E_8`` codebook,
     then stores the closed-form optimal least-squares gain ``s = <w, y> / <y, y>`` in FP16.
+
+    When ``bits == 2`` and ``compand_mode == 'wc1_c'``, searches both signs ``(+w, -w)`` against
+    the non-uniform ``c_b1 = 1.75, shift_offset = -0.15625`` codebook and stores the mirrored
+    sign directly in the IEEE-754 FP16 ``scales[g]`` sign bit (zero extra bytes).
     """
     w_f64 = np.asarray(w, dtype=np.float64)
     if w_f64.ndim != 3:
@@ -681,6 +800,7 @@ def quantize_e8_block(
         raise ValueError(f"K={k_dim} must be divisible by {E8_GROUP_SIZE}")
     if bits not in (2, 3):
         raise ValueError(f"Expected bits in {{2, 3}}, got {bits}")
+    _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
 
     num_groups = k_dim // E8_GROUP_SIZE
     wg = w_f64.reshape(e_dim * n_dim * num_groups, E8_GROUP_SIZE // E8_DIM, E8_DIM)
@@ -688,33 +808,70 @@ def quantize_e8_block(
     g_rms = np.sqrt(np.mean(wg * wg, axis=(1, 2), keepdims=True)) + 1e-12
     wn = wg / g_rms
 
-    if alpha_grid is None:
-        alpha_grid = DEFAULT_E8_ALPHA_GRID_2B if bits == 2 else DEFAULT_E8_ALPHA_GRID_3B
-
     best_err = np.full((g_tot,), np.inf, dtype=np.float64)
     best_u = np.zeros((g_tot, 8, E8_DIM), dtype=np.uint32)
     best_c = np.zeros((g_tot, 8), dtype=np.uint32)
     best_s = np.zeros((g_tot,), dtype=np.float16)
 
-    for alpha in alpha_grid:
-        y_flat, u_flat, c_flat = nearest_e8_bounded(
-            (wn * alpha).reshape(-1, E8_DIM), bits=bits, symmetric=symmetric
+    if compand_mode == "wc1_c":
+        l0, l1 = _e8_wc1_c_levels()
+        eff_alphas = (
+            tuple(a * E8_2B_WC1_C_SPAN_RATIO for a in DEFAULT_E8_ALPHA_GRID_2B)
+            if alpha_grid is None
+            else tuple(float(a) for a in alpha_grid)
         )
-        yg = y_flat.reshape(g_tot, 8, E8_DIM)
-        denom = np.sum(yg * yg, axis=(1, 2))
-        s_opt = np.where(
-            denom > 1e-12,
-            np.sum(wg * yg, axis=(1, 2)) / np.maximum(denom, 1e-12),
-            0.0,
-        )
-        s_f16 = s_opt.astype(np.float16)
-        xh = yg * s_f16.astype(np.float64)[:, None, None]
-        err = np.sum((wg - xh) ** 2, axis=(1, 2))
-        better = err < best_err
-        best_err = np.where(better, err, best_err)
-        best_u[better] = u_flat.reshape(g_tot, 8, E8_DIM)[better]
-        best_c[better] = c_flat.reshape(g_tot, 8)[better]
-        best_s[better] = s_f16[better]
+        for sign in (1.0, -1.0):
+            wg_s = wg if sign > 0.0 else -wg
+            wn_s = wn if sign > 0.0 else -wn
+            for alpha in eff_alphas:
+                y_flat, u_flat, c_flat = _nearest_e8_warped_2b(
+                    (wn_s * alpha).reshape(-1, E8_DIM), l0, l1
+                )
+                yg = y_flat.reshape(g_tot, 8, E8_DIM)
+                denom = np.sum(yg * yg, axis=(1, 2))
+                s_opt = np.where(
+                    denom > 1e-12,
+                    np.maximum(
+                        0.0,
+                        np.sum(wg_s * yg, axis=(1, 2)) / np.maximum(denom, 1e-12),
+                    ),
+                    0.0,
+                )
+                s_mag_f16 = s_opt.astype(np.float16)
+                s_signed = s_mag_f16 if sign > 0.0 else (-s_mag_f16)
+                s_f16 = np.where(
+                    s_mag_f16 == np.float16(0.0), np.float16(0.0), s_signed
+                ).astype(np.float16)
+                xh = yg * s_f16.astype(np.float64)[:, None, None]
+                err = np.sum((wg - xh) ** 2, axis=(1, 2))
+                better = err < best_err
+                best_err = np.where(better, err, best_err)
+                best_u[better] = u_flat.reshape(g_tot, 8, E8_DIM)[better]
+                best_c[better] = c_flat.reshape(g_tot, 8)[better]
+                best_s[better] = s_f16[better]
+    else:
+        if alpha_grid is None:
+            alpha_grid = DEFAULT_E8_ALPHA_GRID_2B if bits == 2 else DEFAULT_E8_ALPHA_GRID_3B
+
+        for alpha in alpha_grid:
+            y_flat, u_flat, c_flat = nearest_e8_bounded(
+                (wn * alpha).reshape(-1, E8_DIM), bits=bits, symmetric=symmetric
+            )
+            yg = y_flat.reshape(g_tot, 8, E8_DIM)
+            denom = np.sum(yg * yg, axis=(1, 2))
+            s_opt = np.where(
+                denom > 1e-12,
+                np.sum(wg * yg, axis=(1, 2)) / np.maximum(denom, 1e-12),
+                0.0,
+            )
+            s_f16 = s_opt.astype(np.float16)
+            xh = yg * s_f16.astype(np.float64)[:, None, None]
+            err = np.sum((wg - xh) ** 2, axis=(1, 2))
+            better = err < best_err
+            best_err = np.where(better, err, best_err)
+            best_u[better] = u_flat.reshape(g_tot, 8, E8_DIM)[better]
+            best_c[better] = c_flat.reshape(g_tot, 8)[better]
+            best_s[better] = s_f16[better]
 
     u_full = best_u.reshape(e_dim, n_dim, k_dim // E8_DIM, E8_DIM)
     c_full = best_c.reshape(e_dim, n_dim, k_dim // E8_DIM)
@@ -1082,12 +1239,13 @@ def quantize_e8_layer_weights(
     alpha_grid: tuple[float, ...] | None = None,
     chunk_experts: int = 32,
     return_stats: bool = False,
+    compand_mode: str = "none",
 ) -> tuple[mx.array, mx.array] | tuple[mx.array, mx.array, E8QuantStats]:
     """Quantize ``(E, N, K)`` MoE weights via optional ``fwht64_metal`` + Conway-Sloane E8.
 
     Uses the 8-lane-per-g64 Metal encoder kernel on GPU for ``bits == 3`` (chunked over
     experts to bound peak memory), falling back cleanly to `quantize_e8_block` for
-    ``bits == 2`` or when executing on CPU.
+    ``bits == 2`` (including ``compand_mode='wc1_c'``) or when executing on CPU.
     """
     w_mx = w if isinstance(w, mx.array) else mx.array(w)
     if w_mx.ndim != 3:
@@ -1097,14 +1255,19 @@ def quantize_e8_layer_weights(
         raise ValueError(f"K={k_dim} must be divisible by {E8_GROUP_SIZE}")
     if bits not in (2, 3):
         raise ValueError(f"Unsupported bits={bits}; expected 2 or 3")
+    _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
 
-    eff_grid = (
-        (DEFAULT_E8_ALPHA_GRID_2B if bits == 2 else DEFAULT_E8_ALPHA_GRID_3B)
-        if alpha_grid is None
-        else tuple(float(a) for a in alpha_grid)
-    )
+    if alpha_grid is not None:
+        eff_grid: tuple[float, ...] | None = tuple(float(a) for a in alpha_grid)
+    elif bits == 3:
+        eff_grid = DEFAULT_E8_ALPHA_GRID_3B
+    elif compand_mode == "wc1_c":
+        eff_grid = None  # let quantize_e8_block apply E8_2B_WC1_C_SPAN_RATIO
+    else:
+        eff_grid = DEFAULT_E8_ALPHA_GRID_2B
 
     if bits == 3 and _metal_active():
+        assert eff_grid is not None
         if chunk_experts <= 0 or chunk_experts >= e_dim:
             return _quantize_e8_3b_gpu_single(
                 w_mx,
@@ -1168,14 +1331,22 @@ def quantize_e8_layer_weights(
         w_np = np.asarray(w_f32, dtype=np.float32)
     t1 = time.perf_counter()
     codes, scales = quantize_e8_block(
-        w_np, bits=bits, symmetric=symmetric, alpha_grid=eff_grid
+        w_np,
+        bits=bits,
+        symmetric=symmetric,
+        alpha_grid=eff_grid,
+        compand_mode=compand_mode,
     )
     mx.eval(codes, scales)  # guard: allow-eval
     t2 = time.perf_counter()
     if not return_stats:
         return codes, scales
     deq = dequantize_e8_np(
-        np.asarray(codes), np.asarray(scales), bits=bits, symmetric=symmetric
+        np.asarray(codes),
+        np.asarray(scales),
+        bits=bits,
+        symmetric=symmetric,
+        compand_mode=compand_mode,
     )
     sig_val = float(np.sum(w_np.astype(np.float64) ** 2))
     err_val = float(np.sum((w_np.astype(np.float64) - deq.astype(np.float64)) ** 2))
@@ -1234,6 +1405,25 @@ inline float dot_e8_16b(
     return d;
 }
 
+inline void accum_e8_16b_bitplane_e8(
+    uint code,
+    float4 xv0, float4 xv1, float xs,
+    thread float& gb0, thread float& gb1, thread float& gc1
+) {
+    uint p7 = popcount(code & 0x1555u) & 1u;
+    float b0 = ((code & 0x0001u) ? xv0.x : 0.0f) + ((code & 0x0004u) ? xv0.y : 0.0f)
+             + ((code & 0x0010u) ? xv0.z : 0.0f) + ((code & 0x0040u) ? xv0.w : 0.0f)
+             + ((code & 0x0100u) ? xv1.x : 0.0f) + ((code & 0x0400u) ? xv1.y : 0.0f)
+             + ((code & 0x1000u) ? xv1.z : 0.0f) + (p7 ? xv1.w : 0.0f);
+    float b1 = ((code & 0x0002u) ? xv0.x : 0.0f) + ((code & 0x0008u) ? xv0.y : 0.0f)
+             + ((code & 0x0020u) ? xv0.z : 0.0f) + ((code & 0x0080u) ? xv0.w : 0.0f)
+             + ((code & 0x0200u) ? xv1.x : 0.0f) + ((code & 0x0800u) ? xv1.y : 0.0f)
+             + ((code & 0x2000u) ? xv1.z : 0.0f) + ((code & 0x4000u) ? xv1.w : 0.0f);
+    gb0 += b0;
+    gb1 += b1;
+    if (code & 0x8000u) gc1 += xs;
+}
+
 inline float dot_e8_24b_noshift(
     uint code,
     float4 px0, float4 px1, float x7,
@@ -1255,18 +1445,21 @@ inline float dot_e8_24b_noshift(
 }
 """
 
-_E8_DECODE_KERNELS: dict[tuple[int, int, bool], Any] = {}
+_E8_DECODE_KERNELS: dict[tuple[int, int, bool, str], Any] = {}
 
 
-def _get_e8_decode_kernel(bits: int, k_lanes: int, symmetric: bool) -> Any:
-    key = (bits, k_lanes, symmetric)
+def _get_e8_decode_kernel(
+    bits: int, k_lanes: int, symmetric: bool, compand_mode: str = "none"
+) -> Any:
+    _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
+    key = (bits, k_lanes, symmetric, compand_mode)
     kern = _E8_DECODE_KERNELS.get(key)
     if kern is not None:
         return kern
 
     subs_per_simd = 32 // k_lanes
     k_lanes_shift = int(math.log2(k_lanes))
-    shift0 = _shift_base(bits, symmetric)
+    shift0 = E8_2B_WC1_C_SHIFT0 if compand_mode == "wc1_c" else _shift_base(bits, symmetric)
     shift1 = shift0 + 0.5
 
     if k_lanes == 32:
@@ -1291,17 +1484,76 @@ def _get_e8_decode_kernel(bits: int, k_lanes: int, symmetric: bool) -> Any:
             step >>= 1
         reduce_block = "\n".join(steps)
 
-    if bits == 2:
+    if bits == 2 and compand_mode == "wc1_c":
+        k_loop = f"""
+    constexpr float C_B1 = {E8_2B_WC1_C_CB1:.8f}f;
+    uint k_words = K >> 4;
+    size_t w_base = (size_t)exp * ((size_t)N * k_words);
+
+    for (uint g = lane_k; g < num_groups; g += {k_lanes}u) {{
+        float gb0_0 = 0.0f, gb1_0 = 0.0f, gc1_0 = 0.0f;
+        float gb0_1 = 0.0f, gb1_1 = 0.0f, gc1_1 = 0.0f;
+        float gb0_2 = 0.0f, gb1_2 = 0.0f, gc1_2 = 0.0f;
+        float gb0_3 = 0.0f, gb1_3 = 0.0f, gc1_3 = 0.0f;
+        float gxsum = 0.0f;
+        size_t o0 = w_base + (size_t)r0_idx * k_words + (g << 2);
+        size_t o1 = w_base + (size_t)r1_idx * k_words + (g << 2);
+        size_t o2 = w_base + (size_t)r2_idx * k_words + (g << 2);
+        size_t o3 = w_base + (size_t)r3_idx * k_words + (g << 2);
+        uint4 cw0 = uint4(codes[o0], codes[o0 + 1u], codes[o0 + 2u], codes[o0 + 3u]);
+        uint4 cw1 = uint4(codes[o1], codes[o1 + 1u], codes[o1 + 2u], codes[o1 + 3u]);
+        uint4 cw2 = uint4(codes[o2], codes[o2 + 1u], codes[o2 + 2u], codes[o2 + 3u]);
+        uint4 cw3 = uint4(codes[o3], codes[o3 + 1u], codes[o3 + 2u], codes[o3 + 3u]);
+        const device T* x_grp = x_ptr + (g << 6);
+
+        #pragma unroll
+        for (uint widx = 0u; widx < 4u; ++widx) {{
+            uint p0 = cw0[widx], p1 = cw1[widx], p2 = cw2[widx], p3 = cw3[widx];
+            {{
+                const device T* xv = x_grp + (widx << 4);
+                float4 xv0 = load_x4_e8(xv);
+                float4 xv1 = load_x4_e8(xv + 4u);
+                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                gxsum += xs;
+                accum_e8_16b_bitplane_e8(p0 & 0xFFFFu, xv0, xv1, xs, gb0_0, gb1_0, gc1_0);
+                accum_e8_16b_bitplane_e8(p1 & 0xFFFFu, xv0, xv1, xs, gb0_1, gb1_1, gc1_1);
+                accum_e8_16b_bitplane_e8(p2 & 0xFFFFu, xv0, xv1, xs, gb0_2, gb1_2, gc1_2);
+                accum_e8_16b_bitplane_e8(p3 & 0xFFFFu, xv0, xv1, xs, gb0_3, gb1_3, gc1_3);
+            }}
+            {{
+                const device T* xv = x_grp + (widx << 4) + 8u;
+                float4 xv0 = load_x4_e8(xv);
+                float4 xv1 = load_x4_e8(xv + 4u);
+                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                gxsum += xs;
+                accum_e8_16b_bitplane_e8(p0 >> 16, xv0, xv1, xs, gb0_0, gb1_0, gc1_0);
+                accum_e8_16b_bitplane_e8(p1 >> 16, xv0, xv1, xs, gb0_1, gb1_1, gc1_1);
+                accum_e8_16b_bitplane_e8(p2 >> 16, xv0, xv1, xs, gb0_2, gb1_2, gc1_2);
+                accum_e8_16b_bitplane_e8(p3 >> 16, xv0, xv1, xs, gb0_3, gb1_3, gc1_3);
+            }}
+        }}
+        float base_sh = SHIFT0 * gxsum;
+        acc0 = fma(fma(C_B1, gb1_0, fma(0.5f, gc1_0, gb0_0 + base_sh)), float(scales[sc_r0 + g]), acc0);
+        acc1 = fma(fma(C_B1, gb1_1, fma(0.5f, gc1_1, gb0_1 + base_sh)), float(scales[sc_r1 + g]), acc1);
+        acc2 = fma(fma(C_B1, gb1_2, fma(0.5f, gc1_2, gb0_2 + base_sh)), float(scales[sc_r2 + g]), acc2);
+        acc3 = fma(fma(C_B1, gb1_3, fma(0.5f, gc1_3, gb0_3 + base_sh)), float(scales[sc_r3 + g]), acc3);
+    }}
+"""
+    elif bits == 2:
         k_loop = f"""
     uint k_words = K >> 4;
-    const device uint* w_exp = codes + (size_t)exp * ((size_t)N * k_words);
+    size_t w_base = (size_t)exp * ((size_t)N * k_words);
 
     for (uint g = lane_k; g < num_groups; g += {k_lanes}u) {{
         float g_acc0 = 0.0f, g_acc1 = 0.0f, g_acc2 = 0.0f, g_acc3 = 0.0f;
-        uint4 cw0 = *(const device uint4*)(w_exp + (size_t)r0_idx * k_words + (g << 2));
-        uint4 cw1 = *(const device uint4*)(w_exp + (size_t)r1_idx * k_words + (g << 2));
-        uint4 cw2 = *(const device uint4*)(w_exp + (size_t)r2_idx * k_words + (g << 2));
-        uint4 cw3 = *(const device uint4*)(w_exp + (size_t)r3_idx * k_words + (g << 2));
+        size_t o0 = w_base + (size_t)r0_idx * k_words + (g << 2);
+        size_t o1 = w_base + (size_t)r1_idx * k_words + (g << 2);
+        size_t o2 = w_base + (size_t)r2_idx * k_words + (g << 2);
+        size_t o3 = w_base + (size_t)r3_idx * k_words + (g << 2);
+        uint4 cw0 = uint4(codes[o0], codes[o0 + 1u], codes[o0 + 2u], codes[o0 + 3u]);
+        uint4 cw1 = uint4(codes[o1], codes[o1 + 1u], codes[o1 + 2u], codes[o1 + 3u]);
+        uint4 cw2 = uint4(codes[o2], codes[o2 + 1u], codes[o2 + 2u], codes[o2 + 3u]);
+        uint4 cw3 = uint4(codes[o3], codes[o3 + 1u], codes[o3 + 2u], codes[o3 + 3u]);
         const device T* x_grp = x_ptr + (g << 6);
 
         #pragma unroll
@@ -1328,10 +1580,10 @@ def _get_e8_decode_kernel(bits: int, k_lanes: int, symmetric: bool) -> Any:
                 g_acc3 += dot_e8_16b(p3 >> 16, x0, x1, x2, x3, x4, x5, x6, x7, xsum, SHIFT0, SHIFT1);
             }}
         }}
-        acc0 = fma(g_acc0, float(sc_r0[g]), acc0);
-        acc1 = fma(g_acc1, float(sc_r1[g]), acc1);
-        acc2 = fma(g_acc2, float(sc_r2[g]), acc2);
-        acc3 = fma(g_acc3, float(sc_r3[g]), acc3);
+        acc0 = fma(g_acc0, float(scales[sc_r0 + g]), acc0);
+        acc1 = fma(g_acc1, float(scales[sc_r1 + g]), acc1);
+        acc2 = fma(g_acc2, float(scales[sc_r2 + g]), acc2);
+        acc3 = fma(g_acc3, float(scales[sc_r3 + g]), acc3);
     }}
 """
     else:
@@ -1392,10 +1644,10 @@ def _get_e8_decode_kernel(bits: int, k_lanes: int, symmetric: bool) -> Any:
                 g_acc3 += dot_e8_24b_noshift(c3, px0, px1, x7, xsum, SHIFT0, SHIFT1);
             }}
         }}
-        acc0 = fma(g_acc0, float(sc_r0[g]), acc0);
-        acc1 = fma(g_acc1, float(sc_r1[g]), acc1);
-        acc2 = fma(g_acc2, float(sc_r2[g]), acc2);
-        acc3 = fma(g_acc3, float(sc_r3[g]), acc3);
+        acc0 = fma(g_acc0, float(scales[sc_r0 + g]), acc0);
+        acc1 = fma(g_acc1, float(scales[sc_r1 + g]), acc1);
+        acc2 = fma(g_acc2, float(scales[sc_r2 + g]), acc2);
+        acc3 = fma(g_acc3, float(scales[sc_r3 + g]), acc3);
     }}
 """
 
@@ -1403,8 +1655,8 @@ def _get_e8_decode_kernel(bits: int, k_lanes: int, symmetric: bool) -> Any:
     constexpr uint K_LANES = {k_lanes}u;
     constexpr uint SUBS_PER_SIMD = {subs_per_simd}u;
     constexpr uint RN = 4u;
-    constexpr float SHIFT0 = {shift0:.6f}f;
-    constexpr float SHIFT1 = {shift1:.6f}f;
+    constexpr float SHIFT0 = {shift0:.8f}f;
+    constexpr float SHIFT1 = {shift1:.8f}f;
 
     uint N = params[0];
     uint K = params[1];
@@ -1432,11 +1684,11 @@ def _get_e8_decode_kernel(bits: int, k_lanes: int, symmetric: bool) -> Any:
     uint exp = rhs_indices[task_idx];
     uint num_groups = K >> 6;
 
-    const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
-    const device half* sc_r0 = sc_exp + (size_t)r0_idx * num_groups;
-    const device half* sc_r1 = sc_exp + (size_t)r1_idx * num_groups;
-    const device half* sc_r2 = sc_exp + (size_t)r2_idx * num_groups;
-    const device half* sc_r3 = sc_exp + (size_t)r3_idx * num_groups;
+    size_t sc_base = (size_t)exp * ((size_t)N * num_groups);
+    size_t sc_r0 = sc_base + (size_t)r0_idx * num_groups;
+    size_t sc_r1 = sc_base + (size_t)r1_idx * num_groups;
+    size_t sc_r2 = sc_base + (size_t)r2_idx * num_groups;
+    size_t sc_r3 = sc_base + (size_t)r3_idx * num_groups;
 
     const device T* x_ptr = x + (size_t)tok * K;
 
@@ -1453,8 +1705,9 @@ def _get_e8_decode_kernel(bits: int, k_lanes: int, symmetric: bool) -> Any:
     }}
 """
     sym_tag = "sym" if symmetric else "raw"
+    cmp_suffix = "" if compand_mode == "none" else f"_{compand_mode}"
     kern = mx.fast.metal_kernel(
-        name=f"e8_gather_qmm_b{bits}_kl{k_lanes}_{sym_tag}",
+        name=f"e8_gather_qmm_b{bits}_kl{k_lanes}_{sym_tag}{cmp_suffix}",
         input_names=["x", "codes", "scales", "lhs_indices", "rhs_indices", "params"],
         output_names=["out"],
         source=src,
@@ -1474,6 +1727,7 @@ def _gather_qmm_e8_cpu(
     *,
     bits: int,
     symmetric: bool,
+    compand_mode: str = "none",
 ) -> mx.array:
     x_f32 = x_2d.astype(mx.float32)  # guard: allow-fp32
     mx.eval(x_f32, codes, scales, rhs_flat)  # guard: allow-eval
@@ -1485,7 +1739,11 @@ def _gather_qmm_e8_cpu(
     else:
         lhs_np = np.arange(rhs_np.shape[0], dtype=np.int64)
     w_deq = dequantize_e8_np(
-        np.asarray(codes), np.asarray(scales), bits=bits, symmetric=symmetric
+        np.asarray(codes),
+        np.asarray(scales),
+        bits=bits,
+        symmetric=symmetric,
+        compand_mode=compand_mode,
     )
     out = np.einsum("mk,mnk->mn", x_np[lhs_np], w_deq[rhs_np], optimize=True)
     return mx.array(out, dtype=mx.float32).astype(x_2d.dtype)  # guard: allow-fp32
@@ -1516,6 +1774,7 @@ def gather_qmm_e8(
     *,
     bits: int = 3,
     symmetric: bool = True,
+    compand_mode: str = "none",
     lhs_indices: mx.array | None = None,
 ) -> mx.array:
     """Zero-SRAM pure-register Conway-Sloane algebraic ``E_8`` gathered quantized matmul.
@@ -1523,6 +1782,7 @@ def gather_qmm_e8(
     Optimal for low-batch decode (``M_tok <= 4``). Falls back cleanly on CPU devices.
     """
     _, n_dim, k_dim = _infer_e8_k_dim(codes, bits)
+    _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
     x_2d = x if x.ndim == 2 else x.reshape(-1, k_dim)
     out_prefix = rhs_indices.shape
     rhs_flat = (
@@ -1562,7 +1822,14 @@ def gather_qmm_e8(
 
     if not _metal_active():
         out_flat = _gather_qmm_e8_cpu(
-            x_2d, codes, scales, lhs_flat, rhs_flat, bits=bits, symmetric=symmetric
+            x_2d,
+            codes,
+            scales,
+            lhs_flat,
+            rhs_flat,
+            bits=bits,
+            symmetric=symmetric,
+            compand_mode=compand_mode,
         )
         return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
 
@@ -1572,7 +1839,7 @@ def gather_qmm_e8(
     n_tgs = (n_dim + rows_per_tg - 1) // rows_per_tg
 
     params = _get_u32_params(n_dim, k_dim, m_tasks)
-    kern = _get_e8_decode_kernel(bits, k_lanes, symmetric)
+    kern = _get_e8_decode_kernel(bits, k_lanes, symmetric, compand_mode)
     (out_flat,) = kern(
         inputs=[x_2d, codes, scales, lhs_flat, rhs_flat, params],
         template=[("T", x_2d.dtype)],
@@ -1622,20 +1889,60 @@ inline float dot_e8_16b_noshift(
     float d = fma(float(code & 0x3000u), px1.z, d7);
     return fma(sh, xsum, (a + b) + (c + d));
 }
+
+inline void accum_e8_16b_bitplane_cl1152(
+    uint code,
+    float4 xv0, float4 xv1, float xs,
+    thread float& gb0, thread float& gb1, thread float& gc1
+) {
+    uint p7 = popcount(code & 0x1555u) & 1u;
+    float b0 = ((code & 0x0001u) ? xv0.x : 0.0f) + ((code & 0x0004u) ? xv0.y : 0.0f)
+             + ((code & 0x0010u) ? xv0.z : 0.0f) + ((code & 0x0040u) ? xv0.w : 0.0f)
+             + ((code & 0x0100u) ? xv1.x : 0.0f) + ((code & 0x0400u) ? xv1.y : 0.0f)
+             + ((code & 0x1000u) ? xv1.z : 0.0f) + (p7 ? xv1.w : 0.0f);
+    float b1 = ((code & 0x0002u) ? xv0.x : 0.0f) + ((code & 0x0008u) ? xv0.y : 0.0f)
+             + ((code & 0x0020u) ? xv0.z : 0.0f) + ((code & 0x0080u) ? xv0.w : 0.0f)
+             + ((code & 0x0200u) ? xv1.x : 0.0f) + ((code & 0x0800u) ? xv1.y : 0.0f)
+             + ((code & 0x2000u) ? xv1.z : 0.0f) + ((code & 0x4000u) ? xv1.w : 0.0f);
+    gb0 += b0;
+    gb1 += b1;
+    if (code & 0x8000u) gc1 += xs;
+}
+
+inline float dot_e8_16b_wc1_c_cl1152(
+    uint code,
+    float4 xv0, float4 xv1, float xsum,
+    float shift0, float shift1, float c_b1
+) {
+    uint p7 = popcount(code & 0x1555u) & 1u;
+    float sh = (code & 0x8000u) ? shift1 : shift0;
+    float b0 = ((code & 0x0001u) ? xv0.x : 0.0f) + ((code & 0x0004u) ? xv0.y : 0.0f)
+             + ((code & 0x0010u) ? xv0.z : 0.0f) + ((code & 0x0040u) ? xv0.w : 0.0f)
+             + ((code & 0x0100u) ? xv1.x : 0.0f) + ((code & 0x0400u) ? xv1.y : 0.0f)
+             + ((code & 0x1000u) ? xv1.z : 0.0f) + (p7 ? xv1.w : 0.0f);
+    float b1 = ((code & 0x0002u) ? xv0.x : 0.0f) + ((code & 0x0008u) ? xv0.y : 0.0f)
+             + ((code & 0x0020u) ? xv0.z : 0.0f) + ((code & 0x0080u) ? xv0.w : 0.0f)
+             + ((code & 0x0200u) ? xv1.x : 0.0f) + ((code & 0x0800u) ? xv1.y : 0.0f)
+             + ((code & 0x2000u) ? xv1.z : 0.0f) + ((code & 0x4000u) ? xv1.w : 0.0f);
+    return fma(c_b1, b1, fma(sh, xsum, b0));
+}
 """
 
-_E8_CL1152_KERNELS: dict[tuple[int, bool], Any] = {}
+_E8_CL1152_KERNELS: dict[tuple[int, bool, str], Any] = {}
 
 
-def _get_e8_2b_cl1152_kernel(k_lanes: int, symmetric: bool) -> Any:
-    key = (k_lanes, symmetric)
+def _get_e8_2b_cl1152_kernel(
+    k_lanes: int, symmetric: bool, compand_mode: str = "none"
+) -> Any:
+    _validate_e8_compand_mode(compand_mode, bits=2, symmetric=symmetric)
+    key = (k_lanes, symmetric, compand_mode)
     kern = _E8_CL1152_KERNELS.get(key)
     if kern is not None:
         return kern
 
     subs_per_simd = 32 // k_lanes
     k_lanes_shift = int(math.log2(k_lanes))
-    shift0 = _shift_base(2, symmetric)
+    shift0 = E8_2B_WC1_C_SHIFT0 if compand_mode == "wc1_c" else _shift_base(2, symmetric)
     shift1 = shift0 + 0.5
 
     if k_lanes == 32:
@@ -1660,11 +1967,91 @@ def _get_e8_2b_cl1152_kernel(k_lanes: int, symmetric: bool) -> Any:
             step >>= 1
         reduce_block = "\n".join(steps)
 
+    if compand_mode == "wc1_c":
+        scale_consts = f"    constexpr float C_B1 = {E8_2B_WC1_C_CB1:.8f}f;\n"
+        inner_body = """
+        float gb0_0 = 0.0f, gb1_0 = 0.0f, gc1_0 = 0.0f;
+        float gb0_1 = 0.0f, gb1_1 = 0.0f, gc1_1 = 0.0f;
+        float gb0_2 = 0.0f, gb1_2 = 0.0f, gc1_2 = 0.0f;
+        float gb0_3 = 0.0f, gb1_3 = 0.0f, gc1_3 = 0.0f;
+        float gxsum = 0.0f;
+        const device T* x_grp = x_ptr + (size_t)g * 64u;
+        #pragma unroll
+        for (uint widx = 0u; widx < 4u; ++widx) {
+            uint p0 = cw0[widx], p1 = cw1[widx], p2 = cw2[widx], p3 = cw3[widx];
+            {
+                const device T* xv = x_grp + (widx << 4);
+                float4 xv0 = load_x4_cl1152(xv);
+                float4 xv1 = load_x4_cl1152(xv + 4u);
+                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                gxsum += xs;
+                accum_e8_16b_bitplane_cl1152(p0 & 0xFFFFu, xv0, xv1, xs, gb0_0, gb1_0, gc1_0);
+                accum_e8_16b_bitplane_cl1152(p1 & 0xFFFFu, xv0, xv1, xs, gb0_1, gb1_1, gc1_1);
+                accum_e8_16b_bitplane_cl1152(p2 & 0xFFFFu, xv0, xv1, xs, gb0_2, gb1_2, gc1_2);
+                accum_e8_16b_bitplane_cl1152(p3 & 0xFFFFu, xv0, xv1, xs, gb0_3, gb1_3, gc1_3);
+            }
+            {
+                const device T* xv = x_grp + (widx << 4) + 8u;
+                float4 xv0 = load_x4_cl1152(xv);
+                float4 xv1 = load_x4_cl1152(xv + 4u);
+                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                gxsum += xs;
+                accum_e8_16b_bitplane_cl1152(p0 >> 16, xv0, xv1, xs, gb0_0, gb1_0, gc1_0);
+                accum_e8_16b_bitplane_cl1152(p1 >> 16, xv0, xv1, xs, gb0_1, gb1_1, gc1_1);
+                accum_e8_16b_bitplane_cl1152(p2 >> 16, xv0, xv1, xs, gb0_2, gb1_2, gc1_2);
+                accum_e8_16b_bitplane_cl1152(p3 >> 16, xv0, xv1, xs, gb0_3, gb1_3, gc1_3);
+            }
+        }
+        float base_sh = SHIFT0 * gxsum;
+        acc0 = fma(fma(C_B1, gb1_0, fma(0.5f, gc1_0, gb0_0 + base_sh)), sc0, acc0);
+        acc1 = fma(fma(C_B1, gb1_1, fma(0.5f, gc1_1, gb0_1 + base_sh)), sc1, acc1);
+        acc2 = fma(fma(C_B1, gb1_2, fma(0.5f, gc1_2, gb0_2 + base_sh)), sc2, acc2);
+        acc3 = fma(fma(C_B1, gb1_3, fma(0.5f, gc1_3, gb0_3 + base_sh)), sc3, acc3);
+"""
+    else:
+        scale_consts = """    const float4 S0 = float4(1.0f, 0.25f, 0.0625f, 0.015625f);
+    const float4 S1 = float4(0.00390625f, 0.0009765625f, 0.000244140625f, 2.0f);
+"""
+        inner_body = """
+        float ga0 = 0.0f, ga1 = 0.0f, ga2 = 0.0f, ga3 = 0.0f;
+        const device T* x_grp = x_ptr + (size_t)g * 64u;
+        #pragma unroll
+        for (uint widx = 0u; widx < 4u; ++widx) {
+            uint p0 = cw0[widx], p1 = cw1[widx], p2 = cw2[widx], p3 = cw3[widx];
+            {
+                const device T* xv = x_grp + (widx << 4);
+                float4 xv0 = load_x4_cl1152(xv);
+                float4 xv1 = load_x4_cl1152(xv + 4u);
+                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                float4 px0 = xv0 * S0, px1 = xv1 * S1;
+                ga0 += dot_e8_16b_noshift(p0 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                ga1 += dot_e8_16b_noshift(p1 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                ga2 += dot_e8_16b_noshift(p2 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                ga3 += dot_e8_16b_noshift(p3 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+            }
+            {
+                const device T* xv = x_grp + (widx << 4) + 8u;
+                float4 xv0 = load_x4_cl1152(xv);
+                float4 xv1 = load_x4_cl1152(xv + 4u);
+                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                float4 px0 = xv0 * S0, px1 = xv1 * S1;
+                ga0 += dot_e8_16b_noshift(p0 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                ga1 += dot_e8_16b_noshift(p1 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                ga2 += dot_e8_16b_noshift(p2 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                ga3 += dot_e8_16b_noshift(p3 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+            }
+        }
+        acc0 = fma(ga0, sc0, acc0);
+        acc1 = fma(ga1, sc1, acc1);
+        acc2 = fma(ga2, sc2, acc2);
+        acc3 = fma(ga3, sc3, acc3);
+"""
+
     src = f"""
     constexpr uint K_LANES = {k_lanes}u;
     constexpr uint SUBS_PER_SIMD = {subs_per_simd}u;
-    constexpr float SHIFT0 = {shift0:.6f}f;
-    constexpr float SHIFT1 = {shift1:.6f}f;
+    constexpr float SHIFT0 = {shift0:.8f}f;
+    constexpr float SHIFT1 = {shift1:.8f}f;
 
     uint N = params[0];
     uint K = params[1];
@@ -1692,9 +2079,7 @@ def _get_e8_2b_cl1152_kernel(k_lanes: int, symmetric: bool) -> Any:
     const device uint* w_exp = cl_fused + (size_t)exp * ((size_t)n_blk4 * k_tiles * 288u);
     const device T* x_ptr = x + (size_t)tok * K;
 
-    const float4 S0 = float4(1.0f, 0.25f, 0.0625f, 0.015625f);
-    const float4 S1 = float4(0.00390625f, 0.0009765625f, 0.000244140625f, 2.0f);
-
+{scale_consts}
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
     for (uint g = lane_k; g < num_groups; g += K_LANES) {{
@@ -1709,39 +2094,7 @@ def _get_e8_2b_cl1152_kernel(k_lanes: int, symmetric: bool) -> Any:
         half2 s01 = as_type<half2>(sc4.x);
         half2 s23 = as_type<half2>(sc4.y);
         float sc0 = float(s01.x), sc1 = float(s01.y), sc2 = float(s23.x), sc3 = float(s23.y);
-
-        float ga0 = 0.0f, ga1 = 0.0f, ga2 = 0.0f, ga3 = 0.0f;
-        const device T* x_grp = x_ptr + (size_t)g * 64u;
-        #pragma unroll
-        for (uint widx = 0u; widx < 4u; ++widx) {{
-            uint p0 = cw0[widx], p1 = cw1[widx], p2 = cw2[widx], p3 = cw3[widx];
-            {{
-                const device T* xv = x_grp + (widx << 4);
-                float4 xv0 = load_x4_cl1152(xv);
-                float4 xv1 = load_x4_cl1152(xv + 4u);
-                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                float4 px0 = xv0 * S0, px1 = xv1 * S1;
-                ga0 += dot_e8_16b_noshift(p0 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-                ga1 += dot_e8_16b_noshift(p1 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-                ga2 += dot_e8_16b_noshift(p2 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-                ga3 += dot_e8_16b_noshift(p3 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-            }}
-            {{
-                const device T* xv = x_grp + (widx << 4) + 8u;
-                float4 xv0 = load_x4_cl1152(xv);
-                float4 xv1 = load_x4_cl1152(xv + 4u);
-                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                float4 px0 = xv0 * S0, px1 = xv1 * S1;
-                ga0 += dot_e8_16b_noshift(p0 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-                ga1 += dot_e8_16b_noshift(p1 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-                ga2 += dot_e8_16b_noshift(p2 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-                ga3 += dot_e8_16b_noshift(p3 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-            }}
-        }}
-        acc0 = fma(ga0, sc0, acc0);
-        acc1 = fma(ga1, sc1, acc1);
-        acc2 = fma(ga2, sc2, acc2);
-        acc3 = fma(ga3, sc3, acc3);
+{inner_body}
     }}
 {reduce_block}
 
@@ -1754,8 +2107,9 @@ def _get_e8_2b_cl1152_kernel(k_lanes: int, symmetric: bool) -> Any:
     }}
 """
     sym_tag = "sym" if symmetric else "raw"
+    cmp_suffix = "" if compand_mode == "none" else f"_{compand_mode}"
     kern = mx.fast.metal_kernel(
-        name=f"e8_gather_qmm_cl1152_kl{k_lanes}_{sym_tag}",
+        name=f"e8_gather_qmm_cl1152_kl{k_lanes}_{sym_tag}{cmp_suffix}",
         input_names=["x", "cl_fused", "lhs_indices", "rhs_indices", "params"],
         output_names=["out"],
         source=src,
@@ -1775,6 +2129,7 @@ def _gather_qmm_e8_cl1152_cpu(
     n_dim: int,
     k_dim: int,
     symmetric: bool,
+    compand_mode: str = "none",
 ) -> mx.array:
     x_f32 = x_2d.astype(mx.float32)  # guard: allow-fp32
     mx.eval(x_f32, cl_fused, rhs_flat)  # guard: allow-eval
@@ -1790,6 +2145,7 @@ def _gather_qmm_e8_cl1152_cpu(
         n_dim=n_dim,
         k_dim=k_dim,
         symmetric=symmetric,
+        compand_mode=compand_mode,
     )
     out = np.einsum("mk,mnk->mn", x_np[lhs_np], w_deq[rhs_np], optimize=True)
     return mx.array(out, dtype=mx.float32).astype(x_2d.dtype)  # guard: allow-fp32
@@ -1802,14 +2158,17 @@ def gather_qmm_e8_cl1152(
     *,
     n_dim: int,
     symmetric: bool = True,
+    compand_mode: str = "none",
     lhs_indices: mx.array | None = None,
 ) -> mx.array:
     """Cache-line-aligned ``cl_r4k1024`` inline-scale E8-2b gathered quantized matmul.
 
     Eliminates the separate ``scales`` DRAM stream without 128-byte cache-line splits and uses
     zero-shift power-of-two activation scaling + balanced tree reduction (``+8-11%`` M=1,
-    ``+22%`` M=4 MoE on Apple M5 at exact ``2.250 bpw``). Falls back cleanly on CPU.
+    ``+22%`` M=4 MoE on Apple M5 at exact ``2.250 bpw``), or pure bitplane extraction for
+    ``compand_mode='wc1_c'``. Falls back cleanly on CPU.
     """
+    _validate_e8_compand_mode(compand_mode, bits=2, symmetric=symmetric)
     if cl_fused.ndim != 3:
         raise ValueError(f"Expected 3D cl1152 tensor, got shape {cl_fused.shape}")
     k_dim = int(x.shape[-1])
@@ -1873,6 +2232,7 @@ def gather_qmm_e8_cl1152(
             n_dim=n_dim,
             k_dim=k_dim,
             symmetric=symmetric,
+            compand_mode=compand_mode,
         )
         return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
 
@@ -1882,7 +2242,7 @@ def gather_qmm_e8_cl1152(
     n_tgs = (n_dim + rows_per_tg - 1) // rows_per_tg
 
     params = _get_u32_params(n_dim, k_dim, m_tasks)
-    kern = _get_e8_2b_cl1152_kernel(k_lanes, symmetric)
+    kern = _get_e8_2b_cl1152_kernel(k_lanes, symmetric, compand_mode)
     (out_flat,) = kern(
         inputs=[x_2d, cl_fused, lhs_flat, rhs_flat, params],
         template=[("T", x_2d.dtype)],
@@ -2123,6 +2483,29 @@ inline void decode_e8_16b_scaled_tg(
 }
 
 template <typename MT>
+inline void decode_e8_16b_wc1_c_scaled_tg(
+    uint code, float sc, float shift0, float shift1, float c_b1, threadgroup MT* dst
+) {
+    uint p7 = popcount(code & 0x1555u) & 1u;
+    float bias = ((code & 0x8000u) ? shift1 : shift0) * sc;
+    float c1_sc = c_b1 * sc;
+    float v0 = bias;
+    float v1 = bias + sc;
+    float v2 = bias + c1_sc;
+    float v3 = v2 + sc;
+    #define DEC2_WC1_TG(u) MT(((u) & 2u) ? (((u) & 1u) ? v3 : v2) : (((u) & 1u) ? v1 : v0))
+    uint u0 = (code      ) & 3u; dst[0] = DEC2_WC1_TG(u0);
+    uint u1 = (code >>  2) & 3u; dst[1] = DEC2_WC1_TG(u1);
+    uint u2 = (code >>  4) & 3u; dst[2] = DEC2_WC1_TG(u2);
+    uint u3 = (code >>  6) & 3u; dst[3] = DEC2_WC1_TG(u3);
+    uint u4 = (code >>  8) & 3u; dst[4] = DEC2_WC1_TG(u4);
+    uint u5 = (code >> 10) & 3u; dst[5] = DEC2_WC1_TG(u5);
+    uint u6 = (code >> 12) & 3u; dst[6] = DEC2_WC1_TG(u6);
+    uint u7 = (((code >> 14) & 1u) << 1) | p7; dst[7] = DEC2_WC1_TG(u7);
+    #undef DEC2_WC1_TG
+}
+
+template <typename MT>
 inline void decode_e8_24b_scaled_tg(
     uint code, float sc, float shift0, float shift1, threadgroup MT* dst
 ) {
@@ -2139,7 +2522,7 @@ inline void decode_e8_24b_scaled_tg(
 }
 """
 
-_NAX_KERNEL_CACHE: dict[tuple[int, int, int, bool, str, bool, bool], Any] = {}
+_NAX_KERNEL_CACHE: dict[tuple[int, int, int, bool, str, bool, bool, str], Any] = {}
 
 
 def _get_nax_grouped_kernel(
@@ -2151,9 +2534,11 @@ def _get_nax_grouped_kernel(
     use_explicit_lhs: bool,
     *,
     cl1152: bool = False,
+    compand_mode: str = "none",
 ) -> Any:
+    _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
     dtag = _dtype_tag(dtype)
-    key = (bm, bn, bits, symmetric, dtag, use_explicit_lhs, cl1152)
+    key = (bm, bn, bits, symmetric, dtag, use_explicit_lhs, cl1152, compand_mode)
     kern = _NAX_KERNEL_CACHE.get(key)
     if kern is not None:
         return kern
@@ -2167,7 +2552,7 @@ def _get_nax_grouped_kernel(
 
     op_t = "half" if dtype == mx.float16 else "bfloat"
     out_t = _mpp_type_name(dtype)
-    shift0 = _shift_base(bits, symmetric)
+    shift0 = E8_2B_WC1_C_SHIFT0 if compand_mode == "wc1_c" else _shift_base(bits, symmetric)
     shift1 = shift0 + 0.5
 
     if use_explicit_lhs:
@@ -2265,6 +2650,20 @@ def _get_nax_grouped_kernel(
     uint s_row_word = 256u + (row_in_blk >> 1);
     bool s_hi = (row_in_blk & 1u) != 0u;
 """
+        if compand_mode == "wc1_c":
+            dec16_nax = (
+                f"decode_e8_16b_wc1_c_scaled_tg<{op_t}>(w0 & 0xFFFFu, sc, SHIFT0, SHIFT1, C_B1, dst_w + 0u);\n"
+                f"            decode_e8_16b_wc1_c_scaled_tg<{op_t}>(w0 >> 16,     sc, SHIFT0, SHIFT1, C_B1, dst_w + 8u);\n"
+                f"            decode_e8_16b_wc1_c_scaled_tg<{op_t}>(w1 & 0xFFFFu, sc, SHIFT0, SHIFT1, C_B1, dst_w + 16u);\n"
+                f"            decode_e8_16b_wc1_c_scaled_tg<{op_t}>(w1 >> 16,     sc, SHIFT0, SHIFT1, C_B1, dst_w + 24u);"
+            )
+        else:
+            dec16_nax = (
+                f"decode_e8_16b_scaled_tg<{op_t}>(w0 & 0xFFFFu, sc, SHIFT0, SHIFT1, dst_w + 0u);\n"
+                f"            decode_e8_16b_scaled_tg<{op_t}>(w0 >> 16,     sc, SHIFT0, SHIFT1, dst_w + 8u);\n"
+                f"            decode_e8_16b_scaled_tg<{op_t}>(w1 & 0xFFFFu, sc, SHIFT0, SHIFT1, dst_w + 16u);\n"
+                f"            decode_e8_16b_scaled_tg<{op_t}>(w1 >> 16,     sc, SHIFT0, SHIFT1, dst_w + 24u);"
+            )
         w_decode = f"""
             uint t_idx = g >> 4;
             uint g_in_t = g & 15u;
@@ -2273,24 +2672,21 @@ def _get_nax_grouped_kernel(
             uint w0 = wp[0], w1 = wp[1];
             half2 sc_pair = as_type<half2>(tile_base[s_row_word + (g_in_t << 1)]);
             float sc = float(s_hi ? sc_pair.y : sc_pair.x);
-            decode_e8_16b_scaled_tg<{op_t}>(w0 & 0xFFFFu, sc, SHIFT0, SHIFT1, dst_w + 0u);
-            decode_e8_16b_scaled_tg<{op_t}>(w0 >> 16,     sc, SHIFT0, SHIFT1, dst_w + 8u);
-            decode_e8_16b_scaled_tg<{op_t}>(w1 & 0xFFFFu, sc, SHIFT0, SHIFT1, dst_w + 16u);
-            decode_e8_16b_scaled_tg<{op_t}>(w1 >> 16,     sc, SHIFT0, SHIFT1, dst_w + 24u);
+            {dec16_nax}
 """
         input_names = ["x", "cl_fused", "lhs_indices", "tile_meta", "tile_count", "params"]
         kname_mid = "cl1152_"
     elif bits == 3:
         w_ptr_setup = """
     uint k_words = (K >> 5) * 3u;
-    const device uint* w_exp = codes + (size_t)exp * ((size_t)N * k_words);
-    const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
+    size_t w_base = (size_t)exp * ((size_t)N * k_words);
+    size_t sc_base = (size_t)exp * ((size_t)N * num_groups);
 """
         w_row_setup = ""
         w_decode = f"""
-            const device uint* wp = w_exp + (size_t)row_g * k_words + g * 6u + half_idx * 3u;
-            uint a = wp[0], b = wp[1], c = wp[2];
-            float sc = float(sc_exp[(size_t)row_g * num_groups + g]);
+            size_t wo = w_base + (size_t)row_g * k_words + g * 6u + half_idx * 3u;
+            uint a = codes[wo], b = codes[wo + 1u], c = codes[wo + 2u];
+            float sc = float(scales[sc_base + (size_t)row_g * num_groups + g]);
             decode_e8_24b_scaled_tg<{op_t}>(a & 0xFFFFFFu, sc, SHIFT0, SHIFT1, dst_w + 0u);
             decode_e8_24b_scaled_tg<{op_t}>((a >> 24) | ((b & 0xFFFFu) << 8), sc, SHIFT0, SHIFT1, dst_w + 8u);
             decode_e8_24b_scaled_tg<{op_t}>((b >> 16) | ((c & 0xFFu) << 16), sc, SHIFT0, SHIFT1, dst_w + 16u);
@@ -2301,18 +2697,29 @@ def _get_nax_grouped_kernel(
     else:
         w_ptr_setup = """
     uint k_words = K >> 4;
-    const device uint* w_exp = codes + (size_t)exp * ((size_t)N * k_words);
-    const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
+    size_t w_base = (size_t)exp * ((size_t)N * k_words);
+    size_t sc_base = (size_t)exp * ((size_t)N * num_groups);
 """
         w_row_setup = ""
+        if compand_mode == "wc1_c":
+            dec16_nax_plain = (
+                f"decode_e8_16b_wc1_c_scaled_tg<{op_t}>(w0 & 0xFFFFu, sc, SHIFT0, SHIFT1, C_B1, dst_w + 0u);\n"
+                f"            decode_e8_16b_wc1_c_scaled_tg<{op_t}>(w0 >> 16,     sc, SHIFT0, SHIFT1, C_B1, dst_w + 8u);\n"
+                f"            decode_e8_16b_wc1_c_scaled_tg<{op_t}>(w1 & 0xFFFFu, sc, SHIFT0, SHIFT1, C_B1, dst_w + 16u);\n"
+                f"            decode_e8_16b_wc1_c_scaled_tg<{op_t}>(w1 >> 16,     sc, SHIFT0, SHIFT1, C_B1, dst_w + 24u);"
+            )
+        else:
+            dec16_nax_plain = (
+                f"decode_e8_16b_scaled_tg<{op_t}>(w0 & 0xFFFFu, sc, SHIFT0, SHIFT1, dst_w + 0u);\n"
+                f"            decode_e8_16b_scaled_tg<{op_t}>(w0 >> 16,     sc, SHIFT0, SHIFT1, dst_w + 8u);\n"
+                f"            decode_e8_16b_scaled_tg<{op_t}>(w1 & 0xFFFFu, sc, SHIFT0, SHIFT1, dst_w + 16u);\n"
+                f"            decode_e8_16b_scaled_tg<{op_t}>(w1 >> 16,     sc, SHIFT0, SHIFT1, dst_w + 24u);"
+            )
         w_decode = f"""
-            const device uint* wp = w_exp + (size_t)row_g * k_words + (g << 2) + (half_idx << 1);
-            uint w0 = wp[0], w1 = wp[1];
-            float sc = float(sc_exp[(size_t)row_g * num_groups + g]);
-            decode_e8_16b_scaled_tg<{op_t}>(w0 & 0xFFFFu, sc, SHIFT0, SHIFT1, dst_w + 0u);
-            decode_e8_16b_scaled_tg<{op_t}>(w0 >> 16,     sc, SHIFT0, SHIFT1, dst_w + 8u);
-            decode_e8_16b_scaled_tg<{op_t}>(w1 & 0xFFFFu, sc, SHIFT0, SHIFT1, dst_w + 16u);
-            decode_e8_16b_scaled_tg<{op_t}>(w1 >> 16,     sc, SHIFT0, SHIFT1, dst_w + 24u);
+            size_t wo = w_base + (size_t)row_g * k_words + (g << 2) + (half_idx << 1);
+            uint w0 = codes[wo], w1 = codes[wo + 1u];
+            float sc = float(scales[sc_base + (size_t)row_g * num_groups + g]);
+            {dec16_nax_plain}
 """
         input_names = ["x", "codes", "scales", "lhs_indices", "tile_meta", "tile_count", "params"]
         kname_mid = ""
@@ -2320,8 +2727,9 @@ def _get_nax_grouped_kernel(
     src = f"""
     constexpr int BM = {bm};
     constexpr int BN = {bn};
-    constexpr float SHIFT0 = {shift0:.6f}f;
-    constexpr float SHIFT1 = {shift1:.6f}f;
+    constexpr float SHIFT0 = {shift0:.8f}f;
+    constexpr float SHIFT1 = {shift1:.8f}f;
+    constexpr float C_B1 = {E8_2B_WC1_C_CB1:.8f}f;
 
     uint N = params[0];
     uint K = params[1];
@@ -2402,8 +2810,9 @@ def _get_nax_grouped_kernel(
     }}
 """
     sym_tag = "sym" if symmetric else "raw"
+    cmp_suffix = "" if compand_mode == "none" else f"_{compand_mode}"
     kern = mx.fast.metal_kernel(
-        name=f"e8_grp_nax_{kname_mid}bm{bm}_bn{bn}_b{bits}_{sym_tag}_{dtag}_lhs{int(use_explicit_lhs)}",
+        name=f"e8_grp_nax_{kname_mid}bm{bm}_bn{bn}_b{bits}_{sym_tag}_{dtag}_lhs{int(use_explicit_lhs)}{cmp_suffix}",
         input_names=input_names,
         output_names=["out"],
         source=src,
@@ -2438,6 +2847,28 @@ inline void decode_e8_16b_fma(
     dst[7] = fma(float((((code >> 14) & 1u) << 1) | p7), sc, bias);
 }
 
+inline void decode_e8_16b_wc1_c_fma(
+    uint code, float sc, float shift0, float shift1, float c_b1, threadgroup float* dst
+) {
+    uint p7 = popcount(code & 0x1555u) & 1u;
+    float bias = ((code & 0x8000u) ? shift1 : shift0) * sc;
+    float c1_sc = c_b1 * sc;
+    float v0 = bias;
+    float v1 = bias + sc;
+    float v2 = bias + c1_sc;
+    float v3 = v2 + sc;
+    #define DEC2_WC1_F32(u) (((u) & 2u) ? (((u) & 1u) ? v3 : v2) : (((u) & 1u) ? v1 : v0))
+    uint u0 = (code      ) & 3u; dst[0] = DEC2_WC1_F32(u0);
+    uint u1 = (code >>  2) & 3u; dst[1] = DEC2_WC1_F32(u1);
+    uint u2 = (code >>  4) & 3u; dst[2] = DEC2_WC1_F32(u2);
+    uint u3 = (code >>  6) & 3u; dst[3] = DEC2_WC1_F32(u3);
+    uint u4 = (code >>  8) & 3u; dst[4] = DEC2_WC1_F32(u4);
+    uint u5 = (code >> 10) & 3u; dst[5] = DEC2_WC1_F32(u5);
+    uint u6 = (code >> 12) & 3u; dst[6] = DEC2_WC1_F32(u6);
+    uint u7 = (((code >> 14) & 1u) << 1) | p7; dst[7] = DEC2_WC1_F32(u7);
+    #undef DEC2_WC1_F32
+}
+
 inline void decode_e8_24b_fma(
     uint code, float sc, float shift0, float shift1, threadgroup float* dst
 ) {
@@ -2454,7 +2885,7 @@ inline void decode_e8_24b_fma(
 }
 """
 
-_MMA_KERNEL_CACHE: dict[tuple[int, int, int, bool, str, bool, bool], Any] = {}
+_MMA_KERNEL_CACHE: dict[tuple[int, int, int, bool, str, bool, bool, str], Any] = {}
 
 
 def _get_mma_grouped_kernel(
@@ -2466,9 +2897,11 @@ def _get_mma_grouped_kernel(
     use_explicit_lhs: bool,
     *,
     cl1152: bool = False,
+    compand_mode: str = "none",
 ) -> Any:
+    _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
     dtag = _dtype_tag(dtype)
-    key = (bm, bn, bits, symmetric, dtag, use_explicit_lhs, cl1152)
+    key = (bm, bn, bits, symmetric, dtag, use_explicit_lhs, cl1152, compand_mode)
     kern = _MMA_KERNEL_CACHE.get(key)
     if kern is not None:
         return kern
@@ -2485,7 +2918,7 @@ def _get_mma_grouped_kernel(
     sg_mt = (bm // sgs_m) // 8
     sg_nt = (bn // sgs_n) // 8
     stride = 36
-    shift0 = _shift_base(bits, symmetric)
+    shift0 = E8_2B_WC1_C_SHIFT0 if compand_mode == "wc1_c" else _shift_base(bits, symmetric)
     shift1 = shift0 + 0.5
     t_metal = _metal_type_name(dtype)
 
@@ -2553,7 +2986,14 @@ bool s_hi = (row_in_blk & 1u) != 0u;
     }
 """
         half_word_off_stmt = ""
-        w_decode_body = """
+        if compand_mode == "wc1_c":
+            w_decode_body = """
+            uint pw = tile_base[c_row_off + (g_in_t << 2) + (half_idx << 1)];
+            decode_e8_16b_wc1_c_fma(pw & 0xFFFFu, sc, SHIFT0, SHIFT1, C_B1, &sh.mat.w[rn][w_lane * 16u]);
+            decode_e8_16b_wc1_c_fma(pw >> 16,     sc, SHIFT0, SHIFT1, C_B1, &sh.mat.w[rn][w_lane * 16u + 8u]);
+"""
+        else:
+            w_decode_body = """
             uint pw = tile_base[c_row_off + (g_in_t << 2) + (half_idx << 1)];
             decode_e8_16b_fma(pw & 0xFFFFu, sc, SHIFT0, SHIFT1, &sh.mat.w[rn][w_lane * 16u]);
             decode_e8_16b_fma(pw >> 16,     sc, SHIFT0, SHIFT1, &sh.mat.w[rn][w_lane * 16u + 8u]);
@@ -2563,19 +3003,19 @@ bool s_hi = (row_in_blk & 1u) != 0u;
     elif bits == 3:
         w_ptr_setup = """
 uint k_words = (K >> 5) * 3u;
-const device uint* w_exp = codes + (size_t)exp * ((size_t)N * k_words);
-const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
+size_t w_base = (size_t)exp * ((size_t)N * k_words);
+size_t sc_base = (size_t)exp * ((size_t)N * num_groups);
 """
         w_row_setup = ""
         g_sc_setup = """
-    float sc = row_valid ? float(sc_exp[(size_t)row_g * num_groups + g]) : 0.0f;
+    float sc = row_valid ? float(scales[sc_base + (size_t)row_g * num_groups + g]) : 0.0f;
 """
         half_word_off_stmt = "        uint half_word_off = g * 6u + half_idx * 3u;"
         w_decode_body = """
             uint pair_base = lane & ~1u;
-            const device uint* wp = w_exp + (size_t)row_g * k_words + half_word_off;
-            uint w0 = wp[w_lane];
-            uint w2 = (w_lane == 1u) ? wp[2] : 0u;
+            size_t wo = w_base + (size_t)row_g * k_words + half_word_off;
+            uint w0 = codes[wo + w_lane];
+            uint w2 = (w_lane == 1u) ? codes[wo + 2u] : 0u;
             uint a = simd_shuffle(w0, ushort(pair_base + 0u));
             uint b = simd_shuffle(w0, ushort(pair_base + 1u));
             uint c = simd_shuffle(w2, ushort(pair_base + 1u));
@@ -2589,16 +3029,23 @@ const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
     else:
         w_ptr_setup = """
 uint k_words = K >> 4;
-const device uint* w_exp = codes + (size_t)exp * ((size_t)N * k_words);
-const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
+size_t w_base = (size_t)exp * ((size_t)N * k_words);
+size_t sc_base = (size_t)exp * ((size_t)N * num_groups);
 """
         w_row_setup = ""
         g_sc_setup = """
-    float sc = row_valid ? float(sc_exp[(size_t)row_g * num_groups + g]) : 0.0f;
+    float sc = row_valid ? float(scales[sc_base + (size_t)row_g * num_groups + g]) : 0.0f;
 """
         half_word_off_stmt = "        uint half_word_off = (g << 2) + (half_idx << 1);"
-        w_decode_body = """
-            uint pw = w_exp[(size_t)row_g * k_words + half_word_off + w_lane];
+        if compand_mode == "wc1_c":
+            w_decode_body = """
+            uint pw = codes[w_base + (size_t)row_g * k_words + half_word_off + w_lane];
+            decode_e8_16b_wc1_c_fma(pw & 0xFFFFu, sc, SHIFT0, SHIFT1, C_B1, &sh.mat.w[rn][w_lane * 16u]);
+            decode_e8_16b_wc1_c_fma(pw >> 16,     sc, SHIFT0, SHIFT1, C_B1, &sh.mat.w[rn][w_lane * 16u + 8u]);
+"""
+        else:
+            w_decode_body = """
+            uint pw = codes[w_base + (size_t)row_g * k_words + half_word_off + w_lane];
             decode_e8_16b_fma(pw & 0xFFFFu, sc, SHIFT0, SHIFT1, &sh.mat.w[rn][w_lane * 16u]);
             decode_e8_16b_fma(pw >> 16,     sc, SHIFT0, SHIFT1, &sh.mat.w[rn][w_lane * 16u + 8u]);
 """
@@ -2613,8 +3060,9 @@ constexpr uint BN = {bn}u;
 constexpr uint STRIDE = {stride}u;
 constexpr uint SG_MT = {sg_mt}u;
 constexpr uint SG_NT = {sg_nt}u;
-constexpr float SHIFT0 = {shift0:.6f}f;
-constexpr float SHIFT1 = {shift1:.6f}f;
+constexpr float SHIFT0 = {shift0:.8f}f;
+constexpr float SHIFT1 = {shift1:.8f}f;
+constexpr float C_B1 = {E8_2B_WC1_C_CB1:.8f}f;
 
 uint N = params[0];
 uint K = params[1];
@@ -2751,8 +3199,9 @@ for (uint idx = tid; idx < t_len * BN; idx += 128u) {{
 }}
 """
     sym_tag = "sym" if symmetric else "raw"
+    cmp_suffix = "" if compand_mode == "none" else f"_{compand_mode}"
     kern = mx.fast.metal_kernel(
-        name=f"e8_grp_mma_{kname_mid}bm{bm}_bn{bn}_b{bits}_{sym_tag}_{dtag}_lhs{int(use_explicit_lhs)}",
+        name=f"e8_grp_mma_{kname_mid}bm{bm}_bn{bn}_b{bits}_{sym_tag}_{dtag}_lhs{int(use_explicit_lhs)}{cmp_suffix}",
         input_names=input_names,
         output_names=["out"],
         source=src,
@@ -2804,6 +3253,43 @@ inline float dot_e8_16b_grp(
     return d;
 }
 
+inline void accum_e8_16b_bitplane_grp(
+    uint code,
+    float4 xv0, float4 xv1, float xs,
+    thread float& gb0, thread float& gb1, thread float& gc1
+) {
+    uint p7 = popcount(code & 0x1555u) & 1u;
+    float b0 = ((code & 0x0001u) ? xv0.x : 0.0f) + ((code & 0x0004u) ? xv0.y : 0.0f)
+             + ((code & 0x0010u) ? xv0.z : 0.0f) + ((code & 0x0040u) ? xv0.w : 0.0f)
+             + ((code & 0x0100u) ? xv1.x : 0.0f) + ((code & 0x0400u) ? xv1.y : 0.0f)
+             + ((code & 0x1000u) ? xv1.z : 0.0f) + (p7 ? xv1.w : 0.0f);
+    float b1 = ((code & 0x0002u) ? xv0.x : 0.0f) + ((code & 0x0008u) ? xv0.y : 0.0f)
+             + ((code & 0x0020u) ? xv0.z : 0.0f) + ((code & 0x0080u) ? xv0.w : 0.0f)
+             + ((code & 0x0200u) ? xv1.x : 0.0f) + ((code & 0x0800u) ? xv1.y : 0.0f)
+             + ((code & 0x2000u) ? xv1.z : 0.0f) + ((code & 0x4000u) ? xv1.w : 0.0f);
+    gb0 += b0;
+    gb1 += b1;
+    if (code & 0x8000u) gc1 += xs;
+}
+
+inline float dot_e8_16b_wc1_c_grp(
+    uint code,
+    float4 xv0, float4 xv1, float xsum,
+    float shift0, float shift1, float c_b1
+) {
+    uint p7 = popcount(code & 0x1555u) & 1u;
+    float sh = (code & 0x8000u) ? shift1 : shift0;
+    float b0 = ((code & 0x0001u) ? xv0.x : 0.0f) + ((code & 0x0004u) ? xv0.y : 0.0f)
+             + ((code & 0x0010u) ? xv0.z : 0.0f) + ((code & 0x0040u) ? xv0.w : 0.0f)
+             + ((code & 0x0100u) ? xv1.x : 0.0f) + ((code & 0x0400u) ? xv1.y : 0.0f)
+             + ((code & 0x1000u) ? xv1.z : 0.0f) + (p7 ? xv1.w : 0.0f);
+    float b1 = ((code & 0x0002u) ? xv0.x : 0.0f) + ((code & 0x0008u) ? xv0.y : 0.0f)
+             + ((code & 0x0020u) ? xv0.z : 0.0f) + ((code & 0x0080u) ? xv0.w : 0.0f)
+             + ((code & 0x0200u) ? xv1.x : 0.0f) + ((code & 0x0800u) ? xv1.y : 0.0f)
+             + ((code & 0x2000u) ? xv1.z : 0.0f) + ((code & 0x4000u) ? xv1.w : 0.0f);
+    return fma(c_b1, b1, fma(sh, xsum, b0));
+}
+
 inline float dot_e8_24b_noshift_grp(
     uint code,
     float4 px0, float4 px1, float x7,
@@ -2821,7 +3307,7 @@ inline float dot_e8_24b_noshift_grp(
 }
 """
 
-_SPARSE_KERNEL_CACHE: dict[tuple[int, int, int, bool, bool, bool], Any] = {}
+_SPARSE_KERNEL_CACHE: dict[tuple[int, int, int, bool, bool, bool, str], Any] = {}
 
 
 def _get_sparse_grouped_kernel(
@@ -2832,8 +3318,10 @@ def _get_sparse_grouped_kernel(
     use_explicit_lhs: bool,
     *,
     cl1152: bool = False,
+    compand_mode: str = "none",
 ) -> Any:
-    key = (b_tile, bits, k_lanes, symmetric, use_explicit_lhs, cl1152)
+    _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
+    key = (b_tile, bits, k_lanes, symmetric, use_explicit_lhs, cl1152, compand_mode)
     kern = _SPARSE_KERNEL_CACHE.get(key)
     if kern is not None:
         return kern
@@ -2842,7 +3330,7 @@ def _get_sparse_grouped_kernel(
 
     subs_per_simd = 32 // k_lanes
     k_shift = int(math.log2(k_lanes))
-    shift0 = _shift_base(bits, symmetric)
+    shift0 = E8_2B_WC1_C_SHIFT0 if compand_mode == "wc1_c" else _shift_base(bits, symmetric)
     shift1 = shift0 + 0.5
 
     if k_lanes == 32:
@@ -2863,7 +3351,115 @@ def _get_sparse_grouped_kernel(
     tok_m1_expr = "lhs_indices[t_start]" if use_explicit_lhs else "t_start"
     tok_mb_expr = "lhs_indices[t_start + m]" if use_explicit_lhs else "(t_start + m)"
 
-    if cl1152:
+    if cl1152 and compand_mode == "wc1_c":
+        w_ptr_setup = """
+uint n_blk4 = (N + 3u) >> 2;
+uint k_tiles = (num_groups + 15u) >> 4;
+const device uint* w_exp = cl_fused + (size_t)exp * ((size_t)n_blk4 * k_tiles * 288u);
+const device uint* rb_base = w_exp + (size_t)row_block * k_tiles * 288u;
+"""
+        m1_body = """
+        uint t_idx = g >> 4;
+        uint g_in_t = g & 15u;
+        const device uint* tb = rb_base + (size_t)t_idx * 288u;
+        const device uint4* t4 = (const device uint4*)tb;
+        uint4 cw0 = t4[       g_in_t];
+        uint4 cw1 = t4[16u  + g_in_t];
+        uint4 cw2 = t4[32u  + g_in_t];
+        uint4 cw3 = t4[48u  + g_in_t];
+        half2 s01 = as_type<half2>(tb[256u + (g_in_t << 1)]);
+        half2 s23 = as_type<half2>(tb[257u + (g_in_t << 1)]);
+        float s0 = float(s01.x), s1 = float(s01.y), s2 = float(s23.x), s3 = float(s23.y);
+        float gb0_0 = 0.0f, gb1_0 = 0.0f, gc1_0 = 0.0f;
+        float gb0_1 = 0.0f, gb1_1 = 0.0f, gc1_1 = 0.0f;
+        float gb0_2 = 0.0f, gb1_2 = 0.0f, gc1_2 = 0.0f;
+        float gb0_3 = 0.0f, gb1_3 = 0.0f, gc1_3 = 0.0f;
+        float gxsum = 0.0f;
+        const device T* xg = x_ptr + (g << 6);
+        #pragma unroll
+        for (uint widx = 0u; widx < 4u; ++widx) {
+            uint p0 = cw0[widx], p1 = cw1[widx], p2 = cw2[widx], p3 = cw3[widx];
+            {
+                const device T* xv = xg + (widx << 4);
+                float4 xv0 = load_x4_cl1152(xv);
+                float4 xv1 = load_x4_cl1152(xv + 4u);
+                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                gxsum += xs;
+                accum_e8_16b_bitplane_cl1152(p0 & 0xFFFFu, xv0, xv1, xs, gb0_0, gb1_0, gc1_0);
+                accum_e8_16b_bitplane_cl1152(p1 & 0xFFFFu, xv0, xv1, xs, gb0_1, gb1_1, gc1_1);
+                accum_e8_16b_bitplane_cl1152(p2 & 0xFFFFu, xv0, xv1, xs, gb0_2, gb1_2, gc1_2);
+                accum_e8_16b_bitplane_cl1152(p3 & 0xFFFFu, xv0, xv1, xs, gb0_3, gb1_3, gc1_3);
+            }
+            {
+                const device T* xv = xg + (widx << 4) + 8u;
+                float4 xv0 = load_x4_cl1152(xv);
+                float4 xv1 = load_x4_cl1152(xv + 4u);
+                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                gxsum += xs;
+                accum_e8_16b_bitplane_cl1152(p0 >> 16, xv0, xv1, xs, gb0_0, gb1_0, gc1_0);
+                accum_e8_16b_bitplane_cl1152(p1 >> 16, xv0, xv1, xs, gb0_1, gb1_1, gc1_1);
+                accum_e8_16b_bitplane_cl1152(p2 >> 16, xv0, xv1, xs, gb0_2, gb1_2, gc1_2);
+                accum_e8_16b_bitplane_cl1152(p3 >> 16, xv0, xv1, xs, gb0_3, gb1_3, gc1_3);
+            }
+        }
+        float base_sh = SHIFT0 * gxsum;
+        ga0 = fma(C_B1, gb1_0, fma(0.5f, gc1_0, gb0_0 + base_sh));
+        ga1 = fma(C_B1, gb1_1, fma(0.5f, gc1_1, gb0_1 + base_sh));
+        ga2 = fma(C_B1, gb1_2, fma(0.5f, gc1_2, gb0_2 + base_sh));
+        ga3 = fma(C_B1, gb1_3, fma(0.5f, gc1_3, gb0_3 + base_sh));
+        acc0 = fma(ga0, s0, acc0);
+        acc1 = fma(ga1, s1, acc1);
+        acc2 = fma(ga2, s2, acc2);
+        acc3 = fma(ga3, s3, acc3);
+"""
+        mb_body = """
+        uint t_idx = g >> 4;
+        uint g_in_t = g & 15u;
+        const device uint* tb = rb_base + (size_t)t_idx * 288u;
+        const device uint4* t4 = (const device uint4*)tb;
+        uint4 cw0 = t4[       g_in_t];
+        uint4 cw1 = t4[16u  + g_in_t];
+        uint4 cw2 = t4[32u  + g_in_t];
+        uint4 cw3 = t4[48u  + g_in_t];
+        half2 s01 = as_type<half2>(tb[256u + (g_in_t << 1)]);
+        half2 s23 = as_type<half2>(tb[257u + (g_in_t << 1)]);
+        float s0 = float(s01.x), s1 = float(s01.y), s2 = float(s23.x), s3 = float(s23.y);
+        #pragma unroll
+        for (uint widx = 0u; widx < 4u; ++widx) {
+            uint p0 = cw0[widx], p1 = cw1[widx], p2 = cw2[widx], p3 = cw3[widx];
+            uint x_lo = (g << 6) + (widx << 4);
+            for (uint m = 0u; m < t_len; ++m) {
+                const device T* xv = x + (size_t)toks[m] * K + x_lo;
+                float4 xv0 = load_x4_cl1152(xv);
+                float4 xv1 = load_x4_cl1152(xv + 4u);
+                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                g0[m] += dot_e8_16b_wc1_c_cl1152(p0 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
+                g1[m] += dot_e8_16b_wc1_c_cl1152(p1 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
+                g2[m] += dot_e8_16b_wc1_c_cl1152(p2 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
+                g3[m] += dot_e8_16b_wc1_c_cl1152(p3 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
+            }
+            for (uint m = 0u; m < t_len; ++m) {
+                const device T* xv = x + (size_t)toks[m] * K + x_lo + 8u;
+                float4 xv0 = load_x4_cl1152(xv);
+                float4 xv1 = load_x4_cl1152(xv + 4u);
+                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                g0[m] += dot_e8_16b_wc1_c_cl1152(p0 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
+                g1[m] += dot_e8_16b_wc1_c_cl1152(p1 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
+                g2[m] += dot_e8_16b_wc1_c_cl1152(p2 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
+                g3[m] += dot_e8_16b_wc1_c_cl1152(p3 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
+            }
+        }
+        for (uint m = 0u; m < t_len; ++m) {
+            a0[m] = fma(g0[m], s0, a0[m]);
+            a1[m] = fma(g1[m], s1, a1[m]);
+            a2[m] = fma(g2[m], s2, a2[m]);
+            a3[m] = fma(g3[m], s3, a3[m]);
+        }
+"""
+        input_names = ["x", "cl_fused", "lhs_indices", "tile_meta", "tile_count", "params"]
+        header_src = _E8_CL1152_HEADER
+        kname_mid = "cl1152_"
+    elif cl1152:
         w_ptr_setup = """
 uint n_blk4 = (N + 3u) >> 2;
 uint k_tiles = (num_groups + 15u) >> 4;
@@ -2965,17 +3561,126 @@ const float4 S1 = float4(0.00390625f, 0.0009765625f, 0.000244140625f, 2.0f);
         input_names = ["x", "cl_fused", "lhs_indices", "tile_meta", "tile_count", "params"]
         header_src = _E8_CL1152_HEADER
         kname_mid = "cl1152_"
+    elif bits == 2 and compand_mode == "wc1_c":
+        w_ptr_setup = """
+uint k_words = K >> 4;
+size_t w_base = (size_t)exp * ((size_t)N * k_words);
+size_t sc_base = (size_t)exp * ((size_t)N * num_groups);
+"""
+        m1_body = """
+        size_t o0 = w_base + (size_t)r0 * k_words + (g << 2);
+        size_t o1 = w_base + (size_t)r1 * k_words + (g << 2);
+        size_t o2 = w_base + (size_t)r2 * k_words + (g << 2);
+        size_t o3 = w_base + (size_t)r3 * k_words + (g << 2);
+        uint4 cw0 = uint4(codes[o0], codes[o0 + 1u], codes[o0 + 2u], codes[o0 + 3u]);
+        uint4 cw1 = uint4(codes[o1], codes[o1 + 1u], codes[o1 + 2u], codes[o1 + 3u]);
+        uint4 cw2 = uint4(codes[o2], codes[o2 + 1u], codes[o2 + 2u], codes[o2 + 3u]);
+        uint4 cw3 = uint4(codes[o3], codes[o3 + 1u], codes[o3 + 2u], codes[o3 + 3u]);
+        float gb0_0 = 0.0f, gb1_0 = 0.0f, gc1_0 = 0.0f;
+        float gb0_1 = 0.0f, gb1_1 = 0.0f, gc1_1 = 0.0f;
+        float gb0_2 = 0.0f, gb1_2 = 0.0f, gc1_2 = 0.0f;
+        float gb0_3 = 0.0f, gb1_3 = 0.0f, gc1_3 = 0.0f;
+        float gxsum = 0.0f;
+        const device T* xg = x_ptr + (g << 6);
+        #pragma unroll
+        for (uint widx = 0u; widx < 4u; ++widx) {
+            uint p0 = cw0[widx], p1 = cw1[widx], p2 = cw2[widx], p3 = cw3[widx];
+            {
+                const device T* xv = xg + (widx << 4);
+                float4 xv0 = load_x4_grp(xv);
+                float4 xv1 = load_x4_grp(xv + 4u);
+                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                gxsum += xs;
+                accum_e8_16b_bitplane_grp(p0 & 0xFFFFu, xv0, xv1, xs, gb0_0, gb1_0, gc1_0);
+                accum_e8_16b_bitplane_grp(p1 & 0xFFFFu, xv0, xv1, xs, gb0_1, gb1_1, gc1_1);
+                accum_e8_16b_bitplane_grp(p2 & 0xFFFFu, xv0, xv1, xs, gb0_2, gb1_2, gc1_2);
+                accum_e8_16b_bitplane_grp(p3 & 0xFFFFu, xv0, xv1, xs, gb0_3, gb1_3, gc1_3);
+            }
+            {
+                const device T* xv = xg + (widx << 4) + 8u;
+                float4 xv0 = load_x4_grp(xv);
+                float4 xv1 = load_x4_grp(xv + 4u);
+                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                gxsum += xs;
+                accum_e8_16b_bitplane_grp(p0 >> 16, xv0, xv1, xs, gb0_0, gb1_0, gc1_0);
+                accum_e8_16b_bitplane_grp(p1 >> 16, xv0, xv1, xs, gb0_1, gb1_1, gc1_1);
+                accum_e8_16b_bitplane_grp(p2 >> 16, xv0, xv1, xs, gb0_2, gb1_2, gc1_2);
+                accum_e8_16b_bitplane_grp(p3 >> 16, xv0, xv1, xs, gb0_3, gb1_3, gc1_3);
+            }
+        }
+        float base_sh = SHIFT0 * gxsum;
+        ga0 = fma(C_B1, gb1_0, fma(0.5f, gc1_0, gb0_0 + base_sh));
+        ga1 = fma(C_B1, gb1_1, fma(0.5f, gc1_1, gb0_1 + base_sh));
+        ga2 = fma(C_B1, gb1_2, fma(0.5f, gc1_2, gb0_2 + base_sh));
+        ga3 = fma(C_B1, gb1_3, fma(0.5f, gc1_3, gb0_3 + base_sh));
+        acc0 = fma(ga0, float(scales[sc_base + (size_t)r0 * num_groups + g]), acc0);
+        acc1 = fma(ga1, float(scales[sc_base + (size_t)r1 * num_groups + g]), acc1);
+        acc2 = fma(ga2, float(scales[sc_base + (size_t)r2 * num_groups + g]), acc2);
+        acc3 = fma(ga3, float(scales[sc_base + (size_t)r3 * num_groups + g]), acc3);
+"""
+        mb_body = """
+        size_t o0 = w_base + (size_t)r0 * k_words + (g << 2);
+        size_t o1 = w_base + (size_t)r1 * k_words + (g << 2);
+        size_t o2 = w_base + (size_t)r2 * k_words + (g << 2);
+        size_t o3 = w_base + (size_t)r3 * k_words + (g << 2);
+        uint4 cw0 = uint4(codes[o0], codes[o0 + 1u], codes[o0 + 2u], codes[o0 + 3u]);
+        uint4 cw1 = uint4(codes[o1], codes[o1 + 1u], codes[o1 + 2u], codes[o1 + 3u]);
+        uint4 cw2 = uint4(codes[o2], codes[o2 + 1u], codes[o2 + 2u], codes[o2 + 3u]);
+        uint4 cw3 = uint4(codes[o3], codes[o3 + 1u], codes[o3 + 2u], codes[o3 + 3u]);
+        #pragma unroll
+        for (uint widx = 0u; widx < 4u; ++widx) {
+            uint p0 = cw0[widx], p1 = cw1[widx], p2 = cw2[widx], p3 = cw3[widx];
+            uint x_lo = (g << 6) + (widx << 4);
+            for (uint m = 0u; m < t_len; ++m) {
+                const device T* xv = x + (size_t)toks[m] * K + x_lo;
+                float4 xv0 = load_x4_grp(xv);
+                float4 xv1 = load_x4_grp(xv + 4u);
+                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                g0[m] += dot_e8_16b_wc1_c_grp(p0 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
+                g1[m] += dot_e8_16b_wc1_c_grp(p1 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
+                g2[m] += dot_e8_16b_wc1_c_grp(p2 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
+                g3[m] += dot_e8_16b_wc1_c_grp(p3 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
+            }
+            for (uint m = 0u; m < t_len; ++m) {
+                const device T* xv = x + (size_t)toks[m] * K + x_lo + 8u;
+                float4 xv0 = load_x4_grp(xv);
+                float4 xv1 = load_x4_grp(xv + 4u);
+                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                g0[m] += dot_e8_16b_wc1_c_grp(p0 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
+                g1[m] += dot_e8_16b_wc1_c_grp(p1 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
+                g2[m] += dot_e8_16b_wc1_c_grp(p2 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
+                g3[m] += dot_e8_16b_wc1_c_grp(p3 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
+            }
+        }
+        float s0 = float(scales[sc_base + (size_t)r0 * num_groups + g]);
+        float s1 = float(scales[sc_base + (size_t)r1 * num_groups + g]);
+        float s2 = float(scales[sc_base + (size_t)r2 * num_groups + g]);
+        float s3 = float(scales[sc_base + (size_t)r3 * num_groups + g]);
+        for (uint m = 0u; m < t_len; ++m) {
+            a0[m] = fma(g0[m], s0, a0[m]);
+            a1[m] = fma(g1[m], s1, a1[m]);
+            a2[m] = fma(g2[m], s2, a2[m]);
+            a3[m] = fma(g3[m], s3, a3[m]);
+        }
+"""
+        input_names = ["x", "codes", "scales", "lhs_indices", "tile_meta", "tile_count", "params"]
+        header_src = _SPARSE_HEADER
+        kname_mid = ""
     elif bits == 2:
         w_ptr_setup = """
 uint k_words = K >> 4;
-const device uint* w_exp = codes + (size_t)exp * ((size_t)N * k_words);
-const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
+size_t w_base = (size_t)exp * ((size_t)N * k_words);
+size_t sc_base = (size_t)exp * ((size_t)N * num_groups);
 """
         m1_body = """
-        uint4 cw0 = *(const device uint4*)(w_exp + (size_t)r0 * k_words + (g << 2));
-        uint4 cw1 = *(const device uint4*)(w_exp + (size_t)r1 * k_words + (g << 2));
-        uint4 cw2 = *(const device uint4*)(w_exp + (size_t)r2 * k_words + (g << 2));
-        uint4 cw3 = *(const device uint4*)(w_exp + (size_t)r3 * k_words + (g << 2));
+        size_t o0 = w_base + (size_t)r0 * k_words + (g << 2);
+        size_t o1 = w_base + (size_t)r1 * k_words + (g << 2);
+        size_t o2 = w_base + (size_t)r2 * k_words + (g << 2);
+        size_t o3 = w_base + (size_t)r3 * k_words + (g << 2);
+        uint4 cw0 = uint4(codes[o0], codes[o0 + 1u], codes[o0 + 2u], codes[o0 + 3u]);
+        uint4 cw1 = uint4(codes[o1], codes[o1 + 1u], codes[o1 + 2u], codes[o1 + 3u]);
+        uint4 cw2 = uint4(codes[o2], codes[o2 + 1u], codes[o2 + 2u], codes[o2 + 3u]);
+        uint4 cw3 = uint4(codes[o3], codes[o3 + 1u], codes[o3 + 2u], codes[o3 + 3u]);
         const device T* xg = x_ptr + (g << 6);
         #pragma unroll
         for (uint widx = 0u; widx < 4u; ++widx) {
@@ -3001,16 +3706,20 @@ const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
                 ga3 += dot_e8_16b_grp(p3 >> 16, x0,x1,x2,x3,x4,x5,x6,x7, xs, SHIFT0, SHIFT1);
             }
         }
-        acc0 = fma(ga0, float(sc_exp[(size_t)r0 * num_groups + g]), acc0);
-        acc1 = fma(ga1, float(sc_exp[(size_t)r1 * num_groups + g]), acc1);
-        acc2 = fma(ga2, float(sc_exp[(size_t)r2 * num_groups + g]), acc2);
-        acc3 = fma(ga3, float(sc_exp[(size_t)r3 * num_groups + g]), acc3);
+        acc0 = fma(ga0, float(scales[sc_base + (size_t)r0 * num_groups + g]), acc0);
+        acc1 = fma(ga1, float(scales[sc_base + (size_t)r1 * num_groups + g]), acc1);
+        acc2 = fma(ga2, float(scales[sc_base + (size_t)r2 * num_groups + g]), acc2);
+        acc3 = fma(ga3, float(scales[sc_base + (size_t)r3 * num_groups + g]), acc3);
 """
         mb_body = """
-        uint4 cw0 = *(const device uint4*)(w_exp + (size_t)r0 * k_words + (g << 2));
-        uint4 cw1 = *(const device uint4*)(w_exp + (size_t)r1 * k_words + (g << 2));
-        uint4 cw2 = *(const device uint4*)(w_exp + (size_t)r2 * k_words + (g << 2));
-        uint4 cw3 = *(const device uint4*)(w_exp + (size_t)r3 * k_words + (g << 2));
+        size_t o0 = w_base + (size_t)r0 * k_words + (g << 2);
+        size_t o1 = w_base + (size_t)r1 * k_words + (g << 2);
+        size_t o2 = w_base + (size_t)r2 * k_words + (g << 2);
+        size_t o3 = w_base + (size_t)r3 * k_words + (g << 2);
+        uint4 cw0 = uint4(codes[o0], codes[o0 + 1u], codes[o0 + 2u], codes[o0 + 3u]);
+        uint4 cw1 = uint4(codes[o1], codes[o1 + 1u], codes[o1 + 2u], codes[o1 + 3u]);
+        uint4 cw2 = uint4(codes[o2], codes[o2 + 1u], codes[o2 + 2u], codes[o2 + 3u]);
+        uint4 cw3 = uint4(codes[o3], codes[o3 + 1u], codes[o3 + 2u], codes[o3 + 3u]);
         #pragma unroll
         for (uint widx = 0u; widx < 4u; ++widx) {
             uint p0 = cw0[widx], p1 = cw1[widx], p2 = cw2[widx], p3 = cw3[widx];
@@ -3036,10 +3745,10 @@ const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
                 g3[m] += dot_e8_16b_grp(p3 >> 16, x0,x1,x2,x3,x4,x5,x6,x7, xs, SHIFT0, SHIFT1);
             }
         }
-        float s0 = float(sc_exp[(size_t)r0 * num_groups + g]);
-        float s1 = float(sc_exp[(size_t)r1 * num_groups + g]);
-        float s2 = float(sc_exp[(size_t)r2 * num_groups + g]);
-        float s3 = float(sc_exp[(size_t)r3 * num_groups + g]);
+        float s0 = float(scales[sc_base + (size_t)r0 * num_groups + g]);
+        float s1 = float(scales[sc_base + (size_t)r1 * num_groups + g]);
+        float s2 = float(scales[sc_base + (size_t)r2 * num_groups + g]);
+        float s3 = float(scales[sc_base + (size_t)r3 * num_groups + g]);
         for (uint m = 0u; m < t_len; ++m) {
             a0[m] = fma(g0[m], s0, a0[m]);
             a1[m] = fma(g1[m], s1, a1[m]);
@@ -3054,7 +3763,7 @@ const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
         w_ptr_setup = """
 uint k_words = (K >> 5) * 3u;
 const device uint* w_exp = codes + (size_t)exp * ((size_t)N * k_words);
-const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
+size_t sc_base = (size_t)exp * ((size_t)N * num_groups);
 """
         m1_body = """
         uint go = g * 6u;
@@ -3091,10 +3800,10 @@ const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
                 ga3 += dot_e8_24b_noshift_grp(rc3, px0, px1, x7, xs, SHIFT0, SHIFT1);
             }
         }
-        acc0 = fma(ga0, float(sc_exp[(size_t)r0 * num_groups + g]), acc0);
-        acc1 = fma(ga1, float(sc_exp[(size_t)r1 * num_groups + g]), acc1);
-        acc2 = fma(ga2, float(sc_exp[(size_t)r2 * num_groups + g]), acc2);
-        acc3 = fma(ga3, float(sc_exp[(size_t)r3 * num_groups + g]), acc3);
+        acc0 = fma(ga0, float(scales[sc_base + (size_t)r0 * num_groups + g]), acc0);
+        acc1 = fma(ga1, float(scales[sc_base + (size_t)r1 * num_groups + g]), acc1);
+        acc2 = fma(ga2, float(scales[sc_base + (size_t)r2 * num_groups + g]), acc2);
+        acc3 = fma(ga3, float(scales[sc_base + (size_t)r3 * num_groups + g]), acc3);
 """
         mb_body = """
         uint go = g * 6u;
@@ -3133,10 +3842,10 @@ const device half* sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
                 }
             }
         }
-        float s0 = float(sc_exp[(size_t)r0 * num_groups + g]);
-        float s1 = float(sc_exp[(size_t)r1 * num_groups + g]);
-        float s2 = float(sc_exp[(size_t)r2 * num_groups + g]);
-        float s3 = float(sc_exp[(size_t)r3 * num_groups + g]);
+        float s0 = float(scales[sc_base + (size_t)r0 * num_groups + g]);
+        float s1 = float(scales[sc_base + (size_t)r1 * num_groups + g]);
+        float s2 = float(scales[sc_base + (size_t)r2 * num_groups + g]);
+        float s3 = float(scales[sc_base + (size_t)r3 * num_groups + g]);
         for (uint m = 0u; m < t_len; ++m) {
             a0[m] = fma(g0[m], s0, a0[m]);
             a1[m] = fma(g1[m], s1, a1[m]);
@@ -3153,8 +3862,9 @@ constexpr uint K_LANES = {k_lanes}u;
 constexpr uint SUBS_PER_SIMD = {subs_per_simd}u;
 constexpr uint RN = 4u;
 constexpr uint BT = {b_tile}u;
-constexpr float SHIFT0 = {shift0:.6f}f;
-constexpr float SHIFT1 = {shift1:.6f}f;
+constexpr float SHIFT0 = {shift0:.8f}f;
+constexpr float SHIFT1 = {shift1:.8f}f;
+constexpr float C_B1 = {E8_2B_WC1_C_CB1:.8f}f;
 
 uint N = params[0];
 uint K = params[1];
@@ -3233,8 +3943,9 @@ for (uint m = 0u; m < t_len; ++m) {{
 }}
 """
     sym_tag = "sym" if symmetric else "raw"
+    cmp_suffix = "" if compand_mode == "none" else f"_{compand_mode}"
     kern = mx.fast.metal_kernel(
-        name=f"e8_grp_reg_{kname_mid}bt{b_tile}_b{bits}_kl{k_lanes}_{sym_tag}_lhs{int(use_explicit_lhs)}",
+        name=f"e8_grp_reg_{kname_mid}bt{b_tile}_b{bits}_kl{k_lanes}_{sym_tag}_lhs{int(use_explicit_lhs)}{cmp_suffix}",
         input_names=input_names,
         output_names=["out"],
         source=src,
@@ -3277,6 +3988,7 @@ def gather_qmm_e8_grouped(
     *,
     bits: int = 3,
     symmetric: bool = True,
+    compand_mode: str = "none",
     sorted_indices: bool = True,
     b_tile: int | None = None,
     backend: str = "auto",
@@ -3288,6 +4000,7 @@ def gather_qmm_e8_grouped(
     ``B_tile=4, RN=4`` path when average tasks per expert is sparse (``< 2.0``).
     """
     e_dim, n_dim, k_dim = _infer_e8_k_dim(codes, bits)
+    _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
     x_2d = x_rot if x_rot.ndim == 2 else x_rot.reshape(-1, k_dim)
     out_prefix = rhs_indices.shape
     rhs_flat = (
@@ -3337,7 +4050,14 @@ def gather_qmm_e8_grouped(
                 f"Unsupported backend={backend!r}; expected one of {VALID_E8_BACKENDS}"
             )
         out_flat = _gather_qmm_e8_cpu(
-            x_2d, codes, scales, lhs_flat, rhs_flat, bits=bits, symmetric=symmetric
+            x_2d,
+            codes,
+            scales,
+            lhs_flat,
+            rhs_flat,
+            bits=bits,
+            symmetric=symmetric,
+            compand_mode=compand_mode,
         )
         if inv_order is not None:
             out_flat = out_flat[inv_order]
@@ -3358,6 +4078,7 @@ def gather_qmm_e8_grouped(
             rhs_flat,
             bits=bits,
             symmetric=symmetric,
+            compand_mode=compand_mode,
             lhs_indices=lhs_flat if use_explicit_lhs else _get_lhs_repeat(m_tasks, 1),
         )
         if inv_order is not None:
@@ -3399,7 +4120,12 @@ def gather_qmm_e8_grouped(
         rows_per_tg = 4 * subs_per_simd * 4
         n_tgs = (n_dim + rows_per_tg - 1) // rows_per_tg
         kern = _get_sparse_grouped_kernel(
-            eff_bt, bits, k_lanes, symmetric, use_explicit_lhs
+            eff_bt,
+            bits,
+            k_lanes,
+            symmetric,
+            use_explicit_lhs,
+            compand_mode=compand_mode,
         )
         (out_flat,) = kern(
             inputs=[x_2d, codes, scales, lhs_in, tile_meta, tile_count, params],
@@ -3413,7 +4139,13 @@ def gather_qmm_e8_grouped(
         bn = 64
         n_tgs = (n_dim + bn - 1) // bn
         kern = _get_nax_grouped_kernel(
-            eff_bt, bn, bits, symmetric, x_2d.dtype, use_explicit_lhs
+            eff_bt,
+            bn,
+            bits,
+            symmetric,
+            x_2d.dtype,
+            use_explicit_lhs,
+            compand_mode=compand_mode,
         )
         (out_flat,) = kern(
             inputs=[x_2d, codes, scales, lhs_in, tile_meta, tile_count, params],
@@ -3426,7 +4158,13 @@ def gather_qmm_e8_grouped(
         bn = 64
         n_tgs = (n_dim + bn - 1) // bn
         kern = _get_mma_grouped_kernel(
-            eff_bt, bn, bits, symmetric, x_2d.dtype, use_explicit_lhs
+            eff_bt,
+            bn,
+            bits,
+            symmetric,
+            x_2d.dtype,
+            use_explicit_lhs,
+            compand_mode=compand_mode,
         )
         (out_flat,) = kern(
             inputs=[x_2d, codes, scales, lhs_in, tile_meta, tile_count, params],
@@ -3449,6 +4187,7 @@ def gather_qmm_e8_cl1152_grouped(
     *,
     n_dim: int,
     symmetric: bool = True,
+    compand_mode: str = "none",
     sorted_indices: bool = True,
     b_tile: int | None = None,
     backend: str = "auto",
@@ -3460,6 +4199,7 @@ def gather_qmm_e8_cl1152_grouped(
     ``MPP::matmul2d``, and ``simdgroup_matrix`` fallback) without allocating unpacked
     ``(codes, scales)`` tensors. Falls back cleanly on CPU.
     """
+    _validate_e8_compand_mode(compand_mode, bits=2, symmetric=symmetric)
     if cl_fused.ndim != 3:
         raise ValueError(f"Expected 3D cl1152 tensor, got shape {cl_fused.shape}")
     e_dim = int(cl_fused.shape[0])
@@ -3534,6 +4274,7 @@ def gather_qmm_e8_cl1152_grouped(
             n_dim=n_dim,
             k_dim=k_dim,
             symmetric=symmetric,
+            compand_mode=compand_mode,
         )
         if inv_order is not None:
             out_flat = out_flat[inv_order]
@@ -3551,6 +4292,7 @@ def gather_qmm_e8_cl1152_grouped(
             rhs_flat,
             n_dim=n_dim,
             symmetric=symmetric,
+            compand_mode=compand_mode,
             lhs_indices=lhs_flat if use_explicit_lhs else _get_lhs_repeat(m_tasks, 1),
         )
         if inv_order is not None:
@@ -3592,7 +4334,13 @@ def gather_qmm_e8_cl1152_grouped(
         rows_per_tg = 4 * subs_per_simd * 4
         n_tgs = (n_dim + rows_per_tg - 1) // rows_per_tg
         kern = _get_sparse_grouped_kernel(
-            eff_bt, 2, k_lanes, symmetric, use_explicit_lhs, cl1152=True
+            eff_bt,
+            2,
+            k_lanes,
+            symmetric,
+            use_explicit_lhs,
+            cl1152=True,
+            compand_mode=compand_mode,
         )
         (out_flat,) = kern(
             inputs=[x_2d, cl_fused, lhs_in, tile_meta, tile_count, params],
@@ -3606,7 +4354,14 @@ def gather_qmm_e8_cl1152_grouped(
         bn = 64
         n_tgs = (n_dim + bn - 1) // bn
         kern = _get_nax_grouped_kernel(
-            eff_bt, bn, 2, symmetric, x_2d.dtype, use_explicit_lhs, cl1152=True
+            eff_bt,
+            bn,
+            2,
+            symmetric,
+            x_2d.dtype,
+            use_explicit_lhs,
+            cl1152=True,
+            compand_mode=compand_mode,
         )
         (out_flat,) = kern(
             inputs=[x_2d, cl_fused, lhs_in, tile_meta, tile_count, params],
@@ -3619,7 +4374,14 @@ def gather_qmm_e8_cl1152_grouped(
         bn = 64
         n_tgs = (n_dim + bn - 1) // bn
         kern = _get_mma_grouped_kernel(
-            eff_bt, bn, 2, symmetric, x_2d.dtype, use_explicit_lhs, cl1152=True
+            eff_bt,
+            bn,
+            2,
+            symmetric,
+            x_2d.dtype,
+            use_explicit_lhs,
+            cl1152=True,
+            compand_mode=compand_mode,
         )
         (out_flat,) = kern(
             inputs=[x_2d, cl_fused, lhs_in, tile_meta, tile_count, params],
@@ -3827,6 +4589,7 @@ class E8ExpertProjection(nn.Module):
         *,
         bits: int = 3,
         symmetric: bool = True,
+        compand_mode: str = "none",
         backend: str = "auto",
         cl1152_weights: mx.array | None = None,
         out_dim: int | None = None,
@@ -3837,6 +4600,7 @@ class E8ExpertProjection(nn.Module):
         super().__init__()
         if bits not in (2, 3):
             raise ValueError(f"Unsupported E8 bits={bits}; expected 2 or 3")
+        _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
         if backend not in VALID_E8_BACKENDS:
             raise ValueError(
                 f"Unsupported backend={backend!r}; expected one of {VALID_E8_BACKENDS}"
@@ -3875,6 +4639,7 @@ class E8ExpertProjection(nn.Module):
         self.cl1152_weights: mx.array | None = cl1152_weights
         self.bits = int(bits)
         self.symmetric = bool(symmetric)
+        self.compand_mode = str(compand_mode)
         self.backend = str(backend)
         self.num_experts = num_experts
         self.out_dim = eff_out_dim
@@ -3888,6 +4653,7 @@ class E8ExpertProjection(nn.Module):
             "bits": self.bits,
             "group_size": E8_GROUP_SIZE,
             "symmetric": self.symmetric,
+            "compand_mode": self.compand_mode,
             "rotation": "fwht64",
             "backend": self.backend,
             "inline_cl1152": self.cl1152_weights is not None,
@@ -3901,6 +4667,7 @@ class E8ExpertProjection(nn.Module):
         out_dim: int,
         in_dim: int,
         symmetric: bool = True,
+        compand_mode: str = "none",
         backend: str = "auto",
     ) -> E8ExpertProjection:
         """Construct an E8-2b projection directly from pre-packed ``cl_r4k1024`` inline weights."""
@@ -3909,6 +4676,7 @@ class E8ExpertProjection(nn.Module):
             None,
             bits=2,
             symmetric=symmetric,
+            compand_mode=compand_mode,
             backend=backend,
             cl1152_weights=cl1152_weights,
             out_dim=out_dim,
@@ -3957,6 +4725,7 @@ class E8ExpertProjection(nn.Module):
                 rhs,
                 n_dim=self.out_dim,
                 symmetric=self.symmetric,
+                compand_mode=self.compand_mode,
                 lhs_indices=lhs,
             )
         if self.codes is not None and self.scales is not None:
@@ -3967,6 +4736,7 @@ class E8ExpertProjection(nn.Module):
                 rhs,
                 bits=self.bits,
                 symmetric=self.symmetric,
+                compand_mode=self.compand_mode,
                 lhs_indices=lhs,
             )
         assert self.cl1152_weights is not None
@@ -3976,6 +4746,7 @@ class E8ExpertProjection(nn.Module):
             rhs,
             n_dim=self.out_dim,
             symmetric=self.symmetric,
+            compand_mode=self.compand_mode,
             lhs_indices=lhs,
         )
 
@@ -4009,6 +4780,7 @@ class E8ExpertProjection(nn.Module):
                 rhs,
                 n_dim=self.out_dim,
                 symmetric=self.symmetric,
+                compand_mode=self.compand_mode,
                 sorted_indices=sorted_indices,
                 backend=eff_backend,
             )
@@ -4021,6 +4793,7 @@ class E8ExpertProjection(nn.Module):
             rhs,
             bits=self.bits,
             symmetric=self.symmetric,
+            compand_mode=self.compand_mode,
             sorted_indices=sorted_indices,
             backend=eff_backend,
         )
@@ -4153,6 +4926,7 @@ class E8LayerManifest:
     bits: int
     symmetric: bool
     layer_files: dict[int, str]
+    compand_mode: str = "none"
 
 
 def discover_e8_layer_files(
@@ -4174,6 +4948,11 @@ def discover_e8_layer_files(
     if bits not in (2, 3):
         raise ValueError(f"Unsupported E8 bits={bits} in {manifest_p}")
     symmetric = bool(manifest.get("symmetric", True))
+    compand_mode = _validate_e8_compand_mode(
+        str(manifest.get("compand_mode", "none")),
+        bits=bits,
+        symmetric=symmetric,
+    )
 
     raw_files = manifest.get("layer_files")
     if not isinstance(raw_files, dict) or not raw_files:
@@ -4204,6 +4983,7 @@ def discover_e8_layer_files(
         bits=bits,
         symmetric=symmetric,
         layer_files=dict(sorted(parsed_files.items())),
+        compand_mode=compand_mode,
     )
 
 
@@ -4241,6 +5021,7 @@ def load_e8_switch_glu_adapter(
     *,
     bits: int = 3,
     symmetric: bool = True,
+    compand_mode: str = "none",
     grouped_min_tokens: int = DEFAULT_E8_GROUPED_MIN_TOKENS,
     fused_swiglu_min_rows: int = DEFAULT_E8_FUSED_SWIGLU_MIN_ROWS,
     backend: str = "auto",
@@ -4252,6 +5033,7 @@ def load_e8_switch_glu_adapter(
     ``K >= DEFAULT_E8_CL1152_MIN_K`` are repacked layer-by-layer into ``cl_r4k1024``
     with immediate release of the separate ``(codes, scales)`` tensors (zero RAM spike).
     """
+    _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
     gu_codes, gu_scales, dn_codes, dn_scales = load_e8_layer_tensors(
         e8_dir, layer_idx, rel_file
     )
@@ -4261,6 +5043,7 @@ def load_e8_switch_glu_adapter(
         gu_scales,
         bits=bits,
         symmetric=symmetric,
+        compand_mode=compand_mode,
         backend=backend,
         inline_decode=use_inline,
         release_separate=use_inline,
@@ -4271,6 +5054,7 @@ def load_e8_switch_glu_adapter(
         dn_scales,
         bits=bits,
         symmetric=symmetric,
+        compand_mode=compand_mode,
         backend=backend,
         inline_decode=use_inline,
         release_separate=use_inline,
@@ -4306,6 +5090,7 @@ def install_e8_adapters_from_dir(
             rel_file,
             bits=manifest.bits,
             symmetric=manifest.symmetric,
+            compand_mode=manifest.compand_mode,
             grouped_min_tokens=grouped_min_tokens,
             fused_swiglu_min_rows=fused_swiglu_min_rows,
             backend=backend,
@@ -4326,6 +5111,10 @@ __all__ = [
     "DEFAULT_E8_CL1152_MIN_K",
     "DEFAULT_E8_FUSED_SWIGLU_MIN_ROWS",
     "DEFAULT_E8_GROUPED_MIN_TOKENS",
+    "E8_2B_WC1_C_CB1",
+    "E8_2B_WC1_C_SHIFT0",
+    "E8_2B_WC1_C_SHIFT_OFFSET",
+    "E8_2B_WC1_C_SPAN_RATIO",
     "E8_CL1152_TILE_GROUPS",
     "E8_CL1152_TILE_K",
     "E8_CL1152_TILE_ROWS",
@@ -4337,6 +5126,7 @@ __all__ = [
     "E8QuantStats",
     "FastE8SwitchGLUAdapter",
     "VALID_E8_BACKENDS",
+    "VALID_E8_COMPAND_MODES",
     "dequantize_e8_2b_cl1152_np",
     "dequantize_e8_np",
     "discover_e8_layer_files",
