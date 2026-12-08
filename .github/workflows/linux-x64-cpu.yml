@@ -197,6 +197,29 @@ jobs:
                   print(f"  PASS {cxx_name} disassembly checks")
           PY
 
+      - name: Run pure-CPU pytest suite (g++)
+        env:
+          FAST_SILICON_CXX: g++
+        run: |
+          pytest -v \
+            packages/fast-shared/tests/test_linux_x64_multi_isa_cpu.py \
+            packages/fast-shared/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
+            packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
+            packages/fast-shared/tests/test_vpack_v3_cpu.py \
+            packages/fast-shared/tests/test_hybrid_rerank_cpu.py
+
+      - name: Run pure-CPU pytest suite (clang++ + multi-ISA mode)
+        env:
+          FAST_SILICON_CXX: clang++
+          FAST_SILICON_MULTI_ISA: "1"
+        run: |
+          pytest -v \
+            packages/fast-shared/tests/test_linux_x64_multi_isa_cpu.py \
+            packages/fast-shared/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
+            packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
+            packages/fast-shared/tests/test_vpack_v3_cpu.py \
+            packages/fast-shared/tests/test_hybrid_rerank_cpu.py
+
       - name: Optional QEMU x86_64 multi-CPU-model runtime verification
         run: |
           if ! command -v qemu-x86_64 >/dev/null 2>&1; then
@@ -208,6 +231,7 @@ jobs:
           import pathlib
           import shutil
           import subprocess
+          import sys
           import tempfile
           from fast_shared import cpu_kernels as ck
 
@@ -216,7 +240,31 @@ jobs:
           #include <cstdint>
           #include <cstdio>
           #include <cstring>
+          #include <csignal>
+          #include <cstdlib>
+          #include <dlfcn.h>
+          #include <ucontext.h>
           #include <vector>
+
+          static void on_sigill(int, siginfo_t*, void* uctx) {
+              auto* uc = static_cast<ucontext_t*>(uctx);
+              auto rip = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
+              Dl_info info{};
+              dladdr(reinterpret_cast<void*>(rip), &info);
+              std::fprintf(
+                  stderr,
+                  "SIGILL at rip=0x%lx fname=%s sname=%s offset=0x%lx bytes=",
+                  static_cast<unsigned long>(rip),
+                  info.dli_fname ? info.dli_fname : "?",
+                  info.dli_sname ? info.dli_sname : "?",
+                  info.dli_fbase ? static_cast<unsigned long>(rip - reinterpret_cast<uintptr_t>(info.dli_fbase)) : 0UL
+              );
+              const auto* p = reinterpret_cast<const uint8_t*>(rip);
+              for (int i = 0; i < 16; ++i) std::fprintf(stderr, "%02x ", p[i]);
+              std::fprintf(stderr, "\n");
+              std::fflush(stderr);
+              _Exit(132);
+          }
 
           extern "C" {
           const char* fast_cpu_active_isa_name(void);
@@ -230,6 +278,12 @@ jobs:
           }
 
           int main(int argc, char** argv) {
+              std::setvbuf(stdout, nullptr, _IONBF, 0);
+              std::setvbuf(stderr, nullptr, _IONBF, 0);
+              struct sigaction sa{};
+              sa.sa_sigaction = on_sigill;
+              sa.sa_flags = SA_SIGINFO;
+              sigaction(SIGILL, &sa, nullptr);
               const char* expected = (argc > 1) ? argv[1] : "";
               const char* active = fast_cpu_active_isa_name();
               std::printf("active=%s expected=%s\n", active, expected);
@@ -293,6 +347,8 @@ jobs:
           cxx = shutil.which("g++")
           assert cxx is not None
           avail = subprocess.run(["qemu-x86_64", "-cpu", "help"], capture_output=True, text=True).stdout
+          true_chk = subprocess.run(["qemu-x86_64", "-cpu", "Nehalem", "/bin/true"], capture_output=True, text=True)
+          print(f"QEMU /bin/true Nehalem rc={true_chk.returncode} stderr={true_chk.stderr.strip()}")
           with tempfile.TemporaryDirectory() as td:
               tdp = pathlib.Path(td)
               lib_path, _ = ck.build_multi_isa_x86_shared_lib(
@@ -309,7 +365,7 @@ jobs:
                   [
                       cxx, "-O2", "-std=c++17", "-mno-avx",
                       str(harness_src), str(lib_path),
-                      f"-Wl,-rpath,{lib_path.parent}", "-pthread",
+                      f"-Wl,-rpath,{lib_path.parent}", "-pthread", "-ldl",
                       "-o", str(harness_bin),
                   ],
                   check=True,
@@ -325,6 +381,7 @@ jobs:
                   ("SapphireRapids", "avx512", {}),
               ]
               ran = 0
+              failures = []
               for cpu_model, expected_tier, extra_env in cases:
                   if cpu_model not in avail:
                       print(f"SKIP qemu model {cpu_model} (not supported by runner qemu)")
@@ -340,31 +397,12 @@ jobs:
                       text=True,
                       timeout=60,
                   )
-                  print(f"QEMU -cpu {cpu_model} env={extra_env}: rc={proc.returncode} {proc.stdout.strip()} {proc.stderr.strip()}")
-                  assert proc.returncode == 0, f"QEMU parity failed for {cpu_model}: {proc.stderr}"
+                  print(f"QEMU -cpu {cpu_model} env={extra_env}: rc={proc.returncode} stdout={proc.stdout.strip()!r} stderr={proc.stderr.strip()!r}")
+                  if proc.returncode != 0:
+                      failures.append((cpu_model, extra_env, proc.returncode, proc.stderr.strip()))
                   ran += 1
               assert ran >= 2, f"Expected at least 2 QEMU CPU models to run, ran {ran}"
+              if failures:
+                  print("QEMU FAILURES:", failures, file=sys.stderr)
+                  sys.exit(1)
           PY
-
-      - name: Run pure-CPU pytest suite (g++)
-        env:
-          FAST_SILICON_CXX: g++
-        run: |
-          pytest -v \
-            packages/fast-shared/tests/test_linux_x64_multi_isa_cpu.py \
-            packages/fast-shared/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
-            packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
-            packages/fast-shared/tests/test_vpack_v3_cpu.py \
-            packages/fast-shared/tests/test_hybrid_rerank_cpu.py
-
-      - name: Run pure-CPU pytest suite (clang++ + multi-ISA mode)
-        env:
-          FAST_SILICON_CXX: clang++
-          FAST_SILICON_MULTI_ISA: "1"
-        run: |
-          pytest -v \
-            packages/fast-shared/tests/test_linux_x64_multi_isa_cpu.py \
-            packages/fast-shared/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
-            packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
-            packages/fast-shared/tests/test_vpack_v3_cpu.py \
-            packages/fast-shared/tests/test_hybrid_rerank_cpu.py
