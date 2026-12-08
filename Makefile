@@ -2,13 +2,16 @@ UV ?= uv
 PYTHON ?= $(shell if [ -x .venv/bin/python ]; then echo .venv/bin/python; else echo python3; fi)
 NATIVE_PACKAGES := packages/fast-shared packages/fast-bge-small packages/fast-embeddinggemma-2 packages/fast-gemma4 packages/fast-decision-models packages/fast-pplx
 
-.PHONY: uv-sync hw-check native clean setup guard test-cpu test-hw bench-hardest bench-hardest-vs-stock bench-text-2m bench-text-2m-vs-stock bench-medium-2m bench-medium-2m-vs-stock bench-long-context bench-long-context-fast bench-ocr-hard-fast bench-ocr-hard bench-gov-ocr bench-gov-ocr-fast bench-qwen4-hard bench-qwen4-fast sync sync-check sync-clean-check leak-check
+.PHONY: uv-sync hw-check gpu-queue-status native clean setup guard test-cpu test-hw bench-hardest bench-hardest-vs-stock bench-text-2m bench-text-2m-vs-stock bench-medium-2m bench-medium-2m-vs-stock bench-long-context bench-long-context-fast bench-ocr-hard-fast bench-ocr-hard bench-gov-ocr bench-gov-ocr-fast bench-qwen4-hard bench-qwen4-fast sync sync-check sync-clean-check leak-check
 
 uv-sync:
 	$(UV) sync --extra dev
 
 hw-check:
 	$(PYTHON) -c "from fast_shared.hw_check import main; raise SystemExit(main())"
+
+gpu-queue-status:
+	$(PYTHON) scripts/gpu_queue.py status
 
 native: hw-check
 	@for pkg in $(NATIVE_PACKAGES); do \
@@ -91,6 +94,8 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
 		packages/fast-shared/tests/test_linux_x64_multi_isa_cpu.py \
 		packages/fast-shared/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
+		packages/fast-shared/tests/test_eg2_cpu_query_cpu.py \
+		packages/fast-shared/tests/test_gpu_queue_cpu.py \
 		packages/fast-gpt-oss/tests/test_h1w7_nax_mxfp4_and_hydragen_cpu.py \
 		packages/fast-shared/tests/test_hutchinson_kkt_calibrator_cpu.py \
 		packages/fast-shared/tests/test_gptq_and_mixed_bit_calibrator_cpu.py \

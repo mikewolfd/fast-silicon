@@ -19,6 +19,13 @@ make setup SETUP_ARGS="--packages bge-small,pplx"
 
 Hardware suites touch the GPU and Apple Neural Engine and self-serialize on a host lockfile (`/tmp/m4_gpu_validation.lock`) so concurrent processes do not contend on accelerators.
 
+For queued hardware jobs, use the Shortest-Job-First priority wrapper (`fast-gpu-queue` / `scripts/gpu_queue.py`) so quick 2-minute Stage-0 screens run ahead of multi-hour sweeps while remaining mutually exclusive with legacy `flock` jobs; keep pure-CPU tests (`make test-cpu`) off the GPU lock, and screen candidates with `make bench-medium-2m` before running full multi-hour suites:
+
+```bash
+.venv/bin/python scripts/gpu_queue.py run --est-sec 120 --label "medium-2m" -- make bench-medium-2m
+.venv/bin/python scripts/gpu_queue.py status
+```
+
 ```bash
 make test-cpu   # Fast CPU-only regression tests across all packages
 make test-hw    # Full per-package test suites (GPU / ANE serialized)
