@@ -4826,6 +4826,416 @@ def l5_r4_dense_score_metal(
     return scores
 
 
+_L5_R4_QTILED_MAX_TG_SRAM_BYTES = 24 * 1024
+
+# Apple10-tuned exact-FP32 Four-Russians Q_TILE=4 dispatch policy (fs-7hvx):
+# (chunk_b, lanes, tg_simds, batch_iters), each strictly <= 24 KiB TG SRAM
+# with 0-byte XOR nibble bank-swizzle (2.69x-3.05x vs Q-loop, err <= 1.13e-6, 1.0000 Top-10).
+_L5_R4_QTILED_DISPATCH_BY_DIM: dict[int, tuple[int, int, int, int]] = {
+    384: (12, 4, 8, 16),
+    512: (8, 2, 4, 8),
+    768: (12, 4, 8, 16),
+    1024: (8, 2, 4, 8),
+}
+
+_L5_R4_QTILED_F4_HEADER = r"""
+template <uint LANES>
+inline float4 subwarp_sum_f4(float4 v) {
+    if (LANES == 32u) return simd_sum(v);
+    if (LANES >= 16u) v += simd_shuffle_xor(v, 8);
+    if (LANES >= 8u)  v += simd_shuffle_xor(v, 4);
+    if (LANES >= 4u)  v += simd_shuffle_xor(v, 2);
+    if (LANES >= 2u)  v += simd_shuffle_xor(v, 1);
+    return v;
+}
+
+inline void fill_nibble_lut16_f4(
+    float4 x0, float4 x1, float4 x2, float4 x3,
+    uint swz,
+    threadgroup float4* dst
+) {
+    float4 s01 = x0 + x1;
+    float4 s23 = x2 + x3;
+    dst[ 0u ^ swz] = float4(0.0f);
+    dst[ 1u ^ swz] = x0;
+    dst[ 2u ^ swz] = x1;
+    dst[ 3u ^ swz] = s01;
+    dst[ 4u ^ swz] = x2;
+    dst[ 5u ^ swz] = x0 + x2;
+    dst[ 6u ^ swz] = x1 + x2;
+    dst[ 7u ^ swz] = s01 + x2;
+    dst[ 8u ^ swz] = x3;
+    dst[ 9u ^ swz] = x0 + x3;
+    dst[10u ^ swz] = x1 + x3;
+    dst[11u ^ swz] = s01 + x3;
+    dst[12u ^ swz] = s23;
+    dst[13u ^ swz] = x0 + s23;
+    dst[14u ^ swz] = x1 + s23;
+    dst[15u ^ swz] = s01 + s23;
+}
+
+inline float4 dot_mask_tg_lut_f4(uint mask, const threadgroup float4* t_base) {
+    float4 s0 = t_base[  0u + ((mask      ) & 0xFu)] + t_base[ 16u + ((mask >>  4u) & 0xFu)];
+    float4 s1 = t_base[ 32u + ((mask >>  8u) & 0xFu)] + t_base[ 48u + ((mask >> 12u) & 0xFu)];
+    float4 s2 = t_base[ 64u + ((mask >> 16u) & 0xFu)] + t_base[ 80u + ((mask >> 20u) & 0xFu)];
+    float4 s3 = t_base[ 96u + ((mask >> 24u) & 0xFu)] + t_base[112u + ((mask >> 28u)       )];
+    return (s0 + s1) + (s2 + s3);
+}
+
+inline float4 dot_l5_r4_lut_f4(
+    uint w0, uint z_msb, uint a, uint m, uint swz32,
+    const threadgroup float4* t_base, float4 qsum,
+    float shift0, float shift1, float cz1 = 8.0f
+) {
+    uint b_mask, z0_mask;
+    recover_l5_const(a, m, (w0 & 0x7FFFFFFFu), b_mask, z0_mask);
+    float4 dz1 = dot_mask_tg_lut_f4(z_msb ^ swz32, t_base);
+    float4 db  = dot_mask_tg_lut_f4(b_mask ^ swz32, t_base);
+    float4 dz0 = dot_mask_tg_lut_f4(z0_mask ^ swz32, t_base);
+    float sh = (w0 >> 31u) ? shift1 : shift0;
+    return fma(float4(sh), qsum, fma(float4(2.0f), db, fma(float4(4.0f), dz0, float4(cz1) * dz1)));
+}
+"""
+
+
+def _l5_r4_qtiled_dispatch(dim: int) -> tuple[int, int, int, int]:
+    """Return `(chunk_b, lanes, tg_simds, batch_iters)` for `Q_TILE=4` `float4` `l5_r4` (`<= 24 KiB` TG SRAM)."""
+    d = validate_v3_dim(dim)
+    if d in _L5_R4_QTILED_DISPATCH_BY_DIM:
+        return _L5_R4_QTILED_DISPATCH_BY_DIM[d]
+    b = d // L5_DIM
+    if b % 12 == 0:
+        return (12, 4, 8, 16)
+    if b % 8 == 0:
+        return (8, 2, 4, 8)
+    return (4, 2, 4, 8)
+
+
+@lru_cache(maxsize=4)
+def _build_l5_r4_qtiled_header(compand_mode: L5R4CompandMode = "none") -> str:
+    return _build_l5_r4_query_header(compand_mode) + "\n" + _L5_R4_QTILED_F4_HEADER
+
+
+@lru_cache(maxsize=64)
+def _build_l5_r4_dense_qtiled_kernel(
+    dim: int,
+    symmetric: bool = True,
+    compand_mode: L5R4CompandMode = "none",
+) -> tuple[tuple[Any, ...], int, int, int]:
+    """Build exact-FP32 `float4` Four-Russians `Q_TILE=4` Metal kernel tuple for `l5_r4` (`fs-7hvx`).
+
+    Uses single-pass execution when `chunk_b == B` (`D in {128, 256, 384}`) and multi-pass Split-K
+    (`K = B // chunk_b`) otherwise (`D in {512, 768, 1024, ...}`), keeping TG SRAM strictly `<= 24 KiB`,
+    zero `const device T*` casts (safe at `N=1`/`Q=1`), and `#pragma unroll <= 4`.
+    Returns `(pass_kernels, vecs_per_tg, tg_threads, tg_sram_bytes)`.
+    """
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    spec = l5_r4_compand_spec(compand_mode)
+    if spec.dual_grid and not symmetric:
+        raise ValueError(f"l5_r4 dual-grid compand_mode={spec.mode!r} requires symmetric=True")
+    d = validate_v3_dim(dim)
+    b = d // L5_DIM
+    n_words = l5_r4_words_per_vec(d)
+    chunk_b, lanes, tg_simds, batch_iters = _l5_r4_qtiled_dispatch(d)
+    tg_sram_bytes = chunk_b * 128 * 16  # chunk_b * 128 * sizeof(float4)
+    if tg_sram_bytes > _L5_R4_QTILED_MAX_TG_SRAM_BYTES:
+        raise ValueError(f"l5_r4 qtiled TG SRAM {tg_sram_bytes} B > {_L5_R4_QTILED_MAX_TG_SRAM_BYTES} B")
+
+    n_chunks = b // chunk_b
+    iters_c = chunk_b // lanes
+    tg_threads = tg_simds * 32
+    vecs_per_sg = 32 // lanes
+    vecs_per_tg_iter = tg_simds * vecs_per_sg
+    vecs_per_tg = vecs_per_tg_iter * batch_iters
+    n_nibs = chunk_b * 8
+    dual = spec.dual_grid
+    sh0_0 = l5_r4_shift_base(symmetric, c_z1=spec.c_z1_mode0)
+    sh1_0 = sh0_0 + 1.0
+    sh0_1 = l5_r4_shift_base(symmetric, c_z1=spec.c_z1_mode1)
+    sh1_1 = sh0_1 + 1.0
+    unroll_c = f"#pragma unroll({min(iters_c, 4)})" if iters_c > 1 else ""
+
+    def _make_pass(pass_idx: int) -> Any:
+        is_first = pass_idx == 0
+        is_last = pass_idx == (n_chunks - 1)
+        bi_base = f"{pass_idx * chunk_b}u"
+        bi_expr = f"{bi_base} + lane_k" if iters_c == 1 else f"{bi_base} + lane_k + it * {lanes}u"
+        lbi_expr = "lane_k" if iters_c == 1 else f"lane_k + it * {lanes}u"
+        qsum_idx = "0" if iters_c == 1 else "it"
+        swz32_expr = f"((({lbi_expr}) & 0xFu) * 0x11111111u)"
+
+        if dual:
+            dot_call = f"""
+                uint sg6 = (m4w >> (20u + ((bi >> 1u) & 1u) * 6u)) & 0x3Fu;
+                float sub_m = SUBGAIN6_LUT[sg6];
+                bool is_m1 = (sg6 & 0x20u) != 0u;
+                float4 dv = dot_l5_r4_lut_f4(
+                    w0, z_msb, a, m, {swz32_expr}, tg_lut + ({lbi_expr}) * 128u, my_qsum[{qsum_idx}],
+                    is_m1 ? SH0_1 : SH0_0, is_m1 ? SH1_1 : SH1_0, is_m1 ? CZ1_1 : CZ1_0
+                );"""
+        else:
+            dot_call = f"""
+                float sub_m = SUBGAIN6_LUT[(m4w >> (20u + ((bi >> 1u) & 1u) * 6u)) & 0x3Fu];
+                float4 dv = dot_l5_r4_lut_f4(
+                    w0, z_msb, a, m, {swz32_expr}, tg_lut + ({lbi_expr}) * 128u, my_qsum[{qsum_idx}], SH0_0, SH1_0
+                );"""
+
+        blk_eval = f"""
+                uint bi = {bi_expr};
+                uint w0 = row[bi];
+                uint z_msb = row[{b}u + bi];
+                uint ap = row[{2 * b}u + (bi >> 1u)];
+                uint a = ((bi & 1u) ? (ap >> 16u) : ap) & 0xFFFFu;
+                uint m4w = row[{2 * b + b // 2}u + (bi >> 2u)];
+                uint m = (m4w >> ((bi & 3u) * 5u)) & 31u;{dot_call}
+                acc = fma(dv, float4(sub_m), acc);"""
+
+        blk_loop = (
+            blk_eval
+            if iters_c == 1
+            else f"""
+        {unroll_c}
+        for (uint it = 0u; it < {iters_c}u; ++it) {{{blk_eval}
+        }}"""
+        )
+
+        if is_first and is_last:
+            inp_names = ["q_c_rot", "q_const", "codes", "scale_bias"]
+            out_names = ["scores"]
+            qc_init = """
+    float4 q_c = float4(
+        (0u < q_cnt) ? float(q_const[q_base + 0u]) : 0.0f,
+        (1u < q_cnt) ? float(q_const[q_base + 1u]) : 0.0f,
+        (2u < q_cnt) ? float(q_const[q_base + 2u]) : 0.0f,
+        (3u < q_cnt) ? float(q_const[q_base + 3u]) : 0.0f
+    );"""
+            wb = """
+        float4 red = subwarp_sum_f4<LANES>(acc);
+        if (lane_k == 0u) {
+            float sc = float(scale_bias[(size_t)n * 2u]);
+            float bi_v = float(scale_bias[(size_t)n * 2u + 1u]);
+            float4 out = q_c + fma(red, float4(sc), float4(bi_v));
+            if (0u < q_cnt) scores[(size_t)(q_base + 0u) * N + n] = out.x;
+            if (1u < q_cnt) scores[(size_t)(q_base + 1u) * N + n] = out.y;
+            if (2u < q_cnt) scores[(size_t)(q_base + 2u) * N + n] = out.z;
+            if (3u < q_cnt) scores[(size_t)(q_base + 3u) * N + n] = out.w;
+        }"""
+        elif is_first:
+            inp_names = ["q_c_rot", "q_const", "codes"]
+            out_names = ["partial_out"]
+            qc_init = ""
+            wb = """
+        float4 red = subwarp_sum_f4<LANES>(acc);
+        if (lane_k == 0u) {
+            if (0u < q_cnt) partial_out[(size_t)(q_base + 0u) * N + n] = red.x;
+            if (1u < q_cnt) partial_out[(size_t)(q_base + 1u) * N + n] = red.y;
+            if (2u < q_cnt) partial_out[(size_t)(q_base + 2u) * N + n] = red.z;
+            if (3u < q_cnt) partial_out[(size_t)(q_base + 3u) * N + n] = red.w;
+        }"""
+        elif not is_last:
+            inp_names = ["q_c_rot", "q_const", "codes", "partial_in"]
+            out_names = ["partial_out"]
+            qc_init = ""
+            wb = """
+        float4 red = subwarp_sum_f4<LANES>(acc);
+        if (lane_k == 0u) {
+            float4 prev = float4(
+                (0u < q_cnt) ? partial_in[(size_t)(q_base + 0u) * N + n] : 0.0f,
+                (1u < q_cnt) ? partial_in[(size_t)(q_base + 1u) * N + n] : 0.0f,
+                (2u < q_cnt) ? partial_in[(size_t)(q_base + 2u) * N + n] : 0.0f,
+                (3u < q_cnt) ? partial_in[(size_t)(q_base + 3u) * N + n] : 0.0f
+            );
+            float4 tot = prev + red;
+            if (0u < q_cnt) partial_out[(size_t)(q_base + 0u) * N + n] = tot.x;
+            if (1u < q_cnt) partial_out[(size_t)(q_base + 1u) * N + n] = tot.y;
+            if (2u < q_cnt) partial_out[(size_t)(q_base + 2u) * N + n] = tot.z;
+            if (3u < q_cnt) partial_out[(size_t)(q_base + 3u) * N + n] = tot.w;
+        }"""
+        else:
+            inp_names = ["q_c_rot", "q_const", "codes", "scale_bias", "partial_in"]
+            out_names = ["scores"]
+            qc_init = """
+    float4 q_c = float4(
+        (0u < q_cnt) ? float(q_const[q_base + 0u]) : 0.0f,
+        (1u < q_cnt) ? float(q_const[q_base + 1u]) : 0.0f,
+        (2u < q_cnt) ? float(q_const[q_base + 2u]) : 0.0f,
+        (3u < q_cnt) ? float(q_const[q_base + 3u]) : 0.0f
+    );"""
+            wb = """
+        float4 red = subwarp_sum_f4<LANES>(acc);
+        if (lane_k == 0u) {
+            float4 prev = float4(
+                (0u < q_cnt) ? partial_in[(size_t)(q_base + 0u) * N + n] : 0.0f,
+                (1u < q_cnt) ? partial_in[(size_t)(q_base + 1u) * N + n] : 0.0f,
+                (2u < q_cnt) ? partial_in[(size_t)(q_base + 2u) * N + n] : 0.0f,
+                (3u < q_cnt) ? partial_in[(size_t)(q_base + 3u) * N + n] : 0.0f
+            );
+            float sc = float(scale_bias[(size_t)n * 2u]);
+            float bi_v = float(scale_bias[(size_t)n * 2u + 1u]);
+            float4 out = q_c + fma(prev + red, float4(sc), float4(bi_v));
+            if (0u < q_cnt) scores[(size_t)(q_base + 0u) * N + n] = out.x;
+            if (1u < q_cnt) scores[(size_t)(q_base + 1u) * N + n] = out.y;
+            if (2u < q_cnt) scores[(size_t)(q_base + 2u) * N + n] = out.z;
+            if (3u < q_cnt) scores[(size_t)(q_base + 3u) * N + n] = out.w;
+        }"""
+
+        src = f"""
+    constexpr uint D = {d}u;
+    constexpr uint N_WORDS = {n_words}u;
+    constexpr uint Q_TILE = 4u;
+    constexpr uint LANES = {lanes}u;
+    constexpr uint VECS_PER_SG = {vecs_per_sg}u;
+    constexpr uint VECS_PER_TG_ITER = {vecs_per_tg_iter}u;
+    constexpr uint BATCH_ITERS = {batch_iters}u;
+    constexpr float SH0_0 = {sh0_0:.6f}f;
+    constexpr float SH1_0 = {sh1_0:.6f}f;
+    constexpr float CZ1_0 = {spec.c_z1_mode0:.6f}f;
+    constexpr float SH0_1 = {sh0_1:.6f}f;
+    constexpr float SH1_1 = {sh1_1:.6f}f;
+    constexpr float CZ1_1 = {spec.c_z1_mode1:.6f}f;
+
+    const uint Q_TOT = (uint)q_const_shape[0];
+    const uint N = (uint)codes_shape[0];
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sub_v = lane / LANES;
+    const uint lane_k = lane % LANES;
+
+    const uint q_base = threadgroup_position_in_grid.y * Q_TILE;
+    if (q_base >= Q_TOT) return;
+    const uint q_cnt = min(Q_TILE, Q_TOT - q_base);
+
+    threadgroup float4 tg_lut[{chunk_b * 128}];
+    for (uint nb = tid; nb < {n_nibs}u; nb += {tg_threads}u) {{
+        uint lbi = nb >> 3u;
+        uint bi = {bi_base} + lbi;
+        uint nib = nb & 7u;
+        uint d_off = bi * 32u + (nib << 2u);
+        size_t base0 = (size_t)q_base * D + d_off;
+        float4 q0v = (0u < q_cnt) ? float4(float(q_c_rot[base0]), float(q_c_rot[base0 + 1u]), float(q_c_rot[base0 + 2u]), float(q_c_rot[base0 + 3u])) : float4(0.0f);
+        float4 q1v = (1u < q_cnt) ? float4(float(q_c_rot[base0 + D]), float(q_c_rot[base0 + D + 1u]), float(q_c_rot[base0 + D + 2u]), float(q_c_rot[base0 + D + 3u])) : float4(0.0f);
+        float4 q2v = (2u < q_cnt) ? float4(float(q_c_rot[base0 + 2u * D]), float(q_c_rot[base0 + 2u * D + 1u]), float(q_c_rot[base0 + 2u * D + 2u]), float(q_c_rot[base0 + 2u * D + 3u])) : float4(0.0f);
+        float4 q3v = (3u < q_cnt) ? float4(float(q_c_rot[base0 + 3u * D]), float(q_c_rot[base0 + 3u * D + 1u]), float(q_c_rot[base0 + 3u * D + 2u]), float(q_c_rot[base0 + 3u * D + 3u])) : float4(0.0f);
+        fill_nibble_lut16_f4(
+            float4(q0v.x, q1v.x, q2v.x, q3v.x),
+            float4(q0v.y, q1v.y, q2v.y, q3v.y),
+            float4(q0v.z, q1v.z, q2v.z, q3v.z),
+            float4(q0v.w, q1v.w, q2v.w, q3v.w),
+            (lbi & 0xFu),
+            tg_lut + lbi * 128u + (nib << 4u)
+        );
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float4 my_qsum[{iters_c}];
+    {unroll_c}
+    for (uint it = 0u; it < {iters_c}u; ++it) {{
+        uint lbi = lane_k + it * {lanes}u;
+        uint s15 = 15u ^ (lbi & 0xFu);
+        const threadgroup float4* t = tg_lut + lbi * 128u;
+        my_qsum[it] = ((t[  0u + s15] + t[ 16u + s15]) + (t[ 32u + s15] + t[ 48u + s15]))
+                    + ((t[ 64u + s15] + t[ 80u + s15]) + (t[ 96u + s15] + t[112u + s15]));
+    }}{qc_init}
+    const uint tg_base = threadgroup_position_in_grid.x * (VECS_PER_TG_ITER * BATCH_ITERS);
+    for (uint bi_it = 0u; bi_it < BATCH_ITERS; ++bi_it) {{
+        const uint n = tg_base + bi_it * VECS_PER_TG_ITER + sg * VECS_PER_SG + sub_v;
+        if (n >= N) break;
+        auto row = codes + (size_t)n * N_WORDS;
+        float4 acc = float4(0.0f);{blk_loop}{wb}
+    }}
+"""
+        return mx.fast.metal_kernel(
+            name=f"vpack_l5_r4_f4_sk{n_chunks}p{pass_idx}_c{chunk_b}_l{lanes}_s{tg_simds}_b{batch_iters}_{spec.mode}_d{d}_sym{int(symmetric)}",
+            input_names=inp_names,
+            output_names=out_names,
+            header=_build_l5_r4_qtiled_header(spec.mode),
+            source=src,
+            ensure_row_contiguous=True,
+        )
+
+    return tuple(_make_pass(p) for p in range(n_chunks)), vecs_per_tg, tg_threads, tg_sram_bytes
+
+
+def l5_r4_dense_batch_score_metal(
+    q_c_rot: Any,
+    q_const: Any,
+    codes_u32: Any,
+    scale_bias_f16: Any,
+    *,
+    symmetric: bool = True,
+    compand_mode: L5R4CompandMode = "none",
+    force_batched_q1: bool = False,
+) -> Any:
+    """Exact-FP32 `float4` Four-Russians `Q_TILE=4` batched Metal `l5_r4` scorer -> `[Q, N]` float32 (`fs-7hvx`).
+
+    Delegates `Q == 1` directly to `l5_r4_dense_score_metal` (zero `Q=1` regression) unless
+    `force_batched_q1=True` (used for testing small-buffer Metal paths).
+    """
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    spec = l5_r4_compand_spec(compand_mode)
+    if spec.dual_grid and not symmetric:
+        raise ValueError(f"l5_r4 dual-grid compand_mode={spec.mode!r} requires symmetric=True")
+    q_rot_2d = q_c_rot[None, :] if q_c_rot.ndim == 1 else q_c_rot
+    q_const_1d = q_const.reshape(-1)
+    n_q = int(q_const_1d.shape[0])
+    n_vecs = int(codes_u32.shape[0])
+    if n_q == 0 or n_vecs == 0:
+        return mx.zeros((n_q, n_vecs), dtype=mx.float32)  # guard: allow-fp32
+    if n_q == 1 and not force_batched_q1:
+        return l5_r4_dense_score_metal(
+            q_rot_2d[0:1],
+            q_const_1d[0:1],
+            codes_u32,
+            scale_bias_f16,
+            symmetric=symmetric,
+            compand_mode=spec.mode,
+        )[None, :]
+
+    dim = validate_v3_dim(int(q_rot_2d.shape[-1]))
+    pass_kerns, vecs_per_tg, tg_threads, _sram = _build_l5_r4_dense_qtiled_kernel(
+        dim, symmetric=symmetric, compand_mode=spec.mode
+    )
+    n_tg_x = (n_vecs + vecs_per_tg - 1) // vecs_per_tg
+    n_tg_y = (n_q + 3) // 4
+
+    if len(pass_kerns) == 1:
+        (scores,) = pass_kerns[0](  # guard: allow-fp32
+            inputs=[q_rot_2d, q_const_1d, codes_u32, scale_bias_f16],
+            output_shapes=[(n_q, n_vecs)],
+            output_dtypes=[mx.float32],
+            grid=(n_tg_x * tg_threads, n_tg_y, 1),
+            threadgroup=(tg_threads, 1, 1),
+        )
+        return scores
+
+    (partial,) = pass_kerns[0](  # guard: allow-fp32
+        inputs=[q_rot_2d, q_const_1d, codes_u32],
+        output_shapes=[(n_q, n_vecs)],
+        output_dtypes=[mx.float32],
+        grid=(n_tg_x * tg_threads, n_tg_y, 1),
+        threadgroup=(tg_threads, 1, 1),
+    )
+    for mid_k in pass_kerns[1:-1]:
+        (partial,) = mid_k(  # guard: allow-fp32
+            inputs=[q_rot_2d, q_const_1d, codes_u32, partial],
+            output_shapes=[(n_q, n_vecs)],
+            output_dtypes=[mx.float32],
+            grid=(n_tg_x * tg_threads, n_tg_y, 1),
+            threadgroup=(tg_threads, 1, 1),
+        )
+    (scores,) = pass_kerns[-1](  # guard: allow-fp32
+        inputs=[q_rot_2d, q_const_1d, codes_u32, scale_bias_f16, partial],
+        output_shapes=[(n_q, n_vecs)],
+        output_dtypes=[mx.float32],
+        grid=(n_tg_x * tg_threads, n_tg_y, 1),
+        threadgroup=(tg_threads, 1, 1),
+    )
+    return scores
+
+
 def _pad_q32_mx(mx: Any, arr: Any) -> tuple[Any, int]:
     q_toks = int(arr.shape[0])
     if q_toks <= 0 or q_toks > 32:
@@ -5809,27 +6219,12 @@ class CompressedVPackIndex:
                 bufs.get("scale_bias"),
             )
         if self.codec == "l5_r4":
-            q_n = int(q_const.shape[0])
-            if q_n == 1:
-                return l5_r4_dense_score_metal(
-                    q_rot[0:1],
-                    q_const[0:1],
-                    bufs["codes"],
-                    bufs["scale_bias"],
-                    compand_mode=self.l5_compand_mode,
-                )[None, :]
-            return mx.stack(
-                [
-                    l5_r4_dense_score_metal(
-                        q_rot[qi : qi + 1],
-                        q_const[qi : qi + 1],
-                        bufs["codes"],
-                        bufs["scale_bias"],
-                        compand_mode=self.l5_compand_mode,
-                    )
-                    for qi in range(q_n)
-                ],
-                axis=0,
+            return l5_r4_dense_batch_score_metal(
+                q_rot,
+                q_const,
+                bufs["codes"],
+                bufs["scale_bias"],
+                compand_mode=self.l5_compand_mode,
             )
         return e8_2b_dense_batch_score_metal(q_rot, q_const, bufs["codes"], bufs["scale_bias"])
 
@@ -6922,6 +7317,7 @@ __all__ = [
     "gw1b_score_dense_cpu",
     "l2_normalize_f32",
     "l5_r4_compand_spec",
+    "l5_r4_dense_batch_score_metal",
     "l5_r4_dense_score_metal",
     "l5_r4_score_dense_cpu",
     "l5_r4_shift_base",

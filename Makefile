@@ -86,6 +86,9 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_proud_oas_cpu.py \
 		packages/fast-decision-models/tests/test_oas_woodbury_router_cpu.py \
 		packages/fast-shared/tests/test_vpack_l5_compand_cpu.py \
+		packages/fast-shared/tests/test_vpack_l5_qtiled_cpu.py \
+		packages/fast-shared/tests/test_fs_fecx_cpu.py \
+		packages/fast-gpt-oss/tests/test_h1w7_nax_mxfp4_and_hydragen_cpu.py \
 		packages/fast-shared/tests/test_hutchinson_kkt_calibrator_cpu.py \
 		packages/fast-shared/tests/test_gptq_and_mixed_bit_calibrator_cpu.py \
 		packages/fast-shared/tests/test_moe_qmv_and_mixed_prefill_cpu.py \
