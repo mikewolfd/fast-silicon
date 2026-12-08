@@ -31,7 +31,13 @@ import warnings
 
 import numpy as np
 
-from .kernels import KernelSpec, build_kernels
+from .kernels import (
+    MOE_NAX_BM64_MIN_TOKENS,
+    MOE_NAX_MIN_TOKENS,
+    KernelSpec,
+    build_kernels,
+    max_nax_tiles,
+)
 from .tokenizer import FULL_VOCAB_SIZE, O200kVocabRemapper
 
 
@@ -609,6 +615,9 @@ class FastGptOssModel:
         self._is_m5_nax_moe = _detect_m5_nax_moe(mx)
         self._moe_hot_threshold = 8
         self._moe_tile_chunk_tokens = 256
+        self._moe_nax_min_tokens = MOE_NAX_MIN_TOKENS
+        self._moe_nax_bm64_min_tokens = MOE_NAX_BM64_MIN_TOKENS
+        self._nax_params_cache: dict[tuple[int, int], Any] = {}
         self._fast_all_quant = bool(
             self.emb_quant
             and self.lm_quant
@@ -894,7 +903,8 @@ class FastGptOssModel:
     def _ensure_kernels(self) -> dict[str, Any]:
         if self._kernels is None:
             self._kernels = build_kernels(
-                self.config.to_kernel_spec(moe_hot_threshold=self._moe_hot_threshold)
+                self.config.to_kernel_spec(moe_hot_threshold=self._moe_hot_threshold),
+                include_apple10_nax=bool(self._is_m5_nax_moe),
             )
         return self._kernels
 
@@ -1292,6 +1302,107 @@ class FastGptOssModel:
             dn_bias = dn_bias.astype(y.dtype)
         return self._nax_moe_combine_c(h_2d, y.reshape(-1, self.H), dn_bias, inv_i, scores_2d)
 
+    def _nax_params_u32(self, n_tok: int, bm: int) -> Any:
+        import mlx.core as mx
+
+        cache = getattr(self, "_nax_params_cache", None)
+        if cache is None:
+            cache = {}
+            self._nax_params_cache = cache
+        key = (int(n_tok), int(bm))
+        arr = cache.get(key)
+        if arr is None:
+            if len(cache) >= 128:
+                cache.clear()
+            arr = mx.array([int(n_tok), int(bm)], dtype=mx.uint32)
+            cache[key] = arr
+        return arr
+
+    def _can_use_nax_moe(self, n_tok: int) -> bool:
+        """Return True when Apple10 exact-`bfloat` `BK=64` `NAXTile` MoE kernels are compiled and profitable."""
+        if not getattr(self, "_is_m5_nax_moe", False):
+            return False
+        kernels = self._kernels
+        if kernels is None:
+            return False
+        min_tok = int(getattr(self, "_moe_nax_min_tokens", MOE_NAX_MIN_TOKENS))
+        if int(n_tok) < min_tok:
+            return False
+        if (
+            self.H % 64 != 0
+            or self.d_ff % 64 != 0
+            or not (1 <= self.num_local_experts <= 32)
+            or int(getattr(self, "num_experts_per_tok", 4)) != 4
+        ):
+            return False
+        bm64_min = int(getattr(self, "_moe_nax_bm64_min_tokens", MOE_NAX_BM64_MIN_TOKENS))
+        gu_key = "moe_gu_swiglu_nax_bm64_bn32" if int(n_tok) >= bm64_min else "moe_gu_swiglu_nax_bm32_bn16"
+        dn_key = "moe_dn_nax_bm64" if int(n_tok) >= bm64_min else "moe_dn_nax_bm32"
+        return (
+            "moe_build_nax_tiles" in kernels
+            and gu_key in kernels
+            and dn_key in kernels
+            and "moe_reduce4_resid_bf16" in kernels
+        )
+
+    def _moe_nax_tile(
+        self,
+        pn_2d: Any,
+        h_2d: Any,
+        inds_2d: Any,
+        scores_2d: Any,
+        ld: dict[str, Any],
+    ) -> Any:
+        """Apple10 exact-`bfloat` zero-`tg_x` padded-`Ws` `BK=64` `NAXTile` MXFP4 MoE residual update."""
+        import mlx.core as mx
+
+        n_tok = int(pn_2d.shape[0])
+        n_assign = n_tok * 4
+        bm64_min = int(getattr(self, "_moe_nax_bm64_min_tokens", MOE_NAX_BM64_MIN_TOKENS))
+        use_bm64 = n_tok >= bm64_min
+        bm = 64 if use_bm64 else 32
+        gu_key = "moe_gu_swiglu_nax_bm64_bn32" if use_bm64 else "moe_gu_swiglu_nax_bm32_bn16"
+        dn_key = "moe_dn_nax_bm64" if use_bm64 else "moe_dn_nax_bm32"
+        gu_bn_eff = 32 if use_bm64 else 16
+        gu_threads = 128 if use_bm64 else 64
+        max_t = max_nax_tiles(n_assign, self.num_local_experts, bm)
+        params = self._nax_params_u32(n_tok, bm)
+
+        x_bf16 = pn_2d if pn_2d.dtype == mx.bfloat16 else pn_2d.astype(mx.bfloat16)
+        h_bf16 = h_2d if h_2d.dtype == mx.bfloat16 else h_2d.astype(mx.bfloat16)
+        inds_u32 = inds_2d if inds_2d.dtype == mx.uint32 else inds_2d.astype(mx.uint32)
+        scores_f32 = scores_2d if scores_2d.dtype == mx.float32 else scores_2d.astype(mx.float32)
+
+        kernels = self.kernels
+        tok_idx, slot_idx, rweights, tile_meta, tile_cnt = kernels["moe_build_nax_tiles"](  # guard: allow-fp32
+            inputs=[inds_u32, scores_f32, params],
+            grid=(32, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(n_assign,), (n_assign,), (n_assign,), (max_t * 3,), (1,)],
+            output_dtypes=[mx.uint32, mx.uint32, mx.float32, mx.uint32, mx.uint32],
+        )
+        mid = kernels[gu_key](
+            inputs=[x_bf16, tok_idx, ld["gu_w"], ld["gu_s"], ld["gu_bias"], tile_meta, tile_cnt],
+            grid=(((self.d_ff + gu_bn_eff - 1) // gu_bn_eff) * gu_threads, max_t, 1),
+            threadgroup=(gu_threads, 1, 1),
+            output_shapes=[(n_assign, self.d_ff)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
+        y_slots = kernels[dn_key](  # guard: allow-fp32
+            inputs=[mid, slot_idx, rweights, ld["dn_w"], ld["dn_s"], ld["dn_bias"], tile_meta, tile_cnt],
+            grid=(((self.H + 63) // 64) * 128, max_t, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(n_tok, 4, self.H)],
+            output_dtypes=[mx.float32],
+        )[0]
+        return kernels["moe_reduce4_resid_bf16"](
+            inputs=[y_slots, h_bf16],
+            grid=(self.H // 4, n_tok, 1),
+            threadgroup=(16, 1, 1),
+            output_shapes=[(n_tok, self.H)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
+
     def _moe_forward(
         self,
         pn_2d: Any,
@@ -1300,12 +1411,15 @@ class FastGptOssModel:
         scores_2d: Any,
         ld: dict[str, Any],
     ) -> Any:
-        """Unified multi-token MoE residual update: Hot-MPP + Cold-QMV (`hot_threshold=8`) with NAX fallback."""
+        """Unified multi-token MoE residual update: Apple10 `NAXTile` (`M>=24`) + Apple9 `Hot-MPP/Cold-QMV`."""
         import mlx.core as mx
 
         n_tok = int(pn_2d.shape[0])
         if self._kernels is None:
             return self._moe_gather_qmm_nax(pn_2d, h_2d, inds_2d, scores_2d, ld)
+
+        if self._can_use_nax_moe(n_tok):
+            return self._moe_nax_tile(pn_2d, h_2d, inds_2d, scores_2d, ld)
 
         chunk = int(self._moe_tile_chunk_tokens)
         if n_tok <= chunk:
@@ -2096,13 +2210,22 @@ class FastGptOssModel:
                 if skip_lm_head and li == last_layer_idx:
                     break
                 if has_sys:
-                    o_sys, lse_sys = self.kernels["hydragen_p1_mma"](  # guard: allow-fp32
-                        inputs=[q, bc_l["k_sys"], bc_l["v_sys"], p_hyd_p1],
-                        grid=(((b_sz + 3) // 4) * 128, self.n_kv, 1),
-                        threadgroup=(128, 1, 1),
-                        output_shapes=[(b_sz, self.n_q, self.hd), (b_sz, self.n_q)],
-                        output_dtypes=[mx.float16, mx.float32],
-                    )
+                    if self._is_m5_nax_moe and "hydragen_p1_nax" in self.kernels:
+                        o_sys, lse_sys = self.kernels["hydragen_p1_nax"](  # guard: allow-fp32
+                            inputs=[q, bc_l["k_sys"], bc_l["v_sys"], p_hyd_p1],
+                            grid=(((b_sz + 7) // 8) * 128, self.n_kv, 1),
+                            threadgroup=(128, 1, 1),
+                            output_shapes=[(b_sz, self.n_q, self.hd), (b_sz, self.n_q)],
+                            output_dtypes=[mx.float16, mx.float32],
+                        )
+                    else:
+                        o_sys, lse_sys = self.kernels["hydragen_p1_mma"](  # guard: allow-fp32
+                            inputs=[q, bc_l["k_sys"], bc_l["v_sys"], p_hyd_p1],
+                            grid=(((b_sz + 3) // 4) * 128, self.n_kv, 1),
+                            threadgroup=(128, 1, 1),
+                            output_shapes=[(b_sz, self.n_q, self.hd), (b_sz, self.n_q)],
+                            output_dtypes=[mx.float16, mx.float32],
+                        )
                 else:
                     o_sys, lse_sys = self._empty_o_sys, self._empty_lse_sys
                 att = self.kernels["hydragen_p2_varlen"](
