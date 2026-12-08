@@ -1,0 +1,74 @@
+{
+  "mode": "unified_zero_float_pure_stdlib",
+  "python": "3.12.9",
+  "modules": {
+    "bw64_hardened_and_192bit_zero_mc": {
+      "script": "verify_64d_stdlib_hardened.py",
+      "pass": true,
+      "elapsed_ms": 8538,
+      "ast_audit": {
+        "float_literals": 0,
+        "float_calls": 0,
+        "true_divisions_in_ast": 7
+      },
+      "tail": "ALL 7/7 ZERO-FLOAT PURE-STDLIB CHECKS + 9/9 NEGATIVE CONTROLS PASSED in 8438 ms!"
+    },
+    "bw_tower_all_m_and_bw128": {
+      "script": "verify_bw_tower_stdlib.py",
+      "pass": true,
+      "elapsed_ms": 1058,
+      "ast_audit": {
+        "float_literals": 0,
+        "float_calls": 0,
+        "true_divisions_in_ast": 28
+      },
+      "tail": "ALL ZERO-FLOAT PURE-STDLIB CHECKS PASSED in 983 ms! Saved verify_bw_tower_stdlib_receipt.json"
+    },
+    "64d_zador_escape_bs64_ld_g6": {
+      "script": "verify_64d_zador_escape_stdlib.py",
+      "pass": true,
+      "elapsed_ms": 1075,
+      "ast_audit": {
+        "float_literals": 0,
+        "float_calls": 0,
+        "true_divisions_in_ast": 1
+      },
+      "tail": "[PASS] family_a_bplus_duality           (118 ms)"
+    },
+    "64d_delta6_schur_rigidity": {
+      "script": "verify_64d_delta6_stdlib.py",
+      "pass": true,
+      "elapsed_ms": 4804,
+      "ast_audit": {
+        "float_literals": 0,
+        "float_calls": 0,
+        "true_divisions_in_ast": 1
+      },
+      "tail": "ALL 5/5 ZERO-FLOAT PURE-STDLIB CHECKS PASSED in 4723 ms! Receipt saved to verify_64d_delta6_stdlib_receipt.json"
+    },
+    "bw64_modular_theta_series": {
+      "script": "track1_theta_check.py",
+      "pass": true,
+      "elapsed_ms": 45,
+      "ast_audit": {
+        "float_literals": 0,
+        "float_calls": 0,
+        "true_divisions_in_ast": 0
+      },
+      "tail": "q^ 8 (L norm 16): 639,806,808,009,600"
+    },
+    "64d_nondiag_and_ne64_modular": {
+      "script": "verify_fmp4_stdlib.py",
+      "pass": true,
+      "elapsed_ms": 4653,
+      "ast_audit": {
+        "float_literals": 0,
+        "float_calls": 0,
+        "true_divisions_in_ast": 0
+      },
+      "tail": "[PASS] ld_schur_and_r24_inertia     (4540 ms)"
+    }
+  },
+  "all_passed": true,
+  "total_ms": 20296
+}

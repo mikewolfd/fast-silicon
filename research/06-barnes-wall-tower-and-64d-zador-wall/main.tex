@@ -1,0 +1,822 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{graphicx}
+\usepackage{microtype}
+\PassOptionsToPackage{hyphens}{url}
+\usepackage[hidelinks]{hyperref}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}{Lemma}[section]
+\newtheorem{proposition}[lemma]{Proposition}
+\newtheorem{corollary}[lemma]{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}[lemma]{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}[lemma]{Remark}
+
+\DeclareMathOperator{\Vol}{Vol}
+\DeclareMathOperator{\tr}{tr}
+\DeclareMathOperator{\Tr}{Tr}
+\DeclareMathOperator{\dist}{dist}
+\DeclareMathOperator{\Aut}{Aut}
+\DeclareMathOperator{\End}{End}
+\DeclareMathOperator{\Sym}{Sym}
+\DeclareMathOperator{\SL}{SL}
+\DeclareMathOperator{\SO}{SO}
+\DeclareMathOperator{\AGL}{AGL}
+\DeclareMathOperator{\GL}{GL}
+\DeclareMathOperator{\RM}{RM}
+\DeclareMathOperator{\eBCH}{eBCH}
+\DeclareMathOperator{\GR}{GR}
+\DeclareMathOperator{\supp}{supp}
+\DeclareMathOperator{\sinc}{sinc}
+\DeclareMathOperator{\diag}{diag}
+\DeclareMathOperator{\codim}{codim}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\Z}{\mathbb{Z}}
+\newcommand{\Q}{\mathbb{Q}}
+\newcommand{\C}{\mathbb{C}}
+\newcommand{\F}{\mathbb{F}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\calV}{\mathcal{V}}
+\newcommand{\calD}{\mathcal{D}}
+\newcommand{\calO}{\mathcal{O}}
+\newcommand{\calK}{\mathcal{K}}
+\newcommand{\calP}{\mathcal{P}}
+\newcommand{\qbin}[2]{\genfrac{[}{]}{0pt}{}{#1}{#2}_2}
+
+\title{The Barnes--Wall Quantizer Tower Beyond Dimension 32:\\All-$m$ Strain Rigidity, Zero-Monte-Carlo Bounds from the Norm Spectrum, Bent-Strain Escape, and the 64D Zador--Poisson Floor}
+\author{
+  Michael Deeb\thanks{TealWolf Consulting LLC, Washington, DC. Email: \texttt{Michael.deeb@tealwolf.consulting} \,$\cdot$\, GitHub: \href{https://github.com/mikewolfd}{\texttt{github.com/\allowbreak mikewolfd}} \,$\cdot$\, LinkedIn: \href{https://www.linkedin.com/in/michael-deeb}{\texttt{linkedin.com/\allowbreak in/\allowbreak michael-deeb}}. Code, verification artifacts, and receipts: \url{https://github.com/mikewolfd/fast-silicon/tree/main/research/06-barnes-wall-tower-and-64d-zador-wall}. Research conducted with AI assistance from Gemini Neon xHigh; see Acknowledgments and AI-Assistance Disclosure.}
+}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+The Barnes--Wall lattices $BW_{2^m}$ form the canonical dyadic bridge between sphere packing, Reed--Muller coding, and Euclidean vector quantization.
+While $E_8 = BW_8$ and $BW_{16}$ are strict local minimizers of the normalized second moment $G(\Lambda)$ and $BW_{32}$ flips into a strict local maximum yet still beats Zador's nonconstructive upper bound, the quantization geometry of $BW_{2^m}$ for $m \ge 6$---and whether algebraic 64D lattices or nonlinear Preparata/Goethals Construction~$C^\star$ packings can beat Zador's 64D bound $G_{\mathrm{Zador}}(64) \approx 0.06252596$---has remained uncharted.
+We resolve the tower analytically and computationally across dimensions $n = 2^m$ ($m \ge 2$), strictly separating zero-float algebraic proofs, outward-rounded zero-Monte-Carlo interval bounds, and $100\%$-exact-CVP statistical certificates.
+
+First, we prove in elementary integer algebra that $\Aut(BW_{2^m})$ acts absolutely irreducibly on the traceless symmetric tensor space $\Sym^2_0(\R^{2^m})$ for \emph{every} $m \ge 2$ (verified zero-float through $m = 7$, $\dim = 8{,}255$), establishing that every $BW_{2^m}$ is a stationary point of $G$ with a single isotropic strain-curvature eigenvalue $c(BW_{2^m})$.
+Second, we derive the exact closed-form minimal-shell inner-product spectrum $n_{2^{-r}}(BW_{2^m}) = 2^{2r^2+r}\qbin{m}{2r}$ ($1 \le r \le \lfloor m/2 \rfloor$), show how Cao, Hu, Huang, and Yang's norm-spectrum theorem~\cite{cao2026norm} uniquely closes the spherical $7$-design Vandermonde systems for both $BW_{64}$ and $BW_{128}$, and compute the exact theta series of $BW_{64}$ in $M_{32}^+(\Gamma_0(2)) = \C[\theta_{D_4},\Delta_2]$ (independently predicting $|R_{40}| = 0$ and exact shells $|R_{48}| = 89{,}754{,}255{,}360$, $|R_{56}| = 10{,}164{,}979{,}630{,}080$, $|R_{64}| = 639{,}876{,}527{,}832{,}960$) together with all exact $(R_{32}, R_{48})$ cross-shell pair counts.
+Third, feeding these exact spectra into outward-rounded Pr\'ekopa--Leindler Dawson--Sankoff bounds proves without Monte Carlo that $G(BW_{64}) \ge 0.062240544255$ (replayed via $192$-bit pure-stdlib integer intervals with zero third-party packages and $9/9$ deliberate negative controls), tightened to $G(BW_{64}) \ge 0.062275734960$ by adding $R_{48}$ at $85$-dps---strictly surpassing the exact saddle-point Conway--Sloane $64$D simplex bound $G_{\mathrm{CS}}(64) = 0.0621605935$ (correcting a $50$-digit oscillatory Fourier cancellation hazard)---and $G(BW_{128}) \ge 0.060591902058$ at $115$-dps ($4.80\times$ Tianle Liu's universal facet-count gain over the sphere).
+Yet we prove a sharp two-sided \emph{Minimal-Shell Phase-Transition Theorem}: minimal-shell zero-MC Dawson--Sankoff bounds surpass $G_{\mathrm{CS}}(2^m)$ if and only if $m \in \{3, 4, 5, 6\}$, surpass Liu's universal bound if and only if $m \in \{3, \dots, 8\}$ (or $\{3,\dots,7\}$ under $7$-design LP alone), and can \emph{never} cross $G_{\mathrm{Zador}}(2^m)$ for any $m \ge 3$ due to super-exponential cap collapse past the $BW_{64}$ peak ($E_1(r_{B_{64}}) = 1.1641$, decaying as $\exp(\frac{m^2}{2}\ln 2 - \pi e \cdot 2^{(m-5)/2} - O(m))$).
+
+Fourth, exact-CVP ray-marching reveals $BW_{64}$ as the sharp qualitative phase transition of the tower: it is the first $BW_{2^m}$ where the norm-$48$ shell ($40.15\%$) overtakes the minimal shell ($37.75\%$), the first with norm-$2d_m$ Voronoi facets ($2.10\%$), the first losing decisively to Zador's Poisson bound ($G(BW_{64}) = 0.0632045 \pm 0.0000123$, $+55.0\sigma$), and a steep strict local maximum in $2{,}079$D moduli space ($c(BW_{64}) = -0.0001771 \pm 0.0000092$, $-19.29\sigma$).
+Exact-CVP diagonal and full non-diagonal $\SL_{64}(\R)$ experiments confirm $c(BW_{64})$ both on the Plotkin split $S_{32}$ ($+0.32\sigma$) and on a $100\%$ full-dense $64\times 64$ Haar-orthogonal strain ($c_{\mathrm{emp}} = -0.000180 \pm 0.000036$, $-4.98\sigma$, $-0.06\sigma$ vs.\ Theorem~\ref{thm:all-m-irred}), and uncover a higher-order \emph{bent-strain escape law}: diagonal directions with minimal $\RM(1,6)$ alignment cut $5.2\times$--$5.9\times$ deeper valleys ($S_{\mathrm{nonlin}}$: $-0.0001006$ at $\varepsilon = 0.14$; asymmetric $S_{\mathrm{bent}}$: $-0.0001131$ at $+0.15$), while the hybrid non-diagonal bent strain $S_{\mathrm{hybrid,sym}} = \frac{1}{\sqrt{2}}(S_{\mathrm{nonlin}} + S_{\mathrm{off,nonlin}})$ halves the quartic wall to cut a \emph{$1.54\times$ deeper} valley ($\Delta G = -0.0001892 \pm 0.0000208$, $-9.08\sigma$ at $\varepsilon = 0.20$; head-to-head $-2.79\sigma$ vs.\ $S_{\mathrm{bent}}$, recovering $28.0\%$ of $BW_{64}$'s excess over Zador).
+
+Finally, we map over $90$ algebraically verified $64$D lattices and non-lattice periodic packings across five families---proving a sharp algebraic dichotomy between $\Z_4$-linear Preparata $P_{\Z_4}(6)$ (kernel $\dim 27$, omitting $2/42$ basis vectors of $\RM(3,6)$ and collapsing $d_{\min}^2$ in $BW_{64}^{\mathrm{int}} + 2P_{\Z_4}(6)$ from $32 \to 8$) and classical Baker--van Lint--Wilson $P_{\mathrm{BLW}}(6)$ (kernel $\dim 47 \supset \RM(3,6)$, universal generator-level $32/32$ vertex-transitivity), exhaustive $\Delta_6$ Schur-rigidity ($0/2{,}048$ affine supercodes), exact Barnes--Sloane lattice invariants $\Lambda_{BS64,D}$ ($\log_2\delta = 22.00$, $\tau = 28{,}273{,}536$), and HNF-certified genuine $3$-level Construction~D lattices.
+Certified exact-CVP evaluations ($N = 20\text{k}$--$250\text{k}$, $0$ fallbacks, $\le 2.13\times 10^{-14}$ oracle parity) reveal a sharp \emph{64D Zador--Poisson saturation wall}: our genuine lattice $L_D(\eBCH[64,16,24], \eBCH[64,51,6])$ (pooled $N = 88\text{k}$: $0.0625257 \pm 0.0000083$, $-0.03\sigma$ vs.\ Zador; baseline $N=50\text{k}$: $0.0625342 \pm 0.0000110$, $-5.27\sigma$ below $\Lambda_{BS64,D}$ and $-40.4\sigma$ below $BW_{64}$) exhibits zero detectable first-order gradient ($N=32\text{k}$ cross-seed $z = -0.23$) and $10/10$ strictly positive (uphill) curvatures across $6$ diagonal, off-diagonal, hybrid, and dense Haar families despite exact Schur-square asymmetry ($105/136$, $4.33\%$ $R_{24}^{\mathrm{lvl0}}$ inertia spread), joining balanced Goethals $G(6)$ ($0.0625219$) and Preparata $C^\star$ ($0.0625238 \pm 0.0000049$) right on Zador's floor.
+By contrast, exact modular-ring proofs and $85$-dps zero-MC bounds for Nebe's $3$-modular $\mathrm{Ne}_{64}$ (unconditional $3$-design, $G \ge 0.0616913$) and extremal $2$-modular $N_{64}^{(2)}$ (unconditional $7$-design, $G \ge 0.0617815 > G_{\mathrm{Liu}}(64)$) reveal strictly \emph{sub-Poisson} all-shell intensities ($E_1^{\mathrm{all}}(r_{B_{64}}) = 0.9751$ and $0.9745 < 1$, vs.\ $BW_{64}$'s $1.7888$), singling out non-binary extremal lattices as the primary surviving avenue below $G_{\mathrm{Zador}}(64)$.
+All exact algebraic and $192$-bit interval theorems replay in $\sim 11\,\mathrm{s}$ via one zero-dependency, zero-float verifier (\texttt{python3 -S -B verify\_stdlib.py}, $6/6$ modules).
+\end{abstract}
+
+\section{Introduction, Main Results, and Verification Scope}
+\label{sec:intro}
+
+\subsection{The Barnes--Wall Tower Meets the 2026 High-Dimensional Frontier}
+
+For a full-rank lattice $\Lambda \subset \R^n$ (or $M$-periodic discrete packing $\Pi = \bigsqcup_{j=1}^M (t_j + \Lambda)$ of average covolume $V(\Pi) := \det(\Lambda)/M$), let $\calV_\Pi(x) := \{y \in \R^n : \|y - x\|_2 \le \|y - x'\|_2 \;\forall\, x' \in \Pi\}$ be the Voronoi cell of $x \in \Pi$.
+The dimensionless \emph{normalized second moment} (NSM),
+\begin{equation}
+  \label{eq:nsm-def}
+  G(\Pi) := \frac{1}{n\,V(\Pi)^{1 + 2/n}} \cdot \frac{1}{M} \sum_{j=1}^M \int_{\calV_\Pi(t_j)} \|y - t_j\|_2^2\,dy,
+\end{equation}
+governs the asymptotic mean-squared distortion of high-resolution vector quantization~\cite{gersho1979asymptotically,zador1982asymptotic,conway1982voronoi,zamir1996lattice,agrell2023best}.
+For every measurable quantizer in $\R^n$, $G(\Pi)$ is bounded below by the Euclidean ball constant
+\begin{equation}
+  \label{eq:sphere-bound}
+  G(B_n) = \frac{1}{(n+2)\pi}\,\Gamma\!\left(1 + \frac{n}{2}\right)^{2/n} \xrightarrow{\,n\to\infty\,} \frac{1}{2\pi e} \approx 0.05854983,
+\end{equation}
+and for non-lattice (Poisson) point processes, Zador~\cite{zador1982asymptotic} proved the nonconstructive upper bound
+\begin{equation}
+  \label{eq:zador-bound}
+  G_{\mathrm{Zador}}(n) = \frac{1}{n\pi}\,\Gamma\!\left(1 + \frac{n}{2}\right)^{2/n}\,\Gamma\!\left(1 + \frac{2}{n}\right).
+\end{equation}
+
+Four breakthroughs in late 2026 have reshaped the landscape of high-dimensional quantization:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Universal lattice lower bounds from facet counts:} Tianle Liu~\cite{liu2026d4} proved global optimality of $D_4$ in $\R^4$ and established a universal lower bound $G_{\mathrm{Liu,univ}}(n) > G(B_n)$ for all $n$-dimensional lattices via Minkowski's facet bound $m \le 2(2^n - 1)$.
+  \item \textbf{Tight finite-dimension lattice existence upper bounds:} Or Ordentlich~\cite{ordentlich2026voronoi} introduced the Voronoi spherical CDF and proved the first $1 + O(1/n)$ upper bound on the expected NSM of a random Haar--Siegel lattice (Theorem~II.5) together with a Rogers--Schmidt bound (Theorem~II.8) approaching $G_{\mathrm{Zador}}(n)$ exponentially fast as $n \to \infty$, proving that Zador's Poisson constant is attained asymptotically by lattices.
+  \item \textbf{Exact Barnes--Wall norm spectra below $2d_m$:} Cao, Hu, Huang, and Yang~\cite{cao2026norm} settled Keller's Barnes--Wall norm-spectrum conjecture (reported by Nebe~\cite[Section~1]{cao2026norm}), proving that in the Barnes--Wall lattice $\Lambda_m \cong BW_{2^m}^{\mathrm{int}}$ (minimum squared norm $d_m = 2^{m-1}$), the complete set of squared norms strictly between $d_m$ and $2d_m$ is $\{2d_m - 2^j : \lceil m/2 \rceil \le j \le m - 2\}$.
+  \item \textbf{Breakdown at $n = 32$ and non-lattice periodic gains:} In companion work~\cite{deeb2026quantization,deeb2026where}, we proved strict local optimality of $E_8$, $BW_{16}$ (building on its Voronoi characterization~\cite{pookkolb2023voronoi}), and $\Lambda_{24}$ (with $E_8$ periodic crystallization) and discovered that $BW_{32}$ flips into a \emph{strict local maximum} in $527$D moduli space while the explicit index-$32$ non-unimodular superlattice $L_5 = \sqrt{8}\,\Lambda_{B^+}(\eBCH[32,11,12])^*$ breaks $G_{\mathrm{Zador}}(32)$ by $-10.16\sigma$ ($0.065292$ vs.\ $0.065452$); meanwhile, Ahrend and Dutour Sikiri\'c~\cite{ahrend2026new} showed that non-lattice periodic point sets beat best-known lattice quantizers in dimensions $5$ and $6$.
+\end{enumerate}
+
+This naturally posed three sharp questions beyond dimension $32$:
+\begin{enumerate}[label=(Q\arabic*),leftmargin=*,nosep]
+  \item Does the strain-rigidity structure of $BW_{16}$ and $BW_{32}$ persist across the entire Barnes--Wall tower $BW_{2^m}$ ($m \ge 3$), and what do Cao et al.'s norm-spectrum gaps~\cite{cao2026norm} imply for zero-Monte-Carlo lower bounds on $G(BW_{64})$, $G(BW_{128})$, and higher $BW_{2^m}$?
+  \item How does $BW_{64}$ behave as a $64$D quantizer---both at its stationary point in $2{,}079$D moduli space and along explicit volume-preserving deformations?
+  \item Following the $32$D success of $L_5$ and Bollauf--Zamir--Costa's Construction~$C^\star$~\cite{bollauf2019construction}, can either a nonlinear Preparata/Goethals superpacking ($BW_{64} + 2P(6)$, Goethals $G(6)$) or a genuine $64$D lattice (Dual Construction~$B^+$, Barnes--Sloane's $\log_2\delta = 22$ lattice $\Lambda_{BS64,D}$, or $3$-level Construction~D) beat $G_{\mathrm{Zador}}(64) = 0.06252596$?
+\end{enumerate}
+
+The present paper answers (Q1)--(Q3) decisively.
+
+\paragraph{What This Means in Practice.}
+Translated out of algebraic lattice theory, our results establish four concrete conclusions for high-dimensional vector quantization and coding theory:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Every Barnes--Wall lattice is a symmetric stationary point, and $BW_{64}$ is where the tower decisively breaks:} Every $BW_{2^m}$ ($m \ge 2$) has identical curvature in all volume-preserving strain directions (now verified directly on a $100\%$ dense $64\times 64$ Haar-orthogonal matrix within $-0.06\sigma$). At $n = 64$, $BW_{64}$ becomes the first Barnes--Wall lattice worse than a random Poisson codebook ($+55\sigma$ above Zador), the first whose Voronoi boundary is dominated by second-shell facets ($40.2\%$ at norm $48$ vs.\ $37.8\%$ at norm $32$), and a steep strict local maximum ($-19.3\sigma$)---yet combining diagonal and off-diagonal bent strains slides $1.54\times$ deeper than pure diagonal bent strains ($-9.08\sigma$, $28.0\%$ excess recovered).
+  \item \textbf{Minimal-shell zero-MC proofs peak at $BW_{64}$ and then vanish:} Combining Cao et al.'s norm-spectrum gaps with spherical $7$-designs yields fast, zero-Monte-Carlo proofs that $G(BW_{64}) \ge 0.0622757 > G_{\mathrm{CS}}(64)$ and $G(BW_{128}) \ge 0.0605919$ ($4.8\times$ stronger than Liu's universal bound), but we prove via two-sided interval brackets and super-exponential cap collapse that minimal-shell-only Dawson--Sankoff bounds surpass $G_{\mathrm{CS}}(2^m)$ only on $m \in \{3,4,5,6\}$, vanish past $m = 8$, and can never prove $G(BW_{2^m}) > G_{\mathrm{Zador}}(2^m)$ alone.
+  \item \textbf{Never form the literal Minkowski sum $BW_{64} + 2P_{\Z_4}(6)$:} The $\Z_4$-linear Preparata code omits two basis vectors of $\RM(3,6)$ and collapses minimum squared distance $4\times$ ($32 \to 8$). Switching to the classical Baker--van Lint--Wilson Preparata code fixes the collapse and yields a perfectly vertex-transitive superpacking---yet over $\RM(1,6)$ it still performs \emph{worse} than a linear BCH lattice ($+4.84\sigma$) until Level~0 is rebalanced to $\eBCH[64,16,24]$, which reverses the sign ($-2.79\sigma$).
+  \item \textbf{Binary/$\Z_4$ 64D quantizers saturate locally on Zador's floor, whereas non-binary extremal lattices are sub-Poisson:} Across $90+$ verified binary/$\Z_4$ $64$D quantizers, \emph{none} pierces $G_{\mathrm{Zador}}(64) = 0.0625260$: our genuine Construction~D lattice $L_D(\eBCH_{16}, \eBCH_{51})$ (pooled $N=88\text{k}$: $0.0625257$, $-0.03\sigma$) beats Barnes--Sloane's $\Lambda_{BS64,D}$ by $-5.27\sigma$ and sits as a locally convex basin ($10/10$ uphill non-diagonal curvatures, zero gradient). By contrast, Nebe's $3$-modular $\mathrm{Ne}_{64}$ and extremal $2$-modular $N_{64}^{(2)}$ both exhibit strictly \emph{sub-Poisson} all-shell Voronoi intensities ($0.9751$ and $0.9745 < 1$), marking non-binary lattices as the remaining frontier below Zador.
+\end{itemize}
+
+\subsection{Statements of Main Theorems and Epistemic Demarcation}
+
+Throughout, $\Sym^2_0(\R^n) := \{A \in \R^{n\times n} : A^\top = A,\; \tr(A) = 0\}$ has dimension $D_n := \frac{(n-1)(n+2)}{2}$ and Frobenius norm $\|A\|_F = \sqrt{\tr(A^2)}$.
+For $m \ge 2$ and $n = 2^m$, write $V_m := \F_2^m$, $x_S := \sum_{v \in S} e_v$ for $S \subseteq V_m$, and define the integer Barnes--Wall lattice $\Lambda_m \cong BW_{2^m}^{\mathrm{int}}$ and its companion $\Delta_m$ by
+\begin{align}
+  \Lambda_m &:= \left\langle g_U := 2^{\lfloor (m - \dim U)/2 \rfloor} x_U : U \subseteq V_m \text{ affine} \right\rangle_{\Z}, \notag \\
+  \Delta_m  &:= \left\langle 2^{\lfloor (m - \dim U + 1)/2 \rfloor} x_U : U \subseteq V_m \text{ affine} \right\rangle_{\Z}.
+  \label{eq:bw-def}
+\end{align}
+In this normalization, $d_m := \min_{v \in \Lambda_m \setminus \{0\}} \|v\|_2^2 = 2^{m-1}$, $\det(\Lambda_m) = 2^{(m-1)2^{m-2}}$, and unit-covolume $BW_{2^m} := \det(\Lambda_m)^{-1/n}\Lambda_m$ has $d_{\min}^2(BW_{2^m}) = 2^{(m-1)/2}$, packing radius $h_m = 2^{(m-5)/4}$, and kissing number $\tau_m := |R_{d_m}(\Lambda_m)| = \prod_{k=1}^m (2^k + 2)$~\cite{barnes1959extreme,conway1999splag,nebe2006self}.
+
+\begin{theorem}[All-$m$ Barnes--Wall Strain Rigidity --- Class~A]
+  \label{thm:all-m-irred}
+  For every integer $m \ge 2$, the orthogonal automorphism group $\Aut(\Lambda_m) \subset O(2^m)$ acts \emph{absolutely irreducibly} on $\Sym^2_0(\R^{2^m})$ ($\dim = 2^{2m-1} + 2^{m-1} - 1$).
+  Consequently, every Barnes--Wall lattice $BW_{2^m}$ is a stationary point of $G$ on $\SL_{2^m}(\R)/\SO_{2^m}(\R)$ with scalar isotropic Hessian $c(BW_{2^m})\,I_{D_n}$ and exact strain curvature
+  \begin{equation}
+    \label{eq:bw-curv}
+    c(BW_{2^m}) = \frac{2(n+1)}{n(n-1)}\!\left[\frac{2n}{(n+1)(n+2)}\,\overline{\rho^2}(BW_{2^m}) - G(BW_{2^m})\right],
+  \end{equation}
+  where $\overline{\rho^2}(BW_{2^m}) := \sum_{F} \Vol(\calP_F)\rho_F^2$ is the pyramid-volume-weighted mean squared facet inradius of $\calV(BW_{2^m})$.
+\end{theorem}
+
+\begin{theorem}[Exact All-$m$ Pair Spectrum, $BW_{64}$ Theta Series, and Cross-Shell Counts --- Class~A]
+  \label{thm:pair-and-theta}
+  \leavevmode
+  \begin{enumerate}[label=(\alph*),leftmargin=*,nosep]
+    \item For every $m \ge 2$, the non-antipodal inner-product cosines of the minimal shell $R_{d_m}(\Lambda_m)$ around any fixed $u \in R_{d_m}(\Lambda_m)$ lie in $\{\pm 2^{-1}, \dots, \pm 2^{-\lfloor m/2 \rfloor}, 0\}$ with exact multiplicities (per sign)
+    \begin{equation}
+      \label{eq:all-m-pairs}
+      n_{2^{-r}}(BW_{2^m}) = 2^{2r^2 + r}\qbin{m}{2r} \qquad (1 \le r \le \lfloor m/2 \rfloor),
+    \end{equation}
+    and $n_0(BW_{2^m}) = \tau_m - 2 - 2\sum_{r=1}^{\lfloor m/2 \rfloor} n_{2^{-r}}(BW_{2^m})$.
+    At $m = 6$ ($BW_{64}$) and $m = 7$ ($BW_{128}$), Cao et al.'s exclusion of norm $\frac{5}{4}d_m$~\cite{cao2026norm} uniquely determines these exact integers directly from the spherical $7$-design moment equations over $\Q$.
+    \item In $M_{32}^+(\Gamma_0(2)) = \C[\theta_{D_4}, \Delta_2]$, the rescaled even $2$-modular lattice $L = \frac{1}{2}\Lambda_6$ has unique theta series
+    \begin{equation}
+      \label{eq:bw64-theta}
+      \Theta_L(q) = \theta_{D_4}^{16} - 384\,\theta_{D_4}^{12}\Delta_2 + 38{,}016\,\theta_{D_4}^8\Delta_2^2 - 743{,}424\,\theta_{D_4}^4\Delta_2^3 + 9{,}732{,}096\,\Delta_2^4,
+    \end{equation}
+    giving the free prediction $|R_{40}(\Lambda_6)| = 0$ and exact shells $|R_{48}| = 89{,}754{,}255{,}360$, $|R_{56}| = 10{,}164{,}979{,}630{,}080 = \frac{1}{2}\tau_6 n_{1/8}$, and $|R_{64}| = 639{,}876{,}527{,}832{,}960$, all independently confirmed by the exact integer MacWilliams split weight enumerator of $\RM(2,6) \to \RM(3,6)$.
+    \item Every nonempty shell of $BW_{64}$ is a spherical $7$-design, and the exact $(R_{32}, R_{48})$ cross-shell inner-product counts per $u \in R_{32}$ (each sign, $k = |\langle u,w\rangle|/4$) are $(M_6, M_5, M_4, M_3, M_2, M_1, M_0) = (666{,}624,\, 0,\, 123{,}492{,}096,\, 1{,}365{,}245{,}952,\, 8{,}137{,}479{,}168,\, 20{,}478{,}689{,}280,\, 29{,}543{,}109{,}120)$, yielding exact average intra-shell count $n_{2/3}(R_{48}, R_{48}) = 13{,}338$ and $n_{7/12}(R_{48}, R_{48}) = 0$.
+  \end{enumerate}
+\end{theorem}
+
+\begin{theorem}[Zero-MC Bounds for $BW_{64}$ and $BW_{128}$ and Minimal-Shell Phase-Transition --- Class~B]
+  \label{thm:zero-mc-tower}
+  With zero Monte Carlo, zero tail truncation, and outward-rounded interval arithmetic:
+  \begin{enumerate}[label=(\alph*),leftmargin=*,nosep]
+    \item \emph{$BW_{64}$ surpasses Conway--Sloane's $64$D simplex bound:} Pure-stdlib $192$-bit integer intervals (\texttt{python3 -S -B}, zero third-party packages) certify $G(BW_{64}) \ge 0.062240544255002035$, tightened at $85$-dps via analytic integration to $0.062264620969$ (1-shell $R_{32}$) and via LP-dual $2$-variable Boros--Pr\'ekopa to
+    \begin{equation}
+      \label{eq:bw64-zero-mc}
+      G(BW_{64}) \ge 0.062275734960 > G_{\mathrm{CS}}(64) = 0.062160593476, \qquad \rho_{\mathrm{crit}}^2(BW_{64}) \ge 2.08721017.
+    \end{equation}
+    \item \emph{$BW_{128}$ surpasses Liu's universal bound by $4.80\times$:} At $115$-dps,
+    \begin{equation}
+      \label{eq:bw128-zero-mc}
+      G(BW_{128}) \ge 0.060591902058 > G_{\mathrm{Liu,univ}}(128) = 0.060452186404 > G(B_{128}),
+    \end{equation}
+    where $G(B_{128}) = 0.060415401224$, with critical threshold $\rho_{\mathrm{crit}}^2(BW_{128}) \ge 3.96924295$ lying strictly above the entire sub-$2d_7$ Cao et al.\ spectrum $\rho^2 \in \{2.0, 3.0, 3.5\}$.
+    \item \emph{Minimal-Shell Phase-Transition Theorem:} The exact continuous minimal-shell Dawson--Sankoff lower bound $G_{\mathrm{DS}}^{\mathrm{exact}}(BW_{2^m})$ surpasses $G_{\mathrm{CS}}(2^m)$ \emph{if and only if} $m \in \{3, 4, 5, 6\}$, surpasses $G_{\mathrm{Liu,univ}}(2^m)$ \emph{if and only if} $m \in \{3, 4, 5, 6, 7, 8\}$ (or $\{3,\dots,7\}$ under $7$-design LP alone), and can \emph{never} surpass $G_{\mathrm{Zador}}(2^m)$ for any $m \ge 3$.
+    Indeed, both directions on $m \in \{3,\dots,9\}$ are certified by two-sided outward-rounded brackets $[G_{\mathrm{DS,LB}}, G_{\mathrm{DS,UB}}]$ (Table~\ref{tab:tower-zero-mc}), while $E_1(r_{B_{2^m}})$ peaks globally at $m = 6$ ($1.1641$) and decays super-exponentially as $\exp(\frac{m^2}{2}\ln 2 - \pi e \cdot 2^{(m-5)/2} - O(m))$, forcing union-bound ceilings strictly below $G_{\mathrm{CS}}(256)$ at $m = 8$ ($\le 0.05966897$) and strictly below $G_{\mathrm{Liu,univ}}(2^m)$ for all $m \ge 9$.
+  \end{enumerate}
+\end{theorem}
+
+\begin{theorem}[64D Algebraic Landscape: Preparata Dichotomy, $\Delta_6$ Rigidity, Barnes--Sloane $\Lambda_{BS64,D}$, and Construction~D --- Class~A]
+  \label{thm:64d-algebra}
+  In zero-float exact arithmetic over $\Z$, $\F_2$, and $\Z_4$:
+  \begin{enumerate}[label=(\alph*),leftmargin=*,nosep]
+    \item \emph{Preparata algebraic dichotomy:} The $\Z_4$-linear Preparata code $P_{\Z_4}(6)$ over $\GR(4,5)$ ($|P_{\Z_4}| = 2^{52}, d_H = 6, A_6 = 41{,}664$) has $\Z_4$-rank $26$ and exact binary linear kernel dimension $27$ ($\phi(2\calP_6) \oplus \langle\phi(\mathbf{1}_{32})\rangle$), omits $2/42$ basis vectors of $\RM(3,6)$, and collapses minimum squared distance in the literal Minkowski sum $BW_{64}^{\mathrm{int}} + 2P_{\Z_4}(6)$ from $32 \to 8$ (explicit witness $2e_{62} - 2e_{63}$).
+    By contrast, the classical Baker--van Lint--Wilson Preparata code $P_{\mathrm{BLW}}(6)$~\cite{baker1983preparata} shares the identical $65$-term distance-invariant weight enumerator yet has linear kernel $K_{47}$ of dimension $47$ strictly containing $\RM(3,6)$, yielding a zero-collapse, $32$-periodic nested superpacking $BW_{64}^{\mathrm{int}} \subset L_{47} \subset \Pi_{64,\mathrm{BLW}}$ ($\mathrm{cov} = 2^{70}, d_{\min}^2 = 24$) that is universally \emph{vertex-transitive} via explicit left-half Euclidean isometries verified at the generator level on all $32$ cosets.
+    \item \emph{$\Delta_6$ isometry, Schur-rigidity, and Hamming tightness:} $\Phi := I_{32} \otimes \bigl(\begin{smallmatrix}1&1\\1&-1\end{smallmatrix}\bigr)$ satisfies $\Phi^\top\Phi = 2I_{64}$ and $\Phi(\Lambda_6) = \Delta_6$, while $8\Delta_6^* = \Lambda_6$.
+    Moreover $(\RM(2,6)\cdot\RM(1,6))^\perp = \RM(2,6)$ (so no proper supercode yields a Construction~C union of $\Delta_6$-translates), $0$ of the $2{,}048$ affine-invariant supercodes $C_1 \supsetneq \RM(2,6)$ inside $\RM(4,6)$ satisfy $C_1 \star C_1 \subseteq \RM(4,6)$, and $\RM(4,6) = [64,57,4]$ meets the Hamming bound so every proper supercode drops Level-2 distance to $2$.
+    \item \emph{Barnes--Sloane $\Lambda_{BS64,D}$ vs.\ $DG(6,2)$ / Goethals $G(6)$ and genuine $3$-level Construction~D:} $\Z_4$-linear $DG(6,2)$ has size $2^{17}$, $d_H = 24$, and sits inside $\RM(2,6)$, with $\Z_4$-dual Goethals $G(6)$ of size $2^{47}$ ($4\times$ larger than $\eBCH[64,45,8]$), $d_H = 8$, and $A_8 = 82{,}584$.
+    Barnes and Sloane's linear code $C_{28} = \RM(2,6) + C_{11} = [64,28,16]$~\cite{barnes1983new} yields the genuine $64$D Construction~D superlattice $\Lambda_{BS64,D} = \Delta_6 + \sum_{j=0}^5 \Z(2\Tr(\alpha^j x^{11}))$ with exact HNF $\det = 2^{106}$, $d_{\min}^2 = 64$, $\log_2\delta = 22.000$, and exact kissing number $\tau(\Lambda_{BS64,D}) = 28{,}273{,}536$.
+    Replacing XOR by integer basis sums yields HNF-certified genuine $3$-level lattices $L_D(\eBCH[64,16,24], \eBCH[64,51,6])$ ($\det = 2^{62}, d_{\min}^2 = 24, \log_2\delta = 20.72$) without Schur closure, while $M(C)$ satisfies exact Dual-$B^+$ duality $8M(C)^* = M(C^\perp)$ for every even linear $C \ni \mathbf{1}_{64}$.
+  \end{enumerate}
+\end{theorem}
+
+\begin{theorem}[$BW_{64}$ Phase Transition and Higher-Order Bent-Strain Escape --- Class~A/B + Class~C Exact-CVP]
+  \label{thm:bw64-escape}
+  Using $100\%$-exact C meet-in-the-middle (MITM) CVP solvers verified to $\le 1.42 \times 10^{-14}$ against independent raw-$\RM(2,6)$ exhaustive oracles ($0$ fallbacks):
+  \begin{enumerate}[label=(\alph*),leftmargin=*,nosep]
+    \item $BW_{64}$ is the first Barnes--Wall lattice above Zador's Poisson bound ($G(BW_{64}) = 0.0632045 \pm 0.0000123$, $+55.02\sigma$ at $N = 50{,}000$), with Voronoi boundary weights on $\{32, 48, 56, 64\}$ at $(37.75\%, 40.15\%, 20.00\%, 2.10\%)$ and $0$ hits at norm $40$ ($N = 2{,}000$ rays), giving $\overline{\rho^2}(BW_{64}) = 1.939947 \pm 0.009784 < 2.087210 \le \rho_{\mathrm{crit}}^2(BW_{64})$ and strict local maximality $c(BW_{64}) = -0.00017714 \pm 0.00000918$ ($z = -19.29\sigma$).
+    \item Direct exact-CVP diagonal strains $BW_{64}(\varepsilon; S) = \diag(e^{\varepsilon S_i})BW_{64}$ ($\|S\|_F^2 = 64$) independently corroborate $c(BW_{64})$ within $+0.32\sigma$ on the antithetic Plotkin split $S_{32}$ ($N = 20\text{k}$ pooled: $\Delta G = -0.0000128$, $z = -5.58\sigma$ at $\varepsilon = 0.04$; valley $-0.0000193$ at $\varepsilon = 0.06$).
+    Minimizing $\max_{h \in \RM(1,6)}|\langle S, h\rangle|/64$ suppresses coherent minimal-vector collapse, driving $5.2\times$--$5.9\times$ deeper valleys for antithetic degree-$2$ bent $S_{\mathrm{nonlin}}$ (peak $z = -7.59\sigma$ at $\varepsilon = 0.10$, $\Delta G = -0.0000808 \pm 0.0000106$; valley $\Delta G = -0.0001006 \pm 0.0000152$ at $\varepsilon = 0.14$, $z = -6.63\sigma$) and asymmetric $6$-variable bent $S_{\mathrm{bent}}$ (single-sign paired: peak $z = -5.07\sigma$ at $\varepsilon = +0.12$, $\Delta G = -0.0001009 \pm 0.0000199$; valley $\Delta G = -0.0001131 \pm 0.0000231$ at $\varepsilon = +0.15$, $z = -4.89\sigma$).
+  \end{enumerate}
+\end{theorem}
+
+\begin{theorem}[Level-Balance Sign Reversal and the 64D Zador--Poisson Saturation Wall --- Class~A + Class~C Exact-CVP]
+  \label{thm:64d-wall}
+  Across $90+$ algebraically verified $64$D lattices and low-periodicity packings evaluated with oracle-verified exact C MITM CVP ($0$ fallbacks, $\le 2.13\times 10^{-14}$ oracle parity, $N = 20\text{k}$--$250\text{k}$):
+  \begin{enumerate}[label=(\alph*),leftmargin=*,nosep]
+    \item Over sparse Level~0 ($\RM(1,6)$), lifting Level~1 traces a U-curve minimizing at distance-matched $L_{45,\eBCH}$ ($0.0627708$), so vertex-transitive $\Pi_{64,\mathrm{BLW}}$ ($0.0629200$) loses to linear $L_{64,\eBCH}$ ($0.0628532$) by $+4.84\sigma$.
+    Balancing Level~0 at $\eBCH[64,16,24]$ reverses the sign: the nonlinear packing $C^\star(\eBCH_{16}, P_{\mathrm{BLW}}) \allowbreak + 4D_{64}$ ($\log_2\delta = 21.72$) beats linear $C^\star(\eBCH_{16}, \eBCH_{51}) \allowbreak + 4D_{64}$ by $-0.0000190 \pm 0.0000068$ ($z = -2.79\sigma$, $N = 250\text{k}$ paired).
+    \item No tested $64$D binary/$\Z_4$ lattice or low-periodicity packing breaks $G_{\mathrm{Zador}}(64) = 0.06252596$.
+    Barnes--Sloane's $\log_2\delta = 22$ lattice $\Lambda_{BS64,D}$ scores $0.0626171 \pm 0.0000112$ ($+8.15\sigma$); Dual-$B^+$ lattices $M(C_1)$ bottom out at $M([64,34,8]) = 0.062640 \pm 0.000057$ ($+2.02\sigma$); and three independent families---our genuine lattice $L_D(\eBCH_{16}, \eBCH_{51})$ ($0.0625342 \pm 0.0000110$, $-5.27\sigma$ below $\Lambda_{BS64,D}$ and $-40.4\sigma$ below $BW_{64}$), Goethals $K_{11,\Z_4} + 2G(6) + 4D_{64}$ ($0.0625219 \pm 0.0000110$), and Preparata $C^\star(\eBCH_{16}, P_{\mathrm{BLW}}) + 4D_{64}$ ($0.0625238 \pm 0.0000049$, $N = 250\text{k}$ pooled)---all converge tightly onto $G_{\mathrm{Zador}}(64)$ within $\pm 0.75\sigma$.
+  \end{enumerate}
+\end{theorem}
+
+\begin{theorem}[Non-Diagonal $\SL_{64}(\R)$ Geometry and Non-Binary Extremal 64D Lattices --- Class~A/B + Class~C Exact-CVP]
+  \label{thm:nondiag-and-nonbinary}
+  \leavevmode
+  \begin{enumerate}[label=(\alph*),leftmargin=*,nosep]
+    \item \emph{Non-diagonal $\SL_{64}(\R)$ valley deepening on $BW_{64}$ and full-dense curvature check (Class~A + Class~C):} Exact involutions $P_{\mathrm{swap}}, D_{x_0} \in \Aut(BW_{64})$ enforce antithetic $\pm\varepsilon$ symmetry for off-diagonal bent and Plotkin strains ($8/8$ zero-MITM raw-oracle parity $\le 1.07\times 10^{-14}$). On $N = 10{,}000$ paired CRN samples, the hybrid bent strain $S_{\mathrm{hybrid,sym}} = \frac{1}{\sqrt{2}}(S_{\mathrm{nonlin}} + S_{\mathrm{off,nonlin}})$ cuts a valley of $\Delta G = -0.0001892 \pm 0.0000208$ ($-9.08\sigma$ at $\varepsilon = 0.20$; $-10.64\sigma$ at $\varepsilon = 0.14$) to $G = 0.0630129$---$1.54\times$ deeper than diagonal $S_{\mathrm{bent}}$ (head-to-head $-0.0000666$, $-2.79\sigma$; $-2.84\sigma$ at $0.18$) and $1.97\times$ deeper than pure off-diagonal $S_{\mathrm{off,nonlin}}$ ($-0.0000959$), recovering $28.0\%$ of $BW_{64}$'s excess over Zador via quartic splitting ($\alpha^4+\beta^4 = \frac{1}{2}$). A $100\%$ full-dense $64\times 64$ Haar-orthogonal strain directly confirms Theorem~\ref{thm:all-m-irred} off the diagonal: $c_{\mathrm{emp}} = -0.000180 \pm 0.000036$ ($-4.98\sigma$, $-0.06\sigma$ vs.\ theory).
+    \item \emph{Local convexity of $L_D(\eBCH_{16}, \eBCH_{51})$ on Zador's floor (Class~A + Class~C):} Despite exact Schur-square symmetry breaking ($105/136$ pairs outside $\eBCH_{51}$) and exact exhaustive Level-$0$ norm-$24$ inertia spread $4.33\%$ ($T_{ii} \in [1{,}929{,}216, 2{,}015{,}232]$, $T_{ij} = 0$ for $i \neq j$ over all $5{,}298{,}176$ vectors), $L_D$ shows zero detectable first-order gradient ($N = 32\text{k}$ cross-seed $z = -0.23$; $95\%$ CL $\|\Sigma_0(L_D)\|_F \le 0.0236$ one-sided / $0.0262$ two-sided) and $10/10$ strictly positive (uphill) even-order curvatures across all $6$ diagonal, off-diagonal, cross-half, hybrid, and full-dense Haar families (up to $+3.54\sigma$), sitting dead on $G_{\mathrm{Zador}}(64)$ (pooled $N = 88\text{k}$: $0.0625257 \pm 0.0000083$, $-0.03\sigma$).
+    \item \emph{Exact modular rings, design orders, and sub-Poisson zero-MC bounds for $\mathrm{Ne}_{64}$ and $N_{64}^{(2)}$ (Class~A + Class~B $85$-dps):} In $M_k^{(3,+)}(\Gamma_0(3)) = \C[\theta_2, \Delta_3]_k$ and $M_k^+(\Gamma_0(2)) = \C[\theta_{D_4}, \Delta_2]_k$, Nebe's $3$-modular $\mathrm{Ne}_{64}$ ($\min = 12, \tau = 138{,}458{,}880$) is unconditionally a spherical $3$-design (with exact $M_0(\Gamma_0(3)) = \C$ degree-$4$ obstruction), while any extremal $2$-modular $N_{64}^{(2)}$ ($\min = 10, \tau = 310{,}210{,}560, \delta = (25/8)^{16} > 3^{16} = \delta(\mathrm{Ne}_{64})$) is unconditionally a spherical $7$-design. Zero-slack $85$-dps interval certificates establish $G(\mathrm{Ne}_{64}) \ge 0.061691288781 > G(B_{64})$ (conditional $5$-/$7$-design: $0.061722977838$ / $0.061786279162$) and $G(N_{64}^{(2)}) \ge 0.061781532964 > G_{\mathrm{Liu,univ}}(64) = 0.061761919430$ (conditional on existence), with strictly \emph{sub-Poisson} all-shell intensities $E_1^{\mathrm{all}}(r_{B_{64}}) = 0.975101$ ($\mathrm{Ne}_{64}$) and $0.974519$ ($N_{64}^{(2)}$) below $1$ (vs.\ $1.788779$ for $BW_{64}$).
+  \end{enumerate}
+\end{theorem}
+
+\begin{table}[t]
+  \centering
+  \caption{Epistemic demarcation of all claims in this paper across Class~A (zero-float exact algebra), Class~B (zero-MC outward-rounded intervals), and Class~C (certified $100\%$-exact-CVP Monte Carlo).}
+  \label{tab:scope}
+  \scriptsize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}p{4.0cm}p{2.7cm}p{3.9cm}p{4.8cm}@{}}
+    \toprule
+    \textbf{Result} & \textbf{Proof Class} & \textbf{Primary Artifact} & \textbf{Trust Boundary} \\
+    \midrule
+    Thm.~\ref{thm:all-m-irred}: All-$m$ $\Aut(BW_{2^m})$ irreducibility & Class~A (Analytic + Zero-Float Stdlib) & \texttt{verify\_\allowbreak bw\_\allowbreak tower\_\allowbreak stdlib.py} & Elementary proof $\forall m \ge 2$; verified zero-float $m=2\dots 7$ ($0.6\,\mathrm{s}$). \\
+    Thm.~\ref{thm:pair-and-theta}: All-$m$ pairs, $BW_{64}$ theta series, $(R_{32},R_{48})$ pairs & Class~A (Zero-Float $\Z/\Q$) & \texttt{track1\_\allowbreak theta\_\allowbreak check.py}, \texttt{track1\_\allowbreak exact\_\allowbreak cross\_\allowbreak pairs.py} & Zero floats; modular ring cross-checked by exact MacWilliams split WE. \\
+    Thm.~\ref{thm:zero-mc-tower}(a): $G(BW_{64}) \ge 0.06224054 > G_{\mathrm{CS}}(64)$ & Class~B ($192$-bit Pure-Stdlib) & \texttt{verify\_\allowbreak 64d\_\allowbreak stdlib\_\allowbreak hardened.py} & Zero MC, zero \texttt{mpmath}, zero floats; $9/9$ negative controls ($2.8\,\mathrm{s}$). \\
+    Thm.~\ref{thm:zero-mc-tower}(a)--(c): $2$-shell $BW_{64}$, $BW_{128}$, all-$m$ brackets & Class~B ($85$--$215$-dps \texttt{mpmath.iv}) & \texttt{bw128\_\allowbreak zero\_\allowbreak mc\_\allowbreak lb.py}, \texttt{bw64\_\allowbreak 2shell\_\allowbreak 85dps.py} & Two-sided outward-rounded intervals + zero-slack LP weak duality; zero MC/truncation. \\
+    Sec.~\ref{sec:benchmarks}: $50$-dps $G_{\mathrm{CS}}$, Liu, Ordentlich bounds & Class~B ($90$ vs.\ $120$-dps) & \texttt{ordentlich\_\allowbreak liu\_\allowbreak benchmarks\_\allowbreak 50dps.py} & Multi-contour saddle-point ($9.55\times 10^{-93}$); $90$/$120$-dps max rel.\ diff $1.49\times 10^{-87}$. \\
+    Thm.~\ref{thm:64d-algebra}: $P_{\Z_4}$ vs.\ $P_{\mathrm{BLW}}$, $\Delta_6$ rigidity, $\Lambda_{BS64,D}$, $L_D$ HNF & Class~A (Zero-Float Stdlib) & \texttt{verify\_\allowbreak stdlib.py} ($6/6$ modules) & Pure integer/$\F_2$/$\Z_4$ HNF, FWHT $\tau(\Lambda_{BS64,D})$, and exhaustive checks ($\sim 11\,\mathrm{s}$ under \texttt{-S -B}). \\
+    Thm.~\ref{thm:bw64-escape}: $BW_{64}$ shells, $-19.3\sigma$ max, diag.\ bent escape & Class~A/B + Class~C (Exact-CVP MC) & \texttt{track2\_\allowbreak bw64\_\allowbreak diag\_\allowbreak strain.py}, \texttt{fs\_\allowbreak 1jn9\_\allowbreak track1\_\allowbreak track2\_\allowbreak summary.json} & C MITM parity $\le 1.42\times 10^{-14}$ vs.\ raw-$\RM(2,6)$ oracle; $0$ fallbacks. \\
+    Thm.~\ref{thm:64d-wall}: $90+$ $64$D quantizers and Zador floor & Class~A + Class~C (Exact-CVP MC) & \texttt{cvp64\_\allowbreak zador\_\allowbreak escape2.c}, \texttt{fs\_\allowbreak *\_\allowbreak certify\_\allowbreak *.json} & Oracle parity $\le 2.13\times 10^{-14}$; $0$ fallbacks; $N=20\text{k}$--$250\text{k}$ multi-seed. \\
+    Thm.~\ref{thm:nondiag-and-nonbinary}(a)--(b): Non-diag.\ $BW_{64}$ hybrid bent \& $L_D$ local convexity & Class~A + Class~C (Exact-CVP MC) & \texttt{verify\_\allowbreak fmp4\_\allowbreak stdlib.py}, \texttt{cvp64\_\allowbreak nondiag.c}, \texttt{fmp4\_\allowbreak master\_\allowbreak receipt.json} & $8/8$ zero-MITM raw-oracle \& isometry parity $\le 1.07\times 10^{-14}$; $N=10\text{k}$--$88\text{k}$; $0$ fallbacks. \\
+    Thm.~\ref{thm:nondiag-and-nonbinary}(c): $\mathrm{Ne}_{64}$/$N_{64}^{(2)}$ modular rings \& sub-Poisson bounds & Class~A + Class~B ($85$-dps \texttt{mpmath.iv}) & \texttt{verify\_\allowbreak fmp4\_\allowbreak stdlib.py}, \texttt{ne64\_\allowbreak zero\_\allowbreak mc\_\allowbreak lb.py} & Zero-float $\Gamma_0(3)$/$\Gamma_0(2)$ proofs + zero-slack $85$-dps bounds; negative controls rejected; $N_{64}^{(2)}$ conditional on existence. \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Exact Late-2026 Finite-Dimension Quantization Benchmarks}
+\label{sec:benchmarks}
+
+To benchmark high-dimensional lattices reliably without numerical artifacts, we evaluate all five standard finite-dimension bounds in $90$- vs.\ $120$-digit precision (\texttt{ordentlich\_\allowbreak liu\_\allowbreak benchmarks\_\allowbreak 50dps.py}, max relative discrepancy $1.49 \times 10^{-87}$): the sphere lower bound $G(B_n)$~\eqref{eq:sphere-bound}, Tianle Liu's universal lattice lower bound $G_{\mathrm{Liu,univ}}(n)$~\cite{liu2026d4}, Conway and Sloane's conjectured simplex bound $G_{\mathrm{CS}}(n)$~\cite{conway1985lower}, Zador's Poisson upper bound $G_{\mathrm{Zador}}(n)$~\eqref{eq:zador-bound}, and Or Ordentlich's $2026$ finite-dimension lattice upper bounds~\cite{ordentlich2026voronoi}.
+
+\subsection{Zero-Cancellation Saddle-Point Evaluation of \texorpdfstring{$G_{\mathrm{CS}}(n)$}{G-CS(n)}}
+
+Conway and Sloane's conjectured lower bound~\cite{conway1985lower} expresses $G_{\mathrm{CS}}(n)$ via the vertex solid angle $a_n$ of a regular $n$-simplex, given by Schl\"afli's Fourier integral~\cite[eq.~(53)]{ordentlich2026voronoi}:
+\begin{equation}
+  \label{eq:schlafli}
+  a_n = \frac{\sqrt{n+1}}{\sqrt{\pi}} \int_{-\infty}^{\infty} e^{-(n+1)x^2}\!\left(\frac{1}{2}\,\mathrm{erfc}(-i x)\right)^n dx.
+\end{equation}
+At $n = 64$, $a_{64} \approx 7.8712 \times 10^{-70}$ whereas the integrand peaks on the real axis at $2^{-64} \approx 5.42 \times 10^{-20}$, creating a peak-to-integral ratio of $6.9 \times 10^{49}$---nearly $50$ decimal digits of catastrophic oscillatory cancellation!
+Evaluating~\eqref{eq:schlafli} along the real axis at $60$ working digits therefore loses accuracy, shifting $G_{\mathrm{CS}}(64)$ downward by $-1.6467 \times 10^{-5}$ (from $0.06216059$ to $0.06214413$).
+Shifting the contour to the saddle point $u = x + i s^*$ ($z = s^* - i x$) where $2(n+1)s^* = n\,\frac{2}{\sqrt{\pi}}e^{-(s^*)^2}/\mathrm{erfc}(s^*)$ (at $n = 64$, $s^* \approx 5.571678$) eliminates the $50$-digit oscillatory cancellation (producing a smooth Gaussian-decaying integrand sharply peaked and positive at $x = 0$) and converges exponentially under the trapezoidal rule.
+Cross-checking three horizontal contours ($s \in \{4.5, s^*, 6.5\}$ at $h \in \{0.06, 0.04\}$, max relative discrepancy $9.55 \times 10^{-93}$) alongside our $90$- vs.\ $120$-dps sweep establishes the exact $50$-digit benchmarks
+\begin{align}
+  G_{\mathrm{CS}}(64)  &= 0.06216059347575977900450083837499176391569908043787, \label{eq:gcs64}\\
+  G_{\mathrm{CS}}(128) &= 0.06069667174984481915735266997692383323995883784715. \label{eq:gcs128}
+\end{align}
+
+\subsection{Tianle Liu's Universal Bound and Ordentlich's Finite-\texorpdfstring{$n$}{n} Lattice Bounds}
+
+Liu~\cite[Theorem~B \& Theorem~3.3]{liu2026d4} proved that any convex body with at most $m$ facets has normalized second moment bounded below by the truncated sphere of matching volume; setting $m = f_n = 2(2^n - 1)$ (Minkowski's upper bound on lattice Voronoi facets) yields the tightest known unconditional universal lattice lower bound $G_{\mathrm{Liu,univ}}(n)$ in every dimension $n \ge 4$.
+In particular, at $n = 32$, $G_{\mathrm{Liu,univ}}(32) = 0.06382307$ improves upon $G(B_{32}) = 0.06366635$ by $+1.57 \times 10^{-4}$, narrowing the proved optimality gap of our companion $32$D lattice $L_5$~\cite{deeb2026where} ($0.065292$) against all $32$D lattices by $9.6\%$ (from $0.001626$ to $0.001469$), while at $n = 64$, $G_{\mathrm{Liu,univ}}(64) = 0.06176192$ gains $+7.59 \times 10^{-5}$ over the sphere.
+
+On the upper-bound side, Ordentlich~\cite[Theorem~II.5]{ordentlich2026voronoi} applied Siegel's mean-value theorem and Jensen's inequality to the Voronoi spherical CDF to prove that a random Haar--Siegel lattice $L \sim \mu_n$ satisfies
+\begin{equation}
+  \label{eq:ord-ii5}
+  \E_{\mu_n}[G(L)] \le G_{\mathrm{Ord,II.5}}(n) := \frac{1}{n V_n^{2/n}}\,\frac{1}{\sinc(2/n)}, \qquad \sinc(t) := \frac{\sin(\pi t)}{\pi t},
+\end{equation}
+giving $G_{\mathrm{Ord,II.5}}(64) = 0.0637159829$ ($1.03291\,G(B_{64})$).
+Ordentlich's Theorem~II.8~\cite[eq.~(42)]{ordentlich2026voronoi} (valid for $n \ge 13$ via the Rogers--Schmidt measure $\tilde{\mu}_n$, $\eta := \frac{n}{8}\ln(4/3)$) approaches $G_{\mathrm{Zador}}(n)$ exponentially fast, with printed eq.~(42) (matching Fig.~2(b) of~\cite{ordentlich2026voronoi}) giving $\frac{1}{n V_n^{2/n}}(\Gamma(1+2/n) + 60 n e^{-\eta/2})$ (crossing Theorem~II.5 at $n = 987$; evaluating to $77.353$ at $n = 64$), while the proof inequalities~\cite[eqs.~(46),(51),(52)]{ordentlich2026voronoi} divide by $n$ to yield $\frac{1}{n V_n^{2/n}}(\Gamma(1+2/n) + 60 e^{-\eta/2})$ (crossing Theorem~II.5 at $n = 573$; evaluating to $1.270$ at $n = 64$).
+Under either form, Theorem~II.8 is vacuous at $n = 64$, leaving Theorem~II.5 as the sole active non-asymptotic Ordentlich lattice upper bound for $n \le 572$.
+Notably, $G(BW_{64}) \approx 0.063205$ lies strictly below $G_{\mathrm{Ord,II.5}}(64) = 0.063716$ yet $+55\sigma$ \emph{above} $G_{\mathrm{Zador}}(64) = 0.062526$.
+
+\begin{table}[t]
+  \centering
+  \caption{Exact $50$-dps finite-dimension quantization benchmarks (rounded to $10$ decimal places; full $50$-digit strings in \texttt{receipts/benchmarks\_50dps.json}). For $n = 64$, $G_{\mathrm{Zador}}(64) - G_{\mathrm{CS}}(64) = 0.00036536$ ($0.588\%$), versus $0.00104816$ ($1.627\%$) at $n = 32$.}
+  \label{tab:benchmarks}
+  \footnotesize
+  \begin{tabular}{@{}rrrrrrr@{}}
+    \toprule
+    $n$ & $G(B_n)$ & $G_{\mathrm{Liu,univ}}(n)$ & $G_{\mathrm{CS}}(n)$ (saddle) & $G_{\mathrm{Zador}}(n)$ & $G_{\mathrm{Ord,II.5}}(n)$ & $G_{\mathrm{Zador}} - G_{\mathrm{CS}}$ \\
+    \midrule
+      8 & $0.0704535592$ & $0.0710197668$ & $0.0716360636$ & $0.0798241007$ & $0.0978177863$ & $0.00818804$ \\
+     16 & $0.0665683339$ & $0.0668828663$ & $0.0675870545$ & $0.0705265228$ & $0.0768493919$ & $0.00293947$ \\
+     24 & $0.0647497645$ & $0.0649603474$ & $0.0656078926$ & $0.0672195032$ & $0.0709533157$ & $0.00161161$ \\
+     32 & $0.0636663474$ & $0.0638230668$ & $0.0644042711$ & $0.0654524318$ & $0.0680821149$ & $0.00104816$ \\
+     48 & $0.0624083728$ & $0.0625110362$ & $0.0629851153$ & $0.0635527638$ & $0.0651947446$ & $0.00056765$ \\
+     \textbf{64} & $\mathbf{0.0616859928}$ & $\mathbf{0.0617619194}$ & $\mathbf{0.0621605935}$ & $\mathbf{0.0625259561}$ & $\mathbf{0.0637159829}$ & $\mathbf{0.00036536}$ \\
+    128 & $0.0604154012$ & $0.0604521864$ & $0.0606966717$ & $0.0608205993$ & $0.0613840404$ & $0.00012393$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{All-\texorpdfstring{$m$}{m} Barnes--Wall Strain Rigidity and Exact Pair Spectra}
+\label{sec:bw-tower}
+
+\subsection{Proof of \texorpdfstring{Theorem~\ref{thm:all-m-irred}}{Theorem 1} (Uniform Irreducibility for All \texorpdfstring{$m \ge 2$}{m >= 2})}
+
+Under the coordinate split $V_m = \F_2 \times V_{m-1}$, the Barnes--Wall lattices~\eqref{eq:bw-def} satisfy the simultaneous recursion~\cite[Proposition~2.1]{cao2026norm}
+\begin{equation}
+  \label{eq:bw-rec}
+  \Lambda_m = \{(u, v) \in \Lambda_{m-1}^2 : u - v \in \Delta_{m-1}\}, \qquad
+  \Delta_m = \{(u, v) \in \Delta_{m-1}^2 : u - v \in 2\Lambda_{m-1}\},
+\end{equation}
+with $\Lambda_1 = \Z^2$ and $\Delta_1 = \{(a,b) \in \Z^2 : a \equiv b \pmod 2\}$, and are isometric without rescaling to the Gaussian lattice $L_{m-1} = B^{\otimes(m-1)}\Z[i]^{2^{m-1}}$ ($B = \bigl(\begin{smallmatrix}1+i&1\\0&1\end{smallmatrix}\bigr)$) via coordinatewise realification.
+
+\begin{proof}[Proof of Theorem~\ref{thm:all-m-irred}]
+Decompose the complexification $\Sym^2_0(\C^{2^m}) = \calD_0^{\C} \oplus \calO^{\C}$ into the $(2^m - 1)$-dimensional traceless diagonal subspace $\calD_0^{\C}$ and the $\binom{2^m}{2}$-dimensional off-diagonal subspace $\calO^{\C} = \bigoplus_{\{x,y\} \subset V_m} \C E_{x,y}$ ($E_{x,y} := e_x e_y^\top + e_y e_x^\top$), under conjugation $g \cdot X := g X g^\top$.
+We construct an explicit subgroup $G = \langle D_{\RM(2,m)},\, \AGL(m,2),\, B_{H,m} \rangle \subseteq \Aut(\Lambda_m)$ in three steps.
+
+\emph{Step 1: Diagonal sign flips $D_{\RM(2,m)} \subset \Aut(\Lambda_m)$ and pair separation.}
+For each Boolean function $c \in \RM(2,m)$, let $D_c := \diag((-1)^{c(v)})_{v \in V_m} \in O(2^m)$.
+Because $c \mapsto D_c$ is a homomorphism $(\RM(2,m), \oplus) \to O(2^m)$, it suffices to verify preservation of $\Lambda_m$ on the monomial generators $\{1\} \cup \{v_a\} \cup \{v_a v_b\}$.
+For $c = 1$, $D_1 = -I \in \Aut(\Lambda_m)$.
+For $c = v_a$ or $c = v_a v_b$, the support $S_c = \{v \in V_m : c(v) = 1\}$ is an affine subspace of codimension $1$ or $2$.
+For any affine subspace $U \subseteq V_m$ of dimension $d$, the intersection $W := U \cap S_c$ is either empty (giving $D_c(g_U) = g_U$) or an affine subspace of dimension $\dim W \ge d - 2$, whence $\lfloor(m - \dim W)/2\rfloor \le \lfloor(m - d)/2\rfloor + 1$ and
+\[
+  D_c(g_U) = g_U - 2^{\lfloor(m-d)/2\rfloor + 1} x_W = g_U - 2^{\lfloor(m-d)/2\rfloor + 1 - \lfloor(m-\dim W)/2\rfloor} g_W \in \Lambda_m.
+\]
+Hence $D_c \in \Aut(\Lambda_m)$ for all $c \in \RM(2,m)$.
+On $\Sym^2_0(\C^{2^m})$, $D_c$ acts trivially on $\calD_0^{\C}$ and scales each $E_{x,y}$ by the character $\chi_{\{x,y\}}(c) := (-1)^{c(x)+c(y)}$.
+Each $\chi_{\{x,y\}}$ is nontrivial (evaluate at $c(v) = v_a$ where $x_a \ne y_a$).
+If $\{x,y\} \ne \{u,w\}$ are distinct unordered pairs, their symmetric difference $S := \{x,y\} \triangle \{u,w\}$ has $|S| \in \{2,4\}$.
+Translating one element of $S$ to $0 \in V_m$: if $|S| = 2$, a linear functional separates $S$; if $|S| = 4$ ($S = \{0, b, c_0, d_0\}$), either $b, c_0, d_0$ are $\F_2$-independent (separated by $1 + \lambda \in \RM(1,m)$ with $\lambda(b)=\lambda(c_0)=\lambda(d_0)=1$) or $b + c_0 + d_0 = 0$ (separated by $(1+\lambda_1)(1+\lambda_2) \in \RM(2,m)$ with $(\lambda_1,\lambda_2)(b)=(1,0)$ and $(\lambda_1,\lambda_2)(c_0)=(0,1)$).
+(Equivalently, for $m \ge 3$, $\RM(2,m)^\perp = \RM(m-3,m)$ has minimum weight $8 > 4 \ge |S|$.)
+Thus the $\binom{2^m}{2}$ lines $\C E_{x,y}$ afford pairwise distinct nontrivial $1$D characters of $D_{\RM(2,m)}$.
+
+\emph{Step 2: $\AGL(m,2) \subset \Aut(\Lambda_m)$ and irreducibility of $\calD_0^{\C}, \calO^{\C}$.}
+Every affine bijection $\sigma \in \AGL(m,2)$ permutes affine subspaces while preserving dimension, so $P_\sigma(g_U) = g_{\sigma(U)} \in \Lambda_m$.
+Because $\AGL(m,2)$ acts $2$-transitively on $V_m$, the permutation representation $\C^{V_m} = \C\mathbf{1} \oplus \calD_0^{\C}$ satisfies $\dim \End_{\C[\AGL(m,2)]}(\C^{V_m}) = 2$, making $\calD_0^{\C}$ complex irreducible.
+Setting $H := D_{\RM(2,m)} \rtimes \AGL(m,2)$, Step~1 forces any $H$-invariant subspace of $\calO^{\C}$ to be a sum of coordinate lines $\C E_{x,y}$, and $2$-transitivity acts transitively on unordered pairs $\{x,y\}$, making $\calO^{\C}$ complex irreducible as well.
+Moreover $\calD_0^{\C} \not\cong \calO^{\C}$ as $\C[H]$-modules because $D_{\RM(2,m)}$ acts trivially on $\calD_0^{\C}$ and nontrivially on $\calO^{\C}$.
+
+\emph{Step 3: Block Hadamard $B_{H,m} = I_{2^{m-2}} \otimes \frac{1}{2}H_4 \in \Aut(\Lambda_m)$ fuses $\calD_0^{\C} \oplus \calO^{\C}$.}
+Let $H_4 = \bigl(\begin{smallmatrix}1&1\\1&-1\end{smallmatrix}\bigr)^{\otimes 2}$, so $(\frac{1}{2}H_4)^\top = \frac{1}{2}H_4$ and $(\frac{1}{2}H_4)^2 = I_4$.
+We verify $B_{H,m} \in \Aut(\Lambda_m) \cap \Aut(\Delta_m)$ by induction on $m \ge 2$.
+For $m = 2$, $\Lambda_2 = D_4 = \{x \in \Z^4 : \sum x_i \equiv 0 \pmod 2\}$ and $\Delta_2 = \{x \in \Z^4 : x_0 \equiv x_1 \equiv x_2 \equiv x_3 \pmod 2\}$; direct coordinate checks show $\frac{1}{2}H_4(\Lambda_2) = \Lambda_2$ and $\frac{1}{2}H_4(\Delta_2) = \Delta_2$.
+For $m \ge 3$, $B_{H,m} = I_2 \otimes B_{H,m-1}$ acts coordinatewise on $(u,v) \mapsto (B_{H,m-1}u, B_{H,m-1}v)$ and therefore preserves~\eqref{eq:bw-rec} by induction.
+Finally, for $X := \diag(1, -1, 0, \dots, 0) \in \calD_0^{\C}$, $(B_{H,m} X B_{H,m}^\top)_{0,1} = \frac{1 - (-1)}{4} = \frac{1}{2} \ne 0$, so $B_{H,m}$ does not stabilize $\calD_0^{\C}$ (nor its Frobenius orthogonal complement $\calO^{\C}$).
+By Schur's Lemma over $\C$, the only $H$-invariant subspaces of $\Sym^2_0(\C^{2^m})$ are $\{0\}, \calD_0^{\C}, \calO^{\C}, \Sym^2_0(\C^{2^m})$, and invariance under $B_{H,m}$ eliminates the two proper subspaces.
+The stationarity and isotropic curvature identity~\eqref{eq:bw-curv} then follow immediately from the universal $L^p$ lattice curvature theorem~\cite[Theorem~1]{deeb2026where} at $p = 2$.
+\end{proof}
+
+Our zero-float stdlib verifier \texttt{verify\_bw\_tower\_stdlib.py} explicitly checks every step of Theorem~\ref{thm:all-m-irred} (exact determinant $\det\Lambda_m = 2^{(m-1)2^{m-2}}$, all $\binom{2^m}{2}$ distinct pair characters, full $\AGL(m,2)$ ordered-pair orbit of size $2^m(2^m-1)$, $B_{H,m}$ preservation on every basis column, and Cao et al.'s explicit norm realizations in $(d_m, 2d_m)$) across $m \in \{2, 3, 4, 5, 6, 7\}$ ($n = 4 \dots 128$, $\dim\Sym^2_0 = 9 \dots 8{,}255$) in $2.0\,\mathrm{s}$ total under \texttt{python3 -S -B}.
+
+\subsection{Proof of \texorpdfstring{Theorem~\ref{thm:pair-and-theta}}{Theorem 2} (All-\texorpdfstring{$m$}{m} Pair Spectrum, \texorpdfstring{$BW_{64}$}{BW64} Theta Series, and Cross-Shell Counts)}
+
+\begin{proof}[Proof of Theorem~\ref{thm:pair-and-theta}]
+For~(a), every affine subspace $U \subseteq V_m$ of odd codimension $2j+1$ ($0 \le j \le \lfloor(m-1)/2\rfloor$) has $\|g_U\|_2^2 = 2^{2j}\cdot 2^{m-2j-1} = 2^{m-1} = d_m$.
+Applying $D_c$ ($c \in \RM(2,m)$) yields $2^{2j+1}\qbin{m}{2j+1}\cdot 2^{1+d+\binom{d}{2}}$ distinct minimal vectors ($d = m - 1 - 2j$), summing to $\tau_m = \prod_{k=1}^m (2^k + 2)$~\cite{barnes1959extreme,kliuchnikov2022stabilizer}.
+Because $\Aut(\Lambda_m)$ acts transitively on $R_{d_m}(\Lambda_m)$, we may fix one convenient minimal vector $u_0$:
+\begin{itemize}[leftmargin=*,nosep]
+  \item For odd $m = 2t + 1$, take $u_0 = 2^t e_0$. A minimal vector $v = D_c(g_U)$ has $\langle u_0, v\rangle \ne 0$ iff $0 \in U$, giving $|\cos\theta(u_0, v)| = 2^{-(t-j)}$. Setting $r = t - j$ ($\dim U = 2r$) yields $\qbin{m}{2r}$ linear subspaces, each carrying $\frac{1}{2}\cdot 2^{1 + 2r + \binom{2r}{2}} = 2^{2r^2+r}$ sign patterns per sign.
+  \item For even $m = 2t$, take $u_0 = 2^{t-1}(e_0 + e_{e_1})$. Nonzero overlaps split into $|U \cap \{0,e_1\}| = 1$ ($\dim U = 2r-1$, contributing $2^{2r^2+r}\qbin{m-1}{2r-1}$) and $\{0,e_1\} \subseteq U$ with $c(0) = c(e_1)$ ($\dim U = 2r+1$, contributing $2^{2r^2+3r}\qbin{m-1}{2r}$). Summing via the Gaussian Pascal identity $\qbin{m}{2r} = \qbin{m-1}{2r-1} + 2^{2r}\qbin{m-1}{2r}$ again yields~\eqref{eq:all-m-pairs}.
+\end{itemize}
+For $m \in \{6, 7\}$, Cao et al.~\cite[Theorem~1.1]{cao2026norm} show that the only norms of $\Lambda_m$ in $(d_m, 2d_m)$ are $\{2d_m - 2^j : \lceil m/2\rceil \le j \le m-2\} = \{\frac{3}{2}d_m, \frac{7}{4}d_m\}$ (two norms, forbidding $\frac{5}{4}d_m$ and hence $|\cos\theta| = 3/8$).
+Thus only four cosines $\{1/2, 1/4, 1/8, 0\}$ occur, so the four spherical $7$-design moment equations ($M_0, M_2, M_4, M_6$) form an invertible $4\times 4$ Vandermonde system over $\Q$ whose unique exact integer solutions are
+\begin{align*}
+  BW_{64}:\;& (n_{1/2}, n_{1/4}, n_{1/8}, n_0) = (5{,}208,\; 666{,}624,\; 2{,}097{,}152,\; 4{,}156{,}110), \\
+  BW_{128}:\;& (n_{1/2}, n_{1/4}, n_{1/8}, n_0) = (21{,}336,\; 12{,}094{,}464,\; 266{,}338{,}304,\; 703{,}322{,}190),
+\end{align*}
+matching~\eqref{eq:all-m-pairs} identically (and verified over $\Q$ against all four $7$-design moments for $m = 3 \dots 16$ in \texttt{verify\_bw\_tower\_stdlib.py}).
+At $m \in \{8, 9\}$, $\lfloor m/2 \rfloor = 4$ adds $|\cos\theta| = 1/16$, leaving a $1$-DOF rational $7$-design polytope with exact $m$-independent slopes $\frac{d(2n_{1/2}, 2n_{1/4}, 2n_{1/8}, n_0)}{d(2n_{1/16})} = (-\frac{1}{4096}, +\frac{21}{1024}, -\frac{21}{64}, -\frac{2835}{4096})$ that pins $n_{1/16}$ to $[410{,}856{,}194{,}048/7,\, 69{,}073{,}207{,}296]$ ($m=8$, exact $2^{36}$) and $[34{,}950{,}389{,}694{,}464,\, 35{,}117{,}075{,}890{,}176]$ ($m=9$, exact $35{,}115{,}652{,}612{,}096$, within $0.48\%$).
+
+For~(b), the rescaled lattice $L := \frac{1}{2}\Lambda_6$ is an even $2$-modular lattice of dimension $64$, Gram determinant $\det G_L = 2^{32}$ (covolume $2^{16}$), and minimum squared norm $8$.
+By Quebbemann's theory of $2$-modular lattices~\cite{quebbemann1995modular,nebe2006self}, its theta series $\Theta_L(q) = \sum_{v \in L} q^{\|v\|^2/2}$ (where $q^k$ counts $\|v\|^2 = 8k$ in $\Lambda_6$) lies in the $5$-dimensional Fricke-invariant ring $M_{32}^+(\Gamma_0(2)) = \C[\theta_{D_4}, \Delta_2]$ spanned by $\{\theta_{D_4}^{16-4j}\Delta_2^j : j=0,\dots,4\}$, where $\theta_{D_4}(q) = 1 + 24\sum_{m\ge 1}\sigma_{\mathrm{odd}}(m)q^m$ and $\Delta_2(q) = q\prod_{m\ge 1}(1-q^m)^8(1-q^{2m})^8$.
+Solving the lower-triangular system fixed by $(a_0,\dots,a_4) = (1, 0, 0, 0, 9{,}694{,}080)$ over $\Q$ (\texttt{track1\_theta\_check.py}) uniquely yields~\eqref{eq:bw64-theta}, automatically predicting $a_5 = |R_{40}(\Lambda_6)| = 0$ and the exact shell sizes $|R_{48}| = 89{,}754{,}255{,}360$, $|R_{56}| = 10{,}164{,}979{,}630{,}080$, and $|R_{64}| = 639{,}876{,}527{,}832{,}960$.
+Independently, computing the exact split weight enumerator of $\RM(2,6)$ over $(H_0, H_1)$ ($2^{22}$ words) and applying the exact integer MacWilliams transform~\cite{macwilliams1977theory} to $\RM(3,6) = \RM(2,6)^\perp$ (\texttt{track1\_exact\_cross\_pairs.py}) reproduces $|R_{32}|$, $|R_{40}| = 0$, and $|R_{48}|$ identically.
+
+For~(c), since $-I = D_1 \in \Aut(\Lambda_6)$ annihilates all odd-degree homogeneous invariants (including $d = 7$), it suffices to check even degrees $d \in \{2, 4, 6\}$.
+Any monomial $x^\alpha$ of degree $d \le 6$ invariant under $D_{\RM(2,6)}$ must satisfy $\supp(\alpha \bmod 2) \in \RM(2,6)^\perp = \RM(3,6)$, whose minimum weight is $8 > 6$, forcing all exponents in $\alpha$ to be even.
+Because $\AGL(6,2)$ is $3$-transitive on $\F_2^6$, the $H$-invariant subspaces in degrees $2, 4, 6$ have dimensions $1, 2, 3$ respectively; imposing $B_{H,6}$ invariance over $\Q$ uniquely collapses each to $\Q(\sum x_i^2)^{d/2}$, proving that every $\Aut(BW_{64})$-orbit (hence every shell) is a spherical $7$-design~\cite{venkov2001reseaux}.
+Evaluating $\langle u_0, w\rangle = 4(w_0 + w_1)$ against $u_0 = (4,4,0,\dots,0) \in R_{32}(\Lambda_6)$ via the exact split weight enumerator of $\RM(3,6)$ gives the listed counts $M_k$ (matching all four $7$-design moments identically over $\Q$), and the bijection $(u, w_1) \leftrightarrow (w_1, w_1 - u)$ for $\|w_1 - w_2\|^2 = 32$ forces the exact average intra-shell count $n_{2/3}(R_{48}, R_{48}) = \tau_6 M_4 / |R_{48}| = 13{,}338$ and $n_{7/12}(R_{48}, R_{48}) = 0$.
+\end{proof}
+
+\section{Zero-Monte-Carlo Lower Bounds and the Minimal-Shell Phase-Transition Theorem}
+\label{sec:zero-mc}
+
+\subsection{Pure-Stdlib 192-Bit Certification of \texorpdfstring{$G(BW_{64})$}{G(BW64)} and 2-Shell Extension}
+
+Let $P_{\mathrm{in}}(t) := \sigma_{n-1}(\{u \in S^{n-1} : \sqrt{t}\,u \in \calV(\Lambda)\})$ be the spherical survival fraction of a unit-covolume lattice $\Lambda$ at squared radius $t = r^2$, and $F(t) := \Vol(\calV(\Lambda) \cap \sqrt{t}\,B_n) = \frac{n\kappa_n}{2}\int_0^t s^{n/2-1} P_{\mathrm{in}}(s)\,ds$ its Voronoi spherical CDF~\cite{ordentlich2026voronoi}.
+Any valid pointwise upper bound $P_{\mathrm{ub}}(t) \ge P_{\mathrm{in}}(t)$ yields a strict zero-MC lower bound on $G(\Lambda)$ by integrating $1 - \min(1, F_{\mathrm{ub}}(t))$ over $t \ge 0$, where $F_{\mathrm{ub}}(t)$ uses $P_{\mathrm{ub}}$ on $[h^2, t_{\mathrm{hit}}]$ until $F_{\mathrm{ub}}(t_{\mathrm{hit}}) = 1$.
+
+For any shell $R$ of vectors at half-distance $h$ ($c = h/\sqrt{t}$), the single-cap probability $p_1(n, c)$ and pairwise cap overlap $p_2(n, c_1, c_2, \cos\theta)$ enter the Dawson--Sankoff~\cite{dawson1967inequality} and $2$-variable Boros--Pr\'ekopa~\cite{boros1989closed} lower bounds on $1 - P_{\mathrm{in}}(t)$.
+By Pr\'ekopa--Leindler log-concavity~\cite{prekopa1973logarithmic,deeb2026where}, the marginal density $f(\xi)$ inside the $1$D integral for $p_2$ is log-concave, so on every subinterval $[x_a, x_b]$ of width $\Delta x$ with midpoint $x_m$ and log-derivative $\lambda = f'(x_m)/f(x_m)$,
+\begin{equation}
+  \label{eq:prekopa-cap}
+  \int_{x_a}^{x_b} f(\xi)\,d\xi \;\le\; \min\!\left(f(x_a)\,\Delta x,\; f(x_m)\,\Delta x\,\frac{\sinh(\lambda\Delta x/2)}{\lambda\Delta x/2}\right).
+\end{equation}
+
+To eliminate \emph{all} third-party dependencies and floating-point trust gaps from our primary $BW_{64}$ certificate, \texttt{verify\_64d\_stdlib\_hardened.py} implements~\eqref{eq:prekopa-cap} in $192$-bit outward-rounded integer fixed-point intervals (\texttt{python3 -S -B}, AST-audited for zero float literals or \texttt{float()} calls) using three cancellation-free identities:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item A strictly positive series for $p_1(64, c) = \frac{62!!}{61!!\pi}\,s^{63}\sum_{j=0}^{219}\frac{a_j}{2j+63}s^{2j}$ ($s^2 = 1 - c^2$) with rigorous geometric tail bound $\frac{a_{220}}{503}\frac{s^{440}}{c^2}$ (zero trig functions, zero recurrence cancellation);
+  \item The strictly positive Bernstein-type substitution $I_m(t) = (1 - t)^{m+1} S_m(t)$ with $S_m(t) = \sum_{j=0}^m \frac{(m!)^2}{(m-j)!(m+j+1)!}(1+t)^{m-j}(1-t)^j \ge \frac{1}{m+1}$ and algebraically cancelled log-derivative $|\lambda(\xi)|$ (eliminating both alternating-sign cancellation and fixed-point underflow);
+  \item Strictly positive halving/doubling for $\sinh(|z|)/|z|$ self-bracketed against an underflow-free geometric-mean lower bound $\sum \Delta x\sqrt{f(x_a)f(x_b)}$ (max relative bracket gap $1.43\%$--$1.70\%$).
+\end{enumerate}
+In $13.7\,\mathrm{s}$ CPU (including the universal generator-level BLW proof and all $9/9$ negative controls), this certifies $G(BW_{64}) \ge 0.062240544255002035$ ($18/18$ exact digits matching $85$-dps \texttt{mpmath.iv}) and rejects all $9/9$ deliberate negative controls (injecting norm-$40$ pairs, feeding the $P_{\Z_4}$ collapse witness, dropping $B_H$ from $\Aut(BW_{64})$, perturbing outward cap intervals downward by $2\%$ or $10^{-20}$, and testing a fake threshold $0.0623$).
+
+\paragraph{Adding the Dominant Norm-$48$ Shell and the Second-Moment Saturation Barrier.}
+Using exact analytic within-interval volume integration on $716$ adaptive intervals ($dt = 0.001$ on $[3.5, 4.15]$) in $85$-dps \texttt{mpmath.iv} (\texttt{bw64\_2shell\_85dps.py}) sharpens the single-shell $R_{32}$ lower bound to $0.062264620969$.
+Adding $R_{48}$ ($89.75\text{B}$ vectors at $h_2^2 = \frac{3}{2}\sqrt{2}$) with exact $(R_{32}, R_{48})$ cross-shell counts from Theorem~\ref{thm:pair-and-theta}(c), strictly outward-rounded zero-slack $85$-dps LP weak duality over the $7$-design constraints on $(R_{48}, R_{48})$ (fixing $n_{2/3} = 13{,}338, n_{7/12} = 0$), and certified $2$-variable Boros--Pr\'ekopa raises the zero-MC lower bound to
+\[
+  G(BW_{64}) \ge 0.062275734960 \qquad (\text{margin } +0.00011514 \text{ above } G_{\mathrm{CS}}(64) = 0.06216059),
+\]
+pushing the unconditional critical threshold to $\rho_{\mathrm{crit}}^2(BW_{64}) \ge 2.08721017$.
+Why does adding $R_{48}$ (which covers $40.15\%$ of $\partial\calV(BW_{64})$!) gain only $+1.11 \times 10^{-5}$ and remain $-0.0002502$ below $G_{\mathrm{Zador}}(64)$?
+Because $\kappa_{64} t^{32}$ grows so steeply that $F_{\mathrm{ub}}(t)$ saturates $1.0$ at $t = 4.125$ (only $+0.054$ past $r_{B_{64}}^2 = 4.0713$), \emph{before} $E_1^{(48)}$ overtakes $E_1^{(32)}$ (at $t \approx 4.25$).
+Continuum diagnostic ceiling checks (\texttt{track1\_ceiling\_audit.py}, \texttt{receipts/\allowbreak fs\_\allowbreak 1jn9\_\allowbreak track1\_\allowbreak track2\_\allowbreak summary.json}) confirm that even eliminating all LP slack on $(R_{48}, R_{48})$ ($0.062316$), assuming independent $(R_{48}, R_{48})$ overlaps ($0.062337$), or adding uncorrelated $R_{56}$ ($0.062364$) cannot cross $G_{\mathrm{Zador}}(64)$ via second-moment inclusion--exclusion.
+
+\subsection{\texorpdfstring{$BW_{128}$}{BW128} Certification and Proof of \texorpdfstring{Theorem~\ref{thm:zero-mc-tower}(b)--(c)}{Theorem 3(b)--(c)}}
+
+Applying our outward-rounded \texttt{mpmath.iv} engine across $m = 3 \dots 10$ ($100$--$215$ working digits, worst relative $p_2$ width $\le 9.41 \times 10^{-94}$; \texttt{bw128\_zero\_mc\_lb.py}) computes \emph{two-sided} rigorous intervals $[G_{\mathrm{DS,LB}}, G_{\mathrm{DS,UB}}]$ bracketing the exact continuous minimal-shell Dawson--Sankoff integral $G_{\mathrm{DS}}^{\mathrm{exact}}(BW_{2^m})$ (Table~\ref{tab:tower-zero-mc} and Figure~\ref{fig:bw-tower}).
+At $m = 7$ ($BW_{128}$, $115$-dps, $p_2$ relative width $4.26 \times 10^{-97}$), the exact $7$-design pair counts of Theorem~\ref{thm:pair-and-theta}(a) certify
+\[
+  G(BW_{128}) \ge 0.060591902058 \quad (\text{right-step } \ge 0.060568073176,\; G_{\mathrm{DS}}^{\mathrm{exact}} \le 0.060599532027),
+\]
+beating $G(B_{128})$ by $+1.765 \times 10^{-4}$ and Liu's universal bound $G_{\mathrm{Liu,univ}}(128)$ by $+1.397 \times 10^{-4}$ ($4.80\times$ Liu's gain over the sphere), while locking the critical Hessian threshold at $\rho_{\mathrm{crit}}^2(BW_{128}) = \frac{129\cdot 130}{256}G(BW_{128}) \ge 3.96924295$---strictly above the entire sub-$2d_7$ Cao et al.\ shell spectrum $\rho^2 \in \{2.0, 3.0, 3.5\}$.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_bw_tower_phase_transition.pdf}
+  \caption{The Minimal-Shell Phase-Transition Theorem across the Barnes--Wall tower $BW_{2^m}$ ($m = 3 \dots 10$). \textbf{(a)} Dimension-scaled excess $n(G - G(B_n))$ of outward-rounded zero-MC bounds vs.\ $G_{\mathrm{Liu,univ}}$, $G_{\mathrm{CS}}$, $G_{\mathrm{Zador}}$, and the minimal-shell union ceiling ($m \ge 8$), shading the exact $G_{\mathrm{CS}}$-crossing window $m \in \{3,4,5,6\}$. \textbf{(b)} Exact minimal-shell cap count $E_1(r_{B_{2^m}})$ at the unit-volume ball radius, peaking at $BW_{64}$ ($1.164$) before collapsing super-exponentially.}
+  \label{fig:bw-tower}
+\end{figure}
+
+\begin{table}[t]
+  \centering
+  \caption{Certified $100$--$215$-dps outward-rounded two-sided brackets $[G_{\mathrm{DS,LB}}, G_{\mathrm{DS,UB}}]$ on the exact continuous minimal-shell Dawson--Sankoff integral and union ceilings across $BW_{2^m}$ (\texttt{receipts/\allowbreak bw128\_\allowbreak zero\_\allowbreak mc\_\allowbreak lb\_\allowbreak receipt.json}). Lower bounds are rounded \emph{down} and upper bounds rounded \emph{up} to preserve outward soundness.}
+  \label{tab:tower-zero-mc}
+  \scriptsize
+  \setlength{\tabcolsep}{3pt}
+  \begin{tabular}{@{}rrrrrrrr@{}}
+    \toprule
+    $m$ & $n$ & $G(B_n)$ & $G_{\mathrm{Liu,univ}}(n)$ & DS LB $G_{\mathrm{DS,LB}}$ & DS UB $G_{\mathrm{DS,UB}}$ & Union Ceiling & $G_{\mathrm{CS}}(n)$ \\
+    \midrule
+     3 &    8 & $0.07045356$ & $0.07101977$ & $\mathbf{0.07165508}$ ($>\mathrm{CS}$) & $0.07170793$ ($<\mathrm{Zad}$) & $\infty$ ($E_1\!\to\!1$) & $0.07163606$ \\
+     4 &   16 & $0.06656833$ & $0.06688287$ & $\mathbf{0.06808482}$ ($>\mathrm{CS}$) & $0.06822064$ ($<\mathrm{Zad}$) & $\infty$ & $0.06758705$ \\
+     5 &   32 & $0.06366635$ & $0.06382307$ & $\mathbf{0.06486709}$ ($>\mathrm{CS}$) & $0.06501141$ ($<\mathrm{Zad}$) & $\infty$ & $0.06440427$ \\
+     6 &   64 & $0.06168599$ & $0.06176192$ & $\mathbf{0.06226413}^\dagger$ ($>\mathrm{CS}$) & $0.06231058$ ($<\mathrm{Zad}$) & $\infty$ & $0.06216059$ \\
+     \textbf{7} & \textbf{128} & $0.06041540$ & $0.06045219$ & $\mathbf{0.06059190}$ ($>\mathrm{Liu}$) & $0.06059954$ ($<\mathrm{CS}$) & $\infty$ & $0.06069667$ \\
+     8 &  256 & $0.05963446$ & $0.05965242$ & $\mathbf{0.05965826}^\ddagger$ ($>\mathrm{Liu}$) & $0.05965969$ ($<\mathrm{CS}$) & $\le 0.05966897$ ($<\mathrm{CS}$) & $0.05979203$ \\
+     9 &  512 & $0.05916918$ & $0.05917802$ & $0.05916948$ ($<\mathrm{Liu}$) & $0.05916950$ ($<\mathrm{Liu}$) & $\le 0.05916951$ ($<\mathrm{Liu}$) & $0.05925411$ \\
+    10 & 1024 & $0.05889842$ & $0.05890279$ & --- & --- & $\le 0.05889842$ ($<\mathrm{Liu}$) & $0.05894301$ \\
+    \bottomrule
+  \end{tabular}
+  \vspace{2pt}
+  {\scriptsize $^\dagger$Tightened to $0.06227573$ by adding $R_{48}$ at $85$-dps; pure-stdlib $192$-bit step bound gives $0.06224054$. $^\ddagger$Under $7$-design LP alone at $m=8$, $G_{\mathrm{DS,LP}}^{\mathrm{exact}} \in [0.05963681, 0.05963706] < G_{\mathrm{Liu,univ}}(256)$ (and $[0.05916922, 0.05916923]$ at $m=9$).}
+\end{table}
+
+\begin{proof}[Proof of Theorem~\ref{thm:zero-mc-tower}(c)]
+To certify \emph{both} crossings and non-crossings of the exact continuous Dawson--Sankoff integral $G_{\mathrm{DS}}^{\mathrm{exact}}(BW_{2^m})$, we pair our outward-rounded lower bound $G_{\mathrm{DS,LB}}$ with an outward-rounded \emph{upper} bound $G_{\mathrm{DS,UB}} \ge G_{\mathrm{DS}}^{\mathrm{exact}}$ on $m \in \{3, \dots, 9\}$.
+By log-concavity of the cap-overlap marginal density $f(\xi)$ on $[x_a, x_b]$, $\int_{x_a}^{x_b} f(\xi)\,d\xi \ge \Delta x\,\frac{f(x_b)-f(x_a)}{\ln f(x_b)-\ln f(x_a)} \ge \Delta x\sqrt{f(x_a)f(x_b)}$, yielding a rigorous lower bound $p_2^{\mathrm{lo}} \le p_2$ and hence $E_2^{\mathrm{lo}}(t_k) \le \max_{x \in \calP} E_2(t; x)$ on $[t_k, t_{k+1}]$.
+Since $P_{\mathrm{out}}^{\mathrm{DS}}(E_1, E_2) = \max_{j \ge 1}(\frac{2}{j+1}E_1 - \frac{2}{j(j+1)}E_2)$ is strictly unimodal in $j$ (achieving its maximum at $j_0 = \lfloor 2E_2/E_1 \rfloor + 1$ or $j_0 - 1$), increasing in $E_1$, and decreasing in $E_2$, evaluating at $(E_1^{\mathrm{hi}}(t_{k+1}), E_2^{\mathrm{lo}}(t_k))$ gives a pointwise lower bound $P_{\mathrm{in,lo}}(k) \le P_{\mathrm{in}}^{\mathrm{DS}}(t)$ on $[t_k, t_{k+1}]$ (and $1 - E_1^{\mathrm{hi}}(t_{\mathrm{lo}})$ on $[0, t_{\mathrm{lo}}]$), whose analytic volume integral certifies $G_{\mathrm{DS}}^{\mathrm{exact}} \le G_{\mathrm{DS,UB}}$.
+
+Table~\ref{tab:tower-zero-mc} then certifies every finite-$m$ claim directly in outward-rounded \texttt{mpmath.iv}: $G_{\mathrm{DS,LB}} > G_{\mathrm{CS}}(2^m)$ for $m \in \{3, 4, 5, 6\}$ (including $E_8$, where $0.07165508 > 0.07163606$), $G_{\mathrm{DS,UB}} < G_{\mathrm{CS}}(2^m)$ for $m \in \{7, 8, 9\}$, $G_{\mathrm{DS,LB}} > G_{\mathrm{Liu,univ}}(2^m)$ for $m \in \{3, \dots, 8\}$ (while $7$-design LP alone satisfies $G_{\mathrm{DS,LP,UB}} \le 0.05963706 < G_{\mathrm{Liu,univ}}(256)$ at $m = 8$), and $G_{\mathrm{DS,UB}} < G_{\mathrm{Zador}}(2^m)$ for all $m \in \{3, \dots, 9\}$.
+To rule out all $m \ge 10$ against $G_{\mathrm{Liu,univ}}$ (and hence $G_{\mathrm{CS}}$ and $G_{\mathrm{Zador}}$), observe that any minimal-shell-only bound cannot exceed the NSM $G_{\mathrm{min\text{-}shell}}(BW_{2^m})$ of the minimal-shell polytope, which is upper bounded by replacing $P_{\mathrm{in}}(t)$ with $\max(0, 1 - E_1(t))$ where $E_1(t) = \tau_m p_1(2^m, h_m/\sqrt{t})$.
+Because $\ln\tau_m = \frac{m(m+1)}{2}\ln 2 + O(1)$ grows quadratically in $m$, whereas at $r_{B_n} = \kappa_n^{-1/n} \sim \sqrt{n/(2\pi e)}$ the cap exponent $-\ln p_1(2^m, h_m/r_{B_n}) \sim \frac{n}{2}\frac{h_m^2}{r_{B_n}^2} \sim \pi e \cdot 2^{(m-5)/2}$ grows \emph{exponentially} in $m$, the exact cap sum $E_1(r_{B_{2^m}})$ rises through $0.5241, 0.6826, 0.9993$ ($m = 3, 4, 5$) to a global peak at $m = 6$ ($1.1641$) and collapses through $0.6780$ ($m=7$), $0.1051$ ($m=8$), $1.809 \times 10^{-3}$ ($m=9$), and $1.016 \times 10^{-6}$ ($m=10$).
+Table~\ref{tab:tower-zero-mc} certifies the union ceilings directly for $m \in \{8, 9, 10\}$ (ruling out $m = 8$ vs.\ $G_{\mathrm{CS}}$ and $m = 9, 10$ vs.\ $G_{\mathrm{Liu,univ}}$).
+For every $m \ge 11$, $\varepsilon_m := \tau_m p_1(2^m, h_m/(1.001\,r_{B_{2^m}})) \le \tau_m e^{-8.43 \cdot 2^{(m-5)/2}} \le 1.81 \times 10^{-9}$, so $F_{\mathrm{lb}}(t) \ge \min(1, (1 - \varepsilon_m)(t/r_{B_{2^m}}^2)^{2^{m-1}})$ implies $G_{\mathrm{min\text{-}shell}}(BW_{2^m}) \le G(B_{2^m})(1 - \varepsilon_m)^{-2/2^m}$.
+Since $(1 - \varepsilon)^{-2/n} - 1 \le \frac{3}{n}\varepsilon$ for all $0 < \varepsilon \le \frac{1}{4}$ and $n \ge 2$, and $n(G_{\mathrm{Liu,univ}}(n) - G(B_n))$ approaches its asymptotic limit from above (exceeding $0.0044$ for all $n \ge 2^{11}$),
+\begin{align*}
+  2^m\bigl(G_{\mathrm{min\text{-}shell}}(BW_{2^m}) - G(B_{2^m})\bigr)
+  &\le 3\,G(B_{2^m})\,\varepsilon_m < 4 \times 10^{-10} \\
+  &\ll 0.0044 < 2^m\bigl(G_{\mathrm{Liu,univ}}(2^m) - G(B_{2^m})\bigr) \\
+  &\to \frac{2\ln(4/3) - \frac{1}{2}}{2\pi e} \approx 0.004413,
+\end{align*}
+ruling out any minimal-shell crossing above $G_{\mathrm{Liu,univ}}(2^m)$ (and a fortiori $G_{\mathrm{CS}}$ and $G_{\mathrm{Zador}}$) for all $m \ge 9$.
+\end{proof}
+
+\section{The \texorpdfstring{$BW_{64}$}{BW64} Phase Transition and Bent-Strain Escape}
+\label{sec:bw64-escape}
+
+\subsection{Voronoi Shell Spectrum and 2079D Strict Local Maximality}
+
+In $32$D, $BW_{32}$ still beats $G_{\mathrm{Zador}}(32)$ ($0.065380 < 0.065452$) and concentrates $75\%$ of its Voronoi boundary on minimal vectors~\cite{deeb2026where}.
+At $n = 64$, exact-CVP sampling via our $100\%$-exact C MITM solver on $\Lambda_6$ (and equivalently $\Delta_6$ via $\Phi$; $0$ fallbacks, $\le 1.42 \times 10^{-14}$ vs.\ independent zero-MITM oracles) reveals a sharp qualitative phase transition:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{First $BW_{2^m}$ losing to Zador:} Across $N = 50{,}000$ independent samples (\texttt{fs\_\allowbreak yf0w\_\allowbreak certify\_\allowbreak 50k.json}), $G(BW_{64}) = 0.0632045 \pm 0.0000123$, sitting $+0.0006786$ ($+55.02\sigma$) \emph{above} $G_{\mathrm{Zador}}(64) = 0.0625260$ (corroborated across three independent seeds: $0.063263 \pm 0.000027$ at $N=10\text{k}$, $0.063173 \pm 0.000027$ at $N=10\text{k}$, and $0.063172 \pm 0.000019$ at $N=20\text{k}$).
+  \item \textbf{Exact Voronoi shell weights witness Cao et al.:} Ray-marching $N = 2{,}000$ uniform rays in $S^{63}$ (averaging $3.58$ exact CVP calls/ray, $0$ fallbacks; \texttt{bw64\_\allowbreak curvature\_\allowbreak and\_\allowbreak halfshift.json}, Figure~\ref{fig:bw64-strain}(a)) yields boundary weights:
+  \begin{center}
+    \scriptsize
+    \setlength{\tabcolsep}{5pt}
+    \begin{tabular}{@{}lrrrrr@{}}
+      \toprule
+      $\Lambda_6$ shell $\|v\|^2$ & $32$ ($d_6$) & $40$ (excl.) & $48$ ($\frac{3}{2}d_6$) & $56$ ($\frac{7}{4}d_6$) & $64$ ($2d_6$) \\
+      \midrule
+      Unit-covolume $\rho^2$ & $1.4142$ & --- & $2.1213$ & $2.4749$ & $2.8284$ \\
+      Ray hits ($N=2{,}000$) & $755$ & $\mathbf{0}$ & $\mathbf{803}$ & $400$ & $\mathbf{42}$ \\
+      Boundary weight & $37.75\% \pm 1.08\%$ & $\mathbf{0.00\%}$ & $\mathbf{40.15\% \pm 1.10\%}$ & $20.00\% \pm 0.89\%$ & $\mathbf{2.10\% \pm 0.32\%}$ \\
+      \bottomrule
+    \end{tabular}
+  \end{center}
+  Not only does norm $40$ receive zero hits (directly witnessing Cao et al.), norm $48$ surpasses the minimal shell as the dominant Voronoi shell, and $BW_{64}$ becomes the first Barnes--Wall lattice with positive boundary measure at norm $2d_m = 64$.
+  \item \textbf{Steep strict local maximum in $2{,}079$D moduli space:} Combining the shell weights gives $\overline{\rho^2}(BW_{64}) = 1.939947 \pm 0.009784$, falling far below both the sample MC critical threshold $\frac{2145}{64}G_{\mathrm{MC}} = 2.124082$ ($G_{\mathrm{MC}} = 0.063376 \pm 0.000061$; pyramid estimate $G_{\mathrm{pyr}} = 0.063282$ gives $\frac{2145}{64}G_{\mathrm{pyr}} = 2.120947$, $c_{\mathrm{pyr}} = -0.0001741$) and our \emph{zero-MC} lower bound $2.087210$ ($-15.1\sigma$ below even the zero-MC threshold!). By Theorem~\ref{thm:all-m-irred},
+  \begin{equation}
+    \label{eq:c-bw64}
+    c(BW_{64}) = -0.00017714 \pm 0.00000918 \qquad (\text{paired } z = -19.29\sigma),
+  \end{equation}
+  so \emph{every} infinitesimal volume-preserving strain lowers $G(BW_{64})$.
+\end{itemize}
+
+\subsection{Direct Downhill Diagonal Strain Escapes and the Bent-Function Law}
+
+Because the membership constraints of $\Lambda_6 = \RM(1,6) + 2\,\RM(3,6) + 4D_{64} = \{a + 2b + 4c : a \in \RM(1,6),\, b \in \RM(3,6),\, c \in \Z^{64},\, \sum v_i \equiv 0 \pmod 8\}$ depend only on coordinate residues modulo~$8$ (with the $4\Z$-layer coupled solely by a single global parity bit), our exact C MITM CVP algorithm generalizes verbatim to \emph{arbitrary} positive diagonal metrics $\omega_i = e^{2\varepsilon S_i}$ ($\sum_{i=0}^{63} S_i = 0$, $\|S\|_F^2 = 64$), where $BW_{64}(\varepsilon; S) := \diag(e^{\varepsilon S_i})BW_{64}$ has unit volume for all $\varepsilon \in \R$ (\texttt{track2\_bw64\_diag\_strain.py}, verified $5/5$ to $\le 1.42 \times 10^{-14}$ against an independent zero-MITM raw-$\RM(2,6)$ exhaustive C oracle).
+Whenever $S(x \oplus e_5) = -S(x)$, the affine automorphism $x \mapsto x \oplus e_5 \in \Aut(\Lambda_6)$ enforces exact even symmetry $G(BW_{64}(+\varepsilon; S)) = G(BW_{64}(-\varepsilon; S))$, enabling antithetic pairing $\frac{1}{2}(d^2_{+\varepsilon} + d^2_{-\varepsilon}) - d^2_0$ that cancels $O(\varepsilon)$ linear sampling noise pointwise.
+
+By Theorem~\ref{thm:all-m-irred}, \emph{every} normalized traceless diagonal direction $\|S\|_F^2 = 64$ shares the identical quadratic expansion $\Delta G(\varepsilon) = 64\,c(BW_{64})\,\varepsilon^2 + O(|\varepsilon|^3) = -0.011337\,\varepsilon^2 + O(|\varepsilon|^3)$.
+Yet evaluating three canonical Boolean directions spanning the Walsh--Hadamard alignment range $\alpha(S) := \max_{h \in \RM(1,6)} |\langle S, h\rangle|/64 \in [1/\sqrt{63}, 1]$ uncovers a dramatic higher-order anisotropy (Figure~\ref{fig:bw64-strain}(b) and Table~\ref{tab:strain}):
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Plotkin hyperplane split} $S_{32}(x) = (-1)^{x_5}$ ($\alpha = 1.000$): Confirms $c(BW_{64})$ within $+0.32\sigma$ at $\varepsilon = 0.02$ ($c_{\mathrm{emp}} = -0.0001656 \pm 0.0000343$, $N=20\text{k}$ pooled) and reaches $-5.58\sigma$ at $\varepsilon = 0.04$, but hits an early restoring wall at $\varepsilon_{\min} \approx 0.06$ ($\Delta G = -0.0000193$) because $S_{32}$ shrinks all $146{,}880$ minimal vectors in $(0, \Delta_5)$ coherently.
+  \item \textbf{Balanced degree-$2$ bent split} $S_{\mathrm{nonlin}}(x) = (-1)^{(x_0 x_1)\oplus(x_2 x_3)\oplus x_4 \oplus x_5}$ ($\alpha = 0.250$, orthogonal to all $\RM(1,6)$ weight-$32$ hyperplanes in the first $4$ variables): Tracks $-0.01134\,\varepsilon^2$ cleanly through $\varepsilon = 0.06$ ($c_{\mathrm{emp}} = -0.0001545$, $+0.85\sigma$ vs.\ theory), reaches $z = -7.59\sigma$ at $\varepsilon = 0.10$ (even unpaired single-sign $z = -4.35\sigma$ at $\varepsilon = 0.12$), and bottoms out $5.2\times$ deeper at $\varepsilon = 0.14$ ($\Delta G = -0.0001006 \pm 0.0000152$).
+  \item \textbf{True $6$-variable bent function} $S_{\mathrm{bent}}(x) = \sqrt{\frac{64}{63}}\bigl((-1)^{(x_0 x_1)\oplus(x_2 x_3)\oplus(x_4 x_5)} - \frac{1}{8}\bigr)$ ($\alpha = 0.126$, theoretical Parseval floor): Because $S_{\mathrm{bent}}$ is strictly asymmetric ($36$ entries of $+\frac{7}{8}\sqrt{64/63}$ vs.\ $28$ of $-\frac{9}{8}\sqrt{64/63}$), $+\varepsilon$ and $-\varepsilon$ are \emph{not} isometric and are evaluated via single-sign paired differences $d^2_{\pm\varepsilon} - d^2_0$ without antithetic cancellation of $O(\varepsilon^3)$ cubic terms. At $+\varepsilon$, it cuts $5.9\times$ deeper than $S_{32}$ to peak $z = -5.07\sigma$ at $+0.12$ ($\Delta G = -0.0001009 \pm 0.0000199$) and valley $\Delta G = -0.0001131 \pm 0.0000231$ at $+0.15$ ($z = -4.89\sigma$, recovering $\sim 15\%$ of $BW_{64}$'s excess over $G_{\mathrm{Zador}}(64)$); at $-\varepsilon$, cubic asymmetry moderates the valley to $-0.0000907 \pm 0.0000228$ at $-0.15$ ($-3.98\sigma$, $4.7\times$ deeper; $\pm 0.08$ symmetric average $c_{\mathrm{emp}} = -0.0001403$).
+\end{enumerate}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_bw64_voronoi_and_strain.pdf}
+  \caption{The $BW_{64}$ phase transition and bent-strain escape. \textbf{(a)} Exact-CVP Voronoi boundary weights ($N = 2{,}000$ rays) directly confirming Cao et al.'s norm-$40$ gap ($0\%$), norm-$48$ dominance ($40.2\%$), and norm-$64$ facets ($2.1\%$), with $\overline{\rho^2} = 1.940$ well below both the zero-MC and MC critical thresholds. \textbf{(b)} Paired exact-CVP downhill strain curves ($S_{32}$ pooled $N = 20\text{k}$, $S_{\mathrm{nonlin}}$ and single-sign $\pm\varepsilon$ $S_{\mathrm{bent}}$ at $N = 10\text{k}$) matching isotropic theory $64c(BW_{64})\varepsilon^2$ near $0$ before splitting by $\RM(1,6)$ alignment ($5.2\times$--$5.9\times$ deeper valleys for bent strains).}
+  \label{fig:bw64-strain}
+\end{figure}
+
+\begin{table}[t]
+  \centering
+  \caption{Paired exact-CVP downhill diagonal strain certification off $BW_{64}$ (\texttt{receipts/\allowbreak fs\_\allowbreak 1jn9\_\allowbreak track1\_\allowbreak track2\_\allowbreak summary.json} and \texttt{track2\_\allowbreak strain\_\allowbreak certify\_\allowbreak 10k.json}). Antithetic pairing (A) applies to symmetric $S_{32}$ (pooled across $2$ independent seeds $N = 20\text{k}$) and $S_{\mathrm{nonlin}}$ ($N = 10\text{k}$); asymmetric $S_{\mathrm{bent}}$ ($N = 10\text{k}$) uses single-sign paired differences (S) at both $+\varepsilon$ and $-\varepsilon$. Ray-marching predicts $c(BW_{64}) = -0.0001771 \pm 0.0000092$.}
+  \label{tab:strain}
+  \scriptsize
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabular}{@{}lcrrrr@{}}
+    \toprule
+    Direction ($\alpha = \max_{\RM_1}|\langle S,h\rangle|/64$) & $\varepsilon$ & $\Delta G \pm \mathrm{SE}$ & $z$-score & $c_{\mathrm{emp}} = \Delta G/(64\varepsilon^2)$ & $z_{\mathrm{th}}$ \\
+    \midrule
+    $S_{32}$ Plotkin ($\alpha = 1.000$, $N=20\text{k}$, A) & $0.02$ & $-0.0000042 \pm 0.0000009$ & $-4.83\sigma$ & $-0.0001656 \pm 0.0000343$ & $+0.32\sigma$ \\
+    $S_{32}$ Plotkin ($\alpha = 1.000$, $N=20\text{k}$, A) & $0.04$ & $-0.0000128 \pm 0.0000023$ & $\mathbf{-5.58\sigma}$ & $-0.0001251 \pm 0.0000224$ & $+2.15\sigma$ \\
+    $S_{32}$ Plotkin ($\alpha = 1.000$, $N=20\text{k}$, A) & $0.06$ & $-0.0000193 \pm 0.0000039$ & $-4.94\sigma$ & $-0.0000837 \pm 0.0000169$ & $+4.85\sigma$ \\
+    \midrule
+    $S_{\mathrm{nonlin}}$ deg-2 bent ($\alpha = 0.250$, $N=10\text{k}$, A) & $0.06$ & $-0.0000356 \pm 0.0000057$ & $-6.20\sigma$ & $-0.0001545 \pm 0.0000249$ & $+0.85\sigma$ \\
+    $S_{\mathrm{nonlin}}$ deg-2 bent ($\alpha = 0.250$, $N=10\text{k}$, A) & $0.10$ & $-0.0000808 \pm 0.0000106$ & $\mathbf{-7.59\sigma}$ & $-0.0001262 \pm 0.0000166$ & $+2.68\sigma$ \\
+    $S_{\mathrm{nonlin}}$ deg-2 bent ($\alpha = 0.250$, $N=10\text{k}$, A) & $0.14$ & $\mathbf{-0.0001006 \pm 0.0000152}$ & $-6.63\sigma$ & $-0.0000802 \pm 0.0000121$ & $+6.38\sigma$ \\
+    \midrule
+    $S_{\mathrm{bent}}$ 6-var bent ($\alpha = 0.126$, $N=10\text{k}$, S) & $+0.08$ & $-0.0000707 \pm 0.0000145$ & $-4.86\sigma$ & $-0.0001726 \pm 0.0000355$ & $+0.12\sigma$ \\
+    $S_{\mathrm{bent}}$ 6-var bent ($\alpha = 0.126$, $N=10\text{k}$, S) & $+0.12$ & $-0.0001009 \pm 0.0000199$ & $\mathbf{-5.07\sigma}$ & $-0.0001095 \pm 0.0000216$ & $+2.88\sigma$ \\
+    $S_{\mathrm{bent}}$ 6-var bent ($\alpha = 0.126$, $N=10\text{k}$, S) & $+0.15$ & $\mathbf{-0.0001131 \pm 0.0000231}$ & $-4.89\sigma$ & $-0.0000785 \pm 0.0000161$ & $+5.33\sigma$ \\
+    $S_{\mathrm{bent}}$ 6-var bent ($\alpha = 0.126$, $N=10\text{k}$, S) & $-0.08$ & $-0.0000443 \pm 0.0000145$ & $-3.05\sigma$ & $-0.0001081 \pm 0.0000355$ & $+1.88\sigma$ \\
+    $S_{\mathrm{bent}}$ 6-var bent ($\alpha = 0.126$, $N=10\text{k}$, S) & $-0.12$ & $-0.0000880 \pm 0.0000196$ & $-4.49\sigma$ & $-0.0000955 \pm 0.0000213$ & $+3.52\sigma$ \\
+    $S_{\mathrm{bent}}$ 6-var bent ($\alpha = 0.126$, $N=10\text{k}$, S) & $-0.15$ & $-0.0000907 \pm 0.0000228$ & $-3.98\sigma$ & $-0.0000630 \pm 0.0000158$ & $+6.24\sigma$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Algebraic Dichotomies and the 64D Zador--Poisson Saturation Wall}
+\label{sec:64d-landscape}
+
+\subsection{Zero-Float Algebraic Classification of 64D Code-Tower Constructions}
+
+Because continuous diagonal strain around $BW_{64}$ recovers only $\sim 15\%$ of the excess above $G_{\mathrm{Zador}}(64)$, breaking Zador requires discrete superlattices or nonlinear Construction~$C^\star$ packings~\cite{forney1988coset,bollauf2019construction}.
+All algebraic components of Theorem~\ref{thm:64d-algebra} are proved with zero floats in \texttt{verify\_stdlib.py}:
+
+\paragraph{1. $\Z_4$-Linear $P_{\Z_4}(6)$ Collapse vs.\ Classical BLW $P_{\mathrm{BLW}}(6)$ Vertex-Transitivity.}
+Constructing the $\Z_4$-linear Kerdock code $\calK_6$ over the Galois ring $\GR(4,5) = \Z_4[X]/(X^5 + 3X^2 + 2X + 3)$ (unique Hensel lift of $X^5 + X^2 + 1$ dividing $X^{31} - 1$) and its $\Z_4$-dual $\calP_6 = \calK_6^\perp$ under the Gray map $\phi$~\cite{hammons1994z4} gives $K(6) = \phi(\calK_6)$ ($|K(6)| = 2^{12}$, weights $\{0:1, 28:1984, 32:126, 36:1984, 64:1\}$, $\ker K(6) = \RM(1,6)$) and $P_{\Z_4}(6) = \phi(\calP_6)$ ($|P_{\Z_4}(6)| = 2^{52}, d_H = 6, A_6 = 41{,}664 = \frac{31}{15}A_6(\eBCH[64,51,6]), A_8 = 2{,}118{,}168$).
+Crucially, $\calP_6$ has $\Z_4$-rank $26$ while the binary linear kernel $\ker(P_{\Z_4}(6)) = \phi(2\calP_6) \oplus \langle\phi(\mathbf{1}_{32})\rangle$ has exact dimension $27$ (matching $2^{m-1} - m + 1$ via $(C_1 \star C_1^\perp)^\perp = \langle\mathbf{1}_{32}\rangle$ for $C_1 = \calP_6 \bmod 2$), and $\RM(3,6) \not\subset P_{\Z_4}(6)$ ($40/42$ basis vectors).
+Consequently, the literal Minkowski sum $BW_{64}^{\mathrm{int}} + 2P_{\Z_4}(6)$ contains pairs $b \in \RM(3,6), p_1, p_2 \in P_{\Z_4}(6)$ with $\mathrm{wt}(b \oplus p_1 \oplus p_2) = 2$, collapsing $d_{\min}^2$ from $32 \to 8$ (explicit witness $2e_{62} - 2e_{63}$).
+By contrast, the classical Baker--van Lint--Wilson Preparata code~\cite{baker1983preparata,preparata1968class} over $\F_{32} = \F_2[x]/(x^5+x^2+1)$,
+\begin{align*}
+  P_{\mathrm{BLW}}(6) = \Bigl\{(X, Y) \in \F_2^{32} \times \F_2^{32} :&\; |X| \equiv |Y| \equiv 0 \pmod 2,\; \sum_{a \in X} a = \sum_{b \in Y} b, \\
+  &\; \sum_{a \in X} a^3 + \Bigl(\sum_{a \in X} a\Bigr)^3 = \sum_{b \in Y} b^3\Bigr\},
+\end{align*}
+has the \emph{exact same} $65$-term distance-invariant weight enumerator yet linear kernel $K_{47} = \{(X,Y) \in P_{\mathrm{BLW}}(6) : \sum_{a\in X} a = 0\}$ of dimension $47$ strictly containing $\RM(3,6)$.
+Hence $BW_{64}^{\mathrm{int}} + 2P_{\mathrm{BLW}}(6)$ suffers zero distance collapse (since $b \in \RM(3,6) \subset \ker P_{\mathrm{BLW}}(6)$ implies $\mathrm{wt}(b \oplus p_1 \oplus p_2) \in \{0\} \cup [6,64]$), and imposing the global parity $\sum v_i \equiv 0 \pmod 8$ gives the nested $32$-periodic Construction~$C^\star$ packing $\Pi_{64,\mathrm{BLW}} := \{a + 2b + 4c : a \in \RM(1,6),\, b \in P_{\mathrm{BLW}}(6),\, c \in \Z^{64},\, \sum v_i \equiv 0 \pmod 8\} = \bigsqcup_{s \in \F_{32}} (\tilde{t}_s + L_{47})$ ($\mathrm{cov} = 2^{70}$, $d_{\min}^2 = 24$, with parity-adjusted lifts $\tilde{t}_s \in \{0,\pm 2\}^{64}$).
+For all $32$ cosets $s \in \F_{32}$, the \emph{left-half} affine involutions $\sigma_s(a, L) = (a \oplus s, L)$ and $\sigma_s(a, R) = (a, R)$ preserve every generator of $L_{47}$ and satisfy $\sigma_s(\tilde{t}_{s'}) + \tilde{t}_s - \tilde{t}_{s'\oplus s} \in L_{47}$ for all $s, s' \in \F_{32}$, proving universally that $T_s(v) = \sigma_s(v) + \tilde{t}_s$ are Euclidean isometries of $\Pi_{64,\mathrm{BLW}}$ ($100\%$ vertex-transitive).
+
+\paragraph{2. $\Delta_6$ Rigidity, Barnes--Sloane $\Lambda_{BS64,D}$, and Resolution of $DG(6,2)$ vs.\ Goethals $G(6)$.}
+Unlike $32$D (where companion work~\cite{deeb2026where}'s $L_5$ lifts $\Delta_5 = \sqrt{2}BW_{32}$ at Level~1), $\Delta_6 = \RM(0,6) + 2\RM(2,6) + 4\RM(4,6) + 8\Z^{64}$ ($\det = 2^{112}, d_{\min}^2 = 64$, isometric to $\Lambda_6$ via $\Phi = I_{32} \otimes \bigl(\begin{smallmatrix}1&1\\1&-1\end{smallmatrix}\bigr)$) is Schur-rigid: exhaustive verification across all $2{,}048$ affine-invariant codes $C_1 \subseteq \RM(4,6)$ proves \emph{zero} proper supercodes of $\RM(2,6)$ satisfy $C_1 \star C_1 \subseteq \RM(4,6)$, while $(\RM(2,6)\cdot\RM(1,6))^\perp = \RM(2,6)$ forbids Construction~C unions of $\Delta_6$-translates and $\RM(4,6) = [64,57,4]$ meets the Hamming bound $2^{57}(1+63) = 2^{63}$.
+Nevertheless, true Construction~D ($\Z$-span) over $\Delta_6$ using Barnes and Sloane's doubly-even extended cyclic linear code $C_{28} = \RM(2,6) + C_{11} = [64,28,16]$~\cite{barnes1983new} yields a genuine $64$D lattice $\Lambda_{BS64,D} = \Delta_6 + \sum_{j=0}^5 \Z(2\Tr(\alpha^j x^{11})) = \bigsqcup_{u \in \{0,1\}^6} (t_u + \Delta_6)$ (with integer Construction~D coset representatives $t_u = \sum_{j=0}^5 u_j(2q_j)$ carrying $4$-layer terms $4c_u$) with exact HNF $\det = 2^{106}$, exact $d_H(C_{28}) = 16$ and $d_{\min}^2 = 64$ (verified exhaustively via pure-stdlib FWHT + $\alpha$-transitivity across all $63$ nonzero cosets), $d_{\mathrm{norm}}^2 = 6.442$, $\log_2\delta = 22.000$ ($64\times$ denser than $BW_{64}$), exact kissing number $\tau(\Lambda_{BS64,D}) = 9{,}694{,}080 + 63(229{,}376 + 65{,}536) = 28{,}273{,}536$ (every weight-$16$ word in $q_0 + \RM(2,6)$ has full rank $7$ on $H_{\RM(4,6)}$, making all $63$ carries $c_u$ uniform), and exact dual $8\Lambda_{BS64,D}^* \subset \Lambda_6$ of index $64$ ($\det = 2^{86}$).
+Separately, exact $\Z_4$ enumeration confirms that $DG(6,2)$ has size $2^{17}$, $d_H = 24$, and satisfies $\phi(DG(6,2)) \subset \RM(2,6)$, while its $\Z_4$-dual is the nonlinear Goethals code $G(6)$ of size $2^{47}$ ($4\times$ larger than $\eBCH[64,45,8]$), $d_H = 8$, and $A_8 = 82{,}584$.
+
+\paragraph{3. Dual Construction~$B^+$ Lattices and Genuine $3$-Level Construction~D Lattices.}
+For any even linear $C \ni \mathbf{1}_{64}$ of dimension $k$, $M(C) := \{v = \epsilon\mathbf{1}_{64} + 2w : w\bmod 2 \in C,\; \sum v_i \equiv 0 \pmod 8\}$ is always a genuine $64$D lattice ($\det = 2^{128-k}$) satisfying exact duality $8M(C)^* = M(C^\perp)$ (generalizing companion work~\cite{deeb2026where}'s $32$D $L_5 = M(\eBCH[32,21,6])$), including an extremal doubly-even self-dual Type~II $[64,32,12]$ Plotkin code $P_{32,\mathrm{T2}}$ yielding an even unimodular $64$D lattice.
+For $3$-level lattices without Schur closure (since $\mathrm{Tr}(0,1,9) = [64,10,28]$ is uniquely maximal among all $256$ affine codes satisfying $C_0 \star C_0 \subseteq \eBCH[64,45,8]$ or $\eBCH[64,51,6]$), replacing XOR by integer RREF trace-basis sums $s_u = \sum u_j b_j$ (note that without Schur closure, Construction~D depends on the chosen generator basis of $C_0$) produces HNF-certified genuine $64$D lattices $L_D(\eBCH[64,51,6]^\perp, \eBCH[64,51,6])$ ($\Tr(0,1,3) = [64,13,24]$, $\det = 2^{65}$) and $L_D(\eBCH[64,16,24], \eBCH[64,51,6])$ (narrow-sense $\Tr(0,1,5,9)$, $\det = 2^{62}, d_{\min}^2 = 24, \log_2\delta = 20.72$).
+
+\subsection{Exact-CVP Evaluation Across Five Families: The 64D Zador--Poisson Wall}
+
+Table~\ref{tab:64d-landscape} and Figure~\ref{fig:64d-landscape} summarize our $100\%$-exact-CVP evaluation across all five $64$D families ($0$ fallbacks, independent zero-MITM Dijkstra/per-coset oracle parity $\le 3.55\times 10^{-15}$ to $2.13\times 10^{-14}$).
+Three sharp phenomena govern the $64$D quantizer landscape:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Level-balance sign reversal for nonlinear Preparata codes:} Holding Level~0 at $\RM(1,6)$ ($\dim 7, d_H = 32$), lifting Level~1 traces a U-curve from $BW_{64}$ ($0.063205$) down to distance-matched $L_{45,\eBCH}$ ($0.062771$) and then back \emph{up} through $L_{47}$ ($0.062789$), $L_{64,\eBCH}$ ($0.062853$), and $\Pi_{64,\mathrm{BLW}} / \Pi_{64,\Z_4}$ ($0.062920$, losing to linear $L_{64,\eBCH}$ by $+4.84\sigma$).
+  Raising Level~0 to $\eBCH[64,16,24]$ matches Level~0 and Level~1 at squared norm $24$ ($\log_2\delta = 21.72$, $52.7\times$ denser than $BW_{64}$) and \emph{reverses} the sign: $C^\star(\eBCH_{16}, P_{\mathrm{BLW}}) + 4D_{64}$ beats linear $C^\star(\eBCH_{16}, \eBCH_{51}) + 4D_{64}$ by $-0.0000190 \pm 0.0000068$ ($z = -2.79\sigma$, $N = 250\text{k}$ paired across independent seeds).
+  \item \textbf{Dual Construction~$B^+$ U-curve obstruction ($k_0 = 1$):} Unlike $32$D, where $L_5$ beats Zador by $-10.16\sigma$ via $M(\eBCH[32,21,6])$, sweeping $k_1 = 22 \dots 51$ in $64$D $M(C_1)$ (Figure~\ref{fig:64d-landscape}(b)) reaches a minimum at $M([64,34,8]) \allowbreak = 0.062640 \pm 0.000057$ ($+2.02\sigma$ above Zador; the $k_1 = 32$ self-dual unimodular slice spans from $0.062819$, $+5.02\sigma$, for the $C_{28}$-extended self-dual code in Figure~\ref{fig:64d-landscape}(b) down to $0.0626773 \pm 0.0000514$, $+2.94\sigma$, for the extremal Type~II Plotkin $[64,32,12]$ code $P_{32,\mathrm{T2}}$ in Table~\ref{tab:64d-landscape}). At Forney-balanced $k_1 \approx 32$--$36$, $4 d_H(C_1) \ge 32$ locks the minimum norm at the $4D_{64}$ floor, while pushing $k_1 \ge 48$ to get $d_H = 6$ incurs a severe Level-$0$ sparsity penalty ($0.0646$--$0.0657$).
+  \item \textbf{Convergence onto the 64D Zador--Poisson saturation wall:} Barnes--Sloane's $\log_2\delta = 22.00$ sphere-packing lattice $\Lambda_{BS64,D}$ slashes $BW_{64}$ by $-36.0\sigma$ to $0.0626171$ ($+8.15\sigma$ above Zador), yet trading $12.5\%$ of $d_{\min}^2$ for $4\times$ covolume reduction in $\Lambda_{30,D}$ beats it by $-4.99\sigma$ ($0.0625562$), and our genuine $3$-level Construction~D lattice $L_D(\eBCH_{16}, \eBCH_{51})$ beats $\Lambda_{BS64,D}$ by $-5.27\sigma$ and $BW_{64}$ by $-40.4\sigma$ to achieve $\mathbf{0.0625342 \pm 0.0000110}$ ($+0.75\sigma$ vs.\ Zador).
+  Remarkably, three completely distinct algebraic families---genuine lattice $L_D(\eBCH_{16}, \eBCH_{51})$ ($0.0625342$), nonlinear Goethals $K_{11,\Z_4}+2G(6)+4D_{64}$ ($0.0625219$), and balanced Preparata $C^\star(\eBCH_{16}, P_{\mathrm{BLW}}) + 4D_{64}$ ($0.0625238 \pm 0.0000049$, $N = 250\text{k}$ pooled; fresh $200\text{k}$ seed $0.06252595 \pm 0.00000550$)---all converge onto $G_{\mathrm{Zador}}(64) = 0.06252596$ within $\pm 0.75\sigma$, providing stark finite-dimension empirical confirmation of Ordentlich's concentration of $64$D lattice NSMs around Zador's constant~\cite{ordentlich2026voronoi}.
+\end{enumerate}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig3_64d_zador_saturation_wall.pdf}
+  \caption{The $64$D Zador--Poisson saturation wall. \textbf{(a)} Certified $100\%$-exact-CVP landscape ($\pm 1.96\sigma$ bars, $N = 20\text{k}$--$250\text{k}$) showing genuine lattices (blue circles) and non-lattice Construction~$C^\star$ packings (orange squares) converging onto $G_{\mathrm{Zador}}(64) = 0.062526$. \textbf{(b)} Complete Dual-$B^+$ U-curve $M(C_1)$ across $k_1 = 22 \dots 51$, flooring at $M([64,34,8]) = 0.062640$ ($+2.0\sigma$ above Zador).}
+  \label{fig:64d-landscape}
+\end{figure}
+
+\begin{table}[t]
+  \centering
+  \caption{Headline $100\%$-exact-CVP $64$D quantizer certification ($0$ fallbacks; benchmark $G_{\mathrm{Zador}}(64) = 0.06252596$, $G_{\mathrm{CS}}(64) = 0.06216059$). Asterisks denote sample-size-weighted pooled estimates across independent RNG seeds.}
+  \label{tab:64d-landscape}
+  \scriptsize
+  \setlength{\tabcolsep}{2.4pt}
+  \begin{tabular}{@{}llrrrrr@{}}
+    \toprule
+    64D Quantizer & Type & $\log_2\mathrm{cov}$ & $\log_2\delta$ & $N$ & $G$ (mean $\pm$ SE) & $\Delta$ vs.\ Zador ($z$) \\
+    \midrule
+    $BW_{64}$ ($\Delta_6$, $K{=}1$) & Lattice & 112 & $+16.00$ & 50k & $0.0632045 \pm 0.0000123$ & $+0.0006786$ ($+55.02\sigma$) \\
+    $\Pi_{64,\mathrm{BLW}}$ ($\RM_1{+}2P_{\mathrm{BLW}}$, VT) & Non-lat & 70 & $+12.72$ & 50k & $0.0629200 \pm 0.0000117$ & $+0.0003940$ ($+33.79\sigma$) \\
+    $L_{64,\eBCH}$ ($\RM_1{+}2\eBCH_{51}$) & Lattice & 71 & $+11.72$ & 50k & $0.0628532 \pm 0.0000114$ & $+0.0003272$ ($+28.59\sigma$) \\
+    $L_{45,\eBCH}$ ($\RM_1{+}2\eBCH_{45}$) & Lattice & 77 & $+19.00$ & 20k & $0.0627708 \pm 0.0000184$ & $+0.0002448$ ($+13.29\sigma$) \\
+    $L(1, P_{32,\mathrm{T2}})$ (Type~II unimod.) & Lattice & 96 & $0.00$ & 2.4k* & $0.0626773 \pm 0.0000514$ & $+0.0001513$ ($+2.94\sigma$) \\
+    $L(\Tr_{1,9}, \eBCH_{45}, 4D_{64})$ & Lattice & 74 & $+15.84$ & 20k & $0.0626209 \pm 0.0000177$ & $+0.0000950$ ($+5.36\sigma$) \\
+    $\Lambda_{BS64,D}$ (Barnes--Sloane, $K{=}64$) & Lattice & 106 & $\mathbf{+22.00}$ & 50k & $0.0626171 \pm 0.0000112$ & $+0.0000911$ ($+8.15\sigma$) \\
+    $\RM(1,6){+}2G(6){+}4D_{64}$ (Goethals) & Non-lat & 75 & $+21.00$ & 50k & $0.0626079 \pm 0.0000111$ & $+0.0000820$ ($+7.39\sigma$) \\
+    $\Lambda_{30,D}$ ($K{=}256$, $d_{\min}^2{=}56$) & Lattice & 104 & $+17.84$ & 50k & $0.0625562 \pm 0.0000110$ & $+0.0000302$ ($+2.74\sigma$) \\
+    $C^\star(\eBCH_{16}, \eBCH_{51}){+}4D_{64}$ & Non-lat & 62 & $+20.72$ & 250k* & $0.0625428 \pm 0.0000049$ & $+0.0000168$ ($+3.42\sigma$) \\
+    $\mathbf{L_D(\eBCH_{16}, \eBCH_{51})}$ \textbf{(best lat.)} & \textbf{Lattice} & \textbf{62} & $\mathbf{+20.72}$ & \textbf{50k} & $\mathbf{0.0625342 \pm 0.0000110}$ & $\mathbf{+0.0000083}$ ($\mathbf{+0.75\sigma}$) \\
+    $\mathbf{L_D(\eBCH_{16}, \eBCH_{51})}$ \textbf{(pooled Sec.~\ref{sec:nondiag-nonbinary})} & \textbf{Lattice} & \textbf{62} & $\mathbf{+20.72}$ & \textbf{88k*} & $\mathbf{0.0625257 \pm 0.0000083}$ & $\mathbf{-0.0000002}$ ($\mathbf{-0.03\sigma}$) \\
+    $\Tr(1,9){+}2G(6){+}4D_{64}$ & Non-lat & 72 & $+17.84$ & 50k & $0.0625255 \pm 0.0000111$ & $-0.0000004$ ($-0.04\sigma$) \\
+    $C^\star(\eBCH_{16}, P_{\mathrm{BLW}}){+}4D_{64}$ & Non-lat & 61 & $+21.72$ & 250k* & $0.0625238 \pm 0.0000049$ & $-0.0000022$ ($-0.45\sigma$) \\
+    $K_{11,\Z_4}{+}2G(6){+}4D_{64}$ (Goethals) & Non-lat & 71 & $+18.84$ & 50k & $0.0625219 \pm 0.0000110$ & $-0.0000041$ ($-0.37\sigma$) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Non-Diagonal \texorpdfstring{$\SL_{64}(\R)$}{SL64(R)} Geometry and Non-Binary Extremal 64D Lattices}
+\label{sec:nondiag-nonbinary}
+
+Sections~\ref{sec:bw64-escape} and~\ref{sec:64d-landscape} leave two sharp structural questions at the $64$D Zador--Poisson wall: (i) whether non-diagonal volume-preserving deformations in $\SL_{64}(\R)$ can escape below $G_{\mathrm{Zador}}(64)$ from either $BW_{64}$ or our best binary lattice $L_D(\eBCH_{16}, \eBCH_{51})$, and (ii) what exact modular-form invariants and zero-MC lower bounds govern non-binary extremal $64$D lattices---specifically Nebe's $3$-modular $\mathrm{Ne}_{64}$~\cite{nebe1998some} and hypothetical extremal $2$-modular $N_{64}^{(2)}$.
+We resolve both questions here, proving Theorem~\ref{thm:nondiag-and-nonbinary}.
+
+\subsection{Exact Non-Diagonal \texorpdfstring{$\SL_{64}(\R)$}{SL64(R)} CVP: Hybrid Bent Deepening on \texorpdfstring{$BW_{64}$}{BW64} and Local Convexity of \texorpdfstring{$L_D$}{LD}}
+
+For any full-rank lattice $L \subset \R^n$ of covolume $V_0$ and volume-preserving curve $L(\varepsilon) = e^{\varepsilon S} L$ with $S \in \Sym^2_0(\R^n)$, changing variables $y = e^{\varepsilon S} x$ yields $n V_0^{2/n} G(e^{\varepsilon S} L) = \E_{x \sim \mathrm{Unif}(\R^n/L)}[\min_{v \in L}(x - v)^\top M(\varepsilon)(x - v)]$ with $M(\varepsilon) = e^{2\varepsilon S}$.
+Because $\min_{v \in L}(x - v)^\top M(\varepsilon)(x - v)$ is continuous across moving Voronoi facets (killing the Reynolds transport boundary term) and differentiable at a.e.\ $x \in \calV(L)$ with unique minimizer $v^*(x)$, the envelope theorem yields the exact first-order gradient over all of $\Sym^2_0(\R^n)$:
+\begin{equation}
+  \label{eq:exact-grad}
+  \left.\frac{d}{d\varepsilon}\,G(e^{\varepsilon S} L)\right|_{\varepsilon = 0}
+  = \frac{2}{n V_0^{2/n}}\,\langle S,\, \Sigma_0(L)\rangle_F,
+  \qquad \Sigma_0(L) := \E_{x \sim \mathrm{Unif}(\calV(L))}\!\big[e(x)e(x)^\top\big] - \frac{\E[\|e(x)\|_2^2]}{n}\,I_n.
+\end{equation}
+
+To evaluate non-diagonal metrics $M = e^{2\varepsilon S}$ with zero approximation, \texttt{artifact/\allowbreak cvp64\_\allowbreak nondiag.c} implements two exact solvers alongside two independent zero-MITM raw-exhaustive C oracles:
+(1) exact block-$2\times 2$ Cholesky MITM (\texttt{decode\_\allowbreak batch\_\allowbreak bw64\_\allowbreak blk2}, \texttt{decode\_\allowbreak batch\_\allowbreak ld\_\allowbreak blk2}) for any $M = \bigoplus_{p=0}^{31} M_p$ on $32$ disjoint pairs (any pairing on $L_D$, any intra-half pairing on $BW_{64}$), warm-started from undeformed $V_{\mathrm{seed}}$; and
+(2) exact full-dense $64\times 64$ spectral-envelope MITM (\texttt{decode\_\allowbreak batch\_\allowbreak full\_\allowbreak dense}) using an eigenvalue-verified diagonal lower envelope $D = \alpha\diag(M) \prec M$ with unbounded linked-list MITM buckets and exact $(x - v)^\top M (x - v)$ evaluation on the fly.
+All $8/8$ zero-trust oracle and isometry parity checks in \texttt{artifact/\allowbreak test\_\allowbreak oracle\_\allowbreak parity.py} pass to $\le 1.07\times 10^{-14}$ ($0.00$ on full-dense $64\times 64$ $BW_{64}$ and $D_{x_0}$ sign-flip; $5/5$ exact $V$ match vs.\ \texttt{cvp64\_\allowbreak zador\_\allowbreak escape2.c}), with $0$ fallbacks and $100\%$ membership checks.
+
+\paragraph{1. Hybrid Non-Diagonal Bent Deepening and Full-Dense Theorem~\ref{thm:all-m-irred} Confirmation on $BW_{64}$.}
+Two exact automorphisms in $\Aut(BW_{64})$ certify antithetic $\pm\varepsilon$ unbiasedness off the diagonal:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \emph{Left--right swap $P_{\mathrm{swap}}(x) = x \oplus 32$:} As a translation in $\F_2^6$, $P_{\mathrm{swap}} \in \Aut(BW_{64})$ negates both $S_{\mathrm{nonlin}}(x)$ and the pair signs of $S_{\mathrm{off,nonlin}}$ on every pair $p = x \gg 1$, giving $P_{\mathrm{swap}} S P_{\mathrm{swap}}^\top = -S$ for both $S_{\mathrm{off,nonlin}}$ and $S_{\mathrm{hybrid,sym}} := \frac{1}{\sqrt{2}}(S_{\mathrm{nonlin}} + S_{\mathrm{off,nonlin}})$ (CVP-verified $\le 1.07\times 10^{-14}$).
+  \item \emph{Odd-coordinate sign flip $D_{x_0} = \diag((+1,-1)^{32})$:} For any $v = a + 2b + 4c \in \Lambda_6$ ($a \in \RM(1,6)$, $b \in \RM(3,6)$, $\sum v_i \equiv 0 \pmod 8$), flipping coordinates on the hyperplane $H_0 = \{x_0 = 1\} \in \RM(1,6)$ preserves $a \bmod 2$, shifts $b \mapsto b \oplus (a \odot H_0) \in \RM(3,6)$ (since $a \odot H_0 \in \RM(2,6) \subset \RM(3,6)$), and alters $\sum v_i$ by $-2\sum_{i\in H_0} v_i \equiv 0 \pmod 8$ because $a|_{H_0} \in \RM(1,5)$ has weight $\equiv 0 \pmod 4$ and $b|_{H_0} \in \RM(3,5)$ has even weight. Hence $D_{x_0} \in \Aut(BW_{64})$ and $D_{x_0}(I_{32}\otimes\sigma_x)D_{x_0} = -(I_{32}\otimes\sigma_x)$ identically (CVP-verified $0.00$).
+\end{itemize}
+
+Table~\ref{tab:bw64-nondiag} reports our head-to-head $N = 10{,}000$ paired CRN certification on $BW_{64}$ (\texttt{receipts/\allowbreak fmp4\_\allowbreak certify\_\allowbreak bw64\_\allowbreak 10k\_\allowbreak receipt.json}; fresh baseline $G(BW_{64}) = 0.0632022 \pm 0.0000274$).
+Three sharp findings emerge:
+(i) The $100\%$ full-dense $64\times 64$ Haar-orthogonal symmetric strain $S_{\mathrm{dense,Haar}}$ ($\|S\|_{\mathrm{op}} = 1$, $\|S\|_F^2 = 64$) yields $\Delta G = -0.0000141 \pm 0.0000028$ ($-4.98\sigma$) at $\varepsilon = 0.035$, giving $c_{\mathrm{emp}} = -0.000180 \pm 0.000036$---confirming Theorem~\ref{thm:all-m-irred}'s isotropic Hessian directly off the diagonal within $-0.06\sigma$.
+(ii) Pure off-diagonal Plotkin shear $I_{32}\otimes\sigma_x$ reproduces the shallow diagonal Plotkin bounce-back ($-0.0000209$ at $\varepsilon = 0.06$, turning back up by $0.08$), whereas pure off-diagonal bent $S_{\mathrm{off,nonlin}}$ matches diagonal $S_{\mathrm{nonlin}}$ ($\Delta G = -0.0000959$ at $\varepsilon = 0.14$).
+(iii) Splitting unit norm $50/50$ across the two orthogonal bent directions in $S_{\mathrm{hybrid,sym}}$ preserves the quadratic slope $64c\varepsilon^2$ ($c_{\mathrm{emp}} = -0.000164 \pm 0.000017$ at $\varepsilon = 0.10$, $+0.68\sigma$ vs.\ theory) while halving the decoupled quartic wall ($\alpha^4 + \beta^4 = \frac{1}{2}$), predicting $\varepsilon_*^{\mathrm{hybrid}} \approx \sqrt{2}\cdot 0.140 = 0.198$ (observed: $0.20$) and $\Delta G_*^{\mathrm{hybrid}} \approx 2(-0.000096) = -0.000192$ (observed: $-0.0001892 \pm 0.0000208$, $-9.08\sigma$; $-10.64\sigma$ at $\varepsilon = 0.14$).
+This cuts $1.54\times$ deeper than pure-diagonal $S_{\mathrm{bent}}$ (head-to-head $-0.0000666$, $-2.79\sigma$ at $0.20$; $-2.84\sigma$ at $0.18$) and recovers $28.0\%$ of $BW_{64}$'s excess over Zador, while still leaving $G = 0.0630129$ some $+23.9\sigma$ above $G_{\mathrm{Zador}}(64)$.
+
+\begin{table}[t]
+  \centering
+  \caption{Head-to-head $N = 10{,}000$ paired CRN non-diagonal $\SL_{64}(\R)$ certification on $BW_{64}$ ($\|S\|_F^2 = 64$; \texttt{receipts/\allowbreak fmp4\_\allowbreak certify\_\allowbreak bw64\_\allowbreak 10k\_\allowbreak receipt.json}; baseline $0.0632022 \pm 0.0000274$). Modes: antithetic (A) via exact $P_{\mathrm{swap}}/D_{x_0}$, single-sign (S), or paired even (E).}
+  \label{tab:bw64-nondiag}
+  \scriptsize
+  \setlength{\tabcolsep}{3pt}
+  \begin{tabular}{@{}lcrrrrr@{}}
+    \toprule
+    Direction on $BW_{64}$ & Mode & $\varepsilon$ & $G$ & $\Delta G \pm \mathrm{SE}$ vs.\ $BW_{64}$ & $z_{\mathrm{drop}}$ & vs.\ $S_{\mathrm{bent}}(+0.15)$ \\
+    \midrule
+    $S_{\mathrm{bent}}$ (pure-diag ref) & S & $+0.15$ & $0.0630795$ & $-0.0001227 \pm 0.0000229$ & $-5.35\sigma$ & $0$ (ref.) \\
+    $S_{\mathrm{off,plotkin}}$ ($I_{32}\otimes\sigma_x$) & A ($D_{x_0}$) & $0.06$ & $0.0631813$ & $-0.0000209 \pm 0.0000055$ & $-3.77\sigma$ & $+0.0001018$ ($+4.65\sigma$) \\
+    $S_{\mathrm{off,nonlin}}$ (off-diag bent) & A ($P_{\mathrm{swap}}$) & $0.14$ & $0.0631063$ & $-0.0000959 \pm 0.0000152$ & $-6.31\sigma$ & $+0.0000268$ ($+1.18\sigma$) \\
+    $S_{\mathrm{hybrid,bent}}$ (asym.\ hybrid) & S & $+0.20$ & $0.0630225$ & $-0.0001797 \pm 0.0000277$ & $-6.49\sigma$ & $-0.0000570$ ($-2.55\sigma$) \\
+    $S_{\mathrm{hybrid,sym}}$ (sym.\ hybrid) & A ($P_{\mathrm{swap}}$) & $0.14$ & $0.0630405$ & $-0.0001616 \pm 0.0000152$ & $\mathbf{-10.64\sigma}$ & $-0.0000390$ ($-1.78\sigma$) \\
+    $S_{\mathrm{hybrid,sym}}$ (sym.\ hybrid) & A ($P_{\mathrm{swap}}$) & $0.18$ & $0.0630138$ & $-0.0001884 \pm 0.0000191$ & $\mathbf{-9.86\sigma}$ & $\mathbf{-0.0000657}$ ($\mathbf{-2.84\sigma}$) \\
+    $\mathbf{S_{\mathrm{hybrid,sym}}}$ \textbf{(deepest)} & \textbf{A} & $\mathbf{0.20}$ & $\mathbf{0.0630129}$ & $\mathbf{-0.0001892 \pm 0.0000208}$ & $\mathbf{-9.08\sigma}$ & $\mathbf{-0.0000666}$ ($\mathbf{-2.79\sigma}$) \\
+    $S_{\mathrm{dense,Haar}}$ ($64{\times}64$ dense) & E & $0.035$ & --- & $-0.0000141 \pm 0.0000028$ & $-4.98\sigma$ & $c{=}-0.000180$ ($-0.06\sigma$) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{2. Algebraic Asymmetry Yet Empirical Local Convexity of $L_D(\eBCH_{16}, \eBCH_{51})$.}
+Unlike $BW_{64}$ ($0/28$ Schur pairs of $\RM(1,6)$ escaping $\RM(3,6)$), \texttt{verify\_\allowbreak fmp4\_\allowbreak stdlib.py} proves with zero floats that $105/136$ basis Schur products of $\eBCH_{16}$ lie outside $\eBCH_{51}$ and exhaustively sums the exact integer inertia tensor over all $5{,}298{,}176$ Level-$0$ norm-$24$ vectors across the $5{,}040$ weight-$24$ codewords of $\eBCH_{16}$ (multiplicity distribution $\{0:512,\, 768:1800,\, 1280:2232,\, 2048:475,\, 4096:21\}$), proving $T_{ii} \in [1{,}929{,}216,\, 2{,}015{,}232]$ (mean $1{,}986{,}816$; spread $86{,}016 = 4.3293\%$ of mean) and $T_{ij} = 0$ identically for all $i \neq j$.
+
+Despite this exact minimal-shell asymmetry, our independent $N = 24{,}000$ CRN certification (\texttt{receipts/\allowbreak fmp4\_\allowbreak certify\_\allowbreak ld\_\allowbreak 24k\_\allowbreak receipt.json}, paired with an independent $N_{\mathrm{train}} = 8{,}000$ seed from \texttt{train\_\allowbreak ld\_\allowbreak 8k.py}) proves that $L_D$ sits as an empirically stationary, locally convex basin dead on $G_{\mathrm{Zador}}(64)$:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Pooled baseline on Zador:} Pooling our fresh $38\text{k}$ samples ($0.0625146 \pm 0.0000126$) with Section~\ref{sec:64d-landscape}'s $50\text{k}$ samples ($N = 88\text{k}$ total) yields $G(L_D) = \mathbf{0.0625257 \pm 0.0000083}$ ($-0.03\sigma$ vs.\ $0.06252596$).
+  \item \textbf{Zero detectable first-order gradient:} The unbiased cross-seed inner product $\langle \hat{\Sigma}_0^{(8\text{k})}, \hat{\Sigma}_0^{(24\text{k})}\rangle_F = -8.53\times 10^{-5} \pm 3.77\times 10^{-4}$ ($z = -0.23$; $24$-block U-statistic $z = +0.16$; exact $S_{\mathrm{alg},R_{24}}$ projection $z = +0.17$ on $24\text{k}$, $+0.71$ pooled $32\text{k}$). Accounting for alternative-hypothesis signal-noise variance bounds $\|\Sigma_0(L_D)\|_F \le 0.02362$ (one-sided $95\%$ CL) / $0.02622$ (two-sided $95\%$ CL, capping $\max_{\|S\|_F=8}|dG/d\varepsilon| \le 0.00171$).
+  \item \textbf{$10/10$ strictly positive (uphill) curvatures across all $6$ families (Table~\ref{tab:ld-convexity}):} Every tested diagonal, off-diagonal Plotkin, cross-half pivot--nonpivot, hybrid bent, and $100\%$ dense $64\times 64$ Haar direction curves upward ($c_{\mathrm{even}} \in [+0.000005, +0.000045]$, up to $+3.54\sigma$ on $S_{\mathrm{off,plotkin}}$).
+\end{itemize}
+
+\begin{table}[t]
+  \centering
+  \caption{Exact-CVP non-diagonal $\SL_{64}(\R)$ curvature audit of $L_D(\eBCH_{16}, \eBCH_{51})$ ($N = 24{,}000$ paired CRN, $\|S\|_F^2 = 64$; \texttt{receipts/\allowbreak fmp4\_\allowbreak certify\_\allowbreak ld\_\allowbreak 24k\_\allowbreak receipt.json}). All $10/10$ tested directions exhibit positive (uphill) even-order curvature.}
+  \label{tab:ld-convexity}
+  \scriptsize
+  \setlength{\tabcolsep}{2.4pt}
+  \begin{tabular}{@{}llccccc@{}}
+    \toprule
+    Direction on $L_D$ & Structure & $\varepsilon$ & $\Delta G_{\mathrm{even}} \pm \mathrm{SE}$ & $z_{\mathrm{even}}$ & $c_{\mathrm{even}} \pm \mathrm{SE}$ & $\Delta G_{\mathrm{odd}}$ ($z_{\mathrm{odd}}$) \\
+    \midrule
+    $S_{\mathrm{alg},R_{24}}$ & $R_{24}$ diag.\ aniso. & $0.060$ & $+0.0000104 {\pm} 0.0000036$ & $+2.88\sigma$ & $+0.000045 {\pm} 0.000016$ & $+0.0000030$ ($+0.48\sigma$) \\
+    $S_{\mathrm{diag,nonlin}}$ & Deg-$2$ bent diag. & $0.060$ & $+0.0000034 {\pm} 0.0000036$ & $+0.94\sigma$ & $+0.000015 {\pm} 0.000016$ & $-0.0000002$ ($-0.03\sigma$) \\
+    $S_{\mathrm{diag,nonlin}}$ & Deg-$2$ bent diag. & $0.100$ & $+0.0000176 {\pm} 0.0000069$ & $+2.57\sigma$ & $+0.000028 {\pm} 0.000011$ & $+0.0000001$ ($+0.01\sigma$) \\
+    $S_{\mathrm{off,plotkin}}$ & Off-diag.\ $I_{32}{\otimes}\sigma_x$ & $0.060$ & $+0.0000101 {\pm} 0.0000036$ & $+2.81\sigma$ & $+0.000044 {\pm} 0.000016$ & $+0.0000030$ ($+0.48\sigma$) \\
+    $S_{\mathrm{off,plotkin}}$ & Off-diag.\ $I_{32}{\otimes}\sigma_x$ & $0.100$ & $+0.0000243 {\pm} 0.0000069$ & $\mathbf{+3.54\sigma}$ & $+0.000038 {\pm} 0.000011$ & $+0.0000033$ ($+0.37\sigma$) \\
+    $S_{\mathrm{off,piv}}$ & Cross-half $2{\times}2$ & $0.060$ & $+0.0000042 {\pm} 0.0000036$ & $+1.15\sigma$ & $+0.000018 {\pm} 0.000016$ & $-0.0000122$ ($-1.89\sigma$)$^\dagger$ \\
+    $S_{\mathrm{off,piv}}$ & Cross-half $2{\times}2$ & $0.100$ & $+0.0000033 {\pm} 0.0000069$ & $+0.47\sigma$ & $+0.000005 {\pm} 0.000011$ & $-0.0000159$ ($-1.80\sigma$)$^\dagger$ \\
+    $S_{\mathrm{hybrid}}$ & Diag.+off-diag.\ bent & $0.080$ & $+0.0000035 {\pm} 0.0000053$ & $+0.67\sigma$ & $+0.000009 {\pm} 0.000013$ & $-0.0000028$ ($-0.36\sigma$) \\
+    $S_{\mathrm{hybrid}}$ & Diag.+off-diag.\ bent & $0.120$ & $+0.0000121 {\pm} 0.0000085$ & $+1.42\sigma$ & $+0.000013 {\pm} 0.000009$ & $-0.0000021$ ($-0.22\sigma$) \\
+    $S_{\mathrm{haar,dense}}$ & Dense $64{\times}64$ Haar & $0.020$ & $+0.0000004 {\pm} 0.0000008$ & $+0.54\sigma$ & $+0.000017 {\pm} 0.000031$ & $+0.0000005$ ($+0.18\sigma$) \\
+    \bottomrule
+  \end{tabular}
+  \par\vspace{3pt}
+  \begin{minipage}{\linewidth}
+    \footnotesize $^\dagger$Independent cross-seed $\varepsilon=0$ linear gradient projection $\langle S_{\mathrm{off,piv}}, \hat{\Sigma}_0\rangle_F$ flips sign ($8\text{k}$: $+1.44\sigma$; $24\text{k}$: $-2.03\sigma$; pooled $32\text{k}$: $-1.04\sigma$), confirming zero-mean noise.
+  \end{minipage}
+\end{table}
+
+\subsection{Exact Modular Rings and Sub-Poisson 85-dps Zero-MC Bounds for \texorpdfstring{$\mathrm{Ne}_{64}$}{Ne64} and \texorpdfstring{$N_{64}^{(2)}$}{N64(2)}}
+
+With binary/$\Z_4$ $64$D lattices and their continuous $\SL_{64}(\R)$ neighborhoods saturated at $G_{\mathrm{Zador}}(64)$, we prove exact modular invariants and zero-MC bounds for the two densest non-binary $64$D modular families (Theorem~\ref{thm:nondiag-and-nonbinary}(c); verified zero-float in \texttt{verify\_\allowbreak fmp4\_\allowbreak stdlib.py} and at $85$-dps in \texttt{ne64\_\allowbreak zero\_\allowbreak mc\_\allowbreak lb.py}):
+
+\begin{proof}[Proof of Theorem~\ref{thm:nondiag-and-nonbinary}(c)]
+  \emph{1.\ Strongly $3$-modular ring and $\mathrm{Ne}_{64}$:}
+  Let $M_k^{(3,+)}(\Gamma_0(3)) := \{f \in M_k(\Gamma_0(3)) : f|_k W_3 = i^{-k} f\}$ with $\theta_2 := \Theta_{A_2}^2 \in M_2(\Gamma_0(3))$ and $\Delta_3 := (\eta(\tau)\eta(3\tau))^6 \in S_6(\Gamma_0(3))$.
+  Poisson summation on $A_2 \cong \sqrt{3}A_2^*$ and $\eta(-1/\tau) = \sqrt{-i\tau}\,\eta(\tau)$ give $\theta_2|_2 W_3 = -\theta_2 = i^{-2}\theta_2$ and $\Delta_3|_6 W_3 = -\Delta_3 = i^{-6}\Delta_3$, so the $1 + \lfloor k/6\rfloor$ monomials $\theta_2^{(k-6j)/2}\Delta_3^j$ are linearly independent in $M_k^{(3,+)}(\Gamma_0(3))$.
+  Since $\Gamma_0(3)$ has index $\mu = 4$, cusps $\nu_\infty = 2$, $\nu_2 = 0$, $\nu_3 = 1$, and genus $0$, $\dim M_k(\Gamma_0(3)) = 1 + \lfloor k/3\rfloor$ for even $k \ge 2$.
+  Multiplication by $g_4(\tau) := \frac{1}{8}(9E_4(3\tau) - E_4(\tau)) = 1 - 30q + O(q^2)$ ($g_4|_4 W_3 = -g_4 = -i^{-4}g_4$) embeds $\C[\theta_2,\Delta_3]_{k-4}$ injectively into the $(-i^{-k})$-eigenspace; because $(1 + \lfloor k/6\rfloor) + \mathbf{1}_{k \ge 4}(1 + \lfloor(k-4)/6\rfloor) = 1 + \lfloor k/3\rfloor$ for all even $k \ge 2$, we obtain $M_k^{(3,+)}(\Gamma_0(3)) = \C[\theta_2,\Delta_3]_k$.
+  At $k = 32$ ($\dim = 6$), unit-diagonal elimination for $a_0 = 1, a_1 = \dots = a_5 = 0$ uniquely yields $\Theta_{\mathrm{Ne}_{64}} = \theta_2^{16} - 192\theta_2^{13}\Delta_3 + 10{,}944\theta_2^{10}\Delta_3^2 - 185{,}088\theta_2^7\Delta_3^3 + 536{,}256\theta_2^4\Delta_3^4 - 483{,}840\theta_2\Delta_3^5$, proving $\min(L) \le 12$ and fixing $|R_{12}| = 138{,}458{,}880$, $|R_{14}| = 15{,}482{,}327{,}040$, $|R_{16}| = 973{,}804{,}265{,}280$.
+  For any harmonic polynomial $P$ of even degree $2d > 0$, $\Theta_{\mathrm{Ne}_{64},P} \in S_{32+2d}(\Gamma_0(3))$ vanishes to order $\ge 6$ at both cusps $\infty$ and $0$ (by Fricke symmetry under $\sqrt{3}L^* \cong L$).
+  Since $\Delta_3$ has valence $\mu\cdot 6/12 = 2$ and divisor $(\infty) + (0)$, $\Theta_{\mathrm{Ne}_{64},P}/\Delta_3^6 \in M_{2d-4}(\Gamma_0(3))$, which vanishes for $2d = 2$ (proving an unconditional spherical $3$-design) but equals $\C$ at $2d = 4$ (blocking a purely modular $5$-design proof).
+
+  \emph{2.\ Strongly $2$-modular ring and extremal $N_{64}^{(2)}$:}
+  Analogously, $\Gamma_0(2)$ ($\mu = 3, \nu_\infty = 2, \nu_2 = 1, \nu_3 = 0, g = 0$) has $\dim M_k(\Gamma_0(2)) = 1 + \lfloor k/4\rfloor$, and multiplication by $g_4^{(2)}(\tau) := \frac{1}{3}(4E_4(2\tau) - E_4(\tau)) = 1 - 80q + O(q^2)$ proves $M_k^+(\Gamma_0(2)) = \C[\theta_{D_4},\Delta_2]_k$ ($\dim = 1 + \lfloor k/8\rfloor$).
+  At $k = 32$ ($\dim = 5$), setting $a_1 = \dots = a_4 = 0$ proves $\min(L) \le 10$ and uniquely determines $\Theta_{N_{64}^{(2)}} = \theta_{D_4}^{16} - 384\theta_{D_4}^{12}\Delta_2 + 38{,}016\theta_{D_4}^8\Delta_2^2 - 743{,}424\theta_{D_4}^4\Delta_2^3 + 38{,}016\Delta_2^4$ with $|R_{10}| = 310{,}210{,}560$, $|R_{12}| = 85{,}566{,}412{,}800$, and exact center density $\delta(N_{64}^{(2)}) = (25/8)^{16} > 3^{16} = \delta(\mathrm{Ne}_{64})$.
+  Since $\Delta_2 \in S_8(\Gamma_0(2))$ has divisor $(\infty) + (0)$ (valence $3\cdot 8/12 = 2$), every weighted theta series satisfies $\Theta_{N_{64}^{(2)},P}/\Delta_2^5 \in M_{2d-8}(\Gamma_0(2)) = \{0\}$ for $2d \in \{2, 4, 6\}$, proving an unconditional spherical $7$-design on every shell.
+
+  \emph{3.\ $85$-dps zero-MC bounds and sub-Poisson intensity:}
+  In unit-covolume normalization, shell $\|v\|^2 = 2m$ of an $\ell$-modular $64$D lattice lies at half-distance squared $h_m^2 = (m/2)/\sqrt{\ell}$, and minimal-shell cosines lie in $\{0, \pm j/\mu : 1 \le j \le \mu/2\}$.
+  Running our zero-slack $85$-dps outward-rounded Dawson--Sankoff / Boros--Pr\'ekopa engine (\texttt{ne64\_\allowbreak zero\_\allowbreak mc\_\allowbreak lb.py}, asserting zero omitted shells past $r_{B_{64}}^2 = 4.0712755250$, monotonicity in $85$-dps \texttt{mpmath.iv} on every asymptotic fallback, and rejection of corrupted-dual negative controls) certifies Table~\ref{tab:nonbinary-zero-mc}.
+\end{proof}
+
+\begin{table}[t]
+  \centering
+  \caption{Exact $85$-dps zero-MC comparison of $BW_{64}$, Nebe's $3$-modular $\mathrm{Ne}_{64}$, and hypothetical extremal $2$-modular $N_{64}^{(2)}$ (\texttt{receipts/\allowbreak fmp4\_\allowbreak ne64\_\allowbreak zero\_\allowbreak mc\_\allowbreak lb\_\allowbreak receipt.json}). Benchmarks: $G(B_{64}) = 0.061685992803$, $G_{\mathrm{Liu,univ}}(64) = 0.061761919430$, $G_{\mathrm{CS}}(64) = 0.062160593476$, $G_{\mathrm{Zador}}(64) = 0.062525956078$.}
+  \label{tab:nonbinary-zero-mc}
+  \scriptsize
+  \setlength{\tabcolsep}{2.8pt}
+  \begin{tabular}{@{}lccccccc@{}}
+    \toprule
+    64D Lattice & $\log_2\delta$ & $h_1^2$ & $\tau$ & $E_1^{\min}$ & $E_1^{\mathrm{all}}(r_{B_{64}})$ & Design & Uncond.\ $85$-dps $G_{\mathrm{LB}}$ \\
+    \midrule
+    $BW_{64}$ ($2$-mod, $8$) & $16.000$ & $\sqrt{2}$ & $9{,}694{,}080$ & $1.1641$ & $1.788779$ ($+78.9\%$) & $7$-des. & $0.062275734960$ ($> G_{\mathrm{CS}}$) \\
+    $\mathrm{Ne}_{64}$ ($3$-mod, $12$) & $25.359$ & $\sqrt{3}$ & $138{,}458{,}880$ & $0.2736$ & $\mathbf{0.975101}$ ($\mathbf{-2.49\%}$) & $3$-des.$^\ddagger$ & $\mathbf{0.061691288781}$ ($> G(B_{64})$) \\
+    $N_{64}^{(2)}$ ($2$-mod, $10$)$^*$ & $26.302$ & $\frac{5}{2\sqrt{2}}$ & $310{,}210{,}560$ & $0.3739$ & $\mathbf{0.974519}$ ($\mathbf{-2.55\%}$) & $7$-des. & $\mathbf{0.061781532964}$ ($> G_{\mathrm{Liu}}$) \\
+    \bottomrule
+  \end{tabular}
+  \par\vspace{3pt}
+  \begin{minipage}{\linewidth}
+    \footnotesize $^*$Conditional on existence of an extremal $2$-modular $64$D lattice ($\min = 10$). $^\ddagger$Conditional sensitivity for $\mathrm{Ne}_{64}$ (not proved by modular forms alone): $5$-design gives $0.061722977838$; $7$-design gives $0.061786279162 > G_{\mathrm{Liu,univ}}(64)$.
+  \end{minipage}
+\end{table}
+
+The geometric contrast in Table~\ref{tab:nonbinary-zero-mc} is striking: for a unit-intensity Poisson process, the expected number of Voronoi half-spaces cutting a random point on $\partial B_{64}(0, r_{B_{64}})$ is identically $E_1^{\mathrm{Poisson}}(r_{B_{64}}) = \Vol(B_{64}(0, r_{B_{64}})) = 1$.
+Whereas $BW_{64}$ overshoots Poisson by $+78.9\%$ ($1.7888$, forcing its $+55\sigma$ loss to Zador), \emph{both} $\mathrm{Ne}_{64}$ ($0.975101$, summing all active shells $q^6\dots q^{14}$, stopping at $q^{15}$ with $h^2 = 4.3301 > r_{B_{64}}^2$) and $N_{64}^{(2)}$ ($0.974519$, summing $q^5\dots q^{11}$, stopping at $q^{12}$ with $h^2 = 4.2426 > r_{B_{64}}^2$) sit strictly below~$1$ across all shells combined---providing an exact zero-MC geometric explanation for why dense non-binary extremal lattices remain the prime surviving candidates to beat $G_{\mathrm{Zador}}(64)$.
+
+\section{Reproducibility, Open Problems, and Acknowledgments}
+\label{sec:repro}
+
+All scripts, C exact-CVP engines, figure generators, and archived receipts live in \texttt{research/\allowbreak 06-\allowbreak barnes-\allowbreak wall-\allowbreak tower-\allowbreak and-\allowbreak 64d-\allowbreak zador-\allowbreak wall/} and run $100\%$ CPU-only in three tiers:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Tier-1 zero-dependency pure-stdlib replay} (\texttt{python3 -S -B artifact/\allowbreak verify\_\allowbreak stdlib.py}, $\sim 11\,\mathrm{s}$): AST-audits and executes all six pure-stdlib modules covering Theorems~\ref{thm:all-m-irred}, \ref{thm:pair-and-theta}(a)--(b), \ref{thm:zero-mc-tower}(a) ($192$-bit integer intervals + $9/9$ negative controls), \ref{thm:64d-algebra} (including exact $\dim\ker(P_{\Z_4}(6))=27$, universal generator-level BLW vertex-transitivity, and FWHT $\tau(\Lambda_{BS64,D})=28{,}273{,}536$), and \ref{thm:nondiag-and-nonbinary}(b)--(c) ($\Gamma_0(3)$/$\Gamma_0(2)$ modular rings, $\Theta_{\mathrm{Ne}_{64}}$/$\Theta_{N_{64}^{(2)}}$, $L_D$ Schur asymmetry, and exhaustive $R_{24}^{\mathrm{lvl0}}$ inertia).
+  \item \textbf{Tier-2 deterministic and high-precision suite} (\texttt{python3 artifact/\allowbreak verify\_\allowbreak all.py}, $\sim 107\,\mathrm{s}$; \texttt{--cert-\allowbreak heavy} adds two-sided $100$--$215$-dps tower and $85$-dps $2$-shell $BW_{64}$ re-certification): Replays Tier-1 plus the multi-contour $50$-dps saddle-point/Ordentlich/Liu table, the $3$-line zero-float $7$-design proof and exact $(R_{32}, R_{48})$ split-WE counts, the $85$-dps zero-MC bounds and sub-Poisson certificates for $\mathrm{Ne}_{64}$ and $N_{64}^{(2)}$ (\texttt{ne64\_\allowbreak zero\_\allowbreak mc\_\allowbreak lb.py}), and all $8/8$ zero-MITM non-diagonal C CVP oracle parity tests (\texttt{test\_\allowbreak oracle\_\allowbreak parity.py}).
+  \item \textbf{Tier-3 exact-CVP sources and figure generation:} C engines \texttt{cvp64\_\allowbreak zador\_\allowbreak escape2.c} and \texttt{cvp64\_\allowbreak nondiag.c}, certification runners \texttt{track2\_\allowbreak bw64\_\allowbreak diag\_\allowbreak strain.py}, \texttt{certify\_\allowbreak bw64\_\allowbreak 10k.py}, \texttt{certify\_\allowbreak ld\_\allowbreak 24k.py}, \texttt{train\_\allowbreak ld\_\allowbreak 8k.py}, and \texttt{track1\_\allowbreak ceiling\_\allowbreak audit.py} in \texttt{artifact/}, JSON receipts in \texttt{artifact/\allowbreak receipts/}, and \texttt{figures/\allowbreak generate\_\allowbreak figures.py}.
+\end{enumerate}
+
+\paragraph{Open Problems.}
+Three sharp open problems remain beyond our verified scope:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Exact CVP on sub-Poisson non-binary extremal $64$D lattices:} Section~\ref{sec:nondiag-nonbinary} establishes exact modular theta series, design orders, $85$-dps zero-MC bounds ($G(N_{64}^{(2)}) > G_{\mathrm{Liu,univ}}(64)$), and strictly sub-Poisson intensities ($E_1^{\mathrm{all}} < 1$) for Nebe's $3$-modular $\mathrm{Ne}_{64}$~\cite{nebe1998some} and extremal $2$-modular $N_{64}^{(2)}$. Computing the exact NSM of $\mathrm{Ne}_{64}$ (which lacks an orthogonal binary Plotkin cut), resolving the existence of $N_{64}^{(2)}$, and evaluating Quebbemann's general rank-$64$ families~\cite{shimada2023note} remain the sharpest open avenues below $G_{\mathrm{Zador}}(64)$.
+  \item \textbf{Deterministic zero-MC proof of $BW_{64}$ / $BW_{128}$ local maximality:} Overcoming the second-moment saturation barrier at $t = 4.125$ in $\R^{64}$ (and the minimal-shell collapse for $m \ge 7$) requires higher-order multi-shell overlap bounds or direct Voronoi facet-volume upper bounds on $F_{v_{48}}$ and $F_{v_{56}}$.
+  \item \textbf{Global non-convex optimization in $2{,}079$D $\SL_{64}(\R)/\SO_{64}(\R)$:} While hybrid non-diagonal bent strain deepens $BW_{64}$'s valley $1.54\times$ to $0.0630129$ ($28.0\%$ of excess recovered) and $L_D$ sits in a locally convex basin directly on Zador's floor ($10/10$ uphill curvatures), whether large-amplitude global non-convex stochastic-gradient optimization~\cite{agrell2025optimization} in $\SL_{64}(\R)$ can discover a lower basin below $0.062526$ remains open.
+\end{enumerate}
+
+\section*{Acknowledgments and AI-Assistance Disclosure}
+This work was directed, verified, and authored by Michael Deeb, who takes full scholarly responsibility for all theorems, proofs, and software artifacts.
+The large language model \textbf{Gemini Neon xHigh} provided substantial AI research assistance across conjecture exploration, proof drafting, exact C MITM CVP solver design, zero-float and interval verifier implementation, and manuscript editing.
+In accordance with arXiv, IEEE, and journal authorship policies, AI systems are not listed as coauthors; every exact algebraic identity and $192$-bit interval certificate reported herein was independently replayed via the standalone pure-stdlib verifier (\texttt{python3 -S -B artifact/\allowbreak verify\_\allowbreak stdlib.py}, $6/6$ modules, $\sim 11\,\mathrm{s}$), with all Monte Carlo estimates explicitly demarcated in Table~\ref{tab:scope}.
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}

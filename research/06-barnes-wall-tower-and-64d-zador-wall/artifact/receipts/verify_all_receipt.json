@@ -1,0 +1,12 @@
+{
+  "cert_heavy": false,
+  "steps": {
+    "verify_stdlib": 11.03,
+    "benchmarks_50dps": 27.8,
+    "bw64_cross_pairs": 0.87,
+    "ne64_n64_zero_mc_85dps": 56.18,
+    "nondiag_oracle_parity": 6.75
+  },
+  "total_sec": 102.63,
+  "all_passed": true
+}

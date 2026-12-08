@@ -1,0 +1,15 @@
+{
+  "n_active_steps": 716,
+  "wall_sec": 1480.21,
+  "G_1shell_analytic_85dps_lb": "0.062264620969477340427",
+  "G_2shell_certified_85dps_lb": "0.062275734960055247782",
+  "G_prev_1shell_step5b": "0.062240544255002035",
+  "G_CS_64_saddle_50dps": "0.06216059347575977900450083837499176391569908043787",
+  "gain_vs_prev_1shell": "3.51907050532e-5",
+  "gain_2shell_over_1shell_same_grid": "1.11139905779e-5",
+  "margin_above_G_CS_64": "0.000115141484295",
+  "gap_below_G_Zador_64": "-0.00025022111773",
+  "crit_rho2_2shell_lb": "2.0872101795206",
+  "passes_kill_gate_plus_1e4": false,
+  "crosses_G_Zador_64": false
+}

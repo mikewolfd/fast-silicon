@@ -1,0 +1,44 @@
+{
+  "tests": {
+    "bw64_blk2_large_shear": {
+      "eps": 0.14,
+      "n_oracle": 5,
+      "max_err": 7.105427357601002e-15,
+      "ms_per_pt": 6.6
+    },
+    "bw64_full_dense": {
+      "eps": 0.025,
+      "n_oracle": 3,
+      "max_err": 0.0,
+      "ms_per_pt": 4.03
+    },
+    "ld_blk2_cross_half": {
+      "eps": 0.12,
+      "n_oracle": 3,
+      "max_err": 1.7763568394002505e-15,
+      "ms_per_pt": 12.13
+    },
+    "ld_full_dense_vs_blk2": {
+      "max_err": 3.552713678800501e-15,
+      "ms_per_pt_full": 2.03
+    },
+    "bw64_agl62_isometry": {
+      "max_err": 1.0658141036401503e-14
+    },
+    "ld_diag_warmstart": {
+      "max_err": 1.0658141036401503e-14
+    },
+    "bw64_off_plotkin_signflip_isometry": {
+      "eps": 0.08,
+      "n_checked": 5,
+      "max_err": 0.0
+    },
+    "libcvp64_ref_parity": {
+      "n_checked": 5,
+      "exact_V_match": true,
+      "max_err_blk": 3.552713678800501e-15,
+      "max_err_oracle": 1.7763568394002505e-15
+    }
+  },
+  "all_passed": true
+}
