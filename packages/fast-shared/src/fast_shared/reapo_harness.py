@@ -32,6 +32,14 @@ import numpy as np
 
 from .outcome_eval.hub_loader import sha256_sort_key
 from .outcome_eval.metrics import (
+    DEFAULT_AGRAPA_ALPHA,
+    DEFAULT_AGRAPA_BET_CAP,
+    DEFAULT_AGRAPA_PRIOR_VARIANCE,
+    DEFAULT_LOSSLESS_TOLERANCE,
+    MIN_SEQUENTIAL_POOL_SIZE,
+    PairedBettingEProcess,
+    PairedBettingGateResult,
+    SequentialVerdict,
     compute_effective_item_scores,
     compute_paired_se,
     compute_unpaired_se,
@@ -996,6 +1004,147 @@ def compute_multi_run_paired_bootstrap_ci(
 ItemEvalFn = Callable[[PromptSnapshot, EvalItem, int], ItemEvaluation | Mapping[str, Any]]
 
 
+@dataclass(frozen=True)
+class SequentialEvalConfig:
+    """Opt-in anytime-valid aGRAPA configuration for paired sequential early-KILL / early-PASS."""
+
+    alpha: float = DEFAULT_AGRAPA_ALPHA
+    tol: float = DEFAULT_LOSSLESS_TOLERANCE
+    pass_floor: float | None = None
+    kill_floor: float | None = None
+    allow_early_pass: bool = True
+    allow_early_kill: bool = True
+    alpha_pass: float | None = None
+    alpha_kill: float | None = None
+    min_items: int = 1
+    bet_cap: float = DEFAULT_AGRAPA_BET_CAP
+    prior_variance: float = DEFAULT_AGRAPA_PRIOR_VARIANCE
+    shuffle_key: str = "reapo-agrapa-v1"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.shuffle_key, str) or not self.shuffle_key.strip():
+            raise ValueError("SequentialEvalConfig.shuffle_key must be a non-empty string")
+        # Validate all statistical hyperparameters eagerly before any rollout occurs.
+        PairedBettingEProcess(
+            tol=self.tol,
+            alpha=self.alpha,
+            pass_floor=self.pass_floor,
+            kill_floor=self.kill_floor,
+            allow_early_pass=self.allow_early_pass,
+            allow_early_kill=self.allow_early_kill,
+            alpha_pass=self.alpha_pass,
+            alpha_kill=self.alpha_kill,
+            min_items=self.min_items,
+            bet_cap=self.bet_cap,
+            prior_variance=self.prior_variance,
+        )
+
+    def build_process(self, *, pool_size: int) -> PairedBettingEProcess:
+        return PairedBettingEProcess(
+            tol=self.tol,
+            alpha=self.alpha,
+            pass_floor=self.pass_floor,
+            kill_floor=self.kill_floor,
+            allow_early_pass=self.allow_early_pass,
+            allow_early_kill=self.allow_early_kill,
+            alpha_pass=self.alpha_pass,
+            alpha_kill=self.alpha_kill,
+            min_items=self.min_items,
+            pool_size=pool_size,
+            bet_cap=self.bet_cap,
+            prior_variance=self.prior_variance,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "alpha": float(self.alpha),
+            "tol": float(self.tol),
+            "pass_floor": float(self.pass_floor) if self.pass_floor is not None else None,
+            "kill_floor": float(self.kill_floor) if self.kill_floor is not None else None,
+            "allow_early_pass": bool(self.allow_early_pass),
+            "allow_early_kill": bool(self.allow_early_kill),
+            "alpha_pass": float(self.alpha_pass) if self.alpha_pass is not None else None,
+            "alpha_kill": float(self.alpha_kill) if self.alpha_kill is not None else None,
+            "min_items": int(self.min_items),
+            "bet_cap": float(self.bet_cap),
+            "prior_variance": float(self.prior_variance),
+            "shuffle_key": self.shuffle_key,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SequentialEvalConfig:
+        return cls(
+            alpha=float(data.get("alpha", DEFAULT_AGRAPA_ALPHA)),
+            tol=float(data.get("tol", DEFAULT_LOSSLESS_TOLERANCE)),
+            pass_floor=float(data["pass_floor"]) if data.get("pass_floor") is not None else None,
+            kill_floor=float(data["kill_floor"]) if data.get("kill_floor") is not None else None,
+            allow_early_pass=bool(data.get("allow_early_pass", True)),
+            allow_early_kill=bool(data.get("allow_early_kill", True)),
+            alpha_pass=float(data["alpha_pass"]) if data.get("alpha_pass") is not None else None,
+            alpha_kill=float(data["alpha_kill"]) if data.get("alpha_kill") is not None else None,
+            min_items=int(data.get("min_items", 1)),
+            bet_cap=float(data.get("bet_cap", DEFAULT_AGRAPA_BET_CAP)),
+            prior_variance=float(data.get("prior_variance", DEFAULT_AGRAPA_PRIOR_VARIANCE)),
+            shuffle_key=str(data.get("shuffle_key", "reapo-agrapa-v1")),
+        )
+
+
+@dataclass(frozen=True)
+class SequentialPairedEvalResult:
+    """Result of an opt-in anytime-valid paired sequential evaluation on dev or test."""
+
+    baseline_snapshot_version: int
+    candidate_snapshot_version: int
+    split: SplitName
+    seeds: tuple[int, ...]
+    verdict: SequentialVerdict
+    stopped_early: bool
+    n_evaluated: int
+    n_total: int
+    sample_savings_ratio: float
+    rollouts_consumed: int
+    rollouts_saved: int
+    baseline_mean: float
+    candidate_mean: float
+    delta_mean: float
+    se_paired: float
+    wall_sec: float
+    gate: PairedBettingGateResult
+    reused_baseline: bool
+    baseline_run_ids: tuple[str, ...]
+    candidate_run_ids: tuple[str, ...]
+    item_order_sha256: str
+    traces_sealed: bool
+    evaluated_item_ids: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "baseline_snapshot_version": int(self.baseline_snapshot_version),
+            "candidate_snapshot_version": int(self.candidate_snapshot_version),
+            "split": self.split,
+            "seeds": [int(s) for s in self.seeds],
+            "verdict": self.verdict,
+            "stopped_early": bool(self.stopped_early),
+            "n_evaluated": int(self.n_evaluated),
+            "n_total": int(self.n_total),
+            "sample_savings_ratio": round(float(self.sample_savings_ratio), 4),
+            "rollouts_consumed": int(self.rollouts_consumed),
+            "rollouts_saved": int(self.rollouts_saved),
+            "baseline_mean": round(float(self.baseline_mean), 6),
+            "candidate_mean": round(float(self.candidate_mean), 6),
+            "delta_mean": round(float(self.delta_mean), 6),
+            "se_paired": round(float(self.se_paired), 6),
+            "wall_sec": round(float(self.wall_sec), 6),
+            "gate": self.gate.to_dict(),
+            "reused_baseline": bool(self.reused_baseline),
+            "baseline_run_ids": list(self.baseline_run_ids),
+            "candidate_run_ids": list(self.candidate_run_ids),
+            "item_order_sha256": self.item_order_sha256,
+            "traces_sealed": bool(self.traces_sealed),
+            "evaluated_item_ids": list(self.evaluated_item_ids),
+        }
+
+
 class ReAPOHarness:
     """Stateful pure-CPU ReAPO prompt-optimization harness exposing 5 Section 3.2 primitives."""
 
@@ -1500,6 +1649,315 @@ class ReAPOHarness:
             bootstrap_mode=bootstrap_mode,
         )
 
+    def _record_full_run(
+        self,
+        *,
+        norm_split: SplitName,
+        snap: PromptSnapshot,
+        seed: int,
+        evals: Sequence[ItemEvaluation],
+        wall_sec: float,
+    ) -> EvalRunSummary:
+        valid_flags = [e.valid for e in evals]
+        raw_scores = [e.score for e in evals]
+        eff_arr = compute_effective_item_scores(valid_flags, raw_scores)
+        n_items = len(evals)
+        n_valid = sum(1 for v in valid_flags if v)
+        valid_rate = float(n_valid) / float(n_items)
+        mean_raw = float(np.mean(np.asarray(raw_scores, dtype=np.float64)))
+        eff_mean = float(np.mean(eff_arr))
+        se_unp = compute_unpaired_se(eff_arr)
+
+        run_index = len(self._run_order) + 1
+        run_id = f"{norm_split}-v{snap.version}-s{int(seed)}-r{run_index:04d}"
+        self.budget.consume(
+            split=norm_split,
+            rollouts=n_items,
+            eval_rounds=1,
+            run_id=run_id,
+            snapshot_version=snap.version,
+            seed=int(seed),
+        )
+
+        # Keep held-out test failure categories and per-item traces strictly sealed.
+        traces_sealed = norm_split == "test"
+        err_counts: dict[str, int] = {}
+        if not traces_sealed:
+            counts = Counter(
+                e.error_category or ("invalid_output" if not e.valid else "low_score")
+                for e in evals
+                if (not e.valid) or e.effective_score < 1.0 or bool(e.error_category)
+            )
+            err_counts = dict(sorted(counts.items()))
+            self._dev_item_evals[run_id] = tuple(evals)
+
+        self._sealed_effective_scores[run_id] = tuple(float(x) for x in eff_arr)
+
+        summary = EvalRunSummary(
+            run_id=run_id,
+            split=norm_split,
+            snapshot_version=snap.version,
+            snapshot_id=snap.snapshot_id,
+            seed=int(seed),
+            n_items=n_items,
+            n_valid=n_valid,
+            valid_rate=valid_rate,
+            mean_raw_score=mean_raw,
+            effective_mean_score=eff_mean,
+            se_unpaired=se_unp,
+            items_sha256=self.dataset.ids_sha256(norm_split),
+            rollouts_consumed=n_items,
+            wall_sec=wall_sec,
+            traces_sealed=traces_sealed,
+            error_category_counts=err_counts,
+        )
+        self._runs[run_id] = summary
+        self._run_order.append(run_id)
+        return summary
+
+    def evaluate_paired_sequential(
+        self,
+        baseline_version: int,
+        candidate_version: int,
+        eval_fn: ItemEvalFn,
+        *,
+        split: SplitName = "dev",
+        seed: int = 0,
+        seeds: Sequence[int] | None = None,
+        config: SequentialEvalConfig | None = None,
+        baseline_run_id: str | None = None,
+        baseline_run_ids: Sequence[str] | None = None,
+        allow_test_eval: bool = False,
+    ) -> SequentialPairedEvalResult:
+        """Opt-in anytime-valid aGRAPA sequential early-KILL / early-PASS paired runner.
+
+        Preserves default full-N ``evaluate_split`` / ``evaluate_heldout_with_ci`` behavior
+        untouched. Streams items in a deterministic SHA-256 permuted order (eliminating
+        stratum-block bias) across independent items with ``N >= 64`` and stops as soon as
+        the predictable aGRAPA e-process crosses the Early-PASS or Early-KILL Ville boundary.
+
+        If ``baseline_run_id`` / ``baseline_run_ids`` are supplied, reuses sealed baseline
+        scores and evaluates only the candidate arm. If all ``N`` items complete without an
+        early stop (``verdict == "UNRESOLVED"``), canonical full-N run records are stored so
+        callers can run ``compute_paired_ci_from_runs()`` without re-evaluating items.
+        """
+        norm_split = _validate_split_name(split)
+        if norm_split == "test" and not allow_test_eval:
+            raise SplitIsolationError(
+                "Held-out 'test' sequential evaluation is blocked by default to protect split isolation; "
+                "pass allow_test_eval=True to opt in"
+            )
+        items = self.dataset.items_for(norm_split)
+        n_total = len(items)
+        if n_total < MIN_SEQUENTIAL_POOL_SIZE:
+            raise ValueError(
+                f"Sequential aGRAPA evaluation requires at least {MIN_SEQUENTIAL_POOL_SIZE} independent items "
+                f"in split {norm_split!r}, got {n_total}; use full-N evaluate_split() / evaluate_heldout_with_ci()"
+            )
+
+        base_snap = self.get_snapshot(baseline_version)
+        cand_snap = self.get_snapshot(candidate_version)
+        cfg = config if config is not None else SequentialEvalConfig()
+
+        if seeds is None:
+            seed_tuple = (int(seed),)
+        else:
+            seed_tuple = tuple(int(s) for s in seeds)
+            if not seed_tuple:
+                raise ValueError("seeds must contain at least one seed")
+            if len(set(seed_tuple)) != len(seed_tuple):
+                raise ValueError(f"seeds must be unique, got {seed_tuple!r}")
+
+        if baseline_run_id is not None and baseline_run_ids is not None:
+            raise ValueError("Specify at most one of baseline_run_id or baseline_run_ids")
+        if baseline_run_id is not None:
+            req_base_ids: tuple[str, ...] = (str(baseline_run_id),)
+        elif baseline_run_ids is not None:
+            req_base_ids = tuple(str(rid) for rid in baseline_run_ids)
+        else:
+            req_base_ids = ()
+
+        r_count = len(seed_tuple)
+        reused_baseline = len(req_base_ids) > 0
+        cached_base_scores: list[tuple[float, ...]] = []
+        if reused_baseline:
+            if len(req_base_ids) != r_count:
+                raise ValueError(
+                    f"baseline_run_ids length ({len(req_base_ids)}) must match seeds length ({r_count})"
+                )
+            expected_sha = self.dataset.ids_sha256(norm_split)
+            for rid, s in zip(req_base_ids, seed_tuple, strict=True):
+                b_run = self.get_run(rid)
+                if b_run.split != norm_split:
+                    raise SplitIsolationError(
+                        f"Baseline run {rid!r} belongs to split={b_run.split!r}, expected {norm_split!r}"
+                    )
+                if b_run.snapshot_version != base_snap.version:
+                    raise ValueError(
+                        f"Baseline run {rid!r} has snapshot_version={b_run.snapshot_version}, "
+                        f"expected {base_snap.version}"
+                    )
+                if b_run.seed != s:
+                    raise ValueError(f"Baseline run {rid!r} has seed={b_run.seed}, expected {s}")
+                if b_run.items_sha256 != expected_sha:
+                    raise ValueError(f"Baseline run {rid!r} items_sha256 does not match split {norm_split!r}")
+                scores = self.get_sealed_scores(rid)
+                if len(scores) != n_total:
+                    raise ValueError(f"Baseline run {rid!r} has {len(scores)} scores, expected {n_total}")
+                cached_base_scores.append(scores)
+
+        proc = cfg.build_process(pool_size=n_total)
+        arms_per_item = r_count if reused_baseline else (2 * r_count)
+        eval_rounds_needed = r_count if reused_baseline else (2 * r_count)
+        self.budget.check_available(rollouts=arms_per_item * cfg.min_items, eval_rounds=eval_rounds_needed)
+
+        # Deterministic SHA-256 permutation guarantees exchangeability across strata/sub-benchmarks.
+        stream_key = f"{cfg.shuffle_key}:{norm_split}:{self.dataset.ids_sha256(norm_split)}"
+        ordered_indices = sorted(
+            range(n_total),
+            key=lambda idx: (sha256_sort_key(stream_key, items[idx].item_id), items[idx].item_id),
+        )
+        item_order_sha256 = _canonical_sha256([items[idx].item_id for idx in ordered_indices])
+
+        t0 = time.perf_counter()
+        base_item_means: list[float] = []
+        cand_item_means: list[float] = []
+        evaluated_indices: list[int] = []
+        base_evals_by_seed: list[list[ItemEvaluation | None]] = (
+            [] if reused_baseline else [[None] * n_total for _ in range(r_count)]
+        )
+        cand_evals_by_seed: list[list[ItemEvaluation | None]] = [[None] * n_total for _ in range(r_count)]
+
+        for step_idx, pos in enumerate(ordered_indices):
+            if (
+                self.budget.max_rollouts is not None
+                and (self.budget.rollouts_used + (step_idx + 1) * arms_per_item) > self.budget.max_rollouts
+            ):
+                if step_idx > 0:
+                    for s in seed_tuple:
+                        if not reused_baseline:
+                            self.budget.consume(
+                                split=norm_split,
+                                rollouts=step_idx,
+                                eval_rounds=1,
+                                run_id=f"{norm_split}-seq-abort-v{base_snap.version}-s{s}-n{step_idx}",
+                                snapshot_version=base_snap.version,
+                                seed=s,
+                            )
+                        self.budget.consume(
+                            split=norm_split,
+                            rollouts=step_idx,
+                            eval_rounds=1,
+                            run_id=f"{norm_split}-seq-abort-v{cand_snap.version}-s{s}-n{step_idx}",
+                            snapshot_version=cand_snap.version,
+                            seed=s,
+                        )
+                self.budget.check_available(rollouts=arms_per_item, eval_rounds=0)
+
+            item = items[pos]
+            b_eff_sum = 0.0
+            c_eff_sum = 0.0
+            for r_idx, s in enumerate(seed_tuple):
+                if reused_baseline:
+                    b_eff_sum += cached_base_scores[r_idx][pos]
+                else:
+                    b_ev = self._coerce_item_eval(eval_fn(base_snap, item, s), item, s)
+                    base_evals_by_seed[r_idx][pos] = b_ev
+                    b_eff_sum += b_ev.effective_score
+                c_ev = self._coerce_item_eval(eval_fn(cand_snap, item, s), item, s)
+                cand_evals_by_seed[r_idx][pos] = c_ev
+                c_eff_sum += c_ev.effective_score
+
+            b_bar = b_eff_sum / float(r_count)
+            c_bar = c_eff_sum / float(r_count)
+            base_item_means.append(b_bar)
+            cand_item_means.append(c_bar)
+            evaluated_indices.append(pos)
+
+            if proc.update_pair(b_bar, c_bar) != "UNRESOLVED":
+                break
+
+        wall_sec = max(1e-9, time.perf_counter() - t0)
+        n_eval = proc.n_evaluated
+        gate = proc.result(n_total=n_total)
+        rollouts_consumed = n_eval * arms_per_item
+        rollouts_saved = (n_total * arms_per_item) - rollouts_consumed
+
+        recorded_base_ids: list[str] = list(req_base_ids)
+        recorded_cand_ids: list[str] = []
+        if n_eval == n_total:
+            # Full split evaluated: record canonical full-N summaries for downstream CI / trace inspection.
+            per_round_wall = wall_sec / float(eval_rounds_needed)
+            for r_idx, s in enumerate(seed_tuple):
+                if not reused_baseline:
+                    b_full = [ev for ev in base_evals_by_seed[r_idx] if ev is not None]
+                    b_sum = self._record_full_run(
+                        norm_split=norm_split,
+                        snap=base_snap,
+                        seed=s,
+                        evals=b_full,
+                        wall_sec=per_round_wall,
+                    )
+                    recorded_base_ids.append(b_sum.run_id)
+                c_full = [ev for ev in cand_evals_by_seed[r_idx] if ev is not None]
+                c_sum = self._record_full_run(
+                    norm_split=norm_split,
+                    snap=cand_snap,
+                    seed=s,
+                    evals=c_full,
+                    wall_sec=per_round_wall,
+                )
+                recorded_cand_ids.append(c_sum.run_id)
+        else:
+            # Early stop: account for exact consumed rollouts without storing partial-length runs.
+            seq_tag = len(self._run_order) + len(self.budget.history) + 1
+            for s in seed_tuple:
+                if not reused_baseline:
+                    self.budget.consume(
+                        split=norm_split,
+                        rollouts=n_eval,
+                        eval_rounds=1,
+                        run_id=f"{norm_split}-seq-v{base_snap.version}-s{s}-n{n_eval}-e{seq_tag:04d}",
+                        snapshot_version=base_snap.version,
+                        seed=s,
+                    )
+                self.budget.consume(
+                    split=norm_split,
+                    rollouts=n_eval,
+                    eval_rounds=1,
+                    run_id=f"{norm_split}-seq-v{cand_snap.version}-s{s}-n{n_eval}-e{seq_tag:04d}",
+                    snapshot_version=cand_snap.version,
+                    seed=s,
+                )
+
+        traces_sealed = norm_split == "test"
+        eval_ids = () if traces_sealed else tuple(items[pos].item_id for pos in evaluated_indices)
+        return SequentialPairedEvalResult(
+            baseline_snapshot_version=base_snap.version,
+            candidate_snapshot_version=cand_snap.version,
+            split=norm_split,
+            seeds=seed_tuple,
+            verdict=gate.verdict,
+            stopped_early=gate.stopped_early,
+            n_evaluated=n_eval,
+            n_total=n_total,
+            sample_savings_ratio=gate.sample_savings_ratio,
+            rollouts_consumed=rollouts_consumed,
+            rollouts_saved=rollouts_saved,
+            baseline_mean=float(np.mean(base_item_means)) if base_item_means else 0.0,
+            candidate_mean=float(np.mean(cand_item_means)) if cand_item_means else 0.0,
+            delta_mean=gate.delta_mean,
+            se_paired=gate.se_paired,
+            wall_sec=wall_sec,
+            gate=gate,
+            reused_baseline=reused_baseline,
+            baseline_run_ids=tuple(recorded_base_ids),
+            candidate_run_ids=tuple(recorded_cand_ids),
+            item_order_sha256=item_order_sha256,
+            traces_sealed=traces_sealed,
+            evaluated_item_ids=eval_ids,
+        )
+
     # ------------------------------------------------------------------
     # State serialization (for thin CLI & cross-turn ReAct tool calls)
     # ------------------------------------------------------------------
@@ -1592,6 +2050,8 @@ __all__ = [
     "RolloutBudget",
     "RolloutBudgetExceededError",
     "STATE_SCHEMA_VERSION",
+    "SequentialEvalConfig",
+    "SequentialPairedEvalResult",
     "SplitDataset",
     "SplitIsolationError",
     "SplitName",

@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import math
 from typing import Any, Literal, Mapping, Sequence
 
 import numpy as np
 
 DEFAULT_LOSSLESS_TOLERANCE = 0.003
+DEFAULT_AGRAPA_ALPHA = 0.05
+DEFAULT_AGRAPA_BET_CAP = 0.75
+DEFAULT_AGRAPA_PRIOR_VARIANCE = 0.0625
+MIN_SEQUENTIAL_POOL_SIZE = 64
 
 
 @dataclass(frozen=True)
@@ -852,11 +857,553 @@ def compute_ppi_comparison(
     )
 
 
+SequentialVerdict = Literal["PASS", "KILL", "UNRESOLVED"]
+
+
+def _json_safe_e_value(log_val: float) -> float:
+    """Convert log-wealth to a finite JSON-safe positive float (capped at exp(700))."""
+    if log_val >= 700.0:
+        return float(math.exp(700.0))
+    if log_val <= -700.0:
+        return 0.0
+    return float(math.exp(log_val))
+
+
+def _resolve_agrapa_alphas(
+    *,
+    alpha: float,
+    allow_early_pass: bool,
+    allow_early_kill: bool,
+    alpha_pass: float | None,
+    alpha_kill: float | None,
+) -> tuple[float, float, float]:
+    alpha_f = float(alpha)
+    if not math.isfinite(alpha_f) or alpha_f <= 0.0 or alpha_f >= 1.0:
+        raise ValueError(f"alpha must be finite and strictly in (0, 1), got {alpha!r}")
+    if not allow_early_pass and not allow_early_kill:
+        raise ValueError("At least one of allow_early_pass or allow_early_kill must be True")
+
+    if alpha_pass is None and alpha_kill is None:
+        if allow_early_pass and allow_early_kill:
+            a_pass = 0.5 * alpha_f
+            a_kill = 0.5 * alpha_f
+        elif allow_early_pass:
+            a_pass = alpha_f
+            a_kill = 0.0
+        else:
+            a_pass = 0.0
+            a_kill = alpha_f
+    else:
+        if not allow_early_pass:
+            if alpha_pass is not None and float(alpha_pass) != 0.0:
+                raise ValueError(f"alpha_pass must be None or 0.0 when allow_early_pass=False, got {alpha_pass!r}")
+            a_pass = 0.0
+        elif alpha_pass is not None:
+            a_pass = float(alpha_pass)
+        else:
+            a_pass = alpha_f - float(alpha_kill or 0.0)
+
+        if not allow_early_kill:
+            if alpha_kill is not None and float(alpha_kill) != 0.0:
+                raise ValueError(f"alpha_kill must be None or 0.0 when allow_early_kill=False, got {alpha_kill!r}")
+            a_kill = 0.0
+        elif alpha_kill is not None:
+            a_kill = float(alpha_kill)
+        else:
+            a_kill = alpha_f - a_pass
+
+    if allow_early_pass and (not math.isfinite(a_pass) or a_pass <= 0.0 or a_pass >= 1.0):
+        raise ValueError(f"alpha_pass must be finite and strictly in (0, 1), got {a_pass!r}")
+    if allow_early_kill and (not math.isfinite(a_kill) or a_kill <= 0.0 or a_kill >= 1.0):
+        raise ValueError(f"alpha_kill must be finite and strictly in (0, 1), got {a_kill!r}")
+    if (a_pass + a_kill) > alpha_f + 1e-12:
+        raise ValueError(
+            f"alpha_pass ({a_pass}) + alpha_kill ({a_kill}) exceeds total alpha ({alpha_f}); "
+            "family-wise Ville bound requires alpha_pass + alpha_kill <= alpha"
+        )
+    return alpha_f, a_pass, a_kill
+
+
+@dataclass(frozen=True)
+class PairedBettingGateResult:
+    """Anytime-valid aGRAPA paired betting sequential gate verdict and audit metrics."""
+
+    verdict: SequentialVerdict
+    stopped_early: bool
+    n_evaluated: int
+    n_total: int
+    sample_savings_ratio: float
+    alpha: float
+    alpha_pass: float
+    alpha_kill: float
+    tol: float
+    pass_floor: float
+    kill_floor: float
+    delta_mean: float
+    se_paired: float
+    log_e_pass: float
+    log_e_kill: float
+    max_log_e_pass: float
+    max_log_e_kill: float
+    log_threshold_pass: float | None
+    log_threshold_kill: float | None
+    e_pass: float
+    e_kill: float
+    allow_early_pass: bool
+    allow_early_kill: bool
+    min_items: int
+    bet_cap: float
+    prior_variance: float
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "verdict": self.verdict,
+            "stopped_early": bool(self.stopped_early),
+            "n_evaluated": int(self.n_evaluated),
+            "n_total": int(self.n_total),
+            "sample_savings_ratio": round(float(self.sample_savings_ratio), 4),
+            "alpha": float(self.alpha),
+            "alpha_pass": float(self.alpha_pass),
+            "alpha_kill": float(self.alpha_kill),
+            "tol": round(float(self.tol), 6),
+            "pass_floor": round(float(self.pass_floor), 6),
+            "kill_floor": round(float(self.kill_floor), 6),
+            "delta_mean": round(float(self.delta_mean), 6),
+            "se_paired": round(float(self.se_paired), 6),
+            "log_e_pass": round(float(self.log_e_pass), 6),
+            "log_e_kill": round(float(self.log_e_kill), 6),
+            "max_log_e_pass": round(float(self.max_log_e_pass), 6),
+            "max_log_e_kill": round(float(self.max_log_e_kill), 6),
+            "log_threshold_pass": (
+                round(float(self.log_threshold_pass), 6) if self.log_threshold_pass is not None else None
+            ),
+            "log_threshold_kill": (
+                round(float(self.log_threshold_kill), 6) if self.log_threshold_kill is not None else None
+            ),
+            "e_pass": _json_safe_e_value(self.log_e_pass),
+            "e_kill": _json_safe_e_value(self.log_e_kill),
+            "allow_early_pass": bool(self.allow_early_pass),
+            "allow_early_kill": bool(self.allow_early_kill),
+            "min_items": int(self.min_items),
+            "bet_cap": float(self.bet_cap),
+            "prior_variance": float(self.prior_variance),
+            "reason": self.reason,
+        }
+
+
+class PairedBettingEProcess:
+    """Predictable aGRAPA paired betting e-process for independent bounded deltas ``D_i in [-1, 1]``.
+
+    Implements the predictable plug-in aGRAPA betting strategy (Waudby-Smith & Ramdas,
+    JRSS-B 2024, arXiv:2010.09686) mapped from paired effective score deltas
+    ``D_i = cand_i - base_i in [-1, 1]`` to ``X_i = (D_i + 1) / 2 in [0, 1]``:
+
+      - Early-PASS process ``K_t^+`` tests ``H0_pass: E[D_i] <= pass_floor`` (default ``-tol``).
+      - Early-KILL process ``K_t^-`` tests ``H0_kill: E[D_i] >= kill_floor`` (default ``-tol``).
+
+    With prior mean centered at the null boundary ``m_0`` and strictly ``F_{t-1}``-measurable
+    bets clamped to ``[0, c / m_0]`` (PASS) and ``[0, c / (1 - m_0)]`` (KILL), both processes
+    are exact non-negative supermartingales under both i.i.d. superpopulation sampling and
+    randomly permuted finite-population sampling without replacement. By Ville's inequality
+    (and union bound when both sides are enabled with ``alpha_pass + alpha_kill <= alpha``),
+    continuous every-item peeking maintains Type-I error ``<= alpha`` across all distributions
+    supported on ``[-1, 1]``.
+
+    Scope guard: strictly for independent paired benchmark items with pool size ``N >= 64``
+    (never for autocorrelated intra-``<think>`` trajectories or small-``k`` voting).
+    """
+
+    def __init__(
+        self,
+        *,
+        tol: float = DEFAULT_LOSSLESS_TOLERANCE,
+        alpha: float = DEFAULT_AGRAPA_ALPHA,
+        pass_floor: float | None = None,
+        kill_floor: float | None = None,
+        allow_early_pass: bool = True,
+        allow_early_kill: bool = True,
+        alpha_pass: float | None = None,
+        alpha_kill: float | None = None,
+        min_items: int = 1,
+        pool_size: int | None = None,
+        bet_cap: float = DEFAULT_AGRAPA_BET_CAP,
+        prior_variance: float = DEFAULT_AGRAPA_PRIOR_VARIANCE,
+    ) -> None:
+        tol_f = float(tol)
+        if not math.isfinite(tol_f) or tol_f < 0.0 or tol_f >= 1.0:
+            raise ValueError(f"tol must be finite and in [0, 1), got {tol!r}")
+
+        p_floor = -tol_f if pass_floor is None else float(pass_floor)
+        k_floor = -tol_f if kill_floor is None else float(kill_floor)
+        if not math.isfinite(p_floor) or p_floor <= -1.0 or p_floor >= 1.0:
+            raise ValueError(f"pass_floor must be finite and strictly in (-1, 1), got {p_floor!r}")
+        if not math.isfinite(k_floor) or k_floor <= -1.0 or k_floor >= 1.0:
+            raise ValueError(f"kill_floor must be finite and strictly in (-1, 1), got {k_floor!r}")
+        if k_floor > p_floor + 1e-12:
+            raise ValueError(f"kill_floor ({k_floor}) must be <= pass_floor ({p_floor})")
+
+        alpha_f, a_pass, a_kill = _resolve_agrapa_alphas(
+            alpha=alpha,
+            allow_early_pass=bool(allow_early_pass),
+            allow_early_kill=bool(allow_early_kill),
+            alpha_pass=alpha_pass,
+            alpha_kill=alpha_kill,
+        )
+
+        min_n = int(min_items)
+        if min_n < 1:
+            raise ValueError(f"min_items must be >= 1, got {min_items!r}")
+
+        pool_n: int | None = None
+        if pool_size is not None:
+            pool_n = int(pool_size)
+            if pool_n < MIN_SEQUENTIAL_POOL_SIZE:
+                raise ValueError(
+                    f"PairedBettingEProcess requires pool_size >= {MIN_SEQUENTIAL_POOL_SIZE} "
+                    f"independent paired items, got pool_size={pool_n}"
+                )
+            if min_n > pool_n:
+                raise ValueError(f"min_items ({min_n}) cannot exceed pool_size ({pool_n})")
+
+        cap_f = float(bet_cap)
+        if not math.isfinite(cap_f) or cap_f <= 0.0 or cap_f >= 1.0:
+            raise ValueError(f"bet_cap must be finite and strictly in (0, 1), got {bet_cap!r}")
+
+        pv_f = float(prior_variance)
+        if not math.isfinite(pv_f) or pv_f <= 0.0:
+            raise ValueError(f"prior_variance must be finite and > 0, got {prior_variance!r}")
+
+        self._tol = tol_f
+        self._alpha = alpha_f
+        self._alpha_pass = a_pass
+        self._alpha_kill = a_kill
+        self._pass_floor = p_floor
+        self._kill_floor = k_floor
+        self._allow_early_pass = bool(allow_early_pass)
+        self._allow_early_kill = bool(allow_early_kill)
+        self._min_items = min_n
+        self._pool_size = pool_n
+        self._bet_cap = cap_f
+        self._prior_variance = pv_f
+
+        # Affine transform D in [-1, 1] -> X = (D + 1) / 2 in [0, 1].
+        self._m_pass = 0.5 * (p_floor + 1.0)
+        self._m_kill = 0.5 * (k_floor + 1.0)
+        self._cap_pass = cap_f / self._m_pass
+        self._cap_kill = cap_f / (1.0 - self._m_kill)
+        self._log_thr_pass: float | None = -math.log(a_pass) if self._allow_early_pass else None
+        self._log_thr_kill: float | None = -math.log(a_kill) if self._allow_early_kill else None
+
+        # Running F_{t-1} sufficient statistics and log-wealth accumulators.
+        self._n = 0
+        self._sum_x = 0.0
+        self._sum_sq_pass = 0.0
+        self._sum_sq_kill = 0.0
+        self._mean_d = 0.0
+        self._m2_d = 0.0
+        self._log_e_pass = 0.0
+        self._log_e_kill = 0.0
+        self._max_log_e_pass = 0.0
+        self._max_log_e_kill = 0.0
+        self._verdict: SequentialVerdict = "UNRESOLVED"
+
+    @property
+    def verdict(self) -> SequentialVerdict:
+        return self._verdict
+
+    @property
+    def is_stopped(self) -> bool:
+        return self._verdict != "UNRESOLVED"
+
+    @property
+    def n_evaluated(self) -> int:
+        return self._n
+
+    @property
+    def delta_mean(self) -> float:
+        return self._mean_d if self._n > 0 else 0.0
+
+    @property
+    def se_paired(self) -> float:
+        if self._n < 2:
+            return 0.0
+        return float(math.sqrt(max(0.0, self._m2_d) / float(self._n * (self._n - 1))))
+
+    @property
+    def log_e_pass(self) -> float:
+        return self._log_e_pass
+
+    @property
+    def log_e_kill(self) -> float:
+        return self._log_e_kill
+
+    @property
+    def e_pass(self) -> float:
+        return float(math.exp(self._log_e_pass)) if self._log_e_pass <= 709.0 else float("inf")
+
+    @property
+    def e_kill(self) -> float:
+        return float(math.exp(self._log_e_kill)) if self._log_e_kill <= 709.0 else float("inf")
+
+    def peek(self) -> SequentialVerdict:
+        """Return the current anytime-valid sequential verdict without advancing state."""
+        return self._verdict
+
+    def next_bets(self) -> tuple[float, float]:
+        """Compute strictly ``F_{t-1}``-predictable ``(lambda_pass, lambda_kill)`` for the next item."""
+        if self._verdict != "UNRESOLVED":
+            return 0.0, 0.0
+        denom_t = float(self._n + 1)
+
+        lam_p = 0.0
+        if self._allow_early_pass:
+            mu_hat_p = (self._m_pass + self._sum_x) / denom_t
+            diff_p = mu_hat_p - self._m_pass
+            if diff_p > 0.0:
+                v_hat_p = (self._prior_variance + self._sum_sq_pass) / denom_t
+                raw_p = diff_p / v_hat_p
+                lam_p = self._cap_pass if raw_p >= self._cap_pass else raw_p
+
+        lam_k = 0.0
+        if self._allow_early_kill:
+            mu_hat_k = (self._m_kill + self._sum_x) / denom_t
+            diff_k = self._m_kill - mu_hat_k
+            if diff_k > 0.0:
+                v_hat_k = (self._prior_variance + self._sum_sq_kill) / denom_t
+                raw_k = diff_k / v_hat_k
+                lam_k = self._cap_kill if raw_k >= self._cap_kill else raw_k
+
+        return lam_p, lam_k
+
+    def update(self, delta: float) -> SequentialVerdict:
+        """Observe one independent paired delta ``D_t in [-1, 1]`` and return the updated verdict.
+
+        Once stopped (``PASS`` or ``KILL``), further calls are optional-stopping no-ops that
+        preserve the stopped state and return the locked verdict.
+        """
+        if self._verdict != "UNRESOLVED":
+            return self._verdict
+
+        d = float(delta)
+        if not math.isfinite(d) or d < -1.0 - 1e-12 or d > 1.0 + 1e-12:
+            raise ValueError(f"Paired delta must be finite and in [-1, 1], got {delta!r}")
+        if d < -1.0:
+            d = -1.0
+        elif d > 1.0:
+            d = 1.0
+
+        # 1. Compute strictly predictable bets BEFORE incorporating D_t.
+        lam_p, lam_k = self.next_bets()
+
+        # 2. Update log-wealth processes using D_t mapped to X_t in [0, 1].
+        x_t = 0.5 * (d + 1.0)
+        if lam_p > 0.0:
+            self._log_e_pass += math.log1p(lam_p * (x_t - self._m_pass))
+            if self._log_e_pass > self._max_log_e_pass:
+                self._max_log_e_pass = self._log_e_pass
+        if lam_k > 0.0:
+            self._log_e_kill += math.log1p(lam_k * (self._m_kill - x_t))
+            if self._log_e_kill > self._max_log_e_kill:
+                self._max_log_e_kill = self._log_e_kill
+
+        # 3. Update running F_t sufficient statistics AFTER betting.
+        self._n += 1
+        self._sum_x += x_t
+        dx_p = x_t - self._m_pass
+        self._sum_sq_pass += dx_p * dx_p
+        dx_k = x_t - self._m_kill
+        self._sum_sq_kill += dx_k * dx_k
+
+        dd = d - self._mean_d
+        self._mean_d += dd / float(self._n)
+        self._m2_d += dd * (d - self._mean_d)
+
+        # 4. Check Ville stopping boundaries.
+        if self._n >= self._min_items:
+            if self._log_thr_pass is not None and self._log_e_pass >= self._log_thr_pass:
+                self._verdict = "PASS"
+            elif self._log_thr_kill is not None and self._log_e_kill >= self._log_thr_kill:
+                self._verdict = "KILL"
+
+        return self._verdict
+
+    def update_pair(self, baseline_score: float, candidate_score: float) -> SequentialVerdict:
+        """Validate ``baseline_score, candidate_score in [0, 1]`` and update with ``cand - base``."""
+        b = float(baseline_score)
+        c = float(candidate_score)
+        if not math.isfinite(b) or b < -1e-12 or b > 1.0 + 1e-12:
+            raise ValueError(f"baseline_score must be finite and in [0, 1], got {baseline_score!r}")
+        if not math.isfinite(c) or c < -1e-12 or c > 1.0 + 1e-12:
+            raise ValueError(f"candidate_score must be finite and in [0, 1], got {candidate_score!r}")
+        b = 0.0 if b < 0.0 else (1.0 if b > 1.0 else b)
+        c = 0.0 if c < 0.0 else (1.0 if c > 1.0 else c)
+        return self.update(c - b)
+
+    def result(self, *, n_total: int | None = None) -> PairedBettingGateResult:
+        """Build an immutable :class:`PairedBettingGateResult` snapshot."""
+        total = self._pool_size if n_total is None else int(n_total)
+        if total is None:
+            total = self._n
+        if total < self._n:
+            raise ValueError(f"n_total ({total}) cannot be less than n_evaluated ({self._n})")
+        stopped_early = self._verdict != "UNRESOLVED" and self._n < total
+        savings = (float(total) / float(self._n)) if self._n > 0 else 1.0
+
+        if self._verdict == "PASS":
+            reason = (
+                f"aGRAPA Early-PASS at n={self._n}/{total}: "
+                f"log_e_pass={self._log_e_pass:.4f} >= {self._log_thr_pass:.4f} "
+                f"(delta={self.delta_mean:+.4f} > floor={self._pass_floor:+.4f}, alpha_pass={self._alpha_pass:.4g})"
+            )
+        elif self._verdict == "KILL":
+            reason = (
+                f"aGRAPA Early-KILL at n={self._n}/{total}: "
+                f"log_e_kill={self._log_e_kill:.4f} >= {self._log_thr_kill:.4f} "
+                f"(delta={self.delta_mean:+.4f} < floor={self._kill_floor:+.4f}, alpha_kill={self._alpha_kill:.4g})"
+            )
+        else:
+            reason = (
+                f"aGRAPA UNRESOLVED at n={self._n}/{total}: "
+                f"log_e_pass={self._log_e_pass:.4f}, log_e_kill={self._log_e_kill:.4f} "
+                f"(delta={self.delta_mean:+.4f}, se_paired={self.se_paired:.4f})"
+            )
+
+        return PairedBettingGateResult(
+            verdict=self._verdict,
+            stopped_early=stopped_early,
+            n_evaluated=self._n,
+            n_total=total,
+            sample_savings_ratio=savings,
+            alpha=self._alpha,
+            alpha_pass=self._alpha_pass,
+            alpha_kill=self._alpha_kill,
+            tol=self._tol,
+            pass_floor=self._pass_floor,
+            kill_floor=self._kill_floor,
+            delta_mean=self.delta_mean,
+            se_paired=self.se_paired,
+            log_e_pass=self._log_e_pass,
+            log_e_kill=self._log_e_kill,
+            max_log_e_pass=self._max_log_e_pass,
+            max_log_e_kill=self._max_log_e_kill,
+            log_threshold_pass=self._log_thr_pass,
+            log_threshold_kill=self._log_thr_kill,
+            e_pass=self.e_pass,
+            e_kill=self.e_kill,
+            allow_early_pass=self._allow_early_pass,
+            allow_early_kill=self._allow_early_kill,
+            min_items=self._min_items,
+            bet_cap=self._bet_cap,
+            prior_variance=self._prior_variance,
+            reason=reason,
+        )
+
+
+def _deterministic_item_order(
+    n: int,
+    *,
+    shuffle_seed: int | None,
+    item_ids: Sequence[str] | None,
+) -> np.ndarray:
+    if item_ids is not None:
+        if len(item_ids) != n:
+            raise ValueError(f"item_ids length ({len(item_ids)}) must match n ({n})")
+        tag = "agrapa-default" if shuffle_seed is None else f"agrapa-seed-{int(shuffle_seed)}"
+        indexed = [
+            (hashlib.sha256(f"{tag}:{str(iid)}".encode("utf-8")).hexdigest(), str(iid), idx)
+            for idx, iid in enumerate(item_ids)
+        ]
+        indexed.sort()
+        return np.asarray([idx for _, _, idx in indexed], dtype=np.int64)
+    if shuffle_seed is not None:
+        return np.random.default_rng(int(shuffle_seed)).permutation(n)
+    return np.arange(n, dtype=np.int64)
+
+
+def agrapa_paired_gate(
+    baseline_scores: Sequence[float] | np.ndarray,
+    candidate_scores: Sequence[float] | np.ndarray,
+    *,
+    tol: float = DEFAULT_LOSSLESS_TOLERANCE,
+    alpha: float = DEFAULT_AGRAPA_ALPHA,
+    pass_floor: float | None = None,
+    kill_floor: float | None = None,
+    allow_early_pass: bool = True,
+    allow_early_kill: bool = True,
+    alpha_pass: float | None = None,
+    alpha_kill: float | None = None,
+    min_items: int = 1,
+    min_pool_size: int = MIN_SEQUENTIAL_POOL_SIZE,
+    bet_cap: float = DEFAULT_AGRAPA_BET_CAP,
+    prior_variance: float = DEFAULT_AGRAPA_PRIOR_VARIANCE,
+    shuffle_seed: int | None = None,
+    item_ids: Sequence[str] | None = None,
+) -> PairedBettingGateResult:
+    """Run anytime-valid predictable aGRAPA paired sequential gate over bounded ``[0, 1]`` item scores.
+
+    Requires ``N >= max(64, min_pool_size)`` independent paired items. When ``item_ids`` or
+    ``shuffle_seed`` is supplied, items are streamed in deterministic pseudorandom order so
+    multi-benchmark or stratum-grouped arrays remain exchangeable without replacement.
+    """
+    base = np.asarray(baseline_scores, dtype=np.float64)
+    cand = np.asarray(candidate_scores, dtype=np.float64)
+    if base.ndim != 1 or cand.ndim != 1 or base.shape != cand.shape:
+        raise ValueError(f"Expected matching 1D score arrays, got {base.shape} vs {cand.shape}")
+
+    floor_n = int(min_pool_size)
+    if floor_n < MIN_SEQUENTIAL_POOL_SIZE:
+        raise ValueError(
+            f"min_pool_size must be >= {MIN_SEQUENTIAL_POOL_SIZE}, got {min_pool_size!r}"
+        )
+    n = int(base.size)
+    if n < floor_n:
+        raise ValueError(
+            f"agrapa_paired_gate requires at least {floor_n} independent paired items (got N={n}); "
+            "use full-N paired evaluation for small pools"
+        )
+    if not (np.all(np.isfinite(base)) and np.all(np.isfinite(cand))):
+        raise ValueError("All baseline_scores and candidate_scores must be finite")
+    if float(np.min(base)) < -1e-12 or float(np.max(base)) > 1.0 + 1e-12:
+        raise ValueError("All baseline_scores must lie in [0, 1]")
+    if float(np.min(cand)) < -1e-12 or float(np.max(cand)) > 1.0 + 1e-12:
+        raise ValueError("All candidate_scores must lie in [0, 1]")
+
+    order = _deterministic_item_order(n, shuffle_seed=shuffle_seed, item_ids=item_ids)
+    diffs = np.clip(cand, 0.0, 1.0) - np.clip(base, 0.0, 1.0)
+    proc = PairedBettingEProcess(
+        tol=tol,
+        alpha=alpha,
+        pass_floor=pass_floor,
+        kill_floor=kill_floor,
+        allow_early_pass=allow_early_pass,
+        allow_early_kill=allow_early_kill,
+        alpha_pass=alpha_pass,
+        alpha_kill=alpha_kill,
+        min_items=min_items,
+        pool_size=n,
+        bet_cap=bet_cap,
+        prior_variance=prior_variance,
+    )
+    for idx in order:
+        if proc.update(float(diffs[int(idx)])) != "UNRESOLVED":
+            break
+    return proc.result(n_total=n)
+
+
 __all__ = [
+    "DEFAULT_AGRAPA_ALPHA",
+    "DEFAULT_AGRAPA_BET_CAP",
+    "DEFAULT_AGRAPA_PRIOR_VARIANCE",
     "DEFAULT_LOSSLESS_TOLERANCE",
     "GateEvaluation",
+    "MIN_SEQUENTIAL_POOL_SIZE",
     "OutcomeSummary",
     "PPIComparisonResult",
+    "PairedBettingEProcess",
+    "PairedBettingGateResult",
+    "SequentialVerdict",
+    "agrapa_paired_gate",
     "compute_corpus_outcome_metrics",
     "compute_effective_item_scores",
     "compute_outcome_metrics",
