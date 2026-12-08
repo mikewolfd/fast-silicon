@@ -4,7 +4,9 @@ Self-contained manuscripts, formal proofs, zero-dependency verification artifact
 
 **Author:** Michael Deeb (TealWolf Consulting LLC, Washington, DC · `Michael.deeb@tealwolf.consulting` · [GitHub](https://github.com/mikewolfd) · [LinkedIn](https://www.linkedin.com/in/michael-deeb))  
 **AI Research Assistance:** Gemini Neon xHigh and Fable 5.2 Max (see each paper's *Acknowledgments and AI-Assistance Disclosure* section for full attribution and verification scope).  
-**Cross-Paper & Production Synthesis:** See [MATH_SYNTHESIS.md](MATH_SYNTHESIS.md) for the unified theorem-to-code ledger mapping Papers 1–6 and 12 mathematical pillars onto `fast-silicon` production kernels, hardware-verified `KILL` boundaries, and open conjectures.
+**Cross-Paper & Production Synthesis:**
+- [MATH_SYNTHESIS.md](MATH_SYNTHESIS.md) — Executive theorem-to-code ledger mapping Papers 1–6 and 12 mathematical pillars onto `fast-silicon` production kernels, hardware-verified `KILL` boundaries, `B > 8` batching traps, and open conjectures.
+- [ARCHITECTURE_MATH.md](ARCHITECTURE_MATH.md) — Step-by-step equation-by-equation mathematical breakdown of all 6 core production architecture families (`fast-qwen4`, `fast-qwen3`, `fast-gemma4`, `fast-ocr`, Embeddings / `.vpack v3`, and `fast-decision-models`), with exact `file:line` citations, proofs, conditional scaling laws, and known breakpoints.
 
 ---
 

@@ -1,6 +1,8 @@
 # Mathematical Synthesis of `fast-silicon`
 
 > **Living Reference (2026-12-08 Snapshot):** Unified theorem-to-code synthesis mapping all **six research manuscripts** ([research/README.md](README.md)) and **twelve shared mathematical pillars** onto the core production architecture families (`fast-qwen4`, `fast-qwen3`, `fast-gemma4`, `fast-ocr`, Embeddings/`.vpack v3`, and `fast-decision-models`). Every claim carries an explicit epistemic badge so proved theorems, conditional scaling laws, and known breakpoints / open conjectures are never conflated.
+>
+> **Deep-Dive Companion:** For the full step-by-step, equation-by-equation mathematical anatomy of all 6 production architecture families with exhaustive `file:line` citations across every stage, see [ARCHITECTURE_MATH.md](ARCHITECTURE_MATH.md).
 
 ### Epistemic Tagging Legend
 
