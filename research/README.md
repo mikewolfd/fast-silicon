@@ -3,7 +3,8 @@
 Self-contained manuscripts, formal proofs, zero-dependency verification artifacts, and Apple Silicon empirical receipts backing the quantization, Mixture-of-Experts (MoE), and long-context KV-cache techniques developed in [`fast-silicon`](https://github.com/mikewolfd/fast-silicon).
 
 **Author:** Michael Deeb (TealWolf Consulting LLC, Washington, DC · `Michael.deeb@tealwolf.consulting` · [GitHub](https://github.com/mikewolfd) · [LinkedIn](https://www.linkedin.com/in/michael-deeb))  
-**AI Research Assistance:** Gemini Neon xHigh and Fable 5.2 Max (see each paper's *Acknowledgments and AI-Assistance Disclosure* section for full attribution and verification scope).
+**AI Research Assistance:** Gemini Neon xHigh and Fable 5.2 Max (see each paper's *Acknowledgments and AI-Assistance Disclosure* section for full attribution and verification scope).  
+**Cross-Paper & Production Synthesis:** See [MATH_SYNTHESIS.md](MATH_SYNTHESIS.md) for the unified theorem-to-code ledger mapping Papers 1–6 and 12 mathematical pillars onto `fast-silicon` production kernels, hardware-verified `KILL` boundaries, and open conjectures.
 
 ---
 
@@ -11,10 +12,12 @@ Self-contained manuscripts, formal proofs, zero-dependency verification artifact
 
 | # | Title | Target Venues | Directory & Status |
 | :-: | :--- | :--- | :--- |
-| **1** | **Quantization Locks What Covering Breaks:** Local Crystallization of $E_8$ and Strict Lattice Optimality of $BW_{16}$ and $\Lambda_{24}$ | *IEEE Trans. Info. Theory* / *Discrete & Computational Geometry* | [`01-quantization-locks-what-covering-breaks/`](01-quantization-locks-what-covering-breaks/) — **Ready** (`main.pdf`, 26 pp., blind-verified `COMPLETE`, 14.5 s all-4-theorem + Prop. 4.1(c) `python3 -S` verifier, **unconditional pure-kernel Lean 4.36 180-leaf $E_8$ discharge** + Comparator spec) |
+| **1** | **Quantization Locks What Covering Breaks:** Local Crystallization of $E_8$ and Strict Lattice Optimality of $BW_{16}$ and $\Lambda_{24}$ | *IEEE Trans. Info. Theory* / *Discrete & Computational Geometry* | [`01-quantization-locks-what-covering-breaks/`](01-quantization-locks-what-covering-breaks/) — **Ready** (`main.pdf`, 26 pp., blind-verified `COMPLETE`, 14.5 s all-4-theorem + Prop. 4.1(c) `python3 -S` verifier, **zero-hypothesis full-$\mathbb{R}^8$ pure-kernel Lean 4.36 $E_8$ discharge** [`E8WeylReduction` + `E8UnconditionalCert`] + Comparator spec) |
 | **2** | **Routers Cut Your Bits in Half:** Non-Regular 3 dB/bit Quantization and Forking-Token Calibration for Reasoning MoEs | *ICML / NeurIPS / ICLR* | [`02-routers-cut-your-bits-in-half/`](02-routers-cut-your-bits-in-half/) — **Ready** (`main.pdf`, 20 pp., blind-verified `COMPLETE`, 4 vector figures, Qwen4 + Qwen3.5 + true-BF16 Gemma-4) |
-| **3** | **Keys Aren't Spheres:** Deflating Cones and RoPE Carriers into Exact 32-Byte 1-Bit KV Attention | *MLSys / ICML* | [`03-keys-arent-spheres/`](03-keys-arent-spheres/) — **Ready** (`main.pdf`, 19 pp. [10-p. main body], blind-verified `COMPLETE`, `Hist11Exact` + M4 Pro + Base M5 + Llama-3.1-8B + Qwen3.5/Qwen4) |
-| **4** | **Where Optimal Lattices Break:** Exact $L^p$ Phase Transitions in $D_4$ and $E_8$, $BW_{16}$ Facet Isotropy, and Breaking Zador's Bound Beyond $BW_{32}$ | *IEEE Trans. Info. Theory* / *Discrete & Computational Geometry* | [`04-where-optimal-lattices-break/`](04-where-optimal-lattices-break/) — **Ready** (`main.pdf`, 25 pp., dual blind referee `COMPLETE`, ~2.8 s `python3 -S` zero-float core / ~1 min full suite + `--cert50` 50-dps zero-MC Leech $(0, 41.5]$ & 32D $BW_{32}/L_5$ certificates) |
+| **3** | **Keys Aren't Spheres:** Deflating Cones and RoPE Carriers into Exact 32-Byte 1-Bit KV Attention | *MLSys / ICML* | [`03-keys-arent-spheres/`](03-keys-arent-spheres/) — **Ready** (`main.pdf`, 24 pp., blind-verified `COMPLETE`, Theorems 1–5 including zero-trig $D=512$ partial-RoPE `Defl496-Q4-64B` & quantized-KV composition, `Hist11Exact` + M4 Pro + Base M5 + Llama-3.1-8B + Qwen3.5/Qwen4/Gemma-4) |
+| **4** | **Where Optimal Lattices Break:** Exact $L^p$ Phase Transitions in $D_4$ and $E_8$, $BW_{16}$ Facet Isotropy, and Breaking Zador's Bound Beyond $BW_{32}$ | *IEEE Trans. Info. Theory* / *Discrete & Computational Geometry* | [`04-where-optimal-lattices-break/`](04-where-optimal-lattices-break/) — **Ready** (`main.pdf`, 34 pp., dual blind referee `COMPLETE`, ~10–19 s 7-check `python3 -S -B` zero-float core + `--cert80` 80-dps zero-MC Leech $(0, 59.0]$ & Case A $p\to\infty$, Gold-$x^3$ $L_5$ strict 527D local minimality `+17.60σ` & 32D $BW_{32}/L_5$ certificates) |
+| **5** | **Crystallization Beyond $E_8$:** Unconditional Periodic Local Optimality of $BW_{16}$ and $\Lambda_{24}$ and the Complete All-$p$ $L^p$ Phase Diagram | *IEEE Trans. Info. Theory* / *Discrete & Computational Geometry* | [`05-crystallization-beyond-e8/`](05-crystallization-beyond-e8/) — **Ready** (`main.pdf`, 22 pp., blind referee `COMPLETE` [0 CRITICAL / 0 MAJOR / 0 MINOR], ~1.8 s `python3 -S -B` zero-float core / ~43 s full 50-dps + hardware `FE_UPWARD` C suite, unconditional 16D $BW_{16}$ + zero-MC 24D $\Lambda_{24}$ periodic crystallization, exact 23-deep-hole $\theta_6^{(\infty)}(\Lambda_{24}) > 1/12$, and $p_*(BW_{16}) = 81.50 \pm 0.15$) |
+| **6** | **The Barnes–Wall Quantizer Tower Beyond Dimension 32:** All-$m$ Strain Rigidity, Zero-Monte-Carlo Bounds from the Norm Spectrum, Bent-Strain Escape, and the 64D Zador–Poisson Floor | *IEEE Trans. Info. Theory* / *Discrete & Computational Geometry* | [`06-barnes-wall-tower-and-64d-zador-wall/`](06-barnes-wall-tower-and-64d-zador-wall/) — **Ready** (`main.pdf`, 26 pp., dual blind referee `COMPLETE` + `FMP-4` Theorem 7, ~12–20 s 6/6 AST-audited `python3 -S -B` zero-float core / ~103 s full Tier-2 suite: all-$m$ $BW_{2^m}$ irreducibility, 192-bit $BW_{64}$ & 115-dps $BW_{128}$ bounds, Preparata $\mathbb{Z}_4$/BLW dichotomy, $BW_{64}$ `-19.29σ` local max + `BW_hybrid_sym` `-9.08σ` escape, $L_D$ 88k local convexity, 64D Zador–Poisson wall, and 85-dps sub-Poisson $\mathrm{Ne}_{64}$/$N_{64}^{(2)}$ bounds) |
 
 ---
 
@@ -26,23 +29,51 @@ Verify **all four theorems** ($E_8$ symbolic identities + all $46{,}809$ 128-bit
 python3 -S research/01-quantization-locks-what-covering-breaks/artifact/verify_all_stdlib.py
 ```
 
-Verify the Lean 4.36 + Mathlib structural formalization, frozen Comparator specification, and full unconditional pure-kernel 180-leaf $E_8$ discharge (`~6.7 min`, `5.23 GiB` RAM, zero `native_decide`, zero `sorry`; requires `elan`/`lake`):
+Verify the Lean 4.36 + Mathlib structural formalization, frozen Comparator specification, affine-Weyl alcove reduction (`E8WeylReduction`), and zero-hypothesis full-$\mathbb{R}^8$ pure-kernel 180-leaf $E_8$ discharge (`5.21 GiB` peak RSS, zero `native_decide`, zero `sorry`, zero external hypotheses; requires `elan`/`lake`):
 
 ```bash
-cd research/01-quantization-locks-what-covering-breaks/artifact && lake build E8LocalOptimality E8LocalOptimalitySpec E8UnconditionalCert
+cd research/01-quantization-locks-what-covering-breaks/artifact && lake build E8LocalOptimality E8LocalOptimalitySpec E8WeylReduction E8UnconditionalCert
 ```
 
-## One-Command Replay (Paper 4 — $L^p$ Phase Transitions, $BW_{16}$ Isotropy, $BW_{32}$ / $L_5$ Algebra)
+## One-Command Replay (Paper 4 — $L^p$ Phase Transitions, $BW_{16}$ Isotropy, $BW_{32}$ / $L_5$ 527D Minimality, Leech Case A)
 
-Verify the zero-dependency, zero-float core ($E_8$ 91 rational moments & $c_{140} > 0 > c_{142}$, $BW_{16}$ $S_{v_{12}}$ isotropy & exact prime-11 parity, $\operatorname{Aut}(BW_{32})$ irreducibility, $L_5$ $\mathbb{F}_{32}$-trace index-32 group) in ~2 seconds:
+Verify all **7 zero-dependency, zero-float core checks** ($E_8$ 91 rational moments & $c_{140} > 0 > c_{142}$, $BW_{16}$ $S_{v_{12}}$ isotropy & exact prime-11 parity, $\operatorname{Aut}(BW_{32})$ irreducibility, $L_5$ Gold-$x^3$ $\mathbb{F}_{32}$-trace index-32 group, exact $|\operatorname{Aut}(L_5)| = 10{,}158{,}080$ + $\operatorname{Sym}^2_0 = \mathcal{D}_0(31) \oplus \mathcal{O}(496)$, and Leech $\Lambda_{24}$ 23-Niemeier Case A $p \to \infty$ + pure-$\mathbb{Q}$ $U_{12}/U_{16}$ branching) in ~10–19 seconds:
 
 ```bash
-python3 -S research/04-where-optimal-lattices-break/artifact/verify_stdlib.py
+python3 -S -B research/04-where-optimal-lattices-break/artifact/verify_stdlib.py
 ```
 
-Run the full deterministic + high-precision suite (adding SymPy Universal $L^p$ Theorem, 50-dps $A_2$, 45-digit $p_*(E_8)$, 50-dps zero-MC Leech $\Lambda_{24}$ over $p \in (0, 34.0]$, and exact 32×32 SymPy HNF $\det(B_5) = 2^{43}$ + $U B_5$ cross-check) in ~30–60 seconds, or pass `--cert50` to also replay the full Tier-2B 50-dps zero-MC certificates (Leech $G \in [0.065652, 0.066484]$ and $\kappa_p > 0$ on $(0, 41.5]$, $G(BW_{32}) \ge 0.064854$, exact zero-truncation 32D upper bounds, and the 32D Charlier–Poisson barrier; `--quick` runs a ~20 s smoke pass):
+Run the full deterministic + high-precision suite (adding SymPy Universal $L^p$ Theorem, 50-dps $A_2$, 45-digit $p_*(E_8)$, 50-dps zero-MC Leech $\Lambda_{24}$, and exact 32×32 SymPy HNF $\det(B_5) = 2^{43}$), or pass `--cert50` / `--cert80` to replay the full 50-dps and 80-dps zero-MC certificates (Leech $G \in [0.065653, 0.066187]$ and $\kappa_p > 0$ on $(0, 59.0]$, $G(BW_{32}) \ge 0.064854$, exact zero-truncation 32D upper bounds, and the 32D Charlier–Poisson barrier):
 
 ```bash
 python3 research/04-where-optimal-lattices-break/artifact/verify_all.py
-python3 research/04-where-optimal-lattices-break/artifact/verify_all.py --cert50
+python3 research/04-where-optimal-lattices-break/artifact/verify_all.py --cert80
+```
+
+## One-Command Replay (Paper 5 — 16D $BW_{16}$ & 24D $\Lambda_{24}$ Periodic Crystallization + Complete All-$p$ $L^p$ Phase Diagram)
+
+Verify the zero-dependency, zero-float Class A core (2-generator $\mathrm{Co}_2/\mathrm{Co}_3$ strict isotropy of all $16{,}969{,}680$ Leech facets, exact 23-deep-hole ADE Lie identity & Smith–Minkowski–Siegel mass theorem with zero residual, exact $\theta_6^{(\infty)}(\Lambda_{24}) > 1/12$, and exact rational audits of all $BW_{16}$ Farkas / $17{,}765$-leaf and $\Lambda_{24}$ $39{,}608$-check zero-MC receipts) in ~1 second:
+
+```bash
+python3 -S -B research/05-crystallization-beyond-e8/artifact/verify_stdlib.py
+```
+
+Run the full deterministic + 50-digit Class B + hardware directed-rounding C suite (compiling both `bw16_cert_iv.c` and `chol_fe_upward.c` + `chol_fe_kernel.c` with `-frounding-math -fno-fast-math -ffp-contract=off`, verifying `0` FMA instructions on both libraries and bit-for-bit NEON parity across $n \in \{2, 13, 24\}$, plus live 50-dps proofs of the full punctured $BW_{16}$ ball $(0, 47/100]$, Leech 11-design ball+annulus $r_1 = 1.15$, $\mathrm{Co}_3$ Dawson–Sankoff bounds $\theta_6 < 12/125, \eta_6 < 43/1000$, and extended Leech $L^p$ positivity on $(0, 44.0]$) in under 1 minute:
+
+```bash
+python3 research/05-crystallization-beyond-e8/artifact/verify_all.py
+```
+
+## One-Command Replay (Paper 6 — All-$m$ Barnes–Wall Tower, 64D Zador–Poisson Wall, & Non-Diagonal / $\mathrm{Ne}_{64}$ Bounds)
+
+Verify all **6 AST-audited zero-dependency, zero-float Class A modules** ($BW_{64}$ hardened 192-bit zero-MC & Preparata $\mathbb{Z}_4$/BLW dichotomy, all-$m$ $\operatorname{Aut}(BW_{2^m})$ irreducibility up to $m=7$ / dim 8,255, Barnes–Sloane / $L_D$ / Goethals algebraic duality, $\Delta_6$ Schur-rigidity, $M_{32}^+(\Gamma_0(2))$ theta series, and $\Gamma_0(3)$/$\Gamma_0(2)$ modular rings + $L_D$ Schur asymmetry & exhaustive $R_{24}^{\mathrm{lvl0}}$ inertia) in ~12–20 seconds:
+
+```bash
+python3 -S -B research/06-barnes-wall-tower-and-64d-zador-wall/artifact/verify_stdlib.py
+```
+
+Run the full Tier-2 verification suite (adding 50-dps Ordentlich–Liu benchmarks, exact $(R_{32}, R_{48})$ cross-shell pair counts, strict 85-dps outward-rounded zero-MC bounds & sub-Poisson all-shell intensity proofs for $\mathrm{Ne}_{64}$ and $N_{64}^{(2)}$, and 8/8 zero-MITM raw-exhaustive C CVP oracle parity tests) in under 2 minutes:
+
+```bash
+python3 research/06-barnes-wall-tower-and-64d-zador-wall/artifact/verify_all.py
 ```
