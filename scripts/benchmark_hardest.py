@@ -6,18 +6,31 @@ most demanding slice of every benchmark in one serialized command under a single
 ``/tmp/m4_gpu_validation.lock`` with isolated child subprocesses per package.
 
 Profiles:
-  - ``standard`` (default, ~8-12 min): CPU/vpack FastScan kernel micro-gate + all 9
-    packages' pinned hardest Cat 1-5 slices (encoders, decision models, OCR, LLMs).
-  - ``text-2m`` (``--text-2m``, ~2 min): Ultra-small text-only gauntlet — CPU/vpack
+  - ``standard`` (default, ~8-15 min): CPU/vpack FastScan kernel micro-gate + all 9
+    packages' pinned hardest Cat 1-5 slices (encoders, decision models, 25p OCR hard slice,
+    LLMs incl. ``fast-qwen4`` Cat 3+4 + Rung-2 ``mtp``/``gdn``/``cot``).
+  - ``text-2m`` (``--text-2m``): High accuracy/min text-only gauntlet — CPU/vpack
     kernel gate + all 7 text packages (``fast-bge-small``, ``fast-embeddinggemma-2``,
     ``fast-pplx``, ``fast-gemma4``, ``fast-qwen3``, ``fast-gpt-oss``, ``fast-qwen4``).
-    NO decision models, NO OCR. Add ``--skip-heavy`` to skip 20B/35B (~60s).
-  - ``full`` (~20-30 min): ``standard`` + vision/visual-retrieval + ``fast-qwen4`` HW
-    gate + ``benchmark_capabilities.py`` suites.
+    NO decision models, NO OCR. Add ``--skip-heavy`` to skip 20B/35B.
+  - ``medium-2m`` (``--medium-2m``, ~2 min): Compact full-stack mixed-difficulty gauntlet
+    interleaving Easy, Medium, and Hard items across all 9 packages + CPU/vpack.
+  - ``ocr-hard-fast`` / ``ocr-hard-full``: Stratified 25p or full 100p decontaminated
+    ``configs/ocr_hard_slice_v2.json`` OCR benchmark.
+  - ``qwen4-hard``: ``fast-qwen4`` Cat 3+4 + Rung-2 (``mtp``, ``gdn``, ``cot``) + HW gate.
+  - ``full`` (~20-30 min): ``standard`` + 100p ``ocr-hard-full`` + vision/visual-retrieval
+    + ``fast-qwen4`` HW gate + ``benchmark_capabilities.py`` suites.
+
+Stock MLX HuggingFace Baseline Mode:
+  - Pass ``--stock-mlx-baseline`` (or ``--vs-stock-mlx``) on ANY profile to run every
+    selected package head-to-head against the fastest commonly available stock MLX-optimized
+    non-harness HuggingFace model (``mlx-lm``, ``mlx-vlm``, ``mlx-embeddings``,
+    ``pplx-context-mlx`` — no CoreAI/CoreML/CPU tools) and render a paired comparison table.
+  - Pass ``--stock-mlx-only`` to run ONLY those stock MLX HF baselines across the profile.
 
 Zero duplicated inference or scoring logic: delegates model execution directly to
-``scripts/benchmark_outcomes.py`` with ``--slice hardest|text-2m`` and the pinned
-manifest ``configs/hardest_gauntlet.lock.json``, producing ``compare``-compatible JSON.
+``scripts/benchmark_outcomes.py`` with ``--slice hardest|text-2m|medium-2m|ocr-hard-fast|ocr-hard-full``
+and the pinned manifest ``configs/hardest_gauntlet.lock.json``, producing ``compare``-compatible JSON.
 """
 
 from __future__ import annotations
@@ -59,6 +72,7 @@ from fast_shared.outcome_eval import (
     DEFAULT_LOSSLESS_TOLERANCE,
     GAUNTLET_PROFILE_PACKAGES,
     HEAVY_PACKAGES,
+    STOCK_MLX_FOR_FAST_PACKAGE,
     evaluate_promotion_gates,
     get_profile_datasets,
     load_hardest_manifest,
@@ -71,6 +85,8 @@ _LOCK_PATH = "/tmp/m4_gpu_validation.lock"
 _OUTCOMES_SCRIPT = _SCRIPTS_DIR / "benchmark_outcomes.py"
 _CAPABILITIES_SCRIPT = _SCRIPTS_DIR / "benchmark_capabilities.py"
 _QWEN4_GATE_SCRIPT = _SCRIPTS_DIR / "bench_qwen4_hw_gate.py"
+_QWEN4_RUNG2_MANIFEST = _REPO_ROOT / "configs" / "qwen4-rung2-inputs.json"
+_QWEN4_RUNG2_SUITES: tuple[str, ...] = ("mtp", "gdn", "cot")
 
 _VISION_PACKAGES: tuple[str, ...] = (
     "fast-gemma4-vision",
@@ -90,10 +106,33 @@ _PACKAGE_DEFAULT_EXTRA_FLAGS: dict[str, dict[str, str]] = {
     },
     "text-2m": {
         "fast-pplx": "--pplx-doc-pooling maxsim_1024",
-        # Keep 35B Qwen4 inside the ~2m text-only envelope by running its hardest Cat-4 slice.
-        "fast-qwen4": "--categories 4",
     },
+    "medium-2m": {
+        "fast-pplx": "--pplx-doc-pooling maxsim_1024",
+        # Keep 20B/35B inside the ~2-minute mixed budget (Cat 4 structured/tool-use wave;
+        # pass --extra-args "--categories 3,4" to include Cat 3 as well).
+        "fast-gpt-oss": "--categories 4",
+        "fast-qwen4": "--categories 4",
+        "public-gpt-oss": "--categories 4",
+        "public-qwen4": "--categories 4",
+    },
+    "ocr-hard-fast": {},
+    "ocr-hard-full": {},
 }
+
+_STOCK_MLX_PAIR_FILTERS: tuple[tuple[str, str | None, str], ...] = (
+    ("fast-bge-small", None, "public-bge-small"),
+    ("fast-embeddinggemma-2", None, "public-embeddinggemma-2"),
+    ("fast-pplx", None, "public-pplx"),
+    ("fast-decision-models", "laya-ane", "public-laya"),
+    ("fast-decision-models", "kev-0.8b", "public-kev-0.8b"),
+    ("fast-gemma4", None, "public-gemma4"),
+    ("fast-qwen3", None, "public-qwen3.5"),
+    ("fast-gpt-oss", None, "public-gpt-oss"),
+    ("fast-qwen4", None, "public-qwen4"),
+    ("fast-ocr", None, "public-ovis-mlx-vlm"),
+    ("fast-gemma4-vision", None, "public-ovis-mlx-vlm"),
+)
 
 
 @contextmanager
@@ -288,14 +327,42 @@ def _resolve_plan(
     host_mem_gb: float,
 ) -> dict[str, Any]:
     """Build deterministic execution plan for the selected profile and flags."""
-    raw_profile = "text-2m" if getattr(args, "text_2m", False) else str(args.profile)
-    manifest_profile = "text-2m" if raw_profile == "text-2m" else "standard"
+    if getattr(args, "text_2m", False):
+        raw_profile = "text-2m"
+    elif getattr(args, "medium_2m", False):
+        raw_profile = "medium-2m"
+    elif getattr(args, "ocr_hard_fast", False):
+        raw_profile = "ocr-hard-fast"
+    elif getattr(args, "ocr_hard_full", False):
+        raw_profile = "ocr-hard-full"
+    elif getattr(args, "qwen4_hard", False):
+        raw_profile = "qwen4-hard"
+    else:
+        raw_profile = str(args.profile)
+
+    if raw_profile in ("text-2m", "medium-2m", "ocr-hard-fast", "ocr-hard-full"):
+        manifest_profile = raw_profile
+    else:
+        manifest_profile = "standard"
     prof_obj = manifest["profiles"][manifest_profile]
 
-    include_cpu_vpack = not bool(args.skip_cpu_vpack)
+    stock_mlx_only = bool(getattr(args, "stock_mlx_only", False))
+    stock_mlx_baseline = bool(getattr(args, "stock_mlx_baseline", False)) or stock_mlx_only
+
+    is_ocr_only = raw_profile in ("ocr-hard-fast", "ocr-hard-full")
+    is_qwen4_only = raw_profile == "qwen4-hard"
+    include_cpu_vpack = (
+        (not bool(args.skip_cpu_vpack))
+        and (not is_ocr_only)
+        and (not is_qwen4_only)
+        and (not stock_mlx_only)
+    )
     include_vision = bool(args.include_vision or raw_profile == "full")
-    include_caps = bool(args.include_capabilities or raw_profile == "full")
-    include_qwen4_gate = bool(args.include_qwen4_gate or raw_profile == "full")
+    include_caps = bool(args.include_capabilities or raw_profile == "full") and (not stock_mlx_only)
+    include_qwen4_gate = bool(args.include_qwen4_gate or raw_profile in ("full", "qwen4-hard")) and (not stock_mlx_only)
+    include_qwen4_rung2 = bool(
+        getattr(args, "include_qwen4_rung2", False) or raw_profile in ("standard", "full", "qwen4-hard")
+    ) and (not stock_mlx_only)
 
     if getattr(args, "only_cpu", False):
         pkgs: list[str] = []
@@ -303,18 +370,21 @@ def _resolve_plan(
         include_vision = False
         include_caps = False
         include_qwen4_gate = False
+        include_qwen4_rung2 = False
+        stock_mlx_baseline = False
+        stock_mlx_only = False
     elif args.packages:
         raw_toks = [t.strip() for t in str(args.packages).split(",") if t.strip()]
         pkgs = []
         include_cpu_vpack = False
         for tok in raw_toks:
             if tok in ("cpu-vpack", "fast-shared-cpu"):
-                include_cpu_vpack = True
+                include_cpu_vpack = not stock_mlx_only
             elif tok == "all":
                 for p in prof_obj["packages"]:
                     if p not in pkgs:
                         pkgs.append(p)
-                include_cpu_vpack = not bool(args.skip_cpu_vpack)
+                include_cpu_vpack = (not bool(args.skip_cpu_vpack)) and (not stock_mlx_only)
             elif tok == "vision":
                 for vp in _VISION_PACKAGES:
                     if vp not in pkgs:
@@ -322,6 +392,10 @@ def _resolve_plan(
             else:
                 if tok not in pkgs:
                     pkgs.append(tok)
+        if "fast-qwen4" not in pkgs and not getattr(args, "include_qwen4_rung2", False):
+            include_qwen4_rung2 = False
+    elif is_qwen4_only:
+        pkgs = ["fast-qwen4"]
     else:
         pkgs = list(prof_obj["packages"])
         if include_vision:
@@ -329,10 +403,50 @@ def _resolve_plan(
                 if vp not in pkgs:
                     pkgs.append(vp)
 
-    if args.skip_heavy or (0 < host_mem_gb < 23.0 and not args.packages):
+    if args.skip_heavy or (0 < host_mem_gb < 23.0 and not args.packages and not is_qwen4_only):
         pkgs = [p for p in pkgs if p not in HEAVY_PACKAGES]
-        if args.skip_heavy:
+        if args.skip_heavy or (0 < host_mem_gb < 23.0 and not is_qwen4_only):
             include_qwen4_gate = False
+            include_qwen4_rung2 = False
+
+    # Expand stock MLX-optimized non-harness HF baselines cleanly (no CoreAI/CoreML/CPU tools)
+    stock_mlx_pkgs: list[str] = []
+    if stock_mlx_baseline:
+        for p in pkgs:
+            if p.startswith("public-"):
+                if p not in stock_mlx_pkgs:
+                    stock_mlx_pkgs.append(p)
+            else:
+                for sp in STOCK_MLX_FOR_FAST_PACKAGE.get(p, ()):
+                    if sp not in stock_mlx_pkgs:
+                        stock_mlx_pkgs.append(sp)
+        if args.skip_heavy or (0 < host_mem_gb < 23.0 and not args.packages and not is_qwen4_only):
+            stock_mlx_pkgs = [p for p in stock_mlx_pkgs if p not in HEAVY_PACKAGES]
+
+    if stock_mlx_only:
+        fast_pkgs_final: list[str] = []
+        outcome_pkgs_final = list(stock_mlx_pkgs)
+    elif stock_mlx_baseline:
+        fast_pkgs_final = list(pkgs)
+        # Interleave each fast-* package immediately with its paired stock MLX HF baseline(s)
+        outcome_pkgs_final = []
+        for p in pkgs:
+            if p not in outcome_pkgs_final:
+                outcome_pkgs_final.append(p)
+            for sp in STOCK_MLX_FOR_FAST_PACKAGE.get(p, ()):
+                if sp in stock_mlx_pkgs and sp not in outcome_pkgs_final:
+                    outcome_pkgs_final.append(sp)
+    else:
+        fast_pkgs_final = list(pkgs)
+        outcome_pkgs_final = list(pkgs)
+
+    qwen4_rung2_suites: list[str] = []
+    if include_qwen4_rung2:
+        raw_q4s = str(getattr(args, "qwen4_rung2_suites", "") or "").strip()
+        if raw_q4s:
+            qwen4_rung2_suites = [s.strip() for s in raw_q4s.split(",") if s.strip()]
+        else:
+            qwen4_rung2_suites = list(_QWEN4_RUNG2_SUITES)
 
     cap_suites: list[str] = []
     if include_caps:
@@ -343,6 +457,15 @@ def _resolve_plan(
             cap_suites = [s.strip() for s in raw_cs.split(",") if s.strip()]
         else:
             cap_suites = list(_DEFAULT_CAPABILITY_SUITES)
+
+    ocr_slice_override = "ocr-hard-full" if (raw_profile in ("full", "ocr-hard-full")) else (
+        "ocr-hard-fast" if raw_profile == "ocr-hard-fast" else None
+    )
+    slice_flag = (
+        manifest_profile
+        if manifest_profile in ("text-2m", "medium-2m", "ocr-hard-fast", "ocr-hard-full")
+        else "hardest"
+    )
 
     ds_counts = {
         ds: (
@@ -357,14 +480,20 @@ def _resolve_plan(
         "profile": raw_profile,
         "manifest_profile": manifest_profile,
         "manifest_sha256": prof_obj["manifest_sha256"],
-        "slice_flag": "text-2m" if manifest_profile == "text-2m" else "hardest",
+        "slice_flag": slice_flag,
+        "ocr_slice_override": ocr_slice_override,
         "include_cpu_vpack": include_cpu_vpack,
-        "outcome_packages": pkgs,
-        "include_public_baselines": bool(args.include_public_baselines),
+        "fast_packages": fast_pkgs_final,
+        "stock_mlx_packages": stock_mlx_pkgs,
+        "outcome_packages": outcome_pkgs_final,
+        "stock_mlx_baseline": stock_mlx_baseline,
+        "stock_mlx_only": stock_mlx_only,
+        "include_public_baselines": bool(args.include_public_baselines) and (not stock_mlx_only),
+        "qwen4_rung2_suites": qwen4_rung2_suites,
         "capability_suites": cap_suites,
         "include_qwen4_gate": include_qwen4_gate,
         "dataset_item_counts": ds_counts,
-        "needs_gpu": bool(pkgs or cap_suites or include_qwen4_gate),
+        "needs_gpu": bool(outcome_pkgs_final or qwen4_rung2_suites or cap_suites or include_qwen4_gate),
     }
 
 
@@ -449,6 +578,81 @@ def compare_gauntlet_reports(
     return rows
 
 
+def _peak_mem_gb(rec: Mapping[str, Any]) -> float | None:
+    mem4 = rec.get("memory_4bucket_gb") or {}
+    val = (
+        mem4.get("peak_combined_with_model_mapped_gb")
+        or mem4.get("combined_with_model_mapped_gb")
+        or mem4.get("mlx_peak_gb")
+    )
+    return float(val) if isinstance(val, (int, float)) else None
+
+
+def compute_stock_mlx_comparisons(
+    results: Sequence[Mapping[str, Any]],
+    *,
+    lossless_tolerance: float = DEFAULT_LOSSLESS_TOLERANCE,
+    host_mem_gb: float | None = None,
+) -> list[dict[str, Any]]:
+    """Pair completed ``fast-*`` records against their stock MLX HF non-harness baselines."""
+    ok_rows = [r for r in results if isinstance(r, Mapping) and r.get("status") == "ok"]
+    out: list[dict[str, Any]] = []
+    for fast_pkg, backend_filter, stock_pkg in _STOCK_MLX_PAIR_FILTERS:
+        fast_cands = [
+            r
+            for r in ok_rows
+            if r.get("package") == fast_pkg
+            and (backend_filter is None or (r.get("diagnostics") or {}).get("backend") == backend_filter)
+        ]
+        stock_cands = [r for r in ok_rows if r.get("package") == stock_pkg]
+        for fr in fast_cands:
+            for sr in stock_cands:
+                if any(fr.get(k) != sr.get(k) for k in ("category", "benchmark", "n_items")):
+                    continue
+                f_sc = float(fr.get("objective_score_e2e") or 0.0)
+                s_sc = float(sr.get("objective_score_e2e") or 0.0)
+                f_eot = float(fr.get("effective_outcome_per_sec") or 0.0)
+                s_eot = float(sr.get("effective_outcome_per_sec") or 0.0)
+                f_wall = float(fr.get("wall_sec") or 0.0)
+                s_wall = float(sr.get("wall_sec") or 0.0)
+                f_pk = _peak_mem_gb(fr)
+                s_pk = _peak_mem_gb(sr)
+                ev = evaluate_promotion_gates(
+                    sr,
+                    fr,
+                    lossless_tolerance=lossless_tolerance,
+                    host_mem_gb=host_mem_gb,
+                )
+                ev_d = ev.to_dict()
+                out.append(
+                    {
+                        "fast_package": fast_pkg,
+                        "fast_config": fr.get("config_label"),
+                        "stock_package": stock_pkg,
+                        "stock_config": sr.get("config_label"),
+                        "category": fr.get("category"),
+                        "benchmark": fr.get("benchmark"),
+                        "n_items": fr.get("n_items"),
+                        "fast_score": round(f_sc, 4),
+                        "stock_score": round(s_sc, 4),
+                        "delta_score": round(f_sc - s_sc, 4),
+                        "se_paired": ev_d.get("se_paired"),
+                        "fast_eot": round(f_eot, 3),
+                        "stock_eot": round(s_eot, 3),
+                        "eot_speedup_x": round(f_eot / max(s_eot, 1e-6), 3) if s_eot > 0 else None,
+                        "fast_wall_s": round(f_wall, 2),
+                        "stock_wall_s": round(s_wall, 2),
+                        "wall_speedup_x": round(s_wall / max(f_wall, 1e-6), 3) if (f_wall > 0 and s_wall > 0) else None,
+                        "fast_peak_gb": round(f_pk, 2) if f_pk is not None else None,
+                        "stock_peak_gb": round(s_pk, 2) if s_pk is not None else None,
+                        "quality_status": ev_d.get("quality_status"),
+                        "verdict": ev.verdict,
+                        "reasons": list(ev.reasons),
+                    }
+                )
+    return out
+
+
 def render_scorecard_markdown(payload: Mapping[str, Any]) -> str:
     """Render a compact, scannable Markdown scorecard for stdout or ``--markdown-out``."""
     lines: list[str] = []
@@ -491,6 +695,26 @@ def render_scorecard_markdown(payload: Mapping[str, Any]) -> str:
         for ex in extras:
             lines.append(
                 f"| `{ex.get('name')}` | `{ex.get('status')}` | {float(ex.get('wall_sec', 0.0)):.1f}s | {ex.get('summary', '')} |"
+            )
+
+    stock_comps = payload.get("stock_mlx_comparisons") or []
+    if stock_comps:
+        lines.append("")
+        lines.append("## Fast-Silicon vs Stock MLX (HF) Baseline")
+        lines.append(
+            "| Fast Package | Stock MLX Baseline | Cat | Score (Stock -> Fast) | Delta | Wall Speedup | EOT Speedup | Peak GB (Stock -> Fast) | Quality Gate |"
+        )
+        lines.append("| :--- | :--- | :---: | :---: | ---: | ---: | ---: | :---: | :---: |")
+        for sc in stock_comps:
+            sp = f"{sc['wall_speedup_x']:.2f}x" if sc.get("wall_speedup_x") is not None else "-"
+            er = f"{sc['eot_speedup_x']:.2f}x" if sc.get("eot_speedup_x") is not None else "-"
+            s_pk = f"{sc['stock_peak_gb']:.2f}" if sc.get("stock_peak_gb") is not None else "-"
+            f_pk = f"{sc['fast_peak_gb']:.2f}" if sc.get("fast_peak_gb") is not None else "-"
+            qst = sc.get("quality_status") or sc.get("verdict") or "-"
+            lines.append(
+                f"| `{sc['fast_package']}` | `{sc['stock_package']}` | {sc['category']} | "
+                f"{sc['stock_score']:.4f} -> {sc['fast_score']:.4f} | {sc['delta_score']:+.4f} | "
+                f"{sp} | {er} | {s_pk} -> {f_pk} | `{qst}` |"
             )
 
     comps = payload.get("comparisons") or []
@@ -552,7 +776,7 @@ def _run_outcome_package_subprocess(
             cmd.extend(["--lockfile", str(args.lockfile)])
         if args.no_wired_limit:
             cmd.append("--no-wired-limit")
-        if args.include_public_baselines:
+        if args.include_public_baselines and not pkg_name.startswith(("public-", "coreai-", "coreml-")):
             cmd.append("--include-public-baselines")
         if args.public_python:
             cmd.extend(["--public-python", str(args.public_python)])
@@ -660,14 +884,44 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--profile",
-        choices=("standard", "text-2m", "full"),
+        choices=("standard", "text-2m", "medium-2m", "ocr-hard-fast", "ocr-hard-full", "qwen4-hard", "full"),
         default="standard",
-        help="standard (~8-12m all 9 pkgs + CPU/vpack), text-2m (~2m text-only, no decisions/OCR), or full (+vision/caps/qwen4-gate)",
+        help="standard (all 9 pkgs + 25p ocr-hard-fast + qwen4 Rung-2 + CPU/vpack), text-2m (all 7 text models incl. fast-qwen4 Cat3+4, no decisions/OCR), medium-2m (~2 min mixed Easy/Medium/Hard across all 9 pkgs), ocr-hard-fast (25p), ocr-hard-full (100p), qwen4-hard, or full",
     )
     p.add_argument(
         "--text-2m",
         action="store_true",
-        help="Shorthand for --profile text-2m (ultra-small ~2 min text-only models, no decisions/OCR)",
+        help="Shorthand for --profile text-2m (high accuracy/min text-only models incl. fast-qwen4, no decisions/OCR)",
+    )
+    p.add_argument(
+        "--medium-2m",
+        action="store_true",
+        help="Shorthand for --profile medium-2m (~2 min mixed Easy/Medium/Hard across all 9 packages + CPU/vpack)",
+    )
+    p.add_argument(
+        "--ocr-hard-fast",
+        action="store_true",
+        help="Shorthand for --profile ocr-hard-fast (25-page stratified decontaminated ocr_hard_slice_v2)",
+    )
+    p.add_argument(
+        "--ocr-hard-full",
+        action="store_true",
+        help="Shorthand for --profile ocr-hard-full (full 100-page decontaminated ocr_hard_slice_v2)",
+    )
+    p.add_argument(
+        "--qwen4-hard",
+        action="store_true",
+        help="Shorthand for --profile qwen4-hard (fast-qwen4 Cat3+4 + Rung-2 mtp/gdn/cot + HW gate)",
+    )
+    p.add_argument(
+        "--include-qwen4-rung2",
+        action="store_true",
+        help="Also run fast-qwen4 Rung-2 special suites (mtp, gdn, cot) from configs/qwen4-rung2-inputs.json",
+    )
+    p.add_argument(
+        "--qwen4-rung2-suites",
+        default=None,
+        help="Comma-separated subset of Qwen4 Rung-2 suites (default: mtp,gdn,cot)",
     )
     p.add_argument(
         "--packages",
@@ -685,7 +939,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated capability suites or 'all' (default when enabled: prefix-tree,mtp-speculative,encoder-finetune)",
     )
     p.add_argument("--include-qwen4-gate", action="store_true", help="Also run bench_qwen4_hw_gate.py")
-    p.add_argument("--include-public-baselines", action="store_true", help="Also run matching stock MLX / CoreAI / CoreML baselines")
+    p.add_argument(
+        "--stock-mlx-baseline",
+        "--vs-stock-mlx",
+        dest="stock_mlx_baseline",
+        action="store_true",
+        help="Run the entire selected gauntlet head-to-head against the fastest stock MLX-optimized non-harness HF models (mlx-lm/mlx-vlm/mlx-embeddings/pplx-context-mlx)",
+    )
+    p.add_argument(
+        "--stock-mlx-only",
+        action="store_true",
+        help="Run ONLY the stock MLX-optimized non-harness HF baseline models across the entire selected profile (0 fast-* packages)",
+    )
+    p.add_argument("--include-public-baselines", action="store_true", help="Also run all matching public baselines (stock MLX + Apple CoreAI + CoreML + Apple Vision)")
     p.add_argument("--abba-compare", nargs="+", default=None, help="Two 'label:flags' arms for interleaved ABBA on the hardest slice")
     p.add_argument("--abba-rounds", type=int, default=2)
     p.add_argument("--extra-args", default="", help="Additional worker flags forwarded to every outcome package")
@@ -760,14 +1026,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             lossless_tolerance=args.lossless_tolerance,
             min_eot_ratio=float(args.min_eot_ratio),
         )
+        stock_comps = compute_stock_mlx_comparisons(
+            [*base_doc.get("results", ()), *cand_doc.get("results", ())],
+            lossless_tolerance=args.lossless_tolerance,
+        )
         out = {
             "baseline": str(args.compare_only[0]),
             "candidate": str(args.compare_only[1]),
             "comparisons": comps,
+            "stock_mlx_comparisons": stock_comps,
         }
         print(json.dumps(out, indent=2))
         if args.markdown_out:
-            md_payload = {**cand_doc, "comparisons": comps}
+            md_payload = {**cand_doc, "comparisons": comps, "stock_mlx_comparisons": stock_comps}
             Path(args.markdown_out).write_text(render_scorecard_markdown(md_payload), encoding="utf-8")
         has_fail = any(c.get("verdict") == "FAIL" for c in comps)
         return 0 if (args.advisory_gates or not has_fail) else 1
@@ -834,11 +1105,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     # 1. Pure-CPU / vpack micro-gate runs BEFORE acquiring the GPU lock (0 GPU contention).
     if plan["include_cpu_vpack"]:
         print("[cpu-vpack] Running pure-CPU IVF-PQ4D FastScan + Bitset + INT8 Top-K micro-gate...", file=sys.stderr, flush=True)
-        cpu_rec = run_cpu_vpack_kernel_leg(compact=(plan["manifest_profile"] == "text-2m"))
+        cpu_rec = run_cpu_vpack_kernel_leg(compact=(plan["manifest_profile"] in ("text-2m", "medium-2m")))
         results.append(cpu_rec)
         _log_live([cpu_rec])
 
     # 2. GPU / ANE legs serialized under ONE outer lock acquisition.
+    if plan.get("stock_mlx_baseline") and not (args.public_python or os.environ.get("FAST_SILICON_PUBLIC_PYTHON")):
+        print(
+            "[stock-mlx] Note: running stock MLX HF baselines with current Python; "
+            "pass --public-python <venv/bin/python> or set FAST_SILICON_PUBLIC_PYTHON if mlx-lm/mlx-vlm/mlx-embeddings live in a separate venv.",
+            file=sys.stderr,
+            flush=True,
+        )
     lock_info: SwapWindowInfo | None = None
     if plan["needs_gpu"]:
         lock_ctx = _outer_gpu_lock(args.lock_path, min_free_mem_gib=args.min_free_mem_gib)
@@ -856,15 +1134,44 @@ def main(argv: Sequence[str] | None = None) -> int:
                         flush=True,
                     )
                     ef = _merge_extra_flags(default_extras.get(pkg, ""), args.extra_args or "")
+                    eff_slice = (
+                        plan["ocr_slice_override"]
+                        if (pkg in ("fast-ocr", "public-ovis-mlx-vlm") and plan.get("ocr_slice_override"))
+                        else plan["slice_flag"]
+                    )
                     recs = _run_outcome_package_subprocess(
                         pkg_name=pkg,
-                        slice_flag=plan["slice_flag"],
+                        slice_flag=eff_slice,
                         manifest_path=manifest_path,
                         extra_flags=ef,
                         args=args,
                     )
                     results.extend(recs)
                     _log_live(recs)
+
+                # Qwen4 Rung-2 special suites (mtp, gdn 8K/16K NoLiMa+MQAR, cot) from configs/qwen4-rung2-inputs.json
+                if plan.get("qwen4_rung2_suites") and _QWEN4_RUNG2_MANIFEST.is_file():
+                    for q4_suite in plan["qwen4_rung2_suites"]:
+                        if cooldown > 0.0:
+                            time.sleep(cooldown)
+                        print(
+                            f"[qwen4-rung2] Running fast-qwen4 special suite '{q4_suite}' ({_QWEN4_RUNG2_MANIFEST.name})...",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        q4_flags = _merge_extra_flags(
+                            f"--qwen4-suite {q4_suite} --qwen4-manifest {shlex.quote(str(_QWEN4_RUNG2_MANIFEST))}",
+                            args.extra_args or "",
+                        )
+                        q4_recs = _run_outcome_package_subprocess(
+                            pkg_name="fast-qwen4",
+                            slice_flag="default",
+                            manifest_path=manifest_path,
+                            extra_flags=q4_flags,
+                            args=args,
+                        )
+                        results.extend(q4_recs)
+                        _log_live(q4_recs)
 
                 if plan["include_qwen4_gate"] and _QWEN4_GATE_SCRIPT.exists():
                     print("[extra] Running fast-qwen4 hardware gate...", file=sys.stderr, flush=True)
@@ -904,6 +1211,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     total_wall = time.perf_counter() - t_all0
     quiescence_end = check_system_quiescence()
 
+    combined_for_stock = list(results)
+    if baseline_doc is not None:
+        combined_for_stock.extend(
+            r for r in baseline_doc.get("results", ())
+            if isinstance(r, Mapping) and str(r.get("package", "")).startswith("public-")
+        )
+    stock_mlx_comparisons = compute_stock_mlx_comparisons(
+        combined_for_stock,
+        lossless_tolerance=args.lossless_tolerance,
+        host_mem_gb=host_mem if host_mem > 0 else None,
+    )
+
     payload: dict[str, Any] = {
         "schema_version": 1,
         "timestamp_epoch": int(time.time()),
@@ -911,6 +1230,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "manifest_profile": plan["manifest_profile"],
         "gauntlet_manifest_sha256": plan["manifest_sha256"],
         "dataset_lock_sha256": lock_sha,
+        "stock_mlx_baseline": bool(plan.get("stock_mlx_baseline")),
+        "stock_mlx_only": bool(plan.get("stock_mlx_only")),
         "total_wall_sec": round(total_wall, 3),
         "environment": {
             "hw_model": env_meta.get("hw_model"),
@@ -924,6 +1245,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "quiescence_warnings_end": quiescence_end,
         "lock_swap_window": dict(lock_info) if isinstance(lock_info, Mapping) else None,
         "results": results,
+        "stock_mlx_comparisons": stock_mlx_comparisons,
         "extra_suites": extra_suites,
     }
 
@@ -949,9 +1271,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     print(md)
 
+    gated_results = (
+        results
+        if plan.get("stock_mlx_only")
+        else [r for r in results if not str(r.get("package", "")).startswith(("public-", "coreai-", "coreml-"))]
+    )
     any_fail = any(
         r.get("status") == "failed" or r.get("gate_verdict") == "FAIL"
-        for r in results
+        for r in gated_results
     ) or any(ex.get("status") == "failed" for ex in extra_suites) or any(
         c.get("verdict") == "FAIL" for c in payload.get("comparisons", ())
     )

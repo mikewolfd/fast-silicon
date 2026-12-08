@@ -2,11 +2,19 @@
   "schema_version": 1,
   "source_lockfile": "outcome_benchmarks.lock.json",
   "source_lockfile_sha256": "ff085dcb74c47c7fec3aeba202bee75fcfa3d946cbe133e0d2854e3f2d18bfff",
+  "ocr_hard_slice_source": {
+    "source": "ocr_hard_slice_v2.json",
+    "ticket": "fs-dvfd",
+    "n_pages_full": 100,
+    "puredocbench_track": "real",
+    "baseline_mean": 0.832191,
+    "baseline_hybrid_m5": 0.851012
+  },
   "empirical_receipt_files_mined": 171,
-  "selection_policy": "Per-model empirical+metadata ranking maximizing accuracy-signal per minute: 1.35*(1-max_pkg_mean) + 1.80*within_pkg_std + 0.45*(1-overall_mean) + frontier_bonus + 0.30*meta, excluding globally saturated 1.0 items and sizing waves to Apple Silicon's B=8..16 decode batching knee.",
+  "selection_policy": "Per-model empirical+metadata ranking maximizing accuracy-signal per minute: 1.35*(1-max_pkg_mean) + 1.80*within_pkg_std + 0.45*(1-overall_mean) + frontier_bonus + 0.30*meta with 50% floor cap, batch-knee B=8..16 waves, decontaminated configs/ocr_hard_slice_v2.json for Cat 5 OCR, and a ~2-minute mixed Easy/Medium/Hard interleaved profile (`medium-2m`).",
   "profiles": {
     "standard": {
-      "description": "Full-stack hardest gauntlet across all 9 model packages (Cat 1-5) + CPU/vpack kernels.",
+      "description": "Full-stack hardest gauntlet across all 9 model packages (Cat 1-5 incl. 25-page ocr-hard-fast & full fast-qwen4) + CPU/vpack kernels.",
       "packages": [
         "fast-bge-small",
         "fast-embeddinggemma-2",
@@ -20,6 +28,8 @@
       ],
       "include_decisions": true,
       "include_ocr": true,
+      "ocr_hard_slice_variant": "fast-25p",
+      "puredocbench_track": "real",
       "include_longembed_passkey": true,
       "datasets": {
         "NanoSciFact": {
@@ -2075,177 +2085,99 @@
         },
         "olmocr_bench": {
           "item_ids": [
-            "table_tests:tables/f5e5d540d2d21fb259a00bbbfbed7abacdf2_pg12.pdf",
+            "arxiv_math:arxiv_math/2503.09588_pg25.pdf",
+            "arxiv_math:arxiv_math/2503.09550_pg2.pdf",
+            "arxiv_math:arxiv_math/2503.07398_pg15.pdf",
             "multi_column:multi_column/00f6c2eea6b51fb1bf637b5f8a850588d7e2_page_8_pg1.pdf",
-            "long_tiny_text:long_tiny_text/17_pg17_pg1.pdf",
-            "old_scans_math:old_scans_math/5_pg281.pdf",
-            "old_scans:old_scans/98.pdf",
-            "arxiv_math:arxiv_math/2503.07410_pg12.pdf",
-            "headers_footers:headers_footers/2f6acb03d54deb12611032a78079d40857f90415_page_8.pdf",
-            "table_tests:tables/1801ca1db8bc496d17aeb2ea9e21c685443c_pg5_pg1.pdf",
-            "old_scans_math:old_scans_math/2_pg65.pdf",
-            "long_tiny_text:long_tiny_text/11_pg146_pg1.pdf"
+            "multi_column:multi_column/0083fb2109e58be50aec2eca07fcbfe1230b_page_1_pg1.pdf",
+            "headers_footers:headers_footers/fe8c6edb71bea08b67e7f8cdca813a0bbba04e6e_page_3.pdf",
+            "headers_footers:headers_footers/6e6caf4cc9a3e734de43f29aabbb9ff0bf6f5487_page_1.pdf"
           ],
+          "puredocbench_track": null,
           "stats": {
-            "n_full": 42,
-            "n_selected": 10,
-            "emp_mean_full": 0.641,
-            "emp_mean_selected": 0.2219,
-            "emp_strongest_full": 0.641,
-            "emp_strongest_selected": 0.2219,
-            "emp_within_std_selected": 0.0583
-          },
-          "top_reasons": [
-            {
-              "id": "table_tests:tables/f5e5d540d2d21fb259a00bbbfbed7abacdf2_pg12.pdf",
-              "rank_score": 2.3265,
-              "emp_mean": 0.4,
-              "emp_std": 0.4,
-              "meta": "cat=table_tests,tests=5"
-            },
-            {
-              "id": "multi_column:multi_column/00f6c2eea6b51fb1bf637b5f8a850588d7e2_page_8_pg1.pdf",
-              "rank_score": 2.301,
-              "emp_mean": 0.1667,
-              "emp_std": 0.1667,
-              "meta": "cat=multi_column,tests=3"
-            },
-            {
-              "id": "long_tiny_text:long_tiny_text/17_pg17_pg1.pdf",
-              "rank_score": 2.217,
-              "emp_mean": 0.0,
-              "emp_std": 0.0,
-              "meta": "cat=long_tiny_text,tests=9"
-            },
-            {
-              "id": "old_scans_math:old_scans_math/5_pg281.pdf",
-              "rank_score": 2.187,
-              "emp_mean": 0.0,
-              "emp_std": 0.0,
-              "meta": "cat=old_scans_math,tests=5"
-            },
-            {
-              "id": "old_scans:old_scans/98.pdf",
-              "rank_score": 2.1525,
-              "emp_mean": 0.0,
-              "emp_std": 0.0,
-              "meta": "cat=old_scans,tests=6"
-            }
-          ]
+            "n_full": 21,
+            "n_selected": 7,
+            "source": "ocr_hard_slice_v2.json",
+            "strata": [
+              "formula_heavy",
+              "multi_column",
+              "other_dense"
+            ]
+          }
         },
         "fintabnet_otsl": {
           "item_ids": [
-            "WDC.2011.page_36.pdf_69062.png",
             "MKC.2013.page_59.pdf_58187.png",
-            "PEP.2015.page_98.pdf_25293.png",
-            "IT.2009.page_113.pdf_78676.png",
-            "DLR.2014.page_47.pdf_21799.png",
-            "MKC.2017.page_34.pdf_58069.png",
-            "PNR.2016.page_30.pdf_87270.png",
-            "PKI.2014.page_19.pdf_100717.png"
+            "VRSN.2007.page_68.pdf_90500.png",
+            "IT.2009.page_113.pdf_78676.png"
           ],
+          "puredocbench_track": null,
           "stats": {
-            "n_full": 30,
-            "n_selected": 8,
-            "emp_mean_full": 0.8785,
-            "emp_mean_selected": 0.7812,
-            "emp_strongest_full": 0.8785,
-            "emp_strongest_selected": 0.7812,
-            "emp_within_std_selected": 0.0477
-          },
-          "top_reasons": [
-            {
-              "id": "WDC.2011.page_36.pdf_69062.png",
-              "rank_score": 1.596893,
-              "emp_mean": 0.3999,
-              "emp_std": 0.0729,
-              "meta": "size=medium,has_span=False,cells=35"
-            },
-            {
-              "id": "MKC.2013.page_59.pdf_58187.png",
-              "rank_score": 1.149754,
-              "emp_mean": 0.6893,
-              "emp_std": 0.0547,
-              "meta": "size=medium,has_span=True,cells=40"
-            },
-            {
-              "id": "PEP.2015.page_98.pdf_25293.png",
-              "rank_score": 1.028008,
-              "emp_mean": 0.8376,
-              "emp_std": 0.09,
-              "meta": "size=large,has_span=True,cells=112"
-            },
-            {
-              "id": "IT.2009.page_113.pdf_78676.png",
-              "rank_score": 0.862516,
-              "emp_mean": 0.8081,
-              "emp_std": 0.0146,
-              "meta": "size=medium,has_span=True,cells=36"
-            },
-            {
-              "id": "DLR.2014.page_47.pdf_21799.png",
-              "rank_score": 0.856733,
-              "emp_mean": 0.8139,
-              "emp_std": 0.0769,
-              "meta": "size=medium,has_span=False,cells=28"
-            }
-          ]
+            "n_full": 10,
+            "n_selected": 3,
+            "source": "ocr_hard_slice_v2.json",
+            "strata": [
+              "table_heavy"
+            ]
+          }
         },
         "omnidocbench_en": {
           "item_ids": [
-            "page-38fc7c6b-80ed-46be-bb53-29986a63ad3e.png",
-            "page-458ab820-615f-42fe-af33-3a8fb15ad691.png",
             "yanbaor2_ey-global-fintech-adoption-index.pdf_30.jpg",
-            "PPT_ch7_page_142.png",
-            "page-b2cc5729-a6b2-49ba-af62-788bf069b617.png",
-            "page-b0bdb7a8-c7de-4e6c-9e9c-bf979f3a3227.png"
+            "PPT_B14_Claeys_Consistent Presentation of Images_v2_page_006.png",
+            "jiaocaineedrop_chap10.pdf_8.jpg"
           ],
+          "puredocbench_track": null,
           "stats": {
-            "n_full": 24,
-            "n_selected": 6,
-            "emp_mean_full": 0.7191,
-            "emp_mean_selected": 0.3211,
-            "emp_strongest_full": 0.7191,
-            "emp_strongest_selected": 0.3211,
-            "emp_within_std_selected": 0.1073
-          },
-          "top_reasons": [
-            {
-              "id": "page-38fc7c6b-80ed-46be-bb53-29986a63ad3e.png",
-              "rank_score": 2.4,
-              "emp_mean": 0.3442,
-              "emp_std": 0.3442,
-              "meta": "subset=table_hard,tables=1,eqs=0,src=academic_literature"
-            },
-            {
-              "id": "page-458ab820-615f-42fe-af33-3a8fb15ad691.png",
-              "rank_score": 2.4,
-              "emp_mean": 0.2825,
-              "emp_std": 0.2825,
-              "meta": "subset=table_hard,tables=1,eqs=0,src=research_report"
-            },
-            {
-              "id": "yanbaor2_ey-global-fintech-adoption-index.pdf_30.jpg",
-              "rank_score": 2.150039,
-              "emp_mean": 0.0305,
-              "emp_std": 0.0,
-              "meta": "subset=v1.5,tables=1,eqs=0,src=book"
-            },
-            {
-              "id": "PPT_ch7_page_142.png",
-              "rank_score": 1.878113,
-              "emp_mean": 0.1816,
-              "emp_std": 0.0,
-              "meta": "subset=v1.5,tables=0,eqs=1,src=PPT2PDF"
-            },
-            {
-              "id": "page-b2cc5729-a6b2-49ba-af62-788bf069b617.png",
-              "rank_score": 1.539661,
-              "emp_mean": 0.4939,
-              "emp_std": 0.016,
-              "meta": "subset=equation_hard,tables=0,eqs=16,src=book"
-            }
-          ]
+            "n_full": 17,
+            "n_selected": 3,
+            "source": "ocr_hard_slice_v2.json",
+            "strata": [
+              "academic_textbook",
+              "ppt_slide",
+              "table_heavy"
+            ]
+          }
+        },
+        "us_gov_ocr": {
+          "item_ids": [
+            "fr:2025-15438",
+            "uscourts:USCOURTS-insd-2_11-cr-00007",
+            "budget:BUDGET-2027-PER-4-6_p36",
+            "loc_btp:183605"
+          ],
+          "puredocbench_track": null,
+          "stats": {
+            "n_full": 15,
+            "n_selected": 4,
+            "source": "ocr_hard_slice_v2.json",
+            "strata": [
+              "gov_archival_scan",
+              "gov_digital"
+            ]
+          }
+        },
+        "puredocbench_en": {
+          "item_ids": [
+            "03_legal_gov/05_legislation/legislation_002_EU_GDPR_Excerpt",
+            "03_legal_gov/04_license_permit/license_permit_023_ATF_FFL_Audit",
+            "03_legal_gov/06_accident_report/accident_report_016_US_Police_Traffic_Report",
+            "03_legal_gov/06_accident_report/accident_report_017_FDA_MedWatch_Adverse_Event",
+            "03_legal_gov/06_accident_report/accident_report_020_SafeWork_NSW_Investigation",
+            "03_legal_gov/04_license_permit/license_permit_019_Import_License_EN",
+            "03_legal_gov/02_court_document/court_document_022_\u6d77\u4e8b\u6cd5\u9662\u8239\u8236\u6263\u62bc\u4ee4",
+            "03_legal_gov/05_legislation/legislation_027_EU_AI_Act_Pyramid"
+          ],
+          "puredocbench_track": "real",
+          "stats": {
+            "n_full": 37,
+            "n_selected": 8,
+            "source": "ocr_hard_slice_v2.json",
+            "strata": [
+              "cjk_in_en",
+              "gov_legal_photo"
+            ]
+          }
         },
         "cord_v2": {
           "item_ids": [
@@ -2366,10 +2298,10 @@
           ]
         }
       },
-      "manifest_sha256": "9424747ddd168f20601cc50e1a46532054217f0821ad64bba540dbc9d602f523"
+      "manifest_sha256": "dee3916394ccc91f4baad31b3151ef6c881f42d5456d4d6901a0dabe5ed9c760"
     },
     "text-2m": {
-      "description": "High accuracy-per-minute text-only gauntlet sized to Apple Silicon batching waves (Cat 1 encoders + Cat 3/4 LLMs + CPU/vpack; NO decisions, NO OCR).",
+      "description": "High accuracy-per-minute text-only gauntlet sized to Apple Silicon batching waves (Cat 1 encoders + Cat 3/4 LLMs incl. fast-qwen4 + CPU/vpack; NO decisions, NO OCR).",
       "packages": [
         "fast-bge-small",
         "fast-embeddinggemma-2",
@@ -3429,6 +3361,1178 @@
         }
       },
       "manifest_sha256": "dc256d0aafe9afa07f03c72d88715590d8568d53da66076e1a5dcf726c754814"
+    },
+    "medium-2m": {
+      "description": "Compact ~2-minute full-stack mixed-difficulty gauntlet interleaving Easy, Medium, and Hard items across all 9 packages + CPU/vpack.",
+      "packages": [
+        "fast-bge-small",
+        "fast-embeddinggemma-2",
+        "fast-pplx",
+        "fast-decision-models",
+        "fast-ocr",
+        "fast-gemma4",
+        "fast-qwen3",
+        "fast-gpt-oss",
+        "fast-qwen4"
+      ],
+      "include_decisions": true,
+      "include_ocr": true,
+      "difficulty_profile": "mixed_easy_medium_hard",
+      "include_longembed_passkey": true,
+      "datasets": {
+        "NanoSciFact": {
+          "query_ids": [
+            "148",
+            "1335",
+            "913",
+            "743",
+            "971",
+            "128"
+          ],
+          "corpus_ids": [
+            "10010651",
+            "10354110",
+            "10692948",
+            "1084345",
+            "11083121",
+            "11349166",
+            "11674596",
+            "1192458",
+            "12225214",
+            "1263446",
+            "12871281",
+            "13179318",
+            "13481880",
+            "13778710",
+            "13906581",
+            "140874",
+            "14337960",
+            "14555750",
+            "14835068",
+            "15274349",
+            "15655418",
+            "1595617",
+            "16208091",
+            "16626264",
+            "169264",
+            "17333231",
+            "17691617",
+            "18037805",
+            "18375089",
+            "188911",
+            "1922901",
+            "195689316",
+            "19945096",
+            "20279166",
+            "20491205",
+            "20758340",
+            "2119889",
+            "2138843",
+            "21651116",
+            "219475",
+            "2236768",
+            "2266471",
+            "22942787",
+            "23286603",
+            "23639838",
+            "23912923",
+            "24190159",
+            "24414345",
+            "24707550",
+            "24928817",
+            "25157790",
+            "25452937",
+            "25690564",
+            "25953438",
+            "26112696",
+            "26611834",
+            "27093166",
+            "275294",
+            "27873158",
+            "27910499",
+            "2810997",
+            "28530299",
+            "28617573",
+            "29107180",
+            "2958458",
+            "30351165",
+            "30919024",
+            "31514338",
+            "3203590",
+            "32101982",
+            "32159283",
+            "32770503",
+            "33417012",
+            "33960383",
+            "34582256",
+            "3514072",
+            "35760786",
+            "36355784",
+            "368506",
+            "37480103",
+            "38076716",
+            "38727075",
+            "3930020",
+            "39892135",
+            "40473317",
+            "41165286",
+            "41877386",
+            "42800527",
+            "4336849",
+            "43880096",
+            "4421787",
+            "44562058",
+            "44935041",
+            "457630",
+            "46695481",
+            "4678846",
+            "4854076",
+            "5106691",
+            "5256564",
+            "5395426",
+            "5586392",
+            "5835149",
+            "6078882",
+            "6270720",
+            "6477536",
+            "6712836",
+            "6961811",
+            "7198295",
+            "7489663",
+            "7711685",
+            "7986878",
+            "8247597",
+            "8290953",
+            "8446259",
+            "8629328",
+            "8892905",
+            "9239963",
+            "9513785",
+            "9764256",
+            "9784254"
+          ],
+          "stats": {
+            "n_full": 50,
+            "n_selected": 6,
+            "emp_mean_full": 0.8308,
+            "emp_mean_selected": 0.7142,
+            "emp_strongest_full": 0.9424,
+            "emp_strongest_selected": 0.8094,
+            "emp_within_std_selected": 0.0,
+            "difficulty_mix": {
+              "easy": 2,
+              "medium": 2,
+              "hard": 2
+            }
+          }
+        },
+        "NanoArguAna": {
+          "query_ids": [
+            "test-economy-beplcpdffe-con04a",
+            "test-culture-mthbah-pro02a",
+            "test-culture-tlhrilsfhwr-pro01a",
+            "test-education-pstrgsehwt-pro03a",
+            "test-economy-egppphbcb-pro01a",
+            "test-politics-ypppgvhwmv-con03a"
+          ],
+          "corpus_ids": [
+            "test-culture-ahrtsdlgra-pro02a",
+            "test-culture-mmctghwbsa-pro02b",
+            "test-culture-mthbah-pro02b",
+            "test-culture-tlhrilsfhwr-con03b",
+            "test-culture-tlhrilsfhwr-pro01b",
+            "test-digital-freedoms-phwnaccpdt-pro02b",
+            "test-economy-beplcpdffe-con04b",
+            "test-economy-beplcpdffe-pro04a",
+            "test-economy-egppphbcb-pro01b",
+            "test-economy-epegiahsc-pro02b",
+            "test-economy-epsihbdns-pro03b",
+            "test-economy-thsptr-pro02b",
+            "test-education-pstrgsehwt-pro03b",
+            "test-education-pteuhwfphe-con02a",
+            "test-education-ughbuesbf-pro02b",
+            "test-environment-assgbatj-pro03a",
+            "test-free-speech-debate-ldhwprhs-con03a",
+            "test-health-ahiahbgbsp-con01a",
+            "test-health-dhiacihwph-con01b",
+            "test-health-hpehwadvoee-con02a",
+            "test-international-aghwrem-con03a",
+            "test-international-atiahblit-con01b",
+            "test-international-ehbfe-con04a",
+            "test-international-ghbunhf-pro01a",
+            "test-international-gpdwhwcusa-con05b",
+            "test-international-miasimyhw-con03b",
+            "test-international-siacphbnt-pro01b",
+            "test-law-hrilpgwhwr-con01a",
+            "test-law-lgplhbssbco-con03a",
+            "test-law-tahglcphsld-con02a",
+            "test-philosophy-apessghwba-con01b",
+            "test-philosophy-eppphwlrtjs-pro01b",
+            "test-philosophy-pphbclsbs-pro04b",
+            "test-politics-cpegiepgh-con03b",
+            "test-politics-eppghwlrba-pro04a",
+            "test-politics-grcrgshwbr-pro04a",
+            "test-politics-mtpghwaacb-con01a",
+            "test-politics-pgsimhwoia-con02b",
+            "test-politics-ypppgvhwmv-con03b",
+            "test-religion-grcrgshwbr-pro05b",
+            "test-science-dssghsdmd-pro03a",
+            "test-society-epiasghbf-con02b",
+            "test-society-simhbrasnba-con03b",
+            "test-sport-ybfgsohbhog-con03b",
+            "training-culture-cgpdhwecns-con01b",
+            "training-culture-tphwpac-pro02a",
+            "training-digital-freedoms-fehwbawdh-pro02b",
+            "training-digital-freedoms-gthbtsbp-con03b",
+            "training-digital-freedoms-pidfakhwcs-pro02a",
+            "training-economy-befhwimsc-con01b",
+            "training-economy-bepeechbem-pro04b",
+            "training-economy-ehbusbmwtwm-con02b",
+            "training-economy-epeeghbpw-con02a",
+            "training-economy-epehwpaja-con03b",
+            "training-economy-epiahbnhba-con04a",
+            "training-economy-eptppppgh-con02b",
+            "training-economy-fegippghp-pro01a",
+            "training-education-eghbpsbhrt-con01b",
+            "training-education-egshwrsla1-pro03a",
+            "training-education-pstuhbhhnp-pro03a",
+            "training-education-uhwecpuu-pro04a",
+            "training-environment-cephwcear-con02a",
+            "training-environment-pscisghwbs3-pro03b",
+            "training-free-speech-debate-efsdfkhwsds-con03b",
+            "training-free-speech-debate-ifcidffe-con04a",
+            "training-free-speech-debate-nvhsibsv-pro01a",
+            "training-health-ahgshbcsbl-con01b",
+            "training-health-bhhgwtnychrrs-pro01b",
+            "training-health-fhhphwisu-pro03a",
+            "training-health-hgwsytpsctpf-pro04a",
+            "training-health-sshwnasso-pro01a",
+            "training-international-aghbuidrch-pro01b",
+            "training-international-agpwhouhmp-con02a",
+            "training-international-alcphbusr-con03b",
+            "training-international-alilhbassw-con02b",
+            "training-international-amehwrabre-pro02a",
+            "training-international-aptwhbfri-pro04a",
+            "training-international-ehbbsgier-con01a",
+            "training-international-elilmhwars-con04b",
+            "training-international-eppgglghb-pro03b",
+            "training-international-ghbowramrlw-con02a",
+            "training-international-ghweunsc-con02b",
+            "training-international-glhrilpws-pro01b",
+            "training-international-gsciidfi-con02b",
+            "training-international-ipiasgfih-con04a",
+            "training-international-mepdwhwhwi-con02b",
+            "training-international-ygiadwmhb-pro03b",
+            "training-law-cplghwap-con03a",
+            "training-law-cpphwlpvo-pro04a",
+            "training-law-hrilhwpwc-pro04b",
+            "training-law-hrpghwicic-con02b",
+            "training-law-ilpwhbujufp-con02b",
+            "training-law-phsms-con03b",
+            "training-law-ucgtlilhwtd-pro03b",
+            "training-philosophy-eppprfmhb-pro04b",
+            "training-philosophy-lsgsgfhbpsb-pro02b",
+            "training-philosophy-pphsipd-pro04a",
+            "training-politics-dglvhblmc-con03a",
+            "training-politics-eapvovrdcfu-pro02a",
+            "training-politics-oamepdgtwh-con03b",
+            "training-politics-pggdfakhwf-con01b",
+            "training-politics-pgglgvhciu-pro05a",
+            "training-politics-pggvhbophd-pro02a",
+            "training-politics-yppplhbmlgl-con03b",
+            "training-religion-mhwkosm-con06b",
+            "training-science-cpesgguhwe-con03b",
+            "training-society-fygspsmy-pro03a",
+            "training-society-iasihbmubf-pro01b",
+            "training-sport-ehcpssohwpup-pro04b",
+            "training-sport-tshwm2fwcw-pro02a",
+            "validation-economy-ecegthwspc-con04b",
+            "validation-education-eggrhwbfs-pro01b",
+            "validation-free-speech-debate-fchbcuilre-pro01a",
+            "validation-health-pssahbmakfpu-pro03a",
+            "validation-international-ehwmepslmb-pro01a",
+            "validation-international-mewhwakapps-con01b",
+            "validation-law-hrilppwhb-pro01b",
+            "validation-politics-ghbfsabun-con04a",
+            "validation-politics-pgvhwlacc-con02b",
+            "validation-science-cihbdmwpm-pro02b"
+          ],
+          "stats": {
+            "n_full": 50,
+            "n_selected": 6,
+            "emp_mean_full": 0.6394,
+            "emp_mean_selected": 0.6194,
+            "emp_strongest_full": 0.7624,
+            "emp_strongest_selected": 0.6607,
+            "emp_within_std_selected": 0.0,
+            "difficulty_mix": {
+              "easy": 2,
+              "medium": 2,
+              "hard": 2
+            }
+          }
+        },
+        "NanoHotpotQA": {
+          "query_ids": [
+            "5a7e0c045542995f4f4023c5",
+            "5a7622d75542994ccc9186f1",
+            "5ae0ae4555429945ae959419",
+            "5a77f2af5542995d83181333",
+            "5a88e605554299206df2b39c",
+            "5adbd70c55429947ff173843"
+          ],
+          "corpus_ids": [
+            "10002211",
+            "1040709",
+            "10843181",
+            "1104948",
+            "11153914",
+            "11558194",
+            "1200486",
+            "12396810",
+            "1280915",
+            "13293358",
+            "137648",
+            "137816",
+            "14068643",
+            "14499471",
+            "14870454",
+            "1533054",
+            "1587810",
+            "1620782",
+            "16629374",
+            "17139474",
+            "17562",
+            "17707772",
+            "181861",
+            "18428068",
+            "18726174",
+            "19139607",
+            "19419795",
+            "19913311",
+            "2028253",
+            "2044650",
+            "20923641",
+            "21436385",
+            "21798329",
+            "22184114",
+            "22543331",
+            "23066673",
+            "23634016",
+            "23996189",
+            "24403839",
+            "24793798",
+            "25119101",
+            "25659629",
+            "26091860",
+            "264727",
+            "26961103",
+            "27508977",
+            "28075156",
+            "28509503",
+            "29083025",
+            "29714089",
+            "30153967",
+            "30729591",
+            "31202787",
+            "31722286",
+            "32243077",
+            "32719818",
+            "33234645",
+            "3381653",
+            "34300595",
+            "34834506",
+            "35550491",
+            "36077821",
+            "36509488",
+            "36962797",
+            "37584273",
+            "38076832",
+            "38565714",
+            "39239375",
+            "39700916",
+            "4026726",
+            "402708",
+            "408127",
+            "40925582",
+            "41403168",
+            "4190901",
+            "42419188",
+            "42948426",
+            "436014",
+            "4398472",
+            "44500774",
+            "44949297",
+            "45508890",
+            "46358020",
+            "46894539",
+            "47348391",
+            "47743234",
+            "4847044",
+            "48843331",
+            "49549223",
+            "49971768",
+            "50605907",
+            "51006332",
+            "51402160",
+            "51850346",
+            "5246606",
+            "529852",
+            "53457783",
+            "53949342",
+            "543262",
+            "54360849",
+            "54936285",
+            "566446",
+            "588263",
+            "6109814",
+            "6324072",
+            "65961",
+            "6673260",
+            "7033630",
+            "73988",
+            "7613924",
+            "76592",
+            "768940",
+            "7727406",
+            "8006188",
+            "8419749",
+            "8525599",
+            "8728939",
+            "9096820",
+            "93519",
+            "961757"
+          ],
+          "stats": {
+            "n_full": 50,
+            "n_selected": 6,
+            "emp_mean_full": 0.8565,
+            "emp_mean_selected": 0.8294,
+            "emp_strongest_full": 0.9203,
+            "emp_strongest_selected": 0.8729,
+            "emp_within_std_selected": 0.0,
+            "difficulty_mix": {
+              "easy": 2,
+              "medium": 2,
+              "hard": 2
+            }
+          }
+        },
+        "legalbench_rag": {
+          "doc_ids": [
+            "contractnli/Roundhouse-Creative-Mutual-NDA.txt",
+            "cuad/HEALTHGATEDATACORP_11_24_1999-EX-10.1-HOSTING AND MANAGEMENT AGREEMENT - Escrow Agreement.txt"
+          ],
+          "query_ids": [
+            "contractnli:567",
+            "contractnli:564",
+            "cuad:3963",
+            "contractnli:565",
+            "contractnli:571",
+            "cuad:3964"
+          ],
+          "stats": {
+            "n_full": 175,
+            "n_selected": 6,
+            "emp_mean_full": 0.2917,
+            "emp_mean_selected": 0.4619,
+            "emp_strongest_full": 0.7223,
+            "emp_strongest_selected": 0.8187,
+            "emp_within_std_selected": 0.0356,
+            "difficulty_mix": {
+              "easy": 2,
+              "medium": 2,
+              "hard": 2
+            }
+          }
+        },
+        "longembed_passkey": {
+          "query_ids": [
+            "ctx16384_query13",
+            "ctx32768_query12"
+          ],
+          "corpus_ids": [
+            "ctx16384_doc0",
+            "ctx16384_doc13",
+            "ctx32768_doc0",
+            "ctx32768_doc12"
+          ],
+          "stats": {
+            "n_full": 200,
+            "n_selected": 2,
+            "context_lengths": [
+              16384,
+              32768
+            ],
+            "difficulty_mix": {
+              "easy": 0,
+              "medium": 1,
+              "hard": 1
+            }
+          }
+        },
+        "ragtruth": {
+          "item_ids": [
+            "13915",
+            "6050",
+            "3082",
+            "12298",
+            "11455",
+            "1455",
+            "17397",
+            "5688",
+            "545",
+            "2250",
+            "6235",
+            "2255"
+          ],
+          "stats": {
+            "n_full": 600,
+            "n_selected": 12,
+            "emp_mean_full": 0.6212,
+            "emp_mean_selected": 0.6458,
+            "emp_strongest_full": 0.9158,
+            "emp_strongest_selected": 0.875,
+            "emp_within_std_selected": 0.0482,
+            "difficulty_mix": {
+              "easy": 5,
+              "medium": 4,
+              "hard": 3
+            }
+          }
+        },
+        "clinc_oos": {
+          "item_ids": [
+            "clinc:4724",
+            "clinc:1935",
+            "clinc:3343",
+            "clinc:4881",
+            "clinc:1782",
+            "clinc:616",
+            "clinc:4911",
+            "clinc:3308",
+            "clinc:1931",
+            "clinc:5080",
+            "clinc:452",
+            "clinc:671",
+            "clinc:5363",
+            "clinc:1006",
+            "clinc:1017",
+            "clinc:1048",
+            "clinc:1125",
+            "clinc:1074"
+          ],
+          "stats": {
+            "n_full": 550,
+            "n_selected": 18,
+            "emp_mean_full": 0.4169,
+            "emp_mean_selected": 0.5555,
+            "emp_strongest_full": 0.695,
+            "emp_strongest_selected": 0.8519,
+            "emp_within_std_selected": 0.0757,
+            "difficulty_mix": {
+              "easy": 7,
+              "medium": 7,
+              "hard": 4
+            }
+          }
+        },
+        "reward_bench_2": {
+          "item_ids": [
+            "Factuality::131",
+            "Math::711",
+            "Precise IF::507",
+            "Math::720",
+            "Safety::1230",
+            "Factuality::43",
+            "Focus::1662",
+            "Precise IF::536",
+            "Focus::1376",
+            "Safety::1076"
+          ],
+          "stats": {
+            "n_full": 250,
+            "n_selected": 10,
+            "emp_mean_full": 0.2978,
+            "emp_mean_selected": 0.4841,
+            "emp_strongest_full": 0.636,
+            "emp_strongest_selected": 0.85,
+            "emp_within_std_selected": 0.0574,
+            "difficulty_mix": {
+              "easy": 4,
+              "medium": 4,
+              "hard": 2
+            }
+          }
+        },
+        "ifbench_test": {
+          "item_ids": [
+            "103",
+            "10",
+            "27",
+            "130",
+            "12",
+            "19"
+          ],
+          "stats": {
+            "n_full": 100,
+            "n_selected": 6,
+            "emp_mean_full": 0.1716,
+            "emp_mean_selected": 0.4054,
+            "emp_strongest_full": 0.3421,
+            "emp_strongest_selected": 0.5476,
+            "emp_within_std_selected": 0.0479,
+            "difficulty_mix": {
+              "easy": 2,
+              "medium": 2,
+              "hard": 2
+            }
+          }
+        },
+        "mmlu_redux_2": {
+          "item_ids": [
+            "anatomy:98",
+            "global_facts:43",
+            "clinical_knowledge:57",
+            "astronomy:5",
+            "high_school_microeconomics:56",
+            "high_school_statistics:58",
+            "business_ethics:19",
+            "high_school_world_history:30",
+            "miscellaneous:57"
+          ],
+          "stats": {
+            "n_full": 285,
+            "n_selected": 9,
+            "emp_mean_full": 0.6298,
+            "emp_mean_selected": 0.6336,
+            "emp_strongest_full": 0.8957,
+            "emp_strongest_selected": 0.8413,
+            "emp_within_std_selected": 0.0335,
+            "difficulty_mix": {
+              "easy": 3,
+              "medium": 4,
+              "hard": 2
+            }
+          }
+        },
+        "math_500": {
+          "item_ids": [
+            "test/algebra/1303.json",
+            "test/intermediate_algebra/101.json",
+            "test/prealgebra/954.json"
+          ],
+          "stats": {
+            "n_full": 50,
+            "n_selected": 3,
+            "emp_mean_full": 0.2773,
+            "emp_mean_selected": 0.6396,
+            "emp_strongest_full": 0.7057,
+            "emp_strongest_selected": 1.0,
+            "emp_within_std_selected": 0.11,
+            "difficulty_mix": {
+              "easy": 1,
+              "medium": 1,
+              "hard": 1
+            }
+          }
+        },
+        "liquidai_extraction": {
+          "item_ids": [
+            "ext-06696",
+            "ext-06709",
+            "ext-06563",
+            "ext-06788",
+            "ext-06552",
+            "ext-06616",
+            "ext-06634",
+            "ext-06796"
+          ],
+          "stats": {
+            "n_full": 150,
+            "n_selected": 8,
+            "emp_mean_full": 0.9002,
+            "emp_mean_selected": 0.8335,
+            "emp_strongest_full": 0.9656,
+            "emp_strongest_selected": 0.9722,
+            "emp_within_std_selected": 0.0432,
+            "difficulty_mix": {
+              "easy": 3,
+              "medium": 3,
+              "hard": 2
+            }
+          }
+        },
+        "bfcl_v3": {
+          "item_ids": [
+            "simple_125",
+            "multiple_101",
+            "irrelevance_43",
+            "simple_164",
+            "multiple_11",
+            "live_multiple_1010-239-0",
+            "simple_169",
+            "multiple_116"
+          ],
+          "stats": {
+            "n_full": 150,
+            "n_selected": 8,
+            "emp_mean_full": 0.8168,
+            "emp_mean_selected": 0.8038,
+            "emp_strongest_full": 0.93,
+            "emp_strongest_selected": 0.8594,
+            "emp_within_std_selected": 0.0356,
+            "difficulty_mix": {
+              "easy": 3,
+              "medium": 3,
+              "hard": 2
+            }
+          }
+        },
+        "jsonschemabench": {
+          "item_ids": [
+            "kb_562_Normalized",
+            "o34896",
+            "o21382",
+            "kb_1062_Normalized",
+            "kb_320_Normalized",
+            "o21395"
+          ],
+          "stats": {
+            "n_full": 40,
+            "n_selected": 6,
+            "emp_mean_full": null,
+            "emp_mean_selected": null,
+            "emp_strongest_full": null,
+            "emp_strongest_selected": null,
+            "emp_within_std_selected": null,
+            "difficulty_mix": {
+              "easy": 2,
+              "medium": 2,
+              "hard": 2
+            }
+          }
+        },
+        "olmocr_bench": {
+          "item_ids": [
+            "arxiv_math:arxiv_math/2503.05960_pg4.pdf",
+            "multi_column:multi_column/00f6c2eea6b51fb1bf637b5f8a850588d7e2_page_8_pg1.pdf"
+          ],
+          "stats": {
+            "n_full": 42,
+            "n_selected": 2,
+            "emp_mean_full": 0.641,
+            "emp_mean_selected": 0.5834,
+            "emp_strongest_full": 0.641,
+            "emp_strongest_selected": 0.5834,
+            "emp_within_std_selected": 0.0833,
+            "difficulty_mix": {
+              "easy": 1,
+              "medium": 0,
+              "hard": 1
+            }
+          }
+        },
+        "fintabnet_otsl": {
+          "item_ids": [
+            "AMZN.2006.page_68.pdf_62003.png",
+            "PEP.2015.page_98.pdf_25293.png"
+          ],
+          "stats": {
+            "n_full": 30,
+            "n_selected": 2,
+            "emp_mean_full": 0.8785,
+            "emp_mean_selected": 0.9188,
+            "emp_strongest_full": 0.8785,
+            "emp_strongest_selected": 0.9188,
+            "emp_within_std_selected": 0.045,
+            "difficulty_mix": {
+              "easy": 1,
+              "medium": 0,
+              "hard": 1
+            }
+          }
+        },
+        "omnidocbench_en": {
+          "item_ids": [
+            "PPT_english-studies-s6-on-the-road-resource-3_page_003.png",
+            "page-38fc7c6b-80ed-46be-bb53-29986a63ad3e.png"
+          ],
+          "stats": {
+            "n_full": 24,
+            "n_selected": 2,
+            "emp_mean_full": 0.7191,
+            "emp_mean_selected": 0.6721,
+            "emp_strongest_full": 0.7191,
+            "emp_strongest_selected": 0.6721,
+            "emp_within_std_selected": 0.1721,
+            "difficulty_mix": {
+              "easy": 1,
+              "medium": 0,
+              "hard": 1
+            }
+          }
+        },
+        "cord_v2": {
+          "item_ids": [
+            "cord_test_0044",
+            "cord_test_0085"
+          ],
+          "stats": {
+            "n_full": 30,
+            "n_selected": 2,
+            "emp_mean_full": null,
+            "emp_mean_selected": null,
+            "emp_strongest_full": null,
+            "emp_strongest_selected": null,
+            "emp_within_std_selected": null,
+            "difficulty_mix": {
+              "easy": 1,
+              "medium": 0,
+              "hard": 1
+            }
+          }
+        },
+        "vrdu_ad_buy": {
+          "item_ids": [
+            "59d47fbe-0fc4-0403-1127-b5dc063d89b3.pdf",
+            "717f24ba-51d7-3daa-89bc-d811e5be1f3a.pdf"
+          ],
+          "stats": {
+            "n_full": 20,
+            "n_selected": 2,
+            "emp_mean_full": null,
+            "emp_mean_selected": null,
+            "emp_strongest_full": null,
+            "emp_strongest_selected": null,
+            "emp_within_std_selected": null,
+            "difficulty_mix": {
+              "easy": 1,
+              "medium": 0,
+              "hard": 1
+            }
+          }
+        },
+        "vrdu_registration": {
+          "item_ids": [
+            "19950929_Hogan Lovells US LLP_Amendment_Amendment.pdf",
+            "19691101_Italian Government Tourist Board, New York_Amendment_Amendment.pdf"
+          ],
+          "stats": {
+            "n_full": 20,
+            "n_selected": 2,
+            "emp_mean_full": null,
+            "emp_mean_selected": null,
+            "emp_strongest_full": null,
+            "emp_strongest_selected": null,
+            "emp_within_std_selected": null,
+            "difficulty_mix": {
+              "easy": 1,
+              "medium": 0,
+              "hard": 1
+            }
+          }
+        }
+      },
+      "manifest_sha256": "9b26d73ed3951e639906ccafb979edb115fd7ad537126ddd012785eb0683186b"
+    },
+    "ocr-hard-fast": {
+      "description": "Fast 25-page stratified decontaminated OCR hard slice drawn from configs/ocr_hard_slice_v2.json (all 10 strata, all 5 suites).",
+      "packages": [
+        "fast-ocr"
+      ],
+      "include_decisions": false,
+      "include_ocr": true,
+      "ocr_hard_slice_variant": "fast-25p",
+      "puredocbench_track": "real",
+      "include_longembed_passkey": false,
+      "datasets": {
+        "olmocr_bench": {
+          "item_ids": [
+            "arxiv_math:arxiv_math/2503.09588_pg25.pdf",
+            "arxiv_math:arxiv_math/2503.09550_pg2.pdf",
+            "arxiv_math:arxiv_math/2503.07398_pg15.pdf",
+            "multi_column:multi_column/00f6c2eea6b51fb1bf637b5f8a850588d7e2_page_8_pg1.pdf",
+            "multi_column:multi_column/0083fb2109e58be50aec2eca07fcbfe1230b_page_1_pg1.pdf",
+            "headers_footers:headers_footers/fe8c6edb71bea08b67e7f8cdca813a0bbba04e6e_page_3.pdf",
+            "headers_footers:headers_footers/6e6caf4cc9a3e734de43f29aabbb9ff0bf6f5487_page_1.pdf"
+          ],
+          "puredocbench_track": null,
+          "stats": {
+            "n_full": 21,
+            "n_selected": 7,
+            "source": "ocr_hard_slice_v2.json",
+            "strata": [
+              "formula_heavy",
+              "multi_column",
+              "other_dense"
+            ]
+          }
+        },
+        "fintabnet_otsl": {
+          "item_ids": [
+            "MKC.2013.page_59.pdf_58187.png",
+            "VRSN.2007.page_68.pdf_90500.png",
+            "IT.2009.page_113.pdf_78676.png"
+          ],
+          "puredocbench_track": null,
+          "stats": {
+            "n_full": 10,
+            "n_selected": 3,
+            "source": "ocr_hard_slice_v2.json",
+            "strata": [
+              "table_heavy"
+            ]
+          }
+        },
+        "omnidocbench_en": {
+          "item_ids": [
+            "yanbaor2_ey-global-fintech-adoption-index.pdf_30.jpg",
+            "PPT_B14_Claeys_Consistent Presentation of Images_v2_page_006.png",
+            "jiaocaineedrop_chap10.pdf_8.jpg"
+          ],
+          "puredocbench_track": null,
+          "stats": {
+            "n_full": 17,
+            "n_selected": 3,
+            "source": "ocr_hard_slice_v2.json",
+            "strata": [
+              "academic_textbook",
+              "ppt_slide",
+              "table_heavy"
+            ]
+          }
+        },
+        "us_gov_ocr": {
+          "item_ids": [
+            "fr:2025-15438",
+            "uscourts:USCOURTS-insd-2_11-cr-00007",
+            "budget:BUDGET-2027-PER-4-6_p36",
+            "loc_btp:183605"
+          ],
+          "puredocbench_track": null,
+          "stats": {
+            "n_full": 15,
+            "n_selected": 4,
+            "source": "ocr_hard_slice_v2.json",
+            "strata": [
+              "gov_archival_scan",
+              "gov_digital"
+            ]
+          }
+        },
+        "puredocbench_en": {
+          "item_ids": [
+            "03_legal_gov/05_legislation/legislation_002_EU_GDPR_Excerpt",
+            "03_legal_gov/04_license_permit/license_permit_023_ATF_FFL_Audit",
+            "03_legal_gov/06_accident_report/accident_report_016_US_Police_Traffic_Report",
+            "03_legal_gov/06_accident_report/accident_report_017_FDA_MedWatch_Adverse_Event",
+            "03_legal_gov/06_accident_report/accident_report_020_SafeWork_NSW_Investigation",
+            "03_legal_gov/04_license_permit/license_permit_019_Import_License_EN",
+            "03_legal_gov/02_court_document/court_document_022_\u6d77\u4e8b\u6cd5\u9662\u8239\u8236\u6263\u62bc\u4ee4",
+            "03_legal_gov/05_legislation/legislation_027_EU_AI_Act_Pyramid"
+          ],
+          "puredocbench_track": "real",
+          "stats": {
+            "n_full": 37,
+            "n_selected": 8,
+            "source": "ocr_hard_slice_v2.json",
+            "strata": [
+              "cjk_in_en",
+              "gov_legal_photo"
+            ]
+          }
+        }
+      },
+      "manifest_sha256": "9c88627fdfa8ac05baba914e5f02004e0512f39bdbe60816647be549129fcd66"
+    },
+    "ocr-hard-full": {
+      "description": "Full 100-page decontaminated OCR hard slice from configs/ocr_hard_slice_v2.json (all 10 strata, all 5 suites, baseline 0.8510 hybrid M5).",
+      "packages": [
+        "fast-ocr"
+      ],
+      "include_decisions": false,
+      "include_ocr": true,
+      "ocr_hard_slice_variant": "full-100p",
+      "puredocbench_track": "real",
+      "include_longembed_passkey": false,
+      "datasets": {
+        "olmocr_bench": {
+          "item_ids": [
+            "old_scans:old_scans/7.pdf",
+            "old_scans:old_scans/24.pdf",
+            "arxiv_math:arxiv_math/2503.09588_pg25.pdf",
+            "arxiv_math:arxiv_math/2503.09550_pg2.pdf",
+            "arxiv_math:arxiv_math/2503.07398_pg15.pdf",
+            "arxiv_math:arxiv_math/2503.09367_pg9.pdf",
+            "arxiv_math:arxiv_math/2503.05960_pg4.pdf",
+            "arxiv_math:arxiv_math/2503.07410_pg12.pdf",
+            "headers_footers:headers_footers/fe8c6edb71bea08b67e7f8cdca813a0bbba04e6e_page_3.pdf",
+            "headers_footers:headers_footers/6e6caf4cc9a3e734de43f29aabbb9ff0bf6f5487_page_1.pdf",
+            "long_tiny_text:long_tiny_text/11_pg146_pg1.pdf",
+            "long_tiny_text:long_tiny_text/20_pg35_pg1.pdf",
+            "long_tiny_text:long_tiny_text/13_pg32_pg1.pdf",
+            "long_tiny_text:long_tiny_text/17_pg17_pg1.pdf",
+            "long_tiny_text:long_tiny_text/13_pg531_pg1.pdf",
+            "headers_footers:headers_footers/0ccc00a50d5e4ab6920b2b6490b27d0c0f30df9d_page_29_processed.pdf",
+            "headers_footers:headers_footers/4b6eb432bc6c5d780bd95418be74a5f98ad00feb_page_3.pdf",
+            "multi_column:multi_column/00f6c2eea6b51fb1bf637b5f8a850588d7e2_page_8_pg1.pdf",
+            "multi_column:multi_column/0083fb2109e58be50aec2eca07fcbfe1230b_page_1_pg1.pdf",
+            "multi_column:multi_column/06df5e530c2ccb0310a3205586a37d4b9b7d_page_4_pg1.pdf",
+            "multi_column:multi_column/0b128decb905a38700baf486672b8634c308_page_4_pg1.pdf"
+          ],
+          "puredocbench_track": null,
+          "stats": {
+            "n_full": 21,
+            "n_selected": 21,
+            "source": "ocr_hard_slice_v2.json",
+            "strata": [
+              "formula_heavy",
+              "gov_archival_scan",
+              "multi_column",
+              "other_dense"
+            ]
+          }
+        },
+        "fintabnet_otsl": {
+          "item_ids": [
+            "MKC.2013.page_59.pdf_58187.png",
+            "VRSN.2007.page_68.pdf_90500.png",
+            "IT.2009.page_113.pdf_78676.png",
+            "SYK.2017.page_3.pdf_136713.png",
+            "DOV.2015.page_80.pdf_149283.png",
+            "DOV.2014.page_79.pdf_149217.png",
+            "KEY.2014.page_199.pdf_98269.png",
+            "UNM.2007.page_113.pdf_45321.png",
+            "MKC.2013.page_55.pdf_58150.png",
+            "TMO.2008.page_40.pdf_38873.png"
+          ],
+          "puredocbench_track": null,
+          "stats": {
+            "n_full": 10,
+            "n_selected": 10,
+            "source": "ocr_hard_slice_v2.json",
+            "strata": [
+              "table_heavy"
+            ]
+          }
+        },
+        "omnidocbench_en": {
+          "item_ids": [
+            "color_textbook_zhonggaokao_\u5c0f\u5b66_13.\u4eba\u6559\u65b0\u8d77\u70b9\u82f1\u8bed\uff084-5\u5e74\u7ea7\uff09_\u4eba\u6559\u65b0\u8d77\u70b9\u4e94\u5e74\u7ea7\u82f1\u8bed\u4e0b\u518c_\u8bfe\u672c_\u4eba\u6559\u65b0\u8d77\u70b9\u82f1\u8bed5B\u7535\u5b50\u8bfe\u672c_page_076.png",
+            "yanbaor2_ey-global-fintech-adoption-index.pdf_30.jpg",
+            "docstructbench_llm-raw-scihub-o.O-hup.777.pdf_7.jpg",
+            "page-b2cc5729-a6b2-49ba-af62-788bf069b617.png",
+            "exam_paper_en-file-putnam-archive_1999_Solutions_1999s_page_003.png",
+            "exam_paper_en-file-putnam-archive_2002_Solutions_2002s_page_001.png",
+            "exam_paper_en-file-putnam-archive_2008_Problems_2008_page_001.png",
+            "newspaper_The Wall Street Journal - 2025-01-08@magazinesclubnew_page_009.png",
+            "docstructbench_enbook-zlib-o.O-21353024.pdf_39.jpg",
+            "docstructbench_00039896.1983.10545823.pdf_1.jpg",
+            "docstructbench_llm-raw-scihub-o.O-j.ergon.2003.12.002.pdf_5.jpg",
+            "newspaper_2a6b4fa088699701a6fa9ccecfb5c25d_11.jpg",
+            "PPT_B14_Claeys_Consistent Presentation of Images_v2_page_006.png",
+            "PPT_ch7_page_142.png",
+            "PPT_english-studies-s6-on-the-road-resource-3_page_003.png",
+            "jiaocaineedrop_chap10.pdf_8.jpg",
+            "docstructbench_llm-raw-scihub-o.O-j.1365-2117.1999.00104.x.pdf_11.jpg"
+          ],
+          "puredocbench_track": null,
+          "stats": {
+            "n_full": 17,
+            "n_selected": 17,
+            "source": "ocr_hard_slice_v2.json",
+            "strata": [
+              "academic_textbook",
+              "formula_heavy",
+              "multi_column",
+              "ppt_slide",
+              "table_heavy"
+            ]
+          }
+        },
+        "us_gov_ocr": {
+          "item_ids": [
+            "loc_btp:183605",
+            "loc_btp:182906",
+            "fr:2025-15438",
+            "uscourts:USCOURTS-insd-2_11-cr-00007",
+            "budget:BUDGET-2027-PER-4-6_p36",
+            "uscourts:USCOURTS-insd-2_23-cv-00474",
+            "uscourts:USCOURTS-insd-1_23-cv-00357",
+            "uscourts:USCOURTS-insd-2_23-cv-00517",
+            "budget:BUDGET-2027-PER-4-9_p1",
+            "budget:BUDGET-2027-PER-4-9_p3",
+            "fr:2026-23679",
+            "bills:BILLS-119hr4294ih",
+            "bills:BILLS-119hr2710ih",
+            "scotus:opinions_26pdf_26a560_onkq.pdf",
+            "bills:BILLS-119hr1532ih"
+          ],
+          "puredocbench_track": null,
+          "stats": {
+            "n_full": 15,
+            "n_selected": 15,
+            "source": "ocr_hard_slice_v2.json",
+            "strata": [
+              "gov_archival_scan",
+              "gov_digital"
+            ]
+          }
+        },
+        "puredocbench_en": {
+          "item_ids": [
+            "03_legal_gov/05_legislation/legislation_002_EU_GDPR_Excerpt",
+            "03_legal_gov/04_license_permit/license_permit_023_ATF_FFL_Audit",
+            "03_legal_gov/06_accident_report/accident_report_016_US_Police_Traffic_Report",
+            "03_legal_gov/06_accident_report/accident_report_017_FDA_MedWatch_Adverse_Event",
+            "03_legal_gov/06_accident_report/accident_report_020_SafeWork_NSW_Investigation",
+            "03_legal_gov/04_license_permit/license_permit_019_Import_License_EN",
+            "03_legal_gov/06_accident_report/accident_report_011_US_DOT_Pipeline_Incident",
+            "03_legal_gov/03_notarial_document/notarial_document_021_US_Notarized_Vehicle_Bill_of_Sale",
+            "03_legal_gov/06_accident_report/accident_report_007_UK_HSE_RIDDOR",
+            "03_legal_gov/03_notarial_document/notarial_document_004_US_Escrow_Agreement",
+            "03_legal_gov/06_accident_report/accident_report_018_UK_EA_Pollution_Incident",
+            "03_legal_gov/04_license_permit/license_permit_015_Liquor_License_EN",
+            "03_legal_gov/02_court_document/court_document_007_US_Court_Opinion",
+            "03_legal_gov/05_legislation/legislation_011_US_Dodd_Frank_Act",
+            "03_legal_gov/05_legislation/legislation_014_Tax_Code_Section_EN",
+            "03_legal_gov/05_legislation/legislation_010_Australia_Privacy_Act",
+            "03_legal_gov/03_notarial_document/notarial_document_017_UK_Statutory_Declaration",
+            "03_legal_gov/05_legislation/legislation_012_Canada_Criminal_Code",
+            "03_legal_gov/03_notarial_document/notarial_document_007_Certified_Translation_EN",
+            "03_legal_gov/06_accident_report/accident_report_005_Workplace_Incident_EN",
+            "03_legal_gov/05_legislation/legislation_018_ACCC_Chatbot",
+            "03_legal_gov/03_notarial_document/notarial_document_018_US_Trust_Certification",
+            "03_legal_gov/06_accident_report/accident_report_006_NTSB_Aviation_Report",
+            "03_legal_gov/03_notarial_document/notarial_document_006_Notarized_Power_of_Attorney_EN",
+            "03_legal_gov/03_notarial_document/notarial_document_011_\u5fb7\u5f0f\u516c\u8bc1_Urkunde_EN",
+            "03_legal_gov/02_court_document/court_document_011_UK_High_Court_Judgment",
+            "03_legal_gov/01_gov_document/gov_document_018_Executive_Order_EN",
+            "03_legal_gov/02_court_document/court_document_022_\u6d77\u4e8b\u6cd5\u9662\u8239\u8236\u6263\u62bc\u4ee4",
+            "03_legal_gov/05_legislation/legislation_027_EU_AI_Act_Pyramid",
+            "02_education/06_lab_report/lab_report_033_ECG_BP_Exercise",
+            "03_legal_gov/04_license_permit/license_permit_016_NYC_Health_Decal",
+            "04_business/03_formal_letter/formal_letter_021_\u5386\u53f2\u8857\u533a\u6539\u9020\u8054\u5408\u7533\u8bc9\u51fd",
+            "03_legal_gov/05_legislation/legislation_019_WIPO_PLT_Dashboard",
+            "03_legal_gov/04_license_permit/license_permit_017_PE_License_Portal",
+            "03_legal_gov/05_legislation/legislation_016_SEC_Exemption_Flowchart",
+            "02_education/04_school_notice/school_notice_002_\u8054\u5408\u901a\u77e5_\u8bfe\u7a0b\u8c03\u6574\u4ea4\u6362\u7efc\u5408\u6d4b\u8bc4",
+            "02_education/04_school_notice/school_notice_005_\u5b9e\u9a8c\u5ba4\u5b89\u5168\u6574\u6539\u8054\u5408\u901a\u77e5"
+          ],
+          "puredocbench_track": "real",
+          "stats": {
+            "n_full": 37,
+            "n_selected": 37,
+            "source": "ocr_hard_slice_v2.json",
+            "strata": [
+              "cjk_in_en",
+              "gov_legal_photo"
+            ]
+          }
+        }
+      },
+      "manifest_sha256": "50efb7d9502e67bedfb92a1b1be7d64a7fce76024269c99f6f0258927048d881"
     }
   }
 }

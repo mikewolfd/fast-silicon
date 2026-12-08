@@ -181,6 +181,15 @@ DEFAULT_PACKAGE_SPECS: tuple[PackageSpec, ...] = (
         verify_args=("bench", "--batch-size", "1", "--max-tokens", "16", "--structured"),
     ),
     PackageSpec(
+        name="fast-qwen4",
+        role="Qwen4-35B-A3B hybrid GDN/QSA+MoE+PLE (Metal GPU + MTP + LRU expert offload)",
+        home_env_var="FAST_QWEN4_HOME",
+        runner_kind="module",
+        runner_target="fast_qwen4.cli",
+        bench_args=("bench", "--batch-size", "8", "--answer-max-tokens", "64"),
+        verify_args=("bench", "--batch-size", "1", "--answer-max-tokens", "16"),
+    ),
+    PackageSpec(
         name="fast-gpt-oss",
         role="20B MXFP4 MoE (Metal 4 MPP + Hydragen v2)",
         home_env_var="FAST_GPT_OSS_HOME",
@@ -378,6 +387,14 @@ def summarize_throughput(pkg_name: str, clean_stdout: str) -> str:
         if dec is not None:
             return f"B={bs} structured: {float(dec):.1f} tok/s ({parsed.get('elapsed_sec', 0)}s)"
         return f"B={bs} completed in {parsed.get('elapsed_sec', 0)}s"
+
+    if pkg_name == "fast-qwen4" and parsed is not None:
+        bs = parsed.get("batch_size")
+        dec = parsed.get("decode_tok_s") or parsed.get("tok_per_sec")
+        elapsed = parsed.get("elapsed_sec") or parsed.get("wall_sec") or 0
+        if dec is not None:
+            return f"B={bs} qwen4: {float(dec):.1f} tok/s ({elapsed}s)"
+        return f"B={bs} qwen4 completed in {elapsed}s"
 
     if pkg_name == "fast-ocr" and parsed is not None:
         checks = parsed.get("checks") or []
@@ -945,6 +962,11 @@ def _effective_bench_args(
             b_idx = cmd_args.index("--batch-size") + 1
             if b_idx < len(cmd_args):
                 cmd_args[b_idx] = "32"
+    elif spec.name == "fast-qwen4":
+        if host_mem_gb is not None and 0 < float(host_mem_gb) <= 28.5 and "--batch-size" in cmd_args:
+            b_idx = cmd_args.index("--batch-size") + 1
+            if b_idx < len(cmd_args):
+                cmd_args[b_idx] = "1"
     return cmd_args
 
 

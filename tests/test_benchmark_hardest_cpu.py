@@ -70,6 +70,38 @@ def test_pinned_hardest_manifest_integrity_and_nesting() -> None:
             assert len(t2m_spec["query_ids"]) <= len(std_spec["query_ids"])
             assert len(t2m_spec["query_ids"]) > 0
 
+    # ocr-hard-full (100p) and ocr-hard-fast (25p) must match configs/ocr_hard_slice_v2.json
+    ocr_full_ds = manifest["profiles"]["ocr-hard-full"]["datasets"]
+    ocr_fast_ds = manifest["profiles"]["ocr-hard-fast"]["datasets"]
+    assert sum(len(v["item_ids"]) for v in ocr_full_ds.values()) == 100
+    assert sum(len(v["item_ids"]) for v in ocr_fast_ds.values()) == 25
+    assert set(ocr_fast_ds.keys()) == set(ocr_full_ds.keys()) == {
+        "olmocr_bench",
+        "fintabnet_otsl",
+        "omnidocbench_en",
+        "us_gov_ocr",
+        "puredocbench_en",
+    }
+    for sname in ocr_fast_ds:
+        assert set(ocr_fast_ds[sname]["item_ids"]).issubset(set(ocr_full_ds[sname]["item_ids"]))
+        assert std_ds[sname]["item_ids"] == ocr_fast_ds[sname]["item_ids"]
+
+    # medium-2m must cover all 9 packages and intermix easy + medium/hard items
+    med_prof = manifest["profiles"]["medium-2m"]
+    assert med_prof["difficulty_profile"] == "mixed_easy_medium_hard"
+    assert len(med_prof["packages"]) == 9
+    assert "fast-qwen4" in med_prof["packages"]
+    med_ds = med_prof["datasets"]
+    for ds_name in ("ifbench_test", "mmlu_redux_2", "math_500", "liquidai_extraction", "bfcl_v3", "ragtruth", "clinc_oos"):
+        st = med_ds[ds_name]["stats"]
+        mix = st["difficulty_mix"]
+        assert mix["easy"] >= 1 and mix["hard"] >= 1, f"{ds_name} missing easy/hard mix: {mix}"
+        std_emp = std_ds[ds_name]["stats"].get("emp_mean_selected")
+        med_emp = st.get("emp_mean_selected")
+        if std_emp is not None and med_emp is not None:
+            assert med_emp > std_emp, f"{ds_name} medium-2m ({med_emp}) should be easier than standard ({std_emp})"
+            assert med_emp < 0.99, f"{ds_name} medium-2m ({med_emp}) saturated at 1.0"
+
 
 def test_gauntlet_filters_and_rewardbench2_composite_keys() -> None:
     from fast_shared.outcome_eval import (
@@ -162,6 +194,20 @@ def test_benchmark_outcomes_slice_dry_run(capsys: pytest.CaptureFixture[str]) ->
     assert plan2["slice"] == "standard"
     assert plan2["gauntlet_manifest_sha256"] != plan["gauntlet_manifest_sha256"]
 
+    rc3 = out.main(["run", "--dry-run", "--packages", "stock-mlx", "--slice", "medium-2m"])
+    assert rc3 == 0
+    plan3 = json.loads(capsys.readouterr().out)
+    assert plan3["slice"] == "medium-2m"
+    assert "public-qwen4" in plan3["packages"]
+    assert "public-ovis-mlx-vlm" in plan3["packages"]
+    assert all(p.startswith("public-") for p in plan3["packages"])
+    assert not any(p.startswith(("coreai-", "coreml-")) for p in plan3["packages"])
+
+    rc4 = out.main(["run", "--dry-run", "--packages", "fast-qwen3,fast-qwen4", "--include-stock-mlx-baselines", "--slice", "medium-2m"])
+    assert rc4 == 0
+    plan4 = json.loads(capsys.readouterr().out)
+    assert plan4["packages"] == ["fast-qwen3", "public-qwen3.5", "fast-qwen4", "public-qwen4"]
+
 
 def test_benchmark_hardest_dry_run_profiles(capsys: pytest.CaptureFixture[str]) -> None:
     bh = _load_script("test_bh_mod", "benchmark_hardest.py")
@@ -206,6 +252,135 @@ def test_benchmark_hardest_dry_run_profiles(capsys: pytest.CaptureFixture[str]) 
     assert p_cpu["include_cpu_vpack"] is True
     assert p_cpu["outcome_packages"] == []
     assert p_cpu["needs_gpu"] is False
+
+    # 5. --ocr-hard-fast (25p) and --ocr-hard-full (100p)
+    assert bh.main(["--ocr-hard-fast", "--dry-run"]) == 0
+    p_ofast = json.loads(capsys.readouterr().out)
+    assert p_ofast["profile"] == "ocr-hard-fast"
+    assert p_ofast["outcome_packages"] == ["fast-ocr"]
+    assert p_ofast["include_cpu_vpack"] is False
+    assert sum(p_ofast["dataset_item_counts"].values()) == 25
+
+    assert bh.main(["--ocr-hard-full", "--dry-run"]) == 0
+    p_ofull = json.loads(capsys.readouterr().out)
+    assert p_ofull["profile"] == "ocr-hard-full"
+    assert p_ofull["outcome_packages"] == ["fast-ocr"]
+    assert sum(p_ofull["dataset_item_counts"].values()) == 100
+
+    # 6. --qwen4-hard includes fast-qwen4 Cat3+4 + Rung-2 (mtp, gdn, cot) + HW gate
+    assert bh.main(["--qwen4-hard", "--dry-run"]) == 0
+    p_q4 = json.loads(capsys.readouterr().out)
+    assert p_q4["profile"] == "qwen4-hard"
+    assert p_q4["outcome_packages"] == ["fast-qwen4"]
+    assert p_q4["qwen4_rung2_suites"] == ["mtp", "gdn", "cot"]
+    assert p_q4["include_qwen4_gate"] is True
+
+    # 7. --medium-2m includes all 9 packages + CPU/vpack with mixed-difficulty slice
+    assert bh.main(["--medium-2m", "--dry-run"]) == 0
+    p_med = json.loads(capsys.readouterr().out)
+    assert p_med["profile"] == "medium-2m"
+    assert p_med["slice_flag"] == "medium-2m"
+    assert p_med["include_cpu_vpack"] is True
+    assert len(p_med["outcome_packages"]) == 9
+    assert "fast-qwen4" in p_med["outcome_packages"]
+
+    # 8. --stock-mlx-baseline interleaves stock MLX HF baselines (no CoreAI/CoreML) across ANY profile
+    assert bh.main(["--medium-2m", "--stock-mlx-baseline", "--dry-run"]) == 0
+    p_vs = json.loads(capsys.readouterr().out)
+    assert p_vs["stock_mlx_baseline"] is True
+    assert p_vs["stock_mlx_only"] is False
+    assert "public-bge-small" in p_vs["outcome_packages"]
+    assert "public-qwen4" in p_vs["outcome_packages"]
+    assert "public-ovis-mlx-vlm" in p_vs["outcome_packages"]
+    assert "public-laya" in p_vs["outcome_packages"]
+    assert "public-kev-0.8b" in p_vs["outcome_packages"]
+    assert not any(p.startswith(("coreai-", "coreml-")) for p in p_vs["outcome_packages"])
+
+    # 9. --stock-mlx-only runs ONLY stock MLX HF models (0 fast-*, 0 CPU/vpack, 0 qwen4 rung2/gate)
+    assert bh.main(["--profile", "standard", "--stock-mlx-only", "--dry-run"]) == 0
+    p_so = json.loads(capsys.readouterr().out)
+    assert p_so["stock_mlx_only"] is True
+    assert p_so["include_cpu_vpack"] is False
+    assert p_so["qwen4_rung2_suites"] == []
+    assert p_so["include_qwen4_gate"] is False
+    assert all(p.startswith("public-") for p in p_so["outcome_packages"])
+    assert "public-qwen4" in p_so["outcome_packages"]
+
+    # 10. --qwen4-hard --stock-mlx-baseline pairs fast-qwen4 with public-qwen4
+    assert bh.main(["--qwen4-hard", "--vs-stock-mlx", "--dry-run"]) == 0
+    p_q4s = json.loads(capsys.readouterr().out)
+    assert p_q4s["outcome_packages"] == ["fast-qwen4", "public-qwen4"]
+
+    # 11. benchmark_monorepo.py now includes fast-qwen4 cleanly
+    mono = _load_script("test_mono_qwen4", "benchmark_monorepo.py")
+    assert "fast-qwen4" in mono._SPEC_BY_NAME
+    mono_ns = mono.build_parser().parse_args([])
+    assert "1" in mono._effective_bench_args(mono._SPEC_BY_NAME["fast-qwen4"], mono_ns, host_mem_gb=24.0)
+    assert "8" in mono._effective_bench_args(mono._SPEC_BY_NAME["fast-qwen4"], mono_ns, host_mem_gb=48.0)
+
+
+def test_stock_mlx_comparison_and_markdown_rendering(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bh = _load_script("test_bh_stock_cmp", "benchmark_hardest.py")
+    stock_rec = {
+        "package": "public-qwen4",
+        "category": 4,
+        "config_label": "mlx_vlm_qwen4_oq4e",
+        "benchmark": "LiquidAI+BFCL",
+        "status": "ok",
+        "n_items": 4,
+        "objective_score_e2e": 0.75,
+        "wall_sec": 40.0,
+        "effective_outcome_per_sec": 0.075,
+        "per_item_effective_scores": [1.0, 1.0, 1.0, 0.0],
+        "memory_4bucket_gb": {"peak_combined_with_model_mapped_gb": 23.1},
+    }
+    fast_rec = {
+        "package": "fast-qwen4",
+        "category": 4,
+        "config_label": "fast_qwen4_oq4e",
+        "benchmark": "LiquidAI+BFCL",
+        "status": "ok",
+        "n_items": 4,
+        "objective_score_e2e": 0.75,
+        "wall_sec": 20.0,
+        "effective_outcome_per_sec": 0.15,
+        "per_item_effective_scores": [1.0, 1.0, 1.0, 0.0],
+        "memory_4bucket_gb": {"peak_combined_with_model_mapped_gb": 19.5},
+    }
+    comps = bh.compute_stock_mlx_comparisons([stock_rec, fast_rec])
+    assert len(comps) == 1
+    assert comps[0]["fast_package"] == "fast-qwen4"
+    assert comps[0]["stock_package"] == "public-qwen4"
+    assert comps[0]["delta_score"] == 0.0
+    assert comps[0]["wall_speedup_x"] == pytest.approx(2.0, rel=0.01)
+    assert comps[0]["eot_speedup_x"] == pytest.approx(2.0, rel=0.01)
+    assert comps[0]["stock_peak_gb"] == 23.1
+    assert comps[0]["fast_peak_gb"] == 19.5
+
+    md = bh.render_scorecard_markdown(
+        {
+            "profile": "medium-2m",
+            "gauntlet_manifest_sha256": "abcdef123456",
+            "total_wall_sec": 60.0,
+            "results": [fast_rec, stock_rec],
+            "stock_mlx_comparisons": comps,
+        }
+    )
+    assert "## Fast-Silicon vs Stock MLX (HF) Baseline" in md
+    assert "`fast-qwen4`" in md and "`public-qwen4`" in md and "2.00x" in md
+
+    # --compare-only also pairs a saved stock-mlx-only JSON against a fast-silicon JSON
+    stock_j = tmp_path / "stock.json"
+    fast_j = tmp_path / "fast.json"
+    stock_j.write_text(json.dumps({"results": [stock_rec]}), encoding="utf-8")
+    fast_j.write_text(json.dumps({"results": [fast_rec]}), encoding="utf-8")
+    assert bh.main(["--compare-only", str(stock_j), str(fast_j)]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert len(out["stock_mlx_comparisons"]) == 1
+    assert out["stock_mlx_comparisons"][0]["eot_speedup_x"] == pytest.approx(2.0, rel=0.01)
 
 
 def test_benchmark_hardest_only_cpu_real_execution_and_compare(

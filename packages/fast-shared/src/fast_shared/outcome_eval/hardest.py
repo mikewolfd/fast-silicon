@@ -47,10 +47,11 @@ from .hub_loader import (
 )
 
 DEFAULT_HARDEST_MANIFEST_FILENAME = "hardest_gauntlet.lock.json"
+DEFAULT_OCR_HARD_SLICE_FILENAME = "ocr_hard_slice_v2.json"
 HARDEST_MANIFEST_SCHEMA_VERSION = 1
 
 # Profiles supported by configs/hardest_gauntlet.lock.json
-GAUNTLET_PROFILES: tuple[str, ...] = ("standard", "text-2m")
+GAUNTLET_PROFILES: tuple[str, ...] = ("standard", "text-2m", "medium-2m", "ocr-hard-fast", "ocr-hard-full")
 
 # Package rosters per profile (ordered shortest-first for fastest feedback)
 GAUNTLET_PROFILE_PACKAGES: dict[str, tuple[str, ...]] = {
@@ -58,6 +59,17 @@ GAUNTLET_PROFILE_PACKAGES: dict[str, tuple[str, ...]] = {
         "fast-bge-small",
         "fast-embeddinggemma-2",
         "fast-pplx",
+        "fast-gemma4",
+        "fast-qwen3",
+        "fast-gpt-oss",
+        "fast-qwen4",
+    ),
+    "medium-2m": (
+        "fast-bge-small",
+        "fast-embeddinggemma-2",
+        "fast-pplx",
+        "fast-decision-models",
+        "fast-ocr",
         "fast-gemma4",
         "fast-qwen3",
         "fast-gpt-oss",
@@ -74,9 +86,48 @@ GAUNTLET_PROFILE_PACKAGES: dict[str, tuple[str, ...]] = {
         "fast-gpt-oss",
         "fast-qwen4",
     ),
+    "ocr-hard-fast": ("fast-ocr",),
+    "ocr-hard-full": ("fast-ocr",),
 }
 
-HEAVY_PACKAGES: frozenset[str] = frozenset({"fast-gpt-oss", "fast-qwen4"})
+# Proportional 25-page fast quota spanning all 10 strata of configs/ocr_hard_slice_v2.json
+OCR_HARD_FAST_STRATUM_QUOTAS: dict[str, int] = {
+    "gov_legal_photo": 6,
+    "table_heavy": 4,
+    "gov_digital": 3,
+    "formula_heavy": 3,
+    "cjk_in_en": 2,
+    "multi_column": 2,
+    "other_dense": 2,
+    "gov_archival_scan": 1,
+    "ppt_slide": 1,
+    "academic_textbook": 1,
+}
+
+OCR_HARD_SLICE_SUITES: tuple[str, ...] = (
+    "olmocr_bench",
+    "fintabnet_otsl",
+    "omnidocbench_en",
+    "us_gov_ocr",
+    "puredocbench_en",
+)
+
+HEAVY_PACKAGES: frozenset[str] = frozenset({"fast-gpt-oss", "fast-qwen4", "public-gpt-oss", "public-qwen4"})
+
+# Canonical 1-to-1 mapping from each `fast-*` package to its fastest commonly available
+# stock MLX-optimized non-harness HuggingFace baseline (excluding CoreAI/CoreML/CPU tools).
+STOCK_MLX_FOR_FAST_PACKAGE: dict[str, tuple[str, ...]] = {
+    "fast-bge-small": ("public-bge-small",),
+    "fast-embeddinggemma-2": ("public-embeddinggemma-2",),
+    "fast-pplx": ("public-pplx",),
+    "fast-decision-models": ("public-laya", "public-kev-0.8b"),
+    "fast-gemma4": ("public-gemma4",),
+    "fast-qwen3": ("public-qwen3.5",),
+    "fast-gpt-oss": ("public-gpt-oss",),
+    "fast-qwen4": ("public-qwen4",),
+    "fast-ocr": ("public-ovis-mlx-vlm",),
+    "fast-gemma4-vision": ("public-ovis-mlx-vlm",),
+}
 
 
 def resolve_hardest_manifest_path(manifest_path: str | Path | None = None) -> Path:
@@ -619,16 +670,178 @@ def _select_stratified(
     return picked
 
 
+def _select_mixed_difficulty(
+    scored_rows: Sequence[dict[str, Any]],
+    total_k: int,
+    *,
+    stratum_key: str | None = None,
+    max_per_stratum: int | None = None,
+    easy_frac: float = 0.38,
+    medium_frac: float = 0.37,
+    easy_strata: Sequence[str] | None = None,
+    medium_strata: Sequence[str] | None = None,
+    hard_strata: Sequence[str] | None = None,
+    prefer_hard_ids: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Select ``total_k`` items spanning Easy + Medium + Hard difficulty bands, interleaved.
+
+    Designed for ``medium-2m``: pairs easy sanity checks (high empirical pass rate or low
+    structural complexity) with realistic medium items and hard frontier items so both
+    catastrophic regressions and frontier deltas show up clearly within a ~2-minute run.
+    """
+    rows = list(scored_rows)
+    if not rows or total_k <= 0:
+        return [], {"easy": 0, "medium": 0, "hard": 0}
+    total_k = min(total_k, len(rows))
+
+    if total_k == 1:
+        n_easy, n_med, n_hard = 0, 1, 0
+    elif total_k == 2:
+        n_easy, n_med, n_hard = 1, 0, 1
+    else:
+        n_easy = max(1, int(round(total_k * easy_frac)))
+        n_hard = max(1, int(round(total_k * max(0.0, 1.0 - easy_frac - medium_frac))))
+        n_med = max(0, total_k - n_easy - n_hard)
+        if n_med == 0 and total_k >= 3:
+            n_med = 1
+            if n_easy >= n_hard and n_easy > 1:
+                n_easy -= 1
+            elif n_hard > 1:
+                n_hard -= 1
+
+    has_emp = sum(1 for r in rows if r.get("emp_mean") is not None) >= max(3, len(rows) // 3)
+
+    def _diff_proxy(r: Mapping[str, Any]) -> float:
+        em = r.get("emp_mean")
+        if em is not None:
+            return 1.0 - float(em)
+        return float(r.get("meta_score", 0.5))
+
+    by_easy = sorted(rows, key=lambda r: (_diff_proxy(r), float(r.get("meta_score", 0.5)), r["id"]))
+    n_all = len(by_easy)
+    t1 = max(1, n_all // 3)
+    t2 = max(t1 + 1, (2 * n_all) // 3)
+
+    easy_st_set = {str(s) for s in easy_strata} if easy_strata else None
+    med_st_set = {str(s) for s in medium_strata} if medium_strata else None
+    hard_st_set = {str(s) for s in hard_strata} if hard_strata else None
+
+    if easy_st_set is not None and stratum_key:
+        easy_pool = [r for r in by_easy if str(r.get(stratum_key, "")) in easy_st_set]
+    elif has_emp:
+        easy_pool = [r for r in by_easy if r.get("emp_mean") is not None and float(r["emp_mean"]) >= 0.80]
+        if len(easy_pool) < n_easy:
+            easy_pool = by_easy[: max(t1, n_easy * 2)]
+    else:
+        easy_pool = by_easy[: max(t1, n_easy * 2)]
+
+    # Hard pool: prioritize active-frontier hard items (or preferred hard IDs) before 0.0 floor
+    def _hard_sort_key(r: Mapping[str, Any]) -> tuple[int, int, float, str]:
+        in_pref = 0 if (prefer_hard_ids and r["id"] in prefer_hard_ids) else 1
+        em_max = r.get("emp_max_pkg_mean")
+        is_floor = 1 if (em_max is not None and float(em_max) == 0.0) else 0
+        return (in_pref, is_floor, -float(r["rank_score"]), str(r["id"]))
+
+    if hard_st_set is not None and stratum_key:
+        hard_pool = sorted(
+            [r for r in rows if str(r.get(stratum_key, "")) in hard_st_set],
+            key=_hard_sort_key,
+        )
+    elif has_emp:
+        hard_pool = sorted(
+            [r for r in rows if r.get("emp_mean") is not None and float(r["emp_mean"]) < 0.45],
+            key=_hard_sort_key,
+        )
+        if len(hard_pool) < n_hard:
+            hard_pool = sorted(by_easy[min(t2, max(0, n_all - n_hard * 2)) :], key=_hard_sort_key)
+    else:
+        hard_pool = sorted(by_easy[min(t2, max(0, n_all - n_hard * 2)) :], key=_hard_sort_key)
+
+    # Medium pool: centered around the dataset's empirical median (adapts cleanly to both
+    # high-accuracy datasets like LiquidAI ~0.90 and hard datasets like MATH-500 ~0.28).
+    emp_vals = sorted(float(r["emp_mean"]) for r in rows if r.get("emp_mean") is not None)
+    med_target = float(statistics.median(emp_vals)) if emp_vals else 0.50
+
+    def _med_sort_key(r: Mapping[str, Any]) -> tuple[float, float, str]:
+        em = r.get("emp_mean")
+        dist = abs(float(em) - med_target) if em is not None else abs(float(r.get("meta_score", 0.5)) - 0.50)
+        wstd = float(r.get("emp_within_std") or 0.0)
+        return (round(dist, 4), -wstd, str(r["id"]))
+
+    if med_st_set is not None and stratum_key:
+        med_pool = sorted(
+            [r for r in rows if str(r.get(stratum_key, "")) in med_st_set],
+            key=_med_sort_key,
+        )
+    elif has_emp:
+        lo_m = max(0.30, med_target - 0.25)
+        hi_m = min(0.95, med_target + 0.15)
+        med_pool = sorted(
+            [r for r in rows if r.get("emp_mean") is not None and lo_m <= float(r["emp_mean"]) <= hi_m],
+            key=_med_sort_key,
+        )
+        if len(med_pool) < n_med:
+            med_pool = sorted(by_easy[t1 : max(t2, t1 + n_med * 2)], key=_med_sort_key)
+    else:
+        med_pool = sorted(by_easy[t1 : max(t2, t1 + n_med * 2)], key=_med_sort_key)
+
+    picked_ids: set[str] = set()
+    stratum_counts: dict[str, int] = defaultdict(int)
+
+    def _draw(pool: Sequence[dict[str, Any]], quota: int, tier_name: str) -> list[dict[str, Any]]:
+        chosen: list[dict[str, Any]] = []
+        for enforce_stratum in (True, False):
+            for row in pool:
+                if len(chosen) >= quota:
+                    break
+                if row["id"] in picked_ids:
+                    continue
+                st = str(row.get(stratum_key, "")) if stratum_key else ""
+                if enforce_stratum and max_per_stratum is not None and stratum_key and stratum_counts[st] >= max_per_stratum:
+                    continue
+                tagged = dict(row)
+                tagged["difficulty_tier"] = tier_name
+                chosen.append(tagged)
+                picked_ids.add(row["id"])
+                if stratum_key:
+                    stratum_counts[st] += 1
+        return chosen
+
+    easy_picked = _draw(easy_pool, n_easy, "easy")
+    hard_picked = _draw(hard_pool, n_hard, "hard")
+    med_picked = _draw(med_pool, n_med, "medium")
+
+    # Fill any remaining shortfall deterministically from the full pool
+    shortfall = total_k - (len(easy_picked) + len(med_picked) + len(hard_picked))
+    if shortfall > 0:
+        extra = _draw(sorted(rows, key=_med_sort_key), shortfall, "medium")
+        med_picked.extend(extra)
+
+    # Round-robin interleave Easy -> Medium -> Hard so mixed difficulty is evenly spread
+    interleaved: list[dict[str, Any]] = []
+    buckets = (easy_picked, med_picked, hard_picked)
+    max_len = max((len(b) for b in buckets), default=0)
+    for i in range(max_len):
+        for b in buckets:
+            if i < len(b):
+                interleaved.append(b[i])
+
+    mix = {"easy": len(easy_picked), "medium": len(med_picked), "hard": len(hard_picked)}
+    return interleaved, mix
+
+
 def _summarize_selection(
     all_rows: Sequence[dict[str, Any]],
     picked_rows: Sequence[dict[str, Any]],
+    *,
+    difficulty_mix: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     full_means = [r["emp_mean"] for r in all_rows if r.get("emp_mean") is not None]
     sel_means = [r["emp_mean"] for r in picked_rows if r.get("emp_mean") is not None]
     full_max_pkg = [r["emp_max_pkg_mean"] for r in all_rows if r.get("emp_max_pkg_mean") is not None]
     sel_max_pkg = [r["emp_max_pkg_mean"] for r in picked_rows if r.get("emp_max_pkg_mean") is not None]
     sel_wstd = [r["emp_within_std"] for r in picked_rows if r.get("emp_within_std") is not None]
-    return {
+    out: dict[str, Any] = {
         "n_full": len(all_rows),
         "n_selected": len(picked_rows),
         "emp_mean_full": round(sum(full_means) / len(full_means), 4) if full_means else None,
@@ -637,6 +850,9 @@ def _summarize_selection(
         "emp_strongest_selected": round(sum(sel_max_pkg) / len(sel_max_pkg), 4) if sel_max_pkg else None,
         "emp_within_std_selected": round(sum(sel_wstd) / len(sel_wstd), 4) if sel_wstd else None,
     }
+    if difficulty_mix is not None:
+        out["difficulty_mix"] = dict(difficulty_mix)
+    return out
 
 
 def _compact_corpus_ids(
@@ -681,6 +897,7 @@ def build_hardest_manifest(
 
     std_ds: dict[str, Any] = {}
     t2m_ds: dict[str, Any] = {}
+    med_ds: dict[str, Any] = {}
 
     def _store_list(
         ds_name: str,
@@ -688,11 +905,17 @@ def build_hardest_manifest(
         std_k: int,
         t2m_k: int | None,
         *,
+        med_k: int | None = None,
         stratum_key: str | None = None,
         std_quotas: Mapping[str, int] | None = None,
         t2m_quotas: Mapping[str, int] | None = None,
         std_max_per_stratum: int | None = None,
         t2m_max_per_stratum: int | None = None,
+        med_max_per_stratum: int | None = None,
+        med_easy_strata: Sequence[str] | None = None,
+        med_medium_strata: Sequence[str] | None = None,
+        med_hard_strata: Sequence[str] | None = None,
+        med_prefer_hard_ids: set[str] | None = None,
     ) -> None:
         std_pick = _select_stratified(
             all_rows,
@@ -728,12 +951,27 @@ def build_hardest_manifest(
                 "item_ids": [r["id"] for r in t2m_pick],
                 "stats": _summarize_selection(all_rows, t2m_pick),
             }
+        if med_k is not None:
+            med_pick, diff_mix = _select_mixed_difficulty(
+                all_rows,
+                med_k,
+                stratum_key=stratum_key,
+                max_per_stratum=med_max_per_stratum,
+                easy_strata=med_easy_strata,
+                medium_strata=med_medium_strata,
+                hard_strata=med_hard_strata,
+                prefer_hard_ids=med_prefer_hard_ids,
+            )
+            med_ds[ds_name] = {
+                "item_ids": [r["id"] for r in med_pick],
+                "stats": _summarize_selection(all_rows, med_pick, difficulty_mix=diff_mix),
+            }
 
     # --- Cat 1A: NanoBEIR-en (3 Tier-1 subsets; batch-amortized for max accuracy/min) ---
     nb_targets = {
-        "NanoArguAna": (20, 16),   # Empirically hardest NanoBEIR subset (mean ~0.64)
-        "NanoHotpotQA": (16, 12),  # Multi-hop retrieval
-        "NanoSciFact": (16, 12),   # Scientific claim verification
+        "NanoArguAna": (20, 16, 6),   # Empirically hardest NanoBEIR subset (mean ~0.64)
+        "NanoHotpotQA": (16, 12, 6),  # Multi-hop retrieval
+        "NanoSciFact": (16, 12, 6),   # Scientific claim verification
     }
     for sub in lock["datasets"]["nanobeir_en"]["tier1_subsets"]:
         pack = load_nanobeir_subset(sub, **kw)
@@ -745,12 +983,14 @@ def build_hardest_manifest(
             qtxt = str(pack["queries"][qid])
             meta_s = min(1.0, len(qtxt) / 300.0)
             rs, estats = _discriminative_rank_score(obs.get(qid, {}), meta_s)
-            rows.append({"id": qid, "rank_score": rs, "meta_reason": f"qchars={len(qtxt)}", **estats})
-        std_k, t2m_k = nb_targets.get(sub, (16, 12))
+            rows.append({"id": qid, "rank_score": rs, "meta_score": round(meta_s, 4), "meta_reason": f"qchars={len(qtxt)}", **estats})
+        std_k, t2m_k, med_k = nb_targets.get(sub, (16, 12, 6))
         std_pick = _select_stratified(rows, std_k)
         t2m_pick = std_pick[:t2m_k]
+        med_pick, med_mix = _select_mixed_difficulty(rows, med_k)
         std_qids = [r["id"] for r in std_pick]
         t2m_qids = [r["id"] for r in t2m_pick]
+        med_qids = [r["id"] for r in med_pick]
         std_ds[sub] = {
             "query_ids": std_qids,
             "corpus_ids": _compact_corpus_ids(std_qids, pack["qrels"], pack["corpus"], target_corpus_size=400),
@@ -760,6 +1000,11 @@ def build_hardest_manifest(
             "query_ids": t2m_qids,
             "corpus_ids": _compact_corpus_ids(t2m_qids, pack["qrels"], pack["corpus"], target_corpus_size=250),
             "stats": _summarize_selection(rows, t2m_pick),
+        }
+        med_ds[sub] = {
+            "query_ids": med_qids,
+            "corpus_ids": _compact_corpus_ids(med_qids, pack["qrels"], pack["corpus"], target_corpus_size=120),
+            "stats": _summarize_selection(rows, med_pick, difficulty_mix=med_mix),
         }
 
     # --- Cat 1B: LegalBench-RAG (pick hardest contracts first so corpus stays compact & fast) ---
@@ -779,6 +1024,7 @@ def build_hardest_manifest(
                 "doc_key": doc_key,
                 "subset": str(q.get("subset", "")),
                 "rank_score": rs,
+                "meta_score": round(meta_s, 4),
                 "meta_reason": f"subset={q.get('subset')},doc_chars={doc_len}",
                 **estats,
             }
@@ -808,6 +1054,19 @@ def build_hardest_manifest(
     t2m_docs = [dk for dk in std_docs[:3]]
     t2m_lb_pool = [r for r in std_lb_pick if r["doc_key"] in set(t2m_docs)]
     t2m_lb_pick = _select_stratified(t2m_lb_pool, min(20, len(t2m_lb_pool)), stratum_key="doc_key", max_per_stratum=8)
+    # medium-2m: 2 compact contracts (1 shorter/easier + 1 harder), 6 mixed easy/medium/hard queries
+    med_lb_docs: list[str] = []
+    if doc_ranks:
+        # 1 harder contract + 1 easier/shorter contract (from opposite ends of doc_ranks)
+        med_lb_docs.append(doc_ranks[0][1])
+        for _, dk, _ in reversed(doc_ranks):
+            if dk not in med_lb_docs and len(doc_to_queries[dk]) >= 2:
+                med_lb_docs.append(dk)
+                break
+    med_lb_pool = [r for dk in med_lb_docs for r in doc_to_queries[dk]]
+    med_lb_pick, med_lb_mix = _select_mixed_difficulty(
+        med_lb_pool, min(6, len(med_lb_pool)), stratum_key="doc_key", max_per_stratum=4
+    )
     std_ds["legalbench_rag"] = {
         "doc_ids": sorted(set(std_docs)),
         "query_ids": [r["id"] for r in std_lb_pick],
@@ -818,6 +1077,11 @@ def build_hardest_manifest(
         "query_ids": [r["id"] for r in t2m_lb_pick],
         "stats": _summarize_selection(all_lb_rows, t2m_lb_pick),
     }
+    med_ds["legalbench_rag"] = {
+        "doc_ids": sorted(set(med_lb_docs)),
+        "query_ids": [r["id"] for r in med_lb_pick],
+        "stats": _summarize_selection(all_lb_rows, med_lb_pick, difficulty_mix=med_lb_mix),
+    }
 
     # --- Cat 1C: LongEmbed passkey (16K & 32K long-context stress for fast-pplx) ---
     try:
@@ -827,6 +1091,7 @@ def build_hardest_manifest(
         q32 = sorted(qid for qid, cl in qcl.items() if int(cl) == 32768 and le_pack["qrels"].get(qid))
         std_le_q = q32[:4] + q16[:4]
         t2m_le_q = q32[:3] + q16[:3]
+        med_le_q = q16[:1] + q32[:1]
 
         def _le_corpus(qids: Sequence[str], extra_per_len: int) -> list[str]:
             keep: set[str] = set()
@@ -847,6 +1112,16 @@ def build_hardest_manifest(
             "corpus_ids": _le_corpus(t2m_le_q, extra_per_len=2),
             "stats": {"n_full": len(le_pack["queries"]), "n_selected": len(t2m_le_q), "context_lengths": [16384, 32768]},
         }
+        med_ds["longembed_passkey"] = {
+            "query_ids": med_le_q,
+            "corpus_ids": _le_corpus(med_le_q, extra_per_len=1),
+            "stats": {
+                "n_full": len(le_pack["queries"]),
+                "n_selected": len(med_le_q),
+                "context_lengths": [16384, 32768],
+                "difficulty_mix": {"easy": 0, "medium": 1, "hard": 1},
+            },
+        }
     except Exception:
         pass
 
@@ -864,6 +1139,7 @@ def build_hardest_manifest(
                 "id": iid,
                 "stratum": f"{it.get('task_type')}_{'faith' if it.get('is_faithful') else 'halluc'}",
                 "rank_score": rs,
+                "meta_score": round(min(1.0, meta_s), 4),
                 "meta_reason": f"task={it.get('task_type')},faithful={it.get('is_faithful')},chars={ctx_len}",
                 **estats,
             }
@@ -873,12 +1149,14 @@ def build_hardest_manifest(
         rt_rows,
         std_k=36,
         t2m_k=None,
+        med_k=12,
         stratum_key="stratum",
         std_quotas={
             "Data2txt_halluc": 6, "Data2txt_faith": 6,
             "QA_halluc": 6, "QA_faith": 6,
             "Summary_halluc": 6, "Summary_faith": 6,
         },
+        med_max_per_stratum=3,
     )
 
     cl_pack = load_clinc_oos(tier="tier1", **kw)
@@ -894,6 +1172,7 @@ def build_hardest_manifest(
                 "id": iid,
                 "domain": str(it.get("domain", "")),
                 "rank_score": rs,
+                "meta_score": round(meta_s, 4),
                 "meta_reason": f"domain={it.get('domain')},oos={is_oos}",
                 **estats,
             }
@@ -903,9 +1182,11 @@ def build_hardest_manifest(
         cl_rows,
         std_k=40,
         t2m_k=None,
+        med_k=18,
         stratum_key="domain",
         std_quotas={"out_of_scope": 15},
         std_max_per_stratum=15,
+        med_max_per_stratum=5,
     )
 
     rb_items = load_reward_bench_2(tier="tier1", **kw)
@@ -923,6 +1204,7 @@ def build_hardest_manifest(
                 "id": iid,
                 "subset": sub,
                 "rank_score": rs,
+                "meta_score": round(meta_s, 4),
                 "meta_reason": f"subset={sub},chars={tot_chars}",
                 **estats,
             }
@@ -932,8 +1214,10 @@ def build_hardest_manifest(
         rb_rows,
         std_k=25,
         t2m_k=None,
+        med_k=10,
         stratum_key="subset",
         std_quotas={"Factuality": 5, "Focus": 5, "Math": 5, "Precise IF": 5, "Safety": 5},
+        med_max_per_stratum=2,
     )
 
     # --- Cat 3: General Chat, Instruction Following & Reasoning (batch-amortized waves for max accuracy/min) ---
@@ -951,6 +1235,7 @@ def build_hardest_manifest(
                 "id": iid,
                 "primary_family": fam,
                 "rank_score": rs,
+                "meta_score": round(meta_s, 4),
                 "meta_reason": f"family={fam},n_constraints={n_inst}",
                 **estats,
             }
@@ -960,9 +1245,11 @@ def build_hardest_manifest(
         ifb_rows,
         std_k=16,
         t2m_k=8,
+        med_k=6,
         stratum_key="primary_family",
         std_max_per_stratum=4,
         t2m_max_per_stratum=2,
+        med_max_per_stratum=2,
     )
 
     mm_items = load_mmlu_redux(tier="tier1", **kw)
@@ -983,6 +1270,7 @@ def build_hardest_manifest(
                 "id": iid,
                 "subject": subj,
                 "rank_score": rs,
+                "meta_score": round(meta_s, 4),
                 "meta_reason": f"subject={subj}",
                 **estats,
             }
@@ -992,9 +1280,11 @@ def build_hardest_manifest(
         mm_rows,
         std_k=24,
         t2m_k=16,
+        med_k=9,
         stratum_key="subject",
         std_max_per_stratum=2,
         t2m_max_per_stratum=2,
+        med_max_per_stratum=1,
     )
 
     math_items = load_math_500(tier="tier1", **kw)
@@ -1010,6 +1300,7 @@ def build_hardest_manifest(
                 "id": iid,
                 "level": str(lvl),
                 "rank_score": rs,
+                "meta_score": round(meta_s, 4),
                 "meta_reason": f"level={lvl},subject={it.get('subject')}",
                 **estats,
             }
@@ -1019,9 +1310,13 @@ def build_hardest_manifest(
         math_rows,
         std_k=10,
         t2m_k=4,
+        med_k=3,
         stratum_key="level",
         std_quotas={"5": 5, "4": 3, "3": 2},
         t2m_quotas={"5": 2, "4": 2},
+        med_easy_strata=("1", "2"),
+        med_medium_strata=("3",),
+        med_hard_strata=("4", "5"),
     )
 
     # --- Cat 4: Structured Extraction, Function Calling & JSON Schema Grammar (highest accuracy/min!) ---
@@ -1039,11 +1334,12 @@ def build_hardest_manifest(
                 "id": iid,
                 "doc_type": str(it.get("doc_type", "")),
                 "rank_score": rs,
+                "meta_score": round(meta_s, 4),
                 "meta_reason": f"doc_chars={doc_len},{sch_reason}",
                 **estats,
             }
         )
-    _store_list("liquidai_extraction", lq_rows, std_k=24, t2m_k=16)
+    _store_list("liquidai_extraction", lq_rows, std_k=24, t2m_k=16, med_k=8)
 
     bf_items = load_bfcl_v3(tier="tier1", **kw)
     bf_obs = emp_obs.get("bfcl_v3", {})
@@ -1066,6 +1362,7 @@ def build_hardest_manifest(
                 "id": iid,
                 "split": sp,
                 "rank_score": rs,
+                "meta_score": round(meta_s, 4),
                 "meta_reason": f"split={sp},n_funcs={n_fn}",
                 **estats,
             }
@@ -1075,9 +1372,14 @@ def build_hardest_manifest(
         bf_rows,
         std_k=24,
         t2m_k=16,
+        med_k=8,
         stratum_key="split",
         std_quotas={"parallel_multiple": 7, "live_multiple": 6, "irrelevance": 6, "multiple": 5},
         t2m_quotas={"parallel_multiple": 5, "live_multiple": 4, "irrelevance": 4, "multiple": 3},
+        med_max_per_stratum=3,
+        med_easy_strata=("simple",),
+        med_medium_strata=("multiple",),
+        med_hard_strata=("parallel_multiple", "live_multiple", "irrelevance"),
     )
 
     jsb_items = load_jsonschemabench(tier="tier1", **kw)
@@ -1093,6 +1395,7 @@ def build_hardest_manifest(
                 "id": iid,
                 "subset": sub,
                 "rank_score": rs,
+                "meta_score": round(meta_s, 4),
                 "meta_reason": f"subset={sub},{sch_reason}",
                 **estats,
             }
@@ -1102,106 +1405,195 @@ def build_hardest_manifest(
         jsb_rows,
         std_k=16,
         t2m_k=12,
+        med_k=6,
         stratum_key="subset",
         std_quotas={"Github_hard": 10, "Kubernetes": 6},
         t2m_quotas={"Github_hard": 8, "Kubernetes": 4},
+        med_max_per_stratum=3,
     )
 
-    # --- Cat 5: OCR & Visual KIE (standard only; omitted from text-2m) ---
-    olm_items = load_olmocr_bench(tier="tier1", **kw)
-    olm_obs = emp_obs.get("olmocr_bench", {})
-    olm_cat_bonus = {
-        "long_tiny_text": 0.95,
-        "old_scans_math": 0.95,
-        "table_tests": 0.90,
-        "multi_column": 0.85,
-        "old_scans": 0.75,
-        "arxiv_math": 0.75,
-        "headers_footers": 0.60,
+    # --- Cat 5: OCR & Visual KIE (backed by decontaminated configs/ocr_hard_slice_v2.json!) ---
+    # Fast (25 pages stratified across all 10 strata & 5 suites) used by `standard` and `ocr-hard-fast`.
+    # Full (all 100 pages) used by `ocr-hard-full` and `--profile full`.
+    ocr_hard_fast_ds: dict[str, Any] = {}
+    ocr_hard_full_ds: dict[str, Any] = {}
+    ocr_slice_path = repo_root / "configs" / DEFAULT_OCR_HARD_SLICE_FILENAME
+    ocr_slice_meta: dict[str, Any] = {}
+    if ocr_slice_path.is_file():
+        ocr_v2 = json.loads(ocr_slice_path.read_text(encoding="utf-8"))
+        v2_pages = list(ocr_v2.get("pages", []))
+        ocr_slice_meta = {
+            "source": ocr_slice_path.name,
+            "ticket": ocr_v2.get("ticket"),
+            "n_pages_full": len(v2_pages),
+            "puredocbench_track": "real",
+            "baseline_mean": (ocr_v2.get("baseline") or {}).get("mean_score"),
+            "baseline_hybrid_m5": ((ocr_v2.get("baseline_hybrid_m5") or {}).get("hybrid") or {}).get("mean_score"),
+        }
+
+        def _strip_suite_prefix(entry: Mapping[str, Any]) -> str:
+            raw = str(entry.get("id", ""))
+            return raw.split("::", 1)[1] if "::" in raw else raw
+
+        # Full 100-page slice grouped by suite in canonical order
+        full_by_suite: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for p in v2_pages:
+            full_by_suite[str(p["suite"])].append(p)
+        for sname in OCR_HARD_SLICE_SUITES:
+            plist = full_by_suite.get(sname, [])
+            if plist:
+                ocr_hard_full_ds[sname] = {
+                    "item_ids": [_strip_suite_prefix(p) for p in plist],
+                    "puredocbench_track": "real" if sname == "puredocbench_en" else None,
+                    "stats": {
+                        "n_full": len(plist),
+                        "n_selected": len(plist),
+                        "source": ocr_slice_path.name,
+                        "strata": sorted({str(p.get("stratum", "")) for p in plist}),
+                    },
+                }
+
+        # Stratified 25-page fast slice across all 10 strata (prioritizing zero coarse-doc overlap first)
+        fast_picked: list[dict[str, Any]] = []
+        fast_ids_seen: set[str] = set()
+        for stratum, quota in OCR_HARD_FAST_STRATUM_QUOTAS.items():
+            cands = [p for p in v2_pages if str(p.get("stratum")) == stratum]
+            # Preserve within-stratum rank order from ocr_hard_slice_v2, preferring clean non-overlap pages first
+            cands.sort(key=lambda p: (1 if p.get("shares_document_with_tkab_train") else 0))
+            taken = 0
+            for p in cands:
+                if taken >= quota:
+                    break
+                pid = str(p["id"])
+                if pid in fast_ids_seen:
+                    continue
+                fast_picked.append(p)
+                fast_ids_seen.add(pid)
+                taken += 1
+
+        fast_by_suite: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for p in fast_picked:
+            fast_by_suite[str(p["suite"])].append(p)
+        for sname in OCR_HARD_SLICE_SUITES:
+            plist = fast_by_suite.get(sname, [])
+            if plist:
+                entry = {
+                    "item_ids": [_strip_suite_prefix(p) for p in plist],
+                    "puredocbench_track": "real" if sname == "puredocbench_en" else None,
+                    "stats": {
+                        "n_full": len(full_by_suite.get(sname, [])),
+                        "n_selected": len(plist),
+                        "source": ocr_slice_path.name,
+                        "strata": sorted({str(p.get("stratum", "")) for p in plist}),
+                    },
+                }
+                ocr_hard_fast_ds[sname] = entry
+                std_ds[sname] = entry
+    else:
+        # Fallback if ocr_hard_slice_v2.json is absent
+        olm_items = load_olmocr_bench(tier="tier1", **kw)
+        olm_obs = emp_obs.get("olmocr_bench", {})
+        olm_rows = [
+            {
+                "id": gauntlet_item_key("olmocr_bench", it),
+                "category": str(it.get("category", "")),
+                "rank_score": _discriminative_rank_score(olm_obs.get(gauntlet_item_key("olmocr_bench", it), {}), 0.8)[0],
+                **_discriminative_rank_score(olm_obs.get(gauntlet_item_key("olmocr_bench", it), {}), 0.8)[1],
+            }
+            for it in olm_items
+        ]
+        _store_list("olmocr_bench", olm_rows, std_k=10, t2m_k=None, stratum_key="category")
+        ftn_items = load_fintabnet_otsl(tier="tier1", **kw)
+        ftn_obs = emp_obs.get("fintabnet_otsl", {})
+        ftn_rows = [
+            {
+                "id": gauntlet_item_key("fintabnet_otsl", it),
+                "size_bucket": str(it.get("size_bucket", "small")),
+                "rank_score": _discriminative_rank_score(ftn_obs.get(gauntlet_item_key("fintabnet_otsl", it), {}), 0.7)[0],
+                **_discriminative_rank_score(ftn_obs.get(gauntlet_item_key("fintabnet_otsl", it), {}), 0.7)[1],
+            }
+            for it in ftn_items
+        ]
+        _store_list("fintabnet_otsl", ftn_rows, std_k=8, t2m_k=None, stratum_key="size_bucket")
+        omn_items = load_omnidocbench_en(tier="tier1", **kw)
+        omn_obs = emp_obs.get("omnidocbench_en", {})
+        omn_rows = [
+            {
+                "id": gauntlet_item_key("omnidocbench_en", it),
+                "subset": str(it.get("subset", "v1.5")),
+                "rank_score": _discriminative_rank_score(omn_obs.get(gauntlet_item_key("omnidocbench_en", it), {}), 0.7)[0],
+                **_discriminative_rank_score(omn_obs.get(gauntlet_item_key("omnidocbench_en", it), {}), 0.7)[1],
+            }
+            for it in omn_items
+        ]
+        _store_list("omnidocbench_en", omn_rows, std_k=6, t2m_k=None, stratum_key="subset")
+        for sname in ("olmocr_bench", "fintabnet_otsl", "omnidocbench_en"):
+            ocr_hard_fast_ds[sname] = std_ds[sname]
+            ocr_hard_full_ds[sname] = std_ds[sname]
+
+    # --- Cat 5 (medium-2m): 6 mixed easy + hard OCR pages (2 each from olmOCR, FinTabNet, OmniDoc) ---
+    v2_hard_by_suite: dict[str, set[str]] = {
+        sname: set(spec.get("item_ids", ()))
+        for sname, spec in ocr_hard_full_ds.items()
     }
-    olm_rows = []
-    for it in olm_items:
+    olm_items_med = load_olmocr_bench(tier="tier1", **kw)
+    olm_obs_med = emp_obs.get("olmocr_bench", {})
+    olm_hard_cats = {"tiny_text", "old_scans_math", "tables", "long_tiny_text", "multi_column"}
+    olm_rows_med = []
+    for it in olm_items_med:
         iid = gauntlet_item_key("olmocr_bench", it)
-        cat = str(it.get("category", ""))
-        n_tests = len(it.get("tests", ()))
-        meta_s = min(1.0, 0.7 * olm_cat_bonus.get(cat, 0.5) + 0.3 * min(1.0, n_tests / 12.0))
-        rs, estats = _discriminative_rank_score(olm_obs.get(iid, {}), meta_s)
-        olm_rows.append(
-            {
-                "id": iid,
-                "category": cat,
-                "rank_score": rs,
-                "meta_reason": f"cat={cat},tests={n_tests}",
-                **estats,
-            }
-        )
-    _store_list(
-        "olmocr_bench",
-        olm_rows,
-        std_k=10,
-        t2m_k=None,
-        stratum_key="category",
-        std_quotas={
-            "long_tiny_text": 2, "old_scans_math": 2, "table_tests": 2,
-            "multi_column": 1, "old_scans": 1, "arxiv_math": 1, "headers_footers": 1,
-        },
+        cat_s = str(it.get("category", ""))
+        meta_s = 0.85 if cat_s in olm_hard_cats else 0.25
+        rs, estats = _discriminative_rank_score(olm_obs_med.get(iid, {}), meta_s)
+        olm_rows_med.append({"id": iid, "category": cat_s, "rank_score": rs, "meta_score": round(meta_s, 4), **estats})
+    olm_med_pick, olm_med_mix = _select_mixed_difficulty(
+        olm_rows_med, 2, stratum_key="category", max_per_stratum=1, prefer_hard_ids=v2_hard_by_suite.get("olmocr_bench")
     )
+    med_ds["olmocr_bench"] = {
+        "item_ids": [r["id"] for r in olm_med_pick],
+        "stats": _summarize_selection(olm_rows_med, olm_med_pick, difficulty_mix=olm_med_mix),
+    }
 
-    ftn_items = load_fintabnet_otsl(tier="tier1", **kw)
-    ftn_obs = emp_obs.get("fintabnet_otsl", {})
-    ftn_rows = []
-    for it in ftn_items:
+    ftn_items_med = load_fintabnet_otsl(tier="tier1", **kw)
+    ftn_obs_med = emp_obs.get("fintabnet_otsl", {})
+    ftn_rows_med = []
+    for it in ftn_items_med:
         iid = gauntlet_item_key("fintabnet_otsl", it)
-        has_span = bool(it.get("has_span", False))
         sb = str(it.get("size_bucket", "small"))
-        cells = int(it.get("rows", 0)) * int(it.get("cols", 0))
-        meta_s = min(1.0, (0.45 if sb == "large" else (0.25 if sb == "medium" else 0.05)) + (0.35 if has_span else 0.0) + 0.2 * min(1.0, cells / 200.0))
-        rs, estats = _discriminative_rank_score(ftn_obs.get(iid, {}), meta_s)
-        ftn_rows.append(
-            {
-                "id": iid,
-                "size_bucket": sb,
-                "rank_score": rs,
-                "meta_reason": f"size={sb},has_span={has_span},cells={cells}",
-                **estats,
-            }
-        )
-    _store_list(
-        "fintabnet_otsl",
-        ftn_rows,
-        std_k=8,
-        t2m_k=None,
+        has_span = bool(it.get("has_span", False))
+        meta_s = (0.75 if sb == "large" else (0.45 if sb == "medium" else 0.15)) + (0.20 if has_span else 0.0)
+        rs, estats = _discriminative_rank_score(ftn_obs_med.get(iid, {}), min(1.0, meta_s))
+        ftn_rows_med.append({"id": iid, "size_bucket": sb, "rank_score": rs, "meta_score": round(min(1.0, meta_s), 4), **estats})
+    ftn_med_pick, ftn_med_mix = _select_mixed_difficulty(
+        ftn_rows_med,
+        2,
         stratum_key="size_bucket",
-        std_quotas={"large": 4, "medium": 4},
+        max_per_stratum=1,
+        easy_strata=("small",),
+        hard_strata=("large",),
+        prefer_hard_ids=v2_hard_by_suite.get("fintabnet_otsl"),
     )
+    med_ds["fintabnet_otsl"] = {
+        "item_ids": [r["id"] for r in ftn_med_pick],
+        "stats": _summarize_selection(ftn_rows_med, ftn_med_pick, difficulty_mix=ftn_med_mix),
+    }
 
-    omn_items = load_omnidocbench_en(tier="tier1", **kw)
-    omn_obs = emp_obs.get("omnidocbench_en", {})
-    omn_rows = []
-    for it in omn_items:
+    omn_items_med = load_omnidocbench_en(tier="tier1", **kw)
+    omn_obs_med = emp_obs.get("omnidocbench_en", {})
+    omn_rows_med = []
+    for it in omn_items_med:
         iid = gauntlet_item_key("omnidocbench_en", it)
-        sub = str(it.get("subset", "v1.5"))
-        n_tbl = len(it.get("tables", ()))
-        n_eq = len(it.get("equations", ()))
-        meta_s = min(1.0, (0.95 if sub in ("table_hard", "equation_hard") else 0.25) + 0.1 * min(4, n_tbl + n_eq))
-        rs, estats = _discriminative_rank_score(omn_obs.get(iid, {}), meta_s)
-        omn_rows.append(
-            {
-                "id": iid,
-                "subset": sub,
-                "rank_score": rs,
-                "meta_reason": f"subset={sub},tables={n_tbl},eqs={n_eq},src={it.get('data_source')}",
-                **estats,
-            }
-        )
-    _store_list(
-        "omnidocbench_en",
-        omn_rows,
-        std_k=6,
-        t2m_k=None,
-        stratum_key="subset",
-        std_quotas={"table_hard": 2, "equation_hard": 2, "v1.5": 2},
+        sub_s = str(it.get("subset", "v1.5"))
+        meta_s = 0.85 if ("hard" in sub_s.lower() or "equation" in sub_s.lower()) else 0.25
+        rs, estats = _discriminative_rank_score(omn_obs_med.get(iid, {}), meta_s)
+        omn_rows_med.append({"id": iid, "subset": sub_s, "rank_score": rs, "meta_score": round(meta_s, 4), **estats})
+    omn_med_pick, omn_med_mix = _select_mixed_difficulty(
+        omn_rows_med, 2, stratum_key="subset", max_per_stratum=1, prefer_hard_ids=v2_hard_by_suite.get("omnidocbench_en")
     )
+    med_ds["omnidocbench_en"] = {
+        "item_ids": [r["id"] for r in omn_med_pick],
+        "stats": _summarize_selection(omn_rows_med, omn_med_pick, difficulty_mix=omn_med_mix),
+    }
 
     cord_items = load_cord_v2(tier="tier1", **kw)
     cord_rows = []
@@ -1216,6 +1608,7 @@ def build_hardest_manifest(
                 "id": iid,
                 "menu_bucket": mb,
                 "rank_score": rs,
+                "meta_score": round(meta_s, 4),
                 "meta_reason": f"menu_bucket={mb},gt_bytes={gt_bytes}",
                 **estats,
             }
@@ -1225,8 +1618,11 @@ def build_hardest_manifest(
         cord_rows,
         std_k=6,
         t2m_k=None,
+        med_k=2,
         stratum_key="menu_bucket",
         std_quotas={"5plus": 4, "2_4": 2},
+        med_easy_strata=("1", "2_4"),
+        med_hard_strata=("5plus",),
     )
 
     for vrdu_name in ("vrdu_ad_buy", "vrdu_registration"):
@@ -1241,40 +1637,77 @@ def build_hardest_manifest(
                 {
                     "id": iid,
                     "rank_score": rs,
+                    "meta_score": round(meta_s, 4),
                     "meta_reason": f"bucket={it.get('bucket')},gt_bytes={gt_bytes}",
                     **estats,
                 }
             )
-        _store_list(vrdu_name, v_rows, std_k=2, t2m_k=None)
+        _store_list(vrdu_name, v_rows, std_k=2, t2m_k=None, med_k=2)
 
     manifest: dict[str, Any] = {
         "schema_version": HARDEST_MANIFEST_SCHEMA_VERSION,
         "source_lockfile": lock_path.name,
         "source_lockfile_sha256": str(lock_sha),
+        "ocr_hard_slice_source": ocr_slice_meta,
         "empirical_receipt_files_mined": files_mined,
         "selection_policy": (
             "Per-model empirical+metadata ranking maximizing accuracy-signal per minute: "
-            "1.35*(1-max_pkg_mean) + 1.80*within_pkg_std + 0.45*(1-overall_mean) + frontier_bonus + 0.30*meta, "
-            "excluding globally saturated 1.0 items and sizing waves to Apple Silicon's B=8..16 decode batching knee."
+            "1.35*(1-max_pkg_mean) + 1.80*within_pkg_std + 0.45*(1-overall_mean) + frontier_bonus + 0.30*meta "
+            "with 50% floor cap, batch-knee B=8..16 waves, decontaminated configs/ocr_hard_slice_v2.json for Cat 5 OCR, "
+            "and a ~2-minute mixed Easy/Medium/Hard interleaved profile (`medium-2m`)."
         ),
         "profiles": {
             "standard": {
-                "description": "Full-stack hardest gauntlet across all 9 model packages (Cat 1-5) + CPU/vpack kernels.",
+                "description": "Full-stack hardest gauntlet across all 9 model packages (Cat 1-5 incl. 25-page ocr-hard-fast & full fast-qwen4) + CPU/vpack kernels.",
                 "packages": list(GAUNTLET_PROFILE_PACKAGES["standard"]),
                 "include_decisions": True,
                 "include_ocr": True,
+                "ocr_hard_slice_variant": "fast-25p",
+                "puredocbench_track": "real",
                 "include_longembed_passkey": True,
                 "datasets": std_ds,
                 "manifest_sha256": _sha256_obj(std_ds),
             },
             "text-2m": {
-                "description": "High accuracy-per-minute text-only gauntlet sized to Apple Silicon batching waves (Cat 1 encoders + Cat 3/4 LLMs + CPU/vpack; NO decisions, NO OCR).",
+                "description": "High accuracy-per-minute text-only gauntlet sized to Apple Silicon batching waves (Cat 1 encoders + Cat 3/4 LLMs incl. fast-qwen4 + CPU/vpack; NO decisions, NO OCR).",
                 "packages": list(GAUNTLET_PROFILE_PACKAGES["text-2m"]),
                 "include_decisions": False,
                 "include_ocr": False,
                 "include_longembed_passkey": True,
                 "datasets": t2m_ds,
                 "manifest_sha256": _sha256_obj(t2m_ds),
+            },
+            "medium-2m": {
+                "description": "Compact ~2-minute full-stack mixed-difficulty gauntlet interleaving Easy, Medium, and Hard items across all 9 packages + CPU/vpack.",
+                "packages": list(GAUNTLET_PROFILE_PACKAGES["medium-2m"]),
+                "include_decisions": True,
+                "include_ocr": True,
+                "difficulty_profile": "mixed_easy_medium_hard",
+                "include_longembed_passkey": True,
+                "datasets": med_ds,
+                "manifest_sha256": _sha256_obj(med_ds),
+            },
+            "ocr-hard-fast": {
+                "description": "Fast 25-page stratified decontaminated OCR hard slice drawn from configs/ocr_hard_slice_v2.json (all 10 strata, all 5 suites).",
+                "packages": list(GAUNTLET_PROFILE_PACKAGES["ocr-hard-fast"]),
+                "include_decisions": False,
+                "include_ocr": True,
+                "ocr_hard_slice_variant": "fast-25p",
+                "puredocbench_track": "real",
+                "include_longembed_passkey": False,
+                "datasets": ocr_hard_fast_ds,
+                "manifest_sha256": _sha256_obj(ocr_hard_fast_ds),
+            },
+            "ocr-hard-full": {
+                "description": "Full 100-page decontaminated OCR hard slice from configs/ocr_hard_slice_v2.json (all 10 strata, all 5 suites, baseline 0.8510 hybrid M5).",
+                "packages": list(GAUNTLET_PROFILE_PACKAGES["ocr-hard-full"]),
+                "include_decisions": False,
+                "include_ocr": True,
+                "ocr_hard_slice_variant": "full-100p",
+                "puredocbench_track": "real",
+                "include_longembed_passkey": False,
+                "datasets": ocr_hard_full_ds,
+                "manifest_sha256": _sha256_obj(ocr_hard_full_ds),
             },
         },
     }

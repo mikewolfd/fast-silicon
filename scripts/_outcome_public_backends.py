@@ -1257,7 +1257,10 @@ _STOCK_HF_REPOS: dict[str, tuple[str, ...]] = {
     ),
     "public-laya": (_STOCK_DECISION_REPOS["public-laya"],),
     "public-kev-0.8b": (_STOCK_DECISION_REPOS["public-kev-0.8b"],),
-    "public-gemma4": ("lmstudio-community/gemma-4-E2B-it-MLX-4bit",),
+    "public-gemma4": (
+        "lmstudio-community/gemma-4-E2B-it-MLX-4bit",
+        "mlx-community/gemma-4-E2B-it-qat-4bit",
+    ),
     "coreai-gemma4": (
         "mikedoise/gemma-4-E2B-it-coreai-4bit-128k-text",
         "mlboydaisuke/gemma-4-E2B-CoreAI",
@@ -1269,6 +1272,10 @@ _STOCK_HF_REPOS: dict[str, tuple[str, ...]] = {
     "public-qwen3.5": (
         "mlx-community/Qwen3.5-4B-OptiQ-4bit",
         "Qwen/Qwen3.5-0.8B",
+    ),
+    "public-qwen4": (
+        "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+        "mlx-community/Qwen4-35B-A3B-oQ3e-mtp",
     ),
     "public-ovis-mlx-vlm": (
         "mlx-community/OvisOCR2-8bit",
@@ -2804,9 +2811,15 @@ def build_public_llm_adapter(
         import mlx.core as mx
         import mlx_vlm
 
-        snap = resolve_hf_snapshot("lmstudio-community/gemma-4-E2B-it-MLX-4bit")
+        snap = (
+            resolve_hf_snapshot("lmstudio-community/gemma-4-E2B-it-MLX-4bit")
+            or resolve_hf_snapshot("mlx-community/gemma-4-E2B-it-qat-4bit")
+        )
         if snap is None:
-            raise FileNotFoundError("Missing cached HF snapshot for lmstudio-community/gemma-4-E2B-it-MLX-4bit")
+            raise FileNotFoundError(
+                "Missing cached HF snapshot for lmstudio-community/gemma-4-E2B-it-MLX-4bit "
+                "(or mlx-community/gemma-4-E2B-it-qat-4bit)"
+            )
         model, processor = mlx_vlm.load(str(snap))
         tok = getattr(processor, "tokenizer", processor)
         # The outcome runner's batch policy (`_outcome_llm_batch`) chooses and caps the batch per category; this adapter
@@ -3005,6 +3018,157 @@ def build_public_llm_adapter(
             return texts, reasons, ids_list, {"completion_tokens": tot_comp, "mask_fallbacks": 0}
 
         return PublicLlmAdapter(default_label="mlx_lm_qwen35_optiq", generate_fn=_gen_qwen35)
+
+    if pkg_name == "public-qwen4":
+        import importlib.util
+        from contextlib import nullcontext
+        import mlx.core as mx
+        import mlx_vlm
+        from mlx_vlm import utils as vlm_utils
+
+        snap_q4 = resolve_hf_snapshot("mlx-community/Qwen4-35B-A3B-oQ4e-mtp")
+        snap = snap_q4 or resolve_hf_snapshot("mlx-community/Qwen4-35B-A3B-oQ3e-mtp")
+        if snap is None:
+            raise FileNotFoundError(
+                "Missing cached HF snapshot for mlx-community/Qwen4-35B-A3B-oQ4e-mtp (or oQ3e-mtp)"
+            )
+        lbl = "mlx_vlm_qwen4_oq4e" if snap_q4 is not None else "mlx_vlm_qwen4_oq3e"
+        ple_tmp = tempfile.TemporaryDirectory(prefix="public_qwen4_ple_")
+
+        original_config = vlm_utils.load_config
+
+        def _q4_config(*c_args: Any, **c_kwargs: Any) -> dict[str, Any]:
+            raw = original_config(*c_args, **c_kwargs)
+            raw.pop("model_file", None)
+            if raw.get("model_type") == "qwen4_moe":
+                raw["model_type"] = "qwen4_exp"
+            if isinstance(raw.get("text_config"), dict) and raw["text_config"].get("model_type") == "qwen4_moe":
+                raw["text_config"]["model_type"] = "qwen4_exp"
+            return raw
+
+        with_ctx: Any = nullcontext()
+        if importlib.util.find_spec("omlx") is not None:
+            from omlx.engine.vlm import _force_qwen4_exp_sanitize_on_load
+            from omlx.patches.mlx_vlm_qwen4_exp_compat import configure_qwen4_exp_runtime
+
+            configure_qwen4_exp_runtime(snap, "ssd_mmap")
+            with_ctx = _force_qwen4_exp_sanitize_on_load(snap)
+            cfg_loader = _q4_config
+        else:
+            from mlx_vlm.models.qwen4_exp.ple_storage import build_quantized_ple_manifest
+
+            ple_manifest = Path(ple_tmp.name) / "ple-store.json"
+            build_quantized_ple_manifest(snap, ple_manifest)
+
+            def cfg_loader(*c_args: Any, **c_kwargs: Any) -> dict[str, Any]:
+                raw = _q4_config(*c_args, **c_kwargs)
+                raw.setdefault("text_config", {})["ple_storage"] = {"manifest": str(ple_manifest)}
+                return raw
+
+        orig_read = vlm_utils._load_safetensors
+        orig_load_weights = vlm_utils.load_model_weights
+
+        def _text_only_weights(path: str | Path) -> dict[str, Any]:
+            return {
+                name: value
+                for name, value in mx.load(path).items()
+                if not any(part in name.split(".") for part in ("vision_tower", "visual"))
+            }
+
+        def _load_text_weights(mdl: Any, *w_args: Any, **w_kwargs: Any) -> Any:
+            mdl.vision_tower = None
+            return orig_load_weights(mdl, *w_args, **w_kwargs)
+
+        vlm_utils.load_config = cfg_loader
+        vlm_utils._load_safetensors = _text_only_weights
+        vlm_utils.load_model_weights = _load_text_weights
+        try:
+            with with_ctx:
+                model = vlm_utils.load_model(snap, lazy=True)
+                mx.eval(model.parameters())
+            processor = vlm_utils.load_processor(snap)
+        except Exception:
+            ple_tmp.cleanup()
+            raise
+        finally:
+            vlm_utils.load_config = original_config
+            vlm_utils._load_safetensors = orig_read
+            vlm_utils.load_model_weights = orig_load_weights
+
+        tok = getattr(processor, "tokenizer", processor)
+        eff_bsz = 1 if (0 < host_mem_gb < 36.0) else min(max(1, int(batch_size)), 4)
+
+        def _gen_qwen4(
+            prompts: list[str],
+            *,
+            system_prompt: str | None = None,
+            per_doc_schemas: list[dict[str, Any] | None] | None = None,
+            max_tokens: int = 256,
+            reasoning_effort: str | None = None,
+            reasoning_budget: int | None = None,
+        ) -> tuple[list[str], list[str], list[list[int]], dict[str, Any]]:
+            del per_doc_schemas, reasoning_effort, reasoning_budget
+            fmts: list[str] = []
+            for p in prompts:
+                msgs = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + [
+                    {"role": "user", "content": p}
+                ]
+                try:
+                    fmts.append(
+                        tok.apply_chat_template(
+                            msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False
+                        )
+                    )
+                except TypeError:
+                    fmts.append(tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True))
+            texts: list[str] = []
+            reasons: list[str] = []
+            ids_list: list[list[int]] = []
+            tot_comp = 0
+            largest = 0
+            for i in range(0, len(fmts), eff_bsz):
+                sub = fmts[i : i + eff_bsz]
+                largest = max(largest, len(sub))
+                if len(sub) > 1 and hasattr(mlx_vlm, "batch_generate"):
+                    rb = mlx_vlm.batch_generate(
+                        model, processor, prompts=sub, max_tokens=int(max_tokens), verbose=False
+                    )
+                    if hasattr(mx, "synchronize"):
+                        mx.synchronize()
+                    sub_txts = list(getattr(rb, "texts", []) or [])
+                else:
+                    sub_txts = []
+                    for sp in sub:
+                        res = mlx_vlm.generate(
+                            model, processor, sp, max_tokens=int(max_tokens), temp=0.0, verbose=False
+                        )
+                        if hasattr(mx, "synchronize"):
+                            mx.synchronize()
+                        sub_txts.append(str(getattr(res, "text", "") or ""))
+                        if 0 < host_mem_gb < 36.0 and hasattr(mx, "clear_cache"):
+                            mx.clear_cache()
+                for tx in sub_txts:
+                    tids = list(tok.encode(tx, add_special_tokens=False))
+                    texts.append(tx)
+                    ids_list.append(tids)
+                    tot_comp += len(tids)
+                    reasons.append("length" if len(tids) >= int(max_tokens) - 1 else "stop")
+            return texts, reasons, ids_list, {
+                "completion_tokens": tot_comp,
+                "mask_fallbacks": 0,
+                "batch_size": eff_bsz,
+                "largest_batch_used": largest,
+            }
+
+        def _close_qwen4() -> float | None:
+            try:
+                if hasattr(mx, "clear_cache"):
+                    mx.clear_cache()
+            finally:
+                ple_tmp.cleanup()
+            return None
+
+        return PublicLlmAdapter(default_label=lbl, generate_fn=_gen_qwen4, close_fn=_close_qwen4)
 
     if pkg_name == "coreai-qwen3.5-4b":
         q_backend = CoreAiQwen35Backend(coreai_python=coreai_python, coreai_variant=coreai_variant)

@@ -127,6 +127,7 @@ from fast_shared.outcome_eval import (
     load_vrdu,
     partition_banking77_clusters,
     resolve_cache_dir,
+    STOCK_MLX_FOR_FAST_PACKAGE,
     stage_tier_datasets,
     stage_us_gov_ocr,
     stratified_sha256_sample,)
@@ -166,6 +167,7 @@ PUBLIC_BASELINE_SPECS: tuple[OutcomePackageSpec, ...] = (
     OutcomePackageSpec("public-kev-0.8b", 2, "FAST_DECISION_MODELS_HOME", "Stock mlx-lm Kev-0.8B 8-bit (Cat 2)"),
     OutcomePackageSpec("public-gemma4", 4, "FAST_GEMMA4_HOME", "Stock mlx-vlm Gemma-4 E2B 4-bit (Cat 3+4)"),
     OutcomePackageSpec("public-qwen3.5", 4, "FAST_QWEN3_HOME", "Stock mlx-lm Qwen3.5-4B OptiQ 4-bit (Cat 3+4)"),
+    OutcomePackageSpec("public-qwen4", 4, "FAST_QWEN4_HOME", "Stock mlx-vlm Qwen4-35B-A3B oQ4e-mtp (Cat 3+4)"),
     OutcomePackageSpec("public-gpt-oss", 4, "FAST_GPT_OSS_HOME", "Stock mlx-lm GPT-OSS-20B MXFP4 (Cat 3+4)"),
     OutcomePackageSpec("coreai-qwen3.5-4b", 4, "FAST_QWEN3_HOME", "Apple CoreAI Qwen3.5-4B 4bit/fp4_fp8 (Cat 3+4)"),
     OutcomePackageSpec("coreai-gemma4", 4, "FAST_GEMMA4_HOME", "Apple CoreAI Gemma-4 E2B QAT (Cat 3+4)"),
@@ -237,6 +239,7 @@ PUBLIC_FOR_FAST_PACKAGE: dict[str, tuple[str, ...]] = {
     "fast-decision-models": ("public-laya", "coreai-laya", "public-kev-0.8b", "coreml-laya", "coreml-kev-0.8b"),
     "fast-gemma4": ("public-gemma4", "coreai-gemma4"),
     "fast-qwen3": ("public-qwen3.5", "coreai-qwen3.5-4b"),
+    "fast-qwen4": ("public-qwen4",),
     "fast-gpt-oss": ("public-gpt-oss",),
     "fast-ocr": ("public-ovis-mlx-vlm", "public-apple-vision", "public-pypdfium2"),
     "fast-gemma4-vision": ("public-ovis-mlx-vlm", "public-apple-vision"),
@@ -259,6 +262,7 @@ _CANONICAL_HOME_PKG: dict[str, str] = {
     "coreml-kev-0.8b": "fast-decision-models",
     "public-gemma4": "fast-gemma4",
     "public-qwen3.5": "fast-qwen3",
+    "public-qwen4": "fast-qwen4",
     "public-gpt-oss": "fast-gpt-oss",
     "coreai-qwen3.5-4b": "fast-qwen3",
     "coreai-gemma4": "fast-gemma4",
@@ -2253,6 +2257,8 @@ def _outcome_llm_batch(pkg_name: str, category: int, host_mem_gb: float, request
         batch = 16 if under_36 else 32
     elif pkg_name == "fast-qwen4":
         batch = 8
+    elif pkg_name == "public-qwen4":
+        batch = 1 if under_36 else 4
     elif pkg_name in ("fast-gpt-oss", "public-gpt-oss"):
         batch = 8 if under_36 else 16
     else:
@@ -3025,7 +3031,7 @@ def _run_llm_worker(
         )
         ltok = eng.tokenizer.llguidance_tokenizer()
         eff_label = config_label or f"gpt_oss_{eff_mode}"
-    elif pkg_name in ("public-gemma4", "public-qwen3.5", "public-gpt-oss", "coreai-qwen3.5-4b", "coreai-gemma4"):
+    elif pkg_name in ("public-gemma4", "public-qwen3.5", "public-qwen4", "public-gpt-oss", "coreai-qwen3.5-4b", "coreai-gemma4"):
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from _outcome_public_backends import build_public_llm_adapter
 
@@ -3918,9 +3924,18 @@ def _run_cat5_worker(
     guard_tripped = False
 
     suites = _resolve_cat5_suites(pkg_name, extra)
+    raw_ocr_suites = str(getattr(extra, "ocr_suites", "default") or "default").strip().lower()
+    if gauntlet_datasets is not None and raw_ocr_suites == "default" and (
+        pkg_name in ("fast-ocr", "fast-gemma4-vision") or pkg_name in OCR_FAMILY_PACKAGES
+    ):
+        gauntlet_c5 = [
+            s for s in ("olmocr_bench", "fintabnet_otsl", "omnidocbench_en", "us_gov_ocr", "puredocbench_en")
+            if s in gauntlet_datasets
+        ]
+        if gauntlet_c5:
+            suites = gauntlet_c5
     if not suites:
         return []
-    raw_ocr_suites = str(getattr(extra, "ocr_suites", "default") or "default").strip().lower()
     optional_on_all = raw_ocr_suites == "all"
 
     eff_tier_c5 = "tier1" if gauntlet_datasets is not None else tier
@@ -3976,10 +3991,6 @@ def _run_cat5_worker(
                 cache_dir=cache_dir,
                 local_files_only=local_files_only,
             )
-    if gauntlet_datasets is not None:
-        for skey in list(loaded.keys()):
-            if skey in gauntlet_datasets:
-                loaded[skey] = filter_list_by_gauntlet(loaded[skey], skey, gauntlet_datasets)
     if "doclaynet_gov" in suites:
         try:
             dl_items = load_doclaynet_gov(
@@ -4018,9 +4029,17 @@ def _run_cat5_worker(
             print(f"[fast-silicon] skipping optional puredocbench_legal_gov: {exc}", file=sys.stderr)
     if "puredocbench_en" in suites:
         try:
+            pdb_track = str(getattr(extra, "puredocbench_track", "clean") or "clean")
+            if (
+                gauntlet_datasets is not None
+                and "puredocbench_en" in gauntlet_datasets
+                and pdb_track == "clean"
+                and gauntlet_datasets["puredocbench_en"].get("puredocbench_track")
+            ):
+                pdb_track = str(gauntlet_datasets["puredocbench_en"]["puredocbench_track"])
             loaded["puredocbench_en"] = load_puredocbench_en(
-                track=str(getattr(extra, "puredocbench_track", "clean") or "clean"),
-                max_items=gov_cap if smoke else max_items,
+                track=pdb_track,
+                max_items=None if gauntlet_datasets is not None else (gov_cap if smoke else max_items),
                 en_root=getattr(extra, "puredocbench_en_root", None),
                 images_root=getattr(extra, "puredocbench_images_root", None),
                 cache_dir=cache_dir,
@@ -4041,6 +4060,10 @@ def _run_cat5_worker(
             if not optional_on_all:
                 raise
             print(f"[fast-silicon] skipping optional us_gov_ocr: {exc}", file=sys.stderr)
+    if gauntlet_datasets is not None:
+        for skey in list(loaded.keys()):
+            if skey in gauntlet_datasets:
+                loaded[skey] = filter_list_by_gauntlet(loaded[skey], skey, gauntlet_datasets)
     if not loaded:
         return []
 
@@ -6191,6 +6214,7 @@ def compute_public_comparisons(
         ("fast-gemma4", None, "coreai-gemma4"),
         ("fast-qwen3", None, "public-qwen3.5"),
         ("fast-qwen3", None, "coreai-qwen3.5-4b"),
+        ("fast-qwen4", None, "public-qwen4"),
         ("fast-gpt-oss", None, "public-gpt-oss"),
         ("fast-ocr", None, "public-ovis-mlx-vlm"),
         ("fast-ocr", None, "public-apple-vision"),
@@ -6318,6 +6342,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
             for s in PUBLIC_BASELINE_SPECS:
                 if s.name not in pkg_names:
                     pkg_names.append(s.name)
+        elif tok_p == "stock-mlx":
+            saw_group_token = True
+            for fast_s in PACKAGE_SPECS:
+                for pub_name in STOCK_MLX_FOR_FAST_PACKAGE.get(fast_s.name, ()):
+                    if pub_name not in pkg_names:
+                        pkg_names.append(pub_name)
         elif tok_p == "coreml":
             saw_group_token = True
             for s in COREML_BASELINE_SPECS:
@@ -6350,11 +6380,20 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 if pub_p not in expanded:
                     expanded.append(pub_p)
         pkg_names = expanded
+    elif getattr(args, "include_stock_mlx_baselines", False):
+        expanded = []
+        for pn in pkg_names:
+            if pn not in expanded:
+                expanded.append(pn)
+            for pub_p in STOCK_MLX_FOR_FAST_PACKAGE.get(pn, ()):
+                if pub_p not in expanded:
+                    expanded.append(pub_p)
+        pkg_names = expanded
 
     if args.skip_gpt_oss or (0 < host_mem < 23.0 and saw_group_token):
         pkg_names = [p for p in pkg_names if p not in ("fast-gpt-oss", "public-gpt-oss")]
     if 0 < host_mem < 23.0 and saw_group_token:
-        pkg_names = [p for p in pkg_names if p != "fast-qwen4"]
+        pkg_names = [p for p in pkg_names if p not in ("fast-qwen4", "public-qwen4")]
 
     abba_arms = [parse_abba_arm(x) for x in (args.abba_compare or [])]
     opt_lock_path = getattr(args, "lock_path", None)
@@ -6570,7 +6609,7 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument(
         "--packages",
         default="all",
-        help="Comma-separated package names or groups (all, public, coreml, ocr-families, vision)",
+        help="Comma-separated package names or groups (all, public, stock-mlx, coreml, ocr-families, vision)",
     )
     rn.add_argument("--abba-compare", nargs="+", default=None, help="Two 'label:flags' arms for interleaved ABBA")
     rn.add_argument("--abba-rounds", type=int, default=2, help="Interleaved ABBA rounds when --abba-compare is set")
@@ -6584,6 +6623,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also run matching public MLX, Apple Core AI and community Core ML baselines",
     )
+    rn.add_argument(
+        "--include-stock-mlx-baselines",
+        action="store_true",
+        help="Also run ONLY the fastest stock MLX-optimized non-harness HF baselines (no CoreAI/CoreML/CPU)",
+    )
     rn.add_argument("--public-python", default=None, help="Python executable for stock MLX baseline workers")
     rn.add_argument("--coreai-python", default=None, help="Python executable for Apple CoreAI (macOS 27.2+) workers")
     rn.add_argument("--pplx-mlx-path", default=None, help="Optional repo path for public pplx-context-mlx")
@@ -6592,9 +6636,9 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("--max-items", type=int, default=None, help="Optional per-sub-benchmark item cap")
     rn.add_argument(
         "--slice",
-        choices=("default", "hardest", "standard", "text-2m"),
+        choices=("default", "hardest", "standard", "text-2m", "medium-2m", "ocr-hard-fast", "ocr-hard-full"),
         default="default",
-        help="Optional pinned hardest-gauntlet slice (hardest/standard or ultra-fast text-2m)",
+        help="Optional pinned gauntlet slice (hardest/standard, text-2m, medium-2m, ocr-hard-fast, ocr-hard-full)",
     )
     rn.add_argument(
         "--gauntlet-manifest",
@@ -6652,7 +6696,7 @@ def build_parser() -> argparse.ArgumentParser:
     wk.add_argument("--cache-dir", default=None)
     wk.add_argument("--local-files-only", action="store_true")
     wk.add_argument("--max-items", type=int, default=None)
-    wk.add_argument("--slice", choices=("default", "hardest", "standard", "text-2m"), default="default")
+    wk.add_argument("--slice", choices=("default", "hardest", "standard", "text-2m", "medium-2m", "ocr-hard-fast", "ocr-hard-full"), default="default")
     wk.add_argument("--gauntlet-manifest", default=None)
     wk.add_argument("--smoke", action="store_true")
     wk.add_argument("--include-unconstrained-baseline", action="store_true")
