@@ -121,7 +121,7 @@ class GenerationItem:
     text: str
     token_ids: list[int]
     finish_reason: str
-    telemetry: list[list[float]] | None = None
+    telemetry: list[dict[str, float]] | list[list[float]] | None = None
     message: dict | None = None
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -133,6 +133,23 @@ class GenerationItem:
     thinking_tokens: int = 0
     answer_tokens: int = 0
     protocol_tokens: int = 0
+
+
+def _stats_to_telemetry_dict(
+    raw_stats: Sequence[float],
+    *,
+    was_masked: bool = False,
+) -> dict[str, float]:
+    """Normalize Qwen4's 4-float `[lse_all, h_pre, top2_margin, lse_valid]` row to `ExtractConf` dict."""
+    out: dict[str, float] = {
+        "lse_all": float(raw_stats[0]),
+        "h_pre": float(raw_stats[1]),
+        "top2_margin": float(raw_stats[2]),
+        "lse_valid": float(raw_stats[3]),
+    }
+    if was_masked:
+        out["mask_fallback"] = 1.0
+    return out
 
 
 def _parse_schema_dict(schema: Any) -> dict[str, Any] | None:
@@ -926,13 +943,14 @@ class FastQwen4Engine:
         loop_abort=True,
         scored_logits=None,
         scored_argmax=None,
+        scored_stats=None,
     ):
         row = hidden.reshape(-1)
         logits = None if scored_logits is None else scored_logits.reshape(-1)
         stats = None
         allowed = (
             helper.active_valid_mask(matcher)
-            if helper is not None and telemetry
+            if helper is not None and telemetry and scored_stats is None
             else None
         )
         mask = mx.array(allowed) if allowed is not None else None
@@ -940,12 +958,20 @@ class FastQwen4Engine:
         precomputed_argmax = None
         if logits is not None:
             if telemetry:
-                idx, summary = _logit_tile(logits, 0, True, mask)
-                stats = mx.stack(
-                    (summary[2], summary[3], summary[0] - summary[1], summary[4])
-                )
-                stats = mx.where(idx < 0, mx.full_like(stats, mx.nan), stats)
-                mx.async_eval(idx, stats)
+                if scored_stats is not None:
+                    if scored_argmax is not None:
+                        precomputed_argmax = int(scored_argmax)
+                    elif temperature == 0:
+                        best_idx = mx.argmax(logits).astype(mx.int32)
+                        idx = mx.where(mx.any(mx.isnan(logits)), -1, best_idx)
+                        mx.async_eval(idx)
+                else:
+                    idx, summary = _logit_tile(logits, 0, True, mask)
+                    stats = mx.stack(
+                        (summary[2], summary[3], summary[0] - summary[1], summary[4])
+                    )
+                    stats = mx.where(idx < 0, mx.full_like(stats, mx.nan), stats)
+                    mx.async_eval(idx, stats)
             elif temperature == 0:
                 if scored_argmax is not None:
                     precomputed_argmax = int(scored_argmax)
@@ -1006,6 +1032,7 @@ class FastQwen4Engine:
             )
         else:
             work = None
+        was_masked = False
         if helper is not None:
             # A masked greedy winner may expose a repeated *allowed* token.
             def adjusted_logits():
@@ -1053,7 +1080,7 @@ class FastQwen4Engine:
                 out[in_bounds] = scored
                 return out
 
-            picked, _ = helper.pick_valid_token(
+            picked, was_masked = helper.pick_valid_token(
                 matcher,
                 adjusted_logits,
                 argmax,
@@ -1093,7 +1120,17 @@ class FastQwen4Engine:
                     top_p=top_p,
                     rng=rng,
                 )
-        return int(picked), None if stats is None else stats.tolist()
+        raw_stats = (
+            scored_stats
+            if scored_stats is not None
+            else (None if stats is None else stats.tolist())
+        )
+        step_tel = (
+            _stats_to_telemetry_dict(raw_stats, was_masked=bool(was_masked))
+            if raw_stats is not None
+            else None
+        )
+        return int(picked), step_tel
 
     def generate(
         self,
@@ -1275,7 +1312,7 @@ class FastQwen4Engine:
                     if matcher is not None:
                         matcher.consume_token(picked)
                     output.append(picked)
-                    if stats is not None:
+                    if stats is not None and step is not None:
                         stats.append(step)
                     if loop_abort and _is_repeat_abort(output, matcher, self.tokenizer):
                         reason = "loop"
@@ -1464,7 +1501,7 @@ class FastQwen4Engine:
                 if matcher is not None:
                     matcher.consume_token(picked)
                 output.append(picked)
-                if stats is not None:
+                if stats is not None and step is not None:
                     stats.append(step)
                 if loop_abort and _is_repeat_abort(output, matcher, self.tokenizer):
                     reason = "loop"

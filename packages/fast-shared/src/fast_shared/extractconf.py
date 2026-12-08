@@ -11,11 +11,14 @@ combined `logistic_isotonic` fitting (`ExtractConfCalibrator`).
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
+from json.decoder import scanstring as _json_scanstring
 import math
 from pathlib import Path
+import re
 from typing import Any, Literal
 
 import numpy as np
@@ -109,8 +112,32 @@ class ExtractionTelemetry:
         }
 
 
+_ISFINITE = math.isfinite
+
+
+def _finite_number(val: Any) -> float | None:
+    t = type(val)
+    if t is float:
+        return val if _ISFINITE(val) else None
+    if t is int:
+        return float(val)
+    if val is None or t is bool:
+        return None
+    if isinstance(val, (int, float, np.number)) and not isinstance(val, bool):
+        f = float(val)
+        return f if _ISFINITE(f) else None
+    return None
+
+
 def _aggregate_step_telemetry(steps_seq: Sequence[Any]) -> dict[str, Any] | None:
-    """Collapse per-step telemetry dicts (`list[dict]`) into the canonical dict shape."""
+    """Collapse per-step telemetry dicts (`list[dict]`) or compact Qwen4 rows (`list[list[float]]`).
+
+    Accepts:
+      - Canonical / Gemma-4 / Qwen-4 / Qwen-3 step dicts (`h_pre`/`entropy`, `top2_margin`/`margin`,
+        `lse_all`/`lse` + `lse_valid`, `neg_log_z_valid`/`neg_log_z`/`log_valid_mass`,
+        `mask_fallback`/`was_masked`).
+      - Compact Qwen-4 4- or 5-element numeric rows `[lse_all, h_pre, top2_margin, lse_valid(, mask_fallback)]`.
+    """
     if not steps_seq:
         return None
     h_pre: list[float] = []
@@ -119,40 +146,95 @@ def _aggregate_step_telemetry(steps_seq: Sequence[Any]) -> dict[str, Any] | None
     lse_valid: list[float] = []
     nlz: list[float] = []
     fb_cnt = 0
+    saw_fb_key = False
     valid_steps = 0
     for step in steps_seq:
-        if not isinstance(step, Mapping):
-            continue
-        valid_steps += 1
-        h_val = step.get("h_pre")
-        if isinstance(h_val, (int, float, np.number)) and not isinstance(h_val, bool):
-            hf = float(h_val)
-            if math.isfinite(hf):
-                h_pre.append(hf)
-        m_val = step.get("top2_margin")
-        if isinstance(m_val, (int, float, np.number)) and not isinstance(m_val, bool):
-            mf = float(m_val)
-            if math.isfinite(mf):
-                top2_margin.append(mf)
-        la_val = step.get("lse_all")
-        lv_val = step.get("lse_valid")
-        la_ok = isinstance(la_val, (int, float, np.number)) and not isinstance(la_val, bool) and math.isfinite(float(la_val))
-        lv_ok = isinstance(lv_val, (int, float, np.number)) and not isinstance(lv_val, bool) and math.isfinite(float(lv_val))
-        if la_ok and lv_ok:
-            laf = float(la_val)
-            lvf = float(lv_val)
-            lse_all.append(laf)
-            lse_valid.append(lvf)
-            nlz.append(max(0.0, laf - lvf))
-        else:
-            nz_val = step.get("neg_log_z_valid", step.get("neg_log_z"))
-            if isinstance(nz_val, (int, float, np.number)) and not isinstance(nz_val, bool):
-                nzf = float(nz_val)
-                if math.isfinite(nzf):
-                    nlz.append(max(0.0, nzf))
-        if step.get("mask_fallback") or step.get("was_masked"):
-            fb_cnt += 1
-    if valid_steps == 0:
+        if isinstance(step, Mapping):
+            step_has_metric = False
+            h_f = _finite_number(step.get("h_pre"))
+            if h_f is None:
+                h_f = _finite_number(step.get("entropy"))
+            if h_f is not None:
+                h_pre.append(h_f)
+                step_has_metric = True
+
+            m_f = _finite_number(step.get("top2_margin"))
+            if m_f is None:
+                m_f = _finite_number(step.get("margin"))
+            if m_f is not None:
+                top2_margin.append(m_f)
+                step_has_metric = True
+
+            la_f = _finite_number(step.get("lse_all"))
+            if la_f is None:
+                la_f = _finite_number(step.get("lse"))
+            lv_f = _finite_number(step.get("lse_valid"))
+            if la_f is not None and lv_f is not None:
+                lse_all.append(la_f)
+                lse_valid.append(lv_f)
+                nlz.append(max(0.0, la_f - lv_f))
+                step_has_metric = True
+            else:
+                nz_f = _finite_number(step.get("neg_log_z_valid"))
+                if nz_f is None:
+                    nz_f = _finite_number(step.get("neg_log_z"))
+                if nz_f is not None:
+                    nlz.append(max(0.0, nz_f))
+                    step_has_metric = True
+                else:
+                    lvm_f = _finite_number(step.get("log_valid_mass"))
+                    if lvm_f is not None:
+                        nlz.append(max(0.0, -lvm_f))
+                        step_has_metric = True
+
+            has_fb_flag = ("mask_fallback" in step) or ("was_masked" in step)
+            if has_fb_flag:
+                saw_fb_key = True
+                if step.get("mask_fallback") or step.get("was_masked"):
+                    fb_cnt += 1
+            if step_has_metric or has_fb_flag:
+                valid_steps += 1
+        elif (
+            isinstance(step, Sequence)
+            and not isinstance(step, (str, bytes, bytearray))
+            and len(step) >= 4
+        ):
+            # Compact Qwen-4 step tuple/list: [lse_all, h_pre, top2_margin, lse_valid(, mask_fallback)]
+            la_f = _finite_number(step[0])
+            h_f = _finite_number(step[1])
+            m_f = _finite_number(step[2])
+            lv_f = _finite_number(step[3])
+            step_has_metric = False
+            if h_f is not None:
+                h_pre.append(h_f)
+                step_has_metric = True
+            if m_f is not None:
+                top2_margin.append(m_f)
+                step_has_metric = True
+            if la_f is not None and lv_f is not None:
+                lse_all.append(la_f)
+                lse_valid.append(lv_f)
+                nlz.append(max(0.0, la_f - lv_f))
+                step_has_metric = True
+            has_fb_flag = False
+            if len(step) >= 5:
+                fb_raw = step[4]
+                if isinstance(fb_raw, bool):
+                    has_fb_flag = True
+                    saw_fb_key = True
+                    if fb_raw:
+                        fb_cnt += 1
+                else:
+                    fb_f = _finite_number(fb_raw)
+                    if fb_f is not None:
+                        has_fb_flag = True
+                        saw_fb_key = True
+                        if fb_f > 0.0:
+                            fb_cnt += 1
+            if step_has_metric or has_fb_flag:
+                valid_steps += 1
+
+    if valid_steps == 0 or not (h_pre or top2_margin or nlz or saw_fb_key):
         return None
     out: dict[str, Any] = {
         "h_pre": h_pre,
@@ -190,6 +272,8 @@ def normalize_extraction_telemetry(telemetry: Any) -> tuple[bool, ExtractionTele
         return False, ExtractionTelemetry()
 
     h_seq = _as_finite_floats(telemetry.get("h_pre"))
+    if not h_seq:
+        h_seq = _as_finite_floats(telemetry.get("entropy"))
     mean_h_vals = _as_finite_floats(
         telemetry.get("mean_h_pre", telemetry.get("tel_mean_h_pre"))
     )
@@ -219,6 +303,8 @@ def normalize_extraction_telemetry(telemetry: Any) -> tuple[bool, ExtractionTele
             max_nlz_vals = [nlz_from_z]
 
     margin_seq = _as_finite_floats(telemetry.get("top2_margin"))
+    if not margin_seq:
+        margin_seq = _as_finite_floats(telemetry.get("margin"))
     mean_margin_vals = _as_finite_floats(telemetry.get("mean_top2_margin"))
     min_margin_vals = _as_finite_floats(telemetry.get("min_top2_margin"))
 
@@ -788,6 +874,498 @@ class ExtractConfCalibrator:
         return cls.from_json(Path(path).read_text(encoding="utf-8"))
 
 
+_PRIM_MATCH = re.compile(r'[^\s,{}\[\]":]+').match
+_WS_SET = frozenset(" \t\n\r")
+
+
+def _scan_string_fallback(s: str, quote_pos: int, n: int) -> tuple[int, bool]:
+    """Fallback unescaped-quote scanner when `_json_scanstring` encounters truncated/malformed escapes."""
+    pos = quote_pos + 1
+    while pos < n:
+        q = s.find('"', pos)
+        if q < 0:
+            return n, False
+        bs = q - 1
+        while bs > quote_pos and s[bs] == "\\":
+            bs -= 1
+        if ((q - 1 - bs) & 1) == 0:
+            return q + 1, True
+        pos = q + 1
+    return n, False
+
+
+def _scan_balanced_container_end(s: str, start: int, n: int) -> tuple[int, bool]:
+    """Scan a balanced `{...}` or `[...]` span using C `scanstring` for strings."""
+    open_ch = s[start]
+    close_ch = "}" if open_ch == "{" else "]"
+    depth = 1
+    idx = start + 1
+    sc = _json_scanstring
+    while idx < n and depth > 0:
+        ch = s[idx]
+        if ch == '"':
+            try:
+                _, idx = sc(s, idx + 1, False)
+            except Exception:
+                idx, closed = _scan_string_fallback(s, idx, n)
+                if not closed:
+                    return n, False
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return idx + 1, True
+        idx += 1
+    return n, False
+
+
+def locate_json_value_spans(
+    raw_text: str,
+    *,
+    include_nested: bool = True,
+    include_containers: bool = False,
+    max_depth: int = 64,
+) -> dict[str, tuple[int, int]]:
+    """Locate exact `(start_char, end_char)` spans for JSON values in a single pure-CPU pass (`~0.02 ms/doc`).
+
+    Handles nested objects (`a.b.c`), arrays (`items[0].name`, `[0]`), escaped strings, numbers,
+    booleans, nulls, empty containers, and partial/malformed/truncated JSON gracefully without
+    raising. Excludes JSON syntax tokens and keys; trims outer quotes on non-empty string values
+    while retaining `(start, end)` on empty strings `""`.
+    """
+    if not isinstance(raw_text, str) or not raw_text:
+        return {}
+    s = raw_text
+    n = len(s)
+    ws = _WS_SET
+    sc = _json_scanstring
+    prim = _PRIM_MATCH
+
+    idx = 0
+    while idx < n and s[idx] in ws:
+        idx += 1
+    if idx >= n:
+        return {}
+    c0 = s[idx]
+    if c0 == "{":
+        # [kind, path_prefix, start_pos, child_count]
+        stack: list[list[Any]] = [["obj", "", idx, 0]]
+    elif c0 == "[":
+        stack = [["arr", "", idx, 0]]
+    else:
+        return {}
+    idx += 1
+
+    spans: dict[str, tuple[int, int]] = {}
+    eff_max_depth = max(1, int(max_depth))
+    aborted = False
+
+    while stack:
+        while idx < n and s[idx] in ws:
+            idx += 1
+        if idx >= n:
+            aborted = True
+            break
+        fr = stack[-1]
+        ch = s[idx]
+        if fr[0] == "obj":
+            if ch == "}":
+                idx += 1
+                stack.pop()
+                prefix = fr[1]
+                if prefix and (include_containers or fr[3] == 0):
+                    spans[prefix] = (fr[2], idx)
+                continue
+            if ch == ",":
+                idx += 1
+                continue
+            if ch != '"':
+                aborted = True
+                break
+            try:
+                key_s, idx = sc(s, idx + 1, False)
+            except Exception:
+                key_end, closed = _scan_string_fallback(s, idx, n)
+                if not closed:
+                    aborted = True
+                    break
+                key_s = s[idx + 1 : key_end - 1]
+                idx = key_end
+            while idx < n and s[idx] in ws:
+                idx += 1
+            if idx >= n or s[idx] != ":":
+                aborted = True
+                break
+            idx += 1
+            while idx < n and s[idx] in ws:
+                idx += 1
+            if idx >= n:
+                aborted = True
+                break
+            prefix = fr[1]
+            cpath = f"{prefix}.{key_s}" if prefix else key_s
+            fr[3] += 1
+        else:
+            if ch == "]":
+                idx += 1
+                stack.pop()
+                prefix = fr[1]
+                if prefix and (include_containers or fr[3] == 0):
+                    spans[prefix] = (fr[2], idx)
+                continue
+            if ch == ",":
+                idx += 1
+                continue
+            cpath = f"{fr[1]}[{fr[3]}]"
+            fr[3] += 1
+
+        vch = s[idx]
+        if vch == '"':
+            vs = idx
+            try:
+                _, ve = sc(s, vs + 1, False)
+                spans[cpath] = (vs + 1, ve - 1) if (ve - vs > 2) else (vs, ve)
+                idx = ve
+            except Exception:
+                ve, closed = _scan_string_fallback(s, vs, n)
+                if closed:
+                    spans[cpath] = (vs + 1, ve - 1) if (ve - vs > 2) else (vs, ve)
+                    idx = ve
+                else:
+                    spans[cpath] = (vs + 1, n) if (n - vs > 1) else (vs, n)
+                    idx = n
+                    aborted = True
+                    break
+        elif vch == "{" or vch == "[":
+            if include_nested and len(stack) < eff_max_depth:
+                stack.append(["obj" if vch == "{" else "arr", cpath, idx, 0])
+                idx += 1
+            else:
+                ve, closed = _scan_balanced_container_end(s, idx, n)
+                spans[cpath] = (idx, ve)
+                idx = ve
+                if not closed:
+                    aborted = True
+                    break
+        else:
+            pm = prim(s, idx)
+            if pm is None:
+                aborted = True
+                break
+            ve = pm.end()
+            spans[cpath] = (idx, ve)
+            idx = ve
+
+    if aborted and stack:
+        end_pos = min(n, idx)
+        for fr in reversed(stack):
+            prefix = fr[1]
+            if prefix and (include_containers or fr[3] == 0) and prefix not in spans:
+                if end_pos > fr[2]:
+                    spans[prefix] = (fr[2], end_pos)
+
+    return spans
+
+
+def _min_sliding_window_mean(values: Sequence[float], window: int) -> float:
+    n = len(values)
+    if n == 0:
+        return _NEUTRAL_MARGIN
+    w = max(1, min(int(window), n))
+    cur = sum(values[:w])
+    best = cur
+    for i in range(w, n):
+        cur += values[i] - values[i - w]
+        if cur < best:
+            best = cur
+    return float(best / float(w))
+
+
+def _extract_step_margin_and_entropy_arrays(
+    telemetry: Any,
+) -> tuple[list[float | None], list[float | None]]:
+    """Extract per-step `(top2_margins, h_pres)` aligned 1:1 with decode steps (`None` for missing/NaN)."""
+    if telemetry is None:
+        return [], []
+    if isinstance(telemetry, Mapping):
+        m_raw = telemetry.get("top2_margin", telemetry.get("margin"))
+        h_raw = telemetry.get("h_pre", telemetry.get("entropy"))
+        margins = [
+            _finite_number(x)
+            for x in (m_raw if isinstance(m_raw, Sequence) and not isinstance(m_raw, (str, bytes)) else ())
+        ]
+        entropies = [
+            _finite_number(x)
+            for x in (h_raw if isinstance(h_raw, Sequence) and not isinstance(h_raw, (str, bytes)) else ())
+        ]
+        return margins, entropies
+    if isinstance(telemetry, Sequence) and not isinstance(telemetry, (str, bytes, bytearray)):
+        margins_out: list[float | None] = []
+        h_out: list[float | None] = []
+        for step in telemetry:
+            if step is None:
+                margins_out.append(None)
+                h_out.append(None)
+            elif isinstance(step, Mapping):
+                mf = _finite_number(step.get("top2_margin"))
+                if mf is None:
+                    mf = _finite_number(step.get("margin"))
+                hf = _finite_number(step.get("h_pre"))
+                if hf is None:
+                    hf = _finite_number(step.get("entropy"))
+                margins_out.append(mf)
+                h_out.append(hf)
+            elif (
+                isinstance(step, Sequence)
+                and not isinstance(step, (str, bytes, bytearray))
+                and len(step) >= 4
+            ):
+                margins_out.append(_finite_number(step[2]))
+                h_out.append(_finite_number(step[1]))
+            else:
+                margins_out.append(None)
+                h_out.append(None)
+        return margins_out, h_out
+    return [], []
+
+
+def _offsets_from_token_texts(token_texts: Sequence[str]) -> list[tuple[int, int]]:
+    offsets: list[tuple[int, int]] = []
+    pos = 0
+    for piece in token_texts:
+        s = str(piece)
+        end = pos + len(s)
+        offsets.append((pos, end))
+        pos = end
+    return offsets
+
+
+@dataclass(frozen=True, slots=True)
+class FieldValueSpanConfidence:
+    """Localized token-margin & entropy summary for one semantic JSON leaf value."""
+
+    path: str
+    char_span: tuple[int, int]
+    n_tokens: int
+    mean_margin: float
+    min_margin: float
+    min_window_margin: float
+    first_tok_margin: float
+    mean_h_pre: float = 0.0
+    max_h_pre: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "char_span": [int(self.char_span[0]), int(self.char_span[1])],
+            "n_tokens": int(self.n_tokens),
+            "mean_margin": round(float(self.mean_margin), 6),
+            "min_margin": round(float(self.min_margin), 6),
+            "min_window_margin": round(float(self.min_window_margin), 6),
+            "first_tok_margin": round(float(self.first_tok_margin), 6),
+            "mean_h_pre": round(float(self.mean_h_pre), 6),
+            "max_h_pre": round(float(self.max_h_pre), 6),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class JsonValueSpanConfidenceSummary:
+    """Value-span localized confidence across semantic JSON values (syntax/keys excluded)."""
+
+    has_value_spans: bool
+    n_fields: int
+    n_value_tokens: int
+    val_min_window_margin: float
+    val_min_field_margin: float
+    val_min_first_tok_margin: float
+    val_mean_margin: float
+    val_min_tok_margin: float
+    worst_field_path: str | None
+    window_size: int = 4
+    fields: dict[str, FieldValueSpanConfidence] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "has_value_spans": bool(self.has_value_spans),
+            "n_fields": int(self.n_fields),
+            "n_value_tokens": int(self.n_value_tokens),
+            "val_min_window_margin": round(float(self.val_min_window_margin), 6),
+            "val_min_field_margin": round(float(self.val_min_field_margin), 6),
+            "val_min_first_tok_margin": round(float(self.val_min_first_tok_margin), 6),
+            "val_mean_margin": round(float(self.val_mean_margin), 6),
+            "val_min_tok_margin": round(float(self.val_min_tok_margin), 6),
+            "worst_field_path": self.worst_field_path,
+            "window_size": int(self.window_size),
+            "fields": {k: v.to_dict() for k, v in self.fields.items()},
+        }
+
+
+def compute_json_value_span_confidence(
+    raw_text: str,
+    *,
+    token_offsets: Sequence[tuple[int, int]] | None = None,
+    token_texts: Sequence[str] | None = None,
+    telemetry: Any = None,
+    top2_margins: Sequence[float | None] | None = None,
+    h_pre: Sequence[float | None] | None = None,
+    window_size: int = 4,
+    include_nested: bool = True,
+    tracked_paths: Sequence[str] | None = None,
+) -> JsonValueSpanConfidenceSummary:
+    """Score semantic JSON leaf values with localized sliding windows (`<= 0.05 ms/doc` pure CPU).
+
+    Emits:
+      - `val_min_window_margin`: minimum intra-value sliding-window mean margin across value spans
+      - `val_min_field_margin`: minimum per-field mean margin across value spans
+      - `val_min_first_tok_margin`: minimum first-token margin across value spans
+      - `worst_field_path`: exact dotted/indexed path (`a.b[0].c`) of the lowest-margin value span
+    """
+    eff_w = max(1, int(window_size))
+    empty = JsonValueSpanConfidenceSummary(
+        has_value_spans=False,
+        n_fields=0,
+        n_value_tokens=0,
+        val_min_window_margin=_NEUTRAL_MARGIN,
+        val_min_field_margin=_NEUTRAL_MARGIN,
+        val_min_first_tok_margin=_NEUTRAL_MARGIN,
+        val_mean_margin=_NEUTRAL_MARGIN,
+        val_min_tok_margin=_NEUTRAL_MARGIN,
+        worst_field_path=None,
+        window_size=eff_w,
+        fields={},
+    )
+    if not isinstance(raw_text, str) or not raw_text:
+        return empty
+
+    if token_offsets is not None:
+        raw_offsets = token_offsets
+    elif token_texts is not None:
+        raw_offsets = _offsets_from_token_texts(token_texts)
+    else:
+        return empty
+    n_tok = len(raw_offsets)
+    if n_tok == 0:
+        return empty
+
+    tel_margins: list[float | None]
+    tel_h: list[float | None]
+    if top2_margins is not None:
+        _fn = _finite_number
+        tel_margins = [x if (type(x) is float and _ISFINITE(x)) else _fn(x) for x in top2_margins]
+        tel_h = (
+            [x if (type(x) is float and _ISFINITE(x)) else _fn(x) for x in h_pre]
+            if h_pre is not None
+            else []
+        )
+    else:
+        tel_margins, tel_h = _extract_step_margin_and_entropy_arrays(telemetry)
+        if h_pre is not None:
+            _fn = _finite_number
+            tel_h = [x if (type(x) is float and _ISFINITE(x)) else _fn(x) for x in h_pre]
+
+    if not tel_margins:
+        return empty
+
+    n_usable = min(n_tok, len(tel_margins))
+    spans = locate_json_value_spans(
+        raw_text,
+        include_nested=include_nested,
+        include_containers=(tracked_paths is not None),
+    )
+    if not spans:
+        return empty
+
+    target_paths = list(spans.keys()) if tracked_paths is None else [str(p) for p in tracked_paths]
+    tok_starts: list[int] = [0] * n_usable
+    tok_ends: list[int] = [0] * n_usable
+    is_monotonic = True
+    prev_s = -1
+    prev_e = -1
+    for i in range(n_usable):
+        s_i, e_i = raw_offsets[i]
+        tok_starts[i] = s_i
+        tok_ends[i] = e_i
+        if s_i < prev_s or e_i < prev_e:
+            is_monotonic = False
+        prev_s = s_i
+        prev_e = e_i
+
+    field_map: dict[str, FieldValueSpanConfidence] = {}
+    all_val_margins: list[float] = []
+    has_h = len(tel_h) >= n_usable
+
+    for path in target_paths:
+        span = spans.get(path)
+        if span is None:
+            continue
+        s_ch, e_ch = span
+        if is_monotonic:
+            lo = bisect_right(tok_ends, s_ch)
+            hi = bisect_left(tok_starts, e_ch)
+            idxs = [i for i in range(lo, hi) if tok_ends[i] > s_ch and tok_starts[i] < e_ch]
+            if not idxs:
+                lo_b = bisect_left(tok_ends, s_ch)
+                hi_b = bisect_right(tok_starts, e_ch)
+                idxs = [i for i in range(lo_b, hi_b) if tok_ends[i] >= s_ch and tok_starts[i] <= e_ch]
+        else:
+            idxs = [i for i in range(n_usable) if tok_ends[i] > s_ch and tok_starts[i] < e_ch]
+            if not idxs:
+                idxs = [i for i in range(n_usable) if tok_ends[i] >= s_ch and tok_starts[i] <= e_ch]
+
+        ms: list[float] = []
+        hs: list[float] = []
+        for i in idxs:
+            mf = tel_margins[i]
+            if mf is not None:
+                m_clamped = max(0.0, mf)
+                ms.append(m_clamped)
+                if has_h and tel_h[i] is not None:
+                    hs.append(max(0.0, tel_h[i]))  # type: ignore[arg-type]
+        if not ms:
+            continue
+        all_val_margins.extend(ms)
+        mean_m = sum(ms) / float(len(ms))
+        min_m = min(ms)
+        min_wm = _min_sliding_window_mean(ms, eff_w)
+        first_m = ms[0]
+        mean_h = (sum(hs) / float(len(hs))) if hs else 0.0
+        max_h = max(hs) if hs else 0.0
+        field_map[path] = FieldValueSpanConfidence(
+            path=path,
+            char_span=(s_ch, e_ch),
+            n_tokens=len(ms),
+            mean_margin=mean_m,
+            min_margin=min_m,
+            min_window_margin=min_wm,
+            first_tok_margin=first_m,
+            mean_h_pre=mean_h,
+            max_h_pre=max_h,
+        )
+
+    if not field_map:
+        return empty
+
+    worst = min(
+        field_map.values(),
+        key=lambda f: (f.min_window_margin, f.mean_margin, f.first_tok_margin, f.path),
+    )
+    return JsonValueSpanConfidenceSummary(
+        has_value_spans=True,
+        n_fields=len(field_map),
+        n_value_tokens=len(all_val_margins),
+        val_min_window_margin=min(f.min_window_margin for f in field_map.values()),
+        val_min_field_margin=min(f.mean_margin for f in field_map.values()),
+        val_min_first_tok_margin=min(f.first_tok_margin for f in field_map.values()),
+        val_mean_margin=sum(all_val_margins) / float(len(all_val_margins)),
+        val_min_tok_margin=min(f.min_margin for f in field_map.values()),
+        worst_field_path=worst.path,
+        window_size=eff_w,
+        fields=field_map,
+    )
+
+
 def compute_extractconf_risk(
     *,
     parsed: Any = None,
@@ -831,9 +1409,13 @@ __all__ = [
     "EXTRACTCONF_FEATURE_NAMES",
     "ExtractConfCalibrator",
     "ExtractionTelemetry",
+    "FieldValueSpanConfidence",
+    "JsonValueSpanConfidenceSummary",
     "VALID_CALIBRATION_METHODS",
     "compute_extractconf_risk",
+    "compute_json_value_span_confidence",
     "extract_extractconf_features",
+    "locate_json_value_spans",
     "normalize_extraction_telemetry",
     "parse_json_schema_dict",
 ]

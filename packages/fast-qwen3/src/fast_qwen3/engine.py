@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import gc
 import json
+import math
 from pathlib import Path
 import threading
 import time
@@ -15,6 +16,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from fast_shared.argmax import gpu_argmax_conf, stats_to_logprob_margin
 from fast_shared.grammar import (
     GrammarHelper,
     apply_loop_breaker_penalties_1d,
@@ -112,21 +114,148 @@ def split_lcp_ids(prompt_ids_list: Sequence[Sequence[int]], *, min_lcp: int = 32
     return list(first[:lcp]), [list(x[lcp:]) for x in prompt_ids_list]
 
 
-def _compute_step_telemetry(logits_1d: np.ndarray, chosen_idx: int) -> dict[str, float]:
-    arr = logits_1d.astype(np.float64)
-    mx_v = float(np.max(arr))
-    shifted = arr - mx_v
-    exp_v = np.exp(shifted)
-    z = float(np.sum(exp_v))
-    probs = exp_v / max(z, 1e-30)
-    p_tok = float(probs[chosen_idx]) if 0 <= chosen_idx < len(probs) else 0.0
-    nz = probs[probs > 1e-12]
-    entropy = float(-np.sum(nz * np.log(nz)))
-    return {
-        "logprob": float(np.log(max(p_tok, 1e-30))),
-        "prob": p_tok,
-        "entropy": entropy,
+_REAL_MX_ARRAY = mx.array
+
+
+def _gpu_stats_to_step_telemetry(
+    top1_val: float,
+    top2_val: float,
+    lse: float,
+    *,
+    was_masked: bool = False,
+) -> dict[str, float]:
+    """Convert GPU-native `(top1_val, top2_val, lse)` scalars into `ExtractConf`-compatible step telemetry."""
+    t1 = float(top1_val)
+    t2 = float(top2_val)
+    lse_f = float(lse)
+    lp, margin = stats_to_logprob_margin(t1, t2, lse_f)
+    margin = max(0.0, float(margin))
+    p1 = math.exp(max(-60.0, min(0.0, lp)))
+    if math.isfinite(t2) and math.isfinite(lse_f) and t2 > -1e29:
+        lp2 = min(0.0, t2 - lse_f)
+        p2 = min(math.exp(max(-60.0, lp2)), max(0.0, 1.0 - p1))
+    else:
+        p2 = 0.0
+    p_rest = max(0.0, 1.0 - p1 - p2)
+    # Exact 3-bucket Shannon entropy lower bound H(p1, p2, 1-p1-p2) <= H(p)
+    h_lb = 0.0
+    for pk in (p1, p2, p_rest):
+        if pk > 1e-12:
+            h_lb -= pk * math.log(pk)
+    out: dict[str, float] = {
+        "logprob": float(lp),
+        "prob": float(p1),
+        "margin": margin,
+        "top2_margin": margin,
+        "entropy": max(0.0, h_lb),
+        "h_pre": max(0.0, h_lb),
+        "mask_fallback": 1.0 if was_masked else 0.0,
     }
+    if math.isfinite(lse_f):
+        out["lse_all"] = lse_f
+    return out
+
+
+def _compute_step_telemetry(
+    logits_1d: np.ndarray,
+    chosen_idx: int,
+    *,
+    was_masked: bool = False,
+) -> dict[str, float]:
+    """Compute exact pre-mask step telemetry (`ExtractConf` + legacy logprob/prob/entropy keys)."""
+    arr = np.asarray(logits_1d, dtype=np.float64)
+    finite_mask = np.isfinite(arr)
+    if arr.size == 0 or not bool(np.any(finite_mask)):
+        return {
+            "logprob": -60.0,
+            "prob": 0.0,
+            "margin": 0.0,
+            "top2_margin": 0.0,
+            "entropy": 0.0,
+            "h_pre": 0.0,
+            "mask_fallback": 1.0 if was_masked else 0.0,
+        }
+    fin_arr = np.where(finite_mask, arr, -np.inf)
+    mx_v = float(np.max(fin_arr))
+    shifted = np.where(finite_mask, arr - mx_v, -np.inf)
+    exp_v = np.where(finite_mask, np.exp(shifted), 0.0)
+    z = float(np.sum(exp_v))
+    lse_all = float(mx_v + math.log(max(z, 1e-30)))
+    probs = exp_v / max(z, 1e-30)
+    p_tok = (
+        float(probs[chosen_idx])
+        if (0 <= chosen_idx < len(probs) and bool(finite_mask[chosen_idx]))
+        else 0.0
+    )
+    nz = probs[probs > 1e-12]
+    entropy = max(0.0, float(-np.sum(nz * np.log(nz)))) if nz.size > 0 else 0.0
+    if arr.size >= 2:
+        top1_idx = int(np.argmax(fin_arr))
+        top1_val = float(fin_arr[top1_idx])
+        other_max = -np.inf
+        if top1_idx > 0:
+            other_max = max(other_max, float(np.max(fin_arr[:top1_idx])))
+        if top1_idx + 1 < arr.size:
+            other_max = max(other_max, float(np.max(fin_arr[top1_idx + 1 :])))
+        top2_margin = (
+            max(0.0, float(top1_val - other_max)) if math.isfinite(other_max) else 0.0
+        )
+    else:
+        top2_margin = 0.0
+    return {
+        "logprob": float(math.log(max(p_tok, 1e-30))),
+        "prob": p_tok,
+        "margin": top2_margin,
+        "top2_margin": top2_margin,
+        "entropy": entropy,
+        "h_pre": entropy,
+        "lse_all": lse_all,
+        "mask_fallback": 1.0 if was_masked else 0.0,
+    }
+
+
+def _safe_argmax_conf_with_nan_guard(logits_2d: mx.array) -> tuple[mx.array, mx.array]:
+    """Compute `(top1_idx[M], stats[M, 3])` on GPU via `gpu_argmax_conf` with spy-array CPU fallback."""
+    if isinstance(logits_2d, _REAL_MX_ARRAY):
+        return gpu_argmax_conf(logits_2d)
+    arr = np.asarray(logits_2d, dtype=np.float64)
+    rows, vocab_n = int(arr.shape[0]), int(arr.shape[1])
+    idx_np = np.full((rows,), -1, dtype=np.int32)
+    stats_np = np.full((rows, 3), np.nan, dtype=np.float32)
+    for r in range(rows):
+        row = arr[r]
+        if vocab_n == 0 or bool(np.any(np.isnan(row))):
+            continue
+        pos_inf = row == np.inf
+        has_pos_inf = bool(np.any(pos_inf))
+        top1_i = int(np.argmax(row))
+        top1_v = float(row[top1_i])
+        if vocab_n == 1:
+            top2_v = float("-inf")
+        else:
+            other = -np.inf
+            if top1_i > 0:
+                other = max(other, float(np.max(row[:top1_i])))
+            if top1_i + 1 < vocab_n:
+                other = max(other, float(np.max(row[top1_i + 1 :])))
+            top2_v = other
+        if has_pos_inf:
+            lse_v = float("inf")
+        else:
+            fin = np.isfinite(row)
+            if bool(np.any(fin)):
+                mv = float(np.max(row[fin]))
+                lse_v = mv + math.log(float(np.sum(np.exp(row[fin] - mv))))
+            else:
+                lse_v = float("-inf")
+        idx_np[r] = top1_i
+        stats_np[r, 0] = top1_v
+        stats_np[r, 1] = top2_v
+        stats_np[r, 2] = lse_v
+    return (
+        mx.array(idx_np, dtype=mx.int32),
+        mx.array(stats_np, dtype=mx.float32),  # guard: allow-fp32
+    )
 
 
 def _safe_argmax_with_nan_guard(logits_2d: mx.array) -> mx.array:
@@ -759,10 +888,10 @@ class FastQwen3Engine:
         if collect_telemetry:
             old_to_new = self.model.vocab_remap.old_to_new if self.model.vocab_remap is not None else None
             c_idx = int(old_to_new[tok_id]) if old_to_new is not None else int(tok_id)
-            tel = (
-                _compute_step_telemetry(work, c_idx)
-                if 0 <= c_idx < len(work)
-                else {"logprob": 0.0, "prob": 0.0, "entropy": 0.0}
+            tel = _compute_step_telemetry(
+                work,
+                c_idx if 0 <= c_idx < len(work) else -1,
+                was_masked=bool(was_masked),
             )
         return int(tok_id), tel, bool(was_masked)
 
@@ -838,6 +967,28 @@ class FastQwen3Engine:
         mx.eval(h_2d, am_mx)  # guard: allow-eval
         am_list = [int(x) for x in am_mx.tolist()]
         return sl_eff, {r: am_list[pos] for pos, r in enumerate(need_rows)}, {}
+
+    def _project_needed_rows_conf(
+        self,
+        h_2d: mx.array,
+        need_rows: list[int],
+        row_count: int,
+    ) -> tuple[mx.array | None, dict[int, int], dict[int, tuple[float, float, float]]]:
+        """Project active rows and evaluate compact `[M]` argmax + `[M, 3]` `(top1, top2, lse)` on GPU."""
+        if not need_rows:
+            getattr(mx, "async_eval", mx.eval)(h_2d)
+            return None, {}, {}
+        sl_eff = self._project_logits_for_rows(h_2d, need_rows, row_count)
+        am_mx, stats_mx = _safe_argmax_conf_with_nan_guard(sl_eff)
+        mx.eval(h_2d, am_mx, stats_mx)  # guard: allow-eval
+        am_list = [int(x) for x in am_mx.tolist()]
+        st_rows = stats_mx.tolist()
+        greedy_map = {r: am_list[pos] for pos, r in enumerate(need_rows)}
+        stats_map = {
+            r: (float(st_rows[pos][0]), float(st_rows[pos][1]), float(st_rows[pos][2]))
+            for pos, r in enumerate(need_rows)
+        }
+        return sl_eff, greedy_map, stats_map
 
     def _project_needed_rows_topk(
         self,
@@ -918,9 +1069,11 @@ class FastQwen3Engine:
             and len(unconstrained_pos_rows) > 0
         )
         mixed_grammar_topk = bool(use_gpu_topk and len(constrained_pos_rows) > 0)
-        eager_fp32 = bool((float(temperature) > 0.0 and not use_gpu_topk) or collect_telemetry)
+        use_gpu_conf = bool(float(temperature) == 0.0 and collect_telemetry)
+        eager_fp32 = bool(float(temperature) > 0.0 and not use_gpu_topk)
         sl_eff: mx.array | None = None
         greedy_map: dict[int, int] = {}
+        stats_map: dict[int, tuple[float, float, float]] = {}
         logits_map: dict[int, np.ndarray] = {}
         topk_map: dict[int, tuple[np.ndarray, np.ndarray, float]] | None = None
         if mixed_grammar_topk:
@@ -975,6 +1128,12 @@ class FastQwen3Engine:
                 eager_fp32 = True
                 del sl_eff
                 sl_eff = None
+        elif use_gpu_conf:
+            sl_eff, greedy_map, stats_map = self._project_needed_rows_conf(
+                h_2d,
+                need_rows,
+                row_count,
+            )
         else:
             sl_eff, greedy_map, logits_map = self._project_needed_rows(
                 h_2d,
@@ -1051,7 +1210,16 @@ class FastQwen3Engine:
                         is_penalized = bool(pen and cand_tid in pen)
                     if not is_penalized and (m is None or bool(m.validate_tokens([cand_tid]))):
                         picked_tid[r] = cand_tid
-                        picked_tel[r] = None
+                        if use_gpu_conf:
+                            t1, t2, lse_v = stats_map[r]
+                            picked_tel[r] = _gpu_stats_to_step_telemetry(
+                                t1,
+                                t2,
+                                lse_v,
+                                was_masked=False,
+                            )
+                        else:
+                            picked_tel[r] = None
                         continue
                 fb_rows.append((pos, r))
 

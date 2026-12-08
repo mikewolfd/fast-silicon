@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import time
 from typing import Any, Literal
@@ -21,6 +21,7 @@ from fast_shared.prefix_tree import (
     recommended_prefix_budget_bytes,
 )
 
+from ._head import _logit_tile
 from .chat import THINK_C, THINK_O, Qwen4ChatEncoder
 from .engine import (
     FastQwen4Engine,
@@ -60,7 +61,7 @@ class Qwen4B1State:
     top_p: float
     stop_ids: frozenset[int]
     loop_abort: bool
-    telemetry: tuple[tuple[float, ...], ...] | None
+    telemetry: tuple[dict[str, float] | tuple[float, ...], ...] | None
     think_close_id: int | None = None
 
 
@@ -81,7 +82,7 @@ class _SlotState:
     ff_q: deque[int] = field(default_factory=deque)
     pending_input: int | None = None
     last_streams: mx.array | None = None
-    telemetry: list[list[float]] | None = None
+    telemetry: list[dict[str, float]] | list[list[float]] | None = None
     finished: bool = False
     finish_reason: str = "length"
 
@@ -179,7 +180,7 @@ def continue_b1_state(engine: FastQwen4Engine, state: Qwen4B1State) -> Generatio
         rng = state.rng
         stop_ids = state.stop_ids
         telemetry = (
-            [list(row) for row in state.telemetry]
+            [dict(row) if isinstance(row, Mapping) else list(row) for row in state.telemetry]
             if state.telemetry is not None
             else None
         )
@@ -512,7 +513,10 @@ class FastQwen4RollingEngine:
             stop_ids=slot.stop_ids,
             loop_abort=run.loop_abort,
             telemetry=(
-                tuple(tuple(row) for row in slot.telemetry)
+                tuple(
+                    dict(row) if isinstance(row, Mapping) else tuple(row)
+                    for row in slot.telemetry
+                )
                 if slot.telemetry is not None
                 else None
             ),
@@ -1212,7 +1216,39 @@ class FastQwen4RollingEngine:
                     stats["head_calls"] += 1
                     stats["sampled_tokens"] += m_samp
                     batch_argmax_host: list[int] | None = None
-                    if temperature == 0 and not collect_telemetry:
+                    batch_stats_host: list[list[float]] | None = None
+                    if collect_telemetry:
+                        tile_idxs = []
+                        tile_stats = []
+                        for r, slot in enumerate(sample_slots):
+                            allowed = (
+                                slot.helper.active_valid_mask(slot.matcher)
+                                if slot.helper is not None
+                                else None
+                            )
+                            mask = mx.array(allowed) if allowed is not None else None
+                            idx_r, summary_r = _logit_tile(
+                                batch_logits[r], 0, True, mask
+                            )
+                            st_r = mx.stack(
+                                (
+                                    summary_r[2],
+                                    summary_r[3],
+                                    summary_r[0] - summary_r[1],
+                                    summary_r[4],
+                                )
+                            )
+                            st_r = mx.where(
+                                idx_r < 0, mx.full_like(st_r, mx.nan), st_r
+                            )
+                            tile_idxs.append(idx_r)
+                            tile_stats.append(st_r)
+                        idx_all = mx.stack(tile_idxs)
+                        stats_all = mx.stack(tile_stats)
+                        mx.eval(idx_all, stats_all)  # guard: allow-eval
+                        batch_argmax_host = [int(v) for v in idx_all.tolist()]
+                        batch_stats_host = stats_all.tolist()
+                    elif temperature == 0:
                         batch_argmax_mx = mx.where(
                             mx.any(mx.isnan(batch_logits), axis=-1),
                             -1,
@@ -1236,6 +1272,11 @@ class FastQwen4RollingEngine:
                                 None
                                 if batch_argmax_host is None
                                 else batch_argmax_host[r]
+                            ),
+                            scored_stats=(
+                                None
+                                if batch_stats_host is None
+                                else batch_stats_host[r]
                             ),
                         )
                         self._apply_sampled_token(
@@ -1337,7 +1378,7 @@ class FastQwen4RollingEngine:
         self,
         slot: _SlotState,
         picked: int,
-        step_tel: list[float] | None,
+        step_tel: dict[str, float] | list[float] | None,
         *,
         loop_abort: bool,
     ) -> None:

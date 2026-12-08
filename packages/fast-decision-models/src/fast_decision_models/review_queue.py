@@ -26,6 +26,7 @@ from fast_shared.extractconf import (
     ExtractConfCalibrator,
     compute_extractconf_risk,
     extract_extractconf_features,
+    locate_json_value_spans,
     parse_json_schema_dict,
 )
 
@@ -495,54 +496,18 @@ class ReviewQueueBatchSummary:
         }
 
 
-def locate_json_field_value_spans(raw_text: str) -> dict[str, tuple[int, int]]:
-    """Return exact `(start_char, end_char)` spans for every top-level JSON field value."""
-    if not isinstance(raw_text, str) or not raw_text:
-        return {}
-    spans: dict[str, tuple[int, int]] = {}
-    dec = json.JSONDecoder()
-    n = len(raw_text)
-    idx = 0
-    while idx < n and raw_text[idx].isspace():
-        idx += 1
-    if idx >= n or raw_text[idx] != "{":
-        return spans
-    idx += 1
-    while idx < n:
-        while idx < n and raw_text[idx].isspace():
-            idx += 1
-        if idx >= n or raw_text[idx] == "}":
-            break
-        if raw_text[idx] == ",":
-            idx += 1
-            continue
-        try:
-            key, idx = dec.raw_decode(raw_text, idx)
-        except json.JSONDecodeError:
-            break
-        while idx < n and raw_text[idx].isspace():
-            idx += 1
-        if idx >= n or raw_text[idx] != ":":
-            break
-        idx += 1
-        while idx < n and raw_text[idx].isspace():
-            idx += 1
-        if idx >= n:
-            break
-        val_start = idx
-        try:
-            _val, val_end = dec.raw_decode(raw_text, idx)
-        except json.JSONDecodeError:
-            break
-        eff_start, eff_end = val_start, val_end
-        if eff_end - eff_start >= 2 and raw_text[eff_start] == '"' and raw_text[eff_end - 1] == '"':
-            eff_start += 1
-            eff_end -= 1
-            if eff_start == eff_end:
-                eff_start, eff_end = val_start, val_end
-        spans[str(key)] = (eff_start, eff_end)
-        idx = val_end
-    return spans
+def locate_json_field_value_spans(
+    raw_text: str,
+    *,
+    include_nested: bool = True,
+    include_containers: bool = True,
+) -> dict[str, tuple[int, int]]:
+    """Return exact `(start_char, end_char)` spans for JSON field values (top-level + nested paths)."""
+    return locate_json_value_spans(
+        raw_text,
+        include_nested=include_nested,
+        include_containers=include_containers,
+    )
 
 
 def _summarize_token_slice(
