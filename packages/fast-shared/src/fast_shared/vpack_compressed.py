@@ -43,6 +43,14 @@ from typing import Any, Literal
 
 import numpy as np
 
+from .cpu_kernels import (
+    gw1b_4bq_score_dense_fast,
+    gw1b_4bq_topk_dense_fast,
+    pack_pq4d_c16_fastscan_blocks,
+    pq4d_c16_score_dense_fastscan,
+    pq4d_c16_score_maxsim_fastscan,
+    pq4d_c16_topk_dense_fastscan,
+)
 from .retrieval_index import (
     EMB2_Q512_QR_VECTOR_SPACE,
     VALID_VECTOR_SPACES,
@@ -5868,6 +5876,7 @@ class CompressedVPackIndex:
     _r1_f32: np.ndarray = field(init=False, repr=False)
     _r2_f32: np.ndarray = field(init=False, repr=False)
     _mlx_cache: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
+    _pq4d_fastscan_blocks: np.ndarray | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.codec = validate_v3_codec(self.codec)
@@ -5937,9 +5946,16 @@ class CompressedVPackIndex:
             return 1.0
         return float(fp32_b) / float(self.nbytes)
 
+    def _get_pq4d_fastscan_blocks(self) -> np.ndarray:
+        """Lazily transpose `[N, D/32] uint32` on-disk codes into `[ceil(N/32), D/8, 32]` (<1 ms for 100K×1024D)."""
+        if self._pq4d_fastscan_blocks is None:
+            self._pq4d_fastscan_blocks = pack_pq4d_c16_fastscan_blocks(self.codes_u32)
+        return self._pq4d_fastscan_blocks
+
     def release_views(self) -> None:
         """Drop all buffer references (used before closing backing `mmap` handles)."""
         self._mlx_cache.clear()
+        self._pq4d_fastscan_blocks = None
         self.mu_f32 = None  # type: ignore[assignment]
         self.codes_u32 = None  # type: ignore[assignment]
         self.norms_f16 = None
@@ -6235,6 +6251,7 @@ class CompressedVPackIndex:
         use_metal: bool | None = None,
         query_bits: int = 4,
         query_vector_space: str | None = None,
+        fastscan: bool = False,
     ) -> np.ndarray:
         """Compute Stage-1 compressed Dense similarity scores `[Q, N]` (`[N]` if 1D query).
 
@@ -6272,16 +6289,26 @@ class CompressedVPackIndex:
             assert self.norms_f16 is not None
             if query_bits == 4:
                 q_planes, q_delta = quantize_query_4bit_planes_cpu(q_rot)
-                out = gw1b_4bq_score_dense_cpu(
+                out = gw1b_4bq_score_dense_fast(
                     q_planes, q_delta, q_const, self.codes_u32, self.norms_f16, self.dim
                 )
             else:
                 out = gw1b_score_dense_cpu(q_bits, q_norm, q_const, self.codes_u32, self.norms_f16, self.dim)
         elif self.codec == "pq4d_c16":
             assert self.codebook_f32 is not None
-            out = pq4d_c16_score_dense_cpu(
-                q_rot, q_const, self.codebook_f32, self.codes_u32, self.scale_bias_f16
-            )
+            if fastscan:
+                out = pq4d_c16_score_dense_fastscan(
+                    q_rot,
+                    q_const,
+                    self.codebook_f32,
+                    self._get_pq4d_fastscan_blocks(),
+                    self.scale_bias_f16,
+                    num_vectors=self.num_vectors,
+                )
+            else:
+                out = pq4d_c16_score_dense_cpu(
+                    q_rot, q_const, self.codebook_f32, self.codes_u32, self.scale_bias_f16
+                )
         elif self.codec == "l5_r4":
             assert self.scale_bias_f16 is not None
             out = l5_r4_score_dense_cpu(
@@ -6303,6 +6330,8 @@ class CompressedVPackIndex:
         doc_offsets: np.ndarray | Sequence[int] | None = None,
         use_metal: bool | None = None,
         query_vector_space: str | None = None,
+        fastscan: bool = False,
+        fastscan_polish_top_r: int = 64,
     ) -> np.ndarray:
         """Compute Stage-1 compressed `MaxSim` document scores.
 
@@ -6387,6 +6416,24 @@ class CompressedVPackIndex:
 
         # CPU fallback (covers all 4 codecs including `e8_2b` & `l5_r4`; match Metal `gw1b_maxsim_score_metal` 1bQ)
         out = np.empty((n_q, n_docs), dtype=np.float32)
+        if fastscan and self.codec == "pq4d_c16":
+            assert self.codebook_f32 is not None
+            packed = self._get_pq4d_fastscan_blocks()
+            for qi in range(n_q):
+                q_rot, _, _, q_const = prepare_queries_cpu(
+                    q_normed[qi], self.mu_f32, self._r1_f32, self._r2_f32
+                )
+                out[qi] = pq4d_c16_score_maxsim_fastscan(
+                    q_rot,
+                    q_const,
+                    self.codebook_f32,
+                    packed,
+                    offs,
+                    self.scale_bias_f16,
+                    raw_codes=self.codes_u32,
+                    polish_top_r=int(fastscan_polish_top_r),
+                )
+            return out[0] if was_2d else out
         for qi in range(n_q):
             tok_scores = self.score_dense(
                 q_normed[qi],
@@ -6468,6 +6515,42 @@ class CompressedVPackIndex:
                 out_sc[qi, :eff_k] = cand_sc[qi, order]
             return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
+        if self.codec == "pq4d_c16" or (self.codec == "gw1b_fwht" and query_bits == 4):
+            q_rot, _, _, q_const = prepare_queries_cpu(q2, self.mu_f32, self._r1_f32, self._r2_f32)
+            stage1_k = eff_r if rr_store is not None else eff_k
+            if self.codec == "pq4d_c16":
+                assert self.codebook_f32 is not None
+                cand_ids_all, cand_sc_all = pq4d_c16_topk_dense_fastscan(
+                    q_rot,
+                    q_const,
+                    self.codebook_f32,
+                    self._get_pq4d_fastscan_blocks(),
+                    self.scale_bias_f16,
+                    num_vectors=n_vecs,
+                    k=stage1_k,
+                    raw_codes=self.codes_u32,
+                )
+            else:
+                assert self.norms_f16 is not None
+                q_planes, q_delta = quantize_query_4bit_planes_cpu(q_rot)
+                cand_ids_all, cand_sc_all = gw1b_4bq_topk_dense_fast(
+                    q_planes, q_delta, q_const, self.codes_u32, self.norms_f16, self.dim, k=stage1_k
+                )
+            out_idx = np.full((q_n, k), -1, dtype=np.int32)
+            out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
+            if rr_store is None:
+                out_idx[:, :eff_k] = cand_ids_all[:, :eff_k]
+                out_sc[:, :eff_k] = cand_sc_all[:, :eff_k]
+                return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
+            for qi in range(q_n):
+                cids = cand_ids_all[qi, :eff_r]
+                q_f16 = q2[qi].astype(np.float16).astype(np.float32)
+                cand_sc = (rr_store[cids].astype(np.float32) @ q_f16).astype(np.float32)
+                order = np.lexsort((cids, -cand_sc))[:eff_k]
+                out_idx[qi, :eff_k] = cids[order]
+                out_sc[qi, :eff_k] = cand_sc[order]
+            return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
+
         stage1 = self.score_dense(
             q2,
             use_metal=use_metal,
@@ -6546,6 +6629,8 @@ class CompressedVPackIndex:
             doc_offsets=offs,
             use_metal=use_metal,
             query_vector_space=query_vector_space,
+            fastscan=(self.codec == "pq4d_c16"),
+            fastscan_polish_top_r=max(64, eff_r),
         )
         out_idx = np.full((n_q, k), -1, dtype=np.int32)
         out_sc = np.full((n_q, k), -1e30, dtype=np.float32)

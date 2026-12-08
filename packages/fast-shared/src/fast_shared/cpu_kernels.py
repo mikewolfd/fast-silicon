@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import math
 import os
 from pathlib import Path
 import platform
@@ -21,7 +22,12 @@ import shutil
 import subprocess
 import tempfile
 import threading
-from typing import Any, Literal, Mapping
+from typing import TYPE_CHECKING, Any, Literal, Mapping
+
+if TYPE_CHECKING:
+    import numpy as np
+
+NF4_DEFAULT_RHT_SEED: int = 2026
 
 CpuBackendMode = Literal["auto", "neon_i8mm", "neon", "avx512", "avx2", "portable_cpp", "numpy"]
 VALID_CPU_BACKEND_MODES: frozenset[str] = frozenset(
@@ -319,6 +325,12 @@ _RETRIEVAL_CPP_SOURCE = r"""
 
 #ifndef FS_ENABLE_AVX2
 #define FS_ENABLE_AVX2 0
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define FS_NOINLINE __attribute__((noinline))
+#else
+#define FS_NOINLINE
 #endif
 
 namespace {
@@ -905,6 +917,1767 @@ static inline int find_hist_cutoff(const int* hist_counts, int hist_len, int tar
     rem_eq = 0;
     return hist_len - 1;
 }
+
+static constexpr double FS_PI = 3.14159265358979323846;
+
+static inline uint16_t f32_to_fp16_bits(float v) {
+#if defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__)
+    _Float16 f = static_cast<_Float16>(v);
+    uint16_t h = 0;
+    std::memcpy(&h, &f, sizeof(h));
+    return h;
+#else
+    uint32_t x = 0;
+    std::memcpy(&x, &v, sizeof(x));
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant = (mant | 0x00800000u) >> (1 - exp);
+        return static_cast<uint16_t>(sign | ((mant + 0x00001000u) >> 13));
+    }
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x00001000u) >> 13));
+#endif
+}
+
+struct FlatTopK {
+    ScoreId* data;
+    int size;
+    int cap;
+    float thresh;
+
+    inline void init(ScoreId* ptr, int k) {
+        data = ptr;
+        size = 0;
+        cap = k;
+        thresh = -1e30f;
+    }
+
+    inline void push(float score, int32_t id) {
+        if (cap <= 0) return;
+        if (size < cap) {
+            data[size++] = ScoreId{score, id};
+            std::push_heap(data, data + size, HitWorseFirst{});
+            if (size == cap) thresh = data[0].score;
+        } else if (is_better_hit(score, id, data[0].score, data[0].id)) {
+            std::pop_heap(data, data + size, HitWorseFirst{});
+            data[size - 1] = ScoreId{score, id};
+            std::push_heap(data, data + size, HitWorseFirst{});
+            thresh = data[0].score;
+        }
+    }
+};
+
+static inline void topk_finalize_buf(
+    ScoreId* buf, int n_items, int eff_k, int top_k, int32_t* out_idx, float* out_sc
+) {
+    const int n_fill = std::min(eff_k, n_items);
+    if (n_items > n_fill) {
+        std::nth_element(buf, buf + n_fill, buf + n_items, [](const ScoreId& a, const ScoreId& b) {
+            return is_better_hit(a.score, a.id, b.score, b.id);
+        });
+    }
+    std::sort(buf, buf + n_fill, [](const ScoreId& a, const ScoreId& b) {
+        return is_better_hit(a.score, a.id, b.score, b.id);
+    });
+    for (int k = 0; k < n_fill; ++k) { out_idx[k] = buf[k].id; out_sc[k] = buf[k].score; }
+    for (int k = n_fill; k < top_k; ++k) { out_idx[k] = -1; out_sc[k] = -1e30f; }
+}
+
+// ============================================================================
+// Fast Deterministic 2-Pass Block-64/32 Orthogonal RHT (SplitMix64 signs)
+// ============================================================================
+
+static inline uint64_t splitmix64_step(uint64_t& x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    uint64_t z = x;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static inline int resolve_rht_block_size(int D) {
+    if (D >= 64 && (D % 64) == 0) return 64;
+    if (D >= 32 && (D % 32) == 0) return 32;
+    return 1;
+}
+
+static void make_rht_signs(int D, uint64_t seed, float* r1, float* r2) {
+    uint64_t st = seed ^ (static_cast<uint64_t>(D) * 0x517CC1B727220A95ULL);
+    for (int i = 0; i < D; ++i) r1[i] = (splitmix64_step(st) & 1ULL) ? 1.0f : -1.0f;
+    for (int i = 0; i < D; ++i) r2[i] = (splitmix64_step(st) & 1ULL) ? 1.0f : -1.0f;
+}
+
+static inline void fwht_inplace_block(float* __restrict__ a, int blk) {
+    for (int step = 1; step < blk; step <<= 1) {
+        const int jump = step << 1;
+        for (int i = 0; i < blk; i += jump) {
+            int j = 0;
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+            if (step >= 4) {
+                for (; j + 4 <= step; j += 4) {
+                    float32x4_t u = vld1q_f32(a + i + j);
+                    float32x4_t v = vld1q_f32(a + i + step + j);
+                    vst1q_f32(a + i + j, vaddq_f32(u, v));
+                    vst1q_f32(a + i + step + j, vsubq_f32(u, v));
+                }
+            }
+#endif
+            for (; j < step; ++j) {
+                float u = a[i + j], v = a[i + step + j];
+                a[i + j] = u + v;
+                a[i + step + j] = u - v;
+            }
+        }
+    }
+    const float inv_s = (blk == 64) ? 0.125f : static_cast<float>(1.0 / std::sqrt(static_cast<double>(blk)));
+    int k = 0;
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+    float32x4_t vs = vdupq_n_f32(inv_s);
+    for (; k + 4 <= blk; k += 4) vst1q_f32(a + k, vmulq_f32(vld1q_f32(a + k), vs));
+#endif
+    for (; k < blk; ++k) a[k] *= inv_s;
+}
+
+static void rht_forward_row(
+    const float* __restrict__ src, const float* __restrict__ r1, const float* __restrict__ r2,
+    int D, int blk, float* __restrict__ tmp, float* __restrict__ dst
+) {
+    if (blk <= 1) { if (src != dst) std::memcpy(dst, src, static_cast<size_t>(D) * sizeof(float)); return; }
+    const int n_blk = D / blk;
+    for (int i = 0; i < D; ++i) tmp[i] = src[i] * r1[i];
+    for (int b = 0; b < n_blk; ++b) fwht_inplace_block(tmp + b * blk, blk);
+    for (int b = 0; b < n_blk; ++b)
+        for (int j = 0; j < blk; ++j) {
+            const int dst_idx = j * n_blk + b;
+            dst[dst_idx] = tmp[b * blk + j] * r2[dst_idx];
+        }
+    for (int b = 0; b < n_blk; ++b) fwht_inplace_block(dst + b * blk, blk);
+}
+
+static void rht_inverse_row(
+    const float* __restrict__ src, const float* __restrict__ r1, const float* __restrict__ r2,
+    int D, int blk, float* __restrict__ tmp, float* __restrict__ dst
+) {
+    if (blk <= 1) { if (src != dst) std::memcpy(dst, src, static_cast<size_t>(D) * sizeof(float)); return; }
+    const int n_blk = D / blk;
+    std::memcpy(tmp, src, static_cast<size_t>(D) * sizeof(float));
+    for (int b = 0; b < n_blk; ++b) fwht_inplace_block(tmp + b * blk, blk);
+    for (int i = 0; i < D; ++i) tmp[i] *= r2[i];
+    for (int b = 0; b < n_blk; ++b)
+        for (int j = 0; j < blk; ++j) dst[b * blk + j] = tmp[j * n_blk + b];
+    for (int b = 0; b < n_blk; ++b) fwht_inplace_block(dst + b * blk, blk);
+    for (int i = 0; i < D; ++i) dst[i] *= r1[i];
+}
+
+// ============================================================================
+// PHASE 1A: Zero-Spill FS_NOINLINE pq4d_c16 FastScan Inner Kernels
+// ============================================================================
+
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+static FS_NOINLINE void neon_transpose_16x16_u8(
+    const uint8_t* __restrict__ src, size_t src_stride, uint8_t* __restrict__ dst, size_t dst_stride
+) {
+    uint8x16_t r[16];
+    for (int i = 0; i < 16; ++i) r[i] = vld1q_u8(src + static_cast<size_t>(i) * src_stride);
+    uint8x16_t t0[16];
+    for (int i = 0; i < 8; ++i) {
+        t0[2 * i + 0] = vtrn1q_u8(r[2 * i], r[2 * i + 1]);
+        t0[2 * i + 1] = vtrn2q_u8(r[2 * i], r[2 * i + 1]);
+    }
+    uint16x8_t t1[16];
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 2; ++j) {
+            uint16x8_t a = vreinterpretq_u16_u8(t0[4 * i + j]);
+            uint16x8_t b = vreinterpretq_u16_u8(t0[4 * i + 2 + j]);
+            t1[4 * i + j] = vtrn1q_u16(a, b);
+            t1[4 * i + 2 + j] = vtrn2q_u16(a, b);
+        }
+    uint32x4_t t2[16];
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 4; ++j) {
+            uint32x4_t a = vreinterpretq_u32_u16(t1[8 * i + j]);
+            uint32x4_t b = vreinterpretq_u32_u16(t1[8 * i + 4 + j]);
+            t2[8 * i + j] = vtrn1q_u32(a, b);
+            t2[8 * i + 4 + j] = vtrn2q_u32(a, b);
+        }
+    for (int j = 0; j < 8; ++j) {
+        uint64x2_t a = vreinterpretq_u64_u32(t2[j]);
+        uint64x2_t b = vreinterpretq_u64_u32(t2[8 + j]);
+        vst1q_u8(dst + static_cast<size_t>(j) * dst_stride, vreinterpretq_u8_u64(vtrn1q_u64(a, b)));
+        vst1q_u8(dst + static_cast<size_t>(8 + j) * dst_stride, vreinterpretq_u8_u64(vtrn2q_u64(a, b)));
+    }
+}
+
+// 32 docs x 4 queries, LUT-6bit (2-step u8 unroll, 4*63=252 <= 255), ZERO register spills!
+static FS_NOINLINE void pq4d_blk32_4q_lut6_2u_kernel(
+    const uint8_t* __restrict__ blk,
+    const uint8_t* __restrict__ l0, const uint8_t* __restrict__ l1,
+    const uint8_t* __restrict__ l2, const uint8_t* __restrict__ l3,
+    int n_bytes, uint16_t* __restrict__ out4x32
+) {
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    uint16x8_t q0_0=vdupq_n_u16(0), q0_1=vdupq_n_u16(0), q0_2=vdupq_n_u16(0), q0_3=vdupq_n_u16(0);
+    uint16x8_t q1_0=vdupq_n_u16(0), q1_1=vdupq_n_u16(0), q1_2=vdupq_n_u16(0), q1_3=vdupq_n_u16(0);
+    uint16x8_t q2_0=vdupq_n_u16(0), q2_1=vdupq_n_u16(0), q2_2=vdupq_n_u16(0), q2_3=vdupq_n_u16(0);
+    uint16x8_t q3_0=vdupq_n_u16(0), q3_1=vdupq_n_u16(0), q3_2=vdupq_n_u16(0), q3_3=vdupq_n_u16(0);
+    int m = 0;
+    for (; m + 2 <= n_bytes; m += 2) {
+        const size_t o0 = static_cast<size_t>(m) * 32, o1 = static_cast<size_t>(m + 1) * 32;
+        uint8x16_t c00 = vld1q_u8(blk + o0), c01 = vld1q_u8(blk + o0 + 16);
+        uint8x16_t lo00 = vandq_u8(c00, m0f), hi00 = vshrq_n_u8(c00, 4);
+        uint8x16_t lo01 = vandq_u8(c01, m0f), hi01 = vshrq_n_u8(c01, 4);
+        uint8x16_t c10 = vld1q_u8(blk + o1), c11 = vld1q_u8(blk + o1 + 16);
+        uint8x16_t lo10 = vandq_u8(c10, m0f), hi10 = vshrq_n_u8(c10, 4);
+        uint8x16_t lo11 = vandq_u8(c11, m0f), hi11 = vshrq_n_u8(c11, 4);
+        auto st2 = [&](const uint8_t* lq, uint16x8_t& a0, uint16x8_t& a1, uint16x8_t& a2, uint16x8_t& a3) {
+            uint8x16_t ll0 = vld1q_u8(lq + o0), lh0 = vld1q_u8(lq + o0 + 16);
+            uint8x16_t s0 = vaddq_u8(vqtbl1q_u8(ll0, lo00), vqtbl1q_u8(lh0, hi00));
+            uint8x16_t s1 = vaddq_u8(vqtbl1q_u8(ll0, lo01), vqtbl1q_u8(lh0, hi01));
+            uint8x16_t ll1 = vld1q_u8(lq + o1), lh1 = vld1q_u8(lq + o1 + 16);
+            s0 = vaddq_u8(s0, vaddq_u8(vqtbl1q_u8(ll1, lo10), vqtbl1q_u8(lh1, hi10)));
+            s1 = vaddq_u8(s1, vaddq_u8(vqtbl1q_u8(ll1, lo11), vqtbl1q_u8(lh1, hi11)));
+            a0 = vaddw_u8(a0, vget_low_u8(s0)); a1 = vaddw_high_u8(a1, s0);
+            a2 = vaddw_u8(a2, vget_low_u8(s1)); a3 = vaddw_high_u8(a3, s1);
+        };
+        st2(l0, q0_0, q0_1, q0_2, q0_3); st2(l1, q1_0, q1_1, q1_2, q1_3);
+        st2(l2, q2_0, q2_1, q2_2, q2_3); st2(l3, q3_0, q3_1, q3_2, q3_3);
+    }
+    if (m < n_bytes) {
+        const size_t o0 = static_cast<size_t>(m) * 32;
+        uint8x16_t c0 = vld1q_u8(blk + o0), c1 = vld1q_u8(blk + o0 + 16);
+        uint8x16_t lo0 = vandq_u8(c0, m0f), hi0 = vshrq_n_u8(c0, 4);
+        uint8x16_t lo1 = vandq_u8(c1, m0f), hi1 = vshrq_n_u8(c1, 4);
+        auto st1 = [&](const uint8_t* lq, uint16x8_t& a0, uint16x8_t& a1, uint16x8_t& a2, uint16x8_t& a3) {
+            uint8x16_t ll = vld1q_u8(lq + o0), lh = vld1q_u8(lq + o0 + 16);
+            uint8x16_t s0 = vaddq_u8(vqtbl1q_u8(ll, lo0), vqtbl1q_u8(lh, hi0));
+            uint8x16_t s1 = vaddq_u8(vqtbl1q_u8(ll, lo1), vqtbl1q_u8(lh, hi1));
+            a0 = vaddw_u8(a0, vget_low_u8(s0)); a1 = vaddw_high_u8(a1, s0);
+            a2 = vaddw_u8(a2, vget_low_u8(s1)); a3 = vaddw_high_u8(a3, s1);
+        };
+        st1(l0, q0_0, q0_1, q0_2, q0_3); st1(l1, q1_0, q1_1, q1_2, q1_3);
+        st1(l2, q2_0, q2_1, q2_2, q2_3); st1(l3, q3_0, q3_1, q3_2, q3_3);
+    }
+    vst1q_u16(out4x32+0, q0_0);  vst1q_u16(out4x32+8, q0_1);  vst1q_u16(out4x32+16, q0_2);  vst1q_u16(out4x32+24, q0_3);
+    vst1q_u16(out4x32+32, q1_0); vst1q_u16(out4x32+40, q1_1); vst1q_u16(out4x32+48, q1_2);  vst1q_u16(out4x32+56, q1_3);
+    vst1q_u16(out4x32+64, q2_0); vst1q_u16(out4x32+72, q2_1); vst1q_u16(out4x32+80, q2_2);  vst1q_u16(out4x32+88, q2_3);
+    vst1q_u16(out4x32+96, q3_0); vst1q_u16(out4x32+104, q3_1); vst1q_u16(out4x32+112, q3_2); vst1q_u16(out4x32+120, q3_3);
+}
+
+// 64 docs x 1 query, LUT-6bit (2-step u8 unroll), ZERO register spills!
+static FS_NOINLINE void pq4d_blk64_1q_lut6_2u_kernel(
+    const uint8_t* __restrict__ blk0, const uint8_t* __restrict__ blk1,
+    const uint8_t* __restrict__ lq, int n_bytes, uint16_t* __restrict__ out64
+) {
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    uint16x8_t a0=vdupq_n_u16(0), a1=vdupq_n_u16(0), a2=vdupq_n_u16(0), a3=vdupq_n_u16(0);
+    uint16x8_t b0=vdupq_n_u16(0), b1=vdupq_n_u16(0), b2=vdupq_n_u16(0), b3=vdupq_n_u16(0);
+    int m = 0;
+    for (; m + 2 <= n_bytes; m += 2) {
+        const size_t o0 = static_cast<size_t>(m) * 32, o1 = static_cast<size_t>(m + 1) * 32;
+        uint8x16_t ll0 = vld1q_u8(lq + o0), lh0 = vld1q_u8(lq + o0 + 16);
+        uint8x16_t x0 = vld1q_u8(blk0 + o0), x1 = vld1q_u8(blk0 + o0 + 16);
+        uint8x16_t x2 = vld1q_u8(blk1 + o0), x3 = vld1q_u8(blk1 + o0 + 16);
+        uint8x16_t s0 = vaddq_u8(vqtbl1q_u8(ll0, vandq_u8(x0, m0f)), vqtbl1q_u8(lh0, vshrq_n_u8(x0, 4)));
+        uint8x16_t s1 = vaddq_u8(vqtbl1q_u8(ll0, vandq_u8(x1, m0f)), vqtbl1q_u8(lh0, vshrq_n_u8(x1, 4)));
+        uint8x16_t s2 = vaddq_u8(vqtbl1q_u8(ll0, vandq_u8(x2, m0f)), vqtbl1q_u8(lh0, vshrq_n_u8(x2, 4)));
+        uint8x16_t s3 = vaddq_u8(vqtbl1q_u8(ll0, vandq_u8(x3, m0f)), vqtbl1q_u8(lh0, vshrq_n_u8(x3, 4)));
+
+        uint8x16_t ll1 = vld1q_u8(lq + o1), lh1 = vld1q_u8(lq + o1 + 16);
+        x0 = vld1q_u8(blk0 + o1); x1 = vld1q_u8(blk0 + o1 + 16);
+        x2 = vld1q_u8(blk1 + o1); x3 = vld1q_u8(blk1 + o1 + 16);
+        s0 = vaddq_u8(s0, vaddq_u8(vqtbl1q_u8(ll1, vandq_u8(x0, m0f)), vqtbl1q_u8(lh1, vshrq_n_u8(x0, 4))));
+        s1 = vaddq_u8(s1, vaddq_u8(vqtbl1q_u8(ll1, vandq_u8(x1, m0f)), vqtbl1q_u8(lh1, vshrq_n_u8(x1, 4))));
+        s2 = vaddq_u8(s2, vaddq_u8(vqtbl1q_u8(ll1, vandq_u8(x2, m0f)), vqtbl1q_u8(lh1, vshrq_n_u8(x2, 4))));
+        s3 = vaddq_u8(s3, vaddq_u8(vqtbl1q_u8(ll1, vandq_u8(x3, m0f)), vqtbl1q_u8(lh1, vshrq_n_u8(x3, 4))));
+
+        a0=vaddw_u8(a0,vget_low_u8(s0)); a1=vaddw_high_u8(a1,s0);
+        a2=vaddw_u8(a2,vget_low_u8(s1)); a3=vaddw_high_u8(a3,s1);
+        b0=vaddw_u8(b0,vget_low_u8(s2)); b1=vaddw_high_u8(b1,s2);
+        b2=vaddw_u8(b2,vget_low_u8(s3)); b3=vaddw_high_u8(b3,s3);
+    }
+    if (m < n_bytes) {
+        const size_t off = static_cast<size_t>(m) * 32;
+        uint8x16_t ll = vld1q_u8(lq + off), lh = vld1q_u8(lq + off + 16);
+        uint8x16_t x0 = vld1q_u8(blk0 + off), x1 = vld1q_u8(blk0 + off + 16);
+        uint8x16_t x2 = vld1q_u8(blk1 + off), x3 = vld1q_u8(blk1 + off + 16);
+        uint8x16_t s0 = vaddq_u8(vqtbl1q_u8(ll, vandq_u8(x0, m0f)), vqtbl1q_u8(lh, vshrq_n_u8(x0, 4)));
+        uint8x16_t s1 = vaddq_u8(vqtbl1q_u8(ll, vandq_u8(x1, m0f)), vqtbl1q_u8(lh, vshrq_n_u8(x1, 4)));
+        uint8x16_t s2 = vaddq_u8(vqtbl1q_u8(ll, vandq_u8(x2, m0f)), vqtbl1q_u8(lh, vshrq_n_u8(x2, 4)));
+        uint8x16_t s3 = vaddq_u8(vqtbl1q_u8(ll, vandq_u8(x3, m0f)), vqtbl1q_u8(lh, vshrq_n_u8(x3, 4)));
+        a0=vaddw_u8(a0,vget_low_u8(s0)); a1=vaddw_high_u8(a1,s0);
+        a2=vaddw_u8(a2,vget_low_u8(s1)); a3=vaddw_high_u8(a3,s1);
+        b0=vaddw_u8(b0,vget_low_u8(s2)); b1=vaddw_high_u8(b1,s2);
+        b2=vaddw_u8(b2,vget_low_u8(s3)); b3=vaddw_high_u8(b3,s3);
+    }
+    vst1q_u16(out64+0, a0);  vst1q_u16(out64+8, a1);  vst1q_u16(out64+16, a2); vst1q_u16(out64+24, a3);
+    vst1q_u16(out64+32, b0); vst1q_u16(out64+40, b1); vst1q_u16(out64+48, b2); vst1q_u16(out64+56, b3);
+}
+
+// 32 docs x 4 queries, 0 register spills inside m-loop!
+template <bool LUT7>
+static FS_NOINLINE void pq4d_blk32_4q_u16_kernel(
+    const uint8_t* __restrict__ blk,
+    const uint8_t* __restrict__ l0, const uint8_t* __restrict__ l1,
+    const uint8_t* __restrict__ l2, const uint8_t* __restrict__ l3,
+    int n_bytes, uint16_t* __restrict__ out4x32
+) {
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    uint16x8_t q0_0=vdupq_n_u16(0), q0_1=vdupq_n_u16(0), q0_2=vdupq_n_u16(0), q0_3=vdupq_n_u16(0);
+    uint16x8_t q1_0=vdupq_n_u16(0), q1_1=vdupq_n_u16(0), q1_2=vdupq_n_u16(0), q1_3=vdupq_n_u16(0);
+    uint16x8_t q2_0=vdupq_n_u16(0), q2_1=vdupq_n_u16(0), q2_2=vdupq_n_u16(0), q2_3=vdupq_n_u16(0);
+    uint16x8_t q3_0=vdupq_n_u16(0), q3_1=vdupq_n_u16(0), q3_2=vdupq_n_u16(0), q3_3=vdupq_n_u16(0);
+    for (int m = 0; m < n_bytes; ++m) {
+        const uint8_t* bp = blk + static_cast<size_t>(m) * 32;
+        uint8x16_t c0 = vld1q_u8(bp + 0), c1 = vld1q_u8(bp + 16);
+        uint8x16_t lo0 = vandq_u8(c0, m0f), hi0 = vshrq_n_u8(c0, 4);
+        uint8x16_t lo1 = vandq_u8(c1, m0f), hi1 = vshrq_n_u8(c1, 4);
+        const size_t loff = static_cast<size_t>(m) * 32;
+        auto step = [&](const uint8_t* lq, uint16x8_t& a0, uint16x8_t& a1, uint16x8_t& a2, uint16x8_t& a3) {
+            uint8x16_t ll = vld1q_u8(lq + loff), lh = vld1q_u8(lq + loff + 16);
+            uint8x16_t v0l = vqtbl1q_u8(ll, lo0), v0h = vqtbl1q_u8(lh, hi0);
+            uint8x16_t v1l = vqtbl1q_u8(ll, lo1), v1h = vqtbl1q_u8(lh, hi1);
+            if constexpr (LUT7) {
+                uint8x16_t s0 = vaddq_u8(v0l, v0h), s1 = vaddq_u8(v1l, v1h);
+                a0 = vaddw_u8(a0, vget_low_u8(s0)); a1 = vaddw_high_u8(a1, s0);
+                a2 = vaddw_u8(a2, vget_low_u8(s1)); a3 = vaddw_high_u8(a3, s1);
+            } else {
+                a0 = vaddw_u8(a0, vget_low_u8(v0l)); a1 = vaddw_high_u8(a1, v0l);
+                a0 = vaddw_u8(a0, vget_low_u8(v0h)); a1 = vaddw_high_u8(a1, v0h);
+                a2 = vaddw_u8(a2, vget_low_u8(v1l)); a3 = vaddw_high_u8(a3, v1l);
+                a2 = vaddw_u8(a2, vget_low_u8(v1h)); a3 = vaddw_high_u8(a3, v1h);
+            }
+        };
+        step(l0, q0_0, q0_1, q0_2, q0_3);
+        step(l1, q1_0, q1_1, q1_2, q1_3);
+        step(l2, q2_0, q2_1, q2_2, q2_3);
+        step(l3, q3_0, q3_1, q3_2, q3_3);
+    }
+    vst1q_u16(out4x32+0, q0_0);  vst1q_u16(out4x32+8, q0_1);  vst1q_u16(out4x32+16, q0_2);  vst1q_u16(out4x32+24, q0_3);
+    vst1q_u16(out4x32+32, q1_0); vst1q_u16(out4x32+40, q1_1); vst1q_u16(out4x32+48, q1_2);  vst1q_u16(out4x32+56, q1_3);
+    vst1q_u16(out4x32+64, q2_0); vst1q_u16(out4x32+72, q2_1); vst1q_u16(out4x32+80, q2_2);  vst1q_u16(out4x32+88, q2_3);
+    vst1q_u16(out4x32+96, q3_0); vst1q_u16(out4x32+104, q3_1); vst1q_u16(out4x32+112, q3_2); vst1q_u16(out4x32+120, q3_3);
+}
+
+// 64 docs x 1 query, 0 register spills inside m-loop!
+template <bool LUT7>
+static FS_NOINLINE void pq4d_blk64_1q_u16_kernel(
+    const uint8_t* __restrict__ blk0,
+    const uint8_t* __restrict__ blk1,
+    const uint8_t* __restrict__ lq,
+    int n_bytes, uint16_t* __restrict__ out64
+) {
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    uint16x8_t a0=vdupq_n_u16(0), a1=vdupq_n_u16(0), a2=vdupq_n_u16(0), a3=vdupq_n_u16(0);
+    uint16x8_t b0=vdupq_n_u16(0), b1=vdupq_n_u16(0), b2=vdupq_n_u16(0), b3=vdupq_n_u16(0);
+    for (int m = 0; m < n_bytes; ++m) {
+        const size_t off = static_cast<size_t>(m) * 32;
+        uint8x16_t ll = vld1q_u8(lq + off), lh = vld1q_u8(lq + off + 16);
+        uint8x16_t x0 = vld1q_u8(blk0 + off), x1 = vld1q_u8(blk0 + off + 16);
+        uint8x16_t x2 = vld1q_u8(blk1 + off), x3 = vld1q_u8(blk1 + off + 16);
+        uint8x16_t v0l=vqtbl1q_u8(ll, vandq_u8(x0, m0f)), v0h=vqtbl1q_u8(lh, vshrq_n_u8(x0, 4));
+        uint8x16_t v1l=vqtbl1q_u8(ll, vandq_u8(x1, m0f)), v1h=vqtbl1q_u8(lh, vshrq_n_u8(x1, 4));
+        uint8x16_t v2l=vqtbl1q_u8(ll, vandq_u8(x2, m0f)), v2h=vqtbl1q_u8(lh, vshrq_n_u8(x2, 4));
+        uint8x16_t v3l=vqtbl1q_u8(ll, vandq_u8(x3, m0f)), v3h=vqtbl1q_u8(lh, vshrq_n_u8(x3, 4));
+        if constexpr (LUT7) {
+            uint8x16_t s0=vaddq_u8(v0l,v0h), s1=vaddq_u8(v1l,v1h), s2=vaddq_u8(v2l,v2h), s3=vaddq_u8(v3l,v3h);
+            a0=vaddw_u8(a0,vget_low_u8(s0)); a1=vaddw_high_u8(a1,s0);
+            a2=vaddw_u8(a2,vget_low_u8(s1)); a3=vaddw_high_u8(a3,s1);
+            b0=vaddw_u8(b0,vget_low_u8(s2)); b1=vaddw_high_u8(b1,s2);
+            b2=vaddw_u8(b2,vget_low_u8(s3)); b3=vaddw_high_u8(b3,s3);
+        } else {
+            a0=vaddw_u8(a0,vget_low_u8(v0l)); a1=vaddw_high_u8(a1,v0l); a0=vaddw_u8(a0,vget_low_u8(v0h)); a1=vaddw_high_u8(a1,v0h);
+            a2=vaddw_u8(a2,vget_low_u8(v1l)); a3=vaddw_high_u8(a3,v1l); a2=vaddw_u8(a2,vget_low_u8(v1h)); a3=vaddw_high_u8(a3,v1h);
+            b0=vaddw_u8(b0,vget_low_u8(v2l)); b1=vaddw_high_u8(b1,v2l); b0=vaddw_u8(b0,vget_low_u8(v2h)); b1=vaddw_high_u8(b1,v2h);
+            b2=vaddw_u8(b2,vget_low_u8(v3l)); b3=vaddw_high_u8(b3,v3l); b2=vaddw_u8(b2,vget_low_u8(v3h)); b3=vaddw_high_u8(b3,v3h);
+        }
+    }
+    vst1q_u16(out64+0, a0);  vst1q_u16(out64+8, a1);  vst1q_u16(out64+16, a2); vst1q_u16(out64+24, a3);
+    vst1q_u16(out64+32, b0); vst1q_u16(out64+40, b1); vst1q_u16(out64+48, b2); vst1q_u16(out64+56, b3);
+}
+
+template <bool LUT7>
+static FS_NOINLINE void pq4d_blk32_1q_u16_kernel(
+    const uint8_t* __restrict__ blk, const uint8_t* __restrict__ lq, int n_bytes, uint16_t* __restrict__ out32
+) {
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    uint16x8_t a0=vdupq_n_u16(0), a1=vdupq_n_u16(0), a2=vdupq_n_u16(0), a3=vdupq_n_u16(0);
+    for (int m = 0; m < n_bytes; ++m) {
+        const size_t off = static_cast<size_t>(m) * 32;
+        uint8x16_t ll = vld1q_u8(lq + off), lh = vld1q_u8(lq + off + 16);
+        uint8x16_t x0 = vld1q_u8(blk + off), x1 = vld1q_u8(blk + off + 16);
+        uint8x16_t v0l=vqtbl1q_u8(ll, vandq_u8(x0, m0f)), v0h=vqtbl1q_u8(lh, vshrq_n_u8(x0, 4));
+        uint8x16_t v1l=vqtbl1q_u8(ll, vandq_u8(x1, m0f)), v1h=vqtbl1q_u8(lh, vshrq_n_u8(x1, 4));
+        if constexpr (LUT7) {
+            uint8x16_t s0=vaddq_u8(v0l,v0h), s1=vaddq_u8(v1l,v1h);
+            a0=vaddw_u8(a0,vget_low_u8(s0)); a1=vaddw_high_u8(a1,s0);
+            a2=vaddw_u8(a2,vget_low_u8(s1)); a3=vaddw_high_u8(a3,s1);
+        } else {
+            a0=vaddw_u8(a0,vget_low_u8(v0l)); a1=vaddw_high_u8(a1,v0l); a0=vaddw_u8(a0,vget_low_u8(v0h)); a1=vaddw_high_u8(a1,v0h);
+            a2=vaddw_u8(a2,vget_low_u8(v1l)); a3=vaddw_high_u8(a3,v1l); a2=vaddw_u8(a2,vget_low_u8(v1h)); a3=vaddw_high_u8(a3,v1h);
+        }
+    }
+    vst1q_u16(out32+0, a0); vst1q_u16(out32+8, a1); vst1q_u16(out32+16, a2); vst1q_u16(out32+24, a3);
+}
+#endif
+
+static void build_pq4d_luts_u8(
+    const float* __restrict__ q_c_rot,
+    const float* __restrict__ codebook_f32,
+    int Q, int D, int has_scale_bias, int q_max_int, int workers,
+    uint8_t* __restrict__ out_luts,
+    float* __restrict__ out_scales,
+    float* __restrict__ out_biases,
+    float* __restrict__ out_f32_luts
+) {
+    const int G = D / 4;
+    float cb0[16], cb1[16], cb2[16], cb3[16], cb_hn2[16];
+    for (int c = 0; c < 16; ++c) {
+        cb0[c] = codebook_f32[c * 4 + 0]; cb1[c] = codebook_f32[c * 4 + 1];
+        cb2[c] = codebook_f32[c * 4 + 2]; cb3[c] = codebook_f32[c * 4 + 3];
+        cb_hn2[c] = has_scale_bias ? 0.0f : (0.5f * (cb0[c]*cb0[c] + cb1[c]*cb1[c] + cb2[c]*cb2[c] + cb3[c]*cb3[c]));
+    }
+    const float qmax_f = static_cast<float>(q_max_int);
+
+    auto build_q = [&](int qi) {
+        const float* qr = q_c_rot + static_cast<size_t>(qi) * D;
+        std::vector<float> local_t;
+        float* t_buf = out_f32_luts ? (out_f32_luts + static_cast<size_t>(qi) * G * 16) : nullptr;
+        if (!t_buf) { local_t.resize(static_cast<size_t>(G) * 16); t_buf = local_t.data(); }
+        std::vector<float> mins(static_cast<size_t>(G));
+        double sum_min = 0.0;
+        float max_span = 0.0f;
+
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+        const float32x4_t c0_0=vld1q_f32(cb0+0), c0_1=vld1q_f32(cb0+4), c0_2=vld1q_f32(cb0+8), c0_3=vld1q_f32(cb0+12);
+        const float32x4_t c1_0=vld1q_f32(cb1+0), c1_1=vld1q_f32(cb1+4), c1_2=vld1q_f32(cb1+8), c1_3=vld1q_f32(cb1+12);
+        const float32x4_t c2_0=vld1q_f32(cb2+0), c2_1=vld1q_f32(cb2+4), c2_2=vld1q_f32(cb2+8), c2_3=vld1q_f32(cb2+12);
+        const float32x4_t c3_0=vld1q_f32(cb3+0), c3_1=vld1q_f32(cb3+4), c3_2=vld1q_f32(cb3+8), c3_3=vld1q_f32(cb3+12);
+        const float32x4_t hn_0=vld1q_f32(cb_hn2+0), hn_1=vld1q_f32(cb_hn2+4), hn_2=vld1q_f32(cb_hn2+8), hn_3=vld1q_f32(cb_hn2+12);
+        for (int g = 0; g < G; ++g) {
+            float32x4_t q0=vdupq_n_f32(qr[g*4+0]), q1=vdupq_n_f32(qr[g*4+1]), q2=vdupq_n_f32(qr[g*4+2]), q3=vdupq_n_f32(qr[g*4+3]);
+            float32x4_t v0 = vsubq_f32(vmlaq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(q0, c0_0), q1, c1_0), q2, c2_0), q3, c3_0), hn_0);
+            float32x4_t v1 = vsubq_f32(vmlaq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(q0, c0_1), q1, c1_1), q2, c2_1), q3, c3_1), hn_1);
+            float32x4_t v2 = vsubq_f32(vmlaq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(q0, c0_2), q1, c1_2), q2, c2_2), q3, c3_2), hn_2);
+            float32x4_t v3 = vsubq_f32(vmlaq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(q0, c0_3), q1, c1_3), q2, c2_3), q3, c3_3), hn_3);
+            float* tg = t_buf + static_cast<size_t>(g) * 16;
+            vst1q_f32(tg+0, v0); vst1q_f32(tg+4, v1); vst1q_f32(tg+8, v2); vst1q_f32(tg+12, v3);
+            float mn = vminvq_f32(vminq_f32(vminq_f32(v0, v1), vminq_f32(v2, v3)));
+            float mx = vmaxvq_f32(vmaxq_f32(vmaxq_f32(v0, v1), vmaxq_f32(v2, v3)));
+            mins[g] = mn; sum_min += static_cast<double>(mn);
+            float span = mx - mn; if (span > max_span) max_span = span;
+        }
+#else
+        for (int g = 0; g < G; ++g) {
+            const float q0=qr[g*4+0], q1=qr[g*4+1], q2=qr[g*4+2], q3=qr[g*4+3];
+            float* tg = t_buf + static_cast<size_t>(g) * 16;
+            float mn = 1e30f, mx = -1e30f;
+            for (int c = 0; c < 16; ++c) {
+                float v = q0*cb0[c] + q1*cb1[c] + q2*cb2[c] + q3*cb3[c] - cb_hn2[c];
+                tg[c] = v; if (v < mn) mn = v; if (v > mx) mx = v;
+            }
+            mins[g] = mn; sum_min += static_cast<double>(mn);
+            float span = mx - mn; if (span > max_span) max_span = span;
+        }
+#endif
+        const float sc = (max_span > 1e-12f) ? (max_span / qmax_f) : 0.0f;
+        const float inv_sc = (max_span > 1e-12f) ? (qmax_f / max_span) : 0.0f;
+        out_scales[qi] = sc; out_biases[qi] = static_cast<float>(sum_min);
+        uint8_t* dst = out_luts + static_cast<size_t>(qi) * G * 16;
+
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+        const float32x4_t v_inv = vdupq_n_f32(inv_sc);
+        const float32x4_t v_zero = vdupq_n_f32(0.0f);
+        const float32x4_t v_qmax = vdupq_n_f32(qmax_f);
+        for (int g = 0; g < G; ++g) {
+            const float32x4_t v_mn = vdupq_n_f32(mins[g]);
+            const float* tg = t_buf + static_cast<size_t>(g) * 16;
+            auto q4 = [&](int off) -> uint32x4_t {
+                float32x4_t x = vmulq_f32(vsubq_f32(vld1q_f32(tg + off), v_mn), v_inv);
+                return vcvtnq_u32_f32(vmaxq_f32(v_zero, vminq_f32(v_qmax, x)));
+            };
+            uint16x8_t p01 = vcombine_u16(vmovn_u32(q4(0)), vmovn_u32(q4(4)));
+            uint16x8_t p23 = vcombine_u16(vmovn_u32(q4(8)), vmovn_u32(q4(12)));
+            vst1q_u8(dst + static_cast<size_t>(g) * 16, vcombine_u8(vmovn_u16(p01), vmovn_u16(p23)));
+        }
+#else
+        for (int g = 0; g < G; ++g) {
+            const float mn = mins[g];
+            const float* tg = t_buf + static_cast<size_t>(g) * 16;
+            uint8_t* dg = dst + static_cast<size_t>(g) * 16;
+            for (int c = 0; c < 16; ++c) {
+                int iv = static_cast<int>(std::lrintf((tg[c] - mn) * inv_sc));
+                dg[c] = static_cast<uint8_t>(std::max(0, std::min(q_max_int, iv)));
+            }
+        }
+#endif
+    };
+
+    // Only pay a separate barrier for LUT build when Q >= 64!
+    if (workers > 1 && Q >= 64) {
+        const int nt = std::min(workers, Q);
+        parallel_for_chunks(nt, [&](int tid) {
+            const int q0 = (tid * Q) / nt, q1 = ((tid + 1) * Q) / nt;
+            for (int qi = q0; qi < q1; ++qi) build_q(qi);
+        });
+    } else {
+        for (int qi = 0; qi < Q; ++qi) build_q(qi);
+    }
+}
+
+static inline float pq4d_exact_doc_score_f32(
+    const uint8_t* __restrict__ packed_blocks, const uint8_t* __restrict__ raw_codes_u8,
+    int doc_id, int n_bytes,
+    const float* __restrict__ f32_lut_q, float q_const, const uint16_t* __restrict__ sb_u16
+) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    if (raw_codes_u8 != nullptr) {
+        const uint8_t* rp = raw_codes_u8 + static_cast<size_t>(doc_id) * n_bytes;
+        int m = 0;
+        for (; m + 4 <= n_bytes; m += 4) {
+            const uint8_t b0 = rp[m+0], b1 = rp[m+1], b2 = rp[m+2], b3 = rp[m+3];
+            const float* l0 = f32_lut_q + static_cast<size_t>(m) * 32;
+            s0 += l0[0 + (b0 & 0x0Fu)] + l0[16 + (b0 >> 4)];
+            s1 += l0[32 + (b1 & 0x0Fu)] + l0[48 + (b1 >> 4)];
+            s2 += l0[64 + (b2 & 0x0Fu)] + l0[80 + (b2 >> 4)];
+            s3 += l0[96 + (b3 & 0x0Fu)] + l0[112 + (b3 >> 4)];
+        }
+        for (; m < n_bytes; ++m) {
+            const uint8_t b = rp[m];
+            const float* l0 = f32_lut_q + static_cast<size_t>(m) * 32;
+            s0 += l0[b & 0x0Fu] + l0[16 + (b >> 4)];
+        }
+    } else {
+        const int blk = doc_id >> 5, lane = doc_id & 31;
+        const uint8_t* bp = packed_blocks + static_cast<size_t>(blk) * static_cast<size_t>(n_bytes) * 32 + lane;
+        int m = 0;
+        for (; m + 4 <= n_bytes; m += 4) {
+            const uint8_t b0 = bp[static_cast<size_t>(m+0) * 32], b1 = bp[static_cast<size_t>(m+1) * 32];
+            const uint8_t b2 = bp[static_cast<size_t>(m+2) * 32], b3 = bp[static_cast<size_t>(m+3) * 32];
+            const float* l0 = f32_lut_q + static_cast<size_t>(m) * 32;
+            s0 += l0[0 + (b0 & 0x0Fu)] + l0[16 + (b0 >> 4)];
+            s1 += l0[32 + (b1 & 0x0Fu)] + l0[48 + (b1 >> 4)];
+            s2 += l0[64 + (b2 & 0x0Fu)] + l0[80 + (b2 >> 4)];
+            s3 += l0[96 + (b3 & 0x0Fu)] + l0[112 + (b3 >> 4)];
+        }
+        for (; m < n_bytes; ++m) {
+            const uint8_t b = bp[static_cast<size_t>(m) * 32];
+            const float* l0 = f32_lut_q + static_cast<size_t>(m) * 32;
+            s0 += l0[b & 0x0Fu] + l0[16 + (b >> 4)];
+        }
+    }
+    const float sum = (s0 + s1) + (s2 + s3);
+    if (sb_u16 != nullptr) {
+        return q_const + fp16_bits_to_f32(sb_u16[static_cast<size_t>(doc_id)*2 + 1])
+             + sum * fp16_bits_to_f32(sb_u16[static_cast<size_t>(doc_id)*2 + 0]);
+    }
+    return q_const + sum;
+}
+
+static inline float pq4d_exact_row_score_f32(
+    const uint8_t* __restrict__ row_codes, int doc_id, int n_bytes,
+    const float* __restrict__ f32_lut_q, float q_const, const uint16_t* __restrict__ sb_u16
+) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    int m = 0;
+    for (; m + 4 <= n_bytes; m += 4) {
+        const uint8_t b0 = row_codes[m+0], b1 = row_codes[m+1], b2 = row_codes[m+2], b3 = row_codes[m+3];
+        const float* l0 = f32_lut_q + static_cast<size_t>(m) * 32;
+        s0 += l0[0 + (b0 & 0x0Fu)] + l0[16 + (b0 >> 4)];
+        s1 += l0[32 + (b1 & 0x0Fu)] + l0[48 + (b1 >> 4)];
+        s2 += l0[64 + (b2 & 0x0Fu)] + l0[80 + (b2 >> 4)];
+        s3 += l0[96 + (b3 & 0x0Fu)] + l0[112 + (b3 >> 4)];
+    }
+    for (; m < n_bytes; ++m) {
+        const uint8_t b = row_codes[m];
+        const float* l0 = f32_lut_q + static_cast<size_t>(m) * 32;
+        s0 += l0[b & 0x0Fu] + l0[16 + (b >> 4)];
+    }
+    const float sum = (s0 + s1) + (s2 + s3);
+    if (sb_u16 != nullptr) {
+        return q_const + fp16_bits_to_f32(sb_u16[static_cast<size_t>(doc_id)*2 + 1])
+             + sum * fp16_bits_to_f32(sb_u16[static_cast<size_t>(doc_id)*2 + 0]);
+    }
+    return q_const + sum;
+}
+
+#if FS_ARM64 && FS_ENABLE_DOTPROD && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
+static inline void pq4d_finalize_u16buf_to_f32(
+    const uint16_t* __restrict__ sums16, int valid,
+    float lut_scale, float lut_bias, float q_const,
+    const uint16_t* __restrict__ sb_u16, int d_base, float* __restrict__ out_f32
+) {
+    const float32x4_t v_sc = vdupq_n_f32(lut_scale);
+    const float32x4_t v_bi = vdupq_n_f32(lut_bias);
+    const float32x4_t v_qc = vdupq_n_f32(q_const);
+    const float32x4_t v_base = vdupq_n_f32(q_const + lut_bias);
+    int j = 0;
+    if (sb_u16 != nullptr) {
+        for (; j + 8 <= valid; j += 8) {
+            uint16x8_t a = vld1q_u16(sums16 + j);
+            float32x4_t r0 = vmlaq_f32(v_bi, vcvtq_f32_u32(vmovl_u16(vget_low_u16(a))), v_sc);
+            float32x4_t r1 = vmlaq_f32(v_bi, vcvtq_f32_u32(vmovl_high_u16(a)), v_sc);
+            float16x4x2_t sb0 = vld2_f16(reinterpret_cast<const __fp16*>(sb_u16 + static_cast<size_t>(d_base + j)*2));
+            float16x4x2_t sb1 = vld2_f16(reinterpret_cast<const __fp16*>(sb_u16 + static_cast<size_t>(d_base + j + 4)*2));
+            vst1q_f32(out_f32 + j,     vmlaq_f32(vaddq_f32(v_qc, vcvt_f32_f16(sb0.val[1])), r0, vcvt_f32_f16(sb0.val[0])));
+            vst1q_f32(out_f32 + j + 4, vmlaq_f32(vaddq_f32(v_qc, vcvt_f32_f16(sb1.val[1])), r1, vcvt_f32_f16(sb1.val[0])));
+        }
+        for (; j < valid; ++j) {
+            float raw = lut_bias + static_cast<float>(sums16[j]) * lut_scale;
+            out_f32[j] = q_const + fp16_bits_to_f32(sb_u16[static_cast<size_t>(d_base+j)*2+1])
+                       + raw * fp16_bits_to_f32(sb_u16[static_cast<size_t>(d_base+j)*2+0]);
+        }
+    } else {
+        for (; j + 8 <= valid; j += 8) {
+            uint16x8_t a = vld1q_u16(sums16 + j);
+            vst1q_f32(out_f32 + j,     vmlaq_f32(v_base, vcvtq_f32_u32(vmovl_u16(vget_low_u16(a))), v_sc));
+            vst1q_f32(out_f32 + j + 4, vmlaq_f32(v_base, vcvtq_f32_u32(vmovl_high_u16(a)), v_sc));
+        }
+        for (; j < valid; ++j) out_f32[j] = (q_const + lut_bias) + static_cast<float>(sums16[j]) * lut_scale;
+    }
+}
+
+// Fused u16->f32 finalize returning block max in registers (0 extra loads, 0 DRAM writes!).
+static inline float pq4d_finalize_u16buf_to_f32_max(
+    const uint16_t* __restrict__ sums16, int valid,
+    float lut_scale, float lut_bias, float q_const,
+    const uint16_t* __restrict__ sb_u16, int d_base, float* __restrict__ out_f32
+) {
+    const float32x4_t v_sc = vdupq_n_f32(lut_scale);
+    const float32x4_t v_bi = vdupq_n_f32(lut_bias);
+    const float32x4_t v_qc = vdupq_n_f32(q_const);
+    const float32x4_t v_base = vdupq_n_f32(q_const + lut_bias);
+    float32x4_t vmx = vdupq_n_f32(-1e30f);
+    int j = 0;
+    if (sb_u16 != nullptr) {
+        for (; j + 8 <= valid; j += 8) {
+            uint16x8_t a = vld1q_u16(sums16 + j);
+            float32x4_t r0 = vmlaq_f32(v_bi, vcvtq_f32_u32(vmovl_u16(vget_low_u16(a))), v_sc);
+            float32x4_t r1 = vmlaq_f32(v_bi, vcvtq_f32_u32(vmovl_high_u16(a)), v_sc);
+            float16x4x2_t sb0 = vld2_f16(reinterpret_cast<const __fp16*>(sb_u16 + static_cast<size_t>(d_base + j)*2));
+            float16x4x2_t sb1 = vld2_f16(reinterpret_cast<const __fp16*>(sb_u16 + static_cast<size_t>(d_base + j + 4)*2));
+            float32x4_t s0 = vmlaq_f32(vaddq_f32(v_qc, vcvt_f32_f16(sb0.val[1])), r0, vcvt_f32_f16(sb0.val[0]));
+            float32x4_t s1 = vmlaq_f32(vaddq_f32(v_qc, vcvt_f32_f16(sb1.val[1])), r1, vcvt_f32_f16(sb1.val[0]));
+            if (out_f32 != nullptr) { vst1q_f32(out_f32 + j, s0); vst1q_f32(out_f32 + j + 4, s1); }
+            vmx = vmaxq_f32(vmx, vmaxq_f32(s0, s1));
+        }
+        float mx = (j > 0) ? vmaxvq_f32(vmx) : -1e30f;
+        for (; j < valid; ++j) {
+            float raw = lut_bias + static_cast<float>(sums16[j]) * lut_scale;
+            float s = q_const + fp16_bits_to_f32(sb_u16[static_cast<size_t>(d_base+j)*2+1])
+                    + raw * fp16_bits_to_f32(sb_u16[static_cast<size_t>(d_base+j)*2+0]);
+            if (out_f32 != nullptr) out_f32[j] = s;
+            if (s > mx) mx = s;
+        }
+        return mx;
+    }
+    for (; j + 8 <= valid; j += 8) {
+        uint16x8_t a = vld1q_u16(sums16 + j);
+        float32x4_t s0 = vmlaq_f32(v_base, vcvtq_f32_u32(vmovl_u16(vget_low_u16(a))), v_sc);
+        float32x4_t s1 = vmlaq_f32(v_base, vcvtq_f32_u32(vmovl_high_u16(a)), v_sc);
+        if (out_f32 != nullptr) { vst1q_f32(out_f32 + j, s0); vst1q_f32(out_f32 + j + 4, s1); }
+        vmx = vmaxq_f32(vmx, vmaxq_f32(s0, s1));
+    }
+    float mx = (j > 0) ? vmaxvq_f32(vmx) : -1e30f;
+    for (; j < valid; ++j) {
+        float s = (q_const + lut_bias) + static_cast<float>(sums16[j]) * lut_scale;
+        if (out_f32 != nullptr) out_f32[j] = s;
+        if (s > mx) mx = s;
+    }
+    return mx;
+}
+
+static FS_NOINLINE void pq4d_push_f32_to_heap(const float* __restrict__ sc, int valid, int d_base, FlatTopK& heap) {
+    for (int j = 0; j < valid; ++j) {
+        if (heap.size < heap.cap || sc[j] > heap.thresh) heap.push(sc[j], d_base + j);
+    }
+}
+
+static inline void pq4d_push_u16buf_topk(
+    const uint16_t* __restrict__ sums16, int valid,
+    float lut_scale, float lut_bias, float q_const,
+    const uint16_t* __restrict__ sb_u16, int d_base, FlatTopK& heap
+) {
+    if (sb_u16 == nullptr && valid == 32 && heap.size == heap.cap) {
+        uint16x8_t m01 = vmaxq_u16(vld1q_u16(sums16+0), vld1q_u16(sums16+8));
+        uint16x8_t m23 = vmaxq_u16(vld1q_u16(sums16+16), vld1q_u16(sums16+24));
+        const uint16_t mx = vmaxvq_u16(vmaxq_u16(m01, m23));
+        if ((q_const + lut_bias) + static_cast<float>(mx) * lut_scale <= heap.thresh) return;
+    }
+    alignas(16) float sc[32];
+    const float bmax = pq4d_finalize_u16buf_to_f32_max(sums16, valid, lut_scale, lut_bias, q_const, sb_u16, d_base, sc);
+    if (heap.size < heap.cap || bmax > heap.thresh) {
+        pq4d_push_f32_to_heap(sc, valid, d_base, heap);
+    }
+}
+#endif
+
+template <bool LUT7>
+static FS_NOINLINE void pq4d_accum_block32_1q_u32(
+    const uint8_t* __restrict__ blk, const uint8_t* __restrict__ lut_q, int n_bytes, uint32_t* __restrict__ out32
+) {
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+    const uint8x16_t mask0f = vdupq_n_u8(0x0F);
+    uint32x4_t u0=vdupq_n_u32(0), u1=vdupq_n_u32(0), u2=vdupq_n_u32(0), u3=vdupq_n_u32(0);
+    uint32x4_t u4=vdupq_n_u32(0), u5=vdupq_n_u32(0), u6=vdupq_n_u32(0), u7=vdupq_n_u32(0);
+    const int step_m = LUT7 ? 256 : 128;
+    for (int m0 = 0; m0 < n_bytes; m0 += step_m) {
+        const int m1 = std::min(n_bytes, m0 + step_m);
+        uint16x8_t a0=vdupq_n_u16(0), a1=vdupq_n_u16(0), a2=vdupq_n_u16(0), a3=vdupq_n_u16(0);
+        for (int m = m0; m < m1; ++m) {
+            const size_t off = static_cast<size_t>(m) * 32;
+            uint8x16_t c0 = vld1q_u8(blk + off), c1 = vld1q_u8(blk + off + 16);
+            uint8x16_t ll = vld1q_u8(lut_q + off), lh = vld1q_u8(lut_q + off + 16);
+            uint8x16_t v0l=vqtbl1q_u8(ll, vandq_u8(c0, mask0f)), v0h=vqtbl1q_u8(lh, vshrq_n_u8(c0, 4));
+            uint8x16_t v1l=vqtbl1q_u8(ll, vandq_u8(c1, mask0f)), v1h=vqtbl1q_u8(lh, vshrq_n_u8(c1, 4));
+            if constexpr (LUT7) {
+                uint8x16_t s0=vaddq_u8(v0l,v0h), s1=vaddq_u8(v1l,v1h);
+                a0=vaddw_u8(a0,vget_low_u8(s0)); a1=vaddw_high_u8(a1,s0);
+                a2=vaddw_u8(a2,vget_low_u8(s1)); a3=vaddw_high_u8(a3,s1);
+            } else {
+                a0=vaddw_u8(a0,vget_low_u8(v0l)); a1=vaddw_high_u8(a1,v0l); a0=vaddw_u8(a0,vget_low_u8(v0h)); a1=vaddw_high_u8(a1,v0h);
+                a2=vaddw_u8(a2,vget_low_u8(v1l)); a3=vaddw_high_u8(a3,v1l); a2=vaddw_u8(a2,vget_low_u8(v1h)); a3=vaddw_high_u8(a3,v1h);
+            }
+        }
+        u0=vaddw_u16(u0,vget_low_u16(a0)); u1=vaddw_high_u16(u1,a0);
+        u2=vaddw_u16(u2,vget_low_u16(a1)); u3=vaddw_high_u16(u3,a1);
+        u4=vaddw_u16(u4,vget_low_u16(a2)); u5=vaddw_high_u16(u5,a2);
+        u6=vaddw_u16(u6,vget_low_u16(a3)); u7=vaddw_high_u16(u7,a3);
+    }
+    vst1q_u32(out32+0,u0); vst1q_u32(out32+4,u1); vst1q_u32(out32+8,u2); vst1q_u32(out32+12,u3);
+    vst1q_u32(out32+16,u4); vst1q_u32(out32+20,u5); vst1q_u32(out32+24,u6); vst1q_u32(out32+28,u7);
+#elif FS_X86_64 && (FS_ENABLE_AVX2 || FS_ENABLE_AVX512)
+    const __m256i mask0f = _mm256_set1_epi8(0x0F);
+    const __m256i zero = _mm256_setzero_si256();
+    std::memset(out32, 0, 32 * sizeof(uint32_t));
+    const int step_m = LUT7 ? 256 : 128;
+    for (int m0 = 0; m0 < n_bytes; m0 += step_m) {
+        const int m1 = std::min(n_bytes, m0 + step_m);
+        __m256i a_lo = zero, a_hi = zero;
+        for (int m = m0; m < m1; ++m) {
+            const size_t off = static_cast<size_t>(m) * 32;
+            __m256i c = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + off));
+            __m256i ll = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(lut_q + off)));
+            __m256i lh = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(lut_q + off + 16)));
+            __m256i vl = _mm256_shuffle_epi8(ll, _mm256_and_si256(c, mask0f));
+            __m256i vh = _mm256_shuffle_epi8(lh, _mm256_and_si256(_mm256_srli_epi16(c, 4), mask0f));
+            if constexpr (LUT7) {
+                __m256i s = _mm256_add_epi8(vl, vh);
+                a_lo = _mm256_add_epi16(a_lo, _mm256_unpacklo_epi8(s, zero));
+                a_hi = _mm256_add_epi16(a_hi, _mm256_unpackhi_epi8(s, zero));
+            } else {
+                a_lo = _mm256_add_epi16(a_lo, _mm256_unpacklo_epi8(vl, zero));
+                a_hi = _mm256_add_epi16(a_hi, _mm256_unpackhi_epi8(vl, zero));
+                a_lo = _mm256_add_epi16(a_lo, _mm256_unpacklo_epi8(vh, zero));
+                a_hi = _mm256_add_epi16(a_hi, _mm256_unpackhi_epi8(vh, zero));
+            }
+        }
+        uint16_t tlo[16], thi[16];
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(tlo), a_lo);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(thi), a_hi);
+        for (int j = 0; j < 8; ++j) {
+            out32[0+j] += tlo[j]; out32[8+j] += thi[j]; out32[16+j] += tlo[8+j]; out32[24+j] += thi[8+j];
+        }
+    }
+#else
+    std::memset(out32, 0, 32 * sizeof(uint32_t));
+    for (int m = 0; m < n_bytes; ++m) {
+        const uint8_t* bp = blk + static_cast<size_t>(m) * 32;
+        const uint8_t* l0 = lut_q + static_cast<size_t>(m) * 32;
+        const uint8_t* l1 = l0 + 16;
+        for (int j = 0; j < 32; ++j) {
+            uint8_t b = bp[j];
+            out32[j] += static_cast<uint32_t>(l0[b & 0x0Fu]) + static_cast<uint32_t>(l1[b >> 4]);
+        }
+    }
+#endif
+}
+
+static inline void pq4d_finalize_u32_to_f32(
+    const uint32_t* __restrict__ sums, int count, float lut_scale, float lut_bias, float q_const,
+    const uint16_t* __restrict__ sb_u16, int d_base, float* __restrict__ out_f32
+) {
+    if (sb_u16 != nullptr) {
+        for (int j = 0; j < count; ++j) {
+            float raw = lut_bias + static_cast<float>(sums[j]) * lut_scale;
+            out_f32[j] = q_const + fp16_bits_to_f32(sb_u16[static_cast<size_t>(d_base+j)*2+1])
+                       + raw * fp16_bits_to_f32(sb_u16[static_cast<size_t>(d_base+j)*2+0]);
+        }
+    } else {
+        const float base = q_const + lut_bias;
+        for (int j = 0; j < count; ++j) out_f32[j] = base + static_cast<float>(sums[j]) * lut_scale;
+    }
+}
+
+template <int LUT_BITS>
+static void pq4d_c16_scores_impl(
+    const float* __restrict__ q_c_rot, const float* __restrict__ q_const,
+    const float* __restrict__ codebook_f32, const uint8_t* __restrict__ packed_blocks,
+    const uint16_t* __restrict__ scale_bias_u16,
+    int Q, int N, int D, int max_threads, float* __restrict__ out_scores
+) {
+    if (Q <= 0 || N <= 0 || D <= 0) return;
+    constexpr int QMAX = (LUT_BITS == 6) ? 63 : ((LUT_BITS == 7) ? 127 : 255);
+    constexpr bool LUT7_OR_6 = (LUT_BITS <= 7);
+    const int G = D / 4, n_bytes = D / 8, n_blocks = (N + 31) / 32;
+    const size_t blk_stride = static_cast<size_t>(n_bytes) * 32;
+    const size_t lut_stride = static_cast<size_t>(G) * 16;
+    const int workers = detect_worker_threads(max_threads);
+
+    std::vector<uint8_t> luts(static_cast<size_t>(Q) * lut_stride);
+    std::vector<float> l_sc(static_cast<size_t>(Q)), l_bi(static_cast<size_t>(Q));
+    build_pq4d_luts_u8(q_c_rot, codebook_f32, Q, D, scale_bias_u16 != nullptr ? 1 : 0, QMAX, workers, luts.data(), l_sc.data(), l_bi.data(), nullptr);
+
+    const uint64_t work = static_cast<uint64_t>(Q) * static_cast<uint64_t>(N) * static_cast<uint64_t>(n_bytes);
+    const int n_tasks = (workers <= 1 || work < (2ULL << 20)) ? 1 : std::min(workers, std::max(1, n_blocks / 16));
+
+    parallel_for_chunks(n_tasks, [&](int tid) {
+        const int b0 = (tid * n_blocks) / n_tasks, b1 = ((tid + 1) * n_blocks) / n_tasks;
+#if FS_ARM64 && FS_ENABLE_DOTPROD && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
+        const bool fast_u16 = (LUT_BITS == 6) ? (n_bytes <= 512) : (LUT7_OR_6 ? (n_bytes <= 256) : (n_bytes <= 128));
+        if (fast_u16) {
+            alignas(16) uint16_t sums4[4 * 32];
+            alignas(16) uint16_t sums64[64];
+            constexpr int BLK_SLAB = 16;
+            for (int bs = b0; bs < b1; bs += BLK_SLAB) {
+                const int be = std::min(b1, bs + BLK_SLAB);
+                int qi = 0;
+                for (; qi + 4 <= Q; qi += 4) {
+                    const uint8_t* l0 = luts.data() + static_cast<size_t>(qi+0)*lut_stride;
+                    const uint8_t* l1 = luts.data() + static_cast<size_t>(qi+1)*lut_stride;
+                    const uint8_t* l2 = luts.data() + static_cast<size_t>(qi+2)*lut_stride;
+                    const uint8_t* l3 = luts.data() + static_cast<size_t>(qi+3)*lut_stride;
+                    for (int blk = bs; blk < be; ++blk) {
+                        if constexpr (LUT_BITS == 6) pq4d_blk32_4q_lut6_2u_kernel(packed_blocks + static_cast<size_t>(blk)*blk_stride, l0, l1, l2, l3, n_bytes, sums4);
+                        else pq4d_blk32_4q_u16_kernel<LUT7_OR_6>(packed_blocks + static_cast<size_t>(blk)*blk_stride, l0, l1, l2, l3, n_bytes, sums4);
+                        const int d0 = blk * 32, valid = std::min(32, N - d0);
+                        for (int q = 0; q < 4; ++q) {
+                            pq4d_finalize_u16buf_to_f32(sums4 + q*32, valid, l_sc[qi+q], l_bi[qi+q], q_const[qi+q], scale_bias_u16, d0, out_scores + static_cast<size_t>(qi+q)*N + d0);
+                        }
+                    }
+                }
+                for (; qi < Q; ++qi) {
+                    const uint8_t* lq = luts.data() + static_cast<size_t>(qi)*lut_stride;
+                    float* out_q = out_scores + static_cast<size_t>(qi)*N;
+                    int blk = bs;
+                    for (; blk + 2 <= be; blk += 2) {
+                        if constexpr (LUT_BITS == 6) pq4d_blk64_1q_lut6_2u_kernel(packed_blocks + static_cast<size_t>(blk)*blk_stride, packed_blocks + static_cast<size_t>(blk+1)*blk_stride, lq, n_bytes, sums64);
+                        else pq4d_blk64_1q_u16_kernel<LUT7_OR_6>(packed_blocks + static_cast<size_t>(blk)*blk_stride, packed_blocks + static_cast<size_t>(blk+1)*blk_stride, lq, n_bytes, sums64);
+                        const int d0 = blk*32, d1 = (blk+1)*32;
+                        pq4d_finalize_u16buf_to_f32(sums64, 32, l_sc[qi], l_bi[qi], q_const[qi], scale_bias_u16, d0, out_q + d0);
+                        pq4d_finalize_u16buf_to_f32(sums64 + 32, std::min(32, N - d1), l_sc[qi], l_bi[qi], q_const[qi], scale_bias_u16, d1, out_q + d1);
+                    }
+                    for (; blk < be; ++blk) {
+                        pq4d_blk32_1q_u16_kernel<LUT7_OR_6>(packed_blocks + static_cast<size_t>(blk)*blk_stride, lq, n_bytes, sums64);
+                        const int d0 = blk*32;
+                        pq4d_finalize_u16buf_to_f32(sums64, std::min(32, N - d0), l_sc[qi], l_bi[qi], q_const[qi], scale_bias_u16, d0, out_q + d0);
+                    }
+                }
+            }
+            return;
+        }
+#endif
+        uint32_t sums[32];
+        for (int qi = 0; qi < Q; ++qi) {
+            const uint8_t* lq = luts.data() + static_cast<size_t>(qi)*lut_stride;
+            float* out_q = out_scores + static_cast<size_t>(qi)*N;
+            for (int blk = b0; blk < b1; ++blk) {
+                const int d0 = blk*32;
+                pq4d_accum_block32_1q_u32<LUT7_OR_6>(packed_blocks + static_cast<size_t>(blk)*blk_stride, lq, n_bytes, sums);
+                pq4d_finalize_u32_to_f32(sums, std::min(32, N - d0), l_sc[qi], l_bi[qi], q_const[qi], scale_bias_u16, d0, out_q + d0);
+            }
+        }
+    });
+}
+
+template <int LUT_BITS>
+static void pq4d_c16_topk_impl(
+    const float* __restrict__ q_c_rot, const float* __restrict__ q_const,
+    const float* __restrict__ codebook_f32, const uint8_t* __restrict__ packed_blocks,
+    const uint8_t* __restrict__ raw_codes_u8,
+    const uint16_t* __restrict__ scale_bias_u16,
+    int Q, int N, int D, int top_k, int polish_extra, int max_threads,
+    int32_t* __restrict__ out_indices, float* __restrict__ out_scores
+) {
+    if (Q <= 0 || top_k <= 0) return;
+    if (N <= 0) {
+        for (int qi = 0; qi < Q; ++qi)
+            for (int k = 0; k < top_k; ++k) { out_indices[static_cast<size_t>(qi)*top_k+k] = -1; out_scores[static_cast<size_t>(qi)*top_k+k] = -1e30f; }
+        return;
+    }
+    constexpr int QMAX = (LUT_BITS == 6) ? 63 : ((LUT_BITS == 7) ? 127 : 255);
+    constexpr bool LUT7_OR_6 = (LUT_BITS <= 7);
+    const int eff_k = std::min(top_k, N);
+    const int eff_over = (polish_extra > 0) ? std::min(N, eff_k + polish_extra) : eff_k;
+    const int G = D / 4, n_bytes = D / 8, n_blocks = (N + 31) / 32;
+    const size_t blk_stride = static_cast<size_t>(n_bytes) * 32;
+    const size_t lut_stride = static_cast<size_t>(G) * 16;
+    const int workers = detect_worker_threads(max_threads);
+
+    std::vector<uint8_t> luts(static_cast<size_t>(Q) * lut_stride);
+    std::vector<float> f32_luts;
+    if (polish_extra > 0) f32_luts.resize(static_cast<size_t>(Q) * lut_stride);
+    std::vector<float> l_sc(static_cast<size_t>(Q)), l_bi(static_cast<size_t>(Q));
+    build_pq4d_luts_u8(
+        q_c_rot, codebook_f32, Q, D, scale_bias_u16 != nullptr ? 1 : 0, QMAX, workers,
+        luts.data(), l_sc.data(), l_bi.data(), polish_extra > 0 ? f32_luts.data() : nullptr
+    );
+
+    const uint64_t work = static_cast<uint64_t>(Q) * static_cast<uint64_t>(N) * static_cast<uint64_t>(n_bytes);
+
+    // For batched queries (Q >= 16), parallelize directly over 4-query groups:
+    // ONE barrier, ZERO cross-thread heap merge, 100% parallel FP32 polish!
+    const int n_q_groups = (Q + 3) / 4;
+    if (workers > 1 && Q >= 16 && work >= (2ULL << 20)) {
+        const int n_q_tasks = std::min(workers, n_q_groups);
+        parallel_for_chunks(n_q_tasks, [&](int tid) {
+            const int g0 = (tid * n_q_groups) / n_q_tasks;
+            const int g1 = ((tid + 1) * n_q_groups) / n_q_tasks;
+            const int q_start = g0 * 4;
+            const int q_end = std::min(Q, g1 * 4);
+            const int q_cnt = q_end - q_start;
+            if (q_cnt <= 0) return;
+
+            std::vector<ScoreId> local_buf(static_cast<size_t>(q_cnt) * eff_over);
+            std::vector<FlatTopK> heaps(static_cast<size_t>(q_cnt));
+            for (int lq = 0; lq < q_cnt; ++lq) heaps[lq].init(local_buf.data() + static_cast<size_t>(lq) * eff_over, eff_over);
+
+#if FS_ARM64 && FS_ENABLE_DOTPROD && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
+            const bool fast_u16 = (LUT_BITS == 6) ? (n_bytes <= 512) : (LUT7_OR_6 ? (n_bytes <= 256) : (n_bytes <= 128));
+            if (fast_u16) {
+                alignas(16) uint16_t sums4[4 * 32];
+                alignas(16) uint16_t sums64[64];
+                constexpr int BLK_SLAB = 16;
+                for (int bs = 0; bs < n_blocks; bs += BLK_SLAB) {
+                    const int be = std::min(n_blocks, bs + BLK_SLAB);
+                    int lq = 0;
+                    for (; lq + 4 <= q_cnt; lq += 4) {
+                        const int qi = q_start + lq;
+                        FlatTopK& h0 = heaps[lq+0]; FlatTopK& h1 = heaps[lq+1];
+                        FlatTopK& h2 = heaps[lq+2]; FlatTopK& h3 = heaps[lq+3];
+                        const uint8_t* l0 = luts.data() + static_cast<size_t>(qi+0)*lut_stride;
+                        const uint8_t* l1 = luts.data() + static_cast<size_t>(qi+1)*lut_stride;
+                        const uint8_t* l2 = luts.data() + static_cast<size_t>(qi+2)*lut_stride;
+                        const uint8_t* l3 = luts.data() + static_cast<size_t>(qi+3)*lut_stride;
+                        for (int blk = bs; blk < be; ++blk) {
+                            if constexpr (LUT_BITS == 6) pq4d_blk32_4q_lut6_2u_kernel(packed_blocks + static_cast<size_t>(blk)*blk_stride, l0, l1, l2, l3, n_bytes, sums4);
+                            else pq4d_blk32_4q_u16_kernel<LUT7_OR_6>(packed_blocks + static_cast<size_t>(blk)*blk_stride, l0, l1, l2, l3, n_bytes, sums4);
+                            const int d0 = blk * 32, valid = std::min(32, N - d0);
+                            pq4d_push_u16buf_topk(sums4 + 0,  valid, l_sc[qi+0], l_bi[qi+0], q_const[qi+0], scale_bias_u16, d0, h0);
+                            pq4d_push_u16buf_topk(sums4 + 32, valid, l_sc[qi+1], l_bi[qi+1], q_const[qi+1], scale_bias_u16, d0, h1);
+                            pq4d_push_u16buf_topk(sums4 + 64, valid, l_sc[qi+2], l_bi[qi+2], q_const[qi+2], scale_bias_u16, d0, h2);
+                            pq4d_push_u16buf_topk(sums4 + 96, valid, l_sc[qi+3], l_bi[qi+3], q_const[qi+3], scale_bias_u16, d0, h3);
+                        }
+                    }
+                    for (; lq < q_cnt; ++lq) {
+                        const int qi = q_start + lq;
+                        FlatTopK& h = heaps[lq];
+                        const uint8_t* lptr = luts.data() + static_cast<size_t>(qi)*lut_stride;
+                        int blk = bs;
+                        for (; blk + 2 <= be; blk += 2) {
+                            if constexpr (LUT_BITS == 6) pq4d_blk64_1q_lut6_2u_kernel(packed_blocks + static_cast<size_t>(blk)*blk_stride, packed_blocks + static_cast<size_t>(blk+1)*blk_stride, lptr, n_bytes, sums64);
+                            else pq4d_blk64_1q_u16_kernel<LUT7_OR_6>(packed_blocks + static_cast<size_t>(blk)*blk_stride, packed_blocks + static_cast<size_t>(blk+1)*blk_stride, lptr, n_bytes, sums64);
+                            const int d0 = blk*32, d1 = (blk+1)*32;
+                            pq4d_push_u16buf_topk(sums64, 32, l_sc[qi], l_bi[qi], q_const[qi], scale_bias_u16, d0, h);
+                            pq4d_push_u16buf_topk(sums64 + 32, std::min(32, N - d1), l_sc[qi], l_bi[qi], q_const[qi], scale_bias_u16, d1, h);
+                        }
+                        for (; blk < be; ++blk) {
+                            pq4d_blk32_1q_u16_kernel<LUT7_OR_6>(packed_blocks + static_cast<size_t>(blk)*blk_stride, lptr, n_bytes, sums64);
+                            const int d0 = blk*32;
+                            pq4d_push_u16buf_topk(sums64, std::min(32, N - d0), l_sc[qi], l_bi[qi], q_const[qi], scale_bias_u16, d0, h);
+                        }
+                    }
+                }
+            } else
+#endif
+            {
+                uint32_t sums[32];
+                float sc_buf[32];
+                for (int lq = 0; lq < q_cnt; ++lq) {
+                    const int qi = q_start + lq;
+                    FlatTopK& h = heaps[lq];
+                    const uint8_t* lptr = luts.data() + static_cast<size_t>(qi)*lut_stride;
+                    for (int blk = 0; blk < n_blocks; ++blk) {
+                        const int d0 = blk*32, valid = std::min(32, N - d0);
+                        pq4d_accum_block32_1q_u32<LUT7_OR_6>(packed_blocks + static_cast<size_t>(blk)*blk_stride, lptr, n_bytes, sums);
+                        pq4d_finalize_u32_to_f32(sums, valid, l_sc[qi], l_bi[qi], q_const[qi], scale_bias_u16, d0, sc_buf);
+                        for (int j = 0; j < valid; ++j) if (h.size < h.cap || sc_buf[j] > h.thresh) h.push(sc_buf[j], d0 + j);
+                    }
+                }
+            }
+
+            for (int lq = 0; lq < q_cnt; ++lq) {
+                const int qi = q_start + lq;
+                ScoreId* buf = local_buf.data() + static_cast<size_t>(lq) * eff_over;
+                const int sz = heaps[lq].size;
+                if (polish_extra > 0) {
+                    const float* f32_lq = f32_luts.data() + static_cast<size_t>(qi) * lut_stride;
+                    const float qc = q_const[qi];
+                    for (int i = 0; i < sz; ++i) buf[i].score = pq4d_exact_doc_score_f32(packed_blocks, raw_codes_u8, buf[i].id, n_bytes, f32_lq, qc, scale_bias_u16);
+                }
+                topk_finalize_buf(buf, sz, eff_k, top_k,
+                                  out_indices + static_cast<size_t>(qi)*top_k, out_scores + static_cast<size_t>(qi)*top_k);
+            }
+        });
+        return;
+    }
+
+    const int n_tasks = (workers <= 1 || work < (2ULL << 20)) ? 1 : std::min(workers, std::max(1, n_blocks / 16));
+
+    std::vector<ScoreId> flat_heaps(static_cast<size_t>(n_tasks) * Q * eff_over);
+    std::vector<int> heap_sizes(static_cast<size_t>(n_tasks) * Q, 0);
+
+    parallel_for_chunks(n_tasks, [&](int tid) {
+        const int b0 = (tid * n_blocks) / n_tasks, b1 = ((tid + 1) * n_blocks) / n_tasks;
+        ScoreId* tbuf = flat_heaps.data() + static_cast<size_t>(tid * Q) * eff_over;
+        int* tsz = heap_sizes.data() + static_cast<size_t>(tid * Q);
+
+#if FS_ARM64 && FS_ENABLE_DOTPROD && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
+        const bool fast_u16 = (LUT_BITS == 6) ? (n_bytes <= 512) : (LUT7_OR_6 ? (n_bytes <= 256) : (n_bytes <= 128));
+        if (fast_u16) {
+            std::vector<FlatTopK> heaps(static_cast<size_t>(Q));
+            for (int qi = 0; qi < Q; ++qi) heaps[qi].init(tbuf + static_cast<size_t>(qi)*eff_over, eff_over);
+            alignas(16) uint16_t sums4[4 * 32];
+            alignas(16) uint16_t sums64[64];
+            constexpr int BLK_SLAB = 16;
+            for (int bs = b0; bs < b1; bs += BLK_SLAB) {
+                const int be = std::min(b1, bs + BLK_SLAB);
+                int qi = 0;
+                for (; qi + 4 <= Q; qi += 4) {
+                    FlatTopK& h0 = heaps[qi+0]; FlatTopK& h1 = heaps[qi+1];
+                    FlatTopK& h2 = heaps[qi+2]; FlatTopK& h3 = heaps[qi+3];
+                    const uint8_t* l0 = luts.data() + static_cast<size_t>(qi+0)*lut_stride;
+                    const uint8_t* l1 = luts.data() + static_cast<size_t>(qi+1)*lut_stride;
+                    const uint8_t* l2 = luts.data() + static_cast<size_t>(qi+2)*lut_stride;
+                    const uint8_t* l3 = luts.data() + static_cast<size_t>(qi+3)*lut_stride;
+                    for (int blk = bs; blk < be; ++blk) {
+                        if constexpr (LUT_BITS == 6) pq4d_blk32_4q_lut6_2u_kernel(packed_blocks + static_cast<size_t>(blk)*blk_stride, l0, l1, l2, l3, n_bytes, sums4);
+                        else pq4d_blk32_4q_u16_kernel<LUT7_OR_6>(packed_blocks + static_cast<size_t>(blk)*blk_stride, l0, l1, l2, l3, n_bytes, sums4);
+                        const int d0 = blk * 32, valid = std::min(32, N - d0);
+                        pq4d_push_u16buf_topk(sums4 + 0,  valid, l_sc[qi+0], l_bi[qi+0], q_const[qi+0], scale_bias_u16, d0, h0);
+                        pq4d_push_u16buf_topk(sums4 + 32, valid, l_sc[qi+1], l_bi[qi+1], q_const[qi+1], scale_bias_u16, d0, h1);
+                        pq4d_push_u16buf_topk(sums4 + 64, valid, l_sc[qi+2], l_bi[qi+2], q_const[qi+2], scale_bias_u16, d0, h2);
+                        pq4d_push_u16buf_topk(sums4 + 96, valid, l_sc[qi+3], l_bi[qi+3], q_const[qi+3], scale_bias_u16, d0, h3);
+                    }
+                }
+                for (; qi < Q; ++qi) {
+                    FlatTopK& h = heaps[qi];
+                    const uint8_t* lq = luts.data() + static_cast<size_t>(qi)*lut_stride;
+                    int blk = bs;
+                    for (; blk + 2 <= be; blk += 2) {
+                        if constexpr (LUT_BITS == 6) pq4d_blk64_1q_lut6_2u_kernel(packed_blocks + static_cast<size_t>(blk)*blk_stride, packed_blocks + static_cast<size_t>(blk+1)*blk_stride, lq, n_bytes, sums64);
+                        else pq4d_blk64_1q_u16_kernel<LUT7_OR_6>(packed_blocks + static_cast<size_t>(blk)*blk_stride, packed_blocks + static_cast<size_t>(blk+1)*blk_stride, lq, n_bytes, sums64);
+                        const int d0 = blk*32, d1 = (blk+1)*32;
+                        pq4d_push_u16buf_topk(sums64, 32, l_sc[qi], l_bi[qi], q_const[qi], scale_bias_u16, d0, h);
+                        pq4d_push_u16buf_topk(sums64 + 32, std::min(32, N - d1), l_sc[qi], l_bi[qi], q_const[qi], scale_bias_u16, d1, h);
+                    }
+                    for (; blk < be; ++blk) {
+                        pq4d_blk32_1q_u16_kernel<LUT7_OR_6>(packed_blocks + static_cast<size_t>(blk)*blk_stride, lq, n_bytes, sums64);
+                        const int d0 = blk*32;
+                        pq4d_push_u16buf_topk(sums64, std::min(32, N - d0), l_sc[qi], l_bi[qi], q_const[qi], scale_bias_u16, d0, h);
+                    }
+                }
+            }
+            for (int qi = 0; qi < Q; ++qi) tsz[qi] = heaps[qi].size;
+            return;
+        }
+#endif
+        uint32_t sums[32];
+        float sc_buf[32];
+        for (int qi = 0; qi < Q; ++qi) {
+            FlatTopK h; h.init(tbuf + static_cast<size_t>(qi)*eff_over, eff_over);
+            const uint8_t* lq = luts.data() + static_cast<size_t>(qi)*lut_stride;
+            for (int blk = b0; blk < b1; ++blk) {
+                const int d0 = blk*32, valid = std::min(32, N - d0);
+                pq4d_accum_block32_1q_u32<LUT7_OR_6>(packed_blocks + static_cast<size_t>(blk)*blk_stride, lq, n_bytes, sums);
+                pq4d_finalize_u32_to_f32(sums, valid, l_sc[qi], l_bi[qi], q_const[qi], scale_bias_u16, d0, sc_buf);
+                for (int j = 0; j < valid; ++j) if (h.size < h.cap || sc_buf[j] > h.thresh) h.push(sc_buf[j], d0 + j);
+            }
+            tsz[qi] = h.size;
+        }
+    });
+
+    auto finalize_q = [&](int qi) {
+        std::vector<ScoreId> merged;
+        merged.reserve(static_cast<size_t>(n_tasks * eff_over));
+        for (int tid = 0; tid < n_tasks; ++tid) {
+            const int sz = heap_sizes[static_cast<size_t>(tid * Q + qi)];
+            const ScoreId* src = flat_heaps.data() + static_cast<size_t>(tid * Q + qi) * eff_over;
+            merged.insert(merged.end(), src, src + sz);
+        }
+        if (polish_extra > 0) {
+            const int take = std::min(eff_over, static_cast<int>(merged.size()));
+            if (static_cast<int>(merged.size()) > take) {
+                std::nth_element(merged.begin(), merged.begin() + take, merged.end(), [](const ScoreId& a, const ScoreId& b) {
+                    return is_better_hit(a.score, a.id, b.score, b.id);
+                });
+                merged.resize(static_cast<size_t>(take));
+            }
+            const float* f32_lq = f32_luts.data() + static_cast<size_t>(qi) * lut_stride;
+            const float qc = q_const[qi];
+            for (auto& hit : merged) hit.score = pq4d_exact_doc_score_f32(packed_blocks, raw_codes_u8, hit.id, n_bytes, f32_lq, qc, scale_bias_u16);
+        }
+        topk_finalize_buf(merged.data(), static_cast<int>(merged.size()), eff_k, top_k,
+                          out_indices + static_cast<size_t>(qi)*top_k, out_scores + static_cast<size_t>(qi)*top_k);
+    };
+
+    // Only launch a polish barrier if Q >= 64 (avoids double-barrier tax at Q=1..32!)
+    if (workers > 1 && Q >= 64 && polish_extra > 0) {
+        const int nt = std::min(workers, Q);
+        parallel_for_chunks(nt, [&](int tid) {
+            const int q0 = (tid * Q) / nt, q1 = ((tid + 1) * Q) / nt;
+            for (int qi = q0; qi < q1; ++qi) finalize_q(qi);
+        });
+    } else {
+        for (int qi = 0; qi < Q; ++qi) finalize_q(qi);
+    }
+}
+
+// ============================================================================
+// PHASE 1B: Zero-Materialization Fused MaxSim for pq4d_c16 (0 MB temp matrix!)
+// ============================================================================
+
+template <int LUT_BITS>
+static void pq4d_c16_maxsim_scores_impl(
+    const float* __restrict__ q_c_rot, const float* __restrict__ q_const,
+    const float* __restrict__ codebook_f32, const uint8_t* __restrict__ packed_blocks,
+    const uint8_t* __restrict__ raw_codes_u8,
+    const uint16_t* __restrict__ scale_bias_u16, const int32_t* __restrict__ doc_offsets,
+    int Q_toks, int N_docs, int D, int polish_top_r, int max_threads,
+    float* __restrict__ out_doc_scores
+) {
+    if (N_docs <= 0) return;
+    if (Q_toks <= 0) {
+        for (int d = 0; d < N_docs; ++d) out_doc_scores[d] = (doc_offsets[d+1] > doc_offsets[d]) ? 0.0f : -1e30f;
+        return;
+    }
+    const int N_toks = doc_offsets[N_docs];
+    if (N_toks <= 0) { for (int d = 0; d < N_docs; ++d) out_doc_scores[d] = -1e30f; return; }
+
+    constexpr int QMAX = (LUT_BITS == 6) ? 63 : ((LUT_BITS == 7) ? 127 : 255);
+    constexpr bool LUT7_OR_6 = (LUT_BITS <= 7);
+    const int G = D / 4, n_bytes = D / 8;
+    const size_t blk_stride = static_cast<size_t>(n_bytes) * 32;
+    const size_t lut_stride = static_cast<size_t>(G) * 16;
+    const int workers = detect_worker_threads(max_threads);
+
+    std::vector<uint8_t> luts(static_cast<size_t>(Q_toks) * lut_stride);
+    std::vector<float> f32_luts;
+    if (polish_top_r > 0) f32_luts.resize(static_cast<size_t>(Q_toks) * lut_stride);
+    std::vector<float> l_sc(static_cast<size_t>(Q_toks)), l_bi(static_cast<size_t>(Q_toks));
+    build_pq4d_luts_u8(
+        q_c_rot, codebook_f32, Q_toks, D, scale_bias_u16 != nullptr ? 1 : 0, QMAX, workers,
+        luts.data(), l_sc.data(), l_bi.data(), polish_top_r > 0 ? f32_luts.data() : nullptr
+    );
+
+    const uint64_t work = static_cast<uint64_t>(Q_toks) * static_cast<uint64_t>(N_toks) * static_cast<uint64_t>(n_bytes);
+    const int n_tasks = (workers <= 1 || work < (2ULL << 20)) ? 1 : std::min(workers, std::max(1, N_docs / 32));
+
+    std::vector<int> doc_splits(static_cast<size_t>(n_tasks + 1), 0);
+    doc_splits[n_tasks] = N_docs;
+    for (int t = 1; t < n_tasks; ++t) {
+        const int target_w = static_cast<int>((static_cast<int64_t>(t) * N_toks) / n_tasks);
+        const int32_t* it = std::lower_bound(doc_offsets, doc_offsets + N_docs + 1, target_w);
+        doc_splits[t] = std::max(doc_splits[t - 1], std::min(static_cast<int>(it - doc_offsets), N_docs));
+    }
+
+    parallel_for_chunks(n_tasks, [&](int tid) {
+        const int doc0 = doc_splits[tid], doc1 = doc_splits[tid + 1];
+        if (doc0 >= doc1) return;
+
+        constexpr int Q_STRIP = 64;
+        std::vector<float> cur_max(static_cast<size_t>(Q_toks), -1e30f);
+        alignas(16) float strip_sc[Q_STRIP * 32];
+
+        auto score_4q_block = [&](const uint8_t* blk_ptr, int blk_t0, int blk_valid, int qt, float* dst4x32) {
+#if FS_ARM64 && FS_ENABLE_DOTPROD && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
+            const bool fast_u16 = (LUT_BITS == 6) ? (n_bytes <= 512) : (LUT7_OR_6 ? (n_bytes <= 256) : (n_bytes <= 128));
+            if (fast_u16) {
+                alignas(16) uint16_t sums4[4 * 32];
+                if constexpr (LUT_BITS == 6) {
+                    pq4d_blk32_4q_lut6_2u_kernel(
+                        blk_ptr,
+                        luts.data() + static_cast<size_t>(qt+0)*lut_stride, luts.data() + static_cast<size_t>(qt+1)*lut_stride,
+                        luts.data() + static_cast<size_t>(qt+2)*lut_stride, luts.data() + static_cast<size_t>(qt+3)*lut_stride,
+                        n_bytes, sums4
+                    );
+                } else {
+                    pq4d_blk32_4q_u16_kernel<LUT7_OR_6>(
+                        blk_ptr,
+                        luts.data() + static_cast<size_t>(qt+0)*lut_stride, luts.data() + static_cast<size_t>(qt+1)*lut_stride,
+                        luts.data() + static_cast<size_t>(qt+2)*lut_stride, luts.data() + static_cast<size_t>(qt+3)*lut_stride,
+                        n_bytes, sums4
+                    );
+                }
+                for (int q = 0; q < 4; ++q) {
+                    pq4d_finalize_u16buf_to_f32(sums4 + q*32, blk_valid, l_sc[qt+q], l_bi[qt+q], q_const[qt+q], scale_bias_u16, blk_t0, dst4x32 + q*32);
+                }
+                return;
+            }
+#endif
+            uint32_t sums[32];
+            for (int q = 0; q < 4; ++q) {
+                pq4d_accum_block32_1q_u32<LUT7_OR_6>(blk_ptr, luts.data() + static_cast<size_t>(qt+q)*lut_stride, n_bytes, sums);
+                pq4d_finalize_u32_to_f32(sums, blk_valid, l_sc[qt+q], l_bi[qt+q], q_const[qt+q], scale_bias_u16, blk_t0, dst4x32 + q*32);
+            }
+        };
+
+        auto score_1q_block = [&](const uint8_t* blk_ptr, int blk_t0, int blk_valid, int qt, float* dst32) {
+            uint32_t sums[32];
+            pq4d_accum_block32_1q_u32<LUT7_OR_6>(blk_ptr, luts.data() + static_cast<size_t>(qt)*lut_stride, n_bytes, sums);
+            pq4d_finalize_u32_to_f32(sums, blk_valid, l_sc[qt], l_bi[qt], q_const[qt], scale_bias_u16, blk_t0, dst32);
+        };
+
+        int cur_doc = doc0;
+        while (cur_doc < doc1 && doc_offsets[cur_doc + 1] == doc_offsets[cur_doc]) out_doc_scores[cur_doc++] = -1e30f;
+        if (cur_doc >= doc1) return;
+
+        const int blk_start = doc_offsets[cur_doc] / 32;
+        const int blk_end = (doc_offsets[doc1] + 31) / 32;
+
+        for (int blk = blk_start; blk < blk_end && cur_doc < doc1; ++blk) {
+            const int blk_t0 = blk * 32;
+            const int blk_valid = std::min(32, N_toks - blk_t0);
+            const uint8_t* blk_ptr = packed_blocks + static_cast<size_t>(blk) * blk_stride;
+
+            const int doc_t0 = doc_offsets[cur_doc], doc_t1 = doc_offsets[cur_doc + 1];
+            if (blk_t0 >= doc_t0 && blk_t0 + blk_valid <= doc_t1) {
+                int qt = 0;
+                for (; qt + 4 <= Q_toks; qt += 4) {
+#if FS_ARM64 && FS_ENABLE_DOTPROD && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
+                    const bool fast_u16 = (LUT_BITS == 6) ? (n_bytes <= 512) : (LUT7_OR_6 ? (n_bytes <= 256) : (n_bytes <= 128));
+                    if (fast_u16) {
+                        alignas(16) uint16_t sums4[4 * 32];
+                        if constexpr (LUT_BITS == 6) {
+                            pq4d_blk32_4q_lut6_2u_kernel(
+                                blk_ptr,
+                                luts.data() + static_cast<size_t>(qt+0)*lut_stride, luts.data() + static_cast<size_t>(qt+1)*lut_stride,
+                                luts.data() + static_cast<size_t>(qt+2)*lut_stride, luts.data() + static_cast<size_t>(qt+3)*lut_stride,
+                                n_bytes, sums4
+                            );
+                        } else {
+                            pq4d_blk32_4q_u16_kernel<LUT7_OR_6>(
+                                blk_ptr,
+                                luts.data() + static_cast<size_t>(qt+0)*lut_stride, luts.data() + static_cast<size_t>(qt+1)*lut_stride,
+                                luts.data() + static_cast<size_t>(qt+2)*lut_stride, luts.data() + static_cast<size_t>(qt+3)*lut_stride,
+                                n_bytes, sums4
+                            );
+                        }
+                        for (int q = 0; q < 4; ++q) {
+                            float bm = pq4d_finalize_u16buf_to_f32_max(sums4 + q*32, blk_valid, l_sc[qt+q], l_bi[qt+q], q_const[qt+q], scale_bias_u16, blk_t0, nullptr);
+                            if (bm > cur_max[qt + q]) cur_max[qt + q] = bm;
+                        }
+                        continue;
+                    }
+#endif
+                    score_4q_block(blk_ptr, blk_t0, blk_valid, qt, strip_sc);
+                    for (int q = 0; q < 4; ++q) {
+                        const float* row = strip_sc + q * 32;
+                        float mx = cur_max[qt + q];
+                        for (int j = 0; j < blk_valid; ++j) if (row[j] > mx) mx = row[j];
+                        cur_max[qt + q] = mx;
+                    }
+                }
+                for (; qt < Q_toks; ++qt) {
+                    score_1q_block(blk_ptr, blk_t0, blk_valid, qt, strip_sc);
+                    float mx = cur_max[qt];
+                    for (int j = 0; j < blk_valid; ++j) if (strip_sc[j] > mx) mx = strip_sc[j];
+                    cur_max[qt] = mx;
+                }
+                if (blk_t0 + blk_valid == doc_t1) {
+                    float total = 0.0f;
+                    for (int q = 0; q < Q_toks; ++q) { total += cur_max[q]; cur_max[q] = -1e30f; }
+                    out_doc_scores[cur_doc++] = total;
+                    while (cur_doc < doc1 && doc_offsets[cur_doc + 1] == doc_offsets[cur_doc]) out_doc_scores[cur_doc++] = -1e30f;
+                }
+                continue;
+            }
+
+            struct DocSpan { int doc; int l0; int l1; bool finishes; };
+            DocSpan spans[32];
+            int n_spans = 0, tmp_doc = cur_doc;
+            int lane = std::max(0, doc_offsets[tmp_doc] - blk_t0);
+            while (tmp_doc < doc1 && lane < blk_valid) {
+                const int dt0 = doc_offsets[tmp_doc], dt1 = doc_offsets[tmp_doc + 1];
+                if (dt1 <= dt0) { out_doc_scores[tmp_doc++] = -1e30f; continue; }
+                const int s0 = std::max(lane, dt0 - blk_t0), s1 = std::min(blk_valid, dt1 - blk_t0);
+                if (s1 > s0) {
+                    spans[n_spans++] = DocSpan{tmp_doc, s0, s1, (blk_t0 + s1) == dt1};
+                    lane = s1;
+                    if ((blk_t0 + s1) == dt1) ++tmp_doc; else break;
+                } else {
+                    ++tmp_doc;
+                }
+            }
+            float span_totals[32];
+            for (int si = 0; si < n_spans; ++si) span_totals[si] = 0.0f;
+
+            for (int qs0 = 0; qs0 < Q_toks; qs0 += Q_STRIP) {
+                const int qs1 = std::min(Q_toks, qs0 + Q_STRIP);
+                int qt = qs0;
+                for (; qt + 4 <= qs1; qt += 4) score_4q_block(blk_ptr, blk_t0, blk_valid, qt, strip_sc + (qt - qs0)*32);
+                for (; qt < qs1; ++qt) score_1q_block(blk_ptr, blk_t0, blk_valid, qt, strip_sc + (qt - qs0)*32);
+                for (int si = 0; si < n_spans; ++si) {
+                    const auto& sp = spans[si];
+                    const bool is_carry = (si == 0 && doc_offsets[sp.doc] < blk_t0);
+                    for (int q = qs0; q < qs1; ++q) {
+                        const float* row = strip_sc + (q - qs0) * 32;
+                        float mx = is_carry ? cur_max[q] : -1e30f;
+                        for (int l = sp.l0; l < sp.l1; ++l) if (row[l] > mx) mx = row[l];
+                        if (sp.finishes) { span_totals[si] += mx; if (is_carry) cur_max[q] = -1e30f; }
+                        else { cur_max[q] = mx; }
+                    }
+                }
+            }
+            for (int si = 0; si < n_spans; ++si) if (spans[si].finishes) out_doc_scores[spans[si].doc] = span_totals[si];
+            cur_doc = tmp_doc;
+            while (cur_doc < doc1 && doc_offsets[cur_doc + 1] == doc_offsets[cur_doc]) out_doc_scores[cur_doc++] = -1e30f;
+        }
+        while (cur_doc < doc1) out_doc_scores[cur_doc++] = -1e30f;
+    });
+
+    if (polish_top_r > 0) {
+        const int r_eff = std::min(N_docs, polish_top_r);
+        std::vector<int32_t> cand(static_cast<size_t>(N_docs));
+        for (int d = 0; d < N_docs; ++d) cand[d] = d;
+        if (r_eff < N_docs) {
+            std::nth_element(cand.begin(), cand.begin() + r_eff, cand.end(), [&](int32_t a, int32_t b) {
+                return out_doc_scores[a] > out_doc_scores[b];
+            });
+            cand.resize(static_cast<size_t>(r_eff));
+        }
+        const int p_tasks = (workers > 1 && r_eff >= 8) ? std::min(workers, r_eff) : 1;
+        parallel_for_chunks(p_tasks, [&](int tid) {
+            const int c0 = (tid * r_eff) / p_tasks, c1 = ((tid + 1) * r_eff) / p_tasks;
+            std::vector<uint8_t> doc_codes_buf;
+            for (int ci = c0; ci < c1; ++ci) {
+                const int d = cand[ci], j0 = doc_offsets[d], j1 = doc_offsets[d + 1];
+                const int n_dt = j1 - j0;
+                if (n_dt <= 0) continue;
+                const uint8_t* doc_rows = nullptr;
+                if (raw_codes_u8 != nullptr) {
+                    doc_rows = raw_codes_u8 + static_cast<size_t>(j0) * n_bytes;
+                } else {
+                    doc_codes_buf.resize(static_cast<size_t>(n_dt) * n_bytes);
+                    for (int lt = 0; lt < n_dt; ++lt) {
+                        const int j = j0 + lt;
+                        const uint8_t* bp = packed_blocks + static_cast<size_t>(j >> 5) * blk_stride + (j & 31);
+                        uint8_t* dst = doc_codes_buf.data() + static_cast<size_t>(lt) * n_bytes;
+                        for (int m = 0; m < n_bytes; ++m) dst[m] = bp[static_cast<size_t>(m) * 32];
+                    }
+                    doc_rows = doc_codes_buf.data();
+                }
+                float total = 0.0f;
+                for (int qt = 0; qt < Q_toks; ++qt) {
+                    const float* flq = f32_luts.data() + static_cast<size_t>(qt) * lut_stride;
+                    const float qc = q_const[qt];
+                    float mx = -1e30f;
+                    for (int lt = 0; lt < n_dt; ++lt) {
+                        float sc = pq4d_exact_row_score_f32(doc_rows + static_cast<size_t>(lt) * n_bytes, j0 + lt, n_bytes, flq, qc, scale_bias_u16);
+                        if (sc > mx) mx = sc;
+                    }
+                    total += mx;
+                }
+                out_doc_scores[d] = total;
+            }
+        });
+    }
+}
+
+// ============================================================================
+// PHASE 1C: Zero-Spill FS_NOINLINE gw1b_4bq NEON vcntq_u8 / AVX2 / popcnt64
+// ============================================================================
+
+static FS_NOINLINE void gw1b_4bq_hamming4_1d_kernel(
+    const uint8_t* __restrict__ qp0, const uint8_t* __restrict__ qp1,
+    const uint8_t* __restrict__ qp2, const uint8_t* __restrict__ qp3,
+    const uint8_t* __restrict__ db, int n_bytes, uint32_t* __restrict__ out_h4
+) {
+    uint32_t h0 = 0, h1 = 0, h2 = 0, h3 = 0;
+    int b = 0;
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+    uint32x4_t a0 = vdupq_n_u32(0), a1 = vdupq_n_u32(0), a2 = vdupq_n_u32(0), a3 = vdupq_n_u32(0);
+    for (; b + 32 <= n_bytes; b += 32) {
+        uint8x16_t d0 = vld1q_u8(db+b+0), d1 = vld1q_u8(db+b+16);
+        auto step = [&](const uint8_t* qp, uint32x4_t& acc) {
+            uint8x16_t c0 = vcntq_u8(veorq_u8(d0, vld1q_u8(qp+b+0)));
+            uint8x16_t c1 = vcntq_u8(veorq_u8(d1, vld1q_u8(qp+b+16)));
+            acc = vpadalq_u16(acc, vpaddlq_u8(vaddq_u8(c0, c1)));
+        };
+        step(qp0, a0); step(qp1, a1); step(qp2, a2); step(qp3, a3);
+    }
+    for (; b + 16 <= n_bytes; b += 16) {
+        uint8x16_t d0 = vld1q_u8(db + b);
+        a0 = vpadalq_u16(a0, vpaddlq_u8(vcntq_u8(veorq_u8(d0, vld1q_u8(qp0+b)))));
+        a1 = vpadalq_u16(a1, vpaddlq_u8(vcntq_u8(veorq_u8(d0, vld1q_u8(qp1+b)))));
+        a2 = vpadalq_u16(a2, vpaddlq_u8(vcntq_u8(veorq_u8(d0, vld1q_u8(qp2+b)))));
+        a3 = vpadalq_u16(a3, vpaddlq_u8(vcntq_u8(veorq_u8(d0, vld1q_u8(qp3+b)))));
+    }
+    h0 = vaddvq_u32(a0); h1 = vaddvq_u32(a1); h2 = vaddvq_u32(a2); h3 = vaddvq_u32(a3);
+#elif FS_X86_64 && (FS_ENABLE_AVX2 || FS_ENABLE_AVX512)
+    const __m256i lut = _mm256_setr_epi8(
+        0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4, 0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4
+    );
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    const __m256i zero = _mm256_setzero_si256();
+    __m256i a0 = zero, a1 = zero, a2 = zero, a3 = zero;
+    for (; b + 32 <= n_bytes; b += 32) {
+        __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(db + b));
+        auto step = [&](const uint8_t* qp, __m256i& acc) {
+            __m256i x = _mm256_xor_si256(d, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qp + b)));
+            __m256i lo = _mm256_shuffle_epi8(lut, _mm256_and_si256(x, m0f));
+            __m256i hi = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(x, 4), m0f));
+            acc = _mm256_add_epi64(acc, _mm256_sad_epu8(_mm256_add_epi8(lo, hi), zero));
+        };
+        step(qp0, a0); step(qp1, a1); step(qp2, a2); step(qp3, a3);
+    }
+    auto hsum = [](__m256i v) -> uint32_t {
+        uint64_t t[4]; _mm256_storeu_si256(reinterpret_cast<__m256i*>(t), v);
+        return static_cast<uint32_t>(t[0] + t[1] + t[2] + t[3]);
+    };
+    h0 = hsum(a0); h1 = hsum(a1); h2 = hsum(a2); h3 = hsum(a3);
+#endif
+    for (; b + 8 <= n_bytes; b += 8) {
+        uint64_t dv, q0, q1, q2, q3;
+        std::memcpy(&dv, db+b, 8); std::memcpy(&q0, qp0+b, 8); std::memcpy(&q1, qp1+b, 8);
+        std::memcpy(&q2, qp2+b, 8); std::memcpy(&q3, qp3+b, 8);
+        h0 += popcnt64(dv^q0); h1 += popcnt64(dv^q1); h2 += popcnt64(dv^q2); h3 += popcnt64(dv^q3);
+    }
+    for (; b < n_bytes; ++b) {
+        uint64_t dv = db[b];
+        h0 += popcnt64(dv^qp0[b]); h1 += popcnt64(dv^qp1[b]); h2 += popcnt64(dv^qp2[b]); h3 += popcnt64(dv^qp3[b]);
+    }
+    out_h4[0] = h0; out_h4[1] = h1; out_h4[2] = h2; out_h4[3] = h3;
+}
+
+// ============================================================================
+// PHASE 2: Zero-Spill FS_NOINLINE nf4_vqtbl & binary_nf4 Kernels
+// ============================================================================
+
+alignas(16) static constexpr int8_t NF4_LUT_I8[16] = {
+    -127, -96, -75, -58, -44, -31, -18, -6,
+       6,  18,  31,  44,  58,  75,  96, 127
+};
+
+static constexpr float NF4_MIDPOINTS_I8[15] = {
+    -111.5f, -85.5f, -66.5f, -51.0f, -37.5f, -24.5f, -12.0f,
+       0.0f,
+      12.0f,  24.5f,  37.5f,  51.0f,  66.5f,  85.5f, 111.5f
+};
+
+static constexpr float NF4_GAUSS_SCALE = 46.47600f;
+
+static FS_NOINLINE void hamming_distance_4q_1d(
+    const uint8_t* __restrict__ q0, const uint8_t* __restrict__ q1,
+    const uint8_t* __restrict__ q2, const uint8_t* __restrict__ q3,
+    const uint8_t* __restrict__ db, int n_bytes, uint16_t* __restrict__ out4
+) {
+    uint32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+    int b = 0;
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+    uint32x4_t a0 = vdupq_n_u32(0), a1 = vdupq_n_u32(0), a2 = vdupq_n_u32(0), a3 = vdupq_n_u32(0);
+    for (; b + 64 <= n_bytes; b += 64) {
+        uint8x16_t v0 = vld1q_u8(db+b+0), v1 = vld1q_u8(db+b+16), v2 = vld1q_u8(db+b+32), v3 = vld1q_u8(db+b+48);
+        auto step = [&](const uint8_t* qp, uint32x4_t& acc) {
+            uint8x16_t p0 = vcntq_u8(veorq_u8(v0, vld1q_u8(qp+b+0)));
+            uint8x16_t p1 = vcntq_u8(veorq_u8(v1, vld1q_u8(qp+b+16)));
+            uint8x16_t p2 = vcntq_u8(veorq_u8(v2, vld1q_u8(qp+b+32)));
+            uint8x16_t p3 = vcntq_u8(veorq_u8(v3, vld1q_u8(qp+b+48)));
+            acc = vpadalq_u16(acc, vpaddlq_u8(vaddq_u8(vaddq_u8(p0, p1), vaddq_u8(p2, p3))));
+        };
+        step(q0, a0); step(q1, a1); step(q2, a2); step(q3, a3);
+    }
+    for (; b + 16 <= n_bytes; b += 16) {
+        uint8x16_t v0 = vld1q_u8(db + b);
+        a0 = vpadalq_u16(a0, vpaddlq_u8(vcntq_u8(veorq_u8(v0, vld1q_u8(q0+b)))));
+        a1 = vpadalq_u16(a1, vpaddlq_u8(vcntq_u8(veorq_u8(v0, vld1q_u8(q1+b)))));
+        a2 = vpadalq_u16(a2, vpaddlq_u8(vcntq_u8(veorq_u8(v0, vld1q_u8(q2+b)))));
+        a3 = vpadalq_u16(a3, vpaddlq_u8(vcntq_u8(veorq_u8(v0, vld1q_u8(q3+b)))));
+    }
+    d0 = vaddvq_u32(a0); d1 = vaddvq_u32(a1); d2 = vaddvq_u32(a2); d3 = vaddvq_u32(a3);
+#endif
+    for (; b + 8 <= n_bytes; b += 8) {
+        uint64_t dv, w0, w1, w2, w3;
+        std::memcpy(&dv, db+b, 8); std::memcpy(&w0, q0+b, 8); std::memcpy(&w1, q1+b, 8);
+        std::memcpy(&w2, q2+b, 8); std::memcpy(&w3, q3+b, 8);
+        d0 += popcnt64(dv^w0); d1 += popcnt64(dv^w1); d2 += popcnt64(dv^w2); d3 += popcnt64(dv^w3);
+    }
+    for (; b < n_bytes; ++b) {
+        uint64_t dv = db[b];
+        d0 += popcnt64(dv^q0[b]); d1 += popcnt64(dv^q1[b]); d2 += popcnt64(dv^q2[b]); d3 += popcnt64(dv^q3[b]);
+    }
+    out4[0]=static_cast<uint16_t>(d0); out4[1]=static_cast<uint16_t>(d1);
+    out4[2]=static_cast<uint16_t>(d2); out4[3]=static_cast<uint16_t>(d3);
+}
+
+static void prepare_q_eo_i8(const int8_t* __restrict__ q_i8, int Q, int D, int8_t* __restrict__ q_eo) {
+    const int d_vec = (D / 32) * 32;
+    for (int qi = 0; qi < Q; ++qi) {
+        const int8_t* src = q_i8 + static_cast<size_t>(qi) * D;
+        int8_t* dst = q_eo + static_cast<size_t>(qi) * D;
+        int k = 0;
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+        for (; k < d_vec; k += 32) {
+            int8x16x2_t pair = vld2q_s8(src + k);
+            vst1q_s8(dst + k + 0, pair.val[0]);
+            vst1q_s8(dst + k + 16, pair.val[1]);
+        }
+#else
+        for (; k < d_vec; k += 32) {
+            for (int j = 0; j < 16; ++j) { dst[k + j] = src[k + 2*j]; dst[k + 16 + j] = src[k + 2*j + 1]; }
+        }
+#endif
+        for (; k < D; ++k) dst[k] = src[k];
+    }
+}
+
+static FS_NOINLINE int32_t dot_nf4_1q_1d(const int8_t* __restrict__ qe, const uint8_t* __restrict__ dn, int D) {
+    int k = 0;
+    int32_t dot = 0;
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+    const int8x16_t lut = vld1q_s8(NF4_LUT_I8);
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    int32x4_t a0=vdupq_n_s32(0), a1=vdupq_n_s32(0), a2=vdupq_n_s32(0), a3=vdupq_n_s32(0);
+    for (; k + 64 <= D; k += 64) {
+        uint8x16_t p0 = vld1q_u8(dn + (k >> 1));
+        uint8x16_t p1 = vld1q_u8(dn + (k >> 1) + 16);
+        a0 = vdotq_s32(a0, vld1q_s8(qe + k + 0),  vqtbl1q_s8(lut, vandq_u8(p0, m0f)));
+        a1 = vdotq_s32(a1, vld1q_s8(qe + k + 16), vqtbl1q_s8(lut, vshrq_n_u8(p0, 4)));
+        a2 = vdotq_s32(a2, vld1q_s8(qe + k + 32), vqtbl1q_s8(lut, vandq_u8(p1, m0f)));
+        a3 = vdotq_s32(a3, vld1q_s8(qe + k + 48), vqtbl1q_s8(lut, vshrq_n_u8(p1, 4)));
+    }
+    for (; k + 32 <= D; k += 32) {
+        uint8x16_t p0 = vld1q_u8(dn + (k >> 1));
+        a0 = vdotq_s32(a0, vld1q_s8(qe + k + 0),  vqtbl1q_s8(lut, vandq_u8(p0, m0f)));
+        a1 = vdotq_s32(a1, vld1q_s8(qe + k + 16), vqtbl1q_s8(lut, vshrq_n_u8(p0, 4)));
+    }
+    dot = vaddvq_s32(vaddq_s32(vaddq_s32(a0, a1), vaddq_s32(a2, a3)));
+#elif FS_X86_64 && (FS_ENABLE_AVX2 || FS_ENABLE_AVX512)
+    const __m256i lut256 = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(NF4_LUT_I8)));
+    const __m128i m0f128 = _mm_set1_epi8(0x0F);
+    __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+    for (; k + 32 <= D; k += 32) {
+        __m128i p = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dn + (k >> 1)));
+        __m256i d256 = _mm256_shuffle_epi8(lut256, _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(p, 4), m0f128), _mm_and_si128(p, m0f128)));
+        __m256i de = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(d256));
+        __m256i do_ = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(d256, 1));
+        a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qe + k))), de));
+        a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qe + k + 16))), do_));
+    }
+    __m256i s256 = _mm256_add_epi32(a0, a1);
+    __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(s256), _mm256_extracti128_si256(s256, 1));
+    s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, 0x4E));
+    s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, 0xB1));
+    dot = _mm_cvtsi128_si32(s128);
+#else
+    const int d_vec = (D / 32) * 32;
+    for (; k < d_vec; k += 32) {
+        const uint8_t* p = dn + (k >> 1);
+        for (int j = 0; j < 16; ++j) {
+            uint8_t b = p[j];
+            dot += static_cast<int32_t>(qe[k + j]) * static_cast<int32_t>(NF4_LUT_I8[b & 0x0Fu]);
+            dot += static_cast<int32_t>(qe[k + 16 + j]) * static_cast<int32_t>(NF4_LUT_I8[b >> 4]);
+        }
+    }
+#endif
+    for (; k < D; ++k) {
+        uint8_t b = dn[k >> 1];
+        dot += static_cast<int32_t>(qe[k]) * static_cast<int32_t>(NF4_LUT_I8[(k & 1) ? (b >> 4) : (b & 0x0Fu)]);
+    }
+    return dot;
+}
+
+// 4 queries x 2 docs: loads q0..q3 ONCE per 2 docs, 16 independent accumulators, ZERO spills!
+static FS_NOINLINE void dot_nf4_4q_2d(
+    const int8_t* __restrict__ q0, const int8_t* __restrict__ q1,
+    const int8_t* __restrict__ q2, const int8_t* __restrict__ q3,
+    const uint8_t* __restrict__ dn0, const uint8_t* __restrict__ dn1,
+    int D, int32_t* __restrict__ out_d0_4, int32_t* __restrict__ out_d1_4
+) {
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+    const int8x16_t lut = vld1q_s8(NF4_LUT_I8);
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    int32x4_t a0=vdupq_n_s32(0), b0=vdupq_n_s32(0), a1=vdupq_n_s32(0), b1=vdupq_n_s32(0);
+    int32x4_t a2=vdupq_n_s32(0), b2=vdupq_n_s32(0), a3=vdupq_n_s32(0), b3=vdupq_n_s32(0);
+    int32x4_t c0=vdupq_n_s32(0), d0=vdupq_n_s32(0), c1=vdupq_n_s32(0), d1=vdupq_n_s32(0);
+    int32x4_t c2=vdupq_n_s32(0), d2=vdupq_n_s32(0), c3=vdupq_n_s32(0), d3=vdupq_n_s32(0);
+    int k = 0;
+    for (; k + 32 <= D; k += 32) {
+        const int off = k >> 1;
+        uint8x16_t p0 = vld1q_u8(dn0 + off), p1 = vld1q_u8(dn1 + off);
+        int8x16_t e0 = vqtbl1q_s8(lut, vandq_u8(p0, m0f)), o0 = vqtbl1q_s8(lut, vshrq_n_u8(p0, 4));
+        int8x16_t e1 = vqtbl1q_s8(lut, vandq_u8(p1, m0f)), o1 = vqtbl1q_s8(lut, vshrq_n_u8(p1, 4));
+        int8x16_t qe, qo;
+        qe = vld1q_s8(q0 + k); qo = vld1q_s8(q0 + k + 16);
+        a0 = vdotq_s32(a0, qe, e0); b0 = vdotq_s32(b0, qo, o0); c0 = vdotq_s32(c0, qe, e1); d0 = vdotq_s32(d0, qo, o1);
+        qe = vld1q_s8(q1 + k); qo = vld1q_s8(q1 + k + 16);
+        a1 = vdotq_s32(a1, qe, e0); b1 = vdotq_s32(b1, qo, o0); c1 = vdotq_s32(c1, qe, e1); d1 = vdotq_s32(d1, qo, o1);
+        qe = vld1q_s8(q2 + k); qo = vld1q_s8(q2 + k + 16);
+        a2 = vdotq_s32(a2, qe, e0); b2 = vdotq_s32(b2, qo, o0); c2 = vdotq_s32(c2, qe, e1); d2 = vdotq_s32(d2, qo, o1);
+        qe = vld1q_s8(q3 + k); qo = vld1q_s8(q3 + k + 16);
+        a3 = vdotq_s32(a3, qe, e0); b3 = vdotq_s32(b3, qo, o0); c3 = vdotq_s32(c3, qe, e1); d3 = vdotq_s32(d3, qo, o1);
+    }
+    int32_t r0[4] = {vaddvq_s32(vaddq_s32(a0,b0)), vaddvq_s32(vaddq_s32(a1,b1)), vaddvq_s32(vaddq_s32(a2,b2)), vaddvq_s32(vaddq_s32(a3,b3))};
+    int32_t r1[4] = {vaddvq_s32(vaddq_s32(c0,d0)), vaddvq_s32(vaddq_s32(c1,d1)), vaddvq_s32(vaddq_s32(c2,d2)), vaddvq_s32(vaddq_s32(c3,d3))};
+    for (; k < D; ++k) {
+        int bi = k >> 1;
+        int32_t v0 = NF4_LUT_I8[(k & 1) ? (dn0[bi] >> 4) : (dn0[bi] & 0x0Fu)];
+        int32_t v1 = NF4_LUT_I8[(k & 1) ? (dn1[bi] >> 4) : (dn1[bi] & 0x0Fu)];
+        r0[0]+=q0[k]*v0; r0[1]+=q1[k]*v0; r0[2]+=q2[k]*v0; r0[3]+=q3[k]*v0;
+        r1[0]+=q0[k]*v1; r1[1]+=q1[k]*v1; r1[2]+=q2[k]*v1; r1[3]+=q3[k]*v1;
+    }
+    for (int i = 0; i < 4; ++i) { out_d0_4[i] = r0[i]; out_d1_4[i] = r1[i]; }
+#else
+    out_d0_4[0]=dot_nf4_1q_1d(q0,dn0,D); out_d0_4[1]=dot_nf4_1q_1d(q1,dn0,D); out_d0_4[2]=dot_nf4_1q_1d(q2,dn0,D); out_d0_4[3]=dot_nf4_1q_1d(q3,dn0,D);
+    out_d1_4[0]=dot_nf4_1q_1d(q0,dn1,D); out_d1_4[1]=dot_nf4_1q_1d(q1,dn1,D); out_d1_4[2]=dot_nf4_1q_1d(q2,dn1,D); out_d1_4[3]=dot_nf4_1q_1d(q3,dn1,D);
+#endif
+}
+
+static FS_NOINLINE void dot_nf4_4q_1d(
+    const int8_t* __restrict__ q0, const int8_t* __restrict__ q1,
+    const int8_t* __restrict__ q2, const int8_t* __restrict__ q3,
+    const uint8_t* __restrict__ dn, int D, int32_t* __restrict__ out4
+) {
+    int k = 0;
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+    const int8x16_t lut = vld1q_s8(NF4_LUT_I8);
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    int32x4_t a0=vdupq_n_s32(0), b0=vdupq_n_s32(0), a1=vdupq_n_s32(0), b1=vdupq_n_s32(0);
+    int32x4_t a2=vdupq_n_s32(0), b2=vdupq_n_s32(0), a3=vdupq_n_s32(0), b3=vdupq_n_s32(0);
+    for (; k + 32 <= D; k += 32) {
+        uint8x16_t p = vld1q_u8(dn + (k >> 1));
+        int8x16_t de = vqtbl1q_s8(lut, vandq_u8(p, m0f)), do_ = vqtbl1q_s8(lut, vshrq_n_u8(p, 4));
+        a0=vdotq_s32(a0,vld1q_s8(q0+k),de); b0=vdotq_s32(b0,vld1q_s8(q0+k+16),do_);
+        a1=vdotq_s32(a1,vld1q_s8(q1+k),de); b1=vdotq_s32(b1,vld1q_s8(q1+k+16),do_);
+        a2=vdotq_s32(a2,vld1q_s8(q2+k),de); b2=vdotq_s32(b2,vld1q_s8(q2+k+16),do_);
+        a3=vdotq_s32(a3,vld1q_s8(q3+k),de); b3=vdotq_s32(b3,vld1q_s8(q3+k+16),do_);
+    }
+    int32_t s0=vaddvq_s32(vaddq_s32(a0,b0)), s1=vaddvq_s32(vaddq_s32(a1,b1));
+    int32_t s2=vaddvq_s32(vaddq_s32(a2,b2)), s3=vaddvq_s32(vaddq_s32(a3,b3));
+#elif FS_X86_64 && (FS_ENABLE_AVX2 || FS_ENABLE_AVX512)
+    const __m256i lut256 = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(NF4_LUT_I8)));
+    const __m128i m0f128 = _mm_set1_epi8(0x0F);
+    __m256i a0=_mm256_setzero_si256(), a1=_mm256_setzero_si256(), a2=_mm256_setzero_si256(), a3=_mm256_setzero_si256();
+    for (; k + 32 <= D; k += 32) {
+        __m128i p = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dn + (k >> 1)));
+        __m256i d256 = _mm256_shuffle_epi8(lut256, _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(p, 4), m0f128), _mm_and_si128(p, m0f128)));
+        __m256i de = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(d256));
+        __m256i do_ = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(d256, 1));
+        auto step = [&](const int8_t* qr, __m256i& acc) {
+            __m256i qe = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qr + k)));
+            __m256i qo = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qr + k + 16)));
+            acc = _mm256_add_epi32(acc, _mm256_add_epi32(_mm256_madd_epi16(qe, de), _mm256_madd_epi16(qo, do_)));
+        };
+        step(q0, a0); step(q1, a1); step(q2, a2); step(q3, a3);
+    }
+    auto hsum = [](__m256i v) -> int32_t {
+        __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+        s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+        s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+        return _mm_cvtsi128_si32(s);
+    };
+    int32_t s0=hsum(a0), s1=hsum(a1), s2=hsum(a2), s3=hsum(a3);
+#else
+    int32_t s0=0, s1=0, s2=0, s3=0;
+    const int d_vec = (D / 32) * 32;
+    for (; k < d_vec; k += 32) {
+        const uint8_t* p = dn + (k >> 1);
+        for (int j = 0; j < 16; ++j) {
+            uint8_t b = p[j]; int32_t ve = NF4_LUT_I8[b & 0x0Fu], vo = NF4_LUT_I8[b >> 4];
+            s0+=q0[k+j]*ve+q0[k+16+j]*vo; s1+=q1[k+j]*ve+q1[k+16+j]*vo;
+            s2+=q2[k+j]*ve+q2[k+16+j]*vo; s3+=q3[k+j]*ve+q3[k+16+j]*vo;
+        }
+    }
+#endif
+    for (; k < D; ++k) {
+        uint8_t b = dn[k >> 1]; int32_t dv = NF4_LUT_I8[(k & 1) ? (b >> 4) : (b & 0x0Fu)];
+        s0+=q0[k]*dv; s1+=q1[k]*dv; s2+=q2[k]*dv; s3+=q3[k]*dv;
+    }
+    out4[0]=s0; out4[1]=s1; out4[2]=s2; out4[3]=s3;
+}
+
+// 8 queries x 2 docs SDOT: 16 accumulators, even-then-odd pass => ZERO register spills!
+static FS_NOINLINE void dot_nf4_8q_2d_sdot(
+    const int8_t* __restrict__ q0, const int8_t* __restrict__ q1,
+    const int8_t* __restrict__ q2, const int8_t* __restrict__ q3,
+    const int8_t* __restrict__ q4, const int8_t* __restrict__ q5,
+    const int8_t* __restrict__ q6, const int8_t* __restrict__ q7,
+    const uint8_t* __restrict__ dn0, const uint8_t* __restrict__ dn1,
+    int D, int32_t* __restrict__ o0, int32_t* __restrict__ o1
+) {
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+    const int8x16_t lut = vld1q_s8(NF4_LUT_I8);
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    int32x4_t a0=vdupq_n_s32(0), a1=vdupq_n_s32(0), a2=vdupq_n_s32(0), a3=vdupq_n_s32(0);
+    int32x4_t a4=vdupq_n_s32(0), a5=vdupq_n_s32(0), a6=vdupq_n_s32(0), a7=vdupq_n_s32(0);
+    int32x4_t b0=vdupq_n_s32(0), b1=vdupq_n_s32(0), b2=vdupq_n_s32(0), b3=vdupq_n_s32(0);
+    int32x4_t b4=vdupq_n_s32(0), b5=vdupq_n_s32(0), b6=vdupq_n_s32(0), b7=vdupq_n_s32(0);
+    int k = 0;
+    for (; k + 32 <= D; k += 32) {
+        const int off = k >> 1;
+        uint8x16_t p0 = vld1q_u8(dn0 + off), p1 = vld1q_u8(dn1 + off);
+        int8x16_t d0e = vqtbl1q_s8(lut, vandq_u8(p0, m0f));
+        int8x16_t d1e = vqtbl1q_s8(lut, vandq_u8(p1, m0f));
+        int8x16_t t0=vld1q_s8(q0+k), t1=vld1q_s8(q1+k), t2=vld1q_s8(q2+k), t3=vld1q_s8(q3+k);
+        a0=vdotq_s32(a0,t0,d0e); b0=vdotq_s32(b0,t0,d1e);
+        a1=vdotq_s32(a1,t1,d0e); b1=vdotq_s32(b1,t1,d1e);
+        a2=vdotq_s32(a2,t2,d0e); b2=vdotq_s32(b2,t2,d1e);
+        a3=vdotq_s32(a3,t3,d0e); b3=vdotq_s32(b3,t3,d1e);
+        int8x16_t t4=vld1q_s8(q4+k), t5=vld1q_s8(q5+k), t6=vld1q_s8(q6+k), t7=vld1q_s8(q7+k);
+        a4=vdotq_s32(a4,t4,d0e); b4=vdotq_s32(b4,t4,d1e);
+        a5=vdotq_s32(a5,t5,d0e); b5=vdotq_s32(b5,t5,d1e);
+        a6=vdotq_s32(a6,t6,d0e); b6=vdotq_s32(b6,t6,d1e);
+        a7=vdotq_s32(a7,t7,d0e); b7=vdotq_s32(b7,t7,d1e);
+
+        int8x16_t d0o = vqtbl1q_s8(lut, vshrq_n_u8(p0, 4));
+        int8x16_t d1o = vqtbl1q_s8(lut, vshrq_n_u8(p1, 4));
+        t0=vld1q_s8(q0+k+16); t1=vld1q_s8(q1+k+16); t2=vld1q_s8(q2+k+16); t3=vld1q_s8(q3+k+16);
+        a0=vdotq_s32(a0,t0,d0o); b0=vdotq_s32(b0,t0,d1o);
+        a1=vdotq_s32(a1,t1,d0o); b1=vdotq_s32(b1,t1,d1o);
+        a2=vdotq_s32(a2,t2,d0o); b2=vdotq_s32(b2,t2,d1o);
+        a3=vdotq_s32(a3,t3,d0o); b3=vdotq_s32(b3,t3,d1o);
+        t4=vld1q_s8(q4+k+16); t5=vld1q_s8(q5+k+16); t6=vld1q_s8(q6+k+16); t7=vld1q_s8(q7+k+16);
+        a4=vdotq_s32(a4,t4,d0o); b4=vdotq_s32(b4,t4,d1o);
+        a5=vdotq_s32(a5,t5,d0o); b5=vdotq_s32(b5,t5,d1o);
+        a6=vdotq_s32(a6,t6,d0o); b6=vdotq_s32(b6,t6,d1o);
+        a7=vdotq_s32(a7,t7,d0o); b7=vdotq_s32(b7,t7,d1o);
+    }
+    int32_t r0[8] = {
+        vaddvq_s32(a0), vaddvq_s32(a1), vaddvq_s32(a2), vaddvq_s32(a3),
+        vaddvq_s32(a4), vaddvq_s32(a5), vaddvq_s32(a6), vaddvq_s32(a7)
+    };
+    int32_t r1[8] = {
+        vaddvq_s32(b0), vaddvq_s32(b1), vaddvq_s32(b2), vaddvq_s32(b3),
+        vaddvq_s32(b4), vaddvq_s32(b5), vaddvq_s32(b6), vaddvq_s32(b7)
+    };
+    for (; k < D; ++k) {
+        const int bi = k >> 1;
+        const int32_t v0 = NF4_LUT_I8[(k & 1) ? (dn0[bi] >> 4) : (dn0[bi] & 0x0Fu)];
+        const int32_t v1 = NF4_LUT_I8[(k & 1) ? (dn1[bi] >> 4) : (dn1[bi] & 0x0Fu)];
+        r0[0]+=q0[k]*v0; r0[1]+=q1[k]*v0; r0[2]+=q2[k]*v0; r0[3]+=q3[k]*v0;
+        r0[4]+=q4[k]*v0; r0[5]+=q5[k]*v0; r0[6]+=q6[k]*v0; r0[7]+=q7[k]*v0;
+        r1[0]+=q0[k]*v1; r1[1]+=q1[k]*v1; r1[2]+=q2[k]*v1; r1[3]+=q3[k]*v1;
+        r1[4]+=q4[k]*v1; r1[5]+=q5[k]*v1; r1[6]+=q6[k]*v1; r1[7]+=q7[k]*v1;
+    }
+    for (int i = 0; i < 8; ++i) { o0[i] = r0[i]; o1[i] = r1[i]; }
+#else
+    dot_nf4_4q_1d(q0, q1, q2, q3, dn0, D, o0);
+    dot_nf4_4q_1d(q4, q5, q6, q7, dn0, D, o0 + 4);
+    dot_nf4_4q_1d(q0, q1, q2, q3, dn1, D, o1);
+    dot_nf4_4q_1d(q4, q5, q6, q7, dn1, D, o1 + 4);
+#endif
+}
+
+static inline uint8_t nf4_quantize_scalar_code(float scaled_val) {
+    int idx = (scaled_val >= NF4_MIDPOINTS_I8[7]) ? 8 : 0;
+    idx += (scaled_val >= NF4_MIDPOINTS_I8[idx + 3]) ? 4 : 0;
+    idx += (scaled_val >= NF4_MIDPOINTS_I8[idx + 1]) ? 2 : 0;
+    if (idx < 15 && scaled_val >= NF4_MIDPOINTS_I8[idx]) idx += 1;
+    return static_cast<uint8_t>(idx);
+}
+
 
 } // namespace
 
@@ -1630,6 +3403,864 @@ void fast_cpu_binary_doc_rerank_int8(
     }
 }
 
+
+void fast_cpu_rht_transform(
+    const float* __restrict__ in_f32, int N, int D, uint64_t seed, int inverse, int max_threads,
+    float* __restrict__ out_f32
+) {
+    if (N <= 0 || D <= 0) return;
+    const int blk = resolve_rht_block_size(D);
+    if (blk <= 1) { if (in_f32 != out_f32) std::memcpy(out_f32, in_f32, static_cast<size_t>(N)*D*sizeof(float)); return; }
+    std::vector<float> r1(static_cast<size_t>(D)), r2(static_cast<size_t>(D));
+    make_rht_signs(D, seed, r1.data(), r2.data());
+    const int workers = detect_worker_threads(max_threads);
+    const int n_tasks = (workers <= 1 || static_cast<uint64_t>(N)*D < (1ULL << 17)) ? 1 : std::min(workers, std::max(1, N / 64));
+    parallel_for_chunks(n_tasks, [&](int tid) {
+        const int r0 = (tid * N) / n_tasks, r1_i = ((tid + 1) * N) / n_tasks;
+        std::vector<float> tmp(static_cast<size_t>(D));
+        for (int row = r0; row < r1_i; ++row) {
+            const float* s = in_f32 + static_cast<size_t>(row) * D;
+            float* d = out_f32 + static_cast<size_t>(row) * D;
+            if (inverse) rht_inverse_row(s, r1.data(), r2.data(), D, blk, tmp.data(), d);
+            else rht_forward_row(s, r1.data(), r2.data(), D, blk, tmp.data(), d);
+        }
+    });
+}
+
+void fast_cpu_pq4d_c16_pack_blocks(
+    const uint8_t* __restrict__ codes_u8, int N, int n_bytes, int max_threads, uint8_t* __restrict__ packed_blocks
+) {
+    if (N <= 0 || n_bytes <= 0) return;
+    const int n_blocks = (N + 31) / 32;
+    const size_t blk_stride = static_cast<size_t>(n_bytes) * 32;
+    const int workers = detect_worker_threads(max_threads);
+    const int n_tasks = (workers <= 1 || static_cast<uint64_t>(N)*n_bytes < (1ULL << 19)) ? 1 : std::min(workers, std::max(1, n_blocks / 16));
+    parallel_for_chunks(n_tasks, [&](int tid) {
+        const int b0 = (tid * n_blocks) / n_tasks, b1 = ((tid + 1) * n_blocks) / n_tasks;
+        for (int blk = b0; blk < b1; ++blk) {
+            const int d_base = blk * 32;
+            uint8_t* dst = packed_blocks + static_cast<size_t>(blk) * blk_stride;
+            if (d_base + 32 <= N) {
+                int m = 0;
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+                for (; m + 16 <= n_bytes; m += 16) {
+                    neon_transpose_16x16_u8(codes_u8 + static_cast<size_t>(d_base)*n_bytes + m, static_cast<size_t>(n_bytes), dst + static_cast<size_t>(m)*32, 32);
+                    neon_transpose_16x16_u8(codes_u8 + static_cast<size_t>(d_base+16)*n_bytes + m, static_cast<size_t>(n_bytes), dst + static_cast<size_t>(m)*32 + 16, 32);
+                }
+#endif
+                for (; m < n_bytes; ++m) {
+                    uint8_t* dm = dst + static_cast<size_t>(m)*32;
+                    for (int j = 0; j < 32; ++j) dm[j] = codes_u8[static_cast<size_t>(d_base+j)*n_bytes + m];
+                }
+            } else {
+                const int valid = N - d_base;
+                for (int m = 0; m < n_bytes; ++m) {
+                    uint8_t* dm = dst + static_cast<size_t>(m)*32;
+                    for (int j = 0; j < valid; ++j) dm[j] = codes_u8[static_cast<size_t>(d_base+j)*n_bytes + m];
+                    for (int j = valid; j < 32; ++j) dm[j] = 0u;
+                }
+            }
+        }
+    });
+}
+
+void fast_cpu_pq4d_c16_scores(
+    const float* __restrict__ q_c_rot, const float* __restrict__ q_const,
+    const float* __restrict__ codebook_f32, const uint8_t* __restrict__ packed_blocks,
+    const uint16_t* __restrict__ scale_bias_u16, int Q, int N, int D, int lut_bits, int max_threads,
+    float* __restrict__ out_scores
+) {
+    if (lut_bits == 6) pq4d_c16_scores_impl<6>(q_c_rot, q_const, codebook_f32, packed_blocks, scale_bias_u16, Q, N, D, max_threads, out_scores);
+    else if (lut_bits == 7) pq4d_c16_scores_impl<7>(q_c_rot, q_const, codebook_f32, packed_blocks, scale_bias_u16, Q, N, D, max_threads, out_scores);
+    else pq4d_c16_scores_impl<8>(q_c_rot, q_const, codebook_f32, packed_blocks, scale_bias_u16, Q, N, D, max_threads, out_scores);
+}
+
+void fast_cpu_pq4d_c16_topk(
+    const float* __restrict__ q_c_rot, const float* __restrict__ q_const,
+    const float* __restrict__ codebook_f32, const uint8_t* __restrict__ packed_blocks,
+    const uint8_t* __restrict__ raw_codes_u8,
+    const uint16_t* __restrict__ scale_bias_u16, int Q, int N, int D, int top_k, int lut_bits, int polish_extra, int max_threads,
+    int32_t* __restrict__ out_indices, float* __restrict__ out_scores
+) {
+    if (lut_bits == 6) pq4d_c16_topk_impl<6>(q_c_rot, q_const, codebook_f32, packed_blocks, raw_codes_u8, scale_bias_u16, Q, N, D, top_k, polish_extra, max_threads, out_indices, out_scores);
+    else if (lut_bits == 7) pq4d_c16_topk_impl<7>(q_c_rot, q_const, codebook_f32, packed_blocks, raw_codes_u8, scale_bias_u16, Q, N, D, top_k, polish_extra, max_threads, out_indices, out_scores);
+    else pq4d_c16_topk_impl<8>(q_c_rot, q_const, codebook_f32, packed_blocks, raw_codes_u8, scale_bias_u16, Q, N, D, top_k, polish_extra, max_threads, out_indices, out_scores);
+}
+
+void fast_cpu_pq4d_c16_maxsim_scores(
+    const float* __restrict__ q_c_rot, const float* __restrict__ q_const,
+    const float* __restrict__ codebook_f32, const uint8_t* __restrict__ packed_blocks,
+    const uint8_t* __restrict__ raw_codes_u8,
+    const uint16_t* __restrict__ scale_bias_u16, const int32_t* __restrict__ doc_offsets,
+    int Q_toks, int N_docs, int D, int lut_bits, int polish_top_r, int max_threads,
+    float* __restrict__ out_doc_scores
+) {
+    if (lut_bits == 6) pq4d_c16_maxsim_scores_impl<6>(q_c_rot, q_const, codebook_f32, packed_blocks, raw_codes_u8, scale_bias_u16, doc_offsets, Q_toks, N_docs, D, polish_top_r, max_threads, out_doc_scores);
+    else if (lut_bits == 7) pq4d_c16_maxsim_scores_impl<7>(q_c_rot, q_const, codebook_f32, packed_blocks, raw_codes_u8, scale_bias_u16, doc_offsets, Q_toks, N_docs, D, polish_top_r, max_threads, out_doc_scores);
+    else pq4d_c16_maxsim_scores_impl<8>(q_c_rot, q_const, codebook_f32, packed_blocks, raw_codes_u8, scale_bias_u16, doc_offsets, Q_toks, N_docs, D, polish_top_r, max_threads, out_doc_scores);
+}
+
+void fast_cpu_gw1b_4bq_scores(
+    const uint8_t* __restrict__ q_planes_u8, const float* __restrict__ q_delta, const float* __restrict__ q_const,
+    const uint8_t* __restrict__ d_bits_u8, const uint16_t* __restrict__ d_norms_u16,
+    int Q, int N, int D, int max_threads, float* __restrict__ out_scores
+) {
+    if (Q <= 0 || N <= 0 || D <= 0) return;
+    const int n_bytes = D / 8;
+    const float scale_c = static_cast<float>(std::sqrt(FS_PI / 2.0) / std::sqrt(static_cast<double>(D)));
+    const int workers = detect_worker_threads(max_threads);
+    const uint64_t work = static_cast<uint64_t>(Q) * static_cast<uint64_t>(N) * static_cast<uint64_t>(n_bytes);
+    const int n_tasks = (workers <= 1 || work < (2ULL << 20)) ? 1 : std::min(workers, std::max(1, N / 1024));
+    parallel_for_chunks(n_tasks, [&](int tid) {
+        const int d0 = static_cast<int>((static_cast<int64_t>(tid)*N)/n_tasks);
+        const int d1 = static_cast<int>((static_cast<int64_t>(tid+1)*N)/n_tasks);
+        constexpr int D_SLAB = 4096;
+        for (int ds = d0; ds < d1; ds += D_SLAB) {
+            const int de = std::min(d1, ds + D_SLAB);
+            for (int qi = 0; qi < Q; ++qi) {
+                const uint8_t* qb = q_planes_u8 + static_cast<size_t>(qi)*4*n_bytes;
+                const float qm = scale_c * q_delta[qi], qc = q_const[qi];
+                float* out_q = out_scores + static_cast<size_t>(qi)*N;
+                for (int di = ds; di < de; ++di) {
+                    uint32_t h4[4];
+                    gw1b_4bq_hamming4_1d_kernel(qb, qb+n_bytes, qb+2*n_bytes, qb+3*n_bytes, d_bits_u8 + static_cast<size_t>(di)*n_bytes, n_bytes, h4);
+                    const int32_t acc = 15*D - 2*static_cast<int32_t>(h4[0] + (h4[1]<<1) + (h4[2]<<2) + (h4[3]<<3));
+                    const float d_rn = fp16_bits_to_f32(d_norms_u16[di]);
+                    out_q[di] = qc + qm * static_cast<float>(acc) * d_rn - 0.5f * d_rn * d_rn;
+                }
+            }
+        }
+    });
+}
+
+void fast_cpu_gw1b_4bq_topk(
+    const uint8_t* __restrict__ q_planes_u8, const float* __restrict__ q_delta, const float* __restrict__ q_const,
+    const uint8_t* __restrict__ d_bits_u8, const uint16_t* __restrict__ d_norms_u16,
+    int Q, int N, int D, int top_k, int max_threads, int32_t* __restrict__ out_indices, float* __restrict__ out_scores
+) {
+    if (Q <= 0 || top_k <= 0) return;
+    if (N <= 0) {
+        for (int qi = 0; qi < Q; ++qi)
+            for (int k = 0; k < top_k; ++k) { out_indices[static_cast<size_t>(qi)*top_k+k] = -1; out_scores[static_cast<size_t>(qi)*top_k+k] = -1e30f; }
+        return;
+    }
+    const int eff_k = std::min(top_k, N), n_bytes = D / 8;
+    const float scale_c = static_cast<float>(std::sqrt(FS_PI / 2.0) / std::sqrt(static_cast<double>(D)));
+    const int workers = detect_worker_threads(max_threads);
+    const uint64_t work = static_cast<uint64_t>(Q) * static_cast<uint64_t>(N) * static_cast<uint64_t>(n_bytes);
+    const int n_tasks = (workers <= 1 || work < (2ULL << 20)) ? 1 : std::min(workers, std::max(1, N / 1024));
+    std::vector<ScoreId> flat_heaps(static_cast<size_t>(n_tasks) * Q * eff_k);
+    std::vector<int> heap_sizes(static_cast<size_t>(n_tasks) * Q, 0);
+
+    parallel_for_chunks(n_tasks, [&](int tid) {
+        const int d0 = static_cast<int>((static_cast<int64_t>(tid)*N)/n_tasks);
+        const int d1 = static_cast<int>((static_cast<int64_t>(tid+1)*N)/n_tasks);
+        ScoreId* tbuf = flat_heaps.data() + static_cast<size_t>(tid*Q)*eff_k;
+        int* tsz = heap_sizes.data() + static_cast<size_t>(tid*Q);
+        for (int qi = 0; qi < Q; ++qi) {
+            FlatTopK h; h.init(tbuf + static_cast<size_t>(qi)*eff_k, eff_k);
+            const uint8_t* qb = q_planes_u8 + static_cast<size_t>(qi)*4*n_bytes;
+            const float qm = scale_c * q_delta[qi], qc = q_const[qi];
+            for (int di = d0; di < d1; ++di) {
+                uint32_t h4[4];
+                gw1b_4bq_hamming4_1d_kernel(qb, qb+n_bytes, qb+2*n_bytes, qb+3*n_bytes, d_bits_u8 + static_cast<size_t>(di)*n_bytes, n_bytes, h4);
+                const int32_t acc = 15*D - 2*static_cast<int32_t>(h4[0] + (h4[1]<<1) + (h4[2]<<2) + (h4[3]<<3));
+                const float d_rn = fp16_bits_to_f32(d_norms_u16[di]);
+                const float sc = qc + qm * static_cast<float>(acc) * d_rn - 0.5f * d_rn * d_rn;
+                if (h.size < h.cap || sc > h.thresh) h.push(sc, di);
+            }
+            tsz[qi] = h.size;
+        }
+    });
+
+    std::vector<ScoreId> merged;
+    merged.reserve(static_cast<size_t>(n_tasks * eff_k));
+    for (int qi = 0; qi < Q; ++qi) {
+        merged.clear();
+        for (int tid = 0; tid < n_tasks; ++tid) {
+            const int sz = heap_sizes[static_cast<size_t>(tid*Q + qi)];
+            const ScoreId* src = flat_heaps.data() + static_cast<size_t>(tid*Q + qi)*eff_k;
+            merged.insert(merged.end(), src, src + sz);
+        }
+        topk_finalize_buf(merged.data(), static_cast<int>(merged.size()), eff_k, top_k,
+                          out_indices + static_cast<size_t>(qi)*top_k, out_scores + static_cast<size_t>(qi)*top_k);
+    }
+}
+
+void fast_cpu_nf4_quantize(
+    const float* __restrict__ vecs_f32, int N, int D, int use_rht, uint64_t rht_seed, int max_threads,
+    uint8_t* __restrict__ out_codes, uint16_t* __restrict__ out_scales,
+    uint8_t* __restrict__ out_bin_u8, int bin_bits
+) {
+    if (N <= 0 || D <= 0) return;
+    const int n_bytes = (D + 1) / 2;
+    const int blk = use_rht ? resolve_rht_block_size(D) : 1;
+    std::vector<float> r1, r2;
+    if (blk > 1) { r1.resize(static_cast<size_t>(D)); r2.resize(static_cast<size_t>(D)); make_rht_signs(D, rht_seed, r1.data(), r2.data()); }
+    const int bin_bytes = (out_bin_u8 != nullptr && bin_bits > 0) ? ((bin_bits + 7) / 8) : 0;
+    const int workers = detect_worker_threads(max_threads);
+    const int n_tasks = (workers <= 1 || static_cast<uint64_t>(N)*D < (1ULL << 17)) ? 1 : std::min(workers, std::max(1, N / 256));
+
+    parallel_for_chunks(n_tasks, [&](int tid) {
+        const int r0 = static_cast<int>((static_cast<int64_t>(tid)*N)/n_tasks);
+        const int r1_i = static_cast<int>((static_cast<int64_t>(tid+1)*N)/n_tasks);
+        std::vector<float> tmp(static_cast<size_t>(D)), rot(static_cast<size_t>(D));
+        std::vector<uint8_t> codes_row(static_cast<size_t>(D));
+        const float mul = NF4_GAUSS_SCALE / static_cast<float>(std::sqrt(1.0 / static_cast<double>(D)));
+
+        for (int row = r0; row < r1_i; ++row) {
+            const float* x = vecs_f32 + static_cast<size_t>(row) * D;
+            double x_n2 = 0.0;
+            for (int k = 0; k < D; ++k) x_n2 += static_cast<double>(x[k]) * static_cast<double>(x[k]);
+            if (x_n2 <= 1e-24) {
+                std::memset(out_codes + static_cast<size_t>(row)*n_bytes, 0, static_cast<size_t>(n_bytes));
+                out_scales[row] = f32_to_fp16_bits(0.0f);
+                if (bin_bytes > 0) std::memset(out_bin_u8 + static_cast<size_t>(row)*bin_bytes, 0, static_cast<size_t>(bin_bytes));
+                continue;
+            }
+            const float inv_norm = static_cast<float>(1.0 / std::sqrt(x_n2));
+            for (int k = 0; k < D; ++k) rot[k] = x[k] * inv_norm;
+            if (blk > 1) rht_forward_row(rot.data(), r1.data(), r2.data(), D, blk, tmp.data(), rot.data());
+
+            double dot_xv = 0.0, v_n2 = 0.0;
+            for (int k = 0; k < D; ++k) {
+                const float xn = rot[k];
+                const uint8_t c = nf4_quantize_scalar_code(xn * mul);
+                codes_row[k] = c;
+                const double v = static_cast<double>(NF4_LUT_I8[c]);
+                dot_xv += static_cast<double>(xn) * v;
+                v_n2 += v * v;
+            }
+            double s_opt = (v_n2 > 1e-12) ? (dot_xv / v_n2) : 0.0;
+            s_opt = std::max(0.0, std::min(65504.0, s_opt));
+
+            uint8_t* dst = out_codes + static_cast<size_t>(row) * n_bytes;
+            int k = 0;
+            for (; k + 1 < D; k += 2) dst[k >> 1] = static_cast<uint8_t>((codes_row[k] & 0x0Fu) | ((codes_row[k+1] & 0x0Fu) << 4));
+            if (k < D) dst[k >> 1] = static_cast<uint8_t>(codes_row[k] & 0x0Fu);
+            out_scales[row] = f32_to_fp16_bits(static_cast<float>(s_opt));
+
+            if (bin_bytes > 0) {
+                uint8_t* bdst = out_bin_u8 + static_cast<size_t>(row) * bin_bytes;
+                std::memset(bdst, 0, static_cast<size_t>(bin_bytes));
+                const int lim = std::min(bin_bits, D);
+                for (int bi = 0; bi < lim; ++bi) if (rot[bi] > 0.0f) bdst[bi >> 3] |= static_cast<uint8_t>(0x80u >> (bi & 7));
+            }
+        }
+    });
+}
+
+void fast_cpu_nf4_scores(
+    const int8_t* __restrict__ q_i8, const uint16_t* __restrict__ q_sc_u16,
+    const uint8_t* __restrict__ d_nf4, const uint16_t* __restrict__ d_sc_u16,
+    int Q, int N, int D, int max_threads, float* __restrict__ out_scores
+) {
+    if (Q <= 0 || N <= 0 || D <= 0) return;
+    const int n_bytes = (D + 1) / 2;
+    std::vector<int8_t> q_eo(static_cast<size_t>(Q) * D);
+    prepare_q_eo_i8(q_i8, Q, D, q_eo.data());
+    std::vector<float> q_sc(static_cast<size_t>(Q));
+    for (int qi = 0; qi < Q; ++qi) q_sc[qi] = fp16_bits_to_f32(q_sc_u16[qi]);
+
+    const int workers = detect_worker_threads(max_threads);
+    const uint64_t work = static_cast<uint64_t>(Q) * static_cast<uint64_t>(N) * static_cast<uint64_t>(n_bytes);
+    const int n_tasks = (workers <= 1 || work < (4ULL << 20)) ? 1 : std::min(workers, std::max(1, N / 1024));
+
+    parallel_for_chunks(n_tasks, [&](int tid) {
+        const int d0 = static_cast<int>((static_cast<int64_t>(tid)*N)/n_tasks);
+        const int d1 = static_cast<int>((static_cast<int64_t>(tid+1)*N)/n_tasks);
+        constexpr int D_SLAB = 2048;
+        for (int ds = d0; ds < d1; ds += D_SLAB) {
+            const int de = std::min(d1, ds + D_SLAB);
+            int qi = 0;
+            for (; qi + 8 <= Q; qi += 8) {
+                const int8_t* q0 = q_eo.data() + static_cast<size_t>(qi+0)*D;
+                const int8_t* q1 = q_eo.data() + static_cast<size_t>(qi+1)*D;
+                const int8_t* q2 = q_eo.data() + static_cast<size_t>(qi+2)*D;
+                const int8_t* q3 = q_eo.data() + static_cast<size_t>(qi+3)*D;
+                const int8_t* q4 = q_eo.data() + static_cast<size_t>(qi+4)*D;
+                const int8_t* q5 = q_eo.data() + static_cast<size_t>(qi+5)*D;
+                const int8_t* q6 = q_eo.data() + static_cast<size_t>(qi+6)*D;
+                const int8_t* q7 = q_eo.data() + static_cast<size_t>(qi+7)*D;
+                float qs[8]; float* op[8];
+                for (int t = 0; t < 8; ++t) { qs[t] = q_sc[qi+t]; op[t] = out_scores + static_cast<size_t>(qi+t)*N; }
+                int di = ds;
+                for (; di + 2 <= de; di += 2) {
+                    int32_t r0[8], r1[8];
+                    dot_nf4_8q_2d_sdot(q0, q1, q2, q3, q4, q5, q6, q7, d_nf4 + static_cast<size_t>(di)*n_bytes, d_nf4 + static_cast<size_t>(di+1)*n_bytes, D, r0, r1);
+                    const float s0 = fp16_bits_to_f32(d_sc_u16[di]), s1 = fp16_bits_to_f32(d_sc_u16[di+1]);
+                    for (int t = 0; t < 8; ++t) { op[t][di] = static_cast<float>(r0[t]) * (qs[t] * s0); op[t][di+1] = static_cast<float>(r1[t]) * (qs[t] * s1); }
+                }
+                for (; di < de; ++di) {
+                    int32_t d4a[4], d4b[4];
+                    dot_nf4_4q_1d(q0, q1, q2, q3, d_nf4 + static_cast<size_t>(di)*n_bytes, D, d4a);
+                    dot_nf4_4q_1d(q4, q5, q6, q7, d_nf4 + static_cast<size_t>(di)*n_bytes, D, d4b);
+                    const float dsc = fp16_bits_to_f32(d_sc_u16[di]);
+                    for (int t = 0; t < 4; ++t) { op[t][di] = static_cast<float>(d4a[t]) * (qs[t] * dsc); op[t+4][di] = static_cast<float>(d4b[t]) * (qs[t+4] * dsc); }
+                }
+            }
+            for (; qi + 4 <= Q; qi += 4) {
+                const int8_t* qr0 = q_eo.data() + static_cast<size_t>(qi+0)*D;
+                const int8_t* qr1 = q_eo.data() + static_cast<size_t>(qi+1)*D;
+                const int8_t* qr2 = q_eo.data() + static_cast<size_t>(qi+2)*D;
+                const int8_t* qr3 = q_eo.data() + static_cast<size_t>(qi+3)*D;
+                const float qs0=q_sc[qi+0], qs1=q_sc[qi+1], qs2=q_sc[qi+2], qs3=q_sc[qi+3];
+                float* o0=out_scores+static_cast<size_t>(qi+0)*N; float* o1=out_scores+static_cast<size_t>(qi+1)*N;
+                float* o2=out_scores+static_cast<size_t>(qi+2)*N; float* o3=out_scores+static_cast<size_t>(qi+3)*N;
+                int di = ds;
+                for (; di + 2 <= de; di += 2) {
+                    int32_t r0[4], r1[4];
+                    dot_nf4_4q_2d(qr0, qr1, qr2, qr3, d_nf4 + static_cast<size_t>(di)*n_bytes, d_nf4 + static_cast<size_t>(di+1)*n_bytes, D, r0, r1);
+                    const float s0 = fp16_bits_to_f32(d_sc_u16[di]), s1 = fp16_bits_to_f32(d_sc_u16[di+1]);
+                    o0[di]=r0[0]*(qs0*s0); o1[di]=r0[1]*(qs1*s0); o2[di]=r0[2]*(qs2*s0); o3[di]=r0[3]*(qs3*s0);
+                    o0[di+1]=r1[0]*(qs0*s1); o1[di+1]=r1[1]*(qs1*s1); o2[di+1]=r1[2]*(qs2*s1); o3[di+1]=r1[3]*(qs3*s1);
+                }
+                for (; di < de; ++di) {
+                    int32_t d4[4];
+                    dot_nf4_4q_1d(qr0, qr1, qr2, qr3, d_nf4 + static_cast<size_t>(di)*n_bytes, D, d4);
+                    const float dsc = fp16_bits_to_f32(d_sc_u16[di]);
+                    o0[di]=d4[0]*(qs0*dsc); o1[di]=d4[1]*(qs1*dsc); o2[di]=d4[2]*(qs2*dsc); o3[di]=d4[3]*(qs3*dsc);
+                }
+            }
+            for (; qi < Q; ++qi) {
+                const int8_t* qr = q_eo.data() + static_cast<size_t>(qi)*D;
+                const float qs = q_sc[qi];
+                float* o = out_scores + static_cast<size_t>(qi)*N;
+                for (int di = ds; di < de; ++di) {
+                    o[di] = static_cast<float>(dot_nf4_1q_1d(qr, d_nf4+static_cast<size_t>(di)*n_bytes, D))*(qs*fp16_bits_to_f32(d_sc_u16[di]));
+                }
+            }
+        }
+    });
+}
+
+void fast_cpu_nf4_topk(
+    const int8_t* __restrict__ q_i8, const uint16_t* __restrict__ q_sc_u16,
+    const uint8_t* __restrict__ d_nf4, const uint16_t* __restrict__ d_sc_u16,
+    int Q, int N, int D, int top_k, int max_threads,
+    int32_t* __restrict__ out_indices, float* __restrict__ out_scores
+) {
+    if (Q <= 0 || top_k <= 0) return;
+    if (N <= 0) {
+        for (int qi = 0; qi < Q; ++qi)
+            for (int k = 0; k < top_k; ++k) { out_indices[static_cast<size_t>(qi)*top_k+k] = -1; out_scores[static_cast<size_t>(qi)*top_k+k] = -1e30f; }
+        return;
+    }
+    const int eff_k = std::min(top_k, N), n_bytes = (D + 1) / 2;
+    std::vector<int8_t> q_eo(static_cast<size_t>(Q) * D);
+    prepare_q_eo_i8(q_i8, Q, D, q_eo.data());
+    std::vector<float> q_sc(static_cast<size_t>(Q));
+    for (int qi = 0; qi < Q; ++qi) q_sc[qi] = fp16_bits_to_f32(q_sc_u16[qi]);
+
+    const int workers = detect_worker_threads(max_threads);
+    const uint64_t work = static_cast<uint64_t>(Q) * static_cast<uint64_t>(N) * static_cast<uint64_t>(n_bytes);
+    const int n_tasks = (workers <= 1 || work < (4ULL << 20)) ? 1 : std::min(workers, std::max(1, N / 1024));
+
+    std::vector<ScoreId> flat_heaps(static_cast<size_t>(n_tasks) * Q * eff_k);
+    std::vector<int> heap_sizes(static_cast<size_t>(n_tasks) * Q, 0);
+
+    parallel_for_chunks(n_tasks, [&](int tid) {
+        const int d0 = static_cast<int>((static_cast<int64_t>(tid)*N)/n_tasks);
+        const int d1 = static_cast<int>((static_cast<int64_t>(tid+1)*N)/n_tasks);
+        ScoreId* tbuf = flat_heaps.data() + static_cast<size_t>(tid*Q)*eff_k;
+        int* tsz = heap_sizes.data() + static_cast<size_t>(tid*Q);
+        std::vector<FlatTopK> heaps(static_cast<size_t>(Q));
+        for (int qi = 0; qi < Q; ++qi) heaps[qi].init(tbuf + static_cast<size_t>(qi)*eff_k, eff_k);
+
+        constexpr int D_SLAB = 2048;
+        for (int ds = d0; ds < d1; ds += D_SLAB) {
+            const int de = std::min(d1, ds + D_SLAB);
+            int qi = 0;
+            for (; qi + 8 <= Q; qi += 8) {
+                const int8_t* q0 = q_eo.data() + static_cast<size_t>(qi+0)*D;
+                const int8_t* q1 = q_eo.data() + static_cast<size_t>(qi+1)*D;
+                const int8_t* q2 = q_eo.data() + static_cast<size_t>(qi+2)*D;
+                const int8_t* q3 = q_eo.data() + static_cast<size_t>(qi+3)*D;
+                const int8_t* q4 = q_eo.data() + static_cast<size_t>(qi+4)*D;
+                const int8_t* q5 = q_eo.data() + static_cast<size_t>(qi+5)*D;
+                const int8_t* q6 = q_eo.data() + static_cast<size_t>(qi+6)*D;
+                const int8_t* q7 = q_eo.data() + static_cast<size_t>(qi+7)*D;
+                float qs[8];
+                for (int t = 0; t < 8; ++t) qs[t] = q_sc[qi+t];
+                int di = ds;
+                for (; di + 2 <= de; di += 2) {
+                    int32_t r0[8], r1[8];
+                    dot_nf4_8q_2d_sdot(q0, q1, q2, q3, q4, q5, q6, q7, d_nf4 + static_cast<size_t>(di)*n_bytes, d_nf4 + static_cast<size_t>(di+1)*n_bytes, D, r0, r1);
+                    const float s0 = fp16_bits_to_f32(d_sc_u16[di]), s1 = fp16_bits_to_f32(d_sc_u16[di+1]);
+                    for (int t = 0; t < 8; ++t) {
+                        auto& h = heaps[qi + t];
+                        const float sc0 = static_cast<float>(r0[t]) * (qs[t] * s0);
+                        if (h.size < h.cap || sc0 > h.thresh) h.push(sc0, di);
+                        const float sc1 = static_cast<float>(r1[t]) * (qs[t] * s1);
+                        if (h.size < h.cap || sc1 > h.thresh) h.push(sc1, di + 1);
+                    }
+                }
+                for (; di < de; ++di) {
+                    int32_t d4a[4], d4b[4];
+                    dot_nf4_4q_1d(q0, q1, q2, q3, d_nf4 + static_cast<size_t>(di)*n_bytes, D, d4a);
+                    dot_nf4_4q_1d(q4, q5, q6, q7, d_nf4 + static_cast<size_t>(di)*n_bytes, D, d4b);
+                    const float dsc = fp16_bits_to_f32(d_sc_u16[di]);
+                    for (int t = 0; t < 4; ++t) {
+                        const float sca = static_cast<float>(d4a[t]) * (qs[t] * dsc);
+                        if (heaps[qi+t].size < heaps[qi+t].cap || sca > heaps[qi+t].thresh) heaps[qi+t].push(sca, di);
+                        const float scb = static_cast<float>(d4b[t]) * (qs[t+4] * dsc);
+                        if (heaps[qi+t+4].size < heaps[qi+t+4].cap || scb > heaps[qi+t+4].thresh) heaps[qi+t+4].push(scb, di);
+                    }
+                }
+            }
+            for (; qi + 4 <= Q; qi += 4) {
+                const int8_t* qr0 = q_eo.data() + static_cast<size_t>(qi+0)*D;
+                const int8_t* qr1 = q_eo.data() + static_cast<size_t>(qi+1)*D;
+                const int8_t* qr2 = q_eo.data() + static_cast<size_t>(qi+2)*D;
+                const int8_t* qr3 = q_eo.data() + static_cast<size_t>(qi+3)*D;
+                const float qs0=q_sc[qi+0], qs1=q_sc[qi+1], qs2=q_sc[qi+2], qs3=q_sc[qi+3];
+                auto& h0=heaps[qi+0]; auto& h1=heaps[qi+1]; auto& h2=heaps[qi+2]; auto& h3=heaps[qi+3];
+                int di = ds;
+                for (; di + 2 <= de; di += 2) {
+                    int32_t r0[4], r1[4];
+                    dot_nf4_4q_2d(qr0, qr1, qr2, qr3, d_nf4 + static_cast<size_t>(di)*n_bytes, d_nf4 + static_cast<size_t>(di+1)*n_bytes, D, r0, r1);
+                    const float dsc0 = fp16_bits_to_f32(d_sc_u16[di]), dsc1 = fp16_bits_to_f32(d_sc_u16[di+1]);
+                    float s0=r0[0]*(qs0*dsc0), s1=r0[1]*(qs1*dsc0), s2=r0[2]*(qs2*dsc0), s3=r0[3]*(qs3*dsc0);
+                    if (h0.size < h0.cap || s0 > h0.thresh) h0.push(s0, di);
+                    if (h1.size < h1.cap || s1 > h1.thresh) h1.push(s1, di);
+                    if (h2.size < h2.cap || s2 > h2.thresh) h2.push(s2, di);
+                    if (h3.size < h3.cap || s3 > h3.thresh) h3.push(s3, di);
+                    s0=r1[0]*(qs0*dsc1); s1=r1[1]*(qs1*dsc1); s2=r1[2]*(qs2*dsc1); s3=r1[3]*(qs3*dsc1);
+                    if (h0.size < h0.cap || s0 > h0.thresh) h0.push(s0, di+1);
+                    if (h1.size < h1.cap || s1 > h1.thresh) h1.push(s1, di+1);
+                    if (h2.size < h2.cap || s2 > h2.thresh) h2.push(s2, di+1);
+                    if (h3.size < h3.cap || s3 > h3.thresh) h3.push(s3, di+1);
+                }
+                for (; di < de; ++di) {
+                    int32_t d4[4];
+                    dot_nf4_4q_1d(qr0, qr1, qr2, qr3, d_nf4 + static_cast<size_t>(di)*n_bytes, D, d4);
+                    const float dsc = fp16_bits_to_f32(d_sc_u16[di]);
+                    float s0=d4[0]*(qs0*dsc), s1=d4[1]*(qs1*dsc), s2=d4[2]*(qs2*dsc), s3=d4[3]*(qs3*dsc);
+                    if (h0.size < h0.cap || s0 > h0.thresh) h0.push(s0, di);
+                    if (h1.size < h1.cap || s1 > h1.thresh) h1.push(s1, di);
+                    if (h2.size < h2.cap || s2 > h2.thresh) h2.push(s2, di);
+                    if (h3.size < h3.cap || s3 > h3.thresh) h3.push(s3, di);
+                }
+            }
+            for (; qi < Q; ++qi) {
+                const int8_t* qr = q_eo.data() + static_cast<size_t>(qi)*D;
+                const float qs = q_sc[qi];
+                auto& h = heaps[qi];
+                for (int di = ds; di < de; ++di) {
+                    const float sc = static_cast<float>(dot_nf4_1q_1d(qr, d_nf4+static_cast<size_t>(di)*n_bytes, D))*(qs*fp16_bits_to_f32(d_sc_u16[di]));
+                    if (h.size < h.cap || sc > h.thresh) h.push(sc, di);
+                }
+            }
+        }
+        for (int qi = 0; qi < Q; ++qi) tsz[qi] = heaps[qi].size;
+    });
+
+    if (n_tasks == 1) {
+        for (int qi = 0; qi < Q; ++qi) {
+            topk_finalize_buf(flat_heaps.data() + static_cast<size_t>(qi)*eff_k, heap_sizes[qi], eff_k, top_k,
+                              out_indices + static_cast<size_t>(qi)*top_k, out_scores + static_cast<size_t>(qi)*top_k);
+        }
+        return;
+    }
+    std::vector<ScoreId> merged;
+    merged.reserve(static_cast<size_t>(n_tasks * eff_k));
+    for (int qi = 0; qi < Q; ++qi) {
+        merged.clear();
+        for (int tid = 0; tid < n_tasks; ++tid) {
+            const int sz = heap_sizes[static_cast<size_t>(tid*Q + qi)];
+            const ScoreId* src = flat_heaps.data() + static_cast<size_t>(tid*Q + qi)*eff_k;
+            merged.insert(merged.end(), src, src + sz);
+        }
+        topk_finalize_buf(merged.data(), static_cast<int>(merged.size()), eff_k, top_k,
+                          out_indices + static_cast<size_t>(qi)*top_k, out_scores + static_cast<size_t>(qi)*top_k);
+    }
+}
+
+void fast_cpu_binary_topr_rerank_nf4(
+    const uint8_t* __restrict__ q_bits, const int8_t* __restrict__ q_i8, const uint16_t* __restrict__ q_sc_u16,
+    const uint8_t* __restrict__ d_bits, const uint8_t* __restrict__ d_nf4, const uint16_t* __restrict__ d_sc_u16,
+    int Q, int N, int n_bytes_bin, int D_rerank, int top_r, int top_k, int max_threads,
+    int32_t* __restrict__ out_indices, float* __restrict__ out_scores
+) {
+    if (Q <= 0 || top_k <= 0) return;
+    if (N <= 0) {
+        for (int qi = 0; qi < Q; ++qi)
+            for (int k = 0; k < top_k; ++k) { out_indices[static_cast<size_t>(qi)*top_k+k] = -1; out_scores[static_cast<size_t>(qi)*top_k+k] = -1e30f; }
+        return;
+    }
+    const int eff_r = std::min(std::max(top_k, top_r), N);
+    const int eff_k = std::min(top_k, eff_r);
+    const int n_bytes_nf4 = (D_rerank + 1) / 2;
+    const int hist_len = std::max(1, n_bytes_bin * 8) + 1;
+
+    if (eff_r >= N) {
+        fast_cpu_nf4_topk(q_i8, q_sc_u16, d_nf4, d_sc_u16, Q, N, D_rerank, top_k, max_threads, out_indices, out_scores);
+        return;
+    }
+
+    std::vector<int8_t> q_eo(static_cast<size_t>(Q) * D_rerank);
+    prepare_q_eo_i8(q_i8, Q, D_rerank, q_eo.data());
+    std::vector<float> q_sc(static_cast<size_t>(Q));
+    for (int qi = 0; qi < Q; ++qi) q_sc[qi] = fp16_bits_to_f32(q_sc_u16[qi]);
+
+    const int workers = detect_worker_threads(max_threads);
+    const uint64_t work = static_cast<uint64_t>(Q) * static_cast<uint64_t>(N) * static_cast<uint64_t>(std::max(1, n_bytes_bin));
+
+    if (workers > 1 && Q >= workers && work >= (1ULL << 20)) {
+        const int n_tasks = std::min(workers, Q);
+        parallel_for_chunks(n_tasks, [&](int tid) {
+            const int q0 = (tid * Q) / n_tasks, q1 = ((tid + 1) * Q) / n_tasks;
+            std::vector<uint16_t> d4_buf(static_cast<size_t>(4) * N);
+            std::vector<int> hists(static_cast<size_t>(4) * hist_len);
+            std::vector<ScoreId> cand_heap;
+            cand_heap.reserve(static_cast<size_t>(eff_k));
+
+            int qi = q0;
+            for (; qi + 4 <= q1; qi += 4) {
+                std::fill(hists.begin(), hists.end(), 0);
+                const uint8_t* qb0=q_bits+static_cast<size_t>(qi+0)*n_bytes_bin;
+                const uint8_t* qb1=q_bits+static_cast<size_t>(qi+1)*n_bytes_bin;
+                const uint8_t* qb2=q_bits+static_cast<size_t>(qi+2)*n_bytes_bin;
+                const uint8_t* qb3=q_bits+static_cast<size_t>(qi+3)*n_bytes_bin;
+                uint16_t* o0=d4_buf.data()+0*N; uint16_t* o1=d4_buf.data()+1*N;
+                uint16_t* o2=d4_buf.data()+2*N; uint16_t* o3=d4_buf.data()+3*N;
+                int* h0=hists.data()+0*hist_len; int* h1=hists.data()+1*hist_len;
+                int* h2=hists.data()+2*hist_len; int* h3=hists.data()+3*hist_len;
+                for (int di = 0; di < N; ++di) {
+                    uint16_t d4[4];
+                    hamming_distance_4q_1d(qb0, qb1, qb2, qb3, d_bits + static_cast<size_t>(di)*n_bytes_bin, n_bytes_bin, d4);
+                    o0[di]=d4[0]; h0[d4[0]]+=1; o1[di]=d4[1]; h1[d4[1]]+=1;
+                    o2[di]=d4[2]; h2[d4[2]]+=1; o3[di]=d4[3]; h3[d4[3]]+=1;
+                }
+                for (int t = 0; t < 4; ++t) {
+                    int rem = 0;
+                    const uint16_t cut = static_cast<uint16_t>(find_hist_cutoff(hists.data()+t*hist_len, hist_len, eff_r, rem));
+                    const uint16_t* dst = d4_buf.data() + static_cast<size_t>(t)*N;
+                    const int8_t* qr = q_eo.data() + static_cast<size_t>(qi+t)*D_rerank;
+                    const float qs = q_sc[qi+t];
+                    cand_heap.clear();
+                    for (int di = 0; di < N; ++di) {
+                        uint16_t d = dst[di];
+                        if (d < cut || (d == cut && rem > 0)) {
+                            if (d == cut) --rem;
+                            float sc = static_cast<float>(dot_nf4_1q_1d(qr, d_nf4+static_cast<size_t>(di)*n_bytes_nf4, D_rerank))*(qs*fp16_bits_to_f32(d_sc_u16[di]));
+                            topk_push(cand_heap, eff_k, sc, di);
+                        }
+                    }
+                    topk_finalize_buf(cand_heap.data(), static_cast<int>(cand_heap.size()), eff_k, top_k,
+                                      out_indices+static_cast<size_t>(qi+t)*top_k, out_scores+static_cast<size_t>(qi+t)*top_k);
+                }
+            }
+            for (; qi < q1; ++qi) {
+                int* h0 = hists.data(); std::fill(h0, h0 + hist_len, 0);
+                const uint8_t* qb = q_bits + static_cast<size_t>(qi)*n_bytes_bin;
+                uint16_t* o0 = d4_buf.data();
+                for (int di = 0; di < N; ++di) {
+                    uint16_t d = static_cast<uint16_t>(hamming_distance(qb, d_bits+static_cast<size_t>(di)*n_bytes_bin, n_bytes_bin));
+                    o0[di] = d; h0[d] += 1;
+                }
+                int rem = 0;
+                const uint16_t cut = static_cast<uint16_t>(find_hist_cutoff(h0, hist_len, eff_r, rem));
+                const int8_t* qr = q_eo.data() + static_cast<size_t>(qi)*D_rerank;
+                const float qs = q_sc[qi];
+                cand_heap.clear();
+                for (int di = 0; di < N; ++di) {
+                    uint16_t d = o0[di];
+                    if (d < cut || (d == cut && rem > 0)) {
+                        if (d == cut) --rem;
+                        float sc = static_cast<float>(dot_nf4_1q_1d(qr, d_nf4+static_cast<size_t>(di)*n_bytes_nf4, D_rerank))*(qs*fp16_bits_to_f32(d_sc_u16[di]));
+                        topk_push(cand_heap, eff_k, sc, di);
+                    }
+                }
+                topk_finalize_buf(cand_heap.data(), static_cast<int>(cand_heap.size()), eff_k, top_k,
+                                  out_indices+static_cast<size_t>(qi)*top_k, out_scores+static_cast<size_t>(qi)*top_k);
+            }
+        });
+        return;
+    }
+
+    const int n_tasks = (workers <= 1 || work < (1ULL << 20)) ? 1 : std::min(workers, std::max(1, N / 2048));
+    std::vector<uint16_t> all_dists(static_cast<size_t>(Q) * N);
+    std::vector<int> shard_hists(static_cast<size_t>(n_tasks) * Q * hist_len, 0);
+
+    parallel_for_chunks(n_tasks, [&](int tid) {
+        const int d0 = static_cast<int>((static_cast<int64_t>(tid)*N)/n_tasks);
+        const int d1 = static_cast<int>((static_cast<int64_t>(tid+1)*N)/n_tasks);
+        int qi = 0;
+        for (; qi + 4 <= Q; qi += 4) {
+            const uint8_t* qb0=q_bits+static_cast<size_t>(qi+0)*n_bytes_bin;
+            const uint8_t* qb1=q_bits+static_cast<size_t>(qi+1)*n_bytes_bin;
+            const uint8_t* qb2=q_bits+static_cast<size_t>(qi+2)*n_bytes_bin;
+            const uint8_t* qb3=q_bits+static_cast<size_t>(qi+3)*n_bytes_bin;
+            uint16_t* o0=all_dists.data()+static_cast<size_t>(qi+0)*N; uint16_t* o1=all_dists.data()+static_cast<size_t>(qi+1)*N;
+            uint16_t* o2=all_dists.data()+static_cast<size_t>(qi+2)*N; uint16_t* o3=all_dists.data()+static_cast<size_t>(qi+3)*N;
+            int* h0=shard_hists.data()+static_cast<size_t>((tid*Q+qi+0)*hist_len);
+            int* h1=shard_hists.data()+static_cast<size_t>((tid*Q+qi+1)*hist_len);
+            int* h2=shard_hists.data()+static_cast<size_t>((tid*Q+qi+2)*hist_len);
+            int* h3=shard_hists.data()+static_cast<size_t>((tid*Q+qi+3)*hist_len);
+            for (int di = d0; di < d1; ++di) {
+                uint16_t d4[4];
+                hamming_distance_4q_1d(qb0, qb1, qb2, qb3, d_bits + static_cast<size_t>(di)*n_bytes_bin, n_bytes_bin, d4);
+                o0[di]=d4[0]; h0[d4[0]]+=1; o1[di]=d4[1]; h1[d4[1]]+=1;
+                o2[di]=d4[2]; h2[d4[2]]+=1; o3[di]=d4[3]; h3[d4[3]]+=1;
+            }
+        }
+        for (; qi < Q; ++qi) {
+            const uint8_t* qb = q_bits + static_cast<size_t>(qi)*n_bytes_bin;
+            uint16_t* o = all_dists.data() + static_cast<size_t>(qi)*N;
+            int* h = shard_hists.data() + static_cast<size_t>((tid*Q+qi)*hist_len);
+            for (int di = d0; di < d1; ++di) {
+                uint16_t d = static_cast<uint16_t>(hamming_distance(qb, d_bits+static_cast<size_t>(di)*n_bytes_bin, n_bytes_bin));
+                o[di] = d; h[d] += 1;
+            }
+        }
+    });
+
+    std::vector<int> cuts(static_cast<size_t>(Q)), rems(static_cast<size_t>(Q)), mh(static_cast<size_t>(hist_len));
+    for (int qi = 0; qi < Q; ++qi) {
+        for (int b = 0; b < hist_len; ++b) {
+            int s = 0;
+            for (int tid = 0; tid < n_tasks; ++tid) s += shard_hists[static_cast<size_t>((tid*Q+qi)*hist_len + b)];
+            mh[b] = s;
+        }
+        cuts[qi] = find_hist_cutoff(mh.data(), hist_len, eff_r, rems[qi]);
+    }
+
+    // Inline rerank for small Q (only R=256 NF4 dots/q -> ~0.015 ms/q, avoids 2nd barrier!)
+    std::vector<ScoreId> cand_heap;
+    cand_heap.reserve(static_cast<size_t>(eff_k));
+    for (int qi = 0; qi < Q; ++qi) {
+        const uint16_t* dst = all_dists.data() + static_cast<size_t>(qi)*N;
+        const uint16_t cut = static_cast<uint16_t>(cuts[qi]);
+        int rem = rems[qi];
+        const int8_t* qr = q_eo.data() + static_cast<size_t>(qi)*D_rerank;
+        const float qs = q_sc[qi];
+        cand_heap.clear();
+        for (int di = 0; di < N; ++di) {
+            uint16_t d = dst[di];
+            if (d < cut || (d == cut && rem > 0)) {
+                if (d == cut) --rem;
+                float sc = static_cast<float>(dot_nf4_1q_1d(qr, d_nf4+static_cast<size_t>(di)*n_bytes_nf4, D_rerank))*(qs*fp16_bits_to_f32(d_sc_u16[di]));
+                topk_push(cand_heap, eff_k, sc, di);
+            }
+        }
+        topk_finalize_buf(cand_heap.data(), static_cast<int>(cand_heap.size()), eff_k, top_k,
+                          out_indices+static_cast<size_t>(qi)*top_k, out_scores+static_cast<size_t>(qi)*top_k);
+    }
+}
+
+void fast_cpu_nf4_doc_topk(
+    const int8_t* __restrict__ q_i8, const uint16_t* __restrict__ q_sc_u16,
+    const uint8_t* __restrict__ d_nf4, const uint16_t* __restrict__ d_sc_u16,
+    const int32_t* __restrict__ doc_offsets,
+    int Q, int num_docs, int D, int agg_mode, float hybrid_alpha, int top_k, int max_threads,
+    int32_t* __restrict__ out_indices, float* __restrict__ out_scores
+) {
+    if (Q <= 0 || top_k <= 0) return;
+    if (num_docs <= 0) {
+        for (int qi = 0; qi < Q; ++qi)
+            for (int k = 0; k < top_k; ++k) { out_indices[static_cast<size_t>(qi)*top_k+k] = -1; out_scores[static_cast<size_t>(qi)*top_k+k] = -1e30f; }
+        return;
+    }
+    const int eff_k = std::min(top_k, num_docs), W = doc_offsets[num_docs], n_bytes = (D + 1) / 2;
+    std::vector<int8_t> q_eo(static_cast<size_t>(Q) * D);
+    prepare_q_eo_i8(q_i8, Q, D, q_eo.data());
+    std::vector<float> q_sc(static_cast<size_t>(Q));
+    for (int qi = 0; qi < Q; ++qi) q_sc[qi] = fp16_bits_to_f32(q_sc_u16[qi]);
+
+    int max_win_doc = 1;
+    for (int doc = 0; doc < num_docs; ++doc) { int nw = doc_offsets[doc+1] - doc_offsets[doc]; if (nw > max_win_doc) max_win_doc = nw; }
+    const int workers = detect_worker_threads(max_threads);
+    const uint64_t work = static_cast<uint64_t>(Q) * static_cast<uint64_t>(std::max(1, W)) * static_cast<uint64_t>(std::max(1, n_bytes));
+    const int n_tasks = (workers <= 1 || work < (4ULL << 20)) ? 1 : std::min(workers, std::max(1, num_docs / 128));
+
+    std::vector<int> doc_splits(static_cast<size_t>(n_tasks + 1), 0);
+    doc_splits[n_tasks] = num_docs;
+    for (int t = 1; t < n_tasks; ++t) {
+        const int target_w = static_cast<int>((static_cast<int64_t>(t)*W)/n_tasks);
+        const int32_t* it = std::lower_bound(doc_offsets, doc_offsets + num_docs + 1, target_w);
+        doc_splits[t] = std::max(doc_splits[t-1], std::min(static_cast<int>(it - doc_offsets), num_docs));
+    }
+
+    std::vector<ScoreId> flat_heaps(static_cast<size_t>(n_tasks) * Q * eff_k);
+    std::vector<int> heap_sizes(static_cast<size_t>(n_tasks) * Q, 0);
+
+    parallel_for_chunks(n_tasks, [&](int tid) {
+        const int d0 = doc_splits[tid], d1 = doc_splits[tid + 1];
+        if (d0 >= d1) return;
+        ScoreId* tbuf = flat_heaps.data() + static_cast<size_t>(tid*Q)*eff_k;
+        int* tsz = heap_sizes.data() + static_cast<size_t>(tid*Q);
+        std::vector<float> win_buf[4];
+        for (int b = 0; b < 4; ++b) win_buf[b].resize(static_cast<size_t>(max_win_doc));
+
+        int qi = 0;
+        for (; qi + 4 <= Q; qi += 4) {
+            FlatTopK h0, h1, h2, h3;
+            h0.init(tbuf+static_cast<size_t>(qi+0)*eff_k, eff_k); h1.init(tbuf+static_cast<size_t>(qi+1)*eff_k, eff_k);
+            h2.init(tbuf+static_cast<size_t>(qi+2)*eff_k, eff_k); h3.init(tbuf+static_cast<size_t>(qi+3)*eff_k, eff_k);
+            const int8_t* qr0=q_eo.data()+static_cast<size_t>(qi+0)*D; const int8_t* qr1=q_eo.data()+static_cast<size_t>(qi+1)*D;
+            const int8_t* qr2=q_eo.data()+static_cast<size_t>(qi+2)*D; const int8_t* qr3=q_eo.data()+static_cast<size_t>(qi+3)*D;
+            const float qs0=q_sc[qi+0], qs1=q_sc[qi+1], qs2=q_sc[qi+2], qs3=q_sc[qi+3];
+            for (int doc = d0; doc < d1; ++doc) {
+                const int w0 = doc_offsets[doc], w1 = doc_offsets[doc+1], nw = w1 - w0;
+                if (nw <= 0) { h0.push(-1e30f,doc); h1.push(-1e30f,doc); h2.push(-1e30f,doc); h3.push(-1e30f,doc); continue; }
+                if (agg_mode == 0) {
+                    float m0=-1e30f, m1=-1e30f, m2=-1e30f, m3=-1e30f;
+                    for (int wi = w0; wi < w1; ++wi) {
+                        int32_t d4[4];
+                        dot_nf4_4q_1d(qr0, qr1, qr2, qr3, d_nf4 + static_cast<size_t>(wi)*n_bytes, D, d4);
+                        const float ds = fp16_bits_to_f32(d_sc_u16[wi]);
+                        m0=std::max(m0,d4[0]*(qs0*ds)); m1=std::max(m1,d4[1]*(qs1*ds));
+                        m2=std::max(m2,d4[2]*(qs2*ds)); m3=std::max(m3,d4[3]*(qs3*ds));
+                    }
+                    h0.push(m0,doc); h1.push(m1,doc); h2.push(m2,doc); h3.push(m3,doc);
+                } else {
+                    for (int wi = w0; wi < w1; ++wi) {
+                        int32_t d4[4];
+                        dot_nf4_4q_1d(qr0, qr1, qr2, qr3, d_nf4 + static_cast<size_t>(wi)*n_bytes, D, d4);
+                        const float ds = fp16_bits_to_f32(d_sc_u16[wi]);
+                        const int loc = wi - w0;
+                        win_buf[0][loc]=d4[0]*(qs0*ds); win_buf[1][loc]=d4[1]*(qs1*ds);
+                        win_buf[2][loc]=d4[2]*(qs2*ds); win_buf[3][loc]=d4[3]*(qs3*ds);
+                    }
+                    h0.push(reduce_window_scores(win_buf[0].data(), nw, agg_mode, hybrid_alpha), doc);
+                    h1.push(reduce_window_scores(win_buf[1].data(), nw, agg_mode, hybrid_alpha), doc);
+                    h2.push(reduce_window_scores(win_buf[2].data(), nw, agg_mode, hybrid_alpha), doc);
+                    h3.push(reduce_window_scores(win_buf[3].data(), nw, agg_mode, hybrid_alpha), doc);
+                }
+            }
+            tsz[qi+0]=h0.size; tsz[qi+1]=h1.size; tsz[qi+2]=h2.size; tsz[qi+3]=h3.size;
+        }
+        for (; qi < Q; ++qi) {
+            FlatTopK h; h.init(tbuf + static_cast<size_t>(qi)*eff_k, eff_k);
+            const int8_t* qr = q_eo.data() + static_cast<size_t>(qi)*D;
+            const float qs = q_sc[qi];
+            for (int doc = d0; doc < d1; ++doc) {
+                const int w0 = doc_offsets[doc], w1 = doc_offsets[doc+1], nw = w1 - w0;
+                if (nw <= 0) { h.push(-1e30f, doc); continue; }
+                if (agg_mode == 0) {
+                    float mx = -1e30f;
+                    for (int wi = w0; wi < w1; ++wi) {
+                        float sc = static_cast<float>(dot_nf4_1q_1d(qr, d_nf4+static_cast<size_t>(wi)*n_bytes, D))*(qs*fp16_bits_to_f32(d_sc_u16[wi]));
+                        if (sc > mx) mx = sc;
+                    }
+                    h.push(mx, doc);
+                } else {
+                    for (int wi = w0; wi < w1; ++wi) {
+                        win_buf[0][wi - w0] = static_cast<float>(dot_nf4_1q_1d(qr, d_nf4+static_cast<size_t>(wi)*n_bytes, D))*(qs*fp16_bits_to_f32(d_sc_u16[wi]));
+                    }
+                    h.push(reduce_window_scores(win_buf[0].data(), nw, agg_mode, hybrid_alpha), doc);
+                }
+            }
+            tsz[qi] = h.size;
+        }
+    });
+
+    std::vector<ScoreId> merged;
+    merged.reserve(static_cast<size_t>(n_tasks * eff_k));
+    for (int qi = 0; qi < Q; ++qi) {
+        merged.clear();
+        for (int tid = 0; tid < n_tasks; ++tid) {
+            const int sz = heap_sizes[static_cast<size_t>(tid*Q + qi)];
+            const ScoreId* src = flat_heaps.data() + static_cast<size_t>(tid*Q + qi)*eff_k;
+            merged.insert(merged.end(), src, src + sz);
+        }
+        topk_finalize_buf(merged.data(), static_cast<int>(merged.size()), eff_k, top_k,
+                          out_indices + static_cast<size_t>(qi)*top_k, out_scores + static_cast<size_t>(qi)*top_k);
+    }
+}
+
+void fast_cpu_binary_doc_rerank_nf4(
+    const uint8_t* __restrict__ q_bits, const int8_t* __restrict__ q_i8, const uint16_t* __restrict__ q_sc_u16,
+    const uint8_t* __restrict__ d_bits, const uint8_t* __restrict__ d_nf4, const uint16_t* __restrict__ d_sc_u16,
+    const int32_t* __restrict__ doc_offsets, const int32_t* __restrict__ window_to_doc,
+    int Q, int num_docs, int num_windows, int n_bytes_bin, int D_rerank,
+    int win_top_r, int agg_mode, float hybrid_alpha, int top_k, int max_threads,
+    int32_t* __restrict__ out_indices, float* __restrict__ out_scores
+) {
+    if (Q <= 0 || top_k <= 0) return;
+    if (num_docs <= 0 || num_windows <= 0) {
+        for (int qi = 0; qi < Q; ++qi)
+            for (int k = 0; k < top_k; ++k) { out_indices[static_cast<size_t>(qi)*top_k+k] = -1; out_scores[static_cast<size_t>(qi)*top_k+k] = -1e30f; }
+        return;
+    }
+    const int eff_wr = std::min(std::max(1, win_top_r), num_windows), eff_k = std::min(top_k, num_docs);
+    const int n_bytes_nf4 = (D_rerank + 1) / 2, hist_len = std::max(1, n_bytes_bin * 8) + 1;
+
+    std::vector<int8_t> q_eo(static_cast<size_t>(Q) * D_rerank);
+    prepare_q_eo_i8(q_i8, Q, D_rerank, q_eo.data());
+    std::vector<float> q_sc(static_cast<size_t>(Q));
+    for (int qi = 0; qi < Q; ++qi) q_sc[qi] = fp16_bits_to_f32(q_sc_u16[qi]);
+
+    int max_win_doc = 1;
+    for (int doc = 0; doc < num_docs; ++doc) { int nw = doc_offsets[doc+1] - doc_offsets[doc]; if (nw > max_win_doc) max_win_doc = nw; }
+    const int workers = detect_worker_threads(max_threads);
+    const uint64_t work = static_cast<uint64_t>(Q) * static_cast<uint64_t>(num_windows) * static_cast<uint64_t>(std::max(1, n_bytes_bin));
+    const int n_tasks = (workers <= 1 || work < (1ULL << 20)) ? 1 : std::min(workers, std::max(1, num_windows / 2048));
+
+    std::vector<uint16_t> dists(static_cast<size_t>(num_windows));
+    std::vector<int> shard_hists(static_cast<size_t>(n_tasks * hist_len)), merged_hist(static_cast<size_t>(hist_len));
+    std::vector<uint8_t> seen_doc(static_cast<size_t>(num_docs), 0u);
+    std::vector<int32_t> cand_docs; cand_docs.reserve(static_cast<size_t>(eff_wr));
+    std::vector<float> win_buf(static_cast<size_t>(max_win_doc));
+    std::vector<ScoreId> cand_heap; cand_heap.reserve(static_cast<size_t>(eff_k));
+
+    for (int qi = 0; qi < Q; ++qi) {
+        const uint8_t* qb = q_bits + static_cast<size_t>(qi) * n_bytes_bin;
+        std::fill(shard_hists.begin(), shard_hists.end(), 0);
+        parallel_for_chunks(n_tasks, [&](int tid) {
+            const int w0 = static_cast<int>((static_cast<int64_t>(tid)*num_windows)/n_tasks);
+            const int w1 = static_cast<int>((static_cast<int64_t>(tid+1)*num_windows)/n_tasks);
+            int* h = shard_hists.data() + static_cast<size_t>(tid)*hist_len;
+            for (int wi = w0; wi < w1; ++wi) {
+                uint16_t d = static_cast<uint16_t>(hamming_distance(qb, d_bits+static_cast<size_t>(wi)*n_bytes_bin, n_bytes_bin));
+                dists[wi] = d; h[d] += 1;
+            }
+        });
+        for (int b = 0; b < hist_len; ++b) {
+            int s = 0;
+            for (int tid = 0; tid < n_tasks; ++tid) s += shard_hists[static_cast<size_t>(tid*hist_len + b)];
+            merged_hist[b] = s;
+        }
+        int rem_eq = 0;
+        const uint16_t cut_u = static_cast<uint16_t>(find_hist_cutoff(merged_hist.data(), hist_len, eff_wr, rem_eq));
+        cand_docs.clear();
+        for (int wi = 0; wi < num_windows; ++wi) {
+            uint16_t d = dists[wi];
+            bool take = (d < cut_u) || (d == cut_u && rem_eq > 0);
+            if (d == cut_u && take) --rem_eq;
+            if (take) {
+                int32_t doc = window_to_doc[wi];
+                if (doc >= 0 && doc < num_docs && !seen_doc[doc]) { seen_doc[doc] = 1u; cand_docs.push_back(doc); }
+            }
+        }
+        const int8_t* qr = q_eo.data() + static_cast<size_t>(qi)*D_rerank;
+        const float qs = q_sc[qi];
+        cand_heap.clear();
+        for (int32_t doc : cand_docs) {
+            seen_doc[doc] = 0u;
+            const int w0 = doc_offsets[doc], w1 = doc_offsets[doc+1], nw = w1 - w0;
+            if (nw <= 0) { topk_push(cand_heap, eff_k, -1e30f, doc); continue; }
+            if (agg_mode == 0) {
+                float mx = -1e30f;
+                for (int wi = w0; wi < w1; ++wi) {
+                    float sc = static_cast<float>(dot_nf4_1q_1d(qr, d_nf4+static_cast<size_t>(wi)*n_bytes_nf4, D_rerank))*(qs*fp16_bits_to_f32(d_sc_u16[wi]));
+                    if (sc > mx) mx = sc;
+                }
+                topk_push(cand_heap, eff_k, mx, doc);
+            } else {
+                for (int wi = w0; wi < w1; ++wi) {
+                    win_buf[wi-w0] = static_cast<float>(dot_nf4_1q_1d(qr, d_nf4+static_cast<size_t>(wi)*n_bytes_nf4, D_rerank))*(qs*fp16_bits_to_f32(d_sc_u16[wi]));
+                }
+                topk_push(cand_heap, eff_k, reduce_window_scores(win_buf.data(), nw, agg_mode, hybrid_alpha), doc);
+            }
+        }
+        topk_finalize_buf(cand_heap.data(), static_cast<int>(cand_heap.size()), eff_k, top_k,
+                          out_indices + static_cast<size_t>(qi)*top_k, out_scores + static_cast<size_t>(qi)*top_k);
+    }
+}
+
+
 } // extern "C"
 """
 
@@ -2187,6 +4818,81 @@ def _bind_retrieval_argtypes(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p, ctypes.c_void_p,
     ]
     lib.fast_cpu_binary_doc_rerank_int8.restype = None
+    lib.fast_cpu_rht_transform.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.fast_cpu_rht_transform.restype = None
+    lib.fast_cpu_pq4d_c16_pack_blocks.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+    ]
+    lib.fast_cpu_pq4d_c16_pack_blocks.restype = None
+    lib.fast_cpu_pq4d_c16_scores.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+    ]
+    lib.fast_cpu_pq4d_c16_scores.restype = None
+    lib.fast_cpu_pq4d_c16_topk.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.fast_cpu_pq4d_c16_topk.restype = None
+    lib.fast_cpu_pq4d_c16_maxsim_scores.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.fast_cpu_pq4d_c16_maxsim_scores.restype = None
+    lib.fast_cpu_gw1b_4bq_scores.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+    ]
+    lib.fast_cpu_gw1b_4bq_scores.restype = None
+    lib.fast_cpu_gw1b_4bq_topk.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.fast_cpu_gw1b_4bq_topk.restype = None
+    lib.fast_cpu_nf4_quantize.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+    ]
+    lib.fast_cpu_nf4_quantize.restype = None
+    lib.fast_cpu_nf4_scores.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+    ]
+    lib.fast_cpu_nf4_scores.restype = None
+    lib.fast_cpu_nf4_topk.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.fast_cpu_nf4_topk.restype = None
+    lib.fast_cpu_binary_topr_rerank_nf4.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.fast_cpu_binary_topr_rerank_nf4.restype = None
+    lib.fast_cpu_nf4_doc_topk.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.fast_cpu_nf4_doc_topk.restype = None
+    lib.fast_cpu_binary_doc_rerank_nf4.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.fast_cpu_binary_doc_rerank_nf4.restype = None
     return lib
 
 
@@ -2259,12 +4965,618 @@ def get_cpu_bm25_lib(
     return _get_kernel("bm25", cpu_backend=cpu_backend, use_neon=use_neon)
 
 
+def _resolve_rht_block_size(dim: int) -> int:
+    if dim >= 64 and (dim % 64) == 0:
+        return 64
+    if dim >= 32 and (dim % 32) == 0:
+        return 32
+    return 1
+
+
+def _make_rht_signs_np(dim: int, seed: int) -> tuple["np.ndarray", "np.ndarray"]:
+    import numpy as np
+
+    mask = 0xFFFFFFFFFFFFFFFF
+    st = (int(seed) ^ ((int(dim) * 0x517CC1B727220A95) & mask)) & mask
+
+    def _gen(n: int) -> np.ndarray:
+        nonlocal st
+        out = np.empty(n, dtype=np.float32)
+        for i in range(n):
+            st = (st + 0x9E3779B97F4A7C15) & mask
+            z = st
+            z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & mask
+            z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & mask
+            z = z ^ (z >> 31)
+            out[i] = 1.0 if (z & 1) else -1.0
+        return out
+
+    return _gen(dim), _gen(dim)
+
+
+def _fwht_blocks_np(x: "np.ndarray", blk: int) -> "np.ndarray":
+    import numpy as np
+
+    # x: [N, n_blk, blk]
+    y = x.astype(np.float32, copy=True)
+    step = 1
+    while step < blk:
+        y = y.reshape(y.shape[0], y.shape[1], blk // (2 * step), 2, step)
+        u = y[:, :, :, 0, :].copy()
+        v = y[:, :, :, 1, :].copy()
+        y[:, :, :, 0, :] = u + v
+        y[:, :, :, 1, :] = u - v
+        y = y.reshape(y.shape[0], y.shape[1], blk)
+        step <<= 1
+    y *= np.float32(1.0 / math.sqrt(float(blk)))
+    return y
+
+
+def rht_transform_cpu(
+    vecs: "np.ndarray",
+    *,
+    seed: int = NF4_DEFAULT_RHT_SEED,
+    inverse: bool = False,
+    use_neon: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> "np.ndarray":
+    """Apply deterministic 2-pass block-64/32 orthogonal RHT (`H_blk @ diag(r2) @ P @ H_blk @ diag(r1)`)."""
+    import numpy as np
+
+    arr = np.asarray(vecs, dtype=np.float32)
+    was_1d = arr.ndim == 1
+    if was_1d:
+        arr = arr[None, :]
+    if arr.ndim != 2:
+        raise ValueError(f"vecs must be 1D or 2D, got shape {arr.shape}")
+    arr = np.ascontiguousarray(arr, dtype=np.float32)
+    n, dim = int(arr.shape[0]), int(arr.shape[1])
+    if n == 0 or dim == 0:
+        out = arr.copy()
+        return out[0] if was_1d else out
+
+    _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
+    if lib is not None:
+        out = np.empty_like(arr)
+        lib.fast_cpu_rht_transform(
+            arr.ctypes.data,
+            int(n),
+            int(dim),
+            int(seed) & 0xFFFFFFFFFFFFFFFF,
+            1 if inverse else 0,
+            int(max_threads),
+            out.ctypes.data,
+        )
+        return out[0] if was_1d else out
+
+    blk = _resolve_rht_block_size(dim)
+    if blk <= 1:
+        out = arr.copy()
+        return out[0] if was_1d else out
+    r1, r2 = _make_rht_signs_np(dim, seed)
+    n_blk = dim // blk
+    if not inverse:
+        y = _fwht_blocks_np((arr * r1[None, :]).reshape(n, n_blk, blk), blk)
+        y = np.transpose(y, (0, 2, 1)).reshape(n, dim) * r2[None, :]
+        y = _fwht_blocks_np(y.reshape(n, n_blk, blk), blk).reshape(n, dim)
+    else:
+        y = _fwht_blocks_np(arr.reshape(n, n_blk, blk), blk).reshape(n, dim) * r2[None, :]
+        y = np.transpose(y.reshape(n, blk, n_blk), (0, 2, 1))
+        y = _fwht_blocks_np(y, blk).reshape(n, dim) * r1[None, :]
+    out = np.ascontiguousarray(y, dtype=np.float32)
+    return out[0] if was_1d else out
+
+
+def _as_pq4d_codes_u8(codes: "np.ndarray") -> "np.ndarray":
+    import numpy as np
+
+    arr = np.asarray(codes)
+    if arr.ndim != 2:
+        raise ValueError(f"pq4d codes must be 2D, got shape {arr.shape}")
+    if arr.dtype == np.uint32:
+        c32 = np.ascontiguousarray(arr, dtype=np.uint32)
+        return c32.view(np.uint8).reshape(int(c32.shape[0]), int(c32.shape[1]) * 4)
+    if arr.dtype == np.uint8:
+        return np.ascontiguousarray(arr, dtype=np.uint8)
+    raise ValueError(f"pq4d codes must have dtype uint32 or uint8, got {arr.dtype}")
+
+
+def pack_pq4d_c16_fastscan_blocks(
+    codes: "np.ndarray",
+    *,
+    use_neon: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> "np.ndarray":
+    """Lazily transpose `.vpack v3` `pq4d_c16` `[N, D/32] uint32` (or `[N, D/8] uint8`) into `[ceil(N/32), D/8, 32]` FastScan blocks."""
+    import numpy as np
+
+    codes_u8 = _as_pq4d_codes_u8(codes)
+    n, n_bytes = int(codes_u8.shape[0]), int(codes_u8.shape[1])
+    n_blocks = (n + 31) // 32
+    if n == 0 or n_bytes == 0:
+        return np.empty((n_blocks, n_bytes, 32), dtype=np.uint8)
+
+    _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
+    if lib is not None:
+        packed = np.empty((n_blocks, n_bytes, 32), dtype=np.uint8)
+        lib.fast_cpu_pq4d_c16_pack_blocks(
+            codes_u8.ctypes.data, int(n), int(n_bytes), int(max_threads), packed.ctypes.data
+        )
+        return packed
+
+    pad_n = n_blocks * 32
+    if pad_n == n:
+        work = codes_u8
+    else:
+        work = np.zeros((pad_n, n_bytes), dtype=np.uint8)
+        work[:n] = codes_u8
+    return np.ascontiguousarray(
+        work.reshape(n_blocks, 32, n_bytes).transpose(0, 2, 1), dtype=np.uint8
+    )
+
+
+def _unpack_pq4d_fastscan_to_codes_u8_np(packed_blocks: "np.ndarray", num_vectors: int) -> "np.ndarray":
+    import numpy as np
+
+    pb = np.asarray(packed_blocks, dtype=np.uint8)
+    if num_vectors == 0:
+        return np.empty((0, int(pb.shape[1])), dtype=np.uint8)
+    return np.ascontiguousarray(
+        pb.transpose(0, 2, 1).reshape(-1, int(pb.shape[1]))[:num_vectors], dtype=np.uint8
+    )
+
+
+def _pq4d_c16_score_dense_numpy_ref(
+    q_c_rot: "np.ndarray",
+    q_const: "np.ndarray",
+    codebook_f32: "np.ndarray",
+    codes_u8: "np.ndarray",
+    scale_bias_f16: "np.ndarray | None",
+) -> "np.ndarray":
+    import numpy as np
+
+    q_n, dim = int(q_c_rot.shape[0]), int(q_c_rot.shape[1])
+    n_docs = int(codes_u8.shape[0])
+    if q_n == 0 or n_docs == 0:
+        return np.empty((q_n, n_docs), dtype=np.float32)
+    g = dim // 4
+    nibbles = np.empty((n_docs, g), dtype=np.uint8)
+    nibbles[:, 0::2] = codes_u8 & np.uint8(0x0F)
+    nibbles[:, 1::2] = codes_u8 >> np.uint8(4)
+    cb = np.ascontiguousarray(codebook_f32, dtype=np.float32)
+    d_hat = cb[nibbles].reshape(n_docs, dim)
+    dots = np.ascontiguousarray(q_c_rot, dtype=np.float32) @ d_hat.T
+    qc = np.asarray(q_const, dtype=np.float32)[:, None]
+    if scale_bias_f16 is not None:
+        sb = np.asarray(scale_bias_f16, dtype=np.float32)
+        return np.ascontiguousarray(qc + sb[:, 1][None, :] + dots * sb[:, 0][None, :], dtype=np.float32)
+    c_half_n2 = np.float32(0.5) * np.sum(cb * cb, axis=-1)
+    bias_leg = -np.sum(c_half_n2[nibbles], axis=-1, dtype=np.float32)[None, :]
+    return np.ascontiguousarray(qc + bias_leg + dots, dtype=np.float32)
+
+
+def pq4d_c16_score_dense_fastscan(
+    q_c_rot: "np.ndarray",
+    q_const: "np.ndarray",
+    codebook_f32: "np.ndarray",
+    packed_blocks: "np.ndarray",
+    scale_bias_f16: "np.ndarray | None" = None,
+    *,
+    num_vectors: int | None = None,
+    lut_bits: int = 6,
+    use_neon: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> "np.ndarray":
+    """Score `[Q, D]` rotated queries against FastScan-packed `.vpack v3` `pq4d_c16` blocks (`[Q, N]` float32)."""
+    import numpy as np
+
+    if lut_bits not in (6, 7, 8):
+        raise ValueError(f"lut_bits must be 6, 7, or 8, got {lut_bits!r}")
+    qr = np.ascontiguousarray(q_c_rot, dtype=np.float32)
+    was_1d = qr.ndim == 1
+    if was_1d:
+        qr = qr[None, :]
+    qc = np.ascontiguousarray(np.atleast_1d(q_const), dtype=np.float32)
+    cb = np.ascontiguousarray(codebook_f32, dtype=np.float32)
+    pb = np.ascontiguousarray(packed_blocks, dtype=np.uint8)
+    q_n, dim = int(qr.shape[0]), int(qr.shape[1])
+    if dim <= 0 or (dim % 8) != 0:
+        raise ValueError(f"pq4d_c16 requires dim > 0 and divisible by 8, got {dim}")
+    if pb.ndim != 3 or int(pb.shape[1]) != dim // 8 or int(pb.shape[2]) != 32:
+        raise ValueError(f"packed_blocks must have shape [n_blocks, {dim // 8}, 32], got {pb.shape}")
+    if scale_bias_f16 is not None:
+        sb = np.ascontiguousarray(scale_bias_f16, dtype=np.float16)
+        n_vecs = int(sb.shape[0]) if num_vectors is None else int(num_vectors)
+        if sb.ndim != 2 or sb.shape != (n_vecs, 2):
+            raise ValueError(f"scale_bias_f16 must have shape ({n_vecs}, 2), got {sb.shape}")
+        sb_u16 = sb.view(np.uint16)
+        sb_ptr = int(sb_u16.ctypes.data) if n_vecs > 0 else 0
+    else:
+        n_vecs = int(pb.shape[0]) * 32 if num_vectors is None else int(num_vectors)
+        sb = None
+        sb_u16 = None
+        sb_ptr = 0
+    if n_vecs < 0 or n_vecs > int(pb.shape[0]) * 32:
+        raise ValueError(f"num_vectors={n_vecs} out of range for {pb.shape[0]} packed blocks")
+    if q_n == 0 or n_vecs == 0:
+        empty = np.empty((q_n, n_vecs), dtype=np.float32)
+        return empty[0] if was_1d else empty
+
+    _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
+    if lib is not None:
+        out = np.empty((q_n, n_vecs), dtype=np.float32)
+        lib.fast_cpu_pq4d_c16_scores(
+            qr.ctypes.data,
+            qc.ctypes.data,
+            cb.ctypes.data,
+            pb.ctypes.data,
+            sb_ptr,
+            int(q_n),
+            int(n_vecs),
+            int(dim),
+            int(lut_bits),
+            int(max_threads),
+            out.ctypes.data,
+        )
+        return out[0] if was_1d else out
+
+    codes_u8 = _unpack_pq4d_fastscan_to_codes_u8_np(pb, n_vecs)
+    out = _pq4d_c16_score_dense_numpy_ref(qr, qc, cb, codes_u8, sb)
+    return out[0] if was_1d else out
+
+
+def pq4d_c16_topk_dense_fastscan(
+    q_c_rot: "np.ndarray",
+    q_const: "np.ndarray",
+    codebook_f32: "np.ndarray",
+    packed_blocks: "np.ndarray",
+    scale_bias_f16: "np.ndarray | None" = None,
+    *,
+    num_vectors: int | None = None,
+    k: int = 10,
+    raw_codes: "np.ndarray | None" = None,
+    lut_bits: int = 6,
+    polish_extra: int = 48,
+    use_neon: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> tuple["np.ndarray", "np.ndarray"]:
+    """Fused NEON/AVX2 FastScan Top-K + exact FP32 polish for `.vpack v3` `pq4d_c16`."""
+    import numpy as np
+
+    if k <= 0:
+        raise ValueError(f"k must be positive, got {k}")
+    if lut_bits not in (6, 7, 8):
+        raise ValueError(f"lut_bits must be 6, 7, or 8, got {lut_bits!r}")
+    if polish_extra < 0:
+        raise ValueError(f"polish_extra must be non-negative, got {polish_extra}")
+    qr = np.ascontiguousarray(q_c_rot, dtype=np.float32)
+    was_1d = qr.ndim == 1
+    if was_1d:
+        qr = qr[None, :]
+    qc = np.ascontiguousarray(np.atleast_1d(q_const), dtype=np.float32)
+    cb = np.ascontiguousarray(codebook_f32, dtype=np.float32)
+    pb = np.ascontiguousarray(packed_blocks, dtype=np.uint8)
+    q_n, dim = int(qr.shape[0]), int(qr.shape[1])
+    if dim <= 0 or (dim % 8) != 0:
+        raise ValueError(f"pq4d_c16 requires dim > 0 and divisible by 8, got {dim}")
+    if pb.ndim != 3 or int(pb.shape[1]) != dim // 8 or int(pb.shape[2]) != 32:
+        raise ValueError(f"packed_blocks must have shape [n_blocks, {dim // 8}, 32], got {pb.shape}")
+
+    raw_u8 = _as_pq4d_codes_u8(raw_codes) if raw_codes is not None else None
+    if scale_bias_f16 is not None:
+        sb = np.ascontiguousarray(scale_bias_f16, dtype=np.float16)
+        n_vecs = int(sb.shape[0]) if num_vectors is None else int(num_vectors)
+        if sb.ndim != 2 or sb.shape != (n_vecs, 2):
+            raise ValueError(f"scale_bias_f16 must have shape ({n_vecs}, 2), got {sb.shape}")
+        sb_u16 = sb.view(np.uint16)
+        sb_ptr = int(sb_u16.ctypes.data) if n_vecs > 0 else 0
+    else:
+        inferred = int(raw_u8.shape[0]) if raw_u8 is not None else int(pb.shape[0]) * 32
+        n_vecs = inferred if num_vectors is None else int(num_vectors)
+        sb = None
+        sb_u16 = None
+        sb_ptr = 0
+    if raw_u8 is not None and raw_u8.shape != (n_vecs, dim // 8):
+        raise ValueError(f"raw_codes byte view must have shape ({n_vecs}, {dim // 8}), got {raw_u8.shape}")
+    if q_n == 0 or n_vecs == 0:
+        ei = np.full((q_n, k), -1, dtype=np.int32)
+        es = np.full((q_n, k), -1e30, dtype=np.float32)
+        return (ei[0], es[0]) if was_1d else (ei, es)
+
+    _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
+    if lib is not None:
+        out_i = np.empty((q_n, k), dtype=np.int32)
+        out_s = np.empty((q_n, k), dtype=np.float32)
+        lib.fast_cpu_pq4d_c16_topk(
+            qr.ctypes.data,
+            qc.ctypes.data,
+            cb.ctypes.data,
+            pb.ctypes.data,
+            int(raw_u8.ctypes.data) if raw_u8 is not None else 0,
+            sb_ptr,
+            int(q_n),
+            int(n_vecs),
+            int(dim),
+            int(k),
+            int(lut_bits),
+            int(polish_extra),
+            int(max_threads),
+            out_i.ctypes.data,
+            out_s.ctypes.data,
+        )
+        return (out_i[0], out_s[0]) if was_1d else (out_i, out_s)
+
+    codes_u8 = raw_u8 if raw_u8 is not None else _unpack_pq4d_fastscan_to_codes_u8_np(pb, n_vecs)
+    sc = _pq4d_c16_score_dense_numpy_ref(qr, qc, cb, codes_u8, sb)
+    eff_k = min(int(k), n_vecs)
+    out_i = np.full((q_n, k), -1, dtype=np.int32)
+    out_s = np.full((q_n, k), -1e30, dtype=np.float32)
+    all_ids = np.arange(n_vecs, dtype=np.int32)
+    for qi in range(q_n):
+        order = np.lexsort((all_ids, -sc[qi]))[:eff_k]
+        out_i[qi, :eff_k] = order
+        out_s[qi, :eff_k] = sc[qi, order]
+    return (out_i[0], out_s[0]) if was_1d else (out_i, out_s)
+
+
+def pq4d_c16_score_maxsim_fastscan(
+    q_c_rot: "np.ndarray",
+    q_const: "np.ndarray",
+    codebook_f32: "np.ndarray",
+    packed_blocks: "np.ndarray",
+    doc_offsets: "np.ndarray",
+    scale_bias_f16: "np.ndarray | None" = None,
+    *,
+    raw_codes: "np.ndarray | None" = None,
+    lut_bits: int = 6,
+    polish_top_r: int = 64,
+    use_neon: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> "np.ndarray":
+    """Zero-materialization Fused MaxSim scorer over FastScan-packed `.vpack v3` `pq4d_c16` (`[N_docs]` float32)."""
+    import numpy as np
+
+    if lut_bits not in (6, 7, 8):
+        raise ValueError(f"lut_bits must be 6, 7, or 8, got {lut_bits!r}")
+    if polish_top_r < 0:
+        raise ValueError(f"polish_top_r must be non-negative, got {polish_top_r}")
+    qr = np.ascontiguousarray(q_c_rot, dtype=np.float32)
+    if qr.ndim != 2:
+        raise ValueError(f"q_c_rot must be 2D [Q_toks, D], got shape {qr.shape}")
+    qc = np.ascontiguousarray(q_const, dtype=np.float32)
+    cb = np.ascontiguousarray(codebook_f32, dtype=np.float32)
+    pb = np.ascontiguousarray(packed_blocks, dtype=np.uint8)
+    offs = np.ascontiguousarray(doc_offsets, dtype=np.int32)
+    if offs.ndim != 1 or offs.size < 1 or int(offs[0]) != 0 or bool(np.any(np.diff(offs) < 0)):
+        raise ValueError("doc_offsets must be 1D, non-decreasing, and start at 0")
+    n_docs = int(offs.size) - 1
+    n_toks = int(offs[-1])
+    q_toks, dim = int(qr.shape[0]), int(qr.shape[1])
+    if dim <= 0 or (dim % 8) != 0:
+        raise ValueError(f"pq4d_c16 requires dim > 0 and divisible by 8, got {dim}")
+    if pb.ndim != 3 or int(pb.shape[1]) != dim // 8 or int(pb.shape[2]) != 32:
+        raise ValueError(f"packed_blocks must have shape [n_blocks, {dim // 8}, 32], got {pb.shape}")
+    if n_toks > int(pb.shape[0]) * 32:
+        raise ValueError(f"doc_offsets[-1]={n_toks} exceeds packed_blocks capacity {int(pb.shape[0]) * 32}")
+    if n_docs == 0:
+        return np.empty((0,), dtype=np.float32)
+
+    raw_u8 = _as_pq4d_codes_u8(raw_codes) if raw_codes is not None else None
+    if raw_u8 is not None and raw_u8.shape != (n_toks, dim // 8):
+        raise ValueError(f"raw_codes byte view must have shape ({n_toks}, {dim // 8}), got {raw_u8.shape}")
+    if scale_bias_f16 is not None:
+        sb = np.ascontiguousarray(scale_bias_f16, dtype=np.float16)
+        if sb.ndim != 2 or sb.shape != (n_toks, 2):
+            raise ValueError(f"scale_bias_f16 must have shape ({n_toks}, 2), got {sb.shape}")
+        sb_u16 = sb.view(np.uint16)
+        sb_ptr = int(sb_u16.ctypes.data) if n_toks > 0 else 0
+    else:
+        sb = None
+        sb_u16 = None
+        sb_ptr = 0
+
+    _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
+    if lib is not None:
+        out = np.empty((n_docs,), dtype=np.float32)
+        lib.fast_cpu_pq4d_c16_maxsim_scores(
+            qr.ctypes.data,
+            qc.ctypes.data,
+            cb.ctypes.data,
+            pb.ctypes.data,
+            int(raw_u8.ctypes.data) if raw_u8 is not None else 0,
+            sb_ptr,
+            offs.ctypes.data,
+            int(q_toks),
+            int(n_docs),
+            int(dim),
+            int(lut_bits),
+            int(polish_top_r),
+            int(max_threads),
+            out.ctypes.data,
+        )
+        return out
+
+    if q_toks == 0:
+        return np.where(np.diff(offs) > 0, np.float32(0.0), np.float32(-1e30)).astype(np.float32)
+    if n_toks == 0:
+        return np.full((n_docs,), -1e30, dtype=np.float32)
+    codes_u8 = raw_u8 if raw_u8 is not None else _unpack_pq4d_fastscan_to_codes_u8_np(pb, n_toks)
+    tok_sc = _pq4d_c16_score_dense_numpy_ref(qr, qc, cb, codes_u8, sb)
+    out = np.full((n_docs,), -1e30, dtype=np.float32)
+    for d in range(n_docs):
+        s0, s1 = int(offs[d]), int(offs[d + 1])
+        if s1 > s0:
+            out[d] = float(np.sum(np.max(tok_sc[:, s0:s1], axis=1)))
+    return out
+
+
+def gw1b_4bq_score_dense_fast(
+    q_planes_u32: "np.ndarray",
+    q_delta: "np.ndarray",
+    q_const: "np.ndarray",
+    d_bits_u32: "np.ndarray",
+    d_norms_f16: "np.ndarray",
+    dim: int,
+    *,
+    use_neon: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> "np.ndarray":
+    """Single-pass NEON `vcntq_u8` / AVX2 / `popcnt64` 4-bit RaBitQ asymmetric scorer over `.vpack v3` `gw1b_fwht` (`[Q, N]`)."""
+    import numpy as np
+
+    qp = np.ascontiguousarray(q_planes_u32, dtype=np.uint32)
+    was_2d = qp.ndim == 2
+    if was_2d:
+        qp = qp[None, :, :]
+    if qp.ndim != 3 or int(qp.shape[1]) != 4:
+        raise ValueError(f"q_planes_u32 must have shape [Q, 4, D/32], got {qp.shape}")
+    qd = np.ascontiguousarray(np.atleast_1d(q_delta), dtype=np.float32)
+    qc = np.ascontiguousarray(np.atleast_1d(q_const), dtype=np.float32)
+    db = np.ascontiguousarray(d_bits_u32, dtype=np.uint32)
+    dn = np.ascontiguousarray(d_norms_f16, dtype=np.float16)
+    q_n = int(qp.shape[0])
+    n_docs = int(db.shape[0])
+    if dim <= 0 or (dim % 32) != 0:
+        raise ValueError(f"gw1b_4bq requires dim > 0 and divisible by 32, got {dim}")
+    if q_n == 0 or n_docs == 0:
+        empty = np.empty((q_n, n_docs), dtype=np.float32)
+        return empty[0] if was_2d else empty
+
+    _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
+    if lib is not None:
+        qp_u8 = qp.view(np.uint8)
+        db_u8 = db.view(np.uint8)
+        dn_u16 = dn.view(np.uint16)
+        out = np.empty((q_n, n_docs), dtype=np.float32)
+        lib.fast_cpu_gw1b_4bq_scores(
+            qp_u8.ctypes.data,
+            qd.ctypes.data,
+            qc.ctypes.data,
+            db_u8.ctypes.data,
+            dn_u16.ctypes.data,
+            int(q_n),
+            int(n_docs),
+            int(dim),
+            int(max_threads),
+            out.ctypes.data,
+        )
+        return out[0] if was_2d else out
+
+    scale_c = np.float32(math.sqrt(math.pi / 2.0) / math.sqrt(float(dim)))
+    d_rn = dn.astype(np.float32)
+    half_rd2 = np.float32(0.5) * d_rn * d_rn
+    bitwise_count = getattr(np, "bitwise_count", None)
+    pop_lut = None if bitwise_count is not None else np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
+    db_bytes = None if bitwise_count is not None else db.view(np.uint8).reshape(n_docs, dim // 8)
+    out = np.empty((q_n, n_docs), dtype=np.float32)
+    for qi in range(q_n):
+        acc = np.zeros((n_docs,), dtype=np.int32)
+        for bp in range(4):
+            if bitwise_count is not None:
+                ham = np.sum(bitwise_count(np.bitwise_xor(db, qp[qi, bp : bp + 1])), axis=-1, dtype=np.int32)
+            else:
+                assert pop_lut is not None and db_bytes is not None
+                qb = qp[qi, bp].view(np.uint8)
+                ham = np.sum(pop_lut[np.bitwise_xor(db_bytes, qb[None, :])], axis=-1, dtype=np.int32)
+            acc += (1 << bp) * (dim - 2 * ham)
+        out[qi] = np.float32(qc[qi]) + (scale_c * np.float32(qd[qi])) * acc.astype(np.float32) * d_rn - half_rd2
+    return out[0] if was_2d else out
+
+
+def gw1b_4bq_topk_dense_fast(
+    q_planes_u32: "np.ndarray",
+    q_delta: "np.ndarray",
+    q_const: "np.ndarray",
+    d_bits_u32: "np.ndarray",
+    d_norms_f16: "np.ndarray",
+    dim: int,
+    *,
+    k: int = 10,
+    use_neon: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> tuple["np.ndarray", "np.ndarray"]:
+    """Fused Top-K 4-bit RaBitQ asymmetric scorer over `.vpack v3` `gw1b_fwht` (`(indices, scores)`)."""
+    import numpy as np
+
+    if k <= 0:
+        raise ValueError(f"k must be positive, got {k}")
+    qp = np.ascontiguousarray(q_planes_u32, dtype=np.uint32)
+    was_2d = qp.ndim == 2
+    if was_2d:
+        qp = qp[None, :, :]
+    if qp.ndim != 3 or int(qp.shape[1]) != 4:
+        raise ValueError(f"q_planes_u32 must have shape [Q, 4, D/32], got {qp.shape}")
+    qd = np.ascontiguousarray(np.atleast_1d(q_delta), dtype=np.float32)
+    qc = np.ascontiguousarray(np.atleast_1d(q_const), dtype=np.float32)
+    db = np.ascontiguousarray(d_bits_u32, dtype=np.uint32)
+    dn = np.ascontiguousarray(d_norms_f16, dtype=np.float16)
+    q_n = int(qp.shape[0])
+    n_docs = int(db.shape[0])
+    if dim <= 0 or (dim % 32) != 0:
+        raise ValueError(f"gw1b_4bq requires dim > 0 and divisible by 32, got {dim}")
+    if q_n == 0 or n_docs == 0:
+        ei = np.full((q_n, k), -1, dtype=np.int32)
+        es = np.full((q_n, k), -1e30, dtype=np.float32)
+        return (ei[0], es[0]) if was_2d else (ei, es)
+
+    _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
+    if lib is not None:
+        qp_u8 = qp.view(np.uint8)
+        db_u8 = db.view(np.uint8)
+        dn_u16 = dn.view(np.uint16)
+        out_i = np.empty((q_n, k), dtype=np.int32)
+        out_s = np.empty((q_n, k), dtype=np.float32)
+        lib.fast_cpu_gw1b_4bq_topk(
+            qp_u8.ctypes.data,
+            qd.ctypes.data,
+            qc.ctypes.data,
+            db_u8.ctypes.data,
+            dn_u16.ctypes.data,
+            int(q_n),
+            int(n_docs),
+            int(dim),
+            int(k),
+            int(max_threads),
+            out_i.ctypes.data,
+            out_s.ctypes.data,
+        )
+        return (out_i[0], out_s[0]) if was_2d else (out_i, out_s)
+
+    sc = gw1b_4bq_score_dense_fast(
+        qp, qd, qc, db, dn, dim, use_neon=False, cpu_backend="numpy", max_threads=max_threads
+    )
+    eff_k = min(int(k), n_docs)
+    out_i = np.full((q_n, k), -1, dtype=np.int32)
+    out_s = np.full((q_n, k), -1e30, dtype=np.float32)
+    all_ids = np.arange(n_docs, dtype=np.int32)
+    for qi in range(q_n):
+        order = np.lexsort((all_ids, -sc[qi]))[:eff_k]
+        out_i[qi, :eff_k] = order
+        out_s[qi, :eff_k] = sc[qi, order]
+    return (out_i[0], out_s[0]) if was_2d else (out_i, out_s)
+
+
 __all__ = [
     "CpuBackendMode",
+    "NF4_DEFAULT_RHT_SEED",
     "VALID_CPU_BACKEND_MODES",
     "cpu_compile_flags",
     "detect_cpu_isa",
     "get_cpu_bm25_lib",
     "get_cpu_retrieval_lib",
+    "gw1b_4bq_score_dense_fast",
+    "gw1b_4bq_topk_dense_fast",
+    "pack_pq4d_c16_fastscan_blocks",
+    "pq4d_c16_score_dense_fastscan",
+    "pq4d_c16_score_maxsim_fastscan",
+    "pq4d_c16_topk_dense_fastscan",
     "resolve_cpu_backend",
+    "rht_transform_cpu",
 ]

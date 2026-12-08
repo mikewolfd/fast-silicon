@@ -26,15 +26,32 @@ from typing import Any, Literal
 
 import numpy as np
 
-from .cpu_kernels import CpuBackendMode, get_cpu_retrieval_lib, resolve_cpu_backend
+from .cpu_kernels import (
+    NF4_DEFAULT_RHT_SEED,
+    CpuBackendMode,
+    get_cpu_retrieval_lib,
+    resolve_cpu_backend,
+    rht_transform_cpu,
+)
 from .embeddings import truncate_and_normalize
 
-IndexMode = Literal["auto", "int8", "mrl_int8", "binary_int8", "fp16", "fp32"]
+IndexMode = Literal[
+    "auto", "int8", "mrl_int8", "binary_int8", "nf4_vqtbl", "binary_nf4", "fp16", "fp32"
+]
 WindowAgg = Literal["maxsim", "hybrid", "top2_mean", "mean"]
 
 VALID_INDEX_MODES: frozenset[str] = frozenset(
-    {"auto", "int8", "mrl_int8", "binary_int8", "fp16", "fp32"}
+    {"auto", "int8", "mrl_int8", "binary_int8", "nf4_vqtbl", "binary_nf4", "fp16", "fp32"}
 )
+NF4_LUT_I8: np.ndarray = np.array(
+    [-127, -96, -75, -58, -44, -31, -18, -6, 6, 18, 31, 44, 58, 75, 96, 127],
+    dtype=np.int8,
+)
+NF4_MIDPOINTS_I8: np.ndarray = np.array(
+    [-111.5, -85.5, -66.5, -51.0, -37.5, -24.5, -12.0, 0.0, 12.0, 24.5, 37.5, 51.0, 66.5, 85.5, 111.5],
+    dtype=np.float32,
+)
+NF4_GAUSS_SCALE: float = 46.47600
 VALID_COMPRESSED_CODECS: frozenset[str] = frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"})
 CompressedCodec = Literal["gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"]
 EMB2_Q512_QR_VECTOR_SPACE: str = "emb2_q512_qr_v1"
@@ -134,6 +151,152 @@ def dequantize_int8_symmetric(codes: np.ndarray, scales: np.ndarray) -> np.ndarr
     c = np.asarray(codes, dtype=np.float32)
     s = np.asarray(scales, dtype=np.float32).reshape(-1, 1)
     return np.ascontiguousarray(c * s, dtype=np.float32)
+
+
+def _quantize_nf4_impl(
+    vecs: np.ndarray,
+    *,
+    use_rht: bool = True,
+    rht_seed: int = NF4_DEFAULT_RHT_SEED,
+    binary_bits: int | None = None,
+    use_neon: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    arr = np.asarray(vecs)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 1D or 2D embedding array, got shape {arr.shape}")
+    f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    n, dim = int(f32.shape[0]), int(f32.shape[1])
+    n_bytes = (dim + 1) // 2
+    if binary_bits is not None:
+        if binary_bits <= 0 or binary_bits > dim:
+            raise ValueError(f"binary_bits must be in [1, {dim}], got {binary_bits}")
+        bin_bytes = (binary_bits + 7) // 8
+    else:
+        bin_bytes = 0
+    if n == 0:
+        empty_c = np.empty((0, n_bytes), dtype=np.uint8)
+        empty_s = np.empty((0,), dtype=np.float16)
+        empty_b = np.empty((0, bin_bytes), dtype=np.uint8) if binary_bits is not None else None
+        return empty_c, empty_s, empty_b
+
+    _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
+    if lib is not None:
+        codes = np.empty((n, n_bytes), dtype=np.uint8)
+        scales_u16 = np.empty((n,), dtype=np.uint16)
+        bin_u8 = np.empty((n, bin_bytes), dtype=np.uint8) if binary_bits is not None else None
+        lib.fast_cpu_nf4_quantize(
+            f32.ctypes.data,
+            int(n),
+            int(dim),
+            1 if use_rht else 0,
+            int(rht_seed) & 0xFFFFFFFFFFFFFFFF,
+            int(max_threads),
+            codes.ctypes.data,
+            scales_u16.ctypes.data,
+            int(bin_u8.ctypes.data) if bin_u8 is not None else 0,
+            int(binary_bits) if binary_bits is not None else 0,
+        )
+        return codes, scales_u16.view(np.float16), bin_u8
+
+    norms = np.linalg.norm(f32, axis=-1, keepdims=True)
+    zero_mask = norms[:, 0] <= 1e-12
+    normed = np.where(norms > 1e-12, f32 / np.maximum(norms, 1e-12), np.float32(0.0))
+    rot = (
+        rht_transform_cpu(
+            normed,
+            seed=rht_seed,
+            inverse=False,
+            use_neon=False,
+            cpu_backend="numpy",
+            max_threads=max_threads,
+        )
+        if use_rht
+        else normed
+    )
+    mul = np.float32(NF4_GAUSS_SCALE / np.sqrt(1.0 / float(max(1, dim))))
+    idx = np.searchsorted(NF4_MIDPOINTS_I8, rot * mul, side="right").astype(np.uint8)
+    idx = np.clip(idx, 0, 15).astype(np.uint8)
+    lut_f64 = NF4_LUT_I8.astype(np.float64)[idx]
+    rot_f64 = rot.astype(np.float64)
+    dot_xv = np.sum(rot_f64 * lut_f64, axis=-1)
+    v_n2 = np.sum(lut_f64 * lut_f64, axis=-1)
+    s_opt = np.where((~zero_mask) & (v_n2 > 1e-12), dot_xv / np.maximum(v_n2, 1e-12), 0.0)
+    s_opt = np.clip(s_opt, 0.0, 65504.0).astype(np.float16)
+    idx[zero_mask] = 0
+    if dim % 2 == 1:
+        idx_pad = np.pad(idx, ((0, 0), (0, 1)), mode="constant", constant_values=0)
+    else:
+        idx_pad = idx
+    codes = np.ascontiguousarray(
+        (idx_pad[:, 0::2] & np.uint8(0x0F)) | ((idx_pad[:, 1::2] & np.uint8(0x0F)) << np.uint8(4)),
+        dtype=np.uint8,
+    )
+    bin_u8 = pack_binary_bits(rot, bits=binary_bits) if binary_bits is not None else None
+    if bin_u8 is not None and np.any(zero_mask):
+        bin_u8[zero_mask] = 0
+    return codes, np.ascontiguousarray(s_opt, dtype=np.float16), bin_u8
+
+
+def quantize_nf4(
+    vecs: np.ndarray,
+    *,
+    use_rht: bool = True,
+    rht_seed: int = NF4_DEFAULT_RHT_SEED,
+    use_neon: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Quantize `[N, D]` embeddings to 4-bit Gaussian Lloyd-Max NF4 (`[N, ceil(D/2)] uint8`, `[N] fp16`)."""
+    codes, scales, _ = _quantize_nf4_impl(
+        vecs,
+        use_rht=use_rht,
+        rht_seed=rht_seed,
+        binary_bits=None,
+        use_neon=use_neon,
+        cpu_backend=cpu_backend,
+        max_threads=max_threads,
+    )
+    return codes, scales
+
+
+def dequantize_nf4(
+    codes_nf4: np.ndarray,
+    scales: np.ndarray,
+    dim: int,
+    *,
+    use_rht: bool = True,
+    rht_seed: int = NF4_DEFAULT_RHT_SEED,
+    use_neon: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> np.ndarray:
+    """Dequantize packed 4-bit NF4 `[N, ceil(D/2)] uint8` + `[N] fp16` scales back to `[N, D] float32`."""
+    c = np.ascontiguousarray(codes_nf4, dtype=np.uint8)
+    s = np.asarray(scales, dtype=np.float32).reshape(-1, 1)
+    if c.ndim != 2:
+        raise ValueError(f"codes_nf4 must be 2D, got shape {c.shape}")
+    if c.shape[0] == 0:
+        return np.empty((0, int(dim)), dtype=np.float32)
+    lo = NF4_LUT_I8[c & np.uint8(0x0F)]
+    hi = NF4_LUT_I8[c >> np.uint8(4)]
+    unpacked = np.empty((c.shape[0], c.shape[1] * 2), dtype=np.int8)
+    unpacked[:, 0::2] = lo
+    unpacked[:, 1::2] = hi
+    rec = np.ascontiguousarray(unpacked[:, : int(dim)].astype(np.float32) * s, dtype=np.float32)
+    if use_rht:
+        return rht_transform_cpu(
+            rec,
+            seed=rht_seed,
+            inverse=True,
+            use_neon=use_neon,
+            cpu_backend=cpu_backend,
+            max_threads=max_threads,
+        )
+    return rec
 
 
 def pack_binary_bits(vecs: np.ndarray, bits: int | None = None) -> np.ndarray:
@@ -271,6 +434,129 @@ def _binary_topr_rerank_int8(
     return out_idx, out_sc
 
 
+def _nf4_dot_scores(
+    q_i8: np.ndarray,
+    q_sc: np.ndarray,
+    d_nf4: np.ndarray,
+    d_sc: np.ndarray,
+    dim: int,
+    *,
+    use_neon: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> np.ndarray:
+    q_n = int(q_i8.shape[0])
+    d_n = int(d_nf4.shape[0])
+    if q_n == 0 or d_n == 0:
+        return np.empty((q_n, d_n), dtype=np.float32)
+    _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
+    if lib is not None:
+        qc = np.ascontiguousarray(q_i8, dtype=np.int8)
+        qs_u16 = np.ascontiguousarray(q_sc, dtype=np.float16).view(np.uint16)
+        dc = np.ascontiguousarray(d_nf4, dtype=np.uint8)
+        ds_u16 = np.ascontiguousarray(d_sc, dtype=np.float16).view(np.uint16)
+        out = np.empty((q_n, d_n), dtype=np.float32)
+        lib.fast_cpu_nf4_scores(
+            qc.ctypes.data,
+            qs_u16.ctypes.data,
+            dc.ctypes.data,
+            ds_u16.ctypes.data,
+            int(q_n),
+            int(d_n),
+            int(dim),
+            int(max_threads),
+            out.ctypes.data,
+        )
+        return out
+    q_f32 = dequantize_int8_symmetric(q_i8, q_sc)
+    d_f32 = dequantize_nf4(d_nf4, d_sc, dim, use_rht=False)
+    return np.ascontiguousarray(q_f32 @ d_f32.T, dtype=np.float32)
+
+
+def _binary_topr_rerank_nf4(
+    q_bits: np.ndarray,
+    q_i8: np.ndarray,
+    q_sc: np.ndarray,
+    d_bits: np.ndarray,
+    d_nf4: np.ndarray,
+    d_sc: np.ndarray,
+    dim: int,
+    *,
+    top_r: int,
+    top_k: int,
+    use_neon: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> tuple[np.ndarray, np.ndarray]:
+    q_n = int(q_i8.shape[0])
+    d_n = int(d_nf4.shape[0])
+    if q_n == 0 or top_k <= 0:
+        return np.empty((q_n, max(0, top_k)), dtype=np.int32), np.empty((q_n, max(0, top_k)), dtype=np.float32)
+    if d_n == 0:
+        return np.full((q_n, top_k), -1, dtype=np.int32), np.full((q_n, top_k), -1e30, dtype=np.float32)
+
+    eff_r = min(max(top_k, int(top_r)), d_n)
+    eff_k = min(int(top_k), eff_r)
+
+    _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
+    if lib is not None:
+        qb = np.ascontiguousarray(q_bits, dtype=np.uint8)
+        qc = np.ascontiguousarray(q_i8, dtype=np.int8)
+        qs_u16 = np.ascontiguousarray(q_sc, dtype=np.float16).view(np.uint16)
+        db = np.ascontiguousarray(d_bits, dtype=np.uint8)
+        dc = np.ascontiguousarray(d_nf4, dtype=np.uint8)
+        ds_u16 = np.ascontiguousarray(d_sc, dtype=np.float16).view(np.uint16)
+        out_idx = np.empty((q_n, top_k), dtype=np.int32)
+        out_sc = np.empty((q_n, top_k), dtype=np.float32)
+        lib.fast_cpu_binary_topr_rerank_nf4(
+            qb.ctypes.data,
+            qc.ctypes.data,
+            qs_u16.ctypes.data,
+            db.ctypes.data,
+            dc.ctypes.data,
+            ds_u16.ctypes.data,
+            int(q_n),
+            int(d_n),
+            int(qb.shape[1]),
+            int(dim),
+            int(eff_r),
+            int(top_k),
+            int(max_threads),
+            out_idx.ctypes.data,
+            out_sc.ctypes.data,
+        )
+        return out_idx, out_sc
+
+    out_idx = np.full((q_n, top_k), -1, dtype=np.int32)
+    out_sc = np.full((q_n, top_k), -1e30, dtype=np.float32)
+    doc_arange = np.arange(d_n, dtype=np.uint64)
+    bitwise_count = getattr(np, "bitwise_count", None)
+    chunk_rows = max(1, int(_BINARY_POPCOUNT_CHUNK_ROWS))
+    dists = np.empty(d_n, dtype=np.uint32)
+    for qi in range(q_n):
+        qb_row = q_bits[qi : qi + 1]
+        for start in range(0, d_n, chunk_rows):
+            end = min(start + chunk_rows, d_n)
+            xor_bytes = np.bitwise_xor(d_bits[start:end], qb_row)
+            if bitwise_count is not None:
+                dists[start:end] = bitwise_count(xor_bytes).sum(axis=1, dtype=np.uint32)
+            else:
+                dists[start:end] = _POPCOUNT_LUT[xor_bytes].sum(axis=1, dtype=np.uint32)
+        packed = (dists.astype(np.uint64) << np.uint64(32)) | doc_arange
+        if eff_r < d_n:
+            cand_pos = np.argpartition(packed, eff_r - 1)[:eff_r]
+        else:
+            cand_pos = np.arange(d_n, dtype=np.int64)
+        cand_ids = (packed[cand_pos] & np.uint64(0xFFFFFFFF)).astype(np.int32)
+        cand_f32 = dequantize_nf4(d_nf4[cand_ids], d_sc[cand_ids], dim, use_rht=False)
+        q_f32 = dequantize_int8_symmetric(q_i8[qi : qi + 1], q_sc[qi : qi + 1])[0]
+        sc = (cand_f32 @ q_f32).astype(np.float32)
+        order = np.lexsort((cand_ids, -sc))[:eff_k]
+        out_idx[qi, :eff_k] = cand_ids[order]
+        out_sc[qi, :eff_k] = sc[order]
+    return out_idx, out_sc
+
+
 def score_document_windows(
     window_scores: np.ndarray,
     doc_offsets: np.ndarray | list[int] | tuple[int, ...],
@@ -365,12 +651,12 @@ def resolve_index_spec(
             raise ValueError(f"mrl_dim must be in [1, {raw_dim}], got {target}")
         return "mrl_int8", target
 
-    if mode == "binary_int8":
+    if mode in ("binary_int8", "binary_nf4"):
         default_d = min(512, raw_dim) if (is_mrl_trained and raw_dim > 512) else raw_dim
         target = int(mrl_dim) if mrl_dim is not None else default_d
         if target <= 0 or target > raw_dim:
             raise ValueError(f"mrl_dim must be in [1, {raw_dim}], got {target}")
-        return "binary_int8", target
+        return mode, target
 
     eff_d = int(mrl_dim) if mrl_dim is not None else raw_dim
     if eff_d <= 0 or eff_d > raw_dim:
@@ -396,6 +682,8 @@ class CompactRetrievalIndex:
         cpu_backend: CpuBackendMode = "auto",
         max_threads: int = 0,
         vector_space: str | None = None,
+        nf4_use_rht: bool = True,
+        nf4_rht_seed: int = NF4_DEFAULT_RHT_SEED,
     ) -> None:
         arr = np.asarray(vectors)
         if arr.ndim != 2:
@@ -457,10 +745,13 @@ class CompactRetrievalIndex:
         )
 
         self.codes_i8: np.ndarray | None = None
+        self.codes_nf4: np.ndarray | None = None
         self.scales_f16: np.ndarray | None = None
         self.binary_u8: np.ndarray | None = None
         self.dense_vecs: np.ndarray | None = None
         self.binary_bits: int = 0
+        self.nf4_use_rht: bool = bool(nf4_use_rht)
+        self.nf4_rht_seed: int = int(nf4_rht_seed)
 
         if resolved_mode in ("int8", "mrl_int8", "binary_int8"):
             self.codes_i8, self.scales_f16 = quantize_int8_symmetric(work)
@@ -471,6 +762,23 @@ class CompactRetrievalIndex:
                 src_for_bits = arr if b_bits > eff_dim else work
                 self.binary_u8 = pack_binary_bits(src_for_bits, bits=b_bits)
                 self.binary_bits = b_bits
+        elif resolved_mode in ("nf4_vqtbl", "binary_nf4"):
+            b_bits_opt: int | None = None
+            if resolved_mode == "binary_nf4":
+                b_bits = int(binary_bits) if binary_bits is not None else eff_dim
+                if b_bits > eff_dim or b_bits <= 0:
+                    raise ValueError(f"binary_bits for binary_nf4 must be in [1, {eff_dim}], got {b_bits}")
+                b_bits_opt = b_bits
+                self.binary_bits = b_bits
+            self.codes_nf4, self.scales_f16, self.binary_u8 = _quantize_nf4_impl(
+                work,
+                use_rht=self.nf4_use_rht,
+                rht_seed=self.nf4_rht_seed,
+                binary_bits=b_bits_opt,
+                use_neon=self.use_neon,
+                cpu_backend=self.cpu_backend,
+                max_threads=self.max_threads,
+            )
         elif resolved_mode == "fp16":
             self.dense_vecs = np.ascontiguousarray(work, dtype=np.float16)
         else:
@@ -480,9 +788,10 @@ class CompactRetrievalIndex:
     def from_prequantized(
         cls,
         *,
-        mode: Literal["binary_int8", "int8", "fp16", "fp32"],
+        mode: Literal["binary_int8", "int8", "nf4_vqtbl", "binary_nf4", "fp16", "fp32"],
         dim: int,
         codes_i8: np.ndarray | None = None,
+        codes_nf4: np.ndarray | None = None,
         scales_f16: np.ndarray | None = None,
         binary_u8: np.ndarray | None = None,
         binary_bits: int | None = None,
@@ -496,6 +805,8 @@ class CompactRetrievalIndex:
         cpu_backend: CpuBackendMode = "auto",
         max_threads: int = 0,
         vector_space: str | None = None,
+        nf4_use_rht: bool = True,
+        nf4_rht_seed: int = NF4_DEFAULT_RHT_SEED,
     ) -> "CompactRetrievalIndex":
         """Construct a ``CompactRetrievalIndex`` directly from pre-quantized arrays with zero copying.
 
@@ -503,7 +814,7 @@ class CompactRetrievalIndex:
         views from ``np.frombuffer``) are bound directly with zero vector copying or re-quantization.
         """
         resolved_backend = resolve_cpu_backend(cpu_backend, use_neon=bool(use_neon))
-        valid_prequant_modes = ("binary_int8", "int8", "fp16", "fp32")
+        valid_prequant_modes = ("binary_int8", "int8", "nf4_vqtbl", "binary_nf4", "fp16", "fp32")
         if mode not in valid_prequant_modes:
             raise ValueError(f"mode must be one of {valid_prequant_modes}, got {mode!r}")
         if isinstance(dim, (bool, np.bool_)) or not isinstance(dim, (int, np.integer)) or int(dim) <= 0:
@@ -543,6 +854,7 @@ class CompactRetrievalIndex:
             return arr
 
         bound_codes_i8: np.ndarray | None = None
+        bound_codes_nf4: np.ndarray | None = None
         bound_scales_f16: np.ndarray | None = None
         bound_binary_u8: np.ndarray | None = None
         bound_dense_vecs: np.ndarray | None = None
@@ -551,8 +863,8 @@ class CompactRetrievalIndex:
         if mode in ("int8", "binary_int8"):
             if codes_i8 is None or scales_f16 is None:
                 raise ValueError(f"mode={mode!r} requires both codes_i8 and scales_f16")
-            if dense_vecs is not None:
-                raise ValueError(f"mode={mode!r} does not accept dense_vecs")
+            if dense_vecs is not None or codes_nf4 is not None:
+                raise ValueError(f"mode={mode!r} does not accept dense_vecs or codes_nf4")
             bound_codes_i8 = _bind_array(codes_i8, np.int8, "codes_i8")
             bound_scales_f16 = _bind_array(scales_f16, np.float16, "scales_f16")
             if bound_codes_i8.ndim != 2 or int(bound_codes_i8.shape[1]) != eff_dim:
@@ -594,12 +906,65 @@ class CompactRetrievalIndex:
                     raise ValueError("mode='int8' does not accept binary_u8")
                 if binary_bits is not None:
                     raise ValueError("mode='int8' does not accept binary_bits")
+        elif mode in ("nf4_vqtbl", "binary_nf4"):
+            if codes_nf4 is None or scales_f16 is None:
+                raise ValueError(f"mode={mode!r} requires both codes_nf4 and scales_f16")
+            if dense_vecs is not None or codes_i8 is not None:
+                raise ValueError(f"mode={mode!r} does not accept dense_vecs or codes_i8")
+            exp_nf4_bytes = (eff_dim + 1) // 2
+            bound_codes_nf4 = _bind_array(codes_nf4, np.uint8, "codes_nf4")
+            bound_scales_f16 = _bind_array(scales_f16, np.float16, "scales_f16")
+            if bound_codes_nf4.ndim != 2 or int(bound_codes_nf4.shape[1]) != exp_nf4_bytes:
+                raise ValueError(
+                    f"codes_nf4 must have shape [N, {exp_nf4_bytes}], got {bound_codes_nf4.shape}"
+                )
+            num_windows = int(bound_codes_nf4.shape[0])
+            if num_windows < 0:
+                raise ValueError(f"codes_nf4 row count must be non-negative, got {num_windows}")
+            if bound_scales_f16.ndim != 1 or int(bound_scales_f16.shape[0]) != num_windows:
+                raise ValueError(
+                    f"scales_f16 must have shape [{num_windows}], got {bound_scales_f16.shape}"
+                )
+            if mode == "binary_nf4":
+                if binary_u8 is None:
+                    raise ValueError("mode='binary_nf4' requires binary_u8")
+                if binary_bits is None:
+                    eff_binary_bits = eff_dim
+                else:
+                    if (
+                        isinstance(binary_bits, (bool, np.bool_))
+                        or not isinstance(binary_bits, (int, np.integer))
+                        or int(binary_bits) <= 0
+                        or int(binary_bits) > eff_dim
+                    ):
+                        raise ValueError(
+                            f"binary_bits must be an integer in [1, {eff_dim}], got {binary_bits!r}"
+                        )
+                    eff_binary_bits = int(binary_bits)
+                expected_bytes = (eff_binary_bits + 7) // 8
+                bound_binary_u8 = _bind_array(binary_u8, np.uint8, "binary_u8")
+                if bound_binary_u8.ndim != 2 or bound_binary_u8.shape != (num_windows, expected_bytes):
+                    raise ValueError(
+                        f"binary_u8 must have shape ({num_windows}, {expected_bytes}), "
+                        f"got {bound_binary_u8.shape}"
+                    )
+            else:
+                if binary_u8 is not None:
+                    raise ValueError("mode='nf4_vqtbl' does not accept binary_u8")
+                if binary_bits is not None:
+                    raise ValueError("mode='nf4_vqtbl' does not accept binary_bits")
         else:
             if dense_vecs is None:
                 raise ValueError(f"mode={mode!r} requires dense_vecs")
-            if codes_i8 is not None or scales_f16 is not None or binary_u8 is not None or binary_bits is not None:
+            if (
+                codes_i8 is not None
+                or codes_nf4 is not None
+                or scales_f16 is not None
+                or binary_u8 is not None
+                or binary_bits is not None
+            ):
                 raise ValueError(
-                    f"mode={mode!r} does not accept codes_i8, scales_f16, binary_u8, or binary_bits"
+                    f"mode={mode!r} does not accept codes_i8, codes_nf4, scales_f16, binary_u8, or binary_bits"
                 )
             exp_dt = np.float16 if mode == "fp16" else np.float32
             bound_dense_vecs = _bind_array(dense_vecs, exp_dt, "dense_vecs")
@@ -660,16 +1025,26 @@ class CompactRetrievalIndex:
         obj.dim = eff_dim
         obj.vector_space = eff_vs
         obj.codes_i8 = bound_codes_i8
+        obj.codes_nf4 = bound_codes_nf4
         obj.scales_f16 = bound_scales_f16
         obj.binary_u8 = bound_binary_u8
         obj.dense_vecs = bound_dense_vecs
         obj.binary_bits = eff_binary_bits
+        obj.nf4_use_rht = bool(nf4_use_rht)
+        obj.nf4_rht_seed = int(nf4_rht_seed)
         return obj
 
     @property
     def nbytes(self) -> int:
         total = 0
-        for buf in (self.codes_i8, self.scales_f16, self.binary_u8, self.dense_vecs, self.doc_offsets):
+        for buf in (
+            self.codes_i8,
+            self.codes_nf4,
+            self.scales_f16,
+            self.binary_u8,
+            self.dense_vecs,
+            self.doc_offsets,
+        ):
             if buf is not None:
                 total += int(buf.nbytes)
         return total
@@ -716,7 +1091,31 @@ class CompactRetrievalIndex:
     ) -> np.ndarray:
         """Compute exact `[Q, N_docs]` (`[N_docs]` if 1D query) similarity scores across all docs."""
         _, q_trunc, was_1d = self._prepare_queries(query_vecs, query_vector_space=query_vector_space)
-        if self.codes_i8 is not None and self.scales_f16 is not None:
+        if self.codes_nf4 is not None and self.scales_f16 is not None:
+            q_eff = (
+                rht_transform_cpu(
+                    q_trunc,
+                    seed=self.nf4_rht_seed,
+                    inverse=False,
+                    use_neon=self.use_neon,
+                    cpu_backend=self.cpu_backend,
+                    max_threads=self.max_threads,
+                )
+                if self.nf4_use_rht
+                else q_trunc
+            )
+            q_i8, q_sc = quantize_int8_symmetric(q_eff)
+            win_scores = _nf4_dot_scores(
+                q_i8,
+                q_sc,
+                self.codes_nf4,
+                self.scales_f16,
+                self.dim,
+                use_neon=self.use_neon,
+                cpu_backend=self.cpu_backend,
+                max_threads=self.max_threads,
+            )
+        elif self.codes_i8 is not None and self.scales_f16 is not None:
             q_i8, q_sc = quantize_int8_symmetric(q_trunc)
             win_scores = _int8_dot_scores(
                 q_i8,
@@ -770,6 +1169,200 @@ class CompactRetrievalIndex:
             empty_i = np.full((q_n, k), -1, dtype=np.int32)
             empty_s = np.full((q_n, k), -1e30, dtype=np.float32)
             return (empty_i[0], empty_s[0]) if was_1d else (empty_i, empty_s)
+
+        if self.mode == "binary_nf4" and self.binary_u8 is not None and self.doc_offsets is None:
+            assert self.codes_nf4 is not None and self.scales_f16 is not None
+            eff_be, _ = get_cpu_retrieval_lib(cpu_backend=self.cpu_backend, use_neon=self.use_neon)
+            self.resolved_cpu_backend = eff_be
+            q_eff = (
+                rht_transform_cpu(
+                    q_trunc,
+                    seed=self.nf4_rht_seed,
+                    inverse=False,
+                    use_neon=self.use_neon,
+                    cpu_backend=self.cpu_backend,
+                    max_threads=self.max_threads,
+                )
+                if self.nf4_use_rht
+                else q_trunc
+            )
+            q_i8, q_sc = quantize_int8_symmetric(q_eff)
+            q_bits = pack_binary_bits(q_eff, bits=self.binary_bits)
+            idx, sc = _binary_topr_rerank_nf4(
+                q_bits,
+                q_i8,
+                q_sc,
+                self.binary_u8,
+                self.codes_nf4,
+                self.scales_f16,
+                self.dim,
+                top_r=max(int(rerank_top_r), int(k)),
+                top_k=int(k),
+                use_neon=self.use_neon,
+                cpu_backend=self.cpu_backend,
+                max_threads=self.max_threads,
+            )
+            return (idx[0], sc[0]) if was_1d else (idx, sc)
+
+        if (
+            self.mode == "binary_nf4"
+            and self.binary_u8 is not None
+            and self.doc_offsets is not None
+            and self.window_to_doc is not None
+        ):
+            assert self.codes_nf4 is not None and self.scales_f16 is not None
+            mean_w = max(1, int(np.ceil(self.num_windows / max(1, self.num_docs))))
+            win_top_r = min(self.num_windows, max(int(rerank_top_r), int(k) * 4) * mean_w)
+            q_eff = (
+                rht_transform_cpu(
+                    q_trunc,
+                    seed=self.nf4_rht_seed,
+                    inverse=False,
+                    use_neon=self.use_neon,
+                    cpu_backend=self.cpu_backend,
+                    max_threads=self.max_threads,
+                )
+                if self.nf4_use_rht
+                else q_trunc
+            )
+            q_i8, q_sc = quantize_int8_symmetric(q_eff)
+            q_bits = pack_binary_bits(q_eff, bits=self.binary_bits)
+            if self.num_windows > 0:
+                eff_be, lib = get_cpu_retrieval_lib(cpu_backend=self.cpu_backend, use_neon=self.use_neon)
+                self.resolved_cpu_backend = eff_be
+                if lib is not None:
+                    qb = np.ascontiguousarray(q_bits, dtype=np.uint8)
+                    qc = np.ascontiguousarray(q_i8, dtype=np.int8)
+                    qs_u16 = np.ascontiguousarray(q_sc, dtype=np.float16).view(np.uint16)
+                    db = np.ascontiguousarray(self.binary_u8, dtype=np.uint8)
+                    dc = np.ascontiguousarray(self.codes_nf4, dtype=np.uint8)
+                    ds_u16 = np.ascontiguousarray(self.scales_f16, dtype=np.float16).view(np.uint16)
+                    doc_offs = np.ascontiguousarray(self.doc_offsets, dtype=np.int32)
+                    win_to_doc = np.ascontiguousarray(self.window_to_doc, dtype=np.int32)
+                    out_idx = np.empty((q_n, k), dtype=np.int32)
+                    out_sc = np.empty((q_n, k), dtype=np.float32)
+                    lib.fast_cpu_binary_doc_rerank_nf4(
+                        qb.ctypes.data,
+                        qc.ctypes.data,
+                        qs_u16.ctypes.data,
+                        db.ctypes.data,
+                        dc.ctypes.data,
+                        ds_u16.ctypes.data,
+                        doc_offs.ctypes.data,
+                        win_to_doc.ctypes.data,
+                        int(q_n),
+                        int(self.num_docs),
+                        int(self.num_windows),
+                        int(qb.shape[1]),
+                        int(self.dim),
+                        int(win_top_r),
+                        int(_AGG_MODE_TO_ID[eff_agg]),
+                        float(eff_alpha),
+                        int(k),
+                        int(self.max_threads),
+                        out_idx.ctypes.data,
+                        out_sc.ctypes.data,
+                    )
+                    return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
+
+            cand_win_idx, _ = _binary_topr_rerank_nf4(
+                q_bits,
+                q_i8,
+                q_sc,
+                self.binary_u8,
+                self.codes_nf4,
+                self.scales_f16,
+                self.dim,
+                top_r=win_top_r,
+                top_k=win_top_r,
+                use_neon=self.use_neon,
+                cpu_backend=self.cpu_backend,
+                max_threads=self.max_threads,
+            )
+            out_idx = np.full((q_n, k), -1, dtype=np.int32)
+            out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
+            for qi in range(q_n):
+                valid_w = cand_win_idx[qi][cand_win_idx[qi] >= 0]
+                cand_docs = np.unique(self.window_to_doc[valid_w])
+                if cand_docs.size == 0:
+                    continue
+                spans = [np.arange(self.doc_offsets[d], self.doc_offsets[d + 1], dtype=np.int32) for d in cand_docs]
+                sub_offsets = np.zeros((cand_docs.size + 1,), dtype=np.int32)
+                np.cumsum([sp.size for sp in spans], out=sub_offsets[1:])
+                flat_w = np.concatenate(spans) if sub_offsets[-1] > 0 else np.empty((0,), dtype=np.int32)
+                w_sc = _nf4_dot_scores(
+                    q_i8[qi : qi + 1],
+                    q_sc[qi : qi + 1],
+                    self.codes_nf4[flat_w],
+                    self.scales_f16[flat_w],
+                    self.dim,
+                    use_neon=self.use_neon,
+                    cpu_backend=self.cpu_backend,
+                    max_threads=self.max_threads,
+                )
+                d_sc = score_document_windows(w_sc, sub_offsets, agg=eff_agg, hybrid_alpha=eff_alpha)[0]
+                take = min(int(k), cand_docs.size)
+                order = np.lexsort((cand_docs, -d_sc))[:take]
+                out_idx[qi, :take] = cand_docs[order]
+                out_sc[qi, :take] = d_sc[order]
+            return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
+
+        if self.codes_nf4 is not None and self.scales_f16 is not None and self.num_windows > 0:
+            eff_be, lib = get_cpu_retrieval_lib(cpu_backend=self.cpu_backend, use_neon=self.use_neon)
+            self.resolved_cpu_backend = eff_be
+            if lib is not None:
+                q_eff = (
+                    rht_transform_cpu(
+                        q_trunc,
+                        seed=self.nf4_rht_seed,
+                        inverse=False,
+                        use_neon=self.use_neon,
+                        cpu_backend=self.cpu_backend,
+                        max_threads=self.max_threads,
+                    )
+                    if self.nf4_use_rht
+                    else q_trunc
+                )
+                q_i8, q_sc = quantize_int8_symmetric(q_eff)
+                qc = np.ascontiguousarray(q_i8, dtype=np.int8)
+                qs_u16 = np.ascontiguousarray(q_sc, dtype=np.float16).view(np.uint16)
+                dc = np.ascontiguousarray(self.codes_nf4, dtype=np.uint8)
+                ds_u16 = np.ascontiguousarray(self.scales_f16, dtype=np.float16).view(np.uint16)
+                out_idx = np.empty((q_n, k), dtype=np.int32)
+                out_sc = np.empty((q_n, k), dtype=np.float32)
+                if self.doc_offsets is None:
+                    lib.fast_cpu_nf4_topk(
+                        qc.ctypes.data,
+                        qs_u16.ctypes.data,
+                        dc.ctypes.data,
+                        ds_u16.ctypes.data,
+                        int(q_n),
+                        int(self.num_docs),
+                        int(self.dim),
+                        int(k),
+                        int(self.max_threads),
+                        out_idx.ctypes.data,
+                        out_sc.ctypes.data,
+                    )
+                else:
+                    doc_offs = np.ascontiguousarray(self.doc_offsets, dtype=np.int32)
+                    lib.fast_cpu_nf4_doc_topk(
+                        qc.ctypes.data,
+                        qs_u16.ctypes.data,
+                        dc.ctypes.data,
+                        ds_u16.ctypes.data,
+                        doc_offs.ctypes.data,
+                        int(q_n),
+                        int(self.num_docs),
+                        int(self.dim),
+                        int(_AGG_MODE_TO_ID[eff_agg]),
+                        float(eff_alpha),
+                        int(k),
+                        int(self.max_threads),
+                        out_idx.ctypes.data,
+                        out_sc.ctypes.data,
+                    )
+                return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
         if self.mode == "binary_int8" and self.binary_u8 is not None and self.doc_offsets is None:
             assert self.codes_i8 is not None and self.scales_f16 is not None
@@ -969,6 +1562,8 @@ def build_engine_index(
     max_threads: int = 0,
     encode_mode: str | None = None,
     vector_space: str | None = None,
+    nf4_use_rht: bool = True,
+    nf4_rht_seed: int = NF4_DEFAULT_RHT_SEED,
     **encode_kwargs: Any,
 ) -> CompactRetrievalIndex:
     """DRY helper that encodes `corpus` (or accepts pre-encoded `np.ndarray`) and builds `CompactRetrievalIndex`."""
@@ -996,6 +1591,8 @@ def build_engine_index(
         cpu_backend=cpu_backend,
         max_threads=max_threads,
         vector_space=vector_space,
+        nf4_use_rht=nf4_use_rht,
+        nf4_rht_seed=nf4_rht_seed,
     )
 
 
