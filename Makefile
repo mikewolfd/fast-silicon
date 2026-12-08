@@ -80,6 +80,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_l5_lattice_cpu.py \
 		packages/fast-shared/tests/test_l5_wxgd_nax_cpu.py \
 		packages/fast-shared/tests/test_l5_io_cpu.py \
+		packages/fast-shared/tests/test_vpack_l5_compand_cpu.py \
 		packages/fast-shared/tests/test_hutchinson_kkt_calibrator_cpu.py \
 		packages/fast-shared/tests/test_gptq_and_mixed_bit_calibrator_cpu.py \
 		packages/fast-shared/tests/test_moe_qmv_and_mixed_prefill_cpu.py \
