@@ -8,9 +8,12 @@ Apple Silicon MoE execution:
   2. In-register 32-lane simdgroup block-64 Walsh-Hadamard transform (`fwht64_metal`) with
      zero threadgroup memory and zero barriers.
   3. Zero-SRAM pure-register decode matmul (`gather_qmm_e8`) for low-batch decode (`M_tok <= 4`).
-  4. Zero-host-sync grouped-expert tiled matmul (`gather_qmm_e8_grouped`) with:
-       - Apple10 NAX Metal 4 ``MPP::matmul2d`` (``BK = 64 == E8_GROUP_SIZE``, FP32
-         cooperative accumulator, single-buffered 10-12 KB threadgroup SRAM),
+  4. Zero-host-sync grouped-expert and dense tiled matmul (`gather_qmm_e8_grouped`,
+     `gather_qmm_e8_cl1152_grouped`, `qmm_e8`, `qmm_e8_cl1152`) with:
+       - Apple10 NAX Metal 4 zero-`tg_x` direct-device `X` + bank-padded `Ws[BN x 72]`
+         (`4.5-9.0 KiB` single-buffered TG SRAM, `relaxed=true`): `MPP::matmul2d` for
+         small/mid dense (`M <= 32`) and scalar-register-unrolled `execution_simdgroup`
+         `16x32x16` `NAXTile` for large dense (`BM=64/128`) & grouped MoE (`BM=16/32/64/128`),
        - ``simdgroup_matrix<float, 8, 8>`` (``BK = 32``) fallback on Apple9 / FP32, and
        - Pure-register ``B_tile = 4, RN = 4`` sparse grouped path for low expert reuse.
   5. Zero-SRAM in-register ``FWHT64(SiLU(gate) * up)`` fusion (`fused_swiglu_fwht64`),
@@ -39,6 +42,7 @@ from .hw_check import supports_apple10_nax, supports_metal4_bf16
 
 E8_DIM: int = 8
 E8_GROUP_SIZE: int = 64
+E8_NAX_BK_PADDED: int = 72  # 64 + 8 elements = 144 B/row (16 B aligned, zero TG bank conflicts)
 
 E8_CL1152_TILE_ROWS: int = 4
 E8_CL1152_TILE_GROUPS: int = 16
@@ -73,6 +77,7 @@ _H64_MX_F32_CACHE: mx.array | None = None
 
 _PARAMS_U32_CACHE: dict[tuple[int, ...], mx.array] = {}
 _DUMMY_U32: mx.array | None = None
+_ZEROS_U32_CACHE: dict[int, mx.array] = {}
 _LHS_REPEAT_CACHE: dict[tuple[int, int], mx.array] = {}
 _ALPHA_CACHE: dict[tuple[float, ...], mx.array] = {}
 
@@ -131,6 +136,18 @@ def _get_dummy_u32() -> mx.array:
         _DUMMY_U32 = mx.zeros((1,), dtype=mx.uint32)
         mx.eval(_DUMMY_U32)  # guard: allow-eval
     return _DUMMY_U32
+
+
+def _get_zeros_u32(n: int) -> mx.array:
+    if n == 1:
+        return _get_dummy_u32()
+    arr = _ZEROS_U32_CACHE.get(n)
+    if arr is None:
+        arr = mx.zeros((n,), dtype=mx.uint32)
+        mx.eval(arr)  # guard: allow-eval
+        if len(_ZEROS_U32_CACHE) < 128:
+            _ZEROS_U32_CACHE[n] = arr
+    return arr
 
 
 def _get_lhs_repeat(b_dim: int, top_k: int) -> mx.array:
@@ -2456,35 +2473,62 @@ def e8_build_sorted_tiles(
 
 
 # ---------------------------------------------------------------------------
-# 6A. Apple10 NAX (`MPP::matmul2d`) Grouped-Expert E8 Kernel (`BK = 64`)
+# 6A. Apple10 NAX Zero-`tg_x` Direct-Device `MPP::matmul2d` & `NAXTile` (`BK=64`)
 # ---------------------------------------------------------------------------
 
 _NAX_HEADER = r"""
 #include <metal_stdlib>
+#include <metal_simdgroup>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-template <typename MT>
-inline void decode_e8_16b_scaled_tg(
-    uint code, float sc, float shift0, float shift1, threadgroup MT* dst
+#define E8_NAX_UNROLL _Pragma("clang loop unroll(full)")
+#define E8_NAX_NO_UNROLL _Pragma("clang loop unroll(disable)")
+
+inline void decode_e8_16b_scaled_tg_vec(
+    uint code, float sc, float shift0, float shift1, threadgroup bfloat* dst
 ) {
     uint p7 = popcount(code & 0x1555u) & 1u;
     float bias = ((code & 0x8000u) ? shift1 : shift0) * sc;
-    dst[0] = MT(fma(float((code      ) & 3u), sc, bias));
-    dst[1] = MT(fma(float((code >>  2) & 3u), sc, bias));
-    dst[2] = MT(fma(float((code >>  4) & 3u), sc, bias));
-    dst[3] = MT(fma(float((code >>  6) & 3u), sc, bias));
-    dst[4] = MT(fma(float((code >>  8) & 3u), sc, bias));
-    dst[5] = MT(fma(float((code >> 10) & 3u), sc, bias));
-    dst[6] = MT(fma(float((code >> 12) & 3u), sc, bias));
-    dst[7] = MT(fma(float((((code >> 14) & 1u) << 1) | p7), sc, bias));
+    threadgroup bfloat4* d4 = reinterpret_cast<threadgroup bfloat4*>(dst);
+    d4[0] = bfloat4(float4(
+        fma(float((code      ) & 3u), sc, bias),
+        fma(float((code >>  2) & 3u), sc, bias),
+        fma(float((code >>  4) & 3u), sc, bias),
+        fma(float((code >>  6) & 3u), sc, bias)
+    ));
+    d4[1] = bfloat4(float4(
+        fma(float((code >>  8) & 3u), sc, bias),
+        fma(float((code >> 10) & 3u), sc, bias),
+        fma(float((code >> 12) & 3u), sc, bias),
+        fma(float((((code >> 14) & 1u) << 1) | p7), sc, bias)
+    ));
 }
 
-template <typename MT>
-inline void decode_e8_16b_wc1_c_scaled_tg(
-    uint code, float sc, float shift0, float shift1, float c_b1, threadgroup MT* dst
+inline void decode_e8_16b_scaled_tg_vec(
+    uint code, float sc, float shift0, float shift1, threadgroup half* dst
+) {
+    uint p7 = popcount(code & 0x1555u) & 1u;
+    float bias = ((code & 0x8000u) ? shift1 : shift0) * sc;
+    threadgroup half4* d4 = reinterpret_cast<threadgroup half4*>(dst);
+    d4[0] = half4(
+        half(fma(float((code      ) & 3u), sc, bias)),
+        half(fma(float((code >>  2) & 3u), sc, bias)),
+        half(fma(float((code >>  4) & 3u), sc, bias)),
+        half(fma(float((code >>  6) & 3u), sc, bias))
+    );
+    d4[1] = half4(
+        half(fma(float((code >>  8) & 3u), sc, bias)),
+        half(fma(float((code >> 10) & 3u), sc, bias)),
+        half(fma(float((code >> 12) & 3u), sc, bias)),
+        half(fma(float((((code >> 14) & 1u) << 1) | p7), sc, bias))
+    );
+}
+
+inline void decode_e8_16b_wc1_c_scaled_tg_vec(
+    uint code, float sc, float shift0, float shift1, float c_b1, threadgroup bfloat* dst
 ) {
     uint p7 = popcount(code & 0x1555u) & 1u;
     float bias = ((code & 0x8000u) ? shift1 : shift0) * sc;
@@ -2493,36 +2537,1024 @@ inline void decode_e8_16b_wc1_c_scaled_tg(
     float v1 = bias + sc;
     float v2 = bias + c1_sc;
     float v3 = v2 + sc;
-    #define DEC2_WC1_TG(u) MT(((u) & 2u) ? (((u) & 1u) ? v3 : v2) : (((u) & 1u) ? v1 : v0))
-    uint u0 = (code      ) & 3u; dst[0] = DEC2_WC1_TG(u0);
-    uint u1 = (code >>  2) & 3u; dst[1] = DEC2_WC1_TG(u1);
-    uint u2 = (code >>  4) & 3u; dst[2] = DEC2_WC1_TG(u2);
-    uint u3 = (code >>  6) & 3u; dst[3] = DEC2_WC1_TG(u3);
-    uint u4 = (code >>  8) & 3u; dst[4] = DEC2_WC1_TG(u4);
-    uint u5 = (code >> 10) & 3u; dst[5] = DEC2_WC1_TG(u5);
-    uint u6 = (code >> 12) & 3u; dst[6] = DEC2_WC1_TG(u6);
-    uint u7 = (((code >> 14) & 1u) << 1) | p7; dst[7] = DEC2_WC1_TG(u7);
-    #undef DEC2_WC1_TG
+    #define DEC2_WC1_F(u) (((u) & 2u) ? (((u) & 1u) ? v3 : v2) : (((u) & 1u) ? v1 : v0))
+    threadgroup bfloat4* d4 = reinterpret_cast<threadgroup bfloat4*>(dst);
+    uint u0 = (code      ) & 3u;
+    uint u1 = (code >>  2) & 3u;
+    uint u2 = (code >>  4) & 3u;
+    uint u3 = (code >>  6) & 3u;
+    d4[0] = bfloat4(float4(DEC2_WC1_F(u0), DEC2_WC1_F(u1), DEC2_WC1_F(u2), DEC2_WC1_F(u3)));
+    uint u4 = (code >>  8) & 3u;
+    uint u5 = (code >> 10) & 3u;
+    uint u6 = (code >> 12) & 3u;
+    uint u7 = (((code >> 14) & 1u) << 1) | p7;
+    d4[1] = bfloat4(float4(DEC2_WC1_F(u4), DEC2_WC1_F(u5), DEC2_WC1_F(u6), DEC2_WC1_F(u7)));
+    #undef DEC2_WC1_F
 }
 
-template <typename MT>
-inline void decode_e8_24b_scaled_tg(
-    uint code, float sc, float shift0, float shift1, threadgroup MT* dst
+inline void decode_e8_16b_wc1_c_scaled_tg_vec(
+    uint code, float sc, float shift0, float shift1, float c_b1, threadgroup half* dst
+) {
+    uint p7 = popcount(code & 0x1555u) & 1u;
+    float bias = ((code & 0x8000u) ? shift1 : shift0) * sc;
+    float c1_sc = c_b1 * sc;
+    float v2_f = bias + c1_sc;
+    half h0 = half(bias);
+    half h1 = half(bias + sc);
+    half h2 = half(v2_f);
+    half h3 = half(v2_f + sc);
+    #define DEC2_WC1_H(u) (((u) & 2u) ? (((u) & 1u) ? h3 : h2) : (((u) & 1u) ? h1 : h0))
+    threadgroup half4* d4 = reinterpret_cast<threadgroup half4*>(dst);
+    uint u0 = (code      ) & 3u;
+    uint u1 = (code >>  2) & 3u;
+    uint u2 = (code >>  4) & 3u;
+    uint u3 = (code >>  6) & 3u;
+    d4[0] = half4(DEC2_WC1_H(u0), DEC2_WC1_H(u1), DEC2_WC1_H(u2), DEC2_WC1_H(u3));
+    uint u4 = (code >>  8) & 3u;
+    uint u5 = (code >> 10) & 3u;
+    uint u6 = (code >> 12) & 3u;
+    uint u7 = (((code >> 14) & 1u) << 1) | p7;
+    d4[1] = half4(DEC2_WC1_H(u4), DEC2_WC1_H(u5), DEC2_WC1_H(u6), DEC2_WC1_H(u7));
+    #undef DEC2_WC1_H
+}
+
+inline void decode_e8_24b_scaled_tg_vec(
+    uint code, float sc, float shift0, float shift1, threadgroup bfloat* dst
 ) {
     uint p7 = popcount(code & 0x049249u) & 1u;
     float bias = ((code & 0x800000u) ? shift1 : shift0) * sc;
-    dst[0] = MT(fma(float((code      ) & 7u), sc, bias));
-    dst[1] = MT(fma(float((code >>  3) & 7u), sc, bias));
-    dst[2] = MT(fma(float((code >>  6) & 7u), sc, bias));
-    dst[3] = MT(fma(float((code >>  9) & 7u), sc, bias));
-    dst[4] = MT(fma(float((code >> 12) & 7u), sc, bias));
-    dst[5] = MT(fma(float((code >> 15) & 7u), sc, bias));
-    dst[6] = MT(fma(float((code >> 18) & 7u), sc, bias));
-    dst[7] = MT(fma(float((((code >> 21) & 3u) << 1) | p7), sc, bias));
+    threadgroup bfloat4* d4 = reinterpret_cast<threadgroup bfloat4*>(dst);
+    d4[0] = bfloat4(float4(
+        fma(float((code      ) & 7u), sc, bias),
+        fma(float((code >>  3) & 7u), sc, bias),
+        fma(float((code >>  6) & 7u), sc, bias),
+        fma(float((code >>  9) & 7u), sc, bias)
+    ));
+    d4[1] = bfloat4(float4(
+        fma(float((code >> 12) & 7u), sc, bias),
+        fma(float((code >> 15) & 7u), sc, bias),
+        fma(float((code >> 18) & 7u), sc, bias),
+        fma(float((((code >> 21) & 3u) << 1) | p7), sc, bias)
+    ));
+}
+
+inline void decode_e8_24b_scaled_tg_vec(
+    uint code, float sc, float shift0, float shift1, threadgroup half* dst
+) {
+    uint p7 = popcount(code & 0x049249u) & 1u;
+    float bias = ((code & 0x800000u) ? shift1 : shift0) * sc;
+    threadgroup half4* d4 = reinterpret_cast<threadgroup half4*>(dst);
+    d4[0] = half4(
+        half(fma(float((code      ) & 7u), sc, bias)),
+        half(fma(float((code >>  3) & 7u), sc, bias)),
+        half(fma(float((code >>  6) & 7u), sc, bias)),
+        half(fma(float((code >>  9) & 7u), sc, bias))
+    );
+    d4[1] = half4(
+        half(fma(float((code >> 12) & 7u), sc, bias)),
+        half(fma(float((code >> 15) & 7u), sc, bias)),
+        half(fma(float((code >> 18) & 7u), sc, bias)),
+        half(fma(float((((code >> 21) & 3u) << 1) | p7), sc, bias))
+    );
+}
+
+inline uint2 nax_load_u2(const device uint* p) {
+    return *reinterpret_cast<const device uint2*>(p);
+}
+
+inline uint2 nax_load_u2(const constant uint* p) {
+    return uint2(p[0], p[1]);
+}
+
+inline uint4 nax_load_u4(const device uint* p) {
+    return *reinterpret_cast<const device uint4*>(p);
+}
+
+inline uint4 nax_load_u4(const constant uint* p) {
+    return uint4(p[0], p[1], p[2], p[3]);
+}
+
+inline short2 nax_get_coord(ushort simd_lid) {
+    const short qid = short(simd_lid >> 2);
+    const short fm = ((qid & 4) | (short(simd_lid >> 1) & 3));
+    const short fn = ((qid & 2) | (short(simd_lid) & 1)) * 4;
+    return short2(fn, fm);
+}
+
+template <typename OpT>
+inline metal::vec<OpT, 4> nax_load4(const device OpT* p) {
+    return *reinterpret_cast<const device metal::vec<OpT, 4>*>(p);
+}
+
+template <typename OpT>
+inline metal::vec<OpT, 4> nax_load4(const device float* p) {
+    const float4 v = *reinterpret_cast<const device float4*>(p);
+    return metal::vec<OpT, 4>(OpT(v.x), OpT(v.y), OpT(v.z), OpT(v.w));
+}
+
+template <typename OpT, typename InT>
+inline void nax_frag_load_dev_aligned(
+    thread metal::vec<OpT, 8>& dst,
+    const device InT* src,
+    int ld,
+    short2 sc,
+    short off_r,
+    short off_c
+) {
+    const int c = int(sc.x + off_c);
+    const int r0 = int(sc.y + off_r);
+    const int r1 = r0 + 8;
+    const metal::vec<OpT, 4> v0 = nax_load4<OpT>(src + (size_t)r0 * ld + c);
+    const metal::vec<OpT, 4> v1 = nax_load4<OpT>(src + (size_t)r1 * ld + c);
+    dst[0] = v0[0]; dst[1] = v0[1]; dst[2] = v0[2]; dst[3] = v0[3];
+    dst[4] = v1[0]; dst[5] = v1[1]; dst[6] = v1[2]; dst[7] = v1[3];
+}
+
+template <typename OpT, typename InT>
+inline void nax_frag_load_dev_rows(
+    thread metal::vec<OpT, 8>& dst,
+    const device InT* src,
+    int ld,
+    short2 sc,
+    short off_r,
+    short off_c,
+    short lim_r
+) {
+    const int c = int(sc.x + off_c);
+    const short r0 = sc.y + off_r;
+    const short r1 = r0 + 8;
+    if (r0 < lim_r) {
+        const metal::vec<OpT, 4> v0 = nax_load4<OpT>(src + (size_t)r0 * ld + c);
+        dst[0] = v0[0]; dst[1] = v0[1]; dst[2] = v0[2]; dst[3] = v0[3];
+    } else {
+        dst[0] = OpT(0); dst[1] = OpT(0); dst[2] = OpT(0); dst[3] = OpT(0);
+    }
+    if (r1 < lim_r) {
+        const metal::vec<OpT, 4> v1 = nax_load4<OpT>(src + (size_t)r1 * ld + c);
+        dst[4] = v1[0]; dst[5] = v1[1]; dst[6] = v1[2]; dst[7] = v1[3];
+    } else {
+        dst[4] = OpT(0); dst[5] = OpT(0); dst[6] = OpT(0); dst[7] = OpT(0);
+    }
+}
+
+template <typename OpT, typename InT>
+inline void nax_frag_load_dev_gathered(
+    thread metal::vec<OpT, 8>& dst,
+    const device InT* src_base,
+    int ld,
+    const threadgroup uint* toks_sg,
+    short2 sc,
+    short off_r,
+    short off_c,
+    short lim_r
+) {
+    const int c = int(sc.x + off_c);
+    const short r0 = sc.y + off_r;
+    const short r1 = r0 + 8;
+    if (r0 < lim_r) {
+        const size_t tok0 = size_t(toks_sg[r0]);
+        const metal::vec<OpT, 4> v0 = nax_load4<OpT>(src_base + tok0 * ld + c);
+        dst[0] = v0[0]; dst[1] = v0[1]; dst[2] = v0[2]; dst[3] = v0[3];
+    } else {
+        dst[0] = OpT(0); dst[1] = OpT(0); dst[2] = OpT(0); dst[3] = OpT(0);
+    }
+    if (r1 < lim_r) {
+        const size_t tok1 = size_t(toks_sg[r1]);
+        const metal::vec<OpT, 4> v1 = nax_load4<OpT>(src_base + tok1 * ld + c);
+        dst[4] = v1[0]; dst[5] = v1[1]; dst[6] = v1[2]; dst[7] = v1[3];
+    } else {
+        dst[4] = OpT(0); dst[5] = OpT(0); dst[6] = OpT(0); dst[7] = OpT(0);
+    }
+}
+
+template <typename OpT, int LD>
+inline void nax_frag_load_tg(
+    thread metal::vec<OpT, 8>& dst,
+    const threadgroup OpT* src,
+    short2 sc,
+    short off_r,
+    short off_c
+) {
+    const int c = int(sc.x + off_c);
+    const int r0 = int(sc.y + off_r);
+    const int r1 = r0 + 8;
+    const metal::vec<OpT, 4> v0 = *reinterpret_cast<const threadgroup metal::vec<OpT, 4>*>(src + r0 * LD + c);
+    const metal::vec<OpT, 4> v1 = *reinterpret_cast<const threadgroup metal::vec<OpT, 4>*>(src + r1 * LD + c);
+    dst[0] = v0[0]; dst[1] = v0[1]; dst[2] = v0[2]; dst[3] = v0[3];
+    dst[4] = v1[0]; dst[5] = v1[1]; dst[6] = v1[2]; dst[7] = v1[3];
+}
+
+template <typename OutT>
+inline void nax_frag_store_dev_aligned(
+    const thread metal::vec<float, 8>& src,
+    device OutT* dst,
+    int ld,
+    short2 sc,
+    short off_r,
+    short off_c
+) {
+    const int c = int(sc.x + off_c);
+    const int r0 = int(sc.y + off_r);
+    const int r1 = r0 + 8;
+    device OutT* p0 = dst + (size_t)r0 * ld + c;
+    device OutT* p1 = dst + (size_t)r1 * ld + c;
+    E8_NAX_UNROLL
+    for (short j = 0; j < 4; ++j) {
+        p0[j] = static_cast<OutT>(src[j]);
+        p1[j] = static_cast<OutT>(src[4 + j]);
+    }
+}
+
+template <typename OutT>
+inline void nax_frag_store_dev_safe(
+    const thread metal::vec<float, 8>& src,
+    device OutT* dst,
+    int ld,
+    short2 sc,
+    short off_r,
+    short off_c,
+    short lim_r,
+    short lim_c
+) {
+    const short c0 = sc.x + off_c;
+    const short r0 = sc.y + off_r;
+    const short r1 = r0 + 8;
+    if (r0 < lim_r) {
+        device OutT* p0 = dst + (size_t)r0 * ld + c0;
+        E8_NAX_UNROLL
+        for (short j = 0; j < 4; ++j) {
+            if (c0 + j < lim_c) p0[j] = static_cast<OutT>(src[j]);
+        }
+    }
+    if (r1 < lim_r) {
+        device OutT* p1 = dst + (size_t)r1 * ld + c0;
+        E8_NAX_UNROLL
+        for (short j = 0; j < 4; ++j) {
+            if (c0 + j < lim_c) p1[j] = static_cast<OutT>(src[4 + j]);
+        }
+    }
+}
+
+template <typename AType, typename BType, bool RELAXED = true>
+inline void nax_mma_16x32x16(
+    thread metal::vec<float, 8>& Cn0,
+    thread metal::vec<float, 8>& Cn1,
+    const thread metal::vec<AType, 8>& A,
+    const thread metal::vec<BType, 8>& Bn0,
+    const thread metal::vec<BType, 8>& Bn1
+) {
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 16, false, true, RELAXED,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> gemm_op;
+    auto ct_a = gemm_op.template get_left_input_cooperative_tensor<AType, BType, float>();
+    auto ct_b = gemm_op.template get_right_input_cooperative_tensor<AType, BType, float>();
+    auto ct_c = gemm_op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(ct_a)>,
+        metal::remove_addrspace_t<decltype(ct_b)>,
+        float>();
+    E8_NAX_UNROLL
+    for (short i = 0; i < 8; ++i) {
+        ct_a[i] = A[i];
+    }
+    E8_NAX_UNROLL
+    for (short i = 0; i < 8; ++i) {
+        ct_b[i] = Bn0[i];
+        ct_b[8 + i] = Bn1[i];
+    }
+    E8_NAX_UNROLL
+    for (short i = 0; i < 8; ++i) {
+        ct_c[i] = Cn0[i];
+        ct_c[8 + i] = Cn1[i];
+    }
+    gemm_op.run(ct_a, ct_b, ct_c);
+    E8_NAX_UNROLL
+    for (short i = 0; i < 8; ++i) {
+        Cn0[i] = ct_c[i];
+        Cn1[i] = ct_c[8 + i];
+    }
 }
 """
 
-_NAX_KERNEL_CACHE: dict[tuple[int, int, int, bool, str, bool, bool, str], Any] = {}
+
+@dataclass(frozen=True)
+class _E8NaxPlan:
+    """Tile and execution plan for Apple10 NAX zero-``tg_x`` E8 kernels."""
+
+    kind: str  # "mpp" (Arm 1) or "naxtile" (Arm 2)
+    bm: int
+    bn: int
+    num_sgs: int
+    wm: int = 0
+    wn: int = 0
+    sk: int = 32
+    relaxed: bool = True
+    bk_padded: int = E8_NAX_BK_PADDED
+
+
+def _select_e8_nax_dense_plan(m_rows: int, dtype: mx.Dtype) -> _E8NaxPlan:
+    """Select the promoted Apple10 zero-``tg_x`` NAX plan for dense ``E == 1`` (`M >= 2`).
+
+    Metal 4 ``MPP::matmul2d`` with direct-device ``tX_dev.slice<64, BM>`` is only dispatched
+    when ``M == BM`` (exact ``M == 8`` or ``M == 32`` in BF16/FP16) so ``tX`` never hits
+    partial-row OOB bounds clamping inside ``mm.run``. Unaligned small-batch sizes (e.g.
+    ``M == 4`` MTP verify, ``M == 16`` / ``M == 24`` batching) use zero-``tg_x`` ``NAXTile``
+    with explicit ``nax_frag_load_dev_rows``, avoiding the 0.41x–0.87x OOB cliff.
+    """
+    if dtype in (mx.bfloat16, mx.float16):
+        if m_rows == 8:
+            return _E8NaxPlan(kind="mpp", bm=8, bn=32, num_sgs=2)
+        if m_rows == 32:
+            return _E8NaxPlan(kind="mpp", bm=32, bn=64, num_sgs=4)
+
+    if m_rows <= 16:
+        return _E8NaxPlan(kind="naxtile", bm=16, bn=32, num_sgs=1, wm=1, wn=1, sk=32)
+    if m_rows <= 32:
+        return _E8NaxPlan(kind="naxtile", bm=32, bn=64, num_sgs=4, wm=2, wn=2, sk=32)
+    if m_rows <= 96:
+        return _E8NaxPlan(kind="naxtile", bm=64, bn=64, num_sgs=4, wm=2, wn=2, sk=32)
+    if m_rows <= 384:
+        return _E8NaxPlan(kind="naxtile", bm=128, bn=64, num_sgs=4, wm=4, wn=1, sk=32)
+    return _E8NaxPlan(kind="naxtile", bm=128, bn=64, num_sgs=4, wm=2, wn=2, sk=32)
+
+
+def _select_e8_nax_grouped_plan(b_tile: int) -> _E8NaxPlan:
+    """Select the promoted Apple10 zero-``tg_x`` ``NAXTile`` plan for grouped MoE tiles."""
+    if b_tile <= 16:
+        return _E8NaxPlan(kind="naxtile", bm=16, bn=64, num_sgs=2, wm=1, wn=2, sk=32)
+    if b_tile <= 32:
+        return _E8NaxPlan(kind="naxtile", bm=32, bn=64, num_sgs=4, wm=2, wn=2, sk=32)
+    if b_tile <= 64:
+        return _E8NaxPlan(kind="naxtile", bm=64, bn=64, num_sgs=4, wm=2, wn=2, sk=32)
+    return _E8NaxPlan(kind="naxtile", bm=128, bn=64, num_sgs=4, wm=4, wn=1, sk=32)
+
+
+def _emit_e8_nax_weight_loader(
+    *,
+    bits: int,
+    cl1152: bool,
+    compand_mode: str,
+    threads_per_row: int,
+    bk_padded: int,
+    op_t: str,
+    use_exp_offset: bool,
+) -> tuple[str, str, str, list[str], str]:
+    """Emit coalesced E8 weight-unpack MSL for ``Ws[BN * bk_padded]`` (`1` or `2` threads/row)."""
+    if threads_per_row not in (1, 2):
+        raise ValueError(f"Unsupported threads_per_row={threads_per_row}; expected 1 or 2")
+    if bits not in (2, 3):
+        raise ValueError(f"Unsupported bits={bits}; expected 2 or 3")
+    if cl1152 and bits != 2:
+        raise ValueError(f"cl1152 layout is only supported for bits=2, got bits={bits}")
+
+    if threads_per_row == 2:
+        row_hdr = f"""
+    uint rn = tid >> 1;
+    uint half_idx = tid & 1u;
+    uint row_g = n_base + rn;
+    bool row_valid = (row_g < N);
+    uint row_clamped = row_valid ? row_g : 0u;
+    threadgroup {op_t}* dst_w = Ws + rn * {bk_padded}u + half_idx * 32u;
+"""
+        zero_else = """        } else {
+            threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
+            wd4[0] = uint4(0u); wd4[1] = uint4(0u); wd4[2] = uint4(0u); wd4[3] = uint4(0u);
+        }"""
+    else:
+        row_hdr = f"""
+    uint rn = tid;
+    uint row_g = n_base + rn;
+    bool row_valid = (row_g < N);
+    uint row_clamped = row_valid ? row_g : 0u;
+    threadgroup {op_t}* dst_w = Ws + rn * {bk_padded}u;
+"""
+        zero_else = """        } else {
+            threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
+            E8_NAX_UNROLL
+            for (uint z = 0u; z < 8u; ++z) wd4[z] = uint4(0u);
+        }"""
+
+    def _dec16_call(code_expr: str, off: int) -> str:
+        if compand_mode == "wc1_c":
+            return f"decode_e8_16b_wc1_c_scaled_tg_vec({code_expr}, sc, SHIFT0, SHIFT1, C_B1, dst_w + {off}u);"
+        return f"decode_e8_16b_scaled_tg_vec({code_expr}, sc, SHIFT0, SHIFT1, dst_w + {off}u);"
+
+    if cl1152:
+        if use_exp_offset:
+            w_ptr_decl = """
+    uint n_blk4 = (N + 3u) >> 2;
+    uint k_tiles = (num_groups + 15u) >> 4;
+    auto w_exp = cl_fused + (size_t)exp * ((size_t)n_blk4 * k_tiles * 288u);
+"""
+        else:
+            w_ptr_decl = """
+    uint k_tiles = (num_groups + 15u) >> 4;
+    auto w_exp = cl_fused;
+"""
+        c_off_expr = "(row_in_blk << 6) + (half_idx << 1)" if threads_per_row == 2 else "(row_in_blk << 6)"
+        w_setup = (
+            row_hdr
+            + f"""    uint row_blk = row_clamped >> 2;
+    uint row_in_blk = row_clamped & 3u;
+    auto row_tile_base = w_exp + (size_t)row_blk * k_tiles * 288u;
+    uint c_row_off = {c_off_expr};
+    uint s_row_word = 256u + (row_in_blk >> 1);
+    bool s_hi = (row_in_blk & 1u) != 0u;
+"""
+        )
+        if threads_per_row == 2:
+            w_body = f"""        if (row_valid) {{
+            uint t_idx = g >> 4;
+            uint g_in_t = g & 15u;
+            auto tile_base = row_tile_base + (size_t)t_idx * 288u;
+            uint2 w01 = nax_load_u2(tile_base + c_row_off + (g_in_t << 2));
+            half2 sc_pair = as_type<half2>(tile_base[s_row_word + (g_in_t << 1)]);
+            float sc = float(s_hi ? sc_pair.y : sc_pair.x);
+            {_dec16_call("w01.x & 0xFFFFu", 0)}
+            {_dec16_call("w01.x >> 16", 8)}
+            {_dec16_call("w01.y & 0xFFFFu", 16)}
+            {_dec16_call("w01.y >> 16", 24)}
+{zero_else}"""
+        else:
+            w_body = f"""        if (row_valid) {{
+            uint t_idx = g >> 4;
+            uint g_in_t = g & 15u;
+            auto tile_base = row_tile_base + (size_t)t_idx * 288u;
+            uint4 wq = nax_load_u4(tile_base + c_row_off + (g_in_t << 2));
+            half2 sc_pair = as_type<half2>(tile_base[s_row_word + (g_in_t << 1)]);
+            float sc = float(s_hi ? sc_pair.y : sc_pair.x);
+            {_dec16_call("wq.x & 0xFFFFu", 0)}
+            {_dec16_call("wq.x >> 16", 8)}
+            {_dec16_call("wq.y & 0xFFFFu", 16)}
+            {_dec16_call("wq.y >> 16", 24)}
+            {_dec16_call("wq.z & 0xFFFFu", 32)}
+            {_dec16_call("wq.z >> 16", 40)}
+            {_dec16_call("wq.w & 0xFFFFu", 48)}
+            {_dec16_call("wq.w >> 16", 56)}
+{zero_else}"""
+        return w_ptr_decl, w_setup, w_body, ["cl_fused"], "cl1152_"
+
+    if bits == 2:
+        if use_exp_offset:
+            w_ptr_decl = """
+    uint k_words = K >> 4;
+    auto w_exp = codes + (size_t)exp * ((size_t)N * k_words);
+    size_t sc_base = (size_t)exp * ((size_t)N * num_groups);
+"""
+        else:
+            w_ptr_decl = """
+    uint k_words = K >> 4;
+    auto w_exp = codes;
+    size_t sc_base = 0u;
+"""
+        if threads_per_row == 2:
+            w_body = f"""        if (row_valid) {{
+            uint2 w01 = nax_load_u2(
+                w_exp + (size_t)row_clamped * k_words + (g << 2) + (half_idx << 1)
+            );
+            float sc = float(scales[sc_base + (size_t)row_clamped * num_groups + g]);
+            {_dec16_call("w01.x & 0xFFFFu", 0)}
+            {_dec16_call("w01.x >> 16", 8)}
+            {_dec16_call("w01.y & 0xFFFFu", 16)}
+            {_dec16_call("w01.y >> 16", 24)}
+{zero_else}"""
+        else:
+            w_body = f"""        if (row_valid) {{
+            uint4 wq = nax_load_u4(
+                w_exp + (size_t)row_clamped * k_words + (g << 2)
+            );
+            float sc = float(scales[sc_base + (size_t)row_clamped * num_groups + g]);
+            {_dec16_call("wq.x & 0xFFFFu", 0)}
+            {_dec16_call("wq.x >> 16", 8)}
+            {_dec16_call("wq.y & 0xFFFFu", 16)}
+            {_dec16_call("wq.y >> 16", 24)}
+            {_dec16_call("wq.z & 0xFFFFu", 32)}
+            {_dec16_call("wq.z >> 16", 40)}
+            {_dec16_call("wq.w & 0xFFFFu", 48)}
+            {_dec16_call("wq.w >> 16", 56)}
+{zero_else}"""
+        return w_ptr_decl, row_hdr, w_body, ["codes", "scales"], ""
+
+    # bits == 3: coalesced zero-shuffle u2_u1 load (tpr=2) or 3x uint2 load (tpr=1)
+    if use_exp_offset:
+        w_ptr_decl = """
+    uint k_words = (K >> 5) * 3u;
+    auto w_exp = codes + (size_t)exp * ((size_t)N * k_words);
+    size_t sc_base = (size_t)exp * ((size_t)N * num_groups);
+"""
+    else:
+        w_ptr_decl = """
+    uint k_words = (K >> 5) * 3u;
+    auto w_exp = codes;
+    size_t sc_base = 0u;
+"""
+    if threads_per_row == 2:
+        w_body = f"""        if (row_valid) {{
+            auto wp = w_exp + (size_t)row_clamped * k_words + g * 6u;
+            uint2 a_pair = nax_load_u2(wp + (half_idx << 2));
+            uint b_word = wp[2u + half_idx];
+            uint a = (half_idx == 0u) ? a_pair.x : b_word;
+            uint b = (half_idx == 0u) ? a_pair.y : a_pair.x;
+            uint c = (half_idx == 0u) ? b_word   : a_pair.y;
+            float sc = float(scales[sc_base + (size_t)row_clamped * num_groups + g]);
+            decode_e8_24b_scaled_tg_vec(a & 0xFFFFFFu, sc, SHIFT0, SHIFT1, dst_w + 0u);
+            decode_e8_24b_scaled_tg_vec((a >> 24) | ((b & 0xFFFFu) << 8), sc, SHIFT0, SHIFT1, dst_w + 8u);
+            decode_e8_24b_scaled_tg_vec((b >> 16) | ((c & 0xFFu) << 16), sc, SHIFT0, SHIFT1, dst_w + 16u);
+            decode_e8_24b_scaled_tg_vec(c >> 8, sc, SHIFT0, SHIFT1, dst_w + 24u);
+{zero_else}"""
+    else:
+        w_body = f"""        if (row_valid) {{
+            auto wp = w_exp + (size_t)row_clamped * k_words + g * 6u;
+            uint2 p0 = nax_load_u2(wp + 0u);
+            uint2 p1 = nax_load_u2(wp + 2u);
+            uint2 p2 = nax_load_u2(wp + 4u);
+            float sc = float(scales[sc_base + (size_t)row_clamped * num_groups + g]);
+            decode_e8_24b_scaled_tg_vec(p0.x & 0xFFFFFFu, sc, SHIFT0, SHIFT1, dst_w + 0u);
+            decode_e8_24b_scaled_tg_vec((p0.x >> 24) | ((p0.y & 0xFFFFu) << 8), sc, SHIFT0, SHIFT1, dst_w + 8u);
+            decode_e8_24b_scaled_tg_vec((p0.y >> 16) | ((p1.x & 0xFFu) << 16), sc, SHIFT0, SHIFT1, dst_w + 16u);
+            decode_e8_24b_scaled_tg_vec(p1.x >> 8, sc, SHIFT0, SHIFT1, dst_w + 24u);
+            decode_e8_24b_scaled_tg_vec(p1.y & 0xFFFFFFu, sc, SHIFT0, SHIFT1, dst_w + 32u);
+            decode_e8_24b_scaled_tg_vec((p1.y >> 24) | ((p2.x & 0xFFFFu) << 8), sc, SHIFT0, SHIFT1, dst_w + 40u);
+            decode_e8_24b_scaled_tg_vec((p2.x >> 16) | ((p2.y & 0xFFu) << 16), sc, SHIFT0, SHIFT1, dst_w + 48u);
+            decode_e8_24b_scaled_tg_vec(p2.y >> 8, sc, SHIFT0, SHIFT1, dst_w + 56u);
+{zero_else}"""
+    return w_ptr_decl, row_hdr, w_body, ["codes", "scales"], ""
+
+
+_NAX_MPP_KERNEL_CACHE: dict[tuple[Any, ...], Any] = {}
+_NAX_TILE_KERNEL_CACHE: dict[tuple[Any, ...], Any] = {}
+
+
+def _build_e8_nax_mpp_source(
+    *,
+    bm: int,
+    bn: int,
+    num_sgs: int,
+    bits: int,
+    symmetric: bool,
+    dtype: mx.Dtype,
+    cl1152: bool = False,
+    compand_mode: str = "none",
+    relaxed: bool = True,
+    bk_padded: int = E8_NAX_BK_PADDED,
+) -> tuple[str, list[str], str]:
+    """Build Arm 1 zero-``tg_x`` direct-device ``MPP::matmul2d`` MSL source for dense E8."""
+    _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
+    if dtype not in (mx.bfloat16, mx.float16):
+        raise ValueError(f"Zero-tg_x MPP::matmul2d requires BF16 or FP16, got {dtype}")
+    threads = num_sgs * 32
+    if threads % bn != 0:
+        raise ValueError(f"threads={threads} must be divisible by bn={bn}")
+    tpr = threads // bn
+    op_t = "half" if dtype == mx.float16 else "bfloat"
+    out_t = _mpp_type_name(dtype)
+    rel_str = "true" if relaxed else "false"
+    shift0 = E8_2B_WC1_C_SHIFT0 if compand_mode == "wc1_c" else _shift_base(bits, symmetric)
+    shift1 = shift0 + 0.5
+
+    w_ptr_decl, w_setup, w_body, w_inputs, kname_mid = _emit_e8_nax_weight_loader(
+        bits=bits,
+        cl1152=cl1152,
+        compand_mode=compand_mode,
+        threads_per_row=tpr,
+        bk_padded=bk_padded,
+        op_t=op_t,
+        use_exp_offset=False,
+    )
+    input_names = ["x", *w_inputs, "params"]
+    dtag = _dtype_tag(dtype)
+    sym_tag = "sym" if symmetric else "raw"
+    cmp_suffix = "" if compand_mode == "none" else f"_{compand_mode}"
+    kname = (
+        f"e8_nax_mpp_{kname_mid}bm{bm}_bn{bn}_sg{num_sgs}_b{bits}_{sym_tag}"
+        f"_rel{int(relaxed)}_pad{bk_padded}_{dtag}{cmp_suffix}"
+    )
+
+    src = f"""
+    constexpr int BM = {bm};
+    constexpr int BN = {bn};
+    constexpr float SHIFT0 = {shift0:.8f}f;
+    constexpr float SHIFT1 = {shift1:.8f}f;
+    constexpr float C_B1 = {E8_2B_WC1_C_CB1:.8f}f;
+    (void)C_B1;
+
+    uint N = params[0];
+    uint K = params[1];
+    uint M = params[2];
+    uint t_start = threadgroup_position_in_grid.y * (uint)BM;
+    if (t_start >= M) return;
+    uint t_len = min((uint)BM, M - t_start);
+    uint n_base = threadgroup_position_in_grid.x * (uint)BN;
+    if (n_base >= N) return;
+
+    uint tid = thread_index_in_threadgroup;
+    uint num_groups = K >> 6;
+{w_ptr_decl}
+    threadgroup {op_t} Ws[BN * {bk_padded}];
+
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, 64, false, true, {rel_str}, matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc, execution_simdgroups<{num_sgs}>> mm;
+
+    auto tX_dev = tensor<device {op_t}, dextents<int, 2>, tensor_inline>(
+        const_cast<device {op_t}*>(x), dextents<int, 2>{{int(K), int(M)}}, array<int, 2>{{1, int(K)}}
+    );
+    auto tX_sample = tX_dev.slice<64, BM>(0, int(t_start));
+    auto tW = tensor<threadgroup {op_t}, dextents<int, 2>, tensor_inline>(
+        Ws, dextents<int, 2>{{64, BN}}, array<int, 2>{{1, {bk_padded}}}
+    );
+
+    auto cF = mm.get_destination_cooperative_tensor<decltype(tX_sample), decltype(tW), float>();
+    const uint16_t CAP = cF.get_capacity();
+    E8_NAX_UNROLL
+    for (uint16_t i = 0; i < CAP; ++i) {{
+        if (cF.is_valid_element(i)) cF[i] = 0.0f;
+    }}
+{w_setup}
+    for (uint g = 0u; g < num_groups; ++g) {{
+        uint k_off = g << 6;
+        {{
+{w_body}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto tX_k = tX_dev.slice<64, BM>(int(k_off), int(t_start));
+        mm.run(tX_k, tW, cF);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+
+    E8_NAX_UNROLL
+    for (uint16_t i = 0; i < CAP; ++i) {{
+        if (cF.is_valid_element(i)) {{
+            auto idx = cF.get_multidimensional_index(i);
+            uint c = uint(idx[0]);
+            uint r = uint(idx[1]);
+            uint col = n_base + c;
+            if (r < t_len && col < N) {{
+                out[(size_t)(t_start + r) * N + col] = static_cast<{out_t}>(cF[i]);
+            }}
+        }}
+    }}
+"""
+    return src, input_names, kname
+
+
+def _get_e8_nax_mpp_kernel(
+    *,
+    bm: int,
+    bn: int,
+    num_sgs: int,
+    bits: int,
+    symmetric: bool,
+    dtype: mx.Dtype,
+    cl1152: bool = False,
+    compand_mode: str = "none",
+    relaxed: bool = True,
+    bk_padded: int = E8_NAX_BK_PADDED,
+) -> Any:
+    dtag = _dtype_tag(dtype)
+    key = (bm, bn, num_sgs, bits, symmetric, dtag, cl1152, compand_mode, relaxed, bk_padded)
+    kern = _NAX_MPP_KERNEL_CACHE.get(key)
+    if kern is not None:
+        return kern
+    src, input_names, kname = _build_e8_nax_mpp_source(
+        bm=bm,
+        bn=bn,
+        num_sgs=num_sgs,
+        bits=bits,
+        symmetric=symmetric,
+        dtype=dtype,
+        cl1152=cl1152,
+        compand_mode=compand_mode,
+        relaxed=relaxed,
+        bk_padded=bk_padded,
+    )
+    kern = mx.fast.metal_kernel(
+        name=kname,
+        input_names=input_names,
+        output_names=["out"],
+        source=src,
+        header=_NAX_HEADER,
+        ensure_row_contiguous=True,
+    )
+    _NAX_MPP_KERNEL_CACHE[key] = kern
+    return kern
+
+
+def _build_e8_naxtile_source(
+    *,
+    mode_kind: str,  # "dense" or "grouped"
+    bm: int,
+    bn: int,
+    wm: int,
+    wn: int,
+    sk: int,
+    bits: int,
+    symmetric: bool,
+    dtype: mx.Dtype,
+    use_explicit_lhs: bool = False,
+    cl1152: bool = False,
+    compand_mode: str = "none",
+    relaxed: bool = True,
+    bk_padded: int = E8_NAX_BK_PADDED,
+) -> tuple[str, list[str], str]:
+    """Build Arm 2 zero-``tg_x`` scalar-register-unrolled ``16x32x16`` ``NAXTile`` MSL."""
+    _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
+    if mode_kind not in ("dense", "grouped"):
+        raise ValueError(f"Unsupported mode_kind={mode_kind!r}; expected 'dense' or 'grouped'")
+    if bm % (wm * 16) != 0 or bn % (wn * 16) != 0:
+        raise ValueError(f"Invalid NAXTile ({bm}, {bn}) for WM={wm}, WN={wn}")
+    if sk not in (16, 32):
+        raise ValueError(f"Unsupported sk={sk}; expected 16 or 32")
+
+    sm = bm // wm
+    sn = bn // wn
+    tm = sm // 16
+    tn = sn // 16
+    tk = sk // 16
+    if tn % 2 != 0:
+        raise ValueError(f"NAXTile 16x32x16 requires even TN=SN/16, got SN={sn} (TN={tn})")
+    threads = wm * wn * 32
+    if threads % bn != 0:
+        raise ValueError(f"threads={threads} must be divisible by bn={bn}")
+    tpr = threads // bn
+
+    op_t = "half" if dtype == mx.float16 else "bfloat"
+    in_t = _mpp_type_name(dtype)
+    out_t = _mpp_type_name(dtype)
+    rel_str = "true" if relaxed else "false"
+    shift0 = E8_2B_WC1_C_SHIFT0 if compand_mode == "wc1_c" else _shift_base(bits, symmetric)
+    shift1 = shift0 + 0.5
+
+    if mode_kind == "dense":
+        tile_header = """
+    uint M = params[2];
+    uint t_start = threadgroup_position_in_grid.y * (uint)BM;
+    if (t_start >= M) return;
+    uint t_len = min((uint)BM, M - t_start);
+"""
+        tok_decl = ""
+        use_gather = False
+        extra_inputs: list[str] = []
+        use_exp_offset = False
+    else:
+        tile_header = """
+    uint tile_idx = threadgroup_position_in_grid.y;
+    if (tile_idx >= tile_count[0]) return;
+    uint ti = tile_idx * 3u;
+    uint exp = tile_meta[ti + 0u];
+    uint t_start = tile_meta[ti + 1u];
+    uint t_len = tile_meta[ti + 2u];
+"""
+        if use_explicit_lhs:
+            tok_decl = f"""
+    threadgroup uint tg_toks[BM];
+    for (uint ti_x = tid; ti_x < (uint)BM; ti_x += {threads}u) {{
+        tg_toks[ti_x] = (ti_x < t_len) ? lhs_indices[t_start + ti_x] : 0u;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+"""
+            use_gather = True
+        else:
+            tok_decl = ""
+            use_gather = False
+        extra_inputs = ["lhs_indices", "tile_meta", "tile_count"]
+        use_exp_offset = True
+
+    w_ptr_decl, w_setup, w_body, w_inputs, kname_mid = _emit_e8_nax_weight_loader(
+        bits=bits,
+        cl1152=cl1152,
+        compand_mode=compand_mode,
+        threads_per_row=tpr,
+        bk_padded=bk_padded,
+        op_t=op_t,
+        use_exp_offset=use_exp_offset,
+    )
+    input_names = ["x", *w_inputs, *extra_inputs, "params"]
+
+    # Python-unrolled named scalar registers (NEVER C-arrays Dtile[TM*TN] -> zero stack spills!)
+    d_decls = "\n".join(
+        f"    metal::vec<float, 8> d_{mm}_{nn} = metal::vec<float, 8>(0.0f);"
+        for mm in range(tm)
+        for nn in range(tn)
+    )
+    a_decls = "\n".join(
+        f"                metal::vec<{op_t}, 8> a_{mm}_{kk};"
+        for mm in range(tm)
+        for kk in range(tk)
+    )
+    b_decls = "\n".join(
+        f"                metal::vec<{op_t}, 8> b_{nn}_{kk};"
+        for nn in range(tn)
+        for kk in range(tk)
+    )
+    b_loads = "\n".join(
+        f"                nax_frag_load_tg<{op_t}, BK_PAD>(b_{nn}_{kk}, Ws + int(tn) * BK_PAD + kk1, sc_coord, {nn * 16}, {kk * 16});"
+        for nn in range(tn)
+        for kk in range(tk)
+    )
+    a_loads_aligned = "\n".join(
+        f"                nax_frag_load_dev_aligned<{op_t}, {in_t}>(a_{mm}_{kk}, x_sg + k_off + kk1, int(K), sc_coord, {mm * 16}, {kk * 16});"
+        for mm in range(tm)
+        for kk in range(tk)
+    )
+    a_loads_rows = "\n".join(
+        f"                nax_frag_load_dev_rows<{op_t}, {in_t}>(a_{mm}_{kk}, x_sg + k_off + kk1, int(K), sc_coord, {mm * 16}, {kk * 16}, sgp_sm);"
+        for mm in range(tm)
+        for kk in range(tk)
+    )
+    a_loads_gathered = "\n".join(
+        f"                nax_frag_load_dev_gathered<{op_t}, {in_t}>(a_{mm}_{kk}, x + k_off + kk1, int(K), tg_toks + tm, sc_coord, {mm * 16}, {kk * 16}, sgp_sm);"
+        for mm in range(tm)
+        for kk in range(tk)
+    )
+    mma_stmts = "\n".join(
+        f"                nax_mma_16x32x16<{op_t}, {op_t}, {rel_str}>(d_{mm}_{nn}, d_{mm}_{nn + 1}, a_{mm}_{kk}, b_{nn}_{kk}, b_{nn + 1}_{kk});"
+        for mm in range(tm)
+        for nn in range(0, tn, 2)
+        for kk in range(tk)
+    )
+    store_aligned = "\n".join(
+        f"            nax_frag_store_dev_aligned<OutT>(d_{mm}_{nn}, y_sg, int(N), sc_coord, {mm * 16}, {nn * 16});"
+        for mm in range(tm)
+        for nn in range(tn)
+    )
+    store_safe = "\n".join(
+        f"            nax_frag_store_dev_safe<OutT>(d_{mm}_{nn}, y_sg, int(N), sc_coord, {mm * 16}, {nn * 16}, sgp_sm, sgp_sn);"
+        for mm in range(tm)
+        for nn in range(tn)
+    )
+
+    def _emit_k_loop(a_load_code: str, guard_active: bool) -> str:
+        if guard_active:
+            inner = f"""            if (sg_active) {{
+{a_decls}
+{b_decls}
+                volatile int compiler_barrier;
+{a_load_code}
+{b_loads}
+{mma_stmts}
+                (void)compiler_barrier;
+            }}"""
+        else:
+            inner = f"""{a_decls}
+{b_decls}
+            volatile int compiler_barrier;
+{a_load_code}
+{b_loads}
+{mma_stmts}
+            (void)compiler_barrier;"""
+        return f"""    for (uint g = 0u; g < num_groups; ++g) {{
+        uint k_off = g << 6;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {{
+{w_body}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        E8_NAX_NO_UNROLL
+        for (int kk1 = 0; kk1 < 64; kk1 += int(SK)) {{
+{inner}
+        }}
+    }}"""
+
+    if use_gather:
+        k_loop_dispatch = _emit_k_loop(a_loads_gathered, guard_active=True)
+    else:
+        # Threadgroup-uniform aligned fast path hoisted outside K-loop (zero barrier divergence!)
+        k_loop_dispatch = f"""    const bool tgp_aligned = (t_len == (uint)BM) && (n_base + (uint)BN <= N);
+    if (tgp_aligned) {{
+{_emit_k_loop(a_loads_aligned, guard_active=False)}
+    }} else {{
+{_emit_k_loop(a_loads_rows, guard_active=True)}
+    }}"""
+
+    dtag = _dtype_tag(dtype)
+    sym_tag = "sym" if symmetric else "raw"
+    cmp_suffix = "" if compand_mode == "none" else f"_{compand_mode}"
+    kname = (
+        f"e8_naxtile_{mode_kind}_{kname_mid}bm{bm}_bn{bn}_w{wm}x{wn}_sk{sk}_b{bits}_{sym_tag}"
+        f"_rel{int(relaxed)}_pad{bk_padded}_lhs{int(use_explicit_lhs)}_{dtag}{cmp_suffix}"
+    )
+
+    src = f"""
+    using OutT = {out_t};
+    constexpr int BM = {bm};
+    constexpr int BN = {bn};
+    constexpr int BK_PAD = {bk_padded};
+    constexpr short SM = {sm};
+    constexpr short SN = {sn};
+    constexpr short SK = {sk};
+    constexpr float SHIFT0 = {shift0:.8f}f;
+    constexpr float SHIFT1 = {shift1:.8f}f;
+    constexpr float C_B1 = {E8_2B_WC1_C_CB1:.8f}f;
+    (void)C_B1;
+
+    uint N = params[0];
+    uint K = params[1];
+{tile_header}
+    uint n_base = threadgroup_position_in_grid.x * (uint)BN;
+    if (n_base >= N) return;
+
+    uint tid = thread_index_in_threadgroup;
+    uint simd_gid = simdgroup_index_in_threadgroup;
+    ushort simd_lid = ushort(thread_index_in_simdgroup);
+    uint num_groups = K >> 6;
+{w_ptr_decl}
+    threadgroup {op_t} Ws[BN * BK_PAD];
+{tok_decl}
+    const short tm = SM * short(simd_gid / {wn}u);
+    const short tn = SN * short(simd_gid % {wn}u);
+    const short sgp_sm = short(clamp(int(t_len) - int(tm), 0, int(SM)));
+    const short sgp_sn = short(clamp(int(N) - int(n_base + uint(tn)), 0, int(SN)));
+    const bool sg_active = (sgp_sm > 0) && (sgp_sn > 0);
+    const bool sg_aligned_m = (sgp_sm == SM);
+    const bool sg_aligned_n = (sgp_sn == SN);
+    const short2 sc_coord = nax_get_coord(simd_lid);
+
+    const device {in_t}* x_sg = x + (size_t)(t_start + uint(tm)) * K;
+    (void)x_sg;
+
+{d_decls}
+{w_setup}
+{k_loop_dispatch}
+
+    if (sg_active) {{
+        device OutT* y_sg = out + (size_t)(t_start + uint(tm)) * N + (n_base + uint(tn));
+        if (sg_aligned_m && sg_aligned_n) {{
+{store_aligned}
+        }} else {{
+{store_safe}
+        }}
+    }}
+"""
+    return src, input_names, kname
+
+
+def _get_e8_naxtile_kernel(
+    *,
+    mode_kind: str,
+    bm: int,
+    bn: int,
+    wm: int,
+    wn: int,
+    sk: int,
+    bits: int,
+    symmetric: bool,
+    dtype: mx.Dtype,
+    use_explicit_lhs: bool = False,
+    cl1152: bool = False,
+    compand_mode: str = "none",
+    relaxed: bool = True,
+    bk_padded: int = E8_NAX_BK_PADDED,
+) -> Any:
+    dtag = _dtype_tag(dtype)
+    key = (
+        mode_kind,
+        bm,
+        bn,
+        wm,
+        wn,
+        sk,
+        bits,
+        symmetric,
+        dtag,
+        use_explicit_lhs,
+        cl1152,
+        compand_mode,
+        relaxed,
+        bk_padded,
+    )
+    kern = _NAX_TILE_KERNEL_CACHE.get(key)
+    if kern is not None:
+        return kern
+    src, input_names, kname = _build_e8_naxtile_source(
+        mode_kind=mode_kind,
+        bm=bm,
+        bn=bn,
+        wm=wm,
+        wn=wn,
+        sk=sk,
+        bits=bits,
+        symmetric=symmetric,
+        dtype=dtype,
+        use_explicit_lhs=use_explicit_lhs,
+        cl1152=cl1152,
+        compand_mode=compand_mode,
+        relaxed=relaxed,
+        bk_padded=bk_padded,
+    )
+    kern = mx.fast.metal_kernel(
+        name=kname,
+        input_names=input_names,
+        output_names=["out"],
+        source=src,
+        header=_NAX_HEADER,
+        ensure_row_contiguous=True,
+    )
+    _NAX_TILE_KERNEL_CACHE[key] = kern
+    return kern
 
 
 def _get_nax_grouped_kernel(
@@ -2536,291 +3568,86 @@ def _get_nax_grouped_kernel(
     cl1152: bool = False,
     compand_mode: str = "none",
 ) -> Any:
-    _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
-    dtag = _dtype_tag(dtype)
-    key = (bm, bn, bits, symmetric, dtag, use_explicit_lhs, cl1152, compand_mode)
-    kern = _NAX_KERNEL_CACHE.get(key)
-    if kern is not None:
-        return kern
-
-    if bm not in (16, 32, 64) or bn != 64:
-        raise ValueError(f"Unsupported NAX tile ({bm}, {bn}); expected BM in (16,32,64), BN=64")
-    if bits not in (2, 3):
-        raise ValueError(f"Unsupported bits={bits}; expected 2 or 3")
-    if cl1152 and bits != 2:
-        raise ValueError(f"cl1152 layout is only supported for bits=2, got bits={bits}")
-
-    op_t = "half" if dtype == mx.float16 else "bfloat"
-    out_t = _mpp_type_name(dtype)
-    shift0 = E8_2B_WC1_C_SHIFT0 if compand_mode == "wc1_c" else _shift_base(bits, symmetric)
-    shift1 = shift0 + 0.5
-
-    if use_explicit_lhs:
-        tok_decl = """
-    threadgroup uint tg_toks[BM];
-    if (tid < (uint)BM) {
-        tg_toks[tid] = (tid < t_len) ? lhs_indices[t_start + tid] : 0u;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-"""
-        tok_expr = "tg_toks[xm]"
-    else:
-        tok_decl = ""
-        tok_expr = "(t_start + xm)"
-
-    if dtype in (mx.bfloat16, mx.float16):
-        if bm == 16:
-            x_copy = f"""
-        uint xm = tid >> 3;
-        uint xc = (tid & 7u) << 3;
-        if (xm < t_len) {{
-            *(threadgroup uint4*)(tg_x + xm * 64u + xc) =
-                *(const device uint4*)(x + (size_t){tok_expr} * K + k_off + xc);
-        }} else {{
-            *(threadgroup uint4*)(tg_x + xm * 64u + xc) = uint4(0u);
-        }}
-"""
-        elif bm == 32:
-            x_copy = f"""
-        uint xm = tid >> 2;
-        uint xc = (tid & 3u) << 4;
-        if (xm < t_len) {{
-            const device uint4* s4 = reinterpret_cast<const device uint4*>(
-                x + (size_t){tok_expr} * K + k_off + xc
-            );
-            threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(tg_x + xm * 64u + xc);
-            d4[0] = s4[0];
-            d4[1] = s4[1];
-        }} else {{
-            threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(tg_x + xm * 64u + xc);
-            d4[0] = uint4(0u);
-            d4[1] = uint4(0u);
-        }}
-"""
-        else:
-            x_copy = f"""
-        uint xm = tid >> 1;
-        uint xc = (tid & 1u) << 5;
-        if (xm < t_len) {{
-            const device uint4* s4 = reinterpret_cast<const device uint4*>(
-                x + (size_t){tok_expr} * K + k_off + xc
-            );
-            threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(tg_x + xm * 64u + xc);
-            d4[0] = s4[0];
-            d4[1] = s4[1];
-            d4[2] = s4[2];
-            d4[3] = s4[3];
-        }} else {{
-            threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(tg_x + xm * 64u + xc);
-            d4[0] = uint4(0u);
-            d4[1] = uint4(0u);
-            d4[2] = uint4(0u);
-            d4[3] = uint4(0u);
-        }}
-"""
-    else:
-        x_rows_shift = 3 if bm == 16 else (2 if bm == 32 else 1)
-        x_elems = 8 if bm == 16 else (16 if bm == 32 else 32)
-        x_copy = f"""
-        uint xm = tid >> {x_rows_shift};
-        uint xc = (tid & ((1u << {x_rows_shift}) - 1u)) * {x_elems}u;
-        if (xm < t_len) {{
-            const device float* xp = x + (size_t){tok_expr} * K + k_off + xc;
-            threadgroup {op_t}* dx = tg_x + xm * 64u + xc;
-            #pragma unroll
-            for (uint j = 0u; j < {x_elems}u; ++j) dx[j] = {op_t}(xp[j]);
-        }} else {{
-            threadgroup {op_t}* dx = tg_x + xm * 64u + xc;
-            #pragma unroll
-            for (uint j = 0u; j < {x_elems}u; ++j) dx[j] = {op_t}(0.0f);
-        }}
-"""
-
-    if cl1152:
-        w_ptr_setup = """
-    uint n_blk4 = (N + 3u) >> 2;
-    uint k_tiles = (num_groups + 15u) >> 4;
-    const device uint* w_exp = cl_fused + (size_t)exp * ((size_t)n_blk4 * k_tiles * 288u);
-"""
-        w_row_setup = """
-    uint row_blk = min(row_g, N - 1u) >> 2;
-    uint row_in_blk = row_g & 3u;
-    const device uint* row_tile_base = w_exp + (size_t)row_blk * k_tiles * 288u;
-    uint c_row_off = (row_in_blk << 6) + (half_idx << 1);
-    uint s_row_word = 256u + (row_in_blk >> 1);
-    bool s_hi = (row_in_blk & 1u) != 0u;
-"""
-        if compand_mode == "wc1_c":
-            dec16_nax = (
-                f"decode_e8_16b_wc1_c_scaled_tg<{op_t}>(w0 & 0xFFFFu, sc, SHIFT0, SHIFT1, C_B1, dst_w + 0u);\n"
-                f"            decode_e8_16b_wc1_c_scaled_tg<{op_t}>(w0 >> 16,     sc, SHIFT0, SHIFT1, C_B1, dst_w + 8u);\n"
-                f"            decode_e8_16b_wc1_c_scaled_tg<{op_t}>(w1 & 0xFFFFu, sc, SHIFT0, SHIFT1, C_B1, dst_w + 16u);\n"
-                f"            decode_e8_16b_wc1_c_scaled_tg<{op_t}>(w1 >> 16,     sc, SHIFT0, SHIFT1, C_B1, dst_w + 24u);"
-            )
-        else:
-            dec16_nax = (
-                f"decode_e8_16b_scaled_tg<{op_t}>(w0 & 0xFFFFu, sc, SHIFT0, SHIFT1, dst_w + 0u);\n"
-                f"            decode_e8_16b_scaled_tg<{op_t}>(w0 >> 16,     sc, SHIFT0, SHIFT1, dst_w + 8u);\n"
-                f"            decode_e8_16b_scaled_tg<{op_t}>(w1 & 0xFFFFu, sc, SHIFT0, SHIFT1, dst_w + 16u);\n"
-                f"            decode_e8_16b_scaled_tg<{op_t}>(w1 >> 16,     sc, SHIFT0, SHIFT1, dst_w + 24u);"
-            )
-        w_decode = f"""
-            uint t_idx = g >> 4;
-            uint g_in_t = g & 15u;
-            const device uint* tile_base = row_tile_base + (size_t)t_idx * 288u;
-            const device uint* wp = tile_base + c_row_off + (g_in_t << 2);
-            uint w0 = wp[0], w1 = wp[1];
-            half2 sc_pair = as_type<half2>(tile_base[s_row_word + (g_in_t << 1)]);
-            float sc = float(s_hi ? sc_pair.y : sc_pair.x);
-            {dec16_nax}
-"""
-        input_names = ["x", "cl_fused", "lhs_indices", "tile_meta", "tile_count", "params"]
-        kname_mid = "cl1152_"
-    elif bits == 3:
-        w_ptr_setup = """
-    uint k_words = (K >> 5) * 3u;
-    size_t w_base = (size_t)exp * ((size_t)N * k_words);
-    size_t sc_base = (size_t)exp * ((size_t)N * num_groups);
-"""
-        w_row_setup = ""
-        w_decode = f"""
-            size_t wo = w_base + (size_t)row_g * k_words + g * 6u + half_idx * 3u;
-            uint a = codes[wo], b = codes[wo + 1u], c = codes[wo + 2u];
-            float sc = float(scales[sc_base + (size_t)row_g * num_groups + g]);
-            decode_e8_24b_scaled_tg<{op_t}>(a & 0xFFFFFFu, sc, SHIFT0, SHIFT1, dst_w + 0u);
-            decode_e8_24b_scaled_tg<{op_t}>((a >> 24) | ((b & 0xFFFFu) << 8), sc, SHIFT0, SHIFT1, dst_w + 8u);
-            decode_e8_24b_scaled_tg<{op_t}>((b >> 16) | ((c & 0xFFu) << 16), sc, SHIFT0, SHIFT1, dst_w + 16u);
-            decode_e8_24b_scaled_tg<{op_t}>(c >> 8, sc, SHIFT0, SHIFT1, dst_w + 24u);
-"""
-        input_names = ["x", "codes", "scales", "lhs_indices", "tile_meta", "tile_count", "params"]
-        kname_mid = ""
-    else:
-        w_ptr_setup = """
-    uint k_words = K >> 4;
-    size_t w_base = (size_t)exp * ((size_t)N * k_words);
-    size_t sc_base = (size_t)exp * ((size_t)N * num_groups);
-"""
-        w_row_setup = ""
-        if compand_mode == "wc1_c":
-            dec16_nax_plain = (
-                f"decode_e8_16b_wc1_c_scaled_tg<{op_t}>(w0 & 0xFFFFu, sc, SHIFT0, SHIFT1, C_B1, dst_w + 0u);\n"
-                f"            decode_e8_16b_wc1_c_scaled_tg<{op_t}>(w0 >> 16,     sc, SHIFT0, SHIFT1, C_B1, dst_w + 8u);\n"
-                f"            decode_e8_16b_wc1_c_scaled_tg<{op_t}>(w1 & 0xFFFFu, sc, SHIFT0, SHIFT1, C_B1, dst_w + 16u);\n"
-                f"            decode_e8_16b_wc1_c_scaled_tg<{op_t}>(w1 >> 16,     sc, SHIFT0, SHIFT1, C_B1, dst_w + 24u);"
-            )
-        else:
-            dec16_nax_plain = (
-                f"decode_e8_16b_scaled_tg<{op_t}>(w0 & 0xFFFFu, sc, SHIFT0, SHIFT1, dst_w + 0u);\n"
-                f"            decode_e8_16b_scaled_tg<{op_t}>(w0 >> 16,     sc, SHIFT0, SHIFT1, dst_w + 8u);\n"
-                f"            decode_e8_16b_scaled_tg<{op_t}>(w1 & 0xFFFFu, sc, SHIFT0, SHIFT1, dst_w + 16u);\n"
-                f"            decode_e8_16b_scaled_tg<{op_t}>(w1 >> 16,     sc, SHIFT0, SHIFT1, dst_w + 24u);"
-            )
-        w_decode = f"""
-            size_t wo = w_base + (size_t)row_g * k_words + (g << 2) + (half_idx << 1);
-            uint w0 = codes[wo], w1 = codes[wo + 1u];
-            float sc = float(scales[sc_base + (size_t)row_g * num_groups + g]);
-            {dec16_nax_plain}
-"""
-        input_names = ["x", "codes", "scales", "lhs_indices", "tile_meta", "tile_count", "params"]
-        kname_mid = ""
-
-    src = f"""
-    constexpr int BM = {bm};
-    constexpr int BN = {bn};
-    constexpr float SHIFT0 = {shift0:.8f}f;
-    constexpr float SHIFT1 = {shift1:.8f}f;
-    constexpr float C_B1 = {E8_2B_WC1_C_CB1:.8f}f;
-
-    uint N = params[0];
-    uint K = params[1];
-    uint tile_idx = threadgroup_position_in_grid.y;
-    if (tile_idx >= tile_count[0]) return;
-
-    uint ti = tile_idx * 3u;
-    uint exp = tile_meta[ti + 0u];
-    uint t_start = tile_meta[ti + 1u];
-    uint t_len = tile_meta[ti + 2u];
-
-    uint n_base = threadgroup_position_in_grid.x * (uint)BN;
-    if (n_base >= N) return;
-
-    uint tid = thread_index_in_threadgroup;
-    uint num_groups = K >> 6;
-{w_ptr_setup}
-
-    threadgroup {op_t} tg_x[BM * 64];
-    threadgroup {op_t} tg_w[BN * 64];
-    {tok_decl}
-
-    constexpr auto desc = matmul2d_descriptor(
-        BM, BN, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate
-    );
-    matmul2d<desc, execution_simdgroups<4>> mm;
-
-    auto tX = tensor<threadgroup {op_t}, extents<int32_t, 64, BM>, tensor_inline>(
-        tg_x, extents<int32_t, 64, BM>()
-    );
-    auto tW = tensor<threadgroup {op_t}, extents<int32_t, 64, BN>, tensor_inline>(
-        tg_w, extents<int32_t, 64, BN>()
-    );
-    auto cF = mm.get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
-    const uint16_t CAP = cF.get_capacity();
-    #pragma unroll
-    for (uint16_t i = 0; i < CAP; ++i) {{
-        if (cF.is_valid_element(i)) cF[i] = 0.0f;
-    }}
-
-    uint rn = tid >> 1;
-    uint half_idx = tid & 1u;
-    uint row_g = n_base + rn;
-    bool row_valid = (row_g < N);
-    threadgroup {op_t}* dst_w = tg_w + rn * 64u + half_idx * 32u;
-{w_row_setup}
-
-    for (uint g = 0u; g < num_groups; ++g) {{
-        uint k_off = g << 6;
-        {{
-            {x_copy}
-        }}
-        if (row_valid) {{
-            {w_decode}
-        }} else {{
-            threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
-            wd4[0] = uint4(0u);
-            wd4[1] = uint4(0u);
-            wd4[2] = uint4(0u);
-            wd4[3] = uint4(0u);
-        }}
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        mm.run(tX, tW, cF);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }}
-
-    #pragma unroll
-    for (uint16_t i = 0; i < CAP; ++i) {{
-        if (cF.is_valid_element(i)) {{
-            auto idx = cF.get_multidimensional_index(i);
-            uint c = uint(idx[0]);
-            uint r = uint(idx[1]);
-            uint col = n_base + c;
-            if (r < t_len && col < N) {{
-                out[(size_t)(t_start + r) * N + col] = static_cast<{out_t}>(cF[i]);
-            }}
-        }}
-    }}
-"""
-    sym_tag = "sym" if symmetric else "raw"
-    cmp_suffix = "" if compand_mode == "none" else f"_{compand_mode}"
-    kern = mx.fast.metal_kernel(
-        name=f"e8_grp_nax_{kname_mid}bm{bm}_bn{bn}_b{bits}_{sym_tag}_{dtag}_lhs{int(use_explicit_lhs)}{cmp_suffix}",
-        input_names=input_names,
-        output_names=["out"],
-        source=src,
-        header=_NAX_HEADER,
-        ensure_row_contiguous=True,
+    """Return cached zero-``tg_x`` Apple10 NAXTile grouped kernel for tile ``(bm, bn)``."""
+    if bm not in (16, 32, 64, 128) or bn != 64:
+        raise ValueError(
+            f"Unsupported NAX tile ({bm}, {bn}); expected BM in (16, 32, 64, 128), BN=64"
+        )
+    plan = _select_e8_nax_grouped_plan(bm)
+    return _get_e8_naxtile_kernel(
+        mode_kind="grouped",
+        bm=plan.bm,
+        bn=plan.bn,
+        wm=plan.wm,
+        wn=plan.wn,
+        sk=plan.sk,
+        bits=bits,
+        symmetric=symmetric,
+        dtype=dtype,
+        use_explicit_lhs=use_explicit_lhs,
+        cl1152=cl1152,
+        compand_mode=compand_mode,
+        relaxed=plan.relaxed,
+        bk_padded=plan.bk_padded,
     )
-    _NAX_KERNEL_CACHE[key] = kern
-    return kern
+
+
+def _run_e8_nax_dense(
+    x_2d: mx.array,
+    w_inputs: list[mx.array],
+    *,
+    n_dim: int,
+    k_dim: int,
+    bits: int,
+    symmetric: bool,
+    cl1152: bool = False,
+    compand_mode: str = "none",
+) -> mx.array:
+    """Dispatch zero-``tg_x`` dense ``E == 1`` NAX matmul without ``[0]`` slicing or tile builder."""
+    m_rows = int(x_2d.shape[0])
+    plan = _select_e8_nax_dense_plan(m_rows, x_2d.dtype)
+    threads = plan.num_sgs * 32
+    n_tgs = (n_dim + plan.bn - 1) // plan.bn
+    m_tgs = (m_rows + plan.bm - 1) // plan.bm
+    params = _get_u32_params(n_dim, k_dim, m_rows)
+    if plan.kind == "mpp":
+        kern = _get_e8_nax_mpp_kernel(
+            bm=plan.bm,
+            bn=plan.bn,
+            num_sgs=plan.num_sgs,
+            bits=bits,
+            symmetric=symmetric,
+            dtype=x_2d.dtype,
+            cl1152=cl1152,
+            compand_mode=compand_mode,
+            relaxed=plan.relaxed,
+            bk_padded=plan.bk_padded,
+        )
+    else:
+        kern = _get_e8_naxtile_kernel(
+            mode_kind="dense",
+            bm=plan.bm,
+            bn=plan.bn,
+            wm=plan.wm,
+            wn=plan.wn,
+            sk=plan.sk,
+            bits=bits,
+            symmetric=symmetric,
+            dtype=x_2d.dtype,
+            use_explicit_lhs=False,
+            cl1152=cl1152,
+            compand_mode=compand_mode,
+            relaxed=plan.relaxed,
+            bk_padded=plan.bk_padded,
+        )
+    (out_2d,) = kern(
+        inputs=[x_2d, *w_inputs, params],
+        grid=(n_tgs * threads, m_tgs, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[(m_rows, n_dim)],
+        output_dtypes=[x_2d.dtype],
+    )
+    return out_2d
 
 
 # ---------------------------------------------------------------------------
@@ -3979,6 +4806,34 @@ def resolve_e8_grouped_backend(backend: str, dtype: mx.Dtype) -> str:
     )
 
 
+def _select_e8_grouped_tile_mode(
+    *,
+    avg_per_exp: float,
+    b_tile: int | None,
+    eff_backend: str,
+) -> tuple[str, int]:
+    """Resolve grouped MoE dispatch ``(mode, eff_bt)`` across sparse, NAX, and simdgroup."""
+    if b_tile is not None:
+        if b_tile <= 4:
+            return "sparse", int(b_tile)
+        if b_tile <= 16:
+            return "mma", 16
+        if b_tile <= 32 or eff_backend != "nax":
+            return "mma", 32
+        if b_tile <= 64:
+            return "mma", 64
+        return "mma", 128
+    if avg_per_exp < 2.0:
+        return "sparse", 4
+    if avg_per_exp < 28.0:
+        return "mma", 16
+    if eff_backend != "nax" or avg_per_exp < 56.0:
+        return "mma", 32
+    if avg_per_exp < 112.0:
+        return "mma", 64
+    return "mma", 128
+
+
 def gather_qmm_e8_grouped(
     x_rot: mx.array,
     codes: mx.array,
@@ -3995,7 +4850,8 @@ def gather_qmm_e8_grouped(
 ) -> mx.array:
     """Grouped-expert tiled Conway-Sloane algebraic ``E_8`` quantized matmul (zero host sync).
 
-    Uses Apple10 NAX ``MPP::matmul2d`` (``BK=64 == E8_GROUP_SIZE``) when available on M5+,
+    Uses Apple10 NAX Metal 4 zero-``tg_x`` ``MPP::matmul2d`` / scalar-register ``NAXTile``
+    (``BK=64 == E8_GROUP_SIZE``, bank-padded ``Ws[BN x 72]``) when available on M5+,
     ``simdgroup_matrix<float, 8, 8>`` fallback on Apple9 / FP32, and a zero-SRAM pure-register
     ``B_tile=4, RN=4`` path when average tasks per expert is sparse (``< 2.0``).
     """
@@ -4067,6 +4923,35 @@ def gather_qmm_e8_grouped(
     lhs_in = lhs_flat if use_explicit_lhs else _get_dummy_u32()
     eff_backend = resolve_e8_grouped_backend(backend, x_2d.dtype)
 
+    if e_dim == 1 and not use_explicit_lhs and b_tile is None and eff_backend == "nax":
+        # Dense E=1 on Apple10 NAX: bypass e8_build_sorted_tiles completely, keep M=1 QMV exact,
+        # and pass 3D (1, N, *) weights directly without [0] slicing (zero DRAM copy).
+        if m_tasks == 1:
+            out_flat = gather_qmm_e8(
+                x_2d,
+                codes,
+                scales,
+                _get_dummy_u32(),
+                bits=bits,
+                symmetric=symmetric,
+                compand_mode=compand_mode,
+                lhs_indices=_get_dummy_u32(),
+            )
+        else:
+            out_flat = _run_e8_nax_dense(
+                x_2d,
+                [codes, scales],
+                n_dim=n_dim,
+                k_dim=k_dim,
+                bits=bits,
+                symmetric=symmetric,
+                cl1152=False,
+                compand_mode=compand_mode,
+            )
+        if inv_order is not None:
+            out_flat = out_flat[inv_order]
+        return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
+
     avg_per_exp = float(m_tasks) / float(max(e_dim, 1))
     if b_tile is None and backend == "auto" and avg_per_exp < 1.0:
         # Very sparse MoE dispatch (`< 1.0` tasks per expert, e.g. E=128, M<=8):
@@ -4085,29 +4970,11 @@ def gather_qmm_e8_grouped(
             out_flat = out_flat[inv_order]
         return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
 
-    if b_tile is not None:
-        if b_tile <= 4:
-            mode = "sparse"
-            eff_bt = int(b_tile)
-        elif b_tile <= 16:
-            mode = "mma"
-            eff_bt = 16
-        elif b_tile <= 32 or eff_backend != "nax":
-            mode = "mma"
-            eff_bt = 32
-        else:
-            mode = "mma"
-            eff_bt = 64
-    else:
-        if avg_per_exp < 2.0:
-            mode = "sparse"
-            eff_bt = 4
-        elif avg_per_exp < 28.0:
-            mode = "mma"
-            eff_bt = 16
-        else:
-            mode = "mma"
-            eff_bt = 32
+    mode, eff_bt = _select_e8_grouped_tile_mode(
+        avg_per_exp=avg_per_exp,
+        b_tile=b_tile,
+        eff_backend=eff_backend,
+    )
 
     tile_meta, tile_count, max_tiles = e8_build_sorted_tiles(
         rhs_flat, num_experts=e_dim, b_tile=eff_bt
@@ -4136,11 +5003,12 @@ def gather_qmm_e8_grouped(
             output_dtypes=[x_2d.dtype],
         )
     elif eff_backend == "nax":
-        bn = 64
-        n_tgs = (n_dim + bn - 1) // bn
+        plan = _select_e8_nax_grouped_plan(eff_bt)
+        threads = plan.num_sgs * 32
+        n_tgs = (n_dim + plan.bn - 1) // plan.bn
         kern = _get_nax_grouped_kernel(
-            eff_bt,
-            bn,
+            plan.bm,
+            plan.bn,
             bits,
             symmetric,
             x_2d.dtype,
@@ -4149,8 +5017,8 @@ def gather_qmm_e8_grouped(
         )
         (out_flat,) = kern(
             inputs=[x_2d, codes, scales, lhs_in, tile_meta, tile_count, params],
-            grid=(n_tgs * 128, max_tiles, 1),
-            threadgroup=(128, 1, 1),
+            grid=(n_tgs * threads, max_tiles, 1),
+            threadgroup=(threads, 1, 1),
             output_shapes=[(m_tasks, n_dim)],
             output_dtypes=[x_2d.dtype],
         )
@@ -4284,6 +5152,32 @@ def gather_qmm_e8_cl1152_grouped(
     lhs_in = lhs_flat if use_explicit_lhs else _get_dummy_u32()
     eff_backend = resolve_e8_grouped_backend(backend, x_2d.dtype)
 
+    if e_dim == 1 and not use_explicit_lhs and b_tile is None and eff_backend == "nax":
+        if m_tasks == 1:
+            out_flat = gather_qmm_e8_cl1152(
+                x_2d,
+                cl_fused,
+                _get_dummy_u32(),
+                n_dim=n_dim,
+                symmetric=symmetric,
+                compand_mode=compand_mode,
+                lhs_indices=_get_dummy_u32(),
+            )
+        else:
+            out_flat = _run_e8_nax_dense(
+                x_2d,
+                [cl_fused],
+                n_dim=n_dim,
+                k_dim=k_dim,
+                bits=2,
+                symmetric=symmetric,
+                cl1152=True,
+                compand_mode=compand_mode,
+            )
+        if inv_order is not None:
+            out_flat = out_flat[inv_order]
+        return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
+
     avg_per_exp = float(m_tasks) / float(max(e_dim, 1))
     if b_tile is None and backend == "auto" and avg_per_exp < 1.0:
         out_flat = gather_qmm_e8_cl1152(
@@ -4299,29 +5193,11 @@ def gather_qmm_e8_cl1152_grouped(
             out_flat = out_flat[inv_order]
         return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
 
-    if b_tile is not None:
-        if b_tile <= 4:
-            mode = "sparse"
-            eff_bt = int(b_tile)
-        elif b_tile <= 16:
-            mode = "mma"
-            eff_bt = 16
-        elif b_tile <= 32 or eff_backend != "nax":
-            mode = "mma"
-            eff_bt = 32
-        else:
-            mode = "mma"
-            eff_bt = 64
-    else:
-        if avg_per_exp < 2.0:
-            mode = "sparse"
-            eff_bt = 4
-        elif avg_per_exp < 28.0:
-            mode = "mma"
-            eff_bt = 16
-        else:
-            mode = "mma"
-            eff_bt = 32
+    mode, eff_bt = _select_e8_grouped_tile_mode(
+        avg_per_exp=avg_per_exp,
+        b_tile=b_tile,
+        eff_backend=eff_backend,
+    )
 
     tile_meta, tile_count, max_tiles = e8_build_sorted_tiles(
         rhs_flat, num_experts=e_dim, b_tile=eff_bt
@@ -4351,11 +5227,12 @@ def gather_qmm_e8_cl1152_grouped(
             output_dtypes=[x_2d.dtype],
         )
     elif eff_backend == "nax":
-        bn = 64
-        n_tgs = (n_dim + bn - 1) // bn
+        plan = _select_e8_nax_grouped_plan(eff_bt)
+        threads = plan.num_sgs * 32
+        n_tgs = (n_dim + plan.bn - 1) // plan.bn
         kern = _get_nax_grouped_kernel(
-            eff_bt,
-            bn,
+            plan.bm,
+            plan.bn,
             2,
             symmetric,
             x_2d.dtype,
@@ -4365,8 +5242,8 @@ def gather_qmm_e8_cl1152_grouped(
         )
         (out_flat,) = kern(
             inputs=[x_2d, cl_fused, lhs_in, tile_meta, tile_count, params],
-            grid=(n_tgs * 128, max_tiles, 1),
-            threadgroup=(128, 1, 1),
+            grid=(n_tgs * threads, max_tiles, 1),
+            threadgroup=(threads, 1, 1),
             output_shapes=[(m_tasks, n_dim)],
             output_dtypes=[x_2d.dtype],
         )
@@ -4394,6 +5271,240 @@ def gather_qmm_e8_cl1152_grouped(
     if inv_order is not None:
         out_flat = out_flat[inv_order]
     return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
+
+
+def _infer_e8_dense_shape(
+    codes: mx.array, scales: mx.array, bits: int
+) -> tuple[int, int]:
+    """Validate 2D ``(N, K_words)`` or 3D ``(1, N, K_words)`` dense E8 weights without slicing."""
+    if codes.ndim == 3:
+        e_dim, n_dim, k_dim = _infer_e8_k_dim(codes, bits)
+        if e_dim != 1:
+            raise ValueError(f"qmm_e8 expects E=1 or 2D codes, got shape {codes.shape}")
+    elif codes.ndim == 2:
+        n_dim, k_words = int(codes.shape[0]), int(codes.shape[1])
+        if bits == 2:
+            k_dim = k_words * 16
+        elif bits == 3:
+            if k_words % 3 != 0:
+                raise ValueError(f"For bits=3, k_words={k_words} must be divisible by 3")
+            k_dim = (k_words // 3) * 32
+        else:
+            raise ValueError(f"Unsupported bits={bits}; expected 2 or 3")
+        if k_dim % E8_GROUP_SIZE != 0:
+            raise ValueError(f"K={k_dim} must be divisible by {E8_GROUP_SIZE}")
+    else:
+        raise ValueError(f"Expected 2D or 3D (E=1) codes, got shape {codes.shape}")
+
+    num_groups = k_dim // E8_GROUP_SIZE
+    sc_shape = tuple(int(d) for d in scales.shape)
+    if sc_shape not in ((n_dim, num_groups), (1, n_dim, num_groups)):
+        raise ValueError(
+            f"scales shape {scales.shape} mismatches codes shape {codes.shape} "
+            f"(expected {(n_dim, num_groups)} or {(1, n_dim, num_groups)})"
+        )
+    return n_dim, k_dim
+
+
+def qmm_e8(
+    x_rot: mx.array,
+    codes: mx.array,
+    scales: mx.array,
+    *,
+    bits: int = 3,
+    symmetric: bool = True,
+    compand_mode: str = "none",
+    backend: str = "auto",
+) -> mx.array:
+    """Dense (``E == 1``) Conway-Sloane algebraic ``E_8`` quantized matmul.
+
+    Accepts 2D ``(N, K_words)`` or 3D ``(1, N, K_words)`` weights directly without ``[0]``
+    slicing (avoiding ``ensure_row_contiguous`` DRAM copies). Preserves exact zero-SRAM
+    ``M == 1`` QMV decode via `gather_qmm_e8`, uses zero-``tg_x`` Apple10 NAX Arm 1
+    (``M <= 32``) & scalar-register ``NAXTile`` Arm 2 (``M >= 33``) without
+    ``e8_build_sorted_tiles`` on M5+, and falls back cleanly on Apple9 / FP32 / CPU.
+    """
+    _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
+    n_dim, k_dim = _infer_e8_dense_shape(codes, scales, bits)
+    if int(x_rot.shape[-1]) != k_dim:
+        raise ValueError(f"x_rot last dim ({x_rot.shape[-1]}) != K ({k_dim})")
+    out_prefix = x_rot.shape[:-1]
+    m_rows = int(x_rot.size) // k_dim if k_dim > 0 else 0
+    if m_rows == 0:
+        if backend not in VALID_E8_BACKENDS:
+            raise ValueError(
+                f"Unsupported backend={backend!r}; expected one of {VALID_E8_BACKENDS}"
+            )
+        return mx.zeros((*out_prefix, n_dim), dtype=x_rot.dtype)
+
+    x_2d = x_rot if x_rot.ndim == 2 else x_rot.reshape(m_rows, k_dim)
+    if not _metal_active():
+        if backend not in VALID_E8_BACKENDS:
+            raise ValueError(
+                f"Unsupported backend={backend!r}; expected one of {VALID_E8_BACKENDS}"
+            )
+        c3 = codes if codes.ndim == 3 else codes.reshape(1, n_dim, int(codes.shape[-1]))
+        s3 = scales if scales.ndim == 3 else scales.reshape(1, n_dim, int(scales.shape[-1]))
+        out_2d = _gather_qmm_e8_cpu(
+            x_2d,
+            c3,
+            s3,
+            None,
+            _get_zeros_u32(m_rows),
+            bits=bits,
+            symmetric=symmetric,
+            compand_mode=compand_mode,
+        )
+        return out_2d if x_rot.ndim == 2 else out_2d.reshape(*out_prefix, n_dim)
+
+    if m_rows == 1:
+        c3 = codes if codes.ndim == 3 else codes.reshape(1, n_dim, int(codes.shape[-1]))
+        s3 = scales if scales.ndim == 3 else scales.reshape(1, n_dim, int(scales.shape[-1]))
+        out_2d = gather_qmm_e8(
+            x_2d,
+            c3,
+            s3,
+            _get_dummy_u32(),
+            bits=bits,
+            symmetric=symmetric,
+            compand_mode=compand_mode,
+            lhs_indices=_get_dummy_u32(),
+        )
+        return out_2d if x_rot.ndim == 2 else out_2d.reshape(*out_prefix, n_dim)
+
+    eff_backend = resolve_e8_grouped_backend(backend, x_2d.dtype)
+    if eff_backend == "nax":
+        out_2d = _run_e8_nax_dense(
+            x_2d,
+            [codes, scales],
+            n_dim=n_dim,
+            k_dim=k_dim,
+            bits=bits,
+            symmetric=symmetric,
+            cl1152=False,
+            compand_mode=compand_mode,
+        )
+        return out_2d if x_rot.ndim == 2 else out_2d.reshape(*out_prefix, n_dim)
+
+    c3 = codes if codes.ndim == 3 else codes.reshape(1, n_dim, int(codes.shape[-1]))
+    s3 = scales if scales.ndim == 3 else scales.reshape(1, n_dim, int(scales.shape[-1]))
+    out_2d = gather_qmm_e8_grouped(
+        x_2d,
+        c3,
+        s3,
+        None,
+        _get_zeros_u32(m_rows),
+        bits=bits,
+        symmetric=symmetric,
+        compand_mode=compand_mode,
+        sorted_indices=True,
+        backend="simdgroup",
+    )
+    return out_2d if x_rot.ndim == 2 else out_2d.reshape(*out_prefix, n_dim)
+
+
+def qmm_e8_cl1152(
+    x_rot: mx.array,
+    cl_fused: mx.array,
+    *,
+    n_dim: int,
+    symmetric: bool = True,
+    compand_mode: str = "none",
+    backend: str = "auto",
+) -> mx.array:
+    """Dense (``E == 1``) zero-unpack ``cl_r4k1024`` inline-scale E8-2b quantized matmul."""
+    _validate_e8_compand_mode(compand_mode, bits=2, symmetric=symmetric)
+    k_dim = int(x_rot.shape[-1])
+    if n_dim <= 0 or k_dim <= 0 or k_dim % E8_GROUP_SIZE != 0:
+        raise ValueError(
+            f"Invalid n_dim={n_dim}, k_dim={k_dim}; k_dim must be a positive multiple of {E8_GROUP_SIZE}"
+        )
+    num_groups = k_dim // E8_GROUP_SIZE
+    exp_n_blk4 = (n_dim + E8_CL1152_TILE_ROWS - 1) // E8_CL1152_TILE_ROWS
+    exp_k_tiles = (num_groups + E8_CL1152_TILE_GROUPS - 1) // E8_CL1152_TILE_GROUPS
+    exp_last = exp_k_tiles * E8_CL1152_WORDS_PER_TILE
+    if cl_fused.ndim == 3:
+        if int(cl_fused.shape[0]) != 1:
+            raise ValueError(f"qmm_e8_cl1152 expects E=1 or 2D cl1152, got {cl_fused.shape}")
+        got_blk, got_last = int(cl_fused.shape[1]), int(cl_fused.shape[2])
+    elif cl_fused.ndim == 2:
+        got_blk, got_last = int(cl_fused.shape[0]), int(cl_fused.shape[1])
+    else:
+        raise ValueError(f"Expected 2D or 3D (E=1) cl1152 tensor, got {cl_fused.shape}")
+    if got_blk != exp_n_blk4 or got_last != exp_last:
+        raise ValueError(
+            f"cl1152 shape {cl_fused.shape} mismatches n_dim={n_dim}, k_dim={k_dim} "
+            f"(expected (*, {exp_n_blk4}, {exp_last}))"
+        )
+
+    out_prefix = x_rot.shape[:-1]
+    m_rows = int(x_rot.size) // k_dim
+    if m_rows == 0:
+        if backend not in VALID_E8_BACKENDS:
+            raise ValueError(
+                f"Unsupported backend={backend!r}; expected one of {VALID_E8_BACKENDS}"
+            )
+        return mx.zeros((*out_prefix, n_dim), dtype=x_rot.dtype)
+
+    x_2d = x_rot if x_rot.ndim == 2 else x_rot.reshape(m_rows, k_dim)
+    if not _metal_active():
+        if backend not in VALID_E8_BACKENDS:
+            raise ValueError(
+                f"Unsupported backend={backend!r}; expected one of {VALID_E8_BACKENDS}"
+            )
+        cl3 = cl_fused if cl_fused.ndim == 3 else cl_fused.reshape(1, exp_n_blk4, exp_last)
+        out_2d = _gather_qmm_e8_cl1152_cpu(
+            x_2d,
+            cl3,
+            None,
+            _get_zeros_u32(m_rows),
+            n_dim=n_dim,
+            k_dim=k_dim,
+            symmetric=symmetric,
+            compand_mode=compand_mode,
+        )
+        return out_2d if x_rot.ndim == 2 else out_2d.reshape(*out_prefix, n_dim)
+
+    if m_rows == 1:
+        cl3 = cl_fused if cl_fused.ndim == 3 else cl_fused.reshape(1, exp_n_blk4, exp_last)
+        out_2d = gather_qmm_e8_cl1152(
+            x_2d,
+            cl3,
+            _get_dummy_u32(),
+            n_dim=n_dim,
+            symmetric=symmetric,
+            compand_mode=compand_mode,
+            lhs_indices=_get_dummy_u32(),
+        )
+        return out_2d if x_rot.ndim == 2 else out_2d.reshape(*out_prefix, n_dim)
+
+    eff_backend = resolve_e8_grouped_backend(backend, x_2d.dtype)
+    if eff_backend == "nax":
+        out_2d = _run_e8_nax_dense(
+            x_2d,
+            [cl_fused],
+            n_dim=n_dim,
+            k_dim=k_dim,
+            bits=2,
+            symmetric=symmetric,
+            cl1152=True,
+            compand_mode=compand_mode,
+        )
+        return out_2d if x_rot.ndim == 2 else out_2d.reshape(*out_prefix, n_dim)
+
+    cl3 = cl_fused if cl_fused.ndim == 3 else cl_fused.reshape(1, exp_n_blk4, exp_last)
+    out_2d = gather_qmm_e8_cl1152_grouped(
+        x_2d,
+        cl3,
+        None,
+        _get_zeros_u32(m_rows),
+        n_dim=n_dim,
+        symmetric=symmetric,
+        compand_mode=compand_mode,
+        sorted_indices=True,
+        backend="simdgroup",
+    )
+    return out_2d if x_rot.ndim == 2 else out_2d.reshape(*out_prefix, n_dim)
 
 
 # ---------------------------------------------------------------------------
@@ -5121,6 +6232,7 @@ __all__ = [
     "E8_CL1152_WORDS_PER_TILE",
     "E8_DIM",
     "E8_GROUP_SIZE",
+    "E8_NAX_BK_PADDED",
     "E8ExpertProjection",
     "E8LayerManifest",
     "E8QuantStats",
@@ -5148,6 +6260,8 @@ __all__ = [
     "pack_e8_2b_cl1152",
     "pack_e8_2b_cl1152_mx",
     "pack_e8_codes",
+    "qmm_e8",
+    "qmm_e8_cl1152",
     "quantize_e8_block",
     "quantize_e8_layer_weights",
     "resolve_e8_grouped_backend",

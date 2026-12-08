@@ -280,6 +280,7 @@ _LAZY_MLX_MODULES: dict[str, tuple[str, tuple[str, ...]]] = {
         "E8_CL1152_WORDS_PER_TILE",
         "E8_DIM",
         "E8_GROUP_SIZE",
+        "E8_NAX_BK_PADDED",
         "E8ExpertProjection",
         "E8LayerManifest",
         "E8QuantStats",
@@ -307,6 +308,8 @@ _LAZY_MLX_MODULES: dict[str, tuple[str, tuple[str, ...]]] = {
         "pack_e8_2b_cl1152",
         "pack_e8_2b_cl1152_mx",
         "pack_e8_codes",
+        "qmm_e8",
+        "qmm_e8_cl1152",
         "quantize_e8_block",
         "quantize_e8_layer_weights",
         "resolve_e8_grouped_backend",
@@ -1564,6 +1567,9 @@ __all__ = [
     "viterbi_encode_xor_trellis_gpu",
     "viterbi_encode_xor_trellis_np",
     "xort_g128_metadata",
+    "E8_NAX_BK_PADDED",
+    "qmm_e8",
+    "qmm_e8_cl1152",
 ]
 
 

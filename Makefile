@@ -74,6 +74,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_metal_mpp_int8_cpu.py \
 		packages/fast-shared/tests/test_e8_lattice_cpu.py \
 		packages/fast-shared/tests/test_e8_compand_cpu.py \
+		packages/fast-shared/tests/test_e8_wxgd_nax_cpu.py \
 		packages/fast-shared/tests/test_weighted_cvp_cpu.py \
 		packages/fast-shared/tests/test_xor_trellis_cpu.py \
 		packages/fast-shared/tests/test_l5_lattice_cpu.py \
