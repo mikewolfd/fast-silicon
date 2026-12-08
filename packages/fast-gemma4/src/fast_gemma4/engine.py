@@ -16,6 +16,12 @@ import mlx.core as mx
 import numpy as np
 
 from fast_shared.grammar import detect_catastrophic_token_loop
+from fast_shared.prefix_tree import (
+    DEFAULT_CHUNK_TOKENS,
+    PrefixMatch,
+    PrefixTree,
+    recommended_prefix_budget_bytes,
+)
 
 from .ane_pipeline import (
     ANE_CHUNK_S,
@@ -379,6 +385,8 @@ class FastGemma4Engine:
         mpp_m32_cutoff: int = 96,
         use_fused_softcap_argmax: bool = True,
         max_prefix_cache: int | None = None,
+        prefix_cache_mb: int | str | None = "auto",
+        prefix_chunk_tokens: int = DEFAULT_CHUNK_TOKENS,
         max_b_slots: int | None = None,
         allow_ane_on_low_ram: bool = False,
         mtp_drafter: str | Path | bool | None = "auto",
@@ -472,7 +480,26 @@ class FastGemma4Engine:
             self.max_prefix_cache = max(1, eff_prefix_cache)
 
             self._gpu_lock = threading.Lock()
-            self._prefix_cache: OrderedDict[tuple[int, ...], dict[str, Any]] = OrderedDict()
+            if prefix_cache_mb is None or prefix_cache_mb == 0:
+                tree_budget = 0
+                tree_admission_min_hits = 2
+            elif str(prefix_cache_mb).strip().lower() == "auto":
+                host_ram_bytes = int(self._host_ram_gib * (1 << 30)) if self._host_ram_gib > 0.0 else 0
+                tree_budget = recommended_prefix_budget_bytes(host_ram_bytes)
+                tree_admission_min_hits = 2
+            else:
+                tree_budget = max(0, int(prefix_cache_mb)) << 20
+                tree_admission_min_hits = 1
+            self.prefix_tree: PrefixTree | None = (
+                PrefixTree(
+                    chunk_tokens=int(prefix_chunk_tokens),
+                    byte_budget=tree_budget,
+                    admission_min_hits=tree_admission_min_hits,
+                )
+                if tree_budget > 0
+                else None
+            )
+            self._last_prefix_stats: dict[str, Any] = {"hit": False, "reused_tokens": 0, "l_sys": 0}
             self._grammar_cache: dict[tuple[str, bool | None, int], GrammarHelper] = {}
             self._ane_runner: AnePrefixRunner | None = None
             self._ane_ring_runner: AnePrefixRunner | None = None
@@ -480,8 +507,10 @@ class FastGemma4Engine:
             self._ane_ring_bundle: Path | None = None
             self._w_emb: np.ndarray | None = None
             self._w_pli14: np.ndarray | None = None
-            self._ane_workers: dict[tuple[int, ...], AnePrefixWorker] = {}
-            self._ane_rings: dict[tuple[int, ...], AsyncHybridPrefillRing] = {}
+            self._ane_workers: OrderedDict[tuple[int, ...], AnePrefixWorker] = OrderedDict()
+            self._ane_rings: OrderedDict[tuple[int, ...], AsyncHybridPrefillRing] = OrderedDict()
+            self._prefix_ane_tree_keys: dict[tuple[int, ...], tuple[str, ...]] = {}
+            self._prefix_eviction_callbacks: list[Callable[[tuple[tuple[int, ...], ...]], None]] = []
             self._local_files_only = bool(local_files_only)
 
             exit_layer = getattr(self.model, "first_kv_shared", 15) - 1
@@ -598,14 +627,69 @@ class FastGemma4Engine:
             self._ane_workers.clear()
         if hasattr(self, "_ane_rings"):
             self._ane_rings.clear()
+        if hasattr(self, "_prefix_ane_tree_keys"):
+            self._prefix_ane_tree_keys.clear()
         self._w_emb = None
         self._w_pli14 = None
         gc.collect()
+
+    def clear_prefix_cache(self) -> int:
+        """Clear all cached `PrefixTree` KV chunks and dependent ANE prefix workers/rings."""
+        freed = 0
+        ptree = getattr(self, "prefix_tree", None)
+        if ptree is not None:
+            freed = int(ptree.clear())
+        evicted_keys: list[tuple[int, ...]] = []
+        tracked = getattr(self, "_prefix_ane_tree_keys", None)
+        if tracked:
+            evicted_keys = list(tracked.keys())
+            tracked.clear()
+        if hasattr(self, "_ane_workers"):
+            self._ane_workers.clear()
+        if hasattr(self, "_ane_rings"):
+            self._ane_rings.clear()
+        if evicted_keys:
+            for cb in getattr(self, "_prefix_eviction_callbacks", ()):
+                try:
+                    cb(tuple(evicted_keys))
+                except Exception:
+                    pass
+        if freed > 0:
+            gc.collect()
+            if callable(getattr(mx, "clear_cache", None)):
+                mx.clear_cache()
+        return freed
+
+    def prefix_tree_stats(self) -> dict[str, int | float | bool]:
+        """Return live `PrefixTree` byte/hit/eviction statistics."""
+        ptree = getattr(self, "prefix_tree", None)
+        if ptree is None:
+            return {
+                "chunk_tokens": DEFAULT_CHUNK_TOKENS,
+                "node_count": 0,
+                "snapshot_count": 0,
+                "bytes_held": 0,
+                "byte_budget": 0,
+                "hits": 0,
+                "misses": 0,
+                "hit_rate": 0.0,
+                "rolling_hit_rate": 0.0,
+                "circuit_breaker_open": False,
+                "reused_tokens": 0,
+                "matched_but_replayed_tokens": 0,
+                "evicted_nodes": 0,
+                "seen_first_chunks": 0,
+                "admission_min_hits": 2,
+            }
+        return ptree.stats()
 
     def close(self) -> None:
         self.mtp_drafter = None
         self._mtp_drafter_auto_attempted = False
         self._vision_model = None
+        ptree = getattr(self, "prefix_tree", None)
+        if ptree is not None:
+            ptree.clear()
         self.release_ane_resources()
         model = getattr(self, "model", None)
         if model is not None:
@@ -693,28 +777,209 @@ class FastGemma4Engine:
             self._grammar_cache[key] = gh
         return gh
 
-    def get_prefix_kv(self, sys_ids: Sequence[int]) -> dict[str, Any]:
-        key = tuple(int(x) for x in sys_ids)
-        hit = self._prefix_cache.get(key)
-        if hit is not None:
-            self._prefix_cache.move_to_end(key)
-            return hit
-        pkv = self.model.prefill_prefix(key)
-        self._prefix_cache[key] = pkv
-        while len(self._prefix_cache) > self.max_prefix_cache:
-            old_key, _ = self._prefix_cache.popitem(last=False)
-            self._ane_workers.pop(old_key, None)
-            if hasattr(self, "_ane_rings"):
-                self._ane_rings.pop(old_key, None)
+    def _can_use_prefix_tree(self) -> bool:
+        ptree = getattr(self, "prefix_tree", None)
+        if ptree is None or int(getattr(ptree, "chunk_tokens", 0)) <= 0:
+            return False
+        m = getattr(self, "model", None)
+        return bool(
+            m is not None
+            and int(getattr(m, "first_kv_shared", 0)) > 0
+            and callable(getattr(m, "extend_prefix_kv", None))
+        )
+
+    def _build_pkv_from_match(self, match: PrefixMatch) -> dict[str, Any]:
+        """Materialize a shared `pkv` dict from matched `PrefixTree` KV chunks (`0` recompute)."""
+        reused = int(match.reused_tokens)
+        n_kv_layers = int(self.model.first_kv_shared)
+        if len(match.chunks) == 1:
+            ch0 = match.chunks[0]
+            k_list = [ch0[i][0] for i in range(n_kv_layers)]
+            v_list = [ch0[i][1] for i in range(n_kv_layers)]
+            return {"l_sys": reused, "k_sys": k_list, "v_sys": v_list}
+        k_list = [mx.concatenate([ch[i][0] for ch in match.chunks], axis=0) for i in range(n_kv_layers)]
+        v_list = [mx.concatenate([ch[i][1] for ch in match.chunks], axis=0) for i in range(n_kv_layers)]
+        mx.eval(*k_list, *v_list)
+        return {"l_sys": reused, "k_sys": k_list, "v_sys": v_list}
+
+    def _prune_evicted_ane_entries(self, ptree: PrefixTree) -> list[tuple[int, ...]]:
+        """Drop cached ANE workers/rings whose underlying `PrefixTree` chain was evicted."""
+        tracked = getattr(self, "_prefix_ane_tree_keys", None)
+        if not tracked:
+            return []
+        ct = int(ptree.chunk_tokens)
+        evicted_sys_keys: list[tuple[int, ...]] = []
+        for sys_key, expected_keys in list(tracked.items()):
+            if not expected_keys:
+                continue
+            limit = (len(sys_key) // ct) * ct
+            live = ptree.match(sys_key, limit=limit, needs_snapshot=False)
+            if live.keys[: len(expected_keys)] != expected_keys:
+                evicted_sys_keys.append(sys_key)
+        if evicted_sys_keys:
+            workers = getattr(self, "_ane_workers", None)
+            rings = getattr(self, "_ane_rings", None)
+            for sys_key in evicted_sys_keys:
+                tracked.pop(sys_key, None)
+                if workers is not None:
+                    workers.pop(sys_key, None)
+                if rings is not None:
+                    rings.pop(sys_key, None)
+            for cb in getattr(self, "_prefix_eviction_callbacks", ()):
+                try:
+                    cb(tuple(evicted_sys_keys))
+                except Exception:
+                    pass
+        return evicted_sys_keys
+
+    def _track_ane_prefix_key(self, key: tuple[int, ...]) -> None:
+        """Bind an ANE worker/ring entry to its live `PrefixTree` chain keys for eviction invalidation."""
+        ptree = getattr(self, "prefix_tree", None)
+        if ptree is None or int(ptree.chunk_tokens) <= 0 or len(key) < int(ptree.chunk_tokens):
+            return
+        ct = int(ptree.chunk_tokens)
+        limit = (len(key) // ct) * ct
+        live = ptree.match(key, limit=limit, needs_snapshot=False)
+        if live.keys:
+            if not hasattr(self, "_prefix_ane_tree_keys"):
+                self._prefix_ane_tree_keys = {}
+            self._prefix_ane_tree_keys[key] = live.keys
+
+    def _resolve_prefix_kv(
+        self,
+        sys_ids: Sequence[int],
+        *,
+        sightings: int = 1,
+        profile: str = "auto",
+    ) -> dict[str, Any]:
+        """Call `get_prefix_kv`, preserving compatibility with 1-arg test monkeypatches."""
+        if sightings == 1 and profile == "auto":
+            return self.get_prefix_kv(sys_ids)
+        try:
+            return self.get_prefix_kv(sys_ids, sightings=sightings, profile=profile)
+        except TypeError:
+            return self.get_prefix_kv(sys_ids)
+
+    def get_prefix_kv(
+        self,
+        sys_ids: Sequence[int],
+        *,
+        sightings: int = 1,
+        profile: str = "auto",
+    ) -> dict[str, Any]:
+        """Resolve `pkv` via `fast_shared.PrefixTree` (LCP radix reuse, 2-hit admission, byte budget)."""
+        ids_list = [int(x) for x in sys_ids]
+        l_sys = len(ids_list)
+        if l_sys == 0:
+            self._last_prefix_stats = {"hit": False, "reused_tokens": 0, "l_sys": 0}
+            return self.model.prefill_prefix([])
+        if not self._can_use_prefix_tree():
+            self._last_prefix_stats = {"hit": False, "reused_tokens": 0, "l_sys": l_sys}
+            return self.model.prefill_prefix(tuple(ids_list))
+
+        ptree = self.prefix_tree
+        assert ptree is not None
+        ct = int(ptree.chunk_tokens)
+        if l_sys < ct:
+            self._last_prefix_stats = {"hit": False, "reused_tokens": 0, "l_sys": l_sys}
+            return self.model.prefill_prefix(tuple(ids_list))
+
+        n_full_chunks = l_sys // ct
+        limit = n_full_chunks * ct
+        match = ptree.match(ids_list, limit=limit, needs_snapshot=False)
+        n_kv_layers = int(self.model.first_kv_shared)
+        evicted_before = int(ptree.evicted_nodes)
+
+        def _make_publish_cb(start_parent: str | None) -> Callable[[int, int, list[mx.array], list[mx.array]], None]:
+            state: dict[str, Any] = {"parent": start_parent, "stopped": False}
+
+            def _on_chunk(s0: int, s1: int, k_sys_l: list[mx.array], v_sys_l: list[mx.array]) -> None:
+                if state["stopped"] or (s1 - s0) != ct or (s0 % ct) != 0:
+                    return
+                depth = s1 // ct
+                chunk_layers: list[tuple[mx.array, mx.array]] = []
+                eval_bufs: list[mx.array] = []
+                for i in range(n_kv_layers):
+                    kc = mx.contiguous(k_sys_l[i][s0:s1])
+                    vc = mx.contiguous(v_sys_l[i][s0:s1])
+                    chunk_layers.append((kc, vc))
+                    eval_bufs.extend((kc, vc))
+                if eval_bufs:
+                    mx.eval(*eval_bufs)  # guard: allow-eval (detach PrefixTree chunk from full prefix buffer)
+                new_key = ptree.insert(
+                    parent=state["parent"],
+                    tokens=ids_list[s0:s1],
+                    depth=depth,
+                    chunk=tuple(chunk_layers),
+                )
+                if new_key is None:
+                    state["stopped"] = True
+                else:
+                    state["parent"] = new_key
+
+            return _on_chunk
+
+        if not match.is_empty:
+            ptree.record(match, restored=True, count_for_circuit_breaker=True)
+            reused = int(match.reused_tokens)
+            parent_pkv = self._build_pkv_from_match(match)
+            if reused == l_sys:
+                self._last_prefix_stats = {"hit": True, "reused_tokens": reused, "l_sys": l_sys}
+                return parent_pkv
+            depth = len(match.keys)
+            publish_cb = (
+                _make_publish_cb(match.keys[-1])
+                if (n_full_chunks > depth and ptree.should_write_snapshots(profile))
+                else None
+            )
+            pkv = self.model.extend_prefix_kv(
+                ids_list,
+                parent_pkv=parent_pkv,
+                chunk_sz=ct,
+                on_chunk=publish_cb,
+            )
+            if int(ptree.evicted_nodes) > evicted_before:
+                self._prune_evicted_ane_entries(ptree)
+            self._last_prefix_stats = {"hit": True, "reused_tokens": reused, "l_sys": l_sys}
+            return pkv
+
+        should_write = bool(ptree.admit_prefix(ids_list, profile=profile, sightings=sightings))
+        ptree.record(
+            match,
+            restored=False,
+            count_for_circuit_breaker=(
+                should_write or ptree.circuit_breaker_open or ptree.admission_min_hits <= 1
+            ),
+        )
+        publish_cb = _make_publish_cb(None) if should_write else None
+        pkv = self.model.extend_prefix_kv(
+            ids_list,
+            parent_pkv=None,
+            chunk_sz=ct,
+            on_chunk=publish_cb,
+        )
+        if int(ptree.evicted_nodes) > evicted_before:
+            self._prune_evicted_ane_entries(ptree)
+        self._last_prefix_stats = {"hit": False, "reused_tokens": 0, "l_sys": l_sys}
         return pkv
 
     def _get_ane_worker(self, sys_ids: Sequence[int], pkv: dict[str, Any]) -> AnePrefixWorker:
         runner, w_emb, w_pli14 = self._ensure_ane_ready()
         key = tuple(int(x) for x in sys_ids)
         worker = self._ane_workers.get(key)
-        if worker is None:
-            worker = AnePrefixWorker(self.model, runner, pkv, w_emb, w_pli14)
-            self._ane_workers[key] = worker
+        if worker is not None:
+            if isinstance(self._ane_workers, OrderedDict):
+                self._ane_workers.move_to_end(key)
+            return worker
+        worker = AnePrefixWorker(self.model, runner, pkv, w_emb, w_pli14)
+        self._ane_workers[key] = worker
+        self._track_ane_prefix_key(key)
+        cap = max(1, int(getattr(self, "max_prefix_cache", 2)))
+        while len(self._ane_workers) > cap:
+            old_k = next(iter(self._ane_workers))
+            self._ane_workers.pop(old_k, None)
+            if old_k not in getattr(self, "_ane_rings", ()):
+                getattr(self, "_prefix_ane_tree_keys", {}).pop(old_k, None)
         return worker
 
     @property
@@ -935,12 +1200,22 @@ class FastGemma4Engine:
         if getattr(self, "_w_emb", None) is None or getattr(self, "_w_pli14", None) is None:
             self._w_emb, self._w_pli14 = self.model.build_cpu_ane_embed_tables()
         if not hasattr(self, "_ane_rings"):
-            self._ane_rings = {}
+            self._ane_rings = OrderedDict()
         key = tuple(int(x) for x in sys_ids)
         ring = self._ane_rings.get(key)
-        if ring is None:
-            ring = AsyncHybridPrefillRing(self.model, runner, pkv, self._w_emb, self._w_pli14)
-            self._ane_rings[key] = ring
+        if ring is not None:
+            if isinstance(self._ane_rings, OrderedDict):
+                self._ane_rings.move_to_end(key)
+            return ring
+        ring = AsyncHybridPrefillRing(self.model, runner, pkv, self._w_emb, self._w_pli14)
+        self._ane_rings[key] = ring
+        self._track_ane_prefix_key(key)
+        cap = max(1, int(getattr(self, "max_prefix_cache", 2)))
+        while len(self._ane_rings) > cap:
+            old_k = next(iter(self._ane_rings))
+            self._ane_rings.pop(old_k, None)
+            if old_k not in getattr(self, "_ane_workers", ()):
+                getattr(self, "_prefix_ane_tree_keys", {}).pop(old_k, None)
         return ring
 
     def encode_prompts(
@@ -1228,11 +1503,7 @@ class FastGemma4Engine:
                     speculative=speculative,
                     has_grammar=(grammar is not None),
                 )
-                decode_fn = (
-                    (lambda tids: self.tokenizer.decode(list(tids), skip_special_tokens=True))
-                    if grammar is None and callable(getattr(self.tokenizer, "decode", None))
-                    else None
-                )
+                decode_fn = self._loop_decode_fn() if grammar is None else None
                 # Never abort schema-constrained JSON mid-object; valid long lists repeat keys legitimately.
                 guarded_model = self.model if grammar is not None else _MultimodalLoopGuardModel(self.model, decode_fn=decode_fn)
                 t_dec_guard0 = time.perf_counter()
@@ -1271,6 +1542,7 @@ class FastGemma4Engine:
                             compact=False,
                             tail_handoff_b=0,
                             enable_ff_jump=True,
+                            decode_fn=self._loop_decode_fn(),
                         )
                 except _MultimodalLoopAbort as abort:
                     used_mtp = bool(mtp_drafter is not None and cache.get("_last_x_in") is not None)
@@ -1576,7 +1848,8 @@ class FastGemma4Engine:
                     break
             lcp = max(1, min(lcp, first_img_pos))
             sys_ids = expanded_list[0][:lcp]
-            pkv = self.get_prefix_kv(sys_ids)
+            pkv = self._resolve_prefix_kv(sys_ids, sightings=n_docs)
+            mm_prefix_stats = dict(getattr(self, "_last_prefix_stats", {}))
 
             doc_pre_embeds: list[mx.array] = []
             doc_pre_ple: list[mx.array] = []
@@ -1737,6 +2010,7 @@ class FastGemma4Engine:
                     seed=int(seed),
                     per_doc_grammars=resolved_grammars,
                     use_ane_ring=False,
+                    decode_fn=self._loop_decode_fn(),
                     **roll_extra_kw,
                 )
             finally:
@@ -1809,6 +2083,8 @@ class FastGemma4Engine:
                 "swa_ring_cap": swa_cap_req,
                 "docs": n_docs,
                 "lcp": lcp,
+                "prefix_cache_hit": bool(mm_prefix_stats.get("hit", False)),
+                "prefix_reused_tokens": int(mm_prefix_stats.get("reused_tokens", 0)),
                 "vision_sec": vision_sec,
                 "prefill_sec": float(roll_res.get("prefill_sec", 0.0)),
                 "decode_sec": dec_sec,
@@ -1930,7 +2206,7 @@ class FastGemma4Engine:
         """Thread-safe GPU (+ optional Hybrid ANE) rolling decode entrypoint."""
         with self._gpu_lock:
             pkv = (
-                self.get_prefix_kv(sys_ids)
+                self._resolve_prefix_kv(sys_ids, sightings=max(1, len(suf_ids_list)))
                 if cache_prefix
                 else self.model.prefill_prefix(tuple(int(x) for x in sys_ids))
             )
@@ -1986,6 +2262,7 @@ class FastGemma4Engine:
                 ane_cohort_size=ane_cohort_size,
                 enable_ff_jump=enable_ff_jump,
                 ane_ring_variant=self._effective_ane_ring_variant(),
+                decode_fn=self._loop_decode_fn(),
                 **extra_kw,
             )
 
@@ -2408,7 +2685,8 @@ class FastGemma4Engine:
                 lcp = max(0, min_raw_len - 1)
 
             sys_ids = prompt_ids_list[0][:lcp]
-            pkv = self.get_prefix_kv(sys_ids)
+            pkv = self._resolve_prefix_kv(sys_ids, sightings=len(prompts), profile=eff_profile)
+            prefix_stats = dict(getattr(self, "_last_prefix_stats", {}))
             full_prompts = [x + upfront_by_doc[i] for i, x in enumerate(prompt_ids_list)]
             suf_all = [x[lcp:] + upfront_by_doc[i] for i, x in enumerate(prompt_ids_list)]
 
@@ -2498,6 +2776,7 @@ class FastGemma4Engine:
                         Bw,
                         max_tokens=max_tokens,
                         enable_ff_jump=enable_ff_jump,
+                        decode_fn=self._loop_decode_fn(),
                     )
                 dec_res = run_decode_batch(
                     self.model,
@@ -2515,6 +2794,7 @@ class FastGemma4Engine:
                     tail_handoff_b=0 if eff_spec is False else 4,
                     doc_prompts=[suf_all[idx] for idx in w_indices],
                     enable_ff_jump=enable_ff_jump,
+                    decode_fn=self._loop_decode_fn(),
                 )
                 if dec_res.get("used_speculative"):
                     any_spec_used = True
@@ -2756,6 +3036,7 @@ class FastGemma4Engine:
                     ane_cohort_size=ane_cohort_size,
                     enable_ff_jump=enable_ff_jump,
                     ane_ring_variant=self._effective_ane_ring_variant(),
+                    decode_fn=self._loop_decode_fn(),
                     **roll_extra_kw,
                 )
                 all_gen_toks = roll_res["gen_toks"]
@@ -2839,6 +3120,8 @@ class FastGemma4Engine:
                 "docs": n_docs,
                 "waves": 1 if rolling_used else len(waves),
                 "lcp": lcp,
+                "prefix_cache_hit": bool(prefix_stats.get("hit", False)),
+                "prefix_reused_tokens": int(prefix_stats.get("reused_tokens", 0)),
                 "prompt_tokens": prompt_tok_tot,
                 "completion_tokens": tot_out_toks,
                 "ff_tokens": tot_ff_toks,

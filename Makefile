@@ -142,6 +142,8 @@ test-cpu: hw-check
 		packages/fast-gemma4/tests/test_remediation_regressions.py \
 		packages/fast-gemma4/tests/test_v23_track_c_regressions.py \
 		packages/fast-gemma4/tests/test_keqv_v_only_cpu.py \
+		packages/fast-gemma4/tests/test_b_gt_8_loop_decode_fn_cpu.py \
+		packages/fast-gemma4/tests/test_prefix_tree_cpu.py \
 		tests/test_setup_all_cpu.py \
 		tests/test_benchmark_suites_cpu.py \
 		tests/test_bench_ocr9_tier2_cpu.py \

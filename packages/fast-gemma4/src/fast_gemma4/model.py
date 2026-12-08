@@ -10,7 +10,7 @@ import platform
 import re
 import shutil
 import tempfile
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 import warnings
 
 import mlx.core as mx
@@ -3504,11 +3504,25 @@ class FastGemma4Model:
     # ------------------------------------------------------------------
     # Shared Prefix KV_sys Prefill (runs ONCE per system prompt)
     # ------------------------------------------------------------------
-    def prefill_prefix(self, sys_ids: Sequence[int], chunk_sz: int | None = None) -> dict[str, Any]:
-        """Compute shared `kv_sys [first_kv_shared][L_sys, n_kv, D]` for system prompt using EarlyExit."""
+    def prefill_prefix(
+        self,
+        sys_ids: Sequence[int],
+        chunk_sz: int | None = None,
+        *,
+        parent_pkv: dict[str, Any] | None = None,
+        on_chunk: Callable[[int, int, list[mx.array], list[mx.array]], None] | None = None,
+    ) -> dict[str, Any]:
+        """Compute shared `kv_sys [first_kv_shared][L_sys, n_kv, D]` for system prompt using EarlyExit.
+
+        When `parent_pkv` (`{"l_sys": P, "k_sys": ..., "v_sys": ...}`) is supplied with `0 < P <= len(sys_ids)`,
+        restores `[0:P]` verbatim without mutating `parent_pkv` and incrementally extends `[P:L_sys]` in
+        `chunk_sz` steps (default `256` to match `PrefixTree` chunk boundaries cleanly across SWA + global layers).
+        """
         default_n_q = getattr(self, "n_q_heads", 8)
         default_n_kv = getattr(self, "n_kv_heads", 1)
         if not sys_ids:
+            if parent_pkv is not None and int(parent_pkv.get("l_sys", 0)) > 0:
+                raise ValueError(f"parent_pkv length {int(parent_pkv['l_sys'])} exceeds empty sys_ids.")
             empty_k = [
                 mx.zeros((16, self.layers[i].get("n_kv_heads", default_n_kv), self.layers[i]["head_dim"]), dtype=self.act_dtype)
                 for i in range(self.first_kv_shared)
@@ -3522,7 +3536,40 @@ class FastGemma4Model:
 
         ids = mx.array(sys_ids, dtype=mx.int32)[None, :]
         l_sys = int(ids.shape[1])
-        eff_chunk_sz = int(chunk_sz) if chunk_sz is not None else (1024 if l_sys >= 1024 else max(256, l_sys))
+
+        start_pos = 0
+        parent_k: Sequence[mx.array] | None = None
+        parent_v: Sequence[mx.array] | None = None
+        if parent_pkv is not None:
+            start_pos = int(parent_pkv.get("l_sys", 0))
+            if start_pos < 0 or start_pos > l_sys:
+                raise ValueError(f"Invalid parent_pkv l_sys={start_pos} for target l_sys={l_sys}")
+            if start_pos > 0:
+                parent_k = parent_pkv["k_sys"]
+                parent_v = parent_pkv["v_sys"]
+                if len(parent_k) != self.first_kv_shared or len(parent_v) != self.first_kv_shared:
+                    raise ValueError(
+                        f"parent_pkv layer count mismatch: got ({len(parent_k)}, {len(parent_v)}), "
+                        f"expected {self.first_kv_shared}"
+                    )
+                if start_pos == l_sys:
+                    need_eval = any(
+                        int(parent_k[i].shape[0]) != l_sys or int(parent_v[i].shape[0]) != l_sys
+                        for i in range(self.first_kv_shared)
+                    )
+                    k_exact = [
+                        parent_k[i] if int(parent_k[i].shape[0]) == l_sys else mx.contiguous(parent_k[i][:l_sys])
+                        for i in range(self.first_kv_shared)
+                    ]
+                    v_exact = [
+                        parent_v[i] if int(parent_v[i].shape[0]) == l_sys else mx.contiguous(parent_v[i][:l_sys])
+                        for i in range(self.first_kv_shared)
+                    ]
+                    if need_eval:
+                        mx.eval(*k_exact, *v_exact)
+                    return {"l_sys": l_sys, "k_sys": k_exact, "v_sys": v_exact}
+
+        eff_chunk_sz = max(1, int(chunk_sz)) if chunk_sz is not None else 256
         k_sys_list = [
             mx.zeros((l_sys, self.layers[i].get("n_kv_heads", default_n_kv), self.layers[i]["head_dim"]), dtype=self.act_dtype)
             for i in range(self.first_kv_shared)
@@ -3531,9 +3578,14 @@ class FastGemma4Model:
             mx.zeros((l_sys, self.layers[i].get("n_kv_heads", default_n_kv), self.layers[i]["head_dim"]), dtype=self.act_dtype)
             for i in range(self.first_kv_shared)
         ]
+        if start_pos > 0:
+            assert parent_k is not None and parent_v is not None
+            for i in range(self.first_kv_shared):
+                k_sys_list[i][:start_pos] = parent_k[i][:start_pos]
+                v_sys_list[i][:start_pos] = parent_v[i][:start_pos]
         mx.eval(*k_sys_list, *v_sys_list)
 
-        for s0 in range(0, l_sys, eff_chunk_sz):
+        for s0 in range(start_pos, l_sys, eff_chunk_sz):
             s1 = min(l_sys, s0 + eff_chunk_sz)
             lc = s1 - s0
             tok_c = ids[:, s0:s1]
@@ -3592,10 +3644,28 @@ class FastGemma4Model:
                 attn_out = self._apply_qlinear(l, "o_proj", att)
                 h, x_in = self._run_ffn_and_ple(h, attn_out, pli, i, l)
             mx.eval(*k_sys_list, *v_sys_list)
-        if l_sys > eff_chunk_sz and callable(getattr(mx, "clear_cache", None)):
+            if on_chunk is not None:
+                on_chunk(s0, s1, k_sys_list, v_sys_list)
+        if (l_sys - start_pos) > eff_chunk_sz and callable(getattr(mx, "clear_cache", None)):
             mx.clear_cache()
 
         return {"l_sys": l_sys, "k_sys": k_sys_list, "v_sys": v_sys_list}
+
+    def extend_prefix_kv(
+        self,
+        sys_ids: Sequence[int],
+        parent_pkv: dict[str, Any] | None = None,
+        *,
+        chunk_sz: int | None = None,
+        on_chunk: Callable[[int, int, list[mx.array], list[mx.array]], None] | None = None,
+    ) -> dict[str, Any]:
+        """Incrementally extend `parent_pkv` across `sys_ids`, mode-agnostic to `k_eq_v`/`kv_i8`/`SketchKVCache`."""
+        return self.prefill_prefix(
+            sys_ids,
+            chunk_sz=chunk_sz,
+            parent_pkv=parent_pkv,
+            on_chunk=on_chunk,
+        )
 
     # ------------------------------------------------------------------
     # Ragged Per-Doc Cache Allocation & Prefix-Shared Decode/Verify Step

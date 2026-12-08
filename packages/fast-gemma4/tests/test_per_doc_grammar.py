@@ -236,3 +236,165 @@ def test_sync_matcher_rollback_and_empty_consume_preserves_sync_cpu() -> None:
     assert sm.consume_token(14) is True
     assert kind_m.tokens == [10, 11, 12, 14]
     assert std_m.tokens == [10, 11, 12, 14]
+
+
+def test_sync_matcher_deep_copy_state_isolation_cpu() -> None:
+    """Verify `SyncMatcher.deep_copy()` isolates `kind_m`, `std_m`, `_synced`, and `_sync_history` across forks."""
+
+    class _CloneableFakeMatcher:
+        def __init__(self, reject_tokens: set[int] | None = None, tokens: list[int] | None = None) -> None:
+            self.tokens: list[int] = list(tokens or [])
+            self.reject_tokens = set(reject_tokens or ())
+
+        def try_consume_tokens(self, toks: list[int]) -> int:
+            taken = 0
+            for t in toks:
+                if t in self.reject_tokens:
+                    break
+                self.tokens.append(int(t))
+                taken += 1
+            return taken
+
+        def consume_token(self, tok: int) -> bool:
+            if tok in self.reject_tokens:
+                return False
+            self.tokens.append(int(tok))
+            return True
+
+        def consume_tokens(self, toks: list[int]) -> bool:
+            for t in toks:
+                if not self.consume_token(t):
+                    return False
+            return True
+
+        def rollback(self, count: int) -> None:
+            if count > 0:
+                del self.tokens[-count:]
+
+        def compute_ff_tokens(self) -> list[int]:
+            return []
+
+        def is_stopped(self) -> bool:
+            return False
+
+        def is_accepting(self) -> bool:
+            return False
+
+        def deep_copy(self) -> _CloneableFakeMatcher:
+            return _CloneableFakeMatcher(self.reject_tokens, self.tokens)
+
+    # `std_m` rejects token 77 so consuming 77 breaks sync on that branch only.
+    parent = SyncMatcher(_CloneableFakeMatcher(reject_tokens={99}), _CloneableFakeMatcher(reject_tokens={77}))
+    assert parent.consume_tokens([10, 11]) is True
+
+    slot_a = parent.deep_copy()
+    slot_b = parent.deep_copy()
+    assert slot_a is not parent and slot_b is not parent and slot_a is not slot_b
+    assert slot_a.kind_m is not parent.kind_m and slot_a.std_m is not parent.std_m
+    assert slot_a._sync_history is not parent._sync_history
+
+    # Fork A consumes a token that desyncs `std_m`, then rolls back and consumes another.
+    assert slot_a.consume_tokens([77, 20]) is True
+    assert slot_a._synced is False
+    assert slot_a.kind_m.tokens == [10, 11, 77, 20]
+    assert slot_a.std_m.tokens == [10, 11]
+
+    # Parent and Fork B stay untouched and synced.
+    assert parent._synced is True
+    assert parent.kind_m.tokens == [10, 11]
+    assert parent.std_m.tokens == [10, 11]
+    assert slot_b._synced is True
+    assert slot_b.consume_tokens([30, 31]) is True
+    assert slot_b.kind_m.tokens == [10, 11, 30, 31]
+    assert slot_b.std_m.tokens == [10, 11, 30, 31]
+
+    # Rolling back Fork A restores Fork A's sync without touching parent or Fork B.
+    slot_a.rollback(2)
+    assert slot_a._synced is True
+    assert slot_a.kind_m.tokens == [10, 11]
+    assert slot_a.consume_token(40) is True
+    assert slot_a.kind_m.tokens == [10, 11, 40]
+    assert slot_a.std_m.tokens == [10, 11, 40]
+    assert parent.kind_m.tokens == [10, 11]
+    assert slot_b.kind_m.tokens == [10, 11, 30, 31]
+
+    # `std_m=None` clones cleanly as well.
+    solo = SyncMatcher(_CloneableFakeMatcher(), None)
+    assert solo.consume_token(5) is True
+    solo_clone = solo.deep_copy()
+    assert solo_clone.std_m is None and solo_clone._synced is False
+    assert solo_clone.consume_token(6) is True
+    assert solo.kind_m.tokens == [5]
+    assert solo_clone.kind_m.tokens == [5, 6]
+
+
+@pytest.mark.parametrize("ws_flex,ws_cap", [(False, 0), (True, 2)])
+def test_sync_matcher_deep_copy_real_llguidance_parallel_slots_cpu(
+    byte_tokenizer: FastGemma4Tokenizer,
+    ws_flex: bool,
+    ws_cap: int,
+) -> None:
+    """Two forked `SyncMatcher` slots backed by real `LLMatcher` (+ optional `WhitespaceGuard`) advance independently."""
+    std_schema = _schema(["alpha", "beta", "gamma"])
+    narrow_schema = _schema(["alpha", "beta"])
+    base = GrammarHelper(
+        byte_tokenizer,
+        std_schema,
+        whitespace_flexible=ws_flex,
+        max_whitespace_run=ws_cap if ws_flex else None,
+    )
+    helper = PerDocGrammarHelper(
+        base,
+        [0],
+        doc_schema_keys={0: "narrow"},
+        schema_for_key=lambda _k: narrow_schema,
+        sync_ff_with_std=True,
+    )
+    parent = helper.new_matcher_for_doc(0)
+    assert isinstance(parent, SyncMatcher)
+
+    upfront = helper.upfront_ff_for_doc(0)
+    full_alpha = byte_tokenizer.encode('{"kind":"alpha","n":1}', add_special_tokens=False)
+    full_beta = byte_tokenizer.encode('{"kind":"beta","n":2}', add_special_tokens=False)
+    full_gamma = byte_tokenizer.encode('{"kind":"gamma","n":3}', add_special_tokens=False)
+    assert full_alpha[: len(upfront)] == upfront
+    assert full_beta[: len(upfront)] == upfront
+
+    rem_alpha = full_alpha[len(upfront) :]
+    rem_beta = full_beta[len(upfront) :]
+    rem_gamma = full_gamma[len(upfront) :]
+
+    # Fork two slots from the same shared-prefix parent matcher.
+    slot_a = parent.deep_copy()
+    slot_b = parent.deep_copy()
+
+    # Drive slot A completely to acceptance on "alpha", then verify slot B and parent are unaffected.
+    assert slot_a.try_consume_tokens(rem_alpha) == len(rem_alpha)
+    assert slot_a.is_accepting() is True
+    assert parent.is_accepting() is False
+    assert slot_b.is_accepting() is False
+
+    # Drive slot B step-by-step on "beta" with a speculative rollback in the middle.
+    mid = max(1, len(rem_beta) // 2)
+    assert slot_b.try_consume_tokens(rem_beta[:mid]) == mid
+    slot_b.rollback(1)
+    assert slot_b.try_consume_tokens(rem_beta[mid - 1 :]) == len(rem_beta) - (mid - 1)
+    assert slot_b.is_accepting() is True
+
+    # Narrow grammar still rejects full "gamma" on untouched parent, while accepting either valid branch.
+    probe_gamma = parent.deep_copy()
+    assert probe_gamma.try_consume_tokens(rem_gamma) < len(rem_gamma)
+    assert not probe_gamma.is_accepting()
+
+    if ws_flex:
+        # Verify WhitespaceGuard run state is isolated across forked clones too!
+        ws_tok = byte_tokenizer.encode(" ", add_special_tokens=False)
+        ws_clone_a = parent.deep_copy()
+        ws_clone_b = parent.deep_copy()
+        assert ws_clone_a.try_consume_tokens(ws_tok * ws_cap) == ws_cap
+        # Next space hits ws_cap on clone_a, while clone_b and parent still accept ws_cap spaces.
+        assert ws_clone_a.try_consume_tokens(ws_tok) == 0
+        assert ws_clone_b.try_consume_tokens(ws_tok * ws_cap) == ws_cap
+
+    assert parent.try_consume_tokens(rem_alpha) == len(rem_alpha)
+    assert parent.is_accepting() is True
