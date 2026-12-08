@@ -3820,6 +3820,12 @@ static FS_NOINLINE void pq4d_blk32_1q_u16_kernel(
 }
 #endif
 
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
 static void build_pq4d_luts_u8(
     const float* __restrict__ q_c_rot,
     const float* __restrict__ codebook_f32,
@@ -3855,10 +3861,10 @@ static void build_pq4d_luts_u8(
         const float32x4_t hn_0=vld1q_f32(cb_hn2+0), hn_1=vld1q_f32(cb_hn2+4), hn_2=vld1q_f32(cb_hn2+8), hn_3=vld1q_f32(cb_hn2+12);
         for (int g = 0; g < G; ++g) {
             float32x4_t q0=vdupq_n_f32(qr[g*4+0]), q1=vdupq_n_f32(qr[g*4+1]), q2=vdupq_n_f32(qr[g*4+2]), q3=vdupq_n_f32(qr[g*4+3]);
-            float32x4_t v0 = vsubq_f32(vmlaq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(q0, c0_0), q1, c1_0), q2, c2_0), q3, c3_0), hn_0);
-            float32x4_t v1 = vsubq_f32(vmlaq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(q0, c0_1), q1, c1_1), q2, c2_1), q3, c3_1), hn_1);
-            float32x4_t v2 = vsubq_f32(vmlaq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(q0, c0_2), q1, c1_2), q2, c2_2), q3, c3_2), hn_2);
-            float32x4_t v3 = vsubq_f32(vmlaq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(q0, c0_3), q1, c1_3), q2, c2_3), q3, c3_3), hn_3);
+            float32x4_t v0 = vsubq_f32(vaddq_f32(vaddq_f32(vaddq_f32(vmulq_f32(q0, c0_0), vmulq_f32(q1, c1_0)), vmulq_f32(q2, c2_0)), vmulq_f32(q3, c3_0)), hn_0);
+            float32x4_t v1 = vsubq_f32(vaddq_f32(vaddq_f32(vaddq_f32(vmulq_f32(q0, c0_1), vmulq_f32(q1, c1_1)), vmulq_f32(q2, c2_1)), vmulq_f32(q3, c3_1)), hn_1);
+            float32x4_t v2 = vsubq_f32(vaddq_f32(vaddq_f32(vaddq_f32(vmulq_f32(q0, c0_2), vmulq_f32(q1, c1_2)), vmulq_f32(q2, c2_2)), vmulq_f32(q3, c3_2)), hn_2);
+            float32x4_t v3 = vsubq_f32(vaddq_f32(vaddq_f32(vaddq_f32(vmulq_f32(q0, c0_3), vmulq_f32(q1, c1_3)), vmulq_f32(q2, c2_3)), vmulq_f32(q3, c3_3)), hn_3);
             float* tg = t_buf + static_cast<size_t>(g) * 16;
             vst1q_f32(tg+0, v0); vst1q_f32(tg+4, v1); vst1q_f32(tg+8, v2); vst1q_f32(tg+12, v3);
             float mn = vminvq_f32(vminq_f32(vminq_f32(v0, v1), vminq_f32(v2, v3)));
@@ -3871,9 +3877,9 @@ static void build_pq4d_luts_u8(
         const __m512 vc2 = _mm512_loadu_ps(cb2), vc3 = _mm512_loadu_ps(cb3), vhn = _mm512_loadu_ps(cb_hn2);
         for (int g = 0; g < G; ++g) {
             __m512 v = _mm512_mul_ps(_mm512_set1_ps(qr[g * 4 + 0]), vc0);
-            v = _mm512_fmadd_ps(_mm512_set1_ps(qr[g * 4 + 1]), vc1, v);
-            v = _mm512_fmadd_ps(_mm512_set1_ps(qr[g * 4 + 2]), vc2, v);
-            v = _mm512_fmadd_ps(_mm512_set1_ps(qr[g * 4 + 3]), vc3, v);
+            v = _mm512_add_ps(v, _mm512_mul_ps(_mm512_set1_ps(qr[g * 4 + 1]), vc1));
+            v = _mm512_add_ps(v, _mm512_mul_ps(_mm512_set1_ps(qr[g * 4 + 2]), vc2));
+            v = _mm512_add_ps(v, _mm512_mul_ps(_mm512_set1_ps(qr[g * 4 + 3]), vc3));
             v = _mm512_sub_ps(v, vhn);
             _mm512_storeu_ps(t_buf + static_cast<size_t>(g) * 16, v);
             const float mn = _mm512_reduce_min_ps(v);
@@ -3890,8 +3896,8 @@ static void build_pq4d_luts_u8(
         for (int g = 0; g < G; ++g) {
             __m256 q0 = _mm256_set1_ps(qr[g * 4 + 0]), q1 = _mm256_set1_ps(qr[g * 4 + 1]);
             __m256 q2 = _mm256_set1_ps(qr[g * 4 + 2]), q3 = _mm256_set1_ps(qr[g * 4 + 3]);
-            __m256 v0 = _mm256_sub_ps(fs_fmadd_ps256(q3, c3_0, fs_fmadd_ps256(q2, c2_0, fs_fmadd_ps256(q1, c1_0, _mm256_mul_ps(q0, c0_0)))), hn_0);
-            __m256 v1 = _mm256_sub_ps(fs_fmadd_ps256(q3, c3_1, fs_fmadd_ps256(q2, c2_1, fs_fmadd_ps256(q1, c1_1, _mm256_mul_ps(q0, c0_1)))), hn_1);
+            __m256 v0 = _mm256_sub_ps(_mm256_add_ps(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(q0, c0_0), _mm256_mul_ps(q1, c1_0)), _mm256_mul_ps(q2, c2_0)), _mm256_mul_ps(q3, c3_0)), hn_0);
+            __m256 v1 = _mm256_sub_ps(_mm256_add_ps(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(q0, c0_1), _mm256_mul_ps(q1, c1_1)), _mm256_mul_ps(q2, c2_1)), _mm256_mul_ps(q3, c3_1)), hn_1);
             float* tg = t_buf + static_cast<size_t>(g) * 16;
             _mm256_storeu_ps(tg + 0, v0); _mm256_storeu_ps(tg + 8, v1);
             __m256 mn8 = _mm256_min_ps(v0, v1), mx8 = _mm256_max_ps(v0, v1);
@@ -3911,10 +3917,10 @@ static void build_pq4d_luts_u8(
         const __m128 hn_0=_mm_loadu_ps(cb_hn2+0), hn_1=_mm_loadu_ps(cb_hn2+4), hn_2=_mm_loadu_ps(cb_hn2+8), hn_3=_mm_loadu_ps(cb_hn2+12);
         for (int g = 0; g < G; ++g) {
             __m128 q0=_mm_set1_ps(qr[g*4+0]), q1=_mm_set1_ps(qr[g*4+1]), q2=_mm_set1_ps(qr[g*4+2]), q3=_mm_set1_ps(qr[g*4+3]);
-            __m128 v0 = _mm_sub_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(q0,c0_0),_mm_mul_ps(q1,c1_0)), _mm_add_ps(_mm_mul_ps(q2,c2_0),_mm_mul_ps(q3,c3_0))), hn_0);
-            __m128 v1 = _mm_sub_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(q0,c0_1),_mm_mul_ps(q1,c1_1)), _mm_add_ps(_mm_mul_ps(q2,c2_1),_mm_mul_ps(q3,c3_1))), hn_1);
-            __m128 v2 = _mm_sub_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(q0,c0_2),_mm_mul_ps(q1,c1_2)), _mm_add_ps(_mm_mul_ps(q2,c2_2),_mm_mul_ps(q3,c3_2))), hn_2);
-            __m128 v3 = _mm_sub_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(q0,c0_3),_mm_mul_ps(q1,c1_3)), _mm_add_ps(_mm_mul_ps(q2,c2_3),_mm_mul_ps(q3,c3_3))), hn_3);
+            __m128 v0 = _mm_sub_ps(_mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(q0,c0_0),_mm_mul_ps(q1,c1_0)),_mm_mul_ps(q2,c2_0)),_mm_mul_ps(q3,c3_0)), hn_0);
+            __m128 v1 = _mm_sub_ps(_mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(q0,c0_1),_mm_mul_ps(q1,c1_1)),_mm_mul_ps(q2,c2_1)),_mm_mul_ps(q3,c3_1)), hn_1);
+            __m128 v2 = _mm_sub_ps(_mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(q0,c0_2),_mm_mul_ps(q1,c1_2)),_mm_mul_ps(q2,c2_2)),_mm_mul_ps(q3,c3_2)), hn_2);
+            __m128 v3 = _mm_sub_ps(_mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(q0,c0_3),_mm_mul_ps(q1,c1_3)),_mm_mul_ps(q2,c2_3)),_mm_mul_ps(q3,c3_3)), hn_3);
             float* tg = t_buf + static_cast<size_t>(g) * 16;
             _mm_storeu_ps(tg+0, v0); _mm_storeu_ps(tg+4, v1); _mm_storeu_ps(tg+8, v2); _mm_storeu_ps(tg+12, v3);
             __m128 mn4 = _mm_min_ps(_mm_min_ps(v0, v1), _mm_min_ps(v2, v3));
@@ -3931,7 +3937,7 @@ static void build_pq4d_luts_u8(
             float* tg = t_buf + static_cast<size_t>(g) * 16;
             float mn = 1e30f, mx = -1e30f;
             for (int c = 0; c < 16; ++c) {
-                float v = q0*cb0[c] + q1*cb1[c] + q2*cb2[c] + q3*cb3[c] - cb_hn2[c];
+                float v = (((q0*cb0[c] + q1*cb1[c]) + q2*cb2[c]) + q3*cb3[c]) - cb_hn2[c];
                 tg[c] = v; if (v < mn) mn = v; if (v > mx) mx = v;
             }
             mins[g] = mn; sum_min += static_cast<double>(mn);
@@ -4020,6 +4026,11 @@ static void build_pq4d_luts_u8(
         for (int qi = 0; qi < Q; ++qi) build_q(qi);
     }
 }
+#if defined(__clang__)
+#pragma clang fp contract(on)
+#elif defined(__GNUC__)
+#pragma GCC pop_options
+#endif
 
 static inline float pq4d_exact_doc_score_f32(
     const uint8_t* __restrict__ packed_blocks, const uint8_t* __restrict__ raw_codes_u8,
