@@ -1195,28 +1195,42 @@ class Qwen4SparseMoeBlock(nn.Module):
 
     def route(self, x, *, exact=False):
         if self.fp32_router:
-            w_t = getattr(self, "_gate_w_fp32_t", None)
-            if w_t is None or isinstance(self.gate, nn.QuantizedLinear):
-                weight = self.gate.weight
-                if isinstance(self.gate, nn.QuantizedLinear):
-                    weight = mx.dequantize(
-                        weight,
-                        self.gate.scales,
-                        self.gate.get("biases"),
-                        group_size=self.gate.group_size,
-                        bits=self.gate.bits,
-                        mode=self.gate.mode,
-                        dtype=mx.float32,
-                    )
-                w_t = weight.astype(mx.float32).T
-            if exact and x.size > x.shape[-1]:
-                flat = x.reshape(-1, x.shape[-1]).astype(mx.float32)
-                logits = mx.concatenate(
-                    [flat[j : j + 1] @ w_t for j in range(int(flat.shape[0]))],
-                    axis=0,
-                ).reshape(*x.shape[:-1], int(w_t.shape[-1]))
+            flat = x.reshape(-1, x.shape[-1])
+            if self._can_fast_fp32_route(flat):
+                sg_w = self._fast_sg_weight()
+                logits_f32 = b1.moe_gate_logits_fp32(flat, self.gate.weight)
+                indices, scores, _ = b1.moe_route_fp32(logits_f32, flat, sg_w)
+                return (
+                    indices.reshape(*x.shape[:-1], self.top_k),
+                    scores.reshape(*x.shape[:-1], self.top_k),
+                )
+            if self._can_fast_fp32_gate(flat):
+                logits = b1.moe_gate_logits_fp32(flat, self.gate.weight).reshape(
+                    *x.shape[:-1], 256
+                )
             else:
-                logits = x.astype(mx.float32) @ w_t
+                w_t = getattr(self, "_gate_w_fp32_t", None)
+                if w_t is None or isinstance(self.gate, nn.QuantizedLinear):
+                    weight = self.gate.weight
+                    if isinstance(self.gate, nn.QuantizedLinear):
+                        weight = mx.dequantize(
+                            weight,
+                            self.gate.scales,
+                            self.gate.get("biases"),
+                            group_size=self.gate.group_size,
+                            bits=self.gate.bits,
+                            mode=self.gate.mode,
+                            dtype=mx.float32,
+                        )
+                    w_t = weight.astype(mx.float32).T
+                if exact and x.size > x.shape[-1]:
+                    flat_f32 = flat.astype(mx.float32)
+                    logits = mx.concatenate(
+                        [flat_f32[j : j + 1] @ w_t for j in range(int(flat_f32.shape[0]))],
+                        axis=0,
+                    ).reshape(*x.shape[:-1], int(w_t.shape[-1]))
+                else:
+                    logits = x.astype(mx.float32) @ w_t
         elif isinstance(self.gate, nn.QuantizedLinear):
             x_bf = x.astype(mx.bfloat16)
             logits = (
@@ -1256,30 +1270,65 @@ class Qwen4SparseMoeBlock(nn.Module):
         sg_cached = getattr(self, "_sg_w_bf16", None)
         if sg_cached is not None:
             return sg_cached
-        if not isinstance(self.shared_expert_gate, nn.QuantizedLinear) and self.shared_expert_gate.get("bias") is None:
+        if isinstance(self.shared_expert_gate, nn.Linear) and self.shared_expert_gate.get("bias") is None:
             return self.shared_expert_gate.weight
         return None
 
-    def _can_fast_b1_route(self, flat):
-        sg_w = self._fast_sg_weight()
+    def _can_fast_fp32_gate(self, flat):
         return (
-            flat.shape == (1, 2048)
+            self.fp32_router
+            and flat.ndim == 2
+            and flat.shape[0] >= 1
+            and flat.shape[1] == 2048
             and flat.dtype == mx.bfloat16
-            and self.top_k == 8
-            and self.norm_topk_prob
-            and not isinstance(self.gate, nn.QuantizedLinear)
+            and isinstance(self.gate, nn.Linear)
             and self.gate.weight.shape == (256, 2048)
             and self.gate.weight.dtype == mx.bfloat16
             and self.gate.get("bias") is None
-            and sg_w is not None
-            and sg_w.shape == (1, 2048)
-            and sg_w.dtype == mx.bfloat16
             and mx.default_device() == mx.gpu
             and mx.metal.is_available()
         )
 
+    def _can_fast_fp32_route(self, flat):
+        if not self._can_fast_fp32_gate(flat) or self.top_k != 8 or not self.norm_topk_prob:
+            return False
+        sg_w = self._fast_sg_weight()
+        return (
+            sg_w is not None
+            and sg_w.shape == (1, 2048)
+            and sg_w.dtype == mx.bfloat16
+        )
+
+    def _can_fast_b1_route(self, flat):
+        if (
+            flat.shape != (1, 2048)
+            or flat.dtype != mx.bfloat16
+            or self.top_k != 8
+            or not self.norm_topk_prob
+            or not isinstance(self.gate, nn.Linear)
+            or self.gate.weight.shape != (256, 2048)
+            or self.gate.weight.dtype != mx.bfloat16
+            or self.gate.get("bias") is not None
+            or mx.default_device() != mx.gpu
+            or not mx.metal.is_available()
+        ):
+            return False
+        sg_w = self._fast_sg_weight()
+        return (
+            sg_w is not None
+            and sg_w.shape == (1, 2048)
+            and sg_w.dtype == mx.bfloat16
+        )
+
     def components_sorted(self, x):
         flat = x.reshape(-1, x.shape[-1])
+        if self._can_fast_fp32_route(flat):
+            sg_w = self._fast_sg_weight()
+            logits_f32 = b1.moe_gate_logits_fp32(flat, self.gate.weight)
+            indices, scores, shared_gate = b1.moe_route_fp32(logits_f32, flat, sg_w)
+            down, inv_order = self.switch_mlp.forward_sorted(flat, indices)
+            shared = self.shared_expert(flat)
+            return down, inv_order, scores, shared, shared_gate
         indices, scores = self.route(flat)
         down, inv_order = self.switch_mlp.forward_sorted(flat, indices)
         shared = self.shared_expert(flat)
@@ -1299,8 +1348,15 @@ class Qwen4SparseMoeBlock(nn.Module):
     def components(self, x, *, fast_b1=False, exact=False):
         if exact:
             x_3d = x.reshape(1, -1, x.shape[-1]) if x.ndim != 3 else x
-            indices, scores = self.route(x_3d, exact=True)
             flat = x.reshape(-1, x.shape[-1])
+            if self._can_fast_fp32_route(flat):
+                sg_w = self._fast_sg_weight()
+                logits_f32 = b1.moe_gate_logits_fp32(flat, self.gate.weight)
+                indices, scores, shared_gate = b1.moe_route_fp32(logits_f32, flat, sg_w)
+                y = self.switch_mlp(flat, indices, exact=True)
+                shared = self.shared_expert(x_3d, exact=True).reshape(-1, x.shape[-1])
+                return y, scores, shared, shared_gate
+            indices, scores = self.route(x_3d, exact=True)
             flat_idx = indices.reshape(-1, self.top_k)
             flat_scores = scores.reshape(-1, self.top_k)
             y = self.switch_mlp(flat, flat_idx, exact=True)
@@ -1316,20 +1372,15 @@ class Qwen4SparseMoeBlock(nn.Module):
             shared_gate = mx.sigmoid(sg_raw)
             return y, flat_scores.astype(y.dtype), shared, shared_gate
         flat = x.reshape(-1, x.shape[-1])
+        if self._can_fast_fp32_route(flat):
+            sg_w = self._fast_sg_weight()
+            logits_f32 = b1.moe_gate_logits_fp32(flat, self.gate.weight)
+            indices, scores, shared_gate = b1.moe_route_fp32(logits_f32, flat, sg_w)
+            y = self.switch_mlp(flat, indices)
+            shared = self.shared_expert(flat)
+            return y, scores, shared, shared_gate
         if fast_b1 and self._can_fast_b1_route(flat):
             sg_w = self._fast_sg_weight()
-            if self.fp32_router:
-                w_t = getattr(self, "_gate_w_fp32_t", None)
-                if w_t is None:
-                    w_t = mx.contiguous(self.gate.weight.astype(mx.float32).T)  # guard: allow-fp32
-                    object.__setattr__(self, "_gate_w_fp32_t", w_t)
-                logits_f32 = flat.astype(mx.float32) @ w_t
-                indices, scores, shared_gate = b1.moe_route_b1_fp32(
-                    logits_f32, flat, sg_w
-                )
-                y = self.switch_mlp(flat, indices)
-                shared = self.shared_expert(flat)
-                return y, scores, shared, shared_gate
             logits = self.gate(flat)
             indices, scores, shared_gate = b1.moe_route_b1(
                 logits, flat, sg_w
@@ -1928,11 +1979,23 @@ class Qwen4LanguageModel(nn.Module):
         )
 
     def make_rolling_cache(
-        self, capacity, b_slots, *, gdn_state_mode="int8_ef4", kv_mode="bf16"
+        self,
+        capacity,
+        b_slots,
+        *,
+        gdn_state_mode="int8_ef4",
+        kv_mode="bf16",
+        indexer_mode="bf16",
+        indexer_jensen_beta=None,
     ) -> Qwen4Cache:
         """Allocate fixed `[b_slots, ...]` GDN, QSA, and PLE banks for continuous rolling decode."""
         c = self.config
         dtype = self._activation_dtype()
+        eff_indexer = (
+            "bf16"
+            if (indexer_mode == "composed_jensen_32b" and b_slots != 1)
+            else indexer_mode
+        )
         return Qwen4Cache(
             [
                 RollingDeltaSlotCache(
@@ -1946,7 +2009,15 @@ class Qwen4LanguageModel(nn.Module):
                     conv_dtype=dtype,
                 )
                 if layer.is_linear
-                else _qsa_cache(c, b_slots, capacity, dtype, kv_mode)
+                else _qsa_cache(
+                    c,
+                    b_slots,
+                    capacity,
+                    dtype,
+                    kv_mode,
+                    indexer_mode=eff_indexer,
+                    indexer_jensen_beta=indexer_jensen_beta if eff_indexer != "bf16" else None,
+                )
                 for layer in self.layers
             ],
             {

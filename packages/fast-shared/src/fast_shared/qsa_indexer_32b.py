@@ -15,6 +15,7 @@ Implements both promoted `32 B/block` QSA Indexer codecs for `Qwen4` (`H_q=4, H_
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 import math
@@ -254,6 +255,201 @@ constant constexpr ulong MASK48 = 0x0000FFFFFFFFFFFFULL;
     return mx.fast.metal_kernel(
         name=f"fast_shared_idx1l_rb2_112_kt{k_tile}_{jensen_mode}",
         input_names=["Q", "mu", "r_haar_f16", "jensen_scale", "keys_u64", "complete_per_t", "slice_cfg"],
+        output_names=["blk_scores"],
+        header=header,
+        source=source,
+    )
+
+
+@lru_cache(maxsize=16)
+def _build_single_launch_indexer_rb2_112_batched_kernel(k_tile: int = 2, jensen_mode: str = "linear"):
+    assert k_tile in (1, 2, 4)
+    assert jensen_mode in ("linear", "gauss")
+    header = f"""
+#include <metal_stdlib>
+using namespace metal;
+constant constexpr float LAM0 = {LAM0_D128:.10f}f;
+constant constexpr float MU1  = {MU1_D128:.10f}f;
+constant constexpr float LAM_RATIO = {LAM_RATIO_D128:.10f}f;
+constant constexpr float INV_SQRT_128 = {INV_SQRT_128:.10f}f;
+constant constexpr float INV_SQRT_2PI = {INV_SQRT_2PI:.10f}f;
+constant constexpr ulong MASK48 = 0x0000FFFFFFFFFFFFULL;
+"""
+    if jensen_mode == "linear":
+        relu_stmt = "blk_acc += metal::max(metal::fma(-qm_sh[g * 3u + 2u], w, s_g), 0.0f);"
+    else:
+        relu_stmt = (
+            "float sig_g = qm_sh[g * 3u + 2u] * w; "
+            "if (sig_g > 0.0f) { "
+            "float zg = metal::clamp(s_g / metal::max(sig_g, 1e-6f), -12.0f, 12.0f); "
+            "blk_acc += metal::max(metal::max(s_g, 0.0f) - sig_g * INV_SQRT_2PI * metal::fast::exp(-0.5f * zg * zg), 0.0f); "
+            "} else { blk_acc += metal::max(s_g, 0.0f); }"
+        )
+    source = f"""
+    constexpr uint TG_X = 128u;
+    constexpr uint K_TILE = {k_tile}u;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tg_id = threadgroup_position_in_grid.x;
+    const uint q_t = threadgroup_position_in_grid.y;
+    const uint z_id = threadgroup_position_in_grid.z;
+    const uint T_len = uint(complete_b_t_shape[1]);
+    const uint cap_blk = uint(keys_u64_shape[1]);
+    const uint start_idx = uint(slice_cfg[0]);
+    const uint out_len   = uint(slice_cfg[1]);
+    const uint slot      = uint(slot_ids[z_id]);
+    const uint comp_t    = uint(complete_b_t[size_t(z_id) * T_len + q_t]);
+    const size_t out_row = (size_t(z_id) * T_len + q_t) * size_t(out_len);
+
+    const uint tg_base = tg_id * (TG_X * K_TILE);
+    if (tg_base >= out_len) return;
+    const uint b0 = tg_base + tid;
+    if (tg_base >= comp_t) {{
+        #pragma unroll
+        for (uint ti = 0; ti < K_TILE; ++ti) {{
+            uint b = b0 + ti * TG_X;
+            if (b >= out_len) break;
+            blk_scores[out_row + b] = -INFINITY;
+        }}
+        return;
+    }}
+
+    threadgroup float q_sh[4 * 128];
+    threadgroup uint kidx_sh[4 * 128];
+    threadgroup ulong q_planes_sh[48];
+    threadgroup float qm_sh[12];
+    threadgroup float sg_mu[16];
+    threadgroup float sg_q2[16];
+    threadgroup float sg_mx[16];
+
+    const float mu_v = mu_slots[size_t(slot) * 128u + tid];
+    const size_t q_row_base = (size_t(z_id) * T_len + q_t) * 4u;
+    float qv[4];
+    #pragma unroll
+    for (uint g = 0; g < 4u; ++g) {{
+        qv[g] = float(Q[(q_row_base + g) * 128u + tid]);
+        q_sh[g * 128u + tid] = qv[g];
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const device half* r_row = r_haar_f16 + size_t(tid) * 128u;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    #pragma unroll
+    for (uint j = 0; j < 128u; j += 4u) {{
+        float r0 = float(r_row[j + 0u]);
+        float r1 = float(r_row[j + 1u]);
+        float r2 = float(r_row[j + 2u]);
+        float r3 = float(r_row[j + 3u]);
+        acc0 = metal::fma(r0, q_sh[0u   + j], metal::fma(r1, q_sh[1u   + j], metal::fma(r2, q_sh[2u   + j], metal::fma(r3, q_sh[3u   + j], acc0))));
+        acc1 = metal::fma(r0, q_sh[128u + j], metal::fma(r1, q_sh[129u + j], metal::fma(r2, q_sh[130u + j], metal::fma(r3, q_sh[131u + j], acc1))));
+        acc2 = metal::fma(r0, q_sh[256u + j], metal::fma(r1, q_sh[257u + j], metal::fma(r2, q_sh[258u + j], metal::fma(r3, q_sh[259u + j], acc2))));
+        acc3 = metal::fma(r0, q_sh[384u + j], metal::fma(r1, q_sh[385u + j], metal::fma(r2, q_sh[386u + j], metal::fma(r3, q_sh[387u + j], acc3))));
+    }}
+    const float w_lm = (tid < 112u) ? LAM0 : MU1;
+    const float qt_v[4] = {{acc0 * w_lm, acc1 * w_lm, acc2 * w_lm, acc3 * w_lm}};
+    const float j_sc = jensen_scale[0];
+
+    #pragma unroll
+    for (uint g = 0; g < 4u; ++g) {{
+        float p_mu = simd_sum(qv[g] * mu_v);
+        float p_q2 = simd_sum(qv[g] * qv[g]);
+        float mx_v = simd_max(metal::abs(qt_v[g]));
+        if (lane == 0u) {{
+            sg_mu[g * 4u + sg] = p_mu;
+            sg_q2[g * 4u + sg] = p_q2;
+            sg_mx[g * 4u + sg] = mx_v;
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma unroll
+    for (uint g = 0; g < 4u; ++g) {{
+        const uint gb = g * 4u;
+        float q_mu   = sg_mu[gb + 0u] + sg_mu[gb + 1u] + sg_mu[gb + 2u] + sg_mu[gb + 3u];
+        float q_norm = metal::sqrt(metal::max(sg_q2[gb + 0u] + sg_q2[gb + 1u] + sg_q2[gb + 2u] + sg_q2[gb + 3u], 0.0f));
+        float qmax   = metal::max(metal::max(sg_mx[gb + 0u], sg_mx[gb + 1u]), metal::max(sg_mx[gb + 2u], sg_mx[gb + 3u]));
+
+        uint k_idx = 0u;
+        float q_scale = 0.0f;
+        if (qmax >= 1e-8f) {{
+            float delta = qmax / 15.0f;
+            q_scale = delta * INV_SQRT_128;
+            int ki = int(metal::floor((qt_v[g] / delta + 15.0f) * 0.5f + 0.5f));
+            k_idx = uint(clamp(ki, 0, 15));
+        }}
+        kidx_sh[g * 128u + tid] = k_idx;
+        if (tid == 0u) {{
+            qm_sh[g * 3u + 0u] = q_mu;
+            qm_sh[g * 3u + 1u] = q_scale;
+            qm_sh[g * 3u + 2u] = j_sc * q_norm;
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 16u) {{
+        uint g = tid >> 2;
+        uint bp = tid & 3u;
+        uint base = g * 128u;
+        ulong q_lo = 0ULL;
+        ulong q_hi = 0ULL;
+        #pragma unroll
+        for (uint i = 0; i < 64u; ++i) {{
+            q_lo |= (ulong((kidx_sh[base + i] >> bp) & 1u) << i);
+            q_hi |= (ulong((kidx_sh[base + 64u + i] >> bp) & 1u) << i);
+        }}
+        q_planes_sh[g * 12u + bp]      = q_lo;
+        q_planes_sh[g * 12u + 4u + bp] = q_hi;
+        q_planes_sh[g * 12u + 8u + bp] = q_hi & MASK48;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const device ulong* slot_keys = keys_u64 + size_t(slot) * size_t(cap_blk) * 4u;
+    #pragma unroll
+    for (uint ti = 0; ti < K_TILE; ++ti) {{
+        uint b = b0 + ti * TG_X;
+        if (b >= out_len) break;
+        if (b >= comp_t) {{
+            blk_scores[out_row + b] = -INFINITY;
+            continue;
+        }}
+        const ulong4 k = *(const device ulong4*)(slot_keys + size_t(start_idx + b) * 4u);
+        const ulong s1_hi = k.w & MASK48;
+        const float w = float(as_type<half>(ushort(k.w >> 48)));
+
+        float blk_acc = 0.0f;
+        #pragma unroll
+        for (uint g = 0; g < 4u; ++g) {{
+            const uint qb = g * 12u;
+            int a0 = 0, a1 = 0;
+            #pragma unroll
+            for (uint bp = 0; bp < 4u; ++bp) {{
+                ulong qlo = q_planes_sh[qb + bp];
+                ulong qhi = q_planes_sh[qb + 4u + bp];
+                ulong qhm = q_planes_sh[qb + 8u + bp];
+                int p0 = int(metal::popcount(qlo ^ k.x)) + int(metal::popcount(qhi ^ k.y));
+                int p1 = int(metal::popcount(qlo ^ k.z)) + int(metal::popcount(qhm ^ s1_hi));
+                a0 += (1 << bp) * (128 - 2 * p0);
+                a1 += (1 << bp) * (112 - 2 * p1);
+            }}
+            float s_g = qm_sh[g * 3u + 0u] + qm_sh[g * 3u + 1u] * w * metal::fma(LAM_RATIO, float(a1), float(a0));
+            {relu_stmt}
+        }}
+        blk_scores[out_row + b] = blk_acc * INV_SQRT_128;
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"fast_shared_idx1l_rb2_112_batched_kt{k_tile}_{jensen_mode}",
+        input_names=[
+            "Q",
+            "mu_slots",
+            "r_haar_f16",
+            "jensen_scale",
+            "keys_u64",
+            "complete_b_t",
+            "slot_ids",
+            "slice_cfg",
+        ],
         output_names=["blk_scores"],
         header=header,
         source=source,
@@ -604,6 +800,164 @@ constant constexpr float INV_SQRT_128 = {INV_SQRT_128:.10f}f;
     )
 
 
+@lru_cache(maxsize=2)
+def _build_encode_blocks_rb2_112_batched_kernel():
+    header = f"""
+#include <metal_stdlib>
+using namespace metal;
+constant constexpr float T_LM = {T_LM_D128:.10f}f;
+constant constexpr float LAM0 = {LAM0_D128:.10f}f;
+constant constexpr float LAM1 = {LAM1_D128:.10f}f;
+constant constexpr float MU1  = {MU1_D128:.10f}f;
+constant constexpr float SQRT_128 = {math.sqrt(128.0):.10f}f;
+constant constexpr float INV_SQRT_128 = {INV_SQRT_128:.10f}f;
+"""
+    source = """
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint m = threadgroup_position_in_grid.y;
+    const uint z = threadgroup_position_in_grid.z;
+    const uint m_len = uint(K_shape[1]);
+    const size_t row = size_t(z) * size_t(m_len) + size_t(m);
+    const uint slot = (uint(slot_ids_shape[0]) == uint(K_shape[0]))
+        ? uint(slot_ids[z])
+        : uint(slot_ids[row]);
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    threadgroup float kc_sh[128];
+    threadgroup uint s0_sh[128];
+    threadgroup uint s1_sh[128];
+    threadgroup float sg_n2[4];
+    threadgroup float sg_den[4];
+
+    float kc = float(K[row * 128u + tid]) - mu_slots[size_t(slot) * 128u + tid];
+    kc_sh[tid] = kc;
+    float p_n2 = simd_sum(kc * kc);
+    if (lane == 0u) sg_n2[sg] = p_n2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float norm2 = sg_n2[0] + sg_n2[1] + sg_n2[2] + sg_n2[3];
+    float norm = metal::sqrt(metal::max(norm2, 0.0f));
+    float inv_norm = 1.0f / metal::max(norm, 1e-8f);
+
+    const device half* r_row = r_haar_f16 + size_t(tid) * 128u;
+    float rk = 0.0f;
+    #pragma unroll
+    for (uint j = 0; j < 128u; j += 4u) {
+        rk = metal::fma(float(r_row[j + 0u]), kc_sh[j + 0u], rk);
+        rk = metal::fma(float(r_row[j + 1u]), kc_sh[j + 1u], rk);
+        rk = metal::fma(float(r_row[j + 2u]), kc_sh[j + 2u], rk);
+        rk = metal::fma(float(r_row[j + 3u]), kc_sh[j + 3u], rk);
+    }
+
+    bool s0_b = (rk >= 0.0f);
+    bool mag_b = (metal::abs(rk) * inv_norm * SQRT_128) >= T_LM;
+    bool s1_b = (s0_b != (!mag_b));
+    float s0 = s0_b ? 1.0f : -1.0f;
+    float s1 = s1_b ? 1.0f : -1.0f;
+    float cm = ((tid < 112u) ? (LAM0 * s0 + LAM1 * s1) : (MU1 * s0)) * INV_SQRT_128;
+
+    float p_den = simd_sum(cm * rk);
+    if (lane == 0u) sg_den[sg] = p_den;
+    s0_sh[tid] = s0_b ? 1u : 0u;
+    s1_sh[tid] = s1_b ? 1u : 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 4u) {
+        float denom = sg_den[0] + sg_den[1] + sg_den[2] + sg_den[3];
+        float w_ex = (norm > 1e-6f && denom > 1e-6f) ? (norm2 / metal::max(denom, 1e-8f)) : 0.0f;
+        ulong w_u16 = ulong(as_type<ushort>(half(metal::clamp(w_ex, 0.0f, 65504.0f))));
+        ulong word = 0ULL;
+        if (tid == 0u) {
+            for (uint i = 0; i < 64u; ++i) word |= (ulong(s0_sh[i]) << i);
+        } else if (tid == 1u) {
+            for (uint i = 0; i < 64u; ++i) word |= (ulong(s0_sh[64u + i]) << i);
+        } else if (tid == 2u) {
+            for (uint i = 0; i < 64u; ++i) word |= (ulong(s1_sh[i]) << i);
+        } else {
+            for (uint i = 0; i < 48u; ++i) word |= (ulong(s1_sh[64u + i]) << i);
+            word |= (w_u16 << 48);
+        }
+        out_u64[row * 4u + tid] = word;
+    }
+    """
+    return mx.fast.metal_kernel(
+        name="fast_shared_encode_blocks_rb2_112_batched_gpu",
+        input_names=["K", "mu_slots", "r_haar_f16", "slot_ids"],
+        output_names=["out_u64"],
+        header=header,
+        source=source,
+    )
+
+
+def _encode_blocks_rb2_112_cpu(
+    k_z_m_128: mx.array,
+    mu_slots_2d: mx.array,
+    r_haar_f16: mx.array,
+    slot_ids_u32: mx.array,
+) -> mx.array:
+    """Exact CPU reference encoder matching `_build_encode_blocks_rb2_112_batched_kernel`."""
+    k_np = np.asarray(k_z_m_128.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
+    mu_np = np.asarray(mu_slots_2d.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
+    r_np = np.asarray(r_haar_f16.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
+    slots_np = np.asarray(slot_ids_u32, dtype=np.uint32).reshape(-1)
+    z_cnt, m_cnt = int(k_np.shape[0]), int(k_np.shape[1])
+    k_flat = k_np.reshape(z_cnt * m_cnt, 128)
+    row_slots = np.repeat(slots_np, m_cnt) if slots_np.shape[0] == z_cnt else slots_np
+    kc = k_flat - mu_np[row_slots]
+    norm2 = np.sum(kc * kc, axis=1, keepdims=True)
+    norm = np.sqrt(np.maximum(norm2, 0.0))
+    inv_norm = 1.0 / np.maximum(norm, 1e-8)
+    rk = kc @ r_np.T
+    s0_b = rk >= 0.0
+    mag_b = (np.abs(rk) * inv_norm * math.sqrt(128.0)) >= T_LM_D128
+    s1_b = s0_b != (~mag_b)
+    s0 = np.where(s0_b, 1.0, -1.0).astype(np.float32)
+    s1 = np.where(s1_b, 1.0, -1.0).astype(np.float32)
+    cm = np.empty_like(rk)
+    cm[:, :112] = (LAM0_D128 * s0[:, :112] + LAM1_D128 * s1[:, :112]) * INV_SQRT_128
+    cm[:, 112:] = (MU1_D128 * s0[:, 112:]) * INV_SQRT_128
+    denom = np.sum(cm * rk, axis=1, keepdims=True)
+    w_ex = np.where(
+        (norm > 1e-6) & (denom > 1e-6),
+        norm2 / np.maximum(denom, 1e-8),
+        0.0,
+    )
+    w_u16 = np.clip(w_ex[:, 0], 0.0, 65504.0).astype(np.float16).view(np.uint16).astype(np.uint64)
+    bits = (np.uint64(1) << np.arange(64, dtype=np.uint64))[None, :]
+    out = np.zeros((z_cnt * m_cnt, 4), dtype=np.uint64)
+    out[:, 0] = np.sum(s0_b[:, :64].astype(np.uint64) * bits, axis=1)
+    out[:, 1] = np.sum(s0_b[:, 64:].astype(np.uint64) * bits, axis=1)
+    out[:, 2] = np.sum(s1_b[:, :64].astype(np.uint64) * bits, axis=1)
+    out[:, 3] = np.sum(s1_b[:, 64:112].astype(np.uint64) * bits[:, :48], axis=1) | (w_u16 << np.uint64(48))
+    return mx.array(out.reshape(z_cnt, m_cnt, 4), dtype=mx.uint64)
+
+
+def encode_blocks_rb2_112_batched_gpu(
+    k_z_m_128: mx.array,
+    mu_slots_2d: mx.array,
+    r_haar_f16: mx.array,
+    slot_ids_u32: mx.array,
+) -> mx.array:
+    """Encode `[Z, M, 128]` pooled blocks across `Z` slots (or `[1, M_tot, 128]` ragged) in ONE Metal launch."""
+    if k_z_m_128.ndim != 3 or int(k_z_m_128.shape[2]) != 128:
+        raise ValueError(f"k_z_m_128 must have shape [Z, M, 128], got {k_z_m_128.shape}")
+    k_c = mx.contiguous(k_z_m_128)
+    z_cnt, m_cnt = int(k_c.shape[0]), int(k_c.shape[1])
+    mu_c = mx.contiguous(mu_slots_2d.astype(mx.float32))  # guard: allow-fp32
+    slots_c = mx.contiguous(slot_ids_u32.astype(mx.uint32).reshape(-1))
+    if not (mx.default_device() == mx.gpu and mx.metal.is_available()):
+        return _encode_blocks_rb2_112_cpu(k_c, mu_c, r_haar_f16, slots_c)
+    (out_u64,) = _build_encode_blocks_rb2_112_batched_kernel()(
+        inputs=[k_c, mu_c, mx.contiguous(r_haar_f16), slots_c],
+        output_shapes=[(z_cnt, m_cnt, 4)],
+        output_dtypes=[mx.uint64],
+        grid=(128, m_cnt, z_cnt),
+        threadgroup=(128, 1, 1),
+    )
+    return out_u64
+
+
 @lru_cache(maxsize=4)
 def _build_encode_blocks_composed_defl128_kernel(
     pos_stride: int = 4, profile: RoPEProfile = ROPE_QWEN4_INDEXER_D128
@@ -756,6 +1110,13 @@ static inline uint encode_ufp8_e4m4_metal(float xf) {{
 def encode_blocks_rb2_112_gpu(k_m_128: mx.array, mu_128: mx.array, r_haar_f16: mx.array) -> mx.array:
     k_c = mx.contiguous(k_m_128.reshape(-1, 128))
     m = int(k_c.shape[0])
+    if not (mx.default_device() == mx.gpu and mx.metal.is_available()):
+        return _encode_blocks_rb2_112_cpu(
+            k_c.reshape(1, m, 128),
+            mu_128.reshape(1, 128),
+            r_haar_f16,
+            mx.zeros((1,), dtype=mx.uint32),
+        )
     (out_u64,) = _build_encode_blocks_rb2_112_kernel()(
         inputs=[k_c, mu_128, r_haar_f16],
         output_shapes=[(1, m, 4)],
@@ -831,6 +1192,47 @@ def indexer_rb2_112_single_launch_metal(
     return scores
 
 
+def indexer_rb2_112_batched_single_launch_metal(
+    q_b_t_4_128: mx.array,
+    mu_slots_2d: mx.array,
+    r_haar_f16: mx.array,
+    keys_u64: mx.array,
+    complete_b_t: mx.array,
+    slot_ids_u32: mx.array,
+    *,
+    jensen_beta: float = 0.0,
+    start_idx: int = 0,
+    out_len: int | None = None,
+    k_tile: int = 2,
+    jensen_mode: str = "linear",
+) -> mx.array:
+    """Single-launch `grid.z = len(sub_slots)` batched `RB2-112` 32 B/block Metal scorer (`fs-8uny`)."""
+    b_act = int(complete_b_t.shape[0])
+    t_len = int(complete_b_t.shape[1])
+    eff_len = (int(keys_u64.shape[1]) - start_idx) if out_len is None else int(out_len)
+    cfg = mx.array([int(start_idx), int(eff_len)], dtype=mx.uint32)
+    j_scale = _get_jensen_scale_mx(float(jensen_beta) * C_SIGMA_RB2_112)
+    kern = _build_single_launch_indexer_rb2_112_batched_kernel(k_tile=k_tile, jensen_mode=jensen_mode)
+    n_tg = max(1, (eff_len + (128 * k_tile) - 1) // (128 * k_tile))
+    (scores,) = kern(  # guard: allow-fp32
+        inputs=[
+            mx.contiguous(q_b_t_4_128),
+            mx.contiguous(mu_slots_2d.astype(mx.float32)),  # guard: allow-fp32
+            mx.contiguous(r_haar_f16),
+            j_scale,
+            mx.contiguous(keys_u64),
+            mx.contiguous(complete_b_t.astype(mx.uint32)),
+            mx.contiguous(slot_ids_u32.astype(mx.uint32).reshape(-1)),
+            cfg,
+        ],
+        output_shapes=[(b_act, t_len, eff_len)],
+        output_dtypes=[mx.float32],
+        grid=(n_tg * 128, t_len, b_act),
+        threadgroup=(128, 1, 1),
+    )
+    return scores
+
+
 def indexer_composed_single_launch_metal(
     q_t4_128: mx.array,
     mu_1d: mx.array,
@@ -875,12 +1277,19 @@ def indexer_composed_single_launch_metal(
 # 3. Stateful `QSAIndexer32BCache` (8x Compressed Pooled Index Block Mirror)
 # ---------------------------------------------------------------------------
 
-def _sample_haar_orthogonal(n: int, seed: int) -> np.ndarray:
+@lru_cache(maxsize=16)
+def _sample_haar_orthogonal_cached(n: int, seed: int) -> np.ndarray:
     rng = np.random.default_rng(int(seed))
     g = rng.standard_normal((n, n), dtype=np.float64)
     q, r = np.linalg.qr(g)
     q *= np.sign(np.diag(r))[None, :]
-    return q.astype(np.float32)
+    out = q.astype(np.float32)
+    out.setflags(write=False)
+    return out
+
+
+def _sample_haar_orthogonal(n: int, seed: int) -> np.ndarray:
+    return _sample_haar_orthogonal_cached(int(n), int(seed)).copy()
 
 
 def _detach_copy(arr: mx.array) -> mx.array:
@@ -932,12 +1341,86 @@ class QSAIndexer32BSnapshot:
         return out
 
 
+def _score_rb2_112_batched_cpu(
+    q_b_t_4_128: mx.array,
+    mu_slots_2d: mx.array,
+    r_haar_f16: mx.array,
+    keys_u64: mx.array,
+    complete_b_t: mx.array,
+    slot_ids_u32: mx.array,
+    *,
+    jensen_beta: float = 0.0,
+    start_idx: int = 0,
+    out_len: int | None = None,
+) -> mx.array:
+    """Exact CPU reference scorer matching `_build_single_launch_indexer_rb2_112_batched_kernel`."""
+    q_np = np.asarray(q_b_t_4_128.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
+    mu_np = np.asarray(mu_slots_2d.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
+    r_np = np.asarray(r_haar_f16.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
+    k_u64 = np.asarray(keys_u64, dtype=np.uint64)
+    comp_np = np.asarray(complete_b_t, dtype=np.int64)
+    slots_np = np.asarray(slot_ids_u32, dtype=np.int64).reshape(-1)
+    b_act, t_len = int(comp_np.shape[0]), int(comp_np.shape[1])
+    eff_len = (int(k_u64.shape[1]) - int(start_idx)) if out_len is None else int(out_len)
+    out = np.full((b_act, t_len, eff_len), -np.inf, dtype=np.float32)
+    if eff_len == 0:
+        return mx.array(out, dtype=mx.float32)  # guard: allow-fp32
+
+    w_lm = np.where(np.arange(128) < 112, LAM0_D128, MU1_D128).astype(np.float32)
+    j_scale = float(jensen_beta) * C_SIGMA_RB2_112
+    shifts64 = np.arange(64, dtype=np.uint64)[None, :]
+    shifts48 = np.arange(48, dtype=np.uint64)[None, :]
+
+    for z in range(b_act):
+        s = int(slots_np[z])
+        max_c = min(eff_len, int(np.max(comp_np[z])))
+        if max_c <= 0:
+            continue
+        kw = k_u64[s, start_idx : start_idx + max_c, :]  # [max_c, 4]
+        s0_lo = ((kw[:, 0:1] >> shifts64) & np.uint64(1)).astype(np.float32) * 2.0 - 1.0
+        s0_hi = ((kw[:, 1:2] >> shifts64) & np.uint64(1)).astype(np.float32) * 2.0 - 1.0
+        s1_lo = ((kw[:, 2:3] >> shifts64) & np.uint64(1)).astype(np.float32) * 2.0 - 1.0
+        s1_hi = ((kw[:, 3:4] >> shifts48) & np.uint64(1)).astype(np.float32) * 2.0 - 1.0
+        w_u16 = (kw[:, 3] >> np.uint64(48)).astype(np.uint16)
+        w = w_u16.view(np.float16).astype(np.float32)
+
+        k_code = np.concatenate([s0_lo, s0_hi], axis=1)
+        k_code[:, :64] += LAM_RATIO_D128 * s1_lo
+        k_code[:, 64:112] += LAM_RATIO_D128 * s1_hi
+        kw_mat = k_code * w[:, None]  # [max_c, 128]
+
+        qz = q_np[z]  # [T, 4, 128]
+        mu_s = mu_np[s]  # [128]
+        q_mu = np.einsum("tgd,d->tg", qz, mu_s)
+        q_norm = np.linalg.norm(qz, axis=-1)
+        qt = np.einsum("tgd,md->tgm", qz, r_np) * w_lm[None, None, :]
+        qmax = np.max(np.abs(qt), axis=-1, keepdims=True)
+        valid_q = qmax >= 1e-8
+        delta = np.where(valid_q, qmax / 15.0, 1.0)
+        k_idx = np.where(
+            valid_q,
+            np.clip(np.floor((qt / delta + 15.0) * 0.5 + 0.5), 0.0, 15.0),
+            0.0,
+        )
+        q_int = np.where(valid_q, (2.0 * k_idx - 15.0) * delta * INV_SQRT_128, 0.0)
+        raw = q_mu[:, :, None] + np.einsum("tgm,nm->tgn", q_int, kw_mat)
+        if j_scale > 0.0:
+            raw = raw - (j_scale * q_norm)[:, :, None] * w[None, None, :]
+        sc = np.sum(np.maximum(raw, 0.0), axis=1) * INV_SQRT_128  # [T, max_c]
+        for t in range(t_len):
+            ct = min(eff_len, int(comp_np[z, t]))
+            if ct > 0:
+                out[z, t, :ct] = sc[t, :ct]
+    return mx.array(out, dtype=mx.float32)  # guard: allow-fp32
+
+
 class QSAIndexer32BCache:
-    """`8x` compressed (`32 B/block`) QSA pooled index cache for `rb2_112_32b` or `composed_jensen_32b`.
+    """`8x` compressed (`32 B/block`) QSA pooled index cache for `rb2_112_32b` (`b_slots >= 1`) or `composed_jensen_32b` (`b_slots == 1`).
 
     Uses deferred causal staging (`cal_blocks=512` = 2048 tokens) so chunked prefill, monolithic
-    prefill, and token-by-token `append_b1` produce bit-for-bit identical calibration and packed
-    words (`0.0` drift across chunk boundaries, `rewind_to` rollback, and `snapshot`/`restore`).
+    prefill, and token-by-token appends produce bit-for-bit identical calibration and packed
+    words (`0.0` drift across chunk boundaries, `rewind_to`/`rewind_slot` rollback, `reset_slots`,
+    and `snapshot_slot`/`restore_slot`).
     """
 
     def __init__(
@@ -951,11 +1434,18 @@ class QSAIndexer32BCache:
         cal_blocks: int = 512,
         chunk_blocks: int = 1024,
         seed: int = 20261206,
+        b_slots: int = 1,
     ) -> None:
         if mode not in ("rb2_112_32b", "composed_jensen_32b"):
             raise ValueError(f"Unsupported 32B indexer mode {mode!r}")
         if cal_blocks < 1:
             raise ValueError("cal_blocks must be positive")
+        if isinstance(b_slots, bool) or not isinstance(b_slots, int) or b_slots < 1:
+            raise ValueError("b_slots must be a positive integer")
+        if b_slots > 1 and mode != "rb2_112_32b":
+            raise ValueError(
+                "Batched QSAIndexer32BCache (b_slots >= 2) only supports mode='rb2_112_32b'"
+            )
         self.mode = mode
         self.compress_ratio = int(compress_ratio)
         self.jensen_beta = float(
@@ -966,55 +1456,140 @@ class QSAIndexer32BCache:
         self.cal_blocks = int(cal_blocks)
         self.chunk_blocks = int(chunk_blocks)
         self.seed = int(seed)
+        self.b_slots: int = int(b_slots)
 
-        self.n_blocks: int = 0
+        self.slot_n_blocks: list[int] = [0] * self.b_slots
+        self.slot_calibrated: list[bool] = [False] * self.b_slots
         self.capacity: int = 0
-        self.calibrated: bool = False
         self._keys_u64: mx.array | None = None
-        self._staging_k: list[mx.array] = []
+        self._slot_staging_k: list[list[mx.array]] = [[] for _ in range(self.b_slots)]
+        self._slot_n_staged: list[int] = [0] * self.b_slots
+        # Single-slot backward-compatible aliases
+        self._staging_k: list[mx.array] = self._slot_staging_k[0]
         self._staging_q: list[mx.array] = []
-        self._n_staged: int = 0
 
+        self.mu_slots_mx: mx.array | None = None
         self.mu_mx: mx.array | None = None
         self.r_mat_f16_mx: mx.array | None = None
         self.c_pre_mx: mx.array | None = None
         self.e0_mx: mx.array | None = None
         self.s_head_mx: mx.array | None = None
 
+    @property
+    def n_blocks(self) -> int:
+        return self.slot_n_blocks[0] if self.b_slots == 1 else max(self.slot_n_blocks)
+
+    @n_blocks.setter
+    def n_blocks(self, value: int) -> None:
+        if self.b_slots != 1:
+            raise AttributeError("Use slot_n_blocks for multi-slot QSAIndexer32BCache")
+        self.slot_n_blocks[0] = int(value)
+
+    @property
+    def calibrated(self) -> bool:
+        return self.slot_calibrated[0] if self.b_slots == 1 else all(self.slot_calibrated)
+
+    @calibrated.setter
+    def calibrated(self, value: bool) -> None:
+        if self.b_slots != 1:
+            raise AttributeError("Use slot_calibrated for multi-slot QSAIndexer32BCache")
+        self.slot_calibrated[0] = bool(value)
+
+    @property
+    def _n_staged(self) -> int:
+        return self._slot_n_staged[0]
+
+    @_n_staged.setter
+    def _n_staged(self, value: int) -> None:
+        self._slot_n_staged[0] = int(value)
+
+    def _validate_slot_id(self, slot_id: int) -> int:
+        if isinstance(slot_id, bool) or not isinstance(slot_id, int) or not 0 <= slot_id < self.b_slots:
+            raise ValueError(f"slot_id {slot_id!r} out of range [0, {self.b_slots})")
+        return int(slot_id)
+
+    def _validate_slot_ids(self, slot_ids: Sequence[int] | None, expected_len: int | None = None) -> tuple[int, ...]:
+        if slot_ids is None:
+            n = self.b_slots if expected_len is None else int(expected_len)
+            if n < 1 or n > self.b_slots:
+                raise ValueError(f"Expected 1..{self.b_slots} slots, got {n}")
+            return tuple(range(n))
+        slots = tuple(self._validate_slot_id(s) for s in slot_ids)
+        if expected_len is not None and len(slots) != int(expected_len):
+            raise ValueError(f"slot_ids length {len(slots)} != expected {expected_len}")
+        if len(set(slots)) != len(slots):
+            raise ValueError(f"Duplicate slot_ids {slots!r}")
+        return slots
+
+    def slot_mu(self, slot_id: int) -> mx.array | None:
+        s = self._validate_slot_id(slot_id)
+        if not self.slot_calibrated[s]:
+            return None
+        if self.mu_slots_mx is not None:
+            return self.mu_slots_mx[s]
+        return self.mu_mx if s == 0 else None
+
+    def slot_staged_blocks(self, slot_id: int) -> mx.array | None:
+        s = self._validate_slot_id(slot_id)
+        if self.slot_calibrated[s] or self._slot_n_staged[s] == 0:
+            return None
+        bufs = self._slot_staging_k[s]
+        return bufs[0] if len(bufs) == 1 else mx.concatenate(bufs, axis=0)
+
+    def _ensure_shared_r_and_mu_bank(self) -> None:
+        if self.r_mat_f16_mx is None:
+            self.r_mat_f16_mx = mx.array(_sample_haar_orthogonal(128, self.seed), dtype=mx.float16)
+        if self.mu_slots_mx is None:
+            self.mu_slots_mx = mx.zeros((self.b_slots, 128), dtype=mx.float32)  # guard: allow-fp32
+
     def _ensure_capacity(self, needed: int) -> None:
         if needed <= self.capacity and self._keys_u64 is not None:
             return
         new_cap = ((needed + self.chunk_blocks - 1) // self.chunk_blocks) * self.chunk_blocks
-        buf = mx.zeros((1, new_cap, 4), dtype=mx.uint64)
-        if self._keys_u64 is not None and self.n_blocks > 0:
-            buf[:, : self.n_blocks, :] = self._keys_u64[:, : self.n_blocks, :]
+        buf = mx.zeros((self.b_slots, new_cap, 4), dtype=mx.uint64)
+        if self._keys_u64 is not None:
+            max_cal = max(
+                (self.slot_n_blocks[i] for i in range(self.b_slots) if self.slot_calibrated[i]),
+                default=0,
+            )
+            copy_n = min(self.capacity, max_cal)
+            if copy_n > 0:
+                buf[:, :copy_n, :] = self._keys_u64[:, :copy_n, :]
         self._keys_u64 = buf
         self.capacity = new_cap
 
-    def calibrate_from_prefill(
+    def calibrate_slot_from_prefill(
         self,
+        slot_id: int,
         pooled_post_k: mx.array,
         *,
         pooled_pre_k: mx.array | None = None,
         q_prefill: mx.array | None = None,
     ) -> None:
-        """Calibrate causally once from `[N_blk, 128]` prefill pooled index keys."""
-        k_post = np.array(pooled_post_k.astype(mx.float32)).reshape(-1, 128)
-        if k_post.shape[0] == 0:
+        """Calibrate `slot_id` causally once from `[N_blk, 128]` prefill pooled index keys."""
+        s = self._validate_slot_id(slot_id)
+        k_2d = pooled_post_k.reshape(-1, 128)
+        n_b = int(k_2d.shape[0])
+        if n_b == 0:
             raise ValueError("Cannot calibrate QSAIndexer32BCache from 0 blocks")
 
         if self.mode == "rb2_112_32b":
-            mu = k_post.mean(axis=0).astype(np.float32)
-            r128 = _sample_haar_orthogonal(128, self.seed)
-            self.mu_mx = mx.array(mu, dtype=mx.float32)  # guard: allow-fp32
-            self.r_mat_f16_mx = mx.array(r128, dtype=mx.float16)
-            self.calibrated = True
+            # Pure device FP32 mean: zero GPU->CPU sync and 0.0 drift between b_slots=1 and b_slots>=2!
+            mu_s = mx.mean(k_2d.astype(mx.float32), axis=0)  # guard: allow-fp32
+            self._ensure_shared_r_and_mu_bank()
+            assert self.mu_slots_mx is not None
+            self.mu_slots_mx[s] = mu_s
+            if s == 0:
+                self.mu_mx = self.mu_slots_mx[0]
+            self.slot_calibrated[s] = True
             return
 
-        # Composed Carrier + Defl128 calibration
-        n_b = k_post.shape[0]
+        # Composed Carrier + Defl128 calibration (b_slots == 1 only)
+        if s != 0:
+            raise ValueError("composed_jensen_32b only supports slot 0")
+        k_post = np.array(k_2d.astype(mx.float32)).reshape(-1, 128)  # guard: allow-fp32
         if pooled_pre_k is not None:
-            c_pre = np.array(pooled_pre_k.astype(mx.float32)).reshape(-1, 128).mean(axis=0).astype(np.float32)
+            c_pre = np.array(pooled_pre_k.astype(mx.float32)).reshape(-1, 128).mean(axis=0).astype(np.float32)  # guard: allow-fp32
         else:
             # Recover pre-RoPE carrier by inverse-rotating post-RoPE pooled keys at pos = b * compress_ratio
             pos = np.arange(n_b, dtype=np.float64) * float(self.compress_ratio)
@@ -1042,7 +1617,7 @@ class QSAIndexer32BCache:
         mu_hat = (mu / mu_norm) if mu_norm > 1e-8 else np.eye(128, dtype=np.float32)[0]
         if self.axis_mode == "e0_star" and q_prefill is not None and n_b >= 2:
             e0 = solve_query_weighted_e0_star(
-                np.array(q_prefill.astype(mx.float32)).reshape(-1, 128), kc, mu_hint=mu_hat
+                np.array(q_prefill.astype(mx.float32)).reshape(-1, 128), kc, mu_hint=mu_hat  # guard: allow-fp32
             )
         elif self.axis_mode == "pc1" and n_b >= 2:
             cov = (kc.astype(np.float64).T @ kc.astype(np.float64)) / max(n_b, 1)
@@ -1060,10 +1635,23 @@ class QSAIndexer32BCache:
 
         self.c_pre_mx = mx.array(c_pre, dtype=mx.float32)  # guard: allow-fp32
         self.mu_mx = mx.array(mu, dtype=mx.float32)  # guard: allow-fp32
+        self.mu_slots_mx = self.mu_mx[None, :]
         self.e0_mx = mx.array(e0, dtype=mx.float32)  # guard: allow-fp32
         self.s_head_mx = mx.array([s_head], dtype=mx.float32)  # guard: allow-fp32
         self.r_mat_f16_mx = mx.array(r_eff, dtype=mx.float16)
-        self.calibrated = True
+        self.slot_calibrated[0] = True
+
+    def calibrate_from_prefill(
+        self,
+        pooled_post_k: mx.array,
+        *,
+        pooled_pre_k: mx.array | None = None,
+        q_prefill: mx.array | None = None,
+    ) -> None:
+        """Calibrate slot 0 causally once from `[N_blk, 128]` prefill pooled index keys."""
+        self.calibrate_slot_from_prefill(
+            0, pooled_post_k, pooled_pre_k=pooled_pre_k, q_prefill=q_prefill
+        )
 
     def _encode_and_write(self, dst_start: int, k_2d: mx.array) -> None:
         m = int(k_2d.shape[0])
@@ -1087,66 +1675,262 @@ class QSAIndexer32BCache:
                 pos_stride=self.compress_ratio,
                 profile=self.profile,
             )
-        self._keys_u64[:, dst_start : dst_start + m, :] = packed
+        self._keys_u64[0:1, dst_start : dst_start + m, :] = packed
+
+    def _encode_and_write_slots(self, items: Sequence[tuple[int, int, mx.array]]) -> None:
+        """Encode and scatter `(slot_id, dst_start, k_2d)` entries in ONE batched GPU launch."""
+        if not items:
+            return
+        if self.b_slots == 1 and len(items) == 1 and items[0][0] == 0:
+            self._encode_and_write(items[0][1], items[0][2])
+            return
+        assert self.mode == "rb2_112_32b"
+        max_end = max(dst + int(k.shape[0]) for _, dst, k in items)
+        self._ensure_capacity(max_end)
+        assert self._keys_u64 is not None and self.mu_slots_mx is not None and self.r_mat_f16_mx is not None
+
+        counts = [int(k.shape[0]) for _, _, k in items]
+        uniform_m = counts[0] if len(set(counts)) == 1 else None
+        if uniform_m is not None:
+            slots = [s for s, _, _ in items]
+            dsts = [d for _, d, _ in items]
+            k_stack = mx.stack([k for _, _, k in items], axis=0)  # [S_act, m, 128]
+            slots_u32 = mx.array(slots, dtype=mx.uint32)
+            packed = encode_blocks_rb2_112_batched_gpu(
+                k_stack, self.mu_slots_mx, self.r_mat_f16_mx, slots_u32
+            )
+            if len(set(dsts)) == 1:
+                d0 = dsts[0]
+                if slots == list(range(self.b_slots)):
+                    self._keys_u64[:, d0 : d0 + uniform_m, :] = packed
+                elif len(slots) == 1:
+                    s0 = slots[0]
+                    self._keys_u64[s0 : s0 + 1, d0 : d0 + uniform_m, :] = packed
+                else:
+                    # MLX Metal GPU scatter supports uint32 (not uint64); zero-copy view preserves all 64 bits.
+                    slot_i32 = mx.array(slots, dtype=mx.int32)
+                    buf_u32 = self._keys_u64.view(mx.uint32)
+                    buf_u32[slot_i32, d0 : d0 + uniform_m, :] = packed.view(mx.uint32)
+                    self._keys_u64 = buf_u32.view(mx.uint64)
+            elif uniform_m == 1:
+                slot_i32 = mx.array(slots, dtype=mx.int32)
+                dst_i32 = mx.array(dsts, dtype=mx.int32)
+                buf_u32 = self._keys_u64.view(mx.uint32)
+                buf_u32[slot_i32, dst_i32] = packed[:, 0, :].view(mx.uint32)
+                self._keys_u64 = buf_u32.view(mx.uint64)
+            else:
+                slot_i32 = mx.array(slots, dtype=mx.int32)
+                cols = mx.array(dsts, dtype=mx.int32)[:, None] + mx.arange(uniform_m, dtype=mx.int32)[None, :]
+                buf_u32 = self._keys_u64.view(mx.uint32)
+                buf_u32[slot_i32[:, None], cols] = packed.view(mx.uint32)
+                self._keys_u64 = buf_u32.view(mx.uint64)
+            return
+
+        # Ragged multi-slot append: single flat GPU encode + single zero-copy uint32 view scatter
+        k_cat = mx.concatenate([k for _, _, k in items], axis=0)[None, :, :]  # [1, M_tot, 128]
+        blk_slots: list[int] = []
+        blk_cols: list[int] = []
+        for s, dst, k in items:
+            m = int(k.shape[0])
+            blk_slots.extend([s] * m)
+            blk_cols.extend(range(dst, dst + m))
+        blk_slots_u32 = mx.array(blk_slots, dtype=mx.uint32)
+        packed = encode_blocks_rb2_112_batched_gpu(
+            k_cat, self.mu_slots_mx, self.r_mat_f16_mx, blk_slots_u32
+        )
+        buf_u32 = self._keys_u64.view(mx.uint32)
+        buf_u32[
+            mx.array(blk_slots, dtype=mx.int32), mx.array(blk_cols, dtype=mx.int32)
+        ] = packed[0].view(mx.uint32)
+        self._keys_u64 = buf_u32.view(mx.uint64)
+
+    def _flush_calibration_slots(self, slot_ids: Sequence[int]) -> None:
+        encode_items: list[tuple[int, int, mx.array]] = []
+        for s in slot_ids:
+            if self.slot_calibrated[s] or self._slot_n_staged[s] == 0:
+                continue
+            bufs = self._slot_staging_k[s]
+            all_k = bufs[0] if len(bufs) == 1 else mx.concatenate(bufs, axis=0)
+            cal_n = min(int(all_k.shape[0]), self.cal_blocks)
+            q_cal = (
+                (self._staging_q[0] if len(self._staging_q) == 1 else mx.concatenate(self._staging_q, axis=0))
+                if (s == 0 and self._staging_q)
+                else None
+            )
+            self.calibrate_slot_from_prefill(s, all_k[:cal_n], q_prefill=q_cal)
+            self._slot_staging_k[s].clear()
+            if s == 0:
+                self._staging_q.clear()
+            self._slot_n_staged[s] = 0
+            self.slot_n_blocks[s] = 0
+            encode_items.append((s, 0, all_k))
+        if encode_items:
+            self._encode_and_write_slots(encode_items)
+            for s, dst, all_k in encode_items:
+                self.slot_n_blocks[s] = dst + int(all_k.shape[0])
 
     def _flush_calibration(self) -> None:
-        if self.calibrated or self._n_staged == 0:
-            return
-        all_k = self._staging_k[0] if len(self._staging_k) == 1 else mx.concatenate(self._staging_k, axis=0)
-        cal_n = min(int(all_k.shape[0]), self.cal_blocks)
-        q_cal = (
-            (self._staging_q[0] if len(self._staging_q) == 1 else mx.concatenate(self._staging_q, axis=0))
-            if self._staging_q
-            else None
-        )
-        self.calibrate_from_prefill(all_k[:cal_n], q_prefill=q_cal)
-        self._staging_k.clear()
-        self._staging_q.clear()
-        self._n_staged = 0
-        self.n_blocks = 0
-        self._encode_and_write(0, all_k)
-        self.n_blocks = int(all_k.shape[0])
+        self._flush_calibration_slots((0,))
 
-    def append_blocks(self, pooled_post_k: mx.array, *, q_prefill: mx.array | None = None) -> None:
-        """Encode and append `[M, 128]` pooled post-RoPE blocks entirely on GPU (zero CPU sync after init)."""
-        k_2d = pooled_post_k.reshape(-1, 128)
-        m = int(k_2d.shape[0])
-        if m == 0:
+    def append_slots_blocks(
+        self,
+        slot_blocks: Sequence[tuple[int, mx.array]],
+        *,
+        q_prefill: mx.array | None = None,
+    ) -> None:
+        """Encode and append pooled post-RoPE blocks across one or more slots in ONE batched GPU launch."""
+        if not slot_blocks:
             return
-        if not self.calibrated:
-            self._staging_k.append(k_2d)
-            if q_prefill is not None:
-                self._staging_q.append(q_prefill.reshape(-1, 128))
-            self._n_staged += m
-            self.n_blocks += m
-            if self._n_staged >= self.cal_blocks:
-                self._flush_calibration()
-            return
-        self._encode_and_write(self.n_blocks, k_2d)
-        self.n_blocks += m
+        seen: set[int] = set()
+        newly_ready: list[int] = []
+        encode_items: list[tuple[int, int, mx.array]] = []
+        for raw_s, pooled_post_k in slot_blocks:
+            s = self._validate_slot_id(raw_s)
+            if s in seen:
+                raise ValueError(f"Duplicate slot_id {s} in append_slots_blocks")
+            seen.add(s)
+            k_2d = pooled_post_k.reshape(-1, 128)
+            m = int(k_2d.shape[0])
+            if m == 0:
+                continue
+            if not self.slot_calibrated[s]:
+                self._slot_staging_k[s].append(k_2d)
+                if s == 0 and q_prefill is not None:
+                    self._staging_q.append(q_prefill.reshape(-1, 128))
+                self._slot_n_staged[s] += m
+                self.slot_n_blocks[s] += m
+                if self._slot_n_staged[s] >= self.cal_blocks:
+                    newly_ready.append(s)
+            else:
+                encode_items.append((s, self.slot_n_blocks[s], k_2d))
+
+        for s in newly_ready:
+            bufs = self._slot_staging_k[s]
+            all_k = bufs[0] if len(bufs) == 1 else mx.concatenate(bufs, axis=0)
+            cal_n = min(int(all_k.shape[0]), self.cal_blocks)
+            q_cal = (
+                (self._staging_q[0] if len(self._staging_q) == 1 else mx.concatenate(self._staging_q, axis=0))
+                if (s == 0 and self._staging_q)
+                else None
+            )
+            self.calibrate_slot_from_prefill(s, all_k[:cal_n], q_prefill=q_cal)
+            self._slot_staging_k[s].clear()
+            if s == 0:
+                self._staging_q.clear()
+            self._slot_n_staged[s] = 0
+            self.slot_n_blocks[s] = 0
+            encode_items.append((s, 0, all_k))
+
+        if encode_items:
+            self._encode_and_write_slots(encode_items)
+            for s, dst, k_2d in encode_items:
+                self.slot_n_blocks[s] = dst + int(k_2d.shape[0])
+
+    def append_blocks(
+        self,
+        pooled_post_k: mx.array,
+        *,
+        q_prefill: mx.array | None = None,
+        slot_id: int = 0,
+    ) -> None:
+        """Encode and append `[M, 128]` pooled post-RoPE blocks to `slot_id` (default 0)."""
+        self.append_slots_blocks(((slot_id, pooled_post_k),), q_prefill=q_prefill)
+
+    def score_slots(
+        self,
+        iq_4d: mx.array,
+        complete_b_t: mx.array,
+        *,
+        slot_ids: Sequence[int] | None = None,
+        out_len: int | None = None,
+    ) -> mx.array:
+        """Score `[B_act, T, out_len]` blocks across `slot_ids` in ONE batched Metal launch (`grid.z = B_act`)."""
+        if iq_4d.ndim != 4 or int(iq_4d.shape[2]) != 4 or int(iq_4d.shape[3]) != 128:
+            raise ValueError(f"iq_4d must have shape [B_act, T, 4, 128], got {iq_4d.shape}")
+        b_act, t_len = int(iq_4d.shape[0]), int(iq_4d.shape[1])
+        comp = complete_b_t[None, :] if complete_b_t.ndim == 1 else complete_b_t
+        if comp.shape != (b_act, t_len):
+            raise ValueError(f"complete_b_t shape {comp.shape} != {(b_act, t_len)}")
+        slots = self._validate_slot_ids(slot_ids, expected_len=b_act)
+
+        if self.b_slots == 1 and slots == (0,) and self.mode == "composed_jensen_32b":
+            return self.score_blocks(iq_4d, comp[0])
+
+        uncal = [s for s in slots if not self.slot_calibrated[s]]
+        if uncal:
+            for s in uncal:
+                if self._slot_n_staged[s] == 0:
+                    raise RuntimeError(f"QSAIndexer32BCache slot {s} must receive blocks before scoring.")
+            self._flush_calibration_slots(uncal)
+
+        max_slot_blk = max(self.slot_n_blocks[s] for s in slots)
+        if self._keys_u64 is None or any(self.slot_n_blocks[s] == 0 for s in slots):
+            raise RuntimeError("QSAIndexer32BCache slots must receive blocks before scoring.")
+        assert self.mu_slots_mx is not None and self.r_mat_f16_mx is not None
+
+        eff_len = max_slot_blk if out_len is None else min(int(out_len), self.capacity)
+        if eff_len <= 0:
+            raise RuntimeError("QSAIndexer32BCache out_len must be positive.")
+
+        slots_u32 = mx.array(slots, dtype=mx.uint32)
+        if not (mx.default_device() == mx.gpu and mx.metal.is_available()):
+            return _score_rb2_112_batched_cpu(
+                iq_4d,
+                self.mu_slots_mx,
+                self.r_mat_f16_mx,
+                self._keys_u64,
+                comp,
+                slots_u32,
+                jensen_beta=self.jensen_beta,
+                out_len=eff_len,
+            )
+        kt = 2 if eff_len <= 8192 else 4
+        return indexer_rb2_112_batched_single_launch_metal(
+            iq_4d,
+            self.mu_slots_mx,
+            self.r_mat_f16_mx,
+            self._keys_u64,
+            comp,
+            slots_u32,
+            jensen_beta=self.jensen_beta,
+            out_len=eff_len,
+            k_tile=kt,
+        )
 
     def score_blocks(self, iq_4d: mx.array, complete_per_t: mx.array) -> mx.array:
-        """Score all `[1, T, n_blocks]` blocks in ONE Metal launch (`iq_4d`: `[1, T, 4, 128]`)."""
-        if not self.calibrated:
-            if self._n_staged > 0:
-                self._flush_calibration()
+        """Score all `[1, T, n_blocks]` blocks of slot 0 in ONE Metal launch (`iq_4d`: `[1, T, 4, 128]`)."""
+        if not self.slot_calibrated[0]:
+            if self._slot_n_staged[0] > 0:
+                self._flush_calibration_slots((0,))
             else:
                 raise RuntimeError("QSAIndexer32BCache must receive blocks before scoring.")
-        if self._keys_u64 is None or self.n_blocks == 0:
+        if self._keys_u64 is None or self.slot_n_blocks[0] == 0:
             raise RuntimeError("QSAIndexer32BCache must receive blocks before scoring.")
         assert self.mu_mx is not None and self.r_mat_f16_mx is not None
         t_len = int(complete_per_t.shape[0])
+        if self.mode == "rb2_112_32b" and not (mx.default_device() == mx.gpu and mx.metal.is_available()):
+            assert self.mu_slots_mx is not None
+            return _score_rb2_112_batched_cpu(
+                iq_4d,
+                self.mu_slots_mx,
+                self.r_mat_f16_mx,
+                self._keys_u64,
+                complete_per_t[None, :],
+                mx.zeros((1,), dtype=mx.uint32),
+                jensen_beta=self.jensen_beta,
+                out_len=self.slot_n_blocks[0],
+            )
         q_2d = mx.contiguous(iq_4d).reshape(t_len * 4, 128)
-        kt = 2 if self.n_blocks <= 8192 else 4
+        kt = 2 if self.slot_n_blocks[0] <= 8192 else 4
         if self.mode == "rb2_112_32b":
             return indexer_rb2_112_single_launch_metal(
                 q_2d,
                 self.mu_mx,
                 self.r_mat_f16_mx,
-                self._keys_u64,
+                self._keys_u64[0:1] if self.b_slots > 1 else self._keys_u64,
                 complete_per_t,
                 jensen_beta=self.jensen_beta,
-                out_len=self.n_blocks,
+                out_len=self.slot_n_blocks[0],
                 k_tile=kt,
             )
         assert self.c_pre_mx is not None and self.e0_mx is not None and self.s_head_mx is not None
@@ -1160,31 +1944,62 @@ class QSAIndexer32BCache:
             self._keys_u64,
             complete_per_t,
             jensen_beta=self.jensen_beta,
-            out_len=self.n_blocks,
+            out_len=self.slot_n_blocks[0],
             pos_stride=self.compress_ratio,
             k_tile=kt,
             profile=self.profile,
         )
 
-    def rewind_to(self, new_n_blocks: int) -> None:
-        if new_n_blocks < 0 or new_n_blocks > self.n_blocks:
-            raise ValueError(f"Invalid rewind_to({new_n_blocks}) for n_blocks={self.n_blocks}")
+    def rewind_slot(self, slot_id: int, new_n_blocks: int) -> None:
+        """Roll back `slot_id` to `new_n_blocks` without touching peer slots."""
+        s = self._validate_slot_id(slot_id)
+        cur = self.slot_n_blocks[s]
+        if new_n_blocks < 0 or new_n_blocks > cur:
+            raise ValueError(f"Invalid rewind_slot({s}, {new_n_blocks}) for n_blocks={cur}")
         target = int(new_n_blocks)
-        if not self.calibrated:
+        if not self.slot_calibrated[s]:
             if target == 0:
-                self._staging_k.clear()
-                self._staging_q.clear()
-            elif target < self._n_staged:
-                all_k = self._staging_k[0] if len(self._staging_k) == 1 else mx.concatenate(self._staging_k, axis=0)
-                self._staging_k = [all_k[:target]]
-            self._n_staged = target
-        self.n_blocks = target
+                self._slot_staging_k[s].clear()
+                if s == 0:
+                    self._staging_q.clear()
+            elif target < self._slot_n_staged[s]:
+                bufs = self._slot_staging_k[s]
+                all_k = bufs[0] if len(bufs) == 1 else mx.concatenate(bufs, axis=0)
+                bufs[:] = [all_k[:target]]
+            self._slot_n_staged[s] = target
+        self.slot_n_blocks[s] = target
 
-    def snapshot(self, n_blocks: int | None = None) -> QSAIndexer32BSnapshot:
-        nb = self.n_blocks if n_blocks is None else int(n_blocks)
-        if nb < 0 or nb > self.n_blocks:
-            raise ValueError(f"Invalid snapshot n_blocks={nb} for live n_blocks={self.n_blocks}")
-        if self.calibrated and self._keys_u64 is not None:
+    def rewind_to(self, new_n_blocks: int, *, slot_id: int = 0) -> None:
+        self.rewind_slot(slot_id, new_n_blocks)
+
+    def reset_slots(self, slot_ids: Sequence[int]) -> None:
+        """Reset chosen slots independently without disturbing peer slots or shared `R_haar`."""
+        slots = self._validate_slot_ids(slot_ids)
+        for s in slots:
+            self.slot_n_blocks[s] = 0
+            self.slot_calibrated[s] = False
+            self._slot_staging_k[s].clear()
+            self._slot_n_staged[s] = 0
+            if s == 0:
+                self._staging_q.clear()
+                if self.b_slots == 1:
+                    self.mu_mx = None
+                    self.c_pre_mx = None
+                    self.e0_mx = None
+                    self.s_head_mx = None
+                    if self.mode == "composed_jensen_32b":
+                        self.r_mat_f16_mx = None
+                        self.mu_slots_mx = None
+
+    def snapshot_slot(self, slot_id: int, n_blocks: int | None = None) -> QSAIndexer32BSnapshot:
+        """Capture a detached single-slot snapshot (`0.0` drift on restore to any slot)."""
+        s = self._validate_slot_id(slot_id)
+        live = self.slot_n_blocks[s]
+        nb = live if n_blocks is None else int(n_blocks)
+        if nb < 0 or nb > live:
+            raise ValueError(f"Invalid snapshot n_blocks={nb} for slot {s} live n_blocks={live}")
+        if self.slot_calibrated[s] and self._keys_u64 is not None:
+            mu_s = self.slot_mu(s)
             return QSAIndexer32BSnapshot(
                 mode=self.mode,
                 compress_ratio=self.compress_ratio,
@@ -1194,16 +2009,17 @@ class QSAIndexer32BCache:
                 seed=self.seed,
                 n_blocks=nb,
                 calibrated=True,
-                keys_u64=_detach_copy(self._keys_u64[:, :nb, :]),
-                mu_mx=_detach_copy(self.mu_mx) if self.mu_mx is not None else None,
+                keys_u64=_detach_copy(self._keys_u64[s : s + 1, :nb, :]),
+                mu_mx=_detach_copy(mu_s) if mu_s is not None else None,
                 r_mat_f16_mx=_detach_copy(self.r_mat_f16_mx) if self.r_mat_f16_mx is not None else None,
-                c_pre_mx=_detach_copy(self.c_pre_mx) if self.c_pre_mx is not None else None,
-                e0_mx=_detach_copy(self.e0_mx) if self.e0_mx is not None else None,
-                s_head_mx=_detach_copy(self.s_head_mx) if self.s_head_mx is not None else None,
+                c_pre_mx=_detach_copy(self.c_pre_mx) if (s == 0 and self.c_pre_mx is not None) else None,
+                e0_mx=_detach_copy(self.e0_mx) if (s == 0 and self.e0_mx is not None) else None,
+                s_head_mx=_detach_copy(self.s_head_mx) if (s == 0 and self.s_head_mx is not None) else None,
             )
         staged = None
-        if nb > 0 and self._staging_k:
-            all_k = self._staging_k[0] if len(self._staging_k) == 1 else mx.concatenate(self._staging_k, axis=0)
+        if nb > 0 and self._slot_staging_k[s]:
+            bufs = self._slot_staging_k[s]
+            all_k = bufs[0] if len(bufs) == 1 else mx.concatenate(bufs, axis=0)
             staged = _detach_copy(all_k[:nb])
         return QSAIndexer32BSnapshot(
             mode=self.mode,
@@ -1217,53 +2033,83 @@ class QSAIndexer32BCache:
             staged_k=staged,
         )
 
-    def restore(self, snap: QSAIndexer32BSnapshot) -> None:
+    def snapshot(self, n_blocks: int | None = None) -> QSAIndexer32BSnapshot:
+        return self.snapshot_slot(0, n_blocks=n_blocks)
+
+    def restore_slot(self, slot_id: int, snap: QSAIndexer32BSnapshot) -> None:
+        """Restore a detached `QSAIndexer32BSnapshot` into `slot_id` without touching peers."""
+        s = self._validate_slot_id(slot_id)
         if not isinstance(snap, QSAIndexer32BSnapshot):
             raise TypeError("snap must be a QSAIndexer32BSnapshot")
         if snap.mode != self.mode or snap.compress_ratio != self.compress_ratio:
             raise ValueError("QSAIndexer32BSnapshot mode/compress_ratio mismatch")
-        self.jensen_beta = float(snap.jensen_beta)
-        self.axis_mode = snap.axis_mode
-        self.cal_blocks = int(snap.cal_blocks)
-        self.seed = int(snap.seed)
-        self._staging_k.clear()
-        self._staging_q.clear()
-        self._n_staged = 0
-        self.n_blocks = int(snap.n_blocks)
-        self.calibrated = bool(snap.calibrated)
+        if self.b_slots > 1 and snap.calibrated and int(snap.seed) != self.seed:
+            raise ValueError(
+                f"Cannot restore snapshot with seed={snap.seed} into multi-slot cache with seed={self.seed}"
+            )
+        if self.b_slots == 1:
+            self.jensen_beta = float(snap.jensen_beta)
+            self.axis_mode = snap.axis_mode
+            self.cal_blocks = int(snap.cal_blocks)
+            self.seed = int(snap.seed)
+
+        self._slot_staging_k[s].clear()
+        if s == 0:
+            self._staging_q.clear()
+        self._slot_n_staged[s] = 0
+        self.slot_n_blocks[s] = 0
+        self.slot_calibrated[s] = bool(snap.calibrated)
+
         if snap.calibrated:
-            self.mu_mx = _detach_copy(snap.mu_mx) if snap.mu_mx is not None else None
-            self.r_mat_f16_mx = _detach_copy(snap.r_mat_f16_mx) if snap.r_mat_f16_mx is not None else None
-            self.c_pre_mx = _detach_copy(snap.c_pre_mx) if snap.c_pre_mx is not None else None
-            self.e0_mx = _detach_copy(snap.e0_mx) if snap.e0_mx is not None else None
-            self.s_head_mx = _detach_copy(snap.s_head_mx) if snap.s_head_mx is not None else None
+            if self.mode == "rb2_112_32b":
+                if self.b_slots == 1 and snap.r_mat_f16_mx is not None:
+                    self.r_mat_f16_mx = _detach_copy(snap.r_mat_f16_mx)
+                self._ensure_shared_r_and_mu_bank()
+                assert self.mu_slots_mx is not None
+                if snap.mu_mx is not None:
+                    self.mu_slots_mx[s] = _detach_copy(snap.mu_mx).astype(mx.float32)  # guard: allow-fp32
+                    if s == 0:
+                        self.mu_mx = self.mu_slots_mx[0]
+            else:
+                self.mu_mx = _detach_copy(snap.mu_mx) if snap.mu_mx is not None else None
+                self.mu_slots_mx = self.mu_mx[None, :] if self.mu_mx is not None else None
+                self.r_mat_f16_mx = _detach_copy(snap.r_mat_f16_mx) if snap.r_mat_f16_mx is not None else None
+                self.c_pre_mx = _detach_copy(snap.c_pre_mx) if snap.c_pre_mx is not None else None
+                self.e0_mx = _detach_copy(snap.e0_mx) if snap.e0_mx is not None else None
+                self.s_head_mx = _detach_copy(snap.s_head_mx) if snap.s_head_mx is not None else None
+
             if snap.n_blocks > 0:
                 assert snap.keys_u64 is not None
-                self.n_blocks = 0
                 self._ensure_capacity(snap.n_blocks)
                 assert self._keys_u64 is not None
-                self._keys_u64[:, : snap.n_blocks, :] = snap.keys_u64
-                self.n_blocks = int(snap.n_blocks)
-            else:
+                self._keys_u64[s : s + 1, : snap.n_blocks, :] = snap.keys_u64
+                self.slot_n_blocks[s] = int(snap.n_blocks)
+            elif self.b_slots == 1:
                 self._keys_u64 = None
                 self.capacity = 0
         else:
-            self._keys_u64 = None
-            self.capacity = 0
-            self.mu_mx = None
-            self.r_mat_f16_mx = None
-            self.c_pre_mx = None
-            self.e0_mx = None
-            self.s_head_mx = None
+            if self.b_slots == 1:
+                self._keys_u64 = None
+                self.capacity = 0
+                self.mu_mx = None
+                self.mu_slots_mx = None
+                self.r_mat_f16_mx = None
+                self.c_pre_mx = None
+                self.e0_mx = None
+                self.s_head_mx = None
             if snap.staged_k is not None and snap.n_blocks > 0:
-                self._staging_k = [_detach_copy(snap.staged_k)]
-                self._n_staged = int(snap.n_blocks)
+                self._slot_staging_k[s].append(_detach_copy(snap.staged_k))
+                self._slot_n_staged[s] = int(snap.n_blocks)
+                self.slot_n_blocks[s] = int(snap.n_blocks)
+
+    def restore(self, snap: QSAIndexer32BSnapshot) -> None:
+        self.restore_slot(0, snap)
 
     def arrays(self) -> list[mx.array]:
         out: list[mx.array] = []
         for arr in (
             self._keys_u64,
-            self.mu_mx,
+            self.mu_slots_mx if self.mu_slots_mx is not None else self.mu_mx,
             self.r_mat_f16_mx,
             self.c_pre_mx,
             self.e0_mx,
@@ -1271,10 +2117,15 @@ class QSAIndexer32BCache:
         ):
             if arr is not None:
                 out.append(arr)
-        out.extend(self._staging_k)
+        for bufs in self._slot_staging_k:
+            out.extend(bufs)
         return out
 
     def active_nbytes(self) -> int:
-        if self.calibrated:
-            return int(self.n_blocks * 32)
-        return sum(int(k.nbytes) for k in self._staging_k)
+        total = 0
+        for s in range(self.b_slots):
+            if self.slot_calibrated[s]:
+                total += int(self.slot_n_blocks[s] * 32)
+            else:
+                total += sum(int(k.nbytes) for k in self._slot_staging_k[s])
+        return total

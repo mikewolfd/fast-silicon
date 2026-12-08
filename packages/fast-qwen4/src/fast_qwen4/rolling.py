@@ -836,12 +836,31 @@ class FastQwen4RollingEngine:
         )
         model = self.engine.model
         eff_b_slots = min(self.b_slots, n_docs)
-        cache = model.make_rolling_cache(
-            pass_capacity,
-            eff_b_slots,
-            gdn_state_mode=self.gdn_state_mode,
-            kv_mode=self.engine.kv_mode,
+        eng_idx_mode = getattr(self.engine, "indexer_mode", "bf16")
+        eff_idx_mode = (
+            eng_idx_mode
+            if (
+                eng_idx_mode == "rb2_112_32b"
+                or (eng_idx_mode == "composed_jensen_32b" and eff_b_slots == 1)
+            )
+            else "bf16"
         )
+        if eff_idx_mode == "bf16":
+            cache = model.make_rolling_cache(
+                pass_capacity,
+                eff_b_slots,
+                gdn_state_mode=self.gdn_state_mode,
+                kv_mode=self.engine.kv_mode,
+            )
+        else:
+            cache = model.make_rolling_cache(
+                pass_capacity,
+                eff_b_slots,
+                gdn_state_mode=self.gdn_state_mode,
+                kv_mode=self.engine.kv_mode,
+                indexer_mode=eff_idx_mode,
+                indexer_jensen_beta=getattr(self.engine, "indexer_jensen_beta", None),
+            )
         base_order = compute_rolling_doc_order(
             prompt_ids_list, b_slots=eff_b_slots, sort_by_length=True
         )

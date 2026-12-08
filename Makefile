@@ -84,6 +84,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_moe_qmv_and_mixed_prefill_cpu.py \
 		packages/fast-shared/tests/test_kv_decode_metal_and_window.py \
 		packages/fast-shared/tests/test_kv_b_gt_8_cpu.py \
+		packages/fast-shared/tests/test_qsa_indexer_32b_batched_cpu.py \
 		packages/fast-shared/tests/test_wave2_steals_cpu.py \
 		packages/fast-decision-models/tests/test_decision_models_cpu.py \
 		packages/fast-decision-models/tests/test_genrm_scorer_cpu.py \
@@ -115,6 +116,7 @@ test-cpu: hw-check
 		packages/fast-qwen4/tests/test_fast_qwen4_steals_cpu.py \
 		packages/fast-qwen4/tests/test_vision_vlm_cpu.py \
 		packages/fast-qwen4/tests/test_fast_qwen4_l5_direct_load_cpu.py \
+		packages/fast-qwen4/tests/test_b_gt_8_qsa_router_floor_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_adaptive_res_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_deskew_alignment_cpu.py \

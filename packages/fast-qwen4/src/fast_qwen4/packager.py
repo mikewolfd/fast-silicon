@@ -51,20 +51,18 @@ DEFAULT_TARGET_AVG_BITS: float = 3.25
 DEFAULT_GROUP_SIZE: int = 64
 DEFAULT_MAX_SHARD_BYTES: int = 4 * 1024 * 1024 * 1024
 DEFAULT_FACTUAL_FLOOR_LAYERS: tuple[int, ...] = (24, 25)
+DEFAULT_PI_GAMMA: float = 0.5
 DEFAULT_RTAQ_RESERVE_FRAC: float = 0.02
 
 DEFAULT_MULTIDOMAIN_CALIBRATION_PROMPTS: tuple[str, ...] = (
-    # Math / CoT with explicit <think>...</think> boundary for RTAQ reserve
+    # Domain 1: Math / CoT with explicit <think>...</think> boundary for RTAQ reserve
     "<|im_start|>user\nSolve step by step: Find all real x such that x^2 - 7x + 12 = 0.\n<|im_end|>\n"
     "<|im_start|>assistant\n<think>\nFactor as (x - 3)(x - 4) = 0, yielding x = 3 or x = 4.\n"
     "</think>\nFinal Answer: \\boxed{3, 4}<|im_end|>",
     "<|im_start|>user\nSolve step by step: Compute the remainder when 3^12 is divided by 7.\n<|im_end|>\n"
     "<|im_start|>assistant\n<think>\nBy Fermat's Little Theorem, 3^6 = 1 (mod 7), so 3^12 = (3^6)^2 = 1 (mod 7).\n"
     "</think>\nFinal Answer: \\boxed{1}<|im_end|>",
-    "<|im_start|>user\nSolve step by step: A right triangle has legs 8 and 15. Find its perimeter.\n<|im_end|>\n"
-    "<|im_start|>assistant\n<think>\nHypotenuse = sqrt(64 + 225) = sqrt(289) = 17. Perimeter = 8 + 15 + 17 = 40.\n"
-    "</think>\nFinal Answer: \\boxed{40}<|im_end|>",
-    # Systems / Python coding
+    # Domain 2: Systems / Python coding
     "<|im_start|>user\nWrite a Python function merge_intervals(intervals) in O(n log n) time.\n<|im_end|>\n"
     "<|im_start|>assistant\n<think>\nSort intervals by start time, then scan linearly merging overlaps.\n"
     "</think>\n```python\ndef merge_intervals(intervals):\n"
@@ -72,17 +70,25 @@ DEFAULT_MULTIDOMAIN_CALIBRATION_PROMPTS: tuple[str, ...] = (
     "    intervals = sorted(intervals)\n    out = [list(intervals[0])]\n"
     "    for s, e in intervals[1:]:\n        if s <= out[-1][1]:\n            out[-1][1] = max(out[-1][1], e)\n"
     "        else:\n            out.append([s, e])\n    return out\n```<|im_end|>",
-    # Structured JSON extraction
+    # Domain 3: Structured JSON extraction & tool-call formatting
     "<|im_start|>user\nExtract JSON {\"vendor\": str, \"invoice\": str, \"total\": float} from: "
     "\"Invoice #8841 from Northstar Cloud LLC, Total: $1,420.50.\"\n<|im_end|>\n"
     "<|im_start|>assistant\n<think>\nIdentify vendor Northstar Cloud LLC, invoice 8841, total 1420.50.\n"
     "</think>\n{\"vendor\": \"Northstar Cloud LLC\", \"invoice\": \"8841\", \"total\": 1420.5}<|im_end|>",
-    # Factual / architecture recall
+    # Domain 4: Factual / technical architecture recall
     "<|im_start|>user\nExplain the difference between linear Gated DeltaNet layers and sparse full attention layers.\n<|im_end|>\n"
     "<|im_start|>assistant\n<think>\nLinear GDN maintains a fixed-size recurrent state matrix per head with O(1) decode cost, "
     "while sparse attention indexes historical KV blocks for exact long-range retrieval.\n"
     "</think>\nGated DeltaNet layers maintain a constant-size recurrent state for O(1) per-token memory bandwidth, "
     "whereas sparse attention layers retrieve exact KV cache blocks for long-context recall.<|im_end|>",
+    # Domain 5: Associative long-context retrieval & tool-use / document reasoning
+    "<|im_start|>user\nNotes: Clara works near the Danube Bridge in Budapest; Owen manages the warehouse in Porto; "
+    "Priya audited the ledger in Osaka. Which person has visited Hungary?\n<|im_end|>\n"
+    "<|im_start|>assistant\n<think>\nBudapest is the capital of Hungary, and Clara works near the Danube Bridge in Budapest.\n"
+    "</think>\nClara has visited Hungary because she works in Budapest.<|im_end|>",
+    "<|im_start|>user\nCall the weather API for Seattle on 2026-06-15 using Celsius units.\n<|im_end|>\n"
+    "<|im_start|>assistant\n<think>\nSelect get_weather with city='Seattle', date='2026-06-15', unit='celsius'.\n"
+    "</think>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Seattle\", \"date\": \"2026-06-15\", \"unit\": \"celsius\"}}\n</tool_call><|im_end|>",
 )
 
 _LAYER_KEY_RE = re.compile(r"^(?P<prefix>(?:language_model\.)?(?:model\.)?)layers\.(?P<layer>\d+)\.(?P<field>.+)$")
@@ -1399,12 +1405,12 @@ def pack_mixed_bit_checkpoint(
     target_avg_bits: float = DEFAULT_TARGET_AVG_BITS,
     calibration_path: str | Path | None = None,
     calibration: MixedBitCalibration | Mapping[str, Any] | None = None,
-    run_calibration: bool = False,
+    run_calibration: bool | None = None,
     calibration_prompts: Sequence[str] | None = None,
     n_hot_per_layer: Sequence[int] | None = None,
     permutations: Sequence[Sequence[int]] | np.ndarray | None = None,
     budget_regime: str = "storage",
-    pi_gamma: float = 1.0,
+    pi_gamma: float = DEFAULT_PI_GAMMA,
     impute_unvisited: str = "median",
     force_full_layers: Sequence[int] | None = None,
     rtaq_reserve_frac: float = DEFAULT_RTAQ_RESERVE_FRAC,
@@ -1479,7 +1485,12 @@ def pack_mixed_bit_checkpoint(
                 source=f"{cal.source}+shard_distortion",
                 metadata=cal.metadata,
             )
-    elif run_calibration:
+    elif run_calibration is True or (
+        run_calibration is None
+        and n_hot_per_layer is None
+        and (sdir / "tiktoken.model").is_file()
+        and (sdir / "tokenizer_config.json").is_file()
+    ):
         cal = calibrate_qwen4_mixed_bit(
             sdir,
             prompts=calibration_prompts,
@@ -1743,6 +1754,7 @@ __all__ = [
     "DEFAULT_GROUP_SIZE",
     "DEFAULT_MAX_SHARD_BYTES",
     "DEFAULT_MULTIDOMAIN_CALIBRATION_PROMPTS",
+    "DEFAULT_PI_GAMMA",
     "DEFAULT_RTAQ_RESERVE_FRAC",
     "DEFAULT_TARGET_AVG_BITS",
     "MixedBitCalibration",

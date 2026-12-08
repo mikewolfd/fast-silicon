@@ -66,7 +66,12 @@ def _add_common_model_args(parser: argparse.ArgumentParser) -> None:
         "--indexer-mode",
         choices=("bf16", "rb2_112_32b", "composed_jensen_32b"),
         default="bf16",
-        help="QSA Lightning Indexer cache mode at B=1: bf16 (default), rb2_112_32b (8x smaller, 100%% ret), or composed_jensen_32b",
+        help="QSA Lightning Indexer cache mode: bf16 (default), rb2_112_32b (8x smaller, B>=1, 100%% ret), or composed_jensen_32b (B=1)",
+    )
+    parser.add_argument(
+        "--fp32-router",
+        action="store_true",
+        help="Use fused FP32 MoE router logits, softmax, top-k, and combine across all B>=1 to eliminate BF16 tie flips",
     )
 
 
@@ -240,6 +245,8 @@ def _make_engine(args: argparse.Namespace, *, profile: str):
     indexer_mode = getattr(args, "indexer_mode", "bf16")
     if indexer_mode != "bf16":
         kwargs["indexer_mode"] = indexer_mode
+    if bool(getattr(args, "fp32_router", False)):
+        kwargs["fp32_router"] = True
     return FastQwen4Engine(**kwargs)
 
 
@@ -649,6 +656,10 @@ def _cmd_pack_mixed(
             )
         if args.calibration is not None and args.calibrate:
             raise ValueError("Pass either --calibration FILE or --calibrate, not both")
+        if args.calibrate and args.no_calibrate:
+            raise ValueError("Pass either --calibrate or --no-calibrate, not both")
+        if args.calibration is not None and args.no_calibrate:
+            raise ValueError("Cannot combine --calibration FILE with --no-calibrate")
         force_full = _parse_force_full_layers(args.force_full_layers)
         if args.model is not None and (Path(args.model).expanduser() / "config.json").is_file():
             source_dir = Path(args.model).expanduser().resolve()
@@ -662,12 +673,17 @@ def _cmd_pack_mixed(
 
     from .packager import pack_mixed_bit_checkpoint
 
+    eff_run_cal = (
+        False
+        if (args.calibration is not None or args.no_calibrate)
+        else True
+    )
     report = pack_mixed_bit_checkpoint(
         source_dir,
         args.output,
         target_avg_bits=float(args.target_bits),
         calibration_path=args.calibration,
-        run_calibration=bool(args.calibrate),
+        run_calibration=eff_run_cal,
         budget_regime=args.budget_regime,
         pi_gamma=float(args.pi_gamma),
         impute_unvisited=args.impute_unvisited,
@@ -806,7 +822,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_pm.add_argument(
         "--calibrate",
         action="store_true",
-        help="Run built-in multi-domain Zipf traffic + </think> RTAQ + shard distortion calibration before packing",
+        help="Explicitly run built-in 5-domain Zipf traffic + </think> RTAQ + shard distortion calibration (default when --calibration is omitted)",
+    )
+    p_pm.add_argument(
+        "--no-calibrate",
+        action="store_true",
+        help="Skip default 5-domain calibration and use shard-distortion-only decode_read allocation",
     )
     p_pm.add_argument(
         "--budget-regime",
@@ -817,8 +838,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pm.add_argument(
         "--pi-gamma",
         type=float,
-        default=1.0,
-        help="Zipf routing frequency exponent (1.0=pure Zipf KKT, 0.5=dampened ProQuant/NatScale)",
+        default=0.5,
+        help="Zipf routing frequency exponent (default: 0.5 dampened ProQuant/NatScale; 1.0=pure Zipf KKT)",
     )
     p_pm.add_argument(
         "--impute-unvisited",
