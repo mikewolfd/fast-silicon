@@ -884,8 +884,15 @@ def _run_cat1_worker(
     coarse_max_tokens: int | None = None
     if pkg_name == "fast-bge-small":
         from fast_bge_small.engine import FastBgeSmall
+        from fast_bge_small.paths import ensure_prebuilt_artifacts, resolve_paths
 
         eff_mode = mode or "hetero"
+        _bp = resolve_paths(home)
+        if not _bp.weights_npz.exists() or not _bp.tokenizer_json.exists() or (eff_mode != "gpu" and not _bp.ane_models_dir.exists()):
+            try:
+                ensure_prebuilt_artifacts(home, include_ane=(eff_mode != "gpu"), local_files_only=True)
+            except Exception:
+                pass
         eng = FastBgeSmall(home=home, default_mode=eff_mode, warmup=True)
         mrl_dims: tuple[int | str, ...] = (128, 256, "max")
         int8_mode = "sym_int8"
@@ -901,8 +908,15 @@ def _run_cat1_worker(
         _enc_ctx = None
     elif pkg_name == "fast-embeddinggemma-2":
         from fast_embeddinggemma_2.engine import FastEmbeddingGemma2
+        from fast_embeddinggemma_2.paths import ensure_prebuilt_artifacts, resolve_paths
 
         eff_mode = mode or "hetero"
+        _ep = resolve_paths(home)
+        if not _ep.weights_npz.exists() or not _ep.tokenizer_json.exists() or (eff_mode != "gpu" and not _ep.ane_models_dir.exists()):
+            try:
+                ensure_prebuilt_artifacts(home, include_ane=(eff_mode != "gpu"), local_files_only=True)
+            except Exception:
+                pass
         eng = FastEmbeddingGemma2(home=home, default_mode=eff_mode, warmup=True)
         mrl_dims = (128, 256, 512, "max")
         int8_mode = "sym_int8"
@@ -924,8 +938,15 @@ def _run_cat1_worker(
         _enc_ctx = None
     elif pkg_name == "fast-pplx":
         from fast_pplx.engine import FastPplx
+        from fast_pplx.paths import ensure_prebuilt_artifacts, resolve_paths
 
         eff_mode = mode or "hetero2"
+        _pp = resolve_paths(home)
+        if not _pp.weights_npz.exists() or not _pp.tokenizer_json.exists() or (eff_mode != "gpu" and not (_pp.ane_models_dir / "manifest.json").is_file()):
+            try:
+                ensure_prebuilt_artifacts(home, include_ane=(eff_mode != "gpu"), local_files_only=True)
+            except Exception:
+                pass
         eng = FastPplx(home=home, mode=eff_mode, ane_profile=extra.ane_profile, local_files_only=True)
         mrl_dims = (128, 256, 512, "max")
         int8_mode = "native_tanh_int8"

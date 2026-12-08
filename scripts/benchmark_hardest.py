@@ -457,8 +457,8 @@ def render_scorecard_markdown(payload: Mapping[str, Any]) -> str:
     tot_wall = float(payload.get("total_wall_sec") or 0.0)
     lines.append(f"# Fast-Silicon Hardest Gauntlet (`{prof}` · manifest `{sha}` · {tot_wall:.1f}s total)")
     lines.append("")
-    lines.append("| Package | Cat | Benchmark | N | Score | EOT/s | Wall | Peak GB | Verdict |")
-    lines.append("| :--- | :---: | :--- | ---: | ---: | ---: | ---: | ---: | :---: |")
+    lines.append("| Package | Cat | Benchmark | N | Score | Items/min | EOT/s | Wall | Peak GB | Verdict |")
+    lines.append("| :--- | :---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |")
     for r in payload.get("results", ()):
         pkg = r.get("package", "?")
         cat = r.get("category", "-")
@@ -472,11 +472,15 @@ def render_scorecard_markdown(payload: Mapping[str, Any]) -> str:
         eot_s = f"{float(eot):.2f}" if isinstance(eot, (int, float)) else "-"
         wl = r.get("wall_sec")
         wl_s = f"{float(wl):.1f}s" if isinstance(wl, (int, float)) else "-"
+        if isinstance(n_it, int) and isinstance(wl, (int, float)) and float(wl) > 0:
+            ipm_s = f"{(n_it * 60.0 / float(wl)):.1f}"
+        else:
+            ipm_s = "-"
         mem4 = r.get("memory_4bucket_gb") or {}
         pk = mem4.get("peak_combined_with_model_mapped_gb") or mem4.get("combined_with_model_mapped_gb") or mem4.get("mlx_peak_gb")
         pk_s = f"{float(pk):.2f}" if isinstance(pk, (int, float)) else "-"
         vd = r.get("gate_verdict") or str(r.get("status", "?")).upper()
-        lines.append(f"| `{pkg}` | {cat} | {bench} | {n_it} | {sc_s} | {eot_s} | {wl_s} | {pk_s} | `{vd}` |")
+        lines.append(f"| `{pkg}` | {cat} | {bench} | {n_it} | {sc_s} | {ipm_s} | {eot_s} | {wl_s} | {pk_s} | `{vd}` |")
 
     extras = payload.get("extra_suites") or []
     if extras:
@@ -813,6 +817,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             sc = r.get("objective_score_e2e")
             sc_s = f"{float(sc):.4f}" if isinstance(sc, (int, float)) else "-"
             wl = float(r.get("wall_sec") or 0.0)
+            n_it = r.get("n_items")
+            ipm_s = f" ({n_it * 60.0 / wl:.1f} items/m)" if isinstance(n_it, int) and wl > 0 else ""
             vd = r.get("gate_verdict") or str(r.get("status", "?")).upper()
             delta_s = ""
             b_rec = baseline_by_key.get(_record_key(r))
@@ -820,7 +826,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dsc = float(sc) - float(b_rec.get("objective_score_e2e") or 0.0)
                 delta_s = f" (delta={dsc:+.4f})"
             print(
-                f"  -> {r.get('package')} [Cat{r.get('category')}] score={sc_s}{delta_s} wall={wl:.1f}s verdict={vd}",
+                f"  -> {r.get('package')} [Cat{r.get('category')}] N={n_it} score={sc_s}{delta_s} wall={wl:.1f}s{ipm_s} verdict={vd}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -916,7 +922,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         },
         "quiescence_warnings_start": quiescence,
         "quiescence_warnings_end": quiescence_end,
-        "lock_swap_window": lock_info.to_dict() if lock_info is not None else None,
+        "lock_swap_window": dict(lock_info) if isinstance(lock_info, Mapping) else None,
         "results": results,
         "extra_suites": extra_suites,
     }

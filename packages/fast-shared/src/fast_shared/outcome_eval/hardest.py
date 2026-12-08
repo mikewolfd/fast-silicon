@@ -333,41 +333,77 @@ def _json_schema_complexity(schema: Any) -> tuple[float, str]:
 
 
 def _discriminative_rank_score(
-    emp_vals: Sequence[float],
+    emp_by_pkg: Mapping[str, Sequence[float]],
     meta_score: float,
 ) -> tuple[float, dict[str, Any]]:
-    """Combine empirical regression sensitivity (variance + headroom) with metadata hardness.
+    """Combine per-model true hardness + within-model regression sensitivity with metadata complexity.
 
-    Design goals:
-    - Saturated items (mean >= 0.999 across >= 3 runs with zero variance) get a
-      strong penalty so they are never picked over informative items.
-    - Active-frontier items (0.0 < mean < 0.85) get a frontier bonus plus 2.0 * std,
-      because they simultaneously catch regressions AND measure real improvements.
-    - Unsolved stress items (mean == 0.0) still score strongly via headroom + meta_score
-      so worst-case / extreme items are included alongside boundary items.
+    Why per-package instead of pooled ``std``:
+    - Pooling variance across 2B and 4B/20B models accidentally ranks items highest when a
+      small 2B model fails (0.0) while stronger models always pass (1.0), causing stronger
+      models to saturate at 1.0000 on the gauntlet.
+    - Weighting ``strongest_headroom = 1 - max_pkg_mean`` alongside ``within_pkg_std``
+      picks items that remain genuinely hard even for our strongest models while also
+      capturing within-model config/quantization regressions.
     """
-    n_runs = len(emp_vals)
+    pkg_means: dict[str, float] = {}
+    pkg_stds: list[float] = []
+    all_vals: list[float] = []
+    for pkg, vals in emp_by_pkg.items():
+        if not vals:
+            continue
+        m = float(sum(vals) / len(vals))
+        pkg_means[pkg] = m
+        all_vals.extend(vals)
+        if len(vals) > 1:
+            pkg_stds.append(float(statistics.pstdev(vals)))
+
+    n_runs = len(all_vals)
     if n_runs == 0:
-        return round(meta_score, 6), {"emp_runs": 0, "emp_mean": None, "emp_std": None}
+        return round(meta_score, 6), {
+            "emp_runs": 0,
+            "emp_mean": None,
+            "emp_max_pkg_mean": None,
+            "emp_within_std": None,
+            "emp_std": None,
+        }
 
-    mean_v = float(sum(emp_vals) / n_runs)
-    std_v = float(statistics.pstdev(emp_vals)) if n_runs > 1 else 0.0
-    min_v = float(min(emp_vals))
-    max_v = float(max(emp_vals))
+    overall_mean = float(sum(all_vals) / n_runs)
+    overall_std = float(statistics.pstdev(all_vals)) if n_runs > 1 else 0.0
+    max_pkg_mean = max(pkg_means.values())
+    min_pkg_mean = min(pkg_means.values())
+    within_std = float(sum(pkg_stds) / len(pkg_stds)) if pkg_stds else 0.0
 
-    if n_runs >= 3 and mean_v >= 0.999 and std_v == 0.0:
+    # Saturated everywhere across every model with zero variance -> exclude
+    if n_runs >= 3 and min_pkg_mean >= 0.999 and within_std == 0.0:
         total = -1.0 + 0.1 * meta_score
     else:
-        frontier_bonus = 0.35 if (0.0 < mean_v < 0.85) else (0.12 if mean_v == 0.0 else 0.0)
-        headroom = 1.0 - mean_v
-        total = 2.0 * std_v + 0.85 * headroom + frontier_bonus + 0.35 * meta_score
+        strongest_headroom = 1.0 - max_pkg_mean
+        overall_headroom = 1.0 - overall_mean
+        # Frontier bonus rewards items that even our strongest model scores in (0..0.90),
+        # plus unsolved stress items (0.0) and high within-model variance boundary items.
+        if 0.0 < max_pkg_mean < 0.90:
+            frontier_bonus = 0.30
+        elif max_pkg_mean == 0.0:
+            frontier_bonus = 0.15
+        elif within_std >= 0.10:
+            frontier_bonus = 0.10
+        else:
+            frontier_bonus = 0.0
+        total = (
+            1.35 * strongest_headroom
+            + 1.80 * within_std
+            + 0.45 * overall_headroom
+            + frontier_bonus
+            + 0.30 * meta_score
+        )
 
     return round(total, 6), {
         "emp_runs": n_runs,
-        "emp_mean": round(mean_v, 4),
-        "emp_std": round(std_v, 4),
-        "emp_min": round(min_v, 4),
-        "emp_max": round(max_v, 4),
+        "emp_mean": round(overall_mean, 4),
+        "emp_max_pkg_mean": round(max_pkg_mean, 4),
+        "emp_within_std": round(within_std, 4),
+        "emp_std": round(overall_std, 4),
     }
 
 
@@ -377,8 +413,8 @@ def mine_empirical_receipts(
     lock: Mapping[str, Any],
     cache_dir: Path,
     local_files_only: bool = True,
-) -> tuple[dict[str, dict[str, list[float]]], int]:
-    """Mine saved ``per_item_effective_scores`` from ``docs/benchmarks/`` and ``artifacts/``."""
+) -> tuple[dict[str, dict[str, dict[str, list[float]]]], int]:
+    """Mine saved ``per_item_effective_scores`` grouped by ``(dataset, item_id, package)``."""
     kw = dict(lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
 
     nb_subsets = list(lock["datasets"]["nanobeir_en"]["tier1_subsets"])
@@ -410,46 +446,50 @@ def mine_empirical_receipts(
     cat3_len = len(ifb_ids) + len(mm_ids) + len(math_ids)
     cat4_len = len(lq_ids) + len(bf_ids)
 
-    item_obs: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+    # dataset -> item_id -> package -> list[float]
+    item_obs: dict[str, dict[str, dict[str, list[float]]]] = defaultdict(
+        lambda: defaultdict(lambda: defaultdict(list))
+    )
 
-    def _rec_slice(ds: str, ids: Sequence[str], vec: Sequence[Any], offset: int) -> None:
+    def _rec_slice(ds: str, ids: Sequence[str], vec: Sequence[Any], offset: int, pkg: str) -> None:
         for idx, iid in enumerate(ids):
             val = vec[offset + idx]
             if isinstance(val, (int, float)):
-                item_obs[ds][iid].append(float(val))
+                item_obs[ds][iid][pkg].append(float(val))
 
     def _ingest_rec(rec: Mapping[str, Any]) -> None:
         vec = rec.get("per_item_effective_scores")
         if not isinstance(vec, list) or not vec:
             return
         cat = rec.get("category")
+        pkg = str(rec.get("package", "unknown"))
         bench = str(rec.get("benchmark", ""))
         n = len(vec)
         if cat == 1 and n in (cat1_core_len, cat1_core_len + len(lb_q_ids)):
             off = 0
             for sub in nb_subsets:
                 ids = nb_ids[sub]
-                _rec_slice(sub, ids, vec, off)
+                _rec_slice(sub, ids, vec, off, pkg)
                 off += len(ids)
-            _rec_slice("legalbench_rag", lb_q_ids, vec, off)
+            _rec_slice("legalbench_rag", lb_q_ids, vec, off, pkg)
         elif cat == 2 and n == cat2_len:
-            _rec_slice("ragtruth", rt_ids, vec, 0)
-            _rec_slice("clinc_oos", cl_ids, vec, len(rt_ids))
-            _rec_slice("reward_bench_2", rb_ids, vec, len(rt_ids) + len(cl_ids))
+            _rec_slice("ragtruth", rt_ids, vec, 0, pkg)
+            _rec_slice("clinc_oos", cl_ids, vec, len(rt_ids), pkg)
+            _rec_slice("reward_bench_2", rb_ids, vec, len(rt_ids) + len(cl_ids), pkg)
         elif cat == 3 and n == cat3_len:
-            _rec_slice("ifbench_test", ifb_ids, vec, 0)
-            _rec_slice("mmlu_redux_2", mm_ids, vec, len(ifb_ids))
-            _rec_slice("math_500", math_ids, vec, len(ifb_ids) + len(mm_ids))
+            _rec_slice("ifbench_test", ifb_ids, vec, 0, pkg)
+            _rec_slice("mmlu_redux_2", mm_ids, vec, len(ifb_ids), pkg)
+            _rec_slice("math_500", math_ids, vec, len(ifb_ids) + len(mm_ids), pkg)
         elif cat == 4 and n == cat4_len:
-            _rec_slice("liquidai_extraction", lq_ids, vec, 0)
-            _rec_slice("bfcl_v3", bf_ids, vec, len(lq_ids))
+            _rec_slice("liquidai_extraction", lq_ids, vec, 0, pkg)
+            _rec_slice("bfcl_v3", bf_ids, vec, len(lq_ids), pkg)
         elif cat == 5:
             if "olmOCR" in bench and n == len(olm_ids):
-                _rec_slice("olmocr_bench", olm_ids, vec, 0)
+                _rec_slice("olmocr_bench", olm_ids, vec, 0, pkg)
             elif "FinTabNet" in bench and n == len(ftn_ids):
-                _rec_slice("fintabnet_otsl", ftn_ids, vec, 0)
+                _rec_slice("fintabnet_otsl", ftn_ids, vec, 0, pkg)
             elif "OmniDoc" in bench and n == len(omn_ids):
-                _rec_slice("omnidocbench_en", omn_ids, vec, 0)
+                _rec_slice("omnidocbench_en", omn_ids, vec, 0, pkg)
 
     def _walk(obj: Any) -> None:
         if isinstance(obj, dict):
@@ -484,7 +524,7 @@ def mine_empirical_receipts(
             except Exception:
                 continue
 
-    return {ds: dict(m) for ds, m in item_obs.items()}, files_mined
+    return {ds: {iid: dict(pm) for iid, pm in m.items()} for ds, m in item_obs.items()}, files_mined
 
 
 def _select_stratified(
@@ -494,39 +534,87 @@ def _select_stratified(
     stratum_key: str | None = None,
     stratum_quotas: Mapping[str, int] | None = None,
     max_per_stratum: int | None = None,
+    max_floor_frac: float | None = 0.50,
 ) -> list[dict[str, Any]]:
-    """Select top-``total_k`` rows with deterministic tie-breaking and optional stratification."""
+    """Select top-``total_k`` rows with deterministic tie-breaking, stratification, and floor cap.
+
+    Capping globally-zero floor items (``emp_max_pkg_mean == 0.0``) to at most
+    ``max_floor_frac`` (default 50%) when informative non-zero frontier items exist
+    prevents floor saturation (0.000) AND ceiling saturation (1.000), maximizing
+    Fisher information ``p*(1-p)`` per wall-clock minute for both regression
+    detection and improvement headroom.
+    """
     ordered = sorted(scored_rows, key=lambda r: (-r["rank_score"], r["id"]))
     picked: list[dict[str, Any]] = []
     picked_ids: set[str] = set()
     stratum_counts: dict[str, int] = defaultdict(int)
 
-    if stratum_key and stratum_quotas:
-        for st_val, quota in stratum_quotas.items():
-            for row in ordered:
-                if stratum_counts[st_val] >= quota or len(picked) >= total_k:
-                    break
-                if row["id"] in picked_ids:
-                    continue
-                if str(row.get(stratum_key, "")) == str(st_val):
-                    picked.append(row)
-                    picked_ids.add(row["id"])
-                    stratum_counts[st_val] += 1
+    # Count non-floor, non-saturated informative items available so we only cap floor when alternatives exist.
+    n_non_floor_informative = sum(
+        1
+        for r in ordered
+        if r.get("emp_max_pkg_mean") is not None
+        and float(r["emp_max_pkg_mean"]) > 0.0
+        and r["rank_score"] > -0.5
+    )
+    floor_cap = (
+        max(1, int((total_k + 1) // 2))
+        if (max_floor_frac is not None and n_non_floor_informative >= max(1, total_k // 2))
+        else total_k
+    )
+    floor_used = 0
 
-    for row in ordered:
-        if len(picked) >= total_k:
-            break
+    def _is_floor(row: Mapping[str, Any]) -> bool:
+        v = row.get("emp_max_pkg_mean")
+        return v is not None and float(v) == 0.0
+
+    def _can_take(row: Mapping[str, Any], enforce_floor_cap: bool) -> bool:
         if row["id"] in picked_ids:
-            continue
-        st = str(row.get(stratum_key, "")) if stratum_key else ""
-        if max_per_stratum is not None and stratum_key and stratum_counts[st] >= max_per_stratum:
-            continue
+            return False
+        if enforce_floor_cap and _is_floor(row) and floor_used >= floor_cap:
+            return False
+        return True
+
+    def _take(row: dict[str, Any]) -> None:
+        nonlocal floor_used
         picked.append(row)
         picked_ids.add(row["id"])
         if stratum_key:
-            stratum_counts[st] += 1
+            stratum_counts[str(row.get(stratum_key, ""))] += 1
+        if _is_floor(row):
+            floor_used += 1
 
-    # Re-sort picked in rank order (most informative first) so text-2m prefix is strictly top-ranked
+    if stratum_key and stratum_quotas:
+        for st_val, quota in stratum_quotas.items():
+            # Split per-stratum quota evenly between floor & frontier when cap is active
+            st_floor_cap = max(1, (quota + 1) // 2) if floor_cap < total_k else quota
+            st_floor_used = 0
+            for enforce_cap in (True, False):
+                for row in ordered:
+                    if stratum_counts[st_val] >= quota or len(picked) >= total_k:
+                        break
+                    if str(row.get(stratum_key, "")) != str(st_val):
+                        continue
+                    if not _can_take(row, enforce_cap):
+                        continue
+                    if enforce_cap and _is_floor(row) and st_floor_used >= st_floor_cap:
+                        continue
+                    _take(row)
+                    if _is_floor(row):
+                        st_floor_used += 1
+
+    for enforce_cap in (True, False):
+        for row in ordered:
+            if len(picked) >= total_k:
+                break
+            if not _can_take(row, enforce_cap):
+                continue
+            st = str(row.get(stratum_key, "")) if stratum_key else ""
+            if max_per_stratum is not None and stratum_key and stratum_counts[st] >= max_per_stratum:
+                continue
+            _take(row)
+
+    # Re-sort picked in rank order (most informative first)
     picked.sort(key=lambda r: (-r["rank_score"], r["id"]))
     return picked
 
@@ -537,13 +625,17 @@ def _summarize_selection(
 ) -> dict[str, Any]:
     full_means = [r["emp_mean"] for r in all_rows if r.get("emp_mean") is not None]
     sel_means = [r["emp_mean"] for r in picked_rows if r.get("emp_mean") is not None]
-    sel_stds = [r["emp_std"] for r in picked_rows if r.get("emp_std") is not None]
+    full_max_pkg = [r["emp_max_pkg_mean"] for r in all_rows if r.get("emp_max_pkg_mean") is not None]
+    sel_max_pkg = [r["emp_max_pkg_mean"] for r in picked_rows if r.get("emp_max_pkg_mean") is not None]
+    sel_wstd = [r["emp_within_std"] for r in picked_rows if r.get("emp_within_std") is not None]
     return {
         "n_full": len(all_rows),
         "n_selected": len(picked_rows),
         "emp_mean_full": round(sum(full_means) / len(full_means), 4) if full_means else None,
         "emp_mean_selected": round(sum(sel_means) / len(sel_means), 4) if sel_means else None,
-        "emp_std_selected": round(sum(sel_stds) / len(sel_stds), 4) if sel_stds else None,
+        "emp_strongest_full": round(sum(full_max_pkg) / len(full_max_pkg), 4) if full_max_pkg else None,
+        "emp_strongest_selected": round(sum(sel_max_pkg) / len(sel_max_pkg), 4) if sel_max_pkg else None,
+        "emp_within_std_selected": round(sum(sel_wstd) / len(sel_wstd), 4) if sel_wstd else None,
     }
 
 
@@ -637,11 +729,11 @@ def build_hardest_manifest(
                 "stats": _summarize_selection(all_rows, t2m_pick),
             }
 
-    # --- Cat 1A: NanoBEIR-en (3 Tier-1 subsets) ---
+    # --- Cat 1A: NanoBEIR-en (3 Tier-1 subsets; batch-amortized for max accuracy/min) ---
     nb_targets = {
-        "NanoArguAna": (16, 8),   # Empirically hardest NanoBEIR subset (mean ~0.64)
-        "NanoHotpotQA": (12, 6),  # Multi-hop retrieval
-        "NanoSciFact": (12, 6),   # Scientific claim verification
+        "NanoArguAna": (20, 16),   # Empirically hardest NanoBEIR subset (mean ~0.64)
+        "NanoHotpotQA": (16, 12),  # Multi-hop retrieval
+        "NanoSciFact": (16, 12),   # Scientific claim verification
     }
     for sub in lock["datasets"]["nanobeir_en"]["tier1_subsets"]:
         pack = load_nanobeir_subset(sub, **kw)
@@ -652,9 +744,9 @@ def build_hardest_manifest(
                 continue
             qtxt = str(pack["queries"][qid])
             meta_s = min(1.0, len(qtxt) / 300.0)
-            rs, estats = _discriminative_rank_score(obs.get(qid, []), meta_s)
+            rs, estats = _discriminative_rank_score(obs.get(qid, {}), meta_s)
             rows.append({"id": qid, "rank_score": rs, "meta_reason": f"qchars={len(qtxt)}", **estats})
-        std_k, t2m_k = nb_targets.get(sub, (12, 6))
+        std_k, t2m_k = nb_targets.get(sub, (16, 12))
         std_pick = _select_stratified(rows, std_k)
         t2m_pick = std_pick[:t2m_k]
         std_qids = [r["id"] for r in std_pick]
@@ -666,7 +758,7 @@ def build_hardest_manifest(
         }
         t2m_ds[sub] = {
             "query_ids": t2m_qids,
-            "corpus_ids": _compact_corpus_ids(t2m_qids, pack["qrels"], pack["corpus"], target_corpus_size=200),
+            "corpus_ids": _compact_corpus_ids(t2m_qids, pack["qrels"], pack["corpus"], target_corpus_size=250),
             "stats": _summarize_selection(rows, t2m_pick),
         }
 
@@ -680,7 +772,7 @@ def build_hardest_manifest(
         doc_key = str(spans[0][0]) if spans else ""
         doc_len = len(lb["corpus_texts"].get(doc_key, ""))
         meta_s = min(1.0, doc_len / 60000.0)
-        rs, estats = _discriminative_rank_score(lb_obs.get(qid, []), meta_s)
+        rs, estats = _discriminative_rank_score(lb_obs.get(qid, {}), meta_s)
         doc_to_queries[doc_key].append(
             {
                 "id": qid,
@@ -703,7 +795,7 @@ def build_hardest_manifest(
     doc_ranks.sort(key=lambda x: (-x[0], x[1]))
 
     # Standard: top 5 hardest contracts (at least 1 contractnli + 4 cuad), up to 40 queries
-    # text-2m: top 2 hardest contracts (1 cuad + 1 contractnli), up to 12 queries
+    # text-2m: top 3 hardest contracts (1 contractnli + 2 cuad), up to 20 queries
     std_docs: list[str] = []
     for want_sub, want_n in (("contractnli", 1), ("cuad", 4)):
         cnt = 0
@@ -713,11 +805,9 @@ def build_hardest_manifest(
                 cnt += 1
     std_lb_pool = [r for dk in std_docs for r in doc_to_queries[dk]]
     std_lb_pick = _select_stratified(std_lb_pool, min(40, len(std_lb_pool)), stratum_key="doc_key", max_per_stratum=10)
-    t2m_docs = [dk for dk in std_docs[:2]]
-    if len({doc_to_queries[dk][0]["subset"] for dk in t2m_docs}) < 2 and len(std_docs) >= 2:
-        t2m_docs = [std_docs[0], std_docs[1]]
+    t2m_docs = [dk for dk in std_docs[:3]]
     t2m_lb_pool = [r for r in std_lb_pick if r["doc_key"] in set(t2m_docs)]
-    t2m_lb_pick = _select_stratified(t2m_lb_pool, min(12, len(t2m_lb_pool)), stratum_key="doc_key", max_per_stratum=6)
+    t2m_lb_pick = _select_stratified(t2m_lb_pool, min(20, len(t2m_lb_pool)), stratum_key="doc_key", max_per_stratum=8)
     std_ds["legalbench_rag"] = {
         "doc_ids": sorted(set(std_docs)),
         "query_ids": [r["id"] for r in std_lb_pick],
@@ -736,7 +826,7 @@ def build_hardest_manifest(
         q16 = sorted(qid for qid, cl in qcl.items() if int(cl) == 16384 and le_pack["qrels"].get(qid))
         q32 = sorted(qid for qid, cl in qcl.items() if int(cl) == 32768 and le_pack["qrels"].get(qid))
         std_le_q = q32[:4] + q16[:4]
-        t2m_le_q = q32[:2] + q16[:2]
+        t2m_le_q = q32[:3] + q16[:3]
 
         def _le_corpus(qids: Sequence[str], extra_per_len: int) -> list[str]:
             keep: set[str] = set()
@@ -768,7 +858,7 @@ def build_hardest_manifest(
         iid = gauntlet_item_key("ragtruth", it)
         ctx_len = len(str(it.get("context", ""))) + len(str(it.get("output", "")))
         meta_s = min(1.0, ctx_len / 12000.0) + (0.15 if not it.get("is_faithful", True) else 0.0)
-        rs, estats = _discriminative_rank_score(rt_obs.get(iid, []), min(1.0, meta_s))
+        rs, estats = _discriminative_rank_score(rt_obs.get(iid, {}), min(1.0, meta_s))
         rt_rows.append(
             {
                 "id": iid,
@@ -798,7 +888,7 @@ def build_hardest_manifest(
         iid = gauntlet_item_key("clinc_oos", it)
         is_oos = bool(it.get("is_oos", False))
         meta_s = 0.7 if is_oos else 0.35
-        rs, estats = _discriminative_rank_score(cl_obs.get(iid, []), meta_s)
+        rs, estats = _discriminative_rank_score(cl_obs.get(iid, {}), meta_s)
         cl_rows.append(
             {
                 "id": iid,
@@ -827,7 +917,7 @@ def build_hardest_manifest(
         sub = str(it.get("subset", ""))
         sub_bonus = 0.25 if sub in ("Factuality", "Math", "Precise IF") else 0.05
         meta_s = min(1.0, tot_chars / 12000.0 + sub_bonus)
-        rs, estats = _discriminative_rank_score(rb_obs.get(iid, []), meta_s)
+        rs, estats = _discriminative_rank_score(rb_obs.get(iid, {}), meta_s)
         rb_rows.append(
             {
                 "id": iid,
@@ -846,7 +936,7 @@ def build_hardest_manifest(
         std_quotas={"Factuality": 5, "Focus": 5, "Math": 5, "Precise IF": 5, "Safety": 5},
     )
 
-    # --- Cat 3: General Chat, Instruction Following & Reasoning ---
+    # --- Cat 3: General Chat, Instruction Following & Reasoning (batch-amortized waves for max accuracy/min) ---
     ifb_items = load_ifbench_test(tier="tier1", **kw)
     ifb_obs = emp_obs.get("ifbench_test", {})
     ifb_rows = []
@@ -855,7 +945,7 @@ def build_hardest_manifest(
         n_inst = len(it.get("instruction_id_list", ()))
         fam = str(it.get("primary_family", ""))
         meta_s = min(1.0, (n_inst / 4.0) * 0.7 + (0.25 if fam in ("ratio", "repeat", "custom", "sentence", "count") else 0.1))
-        rs, estats = _discriminative_rank_score(ifb_obs.get(iid, []), meta_s)
+        rs, estats = _discriminative_rank_score(ifb_obs.get(iid, {}), meta_s)
         ifb_rows.append(
             {
                 "id": iid,
@@ -868,11 +958,11 @@ def build_hardest_manifest(
     _store_list(
         "ifbench_test",
         ifb_rows,
-        std_k=12,
-        t2m_k=2,
+        std_k=16,
+        t2m_k=8,
         stratum_key="primary_family",
-        std_max_per_stratum=3,
-        t2m_max_per_stratum=1,
+        std_max_per_stratum=4,
+        t2m_max_per_stratum=2,
     )
 
     mm_items = load_mmlu_redux(tier="tier1", **kw)
@@ -887,7 +977,7 @@ def build_hardest_manifest(
         iid = gauntlet_item_key("mmlu_redux_2", it)
         subj = str(it.get("subject", ""))
         meta_s = 0.8 if subj in hard_mm_subjects else 0.25
-        rs, estats = _discriminative_rank_score(mm_obs.get(iid, []), meta_s)
+        rs, estats = _discriminative_rank_score(mm_obs.get(iid, {}), meta_s)
         mm_rows.append(
             {
                 "id": iid,
@@ -900,11 +990,11 @@ def build_hardest_manifest(
     _store_list(
         "mmlu_redux_2",
         mm_rows,
-        std_k=15,
-        t2m_k=2,
+        std_k=24,
+        t2m_k=16,
         stratum_key="subject",
         std_max_per_stratum=2,
-        t2m_max_per_stratum=1,
+        t2m_max_per_stratum=2,
     )
 
     math_items = load_math_500(tier="tier1", **kw)
@@ -914,7 +1004,7 @@ def build_hardest_manifest(
         iid = gauntlet_item_key("math_500", it)
         lvl = int(it.get("level", 1))
         meta_s = min(1.0, lvl / 5.0)
-        rs, estats = _discriminative_rank_score(math_obs.get(iid, []), meta_s)
+        rs, estats = _discriminative_rank_score(math_obs.get(iid, {}), meta_s)
         math_rows.append(
             {
                 "id": iid,
@@ -928,13 +1018,13 @@ def build_hardest_manifest(
         "math_500",
         math_rows,
         std_k=10,
-        t2m_k=2,
+        t2m_k=4,
         stratum_key="level",
         std_quotas={"5": 5, "4": 3, "3": 2},
-        t2m_quotas={"5": 1, "4": 1},
+        t2m_quotas={"5": 2, "4": 2},
     )
 
-    # --- Cat 4: Structured Extraction, Function Calling & JSON Schema Grammar ---
+    # --- Cat 4: Structured Extraction, Function Calling & JSON Schema Grammar (highest accuracy/min!) ---
     lq_items = load_liquidai_extraction(tier="tier1", **kw)
     lq_obs = emp_obs.get("liquidai_extraction", {})
     lq_rows = []
@@ -943,7 +1033,7 @@ def build_hardest_manifest(
         sch_s, sch_reason = _json_schema_complexity(it.get("schema", {}))
         doc_len = len(str(it.get("document", "")))
         meta_s = min(1.0, 0.65 * sch_s + 0.35 * min(1.0, doc_len / 6000.0))
-        rs, estats = _discriminative_rank_score(lq_obs.get(iid, []), meta_s)
+        rs, estats = _discriminative_rank_score(lq_obs.get(iid, {}), meta_s)
         lq_rows.append(
             {
                 "id": iid,
@@ -953,7 +1043,7 @@ def build_hardest_manifest(
                 **estats,
             }
         )
-    _store_list("liquidai_extraction", lq_rows, std_k=20, t2m_k=4)
+    _store_list("liquidai_extraction", lq_rows, std_k=24, t2m_k=16)
 
     bf_items = load_bfcl_v3(tier="tier1", **kw)
     bf_obs = emp_obs.get("bfcl_v3", {})
@@ -970,7 +1060,7 @@ def build_hardest_manifest(
         sp = str(it.get("split", ""))
         n_fn = len(it.get("functions", ()))
         meta_s = min(1.0, 0.8 * bf_split_meta.get(sp, 0.3) + 0.2 * min(1.0, n_fn / 8.0))
-        rs, estats = _discriminative_rank_score(bf_obs.get(iid, []), meta_s)
+        rs, estats = _discriminative_rank_score(bf_obs.get(iid, {}), meta_s)
         bf_rows.append(
             {
                 "id": iid,
@@ -983,11 +1073,11 @@ def build_hardest_manifest(
     _store_list(
         "bfcl_v3",
         bf_rows,
-        std_k=20,
-        t2m_k=4,
+        std_k=24,
+        t2m_k=16,
         stratum_key="split",
-        std_quotas={"parallel_multiple": 6, "live_multiple": 5, "irrelevance": 5, "multiple": 4},
-        t2m_quotas={"parallel_multiple": 1, "live_multiple": 1, "irrelevance": 1, "multiple": 1},
+        std_quotas={"parallel_multiple": 7, "live_multiple": 6, "irrelevance": 6, "multiple": 5},
+        t2m_quotas={"parallel_multiple": 5, "live_multiple": 4, "irrelevance": 4, "multiple": 3},
     )
 
     jsb_items = load_jsonschemabench(tier="tier1", **kw)
@@ -997,7 +1087,7 @@ def build_hardest_manifest(
         sub = str(it.get("subset", ""))
         sch_s, sch_reason = _json_schema_complexity(it.get("json_schema", {}))
         meta_s = min(1.0, sch_s + (0.2 if sub == "Github_hard" else 0.0))
-        rs, estats = _discriminative_rank_score([], meta_s)
+        rs, estats = _discriminative_rank_score({}, meta_s)
         jsb_rows.append(
             {
                 "id": iid,
@@ -1011,10 +1101,10 @@ def build_hardest_manifest(
         "jsonschemabench",
         jsb_rows,
         std_k=16,
-        t2m_k=6,
+        t2m_k=12,
         stratum_key="subset",
         std_quotas={"Github_hard": 10, "Kubernetes": 6},
-        t2m_quotas={"Github_hard": 4, "Kubernetes": 2},
+        t2m_quotas={"Github_hard": 8, "Kubernetes": 4},
     )
 
     # --- Cat 5: OCR & Visual KIE (standard only; omitted from text-2m) ---
@@ -1035,7 +1125,7 @@ def build_hardest_manifest(
         cat = str(it.get("category", ""))
         n_tests = len(it.get("tests", ()))
         meta_s = min(1.0, 0.7 * olm_cat_bonus.get(cat, 0.5) + 0.3 * min(1.0, n_tests / 12.0))
-        rs, estats = _discriminative_rank_score(olm_obs.get(iid, []), meta_s)
+        rs, estats = _discriminative_rank_score(olm_obs.get(iid, {}), meta_s)
         olm_rows.append(
             {
                 "id": iid,
@@ -1066,7 +1156,7 @@ def build_hardest_manifest(
         sb = str(it.get("size_bucket", "small"))
         cells = int(it.get("rows", 0)) * int(it.get("cols", 0))
         meta_s = min(1.0, (0.45 if sb == "large" else (0.25 if sb == "medium" else 0.05)) + (0.35 if has_span else 0.0) + 0.2 * min(1.0, cells / 200.0))
-        rs, estats = _discriminative_rank_score(ftn_obs.get(iid, []), meta_s)
+        rs, estats = _discriminative_rank_score(ftn_obs.get(iid, {}), meta_s)
         ftn_rows.append(
             {
                 "id": iid,
@@ -1094,7 +1184,7 @@ def build_hardest_manifest(
         n_tbl = len(it.get("tables", ()))
         n_eq = len(it.get("equations", ()))
         meta_s = min(1.0, (0.95 if sub in ("table_hard", "equation_hard") else 0.25) + 0.1 * min(4, n_tbl + n_eq))
-        rs, estats = _discriminative_rank_score(omn_obs.get(iid, []), meta_s)
+        rs, estats = _discriminative_rank_score(omn_obs.get(iid, {}), meta_s)
         omn_rows.append(
             {
                 "id": iid,
@@ -1120,7 +1210,7 @@ def build_hardest_manifest(
         mb = str(it.get("menu_bucket", "1"))
         gt_bytes = len(json.dumps(it.get("gt_parse", {}), sort_keys=True))
         meta_s = min(1.0, (0.75 if mb == "5plus" else (0.35 if mb == "2_4" else 0.1)) + 0.25 * min(1.0, gt_bytes / 2000.0))
-        rs, estats = _discriminative_rank_score([], meta_s)
+        rs, estats = _discriminative_rank_score({}, meta_s)
         cord_rows.append(
             {
                 "id": iid,
@@ -1146,7 +1236,7 @@ def build_hardest_manifest(
             iid = gauntlet_item_key(vrdu_name, it)
             gt_bytes = len(json.dumps(it.get("gt_parse", {}), sort_keys=True))
             meta_s = min(1.0, gt_bytes / 3000.0)
-            rs, estats = _discriminative_rank_score([], meta_s)
+            rs, estats = _discriminative_rank_score({}, meta_s)
             v_rows.append(
                 {
                     "id": iid,
@@ -1163,12 +1253,13 @@ def build_hardest_manifest(
         "source_lockfile_sha256": str(lock_sha),
         "empirical_receipt_files_mined": files_mined,
         "selection_policy": (
-            "Stratified empirical+metadata ranking: 2.0*std + 0.85*(1-mean) + frontier_bonus(0<mean<0.85) "
-            "+ 0.35*meta_complexity, excluding saturated 1.0 items; text-2m is a strict top-ranked text-only subset of standard."
+            "Per-model empirical+metadata ranking maximizing accuracy-signal per minute: "
+            "1.35*(1-max_pkg_mean) + 1.80*within_pkg_std + 0.45*(1-overall_mean) + frontier_bonus + 0.30*meta, "
+            "excluding globally saturated 1.0 items and sizing waves to Apple Silicon's B=8..16 decode batching knee."
         ),
         "profiles": {
             "standard": {
-                "description": "Full-stack ~8-12 min hardest gauntlet across all 9 model packages (Cat 1-5) + CPU/vpack kernels.",
+                "description": "Full-stack hardest gauntlet across all 9 model packages (Cat 1-5) + CPU/vpack kernels.",
                 "packages": list(GAUNTLET_PROFILE_PACKAGES["standard"]),
                 "include_decisions": True,
                 "include_ocr": True,
@@ -1177,7 +1268,7 @@ def build_hardest_manifest(
                 "manifest_sha256": _sha256_obj(std_ds),
             },
             "text-2m": {
-                "description": "Ultra-fast ~2 min hardest gauntlet for text-only models (Cat 1 encoders + Cat 3/4 LLMs + CPU/vpack; NO decisions, NO OCR).",
+                "description": "High accuracy-per-minute text-only gauntlet sized to Apple Silicon batching waves (Cat 1 encoders + Cat 3/4 LLMs + CPU/vpack; NO decisions, NO OCR).",
                 "packages": list(GAUNTLET_PROFILE_PACKAGES["text-2m"]),
                 "include_decisions": False,
                 "include_ocr": False,
