@@ -1,0 +1,956 @@
+#!/usr/bin/env python3
+"""Singular "Hardest Part of Every Benchmark" Gauntlet Runner for ``fast-silicon``.
+
+Runs the empirically hardest, highest-variance (regression-sensitive) and structurally
+most demanding slice of every benchmark in one serialized command under a single outer
+``/tmp/m4_gpu_validation.lock`` with isolated child subprocesses per package.
+
+Profiles:
+  - ``standard`` (default, ~8-12 min): CPU/vpack FastScan kernel micro-gate + all 9
+    packages' pinned hardest Cat 1-5 slices (encoders, decision models, OCR, LLMs).
+  - ``text-2m`` (``--text-2m``, ~2 min): Ultra-small text-only gauntlet — CPU/vpack
+    kernel gate + all 7 text packages (``fast-bge-small``, ``fast-embeddinggemma-2``,
+    ``fast-pplx``, ``fast-gemma4``, ``fast-qwen3``, ``fast-gpt-oss``, ``fast-qwen4``).
+    NO decision models, NO OCR. Add ``--skip-heavy`` to skip 20B/35B (~60s).
+  - ``full`` (~20-30 min): ``standard`` + vision/visual-retrieval + ``fast-qwen4`` HW
+    gate + ``benchmark_capabilities.py`` suites.
+
+Zero duplicated inference or scoring logic: delegates model execution directly to
+``scripts/benchmark_outcomes.py`` with ``--slice hardest|text-2m`` and the pinned
+manifest ``configs/hardest_gauntlet.lock.json``, producing ``compare``-compatible JSON.
+"""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import platform
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Iterator, Mapping, Sequence
+
+import numpy as np
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+for _pkg_src in (
+    _REPO_ROOT / "packages" / "fast-shared" / "src",
+):
+    if _pkg_src.is_dir() and str(_pkg_src) not in sys.path:
+        sys.path.insert(0, str(_pkg_src))
+
+from fast_shared.bench import (
+    InsufficientUmaHeadroomError,
+    SwapWindowInfo,
+    check_system_quiescence,
+    check_uma_headroom,
+    collect_env_telemetry,
+    locked_swap_window,
+)
+from fast_shared.outcome_eval import (
+    DEFAULT_LOSSLESS_TOLERANCE,
+    GAUNTLET_PROFILE_PACKAGES,
+    HEAVY_PACKAGES,
+    evaluate_promotion_gates,
+    get_profile_datasets,
+    load_hardest_manifest,
+    load_lockfile,
+    resolve_cache_dir,
+    write_hardest_manifest,
+)
+
+_LOCK_PATH = "/tmp/m4_gpu_validation.lock"
+_OUTCOMES_SCRIPT = _SCRIPTS_DIR / "benchmark_outcomes.py"
+_CAPABILITIES_SCRIPT = _SCRIPTS_DIR / "benchmark_capabilities.py"
+_QWEN4_GATE_SCRIPT = _SCRIPTS_DIR / "bench_qwen4_hw_gate.py"
+
+_VISION_PACKAGES: tuple[str, ...] = (
+    "fast-gemma4-vision",
+    "fast-embeddinggemma-2-vision",
+    "fast-pplx-vision",
+)
+_DEFAULT_CAPABILITY_SUITES: tuple[str, ...] = (
+    "prefix-tree",
+    "mtp-speculative",
+    "encoder-finetune",
+)
+
+# Per-package default worker flags tuned for each profile so the hardest shipped path is exercised.
+_PACKAGE_DEFAULT_EXTRA_FLAGS: dict[str, dict[str, str]] = {
+    "standard": {
+        "fast-pplx": "--pplx-doc-pooling maxsim_1024",
+    },
+    "text-2m": {
+        "fast-pplx": "--pplx-doc-pooling maxsim_1024",
+        # Keep 35B Qwen4 inside the ~2m text-only envelope by running its hardest Cat-4 slice.
+        "fast-qwen4": "--categories 4",
+    },
+}
+
+
+@contextmanager
+def _null_ctx() -> Iterator[None]:
+    yield None
+
+
+@contextmanager
+def _outer_gpu_lock(
+    lock_path: str | Path | None = None,
+    *,
+    min_free_mem_gib: float | None = None,
+) -> Iterator[SwapWindowInfo | None]:
+    eff_lock = str(lock_path) if lock_path is not None else _LOCK_PATH
+    inherited = (
+        os.environ.get("M4_GPU_LOCK_HELD") == "1"
+        and (lock_path is None or os.path.realpath(eff_lock) == os.path.realpath(_LOCK_PATH))
+    )
+    if inherited:
+        if min_free_mem_gib is not None and float(min_free_mem_gib) > 0.0:
+            check_uma_headroom(float(min_free_mem_gib), label="benchmark_hardest", lock_path=eff_lock)
+        yield None
+        return
+    with locked_swap_window(eff_lock, label="benchmark_hardest", min_free_mem_gib=min_free_mem_gib) as info:
+        prev = os.environ.get("M4_GPU_LOCK_HELD")
+        os.environ["M4_GPU_LOCK_HELD"] = "1"
+        try:
+            yield info
+        finally:
+            if prev is None:
+                os.environ.pop("M4_GPU_LOCK_HELD", None)
+            else:
+                os.environ["M4_GPU_LOCK_HELD"] = prev
+
+
+def run_cpu_vpack_kernel_leg(*, compact: bool = False) -> dict[str, Any]:
+    """Pure-CPU, zero-MLX micro-gauntlet for ``fast_shared.cpu_kernels`` + ``IVFPQ4DIndex``.
+
+    Tests:
+      1. ``IVFPQ4DIndex`` build + unfiltered Top-10 recall vs exact FP32 dot product.
+      2. ``IVFPQ4DIndex`` in-scan 10% selective bitset-filtered Top-10 recall vs exact FP32.
+      3. ``search_int8_topk`` active-ISA (NEON/AVX-512/AVX2/portable) Top-10 recall & latency.
+    """
+    from fast_shared.cpu_kernels import detect_cpu_isa, resolve_cpu_backend, search_int8_topk
+    from fast_shared.vpack_ivf import IVFPQ4DIndex
+
+    t0 = time.perf_counter()
+    rng = np.random.default_rng(20261208)
+    backend = resolve_cpu_backend("auto")
+    isa = detect_cpu_isa()
+
+    # 1. Clustered 256d corpus for IVF-PQ4D FastScan + bitset filter
+    n_docs = 4096 if compact else 8192
+    dim_ivf = 256
+    n_clusters = 32 if compact else 64
+    n_q = 16 if compact else 32
+    k = 10
+
+    centers = rng.standard_normal((n_clusters, dim_ivf), dtype=np.float32)
+    centers /= np.linalg.norm(centers, axis=1, keepdims=True) + 1e-8
+    assign = rng.integers(0, n_clusters, size=n_docs)
+    # Scale isotropic spread by 1/sqrt(dim) so residual norm (~0.5) stays realistic vs unit centroid.
+    vecs = centers[assign] + (0.50 / np.sqrt(dim_ivf)) * rng.standard_normal((n_docs, dim_ivf), dtype=np.float32)
+    vecs /= np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-8
+
+    q_assign = rng.integers(0, n_clusters, size=n_q)
+    queries = centers[q_assign] + (0.45 / np.sqrt(dim_ivf)) * rng.standard_normal((n_q, dim_ivf), dtype=np.float32)
+    queries /= np.linalg.norm(queries, axis=1, keepdims=True) + 1e-8
+
+    t_build0 = time.perf_counter()
+    idx = IVFPQ4DIndex.build(
+        vecs,
+        nlist=n_clusters,
+        kmeans_iters=8,
+        pq_iters=8,
+        include_rerank_fp16=True,
+        cpu_backend="auto",
+    )
+    build_ms = (time.perf_counter() - t_build0) * 1000.0
+
+    # Exact FP32 reference
+    exact_sims = queries @ vecs.T
+    exact_top = np.argsort(-exact_sims, axis=1)[:, :k]
+
+    # Warmup + timed unfiltered search (IVFPQ4DIndex.search returns `(scores, doc_ids)`)
+    _ = idx.search(queries[:2], top_k=k, nprobe=16, rerank_k=128)
+    t_s0 = time.perf_counter()
+    _, got_ids = idx.search(queries, top_k=k, nprobe=16, rerank_k=128)
+    ivf_ms = (time.perf_counter() - t_s0) * 1000.0
+    ivf_recalls = [
+        len(set(int(x) for x in got_ids[i].tolist()) & set(int(x) for x in exact_top[i].tolist())) / float(k)
+        for i in range(n_q)
+    ]
+
+    # 10% selective bitset-filtered search
+    allow_mask = (np.arange(n_docs) % 10) == 0
+    allowed_indices = np.flatnonzero(allow_mask)
+    exact_filt_sims = queries @ vecs[allowed_indices].T
+    exact_filt_top = allowed_indices[np.argsort(-exact_filt_sims, axis=1)[:, :k]]
+
+    t_f0 = time.perf_counter()
+    _, filt_ids = idx.search(queries, top_k=k, nprobe=16, allow_mask=allow_mask)
+    ivf_filt_ms = (time.perf_counter() - t_f0) * 1000.0
+    filt_recalls: list[float] = []
+    filt_mask_violations = 0
+    for i in range(n_q):
+        row = [int(x) for x in filt_ids[i].tolist() if int(x) >= 0]
+        filt_mask_violations += sum(1 for x in row if not allow_mask[x])
+        filt_recalls.append(len(set(row) & set(exact_filt_top[i].tolist())) / float(k))
+    idx.close()
+
+    # 2. INT8 Top-K FastScan (768d) exactness + throughput
+    n_i8 = 8192 if compact else 16384
+    dim_i8 = 768
+    q_i8_n = 8 if compact else 16
+    d_f32 = rng.standard_normal((n_i8, dim_i8), dtype=np.float32)
+    d_f32 /= np.linalg.norm(d_f32, axis=1, keepdims=True) + 1e-8
+    q_f32 = rng.standard_normal((q_i8_n, dim_i8), dtype=np.float32)
+    q_f32 /= np.linalg.norm(q_f32, axis=1, keepdims=True) + 1e-8
+
+    d_sc = np.maximum(np.max(np.abs(d_f32), axis=1) / 127.0, 1e-8).astype(np.float16)
+    q_sc = np.maximum(np.max(np.abs(q_f32), axis=1) / 127.0, 1e-8).astype(np.float16)
+    d_i8 = np.clip(np.rint(d_f32 / d_sc[:, None].astype(np.float32)), -127, 127).astype(np.int8)
+    q_i8 = np.clip(np.rint(q_f32 / q_sc[:, None].astype(np.float32)), -127, 127).astype(np.int8)
+
+    exact_i8_top = np.argsort(-(q_f32 @ d_f32.T), axis=1)[:, :k]
+    _ = search_int8_topk(q_i8[:1], q_sc[:1], d_i8, d_sc, k=k, cpu_backend="auto")
+    t_i0 = time.perf_counter()
+    got_i8_ids, _ = search_int8_topk(q_i8, q_sc, d_i8, d_sc, k=k, cpu_backend="auto")
+    i8_ms = (time.perf_counter() - t_i0) * 1000.0
+    i8_recalls = [
+        len(set(got_i8_ids[i].tolist()) & set(exact_i8_top[i].tolist())) / float(k) for i in range(q_i8_n)
+    ]
+
+    wall_sec = max(time.perf_counter() - t0, 1e-6)
+    per_item = [round(float(x), 6) for x in (*ivf_recalls, *filt_recalls, *i8_recalls)]
+    mean_ivf = float(np.mean(ivf_recalls))
+    mean_filt = float(np.mean(filt_recalls))
+    mean_i8 = float(np.mean(i8_recalls))
+    overall = float(np.mean(per_item))
+    passed = (
+        filt_mask_violations == 0
+        and mean_ivf >= 0.90
+        and mean_filt >= 0.85
+        and mean_i8 >= 0.95
+    )
+    reasons: list[str] = []
+    if filt_mask_violations > 0:
+        reasons.append(f"bitset_filter_violations={filt_mask_violations}")
+    if mean_ivf < 0.90:
+        reasons.append(f"ivf_pq4d_recall10={mean_ivf:.4f}<0.90")
+    if mean_filt < 0.85:
+        reasons.append(f"ivf_pq4d_filtered_recall10={mean_filt:.4f}<0.85")
+    if mean_i8 < 0.95:
+        reasons.append(f"int8_topk_recall10={mean_i8:.4f}<0.95")
+
+    return {
+        "package": "fast-shared-cpu",
+        "category": 0,
+        "config_label": f"cpu_{backend}",
+        "benchmark": "IVF-PQ4D-FastScan+Bitset+INT8-TopK",
+        "status": "ok" if passed else "failed",
+        "n_items": len(per_item),
+        "valid_rate": 1.0 if filt_mask_violations == 0 else 0.0,
+        "objective_score_e2e": round(overall, 6),
+        "wall_sec": round(wall_sec, 4),
+        "effective_outcome_per_sec": round((overall * len(per_item)) / wall_sec, 4),
+        "per_item_effective_scores": per_item,
+        "gate_verdict": "PASS" if passed else "FAIL",
+        "gate_reasons": reasons,
+        "memory_4bucket_gb": {},
+        "diagnostics": {
+            "cpu_backend": backend,
+            "cpu_isa": isa,
+            "ivf_build_ms": round(build_ms, 2),
+            "ivf_search_ms_per_q": round(ivf_ms / n_q, 3),
+            "ivf_filtered_ms_per_q": round(ivf_filt_ms / n_q, 3),
+            "int8_topk_ms_per_q": round(i8_ms / q_i8_n, 3),
+            "bitset_mask_violations": filt_mask_violations,
+        },
+        "sub_benchmarks": {
+            "ivf_pq4d_unfiltered": {"n_docs": n_docs, "n_queries": n_q, "recall@10": round(mean_ivf, 4), "ms_per_q": round(ivf_ms / n_q, 3)},
+            "ivf_pq4d_bitset_10pct": {"n_docs": n_docs, "n_queries": n_q, "recall@10": round(mean_filt, 4), "ms_per_q": round(ivf_filt_ms / n_q, 3), "violations": filt_mask_violations},
+            "int8_topk_768d": {"n_docs": n_i8, "n_queries": q_i8_n, "recall@10": round(mean_i8, 4), "ms_per_q": round(i8_ms / q_i8_n, 3)},
+        },
+    }
+
+
+def _resolve_plan(
+    args: argparse.Namespace,
+    manifest: Mapping[str, Any],
+    host_mem_gb: float,
+) -> dict[str, Any]:
+    """Build deterministic execution plan for the selected profile and flags."""
+    raw_profile = "text-2m" if getattr(args, "text_2m", False) else str(args.profile)
+    manifest_profile = "text-2m" if raw_profile == "text-2m" else "standard"
+    prof_obj = manifest["profiles"][manifest_profile]
+
+    include_cpu_vpack = not bool(args.skip_cpu_vpack)
+    include_vision = bool(args.include_vision or raw_profile == "full")
+    include_caps = bool(args.include_capabilities or raw_profile == "full")
+    include_qwen4_gate = bool(args.include_qwen4_gate or raw_profile == "full")
+
+    if getattr(args, "only_cpu", False):
+        pkgs: list[str] = []
+        include_cpu_vpack = True
+        include_vision = False
+        include_caps = False
+        include_qwen4_gate = False
+    elif args.packages:
+        raw_toks = [t.strip() for t in str(args.packages).split(",") if t.strip()]
+        pkgs = []
+        include_cpu_vpack = False
+        for tok in raw_toks:
+            if tok in ("cpu-vpack", "fast-shared-cpu"):
+                include_cpu_vpack = True
+            elif tok == "all":
+                for p in prof_obj["packages"]:
+                    if p not in pkgs:
+                        pkgs.append(p)
+                include_cpu_vpack = not bool(args.skip_cpu_vpack)
+            elif tok == "vision":
+                for vp in _VISION_PACKAGES:
+                    if vp not in pkgs:
+                        pkgs.append(vp)
+            else:
+                if tok not in pkgs:
+                    pkgs.append(tok)
+    else:
+        pkgs = list(prof_obj["packages"])
+        if include_vision:
+            for vp in _VISION_PACKAGES:
+                if vp not in pkgs:
+                    pkgs.append(vp)
+
+    if args.skip_heavy or (0 < host_mem_gb < 23.0 and not args.packages):
+        pkgs = [p for p in pkgs if p not in HEAVY_PACKAGES]
+        if args.skip_heavy:
+            include_qwen4_gate = False
+
+    cap_suites: list[str] = []
+    if include_caps:
+        raw_cs = str(args.capability_suites or "").strip()
+        if raw_cs.lower() == "all":
+            cap_suites = ["all"]
+        elif raw_cs:
+            cap_suites = [s.strip() for s in raw_cs.split(",") if s.strip()]
+        else:
+            cap_suites = list(_DEFAULT_CAPABILITY_SUITES)
+
+    ds_counts = {
+        ds: (
+            len(spec["item_ids"])
+            if "item_ids" in spec
+            else len(spec.get("query_ids", ()))
+        )
+        for ds, spec in prof_obj["datasets"].items()
+    }
+
+    return {
+        "profile": raw_profile,
+        "manifest_profile": manifest_profile,
+        "manifest_sha256": prof_obj["manifest_sha256"],
+        "slice_flag": "text-2m" if manifest_profile == "text-2m" else "hardest",
+        "include_cpu_vpack": include_cpu_vpack,
+        "outcome_packages": pkgs,
+        "include_public_baselines": bool(args.include_public_baselines),
+        "capability_suites": cap_suites,
+        "include_qwen4_gate": include_qwen4_gate,
+        "dataset_item_counts": ds_counts,
+        "needs_gpu": bool(pkgs or cap_suites or include_qwen4_gate),
+    }
+
+
+def _merge_extra_flags(default_flags: str, user_flags: str) -> str:
+    parts = [p for p in (default_flags.strip(), user_flags.strip()) if p]
+    return " ".join(parts)
+
+
+def _record_key(rec: Mapping[str, Any]) -> tuple[str, int, str]:
+    return (
+        str(rec.get("package", "")),
+        int(rec.get("category", -1)),
+        str(rec.get("benchmark", "")),
+    )
+
+
+def compare_gauntlet_reports(
+    baseline: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+    *,
+    gate_profile: str = "lossless",
+    lossless_tolerance: float = DEFAULT_LOSSLESS_TOLERANCE,
+    min_eot_ratio: float = 1.0,
+    host_mem_gb: float | None = None,
+) -> list[dict[str, Any]]:
+    """Compare two saved gauntlet JSON reports across matching (package, category, benchmark)."""
+    base_map: dict[tuple[str, int, str], dict[str, Any]] = {}
+    for rec in baseline.get("results", ()):
+        if isinstance(rec, dict) and rec.get("status") == "ok":
+            base_map[_record_key(rec)] = rec
+
+    rows: list[dict[str, Any]] = []
+    for rec in candidate.get("results", ()):
+        if not isinstance(rec, dict):
+            continue
+        key = _record_key(rec)
+        base_rec = base_map.get(key)
+        if base_rec is None:
+            continue
+        b_score = float(base_rec.get("objective_score_e2e") or 0.0)
+        c_score = float(rec.get("objective_score_e2e") or 0.0)
+        b_wall = float(base_rec.get("wall_sec") or 0.0)
+        c_wall = float(rec.get("wall_sec") or 0.0)
+        b_eot = float(base_rec.get("effective_outcome_per_sec") or 0.0)
+        c_eot = float(rec.get("effective_outcome_per_sec") or 0.0)
+        speedup = (b_wall / c_wall) if (b_wall > 0 and c_wall > 0) else None
+        eot_ratio = (c_eot / b_eot) if (b_eot > 0 and c_eot > 0) else None
+
+        verdict = "INFO"
+        reasons: list[str] = []
+        se_paired: float | None = None
+        if rec.get("status") == "ok" and base_rec.get("per_item_effective_scores") and rec.get("per_item_effective_scores"):
+            if len(base_rec["per_item_effective_scores"]) == len(rec["per_item_effective_scores"]):
+                ev = evaluate_promotion_gates(
+                    base_rec,
+                    rec,
+                    profile=gate_profile,
+                    lossless_tolerance=lossless_tolerance,
+                    min_eot_ratio=min_eot_ratio,
+                    host_mem_gb=host_mem_gb,
+                )
+                verdict = ev.verdict
+                reasons = list(ev.reasons)
+                se_paired = ev.to_dict().get("se_paired")
+        rows.append(
+            {
+                "package": rec.get("package"),
+                "category": rec.get("category"),
+                "benchmark": rec.get("benchmark"),
+                "baseline_score": round(b_score, 4),
+                "candidate_score": round(c_score, 4),
+                "delta_score": round(c_score - b_score, 4),
+                "se_paired": round(float(se_paired), 4) if se_paired is not None else None,
+                "baseline_wall_s": round(b_wall, 2),
+                "candidate_wall_s": round(c_wall, 2),
+                "wall_speedup_x": round(speedup, 3) if speedup is not None else None,
+                "eot_ratio_x": round(eot_ratio, 3) if eot_ratio is not None else None,
+                "verdict": verdict,
+                "reasons": reasons,
+            }
+        )
+    return rows
+
+
+def render_scorecard_markdown(payload: Mapping[str, Any]) -> str:
+    """Render a compact, scannable Markdown scorecard for stdout or ``--markdown-out``."""
+    lines: list[str] = []
+    prof = payload.get("profile", "standard")
+    sha = str(payload.get("gauntlet_manifest_sha256") or "")[:12]
+    tot_wall = float(payload.get("total_wall_sec") or 0.0)
+    lines.append(f"# Fast-Silicon Hardest Gauntlet (`{prof}` · manifest `{sha}` · {tot_wall:.1f}s total)")
+    lines.append("")
+    lines.append("| Package | Cat | Benchmark | N | Score | EOT/s | Wall | Peak GB | Verdict |")
+    lines.append("| :--- | :---: | :--- | ---: | ---: | ---: | ---: | ---: | :---: |")
+    for r in payload.get("results", ()):
+        pkg = r.get("package", "?")
+        cat = r.get("category", "-")
+        bench = str(r.get("benchmark", "?"))
+        if len(bench) > 42:
+            bench = bench[:39] + "..."
+        n_it = r.get("n_items", "-")
+        sc = r.get("objective_score_e2e")
+        sc_s = f"{float(sc):.4f}" if isinstance(sc, (int, float)) else "-"
+        eot = r.get("effective_outcome_per_sec")
+        eot_s = f"{float(eot):.2f}" if isinstance(eot, (int, float)) else "-"
+        wl = r.get("wall_sec")
+        wl_s = f"{float(wl):.1f}s" if isinstance(wl, (int, float)) else "-"
+        mem4 = r.get("memory_4bucket_gb") or {}
+        pk = mem4.get("peak_combined_with_model_mapped_gb") or mem4.get("combined_with_model_mapped_gb") or mem4.get("mlx_peak_gb")
+        pk_s = f"{float(pk):.2f}" if isinstance(pk, (int, float)) else "-"
+        vd = r.get("gate_verdict") or str(r.get("status", "?")).upper()
+        lines.append(f"| `{pkg}` | {cat} | {bench} | {n_it} | {sc_s} | {eot_s} | {wl_s} | {pk_s} | `{vd}` |")
+
+    extras = payload.get("extra_suites") or []
+    if extras:
+        lines.append("")
+        lines.append("## Extra Suites")
+        lines.append("| Suite | Status | Wall | Summary |")
+        lines.append("| :--- | :---: | ---: | :--- |")
+        for ex in extras:
+            lines.append(
+                f"| `{ex.get('name')}` | `{ex.get('status')}` | {float(ex.get('wall_sec', 0.0)):.1f}s | {ex.get('summary', '')} |"
+            )
+
+    comps = payload.get("comparisons") or []
+    if comps:
+        lines.append("")
+        lines.append("## Diff vs Baseline")
+        lines.append("| Package | Cat | Score (Base -> Cand) | Delta | Wall Speedup | EOT Ratio | Verdict |")
+        lines.append("| :--- | :---: | :---: | ---: | ---: | ---: | :---: |")
+        for c in comps:
+            sp = f"{c['wall_speedup_x']:.2f}x" if c.get("wall_speedup_x") is not None else "-"
+            er = f"{c['eot_ratio_x']:.2f}x" if c.get("eot_ratio_x") is not None else "-"
+            lines.append(
+                f"| `{c['package']}` | {c['category']} | {c['baseline_score']:.4f} -> {c['candidate_score']:.4f} | "
+                f"{c['delta_score']:+.4f} | {sp} | {er} | `{c['verdict']}` |"
+            )
+
+    return "\n".join(lines) + "\n"
+
+
+def _run_outcome_package_subprocess(
+    *,
+    pkg_name: str,
+    slice_flag: str,
+    manifest_path: Path,
+    extra_flags: str,
+    args: argparse.Namespace,
+) -> list[dict[str, Any]]:
+    """Invoke ``benchmark_outcomes.py run`` for one package (inheriting the held outer GPU lock)."""
+    with tempfile.NamedTemporaryFile(suffix=".json", prefix=f"hardest_{pkg_name}_", delete=False) as tf:
+        tmp_json = Path(tf.name)
+    try:
+        cmd = [
+            str(args.python),
+            str(_OUTCOMES_SCRIPT),
+            "run",
+            "--tier",
+            "tier1",
+            "--packages",
+            pkg_name,
+            "--slice",
+            slice_flag,
+            "--gauntlet-manifest",
+            str(manifest_path),
+            "--local-files-only",
+            "--allow-contended",
+            "--advisory-gates",
+            "--cooldown-sec",
+            "0",
+            "--timeout-sec",
+            str(int(args.timeout_sec)),
+            "--json-out",
+            str(tmp_json),
+        ]
+        if extra_flags:
+            cmd.extend(["--extra-args", extra_flags])
+        if args.cache_dir:
+            cmd.extend(["--cache-dir", str(args.cache_dir)])
+        if args.lockfile:
+            cmd.extend(["--lockfile", str(args.lockfile)])
+        if args.no_wired_limit:
+            cmd.append("--no-wired-limit")
+        if args.include_public_baselines:
+            cmd.append("--include-public-baselines")
+        if args.public_python:
+            cmd.extend(["--public-python", str(args.public_python)])
+        if args.coreai_python:
+            cmd.extend(["--coreai-python", str(args.coreai_python)])
+        if args.pplx_mlx_path:
+            cmd.extend(["--pplx-mlx-path", str(args.pplx_mlx_path)])
+        if args.abba_compare:
+            cmd.append("--abba-compare")
+            cmd.extend(list(args.abba_compare))
+            cmd.extend(["--abba-rounds", str(int(args.abba_rounds))])
+
+        env = dict(os.environ)
+        env["M4_GPU_LOCK_HELD"] = "1"
+        t0 = time.perf_counter()
+        proc = subprocess.run(
+            cmd,
+            cwd=str(_REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=max(60, int(args.timeout_sec) + 30),
+        )
+        wall = time.perf_counter() - t0
+        if tmp_json.exists() and tmp_json.stat().st_size > 0:
+            data = json.loads(tmp_json.read_text(encoding="utf-8"))
+            recs = list(data.get("results", []))
+            if recs:
+                return recs
+        err_tail = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip().splitlines()[-8:]
+        return [
+            {
+                "package": pkg_name,
+                "category": -1,
+                "config_label": "error",
+                "benchmark": "hardest-gauntlet",
+                "status": "failed",
+                "wall_sec": round(wall, 3),
+                "error": " | ".join(err_tail),
+                "gate_verdict": "FAIL",
+            }
+        ]
+    except subprocess.TimeoutExpired:
+        return [
+            {
+                "package": pkg_name,
+                "category": -1,
+                "config_label": "timeout",
+                "benchmark": "hardest-gauntlet",
+                "status": "failed",
+                "wall_sec": float(args.timeout_sec),
+                "error": f"timeout after {args.timeout_sec}s",
+                "gate_verdict": "FAIL",
+            }
+        ]
+    finally:
+        try:
+            tmp_json.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _run_extra_script_leg(
+    name: str,
+    cmd: list[str],
+    *,
+    timeout_sec: int,
+) -> dict[str, Any]:
+    env = dict(os.environ)
+    env["M4_GPU_LOCK_HELD"] = "1"
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(_REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+        wall = time.perf_counter() - t0
+        tail = (proc.stdout or proc.stderr or "").strip().splitlines()
+        summary = tail[-1][:140] if tail else f"exit={proc.returncode}"
+        return {
+            "name": name,
+            "status": "ok" if proc.returncode == 0 else "failed",
+            "returncode": proc.returncode,
+            "wall_sec": round(wall, 2),
+            "summary": summary,
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "name": name,
+            "status": "failed",
+            "returncode": -1,
+            "wall_sec": float(timeout_sec),
+            "summary": f"timeout after {timeout_sec}s",
+        }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="benchmark-hardest",
+        description="Run the pinned 'hardest part of every benchmark' gauntlet in one command.",
+    )
+    p.add_argument(
+        "--profile",
+        choices=("standard", "text-2m", "full"),
+        default="standard",
+        help="standard (~8-12m all 9 pkgs + CPU/vpack), text-2m (~2m text-only, no decisions/OCR), or full (+vision/caps/qwen4-gate)",
+    )
+    p.add_argument(
+        "--text-2m",
+        action="store_true",
+        help="Shorthand for --profile text-2m (ultra-small ~2 min text-only models, no decisions/OCR)",
+    )
+    p.add_argument(
+        "--packages",
+        default=None,
+        help="Optional comma-separated override (e.g. 'cpu-vpack,fast-pplx,fast-qwen3' or 'all')",
+    )
+    p.add_argument("--only-cpu", action="store_true", help="Run ONLY the ~1-2s pure-CPU/vpack kernel micro-gate (0 GPU)")
+    p.add_argument("--skip-heavy", action="store_true", help="Skip 20B fast-gpt-oss and 35B fast-qwen4 for faster inner-loop feedback")
+    p.add_argument("--skip-cpu-vpack", action="store_true", help="Skip the pure-CPU/vpack FastScan kernel micro-gate")
+    p.add_argument("--include-vision", action="store_true", help="Also run hardest vision/visual-retrieval packages")
+    p.add_argument("--include-capabilities", action="store_true", help="Also run benchmark_capabilities.py suites")
+    p.add_argument(
+        "--capability-suites",
+        default=None,
+        help="Comma-separated capability suites or 'all' (default when enabled: prefix-tree,mtp-speculative,encoder-finetune)",
+    )
+    p.add_argument("--include-qwen4-gate", action="store_true", help="Also run bench_qwen4_hw_gate.py")
+    p.add_argument("--include-public-baselines", action="store_true", help="Also run matching stock MLX / CoreAI / CoreML baselines")
+    p.add_argument("--abba-compare", nargs="+", default=None, help="Two 'label:flags' arms for interleaved ABBA on the hardest slice")
+    p.add_argument("--abba-rounds", type=int, default=2)
+    p.add_argument("--extra-args", default="", help="Additional worker flags forwarded to every outcome package")
+    p.add_argument("--compare", default=None, help="Baseline gauntlet JSON to diff against right after running")
+    p.add_argument("--compare-only", nargs=2, metavar=("BASELINE", "CANDIDATE"), default=None, help="Offline diff of two saved gauntlet JSONs (0 GPU)")
+    p.add_argument("--gate-profile", choices=("lossless", "quantized"), default="lossless")
+    p.add_argument("--lossless-tolerance", type=float, default=DEFAULT_LOSSLESS_TOLERANCE)
+    p.add_argument("--min-eot-ratio", type=float, default=1.0)
+    p.add_argument("--gauntlet-manifest", default=None, help="Path to hardest_gauntlet.lock.json")
+    p.add_argument("--rebuild-manifest", action="store_true", help="Re-mine receipts & regenerate configs/hardest_gauntlet.lock.json (0 GPU)")
+    p.add_argument("--lockfile", default=None)
+    p.add_argument("--cache-dir", default=None)
+    p.add_argument("--python", default=sys.executable)
+    p.add_argument("--public-python", default=None)
+    p.add_argument("--coreai-python", default=None)
+    p.add_argument("--pplx-mlx-path", default=None)
+    p.add_argument("--cooldown-sec", type=float, default=1.0)
+    p.add_argument("--timeout-sec", type=int, default=600)
+    p.add_argument("--no-wired-limit", action="store_true")
+    p.add_argument("--allow-contended", action="store_true")
+    p.add_argument("--advisory-gates", action="store_true", help="Exit 0 even if a leg fails a gate")
+    p.add_argument("--lock-path", default=None)
+    p.add_argument("--min-free-mem-gib", type=float, default=None)
+    p.add_argument("--dry-run", action="store_true", help="Print selected plan, pinned item counts, and quiescence status (0 GPU)")
+    p.add_argument("--json-out", default=None)
+    p.add_argument("--markdown-out", default=None)
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.rebuild_manifest:
+        manifest, out_path = write_hardest_manifest(
+            _REPO_ROOT,
+            out_path=args.gauntlet_manifest,
+            lockfile_path=args.lockfile,
+            cache_dir=args.cache_dir,
+            local_files_only=True,
+        )
+        print(
+            json.dumps(
+                {
+                    "rebuilt": True,
+                    "path": str(out_path),
+                    "receipts_mined": manifest["empirical_receipt_files_mined"],
+                    "profiles": {
+                        k: {
+                            "manifest_sha256": v["manifest_sha256"],
+                            "packages": v["packages"],
+                            "datasets": {
+                                ds: (len(s["item_ids"]) if "item_ids" in s else len(s.get("query_ids", ())))
+                                for ds, s in v["datasets"].items()
+                            },
+                        }
+                        for k, v in manifest["profiles"].items()
+                    },
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.compare_only:
+        base_doc = json.loads(Path(args.compare_only[0]).read_text(encoding="utf-8"))
+        cand_doc = json.loads(Path(args.compare_only[1]).read_text(encoding="utf-8"))
+        comps = compare_gauntlet_reports(
+            base_doc,
+            cand_doc,
+            gate_profile=args.gate_profile,
+            lossless_tolerance=args.lossless_tolerance,
+            min_eot_ratio=float(args.min_eot_ratio),
+        )
+        out = {
+            "baseline": str(args.compare_only[0]),
+            "candidate": str(args.compare_only[1]),
+            "comparisons": comps,
+        }
+        print(json.dumps(out, indent=2))
+        if args.markdown_out:
+            md_payload = {**cand_doc, "comparisons": comps}
+            Path(args.markdown_out).write_text(render_scorecard_markdown(md_payload), encoding="utf-8")
+        has_fail = any(c.get("verdict") == "FAIL" for c in comps)
+        return 0 if (args.advisory_gates or not has_fail) else 1
+
+    manifest, manifest_path = load_hardest_manifest(args.gauntlet_manifest)
+    _, lock_sha = load_lockfile(args.lockfile)
+    env_meta = collect_env_telemetry()
+    host_mem = float(env_meta.get("mem_gb") or 0.0)
+    quiescence = check_system_quiescence()
+    plan = _resolve_plan(args, manifest, host_mem)
+
+    if args.dry_run:
+        out = {
+            "dry_run": True,
+            **plan,
+            "manifest_path": str(manifest_path),
+            "dataset_lock_sha256": lock_sha,
+            "cache_dir": str(resolve_cache_dir(args.cache_dir)),
+            "lock_path": str(args.lock_path or _LOCK_PATH),
+            "environment": env_meta,
+            "quiescence_warnings": quiescence,
+        }
+        print(json.dumps(out, indent=2))
+        return 0
+
+    if plan["needs_gpu"] and quiescence and not args.allow_contended:
+        print(f"QUIESCENCE WARNING ({len(quiescence)} active contenders):", file=sys.stderr)
+        for line in quiescence:
+            print(f"  {line}", file=sys.stderr)
+        print("Aborting: re-run when quiet, pass --only-cpu, or pass --allow-contended.", file=sys.stderr)
+        return 2
+
+    baseline_doc: dict[str, Any] | None = None
+    baseline_by_key: dict[tuple[str, int, str], dict[str, Any]] = {}
+    if args.compare:
+        baseline_doc = json.loads(Path(args.compare).read_text(encoding="utf-8"))
+        for rec in baseline_doc.get("results", ()):
+            if isinstance(rec, dict) and rec.get("status") == "ok":
+                baseline_by_key[_record_key(rec)] = rec
+
+    t_all0 = time.perf_counter()
+    results: list[dict[str, Any]] = []
+    extra_suites: list[dict[str, Any]] = []
+
+    def _log_live(recs: Sequence[dict[str, Any]]) -> None:
+        for r in recs:
+            sc = r.get("objective_score_e2e")
+            sc_s = f"{float(sc):.4f}" if isinstance(sc, (int, float)) else "-"
+            wl = float(r.get("wall_sec") or 0.0)
+            vd = r.get("gate_verdict") or str(r.get("status", "?")).upper()
+            delta_s = ""
+            b_rec = baseline_by_key.get(_record_key(r))
+            if b_rec is not None and isinstance(sc, (int, float)):
+                dsc = float(sc) - float(b_rec.get("objective_score_e2e") or 0.0)
+                delta_s = f" (delta={dsc:+.4f})"
+            print(
+                f"  -> {r.get('package')} [Cat{r.get('category')}] score={sc_s}{delta_s} wall={wl:.1f}s verdict={vd}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    # 1. Pure-CPU / vpack micro-gate runs BEFORE acquiring the GPU lock (0 GPU contention).
+    if plan["include_cpu_vpack"]:
+        print("[cpu-vpack] Running pure-CPU IVF-PQ4D FastScan + Bitset + INT8 Top-K micro-gate...", file=sys.stderr, flush=True)
+        cpu_rec = run_cpu_vpack_kernel_leg(compact=(plan["manifest_profile"] == "text-2m"))
+        results.append(cpu_rec)
+        _log_live([cpu_rec])
+
+    # 2. GPU / ANE legs serialized under ONE outer lock acquisition.
+    lock_info: SwapWindowInfo | None = None
+    if plan["needs_gpu"]:
+        lock_ctx = _outer_gpu_lock(args.lock_path, min_free_mem_gib=args.min_free_mem_gib)
+        try:
+            with lock_ctx as lock_info:
+                default_extras = _PACKAGE_DEFAULT_EXTRA_FLAGS.get(plan["manifest_profile"], {})
+                cooldown = max(0.0, float(args.cooldown_sec))
+                pkgs = plan["outcome_packages"]
+                for idx, pkg in enumerate(pkgs, 1):
+                    if idx > 1 and cooldown > 0.0:
+                        time.sleep(cooldown)
+                    print(
+                        f"[{idx}/{len(pkgs)}] Running hardest gauntlet ({plan['profile']}) for {pkg}...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    ef = _merge_extra_flags(default_extras.get(pkg, ""), args.extra_args or "")
+                    recs = _run_outcome_package_subprocess(
+                        pkg_name=pkg,
+                        slice_flag=plan["slice_flag"],
+                        manifest_path=manifest_path,
+                        extra_flags=ef,
+                        args=args,
+                    )
+                    results.extend(recs)
+                    _log_live(recs)
+
+                if plan["include_qwen4_gate"] and _QWEN4_GATE_SCRIPT.exists():
+                    print("[extra] Running fast-qwen4 hardware gate...", file=sys.stderr, flush=True)
+                    extra_suites.append(
+                        _run_extra_script_leg(
+                            "qwen4-hw-gate",
+                            [str(args.python), str(_QWEN4_GATE_SCRIPT)],
+                            timeout_sec=int(args.timeout_sec),
+                        )
+                    )
+
+                if plan["capability_suites"] and _CAPABILITIES_SCRIPT.exists():
+                    suites_arg = ",".join(plan["capability_suites"])
+                    print(f"[extra] Running benchmark_capabilities.py ({suites_arg})...", file=sys.stderr, flush=True)
+                    cap_cmd = [
+                        str(args.python),
+                        str(_CAPABILITIES_SCRIPT),
+                        "--suites",
+                        suites_arg,
+                        "--abba-rounds",
+                        "1",
+                        "--allow-contended",
+                    ]
+                    if args.no_wired_limit:
+                        cap_cmd.append("--no-wired-limit")
+                    extra_suites.append(
+                        _run_extra_script_leg(
+                            f"capabilities:{suites_arg}",
+                            cap_cmd,
+                            timeout_sec=int(args.timeout_sec) * 2,
+                        )
+                    )
+        except InsufficientUmaHeadroomError as exc:
+            print(f"UMA HEADROOM GUARD FAILED: {exc}", file=sys.stderr)
+            return 2
+
+    total_wall = time.perf_counter() - t_all0
+    quiescence_end = check_system_quiescence()
+
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "timestamp_epoch": int(time.time()),
+        "profile": plan["profile"],
+        "manifest_profile": plan["manifest_profile"],
+        "gauntlet_manifest_sha256": plan["manifest_sha256"],
+        "dataset_lock_sha256": lock_sha,
+        "total_wall_sec": round(total_wall, 3),
+        "environment": {
+            "hw_model": env_meta.get("hw_model"),
+            "chip": env_meta.get("brand"),
+            "mem_gb": env_meta.get("mem_gb"),
+            "macos_version": env_meta.get("macos_version"),
+            "mlx_version": env_meta.get("mlx_version"),
+            "python_version": platform.python_version(),
+        },
+        "quiescence_warnings_start": quiescence,
+        "quiescence_warnings_end": quiescence_end,
+        "lock_swap_window": lock_info.to_dict() if lock_info is not None else None,
+        "results": results,
+        "extra_suites": extra_suites,
+    }
+
+    if baseline_doc is not None:
+        payload["comparisons"] = compare_gauntlet_reports(
+            baseline_doc,
+            payload,
+            gate_profile=args.gate_profile,
+            lossless_tolerance=args.lossless_tolerance,
+            min_eot_ratio=float(args.min_eot_ratio),
+            host_mem_gb=host_mem if host_mem > 0 else None,
+        )
+
+    md = render_scorecard_markdown(payload)
+    if args.json_out:
+        out_p = Path(args.json_out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    if args.markdown_out:
+        md_p = Path(args.markdown_out)
+        md_p.parent.mkdir(parents=True, exist_ok=True)
+        md_p.write_text(md, encoding="utf-8")
+
+    print(md)
+
+    any_fail = any(
+        r.get("status") == "failed" or r.get("gate_verdict") == "FAIL"
+        for r in results
+    ) or any(ex.get("status") == "failed" for ex in extra_suites) or any(
+        c.get("verdict") == "FAIL" for c in payload.get("comparisons", ())
+    )
+    return 0 if (args.advisory_gates or not any_fail) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

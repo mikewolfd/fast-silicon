@@ -2,7 +2,7 @@ UV ?= uv
 PYTHON ?= $(shell if [ -x .venv/bin/python ]; then echo .venv/bin/python; else echo python3; fi)
 NATIVE_PACKAGES := packages/fast-shared packages/fast-bge-small packages/fast-embeddinggemma-2 packages/fast-gemma4 packages/fast-decision-models packages/fast-pplx
 
-.PHONY: uv-sync hw-check native clean setup guard test-cpu test-hw sync sync-check sync-clean-check leak-check
+.PHONY: uv-sync hw-check native clean setup guard test-cpu test-hw bench-hardest bench-text-2m sync sync-check sync-clean-check leak-check
 
 uv-sync:
 	$(UV) sync --extra dev
@@ -164,6 +164,7 @@ test-cpu: hw-check
 		packages/fast-gemma4/tests/test_prefix_tree_cpu.py \
 		tests/test_setup_all_cpu.py \
 		tests/test_benchmark_suites_cpu.py \
+		tests/test_benchmark_hardest_cpu.py \
 		tests/test_bench_ocr9_tier2_cpu.py \
 		tests/test_leak_check_cpu.py \
 		-k "not mpp_matmul and not _gpu"; \
@@ -200,7 +201,13 @@ test-hw: hw-check
 		echo "==> Running full pytest suite for packages/$$pkg"; \
 		$(PYTHON) -m pytest -v packages/$$pkg/tests || exit 1; \
 	done
-	$(PYTHON) -m pytest -v tests/test_setup_all_cpu.py tests/test_benchmark_suites_cpu.py
+	$(PYTHON) -m pytest -v tests/test_setup_all_cpu.py tests/test_benchmark_suites_cpu.py tests/test_benchmark_hardest_cpu.py
+
+bench-hardest:
+	$(PYTHON) scripts/benchmark_hardest.py --profile standard
+
+bench-text-2m:
+	$(PYTHON) scripts/benchmark_hardest.py --profile text-2m
 
 sync:
 	$(PYTHON) scripts/sync_from_siblings.py

@@ -94,12 +94,19 @@ from fast_shared.outcome_eval import (
     evaluate_structured_extraction,
     evaluate_us_gov_ocr,
     evaluate_vrdu,
+    filter_clinc_pack_by_gauntlet,
+    filter_legalbench_pack_by_gauntlet,
+    filter_list_by_gauntlet,
+    filter_longembed_pack_by_gauntlet,
+    filter_nanobeir_pack_by_gauntlet,
+    get_profile_datasets,
     load_banking77,
     load_bfcl_v3,
     load_clinc_oos,
     load_cord_v2,
     load_doclaynet_gov,
     load_fintabnet_otsl,
+    load_hardest_manifest,
     load_ifbench_test,
     load_ifeval,
     load_jsonschemabench,
@@ -766,6 +773,21 @@ def _retrieval_query_outcomes(
     return valid, scores, details
 
 
+def _resolve_gauntlet_slice(
+    slice_name: str | None,
+    manifest_path: str | Path | None = None,
+) -> tuple[str | None, dict[str, Any] | None, str | None]:
+    """Resolve ``--slice`` into ``(profile_name, profile_datasets, manifest_sha256)``."""
+    raw = str(slice_name or "default").strip().lower()
+    if raw in ("", "default"):
+        return None, None, None
+    profile = "standard" if raw in ("hardest", "standard") else raw
+    manifest, _ = load_hardest_manifest(manifest_path)
+    ds = get_profile_datasets(manifest, profile)
+    sha = str(manifest["profiles"][profile].get("manifest_sha256", ""))
+    return profile, ds, sha
+
+
 def _run_cat1_worker(
     pkg_name: str,
     *,
@@ -782,6 +804,7 @@ def _run_cat1_worker(
     coreai_python: str | None = None,
     pplx_mlx_path: str | None = None,
     max_coarse_tokens: int | None = None,
+    gauntlet_datasets: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     model_dirs: list[Path] = [home / "artifacts"]
     if pkg_name.startswith("public-"):
@@ -796,19 +819,26 @@ def _run_cat1_worker(
     guard_tripped = False
 
     ds_nb = lock["datasets"]["nanobeir_en"]
-    subsets = list(ds_nb["tier1_subsets"] if tier == "tier1" else ds_nb["tier2_subsets"])
-    if smoke:
+    subsets = list(ds_nb["tier1_subsets"] if (tier == "tier1" or gauntlet_datasets is not None) else ds_nb["tier2_subsets"])
+    if smoke and gauntlet_datasets is None:
         subsets = subsets[:1]
 
-    lb_max_docs = 6 if smoke else (min(12, max_items) if max_items else None)
-    lb_max_q = 12 if smoke else max_items
+    lb_max_docs = None if gauntlet_datasets is not None else (6 if smoke else (min(12, max_items) if max_items else None))
+    lb_max_q = None if gauntlet_datasets is not None else (12 if smoke else max_items)
 
     nb_loaded = {
         sub: load_nanobeir_subset(sub, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
         for sub in subsets
     }
     skipped_unjudged_by_sub: dict[str, list[str]] = {}
-    if smoke or max_items:
+    if gauntlet_datasets is not None:
+        nb_loaded = {
+            sub: filter_nanobeir_pack_by_gauntlet(pack, sub, gauntlet_datasets)
+            for sub, pack in nb_loaded.items()
+            if sub in gauntlet_datasets
+        }
+        subsets = [s for s in subsets if s in nb_loaded]
+    elif smoke or max_items:
         q_cap = 12 if smoke else int(max_items or 50)
         d_cap = 120 if smoke else None
         for sub, pack in nb_loaded.items():
@@ -825,13 +855,15 @@ def _run_cat1_worker(
                 pack["corpus"] = {cid: pack["corpus"][cid] for cid in sorted(keep_docs) if cid in pack["corpus"]}
 
     lb_pack = load_legalbench_rag(
-        tier=tier,
+        tier="tier1" if gauntlet_datasets is not None else tier,
         max_docs=lb_max_docs,
         max_queries=lb_max_q,
         lock=lock,
         cache_dir=cache_dir,
         local_files_only=local_files_only,
     )
+    if gauntlet_datasets is not None and "legalbench_rag" in gauntlet_datasets:
+        lb_pack = filter_legalbench_pack_by_gauntlet(lb_pack, gauntlet_datasets)
 
     # Chunk LegalBench-RAG documents deterministically (~256 tokens ~= 1024 chars).
     lb_doc_ids = sorted(lb_pack["corpus_texts"].keys())
@@ -1026,14 +1058,24 @@ def _run_cat1_worker(
             all_valid.extend(iso_valid)
             all_scores.extend(iso_scores)
 
-        # 1C: Tier-2 LongEmbed (fast-pplx / public-pplx 4K-32K)
-        if tier == "tier2" and pkg_name in ("fast-pplx", "public-pplx") and not smoke:
+        # 1C: Tier-2 LongEmbed (fast-pplx / public-pplx 4K-32K), or pinned 16K/32K passkey gauntlet slice
+        run_longembed_gauntlet = (
+            gauntlet_datasets is not None
+            and "longembed_passkey" in gauntlet_datasets
+            and pkg_name in ("fast-pplx", "public-pplx")
+        )
+        if (tier == "tier2" and pkg_name in ("fast-pplx", "public-pplx") and not smoke) or run_longembed_gauntlet:
             le_cfg = lock["datasets"]["longembed"]["tier2"]
             doc_pooling = str(getattr(extra, "pplx_doc_pooling", "single") or "single")
-            for le_sub in le_cfg["subsets"]:
-                ctx_lens = le_cfg.get("passkey_context_lengths") if le_sub == "passkey" else None
-                le_max_q = int(le_cfg.get(f"max_queries_{le_sub}", 200))
-                if max_items is not None:
+            le_subsets = ["passkey"] if run_longembed_gauntlet else list(le_cfg["subsets"])
+            for le_sub in le_subsets:
+                ctx_lens = (
+                    [16384, 32768]
+                    if run_longembed_gauntlet
+                    else (le_cfg.get("passkey_context_lengths") if le_sub == "passkey" else None)
+                )
+                le_max_q = 200 if run_longembed_gauntlet else int(le_cfg.get(f"max_queries_{le_sub}", 200))
+                if max_items is not None and not run_longembed_gauntlet:
                     le_max_q = min(le_max_q, int(max_items))
                 le_pack = load_longembed_subset(
                     le_sub,
@@ -1043,6 +1085,8 @@ def _run_cat1_worker(
                     cache_dir=cache_dir,
                     local_files_only=local_files_only,
                 )
+                if run_longembed_gauntlet and gauntlet_datasets is not None:
+                    le_pack = filter_longembed_pack_by_gauntlet(le_pack, le_sub, gauntlet_datasets)
                 q_ids, unjudged_le = _split_judged_query_ids(sorted(le_pack["queries"].keys()), le_pack["qrels"])
                 if unjudged_le:
                     skipped_unjudged_by_sub[f"longembed_{le_sub}"] = unjudged_le
@@ -1358,10 +1402,12 @@ def _run_cat2_single_backend(
     home: Path,
     host_mem_gb: float,
     coreai_python: str | None = None,
+    gauntlet_datasets: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     if backend_name == "reward-model":
         return _run_cat2_reward_model(
             pkg_name, tier, config_label, extra, lock, cache_dir, local_files_only, max_items, smoke, host_mem_gb,
+            gauntlet_datasets=gauntlet_datasets,
         )
     from fast_decision_models.kev_mlx import Kev08bMlxBackend
     from fast_decision_models.laya_ane import LayaAneBackend
@@ -1389,20 +1435,29 @@ def _run_cat2_single_backend(
     guard = DeviceMemoryGuard()
     guard_tripped = False
 
-    rt_cap = 16 if smoke else max_items
-    cl_cap = 16 if smoke else max_items
-    rb_cap = 10 if smoke else max_items
+    eff_tier_c2 = "tier1" if gauntlet_datasets is not None else tier
+    rt_cap = None if gauntlet_datasets is not None else (16 if smoke else max_items)
+    cl_cap = None if gauntlet_datasets is not None else (16 if smoke else max_items)
+    rb_cap = None if gauntlet_datasets is not None else (10 if smoke else max_items)
 
-    data_options = dict(tier=tier, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
+    data_options = dict(tier=eff_tier_c2, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
     rt_items = load_ragtruth(max_items=rt_cap, **data_options) if not is_laya and not throughput_only else []
-    cl_items = load_clinc_oos(max_items=cl_cap, **data_options)["items"] if not throughput_only else []
+    cl_pack_c2 = load_clinc_oos(max_items=cl_cap, **data_options) if not throughput_only else {"items": []}
     rb_items = (
-        load_reward_bench_2(tier=tier, max_items=rb_cap, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
+        load_reward_bench_2(tier=eff_tier_c2, max_items=rb_cap, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
         if legacy_orders is not None else []
     )
+    if gauntlet_datasets is not None:
+        if rt_items:
+            rt_items = filter_list_by_gauntlet(rt_items, "ragtruth", gauntlet_datasets)
+        if cl_pack_c2["items"]:
+            cl_pack_c2 = filter_clinc_pack_by_gauntlet(cl_pack_c2, gauntlet_datasets)
+        if rb_items:
+            rb_items = filter_list_by_gauntlet(rb_items, "reward_bench_2", gauntlet_datasets)
+    cl_items = cl_pack_c2["items"]
     b77_pack = (
         load_banking77(tier=tier, max_items=max_items, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
-        if tier == "tier2" and not smoke and not throughput_only
+        if tier == "tier2" and not smoke and not throughput_only and gauntlet_datasets is None
         else {"items": [], "label_names": []}
     )
 
@@ -1970,6 +2025,7 @@ def _run_cat2_single_backend(
 def _run_cat2_reward_model(
     pkg_name: str, tier: str, config_label: str, extra: argparse.Namespace, lock: Mapping[str, Any],
     cache_dir: Path, local_files_only: bool, max_items: int | None, smoke: bool, host_mem_gb: float,
+    *, gauntlet_datasets: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     from importlib.util import find_spec
 
@@ -1978,9 +2034,13 @@ def _run_cat2_reward_model(
     if find_spec("mlx_lm") is None:
         raise FileNotFoundError("Install fast-decision-models[reward] for the Skywork preference benchmark.")
     items = load_reward_bench_2(
-        tier=tier, max_items=10 if smoke else max_items, lock=lock, cache_dir=cache_dir,
+        tier="tier1" if gauntlet_datasets is not None else tier,
+        max_items=None if gauntlet_datasets is not None else (10 if smoke else max_items),
+        lock=lock, cache_dir=cache_dir,
         local_files_only=local_files_only,
     )
+    if gauntlet_datasets is not None:
+        items = filter_list_by_gauntlet(items, "reward_bench_2", gauntlet_datasets)
     guard = DeviceMemoryGuard()
     with RewardModelScorer(model_dir=extra.reward_model_dir, cache_dir=cache_dir,
                            local_files_only=local_files_only or extra.backend == "all") as scorer:
@@ -2792,6 +2852,7 @@ def _run_llm_worker(
     openai_model: str | None = None,
     coreai_python: str | None = None,
     coreai_variant_override: str | None = None,
+    gauntlet_datasets: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     want_cats = {3, 4} if extra.categories == "all" else {int(x.strip()) for x in extra.categories.split(",") if x.strip()}
     model_dirs: list[Path] = [home / "artifacts"] if home.exists() else []
@@ -3138,28 +3199,33 @@ def _run_llm_worker(
 
         # ---------------- Category 3: Chat, IF & Reasoning ----------------
         if 3 in want_cats:
-            if_cap = 6 if smoke else max_items
-            mm_cap = 12 if smoke else max_items
-            math_cap = 4 if smoke else max_items
+            eff_tier_c3 = "tier1" if gauntlet_datasets is not None else tier
+            if_cap = None if gauntlet_datasets is not None else (6 if smoke else max_items)
+            mm_cap = None if gauntlet_datasets is not None else (12 if smoke else max_items)
+            math_cap = None if gauntlet_datasets is not None else (4 if smoke else max_items)
 
-            ifb_items = load_ifbench_test(tier=tier, max_items=if_cap, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
+            ifb_items = load_ifbench_test(tier=eff_tier_c3, max_items=if_cap, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
             mm_items = load_mmlu_redux(
-                tier=tier,
-                subjects=lock["datasets"]["mmlu_redux_2"]["subjects"][:4] if smoke else None,
+                tier=eff_tier_c3,
+                subjects=lock["datasets"]["mmlu_redux_2"]["subjects"][:4] if (smoke and gauntlet_datasets is None) else None,
                 max_items=mm_cap,
                 lock=lock,
                 cache_dir=cache_dir,
                 local_files_only=local_files_only,
             )
-            math_items = load_math_500(tier=tier, max_items=math_cap, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
+            math_items = load_math_500(tier=eff_tier_c3, max_items=math_cap, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
+            if gauntlet_datasets is not None:
+                ifb_items = filter_list_by_gauntlet(ifb_items, "ifbench_test", gauntlet_datasets)
+                mm_items = filter_list_by_gauntlet(mm_items, "mmlu_redux_2", gauntlet_datasets)
+                math_items = filter_list_by_gauntlet(math_items, "math_500", gauntlet_datasets)
             ife_items = (
                 load_ifeval(tier=tier, max_items=max_items, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
-                if (tier == "tier2" and not smoke)
+                if (tier == "tier2" and not smoke and gauntlet_datasets is None)
                 else []
             )
             lb_items = (
                 load_livebench_reasoning(tier=tier, max_items=max_items, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
-                if (tier == "tier2" and not smoke)
+                if (tier == "tier2" and not smoke and gauntlet_datasets is None)
                 else []
             )
 
@@ -3298,16 +3364,28 @@ def _run_llm_worker(
 
         # ---------------- Category 4: Structured JSON & Tool AST ----------------
         if 4 in want_cats:
-            lq_cap = 8 if smoke else max_items
-            bfcl_per = 2 if smoke else (max(1, int(max_items) // 5) if max_items else None)
+            eff_tier_c4 = "tier1" if gauntlet_datasets is not None else tier
+            lq_cap = None if gauntlet_datasets is not None else (8 if smoke else max_items)
+            bfcl_per = None if gauntlet_datasets is not None else (2 if smoke else (max(1, int(max_items) // 5) if max_items else None))
 
-            lq_items = load_liquidai_extraction(tier=tier, max_items=lq_cap, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
-            bfcl_items = load_bfcl_v3(tier=tier, per_split=bfcl_per, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
+            lq_items = load_liquidai_extraction(tier=eff_tier_c4, max_items=lq_cap, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
+            bfcl_items = load_bfcl_v3(tier=eff_tier_c4, per_split=bfcl_per, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
+            if gauntlet_datasets is not None:
+                lq_items = filter_list_by_gauntlet(lq_items, "liquidai_extraction", gauntlet_datasets)
+                bfcl_items = filter_list_by_gauntlet(bfcl_items, "bfcl_v3", gauntlet_datasets)
             if pkg_name == "fast-qwen4":
                 # Keep JSONSchemaBench compiler diagnostics out of the 50-case Cat-4 gate.
                 jsb_diag = {"compile_success_rate": None, "gct_p50_ms": None, "skipped_for_gate": True}
             else:
-                jsb_items = load_jsonschemabench(tier="tier1" if smoke else tier, per_subset=10 if smoke else None, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only)
+                jsb_items = load_jsonschemabench(
+                    tier="tier1" if (smoke or gauntlet_datasets is not None) else tier,
+                    per_subset=None if gauntlet_datasets is not None else (10 if smoke else None),
+                    lock=lock,
+                    cache_dir=cache_dir,
+                    local_files_only=local_files_only,
+                )
+                if gauntlet_datasets is not None and "jsonschemabench" in gauntlet_datasets:
+                    jsb_items = filter_list_by_gauntlet(jsb_items, "jsonschemabench", gauntlet_datasets)
                 # Auxiliary JSONSchemaBench llguidance compiler diagnostic (< 5s CPU)
                 jsb_diag = evaluate_jsonschemabench_compiler(jsb_items, llguidance_tokenizer=ltok)
 
@@ -3789,6 +3867,7 @@ def _run_cat5_worker(
     smoke: bool,
     home: Path,
     host_mem_gb: float,
+    gauntlet_datasets: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     from PIL import Image
 
@@ -3823,16 +3902,17 @@ def _run_cat5_worker(
     raw_ocr_suites = str(getattr(extra, "ocr_suites", "default") or "default").strip().lower()
     optional_on_all = raw_ocr_suites == "all"
 
-    olm_cap = 4 if smoke else max_items
-    ftn_cap = 2 if smoke else max_items
-    od_cap = 2 if smoke else max_items
-    cord_cap = 2 if smoke else max_items
-    gov_cap = 2 if smoke else max_items
+    eff_tier_c5 = "tier1" if gauntlet_datasets is not None else tier
+    olm_cap = None if gauntlet_datasets is not None else (4 if smoke else max_items)
+    ftn_cap = None if gauntlet_datasets is not None else (2 if smoke else max_items)
+    od_cap = None if gauntlet_datasets is not None else (2 if smoke else max_items)
+    cord_cap = None if gauntlet_datasets is not None else (2 if smoke else max_items)
+    gov_cap = None if gauntlet_datasets is not None else (2 if smoke else max_items)
 
     loaded: dict[str, list[dict[str, Any]]] = {}
     if "olmocr_bench" in suites:
         loaded["olmocr_bench"] = load_olmocr_bench(
-            tier=tier,
+            tier=eff_tier_c5,
             max_pages=olm_cap,
             download_pdfs=True,
             lock=lock,
@@ -3841,7 +3921,7 @@ def _run_cat5_worker(
         )
     if "fintabnet_otsl" in suites:
         loaded["fintabnet_otsl"] = load_fintabnet_otsl(
-            tier=tier,
+            tier=eff_tier_c5,
             max_items=ftn_cap,
             lock=lock,
             cache_dir=cache_dir,
@@ -3849,7 +3929,7 @@ def _run_cat5_worker(
         )
     if "omnidocbench_en" in suites:
         loaded["omnidocbench_en"] = load_omnidocbench_en(
-            tier=tier,
+            tier=eff_tier_c5,
             max_items=od_cap,
             download_images=True,
             lock=lock,
@@ -3858,7 +3938,7 @@ def _run_cat5_worker(
         )
     if "cord_v2" in suites:
         loaded["cord_v2"] = load_cord_v2(
-            tier=tier,
+            tier=eff_tier_c5,
             max_items=cord_cap,
             lock=lock,
             cache_dir=cache_dir,
@@ -3868,13 +3948,17 @@ def _run_cat5_worker(
         if vrdu_key in suites:
             loaded[vrdu_key] = load_vrdu(
                 vrdu_key,
-                tier=tier,
+                tier=eff_tier_c5,
                 max_items=gov_cap,
                 download_pdfs=True,
                 lock=lock,
                 cache_dir=cache_dir,
                 local_files_only=local_files_only,
             )
+    if gauntlet_datasets is not None:
+        for skey in list(loaded.keys()):
+            if skey in gauntlet_datasets:
+                loaded[skey] = filter_list_by_gauntlet(loaded[skey], skey, gauntlet_datasets)
     if "doclaynet_gov" in suites:
         try:
             dl_items = load_doclaynet_gov(
@@ -4920,17 +5004,21 @@ def _build_visual_retrieval_corpus(
     cache_dir: Path,
     local_files_only: bool,
     dpi: int = 150,
+    gauntlet_datasets: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Build deterministic `(id, source, query, image)` pairs from pinned Category 5 datasets."""
     from PIL import Image
 
-    per_src_cap = 2 if smoke else (max(1, int(max_items)) if max_items is not None else (6 if tier == "tier1" else 20))
+    eff_tier_vr = "tier1" if gauntlet_datasets is not None else tier
+    per_src_cap = None if gauntlet_datasets is not None else (2 if smoke else (max(1, int(max_items)) if max_items is not None else (6 if tier == "tier1" else 20)))
     corpus: list[dict[str, Any]] = []
     for suite in suites:
         if suite == "fintabnet_otsl":
             raw_items = load_fintabnet_otsl(
-                tier=tier, max_items=per_src_cap, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only
+                tier=eff_tier_vr, max_items=per_src_cap, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only
             )
+            if gauntlet_datasets is not None and suite in gauntlet_datasets:
+                raw_items = filter_list_by_gauntlet(raw_items, suite, gauntlet_datasets)
             for it in raw_items:
                 q = _extract_visual_retrieval_query(suite, it)
                 if len(q) < 4:
@@ -4945,13 +5033,15 @@ def _build_visual_retrieval_corpus(
                 )
         elif suite == "omnidocbench_en":
             raw_items = load_omnidocbench_en(
-                tier=tier,
+                tier=eff_tier_vr,
                 max_items=per_src_cap,
                 download_images=True,
                 lock=lock,
                 cache_dir=cache_dir,
                 local_files_only=local_files_only,
             )
+            if gauntlet_datasets is not None and suite in gauntlet_datasets:
+                raw_items = filter_list_by_gauntlet(raw_items, suite, gauntlet_datasets)
             for it in raw_items:
                 q = _extract_visual_retrieval_query(suite, it)
                 if len(q) < 4:
@@ -4961,8 +5051,10 @@ def _build_visual_retrieval_corpus(
                 corpus.append({"id": f"{suite}:{it['id']}", "source": suite, "query": q, "image": pil})
         elif suite == "cord_v2":
             raw_items = load_cord_v2(
-                tier=tier, max_items=per_src_cap, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only
+                tier=eff_tier_vr, max_items=per_src_cap, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only
             )
+            if gauntlet_datasets is not None and suite in gauntlet_datasets:
+                raw_items = filter_list_by_gauntlet(raw_items, suite, gauntlet_datasets)
             for it in raw_items:
                 q = _extract_visual_retrieval_query(suite, it)
                 if len(q) < 4:
@@ -4977,13 +5069,15 @@ def _build_visual_retrieval_corpus(
                 )
         elif suite == "olmocr_bench":
             raw_items = load_olmocr_bench(
-                tier=tier,
+                tier=eff_tier_vr,
                 max_pages=per_src_cap,
                 download_pdfs=True,
                 lock=lock,
                 cache_dir=cache_dir,
                 local_files_only=local_files_only,
             )
+            if gauntlet_datasets is not None and suite in gauntlet_datasets:
+                raw_items = filter_list_by_gauntlet(raw_items, suite, gauntlet_datasets)
             for it in raw_items:
                 q = _extract_visual_retrieval_query(suite, it)
                 if len(q) < 4:
@@ -5071,6 +5165,7 @@ def _run_visual_retrieval_worker(
     smoke: bool,
     home: Path,
     host_mem_gb: float,
+    gauntlet_datasets: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Run cross-modal text-to-page-image retrieval for `fast-embeddinggemma-2-vision` or `fast-pplx-vision`."""
     from PIL import Image
@@ -5085,6 +5180,7 @@ def _run_visual_retrieval_worker(
         cache_dir=cache_dir,
         local_files_only=local_files_only,
         dpi=int(extra.ocr_dpi),
+        gauntlet_datasets=gauntlet_datasets,
     )
     if not corpus:
         return []
@@ -5252,6 +5348,10 @@ def _run_worker_main(args: argparse.Namespace) -> int:
     host_mem = _host_mem_gb(env_meta)
     pkg_name = str(args.worker_package)
     extra = _parse_extra_flags(shlex.split(args.worker_extra_flags or ""))
+    _, gauntlet_datasets, _ = _resolve_gauntlet_slice(
+        getattr(args, "slice", "default"),
+        getattr(args, "gauntlet_manifest", None),
+    )
 
     if pkg_name == "openai-chat":
         home = _REPO_ROOT
@@ -5303,6 +5403,7 @@ def _run_worker_main(args: argparse.Namespace) -> int:
                     coreai_python=args.coreai_python,
                     pplx_mlx_path=args.pplx_mlx_path,
                     max_coarse_tokens=max_coarse_tokens,
+                    gauntlet_datasets=gauntlet_datasets,
                 )
             except FileNotFoundError as exc:
                 if pkg_name.startswith(("public-", "coreai-", "coreml-")):
@@ -5349,6 +5450,7 @@ def _run_worker_main(args: argparse.Namespace) -> int:
                             home=home,
                             host_mem_gb=host_mem,
                             coreai_python=args.coreai_python,
+                            gauntlet_datasets=gauntlet_datasets,
                         )
                     )
                 except FileNotFoundError as exc:
@@ -5376,6 +5478,7 @@ def _run_worker_main(args: argparse.Namespace) -> int:
                 smoke=bool(args.smoke),
                 home=home,
                 host_mem_gb=host_mem,
+                gauntlet_datasets=gauntlet_datasets,
             )
         elif pkg_name in _CAT5_PACKAGES:
             try:
@@ -5391,6 +5494,7 @@ def _run_worker_main(args: argparse.Namespace) -> int:
                     smoke=bool(args.smoke),
                     home=home,
                     host_mem_gb=host_mem,
+                    gauntlet_datasets=gauntlet_datasets,
                 )
             except FileNotFoundError as exc:
                 if pkg_name.startswith(("public-", "coreai-", "coreml-")):
@@ -5427,6 +5531,7 @@ def _run_worker_main(args: argparse.Namespace) -> int:
                             host_mem_gb=host_mem,
                             coreai_python=args.coreai_python,
                             coreai_variant_override=ca_var,
+                            gauntlet_datasets=gauntlet_datasets,
                         )
                     )
                 except FileNotFoundError as exc:
@@ -5469,6 +5574,7 @@ def _run_worker_main(args: argparse.Namespace) -> int:
                     openai_url=args.openai_url,
                     openai_model=args.openai_model,
                     coreai_python=args.coreai_python,
+                    gauntlet_datasets=gauntlet_datasets,
                 )
             except FileNotFoundError as exc:
                 if pkg_name.startswith(("public-", "coreai-")):
@@ -5548,6 +5654,10 @@ def _spawn_isolated_worker(
         cmd.extend(["--pplx-mlx-path", str(args.pplx_mlx_path)])
     if getattr(args, "max_coarse_tokens", None) is not None:
         cmd.extend(["--max-coarse-tokens", str(int(args.max_coarse_tokens))])
+    if getattr(args, "slice", "default") not in (None, "", "default"):
+        cmd.extend(["--slice", str(args.slice)])
+    if getattr(args, "gauntlet_manifest", None):
+        cmd.extend(["--gauntlet-manifest", str(args.gauntlet_manifest)])
 
     env = dict(os.environ)
     env["M4_GPU_LOCK_HELD"] = "1"
@@ -6228,10 +6338,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
     abba_arms = [parse_abba_arm(x) for x in (args.abba_compare or [])]
     opt_lock_path = getattr(args, "lock_path", None)
     opt_min_free_gib = getattr(args, "min_free_mem_gib", None)
+    gauntlet_profile, _, gauntlet_sha = _resolve_gauntlet_slice(
+        getattr(args, "slice", "default"),
+        getattr(args, "gauntlet_manifest", None),
+    )
     if args.dry_run:
         plan = {
             "dry_run": True,
             "tier": args.tier,
+            "slice": gauntlet_profile or "default",
+            "gauntlet_manifest_sha256": gauntlet_sha,
             "smoke": bool(args.smoke),
             "max_coarse_tokens": args.max_coarse_tokens,
             "packages": pkg_names,
@@ -6346,6 +6462,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "schema_version": 1,
         "timestamp_epoch": int(time.time()),
         "tier": args.tier,
+        "slice": gauntlet_profile or "default",
+        "gauntlet_manifest_sha256": gauntlet_sha,
         "smoke": bool(args.smoke),
         "environment": {
             "hw_model": env_meta.get("hw_model"),
@@ -6451,6 +6569,17 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("--extra-args", default="", help="Forwarded worker flags (e.g. '--mode hetero2')")
     rn.add_argument("--max-coarse-tokens", type=int, default=None, help="Optional token cap for LegalBench-RAG coarse passages (e.g. 512)")
     rn.add_argument("--max-items", type=int, default=None, help="Optional per-sub-benchmark item cap")
+    rn.add_argument(
+        "--slice",
+        choices=("default", "hardest", "standard", "text-2m"),
+        default="default",
+        help="Optional pinned hardest-gauntlet slice (hardest/standard or ultra-fast text-2m)",
+    )
+    rn.add_argument(
+        "--gauntlet-manifest",
+        default=None,
+        help="Optional path to hardest_gauntlet.lock.json (defaults to configs/hardest_gauntlet.lock.json)",
+    )
     rn.add_argument("--smoke", action="store_true", help="Fast end-to-end smoke slice across selected packages")
     rn.add_argument("--openai-url", default=None)
     rn.add_argument("--openai-model", default=None)
@@ -6502,6 +6631,8 @@ def build_parser() -> argparse.ArgumentParser:
     wk.add_argument("--cache-dir", default=None)
     wk.add_argument("--local-files-only", action="store_true")
     wk.add_argument("--max-items", type=int, default=None)
+    wk.add_argument("--slice", choices=("default", "hardest", "standard", "text-2m"), default="default")
+    wk.add_argument("--gauntlet-manifest", default=None)
     wk.add_argument("--smoke", action="store_true")
     wk.add_argument("--include-unconstrained-baseline", action="store_true")
     wk.add_argument("--no-wired-limit", action="store_true")
