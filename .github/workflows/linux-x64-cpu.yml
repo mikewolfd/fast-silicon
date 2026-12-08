@@ -220,12 +220,8 @@ jobs:
             packages/fast-shared/tests/test_vpack_v3_cpu.py \
             packages/fast-shared/tests/test_hybrid_rerank_cpu.py
 
-      - name: Optional QEMU x86_64 multi-CPU-model runtime verification
+      - name: Native AVX-512 tier matrix + QEMU auto-downgrade verification
         run: |
-          if ! command -v qemu-x86_64 >/dev/null 2>&1; then
-            echo "qemu-x86_64 not installed; skipping emulated CPU model matrix."
-            exit 0
-          fi
           python - <<'PY'
           import os
           import pathlib
@@ -331,7 +327,7 @@ jobs:
               for (int i = 0; i < Q * N; ++i) {
                   if (std::fabs(cur_i8[i] - ref_i8[i]) > 1e-4f) { std::fprintf(stderr, "i8 diff at %d\n", i); return 4; }
                   if (std::fabs(cur_nf4[i] - ref_nf4[i]) > 1e-4f) { std::fprintf(stderr, "nf4 diff at %d\n", i); return 5; }
-                  if (std::fabs(cur_pq[i] - ref_pq[i]) > 1e-3f) { std::fprintf(stderr, "pq diff at %d\n", i); return 6; }
+                  if (std::fabs(cur_pq[i] - ref_pq[i]) > 1e-4f) { std::fprintf(stderr, "pq diff at %d\n", i); return 6; }
                   if (std::fabs(cur_gw[i] - ref_gw[i]) > 1e-4f) { std::fprintf(stderr, "gw diff at %d\n", i); return 7; }
               }
               for (int i = 0; i < Q * 5; ++i) {
@@ -346,9 +342,7 @@ jobs:
 
           cxx = shutil.which("g++")
           assert cxx is not None
-          avail = subprocess.run(["qemu-x86_64", "-cpu", "help"], capture_output=True, text=True).stdout
-          true_chk = subprocess.run(["qemu-x86_64", "-cpu", "Nehalem", "/bin/true"], capture_output=True, text=True)
-          print(f"QEMU /bin/true Nehalem rc={true_chk.returncode} stderr={true_chk.stderr.strip()}")
+          isa = ck.detect_cpu_isa(refresh=True)
           with tempfile.TemporaryDirectory() as td:
               tdp = pathlib.Path(td)
               lib_path, _ = ck.build_multi_isa_x86_shared_lib(
@@ -371,38 +365,68 @@ jobs:
                   check=True,
               )
 
-              cases = [
-                  ("Nehalem", "sse42", {}),
-                  ("Haswell", "avx2", {}),
-                  ("Skylake-Server", "avx512_bw", {}),
-                  ("Skylake-Server", "avx2", {"FAST_SILICON_AVOID_SKYLAKE_AVX512": "1"}),
-                  ("Cascadelake-Server", "avx512_vnni", {}),
-                  ("Cascadelake-Server", "avx2", {"FAST_SILICON_AVOID_SKYLAKE_AVX512": "1"}),
-                  ("SapphireRapids", "avx512", {}),
-              ]
-              ran = 0
-              failures = []
-              for cpu_model, expected_tier, extra_env in cases:
-                  if cpu_model not in avail:
-                      print(f"SKIP qemu model {cpu_model} (not supported by runner qemu)")
-                      continue
+              # 1. Native host silicon matrix across EVERY tier supported by runner CPU (incl. real AVX-512!)
+              native_tiers = ["portable_cpp"]
+              if isa.get("x86_sse42") and isa.get("x86_ssse3") and isa.get("x86_popcnt"):
+                  native_tiers.append("sse42")
+              if isa.get("x86_avx2") and isa.get("x86_fma") and isa.get("x86_f16c"):
+                  native_tiers.append("avx2")
+              if isa.get("x86_avx_vnni"):
+                  native_tiers.append("avx2_vnni")
+              if isa.get("x86_avx512_bw"):
+                  native_tiers.append("avx512_bw")
+              if isa.get("x86_avx512_vnni"):
+                  native_tiers.append("avx512_vnni")
+              if isa.get("x86_avx512_vnni") and isa.get("x86_avx512_vpopcntdq"):
+                  native_tiers.append("avx512")
+
+              for tier in native_tiers:
                   env = os.environ.copy()
-                  env.pop("FAST_SILICON_CPU_BACKEND", None)
-                  env.pop("FAST_SILICON_AVOID_SKYLAKE_AVX512", None)
-                  env.update(extra_env)
+                  env["FAST_SILICON_CPU_BACKEND"] = tier
                   proc = subprocess.run(
-                      ["qemu-x86_64", "-cpu", cpu_model, str(harness_bin), expected_tier],
+                      [str(harness_bin), tier],
                       env=env,
                       capture_output=True,
                       text=True,
-                      timeout=60,
+                      timeout=30,
                   )
-                  print(f"QEMU -cpu {cpu_model} env={extra_env}: rc={proc.returncode} stdout={proc.stdout.strip()!r} stderr={proc.stderr.strip()!r}")
-                  if proc.returncode != 0:
-                      failures.append((cpu_model, extra_env, proc.returncode, proc.stderr.strip()))
-                  ran += 1
-              assert ran >= 2, f"Expected at least 2 QEMU CPU models to run, ran {ran}"
-              if failures:
-                  print("QEMU FAILURES:", failures, file=sys.stderr)
-                  sys.exit(1)
+                  print(f"NATIVE tier={tier}: rc={proc.returncode} {proc.stdout.strip()} {proc.stderr.strip()}")
+                  assert proc.returncode == 0, f"Native tier {tier} failed: {proc.stderr}"
+
+              # 2. QEMU auto-downgrade matrix (only on CPU models supported by runner qemu TCG + glibc)
+              if not shutil.which("qemu-x86_64"):
+                  print("qemu-x86_64 not installed; skipping emulated downgrade matrix.")
+              else:
+                  qemu_cases = [
+                      ("qemu64", "portable_cpp"),
+                      ("qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt", "sse42"),
+                      ("SandyBridge", "sse42"),
+                      ("Haswell,-fma", "sse42"),
+                      ("Haswell", "avx2"),
+                  ]
+                  ran = 0
+                  for cpu_model, expected_tier in qemu_cases:
+                      probe = subprocess.run(
+                          ["qemu-x86_64", "-cpu", cpu_model, "/bin/true"],
+                          capture_output=True,
+                          text=True,
+                          timeout=15,
+                      )
+                      if probe.returncode != 0:
+                          print(f"SKIP qemu -cpu {cpu_model} (/bin/true rc={probe.returncode})")
+                          continue
+                      env = os.environ.copy()
+                      env.pop("FAST_SILICON_CPU_BACKEND", None)
+                      env.pop("FAST_SILICON_AVOID_SKYLAKE_AVX512", None)
+                      proc = subprocess.run(
+                          ["qemu-x86_64", "-cpu", cpu_model, str(harness_bin), expected_tier],
+                          env=env,
+                          capture_output=True,
+                          text=True,
+                          timeout=60,
+                      )
+                      print(f"QEMU -cpu {cpu_model}: rc={proc.returncode} stdout={proc.stdout.strip()!r} stderr={proc.stderr.strip()!r}")
+                      assert proc.returncode == 0, f"QEMU parity failed for {cpu_model}: {proc.stderr}"
+                      ran += 1
+                  assert ran >= 2, f"Expected at least 2 QEMU downgrade models to run, ran {ran}"
           PY
