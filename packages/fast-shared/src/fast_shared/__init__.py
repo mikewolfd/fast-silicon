@@ -227,6 +227,26 @@ from .ir_dtype_guard import (
     check_mlx_source,
     validate_export_quant_dtypes,
 )
+from .weighted_cvp import (
+    DEFAULT_H_DIAG_DAMP_RATIO,
+    DEFAULT_H_DIAG_EPS,
+    DEFAULT_WEIGHTED_E8_ALPHA_GRID_2B,
+    DEFAULT_WEIGHTED_E8_ALPHA_GRID_3B,
+    DEFAULT_WEIGHTED_L5_ALPHA_GRID_R4,
+    FwhtGateDecision,
+    WeightedHDiagAccumulator,
+    apply_swiglu_esg_permutation,
+    compute_esg_permutation,
+    nearest_d8_bounded_weighted,
+    nearest_e8_bounded_weighted,
+    normalize_h_diag_blocks,
+    quantize_e8_weighted_cvp,
+    quantize_l5_r4_weighted_cvp,
+    select_fwht_vs_zero_fwht,
+    validate_h_diag,
+    weighted_group_scale,
+    weighted_h_error,
+)
 _OPTIONAL_IMPORT_ERRORS: dict[str, ImportError] = {}
 
 _LAZY_MLX_MODULES: dict[str, tuple[str, tuple[str, ...]]] = {
@@ -1452,6 +1472,24 @@ __all__ = [
     "save_l5_model_dir",
     "split_l5_q_proj_to_q_gate",
     "write_l5_manifest",
+    "DEFAULT_H_DIAG_DAMP_RATIO",
+    "DEFAULT_H_DIAG_EPS",
+    "DEFAULT_WEIGHTED_E8_ALPHA_GRID_2B",
+    "DEFAULT_WEIGHTED_E8_ALPHA_GRID_3B",
+    "DEFAULT_WEIGHTED_L5_ALPHA_GRID_R4",
+    "FwhtGateDecision",
+    "WeightedHDiagAccumulator",
+    "apply_swiglu_esg_permutation",
+    "compute_esg_permutation",
+    "nearest_d8_bounded_weighted",
+    "nearest_e8_bounded_weighted",
+    "normalize_h_diag_blocks",
+    "quantize_e8_weighted_cvp",
+    "quantize_l5_r4_weighted_cvp",
+    "select_fwht_vs_zero_fwht",
+    "validate_h_diag",
+    "weighted_group_scale",
+    "weighted_h_error",
 ]
 
 
