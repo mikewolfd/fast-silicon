@@ -640,7 +640,7 @@ class CalibrationProfile:
                 raise ValueError("Expected finite, non-negative decision widths.")
         if self.on_mismatch not in (None, "uncertain", "answer", "error"):
             raise ValueError(f"Unsupported mismatch policy {self.on_mismatch!r}")
-        if any(not _SETUP_VARIANT_FIELDS <= setup.keys() <= _SETUP_VARIANT_FIELDS | {"macos_build"}
+        if any(not _SETUP_VARIANT_FIELDS <= setup.keys() <= _SETUP_VARIANT_FIELDS | {"macos_build", "batch_size"}
                for setup in self.verified_on or ()):
             raise ValueError("Each verified setup must identify its MLX version and chip family.")
 

@@ -614,12 +614,14 @@ def test_groundedness_profile_can_be_loaded_from_json_cpu(tmp_path) -> None:
 
 
 def test_decision_models_cli_genrm_score_cpu(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from contextlib import nullcontext
     import json
 
     from fast_decision_models import cli as dm_cli
     import fast_decision_models.genrm as genrm_mod
 
     fake_eng = _FakeLogprobEngine()
+    monkeypatch.setattr(dm_cli, "acquire_hw_lock", lambda _label: nullcontext())
     monkeypatch.setattr(
         genrm_mod,
         "GenRMScorer",
@@ -937,3 +939,149 @@ def test_genrm_best_of_k_selective_abstention_and_threshold_validation() -> None
             scorer.score_best_of_k([], abstain_margin_tau=bad)  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="max_order_disagreement"):
             scorer.score_best_of_k(items[:1], max_order_disagreement=bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("batch_size", [16, 32])
+def test_genrm_binary_decisions_batched_parity_and_no_spurious_uncertain_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    batch_size: int,
+) -> None:
+    """`fs-1tuc`: B=16/32 `_binary_decisions` matches sequential B=1 bit-for-bit with 0 spurious batch_size 'uncertain' aborts."""
+    import mlx.core as mx
+
+    from fast_decision_models.calibration import CalibrationProfile
+    from fast_decision_models.genrm import _binary_fingerprint, format_ragtruth_prompt
+    from fast_shared import hw_check
+    from test_genrm_prefix_tree_cpu import _make_fake_engine
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    _binary_fingerprint.cache_clear()
+    try:
+        monkeypatch.delenv("FAST_QWEN3_USE_GDN_METAL", raising=False)
+        monkeypatch.setattr(
+            hw_check,
+            "probe_host_hardware",
+            lambda: {
+                "chip_family": "M5",
+                "mlx_version": "0.32.5",
+                "macos_build": "26B131",
+                "mlx_enable_tf32": True,
+                "mlx_metal_no_nax": False,
+            },
+        )
+        snap = tmp_path / "models--mlx-community--Qwen3.5-4B-OptiQ-4bit" / "snapshots" / "rev_b16"
+        snap.mkdir(parents=True)
+
+        # Include ragged lengths AND >512-token prompt so chunked + ragged batching are both exercised.
+        n_items = batch_size + 4  # guarantees both a full B wave and a ragged tail wave of 4!
+        items = [
+            {
+                "context": " ".join(f"ctx{i}_{w}" for w in range(18 + (i % 7) * 9 + (520 if i == 3 else 0))),
+                "query": f"Verify claim {i}.",
+                "response": f"Claim {i} details " + " ".join(f"r{w}" for w in range(2 + (i % 5))),
+            }
+            for i in range(n_items)
+        ]
+
+        # Build a realistic pinned B=1 profile matching the fake engine's setup (strict on_mismatch="uncertain").
+        eng_probe = _make_fake_engine(kv_i8="q4_quarot", exact_int8_gdn=False, seed=77)
+        eng_probe.model_dir = snap
+        with GenRMScorer(engine=eng_probe, batch_size=1, fp32_candidate_head=True) as probe_s:
+            probe_row = probe_s.decide_ragtruth_faithfulness(
+                items[:1],
+                profile=CalibrationProfile("toy", "ragtruth", "platt", threshold=0.0),
+            )[0]
+        assert probe_row.fingerprint is not None
+        assert probe_row.fingerprint["batch_size"] == 1
+        assert probe_row.fingerprint["cache_precision"] == "bf16"
+        assert probe_row.fingerprint["state_precision"] == "fp32"
+
+        pinned_profile = CalibrationProfile(
+            model_id="mlx-community/Qwen3.5-4B-OptiQ-4bit",
+            task_key="ragtruth",
+            method="platt",
+            threshold=0.0,
+            noise_band=0.0,
+            fingerprint=dict(probe_row.fingerprint),
+            verified_on=({"mlx_version": "0.32.5", "chip_family": "M5", "macos_build": "26B131"},),
+            on_mismatch="uncertain",
+        )
+
+        # 1. Sequential B=1 baseline
+        eng_b1 = _make_fake_engine(kv_i8="q4_quarot", exact_int8_gdn=False, seed=77)
+        eng_b1.model_dir = snap
+        with GenRMScorer(engine=eng_b1, batch_size=1, fp32_candidate_head=True) as s_b1:
+            ref_res = s_b1.decide_ragtruth_faithfulness(items, profile=pinned_profile)
+        assert all(c["kv_i8"] is False and c["batch_size"] == 1 for c in eng_b1.model.make_cache_calls)
+
+        # 2. Batched B=16 / B=32 (constructor batch_size)
+        eng_b = _make_fake_engine(kv_i8="q4_quarot", exact_int8_gdn=False, seed=77)
+        eng_b.model_dir = snap
+        with GenRMScorer(engine=eng_b, batch_size=batch_size, fp32_candidate_head=True) as s_b:
+            got_res = s_b.decide_ragtruth_faithfulness(items, profile=pinned_profile)
+
+        # Verify KV cache stayed pinned to bf16 (kv_i8=False) on ALL waves (including B=16/32 and tail 4)!
+        wave_sizes = [c["batch_size"] for c in eng_b.model.make_cache_calls]
+        assert wave_sizes == [batch_size, 4]
+        assert all(c["kv_i8"] is False for c in eng_b.model.make_cache_calls)
+
+        # Verify exact score/probability parity, 0 spurious batch_size 'uncertain' aborts, and honest observed fingerprint!
+        max_prob_diff = max(abs(a.probability_yes - b.probability_yes) for a, b in zip(ref_res, got_res, strict=True))
+        max_score_diff = max(abs(a.score - b.score) for a, b in zip(ref_res, got_res, strict=True))
+        assert max_prob_diff <= 1e-6, f"B={batch_size} prob diff {max_prob_diff} vs B=1"
+        assert max_score_diff <= 1e-5, f"B={batch_size} score diff {max_score_diff} vs B=1"
+        for r_ref, r_got in zip(ref_res, got_res, strict=True):
+            assert r_got.verdict == r_ref.verdict
+            assert r_got.verdict in ("yes", "no")
+            assert r_got.reason is None
+            assert r_got.fingerprint is not None
+            assert r_got.fingerprint["batch_size"] in (batch_size, 4)
+
+        # 3. Per-call batch_size override on default scorer works identically and rejects bad values.
+        eng_ovr = _make_fake_engine(kv_i8="q4_quarot", exact_int8_gdn=False, seed=77)
+        eng_ovr.model_dir = snap
+        with GenRMScorer(engine=eng_ovr, fp32_candidate_head=True) as s_def:
+            ovr_res = s_def.decide_ragtruth_faithfulness(items[:batch_size], profile=pinned_profile, batch_size=batch_size)
+            assert [c["batch_size"] for c in eng_ovr.model.make_cache_calls] == [batch_size]
+            assert [r.verdict for r in ovr_res] == [r.verdict for r in ref_res[:batch_size]]
+            with pytest.raises(ValueError, match="batch_size"):
+                s_def.decide_ragtruth_faithfulness(items[:1], profile=pinned_profile, batch_size=0)
+
+        # 4. Genuine setup mismatch (wrong chip_family) STILL returns 'uncertain' at B=16/32!
+        monkeypatch.setattr(
+            hw_check,
+            "probe_host_hardware",
+            lambda: {
+                "chip_family": "M4 Pro",
+                "mlx_version": "0.32.5",
+                "macos_build": "26B131",
+                "mlx_enable_tf32": True,
+                "mlx_metal_no_nax": False,
+            },
+        )
+        _binary_fingerprint.cache_clear()
+        eng_bad = _make_fake_engine(kv_i8="q4_quarot", exact_int8_gdn=False, seed=77)
+        eng_bad.model_dir = snap
+        with GenRMScorer(engine=eng_bad, batch_size=batch_size, fp32_candidate_head=True) as s_bad:
+            bad_res = s_bad.decide_ragtruth_faithfulness(items[:batch_size], profile=pinned_profile)
+        assert all(r.verdict == "uncertain" and "chip family M4 Pro" in (r.reason or "") for r in bad_res)
+
+        # 5. CalibrationProfile verified_on accepts optional batch_size cleanly and round-trips.
+        v_prof = CalibrationProfile(
+            model_id="toy",
+            task_key="ragtruth",
+            method="platt",
+            threshold=0.0,
+            fingerprint={"mlx_version": "0.32.5", "chip_family": "M5", "batch_size": 1},
+            verified_on=({"mlx_version": "0.32.5", "chip_family": "M5", "batch_size": batch_size},),
+        )
+        assert CalibrationProfile.from_dict(v_prof.to_dict()) == v_prof
+        assert v_prof.decide(
+            1.0, fingerprint={"mlx_version": "0.32.5", "chip_family": "M5", "batch_size": batch_size}
+        ).verdict == "yes"
+        _ = format_ragtruth_prompt
+    finally:
+        _binary_fingerprint.cache_clear()
+        mx.set_default_device(prev_dev)

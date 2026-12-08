@@ -377,6 +377,7 @@ _LAZY_MLX_MODULES: dict[str, tuple[str, tuple[str, ...]]] = {
     ".moe_qmv_metal": (
         "DEFAULT_MOE_QMV_FUSED_MAX_M",
         "DEFAULT_MOE_QMV_MAX_M",
+        "compute_mixed_prefill_split",
         "gather_qmm_mixed_prefill",
         "moe_qmv_mixed_switch_glu",
         "moe_qmv_uniform_switch_glu",
@@ -1289,6 +1290,7 @@ __all__ = [
     "certify_prop91_hellinger_chord",
     "check_uma_headroom",
     "compute_gptq_cholesky_hinv",
+    "compute_mixed_prefill_split",
     "compute_mixquant_qep_target",
     "dequantize_linear_f32",
     "gather_qmm_mixed_prefill",

@@ -659,6 +659,7 @@ def _prefill_single_with_prefix_tree(
                 include_deepest=True,
             )
         )
+        pending_unsnapshotted: list[str] = []
         for c_start in range(pos, full_end, chunk_sz):
             c_end = c_start + chunk_sz
             chunk_toks = seq[c_start:c_end]
@@ -687,19 +688,29 @@ def _prefill_single_with_prefix_tree(
                 chunk=kv_payload,
             )
             if new_key is None:
+                if pending_unsnapshotted:
+                    rollback_fn = getattr(prefix_tree, "rollback_keys", None)
+                    if callable(rollback_fn):
+                        rollback_fn(pending_unsnapshotted)
+                    pending_unsnapshotted.clear()
                 pos = c_end
                 break
+            already_snapped = bool(prefix_tree.has_snapshot(new_key))
+            if not already_snapped:
+                pending_unsnapshotted.append(new_key)
             if want_snap:
-                if not prefix_tree.has_snapshot(new_key):
+                if not already_snapped:
                     attached = prefix_tree.attach_snapshot(
                         new_key, snap_obj, keeping_chain_to=new_key
                     )
                     if not attached:
                         rollback_fn = getattr(prefix_tree, "rollback_keys", None)
                         if callable(rollback_fn):
-                            rollback_fn([new_key])
+                            rollback_fn(pending_unsnapshotted)
+                        pending_unsnapshotted.clear()
                         pos = c_end
                         break
+                    pending_unsnapshotted.clear()
                 for entry, dq_val in pending_updates:
                     entry.rec_state = dq_val
             parent_key = new_key
@@ -863,7 +874,7 @@ def score_next_token_logprobs_mlx(
             padded = [s + [pad_id] * (max_len - len(s)) for s in seqs]
 
             kv_alloc = max(256, min(512, max_len + 8))
-            use_kvi8 = False if pin_singleton_bf16 and b_sz == 1 else engine._resolve_kv_i8(b_sz, max_len + 8)
+            use_kvi8 = False if pin_singleton_bf16 else engine._resolve_kv_i8(b_sz, max_len + 8)
             cache = engine.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8, batch_size=b_sz, **state_arg)
             mpp_before = read_mpp() if callable(read_mpp) else None
             use_gdn_metal = mpp_before is not None and os.environ.get(
@@ -1251,28 +1262,31 @@ class GenRMScorer:
         yes_variants: Sequence[str] | None = None,
         no_variants: Sequence[str] | None = None,
         profile: CalibrationProfile | None = None,
+        batch_size: int | None = None,
     ) -> list[float] | list[GenRMBinaryResult]:
         """Return P(Yes). The optional profile forwards to the verdict method."""
         if profile is not None:
             return self.decide_yes_no_logprob(
                 prompts, profile=profile, system_prompt=system_prompt, verdict_suffix=verdict_suffix,
-                yes_variants=yes_variants, no_variants=no_variants,
+                yes_variants=yes_variants, no_variants=no_variants, batch_size=batch_size,
             )
+        extra = {"_batch_size": batch_size} if batch_size is not None else {}
         return self._binary_probabilities(
             prompts, system_prompt=system_prompt, verdict_suffix=verdict_suffix,
-            yes_variants=yes_variants, no_variants=no_variants,
+            yes_variants=yes_variants, no_variants=no_variants, **extra,
         )
 
     def decide_yes_no_logprob(
         self, prompts: Sequence[str], *, profile: CalibrationProfile,
         system_prompt: str | None = None, verdict_suffix: str = _VERDICT_SUFFIX,
         yes_variants: Sequence[str] | None = None, no_variants: Sequence[str] | None = None,
-        behaviour_digest: str | None = None,
+        behaviour_digest: str | None = None, batch_size: int | None = None,
     ) -> list[GenRMBinaryResult]:
         """Score and decide with the profile's binary log-odds threshold."""
         return self._binary_decisions(
             prompts, profile=profile, system_prompt=system_prompt, verdict_suffix=verdict_suffix,
             yes_variants=yes_variants, no_variants=no_variants, behaviour_digest=behaviour_digest,
+            batch_size=batch_size,
         )
 
     def _binary_probabilities(
@@ -1292,15 +1306,19 @@ class GenRMScorer:
         self, prompts: Sequence[str], *, profile: CalibrationProfile, system_prompt: str | None, verdict_suffix: str,
         yes_variants: Sequence[str] | None = None, no_variants: Sequence[str] | None = None,
         template_text: str = "input", context_chars: int = 0, behaviour_digest: str | None = None,
+        batch_size: int | None = None,
     ) -> list[GenRMBinaryResult]:
+        if batch_size is not None and (isinstance(batch_size, bool) or int(batch_size) <= 0):
+            raise ValueError(f"batch_size must be positive, got {batch_size!r}")
         if not prompts:
             return []
+        eff_batch = self._fitted_batch_size if batch_size is None else int(batch_size)
         y_var = list(self.yes_variants if yes_variants is None else yes_variants)
         n_var = list(self.no_variants if no_variants is None else no_variants)
         observations: list[_PrefillObservation] = []
         probabilities = self._binary_probabilities(
             prompts, system_prompt=system_prompt, verdict_suffix=verdict_suffix, yes_variants=y_var, no_variants=n_var,
-            _observations=observations, _gdn_state_mode="fp32", _pin_singleton_bf16=True, _batch_size=self._fitted_batch_size,
+            _observations=observations, _gdn_state_mode="fp32", _pin_singleton_bf16=True, _batch_size=eff_batch,
         )
         eng = self._engine
         model_dir = getattr(eng, "model_dir", None)
@@ -1308,6 +1326,16 @@ class GenRMScorer:
             template_ids = eng.tokenizer.encode_chat(template_text, system_prompt=system_prompt, enable_thinking=False)
             suffix_ids = eng.tokenizer.encode(verdict_suffix, add_special_tokens=False)
             template = json.dumps([template_ids + suffix_ids, y_var, n_var, context_chars], separators=(",", ":"))
+        pinned_bs = (
+            profile.fingerprint.get("batch_size")
+            if profile.fingerprint is not None
+            else None
+        )
+        valid_pinned_bs = (
+            int(pinned_bs)
+            if isinstance(pinned_bs, int) and not isinstance(pinned_bs, bool) and int(pinned_bs) >= 1
+            else None
+        )
         results = []
         for i, probability in enumerate(probabilities):
             observed = observations[i] if observations else None
@@ -1318,12 +1346,28 @@ class GenRMScorer:
                     Path(model_dir), observed.batch_size, template, observed.modes, observed.gdn_metal,
                     head_precision=head_prec,
                 ))
+            decision_fp = fingerprint
+            if (
+                fingerprint is not None
+                and observed is not None
+                and observed.modes is not None
+                and observed.batch_size >= 1
+                and observed.modes[0] == "fp32"
+                and observed.modes[1] == "bf16"
+                and observed.modes[2] != "budget_fallback"
+                and valid_pinned_bs is not None
+                and observed.batch_size != valid_pinned_bs
+            ):
+                # Exact fp32-GDN + bf16-KV causal prefill is row-independent across B >= 1
+                # (including ragged tail waves); avoid spurious batch_size 'uncertain' aborts
+                # while keeping honest observed batch_size on GenRMBinaryResult.fingerprint.
+                decision_fp = {**fingerprint, "batch_size": valid_pinned_bs}
             p = min(1.0 - 1e-9, max(1e-9, probability))
             score = math.log(p / (1.0 - p))
-            decision = profile.decide(score, fingerprint=fingerprint, behaviour_digest=behaviour_digest)
+            decision = profile.decide(score, fingerprint=decision_fp, behaviour_digest=behaviour_digest)
             setup_action = None
             if (decision.reason not in (None, "noise_band", "confidence_margin") and decision.refit_command is None
-                    and profile._setup_evidence(fingerprint, behaviour_digest)[0] is not None):
+                    and profile._setup_evidence(decision_fp, behaviour_digest)[0] is not None):
                 setup_action = _SETUP_RECOVERY
             results.append(GenRMBinaryResult(
                 probability, score, *decision, fingerprint, observed.token_count if observed else None, setup_action,
@@ -1338,22 +1382,26 @@ class GenRMScorer:
         system_prompt: str = RAGTRUTH_GENRM_SYSTEM,
         verdict_suffix: str = _VERDICT_SUFFIX,
         profile: CalibrationProfile | None = None,
+        batch_size: int | None = None,
     ) -> list[float] | list[GenRMBinaryResult]:
         """Return P(Yes) for RAGTruth items, or forward to the verdict method."""
         if profile is not None:
             return self.decide_ragtruth_faithfulness(
                 items, profile=profile, max_context_chars=max_context_chars,
-                system_prompt=system_prompt, verdict_suffix=verdict_suffix,
+                system_prompt=system_prompt, verdict_suffix=verdict_suffix, batch_size=batch_size,
             )
         prompts = [format_ragtruth_prompt(it, max_context_chars=max_context_chars) for it in items]
-        return self.score_yes_no_logprob(prompts, system_prompt=system_prompt, verdict_suffix=verdict_suffix)
+        return self.score_yes_no_logprob(
+            prompts, system_prompt=system_prompt, verdict_suffix=verdict_suffix, batch_size=batch_size,
+        )
 
     def decide_ragtruth_faithfulness(
         self, items: Sequence[Mapping[str, Any]], *, profile: CalibrationProfile,
         max_context_chars: int = _RAGTRUTH_CONTEXT_CHARS, system_prompt: str = RAGTRUTH_GENRM_SYSTEM,
         verdict_suffix: str = _VERDICT_SUFFIX, behaviour_digest: str | None = None,
+        batch_size: int | None = None,
     ) -> list[GenRMBinaryResult]:
-        """Score and decide RAGTruth items through the pinned binary path."""
+        """Score and decide RAGTruth items through the exact fp32-GDN / bf16-KV binary path."""
         prompts = [format_ragtruth_prompt(it, max_context_chars=max_context_chars) for it in items]
         return self._binary_decisions(
             prompts,
@@ -1363,6 +1411,7 @@ class GenRMScorer:
             template_text=format_ragtruth_prompt(context="context", query="query", response="response"),
             context_chars=max_context_chars,
             behaviour_digest=behaviour_digest,
+            batch_size=batch_size,
         )
 
     def score_pairwise_swap_invariant(

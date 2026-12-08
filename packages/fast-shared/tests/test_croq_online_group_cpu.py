@@ -879,3 +879,160 @@ def test_fast_shared_top_level_croq_export_parity_cpu() -> None:
         assert getattr(fast_shared, name) is getattr(croq_mod, name)
 
 
+# ---------------------------------------------------------------------------
+# 8. fs-1tuc: Simultaneous Batch B=16..32 Pre-Batch q_0 & pid_t0 >= max(40, 2*B)
+# ---------------------------------------------------------------------------
+
+
+def test_online_conformal_simultaneous_batch_pre_batch_q0_and_pid_t0_guard_cpu() -> None:
+    """Verify simultaneous `observe_feedback(B)` scores all B items vs pre-batch `q_0` and enforces `pid_t0 >= max(40, 2*B)`."""
+    rng = np.random.default_rng(20261208)
+    cal = rng.beta(1.2, 8.0, size=200)
+
+    # 1. Pre-batch q_0 invariant + pid_t0 >= max(40, 2*B) guard (even if config t0 < 40)
+    for b_sz in (16, 24, 32):
+        cfg = OnlineConformalConfig(alpha=0.05, mode="conformal_pid", t0=10.0)
+        ctrl = OnlineConformalController(cfg).fit_initial(cal)
+        q0 = ctrl.predict_threshold()
+        # Construct shifted burst where EVERY item strictly exceeds pre-batch q0.
+        burst = [q0 + 0.25 + 0.01 * i for i in range(b_sz)]
+        receipts = ctrl.update_batch_with_receipts(burst)
+
+        assert len(receipts) == b_sz
+        assert all(r.q_t == pytest.approx(q0, abs=1e-12) for r in receipts)
+        assert all(r.err_t == 1.0 for r in receipts), "Batch items 1..B-1 must be scored against pre-batch q_0"
+        assert ctrl.step == b_sz
+        assert ctrl.pid_t0 >= max(40.0, 2.0 * float(b_sz))
+        assert ctrl.pid_t0 == pytest.approx(float(max(40, 2 * b_sz)))
+
+        # Serialization preserves max_batch_size / pid_t0 guard.
+        restored = OnlineConformalController.from_dict(json.loads(json.dumps(ctrl.to_dict())))
+        assert restored.pid_t0 == pytest.approx(ctrl.pid_t0)
+        assert restored.predict_threshold() == pytest.approx(ctrl.predict_threshold(), abs=1e-12)
+
+    # 2. Permutation invariance within a simultaneous batch (B=16 and B=32) across all 4 modes
+    for mode in ("conformal_pid", "dtaci", "vanilla_aci", "weighted_crc"):
+        batch_vals = rng.uniform(0.05, 1.5, size=24).tolist()
+        perm = rng.permutation(24)
+        shuffled_vals = [batch_vals[int(i)] for i in perm]
+        c_a = OnlineConformalController(OnlineConformalConfig(alpha=0.10, mode=mode)).fit_initial(cal)  # type: ignore[arg-type]
+        c_b = OnlineConformalController(OnlineConformalConfig(alpha=0.10, mode=mode)).fit_initial(cal)  # type: ignore[arg-type]
+        qa = c_a.observe_feedback(batch_vals)
+        qb = c_b.observe_feedback(shuffled_vals)
+        assert qa == pytest.approx(qb, abs=1e-12)
+        assert c_a.alpha_eff == pytest.approx(c_b.alpha_eff, abs=1e-12)
+
+    # 3. Scalar observe_feedback parity with update() and atomic error validation (zero state mutation)
+    c_sc = OnlineConformalController(OnlineConformalConfig(alpha=0.10, mode="conformal_pid")).fit_initial(cal)
+    c_up = OnlineConformalController(OnlineConformalConfig(alpha=0.10, mode="conformal_pid")).fit_initial(cal)
+    assert c_sc.observe_feedback(0.42) == pytest.approx(c_up.update(0.42), abs=1e-12)
+    step_before = c_sc.step
+    q_before = c_sc.predict_threshold()
+    with pytest.raises(ValueError, match="finite"):
+        c_sc.observe_feedback([0.1, 0.2, float("nan"), 0.3])
+    assert c_sc.step == step_before
+    assert c_sc.predict_threshold() == pytest.approx(q_before, abs=1e-12)
+
+
+@pytest.mark.parametrize("batch_size", [16, 32])
+@pytest.mark.parametrize("alpha", [0.05, 0.10])
+@pytest.mark.parametrize("shift_kind", ["abrupt", "gradual", "cyclic"])
+def test_online_conformal_batched_b16_b32_shift_coverage_cpu(
+    batch_size: int, alpha: float, shift_kind: str
+) -> None:
+    """Verify B=16..32 simultaneous-batch shift coverage across Conformal PID, DtACI, and Vanilla ACI."""
+    rng = np.random.default_rng(101 + int(round(alpha * 100)))
+    cal_scores = rng.beta(1.2, 8.0, size=300)
+    n_stream = 800
+    easy_s = rng.beta(1.2, 8.0, size=n_stream)
+    hard_s = np.clip(rng.beta(2.2, 3.0, size=n_stream) * 1.4 + 0.15, 0.0, 3.0)
+    if shift_kind == "abrupt":
+        stream = np.concatenate([easy_s[:150], hard_s[150:]])
+    elif shift_kind == "gradual":
+        ramp = np.linspace(0.0, 1.0, n_stream)
+        stream = (1.0 - ramp) * easy_s + ramp * hard_s
+    else:
+        stream = np.empty(n_stream, dtype=np.float64)
+        blk = 100
+        for start in range(0, n_stream, blk):
+            src = hard_s if ((start // blk) % 2) == 1 else easy_s
+            stream[start : start + blk] = src[start : start + blk]
+
+    target = 1.0 - alpha
+    for mode in ("conformal_pid", "dtaci", "vanilla_aci"):
+        ctrl = OnlineConformalController(OnlineConformalConfig(alpha=alpha, mode=mode)).fit_initial(cal_scores)  # type: ignore[arg-type]
+        covered = 0
+        for start in range(0, n_stream, batch_size):
+            batch = stream[start : start + batch_size].tolist()
+            q0 = ctrl.predict_threshold()
+            covered += sum(1 for s in batch if s <= q0 + 1e-12)
+            ctrl.observe_feedback(batch)
+        cov = covered / float(n_stream)
+        assert abs(cov - target) <= 0.025, (
+            f"mode={mode} B={batch_size} alpha={alpha} shift={shift_kind}: "
+            f"cov={cov:.4f} outside [{target - 0.025:.4f}, {target + 0.025:.4f}]"
+        )
+        if mode == "conformal_pid":
+            assert ctrl.pid_t0 >= max(40.0, 2.0 * float(batch_size))
+
+
+@pytest.mark.parametrize("batch_size", [16, 32])
+def test_fewshot_router_batched_b16_b32_observe_feedback_shift_coverage_cpu(batch_size: int) -> None:
+    """Verify end-to-end FewShotPrototypeRouter B=16..32 simultaneous predict_croq -> observe_feedback under shift."""
+    rng = np.random.default_rng(202612 + batch_size)
+    n_classes = 8
+    dim = 64
+    cats = [f"cat_{i}" for i in range(n_classes)]
+    centers = _unit_rows(rng.normal(size=(n_classes, dim)).astype(np.float32))
+
+    def _sample(n_per_cls: int, noise_scale: float) -> tuple[np.ndarray, list[str]]:
+        vecs, lbls = [], []
+        for ci, cat in enumerate(cats):
+            v = centers[ci][None, :] + rng.normal(scale=noise_scale, size=(n_per_cls, dim)).astype(np.float32)
+            vecs.append(_unit_rows(v))
+            lbls.extend([cat] * n_per_cls)
+        return np.concatenate(vecs, axis=0), lbls
+
+    X_sup, y_sup = _sample(16, noise_scale=0.08)
+    X_dev_a, y_dev_a = _sample(15, noise_scale=0.08)
+    X_dev_b, y_dev_b = _sample(15, noise_scale=0.20)
+    X_dev = np.concatenate([X_dev_a, X_dev_b], axis=0)
+    y_dev = y_dev_a + y_dev_b
+    g_dev = ["clean"] * len(y_dev_a) + ["noisy"] * len(y_dev_b)
+
+    r_online_grp = FewShotPrototypeRouter(
+        mrl_dim=dim,
+        use_int8=True,
+        covariance_mode="diag",
+        croq_alpha=0.10,
+        croq_score_mode="lac",
+        enable_hygiene=False,
+        online_conformal=OnlineConformalConfig(alpha=0.10, mode="conformal_pid", rho=0.98),
+        group_conformal_mode="batch_gcp",
+        min_group_cal_size=10,
+    ).fit(X_sup, y_sup)
+    r_online_grp.calibrate(X_dev, y_dev, dev_groups=g_dev)
+
+    X_shift, y_shift = _sample(64, noise_scale=0.30)  # 512 shifted items
+    perm = rng.permutation(len(y_shift))
+    X_shift = X_shift[perm]
+    y_shift = [y_shift[int(i)] for i in perm]
+    g_shift = ["noisy"] * len(y_shift)
+
+    covered = 0
+    for start in range(0, len(y_shift), batch_size):
+        xb = X_shift[start : start + batch_size]
+        yb = y_shift[start : start + batch_size]
+        gb = g_shift[start : start + batch_size]
+        decs = r_online_grp.predict_croq(xb, groups=gb)
+        covered += sum(1 for d, y in zip(decs, yb, strict=True) if y in d.conformal_set)
+        fb = r_online_grp.observe_feedback(xb, yb, groups=gb)
+        assert fb["n_updated"] == len(yb)
+
+    cov = covered / float(len(y_shift))
+    assert r_online_grp.online_controller_ is not None
+    assert r_online_grp.online_controller_.pid_t0 >= max(40.0, 2.0 * float(batch_size))
+    assert abs(cov - 0.90) <= 0.03, f"B={batch_size} FewShot batched shifted coverage={cov:.4f} far from 0.90"
+
+
+

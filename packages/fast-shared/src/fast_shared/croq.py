@@ -783,6 +783,73 @@ class _FastWeightedScoreWindow:
         self._on_sorted.insert(pos, (sf, new_sw))
         self._on_stored_sum += new_sw
 
+    def push_batch(self, scores: Sequence[float]) -> None:
+        """Insert a simultaneous batch of `B` scores with permutation-invariant recency mass."""
+        b_sz = len(scores)
+        if b_sz == 0:
+            return
+        if b_sz == 1:
+            self.push(scores[0])
+            return
+
+        if not self.use_recency:
+            for s in scores:
+                self.push(s)
+            return
+
+        batch_decay = self.rho ** b_sz
+        self._cal_decay *= batch_decay
+        if self._cal_active:
+            cal_mass = self._cal_decay * self._cal_base_w * float(len(self._cal_sorted))
+            if cal_mass == 0.0 or (
+                cal_mass < 1e-4 and (len(self._on_sorted) + b_sz) >= min(16, self.window_size)
+            ):
+                self._cal_active = False
+
+        self._on_scale *= batch_decay
+        if self._on_scale < 1e-100:
+            sc = self._on_scale
+            self._on_sorted = [(s, w * sc) for s, w in self._on_sorted]
+            self._fifo = deque((s, w * sc) for s, w in self._fifo)
+            self._on_stored_sum = sum(w for _, w in self._on_sorted)
+            self._on_scale = 1.0
+
+        # Equal weight per item summing to `(1 - rho^B) / (1 - rho)`, matching B sequential steps.
+        if self.rho < 1.0:
+            w_each = (1.0 - batch_decay) / (float(b_sz) * (1.0 - self.rho))
+        else:
+            w_each = 1.0
+        new_sw = w_each / self._on_scale
+
+        # If batch itself exceeds window_size, keep the last `window_size` items.
+        eff_scores = scores[-self.window_size :] if b_sz > self.window_size else scores
+        for s in eff_scores:
+            sf = float(s)
+            if len(self._fifo) >= self.window_size:
+                old_s, old_sw = self._fifo.popleft()
+                pos_start = bisect.bisect_left(self._on_scores_only, old_s)
+                pos = pos_start
+                n_cur = len(self._on_sorted)
+                found = -1
+                while pos < n_cur and self._on_sorted[pos][0] == old_s:
+                    if self._on_sorted[pos][1] == old_sw:
+                        found = pos
+                        break
+                    pos += 1
+                if found < 0 and pos_start < n_cur and self._on_sorted[pos_start][0] == old_s:
+                    found = pos_start
+                if found >= 0:
+                    _, actual_sw = self._on_sorted.pop(found)
+                    self._on_scores_only.pop(found)
+                    self._on_stored_sum -= actual_sw
+                    if self._on_stored_sum < 0.0:
+                        self._on_stored_sum = sum(w for _, w in self._on_sorted)
+            self._fifo.append((sf, new_sw))
+            pos = bisect.bisect_right(self._on_scores_only, sf)
+            self._on_scores_only.insert(pos, sf)
+            self._on_sorted.insert(pos, (sf, new_sw))
+            self._on_stored_sum += new_sw
+
     def total_weight(self) -> float:
         w_on = self._on_stored_sum * self._on_scale
         if self._cal_active:
@@ -1043,6 +1110,7 @@ class OnlineConformalController:
         )
 
         self._step: int = 0
+        self._max_batch_size: int = 1
         self._aci_alpha_t: float = cfg.alpha
         self._pid_err_sum: float = 0.0
         self._pid_fast: float = 0.0
@@ -1067,6 +1135,13 @@ class OnlineConformalController:
     def alpha_eff(self) -> float:
         return float(self._alpha_eff_current)
 
+    @property
+    def pid_t0(self) -> float:
+        """Effective Conformal PID saturation horizon `t0`, guarded by `max(40, 2*B)` for `B > 1`."""
+        if self._max_batch_size > 1:
+            return max(float(self.config.t0), float(max(40, 2 * self._max_batch_size)))
+        return float(self.config.t0)
+
     def predict_threshold(self) -> float:
         """Return causal prediction threshold `q_t` for the next item."""
         return float(self._q_current)
@@ -1085,6 +1160,7 @@ class OnlineConformalController:
         n_exp = len(cfg.dtaci_gammas)
         self._window.clear()
         self._step = 0
+        self._max_batch_size = 1
         self._aci_alpha_t = cfg.alpha
         self._pid_err_sum = 0.0
         self._pid_fast = 0.0
@@ -1109,6 +1185,7 @@ class OnlineConformalController:
         n_exp = len(cfg.dtaci_gammas)
         self._window.init_from_cal(arr)
         self._step = 0
+        self._max_batch_size = 1
         self._aci_alpha_t = cfg.alpha
         self._pid_err_sum = 0.0
         cal_mean = float(np.mean(arr))
@@ -1146,7 +1223,7 @@ class OnlineConformalController:
             if self._step == 0 or cfg.k_i == 0.0:
                 u_i = 0.0
             else:
-                t_eff = float(self._step) + cfg.t0
+                t_eff = float(self._step) + self.pid_t0
                 h_t = (t_eff * cfg.c_sat) / math.log(t_eff + 1.0)
                 ratio = self._pid_err_sum / max(h_t, 1e-9)
                 if ratio >= 0.99:
@@ -1254,27 +1331,145 @@ class OnlineConformalController:
         self.update_with_receipt(nonconformity_score, loss=loss)
         return float(self._q_current)
 
+    def update_batch_with_receipts(
+        self,
+        nonconformity_scores: Sequence[float] | Any,
+        *,
+        losses: Sequence[float] | None = None,
+    ) -> list[OnlineStepReceipt]:
+        """Apply a simultaneous batch update where all `B` items are scored against pre-batch `q_0`.
+
+        Enforces `pid_t0 >= max(40, 2*B)` for `B > 1` so simultaneous batch shifts neither
+        under-count miscoverage against mutated post-update quantiles nor saturate `tan` early.
+        """
+        scores_raw = (
+            nonconformity_scores.ravel().tolist()
+            if hasattr(nonconformity_scores, "ravel")
+            else list(nonconformity_scores)
+        )
+        b_sz = len(scores_raw)
+        if losses is not None and len(losses) != b_sz:
+            raise ValueError(f"losses length ({len(losses)}) != nonconformity_scores length ({b_sz}).")
+        if b_sz == 0:
+            return []
+        if b_sz == 1:
+            lv = None if losses is None else losses[0]
+            return [self.update_with_receipt(scores_raw[0], loss=lv)]
+
+        cfg = self.config
+        scores: list[float] = []
+        for s_raw in scores_raw:
+            if isinstance(s_raw, bool) or not math.isfinite(float(s_raw)):
+                raise ValueError(f"nonconformity_score must be finite, got {s_raw!r}.")
+            scores.append(float(s_raw))
+
+        q_0 = self._q_current
+        a_eff_0 = self._alpha_eff_current
+        if losses is None:
+            errs = [1.0 if (s > q_0 + 1e-12) else 0.0 for s in scores]
+        else:
+            errs = []
+            for l_raw in losses:
+                if isinstance(l_raw, bool) or not math.isfinite(float(l_raw)):
+                    raise ValueError(f"loss must be finite when provided, got {l_raw!r}.")
+                ev = float(l_raw)
+                if not (0.0 <= ev <= cfg.loss_bound_b + 1e-12):
+                    raise ValueError(f"loss must lie in [0, {cfg.loss_bound_b}], got {l_raw!r}.")
+                errs.append(ev)
+
+        mode = cfg.mode
+        pre_betas: list[float] | None = None
+        if mode == "dtaci":
+            pre_betas = [self._window.upper_tail_mass(s, bound=cfg.loss_bound_b) for s in scores]
+
+        step_start = self._step
+        receipts = [
+            OnlineStepReceipt(step=step_start + idx + 1, q_t=q_0, score=s_i, err_t=e_i, alpha_eff=a_eff_0)
+            for idx, (s_i, e_i) in enumerate(zip(scores, errs))
+        ]
+        self._step += b_sz
+        if b_sz > self._max_batch_size:
+            self._max_batch_size = b_sz
+
+        if mode == "vanilla_aci":
+            self._aci_alpha_t += cfg.aci_gamma * sum(cfg.alpha - e for e in errs)
+            self._window.push_batch(scores)
+        elif mode == "weighted_crc":
+            self._window.push_batch(scores)
+        elif mode == "conformal_pid":
+            self._pid_err_sum += sum(e - cfg.alpha for e in errs)
+            s_mean = sum(scores) / float(b_sz)
+            if not self._has_ewma_init:
+                self._pid_fast = s_mean
+                self._pid_slow = s_mean
+                self._has_ewma_init = True
+            else:
+                ef = cfg.ewma_fast ** b_sz
+                es = cfg.ewma_slow ** b_sz
+                self._pid_fast = ef * self._pid_fast + (1.0 - ef) * s_mean
+                self._pid_slow = es * self._pid_slow + (1.0 - es) * s_mean
+            self._window.push_batch(scores)
+        elif mode == "dtaci":
+            assert pre_betas is not None
+            n_exp = len(cfg.dtaci_gammas)
+            losses_k = [
+                sum(_pinball_loss_dtaci(b, a_k, cfg.alpha) for b in pre_betas) / float(b_sz)
+                for a_k in self._dtaci_alphas
+            ]
+            min_l = min(losses_k)
+            eta = self._dtaci_eta
+            w_bar = [w * math.exp(-eta * (lk - min_l)) for w, lk in zip(self._dtaci_weights, losses_k)]
+            w_sum = sum(w_bar)
+            if w_sum <= 1e-300:
+                w_bar = [1.0 / float(n_exp)] * n_exp
+            else:
+                inv_s = 1.0 / w_sum
+                w_bar = [w * inv_s for w in w_bar]
+            sig = self._dtaci_sigma
+            mix = sig / float(n_exp)
+            keep = 1.0 - sig
+            self._dtaci_weights = [keep * w + mix for w in w_bar]
+
+            inv_sqrt_b = 1.0 / math.sqrt(float(b_sz))
+            for k, gamma_k in enumerate(cfg.dtaci_gammas):
+                a_k = self._dtaci_alphas[k]
+                err_sum_k = sum(1.0 if a_k > b + 1e-12 else 0.0 for b in pre_betas)
+                a_new = a_k + gamma_k * (float(b_sz) * cfg.alpha - err_sum_k) * inv_sqrt_b
+                self._dtaci_alphas[k] = -1.0 if a_new < -1.0 else (1.0 if a_new > 1.0 else a_new)
+            self._window.push_batch(scores)
+
+        self._compute_current_threshold()
+        self.last_receipt_ = receipts[-1]
+        return receipts
+
     def update_batch(
         self,
         nonconformity_scores: Sequence[float] | Any,
         *,
         losses: Sequence[float] | None = None,
     ) -> float:
-        """Sequentially apply causal online updates across a batch and return the resulting `q_hat`."""
-        scores_list = (
-            nonconformity_scores.ravel().tolist()
-            if hasattr(nonconformity_scores, "ravel")
-            else list(nonconformity_scores)
-        )
-        if losses is not None and len(losses) != len(scores_list):
-            raise ValueError(f"losses length ({len(losses)}) != nonconformity_scores length ({len(scores_list)}).")
-        if losses is None:
-            for s in scores_list:
-                self.update_with_receipt(float(s))
-        else:
-            for s, lv in zip(scores_list, losses):
-                self.update_with_receipt(float(s), loss=float(lv))
+        """Apply simultaneous causal pre-batch `q_0` online updates across a batch and return `q_hat`."""
+        self.update_batch_with_receipts(nonconformity_scores, losses=losses)
         return float(self._q_current)
+
+    def observe_feedback(
+        self,
+        nonconformity_scores: float | Sequence[float] | Any,
+        *,
+        losses: float | Sequence[float] | None = None,
+    ) -> float:
+        """Observe causal feedback (scalar or simultaneous batch `B`) evaluated against pre-batch `q_0`."""
+        if isinstance(nonconformity_scores, (int, float, np.floating, np.integer)) and not isinstance(
+            nonconformity_scores, bool
+        ):
+            if losses is not None and not isinstance(losses, (int, float, np.floating, np.integer)):
+                raise ValueError("Scalar nonconformity_score requires scalar or None loss.")
+            return self.update(float(nonconformity_scores), loss=None if losses is None else float(losses))
+        if isinstance(nonconformity_scores, bool):
+            raise ValueError(f"nonconformity_score must be finite, got {nonconformity_scores!r}.")
+        if losses is not None and isinstance(losses, (int, float, bool, np.floating, np.integer)):
+            raise ValueError("Batch nonconformity_scores requires a sequence of losses or None.")
+        return self.update_batch(nonconformity_scores, losses=losses)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1282,6 +1477,7 @@ class OnlineConformalController:
             "config": self.config.to_dict(),
             "init_q_hat": self._init_q_hat,
             "step": self._step,
+            "max_batch_size": self._max_batch_size,
             "aci_alpha_t": self._aci_alpha_t,
             "pid_err_sum": self._pid_err_sum,
             "pid_fast": self._pid_fast,
@@ -1304,6 +1500,7 @@ class OnlineConformalController:
         init_q = payload.get("init_q_hat")
         ctrl = cls(cfg, init_q_hat=float(init_q) if init_q is not None else None)
         ctrl._step = int(payload.get("step", 0))
+        ctrl._max_batch_size = max(1, int(payload.get("max_batch_size", 1)))
         ctrl._aci_alpha_t = float(payload.get("aci_alpha_t", cfg.alpha))
         ctrl._pid_err_sum = float(payload.get("pid_err_sum", 0.0))
         ctrl._pid_fast = float(payload.get("pid_fast", 0.0))
@@ -2126,6 +2323,57 @@ class BatchGroupConformalRouter:
             q_sm = float(self.predict_thresholds(np.asarray(phi_1d, dtype=np.float64), include_online=True)[0])
             return self._smooth_to_raw_q(q_sm)
         return self.effective_q_hat(group_id=group_id, probs_1d=probs_1d, space="raw")
+
+    def update_online_batch(
+        self,
+        probs_2d: Sequence[Sequence[float]] | Any,
+        true_labels: Sequence[int | str],
+        *,
+        groups: Sequence[str | Sequence[str] | None] | None = None,
+        phi: np.ndarray | None = None,
+        losses: Sequence[float] | None = None,
+    ) -> float:
+        """Advance the attached `OnlineConformalController` simultaneously against pre-batch `q_0`."""
+        if self.online_controller is None:
+            raise RuntimeError(
+                "OnlineConformalController is not configured on this BatchGroupConformalRouter; "
+                "pass online_config=OnlineConformalConfig(...)."
+            )
+        if isinstance(true_labels, (str, bytes)):
+            raise TypeError(
+                f"true_labels must be a sequence of labels, not a single {type(true_labels).__name__}."
+            )
+        rows_raw = probs_2d.tolist() if hasattr(probs_2d, "tolist") else list(probs_2d)
+        n = len(rows_raw)
+        if len(true_labels) != n:
+            raise ValueError(f"probs_2d rows ({n}) != true_labels ({len(true_labels)}).")
+        if groups is not None:
+            _validate_batch_groups_arg(groups, n, "groups")
+        if losses is not None and len(losses) != n:
+            raise ValueError(f"losses length ({len(losses)}) != probs_2d rows ({n}).")
+        if n == 0:
+            return self.effective_q_hat(space="raw")
+
+        norm_p = _normalize_prob_matrix(rows_raw, n_classes=len(self.labels))
+        y_idx = np.asarray(self.base_router._resolve_label_indices(true_labels), dtype=np.int64)
+        smat = compute_smooth_score_matrix(
+            norm_p, score_mode=self.score_mode, k_reg=self.k_reg, lam=self.lam
+        )
+        s_true = smat[np.arange(n), y_idx]
+        if self.theta_ is not None:
+            mat = (
+                np.asarray(phi, dtype=np.float64)
+                if phi is not None
+                else self._build_phi_for_inputs(n, probs_2d=norm_p, groups=groups)
+            )
+            q_base = self.predict_thresholds(mat, include_online=False)
+        else:
+            q_base = np.zeros(n, dtype=np.float64)
+
+        self.online_controller.observe_feedback((s_true - q_base).tolist(), losses=losses)
+        return self.effective_q_hat(space="raw")
+
+    observe_feedback = update_online_batch
 
     def evaluate_groups(
         self,

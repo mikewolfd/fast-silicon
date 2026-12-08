@@ -91,6 +91,7 @@ test-cpu: hw-check
 		packages/fast-decision-models/tests/test_reward_model_cpu.py \
 		packages/fast-decision-models/tests/test_calibration_cascade_cpu.py \
 		packages/fast-decision-models/tests/test_prefix_tree_cpu.py \
+		packages/fast-decision-models/tests/test_prefix_tree_rollback_cpu.py \
 		packages/fast-decision-models/tests/test_review_queue_cpu.py \
 		packages/fast-embeddinggemma-2/tests/test_emb2_q512_qr_cpu.py \
 		packages/fast-embeddinggemma-2/tests/test_emb2_res_rms_cpu.py \

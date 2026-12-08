@@ -71,7 +71,7 @@ def compare_runtime_setup(
 @contextmanager
 def acquire_hw_lock(label: str) -> Iterator[None]:
     """Serialize Apple Silicon GPU/ANE/CoreML work on `/tmp/m4_gpu_validation.lock`."""
-    if os.environ.get("M4_GPU_LOCK_HELD") == "1":
+    if os.environ.get("M4_GPU_LOCK_HELD") == "1" or os.environ.get("FAST_SILICON_CPU_ONLY") == "1":
         yield
         return
     HW_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)

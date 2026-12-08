@@ -7,15 +7,19 @@ Supports BOTH:
   2. Offline-permuted mixed-bit `[0, n_hot) Q4_g64 | [n_hot, E) Q3_g64` checkpoints (`oQ3.2e`)
      with a single threadgroup-uniform `eid < n_hot` branch (`0%` SIMD warp divergence).
 
-Design invariants verified on Apple M4 Pro (`exp2_metal_kernel_results.json`):
+Design invariants verified on Apple M4 Pro / Base M5:
   - 0 B threadgroup SRAM, 0 barriers -> maximum SIMD occupancy on Apple9/Apple10.
-  - `VPT=16` (`BLK=512`): `K=2048` runs in 4 iterations; `K=512` (`down_proj`) runs in 1 (0 loop).
+  - `VPT=16` (`BLK=512`) with generalized `K % 64 == 0` tail (`TAIL_LANES = (K % 512) / 16`):
+      * `K % 512 == 0` (`Qwen4-35B` `K=2048, I=512`): `REM_K == 0` compiles out completely (zero tail code).
+      * `K % 64 == 0` (`Gemma-4 26B-A4B` `K=2816=5*512+256, I=704=512+192`): active tail lanes execute
+        in-bounds shift-free dot products with 0 B SRAM and 0 barriers.
   - Shift-free prescaled dot-products (`uint2` for Q4, `3 x uint16_t` for Q3).
   - Split dispatch regime:
       * `M <= 16` (`B <= 2`): fused `gate_up + act` (`SiLU` or `GeGLU`) saves launch + intermediate DRAM.
-      * `16 < M <= 64` (`B = 4..8`): unfused `gate_up` + `act` + `down` halves register pressure
-        (`0.768x` triple / `0.708x` `down_proj` vs native MLX `Q3` without `argsort`/gather/scatter!).
-      * `M > 64` or unsupported shape/dtype/CPU: falls back cleanly to `mpp_gather_qmm` / `mx.gather_qmm`.
+      * `16 < M <= DEFAULT_MOE_QMV_MAX_M` (`M <= 256`, covering `B = 4..32` at `top_k = 8`): unfused
+        `gate_up` + `act` + `down` halves register pressure with zero `.item()` GPU->CPU syncs.
+      * `M > DEFAULT_MOE_QMV_MAX_M` or unsupported shape/dtype/CPU: falls back cleanly to
+        `gather_qmm_mixed_prefill` (with hoisted single shared `split` across `gate_up` + `down`).
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ import mlx.nn as nn
 __all__ = [
     "DEFAULT_MOE_QMV_FUSED_MAX_M",
     "DEFAULT_MOE_QMV_MAX_M",
+    "compute_mixed_prefill_split",
     "gather_qmm_mixed_prefill",
     "moe_qmv_mixed_switch_glu",
     "moe_qmv_uniform_switch_glu",
@@ -37,7 +42,7 @@ __all__ = [
 ]
 
 
-DEFAULT_MOE_QMV_MAX_M: int = 64
+DEFAULT_MOE_QMV_MAX_M: int = 256
 DEFAULT_MOE_QMV_FUSED_MAX_M: int = 16
 
 
@@ -97,7 +102,7 @@ def supports_moe_qmv_metal(
         return False
     if int(m_tasks) <= 0 or int(m_tasks) > int(max_m):
         return False
-    if int(k_dim) <= 0 or int(k_dim) % 512 != 0:
+    if int(k_dim) <= 0 or int(k_dim) % 64 != 0:
         return False
     if int(n_dim) <= 0 or int(n_dim) % 32 != 0:
         return False
@@ -211,12 +216,17 @@ inline void load_x16_prescaled_q3(BF4Ptr xr4, thread float* x3, thread float& sx
 """
 
 
-def _q4_loop_block() -> str:
-    return """
+def _q4_loop_block(iters: int, rem_k: int) -> str:
+    parts: list[str] = [
+        """
         const size_t e_row = size_t(eid) * size_t(N) + size_t(out_row);
         auto ws = _as_u8(w_q4) + e_row * IN_W4_B + sl * 8u;
         auto sp = s_q4 + e_row * IN_G + (sl >> 2u);
-        auto bp = b_q4 + e_row * IN_G + (sl >> 2u);
+        auto bp = b_q4 + e_row * IN_G + (sl >> 2u);"""
+    ]
+    if iters > 0:
+        parts.append(
+            """
         #pragma unroll
         for (uint it = 0u; it < ITERS; ++it) {
             float xp[16];
@@ -232,22 +242,66 @@ def _q4_loop_block() -> str:
             ws += 256u;
             sp += 8u;
             bp += 8u;
-        }
-"""
+        }"""
+        )
+    if rem_k > 0:
+        tail_x = f"x_base + {iters * 512}u" if iters > 0 else "x_base"
+        parts.append(
+            f"""
+        if (sl < TAIL_LANES) {{
+            float xp[16];
+            float sx;
+            load_x16_prescaled_q4(_as_bf4({tail_x}), xp, sx);
+            #pragma unroll
+            for (uint r = 0u; r < RPS; ++r) {{
+                uint2 w64 = *_as_u32x2(ws + size_t(r) * IN_W4_B);
+                float sv = float(*(sp + size_t(r) * IN_G));
+                float bv = float(*(bp + size_t(r) * IN_G));
+                res[r] = metal::fma(sv, dot_q4_16_prescaled(w64, xp), metal::fma(bv, sx, res[r]));
+            }}
+        }}"""
+        )
+    parts.append("\n")
+    return "".join(parts)
 
 
-def _q3_loop_block(cid_expr: str) -> str:
-    return f"""
+def _q3_loop_block(cid_expr: str, iters: int, rem_k: int) -> str:
+    parts: list[str] = [
+        f"""
         const uint cid = {cid_expr};
         const size_t e_row = size_t(cid) * size_t(N) + size_t(out_row);
         auto ws = _as_u8(w_q3) + e_row * IN_W3_B + sl * 6u;
         auto sp = s_q3 + e_row * IN_G + (sl >> 2u);
-        auto bp = b_q3 + e_row * IN_G + (sl >> 2u);
+        auto bp = b_q3 + e_row * IN_G + (sl >> 2u);"""
+    ]
+    if iters > 0:
+        parts.append(
+            """
         #pragma unroll
-        for (uint it = 0u; it < ITERS; ++it) {{
+        for (uint it = 0u; it < ITERS; ++it) {
             float x3[20];
             float sx;
             load_x16_prescaled_q3(_as_bf4(x_base + it * 512u), x3, sx);
+            #pragma unroll
+            for (uint r = 0u; r < RPS; ++r) {
+                auto w16 = _as_u16(ws + size_t(r) * IN_W3_B);
+                float sv = float(*(sp + size_t(r) * IN_G));
+                float bv = float(*(bp + size_t(r) * IN_G));
+                res[r] = metal::fma(sv, dot_q3_16_prescaled(w16[0], w16[1], w16[2], x3), metal::fma(bv, sx, res[r]));
+            }
+            ws += 192u;
+            sp += 8u;
+            bp += 8u;
+        }"""
+        )
+    if rem_k > 0:
+        tail_x = f"x_base + {iters * 512}u" if iters > 0 else "x_base"
+        parts.append(
+            f"""
+        if (sl < TAIL_LANES) {{
+            float x3[20];
+            float sx;
+            load_x16_prescaled_q3(_as_bf4({tail_x}), x3, sx);
             #pragma unroll
             for (uint r = 0u; r < RPS; ++r) {{
                 auto w16 = _as_u16(ws + size_t(r) * IN_W3_B);
@@ -255,15 +309,15 @@ def _q3_loop_block(cid_expr: str) -> str:
                 float bv = float(*(bp + size_t(r) * IN_G));
                 res[r] = metal::fma(sv, dot_q3_16_prescaled(w16[0], w16[1], w16[2], x3), metal::fma(bv, sx, res[r]));
             }}
-            ws += 192u;
-            sp += 8u;
-            bp += 8u;
-        }}
-"""
+        }}"""
+        )
+    parts.append("\n")
+    return "".join(parts)
 
 
-def _q4_gate_up_loop_block() -> str:
-    return """
+def _q4_gate_up_loop_block(iters: int, rem_k: int) -> str:
+    parts: list[str] = [
+        """
         const size_t e_g = size_t(eid) * size_t(N2) + size_t(out_row);
         const size_t e_u = e_g + size_t(I);
         auto wsg = _as_u8(w_q4) + e_g * IN_W4_B + sl * 8u;
@@ -271,7 +325,11 @@ def _q4_gate_up_loop_block() -> str:
         auto spg = s_q4 + e_g * IN_G + (sl >> 2u);
         auto bpg = b_q4 + e_g * IN_G + (sl >> 2u);
         auto spu = s_q4 + e_u * IN_G + (sl >> 2u);
-        auto bpu = b_q4 + e_u * IN_G + (sl >> 2u);
+        auto bpu = b_q4 + e_u * IN_G + (sl >> 2u);"""
+    ]
+    if iters > 0:
+        parts.append(
+            """
         #pragma unroll
         for (uint it = 0u; it < ITERS; ++it) {
             float xp[16];
@@ -286,12 +344,32 @@ def _q4_gate_up_loop_block() -> str:
             }
             wsg += 256u; wsu += 256u;
             spg += 8u; bpg += 8u; spu += 8u; bpu += 8u;
-        }
-"""
+        }"""
+        )
+    if rem_k > 0:
+        tail_x = f"x_base + {iters * 512}u" if iters > 0 else "x_base"
+        parts.append(
+            f"""
+        if (sl < TAIL_LANES) {{
+            float xp[16];
+            float sx;
+            load_x16_prescaled_q4(_as_bf4({tail_x}), xp, sx);
+            #pragma unroll
+            for (uint r = 0u; r < PPS; ++r) {{
+                uint2 wg = *_as_u32x2(wsg + size_t(r) * IN_W4_B);
+                g_res[r] = metal::fma(float(*(spg + size_t(r) * IN_G)), dot_q4_16_prescaled(wg, xp), metal::fma(float(*(bpg + size_t(r) * IN_G)), sx, g_res[r]));
+                uint2 wu = *_as_u32x2(wsu + size_t(r) * IN_W4_B);
+                u_res[r] = metal::fma(float(*(spu + size_t(r) * IN_G)), dot_q4_16_prescaled(wu, xp), metal::fma(float(*(bpu + size_t(r) * IN_G)), sx, u_res[r]));
+            }}
+        }}"""
+        )
+    parts.append("\n")
+    return "".join(parts)
 
 
-def _q3_gate_up_loop_block(cid_expr: str) -> str:
-    return f"""
+def _q3_gate_up_loop_block(cid_expr: str, iters: int, rem_k: int) -> str:
+    parts: list[str] = [
+        f"""
         const uint cid = {cid_expr};
         const size_t e_g = size_t(cid) * size_t(N2) + size_t(out_row);
         const size_t e_u = e_g + size_t(I);
@@ -300,12 +378,35 @@ def _q3_gate_up_loop_block(cid_expr: str) -> str:
         auto spg = s_q3 + e_g * IN_G + (sl >> 2u);
         auto bpg = b_q3 + e_g * IN_G + (sl >> 2u);
         auto spu = s_q3 + e_u * IN_G + (sl >> 2u);
-        auto bpu = b_q3 + e_u * IN_G + (sl >> 2u);
+        auto bpu = b_q3 + e_u * IN_G + (sl >> 2u);"""
+    ]
+    if iters > 0:
+        parts.append(
+            """
         #pragma unroll
-        for (uint it = 0u; it < ITERS; ++it) {{
+        for (uint it = 0u; it < ITERS; ++it) {
             float x3[20];
             float sx;
             load_x16_prescaled_q3(_as_bf4(x_base + it * 512u), x3, sx);
+            #pragma unroll
+            for (uint r = 0u; r < PPS; ++r) {
+                auto wg16 = _as_u16(wsg + size_t(r) * IN_W3_B);
+                g_res[r] = metal::fma(float(*(spg + size_t(r) * IN_G)), dot_q3_16_prescaled(wg16[0], wg16[1], wg16[2], x3), metal::fma(float(*(bpg + size_t(r) * IN_G)), sx, g_res[r]));
+                auto wu16 = _as_u16(wsu + size_t(r) * IN_W3_B);
+                u_res[r] = metal::fma(float(*(spu + size_t(r) * IN_G)), dot_q3_16_prescaled(wu16[0], wu16[1], wu16[2], x3), metal::fma(float(*(bpu + size_t(r) * IN_G)), sx, u_res[r]));
+            }
+            wsg += 192u; wsu += 192u;
+            spg += 8u; bpg += 8u; spu += 8u; bpu += 8u;
+        }"""
+        )
+    if rem_k > 0:
+        tail_x = f"x_base + {iters * 512}u" if iters > 0 else "x_base"
+        parts.append(
+            f"""
+        if (sl < TAIL_LANES) {{
+            float x3[20];
+            float sx;
+            load_x16_prescaled_q3(_as_bf4({tail_x}), x3, sx);
             #pragma unroll
             for (uint r = 0u; r < PPS; ++r) {{
                 auto wg16 = _as_u16(wsg + size_t(r) * IN_W3_B);
@@ -313,10 +414,10 @@ def _q3_gate_up_loop_block(cid_expr: str) -> str:
                 auto wu16 = _as_u16(wsu + size_t(r) * IN_W3_B);
                 u_res[r] = metal::fma(float(*(spu + size_t(r) * IN_G)), dot_q3_16_prescaled(wu16[0], wu16[1], wu16[2], x3), metal::fma(float(*(bpu + size_t(r) * IN_G)), sx, u_res[r]));
             }}
-            wsg += 192u; wsu += 192u;
-            spg += 8u; bpg += 8u; spu += 8u; bpu += 8u;
-        }}
-"""
+        }}"""
+        )
+    parts.append("\n")
+    return "".join(parts)
 
 
 @lru_cache(maxsize=64)
@@ -330,25 +431,28 @@ def _build_uniform_qmv_kernel(
     lhs_div: int = 1,
     out_f32: bool = False,
 ) -> Any:
-    """Zero-branch uniform Q3_g64 or Q4_g64 Metal v2 MoE QMV kernel."""
+    """Zero-branch uniform Q3_g64 or Q4_g64 Metal v2 MoE QMV kernel (`K % 64 == 0`)."""
     assert bits in (3, 4)
     tile_n = rows_per_sg * num_sgs
-    assert K % 512 == 0 and N % tile_n == 0
+    assert K > 0 and K % 64 == 0 and N % tile_n == 0
     iters = K // 512
+    rem_k = K % 512
+    tail_lanes = rem_k // 16
     out_t = "float" if out_f32 else "bfloat"
     out_cast = "" if out_f32 else "bfloat"
     x_row_expr = "const uint x_row = m;" if lhs_div == 1 else f"const uint x_row = m / {lhs_div}u;"
-    body = _q4_loop_block() if bits == 4 else _q3_loop_block("eid")
+    body = _q4_loop_block(iters, rem_k) if bits == 4 else _q3_loop_block("eid", iters, rem_k)
     in_names = (
         ["x", "w_q4", "s_q4", "b_q4", "expert_ids"]
         if bits == 4
         else ["x", "w_q3", "s_q3", "b_q3", "expert_ids"]
     )
+    iter_decl = f"    constexpr uint ITERS = {iters}u;\n" if iters > 0 else ""
+    tail_decl = f"    constexpr uint TAIL_LANES = {tail_lanes}u;\n" if rem_k > 0 else ""
     source = f"""
     constexpr uint K = {K}u;
     constexpr uint N = {N}u;
-    constexpr uint ITERS = {iters}u;
-    constexpr size_t IN_W4_B = {K // 2}u;
+{iter_decl}{tail_decl}    constexpr size_t IN_W4_B = {K // 2}u;
     constexpr size_t IN_W3_B = {(K * 3) // 8}u;
     constexpr size_t IN_G = {K // 64}u;
     constexpr uint TILE_N = {tile_n}u;
@@ -396,26 +500,29 @@ def _build_uniform_gate_up_act_kernel(
     num_sgs: int = 2,
     lhs_div: int = 8,
 ) -> Any:
-    """Zero-branch uniform Q3_g64 or Q4_g64 fused gate_up + (SiLU | GeGLU) kernel for M <= 16."""
+    """Zero-branch uniform Q3_g64 or Q4_g64 fused gate_up + (SiLU | GeGLU) kernel for M <= 16 (`K % 64 == 0`)."""
     act_norm = _normalize_act(act)
     assert bits in (3, 4)
     tile_i = pairs_per_sg * num_sgs
-    assert K % 512 == 0 and I % tile_i == 0
+    assert K > 0 and K % 64 == 0 and I % tile_i == 0
     iters = K // 512
+    rem_k = K % 512
+    tail_lanes = rem_k // 16
     act_fn = "act_silu_f32" if act_norm == "silu" else "act_gelu_tanh_f32"
     x_row_expr = "const uint x_row = m;" if lhs_div == 1 else f"const uint x_row = m / {lhs_div}u;"
     if bits == 4:
         in_names = ["x", "w_q4", "s_q4", "b_q4", "expert_ids"]
-        loop_code = _q4_gate_up_loop_block()
+        loop_code = _q4_gate_up_loop_block(iters, rem_k)
     else:
         in_names = ["x", "w_q3", "s_q3", "b_q3", "expert_ids"]
-        loop_code = _q3_gate_up_loop_block("eid")
+        loop_code = _q3_gate_up_loop_block("eid", iters, rem_k)
+    iter_decl = f"    constexpr uint ITERS = {iters}u;\n" if iters > 0 else ""
+    tail_decl = f"    constexpr uint TAIL_LANES = {tail_lanes}u;\n" if rem_k > 0 else ""
     source = f"""
     constexpr uint K = {K}u;
     constexpr uint I = {I}u;
     constexpr uint N2 = {2 * I}u;
-    constexpr uint ITERS = {iters}u;
-    constexpr size_t IN_W4_B = {K // 2}u;
+{iter_decl}{tail_decl}    constexpr size_t IN_W4_B = {K // 2}u;
     constexpr size_t IN_W3_B = {(K * 3) // 8}u;
     constexpr size_t IN_G = {K // 64}u;
     constexpr uint TILE_I = {tile_i}u;
@@ -466,20 +573,23 @@ def _build_mixed_qmv_kernel(
     lhs_div: int = 1,
     out_f32: bool = False,
 ) -> Any:
-    """Zero-sync mixed-bit Q4_g64 (`eid < n_hot`) + Q3_g64 (`eid >= n_hot`) Metal v2 MoE QMV kernel."""
+    """Zero-sync mixed-bit Q4_g64 (`eid < n_hot`) + Q3_g64 (`eid >= n_hot`) Metal v2 MoE QMV kernel (`K % 64 == 0`)."""
     tile_n = rows_per_sg * num_sgs
-    assert k_dim % 512 == 0 and n_dim % tile_n == 0
+    assert k_dim > 0 and k_dim % 64 == 0 and n_dim % tile_n == 0
     iters = k_dim // 512
+    rem_k = k_dim % 512
+    tail_lanes = rem_k // 16
     out_t = "float" if out_f32 else "bfloat"
     out_cast = "" if out_f32 else "bfloat"
     x_row_expr = "const uint x_row = m;" if lhs_div == 1 else f"const uint x_row = m / {lhs_div}u;"
-    q4_body = _q4_loop_block()
-    q3_body = _q3_loop_block("eid - n_hot")
+    q4_body = _q4_loop_block(iters, rem_k)
+    q3_body = _q3_loop_block("eid - n_hot", iters, rem_k)
+    iter_decl = f"    constexpr uint ITERS = {iters}u;\n" if iters > 0 else ""
+    tail_decl = f"    constexpr uint TAIL_LANES = {tail_lanes}u;\n" if rem_k > 0 else ""
     source = f"""
     constexpr uint K = {k_dim}u;
     constexpr uint N = {n_dim}u;
-    constexpr uint ITERS = {iters}u;
-    constexpr size_t IN_W4_B = {k_dim // 2}u;
+{iter_decl}{tail_decl}    constexpr size_t IN_W4_B = {k_dim // 2}u;
     constexpr size_t IN_W3_B = {(k_dim * 3) // 8}u;
     constexpr size_t IN_G = {k_dim // 64}u;
     constexpr uint TILE_N = {tile_n}u;
@@ -532,21 +642,24 @@ def _build_mixed_gate_up_act_kernel(
     num_sgs: int = 2,
     lhs_div: int = 8,
 ) -> Any:
-    """Zero-sync mixed-bit Q4_g64 + Q3_g64 fused gate_up + (SiLU | GeGLU) kernel for M <= 16."""
+    """Zero-sync mixed-bit Q4_g64 + Q3_g64 fused gate_up + (SiLU | GeGLU) kernel for M <= 16 (`K % 64 == 0`)."""
     act_norm = _normalize_act(act)
     tile_i = pairs_per_sg * num_sgs
-    assert k_dim % 512 == 0 and interm_dim % tile_i == 0
+    assert k_dim > 0 and k_dim % 64 == 0 and interm_dim % tile_i == 0
     iters = k_dim // 512
+    rem_k = k_dim % 512
+    tail_lanes = rem_k // 16
     act_fn = "act_silu_f32" if act_norm == "silu" else "act_gelu_tanh_f32"
     x_row_expr = "const uint x_row = m;" if lhs_div == 1 else f"const uint x_row = m / {lhs_div}u;"
-    q4_body = _q4_gate_up_loop_block()
-    q3_body = _q3_gate_up_loop_block("eid - n_hot")
+    q4_body = _q4_gate_up_loop_block(iters, rem_k)
+    q3_body = _q3_gate_up_loop_block("eid - n_hot", iters, rem_k)
+    iter_decl = f"    constexpr uint ITERS = {iters}u;\n" if iters > 0 else ""
+    tail_decl = f"    constexpr uint TAIL_LANES = {tail_lanes}u;\n" if rem_k > 0 else ""
     source = f"""
     constexpr uint K = {k_dim}u;
     constexpr uint I = {interm_dim}u;
     constexpr uint N2 = {2 * interm_dim}u;
-    constexpr uint ITERS = {iters}u;
-    constexpr size_t IN_W4_B = {k_dim // 2}u;
+{iter_decl}{tail_decl}    constexpr size_t IN_W4_B = {k_dim // 2}u;
     constexpr size_t IN_W3_B = {(k_dim * 3) // 8}u;
     constexpr size_t IN_G = {k_dim // 64}u;
     constexpr uint TILE_I = {tile_i}u;
@@ -608,10 +721,10 @@ def moe_qmv_uniform_switch_glu(
     interm_dim: int,
     act: str = "silu",
 ) -> mx.array:
-    """Drop-in zero-SRAM Metal v2 SwitchGLU for unmodified uniform Q3/Q4 MoE (`M <= 64`).
+    """Drop-in zero-SRAM Metal v2 SwitchGLU for unmodified uniform Q3/Q4 MoE (`M <= DEFAULT_MOE_QMV_MAX_M`).
 
     Automatically selects fused `gate_up + act` for `M <= 16` (`B <= 2`) and unfused `gate_up` +
-    `act` + `down` for `16 < M <= 64` (`B = 4..8`), skipping `argsort` / gather / scatter entirely.
+    `act` + `down` for `16 < M <= DEFAULT_MOE_QMV_MAX_M` (`B = 4..32`), skipping `argsort` / gather / scatter.
     """
     act_norm = _normalize_act(act)
     top_k = int(experts.shape[-1])
@@ -674,13 +787,18 @@ def _switch_glu_mixed_prefill_fallback(
     interm_dim: int,
     act_norm: str,
 ) -> mx.array:
-    """Sorted-split native `mx.gather_qmm` SwitchGLU fallback for `M > 64`, CPU, or disabled Metal."""
+    """Sorted-split native `mx.gather_qmm` SwitchGLU fallback for `M > DEFAULT_MOE_QMV_MAX_M`, CPU, or disabled Metal."""
     top_k = int(experts.shape[-1])
     flat_eids = experts.reshape(-1).astype(mx.uint32)
     m_tasks = int(flat_eids.size)
     order = mx.argsort(flat_eids)
     rhs_sorted = flat_eids[order]
     lhs_sorted = (order // top_k).astype(mx.uint32)
+    shared_split: int | None = (
+        compute_mixed_prefill_split(rhs_sorted, n_hot)
+        if (m_tasks > 0 and 0 < n_hot < num_experts)
+        else None
+    )
     gu = gather_qmm_mixed_prefill(
         x_flat,
         rhs_sorted,
@@ -690,6 +808,7 @@ def _switch_glu_mixed_prefill_fallback(
         n_hot=n_hot,
         num_experts=num_experts,
         n_dim=2 * interm_dim,
+        split=shared_split,
     )
     g, u = mx.split(gu, 2, axis=-1)
     mid = _apply_glu_act(g, u, act_norm)
@@ -703,6 +822,7 @@ def _switch_glu_mixed_prefill_fallback(
         n_hot=n_hot,
         num_experts=num_experts,
         n_dim=k_dim,
+        split=shared_split,
     )
     inv_order = mx.argsort(order).astype(mx.uint32)
     return dn[inv_order].reshape(*experts.shape, k_dim)
@@ -729,17 +849,17 @@ def moe_qmv_mixed_switch_glu(
     interm_dim: int,
     act: str = "silu",
 ) -> mx.array:
-    """Zero-sync mixed-bit `[0, n_hot) Q4_g64 | [n_hot, E) Q3_g64` Metal v2 SwitchGLU (`fs-w3ie`).
+    """Zero-sync mixed-bit `[0, n_hot) Q4_g64 | [n_hot, E) Q3_g64` Metal v2 SwitchGLU (`fs-w3ie`, `fs-e3hc`).
 
-    - `n_hot <= 0` (or `gu_w_q4 is None`): pure `Q3_g64` (`moe_qmv_uniform_switch_glu` for `M <= 64`,
-      or sorted native `mx.gather_qmm` for `M > 64` / fallback).
+    - `n_hot <= 0` (or `gu_w_q4 is None`): pure `Q3_g64` (`moe_qmv_uniform_switch_glu` for `M <= DEFAULT_MOE_QMV_MAX_M`,
+      or sorted native `mx.gather_qmm` for `M > DEFAULT_MOE_QMV_MAX_M` / fallback).
     - `n_hot >= total_experts` (or `gu_w_q3 is None`): pure `Q4_g64` (`moe_qmv_uniform_switch_glu`
-      for `M <= 64`, or sorted native `mx.gather_qmm` for `M > 64` / fallback).
+      for `M <= DEFAULT_MOE_QMV_MAX_M`, or sorted native `mx.gather_qmm` for `M > DEFAULT_MOE_QMV_MAX_M` / fallback).
     - `0 < n_hot < total_experts`:
-      * `M <= 64` with Metal v2 active & enabled: zero-sync Metal v2 mixed-bit QMV (fused
-        `gate_up + act` for `M <= 16`, unfused `gate_up` + `act` for `16 < M <= 64`, plus `down`).
-      * `M > 64`, CPU, unsupported shape/dtype, or `FAST_SILICON_DISABLE_MOE_QMV_METAL=1`:
-        delegates to `gather_qmm_mixed_prefill`.
+      * `M <= DEFAULT_MOE_QMV_MAX_M` with Metal v2 active & enabled: zero-sync Metal v2 mixed-bit QMV
+        (fused `gate_up + act` for `M <= 16`, unfused `gate_up` + `act` for `16 < M <= DEFAULT_MOE_QMV_MAX_M`, plus `down`).
+      * `M > DEFAULT_MOE_QMV_MAX_M`, CPU, unsupported shape/dtype, or `FAST_SILICON_DISABLE_MOE_QMV_METAL=1`:
+        delegates to `gather_qmm_mixed_prefill` with a single hoisted shared `split`.
     """
     act_norm = _normalize_act(act)
     top_k = int(experts.shape[-1])
@@ -962,6 +1082,21 @@ def moe_qmv_mixed_switch_glu(
     )
 
 
+def compute_mixed_prefill_split(rhs_sorted: mx.array, n_hot: int) -> int:
+    """Compute the `[0, n_hot)` hot-task boundary count once for sorted `rhs_sorted` (1 host sync).
+
+    Pass the returned scalar as `split=` to both `gate_up` and `down` `gather_qmm_mixed_prefill`
+    calls on the same `rhs_sorted` to cut GPU->CPU host syncs in half with 0.0 ULP drift.
+    """
+    m_tasks = int(rhs_sorted.size)
+    n_hot_i = int(n_hot)
+    if m_tasks == 0 or n_hot_i <= 0:
+        return 0
+    rhs_u32 = rhs_sorted.astype(mx.uint32)
+    n_hot_u32 = mx.array(n_hot_i, dtype=mx.uint32)
+    return int(mx.sum(rhs_u32 < n_hot_u32).item())  # guard: allow-eval
+
+
 def gather_qmm_mixed_prefill(
     x_flat: mx.array,
     rhs_sorted: mx.array,
@@ -976,6 +1111,7 @@ def gather_qmm_mixed_prefill(
     hot_bits: int = 4,
     cold_bits: int = 3,
     mode: str = "affine",
+    split: int | None = None,
 ) -> mx.array:
     """Bit-exact sorted-split native `mx.gather_qmm` for uniform or mixed-bit MoE prefill (`fs-p2m7`).
 
@@ -983,6 +1119,8 @@ def gather_qmm_mixed_prefill(
     a single scalar boundary split dispatches ONLY hot tasks to `hot_bits` and ONLY cold tasks
     to `cold_bits` — eliminating the 2x duplicate compute of masked dual-call dispatch while
     running 0.86x vs uniform Q3 (2.08x faster than dual-call MLX) with 0.0 parity error.
+    Pass `split=compute_mixed_prefill_split(rhs_sorted, n_hot)` to reuse one sync across
+    `gate_up` + `down` projections on identical `rhs_sorted`.
     """
     m_tasks = int(rhs_sorted.size)
     if m_tasks == 0:
@@ -1024,8 +1162,15 @@ def gather_qmm_mixed_prefill(
         raise ValueError("Both hot_tuple and cold_tuple required for mixed-bit dispatch")
 
     n_hot_u32 = mx.array(int(n_hot), dtype=mx.uint32)
-    split = int(mx.sum(rhs_u32 < n_hot_u32).item())  # guard: allow-eval
-    if split <= 0:
+    if split is None:
+        split_idx = int(mx.sum(rhs_u32 < n_hot_u32).item())  # guard: allow-eval
+    else:
+        if isinstance(split, bool):
+            raise ValueError(f"split must be an int in [0, {m_tasks}], got {split!r}")
+        split_idx = int(split)
+        if split_idx < 0 or split_idx > m_tasks:
+            raise ValueError(f"split must lie in [0, {m_tasks}], got {split_idx}")
+    if split_idx <= 0:
         return mx.gather_qmm(
             x_in,
             *cold_tuple,
@@ -1036,7 +1181,7 @@ def gather_qmm_mixed_prefill(
             bits=cold_bits,
             mode=mode,
         ).squeeze(1)
-    if split >= m_tasks:
+    if split_idx >= m_tasks:
         return mx.gather_qmm(
             x_in,
             *hot_tuple,
@@ -1051,8 +1196,8 @@ def gather_qmm_mixed_prefill(
     yh = mx.gather_qmm(
         x_in,
         *hot_tuple,
-        lhs_indices=lhs_u32[:split],
-        rhs_indices=rhs_u32[:split],
+        lhs_indices=lhs_u32[:split_idx],
+        rhs_indices=rhs_u32[:split_idx],
         sorted_indices=True,
         group_size=group_size,
         bits=hot_bits,
@@ -1061,8 +1206,8 @@ def gather_qmm_mixed_prefill(
     yc = mx.gather_qmm(
         x_in,
         *cold_tuple,
-        lhs_indices=lhs_u32[split:],
-        rhs_indices=rhs_u32[split:] - n_hot_u32,
+        lhs_indices=lhs_u32[split_idx:],
+        rhs_indices=rhs_u32[split_idx:] - n_hot_u32,
         sorted_indices=True,
         group_size=group_size,
         bits=cold_bits,

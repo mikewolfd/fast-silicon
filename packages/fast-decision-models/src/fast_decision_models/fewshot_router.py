@@ -1480,25 +1480,40 @@ class FewShotPrototypeRouter:
             k_reg = self.croq_router_.k_reg
             lam = self.croq_router_.lam
 
+            valid_positions: list[int] = []
+            valid_labels: list[str] = []
+            valid_groups: list[str | Sequence[str] | None] = []
             for pos, orig_idx in enumerate(usable_idx):
                 lbl = str(true_labels[orig_idx])
                 if lbl == self.oos_label:
                     n_skipped_oos += 1
                     continue
+                valid_positions.append(pos)
+                valid_labels.append(lbl)
+                if groups is not None:
+                    valid_groups.append(groups[orig_idx])
 
-                grp = groups[orig_idx] if groups is not None else None
+            if valid_positions:
+                valid_probs = probs[valid_positions]
                 if self.group_croq_router_ is not None:
-                    self.group_croq_router_.update_online(probs[pos], lbl, group_id=grp)
+                    self.group_croq_router_.update_online_batch(
+                        valid_probs,
+                        valid_labels,
+                        groups=valid_groups if groups is not None else None,
+                    )
                 else:
-                    s_row = compute_smooth_score_matrix(
-                        probs[pos : pos + 1],
+                    s_mat = compute_smooth_score_matrix(
+                        valid_probs,
                         score_mode=score_mode,
                         k_reg=k_reg,
                         lam=lam,
-                    )[0]
-                    s_true = float(s_row[self._label_to_idx[lbl]])
-                    self.online_controller_.update(s_true)
-                n_updated += 1
+                    )
+                    s_trues = [
+                        float(s_mat[row_i, self._label_to_idx[lbl]])
+                        for row_i, lbl in enumerate(valid_labels)
+                    ]
+                    self.online_controller_.observe_feedback(s_trues)
+                n_updated = len(valid_positions)
 
         return {
             "n_total": n_total,

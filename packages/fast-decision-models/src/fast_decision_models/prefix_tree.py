@@ -1,13 +1,30 @@
-"""Stdlib-only hard-RAM-bounded `PrefixTree` for `256`-token KV + hybrid GDN state caching."""
+"""Thin compatibility wrapper delegating to `fast_shared.prefix_tree` (including `rollback_keys`).
+
+Keeps bare `import fast_decision_models.prefix_tree` 100% stdlib-only via PEP 562 lazy
+resolution so isolated `-B -I -S` startup checks do not pull in `fast_shared` / `numpy` / `mlx`,
+while every runtime `PrefixTree` instance inherits `fast_shared.prefix_tree.PrefixTree`
+(including `rollback_keys` and `attach_snapshot(..., rollback_keys_on_fail=...)`).
+"""
 
 from __future__ import annotations
 
-from collections import OrderedDict, deque
-from dataclasses import dataclass
-import hashlib
-import struct
-import threading
-from typing import Any, Callable, Sequence
+from importlib import import_module
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
+import sys
+from typing import TYPE_CHECKING, Any, Sequence
+
+if TYPE_CHECKING:
+    from fast_shared.prefix_tree import (
+        PrefixMatch as PrefixMatch,
+        PrefixTree as _SharedPrefixTreeBase,
+        chain_key as chain_key,
+        dequantize_gdn_state_block32 as dequantize_gdn_state_block32,
+        payload_nbytes as payload_nbytes,
+        quantize_gdn_state_block32 as quantize_gdn_state_block32,
+        recommended_prefix_budget_bytes as recommended_prefix_budget_bytes,
+        snapshot_boundaries as snapshot_boundaries,
+    )
 
 ROOT_KEY: str = "root"
 DEFAULT_CHUNK_TOKENS: int = 256
@@ -16,483 +33,147 @@ DEFAULT_MIN_HIT_RATE: float = 0.15
 DEFAULT_CIRCUIT_BREAKER_MIN_LOOKUPS: int = 16
 DEFAULT_ADMISSION_MIN_HITS: int = 1
 DEFAULT_ADMISSION_WINDOW: int = 4096
-_MIB = 1 << 20
-_GIB = 1 << 30
-_INT32_MIN = -(1 << 31)
-_INT32_MAX = (1 << 31) - 1
+
+_DIRECT_SHARED_EXPORTS: frozenset[str] = frozenset(
+    {
+        "PrefixMatch",
+        "chain_key",
+        "dequantize_gdn_state_block32",
+        "payload_nbytes",
+        "quantize_gdn_state_block32",
+        "recommended_prefix_budget_bytes",
+        "snapshot_boundaries",
+    }
+)
 
 
-def recommended_prefix_budget_bytes(host_ram_bytes: int) -> int:
-    """Return conservative hard RAM budget for hybrid KV+GDN prefix caching (`128 MiB` on `<=24 GiB`, `512 MiB` on `>=48 GiB`)."""
-    ram = int(host_ram_bytes)
-    if ram <= 0:
-        return 128 * _MIB
-    if ram <= 24 * _GIB:
-        return 128 * _MIB
-    if ram <= 36 * _GIB:
-        return 256 * _MIB
-    return 512 * _MIB
-
-
-def _is_dtype_metadata(obj: Any) -> bool:
-    """Return True for MLX/NumPy dtype descriptor objects stored alongside quantized tensors."""
-    cls = type(obj)
-    return cls.__name__.lower().endswith("dtype") and str(getattr(cls, "__module__", "")).startswith(("mlx", "numpy"))
-
-
-def payload_nbytes(obj: Any) -> int:
-    """Recursively measure exact payload bytes for bytes-like objects, array-likes (`.nbytes`), or nested containers."""
-    if obj is None or _is_dtype_metadata(obj):
-        return 0
-    if isinstance(obj, (bytes, bytearray)):
-        return len(obj)
-    if isinstance(obj, memoryview):
-        return int(obj.nbytes)
-    nb = getattr(obj, "nbytes", None)
-    if isinstance(nb, int):
-        return nb
-    if isinstance(obj, (tuple, list)):
-        return sum(payload_nbytes(item) for item in obj)
-    if isinstance(obj, dict):
-        return sum(payload_nbytes(val) for val in obj.values())
-    raise TypeError(
-        f"Cannot determine exact byte size for prefix cache payload of type {type(obj).__name__}; "
-        "pass explicit `byte_size` or store bytes/array-like containers."
-    )
-
-
-def chain_key(parent_key: str, tokens: Sequence[int]) -> str:
-    """Compute chained SHA-256 hex digest extending `parent_key` with one chunk of `int32` token IDs."""
-    h = hashlib.sha256()
-    h.update(parent_key.encode("utf-8"))
-    ints = [int(t) for t in tokens]
-    if any(t < _INT32_MIN or t > _INT32_MAX for t in ints):
-        raise ValueError("Token IDs must fit in signed int32 range for PrefixTree hashing.")
-    h.update(struct.pack(f"<{len(ints)}i", *ints))
-    return h.hexdigest()
-
-
-def snapshot_boundaries(
-    start: int,
-    total_tokens: int,
-    *,
-    chunk_tokens: int = DEFAULT_CHUNK_TOKENS,
-    snapshot_stride: int = 1,
-    include_deepest: bool = True,
-) -> list[int]:
-    """Return sorted absolute token positions in `(start, total_tokens]` where hybrid GDN snapshots should be taken."""
-    if chunk_tokens <= 0:
-        raise ValueError(f"chunk_tokens must be positive, got {chunk_tokens}")
-    if snapshot_stride <= 0:
-        raise ValueError(f"snapshot_stride must be positive, got {snapshot_stride}")
-    if total_tokens <= start or total_tokens < chunk_tokens:
-        return []
-    first_depth = (max(0, start) // chunk_tokens) + 1
-    last_depth = total_tokens // chunk_tokens
-    if first_depth > last_depth:
-        return []
-    out = [d * chunk_tokens for d in range(first_depth, last_depth + 1) if d % snapshot_stride == 0]
-    deepest = last_depth * chunk_tokens
-    if include_deepest and deepest > start and (not out or out[-1] != deepest):
-        out.append(deepest)
-    return out
-
-
-@dataclass(frozen=True)
-class PrefixMatch:
-    """Result of walking a token sequence down a `PrefixTree` without mutating LRU counters."""
-
-    keys: tuple[str, ...] = ()
-    chunks: tuple[Any, ...] = ()
-    snapshot: Any = None
-    reused_tokens: int = 0
-    replayed_tokens: int = 0
-
-    @property
-    def is_empty(self) -> bool:
-        return self.reused_tokens == 0
-
-
-@dataclass
-class _PrefixNode:
-    depth: int
-    parent: str | None
-    tokens: tuple[int, ...]
-    chunk: Any
-    chunk_bytes: int
-    snapshot: Any = None
-    snapshot_bytes: int = 0
-    children: int = 0
-    last_used: int = 0
-
-    @property
-    def total_bytes(self) -> int:
-        return self.chunk_bytes + self.snapshot_bytes
-
-
-class PrefixTree:
-    """Chained SHA-256 `256`-token prefix tree holding KV chunks + hybrid recurrent/conv state snapshots.
-
-    Invariants:
-      - Every node covers exactly `chunk_tokens` tokens at `[ (depth-1)*chunk_tokens, depth*chunk_tokens )`.
-      - Lookups and duplicate inserts verify exact token tuple equality in addition to chained SHA-256 keys.
-      - For hybrid models (`needs_snapshot=True`), reuse caps at the deepest matched node carrying a snapshot.
-      - `0 <= bytes_held <= byte_budget` is strictly enforced; eviction drops LRU leaves (`children == 0`) only,
-        never stranding a child without its ancestors and never evicting the active protected chain.
-      - Rolling hit-rate circuit breaker (`< 15%` hits after warmup window) skips cold snapshot writes on
-        unshared backfill streams while continuing to serve warm hits and interactive sessions.
-    """
-
-    def __init__(
-        self,
-        *,
-        chunk_tokens: int = DEFAULT_CHUNK_TOKENS,
-        byte_budget: int = 256 * _MIB,
-        rolling_window: int = DEFAULT_ROLLING_WINDOW,
-        min_hit_rate: float = DEFAULT_MIN_HIT_RATE,
-        circuit_breaker_min_lookups: int = DEFAULT_CIRCUIT_BREAKER_MIN_LOOKUPS,
-        admission_min_hits: int = DEFAULT_ADMISSION_MIN_HITS,
-        admission_window: int = DEFAULT_ADMISSION_WINDOW,
-    ) -> None:
-        if int(chunk_tokens) <= 0:
-            raise ValueError(f"chunk_tokens must be positive, got {chunk_tokens}")
-        if int(byte_budget) < 0:
-            raise ValueError(f"byte_budget must be non-negative, got {byte_budget}")
-        if int(rolling_window) <= 0:
-            raise ValueError(f"rolling_window must be positive, got {rolling_window}")
-        if int(admission_min_hits) < 1:
-            raise ValueError(f"admission_min_hits must be >= 1, got {admission_min_hits}")
-        if int(admission_window) < 1:
-            raise ValueError(f"admission_window must be >= 1, got {admission_window}")
-        self.chunk_tokens = int(chunk_tokens)
-        self.byte_budget = int(byte_budget)
-        self.rolling_window = int(rolling_window)
-        self.min_hit_rate = float(min_hit_rate)
-        self.circuit_breaker_min_lookups = max(1, int(circuit_breaker_min_lookups))
-        self.admission_min_hits = int(admission_min_hits)
-        self.admission_window = int(admission_window)
-
-        self._lock = threading.RLock()
-        self._nodes: dict[str, _PrefixNode] = {}
-        self._clock: int = 0
-        self._bytes_held: int = 0
-        self._recent_outcomes: deque[bool] = deque(maxlen=self.rolling_window)
-        self._seen_first_chunks: OrderedDict[str, int] = OrderedDict()
-
-        self.hits: int = 0
-        self.misses: int = 0
-        self.reused_tokens: int = 0
-        self.matched_but_replayed_tokens: int = 0
-        self.evicted_nodes: int = 0
-
-    @property
-    def bytes_held(self) -> int:
-        with self._lock:
-            return self._bytes_held
-
-    @property
-    def node_count(self) -> int:
-        with self._lock:
-            return len(self._nodes)
-
-    @property
-    def snapshot_count(self) -> int:
-        with self._lock:
-            return sum(1 for n in self._nodes.values() if n.snapshot is not None)
-
-    @property
-    def rolling_hit_rate(self) -> float:
-        with self._lock:
-            if not self._recent_outcomes:
-                return 0.0
-            return sum(1 for ok in self._recent_outcomes if ok) / len(self._recent_outcomes)
-
-    @property
-    def circuit_breaker_open(self) -> bool:
-        with self._lock:
-            if len(self._recent_outcomes) < self.circuit_breaker_min_lookups:
-                return False
-            hits_w = sum(1 for ok in self._recent_outcomes if ok)
-            return (hits_w / len(self._recent_outcomes)) < self.min_hit_rate
-
-    def should_write_snapshots(self, profile: str = "auto") -> bool:
-        """Return True when cold prefixes should write snapshots (`True` for `interactive`, gated by circuit breaker otherwise)."""
-        if self.byte_budget <= 0:
-            return False
-        if str(profile).strip().lower() == "interactive":
-            return True
-        return not self.circuit_breaker_open
-
-    def admit_prefix(self, tokens: Sequence[int], *, profile: str = "auto", sightings: int = 1) -> bool:
-        """Gate snapshot insertion behind bounded `admission_min_hits` sightings of the first chunk."""
-        if self.byte_budget <= 0:
-            return False
-        if str(profile).strip().lower() == "interactive":
-            return True
-        if self.circuit_breaker_open:
-            return False
-        if self.admission_min_hits <= 1 or len(tokens) < self.chunk_tokens:
-            return True
-        key = chain_key(ROOT_KEY, tokens[: self.chunk_tokens])
-        step = max(1, int(sightings))
-        with self._lock:
-            cnt = self._seen_first_chunks.get(key, 0) + step
-            self._seen_first_chunks[key] = cnt
-            self._seen_first_chunks.move_to_end(key)
-            while len(self._seen_first_chunks) > self.admission_window:
-                self._seen_first_chunks.popitem(last=False)
-            return cnt >= self.admission_min_hits
-
-    def reset_circuit_breaker(self) -> None:
-        """Clear rolling hit-rate history so snapshot writes re-arm immediately."""
-        with self._lock:
-            self._recent_outcomes.clear()
-
-    def has_snapshot(self, key: str) -> bool:
-        with self._lock:
-            node = self._nodes.get(key)
-            return node is not None and node.snapshot is not None
-
-    def match(
-        self,
-        tokens: Sequence[int],
-        *,
-        limit: int | None = None,
-        needs_snapshot: bool = True,
-    ) -> PrefixMatch:
-        """Walk `tokens` down the tree and return the longest usable prefix without mutating LRU state."""
-        with self._lock:
-            eff_limit = len(tokens) if limit is None else min(int(limit), len(tokens))
-            if not self._nodes or eff_limit < self.chunk_tokens:
-                return PrefixMatch()
-
-            key = ROOT_KEY
-            path: list[str] = []
-            snapshot_depth = 0
-            depth = 0
-            ct = self.chunk_tokens
-            while (depth + 1) * ct <= eff_limit:
-                chunk_tup = tuple(int(t) for t in tokens[depth * ct : (depth + 1) * ct])
-                key = chain_key(key, chunk_tup)
-                node = self._nodes.get(key)
-                if node is None or node.tokens != chunk_tup:
-                    break
-                path.append(key)
-                if node.snapshot is not None:
-                    snapshot_depth = len(path)
-                depth += 1
-
-            usable_depth = snapshot_depth if needs_snapshot else len(path)
-            if usable_depth == 0:
-                return PrefixMatch(replayed_tokens=len(path) * ct)
-
-            usable_keys = tuple(path[:usable_depth])
-            usable_chunks = tuple(self._nodes[k].chunk for k in usable_keys)
-            snap = self._nodes[usable_keys[-1]].snapshot if needs_snapshot else None
-            return PrefixMatch(
-                keys=usable_keys,
-                chunks=usable_chunks,
-                snapshot=snap,
-                reused_tokens=usable_depth * ct,
-                replayed_tokens=(len(path) - usable_depth) * ct,
-            )
-
-    def record(self, match: PrefixMatch, *, restored: bool, count_for_circuit_breaker: bool = True) -> None:
-        """Record a match outcome and bump LRU timestamps along matched nodes."""
-        with self._lock:
-            if match.keys:
-                self._clock += 1
-                for k in match.keys:
-                    node = self._nodes.get(k)
-                    if node is not None:
-                        node.last_used = self._clock
-            if restored:
-                self.hits += 1
-                self.reused_tokens += match.reused_tokens
-                self.matched_but_replayed_tokens += match.replayed_tokens
-                self._recent_outcomes.append(True)
-            elif match.is_empty:
-                self.misses += 1
-                self.matched_but_replayed_tokens += match.replayed_tokens
-                if count_for_circuit_breaker:
-                    self._recent_outcomes.append(False)
-
-    def insert(
-        self,
-        *,
-        parent: str | None,
-        tokens: Sequence[int],
-        depth: int,
-        chunk: Any | Callable[[], Any],
-        byte_size: int | None = None,
-    ) -> str | None:
-        """Insert one full `chunk_tokens`-wide KV chunk under `parent`, enforcing hard `byte_budget`."""
-        with self._lock:
-            if depth <= 0 or len(tokens) != self.chunk_tokens:
-                return None
-            if parent is None:
-                if depth != 1:
-                    return None
-            else:
-                pnode = self._nodes.get(parent)
-                if pnode is None or pnode.depth != depth - 1:
-                    return None
-
-            tok_tup = tuple(int(t) for t in tokens)
-            key = chain_key(parent if parent is not None else ROOT_KEY, tok_tup)
-            existing = self._nodes.get(key)
+def _load_shared_prefix_tree() -> Any:
+    try:
+        return import_module("fast_shared.prefix_tree")
+    except ModuleNotFoundError:
+        # Support isolated `-B -I -S` stdlib-only startup checks where only
+        # `fast-decision-models/src` is on `sys.path` and `fast_shared/__init__.py`
+        # (which eagerly imports numpy) is unavailable.
+        candidate = Path(__file__).resolve().parents[3] / "fast-shared" / "src" / "fast_shared" / "prefix_tree.py"
+        if candidate.is_file():
+            mod_name = "_fast_shared_prefix_tree_isolated"
+            existing = sys.modules.get(mod_name)
             if existing is not None:
-                if existing.tokens != tok_tup:
-                    return None
-                self._clock += 1
-                existing.last_used = self._clock
-                return key
+                return existing
+            spec = spec_from_file_location(mod_name, candidate)
+            if spec is not None and spec.loader is not None:
+                mod = module_from_spec(spec)
+                sys.modules[mod_name] = mod
+                spec.loader.exec_module(mod)
+                return mod
+        raise
 
-            if callable(chunk):
-                if byte_size is None:
-                    raise ValueError("byte_size is required when `chunk` is a lazy factory callable.")
-                size = int(byte_size)
-                if size < 0:
-                    raise ValueError(f"byte_size must be non-negative, got {size}")
-                if not self._make_room(size, self._ancestors(parent)):
-                    return None
-                payload = chunk()
-                actual = payload_nbytes(payload)
-                if actual != size:
-                    raise ValueError(f"Chunk byte_size mismatch: declared {size}, actual {actual}")
-            else:
-                payload = chunk
-                actual = payload_nbytes(payload)
-                size = actual if byte_size is None else int(byte_size)
-                if size < 0:
-                    raise ValueError(f"byte_size must be non-negative, got {size}")
-                if size != actual:
-                    raise ValueError(f"Chunk byte_size mismatch: declared {size}, actual {actual}")
-                if not self._make_room(size, self._ancestors(parent)):
-                    return None
 
-            self._clock += 1
-            self._nodes[key] = _PrefixNode(
-                depth=depth,
-                parent=parent,
-                tokens=tok_tup,
-                chunk=payload,
-                chunk_bytes=size,
-                last_used=self._clock,
+def _build_prefix_tree_class() -> type[Any]:
+    shared_mod = _load_shared_prefix_tree()
+    shared_cls = shared_mod.PrefixTree
+    module_globals = globals()
+
+    class PrefixTree(shared_cls):  # type: ignore[misc, valid-type]
+        """Compatibility subclass of `fast_shared.prefix_tree.PrefixTree` with `rollback_keys`."""
+
+        def __init__(
+            self,
+            *,
+            chunk_tokens: int = DEFAULT_CHUNK_TOKENS,
+            byte_budget: int = 256 * (1 << 20),
+            rolling_window: int = DEFAULT_ROLLING_WINDOW,
+            min_hit_rate: float = DEFAULT_MIN_HIT_RATE,
+            circuit_breaker_min_lookups: int = DEFAULT_CIRCUIT_BREAKER_MIN_LOOKUPS,
+            admission_min_hits: int = DEFAULT_ADMISSION_MIN_HITS,
+            admission_window: int = DEFAULT_ADMISSION_WINDOW,
+        ) -> None:
+            if int(admission_min_hits) < 1:
+                raise ValueError(f"admission_min_hits must be >= 1, got {admission_min_hits}")
+            if int(admission_window) < 1:
+                raise ValueError(f"admission_window must be >= 1, got {admission_window}")
+            super().__init__(
+                chunk_tokens=chunk_tokens,
+                byte_budget=byte_budget,
+                rolling_window=rolling_window,
+                min_hit_rate=min_hit_rate,
+                circuit_breaker_min_lookups=circuit_breaker_min_lookups,
+                admission_min_hits=admission_min_hits,
+                admission_window=admission_window,
             )
-            self._bytes_held += size
-            if parent is not None:
-                self._nodes[parent].children += 1
-            return key
 
-    def attach_snapshot(
-        self,
-        key: str,
-        snapshot: Any,
-        *,
-        keeping_chain_to: str | None = None,
-        byte_size: int | None = None,
-    ) -> bool:
-        """Attach a hybrid recurrent/conv state snapshot to an existing node without stranding its chain."""
-        with self._lock:
-            node = self._nodes.get(key)
-            if node is None or node.snapshot is not None:
+        def admit_prefix(
+            self,
+            tokens: Sequence[int],
+            *,
+            profile: str = "auto",
+            sightings: int = 1,
+            admission_min_hits: int | None = None,
+        ) -> bool:
+            """Gate snapshot writes behind bounded sightings while keeping interactive bypass."""
+            prof_norm = str(profile).strip().lower()
+            if prof_norm in ("off", "never", "disabled", "none"):
                 return False
-            actual = payload_nbytes(snapshot)
-            size = actual if byte_size is None else int(byte_size)
-            if size < 0:
-                raise ValueError(f"byte_size must be non-negative, got {size}")
-            if size != actual:
-                raise ValueError(f"Snapshot byte_size mismatch: declared {size}, actual {actual}")
-
-            protected = self._ancestors(key) | self._ancestors(keeping_chain_to)
-            if not self._make_room(size, protected):
+            if self.byte_budget <= 0:
                 return False
-            self._clock += 1
-            node.snapshot = snapshot
-            node.snapshot_bytes = size
-            node.last_used = self._clock
-            self._bytes_held += size
-            return True
-
-    def clear(self) -> int:
-        """Drop all cached nodes and snapshots, returning freed bytes."""
-        with self._lock:
-            freed = self._bytes_held
-            self.evicted_nodes += len(self._nodes)
-            self._nodes.clear()
-            self._bytes_held = 0
-            self._recent_outcomes.clear()
-            self._seen_first_chunks.clear()
-            return freed
-
-    shed = clear
-
-    def stats(self) -> dict[str, int | float | bool]:
-        """Return structured telemetry snapshot."""
-        with self._lock:
-            reqs = self.hits + self.misses
-            hit_rate = (self.hits / reqs) if reqs > 0 else 0.0
-            return {
-                "chunk_tokens": self.chunk_tokens,
-                "node_count": len(self._nodes),
-                "snapshot_count": sum(1 for n in self._nodes.values() if n.snapshot is not None),
-                "bytes_held": self._bytes_held,
-                "byte_budget": self.byte_budget,
-                "hits": self.hits,
-                "misses": self.misses,
-                "hit_rate": hit_rate,
-                "rolling_hit_rate": self.rolling_hit_rate,
-                "circuit_breaker_open": self.circuit_breaker_open,
-                "admission_min_hits": self.admission_min_hits,
-                "seen_first_chunks": len(self._seen_first_chunks),
-                "reused_tokens": self.reused_tokens,
-                "matched_but_replayed_tokens": self.matched_but_replayed_tokens,
-                "evicted_nodes": self.evicted_nodes,
-            }
-
-    def summary(self) -> str:
-        st = self.stats()
-        reqs = int(st["hits"]) + int(st["misses"])
-        return (
-            f"{st['node_count']} node(s), {st['snapshot_count']} snapshot(s), "
-            f"{float(st['bytes_held']) / _MIB:.1f} of {float(st['byte_budget']) / _MIB:.1f} MiB, "
-            f"{st['hits']}/{reqs} hit ({float(st['hit_rate']) * 100.0:.0f}%), "
-            f"{st['reused_tokens']} token(s) reused, "
-            f"{st['matched_but_replayed_tokens']} replayed, {st['evicted_nodes']} evicted"
-        )
-
-    def _ancestors(self, key: str | None) -> set[str]:
-        out: set[str] = set()
-        cur = key
-        while cur is not None:
-            node = self._nodes.get(cur)
-            if node is None:
-                break
-            out.add(cur)
-            cur = node.parent
-        return out
-
-    def _make_room(self, needed_bytes: int, protected: set[str]) -> bool:
-        protected_bytes = sum(self._nodes[k].total_bytes for k in protected if k in self._nodes)
-        if protected_bytes + needed_bytes > self.byte_budget:
-            return False
-        while self._bytes_held + needed_bytes > self.byte_budget:
-            victim_key: str | None = None
-            victim_used = 0
-            for k, n in self._nodes.items():
-                if n.children == 0 and k not in protected:
-                    if victim_key is None or n.last_used < victim_used or (n.last_used == victim_used and k < victim_key):
-                        victim_key = k
-                        victim_used = n.last_used
-            if victim_key is None:
+            if prof_norm == "interactive":
+                return True
+            if self.circuit_breaker_open:
                 return False
-            victim = self._nodes.pop(victim_key)
-            if victim.parent is not None and victim.parent in self._nodes:
-                self._nodes[victim.parent].children -= 1
-            self._bytes_held -= victim.total_bytes
-            self.evicted_nodes += 1
-        return True
+            eff_min = self.admission_min_hits if admission_min_hits is None else max(1, int(admission_min_hits))
+            if eff_min <= 1 or len(tokens) < self.chunk_tokens:
+                return True
+            return bool(
+                super().admit_prefix(
+                    tokens,
+                    profile=profile,
+                    sightings=sightings,
+                    admission_min_hits=admission_min_hits,
+                )
+            )
+
+        def insert(self, *args: Any, **kwargs: Any) -> str | None:
+            local_ck = module_globals.get("chain_key")
+            shared_ck = shared_mod.chain_key
+            if local_ck is None or local_ck is shared_ck:
+                return super().insert(*args, **kwargs)
+            with self._lock:
+                shared_mod.chain_key = local_ck
+                try:
+                    return super().insert(*args, **kwargs)
+                finally:
+                    shared_mod.chain_key = shared_ck
+
+        def match(self, *args: Any, **kwargs: Any) -> Any:
+            local_ck = module_globals.get("chain_key")
+            shared_ck = shared_mod.chain_key
+            if local_ck is None or local_ck is shared_ck:
+                return super().match(*args, **kwargs)
+            with self._lock:
+                shared_mod.chain_key = local_ck
+                try:
+                    return super().match(*args, **kwargs)
+                finally:
+                    shared_mod.chain_key = shared_ck
+
+    PrefixTree.__module__ = __name__
+    return PrefixTree
+
+
+def __getattr__(name: str) -> Any:
+    if name == "PrefixTree":
+        cls = _build_prefix_tree_class()
+        globals()["PrefixTree"] = cls
+        return cls
+    if name in _DIRECT_SHARED_EXPORTS:
+        val = getattr(_load_shared_prefix_tree(), name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
 
 
 __all__ = [
