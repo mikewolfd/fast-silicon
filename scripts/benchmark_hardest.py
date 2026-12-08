@@ -138,9 +138,21 @@ _PACKAGE_DEFAULT_EXTRA_FLAGS: dict[str, dict[str, str]] = {
         "public-gpt-oss": "--categories 6",
         "public-qwen4": "--categories 6",
     },
+    "long-context-fast": {
+        "fast-pplx": "--pplx-doc-pooling maxsim_1024",
+        "fast-gemma4": "--categories 6",
+        "fast-qwen3": "--categories 6",
+        "fast-gpt-oss": "--categories 6",
+        "fast-qwen4": "--categories 6",
+        "public-gemma4": "--categories 6",
+        "public-qwen3.5": "--categories 6",
+        "public-gpt-oss": "--categories 6",
+        "public-qwen4": "--categories 6",
+    },
     "ocr-hard-fast": {},
     "ocr-hard-full": {},
     "gov-ocr": {},
+    "gov-ocr-fast": {},
 }
 
 _STOCK_MLX_PAIR_FILTERS: tuple[tuple[str, str | None, str], ...] = (
@@ -356,19 +368,27 @@ def _resolve_plan(
         raw_profile = "medium-2m"
     elif getattr(args, "long_context", False):
         raw_profile = "long-context"
+    elif getattr(args, "long_context_fast", False):
+        raw_profile = "long-context-fast"
     elif getattr(args, "ocr_hard_fast", False):
         raw_profile = "ocr-hard-fast"
     elif getattr(args, "ocr_hard_full", False):
         raw_profile = "ocr-hard-full"
     elif getattr(args, "gov_ocr", False):
         raw_profile = "gov-ocr"
+    elif getattr(args, "gov_ocr_fast", False):
+        raw_profile = "gov-ocr-fast"
     elif getattr(args, "qwen4_hard", False):
         raw_profile = "qwen4-hard"
+    elif getattr(args, "qwen4_fast", False):
+        raw_profile = "qwen4-fast"
     else:
         raw_profile = str(args.profile)
 
-    if raw_profile in ("text-2m", "medium-2m", "long-context", "ocr-hard-fast", "ocr-hard-full", "gov-ocr"):
+    if raw_profile in ("text-2m", "medium-2m", "long-context", "long-context-fast", "ocr-hard-fast", "ocr-hard-full", "gov-ocr", "gov-ocr-fast"):
         manifest_profile = raw_profile
+    elif raw_profile == "qwen4-fast":
+        manifest_profile = "medium-2m"
     else:
         manifest_profile = "standard"
     prof_obj = manifest["profiles"][manifest_profile]
@@ -378,9 +398,9 @@ def _resolve_plan(
     ext_eval_path = getattr(args, "external_structured_eval", None)
     ext_only = bool(getattr(args, "external_only", False)) and bool(ext_eval_path)
 
-    is_ocr_only = raw_profile in ("ocr-hard-fast", "ocr-hard-full", "gov-ocr")
-    is_qwen4_only = raw_profile == "qwen4-hard"
-    is_lc_only = raw_profile == "long-context"
+    is_ocr_only = raw_profile in ("ocr-hard-fast", "ocr-hard-full", "gov-ocr", "gov-ocr-fast")
+    is_qwen4_only = raw_profile in ("qwen4-hard", "qwen4-fast")
+    is_lc_only = raw_profile in ("long-context", "long-context-fast")
     include_cpu_vpack = (
         (not bool(args.skip_cpu_vpack))
         and (not is_ocr_only)
@@ -393,13 +413,13 @@ def _resolve_plan(
     include_caps = bool(args.include_capabilities or raw_profile == "full") and (not stock_mlx_only) and (not ext_only)
     include_qwen4_gate = bool(args.include_qwen4_gate or raw_profile in ("full", "qwen4-hard")) and (not stock_mlx_only) and (not ext_only)
     include_qwen4_rung2 = bool(
-        getattr(args, "include_qwen4_rung2", False) or raw_profile in ("standard", "full", "qwen4-hard")
+        getattr(args, "include_qwen4_rung2", False) or raw_profile in ("standard", "full", "qwen4-hard", "qwen4-fast")
     ) and (not stock_mlx_only) and (not ext_only)
     include_long_context = (
         bool(getattr(args, "include_long_context", False))
-        or raw_profile in ("standard", "text-2m", "long-context", "qwen4-hard", "full")
+        or raw_profile in ("standard", "text-2m", "long-context", "long-context-fast", "qwen4-hard", "qwen4-fast", "full")
     ) and (not bool(getattr(args, "skip_long_context", False))) and (not ext_only)
-    include_kie = bool(getattr(args, "include_kie", False) or raw_profile in ("gov-ocr", "full")) and (not ext_only)
+    include_kie = bool(getattr(args, "include_kie", False) or raw_profile in ("gov-ocr", "gov-ocr-fast", "full")) and (not ext_only)
     include_tier2 = (
         bool(getattr(args, "include_tier2", False))
         or raw_profile in ("standard", "full")
@@ -502,6 +522,8 @@ def _resolve_plan(
         raw_q4s = str(getattr(args, "qwen4_rung2_suites", "") or "").strip()
         if raw_q4s:
             qwen4_rung2_suites = [s.strip() for s in raw_q4s.split(",") if s.strip()]
+        elif raw_profile == "qwen4-fast":
+            qwen4_rung2_suites = ["mtp"]
         else:
             qwen4_rung2_suites = list(_QWEN4_RUNG2_SUITES)
 
@@ -520,7 +542,7 @@ def _resolve_plan(
     )
     slice_flag = (
         manifest_profile
-        if manifest_profile in ("text-2m", "medium-2m", "long-context", "ocr-hard-fast", "ocr-hard-full", "gov-ocr")
+        if manifest_profile in ("text-2m", "medium-2m", "long-context", "long-context-fast", "ocr-hard-fast", "ocr-hard-full", "gov-ocr", "gov-ocr-fast")
         else "hardest"
     )
 
@@ -948,9 +970,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--profile",
-        choices=("standard", "text-2m", "medium-2m", "long-context", "ocr-hard-fast", "ocr-hard-full", "gov-ocr", "qwen4-hard", "full"),
+        choices=("standard", "text-2m", "medium-2m", "long-context", "long-context-fast", "ocr-hard-fast", "ocr-hard-full", "gov-ocr", "gov-ocr-fast", "qwen4-hard", "qwen4-fast", "full"),
         default="standard",
-        help="standard (all 9 pkgs + long-context + Tier-2 + GenRM + 25p ocr-hard-fast + qwen4 Rung-2 + CPU/vpack), text-2m, medium-2m, long-context, ocr-hard-fast, ocr-hard-full, gov-ocr, qwen4-hard, or full",
+        help="standard, text-2m, medium-2m, long-context, long-context-fast, ocr-hard-fast, ocr-hard-full, gov-ocr, gov-ocr-fast, qwen4-hard, qwen4-fast, or full",
     )
     p.add_argument(
         "--text-2m",
@@ -968,6 +990,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Shorthand for --profile long-context (LongEmbed passkey+2wikimqa + cross-LLM 8K/16K NoLiMa+MQAR)",
     )
     p.add_argument(
+        "--long-context-fast",
+        action="store_true",
+        help="Shorthand for --profile long-context-fast (2+2 LongEmbed + 4 mixed 512/8K/16K NoLiMa+MQAR cases per LLM)",
+    )
+    p.add_argument(
         "--ocr-hard-fast",
         action="store_true",
         help="Shorthand for --profile ocr-hard-fast (25-page stratified decontaminated ocr_hard_slice_v2)",
@@ -980,12 +1007,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--gov-ocr",
         action="store_true",
-        help="Shorthand for --profile gov-ocr (public U.S. Gov OCR, Layout & KIE: us_gov_ocr, PureDocBench, DocLayNet-Gov, VRDU, CORD-v2)",
+        help="Shorthand for --profile gov-ocr (68p public U.S. Gov OCR, Layout & KIE: us_gov_ocr, PureDocBench, DocLayNet-Gov, VRDU, CORD-v2)",
+    )
+    p.add_argument(
+        "--gov-ocr-fast",
+        action="store_true",
+        help="Shorthand for --profile gov-ocr-fast (18p fast public U.S. Gov OCR, Layout & KIE across all 7 suites)",
     )
     p.add_argument(
         "--qwen4-hard",
         action="store_true",
         help="Shorthand for --profile qwen4-hard (fast-qwen4 Cat3+4+6 + Rung-2 mtp/gdn/cot + HW gate)",
+    )
+    p.add_argument(
+        "--qwen4-fast",
+        action="store_true",
+        help="Shorthand for --profile qwen4-fast (fast-qwen4 mixed Cat4 + 4-case 512/8K/16K long-context + Rung-2 mtp)",
     )
     p.add_argument("--include-long-context", action="store_true", help="Include cross-LLM 8K/16K NoLiMa+MQAR (Cat 6)")
     p.add_argument("--skip-long-context", action="store_true", help="Skip cross-LLM 8K/16K NoLiMa+MQAR (Cat 6)")
@@ -1240,7 +1277,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             )
                     if plan.get("include_tier2") and (pkg in _LLM_PACKAGES or pkg in ("fast-decision-models", "public-laya", "public-kev-0.8b")):
                         pkg_flags.append("--include-tier2-gauntlet")
-                    if plan.get("include_kie") and pkg in ("fast-ocr", "public-ovis-mlx-vlm") and plan["profile"] != "gov-ocr":
+                    if plan.get("include_kie") and pkg in ("fast-ocr", "public-ovis-mlx-vlm") and plan["profile"] not in ("gov-ocr", "gov-ocr-fast"):
                         pkg_flags.append("--ocr-suites all")
                     ef = _merge_extra_flags(" ".join(pkg_flags), args.extra_args or "")
                     eff_slice = (

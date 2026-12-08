@@ -6880,9 +6880,9 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("--max-items", type=int, default=None, help="Optional per-sub-benchmark item cap")
     rn.add_argument(
         "--slice",
-        choices=("default", "hardest", "standard", "text-2m", "medium-2m", "long-context", "ocr-hard-fast", "ocr-hard-full", "gov-ocr"),
+        choices=("default", "hardest", "standard", "text-2m", "medium-2m", "long-context", "long-context-fast", "ocr-hard-fast", "ocr-hard-full", "gov-ocr", "gov-ocr-fast"),
         default="default",
-        help="Optional pinned gauntlet slice (hardest/standard, text-2m, medium-2m, long-context, ocr-hard-fast, ocr-hard-full, gov-ocr)",
+        help="Optional pinned gauntlet slice (hardest/standard, text-2m, medium-2m, long-context, long-context-fast, ocr-hard-fast, ocr-hard-full, gov-ocr, gov-ocr-fast)",
     )
     rn.add_argument(
         "--gauntlet-manifest",
@@ -6942,7 +6942,7 @@ def build_parser() -> argparse.ArgumentParser:
     wk.add_argument("--max-items", type=int, default=None)
     wk.add_argument(
         "--slice",
-        choices=("default", "hardest", "standard", "text-2m", "medium-2m", "long-context", "ocr-hard-fast", "ocr-hard-full", "gov-ocr"),
+        choices=("default", "hardest", "standard", "text-2m", "medium-2m", "long-context", "long-context-fast", "ocr-hard-fast", "ocr-hard-full", "gov-ocr", "gov-ocr-fast"),
         default="default",
     )
     wk.add_argument("--gauntlet-manifest", default=None)

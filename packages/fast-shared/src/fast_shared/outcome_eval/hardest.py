@@ -62,9 +62,11 @@ GAUNTLET_PROFILES: tuple[str, ...] = (
     "text-2m",
     "medium-2m",
     "long-context",
+    "long-context-fast",
     "ocr-hard-fast",
     "ocr-hard-full",
     "gov-ocr",
+    "gov-ocr-fast",
 )
 
 # Package rosters per profile (ordered shortest-first for fastest feedback)
@@ -96,6 +98,13 @@ GAUNTLET_PROFILE_PACKAGES: dict[str, tuple[str, ...]] = {
         "fast-gpt-oss",
         "fast-qwen4",
     ),
+    "long-context-fast": (
+        "fast-pplx",
+        "fast-gemma4",
+        "fast-qwen3",
+        "fast-gpt-oss",
+        "fast-qwen4",
+    ),
     "standard": (
         "fast-bge-small",
         "fast-embeddinggemma-2",
@@ -110,6 +119,7 @@ GAUNTLET_PROFILE_PACKAGES: dict[str, tuple[str, ...]] = {
     "ocr-hard-fast": ("fast-ocr",),
     "ocr-hard-full": ("fast-ocr",),
     "gov-ocr": ("fast-ocr",),
+    "gov-ocr-fast": ("fast-ocr",),
 }
 
 # Proportional 25-page fast quota spanning all 10 strata of configs/ocr_hard_slice_v2.json
@@ -1895,7 +1905,7 @@ def build_hardest_manifest(
     except Exception:
         pass
 
-    # Assemble dedicated `gov-ocr` profile combining all public-domain U.S. Gov OCR, Layout & KIE suites
+    # Assemble dedicated `gov-ocr` (68p) and `gov-ocr-fast` (18p) profiles across all public Gov OCR, Layout & KIE suites
     if "us_gov_ocr" in ocr_hard_full_ds:
         gov_ocr_ds["us_gov_ocr"] = ocr_hard_full_ds["us_gov_ocr"]
     if "puredocbench_en" in ocr_hard_full_ds:
@@ -1908,6 +1918,37 @@ def build_hardest_manifest(
     for kie_name in ("vrdu_ad_buy", "vrdu_registration", "cord_v2"):
         if kie_name in std_ds:
             gov_ocr_ds[kie_name] = std_ds[kie_name]
+
+    gov_ocr_fast_ds: dict[str, Any] = {}
+    gov_fast_caps = {
+        "us_gov_ocr": 4,
+        "puredocbench_en": 4,
+        "puredocbench_legal_gov": 2,
+        "doclaynet_gov": 2,
+        "vrdu_ad_buy": 2,
+        "vrdu_registration": 2,
+        "cord_v2": 2,
+    }
+    for sname, cap in gov_fast_caps.items():
+        src_entry = (
+            ocr_hard_fast_ds[sname]
+            if (sname in ("us_gov_ocr", "puredocbench_en") and sname in ocr_hard_fast_ds)
+            else gov_ocr_ds.get(sname)
+        )
+        if src_entry:
+            sub_ids = list(src_entry["item_ids"])[:cap]
+            gov_ocr_fast_ds[sname] = {
+                **src_entry,
+                "item_ids": sub_ids,
+                "stats": {**src_entry.get("stats", {}), "n_selected": len(sub_ids)},
+            }
+
+    lc_fast_ds: dict[str, Any] = {}
+    for lc_key in ("longembed_passkey", "longembed_2wikimqa", "llm_long_context"):
+        if lc_key in med_ds:
+            lc_fast_ds[lc_key] = med_ds[lc_key]
+        elif lc_key in lc_ds:
+            lc_fast_ds[lc_key] = lc_ds[lc_key]
 
     manifest: dict[str, Any] = {
         "schema_version": HARDEST_MANIFEST_SCHEMA_VERSION,
@@ -1966,6 +2007,16 @@ def build_hardest_manifest(
                 "datasets": lc_ds,
                 "manifest_sha256": _sha256_obj(lc_ds),
             },
+            "long-context-fast": {
+                "description": "Fast ~1-minute cross-stack long-context gauntlet: 2+2 LongEmbed (passkey 16K/32K + 2wikimqa) and 4 mixed 512/8K/16K NoLiMa+MQAR cases per LLM.",
+                "packages": list(GAUNTLET_PROFILE_PACKAGES["long-context-fast"]),
+                "include_decisions": False,
+                "include_ocr": False,
+                "include_longembed_passkey": True,
+                "include_long_context": True,
+                "datasets": lc_fast_ds,
+                "manifest_sha256": _sha256_obj(lc_fast_ds),
+            },
             "ocr-hard-fast": {
                 "description": "Fast 25-page stratified decontaminated OCR hard slice drawn from configs/ocr_hard_slice_v2.json (all 10 strata, all 5 suites).",
                 "packages": list(GAUNTLET_PROFILE_PACKAGES["ocr-hard-fast"]),
@@ -1997,6 +2048,16 @@ def build_hardest_manifest(
                 "include_longembed_passkey": False,
                 "datasets": gov_ocr_ds,
                 "manifest_sha256": _sha256_obj(gov_ocr_ds),
+            },
+            "gov-ocr-fast": {
+                "description": "Fast 18-page public-domain U.S. Government OCR, Layout & KIE benchmark spanning all 7 gov/KIE suites.",
+                "packages": list(GAUNTLET_PROFILE_PACKAGES["gov-ocr-fast"]),
+                "include_decisions": False,
+                "include_ocr": True,
+                "puredocbench_track": "real",
+                "include_longembed_passkey": False,
+                "datasets": gov_ocr_fast_ds,
+                "manifest_sha256": _sha256_obj(gov_ocr_fast_ds),
             },
         },
     }

@@ -4830,6 +4830,96 @@
       },
       "manifest_sha256": "bbce7cde7b01d86c5280e5835b08b8ffc28b9473df099c66b9c44f3b6b6d2e67"
     },
+    "long-context-fast": {
+      "description": "Fast ~1-minute cross-stack long-context gauntlet: 2+2 LongEmbed (passkey 16K/32K + 2wikimqa) and 4 mixed 512/8K/16K NoLiMa+MQAR cases per LLM.",
+      "packages": [
+        "fast-pplx",
+        "fast-gemma4",
+        "fast-qwen3",
+        "fast-gpt-oss",
+        "fast-qwen4"
+      ],
+      "include_decisions": false,
+      "include_ocr": false,
+      "include_longembed_passkey": true,
+      "include_long_context": true,
+      "datasets": {
+        "longembed_passkey": {
+          "query_ids": [
+            "ctx16384_query13",
+            "ctx32768_query12"
+          ],
+          "corpus_ids": [
+            "ctx16384_doc0",
+            "ctx16384_doc13",
+            "ctx32768_doc0",
+            "ctx32768_doc12"
+          ],
+          "stats": {
+            "n_full": 200,
+            "n_selected": 2,
+            "context_lengths": [
+              16384,
+              32768
+            ],
+            "difficulty_mix": {
+              "easy": 0,
+              "medium": 1,
+              "hard": 1
+            }
+          }
+        },
+        "longembed_2wikimqa": {
+          "query_ids": [
+            "query_10",
+            "query_0"
+          ],
+          "corpus_ids": [
+            "doc_0",
+            "doc_142",
+            "doc_147",
+            "doc_189",
+            "doc_233",
+            "doc_278",
+            "doc_5",
+            "doc_54"
+          ],
+          "stats": {
+            "n_full": 200,
+            "n_selected": 2,
+            "difficulty_mix": {
+              "easy": 1,
+              "medium": 0,
+              "hard": 1
+            }
+          }
+        },
+        "llm_long_context": {
+          "item_ids": [
+            "nolima_512_00_0401",
+            "nolima_8192_00_0401",
+            "mqar_8192_00",
+            "nolima_16384_00_0401"
+          ],
+          "manifest_source": "qwen4-rung2-inputs.json",
+          "stats": {
+            "n_full": 38,
+            "n_selected": 4,
+            "context_lengths": [
+              512,
+              8192,
+              16384
+            ],
+            "difficulty_mix": {
+              "easy": 1,
+              "medium": 2,
+              "hard": 1
+            }
+          }
+        }
+      },
+      "manifest_sha256": "1fc3237d2d3b72a060c08331595dd92ebc194a898d41081308b4a3eb2583da61"
+    },
     "ocr-hard-fast": {
       "description": "Fast 25-page stratified decontaminated OCR hard slice drawn from configs/ocr_hard_slice_v2.json (all 10 strata, all 5 suites).",
       "packages": [
@@ -5398,6 +5488,227 @@
         }
       },
       "manifest_sha256": "b9f511331cf11b0fa442ee0e6c6834fb7c507dcbdaa0ee8401f44997221f3913"
+    },
+    "gov-ocr-fast": {
+      "description": "Fast 18-page public-domain U.S. Government OCR, Layout & KIE benchmark spanning all 7 gov/KIE suites.",
+      "packages": [
+        "fast-ocr"
+      ],
+      "include_decisions": false,
+      "include_ocr": true,
+      "puredocbench_track": "real",
+      "include_longembed_passkey": false,
+      "datasets": {
+        "us_gov_ocr": {
+          "item_ids": [
+            "fr:2025-15438",
+            "uscourts:USCOURTS-insd-2_11-cr-00007",
+            "budget:BUDGET-2027-PER-4-6_p36",
+            "loc_btp:183605"
+          ],
+          "puredocbench_track": null,
+          "stats": {
+            "n_full": 15,
+            "n_selected": 4,
+            "source": "ocr_hard_slice_v2.json",
+            "strata": [
+              "gov_archival_scan",
+              "gov_digital"
+            ]
+          }
+        },
+        "puredocbench_en": {
+          "item_ids": [
+            "03_legal_gov/05_legislation/legislation_002_EU_GDPR_Excerpt",
+            "03_legal_gov/04_license_permit/license_permit_023_ATF_FFL_Audit",
+            "03_legal_gov/06_accident_report/accident_report_016_US_Police_Traffic_Report",
+            "03_legal_gov/06_accident_report/accident_report_017_FDA_MedWatch_Adverse_Event"
+          ],
+          "puredocbench_track": "real",
+          "stats": {
+            "n_full": 37,
+            "n_selected": 4,
+            "source": "ocr_hard_slice_v2.json",
+            "strata": [
+              "cjk_in_en",
+              "gov_legal_photo"
+            ]
+          }
+        },
+        "puredocbench_legal_gov": {
+          "item_ids": [
+            "03_legal_gov/01_gov_document/gov_document_024_US_Federal_Register",
+            "03_legal_gov/05_legislation/legislation_008_UK_Companies_Act_Schedule"
+          ],
+          "stats": {
+            "n_full": 72,
+            "n_selected": 2,
+            "emp_mean_full": null,
+            "emp_mean_selected": null,
+            "emp_strongest_full": null,
+            "emp_strongest_selected": null,
+            "emp_within_std_selected": null
+          }
+        },
+        "doclaynet_gov": {
+          "item_ids": [
+            "eu_tenders:EN-Lot1 Lot2 Vol1 Sec5 d4l admingrid en.pdf:p0:3010",
+            "faa_regulations:00-80T-80.pdf:p46:3433"
+          ],
+          "stats": {
+            "n_full": 90,
+            "n_selected": 2,
+            "emp_mean_full": null,
+            "emp_mean_selected": null,
+            "emp_strongest_full": null,
+            "emp_strongest_selected": null,
+            "emp_within_std_selected": null
+          }
+        },
+        "vrdu_ad_buy": {
+          "item_ids": [
+            "717f24ba-51d7-3daa-89bc-d811e5be1f3a.pdf",
+            "f9a59888-b508-9792-d356-1d36de82c212.pdf"
+          ],
+          "stats": {
+            "n_full": 20,
+            "n_selected": 2,
+            "emp_mean_full": null,
+            "emp_mean_selected": null,
+            "emp_strongest_full": null,
+            "emp_strongest_selected": null,
+            "emp_within_std_selected": null
+          },
+          "top_reasons": [
+            {
+              "id": "717f24ba-51d7-3daa-89bc-d811e5be1f3a.pdf",
+              "rank_score": 0.109667,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "bucket=rich,gt_bytes=329"
+            },
+            {
+              "id": "f9a59888-b508-9792-d356-1d36de82c212.pdf",
+              "rank_score": 0.106333,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "bucket=rich,gt_bytes=319"
+            },
+            {
+              "id": "dbd3ea93-a44a-4c42-df97-c4cfb6e33453.pdf",
+              "rank_score": 0.1,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "bucket=rich,gt_bytes=300"
+            },
+            {
+              "id": "5691cccd-228d-fab4-6d9b-bbf8df92a94a.pdf",
+              "rank_score": 0.097,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "bucket=rich,gt_bytes=291"
+            }
+          ]
+        },
+        "vrdu_registration": {
+          "item_ids": [
+            "19691101_Italian Government Tourist Board, New York_Amendment_Amendment.pdf",
+            "19671011_Austrian Tourist Office, Inc._Amendment_Amendment.pdf"
+          ],
+          "stats": {
+            "n_full": 20,
+            "n_selected": 2,
+            "emp_mean_full": null,
+            "emp_mean_selected": null,
+            "emp_strongest_full": null,
+            "emp_strongest_selected": null,
+            "emp_within_std_selected": null
+          },
+          "top_reasons": [
+            {
+              "id": "19691101_Italian Government Tourist Board, New York_Amendment_Amendment.pdf",
+              "rank_score": 0.072,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "bucket=sparse,gt_bytes=216"
+            },
+            {
+              "id": "19671011_Austrian Tourist Office, Inc._Amendment_Amendment.pdf",
+              "rank_score": 0.071667,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "bucket=sparse,gt_bytes=215"
+            },
+            {
+              "id": "19850701_Squire Patton Boggs, LLP_Amendment_Amendment.pdf",
+              "rank_score": 0.067,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "bucket=rich,gt_bytes=201"
+            },
+            {
+              "id": "19730301_Bermuda Tourism Authority_Amendment_Amendment.pdf",
+              "rank_score": 0.065333,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "bucket=rich,gt_bytes=196"
+            }
+          ]
+        },
+        "cord_v2": {
+          "item_ids": [
+            "cord_test_0085",
+            "cord_test_0041"
+          ],
+          "stats": {
+            "n_full": 30,
+            "n_selected": 2,
+            "emp_mean_full": null,
+            "emp_mean_selected": null,
+            "emp_strongest_full": null,
+            "emp_strongest_selected": null,
+            "emp_within_std_selected": null
+          },
+          "top_reasons": [
+            {
+              "id": "cord_test_0085",
+              "rank_score": 0.84675,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "menu_bucket=5plus,gt_bytes=774"
+            },
+            {
+              "id": "cord_test_0041",
+              "rank_score": 0.82825,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "menu_bucket=5plus,gt_bytes=626"
+            },
+            {
+              "id": "cord_test_0029",
+              "rank_score": 0.810625,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "menu_bucket=5plus,gt_bytes=485"
+            },
+            {
+              "id": "cord_test_0075",
+              "rank_score": 0.80925,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "menu_bucket=5plus,gt_bytes=474"
+            },
+            {
+              "id": "cord_test_0039",
+              "rank_score": 0.41625,
+              "emp_mean": null,
+              "emp_std": null,
+              "meta": "menu_bucket=2_4,gt_bytes=530"
+            }
+          ]
+        }
+      },
+      "manifest_sha256": "57200e3750a3d86e6c22e984e3b471e1a02f25092cb87b29e5ea959ce4421af3"
     }
   }
 }

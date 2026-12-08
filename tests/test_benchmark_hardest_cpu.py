@@ -94,12 +94,22 @@ def test_pinned_hardest_manifest_integrity_and_nesting() -> None:
     assert len(lc_ds["llm_long_context"]["item_ids"]) >= 12
     assert "longembed_2wikimqa" in std_ds and "llm_long_context" in std_ds and "banking77" in std_ds
 
-    # gov-ocr must include public U.S. gov OCR, layout & KIE suites
+    # gov-ocr (68p) and gov-ocr-fast (18p) must include public U.S. gov OCR, layout & KIE suites
     gov_prof = manifest["profiles"]["gov-ocr"]
+    gov_fast_prof = manifest["profiles"]["gov-ocr-fast"]
     assert gov_prof["packages"] == ["fast-ocr"]
+    assert gov_fast_prof["packages"] == ["fast-ocr"]
     gov_ds = gov_prof["datasets"]
+    gov_fast_ds = gov_fast_prof["datasets"]
+    assert sum(len(v["item_ids"]) for v in gov_fast_ds.values()) == 18
     for req_gov in ("us_gov_ocr", "puredocbench_en", "doclaynet_gov", "vrdu_ad_buy", "vrdu_registration", "cord_v2"):
         assert req_gov in gov_ds and len(gov_ds[req_gov]["item_ids"]) > 0
+        assert req_gov in gov_fast_ds and len(gov_fast_ds[req_gov]["item_ids"]) > 0
+
+    lc_fast_ds = manifest["profiles"]["long-context-fast"]["datasets"]
+    assert len(lc_fast_ds["llm_long_context"]["item_ids"]) == 4
+    assert len(lc_fast_ds["longembed_passkey"]["query_ids"]) == 2
+    assert len(lc_fast_ds["longembed_2wikimqa"]["query_ids"]) == 2
 
     # medium-2m must cover all 9 packages and intermix easy + medium/hard items
     med_prof = manifest["profiles"]["medium-2m"]
@@ -340,6 +350,27 @@ def test_benchmark_hardest_dry_run_profiles(capsys: pytest.CaptureFixture[str]) 
     assert p_gov["profile"] == "gov-ocr"
     assert p_gov["include_kie"] is True
     assert p_gov["outcome_packages"] == ["fast-ocr", "public-ovis-mlx-vlm"]
+
+    assert bh.main(["--long-context-fast", "--stock-mlx-baseline", "--dry-run"]) == 0
+    p_lcf = json.loads(capsys.readouterr().out)
+    assert p_lcf["profile"] == "long-context-fast"
+    assert p_lcf["slice_flag"] == "long-context-fast"
+    assert p_lcf["dataset_item_counts"]["llm_long_context"] == 4
+
+    assert bh.main(["--gov-ocr-fast", "--stock-mlx-baseline", "--dry-run"]) == 0
+    p_govf = json.loads(capsys.readouterr().out)
+    assert p_govf["profile"] == "gov-ocr-fast"
+    assert p_govf["slice_flag"] == "gov-ocr-fast"
+    assert sum(p_govf["dataset_item_counts"].values()) == 18
+
+    assert bh.main(["--qwen4-fast", "--stock-mlx-baseline", "--dry-run"]) == 0
+    p_q4f = json.loads(capsys.readouterr().out)
+    assert p_q4f["profile"] == "qwen4-fast"
+    assert p_q4f["manifest_profile"] == "medium-2m"
+    assert p_q4f["outcome_packages"] == ["fast-qwen4", "public-qwen4"]
+    assert p_q4f["qwen4_rung2_suites"] == ["mtp"]
+    assert p_q4f["include_qwen4_gate"] is False
+    assert p_q4f["include_long_context"] is True
 
     assert bh.main(["--external-structured-eval", "custom.jsonl", "--external-only", "--stock-mlx-baseline", "--dry-run"]) == 0
     p_ext = json.loads(capsys.readouterr().out)

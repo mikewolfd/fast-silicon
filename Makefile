@@ -2,7 +2,7 @@ UV ?= uv
 PYTHON ?= $(shell if [ -x .venv/bin/python ]; then echo .venv/bin/python; else echo python3; fi)
 NATIVE_PACKAGES := packages/fast-shared packages/fast-bge-small packages/fast-embeddinggemma-2 packages/fast-gemma4 packages/fast-decision-models packages/fast-pplx
 
-.PHONY: uv-sync hw-check native clean setup guard test-cpu test-hw bench-hardest bench-hardest-vs-stock bench-text-2m bench-text-2m-vs-stock bench-medium-2m bench-medium-2m-vs-stock bench-long-context bench-ocr-hard-fast bench-ocr-hard bench-gov-ocr bench-qwen4-hard sync sync-check sync-clean-check leak-check
+.PHONY: uv-sync hw-check native clean setup guard test-cpu test-hw bench-hardest bench-hardest-vs-stock bench-text-2m bench-text-2m-vs-stock bench-medium-2m bench-medium-2m-vs-stock bench-long-context bench-long-context-fast bench-ocr-hard-fast bench-ocr-hard bench-gov-ocr bench-gov-ocr-fast bench-qwen4-hard bench-qwen4-fast sync sync-check sync-clean-check leak-check
 
 uv-sync:
 	$(UV) sync --extra dev
@@ -224,6 +224,9 @@ bench-medium-2m-vs-stock:
 bench-long-context:
 	$(PYTHON) scripts/benchmark_hardest.py --profile long-context
 
+bench-long-context-fast:
+	$(PYTHON) scripts/benchmark_hardest.py --profile long-context-fast
+
 bench-ocr-hard-fast:
 	$(PYTHON) scripts/benchmark_hardest.py --profile ocr-hard-fast
 
@@ -233,8 +236,14 @@ bench-ocr-hard:
 bench-gov-ocr:
 	$(PYTHON) scripts/benchmark_hardest.py --profile gov-ocr
 
+bench-gov-ocr-fast:
+	$(PYTHON) scripts/benchmark_hardest.py --profile gov-ocr-fast
+
 bench-qwen4-hard:
 	$(PYTHON) scripts/benchmark_hardest.py --profile qwen4-hard
+
+bench-qwen4-fast:
+	$(PYTHON) scripts/benchmark_hardest.py --profile qwen4-fast
 
 sync:
 	$(PYTHON) scripts/sync_from_siblings.py
