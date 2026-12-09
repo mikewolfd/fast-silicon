@@ -755,7 +755,7 @@ def pause_process_group(pgid: int) -> bool:
     try:
         os.killpg(pgid, signal.SIGSTOP)
         return True
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         return False
 
 
@@ -766,7 +766,7 @@ def resume_process_group(pgid: int) -> bool:
     try:
         os.killpg(pgid, signal.SIGCONT)
         return True
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         return False
 
 
@@ -929,6 +929,8 @@ class LinuxAffinityPlacement:
             self._allocator = allocator
         elif available_cores is not None:
             self._allocator = CoreSetAllocator(available_cores)
+        elif caps is None and hasattr(os, "sched_getaffinity"):
+            self._allocator = CoreSetAllocator()
         else:
             self._allocator = CoreSetAllocator(list(range(max(1, self._caps.cpu_cores))))
         self._use_systemd_run_mem = bool(use_systemd_run_mem)
@@ -1062,6 +1064,13 @@ def create_placement_backend(
             enable_mem_limit_hint=enable_mem_limit_hint,
         )
     if resolved.system == "Linux":
+        if (
+            caps is None
+            and allocator is None
+            and available_cores is None
+            and hasattr(os, "sched_getaffinity")
+        ):
+            allocator = CoreSetAllocator()
         return LinuxAffinityPlacement(
             resolved,
             allocator=allocator,

@@ -24,8 +24,8 @@ Lifecycle guarantees:
 
 from __future__ import annotations
 
+import ctypes
 from dataclasses import dataclass, field, replace
-import errno
 import math
 import os
 from pathlib import Path
@@ -35,7 +35,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, BinaryIO, Callable, Mapping
 
 from fast_worker.legacy_lock import LegacyFlockGuard, M4_LOCK_HELD_ENV, canonical_lock_path
 from fast_worker.placement import (
@@ -281,9 +281,16 @@ class CappedLogWriter:
     every chunk immediately for byte-offset live tailing.
     """
 
-    def __init__(self, log_path: str | Path, max_log_bytes: int = DEFAULT_MAX_LOG_BYTES) -> None:
+    def __init__(
+        self,
+        log_path: str | Path,
+        max_log_bytes: int = DEFAULT_MAX_LOG_BYTES,
+        *,
+        file_obj: BinaryIO | None = None,
+    ) -> None:
         self._log_path = Path(log_path)
         self._max_log_bytes = max(0, int(max_log_bytes))
+        self._file_obj: BinaryIO | None = file_obj
         self._bytes_written = 0
         self._job_bytes_written = 0
         self._truncated = False
@@ -301,31 +308,47 @@ class CappedLogWriter:
         with self._lock:
             return self._truncated
 
+    def close(self) -> None:
+        """Close any pre-opened file handle if the drain thread was never started."""
+        if self._thread is None and self._file_obj is not None:
+            out = self._file_obj
+            self._file_obj = None
+            try:
+                out.close()
+            except Exception:
+                pass
+
     def start(self, pipe: Any) -> None:
         self._pipe = pipe
-        self._log_path.parent.mkdir(parents=True, exist_ok=True)
-        # Create/truncate the target file upfront so live tailers see it immediately.
-        with open(self._log_path, "wb"):
-            pass
-        self._thread = threading.Thread(
+        if self._file_obj is None:
+            self._log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._file_obj = open(self._log_path, "wb")
+        thread = threading.Thread(
             target=self._drain,
             name=f"fw-log-{self._log_path.name}",
             daemon=True,
         )
-        self._thread.start()
+        try:
+            thread.start()
+        except BaseException:
+            self.close()
+            raise
+        self._thread = thread
 
     def _drain(self) -> None:
         pipe = self._pipe
-        if pipe is None:
-            return
+        out = self._file_obj
+        self._file_obj = None
         try:
-            fd = pipe.fileno()
-        except Exception:
-            fd = -1
+            if pipe is None or out is None:
+                return
+            try:
+                fd = pipe.fileno()
+            except Exception:
+                fd = -1
 
-        notice = f"\n[fast-worker] log truncated at {self._max_log_bytes} bytes\n".encode("utf-8")
-        try:
-            with open(self._log_path, "wb") as out:
+            notice = f"\n[fast-worker] log truncated at {self._max_log_bytes} bytes\n".encode("utf-8")
+            with out:
                 while True:
                     try:
                         if fd >= 0:
@@ -359,10 +382,16 @@ class CappedLogWriter:
                             self._bytes_written += len(notice)
                             self._truncated = True
         finally:
-            try:
-                pipe.close()
-            except Exception:
-                pass
+            if out is not None:
+                try:
+                    out.close()
+                except Exception:
+                    pass
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
 
     def join(self, timeout: float = 5.0) -> None:
         if self._thread is not None:
@@ -423,11 +452,94 @@ def _safe_kill_pid(pid: int, sig: int) -> bool:
         return False
 
 
+def _force_kill_and_reap_pgid(
+    proc: subprocess.Popen[bytes],
+    pgid: int,
+    *,
+    wait_sec: float = _SIGKILL_WAIT_SEC,
+) -> None:
+    """Escalate to SIGKILL across ``pgid`` until leader is reaped and PGID is empty."""
+    kill_deadline = time.monotonic() + max(0.0, wait_sec)
+    last_kill_mono: float | None = None
+    while True:
+        now = time.monotonic()
+        if last_kill_mono is None or (now - last_kill_mono) >= 0.25:
+            _safe_killpg(pgid, signal.SIGCONT)
+            _safe_killpg(pgid, signal.SIGKILL)
+            for pid in list_pgid_pids(pgid):
+                _safe_kill_pid(pid, signal.SIGCONT)
+                _safe_kill_pid(pid, signal.SIGKILL)
+            last_kill_mono = now
+
+        leader_done = proc.poll() is not None
+        remaining_pids = list_pgid_pids(pgid)
+        if leader_done and not remaining_pids:
+            return
+        if now >= kill_deadline:
+            break
+        time.sleep(_TEARDOWN_POLL_SEC)
+
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 _EXITED_CLD_CODES: frozenset[int] = frozenset(
     code
     for name in ("CLD_EXITED", "CLD_KILLED", "CLD_DUMPED")
     if (code := getattr(os, name, None)) is not None
 )
+
+_DARWIN_P_PID = 1
+_DARWIN_WNOHANG = 0x01
+_DARWIN_WEXITED = 0x04
+_DARWIN_WNOWAIT = 0x20
+_DARWIN_EXITED_CLD_CODES: frozenset[int] = frozenset((1, 2, 3))
+
+
+class _DarwinSigInfo(ctypes.Structure):
+    """Exact ABI layout of Darwin ``siginfo_t`` (104 bytes, <sys/signal.h>)."""
+
+    _fields_ = [
+        ("si_signo", ctypes.c_int32),   # offset 0
+        ("si_errno", ctypes.c_int32),   # offset 4
+        ("si_code", ctypes.c_int32),    # offset 8
+        ("si_pid", ctypes.c_int32),     # offset 12
+        ("si_uid", ctypes.c_uint32),    # offset 16
+        ("si_status", ctypes.c_int32),  # offset 20
+        ("_pad", ctypes.c_uint8 * 80),  # offsets 24..103 (total 104 bytes)
+    ]
+
+
+_DARWIN_LIBSYSTEM_LOCK = threading.Lock()
+_DARWIN_LIBSYSTEM_LOADED = False
+_DARWIN_LIBSYSTEM: ctypes.CDLL | None = None
+
+
+def _get_darwin_libsystem() -> ctypes.CDLL | None:
+    global _DARWIN_LIBSYSTEM_LOADED, _DARWIN_LIBSYSTEM
+    if sys.platform != "darwin":
+        return None
+    if _DARWIN_LIBSYSTEM_LOADED:
+        return _DARWIN_LIBSYSTEM
+    with _DARWIN_LIBSYSTEM_LOCK:
+        if not _DARWIN_LIBSYSTEM_LOADED:
+            try:
+                lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+                lib.waitid.argtypes = [
+                    ctypes.c_int,
+                    ctypes.c_uint32,
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                ]
+                lib.waitid.restype = ctypes.c_int
+                _DARWIN_LIBSYSTEM = lib
+            except (OSError, AttributeError):
+                _DARWIN_LIBSYSTEM = None
+            _DARWIN_LIBSYSTEM_LOADED = True
+    return _DARWIN_LIBSYSTEM
 
 
 def _peek_child_exited(proc: subprocess.Popen[bytes]) -> bool:
@@ -455,6 +567,18 @@ def _peek_child_exited(proc: subprocess.Popen[bytes]) -> bool:
             return proc.poll() is not None
         except OSError:
             pass
+    elif sys.platform == "darwin" and proc.pid > 0:
+        lib = _get_darwin_libsystem()
+        if lib is not None:
+            si = _DarwinSigInfo()
+            rc = lib.waitid(
+                _DARWIN_P_PID,
+                proc.pid,
+                ctypes.byref(si),
+                _DARWIN_WEXITED | _DARWIN_WNOHANG | _DARWIN_WNOWAIT,
+            )
+            if rc == 0:
+                return si.si_pid == proc.pid and si.si_code in _DARWIN_EXITED_CLD_CODES
     return proc.poll() is not None
 
 
@@ -489,6 +613,7 @@ class RunningProcessHandle:
         self._effective_mem_limit_gb = effective_mem_limit_gb
 
         self._state_lock = threading.Lock()
+        self._policy_lock = threading.Lock()
         self._cancel_event = threading.Event()
         self._done_event = threading.Event()
         self._cancel_reason: str | None = None
@@ -541,22 +666,26 @@ class RunningProcessHandle:
     def demote(self) -> list[int]:
         if not self._spec.demotable:
             raise RuntimeError(f"Job {self._spec.job_id!r} is not demotable")
-        with self._state_lock:
-            if self._done or self._terminating:
-                return []
+        with self._policy_lock:
+            with self._state_lock:
+                if self._done or self._terminating:
+                    return []
             pids = self._placement.demote_pgid(self._pgid)
-            if pids:
-                self._demoted = True
-                self._demoted_count += 1
+            with self._state_lock:
+                if pids and not self._done and not self._terminating:
+                    self._demoted = True
+                    self._demoted_count += 1
             return pids
 
     def promote(self) -> list[int]:
-        with self._state_lock:
-            if self._done or self._terminating:
-                return []
+        with self._policy_lock:
+            with self._state_lock:
+                if self._done or self._terminating:
+                    return []
             pids = self._placement.promote_pgid(self._pgid)
-            if pids or self._demoted:
-                self._demoted = False
+            with self._state_lock:
+                if not self._done and (pids or self._demoted):
+                    self._demoted = False
             return pids
 
     def pause(self) -> bool:
@@ -611,32 +740,7 @@ class RunningProcessHandle:
                 break
             time.sleep(_TEARDOWN_POLL_SEC)
 
-        # Escalate to SIGKILL across the entire process group plus any enumerated stragglers.
-        kill_deadline = time.monotonic() + _SIGKILL_WAIT_SEC
-        last_kill_mono = 0.0
-        while True:
-            now = time.monotonic()
-            if now - last_kill_mono >= 0.25:
-                _safe_killpg(self._pgid, signal.SIGCONT)
-                _safe_killpg(self._pgid, signal.SIGKILL)
-                for pid in list_pgid_pids(self._pgid):
-                    _safe_kill_pid(pid, signal.SIGCONT)
-                    _safe_kill_pid(pid, signal.SIGKILL)
-                last_kill_mono = now
-
-            leader_done = self._proc.poll() is not None
-            remaining_pids = list_pgid_pids(self._pgid)
-            if leader_done and not remaining_pids:
-                return
-            if now >= kill_deadline:
-                break
-            time.sleep(_TEARDOWN_POLL_SEC)
-
-        if self._proc.poll() is None:
-            try:
-                self._proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
+        _force_kill_and_reap_pgid(self._proc, self._pgid, wait_sec=_SIGKILL_WAIT_SEC)
 
     def _stop_caffeinate(self) -> None:
         caff = self._caffeinate_proc
@@ -687,10 +791,14 @@ class RunningProcessHandle:
                     end_mib = fp_mib
                     if fp_mib > peak_mib:
                         peak_mib = fp_mib
+                    with self._state_lock:
+                        self._terminating = True
                     polled = self._proc.poll()
                     if polled is not None:
                         exit_code = polled
                         break
+                    with self._state_lock:
+                        self._terminating = False
 
                 if self._cancel_event.is_set():
                     with self._state_lock:
@@ -725,6 +833,10 @@ class RunningProcessHandle:
                     sleep_s = min(sleep_s, max(0.0, timeout_deadline - time.monotonic()))
                 self._cancel_event.wait(timeout=sleep_s)
 
+            # Lock out concurrent pause/resume/demote/promote before teardown or lock release.
+            with self._state_lock:
+                self._terminating = True
+
             # 2. Teardown: kill full PGID before stopping caffeinate, flushing logs, or releasing locks.
             if termination_trigger is not None:
                 fp_before_kill = read_pgid_footprint_mib(self._pgid)
@@ -746,8 +858,6 @@ class RunningProcessHandle:
 
                 # Guarantee zero orphan grandchildren survive leader exit before lock release (K1).
                 if list_pgid_pids(self._pgid):
-                    with self._state_lock:
-                        self._terminating = True
                     orphan_grace = (
                         self._spec.kill_grace_sec
                         if termination_trigger == "mem_limit_exceeded"
@@ -756,8 +866,21 @@ class RunningProcessHandle:
                     self._terminate_pgid_completely(orphan_grace)
                     if exit_code is None:
                         exit_code = self._proc.poll()
+        except Exception as exc:
+            if failure_reason is None:
+                failure_reason = f"monitor_error: {type(exc).__name__}: {exc}"
         finally:
-            # 3. Stop caffeinate helper, flush log reader, release placement & legacy lock LAST.
+            # 3. Guarantee PGID is completely dead/reaped even on unexpected exception,
+            # then stop caffeinate, flush log reader, release placement & legacy lock LAST.
+            with self._state_lock:
+                self._terminating = True
+            if self._proc.poll() is None or list_pgid_pids(self._pgid):
+                try:
+                    self._terminate_pgid_completely(0.0)
+                except Exception:
+                    pass
+                if exit_code is None:
+                    exit_code = self._proc.poll()
             self._stop_caffeinate()
             self._log_writer.join(timeout=5.0)
             try:
@@ -779,12 +902,14 @@ class RunningProcessHandle:
             elif termination_trigger == "mem_limit_exceeded":
                 state = "mem_limit_exceeded"
                 final_reason = "mem_limit_exceeded"
-            elif exit_code == 0:
+            elif exit_code == 0 and failure_reason is None:
                 state = "succeeded"
                 final_reason = None
             else:
                 state = "failed"
-                if exit_code is not None and exit_code < 0:
+                if failure_reason is not None:
+                    final_reason = failure_reason
+                elif exit_code is not None and exit_code < 0:
                     final_reason = f"signal_{-exit_code}"
                 elif exit_code is not None:
                     final_reason = f"exit_code_{exit_code}"
@@ -846,7 +971,7 @@ class JobExecutor:
 
         effective_mem_limit_gb = spec.effective_mem_limit_gb()
         placement_req = spec.placement
-        if effective_mem_limit_gb is not None and placement_req.mem_limit_gb is None:
+        if effective_mem_limit_gb is not None and placement_req.mem_limit_gb != effective_mem_limit_gb:
             placement_req = replace(placement_req, mem_limit_gb=effective_mem_limit_gb)
 
         # 1. Acquire legacy flock FIRST (non-blocking). Raises LegacyLockBusyError immediately if busy.
@@ -856,6 +981,10 @@ class JobExecutor:
             lock_guard.acquire_nonblocking(retry_sec=spec.legacy_lock_retry_sec)
 
         plan: PlacementPlan | None = None
+        proc: subprocess.Popen[bytes] | None = None
+        log_file: BinaryIO | None = None
+        log_writer: CappedLogWriter | None = None
+        log_started = False
         caffeinate_proc: subprocess.Popen[bytes] | None = None
         try:
             # 2. Plan OS placement (core tier / Linux disjoint core set / thread env vars).
@@ -877,8 +1006,15 @@ class JobExecutor:
             full_cmd = [*plan.argv_prefix, *spec.cmd]
             preexec_fn = _make_preexec_fn(plan)
 
-            log_writer = CappedLogWriter(spec.log_path, max_log_bytes=spec.max_log_bytes)
-            Path(spec.log_path).parent.mkdir(parents=True, exist_ok=True)
+            # Open/validate log file BEFORE spawning so bad log_path never spawns an orphan child.
+            log_file_path = Path(spec.log_path)
+            log_file_path.parent.mkdir(parents=True, exist_ok=True)
+            log_file = open(log_file_path, "wb")
+            log_writer = CappedLogWriter(
+                log_file_path,
+                max_log_bytes=spec.max_log_bytes,
+                file_obj=log_file,
+            )
 
             started_at = time.time()
             started_mono = time.monotonic()
@@ -894,6 +1030,7 @@ class JobExecutor:
                 close_fds=True,
             )
             log_writer.start(proc.stdout)
+            log_started = True
 
             if plan.prevent_sleep and sys.platform == "darwin":
                 caff_bin = shutil.which("caffeinate")
@@ -922,19 +1059,48 @@ class JobExecutor:
                 effective_mem_limit_gb=effective_mem_limit_gb,
             )
         except BaseException:
+            if proc is not None:
+                try:
+                    _force_kill_and_reap_pgid(proc, int(proc.pid), wait_sec=_SIGKILL_WAIT_SEC)
+                except Exception:
+                    pass
             if caffeinate_proc is not None:
                 try:
                     caffeinate_proc.kill()
                     caffeinate_proc.wait(timeout=1.0)
                 except Exception:
                     pass
+            if log_started and log_writer is not None:
+                try:
+                    log_writer.join(timeout=5.0)
+                except Exception:
+                    pass
+            else:
+                if proc is not None and proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
+                if log_writer is not None:
+                    try:
+                        log_writer.close()
+                    except Exception:
+                        pass
+                elif log_file is not None:
+                    try:
+                        log_file.close()
+                    except Exception:
+                        pass
             if plan is not None:
                 try:
                     self._placement.release_plan(plan)
                 except Exception:
                     pass
             if lock_guard is not None:
-                lock_guard.release()
+                try:
+                    lock_guard.release()
+                except Exception:
+                    pass
             raise
 
     def run(self, spec: ExecutionSpec) -> ExecutionReceipt:

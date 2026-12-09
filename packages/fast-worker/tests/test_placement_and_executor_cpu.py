@@ -14,7 +14,8 @@ Verifies:
 
 from __future__ import annotations
 
-import fcntl
+import ctypes
+import errno
 import json
 import os
 from pathlib import Path
@@ -28,11 +29,15 @@ from unittest import mock
 import pytest
 
 from fast_worker.executor import (
+    CappedLogWriter,
     ExecutionReceipt,
     ExecutionSpec,
     JobExecutor,
     RECEIPT_SCHEMA_VERSION,
+    RunningProcessHandle,
+    _DarwinSigInfo,
     _apply_preexec,
+    _peek_child_exited,
     execute_job,
     read_pgid_footprint_mib,
 )
@@ -65,6 +70,9 @@ from fast_worker.placement import (
     create_placement_backend,
     detect_host_placement_caps,
     list_pgid_pids,
+    pause_process_group,
+    read_pid_lifetime_max_footprint_mib,
+    resume_process_group,
 )
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src"
@@ -842,10 +850,12 @@ def test_pgid_memory_watchdog_kills_grandchild_over_limit(tmp_path: Path) -> Non
 
 
 def test_direct_child_mem_limit_classified_as_mem_limit_exceeded(tmp_path: Path) -> None:
-    # Even when Darwin `taskpolicy -m <MiB> -P kill` kills a direct child before the
-    # periodic watchdog tick fires, pre-reap lifetime max footprint classifies it cleanly.
+    # Even when Darwin `taskpolicy -m <MiB> -P kill` kills a direct child well before the
+    # periodic watchdog tick fires (watchdog_interval_sec=5.0, alloc starts after the initial
+    # 50ms sample), pre-reap WNOWAIT zombie lifetime max footprint classifies it cleanly.
     alloc_code = (
         "import time; "
+        "time.sleep(0.08); "
         "buf = bytearray(b'\\x5a') * (40 * 1024 * 1024); "
         "time.sleep(10); "
         "print(len(buf))"
@@ -855,9 +865,82 @@ def test_direct_child_mem_limit_classified_as_mem_limit_exceeded(tmp_path: Path)
             job_id="direct-mem-limit",
             cmd=[sys.executable, "-c", alloc_code],
             mem_limit_gb=0.015,
-            watchdog_interval_sec=0.1,
+            watchdog_interval_sec=5.0,
             kill_grace_sec=1.0,
             log_path=str(tmp_path / "direct_mem.log"),
+        )
+    )
+    assert receipt.state == "mem_limit_exceeded"
+    assert receipt.failure_reason == "mem_limit_exceeded"
+    assert receipt.peak_pgrp_footprint_mib >= 14.5
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin-only ctypes waitid WNOWAIT fallback test")
+def test_darwin_ctypes_waitid_fallback_peeks_without_reaping_and_ignores_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Verify exact Darwin <sys/signal.h> siginfo_t ABI layout.
+    assert ctypes.sizeof(_DarwinSigInfo) == 104
+    assert _DarwinSigInfo.si_code.offset == 8
+    assert _DarwinSigInfo.si_pid.offset == 12
+    assert _DarwinSigInfo.si_status.offset == 20
+
+    # Force Darwin ctypes waitid path by removing os.waitid (mirrors Python 3.12 on macOS).
+    monkeypatch.delattr(os, "waitid", raising=False)
+    assert not hasattr(os, "waitid")
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(10)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        assert _peek_child_exited(proc) is False
+        assert proc.returncode is None
+
+        # SIGSTOP causes XNU waitid(WEXITED|WNOHANG|WNOWAIT) to emit CLD_STOPPED=5; must return False.
+        os.killpg(proc.pid, signal.SIGSTOP)
+        time.sleep(0.05)
+        assert _peek_child_exited(proc) is False
+        assert proc.returncode is None
+
+        # SIGCONT + SIGKILL -> _peek_child_exited returns True WITHOUT reaping zombie.
+        os.killpg(proc.pid, signal.SIGCONT)
+        os.killpg(proc.pid, signal.SIGKILL)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not _peek_child_exited(proc):
+            time.sleep(0.01)
+        assert _peek_child_exited(proc) is True
+        assert proc.returncode is None
+        # Second peek still sees the unreaped zombie, and pre-reap rusage still works!
+        assert _peek_child_exited(proc) is True
+        z_max = read_pid_lifetime_max_footprint_mib(proc.pid)
+        assert z_max is not None and z_max > 0.0
+        assert proc.poll() == -signal.SIGKILL
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGCONT)
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=5.0)
+
+    # End-to-end verification with os.waitid absent + watchdog_interval_sec=5.0.
+    alloc_code = (
+        "import time; "
+        "time.sleep(0.08); "
+        "buf = bytearray(b'\\x5a') * (40 * 1024 * 1024); "
+        "time.sleep(10); "
+        "print(len(buf))"
+    )
+    receipt = execute_job(
+        ExecutionSpec(
+            job_id="direct-mem-limit-ctypes-waitid",
+            cmd=[sys.executable, "-c", alloc_code],
+            mem_limit_gb=0.015,
+            watchdog_interval_sec=5.0,
+            kill_grace_sec=1.0,
+            log_path=str(tmp_path / "direct_mem_ctypes.log"),
         )
     )
     assert receipt.state == "mem_limit_exceeded"
@@ -974,3 +1057,293 @@ def test_timeout_exit_codes_and_log_cap_truncation(tmp_path: Path) -> None:
     if sys.platform == "darwin":
         assert caps.system == "Darwin"
         assert read_pgid_footprint_mib(os.getpgid(0)) > 0.0
+
+
+# ---------------------------------------------------------------------------
+# 10. Failure cleanup invariants & P1/P2 hardening regressions
+# ---------------------------------------------------------------------------
+
+
+def test_launch_failures_release_cores_locks_and_kill_spawned_children(tmp_path: Path) -> None:
+    linux_caps = HostPlacementCaps(
+        system="Linux",
+        cpu_cores=4,
+        perf_cores=4,
+        eff_cores=0,
+        has_taskpolicy=False,
+        has_caffeinate=False,
+        has_taskset=False,
+        has_ionice=False,
+        has_systemd_run=False,
+    )
+    backend = LinuxAffinityPlacement(linux_caps, available_cores=[0, 1, 2, 3])
+    executor = JobExecutor(placement_backend=backend)
+    lock_file = tmp_path / "launch_fail.lock"
+
+    # (a) Spawn failure (missing executable): releases CoreSetAllocator & LegacyFlockGuard.
+    with pytest.raises(FileNotFoundError):
+        executor.launch(
+            ExecutionSpec(
+                job_id="spawn-missing-bin",
+                cmd=["/nonexistent_fast_worker_binary_1c"],
+                placement=PlacementRequest(cpu_cores=2),
+                legacy_lock_path=str(lock_file),
+                log_path=str(tmp_path / "spawn_fail.log"),
+            )
+        )
+    assert all(v == 0 for v in backend.allocator.in_use_counts().values())
+    assert is_lock_busy(lock_file) is False
+
+    # (b) Pre-spawn log_path failure (path is a directory): never calls Popen, releases cores & lock.
+    bad_log_dir = tmp_path / "existing_dir"
+    bad_log_dir.mkdir()
+    with mock.patch("fast_worker.executor.subprocess.Popen") as popen_mock:
+        with pytest.raises(IsADirectoryError):
+            executor.launch(
+                ExecutionSpec(
+                    job_id="bad-log-dir",
+                    cmd=["sh", "-c", "sleep 60"],
+                    placement=PlacementRequest(cpu_cores=2),
+                    legacy_lock_path=str(lock_file),
+                    log_path=str(bad_log_dir),
+                )
+            )
+        popen_mock.assert_not_called()
+    assert all(v == 0 for v in backend.allocator.in_use_counts().values())
+    assert is_lock_busy(lock_file) is False
+
+    # (c) Post-spawn failure in CappedLogWriter.start: kills & reaps leader + grandchild BEFORE releasing lock/cores.
+    gc_pid_file = tmp_path / "post_spawn_gc.pid"
+    spawned_leaders: list[int] = []
+    real_popen = subprocess.Popen
+
+    def _tracking_popen(*args, **kwargs):
+        p = real_popen(*args, **kwargs)
+        spawned_leaders.append(p.pid)
+        return p
+
+    def _failing_log_start(self, pipe):
+        _wait_for_file_int(gc_pid_file, timeout_sec=5.0)
+        raise RuntimeError("injected post-spawn log_writer.start failure")
+
+    with (
+        mock.patch("fast_worker.executor.subprocess.Popen", side_effect=_tracking_popen),
+        mock.patch.object(CappedLogWriter, "start", _failing_log_start),
+    ):
+        with pytest.raises(RuntimeError, match="injected post-spawn"):
+            executor.launch(
+                ExecutionSpec(
+                    job_id="post-spawn-log-fail",
+                    cmd=["sh", "-c", f"sleep 60 & echo $! > {gc_pid_file}; wait"],
+                    placement=PlacementRequest(cpu_cores=2),
+                    legacy_lock_path=str(lock_file),
+                    log_path=str(tmp_path / "post_spawn_fail.log"),
+                )
+            )
+    assert len(spawned_leaders) == 1
+    leader_pid = spawned_leaders[0]
+    gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+    assert not _pid_alive(leader_pid)
+    assert not _pid_alive(gc_pid)
+    assert list_pgid_pids(leader_pid) == []
+    assert all(v == 0 for v in backend.allocator.in_use_counts().values())
+    assert is_lock_busy(lock_file) is False
+
+    # (d) Post-log-start failure in RunningProcessHandle.__init__: kills & reaps child, joins log, releases cores & lock.
+    spawned_leaders.clear()
+    with (
+        mock.patch("fast_worker.executor.subprocess.Popen", side_effect=_tracking_popen),
+        mock.patch.object(
+            RunningProcessHandle,
+            "__init__",
+            side_effect=RuntimeError("injected handle init failure"),
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="injected handle init"):
+            executor.launch(
+                ExecutionSpec(
+                    job_id="post-log-handle-fail",
+                    cmd=["sh", "-c", "sleep 60"],
+                    placement=PlacementRequest(cpu_cores=2),
+                    legacy_lock_path=str(lock_file),
+                    log_path=str(tmp_path / "post_handle_fail.log"),
+                )
+            )
+    assert len(spawned_leaders) == 1
+    assert not _pid_alive(spawned_leaders[0])
+    assert list_pgid_pids(spawned_leaders[0]) == []
+    assert all(v == 0 for v in backend.allocator.in_use_counts().values())
+    assert is_lock_busy(lock_file) is False
+
+
+def test_p1_p2_hardening_regressions(tmp_path: Path) -> None:
+    # P1-3: pause_process_group / resume_process_group return False on PermissionError.
+    with mock.patch("fast_worker.placement.os.killpg", side_effect=PermissionError("EPERM")):
+        assert pause_process_group(12345) is False
+        assert resume_process_group(12345) is False
+
+    # P1-4 & P1-2 finally guard: _terminating is True on normal exit; monitor exception kills PGID in finally.
+    executor = JobExecutor()
+    normal_handle = executor.launch(
+        ExecutionSpec(
+            job_id="normal-exit-terminating-flag",
+            cmd=[sys.executable, "-c", "print('done')"],
+            pausable=True,
+            log_path=str(tmp_path / "normal_flag.log"),
+        )
+    )
+    normal_receipt = normal_handle.wait(timeout=5.0)
+    assert normal_receipt.state == "succeeded"
+    assert normal_handle._terminating is True
+    assert normal_handle.pause() is False
+    assert normal_handle.resume() is False
+    assert normal_handle.demote() == []
+    assert normal_handle.promote() == []
+
+    # Monitor-loop exception triggers finally guard and kills live child before releasing lock.
+    err_lock = tmp_path / "monitor_err.lock"
+    with mock.patch(
+        "fast_worker.executor.read_pgid_footprint_mib",
+        side_effect=RuntimeError("injected watchdog crash"),
+    ):
+        err_handle = executor.launch(
+            ExecutionSpec(
+                job_id="monitor-crash-finally-kill",
+                cmd=["sh", "-c", "sleep 60"],
+                legacy_lock_path=str(err_lock),
+                watchdog_interval_sec=0.05,
+                log_path=str(tmp_path / "monitor_crash.log"),
+            )
+        )
+        err_receipt = err_handle.wait(timeout=5.0)
+    assert err_receipt.state == "failed"
+    assert err_receipt.failure_reason is not None
+    assert "injected watchdog crash" in err_receipt.failure_reason
+    assert not _pid_alive(err_handle.pid)
+    assert list_pgid_pids(err_handle.pgid) == []
+    assert is_lock_busy(err_lock) is False
+
+    # P2-5: LinuxAffinityPlacement / create_placement_backend honor os.sched_getaffinity when caps is None.
+    fake_linux_caps = HostPlacementCaps(
+        system="Linux",
+        cpu_cores=16,
+        perf_cores=16,
+        eff_cores=0,
+        has_taskpolicy=False,
+        has_caffeinate=False,
+        has_taskset=True,
+        has_ionice=False,
+        has_systemd_run=False,
+    )
+    with (
+        mock.patch("fast_worker.placement.detect_host_placement_caps", return_value=fake_linux_caps),
+        mock.patch.object(os, "sched_getaffinity", return_value={2, 3}, create=True),
+    ):
+        cpuset_direct = LinuxAffinityPlacement()
+        assert cpuset_direct.allocator.available_cores == [2, 3]
+        cpuset_factory = create_placement_backend()
+        assert isinstance(cpuset_factory, LinuxAffinityPlacement)
+        assert cpuset_factory.allocator.available_cores == [2, 3]
+        explicit_caps_backend = LinuxAffinityPlacement(fake_linux_caps)
+        assert explicit_caps_backend.allocator.available_cores == list(range(16))
+
+    # P2-6: spec.mem_limit_gb overrides a different non-None spec.placement.mem_limit_gb.
+    m4_caps = HostPlacementCaps(
+        system="Darwin",
+        cpu_cores=14,
+        perf_cores=10,
+        eff_cores=4,
+        has_taskpolicy=True,
+        has_caffeinate=True,
+        has_taskset=False,
+        has_ionice=False,
+        has_systemd_run=False,
+    )
+    darwin_backend = DarwinTaskpolicyPlacement(m4_caps)
+    recorded_reqs: list[PlacementRequest] = []
+    real_plan = darwin_backend.plan
+
+    def _spy_plan(req: PlacementRequest) -> PlacementPlan:
+        recorded_reqs.append(req)
+        return real_plan(req)
+
+    with mock.patch.object(darwin_backend, "plan", side_effect=_spy_plan):
+        override_exec = JobExecutor(placement_backend=darwin_backend)
+        override_handle = override_exec.launch(
+            ExecutionSpec(
+                job_id="mem-override-consistency",
+                cmd=[sys.executable, "-c", "print('ok')"],
+                placement=PlacementRequest(core_tier="perf", mem_limit_gb=8.0),
+                mem_limit_gb=2.0,
+                log_path=str(tmp_path / "mem_override.log"),
+            )
+        )
+        override_handle.wait(timeout=5.0)
+    assert len(recorded_reqs) == 1
+    assert recorded_reqs[0].mem_limit_gb == 2.0
+    assert override_handle.plan.argv_prefix == ["taskpolicy", "-m", "2048", "-P", "kill", "--"]
+
+    # P2-7: is_lock_busy never double-closes fd when reopen fails after EBADF/EINVAL.
+    busy_file = tmp_path / "double_close.lock"
+    busy_file.write_bytes(b"")
+    real_open = os.open
+    real_close = os.close
+    open_calls = 0
+    closed_fds: list[int] = []
+
+    def _mock_open(path, flags, *args, **kwargs):
+        nonlocal open_calls
+        open_calls += 1
+        if open_calls == 2:
+            raise OSError(errno.EACCES, "denied on reopen")
+        return real_open(path, flags, *args, **kwargs)
+
+    def _spy_close(fd_num):
+        closed_fds.append(fd_num)
+        return real_close(fd_num)
+
+    with (
+        mock.patch("fast_worker.legacy_lock.os.open", side_effect=_mock_open),
+        mock.patch("fast_worker.legacy_lock.os.close", side_effect=_spy_close),
+        mock.patch("fast_worker.legacy_lock.fcntl.flock", side_effect=OSError(errno.EBADF, "bad fd")),
+    ):
+        with pytest.raises(PermissionError):
+            is_lock_busy(busy_file)
+    assert len(closed_fds) == 1, f"Expected os.close once, got {closed_fds}"
+
+    # P2-8: slow demote() must not block cancel().
+    entered_demote = threading.Event()
+    release_demote = threading.Event()
+    slow_backend = create_placement_backend()
+
+    def _slow_demote(pgid: int) -> list[int]:
+        entered_demote.set()
+        release_demote.wait(timeout=5.0)
+        return [pgid]
+
+    with mock.patch.object(slow_backend, "demote_pgid", side_effect=_slow_demote):
+        slow_exec = JobExecutor(placement_backend=slow_backend)
+        slow_handle = slow_exec.launch(
+            ExecutionSpec(
+                job_id="demote-does-not-block-cancel",
+                cmd=["sh", "-c", "sleep 60"],
+                demotable=True,
+                log_path=str(tmp_path / "slow_demote.log"),
+            )
+        )
+        demote_thread = threading.Thread(target=slow_handle.demote, daemon=True)
+        demote_thread.start()
+        assert entered_demote.wait(timeout=5.0)
+
+        t0 = time.monotonic()
+        slow_handle.cancel(reason="urgent_cancel")
+        cancel_elapsed = time.monotonic() - t0
+        assert cancel_elapsed < 0.25, f"cancel() blocked on slow demote() ({cancel_elapsed:.3f}s)"
+
+        receipt = slow_handle.wait(timeout=5.0)
+        assert receipt.state == "cancelled"
+        assert receipt.failure_reason == "urgent_cancel"
+
+        release_demote.set()
+        demote_thread.join(timeout=5.0)
+        assert slow_handle.is_demoted is False

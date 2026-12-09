@@ -174,7 +174,9 @@ def is_lock_busy(lock_path: str | Path) -> bool:
             if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
                 return True
             if exc.errno in (errno.EBADF, errno.EINVAL):
-                os.close(fd)
+                old_fd = fd
+                fd = None
+                os.close(old_fd)
                 fd = os.open(canonical, os.O_RDWR | cloexec)
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
