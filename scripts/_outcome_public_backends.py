@@ -3096,11 +3096,15 @@ def build_public_llm_adapter(
         vlm_utils.load_config = cfg_loader
         vlm_utils._load_safetensors = _text_only_weights
         vlm_utils.load_model_weights = _load_text_weights
+        processor: Any = None
         try:
             with with_ctx:
                 model = vlm_utils.load_model(snap, lazy=True)
                 mx.eval(model.parameters())
-            processor = vlm_utils.load_processor(snap)
+            try:
+                processor = vlm_utils.load_processor(snap, trust_remote_code=True)
+            except (ImportError, ValueError, RuntimeError):
+                processor = None
         except Exception:
             try:
                 ple_tmp.cleanup()
@@ -3112,7 +3116,115 @@ def build_public_llm_adapter(
             vlm_utils._load_safetensors = orig_read
             vlm_utils.load_model_weights = orig_load_weights
 
-        tok = getattr(processor, "tokenizer", processor)
+        def _build_qwen4_tiktoken_fallback(model_dir: Path) -> Any:
+            import base64
+            try:
+                import regex as _re_mod  # type: ignore[import-untyped]
+                pat_re = _re_mod.compile(
+                    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+                )
+            except ImportError:
+                pat_re = re.compile(
+                    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\w]?[^\W\d_]+|\d| ?[^\s\w]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+                )
+            ranks: dict[bytes, int] = {}
+            id_to_bytes: dict[int, bytes] = {}
+            for line in (model_dir / "tiktoken.model").read_bytes().splitlines():
+                if line:
+                    piece_b64, rank_b = line.split()
+                    raw_b = base64.b64decode(piece_b64, validate=True)
+                    rk = int(rank_b)
+                    ranks[raw_b] = rk
+                    id_to_bytes[rk] = raw_b
+            tcfg = json.loads((model_dir / "tokenizer_config.json").read_text(encoding="utf-8"))
+            specials: dict[str, int] = {}
+            skip_ids: set[int] = set()
+            for idx_s, info in (tcfg.get("added_tokens_decoder") or {}).items():
+                tid_i = int(idx_s)
+                content = str(info["content"])
+                specials[content] = tid_i
+                id_to_bytes[tid_i] = content.encode("utf-8")
+                if info.get("special"):
+                    skip_ids.add(tid_i)
+            eos_id = int(specials.get("<|im_end|>", 248_046))
+            eot_id = int(specials.get("<|endoftext|>", 248_044))
+            stop_ids = {eos_id, eot_id}
+            spec_pat = re.compile("|".join(re.escape(k) for k in sorted(specials, key=len, reverse=True)))
+            bpe_cache: dict[bytes, tuple[int, ...]] = {}
+
+            def _bpe_bytes(data: bytes) -> tuple[int, ...]:
+                hit = bpe_cache.get(data)
+                if hit is not None:
+                    return hit
+                rk = ranks.get(data)
+                if rk is not None:
+                    res_t = (rk,)
+                    bpe_cache[data] = res_t
+                    return res_t
+                parts = [bytes([b]) for b in data]
+                while len(parts) > 1:
+                    best_r: int | None = None
+                    best_i = -1
+                    for j in range(len(parts) - 1):
+                        pr = ranks.get(parts[j] + parts[j + 1])
+                        if pr is not None and (best_r is None or pr < best_r):
+                            best_r = pr
+                            best_i = j
+                    if best_i < 0:
+                        break
+                    parts[best_i : best_i + 2] = [parts[best_i] + parts[best_i + 1]]
+                res_t = tuple(ranks[p] for p in parts)
+                bpe_cache[data] = res_t
+                return res_t
+
+            class _FallbackTok:
+                eos_token_id = eos_id
+                stop_token_ids = stop_ids
+
+                def encode_ordinary(self, text: str) -> list[int]:
+                    out_ids: list[int] = []
+                    for m in pat_re.finditer(text):
+                        out_ids.extend(_bpe_bytes(m.group(0).encode("utf-8")))
+                    return out_ids
+
+                def encode_with_special(self, text: str) -> list[int]:
+                    out_ids: list[int] = []
+                    pos = 0
+                    for m in spec_pat.finditer(text):
+                        if m.start() > pos:
+                            out_ids.extend(self.encode_ordinary(text[pos : m.start()]))
+                        out_ids.append(specials[m.group(0)])
+                        pos = m.end()
+                    if pos < len(text):
+                        out_ids.extend(self.encode_ordinary(text[pos:]))
+                    return out_ids
+
+                def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                    del add_special_tokens
+                    return self.encode_ordinary(text)
+
+                def decode(self, ids: Sequence[int], skip_special_tokens: bool = True) -> str:
+                    buf = bytearray()
+                    for tid_i in ids:
+                        ii = int(tid_i)
+                        if skip_special_tokens and ii in skip_ids:
+                            continue
+                        b = id_to_bytes.get(ii)
+                        if b:
+                            buf.extend(b)
+                    return buf.decode("utf-8", errors="replace")
+
+                def format_chat(self, prompt: str, system_prompt: str | None) -> list[int]:
+                    parts = ["<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"]
+                    if system_prompt:
+                        parts.append(f"<|im_start|>system\n{system_prompt}<|im_end|>\n")
+                    parts.append(f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think></think>")
+                    return self.encode_with_special("".join(parts))
+
+            return _FallbackTok()
+
+        fallback_tok = _build_qwen4_tiktoken_fallback(snap) if processor is None else None
+        tok = getattr(processor, "tokenizer", processor) if processor is not None else fallback_tok
         eff_bsz = 1 if (0 < host_mem_gb < 36.0) else min(max(1, int(batch_size)), 4)
 
         def _gen_qwen4(
@@ -3125,6 +3237,50 @@ def build_public_llm_adapter(
             reasoning_budget: int | None = None,
         ) -> tuple[list[str], list[str], list[list[int]], dict[str, Any]]:
             del per_doc_schemas, reasoning_effort, reasoning_budget
+            texts: list[str] = []
+            reasons: list[str] = []
+            ids_list: list[list[int]] = []
+            tot_comp = 0
+            largest = 0
+            if processor is None:
+                import importlib as _imp
+
+                mg = _imp.import_module("mlx_vlm.generate")
+                largest = 1
+                for p in prompts:
+                    p_ids = fallback_tok.format_chat(p, system_prompt)
+                    inp_mx = mx.array([p_ids], dtype=mx.int32)
+                    gen_ids: list[int] = []
+                    stopped = False
+                    for tok_arr, _lp in mg.generate_step(
+                        inp_mx,
+                        model,
+                        None,
+                        None,
+                        max_tokens=int(max_tokens),
+                        temperature=0.0,
+                    ):
+                        tid_i = int(tok_arr.item() if hasattr(tok_arr, "item") else tok_arr)
+                        if tid_i in fallback_tok.stop_token_ids:
+                            stopped = True
+                            break
+                        gen_ids.append(tid_i)
+                    if hasattr(mx, "synchronize"):
+                        mx.synchronize()
+                    tx = fallback_tok.decode(gen_ids, skip_special_tokens=True)
+                    texts.append(tx)
+                    ids_list.append(gen_ids)
+                    tot_comp += len(gen_ids)
+                    reasons.append("stop" if stopped else ("length" if len(gen_ids) >= int(max_tokens) else "stop"))
+                    if 0 < host_mem_gb < 36.0 and hasattr(mx, "clear_cache"):
+                        mx.clear_cache()
+                return texts, reasons, ids_list, {
+                    "completion_tokens": tot_comp,
+                    "mask_fallbacks": 0,
+                    "batch_size": 1,
+                    "largest_batch_used": largest,
+                }
+
             fmts: list[str] = []
             for p in prompts:
                 msgs = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + [
@@ -3138,11 +3294,6 @@ def build_public_llm_adapter(
                     )
                 except TypeError:
                     fmts.append(tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True))
-            texts: list[str] = []
-            reasons: list[str] = []
-            ids_list: list[list[int]] = []
-            tot_comp = 0
-            largest = 0
             for i in range(0, len(fmts), eff_bsz):
                 sub = fmts[i : i + eff_bsz]
                 largest = max(largest, len(sub))
