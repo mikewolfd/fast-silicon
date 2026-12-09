@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import threading
 import time
 
 from fast_shared.gpu_queue import (
@@ -26,7 +25,13 @@ def test_zero_mlx_import_cpu() -> None:
         [
             sys.executable,
             "-c",
-            "import sys; import fast_shared.gpu_queue as gq; assert 'mlx' not in sys.modules; print('OK')",
+            (
+                "import sys\n"
+                "import fast_shared.gpu_queue as gq\n"
+                "for mod in ('mlx', 'torch', 'transformers'):\n"
+                "    assert mod not in sys.modules, f'{mod} was imported'\n"
+                "print('OK')\n"
+            ),
         ],
         capture_output=True,
         text=True,
@@ -114,7 +119,7 @@ def test_aging_prevents_starvation_cpu() -> None:
         ticket_id="old",
         pid=101,
         est_sec=600.0,
-        enqueued_at=now - 1100.0,  # waited 1100s * 0.5 = 550s -> effective 50s
+        enqueued_at=now - 2500.0,  # hyperbolic aged_est = 600 / (1 + 2500/600) ~= 116.1s
         priority=0,
         label="old_long",
         cmd="",
@@ -124,14 +129,203 @@ def test_aging_prevents_starvation_cpu() -> None:
         ticket_id="fresh",
         pid=102,
         est_sec=120.0,
-        enqueued_at=now - 5.0,  # effective 117.5s
+        enqueued_at=now - 5.0,  # hyperbolic aged_est = 120 / (1 + 5/600) ~= 119.0s
         priority=0,
         label="fresh_med",
         cmd="",
         state="queued",
     )
-    ordered = sorted([fresh_med, old_long], key=lambda t: t.sort_key(now, aging_rate=0.5))
+    # Pure hyperbolic decay overtakes fresh_med even with max_wait_sec disabled, never clamping to 0.
+    ordered = sorted(
+        [fresh_med, old_long],
+        key=lambda t: t.sort_key(now, aging_rate=0.5, max_wait_sec=None),
+    )
     assert [t.label for t in ordered] == ["old_long", "fresh_med"]
+    assert old_long.aged_est(now, aging_rate=0.5) > 0.0
+    assert old_long.aged_est(now, aging_rate=0.5) < fresh_med.aged_est(now, aging_rate=0.5)
+
+
+def test_hyperbolic_aged_sjf_preserves_order_past_2x_est_without_clamping_cpu() -> None:
+    """fs-5ffm: Two priority=0 jobs keep strict SJF ordering well past 2*est_sec without clamping to 0."""
+    long_job = QueueTicket(
+        ticket_id="long",
+        pid=201,
+        est_sec=300.0,
+        enqueued_at=0.0,  # arrived earlier than short_job
+        priority=0,
+        label="long_300s",
+        cmd="",
+        state="queued",
+    )
+    short_job = QueueTicket(
+        ticket_id="short",
+        pid=202,
+        est_sec=60.0,
+        enqueued_at=10.0,  # arrived later; old clamped-linear collapsed both to 0.0 by t=600s
+        priority=0,
+        label="short_60s",
+        cmd="",
+        state="queued",
+    )
+    # At now=1200s (4x long_job est_sec, 20x short_job est_sec, below default max_wait_sec=1800s):
+    now = 1200.0
+    short_score = short_job.effective_score(now)
+    long_score = long_job.effective_score(now)
+    assert short_score > 0.0
+    assert long_score > 0.0
+    assert short_score < long_score
+
+    ordered = sorted([long_job, short_job], key=lambda t: t.sort_key(now))
+    assert [t.label for t in ordered] == ["short_60s", "long_300s"]
+
+    # Even at extreme wait times (100,000s), hyperbolic aged_est never clamps to 0.0.
+    far_future = 100_000.0
+    assert short_job.aged_est(far_future) > 0.0
+    assert long_job.aged_est(far_future) > short_job.aged_est(far_future)
+
+    # aging_rate compatibility: 0.0 disables decay; higher rate decays faster; explicit half_life_sec wins.
+    assert long_job.aged_est(now, aging_rate=0.0) == 300.0
+    assert long_job.aged_est(now, aging_rate=1.0) < long_job.aged_est(now, aging_rate=0.5)
+    assert long_job.aged_est(now, aging_rate=0.0, half_life_sec=600.0) == 100.0
+
+
+def test_cross_priority_promotion_prevents_background_starvation_cpu() -> None:
+    """fs-5ffm: priority=1 background jobs promote to effective priority 0 after max_wait_sec."""
+    bg_older = QueueTicket(
+        ticket_id="bg_older",
+        pid=301,
+        est_sec=3600.0,
+        enqueued_at=100.0,
+        priority=1,
+        label="bg_older",
+        cmd="",
+        state="queued",
+    )
+    bg_newer = QueueTicket(
+        ticket_id="bg_newer",
+        pid=302,
+        est_sec=60.0,
+        enqueued_at=150.0,
+        priority=1,
+        label="bg_newer",
+        cmd="",
+        state="queued",
+    )
+    # Before max_wait_sec (waited 1799s < 1800s): fresh priority=0 still runs ahead of priority=1.
+    t_before = 1899.0
+    fresh_before = QueueTicket(
+        ticket_id="fresh_before",
+        pid=303,
+        est_sec=30.0,
+        enqueued_at=t_before - 2.0,
+        priority=0,
+        label="fresh_p0",
+        cmd="",
+        state="queued",
+    )
+    assert bg_older.effective_priority(t_before) == 1
+    assert not bg_older.is_starvation_promoted(t_before)
+    ordered_before = sorted([bg_older, fresh_before], key=lambda t: t.sort_key(t_before))
+    assert [t.label for t in ordered_before] == ["fresh_p0", "bg_older"]
+
+    # At/after max_wait_sec (1800s): bg_older and bg_newer promote ahead of continuous fresh p0 arrivals
+    # and rank among promoted waiters by FIFO enqueued_at (zero permanent starvation).
+    t_after = 2000.0  # bg_older waited 1900s, bg_newer waited 1850s
+    fresh_stream = [
+        QueueTicket(
+            ticket_id=f"fresh_{i}",
+            pid=400 + i,
+            est_sec=10.0,
+            enqueued_at=t_after - float(i),
+            priority=0,
+            label=f"fresh_p0_{i}",
+            cmd="",
+            state="queued",
+        )
+        for i in range(3)
+    ]
+    assert bg_older.effective_priority(t_after) == 0
+    assert bg_older.is_starvation_promoted(t_after)
+    assert bg_newer.effective_priority(t_after) == 0
+    assert bg_newer.is_starvation_promoted(t_after)
+
+    ordered_after = sorted(
+        [*fresh_stream, bg_newer, bg_older],
+        key=lambda t: t.sort_key(t_after),
+    )
+    assert [t.label for t in ordered_after[:2]] == ["bg_older", "bg_newer"]
+    assert all(t.label.startswith("fresh_p0_") for t in ordered_after[2:])
+
+    # An older promoted priority=0 waiter still precedes a newer promoted priority=1 waiter (no inversion).
+    p0_starved = QueueTicket(
+        ticket_id="p0_starved",
+        pid=304,
+        est_sec=7200.0,
+        enqueued_at=50.0,
+        priority=0,
+        label="p0_starved",
+        cmd="",
+        state="queued",
+    )
+    ordered_fifo = sorted([bg_older, p0_starved, fresh_stream[0]], key=lambda t: t.sort_key(t_after))
+    assert [t.label for t in ordered_fifo] == ["p0_starved", "bg_older", "fresh_p0_0"]
+
+
+def test_urgent_priority_preempts_normal_and_promoted_background_cpu() -> None:
+    """fs-5ffm: priority=-1 urgent jobs always preempt priority=0, including promoted priority=1."""
+    now = 10_000.0
+    promoted_bg = QueueTicket(
+        ticket_id="promoted_bg",
+        pid=501,
+        est_sec=30.0,
+        enqueued_at=now - 5000.0,  # promoted past max_wait_sec
+        priority=1,
+        label="promoted_bg",
+        cmd="",
+        state="queued",
+    )
+    promoted_p0 = QueueTicket(
+        ticket_id="promoted_p0",
+        pid=502,
+        est_sec=30.0,
+        enqueued_at=now - 6000.0,
+        priority=0,
+        label="promoted_p0",
+        cmd="",
+        state="queued",
+    )
+    fresh_p0 = QueueTicket(
+        ticket_id="fresh_p0",
+        pid=503,
+        est_sec=5.0,
+        enqueued_at=now - 1.0,
+        priority=0,
+        label="fresh_p0",
+        cmd="",
+        state="queued",
+    )
+    fresh_urgent = QueueTicket(
+        ticket_id="fresh_urgent",
+        pid=504,
+        est_sec=3600.0,
+        enqueued_at=now - 1.0,
+        priority=-1,
+        label="fresh_urgent",
+        cmd="",
+        state="queued",
+    )
+    ordered = sorted(
+        [fresh_p0, promoted_bg, promoted_p0, fresh_urgent],
+        key=lambda t: t.sort_key(now),
+    )
+    assert [t.label for t in ordered] == [
+        "fresh_urgent",
+        "promoted_p0",
+        "promoted_bg",
+        "fresh_p0",
+    ]
+    assert fresh_urgent.effective_priority(now) == -1
+    assert fresh_urgent.effective_score(now) < promoted_bg.effective_score(now)
 
 
 def test_stale_dead_pid_ticket_auto_reaped_cpu(tmp_path: Path) -> None:
@@ -173,6 +367,12 @@ def test_stale_dead_pid_ticket_auto_reaped_cpu(tmp_path: Path) -> None:
 def test_cli_run_and_status_cpu(tmp_path: Path) -> None:
     lock_path = tmp_path / "cli.lock"
     qroot = tmp_path / "cli_queue"
+    standalone_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("FAST_SILICON_GPU_LOCK_HELD_PATH", "M4_GPU_LOCK_HELD", "FAST_SILICON_GPU_LOCK_HELD")
+    }
+    standalone_env["FAST_WORKER_DELEGATE"] = "0"
     proc = subprocess.run(
         [
             sys.executable,
@@ -193,6 +393,7 @@ def test_cli_run_and_status_cpu(tmp_path: Path) -> None:
             "-c",
             "print('CLI_SJF_OK')",
         ],
+        env=standalone_env,
         capture_output=True,
         text=True,
         check=True,
@@ -211,6 +412,7 @@ def test_cli_run_and_status_cpu(tmp_path: Path) -> None:
             str(qroot),
             "--json",
         ],
+        env=standalone_env,
         capture_output=True,
         text=True,
         check=True,
@@ -306,8 +508,9 @@ raise SystemExit(gq.main(sys.argv[2:]))
     base_env = {
         k: v
         for k, v in os.environ.items()
-        if k not in ("FAST_SILICON_GPU_LOCK_HELD_PATH", "M4_GPU_LOCK_HELD")
+        if k not in ("FAST_SILICON_GPU_LOCK_HELD_PATH", "M4_GPU_LOCK_HELD", "FAST_SILICON_GPU_LOCK_HELD")
     }
+    base_env["FAST_WORKER_DELEGATE"] = "0"
 
     for tag, lock_path, expect_m4_env in (
         ("m4", m4_lock, "1"),
@@ -449,8 +652,9 @@ while True:
     base_env = {
         k: v
         for k, v in os.environ.items()
-        if k not in ("FAST_SILICON_GPU_LOCK_HELD_PATH", "M4_GPU_LOCK_HELD")
+        if k not in ("FAST_SILICON_GPU_LOCK_HELD_PATH", "M4_GPU_LOCK_HELD", "FAST_SILICON_GPU_LOCK_HELD")
     }
+    base_env["FAST_WORKER_DELEGATE"] = "0"
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -556,8 +760,9 @@ raise SystemExit(gq.main(sys.argv[1:]))
     base_env = {
         k: v
         for k, v in os.environ.items()
-        if k not in ("FAST_SILICON_GPU_LOCK_HELD_PATH", "M4_GPU_LOCK_HELD")
+        if k not in ("FAST_SILICON_GPU_LOCK_HELD_PATH", "M4_GPU_LOCK_HELD", "FAST_SILICON_GPU_LOCK_HELD")
     }
+    base_env["FAST_WORKER_DELEGATE"] = "0"
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -614,30 +819,109 @@ raise SystemExit(gq.main(sys.argv[1:]))
     assert running == [] and queued == []
 
 
-def test_fast_worker_delegate_disabled_by_default_cpu(tmp_path: Path) -> None:
+def test_fast_worker_delegate_opt_out_never_imports_fast_worker_cpu(tmp_path: Path) -> None:
     lock_path = tmp_path / "no_delegate.lock"
     qroot = tmp_path / "no_delegate_queue"
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in ("FAST_WORKER_DELEGATE", "FAST_SILICON_GPU_LOCK_HELD_PATH", "M4_GPU_LOCK_HELD")
-    }
-    code = (
-        "import sys; "
-        "import fast_shared.gpu_queue as gq; "
-        f"rc = gq.main(['status', '--lock-path', {str(lock_path)!r}, '--queue-root', {str(qroot)!r}, '--json']); "
-        "assert rc == 0; "
-        "assert 'fast_worker' not in sys.modules, 'fast_worker must not be imported when FAST_WORKER_DELEGATE is unset'; "
-        "print('NO_DELEGATE_OK')"
+    for opt_out_val in ("0", "false", "FALSE", "no", "off"):
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in (
+                "FAST_WORKER_DELEGATE",
+                "FAST_SILICON_GPU_LOCK_HELD_PATH",
+                "FAST_SILICON_GPU_LOCK_HELD",
+                "M4_GPU_LOCK_HELD",
+            )
+        }
+        env["FAST_WORKER_DELEGATE"] = opt_out_val
+        code = (
+            "import sys; "
+            "import fast_shared.gpu_queue as gq; "
+            f"gq.DEFAULT_LOCK_PATH = {str(lock_path)!r}; "
+            f"rc = gq.main(['status', '--lock-path', {str(lock_path)!r}, '--queue-root', {str(qroot)!r}, '--json']); "
+            "assert rc == 0; "
+            "assert 'fast_worker' not in sys.modules, 'fast_worker must not be imported when opted out'; "
+            "print('OPT_OUT_OK')"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "OPT_OUT_OK" in proc.stdout
+
+
+def test_fast_worker_delegate_enabled_by_default_when_unset_cpu(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """fs-l2nv: FAST_WORKER_DELEGATE defaults to ON when unset and not nested."""
+    import types
+    import fast_shared.gpu_queue as gq_mod
+
+    recorded: list[list[str]] = []
+
+    def _fake_fw_main(argv: list[str] | None = None) -> int:
+        recorded.append(list(argv or ()))
+        return 11 if (argv and argv[0] == "run") else 5
+
+    try:
+        import fast_worker.cli as fw_cli_mod
+
+        monkeypatch.setattr(fw_cli_mod, "main", _fake_fw_main)
+    except ImportError:
+        fake_pkg = types.ModuleType("fast_worker")
+        fake_cli = types.ModuleType("fast_worker.cli")
+        fake_cli.main = _fake_fw_main  # type: ignore[attr-defined]
+        fake_pkg.cli = fake_cli  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "fast_worker", fake_pkg)
+        monkeypatch.setitem(sys.modules, "fast_worker.cli", fake_cli)
+
+    default_lock = tmp_path / "default_m4.lock"
+    monkeypatch.setattr(gq_mod, "DEFAULT_LOCK_PATH", str(default_lock))
+    monkeypatch.delenv("FAST_WORKER_DELEGATE", raising=False)
+    monkeypatch.delenv("FAST_WORKER_URL", raising=False)
+    monkeypatch.delenv("FAST_WORKER_STATE_DIR", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD_PATH", raising=False)
+    monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
+
+    rc_run = gq_mod.main(
+        [
+            "run",
+            "--est-sec",
+            "30",
+            "--label",
+            "default_on",
+            "--lock-path",
+            str(default_lock),
+            "--quiet",
+            "--",
+            "echo",
+            "hello",
+        ]
     )
-    proc = subprocess.run(
-        [sys.executable, "-c", code],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert "NO_DELEGATE_OK" in proc.stdout
+    assert rc_run == 11
+    assert recorded[-1] == [
+        "run",
+        "--profile",
+        "gpu",
+        "--est-sec",
+        "30.0",
+        "--priority",
+        "0",
+        "--label",
+        "default_on",
+        "--quiet",
+        "--",
+        "echo",
+        "hello",
+    ]
+
+    rc_stat = gq_mod.main(["status", "--lock-path", str(default_lock), "--json"])
+    assert rc_stat == 5
+    assert recorded[-1] == ["status", "--json"]
 
 
 def test_fast_worker_delegate_run_and_status_translates_args_cpu(
@@ -666,6 +950,7 @@ def test_fast_worker_delegate_run_and_status_translates_args_cpu(
 
     monkeypatch.setenv("FAST_WORKER_DELEGATE", "1")
     monkeypatch.setenv("FAST_WORKER_STATE_DIR", str(tmp_path / "fw_state"))
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
     monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD_PATH", raising=False)
     monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
 
@@ -797,7 +1082,8 @@ def test_fast_worker_delegate_skips_when_lock_inherited_or_custom_lock_without_t
     assert "skipped for custom --lock-path" in err_out
 
     # (c) Generic FAST_SILICON_GPU_LOCK_HELD=1 (e.g. M5 lock held by parent fast-worker GPU job)
-    #     also bypasses delegation on default --lock-path to prevent nested M5 self-deadlock.
+    #     also bypasses delegation on default --lock-path even when FAST_WORKER_DELEGATE is unset.
+    monkeypatch.delenv("FAST_WORKER_DELEGATE", raising=False)
     monkeypatch.setenv("FAST_SILICON_GPU_LOCK_HELD", "1")
     monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
     monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD_PATH", raising=False)
@@ -828,8 +1114,10 @@ def test_fast_worker_delegate_falls_back_cleanly_when_fast_worker_missing_cpu(
 ) -> None:
     import fast_shared.gpu_queue as gq_mod
 
-    monkeypatch.setenv("FAST_WORKER_DELEGATE", "1")
+    # Default (env unset) delegates, and falls back gracefully with a single stderr notice if fast_worker is missing.
+    monkeypatch.delenv("FAST_WORKER_DELEGATE", raising=False)
     monkeypatch.setenv("FAST_WORKER_STATE_DIR", str(tmp_path / "fw_state"))
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
     monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD_PATH", raising=False)
     monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
     # Force `from fast_worker.cli import main` to raise ImportError/ModuleNotFoundError.
@@ -857,4 +1145,4 @@ def test_fast_worker_delegate_falls_back_cleanly_when_fast_worker_missing_cpu(
     assert rc == 0
     assert marker.read_text(encoding="utf-8") == "LOCAL_FALLBACK_OK"
     err_out = capsys.readouterr().err
-    assert "fast_worker is not installed" in err_out
+    assert err_out.count("fast_worker is not installed") == 1
