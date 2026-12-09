@@ -72,7 +72,7 @@ def _make_synthetic_nolima_cache(cache_dir: Path) -> None:
         (
             "Throughout the autumn conference, engineers debated locomotive braking distances, "
             "bridge truss tolerances, and telegraph relay latency across long coastal corridors. "
-            "Committee minutes recorded exact measurements, revised schedules, and budget revisions "
+            "Panel minutes recorded exact measurements, revised schedules, and budget revisions "
             "submitted by regional inspectors before the winter recess.\n"
         ),
     ]
