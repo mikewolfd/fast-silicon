@@ -351,6 +351,21 @@ def _make_hybrid_cache(
         if supports_gdn or supports_bs or supports_win or supports_vs or supports_rw:
             raise
         cache = make_fn(kv_step=kv_step, kv_i8=kv_i8)
+    if kv_bf16_window is not None and not (supports_win or has_var_kw):
+        from fast_shared.kv_quant import QuantizedKVCache  # noqa: PLC0415
+
+        want_win = bool(kv_bf16_window)
+        for entry in cache:
+            if isinstance(entry, GrowingKVCache) and entry._qcache is not None:
+                qc = entry._qcache
+                if qc.has_bf16_window != want_win and qc.offset == 0:
+                    entry._qcache = QuantizedKVCache(
+                        step=qc.step,
+                        bits=qc.bits,
+                        group_size=qc.group_size,
+                        use_quarot=qc.use_quarot,
+                        bf16_window=(want_win and entry.kv_sketch_k is None),
+                    )
     if verify_strategy is not None and not (supports_vs or has_var_kw):
         from .gdn_kernels import ReplaySsmRingBuffer
 

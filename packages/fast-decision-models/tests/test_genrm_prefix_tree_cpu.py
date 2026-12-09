@@ -218,6 +218,7 @@ class _FakeHybridCausalModel:
         kv_cache: GrowingKVCache,
         *,
         attn_mask: str | mx.array = "causal",
+        valid_lengths: mx.array | None = None,
     ) -> mx.array:
         b_sz, s_len, _ = h.shape
         q = mx.matmul(h, self.wq).reshape(b_sz, s_len, self.num_q_heads, self.head_dim).transpose(0, 2, 1, 3)
@@ -233,7 +234,9 @@ class _FakeHybridCausalModel:
         else:
             q, k = mx.split(qk, [self.num_q_heads], axis=1)
 
-        attn_out = kv_cache.attend(q, k, v, scale=self.head_dim**-0.5, mask=attn_mask)
+        attn_out = kv_cache.attend(
+            q, k, v, scale=self.head_dim**-0.5, mask=attn_mask, valid_lengths=valid_lengths
+        )
         if kv_cache.use_quarot:
             attn_out = get_hadamard_bank(self.head_dim, use_metal=False).transform(attn_out, inverse=True)
 
@@ -251,7 +254,7 @@ class _FakeHybridCausalModel:
         rope_trig: Any = None,
         rope_offset_delta: int = 0,
     ) -> mx.array:
-        _ = valid_token_scale, valid_lengths, rope_trig, rope_offset_delta
+        _ = valid_token_scale, rope_trig, rope_offset_delta
         assert cache is not None
         self.forward_calls += 1
         self.forwarded_tokens += int(input_ids.shape[1])
@@ -263,7 +266,7 @@ class _FakeHybridCausalModel:
         assert isinstance(gdn_cache, DeltaSlotCache)
         assert isinstance(kv_cache, GrowingKVCache)
         h = self._run_gdn_layer(h, gdn_cache)
-        h = self._run_attn_layer(h, kv_cache, attn_mask=attn_mask)
+        h = self._run_attn_layer(h, kv_cache, attn_mask=attn_mask, valid_lengths=valid_lengths)
         return h
 
     def project_logits(self, cur_h: mx.array, *, full_vocab: bool = False) -> mx.array:

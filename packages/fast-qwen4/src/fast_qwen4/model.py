@@ -4,7 +4,7 @@ from dataclasses import dataclass, field, fields, replace
 import json
 import os
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -2447,6 +2447,145 @@ class Qwen4Cache:
                     )
                 )
                 entry.flush_replay_ring(eff_mode=eff_mode)
+
+    def snapshot_slot(self, slot_id: int = 0, *, materialize: bool = True) -> dict[str, Any]:
+        """Capture detached single-slot GDN, QSA, and PLE prefix snapshot."""
+        self.flush_replay_rings()
+        s = int(slot_id)
+        gdn_snaps: dict[int, Any] = {}
+        qsa_snaps: dict[int, Any] = {}
+        ple_snaps: dict[int, Any] = {}
+        to_eval: list[mx.array] = []
+        for i, entry in enumerate(self.layers):
+            if isinstance(entry, RollingDeltaSlotCache):
+                gs = entry.snapshot_slot(s, materialize=False)
+                gdn_snaps[i] = gs
+                to_eval.extend(gs.arrays())
+            elif isinstance(entry, DeltaSlotCache):
+                conv = _detach_copy(entry.conv_state[s : s + 1]) if entry.conv_state is not None else None
+                raw_rec = entry.rec_state
+                if isinstance(raw_rec, tuple):
+                    rec: Any = tuple(_detach_copy(p[s : s + 1]) for p in raw_rec)
+                    to_eval.extend(rec)
+                elif raw_rec is not None:
+                    rec = _detach_copy(raw_rec[s : s + 1])
+                    to_eval.append(rec)
+                else:
+                    rec = None
+                if conv is not None:
+                    to_eval.append(conv)
+                gdn_snaps[i] = ("delta_b1", entry.state_mode, conv, rec)
+            elif isinstance(entry, BatchQSAKVCache):
+                qs = entry.snapshot_slot(s, materialize=False)
+                qsa_snaps[i] = qs
+                to_eval.extend(qs.arrays())
+        for i, ple_state in self.ple_states.items():
+            ps = ple_state.snapshot(slot_ids=(s,), materialize=False)
+            ple_snaps[i] = ps
+            to_eval.append(ps.conv)
+        if materialize and to_eval:
+            mx.eval(*to_eval)  # guard: allow-eval
+        return {"gdn": gdn_snaps, "qsa": qsa_snaps, "ple": ple_snaps}
+
+    def restore_slot(
+        self,
+        slot_id: int,
+        snapshot: dict[str, Any],
+        *,
+        model: "Qwen4LanguageModel | None" = None,
+    ) -> None:
+        """Restore a `snapshot_slot` payload into `slot_id` (GDN, QSA, and PLE)."""
+        s = int(slot_id)
+        gdn_snaps = snapshot.get("gdn", {})
+        qsa_snaps = snapshot.get("qsa", {})
+        ple_snaps = snapshot.get("ple", {})
+        for i, entry in enumerate(self.layers):
+            if isinstance(entry, RollingDeltaSlotCache) and i in gdn_snaps:
+                entry.restore_slot(s, gdn_snaps[i])
+            elif isinstance(entry, DeltaSlotCache) and i in gdn_snaps:
+                gs = gdn_snaps[i]
+                if isinstance(gs, tuple) and len(gs) == 4 and gs[0] == "delta_b1":
+                    _, _mode, conv, rec = gs
+                    entry.conv_state = _detach_copy(conv) if conv is not None else None
+                    if isinstance(rec, tuple):
+                        entry.rec_state = tuple(_detach_copy(p) for p in rec)
+                    else:
+                        entry.rec_state = _detach_copy(rec) if rec is not None else None
+                elif isinstance(gs, DeltaSlotSnapshot):
+                    entry.conv_state = _detach_copy(gs.conv)
+                    entry.rec_state = (
+                        tuple(_detach_copy(p) for p in gs.rec)
+                        if isinstance(gs.rec, tuple)
+                        else _detach_copy(gs.rec)
+                    )
+            elif isinstance(entry, BatchQSAKVCache) and i in qsa_snaps:
+                idx_mod = (
+                    model.layers[i].self_attn.indexer
+                    if (model is not None and not model.layers[i].is_linear)
+                    else None
+                )
+                entry.restore_slot(s, qsa_snaps[i], indexer=idx_mod)
+        for i, ple_state in self.ple_states.items():
+            if i in ple_snaps:
+                ple_state.restore(ple_snaps[i], slot_ids=(s,))
+
+    def attach_shared_prefix(
+        self,
+        snapshot: dict[str, Any],
+        *,
+        restore_gdn_ple: bool = True,
+    ) -> int:
+        """Attach `1x` zero-copy QSA shared prefix across all slots (and optionally seed GDN/PLE)."""
+        gdn_snaps = snapshot.get("gdn", {})
+        qsa_snaps = snapshot.get("qsa", {})
+        ple_snaps = snapshot.get("ple", {})
+        b_slots = 1
+        pfx_len = 0
+        for entry in self.layers:
+            if isinstance(entry, BatchQSAKVCache):
+                b_slots = entry.b_slots
+                break
+        for i, entry in enumerate(self.layers):
+            if isinstance(entry, BatchQSAKVCache) and i in qsa_snaps:
+                pfx_len = entry.attach_shared_prefix(qsa_snaps[i])
+        if restore_gdn_ple:
+            for i, entry in enumerate(self.layers):
+                if isinstance(entry, RollingDeltaSlotCache) and i in gdn_snaps:
+                    for s in range(entry.b_slots):
+                        entry.restore_slot(s, gdn_snaps[i])
+                elif isinstance(entry, DeltaSlotCache) and i in gdn_snaps:
+                    gs = gdn_snaps[i]
+                    if isinstance(gs, tuple) and len(gs) == 4 and gs[0] == "delta_b1":
+                        _, _mode, conv, rec = gs
+                        entry.conv_state = (
+                            mx.repeat(conv, b_slots, axis=0)
+                            if (conv is not None and b_slots > 1)
+                            else (_detach_copy(conv) if conv is not None else None)
+                        )
+                        if isinstance(rec, tuple):
+                            entry.rec_state = tuple(
+                                mx.repeat(p, b_slots, axis=0) if b_slots > 1 else _detach_copy(p)
+                                for p in rec
+                            )
+                        elif rec is not None:
+                            entry.rec_state = mx.repeat(rec, b_slots, axis=0) if b_slots > 1 else _detach_copy(rec)
+                        else:
+                            entry.rec_state = None
+                    elif isinstance(gs, DeltaSlotSnapshot):
+                        entry.conv_state = mx.repeat(gs.conv, b_slots, axis=0) if b_slots > 1 else _detach_copy(gs.conv)
+                        entry.rec_state = (
+                            tuple(
+                                mx.repeat(p, b_slots, axis=0) if b_slots > 1 else _detach_copy(p)
+                                for p in gs.rec
+                            )
+                            if isinstance(gs.rec, tuple)
+                            else (mx.repeat(gs.rec, b_slots, axis=0) if b_slots > 1 else _detach_copy(gs.rec))
+                        )
+            for i, ple_state in self.ple_states.items():
+                if i in ple_snaps:
+                    for s in range(int(ple_state.conv.shape[0])):
+                        ple_state.restore(ple_snaps[i], slot_ids=(s,))
+        return pfx_len
 
 
 class Qwen4LanguageModel(nn.Module):

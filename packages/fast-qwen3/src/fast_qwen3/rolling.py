@@ -11,7 +11,8 @@ import mlx.core as mx
 import numpy as np
 
 from fast_shared.grammar import GrammarHelper, detect_catastrophic_token_loop
-from fast_shared.kv_quant import get_hadamard_bank
+from fast_shared.kv_quant import _bf16_sdpa_with_lse, get_hadamard_bank, kv_dequant_eval_disabled
+from fast_shared._kv_decode_metal import merge_attention_lse_log2
 
 from .gdn_kernels import (
     GDN_BLK32_STATE_MODES,
@@ -488,6 +489,43 @@ class RollingKVCache:
         self.v_buf: mx.array = mx.zeros(
             (self.b_slots, self.cap, self.n_kv, self.head_dim), dtype=mx.bfloat16
         )
+        self._shared_k: mx.array | None = None
+        self._shared_v: mx.array | None = None
+        self._shared_len: int = 0
+
+    @property
+    def shared_prefix_len(self) -> int:
+        return self._shared_len
+
+    @property
+    def total_cap(self) -> int:
+        return self._shared_len + self.cap
+
+    def shared_prefix_nbytes(self) -> int:
+        if self._shared_k is None or self._shared_v is None:
+            return 0
+        return int(self._shared_k.nbytes + self._shared_v.nbytes)
+
+    def local_kv_nbytes(self) -> int:
+        return int(self.k_buf.nbytes + self.v_buf.nbytes)
+
+    def attach_shared_prefix(self, k_1_h_l_d: mx.array, v_1_h_l_d: mx.array) -> int:
+        """Attach `[1, n_kv, L_sys, hd]` BF16 shared prefix zero-copy across all `b_slots`."""
+        if int(k_1_h_l_d.shape[0]) != 1 or int(v_1_h_l_d.shape[0]) != 1:
+            raise ValueError(f"Shared prefix must have batch size 1, got {k_1_h_l_d.shape}")
+        l_sys = int(k_1_h_l_d.shape[2])
+        if l_sys <= 0:
+            self.detach_shared_prefix()
+            return 0
+        self._shared_k = mx.contiguous(k_1_h_l_d.astype(mx.bfloat16))
+        self._shared_v = mx.contiguous(v_1_h_l_d.astype(mx.bfloat16))
+        self._shared_len = l_sys
+        return l_sys
+
+    def detach_shared_prefix(self) -> None:
+        self._shared_k = None
+        self._shared_v = None
+        self._shared_len = 0
 
     def reset_slots(self, slot_ids: mx.array | Sequence[int]) -> None:
         """Zero KV buffers for the given `slot_ids`."""
@@ -508,11 +546,14 @@ class RollingKVCache:
     ) -> None:
         """Scatter single-slot prefill `(1, n_kv, s, hd)` into `(B_slots, Cap, n_kv, hd)` in-place."""
         sid = int(slot_id)
-        s0 = int(start_pos)
+        s0 = int(start_pos) - self._shared_len
         s_len = int(k_1_h_s_d.shape[2])
         end_pos = s0 + s_len
         if s0 < 0 or end_pos > self.cap:
-            raise ValueError(f"KV prefill range [{s0}, {end_pos}) out of bounds for Cap={self.cap}")
+            raise ValueError(
+                f"KV prefill range [{start_pos}, {start_pos + s_len}) out of bounds for "
+                f"shared_len={self._shared_len}, Cap={self.cap}"
+            )
         if s_len == 0:
             return
         self.k_buf[sid, s0:end_pos] = k_1_h_s_d[0].transpose(1, 0, 2).astype(mx.bfloat16)
@@ -526,11 +567,14 @@ class RollingKVCache:
         start_pos: int = 0,
     ) -> None:
         """Scatter batched prefill `(b_act, n_kv, s, hd)` starting at `start_pos` across `slot_ids`."""
-        s0 = int(start_pos)
+        s0 = int(start_pos) - self._shared_len
         s_len = int(k_b_h_s_d.shape[2])
         end_pos = s0 + s_len
         if s0 < 0 or end_pos > self.cap:
-            raise ValueError(f"KV batch prefill range [{s0}, {end_pos}) out of bounds for Cap={self.cap}")
+            raise ValueError(
+                f"KV batch prefill range [{start_pos}, {start_pos + s_len}) out of bounds for "
+                f"shared_len={self._shared_len}, Cap={self.cap}"
+            )
         if s_len == 0:
             return
         slot_idx = slot_ids if isinstance(slot_ids, mx.array) else mx.array(slot_ids, dtype=mx.int32)
@@ -548,6 +592,8 @@ class RollingKVCache:
         """In-place scatter of `(b_act, n_kv, 1, hd)` (or `s>=1`) at per-slot `positions`."""
         slot_idx = slot_ids if isinstance(slot_ids, mx.array) else mx.array(slot_ids, dtype=mx.int32)
         pos_idx = positions if isinstance(positions, mx.array) else mx.array(positions, dtype=mx.int32)
+        if self._shared_len > 0:
+            pos_idx = pos_idx - self._shared_len
         s_len = int(k_b_h_1_d.shape[2])
         if s_len == 1:
             self.k_buf[slot_idx, pos_idx] = k_b_h_1_d[:, :, 0, :].astype(mx.bfloat16)
@@ -584,9 +630,23 @@ class RollingKVCache:
         """Single-doc SDPA `(1, n_q, s, hd)` against `(1, n_kv, cur_len, hd)`."""
         sid = int(slot_id)
         clen = int(cur_len)
+        eff_mask: str | None = None if int(q_1_h_s_d.shape[2]) == 1 else "causal"
+        if self._shared_len > 0:
+            assert self._shared_k is not None and self._shared_v is not None
+            loc_len = max(0, clen - self._shared_len)
+            if loc_len == 0:
+                k_1 = self._shared_k[:, :, :clen, :]
+                v_1 = self._shared_v[:, :, :clen, :]
+            else:
+                k_loc = self.k_buf[sid : sid + 1, :loc_len, :, :].transpose(0, 2, 1, 3)
+                v_loc = self.v_buf[sid : sid + 1, :loc_len, :, :].transpose(0, 2, 1, 3)
+                k_1 = mx.concatenate([self._shared_k, k_loc], axis=2)
+                v_1 = mx.concatenate([self._shared_v, v_loc], axis=2)
+            return self._run_sdpa(
+                q_1_h_s_d, k_1, v_1, scale=scale, mask=eff_mask, use_apple10_force_fused=use_apple10_force_fused
+            )
         k_1 = self.k_buf[sid : sid + 1, :clen, :, :].transpose(0, 2, 1, 3)
         v_1 = self.v_buf[sid : sid + 1, :clen, :, :].transpose(0, 2, 1, 3)
-        eff_mask: str | None = None if int(q_1_h_s_d.shape[2]) == 1 else "causal"
         return self._run_sdpa(
             q_1_h_s_d,
             k_1,
@@ -607,9 +667,48 @@ class RollingKVCache:
         """Batched causal prefill SDPA `(b_act, n_q, s, hd)` against `(b_act, n_kv, cur_len, hd)`."""
         slot_idx = slot_ids if isinstance(slot_ids, mx.array) else mx.array(slot_ids, dtype=mx.int32)
         clen = int(cur_len)
+        eff_mask: str | None = None if int(q_b_h_s_d.shape[2]) == 1 else "causal"
+        if self._shared_len > 0:
+            assert self._shared_k is not None and self._shared_v is not None
+            loc_len = max(0, clen - self._shared_len)
+            b_act = int(q_b_h_s_d.shape[0])
+            if loc_len == 0:
+                o_pre, _ = _bf16_sdpa_with_lse(
+                    q_b_h_s_d,
+                    self._shared_k[:, :, :clen, :],
+                    self._shared_v[:, :, :clen, :],
+                    scale=scale,
+                    mask=eff_mask,
+                )
+                return o_pre
+            # Zero-copy 2-pass Hydragen LSE merge over 1x shared prefix + local suffix (with B*needed chunk guard)
+            if b_act > 1 and (not kv_dequant_eval_disabled()) and b_act * clen >= 8192:
+                row_bytes = max(1, 2 * self.n_kv * clen * self.head_dim * 2)
+                b_chunk = max(1, (32 * 1024 * 1024) // row_bytes)
+                outs: list[mx.array] = []
+                for b0 in range(0, b_act, b_chunk):
+                    b1 = min(b_act, b0 + b_chunk)
+                    sub_idx = slot_idx[b0:b1]
+                    k_b = mx.take(self.k_buf[:, :loc_len, :, :], sub_idx, axis=0).transpose(0, 2, 1, 3)
+                    v_b = mx.take(self.v_buf[:, :loc_len, :, :], sub_idx, axis=0).transpose(0, 2, 1, 3)
+                    o_pre, lse_pre = _bf16_sdpa_with_lse(
+                        q_b_h_s_d[b0:b1], self._shared_k, self._shared_v, scale=scale, mask=None
+                    )
+                    o_loc, lse_loc = _bf16_sdpa_with_lse(
+                        q_b_h_s_d[b0:b1], k_b, v_b, scale=scale, mask=eff_mask
+                    )
+                    out_ch = merge_attention_lse_log2(o_pre, lse_pre, o_loc, lse_loc, out_dtype=q_b_h_s_d.dtype)
+                    del k_b, v_b
+                    mx.eval(out_ch)  # guard: allow-eval
+                    outs.append(out_ch)
+                return mx.concatenate(outs, axis=0)
+            k_b = mx.take(self.k_buf[:, :loc_len, :, :], slot_idx, axis=0).transpose(0, 2, 1, 3)
+            v_b = mx.take(self.v_buf[:, :loc_len, :, :], slot_idx, axis=0).transpose(0, 2, 1, 3)
+            o_pre, lse_pre = _bf16_sdpa_with_lse(q_b_h_s_d, self._shared_k, self._shared_v, scale=scale, mask=None)
+            o_loc, lse_loc = _bf16_sdpa_with_lse(q_b_h_s_d, k_b, v_b, scale=scale, mask=eff_mask)
+            return merge_attention_lse_log2(o_pre, lse_pre, o_loc, lse_loc, out_dtype=q_b_h_s_d.dtype)
         k_b = mx.take(self.k_buf[:, :clen, :, :], slot_idx, axis=0).transpose(0, 2, 1, 3)
         v_b = mx.take(self.v_buf[:, :clen, :, :], slot_idx, axis=0).transpose(0, 2, 1, 3)
-        eff_mask: str | None = None if int(q_b_h_s_d.shape[2]) == 1 else "causal"
         return self._run_sdpa(
             q_b_h_s_d,
             k_b,
@@ -643,8 +742,27 @@ class RollingKVCache:
 
         if eff_max <= 0:
             return mx.zeros_like(q_b_h_1_d)
-        if eff_max > self.cap:
-            raise ValueError(f"max_valid={eff_max} exceeds Cap={self.cap}")
+        if eff_max > self.total_cap:
+            raise ValueError(f"max_valid={eff_max} exceeds total_cap={self.total_cap}")
+
+        if self._shared_len > 0:
+            assert self._shared_k is not None and self._shared_v is not None
+            loc_max = max(0, eff_max - self._shared_len)
+            o_pre, lse_pre = _bf16_sdpa_with_lse(q_b_h_1_d, self._shared_k, self._shared_v, scale=scale, mask=None)
+            if loc_max == 0:
+                return o_pre
+            loc_valid = mx.maximum(valid_arr - self._shared_len, 0)
+            k_b = mx.take(self.k_buf[:, :loc_max, :, :], slot_idx, axis=0).transpose(0, 2, 1, 3)
+            v_b = mx.take(self.v_buf[:, :loc_max, :, :], slot_idx, axis=0).transpose(0, 2, 1, 3)
+            s_q = int(q_b_h_1_d.shape[2])
+            k_pos = mx.arange(loc_max, dtype=mx.int32)[None, None, None, :]
+            if s_q == 1:
+                allow_loc = k_pos < loc_valid[:, None, None, None]
+            else:
+                q_pos = (loc_valid - s_q)[:, None, None, None] + mx.arange(s_q, dtype=mx.int32)[None, None, :, None]
+                allow_loc = (k_pos < loc_valid[:, None, None, None]) & (k_pos <= q_pos)
+            o_loc, lse_loc = _bf16_sdpa_with_lse(q_b_h_1_d, k_b, v_b, scale=scale, mask=allow_loc)
+            return merge_attention_lse_log2(o_pre, lse_pre, o_loc, lse_loc, out_dtype=q_b_h_1_d.dtype)
 
         n_q = int(q_b_h_1_d.shape[1])
         s_q_cur = int(q_b_h_1_d.shape[2])
@@ -900,6 +1018,7 @@ class RollingHybridCache:
         b_slots: int,
         cap: int,
         gdn_state_mode: str = "auto",
+        shared_prefix_cache: Sequence[DeltaSlotCache | GrowingKVCache] | None = None,
     ) -> None:
         self.model = model
         self.b_slots = int(b_slots)
@@ -909,6 +1028,14 @@ class RollingHybridCache:
             batch_size=self.b_slots,
             head_k_dim=int(model.cfg.linear_key_head_dim),
         )
+        shared_pfx_len = 0
+        if shared_prefix_cache is not None:
+            for entry in shared_prefix_cache:
+                if isinstance(entry, GrowingKVCache) and entry.offset > 0:
+                    shared_pfx_len = int(entry.offset)
+                    break
+        local_kv_cap = max(1, self.cap - shared_pfx_len) if shared_pfx_len > 0 else self.cap
+        self.shared_prefix_len: int = shared_pfx_len
         self.layer_caches: list[RollingDeltaSlotCache | RollingKVCache] = []
         for layer_idx, layer in enumerate(model.layers):
             if layer.is_linear:
@@ -926,9 +1053,29 @@ class RollingHybridCache:
                 )
             else:
                 sa = layer.self_attn
-                self.layer_caches.append(
-                    RollingKVCache(self.b_slots, self.cap, sa.num_kv_heads, sa.head_dim)
-                )
+                rk = RollingKVCache(self.b_slots, local_kv_cap, sa.num_kv_heads, sa.head_dim)
+                if shared_prefix_cache is not None and shared_pfx_len > 0:
+                    src = shared_prefix_cache[layer_idx]
+                    if isinstance(src, GrowingKVCache) and src.offset == shared_pfx_len:
+                        if src._qcache is not None:
+                            k_dq, v_dq = src._qcache.fetch_dequantized(out_dtype=mx.bfloat16)
+                            if bool(getattr(src, "use_quarot", False) or getattr(src._qcache, "use_quarot", False)):
+                                bank = get_hadamard_bank(int(k_dq.shape[-1]))
+                                k_dq = bank.transform(k_dq, inverse=True)
+                                v_dq = bank.transform(v_dq, inverse=True)
+                            rk.attach_shared_prefix(k_dq, v_dq)
+                        elif src._shared_prefix_bf16 is not None:
+                            kp, vp = src._shared_prefix_bf16
+                            if src._offset > 0 and src.keys is not None and src.values is not None:
+                                kp = mx.concatenate([kp, src.keys[:, :, : src._offset, :]], axis=2)
+                                vp = mx.concatenate([vp, src.values[:, :, : src._offset, :]], axis=2)
+                            rk.attach_shared_prefix(kp, vp)
+                        elif src.keys is not None and src.values is not None:
+                            rk.attach_shared_prefix(
+                                src.keys[:, :, :shared_pfx_len, :],
+                                src.values[:, :, :shared_pfx_len, :],
+                            )
+                self.layer_caches.append(rk)
 
         self.slot_pos: list[int] = [0] * self.b_slots
         self.slot_valid_len: list[int] = [0] * self.b_slots
@@ -980,6 +1127,9 @@ class RollingHybridCache:
                     raise TypeError(f"Expected GrowingKVCache, got {type(src)}")
                 off = int(src.offset)
                 restored_len = max(restored_len, off)
+                if off > 0 and dst.shared_prefix_len == off:
+                    # Zero-copy shared prefix already attached in 1x memory (`fs-8pru`) — skip per-slot KV copy!
+                    continue
                 if off > 0:
                     if src._qcache is not None:
                         k_dq, v_dq = src._qcache.fetch_dequantized(out_dtype=mx.bfloat16)
@@ -1416,6 +1566,7 @@ def run_qwen3_decode_rolling(
     prefill_chunk_size: int = 512,
     prefix_restore_fn: Callable[..., int] | None = None,
     admit_token_budget: int | None = 4096,
+    shared_prefix_cache: Sequence[DeltaSlotCache | GrowingKVCache] | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
     """Continuous-batching rolling slot decoder with length-sorted admission, FF folding, and exact prompt order."""
     n_docs = len(encoded_prompts)
@@ -1516,6 +1667,7 @@ def run_qwen3_decode_rolling(
         b_slots=eff_b_slots,
         cap=eff_cap,
         gdn_state_mode=gdn_state_mode,
+        shared_prefix_cache=shared_prefix_cache,
     )
 
     slot_doc: list[int] = [-1] * eff_b_slots

@@ -24,9 +24,12 @@ from fast_shared.cold_head import ColdLMHead, _TILE_ROWS as _COLD_LM_HEAD_TILE_R
 from fast_shared.kv_quant import (
     KVMode,
     QuantizedKVCache,
+    _bf16_sdpa_with_lse,
     get_hadamard_bank,
+    kv_dequant_eval_disabled,
     normalize_kv_mode,
 )
+from fast_shared._kv_decode_metal import merge_attention_lse_log2
 from fast_shared.kv_sketch import (
     ROPE_QWEN35_D256,
     RoPEProfile,
@@ -737,6 +740,7 @@ class GrowingKVCache:
         self.k_scales: mx.array | None = None
         self.v_scales: mx.array | None = None
         self._offset: int = 0
+        self._shared_prefix_bf16: tuple[mx.array, mx.array] | None = None
         self.kv_sketch_k: int | None = None if kv_sketch_k is None else int(kv_sketch_k)
         self.kv_sketch_min_len: int = int(kv_sketch_min_len)
         self.kv_sketch_n_sinks: int = int(kv_sketch_n_sinks)
@@ -762,8 +766,18 @@ class GrowingKVCache:
         )
 
     @property
+    def shared_prefix_len(self) -> int:
+        if self._qcache is not None:
+            return self._qcache.shared_prefix_len
+        if self._shared_prefix_bf16 is not None:
+            return int(self._shared_prefix_bf16[0].shape[2])
+        return 0
+
+    @property
     def offset(self) -> int:
-        return self._qcache.offset if self._qcache is not None else self._offset
+        if self._qcache is not None:
+            return self._qcache.offset
+        return self.shared_prefix_len + self._offset
 
     @offset.setter
     def offset(self, value: int) -> None:
@@ -774,9 +788,57 @@ class GrowingKVCache:
             else:
                 self._qcache.offset = val
         else:
-            self._offset = val
+            pre = self.shared_prefix_len
+            self._offset = max(0, val - pre)
         if self._sketch is not None and val < self._sketch.offset:
             self._sketch.rewind_to(val)
+
+    def attach_shared_prefix(self, prefix_cache: GrowingKVCache) -> None:
+        """Attach a `B=1` shared-prefix `GrowingKVCache` zero-copy (`1x` KV RAM across all `B` batch slots)."""
+        if self._qcache is not None:
+            if prefix_cache._qcache is None:
+                raise TypeError("Quantized GrowingKVCache requires a quantized prefix_cache")
+            self._qcache.attach_shared_prefix(prefix_cache._qcache)
+            return
+        if prefix_cache._qcache is not None:
+            raise TypeError("BF16 GrowingKVCache requires a BF16 prefix_cache")
+        if self._offset != 0:
+            raise ValueError(f"attach_shared_prefix requires an empty local cache (local offset={self._offset})")
+        pre_off = prefix_cache.offset
+        if pre_off <= 0:
+            self._shared_prefix_bf16 = None
+            return
+        if prefix_cache._shared_prefix_bf16 is not None:
+            kp, vp = prefix_cache._shared_prefix_bf16
+            if prefix_cache._offset > 0:
+                assert prefix_cache.keys is not None and prefix_cache.values is not None
+                kp = mx.concatenate([kp, prefix_cache.keys[:, :, : prefix_cache._offset, :]], axis=2)
+                vp = mx.concatenate([vp, prefix_cache.values[:, :, : prefix_cache._offset, :]], axis=2)
+        else:
+            assert prefix_cache.keys is not None and prefix_cache.values is not None
+            kp = prefix_cache.keys[:, :, :pre_off, :]
+            vp = prefix_cache.values[:, :, :pre_off, :]
+        if int(kp.shape[0]) != 1:
+            raise ValueError(f"Shared prefix must have batch size 1, got {kp.shape[0]}")
+        self._shared_prefix_bf16 = (kp, vp)
+
+    def detach_shared_prefix(self) -> None:
+        """Detach any attached zero-copy shared prefix."""
+        if self._qcache is not None:
+            self._qcache.detach_shared_prefix()
+        else:
+            self._shared_prefix_bf16 = None
+
+    def shared_prefix_nbytes(self) -> int:
+        if self._qcache is not None:
+            return (
+                self._qcache._shared_prefix.active_nbytes()
+                if self._qcache._shared_prefix is not None
+                else 0
+            )
+        if self._shared_prefix_bf16 is not None:
+            return int(self._shared_prefix_bf16[0].nbytes + self._shared_prefix_bf16[1].nbytes)
+        return 0
 
     def _ensure_capacity(self, b: int, h_kv: int, needed: int, d: int, dtype: mx.Dtype) -> int:
         prev = self._offset
@@ -946,7 +1008,16 @@ class GrowingKVCache:
         if self._qcache is not None:
             return self._qcache.fetch_dequantized(out_dtype=k.dtype)
         assert self.keys is not None and self.values is not None
-        return self.keys[:, :, :needed, :], self.values[:, :, :needed, :]
+        k_loc = self.keys[:, :, :needed, :]
+        v_loc = self.values[:, :, :needed, :]
+        if self._shared_prefix_bf16 is not None:
+            kp, vp = self._shared_prefix_bf16
+            b = int(k_loc.shape[0])
+            if b > 1:
+                kp = mx.broadcast_to(kp, (b, int(kp.shape[1]), int(kp.shape[2]), int(kp.shape[3])))
+                vp = mx.broadcast_to(vp, (b, int(vp.shape[1]), int(vp.shape[2]), int(vp.shape[3])))
+            return mx.concatenate([kp, k_loc], axis=2), mx.concatenate([vp, v_loc], axis=2)
+        return k_loc, v_loc
 
     def attend(
         self,
@@ -960,6 +1031,7 @@ class GrowingKVCache:
         allow_kv_sketch: bool = True,
         q_sketch: mx.array | None = None,
         k_sketch: mx.array | None = None,
+        valid_lengths: mx.array | Sequence[int] | None = None,
     ) -> mx.array:
         """Write `(k, v)` and execute `fused_quantized_sdpa` (`q8`/`q4_quarot`), quantized 4D gather, or `BF16` Flash SDPA."""
         s_len = int(q.shape[2])
@@ -1037,6 +1109,7 @@ class GrowingKVCache:
                 scale=scale,
                 mask=mask,
                 use_apple10_force_fused=use_apple10_force_fused,
+                valid_lengths=valid_lengths,
             )
         q_cal = (
             q
@@ -1048,6 +1121,77 @@ class GrowingKVCache:
             )
             else None
         )
+        if self._shared_prefix_bf16 is not None:
+            needed_loc = self._write_bf16(k, v, q_prefill=q_cal)
+            assert self.keys is not None and self.values is not None
+            kp, vp = self._shared_prefix_bf16
+            pre_len = int(kp.shape[2])
+            b, _, _, d = map(int, q.shape)
+            h_kv = int(k.shape[1])
+            needed_tot = pre_len + needed_loc
+            k_loc = self.keys[:, :, :needed_loc, :]
+            v_loc = self.values[:, :, :needed_loc, :]
+            eff_mask_sp: str | mx.array | None = None if (s_len == 1 and mask == "causal") else mask
+            if s_len <= 8:
+                if isinstance(eff_mask_sp, mx.array):
+                    mask_pre: str | mx.array | None = eff_mask_sp[..., :pre_len]
+                    mask_loc: str | mx.array | None = eff_mask_sp[..., pre_len : pre_len + needed_loc]
+                else:
+                    mask_pre = None
+                    mask_loc = eff_mask_sp
+                o_pre, lse_pre = _bf16_sdpa_with_lse(q, kp, vp, scale=scale, mask=mask_pre)
+                o_loc, lse_loc = _bf16_sdpa_with_lse(q, k_loc, v_loc, scale=scale, mask=mask_loc)
+                return merge_attention_lse_log2(o_pre, lse_pre, o_loc, lse_loc, out_dtype=q.dtype)
+            # Prefill (`s_len > 8`): enforce `B * needed >= 8192` / 32 MiB batch-chunking guard (`fs-iw0g`)
+            elem_bytes = 4 if q.dtype == mx.float32 else 2
+            mat_nbytes = 2 * b * h_kv * needed_tot * d * elem_bytes
+            should_chunk = (
+                b > 1
+                and (not kv_dequant_eval_disabled())
+                and (b * needed_tot >= 8192 or mat_nbytes > 32 * 1024 * 1024)
+            )
+            force_fused_d256 = use_apple10_force_fused and d == 256
+            if should_chunk:
+                row_bytes = max(1, 2 * h_kv * needed_tot * d * elem_bytes)
+                b_chunk = max(1, (32 * 1024 * 1024) // row_bytes)
+                out_chunks: list[mx.array] = []
+                for b0 in range(0, b, b_chunk):
+                    b1 = min(b, b0 + b_chunk)
+                    bc = b1 - b0
+                    kp_b = mx.broadcast_to(kp, (bc, h_kv, pre_len, d)) if bc > 1 else kp
+                    vp_b = mx.broadcast_to(vp, (bc, h_kv, pre_len, d)) if bc > 1 else vp
+                    k_ch = mx.concatenate([kp_b, k_loc[b0:b1]], axis=2)
+                    v_ch = mx.concatenate([vp_b, v_loc[b0:b1]], axis=2)
+                    mask_ch: str | mx.array | None = (
+                        eff_mask_sp[b0:b1]
+                        if (
+                            isinstance(eff_mask_sp, mx.array)
+                            and eff_mask_sp.ndim >= 1
+                            and int(eff_mask_sp.shape[0]) == b
+                        )
+                        else eff_mask_sp
+                    )
+                    if force_fused_d256:
+                        out_ch = mx.fast.scaled_dot_product_attention(
+                            q[b0:b1], k_ch, v_ch, scale=scale, mask=mask_ch, force_fused=True
+                        )
+                    else:
+                        out_ch = mx.fast.scaled_dot_product_attention(
+                            q[b0:b1], k_ch, v_ch, scale=scale, mask=mask_ch
+                        )
+                    del k_ch, v_ch
+                    mx.eval(out_ch)  # guard: allow-eval
+                    out_chunks.append(out_ch)
+                return mx.concatenate(out_chunks, axis=0)
+            kp_b = mx.broadcast_to(kp, (b, h_kv, pre_len, d)) if b > 1 else kp
+            vp_b = mx.broadcast_to(vp, (b, h_kv, pre_len, d)) if b > 1 else vp
+            k_all_sp = mx.concatenate([kp_b, k_loc], axis=2)
+            v_all_sp = mx.concatenate([vp_b, v_loc], axis=2)
+            if force_fused_d256:
+                return mx.fast.scaled_dot_product_attention(
+                    q, k_all_sp, v_all_sp, scale=scale, mask=eff_mask_sp, force_fused=True
+                )
+            return mx.fast.scaled_dot_product_attention(q, k_all_sp, v_all_sp, scale=scale, mask=eff_mask_sp)
         k_all, v_all = self.update_and_fetch(k, v, q_prefill=q_cal)
         if (
             allow_kv_sketch
@@ -1089,13 +1233,14 @@ class GrowingKVCache:
     def sketch_nbytes(self) -> int:
         return self._sketch.active_nbytes() if self._sketch is not None else 0
 
-    def active_nbytes(self) -> int:
+    def active_nbytes(self, *, include_shared_prefix: bool = False) -> int:
         if self._qcache is not None:
-            return self._qcache.active_nbytes()
+            return self._qcache.active_nbytes(include_shared_prefix=include_shared_prefix)
+        total = self.shared_prefix_nbytes() if include_shared_prefix else 0
         if self.keys is None or self._offset <= 0:
-            return 0
+            return total
         off = self._offset
-        return int(self.keys[:, :, :off, :].nbytes + self.values[:, :, :off, :].nbytes)  # type: ignore[index]
+        return total + int(self.keys[:, :, :off, :].nbytes + self.values[:, :, :off, :].nbytes)  # type: ignore[index]
 
     def rewind_to(self, new_offset: int) -> None:
         if self._qcache is not None:
@@ -1103,9 +1248,13 @@ class GrowingKVCache:
             if self._sketch is not None and int(new_offset) < self._sketch.offset:
                 self._sketch.rewind_to(int(new_offset))
             return
-        if new_offset < 0 or new_offset > self._offset:
-            raise ValueError(f"Invalid rewind offset {new_offset} for current offset {self._offset}")
-        self._offset = int(new_offset)
+        pre = self.shared_prefix_len
+        cur = pre + self._offset
+        if new_offset < pre or new_offset > cur:
+            raise ValueError(
+                f"Invalid rewind offset {new_offset} for current offset {cur} (shared_prefix_len={pre})"
+            )
+        self._offset = int(new_offset) - pre
         if self._sketch is not None and new_offset < self._sketch.offset:
             self._sketch.rewind_to(new_offset)
 
@@ -1175,9 +1324,19 @@ def snapshot_hybrid_cache(
                     saved.append(("kv_q", entry.kv_mode, off, kw, ks, kb, vw, vs, vb))
                 else:
                     saved.append(("kv", 0, None, None))
-            elif off > 0 and entry.keys is not None:
-                ks = mx.contiguous(entry.keys[:, :, :off, :])
-                vs = mx.contiguous(entry.values[:, :, :off, :])  # type: ignore[index]
+            elif off > 0 and (entry.keys is not None or entry._shared_prefix_bf16 is not None):
+                if entry._shared_prefix_bf16 is not None:
+                    kp, vp = entry._shared_prefix_bf16
+                    if entry._offset > 0 and entry.keys is not None and entry.values is not None:
+                        ks = mx.contiguous(mx.concatenate([kp, entry.keys[:, :, : entry._offset, :]], axis=2))
+                        vs = mx.contiguous(mx.concatenate([vp, entry.values[:, :, : entry._offset, :]], axis=2))
+                    else:
+                        ks = mx.contiguous(kp)
+                        vs = mx.contiguous(vp)
+                else:
+                    assert entry.keys is not None and entry.values is not None
+                    ks = mx.contiguous(entry.keys[:, :, :off, :])
+                    vs = mx.contiguous(entry.values[:, :, :off, :])
                 mx.eval(ks, vs)
                 saved.append(("kv", off, ks, vs))
             else:
@@ -1290,9 +1449,29 @@ def restore_hybrid_cache(
                 kv_bf16_window=(target_mode == "q4_quarot" and eff_sketch_k is None),
             )
             if off > 0:
-                if kv._qcache is not None:
-                    kv._qcache.append_window_payloads([pl], repeat_batch=b)
-                    if kv.kv_sketch_k is not None and b == 1:
+                if b > 1:
+                    # Zero-copy 1x shared prefix across all B batch slots (`fs-8pru` / `fs-k7w2`)
+                    pre_kv = GrowingKVCache(
+                        step=max(1, int(off)),
+                        kv_i8=kv_i8,
+                        kv_bf16_window=(target_mode == "q4_quarot"),
+                    )
+                    if pre_kv._qcache is not None:
+                        pre_kv._qcache.append_window_payloads([pl], repeat_batch=1)
+                    else:
+                        _, src_bits, src_gs, _, _, _, src_quarot = QuantizedKVCache._parse_window_signature_bytes(pl[1])
+                        for seg in pl[2]:
+                            if seg[0] == b"bf16":
+                                pre_kv.append_cached_bf16(seg[1], seg[2], src_quarot=src_quarot)
+                            elif seg[0] == b"quant":
+                                _, kw, ks, kb, vw, vs, vb = seg
+                                k_dq = mx.dequantize(kw, ks, kb, group_size=src_gs, bits=src_bits, dtype=mx.bfloat16)
+                                v_dq = mx.dequantize(vw, vs, vb, group_size=src_gs, bits=src_bits, dtype=mx.bfloat16)
+                                pre_kv.append_cached_bf16(k_dq, v_dq, src_quarot=src_quarot)
+                    kv.attach_shared_prefix(pre_kv)
+                elif kv._qcache is not None:
+                    kv._qcache.append_window_payloads([pl], repeat_batch=1)
+                    if kv.kv_sketch_k is not None:
                         k_dq, _ = kv._qcache.fetch_dequantized(out_dtype=mx.bfloat16)
                         k_sk = (
                             get_hadamard_bank(int(k_dq.shape[-1])).transform(k_dq, inverse=True)
@@ -1304,16 +1483,12 @@ def restore_hybrid_cache(
                     _, src_bits, src_gs, _, _, _, src_quarot = QuantizedKVCache._parse_window_signature_bytes(pl[1])
                     for seg in pl[2]:
                         if seg[0] == b"bf16":
-                            k_s = mx.repeat(seg[1], b, axis=0) if b > 1 else seg[1]
-                            v_s = mx.repeat(seg[2], b, axis=0) if b > 1 else seg[2]
-                            kv.append_cached_bf16(k_s, v_s, src_quarot=src_quarot)
+                            kv.append_cached_bf16(seg[1], seg[2], src_quarot=src_quarot)
                         elif seg[0] == b"quant":
                             _, kw, ks, kb, vw, vs, vb = seg
                             k_dq = mx.dequantize(kw, ks, kb, group_size=src_gs, bits=src_bits, dtype=mx.bfloat16)
                             v_dq = mx.dequantize(vw, vs, vb, group_size=src_gs, bits=src_bits, dtype=mx.bfloat16)
-                            kb_bf = mx.repeat(k_dq, b, axis=0) if b > 1 else k_dq
-                            vb_bf = mx.repeat(v_dq, b, axis=0) if b > 1 else v_dq
-                            kv.append_cached_bf16(kb_bf, vb_bf, src_quarot=src_quarot)
+                            kv.append_cached_bf16(k_dq, v_dq, src_quarot=src_quarot)
             restored.append(kv)
         elif kind == "kv_q":
             _, src_mode, off, kw, ks, kb, vw, vs, vb = item
@@ -1327,15 +1502,23 @@ def restore_hybrid_cache(
                 kv_sketch_profile=kv_sketch_profile,
             )
             if off > 0:
-                if kv._qcache is not None and kv.kv_mode == src_mode:
-                    kw_b = mx.repeat(kw, b, axis=0) if b > 1 else kw
-                    ks_b = mx.repeat(ks, b, axis=0) if b > 1 else ks
-                    kb_b = mx.repeat(kb, b, axis=0) if b > 1 else kb
-                    vw_b = mx.repeat(vw, b, axis=0) if b > 1 else vw
-                    vs_b = mx.repeat(vs, b, axis=0) if b > 1 else vs
-                    vb_b = mx.repeat(vb, b, axis=0) if b > 1 else vb
-                    kv._qcache.append_cached_quantized(kw_b, ks_b, kb_b, vw_b, vs_b, vb_b)
-                    if kv.kv_sketch_k is not None and b == 1:
+                if b > 1:
+                    pre_kv = GrowingKVCache(
+                        step=max(1, int(off)),
+                        kv_i8=kv_i8,
+                        kv_bf16_window=(kv._qcache.has_bf16_window if kv._qcache is not None else False),
+                    )
+                    if pre_kv._qcache is not None and pre_kv.kv_mode == src_mode:
+                        pre_kv._qcache.append_cached_quantized(kw, ks, kb, vw, vs, vb)
+                    else:
+                        src_bits = 4 if src_mode == "q4_quarot" else 8
+                        k_dq = mx.dequantize(kw, ks, kb, group_size=64, bits=src_bits, dtype=mx.bfloat16)
+                        v_dq = mx.dequantize(vw, vs, vb, group_size=64, bits=src_bits, dtype=mx.bfloat16)
+                        pre_kv.append_cached_bf16(k_dq, v_dq, src_quarot=(src_mode == "q4_quarot"))
+                    kv.attach_shared_prefix(pre_kv)
+                elif kv._qcache is not None and kv.kv_mode == src_mode:
+                    kv._qcache.append_cached_quantized(kw, ks, kb, vw, vs, vb)
+                    if kv.kv_sketch_k is not None:
                         src_bits = 4 if src_mode == "q4_quarot" else 8
                         k_sk = mx.dequantize(kw, ks, kb, group_size=64, bits=src_bits, dtype=mx.bfloat16)
                         if src_mode == "q4_quarot":
@@ -1345,9 +1528,7 @@ def restore_hybrid_cache(
                     src_bits = 4 if src_mode == "q4_quarot" else 8
                     k_dq = mx.dequantize(kw, ks, kb, group_size=64, bits=src_bits, dtype=mx.bfloat16)
                     v_dq = mx.dequantize(vw, vs, vb, group_size=64, bits=src_bits, dtype=mx.bfloat16)
-                    kb_bf = mx.repeat(k_dq, b, axis=0) if b > 1 else k_dq
-                    vb_bf = mx.repeat(v_dq, b, axis=0) if b > 1 else v_dq
-                    kv.append_cached_bf16(kb_bf, vb_bf, src_quarot=(src_mode == "q4_quarot"))
+                    kv.append_cached_bf16(k_dq, v_dq, src_quarot=(src_mode == "q4_quarot"))
             restored.append(kv)
         elif kind == "kv":
             _, off, ks, vs = item
@@ -1361,9 +1542,19 @@ def restore_hybrid_cache(
                 kv_sketch_profile=kv_sketch_profile,
             )
             if ks is not None and vs is not None and off > 0:
-                kb = mx.repeat(ks, b, axis=0) if b > 1 else ks
-                vb = mx.repeat(vs, b, axis=0) if b > 1 else vs
-                kv.append_cached_bf16(kb, vb, src_quarot=False)
+                if b > 1:
+                    if kv._qcache is not None:
+                        pre_kv = GrowingKVCache(
+                            step=max(1, int(off)),
+                            kv_i8=kv_i8,
+                            kv_bf16_window=kv._qcache.has_bf16_window,
+                        )
+                        pre_kv.append_cached_bf16(ks, vs, src_quarot=False)
+                        kv.attach_shared_prefix(pre_kv)
+                    else:
+                        kv._shared_prefix_bf16 = (ks, vs)
+                else:
+                    kv.append_cached_bf16(ks, vs, src_quarot=False)
             restored.append(kv)
         else:
             raise ValueError(f"Unknown snapshot kind {kind!r}")
@@ -2051,6 +2242,7 @@ class FullAttentionLayer(nn.Module):
         attn_mask: str | mx.array = "causal",
         rope_trig: tuple[mx.array, mx.array] | None = None,
         rope_offset_delta: int = 0,
+        valid_lengths: mx.array | None = None,
     ) -> mx.array:
         b_sz, s_len, _ = x.shape
         parts = self.qkvg_group(x)
@@ -2101,6 +2293,7 @@ class FullAttentionLayer(nn.Module):
                 allow_kv_sketch=(rope_trig is None and int(rope_offset_delta) == 0),
                 q_sketch=q_sketch_raw,
                 k_sketch=k_sketch_raw,
+                valid_lengths=valid_lengths,
             )
             if use_quarot:
                 # CRITICAL ALGEBRAIC INVARIANT: invert V FWHT-64 BEFORE elementwise `fused_sigmoid_attn_gate`!
@@ -2224,6 +2417,7 @@ class Qwen3DecoderBlock(nn.Module):
                 attn_mask=attn_mask,
                 rope_trig=rope_trig,
                 rope_offset_delta=rope_offset_delta,
+                valid_lengths=valid_lengths,
             )
         return h + self.mlp(self.post_attention_layernorm(h))
 
