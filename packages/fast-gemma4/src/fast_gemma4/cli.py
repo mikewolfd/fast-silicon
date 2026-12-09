@@ -68,6 +68,8 @@ def _make_engine(args: argparse.Namespace) -> FastGemma4Engine:
         lm_head_mode=getattr(args, "lm_head_mode", "q4"),
         mlp_dtype=getattr(args, "mlp_dtype", "auto"),
         kv_i8=_resolve_cli_kv_i8(args),
+        kv_sketch_k=(int(args.kv_sketch_k) if getattr(args, "kv_sketch_k", 0) else None),
+        kv_sketch_min_seq_len=getattr(args, "kv_sketch_min_len", None),
         mtp_drafter=mtp_ref,
         warmup=not getattr(args, "no_warmup", False),
         warmup_ane=bool(getattr(args, "mode", "auto") == "hetero"),
@@ -320,6 +322,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         lm_head_mode=getattr(args, "lm_head_mode", "q4"),
         mlp_dtype=getattr(args, "mlp_dtype", "auto"),
         kv_i8=_resolve_cli_kv_i8(args),
+        kv_sketch_k=(int(args.kv_sketch_k) if getattr(args, "kv_sketch_k", 0) else None),
+        kv_sketch_min_seq_len=getattr(args, "kv_sketch_min_len", None),
         allow_english_vocab_prune=bool(getattr(args, "allow_english_vocab_prune", False)),
         warmup=True,
         warmup_ane=False,
@@ -392,6 +396,8 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         lm_head_mode=getattr(args, "lm_head_mode", "q4"),
         mlp_dtype=getattr(args, "mlp_dtype", "auto"),
         kv_i8=_resolve_cli_kv_i8(args),
+        kv_sketch_k=(int(args.kv_sketch_k) if getattr(args, "kv_sketch_k", 0) else None),
+        kv_sketch_min_seq_len=getattr(args, "kv_sketch_min_len", None),
         allow_english_vocab_prune=bool(getattr(args, "allow_english_vocab_prune", False)),
         warmup=True,
         warmup_ane=(not args.skip_ane),
@@ -506,6 +512,18 @@ def _add_model_args(subparser: argparse.ArgumentParser) -> None:
     kv_grp.add_argument("--kv-i8", dest="kv_i8", action="store_true", help="Force INT8 rolling KV cache compression")
     kv_grp.add_argument("--no-kv-i8", dest="no_kv_i8", action="store_true", help="Disable INT8 rolling KV cache compression")
     subparser.set_defaults(kv_i8="auto")
+    subparser.add_argument(
+        "--kv-sketch-k",
+        type=int,
+        default=0,
+        help="Opt-in Gemma-4 D=512 SketchKVCacheD512 global-layer shortlist budget (>=512; 0=off)",
+    )
+    subparser.add_argument(
+        "--kv-sketch-min-len",
+        type=int,
+        default=None,
+        help="Optional minimum sequence length before SketchKVCacheD512 shortlisting activates",
+    )
     subparser.add_argument("--lm-head-mode", choices=("q4", "bf16_mpp"), default="q4")
     subparser.add_argument("--mlp-dtype", choices=("auto", "bfloat16", "quantized"), default="auto")
     subparser.add_argument(

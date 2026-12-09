@@ -1,9 +1,12 @@
 """Qwen Sparse Attention with pooled index keys and fixed-capacity KV slots."""
 
+from __future__ import annotations
+
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 import math
+from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -260,6 +263,9 @@ class BatchQSAKVCache:
         indexer_mode: IndexerMode32B = "bf16",
         indexer_jensen_beta: float | None = None,
         index_tail_ring: int | None = 32,
+        bf16_window: bool | None = None,
+        n_sinks: int = 8,
+        n_hot: int = 32,
     ):
         if min(b_slots, cap, n_kv_heads, head_dim, index_head_dim, compress_ratio) <= 0:
             raise ValueError("cache dimensions must be positive")
@@ -303,6 +309,14 @@ class BatchQSAKVCache:
         )
         self.kv_bits: int = 16 if kv_mode == "bf16" else (4 if kv_mode == "q4_quarot" else 8)
         self.use_quarot: bool = kv_mode == "q4_quarot"
+        self.has_bf16_window: bool = (
+            (kv_mode == "q4_quarot") if bf16_window is None else bool(bf16_window and kv_mode != "bf16")
+        )
+        self.n_sinks: int = int(n_sinks) if self.has_bf16_window else 0
+        self.n_hot: int = int(n_hot) if self.has_bf16_window else 0
+        if self.n_sinks < 0 or self.n_hot < 0:
+            raise ValueError(f"Invalid QSA bf16_window config: n_sinks={self.n_sinks}, n_hot={self.n_hot}")
+        self._shared_prefix: QSASnapshot | None = None
         self.indexer_mode: IndexerMode32B = indexer_mode
         self.indexer_jensen_beta: float | None = indexer_jensen_beta
         self.index_tail_ring: int | None = index_tail_ring
@@ -320,6 +334,26 @@ class BatchQSAKVCache:
         shape = (b_slots, cap, n_kv_heads)
         self.k_buf = self._kv_bank(shape)
         self.v_buf = self._kv_bank(shape)
+        self.k_sink_bf16: mx.array | None = (
+            mx.zeros((b_slots, self.n_sinks, n_kv_heads, head_dim), dtype=dtype)
+            if (self.has_bf16_window and self.n_sinks > 0)
+            else None
+        )
+        self.v_sink_bf16: mx.array | None = (
+            mx.zeros((b_slots, self.n_sinks, n_kv_heads, head_dim), dtype=dtype)
+            if (self.has_bf16_window and self.n_sinks > 0)
+            else None
+        )
+        self.k_hot_bf16: mx.array | None = (
+            mx.zeros((b_slots, self.n_hot, n_kv_heads, head_dim), dtype=dtype)
+            if (self.has_bf16_window and self.n_hot > 0)
+            else None
+        )
+        self.v_hot_bf16: mx.array | None = (
+            mx.zeros((b_slots, self.n_hot, n_kv_heads, head_dim), dtype=dtype)
+            if (self.has_bf16_window and self.n_hot > 0)
+            else None
+        )
         idx_cap = int(index_tail_ring) if self._use_index_ring and index_tail_ring is not None else cap
         self.index_keys = mx.zeros((b_slots, idx_cap, index_head_dim), dtype=dtype)
         _can_32b_drop = (
@@ -476,6 +510,151 @@ class BatchQSAKVCache:
         else:
             bank[idx] = value
 
+    def _write_bf16_window(
+        self,
+        slots: Sequence[int],
+        starts: Sequence[int],
+        eff_lengths: Sequence[int],
+        keys: mx.array,
+        values: mx.array,
+    ) -> None:
+        """Keep exact BF16 attention sinks [0..n_sinks) and rolling hot ring [end-n_hot..end) (`fs-gadf`, `fs-hnqq`)."""
+        if not self.has_bf16_window:
+            return
+        k_bf = keys.astype(self.dtype)
+        v_bf = values.astype(self.dtype)
+        for r, (s, start, val) in enumerate(zip(slots, starts, eff_lengths)):
+            if val <= 0:
+                continue
+            pad = self.left_padding[s]
+            if self.k_sink_bf16 is not None and self.v_sink_bf16 is not None and self.n_sinks > 0:
+                sink_hi = pad + self.n_sinks
+                if start < sink_hi:
+                    end_sink = min(start + val, sink_hi)
+                    n_copy = end_sink - start
+                    dst_a = max(0, start - pad)
+                    src_a = max(0, pad - start)
+                    if dst_a < self.n_sinks and src_a < val:
+                        take = min(n_copy, self.n_sinks - dst_a, val - src_a)
+                        if take > 0:
+                            self.k_sink_bf16[s, dst_a : dst_a + take] = k_bf[r, src_a : src_a + take]
+                            self.v_sink_bf16[s, dst_a : dst_a + take] = v_bf[r, src_a : src_a + take]
+            if self.k_hot_bf16 is not None and self.v_hot_bf16 is not None and self.n_hot > 0:
+                keep = min(val, self.n_hot)
+                src_a = val - keep
+                pos_end = start + val
+                dst_cols = mx.remainder(mx.arange(pos_end - keep, pos_end, dtype=mx.int32), self.n_hot)
+                self.k_hot_bf16[s, dst_cols] = k_bf[r, src_a:val]
+                self.v_hot_bf16[s, dst_cols] = v_bf[r, src_a:val]
+
+    def apply_bf16_window_override(
+        self,
+        kv_bf16: mx.array,
+        slots: Sequence[int],
+        *,
+        is_value: bool = False,
+        end: int | None = None,
+    ) -> mx.array:
+        """Overlay exact BF16 sinks and hot tail onto dequantized `[B, T, H_kv, D]` KV tensors (`fs-gadf`)."""
+        if not self.has_bf16_window:
+            return kv_bf16
+        sink_bank = self.v_sink_bf16 if is_value else self.k_sink_bf16
+        hot_bank = self.v_hot_bf16 if is_value else self.k_hot_bf16
+        out = kv_bf16
+        t_len = int(out.shape[1]) if end is None else min(int(out.shape[1]), int(end))
+        for r, s in enumerate(slots):
+            pad = self.left_padding[s]
+            off = min(self.offsets[s], t_len)
+            if off <= pad:
+                continue
+            if sink_bank is not None and self.n_sinks > 0:
+                n_sk = min(self.n_sinks, off - pad)
+                if n_sk > 0:
+                    out[r, pad : pad + n_sk] = sink_bank[s, :n_sk]
+            if hot_bank is not None and self.n_hot > 0:
+                n_ht = min(self.n_hot, off - pad)
+                if n_ht > 0:
+                    h_start = off - n_ht
+                    src_cols = mx.remainder(mx.arange(h_start, off, dtype=mx.int32), self.n_hot)
+                    out[r, h_start:off] = hot_bank[s, src_cols]
+        return out
+
+    @property
+    def shared_prefix_len(self) -> int:
+        """Token count of attached zero-copy `[1, L_sys, ...]` shared prefix (`0` if detached)."""
+        sp = getattr(self, "_shared_prefix", None)
+        return 0 if sp is None else int(sp.positions.shape[1])
+
+    def attach_shared_prefix(self, snapshot: QSASnapshot) -> None:
+        """Attach a read-only `[1, L_sys, ...]` QSASnapshot shared zero-copy across all `b_slots` (`fs-gadf`)."""
+        if not isinstance(snapshot, QSASnapshot):
+            raise TypeError("snapshot must be a QSASnapshot")
+        if (
+            snapshot.kv_mode != self.kv_mode
+            or snapshot.group_size != self.group_size
+            or snapshot.compress_ratio != self.compress_ratio
+        ):
+            raise ValueError("Shared prefix snapshot format does not match target BatchQSAKVCache")
+        self._shared_prefix = snapshot
+
+    def detach_shared_prefix(self) -> None:
+        """Detach any attached zero-copy shared prefix."""
+        self._shared_prefix = None
+
+    def shared_prefix_kv_broadcast(
+        self,
+        slots: Sequence[int],
+        *,
+        is_value: bool = False,
+    ) -> Any:
+        """Return zero-copy `[len(slots), L_sys, ...]` broadcast view of the shared prefix K or V bank."""
+        sp = self._shared_prefix
+        if sp is None:
+            return None
+        b_out = len(slots)
+        src = sp.v if is_value else sp.k
+        return _map_bank(src, lambda arr: mx.broadcast_to(arr, (b_out, *arr.shape[1:])))
+
+    def shared_prefix_pooled_broadcast(self, slots: Sequence[int]) -> mx.array | None:
+        """Return zero-copy `[len(slots), comp_sys, index_head_dim]` broadcast view of shared prefix pooled keys."""
+        sp = self._shared_prefix
+        if sp is None or int(sp.pooled_keys.shape[1]) == 0:
+            return None
+        return mx.broadcast_to(sp.pooled_keys, (len(slots), *sp.pooled_keys.shape[1:]))
+
+    def dequantize_slot_kv(
+        self,
+        slots: Sequence[int],
+        end: int,
+        *,
+        include_shared_prefix: bool = True,
+    ) -> tuple[mx.array, mx.array]:
+        """Dequantize `[len(slots), L, H_kv, D]` K/V applying QuaRot inverse, Sink/Hot BF16 window, and shared prefix."""
+        slots_t = tuple(slots)
+
+        def _deq(bank: Any) -> mx.array:
+            if not isinstance(bank, tuple):
+                return bank
+            w, s, b = bank
+            out = mx.dequantize(w, s, b, group_size=self.group_size, bits=self.kv_bits).astype(self.dtype)
+            if self.use_quarot:
+                out = get_hadamard_bank(self.head_dim).transform(out, inverse=True).astype(self.dtype)
+            return out
+
+        k_sel = _map_bank(self.k_buf, lambda bank: self._select_rows(bank, slots_t, end))
+        v_sel = _map_bank(self.v_buf, lambda bank: self._select_rows(bank, slots_t, end))
+        k_suf = _deq(k_sel)
+        v_suf = _deq(v_sel)
+        if self.has_bf16_window:
+            k_suf = self.apply_bf16_window_override(k_suf, slots_t, is_value=False, end=end)
+            v_suf = self.apply_bf16_window_override(v_suf, slots_t, is_value=True, end=end)
+        if include_shared_prefix and self._shared_prefix is not None and self.shared_prefix_len > 0:
+            k_pre = _deq(self.shared_prefix_kv_broadcast(slots_t, is_value=False))
+            v_pre = _deq(self.shared_prefix_kv_broadcast(slots_t, is_value=True))
+            k_suf = mx.concatenate([k_pre, k_suf], axis=1)
+            v_suf = mx.concatenate([v_pre, v_suf], axis=1)
+        return k_suf, v_suf
+
     def append(
         self,
         keys,
@@ -561,6 +740,8 @@ class BatchQSAKVCache:
                 if not self._use_index_ring:
                     self.index_keys[s, sl] = index_keys[r, :val].astype(self.dtype)
                 self._positions[s, sl] = position_ids[r, :val]
+        if self.has_bf16_window:
+            self._write_bf16_window(slots, starts, eff_lengths, keys, values)
 
         ratio = self.compress_ratio
         if self._use_index_ring and self.index_tail_ring is not None:
@@ -919,6 +1100,8 @@ class BatchQSAKVCache:
         rot_pos = pos + int(self.rope_offset_delta)
         self._write_kv(self.k_buf, (0, slice(pos, pos + 1)), keys[0])
         self._write_kv(self.v_buf, (0, slice(pos, pos + 1)), values[0])
+        if self.has_bf16_window:
+            self._write_bf16_window((0,), (pos,), (1,), keys, values)
         if self._use_index_ring and self.index_tail_ring is not None:
             ring = self.index_tail_ring
             rpos = pos % ring
@@ -1417,17 +1600,27 @@ class Qwen4SparseAttention(nn.Module):
         b, _, t, _ = q.shape
         qsa_mask = _boolean_and_external(selection.build_mask(), mask)
 
-        def dense(bank):
-            selected = (
-                bank
-                if cache is None
-                else cache._select_rows(bank, slots, selection.key_len)
+        if cache is not None and getattr(cache, "has_bf16_window", False) and isinstance(k, tuple):
+            k_bf, v_bf = cache.dequantize_slot_kv(slots, selection.key_len, include_shared_prefix=False)
+            output = self._sdpa(
+                q,
+                k_bf.transpose(0, 2, 1, 3),
+                v_bf.transpose(0, 2, 1, 3),
+                qsa_mask,
+                None,
             )
-            return selected.transpose(0, 2, 1, 3)
+        else:
+            def dense(bank):
+                selected = (
+                    bank
+                    if cache is None
+                    else cache._select_rows(bank, slots, selection.key_len)
+                )
+                return selected.transpose(0, 2, 1, 3)
 
-        output = self._sdpa(
-            q, _map_bank(k, dense), _map_bank(v, dense), qsa_mask, cache
-        )
+            output = self._sdpa(
+                q, _map_bank(k, dense), _map_bank(v, dense), qsa_mask, cache
+            )
         if mask is not None or padded:
             valid = qsa_mask if qsa_mask.dtype == mx.bool_ else qsa_mask > -mx.inf
             output = mx.where(mx.any(valid, axis=-1, keepdims=True), output, 0)

@@ -479,7 +479,7 @@ class GrowingKVCache:
         kv_sketch_n_sinks: int = 16,
         kv_sketch_n_local: int = 128,
         kv_sketch_profile: RoPEProfile = ROPE_QWEN35_D256,
-        kv_bf16_window: bool = False,
+        kv_bf16_window: bool | None = None,
     ) -> None:
         self.step: int = int(step)
         self.kv_mode: KVMode = normalize_kv_mode(kv_i8)
@@ -499,7 +499,9 @@ class GrowingKVCache:
         if self.kv_sketch_k is not None:
             if self.kv_sketch_k <= self.kv_sketch_n_sinks + self.kv_sketch_n_local:
                 raise ValueError("kv_sketch_k must exceed kv_sketch_n_sinks + kv_sketch_n_local")
-        use_window = bool(kv_bf16_window) and self.kv_sketch_k is None
+        # Default Sink8+Hot32 BF16 window ON for q4_quarot when kv_sketch_k is inactive (`fs-gadf`, `fs-hnqq`)
+        eff_bf16_win = self.use_quarot if kv_bf16_window is None else bool(kv_bf16_window)
+        use_window = eff_bf16_win and self.kv_sketch_k is None
         self._qcache: QuantizedKVCache | None = (
             QuantizedKVCache(
                 step=self.step,

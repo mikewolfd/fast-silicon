@@ -380,6 +380,8 @@ class FastGemma4Engine:
         mlp_dtype: str = "auto",
         use_mpp: bool = True,
         kv_i8: bool | str = "auto",
+        kv_sketch_k: int | None = None,
+        kv_sketch_min_seq_len: int | None = None,
         ple_mmap: bool | str = "auto",
         vec4_reduce: bool = True,
         mpp_m32_cutoff: int = 96,
@@ -411,6 +413,12 @@ class FastGemma4Engine:
 
         self.profile = profile
         self._kv_i8_requested: bool | str = kv_i8
+        self.kv_sketch_k: int | None = None if kv_sketch_k is None or int(kv_sketch_k) <= 0 else int(kv_sketch_k)
+        self.kv_sketch_min_seq_len: int | None = (
+            None if kv_sketch_min_seq_len is None else int(kv_sketch_min_seq_len)
+        )
+        if self.kv_sketch_k is not None and self.kv_sketch_k < 512:
+            raise ValueError(f"kv_sketch_k must be >= 512 for Gemma-4 D=512 global layers, got {self.kv_sketch_k}")
         self._ple_mmap_requested: bool | str = ple_mmap
         self._host_ram_gib = _host_ram_gib()
         self._is_low_ram = 0.0 < self._host_ram_gib < 32.0
@@ -2919,6 +2927,8 @@ class FastGemma4Engine:
                             doc_cap_full=cap_full,
                             swa_ring_cap=mtp_swa_cap,
                             kv_i8=eff_kv_i8,
+                            kv_sketch_k=getattr(self, "kv_sketch_k", None),
+                            kv_sketch_min_seq_len=getattr(self, "kv_sketch_min_seq_len", None),
                         )
                         tp0 = time.perf_counter()
                         x_or_lg0, am0, next_offs = self.model.prefill_slots_lazy_lg(
@@ -3017,6 +3027,9 @@ class FastGemma4Engine:
                 if collect_telemetry or collect_valid_lse:
                     roll_extra_kw["collect_telemetry"] = bool(collect_telemetry)
                     roll_extra_kw["collect_valid_lse"] = bool(collect_valid_lse)
+                if getattr(self, "kv_sketch_k", None) is not None:
+                    roll_extra_kw["kv_sketch_k"] = getattr(self, "kv_sketch_k", None)
+                    roll_extra_kw["kv_sketch_min_seq_len"] = getattr(self, "kv_sketch_min_seq_len", None)
                 roll_res = run_decode_rolling(
                     self.model,
                     self.tokenizer.stop_token_ids,

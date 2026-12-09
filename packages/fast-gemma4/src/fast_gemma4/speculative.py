@@ -1111,6 +1111,8 @@ def run_decode_rolling(
     max_ff_drain: int = 8,
     tail_ff_max_b: int = 24,  # Case-2 tail forced-token drain; 0 = off (why: comment at the Case-2 gate)
     kv_i8: bool | None = None,
+    kv_sketch_k: int | None = None,
+    kv_sketch_min_seq_len: int | None = None,
     doc_cap_full: int = 0,
     per_doc_grammars: Sequence[Any] | None = None,
     use_ane_ring: bool | str = False,
@@ -1258,6 +1260,10 @@ def run_decode_rolling(
     }
     if int(max_ff_drain) > 16:
         slot_cache_kwargs["drain_slack"] = int(max_ff_drain)
+    if kv_sketch_k is not None:
+        slot_cache_kwargs["kv_sketch_k"] = int(kv_sketch_k)
+        if kv_sketch_min_seq_len is not None:
+            slot_cache_kwargs["kv_sketch_min_seq_len"] = int(kv_sketch_min_seq_len)
     cache = model.make_slot_cache(prefix_kv, **slot_cache_kwargs)
 
     active_ane_ring = _resolve_or_build_ane_ring(

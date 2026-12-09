@@ -25,6 +25,12 @@ def _add_common_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--allow-download", action="store_true", help="Allow pulling missing snapshot from Hugging Face")
     p.add_argument("--no-warmup", action="store_true")
     p.add_argument(
+        "--kv-i8",
+        default="auto",
+        choices=("auto", "bf16", "q8", "q4_quarot", "on", "off"),
+        help="KV cache precision mode (auto, bf16, q8, q4_quarot, on, off; default: auto)",
+    )
+    p.add_argument(
         "--kv-sketch-k",
         type=int,
         default=0,
@@ -40,7 +46,11 @@ def _add_common_model_args(p: argparse.ArgumentParser) -> None:
 
 def _make_engine(args: argparse.Namespace) -> FastQwen3Engine:
     vocab_out = int(args.vocab_out) if getattr(args, "vocab_out", 0) and int(args.vocab_out) > 0 else None
-    extra_kw: dict[str, object] = {}
+    kv_i8_raw = str(getattr(args, "kv_i8", "auto") or "auto").strip().lower()
+    kv_i8_val: bool | str = (
+        True if kv_i8_raw == "on" else (False if kv_i8_raw == "off" else kv_i8_raw)
+    )
+    extra_kw: dict[str, object] = {"kv_i8": kv_i8_val}
     kv_sketch_k = int(getattr(args, "kv_sketch_k", 0) or 0)
     if kv_sketch_k > 0:
         extra_kw["kv_sketch_k"] = kv_sketch_k

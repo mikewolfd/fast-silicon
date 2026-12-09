@@ -30,6 +30,7 @@ import numpy as np
 
 from fast_shared.grammar import (
     compute_loop_breaker_penalties,
+    detect_catastrophic_token_loop,
     normalize_json_schema,
     safe_argmax_1d,
     sample_unconstrained,
@@ -947,17 +948,7 @@ class FastGptOssEngine:
             if isinstance(raw_stops, frozenset)
             else (frozenset(raw_stops) if raw_stops is not None else frozenset())
         )
-        tok_decode = getattr(tok, "decode", None) if tok is not None else None
-        decode_fn: Callable[[Sequence[int]], str] | None = None
-        if callable(tok_decode):
-            def _decode_seq(seq: Sequence[int]) -> str:
-                ids = list(seq)
-                try:
-                    return str(tok_decode(ids, skip_special_tokens=True))
-                except TypeError:
-                    return str(tok_decode(ids))
-
-            decode_fn = _decode_seq
+        decode_fn = self._get_loop_decode_fn()
         penalties = compute_loop_breaker_penalties(
             recent_ids,
             window=_REPEAT_4GRAM_WINDOW,
@@ -1280,6 +1271,36 @@ class FastGptOssEngine:
             return by_doc(doc_idx)
         return doc_grammar.new_matcher()
 
+    def _get_loop_decode_fn(self) -> Callable[[Sequence[int]], str] | None:
+        """Return a cached decode callback for loop-breaker / catastrophic-loop checks (`fs-88os`)."""
+        cached = getattr(self, "_cached_loop_decode_fn", None)
+        if cached is not None:
+            return cached
+        tok = getattr(self, "tokenizer", None)
+        tok_decode = getattr(tok, "decode", None) if tok is not None else None
+        if not callable(tok_decode):
+            return None
+
+        def _decode_seq(seq: Sequence[int]) -> str:
+            ids = list(seq)
+            try:
+                return str(tok_decode(ids, skip_special_tokens=True))
+            except TypeError:
+                return str(tok_decode(ids))
+
+        self._cached_loop_decode_fn = _decode_seq
+        return _decode_seq
+
+    def _is_catastrophic_loop(self, seq: Sequence[int]) -> bool:
+        """Detect catastrophic token repetition with structural/numeric exemptions (`fs-88os`)."""
+        return (
+            detect_catastrophic_token_loop(
+                seq,
+                decode_fn=self._get_loop_decode_fn(),
+            )
+            is not None
+        )
+
     def _run_b1_single(
         self,
         prompt_ids: list[int],
@@ -1465,6 +1486,9 @@ class FastGptOssEngine:
                     if should_stop:
                         finished_p2 = True
                         break
+                    if self._is_catastrophic_loop(out_ids):
+                        loop_aborted_p2 = True
+                        break
                     if len(out_ids) >= max_tokens:
                         break
                     lg_2d = self.model.forward_b1(mx.array([[tok_orig]], dtype=mx.int32), c1, last_only=True)[0]
@@ -1486,6 +1510,7 @@ class FastGptOssEngine:
                 "decode_sec": t_dec,
                 "steps": steps + steps_p2,
                 "finished": finished_p2,
+                "loop_aborted": bool(locals().get("loop_aborted_p2", False)),
                 "ff_lm_head_skipped_steps": 0,
                 "top128_fast_hits": samp_stats["top128_fast_hits"],
                 "full_vocab_logit_copies": samp_stats["full_vocab_logit_copies"],
@@ -1504,6 +1529,7 @@ class FastGptOssEngine:
             t_pp = time.perf_counter() - t0
             t_dec0 = time.perf_counter()
             ff_ref = [ff_skipped]
+            loop_abort_ref = [False]
             out_ids, mask_hits, fallbacks, steps = self._finish_b1_grammar_loop(
                 c1,
                 eval_pack,
@@ -1518,6 +1544,7 @@ class FastGptOssEngine:
                 fallbacks=fallbacks,
                 ff_skipped_ref=ff_ref,
                 stats_counters=samp_stats,
+                loop_aborted_ref=loop_abort_ref,
             )
             t_dec = time.perf_counter() - t_dec0
             del c1
@@ -1531,6 +1558,7 @@ class FastGptOssEngine:
                 "decode_sec": t_dec,
                 "steps": steps,
                 "finished": bool(matcher.is_stopped()),
+                "loop_aborted": bool(loop_abort_ref[0]),
                 "ff_lm_head_skipped_steps": 0,
                 "top128_fast_hits": samp_stats["top128_fast_hits"],
                 "full_vocab_logit_copies": samp_stats["full_vocab_logit_copies"],
@@ -1545,6 +1573,7 @@ class FastGptOssEngine:
 
         out_ids = []
         finished = False
+        loop_aborted = False
         in_final = bool(started_in_final)
         cur_max_tokens = int(max_tokens)
         reserve_triggered = False
@@ -1566,6 +1595,9 @@ class FastGptOssEngine:
             in_final, should_stop = self._advance_channel_and_check_stop(tok_orig, out_ids, in_final)
             if should_stop:
                 finished = True
+                break
+            if self._is_catastrophic_loop(out_ids):
+                loop_aborted = True
                 break
             if len(out_ids) >= cur_max_tokens:
                 break
@@ -1599,7 +1631,8 @@ class FastGptOssEngine:
             "out_ids": out_ids,
             "ana_ids": ana_ids,
             "two_phase_final": reserve_triggered,
-            "hit_length": bool((not finished) and (len(out_ids) >= cur_max_tokens)),
+            "hit_length": bool((not finished) and (not loop_aborted) and (len(out_ids) >= cur_max_tokens)),
+            "loop_aborted": loop_aborted,
             "prefix_hit": b1_prefix_hit,
             "prefix_reused": int(prefix_len),
             "ff_skipped": 0,
@@ -1630,6 +1663,7 @@ class FastGptOssEngine:
         fallbacks: int,
         ff_skipped_ref: list[int],
         stats_counters: dict[str, int] | None = None,
+        loop_aborted_ref: list[bool] | None = None,
     ) -> tuple[list[int], int, int, int]:
         import mlx.core as mx
 
@@ -1655,6 +1689,10 @@ class FastGptOssEngine:
                 break
             out_ids.append(tok_orig)
             if tok_orig in stop_ids or matcher.is_stopped() or len(out_ids) >= max_tokens:
+                break
+            if self._is_catastrophic_loop(out_ids):
+                if loop_aborted_ref is not None:
+                    loop_aborted_ref[0] = True
                 break
 
             ff = matcher.compute_ff_tokens() or []
@@ -1731,6 +1769,7 @@ class FastGptOssEngine:
         slot_max_tokens = [int(max_tokens)] * b_sz
         slot_two_phase_final = [two_phase_budgeted] * b_sz
         slot_hit_length = [False] * b_sz
+        slot_loop_aborted = [False] * b_sz
         wave_reserve_fired = False
 
         steps = 0
@@ -1979,6 +2018,9 @@ class FastGptOssEngine:
                     if tok in stop_ids or matchers[orig_i].is_stopped() or len(out_ids[orig_i]) >= max_tokens:
                         finished_flags[orig_i] = bool(tok in stop_ids or matchers[orig_i].is_stopped())
                         continue
+                    if self._is_catastrophic_loop(out_ids[orig_i]):
+                        slot_loop_aborted[orig_i] = True
+                        continue
                     ff = matchers[orig_i].compute_ff_tokens() or []
                     if ff:
                         matchers[orig_i].consume_tokens(ff)
@@ -2010,6 +2052,9 @@ class FastGptOssEngine:
                     in_final_slots[orig_i] = in_fin
                     if should_stop:
                         finished_flags[orig_i] = True
+                        continue
+                    if self._is_catastrophic_loop(out_ids[orig_i]):
+                        slot_loop_aborted[orig_i] = True
                         continue
                     if len(out_ids[orig_i]) >= slot_max_tokens[orig_i]:
                         slot_hit_length[orig_i] = True
@@ -2096,6 +2141,10 @@ class FastGptOssEngine:
                         slot_hit_length[orig_i] = (not should_stop) and (len(out_ids[orig_i]) >= slot_max_tokens[orig_i])
                         keep_orig = []
                         break
+                    if self._is_catastrophic_loop(out_ids[orig_i]):
+                        slot_loop_aborted[orig_i] = True
+                        keep_orig = []
+                        break
                     lg1_2d = None
                     pack_1 = None  # type: ignore[assignment]
                     next_toks = [tok]
@@ -2180,6 +2229,10 @@ class FastGptOssEngine:
                         finished_flags[orig_i] = bool(tok in stop_ids or matchers[orig_i].is_stopped())
                         keep_orig = []
                         break
+                    if self._is_catastrophic_loop(out_ids[orig_i]):
+                        slot_loop_aborted[orig_i] = True
+                        keep_orig = []
+                        break
                     ff = matchers[orig_i].compute_ff_tokens() or []
                     if ff:
                         matchers[orig_i].consume_tokens(ff)
@@ -2204,6 +2257,10 @@ class FastGptOssEngine:
                     if should_stop or len(out_ids[orig_i]) >= slot_max_tokens[orig_i]:
                         finished_flags[orig_i] = should_stop
                         slot_hit_length[orig_i] = (not should_stop) and (len(out_ids[orig_i]) >= slot_max_tokens[orig_i])
+                        keep_orig = []
+                        break
+                    if self._is_catastrophic_loop(out_ids[orig_i]):
+                        slot_loop_aborted[orig_i] = True
                         keep_orig = []
                         break
                 lg1_2d = None
@@ -2276,6 +2333,7 @@ class FastGptOssEngine:
             "two_phase_final": any(slot_two_phase_final),
             "two_phase_final_slots": slot_two_phase_final,
             "hit_length_slots": slot_hit_length,
+            "loop_aborted_slots": slot_loop_aborted,
             "ff_skipped": ff_skipped,
             "mask_hits": mask_hits,
             "finished": finished_flags,
@@ -2436,6 +2494,7 @@ class FastGptOssEngine:
             all_out_in_final: list[bool] = [bool(started_in_final)] * n_docs
             all_finished: list[bool] = [False] * n_docs
             all_hit_length: list[bool] = [False] * n_docs
+            all_loop_aborted: list[bool] = [False] * n_docs
             tot_ff = 0
             tot_mask_hits = 0
             tot_pre_sec = 0.0
@@ -2489,6 +2548,7 @@ class FastGptOssEngine:
                         all_out_in_final[idx] = True
                     all_finished[idx] = bool(res_1["finished"])
                     all_hit_length[idx] = bool(res_1.get("hit_length", False))
+                    all_loop_aborted[idx] = bool(res_1.get("loop_aborted", False))
                     if n_docs == 1:
                         lcp_val = max(lcp_val, int(res_1.get("prefix_reused", 0)))
                     tot_ff += int(res_1["ff_skipped"])
@@ -2533,6 +2593,7 @@ class FastGptOssEngine:
                             all_out_in_final[orig_0] = True
                         all_finished[orig_0] = bool(res_1["finished"])
                         all_hit_length[orig_0] = bool(res_1.get("hit_length", False))
+                        all_loop_aborted[orig_0] = bool(res_1.get("loop_aborted", False))
                         lcp_val = max(lcp_val, int(res_1.get("prefix_reused", 0)))
                         tot_ff += int(res_1["ff_skipped"])
                         tot_mask_hits += int(res_1["mask_hits"])
@@ -2562,6 +2623,7 @@ class FastGptOssEngine:
                         w_tp_fin = bool(w_res.get("two_phase_final", False))
                         w_tp_fin_slots = w_res.get("two_phase_final_slots")
                         w_hit_len_slots = w_res.get("hit_length_slots")
+                        w_loop_ab_slots = w_res.get("loop_aborted_slots")
                         for loc_i, orig_i in enumerate(wave_orig):
                             all_out_ids[orig_i] = w_res["out_ids"][loc_i]
                             if w_ana is not None and loc_i < len(w_ana):
@@ -2573,6 +2635,8 @@ class FastGptOssEngine:
                             all_finished[orig_i] = bool(w_res["finished"][loc_i])
                             if w_hit_len_slots is not None and loc_i < len(w_hit_len_slots):
                                 all_hit_length[orig_i] = bool(w_hit_len_slots[loc_i])
+                            if w_loop_ab_slots is not None and loc_i < len(w_loop_ab_slots):
+                                all_loop_aborted[orig_i] = bool(w_loop_ab_slots[loc_i])
                             tot_ff += int(w_res["ff_skipped"][loc_i])
                             tot_mask_hits += int(w_res["mask_hits"][loc_i])
                         lcp_val = max(lcp_val, int(w_res["lcp"]))
@@ -2642,8 +2706,14 @@ class FastGptOssEngine:
                 else:
                     valid_schema_cnt += 1
 
-                finish_reason = "stop" if (all_finished[idx] or (doc_g is not None and is_schema)) else (
-                    "length" if (all_hit_length[idx] or len(gen_ids) >= max_tokens) else "stop"
+                finish_reason = (
+                    "loop_abort"
+                    if all_loop_aborted[idx]
+                    else (
+                        "stop"
+                        if (all_finished[idx] or (doc_g is not None and is_schema))
+                        else ("length" if (all_hit_length[idx] or len(gen_ids) >= max_tokens) else "stop")
+                    )
                 )
                 items.append(
                     GenerationItem(
@@ -2678,6 +2748,7 @@ class FastGptOssEngine:
                 "top128_fast_hits": tot_top128_fast_hits,
                 "full_vocab_logit_copies": tot_full_vocab_logit_copies,
                 "unmasked_full_vocab_logit_copies": tot_unmasked_full_copies,
+                "loop_aborted_docs": int(sum(all_loop_aborted)),
                 "mask_hits": tot_mask_hits,
                 "prefix_sec": tot_prefix_sec,
                 "prefill_sec": tot_pre_sec,

@@ -821,7 +821,7 @@ class QuantizedKVCache:
         group_size: int = 64,
         use_quarot: bool = False,
         max_fused_q_len: int = 8,
-        bf16_window: bool = False,
+        bf16_window: bool | str = False,
         n_sinks: int | None = None,
         n_hot: int | None = None,
         page_size: int | None = None,
@@ -833,7 +833,12 @@ class QuantizedKVCache:
             raise ValueError(f"QuantizedKVCache bits must be 4 or 8, got {bits}")
         if group_size not in (32, 64, 128):
             raise ValueError(f"QuantizedKVCache group_size must be 32, 64, or 128, got {group_size}")
-        if bf16_window:
+        eff_bf16_window = (
+            bool(bits == 4 and use_quarot)
+            if (isinstance(bf16_window, str) and bf16_window.strip().lower() == "auto")
+            else bool(bf16_window)
+        )
+        if eff_bf16_window:
             eff_sinks = DEFAULT_QUAROT_N_SINKS if n_sinks is None else int(n_sinks)
             eff_hot = DEFAULT_QUAROT_N_HOT if n_hot is None else int(n_hot)
             eff_page = DEFAULT_QUAROT_PAGE_SIZE if page_size is None else int(page_size)
