@@ -17,6 +17,7 @@ from fast_shared.qwen35_vision import (
     FastQwen35VisionModel,
     build_qwen_vision_inputs,
     compute_mrope_positions,
+    rotate_image_cw,
 )
 
 QWEN4_VISION_START_ID: int = 248053
@@ -346,6 +347,9 @@ def should_escalate_ocr_result(
     strictly opt-in (`word_disagree_threshold=None`) because Tier-1 AppleVision garbles hard
     photocopies/math where OvisOCR3 succeeds (Weak-Judge Paradox: `15.0%` clean FPR on `N=68`).
     """
+    finish_reason = str(getattr(ocr_result, "finish_reason", "") or "").strip().lower()
+    if finish_reason in ("length", "loop"):
+        return True, f"finish_reason={finish_reason}"
     meta = getattr(ocr_result, "metadata", None) or {}
     conf = meta.get("logprob_confidence") if isinstance(meta, Mapping) else None
     if not isinstance(conf, Mapping):
@@ -457,9 +461,15 @@ def escalate_flagged_ocr_pages(
     eff_batch = max(1, int(batch_size))
     with engine_factory(model_dir, load_vision=True, **eff_kwargs) as q4_eng:
         flagged_imgs: list[Image.Image] = []
+        flagged_rots: list[int] = []
         for idx, _ in flagged:
             src = images[idx]
-            flagged_imgs.append(src if isinstance(src, Image.Image) else Image.open(src).convert("RGB"))
+            pil_img = src if isinstance(src, Image.Image) else Image.open(src).convert("RGB")
+            rot_cw = int(getattr(merged[idx], "rotation_applied_cw", 0) or 0) % 360
+            if rot_cw in (90, 180, 270):
+                pil_img = rotate_image_cw(pil_img, rot_cw)
+            flagged_imgs.append(pil_img)
+            flagged_rots.append(rot_cw)
 
         batch_fn = getattr(q4_eng, "ocr_images_batch", None)
         use_batched = len(flagged) > 1 and eff_batch > 1 and callable(batch_fn)
@@ -493,13 +503,14 @@ def escalate_flagged_ocr_pages(
                 for pil_img in flagged_imgs
             ]
 
-        for (idx, reason), gen in zip(flagged, gens):
+        for (idx, reason), rot_cw, gen in zip(flagged, flagged_rots, gens):
             orig = merged[idx]
             new_meta = dict(getattr(orig, "metadata", None) or {})
             new_meta["qwen4_vlm_escalation"] = {
                 "escalated": True,
                 "batched": bool(use_batched),
                 "reason": reason,
+                "rotation_applied_cw": int(rot_cw),
                 "model": getattr(q4_eng, "model_name", "fast-qwen4"),
                 "prompt_tokens": int(getattr(gen, "prompt_tokens", 0)),
                 "completion_tokens": int(getattr(gen, "completion_tokens", 0)),
@@ -507,14 +518,29 @@ def escalate_flagged_ocr_pages(
                 "mtp_stats": getattr(q4_eng, "last_mtp_stats", None),
             }
             if hasattr(orig, "__dataclass_fields__"):
-                merged[idx] = replace(
-                    orig,
-                    text=gen.text,
-                    raw_text=gen.text,
-                    backend_used=f"qwen4_vlm:{getattr(q4_eng, 'model_name', 'fast-qwen4')}",
-                    finish_reason=getattr(gen, "finish_reason", "stop"),
-                    metadata=new_meta,
-                )
+                replace_kw: dict[str, Any] = {
+                    "text": gen.text,
+                    "raw_text": gen.text,
+                    "backend_used": f"qwen4_vlm:{getattr(q4_eng, 'model_name', 'fast-qwen4')}",
+                    "finish_reason": getattr(gen, "finish_reason", "stop"),
+                    "metadata": new_meta,
+                }
+                if "markdown_validation" in orig.__dataclass_fields__:
+                    out_fmt = getattr(orig, "output_format", "markdown")
+                    if out_fmt == "markdown":
+                        tmode = getattr(orig, "table_mode", "hybrid")
+                        try:
+                            from fast_ocr.markdown_struct import validate_markdown
+
+                            replace_kw["markdown_validation"] = validate_markdown(
+                                gen.text,
+                                allow_html_tables=(tmode in ("html", "hybrid")),
+                            )
+                        except ImportError:
+                            pass
+                    else:
+                        replace_kw["markdown_validation"] = None
+                merged[idx] = replace(orig, **replace_kw)
             else:
                 merged[idx] = gen
 

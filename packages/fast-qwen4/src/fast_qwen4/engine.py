@@ -1,7 +1,7 @@
 """Single-request text, chat, batched rolling, and streaming generation for Qwen4."""
 
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -580,6 +580,21 @@ class FastQwen4Engine:
     def __exit__(self, *_):
         self.close()
 
+    @contextmanager
+    def _proud_batch_scope(
+        self,
+        *,
+        enable_thinking: bool = False,
+        use_proud_adapter: bool = True,
+    ) -> Iterator[int]:
+        """Activate reversible batch-scoped PROUD bypass strictly when non-thinking (`fs-bdfx`)."""
+        pr_rt = getattr(self, "proud_runtime", None)
+        if pr_rt is None or not bool(use_proud_adapter) or bool(enable_thinking):
+            yield 0
+            return
+        with pr_rt.batch_scope(enabled=True) as n_wrapped:
+            yield n_wrapped
+
     def close(self):
         with self._lock:
             if not self._closed:
@@ -709,6 +724,7 @@ class FastQwen4Engine:
         strip_fences: bool = False,
         enable_thinking: bool = False,
         prompt_first: bool = False,
+        use_proud_adapter: bool = True,
     ) -> GenerationItem:
         """Run multimodal M-RoPE VLM generation on one image with native Lightning MTP when eligible."""
         if (
@@ -734,7 +750,10 @@ class FastQwen4Engine:
         if pil_img.mode != "RGB":
             pil_img = pil_img.convert("RGB")
 
-        with self._lock:
+        with self._lock, self._proud_batch_scope(
+            enable_thinking=bool(enable_thinking),
+            use_proud_adapter=bool(use_proud_adapter),
+        ):
             if self._closed or self.model is None:
                 raise RuntimeError("Qwen4 engine is closed")
             self.last_mtp_stats = None
@@ -1462,6 +1481,8 @@ class FastQwen4Engine:
         collect_telemetry=False,
         loop_abort=True,
         speculative=None,
+        enable_thinking=False,
+        use_proud_adapter=True,
     ):
         """Generate from raw text or original token IDs. Chat applies the chat template."""
         if (
@@ -1472,7 +1493,10 @@ class FastQwen4Engine:
         ):
             raise ValueError("Invalid generation limits or sampling parameters")
         speculative = _normalize_speculative(speculative)
-        with self._lock:
+        with self._lock, self._proud_batch_scope(
+            enable_thinking=bool(enable_thinking),
+            use_proud_adapter=bool(use_proud_adapter),
+        ):
             if self._closed:
                 raise RuntimeError("Qwen4 engine is closed")
             self.last_mtp_stats = None
@@ -1888,6 +1912,7 @@ class FastQwen4Engine:
         collect_telemetry=False,
         loop_abort=True,
         speculative=None,
+        use_proud_adapter=True,
     ):
         eff_enable, effort, eff_think_budget, eff_ans_max = resolve_thinking_controls(
             enable_thinking=enable_thinking,
@@ -1919,7 +1944,10 @@ class FastQwen4Engine:
         )
         if eff_enable:
             assert eff_think_budget is not None
-            with self._lock:
+            with self._lock, self._proud_batch_scope(
+                enable_thinking=True,
+                use_proud_adapter=bool(use_proud_adapter),
+            ):
                 if self._closed:
                     raise RuntimeError("Qwen4 engine is closed")
                 return self._run_two_pass_chat_single(
@@ -1948,6 +1976,8 @@ class FastQwen4Engine:
             collect_telemetry=collect_telemetry,
             loop_abort=loop_abort,
             speculative=speculative,
+            enable_thinking=False,
+            use_proud_adapter=bool(use_proud_adapter),
         )
         if json_schema is None:
             _apply_assistant_parsing(
@@ -2055,6 +2085,7 @@ class FastQwen4Engine:
         loop_abort: bool = True,
         mode: str | None = None,
         compact: bool | None = None,
+        use_proud_adapter: bool = True,
     ):
         """Generate a batch of text prompts or chat message lists via the rolling scheduler."""
         from .rolling import (
@@ -2118,7 +2149,10 @@ class FastQwen4Engine:
                 },
             )
 
-        with self._lock:
+        with self._lock, self._proud_batch_scope(
+            enable_thinking=bool(eff_enable),
+            use_proud_adapter=bool(use_proud_adapter),
+        ):
             if self._closed:
                 raise RuntimeError("Qwen4 engine is closed")
 
@@ -2227,6 +2261,7 @@ class FastQwen4Engine:
         loop_abort: bool = True,
         mode: str | None = None,
         compact: bool | None = None,
+        use_proud_adapter: bool = True,
     ) -> Iterator[dict[str, Any]]:
         """Stream incremental reasoning, content, and buffered tool-call deltas."""
         if mode is not None and str(mode).strip().lower() not in ("auto", "gpu"):
@@ -2252,7 +2287,10 @@ class FastQwen4Engine:
         if tools and json_schema is not None:
             raise ValueError("Cannot combine `tools` with `json_schema`")
 
-        with self._lock:
+        with self._lock, self._proud_batch_scope(
+            enable_thinking=bool(eff_enable),
+            use_proud_adapter=bool(use_proud_adapter),
+        ):
             if self._closed:
                 raise RuntimeError("Qwen4 engine is closed")
 

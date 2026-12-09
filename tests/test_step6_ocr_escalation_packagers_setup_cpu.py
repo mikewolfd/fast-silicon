@@ -213,3 +213,413 @@ def test_setup_all_registers_qwen4_and_ovisocr3_x4v_and_clis_expose_step6_flags(
 
     g4_gen = g4_p().parse_args(["generate", "2+2?", "--self-consistency-samples", "4"])
     assert g4_gen.self_consistency_samples == 4
+
+
+def test_bug7_qwen4_escalation_default_threshold_parity_and_grammar_confidence_collection_cpu() -> None:
+    """Verify BUG-7: unified 2.5 min_window_margin default across pipeline/CLI/vision + collect_logprob_confidence=True."""
+    from fast_ocr.cli import _build_ocr_from_args, build_parser as ocr_p
+    from fast_ocr.pipeline import (
+        DEFAULT_CONFIDENCE_ESCALATE_MIN_WINDOW_MARGIN,
+        AutoOCRPipeline,
+        FastOCR,
+    )
+    from fast_ocr.types import OCRResult
+    from fast_qwen4.vision import DEFAULT_OCR_MIN_WINDOW_MARGIN_THRESHOLD
+
+    assert DEFAULT_OCR_MIN_WINDOW_MARGIN_THRESHOLD == pytest.approx(2.5)
+    assert DEFAULT_CONFIDENCE_ESCALATE_MIN_WINDOW_MARGIN == pytest.approx(2.5)
+    assert AutoOCRPipeline().qwen4_min_window_margin_threshold == pytest.approx(2.5)
+
+    parsed_run = ocr_p().parse_args(["run", "doc.png", "--escalate-qwen4"])
+    assert parsed_run.qwen4_min_window_margin == pytest.approx(2.5)
+    built = _build_ocr_from_args(parsed_run)
+    assert built.qwen4_min_window_margin_threshold == pytest.approx(2.5)
+
+    # Grammar batch path MUST pass collect_logprob_confidence=True when escalate_qwen4=True (even with confidence_escalate_dpi=None!)
+    seen_batch_kw: list[dict[str, Any]] = []
+    seen_qwen4: list[int] = []
+
+    class _FakeOvisGrammar:
+        def ocr_images(self, sources: Any, **kw: Any) -> list[OCRResult]:
+            seen_batch_kw.append(dict(kw))
+            return [
+                OCRResult(
+                    text="localized blurry output",
+                    raw_text="localized blurry output",
+                    backend_used="ovis",
+                    output_format="markdown",
+                    table_mode="hybrid",
+                    page_index=0,
+                    # min_window_margin=2.25 lies in (2.0, 2.5) -> proves unified 2.5 default triggers escalation!
+                    metadata={
+                        "logprob_confidence": {
+                            "n_tokens": 200,
+                            "low_conf_frac": 0.02,
+                            "mean_margin": 9.5,
+                            "min_window_margin": 2.25,
+                        }
+                    },
+                )
+            ]
+
+        def close(self) -> None:
+            pass
+
+    class _FakeQ4:
+        model_name = "Qwen4-35B-A3B-fake"
+        last_mtp_stats = None
+
+        def __init__(self, _model_dir: Any, *, load_vision: bool = False, **_kw: Any) -> None:
+            assert load_vision is True
+
+        def __enter__(self) -> _FakeQ4:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            pass
+
+        def ocr_image(self, _img: Any, **_kw: Any) -> Any:
+            seen_qwen4.append(1)
+            return SimpleNamespace(text="Recovered 2.5 threshold", prompt_tokens=80, completion_tokens=12, finish_reason="stop")
+
+    ocr = FastOCR(
+        backend="ovis",
+        strict_markdown_grammar=True,
+        confidence_escalate_dpi=None,
+        escalate_qwen4=True,
+        ovis_engine=_FakeOvisGrammar(),
+        qwen4_engine_factory=_FakeQ4,
+    )
+    outs = ocr.ocr_images([Image.new("RGB", (64, 64), "white")])
+    assert seen_batch_kw and seen_batch_kw[0].get("collect_logprob_confidence") is True
+    assert seen_qwen4 == [1]
+    assert outs[0].text == "Recovered 2.5 threshold"
+    assert outs[0].backend_used.startswith("qwen4_vlm:")
+
+
+def test_bug7_qwen4_escalation_pdf_auto_adaptive_triage_and_ocr_image_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify BUG-7: _maybe_escalate_qwen4_pages fires on ocr_pdf(auto+adaptive), ocr_pdf(triage_dpi=72), and ocr_image(ovis & auto)."""
+    from fast_ocr.pipeline import FastOCR
+    from fast_ocr.types import OCRResult, PageAnalysis
+
+    def _make_vision_res(page_idx: int, *, needs_vlm: bool, text: str) -> OCRResult:
+        return OCRResult(
+            text=text,
+            raw_text=text,
+            backend_used="apple-vision:accurate:b3",
+            output_format="markdown",
+            table_mode="hybrid",
+            page_index=page_idx,
+            analysis=PageAnalysis(
+                width=180,
+                height=180,
+                line_count=10,
+                char_count=200,
+                digit_ratio=0.1,
+                currency_hits=0,
+                mean_confidence=0.95,
+                low_conf_line_ratio=0.0,
+                median_line_height=0.04,
+                inferred_rotation_cw=0,
+                ink_crop_box_px=None,
+                ink_area_ratio=0.4,
+                estimated_columns=1,
+                table_score=0.8 if needs_vlm else 0.0,
+                needs_vlm=needs_vlm,
+                escalation_reasons=("dense_table",) if needs_vlm else (),
+            ),
+        )
+
+    def _make_bad_ovis_res(page_idx: int) -> OCRResult:
+        return OCRResult(
+            text="garbled ovis",
+            raw_text="garbled ovis",
+            backend_used="ovis",
+            output_format="markdown",
+            table_mode="hybrid",
+            page_index=page_idx,
+            metadata={
+                "logprob_confidence": {
+                    "n_tokens": 120,
+                    "low_conf_frac": 0.22,
+                    "mean_margin": 4.1,
+                    "min_window_margin": 1.1,
+                }
+            },
+        )
+
+    # 1. ocr_pdf(backend="auto", adaptive_resolution=True) — default PDF path
+    events_auto: list[str] = []
+    q4_seen_sizes_auto: list[tuple[int, int]] = []
+
+    class _FakeVisionAuto:
+        def recognize_image(self, _src: Any, *, page_index: int = 0, **_kw: Any) -> OCRResult:
+            return _make_vision_res(page_index, needs_vlm=(page_index == 1), text=f"vision_p{page_index}")
+
+    class _FakeOvisAuto:
+        def ocr_images(self, sources: Any, **kw: Any) -> list[OCRResult]:
+            assert kw.get("collect_logprob_confidence") is True
+            events_auto.append("ovis_run")
+            return [_make_bad_ovis_res(int(i)) for i in kw["page_indices"]]
+
+        def close(self) -> None:
+            events_auto.append("ovis_closed")
+
+    class _FakeQ4Auto:
+        model_name = "Qwen4-35B-A3B-fake"
+        last_mtp_stats = None
+
+        def __init__(self, _model_dir: Any, *, load_vision: bool = False, **_kw: Any) -> None:
+            assert load_vision is True
+            events_auto.append("qwen4_loaded")
+
+        def __enter__(self) -> _FakeQ4Auto:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            events_auto.append("qwen4_closed")
+
+        def ocr_image(self, img: Image.Image, **_kw: Any) -> Any:
+            q4_seen_sizes_auto.append(img.size)
+            events_auto.append("qwen4_ocr")
+            return SimpleNamespace(text="Qwen4 auto PDF fixed", prompt_tokens=90, completion_tokens=15, finish_reason="stop")
+
+    pipe_auto = FastOCR(
+        backend="auto",
+        adaptive_resolution=True,
+        deskew="off",
+        normalize_faded_scans=False,
+        strip_headers_footers=False,
+        escalate_qwen4=True,
+        vision_ocr=_FakeVisionAuto(),
+        ovis_engine=_FakeOvisAuto(),
+        qwen4_engine_factory=_FakeQ4Auto,
+    )
+    monkeypatch.setattr(pipe_auto, "_run_vision_batch", lambda srcs, idxs, **_kw: [
+        _make_vision_res(int(i), needs_vlm=(int(i) == 1), text=f"vision_p{int(i)}") for i in idxs
+    ])
+    monkeypatch.setattr(
+        pipe_auto,
+        "_render_pdf_subset",
+        lambda _pdf, *, dpi, page_indices=None, **_kw: (
+            [Image.new("RGB", (int(dpi), int(dpi)), "white") for _ in (page_indices or [0, 1])],
+            list(page_indices or [0, 1]),
+            1.0,
+        ),
+    )
+
+    outs_auto = pipe_auto._run_raster_pdf_pages(
+        tmp_path / "doc.pdf",
+        dpi=180,
+        triage_dpi=None,
+        page_indices=[0, 1],
+        output_format="markdown",
+        table_mode="hybrid",
+        batch_size=4,
+    )
+    assert len(outs_auto) == 2
+    assert outs_auto[0].text == "vision_p0" and outs_auto[0].backend_used.startswith("apple-vision")
+    assert outs_auto[1].text == "Qwen4 auto PDF fixed" and outs_auto[1].backend_used.startswith("qwen4_vlm:")
+    assert q4_seen_sizes_auto == [(180, 180)]
+    assert events_auto.index("ovis_closed") < events_auto.index("qwen4_loaded")
+
+    # 2. ocr_pdf(backend="auto", triage_dpi=72) — fast-ocr parquet two-stage triage path
+    events_tri: list[str] = []
+    q4_seen_sizes_tri: list[tuple[int, int]] = []
+
+    class _FakeOvisTri:
+        def ocr_images(self, sources: Any, **kw: Any) -> list[OCRResult]:
+            assert kw.get("collect_logprob_confidence") is True
+            events_tri.append("ovis_run")
+            return [_make_bad_ovis_res(int(i)) for i in kw["page_indices"]]
+
+        def close(self) -> None:
+            events_tri.append("ovis_closed")
+
+    class _FakeQ4Tri:
+        model_name = "Qwen4-35B-A3B-fake"
+        last_mtp_stats = None
+
+        def __init__(self, _model_dir: Any, *, load_vision: bool = False, **_kw: Any) -> None:
+            assert load_vision is True
+            events_tri.append("qwen4_loaded")
+
+        def __enter__(self) -> _FakeQ4Tri:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            events_tri.append("qwen4_closed")
+
+        def ocr_image(self, img: Image.Image, **_kw: Any) -> Any:
+            q4_seen_sizes_tri.append(img.size)
+            events_tri.append("qwen4_ocr")
+            return SimpleNamespace(text="Qwen4 triage PDF fixed", prompt_tokens=90, completion_tokens=15, finish_reason="stop")
+
+    pipe_tri = FastOCR(
+        backend="auto",
+        adaptive_resolution=True,
+        deskew="off",
+        normalize_faded_scans=False,
+        strip_headers_footers=False,
+        escalate_qwen4=True,
+        vision_ocr=_FakeVisionAuto(),
+        ovis_engine=_FakeOvisTri(),
+        qwen4_engine_factory=_FakeQ4Tri,
+    )
+    monkeypatch.setattr(pipe_tri, "_run_vision_batch", lambda srcs, idxs, **_kw: [
+        _make_vision_res(int(i), needs_vlm=(int(i) == 1), text=f"vision_p{int(i)}") for i in idxs
+    ])
+    monkeypatch.setattr(
+        pipe_tri,
+        "_render_pdf_subset",
+        lambda _pdf, *, dpi, page_indices=None, **_kw: (
+            [Image.new("RGB", (int(dpi), int(dpi)), "white") for _ in (page_indices or [0, 1])],
+            list(page_indices or [0, 1]),
+            1.0,
+        ),
+    )
+
+    outs_tri = pipe_tri._run_raster_pdf_pages(
+        tmp_path / "doc.pdf",
+        dpi=180,
+        triage_dpi=72,
+        page_indices=[0, 1],
+        output_format="markdown",
+        table_mode="hybrid",
+        batch_size=4,
+    )
+    assert len(outs_tri) == 2
+    assert outs_tri[0].text == "vision_p0" and outs_tri[0].backend_used.startswith("apple-vision")
+    assert outs_tri[1].text == "Qwen4 triage PDF fixed" and outs_tri[1].backend_used.startswith("qwen4_vlm:")
+    # MUST feed the high-DPI (180) raster image, NOT the 72 DPI triage image!
+    assert q4_seen_sizes_tri == [(180, 180)]
+    assert events_tri.index("ovis_closed") < events_tri.index("qwen4_loaded")
+
+    # 3. ocr_image() on BOTH backend="ovis" and backend="auto"
+    for backend_name in ("ovis", "auto"):
+        ev_img: list[str] = []
+        seen_img_kw: list[dict[str, Any]] = []
+
+        class _FakeOvisSingle:
+            def ocr_image(self, _src: Any, **kw: Any) -> OCRResult:
+                seen_img_kw.append(dict(kw))
+                ev_img.append("ovis_single")
+                return _make_bad_ovis_res(0)
+
+            def close(self) -> None:
+                ev_img.append("ovis_closed")
+
+        class _FakeQ4Single:
+            model_name = "Qwen4-35B-A3B-fake"
+            last_mtp_stats = None
+
+            def __init__(self, _model_dir: Any, *, load_vision: bool = False, **_kw: Any) -> None:
+                assert load_vision is True
+                ev_img.append("qwen4_loaded")
+
+            def __enter__(self) -> _FakeQ4Single:
+                return self
+
+            def __exit__(self, *_a: Any) -> None:
+                ev_img.append("qwen4_closed")
+
+            def ocr_image(self, _img: Any, **_kw: Any) -> Any:
+                ev_img.append("qwen4_ocr")
+                return SimpleNamespace(text=f"Qwen4 single {backend_name}", prompt_tokens=64, completion_tokens=10, finish_reason="stop")
+
+        pipe_img = FastOCR(
+            backend=backend_name,  # type: ignore[arg-type]
+            deskew="off",
+            normalize_faded_scans=False,
+            escalate_qwen4=True,
+            vision_ocr=SimpleNamespace(recognize_image=lambda _s, **_kw: _make_vision_res(0, needs_vlm=True, text="vis")),
+            ovis_engine=_FakeOvisSingle(),
+            qwen4_engine_factory=_FakeQ4Single,
+        )
+        res_img = pipe_img.ocr_image(Image.new("RGB", (64, 64), "white"))
+        assert seen_img_kw and seen_img_kw[0].get("collect_logprob_confidence") is True
+        assert res_img.text == f"Qwen4 single {backend_name}"
+        assert res_img.backend_used.startswith("qwen4_vlm:")
+        assert ev_img.index("ovis_closed") < ev_img.index("qwen4_loaded")
+
+
+def test_bug7_finish_reason_rotation_cw_and_markdown_validation_refresh_cpu() -> None:
+    """Verify BUG-7 in fast_qwen4.vision: finish_reason length/loop trigger, rotation_applied_cw=90 orientation, and refreshed markdown_validation."""
+    from fast_ocr.markdown_struct import validate_markdown
+    from fast_ocr.types import OCRResult
+    from fast_qwen4.vision import escalate_flagged_ocr_pages, should_escalate_ocr_result
+
+    # 1. finish_reason in ("length", "loop") MUST trigger escalation even without confidence metadata!
+    stale_invalid = validate_markdown("```python\ntruncated unclosed fence", allow_html_tables=True)
+    assert stale_invalid.valid is False
+    r_len = OCRResult(
+        text="```python\ntruncated unclosed fence",
+        raw_text="```python\ntruncated unclosed fence",
+        backend_used="ovis",
+        output_format="markdown",
+        table_mode="hybrid",
+        rotation_applied_cw=90,
+        finish_reason="length",
+        markdown_validation=stale_invalid,
+        metadata={},
+    )
+    flag_len, reason_len = should_escalate_ocr_result(r_len)
+    assert flag_len is True and reason_len == "finish_reason=length"
+
+    r_loop = OCRResult(
+        text="repeat repeat repeat",
+        raw_text="repeat repeat repeat",
+        backend_used="ovis",
+        output_format="markdown",
+        table_mode="hybrid",
+        finish_reason="loop",
+        metadata={"logprob_confidence": {"n_tokens": 500, "low_conf_frac": 0.0, "mean_margin": 12.0, "min_window_margin": 9.0}},
+    )
+    flag_loop, reason_loop = should_escalate_ocr_result(r_loop)
+    assert flag_loop is True and reason_loop == "finish_reason=loop"
+
+    # 2. Asymmetric 100x40 image with red marker at top-left (0, 0) -> after 90° CW rotation, size MUST be (40, 100) with red at top-right (39, 0)!
+    img_raw = Image.new("RGB", (100, 40), (255, 255, 255))
+    img_raw.putpixel((0, 0), (255, 0, 0))
+    received_imgs: list[Image.Image] = []
+
+    class _FakeQ4Inspect:
+        model_name = "Qwen4-35B-A3B-fake"
+        last_mtp_stats = None
+
+        def __init__(self, _model_dir: Any, *, load_vision: bool = False, **_kw: Any) -> None:
+            assert load_vision is True
+
+        def __enter__(self) -> _FakeQ4Inspect:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            pass
+
+        def ocr_image(self, pil_img: Image.Image, **_kw: Any) -> Any:
+            received_imgs.append(pil_img.copy())
+            return SimpleNamespace(
+                text="# Recovered Page\n\nClean **Markdown** output.\n",
+                prompt_tokens=100,
+                completion_tokens=20,
+                finish_reason="stop",
+            )
+
+    merged, summary = escalate_flagged_ocr_pages(
+        [r_len],
+        [img_raw],
+        engine_factory=_FakeQ4Inspect,
+    )
+    assert summary["escalated_indices"] == [0]
+    assert len(received_imgs) == 1
+    assert received_imgs[0].size == (40, 100)
+    assert received_imgs[0].getpixel((39, 0)) == (255, 0, 0)
+    assert merged[0].finish_reason == "stop"
+    assert merged[0].metadata["qwen4_vlm_escalation"]["rotation_applied_cw"] == 90
+    # Stale valid=False MUST be recomputed to valid=True on recovered clean Markdown!
+    assert merged[0].markdown_validation is not None
+    assert merged[0].markdown_validation.valid is True
+    assert merged[0].markdown_validation.errors == ()

@@ -280,8 +280,8 @@ def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool 
     p.add_argument(
         "--qwen4-min-window-margin",
         type=float,
-        default=2.0,
-        help="Localized min-window margin trigger for --escalate-qwen4 (default: 2.0)",
+        default=2.5,
+        help="Localized min-window margin trigger for --escalate-qwen4 (default: 2.5)",
     )
     p.add_argument(
         "--prompt-first",
@@ -338,7 +338,7 @@ def _build_ocr_from_args(args: argparse.Namespace, *, backend_override: str | No
         escalate_qwen4=bool(getattr(args, "escalate_qwen4", False)),
         qwen4_model_dir=getattr(args, "qwen4_model_dir", None),
         qwen4_low_conf_threshold=float(getattr(args, "qwen4_low_conf_threshold", 0.08)),
-        qwen4_min_window_margin_threshold=getattr(args, "qwen4_min_window_margin", 2.0),
+        qwen4_min_window_margin_threshold=getattr(args, "qwen4_min_window_margin", 2.5),
         prompt_first=bool(getattr(args, "prompt_first", False)),
         memory_limit_gb=getattr(args, "memory_limit_gb", None),
         cache_limit_gb=getattr(args, "cache_limit_gb", None),
