@@ -811,8 +811,9 @@ def _run_extra_script_leg(
     timeout_sec: int,
 ) -> dict[str, Any]:
     env = dict(os.environ)
-    env["M4_GPU_LOCK_HELD"] = "1"
-    env["FAST_SILICON_GPU_LOCK_HELD"] = "1"
+    if not env.get("FAST_SILICON_GPU_LOCK_PATH"):
+        env["M4_GPU_LOCK_HELD"] = "1"
+        env["FAST_SILICON_GPU_LOCK_HELD"] = "1"
     t0 = time.perf_counter()
     try:
         proc = subprocess.run(
@@ -1139,6 +1140,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "gdn" in (plan.get("qwen4_rung2_suites") or ())
                     and _QWEN4_RUNG2_MANIFEST.is_file()
                 )
+                baseline_has_pub_q4_cat6 = bool(
+                    baseline_doc is not None
+                    and any(
+                        isinstance(r, Mapping)
+                        and r.get("package") == "public-qwen4"
+                        and r.get("category") == 6
+                        and r.get("status") == "ok"
+                        for r in baseline_doc.get("results", ())
+                    )
+                )
+                q4_paired_with_public = (
+                    "public-qwen4" in pkgs
+                    or bool(plan.get("include_public_baselines"))
+                    or baseline_has_pub_q4_cat6
+                )
                 for idx, pkg in enumerate(pkgs, 1):
                     if idx > 1 and cooldown > 0.0:
                         time.sleep(cooldown)
@@ -1156,9 +1172,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                             pkg_flags.append("--categories 7")
                         elif plan.get("include_long_context") and "--categories 6" not in base_ef:
                             # Avoid running 8K/16K NoLiMa+MQAR twice on fast-qwen4 (Cat 6 AND Rung-2 gdn).
-                            # Keep Cat 6 when paired with public-qwen4 (--vs-stock-mlx) so stock_mlx_comparisons
-                            # matches Cat 6; otherwise let Rung-2 `gdn` own it (captures QSA telemetry + 512 controls).
-                            if not (pkg == "fast-qwen4" and q4_gdn_planned and "public-qwen4" not in pkgs):
+                            # Keep Cat 6 when paired with public-qwen4 (--vs-stock-mlx, --include-public-baselines,
+                            # or offline --compare stock.json) so stock_mlx_comparisons matches Cat 6;
+                            # otherwise let Rung-2 `gdn` own it (captures QSA telemetry + 512 controls).
+                            if not (pkg == "fast-qwen4" and q4_gdn_planned and not q4_paired_with_public):
                                 pkg_flags.append("--include-long-context")
                         if plan.get("external_structured_eval"):
                             pkg_flags.append(

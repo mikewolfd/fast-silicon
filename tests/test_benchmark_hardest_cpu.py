@@ -591,7 +591,7 @@ def test_single_hop_worker_dispatch_abba_public_routing_and_skip_cpu(
     from fast_shared.bench import EXIT_SKIP
 
     bh = _load_script("test_bh_single_hop", "benchmark_hardest.py")
-    bo = _load_script("benchmark_outcomes", "benchmark_outcomes.py")
+    bo = _load_script("test_bo_single_hop", "benchmark_outcomes.py")
     monkeypatch.setitem(sys.modules, "benchmark_outcomes", bo)
 
     # Hard assertion: benchmark_hardest must NEVER spawn a nested `benchmark_outcomes.py run` via subprocess.run.
@@ -822,8 +822,66 @@ def test_single_hop_worker_dispatch_abba_public_routing_and_skip_cpu(
     assert "se_paired_vs_baseline" in rec_b
     assert rec_b["gate_verdict"] == "PASS"
 
+    # 4. ABBA repeat-failure FAIL verdict preservation: if _aggregate_abba_records marks arm B FAIL
+    #    (e.g. a failed repeat), evaluate_promotion_gates returning PASS MUST NOT overwrite gate_verdict="FAIL".
+    spawned.clear()
+    cand_calls = 0
+
+    def _fake_worker_with_failed_repeat(
+        cmd: list[str],
+        *,
+        worker_out_arg: str,
+        marker: str,
+        timeout_sec: int,
+        cwd: Path,
+        env: dict[str, str],
+        skip_exit_codes: tuple[int, ...] = (),
+        stderr_tail_lines: int = 20,
+    ) -> dict[str, object]:
+        nonlocal cand_calls
+        lbl = cmd[cmd.index("--worker-label") + 1]
+        if lbl == "cand":
+            cand_calls += 1
+            if cand_calls == 2:
+                return {
+                    "timed_out": False,
+                    "status": "failed",
+                    "returncode": 1,
+                    "payload": None,
+                    "stderr": "transient worker crash",
+                    "stdout": "",
+                    "stderr_tail": "transient worker crash",
+                }
+        return _fake_run_isolated_worker(
+            cmd,
+            worker_out_arg=worker_out_arg,
+            marker=marker,
+            timeout_sec=timeout_sec,
+            cwd=cwd,
+            env=env,
+            skip_exit_codes=skip_exit_codes,
+            stderr_tail_lines=stderr_tail_lines,
+        )
+
+    monkeypatch.setattr(bo, "run_isolated_json_worker", _fake_worker_with_failed_repeat)
+    abba_fail_recs = bh._run_outcome_package_subprocess(
+        pkg_name="fast-qwen3",
+        slice_flag="text-2m",
+        manifest_path=manifest_p,
+        extra_flags="--categories 4",
+        args=args_abba,
+        host_mem_gb=24.0,
+    )
+    assert len(abba_fail_recs) == 2
+    rec_b_fail = abba_fail_recs[1]
+    assert rec_b_fail["config_label"] == "cand"
+    assert rec_b_fail["gate_verdict"] == "FAIL"
+    assert any("missing ABBA repeats" in str(r) for r in rec_b_fail.get("gate_reasons", []))
+    assert "se_paired_vs_baseline" in rec_b_fail
+
 
 def test_benchmark_hardest_main_no_dup_genrm_no_dup_gdn_and_preserves_stock_cat6_cpu(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -1011,6 +1069,107 @@ def test_benchmark_hardest_main_no_dup_genrm_no_dup_gdn_and_preserves_stock_cat6
     assert [c["pkg"] for c in calls] == ["fast-gemma4", "fast-decision-models"]
     assert "--backend genrm" in str(calls[1]["extra_flags"])
 
+    # 5. --include-public-baselines on standard & qwen4-hard retains --include-long-context on fast-qwen4
+    #    (so expanded public-qwen4 also runs Cat 6) and skips duplicate Rung-2 `gdn`.
+    for prof_args in (["--profile", "standard"], ["--qwen4-hard"]):
+        calls.clear()
+        assert bh.main([*prof_args, "--include-public-baselines", "--cooldown-sec", "0"]) == 0
+        _ = capsys.readouterr()
+        q4_pri = [c for c in calls if c["pkg"] == "fast-qwen4" and "--qwen4-suite" not in str(c["extra_flags"])]
+        q4_r2 = [c for c in calls if c["pkg"] == "fast-qwen4" and "--qwen4-suite" in str(c["extra_flags"])]
+        assert len(q4_pri) == 1
+        assert "--include-long-context" in str(q4_pri[0]["extra_flags"])
+        assert q4_pri[0]["expand_public_baselines"] is True
+        assert [str(c["extra_flags"]).split("--qwen4-suite ")[1].split()[0] for c in q4_r2] == [
+            "mtp",
+            "cot",
+        ]
+        assert all(c["expand_public_baselines"] is False for c in q4_r2)
+
+    # 6. Offline --compare stock.json containing an "ok" public-qwen4 Cat 6 record retains
+    #    --include-long-context on fast-qwen4 and skips duplicate Rung-2 `gdn`.
+    stock_cat6_json = tmp_path / "stock_cat6.json"
+    stock_cat6_json.write_text(
+        json.dumps(
+            {
+                "results": [
+                    {
+                        "package": "public-qwen4",
+                        "category": 6,
+                        "benchmark": "NoLiMa+MQAR",
+                        "status": "ok",
+                        "n_items": 4,
+                        "objective_score_e2e": 0.75,
+                        "wall_sec": 30.0,
+                        "effective_outcome_per_sec": 0.1,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls.clear()
+    assert bh.main(["--qwen4-hard", "--compare", str(stock_cat6_json), "--cooldown-sec", "0"]) == 0
+    _ = capsys.readouterr()
+    assert calls[0]["pkg"] == "fast-qwen4" and "--include-long-context" in str(calls[0]["extra_flags"])
+    assert [str(c["extra_flags"]).split("--qwen4-suite ")[1].split()[0] for c in calls[1:]] == [
+        "mtp",
+        "cot",
+    ]
+
+    # Negative check: --compare JSON without an "ok" public-qwen4 Cat 6 record still delegates 8K/16K to Rung-2 `gdn`.
+    stock_cat4_only_json = tmp_path / "stock_cat4_only.json"
+    stock_cat4_only_json.write_text(
+        json.dumps(
+            {
+                "results": [
+                    {"package": "public-qwen4", "category": 4, "benchmark": "LiquidAI+BFCL", "status": "ok"},
+                    {"package": "public-qwen4", "category": 6, "benchmark": "NoLiMa+MQAR", "status": "failed"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls.clear()
+    assert bh.main(["--qwen4-hard", "--compare", str(stock_cat4_only_json), "--cooldown-sec", "0"]) == 0
+    _ = capsys.readouterr()
+    assert "--include-long-context" not in str(calls[0]["extra_flags"])
+    assert [str(c["extra_flags"]).split("--qwen4-suite ")[1].split()[0] for c in calls[1:]] == [
+        "mtp",
+        "gdn",
+        "cot",
+    ]
+
+    # 7. --extra-args=--include-long-context on qwen4-hard skips duplicate Rung-2 `gdn`.
+    calls.clear()
+    assert bh.main(["--qwen4-hard", "--extra-args=--include-long-context", "--cooldown-sec", "0"]) == 0
+    _ = capsys.readouterr()
+    assert calls[0]["pkg"] == "fast-qwen4" and "--include-long-context" in str(calls[0]["extra_flags"])
+    assert [str(c["extra_flags"]).split("--qwen4-suite ")[1].split()[0] for c in calls[1:]] == [
+        "mtp",
+        "cot",
+    ]
+
+    # 8. --qwen4-fast retains --include-long-context on primary fast-qwen4 and runs isolated Rung-2 `mtp` only.
+    calls.clear()
+    assert bh.main(["--qwen4-fast", "--cooldown-sec", "0"]) == 0
+    _ = capsys.readouterr()
+    assert len(calls) == 2
+    assert calls[0]["pkg"] == "fast-qwen4" and "--include-long-context" in str(calls[0]["extra_flags"])
+    assert "--qwen4-suite mtp" in str(calls[1]["extra_flags"])
+
+    # 9. --long-context --include-qwen4-rung2 uses `--categories 6` on primary fast-qwen4 and skips duplicate `gdn`.
+    calls.clear()
+    assert bh.main(["--long-context", "--include-qwen4-rung2", "--cooldown-sec", "0"]) == 0
+    _ = capsys.readouterr()
+    q4_lc_pri = [c for c in calls if c["pkg"] == "fast-qwen4" and "--qwen4-suite" not in str(c["extra_flags"])]
+    q4_lc_r2 = [c for c in calls if c["pkg"] == "fast-qwen4" and "--qwen4-suite" in str(c["extra_flags"])]
+    assert len(q4_lc_pri) == 1 and "--categories 6" in str(q4_lc_pri[0]["extra_flags"])
+    assert [str(c["extra_flags"]).split("--qwen4-suite ")[1].split()[0] for c in q4_lc_r2] == [
+        "mtp",
+        "cot",
+    ]
+
 
 def test_benchmark_hardest_record_key_disambiguation_and_stock_pairing_cpu() -> None:
     bh = _load_script("test_bh_key_disambig", "benchmark_hardest.py")
@@ -1106,14 +1265,78 @@ def test_benchmark_hardest_include_skywork_removed_and_lock_unified_cpu(
     assert "include_skywork" not in plan
 
     # _outer_gpu_lock delegates to unified fast_shared.bench.gpu_validation_lock (re-entrant, sets/restores env).
+    import fast_shared.bench as bench_mod
+
     monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
     monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
     monkeypatch.delenv("FAST_SILICON_GPU_LOCK_PATH", raising=False)
-    custom_lock = tmp_path / "hardest_test.lock"
+
+    captured_envs: list[dict[str, str]] = []
+
+    def _fake_extra_subproc(
+        cmd: list[str],
+        *,
+        cwd: str,
+        env: dict[str, str],
+        capture_output: bool,
+        text: bool,
+        timeout: int,
+    ) -> object:
+        captured_envs.append(dict(env))
+
+        class _Proc:
+            returncode = 0
+            stdout = "ok"
+            stderr = ""
+
+        return _Proc()
+
+    monkeypatch.setattr(bh.subprocess, "run", _fake_extra_subproc)
+
+    # 1. Custom --lock-path sets FAST_SILICON_GPU_LOCK_PATH WITHOUT setting M4_GPU_LOCK_HELD /
+    #    FAST_SILICON_GPU_LOCK_HELD, and _run_extra_script_leg MUST NOT inject default-lock bypass env vars.
+    custom_lock = tmp_path / "hardest_custom.lock"
     with bh._outer_gpu_lock(custom_lock) as info_outer:
         assert info_outer is not None
         assert str(custom_lock.resolve()) in bh.os.environ.get("FAST_SILICON_GPU_LOCK_PATH", "")
-        # Nested re-entry on same lock path must yield None without deadlocking.
+        assert "M4_GPU_LOCK_HELD" not in bh.os.environ
+        assert "FAST_SILICON_GPU_LOCK_HELD" not in bh.os.environ
+        # Nested re-entry on same custom lock path yields None without deadlocking.
         with bh._outer_gpu_lock(custom_lock) as info_inner:
             assert info_inner is None
+        res_custom = bh._run_extra_script_leg("custom-extra", ["python", "x.py"], timeout_sec=10)
+        assert res_custom["status"] == "ok"
     assert "FAST_SILICON_GPU_LOCK_PATH" not in bh.os.environ
+    assert "M4_GPU_LOCK_HELD" not in captured_envs[-1]
+    assert "FAST_SILICON_GPU_LOCK_HELD" not in captured_envs[-1]
+    assert str(custom_lock.resolve()) in captured_envs[-1].get("FAST_SILICON_GPU_LOCK_PATH", "")
+
+    # 2. Default lock path (pointed hermetically at tmp_path) sets all three lock env vars
+    #    and propagates them cleanly into _run_extra_script_leg.
+    default_lock = str(tmp_path / "hardest_default.lock")
+    monkeypatch.setattr(bench_mod, "DEFAULT_GPU_LOCK_PATH", default_lock)
+    monkeypatch.setattr(bh, "DEFAULT_GPU_LOCK_PATH", default_lock)
+    monkeypatch.setattr(bh, "_LOCK_PATH", default_lock)
+    with bh._outer_gpu_lock(None) as info_def:
+        assert info_def is not None
+        assert bh.os.environ.get("M4_GPU_LOCK_HELD") == "1"
+        assert bh.os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
+        assert bh.os.path.realpath(default_lock) in bh.os.environ.get("FAST_SILICON_GPU_LOCK_PATH", "")
+        res_def = bh._run_extra_script_leg("default-extra", ["python", "x.py"], timeout_sec=10)
+        assert res_def["status"] == "ok"
+    assert "M4_GPU_LOCK_HELD" not in bh.os.environ
+    assert "FAST_SILICON_GPU_LOCK_HELD" not in bh.os.environ
+    assert "FAST_SILICON_GPU_LOCK_PATH" not in bh.os.environ
+    assert captured_envs[-1].get("M4_GPU_LOCK_HELD") == "1"
+    assert captured_envs[-1].get("FAST_SILICON_GPU_LOCK_HELD") == "1"
+    assert bh.os.path.realpath(default_lock) in captured_envs[-1].get("FAST_SILICON_GPU_LOCK_PATH", "")
+
+    # 3. Standalone _run_extra_script_leg (no FAST_SILICON_GPU_LOCK_PATH set) sets both legacy lock-held vars.
+    bh._run_extra_script_leg("standalone-extra", ["python", "x.py"], timeout_sec=10)
+    assert captured_envs[-1].get("M4_GPU_LOCK_HELD") == "1"
+    assert captured_envs[-1].get("FAST_SILICON_GPU_LOCK_HELD") == "1"
+
+    # 4. Legacy M4_GPU_LOCK_HELD="1" re-entry on default lock yields None without re-acquiring or deadlocking.
+    monkeypatch.setenv("M4_GPU_LOCK_HELD", "1")
+    with bh._outer_gpu_lock(None) as info_legacy:
+        assert info_legacy is None
