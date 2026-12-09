@@ -3556,6 +3556,21 @@ def test_sparse_moe_hoisted_fp32_router_b1_b16_b32_zero_ulp_and_adversarial_peer
             assert np.array_equal(got_sg.view(np.uint32), b1_sg[:batch].view(np.uint32))
             assert np.array_equal(got_ids, b1_ids[:batch])
 
+        # 2b. 3D `[B, T, H]` input & empty `T=0` (`(1, 0, H)`) end-to-end `SparseMoeBlock.__call__`
+        captured["gate"].clear()
+        captured["shared_gate"].clear()
+        captured["expert_ids"].clear()
+        y_3d = moe(x_bf16.reshape(4, 8, h))
+        mx.eval(y_3d, captured["gate"][0], captured["shared_gate"][0], captured["expert_ids"][0])
+        assert y_3d.shape == (4, 8, h) and int(mx.sum(mx.isnan(y_3d)).item()) == 0
+        assert np.array_equal(np.asarray(captured["gate"][0]).view(np.uint32), b1_gate.view(np.uint32))
+        assert np.array_equal(np.asarray(captured["shared_gate"][0]).view(np.uint32), b1_sg.view(np.uint32))
+        assert np.array_equal(np.asarray(captured["expert_ids"][0]), b1_ids)
+
+        y_empty = moe(mx.zeros((1, 0, h), dtype=mx.bfloat16))
+        mx.eval(y_empty)
+        assert y_empty.shape == (1, 0, h) and y_empty.dtype == mx.bfloat16
+
         # 3. Adversarial peer rows (`NaN`, `+Inf`, `-Inf`, `0.0`, `1e4`) must NEVER perturb finite rows!
         x_adv_np = np.asarray(x_bf16.astype(mx.float32)).copy()
         poison_rows = {1: np.nan, 2: np.inf, 3: -np.inf, 4: 0.0, 5: 1e4, 17: np.nan, 18: np.inf, 19: 0.0}
@@ -3662,7 +3677,30 @@ def test_sparse_moe_quantized_linear_fallback_and_legacy_fp32_router_false_cpu(
             assert np.array_equal(rl_b16.view(np.uint32), rl_b1.view(np.uint32))
             assert np.array_equal(sg_b16.view(np.uint32), sg_b1.view(np.uint32))
 
-        # 2. Custom non-Linear / non-QuantizedLinear router module falls back cleanly to `proj(x_2d).astype(mx.float32)`
+        # 1b. Pre-quantized checkpoint `.scales` on `gate` / `shared_expert_gate` loads into `nn.QuantizedLinear`,
+        # while unquantized BF16 router weights stay unquantized `nn.Linear` even when `quantize_bf16_bits=4`.
+        moe_bf16_gate = SparseMoeBlock(cfg, w, "model.layers.0.mlp", quantize_bf16_bits=4, fp32_router=True)
+        assert type(moe_bf16_gate.gate) is nn.Linear
+        assert type(moe_bf16_gate.shared_expert_gate) is nn.Linear
+
+        w_qgate = dict(w)
+        gq_w, gq_s, gq_b = mx.quantize(w["model.layers.0.mlp.gate.weight"], group_size=64, bits=4)
+        sgq_w, sgq_s, sgq_b = mx.quantize(w["model.layers.0.mlp.shared_expert_gate.weight"], group_size=64, bits=4)
+        w_qgate["model.layers.0.mlp.gate.weight"] = gq_w
+        w_qgate["model.layers.0.mlp.gate.scales"] = gq_s
+        w_qgate["model.layers.0.mlp.gate.biases"] = gq_b
+        w_qgate["model.layers.0.mlp.shared_expert_gate.weight"] = sgq_w
+        w_qgate["model.layers.0.mlp.shared_expert_gate.scales"] = sgq_s
+        w_qgate["model.layers.0.mlp.shared_expert_gate.biases"] = sgq_b
+        moe_loaded_q = SparseMoeBlock(cfg, w_qgate, "model.layers.0.mlp", quantize_bf16_bits=4, fp32_router=True)
+        assert type(moe_loaded_q.gate) is nn.QuantizedLinear
+        assert type(moe_loaded_q.shared_expert_gate) is nn.QuantizedLinear
+        y_loaded_q = moe_loaded_q(x)
+        mx.eval(y_loaded_q)
+        assert y_loaded_q.shape == (16, cfg.hidden_size) and int(mx.sum(mx.isnan(y_loaded_q)).item()) == 0
+
+        # 2. Custom `nn.Module` AND `nn.Linear` / `nn.QuantizedLinear` subclasses overriding `__call__`
+        # MUST invoke subclass `__call__` (never bypassed by `isinstance`!).
         class _CustomRouter(nn.Module):
             def __init__(self, inner: nn.Linear) -> None:
                 super().__init__()
@@ -3670,6 +3708,38 @@ def test_sparse_moe_quantized_linear_fallback_and_legacy_fp32_router_false_cpu(
 
             def __call__(self, inp: mx.array) -> mx.array:
                 return self.inner(inp)
+
+        class _SubLinear(nn.Linear):
+            def __init__(self, base: nn.Linear, offset: float) -> None:
+                super().__init__(int(base.weight.shape[1]), int(base.weight.shape[0]), bias=False)
+                self.weight = base.weight
+                self.offset = offset
+                self.calls = 0
+
+            def __call__(self, inp: mx.array) -> mx.array:
+                self.calls += 1
+                return super().__call__(inp) + self.offset
+
+        class _SubQuantizedLinear(nn.QuantizedLinear):
+            def __init__(self, base: nn.QuantizedLinear, offset: float) -> None:
+                super().__init__(
+                    int(base.scales.shape[1]) * int(base.group_size),
+                    int(base.weight.shape[0]),
+                    bias=False,
+                    group_size=base.group_size,
+                    bits=base.bits,
+                    mode=base.mode,
+                )
+                self.weight = base.weight
+                self.scales = base.scales
+                if getattr(base, "biases", None) is not None:
+                    self.biases = base.biases
+                self.offset = offset
+                self.calls = 0
+
+            def __call__(self, inp: mx.array) -> mx.array:
+                self.calls += 1
+                return super().__call__(inp) + self.offset
 
         moe_custom = SparseMoeBlock(cfg, w, "model.layers.0.mlp", quantize_bf16_bits=4, fp32_router=True)
         orig_gate = moe_custom.gate
@@ -3682,9 +3752,41 @@ def test_sparse_moe_quantized_linear_fallback_and_legacy_fp32_router_false_cpu(
         mx.eval(y_custom)
         assert int(mx.sum(mx.isnan(y_custom)).item()) == 0
 
+        sub_router_calls = 0
+        orig_router_fn = q3_model_mod.moe_gate_logits_fp32
+
+        def spy_sub_router(*args: Any, **kwargs: Any) -> mx.array:
+            nonlocal sub_router_calls
+            sub_router_calls += 1
+            return orig_router_fn(*args, **kwargs)
+
+        monkeypatch.setattr(q3_model_mod, "moe_gate_logits_fp32", spy_sub_router)
+
+        moe_sub = SparseMoeBlock(cfg, w, "model.layers.0.mlp", quantize_bf16_bits=4, fp32_router=True)
+        sub_gate = _SubLinear(moe_sub.gate, offset=0.5)
+        sub_sg = _SubLinear(moe_sub.shared_expert_gate, offset=-0.25)
+        moe_sub.gate = sub_gate
+        moe_sub.shared_expert_gate = sub_sg
+        y_sub = moe_sub(x)
+        got_sub_g = moe_sub._project_router_logits(sub_gate, x)
+        exp_sub_g = (orig_gate(x) + 0.5).astype(mx.float32)
+        mx.eval(y_sub, got_sub_g, exp_sub_g)
+        assert sub_router_calls == 0, "Expected exact type check to bypass moe_gate_logits_fp32 for nn.Linear subclasses"
+        assert sub_gate.calls == 2 and sub_sg.calls == 1
+        assert np.array_equal(np.asarray(got_sub_g).view(np.uint32), np.asarray(exp_sub_g).view(np.uint32))
+        assert int(mx.sum(mx.isnan(y_sub)).item()) == 0
+
+        sub_qgate = _SubQuantizedLinear(moe_loaded_q.gate, offset=0.25)
+        moe_sub.gate = sub_qgate
+        got_sub_qg = moe_sub._project_router_logits(sub_qgate, x)
+        exp_sub_qg = (moe_loaded_q.gate(x) + 0.25).astype(mx.float32)
+        mx.eval(got_sub_qg, exp_sub_qg)
+        assert sub_router_calls == 0
+        assert sub_qgate.calls == 1
+        assert np.array_equal(np.asarray(got_sub_qg).view(np.uint32), np.asarray(exp_sub_qg).view(np.uint32))
+
         # 3. Legacy `fp32_router=False` path bypasses `moe_gate_logits_fp32` completely
         router_calls = 0
-        orig_router_fn = q3_model_mod.moe_gate_logits_fp32
 
         def count_router(*args: Any, **kwargs: Any) -> mx.array:
             nonlocal router_calls
@@ -3768,13 +3870,23 @@ def test_fp32_router_passthrough_model_from_pretrained_l5_loader_and_mtp_drafter
         assert d_override is not None and d_override.fp32_router is True
         assert isinstance(d_override.block.mlp, SparseMoeBlock) and d_override.block.mlp.fp32_router is True
 
-        # 2. Save synthetic MoE + MTP checkpoint on disk and build a partial-layer L5 dir (layer 0 L5, layer 1 fallback)
+        # 2. Save synthetic MoE + MTP checkpoint on disk (with 4-bit quantized MTP `switch_mlp`
+        # so `Qwen3MtpDrafter.forward_hidden` runs natively on `mx.cpu` BF16!) and build partial-layer L5 dir.
+        w_disk = dict(w)
+        mtp_gu = w_disk.pop("mtp.layers.0.mlp.experts.gate_up_proj")
+        mtp_gw, mtp_uw = mx.split(mtp_gu, 2, axis=1)
+        mtp_dw = w_disk.pop("mtp.layers.0.mlp.experts.down_proj")
+        for pname, ptensor in (("gate_proj", mtp_gw), ("up_proj", mtp_uw), ("down_proj", mtp_dw)):
+            pq, ps, pb = mx.quantize(ptensor, group_size=64, bits=4)
+            w_disk[f"mtp.layers.0.mlp.switch_mlp.{pname}.weight"] = pq
+            w_disk[f"mtp.layers.0.mlp.switch_mlp.{pname}.scales"] = ps
+            w_disk[f"mtp.layers.0.mlp.switch_mlp.{pname}.biases"] = pb
         base_dir = tmp_path / "moe_base"
         base_dir.mkdir(parents=True, exist_ok=True)
         raw_cfg = {"text_config": asdict(cfg)}
         raw_cfg["text_config"]["layer_types"] = list(cfg.layer_types)
         (base_dir / "config.json").write_text(json.dumps(raw_cfg), encoding="utf-8")
-        mx.save_safetensors(str(base_dir / "model.safetensors"), w)
+        mx.save_safetensors(str(base_dir / "model.safetensors"), w_disk)
 
         # Standard `from_pretrained` (default True + explicit False)
         fp_true, mtp_t = FastQwen3Model.from_pretrained(base_dir, enable_mpp_linear=False)
@@ -3836,22 +3948,19 @@ def test_fp32_router_passthrough_model_from_pretrained_l5_loader_and_mtp_drafter
         assert d_l5_false is not None and d_l5_false.fp32_router is False
         assert d_l5_false.block.mlp.fp32_router is False
 
-        # Smoke forward pass on both L5-loaded MoE models + MTP drafter
+        # Smoke forward pass on both L5-loaded MoE models + MTP drafters (`forward_hidden`)
         toks = mx.array([[3, 7, 11]], dtype=mx.int32)
-        out_t = l5_true(toks)
-        out_f = l5_false(toks)
-        mx.eval(out_t, out_f)
+        h_t = l5_true.forward_hidden(toks)
+        h_f = l5_false.forward_hidden(toks)
+        out_t = l5_true.project_logits(h_t)
+        out_f = l5_false.project_logits(h_f)
+        mtp_h_t = d_l5_true.forward_hidden(toks, h_t, l5_true)
+        mtp_h_f = d_l5_false.forward_hidden(toks, h_f, l5_false)
+        mx.eval(out_t, out_f, mtp_h_t, mtp_h_f)
         assert out_t.shape == (1, 3, cfg.vocab_size) and int(mx.sum(mx.isnan(out_t)).item()) == 0
         assert out_f.shape == (1, 3, cfg.vocab_size) and int(mx.sum(mx.isnan(out_f)).item()) == 0
+        assert mtp_h_t.shape == (1, 3, cfg.hidden_size) and int(mx.sum(mx.isnan(mtp_h_t)).item()) == 0
+        assert mtp_h_f.shape == (1, 3, cfg.hidden_size) and int(mx.sum(mx.isnan(mtp_h_f)).item()) == 0
     finally:
         mx.set_default_device(prev_dev)
-
-
-
-
-
-
-
-
-
 

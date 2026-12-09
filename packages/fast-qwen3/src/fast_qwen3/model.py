@@ -1757,12 +1757,24 @@ class SparseMoeBlock(nn.Module):
         self.moe_inter = int(cfg.moe_intermediate_size)
         self.fp32_router = bool(fp32_router)
 
-        # Router gates ALWAYS remain unquantized BF16 (never Q4) per CoreAI & Splash router invariants
-        self.gate = nn.Linear(self.hidden_size, self.num_experts, bias=False)
-        self.gate.weight = weights[f"{prefix}.gate.weight"].astype(mx.bfloat16)
-
-        self.shared_expert_gate = nn.Linear(self.hidden_size, 1, bias=False)
-        self.shared_expert_gate.weight = weights[f"{prefix}.shared_expert_gate.weight"].astype(mx.bfloat16)
+        # Router gates stay unquantized BF16 (never runtime-quantized) per CoreAI & Splash invariants,
+        # while still loading pre-quantized `.scales` checkpoints cleanly into `nn.QuantizedLinear`.
+        self.gate = build_linear_from_weights(
+            weights,
+            f"{prefix}.gate",
+            self.hidden_size,
+            self.num_experts,
+            has_bias=True,
+            quantize_bf16_bits=None,
+        )
+        self.shared_expert_gate = build_linear_from_weights(
+            weights,
+            f"{prefix}.shared_expert_gate",
+            self.hidden_size,
+            1,
+            has_bias=True,
+            quantize_bf16_bits=None,
+        )
 
         self.shared_expert = SwiGLUMLP(
             self.hidden_size,
@@ -1885,13 +1897,13 @@ class SparseMoeBlock(nn.Module):
 
     def _project_router_logits(self, proj: nn.Module, x_2d: mx.array) -> mx.array:
         if self.fp32_router:
-            if isinstance(proj, nn.Linear):
+            if type(proj) is nn.Linear:
                 return moe_gate_logits_fp32(
                     x_2d,
                     proj.weight,
                     bias=getattr(proj, "bias", None),
                 )
-            if isinstance(proj, nn.QuantizedLinear):
+            if type(proj) is nn.QuantizedLinear:
                 w_deq = mx.dequantize(
                     proj.weight,
                     proj.scales,
@@ -1911,6 +1923,8 @@ class SparseMoeBlock(nn.Module):
     def __call__(self, x: mx.array) -> mx.array:
         orig_shape = x.shape
         n_tok = int(math.prod(orig_shape[:-1]))
+        if n_tok == 0:
+            return mx.zeros(orig_shape, dtype=x.dtype)
         x_2d = x.reshape(n_tok, self.hidden_size)
 
         router_logits = self._project_router_logits(self.gate, x_2d)

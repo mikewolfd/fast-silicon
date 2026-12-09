@@ -6,8 +6,10 @@ import fcntl
 import gc
 import os
 from pathlib import Path
+from typing import Any
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 
@@ -369,6 +371,336 @@ def test_int8_ef4_metal_200_step_drift_below_bf16_and_int8_hw() -> None:
         assert dy_ef < 0.15 * dy_i8 and ds_ef < 0.15 * ds_i8, drift
         assert dy_ef < dy_bf and ds_ef < ds_bf, drift
     finally:
+        mx.set_default_device(prev_dev)
+
+
+def _make_synthetic_moe_block_weights(
+    cfg: Any,
+    *,
+    rng: np.random.Generator,
+    prefix: str = "model.layers.0.mlp",
+    with_bias: bool = False,
+) -> dict[str, mx.array]:
+    h = cfg.hidden_size
+    e = cfg.num_experts
+    mi = cfg.moe_intermediate_size
+    si = cfg.shared_expert_intermediate_size
+    w: dict[str, mx.array] = {
+        f"{prefix}.gate.weight": mx.array((rng.normal(0.0, 0.04, size=(e, h))).astype(np.float32), dtype=mx.bfloat16),
+        f"{prefix}.shared_expert_gate.weight": mx.array(
+            (rng.normal(0.0, 0.06, size=(1, h))).astype(np.float32), dtype=mx.bfloat16
+        ),
+        f"{prefix}.shared_expert.gate_proj.weight": mx.array(
+            (rng.normal(0.0, 0.03, size=(si, h))).astype(np.float32), dtype=mx.bfloat16
+        ),
+        f"{prefix}.shared_expert.up_proj.weight": mx.array(
+            (rng.normal(0.0, 0.03, size=(si, h))).astype(np.float32), dtype=mx.bfloat16
+        ),
+        f"{prefix}.shared_expert.down_proj.weight": mx.array(
+            (rng.normal(0.0, 0.03, size=(h, si))).astype(np.float32), dtype=mx.bfloat16
+        ),
+        f"{prefix}.experts.gate_up_proj": mx.array(
+            (rng.normal(0.0, 0.03, size=(e, 2 * mi, h))).astype(np.float32), dtype=mx.bfloat16
+        ),
+        f"{prefix}.experts.down_proj": mx.array(
+            (rng.normal(0.0, 0.03, size=(e, h, mi))).astype(np.float32), dtype=mx.bfloat16
+        ),
+    }
+    if with_bias:
+        w[f"{prefix}.gate.bias"] = mx.array((rng.normal(0.0, 0.05, size=(e,))).astype(np.float32), dtype=mx.bfloat16)
+        w[f"{prefix}.shared_expert_gate.bias"] = mx.array(np.array([0.125], dtype=np.float32), dtype=mx.bfloat16)
+    return w
+
+
+@needs_metal
+def test_sparse_moe_fp32_router_metal_end_to_end_zero_ulp_parity_hw(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Zero-checkpoint Metal GPU parity test for `fs-2xvd` (`SparseMoeBlock` hoisted FP32 router).
+
+    Verifies on Metal GPU:
+      1. `B=1` vs `B=16` vs `B=32` `0.0 ULP` `uint32` bit-equality on BOTH `gate` (aligned + non-multiple-of-64 `H`
+         tail) AND `shared_expert_gate` (`E=1`, `<= 4 KiB` constant promotion) with `bias=False` and `bias=True`.
+      2. `NaN`/`+Inf`/`-Inf`/`0.0`/`1e4` peer-row isolation inside the SAME `simdgroup_float8x8` tile (`rows 0..7`).
+      3. CPU-vs-GPU and FP64 parity (`< 1e-5`) and zero top-k flips on adversarial sub-BF16-ULP tie-heavy weights.
+      4. `nn.QuantizedLinear` fallback, `3D [B, T, H]` + `T=0` inputs, and `fp32_router=False` legacy bypass.
+    """
+    import fast_qwen3.model as q3_model_mod
+    from fast_qwen3.model import Qwen3Config, SparseMoeBlock
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.gpu)
+    try:
+        prefix = "model.layers.0.mlp"
+
+        # 1. Both aligned tie-heavy `(H=128, E=32)` and non-multiple-of-64 tail `(H=131, E=35)`, bias=False/True
+        for shape_idx, (h, e, top_k, mi, si) in enumerate(((128, 32, 4, 64, 64), (131, 35, 4, 32, 32))):
+            for with_bias in (False, True):
+                rng = np.random.default_rng(202610 + shape_idx * 10 + int(with_bias))
+                cfg = Qwen3Config(
+                    hidden_size=h,
+                    intermediate_size=h,
+                    num_hidden_layers=1,
+                    num_attention_heads=2,
+                    num_key_value_heads=1,
+                    head_dim=32,
+                    vocab_size=64,
+                    tie_word_embeddings=True,
+                    full_attention_interval=1,
+                    layer_types=("full_attention",),
+                    linear_num_value_heads=2,
+                    linear_num_key_heads=1,
+                    linear_key_head_dim=32,
+                    linear_value_head_dim=32,
+                    linear_conv_kernel_dim=4,
+                    num_experts=e,
+                    num_experts_per_tok=top_k,
+                    moe_intermediate_size=mi,
+                    shared_expert_intermediate_size=si,
+                )
+                w = _make_synthetic_moe_block_weights(cfg, rng=rng, prefix=prefix, with_bias=with_bias)
+
+                # Craft adversarial sub-BF16-ULP tie-heavy router weights on experts `top_k - 1` and `top_k`
+                w_gate_np = (rng.normal(0.0, 0.03, size=(e, h))).astype(np.float32)
+                w_gate_np[: top_k + 1, : top_k + 2] = 0.0
+                for k in range(top_k - 1):
+                    w_gate_np[k, k] = 3.0
+                base_row = (rng.normal(0.0, 0.04, size=(h,))).astype(np.float32)
+                base_row[: top_k + 2] = 0.0
+                w_gate_np[top_k - 1] = base_row.copy()
+                w_gate_np[top_k] = base_row.copy()
+                w_gate_np[top_k - 1, top_k - 1] = 1.0
+                w_gate_np[top_k, top_k] = 1.0
+                w_gate_np[top_k - 1, top_k + 1] = 1.0 / 1024.0
+                w_gate_np[top_k, top_k + 1] = -1.0 / 1024.0
+                w[f"{prefix}.gate.weight"] = mx.array(w_gate_np, dtype=mx.bfloat16)
+                if with_bias:
+                    # Keep tie-heavy pair's biases equal so sub-BF16-ULP tie cliff stays active
+                    b_np = (rng.normal(0.0, 0.05, size=(e,))).astype(np.float32)
+                    b_np[top_k] = b_np[top_k - 1]
+                    w[f"{prefix}.gate.bias"] = mx.array(b_np, dtype=mx.bfloat16)
+
+                moe = SparseMoeBlock(cfg, w, prefix, fp32_router=True)
+                assert type(moe.gate) is nn.Linear and type(moe.shared_expert_gate) is nn.Linear
+                # Confirm shared_expert_gate weight <= 4 KiB (exercises MLX constant address-space promotion!)
+                assert moe.shared_expert_gate.weight.nbytes <= 4096
+
+                x_np = (rng.normal(0.0, 0.3, size=(32, h))).astype(np.float32)
+                x_np[:, : top_k - 1] = 1.0
+                for r in range(32):
+                    x_np[r, top_k - 1] = 1.0
+                    x_np[r, top_k] = 1.0
+                    x_np[r, top_k + 1] = 1.0 if (r % 2 == 0) else -1.0
+                x_32 = mx.array(x_np, dtype=mx.bfloat16)
+                mx.eval(moe.gate.weight, moe.shared_expert_gate.weight, x_32)
+
+                # Non-vacuous check: BF16 `nn.Linear` collapses sub-BF16-ULP ties on the tie-heavy pair
+                bf16_leg = np.asarray(moe.gate(x_32).astype(mx.float32))
+                assert int(np.sum(np.abs(bf16_leg[:, top_k - 1] - bf16_leg[:, top_k]) == 0.0)) >= 16
+
+                # Exact FP64 truth on exact BF16 wire values
+                x_f64 = np.asarray(x_32.astype(mx.float32), dtype=np.float64)
+                w_f64 = np.asarray(moe.gate.weight.astype(mx.float32), dtype=np.float64)
+                sg_f64 = np.asarray(moe.shared_expert_gate.weight.astype(mx.float32), dtype=np.float64)
+                ref_gate_f64 = x_f64 @ w_f64.T
+                ref_sg_f64 = x_f64 @ sg_f64.T
+                if with_bias:
+                    ref_gate_f64 = ref_gate_f64 + np.asarray(moe.gate.bias.astype(mx.float32), dtype=np.float64)
+                    ref_sg_f64 = ref_sg_f64 + np.asarray(
+                        moe.shared_expert_gate.bias.astype(mx.float32), dtype=np.float64
+                    )
+                ref_top_sets = [set(np.argsort(ref_gate_f64[r])[-top_k:].tolist()) for r in range(32)]
+
+                # CPU fallback reference on exact same tensors
+                mx.set_default_device(mx.cpu)
+                cpu_gate = np.asarray(moe._project_router_logits(moe.gate, x_32))
+                cpu_sg = np.asarray(moe._project_router_logits(moe.shared_expert_gate, x_32))
+                mx.set_default_device(mx.gpu)
+
+                # Spy end-to-end through `SparseMoeBlock.__call__` on Metal GPU
+                orig_router_fn = q3_model_mod.moe_gate_logits_fp32
+                orig_run_experts = moe._run_experts
+                captured: dict[str, list[mx.array]] = {"gate": [], "shared_gate": [], "expert_ids": []}
+
+                def spy_router(x_in: mx.array, w_in: mx.array, *, bias: mx.array | None = None) -> mx.array:
+                    out = orig_router_fn(x_in, w_in, bias=bias)
+                    if int(w_in.shape[0]) == e:
+                        captured["gate"].append(out)
+                    elif int(w_in.shape[0]) == 1:
+                        captured["shared_gate"].append(out)
+                    return out
+
+                def spy_run_experts(x_flat: mx.array, indices: mx.array) -> mx.array:
+                    captured["expert_ids"].append(indices)
+                    return orig_run_experts(x_flat, indices)
+
+                with monkeypatch.context() as mp:
+                    mp.setattr(q3_model_mod, "moe_gate_logits_fp32", spy_router)
+                    mp.setattr(moe, "_run_experts", spy_run_experts)
+
+                    # B=1 row-by-row GPU reference
+                    b1_gate_list, b1_sg_list, b1_ids_list = [], [], []
+                    for r in range(32):
+                        captured["gate"].clear()
+                        captured["shared_gate"].clear()
+                        captured["expert_ids"].clear()
+                        y_r = moe(x_32[r : r + 1])
+                        mx.eval(y_r, captured["gate"][0], captured["shared_gate"][0], captured["expert_ids"][0])
+                        assert len(captured["gate"]) == 1 and len(captured["shared_gate"]) == 1
+                        b1_gate_list.append(np.asarray(captured["gate"][0][0]))
+                        b1_sg_list.append(np.asarray(captured["shared_gate"][0][0]))
+                        b1_ids_list.append(np.asarray(captured["expert_ids"][0][0]))
+                    b1_gate = np.stack(b1_gate_list, axis=0)
+                    b1_sg = np.stack(b1_sg_list, axis=0)
+                    b1_ids = np.stack(b1_ids_list, axis=0)
+
+                    # FP64 + CPU-vs-GPU parity (< 1e-5) & zero top-k flips
+                    assert float(np.max(np.abs(b1_gate.astype(np.float64) - ref_gate_f64))) < 1e-5
+                    assert float(np.max(np.abs(b1_sg.astype(np.float64) - ref_sg_f64))) < 1e-5
+                    assert float(np.max(np.abs(b1_gate - cpu_gate))) < 1e-5
+                    assert float(np.max(np.abs(b1_sg - cpu_sg))) < 1e-5
+                    for r in range(32):
+                        assert set(int(v) for v in b1_ids[r]) == ref_top_sets[r]
+
+                    # B=16 and B=32 -> 0.0 ULP uint32 bit-exact vs B=1
+                    for batch in (16, 32):
+                        captured["gate"].clear()
+                        captured["shared_gate"].clear()
+                        captured["expert_ids"].clear()
+                        y_b = moe(x_32[:batch])
+                        mx.eval(y_b, captured["gate"][0], captured["shared_gate"][0], captured["expert_ids"][0])
+                        assert y_b.shape == (batch, h) and int(mx.sum(mx.isnan(y_b)).item()) == 0
+                        assert np.array_equal(
+                            np.asarray(captured["gate"][0]).view(np.uint32), b1_gate[:batch].view(np.uint32)
+                        )
+                        assert np.array_equal(
+                            np.asarray(captured["shared_gate"][0]).view(np.uint32), b1_sg[:batch].view(np.uint32)
+                        )
+                        assert np.array_equal(np.asarray(captured["expert_ids"][0]), b1_ids[:batch])
+
+                    # 3D `[B, T, H]` input (`(4, 8, H)`) + empty `T=0` (`(1, 0, H)`) on Metal GPU
+                    captured["gate"].clear()
+                    captured["shared_gate"].clear()
+                    captured["expert_ids"].clear()
+                    y_3d = moe(x_32.reshape(4, 8, h))
+                    mx.eval(y_3d, captured["gate"][0], captured["shared_gate"][0], captured["expert_ids"][0])
+                    assert y_3d.shape == (4, 8, h) and int(mx.sum(mx.isnan(y_3d)).item()) == 0
+                    assert np.array_equal(np.asarray(captured["gate"][0]).view(np.uint32), b1_gate.view(np.uint32))
+                    assert np.array_equal(np.asarray(captured["shared_gate"][0]).view(np.uint32), b1_sg.view(np.uint32))
+                    assert np.array_equal(np.asarray(captured["expert_ids"][0]), b1_ids)
+
+                    y_t0 = moe(mx.zeros((1, 0, h), dtype=mx.bfloat16))
+                    mx.eval(y_t0)
+                    assert y_t0.shape == (1, 0, h) and y_t0.dtype == mx.bfloat16
+
+                    # Adversarial peer rows inside the SAME 8-row `simdgroup_float8x8` tile (rows 0..7)
+                    # AND second tile (rows 16..23) must NEVER perturb clean rows (incl. rows 0, 6, 7)!
+                    x_adv_np = np.asarray(x_32.astype(mx.float32)).copy()
+                    poison_rows = {1: np.nan, 2: np.inf, 3: -np.inf, 4: 0.0, 5: 1e4, 17: np.nan, 18: np.inf, 19: 0.0}
+                    for pr, val in poison_rows.items():
+                        x_adv_np[pr, :] = val
+                    x_adv = mx.array(x_adv_np, dtype=mx.bfloat16)
+                    captured["gate"].clear()
+                    captured["shared_gate"].clear()
+                    captured["expert_ids"].clear()
+                    y_adv = moe(x_adv)
+                    mx.eval(y_adv, captured["gate"][0], captured["shared_gate"][0], captured["expert_ids"][0])
+                    clean_rows = [r for r in range(32) if r not in poison_rows]
+                    assert np.array_equal(
+                        np.asarray(captured["gate"][0])[clean_rows].view(np.uint32),
+                        b1_gate[clean_rows].view(np.uint32),
+                    )
+                    assert np.array_equal(
+                        np.asarray(captured["shared_gate"][0])[clean_rows].view(np.uint32),
+                        b1_sg[clean_rows].view(np.uint32),
+                    )
+                    assert np.array_equal(np.asarray(captured["expert_ids"][0])[clean_rows], b1_ids[clean_rows])
+
+        # 2. `nn.QuantizedLinear` fallback + `fp32_router=False` legacy bypass on Metal GPU
+        rng_q = np.random.default_rng(202699)
+        cfg_q = Qwen3Config(
+            hidden_size=128,
+            intermediate_size=128,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=32,
+            vocab_size=64,
+            tie_word_embeddings=True,
+            full_attention_interval=1,
+            layer_types=("full_attention",),
+            linear_num_value_heads=2,
+            linear_num_key_heads=1,
+            linear_key_head_dim=32,
+            linear_value_head_dim=32,
+            linear_conv_kernel_dim=4,
+            num_experts=16,
+            num_experts_per_tok=2,
+            moe_intermediate_size=64,
+            shared_expert_intermediate_size=64,
+        )
+        w_q = _make_synthetic_moe_block_weights(cfg_q, rng=rng_q, prefix=prefix, with_bias=True)
+        x_q = mx.array((rng_q.normal(0.0, 0.35, size=(16, 128))).astype(np.float32), dtype=mx.bfloat16)
+
+        for use_bias in (False, True):
+            w_cur = dict(w_q)
+            if not use_bias:
+                w_cur.pop(f"{prefix}.gate.bias")
+                w_cur.pop(f"{prefix}.shared_expert_gate.bias")
+            gq_w, gq_s, gq_b = mx.quantize(w_cur[f"{prefix}.gate.weight"], group_size=64, bits=4)
+            sgq_w, sgq_s, sgq_b = mx.quantize(w_cur[f"{prefix}.shared_expert_gate.weight"], group_size=64, bits=4)
+            w_cur[f"{prefix}.gate.weight"] = gq_w
+            w_cur[f"{prefix}.gate.scales"] = gq_s
+            w_cur[f"{prefix}.gate.biases"] = gq_b
+            w_cur[f"{prefix}.shared_expert_gate.weight"] = sgq_w
+            w_cur[f"{prefix}.shared_expert_gate.scales"] = sgq_s
+            w_cur[f"{prefix}.shared_expert_gate.biases"] = sgq_b
+
+            moe_q = SparseMoeBlock(cfg_q, w_cur, prefix, fp32_router=True)
+            assert type(moe_q.gate) is nn.QuantizedLinear and type(moe_q.shared_expert_gate) is nn.QuantizedLinear
+            y_q = moe_q(x_q)
+            rl_b1 = np.stack(
+                [np.asarray(moe_q._project_router_logits(moe_q.gate, x_q[i : i + 1])[0]) for i in range(16)],
+                axis=0,
+            )
+            rl_b16 = np.asarray(moe_q._project_router_logits(moe_q.gate, x_q))
+            sg_b1 = np.stack(
+                [
+                    np.asarray(moe_q._project_router_logits(moe_q.shared_expert_gate, x_q[i : i + 1])[0])
+                    for i in range(16)
+                ],
+                axis=0,
+            )
+            sg_b16 = np.asarray(moe_q._project_router_logits(moe_q.shared_expert_gate, x_q))
+            mx.eval(y_q)
+            assert y_q.shape == (16, 128) and int(mx.sum(mx.isnan(y_q)).item()) == 0
+            assert np.array_equal(rl_b16.view(np.uint32), rl_b1.view(np.uint32))
+            assert np.array_equal(sg_b16.view(np.uint32), sg_b1.view(np.uint32))
+
+        # Legacy `fp32_router=False` bypasses `moe_gate_logits_fp32` completely on Metal GPU
+        legacy_calls = 0
+        orig_router_fn = q3_model_mod.moe_gate_logits_fp32
+
+        def count_router(*args: Any, **kwargs: Any) -> mx.array:
+            nonlocal legacy_calls
+            legacy_calls += 1
+            return orig_router_fn(*args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(q3_model_mod, "moe_gate_logits_fp32", count_router)
+            moe_leg = SparseMoeBlock(cfg_q, w_q, prefix, fp32_router=False)
+            y_leg = moe_leg(x_q)
+            rl_leg = moe_leg._project_router_logits(moe_leg.gate, x_q)
+            rl_std = moe_leg.gate(x_q).astype(mx.float32)
+            sg_leg = moe_leg._project_router_logits(moe_leg.shared_expert_gate, x_q)
+            sg_std = moe_leg.shared_expert_gate(x_q).astype(mx.float32)
+            mx.eval(y_leg, rl_leg, rl_std, sg_leg, sg_std)
+            assert legacy_calls == 0
+            assert np.array_equal(np.asarray(rl_leg).view(np.uint32), np.asarray(rl_std).view(np.uint32))
+            assert np.array_equal(np.asarray(sg_leg).view(np.uint32), np.asarray(sg_std).view(np.uint32))
+            assert int(mx.sum(mx.isnan(y_leg)).item()) == 0
+    finally:
+        mx.clear_cache()
         mx.set_default_device(prev_dev)
 
 
