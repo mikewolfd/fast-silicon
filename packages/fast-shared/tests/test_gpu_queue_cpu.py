@@ -796,6 +796,32 @@ def test_fast_worker_delegate_skips_when_lock_inherited_or_custom_lock_without_t
     err_out = capsys.readouterr().err
     assert "skipped for custom --lock-path" in err_out
 
+    # (c) Generic FAST_SILICON_GPU_LOCK_HELD=1 (e.g. M5 lock held by parent fast-worker GPU job)
+    #     also bypasses delegation on default --lock-path to prevent nested M5 self-deadlock.
+    monkeypatch.setenv("FAST_SILICON_GPU_LOCK_HELD", "1")
+    monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD_PATH", raising=False)
+    marker_c = tmp_path / "m5_nested_ran.txt"
+    rc_c = gq_mod.main(
+        [
+            "run",
+            "--est-sec",
+            "5",
+            "--lock-path",
+            str(fake_default_lock),
+            "--queue-root",
+            str(qroot),
+            "--quiet",
+            "--",
+            sys.executable,
+            "-c",
+            f"from pathlib import Path; Path({str(marker_c)!r}).write_text('M5_NESTED_OK', encoding='utf-8')",
+        ]
+    )
+    assert rc_c == 0
+    assert called == [], f"Expected FAST_SILICON_GPU_LOCK_HELD=1 to bypass delegation, got {called}"
+    assert marker_c.read_text(encoding="utf-8") == "M5_NESTED_OK"
+
 
 def test_fast_worker_delegate_falls_back_cleanly_when_fast_worker_missing_cpu(
     tmp_path: Path, monkeypatch, capsys

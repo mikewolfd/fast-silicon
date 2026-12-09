@@ -469,6 +469,7 @@ class BoPFAgedSJFPolicy:
                 bool(active_cpu)
                 and not active_gpu
                 and not active_ane
+                and node.reserved_strict_job_id == job.job_id
                 and tel.burden_state == BurdenState.RESERVING_STRICT
                 and tel.active_jobs == 0
                 and all(
@@ -482,9 +483,11 @@ class BoPFAgedSJFPolicy:
                     "strict_needs_drain",
                     needs_strict_drain=True,
                 )
-            if q_active >= queue.max_concurrent:
+            effective_q_active = other_q_active if paused_cpu_only else q_active
+            if effective_q_active >= queue.max_concurrent:
                 return AdmissionDecision(
-                    False, f"queue_max_concurrent({q_active}/{queue.max_concurrent})"
+                    False,
+                    f"queue_max_concurrent({effective_q_active}/{queue.max_concurrent})",
                 )
             return AdmissionDecision(True, "admitted_strict")
 

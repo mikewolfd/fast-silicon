@@ -658,9 +658,12 @@ def _maybe_delegate_to_fast_worker(ns: argparse.Namespace) -> int | None:
     if ns.subcommand not in ("run", "status"):
         return None
 
-    # Guard 1: If an ancestor (including fast-worker itself!) already holds this lock,
+    # Guard 1: If an ancestor (including fast-worker itself on M4 or M5!) already holds a GPU lock,
     # execute via the local inherited fast path to avoid self-deadlock / re-submission loops.
-    if ns.subcommand == "run" and _is_lock_inherited(ns.lock_path):
+    if ns.subcommand == "run" and (
+        _is_lock_inherited(ns.lock_path)
+        or os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
+    ):
         return None
 
     # Guard 2: Do not silently hijack an explicit non-default --lock-path (e.g. isolated test lock

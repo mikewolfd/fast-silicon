@@ -2275,8 +2275,113 @@ def test_strict_admits_when_only_pausable_cpu_jobs_paused_under_reserving_strict
         assert c2.needs_strict_drain is False
         assert store.get_job("cpu-1").state == JobState.RUNNING
         assert store.get_job("bench-1").state == JobState.RUNNING
+
+        # 8. P1-2 regression: after bench-1 completes, stale DB telemetry still has
+        #    (RESERVING_STRICT, active_jobs=0) with reserved_strict_job_id=None while cpu-1 is
+        #    unpaused/running. A second strict bench-2 MUST NOT bypass strict_needs_drain in
+        #    either claim_next_job(telemetry=None) or explain_ranking!
+        store.complete_job(
+            "bench-1",
+            "m4-pro",
+            int(c2.job.fencing_token),
+            state=JobState.SUCCEEDED,
+            exit_code=0,
+            now=105.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench2.py"], mem_gb=8.0),
+            job_id="bench-2",
+            now=106.0,
+        )
+        st = store.build_cluster_status(include_why=True, now=106.5)
+        b2_rank = next(r for r in st.rankings if r["job_id"] == "bench-2")
+        assert b2_rank["eligible_nodes"] == []
+        assert any(
+            b["node_id"] == "m4-pro" and b["needs_strict_drain"] is True
+            for b in b2_rank["blocked_nodes"]
+        )
+
+        c3 = store.claim_next_job("m4-pro", now=107.0, telemetry=None)
+        assert c3.job is None
+        assert c3.needs_strict_drain is True
+        assert c3.reserved_job_id == "bench-2"
+
+        # 9. P1-2: While m4-pro has reserved_strict_job_id="bench-2", a different strict job
+        #    bench-3 is rejected with node_reserved_strict.
+        node_reserved_b2 = store.get_node("m4-pro")
+        assert node_reserved_b2 is not None and node_reserved_b2.reserved_strict_job_id == "bench-2"
+        bench3 = JobRecord(
+            job_id="bench-3",
+            spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench3.py"], mem_gb=8.0),
+        )
+        dec_other = policy.can_node_admit(node_reserved_b2, q_gpu, bench3, [pausable_cpu])
+        assert dec_other.admitted is False
+        assert dec_other.reason == "node_reserved_strict"
     finally:
         store.close()
+
+    # 10. P1-1 regression: strict job sharing a queue at max_concurrent with paused pausable CPU
+    #     job(s) is admitted on claim2 instead of hitting queue_max_concurrent and thrashing!
+    store_shared = StateStore(tmp_path / "pausable_shared_queue.db")
+    try:
+        store_shared.register_node(
+            "m4-pro",
+            _m4_pro_caps(),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+            now=200.0,
+        )
+        store_shared.upsert_queue(QueueConfig(name="shared-q", max_concurrent=1), now=200.0)
+        store_shared.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU,
+                ["python", "cpu.py"],
+                queue="shared-q",
+                mem_gb=4.0,
+                pausable=True,
+            ),
+            job_id="shared-cpu-1",
+            now=200.0,
+        )
+        c_scpu = store_shared.claim_next_job("m4-pro", now=201.0)
+        assert c_scpu.job is not None and c_scpu.job.job_id == "shared-cpu-1"
+
+        store_shared.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU,
+                ["python", "strict_cpu.py"],
+                queue="shared-q",
+                quiesce=QuiesceMode.STRICT,
+                mem_gb=4.0,
+            ),
+            job_id="shared-strict-1",
+            now=202.0,
+        )
+        c_s1 = store_shared.claim_next_job(
+            "m4-pro",
+            now=203.0,
+            telemetry=NodeTelemetry(
+                burden_state=BurdenState.BUSY_MANAGED,
+                free_uma_gb=32.0,
+                active_jobs=1,
+            ),
+        )
+        assert c_s1.job is None
+        assert c_s1.needs_strict_drain is True
+        assert c_s1.reserved_job_id == "shared-strict-1"
+
+        c_s2 = store_shared.claim_next_job(
+            "m4-pro",
+            now=204.0,
+            telemetry=NodeTelemetry(
+                burden_state=BurdenState.RESERVING_STRICT,
+                free_uma_gb=32.0,
+                active_jobs=0,
+            ),
+        )
+        assert c_s2.job is not None and c_s2.job.job_id == "shared-strict-1"
+        assert c_s2.needs_strict_drain is False
+    finally:
+        store_shared.close()
 
 
 
