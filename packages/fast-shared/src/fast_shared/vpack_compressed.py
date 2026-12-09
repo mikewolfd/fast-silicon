@@ -78,6 +78,8 @@ VALID_L5_R4_COMPAND_MODES: frozenset[str] = frozenset({"none", "dg_55_75", "dg_6
 L5R4CompandMode = Literal["none", "dg_55_75", "dg_65_75"]
 VALID_L5_R4_ALPHA_MODES: frozenset[str] = frozenset({"1a", "4a"})
 L5R4AlphaMode = Literal["1a", "4a"]
+VALID_DC_NEG_AGGS: frozenset[str] = frozenset({"sum", "mean", "max"})
+DCNegAgg = Literal["sum", "mean", "max"]
 
 DEFAULT_FWHT_SEED: int = 2026
 DEFAULT_DENSE_RERANK_TOP_R: int = 100
@@ -165,6 +167,205 @@ def validate_v3_codec(codec: str) -> VPackV3Codec:
             f"Unsupported vpack v3 codec {codec!r}; expected one of {sorted(VALID_VPACK_V3_CODECS)}"
         )
     return codec  # type: ignore[return-value]
+
+
+def validate_dc_neg_agg(neg_agg: str) -> DCNegAgg:
+    """Validate DC-MaxSim negative-query aggregation mode (`'sum'`, `'mean'`, or `'max'`)."""
+    if not isinstance(neg_agg, str) or neg_agg not in VALID_DC_NEG_AGGS:
+        raise ValueError(
+            f"Unsupported neg_agg {neg_agg!r}; expected one of {sorted(VALID_DC_NEG_AGGS)}"
+        )
+    return neg_agg  # type: ignore[return-value]
+
+
+def _validate_neg_weight(neg_weight: float) -> float:
+    if isinstance(neg_weight, (bool, np.bool_)) or not isinstance(
+        neg_weight, (int, float, np.integer, np.floating)
+    ):
+        raise ValueError(f"neg_weight must be a finite non-negative float, got {neg_weight!r}")
+    w = float(neg_weight)
+    if not math.isfinite(w) or w < 0.0 or w > float(np.finfo(np.float32).max):
+        raise ValueError(
+            f"neg_weight must be finite, >= 0.0, and representable in float32, got {neg_weight!r}"
+        )
+    return w
+
+
+def _validate_query_bits_opt(query_bits: int | None) -> int | None:
+    if query_bits is None:
+        return None
+    if isinstance(query_bits, (bool, np.bool_)) or not isinstance(query_bits, (int, np.integer)):
+        raise ValueError(f"query_bits must be 1, 4, or None, got {query_bits!r}")
+    qb = int(query_bits)
+    if qb not in (1, 4):
+        raise ValueError(f"query_bits must be 1, 4, or None, got {query_bits!r}")
+    return qb
+
+
+def _resolve_dc_top_k(k: int | None, top_k: int | None) -> int:
+    if k is not None and top_k is not None:
+        raise ValueError("Specify at most one of k or top_k, not both")
+    raw = 10 if (k is None and top_k is None) else (k if k is not None else top_k)
+    if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, np.integer)):
+        raise ValueError(f"k/top_k must be a positive integer, got {raw!r}")
+    val = int(raw)
+    if val <= 0:
+        raise ValueError(f"k/top_k must be positive, got {val}")
+    return val
+
+
+def _validate_doc_offsets(
+    doc_offsets: np.ndarray | Sequence[int],
+    n_vecs: int,
+) -> np.ndarray:
+    raw = np.asarray(doc_offsets)
+    if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.integer):
+        raise ValueError(f"doc_offsets must contain integers, got dtype={raw.dtype}")
+    if raw.ndim != 1 or raw.size < 1:
+        raise ValueError(f"doc_offsets must be 1D with length >= 1, got shape {raw.shape}")
+    # Overflow-free monotonicity & endpoint checks (never uses signed np.diff!)
+    if (
+        int(raw[0]) != 0
+        or int(raw[-1]) != int(n_vecs)
+        or (raw.size > 1 and bool(np.any(raw[1:] < raw[:-1])))
+    ):
+        raise ValueError(
+            f"doc_offsets must be 1D, non-decreasing, start at 0, and end at N={n_vecs}"
+        )
+    if int(raw[-1]) > int(np.iinfo(np.int32).max):
+        raise ValueError(f"doc_offsets[-1]={int(raw[-1])} exceeds int32 range")
+    if raw.dtype == np.int32 and raw.flags.c_contiguous:
+        return raw
+    return np.ascontiguousarray(raw, dtype=np.int32)
+
+
+def _resolve_dc_allow_filter(
+    allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None,
+    allow_mask: np.ndarray | None,
+    allow_bitset: np.ndarray | None,
+    n_docs: int,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Validate and resolve `(allow_ids, allow_mask, allow_bitset)` -> `(allow_bitset_u64, allowed_ids_i32)`."""
+    n_spec = int(allow_ids is not None) + int(allow_mask is not None) + int(allow_bitset is not None)
+    if n_spec == 0:
+        return None, None
+    if n_spec > 1:
+        raise ValueError("Specify at most one of allow_ids, allow_mask, or allow_bitset")
+    if allow_bitset is not None:
+        arr = np.asarray(allow_bitset)
+        if arr.dtype == np.bool_:
+            if arr.ndim != 1 or int(arr.shape[0]) != int(n_docs):
+                raise ValueError(
+                    f"Boolean allow_bitset must be 1D of length {n_docs}, got shape {arr.shape}"
+                )
+            mask = np.ascontiguousarray(arr, dtype=np.bool_)
+        elif arr.dtype == np.uint64:
+            if arr.ndim != 1:
+                raise ValueError(f"allow_bitset must be 1D uint64 array, got shape {arr.shape}")
+            mask = _cpu_kernels._unpack_allow_bitset_mask(arr, int(n_docs))
+            assert mask is not None
+        else:
+            raise ValueError(f"allow_bitset must have dtype uint64 or bool, got {arr.dtype}")
+        bitset = pack_allow_bitset(mask, int(n_docs))
+        allowed_i32 = np.flatnonzero(mask).astype(np.int32)
+        return bitset, allowed_i32
+    return _resolve_allow_filter(allow_ids, allow_mask, int(n_docs))
+
+
+def _validate_dc_queries_raw(
+    q_pos: np.ndarray,
+    q_neg: np.ndarray | None,
+    dim: int,
+) -> tuple[np.ndarray, np.ndarray | None, bool]:
+    """Validate positive/negative DC-MaxSim query shapes & finiteness -> 3D `[N_q, Q, D]` float32 (unnormalized)."""
+    qp_raw = np.asarray(q_pos)
+    if qp_raw.dtype == np.bool_ or not (
+        np.issubdtype(qp_raw.dtype, np.floating) or np.issubdtype(qp_raw.dtype, np.integer)
+    ):
+        raise ValueError(f"q_pos must be a numeric array, got dtype={qp_raw.dtype}")
+    qp = np.asarray(qp_raw, dtype=np.float32)
+    if qp.ndim == 1:
+        if int(qp.shape[0]) != dim:
+            raise ValueError(f"Expected 1D q_pos shape [{dim}], got {qp.shape}")
+        was_single = True
+        qp = qp[None, None, :]
+    elif qp.ndim == 2:
+        if int(qp.shape[1]) != dim:
+            raise ValueError(f"Expected 2D q_pos shape [Q+, {dim}], got {qp.shape}")
+        was_single = True
+        qp = qp[None, :, :]
+    elif qp.ndim == 3:
+        if int(qp.shape[2]) != dim:
+            raise ValueError(f"Expected 3D q_pos shape [N_q, Q+, {dim}], got {qp.shape}")
+        was_single = False
+    else:
+        raise ValueError(
+            f"Expected q_pos shape [{dim}], [Q+, {dim}], or [N_q, Q+, {dim}], got {qp.shape}"
+        )
+    if qp.size > 0 and not bool(np.all(np.isfinite(qp))):
+        raise ValueError("q_pos contains non-finite values (NaN or Inf)")
+
+    n_q = int(qp.shape[0])
+    qn: np.ndarray | None = None
+    if q_neg is not None:
+        qn_raw = np.asarray(q_neg)
+        if qn_raw.dtype == np.bool_ or not (
+            np.issubdtype(qn_raw.dtype, np.floating) or np.issubdtype(qn_raw.dtype, np.integer)
+        ):
+            raise ValueError(f"q_neg must be a numeric array, got dtype={qn_raw.dtype}")
+        qn_f32 = np.asarray(qn_raw, dtype=np.float32)
+        if was_single:
+            if qn_f32.ndim == 1:
+                if int(qn_f32.shape[0]) != dim:
+                    raise ValueError(f"Expected 1D q_neg shape [{dim}], got {qn_f32.shape}")
+                qn = qn_f32[None, None, :]
+            elif qn_f32.ndim == 2:
+                if int(qn_f32.shape[1]) != dim:
+                    raise ValueError(f"Expected 2D q_neg shape [Q-, {dim}], got {qn_f32.shape}")
+                qn = qn_f32[None, :, :]
+            else:
+                raise ValueError(
+                    f"Expected 1D [{dim}] or 2D [Q-, {dim}] q_neg for single-query q_pos, got {qn_f32.shape}"
+                )
+        else:
+            if qn_f32.ndim == 3:
+                if int(qn_f32.shape[2]) != dim:
+                    raise ValueError(f"Expected 3D q_neg shape [{n_q}, Q-, {dim}], got {qn_f32.shape}")
+                if int(qn_f32.shape[0]) != n_q:
+                    raise ValueError(
+                        f"q_neg batch size ({qn_f32.shape[0]}) != q_pos batch size ({n_q})"
+                    )
+                qn = qn_f32
+            elif qn_f32.ndim == 2 and int(qn_f32.shape[0]) == 0 and int(qn_f32.shape[1]) == dim:
+                qn = np.empty((n_q, 0, dim), dtype=np.float32)
+            else:
+                raise ValueError(
+                    f"Expected 3D [{n_q}, Q-, {dim}] q_neg for batched 3D q_pos, got {qn_f32.shape}"
+                )
+        if qn.size > 0 and not bool(np.all(np.isfinite(qn))):
+            raise ValueError("q_neg contains non-finite values (NaN or Inf)")
+
+    return (
+        np.ascontiguousarray(qp, dtype=np.float32),
+        np.ascontiguousarray(qn, dtype=np.float32) if qn is not None else None,
+        was_single,
+    )
+
+
+def _combine_dc_scores(
+    s_pos: np.ndarray,
+    s_neg: np.ndarray,
+    alpha: float,
+    valid_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute `s_pos - alpha * s_neg` in float32 while preserving sentinel `-1e30` on invalid/empty docs."""
+    a32 = np.float32(alpha)
+    if valid_mask is None or bool(np.all(valid_mask)):
+        return np.ascontiguousarray(s_pos - a32 * s_neg, dtype=np.float32)
+    out = np.full(s_pos.shape, np.float32(-1e30), dtype=np.float32)
+    if bool(np.any(valid_mask)):
+        out[..., valid_mask] = s_pos[..., valid_mask] - a32 * s_neg[..., valid_mask]
+    return out
 
 
 def resolve_v3_codec(
@@ -3252,6 +3453,268 @@ def maxsim_aggregate_cpu(token_scores: np.ndarray, doc_offsets: np.ndarray) -> n
         if j1 > j0:
             out[d] = np.float32(np.sum(np.max(ts[:, j0:j1], axis=1), dtype=np.float32))
     return out
+
+
+def _maxsim_aggregate_with_mode_cpu(
+    token_scores: np.ndarray,
+    doc_offsets: np.ndarray,
+    *,
+    agg: DCNegAgg = "sum",
+) -> np.ndarray:
+    """Aggregate `[Q_toks, N_doc_toks]` token scores into `[N_docs]` float32 via `sum`, `mean`, or `max`."""
+    eff_agg = validate_dc_neg_agg(agg)
+    if eff_agg == "sum":
+        return maxsim_aggregate_cpu(token_scores, doc_offsets)
+    ts = np.asarray(token_scores, dtype=np.float32)
+    if ts.ndim != 2:
+        raise ValueError(f"token_scores must be 2D [Q_toks, N_doc_toks], got shape {ts.shape}")
+    offs = np.asarray(doc_offsets, dtype=np.int64)
+    n_docs = int(offs.size) - 1
+    if n_docs <= 0:
+        return np.empty((0,), dtype=np.float32)
+    q_toks = int(ts.shape[0])
+    counts = np.diff(offs)
+    if q_toks == 0:
+        return np.where(counts > 0, np.float32(0.0), np.float32(-1e30)).astype(np.float32)
+    if bool(np.all(counts > 0)):
+        max_per_q = np.maximum.reduceat(ts, offs[:-1], axis=1)
+        if eff_agg == "mean":
+            return np.ascontiguousarray(
+                np.sum(max_per_q, axis=0, dtype=np.float32) / np.float32(q_toks),
+                dtype=np.float32,
+            )
+        return np.ascontiguousarray(np.max(max_per_q, axis=0), dtype=np.float32)
+    out = np.full((n_docs,), np.float32(-1e30), dtype=np.float32)
+    for d in range(n_docs):
+        j0, j1 = int(offs[d]), int(offs[d + 1])
+        if j1 > j0:
+            per_q = np.max(ts[:, j0:j1], axis=1)
+            if eff_agg == "mean":
+                out[d] = np.float32(np.sum(per_q, dtype=np.float32) / np.float32(q_toks))
+            else:
+                out[d] = np.float32(np.max(per_q))
+    return out
+
+
+def dc_maxsim_aggregate_cpu(
+    pos_token_scores: np.ndarray,
+    neg_token_scores: np.ndarray | None,
+    doc_offsets: np.ndarray | Sequence[int],
+    *,
+    neg_weight: float = 1.0,
+    neg_agg: DCNegAgg = "sum",
+) -> np.ndarray:
+    """Aggregate exact Difference-of-Convex `DC-MaxSim` document scores from token similarity matrices.
+
+    Computes `S_DC(Q+, Q-, D) = MaxSim(Q+, D) - neg_weight * Agg_neg(max_{d in D} s(q-, d))`
+    where `Agg_neg` is `'sum'` (exact `MaxSim(Q-, D)`), `'mean'`, or `'max'`. Empty documents
+    (`doc_offsets[d+1] == doc_offsets[d]`) preserve `-1e30` without sentinel cancellation.
+    When `neg_token_scores is None`, `neg_weight == 0.0`, or `Q- == 0`, returns the exact
+    bit-identical `maxsim_aggregate_cpu(pos_token_scores, doc_offsets)` output.
+    """
+    alpha = _validate_neg_weight(neg_weight)
+    eff_agg = validate_dc_neg_agg(neg_agg)
+    pos_raw = np.asarray(pos_token_scores)
+    if pos_raw.dtype == np.bool_ or not (
+        np.issubdtype(pos_raw.dtype, np.floating) or np.issubdtype(pos_raw.dtype, np.integer)
+    ):
+        raise ValueError(f"pos_token_scores must be numeric, got dtype={pos_raw.dtype}")
+    pos_ts = np.asarray(pos_raw, dtype=np.float32)
+    if pos_ts.ndim != 2:
+        raise ValueError(
+            f"pos_token_scores must be 2D [Q+, N_doc_toks], got shape {pos_ts.shape}"
+        )
+    if pos_ts.size > 0 and not bool(np.all(np.isfinite(pos_ts))):
+        raise ValueError("pos_token_scores contains non-finite values (NaN or Inf)")
+    n_toks = int(pos_ts.shape[1])
+    offs = _validate_doc_offsets(doc_offsets, n_toks)
+    n_docs = int(offs.size) - 1
+
+    neg_ts: np.ndarray | None = None
+    if neg_token_scores is not None:
+        neg_raw = np.asarray(neg_token_scores)
+        if neg_raw.dtype == np.bool_ or not (
+            np.issubdtype(neg_raw.dtype, np.floating) or np.issubdtype(neg_raw.dtype, np.integer)
+        ):
+            raise ValueError(f"neg_token_scores must be numeric, got dtype={neg_raw.dtype}")
+        neg_ts = np.asarray(neg_raw, dtype=np.float32)
+        if neg_ts.ndim != 2 or int(neg_ts.shape[1]) != n_toks:
+            raise ValueError(
+                f"neg_token_scores must be 2D [Q-, {n_toks}], got shape {neg_ts.shape}"
+            )
+        if neg_ts.size > 0 and not bool(np.all(np.isfinite(neg_ts))):
+            raise ValueError("neg_token_scores contains non-finite values (NaN or Inf)")
+
+    if n_docs <= 0:
+        return np.empty((0,), dtype=np.float32)
+    s_pos = maxsim_aggregate_cpu(pos_ts, offs)
+    if neg_ts is None or alpha == 0.0 or int(neg_ts.shape[0]) == 0:
+        return s_pos
+
+    s_neg = _maxsim_aggregate_with_mode_cpu(neg_ts, offs, agg=eff_agg)
+    return _combine_dc_scores(s_pos, s_neg, alpha, valid_mask=(np.diff(offs) > 0))
+
+
+def score_dc_maxsim_exact_cpu(
+    q_pos: np.ndarray,
+    doc_vecs: np.ndarray,
+    doc_offsets: np.ndarray | Sequence[int] | None = None,
+    *,
+    q_neg: np.ndarray | None = None,
+    neg_weight: float = 1.0,
+    neg_agg: DCNegAgg = "sum",
+    doc_scales: np.ndarray | None = None,
+    normalize_queries: bool = True,
+    allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
+    allow_mask: np.ndarray | None = None,
+    allow_bitset: np.ndarray | None = None,
+) -> np.ndarray:
+    """Exact CPU `DC-MaxSim` scorer over FP32, FP16, or symmetric INT8 (`doc_scales`) document sub-vectors.
+
+    Computes `S_DC(Q+, Q-, D) = MaxSim(Q+, D) - neg_weight * Agg_neg(max_{d in D} <q-, d>)`.
+    Supports single-doc (`doc_offsets=None` -> `[0, N_toks]`) and ragged multi-doc corpora,
+    single queries (`[D]` or `[Q+, D]` -> `[N_docs]`) and batched queries (`[N_q, Q+, D]` -> `[N_q, N_docs]`),
+    plus `allow_ids` / `allow_mask` / `allow_bitset` filtering (`-1e30` on empty or disallowed docs).
+    """
+    alpha = _validate_neg_weight(neg_weight)
+    eff_agg = validate_dc_neg_agg(neg_agg)
+    d_arr = np.asarray(doc_vecs)
+    if d_arr.ndim != 2:
+        raise ValueError(f"doc_vecs must be 2D [N_toks, D], got shape {d_arr.shape}")
+    n_toks, dim = int(d_arr.shape[0]), int(d_arr.shape[1])
+    if dim <= 0:
+        raise ValueError(f"doc_vecs embedding dim must be > 0, got {dim}")
+
+    is_int8 = d_arr.dtype == np.int8
+    scales_f32: np.ndarray | None = None
+    if is_int8:
+        if doc_scales is None:
+            raise ValueError("doc_scales is required when doc_vecs has dtype int8")
+        sc_raw = np.asarray(doc_scales)
+        if sc_raw.dtype == np.bool_ or not (
+            np.issubdtype(sc_raw.dtype, np.floating) or np.issubdtype(sc_raw.dtype, np.integer)
+        ):
+            raise ValueError(f"doc_scales must be numeric, got dtype={sc_raw.dtype}")
+        scales_f32 = np.ascontiguousarray(sc_raw, dtype=np.float32)
+        if scales_f32.ndim != 1 or int(scales_f32.shape[0]) != n_toks:
+            raise ValueError(f"doc_scales must have shape ({n_toks},), got {scales_f32.shape}")
+        if scales_f32.size > 0 and not bool(np.all(np.isfinite(scales_f32))):
+            raise ValueError("doc_scales contains non-finite values (NaN or Inf)")
+    else:
+        if doc_scales is not None:
+            raise ValueError("doc_scales is only valid when doc_vecs has dtype int8")
+        if d_arr.dtype == np.bool_ or not np.issubdtype(d_arr.dtype, np.floating):
+            raise ValueError(
+                f"doc_vecs must have floating or int8 dtype, got {d_arr.dtype}"
+            )
+        if d_arr.size > 0 and not bool(np.all(np.isfinite(d_arr))):
+            raise ValueError("doc_vecs contains non-finite values (NaN or Inf)")
+        if (
+            d_arr.size > 0
+            and d_arr.dtype.itemsize > 4
+            and float(np.max(np.abs(d_arr))) > float(np.finfo(np.float32).max)
+        ):
+            raise ValueError("doc_vecs contains values that overflow float32")
+
+    offs = (
+        np.array([0, n_toks], dtype=np.int32)
+        if doc_offsets is None
+        else _validate_doc_offsets(doc_offsets, n_toks)
+    )
+    n_docs = int(offs.size) - 1
+    allow_bs, allowed_docs = _resolve_dc_allow_filter(allow_ids, allow_mask, allow_bitset, n_docs)
+    qp_raw, qn_raw, was_single = _validate_dc_queries_raw(q_pos, q_neg, dim)
+    qp = l2_normalize_f32(qp_raw) if normalize_queries else qp_raw
+    qn = (
+        (l2_normalize_f32(qn_raw) if normalize_queries else qn_raw)
+        if qn_raw is not None
+        else None
+    )
+
+    n_q = int(qp.shape[0])
+    if n_q == 0 or n_docs == 0:
+        empty = np.empty((n_q, n_docs), dtype=np.float32)
+        return empty[0] if was_single else empty
+
+    out = np.full((n_q, n_docs), np.float32(-1e30), dtype=np.float32)
+    if allow_bs is not None:
+        assert allowed_docs is not None
+        active_docs = allowed_docs
+    else:
+        active_docs = np.arange(n_docs, dtype=np.int32)
+    n_active = int(active_docs.size)
+    if n_active == 0:
+        return out[0] if was_single else out
+
+    has_neg = qn is not None and alpha > 0.0 and int(qn.shape[1]) > 0
+    q_pos_toks = int(qp.shape[1])
+    chunk_toks = max(256, (16 << 20) // max(dim * 4, 1))
+
+    # Walk active_docs in memory-bounded token chunks (<= 16 MiB float32 temporary matrix)
+    a_starts = offs[active_docs]
+    a_ends = offs[active_docs + 1]
+    a_lens = a_ends - a_starts
+    a_lens_list = a_lens.tolist()
+    pos_idx = 0
+    while pos_idx < n_active:
+        tok_acc = 0
+        end_idx = pos_idx
+        while end_idx < n_active:
+            doc_len = a_lens_list[end_idx]
+            if end_idx > pos_idx and tok_acc + doc_len > chunk_toks:
+                break
+            tok_acc += doc_len
+            end_idx += 1
+
+        blk_docs = active_docs[pos_idx:end_idx]
+        blk_lens = a_lens[pos_idx:end_idx]
+        blk_offs = np.zeros((blk_docs.size + 1,), dtype=np.int32)
+        np.cumsum(blk_lens, out=blk_offs[1:])
+        if tok_acc > 0:
+            blk_starts = a_starts[pos_idx:end_idx]
+            blk_ends = a_ends[pos_idx:end_idx]
+            if allow_bs is None:
+                t0, t1 = int(blk_starts[0]), int(blk_ends[-1])
+                d_slice = d_arr[t0:t1]
+                sc_slice = scales_f32[t0:t1] if scales_f32 is not None else None
+            else:
+                spans = [
+                    np.arange(int(s), int(e), dtype=np.int32)
+                    for s, e in zip(blk_starts.tolist(), blk_ends.tolist())
+                    if e > s
+                ]
+                flat_t = np.concatenate(spans)
+                d_slice = d_arr[flat_t]
+                sc_slice = scales_f32[flat_t] if scales_f32 is not None else None
+
+            d_f32 = np.ascontiguousarray(d_slice, dtype=np.float32)
+            if is_int8:
+                assert sc_slice is not None
+                with np.errstate(over="ignore"):
+                    d_f32 *= sc_slice[:, None]
+            if not bool(np.all(np.isfinite(d_f32))):
+                raise ValueError("doc_vecs produced non-finite float32 values (overflow)")
+            valid_blk = blk_lens > 0
+            for qi in range(n_q):
+                if q_pos_toks == 0:
+                    s_pos_b = np.where(valid_blk, np.float32(0.0), np.float32(-1e30)).astype(
+                        np.float32
+                    )
+                else:
+                    pos_sims = (qp[qi] @ d_f32.T).astype(np.float32, copy=False)
+                    s_pos_b = maxsim_aggregate_cpu(pos_sims, blk_offs)
+                if not has_neg:
+                    out[qi, blk_docs] = s_pos_b
+                else:
+                    assert qn is not None
+                    neg_sims = (qn[qi] @ d_f32.T).astype(np.float32, copy=False)
+                    s_neg_b = _maxsim_aggregate_with_mode_cpu(neg_sims, blk_offs, agg=eff_agg)
+                    out[qi, blk_docs] = _combine_dc_scores(
+                        s_pos_b, s_neg_b, alpha, valid_mask=valid_blk
+                    )
+        pos_idx = end_idx
+
+    return out[0] if was_single else out
 
 
 # ---------------------------------------------------------------------------
@@ -6733,20 +7196,470 @@ class CompressedVPackIndex:
             out = e8_2b_score_dense_cpu(q_rot, q_const, self.codes_u32, self.scale_bias_f16)
         return out[0] if was_1d else out
 
+    def _score_maxsim_agg_raw(
+        self,
+        q_normed: np.ndarray,
+        offs: np.ndarray,
+        *,
+        agg: DCNegAgg,
+        use_metal: bool | Literal["auto"] | None,
+        eff_qbits: int,
+        query_vector_space: str | None,
+        fastscan: bool,
+        fastscan_polish_top_r: int,
+        allow_bitset: np.ndarray | None,
+        allowed_docs: np.ndarray | None,
+    ) -> np.ndarray:
+        """Internal multi-vector MaxSim / negative-agg scorer over validated 3D `[N_q, Q, D]` queries."""
+        n_q, q_toks = int(q_normed.shape[0]), int(q_normed.shape[1])
+        n_docs = int(offs.size) - 1
+        if n_q == 0 or n_docs == 0:
+            return np.empty((n_q, n_docs), dtype=np.float32)
+
+        nonempty_mask = np.diff(offs) > 0
+        if (allowed_docs is not None and int(allowed_docs.size) == 0) or self.num_vectors == 0:
+            return np.full((n_q, n_docs), np.float32(-1e30), dtype=np.float32)
+
+        if q_toks == 0:
+            valid = nonempty_mask.copy()
+            if allowed_docs is not None:
+                allow_m = np.zeros((n_docs,), dtype=np.bool_)
+                allow_m[allowed_docs] = True
+                valid &= allow_m
+            row = np.where(valid, np.float32(0.0), np.float32(-1e30)).astype(np.float32)
+            return np.ascontiguousarray(np.broadcast_to(row[None, :], (n_q, n_docs)).copy(), dtype=np.float32)
+
+        mx = _resolve_use_metal(use_metal)
+        can_metal_ms = (
+            mx is not None
+            and self.dim <= 2048
+            and (
+                (self.codec == "gw1b_fwht" and eff_qbits == 1)
+                or (self.codec == "pq4d_c16" and self.dim <= 1024)
+            )
+        )
+
+        out = np.empty((n_q, n_docs), dtype=np.float32)
+        if can_metal_ms:
+            assert mx is not None
+            bufs = self._get_mlx_buffers(mx)
+            offs_mx = (
+                bufs["doc_offsets"]
+                if (offs is self.doc_offsets_i32 and "doc_offsets" in bufs)
+                else mx.array(offs, dtype=mx.int32)
+            )
+
+            def _metal_doc_scores(q_toks_2d: np.ndarray) -> np.ndarray:
+                q_mx = mx.array(q_toks_2d, dtype=mx.float32)  # guard: allow-fp32
+                q_rot, q_bits, q_norm, q_const = q_center_fwht_pack_metal(
+                    q_mx, bufs["mu"], bufs["r1"], bufs["r2"]
+                )
+                if self.codec == "gw1b_fwht":
+                    sc_mx = gw1b_maxsim_score_metal(
+                        q_bits, q_norm, q_const, bufs["codes"], bufs["norms"], offs_mx, self.dim
+                    )
+                else:
+                    sc_mx = pq4d_c16_maxsim_score_metal(
+                        q_rot,
+                        q_const,
+                        bufs["codebook"],
+                        bufs["cb_half_n2"],
+                        bufs["codes"],
+                        offs_mx,
+                        bufs.get("scale_bias"),
+                    )
+                mx.eval(sc_mx)  # guard: allow-eval
+                return np.array(sc_mx, dtype=np.float32)
+
+            for qi in range(n_q):
+                if agg == "max" and q_toks > 1:
+                    best = _metal_doc_scores(q_normed[qi, 0:1])
+                    for tj in range(1, q_toks):
+                        best = np.maximum(best, _metal_doc_scores(q_normed[qi, tj : tj + 1]))
+                    out[qi] = best
+                else:
+                    sc = _metal_doc_scores(q_normed[qi])
+                    if agg == "mean" and q_toks > 1:
+                        sc = sc.copy()
+                        sc[nonempty_mask] = sc[nonempty_mask] / np.float32(q_toks)
+                    out[qi] = sc
+        elif fastscan and self.codec == "pq4d_c16":
+            assert self.codebook_f32 is not None
+            packed = self._get_pq4d_fastscan_blocks()
+            valid_div = nonempty_mask.copy()
+            if allowed_docs is not None:
+                allow_m = np.zeros((n_docs,), dtype=np.bool_)
+                allow_m[allowed_docs] = True
+                valid_div &= allow_m
+            for qi in range(n_q):
+                q_rot, _, _, q_const = prepare_queries_cpu(
+                    q_normed[qi], self.mu_f32, self._r1_f32, self._r2_f32
+                )
+                if agg == "max" and q_toks > 1:
+                    best = pq4d_c16_score_maxsim_fastscan(
+                        q_rot[0:1],
+                        q_const[0:1],
+                        self.codebook_f32,
+                        packed,
+                        offs,
+                        self.scale_bias_f16,
+                        raw_codes=self.codes_u32,
+                        polish_top_r=int(fastscan_polish_top_r),
+                        allow_bitset=allow_bitset,
+                    )
+                    for tj in range(1, q_toks):
+                        sc_j = pq4d_c16_score_maxsim_fastscan(
+                            q_rot[tj : tj + 1],
+                            q_const[tj : tj + 1],
+                            self.codebook_f32,
+                            packed,
+                            offs,
+                            self.scale_bias_f16,
+                            raw_codes=self.codes_u32,
+                            polish_top_r=int(fastscan_polish_top_r),
+                            allow_bitset=allow_bitset,
+                        )
+                        best = np.maximum(best, sc_j)
+                    out[qi] = best
+                else:
+                    sc = pq4d_c16_score_maxsim_fastscan(
+                        q_rot,
+                        q_const,
+                        self.codebook_f32,
+                        packed,
+                        offs,
+                        self.scale_bias_f16,
+                        raw_codes=self.codes_u32,
+                        polish_top_r=int(fastscan_polish_top_r),
+                        allow_bitset=allow_bitset,
+                    )
+                    if agg == "mean" and q_toks > 1:
+                        sc = sc.copy()
+                        sc[valid_div] = sc[valid_div] / np.float32(q_toks)
+                    out[qi] = sc
+        else:
+            use_metal_dense = (
+                use_metal
+                if (
+                    self.codec in ("e8_2b", "l5_r4")
+                    or (self.codec == "gw1b_fwht" and eff_qbits == 4)
+                )
+                else False
+            )
+            for qi in range(n_q):
+                tok_scores = self.score_dense(
+                    q_normed[qi],
+                    use_metal=use_metal_dense,
+                    query_bits=eff_qbits,
+                    query_vector_space=query_vector_space,
+                )
+                out[qi] = _maxsim_aggregate_with_mode_cpu(tok_scores, offs, agg=agg)
+
+        if not bool(np.all(nonempty_mask)):
+            out[:, ~nonempty_mask] = np.float32(-1e30)
+        if allowed_docs is not None:
+            allow_m = np.zeros((n_docs,), dtype=np.bool_)
+            allow_m[allowed_docs] = True
+            out[:, ~allow_m] = np.float32(-1e30)
+        return out
+
+    def _score_dc_maxsim_sparse_subset(
+        self,
+        qp_norm: np.ndarray,
+        qn_norm: np.ndarray | None,
+        offs: np.ndarray,
+        allowed_docs: np.ndarray,
+        *,
+        alpha: float,
+        neg_agg: DCNegAgg,
+        eff_qbits: int,
+        fastscan: bool,
+        fastscan_polish_top_r: int,
+    ) -> np.ndarray:
+        """O(n_allowed) sparse-filtered DC-MaxSim scorer sharing gathered subset tokens across `q_pos`/`q_neg`."""
+        n_q = int(qp_norm.shape[0])
+        n_docs = int(offs.size) - 1
+        n_allowed = int(allowed_docs.size)
+        out = np.full((n_q, n_docs), np.float32(-1e30), dtype=np.float32)
+        if n_q == 0 or n_allowed == 0 or self.num_vectors == 0:
+            return out
+
+        starts = offs[allowed_docs]
+        ends = offs[allowed_docs + 1]
+        lens = ends - starts
+        sub_offsets = np.zeros((n_allowed + 1,), dtype=np.int32)
+        np.cumsum(lens, out=sub_offsets[1:])
+        total_sub_toks = int(sub_offsets[-1])
+        if total_sub_toks == 0:
+            return out
+
+        spans = [
+            np.arange(int(s), int(e), dtype=np.int32)
+            for s, e in zip(starts.tolist(), ends.tolist())
+            if e > s
+        ]
+        flat_toks = np.concatenate(spans)
+        valid_sub = lens > 0
+        q_pos_toks = int(qp_norm.shape[1])
+        has_neg = qn_norm is not None and alpha > 0.0 and int(qn_norm.shape[1]) > 0
+
+        use_pq_fs = fastscan and self.codec == "pq4d_c16" and total_sub_toks >= 128
+        sub_codes_u32 = (
+            np.ascontiguousarray(self.codes_u32[flat_toks], dtype=np.uint32) if use_pq_fs else None
+        )
+        sub_packed = (
+            pack_pq4d_c16_fastscan_blocks(sub_codes_u32) if sub_codes_u32 is not None else None
+        )
+        sub_sb_f16 = (
+            np.ascontiguousarray(self.scale_bias_f16[flat_toks], dtype=np.float16)
+            if (use_pq_fs and self.scale_bias_f16 is not None)
+            else None
+        )
+
+        def _score_sub_one(q_2d: np.ndarray, agg: DCNegAgg) -> np.ndarray:
+            qt = int(q_2d.shape[0])
+            if qt == 0:
+                return np.where(valid_sub, np.float32(0.0), np.float32(-1e30)).astype(np.float32)
+            q_rot, q_bits, q_norm, q_const = prepare_queries_cpu(
+                q_2d, self.mu_f32, self._r1_f32, self._r2_f32
+            )
+            if sub_packed is not None:
+                assert self.codebook_f32 is not None
+                if agg == "max" and qt > 1:
+                    best = pq4d_c16_score_maxsim_fastscan(
+                        q_rot[0:1],
+                        q_const[0:1],
+                        self.codebook_f32,
+                        sub_packed,
+                        sub_offsets,
+                        sub_sb_f16,
+                        raw_codes=sub_codes_u32,
+                        polish_top_r=int(fastscan_polish_top_r),
+                    )
+                    for tj in range(1, qt):
+                        sc_j = pq4d_c16_score_maxsim_fastscan(
+                            q_rot[tj : tj + 1],
+                            q_const[tj : tj + 1],
+                            self.codebook_f32,
+                            sub_packed,
+                            sub_offsets,
+                            sub_sb_f16,
+                            raw_codes=sub_codes_u32,
+                            polish_top_r=int(fastscan_polish_top_r),
+                        )
+                        best = np.maximum(best, sc_j)
+                    return best
+                sc = pq4d_c16_score_maxsim_fastscan(
+                    q_rot,
+                    q_const,
+                    self.codebook_f32,
+                    sub_packed,
+                    sub_offsets,
+                    sub_sb_f16,
+                    raw_codes=sub_codes_u32,
+                    polish_top_r=int(fastscan_polish_top_r),
+                )
+                if agg == "mean" and qt > 1:
+                    sc = sc.copy()
+                    sc[valid_sub] = sc[valid_sub] / np.float32(qt)
+                return sc
+            tok_sc = self._score_dense_subset_cpu(
+                q_rot, q_bits, q_norm, q_const, flat_toks, query_bits=eff_qbits
+            )
+            return _maxsim_aggregate_with_mode_cpu(tok_sc, sub_offsets, agg=agg)
+
+        for qi in range(n_q):
+            s_pos_sub = (
+                np.where(valid_sub, np.float32(0.0), np.float32(-1e30)).astype(np.float32)
+                if q_pos_toks == 0
+                else _score_sub_one(qp_norm[qi], "sum")
+            )
+            if not has_neg:
+                out[qi, allowed_docs] = s_pos_sub
+            else:
+                assert qn_norm is not None
+                s_neg_sub = _score_sub_one(qn_norm[qi], neg_agg)
+                out[qi, allowed_docs] = _combine_dc_scores(
+                    s_pos_sub, s_neg_sub, alpha, valid_mask=valid_sub
+                )
+        return out
+
+    def score_dc_maxsim(
+        self,
+        q_pos: np.ndarray,
+        q_neg: np.ndarray | None = None,
+        *,
+        neg_weight: float = 1.0,
+        neg_agg: DCNegAgg = "sum",
+        doc_offsets: np.ndarray | Sequence[int] | None = None,
+        use_metal: bool | Literal["auto"] | None = "auto",
+        query_bits: int | None = None,
+        query_vector_space: str | None = None,
+        fastscan: bool = False,
+        fastscan_polish_top_r: int = 64,
+        allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
+        allow_mask: np.ndarray | None = None,
+        allow_bitset: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Compute exact Difference-of-Convex `DC-MaxSim` document scores over existing `.vpack v3` codecs.
+
+        Computes `S_DC(Q+, Q-, D) = MaxSim(Q+, D) - neg_weight * Agg_neg(max_{d in D} s(q-, d))`
+        with zero index format changes and zero extra index RAM across `gw1b_fwht` (`query_bits=1`
+        or `4`), `pq4d_c16`, `e8_2b`, and `l5_r4`. When `q_neg is None`, `neg_weight == 0.0`, or
+        `q_neg` is empty (`Q- == 0`), returns exact bit-identical `score_maxsim` scores.
+        """
+        if self.codes_u32 is None:
+            raise ValueError("CompressedVPackIndex views have been released")
+        validate_vector_space_match(
+            self.vector_space,
+            query_vector_space,
+            context="CompressedVPackIndex.score_dc_maxsim",
+        )
+        alpha = _validate_neg_weight(neg_weight)
+        eff_agg = validate_dc_neg_agg(neg_agg)
+        qb_opt = _validate_query_bits_opt(query_bits)
+        eff_qbits = qb_opt if qb_opt is not None else (1 if self.codec == "gw1b_fwht" else 4)
+        _resolve_use_metal(use_metal)
+
+        offs = (
+            _validate_doc_offsets(doc_offsets, self.num_vectors)
+            if doc_offsets is not None
+            else self.doc_offsets_i32
+        )
+        if offs is None:
+            raise ValueError("score_dc_maxsim requires `doc_offsets` on the index or as an argument")
+        if doc_offsets is None:
+            offs = _validate_doc_offsets(offs, self.num_vectors)
+        n_docs = int(offs.size) - 1
+
+        allow_bs, allowed_docs = _resolve_dc_allow_filter(allow_ids, allow_mask, allow_bitset, n_docs)
+        qp_raw, qn_raw, was_single = _validate_dc_queries_raw(q_pos, q_neg, self.dim)
+        n_q = int(qp_raw.shape[0])
+        if n_q == 0 or n_docs == 0:
+            empty = np.empty((n_q, n_docs), dtype=np.float32)
+            return empty[0] if was_single else empty
+
+        has_neg = qn_raw is not None and alpha > 0.0 and int(qn_raw.shape[1]) > 0
+        # Zero-overhead bit-identical identity path when positive-only & unfiltered
+        if (
+            not has_neg
+            and allow_bs is None
+            and qb_opt is None
+            and int(qp_raw.shape[1]) > 0
+            and self.num_vectors > 0
+        ):
+            out = self.score_maxsim(
+                qp_raw,
+                doc_offsets=None if doc_offsets is None else offs,
+                use_metal=use_metal,
+                query_vector_space=query_vector_space,
+                fastscan=fastscan,
+                fastscan_polish_top_r=fastscan_polish_top_r,
+            )
+            return out[0] if was_single else out
+
+        qp_norm = l2_normalize_f32(qp_raw)
+        qn_norm = l2_normalize_f32(qn_raw) if has_neg and qn_raw is not None else None
+
+        if allowed_docs is not None and (int(allowed_docs.size) * 4 <= n_docs or int(allowed_docs.size) <= 512):
+            out = self._score_dc_maxsim_sparse_subset(
+                qp_norm,
+                qn_norm,
+                offs,
+                allowed_docs,
+                alpha=alpha,
+                neg_agg=eff_agg,
+                eff_qbits=eff_qbits,
+                fastscan=fastscan,
+                fastscan_polish_top_r=fastscan_polish_top_r,
+            )
+            return out[0] if was_single else out
+
+        s_pos = self._score_maxsim_agg_raw(
+            qp_norm,
+            offs,
+            agg="sum",
+            use_metal=use_metal,
+            eff_qbits=eff_qbits,
+            query_vector_space=query_vector_space,
+            fastscan=fastscan,
+            fastscan_polish_top_r=fastscan_polish_top_r,
+            allow_bitset=allow_bs,
+            allowed_docs=allowed_docs,
+        )
+        if not has_neg:
+            return s_pos[0] if was_single else s_pos
+
+        assert qn_norm is not None
+        s_neg = self._score_maxsim_agg_raw(
+            qn_norm,
+            offs,
+            agg=eff_agg,
+            use_metal=use_metal,
+            eff_qbits=eff_qbits,
+            query_vector_space=query_vector_space,
+            fastscan=fastscan,
+            fastscan_polish_top_r=fastscan_polish_top_r,
+            allow_bitset=allow_bs,
+            allowed_docs=allowed_docs,
+        )
+        valid_mask = np.diff(offs) > 0
+        if allowed_docs is not None:
+            allow_m = np.zeros((n_docs,), dtype=np.bool_)
+            allow_m[allowed_docs] = True
+            valid_mask &= allow_m
+        out = _combine_dc_scores(s_pos, s_neg, alpha, valid_mask=valid_mask)
+        return out[0] if was_single else out
+
     def score_maxsim(
         self,
         query_toks: np.ndarray,
         *,
         doc_offsets: np.ndarray | Sequence[int] | None = None,
         use_metal: bool | Literal["auto"] | None = "auto",
+        query_bits: int | None = None,
         query_vector_space: str | None = None,
         fastscan: bool = False,
         fastscan_polish_top_r: int = 64,
+        q_neg: np.ndarray | None = None,
+        neg_weight: float = 1.0,
+        neg_agg: DCNegAgg = "sum",
+        allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
+        allow_mask: np.ndarray | None = None,
+        allow_bitset: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Compute Stage-1 compressed `MaxSim` document scores.
+        """Compute Stage-1 compressed `MaxSim` (or opt-in `DC-MaxSim` when `q_neg` is given) document scores.
 
         Accepts `[Q_toks, D]` (returns `[N_docs]`) or `[N_q, Q_toks, D]` (returns `[N_q, N_docs]`).
+        When `q_neg is None` and optional DC/filter arguments are omitted, executes the zero-overhead
+        bit-identical legacy `MaxSim` fast path.
         """
+        if (
+            q_neg is not None
+            or type(neg_weight) not in (int, float)
+            or neg_weight != 1.0
+            or type(neg_agg) is not str
+            or neg_agg != "sum"
+            or query_bits is not None
+            or allow_ids is not None
+            or allow_mask is not None
+            or allow_bitset is not None
+        ):
+            return self.score_dc_maxsim(
+                query_toks,
+                q_neg,
+                neg_weight=neg_weight,
+                neg_agg=neg_agg,
+                doc_offsets=doc_offsets,
+                use_metal=use_metal,
+                query_bits=query_bits,
+                query_vector_space=query_vector_space,
+                fastscan=fastscan,
+                fastscan_polish_top_r=fastscan_polish_top_r,
+                allow_ids=allow_ids,
+                allow_mask=allow_mask,
+                allow_bitset=allow_bitset,
+            )
         validate_vector_space_match(
             self.vector_space,
             query_vector_space,
@@ -7535,6 +8448,247 @@ class CompressedVPackIndex:
                 out_sc[qi, :eff_k] = sub_vals[order]
         return out_idx, out_sc
 
+    @staticmethod
+    def _rerank_dc_maxsim_fp16_doc(
+        q_pos_f16: np.ndarray,
+        q_neg_f16: np.ndarray | None,
+        tok_f32: np.ndarray,
+        alpha: float,
+        neg_agg: DCNegAgg,
+    ) -> np.float32:
+        s_p = (
+            np.float32(0.0)
+            if int(q_pos_f16.shape[0]) == 0
+            else np.float32(np.sum(np.max(q_pos_f16 @ tok_f32.T, axis=1), dtype=np.float32))
+        )
+        if q_neg_f16 is None or alpha == 0.0 or int(q_neg_f16.shape[0]) == 0:
+            return s_p
+        neg_per_q = np.max(q_neg_f16 @ tok_f32.T, axis=1)
+        if neg_agg == "sum":
+            s_n = np.float32(np.sum(neg_per_q, dtype=np.float32))
+        elif neg_agg == "mean":
+            s_n = np.float32(np.sum(neg_per_q, dtype=np.float32) / np.float32(neg_per_q.shape[0]))
+        else:
+            s_n = np.float32(np.max(neg_per_q))
+        return np.float32(s_p - np.float32(alpha) * s_n)
+
+    def search_dc_maxsim(
+        self,
+        q_pos: np.ndarray,
+        q_neg: np.ndarray | None = None,
+        k: int | None = None,
+        *,
+        top_k: int | None = None,
+        neg_weight: float = 1.0,
+        neg_agg: DCNegAgg = "sum",
+        doc_offsets: np.ndarray | Sequence[int] | None = None,
+        rerank_top_r: int = DEFAULT_MAXSIM_RERANK_TOP_R,
+        rerank_fp16: np.ndarray | None = None,
+        use_metal: bool | Literal["auto"] | None = "auto",
+        query_bits: int | None = None,
+        query_vector_space: str | None = None,
+        allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
+        allow_mask: np.ndarray | None = None,
+        allow_bitset: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Search Multi-Vector index with exact Difference-of-Convex `DC-MaxSim` returning `(top_k_docs, top_k_scores)`.
+
+        Computes Stage-1 compressed DC-MaxSim (`MaxSim(q_pos, D) - neg_weight * Agg_neg(q_neg, D)`)
+        across all allowed documents and optionally reranks the top `rerank_top_r` candidates using
+        exact FP16 DC-MaxSim. Supports `allow_ids`, `allow_mask`, and packed `allow_bitset` with
+        strict in-scan filtering (0 leaked disallowed docs). When `q_neg is None`, `neg_weight == 0.0`,
+        or `q_neg` is empty, delegates to the zero-overhead bit-identical `search_maxsim` path.
+        """
+        if self.codes_u32 is None:
+            raise ValueError("CompressedVPackIndex views have been released")
+        validate_vector_space_match(
+            self.vector_space,
+            query_vector_space,
+            context="CompressedVPackIndex.search_dc_maxsim",
+        )
+        eff_k_req = _resolve_dc_top_k(k, top_k)
+        alpha = _validate_neg_weight(neg_weight)
+        eff_agg = validate_dc_neg_agg(neg_agg)
+        qb_opt = _validate_query_bits_opt(query_bits)
+        if isinstance(rerank_top_r, (bool, np.bool_)) or not isinstance(
+            rerank_top_r, (int, np.integer)
+        ) or int(rerank_top_r) < 0:
+            raise ValueError(f"rerank_top_r must be a non-negative integer, got {rerank_top_r!r}")
+        _resolve_use_metal(use_metal)
+
+        offs = (
+            _validate_doc_offsets(doc_offsets, self.num_vectors)
+            if doc_offsets is not None
+            else self.doc_offsets_i32
+        )
+        if offs is None:
+            raise ValueError("search_dc_maxsim requires `doc_offsets` on the index or as an argument")
+        if doc_offsets is None:
+            offs = _validate_doc_offsets(offs, self.num_vectors)
+        n_docs = int(offs.size) - 1
+
+        allow_bs, allowed_docs = _resolve_dc_allow_filter(allow_ids, allow_mask, allow_bitset, n_docs)
+        qp_raw, qn_raw, was_single = _validate_dc_queries_raw(q_pos, q_neg, self.dim)
+        n_q = int(qp_raw.shape[0])
+
+        rr_store: np.ndarray | None = rerank_fp16 if rerank_fp16 is not None else self.rerank_fp16
+        if rr_store is not None:
+            rr_arr = np.asarray(rr_store)
+            if rr_arr.dtype == np.bool_ or not np.issubdtype(rr_arr.dtype, np.floating):
+                raise ValueError(f"rerank_fp16 must have floating dtype, got {rr_arr.dtype}")
+            if rr_arr.ndim != 2 or rr_arr.shape != (self.num_vectors, self.dim):
+                raise ValueError(
+                    f"rerank_fp16 must have shape ({self.num_vectors}, {self.dim}), got {rr_arr.shape}"
+                )
+            rr_store = (
+                rr_arr
+                if (rr_arr.dtype == np.float16 and rr_arr.flags.c_contiguous)
+                else np.ascontiguousarray(rr_arr, dtype=np.float16)
+            )
+
+        if n_q == 0 or n_docs == 0:
+            ei = np.full((n_q, eff_k_req), -1, dtype=np.int32)
+            es = np.full((n_q, eff_k_req), np.float32(-1e30), dtype=np.float32)
+            return (ei[0], es[0]) if was_single else (ei, es)
+
+        has_neg = qn_raw is not None and alpha > 0.0 and int(qn_raw.shape[1]) > 0
+        if (
+            not has_neg
+            and qb_opt is None
+            and int(qp_raw.shape[1]) > 0
+            and self.num_vectors > 0
+        ):
+            top_i, top_s = self.search_maxsim(
+                qp_raw,
+                k=eff_k_req,
+                doc_offsets=None if doc_offsets is None else offs,
+                rerank_top_r=int(rerank_top_r),
+                rerank_fp16=rr_store if rerank_fp16 is not None else None,
+                use_metal=use_metal,
+                query_vector_space=query_vector_space,
+                allow_ids=allowed_docs if allow_bs is not None else None,
+            )
+            return (top_i[0], top_s[0]) if was_single else (top_i, top_s)
+
+        cand_pool = allowed_docs if allowed_docs is not None else np.arange(n_docs, dtype=np.int32)
+        n_cand = int(cand_pool.size)
+        out_idx = np.full((n_q, eff_k_req), -1, dtype=np.int32)
+        out_sc = np.full((n_q, eff_k_req), np.float32(-1e30), dtype=np.float32)
+        if n_cand == 0:
+            return (out_idx[0], out_sc[0]) if was_single else (out_idx, out_sc)
+
+        # Consistent across unfiltered, sparse, and dense filters: if all candidate docs are empty, return (-1, -1e30)
+        cand_starts = offs[cand_pool]
+        cand_ends = offs[cand_pool + 1]
+        cand_lens = cand_ends - cand_starts
+        total_cand_toks = int(np.sum(cand_lens, dtype=np.int64))
+        if total_cand_toks == 0:
+            return (out_idx[0], out_sc[0]) if was_single else (out_idx, out_sc)
+
+        eff_k = min(eff_k_req, n_cand)
+        eff_r = min(max(eff_k, int(rerank_top_r)), n_cand)
+        qp_norm = l2_normalize_f32(qp_raw)
+        qn_norm = l2_normalize_f32(qn_raw) if has_neg and qn_raw is not None else None
+
+        # Sparse filter exact FP16 fast path when all allowed docs fit within rerank budget
+        if allowed_docs is not None and (n_cand * 4 <= n_docs or n_cand <= 512):
+            sub_offsets = np.zeros((n_cand + 1,), dtype=np.int32)
+            np.cumsum(cand_lens, out=sub_offsets[1:])
+            if rr_store is not None and eff_r >= n_cand and total_cand_toks <= 8192:
+                spans = [
+                    np.arange(int(s), int(e), dtype=np.int32)
+                    for s, e in zip(cand_starts.tolist(), cand_ends.tolist())
+                    if e > s
+                ]
+                flat_toks = np.concatenate(spans)
+                rr_sub = rr_store[flat_toks].astype(np.float32)
+                valid_sub = cand_lens > 0
+                q_pos_toks = int(qp_norm.shape[1])
+                for qi in range(n_q):
+                    if q_pos_toks == 0:
+                        s_pos_sub = np.where(valid_sub, np.float32(0.0), np.float32(-1e30)).astype(
+                            np.float32
+                        )
+                    else:
+                        q_pos_f16 = qp_norm[qi].astype(np.float16).astype(np.float32)
+                        s_pos_sub = maxsim_aggregate_cpu(
+                            (q_pos_f16 @ rr_sub.T).astype(np.float32), sub_offsets
+                        )
+                    if not has_neg:
+                        doc_sc = s_pos_sub
+                    else:
+                        assert qn_norm is not None
+                        q_neg_f16 = qn_norm[qi].astype(np.float16).astype(np.float32)
+                        s_neg_sub = _maxsim_aggregate_with_mode_cpu(
+                            (q_neg_f16 @ rr_sub.T).astype(np.float32), sub_offsets, agg=eff_agg
+                        )
+                        doc_sc = _combine_dc_scores(s_pos_sub, s_neg_sub, alpha, valid_mask=valid_sub)
+                    part = (
+                        np.argpartition(-doc_sc, eff_k - 1)[:eff_k]
+                        if eff_k < n_cand
+                        else np.arange(n_cand)
+                    )
+                    cids = allowed_docs[part]
+                    sub_vals = doc_sc[part]
+                    order = np.lexsort((cids, -sub_vals))
+                    out_idx[qi, :eff_k] = cids[order]
+                    out_sc[qi, :eff_k] = sub_vals[order]
+                return (out_idx[0], out_sc[0]) if was_single else (out_idx, out_sc)
+
+        stage1 = self.score_dc_maxsim(
+            qp_raw,
+            qn_raw if has_neg else None,
+            neg_weight=alpha,
+            neg_agg=eff_agg,
+            doc_offsets=None if doc_offsets is None else offs,
+            use_metal=use_metal,
+            query_bits=qb_opt,
+            query_vector_space=query_vector_space,
+            fastscan=(self.codec == "pq4d_c16"),
+            fastscan_polish_top_r=max(64, eff_r),
+            allow_bitset=allow_bs,
+        )
+        for qi in range(n_q):
+            row = stage1[qi, cand_pool]
+            if rr_store is not None:
+                loc_c = (
+                    np.argpartition(-row, eff_r - 1)[:eff_r]
+                    if eff_r < n_cand
+                    else np.arange(n_cand)
+                )
+                cand_docs = cand_pool[loc_c]
+                q_pos_f16 = qp_norm[qi].astype(np.float16).astype(np.float32)
+                q_neg_f16 = (
+                    qn_norm[qi].astype(np.float16).astype(np.float32)
+                    if (has_neg and qn_norm is not None)
+                    else None
+                )
+                cand_sc = np.empty((cand_docs.size,), dtype=np.float32)
+                for ci, d_id in enumerate(cand_docs.tolist()):
+                    j0, j1 = int(offs[d_id]), int(offs[d_id + 1])
+                    if j1 <= j0:
+                        cand_sc[ci] = np.float32(-1e30)
+                    else:
+                        tok_f32 = rr_store[j0:j1].astype(np.float32)
+                        cand_sc[ci] = self._rerank_dc_maxsim_fp16_doc(
+                            q_pos_f16, q_neg_f16, tok_f32, alpha, eff_agg
+                        )
+                order = np.lexsort((cand_docs, -cand_sc))[:eff_k]
+                out_idx[qi, :eff_k] = cand_docs[order]
+                out_sc[qi, :eff_k] = cand_sc[order]
+            else:
+                loc_c = (
+                    np.argpartition(-row, eff_k - 1)[:eff_k]
+                    if eff_k < n_cand
+                    else np.arange(n_cand)
+                )
+                cand_docs = cand_pool[loc_c]
+                sub_vals = row[loc_c]
+                order = np.lexsort((cand_docs, -sub_vals))
+                out_idx[qi, :eff_k] = cand_docs[order]
+                out_sc[qi, :eff_k] = sub_vals[order]
+        return (out_idx[0], out_sc[0]) if was_single else (out_idx, out_sc)
+
     def search_maxsim(
         self,
         query_toks: np.ndarray,
@@ -7544,11 +8698,41 @@ class CompressedVPackIndex:
         rerank_top_r: int = DEFAULT_MAXSIM_RERANK_TOP_R,
         rerank_fp16: np.ndarray | None = None,
         use_metal: bool | Literal["auto"] | None = "auto",
+        query_bits: int | None = None,
         query_vector_space: str | None = None,
         allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
         allow_mask: np.ndarray | None = None,
+        allow_bitset: np.ndarray | None = None,
+        q_neg: np.ndarray | None = None,
+        neg_weight: float = 1.0,
+        neg_agg: DCNegAgg = "sum",
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Search Multi-Vector `MaxSim` index returning `(top_k_docs, top_k_scores)`."""
+        """Search Multi-Vector `MaxSim` (or opt-in `DC-MaxSim` when `q_neg` is given) returning `(top_k_docs, top_k_scores)`."""
+        if (
+            q_neg is not None
+            or type(neg_weight) not in (int, float)
+            or neg_weight != 1.0
+            or type(neg_agg) is not str
+            or neg_agg != "sum"
+            or query_bits is not None
+            or allow_bitset is not None
+        ):
+            return self.search_dc_maxsim(
+                query_toks,
+                q_neg,
+                k=k,
+                neg_weight=neg_weight,
+                neg_agg=neg_agg,
+                doc_offsets=doc_offsets,
+                rerank_top_r=rerank_top_r,
+                rerank_fp16=rerank_fp16,
+                use_metal=use_metal,
+                query_bits=query_bits,
+                query_vector_space=query_vector_space,
+                allow_ids=allow_ids,
+                allow_mask=allow_mask,
+                allow_bitset=allow_bitset,
+            )
         validate_vector_space_match(
             self.vector_space,
             query_vector_space,
@@ -7977,11 +9161,107 @@ class VPackV3MmapHandle:
     def score_maxsim(self, *args: Any, **kwargs: Any) -> np.ndarray:
         return self.index.score_maxsim(*args, **kwargs)
 
+    def score_dc_maxsim(self, *args: Any, **kwargs: Any) -> np.ndarray:
+        if self._closed:
+            raise ValueError("VPackV3MmapHandle is closed")
+        return self.index.score_dc_maxsim(*args, **kwargs)
+
     def search_dense(self, *args: Any, **kwargs: Any) -> tuple[np.ndarray, np.ndarray]:
         return self.index.search_dense(*args, **kwargs)
 
     def search_maxsim(self, *args: Any, **kwargs: Any) -> tuple[np.ndarray, np.ndarray]:
         return self.index.search_maxsim(*args, **kwargs)
+
+    def search_dc_maxsim(self, *args: Any, **kwargs: Any) -> tuple[np.ndarray, np.ndarray]:
+        if self._closed:
+            raise ValueError("VPackV3MmapHandle is closed")
+        return self.index.search_dc_maxsim(*args, **kwargs)
+
+
+def _unwrap_vpack_index(index: CompressedVPackIndex | VPackV3MmapHandle) -> CompressedVPackIndex:
+    if isinstance(index, VPackV3MmapHandle):
+        if index._closed:
+            raise ValueError("VPackV3MmapHandle is closed")
+        return index.index
+    if isinstance(index, CompressedVPackIndex):
+        return index
+    raise TypeError(
+        f"Expected CompressedVPackIndex or VPackV3MmapHandle, got {type(index).__name__}"
+    )
+
+
+def score_dc_maxsim(
+    index: CompressedVPackIndex | VPackV3MmapHandle,
+    q_pos: np.ndarray,
+    q_neg: np.ndarray | None = None,
+    *,
+    neg_weight: float = 1.0,
+    neg_agg: DCNegAgg = "sum",
+    doc_offsets: np.ndarray | Sequence[int] | None = None,
+    use_metal: bool | Literal["auto"] | None = "auto",
+    query_bits: int | None = None,
+    query_vector_space: str | None = None,
+    fastscan: bool = False,
+    fastscan_polish_top_r: int = 64,
+    allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
+    allow_mask: np.ndarray | None = None,
+    allow_bitset: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute exact Difference-of-Convex `DC-MaxSim` scores on a `.vpack v3` index or mmap handle."""
+    return _unwrap_vpack_index(index).score_dc_maxsim(
+        q_pos,
+        q_neg,
+        neg_weight=neg_weight,
+        neg_agg=neg_agg,
+        doc_offsets=doc_offsets,
+        use_metal=use_metal,
+        query_bits=query_bits,
+        query_vector_space=query_vector_space,
+        fastscan=fastscan,
+        fastscan_polish_top_r=fastscan_polish_top_r,
+        allow_ids=allow_ids,
+        allow_mask=allow_mask,
+        allow_bitset=allow_bitset,
+    )
+
+
+def search_dc_maxsim(
+    index: CompressedVPackIndex | VPackV3MmapHandle,
+    q_pos: np.ndarray,
+    q_neg: np.ndarray | None = None,
+    k: int | None = None,
+    *,
+    top_k: int | None = None,
+    neg_weight: float = 1.0,
+    neg_agg: DCNegAgg = "sum",
+    doc_offsets: np.ndarray | Sequence[int] | None = None,
+    rerank_top_r: int = DEFAULT_MAXSIM_RERANK_TOP_R,
+    rerank_fp16: np.ndarray | None = None,
+    use_metal: bool | Literal["auto"] | None = "auto",
+    query_bits: int | None = None,
+    query_vector_space: str | None = None,
+    allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
+    allow_mask: np.ndarray | None = None,
+    allow_bitset: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Search a `.vpack v3` index or mmap handle with exact `DC-MaxSim` negation."""
+    return _unwrap_vpack_index(index).search_dc_maxsim(
+        q_pos,
+        q_neg,
+        k=k,
+        top_k=top_k,
+        neg_weight=neg_weight,
+        neg_agg=neg_agg,
+        doc_offsets=doc_offsets,
+        rerank_top_r=rerank_top_r,
+        rerank_fp16=rerank_fp16,
+        use_metal=use_metal,
+        query_bits=query_bits,
+        query_vector_space=query_vector_space,
+        allow_ids=allow_ids,
+        allow_mask=allow_mask,
+        allow_bitset=allow_bitset,
+    )
 
 
 def open_vpack_v3(
@@ -8362,6 +9642,7 @@ __all__ = [
     "L5_R4_DEFAULT_ALPHA_MODE",
     "L5_R4_DEFAULT_COMPAND_MODE",
     "L5_R4_WORDS_PER_128D",
+    "VALID_DC_NEG_AGGS",
     "VALID_L5_R4_ALPHA_MODES",
     "VALID_L5_R4_COMPAND_MODES",
     "VALID_VECTOR_SPACES",
@@ -8370,6 +9651,7 @@ __all__ = [
     "VPACK_V2_SCHEMA_VERSION",
     "VPACK_V3_SCHEMA_VERSION",
     "CompressedVPackIndex",
+    "DCNegAgg",
     "L5R4AlphaMode",
     "L5R4CompandMode",
     "L5R4CompandSpec",
@@ -8379,6 +9661,7 @@ __all__ = [
     "VectorSpace",
     "_fwht128_np",
     "_has_mlx",
+    "dc_maxsim_aggregate_cpu",
     "dequantize_e8_2b",
     "dequantize_l5_r4",
     "e8_2b_dense_score_metal",
@@ -8426,10 +9709,14 @@ __all__ = [
     "rerank_dense_fp16_metal",
     "rerank_maxsim_fp16_metal",
     "resolve_v3_codec",
+    "score_dc_maxsim",
+    "score_dc_maxsim_exact_cpu",
+    "search_dc_maxsim",
     "unpack_e8_2b_codes_np",
     "unpack_l5_r4_codes_np",
     "unpack_nibbles_u32",
     "unpack_sign_bits_u32",
+    "validate_dc_neg_agg",
     "validate_l5_r4_alpha_mode",
     "validate_l5_r4_compand_mode",
     "validate_v3_codec",
