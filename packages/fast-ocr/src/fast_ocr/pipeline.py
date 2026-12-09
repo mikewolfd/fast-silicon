@@ -2037,9 +2037,14 @@ class AutoOCRPipeline:
         validation = None
         native_furniture: list[str] = []
         if output_format == "markdown":
-            rendered = _format_native_pdf_markdown(raw_text, table_mode=table_mode)
-            if self.strip_headers_footers and len([ln for ln in rendered.splitlines() if ln.strip()]) >= 2:
-                rendered = strip_running_headers_footers(rendered, vision_lines=ordered_lines, dropped=native_furniture)
+            text_for_md = raw_text
+            if self.strip_headers_footers and len([ln for ln in text_for_md.splitlines() if ln.strip()]) >= 2:
+                text_for_md = strip_running_headers_footers(
+                    text_for_md,
+                    vision_lines=ordered_lines,
+                    dropped=native_furniture,
+                )
+            rendered = _format_native_pdf_markdown(text_for_md, table_mode=table_mode)
             validation = validate_markdown(rendered, allow_html_tables=(table_mode in ("html", "hybrid")))
         else:
             rendered = raw_text

@@ -32,6 +32,7 @@ DEFAULT_PDF_LINE_MERGE_GAP = 0.015
 
 _CONTROL_GARBLE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ufffd]")
 _PDFIUM_SOFT_HYPHEN_RE = re.compile(r"(?<=\w)\x02(?=\w|\r?\n)")
+_PDFIUM_LINE_END_SOFT_HYPHEN_RE = re.compile(r"(?<=\w)\x02$")
 _INVISIBLE_CHAR_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200b\u200e\u200f\u2060\ufeff\u00ad]")
 _MOJIBAKE_RE = re.compile(
     r"(?:\u00c3[\x80-\xbf\u00a0-\u00ff]"
@@ -478,8 +479,7 @@ def _extract_spatial_hf_candidates(
     min_y = min(ln.box.y0 for ln in oriented)
     max_y = max(ln.box.y1 for ln in oriented)
     span_y = max_y - min_y
-    if span_y < 0.20:
-        return set(), set()
+    is_short_page = span_y < 0.20
 
     oriented.sort(key=lambda ln: (0.5 * (ln.box.y0 + ln.box.y1), ln.box.x0))
     bands: list[list[OCRLine]] = []
@@ -502,28 +502,69 @@ def _extract_spatial_hf_candidates(
     def _band_bounds(band: Sequence[OCRLine]) -> tuple[float, float]:
         return min(ln.box.y0 for ln in band), max(ln.box.y1 for ln in band)
 
+    def _band_is_split_page_num_hf(band: Sequence[OCRLine]) -> bool:
+        joined = " ".join(ln.text for ln in band).strip()
+        if not joined or len(joined) > 160 or len(band) < 2:
+            return False
+        max_dx = max(band[j + 1].box.x0 - band[j].box.x1 for j in range(len(band) - 1))
+        if max_dx < 0.05:
+            return False
+        first_tok = band[0].text.split()[0] if band[0].text.split() else ""
+        last_tok = band[-1].text.split()[-1] if band[-1].text.split() else ""
+        return (
+            _is_isolated_page_num_token(first_tok, allow_year_like=(max_dx >= 0.12))
+            or _is_isolated_page_num_token(last_tok, allow_year_like=(max_dx >= 0.12))
+        )
+
     def _band_is_hf(band: Sequence[OCRLine], gap_to_body: float, *, is_top: bool) -> bool:
         joined = " ".join(ln.text for ln in band).strip()
         if not joined or len(joined) > 280:
             return False
         if _is_hf_boilerplate_line(joined) or _is_standalone_page_number_line(joined):
             return True
-        if len(band) >= 2:
-            max_dx = max(band[j + 1].box.x0 - band[j].box.x1 for j in range(len(band) - 1))
-            first_tok = band[0].text.split()[0] if band[0].text.split() else ""
-            last_tok = band[-1].text.split()[-1] if band[-1].text.split() else ""
-            has_split_num = (
-                _is_isolated_page_num_token(first_tok, allow_year_like=(max_dx >= 0.12))
-                or _is_isolated_page_num_token(last_tok, allow_year_like=(max_dx >= 0.12))
-            )
-            if max_dx >= 0.05 and has_split_num and len(joined) <= 160:
-                return True
+        if _band_is_split_page_num_hf(band):
+            return True
         if is_top and gap_to_body >= max(0.012, 0.65 * med_h) and _is_text_paired_header_line(joined):
             return True
         return False
 
     top_cands: set[str] = set()
     bot_cands: set[str] = set()
+
+    if is_short_page:
+        # Short chapter-end pages (span_y < 0.20, e.g. 2f6acb03_page_8 with span_y=0.108):
+        # strictly require a high-confidence split page-number header/footer separated by
+        # >= 1.5 * med_h from a non-split body band so short text blocks/tables stay untouched.
+        _, top_y1 = _band_bounds(bands[0])
+        nxt_y0, _ = _band_bounds(bands[1])
+        if (
+            max(0.0, nxt_y0 - top_y1) >= 1.5 * med_h
+            and _band_is_split_page_num_hf(bands[0])
+            and not _band_is_split_page_num_hf(bands[1])
+        ):
+            joined_norm = _norm_hf_cmp(" ".join(ln.text for ln in bands[0]))
+            if joined_norm:
+                top_cands.add(joined_norm)
+            for ln in bands[0]:
+                sn = _norm_hf_cmp(ln.text)
+                if sn:
+                    top_cands.add(sn)
+
+        bot_y0, _ = _band_bounds(bands[-1])
+        _, prv_y1 = _band_bounds(bands[-2])
+        if (
+            max(0.0, bot_y0 - prv_y1) >= 1.5 * med_h
+            and _band_is_split_page_num_hf(bands[-1])
+            and not _band_is_split_page_num_hf(bands[-2])
+        ):
+            joined_norm = _norm_hf_cmp(" ".join(ln.text for ln in bands[-1]))
+            if joined_norm:
+                bot_cands.add(joined_norm)
+            for ln in bands[-1]:
+                sn = _norm_hf_cmp(ln.text)
+                if sn:
+                    bot_cands.add(sn)
+        return top_cands, bot_cands
 
     top_limit_y = min_y + 0.22 * span_y
     for bi in range(min(2, len(bands) - 1)):
@@ -1873,7 +1914,7 @@ def extract_native_pdf_lines(
     for i in range(n_rects):
         l, b, r, t = rect_fn(i)
         raw = strip_invisible(bounded_fn(l, b, r, t) or "")
-        parts = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        parts = [_PDFIUM_LINE_END_SOFT_HYPHEN_RE.sub("-", ln.strip()) for ln in raw.splitlines() if ln.strip()]
         if not parts:
             continue
         clipped = clip_box((float(l) / w_pt, 1.0 - float(t) / h_pt, float(r) / w_pt, 1.0 - float(b) / h_pt))
@@ -1915,8 +1956,12 @@ def extract_native_pdf_lines(
                 prev = band_merged[-1]
                 dx = ln.box.x0 - prev.box.x1
                 if -0.015 <= dx <= gap_tol:
+                    if ln.text == "\x02" and prev.text and (prev.text[-1].isalnum() or prev.text[-1] == "_"):
+                        merged_text = f"{prev.text}-"
+                    else:
+                        merged_text = f"{prev.text} {ln.text}"
                     band_merged[-1] = OCRLine(
-                        text=f"{prev.text} {ln.text}",
+                        text=merged_text,
                         box=OCRBox(
                             min(prev.box.x0, ln.box.x0),
                             min(prev.box.y0, ln.box.y0),
