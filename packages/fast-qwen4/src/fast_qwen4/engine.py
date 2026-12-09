@@ -373,6 +373,7 @@ class FastQwen4Engine:
         l5_dir: str | Path | None = None,
         l5_backend: str = "auto",
         l5_fused_swiglu_min_rows: int = 256,
+        xort_dir: str | Path | None = None,
         proud_basis: str | Path | None = None,
         **load_options,
     ):
@@ -465,6 +466,12 @@ class FastQwen4Engine:
             self._e8_backend = getattr(model, "_e8_backend", None)
             self._l5_dir = getattr(model, "_l5_dir", None)
             self._l5_backend = getattr(model, "_l5_backend", None)
+            self._xort_dir: Path | None = None
+            if xort_dir is not None:
+                from fast_shared.xort_io import install_xort_adapters_from_dir
+
+                install_xort_adapters_from_dir(self.model, xort_dir)
+                self._xort_dir = Path(xort_dir).expanduser().resolve()
             self.model_name = _infer_model_name(model_dir, self._model_dir, self.model)
             if tokenizer is None:
                 raise ValueError(

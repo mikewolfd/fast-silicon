@@ -74,6 +74,33 @@ def _add_common_model_args(parser: argparse.ArgumentParser) -> None:
         help="Use fused FP32 MoE router logits, softmax, top-k, and combine across all B>=1 to eliminate BF16 tie flips",
     )
     parser.add_argument(
+        "--l5-dir",
+        default=None,
+        help="Optional L5 fused-g64 quantized MoE/dense directory for zero-spike direct loading (fs-4egx)",
+    )
+    parser.add_argument(
+        "--l5-backend",
+        choices=("auto", "nax", "simdgroup"),
+        default="auto",
+        help="L5 Metal kernel backend (default: auto)",
+    )
+    parser.add_argument(
+        "--e8-dir",
+        default=None,
+        help="Optional E8-2b/3b quantized MoE directory for zero-spike direct loading (fs-4egx)",
+    )
+    parser.add_argument(
+        "--e8-backend",
+        choices=("auto", "nax", "simdgroup"),
+        default="auto",
+        help="E8 Metal kernel backend (default: auto)",
+    )
+    parser.add_argument(
+        "--xort-dir",
+        default=None,
+        help="Optional 2.25 bpw XOR-Trellis quantized directory (fs-9srx)",
+    )
+    parser.add_argument(
         "--proud-basis",
         default=None,
         help="Optional proud_basis.npz anti-forgetting subspace adapter with reversible batch merge (fs-bdfx)",
@@ -254,6 +281,14 @@ def _make_engine(args: argparse.Namespace, *, profile: str):
         kwargs["fp32_router"] = True
     if getattr(args, "proud_basis", None):
         kwargs["proud_basis"] = args.proud_basis
+    if getattr(args, "l5_dir", None):
+        kwargs["l5_dir"] = args.l5_dir
+        kwargs["l5_backend"] = str(getattr(args, "l5_backend", "auto"))
+    if getattr(args, "e8_dir", None):
+        kwargs["e8_dir"] = args.e8_dir
+        kwargs["e8_backend"] = str(getattr(args, "e8_backend", "auto"))
+    if getattr(args, "xort_dir", None):
+        kwargs["xort_dir"] = args.xort_dir
     return FastQwen4Engine(**kwargs)
 
 
@@ -706,6 +741,79 @@ def _cmd_pack_mixed(
     return 0
 
 
+def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    import numpy as np
+
+    try:
+        _validate_common_args(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    eng = _make_engine(args, profile="interactive")
+    try:
+        h_diag_map = None
+        if getattr(args, "h_diag_npz", None):
+            z = np.load(str(args.h_diag_npz), allow_pickle=False)
+            h_diag_map = {str(k): np.asarray(z[k], dtype=np.float32) for k in z.files}
+        out_dir = Path(args.output).expanduser().resolve()
+        if args.format == "e8":
+            from fast_shared.e8_lattice import save_e8_model_dir
+
+            man = save_e8_model_dir(
+                eng.model,
+                out_dir,
+                bits=int(args.e8_bits),
+                compand_mode=str(args.compand_mode),
+                h_diag_map=h_diag_map,
+                use_esg=bool(args.use_esg),
+            )
+            print(
+                json.dumps(
+                    {
+                        "format": "e8",
+                        "root": str(man.root),
+                        "bits": man.bits,
+                        "compand_mode": man.compand_mode,
+                        "layers": len(man.layer_files),
+                    },
+                    indent=2,
+                )
+            )
+        elif args.format == "xort":
+            from fast_shared.xort_io import save_xort_model_dir
+
+            man = save_xort_model_dir(eng.model, out_dir, h_diag_map=h_diag_map)
+            print(json.dumps({"format": "xort", "root": str(man.root), "layers": len(man.layer_files)}, indent=2))
+        else:
+            from fast_shared.l5_io import save_l5_model_dir
+
+            man = save_l5_model_dir(
+                eng.model,
+                out_dir,
+                box_bits=int(args.box_bits),
+                input_transform=str(args.input_transform),
+                dual_grid=bool(args.dual_grid),
+                h_diag_map=h_diag_map,
+                adaptive_fwht_gate=bool(args.adaptive_fwht_gate),
+                use_esg=bool(args.use_esg),
+            )
+            print(
+                json.dumps(
+                    {
+                        "format": "l5",
+                        "root": str(man.root),
+                        "box_bits": man.box_bits,
+                        "input_transform": man.input_transform,
+                        "layers": len(man.layer_files),
+                    },
+                    indent=2,
+                )
+            )
+    finally:
+        eng.close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="fast-qwen4",
@@ -893,6 +1001,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Device for offline distortion/quantization math (default: cpu)",
     )
     p_pm.set_defaults(func=_cmd_pack_mixed)
+
+    p_pl = sub.add_parser(
+        "pack-lattice",
+        help="Pack Qwen4 MoE/dense layers into L5-R4/R5, E8-2b (wc1_c default)/3b, or XOR-Trellis safetensors",
+    )
+    _add_common_model_args(p_pl)
+    p_pl.add_argument("--format", choices=("l5", "e8", "xort"), default="l5")
+    p_pl.add_argument("--output", required=True, help="Output directory for packed weights + manifest")
+    p_pl.add_argument("--box-bits", type=int, choices=(3, 4, 5), default=4, help="L5 box bits (4=R4 3.0bpw, 5=R5 4.0bpw)")
+    p_pl.add_argument("--e8-bits", type=int, choices=(2, 3), default=2, help="E8 bit-width (2=wc1_c default, 3=E8-3b)")
+    p_pl.add_argument("--compand-mode", choices=("auto", "wc1_c", "none"), default="auto", help="E8 companding mode (auto -> wc1_c for symmetric E8-2b)")
+    p_pl.add_argument("--input-transform", choices=("fwht64", "rht4096", "none"), default="fwht64")
+    p_pl.add_argument("--dual-grid", action="store_true", help="Enable L5 dual-grid companding")
+    p_pl.add_argument("--h-diag-npz", default=None, help="Optional .npz mapping projection stems to diagonal H_ii curvature")
+    p_pl.add_argument("--adaptive-fwht-gate", action="store_true", help="Auto-select zero-FWHT weighted CVP vs FWHT64 per projection")
+    p_pl.add_argument("--use-esg", action="store_true", help="Apply SwiGLU ESG_d channel permutation when down_proj H_ii is given")
+    p_pl.set_defaults(func=_cmd_pack_lattice)
 
     return parser
 

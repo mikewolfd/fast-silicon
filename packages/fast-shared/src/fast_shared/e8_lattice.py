@@ -798,6 +798,9 @@ def quantize_e8_block(
     symmetric: bool = True,
     alpha_grid: tuple[float, ...] | None = None,
     compand_mode: str = "none",
+    h_diag: Any | None = None,
+    use_esg: bool = False,
+    damp_ratio: float = 0.0,
 ) -> tuple[mx.array, mx.array]:
     """Quantize ``(E, N, K)`` weights into bit-packed algebraic ``E_8`` codes + g64 FP16 gains.
 
@@ -805,10 +808,31 @@ def quantize_e8_block(
     ``alpha`` minimizing reconstruction MSE on the exact Conway-Sloane bounded ``E_8`` codebook,
     then stores the closed-form optimal least-squares gain ``s = <w, y> / <y, y>`` in FP16.
 
+    When ``h_diag`` is supplied (``fs-gsny`` / ``fs-qiq5``), delegates directly to
+    ``fast_shared.weighted_cvp.quantize_e8_weighted_cvp`` emitting the identical wire format.
+
     When ``bits == 2`` and ``compand_mode == 'wc1_c'``, searches both signs ``(+w, -w)`` against
     the non-uniform ``c_b1 = 1.75, shift_offset = -0.15625`` codebook and stores the mirrored
     sign directly in the IEEE-754 FP16 ``scales[g]`` sign bit (zero extra bytes).
     """
+    if h_diag is not None:
+        if compand_mode != "none":
+            raise ValueError(
+                f"Weighted CVP (h_diag) is only supported with compand_mode='none', got {compand_mode!r}"
+            )
+        from .weighted_cvp import quantize_e8_weighted_cvp
+
+        c_mx, s_mx = quantize_e8_weighted_cvp(
+            w,
+            h_diag,
+            bits=bits,
+            symmetric=symmetric,
+            alpha_grid=alpha_grid,
+            use_esg=use_esg,
+            damp_ratio=damp_ratio,
+            return_mlx=True,
+        )
+        return c_mx, s_mx
     w_f64 = np.asarray(w, dtype=np.float64)
     if w_f64.ndim != 3:
         raise ValueError(f"Expected 3D weight tensor (E, N, K), got shape {w_f64.shape}")
@@ -1256,13 +1280,17 @@ def quantize_e8_layer_weights(
     alpha_grid: tuple[float, ...] | None = None,
     chunk_experts: int = 32,
     return_stats: bool = False,
-    compand_mode: str = "none",
+    compand_mode: str = "auto",
+    h_diag: Any | None = None,
+    use_esg: bool = False,
+    damp_ratio: float = 0.0,
 ) -> tuple[mx.array, mx.array] | tuple[mx.array, mx.array, E8QuantStats]:
     """Quantize ``(E, N, K)`` MoE weights via optional ``fwht64_metal`` + Conway-Sloane E8.
 
-    Uses the 8-lane-per-g64 Metal encoder kernel on GPU for ``bits == 3`` (chunked over
-    experts to bound peak memory), falling back cleanly to `quantize_e8_block` for
-    ``bits == 2`` (including ``compand_mode='wc1_c'``) or when executing on CPU.
+    For symmetric 2-bit weights (``bits == 2, symmetric=True, h_diag=None``), ``compand_mode='auto'``
+    defaults to ``'wc1_c'`` (``fs-pstv`` / ``fs-4egx``; pass ``compand_mode='none'`` for legacy
+    uncompanded codes). When ``h_diag`` is supplied (``fs-qiq5``), delegates to diagonal-``H_ii``
+    weighted CVP in ``fast_shared.weighted_cvp``.
     """
     w_mx = w if isinstance(w, mx.array) else mx.array(w)
     if w_mx.ndim != 3:
@@ -1272,13 +1300,70 @@ def quantize_e8_layer_weights(
         raise ValueError(f"K={k_dim} must be divisible by {E8_GROUP_SIZE}")
     if bits not in (2, 3):
         raise ValueError(f"Unsupported bits={bits}; expected 2 or 3")
-    _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
+    if compand_mode == "auto":
+        eff_compand = "wc1_c" if (bits == 2 and symmetric and h_diag is None) else "none"
+    else:
+        eff_compand = compand_mode
+    _validate_e8_compand_mode(eff_compand, bits=bits, symmetric=symmetric)
+
+    if h_diag is not None:
+        if eff_compand != "none":
+            raise ValueError(
+                f"Weighted CVP (h_diag) is only supported with compand_mode='none', got {eff_compand!r}"
+            )
+        from .weighted_cvp import quantize_e8_weighted_cvp
+
+        t0 = time.perf_counter()
+        if apply_fwht:
+            w_in = fwht64_metal(w_mx, out_dtype=mx.float32)  # guard: allow-fp32
+            mx.eval(w_in)  # guard: allow-eval
+        else:
+            w_in = w_mx
+        t1 = time.perf_counter()
+        codes, scales = quantize_e8_weighted_cvp(
+            w_in,
+            h_diag,
+            bits=bits,
+            symmetric=symmetric,
+            alpha_grid=alpha_grid,
+            use_esg=use_esg,
+            damp_ratio=damp_ratio,
+            return_mlx=True,
+        )
+        mx.eval(codes, scales)  # guard: allow-eval
+        t2 = time.perf_counter()
+        if not return_stats:
+            return codes, scales
+        w_f32 = w_in.astype(mx.float32)  # guard: allow-fp32
+        mx.eval(w_f32)  # guard: allow-eval
+        w_np = np.asarray(w_f32, dtype=np.float32)
+        deq = dequantize_e8_np(
+            np.asarray(codes),
+            np.asarray(scales),
+            bits=bits,
+            symmetric=symmetric,
+            compand_mode="none",
+        )
+        sig_val = float(np.sum(w_np.astype(np.float64) ** 2))
+        err_val = float(np.sum((w_np.astype(np.float64) - deq.astype(np.float64)) ** 2))
+        sqnr = 10.0 * math.log10(sig_val / max(err_val, 1e-30))
+        return (
+            codes,
+            scales,
+            E8QuantStats(
+                sig_sq=sig_val,
+                err_sq=err_val,
+                sqnr_db=sqnr,
+                fwht_sec=t1 - t0,
+                quant_sec=t2 - t1,
+            ),
+        )
 
     if alpha_grid is not None:
         eff_grid: tuple[float, ...] | None = tuple(float(a) for a in alpha_grid)
     elif bits == 3:
         eff_grid = DEFAULT_E8_ALPHA_GRID_3B
-    elif compand_mode == "wc1_c":
+    elif eff_compand == "wc1_c":
         eff_grid = None  # let quantize_e8_block apply E8_2B_WC1_C_SPAN_RATIO
     else:
         eff_grid = DEFAULT_E8_ALPHA_GRID_2B
@@ -1352,7 +1437,7 @@ def quantize_e8_layer_weights(
         bits=bits,
         symmetric=symmetric,
         alpha_grid=eff_grid,
-        compand_mode=compand_mode,
+        compand_mode=eff_compand,
     )
     mx.eval(codes, scales)  # guard: allow-eval
     t2 = time.perf_counter()
@@ -1363,7 +1448,7 @@ def quantize_e8_layer_weights(
         np.asarray(scales),
         bits=bits,
         symmetric=symmetric,
-        compand_mode=compand_mode,
+        compand_mode=eff_compand,
     )
     sig_val = float(np.sum(w_np.astype(np.float64) ** 2))
     err_val = float(np.sum((w_np.astype(np.float64) - deq.astype(np.float64)) ** 2))
@@ -6216,6 +6301,151 @@ def install_e8_adapters_from_dir(
     return installed
 
 
+def _extract_e8_switch_weight(proj: Any) -> mx.array:
+    if hasattr(proj, "scales") and hasattr(proj, "weight"):
+        return mx.dequantize(
+            proj.weight,
+            proj.scales,
+            getattr(proj, "biases", None),
+            group_size=int(getattr(proj, "group_size", 64)),
+            bits=int(getattr(proj, "bits", 4)),
+            mode=str(getattr(proj, "mode", "affine")),
+        )
+    return proj.weight
+
+
+def save_e8_model_dir(
+    model: Any,
+    e8_dir: str | Path,
+    *,
+    layers: Sequence[int] | None = None,
+    bits: int = 2,
+    symmetric: bool = True,
+    compand_mode: str = "auto",
+    apply_fwht: bool = True,
+    h_diag_map: dict[str, Any] | None = None,
+    use_esg: bool = False,
+    damp_ratio: float = 0.0,
+    alpha_grid: tuple[float, ...] | None = None,
+    chunk_experts: int = 32,
+) -> E8LayerManifest:
+    """Quantize MoE ``switch_mlp`` layers layer-by-layer to ``e8_dir`` with ``e8_manifest.json``.
+
+    Defaults to symmetric E8-2b with ``compand_mode='wc1_c'`` (``fs-pstv`` / ``fs-4egx``).
+    When ``h_diag_map`` supplies diagonal curvature for a projection, routes through
+    ``quantize_e8_layer_weights(..., h_diag=...)`` (and optional SwiGLU ``ESG_8`` permutation).
+    """
+    if bits not in (2, 3):
+        raise ValueError(f"Unsupported E8 bits={bits}; expected 2 or 3")
+    eff_compand = (
+        ("wc1_c" if (bits == 2 and symmetric and not h_diag_map) else "none")
+        if compand_mode == "auto"
+        else compand_mode
+    )
+    _validate_e8_compand_mode(eff_compand, bits=bits, symmetric=symmetric)
+
+    e8_root = Path(e8_dir).expanduser().resolve()
+    e8_root.mkdir(parents=True, exist_ok=True)
+    model_layers = getattr(model, "layers", None)
+    if model_layers is None:
+        inner_m = getattr(model, "model", None)
+        model_layers = getattr(inner_m, "layers", None)
+    if not isinstance(model_layers, Sequence) or not model_layers:
+        raise ValueError("Model must expose a non-empty 'layers' sequence")
+
+    num_layers = len(model_layers)
+    target_layers = list(range(num_layers)) if layers is None else sorted({int(i) for i in layers})
+    layer_files: dict[int, str] = {}
+    for li in target_layers:
+        layer = model_layers[li]
+        is_plain_dict = isinstance(layer, dict) and not isinstance(layer, nn.Module)
+        mlp = layer.get("moe_experts") if is_plain_dict else getattr(layer, "mlp", None)
+        sw = mlp if is_plain_dict else getattr(mlp, "switch_mlp", None)
+        if sw is None:
+            continue
+        if hasattr(sw, "gate_up_proj") and sw.gate_up_proj is not None:
+            w_gu = _extract_e8_switch_weight(sw.gate_up_proj)
+        elif hasattr(sw, "gate_proj") and hasattr(sw, "up_proj"):
+            w_gu = mx.concatenate(
+                [_extract_e8_switch_weight(sw.gate_proj), _extract_e8_switch_weight(sw.up_proj)],
+                axis=1,
+            )
+        else:
+            continue
+        w_dn = _extract_e8_switch_weight(sw.down_proj)
+        pfx = f"layers.{li}.mlp.switch_mlp"
+        gu_stem = f"{pfx}.gate_up_proj"
+        dn_stem = f"{pfx}.down_proj"
+        h_gu = None if not h_diag_map else (h_diag_map.get(gu_stem) or h_diag_map.get(f"model.{gu_stem}"))
+        h_dn = None if not h_diag_map else (h_diag_map.get(dn_stem) or h_diag_map.get(f"model.{dn_stem}"))
+        if use_esg and h_dn is not None:
+            from .weighted_cvp import apply_swiglu_esg_permutation
+
+            mid = int(w_gu.shape[1]) // 2
+            w_g_p, w_u_p, w_dn_p, h_dn_p = apply_swiglu_esg_permutation(
+                w_gu[:, :mid, :], w_gu[:, mid:, :], w_dn, h_dn, block_dim=8
+            )
+            w_gu = mx.concatenate([mx.array(w_g_p), mx.array(w_u_p)], axis=1)
+            w_dn = mx.array(w_dn_p)
+            h_dn = h_dn_p
+        gu_c, gu_s = quantize_e8_layer_weights(
+            w_gu,
+            bits=bits,
+            apply_fwht=apply_fwht if h_gu is None else False,
+            symmetric=symmetric,
+            alpha_grid=alpha_grid,
+            chunk_experts=chunk_experts,
+            compand_mode="none" if h_gu is not None else eff_compand,
+            h_diag=h_gu,
+            use_esg=False,
+            damp_ratio=damp_ratio,
+        )
+        dn_c, dn_s = quantize_e8_layer_weights(
+            w_dn,
+            bits=bits,
+            apply_fwht=apply_fwht if h_dn is None else False,
+            symmetric=symmetric,
+            alpha_grid=alpha_grid,
+            chunk_experts=chunk_experts,
+            compand_mode="none" if h_dn is not None else eff_compand,
+            h_diag=h_dn,
+            use_esg=False,
+            damp_ratio=damp_ratio,
+        )
+        rel = f"layer_{li:02d}.safetensors"
+        mx.save_safetensors(
+            str(e8_root / rel),
+            {
+                f"{gu_stem}.codes": gu_c,
+                f"{gu_stem}.scales": gu_s,
+                f"{dn_stem}.codes": dn_c,
+                f"{dn_stem}.scales": dn_s,
+            },
+        )
+        layer_files[li] = rel
+        del w_gu, w_dn, gu_c, gu_s, dn_c, dn_s
+        mx.clear_cache()
+
+    if not layer_files:
+        raise ValueError("No MoE switch_mlp layers found to pack into e8_dir")
+    manifest_payload = {
+        "bits": int(bits),
+        "symmetric": bool(symmetric),
+        "compand_mode": str(eff_compand),
+        "layer_files": {str(k): v for k, v in sorted(layer_files.items())},
+    }
+    (e8_root / "e8_manifest.json").write_text(
+        json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8"
+    )
+    return E8LayerManifest(
+        root=e8_root,
+        bits=int(bits),
+        symmetric=bool(symmetric),
+        layer_files=dict(sorted(layer_files.items())),
+        compand_mode=str(eff_compand),
+    )
+
+
 __all__ = [
     "DEFAULT_E8_ALPHA_GRID_2B",
     "DEFAULT_E8_ALPHA_GRID_3B",
@@ -6265,6 +6495,7 @@ __all__ = [
     "quantize_e8_block",
     "quantize_e8_layer_weights",
     "resolve_e8_grouped_backend",
+    "save_e8_model_dir",
     "unpack_e8_2b_cl1152",
     "unpack_e8_2b_cl1152_mx",
     "unpack_e8_codes",

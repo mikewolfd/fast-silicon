@@ -1915,6 +1915,9 @@ def quantize_l5_layer_weights(
     alpha_grid: tuple[float, ...] | None = None,
     chunk_rows: int = 8192,
     return_stats: bool = False,
+    h_diag: Any | None = None,
+    use_esg: bool = False,
+    damp_ratio: float = 0.0,
 ) -> mx.array | tuple[mx.array, L5QuantLayerStats]:
     """Quantize 2D ``(N, K)`` or 3D ``(E, N, K)`` weights into bit-planed fused-g64 ``L_5`` ``uint32``.
 
@@ -1922,7 +1925,8 @@ def quantize_l5_layer_weights(
       - ``box_bits=4`` (``3.000 bpw`` exact; ``box_bits=5`` gives ``4.000 bpw`` exact),
       - ``encoder_mode="fast"`` (``B2_4x2`` Plotkin-Dumer ``L=8``, ``<= 0.0001 dB`` loss vs exact CVP),
       - ``use_subgain=True`` (mandatory zero-byte 6-bit relative log-ratio sub-gain),
-      - ``input_transform="fwht64"`` (opt into ``"rht4096"`` on correlated ``o_proj``/``gdn.out`` layers).
+      - ``input_transform="fwht64"`` (opt into ``"rht4096"`` on correlated ``o_proj``/``gdn.out`` layers,
+        or ``"none"`` + ``h_diag`` for diagonal-``H_ii`` weighted CVP per ``fs-gsny`` / ``fs-qiq5``).
     """
     r = _validate_box_bits(box_bits)
     dg = _validate_dual_grid(r, dual_grid, symmetric=symmetric)
@@ -1938,6 +1942,46 @@ def quantize_l5_layer_weights(
         raise ValueError(f"K={k_dim} must be divisible by {L5_GROUP_SIZE}")
     if in_tf == "rht4096" and k_dim % int(rht_block_size) != 0:
         raise ValueError(f"K={k_dim} must be divisible by rht_block_size={rht_block_size}")
+    if h_diag is not None:
+        if r != 4 or dg or in_tf != "none":
+            raise ValueError(
+                "Weighted CVP (h_diag) in quantize_l5_layer_weights requires "
+                f"box_bits=4, dual_grid=False, input_transform='none'; got box_bits={r}, dual_grid={dg}, input_transform={in_tf!r}"
+            )
+        from .weighted_cvp import quantize_l5_r4_weighted_cvp
+
+        t0 = time.perf_counter()
+        fused_mx = quantize_l5_r4_weighted_cvp(
+            w_mx,
+            h_diag,
+            symmetric=symmetric,
+            alpha_grid=alpha_grid,
+            use_subgain=use_subgain,
+            use_esg=use_esg,
+            damp_ratio=damp_ratio,
+            return_mlx=True,
+        )
+        mx.eval(fused_mx)  # guard: allow-eval
+        t1 = time.perf_counter()
+        if not return_stats:
+            return fused_mx
+        w_f32 = w_mx.astype(mx.float32)  # guard: allow-fp32
+        mx.eval(w_f32)  # guard: allow-eval
+        w_np = np.asarray(w_f32, dtype=np.float32)
+        deq = dequantize_l5_fused_g64_np(
+            np.asarray(fused_mx), box_bits=4, symmetric=symmetric, use_subgain=use_subgain, dual_grid=False
+        )
+        sig_val = float(np.sum(w_np.astype(np.float64) ** 2))
+        err_val = float(np.sum((w_np.astype(np.float64) - deq.astype(np.float64)) ** 2))
+        sqnr = 10.0 * math.log10(sig_val / max(err_val, 1e-30))
+        return fused_mx, L5QuantLayerStats(
+            sig_sq=sig_val,
+            err_sq=err_val,
+            sqnr_db=sqnr,
+            effective_bpw=L5_FUSED_BPW[4],
+            transform_sec=0.0,
+            quant_sec=t1 - t0,
+        )
 
     use_gauge_r5 = alpha_grid is None and r == 5 and symmetric
     eff_grid = (
@@ -5089,6 +5133,9 @@ class L5Linear(nn.Module):
         backend: str = "auto",
         tiled_min_tokens: int = DEFAULT_L5_DENSE_TILED_MIN_TOKENS,
         alpha_grid: tuple[float, ...] | None = None,
+        h_diag: Any | None = None,
+        use_esg: bool = False,
+        damp_ratio: float = 0.0,
     ) -> L5Linear:
         """Convert an ``nn.Linear`` (or ``nn.QuantizedLinear``) into a fused-g64 ``L5Linear``."""
         w, bias = _extract_module_weight_and_bias(linear)
@@ -5110,6 +5157,9 @@ class L5Linear(nn.Module):
             dual_grid=dual_grid,
             alpha_grid=alpha_grid,
             return_stats=False,
+            h_diag=h_diag,
+            use_esg=use_esg,
+            damp_ratio=damp_ratio,
         )
         assert isinstance(fused, mx.array)
         return cls(
@@ -5273,6 +5323,9 @@ class L5ExpertProjection(nn.Module):
         backend: str = "auto",
         alpha_grid: tuple[float, ...] | None = None,
         chunk_rows: int = 8192,
+        h_diag: Any | None = None,
+        use_esg: bool = False,
+        damp_ratio: float = 0.0,
     ) -> L5ExpertProjection:
         """Quantize a 3D ``(E, N, K)`` expert weight tensor into an ``L5ExpertProjection``."""
         eff_sb = (
@@ -5294,6 +5347,9 @@ class L5ExpertProjection(nn.Module):
             alpha_grid=alpha_grid,
             chunk_rows=chunk_rows,
             return_stats=False,
+            h_diag=h_diag,
+            use_esg=use_esg,
+            damp_ratio=damp_ratio,
         )
         assert isinstance(fused, mx.array)
         return cls(

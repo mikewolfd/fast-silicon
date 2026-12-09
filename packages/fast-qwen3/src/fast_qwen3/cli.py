@@ -20,6 +20,9 @@ def _add_common_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--model-dir", default=None, help=f"Local path, HF repo, or preset ({', '.join(sorted(MODEL_PRESETS))})")
     p.add_argument("--repo-id", default=DEFAULT_HF_REPO)
     p.add_argument("--lora", default=None, help="Optional PEFT / MLX LoRA adapter directory or .safetensors file")
+    p.add_argument("--l5-dir", default=None, help="Optional L5 fused-g64 quantized weights directory (fs-4egx)")
+    p.add_argument("--l5-backend", default="auto", choices=("auto", "nax", "simdgroup"), help="L5 Metal kernel backend (default: auto)")
+    p.add_argument("--xort-dir", default=None, help="Optional 2.25 bpw XOR-Trellis quantized weights directory (fs-9srx)")
     p.add_argument("--proud-basis", default=None, help="Optional proud_basis.npz anti-forgetting adapter (fs-bdfx)")
     p.add_argument("--vocab-out", type=int, default=0, help="Optional pruned output vocab size for untied models")
     p.add_argument("--mode", default="auto", choices=("auto", "gpu"))
@@ -58,6 +61,11 @@ def _make_engine(args: argparse.Namespace) -> FastQwen3Engine:
         extra_kw["kv_sketch_min_len"] = int(getattr(args, "kv_sketch_min_len", 16384))
     if getattr(args, "proud_basis", None):
         extra_kw["proud_basis"] = args.proud_basis
+    if getattr(args, "l5_dir", None):
+        extra_kw["l5_dir"] = args.l5_dir
+        extra_kw["l5_backend"] = str(getattr(args, "l5_backend", "auto"))
+    if getattr(args, "xort_dir", None):
+        extra_kw["xort_dir"] = args.xort_dir
     return FastQwen3Engine(
         home=args.home,
         model_dir=args.model_dir,
@@ -252,6 +260,51 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_pack_lattice(args: argparse.Namespace) -> int:
+    import numpy as np
+
+    eng = _make_engine(args)
+    try:
+        h_diag_map = None
+        if getattr(args, "h_diag_npz", None):
+            z = np.load(str(args.h_diag_npz), allow_pickle=False)
+            h_diag_map = {str(k): np.asarray(z[k], dtype=np.float32) for k in z.files}
+        out_dir = Path(args.output).expanduser().resolve()
+        if args.format == "xort":
+            from fast_shared.xort_io import save_xort_model_dir
+
+            man = save_xort_model_dir(eng.model, out_dir, h_diag_map=h_diag_map)
+            print(json.dumps({"format": "xort", "root": str(man.root), "layers": len(man.layer_files)}, indent=2))
+        else:
+            from fast_shared.l5_io import save_l5_model_dir
+
+            man = save_l5_model_dir(
+                eng.model,
+                out_dir,
+                box_bits=int(args.box_bits),
+                input_transform=str(args.input_transform),
+                dual_grid=bool(args.dual_grid),
+                h_diag_map=h_diag_map,
+                adaptive_fwht_gate=bool(args.adaptive_fwht_gate),
+                use_esg=bool(args.use_esg),
+            )
+            print(
+                json.dumps(
+                    {
+                        "format": "l5",
+                        "root": str(man.root),
+                        "box_bits": man.box_bits,
+                        "input_transform": man.input_transform,
+                        "layers": len(man.layer_files),
+                    },
+                    indent=2,
+                )
+            )
+    finally:
+        eng.close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="fast-qwen3", description="Apple Silicon hybrid Qwen3.5 / Qwen3.6 engine")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -320,6 +373,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--max-tokens", type=int, default=64)
     p_bench.add_argument("--structured", action="store_true")
     p_bench.set_defaults(func=_cmd_bench)
+
+    p_pl = sub.add_parser("pack-lattice", help="Pack Qwen3.5/3.6 model weights into L5-R4/R5 or XOR-Trellis safetensors")
+    _add_common_model_args(p_pl)
+    p_pl.add_argument("--format", choices=("l5", "xort"), default="l5")
+    p_pl.add_argument("--output", required=True, help="Output directory for packed weights + manifest")
+    p_pl.add_argument("--box-bits", type=int, choices=(3, 4, 5), default=4, help="L5 box bits (4=3.0bpw R4, 5=4.0bpw R5)")
+    p_pl.add_argument("--input-transform", choices=("fwht64", "rht4096", "none"), default="fwht64")
+    p_pl.add_argument("--dual-grid", action="store_true", help="Enable L5 dual-grid companding")
+    p_pl.add_argument("--h-diag-npz", default=None, help="Optional .npz mapping projection stems to diagonal H_ii curvature")
+    p_pl.add_argument("--adaptive-fwht-gate", action="store_true", help="Auto-select zero-FWHT weighted CVP vs FWHT64 per projection")
+    p_pl.add_argument("--use-esg", action="store_true", help="Apply SwiGLU ESG_32 channel permutation when down_proj H_ii is given")
+    p_pl.set_defaults(func=_cmd_pack_lattice)
 
     return parser
 

@@ -73,6 +73,9 @@ def _make_engine(args: argparse.Namespace) -> FastGemma4Engine:
         playbook_adapter=getattr(args, "playbook_adapter", None),
         playbook_id=getattr(args, "playbook_id", None),
         proud_basis=getattr(args, "proud_basis", None),
+        l5_dir=getattr(args, "l5_dir", None),
+        l5_backend=str(getattr(args, "l5_backend", "auto")),
+        xort_dir=getattr(args, "xort_dir", None),
         mtp_drafter=mtp_ref,
         warmup=not getattr(args, "no_warmup", False),
         warmup_ane=bool(getattr(args, "mode", "auto") == "hetero"),
@@ -567,6 +570,22 @@ def _add_model_args(subparser: argparse.ArgumentParser) -> None:
         default=None,
         help="Opt-in proud_basis.npz anti-forgetting subspace adapter with reversible batch merge (fs-c3tf, fs-bdfx)",
     )
+    subparser.add_argument(
+        "--l5-dir",
+        default=None,
+        help="Opt-in L5 fused-g64 quantized weights directory (fs-4egx)",
+    )
+    subparser.add_argument(
+        "--l5-backend",
+        choices=("auto", "nax", "simdgroup"),
+        default="auto",
+        help="L5 Metal kernel backend (default: auto)",
+    )
+    subparser.add_argument(
+        "--xort-dir",
+        default=None,
+        help="Opt-in 2.25 bpw XOR-Trellis quantized weights directory (fs-9srx)",
+    )
 
 
 def _cmd_multi_question(args: argparse.Namespace) -> int:
@@ -597,6 +616,52 @@ def _cmd_multi_question(args: argparse.Namespace) -> int:
                 indent=2,
             )
         )
+    finally:
+        eng.close()
+    return 0
+
+
+def _cmd_pack_lattice(args: argparse.Namespace) -> int:
+    import numpy as np
+
+    eng = _make_engine(args)
+    try:
+        h_diag_map = None
+        if getattr(args, "h_diag_npz", None):
+            z = np.load(str(args.h_diag_npz), allow_pickle=False)
+            h_diag_map = {str(k): np.asarray(z[k], dtype=np.float32) for k in z.files}
+        out_dir = Path(args.output).expanduser().resolve()
+        if args.format == "e8":
+            from fast_shared.e8_lattice import save_e8_model_dir
+
+            man = save_e8_model_dir(
+                eng.model,
+                out_dir,
+                bits=int(args.e8_bits),
+                compand_mode=str(args.compand_mode),
+                h_diag_map=h_diag_map,
+                use_esg=bool(args.use_esg),
+            )
+            print(json.dumps({"format": "e8", "root": str(man.root), "bits": man.bits, "compand_mode": man.compand_mode, "layers": len(man.layer_files)}, indent=2))
+        elif args.format == "xort":
+            from fast_shared.xort_io import save_xort_model_dir
+
+            man = save_xort_model_dir(eng.model, out_dir, h_diag_map=h_diag_map)
+            print(json.dumps({"format": "xort", "root": str(man.root), "layers": len(man.layer_files)}, indent=2))
+        else:
+            from fast_shared.l5_io import save_l5_model_dir
+
+            man = save_l5_model_dir(
+                eng.model,
+                out_dir,
+                box_bits=int(args.box_bits),
+                input_transform=str(args.input_transform),
+                dual_grid=bool(args.dual_grid),
+                h_diag_map=h_diag_map,
+                adaptive_fwht_gate=bool(args.adaptive_fwht_gate),
+                use_esg=bool(args.use_esg),
+            )
+            print(json.dumps({"format": "l5", "root": str(man.root), "box_bits": man.box_bits, "layers": len(man.layer_files)}, indent=2))
     finally:
         eng.close()
     return 0
@@ -739,6 +804,20 @@ def build_parser() -> argparse.ArgumentParser:
     bn.add_argument("--ane-variant", choices=("auto", "fp16", "w8"), default="fp16", action=_ExplicitSetAction)
     bn.add_argument("--skip-ane", action="store_true")
     bn.set_defaults(func=_cmd_bench)
+
+    pl = sub.add_parser("pack-lattice", help="Pack Gemma-4 layers into L5-R4/R5, E8-2b/3b, or XOR-Trellis safetensors")
+    _add_model_args(pl)
+    pl.add_argument("--format", choices=("l5", "e8", "xort"), default="l5")
+    pl.add_argument("--output", required=True, help="Output directory for packed weights + manifest")
+    pl.add_argument("--box-bits", type=int, choices=(3, 4, 5), default=4)
+    pl.add_argument("--e8-bits", type=int, choices=(2, 3), default=2)
+    pl.add_argument("--compand-mode", choices=("auto", "wc1_c", "none"), default="auto")
+    pl.add_argument("--input-transform", choices=("fwht64", "rht4096", "none"), default="fwht64")
+    pl.add_argument("--dual-grid", action="store_true")
+    pl.add_argument("--h-diag-npz", default=None)
+    pl.add_argument("--adaptive-fwht-gate", action="store_true")
+    pl.add_argument("--use-esg", action="store_true")
+    pl.set_defaults(func=_cmd_pack_lattice)
 
     return p
 

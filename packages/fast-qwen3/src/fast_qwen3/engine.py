@@ -357,6 +357,7 @@ class FastQwen3Engine:
         allow_oversubscribe: bool = False,
         l5_dir: str | Path | None = None,
         l5_backend: str = "auto",
+        xort_dir: str | Path | None = None,
         proud_basis: str | Path | None = None,
         warmup: bool = True,
     ) -> None:
@@ -482,6 +483,12 @@ class FastQwen3Engine:
 
         self._l5_dir: Path | None = getattr(self.model, "_l5_dir", None)
         self._l5_backend: str | None = getattr(self.model, "_l5_backend", None)
+        self._xort_dir: Path | None = None
+        if xort_dir is not None:
+            from fast_shared.xort_io import install_xort_adapters_from_dir
+
+            install_xort_adapters_from_dir(self.model, xort_dir)
+            self._xort_dir = Path(xort_dir).expanduser().resolve()
 
         if lora_adapter is not None:
             self.model.load_lora_adapter(lora_adapter)

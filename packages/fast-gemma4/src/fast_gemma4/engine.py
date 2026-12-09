@@ -397,6 +397,9 @@ class FastGemma4Engine:
         playbook_adapter: str | Path | None = None,
         playbook_id: str | None = None,
         proud_basis: str | Path | None = None,
+        l5_dir: str | Path | None = None,
+        l5_backend: str = "auto",
+        xort_dir: str | Path | None = None,
         local_files_only: bool = True,
         warmup: bool = True,
         warmup_ane: bool = False,
@@ -469,6 +472,9 @@ class FastGemma4Engine:
                 "vec4_reduce": vec4_reduce,
                 "mpp_m32_cutoff": mpp_m32_cutoff,
                 "use_fused_softcap_argmax": use_fused_softcap_argmax,
+                "l5_dir": l5_dir,
+                "l5_backend": l5_backend,
+                "xort_dir": xort_dir,
             }
             if allow_english_vocab_prune:
                 model_kwargs["allow_english_vocab_prune"] = True

@@ -1928,6 +1928,9 @@ class FastGemma4Model:
         mpp_m32_cutoff: int = 96,
         use_fused_softcap_argmax: bool = True,
         allow_mpp_on_apple10: bool = False,
+        l5_dir: str | Path | None = None,
+        l5_backend: str = "auto",
+        xort_dir: str | Path | None = None,
     ) -> None:
         if mlp_dtype not in ("auto", "bfloat16", "quantized"):
             raise ValueError(f"Unsupported mlp_dtype={mlp_dtype!r}")
@@ -2721,6 +2724,20 @@ class FastGemma4Model:
         self.full_layers = [i for i in range(self.first_kv_shared) if self.layers[i]["is_full"]]
         self.swa_slot = {l: k for k, l in enumerate(self.swa_layers)}
         self.full_slot = {l: k for k, l in enumerate(self.full_layers)}
+        self._l5_dir: Path | None = None
+        self._l5_backend: str | None = None
+        self._xort_dir: Path | None = None
+        if l5_dir is not None:
+            from fast_shared.l5_io import install_l5_adapters_from_dir
+
+            install_l5_adapters_from_dir(self, l5_dir, backend=l5_backend)
+            self._l5_dir = Path(l5_dir).expanduser().resolve()
+            self._l5_backend = str(l5_backend)
+        if xort_dir is not None:
+            from fast_shared.xort_io import install_xort_adapters_from_dir
+
+            install_xort_adapters_from_dir(self, xort_dir)
+            self._xort_dir = Path(xort_dir).expanduser().resolve()
 
         mx.eval(self._eval_targets())
         self.param_gb = sum(int(v.nbytes) for _, v in tree_flatten(self._eval_targets())) / (1024**3)
@@ -3202,6 +3219,8 @@ class FastGemma4Model:
         if "w_g" in ld and "w_dn" in ld:
             return True
         gu, dn = ld["gate_up_proj"], ld["down_proj"]
+        if not hasattr(gu, "weight") or not hasattr(dn, "weight"):
+            return False
         if isinstance(gu, nn.QuantizedLinear):
             w_gu = mx.dequantize(
                 gu.weight, gu.scales, gu.biases, group_size=gu.group_size, bits=gu.bits, mode=gu.mode

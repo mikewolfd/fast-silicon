@@ -1383,8 +1383,13 @@ def gather_qmm_xor_trellis(
     p_3d = p_mx[None, :, :] if is_2d else p_mx
     m_3d = m_mx[None, :, :] if is_2d else m_mx
 
+    # Gate full-E BF16 dequantization on dense (e_dim == 1) or high expert reuse (avg_tok_per_exp >= 8.0)
+    # to prevent 4.29 GiB/layer transient OOM on sparse E=128..256 MoE decode waves (fs-9srx).
+    avg_tok_per_exp = float(m_tasks) / float(max(1, e_dim))
+    allow_full_e_dequant = (e_dim == 1) or (avg_tok_per_exp >= 8.0)
+
     if not _metal_active(mx):
-        if m_tokens >= min_m and dequant_dtype is not None:
+        if m_tokens >= min_m and dequant_dtype is not None and allow_full_e_dequant:
             eff_deq_dt = _resolve_mlx_dtype(mx, dequant_dtype, default_bf16=True)
             w_deq = dequantize_xor_trellis_metal(p_3d, m_3d, K=k_dim, L=depth, dtype=eff_deq_dt)
             x_mm = x_2d if x_2d.dtype == eff_deq_dt else x_2d.astype(eff_deq_dt)
@@ -1406,7 +1411,7 @@ def gather_qmm_xor_trellis(
         return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
 
     # Decoupled BF16/FP16/FP32 tile-dequant prefill path for M >= prefill_dequant_min_m
-    if m_tokens >= min_m:
+    if m_tokens >= min_m and allow_full_e_dequant:
         eff_deq_dt = (
             x_2d.dtype
             if dequant_dtype is None
