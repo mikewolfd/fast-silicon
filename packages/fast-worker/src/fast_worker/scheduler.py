@@ -465,15 +465,29 @@ class BoPFAgedSJFPolicy:
                 return AdmissionDecision(
                     False, f"strict_agx_busy({agx_util:.1f}%)"
                 )
-            if active_gpu or active_ane or active_cpu:
+            paused_cpu_only = (
+                bool(active_cpu)
+                and not active_gpu
+                and not active_ane
+                and node.reserved_strict_job_id == job.job_id
+                and tel.burden_state == BurdenState.RESERVING_STRICT
+                and tel.active_jobs == 0
+                and all(
+                    j.pausable and j.workload_class in CPU_WORKLOAD_CLASSES
+                    for j in active_cpu
+                )
+            )
+            if active_gpu or active_ane or (active_cpu and not paused_cpu_only):
                 return AdmissionDecision(
                     False,
                     "strict_needs_drain",
                     needs_strict_drain=True,
                 )
-            if q_active >= queue.max_concurrent:
+            effective_q_active = other_q_active if paused_cpu_only else q_active
+            if effective_q_active >= queue.max_concurrent:
                 return AdmissionDecision(
-                    False, f"queue_max_concurrent({q_active}/{queue.max_concurrent})"
+                    False,
+                    f"queue_max_concurrent({effective_q_active}/{queue.max_concurrent})",
                 )
             return AdmissionDecision(True, "admitted_strict")
 

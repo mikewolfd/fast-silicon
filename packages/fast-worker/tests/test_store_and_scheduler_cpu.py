@@ -2089,3 +2089,299 @@ def test_p2_9_sme2_stale_node_not_before_explain_full_rankings_ttl_and_protocol(
     assert "JobReceipt" in receipt_ann
 
 
+def test_strict_admits_when_only_pausable_cpu_jobs_paused_under_reserving_strict(
+    tmp_path: Path,
+) -> None:
+    """Strict bench admits under RESERVING_STRICT + active_jobs==0 when only pausable CPU jobs remain,
+    while preserving UMA memory accounting for SIGSTOP'd processes and rejecting non-pausable/GPU/ANE jobs."""
+    policy = BoPFAgedSJFPolicy()
+    q_gpu = QueueConfig(name="gpu", max_concurrent=1)
+
+    pausable_cpu = JobRecord(
+        job_id="cpu-pausable",
+        spec=JobSpec.from_profile(
+            Profile.CPU,
+            ["python", "worker.py"],
+            mem_gb=4.0,
+            pausable=True,
+        ),
+        state=JobState.RUNNING,
+        node_id="m4-pro",
+    )
+    nonpausable_cpu = JobRecord(
+        job_id="cpu-nonpausable",
+        spec=JobSpec.from_profile(
+            Profile.CPU,
+            ["python", "critical.py"],
+            mem_gb=2.0,
+            pausable=False,
+        ),
+        state=JobState.RUNNING,
+        node_id="m4-pro",
+    )
+    active_gpu = JobRecord(
+        job_id="gpu-running",
+        spec=JobSpec.from_profile(Profile.GPU, ["python", "decode.py"], mem_gb=6.0),
+        state=JobState.RUNNING,
+        node_id="m4-pro",
+    )
+    active_ane = JobRecord(
+        job_id="ane-running",
+        spec=JobSpec.from_profile(Profile.ANE, ["python", "ocr.py"], mem_gb=0.8),
+        state=JobState.RUNNING,
+        node_id="m4-pro",
+    )
+    bench = JobRecord(
+        job_id="bench-strict",
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], mem_gb=8.0),
+    )
+
+    # 1. Before agent enters RESERVING_STRICT (BUSY_MANAGED, active_jobs=1): still requires strict drain.
+    busy_node = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.BUSY_MANAGED,
+            free_uma_gb=30.0,
+            agx_util_pct=0.0,
+            swap_delta_10s_mib=0.0,
+            active_jobs=1,
+        ),
+    )
+    dec_busy = policy.can_node_admit(busy_node, q_gpu, bench, [pausable_cpu])
+    assert dec_busy.admitted is False
+    assert dec_busy.needs_strict_drain is True
+
+    # 2. In RESERVING_STRICT but active_jobs=1 (CPU job not yet SIGSTOP'd): still requires strict drain.
+    reserving_unpaused = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        reserved_strict_job_id="bench-strict",
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.RESERVING_STRICT,
+            free_uma_gb=30.0,
+            agx_util_pct=0.0,
+            swap_delta_10s_mib=0.0,
+            active_jobs=1,
+        ),
+    )
+    dec_unpaused = policy.can_node_admit(reserving_unpaused, q_gpu, bench, [pausable_cpu])
+    assert dec_unpaused.admitted is False
+    assert dec_unpaused.needs_strict_drain is True
+
+    # 3. In RESERVING_STRICT with active_jobs==0 and ONLY pausable=True CPU jobs: ADMITTED!
+    reserving_paused = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        reserved_strict_job_id="bench-strict",
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.RESERVING_STRICT,
+            free_uma_gb=30.0,
+            agx_util_pct=0.0,
+            swap_delta_10s_mib=0.0,
+            active_jobs=0,
+        ),
+    )
+    dec_admit = policy.can_node_admit(reserving_paused, q_gpu, bench, [pausable_cpu])
+    assert dec_admit.admitted is True
+    assert dec_admit.reason == "admitted_strict"
+
+    # 4. Mixed pausable + non-pausable CPU jobs: MUST still drain non-pausable job!
+    dec_mixed = policy.can_node_admit(
+        reserving_paused, q_gpu, bench, [pausable_cpu, nonpausable_cpu]
+    )
+    assert dec_mixed.admitted is False
+    assert dec_mixed.needs_strict_drain is True
+
+    # 5. Active GPU or ANE alongside pausable CPU: MUST still drain!
+    dec_with_gpu = policy.can_node_admit(
+        reserving_paused, q_gpu, bench, [pausable_cpu, active_gpu]
+    )
+    assert dec_with_gpu.admitted is False
+    assert dec_with_gpu.needs_strict_drain is True
+
+    dec_with_ane = policy.can_node_admit(
+        reserving_paused, q_gpu, bench, [pausable_cpu, active_ane]
+    )
+    assert dec_with_ane.admitted is False
+    assert dec_with_ane.needs_strict_drain is True
+
+    # 6. SIGSTOP'd pausable CPU job STILL counts toward active_mem_gb UMA budget!
+    #    m4_pro has 48.0 GB * 0.78 = 37.44 GB max UMA. 31.0 + 8.0 = 39.0 > 37.44 -> rejected!
+    heavy_pausable_cpu = JobRecord(
+        job_id="cpu-heavy-paused",
+        spec=JobSpec.from_profile(
+            Profile.CPU,
+            ["python", "big.py"],
+            mem_gb=31.0,
+            pausable=True,
+        ),
+        state=JobState.RUNNING,
+        node_id="m4-pro",
+    )
+    dec_mem = policy.can_node_admit(reserving_paused, q_gpu, bench, [heavy_pausable_cpu])
+    assert dec_mem.admitted is False
+    assert dec_mem.needs_strict_drain is False
+    assert dec_mem.reason.startswith("uma_budget_exceeded")
+
+    # 7. StateStore two-step claim flow: claim 1 sets strict reservation -> claim 2 admits bench
+    #    while pausable CPU job remains RUNNING in SQLite.
+    store = StateStore(tmp_path / "pausable_strict_store.db")
+    try:
+        store.register_node(
+            "m4-pro",
+            _m4_pro_caps(),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+            now=100.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["python", "cpu.py"], mem_gb=4.0, pausable=True),
+            job_id="cpu-1",
+            now=100.0,
+        )
+        c_cpu = store.claim_next_job("m4-pro", now=101.0)
+        assert c_cpu.job is not None and c_cpu.job.job_id == "cpu-1"
+
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], mem_gb=8.0),
+            job_id="bench-1",
+            now=102.0,
+        )
+        # First claim with BUSY_MANAGED + active_jobs=1 requests strict drain & reserves bench-1.
+        c1 = store.claim_next_job(
+            "m4-pro",
+            now=103.0,
+            telemetry=NodeTelemetry(
+                burden_state=BurdenState.BUSY_MANAGED,
+                free_uma_gb=32.0,
+                active_jobs=1,
+            ),
+        )
+        assert c1.job is None
+        assert c1.needs_strict_drain is True
+        assert c1.reserved_job_id == "bench-1"
+
+        # Second claim after agent SIGSTOPs cpu-1 (RESERVING_STRICT, active_jobs=0) admits bench-1!
+        c2 = store.claim_next_job(
+            "m4-pro",
+            now=104.0,
+            telemetry=NodeTelemetry(
+                burden_state=BurdenState.RESERVING_STRICT,
+                free_uma_gb=32.0,
+                active_jobs=0,
+            ),
+        )
+        assert c2.job is not None and c2.job.job_id == "bench-1"
+        assert c2.needs_strict_drain is False
+        assert store.get_job("cpu-1").state == JobState.RUNNING
+        assert store.get_job("bench-1").state == JobState.RUNNING
+
+        # 8. P1-2 regression: after bench-1 completes, stale DB telemetry still has
+        #    (RESERVING_STRICT, active_jobs=0) with reserved_strict_job_id=None while cpu-1 is
+        #    unpaused/running. A second strict bench-2 MUST NOT bypass strict_needs_drain in
+        #    either claim_next_job(telemetry=None) or explain_ranking!
+        store.complete_job(
+            "bench-1",
+            "m4-pro",
+            int(c2.job.fencing_token),
+            state=JobState.SUCCEEDED,
+            exit_code=0,
+            now=105.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench2.py"], mem_gb=8.0),
+            job_id="bench-2",
+            now=106.0,
+        )
+        st = store.build_cluster_status(include_why=True, now=106.5)
+        b2_rank = next(r for r in st.rankings if r["job_id"] == "bench-2")
+        assert b2_rank["eligible_nodes"] == []
+        assert any(
+            b["node_id"] == "m4-pro" and b["needs_strict_drain"] is True
+            for b in b2_rank["blocked_nodes"]
+        )
+
+        c3 = store.claim_next_job("m4-pro", now=107.0, telemetry=None)
+        assert c3.job is None
+        assert c3.needs_strict_drain is True
+        assert c3.reserved_job_id == "bench-2"
+
+        # 9. P1-2: While m4-pro has reserved_strict_job_id="bench-2", a different strict job
+        #    bench-3 is rejected with node_reserved_strict.
+        node_reserved_b2 = store.get_node("m4-pro")
+        assert node_reserved_b2 is not None and node_reserved_b2.reserved_strict_job_id == "bench-2"
+        bench3 = JobRecord(
+            job_id="bench-3",
+            spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench3.py"], mem_gb=8.0),
+        )
+        dec_other = policy.can_node_admit(node_reserved_b2, q_gpu, bench3, [pausable_cpu])
+        assert dec_other.admitted is False
+        assert dec_other.reason == "node_reserved_strict"
+    finally:
+        store.close()
+
+    # 10. P1-1 regression: strict job sharing a queue at max_concurrent with paused pausable CPU
+    #     job(s) is admitted on claim2 instead of hitting queue_max_concurrent and thrashing!
+    store_shared = StateStore(tmp_path / "pausable_shared_queue.db")
+    try:
+        store_shared.register_node(
+            "m4-pro",
+            _m4_pro_caps(),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+            now=200.0,
+        )
+        store_shared.upsert_queue(QueueConfig(name="shared-q", max_concurrent=1), now=200.0)
+        store_shared.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU,
+                ["python", "cpu.py"],
+                queue="shared-q",
+                mem_gb=4.0,
+                pausable=True,
+            ),
+            job_id="shared-cpu-1",
+            now=200.0,
+        )
+        c_scpu = store_shared.claim_next_job("m4-pro", now=201.0)
+        assert c_scpu.job is not None and c_scpu.job.job_id == "shared-cpu-1"
+
+        store_shared.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU,
+                ["python", "strict_cpu.py"],
+                queue="shared-q",
+                quiesce=QuiesceMode.STRICT,
+                mem_gb=4.0,
+            ),
+            job_id="shared-strict-1",
+            now=202.0,
+        )
+        c_s1 = store_shared.claim_next_job(
+            "m4-pro",
+            now=203.0,
+            telemetry=NodeTelemetry(
+                burden_state=BurdenState.BUSY_MANAGED,
+                free_uma_gb=32.0,
+                active_jobs=1,
+            ),
+        )
+        assert c_s1.job is None
+        assert c_s1.needs_strict_drain is True
+        assert c_s1.reserved_job_id == "shared-strict-1"
+
+        c_s2 = store_shared.claim_next_job(
+            "m4-pro",
+            now=204.0,
+            telemetry=NodeTelemetry(
+                burden_state=BurdenState.RESERVING_STRICT,
+                free_uma_gb=32.0,
+                active_jobs=0,
+            ),
+        )
+        assert c_s2.job is not None and c_s2.job.job_id == "shared-strict-1"
+        assert c_s2.needs_strict_drain is False
+    finally:
+        store_shared.close()
+
+
+
