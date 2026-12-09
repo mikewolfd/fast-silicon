@@ -79,6 +79,38 @@ except ImportError:
     mpp_quantized_linear = None  # type: ignore[assignment]
     should_use_mpp_int8_linear = None  # type: ignore[assignment]
 
+try:
+    from fast_shared.hw_check import detect_apple10_d256_force_fused
+except ImportError:
+    def detect_apple10_d256_force_fused(*args: Any, **kwargs: Any) -> bool:  # type: ignore[misc]
+        return False
+
+
+def should_force_fused_sdpa(
+    *,
+    is_apple10: bool,
+    is_full: bool,
+    head_dim: int,
+    seq_l: int,
+    dtype: Any = mx.bfloat16,
+    sdpa_supports_force_fused: bool = True,
+    macos_version: tuple[int, ...] = (26, 2),
+) -> bool:
+    """Gate SDPA `force_fused=True` strictly to Apple10 (M5+) SWA D=256 prefill (`seq_l >= 128`) (`fs-doqd`).
+
+    Never enabled on Apple9 (M4 Pro regresses on fused SDPA), never on D=512 full-attention layers,
+    and never on decode/short queries (`seq_l < 128`). Supports BF16 and FP16 verified on Base M5.
+    """
+    return (
+        bool(is_apple10)
+        and bool(sdpa_supports_force_fused)
+        and tuple(macos_version) >= (26, 2)
+        and (not bool(is_full))
+        and int(head_dim) == 256
+        and int(seq_l) >= 128
+        and dtype in (mx.bfloat16, mx.float16)
+    )
+
 
 def _macos_version_tuple() -> tuple[int, int]:
     ver_str = platform.mac_ver()[0]
@@ -1970,6 +2002,9 @@ class FastGemma4Model:
         self._macos_version = _macos_version_tuple()
         self._mpp_bf16_supported = _supports_mpp_bf16()
         self._gpu_family = _detect_gpu_family()
+        self._apple10_swa_d256_force_fused = bool(
+            self._gpu_family == "apple10" and detect_apple10_d256_force_fused()
+        )
         self._host_ram_gib = _detect_host_ram_gib()
         self._mpp_apple10_enabled = bool(allow_mpp_on_apple10)
         self._mpp_prefill_min_m = 2048
@@ -3401,6 +3436,33 @@ class FastGemma4Model:
             h_mid, ff_out, l["w_post_ff"], l["w_next_norm"], self.eps, l["layer_scalar"]
         )
 
+    def _sdpa(
+        self,
+        q: mx.array,
+        k: mx.array,
+        v: mx.array,
+        *,
+        mask: Any,
+        is_full: bool,
+        head_dim: int | None = None,
+        scale: float = 1.0,
+    ) -> mx.array:
+        d_h = int(q.shape[-1]) if head_dim is None else int(head_dim)
+        l_q = int(q.shape[2]) if q.ndim >= 3 else 1
+        if should_force_fused_sdpa(
+            is_apple10=bool(getattr(self, "_apple10_swa_d256_force_fused", False)),
+            is_full=is_full,
+            head_dim=d_h,
+            seq_l=l_q,
+            dtype=q.dtype,
+            sdpa_supports_force_fused=True,
+            macos_version=getattr(self, "_macos_version", (0, 0)),
+        ):
+            return mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=scale, mask=mask, force_fused=True
+            )
+        return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+
     def _sdpa_multi_query_prefix_cache(
         self,
         q_rot: mx.array,
@@ -3499,7 +3561,7 @@ class FastGemma4Model:
             kf = parts_k[0] if len(parts_k) == 1 else mx.concatenate(parts_k, axis=2)
             vf = parts_v[0] if len(parts_v) == 1 else mx.concatenate(parts_v, axis=2)
             return (
-                mx.fast.scaled_dot_product_attention(q_sub, kf, vf, scale=1.0, mask=mask)
+                self._sdpa(q_sub, kf, vf, scale=1.0, mask=mask, is_full=is_full, head_dim=D)
                 .transpose(0, 2, 1, 3)
                 .reshape(Bg, L_q, n_q * D)
             )
@@ -3654,8 +3716,14 @@ class FastGemma4Model:
                         )
 
                 att = (
-                    mx.fast.scaled_dot_product_attention(
-                        q_rot.transpose(0, 2, 1, 3), kf, vf, scale=1.0, mask=masks[mk]
+                    self._sdpa(
+                        q_rot.transpose(0, 2, 1, 3),
+                        kf,
+                        vf,
+                        scale=1.0,
+                        mask=masks[mk],
+                        is_full=bool(l["is_full"]),
+                        head_dim=D,
                     )
                     .transpose(0, 2, 1, 3)
                     .reshape(1, lc, n_q * D)
@@ -3961,8 +4029,14 @@ class FastGemma4Model:
                         )
 
                 att = (
-                    mx.fast.scaled_dot_product_attention(
-                        q_rot.transpose(0, 2, 1, 3), kf, vf, scale=1.0, mask=masks[mk]
+                    self._sdpa(
+                        q_rot.transpose(0, 2, 1, 3),
+                        kf,
+                        vf,
+                        scale=1.0,
+                        mask=masks[mk],
+                        is_full=not bool(c["ring"]),
+                        head_dim=D,
                     )
                     .transpose(0, 2, 1, 3)
                     .reshape(Bg, lc, n_q * D)
@@ -5332,8 +5406,14 @@ class FastGemma4Model:
                         )
 
                 att = (
-                    mx.fast.scaled_dot_product_attention(
-                        q_rot.transpose(0, 2, 1, 3), kf, vf, scale=1.0, mask=masks[mk]
+                    self._sdpa(
+                        q_rot.transpose(0, 2, 1, 3),
+                        kf,
+                        vf,
+                        scale=1.0,
+                        mask=masks[mk],
+                        is_full=not bool(c["ring"]),
+                        head_dim=D,
                     )
                     .transpose(0, 2, 1, 3)
                     .reshape(Bg, lc, n_q * D)
@@ -5979,8 +6059,14 @@ class FastGemma4Model:
                                 )
 
                     att = (
-                        mx.fast.scaled_dot_product_attention(
-                            q_rot.transpose(0, 2, 1, 3), kf, vf, scale=1.0, mask=masks[mk]
+                        self._sdpa(
+                            q_rot.transpose(0, 2, 1, 3),
+                            kf,
+                            vf,
+                            scale=1.0,
+                            mask=masks[mk],
+                            is_full=not bool(c["ring"]),
+                            head_dim=d_head,
                         )
                         .transpose(0, 2, 1, 3)
                         .reshape(1, lc, n_q * d_head)
