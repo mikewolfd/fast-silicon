@@ -61,6 +61,284 @@ def _parse_macos_tuple(raw: str | None = None) -> tuple[int, ...]:
         parts.append(int(m.group(1)))
     return tuple(parts)
 
+
+_BACKEND_PKG_FOR_STOCK: dict[str, str] = {
+    "public-bge-small": "mlx-embeddings",
+    "public-embeddinggemma-2": "mlx-vlm",
+    "public-laya": "mlx-embeddings",
+    "public-kev-0.8b": "mlx-lm",
+    "public-gemma4": "mlx-vlm",
+    "public-qwen3.5": "mlx-lm",
+    "public-gpt-oss": "mlx-lm",
+    "public-qwen4": "mlx-vlm",
+    "public-ovis-mlx-vlm": "mlx-vlm",
+    "public-glm-ocr-mlx-vlm": "mlx-vlm",
+    "public-lightonocr2-mlx-vlm": "mlx-vlm",
+    "public-nuextract3-mlx-vlm": "mlx-vlm",
+    "public-deepseek-ocr2-mlx-vlm": "mlx-vlm",
+    "public-paddleocr-vl-mlx-vlm": "mlx-vlm",
+    "public-nemotron-parse-mlx-vlm": "mlx-vlm",
+}
+
+
+def _safe_pkg_version(dist_name: str) -> str | None:
+    import importlib.metadata
+
+    try:
+        return str(importlib.metadata.version(dist_name))
+    except Exception:
+        return None
+
+
+def detect_omlx_patched(pkg_name: str | None = None) -> dict[str, Any]:
+    """Detect oMLX-patched stock MLX installs and package versions without eagerly importing MLX.
+
+    Returns canonical metadata matching ``bench_lib.stock_cache.StockCacheKey`` fields:
+    ``omlx_patched: bool``, ``backend_pkg_ver: str``, and ``mlx_ver: str``.
+    """
+    import importlib.util
+
+    omlx_patched = False
+    omlx_reason: str | None = None
+    omlx_ver = _safe_pkg_version("omlx")
+
+    try:
+        omlx_spec = importlib.util.find_spec("omlx")
+    except (ImportError, ValueError):
+        omlx_spec = None
+    if omlx_spec is not None or "omlx" in sys.modules:
+        omlx_patched = True
+        omlx_reason = "omlx_pkg_installed"
+
+    vlm_origin: str | None = None
+    loaded_vlm = sys.modules.get("mlx_vlm")
+    if loaded_vlm is not None:
+        vlm_origin = str(getattr(loaded_vlm, "__file__", "") or "") or None
+        if not omlx_patched and getattr(loaded_vlm, "_omlx_patched", False):
+            omlx_patched = True
+            omlx_reason = "mlx_vlm_omlx_marker"
+    else:
+        try:
+            vlm_spec = importlib.util.find_spec("mlx_vlm")
+        except (ImportError, ValueError):
+            vlm_spec = None
+        if vlm_spec is not None and vlm_spec.origin:
+            vlm_origin = str(vlm_spec.origin)
+
+    if not omlx_patched and vlm_origin:
+        low_parts = {part.lower() for part in Path(vlm_origin).parts}
+        if "omlx" in low_parts or "/omlx/" in vlm_origin.lower():
+            omlx_patched = True
+            omlx_reason = "mlx_vlm_omlx_origin"
+
+    mlx_ver = _safe_pkg_version("mlx") or "unknown"
+    versions: dict[str, str | None] = {
+        "mlx": None if mlx_ver == "unknown" else mlx_ver,
+        "mlx-lm": _safe_pkg_version("mlx-lm"),
+        "mlx-vlm": _safe_pkg_version("mlx-vlm"),
+        "mlx-embeddings": _safe_pkg_version("mlx-embeddings"),
+        "omlx": omlx_ver,
+    }
+
+    preferred_dist = _BACKEND_PKG_FOR_STOCK.get(str(pkg_name or "").strip())
+    backend_pkg: str | None = preferred_dist
+    backend_pkg_ver = "unknown"
+    if preferred_dist is not None:
+        v = versions.get(preferred_dist) or _safe_pkg_version(preferred_dist)
+        backend_pkg_ver = f"{preferred_dist}=={v}" if v else f"{preferred_dist}==unknown"
+    else:
+        for cand in ("mlx-vlm", "mlx-lm", "mlx-embeddings"):
+            v = versions.get(cand)
+            if v:
+                backend_pkg = cand
+                backend_pkg_ver = f"{cand}=={v}"
+                break
+
+    return {
+        "omlx_patched": bool(omlx_patched),
+        "omlx_reason": omlx_reason,
+        "omlx_version": omlx_ver,
+        "mlx_ver": mlx_ver,
+        "backend_pkg": backend_pkg,
+        "backend_pkg_ver": backend_pkg_ver,
+        "mlx_vlm_origin": vlm_origin,
+        "versions": versions,
+    }
+
+
+def sort_indices_by_length(
+    items: Sequence[Any],
+    *,
+    key_fn: Callable[[Any], int] | None = None,
+) -> list[int]:
+    """Return stable ascending sort indices by item length (for length-sorted stock batching)."""
+    eff_key = key_fn if key_fn is not None else (lambda x: len(x))
+    return sorted(range(len(items)), key=lambda idx: (int(eff_key(items[idx])), idx))
+
+
+def restore_original_order(sorted_outputs: Sequence[Any], sort_order: Sequence[int]) -> list[Any]:
+    """Restore outputs produced in ``sort_order`` back to their original item indices."""
+    if len(sorted_outputs) != len(sort_order):
+        raise ValueError(
+            f"Length mismatch restoring order: got {len(sorted_outputs)} outputs for {len(sort_order)} indices"
+        )
+    restored: list[Any] = [None] * len(sort_order)
+    for pos, orig_idx in enumerate(sort_order):
+        restored[int(orig_idx)] = sorted_outputs[pos]
+    return restored
+
+
+def restore_original_array_order(sorted_arr: np.ndarray, sort_order: Sequence[int]) -> np.ndarray:
+    """Restore row-aligned NumPy array from ``sort_order`` back to original row indices."""
+    arr = np.asarray(sorted_arr)
+    if arr.shape[0] != len(sort_order):
+        raise ValueError(
+            f"Array row count {arr.shape[0]} != sort_order length {len(sort_order)}"
+        )
+    if arr.shape[0] == 0:
+        return arr
+    out = np.empty_like(arr)
+    out[np.asarray(sort_order, dtype=np.intp)] = arr
+    return out
+
+
+def _repeat_4gram_rate_fallback(text: str) -> float:
+    toks = re.findall(r"\w+|[^\w\s]", str(text).lower())
+    n = len(toks)
+    if n < 4:
+        return 0.0
+    grams = [tuple(toks[i : i + 4]) for i in range(n - 3)]
+    return round(1.0 - (len(set(grams)) / float(len(grams))), 6)
+
+
+def compute_decode_diagnostics(
+    texts: Sequence[str],
+    token_counts: Sequence[int],
+    *,
+    finish_reasons: Sequence[str] | None = None,
+    max_tokens: int | None = None,
+    reference_token_counts: Sequence[int] | None = None,
+    repeat_loop_threshold: float = 0.25,
+) -> dict[str, Any]:
+    """Compute repeat-loop count and output-token inflation ratio for decoded outputs."""
+    repeat_fn: Callable[..., float]
+    try:
+        if _FAST_SHARED_SRC.is_dir() and str(_FAST_SHARED_SRC) not in sys.path:
+            sys.path.insert(0, str(_FAST_SHARED_SRC))
+        from fast_shared.outcome_eval.chat_reasoning import repeat_4gram_rate
+
+        repeat_fn = repeat_4gram_rate
+    except Exception:
+        repeat_fn = lambda s, **_kw: _repeat_4gram_rate_fallback(s)
+
+    rates: list[float] = []
+    loop_count = 0
+    for idx, tx in enumerate(texts):
+        fr = finish_reasons[idx] if (finish_reasons is not None and idx < len(finish_reasons)) else None
+        r = float(repeat_fn(tx, finish_reason=fr))
+        rates.append(r)
+        if r >= float(repeat_loop_threshold):
+            loop_count += 1
+
+    counts = [int(c) for c in token_counts]
+    tot_tokens = int(sum(counts))
+    n_items = len(counts)
+    mean_tokens = (tot_tokens / float(n_items)) if n_items > 0 else 0.0
+    if reference_token_counts is not None and sum(int(c) for c in reference_token_counts) > 0:
+        inflation_ratio = tot_tokens / float(sum(int(c) for c in reference_token_counts))
+    elif max_tokens is not None and int(max_tokens) > 0 and n_items > 0:
+        inflation_ratio = mean_tokens / float(int(max_tokens))
+    else:
+        inflation_ratio = 1.0
+
+    return {
+        "completion_tokens": tot_tokens,
+        "mean_output_tokens": round(mean_tokens, 4),
+        "repeat_loop_count": int(loop_count),
+        "mean_repeat_4gram_rate": round(sum(rates) / float(len(rates)), 4) if rates else 0.0,
+        "output_token_inflation_ratio": round(float(inflation_ratio), 4),
+    }
+
+
+def _collect_eos_token_ids(tok: Any) -> list[int]:
+    """Extract integer EOS/stop token IDs from a stock HF / MLX tokenizer."""
+    eos_set: set[int] = set()
+    for obj in (tok, getattr(tok, "_tokenizer", None), getattr(tok, "tokenizer", None)):
+        if obj is None:
+            continue
+        for attr in ("eos_token_ids", "stop_token_ids"):
+            val = getattr(obj, attr, None)
+            if isinstance(val, (set, list, tuple)):
+                for item in val:
+                    if isinstance(item, (int, np.integer)):
+                        eos_set.add(int(item))
+        single = getattr(obj, "eos_token_id", None)
+        if isinstance(single, (int, np.integer)):
+            eos_set.add(int(single))
+        elif isinstance(single, (list, tuple, set)):
+            for item in single:
+                if isinstance(item, (int, np.integer)):
+                    eos_set.add(int(item))
+    return sorted(eid for eid in eos_set if eid >= 0)
+
+
+def _make_ignore_eos_logits_processor(mx: Any, eos_ids: Sequence[int]) -> Callable[[Any, Any], Any]:
+    """Return a native additive logit-bias processor suppressing EOS tokens (zero bool masks)."""
+    clean_ids = sorted({int(eid) for eid in eos_ids if int(eid) >= 0})
+    bias_cache: dict[tuple[int, Any], Any] = {}
+
+    def _suppress_eos(_tokens: Any, logits: Any) -> Any:
+        if not clean_ids:
+            return logits
+        vocab_sz = int(logits.shape[-1])
+        dt = logits.dtype
+        key = (vocab_sz, dt)
+        bias = bias_cache.get(key)
+        if bias is None:
+            bias_np = np.zeros((vocab_sz,), dtype=np.float32)
+            # Use -1e4 so fp16 logits never overflow to -inf/NaN while guaranteeing EOS cannot win argmax.
+            penalty = np.float32(-1e4)
+            for eid in clean_ids:
+                if 0 <= eid < vocab_sz:
+                    bias_np[eid] = penalty
+            bias = mx.array(bias_np).astype(dt)
+            bias_cache[key] = bias
+        return logits + bias
+
+    return _suppress_eos
+
+
+def _call_stock_generate_with_ignore_eos(
+    fn: Callable[..., Any],
+    *args: Any,
+    ignore_eos: bool,
+    mx: Any,
+    eos_ids: Sequence[int],
+    is_mlx_vlm: bool,
+    is_batch: bool,
+    **kwargs: Any,
+) -> tuple[Any, bool]:
+    """Call stock ``mlx_lm``/``mlx_vlm`` generate with optional native EOS suppression."""
+    if not ignore_eos:
+        return fn(*args, **kwargs), False
+    proc = _make_ignore_eos_logits_processor(mx, eos_ids)
+    attempts: list[dict[str, Any]] = []
+    if is_mlx_vlm:
+        if eos_ids:
+            attempts.append({**kwargs, "logit_bias": {int(e): -1e4 for e in eos_ids}, "eos_tokens": []})
+            attempts.append({**kwargs, "logits_processors": [proc], "eos_tokens": []})
+        attempts.append({**kwargs, "logits_processors": [proc]})
+    else:
+        if is_batch:
+            attempts.append({**kwargs, "logits_processors": [proc], "stop_tokens": []})
+        attempts.append({**kwargs, "logits_processors": [proc]})
+    for attempt_kw in attempts:
+        try:
+            return fn(*args, **attempt_kw), True
+        except TypeError:
+            continue
+    return fn(*args, **kwargs), False
+
 _COREAI_DAEMON_PREAMBLE = r"""
 import ctypes, json, os, sys, time
 from pathlib import Path
@@ -820,18 +1098,37 @@ class PublicBgeSmallBackend:
         self.model, self.tokenizer = mlx_embeddings.utils.load(str(snap))
         self.harness_label = "mlx-embeddings-8bit" if snap8 is not None else "mlx-embeddings-bf16"
 
-    def encode_texts(self, txts: list[str], *, prefix: str = "", bsz: int = 64) -> np.ndarray:
+    def encode_texts(
+        self,
+        txts: list[str],
+        *,
+        prefix: str = "",
+        bsz: int = 64,
+        length_sorted: bool = False,
+    ) -> np.ndarray:
         mx = self._mx
+        if not txts:
+            return np.zeros((0, 384), dtype=np.float32)
+        prefixed = [prefix + t for t in txts]
+        sort_order: list[int] | None = None
+        if length_sorted and len(prefixed) > 1:
+            sort_order = sort_indices_by_length(prefixed, key_fn=len)
+            ordered = [prefixed[idx] for idx in sort_order]
+        else:
+            ordered = prefixed
         vecs: list[np.ndarray] = []
-        for i in range(0, len(txts), bsz):
-            sub = [prefix + t for t in txts[i : i + bsz]]
+        for i in range(0, len(ordered), bsz):
+            sub = ordered[i : i + bsz]
             out = self._mlx_embeddings.utils.generate(self.model, self.tokenizer, sub, max_length=512)
             te = out.text_embeds
             mx.eval(te)
             vecs.append(np.asarray(te.astype(mx.float32)))
         if hasattr(mx, "synchronize"):
             mx.synchronize()
-        return np.vstack(vecs) if vecs else np.zeros((0, 384), dtype=np.float32)
+        stacked = np.vstack(vecs) if vecs else np.zeros((0, 384), dtype=np.float32)
+        if sort_order is not None:
+            return restore_original_array_order(stacked, sort_order)
+        return stacked
 
     def close(self) -> float | None:
         if self._previous_cache_limit is not None:
@@ -847,6 +1144,7 @@ def build_public_cat1_adapter(
     coreai_python: str | None = None,
     pplx_mlx_path: str | None = None,
     max_coarse_tokens: int | None = None,
+    length_sorted: bool = False,
 ) -> Cat1Adapter:
     """Instantiate the fastest verified stock baseline encoder for Category 1."""
     if pkg_name == "public-bge-small":
@@ -857,10 +1155,10 @@ def build_public_cat1_adapter(
             mrl_dims=(128, 256, "max"),
             int8_mode="sym_int8",
             nb_pre_normalized=True,
-            enc_q_nb=lambda txts: bge_backend.encode_texts(txts, prefix=q_prefix),
-            enc_d_nb=lambda txts: bge_backend.encode_texts(txts, prefix=""),
-            enc_q=lambda txts: bge_backend.encode_texts(txts, prefix=q_prefix),
-            enc_d=lambda txts: bge_backend.encode_texts(txts, prefix=""),
+            enc_q_nb=lambda txts: bge_backend.encode_texts(txts, prefix=q_prefix, length_sorted=length_sorted),
+            enc_d_nb=lambda txts: bge_backend.encode_texts(txts, prefix="", length_sorted=length_sorted),
+            enc_q=lambda txts: bge_backend.encode_texts(txts, prefix=q_prefix, length_sorted=length_sorted),
+            enc_d=lambda txts: bge_backend.encode_texts(txts, prefix="", length_sorted=length_sorted),
             close_fn=bge_backend.close,
         )
 
@@ -884,10 +1182,26 @@ def build_public_cat1_adapter(
         d_prefix = "title: none | text: "
         lbl = "mlx_vlm-embedding-8bit" if snap8 is not None else "mlx_vlm-embedding-bf16"
 
-        def _enc_emb2(txts: list[str], *, prefix: str, max_len: int, bsz: int) -> np.ndarray:
+        def _enc_emb2(
+            txts: list[str],
+            *,
+            prefix: str,
+            max_len: int,
+            bsz: int,
+            sort_by_len: bool = length_sorted,
+        ) -> np.ndarray:
+            if not txts:
+                return np.zeros((0, 768), dtype=np.float32)
+            prefixed = [prefix + t for t in txts]
+            sort_order: list[int] | None = None
+            if sort_by_len and len(prefixed) > 1:
+                sort_order = sort_indices_by_length(prefixed, key_fn=len)
+                ordered = [prefixed[idx] for idx in sort_order]
+            else:
+                ordered = prefixed
             out_vecs: list[np.ndarray] = []
-            for i in range(0, len(txts), bsz):
-                sub = [prefix + t for t in txts[i : i + bsz]]
+            for i in range(0, len(ordered), bsz):
+                sub = ordered[i : i + bsz]
                 inp = tok(sub, padding=True, truncation=True, max_length=max_len, return_tensors="np")
                 emb = mdl(**{k: mx.array(v) for k, v in inp.items()}).text_embeds.astype(mx.float32)
                 emb = emb / mx.maximum(mx.linalg.norm(emb, axis=-1, keepdims=True), 1e-12)
@@ -895,7 +1209,10 @@ def build_public_cat1_adapter(
                 out_vecs.append(np.asarray(emb))
             if hasattr(mx, "synchronize"):
                 mx.synchronize()
-            return np.vstack(out_vecs) if out_vecs else np.zeros((0, 768), dtype=np.float32)
+            stacked = np.vstack(out_vecs) if out_vecs else np.zeros((0, 768), dtype=np.float32)
+            if sort_order is not None:
+                return restore_original_array_order(stacked, sort_order)
+            return stacked
 
         def _close_emb2() -> float | None:
             if prev_emb2_cache is not None:
@@ -2807,8 +3124,12 @@ def build_public_llm_adapter(
     host_mem_gb: float = 48.0,
     coreai_python: str | None = None,
     coreai_variant: str = "4bit",
+    length_sorted: bool = False,
 ) -> PublicLlmAdapter:
     """Instantiate the fastest verified stock LLM baseline for Categories 3 & 4."""
+    default_length_sorted = bool(length_sorted)
+    stock_telem = detect_omlx_patched(pkg_name)
+
     if pkg_name == "public-gemma4":
         import mlx.core as mx
         import mlx_vlm
@@ -2824,6 +3145,7 @@ def build_public_llm_adapter(
             )
         model, processor = mlx_vlm.load(str(snap))
         tok = getattr(processor, "tokenizer", processor)
+        eos_ids = _collect_eos_token_ids(tok)
         # The outcome runner's batch policy (`_outcome_llm_batch`) chooses and caps the batch per category; this adapter
         # chunks by the batch it is given and reports that limit and the largest chunk it ran, so no clamp here can
         # override the policy unseen.
@@ -2837,9 +3159,13 @@ def build_public_llm_adapter(
             max_tokens: int = 256,
             reasoning_effort: str | None = None,
             batch_size: int | None = None,
+            length_sorted: bool | None = None,
+            ignore_eos: bool = False,
+            reference_token_counts: Sequence[int] | None = None,
         ) -> tuple[list[str], list[str], list[list[int]], dict[str, Any]]:
             del per_doc_schemas, reasoning_effort
             eff_bsz = default_bsz if batch_size is None else max(1, int(batch_size))
+            eff_len_sort = default_length_sorted if length_sorted is None else bool(length_sorted)
             fmts: list[str] = []
             for p in prompts:
                 msgs = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + [
@@ -2849,41 +3175,88 @@ def build_public_llm_adapter(
                     fmts.append(tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False))
                 except TypeError:
                     fmts.append(tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True))
+            sort_order: list[int] | None = None
+            if eff_len_sort and len(fmts) > 1:
+                sort_order = sort_indices_by_length(fmts, key_fn=len)
+                ordered_fmts = [fmts[idx] for idx in sort_order]
+            else:
+                ordered_fmts = fmts
             texts: list[str] = []
             reasons: list[str] = []
             ids_list: list[list[int]] = []
-            tot_comp = 0
+            tok_counts: list[int] = []
             largest = 0
-            for i in range(0, len(fmts), eff_bsz):
-                sub = fmts[i : i + eff_bsz]
+            ignore_eos_applied = False
+            for i in range(0, len(ordered_fmts), eff_bsz):
+                sub = ordered_fmts[i : i + eff_bsz]
                 largest = max(largest, len(sub))
                 if len(sub) > 1 and hasattr(mlx_vlm, "batch_generate"):
-                    rb = mlx_vlm.batch_generate(model, processor, prompts=sub, max_tokens=max_tokens, verbose=False)
+                    rb, applied = _call_stock_generate_with_ignore_eos(
+                        mlx_vlm.batch_generate,
+                        model,
+                        processor,
+                        ignore_eos=bool(ignore_eos),
+                        mx=mx,
+                        eos_ids=eos_ids,
+                        is_mlx_vlm=True,
+                        is_batch=True,
+                        prompts=sub,
+                        max_tokens=max_tokens,
+                        verbose=False,
+                    )
+                    ignore_eos_applied = ignore_eos_applied or applied
                     if hasattr(mx, "synchronize"):
                         mx.synchronize()
                     sub_txts = list(getattr(rb, "texts", []) or [])
                 else:
-                    sub_txts = [
-                        getattr(
-                            mlx_vlm.generate(model, processor, sp, max_tokens=max_tokens, temp=0.0, verbose=False),
-                            "text",
-                            "",
+                    sub_txts = []
+                    for sp in sub:
+                        res, applied = _call_stock_generate_with_ignore_eos(
+                            mlx_vlm.generate,
+                            model,
+                            processor,
+                            sp,
+                            ignore_eos=bool(ignore_eos),
+                            mx=mx,
+                            eos_ids=eos_ids,
+                            is_mlx_vlm=True,
+                            is_batch=False,
+                            max_tokens=max_tokens,
+                            temp=0.0,
+                            verbose=False,
                         )
-                        for sp in sub
-                    ]
+                        ignore_eos_applied = ignore_eos_applied or applied
+                        sub_txts.append(getattr(res, "text", ""))
                     if hasattr(mx, "synchronize"):
                         mx.synchronize()
                 for tx in sub_txts:
                     tids = list(tok.encode(tx, add_special_tokens=False))
                     texts.append(tx)
                     ids_list.append(tids)
-                    tot_comp += len(tids)
+                    tok_counts.append(len(tids))
                     reasons.append("length" if len(tids) >= max_tokens - 1 else "stop")
+            if sort_order is not None:
+                texts = restore_original_order(texts, sort_order)
+                reasons = restore_original_order(reasons, sort_order)
+                ids_list = restore_original_order(ids_list, sort_order)
+                tok_counts = restore_original_order(tok_counts, sort_order)
+            diag = compute_decode_diagnostics(
+                texts,
+                tok_counts,
+                finish_reasons=reasons,
+                max_tokens=int(max_tokens),
+                reference_token_counts=reference_token_counts,
+            )
             return texts, reasons, ids_list, {
-                "completion_tokens": tot_comp,
+                **diag,
                 "mask_fallbacks": 0,
                 "batch_size": eff_bsz,
                 "largest_batch_used": largest,
+                "length_sorted": eff_len_sort,
+                "ignore_eos": bool(ignore_eos),
+                "ignore_eos_applied": bool(ignore_eos_applied),
+                "omlx_patched": stock_telem["omlx_patched"],
+                "backend_pkg_ver": stock_telem["backend_pkg_ver"],
             }
 
         return PublicLlmAdapter(default_label="mlx_vlm_4bit", generate_fn=_gen_g4)
@@ -2899,6 +3272,7 @@ def build_public_llm_adapter(
                 "Missing cached HF snapshot for mlx-community/gpt-oss-20b-MXFP4-Q8 (or MXFP4-Q4)"
             )
         model, tok = mlx_lm.load(str(snap))
+        eos_ids = _collect_eos_token_ids(tok)
         eff_bsz = min(max(1, int(batch_size)), 8 if 0 < host_mem_gb < 36.0 else 16)
         lbl = "mlx_lm_mxfp4_q8" if snap_q8 is not None else "mlx_lm_mxfp4_q4"
 
@@ -2910,33 +3284,59 @@ def build_public_llm_adapter(
             max_tokens: int = 256,
             reasoning_effort: str | None = None,
             reasoning_budget: int | None = None,
+            batch_size: int | None = None,
+            length_sorted: bool | None = None,
+            ignore_eos: bool = False,
+            reference_token_counts: Sequence[int] | None = None,
         ) -> tuple[list[str], list[str], list[list[int]], dict[str, Any]]:
             del per_doc_schemas
+            run_bsz = eff_bsz if batch_size is None else max(1, int(batch_size))
+            eff_len_sort = default_length_sorted if length_sorted is None else bool(length_sorted)
             eff_re = "low" if reasoning_effort in (None, "skip") else reasoning_effort
             req_max = int(max_tokens)
             if reasoning_budget is not None and int(reasoning_budget) > 0 and req_max <= int(reasoning_budget):
                 eff_max = max(64, int(reasoning_budget) + req_max)
             else:
                 eff_max = max(64, req_max) if req_max <= 16 else req_max
+            all_toks: list[list[int]] = []
+            for p in prompts:
+                msgs = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + [
+                    {"role": "user", "content": p}
+                ]
+                try:
+                    raw = tok.apply_chat_template(
+                        msgs, tokenize=True, add_generation_prompt=True, reasoning_effort=eff_re
+                    )
+                except TypeError:
+                    raw = tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True)
+                all_toks.append(list(raw if isinstance(raw, list) else getattr(raw, "input_ids", raw)))
+            sort_order: list[int] | None = None
+            if eff_len_sort and len(all_toks) > 1:
+                sort_order = sort_indices_by_length(all_toks, key_fn=len)
+                ordered_toks = [all_toks[idx] for idx in sort_order]
+            else:
+                ordered_toks = all_toks
             texts: list[str] = []
             reasons: list[str] = []
             ids_list: list[list[int]] = []
-            tot_comp = 0
-            for i in range(0, len(prompts), eff_bsz):
-                sub_p = prompts[i : i + eff_bsz]
-                p_toks = []
-                for p in sub_p:
-                    msgs = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + [
-                        {"role": "user", "content": p}
-                    ]
-                    try:
-                        raw = tok.apply_chat_template(
-                            msgs, tokenize=True, add_generation_prompt=True, reasoning_effort=eff_re
-                        )
-                    except TypeError:
-                        raw = tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True)
-                    p_toks.append(list(raw if isinstance(raw, list) else getattr(raw, "input_ids", raw)))
-                rb = mlx_lm.batch_generate(model, tok, prompts=p_toks, max_tokens=eff_max, verbose=False)
+            raw_counts: list[int] = []
+            ignore_eos_applied = False
+            for i in range(0, len(ordered_toks), run_bsz):
+                p_toks = ordered_toks[i : i + run_bsz]
+                rb, applied = _call_stock_generate_with_ignore_eos(
+                    mlx_lm.batch_generate,
+                    model,
+                    tok,
+                    ignore_eos=bool(ignore_eos),
+                    mx=mx,
+                    eos_ids=eos_ids,
+                    is_mlx_vlm=False,
+                    is_batch=True,
+                    prompts=p_toks,
+                    max_tokens=eff_max,
+                    verbose=False,
+                )
+                ignore_eos_applied = ignore_eos_applied or applied
                 if hasattr(mx, "synchronize"):
                     mx.synchronize()
                 rb_gen_counts = getattr(rb, "generation_tokens", None)
@@ -2955,9 +3355,30 @@ def build_public_llm_adapter(
                     tids = list(tok.encode(clean_tx, add_special_tokens=False))
                     texts.append(clean_tx)
                     ids_list.append(tids)
-                    tot_comp += raw_cnt
+                    raw_counts.append(raw_cnt)
                     reasons.append("length" if hit_len else "stop")
-            return texts, reasons, ids_list, {"completion_tokens": tot_comp, "mask_fallbacks": 0}
+            if sort_order is not None:
+                texts = restore_original_order(texts, sort_order)
+                reasons = restore_original_order(reasons, sort_order)
+                ids_list = restore_original_order(ids_list, sort_order)
+                raw_counts = restore_original_order(raw_counts, sort_order)
+            diag = compute_decode_diagnostics(
+                texts,
+                raw_counts,
+                finish_reasons=reasons,
+                max_tokens=eff_max,
+                reference_token_counts=reference_token_counts,
+            )
+            return texts, reasons, ids_list, {
+                **diag,
+                "mask_fallbacks": 0,
+                "batch_size": run_bsz,
+                "length_sorted": eff_len_sort,
+                "ignore_eos": bool(ignore_eos),
+                "ignore_eos_applied": bool(ignore_eos_applied),
+                "omlx_patched": stock_telem["omlx_patched"],
+                "backend_pkg_ver": stock_telem["backend_pkg_ver"],
+            }
 
         return PublicLlmAdapter(default_label=lbl, generate_fn=_gen_oss)
 
@@ -2969,6 +3390,7 @@ def build_public_llm_adapter(
         if snap is None:
             raise FileNotFoundError("Missing cached HF snapshot for mlx-community/Qwen3.5-4B-OptiQ-4bit")
         model, tok = mlx_lm.load(str(snap))
+        eos_ids = _collect_eos_token_ids(tok)
         eff_bsz = min(max(1, int(batch_size)), 8 if 0 < host_mem_gb < 36.0 else 16)
 
         def _gen_qwen35(
@@ -2979,45 +3401,105 @@ def build_public_llm_adapter(
             max_tokens: int = 256,
             reasoning_effort: str | None = None,
             reasoning_budget: int | None = None,
+            batch_size: int | None = None,
+            length_sorted: bool | None = None,
+            ignore_eos: bool = False,
+            reference_token_counts: Sequence[int] | None = None,
         ) -> tuple[list[str], list[str], list[list[int]], dict[str, Any]]:
             del per_doc_schemas, reasoning_effort, reasoning_budget
+            run_bsz = eff_bsz if batch_size is None else max(1, int(batch_size))
+            eff_len_sort = default_length_sorted if length_sorted is None else bool(length_sorted)
+            all_toks: list[list[int]] = []
+            for p in prompts:
+                msgs = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + [
+                    {"role": "user", "content": p}
+                ]
+                try:
+                    raw = tok.apply_chat_template(
+                        msgs, tokenize=True, add_generation_prompt=True, enable_thinking=False
+                    )
+                except TypeError:
+                    raw = tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True)
+                all_toks.append(list(raw if isinstance(raw, list) else getattr(raw, "input_ids", raw)))
+            sort_order: list[int] | None = None
+            if eff_len_sort and len(all_toks) > 1:
+                sort_order = sort_indices_by_length(all_toks, key_fn=len)
+                ordered_toks = [all_toks[idx] for idx in sort_order]
+            else:
+                ordered_toks = all_toks
             texts: list[str] = []
             reasons: list[str] = []
             ids_list: list[list[int]] = []
-            tot_comp = 0
-            for i in range(0, len(prompts), eff_bsz):
-                sub_p = prompts[i : i + eff_bsz]
-                p_toks = []
-                for p in sub_p:
-                    msgs = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + [
-                        {"role": "user", "content": p}
-                    ]
-                    try:
-                        raw = tok.apply_chat_template(
-                            msgs, tokenize=True, add_generation_prompt=True, enable_thinking=False
-                        )
-                    except TypeError:
-                        raw = tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True)
-                    p_toks.append(list(raw if isinstance(raw, list) else getattr(raw, "input_ids", raw)))
+            tok_counts: list[int] = []
+            ignore_eos_applied = False
+            for i in range(0, len(ordered_toks), run_bsz):
+                p_toks = ordered_toks[i : i + run_bsz]
                 if len(p_toks) > 1 and hasattr(mlx_lm, "batch_generate"):
-                    rb = mlx_lm.batch_generate(model, tok, prompts=p_toks, max_tokens=int(max_tokens), verbose=False)
+                    rb, applied = _call_stock_generate_with_ignore_eos(
+                        mlx_lm.batch_generate,
+                        model,
+                        tok,
+                        ignore_eos=bool(ignore_eos),
+                        mx=mx,
+                        eos_ids=eos_ids,
+                        is_mlx_vlm=False,
+                        is_batch=True,
+                        prompts=p_toks,
+                        max_tokens=int(max_tokens),
+                        verbose=False,
+                    )
+                    ignore_eos_applied = ignore_eos_applied or applied
                     if hasattr(mx, "synchronize"):
                         mx.synchronize()
                     sub_txts = list(getattr(rb, "texts", []) or [])
                 else:
-                    sub_txts = [
-                        mlx_lm.generate(model, tok, prompt=pt, max_tokens=int(max_tokens), verbose=False)
-                        for pt in p_toks
-                    ]
+                    sub_txts = []
+                    for pt in p_toks:
+                        tx_one, applied = _call_stock_generate_with_ignore_eos(
+                            mlx_lm.generate,
+                            model,
+                            tok,
+                            ignore_eos=bool(ignore_eos),
+                            mx=mx,
+                            eos_ids=eos_ids,
+                            is_mlx_vlm=False,
+                            is_batch=False,
+                            prompt=pt,
+                            max_tokens=int(max_tokens),
+                            verbose=False,
+                        )
+                        ignore_eos_applied = ignore_eos_applied or applied
+                        sub_txts.append(tx_one)
                     if hasattr(mx, "synchronize"):
                         mx.synchronize()
                 for tx in sub_txts:
                     tids = list(tok.encode(tx, add_special_tokens=False))
                     texts.append(tx)
                     ids_list.append(tids)
-                    tot_comp += len(tids)
+                    tok_counts.append(len(tids))
                     reasons.append("length" if len(tids) >= int(max_tokens) - 1 else "stop")
-            return texts, reasons, ids_list, {"completion_tokens": tot_comp, "mask_fallbacks": 0}
+            if sort_order is not None:
+                texts = restore_original_order(texts, sort_order)
+                reasons = restore_original_order(reasons, sort_order)
+                ids_list = restore_original_order(ids_list, sort_order)
+                tok_counts = restore_original_order(tok_counts, sort_order)
+            diag = compute_decode_diagnostics(
+                texts,
+                tok_counts,
+                finish_reasons=reasons,
+                max_tokens=int(max_tokens),
+                reference_token_counts=reference_token_counts,
+            )
+            return texts, reasons, ids_list, {
+                **diag,
+                "mask_fallbacks": 0,
+                "batch_size": run_bsz,
+                "length_sorted": eff_len_sort,
+                "ignore_eos": bool(ignore_eos),
+                "ignore_eos_applied": bool(ignore_eos_applied),
+                "omlx_patched": stock_telem["omlx_patched"],
+                "backend_pkg_ver": stock_telem["backend_pkg_ver"],
+            }
 
         return PublicLlmAdapter(default_label="mlx_lm_qwen35_optiq", generate_fn=_gen_qwen35)
 
@@ -3225,6 +3707,7 @@ def build_public_llm_adapter(
 
         fallback_tok = _build_qwen4_tiktoken_fallback(snap) if processor is None else None
         tok = getattr(processor, "tokenizer", processor) if processor is not None else fallback_tok
+        eos_ids = _collect_eos_token_ids(tok)
         eff_bsz = 1 if (0 < host_mem_gb < 36.0) else min(max(1, int(batch_size)), 4)
 
         def _gen_qwen4(
@@ -3235,33 +3718,44 @@ def build_public_llm_adapter(
             max_tokens: int = 256,
             reasoning_effort: str | None = None,
             reasoning_budget: int | None = None,
+            batch_size: int | None = None,
+            length_sorted: bool | None = None,
+            ignore_eos: bool = False,
+            reference_token_counts: Sequence[int] | None = None,
         ) -> tuple[list[str], list[str], list[list[int]], dict[str, Any]]:
             del per_doc_schemas, reasoning_effort, reasoning_budget
+            run_bsz = eff_bsz if batch_size is None else max(1, int(batch_size))
+            eff_len_sort = default_length_sorted if length_sorted is None else bool(length_sorted)
             texts: list[str] = []
             reasons: list[str] = []
             ids_list: list[list[int]] = []
-            tot_comp = 0
+            tok_counts: list[int] = []
             largest = 0
+            ignore_eos_applied = False
             if processor is None:
                 import importlib as _imp
 
                 mg = _imp.import_module("mlx_vlm.generate")
                 largest = 1
-                for p in prompts:
-                    p_ids = fallback_tok.format_chat(p, system_prompt)
+                all_ids = [fallback_tok.format_chat(p, system_prompt) for p in prompts]
+                sort_order = sort_indices_by_length(all_ids, key_fn=len) if (eff_len_sort and len(all_ids) > 1) else None
+                ordered_ids = [all_ids[idx] for idx in sort_order] if sort_order is not None else all_ids
+                for p_ids in ordered_ids:
                     inp_mx = mx.array([p_ids], dtype=mx.int32)
                     gen_ids: list[int] = []
                     stopped = False
-                    for tok_arr, _lp in mg.generate_step(
-                        inp_mx,
-                        model,
-                        None,
-                        None,
-                        max_tokens=int(max_tokens),
-                        temperature=0.0,
-                    ):
+                    step_kwargs: dict[str, Any] = {"max_tokens": int(max_tokens), "temperature": 0.0}
+                    if ignore_eos:
+                        step_kwargs["logits_processors"] = [_make_ignore_eos_logits_processor(mx, eos_ids)]
+                        ignore_eos_applied = True
+                    try:
+                        step_iter = mg.generate_step(inp_mx, model, None, None, **step_kwargs)
+                    except TypeError:
+                        step_kwargs.pop("logits_processors", None)
+                        step_iter = mg.generate_step(inp_mx, model, None, None, **step_kwargs)
+                    for tok_arr, _lp in step_iter:
                         tid_i = int(tok_arr.item() if hasattr(tok_arr, "item") else tok_arr)
-                        if tid_i in fallback_tok.stop_token_ids:
+                        if (not ignore_eos) and tid_i in fallback_tok.stop_token_ids:
                             stopped = True
                             break
                         gen_ids.append(tid_i)
@@ -3270,15 +3764,32 @@ def build_public_llm_adapter(
                     tx = fallback_tok.decode(gen_ids, skip_special_tokens=True)
                     texts.append(tx)
                     ids_list.append(gen_ids)
-                    tot_comp += len(gen_ids)
+                    tok_counts.append(len(gen_ids))
                     reasons.append("stop" if stopped else ("length" if len(gen_ids) >= int(max_tokens) else "stop"))
                     if 0 < host_mem_gb < 36.0 and hasattr(mx, "clear_cache"):
                         mx.clear_cache()
+                if sort_order is not None:
+                    texts = restore_original_order(texts, sort_order)
+                    reasons = restore_original_order(reasons, sort_order)
+                    ids_list = restore_original_order(ids_list, sort_order)
+                    tok_counts = restore_original_order(tok_counts, sort_order)
+                diag = compute_decode_diagnostics(
+                    texts,
+                    tok_counts,
+                    finish_reasons=reasons,
+                    max_tokens=int(max_tokens),
+                    reference_token_counts=reference_token_counts,
+                )
                 return texts, reasons, ids_list, {
-                    "completion_tokens": tot_comp,
+                    **diag,
                     "mask_fallbacks": 0,
                     "batch_size": 1,
                     "largest_batch_used": largest,
+                    "length_sorted": eff_len_sort,
+                    "ignore_eos": bool(ignore_eos),
+                    "ignore_eos_applied": bool(ignore_eos_applied),
+                    "omlx_patched": stock_telem["omlx_patched"],
+                    "backend_pkg_ver": stock_telem["backend_pkg_ver"],
                 }
 
             fmts: list[str] = []
@@ -3294,22 +3805,47 @@ def build_public_llm_adapter(
                     )
                 except TypeError:
                     fmts.append(tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True))
-            for i in range(0, len(fmts), eff_bsz):
-                sub = fmts[i : i + eff_bsz]
+            sort_order_f = sort_indices_by_length(fmts, key_fn=len) if (eff_len_sort and len(fmts) > 1) else None
+            ordered_fmts = [fmts[idx] for idx in sort_order_f] if sort_order_f is not None else fmts
+            for i in range(0, len(ordered_fmts), run_bsz):
+                sub = ordered_fmts[i : i + run_bsz]
                 largest = max(largest, len(sub))
                 if len(sub) > 1 and hasattr(mlx_vlm, "batch_generate"):
-                    rb = mlx_vlm.batch_generate(
-                        model, processor, prompts=sub, max_tokens=int(max_tokens), verbose=False
+                    rb, applied = _call_stock_generate_with_ignore_eos(
+                        mlx_vlm.batch_generate,
+                        model,
+                        processor,
+                        ignore_eos=bool(ignore_eos),
+                        mx=mx,
+                        eos_ids=eos_ids,
+                        is_mlx_vlm=True,
+                        is_batch=True,
+                        prompts=sub,
+                        max_tokens=int(max_tokens),
+                        verbose=False,
                     )
+                    ignore_eos_applied = ignore_eos_applied or applied
                     if hasattr(mx, "synchronize"):
                         mx.synchronize()
                     sub_txts = list(getattr(rb, "texts", []) or [])
                 else:
                     sub_txts = []
                     for sp in sub:
-                        res = mlx_vlm.generate(
-                            model, processor, sp, max_tokens=int(max_tokens), temp=0.0, verbose=False
+                        res, applied = _call_stock_generate_with_ignore_eos(
+                            mlx_vlm.generate,
+                            model,
+                            processor,
+                            sp,
+                            ignore_eos=bool(ignore_eos),
+                            mx=mx,
+                            eos_ids=eos_ids,
+                            is_mlx_vlm=True,
+                            is_batch=False,
+                            max_tokens=int(max_tokens),
+                            temp=0.0,
+                            verbose=False,
                         )
+                        ignore_eos_applied = ignore_eos_applied or applied
                         if hasattr(mx, "synchronize"):
                             mx.synchronize()
                         sub_txts.append(str(getattr(res, "text", "") or ""))
@@ -3319,13 +3855,30 @@ def build_public_llm_adapter(
                     tids = list(tok.encode(tx, add_special_tokens=False))
                     texts.append(tx)
                     ids_list.append(tids)
-                    tot_comp += len(tids)
+                    tok_counts.append(len(tids))
                     reasons.append("length" if len(tids) >= int(max_tokens) - 1 else "stop")
+            if sort_order_f is not None:
+                texts = restore_original_order(texts, sort_order_f)
+                reasons = restore_original_order(reasons, sort_order_f)
+                ids_list = restore_original_order(ids_list, sort_order_f)
+                tok_counts = restore_original_order(tok_counts, sort_order_f)
+            diag = compute_decode_diagnostics(
+                texts,
+                tok_counts,
+                finish_reasons=reasons,
+                max_tokens=int(max_tokens),
+                reference_token_counts=reference_token_counts,
+            )
             return texts, reasons, ids_list, {
-                "completion_tokens": tot_comp,
+                **diag,
                 "mask_fallbacks": 0,
-                "batch_size": eff_bsz,
+                "batch_size": run_bsz,
                 "largest_batch_used": largest,
+                "length_sorted": eff_len_sort,
+                "ignore_eos": bool(ignore_eos),
+                "ignore_eos_applied": bool(ignore_eos_applied),
+                "omlx_patched": stock_telem["omlx_patched"],
+                "backend_pkg_ver": stock_telem["backend_pkg_ver"],
             }
 
         def _close_qwen4() -> float | None:
