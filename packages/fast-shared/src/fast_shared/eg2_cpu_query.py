@@ -1521,6 +1521,7 @@ _EG2_ENGINE_CPP_SOURCE = r"""
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -2088,34 +2089,42 @@ struct Q8Linear {
     }
 };
 
-struct RopeTable {
-    int head_dim = 0;
-    float theta = 0.0f;
+struct RopeBuf {
     int max_len = 0;
     std::vector<float> cos_tab;
     std::vector<float> sin_tab;
+};
 
-    void ensure_len(int need_len) {
-        if (need_len <= max_len) return;
-        const int new_len = std::max(need_len, std::max(256, max_len * 2));
+struct RopeTable {
+    int head_dim = 0;
+    float theta = 0.0f;
+    std::shared_ptr<const RopeBuf> buf;
+
+    std::shared_ptr<const RopeBuf> get_for_len(int need_len) {
+        if (buf && need_len <= buf->max_len) return buf;
+        const int cur_len = buf ? buf->max_len : 0;
+        const int new_len = std::max(need_len, std::max(256, cur_len * 2));
+        auto nb = std::make_shared<RopeBuf>();
+        nb->max_len = new_len;
         const int half = head_dim >> 1;
-        cos_tab.resize(static_cast<size_t>(new_len) * half);
-        sin_tab.resize(static_cast<size_t>(new_len) * half);
+        nb->cos_tab.resize(static_cast<size_t>(new_len) * half);
+        nb->sin_tab.resize(static_cast<size_t>(new_len) * half);
         std::vector<double> inv_freq(half);
         for (int i = 0; i < half; ++i) {
             inv_freq[i] = 1.0 / std::pow(static_cast<double>(theta), static_cast<double>(2 * i) / static_cast<double>(head_dim));
         }
         for (int p = 0; p < new_len; ++p) {
             const double pd = static_cast<double>(p);
-            float* cp = cos_tab.data() + static_cast<size_t>(p) * half;
-            float* sp = sin_tab.data() + static_cast<size_t>(p) * half;
+            float* cp = nb->cos_tab.data() + static_cast<size_t>(p) * half;
+            float* sp = nb->sin_tab.data() + static_cast<size_t>(p) * half;
             for (int i = 0; i < half; ++i) {
                 const double ang = pd * inv_freq[i];
                 cp[i] = static_cast<float>(std::cos(ang));
                 sp[i] = static_cast<float>(std::sin(ang));
             }
         }
-        max_len = new_len;
+        buf = nb;
+        return nb;
     }
 };
 
@@ -2133,6 +2142,7 @@ struct Eg2LayerWeights {
 };
 
 struct Eg2Workspace {
+    int cap_s = 0;
     AlignedBuf<float> h, xn, pl_raw, pl_layers;
     AlignedBuf<float> qkv, q_bhld, k_bhld, v_bhld, att_out, ao, h1, m_in, gu, act, dn, h2, pg, pm, pp;
     AlignedBuf<float> sdpa_scores; // [num_q_heads, S]
@@ -2141,6 +2151,7 @@ struct Eg2Workspace {
     std::vector<float> pooled, proj;
 
     void ensure(int S, int L, int H, int I, int n_q, int max_qkv, int max_hd, int max_kv, int max_k, int E) {
+        if (S <= cap_s) return;
         const size_t sH = static_cast<size_t>(S) * H;
         h.resize(sH);
         xn.resize(sH);
@@ -2167,6 +2178,17 @@ struct Eg2Workspace {
         x_q_scales.resize(static_cast<size_t>(S) * (max_k >> 5));
         pooled.resize(static_cast<size_t>(H));
         proj.resize(static_cast<size_t>(E));
+        cap_s = S;
+    }
+
+    uint64_t bytes() const {
+        return h.bytes() + xn.bytes() + pl_raw.bytes() + pl_layers.bytes()
+             + qkv.bytes() + q_bhld.bytes() + k_bhld.bytes() + v_bhld.bytes()
+             + att_out.bytes() + ao.bytes() + h1.bytes() + m_in.bytes()
+             + gu.bytes() + act.bytes() + dn.bytes() + h2.bytes()
+             + pg.bytes() + pm.bytes() + pp.bytes() + sdpa_scores.bytes()
+             + x_q_hi.bytes() + x_q_lo.bytes() + x_q_scales.bytes()
+             + static_cast<uint64_t>(pooled.capacity() + proj.capacity()) * sizeof(float);
     }
 };
 
@@ -2193,8 +2215,11 @@ struct Eg2Model {
     int max_hd = 0;
     int max_kv = 0;
     int max_k = 0;
+    uint64_t ws_bytes_per_tok = 0;
+    int max_retained_ws_s = 256;
+    int max_cached_ws = 16;
 
-    std::mutex ws_mu;
+    mutable std::mutex ws_mu;
     std::vector<Eg2Workspace*> free_ws;
 
     ~Eg2Model() {
@@ -2202,10 +2227,40 @@ struct Eg2Model {
         free_ws.clear();
     }
 
-    Eg2Workspace* acquire_ws() {
+    bool layers_loaded() const {
+        for (const auto& ld : layers) {
+            if (!ld.loaded) return false;
+        }
+        return true;
+    }
+
+    void snapshot_ropes(int need_len, std::vector<std::shared_ptr<const RopeBuf>>& out) {
+        std::lock_guard<std::mutex> lk(rope_mu);
+        out.resize(rope_tables.size());
+        for (size_t ri = 0; ri < rope_tables.size(); ++ri) {
+            out[ri] = rope_tables[ri].get_for_len(need_len);
+        }
+    }
+
+    Eg2Workspace* acquire_ws(int want_s) {
         std::lock_guard<std::mutex> lk(ws_mu);
         if (!free_ws.empty()) {
-            Eg2Workspace* ws = free_ws.back();
+            size_t best_fit = free_ws.size();
+            size_t largest = 0;
+            for (size_t i = 0; i < free_ws.size(); ++i) {
+                const int cs = free_ws[i]->cap_s;
+                if (cs >= want_s) {
+                    if (best_fit == free_ws.size() || cs < free_ws[best_fit]->cap_s) {
+                        best_fit = i;
+                    }
+                }
+                if (cs > free_ws[largest]->cap_s) {
+                    largest = i;
+                }
+            }
+            const size_t pick = (best_fit < free_ws.size()) ? best_fit : largest;
+            Eg2Workspace* ws = free_ws[pick];
+            free_ws[pick] = free_ws.back();
             free_ws.pop_back();
             return ws;
         }
@@ -2213,8 +2268,32 @@ struct Eg2Model {
     }
 
     void release_ws(Eg2Workspace* ws) {
+        if (!ws) return;
         std::lock_guard<std::mutex> lk(ws_mu);
+        if (ws->cap_s > 512) {
+            delete ws;
+            return;
+        }
+        if (ws->cap_s > max_retained_ws_s) {
+            for (const Eg2Workspace* cur : free_ws) {
+                if (cur->cap_s > max_retained_ws_s) {
+                    delete ws;
+                    return;
+                }
+            }
+        }
+        if (static_cast<int>(free_ws.size()) >= max_cached_ws) {
+            delete ws;
+            return;
+        }
         free_ws.push_back(ws);
+    }
+
+    uint64_t cached_ws_bytes() const {
+        std::lock_guard<std::mutex> lk(ws_mu);
+        uint64_t total = 0;
+        for (const Eg2Workspace* ws : free_ws) total += ws->bytes();
+        return total;
     }
 
     void run_linear(const float* X, const Q8Linear& lin, float* Y, int M, int n_threads, Eg2Workspace* ws) const {
@@ -2230,6 +2309,17 @@ struct Eg2Model {
             );
         }
     }
+};
+
+struct ScopedWorkspace {
+    Eg2Model* model = nullptr;
+    Eg2Workspace* ws = nullptr;
+    ScopedWorkspace(Eg2Model* m, Eg2Workspace* w) : model(m), ws(w) {}
+    ~ScopedWorkspace() {
+        if (ws && model) model->release_ws(ws);
+    }
+    ScopedWorkspace(const ScopedWorkspace&) = delete;
+    ScopedWorkspace& operator=(const ScopedWorkspace&) = delete;
 };
 
 // ---------------------------------------------------------------------------
@@ -2486,6 +2576,214 @@ static bool read_f16_vec(std::FILE* fp, size_t n, std::vector<float>& dst) {
 
 } // namespace
 
+extern "C" void eg2_dispatch_parallel_for(int n_tasks, void (*fn)(void*, int), void* ctx);
+
+namespace {
+
+static int eg2_forward_hidden_with_ws(
+    const Eg2Model* m,
+    Eg2Workspace* ws,
+    const std::shared_ptr<const RopeBuf>* ropes,
+    const float* h_in,
+    int S,
+    int eff_dim,
+    int eff_threads,
+    float* out_vec
+) {
+    const int H = m->H;
+    const int I = m->I;
+    const int L = m->L;
+    const int n_q = m->num_q_heads;
+
+    ws->ensure(S, L, H, I, n_q, m->max_qkv, m->max_hd, m->max_kv, m->max_k, m->E);
+
+    // 1. Copy h_in and compute PLE projections for all L layers
+    std::memcpy(ws->h.ptr, h_in, static_cast<size_t>(S) * H * sizeof(float));
+    m->run_linear(ws->h.ptr, m->ple_proj, ws->pl_raw.ptr, S, eff_threads, ws);
+    {
+        const int nt_ple = (eff_threads < L) ? eff_threads : L;
+        PleNormCtx pctx{
+            ws->pl_raw.ptr, m->ple_norm.data(), ws->pl_layers.ptr,
+            S, L, H, 1.0f / std::sqrt(static_cast<float>(H)), m->eps, nt_ple
+        };
+        if (nt_ple > 1 && S * L >= 16) {
+            eg2_dispatch_parallel_for(nt_ple, ple_norm_worker, &pctx);
+        } else {
+            pctx.n_threads = 1;
+            ple_norm_worker(&pctx, 0);
+        }
+    }
+
+    // 2. Initial RMSNorm into layer 0
+    rms_norm_rows(ws->h.ptr, m->layers[0].in_ln.data(), ws->xn.ptr, S, H, m->eps);
+
+    // 3. L transformer layers
+    for (int li = 0; li < L; ++li) {
+        const Eg2LayerWeights& ld = m->layers[static_cast<size_t>(li)];
+        const int hd = ld.head_dim;
+        const int n_kv = ld.n_kv_heads;
+
+        // 3a. QKV linear
+        m->run_linear(ws->xn.ptr, ld.qkv, ws->qkv.ptr, S, eff_threads, ws);
+
+        // 3b. QK-Norm + V-Norm + half-split RoPE -> [H, S, hd]
+        const RopeBuf& rt = *ropes[static_cast<size_t>(ld.rope_idx)];
+        {
+            const int nt_qk = (eff_threads < S) ? eff_threads : S;
+            QkRopeCtx qkctx{
+                ws->qkv.ptr, rt.cos_tab.data(), rt.sin_tab.data(),
+                ld.qn.data(), ld.kn.data(),
+                ws->q_bhld.ptr, ws->k_bhld.ptr, ws->v_bhld.ptr,
+                S, hd, n_q, n_kv, m->eps, nt_qk
+            };
+            if (nt_qk > 1 && S >= 16) {
+                eg2_dispatch_parallel_for(nt_qk, qk_rope_worker, &qkctx);
+            } else {
+                qkctx.n_tasks = 1;
+                qk_rope_worker(&qkctx, 0);
+            }
+        }
+
+        // 3c. Bidirectional GQA SDPA (scale = 1.0, optional SWA window)
+        {
+            const int nt_sdpa = (eff_threads < n_q) ? eff_threads : n_q;
+            SdpaHeadsCtx sctx{
+                &m->vt, ws->q_bhld.ptr, ws->k_bhld.ptr, ws->v_bhld.ptr,
+                ws->att_out.ptr, ws->sdpa_scores.ptr,
+                S, hd, n_q, n_kv, ld.is_swa, ld.sliding_window, nt_sdpa
+            };
+            if (nt_sdpa > 1 && S >= 8) {
+                eg2_dispatch_parallel_for(nt_sdpa, sdpa_heads_worker, &sctx);
+            } else {
+                sctx.n_tasks = 1;
+                sdpa_heads_worker(&sctx, 0);
+            }
+        }
+
+        // 3d. Output projection + post-attn residual + pre-FFN norm
+        m->run_linear(ws->att_out.ptr, ld.o, ws->ao.ptr, S, eff_threads, ws);
+        fused_res_rms(ws->h.ptr, ws->ao.ptr, ld.pa_ln.data(), ld.pff_ln.data(), ws->h1.ptr, ws->m_in.ptr, S, H, m->eps, 1.0f);
+
+        // 3e. GeGLU FFN
+        m->run_linear(ws->m_in.ptr, ld.gu, ws->gu.ptr, S, eff_threads, ws);
+        {
+            const int nt_g = (eff_threads < S) ? eff_threads : S;
+            if (nt_g > 1 && S >= 8) {
+                GegluCtx gctx{&m->vt, ws->gu.ptr, ws->act.ptr, S, I, nt_g};
+                eg2_dispatch_parallel_for(nt_g, geglu_worker, &gctx);
+            } else {
+                m->vt.geglu_rows(ws->gu.ptr, ws->act.ptr, 0, S, I);
+            }
+        }
+        m->run_linear(ws->act.ptr, ld.dn, ws->dn.ptr, S, eff_threads, ws);
+        fused_res_rms(ws->h1.ptr, ws->dn.ptr, ld.poff_ln.data(), nullptr, ws->h2.ptr, nullptr, S, H, m->eps, 1.0f);
+
+        // 3f. PLE gate + projection + layer residual scalar + next RMSNorm
+        m->run_linear(ws->h2.ptr, ld.pg, ws->pg.ptr, S, eff_threads, ws);
+        const float* pl_li = ws->pl_layers.ptr + static_cast<size_t>(li) * S * H;
+        {
+            const int nt_pg = (eff_threads < S) ? eff_threads : S;
+            if (nt_pg > 1 && S >= 16) {
+                PleGateCtx pgctx{&m->vt, ws->pg.ptr, pl_li, ws->pm.ptr, S, H, nt_pg};
+                eg2_dispatch_parallel_for(nt_pg, ple_gate_worker, &pgctx);
+            } else {
+                m->vt.ple_gate_rows(ws->pg.ptr, pl_li, ws->pm.ptr, 0, S, H);
+            }
+        }
+        m->run_linear(ws->pm.ptr, ld.pp, ws->pp.ptr, S, eff_threads, ws);
+        const float* next_ln = (li + 1 < L) ? m->layers[static_cast<size_t>(li + 1)].in_ln.data() : m->final_norm.data();
+        fused_res_rms(ws->h2.ptr, ws->pp.ptr, ld.pple_ln.data(), next_ln, ws->h.ptr, ws->xn.ptr, S, H, m->eps, ld.scalar);
+    }
+
+    // 4. Mean pool over S tokens -> exact FP32 emb_proj -> L2 normalize
+    std::fill(ws->pooled.begin(), ws->pooled.end(), 0.0f);
+    for (int s = 0; s < S; ++s) {
+        const float* xr = ws->xn.ptr + static_cast<size_t>(s) * H;
+        for (int d = 0; d < H; ++d) ws->pooled[d] += xr[d];
+    }
+    const float inv_s = 1.0f / static_cast<float>(S);
+    for (int d = 0; d < H; ++d) ws->pooled[d] *= inv_s;
+
+    double norm_sq = 0.0;
+    for (int d = 0; d < eff_dim; ++d) {
+        const float* ew = m->emb_proj.data() + static_cast<size_t>(d) * H;
+        float acc = 0.0f;
+        for (int k = 0; k < H; ++k) acc += ws->pooled[k] * ew[k];
+        ws->proj[d] = acc;
+        norm_sq += static_cast<double>(acc) * static_cast<double>(acc);
+    }
+    const float inv_norm = static_cast<float>(1.0 / std::sqrt(norm_sq > 1e-12 ? norm_sq : 1e-12));
+    for (int d = 0; d < eff_dim; ++d) out_vec[d] = ws->proj[d] * inv_norm;
+    return 0;
+}
+
+struct SeqParBatchCtx {
+    Eg2Model* m;
+    const std::shared_ptr<const RopeBuf>* ropes;
+    const float* h_concat;
+    const size_t* tok_offs;
+    const int32_t* seq_lens;
+    const int* order;
+    int n_sp;
+    int eff_dim;
+    float* out_vecs;
+    std::atomic<int> next_k;
+    std::atomic<int> err;
+
+    SeqParBatchCtx(
+        Eg2Model* m_,
+        const std::shared_ptr<const RopeBuf>* ropes_,
+        const float* h_concat_,
+        const size_t* tok_offs_,
+        const int32_t* seq_lens_,
+        const int* order_,
+        int n_sp_,
+        int eff_dim_,
+        float* out_vecs_
+    )
+        : m(m_),
+          ropes(ropes_),
+          h_concat(h_concat_),
+          tok_offs(tok_offs_),
+          seq_lens(seq_lens_),
+          order(order_),
+          n_sp(n_sp_),
+          eff_dim(eff_dim_),
+          out_vecs(out_vecs_),
+          next_k(0),
+          err(0) {}
+};
+
+static void seq_par_batch_worker(void* raw, int /*tid*/) {
+    auto* c = static_cast<SeqParBatchCtx*>(raw);
+    Eg2Model* m = c->m;
+    const size_t H = static_cast<size_t>(m->H);
+    const size_t E_eff = static_cast<size_t>(c->eff_dim);
+    ScopedWorkspace guard(m, nullptr);
+
+    while (true) {
+        const int k = c->next_k.fetch_add(1, std::memory_order_relaxed);
+        if (k >= c->n_sp) break;
+        const int idx = c->order[k];
+        const int sl = c->seq_lens[idx];
+        // Since order is descending by length, the first sequence grabbed is this worker's longest.
+        if (!guard.ws) guard.ws = m->acquire_ws(sl);
+        const int rc = eg2_forward_hidden_with_ws(
+            m,
+            guard.ws,
+            c->ropes,
+            c->h_concat + c->tok_offs[idx] * H,
+            sl,
+            c->eff_dim,
+            1, // single-threaded per sequence -> ZERO nested pool barriers!
+            c->out_vecs + static_cast<size_t>(idx) * E_eff
+        );
+        if (rc != 0) c->err.store(rc, std::memory_order_relaxed);
+    }
+}
+
+} // namespace
+
 extern "C" {
 
 void eg2_dispatch_parallel_for(int n_tasks, void (*fn)(void*, int), void* ctx) {
@@ -2584,12 +2882,26 @@ EG2_PUBLIC void* eg2_cpu_model_create(
             RopeTable rt;
             rt.head_dim = ld.head_dim;
             rt.theta = ld.rope_theta;
-            rt.ensure_len(512);
+            rt.get_for_len(512);
             ridx = static_cast<int>(m->rope_tables.size());
             m->rope_tables.push_back(std::move(rt));
         }
         ld.rope_idx = ridx;
     }
+    const uint64_t f_per_tok =
+        10ULL * static_cast<uint64_t>(m->H) +
+        2ULL * static_cast<uint64_t>(m->L) * static_cast<uint64_t>(m->H) +
+        static_cast<uint64_t>(m->max_qkv) +
+        static_cast<uint64_t>(m->num_q_heads + 2 * m->max_kv) * static_cast<uint64_t>(m->max_hd) +
+        static_cast<uint64_t>(m->num_q_heads) * static_cast<uint64_t>(m->max_hd) +
+        3ULL * static_cast<uint64_t>(m->I) +
+        static_cast<uint64_t>(m->num_q_heads);
+    const uint64_t q_per_tok =
+        2ULL * static_cast<uint64_t>(m->max_k) +
+        static_cast<uint64_t>(m->max_k >> 5) * sizeof(float);
+    m->ws_bytes_per_tok = f_per_tok * sizeof(float) + q_per_tok;
+    const int det_t = eg2_detect_threads();
+    m->max_cached_ws = (det_t > 16) ? det_t : 16;
     return m;
 }
 
@@ -2611,6 +2923,11 @@ EG2_PUBLIC uint64_t eg2_cpu_model_weight_bytes(const void* handle) {
                + ld.dn.weight_bytes() + ld.pg.weight_bytes() + ld.pp.weight_bytes();
     }
     return total;
+}
+
+EG2_PUBLIC uint64_t eg2_cpu_model_workspace_bytes(const void* handle) {
+    const auto* m = static_cast<const Eg2Model*>(handle);
+    return m ? m->cached_ws_bytes() : 0ULL;
 }
 
 EG2_PUBLIC int eg2_cpu_model_set_global(
@@ -2762,143 +3079,13 @@ EG2_PUBLIC int eg2_cpu_model_forward_hidden(
     float* out_vec
 ) {
     auto* m = static_cast<Eg2Model*>(handle);
-    if (!m || !h_in || !out_vec || seq_len <= 0 || !m->global_loaded) return -1;
+    if (!m || !h_in || !out_vec || seq_len <= 0 || !m->global_loaded || !m->layers_loaded()) return -1;
     const int eff_dim = (out_dim <= 0 || out_dim > m->E) ? m->E : out_dim;
     const int eff_threads = (n_threads > 0) ? n_threads : eg2_detect_threads();
-    const int S = seq_len;
-    const int H = m->H;
-    const int I = m->I;
-    const int L = m->L;
-    const int n_q = m->num_q_heads;
-
-    {
-        std::lock_guard<std::mutex> lk(m->rope_mu);
-        for (auto& rt : m->rope_tables) rt.ensure_len(S);
-    }
-
-    Eg2Workspace* ws = m->acquire_ws();
-    ws->ensure(S, L, H, I, n_q, m->max_qkv, m->max_hd, m->max_kv, m->max_k, m->E);
-
-    // 1. Copy h_in and compute PLE projections for all L layers
-    std::memcpy(ws->h.ptr, h_in, static_cast<size_t>(S) * H * sizeof(float));
-    m->run_linear(ws->h.ptr, m->ple_proj, ws->pl_raw.ptr, S, eff_threads, ws);
-    {
-        const int nt_ple = (eff_threads < L) ? eff_threads : L;
-        PleNormCtx pctx{
-            ws->pl_raw.ptr, m->ple_norm.data(), ws->pl_layers.ptr,
-            S, L, H, 1.0f / std::sqrt(static_cast<float>(H)), m->eps, nt_ple
-        };
-        if (nt_ple > 1 && S * L >= 16) {
-            eg2_dispatch_parallel_for(nt_ple, ple_norm_worker, &pctx);
-        } else {
-            pctx.n_threads = 1;
-            ple_norm_worker(&pctx, 0);
-        }
-    }
-
-    // 2. Initial RMSNorm into layer 0
-    rms_norm_rows(ws->h.ptr, m->layers[0].in_ln.data(), ws->xn.ptr, S, H, m->eps);
-
-    // 3. L transformer layers
-    for (int li = 0; li < L; ++li) {
-        const Eg2LayerWeights& ld = m->layers[static_cast<size_t>(li)];
-        const int hd = ld.head_dim;
-        const int n_kv = ld.n_kv_heads;
-
-        // 3a. QKV linear
-        m->run_linear(ws->xn.ptr, ld.qkv, ws->qkv.ptr, S, eff_threads, ws);
-
-        // 3b. QK-Norm + V-Norm + half-split RoPE -> [H, S, hd]
-        const RopeTable& rt = m->rope_tables[static_cast<size_t>(ld.rope_idx)];
-        {
-            const int nt_qk = (eff_threads < S) ? eff_threads : S;
-            QkRopeCtx qkctx{
-                ws->qkv.ptr, rt.cos_tab.data(), rt.sin_tab.data(),
-                ld.qn.data(), ld.kn.data(),
-                ws->q_bhld.ptr, ws->k_bhld.ptr, ws->v_bhld.ptr,
-                S, hd, n_q, n_kv, m->eps, nt_qk
-            };
-            if (nt_qk > 1 && S >= 16) {
-                eg2_dispatch_parallel_for(nt_qk, qk_rope_worker, &qkctx);
-            } else {
-                qkctx.n_tasks = 1;
-                qk_rope_worker(&qkctx, 0);
-            }
-        }
-
-        // 3c. Bidirectional GQA SDPA (scale = 1.0, optional SWA window)
-        {
-            const int nt_sdpa = (eff_threads < n_q) ? eff_threads : n_q;
-            SdpaHeadsCtx sctx{
-                &m->vt, ws->q_bhld.ptr, ws->k_bhld.ptr, ws->v_bhld.ptr,
-                ws->att_out.ptr, ws->sdpa_scores.ptr,
-                S, hd, n_q, n_kv, ld.is_swa, ld.sliding_window, nt_sdpa
-            };
-            if (nt_sdpa > 1 && S >= 8) {
-                eg2_dispatch_parallel_for(nt_sdpa, sdpa_heads_worker, &sctx);
-            } else {
-                sctx.n_tasks = 1;
-                sdpa_heads_worker(&sctx, 0);
-            }
-        }
-
-        // 3d. Output projection + post-attn residual + pre-FFN norm
-        m->run_linear(ws->att_out.ptr, ld.o, ws->ao.ptr, S, eff_threads, ws);
-        fused_res_rms(ws->h.ptr, ws->ao.ptr, ld.pa_ln.data(), ld.pff_ln.data(), ws->h1.ptr, ws->m_in.ptr, S, H, m->eps, 1.0f);
-
-        // 3e. GeGLU FFN
-        m->run_linear(ws->m_in.ptr, ld.gu, ws->gu.ptr, S, eff_threads, ws);
-        {
-            const int nt_g = (eff_threads < S) ? eff_threads : S;
-            if (nt_g > 1 && S >= 8) {
-                GegluCtx gctx{&m->vt, ws->gu.ptr, ws->act.ptr, S, I, nt_g};
-                eg2_dispatch_parallel_for(nt_g, geglu_worker, &gctx);
-            } else {
-                m->vt.geglu_rows(ws->gu.ptr, ws->act.ptr, 0, S, I);
-            }
-        }
-        m->run_linear(ws->act.ptr, ld.dn, ws->dn.ptr, S, eff_threads, ws);
-        fused_res_rms(ws->h1.ptr, ws->dn.ptr, ld.poff_ln.data(), nullptr, ws->h2.ptr, nullptr, S, H, m->eps, 1.0f);
-
-        // 3f. PLE gate + projection + layer residual scalar + next RMSNorm
-        m->run_linear(ws->h2.ptr, ld.pg, ws->pg.ptr, S, eff_threads, ws);
-        const float* pl_li = ws->pl_layers.ptr + static_cast<size_t>(li) * S * H;
-        {
-            const int nt_pg = (eff_threads < S) ? eff_threads : S;
-            if (nt_pg > 1 && S >= 16) {
-                PleGateCtx pgctx{&m->vt, ws->pg.ptr, pl_li, ws->pm.ptr, S, H, nt_pg};
-                eg2_dispatch_parallel_for(nt_pg, ple_gate_worker, &pgctx);
-            } else {
-                m->vt.ple_gate_rows(ws->pg.ptr, pl_li, ws->pm.ptr, 0, S, H);
-            }
-        }
-        m->run_linear(ws->pm.ptr, ld.pp, ws->pp.ptr, S, eff_threads, ws);
-        const float* next_ln = (li + 1 < L) ? m->layers[static_cast<size_t>(li + 1)].in_ln.data() : m->final_norm.data();
-        fused_res_rms(ws->h2.ptr, ws->pp.ptr, ld.pple_ln.data(), next_ln, ws->h.ptr, ws->xn.ptr, S, H, m->eps, ld.scalar);
-    }
-
-    // 4. Mean pool over S tokens -> exact FP32 emb_proj -> L2 normalize
-    std::fill(ws->pooled.begin(), ws->pooled.end(), 0.0f);
-    for (int s = 0; s < S; ++s) {
-        const float* xr = ws->xn.ptr + static_cast<size_t>(s) * H;
-        for (int d = 0; d < H; ++d) ws->pooled[d] += xr[d];
-    }
-    const float inv_s = 1.0f / static_cast<float>(S);
-    for (int d = 0; d < H; ++d) ws->pooled[d] *= inv_s;
-
-    double norm_sq = 0.0;
-    for (int d = 0; d < eff_dim; ++d) {
-        const float* ew = m->emb_proj.data() + static_cast<size_t>(d) * H;
-        float acc = 0.0f;
-        for (int k = 0; k < H; ++k) acc += ws->pooled[k] * ew[k];
-        ws->proj[d] = acc;
-        norm_sq += static_cast<double>(acc) * static_cast<double>(acc);
-    }
-    const float inv_norm = static_cast<float>(1.0 / std::sqrt(norm_sq > 1e-12 ? norm_sq : 1e-12));
-    for (int d = 0; d < eff_dim; ++d) out_vec[d] = ws->proj[d] * inv_norm;
-
-    m->release_ws(ws);
-    return 0;
+    std::vector<std::shared_ptr<const RopeBuf>> ropes;
+    m->snapshot_ropes(seq_len, ropes);
+    ScopedWorkspace guard(m, m->acquire_ws(seq_len));
+    return eg2_forward_hidden_with_ws(m, guard.ws, ropes.data(), h_in, seq_len, eff_dim, eff_threads, out_vec);
 }
 
 EG2_PUBLIC int eg2_cpu_model_forward_hidden_batch(
@@ -2911,21 +3098,152 @@ EG2_PUBLIC int eg2_cpu_model_forward_hidden_batch(
     float* out_vecs
 ) {
     auto* m = static_cast<Eg2Model*>(handle);
-    if (!m || !h_concat || !seq_lens || !out_vecs || n_seqs < 0) return -1;
+    if (!m || n_seqs < 0 || !m->global_loaded || !m->layers_loaded()) return -1;
+    if (n_seqs == 0) return 0;
+    if (!h_concat || !seq_lens || !out_vecs) return -1;
     const int eff_dim = (out_dim <= 0 || out_dim > m->E) ? m->E : out_dim;
-    size_t tok_off = 0;
+
+    // Zero-overhead B=1 fast path: identical to single-sequence forward_hidden.
+    if (n_seqs == 1) {
+        return eg2_cpu_model_forward_hidden(handle, h_concat, seq_lens[0], eff_dim, n_threads, out_vecs);
+    }
+
+    std::vector<size_t> tok_offs(static_cast<size_t>(n_seqs));
+    size_t tot_toks = 0;
+    int max_s = 0;
     for (int i = 0; i < n_seqs; ++i) {
         const int sl = seq_lens[i];
-        const int rc = eg2_cpu_model_forward_hidden(
-            handle,
-            h_concat + tok_off * static_cast<size_t>(m->H),
-            sl,
+        if (sl <= 0) return -1;
+        tok_offs[static_cast<size_t>(i)] = tot_toks;
+        tot_toks += static_cast<size_t>(sl);
+        if (sl > max_s) max_s = sl;
+    }
+
+    int eff_threads = (n_threads > 0) ? n_threads : eg2_detect_threads();
+    if (eff_threads > 64) eff_threads = 64;
+    std::vector<std::shared_ptr<const RopeBuf>> ropes;
+    m->snapshot_ropes(max_s, ropes);
+
+    const size_t H = static_cast<size_t>(m->H);
+    const size_t E_eff = static_cast<size_t>(eff_dim);
+
+    if (eff_threads <= 1 || g_eg2_in_parallel) {
+        ScopedWorkspace guard(m, m->acquire_ws(max_s));
+        for (int i = 0; i < n_seqs; ++i) {
+            const int rc = eg2_forward_hidden_with_ws(
+                m,
+                guard.ws,
+                ropes.data(),
+                h_concat + tok_offs[static_cast<size_t>(i)] * H,
+                seq_lens[i],
+                eff_dim,
+                1,
+                out_vecs + static_cast<size_t>(i) * E_eff
+            );
+            if (rc != 0) return rc;
+        }
+        return 0;
+    }
+
+    // Sort sequence indices descending by length (LPT order) for optimal SeqPar load balancing
+    // and prefix/suffix straggler separation.
+    std::vector<int> order(static_cast<size_t>(n_seqs));
+    for (int i = 0; i < n_seqs; ++i) order[static_cast<size_t>(i)] = i;
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        if (seq_lens[a] != seq_lens[b]) return seq_lens[a] > seq_lens[b];
+        return a < b;
+    });
+
+    // Hard concurrent scratch budget for SeqPar (<= 256 MiB across active workers, clamped to [32, 256] tokens).
+    constexpr uint64_t kSeqParScratchBudgetBytes = 256ULL * 1024ULL * 1024ULL;
+    const uint64_t per_tok = (m->ws_bytes_per_tok > 0ULL) ? m->ws_bytes_per_tok : 1ULL;
+    const int max_workers_sp = (eff_threads < n_seqs) ? eff_threads : n_seqs;
+    const uint64_t denom = per_tok * static_cast<uint64_t>(max_workers_sp);
+    const uint64_t raw_cap = kSeqParScratchBudgetBytes / (denom > 0ULL ? denom : 1ULL);
+    int max_seqpar_s = (raw_cap > 256ULL) ? 256 : static_cast<int>(raw_cap);
+    if (max_seqpar_s < 32) max_seqpar_s = 32;
+
+    // Exact O(n_seqs) prefix (intra-seq MT) + suffix (inter-seq SeqPar) split optimizer:
+    //   - Peels long stragglers and small-B/large-S batches onto all eff_threads (zero regression).
+    //   - Dispatches balanced/short/medium suffixes via 1-barrier SeqPar (0 inner barriers).
+    auto est_t1 = [](int s) -> double {
+        const double sd = static_cast<double>(s);
+        return 1.0 + sd + (sd * sd) * (1.0 / 512.0);
+    };
+    const int eff_p = (eff_threads < 8) ? eff_threads : 8;
+    const double mt_scale = 0.12 + 0.88 / static_cast<double>(eff_p);
+    const double barrier_tax = 0.45 * static_cast<double>(eff_threads - 1);
+    auto est_tmt = [&](int s) -> double {
+        return barrier_tax + est_t1(s) * mt_scale;
+    };
+
+    std::vector<double> suffix_t1(static_cast<size_t>(n_seqs) + 1, 0.0);
+    for (int k = n_seqs - 1; k >= 0; --k) {
+        suffix_t1[static_cast<size_t>(k)] =
+            suffix_t1[static_cast<size_t>(k + 1)] + est_t1(seq_lens[order[static_cast<size_t>(k)]]);
+    }
+
+    int best_split = n_seqs; // default: all sequences run intra-sequence MT
+    double best_cost = 0.0;
+    for (int k = 0; k < n_seqs; ++k) {
+        best_cost += est_tmt(seq_lens[order[static_cast<size_t>(k)]]);
+    }
+
+    double prefix_mt = 0.0;
+    for (int split = 0; split <= n_seqs - 2; ++split) {
+        const int s_head = seq_lens[order[static_cast<size_t>(split)]];
+        if (s_head <= max_seqpar_s) {
+            const int rem = n_seqs - split;
+            const int nt_sp = (eff_threads < rem) ? eff_threads : rem;
+            const double max_item = est_t1(s_head);
+            const double avg_load = suffix_t1[static_cast<size_t>(split)] / static_cast<double>(nt_sp);
+            const double seqpar_makespan = (max_item > avg_load ? max_item : avg_load) * 1.08;
+            const double total_cost = prefix_mt + seqpar_makespan;
+            if (total_cost < best_cost) {
+                best_cost = total_cost;
+                best_split = split;
+            }
+        }
+        prefix_mt += est_tmt(s_head);
+    }
+
+    // Phase 1: Stragglers / long sequences / small-B fallback -> full intra-sequence MT
+    if (best_split > 0) {
+        ScopedWorkspace mt_guard(m, m->acquire_ws(seq_lens[order[0]]));
+        for (int k = 0; k < best_split; ++k) {
+            const int idx = order[static_cast<size_t>(k)];
+            const int rc = eg2_forward_hidden_with_ws(
+                m,
+                mt_guard.ws,
+                ropes.data(),
+                h_concat + tok_offs[static_cast<size_t>(idx)] * H,
+                seq_lens[idx],
+                eff_dim,
+                eff_threads,
+                out_vecs + static_cast<size_t>(idx) * E_eff
+            );
+            if (rc != 0) return rc;
+        }
+    }
+
+    // Phase 2: Balanced/short/medium suffix -> 1-barrier dynamic LPT sequence-parallel dispatch
+    const int n_sp = n_seqs - best_split;
+    if (n_sp > 0) {
+        const int nt_sp = (eff_threads < n_sp) ? eff_threads : n_sp;
+        SeqParBatchCtx ctx(
+            m,
+            ropes.data(),
+            h_concat,
+            tok_offs.data(),
+            seq_lens,
+            order.data() + best_split,
+            n_sp,
             eff_dim,
-            n_threads,
-            out_vecs + static_cast<size_t>(i) * eff_dim
+            out_vecs
         );
-        if (rc != 0) return rc;
-        tok_off += static_cast<size_t>(sl);
+        eg2_dispatch_parallel_for(nt_sp, seq_par_batch_worker, &ctx);
+        const int err = ctx.err.load(std::memory_order_relaxed);
+        if (err != 0) return err;
     }
     return 0;
 }
@@ -2964,6 +3282,9 @@ def _bind_eg2_lib_argtypes(lib: ctypes.CDLL) -> ctypes.CDLL:
 
     lib.eg2_cpu_model_weight_bytes.argtypes = [ctypes.c_void_p]
     lib.eg2_cpu_model_weight_bytes.restype = ctypes.c_uint64
+
+    lib.eg2_cpu_model_workspace_bytes.argtypes = [ctypes.c_void_p]
+    lib.eg2_cpu_model_workspace_bytes.restype = ctypes.c_uint64
 
     lib.eg2_cpu_model_set_global.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -3446,6 +3767,12 @@ class Eg2CpuQueryEncoder:
         if not self._handle:
             return 0
         return int(self._lib.eg2_cpu_model_weight_bytes(self._handle))
+
+    @property
+    def workspace_bytes(self) -> int:
+        if not self._handle:
+            return 0
+        return int(self._lib.eg2_cpu_model_workspace_bytes(self._handle))
 
     @property
     def n_threads(self) -> int:
