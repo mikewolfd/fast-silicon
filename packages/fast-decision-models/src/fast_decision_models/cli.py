@@ -698,6 +698,251 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     return 0 if results else 1
 
 
+def _cmd_check_constraints(args: argparse.Namespace) -> int:
+    from .constraints import filter_or_rank_candidates
+
+    base_scores = (
+        [float(x.strip()) for x in args.scores.split(",") if x.strip()]
+        if getattr(args, "scores", None)
+        else None
+    )
+    res = filter_or_rank_candidates(args.prompt, list(args.candidates), base_scores=base_scores)
+    payload = {
+        "constraints_detected": res["constraints_detected"],
+        "passthrough": res["passthrough"],
+        "best_idx": res["best_idx"],
+        "ranked_indices": list(res["ranked_indices"]),
+        "passing_indices": list(res["passing_indices"]),
+        "failing_indices": list(res["failing_indices"]),
+        "adjusted_scores": list(res["adjusted_scores"]),
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def _load_json_or_jsonl(path: Path) -> Any:
+    raw = path.read_text(encoding="utf-8")
+    if path.suffix.lower() in (".jsonl", ".ndjson"):
+        return [json.loads(line) for line in raw.splitlines() if line.strip()]
+    return json.loads(raw)
+
+
+def _cmd_review_queue(args: argparse.Namespace) -> int:
+    from .review_queue import ReviewQueueProfile, triage_review_queue
+
+    rows = _load_json_or_jsonl(args.input)
+    if not isinstance(rows, list):
+        raise ValueError("review-queue --input must contain a JSON list or JSONL records")
+    prof = ReviewQueueProfile.from_json(args.profile) if args.profile is not None else None
+    summary = triage_review_queue(rows, profile=prof)
+    payload = {
+        "summary": {
+            "total": summary.total_records,
+            "reviewed_count": summary.reviewed_count,
+            "accepted_count": summary.accepted_count,
+            "hard_trigger_count": summary.hard_trigger_count,
+            "conformal_safe_accept_count": summary.conformal_safe_accept_count,
+            "review_rate": summary.review_rate,
+            "mode": summary.mode,
+        },
+        "decisions": [
+            {
+                "record_id": d.record_id,
+                "escalate": d.escalate,
+                "hard_trigger": d.hard_trigger,
+                "priority_score": float(d.priority_score),
+                "risk_probability": float(d.risk_probability),
+                "worst_field": d.worst_field,
+                "reasons": list(d.reasons),
+            }
+            for d in summary.decisions
+        ],
+    }
+    if args.output is not None:
+        _write_json_atomic(args.output, payload)
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def _cmd_route_fewshot(args: argparse.Namespace) -> int:
+    import numpy as np
+    from .fewshot_router import FewShotPrototypeRouter
+
+    train_rows = _load_json_or_jsonl(args.train_file)
+    query_rows = _load_json_or_jsonl(args.query_file)
+    labels = [str(r["label"]) for r in train_rows]
+    vecs = np.asarray([r["vector"] for r in train_rows], dtype=np.float32)
+    q_vecs = np.asarray(
+        [r["vector"] if isinstance(r, Mapping) else r for r in query_rows],
+        dtype=np.float32,
+    )
+    q_texts = [
+        str(r.get("text", "")) if isinstance(r, Mapping) else ""
+        for r in query_rows
+    ]
+    has_texts = any(bool(t) for t in q_texts)
+    router = FewShotPrototypeRouter(
+        mrl_dim=None,
+        croq_alpha=float(args.alpha),
+        enable_hygiene=has_texts,
+    )
+    router.fit(vecs, labels)
+    decisions = router.predict_croq(q_vecs, texts=q_texts if has_texts else None)
+    payload = [
+        {
+            "mode": d.mode,
+            "status": d.status,
+            "label": d.predicted_label,
+            "top1_label": d.top1_label,
+            "is_oos": d.status != "in_scope",
+            "conformal_set": list(d.conformal_set),
+            "top1_prob": float(d.top1_prob),
+            "max_cosine": float(d.max_cosine),
+            "oos_reason": d.oos_reason,
+        }
+        for d in decisions
+    ]
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def _cmd_detect_packets(args: argparse.Namespace) -> int:
+    from .packet_detector import detect_packet_boundaries
+
+    data = _load_json_or_jsonl(args.input)
+    pages = data["pages"] if isinstance(data, Mapping) and "pages" in data else data
+    if not isinstance(pages, list):
+        raise ValueError("detect-packets --input must be a list of page texts or {pages: [...]}")
+    dec = detect_packet_boundaries([str(p) for p in pages])
+    payload = {
+        "is_packet": dec.is_packet,
+        "score": float(dec.score),
+        "cohesive_guard": dec.cohesive_guard,
+        "candidates": [
+            {
+                "page_index": c.page_index,
+                "kind": c.kind,
+                "score": float(c.score),
+                "detail": c.detail,
+            }
+            for c in dec.candidates
+        ],
+        "min_lex_cos": dec.min_lex_cos,
+        "max_lex_drop": dec.max_lex_drop,
+    }
+    if args.output is not None:
+        _write_json_atomic(args.output, payload)
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def _cmd_triage_tail(args: argparse.Namespace) -> int:
+    from .tail_triage import TailClusterItem, triage_tail_items
+
+    rows = _load_json_or_jsonl(args.input)
+    items = [
+        TailClusterItem(
+            item_id=str(r.get("id", r.get("item_id", f"item-{i}"))),
+            body_text=str(r.get("body_text", r.get("text", ""))),
+            structural_text=str(r.get("structural_text", r.get("title", "") or "")),
+            headers=tuple(r["headers"]) if isinstance(r.get("headers"), (list, tuple)) else ((str(r["header"]),) if r.get("header") else ()),
+        )
+        for i, r in enumerate(rows)
+    ]
+    report = triage_tail_items(items, similarity_threshold=float(args.similarity_threshold))
+    payload = {
+        "total_items": report.total_items,
+        "num_clusters": report.cluster_count,
+        "report_digest": report.report_digest,
+        "clusters": [
+            {
+                "cluster_id": c.cluster_id,
+                "medoid_item_id": c.medoid_item_id,
+                "size": c.item_count,
+                "item_ids": list(c.item_ids),
+                "top_keywords": [kw.term for kw in c.body_keywords[:5]],
+                "structural_keywords": [kw.term for kw in c.structural_keywords[:5]],
+            }
+            for c in report.clusters
+        ],
+    }
+    if args.output is not None:
+        _write_json_atomic(args.output, payload)
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def _hash_trigram_encode(texts: Sequence[str], dim: int = 256) -> Any:
+    import hashlib
+    import numpy as np
+
+    mat = np.zeros((len(texts), dim), dtype=np.float32)
+    for row_idx, raw in enumerate(texts):
+        s = f"  {str(raw).lower().strip()}  "
+        for i in range(max(0, len(s) - 2)):
+            tri = s[i : i + 3].encode("utf-8")
+            h = int.from_bytes(hashlib.blake2b(tri, digest_size=4).digest(), "little")
+            mat[row_idx, h % dim] += 1.0 if ((h >> 16) & 1) == 0 else -1.0
+        norm = float(np.linalg.norm(mat[row_idx]))
+        if norm > 0.0:
+            mat[row_idx] /= norm
+    return mat
+
+
+def _cmd_route_labels(args: argparse.Namespace) -> int:
+    from .label_router import LabelRetrievalChoice, load_clinc_retrieval_router
+
+    embedder_kind = str(getattr(args, "embedder", "eg2"))
+    if embedder_kind == "clinc":
+        router = load_clinc_retrieval_router(embedder_mode="cpu")
+        labels = list(router.labels)
+    else:
+        raw_labels = _load_json_or_jsonl(args.labels)
+        labels = []
+        label_texts: list[str] = []
+        for item in raw_labels:
+            if isinstance(item, str):
+                labels.append(item)
+                label_texts.append(item)
+            elif isinstance(item, Mapping):
+                lbl = str(item.get("label", ""))
+                desc = str(item.get("description", ""))
+                labels.append(lbl)
+                label_texts.append(f"{lbl}: {desc}" if desc else lbl)
+        if embedder_kind == "hash":
+            enc_q = _hash_trigram_encode
+            enc_l = _hash_trigram_encode
+        else:
+            from fast_embeddinggemma_2 import FastEmbeddingGemma2
+
+            eng = FastEmbeddingGemma2(mode="cpu")
+            enc_q = lambda xs: eng.encode_query(list(xs))  # noqa: E731
+            enc_l = lambda xs: eng.encode_document(list(xs))  # noqa: E731
+        router = LabelRetrievalChoice(
+            labels,
+            encode_queries=enc_q,
+            encode_labels=enc_l,
+            label_texts=label_texts,
+            k=int(args.top_k),
+        )
+    cand_idx, maxsim = router.retrieve([args.query])
+    import numpy as np
+
+    q_vec = np.asarray(router._encode_queries([args.query]), dtype=np.float32)
+    q_vec = q_vec / np.maximum(np.linalg.norm(q_vec, axis=1, keepdims=True), 1e-12)
+    sims_row = (q_vec @ router._label_vecs.T)[0]
+    out = [
+        {
+            "label": router.labels[int(idx)],
+            "similarity": float(sims_row[int(idx)]),
+            "max_similarity": float(maxsim[0]),
+        }
+        for idx in cand_idx[0]
+    ]
+    print(json.dumps(out, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="decision-models", description="fast-decision-models ANE + MLX CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -769,6 +1014,47 @@ def build_parser() -> argparse.ArgumentParser:
     bn.add_argument("--kev-dir", default=None)
     bn.add_argument("--kev-quant", choices=("auto", "w8", "w4", "bf16"), default="auto")
     bn.set_defaults(func=_cmd_bench)
+
+    cc = sub.add_parser("check-constraints", help="Deterministic CPU Precise-IF constraint verification & candidate ranking")
+    cc.add_argument("--prompt", required=True, help="Instruction prompt with explicit formatting/count/keyword constraints")
+    cc.add_argument("--candidate", dest="candidates", action="append", required=True, help="Candidate response (repeatable)")
+    cc.add_argument("--scores", default=None, help="Optional comma-separated base scores aligned with --candidate")
+    cc.set_defaults(func=_cmd_check_constraints)
+
+    rq = sub.add_parser("review-queue", help="Pure-CPU ExtractConf logprob + structural-conflict review queue triage")
+    rq.add_argument("--input", type=Path, required=True, help="JSON/JSONL file of extracted candidate records")
+    rq.add_argument("--profile", type=Path, default=None, help="Optional ReviewQueueProfile JSON")
+    rq.add_argument("--output", type=Path, default=None, help="Optional JSON output path")
+    rq.set_defaults(func=_cmd_review_queue)
+
+    fsr = sub.add_parser("route-fewshot", help="Few-shot prototype routing + multi-signal OOS gating + CROQ schema routing")
+    fsr.add_argument("--train-file", type=Path, required=True, help="JSON file with labeled support embeddings {label, vector}")
+    fsr.add_argument("--query-file", type=Path, required=True, help="JSON file with query embeddings (list of vectors or {id, vector, text})")
+    fsr.add_argument("--alpha", type=float, default=0.10, help="CROQ conformal miscoverage level (default: 0.10)")
+    fsr.set_defaults(func=_cmd_route_fewshot)
+
+    pd = sub.add_parser("detect-packets", help="Zero-GPU multi-document packet boundary detection across OCR/PDF pages")
+    pd.add_argument("--input", type=Path, required=True, help="JSON file containing list of page strings or {pages: [...]}")
+    pd.add_argument("--output", type=Path, default=None)
+    pd.set_defaults(func=_cmd_detect_packets)
+
+    tt = sub.add_parser("triage-tail", help="Deterministic non-chaining tail clustering & c-TF-IDF explanation triage")
+    tt.add_argument("--input", type=Path, required=True, help="JSON/JSONL file of {id, text, title?, header?} items")
+    tt.add_argument("--similarity-threshold", type=float, default=0.35)
+    tt.add_argument("--output", type=Path, default=None)
+    tt.set_defaults(func=_cmd_triage_tail)
+
+    lr = sub.add_parser("route-labels", help="Zero-shot large-taxonomy label retrieval router")
+    lr.add_argument("--labels", type=Path, required=True, help="JSON list of label strings or {label, description} objects")
+    lr.add_argument("--query", required=True, help="Input text to route to top-k taxonomy labels")
+    lr.add_argument("--top-k", type=int, default=5)
+    lr.add_argument(
+        "--embedder",
+        choices=("eg2", "hash", "clinc"),
+        default="eg2",
+        help="Embedding backend for label retrieval: eg2 (default, CPU), hash (lightweight char-trigram), or clinc",
+    )
+    lr.set_defaults(func=_cmd_route_labels)
     return p
 
 

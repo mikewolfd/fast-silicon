@@ -353,7 +353,11 @@ class RewardModelScorer:
         return model_dir
 
     def score_best_of_k(
-        self, items: Sequence[Mapping[str, Any] | tuple[str, Sequence[str]]], *, behaviour_digest: str | None = None,
+        self,
+        items: Sequence[Mapping[str, Any] | tuple[str, Sequence[str]]],
+        *,
+        behaviour_digest: str | None = None,
+        verify_constraints: bool = True,
     ) -> list[RewardModelResult]:
         if not items:
             return []
@@ -377,18 +381,25 @@ class RewardModelScorer:
                 else:
                     scored_pairs = [self._score_one(prompt, candidate) for candidate in candidates]
                 scores, lengths = zip(*scored_pairs, strict=True)
+                eff_scores = tuple(float(s) for s in scores)
+                if verify_constraints:
+                    from .constraints import filter_or_rank_candidates
+
+                    c_rank = filter_or_rank_candidates(prompt, candidates, base_scores=eff_scores)
+                    if not c_rank["passthrough"] and c_rank["passing_indices"]:
+                        eff_scores = tuple(float(s) for s in c_rank["adjusted_scores"])
                 observed = dict(self._fingerprint or {})
-                decision = self.profile.decide_pick(scores, fingerprint=observed, behaviour_digest=behaviour_digest)
-                first, second, *_ = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)
-                probs = tuple(softmax_vec(scores, 1.0))
+                decision = self.profile.decide_pick(eff_scores, fingerprint=observed, behaviour_digest=behaviour_digest)
+                first, second, *_ = sorted(range(len(eff_scores)), key=eff_scores.__getitem__, reverse=True)
+                probs = tuple(softmax_vec(eff_scores, 1.0))
                 action = decision.refit_command
                 if (decision.reason not in (None, "noise_band", "confidence_margin", "tie") and not action
                         and self.profile._setup_evidence(observed, behaviour_digest)[0] is not None):
                     action = "Restore the recorded Skywork setup or supply a profile verified for this setup."
                 results.append(RewardModelResult(
                     best_idx=first, probs=probs, margin_top1_top2=probs[first] - probs[second],
-                    decision_margin=scores[first] - scores[second], abstain=decision.verdict == "uncertain",
-                    abstain_reason=decision.reason, scores=scores, verdict=decision.verdict,
+                    decision_margin=eff_scores[first] - eff_scores[second], abstain=decision.verdict == "uncertain",
+                    abstain_reason=decision.reason, scores=eff_scores, verdict=decision.verdict,
                     token_counts=lengths, fingerprint=observed, setup_action=action,
                 ))
         return results

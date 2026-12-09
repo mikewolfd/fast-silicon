@@ -1612,6 +1612,7 @@ class GenRMScorer:
         system_prompt: str = BEST_OF_K_GENRM_SYSTEM,
         max_prompt_chars: int = 2400,
         max_cand_chars: int = 2200,
+        verify_constraints: bool = True,
     ) -> list[GenRMBestOfKResult]:
         """Score Best-of-K preference items via listwise logprob with optional swap-invariant pairwise tiebreak."""
         eff_abstain_tau = _validate_non_negative_threshold("abstain_margin_tau", abstain_margin_tau)
@@ -1690,6 +1691,15 @@ class GenRMScorer:
                 cur_probs[i1] = mass * pw_res.p_a
                 cur_probs[i2] = mass * pw_res.p_b
                 cur_probs = _normalize_choice_probs(cur_probs, k)
+            if verify_constraints:
+                from .constraints import filter_or_rank_candidates
+
+                p_txt_i, cands_i = norm_items[idx]
+                c_rank = filter_or_rank_candidates(p_txt_i, cands_i, base_scores=cur_probs, penalty=10.0)
+                if not c_rank["passthrough"] and c_rank["passing_indices"]:
+                    passing_set = set(c_rank["passing_indices"])
+                    cur_probs = [p if j in passing_set else 0.0 for j, p in enumerate(cur_probs)]
+                    cur_probs = _normalize_choice_probs(cur_probs, k)
             arr = np.asarray(cur_probs, dtype=np.float64)
             final_order = np.argsort(-arr, kind="mergesort")
             best_idx = int(final_order[0])
