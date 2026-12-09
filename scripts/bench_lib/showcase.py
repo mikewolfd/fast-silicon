@@ -144,10 +144,12 @@ def _safe_dist_version(dist_name: str) -> str:
 def _same_python_exe(candidate: str | Path | None) -> bool:
     if not candidate:
         return True
-    try:
-        return Path(candidate).expanduser().resolve() == Path(sys.executable).resolve()
-    except OSError:
-        return str(candidate).strip() == str(sys.executable).strip()
+    # Compare logical (abspath) paths rather than symlink-resolved paths so two
+    # virtual environments sharing the same underlying Python binary on macOS
+    # are NOT treated as the same venv during telemetry probing.
+    cand_norm = os.path.abspath(os.path.expanduser(str(candidate).strip()))
+    cur_norm = os.path.abspath(sys.executable)
+    return cand_norm == cur_norm
 
 
 def probe_public_python_telemetry(
@@ -1030,6 +1032,13 @@ def run_bulk_indexing_workload(
         payload = res.get("payload") if isinstance(res.get("payload"), dict) else {"status": res.get("status"), "stderr_tail": res.get("stderr_tail")}
         if key_obj is not None and res.get("status") == "ok" and payload.get("status") == "ok":
             store_stock_baseline(key_obj, payload, local_cache_dir=stock_cache_dir)
+        print(
+            f"[showcase] bulk_indexing {arm['package']} ({arm['arm']}) "
+            f"status={payload.get('status', res.get('status'))} wall={payload.get('wall_sec', '-')}s "
+            f"ndcg10={payload.get('ndcg_at_10', '-')} cache_hit=False",
+            file=sys.stderr,
+            flush=True,
+        )
         arms_out.append(
             {
                 **{k: v for k, v in arm.items() if k != "stock_cache_key_obj"},
@@ -1202,6 +1211,13 @@ def run_shared_prefix_etl_workload(
         payload = res.get("payload") if isinstance(res.get("payload"), dict) else {"status": res.get("status"), "stderr_tail": res.get("stderr_tail")}
         if key_obj is not None and res.get("status") == "ok" and payload.get("status") == "ok":
             store_stock_baseline(key_obj, payload, local_cache_dir=stock_cache_dir)
+        print(
+            f"[showcase] shared_prefix_etl {run['package']} ({run['arm']} B={run['batch_size']} {run['decode_mode']}) "
+            f"status={payload.get('status', res.get('status'))} wall={payload.get('wall_sec', '-')}s "
+            f"val_dpm={payload.get('valid_and_accurate_docs_per_min', '-')} peak_gb={payload.get('peak_gb', '-')} cache_hit=False",
+            file=sys.stderr,
+            flush=True,
+        )
         runs_out.append(
             {
                 **{k: v for k, v in run.items() if k != "stock_cache_key_obj"},
@@ -1346,6 +1362,13 @@ def run_mixed_pdf_ocr_workload(
         payload = res.get("payload") if isinstance(res.get("payload"), dict) else {"status": res.get("status"), "stderr_tail": res.get("stderr_tail")}
         if key_obj is not None and res.get("status") == "ok" and payload.get("status") == "ok":
             store_stock_baseline(key_obj, payload, local_cache_dir=stock_cache_dir)
+        print(
+            f"[showcase] mixed_pdf_ocr {arm['package']} ({arm['arm']}) "
+            f"status={payload.get('status', res.get('status'))} wall={payload.get('wall_sec', '-')}s "
+            f"pps={payload.get('pages_per_sec', '-')} q={payload.get('combined_quality', '-')} cache_hit=False",
+            file=sys.stderr,
+            flush=True,
+        )
         arms_out.append(
             {
                 **{k: v for k, v in arm.items() if k != "stock_cache_key_obj"},
@@ -1896,6 +1919,7 @@ def run_showcase(
     use_queue: bool = False,
     gpu_lock_path: str | Path | None = None,
     timeout_sec: float = 600.0,
+    etl_batch_sizes: Sequence[int] | None = None,
     etl_manifest_path: str | Path | None = None,
     mixed_pdf_manifest_path: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -1937,6 +1961,7 @@ def run_showcase(
             results_by_workload["shared_prefix_etl"] = run_shared_prefix_etl_workload(
                 etl_manifest_path=etl_manifest_path,
                 packages=packages,
+                batch_sizes=etl_batch_sizes,
                 dry_run=dry_run,
                 smoke=smoke,
                 stock_mlx_only=stock_mlx_only,
@@ -2883,6 +2908,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--use-queue", action="store_true", help="Acquire GPU lock via SJF gpu_queue_lock")
     p.add_argument("--gpu-lock-path", default=None, help="Optional explicit GPU validation lock path")
     p.add_argument("--timeout-sec", type=float, default=600.0, help="Per-worker subprocess timeout in seconds")
+    p.add_argument(
+        "--etl-batch-sizes",
+        default="",
+        help="Optional comma-separated batch sizes for Workload 2 (shared_prefix_etl), e.g. '32' or '32,64'",
+    )
     p.add_argument("--output", "--json-out", dest="output", default="", help="Optional JSON report output path")
     p.add_argument("--markdown-out", default="", help="Optional Markdown summary output path")
     p.add_argument("--svg-out", default="", help="Optional Showcase Pareto SVG output path")
@@ -2911,6 +2941,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     pkgs = [x.strip() for x in str(args.packages or "").split(",") if x.strip()] or None
+    etl_bsz = (
+        [int(x.strip()) for x in str(args.etl_batch_sizes or "").split(",") if x.strip()] or None
+    )
     report = run_showcase(
         workloads=args.workloads,
         packages=pkgs,
@@ -2928,6 +2961,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         use_queue=bool(args.use_queue),
         gpu_lock_path=args.gpu_lock_path,
         timeout_sec=float(args.timeout_sec),
+        etl_batch_sizes=etl_bsz,
     )
     if args.output:
         op = Path(args.output).expanduser()

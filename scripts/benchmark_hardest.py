@@ -566,6 +566,10 @@ def _resolve_plan(
             "dataset_item_counts": ds_counts,
             "workloads": showcase_workloads,
             "showcase_packages": showcase_pkgs,
+            "etl_batch_sizes": (
+                [int(x.strip()) for x in str(getattr(args, "etl_batch_sizes", "") or "").split(",") if x.strip()]
+                or None
+            ),
             "svg_out": _normalize_optional_path(getattr(args, "svg_out", None)),
             "needs_gpu": needs_gpu_sc,
         }
@@ -1228,6 +1232,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Comma-separated Showcase workloads (or 'all' / 1..5): bulk_indexing,shared_prefix_etl,mixed_pdf_ocr,capacity_cliff,cpu_hybrid_100k",
     )
+    p.add_argument(
+        "--etl-batch-sizes",
+        default=None,
+        help="Optional comma-separated batch sizes for --showcase Workload 2 (shared_prefix_etl), e.g. '32'",
+    )
     p.add_argument("--dev-layers", default=None, help="Comma-separated dev-loop layers subset of A,B,C (default: A,B,C)")
     p.add_argument(
         "--kl-track",
@@ -1478,6 +1487,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     use_queue=use_queue,
                     gpu_lock_path=args.lock_path,
                     timeout_sec=float(args.timeout_sec),
+                    etl_batch_sizes=plan.get("etl_batch_sizes"),
                 )
         except InsufficientUmaHeadroomError as exc:
             print(f"UMA HEADROOM GUARD FAILED: {exc}", file=sys.stderr)

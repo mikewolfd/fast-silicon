@@ -1280,3 +1280,31 @@ def test_ignore_eos_batch_first_single_call_clone_and_pplx_length_sort_cpu(
     assert seen_pplx_batches == [["a", "bb", "mmmm", "zzzzzzzz"]]
     expected = np.asarray([[float(len(s)), float(ord(s[0]))] for s in inputs], dtype=np.float32)
     np.testing.assert_allclose(vecs, expected)
+
+    # Long-context docs (>=16K chars) cap public-pplx batch step to 1 so 32K passkey does not OOM!
+    seen_pplx_batches.clear()
+    long_docs = ["A" * 17000, "B" * 17000, "C" * 17000]
+    vecs_long = ad_pplx.enc_d_nb(long_docs)
+    assert [len(b) for b in seen_pplx_batches] == [1, 1, 1]
+    assert vecs_long.shape == (3, 2)
+
+
+def test_same_python_exe_symlink_venv_and_etl_batch_sizes_cpu(tmp_path: Path) -> None:
+    import benchmark_hardest as bh
+
+    # Symlink to sys.executable inside a different venv path MUST NOT collapse to same exe
+    alt_venv_bin = tmp_path / "alt-venv" / "bin"
+    alt_venv_bin.mkdir(parents=True, exist_ok=True)
+    alt_py = alt_venv_bin / "python"
+    alt_py.symlink_to(Path(sys.executable).resolve())
+    assert showcase._same_python_exe(alt_py) is False
+    assert showcase._same_python_exe(sys.executable) is True
+
+    # --etl-batch-sizes propagates cleanly through benchmark_hardest & run_showcase
+    args = bh.build_parser().parse_args(["--showcase", "--workloads", "shared_prefix_etl", "--etl-batch-sizes", "32"])
+    manifest, _ = bh.load_hardest_manifest()
+    plan = bh._resolve_plan(args, manifest, 48.0)
+    assert plan["etl_batch_sizes"] == [32]
+    dry = showcase.run_showcase(workloads="shared_prefix_etl", etl_batch_sizes=[32], dry_run=True, stock_mlx_only=True)
+    assert dry["workloads"]["shared_prefix_etl"]["batch_sizes"] == [32]
+    assert len(dry["workloads"]["shared_prefix_etl"]["runs"]) == 16  # 4 pairs x 1 bsz x 2 decode modes x 2 stock arms

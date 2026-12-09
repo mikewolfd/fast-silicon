@@ -1400,9 +1400,19 @@ asyncio.run(main())
                 ordered = [txts[idx] for idx in sort_order]
             else:
                 ordered = txts
+            chunks: list[list[str]] = []
+            idx = 0
+            while idx < len(ordered):
+                # Cap batch size on long-context docs (>=4K chars / >=16K chars) so stock
+                # pplx_context_mlx does not allocate 32 x 32K = 1M-token Metal attention tensors.
+                peek = ordered[idx : idx + bsz]
+                max_chars = max((len(t) for t in peek), default=0)
+                step = 1 if max_chars >= 16000 else (4 if max_chars >= 4000 else bsz)
+                chunks.append(ordered[idx : idx + step])
+                idx += step
             rows: list[np.ndarray] = []
-            for i in range(0, len(ordered), bsz):
-                batch = [[t] for t in ordered[i : i + bsz]]
+            for chunk in chunks:
+                batch = [[t] for t in chunk]
                 v = eng.project_queries(batch) if is_q else eng.project_documents(batch)
                 v = v[:, 0, :].astype(mx.float32)
                 if norm:
