@@ -984,6 +984,59 @@ def load_l5_linear(
     )
 
 
+def _slice_l5_linear_rows(lin: L5Linear, start: int, end: int) -> L5Linear:
+    """Slice contiguous output rows ``[start:end]`` of an ``L5Linear`` (``0.0 ULP`` exact)."""
+    f_sl = mx.contiguous(lin.fused[start:end])
+    b_sl = mx.contiguous(lin.bias[start:end]) if lin.bias is not None else None
+    return L5Linear(
+        f_sl,
+        bias=b_sl,
+        box_bits=lin.box_bits,
+        symmetric=lin.symmetric,
+        use_subgain=lin.use_subgain,
+        dual_grid=lin.dual_grid,
+        input_transform=lin.input_transform,
+        rht_sign_bits=lin.rht_sign_bits,
+        rht_seed=lin.rht_seed,
+        rht_block_size=lin.rht_block_size,
+        backend=lin.backend,
+        tiled_min_tokens=lin.tiled_min_tokens,
+    )
+
+
+def _refresh_gemma4_dict_qkv_splits(
+    layer: dict[str, Any],
+    qkv_l5: L5Linear,
+    *,
+    old_q_split: Any = None,
+    old_kv_only: Any = None,
+) -> None:
+    """Refresh or invalidate Gemma-4 dict-layer ``q_proj_split`` / ``kv_proj_only`` after replacing ``qkv_proj``."""
+    has_q_split = "q_proj_split" in layer and layer["q_proj_split"] is not None
+    has_kv_only = "kv_proj_only" in layer and layer["kv_proj_only"] is not None
+    for stale_cache in ("_mpp_i8_qkv_proj", "_mpp_i8_q_proj_split", "_mpp_i8_kv_proj_only"):
+        layer.pop(stale_cache, None)
+    if not (has_q_split or has_kv_only):
+        return
+
+    q_dim: int | None = None
+    if old_q_split is not None:
+        q_dim = _linear_out_features(old_q_split)
+    elif "n_q_heads" in layer and "head_dim" in layer:
+        q_dim = int(layer["n_q_heads"]) * int(layer["head_dim"])
+    elif old_kv_only is not None:
+        q_dim = int(qkv_l5.out_features) - _linear_out_features(old_kv_only)
+
+    if q_dim is not None and 0 < q_dim < int(qkv_l5.out_features):
+        if has_q_split:
+            layer["q_proj_split"] = _slice_l5_linear_rows(qkv_l5, 0, q_dim)
+        if has_kv_only:
+            layer["kv_proj_only"] = _slice_l5_linear_rows(qkv_l5, q_dim, int(qkv_l5.out_features))
+    else:
+        layer.pop("q_proj_split", None)
+        layer.pop("kv_proj_only", None)
+
+
 def _build_l5_switch_glu_from_tensors(
     tensors: Mapping[str, mx.array],
     layer_idx: int,
@@ -999,6 +1052,7 @@ def _build_l5_switch_glu_from_tensors(
     grouped_min_tokens: int = DEFAULT_L5_GROUPED_MIN_TOKENS,
     fused_swiglu_min_rows: int = DEFAULT_L5_FUSED_SWIGLU_MIN_ROWS,
     backend: str = "auto",
+    act: str = "swiglu",
 ) -> FastL5SwitchGLUAdapter:
     _validate_l5_backend(backend)
     li = _validate_int_not_bool(layer_idx, "layer_idx")
@@ -1070,6 +1124,7 @@ def _build_l5_switch_glu_from_tensors(
         grouped_min_tokens=int(grouped_min_tokens),
         fused_swiglu_min_rows=int(fused_swiglu_min_rows),
         backend=backend,
+        act=act,
     )
 
 
@@ -1089,6 +1144,7 @@ def load_l5_switch_glu_adapter(
     grouped_min_tokens: int = DEFAULT_L5_GROUPED_MIN_TOKENS,
     fused_swiglu_min_rows: int = DEFAULT_L5_FUSED_SWIGLU_MIN_ROWS,
     backend: str = "auto",
+    act: str = "swiglu",
 ) -> FastL5SwitchGLUAdapter:
     """Load one MoE layer from ``l5_dir`` directly into a ``FastL5SwitchGLUAdapter``."""
     tensors = load_l5_layer_tensors(l5_dir, layer_idx, rel_file)
@@ -1107,6 +1163,7 @@ def load_l5_switch_glu_adapter(
             grouped_min_tokens=grouped_min_tokens,
             fused_swiglu_min_rows=fused_swiglu_min_rows,
             backend=backend,
+            act=act,
         )
     finally:
         del tensors
@@ -1133,15 +1190,24 @@ def _unwrap_linear(mod: Any) -> nn.Module:
 
 def _extract_dense_weight_and_bias(mod: nn.Module) -> tuple[mx.array, mx.array | None]:
     m = _unwrap_linear(mod)
-    if isinstance(m, nn.QuantizedLinear) or (
-        hasattr(m, "scales") and hasattr(m, "bits") and hasattr(m, "group_size")
-    ):
+    scales = getattr(m, "scales", None)
+    if scales is not None and hasattr(m, "weight"):
+        spec = getattr(m, "spec", None)
+        if isinstance(spec, Mapping) and "bits" in spec and "group_size" in spec:
+            gs = int(spec["group_size"])
+            bits = int(spec["bits"])
+            mode = str(spec.get("mode", "affine"))
+        else:
+            gs = int(getattr(m, "group_size", 64))
+            bits = int(getattr(m, "bits", 4))
+            mode = str(getattr(m, "mode", "affine"))
         w = mx.dequantize(
             m.weight,
-            m.scales,
+            scales,
             getattr(m, "biases", None),
-            group_size=int(m.group_size),
-            bits=int(m.bits),
+            group_size=gs,
+            bits=bits,
+            mode=mode,
         )
     else:
         w = m.weight
@@ -1317,6 +1383,11 @@ def _select_l5_linear_with_optional_h_diag(
     dg = bool(spec.get("dual_grid", False))
     in_tf = str(spec["input_transform"])
 
+    # Standalone L5Linear has no runtime input permutation; ESG_32 is only mathematically
+    # valid via paired `apply_swiglu_esg_permutation` on `(gate, up, down)` BEFORE packing.
+    # Forcing `use_esg=False` here prevents corrupting non-SwiGLU projections and guarantees
+    # `adaptive_fwht_gate=True` never compares unpermuted `w_np` against permuted `deq_zero`.
+    del use_esg
     if h_diag is not None and box_bits == 4 and not dg:
         if adaptive_fwht_gate:
             from .l5_lattice import dequantize_l5_fused_g64_np, fwht64_np
@@ -1340,7 +1411,7 @@ def _select_l5_linear_with_optional_h_diag(
                 backend=backend,
                 alpha_grid=alpha_grid,
                 h_diag=h_diag,
-                use_esg=use_esg,
+                use_esg=False,
                 damp_ratio=damp_ratio,
             )
             cand_fwht = L5Linear.from_linear(
@@ -1383,7 +1454,7 @@ def _select_l5_linear_with_optional_h_diag(
                 backend=backend,
                 alpha_grid=alpha_grid,
                 h_diag=h_diag,
-                use_esg=use_esg,
+                use_esg=False,
                 damp_ratio=damp_ratio,
             )
 
@@ -1473,6 +1544,7 @@ def _quantize_or_reuse_l5_switch_glu(
     adaptive_fwht_gate: bool = False,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
+    act: str = "swiglu",
 ) -> tuple[FastL5SwitchGLUAdapter, dict[str, dict[str, Any]]]:
     pfx = f"layers.{layer_idx}.mlp.switch_mlp"
     gu_stem = f"{pfx}.gate_up_proj"
@@ -1622,6 +1694,7 @@ def _quantize_or_reuse_l5_switch_glu(
         grouped_min_tokens=int(grouped_min_tokens),
         fused_swiglu_min_rows=int(fused_swiglu_min_rows),
         backend=backend,
+        act=act,
     )
     gu_d = _module_spec_diff(gu_proj, defaults)
     dn_d = _module_spec_diff(dn_proj, defaults)
@@ -1757,7 +1830,13 @@ def save_l5_model_dir(
         layer = model_layers[li]
         layer_tensors: dict[str, mx.array] = {}
         lpx = f"layers.{li}"
-        wcvp_kw = {
+        wcvp_no_esg_kw = {
+            "h_diag_map": h_diag_map,
+            "adaptive_fwht_gate": adaptive_fwht_gate,
+            "use_esg": False,
+            "damp_ratio": damp_ratio,
+        }
+        wcvp_moe_kw = {
             "h_diag_map": h_diag_map,
             "adaptive_fwht_gate": adaptive_fwht_gate,
             "use_esg": use_esg,
@@ -1766,6 +1845,56 @@ def save_l5_model_dir(
 
         # 0. Dict-style decoder layers (`FastGemma4Model.layers[li]`, excluding `nn.Module` which subclasses `dict`)
         if isinstance(layer, dict) and not isinstance(layer, nn.Module):
+            dict_esg_mods: dict[str, nn.Module] = {}
+            dict_mlp_wcvp_kw = wcvp_no_esg_kw
+            gu_dict_sub = layer.get("gate_up_proj")
+            dn_dict_sub = layer.get("down_proj")
+            dn_dict_stem = f"{lpx}.mlp.down_proj"
+            h_dn_dict = _lookup_h_diag(h_diag_map, dn_dict_stem)
+            if (
+                use_esg
+                and h_dn_dict is not None
+                and gu_dict_sub is not None
+                and dn_dict_sub is not None
+                and isinstance(_unwrap_linear(gu_dict_sub), (nn.Linear, nn.QuantizedLinear))
+                and isinstance(_unwrap_linear(dn_dict_sub), (nn.Linear, nn.QuantizedLinear))
+            ):
+                _wgu_d, _bgu_d = _extract_dense_weight_and_bias(_unwrap_linear(gu_dict_sub))
+                _wdn_d, _bdn_d = _extract_dense_weight_and_bias(_unwrap_linear(dn_dict_sub))
+                if int(_wgu_d.shape[0]) == 2 * int(_wdn_d.shape[1]) and int(_wdn_d.shape[1]) % 32 == 0:
+                    from .weighted_cvp import apply_swiglu_esg_permutation
+
+                    _mid_d = int(_wdn_d.shape[1])
+                    _wg_dp, _wu_dp, _wd_dp, _hd_dp, _perm_d, _ = apply_swiglu_esg_permutation(
+                        _wgu_d[:_mid_d], _wgu_d[_mid_d:], _wdn_d, h_dn_dict, block_dim=32, return_perm=True
+                    )
+                    _gu_p_mod = nn.Linear(
+                        int(_wgu_d.shape[1]), int(_wgu_d.shape[0]), bias=_bgu_d is not None
+                    )
+                    _gu_p_mod.weight = mx.concatenate([mx.array(_wg_dp), mx.array(_wu_dp)], axis=0)
+                    if _bgu_d is not None:
+                        _pi_mx = mx.array(_perm_d.astype(np.int32))
+                        _gu_p_mod.bias = mx.concatenate(
+                            [mx.take(_bgu_d[:_mid_d], _pi_mx, axis=0), mx.take(_bgu_d[_mid_d:], _pi_mx, axis=0)],
+                            axis=0,
+                        )
+                    _dn_p_mod = nn.Linear(
+                        int(_wd_dp.shape[1]), int(_wd_dp.shape[0]), bias=_bdn_d is not None
+                    )
+                    _dn_p_mod.weight = mx.array(_wd_dp)
+                    if _bdn_d is not None:
+                        _dn_p_mod.bias = _bdn_d
+                    dict_esg_mods["gate_up_proj"] = _gu_p_mod
+                    dict_esg_mods["down_proj"] = _dn_p_mod
+                    _esg_dict_h = dict(h_diag_map or {})
+                    _esg_dict_h[dn_dict_stem] = _hd_dp
+                    dict_mlp_wcvp_kw = {
+                        "h_diag_map": _esg_dict_h,
+                        "adaptive_fwht_gate": adaptive_fwht_gate,
+                        "use_esg": False,
+                        "damp_ratio": damp_ratio,
+                    }
+
             dict_proj_map = (
                 ("qkv_proj", f"{lpx}.self_attn.qkv_proj"),
                 ("q_proj", f"{lpx}.self_attn.q_proj"),
@@ -1776,15 +1905,17 @@ def save_l5_model_dir(
             for key_name, stem in dict_proj_map:
                 sub = layer.get(key_name)
                 if sub is not None and isinstance(_unwrap_linear(sub), (nn.Linear, nn.QuantizedLinear, L5Linear)):
+                    src_mod = dict_esg_mods.get(key_name, sub)
+                    eff_kw = dict_mlp_wcvp_kw if key_name in ("gate_up_proj", "down_proj") else wcvp_no_esg_kw
                     l5_m, diff = _quantize_or_reuse_l5_linear(
-                        sub,
+                        src_mod,
                         stem,
                         defaults=defaults,
                         proj_overrides=norm_overrides,
                         encoder_mode=encoder_mode,
                         backend=backend,
                         alpha_grid=alpha_grid,
-                        **wcvp_kw,
+                        **eff_kw,
                     )
                     layer_tensors.update(
                         extract_l5_linear_tensors(l5_m, stem, include_rht_sign_bits=include_rht_sign_bits)
@@ -1792,7 +1923,17 @@ def save_l5_model_dir(
                     if diff:
                         recorded_specs[stem] = diff
                     if in_place and isinstance(layer, dict) and sub is not l5_m:
+                        old_q_split = layer.get("q_proj_split") if key_name == "qkv_proj" else None
+                        old_kv_only = layer.get("kv_proj_only") if key_name == "qkv_proj" else None
                         layer[key_name] = l5_m
+                        layer.pop(f"_mpp_i8_{key_name}", None)
+                        if key_name == "qkv_proj":
+                            _refresh_gemma4_dict_qkv_splits(
+                                layer,
+                                l5_m,
+                                old_q_split=old_q_split,
+                                old_kv_only=old_kv_only,
+                            )
                         if key_name in ("gate_up_proj", "down_proj"):
                             for mk in ("w_gu", "w_g", "w_u", "w_dn"):
                                 layer.pop(mk, None)
@@ -1814,7 +1955,8 @@ def save_l5_model_dir(
                     grouped_min_tokens=grouped_min_tokens,
                     fused_swiglu_min_rows=fused_swiglu_min_rows,
                     chunk_rows=chunk_rows,
-                    **wcvp_kw,
+                    act="geglu",
+                    **wcvp_moe_kw,
                 )
                 layer_tensors.update(
                     extract_l5_switch_glu_tensors(adapter, li, include_rht_sign_bits=include_rht_sign_bits)
@@ -1847,7 +1989,8 @@ def save_l5_model_dir(
                 grouped_min_tokens=grouped_min_tokens,
                 fused_swiglu_min_rows=fused_swiglu_min_rows,
                 chunk_rows=chunk_rows,
-                **wcvp_kw,
+                act="swiglu",
+                **wcvp_moe_kw,
             )
             layer_tensors.update(
                 extract_l5_switch_glu_tensors(
@@ -1884,7 +2027,7 @@ def save_l5_model_dir(
                     encoder_mode=encoder_mode,
                     backend=backend,
                     alpha_grid=alpha_grid,
-                    **wcvp_kw,
+                    **wcvp_no_esg_kw,
                 )
                 layer_tensors.update(
                     extract_l5_linear_tensors(
@@ -1911,7 +2054,7 @@ def save_l5_model_dir(
                 encoder_mode=encoder_mode,
                 backend=backend,
                 alpha_grid=alpha_grid,
-                **wcvp_kw,
+                **wcvp_no_esg_kw,
             )
             layer_tensors.update(
                 extract_l5_linear_tensors(
@@ -1936,24 +2079,53 @@ def save_l5_model_dir(
 
             q_stem = f"{lpx}.self_attn.q_proj"
             q_sub, g_sub = named_qkvg["q"], named_qkvg["gate"]
-            l5_q, q_diff = _quantize_or_reuse_l5_linear(
-                q_sub,
-                q_stem,
-                defaults=defaults,
-                proj_overrides=norm_overrides,
-                encoder_mode=encoder_mode,
-                backend=backend,
-                alpha_grid=alpha_grid,
-            )
-            l5_g, g_diff = _quantize_or_reuse_l5_linear(
-                g_sub,
-                q_stem,
-                defaults=defaults,
-                proj_overrides=norm_overrides,
-                encoder_mode=encoder_mode,
-                backend=backend,
-                alpha_grid=alpha_grid,
-            )
+            if (
+                not isinstance(_unwrap_linear(q_sub), L5Linear)
+                and not isinstance(_unwrap_linear(g_sub), L5Linear)
+                and _lookup_h_diag(h_diag_map, q_stem) is not None
+            ):
+                wq_d, bq_d = _extract_dense_weight_and_bias(q_sub)
+                wg_d, bg_d = _extract_dense_weight_and_bias(g_sub)
+                w_q_full = interleave_l5_q_gate_to_q_proj(wq_d, wg_d, num_qh, h_dim)
+                has_qb = bq_d is not None and bg_d is not None
+                q_full_mod = nn.Linear(int(w_q_full.shape[1]), int(w_q_full.shape[0]), bias=has_qb)
+                q_full_mod.weight = w_q_full
+                if has_qb:
+                    q_full_mod.bias = interleave_l5_q_gate_to_q_proj(bq_d, bg_d, num_qh, h_dim)
+                l5_q_full, q_diff = _quantize_or_reuse_l5_linear(
+                    q_full_mod,
+                    q_stem,
+                    defaults=defaults,
+                    proj_overrides=norm_overrides,
+                    encoder_mode=encoder_mode,
+                    backend=backend,
+                    alpha_grid=alpha_grid,
+                    **wcvp_no_esg_kw,
+                )
+                l5_q, l5_g = split_l5_q_proj_to_q_gate(l5_q_full, num_qh, h_dim)
+                g_diff = q_diff
+                del q_full_mod, l5_q_full
+            else:
+                l5_q, q_diff = _quantize_or_reuse_l5_linear(
+                    q_sub,
+                    q_stem,
+                    defaults=defaults,
+                    proj_overrides=norm_overrides,
+                    encoder_mode=encoder_mode,
+                    backend=backend,
+                    alpha_grid=alpha_grid,
+                    **wcvp_no_esg_kw,
+                )
+                l5_g, g_diff = _quantize_or_reuse_l5_linear(
+                    g_sub,
+                    q_stem,
+                    defaults=defaults,
+                    proj_overrides=norm_overrides,
+                    encoder_mode=encoder_mode,
+                    backend=backend,
+                    alpha_grid=alpha_grid,
+                    **wcvp_no_esg_kw,
+                )
             if l5_linear_spec_key(l5_q) != l5_linear_spec_key(l5_g):
                 raise ValueError(
                     f"Layer {li} self_attn q/gate specs diverged; cannot interleave into {q_stem}"
@@ -1981,6 +2153,7 @@ def save_l5_model_dir(
                 encoder_mode=encoder_mode,
                 backend=backend,
                 alpha_grid=alpha_grid,
+                **wcvp_no_esg_kw,
             )
             l5_v, v_diff = _quantize_or_reuse_l5_linear(
                 named_qkvg["v"],
@@ -1990,6 +2163,7 @@ def save_l5_model_dir(
                 encoder_mode=encoder_mode,
                 backend=backend,
                 alpha_grid=alpha_grid,
+                **wcvp_no_esg_kw,
             )
             layer_tensors.update(
                 extract_l5_linear_tensors(l5_k, k_stem, include_rht_sign_bits=include_rht_sign_bits)
@@ -2020,7 +2194,7 @@ def save_l5_model_dir(
                 encoder_mode=encoder_mode,
                 backend=backend,
                 alpha_grid=alpha_grid,
-                **wcvp_kw,
+                **wcvp_no_esg_kw,
             )
             layer_tensors.update(
                 extract_l5_linear_tensors(l5_o, o_stem, include_rht_sign_bits=include_rht_sign_bits)
@@ -2046,7 +2220,7 @@ def save_l5_model_dir(
                         encoder_mode=encoder_mode,
                         backend=backend,
                         alpha_grid=alpha_grid,
-                        **wcvp_kw,
+                        **wcvp_no_esg_kw,
                     )
                     layer_tensors.update(
                         extract_l5_linear_tensors(
@@ -2080,33 +2254,38 @@ def save_l5_model_dir(
             esg_u_mod: nn.Module | None = None
             esg_d_mod: nn.Module | None = None
             if use_esg and h_dn_dense is not None:
-                from .weighted_cvp import apply_swiglu_esg_permutation
-
                 if hasattr(mlp_mod, "gate_up"):
                     _ngu = _unpack_group_to_named_modules(mlp_mod.gate_up)
                     _g_src, _u_src = _ngu["gate"], _ngu["up"]
                 else:
                     _g_src, _u_src = mlp_mod.gate_proj, mlp_mod.up_proj
-                _wg, _bg = _extract_dense_weight_and_bias(_unwrap_linear(_g_src))
-                _wu, _bu = _extract_dense_weight_and_bias(_unwrap_linear(_u_src))
-                _wd, _bd = _extract_dense_weight_and_bias(_unwrap_linear(mlp_mod.down_proj))
-                _wg_p, _wu_p, _wd_p, _hd_p = apply_swiglu_esg_permutation(
-                    _wg, _wu, _wd, h_dn_dense, block_dim=32
-                )
-                esg_g_mod = nn.Linear(int(_wg_p.shape[1]), int(_wg_p.shape[0]), bias=_bg is not None)
-                esg_g_mod.weight = mx.array(_wg_p)
-                if _bg is not None:
-                    esg_g_mod.bias = _bg
-                esg_u_mod = nn.Linear(int(_wu_p.shape[1]), int(_wu_p.shape[0]), bias=_bu is not None)
-                esg_u_mod.weight = mx.array(_wu_p)
-                if _bu is not None:
-                    esg_u_mod.bias = _bu
-                esg_d_mod = nn.Linear(int(_wd_p.shape[1]), int(_wd_p.shape[0]), bias=_bd is not None)
-                esg_d_mod.weight = mx.array(_wd_p)
-                if _bd is not None:
-                    esg_d_mod.bias = _bd
-                esg_eff_h_map = dict(h_diag_map or {})
-                esg_eff_h_map[d_stem] = _hd_p
+                if not any(
+                    isinstance(_unwrap_linear(sub_x), L5Linear)
+                    for sub_x in (_g_src, _u_src, mlp_mod.down_proj)
+                ):
+                    from .weighted_cvp import apply_swiglu_esg_permutation
+
+                    _wg, _bg = _extract_dense_weight_and_bias(_unwrap_linear(_g_src))
+                    _wu, _bu = _extract_dense_weight_and_bias(_unwrap_linear(_u_src))
+                    _wd, _bd = _extract_dense_weight_and_bias(_unwrap_linear(mlp_mod.down_proj))
+                    _wg_p, _wu_p, _wd_p, _hd_p, _perm_m, _ = apply_swiglu_esg_permutation(
+                        _wg, _wu, _wd, h_dn_dense, block_dim=32, return_perm=True
+                    )
+                    _pi_m = mx.array(_perm_m.astype(np.int32))
+                    esg_g_mod = nn.Linear(int(_wg_p.shape[1]), int(_wg_p.shape[0]), bias=_bg is not None)
+                    esg_g_mod.weight = mx.array(_wg_p)
+                    if _bg is not None:
+                        esg_g_mod.bias = mx.take(_bg, _pi_m, axis=0)
+                    esg_u_mod = nn.Linear(int(_wu_p.shape[1]), int(_wu_p.shape[0]), bias=_bu is not None)
+                    esg_u_mod.weight = mx.array(_wu_p)
+                    if _bu is not None:
+                        esg_u_mod.bias = mx.take(_bu, _pi_m, axis=0)
+                    esg_d_mod = nn.Linear(int(_wd_p.shape[1]), int(_wd_p.shape[0]), bias=_bd is not None)
+                    esg_d_mod.weight = mx.array(_wd_p)
+                    if _bd is not None:
+                        esg_d_mod.bias = _bd
+                    esg_eff_h_map = dict(h_diag_map or {})
+                    esg_eff_h_map[d_stem] = _hd_p
 
             mlp_wcvp_kw = {
                 "h_diag_map": esg_eff_h_map,
@@ -2538,8 +2717,10 @@ def install_l5_adapters_from_dir(
             )
             for key_name, stem in dict_map:
                 if f"{stem}.fused" in tensors and layer.get(key_name) is not None:
+                    old_q_split = layer.get("q_proj_split") if key_name == "qkv_proj" else None
+                    old_kv_only = layer.get("kv_proj_only") if key_name == "qkv_proj" else None
                     fb_bias = getattr(_unwrap_linear(layer[key_name]), "bias", None)
-                    layer[key_name] = load_l5_linear(
+                    l5_mod = load_l5_linear(
                         tensors,
                         stem,
                         manifest=manifest,
@@ -2547,6 +2728,15 @@ def install_l5_adapters_from_dir(
                         tiled_min_tokens=tiled_min_tokens,
                         fallback_bias=fb_bias,
                     )
+                    layer[key_name] = l5_mod
+                    layer.pop(f"_mpp_i8_{key_name}", None)
+                    if key_name == "qkv_proj":
+                        _refresh_gemma4_dict_qkv_splits(
+                            layer,
+                            l5_mod,
+                            old_q_split=old_q_split,
+                            old_kv_only=old_kv_only,
+                        )
                     if key_name in ("gate_up_proj", "down_proj"):
                         for mk in ("w_gu", "w_g", "w_u", "w_dn"):
                             layer.pop(mk, None)
@@ -2560,6 +2750,7 @@ def install_l5_adapters_from_dir(
                     grouped_min_tokens=grouped_min_tokens,
                     fused_swiglu_min_rows=fused_swiglu_min_rows,
                     backend=backend,
+                    act="geglu",
                 )
                 layer_installed += 1
             if layer_installed == 0:

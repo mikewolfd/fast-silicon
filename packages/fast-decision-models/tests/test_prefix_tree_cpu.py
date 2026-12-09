@@ -388,7 +388,13 @@ def _make_fake_kev(
     kev._owns_prefix_tree = False
     kev.prefix_snapshot_stride = prefix_snapshot_stride
 
-    def _encode(state: Any, questions: Sequence[Mapping[str, Any]]) -> tuple[list[int], list[dict[str, Any]]]:
+    def _encode(
+        state: Any,
+        questions: Sequence[Mapping[str, Any]],
+        *,
+        prompt_first: bool = False,
+    ) -> tuple[list[int], list[dict[str, Any]]]:
+        del prompt_first
         state_ids = [int(t) for t in state]
         rows = []
         for q in questions:

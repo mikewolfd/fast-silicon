@@ -139,10 +139,12 @@ def _cmd_score(args: argparse.Namespace) -> int:
             finally:
                 laya.close()
         elif args.backend == "kev-4b":
+            kev4_kw = {"prompt_first": True} if bool(getattr(args, "prompt_first", False)) else {}
             kev4 = Kev4bMlxBackend(
                 resolve_kev_4b_dir(args.kev_dir, artifacts_dir=args.artifacts_dir) if args.kev_dir else None,
                 quant_mode=args.kev_quant,
                 batch_docs=1,
+                **kev4_kw,
             )
             try:
                 probs, logits = kev4.score_multi_states([(args.state, [qdef])])[0][0]
@@ -182,7 +184,11 @@ def _cmd_score(args: argparse.Namespace) -> int:
                             if getattr(args, "behaviour_digest", None) is not None
                             else {}
                         )
-                        decision, = genrm.decide_ragtruth_faithfulness([item], profile=profile, **bd_kw)
+                        if bool(getattr(args, "prompt_first", False)):
+                            bd_kw["prompt_order"] = "prompt_first"
+                        decision, = genrm.decide_ragtruth_faithfulness(
+                            [item], profile=profile, **bd_kw
+                        )
                         p_true = decision.probability_yes
                     else:
                         prompt = f"Context:\n{args.state}\n\nQuestion: {args.question}"
@@ -219,10 +225,12 @@ def _cmd_score(args: argparse.Namespace) -> int:
                         "probs": probs,
                     }
         else:
+            kev_kw = {"prompt_first": True} if bool(getattr(args, "prompt_first", False)) else {}
             kev = Kev08bMlxBackend(
                 resolve_kev_dir(args.kev_dir, artifacts_dir=args.artifacts_dir) if args.kev_dir else None,
                 quant_mode=args.kev_quant,
                 batch_docs=1,
+                **kev_kw,
             )
             try:
                 probs, logits = kev.score_multi_states([(args.state, [qdef])])[0][0]
@@ -676,7 +684,13 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         if (kev_dir / "kev_meta.json").exists() or (kev_dir / "kev_meta_w8.json").exists() or args.backend == "kev-0.8b":
             with acquire_hw_lock("cli_bench_kev"):
                 has_local = (kev_dir / "kev_meta.json").exists() or (kev_dir / "kev_meta_w8.json").exists()
-                kev = Kev08bMlxBackend(kev_dir if has_local else None, quant_mode=args.kev_quant, batch_docs=args.batch_docs)
+                kev_b_kw = {"prompt_first": True} if bool(getattr(args, "prompt_first", False)) else {}
+                kev = Kev08bMlxBackend(
+                    kev_dir if has_local else None,
+                    quant_mode=args.kev_quant,
+                    batch_docs=args.batch_docs,
+                    **kev_b_kw,
+                )
                 try:
                     pairs = [(st, [qd]) for st, qd in items]
                     _ = kev.score_multi_states_noul(pairs[: min(2, len(pairs))])
@@ -787,6 +801,18 @@ def _cmd_route_fewshot(args: argparse.Namespace) -> int:
         enable_hygiene=has_texts,
     )
     router.fit(vecs, labels)
+    if getattr(args, "dev_file", None) is not None:
+        dev_rows = _load_json_or_jsonl(args.dev_file)
+        dev_labels = [str(r["label"]) for r in dev_rows]
+        dev_vecs = np.asarray([r["vector"] for r in dev_rows], dtype=np.float32)
+        dev_texts = [str(r.get("text", "")) if isinstance(r, Mapping) else "" for r in dev_rows]
+        has_dev_texts = any(bool(t) for t in dev_texts)
+        router.calibrate(
+            dev_vecs,
+            dev_labels,
+            dev_texts=dev_texts if has_dev_texts else None,
+            croq_alpha=float(args.alpha),
+        )
     decisions = router.predict_croq(q_vecs, texts=q_texts if has_texts else None)
     payload = [
         {
@@ -794,7 +820,7 @@ def _cmd_route_fewshot(args: argparse.Namespace) -> int:
             "status": d.status,
             "label": d.predicted_label,
             "top1_label": d.top1_label,
-            "is_oos": d.status != "in_scope",
+            "is_oos": d.status != "ok",
             "conformal_set": list(d.conformal_set),
             "top1_prob": float(d.top1_prob),
             "max_cosine": float(d.max_cosine),
@@ -969,6 +995,7 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--behaviour-digest", help="32-case determinism fixture SHA-256 digest for runtime verification")
     sc.add_argument("--answer", help="Candidate answer to check against --state and --question")
     sc.add_argument("--kev-quant", choices=("auto", "w8", "w4", "bf16"), default="auto")
+    sc.add_argument("--prompt-first", action="store_true", help="Opt-in shared-prefix prompt-first ordering for Kev & GenRM RAGTruth (fs-xzgh)")
     sc.add_argument("--json", action="store_true")
     sc.set_defaults(func=_cmd_score)
 
@@ -1013,6 +1040,7 @@ def build_parser() -> argparse.ArgumentParser:
     bn.add_argument("--laya-dir", default=None)
     bn.add_argument("--kev-dir", default=None)
     bn.add_argument("--kev-quant", choices=("auto", "w8", "w4", "bf16"), default="auto")
+    bn.add_argument("--prompt-first", action="store_true", help="Opt-in shared-prefix prompt-first ordering for Kev benchmarks (fs-xzgh)")
     bn.set_defaults(func=_cmd_bench)
 
     cc = sub.add_parser("check-constraints", help="Deterministic CPU Precise-IF constraint verification & candidate ranking")
@@ -1029,6 +1057,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     fsr = sub.add_parser("route-fewshot", help="Few-shot prototype routing + multi-signal OOS gating + CROQ schema routing")
     fsr.add_argument("--train-file", type=Path, required=True, help="JSON file with labeled support embeddings {label, vector}")
+    fsr.add_argument("--dev-file", type=Path, default=None, help="Optional JSON/JSONL dev file ({label, vector, text?}) for temperature, OOS, and CROQ calibration")
     fsr.add_argument("--query-file", type=Path, required=True, help="JSON file with query embeddings (list of vectors or {id, vector, text})")
     fsr.add_argument("--alpha", type=float, default=0.10, help="CROQ conformal miscoverage level (default: 0.10)")
     fsr.set_defaults(func=_cmd_route_fewshot)

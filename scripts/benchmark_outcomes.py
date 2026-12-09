@@ -38,6 +38,7 @@ from fast_shared.bench import (
     DeviceMemoryGuard,
     EXIT_SKIP,
     FourBucketMemoryProbe,
+    GPU_LOCK_HELD_PATH_ENV,
     InsufficientUmaHeadroomError,
     SwapWindowInfo,
     check_system_quiescence,
@@ -334,33 +335,84 @@ def _hw_lock(
     min_free_mem_gib: float | None = None,
 ) -> Iterator[SwapWindowInfo | None]:
     eff_lock_path = str(lock_path) if lock_path is not None else _LOCK_PATH
-    inherited_same_lock = (
-        os.environ.get("M4_GPU_LOCK_HELD") == "1"
-        and (lock_path is None or os.path.realpath(eff_lock_path) == os.path.realpath(_LOCK_PATH))
-    )
-    if inherited_same_lock:
-        if min_free_mem_gib is not None and float(min_free_mem_gib) > 0.0:
-            check_uma_headroom(
-                float(min_free_mem_gib),
-                label="benchmark_outcomes",
-                lock_path=eff_lock_path,
-            )
-        yield None
-        return
+    resolved_eff = os.path.realpath(eff_lock_path)
     with locked_swap_window(
         eff_lock_path,
         label="benchmark_outcomes",
         min_free_mem_gib=min_free_mem_gib,
     ) as lock_info:
-        prev = os.environ.get("M4_GPU_LOCK_HELD")
+        prev_m4 = os.environ.get("M4_GPU_LOCK_HELD")
+        prev_path = os.environ.get(GPU_LOCK_HELD_PATH_ENV)
         os.environ["M4_GPU_LOCK_HELD"] = "1"
+        os.environ[GPU_LOCK_HELD_PATH_ENV] = resolved_eff
         try:
             yield lock_info
         finally:
-            if prev is None:
+            if prev_m4 is None:
                 os.environ.pop("M4_GPU_LOCK_HELD", None)
             else:
-                os.environ["M4_GPU_LOCK_HELD"] = prev
+                os.environ["M4_GPU_LOCK_HELD"] = prev_m4
+            if prev_path is None:
+                os.environ.pop(GPU_LOCK_HELD_PATH_ENV, None)
+            else:
+                os.environ[GPU_LOCK_HELD_PATH_ENV] = prev_path
+
+
+class _DeterministicWordTokenizer:
+    """Lossless BPE-aligned token approximator for identical cross-LLM Cat-6 long-context prompts."""
+
+    _tok_re = re.compile(r"\s*[A-Za-z]+|\s*\d|\s*[^\sA-Za-z0-9]+|\s+")
+
+    def __init__(self) -> None:
+        self._s2i: dict[str, int] = {}
+        self._i2s: list[str] = []
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        del add_special_tokens
+        ids: list[int] = []
+        for tok in self._tok_re.findall(text):
+            idx = self._s2i.get(tok)
+            if idx is None:
+                idx = len(self._i2s)
+                self._s2i[tok] = idx
+                self._i2s.append(tok)
+            ids.append(idx)
+        return ids
+
+    def decode(self, ids: Sequence[int]) -> str:
+        return "".join(self._i2s[i] for i in ids if 0 <= int(i) < len(self._i2s))
+
+
+def _encode_multivector_via_ctx(
+    doc_ids: Sequence[str],
+    doc_texts: Sequence[str],
+    enc_ctx: Callable[[list[list[str]]], list[np.ndarray]],
+    *,
+    window_tokens: int,
+    embed_dim: int = 1024,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Encode long documents into `(flat_window_vecs, doc_offsets)` via a contextual chunk adapter."""
+    chunk_chars = max(256, int(window_tokens) * 4)
+    doc_groups: list[list[str]] = []
+    for did, text in zip(doc_ids, doc_texts):
+        if text and text.strip():
+            spans = chunk_document_char_spans(did, text, chunk_chars=chunk_chars, overlap_chars=0)
+            doc_groups.append([ch.text for ch in spans] if spans else [text])
+        else:
+            doc_groups.append([""])
+    ctx_mats = enc_ctx(doc_groups)
+    offsets = [0]
+    mats_out: list[np.ndarray] = []
+    for mat in ctx_mats:
+        arr = np.asarray(mat, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        if arr.shape[0] == 0:
+            arr = np.zeros((1, embed_dim), dtype=np.float32)
+        mats_out.append(arr)
+        offsets.append(offsets[-1] + int(arr.shape[0]))
+    flat_wins = np.vstack(mats_out) if mats_out else np.zeros((0, embed_dim), dtype=np.float32)
+    return flat_wins, np.asarray(offsets, dtype=np.int32)
 
 
 def _genrm_best_of_k_order_averaged(eng: Any, items: Sequence[Mapping[str, Any]], shifts: Sequence[int]) -> list[list[float]]:
@@ -1124,9 +1176,19 @@ def _run_cat1_worker(
             else []
         )
         run_longembed_gauntlet = bool(gauntlet_le_subsets)
+        longembed_doc_pooling: str | None = None
         if (tier == "tier2" and pkg_name in ("fast-pplx", "public-pplx") and not smoke) or run_longembed_gauntlet:
             le_cfg = lock["datasets"]["longembed"]["tier2"]
             doc_pooling = str(getattr(extra, "pplx_doc_pooling", "single") or "single")
+            use_multivector = (
+                doc_pooling != "single"
+                and (
+                    pkg_name == "fast-pplx"
+                    or (pkg_name == "public-pplx" and _enc_ctx is not None)
+                )
+            )
+            eff_doc_pooling = doc_pooling if use_multivector else "single"
+            longembed_doc_pooling = eff_doc_pooling
             le_subsets = list(gauntlet_le_subsets) if run_longembed_gauntlet else list(le_cfg["subsets"])
             for le_sub in le_subsets:
                 ctx_lens = (
@@ -1152,21 +1214,32 @@ def _run_cat1_worker(
                     skipped_unjudged_by_sub[f"longembed_{le_sub}"] = unjudged_le
                 d_ids = sorted(le_pack["corpus"].keys())
                 q_vecs = _enc_q([le_pack["queries"][qid] for qid in q_ids])
-                if pkg_name == "fast-pplx" and doc_pooling != "single":
+                if use_multivector:
                     from fast_shared.outcome_eval.retrieval import check_embedding_validity, dcg_at_k
                     from fast_shared.retrieval_index import score_document_windows
 
                     win_toks = 1024 if doc_pooling == "maxsim_1024" else 512
                     agg_mode = "top2_mean" if doc_pooling == "top2_512" else "maxsim"
-                    flat_wins, doc_offsets = eng.encode_documents_multivector(
-                        [le_pack["corpus"][did] for did in d_ids],
-                        window_tokens=win_toks,
-                        context_tokens=2048,
-                        repeat_header_tokens=128,
-                        mode=eff_mode,
-                        output_dtype="float32",
-                        normalize=True,
-                    )
+                    doc_texts_le = [le_pack["corpus"][did] for did in d_ids]
+                    if pkg_name == "fast-pplx":
+                        flat_wins, doc_offsets = eng.encode_documents_multivector(
+                            doc_texts_le,
+                            window_tokens=win_toks,
+                            context_tokens=2048,
+                            repeat_header_tokens=128,
+                            mode=eff_mode,
+                            output_dtype="float32",
+                            normalize=True,
+                        )
+                    else:
+                        assert _enc_ctx is not None
+                        flat_wins, doc_offsets = _encode_multivector_via_ctx(
+                            d_ids,
+                            doc_texts_le,
+                            _enc_ctx,
+                            window_tokens=win_toks,
+                            embed_dim=int(np.asarray(q_vecs).shape[1]) if len(q_vecs) else 1024,
+                        )
                     _mx_sync()
                     win_sims = np.asarray(q_vecs, dtype=np.float64) @ np.asarray(flat_wins, dtype=np.float64).T
                     doc_sims = score_document_windows(win_sims, doc_offsets, agg=agg_mode)
@@ -1213,7 +1286,7 @@ def _run_cat1_worker(
                 le_entry: dict[str, Any] = {
                     **coverage,
                     "n_docs": r_le["n_docs"],
-                    "doc_pooling": doc_pooling if pkg_name == "fast-pplx" else "single",
+                    "doc_pooling": eff_doc_pooling,
                     "ndcg@10": round(float(r_le["ndcg@10"]), 6),
                     "mrr@10": round(float(r_le["mrr@10"]), 6),
                     "recall@10": round(float(r_le["recall@10"]), 6),
@@ -1392,6 +1465,8 @@ def _run_cat1_worker(
             "device_guard_tripped": guard_tripped,
             "repeat_loop_count": 0,
         }
+        if longembed_doc_pooling is not None:
+            diag["pplx_doc_pooling"] = longembed_doc_pooling
         _merge_daemon_telemetry(mem4, diag, daemon_telem, fallback_peak_gb=daemon_pk)
         if subsets or lb_pack["subsets"]:
             bench_name = f"NanoBEIR-en({len(subsets)})+LegalBench-RAG({','.join(lb_pack['subsets'])})"
@@ -3181,6 +3256,7 @@ def _run_llm_worker(
             texts: list[str] = []
             reasons: list[str] = []
             tot_comp = 0
+            tot_prompt = 0
             for idx, pr in enumerate(prompts):
                 msgs = []
                 if system_prompt:
@@ -3208,8 +3284,14 @@ def _run_llm_worker(
                 ch = payload["choices"][0]
                 texts.append(str(ch["message"].get("content") or ""))
                 reasons.append(str(ch.get("finish_reason") or "stop"))
-                tot_comp += int(payload.get("usage", {}).get("completion_tokens", 0))
-            return texts, reasons, [[] for _ in texts], {"completion_tokens": tot_comp, "mask_fallbacks": 0}
+                usage = payload.get("usage") or {}
+                tot_comp += int(usage.get("completion_tokens", 0))
+                tot_prompt += int(usage.get("prompt_tokens", 0))
+            return texts, reasons, [[] for _ in texts], {
+                "completion_tokens": tot_comp,
+                "prompt_tokens": tot_prompt,
+                "mask_fallbacks": 0,
+            }
 
         safe_grammars = None
         if per_doc_schemas is not None:
@@ -3639,30 +3721,6 @@ def _run_llm_worker(
                 sys.path.insert(0, _q4_src)
             from fast_qwen4.rung2_eval import materialize_qwen4_case, score_qwen4_gdn_suite
 
-            class _DeterministicWordTokenizer:
-                """Lossless whitespace-preserving token approximator for identical cross-LLM prompts."""
-
-                _tok_re = re.compile(r"\S+|\s+")
-
-                def __init__(self) -> None:
-                    self._s2i: dict[str, int] = {}
-                    self._i2s: list[str] = []
-
-                def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
-                    del add_special_tokens
-                    ids: list[int] = []
-                    for tok in self._tok_re.findall(text):
-                        idx = self._s2i.get(tok)
-                        if idx is None:
-                            idx = len(self._i2s)
-                            self._s2i[tok] = idx
-                            self._i2s.append(tok)
-                        ids.append(idx)
-                    return ids
-
-                def decode(self, ids: Sequence[int]) -> str:
-                    return "".join(self._i2s[i] for i in ids if 0 <= int(i) < len(self._i2s))
-
             r2_manifest_p = (
                 Path(extra.qwen4_manifest).expanduser().resolve()
                 if getattr(extra, "qwen4_manifest", None)
@@ -3684,8 +3742,11 @@ def _run_llm_worker(
                     t_lc0 = time.perf_counter()
                     lc_outputs: list[str] = []
                     lc_fr: list[str] = []
+                    lc_prompt_tokens: list[int] = []
+                    lc_prompt_tokens_by_case: dict[str, int] = {}
+                    lc_prompt_tokens_source = "engine"
                     tot_lc_comp = 0
-                    for mc in mat_cases:
+                    for idx_mc, mc in enumerate(mat_cases):
                         m_tok = int(mc.get("max_tokens") or (96 if mc.get("task") == "mqar" else 32))
                         txs, frs, _, st_lc = _generate_batch(
                             [str(mc["prompt"])],
@@ -3697,6 +3758,14 @@ def _run_llm_worker(
                         lc_outputs.append(txs[0] if txs else "")
                         lc_fr.append(frs[0] if frs else "stop")
                         tot_lc_comp += int(st_lc.get("completion_tokens", 0))
+                        measured_pt = int(st_lc.get("prompt_tokens", 0) or 0)
+                        if measured_pt <= 0:
+                            lc_prompt_tokens_source = "deterministic_tokenizer"
+                            measured_pt = int(
+                                mc.get("actual_input_tokens") or len(det_tok.encode(str(mc["prompt"])))
+                            )
+                        lc_prompt_tokens.append(measured_pt)
+                        lc_prompt_tokens_by_case[str(mc.get("id") or f"case_{idx_mc}")] = measured_pt
                         _mx_clear_cache()
                     _mx_sync()
                     wall6 = time.perf_counter() - t_lc0
@@ -3715,6 +3784,11 @@ def _run_llm_worker(
                         "completion_tokens": tot_lc_comp,
                         "completion_tokens_per_sec": round(tot_lc_comp / max(wall6, 1e-6), 2),
                         "context_lengths": sorted({int(c.get("target_context_tokens") or 0) for c in mat_cases}),
+                        "actual_prompt_tokens": lc_prompt_tokens,
+                        "actual_prompt_tokens_by_case": lc_prompt_tokens_by_case,
+                        "actual_prompt_tokens_min": min(lc_prompt_tokens) if lc_prompt_tokens else 0,
+                        "actual_prompt_tokens_max": max(lc_prompt_tokens) if lc_prompt_tokens else 0,
+                        "actual_prompt_tokens_source": lc_prompt_tokens_source,
                         "memory_guard_tripped": guard_tripped,
                         **model_settings,
                     }
@@ -5989,6 +6063,8 @@ def _spawn_isolated_worker(
 
     env = dict(os.environ)
     env["M4_GPU_LOCK_HELD"] = "1"
+    eff_lock_arg = getattr(args, "lock_path", None) or _LOCK_PATH
+    env[GPU_LOCK_HELD_PATH_ENV] = os.path.realpath(str(eff_lock_arg))
     py_paths = [
         str(_REPO_ROOT / "scripts"),
         str(_REPO_ROOT / "packages" / "fast-shared" / "src"),
@@ -6475,6 +6551,26 @@ _DEFAULT_COARSE_MAX_TOKENS: dict[str, int] = {
 }
 
 
+def _record_doc_pooling(rec: Mapping[str, Any]) -> str | None:
+    """Return effective LongEmbed doc-pooling mode recorded on ``rec``, or ``None`` if absent."""
+    diag = rec.get("diagnostics") or {}
+    if isinstance(diag, Mapping):
+        dp = diag.get("pplx_doc_pooling") or diag.get("doc_pooling")
+        if dp is not None and str(dp).strip():
+            return str(dp).strip()
+    subs = rec.get("sub_benchmarks") or {}
+    if isinstance(subs, Mapping):
+        found: set[str] = set()
+        for k, v in subs.items():
+            if str(k).startswith("longembed_") and isinstance(v, Mapping) and v.get("doc_pooling"):
+                found.add(str(v["doc_pooling"]).strip())
+        if len(found) == 1:
+            return next(iter(found))
+        if len(found) > 1:
+            return ",".join(sorted(found))
+    return None
+
+
 def compute_public_comparisons(
     results: Sequence[Mapping[str, Any]], *, lossless_tolerance: float = DEFAULT_LOSSLESS_TOLERANCE,
 ) -> list[dict[str, Any]]:
@@ -6525,8 +6621,11 @@ def compute_public_comparisons(
         ]
         pub_cands = [r for r in ok_rows if r.get("package") == pub_pkg]
         for fr in fast_cands:
+            f_pool = _record_doc_pooling(fr)
             for pr in pub_cands:
                 if any(fr.get(key) != pr.get(key) for key in ("category", "benchmark", "n_items")):
+                    continue
+                if f_pool != _record_doc_pooling(pr):
                     continue
                 f_eot = float(fr.get("effective_outcome_per_sec", 0.0))
                 p_eot = float(pr.get("effective_outcome_per_sec", 0.0))
@@ -6562,6 +6661,8 @@ def compute_public_comparisons(
                     "stock_eot": round(p_eot, 3),
                     "eot_speedup_vs_stock": round(f_eot / max(p_eot, 1e-6), 3),
                 }
+                if f_pool is not None:
+                    row["doc_pooling"] = f_pool
                 if fr.get("category") == 5:
                     f_rates = _extract_cat5_rates(fr)
                     p_rates = _extract_cat5_rates(pr)

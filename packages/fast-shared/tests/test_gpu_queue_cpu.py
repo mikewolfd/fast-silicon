@@ -218,3 +218,397 @@ def test_cli_run_and_status_cpu(tmp_path: Path) -> None:
     parsed = json.loads(stat.stdout)
     assert parsed["running"] == []
     assert parsed["queued_sjf"] == []
+
+
+def test_nested_gpu_queue_run_to_locked_swap_window_m4_and_m5_with_telemetry_and_exclusion_cpu(
+    tmp_path: Path,
+) -> None:
+    """BUG-1: fast-gpu-queue run -> nested locked_swap_window never self-deadlocks on M4 or M5 locks,
+    preserves live swap_delta_mib + UMA headroom checks, and still rejects concurrent non-inheriting processes."""
+    import fast_shared.bench as bench_mod
+    import fast_shared.gpu_queue as gq_mod
+
+    m4_lock = tmp_path / "m4_gpu_validation.lock"
+    m5_lock = tmp_path / "m5_gpu_validation.lock"
+    qroot = tmp_path / "nested_queue"
+
+    child_code = """
+import fcntl, json, os, sys, time
+from pathlib import Path
+import fast_shared.bench as bench_mod
+from fast_shared.gpu_queue import gpu_queue_lock
+
+lock_path = sys.argv[1]
+m4_default_path = sys.argv[2]
+ready_file = Path(sys.argv[3])
+go_file = Path(sys.argv[4])
+out_file = Path(sys.argv[5])
+
+bench_mod._DEFAULT_M4_LOCK_PATH = m4_default_path
+
+# Deterministic swap delta inside nested locked_swap_window (+37.5 MiB live, +52.25 MiB final)
+swap_seq = [1000.0, 1037.5, 1052.25]
+bench_mod.read_host_swap_used_mib = lambda: swap_seq.pop(0) if swap_seq else 1052.25
+
+# Verify UMA headroom guard STILL executes when lock is inherited!
+headroom_rejected = False
+try:
+    with bench_mod.locked_swap_window(
+        lock_path,
+        label="headroom_fail",
+        min_free_mem_gib=16.0,
+        free_mem_reader=lambda: 4.5,
+    ):
+        pass
+except bench_mod.InsufficientUmaHeadroomError:
+    headroom_rejected = True
+
+# Verify nested re-entrant gpu_queue_lock succeeds without blocking!
+with gpu_queue_lock(est_sec=5.0, label="reentrant", lock_path=lock_path) as inner_tk:
+    reentrant_state = inner_tk.state
+
+with bench_mod.locked_swap_window(
+    lock_path,
+    label="nested_child",
+    min_free_mem_gib=4.0,
+    free_mem_reader=lambda: 12.25,
+) as info:
+    time.sleep(0.02)
+    live_snap = info.snapshot()
+    ready_file.write_text("READY", encoding="utf-8")
+    deadline = time.monotonic() + 10.0
+    while not go_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+# After inner locked_swap_window exits, parent's lock must STILL be held until fast-gpu-queue run exits!
+out_file.write_text(
+    json.dumps(
+        {
+            "held_env": os.environ.get("FAST_SILICON_GPU_LOCK_HELD_PATH"),
+            "m4_env": os.environ.get("M4_GPU_LOCK_HELD"),
+            "headroom_rejected": headroom_rejected,
+            "reentrant_state": reentrant_state,
+            "live_snap": live_snap,
+            "final_info": dict(info),
+        }
+    ),
+    encoding="utf-8",
+)
+"""
+
+    wrapper_code = """
+import sys
+import fast_shared.gpu_queue as gq
+gq.DEFAULT_LOCK_PATH = sys.argv[1]
+raise SystemExit(gq.main(sys.argv[2:]))
+"""
+
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("FAST_SILICON_GPU_LOCK_HELD_PATH", "M4_GPU_LOCK_HELD")
+    }
+
+    for tag, lock_path, expect_m4_env in (
+        ("m4", m4_lock, "1"),
+        ("m5", m5_lock, None),
+    ):
+        ready_f = tmp_path / f"{tag}.ready"
+        go_f = tmp_path / f"{tag}.go"
+        out_f = tmp_path / f"{tag}.out.json"
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                wrapper_code,
+                str(m4_lock),
+                "run",
+                "--est-sec",
+                "10",
+                "--label",
+                f"nested_{tag}",
+                "--lock-path",
+                str(lock_path),
+                "--queue-root",
+                str(qroot),
+                "--quiet",
+                "--",
+                sys.executable,
+                "-c",
+                child_code,
+                str(lock_path),
+                str(m4_lock),
+                str(ready_f),
+                str(go_f),
+                str(out_f),
+            ],
+            env=base_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while not ready_f.exists() and time.monotonic() < deadline:
+                assert proc.poll() is None, f"fast-gpu-queue exited early: {proc.communicate()}"
+                time.sleep(0.01)
+            assert ready_f.exists(), f"{tag}: child never entered nested locked_swap_window (self-deadlock?)"
+
+            # Concurrent non-inheriting process MUST be rejected while lock is held!
+            probe_fd = os.open(str(lock_path), os.O_RDWR)
+            try:
+                try:
+                    fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(probe_fd, fcntl.LOCK_UN)
+                    raise AssertionError(f"{tag}: concurrent flock succeeded while fast-gpu-queue held lock!")
+                except BlockingIOError:
+                    pass
+            finally:
+                os.close(probe_fd)
+
+            go_f.write_text("GO", encoding="utf-8")
+            out_s, err_s = proc.communicate(timeout=10)
+            assert proc.returncode == 0, f"{tag} failed: rc={proc.returncode} out={out_s} err={err_s}"
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+        res = json.loads(out_f.read_text(encoding="utf-8"))
+        assert res["held_env"] == os.path.realpath(str(lock_path))
+        assert res["m4_env"] == expect_m4_env
+        assert res["headroom_rejected"] is True
+        assert res["reentrant_state"] == "inherited"
+        assert res["live_snap"]["inherited"] is True
+        assert res["live_snap"]["swap_delta_mib"] == 37.5
+        assert res["live_snap"]["hold_s"] >= 0.01
+        assert res["final_info"]["inherited"] is True
+        assert res["final_info"]["finalized"] is True
+        assert res["final_info"]["swap_delta_mib"] == 52.25
+        assert res["final_info"]["min_free_mem_gib"] == 4.0
+        assert res["final_info"]["free_mem_gib_start"] == 12.25
+
+        # Lock is released after fast-gpu-queue run exits
+        probe_fd = os.open(str(lock_path), os.O_RDWR)
+        try:
+            fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(probe_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(probe_fd)
+
+    # Also verify cross-lock isolation: holding M4 env MUST NOT bypass M5 lock!
+    other_lock = tmp_path / "other_m5.lock"
+    saved_held = os.environ.get("FAST_SILICON_GPU_LOCK_HELD_PATH")
+    saved_m4 = os.environ.get("M4_GPU_LOCK_HELD")
+    saved_default = bench_mod._DEFAULT_M4_LOCK_PATH
+    try:
+        bench_mod._DEFAULT_M4_LOCK_PATH = str(m4_lock)
+        os.environ["FAST_SILICON_GPU_LOCK_HELD_PATH"] = os.path.realpath(str(m4_lock))
+        os.environ["M4_GPU_LOCK_HELD"] = "1"
+        assert bench_mod.is_gpu_lock_inherited(m4_lock) is True
+        assert bench_mod.is_gpu_lock_inherited(other_lock) is False
+        assert gq_mod._is_lock_inherited(other_lock) is False
+    finally:
+        bench_mod._DEFAULT_M4_LOCK_PATH = saved_default
+        if saved_held is None:
+            os.environ.pop("FAST_SILICON_GPU_LOCK_HELD_PATH", None)
+        else:
+            os.environ["FAST_SILICON_GPU_LOCK_HELD_PATH"] = saved_held
+        if saved_m4 is None:
+            os.environ.pop("M4_GPU_LOCK_HELD", None)
+        else:
+            os.environ["M4_GPU_LOCK_HELD"] = saved_m4
+
+
+def test_sigterm_waits_for_child_exit_before_releasing_gpu_lock_cpu(tmp_path: Path) -> None:
+    """BUG-1: SIGTERM forwarded by fast-gpu-queue run must keep gpu_fd locked until child exits."""
+    import signal
+
+    lock_path = tmp_path / "sigterm.lock"
+    qroot = tmp_path / "sigterm_queue"
+    ready_file = tmp_path / "child.ready"
+    done_file = tmp_path / "child.done"
+
+    graceful_child = """
+import os, signal, sys, time
+from pathlib import Path
+
+ready_f, done_f = Path(sys.argv[1]), Path(sys.argv[2])
+
+def _on_term(_signum, _frame):
+    time.sleep(0.35)  # Simulate Metal buffer teardown before exiting
+    done_f.write_text(str(os.getpid()), encoding="utf-8")
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, _on_term)
+ready_f.write_text(str(os.getpid()), encoding="utf-8")
+while True:
+    time.sleep(0.05)
+"""
+
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("FAST_SILICON_GPU_LOCK_HELD_PATH", "M4_GPU_LOCK_HELD")
+    }
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "fast_shared.gpu_queue",
+            "run",
+            "--est-sec",
+            "30",
+            "--label",
+            "sigterm_graceful",
+            "--lock-path",
+            str(lock_path),
+            "--queue-root",
+            str(qroot),
+            "--quiet",
+            "--",
+            sys.executable,
+            "-c",
+            graceful_child,
+            str(ready_file),
+            str(done_file),
+        ],
+        env=base_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not ready_file.exists() and time.monotonic() < deadline:
+            assert proc.poll() is None, f"fast-gpu-queue exited prematurely: {proc.communicate()}"
+            time.sleep(0.01)
+        assert ready_file.exists()
+        child_pid = int(ready_file.read_text(encoding="utf-8").strip())
+
+        t_sig = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+
+        # Poll non-blocking flock until acquired; lock MUST stay held until child completes cleanup!
+        saw_busy_after_sig = False
+        probe_fd = os.open(str(lock_path), os.O_RDWR)
+        try:
+            acq_deadline = time.monotonic() + 10.0
+            while time.monotonic() < acq_deadline:
+                try:
+                    fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    t_acq = time.monotonic()
+                    fcntl.flock(probe_fd, fcntl.LOCK_UN)
+                    break
+                except BlockingIOError:
+                    saw_busy_after_sig = True
+                    time.sleep(0.02)
+            else:
+                raise AssertionError("Timed out waiting for lock release after SIGTERM")
+        finally:
+            os.close(probe_fd)
+
+        assert saw_busy_after_sig, "Expected lock to remain held while child tore down after SIGTERM"
+        assert done_file.exists(), "GPU lock was released BEFORE child finished SIGTERM teardown!"
+        assert (t_acq - t_sig) >= 0.25, f"Lock released too early ({t_acq - t_sig:.3f}s < 0.25s)"
+
+        proc.wait(timeout=10.0)
+        assert proc.returncode == 128 + int(signal.SIGTERM)
+        # Child process must already be reaped / dead
+        try:
+            os.kill(child_pid, 0)
+            raise AssertionError(f"Child pid={child_pid} still alive after lock release")
+        except ProcessLookupError:
+            pass
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    running, queued = list_tickets(lock_path, queue_root=qroot)
+    assert running == [] and queued == []
+
+
+def test_sigterm_escalates_to_sigkill_for_stubborn_child_before_lock_release_cpu(tmp_path: Path) -> None:
+    """BUG-1: If child ignores SIGTERM past grace timeout, fast-gpu-queue kills and reaps it before unlocking."""
+    import signal
+
+    lock_path = tmp_path / "sigkill.lock"
+    qroot = tmp_path / "sigkill_queue"
+    ready_file = tmp_path / "stubborn.ready"
+
+    stubborn_child = """
+import os, signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path(sys.argv[1]).write_text(str(os.getpid()), encoding="utf-8")
+time.sleep(30.0)
+"""
+
+    short_grace_runner = """
+import sys
+import fast_shared.gpu_queue as gq
+gq._SIGNAL_WAIT_TIMEOUT_SEC = 0.25
+gq._SIGNAL_KILL_TIMEOUT_SEC = 5.0
+raise SystemExit(gq.main(sys.argv[1:]))
+"""
+
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("FAST_SILICON_GPU_LOCK_HELD_PATH", "M4_GPU_LOCK_HELD")
+    }
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            short_grace_runner,
+            "run",
+            "--est-sec",
+            "30",
+            "--label",
+            "sigterm_stubborn",
+            "--lock-path",
+            str(lock_path),
+            "--queue-root",
+            str(qroot),
+            "--quiet",
+            "--",
+            sys.executable,
+            "-c",
+            stubborn_child,
+            str(ready_file),
+        ],
+        env=base_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not ready_file.exists() and time.monotonic() < deadline:
+            assert proc.poll() is None, f"runner exited early: {proc.communicate()}"
+            time.sleep(0.01)
+        assert ready_file.exists()
+        child_pid = int(ready_file.read_text(encoding="utf-8").strip())
+
+        t_sig = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10.0)
+        elapsed = time.monotonic() - t_sig
+        assert proc.returncode == 128 + int(signal.SIGTERM)
+        assert elapsed >= 0.20, f"Exited before grace period ({elapsed:.3f}s)"
+
+        # Stubborn child MUST have been SIGKILL'd and reaped before exit/unlock
+        try:
+            os.kill(child_pid, 0)
+            raise AssertionError(f"Stubborn child pid={child_pid} survived SIGKILL escalation")
+        except ProcessLookupError:
+            pass
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    running, queued = list_tickets(lock_path, queue_root=qroot)
+    assert running == [] and queued == []

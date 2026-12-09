@@ -11,7 +11,14 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
-mx.set_default_device(mx.cpu)
+@pytest.fixture(autouse=True)
+def _force_cpu_device():
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        yield
+    finally:
+        mx.set_default_device(prev)
 
 from fast_gemma4.cli import build_parser as build_gemma4_parser
 from fast_gemma4.engine import FastGemma4Engine

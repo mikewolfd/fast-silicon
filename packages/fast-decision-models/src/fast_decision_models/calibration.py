@@ -1330,6 +1330,9 @@ class DecisionCascadeScorer:
         escalation_multiclass_profile: CalibrationProfile | None = None,
         tertiary_binary_profile: CalibrationProfile | None = None,
         tertiary_multiclass_profile: CalibrationProfile | None = None,
+        stage2_profile: CalibrationProfile | None = None,
+        escalation_stage2_profile: CalibrationProfile | None = None,
+        tertiary_stage2_profile: CalibrationProfile | None = None,
         confidence_threshold: float = 0.50,
         tertiary_threshold: float = 0.50,
         kev_batch_docs: int = 8,
@@ -1348,6 +1351,9 @@ class DecisionCascadeScorer:
         self.escalation_multiclass_profile = escalation_multiclass_profile
         self.tertiary_binary_profile = tertiary_binary_profile
         self.tertiary_multiclass_profile = tertiary_multiclass_profile
+        self.stage2_profile = stage2_profile
+        self.escalation_stage2_profile = escalation_stage2_profile
+        self.tertiary_stage2_profile = tertiary_stage2_profile
         self.confidence_threshold = float(confidence_threshold)
         self.tertiary_threshold = float(tertiary_threshold)
         self.kev_batch_docs = max(1, int(kev_batch_docs))
@@ -1363,6 +1369,41 @@ class DecisionCascadeScorer:
         if self._tertiary is None and self._tertiary_factory is not None:
             self._tertiary = self._tertiary_factory()
         return self._tertiary
+
+    @staticmethod
+    def _extract_qtype(qdef: Mapping[str, Any] | None) -> str | None:
+        if qdef is None:
+            return None
+        raw = qdef.get("type")
+        if raw is None:
+            return None
+        key = str(raw).strip()
+        return key or None
+
+    @staticmethod
+    def _backend_applied_type_temperature(backend: Any, qtype: str | None) -> bool:
+        """Return True when `backend` already applied `type_temperatures[qtype]` during scoring."""
+        if backend is None or qtype is None:
+            return False
+        type_temps = getattr(backend, "type_temperatures", None)
+        if not isinstance(type_temps, Mapping):
+            return False
+        return str(qtype).strip() in type_temps
+
+    @classmethod
+    def _apply_multiclass_profile(
+        cls,
+        probs: Any,
+        profile: CalibrationProfile | None,
+        *,
+        backend: Any,
+        qtype: str | None,
+    ) -> Any:
+        if profile is None:
+            return probs
+        if profile.method == "temperature" and cls._backend_applied_type_temperature(backend, qtype):
+            return probs
+        return profile.apply(probs, from_probs=True, qtype=qtype)
 
     @staticmethod
     def _extract_noul_prob(raw_entry: Any) -> float:
@@ -1547,6 +1588,7 @@ class DecisionCascadeScorer:
         tau: float | None = None,
         tertiary_tau: float | None = None,
         align_oos_probs: bool = True,
+        calibrate_stage2: bool = False,
         on_truncate: str = "ignore",
     ) -> dict[str, Any]:
         """Run Stage-1 on primary, calibrate, and escalate uncertain items (`< tau` -> Kev-0.8B -> `< tertiary_tau` -> Kev-4B)."""
@@ -1572,12 +1614,15 @@ class DecisionCascadeScorer:
             }
 
         np = _np()
+        s1_qtype = self._extract_qtype(stage1_qdef)
         s1_encs = [self.primary.encode_item(st, stage1_qdef, on_truncate=on_truncate) for st in states]
         s1_raw = check_probability_validity(self.primary.score_choice_batch(s1_encs))
-        if self.multiclass_profile is not None:
-            s1_cal = self.multiclass_profile.apply(s1_raw, from_probs=True)
-        else:
-            s1_cal = s1_raw
+        s1_cal = self._apply_multiclass_profile(
+            s1_raw,
+            self.multiclass_profile,
+            backend=self.primary,
+            qtype=s1_qtype,
+        )
 
         labels = self._resolve_stage1_labels(stage1_qdef, stage1_labels, s1_cal.shape[1])
         top1_vals = np.max(s1_cal, axis=1)
@@ -1621,9 +1666,21 @@ class DecisionCascadeScorer:
                 )
         if prim_s2_encs:
             p2_batch = self.primary.score_choice_batch(prim_s2_encs)
+            eff_prim_s2_prof = (
+                self.stage2_profile
+                if self.stage2_profile is not None
+                else (self.multiclass_profile if calibrate_stage2 else None)
+            )
             for idx, dom, p2 in zip(prim_s2_idxs, prim_s2_doms, p2_batch):
                 p2_valid = check_probability_validity(p2)
-                s2_final[idx] = (dom, [float(x) for x in p2_valid.tolist()])
+                s2_qtype = self._extract_qtype(stage2_qdefs[dom]) if stage2_qdefs is not None else None
+                p2_cal = self._apply_multiclass_profile(
+                    p2_valid,
+                    eff_prim_s2_prof,
+                    backend=self.primary,
+                    qtype=s2_qtype,
+                )
+                s2_final[idx] = (dom, [float(x) for x in p2_cal.tolist()])
 
         # Tier-2 lazy escalation (e.g. Kev-0.8B) for low-confidence primary items
         esc_kept_count = 0
@@ -1636,10 +1693,12 @@ class DecisionCascadeScorer:
                 batch_docs=self.kev_batch_docs,
             )
             esc_s1_mat = check_probability_validity([r[0][0] for r in esc_s1_raw])
-            if self.escalation_multiclass_profile is not None:
-                esc_s1_cal = self.escalation_multiclass_profile.apply(esc_s1_mat, from_probs=True)
-            else:
-                esc_s1_cal = esc_s1_mat
+            esc_s1_cal = self._apply_multiclass_profile(
+                esc_s1_mat,
+                self.escalation_multiclass_profile,
+                backend=esc_backend,
+                qtype=s1_qtype,
+            )
 
             esc_s2_idxs: list[int] = []
             esc_s2_doms: list[str] = []
@@ -1665,9 +1724,21 @@ class DecisionCascadeScorer:
                 esc_s2_raw = esc_backend.score_multi_states(
                     esc_s2_pairs, batch_docs=self.kev_batch_docs
                 )
+                eff_esc_s2_prof = (
+                    self.escalation_stage2_profile
+                    if self.escalation_stage2_profile is not None
+                    else (self.escalation_multiclass_profile if calibrate_stage2 else None)
+                )
                 for idx, dom, r2 in zip(esc_s2_idxs, esc_s2_doms, esc_s2_raw):
                     p2_valid = check_probability_validity(r2[0][0])
-                    s2_final[idx] = (dom, [float(x) for x in p2_valid.tolist()])
+                    s2_qtype = self._extract_qtype(stage2_qdefs[dom]) if stage2_qdefs is not None else None
+                    p2_cal = self._apply_multiclass_profile(
+                        p2_valid,
+                        eff_esc_s2_prof,
+                        backend=esc_backend,
+                        qtype=s2_qtype,
+                    )
+                    s2_final[idx] = (dom, [float(x) for x in p2_cal.tolist()])
 
         # Tier-3 optional lazy escalation (e.g. Kev-4B) for items still uncertain after Tier 2
         if tert_idx:
@@ -1679,10 +1750,12 @@ class DecisionCascadeScorer:
                 batch_docs=self.tertiary_batch_docs,
             )
             tert_s1_mat = check_probability_validity([r[0][0] for r in tert_s1_raw])
-            if self.tertiary_multiclass_profile is not None:
-                tert_s1_cal = self.tertiary_multiclass_profile.apply(tert_s1_mat, from_probs=True)
-            else:
-                tert_s1_cal = tert_s1_mat
+            tert_s1_cal = self._apply_multiclass_profile(
+                tert_s1_mat,
+                self.tertiary_multiclass_profile,
+                backend=tert_backend,
+                qtype=s1_qtype,
+            )
 
             tert_s2_idxs: list[int] = []
             tert_s2_doms: list[str] = []
@@ -1703,9 +1776,21 @@ class DecisionCascadeScorer:
                 tert_s2_raw = tert_backend.score_multi_states(
                     tert_s2_pairs, batch_docs=self.tertiary_batch_docs
                 )
+                eff_tert_s2_prof = (
+                    self.tertiary_stage2_profile
+                    if self.tertiary_stage2_profile is not None
+                    else (self.tertiary_multiclass_profile if calibrate_stage2 else None)
+                )
                 for idx, dom, r2 in zip(tert_s2_idxs, tert_s2_doms, tert_s2_raw):
                     p2_valid = check_probability_validity(r2[0][0])
-                    s2_final[idx] = (dom, [float(x) for x in p2_valid.tolist()])
+                    s2_qtype = self._extract_qtype(stage2_qdefs[dom]) if stage2_qdefs is not None else None
+                    p2_cal = self._apply_multiclass_profile(
+                        p2_valid,
+                        eff_tert_s2_prof,
+                        backend=tert_backend,
+                        qtype=s2_qtype,
+                    )
+                    s2_final[idx] = (dom, [float(x) for x in p2_cal.tolist()])
 
         return {
             "stage1_probs": s1_final,

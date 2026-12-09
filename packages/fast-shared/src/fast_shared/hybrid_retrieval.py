@@ -1363,7 +1363,8 @@ class GenRMRerankFusion:
         *,
         scorer_factory: Callable[[], Any] | None = None,
         max_rerank: int = 12,
-        prior_weight: float = 0.35,
+        prior_weight: float | None = None,
+        choice_prior_weight: float = 0.10,
         deduplicate_labels: bool = False,
         attach_score: bool = True,
         attach_confidence: bool = True,
@@ -1400,7 +1401,15 @@ class GenRMRerankFusion:
             raise ValueError(
                 f"max_choice_cand_chars must be a non-negative integer, got {max_choice_cand_chars!r}"
             )
-        prior_w = _validate_finite_nonneg(prior_weight, "prior_weight")
+        choice_prior_w = _validate_finite_nonneg(choice_prior_weight, "choice_prior_weight")
+        if choice_prior_w > 1.0:
+            raise ValueError(f"choice_prior_weight must be in [0.0, 1.0], got {choice_prior_weight!r}")
+        raw_prior_w = (
+            choice_prior_w
+            if (prior_weight is None and genrm_mode == "choice")
+            else (0.35 if prior_weight is None else prior_weight)
+        )
+        prior_w = _validate_finite_nonneg(raw_prior_w, "prior_weight")
         if prior_w > 1.0:
             raise ValueError(f"prior_weight must be in [0.0, 1.0], got {prior_weight!r}")
         hi_thr = _validate_finite_nonneg(high_confidence_threshold, "high_confidence_threshold")
@@ -1426,6 +1435,7 @@ class GenRMRerankFusion:
 
         self.max_rerank: int = _validate_positive_int(max_rerank, "max_rerank")
         self.prior_weight: float = prior_w
+        self.choice_prior_weight: float = choice_prior_w
         self.deduplicate_labels: bool = bool(deduplicate_labels)
         self.attach_score: bool = bool(attach_score)
         self.attach_confidence: bool = bool(attach_confidence)
@@ -1601,6 +1611,27 @@ class GenRMRerankFusion:
             parts.append(f"After: {next_ctx}")
         return "\n".join(parts)
 
+    @staticmethod
+    def _choice_effective_confidence(
+        prob: float, *, n_candidates: int, none_prob: float | None
+    ) -> float:
+        """Map a (K+1)-way simplex choice probability onto pointwise-equivalent [0, 1] confidence.
+
+        Computes the 2-way odds-equivalent probability against the mean alternative on the
+        M-way simplex (exact identity at M=2, exact 0.50 at uniform 1/M) and caps by
+        ``prob / (prob + none_prob)`` when a None anchor is present.
+        """
+        p = float(min(1.0, max(0.0, prob)))
+        m_opts = max(2, int(n_candidates) + (1 if none_prob is not None else 0))
+        denom = 1.0 + float(m_opts - 2) * p
+        p_simplex = (float(m_opts - 1) * p) / denom if denom > 1e-12 else 0.0
+        if none_prob is not None:
+            np_val = float(min(1.0, max(0.0, none_prob)))
+            pair_sum = p + np_val
+            p_vs_none = (p / pair_sum) if pair_sum > 1e-12 else 0.0
+            return float(min(p_simplex, p_vs_none))
+        return float(p_simplex)
+
     def _finalize_scored_query(
         self,
         head: Sequence[dict[str, Any]],
@@ -1610,19 +1641,42 @@ class GenRMRerankFusion:
         eff_limit: int,
         none_prob: float | None = None,
         fwd_rev_agree: bool | None = None,
+        is_choice_simplex: bool | None = None,
     ) -> list[dict[str, Any]]:
         rerank_n = len(head)
+        use_choice_simplex = (
+            (self.genrm_mode == "choice" and rerank_n >= 2)
+            if is_choice_simplex is None
+            else bool(is_choice_simplex)
+        )
         w_g = 1.0 - self.prior_weight
+        choice_scale = 1.0
+        if use_choice_simplex:
+            max_prob = max((float(p) for p in probs), default=0.0)
+            choice_scale = max(max_prob, float(none_prob) if none_prob is not None else 0.0)
+
         scored_head: list[tuple[float, float, int, dict[str, Any]]] = []
         for pos, (card, prob) in enumerate(zip(head, probs, strict=True)):
             prior = 1.0 - (float(pos) / float(max(1, rerank_n)))
-            blended = w_g * prob + self.prior_weight * prior
+            score_for_blend = (
+                (prob / choice_scale if choice_scale > 1e-12 else 0.0)
+                if use_choice_simplex
+                else prob
+            )
+            blended = w_g * score_for_blend + self.prior_weight * prior
             if self.attach_score:
                 card["layaScore"] = prob
                 card["genrmScore"] = prob
             if self.attach_confidence:
-                card["rerankConfidence"] = prob
-                card["rerankDecision"] = self._classify_decision(prob)
+                conf = (
+                    self._choice_effective_confidence(
+                        prob, n_candidates=rerank_n, none_prob=none_prob
+                    )
+                    if use_choice_simplex
+                    else prob
+                )
+                card["rerankConfidence"] = conf
+                card["rerankDecision"] = self._classify_decision(conf)
                 if none_prob is not None:
                     card["genrmNoneProb"] = float(none_prob)
                 if fwd_rev_agree is not None:
@@ -1745,6 +1799,7 @@ class GenRMRerankFusion:
                                 eff_limit=eff_limit,
                                 none_prob=res.none_prob,
                                 fwd_rev_agree=res.fwd_rev_top1_agree,
+                                is_choice_simplex=True,
                             )
 
                     if singleton_indices:
@@ -1757,7 +1812,7 @@ class GenRMRerankFusion:
                         for qi, prob in zip(singleton_indices, s_probs, strict=True):
                             head, tail, eff_limit, _full = prepared[qi]
                             outputs[qi] = self._finalize_scored_query(
-                                head, tail, [prob], eff_limit=eff_limit
+                                head, tail, [prob], eff_limit=eff_limit, is_choice_simplex=False
                             )
                 elif callable(scorer):
                     for qi in active_indices:
@@ -1932,13 +1987,25 @@ class HybridRetrievalPipeline:
         margin_threshold: float = 0.04,
         margin_gap_rank: int = 4,
         rerank_margin_threshold: float | None = None,
+        allow_hybrid_r1_agree_bypass: bool = True,
         neighbor_context_chars: int = 300,
         fusion_mode: FusionMode = "rrf",
         genrm_mode: GenRMMode = "pointwise",
         genrm_include_none: bool = True,
         genrm_two_order: bool = False,
         genrm_batch_size: int | None = None,
+        query_vector_space: str | None = None,
+        dense_use_metal: bool | None = None,
     ) -> None:
+        if not hasattr(dense_index, "num_docs") and hasattr(dense_index, "index") and hasattr(dense_index.index, "num_docs"):
+            dense_index = dense_index.index
+        if (
+            maxsim_index is not None
+            and not hasattr(maxsim_index, "num_docs")
+            and hasattr(maxsim_index, "index")
+            and hasattr(maxsim_index.index, "num_docs")
+        ):
+            maxsim_index = maxsim_index.index
         if bm25_index.num_docs != dense_index.num_docs:
             raise ValueError(
                 f"bm25_index.num_docs ({bm25_index.num_docs}) != dense_index.num_docs ({dense_index.num_docs})"
@@ -2010,6 +2077,9 @@ class HybridRetrievalPipeline:
         self.rerank_margin_threshold: float | None = (
             float(rerank_margin_threshold) if rerank_margin_threshold is not None else None
         )
+        self.allow_hybrid_r1_agree_bypass: bool = bool(allow_hybrid_r1_agree_bypass)
+        self.query_vector_space: str | None = query_vector_space
+        self.dense_use_metal: bool | None = dense_use_metal
         self.neighbor_context_chars: int = max(0, int(neighbor_context_chars))
         if genrm_mode not in VALID_GENRM_MODES:
             raise ValueError(
@@ -2051,7 +2121,11 @@ class HybridRetrievalPipeline:
         ):
             genrm_kwargs: dict[str, Any] = {
                 "max_rerank": min(self.rerank_top_k, 8) if self.genrm_mode == "choice" else self.rerank_top_k,
-                "prior_weight": self.rerank_prior_weight,
+                "prior_weight": (
+                    min(self.rerank_prior_weight, 0.10)
+                    if self.genrm_mode == "choice"
+                    else self.rerank_prior_weight
+                ),
                 "deduplicate_labels": False,
                 "attach_score": True,
                 "attach_confidence": True,
@@ -2141,12 +2215,15 @@ class HybridRetrievalPipeline:
         margin_threshold: float = 0.04,
         margin_gap_rank: int = 4,
         rerank_margin_threshold: float | None = None,
+        allow_hybrid_r1_agree_bypass: bool = True,
         neighbor_context_chars: int = 300,
         fusion_mode: FusionMode = "rrf",
         genrm_mode: GenRMMode = "pointwise",
         genrm_include_none: bool = True,
         genrm_two_order: bool = False,
         genrm_batch_size: int | None = None,
+        query_vector_space: str | None = None,
+        dense_use_metal: bool | None = None,
     ) -> HybridRetrievalPipeline:
         """Build dense ``CompactRetrievalIndex`` + ``BM25Index`` + optional MaxSim & Laya/GenRM reranker."""
         if isinstance(vectors, CompactRetrievalIndex):
@@ -2241,12 +2318,15 @@ class HybridRetrievalPipeline:
             margin_threshold=margin_threshold,
             margin_gap_rank=margin_gap_rank,
             rerank_margin_threshold=rerank_margin_threshold,
+            allow_hybrid_r1_agree_bypass=allow_hybrid_r1_agree_bypass,
             neighbor_context_chars=neighbor_context_chars,
             fusion_mode=fusion_mode,
             genrm_mode=genrm_mode,
             genrm_include_none=genrm_include_none,
             genrm_two_order=genrm_two_order,
             genrm_batch_size=genrm_batch_size,
+            query_vector_space=query_vector_space,
+            dense_use_metal=dense_use_metal,
         )
 
     def _effective_maxsim_index(self) -> Any:
@@ -2259,32 +2339,70 @@ class HybridRetrievalPipeline:
         *,
         k: int,
         rerank_top_r: int,
-        agg: WindowAgg,
-        hybrid_alpha: float,
+        agg: WindowAgg | None,
+        hybrid_alpha: float | None,
+        query_vector_space: str | None = None,
+        use_metal: bool | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Dispatch search across CompactRetrievalIndex, CompressedVPackIndex, and IVFPQ4DIndex/IVFMaxSimIndex."""
-        search_fn = idx_obj.search
-        if _fn_accepts_kwarg(search_fn, "k"):
-            kw: dict[str, Any] = {"k": k}
-            if _fn_accepts_kwarg(search_fn, "rerank_top_r"):
-                kw["rerank_top_r"] = rerank_top_r
-            if _fn_accepts_kwarg(search_fn, "agg"):
-                kw["agg"] = agg
-            if _fn_accepts_kwarg(search_fn, "hybrid_alpha"):
-                kw["hybrid_alpha"] = hybrid_alpha
-            return search_fn(q_arr, **kw)
-        # Pure-CPU IVFPQ4DIndex / IVFMaxSimIndex (`vpack_ivf.py`) returns FAISS-order (scores_f32, ids_i64)
-        kw_ivf: dict[str, Any] = {"top_k": k}
-        if _fn_accepts_kwarg(search_fn, "rerank_k"):
-            kw_ivf["rerank_k"] = max(int(k), int(rerank_top_r))
-        scores_f32, ids_i64 = search_fn(q_arr, **kw_ivf)
-        if np.ndim(ids_i64) == 1:
-            ids_i64 = np.asarray(ids_i64, dtype=np.int32)[None, :]
-            scores_f32 = np.asarray(scores_f32, dtype=np.float32)[None, :]
-        else:
-            ids_i64 = np.asarray(ids_i64, dtype=np.int32)
-            scores_f32 = np.asarray(scores_f32, dtype=np.float32)
-        return ids_i64, scores_f32
+        search_fn = getattr(idx_obj, "search", None)
+        if not callable(search_fn):
+            inner = getattr(idx_obj, "index", None)
+            if inner is not None and callable(getattr(inner, "search_dense", None)):
+                idx_obj = inner
+            search_dense_fn = getattr(idx_obj, "search_dense", None)
+            if not callable(search_dense_fn):
+                raise TypeError(
+                    f"Vector index of type {type(idx_obj).__name__!r} has neither .search() nor .search_dense()"
+                )
+            kw_dense: dict[str, Any] = {"k": k}
+            if _fn_accepts_kwarg(search_dense_fn, "rerank_top_r"):
+                kw_dense["rerank_top_r"] = rerank_top_r
+            if query_vector_space is not None and _fn_accepts_kwarg(search_dense_fn, "query_vector_space"):
+                kw_dense["query_vector_space"] = query_vector_space
+            if use_metal is not None and _fn_accepts_kwarg(search_dense_fn, "use_metal"):
+                kw_dense["use_metal"] = use_metal
+            ids_i32, scores_f32 = search_dense_fn(q_arr, **kw_dense)
+            if np.ndim(ids_i32) == 1:
+                ids_i32 = np.asarray(ids_i32, dtype=np.int32)[None, :]
+                scores_f32 = np.asarray(scores_f32, dtype=np.float32)[None, :]
+            else:
+                ids_i32 = np.asarray(ids_i32, dtype=np.int32)
+                scores_f32 = np.asarray(scores_f32, dtype=np.float32)
+            return ids_i32, scores_f32
+
+        is_ivf_search = _fn_accepts_kwarg(search_fn, "top_k") and not _fn_accepts_kwarg(search_fn, "k")
+        if is_ivf_search:
+            # Pure-CPU IVFPQ4DIndex / IVFMaxSimIndex (`vpack_ivf.py`) returns FAISS-order (scores_f32, ids_i64)
+            kw_ivf: dict[str, Any] = {"top_k": k}
+            if _fn_accepts_kwarg(search_fn, "rerank_k"):
+                kw_ivf["rerank_k"] = max(int(k), int(rerank_top_r))
+            if query_vector_space is not None and _fn_accepts_kwarg(search_fn, "query_vector_space"):
+                kw_ivf["query_vector_space"] = query_vector_space
+            scores_f32, ids_i64 = search_fn(q_arr, **kw_ivf)
+            if np.ndim(ids_i64) == 1:
+                ids_i64 = np.asarray(ids_i64, dtype=np.int32)[None, :]
+                scores_f32 = np.asarray(scores_f32, dtype=np.float32)[None, :]
+            else:
+                ids_i64 = np.asarray(ids_i64, dtype=np.int32)
+                scores_f32 = np.asarray(scores_f32, dtype=np.float32)
+            return ids_i64, scores_f32
+
+        sig_fn = (
+            search_fn
+            if _fn_accepts_kwarg(search_fn, "k")
+            else getattr(type(idx_obj), "search", search_fn)
+        )
+        kw: dict[str, Any] = {"k": k}
+        if _fn_accepts_kwarg(sig_fn, "rerank_top_r"):
+            kw["rerank_top_r"] = rerank_top_r
+        if _fn_accepts_kwarg(sig_fn, "agg"):
+            kw["agg"] = agg
+        if _fn_accepts_kwarg(sig_fn, "hybrid_alpha"):
+            kw["hybrid_alpha"] = hybrid_alpha
+        if query_vector_space is not None and _fn_accepts_kwarg(sig_fn, "query_vector_space"):
+            kw["query_vector_space"] = query_vector_space
+        return search_fn(q_arr, **kw)
 
     def _resolve_mode(
         self, mode: RetrievalMode
@@ -2389,7 +2507,19 @@ class HybridRetrievalPipeline:
         max_tail_sc = max((base_score_map[di] for di in tail_pool), default=0.0)
         head_offset = max_tail_sc + 1.0
         is_genrm = isinstance(reranker, GenRMRerankFusion)
+        is_genrm_choice = is_genrm and getattr(reranker, "genrm_mode", "pointwise") == "choice"
         has_any_scored = any(card.get("layaScore") is not None for card in reranked_cards)
+        choice_scale = 1.0
+        if is_genrm_choice:
+            max_choice_p = max(
+                (float(card["layaScore"]) for card in reranked_cards if card.get("layaScore") is not None),
+                default=0.0,
+            )
+            max_none_p = max(
+                (float(card["genrmNoneProb"]) for card in reranked_cards if card.get("genrmNoneProb") is not None),
+                default=0.0,
+            )
+            choice_scale = max(max_choice_p, max_none_p)
         s1_vals = [float(sc) for _, sc in pool_scores[:eff_rr_k]]
         s1_min = min(s1_vals, default=0.0)
         s1_span = max(1e-6, max(s1_vals, default=0.0) - s1_min)
@@ -2410,7 +2540,12 @@ class HybridRetrievalPipeline:
                     prior = (base_score_map[di] - s1_min) / s1_span
                 else:
                     prior = 1.0 - (float(orig_pos) / float(max(1, m)))
-                blended = w_laya * laya_sc + w_prior * prior
+                score_term = (
+                    (laya_sc / choice_scale if choice_scale > 1e-12 else 0.0)
+                    if is_genrm_choice
+                    else laya_sc
+                )
+                blended = w_laya * score_term + w_prior * prior
                 mono_sc = head_offset + blended
             elif is_genrm and has_any_scored:
                 mono_sc = base_score_map[di]
@@ -2520,8 +2655,10 @@ class HybridRetrievalPipeline:
         hybrid_alpha: float | None,
         collect_details: bool,
         fusion_mode: FusionMode | None = None,
+        query_vector_space: str | None = None,
     ) -> tuple[np.ndarray, np.ndarray, list[list[HybridSearchHit]]]:
         eff_fusion_mode = self._resolve_fusion_mode(fusion_mode)
+        eff_q_vs = self.query_vector_space if query_vector_space is None else query_vector_space
         q_n = len(q_list)
         out_idx = np.full((q_n, eff_k), -1, dtype=np.int32)
         out_sc = np.full((q_n, eff_k), -1e30, dtype=np.float32)
@@ -2564,6 +2701,8 @@ class HybridRetrievalPipeline:
                 rerank_top_r=self.dense_rerank_top_r,
                 agg=eff_agg,
                 hybrid_alpha=eff_alpha,
+                query_vector_space=eff_q_vs,
+                use_metal=self.dense_use_metal,
             )
             if collect_details:
                 for qi in range(q_n):
@@ -2596,6 +2735,8 @@ class HybridRetrievalPipeline:
                     rerank_top_r=self.dense_rerank_top_r,
                     agg=ms_agg,
                     hybrid_alpha=eff_alpha,
+                    query_vector_space=eff_q_vs,
+                    use_metal=self.dense_use_metal,
                 )
             else:
                 probe_k = min(self.num_docs, max(eff_k, self.margin_gap_rank + 1))
@@ -2606,6 +2747,8 @@ class HybridRetrievalPipeline:
                     rerank_top_r=self.dense_rerank_top_r,
                     agg=eff_agg,
                     hybrid_alpha=eff_alpha,
+                    query_vector_space=eff_q_vs,
+                    use_metal=self.dense_use_metal,
                 )
                 esc_mask, _ = compute_margin_escalation_mask(
                     d_sc, margin_threshold=self.margin_threshold, margin_gap_rank=self.margin_gap_rank
@@ -2626,6 +2769,8 @@ class HybridRetrievalPipeline:
                         rerank_top_r=self.dense_rerank_top_r,
                         agg=ms_agg,
                         hybrid_alpha=eff_alpha,
+                        query_vector_space=eff_q_vs,
+                        use_metal=self.dense_use_metal,
                     )
                     m_idx[esc_rows] = em_i
                     m_sc[esc_rows] = em_s
@@ -2705,6 +2850,8 @@ class HybridRetrievalPipeline:
                     rerank_top_r=max(self.dense_rerank_top_r, eff_d_k),
                     agg=eff_agg,
                     hybrid_alpha=eff_alpha,
+                    query_vector_space=eff_q_vs,
+                    use_metal=self.dense_use_metal,
                 )
                 if self.rerank_margin_threshold is None:
                     esc_mask = np.ones((q_n,), dtype=bool)
@@ -2730,6 +2877,8 @@ class HybridRetrievalPipeline:
                     rerank_top_r=max(self.dense_rerank_top_r, eff_d_k),
                     agg=ms_agg,
                     hybrid_alpha=eff_alpha,
+                    query_vector_space=eff_q_vs,
+                    use_metal=self.dense_use_metal,
                 )
                 if eff_mode == "maxsim_rerank" and self.rerank_margin_threshold is None:
                     esc_mask = np.ones((q_n,), dtype=bool)
@@ -2829,10 +2978,18 @@ class HybridRetrievalPipeline:
                         details[qi] = r_hits
             return out_idx, out_sc, details
 
-        eff_d_k = min(
-            self.num_docs,
-            max(base_pool, _validate_positive_int(self.dense_top_k if dense_top_k is None else dense_top_k, "dense_top_k")),
+        need_hybrid_margin = (
+            reranker is not None
+            and self.rerank_margin_threshold is not None
+            and self.allow_hybrid_r1_agree_bypass
         )
+        req_d_k = max(
+            base_pool,
+            _validate_positive_int(self.dense_top_k if dense_top_k is None else dense_top_k, "dense_top_k"),
+        )
+        if need_hybrid_margin:
+            req_d_k = max(req_d_k, self.margin_gap_rank + 1)
+        eff_d_k = min(self.num_docs, req_d_k)
         eff_b_k = min(
             self.num_docs,
             max(base_pool, _validate_positive_int(self.bm25_top_k if bm25_top_k is None else bm25_top_k, "bm25_top_k")),
@@ -2845,6 +3002,8 @@ class HybridRetrievalPipeline:
             rerank_top_r=max(self.dense_rerank_top_r, eff_d_k),
             agg=eff_agg,
             hybrid_alpha=eff_alpha,
+            query_vector_space=eff_q_vs,
+            use_metal=self.dense_use_metal,
         )
         b_idx, b_sc = self.bm25_index.search(
             q_list,
@@ -2855,9 +3014,10 @@ class HybridRetrievalPipeline:
         )
 
         # Pareto margin + Dense/BM25 rank-1 consensus rerank bypass (fs-83k9):
-        # Strictly no-op when self.rerank_margin_threshold is None.
+        # Strictly no-op when self.rerank_margin_threshold is None or opt-out is disabled.
         hybrid_esc_mask: np.ndarray | None = None
-        if reranker is not None and self.rerank_margin_threshold is not None:
+        if need_hybrid_margin:
+            assert self.rerank_margin_threshold is not None
             hybrid_esc_mask, _ = compute_margin_escalation_mask(
                 d_sc,
                 margin_threshold=float(self.rerank_margin_threshold),
@@ -2945,7 +3105,7 @@ class HybridRetrievalPipeline:
                         )
                 continue
 
-            if hybrid_esc_mask is not None and not bool(hybrid_esc_mask[qi]):
+            if self.allow_hybrid_r1_agree_bypass and hybrid_esc_mask is not None and not bool(hybrid_esc_mask[qi]):
                 valid_d_cnt = int(
                     np.sum((d_row_ids >= 0) & np.isfinite(d_row_sc) & (d_row_sc > -1e20))
                 )
@@ -3107,6 +3267,7 @@ class HybridRetrievalPipeline:
         agg: WindowAgg | None = None,
         hybrid_alpha: float | None = None,
         fusion_mode: FusionMode | None = None,
+        query_vector_space: str | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Search and return ``(top_indices, top_scores)`` of shape ``[Q, k]`` (``[k]`` for single string)."""
         eff_k = _validate_positive_int(k, "k")
@@ -3126,6 +3287,7 @@ class HybridRetrievalPipeline:
             hybrid_alpha=hybrid_alpha,
             collect_details=False,
             fusion_mode=eff_fusion_mode,
+            query_vector_space=query_vector_space,
         )
         return (out_idx[0], out_sc[0]) if was_single else (out_idx, out_sc)
 
@@ -3142,6 +3304,7 @@ class HybridRetrievalPipeline:
         agg: WindowAgg | None = None,
         hybrid_alpha: float | None = None,
         fusion_mode: FusionMode | None = None,
+        query_vector_space: str | None = None,
     ) -> list[HybridSearchHit] | list[list[HybridSearchHit]]:
         """Search and return rich :class:`HybridSearchHit` provenance records."""
         eff_k = _validate_positive_int(k, "k")
@@ -3161,6 +3324,7 @@ class HybridRetrievalPipeline:
             hybrid_alpha=hybrid_alpha,
             collect_details=True,
             fusion_mode=eff_fusion_mode,
+            query_vector_space=query_vector_space,
         )
         return details[0] if was_single else details
 

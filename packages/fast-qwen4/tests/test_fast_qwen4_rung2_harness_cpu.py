@@ -239,7 +239,7 @@ def test_benchmark_outcomes_fast_qwen4_cat4_registration_flags_and_worker(
 
     assert "fast-qwen4" in out._SPEC_BY_NAME
     assert out._outcome_llm_batch("fast-qwen4", 4, 48.0, None) == 8
-    assert out._outcome_llm_batch("fast-qwen4", 4, 24.0, None) == 8
+    assert out._outcome_llm_batch("fast-qwen4", 4, 24.0, None) == 1
     assert out._outcome_llm_batch("fast-qwen4", 4, 48.0, 4) == 4
 
     # Included in `--packages all` at >= 24 GB and gated at 16 GB.

@@ -1,0 +1,17 @@
+{
+  "challenge_module": "E8UnconditionalSpec",
+  "solution_module": "E8UnconditionalCert",
+  "theorem_names": [
+    "E8Unconditional.e8_alcove_coercivity_unconditional_mu15000",
+    "E8Unconditional.e8_alcove_strict_pd_unconditional_mu15000",
+    "E8Unconditional.e8_bloch_hessian_spd_unconditional_mu15000",
+    "E8Unconditional.e8_bloch_hessian_spd_outside_e8_mu15000"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

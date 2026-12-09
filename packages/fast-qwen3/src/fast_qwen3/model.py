@@ -51,6 +51,7 @@ from .gdn_kernels import (
     quantize_gdn_state_blk32,
     quantize_gdn_state_ef4,
     resolve_gdn_state_mode,
+    resolve_replay_ssm_policy,
 )
 from .kernels import (
     RMSNormGated,
@@ -1382,13 +1383,16 @@ def compact_hybrid_cache(
             if entry.conv_state is not None:
                 entry.conv_state = mx.take(entry.conv_state, idx_mx, axis=0)
                 to_eval.append(entry.conv_state)
-            packed = entry._raw_rec_snapshot()
+            packed = entry._raw_rec_base()
             if isinstance(packed, tuple):
                 entry._store_rec_output(tuple(mx.take(a, idx_mx, axis=0) for a in packed))
                 to_eval.extend(a for a in (entry.rec_codes, entry.rec_scales, entry.rec_ef) if a is not None)
             elif entry._rec_state is not None:
                 entry._rec_state = mx.take(entry._rec_state, idx_mx, axis=0)
                 to_eval.append(entry._rec_state)
+            if entry._replay_ring is not None and entry._replay_ring.has_pending:
+                entry._replay_ring.compact_slots(kept)
+                to_eval.extend(entry._replay_ring.arrays())
         elif isinstance(entry, GrowingKVCache):
             if entry.keys is not None:
                 entry.keys = mx.take(entry.keys, idx_mx, axis=0)
@@ -2651,11 +2655,18 @@ class FastQwen3Model(nn.Module):
         kv_sketch_n_sinks: int = 16,
         kv_sketch_n_local: int = 128,
         kv_bf16_window: bool | None = None,
+        verify_strategy: str = "exact_replay",
+        replay_window: int | None = None,
     ) -> list[DeltaSlotCache | GrowingKVCache]:
         resolved_gdn = resolve_gdn_state_mode(
             gdn_state_mode,
             batch_size=int(batch_size),
             head_k_dim=int(self.cfg.linear_key_head_dim),
+        )
+        _, eff_replay_w = resolve_replay_ssm_policy(
+            b_slots=int(batch_size),
+            has_rollback=(str(verify_strategy) == "tree_wy_replay"),
+            window_size=replay_window,
         )
         eff_sketch_k = kv_sketch_k if int(batch_size) == 1 else None
         sketch_profile = self._kv_sketch_rope_profile() if eff_sketch_k is not None else ROPE_QWEN35_D256
@@ -2665,7 +2676,11 @@ class FastQwen3Model(nn.Module):
             else (bool(kv_bf16_window) and eff_sketch_k is None)
         )
         return [
-            DeltaSlotCache(state_mode=gdn_layer_state_mode(resolved_gdn, layer_idx))
+            DeltaSlotCache(
+                state_mode=gdn_layer_state_mode(resolved_gdn, layer_idx),
+                verify_strategy=verify_strategy,
+                replay_window=eff_replay_w,
+            )
             if layer.is_linear
             else GrowingKVCache(
                 step=kv_step,

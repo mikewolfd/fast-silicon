@@ -50,6 +50,12 @@ __all__ = [
     "MAX_DEFAULT_PROUD_DIM",
     "MolDisagreementClampedAdapter",
     "NullspaceProjectedLoRAAdapter",
+    "OodEarlyAbortGuard",
+    "OodForgettingAbortError",
+    "OodGuardDecision",
+    "ProudAdapterPayload",
+    "ProudAdapterRuntime",
+    "ProudClampedBypassModule",
     "ProudShrinkageMode",
     "StationaryProudClampedAdapter",
     "TABLE_S24_MAX_ERR",
@@ -60,8 +66,10 @@ __all__ = [
     "compute_oas_shrinkage_fp64",
     "compute_proud_basis_fp64",
     "evaluate_subspace_whitened_capture_fp64",
+    "load_proud_adapter_npz",
     "project_lora_a_nullspace_np",
     "project_lora_grad_nullspace_mx",
+    "save_proud_adapter_npz",
 ]
 
 
@@ -650,10 +658,107 @@ def _build_mlx_adapter_classes() -> dict[str, Any]:
         def isometric_reg_sq(self) -> Any:
             return mx.sum(self.B * self.B)
 
+    class ProudClampedBypassModule(nn.Module):
+        """Zero-mutation clamped PROUD residual bypass wrapper around linear/quantized/MLP modules.
+
+        Computes:
+            y_base = base(x, *args, **kwargs)
+            delta = (x_f32 @ P_fixed) @ B^T          (or x_f32 @ delta_w^T when only dense delta exists)
+            delta = apply_residual_norm_clamp(delta, y_base, max_ratio=norm_clamp_ratio)
+            return y_base + delta.astype(y_base.dtype)
+
+        Strictly preserves 0-ULP immutability on `base.weight`, `base.scales`, and `base.biases`
+        (no destructive dequantize -> add -> re-quantize RTN round-trip, and no in-place weight mutation).
+        """
+
+        def __init__(
+            self,
+            base: Any,
+            *,
+            p_fixed: Any | None = None,
+            b_weight: Any | None = None,
+            delta_weight: Any | None = None,
+            norm_clamp_ratio: float | None = DEFAULT_RESIDUAL_CLAMP_RATIO,
+        ) -> None:
+            super().__init__()
+            if norm_clamp_ratio is not None and float(norm_clamp_ratio) <= 0.0:
+                raise ValueError(f"norm_clamp_ratio must be > 0, got {norm_clamp_ratio}")
+            # Keep base module and frozen PROUD arrays in private tuples so MLX never mutates base state.
+            self._base_box: tuple[Any] = (base,)
+            if p_fixed is not None and b_weight is not None:
+                p_mx = (
+                    p_fixed
+                    if isinstance(p_fixed, mx.array) and p_fixed.dtype == mx.float32
+                    else mx.array(np.ascontiguousarray(p_fixed, dtype=np.float32), dtype=mx.float32)  # guard: allow-fp32
+                )
+                b_mx = (
+                    b_weight
+                    if isinstance(b_weight, mx.array) and b_weight.dtype == mx.float32
+                    else mx.array(np.ascontiguousarray(b_weight, dtype=np.float32), dtype=mx.float32)  # guard: allow-fp32
+                )
+                self._factors: tuple[Any, ...] = (p_mx, b_mx)
+                self._delta_box: tuple[Any, ...] = ()
+            elif delta_weight is not None:
+                d_mx = (
+                    delta_weight
+                    if isinstance(delta_weight, mx.array) and delta_weight.dtype == mx.float32
+                    else mx.array(np.ascontiguousarray(delta_weight, dtype=np.float32), dtype=mx.float32)  # guard: allow-fp32
+                )
+                self._factors = ()
+                self._delta_box = (d_mx,)
+            else:
+                raise ValueError("ProudClampedBypassModule requires (p_fixed, b_weight) or delta_weight")
+            self.norm_clamp_ratio: float | None = None if norm_clamp_ratio is None else float(norm_clamp_ratio)
+
+        @property
+        def base(self) -> Any:
+            return self._base_box[0]
+
+        def _effective_delta_matrix(self) -> Any:
+            if self._delta_box:
+                return self._delta_box[0]
+            p_mx, b_mx = self._factors
+            return mx.matmul(b_mx, p_mx.T)
+
+        @property
+        def weight(self) -> Any:
+            """Read-only weight view without mutating `base.weight`.
+
+            For quantized modules (`nn.QuantizedLinear`), returns `base.weight` untouched (0-ULP).
+            For dense `nn.Linear`, returns a non-mutating computed view `(base.weight + delta)` for
+            backward compatibility with callers inspecting `.weight` while keeping `base.weight` immutable.
+            """
+            base = self._base_box[0]
+            w_base = getattr(base, "weight", None)
+            if w_base is None:
+                raise AttributeError(f"{type(base).__name__} has no attribute 'weight'")
+            if hasattr(base, "scales") and hasattr(base, "bits"):
+                return w_base
+            d_mx = self._effective_delta_matrix()
+            return (w_base.astype(mx.float32) + d_mx).astype(w_base.dtype)  # guard: allow-fp32
+
+        @property
+        def bias(self) -> Any:
+            return getattr(self._base_box[0], "bias", None)
+
+        def __call__(self, x: Any, *args: Any, **kwargs: Any) -> Any:
+            y_base = self._base_box[0](x, *args, **kwargs)
+            x_f32 = x.astype(mx.float32)  # guard: allow-fp32
+            if self._factors:
+                p_mx, b_mx = self._factors
+                z = mx.matmul(x_f32, mx.stop_gradient(p_mx))
+                delta = mx.matmul(z, mx.stop_gradient(b_mx).T)
+            else:
+                delta = mx.matmul(x_f32, mx.stop_gradient(self._delta_box[0]).T)
+            if self.norm_clamp_ratio is not None:
+                delta = apply_residual_norm_clamp(delta, y_base, max_ratio=self.norm_clamp_ratio)
+            return y_base + delta.astype(y_base.dtype)
+
     _MLX_CLASSES = {
         "StationaryProudClampedAdapter": StationaryProudClampedAdapter,
         "NullspaceProjectedLoRAAdapter": NullspaceProjectedLoRAAdapter,
         "MolDisagreementClampedAdapter": MolDisagreementClampedAdapter,
+        "ProudClampedBypassModule": ProudClampedBypassModule,
     }
     return _MLX_CLASSES
 
@@ -663,6 +768,7 @@ def __getattr__(name: str) -> Any:
         "StationaryProudClampedAdapter",
         "NullspaceProjectedLoRAAdapter",
         "MolDisagreementClampedAdapter",
+        "ProudClampedBypassModule",
     ):
         return _build_mlx_adapter_classes()[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -763,20 +869,19 @@ def load_proud_adapter_npz(path: str | Path) -> ProudAdapterPayload:
         )
 
 
-def _resolve_model_target(model: Any, target_key: str) -> tuple[Any, str | int] | None:
-    """Resolve dotted/dict path (e.g. `layers.0.o_proj` or `l0_o_proj`) to `(parent, attr_or_key)`."""
+def _resolve_model_target_single(root: Any, target_key: str) -> tuple[Any, str | int] | None:
     if target_key.startswith("l") and "_" in target_key:
         head, tail = target_key.split("_", 1)
-        if head[1:].isdigit() and hasattr(model, "layers"):
+        if head[1:].isdigit() and hasattr(root, "layers"):
             idx = int(head[1:])
-            layers = model.layers
+            layers = root.layers
             if 0 <= idx < len(layers):
                 layer = layers[idx]
                 if isinstance(layer, Mapping) and tail in layer:
                     return layer, tail
                 if hasattr(layer, tail):
                     return layer, tail
-    cur: Any = model
+    cur: Any = root
     parts = target_key.split(".")
     for p in parts[:-1]:
         if isinstance(cur, (list, tuple)) and p.isdigit():
@@ -798,13 +903,32 @@ def _resolve_model_target(model: Any, target_key: str) -> tuple[Any, str | int] 
     return None
 
 
+def _resolve_model_target(model: Any, target_key: str) -> tuple[Any, str | int] | None:
+    """Resolve dotted/dict path (e.g. `layers.0.o_proj`, `layers.34.mlp`, or `l0_o_proj`) to `(parent, attr_or_key)`."""
+    found = _resolve_model_target_single(model, target_key)
+    if found is not None:
+        return found
+    for attr_chain in (("model",), ("language_model", "model"), ("language_model",)):
+        sub: Any = model
+        for attr in attr_chain:
+            sub = getattr(sub, attr, None)
+            if sub is None:
+                break
+        if sub is not None and sub is not model:
+            found = _resolve_model_target_single(sub, target_key)
+            if found is not None:
+                return found
+    return None
+
+
 class ProudAdapterRuntime:
-    """Reversible batch-scoped `proud_basis.npz` hot-swap manager (0-ULP weight restoration on unmerge)."""
+    """Reversible batch-scoped `proud_basis.npz` clamped residual bypass manager (0-ULP base immutability)."""
 
     def __init__(self, model: Any, payload: ProudAdapterPayload) -> None:
         self._model = model
         self.payload = payload
-        self._saved: list[tuple[Any, str | int, Any]] = []
+        self._saved: list[tuple[Any, str | int, Any, bool]] = []
+        self._mlx_cache: dict[str, tuple[Any | None, Any | None, Any | None]] = {}
         self._is_merged: bool = False
 
     @property
@@ -815,75 +939,76 @@ class ProudAdapterRuntime:
     def adapter_id(self) -> str:
         return self.payload.adapter_id
 
+    def _get_mlx_factors(self, key: str, delta_np: np.ndarray) -> tuple[Any | None, Any | None, Any | None]:
+        cached = self._mlx_cache.get(key)
+        if cached is not None:
+            return cached
+        import mlx.core as mx  # noqa: PLC0415
+
+        p_np = self.payload.p_fixed.get(key)
+        b_np = self.payload.b_weights.get(key)
+        if p_np is not None and b_np is not None:
+            p_mx = mx.array(np.ascontiguousarray(p_np, dtype=np.float32), dtype=mx.float32)  # guard: allow-fp32
+            b_mx = mx.array(np.ascontiguousarray(b_np, dtype=np.float32), dtype=mx.float32)  # guard: allow-fp32
+            entry: tuple[Any | None, Any | None, Any | None] = (p_mx, b_mx, None)
+        else:
+            d_mx = mx.array(np.ascontiguousarray(delta_np, dtype=np.float32), dtype=mx.float32)  # guard: allow-fp32
+            entry = (None, None, d_mx)
+        self._mlx_cache[key] = entry
+        return entry
+
     def merge_for_batch(self) -> int:
-        """Apply exact FP32/native weight deltas to matching target modules; returns count merged."""
+        """Install zero-mutation clamped PROUD bypass wrappers on matching target modules; returns count wrapped."""
         if self._is_merged:
             return len(self._saved)
-        saved: list[tuple[Any, str | int, Any]] = []
+        saved: list[tuple[Any, str | int, Any, bool]] = []
+        bypass_cls: Any | None = None
         for key, delta_np in self.payload.deltas.items():
             loc = _resolve_model_target(self._model, key)
             if loc is None:
                 continue
             parent, slot = loc
-            mod = parent[slot] if isinstance(parent, Mapping) else getattr(parent, str(slot))
+            is_mapping_slot = isinstance(parent, dict) and slot in parent
+            mod = parent[slot] if is_mapping_slot else getattr(parent, str(slot))
             if isinstance(mod, np.ndarray):
                 orig = mod.copy()
                 updated = (mod.astype(np.float32) + delta_np).astype(mod.dtype)
-                if isinstance(parent, dict):
+                if is_mapping_slot:
                     parent[slot] = updated
                 else:
                     setattr(parent, str(slot), updated)
-                saved.append((parent, slot, orig))
-            elif hasattr(mod, "weight"):
+                saved.append((parent, slot, orig, is_mapping_slot))
+            elif (not callable(mod)) and hasattr(mod, "weight") and isinstance(mod.weight, np.ndarray):
                 w_orig = mod.weight
-                if isinstance(w_orig, np.ndarray):
-                    mod.weight = (w_orig.astype(np.float32) + delta_np).astype(w_orig.dtype)
-                    saved.append((mod, "weight", w_orig.copy()))
+                mod.weight = (w_orig.astype(np.float32) + delta_np).astype(w_orig.dtype)
+                saved.append((mod, "weight", w_orig.copy(), False))
+            elif callable(mod):
+                if bypass_cls is None:
+                    bypass_cls = _build_mlx_adapter_classes()["ProudClampedBypassModule"]
+                p_mx, b_mx, d_mx = self._get_mlx_factors(key, delta_np)
+                wrapper = bypass_cls(
+                    mod,
+                    p_fixed=p_mx,
+                    b_weight=b_mx,
+                    delta_weight=d_mx,
+                    norm_clamp_ratio=self.payload.norm_clamp_ratio,
+                )
+                if is_mapping_slot:
+                    parent[slot] = wrapper
                 else:
-                    import mlx.core as mx
-
-                    w_dtype = w_orig.dtype
-                    d_mx = mx.array(delta_np, dtype=mx.float32)  # guard: allow-fp32
-                    if hasattr(mod, "scales") and hasattr(mod, "bits"):
-                        # Dequantize -> add delta -> re-quantize only if quantized Linear
-                        w_f32 = mx.dequantize(
-                            w_orig,
-                            mod.scales,
-                            getattr(mod, "biases", None),
-                            group_size=int(getattr(mod, "group_size", 64)),
-                            bits=int(getattr(mod, "bits", 4)),
-                        ).astype(mx.float32)
-                        w_new = (w_f32 + d_mx).astype(mod.scales.dtype)
-                        qw, qs, qb = mx.quantize(
-                            w_new,
-                            group_size=int(getattr(mod, "group_size", 64)),
-                            bits=int(getattr(mod, "bits", 4)),
-                        )
-                        saved.append((mod, "__qstate__", (w_orig, mod.scales, getattr(mod, "biases", None))))
-                        mod.weight = qw
-                        mod.scales = qs
-                        if qb is not None:
-                            mod.biases = qb
-                    else:
-                        saved.append((mod, "weight", w_orig))
-                        mod.weight = (w_orig.astype(mx.float32) + d_mx).astype(w_dtype)
+                    setattr(parent, str(slot), wrapper)
+                saved.append((parent, slot, mod, is_mapping_slot))
         self._saved = saved
         self._is_merged = True
         return len(saved)
 
     def unmerge_after_batch(self) -> int:
-        """Restore exact 0-ULP original weights/tensors after a batch completes."""
+        """Unwrap bypass modules and restore exact 0-ULP original modules/tensors after a batch completes."""
         if not self._is_merged:
             return 0
         restored = 0
-        for parent, slot, orig in reversed(self._saved):
-            if slot == "__qstate__":
-                qw, qs, qb = orig
-                parent.weight = qw
-                parent.scales = qs
-                if qb is not None:
-                    parent.biases = qb
-            elif isinstance(parent, dict):
+        for parent, slot, orig, is_mapping_slot in reversed(self._saved):
+            if is_mapping_slot and isinstance(parent, dict):
                 parent[slot] = orig
             else:
                 setattr(parent, str(slot), orig)

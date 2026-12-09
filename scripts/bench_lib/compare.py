@@ -156,6 +156,26 @@ def compare_gauntlet_reports(
     return rows
 
 
+def _record_doc_pooling(rec: Mapping[str, Any]) -> str | None:
+    """Return effective LongEmbed doc-pooling mode recorded on ``rec``, or ``None`` if absent."""
+    diag = rec.get("diagnostics") or {}
+    if isinstance(diag, Mapping):
+        dp = diag.get("pplx_doc_pooling") or diag.get("doc_pooling")
+        if dp is not None and str(dp).strip():
+            return str(dp).strip()
+    subs = rec.get("sub_benchmarks") or {}
+    if isinstance(subs, Mapping):
+        found: set[str] = set()
+        for k, v in subs.items():
+            if str(k).startswith("longembed_") and isinstance(v, Mapping) and v.get("doc_pooling"):
+                found.add(str(v["doc_pooling"]).strip())
+        if len(found) == 1:
+            return next(iter(found))
+        if len(found) > 1:
+            return ",".join(sorted(found))
+    return None
+
+
 def compute_stock_mlx_comparisons(
     results: Sequence[Mapping[str, Any]],
     *,
@@ -177,10 +197,12 @@ def compute_stock_mlx_comparisons(
         stock_cands = [r for r in ok_rows if r.get("package") == stock_pkg]
         for fr in fast_cands:
             f_llg = _extract_llguidance(fr)
+            f_pool = _record_doc_pooling(fr)
             matching_stock = [
                 sr
                 for sr in stock_cands
                 if not any(fr.get(k) != sr.get(k) for k in ("category", "benchmark", "n_items"))
+                and _record_doc_pooling(sr) == f_pool
             ]
             # Prefer an exact llguidance match ONLY when stock actually has one; otherwise pair
             # cleanly (stock MLX Cat 4 baselines emit llguidance=False while fast-* emits True).
@@ -204,32 +226,33 @@ def compute_stock_mlx_comparisons(
                     host_mem_gb=host_mem_gb,
                 )
                 ev_d = ev.to_dict()
-                out.append(
-                    {
-                        "fast_package": fast_pkg,
-                        "fast_config": fr.get("config_label"),
-                        "stock_package": stock_pkg,
-                        "stock_config": sr.get("config_label"),
-                        "category": fr.get("category"),
-                        "benchmark": fr.get("benchmark"),
-                        "n_items": fr.get("n_items"),
-                        "fast_score": round(f_sc, 4),
-                        "stock_score": round(s_sc, 4),
-                        "delta_score": round(f_sc - s_sc, 4),
-                        "se_paired": ev_d.get("se_paired"),
-                        "fast_eot": round(f_eot, 3),
-                        "stock_eot": round(s_eot, 3),
-                        "eot_speedup_x": round(f_eot / max(s_eot, 1e-6), 3) if s_eot > 0 else None,
-                        "fast_wall_s": round(f_wall, 2),
-                        "stock_wall_s": round(s_wall, 2),
-                        "wall_speedup_x": round(s_wall / max(f_wall, 1e-6), 3) if (f_wall > 0 and s_wall > 0) else None,
-                        "fast_peak_gb": round(f_pk, 2) if f_pk is not None else None,
-                        "stock_peak_gb": round(s_pk, 2) if s_pk is not None else None,
-                        "quality_status": ev_d.get("quality_status"),
-                        "verdict": ev.verdict,
-                        "reasons": list(ev.reasons),
-                    }
-                )
+                row: dict[str, Any] = {
+                    "fast_package": fast_pkg,
+                    "fast_config": fr.get("config_label"),
+                    "stock_package": stock_pkg,
+                    "stock_config": sr.get("config_label"),
+                    "category": fr.get("category"),
+                    "benchmark": fr.get("benchmark"),
+                    "n_items": fr.get("n_items"),
+                    "fast_score": round(f_sc, 4),
+                    "stock_score": round(s_sc, 4),
+                    "delta_score": round(f_sc - s_sc, 4),
+                    "se_paired": ev_d.get("se_paired"),
+                    "fast_eot": round(f_eot, 3),
+                    "stock_eot": round(s_eot, 3),
+                    "eot_speedup_x": round(f_eot / max(s_eot, 1e-6), 3) if s_eot > 0 else None,
+                    "fast_wall_s": round(f_wall, 2),
+                    "stock_wall_s": round(s_wall, 2),
+                    "wall_speedup_x": round(s_wall / max(f_wall, 1e-6), 3) if (f_wall > 0 and s_wall > 0) else None,
+                    "fast_peak_gb": round(f_pk, 2) if f_pk is not None else None,
+                    "stock_peak_gb": round(s_pk, 2) if s_pk is not None else None,
+                    "quality_status": ev_d.get("quality_status"),
+                    "verdict": ev.verdict,
+                    "reasons": list(ev.reasons),
+                }
+                if f_pool is not None:
+                    row["doc_pooling"] = f_pool
+                out.append(row)
     return out
 
 

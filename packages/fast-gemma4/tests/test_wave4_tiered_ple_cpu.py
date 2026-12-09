@@ -23,6 +23,15 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _restore_mlx_device():
+    prev = mx.default_device()
+    try:
+        yield
+    finally:
+        mx.set_default_device(prev)
+
 from fast_gemma4.model import (
     FastGemma4Model,
     _SplitQuantizedEmbedding,

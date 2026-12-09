@@ -42,6 +42,24 @@ DEFAULT_LOCK_PATH = "/tmp/m4_gpu_validation.lock"
 DEFAULT_QUEUE_ROOT = "/tmp/fast_lab_gpu_queue"
 DEFAULT_AGING_RATE = 0.5
 DEFAULT_POLL_SEC = 0.25
+GPU_LOCK_HELD_PATH_ENV = "FAST_SILICON_GPU_LOCK_HELD_PATH"
+_M4_LOCK_HELD_ENV = "M4_GPU_LOCK_HELD"
+_SIGNAL_WAIT_TIMEOUT_SEC = 15.0
+_SIGNAL_KILL_TIMEOUT_SEC = 5.0
+
+
+def _is_lock_inherited(lock_path: str | Path) -> bool:
+    """Return True when an ancestor process already holds ``lock_path``."""
+    resolved = os.path.realpath(str(lock_path))
+    held_path = os.environ.get(GPU_LOCK_HELD_PATH_ENV, "").strip()
+    if held_path and os.path.realpath(held_path) == resolved:
+        return True
+    if (
+        os.environ.get(_M4_LOCK_HELD_ENV) == "1"
+        and resolved == os.path.realpath(DEFAULT_LOCK_PATH)
+    ):
+        return True
+    return False
 
 
 def _pid_alive(pid: int) -> bool:
@@ -284,6 +302,48 @@ def gpu_queue_lock(
     on ``lock_path``. Only the rank-0 live ticket attempts ``flock(LOCK_EX | LOCK_NB)``.
     """
     est = max(0.0, float(est_sec))
+    resolved_lock = os.path.realpath(str(lock_path))
+    is_m4_default = resolved_lock == os.path.realpath(DEFAULT_LOCK_PATH)
+    if _is_lock_inherited(lock_path):
+        now = time.time()
+        pid = os.getpid()
+        inherited_ticket = QueueTicket(
+            ticket_id=f"inherited_{pid}",
+            pid=pid,
+            est_sec=est,
+            enqueued_at=now,
+            priority=int(priority),
+            label=label or f"pid-{pid}",
+            cmd=cmd,
+            state="inherited",
+            started_at=now,
+            path=None,
+        )
+        if verbose:
+            print(
+                f"[gpu-queue] inherited {lock_path} label={inherited_ticket.label!r} (already held by ancestor)",
+                file=sys.stderr,
+                flush=True,
+            )
+        prev_held_path = os.environ.get(GPU_LOCK_HELD_PATH_ENV)
+        prev_m4_held = os.environ.get(_M4_LOCK_HELD_ENV)
+        os.environ[GPU_LOCK_HELD_PATH_ENV] = resolved_lock
+        if is_m4_default:
+            os.environ[_M4_LOCK_HELD_ENV] = "1"
+        try:
+            yield inherited_ticket
+        finally:
+            if prev_held_path is None:
+                os.environ.pop(GPU_LOCK_HELD_PATH_ENV, None)
+            else:
+                os.environ[GPU_LOCK_HELD_PATH_ENV] = prev_held_path
+            if is_m4_default:
+                if prev_m4_held is None:
+                    os.environ.pop(_M4_LOCK_HELD_ENV, None)
+                else:
+                    os.environ[_M4_LOCK_HELD_ENV] = prev_m4_held
+        return
+
     qdir = queue_dir_for_lock(lock_path, queue_root)
     qdir.mkdir(parents=True, exist_ok=True)
     Path(lock_path).parent.mkdir(parents=True, exist_ok=True)
@@ -380,7 +440,23 @@ def gpu_queue_lock(
                 logged_wait = True
             time.sleep(max(0.02, float(poll_sec)))
 
-        yield ticket
+        prev_held_path = os.environ.get(GPU_LOCK_HELD_PATH_ENV)
+        prev_m4_held = os.environ.get(_M4_LOCK_HELD_ENV)
+        os.environ[GPU_LOCK_HELD_PATH_ENV] = resolved_lock
+        if is_m4_default:
+            os.environ[_M4_LOCK_HELD_ENV] = "1"
+        try:
+            yield ticket
+        finally:
+            if prev_held_path is None:
+                os.environ.pop(GPU_LOCK_HELD_PATH_ENV, None)
+            else:
+                os.environ[GPU_LOCK_HELD_PATH_ENV] = prev_held_path
+            if is_m4_default:
+                if prev_m4_held is None:
+                    os.environ.pop(_M4_LOCK_HELD_ENV, None)
+                else:
+                    os.environ[_M4_LOCK_HELD_ENV] = prev_m4_held
     finally:
         # Remove our ticket BEFORE releasing gpu_fd so the next shortest waiter
         # immediately sees running==[] when waking up.
@@ -491,6 +567,14 @@ def format_status(
     return "\n".join(lines)
 
 
+class _TerminationSignal(BaseException):
+    """Internal control-flow exception raised by signal handlers so ``Popen.wait`` releases ``_waitpid_lock``."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = int(signum)
+
+
 def _run_subcommand(args: argparse.Namespace) -> int:
     cmd: list[str] = list(args.command)
     if cmd and cmd[0] == "--":
@@ -500,18 +584,14 @@ def _run_subcommand(args: argparse.Namespace) -> int:
         return 2
     cmd_str = shlex.join(cmd)
     label = args.label or Path(cmd[0]).name
-    child: subprocess.Popen[bytes] | None = None
 
-    def _forward_sig(signum: int, _frame: Any) -> None:
-        if child is not None and child.poll() is None:
-            try:
-                child.send_signal(signum)
-            except OSError:
-                pass
-        raise SystemExit(128 + signum)
+    def _on_sig(signum: int, _frame: Any) -> None:
+        raise _TerminationSignal(signum)
 
-    prev_int = signal.signal(signal.SIGINT, _forward_sig)
-    prev_term = signal.signal(signal.SIGTERM, _forward_sig)
+    prev_int = signal.signal(signal.SIGINT, _on_sig)
+    prev_term = signal.signal(signal.SIGTERM, _on_sig)
+    resolved_lock = os.path.realpath(str(args.lock_path))
+    is_m4_default = resolved_lock == os.path.realpath(DEFAULT_LOCK_PATH)
     try:
         with gpu_queue_lock(
             est_sec=args.est_sec,
@@ -524,8 +604,38 @@ def _run_subcommand(args: argparse.Namespace) -> int:
             poll_sec=args.poll_sec,
             verbose=not args.quiet,
         ):
-            child = subprocess.Popen(cmd)
-            return int(child.wait())
+            child: subprocess.Popen[bytes] | None = None
+            try:
+                child_env = dict(os.environ)
+                child_env[GPU_LOCK_HELD_PATH_ENV] = resolved_lock
+                if is_m4_default:
+                    child_env[_M4_LOCK_HELD_ENV] = "1"
+                child = subprocess.Popen(cmd, env=child_env)
+                return int(child.wait())
+            except _TerminationSignal as sig:
+                if child is not None and child.poll() is None:
+                    try:
+                        child.send_signal(sig.signum)
+                    except OSError:
+                        pass
+                    try:
+                        child.wait(timeout=_SIGNAL_WAIT_TIMEOUT_SEC)
+                    except (subprocess.TimeoutExpired, _TerminationSignal):
+                        try:
+                            child.kill()
+                        except OSError:
+                            pass
+                        signal.signal(signal.SIGINT, signal.SIG_IGN)
+                        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                        try:
+                            child.wait(timeout=_SIGNAL_KILL_TIMEOUT_SEC)
+                        except (subprocess.TimeoutExpired, OSError):
+                            pass
+                    except OSError:
+                        pass
+                raise SystemExit(128 + sig.signum)
+    except _TerminationSignal as sig:
+        raise SystemExit(128 + sig.signum)
     finally:
         signal.signal(signal.SIGINT, prev_int)
         signal.signal(signal.SIGTERM, prev_term)

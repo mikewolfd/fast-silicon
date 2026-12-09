@@ -2130,6 +2130,7 @@ class FastEmbeddingGemma2:
         include_rerank_fp16: bool = True,
         pq_iters: int = 12,
         l5_encoder: L5EncoderMode = "B2_4x2",
+        l5_compand_mode: Literal["none", "dg_55_75", "dg_65_75"] = "none",
         fallback_to_e8: bool = False,
         use_metal: bool | None = None,
         encode_mode: str | None = None,
@@ -2137,9 +2138,18 @@ class FastEmbeddingGemma2:
         vector_space: Emb2VectorSpace = "auto",
     ) -> Any:
         """Build a `.vpack v3` `CompressedVPackIndex` (defaults to lossless `emb2_q512_qr_v1` at 512d + `l5_r4`; `fs-pr2h`, `fs-8sy6`, `fs-rpto`)."""
-        from fast_shared.vpack_compressed import validate_v3_codec  # noqa: PLC0415
+        from fast_shared.vpack_compressed import (  # noqa: PLC0415
+            CompressedVPackIndex,
+            validate_l5_r4_compand_mode,
+            validate_v3_codec,
+        )
 
         validate_v3_codec(codec)
+        eff_l5_cm = validate_l5_r4_compand_mode(l5_compand_mode)
+        if codec != "l5_r4" and eff_l5_cm != "none":
+            raise ValueError(
+                f"l5_compand_mode={eff_l5_cm!r} is only valid for codec='l5_r4', got codec={codec!r}"
+            )
         if titles is not None and doc_titles is not None:
             raise ValueError("Pass at most one of `titles` or `doc_titles`")
         eff_titles = titles if titles is not None else doc_titles
@@ -2242,22 +2252,38 @@ class FastEmbeddingGemma2:
 
         n_docs = (len(eff_offsets) - 1) if eff_offsets is not None else int(vecs.shape[0])
         _normalize_and_validate_doc_metadata(n_docs, doc_ids=doc_ids, doc_titles=eff_titles)
-        idx = _build_compressed_index(
-            vecs,
-            codec=codec,
-            doc_offsets=(
-                list(eff_offsets)
-                if eff_offsets is not None and not isinstance(eff_offsets, np.ndarray)
-                else eff_offsets
-            ),
-            fwht_seed=fwht_seed,
-            include_rerank_fp16=include_rerank_fp16,
-            pq_iters=pq_iters,
-            l5_encoder=l5_encoder,
-            fallback_to_e8=fallback_to_e8,
-            use_metal=use_metal,
-            vector_space=abi_vs,
+        build_offsets = (
+            list(eff_offsets)
+            if eff_offsets is not None and not isinstance(eff_offsets, np.ndarray)
+            else eff_offsets
         )
+        if eff_l5_cm != "none":
+            idx = CompressedVPackIndex.build(
+                vecs,
+                codec=codec,
+                doc_offsets=build_offsets,
+                fwht_seed=fwht_seed,
+                include_rerank_fp16=include_rerank_fp16,
+                pq_iters=pq_iters,
+                l5_encoder=l5_encoder,
+                l5_compand_mode=eff_l5_cm,
+                fallback_to_e8=fallback_to_e8,
+                use_metal=use_metal,
+                vector_space=abi_vs,
+            )
+        else:
+            idx = _build_compressed_index(
+                vecs,
+                codec=codec,
+                doc_offsets=build_offsets,
+                fwht_seed=fwht_seed,
+                include_rerank_fp16=include_rerank_fp16,
+                pq_iters=pq_iters,
+                l5_encoder=l5_encoder,
+                fallback_to_e8=fallback_to_e8,
+                use_metal=use_metal,
+                vector_space=abi_vs,
+            )
         return _attach_compressed_metadata(idx, doc_ids=doc_ids, doc_titles=eff_titles)
 
     def search_compressed(
@@ -2451,18 +2477,35 @@ class FastEmbeddingGemma2:
         encode_mode: str | None = None,
         allow_ids: Any | None = None,
         allow_mask: np.ndarray | None = None,
+        query_vector_space: str | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Search a pure-CPU `IVFPQ4DIndex` / `IVFMaxSimIndex` preserving `QUERY_PREFIX` & `vector_space`."""
         idx_vs = validate_vector_space(getattr(index, "vector_space", None), dim=index.dim)
         was_single = isinstance(queries, str)
+        eff_q_vs: str | None
         if isinstance(queries, np.ndarray):
-            if idx_vs == EMB2_Q512_QR_VECTOR_SPACE and queries.ndim in (1, 2, 3) and int(queries.shape[-1]) == EMBED_DIM:
-                q_vecs = self.get_qr_subspace().project_768_to_512(queries)
-                eff_q_vs: str | None = EMB2_Q512_QR_VECTOR_SPACE
+            if idx_vs == EMB2_Q512_QR_VECTOR_SPACE:
+                if query_vector_space is None:
+                    if queries.ndim in (1, 2, 3) and int(queries.shape[-1]) == EMBED_DIM:
+                        q_vecs = self.get_qr_subspace().project_768_to_512(queries)
+                        eff_q_vs = EMB2_Q512_QR_VECTOR_SPACE
+                    else:
+                        # Untagged 512D (e.g., MRL-512D) or wrong dim: fail closed in index.search!
+                        q_vecs = queries
+                        eff_q_vs = None
+                else:
+                    q_vecs = queries
+                    eff_q_vs = query_vector_space
             else:
                 q_vecs = queries
-                eff_q_vs = idx_vs
+                eff_q_vs = query_vector_space
         else:
+            if query_vector_space is not None:
+                validate_vector_space_match(
+                    idx_vs,
+                    query_vector_space,
+                    context="FastEmbeddingGemma2.search_ivf",
+                )
             q_list = [queries] if was_single else list(queries)
             if idx_vs == EMB2_Q512_QR_VECTOR_SPACE:
                 q_768 = self.encode_texts(

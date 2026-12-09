@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import gc
 import json
@@ -563,6 +564,21 @@ class FastQwen3Engine:
 
     def __exit__(self, *_: Any) -> None:
         self.close()
+
+    @contextmanager
+    def _proud_batch_scope(
+        self,
+        *,
+        enable_thinking: bool = False,
+        use_proud_adapter: bool = True,
+    ) -> Iterator[int]:
+        """Activate reversible batch-scoped PROUD bypass strictly when non-thinking (`fs-bdfx`)."""
+        pr_rt = getattr(self, "proud_runtime", None)
+        if pr_rt is None or not bool(use_proud_adapter) or bool(enable_thinking):
+            yield 0
+            return
+        with pr_rt.batch_scope(enabled=True) as n_wrapped:
+            yield n_wrapped
 
     def _kv_sketch_kwargs(self, batch_size: int = 1) -> dict[str, Any]:
         if self.kv_sketch_k is None or int(batch_size) != 1:
@@ -2283,6 +2299,7 @@ class FastQwen3Engine:
         max_pad_ratio: float | None = 1.8,
         max_wave_tokens: int | None = None,
         rolling: bool | str = "auto",
+        use_proud_adapter: bool = True,
         **_ignored_kwargs: Any,
     ) -> GenerationBatchResult:
         """Generate structured or free-text completions over a batch of prompts with LCP hybrid caching."""
@@ -2362,7 +2379,10 @@ class FastQwen3Engine:
         if bound_answer_to_total:
             extra_stats["auto_answer_reserve"] = True
             extra_stats["thinking_budget"] = eff_budget
-        with self._lock:
+        with self._lock, self._proud_batch_scope(
+            enable_thinking=bool(eff_think or use_two_phase),
+            use_proud_adapter=bool(use_proud_adapter),
+        ):
             base_wave_bs = int(batch_size) if batch_size is not None else min(n_docs, self.default_max_b_slots)
             eff_wave_bs = self._memory_governor.adapt(
                 max(1, base_wave_bs),
@@ -3053,6 +3073,7 @@ class FastQwen3Engine:
         auto_answer_reserve: bool = True,
         reasoning_prefix_field: str | None = None,
         collect_telemetry: bool = False,
+        use_proud_adapter: bool = True,
         **extra_kwargs: Any,
     ) -> GenerationItem:
         if images:
@@ -3081,7 +3102,10 @@ class FastQwen3Engine:
                 system_prompt=system_prompt,
                 enable_thinking=(eff_budget > 0),
             )
-            with self._lock:
+            with self._lock, self._proud_batch_scope(
+                enable_thinking=bool(eff_think or eff_budget > 0),
+                use_proud_adapter=bool(use_proud_adapter),
+            ):
                 return self._decode_single(
                     prompt_ids,
                     prefix_snap=None,
@@ -3119,6 +3143,7 @@ class FastQwen3Engine:
             auto_answer_reserve=auto_answer_reserve,
             reasoning_prefix_field=reasoning_prefix_field,
             collect_telemetry=collect_telemetry,
+            use_proud_adapter=use_proud_adapter,
             **extra_kwargs,
         )
         return batch_res.items[0]

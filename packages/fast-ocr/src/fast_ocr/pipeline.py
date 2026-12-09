@@ -984,9 +984,10 @@ class AutoOCRPipeline:
         qwen4_model_dir: str | Path | None = None,
         qwen4_low_conf_threshold: float = 0.08,
         qwen4_mean_margin_threshold: float = 7.0,
-        qwen4_min_window_margin_threshold: float | None = 2.0,
+        qwen4_min_window_margin_threshold: float | None = DEFAULT_CONFIDENCE_ESCALATE_MIN_WINDOW_MARGIN,
         qwen4_word_disagree_threshold: float | None = None,
         qwen4_engine_factory: Any | None = None,
+        prompt_first: bool = False,
     ) -> None:
         if backend not in _VALID_BACKENDS:
             raise ValueError(f"Unsupported backend {backend!r}; expected one of {sorted(_VALID_BACKENDS)}")
@@ -1068,6 +1069,7 @@ class AutoOCRPipeline:
             else None
         )
         self._qwen4_engine_factory: Any | None = qwen4_engine_factory
+        self.prompt_first: bool = bool(prompt_first)
         self.last_qwen4_escalation_summary: dict[str, Any] | None = None
 
         self._vision: Any | None = vision_ocr
@@ -1162,6 +1164,7 @@ class AutoOCRPipeline:
                 "drop_white_patches": self.drop_white_patches,
                 "latin_only": self.latin_only,
                 "low_confidence_escape": self.low_confidence_escape,
+                "prompt_first": self.prompt_first,
             }
             if not has_var_kw:
                 if "model_path" not in params and "model_dir" in params:
@@ -1277,6 +1280,8 @@ class AutoOCRPipeline:
             "normalize_faded_scans": self.normalize_faded_scans,
             "continue_on_truncation": self.continue_on_truncation,
         }
+        if self.confidence_escalate_dpi is not None or self.escalate_qwen4:
+            candidates["collect_logprob_confidence"] = True
         if pre_analysis is not None:
             candidates["pre_analysis"] = pre_analysis
         if native_pdf_text:
@@ -1374,7 +1379,7 @@ class AutoOCRPipeline:
                 "normalize_faded_scans": self.normalize_faded_scans,
                 "continue_on_truncation": self.continue_on_truncation,
             }
-            if self.confidence_escalate_dpi is not None:
+            if self.confidence_escalate_dpi is not None or self.escalate_qwen4:
                 candidates["collect_logprob_confidence"] = True
             if batch_size is not None:
                 candidates["batch_size"] = int(batch_size)
@@ -1745,13 +1750,18 @@ class AutoOCRPipeline:
             return self._run_vision_image(source, page_index=page_index, output_format=fmt)
 
         if self.backend == "ovis":
-            return self._run_ovis_image(
+            res = self._run_ovis_image(
                 source,
                 page_index=page_index,
                 output_format=fmt,
                 table_mode=tmode,
                 pre_analysis=pre_analysis,
             )
+            return self._maybe_escalate_qwen4_pages(
+                [res],
+                [source],
+                vision_texts=([getattr(pre_analysis, "text", None)] if pre_analysis is not None else None),
+            )[0]
 
         eff_src, deskew_info = self._maybe_deskew_source(source) if pre_analysis is None else (source, None)
         eff_src, norm_info = self._maybe_normalize_faded_source(eff_src)
@@ -1782,8 +1792,12 @@ class AutoOCRPipeline:
                     table_mode=tmode,
                 )
                 if 0 in routed:
-                    return routed[0]
-            return self._run_ovis_image(
+                    return self._maybe_escalate_qwen4_pages(
+                        [routed[0]],
+                        [eff_src],
+                        vision_texts=[getattr(vision_res, "text", None)],
+                    )[0]
+            res = self._run_ovis_image(
                 eff_src,
                 page_index=page_index,
                 output_format=fmt,
@@ -1791,6 +1805,11 @@ class AutoOCRPipeline:
                 pre_analysis=vision_res,
                 deskew_override=False if (self.deskew != "off" and pre_analysis is None) else None,
             )
+            return self._maybe_escalate_qwen4_pages(
+                [res],
+                [eff_src],
+                vision_texts=[getattr(vision_res, "text", None)],
+            )[0]
         return vision_res
 
     def ocr_images(
@@ -2405,6 +2424,21 @@ class AutoOCRPipeline:
                         )
                     )
                 ocr_outs = self._attach_upscale_metadata(ocr_outs, base_dpi=int(dpi), upscale_dpis=upscale_dpis)
+                ocr_outs = self._maybe_escalate_low_confidence_pdf_pages(
+                    pdf_path,
+                    ocr_outs,
+                    base_dpi=int(dpi),
+                    output_format=output_format,
+                    table_mode=table_mode,
+                    batch_size=batch_size,
+                    max_pixels=max_pixels,
+                    native_pdf_texts=native_pdf_texts,
+                )
+                ocr_outs = self._maybe_escalate_qwen4_pages(
+                    ocr_outs,
+                    eff_imgs,
+                    vision_texts=[getattr(v, "text", None) for v in vis_results],
+                )
             else:
                 extra_ms = {}
                 ocr_outs = self.ocr_images(
@@ -2415,16 +2449,16 @@ class AutoOCRPipeline:
                     batch_size=batch_size,
                     native_pdf_texts=native_pdf_texts,
                 )
-            ocr_outs = self._maybe_escalate_low_confidence_pdf_pages(
-                pdf_path,
-                ocr_outs,
-                base_dpi=int(dpi),
-                output_format=output_format,
-                table_mode=table_mode,
-                batch_size=batch_size,
-                max_pixels=max_pixels,
-                native_pdf_texts=native_pdf_texts,
-            )
+                ocr_outs = self._maybe_escalate_low_confidence_pdf_pages(
+                    pdf_path,
+                    ocr_outs,
+                    base_dpi=int(dpi),
+                    output_format=output_format,
+                    table_mode=table_mode,
+                    batch_size=batch_size,
+                    max_pixels=max_pixels,
+                    native_pdf_texts=native_pdf_texts,
+                )
             return [
                 self._fold_pdf_overhead(r, preprocess_extra_ms=per_page_ren + extra_ms.get(int(r.page_index), 0.0))
                 for r in ocr_outs
@@ -2517,6 +2551,11 @@ class AutoOCRPipeline:
                 batch_size=bs,
                 max_pixels=max_pixels,
                 native_pdf_texts=native_pdf_texts,
+            )
+            chunk_outs = self._maybe_escalate_qwen4_pages(
+                chunk_outs,
+                hi_imgs,
+                vision_texts=[getattr(v, "text", None) for v in esc_vis],
             )
             for res in chunk_outs:
                 by_page[res.page_index] = self._fold_pdf_overhead(
@@ -3426,6 +3465,7 @@ def ocr_parquet(
     drop_white_patches: bool | None = None,
     latin_only: bool | None = None,
     low_confidence_escape: bool | None = None,
+    prompt_first: bool = False,
     memory_limit_gb: float | None = None,
     cache_limit_gb: float | None = None,
     skip_errors: bool = False,
@@ -3467,6 +3507,7 @@ def ocr_parquet(
         drop_white_patches=drop_white_patches,
         latin_only=latin_only,
         low_confidence_escape=low_confidence_escape,
+        prompt_first=prompt_first,
         memory_limit_gb=memory_limit_gb,
         cache_limit_gb=cache_limit_gb,
     ) as pipe:

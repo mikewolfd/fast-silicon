@@ -106,12 +106,15 @@ _DEFAULT_CAPABILITY_SUITES: tuple[str, ...] = (
 _PACKAGE_DEFAULT_EXTRA_FLAGS: dict[str, dict[str, str]] = {
     "standard": {
         "fast-pplx": "--pplx-doc-pooling maxsim_1024",
+        "public-pplx": "--pplx-doc-pooling maxsim_1024",
     },
     "text-2m": {
         "fast-pplx": "--pplx-doc-pooling maxsim_1024",
+        "public-pplx": "--pplx-doc-pooling maxsim_1024",
     },
     "medium-2m": {
         "fast-pplx": "--pplx-doc-pooling maxsim_1024",
+        "public-pplx": "--pplx-doc-pooling maxsim_1024",
         # Keep 20B/35B inside the ~2-minute mixed budget (Cat 4 structured/tool-use wave;
         # pass --extra-args "--categories 3,4" to include Cat 3 as well).
         "fast-gpt-oss": "--categories 4",
@@ -121,6 +124,7 @@ _PACKAGE_DEFAULT_EXTRA_FLAGS: dict[str, dict[str, str]] = {
     },
     "long-context": {
         "fast-pplx": "--pplx-doc-pooling maxsim_1024",
+        "public-pplx": "--pplx-doc-pooling maxsim_1024",
         "fast-gemma4": "--categories 6",
         "fast-qwen3": "--categories 6",
         "fast-gpt-oss": "--categories 6",
@@ -132,6 +136,7 @@ _PACKAGE_DEFAULT_EXTRA_FLAGS: dict[str, dict[str, str]] = {
     },
     "long-context-fast": {
         "fast-pplx": "--pplx-doc-pooling maxsim_1024",
+        "public-pplx": "--pplx-doc-pooling maxsim_1024",
         "fast-gemma4": "--categories 6",
         "fast-qwen3": "--categories 6",
         "fast-gpt-oss": "--categories 6",

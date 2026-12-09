@@ -483,6 +483,7 @@ def run_decode_mtp(
     require_single_submission: bool = False,
     adaptive_circuit_breaker: bool = False,
     breaker_config: MtpCircuitBreakerConfig | None = None,
+    deferred_replay: bool | None = None,
 ) -> GenerationItem:
     """Run exact `B == 1` Lightning MTP speculative decode from a `Qwen4B1State`."""
     if state.temperature > 0.0:
@@ -506,6 +507,17 @@ def run_decode_mtp(
         matcher = state.matcher
         stop_ids = state.stop_ids
         cache = state.cache
+        if deferred_replay is None:
+            # fs-9sq4: keep B=1 FP32/BF16 on exact_order=True (100% baseline B=1 throughput & 0.0 ULP);
+            # auto-enable deferred ReplaySSM on RAM-constrained quantized GDN states (int8_ef4/int8_blk32)
+            # to eliminate per-round requantization drift across MTP verify/rollback cycles.
+            eff_deferred_replay = any(
+                getattr(lc, "state_mode", None) in ("int8_blk32", "int8_ef4")
+                for lc in cache.layers
+            )
+        else:
+            eff_deferred_replay = bool(deferred_replay)
+        eff_verify_exact = not eff_deferred_replay
         single_sub = can_use_single_submission_mtp(model)
         if helper is None and require_single_submission and not single_sub:
             raise RuntimeError(
@@ -546,6 +558,7 @@ def run_decode_mtp(
                 breaker.config.min_tokens_per_round if breaker is not None else None
             ),
             "circuit_breaker_trailing_tpr": None,
+            "deferred_replay": eff_deferred_replay,
         }
         engine.last_mtp_stats = mtp_stats
 
@@ -651,7 +664,12 @@ def run_decode_mtp(
                     else np.asarray([verify_inputs], dtype=np.int32)
                 )
                 x_step, am_mx, tx = model.forward_verify_mtp(
-                    in_mx, cache, position_ids=pos_mx, host_token_ids=host_ids
+                    in_mx,
+                    cache,
+                    position_ids=pos_mx,
+                    host_token_ids=host_ids,
+                    exact_order=eff_verify_exact,
+                    deferred_replay=eff_deferred_replay,
                 )
                 mx.eval(am_mx, x_step[0], x_step[1])  # guard: allow-eval
                 act_0 = int(am_mx[0, 0].item())
@@ -757,7 +775,11 @@ def run_decode_mtp(
                             [mx.array([[anchor]], dtype=mx.int32), safe_drafts], axis=1
                         )
                         x_step, am_mx, tx = model.forward_verify_mtp(
-                            verify_in, cache, position_ids=pos_verify
+                            verify_in,
+                            cache,
+                            position_ids=pos_verify,
+                            exact_order=eff_verify_exact,
+                            deferred_replay=eff_deferred_replay,
                         )
                         mx.eval(drafts_mx, am_mx, x_step[0], x_step[1])  # guard: allow-eval
                         draft_ids = [int(v) for v in drafts_mx[0].tolist()]
@@ -773,6 +795,8 @@ def run_decode_mtp(
                             cache,
                             position_ids=pos_verify,
                             host_token_ids=verify_np,
+                            exact_order=eff_verify_exact,
+                            deferred_replay=eff_deferred_replay,
                         )
                         mx.eval(am_mx, x_step[0], x_step[1])  # guard: allow-eval
 
@@ -914,6 +938,8 @@ def run_decode_mtp(
                         cache,
                         position_ids=pos_verify,
                         host_token_ids=verify_np,
+                        exact_order=eff_verify_exact,
+                        deferred_replay=eff_deferred_replay,
                     )
                     mx.eval(am_mx, x_step[0], x_step[1])  # guard: allow-eval
                     am_host = [int(v) for v in am_mx[0].tolist()]
@@ -1093,6 +1119,8 @@ def run_decode_mtp(
                     break
                 anchor = int(picked)
 
+        if eff_deferred_replay and hasattr(cache, "flush_replay_rings"):
+            cache.flush_replay_rings()
         if (
             reason == "length"
             and matcher is not None

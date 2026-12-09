@@ -2346,8 +2346,8 @@ def _get_l5_b_sep_kernel(
     uint exp = rhs_indices[task_idx];
     uint num_groups = K >> 6;
 
-    const device uint* w_exp = fused + (size_t)exp * ((size_t)N * num_groups * {wpg}u);
-    const device T* x_ptr = x + (size_t)tok * K;
+    auto w_exp = fused + (size_t)exp * ((size_t)N * num_groups * {wpg}u);
+    auto x_ptr = x + (size_t)tok * K;
 {acc_decls}
 
     for (uint g_base = 0u; g_base < num_groups; g_base += K_LANES) {{
@@ -2355,7 +2355,7 @@ def _get_l5_b_sep_kernel(
         bool g_valid = (g < num_groups);
         uint g_clamped = g_valid ? g : 0u;
         float g_mask = g_valid ? 1.0f : 0.0f;
-        const device T* x_grp = x_ptr + (size_t)g_clamped * 64u;
+        auto x_grp = x_ptr + (size_t)g_clamped * 64u;
 {load_lines}
 {sc_decls}
 {_emit_b_sep_half(box_bits, 0, rn, use_subgain, dual_grid)}
@@ -4231,7 +4231,7 @@ def _get_l5_mma_kernel(
     sub_stmt = "if (half_idx != 0u) sc *= SUBGAIN_LUT[w3 >> 26];" if use_subgain else ""
     if box_bits == 3:
         w_decode_body = f"""
-            const device uint* wp = w_exp + ((size_t)row_g * num_groups + g) * {wpg}u;
+            auto wp = w_exp + ((size_t)row_g * num_groups + g) * {wpg}u;
             uint w_h = wp[half_idx];
             uint w2 = wp[2];
             uint w3 = wp[3];
@@ -4258,7 +4258,7 @@ def _get_l5_mma_kernel(
             float base = ((w_h >> 31) ? SHIFT1 : SHIFT0) * sc;
             decode_l5_16d_r4_f32(b_mask, z0_mask, z1_m, w_lane * 16u, base, 2.0f * sc, &sh.mat.w[rn][w_lane * 16u]);"""
         w_decode_body = f"""
-            const device uint* wp = w_exp + ((size_t)row_g * num_groups + g) * {wpg}u;
+            auto wp = w_exp + ((size_t)row_g * num_groups + g) * {wpg}u;
             uint w_h = wp[half_idx];
             uint w2 = wp[2];
             uint w3 = wp[3];
@@ -4284,7 +4284,7 @@ def _get_l5_mma_kernel(
             float base = ((w_h >> 31) ? SHIFT1 : SHIFT0) * sc;
             decode_l5_16d_r5_f32(b_mask, z0_mask, z1_mid, z2_msb, w_lane * 16u, base, 2.0f * sc, &sh.mat.w[rn][w_lane * 16u]);"""
         w_decode_body = f"""
-            const device uint* wp = w_exp + ((size_t)row_g * num_groups + g) * {wpg}u;
+            auto wp = w_exp + ((size_t)row_g * num_groups + g) * {wpg}u;
             uint w_h = wp[half_idx];
             uint w2 = wp[2];
             uint w3 = wp[3];
@@ -4317,7 +4317,7 @@ def _get_l5_mma_kernel(
     uint sg_n = sg & 1u;
 
     uint num_groups = K >> 6;
-    const device uint* w_exp = fused + (size_t)exp * ((size_t)N * num_groups * {wpg}u);
+    auto w_exp = fused + (size_t)exp * ((size_t)N * num_groups * {wpg}u);
 
     union TGShared {{
         struct {{
@@ -4580,18 +4580,18 @@ def _get_l5_sparse_grouped_kernel(
 {row_decls}
 
     uint num_groups = K >> 6;
-    const device uint* w_exp = fused + (size_t)exp * ((size_t)N * num_groups * {wpg}u);
+    auto w_exp = fused + (size_t)exp * ((size_t)N * num_groups * {wpg}u);
 
     if (t_len == 1u) {{
         uint tok = {tok_m1_expr};
-        const device T* x_ptr = x + (size_t)tok * K;
+        auto x_ptr = x + (size_t)tok * K;
 {acc_decls}
         for (uint g_base = 0u; g_base < num_groups; g_base += K_LANES) {{
             uint g = g_base + lane_k;
             bool g_valid = (g < num_groups);
             uint g_clamped = g_valid ? g : 0u;
             float g_mask = g_valid ? 1.0f : 0.0f;
-            const device T* x_grp = x_ptr + (size_t)g_clamped * 64u;
+            auto x_grp = x_ptr + (size_t)g_clamped * 64u;
 {load_lines}
 {sc_decls}
 {_emit_b_sep_half(box_bits, 0, rn, use_subgain, dg)}
@@ -5366,11 +5366,21 @@ class L5ExpertProjection(nn.Module):
         )
 
 
+def _normalize_l5_glu_act(act: str) -> str:
+    norm = str(act).strip().lower()
+    if norm in ("swiglu", "silu"):
+        return "swiglu"
+    if norm in ("geglu", "gelu", "gelu_approx"):
+        return "geglu"
+    raise ValueError(f"Unsupported FastL5SwitchGLUAdapter act={act!r}; expected 'swiglu' or 'geglu'")
+
+
 class FastL5SwitchGLUAdapter(nn.Module):
-    """Drop-in ``_SwitchGLU`` replacement combining fused-g64 ``L_5`` decode + grouped NAX/MMA prefill.
+    """Drop-in ``_SwitchGLU`` / ``Gemma4SwitchGLU`` replacement combining fused-g64 ``L_5`` decode + grouped NAX/MMA prefill.
 
     Matches `FastE8SwitchGLUAdapter` ergonomics and reuses `fwht64_metal` + `fused_swiglu_fwht64`
-    from `fast_shared.e8_lattice`.
+    from `fast_shared.e8_lattice`. Supports both Qwen4 SwiGLU (``act='swiglu'``) and Gemma-4
+    GeGLU (``act='geglu'`` with ``(h, top_k_idx, top_k_w, singleton=...)`` calling convention).
     """
 
     def __init__(
@@ -5382,6 +5392,7 @@ class FastL5SwitchGLUAdapter(nn.Module):
         fused_swiglu_min_rows: int = DEFAULT_L5_FUSED_SWIGLU_MIN_ROWS,
         backend: str = "auto",
         fwht_fn: Any = None,
+        act: str = "swiglu",
     ) -> None:
         super().__init__()
         if grouped_min_tokens < 1:
@@ -5396,21 +5407,33 @@ class FastL5SwitchGLUAdapter(nn.Module):
         self.grouped_min_tokens = int(grouped_min_tokens)
         self.fused_swiglu_min_rows = int(fused_swiglu_min_rows)
         self.backend = str(backend)
+        self.act = _normalize_l5_glu_act(act)
         object.__setattr__(
             self, "_fwht_fn", fwht64_metal if fwht_fn is None else fwht_fn
         )
 
+    def _transform_gu_input(self, x: mx.array) -> mx.array:
+        if self.gate_up_proj.input_transform == "fwht64":
+            return self._fwht_fn(x)
+        return self.gate_up_proj.transform_input(x)
+
     def _swiglu_rot(self, gu: mx.array) -> mx.array:
         n_rows = int(gu.size) // int(gu.shape[-1])
-        if (
-            self.down_proj.input_transform == "fwht64"
-            and n_rows >= self.fused_swiglu_min_rows
-        ):
-            return fused_swiglu_fwht64(gu)
-        from .gdn_kernels import fused_swiglu
+        if self.act == "swiglu":
+            if (
+                self.down_proj.input_transform == "fwht64"
+                and n_rows >= self.fused_swiglu_min_rows
+            ):
+                return fused_swiglu_fwht64(gu)
+            from .gdn_kernels import fused_swiglu
 
-        gate, up = mx.split(gu, 2, axis=-1)
-        act = fused_swiglu(gate, up)
+            gate, up = mx.split(gu, 2, axis=-1)
+            act = fused_swiglu(gate, up)
+        else:
+            gate, up = mx.split(gu, 2, axis=-1)
+            act = (
+                nn.gelu_approx(gate.astype(mx.float32)) * up.astype(mx.float32)  # guard: allow-fp32
+            ).astype(gu.dtype)
         if self.down_proj.input_transform == "fwht64":
             return self._fwht_fn(act)
         return self.down_proj.transform_input(act)
@@ -5419,16 +5442,18 @@ class FastL5SwitchGLUAdapter(nn.Module):
         self, x: mx.array, experts: mx.array
     ) -> tuple[mx.array, mx.array]:
         """Exact drop-in for ``_SwitchGLU.forward_sorted(x, experts)`` -> ``(down [M, 1, H], inv_order)``."""
-        m_tok = int(x.shape[0])
+        if int(experts.size) == 0:
+            return (
+                mx.zeros((0, 1, self.down_proj.out_dim), dtype=x.dtype),
+                mx.zeros((0,), dtype=mx.uint32),
+            )
+        x_2d = x if x.ndim == 2 else x.reshape(-1, int(x.shape[-1]))
+        m_tok = int(x_2d.shape[0])
         order = mx.argsort(experts.reshape(-1))
         rhs = experts.reshape(-1)[order].astype(mx.uint32)
         lhs = (order // int(experts.shape[-1])).astype(mx.uint32)
 
-        x_rot = (
-            self._fwht_fn(x)
-            if self.gate_up_proj.input_transform == "fwht64"
-            else self.gate_up_proj.transform_input(x)
-        )
+        x_rot = self._transform_gu_input(x_2d)
         if m_tok >= self.grouped_min_tokens:
             gu = self.gate_up_proj.forward_rotated_grouped(
                 x_rot, lhs, rhs, sorted_indices=True, backend=self.backend
@@ -5446,25 +5471,53 @@ class FastL5SwitchGLUAdapter(nn.Module):
         return down_2d[:, None, :], inv_order
 
     def __call__(
-        self, x: mx.array, experts: mx.array, *, exact: bool = False
+        self,
+        x: mx.array,
+        experts: mx.array,
+        top_k_weights: mx.array | None = None,
+        *,
+        exact: bool = False,
+        singleton: bool = False,
     ) -> mx.array:
-        """Exact drop-in for ``_SwitchGLU.__call__(x, experts, exact=...)`` -> ``(*experts.shape, H)``."""
-        m_tok = int(x.shape[0])
-        if exact or m_tok < self.grouped_min_tokens:
-            x_rot = (
-                self._fwht_fn(x)
-                if self.gate_up_proj.input_transform == "fwht64"
-                else self.gate_up_proj.transform_input(x)
-            )
-            gu = self.gate_up_proj.forward_rotated(x_rot, None, experts)
-            h_rot = self._swiglu_rot(gu)
-            h_rot_2d = h_rot.reshape(-1, int(h_rot.shape[-1]))
-            rhs_1d = experts.reshape(-1).astype(mx.uint32)
-            down_2d = self.down_proj.forward_rotated(h_rot_2d, None, rhs_1d)
-            return down_2d.reshape(*experts.shape, int(x.shape[-1]))
+        """Drop-in for ``_SwitchGLU(x, experts, exact=...)`` and ``Gemma4SwitchGLU(h, idx, w, singleton=...)``."""
+        if singleton and x.ndim == 3 and int(x.shape[1]) > 1:
+            cols = [
+                self(
+                    x[:, t : t + 1],
+                    experts[:, t : t + 1],
+                    None if top_k_weights is None else top_k_weights[:, t : t + 1],
+                    exact=True,
+                    singleton=False,
+                )
+                for t in range(int(x.shape[1]))
+            ]
+            return mx.concatenate(cols, axis=1)
 
-        down, inv_order = self.forward_sorted(x, experts)
-        return down[inv_order].reshape(*experts.shape, int(x.shape[-1]))
+        h_dim = int(x.shape[-1])
+        if int(experts.size) == 0:
+            y = mx.zeros((*experts.shape, self.down_proj.out_dim), dtype=x.dtype)
+        else:
+            x_2d = x if x.ndim == 2 else x.reshape(-1, h_dim)
+            m_tok = int(x_2d.shape[0])
+            k_top = int(experts.shape[-1])
+            exp_2d = experts if experts.ndim == 2 else experts.reshape(m_tok, k_top)
+            if exact or singleton or m_tok < self.grouped_min_tokens:
+                x_rot = self._transform_gu_input(x_2d)
+                gu = self.gate_up_proj.forward_rotated(x_rot, None, exp_2d)
+                h_rot = self._swiglu_rot(gu)
+                h_rot_2d = h_rot.reshape(-1, int(h_rot.shape[-1]))
+                rhs_1d = exp_2d.reshape(-1).astype(mx.uint32)
+                down_2d = self.down_proj.forward_rotated(h_rot_2d, None, rhs_1d)
+                y = down_2d.reshape(*experts.shape, self.down_proj.out_dim)
+            else:
+                down, inv_order = self.forward_sorted(x_2d, exp_2d)
+                y = down[inv_order].reshape(*experts.shape, self.down_proj.out_dim)
+
+        if top_k_weights is not None:
+            return (
+                mx.expand_dims(top_k_weights.astype(mx.float32), -1) * y.astype(mx.float32)  # guard: allow-fp32
+            ).sum(axis=-2).astype(y.dtype)
+        return y
 
     @classmethod
     def from_switch_glu(
@@ -5482,8 +5535,9 @@ class FastL5SwitchGLUAdapter(nn.Module):
         backend: str = "auto",
         alpha_grid: tuple[float, ...] | None = None,
         chunk_rows: int = 8192,
+        act: str = "swiglu",
     ) -> FastL5SwitchGLUAdapter:
-        """Convert a ``SwitchGLU`` / ``_SwitchGLU`` module into a ``FastL5SwitchGLUAdapter``."""
+        """Convert a ``SwitchGLU`` / ``_SwitchGLU`` / ``Gemma4SwitchGLU`` module into a ``FastL5SwitchGLUAdapter``."""
         if hasattr(switch_glu, "gate_up_proj"):
             w_gu, _ = _extract_module_weight_and_bias(switch_glu.gate_up_proj)
         elif hasattr(switch_glu, "gate_proj") and hasattr(switch_glu, "up_proj"):
@@ -5526,6 +5580,7 @@ class FastL5SwitchGLUAdapter(nn.Module):
             grouped_min_tokens=grouped_min_tokens,
             fused_swiglu_min_rows=fused_swiglu_min_rows,
             backend=backend,
+            act=act,
         )
 
 

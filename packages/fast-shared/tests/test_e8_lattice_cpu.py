@@ -48,7 +48,7 @@ from fast_shared.e8_lattice import (
     unpack_e8_codes,
 )
 from fast_shared.gdn_kernels import fused_swiglu
-from fast_shared.hw_check import supports_metal4_bf16
+from fast_shared.hw_check import supports_apple10_nax, supports_metal4_bf16
 
 
 def _sqnr_db(ref: np.ndarray, approx: np.ndarray) -> float:
@@ -316,7 +316,7 @@ def test_gather_qmm_e8_grouped_backends_and_edge_tile_sizes() -> None:
     mx.set_default_device(mx.gpu)
     try:
         backends = ["simdgroup"]
-        if supports_metal4_bf16():
+        if supports_apple10_nax() and supports_metal4_bf16():
             backends.append("nax")
 
         # Test all required edge tile sizes (1, 7, 16, 17, 32, 33, 64) in one single
@@ -855,7 +855,7 @@ def test_gather_qmm_e8_cl1152_grouped_and_sparse_bypass_parity(symmetric: bool) 
                     ("simdgroup", 16, lhs_exp),
                     ("simdgroup", 32, None),
                 ]
-                if dev == mx.gpu and supports_metal4_bf16() and dt in (mx.float16, mx.bfloat16):
+                if dev == mx.gpu and supports_apple10_nax() and supports_metal4_bf16() and dt in (mx.float16, mx.bfloat16):
                     cfgs.extend([("nax", 16, lhs_exp), ("nax", 32, None), ("nax", 64, lhs_exp)])
 
                 for be, bt, l_in in cfgs:

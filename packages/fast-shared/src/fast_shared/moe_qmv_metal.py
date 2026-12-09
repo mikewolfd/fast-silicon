@@ -1097,6 +1097,25 @@ def compute_mixed_prefill_split(rhs_sorted: mx.array, n_hot: int) -> int:
     return int(mx.sum(rhs_u32 < n_hot_u32).item())  # guard: allow-eval
 
 
+def _align_qmm_tuple_dtype(
+    wt: tuple[mx.array, mx.array, mx.array] | None,
+    target_dtype: mx.Dtype,
+) -> tuple[mx.array, mx.array, mx.array] | None:
+    """Align affine `(weight, scales, biases)` scale/bias dtype to `target_dtype` for 16-bit activations.
+
+    Prevents MLX mixed `bfloat16` activation x `float16` scales from silently promoting
+    `mx.gather_qmm` to `float32` (BUG-2).
+    """
+    if wt is None or target_dtype not in (mx.bfloat16, mx.float16):
+        return wt
+    w, s, b = wt
+    if s.dtype != target_dtype:
+        s = s.astype(target_dtype)
+    if b is not None and b.dtype != target_dtype:
+        b = b.astype(target_dtype)
+    return (w, s, b)
+
+
 def gather_qmm_mixed_prefill(
     x_flat: mx.array,
     rhs_sorted: mx.array,
@@ -1123,19 +1142,23 @@ def gather_qmm_mixed_prefill(
     `gate_up` + `down` projections on identical `rhs_sorted`.
     """
     m_tasks = int(rhs_sorted.size)
+    out_dtype = x_flat.dtype
     if m_tasks == 0:
-        return mx.zeros((0, int(n_dim)), dtype=x_flat.dtype)
+        return mx.zeros((0, int(n_dim)), dtype=out_dtype)
+
+    hot_aligned = _align_qmm_tuple_dtype(hot_tuple, out_dtype)
+    cold_aligned = _align_qmm_tuple_dtype(cold_tuple, out_dtype)
 
     x_in = x_flat[:, None, :]
     lhs_u32 = lhs_sorted.astype(mx.uint32)
     rhs_u32 = rhs_sorted.astype(mx.uint32)
 
     if n_hot <= 0:
-        if cold_tuple is None:
+        if cold_aligned is None:
             raise ValueError("cold_tuple required when n_hot <= 0")
-        return mx.gather_qmm(
+        out = mx.gather_qmm(
             x_in,
-            *cold_tuple,
+            *cold_aligned,
             lhs_indices=lhs_u32,
             rhs_indices=rhs_u32,
             sorted_indices=True,
@@ -1143,13 +1166,14 @@ def gather_qmm_mixed_prefill(
             bits=cold_bits,
             mode=mode,
         ).squeeze(1)
+        return out if out.dtype == out_dtype else out.astype(out_dtype)
 
     if n_hot >= num_experts:
-        if hot_tuple is None:
+        if hot_aligned is None:
             raise ValueError("hot_tuple required when n_hot >= num_experts")
-        return mx.gather_qmm(
+        out = mx.gather_qmm(
             x_in,
-            *hot_tuple,
+            *hot_aligned,
             lhs_indices=lhs_u32,
             rhs_indices=rhs_u32,
             sorted_indices=True,
@@ -1157,8 +1181,9 @@ def gather_qmm_mixed_prefill(
             bits=hot_bits,
             mode=mode,
         ).squeeze(1)
+        return out if out.dtype == out_dtype else out.astype(out_dtype)
 
-    if hot_tuple is None or cold_tuple is None:
+    if hot_aligned is None or cold_aligned is None:
         raise ValueError("Both hot_tuple and cold_tuple required for mixed-bit dispatch")
 
     n_hot_u32 = mx.array(int(n_hot), dtype=mx.uint32)
@@ -1171,9 +1196,9 @@ def gather_qmm_mixed_prefill(
         if split_idx < 0 or split_idx > m_tasks:
             raise ValueError(f"split must lie in [0, {m_tasks}], got {split_idx}")
     if split_idx <= 0:
-        return mx.gather_qmm(
+        out = mx.gather_qmm(
             x_in,
-            *cold_tuple,
+            *cold_aligned,
             lhs_indices=lhs_u32,
             rhs_indices=rhs_u32 - n_hot_u32,
             sorted_indices=True,
@@ -1181,10 +1206,11 @@ def gather_qmm_mixed_prefill(
             bits=cold_bits,
             mode=mode,
         ).squeeze(1)
+        return out if out.dtype == out_dtype else out.astype(out_dtype)
     if split_idx >= m_tasks:
-        return mx.gather_qmm(
+        out = mx.gather_qmm(
             x_in,
-            *hot_tuple,
+            *hot_aligned,
             lhs_indices=lhs_u32,
             rhs_indices=rhs_u32,
             sorted_indices=True,
@@ -1192,10 +1218,11 @@ def gather_qmm_mixed_prefill(
             bits=hot_bits,
             mode=mode,
         ).squeeze(1)
+        return out if out.dtype == out_dtype else out.astype(out_dtype)
 
     yh = mx.gather_qmm(
         x_in,
-        *hot_tuple,
+        *hot_aligned,
         lhs_indices=lhs_u32[:split_idx],
         rhs_indices=rhs_u32[:split_idx],
         sorted_indices=True,
@@ -1205,7 +1232,7 @@ def gather_qmm_mixed_prefill(
     ).squeeze(1)
     yc = mx.gather_qmm(
         x_in,
-        *cold_tuple,
+        *cold_aligned,
         lhs_indices=lhs_u32[split_idx:],
         rhs_indices=rhs_u32[split_idx:] - n_hot_u32,
         sorted_indices=True,
@@ -1213,5 +1240,9 @@ def gather_qmm_mixed_prefill(
         bits=cold_bits,
         mode=mode,
     ).squeeze(1)
+    if yh.dtype != out_dtype:
+        yh = yh.astype(out_dtype)
+    if yc.dtype != out_dtype:
+        yc = yc.astype(out_dtype)
     return mx.concatenate([yh, yc], axis=0)
 

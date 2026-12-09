@@ -8,7 +8,7 @@ discovered in Track [H1] (``fs-n899`` / Paper #4 ``research/04-where-optimal-lat
   - ``L_k = L_0 + sum_{j=0}^{k-1} Z * (2*u_j)`` for ``k in {0, 1, 2, 3, 4, 5}`` (``det(L_k) = 2^{48-k}``,
     exact index ``2^k`` over ``BW_32``), where ``u_j(x) = Tr_{GF(32)/GF(2)}(t^j * x^{11})`` over
     ``GF(32) = F_2[t]/(t^5 + t^2 + 1)`` extends ``RM(2,5)`` to the extremal ``eBCH[32,21,6]`` code.
-  - At ``k = 5``, ``L_5 / sqrt(8) = Lambda_{B+}(eBCH[32,11,12])^*`` achieves normalized second moment
+  - At ``k = 5``, ``L_5 / sqrt(8) = Lambda_{B+}(eBCH[32,21,6]^perp)^*`` (Gold-``x^3`` dual-BCH ``[32,11,12]``) achieves normalized second moment
     ``G(L_5) = 0.0652919 +/- 0.0000158`` (``-10.16 sigma`` below Zador's 32D bound ``0.06545243``
     and ``-12.30 sigma`` below ``BW_32``).
 

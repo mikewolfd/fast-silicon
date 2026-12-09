@@ -146,6 +146,12 @@ def _build_mixed_expert_proj(
         raise ValueError(f"{original}.scales expected {exp_s}, got {s.shape}")
     if b.shape != exp_s:
         raise ValueError(f"{original}.biases expected {exp_s}, got {b.shape}")
+    if int(expected_bits) <= 4:
+        # Guard against mixed bfloat16 activation x float16 scales silently upcasting mx.gather_qmm to float32.
+        if s.dtype == mx.float16:
+            s = s.astype(mx.bfloat16)
+        if b.dtype == mx.float16:
+            b = b.astype(mx.bfloat16)
     proj = _ExpertProjection(expected_experts, out_dim, in_dim)
     proj.spec = {"group_size": 64, "bits": int(expected_bits), "mode": "affine"}
     proj.weight = w
@@ -396,6 +402,16 @@ def _replace(config, module, params, original):
             module = nn.QuantizedEmbedding(*module.weight.shape, **q)
         elif isinstance(module, _ExpertProjection):
             module.spec = q
+            if int(q["bits"]) <= 4:
+                # Guard against mixed bfloat16 activation x float16 scales silently upcasting mx.gather_qmm to float32.
+                if params["scales"].dtype == mx.float16 or (
+                    "biases" in params and params["biases"].dtype == mx.float16
+                ):
+                    params = dict(params)
+                    if params["scales"].dtype == mx.float16:
+                        params["scales"] = params["scales"].astype(mx.bfloat16)
+                    if "biases" in params and params["biases"].dtype == mx.float16:
+                        params["biases"] = params["biases"].astype(mx.bfloat16)
         else:
             raise ValueError(f"Unexpected quantized module: {original}")
         expected = (*module.weight.shape[:-1], params["weight"].shape[-1])
@@ -857,9 +873,7 @@ def _complete(
                     e8_manifest.root,
                     layer_idx,
                     e8_manifest.layer_files[layer_idx],
-                    bits=e8_manifest.bits,
-                    symmetric=e8_manifest.symmetric,
-                    compand_mode=e8_manifest.compand_mode,
+                    manifest=e8_manifest,
                     fused_swiglu_min_rows=e8_fused_swiglu_min_rows,
                     backend=e8_backend,
                 )

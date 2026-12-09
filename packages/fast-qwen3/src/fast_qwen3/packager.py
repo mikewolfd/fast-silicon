@@ -1,8 +1,9 @@
-"""Mixed-bit checkpoint packager for Qwen3.5 / Qwen3.6 consuming `fast-hutchinson-kkt` JSON (`fs-3mre`).
+"""Mixed-bit RTN checkpoint packager for Qwen3.5 / Qwen3.6 consuming `fast-hutchinson-kkt` JSON (`fs-3mre`).
 
-Applies per-layer MLP bit allocations produced by `fast-hutchinson-kkt` (`fs-2994`),
-using FP16 scales (with safe `max(|W|) <= 32768.0` BF16 fallback) and `DEFAULT_GPTQ_DAMP_RATIO = 0.20`
-(synced with `fast_gemma4.packager` & `fast_shared.gptq_mlx_packer`).
+Applies per-layer MLP bit allocations produced by `fast-hutchinson-kkt` (`fs-2994`) via
+round-to-nearest (RTN) affine packing, defaulting to `bfloat16` scales for `bits <= 4`
+BF16-activation linears (reserving `float16` scales for `bits >= 6` embedding/PLE tables
+or explicit opt-in with safe `max(|W|) <= 32768.0` BF16 fallback).
 """
 
 from __future__ import annotations
@@ -35,19 +36,19 @@ class Qwen3KktPackReport:
     layers_3b: tuple[int, ...]
     group_size: int
     scale_dtype: str
-    gptq_damp_ratio: float
     tensors_requantized: int
     tensors_copied: int
+    quant_method: str = "rtn"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "source_dir": self.source_dir,
             "output_dir": self.output_dir,
+            "quant_method": self.quant_method,
             "layers_4b": list(self.layers_4b),
             "layers_3b": list(self.layers_3b),
             "group_size": self.group_size,
             "scale_dtype": self.scale_dtype,
-            "gptq_damp_ratio": self.gptq_damp_ratio,
             "tensors_requantized": self.tensors_requantized,
             "tensors_copied": self.tensors_copied,
         }
@@ -85,9 +86,12 @@ def _quantize_affine_safe_scale(
     *,
     bits: int,
     group_size: int = DEFAULT_GROUP_SIZE,
-    scale_dtype: str = "float16",
+    scale_dtype: str = "bfloat16",
 ) -> tuple[mx.array, mx.array, mx.array, str]:
-    want_fp16 = str(scale_dtype).strip().lower() in ("float16", "f16", "fp16", "auto")
+    dt_norm = str(scale_dtype).strip().lower()
+    want_fp16 = dt_norm in ("float16", "f16", "fp16") or (
+        dt_norm == "auto" and int(bits) >= 6
+    )
     if want_fp16:
         w_f32 = w.astype(mx.float32)  # guard: allow-fp32
         max_abs = float(mx.max(mx.abs(w_f32)).item()) if w.size > 0 else 0.0
@@ -107,11 +111,16 @@ def pack_qwen3_hutchinson_kkt_checkpoint(
     kkt_json: str | Path,
     target_bpw: float | None = None,
     group_size: int = DEFAULT_GROUP_SIZE,
-    scale_dtype: str = "float16",
-    gptq_damp_ratio: float = DEFAULT_GPTQ_DAMP_RATIO,
+    scale_dtype: str = "bfloat16",
+    gptq_damp_ratio: float | None = None,
     device: str = "cpu",
 ) -> Qwen3KktPackReport:
-    """Pack a Qwen3.5/3.6 checkpoint using per-layer 4b/3b MLP bitwidths from `fast-hutchinson-kkt` JSON."""
+    """Pack a Qwen3.5/3.6 checkpoint using per-layer 4b/3b MLP bitwidths from `fast-hutchinson-kkt` JSON.
+
+    Uses RTN affine quantization (`quant_method="rtn"`); `gptq_damp_ratio` is accepted for CLI
+    backwards compatibility only and is not applied or stamped as GPTQ metadata.
+    """
+    del gptq_damp_ratio
     sdir = Path(source_dir).expanduser().resolve()
     odir = Path(output_dir).expanduser().resolve()
     if sdir == odir:
@@ -131,7 +140,7 @@ def pack_qwen3_hutchinson_kkt_checkpoint(
     requantized = 0
     copied = 0
     seen_layers: set[int] = set()
-    eff_scale_dtype = "float16"
+    used_scale_dtypes: set[str] = set()
     quant_overrides: dict[str, dict[str, Any]] = {}
 
     try:
@@ -173,8 +182,7 @@ def pack_qwen3_hutchinson_kkt_checkpoint(
                 wq, sq, bq, used_dt = _quantize_affine_safe_scale(
                     w_dense, bits=target_bits, group_size=group_size, scale_dtype=scale_dtype
                 )
-                if used_dt == "bfloat16":
-                    eff_scale_dtype = "bfloat16"
+                used_scale_dtypes.add(used_dt)
                 out_tensors[f"{stem}.weight"] = wq
                 out_tensors[f"{stem}.scales"] = sq
                 out_tensors[f"{stem}.biases"] = bq
@@ -186,6 +194,14 @@ def pack_qwen3_hutchinson_kkt_checkpoint(
     finally:
         mx.set_default_device(prev_dev)
 
+    if "bfloat16" in used_scale_dtypes:
+        eff_scale_dtype = "bfloat16"
+    elif "float16" in used_scale_dtypes:
+        eff_scale_dtype = "float16"
+    else:
+        dt_norm = str(scale_dtype).strip().lower()
+        eff_scale_dtype = "float16" if dt_norm in ("float16", "f16", "fp16") else "bfloat16"
+
     # Copy non-safetensors metadata/tokenizer files and update config.json quantization overrides
     for aux in sdir.iterdir():
         if aux.is_file() and aux.suffix != ".safetensors" and aux.name != "config.json":
@@ -196,9 +212,9 @@ def pack_qwen3_hutchinson_kkt_checkpoint(
     cfg["quantization"] = q_out
     cfg["fast_silicon_kkt_pack"] = {
         "created_utc": datetime.now(timezone.utc).isoformat(),
+        "quant_method": "rtn",
         "layers_4b": sorted(layers_4b_set),
         "scale_dtype": eff_scale_dtype,
-        "gptq_damp_ratio": float(gptq_damp_ratio),
         "kkt_allocation": kkt_meta,
     }
     (odir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
@@ -212,9 +228,9 @@ def pack_qwen3_hutchinson_kkt_checkpoint(
         layers_3b=layers_3b_t,
         group_size=int(group_size),
         scale_dtype=eff_scale_dtype,
-        gptq_damp_ratio=float(gptq_damp_ratio),
         tensors_requantized=requantized,
         tensors_copied=copied,
+        quant_method="rtn",
     )
     (odir / "kkt_pack_report.json").write_text(json.dumps(report.to_dict(), indent=2) + "\n", encoding="utf-8")
     return report

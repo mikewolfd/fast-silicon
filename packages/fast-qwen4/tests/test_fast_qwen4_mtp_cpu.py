@@ -407,12 +407,26 @@ class _ToyScriptedColdHead:
 
     def __init__(self, full_vocab: int, logit_fn) -> None:
         self.full_vocab = int(full_vocab)
+        self.size = int(full_vocab)
         self._logit_fn = logit_fn
         self.calls = 0
 
     def compute_full_logits_1d(self, hidden: mx.array) -> mx.array:
         self.calls += 1
         return self._logit_fn(hidden)
+
+    def rows(self, indices):
+        if isinstance(indices, slice):
+            idx = np.arange(*indices.indices(self.size), dtype=np.int32)
+        else:
+            idx = np.asarray(indices, dtype=np.int32).reshape(-1)
+        idx_mx = mx.array(idx, dtype=mx.int32)
+
+        def _score(hidden: mx.array) -> mx.array:
+            full = self.compute_full_logits_1d(hidden)
+            return mx.take(full, idx_mx, axis=-1)
+
+        return _score
 
     def close(self) -> None:
         pass
@@ -534,6 +548,9 @@ class _ScriptedMtpModel(Qwen4LanguageModel):
         host_token_ids=None,
         ple_embeds_override=None,
         ple_packed_caches=None,
+        exact_order: bool = True,
+        tree_parent_ids=None,
+        deferred_replay: bool = False,
     ):
         b, t = int(inputs.shape[0]), int(inputs.shape[1])
         if b != 1 or not (1 <= t <= 5):

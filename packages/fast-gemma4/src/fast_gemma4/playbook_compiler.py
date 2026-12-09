@@ -213,6 +213,7 @@ def compute_module_nullspace_projector(
     max_keep_frac: float = 0.85,
     fp64_svd: bool = True,
     verify_tol: float = 1e-5,
+    shared_prefix_tokens: int = 0,
 ) -> NullspaceProjectorSpec:
     """Compute per-module orthogonal nullspace projector `P_perp = I - U_k U_k^T` in FP64.
 
@@ -247,8 +248,9 @@ def compute_module_nullspace_projector(
             raise ValueError("clean_activations is empty")
         d_in = int(batches[0].shape[-1])
         col = CleanAnchorCovarianceCollector(d_in)
+        pfx_skip = max(0, int(shared_prefix_tokens))
         for arr in batches:
-            col.update(arr)
+            col.update(arr, shared_prefix_tokens=pfx_skip)
         c_clean = col.finalize()
         num_seq = int(col.num_sequences)
         num_tok = int(col.num_tokens)
@@ -1084,6 +1086,15 @@ def _collect_per_module_projectors_from_model(
     first_l = int(bundle.first_lora_layer)
     eps = float(model.eps)
 
+    # fs-xzgh: auto-detect shared leading prefix tokens across clean_sequences so repeated system
+    # prompts in B=16..32 batches do not collapse CleanAnchorCovarianceCollector / PROUD subspace rank.
+    valid_seqs = [list(seq[:-1]) for seq in clean_sequences if len(seq) >= 2]
+    detected_pfx = 0
+    if len(valid_seqs) >= 2:
+        from fast_shared.mixed_bit_calibrator import detect_shared_prefix_len
+
+        detected_pfx = int(detect_shared_prefix_len(valid_seqs))
+
     for seq in clean_sequences:
         if len(seq) < 2:
             continue
@@ -1161,7 +1172,10 @@ def _collect_per_module_projectors_from_model(
         if seq_captures:
             mx.eval(*[arr for _, arr in seq_captures])  # guard: allow-eval (single per-sequence sync to CPU FP64)
             for cname, arr in seq_captures:
-                collectors[cname].update(np.asarray(arr, dtype=np.float64))
+                collectors[cname].update(
+                    np.asarray(arr, dtype=np.float64),
+                    shared_prefix_tokens=detected_pfx,
+                )
 
     p_perp_mx: dict[str, mx.array] = {}
     u_k_np: dict[str, np.ndarray] = {}
@@ -1204,6 +1218,7 @@ def _collect_per_module_projectors_from_model(
         "mean_eff_energy": round(float(np.mean(eff_energies)) if eff_energies else 0.0, 5),
         "max_projector_idempotence_err": max_idem_err,
         "max_projector_orthogonality_err": max_orth_err,
+        "deduplicated_shared_prefix_tokens": int(detected_pfx),
     }
     return p_perp_mx, u_k_np, summary
 
@@ -1640,7 +1655,7 @@ def load_playbook_runtime_gate(
         playbook_id=eff_id,
         rank=int(meta.get("rank", 16)),
         scale=float(meta.get("scale", 2.0)),
-        target_keys=tuple(meta.get("target_keys", ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"))),
+        target_keys=tuple(meta.get("target_keys") or DEFAULT_KV_SHARED_TARGET_KEYS),
         layers_only_kv_shared=bool(meta.get("layers_only_kv_shared", True)),
         max_delta_rms_ratio=float(meta.get("max_delta_rms_ratio", 0.15)),
     )

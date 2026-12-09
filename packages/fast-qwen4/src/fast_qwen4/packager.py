@@ -952,13 +952,14 @@ def _slice_or_quantize_experts(
     indices_np: np.ndarray,
     *,
     target_bits: int,
-    scale_dtype: str = "float16",
+    scale_dtype: str = "bfloat16",
 ) -> tuple[tuple[Any, Any, Any], bool]:
     """Return `((weight, scales, biases), preserved_bit_exact)` for selected experts.
 
-    Defaults to `scale_dtype='float16'` on newly quantized experts (falling back safely to
-    `bfloat16` whenever `max(|w|) > FP16_SCALE_MAX_ABS`), while preserving bit-exact hot
-    Q4_g64 tensors verbatim (0 double-quantization drift).
+    Defaults to `scale_dtype='bfloat16'` on newly quantized `bits <= 4` BF16-activation MoE
+    experts (keeping `float16` scales strictly for `bits >= 6` tables or explicit opt-in, with
+    safe `max(|w|) > FP16_SCALE_MAX_ABS` fallback), while preserving bit-exact hot Q4_g64
+    tensors verbatim (0 double-quantization drift).
     """
     import mlx.core as mx
 
@@ -972,7 +973,10 @@ def _slice_or_quantize_experts(
         return (w_hot, s_hot, b_hot), True
 
     w_bf16 = _dequantize_subset_bf16(proj, idx_mx)
-    want_fp16 = str(scale_dtype).strip().lower() in ("float16", "f16", "fp16", "auto")
+    dt_norm = str(scale_dtype).strip().lower()
+    want_fp16 = dt_norm in ("float16", "f16", "fp16") or (
+        dt_norm == "auto" and int(target_bits) >= 6
+    )
     q_in = w_bf16
     if want_fp16 and w_bf16.size > 0:
         max_abs = float(mx.max(mx.abs(w_bf16.astype(mx.float32))).item())  # guard: allow-fp32
@@ -1433,7 +1437,7 @@ def pack_mixed_bit_checkpoint(
     max_shard_bytes: int = DEFAULT_MAX_SHARD_BYTES,
     verify_routing: bool = True,
     device: str = "cpu",
-    scale_dtype: str = "float16",
+    scale_dtype: str = "bfloat16",
     gptq_damp_ratio: float = DEFAULT_GPTQ_DAMP_RATIO,
 ) -> PackMixedReport:
     """Stream-pack a Qwen4 checkpoint into offline-permuted `[0, n_hot) Q4_g64 | [n_hot, E) Q3_g64`."""
@@ -1688,6 +1692,11 @@ def pack_mixed_bit_checkpoint(
     old_to_new_list = [[int(x) for x in row] for row in old_to_new.tolist()]
     created_utc = datetime.now(timezone.utc).isoformat()
 
+    eff_scale_dtype = (
+        "float16"
+        if str(scale_dtype).strip().lower() in ("float16", "f16", "fp16")
+        else "bfloat16"
+    )
     manifest = {
         "format": "qwen4_mixed_q4_q3_g64_v1",
         "created_utc": created_utc,
@@ -1698,7 +1707,7 @@ def pack_mixed_bit_checkpoint(
         "cold_bits": 3,
         "group_size": DEFAULT_GROUP_SIZE,
         "mode": "affine",
-        "scale_dtype": str(scale_dtype),
+        "scale_dtype": eff_scale_dtype,
         "gptq_damp_ratio": float(gptq_damp_ratio),
         "target_avg_bits": float(target_avg_bits),
         "achieved_avg_bits": float(plan["avg_bits"]),
@@ -1724,7 +1733,7 @@ def pack_mixed_bit_checkpoint(
         "cold_bits": 3,
         "group_size": DEFAULT_GROUP_SIZE,
         "mode": "affine",
-        "scale_dtype": str(scale_dtype),
+        "scale_dtype": eff_scale_dtype,
         "gptq_damp_ratio": float(gptq_damp_ratio),
         "target_avg_bits": float(target_avg_bits),
         "achieved_avg_bits": float(plan["avg_bits"]),

@@ -5,6 +5,8 @@ Strictly forces `mx.set_default_device(mx.cpu)` so zero Metal GPU work runs.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+import json
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +15,16 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
-mx.set_default_device(mx.cpu)
+
+@pytest.fixture(autouse=True)
+def _force_cpu_device() -> Iterator[None]:
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        yield
+    finally:
+        mx.set_default_device(prev)
+
 
 from fast_shared import xor_trellis_metal
 from fast_shared.e8_lattice import (
@@ -25,13 +36,14 @@ from fast_shared.e8_lattice import (
     save_e8_model_dir,
 )
 from fast_shared.l5_io import (
+    _select_l5_linear_with_optional_h_diag,
     collect_h_diag_map,
     discover_l5_layer_files,
     install_l5_adapters_from_dir,
     save_l5_model_dir,
 )
 from fast_shared.l5_lattice import quantize_l5_fused_g64_np
-from fast_shared.l5_metal import L5Linear, quantize_l5_layer_weights
+from fast_shared.l5_metal import FastL5SwitchGLUAdapter, L5Linear, quantize_l5_layer_weights
 from fast_shared.weighted_cvp import quantize_e8_weighted_cvp, quantize_l5_r4_weighted_cvp
 from fast_shared.xort_io import (
     FastXortSwitchGLUAdapter,
@@ -313,3 +325,630 @@ def test_cli_parsers_expose_lattice_and_xort_flags() -> None:
     assert g4_args.l5_dir == "/tmp/l5" and g4_args.xort_dir == "/tmp/x"
     g4_pack = g4_parser().parse_args(["pack-lattice", "--format", "l5", "--box-bits", "5", "--output", "/tmp/o"])
     assert g4_pack.box_bits == 5
+
+
+# ---------------------------------------------------------------------------
+# BUG-3 Regression Suite: Real Models (`FastQwen3Model`, `_SwitchGLU`, `Gemma4SwitchGLU`)
+# ---------------------------------------------------------------------------
+
+
+def _cos(a: mx.array | np.ndarray, b: mx.array | np.ndarray) -> float:
+    af = np.asarray(a.astype(mx.float32) if isinstance(a, mx.array) else a, dtype=np.float64).ravel()
+    bf = np.asarray(b.astype(mx.float32) if isinstance(b, mx.array) else b, dtype=np.float64).ravel()
+    return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-12))
+
+
+def _build_tiny_real_qwen3_model(*, seed: int = 2026) -> Any:
+    """Construct a real 2-layer `FastQwen3Model` (L0 GDN + L1 FullAttn + SwiGLUMLP)."""
+    from fast_qwen3 import FastQwen3Model, Qwen3Config
+
+    cfg = Qwen3Config(
+        hidden_size=128,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        vocab_size=64,
+        tie_word_embeddings=True,
+        full_attention_interval=2,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_conv_kernel_dim=4,
+    )
+    rng = np.random.default_rng(seed)
+    h, inter, v = cfg.hidden_size, cfg.intermediate_size, cfg.vocab_size
+    q_dim = cfg.num_attention_heads * cfg.head_dim
+    kv_dim = cfg.num_key_value_heads * cfg.head_dim
+    k_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim
+    v_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim
+    conv_dim = 2 * k_dim + v_dim
+
+    def rw(o: int, i: int) -> mx.array:
+        return mx.array((rng.standard_normal((o, i)) * 0.06).astype(np.float32), dtype=mx.bfloat16)
+
+    def rn(d: int) -> mx.array:
+        return mx.array((1.0 + rng.standard_normal((d,)) * 0.02).astype(np.float32), dtype=mx.bfloat16)
+
+    w: dict[str, mx.array] = {
+        "model.embed_tokens.weight": mx.array(
+            (rng.standard_normal((v, h)) * 0.5).astype(np.float32), dtype=mx.bfloat16
+        ),
+        "model.norm.weight": rn(h),
+    }
+    for li in range(cfg.num_hidden_layers):
+        px = f"model.layers.{li}"
+        w[f"{px}.input_layernorm.weight"] = rn(h)
+        w[f"{px}.post_attention_layernorm.weight"] = rn(h)
+        if cfg.layer_types[li] == "linear_attention":
+            gpx = f"{px}.linear_attn"
+            w[f"{gpx}.in_proj_qkv.weight"] = rw(conv_dim, h)
+            w[f"{gpx}.in_proj_z.weight"] = rw(v_dim, h)
+            w[f"{gpx}.in_proj_b.weight"] = rw(cfg.linear_num_value_heads, h)
+            w[f"{gpx}.in_proj_a.weight"] = rw(cfg.linear_num_value_heads, h)
+            w[f"{gpx}.out_proj.weight"] = rw(h, v_dim)
+            w[f"{gpx}.conv1d.weight"] = mx.array(
+                (rng.standard_normal((conv_dim, 1, cfg.linear_conv_kernel_dim)) * 0.05).astype(np.float32),
+                dtype=mx.bfloat16,
+            )
+            w[f"{gpx}.dt_bias"] = mx.ones((cfg.linear_num_value_heads,), dtype=mx.bfloat16) * 0.5
+            w[f"{gpx}.A_log"] = mx.zeros((cfg.linear_num_value_heads,), dtype=mx.bfloat16)
+            w[f"{gpx}.norm.weight"] = mx.ones((cfg.linear_value_head_dim,), dtype=mx.bfloat16)
+        else:
+            apx = f"{px}.self_attn"
+            w[f"{apx}.q_proj.weight"] = rw(2 * q_dim, h)
+            w[f"{apx}.k_proj.weight"] = rw(kv_dim, h)
+            w[f"{apx}.v_proj.weight"] = rw(kv_dim, h)
+            w[f"{apx}.o_proj.weight"] = rw(h, q_dim)
+            w[f"{apx}.q_norm.weight"] = rn(cfg.head_dim)
+            w[f"{apx}.k_norm.weight"] = rn(cfg.head_dim)
+        mpx = f"{px}.mlp"
+        w[f"{mpx}.gate_proj.weight"] = rw(inter, h)
+        w[f"{mpx}.up_proj.weight"] = rw(inter, h)
+        w[f"{mpx}.down_proj.weight"] = rw(h, inter)
+    return FastQwen3Model(cfg, w, enable_fusion=True)
+
+
+def _iter_qwen3_decoder_linears(model: Any) -> list[tuple[str, nn.Module]]:
+    """Collect every leaf linear module across all decoder layers of a `FastQwen3Model`."""
+    found: list[tuple[str, nn.Module]] = []
+    for li, layer in enumerate(model.layers):
+        lin_attn = getattr(layer, "linear_attn", None)
+        if lin_attn is not None:
+            for bi, bmod in enumerate(lin_attn.in_group.buckets):
+                found.append((f"layers.{li}.linear_attn.in_group[{bi}]", bmod))
+            found.append((f"layers.{li}.linear_attn.out_proj", lin_attn.out_proj))
+        self_attn = getattr(layer, "self_attn", None)
+        if self_attn is not None:
+            for bi, bmod in enumerate(self_attn.qkvg_group.buckets):
+                found.append((f"layers.{li}.self_attn.qkvg_group[{bi}]", bmod))
+            found.append((f"layers.{li}.self_attn.o_proj", self_attn.o_proj))
+        mlp = getattr(layer, "mlp", None)
+        if mlp is not None:
+            for bi, bmod in enumerate(mlp.gate_up.buckets):
+                found.append((f"layers.{li}.mlp.gate_up[{bi}]", bmod))
+            found.append((f"layers.{li}.mlp.down_proj", mlp.down_proj))
+    return found
+
+
+def test_bug3_1_l5_esg_never_corrupts_non_swiglu_and_adaptive_gate_consistent(tmp_path: Path) -> None:
+    """BUG-3(1): `use_esg=True` + `adaptive_fwht_gate=True` on real `FastQwen3Model` preserves cos > 0.90 everywhere."""
+    ref_model = _build_tiny_real_qwen3_model(seed=404)
+    dst_model = _build_tiny_real_qwen3_model(seed=404)
+    rng = np.random.default_rng(4041)
+
+    # Anisotropic curvature on EVERY projection stem (GDN, FullAttn, Dense MLP)
+    h_aniso = np.ones((128,), dtype=np.float32)
+    h_aniso[:16] = 25.0
+    h_map = {
+        "layers.0.linear_attn.in_proj_qkv": h_aniso,
+        "layers.0.linear_attn.in_proj_z": h_aniso,
+        "layers.0.linear_attn.in_proj_b": h_aniso,
+        "layers.0.linear_attn.in_proj_a": h_aniso,
+        "layers.0.linear_attn.out_proj": h_aniso,
+        "layers.0.mlp.gate_proj": h_aniso,
+        "layers.0.mlp.up_proj": h_aniso,
+        "layers.0.mlp.down_proj": h_aniso,
+        "layers.1.self_attn.q_proj": h_aniso,
+        "layers.1.self_attn.k_proj": h_aniso,
+        "layers.1.self_attn.v_proj": h_aniso,
+        "layers.1.self_attn.o_proj": h_aniso,
+        "layers.1.mlp.gate_proj": h_aniso,
+        "layers.1.mlp.up_proj": h_aniso,
+        "layers.1.mlp.down_proj": h_aniso,
+    }
+
+    # Direct check: standalone `_select_l5_linear_with_optional_h_diag` with `use_esg=True` + `adaptive_fwht_gate=True`
+    # MUST NOT permute standalone linear or compare unpermuted w_np against permuted deq_zero!
+    standalone = nn.Linear(128, 64, bias=False)
+    standalone.weight = mx.array((rng.standard_normal((64, 128)) * 0.08).astype(np.float32), dtype=mx.bfloat16)
+    x_probe = mx.array((rng.standard_normal((4, 128)) * 0.3).astype(np.float32), dtype=mx.bfloat16)
+    spec = {
+        "box_bits": 4,
+        "symmetric": True,
+        "use_subgain": True,
+        "dual_grid": False,
+        "input_transform": "fwht64",
+        "rht_seed": 0,
+        "rht_block_size": 64,
+    }
+    l5_standalone = _select_l5_linear_with_optional_h_diag(
+        standalone,
+        spec,
+        encoder_mode="fast",
+        backend="simdgroup",
+        alpha_grid=None,
+        h_diag=h_aniso,
+        adaptive_fwht_gate=True,
+        use_esg=True,
+    )
+    y_st_ref = standalone(x_probe)
+    y_st_l5 = l5_standalone(x_probe)
+    mx.eval(y_st_ref, y_st_l5)
+    assert _cos(y_st_ref, y_st_l5) > 0.95, f"Standalone L5 corrupted under use_esg=True: cos={_cos(y_st_ref, y_st_l5):.4f}"
+
+    l5_dir = tmp_path / "qwen3_l5_esg"
+    save_l5_model_dir(
+        ref_model,
+        l5_dir,
+        box_bits=4,
+        input_transform="fwht64",
+        h_diag_map=h_map,
+        adaptive_fwht_gate=True,
+        use_esg=True,
+    )
+    assert install_l5_adapters_from_dir(dst_model, l5_dir, backend="simdgroup") == [0, 1]
+
+    # 100% linear conversion check
+    leafs = _iter_qwen3_decoder_linears(dst_model)
+    assert len(leafs) > 0
+    for name, mod in leafs:
+        assert isinstance(mod, L5Linear), f"{name} was not converted to L5Linear (got {type(mod)})"
+
+    # Per-projection cosine > 0.90 on EVERY GDN, FullAttn, and Dense MLP projection
+    x_in = mx.array((rng.standard_normal((4, 128)) * 0.3).astype(np.float32), dtype=mx.bfloat16)
+    gdn_ref_in = ref_model.layers[0].linear_attn.in_group(x_in)
+    gdn_l5_in = dst_model.layers[0].linear_attn.in_group(x_in)
+    for k in ("qkv", "z", "b", "a"):
+        mx.eval(gdn_ref_in[k], gdn_l5_in[k])
+        c = _cos(gdn_ref_in[k], gdn_l5_in[k])
+        assert c > 0.90, f"GDN in_group[{k}] cos={c:.4f} <= 0.90"
+
+    c_gdn_o = _cos(ref_model.layers[0].linear_attn.out_proj(x_in), dst_model.layers[0].linear_attn.out_proj(x_in))
+    assert c_gdn_o > 0.90, f"GDN out_proj cos={c_gdn_o:.4f}"
+
+    fa_ref = ref_model.layers[1].self_attn.qkvg_group(x_in)
+    fa_l5 = dst_model.layers[1].self_attn.qkvg_group(x_in)
+    for k in ("q", "k", "v", "gate"):
+        mx.eval(fa_ref[k], fa_l5[k])
+        c = _cos(fa_ref[k], fa_l5[k])
+        assert c > 0.90, f"FullAttn qkvg_group[{k}] cos={c:.4f} <= 0.90"
+
+    c_fa_o = _cos(ref_model.layers[1].self_attn.o_proj(x_in), dst_model.layers[1].self_attn.o_proj(x_in))
+    assert c_fa_o > 0.90, f"FullAttn o_proj cos={c_fa_o:.4f}"
+
+    for li in (0, 1):
+        c_mlp = _cos(ref_model.layers[li].mlp(x_in), dst_model.layers[li].mlp(x_in))
+        assert c_mlp > 0.90, f"Layer {li} SwiGLUMLP cos={c_mlp:.4f}"
+
+    tok_ids = mx.array([[1, 7, 13, 21]], dtype=mx.int32)
+    logits_ref = ref_model(tok_ids)
+    logits_l5 = dst_model(tok_ids)
+    mx.eval(logits_ref, logits_l5)
+    assert _cos(logits_ref, logits_l5) > 0.90
+
+
+def test_bug3_2_and_3_e8_h_diag_map_no_fwht_and_gemma4_dict_roundtrip(tmp_path: Path) -> None:
+    """BUG-3(2) & (3): E8 with real NumPy h_diag_map, apply_fwht=False, per-proj manifest & Gemma-4 dict GeGLU."""
+    from fast_gemma4.model import Gemma4SwitchGLU, _SwitchProj
+    from fast_qwen4.model import Qwen4Config, _SwitchGLU
+
+    rng = np.random.default_rng(505)
+    e_cnt, h_dim, i_dim = 4, 128, 128
+    w_gu = mx.array((rng.standard_normal((e_cnt, 2 * i_dim, h_dim)) * 0.05).astype(np.float32), dtype=mx.bfloat16)
+    w_dn = mx.array((rng.standard_normal((e_cnt, h_dim, i_dim)) * 0.05).astype(np.float32), dtype=mx.bfloat16)
+    q4_cfg = Qwen4Config(
+        hidden_size=h_dim,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        moe_intermediate_size=i_dim,
+        num_experts=e_cnt,
+        num_experts_per_tok=2,
+    )
+
+    def _make_qwen4_sw_model() -> _ToyModel:
+        sw = _SwitchGLU(q4_cfg)
+        sw.gate_up_proj.weight = w_gu
+        sw.down_proj.weight = w_dn
+        layer = nn.Module()
+        layer.mlp = nn.Module()
+        layer.mlp.switch_mlp = sw
+        return _ToyModel([layer])
+
+    # Case A: Real NumPy h_diag_map on down_proj ONLY -> mixed (gate_up=fwht64, down=none) + ESG_8!
+    h_aniso = np.ones((i_dim,), dtype=np.float32)
+    h_aniso[:16] = 25.0
+    h_map_mixed = {"layers.0.mlp.switch_mlp.down_proj": h_aniso}
+
+    m_ref = _make_qwen4_sw_model()
+    m_dst = _make_qwen4_sw_model()
+    e8_dir_mixed = tmp_path / "e8_mixed_hdiag"
+    man_m = save_e8_model_dir(
+        m_ref,
+        e8_dir_mixed,
+        bits=3,
+        symmetric=True,
+        apply_fwht=True,
+        h_diag_map=h_map_mixed,
+        use_esg=True,
+    )
+    raw_man = json.loads((e8_dir_mixed / "e8_manifest.json").read_text(encoding="utf-8"))
+    assert raw_man["projection_specs"]["layers.0.mlp.switch_mlp.gate_up_proj"]["input_transform"] == "fwht64"
+    assert raw_man["projection_specs"]["layers.0.mlp.switch_mlp.down_proj"]["input_transform"] == "none"
+    assert man_m.projection_specs["layers.0.mlp.switch_mlp.down_proj"]["input_transform"] == "none"
+
+    assert install_e8_adapters_from_dir(m_dst, e8_dir_mixed, backend="simdgroup", grouped_min_tokens=4) == [0]
+    ad_m = m_dst.layers[0].mlp.switch_mlp
+    assert isinstance(ad_m, FastE8SwitchGLUAdapter)
+    assert ad_m.gate_up_proj.input_transform == "fwht64"
+    assert ad_m.down_proj.input_transform == "none"
+
+    x_bf = mx.array((rng.standard_normal((6, h_dim)) * 0.3).astype(np.float32), dtype=mx.bfloat16)
+    experts = mx.array([[0, 1], [1, 2], [2, 3], [3, 0], [0, 2], [1, 3]], dtype=mx.uint32)
+    # Dense CPU mx.gather_mm requires float32 for reference oracle
+    sw_ref_f32 = _SwitchGLU(q4_cfg)
+    sw_ref_f32.gate_up_proj.weight = w_gu.astype(mx.float32)
+    sw_ref_f32.down_proj.weight = w_dn.astype(mx.float32)
+    y_ref = sw_ref_f32(x_bf.astype(mx.float32), experts)
+    y_e8_grouped = ad_m(x_bf, experts)
+    y_e8_exact = ad_m(x_bf, experts, exact=True)
+    ds_e8, inv_e8 = ad_m.forward_sorted(x_bf, experts)
+    mx.eval(y_ref, y_e8_grouped, y_e8_exact, ds_e8, inv_e8)
+    assert _cos(y_ref, y_e8_grouped) > 0.90
+    assert _cos(y_ref, y_e8_exact) > 0.90
+    assert _cos(y_ref, ds_e8[inv_e8].reshape(6, 2, h_dim)) > 0.90
+
+    # Case B: Both projections packed with `apply_fwht=False` + real NumPy h_diag_map on both
+    h_map_both = {
+        "layers.0.mlp.switch_mlp.gate_up_proj": h_aniso,
+        "layers.0.mlp.switch_mlp.down_proj": h_aniso,
+    }
+    m_dst_nofwht = _make_qwen4_sw_model()
+    e8_dir_nofwht = tmp_path / "e8_no_fwht"
+    save_e8_model_dir(
+        m_ref,
+        e8_dir_nofwht,
+        bits=3,
+        symmetric=True,
+        apply_fwht=False,
+        h_diag_map=h_map_both,
+        use_esg=True,
+    )
+    assert install_e8_adapters_from_dir(m_dst_nofwht, e8_dir_nofwht, backend="simdgroup", grouped_min_tokens=4) == [0]
+    ad_nf = m_dst_nofwht.layers[0].mlp.switch_mlp
+    assert ad_nf.gate_up_proj.input_transform == "none"
+    assert ad_nf.down_proj.input_transform == "none"
+    y_nf = ad_nf(x_bf, experts)
+    mx.eval(y_nf)
+    assert _cos(y_ref, y_nf) > 0.90
+
+    # Case C: Gemma-4 dict layer with real `Gemma4SwitchGLU` (GeGLU) + 3D singleton call!
+    g4_ref_sw_f32 = Gemma4SwitchGLU(
+        _SwitchProj(w_gu.astype(mx.float32)), _SwitchProj(w_dn.astype(mx.float32))
+    )
+    g4_model_src = _ToyModel([{"moe_experts": Gemma4SwitchGLU(_SwitchProj(w_gu), _SwitchProj(w_dn))}])
+    g4_model_dst = _ToyModel([{"moe_experts": Gemma4SwitchGLU(_SwitchProj(w_gu), _SwitchProj(w_dn))}])
+    e8_g4_dir = tmp_path / "e8_gemma4_dict"
+    save_e8_model_dir(
+        g4_model_src,
+        e8_g4_dir,
+        bits=3,
+        symmetric=True,
+        apply_fwht=False,
+        h_diag_map=h_map_both,
+        use_esg=True,
+    )
+    assert install_e8_adapters_from_dir(g4_model_dst, e8_g4_dir, backend="simdgroup", grouped_min_tokens=4) == [0]
+    g4_ad = g4_model_dst.layers[0]["moe_experts"]
+    assert isinstance(g4_ad, FastE8SwitchGLUAdapter) and g4_ad.act == "geglu"
+
+    h_3d = mx.array((rng.standard_normal((1, 4, h_dim)) * 0.3).astype(np.float32), dtype=mx.bfloat16)
+    idx_3d = mx.array([[[0, 1], [1, 2], [2, 3], [3, 0]]], dtype=mx.uint32)
+    w_3d = mx.array([[[0.6, 0.4], [0.7, 0.3], [0.5, 0.5], [0.8, 0.2]]], dtype=mx.float32)
+    y_g4_ref = g4_ref_sw_f32(h_3d.astype(mx.float32), idx_3d, w_3d)
+    y_g4_e8 = g4_ad(h_3d, idx_3d, w_3d, singleton=False)
+    y_g4_e8_s = g4_ad(h_3d, idx_3d, w_3d, singleton=True)
+    mx.eval(y_g4_ref, y_g4_e8, y_g4_e8_s)
+    assert _cos(y_g4_ref, y_g4_e8) > 0.90
+    assert _cos(y_g4_ref, y_g4_e8_s) > 0.90
+
+
+def test_bug3_4_l5_and_xort_gemma4_dict_geglu_qkv_splits_and_qwen4_contract(tmp_path: Path) -> None:
+    """BUG-3(4): Gemma-4 dict GeGLU + singleton + qkv split refresh & Qwen4 forward_sorted/exact contracts."""
+    from fast_gemma4.model import Gemma4SwitchGLU, _SwitchProj
+    from fast_qwen4.model import Qwen4Config, _SwitchGLU
+
+    rng = np.random.default_rng(606)
+    e_cnt, h_dim, i_dim = 4, 128, 128
+    q_dim, kv_dim = 128, 128
+    q4_cfg = Qwen4Config(
+        hidden_size=h_dim,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        moe_intermediate_size=i_dim,
+        num_experts=e_cnt,
+        num_experts_per_tok=2,
+    )
+
+    def _lin(out_d: int, in_d: int) -> nn.Linear:
+        m = nn.Linear(in_d, out_d, bias=False)
+        m.weight = mx.array((rng.standard_normal((out_d, in_d)) * 0.05).astype(np.float32), dtype=mx.bfloat16)
+        return m
+
+    w_gu_e = mx.array((rng.standard_normal((e_cnt, 2 * i_dim, h_dim)) * 0.05).astype(np.float32), dtype=mx.bfloat16)
+    w_dn_e = mx.array((rng.standard_normal((e_cnt, h_dim, i_dim)) * 0.05).astype(np.float32), dtype=mx.bfloat16)
+    qkv_base = _lin(q_dim + kv_dim, h_dim)
+    o_base = _lin(h_dim, h_dim)
+    gu_base = _lin(2 * i_dim, h_dim)
+    dn_base = _lin(h_dim, i_dim)
+
+    def _make_gemma4_dict_model() -> _ToyModel:
+        q_sp = nn.Linear(h_dim, q_dim, bias=False)
+        q_sp.weight = mx.contiguous(qkv_base.weight[:q_dim])
+        kv_sp = nn.Linear(h_dim, kv_dim, bias=False)
+        kv_sp.weight = mx.contiguous(qkv_base.weight[q_dim:])
+        qkv_c = nn.Linear(h_dim, q_dim + kv_dim, bias=False)
+        qkv_c.weight = mx.contiguous(qkv_base.weight)
+        o_c = nn.Linear(h_dim, h_dim, bias=False)
+        o_c.weight = mx.contiguous(o_base.weight)
+        gu_c = nn.Linear(h_dim, 2 * i_dim, bias=False)
+        gu_c.weight = mx.contiguous(gu_base.weight)
+        dn_c = nn.Linear(i_dim, h_dim, bias=False)
+        dn_c.weight = mx.contiguous(dn_base.weight)
+        return _ToyModel(
+            [
+                {
+                    "n_q_heads": 2,
+                    "head_dim": 64,
+                    "qkv_proj": qkv_c,
+                    "q_proj_split": q_sp,
+                    "kv_proj_only": kv_sp,
+                    "_mpp_i8_qkv_proj": "stale_cache_sentinel",
+                    "o_proj": o_c,
+                    "gate_up_proj": gu_c,
+                    "down_proj": dn_c,
+                    "w_gu": mx.zeros((2 * i_dim, h_dim)),
+                    "w_dn": mx.zeros((h_dim, i_dim)),
+                    "moe_experts": Gemma4SwitchGLU(_SwitchProj(w_gu_e), _SwitchProj(w_dn_e)),
+                }
+            ]
+        )
+
+    h_aniso = np.ones((h_dim,), dtype=np.float32)
+    h_aniso[:16] = 16.0
+    h_map = {
+        "layers.0.self_attn.qkv_proj": h_aniso,
+        "layers.0.self_attn.o_proj": h_aniso,
+        "layers.0.mlp.down_proj": h_aniso,
+        "layers.0.mlp.switch_mlp.down_proj": h_aniso,
+    }
+
+    x_2d = mx.array((rng.standard_normal((4, h_dim)) * 0.3).astype(np.float32), dtype=mx.bfloat16)
+    h_3d = mx.array((rng.standard_normal((1, 4, h_dim)) * 0.3).astype(np.float32), dtype=mx.bfloat16)
+    idx_3d = mx.array([[[0, 1], [1, 2], [2, 3], [3, 0]]], dtype=mx.uint32)
+    w_3d = mx.array([[[0.6, 0.4], [0.7, 0.3], [0.5, 0.5], [0.8, 0.2]]], dtype=mx.float32)
+
+    ref_g4 = _make_gemma4_dict_model().layers[0]
+    ref_qkv = ref_g4["qkv_proj"](x_2d)
+    ref_o = ref_g4["o_proj"](x_2d)
+    g_r, u_r = mx.split(ref_g4["gate_up_proj"](x_2d), 2, axis=-1)
+    ref_dense_geglu = ref_g4["down_proj"]((nn.gelu_approx(g_r.astype(mx.float32)) * u_r.astype(mx.float32)).astype(x_2d.dtype))
+    ref_moe_f32 = Gemma4SwitchGLU(
+        _SwitchProj(w_gu_e.astype(mx.float32)), _SwitchProj(w_dn_e.astype(mx.float32))
+    )(h_3d.astype(mx.float32), idx_3d, w_3d)
+    mx.eval(ref_qkv, ref_o, ref_dense_geglu, ref_moe_f32)
+
+    # 1. L5 Gemma-4 dict roundtrip (with use_esg=True + adaptive_fwht_gate=True + h_diag_map)
+    l5_src = _make_gemma4_dict_model()
+    l5_dst = _make_gemma4_dict_model()
+    l5_dir = tmp_path / "gemma4_l5_full"
+    save_l5_model_dir(
+        l5_src,
+        l5_dir,
+        box_bits=4,
+        input_transform="fwht64",
+        h_diag_map=h_map,
+        adaptive_fwht_gate=True,
+        use_esg=True,
+    )
+    assert install_l5_adapters_from_dir(l5_dst, l5_dir, backend="simdgroup", grouped_min_tokens=4) == [0]
+    l0 = l5_dst.layers[0]
+    assert isinstance(l0["qkv_proj"], L5Linear)
+    assert isinstance(l0["q_proj_split"], L5Linear)
+    assert isinstance(l0["kv_proj_only"], L5Linear)
+    assert "_mpp_i8_qkv_proj" not in l0
+    assert isinstance(l0["moe_experts"], FastL5SwitchGLUAdapter) and l0["moe_experts"].act == "geglu"
+
+    got_qkv = l0["qkv_proj"](x_2d)
+    got_cat = mx.concatenate([l0["q_proj_split"](x_2d), l0["kv_proj_only"](x_2d)], axis=-1)
+    mx.eval(got_qkv, got_cat)
+    np.testing.assert_array_equal(
+        np.asarray(got_qkv.astype(mx.bfloat16).view(mx.uint16)),
+        np.asarray(got_cat.astype(mx.bfloat16).view(mx.uint16)),
+    )
+    assert _cos(ref_qkv, got_qkv) > 0.90
+    assert _cos(ref_o, l0["o_proj"](x_2d)) > 0.90
+    g_l5, u_l5 = mx.split(l0["gate_up_proj"](x_2d), 2, axis=-1)
+    got_dense_geglu = l0["down_proj"]((nn.gelu_approx(g_l5.astype(mx.float32)) * u_l5.astype(mx.float32)).astype(x_2d.dtype))
+    assert _cos(ref_dense_geglu, got_dense_geglu) > 0.90
+    assert _cos(ref_moe_f32, l0["moe_experts"](h_3d, idx_3d, w_3d, singleton=False)) > 0.90
+    assert _cos(ref_moe_f32, l0["moe_experts"](h_3d, idx_3d, w_3d, singleton=True)) > 0.90
+
+    # 2. XOR-Trellis Gemma-4 dict roundtrip (with real NumPy h_diag_map + moe_experts GeGLU + qkv splits)
+    xort_src = _make_gemma4_dict_model()
+    xort_dst = _make_gemma4_dict_model()
+    xort_dir = tmp_path / "gemma4_xort_full"
+    # Collect real per-channel activation curvature via collect_h_diag_map (non-uniform real NumPy arrays)
+    h_flat_f32 = h_3d.reshape(-1, h_dim).astype(mx.float32)
+    moe_dn_acts: list[np.ndarray] = []
+    for e_i in range(e_cnt):
+        gu_e = h_flat_f32 @ w_gu_e[e_i].astype(mx.float32).T
+        ge_i, ue_i = mx.split(gu_e, 2, axis=-1)
+        moe_dn_acts.append(np.asarray(nn.gelu_approx(ge_i) * ue_i))
+    xort_h_map = collect_h_diag_map(
+        {
+            "layers.0.self_attn.qkv_proj": [np.asarray(x_2d.astype(mx.float32))],
+            "layers.0.self_attn.o_proj": [np.asarray(x_2d.astype(mx.float32))],
+            "layers.0.mlp.down_proj": [
+                np.asarray((nn.gelu_approx(g_r.astype(mx.float32)) * u_r.astype(mx.float32)))
+            ],
+            "layers.0.mlp.switch_mlp.gate_up_proj": [np.asarray(h_flat_f32)],
+            "layers.0.mlp.switch_mlp.down_proj": moe_dn_acts,
+        }
+    )
+    save_xort_model_dir(xort_src, xort_dir, L=12, n_alpha=2, h_diag_map=xort_h_map)
+    assert install_xort_adapters_from_dir(xort_dst, xort_dir) == [0]
+    x0 = xort_dst.layers[0]
+    assert isinstance(x0["qkv_proj"], XortLinear)
+    assert isinstance(x0["q_proj_split"], XortLinear)
+    assert isinstance(x0["kv_proj_only"], XortLinear)
+    assert "_mpp_i8_qkv_proj" not in x0
+    assert isinstance(x0["moe_experts"], FastXortSwitchGLUAdapter) and x0["moe_experts"].act == "geglu"
+
+    got_xqkv = x0["qkv_proj"](x_2d)
+    got_xcat = mx.concatenate([x0["q_proj_split"](x_2d), x0["kv_proj_only"](x_2d)], axis=-1)
+    mx.eval(got_xqkv, got_xcat)
+    np.testing.assert_array_equal(
+        np.asarray(got_xqkv.astype(mx.bfloat16).view(mx.uint16)),
+        np.asarray(got_xcat.astype(mx.bfloat16).view(mx.uint16)),
+    )
+    assert _cos(ref_qkv, got_xqkv) > 0.90
+    assert _cos(ref_o, x0["o_proj"](x_2d)) > 0.90
+    g_x, u_x = mx.split(x0["gate_up_proj"](x_2d), 2, axis=-1)
+    got_x_geglu = x0["down_proj"]((nn.gelu_approx(g_x.astype(mx.float32)) * u_x.astype(mx.float32)).astype(x_2d.dtype))
+    assert _cos(ref_dense_geglu, got_x_geglu) > 0.90
+    assert _cos(ref_moe_f32, x0["moe_experts"](h_3d, idx_3d, w_3d, singleton=False)) > 0.90
+    assert _cos(ref_moe_f32, x0["moe_experts"](h_3d, idx_3d, w_3d, singleton=True)) > 0.90
+
+    # 3. Real Qwen4 `_SwitchGLU` call contract (`forward_sorted` + `exact=True/False`) on FastXortSwitchGLUAdapter
+    q4_sw_src = _SwitchGLU(q4_cfg)
+    q4_sw_src.gate_up_proj.weight = w_gu_e
+    q4_sw_src.down_proj.weight = w_dn_e
+    q4_sw_ref_f32 = _SwitchGLU(q4_cfg)
+    q4_sw_ref_f32.gate_up_proj.weight = w_gu_e.astype(mx.float32)
+    q4_sw_ref_f32.down_proj.weight = w_dn_e.astype(mx.float32)
+
+    q4_layer_src = nn.Module()
+    q4_layer_src.mlp = nn.Module()
+    q4_layer_src.mlp.switch_mlp = q4_sw_src
+    q4_layer_dst = nn.Module()
+    q4_layer_dst.mlp = nn.Module()
+    q4_layer_dst.mlp.switch_mlp = _SwitchGLU(q4_cfg)
+
+    x_2d_f32 = x_2d.astype(mx.float32)
+    q4_dn_acts: list[np.ndarray] = []
+    for e_i in range(e_cnt):
+        gu_q = x_2d_f32 @ w_gu_e[e_i].astype(mx.float32).T
+        gq_i, uq_i = mx.split(gu_q, 2, axis=-1)
+        q4_dn_acts.append(np.asarray(nn.silu(gq_i) * uq_i))
+    q4_h_map = collect_h_diag_map(
+        {
+            "layers.0.mlp.switch_mlp.gate_up_proj": [np.asarray(x_2d_f32)],
+            "layers.0.mlp.switch_mlp.down_proj": q4_dn_acts,
+        }
+    )
+
+    xort_q4_dir = tmp_path / "qwen4_xort_moe"
+    save_xort_model_dir(_ToyModel([q4_layer_src]), xort_q4_dir, L=12, n_alpha=2, h_diag_map=q4_h_map)
+    assert install_xort_adapters_from_dir(_ToyModel([q4_layer_dst]), xort_q4_dir) == [0]
+    x_sw = q4_layer_dst.mlp.switch_mlp
+    assert isinstance(x_sw, FastXortSwitchGLUAdapter) and x_sw.act == "swiglu"
+
+    exp_2d = mx.array([[0, 1], [1, 2], [2, 3], [3, 0]], dtype=mx.uint32)
+    y_q4_ref = q4_sw_ref_f32(x_2d.astype(mx.float32), exp_2d)
+    y_q4_x = x_sw(x_2d, exp_2d)
+    y_q4_x_exact = x_sw(x_2d, exp_2d, exact=True)
+    ds_x, inv_x = x_sw.forward_sorted(x_2d, exp_2d)
+    mx.eval(y_q4_ref, y_q4_x, y_q4_x_exact, ds_x, inv_x)
+    assert ds_x.shape == (8, 1, h_dim) and inv_x.shape == (8,)
+    assert _cos(y_q4_ref, y_q4_x) > 0.90
+    assert _cos(y_q4_ref, y_q4_x_exact) > 0.90
+    assert _cos(y_q4_ref, ds_x[inv_x].reshape(4, 2, h_dim)) > 0.90
+
+
+def test_bug3_5_xort_full_qwen3_100_percent_conversion_and_cosine(tmp_path: Path) -> None:
+    """BUG-3(5): `save_xort_model_dir` / `install_xort_adapters_from_dir` converts 100% of real `FastQwen3Model` linears."""
+    ref_model = _build_tiny_real_qwen3_model(seed=707)
+    dst_model = _build_tiny_real_qwen3_model(seed=707)
+    rng = np.random.default_rng(7071)
+
+    x_in = mx.array((rng.standard_normal((4, 128)) * 0.3).astype(np.float32), dtype=mx.bfloat16)
+    x_in_np = np.asarray(x_in.astype(mx.float32))
+    # Collect realistic non-uniform NumPy h_diag_map from actual activations
+    gu0_r = ref_model.layers[0].mlp.gate_up(x_in)
+    gu1_r = ref_model.layers[1].mlp.gate_up(x_in)
+    h_map = collect_h_diag_map(
+        {
+            "layers.0.linear_attn.in_proj_qkv": [x_in_np],
+            "layers.0.linear_attn.out_proj": [x_in_np],
+            "layers.0.mlp.down_proj": [
+                np.asarray((nn.silu(gu0_r["gate"].astype(mx.float32)) * gu0_r["up"].astype(mx.float32)))
+            ],
+            "layers.1.self_attn.q_proj": [x_in_np],
+            "layers.1.self_attn.o_proj": [x_in_np],
+            "layers.1.mlp.down_proj": [
+                np.asarray((nn.silu(gu1_r["gate"].astype(mx.float32)) * gu1_r["up"].astype(mx.float32)))
+            ],
+        }
+    )
+
+    xort_dir = tmp_path / "qwen3_xort_full"
+    man = save_xort_model_dir(ref_model, xort_dir, L=12, n_alpha=2, h_diag_map=h_map)
+    assert sorted(man.layer_files) == [0, 1]
+    assert install_xort_adapters_from_dir(dst_model, xort_dir) == [0, 1]
+
+    # Assert 100% of decoder linear buckets / projections are converted to XortLinear!
+    leafs = _iter_qwen3_decoder_linears(dst_model)
+    assert len(leafs) > 0
+    for name, mod in leafs:
+        assert isinstance(mod, XortLinear), f"{name} was NOT converted to XortLinear (got {type(mod)})"
+
+    # Assert cos > 0.90 on EVERY single projection + full model forward
+    gdn_ref_in = ref_model.layers[0].linear_attn.in_group(x_in)
+    gdn_x_in = dst_model.layers[0].linear_attn.in_group(x_in)
+    for k in ("qkv", "z", "b", "a"):
+        mx.eval(gdn_ref_in[k], gdn_x_in[k])
+        c = _cos(gdn_ref_in[k], gdn_x_in[k])
+        assert c > 0.90, f"Xort GDN in_group[{k}] cos={c:.4f} <= 0.90"
+
+    assert _cos(ref_model.layers[0].linear_attn.out_proj(x_in), dst_model.layers[0].linear_attn.out_proj(x_in)) > 0.90
+
+    fa_ref = ref_model.layers[1].self_attn.qkvg_group(x_in)
+    fa_x = dst_model.layers[1].self_attn.qkvg_group(x_in)
+    for k in ("q", "k", "v", "gate"):
+        mx.eval(fa_ref[k], fa_x[k])
+        c = _cos(fa_ref[k], fa_x[k])
+        assert c > 0.90, f"Xort FullAttn qkvg_group[{k}] cos={c:.4f} <= 0.90"
+
+    assert _cos(ref_model.layers[1].self_attn.o_proj(x_in), dst_model.layers[1].self_attn.o_proj(x_in)) > 0.90
+
+    for li in (0, 1):
+        gu_ref = ref_model.layers[li].mlp.gate_up(x_in)
+        gu_x = dst_model.layers[li].mlp.gate_up(x_in)
+        for gk in ("gate", "up"):
+            assert _cos(gu_ref[gk], gu_x[gk]) > 0.90, f"Xort Layer {li} mlp.{gk} cos"
+        assert _cos(ref_model.layers[li].mlp.down_proj(x_in), dst_model.layers[li].mlp.down_proj(x_in)) > 0.90
+        c_mlp = _cos(ref_model.layers[li].mlp(x_in), dst_model.layers[li].mlp(x_in))
+        assert c_mlp > 0.90, f"Xort Layer {li} SwiGLUMLP cos={c_mlp:.4f}"
+
+    tok_ids = mx.array([[1, 7, 13, 21]], dtype=mx.int32)
+    logits_ref = ref_model(tok_ids)
+    logits_x = dst_model(tok_ids)
+    mx.eval(logits_ref, logits_x)
+    assert _cos(logits_ref, logits_x) > 0.90

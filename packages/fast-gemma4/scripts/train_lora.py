@@ -32,7 +32,7 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -277,8 +277,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--proud-gamma",
         type=float,
-        default=0.01,
-        help="PROUD second-moment damping factor gamma (arXiv:2611.34078)",
+        default=None,
+        help="Optional fixed PROUD second-moment damping factor gamma; omit to use parameter-free OAS shrinkage (fs-ciex)",
+    )
+    ap.add_argument(
+        "--proud-shrinkage",
+        choices=("auto", "oas", "fixed"),
+        default="auto",
+        help="PROUD whitening shrinkage mode ('auto' defaults to 'oas' unless --proud-gamma is set)",
     )
     ap.add_argument(
         "--proud-lambda",
@@ -291,6 +297,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.15,
         help="hard per-token residual norm clamp max_ratio for proud_clamped / mol_proud_clamped",
+    )
+    ap.add_argument(
+        "--ood-eval-pairs",
+        type=Path,
+        default=None,
+        help="Optional JSON of held-out OOD/anchor pairs scored at eval checkpoints by OodEarlyAbortGuard",
+    )
+    ap.add_argument(
+        "--ood-early-abort",
+        action="store_true",
+        help="Enable OodEarlyAbortGuard early abort on anchor/OOD loss spikes during eval checkpoints",
+    )
+    ap.add_argument(
+        "--ood-max-anchor-loss-ratio",
+        type=float,
+        default=1.35,
+        help="Max anchor/OOD eval loss ratio vs baseline before OodEarlyAbortGuard aborts (default: 1.35)",
+    )
+    ap.add_argument(
+        "--ood-max-drop",
+        type=float,
+        default=0.02,
+        help="Max held-out OOD score drop vs baseline before OodEarlyAbortGuard aborts (default: 0.02)",
+    )
+    ap.add_argument(
+        "--ood-patience",
+        type=int,
+        default=1,
+        help="Consecutive failing eval checkpoints before OodEarlyAbortGuard aborts (default: 1)",
     )
     ap.add_argument("--val-loss-docs", type=int, default=96, help="held-out docs scored at each eval")
     ap.add_argument("--resume", action="store_true", help="continue from adapters_last + train_state.json")
@@ -345,7 +380,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def resolve_anti_forgetting_config(args: argparse.Namespace) -> dict[str, Any]:
-    """Validate opt-in `--anti-forgetting` CLI options (`fs-c3tf`; zero MLX import)."""
+    """Validate opt-in `--anti-forgetting` CLI options (`fs-c3tf` + `fs-ciex` OAS; zero MLX import)."""
     mode = str(getattr(args, "anti_forgetting", "none"))
     if mode not in ("none", "proud_clamped", "nullspace_lora", "mol_proud_clamped"):
         raise ValueError(f"Unsupported --anti-forgetting mode: {mode!r}")
@@ -353,15 +388,23 @@ def resolve_anti_forgetting_config(args: argparse.Namespace) -> dict[str, Any]:
         return {"mode": "none", "enabled": False}
 
     nullspace_energy = float(args.nullspace_energy)
-    proud_gamma = float(args.proud_gamma)
+    raw_gamma = getattr(args, "proud_gamma", None)
+    raw_shrinkage = str(getattr(args, "proud_shrinkage", "auto"))
+    if raw_shrinkage not in ("auto", "oas", "fixed"):
+        raise ValueError(f"Unsupported --proud-shrinkage mode: {raw_shrinkage!r}")
+    shrinkage_mode = ("oas" if raw_gamma is None else "fixed") if raw_shrinkage == "auto" else raw_shrinkage
+    if raw_gamma is not None:
+        proud_gamma: float | None = float(raw_gamma)
+        if proud_gamma <= 0.0:
+            raise ValueError(f"--proud-gamma must be > 0, got {proud_gamma}")
+    else:
+        proud_gamma = 0.01 if shrinkage_mode == "fixed" else None
     proud_lambda = float(args.proud_lambda)
     clamp_ratio = float(args.residual_clamp_ratio)
     max_docs = int(args.clean_anchor_max_docs)
 
     if not (0.0 < nullspace_energy < 1.0):
         raise ValueError(f"--nullspace-energy must be in (0, 1), got {nullspace_energy}")
-    if proud_gamma <= 0.0:
-        raise ValueError(f"--proud-gamma must be > 0, got {proud_gamma}")
     if proud_lambda < 0.0:
         raise ValueError(f"--proud-lambda must be >= 0, got {proud_lambda}")
     if clamp_ratio <= 0.0:
@@ -383,11 +426,57 @@ def resolve_anti_forgetting_config(args: argparse.Namespace) -> dict[str, Any]:
         "clean_anchor_pairs": str(args.clean_anchor_pairs) if args.clean_anchor_pairs is not None else None,
         "clean_anchor_max_docs": max_docs,
         "nullspace_energy": nullspace_energy,
+        "proud_shrinkage_mode": shrinkage_mode,
         "proud_gamma": proud_gamma,
         "proud_lambda": proud_lambda,
         "residual_clamp_ratio": clamp_ratio,
         "linearly_mergeable": mode == "nullspace_lora",
     }
+
+
+def build_ood_early_abort_guard(args: argparse.Namespace) -> tuple[Any | None, Path | None]:
+    """Build optional `OodEarlyAbortGuard` + anchor/OOD pairs path from CLI args (zero MLX import)."""
+    enabled = bool(getattr(args, "ood_early_abort", False)) or getattr(args, "ood_eval_pairs", None) is not None
+    if not enabled:
+        return None, None
+    ood_pairs = getattr(args, "ood_eval_pairs", None) or getattr(args, "clean_anchor_pairs", None)
+    if ood_pairs is None and not getattr(args, "fuse_only", False):
+        raise ValueError("--ood-early-abort requires --ood-eval-pairs or --clean-anchor-pairs")
+    from fast_shared.subspace_adapter import OodEarlyAbortGuard  # noqa: PLC0415
+
+    guard = OodEarlyAbortGuard(
+        max_ood_drop=float(getattr(args, "ood_max_drop", 0.02)),
+        max_anchor_loss_ratio=float(getattr(args, "ood_max_anchor_loss_ratio", 1.35)),
+        patience=int(getattr(args, "ood_patience", 1)),
+        raise_on_abort=False,
+    )
+    return guard, (Path(ood_pairs) if ood_pairs is not None else None)
+
+
+def export_proud_adapter_npz(
+    dest_path: str | Path,
+    adapter: Any,
+    *,
+    target_key: str,
+    adapter_id: str = "proud_v1",
+    metadata: Mapping[str, Any] | None = None,
+) -> Path:
+    """Export trained PROUD `(P_fixed, B, norm_clamp_ratio)` into a loadable `proud_basis.npz`."""
+    import numpy as np  # noqa: PLC0415
+    from fast_shared.subspace_adapter import save_proud_adapter_npz  # noqa: PLC0415
+
+    p_np = np.ascontiguousarray(np.asarray(adapter.P_fixed, dtype=np.float32))
+    b_np = np.ascontiguousarray(np.asarray(adapter.B, dtype=np.float32))
+    meta_out = dict(metadata) if metadata is not None else {}
+    meta_out.setdefault("target_module_key", str(target_key))
+    return save_proud_adapter_npz(
+        dest_path,
+        p_fixed={str(target_key): p_np},
+        b_weights={str(target_key): b_np},
+        adapter_id=str(adapter_id),
+        norm_clamp_ratio=getattr(adapter, "norm_clamp_ratio", None),
+        metadata=meta_out,
+    )
 
 
 def project_lora_tree_grads_nullspace(grads: Any, p_perp_by_dim: dict[int, Any]) -> Any:
@@ -537,6 +626,7 @@ def main() -> int:
         ap.error("--pairs is required unless --fuse-only is given")
     try:
         anti_cfg = resolve_anti_forgetting_config(args)
+        ood_guard, ood_pairs_path = build_ood_early_abort_guard(args)
     except ValueError as exc:
         ap.error(str(exc))
 
@@ -771,6 +861,9 @@ def main() -> int:
         anti_mode = anti_cfg["mode"]
         nullspace_p_perp_by_dim: dict[int, Any] = {}
         terminal_subspace_adapter: Any = None
+        proud_target_key: str | None = None
+        proud_export_meta: dict[str, Any] = {}
+        proud_best_exported = False
         if anti_mode in ("proud_clamped", "mol_proud_clamped"):
             first_lora_layer = len(model.layers) - 1
             expected_lora_modules = 0
@@ -871,6 +964,30 @@ def main() -> int:
             def save_adapter(path: Path) -> None:
                 mx.save_safetensors(str(path), dict(tree_flatten(model.trainable_parameters())))
 
+            def _export_proud_npz() -> None:
+                if terminal_subspace_adapter is None or proud_target_key is None:
+                    return
+                mx.eval(terminal_subspace_adapter.B)
+                export_proud_adapter_npz(
+                    adapter_dir / "proud_basis.npz",
+                    terminal_subspace_adapter,
+                    target_key=proud_target_key,
+                    adapter_id=str(adapter_dir.name or "proud_v1"),
+                    metadata=proud_export_meta,
+                )
+
+            ood_eval_docs: list[tuple[list[int], int]] = []
+            ood_aborted_reason: str | None = None
+            if ood_guard is not None and ood_pairs_path is not None:
+                ood_raw = json.loads(ood_pairs_path.read_text(encoding="utf-8"))
+                if isinstance(ood_raw, dict):
+                    ood_seq = ood_raw.get("valid") or ood_raw.get("train") or []
+                else:
+                    ood_seq = ood_raw
+                ood_eval_docs = [(list(ids), int(p_len)) for ids, p_len in ood_seq[: max(1, int(args.clean_anchor_max_docs))]]
+                if not ood_eval_docs:
+                    raise ValueError(f"OOD eval pairs file contained zero sequences: {ood_pairs_path}")
+
             state: dict[str, Any] = {"batches_done": 0, "best_val": None, "best_step": 0, "val_history": []}
             if args.resume and state_path.is_file() and last_adapter_path.is_file():
                 state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -890,6 +1007,14 @@ def main() -> int:
                 )
                 state["best_val"] = v0
                 state["val_history"].append({"step": 0, "val_loss": round(v0, 5)})
+            if ood_guard is not None and ood_eval_docs and ood_guard.baseline_anchor_loss is None:
+                ood_loss_0 = eval_dataset_loss(model, ood_eval_docs, first_lora_layer)
+                ood_guard.check_step(0, anchor_loss=ood_loss_0)
+                print(
+                    f"   [Start] OOD/anchor baseline ({len(ood_eval_docs)} docs) loss = {ood_loss_0:.4f} "
+                    f"(max_ratio={ood_guard.max_anchor_loss_ratio:.2f}, patience={ood_guard.patience})",
+                    flush=True,
+                )
             v0 = float(state["val_history"][0]["val_loss"])
             best_val = float(state["best_val"])
             best_step = int(state["best_step"])
@@ -991,12 +1116,17 @@ def main() -> int:
                         g_acc += np.asarray(g_dw.astype(mx.float32), dtype=np.float64)
                         n_prev += 1
                     g_preview = g_acc / float(max(1, n_prev))
-                    proud = compute_proud_basis_fp64(
-                        c_clean,
-                        g_preview,
-                        rank=args.rank,
-                        gamma=anti_cfg["proud_gamma"],
-                    )
+                    proud_kw: dict[str, Any] = {
+                        "rank": args.rank,
+                        "shrinkage_mode": anti_cfg["proud_shrinkage_mode"],
+                    }
+                    if anti_cfg["proud_shrinkage_mode"] == "oas":
+                        proud_kw["n_samples"] = cov_col.num_sequences
+                    else:
+                        proud_kw["gamma"] = float(
+                            anti_cfg["proud_gamma"] if anti_cfg["proud_gamma"] is not None else 0.01
+                        )
+                    proud = compute_proud_basis_fp64(c_clean, g_preview, **proud_kw)
                     if anti_mode == "proud_clamped":
                         terminal_subspace_adapter = StationaryProudClampedAdapter(
                             proud["P"],
@@ -1011,18 +1141,27 @@ def main() -> int:
                             seed=args.seed,
                         )
                     wrapper.adapter = terminal_subspace_adapter
-                    np.savez(
-                        adapter_dir / "proud_basis.npz",
-                        P_fixed=proud["P"],
-                        iso_max_err=np.float64(proud["iso_max_err"]),
-                        cost_rel_err=np.float64(proud["cost_rel_err"]),
-                        whitened_capture=np.float64(proud["whitened_capture"]),
-                    )
+                    proud_target_key = f"layers.{len(tm_ref.layers) - 1}.mlp"
+                    proud_export_meta = {
+                        "anti_forgetting_mode": anti_mode,
+                        "target_module_key": proud_target_key,
+                        "shrinkage_mode": str(proud["shrinkage_mode"]),
+                        "oas_rho": proud.get("oas_rho"),
+                        "n_samples": proud.get("n_samples"),
+                        "iso_max_err": float(proud["iso_max_err"]),
+                        "cost_rel_err": float(proud["cost_rel_err"]),
+                        "whitened_capture": float(proud["whitened_capture"]),
+                    }
+                    _export_proud_npz()
+                    anti_cfg["proud_target_key"] = proud_target_key
+                    anti_cfg["proud_oas_rho"] = proud.get("oas_rho")
+                    anti_cfg["proud_n_samples"] = proud.get("n_samples")
                     anti_cfg["proud_iso_max_err"] = float(proud["iso_max_err"])
                     anti_cfg["proud_cost_rel_err"] = float(proud["cost_rel_err"])
                     anti_cfg["proud_whitened_capture"] = float(proud["whitened_capture"])
                     print(
                         f"   [anti-forgetting={anti_mode}] Calibrated PROUD basis r={proud['rank']} "
+                        f"shrinkage={proud['shrinkage_mode']} oas_rho={proud.get('oas_rho')} "
                         f"(iso_err={proud['iso_max_err']:.2e}, whitened_capture={proud['whitened_capture']:.3f}, "
                         f"clamp={anti_cfg['residual_clamp_ratio']}).",
                         flush=True,
@@ -1063,8 +1202,8 @@ def main() -> int:
                 prev_step_: int,
                 cur_step_: int,
                 shape_desc_: str,
-            ) -> bool:
-                nonlocal running_loss, running_cnt, best_val, best_step
+            ) -> str | None:
+                nonlocal running_loss, running_cnt, best_val, best_step, proud_best_exported, ood_aborted_reason
                 should_log = (
                     (prev_step_ // 50) < (cur_step_ // 50)
                     or prev_step_ == skip_batches
@@ -1088,21 +1227,25 @@ def main() -> int:
 
                 if args.smoke_steps and cur_step_ >= args.smoke_steps:
                     v_smoke = eval_dataset_loss(model, val_loss_set, first_lora_layer)
+                    _export_proud_npz()
                     print(
                         f"   [Smoke] post-{cur_step_}-batches val_loss ({len(val_loss_set)} docs) = {v_smoke:.4f}",
                         flush=True,
                     )
-                    return True
+                    return "smoke"
 
                 if (prev_step_ // args.eval_every) < (cur_step_ // args.eval_every) or cur_step_ == total_steps:
                     t_ev = time.perf_counter()
                     v_cur = eval_dataset_loss(model, val_loss_set, first_lora_layer)
-                    val_history.append({"step": cur_step_, "epoch": ep_idx_, "val_loss": round(v_cur, 5)})
+                    val_rec: dict[str, Any] = {"step": cur_step_, "epoch": ep_idx_, "val_loss": round(v_cur, 5)}
+                    val_history.append(val_rec)
                     marker = ""
                     if v_cur < best_val:
                         best_val = v_cur
                         best_step = cur_step_
                         save_adapter(best_adapter_path)
+                        _export_proud_npz()
+                        proud_best_exported = True
                         marker = " *BEST*"
                     # Only a batch count on an optimizer-step boundary is resumable without dropping gradients.
                     if acc_n == 0:
@@ -1124,10 +1267,24 @@ def main() -> int:
                         f"   >>> [Eval @ batch {cur_step_}] val_loss={v_cur:.4f} (ppl={math.exp(v_cur):.3f}, {time.perf_counter()-t_ev:.1f}s){marker}",
                         flush=True,
                     )
+                    if ood_guard is not None and ood_eval_docs:
+                        cur_anchor_loss = eval_dataset_loss(model, ood_eval_docs, first_lora_layer)
+                        ood_dec = ood_guard.check_step(cur_step_, anchor_loss=cur_anchor_loss)
+                        val_rec["ood_anchor_loss"] = round(cur_anchor_loss, 5)
+                        if ood_dec.anchor_loss_ratio is not None:
+                            val_rec["ood_anchor_loss_ratio"] = round(ood_dec.anchor_loss_ratio, 4)
+                        if ood_dec.should_abort:
+                            ood_aborted_reason = ood_dec.reason
+                            print(
+                                f"   >>> [OOD-ABORT @ batch {cur_step_}] {ood_dec.reason} "
+                                f"(anchor_loss={cur_anchor_loss:.4f}); aborting training early.",
+                                flush=True,
+                            )
+                            return "ood_abort"
                     gc.collect()
                     mx.clear_cache()
                     model.train()
-                return False
+                return None
 
             def _run_single_batch(batch: list[tuple[list[int], int]]) -> tuple[float, int, str]:
                 nonlocal acc_grads, acc_n, cur_lr
@@ -1240,8 +1397,11 @@ def main() -> int:
                                 f"SYS={sys_len}+K={win_len}x"
                                 f"{sum(sb.real_suffix_tokens for sb in suffix_bins) // max(1, win_len)}"
                             )
-                            if _maybe_log_eval_or_stop(ep_idx, prev_step, step, shape_desc):
+                            stop_signal = _maybe_log_eval_or_stop(ep_idx, prev_step, step, shape_desc)
+                            if stop_signal == "smoke":
                                 return 0
+                            if stop_signal == "ood_abort":
+                                break
                             continue
 
                     batch = batches[b_cursor]
@@ -1254,8 +1414,16 @@ def main() -> int:
                     running_loss += l_val
                     running_cnt += 1
                     toks_done += b_toks
-                    if _maybe_log_eval_or_stop(ep_idx, prev_step, step, shape_desc):
+                    stop_signal = _maybe_log_eval_or_stop(ep_idx, prev_step, step, shape_desc)
+                    if stop_signal == "smoke":
                         return 0
+                    if stop_signal == "ood_abort":
+                        break
+                if ood_aborted_reason is not None:
+                    break
+
+            if terminal_subspace_adapter is not None and not proud_best_exported:
+                _export_proud_npz()
 
             adapter_meta = {
                 "fine_tune_type": "qlora_8bit" if args.qlora_8bit else "lora",
@@ -1282,6 +1450,8 @@ def main() -> int:
                 "compiled_ce_adamw": bool(use_compile),
                 "effective_ckpt_tokens": int(eff_ckpt_tokens),
                 "anti_forgetting": anti_cfg,
+                "ood_aborted": ood_aborted_reason is not None,
+                "ood_abort_reason": ood_aborted_reason,
                 "val_history": val_history,
             }
             (adapter_dir / "adapter_config.json").write_text(

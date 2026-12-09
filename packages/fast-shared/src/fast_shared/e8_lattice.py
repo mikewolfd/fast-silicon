@@ -25,8 +25,8 @@ Apple Silicon MoE execution:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
@@ -56,6 +56,7 @@ DEFAULT_E8_GROUPED_MIN_TOKENS: int = 8
 DEFAULT_E8_FUSED_SWIGLU_MIN_ROWS: int = 256
 VALID_E8_BACKENDS: tuple[str, ...] = ("auto", "nax", "simdgroup")
 VALID_E8_COMPAND_MODES: tuple[str, ...] = ("none", "wc1_c")
+VALID_E8_INPUT_TRANSFORMS: tuple[str, ...] = ("fwht64", "none")
 
 # Promoted E8-2b WC1_C parameters (fs-pstv): non-uniform bit-1 step c_b1=1.75
 # with +-0.15625 mirrored shift encoded in IEEE-754 FP16 scales[g] sign bit
@@ -5775,6 +5776,41 @@ def fused_swiglu_fwht64(
 # ---------------------------------------------------------------------------
 
 
+def _validate_e8_input_transform(val: Any) -> str:
+    if not isinstance(val, str) or val not in VALID_E8_INPUT_TRANSFORMS:
+        raise ValueError(
+            f"Unsupported E8 input_transform={val!r}; expected one of {VALID_E8_INPUT_TRANSFORMS}"
+        )
+    return val
+
+
+def _normalize_e8_glu_act(act: str) -> str:
+    norm = str(act).strip().lower()
+    if norm in ("swiglu", "silu"):
+        return "swiglu"
+    if norm in ("geglu", "gelu", "gelu_approx"):
+        return "geglu"
+    raise ValueError(
+        f"Unsupported FastE8SwitchGLUAdapter act={act!r}; expected 'swiglu' or 'geglu'"
+    )
+
+
+def _lookup_e8_h_diag(h_diag_map: Mapping[str, Any] | None, stem: str) -> Any | None:
+    if not h_diag_map:
+        return None
+    val = h_diag_map.get(stem)
+    if val is not None:
+        return val
+    val = h_diag_map.get(f"model.{stem}")
+    if val is not None:
+        return val
+    if stem.startswith("model."):
+        val = h_diag_map.get(stem[len("model.") :])
+        if val is not None:
+            return val
+    return None
+
+
 class E8ExpertProjection(nn.Module):
     """Conway-Sloane algebraic ``E_8`` expert projection with decode + grouped NAX/MMA prefill."""
 
@@ -5786,6 +5822,7 @@ class E8ExpertProjection(nn.Module):
         bits: int = 3,
         symmetric: bool = True,
         compand_mode: str = "none",
+        input_transform: str = "fwht64",
         backend: str = "auto",
         cl1152_weights: mx.array | None = None,
         out_dim: int | None = None,
@@ -5797,6 +5834,7 @@ class E8ExpertProjection(nn.Module):
         if bits not in (2, 3):
             raise ValueError(f"Unsupported E8 bits={bits}; expected 2 or 3")
         _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
+        in_tf = _validate_e8_input_transform(input_transform)
         if backend not in VALID_E8_BACKENDS:
             raise ValueError(
                 f"Unsupported backend={backend!r}; expected one of {VALID_E8_BACKENDS}"
@@ -5836,6 +5874,7 @@ class E8ExpertProjection(nn.Module):
         self.bits = int(bits)
         self.symmetric = bool(symmetric)
         self.compand_mode = str(compand_mode)
+        self.input_transform = in_tf
         self.backend = str(backend)
         self.num_experts = num_experts
         self.out_dim = eff_out_dim
@@ -5850,7 +5889,8 @@ class E8ExpertProjection(nn.Module):
             "group_size": E8_GROUP_SIZE,
             "symmetric": self.symmetric,
             "compand_mode": self.compand_mode,
-            "rotation": "fwht64",
+            "rotation": self.input_transform,
+            "input_transform": self.input_transform,
             "backend": self.backend,
             "inline_cl1152": self.cl1152_weights is not None,
         }
@@ -5864,6 +5904,7 @@ class E8ExpertProjection(nn.Module):
         in_dim: int,
         symmetric: bool = True,
         compand_mode: str = "none",
+        input_transform: str = "fwht64",
         backend: str = "auto",
     ) -> E8ExpertProjection:
         """Construct an E8-2b projection directly from pre-packed ``cl_r4k1024`` inline weights."""
@@ -5873,11 +5914,17 @@ class E8ExpertProjection(nn.Module):
             bits=2,
             symmetric=symmetric,
             compand_mode=compand_mode,
+            input_transform=input_transform,
             backend=backend,
             cl1152_weights=cl1152_weights,
             out_dim=out_dim,
             in_dim=in_dim,
         )
+
+    def transform_input(self, x: mx.array) -> mx.array:
+        if self.input_transform == "fwht64":
+            return fwht64_metal(x)
+        return x
 
     def pack_inline_cl1152(self, *, release_separate: bool = True) -> bool:
         """Pack eligible ``bits == 2, K >= 1024`` weights into ``cl_r4k1024`` inline tiles.
@@ -6002,21 +6049,22 @@ class E8ExpertProjection(nn.Module):
         *,
         sorted_indices: bool = True,
     ) -> mx.array:
-        x_rot = fwht64_metal(x)
+        x_rot = self.transform_input(x)
         if sorted_indices and int(rhs.size) >= 64:
             return self.forward_rotated_grouped(x_rot, lhs, rhs, sorted_indices=True)
         return self.forward_rotated(x_rot, lhs, rhs)
 
 
 class FastE8SwitchGLUAdapter(nn.Module):
-    """Drop-in ``_SwitchGLU`` replacement combining grouped NAX/MMA E8 prefill + gated SwiGLU+FWHT64.
+    """Drop-in ``_SwitchGLU`` / ``Gemma4SwitchGLU`` replacement combining grouped NAX/MMA E8 prefill + gated activation.
 
     Dispatch policy:
       - Decode (``M_tok < grouped_min_tokens`` or ``exact=True``): ``gather_qmm_e8`` +
-        ``fused_swiglu`` + ``fwht64_metal`` (bit-exact decode & lowest launch overhead).
+        activation + optional ``fwht64_metal`` (honoring per-projection ``input_transform``).
       - Prefill / batched (``M_tok >= grouped_min_tokens``): ``gather_qmm_e8_grouped``
         (Apple10 NAX ``MPP::matmul2d`` on M5+, ``simdgroup_matrix`` fallback elsewhere)
-        plus ``fused_swiglu_fwht64`` gated to ``M_rows >= fused_swiglu_min_rows`` (default ``256``).
+        plus ``fused_swiglu_fwht64`` gated to ``act='swiglu'``, ``down_proj.input_transform='fwht64'``,
+        and ``M_rows >= fused_swiglu_min_rows`` (default ``256``).
     """
 
     def __init__(
@@ -6028,6 +6076,7 @@ class FastE8SwitchGLUAdapter(nn.Module):
         fused_swiglu_min_rows: int = DEFAULT_E8_FUSED_SWIGLU_MIN_ROWS,
         backend: str = "auto",
         fwht_fn: Any = None,
+        act: str = "swiglu",
     ) -> None:
         super().__init__()
         if grouped_min_tokens < 1:
@@ -6046,6 +6095,7 @@ class FastE8SwitchGLUAdapter(nn.Module):
         self.grouped_min_tokens = int(grouped_min_tokens)
         self.fused_swiglu_min_rows = int(fused_swiglu_min_rows)
         self.backend = str(backend)
+        self.act = _normalize_e8_glu_act(act)
         object.__setattr__(
             self, "_fwht_fn", fwht64_metal if fwht_fn is None else fwht_fn
         )
@@ -6056,25 +6106,46 @@ class FastE8SwitchGLUAdapter(nn.Module):
         dn_ok = self.down_proj.pack_inline_cl1152(release_separate=release_separate)
         return gu_ok, dn_ok
 
-    def _swiglu_fwht(self, gu: mx.array) -> mx.array:
-        n_rows = int(gu.size) // int(gu.shape[-1])
-        if n_rows >= self.fused_swiglu_min_rows:
-            return fused_swiglu_fwht64(gu)
-        from .gdn_kernels import fused_swiglu
+    def _transform_gu_input(self, x: mx.array) -> mx.array:
+        if getattr(self.gate_up_proj, "input_transform", "fwht64") == "fwht64":
+            return self._fwht_fn(x)
+        return x
 
-        gate, up = mx.split(gu, 2, axis=-1)
-        return self._fwht_fn(fused_swiglu(gate, up))
+    def _swiglu_fwht(self, gu: mx.array) -> mx.array:
+        dn_tf = getattr(self.down_proj, "input_transform", "fwht64")
+        n_rows = int(gu.size) // int(gu.shape[-1])
+        if self.act == "swiglu":
+            if dn_tf == "fwht64" and n_rows >= self.fused_swiglu_min_rows:
+                return fused_swiglu_fwht64(gu)
+            from .gdn_kernels import fused_swiglu
+
+            gate, up = mx.split(gu, 2, axis=-1)
+            act = fused_swiglu(gate, up)
+        else:
+            gate, up = mx.split(gu, 2, axis=-1)
+            act = (
+                nn.gelu_approx(gate.astype(mx.float32)) * up.astype(mx.float32)  # guard: allow-fp32
+            ).astype(gu.dtype)
+        if dn_tf == "fwht64":
+            return self._fwht_fn(act)
+        return act
 
     def forward_sorted(
         self, x: mx.array, experts: mx.array
     ) -> tuple[mx.array, mx.array]:
         """Exact drop-in for ``_SwitchGLU.forward_sorted(x, experts)`` -> ``(down [M, 1, H], inv_order)``."""
-        m_tok = int(x.shape[0])
+        if int(experts.size) == 0:
+            return (
+                mx.zeros((0, 1, self.down_proj.out_dim), dtype=x.dtype),
+                mx.zeros((0,), dtype=mx.uint32),
+            )
+        x_2d = x if x.ndim == 2 else x.reshape(-1, int(x.shape[-1]))
+        m_tok = int(x_2d.shape[0])
         order = mx.argsort(experts.reshape(-1))
         rhs = experts.reshape(-1)[order].astype(mx.uint32)
         lhs = (order // int(experts.shape[-1])).astype(mx.uint32)
 
-        x_rot = self._fwht_fn(x)
+        x_rot = self._transform_gu_input(x_2d)
         if m_tok >= self.grouped_min_tokens:
             gu = self.gate_up_proj.forward_rotated_grouped(
                 x_rot, lhs, rhs, sorted_indices=True, backend=self.backend
@@ -6092,21 +6163,53 @@ class FastE8SwitchGLUAdapter(nn.Module):
         return down_2d[:, None, :], inv_order
 
     def __call__(
-        self, x: mx.array, experts: mx.array, *, exact: bool = False
+        self,
+        x: mx.array,
+        experts: mx.array,
+        top_k_weights: mx.array | None = None,
+        *,
+        exact: bool = False,
+        singleton: bool = False,
     ) -> mx.array:
-        """Exact drop-in for ``_SwitchGLU.__call__(x, experts, exact=...)`` -> ``(*experts.shape, H)``."""
-        m_tok = int(x.shape[0])
-        if exact or m_tok < self.grouped_min_tokens:
-            x_rot = self._fwht_fn(x)
-            gu = self.gate_up_proj.forward_rotated(x_rot, None, experts)
-            h_rot = self._swiglu_fwht(gu)
-            h_rot_2d = h_rot.reshape(-1, int(h_rot.shape[-1]))
-            rhs_1d = experts.reshape(-1).astype(mx.uint32)
-            down_2d = self.down_proj.forward_rotated(h_rot_2d, None, rhs_1d)
-            return down_2d.reshape(*experts.shape, int(x.shape[-1]))
+        """Drop-in for ``_SwitchGLU(x, experts, exact=...)`` and ``Gemma4SwitchGLU(h, idx, w, singleton=...)``."""
+        if singleton and x.ndim == 3 and int(x.shape[1]) > 1:
+            cols = [
+                self(
+                    x[:, t : t + 1],
+                    experts[:, t : t + 1],
+                    None if top_k_weights is None else top_k_weights[:, t : t + 1],
+                    exact=True,
+                    singleton=False,
+                )
+                for t in range(int(x.shape[1]))
+            ]
+            return mx.concatenate(cols, axis=1)
 
-        down, inv_order = self.forward_sorted(x, experts)
-        return down[inv_order].reshape(*experts.shape, int(x.shape[-1]))
+        h_dim = int(x.shape[-1])
+        if int(experts.size) == 0:
+            y = mx.zeros((*experts.shape, self.down_proj.out_dim), dtype=x.dtype)
+        else:
+            x_2d = x if x.ndim == 2 else x.reshape(-1, h_dim)
+            m_tok = int(x_2d.shape[0])
+            k_top = int(experts.shape[-1])
+            exp_2d = experts if experts.ndim == 2 else experts.reshape(m_tok, k_top)
+            if exact or singleton or m_tok < self.grouped_min_tokens:
+                x_rot = self._transform_gu_input(x_2d)
+                gu = self.gate_up_proj.forward_rotated(x_rot, None, exp_2d)
+                h_rot = self._swiglu_fwht(gu)
+                h_rot_2d = h_rot.reshape(-1, int(h_rot.shape[-1]))
+                rhs_1d = exp_2d.reshape(-1).astype(mx.uint32)
+                down_2d = self.down_proj.forward_rotated(h_rot_2d, None, rhs_1d)
+                y = down_2d.reshape(*experts.shape, self.down_proj.out_dim)
+            else:
+                down, inv_order = self.forward_sorted(x_2d, exp_2d)
+                y = down[inv_order].reshape(*experts.shape, self.down_proj.out_dim)
+
+        if top_k_weights is not None:
+            return (
+                mx.expand_dims(top_k_weights.astype(mx.float32), -1) * y.astype(mx.float32)  # guard: allow-fp32
+            ).sum(axis=-2).astype(y.dtype)
+        return y
 
 
 # ---------------------------------------------------------------------------
@@ -6123,6 +6226,25 @@ class E8LayerManifest:
     symmetric: bool
     layer_files: dict[int, str]
     compand_mode: str = "none"
+    input_transform: str = "fwht64"
+    projection_specs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    act: str = "swiglu"
+
+    def resolve_projection_spec(self, key_prefix: str) -> dict[str, Any]:
+        """Merge manifest defaults with any per-projection override in ``projection_specs``."""
+        norm = key_prefix[len("model.") :] if key_prefix.startswith("model.") else key_prefix
+        spec: dict[str, Any] = {
+            "input_transform": str(self.input_transform),
+            "compand_mode": str(self.compand_mode),
+        }
+        override = self.projection_specs.get(norm)
+        if override is None:
+            override = self.projection_specs.get(key_prefix)
+        if override is None:
+            override = self.projection_specs.get(f"model.{norm}")
+        if override is not None:
+            spec.update(override)
+        return spec
 
 
 def discover_e8_layer_files(
@@ -6149,6 +6271,35 @@ def discover_e8_layer_files(
         bits=bits,
         symmetric=symmetric,
     )
+    input_transform = _validate_e8_input_transform(
+        str(manifest.get("input_transform", "fwht64"))
+    )
+    act = _normalize_e8_glu_act(str(manifest.get("act", "swiglu")))
+
+    parsed_proj_specs: dict[str, dict[str, Any]] = {}
+    raw_proj_specs = manifest.get("projection_specs")
+    if raw_proj_specs is not None:
+        if not isinstance(raw_proj_specs, dict):
+            raise ValueError(f"Invalid 'projection_specs' in {manifest_p}: expected JSON object")
+        for raw_stem, raw_entry in raw_proj_specs.items():
+            if not isinstance(raw_entry, Mapping):
+                raise ValueError(
+                    f"Invalid projection_specs[{raw_stem!r}] in {manifest_p}: expected JSON object"
+                )
+            norm_stem = (
+                str(raw_stem)[len("model.") :]
+                if str(raw_stem).startswith("model.")
+                else str(raw_stem)
+            )
+            entry: dict[str, Any] = {}
+            if "input_transform" in raw_entry:
+                entry["input_transform"] = _validate_e8_input_transform(raw_entry["input_transform"])
+            if "compand_mode" in raw_entry:
+                entry["compand_mode"] = _validate_e8_compand_mode(
+                    str(raw_entry["compand_mode"]), bits=bits, symmetric=symmetric
+                )
+            if entry:
+                parsed_proj_specs[norm_stem] = entry
 
     raw_files = manifest.get("layer_files")
     if not isinstance(raw_files, dict) or not raw_files:
@@ -6180,6 +6331,9 @@ def discover_e8_layer_files(
         symmetric=symmetric,
         layer_files=dict(sorted(parsed_files.items())),
         compand_mode=compand_mode,
+        input_transform=input_transform,
+        projection_specs=parsed_proj_specs,
+        act=act,
     )
 
 
@@ -6218,6 +6372,13 @@ def load_e8_switch_glu_adapter(
     bits: int = 3,
     symmetric: bool = True,
     compand_mode: str = "none",
+    input_transform: str = "fwht64",
+    gu_compand_mode: str | None = None,
+    dn_compand_mode: str | None = None,
+    gu_input_transform: str | None = None,
+    dn_input_transform: str | None = None,
+    manifest: E8LayerManifest | None = None,
+    act: str | None = None,
     grouped_min_tokens: int = DEFAULT_E8_GROUPED_MIN_TOKENS,
     fused_swiglu_min_rows: int = DEFAULT_E8_FUSED_SWIGLU_MIN_ROWS,
     backend: str = "auto",
@@ -6229,17 +6390,44 @@ def load_e8_switch_glu_adapter(
     ``K >= DEFAULT_E8_CL1152_MIN_K`` are repacked layer-by-layer into ``cl_r4k1024``
     with immediate release of the separate ``(codes, scales)`` tensors (zero RAM spike).
     """
-    _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
+    pfx = f"layers.{int(layer_idx)}.mlp.switch_mlp"
+    gu_stem = f"{pfx}.gate_up_proj"
+    dn_stem = f"{pfx}.down_proj"
+    if manifest is not None:
+        gu_spec = manifest.resolve_projection_spec(gu_stem)
+        dn_spec = manifest.resolve_projection_spec(dn_stem)
+        eff_bits = int(manifest.bits)
+        eff_sym = bool(manifest.symmetric)
+        eff_gu_cm = gu_compand_mode if gu_compand_mode is not None else str(gu_spec["compand_mode"])
+        eff_dn_cm = dn_compand_mode if dn_compand_mode is not None else str(dn_spec["compand_mode"])
+        eff_gu_tf = gu_input_transform if gu_input_transform is not None else str(gu_spec["input_transform"])
+        eff_dn_tf = dn_input_transform if dn_input_transform is not None else str(dn_spec["input_transform"])
+        eff_act = act if act is not None else manifest.act
+    else:
+        eff_bits = int(bits)
+        eff_sym = bool(symmetric)
+        eff_gu_cm = gu_compand_mode if gu_compand_mode is not None else compand_mode
+        eff_dn_cm = dn_compand_mode if dn_compand_mode is not None else compand_mode
+        eff_gu_tf = gu_input_transform if gu_input_transform is not None else input_transform
+        eff_dn_tf = dn_input_transform if dn_input_transform is not None else input_transform
+        eff_act = act if act is not None else "swiglu"
+
+    _validate_e8_compand_mode(eff_gu_cm, bits=eff_bits, symmetric=eff_sym)
+    _validate_e8_compand_mode(eff_dn_cm, bits=eff_bits, symmetric=eff_sym)
+    _validate_e8_input_transform(eff_gu_tf)
+    _validate_e8_input_transform(eff_dn_tf)
+
     gu_codes, gu_scales, dn_codes, dn_scales = load_e8_layer_tensors(
         e8_dir, layer_idx, rel_file
     )
-    use_inline = bool(inline_2b and bits == 2 and _metal_active())
+    use_inline = bool(inline_2b and eff_bits == 2 and _metal_active())
     gu_proj = E8ExpertProjection(
         gu_codes,
         gu_scales,
-        bits=bits,
-        symmetric=symmetric,
-        compand_mode=compand_mode,
+        bits=eff_bits,
+        symmetric=eff_sym,
+        compand_mode=eff_gu_cm,
+        input_transform=eff_gu_tf,
         backend=backend,
         inline_decode=use_inline,
         release_separate=use_inline,
@@ -6248,9 +6436,10 @@ def load_e8_switch_glu_adapter(
     dn_proj = E8ExpertProjection(
         dn_codes,
         dn_scales,
-        bits=bits,
-        symmetric=symmetric,
-        compand_mode=compand_mode,
+        bits=eff_bits,
+        symmetric=eff_sym,
+        compand_mode=eff_dn_cm,
+        input_transform=eff_dn_tf,
         backend=backend,
         inline_decode=use_inline,
         release_separate=use_inline,
@@ -6262,6 +6451,7 @@ def load_e8_switch_glu_adapter(
         grouped_min_tokens=grouped_min_tokens,
         fused_swiglu_min_rows=fused_swiglu_min_rows,
         backend=backend,
+        act=eff_act,
     )
 
 
@@ -6276,24 +6466,41 @@ def install_e8_adapters_from_dir(
     inline_2b: bool = True,
     release_old: bool = True,
 ) -> list[int]:
-    """Install `FastE8SwitchGLUAdapter` layers from ``e8_dir`` onto an already-loaded model."""
+    """Install `FastE8SwitchGLUAdapter` layers from ``e8_dir`` onto an already-loaded model.
+
+    Supports both ``nn.Module`` decoder layers (``layer.mlp.switch_mlp``) and Gemma-4
+    dict-based decoder layers (``layer["moe_experts"]`` with ``act="geglu"``).
+    """
     manifest = discover_e8_layer_files(e8_dir, layers=layers)
+    model_layers = getattr(model, "layers", None)
+    if model_layers is None:
+        inner_m = getattr(model, "model", None)
+        model_layers = getattr(inner_m, "layers", None)
+    if not isinstance(model_layers, Sequence) or not model_layers:
+        raise ValueError("Model must expose a non-empty 'layers' sequence")
+
     installed: list[int] = []
     for li, rel_file in manifest.layer_files.items():
+        layer = model_layers[li]
+        is_plain_dict = isinstance(layer, dict) and not isinstance(layer, nn.Module)
+        eff_act = "geglu" if is_plain_dict else manifest.act
         adapter = load_e8_switch_glu_adapter(
             manifest.root,
             li,
             rel_file,
-            bits=manifest.bits,
-            symmetric=manifest.symmetric,
-            compand_mode=manifest.compand_mode,
+            manifest=manifest,
+            act=eff_act,
             grouped_min_tokens=grouped_min_tokens,
             fused_swiglu_min_rows=fused_swiglu_min_rows,
             backend=backend,
             inline_2b=inline_2b,
         )
-        old_sw = model.layers[li].mlp.switch_mlp
-        model.layers[li].mlp.switch_mlp = adapter
+        if is_plain_dict:
+            old_sw = layer.get("moe_experts")
+            layer["moe_experts"] = adapter
+        else:
+            old_sw = layer.mlp.switch_mlp
+            layer.mlp.switch_mlp = adapter
         installed.append(li)
         if release_old:
             del old_sw
@@ -6302,14 +6509,24 @@ def install_e8_adapters_from_dir(
 
 
 def _extract_e8_switch_weight(proj: Any) -> mx.array:
-    if hasattr(proj, "scales") and hasattr(proj, "weight"):
+    scales = getattr(proj, "scales", None)
+    if scales is not None and hasattr(proj, "weight"):
+        spec = getattr(proj, "spec", None)
+        if isinstance(spec, Mapping) and "bits" in spec and "group_size" in spec:
+            gs = int(spec["group_size"])
+            bits = int(spec["bits"])
+            mode = str(spec.get("mode", "affine"))
+        else:
+            gs = int(getattr(proj, "group_size", 64))
+            bits = int(getattr(proj, "bits", 4))
+            mode = str(getattr(proj, "mode", "affine"))
         return mx.dequantize(
             proj.weight,
-            proj.scales,
+            scales,
             getattr(proj, "biases", None),
-            group_size=int(getattr(proj, "group_size", 64)),
-            bits=int(getattr(proj, "bits", 4)),
-            mode=str(getattr(proj, "mode", "affine")),
+            group_size=gs,
+            bits=bits,
+            mode=mode,
         )
     return proj.weight
 
@@ -6323,17 +6540,18 @@ def save_e8_model_dir(
     symmetric: bool = True,
     compand_mode: str = "auto",
     apply_fwht: bool = True,
-    h_diag_map: dict[str, Any] | None = None,
+    h_diag_map: Mapping[str, Any] | None = None,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
     alpha_grid: tuple[float, ...] | None = None,
     chunk_experts: int = 32,
 ) -> E8LayerManifest:
-    """Quantize MoE ``switch_mlp`` layers layer-by-layer to ``e8_dir`` with ``e8_manifest.json``.
+    """Quantize MoE ``switch_mlp`` / Gemma-4 ``moe_experts`` layers layer-by-layer to ``e8_dir`` with ``e8_manifest.json``.
 
     Defaults to symmetric E8-2b with ``compand_mode='wc1_c'`` (``fs-pstv`` / ``fs-4egx``).
     When ``h_diag_map`` supplies diagonal curvature for a projection, routes through
-    ``quantize_e8_layer_weights(..., h_diag=...)`` (and optional SwiGLU ``ESG_8`` permutation).
+    ``quantize_e8_layer_weights(..., h_diag=...)`` (and optional paired SwiGLU/GeGLU ``ESG_8`` permutation)
+    and persists per-projection ``input_transform`` and ``compand_mode`` in ``e8_manifest.json``.
     """
     if bits not in (2, 3):
         raise ValueError(f"Unsupported E8 bits={bits}; expected 2 or 3")
@@ -6343,6 +6561,7 @@ def save_e8_model_dir(
         else compand_mode
     )
     _validate_e8_compand_mode(eff_compand, bits=bits, symmetric=symmetric)
+    default_in_tf = "fwht64" if bool(apply_fwht) else "none"
 
     e8_root = Path(e8_dir).expanduser().resolve()
     e8_root.mkdir(parents=True, exist_ok=True)
@@ -6356,6 +6575,8 @@ def save_e8_model_dir(
     num_layers = len(model_layers)
     target_layers = list(range(num_layers)) if layers is None else sorted({int(i) for i in layers})
     layer_files: dict[int, str] = {}
+    projection_specs: dict[str, dict[str, Any]] = {}
+    saw_dict_layer = False
     for li in target_layers:
         layer = model_layers[li]
         is_plain_dict = isinstance(layer, dict) and not isinstance(layer, nn.Module)
@@ -6363,6 +6584,8 @@ def save_e8_model_dir(
         sw = mlp if is_plain_dict else getattr(mlp, "switch_mlp", None)
         if sw is None:
             continue
+        if is_plain_dict:
+            saw_dict_layer = True
         if hasattr(sw, "gate_up_proj") and sw.gate_up_proj is not None:
             w_gu = _extract_e8_switch_weight(sw.gate_up_proj)
         elif hasattr(sw, "gate_proj") and hasattr(sw, "up_proj"):
@@ -6376,8 +6599,8 @@ def save_e8_model_dir(
         pfx = f"layers.{li}.mlp.switch_mlp"
         gu_stem = f"{pfx}.gate_up_proj"
         dn_stem = f"{pfx}.down_proj"
-        h_gu = None if not h_diag_map else (h_diag_map.get(gu_stem) or h_diag_map.get(f"model.{gu_stem}"))
-        h_dn = None if not h_diag_map else (h_diag_map.get(dn_stem) or h_diag_map.get(f"model.{dn_stem}"))
+        h_gu = _lookup_e8_h_diag(h_diag_map, gu_stem)
+        h_dn = _lookup_e8_h_diag(h_diag_map, dn_stem)
         if use_esg and h_dn is not None:
             from .weighted_cvp import apply_swiglu_esg_permutation
 
@@ -6388,14 +6611,18 @@ def save_e8_model_dir(
             w_gu = mx.concatenate([mx.array(w_g_p), mx.array(w_u_p)], axis=1)
             w_dn = mx.array(w_dn_p)
             h_dn = h_dn_p
+        gu_apply_fwht = bool(apply_fwht) if h_gu is None else False
+        dn_apply_fwht = bool(apply_fwht) if h_dn is None else False
+        gu_cm = "none" if h_gu is not None else eff_compand
+        dn_cm = "none" if h_dn is not None else eff_compand
         gu_c, gu_s = quantize_e8_layer_weights(
             w_gu,
             bits=bits,
-            apply_fwht=apply_fwht if h_gu is None else False,
+            apply_fwht=gu_apply_fwht,
             symmetric=symmetric,
             alpha_grid=alpha_grid,
             chunk_experts=chunk_experts,
-            compand_mode="none" if h_gu is not None else eff_compand,
+            compand_mode=gu_cm,
             h_diag=h_gu,
             use_esg=False,
             damp_ratio=damp_ratio,
@@ -6403,15 +6630,19 @@ def save_e8_model_dir(
         dn_c, dn_s = quantize_e8_layer_weights(
             w_dn,
             bits=bits,
-            apply_fwht=apply_fwht if h_dn is None else False,
+            apply_fwht=dn_apply_fwht,
             symmetric=symmetric,
             alpha_grid=alpha_grid,
             chunk_experts=chunk_experts,
-            compand_mode="none" if h_dn is not None else eff_compand,
+            compand_mode=dn_cm,
             h_diag=h_dn,
             use_esg=False,
             damp_ratio=damp_ratio,
         )
+        gu_tf = "fwht64" if gu_apply_fwht else "none"
+        dn_tf = "fwht64" if dn_apply_fwht else "none"
+        projection_specs[gu_stem] = {"input_transform": gu_tf, "compand_mode": gu_cm}
+        projection_specs[dn_stem] = {"input_transform": dn_tf, "compand_mode": dn_cm}
         rel = f"layer_{li:02d}.safetensors"
         mx.save_safetensors(
             str(e8_root / rel),
@@ -6428,10 +6659,14 @@ def save_e8_model_dir(
 
     if not layer_files:
         raise ValueError("No MoE switch_mlp layers found to pack into e8_dir")
+    eff_act = "geglu" if saw_dict_layer else "swiglu"
     manifest_payload = {
         "bits": int(bits),
         "symmetric": bool(symmetric),
         "compand_mode": str(eff_compand),
+        "input_transform": default_in_tf,
+        "act": eff_act,
+        "projection_specs": projection_specs,
         "layer_files": {str(k): v for k, v in sorted(layer_files.items())},
     }
     (e8_root / "e8_manifest.json").write_text(
@@ -6443,6 +6678,9 @@ def save_e8_model_dir(
         symmetric=bool(symmetric),
         layer_files=dict(sorted(layer_files.items())),
         compand_mode=str(eff_compand),
+        input_transform=default_in_tf,
+        projection_specs=projection_specs,
+        act=eff_act,
     )
 
 
@@ -6469,6 +6707,7 @@ __all__ = [
     "FastE8SwitchGLUAdapter",
     "VALID_E8_BACKENDS",
     "VALID_E8_COMPAND_MODES",
+    "VALID_E8_INPUT_TRANSFORMS",
     "dequantize_e8_2b_cl1152_np",
     "dequantize_e8_np",
     "discover_e8_layer_files",

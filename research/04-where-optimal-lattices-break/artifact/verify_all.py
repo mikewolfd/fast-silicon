@@ -4,9 +4,10 @@ Unified Reproducibility Suite for Paper #4:
 "Where Optimal Lattices Break"
 
 Runs:
-  1. `python3 -S -B verify_stdlib.py` (7 zero-float pure-stdlib checks: E_8, BW_16, BW_32,
-     L_5 cosets & exact |Aut(L_5)| = 10,158,080 / Sym^2_0 = D_0(31) (+) O(496), and
-     Lambda_24 exact p -> inf Case A deep-hole limit & pure-Q U_12/U_16 branching)
+  1. `python3 -S -B verify_stdlib.py` (8 zero-float pure-stdlib checks: E_8, BW_16, BW_32,
+     L_5 cosets & exact |Aut(L_5)| = 10,158,080 / Sym^2_0 = D_0(31) (+) O(496),
+     Lambda_24 exact p -> inf Case A deep-hole limit & pure-Q U_12/U_16 branching, and
+     narrow-sense sister twin L_5^(x^5) non-isometry & isospectrality)
   2. `p3_symbolic_theorem_verify.py` (exact SymPy Universal Multi-Shell L^p Theorem)
   3. `p3_a2_z2_verify.py` (50-dps A_2 direct polygon check)
   4. `p3_e8_continuous_and_exact_table.py` (45-digit certified p_*(E_8))
@@ -51,7 +52,7 @@ def main():
     t0 = time.perf_counter()
     py = sys.executable
     timings = {}
-    timings["verify_stdlib"] = run_step("1. Pure-stdlib zero-float suite (7 checks)", [py, "-S", "-B", "verify_stdlib.py"])
+    timings["verify_stdlib"] = run_step("1. Pure-stdlib zero-float suite (8 checks)", [py, "-S", "-B", "verify_stdlib.py"])
     timings["p3_symbolic"] = run_step("2. SymPy Universal L^p Curvature Theorem", [py, "p3_symbolic_theorem_verify.py"])
     timings["p3_a2_50dps"] = run_step("3. 50-dps A_2 direct polygon check", [py, "p3_a2_z2_verify.py"])
     timings["p3_e8_pstar"] = run_step("4. 45-digit certified p_*(E_8)", [py, "p3_e8_continuous_and_exact_table.py"])

@@ -28,6 +28,7 @@ from fast_shared.gdn_kernels import (
 from fast_shared.moe_qmv_metal import (
     DEFAULT_MOE_QMV_MAX_M,
     _apply_glu_act,
+    compute_mixed_prefill_split,
     gather_qmm_mixed_prefill,
     moe_qmv_mixed_switch_glu,
     moe_qmv_uniform_switch_glu,
@@ -1426,6 +1427,11 @@ class _SwitchGLU(nn.Module):
             rhs = flat_eids[order]
             lhs = (order // int(experts.shape[-1])).astype(mx.uint32)
             x_flat = mx.contiguous(x.reshape(-1, self._hidden_size))
+            split = (
+                compute_mixed_prefill_split(rhs, self._mixed_n_hot)
+                if 0 < self._mixed_n_hot < self._num_experts
+                else None
+            )
             gu = gather_qmm_mixed_prefill(
                 x_flat,
                 rhs,
@@ -1435,6 +1441,7 @@ class _SwitchGLU(nn.Module):
                 n_hot=self._mixed_n_hot,
                 num_experts=self._num_experts,
                 n_dim=2 * self._interm_size,
+                split=split,
             )
             g, u = mx.split(gu, 2, axis=-1)
             mid = _apply_glu_act(g, u, "silu")
@@ -1448,6 +1455,7 @@ class _SwitchGLU(nn.Module):
                 n_hot=self._mixed_n_hot,
                 num_experts=self._num_experts,
                 n_dim=self._hidden_size,
+                split=split,
             )
             return down[:, None, :], mx.argsort(order).astype(mx.uint32)
         order = mx.argsort(experts.reshape(-1))
