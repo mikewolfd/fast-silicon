@@ -9,13 +9,17 @@
     64,
     128
   ],
-  "default_max_tokens": 512,
+  "default_max_tokens": 768,
   "controlled_decode_max_tokens": 256,
   "json_formatting": {
     "style": "tokenizer_friendly",
-    "indent": 2,
+    "indent": null,
     "item_separator": ", ",
     "key_separator": ": ",
+    "prompt_schema_separators": [
+      ",",
+      ":"
+    ],
     "compact_separators_forbidden": true
   },
   "corpus_counts": {

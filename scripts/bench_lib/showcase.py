@@ -106,6 +106,14 @@ CAPACITY_CLIFF_STATUSES: tuple[str, ...] = (
 DEFAULT_ETL_CONFIG_PATH: Path = _REPO_ROOT / "configs" / "showcase_128_public_etl.json"
 DEFAULT_MIXED_PDF_CONFIG_PATH: Path = _REPO_ROOT / "configs" / "showcase_mixed_pdf.json"
 DEFAULT_LONGEMBED_CONTEXT_LENGTHS: tuple[int, ...] = (4096, 8192, 16384, 32768)
+DEFAULT_LONGEMBED_CORPUS_CAP: int = 50
+SMOKE_LONGEMBED_CORPUS_CAP: int = 12
+DEFAULT_LONGEMBED_DOC_POOLING: str = "w512_ov64_maxsim"
+DEFAULT_LONGEMBED_WINDOW_TOKENS: int = 512
+DEFAULT_LONGEMBED_WINDOW_OVERLAP: int = 64
+DEFAULT_EMB2_MAX_LENGTH: int = 2048
+DEFAULT_BGE_MAX_LENGTH: int = 512
+DEFAULT_OCR_RENDER_DPI: int = 300
 DEFAULT_ETL_BATCH_SIZES: tuple[int, ...] = (32, 64, 128)
 DEFAULT_CLIFF_BATCH_LADDER: tuple[int, ...] = (1, 4, 8, 16, 32, 64, 128)
 DEFAULT_CLIFF_CONTEXT_LADDER: tuple[int, ...] = (2048, 4096, 8192, 16384, 32768)
@@ -284,13 +292,75 @@ def probe_host_metadata_no_mlx(public_python: str | Path | None = None) -> dict[
 
 
 def _resolve_stock_snapshot_sha(stock_pkg: str) -> str:
-    from _outcome_public_backends import _STOCK_HF_REPOS
+    from _outcome_public_backends import (
+        _STOCK_HF_REPOS,
+        _has_complete_safetensors_snapshot,
+        resolve_public_cat5_vlm_snapshot,
+    )
+
+    if stock_pkg == "public-ovis-mlx-vlm":
+        snap, model_id = resolve_public_cat5_vlm_snapshot(stock_pkg)
+        if snap is None:
+            return "unpinned"
+        if snap.parent.name == "snapshots":
+            return f"{model_id}:{snap.name}"
+        h = hashlib.sha256()
+        for rel_name in ("sha256_manifest.json", "config.json", "model.safetensors.index.json"):
+            fp = snap / rel_name
+            if fp.is_file():
+                h.update(rel_name.encode("utf-8"))
+                h.update(fp.read_bytes())
+        return f"{model_id}:{h.hexdigest()[:12]}"
+
+    if stock_pkg == "public-gpt-oss":
+        for repo in _STOCK_HF_REPOS.get(stock_pkg, ()):
+            snap = resolve_hf_snapshot(repo)
+            if _has_complete_safetensors_snapshot(snap):
+                assert snap is not None
+                return str(snap.name)
+        return "unpinned"
 
     for repo in _STOCK_HF_REPOS.get(stock_pkg, ()):
         snap = resolve_hf_snapshot(repo)
         if snap is not None:
             return str(snap.name)
     return "unpinned"
+
+
+def _resolve_fast_ocr_model_id(ocr: Any | None = None) -> str:
+    """Resolve a canonical, leak-free ``model_id`` for ``fast-ocr`` without eagerly importing MLX."""
+    from _outcome_public_backends import _has_complete_safetensors_snapshot
+
+    if ocr is not None:
+        ovis_eng = getattr(ocr, "_ovis", None)
+        mdir = getattr(ovis_eng, "model_dir", None)
+        if mdir:
+            return Path(str(mdir)).name
+        mpath = getattr(ocr, "model_path", None)
+        if mpath:
+            return Path(str(mpath)).name
+
+    env_model = os.environ.get("FAST_OCR_MODEL_DIR", "").strip()
+    if env_model:
+        return Path(env_model).expanduser().name
+
+    x4v_env = os.environ.get("FAST_OCR_OVIS3_X4V_MODEL_DIR", "").strip()
+    x4v_cands = [Path(x4v_env).expanduser()] if x4v_env else []
+    x4v_cands.append(Path.home() / ".cache" / "fast-silicon" / "ovisocr3_x4v")
+    for cand in x4v_cands:
+        if _has_complete_safetensors_snapshot(cand) and (cand / "script_head_lead_w4.safetensors").is_file():
+            return "ovisocr3_x4v"
+
+    o3_env = os.environ.get("FAST_OCR_OVIS3_MODEL_DIR", "").strip()
+    o3_cands = [Path(o3_env).expanduser()] if o3_env else []
+    o3_cands.append(Path.home() / ".cache" / "fast-silicon" / "ovisocr3_8bit")
+    for cand in o3_cands:
+        if _has_complete_safetensors_snapshot(cand):
+            return "ovisocr3_8bit"
+
+    if _has_complete_safetensors_snapshot(resolve_hf_snapshot("mlx-community/OvisOCR2-8bit")):
+        return "mlx-community/OvisOCR2-8bit"
+    return "ovisocr2"
 
 
 def fold_showcase_manifest_sha(
@@ -557,6 +627,121 @@ def load_longembed_per_length(
             )
         out[ctx_len] = pack
     return out
+
+
+def select_capped_longembed_corpus(
+    pack: Mapping[str, Any],
+    *,
+    corpus_cap: int | None = DEFAULT_LONGEMBED_CORPUS_CAP,
+) -> tuple[list[str], int]:
+    """Select 100% of gold relevant doc IDs for ``pack['queries']`` plus sorted distractors up to ``corpus_cap``."""
+    corpus = pack.get("corpus") or {}
+    queries = pack.get("queries") or {}
+    qrels = pack.get("qrels") or {}
+    q_ids = sorted(queries.keys())
+    gold_dids = sorted(
+        {
+            did
+            for qid in q_ids
+            for did, rel in (qrels.get(qid) or {}).items()
+            if float(rel) > 0.0 and did in corpus
+        }
+    )
+    if corpus_cap is None:
+        return sorted(corpus.keys()), len(gold_dids)
+    gold_set = set(gold_dids)
+    target = max(len(gold_dids), max(1, int(corpus_cap)))
+    distractors = [did for did in sorted(corpus.keys()) if did not in gold_set][: max(0, target - len(gold_dids))]
+    return gold_dids + distractors, len(gold_dids)
+
+
+def _encode_multivector_via_ctx(
+    doc_ids: Sequence[str],
+    doc_texts: Sequence[str],
+    enc_ctx: Callable[[list[list[str]]], list[Any]],
+    *,
+    window_tokens: int = DEFAULT_LONGEMBED_WINDOW_TOKENS,
+    overlap: int = DEFAULT_LONGEMBED_WINDOW_OVERLAP,
+    embed_dim: int = 1024,
+) -> tuple[Any, Any]:
+    """Encode long documents into ``(flat_window_vecs, doc_offsets)`` via a contextual chunk adapter."""
+    import numpy as np
+
+    chunk_chars = max(256, int(window_tokens) * 4)
+    overlap_chars = max(0, min(chunk_chars // 2, int(overlap) * 4))
+    doc_groups: list[list[str]] = []
+    for did, text in zip(doc_ids, doc_texts):
+        if text and text.strip():
+            spans = chunk_document_char_spans(did, text, chunk_chars=chunk_chars, overlap_chars=overlap_chars)
+            doc_groups.append([ch.text for ch in spans] if spans else [text])
+        else:
+            doc_groups.append([""])
+    ctx_mats = enc_ctx(doc_groups)
+    offsets = [0]
+    mats_out: list[np.ndarray] = []
+    for mat in ctx_mats:
+        arr = np.asarray(mat, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        if arr.shape[0] == 0:
+            arr = np.zeros((1, embed_dim), dtype=np.float32)
+        mats_out.append(arr)
+        offsets.append(offsets[-1] + int(arr.shape[0]))
+    flat_wins = np.vstack(mats_out) if mats_out else np.zeros((0, embed_dim), dtype=np.float32)
+    return flat_wins, np.asarray(offsets, dtype=np.int32)
+
+
+def evaluate_windowed_maxsim_rankings(
+    q_ids: Sequence[str],
+    q_vecs: Any,
+    d_ids: Sequence[str],
+    flat_wins: Any,
+    doc_offsets: Any,
+    qrels: Mapping[str, Mapping[str, float]],
+    *,
+    agg: str = "maxsim",
+    k: int = 10,
+) -> dict[str, Any]:
+    """Score multi-window document embeddings via ``score_document_windows`` (mirroring ``benchmark_outcomes.py``)."""
+    import numpy as np
+    from fast_shared.outcome_eval.retrieval import check_embedding_validity, dcg_at_k
+    from fast_shared.retrieval_index import score_document_windows
+
+    q_arr = np.asarray(q_vecs, dtype=np.float64)
+    w_arr = np.asarray(flat_wins, dtype=np.float64)
+    if q_arr.size == 0 or w_arr.size == 0 or not d_ids:
+        return {"n_docs": len(d_ids), "ndcg@10": 0.0, "mrr@10": 0.0, "recall@10": 0.0}
+    win_sims = q_arr @ w_arr.T
+    doc_sims = score_document_windows(win_sims, doc_offsets, agg=agg)  # type: ignore[arg-type]
+    q_ok = check_embedding_validity(q_vecs, expect_unit_norm=True)
+    d_ok = bool(np.all(check_embedding_validity(flat_wins, expect_unit_norm=True)))
+    avail_dids = set(d_ids)
+    eff_k = min(int(k), len(d_ids))
+    per_ndcg: list[float] = []
+    per_mrr: list[float] = []
+    per_rec: list[float] = []
+    for qi, qid in enumerate(q_ids):
+        pos = {did: float(sc) for did, sc in (qrels.get(qid) or {}).items() if float(sc) > 0.0}
+        if not pos:
+            continue
+        row_sim = doc_sims[qi]
+        if not (bool(q_ok[qi]) and d_ok and pos.keys() <= avail_dids and bool(np.all(np.isfinite(row_sim)))):
+            per_ndcg.append(0.0)
+            per_mrr.append(0.0)
+            per_rec.append(0.0)
+            continue
+        order = np.argsort(-row_sim, kind="mergesort")[:eff_k]
+        rels = [pos.get(d_ids[int(di)], 0.0) for di in order]
+        idcg = dcg_at_k(sorted(pos.values(), reverse=True), k)
+        per_ndcg.append((dcg_at_k(rels, k) / idcg) if idcg > 0.0 else 0.0)
+        per_mrr.append(next((1.0 / float(ri + 1) for ri, rv in enumerate(rels) if rv > 0.0), 0.0))
+        per_rec.append(float(sum(1 for rv in rels if rv > 0.0)) / float(len(pos)))
+    return {
+        "n_docs": len(d_ids),
+        "ndcg@10": float(np.mean(per_ndcg)) if per_ndcg else 0.0,
+        "mrr@10": float(np.mean(per_mrr)) if per_mrr else 0.0,
+        "recall@10": float(np.mean(per_rec)) if per_rec else 0.0,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -922,6 +1107,8 @@ def run_bulk_indexing_workload(
     host_meta: Mapping[str, Any] | None = None,
     lock_sha: str = "unpinned",
     timeout_sec: float = 600.0,
+    longembed_corpus_cap: int | None = None,
+    emb2_max_length: int = DEFAULT_EMB2_MAX_LENGTH,
 ) -> dict[str, Any]:
     """Workload 1: Bulk real corpus indexing (``nanobeir_en``/``legalbench_rag`` + per-length ``LongEmbed``)."""
     pkg_filter = set(packages) if packages else None
@@ -931,6 +1118,12 @@ def run_bulk_indexing_workload(
         if pkg_filter is None or fp in pkg_filter or sp in pkg_filter
     ]
     passage_cap = 120 if smoke else 1500
+    eff_longembed_cap = (
+        max(1, int(longembed_corpus_cap))
+        if longembed_corpus_cap is not None
+        else (SMOKE_LONGEMBED_CORPUS_CAP if smoke else DEFAULT_LONGEMBED_CORPUS_CAP)
+    )
+    eff_emb2_max_len = max(1, min(2048, int(emb2_max_length)))
     ctx_lengths: tuple[int, ...] = (4096, 8192) if smoke else DEFAULT_LONGEMBED_CONTEXT_LENGTHS
     longembed_specs = build_longembed_per_length_specs(ctx_lengths)
     base_sha = hashlib.sha256(
@@ -944,7 +1137,18 @@ def run_bulk_indexing_workload(
     planned_arms: list[dict[str, Any]] = []
     for fast_pkg, stock_pkg in pairs:
         is_long = fast_pkg == "fast-pplx"
+        is_emb2 = fast_pkg == "fast-embeddinggemma-2"
         datasets = ["longembed:2wikimqa"] + [s["label"] for s in longembed_specs] if is_long else ["nanobeir_en", "legalbench_rag"]
+        arm_max_len = eff_emb2_max_len if is_emb2 else (DEFAULT_BGE_MAX_LENGTH if not is_long else None)
+        tag_parts: list[str] = []
+        if is_long:
+            tag_parts.append(f"lecap{eff_longembed_cap}_{DEFAULT_LONGEMBED_DOC_POOLING}")
+        elif is_emb2:
+            tag_parts.append(f"maxlen{eff_emb2_max_len}")
+        if smoke_tag:
+            tag_parts.append(smoke_tag)
+        pair_extra_tag = "_".join(tag_parts) if tag_parts else None
+
         arm_tuples: list[tuple[str, str, bool]] = [
             ("stock_vanilla", stock_pkg, False),
             ("stock_length_sorted", stock_pkg, True),
@@ -960,26 +1164,30 @@ def run_bulk_indexing_workload(
                     workload="bulk_indexing",
                     length_sorted=length_sorted,
                     batch_size=64 if not is_long else 8,
-                    extra_tag=smoke_tag,
+                    extra_tag=pair_extra_tag,
                     host_meta=host_meta,
                     public_python=public_python,
                 )
                 if target_pkg.startswith("public-")
                 else None
             )
-            planned_arms.append(
-                {
-                    "pair": f"{fast_pkg}_vs_{stock_pkg}",
-                    "arm": arm_name,
-                    "package": target_pkg,
-                    "length_sorted": length_sorted,
-                    "datasets": datasets,
-                    "per_length_longembed": is_long,
-                    "stock_cache_key": cache_key.digest() if cache_key is not None else None,
-                    "stock_cache_manifest_sha": cache_key.manifest_sha if cache_key is not None else None,
-                    "stock_cache_key_obj": cache_key,
-                }
-            )
+            planned_arm: dict[str, Any] = {
+                "pair": f"{fast_pkg}_vs_{stock_pkg}",
+                "arm": arm_name,
+                "package": target_pkg,
+                "length_sorted": length_sorted,
+                "datasets": datasets,
+                "per_length_longembed": is_long,
+                "stock_cache_key": cache_key.digest() if cache_key is not None else None,
+                "stock_cache_manifest_sha": cache_key.manifest_sha if cache_key is not None else None,
+                "stock_cache_key_obj": cache_key,
+            }
+            if is_long:
+                planned_arm["longembed_corpus_cap"] = eff_longembed_cap
+                planned_arm["doc_pooling"] = DEFAULT_LONGEMBED_DOC_POOLING
+            elif arm_max_len is not None:
+                planned_arm["max_length"] = arm_max_len
+            planned_arms.append(planned_arm)
 
     if dry_run:
         return {
@@ -987,6 +1195,9 @@ def run_bulk_indexing_workload(
             "status": "dry_run",
             "stock_mlx_only": bool(stock_mlx_only),
             "passage_cap": passage_cap,
+            "longembed_corpus_cap": eff_longembed_cap,
+            "longembed_doc_pooling": DEFAULT_LONGEMBED_DOC_POOLING,
+            "emb2_max_length": eff_emb2_max_len,
             "longembed_per_length_specs": longembed_specs,
             "arms": [{k: v for k, v in a.items() if k != "stock_cache_key_obj"} for a in planned_arms],
         }
@@ -1017,9 +1228,13 @@ def run_bulk_indexing_workload(
             "length_sorted": arm["length_sorted"],
             "passage_cap": passage_cap,
             "context_lengths": list(ctx_lengths),
+            "longembed_corpus_cap": eff_longembed_cap,
+            "doc_pooling": DEFAULT_LONGEMBED_DOC_POOLING,
             "cache_dir": str(resolve_cache_dir(cache_dir)),
             "smoke": bool(smoke),
         }
+        if arm.get("max_length") is not None:
+            worker_task["max_length"] = int(arm["max_length"])
         if pplx_mlx_path is not None:
             worker_task["pplx_mlx_path"] = str(pplx_mlx_path)
         res = _run_showcase_worker(
@@ -1060,6 +1275,9 @@ def run_bulk_indexing_workload(
         "workload": "bulk_indexing",
         "status": "ok",
         "passage_cap": passage_cap,
+        "longembed_corpus_cap": eff_longembed_cap,
+        "longembed_doc_pooling": DEFAULT_LONGEMBED_DOC_POOLING,
+        "emb2_max_length": eff_emb2_max_len,
         "longembed_per_length_specs": longembed_specs,
         "arms": arms_out,
         "attribution_ladders": ladders,
@@ -1101,7 +1319,7 @@ def run_shared_prefix_etl_workload(
         if batch_sizes is not None
         else ((32,) if smoke else tuple(int(b) for b in manifest.get("default_batch_sizes", DEFAULT_ETL_BATCH_SIZES)))
     )
-    free_max_tokens = int(manifest.get("default_max_tokens", 512))
+    free_max_tokens = int(manifest.get("default_max_tokens", 768))
     ctrl_max_tokens = int(manifest.get("controlled_decode_max_tokens", 256))
     eff_max_items = 16 if smoke else 128
     smoke_tag = f"smoke_{eff_max_items}" if smoke else None
@@ -1275,19 +1493,58 @@ def run_mixed_pdf_ocr_workload(
     host_meta: Mapping[str, Any] | None = None,
     lock_sha: str = "unpinned",
     timeout_sec: float = 600.0,
+    render_dpi: int = DEFAULT_OCR_RENDER_DPI,
 ) -> dict[str, Any]:
     """Workload 3: Real Mixed-PDF OCR comparing FastOCR(auto) vs forced raster VLM vs stock Ovis & pypdfium2."""
+    from _outcome_public_backends import resolve_public_cat5_vlm_snapshot
+
     manifest, manifest_sha = load_showcase_mixed_pdf_manifest(mixed_pdf_manifest_path)
+    eff_dpi = max(72, int(render_dpi))
+    fast_ocr_model_id = _resolve_fast_ocr_model_id(None)
+    _, public_ovis_model_id = resolve_public_cat5_vlm_snapshot("public-ovis-mlx-vlm")
     all_arms_spec: tuple[dict[str, Any], ...] = (
-        {"arm": "fast_ocr_auto", "package": "fast-ocr", "ocr_backend": "auto", "native_text_bypass": True},
-        {"arm": "fast_ocr_raster", "package": "fast-ocr", "ocr_backend": "ovis", "native_text_bypass": False},
-        {"arm": "public_ovis_mlx_vlm", "package": "public-ovis-mlx-vlm", "ocr_backend": "ovis", "native_text_bypass": False},
-        {"arm": "public_pypdfium2", "package": "public-pypdfium2", "ocr_backend": "pypdfium2", "native_text_bypass": True},
+        {
+            "arm": "fast_ocr_auto",
+            "package": "fast-ocr",
+            "ocr_backend": "auto",
+            "native_text_bypass": True,
+            "model_id": fast_ocr_model_id,
+            "render_dpi": eff_dpi,
+        },
+        {
+            "arm": "fast_ocr_raster",
+            "package": "fast-ocr",
+            "ocr_backend": "ovis",
+            "native_text_bypass": False,
+            "model_id": fast_ocr_model_id,
+            "render_dpi": eff_dpi,
+        },
+        {
+            "arm": "public_ovis_mlx_vlm",
+            "package": "public-ovis-mlx-vlm",
+            "ocr_backend": "ovis",
+            "native_text_bypass": False,
+            "model_id": public_ovis_model_id,
+            "render_dpi": eff_dpi,
+        },
+        {
+            "arm": "public_pypdfium2",
+            "package": "public-pypdfium2",
+            "ocr_backend": "pypdfium2",
+            "native_text_bypass": True,
+            "model_id": "pypdfium2",
+            "render_dpi": None,
+        },
     )
     arms_spec = tuple(sp for sp in all_arms_spec if (not stock_mlx_only) or sp["package"].startswith("public-"))
     planned: list[dict[str, Any]] = []
     for sp in arms_spec:
-        extra_tag = f"{sp['arm']}_smoke" if smoke else sp["arm"]
+        tag_parts = [str(sp["arm"]), f"model={sp['model_id']}"]
+        if sp["render_dpi"] is not None:
+            tag_parts.append(f"dpi={int(sp['render_dpi'])}")
+        if smoke:
+            tag_parts.append("smoke")
+        extra_tag = "|".join(tag_parts)
         key_obj = (
             build_showcase_stock_cache_key(
                 stock_pkg=sp["package"],
@@ -1319,6 +1576,7 @@ def run_mixed_pdf_ocr_workload(
             "stock_mlx_only": bool(stock_mlx_only),
             "manifest_id": manifest["manifest_id"],
             "manifest_sha256": manifest_sha,
+            "render_dpi": eff_dpi,
             "corpus_counts": manifest["corpus_counts"],
             "arms": [{k: v for k, v in a.items() if k != "stock_cache_key_obj"} for a in planned],
         }
@@ -1350,6 +1608,7 @@ def run_mixed_pdf_ocr_workload(
                 "package": arm["package"],
                 "ocr_backend": arm["ocr_backend"],
                 "native_text_bypass": arm["native_text_bypass"],
+                "render_dpi": arm["render_dpi"],
                 "mixed_pdf_manifest_path": str(mixed_pdf_manifest_path or DEFAULT_MIXED_PDF_CONFIG_PATH),
                 "cache_dir": str(resolve_cache_dir(cache_dir)),
                 "smoke": bool(smoke),
@@ -1382,6 +1641,7 @@ def run_mixed_pdf_ocr_workload(
         "status": "ok",
         "manifest_id": manifest["manifest_id"],
         "manifest_sha256": manifest_sha,
+        "render_dpi": eff_dpi,
         "corpus_counts": manifest["corpus_counts"],
         "arms": arms_out,
     }
@@ -2350,6 +2610,14 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
             guard.arm()
             if pkg_name == "fast-pplx" or pkg_name == "public-pplx":
                 # Real LongEmbed 2wikimqa + per-context-length passkey (never cross-length pooled!)
+                # Deterministically capped to all gold relevant docs + sorted distractors up to longembed_corpus_cap
+                # and scored via w512_ov64 windowed MaxSim (Dead-End #26) on both fast-pplx and public-pplx.
+                longembed_corpus_cap = (
+                    max(1, int(task["longembed_corpus_cap"]))
+                    if task.get("longembed_corpus_cap") is not None
+                    else (SMOKE_LONGEMBED_CORPUS_CAP if task.get("smoke") else DEFAULT_LONGEMBED_CORPUS_CAP)
+                )
+                req_doc_pooling = str(task.get("doc_pooling") or DEFAULT_LONGEMBED_DOC_POOLING)
                 per_len_packs = load_longembed_per_length(
                     "passkey",
                     context_lengths=ctx_lengths,
@@ -2366,6 +2634,8 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                     local_files_only=True,
                 )
                 pplx_res_obj: Any = None
+                enc_ctx_fn: Callable[[list[list[str]]], list[Any]] | None = None
+                eng_mv: Any = None
                 if pkg_name == "fast-pplx":
                     from fast_pplx.engine import FastPplx
 
@@ -2374,6 +2644,8 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                     pplx_res_obj = eng
                     enc_q = lambda txts: eng.encode_queries(txts, mode="hetero2", output_dtype="float32", normalize=True)
                     enc_d = lambda txts: eng.encode_documents(txts, mode="hetero2", output_dtype="float32", normalize=True)
+                    if req_doc_pooling != "single" and hasattr(eng, "encode_documents_multivector"):
+                        eng_mv = eng
                 else:
                     from _outcome_public_backends import build_public_cat1_adapter
 
@@ -2386,23 +2658,61 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                     pplx_res_obj = ad
                     enc_q = ad.enc_q
                     enc_d = ad.enc_d
+                    if req_doc_pooling != "single":
+                        enc_ctx_fn = getattr(ad, "enc_ctx", None)
+
+                use_windowed_maxsim = bool(
+                    req_doc_pooling != "single" and (eng_mv is not None or enc_ctx_fn is not None)
+                )
+                eff_doc_pooling = DEFAULT_LONGEMBED_DOC_POOLING if use_windowed_maxsim else "single"
 
                 try:
                     t0 = time.perf_counter()
                     ndcg_scores: list[float] = []
                     per_len_ndcg: dict[str, float] = {}
                     tot_docs = 0
+                    tot_gold_seeded = 0
                     tot_chars = 0
                     for lbl, pack in [("2wikimqa", wiki_pack)] + [(f"passkey_{L}", per_len_packs[L]) for L in ctx_lengths]:
-                        d_ids = sorted(pack["corpus"].keys())
+                        d_ids, n_gold = select_capped_longembed_corpus(pack, corpus_cap=longembed_corpus_cap)
                         q_ids = sorted(pack["queries"].keys())
                         d_txts = [pack["corpus"][i] for i in d_ids]
                         q_txts = [pack["queries"][i] for i in q_ids]
                         tot_docs += len(d_txts)
+                        tot_gold_seeded += n_gold
                         tot_chars += sum(len(x) for x in d_txts)
-                        d_vecs = enc_d(d_txts)
                         q_vecs = enc_q(q_txts)
-                        ev = evaluate_retrieval_rankings(q_ids, q_vecs, d_ids, d_vecs, pack["qrels"])
+                        if use_windowed_maxsim:
+                            if eng_mv is not None:
+                                flat_wins, doc_offsets = eng_mv.encode_documents_multivector(
+                                    d_txts,
+                                    window_tokens=DEFAULT_LONGEMBED_WINDOW_TOKENS,
+                                    context_tokens=2048,
+                                    overlap=DEFAULT_LONGEMBED_WINDOW_OVERLAP,
+                                    repeat_header_tokens=128,
+                                    mode="hetero2",
+                                    output_dtype="float32",
+                                    normalize=True,
+                                )
+                            else:
+                                assert enc_ctx_fn is not None
+                                import numpy as _np
+
+                                q_dim = int(_np.asarray(q_vecs).shape[1]) if len(q_vecs) else 1024
+                                flat_wins, doc_offsets = _encode_multivector_via_ctx(
+                                    d_ids,
+                                    d_txts,
+                                    enc_ctx_fn,
+                                    window_tokens=DEFAULT_LONGEMBED_WINDOW_TOKENS,
+                                    overlap=DEFAULT_LONGEMBED_WINDOW_OVERLAP,
+                                    embed_dim=q_dim,
+                                )
+                            ev = evaluate_windowed_maxsim_rankings(
+                                q_ids, q_vecs, d_ids, flat_wins, doc_offsets, pack["qrels"], agg="maxsim", k=10
+                            )
+                        else:
+                            d_vecs = enc_d(d_txts)
+                            ev = evaluate_retrieval_rankings(q_ids, q_vecs, d_ids, d_vecs, pack["qrels"])
                         sc = float(ev.get("ndcg@10", 0.0) or 0.0)
                         ndcg_scores.append(sc)
                         per_len_ndcg[lbl] = round(sc, 4)
@@ -2418,6 +2728,9 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                             "ndcg_at_10": round(sum(ndcg_scores) / max(1, len(ndcg_scores)), 4),
                             "per_length_ndcg_at_10": per_len_ndcg,
                             "n_docs": tot_docs,
+                            "n_gold_docs_seeded": tot_gold_seeded,
+                            "longembed_corpus_cap": longembed_corpus_cap,
+                            "doc_pooling": eff_doc_pooling,
                             "wall_sec": round(wall, 4),
                             "docs_per_sec": round(tot_docs / wall, 2),
                             "tok_per_sec": round(est_tokens / wall, 2),
@@ -2451,6 +2764,13 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                 for ch in chunk_document_char_spans(did, lb["corpus_texts"][did], chunk_chars=1024, overlap_chars=0)
             ][: max(1, passage_cap - len(nb_dids))]
 
+            is_emb2_pkg = pkg_name in ("fast-embeddinggemma-2", "public-embeddinggemma-2")
+            eff_max_len = (
+                int(task["max_length"])
+                if task.get("max_length") is not None
+                else (DEFAULT_EMB2_MAX_LENGTH if is_emb2_pkg else DEFAULT_BGE_MAX_LENGTH)
+            )
+
             close_obj: Any = None
             if pkg_name == "fast-bge-small":
                 from fast_bge_small.engine import FastBgeSmall
@@ -2474,14 +2794,23 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                     local_files_only=True,
                 )
                 close_obj = eng
-                enc_q = lambda txts: eng.encode_texts(txts, is_query=True, add_query_prefix=True)
-                enc_d = lambda txts: eng.encode_texts(txts, is_query=False, add_document_prefix=True)
+                enc_q = lambda txts: eng.encode_texts(
+                    txts, is_query=True, add_query_prefix=True, max_length=eff_max_len
+                )
+                enc_d = lambda txts: eng.encode_texts(
+                    txts, is_query=False, add_document_prefix=True, max_length=eff_max_len
+                )
             else:
                 from _outcome_public_backends import build_public_cat1_adapter
 
-                ad = build_public_cat1_adapter(pkg_name, tier="tier1", length_sorted=length_sorted)
+                ad_kw: dict[str, Any] = {"tier": "tier1", "length_sorted": length_sorted}
+                if is_emb2_pkg:
+                    ad_kw["max_length"] = eff_max_len
+                ad = build_public_cat1_adapter(pkg_name, **ad_kw)
                 enc_q = ad.enc_q_nb
                 enc_d = ad.enc_d_nb
+                if getattr(ad, "max_length", None) is not None:
+                    eff_max_len = int(ad.max_length)
                 close_obj = ad
 
             try:
@@ -2507,6 +2836,7 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                         "ndcg_at_10": round(ndcg, 4),
                         "n_docs": len(all_d_txts),
                         "n_gold_docs_seeded": len(gold_dids),
+                        "max_length": eff_max_len,
                         "wall_sec": round(wall, 4),
                         "docs_per_sec": round(len(all_d_txts) / wall, 2),
                         "tok_per_sec": round(est_tokens / wall, 2),
@@ -2523,12 +2853,12 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
             max_items=int(task.get("max_items") or 128),
         )
         schema = manifest["shared_json_schema"]
-        schema_str = json.dumps(schema, indent=2, ensure_ascii=False)
+        schema_str = json.dumps(schema, separators=(",", ":"), ensure_ascii=False)
         sys_prompt = f"{manifest['shared_system_prompt']}\n\nJSON Schema:\n{schema_str}"
         prompts = [f"Document ID: {it['id']}\n\n{it['text']}" for it in items]
         src_texts = [it["text"] for it in items]
         bsz = int(task.get("batch_size") or 32)
-        max_tokens = int(task.get("max_tokens") or 512)
+        max_tokens = int(task.get("max_tokens") or manifest.get("default_max_tokens") or 768)
         ignore_eos = bool(task.get("ignore_eos", False))
         length_sorted = bool(task.get("length_sorted", False))
 
@@ -2610,6 +2940,12 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
         native_pages = sum(1 for e in all_entries if e.get("expected_route") == "native_text")
         ocr_pages = sum(1 for e in all_entries if e.get("expected_route") == "ocr")
         outputs_by_id: dict[str, str] = {}
+        eff_render_dpi: int | None = (
+            None
+            if pkg_name == "public-pypdfium2"
+            else max(72, int(task.get("render_dpi") or DEFAULT_OCR_RENDER_DPI))
+        )
+        resolved_model_id: str = pkg_name
 
         with wired_limit():
             guard.arm()
@@ -2621,19 +2957,29 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                 ocr_backend = str(task.get("ocr_backend") or ("auto" if use_native else "ovis"))
                 ocr = FastOCR(backend=ocr_backend)
                 try:
+                    try:
+                        pdf_params = inspect.signature(ocr.ocr_pdf).parameters
+                        supports_dpi_kw = "dpi" in pdf_params or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in pdf_params.values()
+                        )
+                    except (TypeError, ValueError):
+                        supports_dpi_kw = False
                     for e in all_entries:
                         fp = cdir / e["cache_rel_path"]
                         if fp.suffix.lower() == ".pdf":
-                            pages_out = ocr.ocr_pdf(
-                                str(fp),
-                                page_indices=[int(e.get("page_index") or 0)],
-                                use_native_text=use_native,
-                            )
+                            pdf_kw: dict[str, Any] = {
+                                "page_indices": [int(e.get("page_index") or 0)],
+                                "use_native_text": use_native,
+                            }
+                            if supports_dpi_kw and eff_render_dpi is not None:
+                                pdf_kw["dpi"] = eff_render_dpi
+                            pages_out = ocr.ocr_pdf(str(fp), **pdf_kw)
                             first_pg = pages_out[0] if isinstance(pages_out, list) and pages_out else pages_out
                             outputs_by_id[e["id"]] = str(getattr(first_pg, "markdown", None) or getattr(first_pg, "text", "") or "")
                         else:
                             res = ocr.ocr_image(str(fp))
                             outputs_by_id[e["id"]] = str(getattr(res, "markdown", None) or getattr(res, "text", "") or "")
+                    resolved_model_id = _resolve_fast_ocr_model_id(ocr)
                 finally:
                     _safe_close(ocr)
             else:
@@ -2641,6 +2987,8 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                 from _outcome_public_backends import build_public_cat5_adapter
 
                 ad = build_public_cat5_adapter(pkg_name)
+                resolved_model_id = str(getattr(ad, "model_id", None) or getattr(ad, "default_label", pkg_name))
+                pdf_scale = float(eff_render_dpi or DEFAULT_OCR_RENDER_DPI) / 72.0
                 try:
                     for e in all_entries:
                         fp = cdir / e["cache_rel_path"]
@@ -2653,7 +3001,7 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                                 doc = pdfium.PdfDocument(str(fp))
                                 try:
                                     pg = doc[int(e.get("page_index") or 0)]
-                                    img = pg.render(scale=2.0).to_pil()
+                                    img = pg.render(scale=pdf_scale).to_pil()
                                     pg.close()
                                 finally:
                                     doc.close()
@@ -2713,6 +3061,8 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
         return _finish(
             {
                 "status": "ok",
+                "model_id": resolved_model_id,
+                "render_dpi": eff_render_dpi,
                 "n_pages": len(all_entries),
                 "native_route_pages": native_pages,
                 "ocr_route_pages": ocr_pages,
@@ -2843,8 +3193,8 @@ def _run_fast_llm_etl(
     reasons: list[str] = []
     tok_counts: list[int] = []
     try:
-        for i in range(0, len(prompts), max(1, int(batch_size))):
-            sub = list(prompts[i : i + max(1, int(batch_size))])
+        prompt_list = list(prompts)
+        if prompt_list:
             kw: dict[str, Any] = {
                 "system_prompt": system_prompt,
                 "max_tokens": int(max_tokens),
@@ -2853,10 +3203,9 @@ def _run_fast_llm_etl(
             }
             if schema is not None:
                 kw["json_schema"] = dict(schema)
-                kw["whitespace_flexible"] = True
             if ignore_eos_applied:
                 kw["ignore_eos"] = True
-            res = eng.generate_batch(sub, **kw)
+            res = eng.generate_batch(prompt_list, **kw)
             items = getattr(res, "items", res)
             for it in items:
                 tx = str(getattr(it, "text", "") or "")
@@ -2986,14 +3335,22 @@ __all__ = [
     "BULK_INDEXING_PAIRS",
     "CAPACITY_CLIFF_PAIRS",
     "CAPACITY_CLIFF_STATUSES",
+    "DEFAULT_BGE_MAX_LENGTH",
     "DEFAULT_CLIFF_BATCH_LADDER",
     "DEFAULT_CLIFF_CONTEXT_LADDER",
+    "DEFAULT_EMB2_MAX_LENGTH",
     "DEFAULT_ETL_BATCH_SIZES",
     "DEFAULT_ETL_CONFIG_PATH",
     "DEFAULT_LONGEMBED_CONTEXT_LENGTHS",
+    "DEFAULT_LONGEMBED_CORPUS_CAP",
+    "DEFAULT_LONGEMBED_DOC_POOLING",
+    "DEFAULT_LONGEMBED_WINDOW_OVERLAP",
+    "DEFAULT_LONGEMBED_WINDOW_TOKENS",
     "DEFAULT_MIXED_PDF_CONFIG_PATH",
+    "DEFAULT_OCR_RENDER_DPI",
     "ETL_LLM_PAIRS",
     "SCHEMA_VERSION",
+    "SMOKE_LONGEMBED_CORPUS_CAP",
     "WORKLOAD_NAMES",
     "build_longembed_per_length_specs",
     "build_showcase_stock_cache_key",
@@ -3001,6 +3358,7 @@ __all__ = [
     "compare_showcase_reports",
     "compute_attribution_ladder",
     "evaluate_showcase_gates",
+    "evaluate_windowed_maxsim_rankings",
     "fold_showcase_manifest_sha",
     "load_longembed_per_length",
     "load_showcase_etl_manifest",
@@ -3019,6 +3377,7 @@ __all__ = [
     "run_shared_prefix_etl_workload",
     "run_showcase",
     "score_etl_outputs",
+    "select_capped_longembed_corpus",
     "summarize_capacity_ladder",
 ]
 

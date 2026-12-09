@@ -105,7 +105,10 @@ def test_showcase_128_public_etl_config_integrity_and_leak_clean_cpu() -> None:
     schema = doc["shared_json_schema"]
     assert len(schema["properties"]) == 15
     assert len(schema["required"]) == 15
+    assert doc["default_max_tokens"] == 768
     assert doc["json_formatting"]["compact_separators_forbidden"] is True
+    assert doc["json_formatting"]["indent"] is None
+    assert doc["json_formatting"]["prompt_schema_separators"] == [",", ":"]
     assert doc["json_formatting"]["key_separator"] == ": "
     assert doc["json_formatting"]["item_separator"] == ", "
 
@@ -1308,3 +1311,584 @@ def test_same_python_exe_symlink_venv_and_etl_batch_sizes_cpu(tmp_path: Path) ->
     dry = showcase.run_showcase(workloads="shared_prefix_etl", etl_batch_sizes=[32], dry_run=True, stock_mlx_only=True)
     assert dry["workloads"]["shared_prefix_etl"]["batch_sizes"] == [32]
     assert len(dry["workloads"]["shared_prefix_etl"]["runs"]) == 16  # 4 pairs x 1 bsz x 2 decode modes x 2 stock arms
+
+
+# ---------------------------------------------------------------------------
+# 10. fs-fnne Regression Tests: Part A (W1/W3/Snapshot) & Part B (W2 ETL)
+# ---------------------------------------------------------------------------
+
+
+def test_w1_longembed_corpus_cap_windowed_maxsim_and_cache_keys_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+    import fast_shared.bench as fs_bench
+    import _outcome_public_backends as opb_live
+
+    # 1. select_capped_longembed_corpus seeds 100% of gold docs even when sorted past corpus_cap
+    big_corpus = {f"d_{i:04d}": f"distractor body {i} " * 40 for i in range(150)}
+    big_corpus["z_gold_0"] = "the secret passkey is 98765 " * 30
+    big_corpus["z_gold_1"] = "second gold passkey is 54321 " * 30
+    pack = {
+        "corpus": big_corpus,
+        "queries": {"q0": "passkey 98765", "q1": "passkey 54321"},
+        "qrels": {"q0": {"z_gold_0": 1.0}, "q1": {"z_gold_1": 1.0}},
+    }
+    capped_50, n_gold_50 = showcase.select_capped_longembed_corpus(pack, corpus_cap=50)
+    assert len(capped_50) == 50
+    assert n_gold_50 == 2
+    assert "z_gold_0" in capped_50 and "z_gold_1" in capped_50
+
+    capped_12, n_gold_12 = showcase.select_capped_longembed_corpus(pack, corpus_cap=12)
+    assert len(capped_12) == 12
+    assert n_gold_12 == 2
+    assert "z_gold_0" in capped_12 and "z_gold_1" in capped_12
+
+    # When gold count exceeds cap, keep 100% of gold docs (never drop gold!)
+    many_gold_pack = {
+        "corpus": {f"g_{i}": f"gold {i}" for i in range(15)},
+        "queries": {f"q_{i}": f"query {i}" for i in range(15)},
+        "qrels": {f"q_{i}": {f"g_{i}": 1.0} for i in range(15)},
+    }
+    capped_gold, n_gold_all = showcase.select_capped_longembed_corpus(many_gold_pack, corpus_cap=10)
+    assert len(capped_gold) == 15 and n_gold_all == 15
+
+    # 2. fast-pplx & public-pplx both run capped LongEmbed + w512_ov64 windowed MaxSim
+    monkeypatch.setattr(fs_bench, "wired_limit", lambda *_a, **_kw: nullcontext(None))
+    monkeypatch.setattr(fs_bench.DeviceMemoryGuard, "arm", lambda self: None)
+    monkeypatch.setattr(fs_bench.DeviceMemoryGuard, "check", lambda self: (SimpleNamespace(active_gb=1.0), None))
+    monkeypatch.setattr(showcase, "load_lockfile", lambda *_a, **_kw: ({}, "locksha"))
+
+    def _fake_le_subset(sub: str, **kw: Any) -> dict[str, Any]:
+        cl = (kw.get("context_lengths") or [4096])[0]
+        return {
+            "subset": sub,
+            "corpus": dict(big_corpus),
+            "queries": {"q0": "passkey 98765", "q1": "passkey 54321"},
+            "query_context_lengths": {"q0": cl, "q1": cl},
+            "qrels": {"q0": {"z_gold_0": 1.0}, "q1": {"z_gold_1": 1.0}},
+        }
+
+    monkeypatch.setattr(showcase, "load_longembed_subset", _fake_le_subset)
+
+    def _vec_for(txt: str) -> np.ndarray:
+        if "98765" in txt:
+            return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        if "54321" in txt:
+            return np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+        return np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32)
+
+    mv_calls: list[dict[str, Any]] = []
+
+    class _FakeFastPplx:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def encode_queries(self, txts: list[str], **_kw: Any) -> np.ndarray:
+            return np.vstack([_vec_for(t) for t in txts])
+
+        def encode_documents(self, txts: list[str], **_kw: Any) -> np.ndarray:
+            raise AssertionError("fast-pplx LongEmbed must use windowed MaxSim, not whole-doc encode_documents")
+
+        def encode_documents_multivector(self, txts: list[str], **kw: Any) -> tuple[np.ndarray, np.ndarray]:
+            mv_calls.append({"n_docs": len(txts), **kw})
+            wins: list[np.ndarray] = []
+            offs = [0]
+            for t in txts:
+                # Emit 2 windows per doc: distractor background + target signal window
+                wins.append(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32))
+                wins.append(_vec_for(t))
+                offs.append(offs[-1] + 2)
+            return np.vstack(wins), np.asarray(offs, dtype=np.int32)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setitem(sys.modules, "fast_pplx", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "fast_pplx.engine", SimpleNamespace(FastPplx=_FakeFastPplx))
+
+    res_fast = showcase._execute_isolated_worker_task(
+        {
+            "kind": "bulk_indexing",
+            "package": "fast-pplx",
+            "context_lengths": [4096],
+            "smoke": True,
+        }
+    )
+    assert res_fast["status"] == "ok"
+    assert res_fast["doc_pooling"] == showcase.DEFAULT_LONGEMBED_DOC_POOLING
+    assert res_fast["longembed_corpus_cap"] == showcase.SMOKE_LONGEMBED_CORPUS_CAP
+    assert res_fast["n_docs"] == 2 * showcase.SMOKE_LONGEMBED_CORPUS_CAP
+    assert res_fast["n_gold_docs_seeded"] == 4
+    assert res_fast["ndcg_at_10"] == pytest.approx(1.0)
+    assert len(mv_calls) == 2
+    assert all(c["window_tokens"] == 512 and c["overlap"] == 64 and c["context_tokens"] == 2048 for c in mv_calls)
+
+    # public-pplx with enc_ctx also runs apples-to-apples w512_ov64 windowed MaxSim!
+    ctx_calls: list[int] = []
+
+    def _fake_enc_ctx(doc_groups: list[list[str]]) -> list[np.ndarray]:
+        ctx_calls.append(len(doc_groups))
+        return [np.vstack([_vec_for(ch) for ch in grp]) for grp in doc_groups]
+
+    monkeypatch.setattr(
+        opb_live,
+        "build_public_cat1_adapter",
+        lambda pkg, **kw: SimpleNamespace(
+            enc_q=lambda txts: np.vstack([_vec_for(t) for t in txts]),
+            enc_d=lambda txts: (_ for _ in ()).throw(AssertionError("should use enc_ctx windowed MaxSim")),
+            enc_ctx=_fake_enc_ctx,
+            close=lambda: None,
+        ),
+    )
+    res_pub = showcase._execute_isolated_worker_task(
+        {
+            "kind": "bulk_indexing",
+            "package": "public-pplx",
+            "context_lengths": [4096],
+            "smoke": True,
+        }
+    )
+    assert res_pub["status"] == "ok"
+    assert res_pub["doc_pooling"] == showcase.DEFAULT_LONGEMBED_DOC_POOLING
+    assert res_pub["longembed_corpus_cap"] == showcase.SMOKE_LONGEMBED_CORPUS_CAP
+    assert res_pub["n_docs"] == 2 * showcase.SMOKE_LONGEMBED_CORPUS_CAP
+    assert res_pub["n_gold_docs_seeded"] == 4
+    assert res_pub["ndcg_at_10"] == pytest.approx(1.0)
+    assert ctx_calls == [12, 12]
+
+    # 3. StockCacheKey separates longembed_corpus_cap and never collides with legacy uncapped keys
+    dry_50 = showcase.run_bulk_indexing_workload(packages=["fast-pplx"], dry_run=True, longembed_corpus_cap=50)
+    dry_100 = showcase.run_bulk_indexing_workload(packages=["fast-pplx"], dry_run=True, longembed_corpus_cap=100)
+    k50 = {a["arm"]: a["stock_cache_manifest_sha"] for a in dry_50["arms"] if a["stock_cache_manifest_sha"]}
+    k100 = {a["arm"]: a["stock_cache_manifest_sha"] for a in dry_100["arms"] if a["stock_cache_manifest_sha"]}
+    assert k50["stock_vanilla"] != k100["stock_vanilla"]
+    assert dry_50["longembed_corpus_cap"] == 50
+    assert dry_50["longembed_doc_pooling"] == showcase.DEFAULT_LONGEMBED_DOC_POOLING
+    # Legacy uncapped manifest_sha (extra_tag=None) must differ from capped key
+    legacy_base = showcase.hashlib.sha256(
+        json.dumps(
+            {
+                "workload": "bulk_indexing",
+                "passage_cap": 1500,
+                "ctx_lengths": list(showcase.DEFAULT_LONGEMBED_CONTEXT_LENGTHS),
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    legacy_sha = showcase.fold_showcase_manifest_sha(legacy_base, workload="bulk_indexing", extra_tag=None)
+    assert k50["stock_vanilla"] != legacy_sha
+
+
+def test_w1_emb2_matched_max_length_and_cache_key_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import nullcontext
+    import fast_shared.bench as fs_bench
+
+    opb = _load_script("test_showcase_opb_emb2", "_outcome_public_backends.py")
+
+    class _FakeMxArr:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = np.asarray(arr, dtype=np.float32)
+
+        def astype(self, _dt: Any) -> "_FakeMxArr":
+            return self
+
+        def __truediv__(self, other: "_FakeMxArr") -> "_FakeMxArr":
+            return _FakeMxArr(self._arr / other._arr)
+
+        def __array__(self, dtype: Any = None) -> np.ndarray:
+            return np.asarray(self._arr, dtype=dtype or np.float32)
+
+    fake_mx = SimpleNamespace(
+        float32="float32",
+        array=lambda x: _FakeMxArr(np.asarray(x, dtype=np.float32)),
+        eval=lambda *a: None,
+        synchronize=lambda: None,
+        set_cache_limit=lambda _n: 0,
+        maximum=lambda a, b: _FakeMxArr(np.maximum(np.asarray(a), b)),
+        linalg=SimpleNamespace(
+            norm=lambda a, axis=-1, keepdims=True: _FakeMxArr(np.linalg.norm(np.asarray(a), axis=axis, keepdims=keepdims))
+        ),
+    )
+    tok_calls: list[dict[str, Any]] = []
+
+    def _fake_tok(sub: list[str], *, padding: bool = True, truncation: bool = True, max_length: int = 512, return_tensors: str = "np") -> dict[str, np.ndarray]:
+        del padding, truncation, return_tensors
+        tok_calls.append({"n": len(sub), "max_length": max_length})
+        return {"input_ids": np.ones((len(sub), 4), dtype=np.int32)}
+
+    def _fake_mdl(**kw: Any) -> Any:
+        n = int(np.asarray(kw["input_ids"]).shape[0])
+        return SimpleNamespace(text_embeds=_FakeMxArr(np.ones((n, 8), dtype=np.float32)))
+
+    monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=fake_mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+    monkeypatch.setitem(sys.modules, "mlx_vlm", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "mlx_vlm.embedding_loader", SimpleNamespace(load_embedding_model=lambda _p: _fake_mdl))
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *_a, **_kw: _fake_tok)),
+    )
+    monkeypatch.setattr(opb, "resolve_hf_snapshot", lambda _repo: tmp_path)
+
+    # Default max_length=None preserves backwards-compatible 512
+    ad_def = opb.build_public_cat1_adapter("public-embeddinggemma-2", tier="tier1")
+    assert ad_def.max_length == 512
+    ad_def.enc_d_nb(["short doc"] * 10)
+    assert tok_calls[-1] == {"n": 10, "max_length": 512}
+
+    # Explicit max_length=2048 encodes at 2048 and caps long-doc micro-batches to <= 8
+    tok_calls.clear()
+    ad_2k = opb.build_public_cat1_adapter("public-embeddinggemma-2", tier="tier1", max_length=2048)
+    assert ad_2k.max_length == 2048
+    vecs = ad_2k.enc_d_nb(["x" * 2500] * 12)
+    assert vecs.shape == (12, 8)
+    assert all(c["max_length"] == 2048 for c in tok_calls)
+    assert [c["n"] for c in tok_calls] == [8, 4]
+
+    # Showcase worker passes matched max_length=2048 to BOTH fast-embeddinggemma-2 & public-embeddinggemma-2
+    monkeypatch.setattr(fs_bench, "wired_limit", lambda *_a, **_kw: nullcontext(None))
+    monkeypatch.setattr(fs_bench.DeviceMemoryGuard, "arm", lambda self: None)
+    monkeypatch.setattr(fs_bench.DeviceMemoryGuard, "check", lambda self: (SimpleNamespace(active_gb=1.0), None))
+    monkeypatch.setattr(showcase, "load_lockfile", lambda *_a, **_kw: ({}, "locksha"))
+    monkeypatch.setattr(
+        showcase,
+        "load_nanobeir_subset",
+        lambda *_a, **_kw: {
+            "corpus": {"d0": "science doc"},
+            "queries": {"q0": "science query"},
+            "qrels": {"q0": {"d0": 1.0}},
+        },
+    )
+    monkeypatch.setattr(
+        showcase,
+        "load_legalbench_rag",
+        lambda *_a, **_kw: {"corpus_texts": {"lb0": "clause text"}, "queries": []},
+    )
+    fast_emb2_ml: list[int | None] = []
+
+    class _FakeEmb2:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def encode_texts(self, txts: list[str], **kw: Any) -> np.ndarray:
+            fast_emb2_ml.append(kw.get("max_length"))
+            arr = np.ones((len(txts), 8), dtype=np.float32)
+            arr /= np.linalg.norm(arr, axis=1, keepdims=True)
+            return arr
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setitem(sys.modules, "fast_embeddinggemma_2", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "fast_embeddinggemma_2.engine", SimpleNamespace(FastEmbeddingGemma2=_FakeEmb2))
+
+    p_fast = showcase._execute_isolated_worker_task(
+        {"kind": "bulk_indexing", "package": "fast-embeddinggemma-2", "passage_cap": 10, "smoke": True}
+    )
+    assert p_fast["status"] == "ok" and p_fast["max_length"] == 2048
+    assert fast_emb2_ml == [2048, 2048, 2048]
+
+    pub_ml_seen: list[int | None] = []
+    import _outcome_public_backends as opb_live
+
+    monkeypatch.setattr(
+        opb_live,
+        "build_public_cat1_adapter",
+        lambda pkg, **kw: (
+            pub_ml_seen.append(kw.get("max_length"))
+            or SimpleNamespace(
+                max_length=kw.get("max_length"),
+                enc_q_nb=lambda txts: np.ones((len(txts), 8), dtype=np.float32) / np.sqrt(8.0),
+                enc_d_nb=lambda txts: np.ones((len(txts), 8), dtype=np.float32) / np.sqrt(8.0),
+                close=lambda: None,
+            )
+        ),
+    )
+    p_pub = showcase._execute_isolated_worker_task(
+        {"kind": "bulk_indexing", "package": "public-embeddinggemma-2", "passage_cap": 10, "smoke": True}
+    )
+    assert p_pub["status"] == "ok" and p_pub["max_length"] == 2048
+    assert pub_ml_seen == [2048]
+
+    # Stock cache key separates max_length=2048 from 512
+    dry_2k = showcase.run_bulk_indexing_workload(packages=["fast-embeddinggemma-2"], dry_run=True, emb2_max_length=2048)
+    dry_512 = showcase.run_bulk_indexing_workload(packages=["fast-embeddinggemma-2"], dry_run=True, emb2_max_length=512)
+    s_2k = {a["arm"]: a["stock_cache_manifest_sha"] for a in dry_2k["arms"] if a["stock_cache_manifest_sha"]}
+    s_512 = {a["arm"]: a["stock_cache_manifest_sha"] for a in dry_512["arms"] if a["stock_cache_manifest_sha"]}
+    assert s_2k["stock_vanilla"] != s_512["stock_vanilla"]
+
+
+def test_w3_ovis_weight_and_dpi_honesty_and_cache_key_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import nullcontext
+    import fast_shared.bench as fs_bench
+    import _outcome_public_backends as opb_live
+
+    # 1. resolve_public_cat5_vlm_snapshot prefers staged ovisocr3_8bit, falls back to HF OvisOCR2-8bit
+    staged_o3 = tmp_path / "ovisocr3_8bit"
+    staged_o3.mkdir()
+    (staged_o3 / "config.json").write_text('{"model_type": "qwen3_5"}', encoding="utf-8")
+    (staged_o3 / "model.safetensors").write_bytes(b"weights")
+
+    hf_o2 = tmp_path / "hf" / "snapshots" / "sha_o2"
+    hf_o2.mkdir(parents=True)
+    (hf_o2 / "config.json").write_text('{"model_type": "qwen3_5"}', encoding="utf-8")
+    (hf_o2 / "model.safetensors").write_bytes(b"weights_o2")
+
+    monkeypatch.setenv("FAST_OCR_OVIS3_MODEL_DIR", str(staged_o3))
+    monkeypatch.setattr(
+        opb_live,
+        "resolve_hf_snapshot",
+        lambda repo: hf_o2 if repo == "mlx-community/OvisOCR2-8bit" else None,
+    )
+    snap3, mid3 = opb_live.resolve_public_cat5_vlm_snapshot("public-ovis-mlx-vlm")
+    assert snap3 == staged_o3.resolve() and mid3 == "ovisocr3_8bit"
+
+    # Without staged ovisocr3_8bit, cleanly falls back to OvisOCR2-8bit
+    monkeypatch.setenv("FAST_OCR_OVIS3_MODEL_DIR", str(tmp_path / "missing_o3"))
+    monkeypatch.setattr(opb_live.Path, "home", classmethod(lambda cls: tmp_path / "empty_home"))
+    snap2, mid2 = opb_live.resolve_public_cat5_vlm_snapshot("public-ovis-mlx-vlm")
+    assert snap2 == hf_o2 and mid2 == "mlx-community/OvisOCR2-8bit"
+
+    # 2. W3 dry-run folds BOTH model_id and render_dpi into StockCacheKey
+    monkeypatch.setenv("FAST_OCR_OVIS3_MODEL_DIR", str(staged_o3))
+    dry_o3_300 = showcase.run_mixed_pdf_ocr_workload(dry_run=True, render_dpi=300)
+    dry_o3_144 = showcase.run_mixed_pdf_ocr_workload(dry_run=True, render_dpi=144)
+    monkeypatch.setenv("FAST_OCR_OVIS3_MODEL_DIR", str(tmp_path / "missing_o3"))
+    dry_o2_300 = showcase.run_mixed_pdf_ocr_workload(dry_run=True, render_dpi=300)
+
+    arm_o3_300 = {a["arm"]: a for a in dry_o3_300["arms"]}["public_ovis_mlx_vlm"]
+    arm_o3_144 = {a["arm"]: a for a in dry_o3_144["arms"]}["public_ovis_mlx_vlm"]
+    arm_o2_300 = {a["arm"]: a for a in dry_o2_300["arms"]}["public_ovis_mlx_vlm"]
+    assert arm_o3_300["model_id"] == "ovisocr3_8bit" and arm_o3_300["render_dpi"] == 300
+    assert arm_o2_300["model_id"] == "mlx-community/OvisOCR2-8bit" and arm_o2_300["render_dpi"] == 300
+    assert len({arm_o3_300["stock_cache_key"], arm_o3_144["stock_cache_key"], arm_o2_300["stock_cache_key"]}) == 3
+
+    # 3. Worker executes fast-ocr at dpi=300 and public-ovis-mlx-vlm at scale=300/72, recording model_id & render_dpi
+    monkeypatch.setattr(fs_bench, "wired_limit", lambda *_a, **_kw: nullcontext(None))
+    monkeypatch.setattr(fs_bench.DeviceMemoryGuard, "arm", lambda self: None)
+    monkeypatch.setattr(fs_bench.DeviceMemoryGuard, "check", lambda self: (SimpleNamespace(active_gb=1.0), None))
+    monkeypatch.setattr(showcase, "load_lockfile", lambda *_a, **_kw: ({}, "locksha"))
+    monkeypatch.setattr(showcase, "load_olmocr_bench", lambda **_kw: [])
+    monkeypatch.setattr(showcase, "load_us_gov_ocr", lambda **_kw: [])
+
+    fast_dpis: list[int | None] = []
+
+    class _FakeFastOcrWithDpi:
+        def __init__(self, *, backend: str = "auto") -> None:
+            del backend
+            self._ovis = SimpleNamespace(model_dir=Path("/cache/ovisocr3_x4v"))
+
+        def ocr_pdf(
+            self,
+            pdf_path: str,
+            *,
+            dpi: int = 300,
+            page_indices: list[int] | None = None,
+            use_native_text: bool | None = None,
+        ) -> list[Any]:
+            del pdf_path, page_indices, use_native_text
+            fast_dpis.append(dpi)
+            return [SimpleNamespace(markdown="page md", text="page md")]
+
+        def ocr_image(self, img_path: str) -> Any:
+            del img_path
+            return SimpleNamespace(markdown="img md", text="img md")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setitem(sys.modules, "fast_ocr", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "fast_ocr.pipeline", SimpleNamespace(FastOCR=_FakeFastOcrWithDpi))
+
+    p_fast_ocr = showcase._execute_isolated_worker_task(
+        {
+            "kind": "mixed_pdf_ocr",
+            "arm": "fast_ocr_raster",
+            "package": "fast-ocr",
+            "ocr_backend": "ovis",
+            "native_text_bypass": False,
+            "render_dpi": 300,
+            "smoke": True,
+        }
+    )
+    assert p_fast_ocr["status"] == "ok"
+    assert p_fast_ocr["model_id"] == "ovisocr3_x4v"
+    assert p_fast_ocr["render_dpi"] == 300
+    assert fast_dpis and all(d == 300 for d in fast_dpis)
+
+    # public-ovis-mlx-vlm must render PDF pages at scale = 300/72 (NOT 2.0!)
+    seen_scales: list[float] = []
+
+    class _FakePdfPage:
+        def render(self, *, scale: float = 1.0) -> Any:
+            seen_scales.append(scale)
+            return SimpleNamespace(to_pil=lambda: object())
+
+        def close(self) -> None:
+            pass
+
+    class _FakePdfDoc:
+        def __init__(self, _path: str) -> None:
+            pass
+
+        def __getitem__(self, _idx: int) -> _FakePdfPage:
+            return _FakePdfPage()
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setitem(sys.modules, "pypdfium2", SimpleNamespace(PdfDocument=_FakePdfDoc))
+    monkeypatch.setitem(
+        sys.modules,
+        "PIL",
+        SimpleNamespace(Image=SimpleNamespace(open=lambda _p: SimpleNamespace(convert=lambda _m: object()))),
+    )
+    monkeypatch.setattr(
+        opb_live,
+        "build_public_cat5_adapter",
+        lambda pkg: SimpleNamespace(
+            default_label="ovis_mlx_vlm",
+            model_id="ovisocr3_8bit",
+            ocr_pdf_page_fn=None,
+            ocr_image_fn=lambda img: ("ocr text", "stop", {"model_id": "ovisocr3_8bit"}),
+            close=lambda: None,
+        ),
+    )
+    p_pub_ocr = showcase._execute_isolated_worker_task(
+        {
+            "kind": "mixed_pdf_ocr",
+            "arm": "public_ovis_mlx_vlm",
+            "package": "public-ovis-mlx-vlm",
+            "render_dpi": 300,
+            "smoke": True,
+        }
+    )
+    assert p_pub_ocr["status"] == "ok"
+    assert p_pub_ocr["model_id"] == "ovisocr3_8bit"
+    assert p_pub_ocr["render_dpi"] == 300
+    assert seen_scales and all(sc == pytest.approx(300.0 / 72.0) for sc in seen_scales)
+
+
+def test_w2b_public_gpt_oss_incomplete_snapshot_validation_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opb = _load_script("test_showcase_opb_gptoss", "_outcome_public_backends.py")
+
+    load_calls: list[str] = []
+    fake_mx = SimpleNamespace(synchronize=lambda: None)
+    fake_mlx_lm = SimpleNamespace(
+        load=lambda path: (load_calls.append(str(path)) or object(), SimpleNamespace(eos_token_id=2)),
+        batch_generate=lambda *_a, **_kw: SimpleNamespace(texts=[]),
+    )
+    monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=fake_mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+    monkeypatch.setitem(sys.modules, "mlx_lm", fake_mlx_lm)
+
+    # 1. Incomplete README.md-only Q8 cache + missing Q4 -> raises clear FileNotFoundError BEFORE mlx_lm.load!
+    bad_q8 = tmp_path / "gpt_oss_q8_incomplete"
+    bad_q8.mkdir()
+    (bad_q8 / "README.md").write_text("# incomplete cache\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        opb,
+        "resolve_hf_snapshot",
+        lambda repo: bad_q8 if repo == "mlx-community/gpt-oss-20b-MXFP4-Q8" else None,
+    )
+    with pytest.raises(FileNotFoundError, match=r"Incomplete HF snapshot.*missing config\.json or \*\.safetensors"):
+        opb.build_public_llm_adapter("public-gpt-oss", batch_size=4, host_mem_gb=48.0)
+    assert load_calls == []
+
+    # 2. Incomplete Q8 + complete Q4 -> skips broken Q8 and loads complete Q4!
+    good_q4 = tmp_path / "gpt_oss_q4_complete"
+    good_q4.mkdir()
+    (good_q4 / "config.json").write_text('{"model_type": "gpt_oss"}', encoding="utf-8")
+    (good_q4 / "model.safetensors").write_bytes(b"real_weights")
+
+    monkeypatch.setattr(
+        opb,
+        "resolve_hf_snapshot",
+        lambda repo: bad_q8
+        if repo == "mlx-community/gpt-oss-20b-MXFP4-Q8"
+        else (good_q4 if repo == "mlx-community/gpt-oss-20b-MXFP4-Q4" else None),
+    )
+    ad = opb.build_public_llm_adapter("public-gpt-oss", batch_size=4, host_mem_gb=48.0)
+    assert ad.default_label == "mlx_lm_mxfp4_q4"
+    assert load_calls == [str(good_q4)]
+
+    # 3. Both missing -> raises Missing cached HF snapshot
+    load_calls.clear()
+    monkeypatch.setattr(opb, "resolve_hf_snapshot", lambda _repo: None)
+    with pytest.raises(FileNotFoundError, match="Missing cached HF snapshot"):
+        opb.build_public_llm_adapter("public-gpt-oss", batch_size=4, host_mem_gb=48.0)
+    assert load_calls == []
+
+
+def test_w2_etl_compact_schema_default_grammar_and_single_full_batch_call_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+    import fast_shared.bench as fs_bench
+
+    monkeypatch.setattr(fs_bench, "wired_limit", lambda *_a, **_kw: nullcontext(None))
+    monkeypatch.setattr(fs_bench.DeviceMemoryGuard, "arm", lambda self: None)
+    monkeypatch.setattr(fs_bench.DeviceMemoryGuard, "check", lambda self: (SimpleNamespace(active_gb=1.0), None))
+
+    manifest, _ = showcase.load_showcase_etl_manifest()
+    expected_compact_schema = json.dumps(manifest["shared_json_schema"], separators=(",", ":"), ensure_ascii=False)
+    expected_indented_schema = json.dumps(manifest["shared_json_schema"], indent=2, ensure_ascii=False)
+    assert len(expected_compact_schema) < len(expected_indented_schema)
+
+    recorded_calls: list[dict[str, Any]] = []
+
+    class _SpyFastQwen3:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def generate_batch(self, prompts: list[str], **kw: Any) -> Any:
+            recorded_calls.append({"prompts": list(prompts), "kw": dict(kw)})
+            return SimpleNamespace(
+                items=[SimpleNamespace(text="{}", finish_reason="stop", completion_tokens=10) for _ in prompts]
+            )
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setitem(sys.modules, "fast_qwen3", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "fast_qwen3.engine", SimpleNamespace(FastQwen3Engine=_SpyFastQwen3))
+    monkeypatch.setattr(
+        showcase,
+        "resolve_showcase_etl_items",
+        lambda _m, **_kw: [{"id": f"doc_{i}", "text": f"body {i}"} for i in range(10)],
+    )
+
+    payload = showcase._execute_isolated_worker_task(
+        {
+            "kind": "shared_prefix_etl",
+            "package": "fast-qwen3",
+            "batch_size": 3,
+            "decode_mode": "free_decode",
+            "ignore_eos": False,
+            "max_items": 10,
+        }
+    )
+    assert payload["status"] == "ok"
+    # MUST pass all 10 prompts in ONE single generate_batch call (zero external 3-doc slicing)!
+    assert len(recorded_calls) == 1
+    call0 = recorded_calls[0]
+    assert len(call0["prompts"]) == 10
+    assert call0["kw"]["batch_size"] == 3
+    # MUST NOT override engine-default spaced JSON grammar with whitespace_flexible=True!
+    assert "whitespace_flexible" not in call0["kw"]
+    assert call0["kw"]["json_schema"] == manifest["shared_json_schema"]
+    # MUST default max_tokens to 768 from configs/showcase_128_public_etl.json
+    assert call0["kw"]["max_tokens"] == 768
+    # MUST embed compact JSON schema (not indent=2 bloated schema) in system_prompt
+    sys_p = str(call0["kw"]["system_prompt"])
+    assert expected_compact_schema in sys_p
+    assert expected_indented_schema not in sys_p
