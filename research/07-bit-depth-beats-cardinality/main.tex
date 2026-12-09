@@ -1,0 +1,1082 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[margin=0.75in,columnsep=0.25in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,citecolor=blue!60!black,linkcolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
+\newtheorem{fact}{Fact}
+\setcounter{fact}{-1}
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}{Lemma}[section]
+\newtheorem{proposition}[lemma]{Proposition}
+\newtheorem{corollary}{Corollary}[theorem]
+\theoremstyle{definition}
+\newtheorem{definition}[lemma]{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}[lemma]{Remark}
+
+\DeclareMathOperator{\conv}{conv}
+\DeclareMathOperator{\aff}{aff}
+\DeclareMathOperator{\ext}{ext}
+\DeclareMathOperator{\rank}{rank}
+\DeclareMathOperator{\Var}{Var}
+\DeclareMathOperator{\sgn}{sgn}
+\DeclareMathOperator{\supp}{supp}
+\DeclareMathOperator{\spn}{span}
+\DeclareMathOperator{\popcount}{popcount}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\cD}{\mathcal{D}}
+\newcommand{\cQ}{\mathcal{Q}}
+\newcommand{\cC}{\mathcal{C}}
+\newcommand{\cS}{\mathcal{S}}
+\newcommand{\setD}{\operatorname{set}(\cD)}
+\newcommand{\reff}{r_{\mathrm{eff}}}
+\newcommand{\rpr}{r_{\mathrm{PR}}}
+\newcommand{\dH}{d_H}
+\newcommand{\vdH}{\vec{d}_H}
+\newsavebox{\fitbox}
+\newcommand{\fitwidth}[1]{\sbox{\fitbox}{#1}\ifdim\wd\fitbox>\linewidth\resizebox{\linewidth}{!}{\usebox{\fitbox}}\else\usebox{\fitbox}\fi}
+
+\title{\textbf{Bit-Depth Beats Cardinality:\\Spectral and Spherical Limits of Multi-Vector MaxSim Compression and Exact Pruning}}
+
+\author{
+  Michael Deeb\thanks{\raggedright TealWolf Consulting LLC, Washington, DC. Email: \texttt{Michael.deeb@tealwolf.consulting} \,$\cdot$\, GitHub: \href{https://github.com/mikewolfd}{\texttt{github.com/mikewolfd}} \,$\cdot$\, LinkedIn: \href{https://www.linkedin.com/in/michael-deeb}{\texttt{linkedin.com/in/michael-deeb}}. Code, verifiers, and receipts: \href{https://github.com/mikewolfd/fast-silicon/tree/main/research/07-bit-depth-beats-cardinality}{\texttt{github.com/\allowbreak mikewolfd/\allowbreak fast-silicon/\allowbreak tree/\allowbreak main/\allowbreak research/\allowbreak 07-bit-depth-beats-cardinality}}. Research conducted with AI assistance from Gemini Neon xHigh and Fable 5.2 Max; see Acknowledgments and AI-Assistance Disclosure.}
+}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Shrinking multi-vector \texttt{MaxSim} indexes forces a fundamental choice between discarding vectors per document (\emph{cardinality thinning}) and compressing every vector's precision (\emph{bit-depth quantization}), while branch-and-bound pruning promises lossless query acceleration without evaluating every sub-vector.
+We prove two sharp geometric impossibility walls governing these regimes and validate them across four diverse multi-vector encoders (\texttt{FastPplx}, \texttt{EmbGemma-2}, \texttt{ColBERTv2}, \texttt{GTE-ModernColBERT-v1}), 15 public retrieval suites (\texttt{NanoBEIR-13}, \texttt{LegalBench-RAG}, \texttt{LongEmbed}), four production \texttt{.vpack v3} bit-quantization codecs, and compiled C++ ARM64 NEON kernels.
+
+\textbf{Part I (Cardinality Wall).}
+Because every distinct unit vector on $S^{d-1}$ is an exposed extreme point (Fact~\ref{fact:zero}), exact convex-hull deletion removes $0\%$ of vectors.
+Spherical $k$-means incurs two-sided distortion (Theorem~\ref{thm:kmeans-twosided}), while pure vertex selection suffers a high-dimensional $\sqrt{2}$ covering penalty inflating convex-hull Hausdorff distance $\dH$ by $+19.5\%\text{--}+29.7\%$ at $k{=}4$ across multi-topic suites ($+11.7\%\text{--}+34.0\%$ over $k \in \{2, 3, 4, 6\}$).
+Our main spectral lower bound (Theorem~\ref{thm:popoviciu}) proves that \emph{every} unconstrained $k$-vector coreset $S_k \subset \R^d$ satisfies $\sup_{q \in S^{d-1}} |h_{\cD}(q) - h_{S_k}(q)| \ge \sigma_k(R)/\sqrt{n_d}$, yielding a 2D $(\reff/k,\,\text{bits/dim})$ phase transition: thinning succeeds only when $\reff \lesssim k$, whereas full-cardinality bit-depth quantization stays strictly inside $\reff/n_d \ll 1$.
+Across all four encoders on \texttt{NanoBEIR-13} (649 queries), $2$-bit $E_8$ lattice quantization (\texttt{e8\_2b}, $7.1\text{--}7.9{\times}$ vs.\ FP16) lands within $-0.34$ to $+0.16\,\mathrm{pp}$ of full FP32 \texttt{MaxSim} (\texttt{ColBERTv2} $+0.16$, \texttt{ModernColBERT} $-0.32$, \texttt{EmbGemma-2} $-0.10$, \texttt{FastPplx} $-0.34\,\mathrm{pp}$), decisively beating iso-byte spherical $k$-means, Ward/Average hierarchical pooling, extreme-support coresets, and both raw and zero-extra-byte cone-normalized \texttt{MUVERA}.
+
+\textbf{Part II (Exact Pruning \& Hardware Walls).}
+We disprove the naive chord-cap upper bound ($223{,}437/10^6$ violations in \texttt{verify\_all.py}, exact theoretical deficit up to $2$, Theorem~\ref{thm:naive-disproof}), derive a cancellation-free zero-\texttt{sqrt} chord predicate ($0/10^6$ violations, Theorem~\ref{thm:nosqrt-cap}) that universally dominates every Euclidean ball bound (Theorem~\ref{thm:ball-dominance}), and prove a \emph{$37.07^\circ$ Shannon deterministic 1-bit wall} ($\arccos\sqrt{2/\pi} = 37.0714^\circ$, Theorem~\ref{thm:mesc-shannon}) that locks exact 1-bit \texttt{z\_msb} pruning to $0.00\%\text{--}0.51\%$ across 11 real regimes.
+Moreover, $Q{=}4$ SIMD register tiling imposes a $1 - p^4$ coupon-collector survival wall (Theorem~\ref{thm:phase-q4}).
+Compiled C++ NEON \texttt{v3} paired fresh-process ABBA benchmarks ($58$ unique pairs / $696$ subprocesses, $0.0\,\mathrm{MiB}$ swap growth) show that exact spherical-cap pruning wins only in a narrow \texttt{Q=1, T=1} contextual escape ($2.32\text{--}2.46{\times}$ vs.\ INT8, $3.46\text{--}5.27{\times}$ vs.\ FP16, $+13\%\text{--}24\%$ RAM), whereas compiled probabilistic \texttt{RaBitQ}/\texttt{SiftMax} bypasses the $37.07^\circ$ wall ($4.72\text{--}5.35{\times}$ on \texttt{FastPplx} and $2.76\text{--}3.02{\times}$ on multi-token \texttt{ColBERTv2}/\texttt{ModernColBERT} at empirical $R@10=1.000$) before collapsing to $0.64\text{--}0.85{\times}$ at deterministic exact $t_\sigma = \infty$.
+\end{abstract}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+% ============================================================================
+
+Late-interaction multi-vector retrieval---\texttt{ColBERT}~\citep{khattab2020colbert}, \texttt{ColBERTv2}~\citep{santhanam2022colbertv2}, \texttt{GTE-ModernColBERT-v1}~\citep{warner2024modernbert,chaffin2025pylate}, contextual sub-chunk encoders such as \texttt{pplx-embed-v2-context}~\citep{gunther2024latechunking,eslami2026pplxcontext}, and visual document retrievers such as \texttt{ColPali}~\citep{faysse2024colpali}---represents each document as a multiset $\cD = (d_1,\dots,d_{n_d}) \subset S^{d-1}$ and scores a query multiset $\cQ = (q_1,\dots,q_{n_q}) \subset S^{d-1}$ via the non-linear \texttt{MaxSim} (Chamfer) operator
+\begin{equation}
+  \label{eq:maxsim-intro}
+  S_{\mathrm{MaxSim}}(\cQ, \cD) := \sum_{i=1}^{n_q} \max_{1 \le j \le n_d} \langle q_i, d_j \rangle.
+\end{equation}
+By allowing each query facet to match its best document passage or token, \texttt{MaxSim} bypasses the severe representational bottlenecks of single-vector dense retrieval~\citep{weller2025limit,jayaram2026maxip}, lifting long-context legal retrieval on \texttt{LegalBench-RAG 4K}~\citep{pipitone2024legalbenchrag} from $0.7016$ (mean-pooled) to $0.8383$ nDCG@10.
+The cost is storage and scan bandwidth: retaining $n_d \in [4, 465]$ vectors per document inflates index memory by $4{\times}\text{--}465{\times}$ over a single dense vector.
+
+Two competing strategies have emerged to compress and accelerate multi-vector indexes:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Cardinality thinning} reduces $n_d \to k \ll n_d$ vectors per document via spherical $k$-means~\citep{banerjee2005spherical,arthur2007kmeanspp}, hierarchical Ward/Average token pooling~\citep{ward1963hierarchical,clavie2024pooling}, learned prune-then-merge or RL pooling~\citep{yan2026prunemerge,cha2026reinpool}, extreme-support convex-hull coresets, or single-vector Fixed-Dimensional Encodings (\texttt{MUVERA}~\citep{dhulipala2024muvera}, \texttt{LEMUR}~\citep{jaasaari2026lemur}).
+  \item \textbf{Bit-depth quantization and bound-based pruning} retain all $n_d$ vectors at $1\text{--}2.75$ bits/dim---via residual product quantization~\citep{santhanam2022colbertv2,jegou2011pq,andre2015fastscan}, bit-vector filtering (\texttt{PLAID}~\citep{santhanam2022plaid}, \texttt{EMVB}~\citep{nardini2024emvb}, \texttt{WARP}~\citep{scheerer2025warp}, \texttt{XTR}~\citep{lee2023xtr}), lattice quantizers ($E_8$~\citep{conway1982voronoi}, $32$D Zador-breaking $L_5$~\citep{deeb2026where}), or rotated binary codes (\texttt{RaBitQ}~\citep{gao2024rabitq,gao2025extendedrabitq})---and skip document scoring using either deterministic geometric bounds or probabilistic quantization bounds (\texttt{SiftMax}~\citep{zeng2026siftmax}).
+\end{enumerate}
+
+\paragraph{Three Literature Contrasts.}
+This paper resolves the exact geometric boundaries separating these paradigms (Table~\ref{tab:positioning}):
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \emph{Single-vector variable-$D$ impossibility vs.\ our fixed-$d$, arbitrary-$k$ Popoviciu Wall.}
+  Weller et al.~\citep{weller2025limit}, Bangachev et al.~\citep{bangachev2026dimensionality}, and Jayaram et al.~\citep{jayaram2026maxip} establish single-vector ($k{=}1$) dimension lower bounds for worst-case combinatorial relevance matrices.
+  Our Theorem~\ref{thm:popoviciu} instead fixes the encoder's ambient dimension $d$ and lower-bounds \emph{any} unconstrained $k$-vector surrogate $S_k \subset \R^d$ directly from each real document's residual singular spectrum $\sigma_k(R)/\sqrt{n_d}$, exposing a universal, data-measurable cardinality floor.
+  \item \emph{Reconciling VDR token pooling via a 2D $(\reff/k,\,\text{bits/dim})$ Phase Diagram.}
+  Token pooling~\citep{clavie2024pooling,faysse2024colpali,yan2026prunemerge,cha2026reinpool} succeeds when redundant visual patches or boilerplate collapse residual effective rank ($\reff(R) \lesssim k$, reproduced cleanly on \texttt{Passkey-4K} where $\reff{=}1.67 \le k{=}2$ yields $0.00\,\mathrm{pp}$ loss).
+  Once $\reff(R) > k$ (multi-topic legal, scientific, multi-hop, and token-level \texttt{ColBERT} documents), cardinality thinning hits Theorem~\ref{thm:popoviciu}, whereas full-cardinality bit-depth quantization operates in $\reff/n_d \ll 1$ and dominates at every iso-byte ratio ($4{\times}\text{--}16{\times}$).
+  \item \emph{Probabilistic \texttt{SiftMax} vs.\ the $37.07^\circ$ Shannon deterministic 1-bit wall.}
+  \texttt{SiftMax}~\citep{zeng2026siftmax} accelerates multi-vector reranking with \emph{probabilistic} \texttt{RaBitQ} error bounds.
+  We prove why \emph{deterministic} worst-case 1-bit pruning (\texttt{z\_msb}) fails mathematically across unit-sphere embeddings ($\arccos\sqrt{2/\pi} = 37.0714^\circ \implies 0.00\%\text{--}0.51\%$ pruning), derive exact cancellation-free spherical-cap bounds, and measure the compiled C++ NEON frontier connecting exact caps, probabilistic \texttt{RaBitQ}/\texttt{SiftMax}, and the deterministic $t_\sigma{=}\infty$ cliff.
+\end{enumerate}
+
+\begin{table*}[t]
+\centering
+\caption{Positioning of this work against 2020--2026 multi-vector impossibility, compression, and pruning literature.}
+\label{tab:positioning}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\fitwidth{\begin{tabular}{@{}llllll@{}}
+\toprule
+\textbf{Line of Work} & \textbf{Setting / Lever} & \textbf{Theoretical Bound} & \textbf{Pruning Mode} & \textbf{Primary Regime} & \textbf{Limitation Addressed Here} \\
+\midrule
+\texttt{LIMIT} / \texttt{MAX-IP}~\citep{weller2025limit,bangachev2026dimensionality,jayaram2026maxip} & $k{=}1$, varying $D$ & Combinatorial dim.\ LB & None & Worst-case $k{=}1$ & Fixed-$d$, arbitrary-$k$ real-doc LB (Thm.~\ref{thm:popoviciu}) \\
+Token Pooling~\citep{clavie2024pooling,yan2026prunemerge,cha2026reinpool} & Thin $n_d \to k$ (FP16) & Heuristic / RL & None & Low-rank VDR ($\reff \lesssim k$) & Fails once $\reff > k$; beaten at iso-byte by bit-depth \\
+\texttt{MUVERA} / \texttt{LEMUR}~\citep{dhulipala2024muvera,jaasaari2026lemur} & Single FDE / latent & JL + SimHash $(1{\pm}\varepsilon)$ & ANN Stage-1 & Coarse MIPS ($R@100$) & Cone dilution on anisotropic encoders; Stage-1 gap \\
+\texttt{PLAID} / \texttt{EMVB} / \texttt{WARP}~\citep{santhanam2022plaid,nardini2024emvb,scheerer2025warp} & Centroid + residual & Heuristic pruning & Approximate & Million-doc ColBERT & No worst-case exact cap or spectral coreset floor \\
+\texttt{SiftMax}~\citep{zeng2026siftmax} & Progressive RaBitQ & Probabilistic $\pm t\sigma$ & Probabilistic & High-recall reranking & Why deterministic 1b fails ($37.07^\circ$) \& Jensen buffer \\
+\textbf{This Work} & \textbf{Bit-depth vs.\ $k$ + caps} & \textbf{Thms.~\ref{thm:kmeans-twosided}--\ref{thm:phase-q4} (0-float)} & \textbf{Exact + Prob.} & \textbf{4 encoders, 15 suites} & \textbf{Unified spectral/spherical theory + NEON \texttt{v3}} \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\paragraph{Contributions.}
+We deliver four tightly coupled advances, with every algebraic theorem mechanically certified by a zero-float pure-stdlib verifier (\texttt{python3 -S -B verify\_stdlib.py}, $8/8$ checks, $\approx 0.2\,\mathrm{s}$) and a Tier-2 symbolic/interval/FISTA verifier (\texttt{verify\_all.py}, $20/20$ SymPy identities, $7{,}500$ $50$-dps \texttt{mpmath.iv} cells, $0/10^6$ false prunes):
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Part I --- Spectral \& Convex-Hull Cardinality Wall (\S\ref{sec:part1}):} Fact~\ref{fact:zero} and Theorems~\ref{thm:kmeans-twosided}--\ref{thm:submodular} characterize exact hull rigidity, two-sided spherical $k$-means distortion, the $\sqrt{2}$ high-dimensional vertex covering paradox, exact radial support parity, and the Universal Spectral--Popoviciu Lower Bound $\sigma_k(R)/\sqrt{n_d}$.
+  \item \textbf{Part II --- Exact Spherical-Cap \& Hardware Walls (\S\ref{sec:part2}):} Theorems~\ref{thm:naive-disproof}--\ref{thm:phase-q4} disprove the naive chord-cap formula, establish a cancellation-free zero-\texttt{sqrt} chord predicate that universally dominates all Euclidean balls, derive the $37.07^\circ$ Shannon deterministic 1-bit barrier, and quantify the $Q{=}4$ SIMD coupon-collector survival wall $1 - p^4$.
+  \item \textbf{Four-Encoder, 15-Suite Production \texttt{.vpack v3} Validation (\S\ref{sec:eval}):} Exact iso-byte evaluations across \texttt{ColBERTv2}, \texttt{GTE-ModernColBERT-v1}, \texttt{EmbGemma-2}, and \texttt{FastPplx} (58 encoder--suite cells plus 8 long-context sub-chunk suites), including zero-extra-byte cone-normalized \texttt{MUVERA} ablations and a critical zero-norm empty-document Sabin--Gray fix.
+  \item \textbf{Compiled C++ ARM64 NEON \texttt{v3} + Probabilistic \texttt{RaBitQ}/\texttt{SiftMax} Frontier (\S\ref{sec:neon}, \S\ref{sec:negatives}):} Paired fresh-process ABBA benchmarks ($58$ unique pairs / $696$ subprocesses, $0.0\,\mathrm{MiB}$ swap growth) delimiting exact spherical-cap pruning to a strict \texttt{Q=1, T=1} auto-gated escape while mapping the compiled probabilistic \texttt{SiftMax} speedup curve and six honest negative boundaries.
+\end{enumerate}
+
+\paragraph{What This Means in Practice.}
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Buy bit-depth, not fewer vectors, whenever $\reff > k$:} At $7.1\text{--}7.9{\times}$ compression vs.\ FP16, $2$-bit $E_8$ quantization (\texttt{e8\_2b}) preserves all $n_d$ vectors within $-0.34$ to $+0.16\,\mathrm{pp}$ of full FP32 \texttt{MaxSim} across all four encoders, beating iso-byte Ward pooling and $k$-means by $+4.4$ to $+7.6\,\mathrm{pp}$ on token-level \texttt{ColBERTv2} / \texttt{GTE-ModernColBERT-v1} \texttt{NanoBEIR-13} and $+5.4$ to $+7.6\,\mathrm{pp}$ on \texttt{LegalBench-RAG 4K/8K}.
+  \item \textbf{Never deploy deterministic 1-bit \texttt{z\_msb} pruning:} Worst-case Cauchy--Schwarz error hits a $37.07^\circ$ Shannon floor ($0.00\%\text{--}0.51\%$ prune, $0.64\text{--}0.85{\times}$ slowdown). Use probabilistic \texttt{RaBitQ}/\texttt{SiftMax} for batched or multi-token workloads ($2.76\text{--}5.35{\times}$ speedup at empirical $R@10=1.000$).
+  \item \textbf{Gate exact spherical-cap pruning to interactive \texttt{Q=1, T=1} contextual corpora:} Exact caps deliver $2.32\text{--}2.46{\times}$ vs.\ INT8 ($3.46\text{--}5.27{\times}$ vs.\ FP16) only when $\alpha_{\mathrm{MESC}} \le 16^\circ$, $n_q{=}1$, and $T{=}1$, paying $+13\%\text{--}24\%$ RAM; disable on batched $T{=}8$ ($Q{=}4$ wall), non-contextual encoders, and multi-token queries.
+  \item \textbf{Use \texttt{MUVERA} strictly for coarse MIPS candidate generation, with cone normalization:} Raw MIPS \texttt{MUVERA} collapses on tightly coned encoders (\texttt{ModernColBERT} $\|\mu_{\mathrm{corp}}\|{=}0.955 \implies 0.0970$ nDCG@10); zero-extra-byte per-bucket L2 normalization recovers $+36.6\,\mathrm{pp}$ ($R@100=0.767$), yet Stage-2 reranking still requires bit-quantized multi-vectors.
+\end{itemize}
+
+% ============================================================================
+\section{Formal Setup and Exact Byte Accounting}
+\label{sec:setup}
+% ============================================================================
+
+Let $d \ge 2$ denote the embedding dimension (written $D \in \{128, 768, 1024\}$ in systems tables) and $S^{d-1} := \{x \in \R^d : \|x\|_2 = 1\}$ the unit sphere.
+A document is a nonempty ordered multiset $\cD = (d_1,\dots,d_{n_d}) \subset S^{d-1}$ ($n_d \ge 1$) with underlying finite ground set $\setD := \{d_1,\dots,d_{n_d}\}$, empirical mean $\mu_{\cD} := \frac{1}{n_d}\sum_{j=1}^{n_d} d_j$, and centered residual matrix $R \in \R^{n_d \times d}$ with rows $r_j := d_j - \mu_{\cD}$.
+Since $\mathbf{1}^\top R = 0$, $\rank(R) \le \min(n_d - 1, d)$; we denote its singular values by $\sigma_1(R) \ge \dots \ge \sigma_{\min(n_d, d)}(R) \ge 0$ and adopt the zero-padding convention $\sigma_j(R) := 0$ for all $j > \rank(R)$ (so $\sigma_j(R) = 0$ for $j \ge n_d$ and for $j > d$).
+The \emph{support function} of $\cD$ is
+\begin{equation}
+  \label{eq:support-fn}
+  h_{\cD}(q) := \max_{1 \le j \le n_d} \langle q, d_j \rangle = \max_{x \in \conv(\cD)} \langle q, x \rangle,
+\end{equation}
+so $S_{\mathrm{MaxSim}}(\cQ, \cD) = \sum_{i=1}^{n_q} h_{\cD}(q_i)$.
+To quantify intrinsic document dimensionality, we track the spectral entropy effective rank~\citep{roy2007effectiverank} $\reff(R) := \exp(-\sum_i p_i \ln p_i)$ where $p_i := \sigma_i^2/\sum_\ell \sigma_\ell^2$ (evaluated over squared singular values / variance shares), together with the participation ratio $\rpr(R) := (\sum_i \sigma_i^2)^2 / \sum_i \sigma_i^4$.
+For compact convex sets $A, B \subset \R^d$, let $\vdH(A, B) := \sup_{a \in A}\inf_{b \in B}\|a - b\|_2$ and $\dH(A, B) := \max\{\vdH(A, B), \vdH(B, A)\}$.
+A \emph{spherical cap} $\cC(\hat{c}_{\cD}, \alpha_{\cD}) := \{x \in S^{d-1} : \langle x, \hat{c}_{\cD}\rangle \ge \cos\alpha_{\cD}\}$ with unit center $\hat{c}_{\cD} \in S^{d-1}$ and angular radius $\alpha_{\cD} \in [0, \pi]$ has exact Euclidean chord radius $r_{\cD} := \max_j \|d_j - \hat{c}_{\cD}\|_2 = 2\sin(\alpha_{\cD}/2)$; for any query $q \in S^{d-1}$, we write $s := \langle q, \hat{c}_{\cD}\rangle = \cos\theta$ with $\theta \in [0, \pi]$.
+
+\paragraph{Exact Two-Axis Byte Accounting.}
+Let $N_{\mathrm{tot}} = \sum_{m=1}^{N} n_{d,m}$ be the total corpus vector count across $N$ documents.
+Uncompressed FP16 multi-vector storage requires $2 N_{\mathrm{tot}} D + 4(N{+}1)$ bytes (INT8: $N_{\mathrm{tot}}(D{+}2) + 4(N{+}1)$ bytes).
+A $k$-vector FP16 coreset storing $K_{\mathrm{tot}} = \sum_m \min(k_m, n_{d,m})$ vectors requires $2 K_{\mathrm{tot}} D + 4(N{+}1)$ bytes.
+By contrast, our production \texttt{.vpack v3} container (\texttt{CompressedVPackIndex}, Appendix~\ref{app:vpack}) retains \emph{all} $N_{\mathrm{tot}}$ vectors using Sabin--Gray corpus centering ($\mu \in \R^D$, $4D$ shared bytes)~\citep{sabin1984product} and randomized Fast Walsh--Hadamard rotation (\texttt{FWHT128x2}) across four real codecs:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{\texttt{gw1b\_fwht} ($1.0\,\mathrm{b/d}$):} $D/8 + 2\,\mathrm{B/vec}$ (1-bit signs + FP16 radial norm), scored in symmetric 1-bit (\texttt{gw1b\_1bQ})~\citep{goemans1995maxcut,charikar2002simhash} or asymmetric 4-bit \texttt{RaBitQ} query mode (\texttt{gw1b\_4bQ})~\citep{gao2024rabitq,deeb2026keys} at \emph{zero extra index bytes} ($14.2\text{--}15.7{\times}$ vs.\ FP16).
+  \item \textbf{\texttt{pq4d\_c16} ($1.0\,\mathrm{b/d}$):} $D/8 + 4\,\mathrm{B/vec}$ ($4$-bit 4D product quantization, 16-centroid shared $256\,\mathrm{B}$ codebook, SIMD FastScan~\citep{jegou2011pq,andre2015fastscan}, $12.8\text{--}15.5{\times}$ vs.\ FP16).
+  \item \textbf{\texttt{e8\_2b} ($2.0\,\mathrm{b/d}$):} $D/4 + 4\,\mathrm{B/vec}$ ($E_8$ Voronoi lattice quantization~\citep{conway1982voronoi}, $7.1\text{--}7.9{\times}$ vs.\ FP16).
+  \item \textbf{\texttt{l5\_r4} ($2.75\,\mathrm{b/d}$):} $11D/32 + 4\,\mathrm{B/vec}$ ($32$D Zador-breaking $L_5$ lattice~\citep{deeb2026where}, $5.3\text{--}5.8{\times}$ vs.\ FP16).
+\end{itemize}
+Every compression ratio reported in \S\ref{sec:eval} includes all per-vector scales/norms, shared corpus means, codebooks, and \texttt{doc\_offsets} (exact live \texttt{idx.nbytes}), and we additionally log serialized \texttt{RFVP0001} file sizes (Appendix~\ref{app:vpack}).
+
+\paragraph{Why Bit-Depth Quantization Avoids Rank Truncation.}
+Under Sabin--Gray centering $x_j := d_j - \mu_{\mathrm{corp}}$ followed by a randomized orthogonal transform $\mathcal{R}$ (\texttt{FWHT128x2}), each coordinate of $\mathcal{R} x_j$ is sub-Gaussian with variance $\|x_j\|_2^2 / D$.
+A $b$-bit lattice quantizer ($E_8$ at $b{=}2$, $L_5$ at $b{=}2.75$) replaces every document vector $d_j$ with $\hat{d}_j = d_j + \eta_j$ where the quantization residual $\eta_j$ is nearly isotropic and zero-mean across directions, inducing inner-product error standard deviation $\sigma_{\mathrm{quant}} = O(\|x_j\|_2\, 2^{-b}/\sqrt{D})$ per document vector.
+At $D{=}1024$ and $b{=}2$ ($E_8$ normalized second moment $G_8 = 0.07168$ vs.\ scalar $1/12 = 0.08333$), this yields per-dot-product RMS error $\lesssim 0.008$ while preserving \emph{all} $n_d$ extreme points of $\conv(\cD)$.
+For 1-bit \texttt{gw1b\_fwht}, storing a single sign bit per rotated coordinate yields variance proportional to $(1 - 2/\pi)/(2/\pi) \approx 0.5708$ divided by $D$; replacing symmetric 1-bit query quantization (\texttt{gw1b\_1bQ}, which doubles estimator variance by adding query sign noise) with asymmetric 4-bit \texttt{RaBitQ} query quantization (\texttt{gw1b\_4bQ}) eliminates query-side quantization noise at \emph{zero} additional index storage bytes.
+
+% ============================================================================
+\section{Part I: Cardinality Impossibility and Spectral Limits of \texorpdfstring{$k$}{k}-Vector Coresets}
+\label{sec:part1}
+% ============================================================================
+
+We prove why cardinality thinning fails structurally whenever document effective rank exceeds $k$, regardless of whether one selects centroids, convex-hull vertices, or continuously optimized surrogates.
+Complete proofs of all statements not given inline appear in Appendix~\ref{app:proofs}.
+
+\subsection{Exact Hull Rigidity and Spherical \texorpdfstring{$k$}{k}-Means Distortion}
+\label{sec:hull-kmeans}
+
+\begin{fact}[Zero Exact Convex-Hull Pruning on $S^{d-1}$]
+\label{fact:zero}
+For any nonempty finite multiset $\cD \subset S^{d-1}$, every point $d_j \in \setD$ is an exposed extreme point of $\conv(\cD)$: specifically, $\langle d_j, x\rangle < 1 = \langle d_j, d_j\rangle$ for all $x \in \conv(\setD \setminus \{d_j\})$.
+Consequently, no proper subset $S \subsetneq \setD$ satisfies $h_S \equiv h_{\cD}$ on $S^{d-1}$: exact lossless vertex deletion on distinct unit vectors is $0\%$.
+\end{fact}
+\begin{proof}
+For $d_\ell \neq d_j$ on $S^{d-1}$, $\|d_\ell - d_j\|_2^2 = 2(1 - \langle d_j, d_\ell\rangle) > 0 \implies \langle d_j, d_\ell\rangle < 1$.
+Taking any convex combination $x = \sum_{\ell \neq j} \lambda_\ell d_\ell$ preserves $\langle d_j, x\rangle < 1 = h_{\cD}(d_j)$.
+\end{proof}
+
+Since exact deletion is impossible, every practical coreset must approximate $h_{\cD}$.
+The standard approach partitions $\cD$ into $k$ clusters $C_1,\dots,C_k$ via spherical $k$-means~\citep{banerjee2005spherical,arthur2007kmeanspp} or hierarchical pooling~\citep{ward1963hierarchical,clavie2024pooling} and stores unit-normalized centroids $\hat{\mu}_r = \mu_r/\|\mu_r\|_2$.
+Theorem~\ref{thm:kmeans-twosided} shows this induces both \emph{true-positive contraction} and \emph{false-positive overshoot}.
+
+\begin{theorem}[Two-Sided Distortion of Centroid Pooling]
+\label{thm:kmeans-twosided}
+Let $C = (x_1,\dots,x_m) \subset S^{d-1}$ have centroid $\mu := \frac{1}{m}\sum_{j=1}^m x_j$ and chord dispersion $\sigma_C^2 := \frac{1}{m}\sum_{j=1}^m \|x_j - \mu\|_2^2$.
+\begin{enumerate}[label=(\alph*),leftmargin=*,nosep]
+  \item \textbf{Norm--Variance Identity:} $\|\mu\|_2^2 = 1 - \sigma_C^2$, with $\sigma_C^2 > 0$ whenever $|\operatorname{set}(C)| \ge 2$.
+  \item \textbf{Unnormalized Contraction:} $\langle q, \mu\rangle \le h_C(q)$ for every $q \in S^{d-1}$, with mean self-query shortfall $\frac{1}{m}\sum_{j=1}^m (h_C(x_j) - \langle x_j, \mu\rangle) = \sigma_C^2$.
+  \item \textbf{Two-Sided Spherical Centroid Pathology:} Assume $|\operatorname{set}(C)| \ge 2$ and $\mu \neq 0$, and set $\hat{\mu} := \mu/\|\mu\|_2$.
+  \emph{(True-positive shortfall:)} The mean self-query shortfall is $1 - \sqrt{1 - \sigma_C^2} \in (\tfrac{1}{2}\sigma_C^2, \sigma_C^2)$, and for every query $u \in S^{d-1} \cap \mu^\perp$, $\langle u, \hat{\mu}\rangle = 0$ while $h_C(u) \ge 0$ (strictly positive whenever $C$ has nonzero projection onto $u$).
+  \emph{(False-positive overshoot:)} Whenever $\hat{\mu} \notin \operatorname{set}(C)$, evaluating at $q = \hat{\mu}$ gives strict overshoot $\langle \hat{\mu}, \hat{\mu}\rangle - h_C(\hat{\mu}) = 1 - h_C(\hat{\mu}) > 0$.
+  In particular, for two symmetric unit vectors at half-angle $\theta \in (0, \pi/2)$, $\sigma_C^2 = \sin^2\theta$ and overshoot equals $1 - \cos\theta > \tfrac{1}{2}\sin^2\theta$.
+\end{enumerate}
+\end{theorem}
+
+\subsection{H\"ormander--Hausdorff Isometry, the \texorpdfstring{$\sqrt{2}$}{sqrt(2)} Vertex Paradox, and Radial Parity}
+\label{sec:hormander}
+
+\begin{theorem}[H\"ormander--Hausdorff Support Isometry~\citep{hormander1955appui}]
+\label{thm:hormander}
+For any nonempty finite sets $\cD, S \subset \R^d$:
+\begin{align}
+  \sup_{q \in S^{d-1}} (h_{\cD}(q) - h_S(q))_+ &= \vdH(\conv(\cD), \conv(S)), \label{eq:one-sided-h} \\
+  \sup_{q \in S^{d-1}} |h_{\cD}(q) - h_S(q)| &= \dH(\conv(\cD), \conv(S)). \label{eq:two-sided-h}
+\end{align}
+Moreover, if $\emptyset \neq S \subseteq \setD$, then $h_S(q) \le h_{\cD}(q)$ everywhere (zero overshoot), and $\sup_{q \in S^{d-1}}(h_{\cD}(q) - h_S(q)) = \max_{x \in \cD} \operatorname{dist}(x, \conv(S)) \le \max_{x \in \cD}\min_{s \in S}\|x - s\|_2$.
+\end{theorem}
+
+Theorem~\ref{thm:hormander} might appear to favor selecting extreme boundary vertices ($\emptyset \neq S \subseteq \setD$) over interior centroids.
+In high dimensions, however, pure vertex selection runs headlong into a geometric covering penalty:
+
+\begin{remark}[High-Dimensional $\sqrt{2}$ Vertex-vs.-Centroid Covering Paradox]
+\label{rem:sqrt2}
+Consider a cluster $C_r$ whose residuals $r_j = d_j - \mu_r$ are nearly mutually orthogonal with radius $\approx \rho$ in high dimension $d$.
+The centroid $\mu_r$ sits at Euclidean distance $\rho$ from every $d_j \in C_r$, whereas any single chosen vertex $d_a \in C_r$ sits at distance $\|d_j - d_a\|_2 \approx \sqrt{2}\,\rho$ from every other $d_j \in C_r$.
+Thus pure vertex coresets (\texttt{CH-FPS}, \texttt{FacLoc}) inflate $\dH(\conv(\cD), \conv(S_k))$ by $+19.5\%\text{--}+29.7\%$ at $k{=}4$ across multi-topic corpora (\texttt{LB-4K}, \texttt{LB-8K}, \texttt{2WikiMQA}, and \texttt{NanoSciFact}; $+11.7\%\text{--}+34.0\%$ over $k \in \{2, 3, 4, 6\}$, with \texttt{LB-Doc} narrowing to $-1.3\%$ at $k{=}8$) over spherical $k$-means (Figure~\ref{fig:phase-diagram}b).
+\end{remark}
+
+To bridge centroid variance reduction and boundary support, we decompose $h_{\cD}$ around $\mu_{\cD}$:
+
+\begin{theorem}[Residual Support Decomposition \& Snapped-Vertex Support Parity]
+\label{thm:radial-parity}
+For every $q \in S^{d-1}$, $h_{\cD}(q) = \langle q, \mu_{\cD}\rangle + h_{R_{\cD}}(q)$, where $R_{\cD} := \{d_j - \mu_{\cD}\}$.
+For any cluster $C_r \subseteq \cD$ whose mean residual $\bar{r}_r := \mu_{C_r} - \mu_{\cD} \neq 0$ has direction $u_r := \bar{r}_r/\|\bar{r}_r\|_2$, define the exact support-matching radial lift and snapped cluster extreme point
+\begin{equation}
+  \gamma_r^{\mathrm{sup}} := \frac{\max_{x \in C_r} \langle x - \mu_{\cD}, u_r\rangle}{\|\bar{r}_r\|_2} \ge 1, \quad
+  \tilde{s}_r := \mu_{\cD} + \gamma_r^{\mathrm{sup}}\bar{r}_r,
+\end{equation}
+and $s_r^{\mathrm{snap}} \in \arg\max_{x \in C_r} \langle x, u_r\rangle \in C_r \subset S^{d-1}$.
+Then: (a) $\langle \tilde{s}_r, u_r\rangle = \langle s_r^{\mathrm{snap}}, u_r\rangle = h_{C_r}(u_r) \ge \langle \mu_{C_r}, u_r\rangle$ (strict whenever $\max_{x \in C_r}\langle x - \mu_{C_r}, u_r\rangle > 0$), while $s_r^{\mathrm{snap}} \in \setD$ guarantees zero overshoot ($h_{\{s_r^{\mathrm{snap}}\}}(q) \le h_{\cD}(q)$ for all $q \in S^{d-1}$); and (b) in dimension $d \ge 2$, $\tilde{s}_r$ need \emph{not} lie in $\conv(\cD)$: for $\cD = \{(1,0), (0,1), (-1,0)\}$ and $C_r = \{(1,0), (0,1)\}$, $\mu_{\cD}=(0,\tfrac{1}{3})$, $\gamma_r^{\mathrm{sup}} = 8/5$, and $\tilde{s}_r = (4/5, 3/5) \in S^1$ strictly overshoots $\conv(\cD)$ by $2/5$ along $(1,1)$ (equivalently by $\sqrt{2}/5 \approx 0.2828$ along the unit vector $(1,1)/\sqrt{2} \in S^1$).
+\end{theorem}
+
+Across $555$ clusters from $150$ synthetic spherical-Gaussian clouds in $d \in \{4, 16, 64, 256\}$ (\texttt{verify\_all.py}), $\gamma_r^{\mathrm{sup}} \ge 1.001$ achieves strict support gains on $555/555$ clusters with machine-precision parity ($6.66\times 10^{-16}$ for $\tilde{s}_r$, $4.44\times 10^{-16}$ for $s_r^{\mathrm{snap}}$), while $\tilde{s}_r$ exits $\conv(\cD)$ on $374/555$ clusters and $s_r^{\mathrm{snap}}$ incurs zero overshoot ($\le 7.77\times 10^{-16}$, Theorem~\ref{thm:radial-parity}).
+Blending CH-FPS anchors with radially lifted centroids (\texttt{D3}) strictly lowers $\dH$ below both \texttt{CH-FPS} and $k$-means on real documents (Figure~\ref{fig:phase-diagram}b), yet \emph{no} $k$-vector construction can breach the spectral floor below.
+
+\subsection{Theorem~\ref{thm:popoviciu}: The Universal Spectral--Popoviciu Lower Bound}
+\label{sec:popoviciu}
+
+\begin{theorem}[Universal Spectral--Popoviciu Lower Bound]
+\label{thm:popoviciu}
+Let $\cD = (d_1,\dots,d_{n_d}) \subset \R^d$ ($n_d \ge 2$) have centered residual matrix $R \in \R^{n_d \times d}$ with singular values $\sigma_1(R) \ge \dots \ge \sigma_{\min(n_d, d)}(R) \ge 0$ (zero-padded for $j > \rank(R)$).
+For every integer $k \in \{1, \dots, n_d - 1\}$ and \emph{every} unconstrained $k$-point set $S_k = \{s_1,\dots,s_k\} \subset \R^d$ (not required to lie in $\setD$, $\conv(\cD)$, or $S^{d-1}$):
+\begin{equation}
+  \label{eq:popoviciu-wall}
+  \begin{aligned}
+    \sup_{q \in S^{d-1}} |h_{\cD}(q) - h_{S_k}(q)|
+    &= \dH(\conv(\cD), \conv(S_k)) \\
+    &\ge \frac{\sigma_k(R)}{\sqrt{n_d}}.
+  \end{aligned}
+\end{equation}
+\end{theorem}
+\begin{proof}
+Let $W_S := \spn\{s_r - s_1 : 2 \le r \le k\}$ be the linear subspace parallel to $\aff(S_k)$; then $\dim(W_S) \le k - 1$.
+Let $V_k \subset \R^d$ be the $k$-dimensional right singular subspace spanned by the top-$k$ right singular vectors of $R$ (if $k > \rank(R)$, then $\sigma_k(R) = 0$ and \eqref{eq:popoviciu-wall} is trivial).
+Since $\dim(V_k) = k$ and $\dim(W_S^\perp) \ge d - k + 1$, Grassmann's dimension formula gives $\dim(V_k \cap W_S^\perp) \ge 1$.
+Pick a unit vector $u \in V_k \cap W_S^\perp \cap S^{d-1}$.
+By Courant--Fischer on $V_k$, the centered projections $z_j := \langle u, d_j - \mu_{\cD}\rangle$ have zero mean and variance
+\begin{equation}
+  \Var(z) = \frac{1}{n_d}\|Ru\|_2^2 \ge \frac{\sigma_k(R)^2}{n_d}.
+\end{equation}
+Let $M := \max_j z_j = h_{\cD}(u) - \langle u, \mu_{\cD}\rangle$ and $m := \min_j z_j = -h_{\cD}(-u) - \langle u, \mu_{\cD}\rangle$.
+By the Bhatia--Davis / Popoviciu variance inequality~\citep{popoviciu1935equations,bhatia2000variance} for a zero-mean variable supported on $[m, M]$,
+\begin{equation}
+  \begin{aligned}
+    \Var(z) &\le -m M \le \left(\frac{M - m}{2}\right)^2 \\
+    &\implies \frac{M - m}{2} \ge \frac{\sigma_k(R)}{\sqrt{n_d}}.
+  \end{aligned}
+\end{equation}
+Now, because $u \perp W_S$, every $s_r \in S_k$ has the \emph{identical} inner product $c := \langle u, s_1\rangle$ with $u$, so $h_{S_k}(u) = c$ and $h_{S_k}(-u) = -c$.
+Writing $\Delta := \sup_{q \in S^{d-1}} |h_{\cD}(q) - h_{S_k}(q)|$, the triangle inequality on $\{u, -u\}$ yields
+\begin{align}
+  2\Delta &\ge |h_{\cD}(u) - c| + |h_{\cD}(-u) + c| \notag \\
+  &\ge h_{\cD}(u) + h_{\cD}(-u) = M - m \ge \frac{2\sigma_k(R)}{\sqrt{n_d}},
+\end{align}
+establishing $\Delta \ge \sigma_k(R)/\sqrt{n_d}$, and Theorem~\ref{thm:hormander} identifies $\Delta = \dH(\conv(\cD), \conv(S_k))$.
+\end{proof}
+
+\paragraph{Tightness Witness and Consequence: The 2D $(\reff/k,\,\text{bits/dim})$ Phase Transition.}
+The constant $1/\sqrt{n_d}$ in Theorem~\ref{thm:popoviciu} is exact and unimprovable.
+Consider the $2m$-point symmetric cross-polytope shell $\cD = \{(\cos\theta)\,e_0 \pm (\sin\theta)\,e_r : 1 \le r \le m\} \subset S^{m}$ (verified in exact rational arithmetic in \texttt{verify\_stdlib.py} on $S^4$ with $\cos\theta = 3/5, \sin\theta = 4/5$).
+Its residual matrix has $\sigma_1(R) = \dots = \sigma_m(R) = \sqrt{2}\,\sin\theta$ and $n_d = 2m$, so $\sigma_k(R)/\sqrt{n_d} = \sin\theta / \sqrt{m}$ for every $k \le m$; yet for $k{=}1$ with $m{=}1$, $R$ has two rows $\pm(\sin\theta)\,e_1$, $\sigma_1(R)/\sqrt{2} = \sin\theta$, and the optimal 1-point surrogate $S_1 = \{(\cos\theta)\,e_0\}$ achieves exact Hausdorff distance $\dH = \sin\theta = \sigma_1(R)/\sqrt{n_d}$.
+More generally, whenever a document spans $\reff(R) > k$ orthogonal semantic directions, the $k$-th singular value $\sigma_k(R)$ remains bounded away from zero, locking \emph{every} $k$-vector coreset---even an oracle optimizing arbitrary unconstrained coordinates in $\R^d$---above an irreducible worst-case support distortion $\sigma_k(R)/\sqrt{n_d}$.
+By contrast, quantizing all $n_d$ vectors to $b \in \{1, 2, 2.75\}$ bits/dim keeps cardinality fixed at $k = n_d$ ($\reff/n_d \ll 1$, $\sigma_{n_d}(R) = 0$) and replaces rank truncation with isotropic, zero-mean quantization noise scaling only as $O(2^{-b}/\sqrt{d})$.
+
+\subsection{Algorithmic Guarantees and Mechanical Certification}
+\label{sec:part1-alg}
+
+To verify that cardinality thinning cannot be salvaged by better convex-hull or submodular algorithms, we analyze two principled coreset families:
+
+\begin{theorem}[CH-FPS Monotonicity and Stopping Certificate]
+\label{thm:chfps}
+Starting from $S_1 = \{\arg\max_{d_j \in \cD} \|d_j - \mu_{\cD}\|_2\}$, greedy Convex-Hull Farthest-Point Sampling (\texttt{CH-FPS}) chooses $d_{t+1} \in \arg\max_{x \in \cD} \operatorname{dist}(x, \conv(S_t))$ (computed via accelerated simplex projection~\citep{beck2009fista}).
+Then $\varepsilon_t := \vdH(\conv(\cD), \conv(S_t))$ is non-increasing, terminates with $\varepsilon_t = 0$ in at most $|\setD|$ steps, and certifies exact worst-case \texttt{MaxSim} error $\sup_{q \in S^{d-1}}(h_{\cD}(q) - h_{S_t}(q)) = \varepsilon_t$ with zero overshoot.
+\end{theorem}
+
+\begin{theorem}[Monotone Submodular $L^p$ Self-Support Family]
+\label{thm:submodular}
+For any $p \ge 1$ and $S \subseteq \setD$, define the self-support shortfall $L_p(S) := \sum_{j=1}^{n_d} (1 - h_S(d_j))^p$ and shifted utility $F_p(S) := n_d 2^p - L_p(S)$ (with $F_p(\emptyset) := 0$).
+Then: (a) $F_p$ is normalized, monotone non-decreasing, and submodular on $2^{\setD}$; (b) $p{=}1$ is spherical $k$-medoids while $L_p(S)^{1/p} \to \max_j (1 - h_S(d_j)) = \frac{1}{2}\varepsilon_{\mathrm{cover}}^2(S)$ (where $\varepsilon_{\mathrm{cover}}(S) := \max_j \min_{s \in S} \|d_j - s\|_2$ is Gonzalez's discrete $k$-center radius~\citep{gonzalez1985kcenter}) as $p \to \infty$; and (c) greedy maximization achieves $F_p(S_k^{\mathrm{gr}}) \ge (1 - 1/e) F_p(S_k^\star)$~\citep{nemhauser1978submodular}, i.e., $L_p(S_k^{\mathrm{gr}}) \le \frac{1}{e}n_d 2^p + (1 - \frac{1}{e}) L_p(S_k^\star)$.
+\end{theorem}
+
+\paragraph{Mechanical Certification.}
+\texttt{verify\_stdlib.py} certifies Fact~\ref{fact:zero}, Theorem~\ref{thm:kmeans-twosided}, Theorem~\ref{thm:hormander}, Theorem~\ref{thm:radial-parity} ($\gamma{=}8/5$, $\tilde{s}_r{=}(4/5, 3/5)$), Theorem~\ref{thm:popoviciu} (including the exact rational $S^4$ and $S^1$ cross-polytope tightness witnesses), and Theorem~\ref{thm:submodular} ($632$ exact submodularity checks over $p \in \{1,2,3,4\}$) in exact \texttt{fractions.Fraction} arithmetic with AST-audited zero floats.
+\texttt{verify\_all.py} further confirms all algebraic identities in SymPy and verifies $1{,}000$-iteration FISTA convergence across all six long-context sub-chunk suites (worst mean \texttt{max\_over} $= 7.14\times 10^{-5} < 2\times 10^{-4}$; max headline $\dH$ shift vs.\ $100$ iterations $= 1.12\times 10^{-9}$).
+
+% ============================================================================
+\section{Part II: Exact Spherical-Cap Pruning and Deterministic Hardware Walls}
+\label{sec:part2}
+% ============================================================================
+
+When all $n_d$ vectors are retained, can exact branch-and-bound pruning skip evaluating unpromising documents with $100.00\%$ lossless top-$k$ parity?
+We establish the exact spherical-cap geometry, its numerical stability rules, and two hard walls---one information-theoretic ($37.07^\circ$) and one microarchitectural ($1 - p^4$).
+
+\subsection{Disproof of the Naive Chord Formula and Exact Zero-\texttt{sqrt} Bound}
+\label{sec:cap-math}
+
+A tempting shortcut uses the Euclidean chord radius $r_{\cD} = 2\sin(\alpha_{\cD}/2)$ inside a naive sine-scaled formula $U_{\mathrm{naive}}(\theta, \alpha_{\cD}) := \cos\theta + r_{\cD}\sin\theta$.
+We prove this formula is \emph{unsound} (violates the true maximum $\cos(\theta - \alpha_{\cD})$) whenever $\theta > \pi/2 + \alpha_{\cD}/4$:
+
+\begin{theorem}[Exact Disproof of Naive Chord-Cap Formula]
+\label{thm:naive-disproof}
+For all $\theta \in [0, \pi]$ and $\alpha_{\cD} \in (0, \pi]$, the exact difference between $U_{\mathrm{naive}}(\theta, \alpha_{\cD}) = \cos\theta + 2\sin(\alpha_{\cD}/2)\sin\theta$ and the exact spherical-cap maximum $\cos(\theta - \alpha_{\cD})$ (for $\theta \ge \alpha_{\cD}$) satisfies
+\begin{equation}
+  \label{eq:naive-identity}
+  \begin{aligned}
+    &U_{\mathrm{naive}}(\theta, \alpha_{\cD}) - \cos(\theta - \alpha_{\cD}) \\
+    &\quad \equiv 4\sin\!\left(\tfrac{\alpha_{\cD}}{2}\right)\sin\!\left(\tfrac{\alpha_{\cD}}{4}\right)\cos\!\left(\theta - \tfrac{\alpha_{\cD}}{4}\right).
+  \end{aligned}
+\end{equation}
+Hence $U_{\mathrm{naive}} < \cos(\theta - \alpha_{\cD})$ strictly whenever $\theta \in (\pi/2 + \alpha_{\cD}/4, \pi]$ (with worst-case deficit approaching $2$ as $\theta, \alpha_{\cD} \to \pi$, and also failing below $1$ for $\theta < \alpha_{\cD}$), producing $223{,}437/10^6$ ($22.34\%$) violations on mixed random+adversarial pairs in \texttt{verify\_all.py}.
+\end{theorem}
+
+Replacing $r_{\cD}$ with exact half-angle trigonometry yields a sharp, cancellation-free, zero-\texttt{sqrt} pruning predicate:
+
+\begin{theorem}[Exact Chord-Cap Bound \& Zero-\texttt{sqrt} Predicate]
+\label{thm:nosqrt-cap}
+Let $\cD \subset \cC(\hat{c}_{\cD}, \alpha_{\cD}) \subset S^{d-1}$ with chord radius $r_{\cD} = 2\sin(\alpha_{\cD}/2) \in [0, 2]$, so that
+\begin{align}
+  \label{eq:chord-cs}
+  c_\alpha &:= \cos\alpha_{\cD} = 1 - \tfrac{1}{2}r_{\cD}^2, \notag \\
+  s_\alpha^2 &:= \sin^2\alpha_{\cD} = r_{\cD}^2\!\left(1 - \tfrac{1}{4}r_{\cD}^2\right).
+\end{align}
+For any $q \in S^{d-1}$ with $s = \langle q, \hat{c}_{\cD}\rangle = \cos\theta$:
+\begin{equation}
+  \label{eq:exact-cap}
+  \max_{x \in \cC(\hat{c}_{\cD}, \alpha_{\cD})} \langle q, x\rangle
+  = \begin{cases}
+    1, & s \ge c_\alpha, \\
+    s\,c_\alpha + \sqrt{(1 - s^2)\,s_\alpha^2}, & s < c_\alpha,
+  \end{cases}
+\end{equation}
+which we denote $U_{\mathrm{cap}}(s, r_{\cD})$.
+Moreover, for any running top-$k$ threshold $\tau \in [-1, 1]$, the strict pruning condition $U_{\mathrm{cap}}(s, r_{\cD}) < \tau$ is algebraically equivalent (with zero \texttt{sqrt} or \texttt{acos} instructions) to:
+\begin{equation}
+  \label{eq:nosqrt-pred}
+  s < c_\alpha \;\wedge\; s\,c_\alpha < \tau \;\wedge\; (1 - s^2)\,s_\alpha^2 < (\tau - s\,c_\alpha)^2.
+\end{equation}
+\end{theorem}
+
+\begin{corollary}[Numerical Cancellation \& Derivative-Cliff Cure]
+\label{cor:cancellation}
+Storing $\cos\alpha_{\cD}$ in IEEE-754 binary16 (half-ULP $2^{-12}$ below $1$) rounds $\cos\alpha_{\cD} \to 1$ whenever $\frac{1}{2}\alpha_{\cD}^2 < 2^{-12}$, i.e., $\alpha_{\cD} < 2^{-5.5}\,\mathrm{rad} \approx 1.27^\circ$, collapsing $\sqrt{1 - \cos^2\alpha_{\cD}} \to 0$ via catastrophic cancellation and causing systematic false prunes.
+Storing outward-rounded chord radius $r_{\cD}^{\mathrm{f16}} := \mathrm{fp16\_ceil}(r_{\cD} + 10^{-6})$ and evaluating \eqref{eq:chord-cs} eliminates cancellation completely across the full FP16 subnormal-to-normal range.
+Further, for any $\alpha_{\cD} \in (0, \pi)$, because $\frac{\partial U_{\mathrm{cap}}}{\partial s} = c_\alpha - \frac{s\,s_\alpha}{\sqrt{1-s^2}} \to +\infty$ as $s \to -1^+$, substituting the monotonic upper bracket $s_{\mathrm{hi}} := \min(1, s_{\mathrm{f32}} + \delta_s)$ eliminates all antipodal boundary-cliff rounding failures, achieving \textbf{$0/1{,}000{,}000$} false prunes in both FP64 ($223{,}613$ pruned) and FP32-dot/FP16-chord ($154{,}169$ pruned) adversarial audits (\texttt{verify\_all.py}).
+\end{corollary}
+
+\begin{theorem}[Universal Euclidean-Ball Dominance]
+\label{thm:ball-dominance}
+For every scaled center $\rho\hat{c}_{\cD}$ ($\rho \ge 0$), the smallest Euclidean ball enclosing $\cC(\hat{c}_{\cD}, \alpha_{\cD})$ has squared radius $R(\rho)^2 = 1 + \rho^2 - 2\rho\cos\alpha_{\cD} = (1 - \rho)^2 + \rho r_{\cD}^2$ and induces the Cauchy--Schwarz upper bound $U_{\mathrm{ball}}(\rho; s, r_{\cD}) := \min(1, \rho s + R(\rho))$.
+For all $\theta \in [\alpha_{\cD}, \pi]$ and all $\rho \ge 0$, the exact algebraic factorization
+\begin{equation}
+  \label{eq:rho-identity}
+  \begin{aligned}
+    &R(\rho)^2 - \bigl(\rho\cos\theta - \cos(\theta - \alpha_{\cD})\bigr)^2 \\
+    &\quad \equiv \bigl(\rho\sin\theta - \sin(\theta - \alpha_{\cD})\bigr)^2 \ge 0
+  \end{aligned}
+\end{equation}
+holds identically, proving $U_{\mathrm{cap}}(s, r_{\cD}) = \inf_{\rho \ge 0} U_{\mathrm{ball}}(\rho; s, r_{\cD})$ (attained at finite $\rho^\star = \sin(\theta - \alpha_{\cD})/\sin\theta$ for $\theta \in [\alpha_{\cD}, \pi)$, and approached as $\rho \to \infty$ at $\theta = \pi$).
+In particular, against the unclamped unit-center Euclidean ball bound $s + r_{\cD}$ ($\rho{=}1$), $U_{\mathrm{cap}}$ tightens the bound by exactly $2\sin(\alpha_{\cD}/2)[1 - \sin(\theta - \alpha_{\cD}/2)] \ge 0$.
+\end{theorem}
+
+Theorem~\ref{thm:ball-dominance} is certified across $7{,}500/7{,}500$ $50$-dps \texttt{mpmath.iv} interval cells and $360$ exact rational $(\rho, \theta, \alpha)$ triples with $0$ violations.
+
+\subsection{MESC Optimality and the \texorpdfstring{$37.07^\circ$}{37.07 deg} Shannon Deterministic 1-Bit Wall}
+\label{sec:shannon-wall}
+
+\begin{theorem}[MESC Minimax, $K$-Caps, and the $37.07^\circ$ Shannon 1-Bit Wall]
+\label{thm:mesc-shannon}
+\leavevmode
+\begin{enumerate}[label=(\alph*),leftmargin=*,nosep]
+  \item \textbf{Minimum Enclosing Spherical Cap (MESC):} By Sion's minimax theorem~\citep{sion1958minimax}, when $0 \notin \conv(\cD)$ the tightest cap center $\hat{c}_{\mathrm{MESC}} := \arg\max_{\|c\|_2 \le 1}\min_{d_j \in \cD}\langle c, d_j\rangle$ equals $z^\star/\|z^\star\|_2$ where $z^\star := \arg\min_{z \in \conv(\cD)}\|z\|_2^2$.
+  Partitioning $\cD$ into $K$ caps yields $h_{\cD}(q) \le \max_{1 \le r \le K} U_{\mathrm{cap}}(\langle q, \hat{c}_r\rangle, r_r)$.
+  \item \textbf{Exact 1-Bit Sabin--Gray \texttt{z\_msb} Dual Bound:} Let $x_j := \mathcal{R}(d_j - \mu_{\mathrm{corp}}) \neq 0$ with unit direction $\hat{x}_j := x_j/\|x_j\|_2$, 1-bit sign unit vector $\bar{b}_j := \sgn(x_j)/\sqrt{d}$ (taking $\sgn(0) \in \{-1, +1\}$), and alignment $\gamma_j := \langle \hat{x}_j, \bar{b}_j\rangle = \|\hat{x}_j\|_1/\sqrt{d}$.
+  For any rotated centered query $\tilde{q} := \mathcal{R}(q - \mu_{\mathrm{corp}})$ with orthogonal component $\tilde{q}_\perp := \tilde{q} - \langle \tilde{q}, \bar{b}_j\rangle \bar{b}_j$, exact orthogonal decomposition gives
+  \begin{equation}
+    \label{eq:zmsb-exact}
+    \langle \tilde{q}, x_j\rangle \le \gamma_j \|x_j\|_2 \langle \tilde{q}, \bar{b}_j\rangle + \|x_j\|_2\sqrt{1 - \gamma_j^2}\,\|\tilde{q}_\perp\|_2.
+  \end{equation}
+  \item \textbf{$37.07^\circ$ Shannon Deterministic 1-Bit Wall:} For isotropic (post-\texttt{FWHT}) $x_j \in \R^d$, $\E[\gamma_j] \to \sqrt{2/\pi} \approx 0.797885$ as $d \to \infty$, fixing the deterministic residual angle at
+  \begin{align}
+    \label{eq:shannon-wall}
+    \phi_{1\mathrm{b}} &:= \arccos\!\sqrt{\frac{2}{\pi}} = 37.07143502\ldots^\circ, \notag \\
+    \sin\phi_{1\mathrm{b}} &= \sqrt{1 - \frac{2}{\pi}} = 0.602810\ldots
+  \end{align}
+  (certified to $50$ decimal digits in pure stdlib \texttt{Decimal}).
+  Because worst-case Cauchy--Schwarz over $\bar{b}_j^\perp$ adds $\approx 0.6028\|x_j\|_2\|\tilde{q}_\perp\|_2$, deterministic 1-bit \texttt{z\_msb} pruning is vacuous whenever corpus angular margins lie below $37^\circ$ (true on all 11 real corpora, $5.0^\circ\text{--}21.6^\circ$).
+  By contrast, \emph{probabilistic} \texttt{RaBitQ}/\texttt{SiftMax}~\citep{gao2024rabitq,gao2025extendedrabitq,zeng2026siftmax} replaces worst-case $\|x_j\|_2\sqrt{1-\gamma_j^2}$ with random-projection standard deviation $\sigma_j := \|x_j\|_2\sqrt{1-\gamma_j^2}/(\gamma_j\sqrt{d-1})$, shrinking the buffer by $\gamma_j\sqrt{d-1} \approx \sqrt{2(d-1)/\pi}$ ($\approx 25.5{\times}$ at $d{=}1024$, $9.0{\times}$ at $d{=}128$).
+\end{enumerate}
+\end{theorem}
+
+In practice, the MESC minimum-norm polytope problem in Theorem~\ref{thm:mesc-shannon}(a) converges to $10^{-9}$ in $\le 100$ Away-Step Frank--Wolfe iterations~\citep{lacostejulien2015afw}.
+
+\paragraph{Probabilistic \texttt{RaBitQ}/\texttt{SiftMax} Escape and Jensen's Inequality Upward Bias.}
+Using the exact centered identity $\langle q_i, d_j\rangle = q_{\mathrm{const},i} + d_{\mathrm{bias},j} + \langle \tilde{q}_i, x_j\rangle$ with $\tilde{q}_i := \mathcal{R}(q_i - \mu_{\mathrm{corp}})$, $q_{\mathrm{const},i} := \tfrac{1}{2}(\|q_i\|_2^2 + 1 - \|\tilde{q}_i\|_2^2)$, and $d_{\mathrm{bias},j} := \tfrac{1}{2}(\|d_j\|_2^2 - 1 - \|x_j\|_2^2)$, a random orthogonal rotation $\mathcal{R}$ places $\bar{b}_j$ uniformly on the $(d{-}2)$-sphere of angle $\phi_j = \arccos\gamma_j$ around $\hat{x}_j$ inside $\hat{x}_j^\perp$.
+Consequently, the \texttt{RaBitQ} estimator $\hat{s}_{i,j} := q_{\mathrm{const},i} + d_{\mathrm{bias},j} + \frac{\|x_j\|_2}{\gamma_j}\langle \tilde{q}_i, \bar{b}_j\rangle$ is unbiased for $\langle q_i, d_j\rangle$ with conditional standard deviation
+\begin{equation}
+  \label{eq:rabitq-sigma}
+  \sigma_{i,j} = \|\tilde{q}_{i,\perp_{\hat{x}_j}}\|_2 \, \frac{\|x_j\|_2\sqrt{1 - \gamma_j^2}}{\gamma_j\sqrt{d - 1}} \le \|\tilde{q}_i\|_2\,\sigma_j,
+\end{equation}
+where $\tilde{q}_{i,\perp_{\hat{x}_j}} := \tilde{q}_i - \langle \tilde{q}_i, \hat{x}_j\rangle \hat{x}_j$.
+Our compiled C++ NEON \texttt{RaBitQ}/\texttt{SiftMax} kernel evaluates $\langle \tilde{q}_i, \bar{b}_j\rangle$ via 4-bit asymmetric query bitplanes and forms the multi-token probabilistic upper bound~\citep{gao2024rabitq,zeng2026siftmax}
+\begin{equation}
+  \label{eq:siftmax-ub}
+  \hat{U}_{t_\sigma}(\cQ, \cD) := \sum_{i=1}^{n_q} \max_{1 \le j \le n_d} \!\left(\hat{s}_{i,j} + \frac{t_\sigma}{\sqrt{n_q}}\,\|\tilde{q}_i\|_2\,\sigma_j\right).
+\end{equation}
+Crucially, for multi-token late interaction ($n_q \in [22, 32]$, $n_d \approx 140\text{--}230$), the $\max_{1 \le j \le n_d}$ operator is convex, so by Jensen's inequality
+\begin{equation}
+  \label{eq:jensen-bias}
+  \begin{aligned}
+    \E\!\left[\sum_{i=1}^{n_q} \max_{1 \le j \le n_d} \hat{s}_{i,j}\right]
+    &\ge \sum_{i=1}^{n_q} \max_{1 \le j \le n_d} \E[\hat{s}_{i,j}] \\
+    &= S_{\mathrm{MaxSim}}(\cQ, \cD),
+  \end{aligned}
+\end{equation}
+with strict upward bias growing with $n_q$ and $\sigma\sqrt{2\ln n_d}$.
+This explains why \texttt{ColBERTv2} and \texttt{ModernColBERT} achieve empirical $R@10 = 1.000$ even at $t_\sigma = 0.0$ in \S\ref{sec:neon}: the noisy $\max$ provides an implicit positive buffer against the exact FP16 top-10 threshold $\tau$, yet because individual high-scoring documents can still experience negative noise draws ($\min(\hat{S} - S_{\mathrm{exact}}) < 0$), finite $t_\sigma$ remains strictly \emph{probabilistic} rather than worst-case exact.
+
+\subsection{Lossless Phase Transition and \texorpdfstring{$Q$}{Q}-Tiled SIMD Wall}
+\label{sec:hardware-wall}
+
+\begin{theorem}[Pruning Phase Transition \& $Q$-Tiled Coupon-Collector Wall]
+\label{thm:phase-q4}
+\leavevmode
+\begin{enumerate}[label=(\alph*),leftmargin=*,nosep]
+  \item \textbf{Angular Phase Transition:} For $n_q{=}1$ and top-$k$ threshold $\tau_k(q) = \cos\theta_k(q)$, exact 1-cap pruning succeeds on document $\cD$ if and only if
+  \begin{equation}
+    \label{eq:angle-budget}
+    \alpha_{\cD} < \theta(q, \hat{c}_{\cD}) - \theta_k(q).
+  \end{equation}
+  Achieving $\ge 60\%$ exact pruning therefore requires $\alpha_{\cD} < \theta_{p40} - \theta_k$; for multi-token queries ($n_q > 1$), per-token slacks sum linearly across all $n_q$ terms, collapsing the document margin unless $\alpha_{\cD}$ shrinks by $O(1/n_q)$.
+  \item \textbf{$Q$-Tiled SIMD Coupon-Collector Wall:} Production CPU kernels tile $Q{=}4$ queries simultaneously against each streamed document vector to amortize DRAM reads.
+  Under independent per-query prune rate $p \in [0, 1]$, a $Q$-query tile can skip loading $\cD$'s sub-vectors only when \emph{all} $Q$ queries prune $\cD$, yielding tile execution (survival) probability
+  \begin{equation}
+    \label{eq:q4-coupon}
+    P_{\mathrm{run}}(Q, p) = 1 - p^Q.
+  \end{equation}
+  For $Q{=}4$, even an $80\%$ per-query prune rate leaves $1 - 0.8^4 = 59.04\%$ of document tiles executing full inner loops (and skipping $60\%$ of tiles requires $p \ge 0.6^{1/4} = 88.01\%$), compounding with hardware L2 prefetcher disruption under irregular branch skipping.
+\end{enumerate}
+\end{theorem}
+
+% ============================================================================
+\section{Empirical Verification}
+\label{sec:eval}
+% ============================================================================
+
+\subsection{Encoders, Benchmarks, Baselines, and Statistical Protocol}
+\label{sec:setup-exp}
+
+We evaluate four real, open-weight multi-vector encoders spanning token-level late interaction, contextual sub-chunking, and non-contextual sub-chunking across two embedding families ($D{=}128$ vs.\ $D{=}768/1024$):
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{ColBERTv2} (\texttt{colbert-ir/\allowbreak colbertv2.0}, $D{=}128$, $n_q{=}32$ with masked padding, \texttt{doc\_maxlen=300}~\citep{santhanam2022colbertv2}): standard BERT token-level late interaction (sanity gate on \texttt{NanoSciFact}: $0.7280$ nDCG@10 at \texttt{doc\_maxlen=300} vs.\ $0.6702$ at $180$; MPS fp32 vs.\ fp16 min cosine $0.999766$).
+  \item \textbf{GTE-ModernColBERT-v1} (\texttt{lightonai/\allowbreak GTE-\allowbreak ModernColBERT-v1}, $D{=}128$, ModernBERT~\citep{warner2024modernbert,chaffin2025pylate}, ragged unexpanded queries \texttt{query\_length=48}, \texttt{doc\_maxlen=300} on \texttt{NanoBEIR-13} and $512$ on long suites; MPS eager32 vs.\ sdpa32 min cosine $0.999809$, sdpa32 vs.\ sdpa16 $0.999862$; \texttt{NanoSciFact} $0.8298$).
+  \item \textbf{FastPplx} (\texttt{perplexity-ai/\allowbreak pplx-\allowbreak embed-\allowbreak v2-\allowbreak context-0.6b}, $D{=}1024$, $n_q{=}1$, contextual $256$-char sub-chunks~\citep{eslami2026pplxcontext}).
+  \item \textbf{EmbGemma-2} (\texttt{google/\allowbreak embeddinggemma-2}, $D{=}768$, $n_q{=}1$, non-contextual $256$-char sub-chunks~\citep{vera2026embeddinggemma2}).
+\end{itemize}
+
+\paragraph{Benchmark Scope (58 Multi-Model Cells + 8 Long-Context Sub-Chunk Suites).}
+Our four-encoder matrix covers \textbf{58 encoder--suite cells}: all 4 encoders across all \textbf{13 \texttt{NanoBEIR-en} tasks}~\citep{thakur2021beir} ($56{,}723$ docs, $649$ queries, $5{,}563$ qrels; 52 cells), plus 3 encoders (\texttt{ColBERTv2}, \texttt{ModernColBERT}, \texttt{FastPplx}) on \texttt{LegalBench-RAG 4K}~\citep{pipitone2024legalbenchrag} ($210$ passages, $175$ queries) and \texttt{LongEmbed 2WikiMQA}~\citep{zhu2024longembed} ($150$ docs, $150$ queries; 6 cells).
+Our long-context sub-chunk benchmark additionally evaluates \texttt{FastPplx} across \texttt{LB-8K} ($108$ passages), \texttt{LB-Doc} ($20$ full contracts), \texttt{LongEmbed Passkey-4K} ($100$ docs, $50$ queries, $5$-seed \texttt{MUVERA} average), and \texttt{NanoSciFact} ($128$-char sub-chunks, $35{,}017$ vectors),\footnote{In the four-encoder \texttt{NanoBEIR-13} suite, \texttt{FastPplx NanoSciFact} uses $256$-char sub-chunks ($18{,}012$ vectors, matching all 12 other \texttt{NanoBEIR-en} tasks and \texttt{EmbGemma-2}, Full nDCG@10 $= 0.8212$), whereas the denser sub-chunk coreset suite uses $128$-char sub-chunks ($35{,}017$ vectors, Full $= 0.8248$; $0.35\,\mathrm{pp}$ chunk-granularity delta).} plus \texttt{EmbGemma-2} ($2{,}048$-token context) on \texttt{LegalBench-RAG 1K} ($818$ passages).
+Note that \texttt{ColBERTv2} (\texttt{doc\_maxlen=300}) and \texttt{ModernColBERT} (\texttt{doc\_maxlen=512}) truncate $96.2\%\text{--}100\%$ of passages on \texttt{LB-4K} and \texttt{2WikiMQA}; all compression comparisons are strictly internal to each encoder's own full \texttt{MaxSim} reference.
+
+\paragraph{Baselines \& Statistical Rigor.}
+We benchmark all four real production \texttt{.vpack v3} codecs (\texttt{gw1b\_1bQ}, \texttt{gw1b\_4bQ}, \texttt{pq4d\_c16}, \texttt{e8\_2b}, \texttt{l5\_r4}) against single-vector \texttt{Mean}, spherical $k$-means++ (\texttt{B\_kmeans\_sph}), Ward and Average hierarchical token pooling~\citep{clavie2024pooling} (\texttt{H1\_ward}, \texttt{H2\_avg}), \texttt{CH-FPS}, radial-blended \texttt{D3}, $L^2$ facility location (\texttt{FacLoc-p2}), unconstrained Adam continuous-support optimization, and multi-token \texttt{MUVERA}~\citep{dhulipala2024muvera} (reporting both standalone Stage-1 nDCG@10 and intended MIPS candidate-generation $R@100$, across canonical raw MIPS plus two zero-extra-byte cone-normalized variants: global document L2 normalization \texttt{l2doc} and per-bucket L2 normalization \texttt{l2bucket}).
+All paired $\Delta\mathrm{nDCG@10}$ intervals use $10{,}000$-resample paired query bootstraps and two-sided sign-flip $p$-values.
+
+\paragraph{Engineering Remark: Zero-Norm Empty-Document Sabin--Gray Pitfall.}
+Auditing raw \texttt{NanoBEIR-en} corpora exposed $27/4{,}598$ empty-string documents in \texttt{NanoFiQA2018} and $344/2{,}210$ ($15.6\%$) in \texttt{NanoSCIDOCS} that \texttt{FastPplx} maps to zero-norm vectors ($\|d\|_2 = 0$).
+Under naive unit-sphere Sabin--Gray scoring, the identity $\langle q, d\rangle = 1 - \frac{1}{2}\|q - \mu\|_2^2 - \frac{1}{2}\|d - \mu\|_2^2 + \langle q - \mu, d - \mu\rangle$ omits the norm defect $\frac{1}{2}(\|d\|_2^2 - 1)$ and injects a phantom $+0.5000$ bonus into every zero-norm document, flooding top-10 and dropping unguarded \texttt{FastPplx} \texttt{e8\_2b} by $-15.8\,\mathrm{pp}$ on \texttt{NanoFiQA2018} ($0.4673$) and $-15.6\,\mathrm{pp}$ on \texttt{NanoSCIDOCS} ($0.2404$).
+Compacting zero-norm vectors prior to unit-sphere \texttt{.vpack v3} indexing and scoring empty documents $0.0$ (matching exact FP32 \texttt{MaxSim}) restores \texttt{e8\_2b} immediately to $0.6254$ ($-1.04\,\mathrm{pp}$) and $0.3961$ ($-1.18\,\mathrm{pp}$), highlighting a critical production invariant for any unit-sphere centered quantizer.
+
+\subsection{Spectral Profiles, the Popoviciu Wall, and the 2D Phase Diagram}
+\label{sec:eval-phase}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_phase_diagram.pdf}
+  \caption{\textbf{(a)} 2D $(\reff(R)/k,\,\text{bits/dim})$ phase diagram across all four encoders (\texttt{FastPplx}, \texttt{ColBERTv2}, \texttt{ModernColBERT}, \texttt{EmbGemma-2}). Theorem~\ref{thm:popoviciu} separates the Low-Rank Pooling Zone ($\reff/k \le 1$, e.g.\ \texttt{Passkey-4K} $k{=}2$, $\reff/k{=}0.83$, $\Delta{=}0.00\,\mathrm{pp}$) from the Cardinality Wall ($\reff/k > 1$ at $16\,\mathrm{b/d}$), whereas \texttt{.vpack v3} stays in $\reff/n_d \ll 1$ at $1\text{--}2.75\,\mathrm{b/d}$. \textbf{(b)} Empirical convex-hull Hausdorff gap $\dH$ vs.\ Theorem~\ref{thm:popoviciu} lower bound $\sigma_k(R)/\sqrt{n_d}$, demonstrating the $+19.5\%\text{--}+29.7\%$ ($k{=}4$) high-dimensional $\sqrt{2}$ vertex penalty of \texttt{CH-FPS} over $k$-means (Remark~\ref{rem:sqrt2}) and \texttt{D3}'s strict $\dH$ improvement.}
+  \label{fig:phase-diagram}
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\caption{Document spectral geometry, within-document centroid norm $\overline{\|\mu_{\cD}\|}$ (Theorem~\ref{thm:kmeans-twosided}), Theorem~\ref{thm:popoviciu} Popoviciu lower bound $\sigma_k(R)/\sqrt{n_d}$, empirical convex-hull Hausdorff gaps ($\dH$), and direct Adam continuous-coordinate probe (\texttt{FastPplx} coreset Hausdorff audit + all 4 encoders on \texttt{NanoBEIR-13} macro).}
+\label{tab:spectral}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\fitwidth{\begin{tabular}{@{}lrrrrrrrrrr@{}}
+\toprule
+\textbf{Encoder / Suite} & $n_d$ & $\reff(R)$ & $\rpr(R)$ & $\overline{\|\mu_{\cD}\|}$ & $k$ & $\sigma_k/\sqrt{n_d}$ & $k$-means $\dH$ & \texttt{CH-FPS} $\dH$ & \texttt{D3} $\dH$ & Adam $\Delta$ (pp) \\
+\midrule
+\texttt{FastPplx} \texttt{LB-4K} & 16.3 & 5.26 & 3.66 & 0.952 & 4 & 0.0824 & 0.2462 & 0.3043 (+23.6\%) & 0.2289 & $-3.56$ \\
+\texttt{FastPplx} \texttt{LB-8K} & 31.8 & 8.61 & 5.63 & 0.937 & 6 & 0.0718 & 0.2860 & 0.3253 (+13.7\%) & 0.2580 & $-7.15$ \\
+\texttt{FastPplx} \texttt{LB-Doc} & 171.5 & 17.28 & 8.24 & 0.901 & 4 & 0.1045 & 0.4560 & 0.5095 (+11.7\%) & 0.4300 & --- \\
+\texttt{FastPplx} \texttt{2WikiMQA} & 36.7 & 11.22 & 6.46 & 0.779 & 4 & 0.1597 & 0.5520 & 0.6644 (+20.4\%) & 0.5161 & $-8.06$ \\
+\texttt{FastPplx} \texttt{NanoSciFact} (128c) & 12.0 & 5.36 & 3.79 & 0.972 & 3 & 0.0806 & 0.2072 & 0.2693 (+30.0\%) & 0.1969 & --- \\
+\texttt{FastPplx} \texttt{Passkey-4K} & 31.0 & 1.67 & 1.29 & 0.955 & 2 & 0.0639 & 0.2918 & 0.2780 ($-$4.7\%) & 0.2602 & --- \\
+\midrule
+\texttt{ColBERTv2} \texttt{NanoBEIR-13} & 137.1 & 27.71 & 15.78 & 0.663$^\ddagger$ & 16$^\dagger$ & 0.0841$^\dagger$ & --- & --- & --- & --- \\
+\texttt{ModernColBERT} \texttt{NanoBEIR-13} & 144.7 & 27.89 & 16.55 & 0.963$^\ddagger$ & 16$^\dagger$ & 0.0317$^\dagger$ & --- & --- & --- & --- \\
+\texttt{EmbGemma-2} \texttt{NanoBEIR-13} & 4.3 & 3.22 & 2.99 & 0.927$^\ddagger$ & 2 & 0.1284 & --- & --- & --- & --- \\
+\texttt{FastPplx} \texttt{NanoBEIR-13} & 4.3 & 2.44 & 2.05 & 0.978$^\ddagger$ & 2 & 0.0593 & --- & --- & --- & --- \\
+\bottomrule
+\end{tabular}}
+\par\smallskip\noindent\parbox{\textwidth}{\scriptsize $^\dagger$Popoviciu $\sigma_k/\sqrt{n_d}$ evaluated at $k{=}16$ ($\approx n_d/8.5$) for token-level \texttt{ColBERTv2}/\texttt{ModernColBERT}. $^\ddagger$Bottom four \texttt{NanoBEIR-13} rows report RMS within-document centroid norm $\sqrt{1 - \overline{\sigma_C^2}} = \sqrt{\overline{\|\mu_{\cD}\|^2}}$; corpus-wide cone norms $\|\mu_{\mathrm{corp}}\|$ appear in Table~\ref{tab:colbert-isobyte}.}
+\end{table*}
+
+Table~\ref{tab:spectral} and Figure~\ref{fig:phase-diagram} directly confirm Part~I's predictions.
+First, every realistic multi-topic text suite exhibits high residual effective rank ($\reff = 5.26$ on \texttt{LB-4K}, $8.61$ on \texttt{LB-8K}, $11.22$ on \texttt{2WikiMQA}, $27.71$ on \texttt{ColBERTv2} \texttt{NanoBEIR-13}, and $27.89$ on \texttt{ModernColBERT} \texttt{NanoBEIR-13}), pushing FP16 coresets past the $\reff/k = 1$ Popoviciu wall.
+As a non-convex continuous-coordinate probe, optimizing $k$ unconstrained vectors in $\R^d$ with Adam on sampled spherical support MSE edges spherical $k$-means by only $+0.51\,\mathrm{pp}$ on \texttt{LB-4K} ($k{=}4$, still $-3.56\,\mathrm{pp}$ vs.\ Full) and overfits the random probe directions on \texttt{LB-8K} ($-7.15\,\mathrm{pp}$, $2.3{\times}$ worse $\dH$) and \texttt{2WikiMQA} ($-8.06\,\mathrm{pp}$, $2.1{\times}$ worse $\dH$), reinforcing Theorem~\ref{thm:popoviciu}'s analytical guarantee that no $k$-vector surrogate can evade the spectral floor.
+Second, \texttt{CH-FPS} inflates $\dH$ over spherical $k$-means by $+19.5\%\text{--}+29.7\%$ at $k{=}4$ across multi-topic corpora ($+11.7\%\text{--}+34.0\%$ over $k \in \{2,3,4,6\}$, narrowing on \texttt{LB-Doc} to $-1.3\%$ at $k{=}8$, Remark~\ref{rem:sqrt2}), while \texttt{D3} strictly beats both in $\dH$ yet still sits well above $\sigma_k(R)/\sqrt{n_d}$.
+Third, \texttt{Passkey-4K} ($\reff = 1.67$, boilerplate filler + one needle) lies strictly left of $\reff/k = 1$ at $k{=}2$ ($\reff/k = 0.83$), where $k$-means, Ward, and \texttt{D3} all achieve $1.0000$ nDCG@10---reconciling low-rank VDR pooling~\citep{clavie2024pooling,faysse2024colpali} with multi-topic text retrieval.
+Fourth, comparing Table~\ref{tab:spectral}'s within-document centroid norm $\overline{\|\mu_{\cD}\|}$ against the corpus-wide cone norm $\|\mu_{\mathrm{corp}}\|$ in Table~\ref{tab:colbert-isobyte} highlights a subtle distinction: \texttt{ColBERTv2} has moderate intra-document concentration ($\overline{\|\mu_{\cD}\|}{=}0.663$) and a nearly isotropic corpus mean ($\|\mu_{\mathrm{corp}}\|{=}0.406$, $\cos(\mu_{\mathrm{corp},\cD}, \mu_{\mathrm{corp},\cQ}){=}0.007$), whereas \texttt{GTE-ModernColBERT-v1} packs both documents ($\overline{\|\mu_{\cD}\|}{=}0.963$) and queries into a razor-tight global cone ($\|\mu_{\mathrm{corp}}\|{=}0.955$, $\cos{=}0.980$).
+Even inside this tight cone, \texttt{ModernColBERT}'s centered residuals still span $\reff = 27.89$ independent dimensions, forcing proportional pooling to lose $-4.73$ to $-9.83\,\mathrm{pp}$ at $8\text{--}16{\times}$ compression while Sabin--Gray centering in \texttt{.vpack v3} strips the common cone vector once per corpus ($4D = 512\,\mathrm{B}$ total!) before $E_8$/$L_5$ lattice quantization.
+
+\subsection{Iso-Byte Dominance: Production \texttt{.vpack v3} vs.\ Thinning, Pooling, and Cone-Normalized \texttt{MUVERA}}
+\label{sec:eval-isobyte}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_isobyte_pareto.pdf}
+  \caption{Iso-byte Pareto frontiers ($\Delta\mathrm{nDCG@10}$ vs.\ Full FP32 \texttt{MaxSim} against exact compression vs.\ FP16) across \textbf{(a)} \texttt{ColBERTv2} (\texttt{NanoBEIR-13} macro, 649 queries), \textbf{(b)} \texttt{GTE-ModernColBERT-v1} (\texttt{NanoBEIR-13} macro), and \textbf{(c)} \texttt{FastPplx} (\texttt{LegalBench-RAG 4K} solid, \texttt{8K} faded). Error bars show $95\%$ paired query bootstrap CIs on \texttt{.vpack v3}. Full-cardinality bit-depth quantization dominates every cardinality-thinning method and both raw and cone-normalized \texttt{l2bucket} \texttt{MUVERA} across $4{\times}\text{--}16{\times}$.}
+  \label{fig:isobyte-pareto}
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\caption{Chunk-level encoders (\texttt{FastPplx} $D{=}1024$ and \texttt{EmbGemma-2} $D{=}768$): real production \texttt{.vpack v3} vs.\ iso-byte cardinality thinning and \texttt{MUVERA}. Exact compression ratios vs.\ FP16 are shown in parentheses; bold denotes best compressed method per suite.}
+\label{tab:chunk-isobyte}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\fitwidth{\begin{tabular}{@{}lrrrrrrrrrrr@{}}
+\toprule
+\textbf{Suite (Encoder)} & \textbf{Full} & \textbf{\texttt{l5\_r4}} & \textbf{\texttt{e8\_2b}} & \textbf{\texttt{pq4d\_c16}} & \textbf{\texttt{gw1b\_4bQ}} & \textbf{\texttt{gw1b\_1bQ}} & \textbf{Mean} & \textbf{$k$-means} & \textbf{Hier-Ward} & \textbf{\texttt{D3} rad} & \textbf{\texttt{MUVERA}} \\
+\midrule
+\texttt{LB-4K} (\texttt{Pplx}) & 0.8383 & 0.8338 (5.7$\times$) & \textbf{0.8395} (7.8$\times$) & 0.8254 (15.3$\times$) & 0.8088 (15.6$\times$) & 0.7859 (15.6$\times$) & 0.7016 & 0.7635$^{(2)}$ & 0.7632$^{(2)}$ & 0.7563$^{(2)}$ & 0.6686$^{\dagger}$ \\
+\texttt{LB-4K} ($k{=}4$, $4.1{\times}$) & 0.8383 & --- & --- & --- & --- & --- & --- & 0.7977 & 0.8096 & 0.8146 & ($R@100{=}1.00$) \\
+\texttt{LB-8K} (\texttt{Pplx}) & 0.8647 & 0.8579 (5.7$\times$) & \textbf{0.8691} (7.8$\times$) & 0.8595 (15.4$\times$) & 0.8541 (15.6$\times$) & 0.8280 (15.6$\times$) & 0.7287 & 0.8149$^{(4)}$ & 0.8156$^{(4)}$ & 0.8151$^{(4)}$ & 0.7400 \\
+\texttt{2WikiMQA} (\texttt{Pplx}) & 0.9917 & \textbf{0.9926} (5.7$\times$) & 0.9893 (7.9$\times$) & 0.9902 (15.4$\times$) & 0.9868 (15.7$\times$) & 0.9893 (15.7$\times$) & 0.9283 & 0.9670$^{(4)}$ & 0.9694$^{(4)}$ & 0.9682$^{(4)}$ & 0.9275$^{\dagger}$ \\
+\texttt{Passkey-4K} (\texttt{Pplx}) & 1.0000 & \textbf{1.0000} (5.7$\times$) & \textbf{1.0000} (7.8$\times$) & \textbf{1.0000} (15.3$\times$) & \textbf{1.0000} (15.6$\times$) & \textbf{1.0000} (15.6$\times$) & 0.8669 & \textbf{1.0000}$^{(2)}$ & \textbf{1.0000}$^{(2)}$ & \textbf{1.0000}$^{(2)}$ & 0.8590 \\
+\texttt{SciFact} 128c (\texttt{Pplx}) & 0.8248 & 0.8156 (5.8$\times$) & 0.8173 (7.9$\times$) & 0.7933 (15.5$\times$) & 0.8083 (15.7$\times$) & 0.7852 (15.7$\times$) & 0.8026 & 0.8196$^{(2)}$ & \textbf{0.8260}$^{(3)}$ & 0.8222$^{(3)}$ & 0.7894 \\
+\midrule
+\texttt{NB-13} macro (\texttt{Pplx}) & 0.6566 & 0.6526 (5.8$\times$) & \textbf{0.6532} (7.9$\times$) & 0.6426 (15.4$\times$) & 0.6460 (15.6$\times$) & 0.6253 (15.6$\times$) & 0.6416 & 0.6453$^{(2)}$ & 0.6473$^{(2)}$ & 0.6437$^{(2)}$ & 0.6241$^{\dagger}$ \\
+\texttt{NB-13} macro (\texttt{Emb2}) & 0.5891 & 0.5875 (5.7$\times$) & 0.5881 (7.8$\times$) & 0.5821 (15.1$\times$) & 0.5847 (15.4$\times$) & 0.5686 (15.4$\times$) & 0.6054 & \textbf{0.6103}$^{(2)}$ & 0.6091$^{(2)}$ & 0.6028$^{(2)}$ & 0.5618$^{\dagger}$ \\
+\texttt{LB-1K} (\texttt{Emb2})$^\ddagger$ & 0.2326 & 0.2302 (5.7$\times$) & 0.2306 (7.8$\times$) & 0.2374 (15.1$\times$) & 0.2250 (15.4$\times$) & 0.1994 (15.4$\times$) & \textbf{0.2926} & 0.2644$^{(2)}$ & 0.2636$^{(2)}$ & 0.2780$^{(2)}$ & 0.1841 \\
+\bottomrule
+\end{tabular}}
+\par\smallskip\noindent\parbox{\textwidth}{\scriptsize Superscripts $^{(k)}$ denote coreset size $k$ (matching $7.9\text{--}15.5{\times}$ on long suites; $2.3{\times}$ on short \texttt{NB-13} where $n_d{=}4.3$). \texttt{MUVERA} shows \texttt{M3\_4D} ($^\dagger$\texttt{l2bucket} from the four-encoder suite; other rows canonical raw \texttt{M3\_4D} from the sub-chunk suite; \texttt{Passkey-4K} 5-seed mean $\pm 0.0845$, \texttt{M4} $=0.9703\pm 0.0315$; $R@100$: $1.000$ \texttt{LB-4K}/\texttt{8K}/\texttt{2Wiki}/\texttt{Passkey}, $0.940$ \texttt{SciFact}, $0.856$ \texttt{Pplx NB-13}, $0.822$ \texttt{Emb2 NB-13}, $0.787$ \texttt{LB-1K}). $^\ddagger$Isolated-snippet inversion (\S\ref{sec:negatives}).}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\caption{Token-level late-interaction encoders (\texttt{ColBERTv2} \& \texttt{GTE-ModernColBERT-v1}, $D{=}128$): 13-task \texttt{NanoBEIR-en} macro (649 queries) plus \texttt{2WikiMQA}, showing real \texttt{.vpack v3} vs.\ proportional pooling ($p \in \{4, 8, 16\}$) and raw vs.\ zero-extra-byte cone-normalized \texttt{MUVERA} (\texttt{M3\_4096}). On slash-paired rows, 95\% CI and $R@10$ refer to the first method listed.}
+\label{tab:colbert-isobyte}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\fitwidth{\begin{tabular}{@{}llrrrrrrr@{}}
+\toprule
+\textbf{Encoder / Benchmark} & \textbf{Method} & \textbf{Comp.\ (FP16)} & \textbf{B/doc} & \textbf{nDCG@10} & \textbf{$\Delta$ (pp)} & \textbf{95\% CI (pp)} & \textbf{$R@10$} & \textbf{$R@100$} \\
+\midrule
+\multirow{11}{*}{\shortstack[l]{\textbf{\texttt{ColBERTv2}}\\\texttt{NanoBEIR-13}\\($n_d{=}137.1$,\\$\reff{=}27.71$,\\$\|\mu_{\mathrm{corp}}\|{=}0.406$,\\$\cos{=}0.007$)}}
+  & Full FP32 \texttt{MaxSim} & 1.00$\times$ & 35{,}109 & 0.6203 & 0.00 & --- & 0.6323 & 0.8321 \\
+  & \texttt{vpack\_l5\_r4} (2.75b) & 5.33$\times$ & 6{,}586 & 0.6172 & $-$0.31 & [$-$0.73, $+$0.09] & 0.6333 & 0.8302 \\
+  & \textbf{\texttt{vpack\_e8\_2b} (2.0b)} & \textbf{7.10$\times$} & \textbf{4{,}941} & \textbf{0.6219} & \textbf{$+$0.16} & \textbf{[$-$0.36, $+$0.66]} & \textbf{0.6331} & \textbf{0.8308} \\
+  & \texttt{vpack\_pq4d\_c16} (1.0b) & 12.77$\times$ & 2{,}747 & 0.6105 & $-$0.98 & [$-$1.75, $-$0.26] & 0.6287 & 0.8236 \\
+  & \texttt{vpack\_gw1b\_4bQ} (1.0b) & 14.18$\times$ & 2{,}472 & 0.6145 & $-$0.58 & [$-$1.25, $+$0.09] & 0.6316 & 0.8251 \\
+  & \texttt{vpack\_gw1b\_1bQ} (1.0b) & 14.18$\times$ & 2{,}472 & 0.6068 & $-$1.35 & [$-$2.23, $-$0.47] & 0.6176 & 0.8258 \\
+  & \texttt{p4} Hier-Ward / \texttt{D3} & 4.00$\times$ & 8{,}781 & 0.5981 / 0.6049 & $-$2.22 / $-$1.54 & [$-$3.33, $-$1.19] & 0.6137 & 0.8258 \\
+  & \texttt{p8} Hier-Ward / $k$-means & 7.98$\times$ & 4{,}395 & 0.5597 / 0.5463 & $-$6.06 / $-$7.40 & [$-$7.69, $-$4.54] & 0.5861 & 0.8125 \\
+  & \texttt{p16} Hier-Ward / \texttt{D3} & 15.71$\times$ & 2{,}206 & 0.5126 / 0.5356 & $-$10.77 / $-$8.47 & [$-$12.81, $-$8.79] & 0.5454 & 0.7867 \\
+  & \texttt{MUVERA 4K} (raw / \texttt{l2doc}) & 4.29$\times$ & 8{,}192 & 0.4099 / 0.4563 & $-$21.04 / $-$16.40 & [$-$23.35, $-$18.75] & 0.4731 & 0.7281 / 0.7358 \\
+  & \texttt{MUVERA 4K} (\texttt{l2bucket}) & 4.29$\times$ & 8{,}192 & 0.4583 & $-$16.20 & [$-$18.25, $-$14.13] & 0.5141 & 0.7452 \\
+\midrule
+\multirow{11}{*}{\shortstack[l]{\textbf{\texttt{ModernColBERT}}\\\texttt{NanoBEIR-13}\\($n_d{=}144.7$,\\$\reff{=}27.89$,\\$\|\mu_{\mathrm{corp}}\|{=}0.955$,\\$\cos{=}0.980$)}}
+  & Full FP32 \texttt{MaxSim} & 1.00$\times$ & 37{,}046 & 0.6723 & 0.00 & --- & 0.6794 & 0.8623 \\
+  & \textbf{\texttt{vpack\_l5\_r4} (2.75b)} & \textbf{5.33$\times$} & \textbf{6{,}949} & \textbf{0.6705} & \textbf{$-$0.18} & \textbf{[$-$0.49, $+$0.13]} & \textbf{0.6796} & \textbf{0.8642} \\
+  & \textbf{\texttt{vpack\_e8\_2b} (2.0b)} & \textbf{7.10$\times$} & \textbf{5{,}213} & \textbf{0.6691} & \textbf{$-$0.32} & \textbf{[$-$0.81, $+$0.16]} & \textbf{0.6771} & \textbf{0.8643} \\
+  & \texttt{vpack\_pq4d\_c16} (1.0b) & 12.77$\times$ & 2{,}898 & 0.6565 & $-$1.58 & [$-$2.39, $-$0.78] & 0.6722 & 0.8610 \\
+  & \texttt{vpack\_gw1b\_4bQ} (1.0b) & 14.18$\times$ & 2{,}609 & 0.6638 & $-$0.85 & [$-$1.47, $-$0.24] & 0.6801 & 0.8639 \\
+  & \texttt{vpack\_gw1b\_1bQ} (1.0b) & 14.18$\times$ & 2{,}609 & 0.6535 & $-$1.88 & [$-$2.80, $-$1.00] & 0.6740 & 0.8598 \\
+  & \texttt{p4} Hier-Ward / $k$-means & 4.00$\times$ & 9{,}264 & 0.6593 / 0.6364 & $-$1.30 / $-$3.59 & [$-$2.15, $-$0.49] & 0.6750 & 0.8621 \\
+  & \texttt{p8} Hier-Ward / $k$-means & 7.98$\times$ & 4{,}636 & 0.6250 / 0.5984 & $-$4.73 / $-$7.39 & [$-$6.22, $-$3.32] & 0.6606 & 0.8570 \\
+  & \texttt{p16} Hier-Ward / $k$-means & 15.72$\times$ & 2{,}326 & 0.5871 / 0.5740 & $-$8.52 / $-$9.83 & [$-$10.33, $-$6.79] & 0.6203 & 0.8474 \\
+  & \texttt{MUVERA 4K} (raw / \texttt{l2doc}) & 4.52$\times$ & 8{,}192 & 0.0970 / 0.3152 & $-$57.53 / $-$35.71 & [$-$60.30, $-$54.73] & 0.1399 & 0.3768 / 0.6364 \\
+  & \texttt{MUVERA 4K} (\texttt{l2bucket}) & 4.52$\times$ & 8{,}192 & 0.4627 & $-$20.96 & [$-$23.26, $-$18.62] & 0.5239 & 0.7674 \\
+\midrule
+\multirow{2}{*}{\texttt{ColBERTv2} \texttt{2Wiki}}
+  & \textbf{\texttt{vpack\_e8\_2b}} / \texttt{p8} Ward & 7.11 / 8.00$\times$ & 9{,}297 / 8{,}256 & \textbf{0.6320} / 0.6251 & \textbf{$+$0.48} / $-$0.21 & --- & --- & 0.980 / 0.987 \\
+  & \texttt{MUVERA 4K} (\texttt{l2bucket}) & 8.06$\times$ & 8{,}195 & 0.4932 & $-$13.40 & --- & --- & 0.967 \\
+\multirow{2}{*}{\texttt{ModColBERT} \texttt{2Wiki}}
+  & \textbf{\texttt{vpack\_l5\_r4}} / \texttt{p8} Ward & 5.33 / 7.99$\times$ & 22{,}343 / 14{,}902 & \textbf{0.7162} / 0.7072 & \textbf{$+$0.44} / $-$0.46 & --- & --- & 0.967 / 1.000 \\
+  & \texttt{MUVERA 4K} (\texttt{l2bucket}) & 14.54$\times$ & 8{,}195 & 0.4195 & $-$29.22 & --- & --- & 0.933 \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+Tables~\ref{tab:chunk-isobyte}--\ref{tab:colbert-isobyte} and Figure~\ref{fig:isobyte-pareto} establish \textbf{bit-depth dominance} across all four encoders:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Universal Near-Lossless \texttt{e8\_2b} Across All 4 Encoders:} On \texttt{NanoBEIR-13} (649 queries), \texttt{vpack\_e8\_2b} ($7.1\text{--}7.9{\times}$ vs.\ FP16) lands within $-0.34$ to $+0.16\,\mathrm{pp}$ of full FP32 \texttt{MaxSim} on every single encoder (\texttt{ColBERTv2} $+0.16\,\mathrm{pp}$, \texttt{ModernColBERT} $-0.32\,\mathrm{pp}$, \texttt{EmbGemma-2} $-0.10\,\mathrm{pp}$, \texttt{FastPplx} $-0.34\,\mathrm{pp}$, all four 95\% CIs spanning $0$).
+  At matched $7.1\text{--}8.0{\times}$ compression on \texttt{ColBERTv2}, \texttt{e8\_2b} ($0.6219$) beats \texttt{p8} Hier-Ward ($0.5597$) by $+6.22\,\mathrm{pp}$ and \texttt{p8} $k$-means ($0.5463$) by $+7.56\,\mathrm{pp}$; even \texttt{p4} Ward ($4.00{\times}$, nearly $2{\times}$ larger!) trails \texttt{e8\_2b} by $-2.38\,\mathrm{pp}$.
+  The identical pattern holds on \texttt{GTE-ModernColBERT-v1}: \texttt{e8\_2b} ($0.6691$, $7.10{\times}$) beats \texttt{p8} Ward ($0.6250$) by $+4.41\,\mathrm{pp}$ and \texttt{p8} $k$-means ($0.5984$) by $+7.07\,\mathrm{pp}$.
+  \item \textbf{Asymmetric 4-Bit Query \texttt{gw1b\_4bQ} Crushes $16{\times}$ Thinning at Zero Extra Storage:} At $14.2\text{--}15.6{\times}$ compression vs.\ FP16, scoring the exact same 1-bit index with asymmetric 4-bit \texttt{RaBitQ} queries lifts \texttt{gw1b\_1bQ} by $+0.77$ to $+2.07\,\mathrm{pp}$ across all four \texttt{NanoBEIR-13} encoders (\texttt{ColBERTv2}: $0.6068 \to 0.6145$, only $-0.58\,\mathrm{pp}$ vs.\ Full, beating \texttt{p16} Ward $0.5126$ by $+10.19\,\mathrm{pp}$; \texttt{ModernColBERT}: $0.6535 \to 0.6638$, beating \texttt{p16} Ward $0.5871$ by $+7.67\,\mathrm{pp}$; \texttt{FastPplx}: $0.6253 \to 0.6460$, beating $k{=}2$ $k$-means $0.6453$ at $6.7{\times}$ fewer bytes).
+  \item \textbf{Long-Context Legal \& Multi-Hop Separation:} On \texttt{FastPplx} \texttt{LB-4K}, \texttt{e8\_2b} ($7.83{\times}$, $4.27\,\mathrm{KB/doc}$) scores $0.8395$ ($+0.12\,\mathrm{pp}$), crushing iso-byte $k{=}2$ $k$-means ($-7.48\,\mathrm{pp}$) and Ward ($-7.51\,\mathrm{pp}$) AND outperforming $2{\times}$-larger $k{=}4$ $k$-means ($-4.06\,\mathrm{pp}$, $p{=}0.0001$) and \texttt{D3} ($-2.37\,\mathrm{pp}$).
+  On \texttt{LB-8K}, \texttt{e8\_2b} ($7.84{\times}$) scores $+0.44\,\mathrm{pp}$ vs.\ iso-byte $k{=}4$ Ward ($-4.92\,\mathrm{pp}$) and $k$-means ($-4.98\,\mathrm{pp}$).
+  On \texttt{2WikiMQA}, \texttt{pq4d\_c16} ($15.41{\times}$) loses only $-0.16\,\mathrm{pp}$ vs.\ $k{=}2$ Ward ($-5.09\,\mathrm{pp}$) and $k$-means ($-5.54\,\mathrm{pp}$).
+  \item \textbf{Anisotropic Cone Dilution in \texttt{MUVERA} \& Zero-Extra-Byte Rescue:} Auditing embedding cone geometry reveals why canonical raw MIPS \texttt{MUVERA} collapses on \texttt{ModernColBERT} ($\|\mu_{\mathrm{corp}}\|{=}0.955, \cos(\mu_{\mathrm{corp},\cD}, \mu_{\mathrm{corp},\cQ}){=}0.980$: \texttt{M3\_4096 raw} $= 0.0970$, $R@100{=}0.377$).
+  Because SimHash bucket averaging shrinks off-cone token signal by $1/c_b$ while leaving the common cone component $\mu_{\mathrm{corp}}$ undiluted, raw MIPS scores correlate strongly with document FDE norm rather than lexical match.
+  Applying zero-extra-byte cone normalization rescues \texttt{ModernColBERT} dramatically (\texttt{l2doc}: $+21.8\,\mathrm{pp} \to 0.3152$, $R@100{=}0.636$; \texttt{l2bucket}: $+36.6\,\mathrm{pp} \to 0.4627$, $R@100{=}0.767$) and improves all four encoders (\texttt{EmbGemma-2} $\|\mu_{\mathrm{corp}}\|{=}0.781$: $+8.6\,\mathrm{pp}$; \texttt{ColBERTv2} $\|\mu_{\mathrm{corp}}\|{=}0.406$: $+4.8\,\mathrm{pp}$; \texttt{FastPplx} $\|\mu_{\mathrm{corp}}\|{=}0.512$: $+0.4\,\mathrm{pp}$).
+  Yet even per-bucket L2-normalized \texttt{MUVERA 4K} still trails \texttt{vpack\_e8\_2b} by $-20.6\,\mathrm{pp}$ ($-9.7\,\mathrm{pp}$ $R@100$) on \texttt{ModernColBERT} and $-16.4\,\mathrm{pp}$ ($-8.6\,\mathrm{pp}$ $R@100$) on \texttt{ColBERTv2} while using $1.57\text{--}1.66{\times}$ more bytes.
+  \item \textbf{Per-Task Consistency Across All 13 \texttt{NanoBEIR-en} Benchmarks:} Inspecting the complete 13-task breakdown in Appendix Table~\ref{tab:nb13-full} confirms that \texttt{.vpack} \texttt{e8\_2b}'s advantage is broad rather than driven by outliers: at $7.10{\times}$ vs.\ $7.98{\times}$ (\texttt{p8} Ward), \texttt{e8\_2b} wins on $12/13$ tasks on \texttt{ColBERTv2} (losing only by $-0.2\,\mathrm{pp}$ on \texttt{NanoFEVER}) and $10/13$ tasks on \texttt{ModernColBERT} (with the widest gains on entity- and multi-hop-heavy benchmarks: $+10.9\,\mathrm{pp}$ on \texttt{NanoDBPedia}, $+12.1\,\mathrm{pp}$ on \texttt{NanoHotpotQA}, $+10.5\,\mathrm{pp}$ on \texttt{NanoQuoraRetrieval}, and $+11.1\,\mathrm{pp}$ on \texttt{ModernColBERT NanoNQ}).
+  Conversely, on sub-chunk \texttt{FastPplx} ($n_d{=}4.3$), \texttt{e8\_2b} ($7.86{\times}$) matches or outperforms $3.4{\times}$-larger \texttt{k2} Ward ($2.32{\times}$) across the macro average ($0.6532$ vs.\ $0.6473$), winning on $6/13$ tasks and tying at $3$ decimal places on \texttt{NanoMSMARCO} ($7/13$ unrounded).
+  Appendix Table~\ref{tab:uniform-adam} further demonstrates that even naive uniform 2-bit scalar quantization ($8.0{\times}$) outperforms iso-byte ($8{\times}$) spherical $k$-means and Ward pooling by $+4.6$ to $+7.1\,\mathrm{pp}$, still beats $2{\times}$-larger $4{\times}$ pooling by $+1.0$ to $+3.7\,\mathrm{pp}$, and exceeds direct Adam support-MSE optimization ($4.0\text{--}5.3{\times}$) by $+3.2$ to $+6.8\,\mathrm{pp}$ on \texttt{LB-4K} and \texttt{LB-8K}, confirming that preserving full cardinality is the primary driver while $E_8$ lattice geometry provides an additional $+0.5$ to $+0.8\,\mathrm{pp}$ coding gain.
+\end{enumerate}
+
+\subsection{Spherical-Cap Pruning Across 11 Regimes and the \texorpdfstring{$37.07^\circ$}{37.07 deg} Shannon Wall}
+\label{sec:eval-caps}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig3_spherical_cap_shannon.pdf}
+  \caption{\textbf{(a)} Contextual vs.\ independent angular phase transition across all 7 single-token ($n_q{=}1$) exact-pruning regimes: only contextual \texttt{FastPplx} short/medium passages (\texttt{LB1-1K}, \texttt{SciFact}) lie strictly inside the Theorem~\ref{thm:phase-q4} pruning zone $\alpha_{\mathrm{MESC}} < \theta_{\mathrm{med}} - \theta_{10}$ and the $\alpha \le 16^\circ$ auto-gate, while non-contextual \texttt{EmbGemma-2} and multi-hop \texttt{2WikiMQA} ($\alpha_{\mathrm{MESC}} = 41.12^\circ$) sit far above it; all 11 regimes' corpus angular budgets ($5.0^\circ\text{--}21.6^\circ$) lie strictly below the $37.07^\circ$ Shannon 1-bit wall (Theorem~\ref{thm:mesc-shannon}). \textbf{(b)} Exact lossless document-prune rates ($0$ violations) comparing Euclid ($\rho{=}1$), 1-cap/4-cap MESC, and deterministic 1-bit \texttt{z\_msb} ($\le 0.51\%$ everywhere).}
+  \label{fig:cap-shannon}
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\caption{Exact lossless pruning audit across all 11 real corpora regimes (\texttt{e1\_stage0\_corpora\_summary.json}, $0$ top-10 violations across every bound). $N$ is document count, $N_q$ is query count, $\alpha_{\mathrm{MESC}}$ is median 1-cap MESC angular radius ($^\circ$), and Budget is $\theta_{\mathrm{med}} - \theta_{10}$ ($^\circ$, defined for $n_q{=}1$).}
+\label{tab:e1-regimes}
+\scriptsize
+\setlength{\tabcolsep}{3.8pt}
+\fitwidth{\begin{tabular}{@{}lrrrrrrrrrrr@{}}
+\toprule
+\textbf{Regime (Encoder / Corpus)} & $N$ & $N_q$ & $n_q$ & $\bar{n}_d$ & $\alpha_{\mathrm{MESC}}$ & \textbf{Budget} & \textbf{Euclid} & \textbf{1-Cap} & \textbf{2-Cap} & \textbf{4-Cap} & \textbf{Exact \texttt{z\_msb}} \\
+\midrule
+\texttt{FastPplx} \texttt{LB1-1K} ($n_q{=}1$) & 818 & 175 & 1.00 & 4.8 & 12.74$^\circ$ & 21.64$^\circ$ & 71.4\% & 82.5\% & 91.9\% & 96.8\% & 0.51\% \\
+\texttt{FastPplx} \texttt{LB1-1K} ($q$-multi) & 818 & 175 & 7.49 & 4.8 & 12.74$^\circ$ & --- & 12.1\% & 22.7\% & 63.6\% & 92.2\% & 0.00\% \\
+\texttt{FastPplx} \texttt{LB2-4K} ($n_q{=}1$) & 735 & 568 & 1.00 & 16.2 & 19.26$^\circ$ & 17.44$^\circ$ & 21.8\% & 39.6\% & 56.1\% & 76.7\% & 0.03\% \\
+\texttt{FastPplx} \texttt{LB2-4K} ($q$-multi) & 735 & 568 & 7.09 & 16.2 & 19.26$^\circ$ & --- & 2.1\% & 3.0\% & 6.9\% & 23.2\% & 0.00\% \\
+\texttt{FastPplx} \texttt{LB2-Doc} ($n_q{=}1$) & 60 & 568 & 1.00 & 199.0 & 29.84$^\circ$ & 7.80$^\circ$ & 0.0\% & 0.0\% & 0.0\% & 0.3\% & 0.00\% \\
+\texttt{FastPplx} \texttt{2WikiMQA} ($n_q{=}1$) & 300 & 300 & 1.00 & 18.7 & 41.12$^\circ$ & 9.24$^\circ$ & 0.0\% & 0.0\% & 0.6\% & 3.6\% & 0.00\% \\
+\texttt{FastPplx} \texttt{2WikiMQA} ($q$-multi) & 300 & 300 & 3.65 & 18.7 & 41.12$^\circ$ & --- & 0.0\% & 0.0\% & 0.0\% & 1.4\% & 0.00\% \\
+\texttt{FastPplx} \texttt{NanoSciFact} ($n_q{=}1$) & 2{,}919 & 50 & 1.00 & 6.2 & 13.18$^\circ$ & 15.45$^\circ$ & 44.9\% & 63.8\% & 81.7\% & 95.0\% & 0.01\% \\
+\texttt{FastPplx} \texttt{NanoSciFact} ($q$-multi) & 2{,}919 & 50 & 4.38 & 6.2 & 13.18$^\circ$ & --- & 12.4\% & 25.0\% & 51.0\% & 83.9\% & 0.00\% \\
+\midrule
+\texttt{EmbGemma-2} \texttt{LB1-1K} ($n_q{=}1$) & 818 & 175 & 1.00 & 4.8 & 27.56$^\circ$ & 5.01$^\circ$ & 0.6\% & 0.6\% & 1.1\% & 20.8\% & 0.01\% \\
+\texttt{EmbGemma-2} \texttt{NanoSciFact} ($n_q{=}1$) & 2{,}919 & 50 & 1.00 & 6.2 & 25.40$^\circ$ & 6.52$^\circ$ & 0.0\% & 0.1\% & 1.6\% & 24.4\% & 0.18\% \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+Table~\ref{tab:e1-regimes} and Figure~\ref{fig:cap-shannon} validate Part~II across all 11 real corpora regimes:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Contextual vs.\ Non-Contextual Phase Transition:} Contextual \texttt{FastPplx} pulls intra-document sub-chunks into tight caps ($\alpha_{\mathrm{MESC}} = 12.74^\circ$ on \texttt{LB1-1K} vs.\ $21.64^\circ$ budget $\implies 82.5\%$ 1-cap and $96.8\%$ 4-cap exact pruning, beating Euclid $\rho{=}1$ by $+11.1\,\mathrm{pp}$; $13.18^\circ < 15.45^\circ$ on \texttt{NanoSciFact} $\implies 63.8\% / 95.0\%$).
+  On the \emph{exact same passages}, non-contextual \texttt{EmbGemma-2} doubles cap spread ($27.56^\circ \gg 5.01^\circ$ and $25.40^\circ \gg 6.52^\circ$), collapsing 1-cap exact pruning to $0.6\%$ and $0.1\%$.
+  \item \textbf{Multi-Token \& Multi-Hop Collapse:} Splitting queries into $n_q = 4.4\text{--}7.5$ sub-tokens drops 1-cap exact pruning on \texttt{LB1-1K} from $82.5\% \to 22.7\%$ and on \texttt{LB2-4K} from $39.6\% \to 3.0\%$.
+  Multi-hop \texttt{2WikiMQA} ($\alpha_{\mathrm{MESC}} = 41.12^\circ$) prunes $0.04\%$.
+  \item \textbf{Zero-Vector Medoid ($+4\,\mathrm{B/doc}$) Failure vs.\ Adaptive $K$-Cap RAM Cost:} Restricting the cap center to an existing document medoid (avoiding $+1{,}026\,\mathrm{B/cap}$ INT8 centroid storage) drops exact pruning from $82.5\% \to 59.3\%$ on \texttt{LB1-1K}, $80.0\% \to 46.2\%$ on \texttt{LB2-2K}, $63.8\% \to 18.6\%$ on \texttt{NanoSciFact}, $39.6\% \to 11.5\%$ on \texttt{LB2-4K}, and $16.2\% \to 4.0\%$ on \texttt{LB2-8K} (Appendix Table~\ref{tab:adaptive-cap}), failing the $60\%$ Stage-0 hardware threshold on every corpus.
+  Conversely, adaptive $K$-cap splitting ($\alpha \le 14^\circ$, $K \le 2$ or $4$) raises exact sub-vector skipping to $91.7\%$ on \texttt{LB2-2K} ($1.66$ caps/doc, $+21.1\%$ INT8 RAM) and $80.7\%$ on \texttt{LB2-4K} ($3.44$ caps/doc, $+23.6\%$ RAM) while maintaining $0$ violations across all $11$ regimes.
+  \item \textbf{$37.07^\circ$ Shannon Wall Confirmed:} Deterministic 1-bit \texttt{z\_msb} pruning never exceeds $0.51\%$ across all 11 regimes ($0.00\%$ on all 4 multi-token regimes), matching Theorem~\ref{thm:mesc-shannon}(c).
+\end{itemize}
+
+\subsection{Compiled C++ ARM64 NEON \texttt{v3} Exact Cap vs.\ Probabilistic \texttt{RaBitQ}/\texttt{SiftMax} Frontier}
+\label{sec:neon}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig4_neon_siftmax_frontier.pdf}
+  \caption{\textbf{(a)} Compiled C++ ARM64 NEON \texttt{v3} exact spherical-cap fresh-process paired ABBA speedups ($100\%$ SHA-256 bit-identical top-10 parity): large gains in interactive \texttt{Q=1, T=1} ($2.32\text{--}2.46{\times}$ vs.\ \texttt{prod\_i8}, $3.46\text{--}5.27{\times}$ vs.\ FP16) collapse under \texttt{Batch T=8} due to the $Q{=}4$ tile survival wall $1 - p^4$ (inset, $p \ge 88.0\%$ for $60\%$ tile skips). \textbf{(b)} Compiled C++ NEON probabilistic \texttt{RaBitQ}/\texttt{SiftMax} speedup vs.\ exact FP16 across in-process $t_\sigma \in [0, 6]$ sweeps and deterministic exact $t_\sigma = \infty$ (right shaded cliff: $0.0\%$ prune, $0.64\text{--}0.85{\times}$; fresh-process paired ABBA target speedups appear in Table~\ref{tab:siftmax-abba}). Stars mark the first \emph{probabilistic} operating point achieving empirical $R@10 = 1.000$ (not a worst-case exact guarantee).}
+  \label{fig:neon-siftmax}
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\caption{Compiled C++ ARM64 NEON \texttt{v3} exact spherical-cap fresh-process paired ABBA benchmarks ($36$ unique pairs / $432$ subprocesses, $100\%$ SHA-256 exact top-10 match, $0.0\,\mathrm{MiB}$ swap growth, exclusive benchmark lock on 14-core Apple M4 Pro; host 1-min loadavg $7.0\text{--}12.1$, peak $17.8$).}
+\label{tab:neon-abba}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\fitwidth{\begin{tabular}{@{}lrrrrrrrrrr@{}}
+\toprule
+\textbf{Corpus / Cap Config} & $\alpha_{\mathrm{MESC}}$ & \textbf{Budget} & \textbf{Gate} & \textbf{Q1 T1 (p-i8)} & \textbf{Q1 T1 (b-i8)} & \textbf{Q1 T1 (f16)} & \textbf{Q1 T8 (p-i8)} & \textbf{Batch T8 (p-i8)} & \textbf{Batch T8 (f16)} & \textbf{RAM} \\
+\midrule
+\texttt{LB2\_2K\_1cap} ($N{=}1{,}518$) & 15.20$^\circ$ & 22.27$^\circ$ & ON & \textbf{2.320$\times$} & 2.232$\times$ & 3.460$\times$ & 0.972$\times$ & 0.857$\times$ & 1.730$\times$ & $+12.7\%$ \\
+\texttt{LB2\_2K\_adaptK2} ($2{,}518$ caps) & 15.20$^\circ$ & 22.27$^\circ$ & ON & \textbf{2.459$\times$} & 2.414$\times$ & \textbf{5.272$\times$} & 1.024$\times$ & 1.298$\times$ & 3.148$\times$ & $+21.1\%$ \\
+\texttt{LB2\_4K\_adaptK4} ($2{,}812$ caps) & 19.27$^\circ$ & 17.57$^\circ$ & OFF & 1.961$\times$ & 1.890$\times$ & 3.572$\times$ & 1.146$\times$ & 1.285$\times$ & 3.047$\times$ & $+23.6\%$ \\
+\texttt{SciFact\_adaptK4} ($4{,}225$ caps) & 13.18$^\circ$ & 15.40$^\circ$ & ON & 1.213$\times$ & 1.151$\times$ & 1.785$\times$ & 0.818$\times$ & 0.754$\times$ & 1.591$\times$ & $+23.5\%$ \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\caption{Compiled C++ ARM64 NEON \texttt{RaBitQ}/\texttt{SiftMax} frontier vs.\ matched exact FP16 ($22$ unique fresh-process ABBA pairs / $264$ subprocesses across deduplicated $t_\sigma$ targets, $0.0\,\mathrm{MiB}$ swap growth, plus $t_\sigma{=}\infty$ sweeps), explicitly distinguishing \emph{probabilistic (empirical $R@10=1.000$)} from \emph{deterministic exact ($t_\sigma = \infty$)}.}
+\label{tab:siftmax-abba}
+\scriptsize
+\setlength{\tabcolsep}{3.8pt}
+\fitwidth{\begin{tabular}{@{}lrrrrrrrrrr@{}}
+\toprule
+\textbf{Suite ($D$, $n_q$)} & \multicolumn{2}{c}{\textbf{Prob.\ $R@10 \ge 0.95$}} & \multicolumn{2}{c}{\textbf{Prob.\ $R@10 \ge 0.99$}} & \multicolumn{3}{c}{\textbf{Prob.\ (emp.\ $R@10 = 1.000$)}} & \multicolumn{3}{c}{\textbf{Deterministic Exact ($t_\sigma = \infty$)}} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-8}\cmidrule(lr){9-11}
+ & $t_\sigma$ ($R@10$) & T1 / T8 & $t_\sigma$ ($R@10$) & T1 / T8 & $t_\sigma$ (Prune) & T1 ABBA & T8 ABBA & Prune & T1 Sweep & T8 Sweep \\
+\midrule
+\texttt{FastPplx} \texttt{LB2\_2K} (1024, 1.0) & 0.0 (0.959) & 5.43 / 4.19$\times$ & 1.0 (0.995) & 5.30 / 4.49$\times$ & 2.5 (98.3\%) & \textbf{5.19$\times$} & \textbf{4.36$\times$} & 0.0\% & 0.832$\times$ & 0.848$\times$ \\
+\texttt{FastPplx} \texttt{LB2\_4K} (1024, 1.0) & 0.0 (0.970) & 5.56 / 4.94$\times$ & 0.5 (0.991) & 5.35 / 4.09$\times$ & 1.0 (97.8\%) & \textbf{5.35$\times$} & \textbf{4.65$\times$} & 0.0\% & 0.833$\times$ & 0.775$\times$ \\
+\texttt{FastPplx} \texttt{SciFact} (1024, 1.0) & 0.5 (0.982) & 5.04 / 4.62$\times$ & 1.0 (0.994) & 4.96 / 4.98$\times$ & 1.5 (98.7\%) & \textbf{4.72$\times$} & \textbf{4.27$\times$} & 0.0\% & 0.837$\times$ & 0.732$\times$ \\
+\texttt{ColBERTv2} \texttt{SciFact} (128, 32.0) & 0.0 (1.000) & 2.76 / 3.02$\times$ & 0.0 (1.000) & 2.76 / 3.02$\times$ & 0.0 (98.1\%)$^\star$ & \textbf{2.76$\times$} & \textbf{3.02$\times$} & 0.0\% & 0.707$\times$ & 0.641$\times$ \\
+\texttt{ModColBERT} \texttt{SciFact} (128, 21.8) & 0.0 (1.000) & 2.77 / 3.01$\times$ & 0.0 (1.000) & 2.77 / 3.01$\times$ & 0.0 (98.0\%)$^\star$ & \textbf{2.77$\times$} & \textbf{3.01$\times$} & 0.0\% & 0.670$\times$ & 0.788$\times$ \\
+\bottomrule
+\end{tabular}}
+\par\smallskip\noindent\parbox{\textwidth}{\scriptsize $^\star$Archived in \texttt{jensen\_bias\_audit.json}: Jensen upward bias lifts $99.9\%$ of Stage-1 estimates above exact FP16 scores, yielding empirical $R@10{=}1.000$ at $t_\sigma{=}0.0$, yet $12/500$ (\texttt{ColBERTv2}, $\min = -0.450$) and $15/500$ (\texttt{ModernColBERT}, $\min = -0.063$, with $3/500$ below final $\tau_{10}$) true top-10 estimates under-predict exact scores, confirming this is probabilistic rather than worst-case exact.}
+\end{table*}
+
+We compiled \texttt{artifact/maxsim\_cap\_neon\_v3.cpp} (\texttt{clang++ -O3 -std=c++17 -mcpu=native -Wall -Wextra}, $0$ warnings; dynamic \texttt{std::vector} workspaces, all 12 empty-doc guards, $Q{=}0$ and zero-norm query guards verified in \texttt{-{}-self-test-only}) alongside a compiled C++ NEON 4-bit bitplane \texttt{RaBitQ}/\texttt{SiftMax} kernel (\texttt{vandq\_u8}+\texttt{vcntq\_u8}+\texttt{vaddlvq\_u8}) supporting both $n_q{=}1$ and ragged multi-token ColBERT queries.
+We executed paired fresh-process ABBA benchmarks ($3 \times 4 = 12$ subprocesses/cell; $58$ unique ABBA pairs = $36$ exact-cap + $22$ deduplicated \texttt{SiftMax} pairs, totaling $696$ fresh subprocesses with cached reuse whenever multiple recall targets map to the same $t_\sigma$; $0.0\,\mathrm{MiB}$ swap growth across every arm under an exclusive benchmark lock on a 14-core Apple M4 Pro).
+Ambient host 1-min loadavg during the run was $7.0\text{--}12.1$ (peak $17.8$), yielding deduplicated arm CVs of $1.24\%$ median ($0.55\%\text{--}18.03\%$) for $T{=}1$, $3.95\%$ median ($0.44\%\text{--}19.84\%$) across all $T{=}8$ arms, and $15.07\%$ median ($4.11\%\text{--}17.57\%$) on sub-$2\,\mathrm{ms}$ $T{=}8$ \texttt{SiftMax} candidate arms ($12.11\%$ across all $13$ sub-$2\,\mathrm{ms}$ $T{=}8$ arms).
+
+Tables~\ref{tab:neon-abba}--\ref{tab:siftmax-abba} and Figure~\ref{fig:neon-siftmax} reveal four sharp hardware conclusions:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Exact Spherical-Cap Pruning Wins Only in \texttt{Q=1, T=1}:} On \texttt{LB2\_2K\_adaptK2} ($+21.1\%$ RAM), exact zero-\texttt{sqrt} caps deliver $2.46{\times}$ vs.\ production \texttt{prod\_i8} ($2.41{\times}$ vs.\ matched \texttt{base\_i8}) and $5.27{\times}$ vs.\ exact FP16 at $100\%$ SHA-256 bit-identical top-10 parity.
+  Under \texttt{Batch T=8}, however, the $Q{=}4$ coupon-collector wall (Theorem~\ref{thm:phase-q4}b) collapses \texttt{LB2\_2K\_1cap} to $0.857{\times}$ and \texttt{NanoSciFact\_adaptK4} to $0.754{\times}$ vs.\ \texttt{prod\_i8} (a strict regression!).
+  \item \textbf{Probabilistic \texttt{RaBitQ}/\texttt{SiftMax} Unlocks Multi-Token \& Multi-Thread Speedups:} Replacing the worst-case $37.07^\circ$ buffer with $(t_\sigma/\sqrt{n_q})\|\tilde{q}_i\|_2\sigma_j$ delivers $4.72\text{--}5.35{\times}$ ($T{=}1$) and $4.27\text{--}4.65{\times}$ ($T{=}8$) over exact FP16 on \texttt{FastPplx}, and $2.76\text{--}2.77{\times}$ ($T{=}1$) / $3.01\text{--}3.02{\times}$ ($T{=}8$) on multi-token \texttt{ColBERTv2} ($n_q{=}32$) and \texttt{ModernColBERT} ($n_q{=}21.8$) at probabilistic empirical $R@10{=}1.000$.
+  \item \textbf{Jensen's Inequality Upward-Bias Mechanism vs.\ Deterministic $t_\sigma = \infty$ Cliff:} Why do \texttt{ColBERTv2} and \texttt{ModernColBERT} hit empirical $R@10{=}1.000$ ($500/500$ top-10 docs) already at $t_\sigma{=}0.0$ while pruning $98.0\%\text{--}98.1\%$ of documents?
+  By Jensen's inequality~\eqref{eq:jensen-bias}, taking $\max_{j=1}^{n_d} \hat{s}_{i,j}$ over $n_d \approx 222\text{--}229$ noisy unbiased \texttt{RaBitQ} estimates and summing across $n_q \in [22, 32]$ query tokens creates a strong \emph{upward} bias (\texttt{jensen\_bias\_audit.json}: median $\hat{S} - S_{\mathrm{exact}}$ across all documents is $+1.708$ on \texttt{ColBERTv2} [$99.94\%$ positive] and $+0.086$ on \texttt{ModernColBERT} [$99.88\%$ positive]; on true top-10 documents, median bias is $+0.945$ and $+0.069$).
+  Crucially, however, $12/500$ true top-10 documents on \texttt{ColBERTv2} ($\min = -0.450$) and $15/500$ on \texttt{ModernColBERT} ($\min = -0.063$, with $3/500$ below the final exact $\tau_{10}$ and surviving only because the running online threshold had not yet converged when they were visited) have negative estimation error, proving that finite $t_\sigma$ is strictly \emph{probabilistic} rather than a worst-case guarantee.
+  Switching to the genuinely \textbf{deterministic exact} Cauchy--Schwarz bound ($t_\sigma = \infty$) immediately drops pruning to $0.00\%$ and regresses wall time to $0.64\text{--}0.85{\times}$ across all five suites---providing direct hardware confirmation of Theorem~\ref{thm:mesc-shannon}(c)'s $37.07^\circ$ wall.
+  \item \textbf{Microarchitectural Explanation (Streaming Popcount vs.\ Irregular Cap Skips):} Why does probabilistic \texttt{RaBitQ}/\texttt{SiftMax} scale cleanly to $T{=}8$ threads ($3.01\text{--}4.98{\times}$) while exact spherical caps regress on \texttt{Batch T=8} ($0.75\text{--}0.86{\times}$ on \texttt{NanoSciFact} and \texttt{LB2\_2K\_1cap})?
+  First, \texttt{SiftMax} executes a contiguous, branch-free 1-bit NEON popcount pass over $128\,\mathrm{B}$ (\texttt{FastPplx}) or $16\,\mathrm{B}$ (\texttt{ColBERT}) packed codes per vector ($16{\times}$ less DRAM traffic than FP16), allowing the Apple M4 Pro hardware stream prefetcher to run at full L2/DRAM bandwidth while pruning $97.8\%\text{--}99.1\%$ of documents \emph{before} touching exact FP16 payloads.
+  Second, exact spherical-cap pruning evaluates a full $D$-dimensional INT8 dot product against each cap centroid ($+13\%\text{--}24\%$ extra memory footprint) and then branches irregularly on $Q{=}4$ tiled queries; whenever even one of the four tiled queries fails to prune ($1 - p^4$ survival), the entire tile stalls waiting for strided sub-vector cache misses.
+\end{enumerate}
+
+% ============================================================================
+\section{Honest Negative Boundaries and Conditional Escape}
+\label{sec:negatives}
+% ============================================================================
+
+Following strict falsification discipline, we document six explicit scope boundaries and negative refutations:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Narrow Conditional Escape for Exact Spherical-Cap Pruning (\texttt{KILL} on Default Batched \texttt{T=8}):} Exact spherical-cap pruning is \emph{rejected} as a default batched CPU acceleration (regressing to $0.75\text{--}0.86{\times}$ on \texttt{NanoSciFact} and \texttt{LB2\_2K\_1cap} under \texttt{Batch T=8}), rejected on non-contextual encoders ($0.1\%\text{--}0.6\%$ prune), rejected on multi-token queries ($3\%\text{--}25\%$), and rejected for strict $+4\,\mathrm{B/doc}$ medoids ($4.0\%\text{--}59.3\%$).
+  Its sole surviving escape is interactive \texttt{Q=1, T=1} contextual retrieval behind our fail-closed gate \texttt{e1v3\_should\_use\_cap\_pruning} ($n_q{=}1$, $\bar{n}_d \ge 4.0$, $\alpha_{\mathrm{MESC}} \le 16^\circ \vee \alpha_{\mathrm{MESC}} \le 0.85\,\text{budget}$), explicitly paying $+13\%\text{--}24\%$ RAM.
+  \item \textbf{\texttt{NanoSciFact} Short-Abstract Crossover:} On single-paragraph scientific abstracts ($N_q{=}50$, \texttt{FastPplx} 128c $\bar{n}_d{=}12.0$, \texttt{Mean} only $-2.22\,\mathrm{pp}$), $k{=}3$ ($4.0{\times}$) Hier-Ward ($+0.12\,\mathrm{pp}$) and $k$-means ($-0.14\,\mathrm{pp}$) match or slightly edge \texttt{e8\_2b} ($-0.75\,\mathrm{pp}$ at $7.86{\times}$, half the bytes) and \texttt{l5\_r4} ($-0.92\,\mathrm{pp}$ at $5.75{\times}$), while iso-byte $k{=}2$ ($5.99{\times}$) is statistically tied ($p > 0.25$). Low topic multiplicity softens iso-byte separation on short single-topic abstracts.
+  \item \textbf{\texttt{EmbGemma-2} \texttt{LB-1K} Isolated-Snippet Inversion:} Without document context, $256$-char legal snippets lose cross-clause referents, causing \texttt{Mean} ($0.2926$) to outperform full \texttt{MaxSim} ($0.2326$, $+6.00\,\mathrm{pp}$); \texttt{EmbGemma-2} \texttt{NanoBEIR-13} exhibits a milder version (\texttt{Mean} $0.6054$ vs.\ Full $0.5891$, $+1.63\,\mathrm{pp}$).
+  Crucially, \texttt{.vpack} \texttt{e8\_2b} tracks Full faithfully to $-0.20\,\mathrm{pp}$ on \texttt{LB-1K} and $-0.10\,\mathrm{pp}$ on \texttt{NanoBEIR-13}, proving non-contextual micro-chunking---not quantization---causes the inversion (cf.\ contextual \texttt{FastPplx} \texttt{LB-4K} $0.8383$).
+  \item \textbf{\texttt{MUVERA} Two-Stage MIPS Role vs.\ Standalone Ranking:} While \texttt{MUVERA} loses $16\text{--}21\,\mathrm{pp}$ as a standalone Stage-1 ranker on token-level \texttt{ColBERTv2}/\texttt{ModernColBERT} even after zero-extra-byte \texttt{l2bucket} normalization, it delivers $R@100 = 0.94\text{--}1.00$ on \texttt{FastPplx} long suites and $0.75\text{--}0.77$ on \texttt{NanoBEIR-13}.
+  It belongs strictly as a coarse ANN Stage-1 candidate generator for $N \gg 10^5$, paired with bit-quantized \texttt{.vpack v3} for Stage-2 \texttt{MaxSim} reranking.
+  \item \textbf{Low-Rank VDR Pooling Boundary ($\reff \lesssim k$):} Theorem~\ref{thm:popoviciu} explicitly predicts that pooling preserves accuracy whenever $\reff \lesssim k$, verified on \texttt{Passkey-4K} ($\reff{=}1.67$, $k{=}2$ hits $1.0000$) and reconciling visual document patch pooling~\citep{clavie2024pooling,faysse2024colpali,yan2026prunemerge,cha2026reinpool}.
+  \item \textbf{Hardware \& Corpus-Scale Scope:} Compiled C++ NEON \texttt{v3} and Metal \texttt{.vpack v3} measurements target Apple Silicon (\texttt{Apple9} M4 Pro, \texttt{Apple10} Base M5) up to $N \approx 6{,}045$ docs/suite; AVX-512 ports and million-doc HNSW+\texttt{.vpack} integration remain future work.
+\end{enumerate}
+
+% ============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+% ============================================================================
+
+Multi-vector \texttt{MaxSim} retrieval is governed by two coupled geometric walls.
+In index storage, Theorem~\ref{thm:popoviciu}'s Universal Spectral--Popoviciu Wall ($\sigma_k(R)/\sqrt{n_d}$) proves that discarding vectors per document fails irreducibly once effective rank exceeds $k$, whereas preserving all $n_d$ vectors at $1\text{--}2.75$ bits/dim (\texttt{.vpack v3}) keeps $\reff/n_d \ll 1$ and matches full FP32 \texttt{MaxSim} within $-0.34$ to $+0.16\,\mathrm{pp}$ across four encoders and 15 suites at $7\text{--}8{\times}$ compression.
+In query pruning, the $37.07^\circ$ Shannon deterministic 1-bit barrier and $1 - p^4$ SIMD coupon-collector law restrict exact spherical-cap pruning to a narrow interactive \texttt{Q=1, T=1} contextual escape, while probabilistic \texttt{RaBitQ}/\texttt{SiftMax} unlocks $2.76\text{--}5.35{\times}$ compiled C++ speedups across both sub-chunk and multi-token late-interaction encoders.
+
+\paragraph{Acknowledgments and AI-Assistance Disclosure.}
+Michael Deeb is the sole human author and takes full responsibility for all mathematical claims, proofs, code, and empirical receipts.
+Research, proof exploration, adversarial verification, C++ NEON kernel engineering, evaluation scripting, and manuscript editing were conducted with AI research assistance from \textbf{Gemini Neon xHigh} and \textbf{Fable 5.2 Max}; neither system is a coauthor, and all theorems, zero-float verification runs, and hardware benchmarks were independently executed, inspected, and audited by the human author.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+% ============================================================================
+\clearpage
+\appendix
+\section{Complete Self-Contained Proofs}
+\label{app:proofs}
+% ============================================================================
+
+\subsection{Proof of Theorem~\ref{thm:kmeans-twosided} (Two-Sided Centroid Distortion)}
+\begin{proof}
+(a) Expanding $\|x_j - \mu\|_2^2 = \|x_j\|_2^2 - 2\langle x_j, \mu\rangle + \|\mu\|_2^2 = 1 - 2\langle x_j, \mu\rangle + \|\mu\|_2^2$ and averaging over $j = 1,\dots,m$ yields $\sigma_C^2 = 1 - 2\|\mu\|_2^2 + \|\mu\|_2^2 = 1 - \|\mu\|_2^2$, hence $\|\mu\|_2^2 = 1 - \sigma_C^2$.
+If $|\operatorname{set}(C)| \ge 2$, not all $x_j$ equal $\mu$, so $\sigma_C^2 > 0$.
+
+(b) For any $q \in S^{d-1}$, $\langle q, \mu\rangle = \frac{1}{m}\sum_j \langle q, x_j\rangle \le \max_j \langle q, x_j\rangle = h_C(q)$.
+Since $h_C(x_j) = 1$ for every $x_j \in S^{d-1}$, the mean self-query shortfall is $\frac{1}{m}\sum_j (1 - \langle x_j, \mu\rangle) = 1 - \|\mu\|_2^2 = \sigma_C^2$.
+
+(c) With $\hat{\mu} = \mu/\|\mu\|_2 = \mu/\sqrt{1-\sigma_C^2}$, the mean self-query inner product is $\frac{1}{m}\sum_j \langle x_j, \hat{\mu}\rangle = \|\mu\|_2 = \sqrt{1 - \sigma_C^2}$, giving shortfall $1 - \sqrt{1 - \sigma_C^2} = \frac{\sigma_C^2}{1 + \sqrt{1-\sigma_C^2}} \in (\frac{1}{2}\sigma_C^2, \sigma_C^2)$ for $\sigma_C^2 \in (0, 1)$.
+For any $u \in S^{d-1} \cap \mu^\perp$, $\langle u, \hat{\mu}\rangle = 0$, whereas $\sum_j \langle u, x_j\rangle = m\langle u, \mu\rangle = 0$ implies $h_C(u) = \max_j \langle u, x_j\rangle \ge 0$ (strictly positive if any $\langle u, x_j\rangle \neq 0$).
+Finally, if $\hat{\mu} \notin \operatorname{set}(C)$, Fact~\ref{fact:zero} gives $\langle \hat{\mu}, x_j\rangle < 1$ for all $j$, so $\langle \hat{\mu}, \hat{\mu}\rangle - h_C(\hat{\mu}) = 1 - h_C(\hat{\mu}) > 0$.
+For $C = \{(\cos\theta, \sin\theta), (\cos\theta, -\sin\theta)\}$ with $\theta \in (0, \pi/2)$, $\mu = (\cos\theta, 0)$, $\sigma_C^2 = 1 - \cos^2\theta = \sin^2\theta$, $\hat{\mu} = (1, 0)$, and overshoot is $1 - \cos\theta = \frac{\sin^2\theta}{1 + \cos\theta} > \frac{1}{2}\sin^2\theta$.
+\end{proof}
+
+\subsection{Proof of Theorem~\ref{thm:hormander} (H\"ormander--Hausdorff Isometry)}
+\begin{proof}
+Let $A = \conv(\cD)$ and $B = \conv(S)$ be compact convex sets in $\R^d$.
+By H\"ormander's embedding theorem~\citep{hormander1955appui}, for any $\varepsilon \ge 0$, $A \subseteq B + \varepsilon B_2^d$ holds if and only if $h_A(q) \le h_B(q) + \varepsilon$ for all $q \in S^{d-1}$ (equivalently $\sup_{q \in S^{d-1}}(h_A(q) - h_B(q))_+ \le \varepsilon$).
+Taking the infimum over $\varepsilon \ge 0$ gives $\vdH(A, B) = \sup_{q \in S^{d-1}}(h_{\cD}(q) - h_S(q))_+$, and symmetrizing yields $\dH(A, B) = \sup_{q \in S^{d-1}}|h_{\cD}(q) - h_S(q)|$.
+When $\emptyset \neq S \subseteq \setD$, $B \subseteq A$, so $h_S \le h_{\cD}$ everywhere and convexity of $x \mapsto \operatorname{dist}(x, B)$ attains its maximum on the vertices $\setD$, bounded above by $\max_{x \in \cD}\min_{s \in S}\|x - s\|_2$.
+\end{proof}
+
+\subsection{Proof of Theorem~\ref{thm:radial-parity} (Snapped-Vertex Support Parity)}
+\begin{proof}
+Linearity gives $h_{\cD}(q) = \max_j \langle q, \mu_{\cD} + (d_j - \mu_{\cD})\rangle = \langle q, \mu_{\cD}\rangle + h_{R_{\cD}}(q)$.
+Since $\frac{1}{|C_r|}\sum_{x \in C_r} \langle x - \mu_{\cD}, u_r\rangle = \langle \bar{r}_r, u_r\rangle = \|\bar{r}_r\|_2$, the maximum over $x \in C_r$ is at least $\|\bar{r}_r\|_2$, so $\gamma_r^{\mathrm{sup}} \ge 1$ with strict inequality iff $\max_{x \in C_r}\langle x - \mu_{C_r}, u_r\rangle > 0$.
+By construction, $\langle \tilde{s}_r, u_r\rangle = \langle \mu_{\cD}, u_r\rangle + \gamma_r^{\mathrm{sup}}\|\bar{r}_r\|_2 = \max_{x \in C_r}\langle x, u_r\rangle = h_{C_r}(u_r)$.
+Likewise, any snapped vertex $s_r^{\mathrm{snap}} \in \arg\max_{x \in C_r}\langle x, u_r\rangle$ attains $\langle s_r^{\mathrm{snap}}, u_r\rangle = h_{C_r}(u_r) = \langle \tilde{s}_r, u_r\rangle$, and because $s_r^{\mathrm{snap}} \in C_r \subseteq \setD$, it satisfies $h_{\{s_r^{\mathrm{snap}}\}}(q) = \langle q, s_r^{\mathrm{snap}}\rangle \le \max_{d \in \cD}\langle q, d\rangle = h_{\cD}(q)$ for every $q \in S^{d-1}$ (zero overshoot everywhere).
+For the 2D witness $\cD = \{(1,0), (0,1), (-1,0)\}$ and $C_r = \{(1,0), (0,1)\}$, $\mu_{\cD} = (0, \tfrac{1}{3})$, $\mu_{C_r} = (\tfrac{1}{2}, \tfrac{1}{2})$, $\bar{r}_r = (\tfrac{1}{2}, \tfrac{1}{6})$, $\|\bar{r}_r\|_2^2 = \tfrac{5}{18}$, and $\max_{x \in C_r}\langle x - \mu_{\cD}, \bar{r}_r\rangle = \langle (1, -\tfrac{1}{3}), (\tfrac{1}{2}, \tfrac{1}{6})\rangle = \tfrac{4}{9}$, so $\gamma_r^{\mathrm{sup}} = \tfrac{4/9}{5/18} = \tfrac{8}{5}$ and $\tilde{s}_r = (0, \tfrac{1}{3}) + \tfrac{8}{5}(\tfrac{1}{2}, \tfrac{1}{6}) = (\tfrac{4}{5}, \tfrac{3}{5}) \in S^1$.
+Evaluating along unnormalized $q = (1, 1)$ gives $\langle q, \tilde{s}_r\rangle = \tfrac{7}{5} > 1 = h_{\cD}(q)$, an exact overshoot of $\tfrac{2}{5}$ (equivalently $\sqrt{2}/5 \approx 0.2828$ along the unit vector $q/\|q\|_2 = (1, 1)/\sqrt{2} \in S^1$).
+\end{proof}
+
+\subsection{Proofs of Theorems~\ref{thm:chfps} and~\ref{thm:submodular}}
+\begin{proof}[Proof of Theorem~\ref{thm:chfps}]
+Since $S_t \subseteq S_{t+1} \subseteq \setD$, $\conv(S_t) \subseteq \conv(S_{t+1}) \subseteq \conv(\cD)$, so $\varepsilon_{t+1} = \max_{x \in \cD}\operatorname{dist}(x, \conv(S_{t+1})) \le \varepsilon_t$.
+While $\varepsilon_t > 0$, the selected point $d_{t+1} \notin \conv(S_t)$ is strictly distinct from $S_t$, so the algorithm terminates in at most $|\setD|$ steps with $\varepsilon_t = 0$.
+Exact error certification follows directly from Theorem~\ref{thm:hormander}.
+\end{proof}
+
+\begin{proof}[Proof of Theorem~\ref{thm:submodular}]
+For fixed $j \in \{1,\dots,n_d\}$ and $S \subseteq \setD$, define $f_j(S) := 2^p - (1 - h_S(d_j))^p$ (with $f_j(\emptyset) = 0$).
+Since $h_S(d_j) \in [-1, 1]$, $g_j(S) := 1 - h_S(d_j) = \min_{s \in S}(1 - \langle d_j, s\rangle) \in [0, 2]$ is non-increasing and supermodular (as a pointwise minimum over $S$).
+Because $\phi(u) := 2^p - u^p$ is non-increasing and concave on $[0, 2]$ for $p \ge 1$, the composition $f_j(S) = \phi(g_j(S))$ is monotone non-decreasing and submodular: for $A \subseteq B$ and $e \notin B$, $g_j(A) \ge g_j(B)$ and $g_j(A) - g_j(A \cup \{e\}) \ge g_j(B) - g_j(B \cup \{e\}) \ge 0$, which by concavity of $\phi$ implies $f_j(A \cup \{e\}) - f_j(A) \ge f_j(B \cup \{e\}) - f_j(B) \ge 0$.
+Summing over $j$ preserves monotonicity and submodularity of $F_p(S) = \sum_j f_j(S)$.
+For $p{=}1$, $L_1(S) = \sum_j (1 - h_S(d_j))$ is spherical $k$-medoids; as $p \to \infty$, $L_p(S)^{1/p} \to \max_j (1 - h_S(d_j)) = \frac{1}{2}\max_j\min_{s \in S}\|d_j - s\|_2^2$.
+The $(1 - 1/e)$ bound is Nemhauser--Wolsey--Fisher~\citep{nemhauser1978submodular}.
+\end{proof}
+
+\subsection{Proofs of Theorems~\ref{thm:naive-disproof}--\ref{thm:phase-q4} (Part II)}
+\begin{proof}[Proof of Theorem~\ref{thm:naive-disproof}]
+Using $\cos(\theta - \alpha) - \cos\theta = 2\sin(\alpha/2)\sin(\theta - \alpha/2)$ and $\sin\theta - \sin(\theta - \alpha/2) = 2\sin(\alpha/4)\cos(\theta - \alpha/4)$,
+\begin{align}
+  &\cos\theta + 2\sin(\tfrac{\alpha}{2})\sin\theta - \cos(\theta - \alpha) \notag \\
+  &\quad = 2\sin(\tfrac{\alpha}{2})\bigl[\sin\theta - \sin(\theta - \tfrac{\alpha}{2})\bigr] \notag \\
+  &\quad = 4\sin(\tfrac{\alpha}{2})\sin(\tfrac{\alpha}{4})\cos(\theta - \tfrac{\alpha}{4}).
+\end{align}
+For $\alpha \in (0, \pi]$, $\sin(\alpha/2) > 0$ and $\sin(\alpha/4) > 0$, so the difference is strictly negative iff $\theta - \alpha/4 \in (\pi/2, \pi]$, i.e., $\theta > \pi/2 + \alpha/4$.
+\end{proof}
+
+\begin{proof}[Proof of Theorem~\ref{thm:nosqrt-cap}]
+If $\theta \le \alpha_{\cD}$ ($s \ge c_\alpha$), then $q \in \cC(\hat{c}_{\cD}, \alpha_{\cD})$ so $\max_{x \in \cC}\langle q, x\rangle = 1$.
+Otherwise ($\theta > \alpha_{\cD}$), rotating $q$ toward $\hat{c}_{\cD}$ along their great circle attains the minimum angle $\theta - \alpha_{\cD}$, giving $\cos(\theta - \alpha_{\cD}) = s\,c_\alpha + \sqrt{(1 - s^2)\,s_\alpha^2}$ with $c_\alpha = 1 - \frac{1}{2}r_{\cD}^2$ and $s_\alpha^2 = 1 - c_\alpha^2 = r_{\cD}^2(1 - \frac{1}{4}r_{\cD}^2)$ from $r_{\cD} = 2\sin(\alpha_{\cD}/2)$.
+For the zero-\texttt{sqrt} equivalence: when $s \ge c_\alpha$, $U_{\mathrm{cap}} = 1 \ge \tau$ (never pruned).
+When $s < c_\alpha$, $s\,c_\alpha + \sqrt{(1-s^2)s_\alpha^2} < \tau \iff \sqrt{(1-s^2)s_\alpha^2} < \tau - s\,c_\alpha$.
+Because the left-hand side is nonnegative, this holds iff both $\tau - s\,c_\alpha > 0$ and $(1 - s^2)s_\alpha^2 < (\tau - s\,c_\alpha)^2$, which is~\eqref{eq:nosqrt-pred}.
+\end{proof}
+
+\begin{proof}[Proof of Theorem~\ref{thm:ball-dominance}]
+For any $x \in \cC(\hat{c}_{\cD}, \alpha_{\cD})$, $\|x - \rho\hat{c}_{\cD}\|_2^2 = 1 + \rho^2 - 2\rho\langle x, \hat{c}_{\cD}\rangle \le 1 + \rho^2 - 2\rho\cos\alpha_{\cD} =: R(\rho)^2$, with equality on the cap boundary.
+Cauchy--Schwarz gives $\langle q, x\rangle = \rho\langle q, \hat{c}_{\cD}\rangle + \langle q, x - \rho\hat{c}_{\cD}\rangle \le \rho s + R(\rho)$.
+To prove universal dominance $U_{\mathrm{cap}} \le U_{\mathrm{ball}}(\rho)$ for $\theta \in [\alpha_{\cD}, \pi]$, expand
+\begin{align}
+  &(\rho\cos\theta - \cos(\theta - \alpha))^2 + (\rho\sin\theta - \sin(\theta - \alpha))^2 \notag \\
+  &\quad = \rho^2 + 1 - 2\rho\bigl(\cos\theta\cos(\theta-\alpha) + \sin\theta\sin(\theta-\alpha)\bigr) \notag \\
+  &\quad = 1 + \rho^2 - 2\rho\cos\alpha = R(\rho)^2,
+\end{align}
+which immediately gives~\eqref{eq:rho-identity}.
+Thus $|\rho\cos\theta - \cos(\theta-\alpha)| \le R(\rho)$, hence $\cos(\theta-\alpha) \le \rho\cos\theta + R(\rho)$, with equality at $\rho^\star = \sin(\theta-\alpha)/\sin\theta$ ($\theta \in [\alpha, \pi)$).
+At $\rho{=}1$, $R(1) = 2\sin(\alpha/2)$ and the unclamped unit-ball excess is $(s + R(1)) - U_{\mathrm{cap}} = 2\sin(\alpha/2) - 2\sin(\alpha/2)\sin(\theta - \alpha/2) = 2\sin(\alpha/2)[1 - \sin(\theta - \alpha/2)] \ge 0$.
+\end{proof}
+
+\begin{proof}[Proof of Theorem~\ref{thm:mesc-shannon}]
+(a) Since $B_2^d$ and $\Delta_{n_d-1}$ are compact convex sets and $(c, \lambda) \mapsto \sum_j \lambda_j\langle c, d_j\rangle$ is bilinear, Sion's minimax theorem~\citep{sion1958minimax} yields $\max_{\|c\|_2 \le 1}\min_{\lambda \in \Delta}\langle c, \sum_j \lambda_j d_j\rangle = \min_{z \in \conv(\cD)}\max_{\|c\|_2 \le 1}\langle c, z\rangle = \min_{z \in \conv(\cD)}\|z\|_2$, attained at $c = z^\star/\|z^\star\|_2$ when $z^\star \neq 0$.
+
+(b) Decompose $x_j = \langle x_j, \bar{b}_j\rangle \bar{b}_j + x_{j,\perp}$ with $\langle x_j, \bar{b}_j\rangle = \|x_j\|_2\gamma_j$ and $\|x_{j,\perp}\|_2 = \|x_j\|_2\sqrt{1-\gamma_j^2}$; Cauchy--Schwarz on $\langle \tilde{q}_\perp, x_{j,\perp}\rangle$ yields~\eqref{eq:zmsb-exact}.
+
+(c) For an isotropic unit vector $\hat{x} \sim \mathrm{Unif}(S^{d-1})$ (approximated by $g/\|g\|_2$, $g \sim \mathcal{N}(0, I_d)$), $\gamma = \frac{1}{\sqrt{d}}\sum_{i=1}^d |g_i|/\|g\|_2 \to \E[|Z|] = \sqrt{2/\pi}$ a.s.\ as $d \to \infty$, giving $\phi_{1\mathrm{b}} = \arccos\sqrt{2/\pi} = 37.07143502\ldots^\circ$.
+\end{proof}
+
+\begin{proof}[Proof of Theorem~\ref{thm:phase-q4}]
+(a) For $\theta \in [\alpha_{\cD}, \pi]$ and $\theta_k \in [0, \pi]$, $\cos$ is strictly decreasing on $[0, \pi]$, so $U_{\mathrm{cap}}(\cos\theta, r_{\cD}) = \cos(\theta - \alpha_{\cD}) < \cos\theta_k \iff \theta - \alpha_{\cD} > \theta_k \iff \alpha_{\cD} < \theta - \theta_k$.
+(b) A $Q$-query SIMD tile skips document $\cD$ iff all $Q$ queries prune $\cD$ simultaneously; under independent prune probability $p$, skipping occurs with probability $p^Q$, so execution probability is $1 - p^Q$.
+Setting $1 - p^4 \le 0.40$ gives $p \ge 0.60^{1/4} = 0.8801117\ldots$.
+\end{proof}
+
+% ============================================================================
+\section{Full 13-Task \texttt{NanoBEIR-en} Breakdowns and Extended Verification}
+\label{app:tables}
+% ============================================================================
+
+Table~\ref{tab:fista-audit} summarizes our $1{,}000$-iteration FISTA convergence audit from \texttt{verify\_all\_receipt.json}.
+Table~\ref{tab:nb13-full} presents the complete per-task \texttt{NanoBEIR-en} breakdown across all four encoders, comparing Full FP32 \texttt{MaxSim}, \texttt{vpack\_e8\_2b}, and matched-ratio Ward hierarchical pooling (\texttt{p8} for token-level \texttt{ColBERTv2}/\texttt{ModernColBERT}; \texttt{k2} for sub-chunk \texttt{EmbGemma-2}/\texttt{FastPplx}).
+Table~\ref{tab:uniform-adam} contrasts uniform scalar bit-depth quantization against direct Adam continuous-coordinate optimization, Table~\ref{tab:muvera-all} reports the complete four-encoder \texttt{MUVERA} \texttt{M1}--\texttt{M3} cone-normalization ablation, and Table~\ref{tab:adaptive-cap} documents the $+4\,\mathrm{B/doc}$ medoid vs.\ adaptive $K$-cap Stage-0 probe.
+
+\begin{table}[t]
+\centering
+\caption{$1{,}000$-iteration FISTA exact-convexity verification for unnormalized $k$-means (\texttt{verify\_all\_receipt.json}), confirming Theorem~\ref{thm:kmeans-twosided}(b) zero-overshoot convergence.}
+\label{tab:fista-audit}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\fitwidth{\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Suite} & $k$ & \textbf{Mean Over (100)} & \textbf{Mean Over (1000)} & \textbf{Max $\Delta \dH$} \\
+\midrule
+\texttt{LB-4K} & 4 & $3.82 \times 10^{-4}$ & $0.00 \times 10^{0}$ & $0.0$ \\
+\texttt{LB-8K} & 6 & $1.92 \times 10^{-3}$ & $0.00 \times 10^{0}$ & $1.1 \times 10^{-9}$ \\
+\texttt{LB-Doc} & 4 & $8.08 \times 10^{-3}$ & $2.30 \times 10^{-5}$ & $0.0$ \\
+\texttt{2WikiMQA} & 4 & $3.93 \times 10^{-4}$ & $0.00 \times 10^{0}$ & $0.0$ \\
+\texttt{Passkey-4K} & 2 & $1.11 \times 10^{-2}$ & $7.14 \times 10^{-5}$ & $0.0$ \\
+\texttt{NanoSciFact} & 3 & $3.59 \times 10^{-5}$ & $0.00 \times 10^{0}$ & $0.0$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table*}[t]
+\centering
+\caption{Complete 13-task \texttt{NanoBEIR-en} per-task nDCG@10 breakdown across all four encoders (\texttt{wave2a\_multimodel\_vpack\_vs\_coresets.json}): Full FP32 / \texttt{vpack\_e8\_2b} ($7.1\text{--}7.9{\times}$) / Ward pooling (\texttt{p8} for \texttt{ColBERTv2}/\texttt{ModColBERT} at $8.0{\times}$; \texttt{k2} for \texttt{EmbGemma-2}/\texttt{FastPplx} at $2.3{\times}$).}
+\label{tab:nb13-full}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\fitwidth{\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{NanoBEIR-en Task} & \textbf{\texttt{ColBERTv2}} (Full/\texttt{e8}/Ward) & \textbf{\texttt{ModernColBERT}} (Full/\texttt{e8}/Ward) & \textbf{\texttt{EmbGemma-2}} (Full/\texttt{e8}/Ward) & \textbf{\texttt{FastPplx}} (Full/\texttt{e8}/Ward) \\
+\midrule
+\texttt{NanoArguAna}        & 0.507 / \textbf{0.509} / 0.453 & 0.525 / \textbf{0.514} / 0.461 & 0.539 / \textbf{0.539} / 0.525 & 0.627 / 0.632 / \textbf{0.635} \\
+\texttt{NanoClimateFEVER}   & 0.284 / \textbf{0.304} / 0.302 & 0.405 / 0.409 / \textbf{0.444} & 0.210 / 0.219 / \textbf{0.318} & 0.332 / 0.330 / \textbf{0.332} \\
+\texttt{NanoDBPedia}        & 0.690 / \textbf{0.693} / 0.584 & 0.728 / \textbf{0.731} / 0.619 & 0.616 / 0.598 / \textbf{0.612} & 0.658 / \textbf{0.659} / 0.658 \\
+\texttt{NanoFEVER}          & 0.902 / 0.895 / \textbf{0.897} & 0.945 / 0.939 / \textbf{0.951} & 0.907 / \textbf{0.904} / 0.889 & 0.950 / \textbf{0.954} / 0.929 \\
+\texttt{NanoFiQA2018}$^\dagger$ & 0.472 / \textbf{0.471} / 0.437 & 0.567 / \textbf{0.571} / 0.520 & 0.365 / 0.367 / \textbf{0.415} & 0.636 / \textbf{0.625} / 0.604 \\
+\texttt{NanoHotpotQA}       & 0.843 / \textbf{0.839} / 0.718 & 0.900 / \textbf{0.898} / 0.837 & 0.864 / 0.862 / \textbf{0.869} & 0.811 / 0.795 / \textbf{0.803} \\
+\texttt{NanoMSMARCO}        & 0.685 / \textbf{0.693} / 0.586 & 0.709 / \textbf{0.700} / 0.655 & 0.479 / 0.492 / \textbf{0.495} & 0.640 / \textbf{0.644} / 0.644 \\
+\texttt{NanoNFCorpus}       & 0.356 / \textbf{0.368} / 0.305 & 0.397 / 0.384 / \textbf{0.395} & 0.323 / 0.320 / \textbf{0.338} & 0.396 / 0.398 / \textbf{0.406} \\
+\texttt{NanoNQ}             & 0.711 / \textbf{0.698} / 0.609 & 0.772 / \textbf{0.771} / 0.660 & 0.748 / 0.745 / \textbf{0.771} & 0.812 / 0.787 / \textbf{0.800} \\
+\texttt{NanoQuoraRetrieval} & 0.938 / \textbf{0.945} / 0.840 & 0.971 / \textbf{0.964} / 0.829 & 0.955 / 0.950 / \textbf{0.955} & 0.881 / \textbf{0.888} / 0.881 \\
+\texttt{NanoSCIDOCS}$^\dagger$ & 0.341 / \textbf{0.345} / 0.330 & 0.399 / \textbf{0.399} / 0.391 & 0.341 / 0.336 / \textbf{0.352} & 0.408 / 0.396 / \textbf{0.406} \\
+\texttt{NanoSciFact}        & 0.728 / \textbf{0.722} / 0.641 & 0.830 / \textbf{0.826} / 0.799 & 0.810 / 0.810 / \textbf{0.816} & 0.821 / \textbf{0.827} / 0.815 \\
+\texttt{NanoTouche2020}     & 0.605 / \textbf{0.605} / 0.575 & 0.594 / \textbf{0.592} / 0.564 & 0.501 / 0.502 / \textbf{0.565} & 0.563 / \textbf{0.555} / 0.500 \\
+\midrule
+\textbf{13-Task Macro}      & 0.6203 / \textbf{0.6219} / 0.5597 & 0.6723 / \textbf{0.6691} / 0.6250 & 0.5891 / 0.5881 / \textbf{0.6091} & 0.6566 / \textbf{0.6532} / 0.6473 \\
+\bottomrule
+\end{tabular}}
+\par\smallskip\noindent\parbox{\textwidth}{\scriptsize $^\dagger$\texttt{FastPplx} zero-norm empty documents compacted ($27$ in \texttt{NanoFiQA2018}, $344$ in \texttt{NanoSCIDOCS}) and scored $0.0$ matching exact FP32 \texttt{MaxSim}.}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\caption{Uniform scalar bit quantization ($8\mathrm{b}/4\mathrm{b}/2\mathrm{b}/1\mathrm{b}$) vs.\ direct Adam continuous-coordinate support-MSE optimization (\texttt{FastPplx} $D{=}1024$, \texttt{e1\_stage0\_corpora\_summary.json}). Even simple 2-bit uniform scalar quantization ($8.0{\times}$) outperforms both spherical $k$-means (Table~\ref{tab:chunk-isobyte}) and Adam ($4.1\text{--}9.2{\times}$), confirming that cardinality preservation dominates continuous-coordinate tuning.}
+\label{tab:uniform-adam}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\fitwidth{\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule
+\textbf{Suite (\texttt{FastPplx})} & \textbf{Full} & \textbf{8b (2$\times$)} & \textbf{4b (4$\times$)} & \textbf{2b (8$\times$)} & \textbf{1b (16$\times$)} & \textbf{Adam $k{=}4$} & \textbf{Adam $k{=}6$} & \textbf{Adam $k{=}8$} & \textbf{\texttt{e8\_2b} (7.8$\times$)} \\
+\midrule
+\texttt{LB-4K} ($n_d{=}16.3$) & 0.8383 & 0.8383 & \textbf{0.8416} & 0.8344 & 0.7959 & 0.8028 ($4.1\times$) & --- & --- & 0.8395 \\
+\texttt{LB-8K} ($n_d{=}31.8$) & 0.8647 & 0.8647 & 0.8681 & 0.8616 & 0.8493 & --- & 0.7933 ($5.3\times$) & 0.7958 ($4.0\times$) & \textbf{0.8691} \\
+\texttt{2WikiMQA} ($n_d{=}36.7$) & 0.9917 & 0.9917 & \textbf{0.9917} & 0.9864 & 0.9888 & 0.9111 ($9.2\times$) & 0.9394 ($6.1\times$) & 0.9665 ($4.6\times$) & 0.9893 \\
+\texttt{Passkey-4K} ($n_d{=}31.0$) & 1.0000 & 1.0000 & 1.0000 & 1.0000 & 1.0000 & --- & --- & --- & 1.0000 \\
+\texttt{NanoSciFact} (128c) & 0.8248 & 0.8242 & 0.8178 & 0.8100 & 0.8101 & --- & --- & --- & 0.8173 \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\caption{Complete 4-encoder \texttt{NanoBEIR-13} macro \texttt{MUVERA} ablation across all three FDE budgets (\texttt{M1}/\texttt{M2}/\texttt{M3}) comparing canonical raw MIPS vs.\ zero-extra-byte global (\texttt{l2doc}) and per-bucket (\texttt{l2bucket}) cone normalization (\texttt{wave2a\_multimodel\_vpack\_vs\_coresets.json}).}
+\label{tab:muvera-all}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\fitwidth{\begin{tabular}{@{}lrrrrrrrrrr@{}}
+\toprule
+\textbf{Encoder ($\|\mu_{\mathrm{corp}}\|$, $\cos$)} & \textbf{Budget} & \textbf{Comp.} & \textbf{Raw nDCG} & \textbf{Raw $R@100$} & \textbf{\texttt{l2doc} nDCG} & \textbf{\texttt{l2doc} $R@100$} & \textbf{\texttt{l2bkt} nDCG} & \textbf{\texttt{l2bkt} $R@100$} & \textbf{Lift (pp)} & \textbf{vs.\ \texttt{e8\_2b}} \\
+\midrule
+\multirow{3}{*}{\texttt{ColBERTv2} (0.406, 0.007)}
+  & \texttt{M1} ($1024$) & 17.14$\times$ & 0.3476 & 0.6859 & 0.4039 & 0.7100 & 0.4112 & 0.7059 & $+$6.36 & $-$21.07 \\
+  & \texttt{M2} ($2048$) &  8.57$\times$ & 0.3742 & 0.7045 & 0.4329 & 0.7284 & 0.4271 & 0.7249 & $+$5.29 & $-$19.48 \\
+  & \texttt{M3} ($4096$) &  4.29$\times$ & 0.4099 & 0.7281 & 0.4563 & 0.7358 & 0.4583 & 0.7452 & $+$4.84 & $-$16.36 \\
+\midrule
+\multirow{3}{*}{\texttt{ModernColBERT} (0.955, 0.980)}
+  & \texttt{M1} ($1024$) & 18.09$\times$ & 0.0203 & 0.1912 & 0.2135 & 0.5719 & 0.3567 & 0.6833 & $+$33.64 & $-$31.24 \\
+  & \texttt{M2} ($2048$) &  9.04$\times$ & 0.0444 & 0.2509 & 0.3006 & 0.6633 & 0.4033 & 0.7303 & $+$35.89 & $-$26.58 \\
+  & \texttt{M3} ($4096$) &  4.52$\times$ & 0.0970 & 0.3768 & 0.3152 & 0.6364 & 0.4627 & 0.7674 & $+$36.57 & $-$20.64 \\
+\midrule
+\multirow{3}{*}{\texttt{EmbGemma-2} (0.781, 0.952)}
+  & \texttt{M1} ($1D$)   &  4.28$\times$ & 0.3476 & 0.6945 & 0.4322 & 0.7578 & 0.4822 & 0.7709 & $+$13.46 & $-$10.59 \\
+  & \texttt{M2} ($2D$)   &  2.14$\times$ & 0.4353 & 0.7701 & 0.5089 & 0.7997 & 0.5375 & 0.8081 & $+$10.22 & $-$5.06 \\
+  & \texttt{M3} ($4D$)   &  1.07$\times$ & 0.4758 & 0.7782 & 0.5387 & 0.8209 & 0.5618 & 0.8220 & $+$8.60 & $-$2.63 \\
+\midrule
+\multirow{3}{*}{\texttt{FastPplx} (0.512, 0.519)}
+  & \texttt{M1} ($1D$)   &  4.28$\times$ & 0.5454 & 0.8287 & 0.5699 & 0.8405 & 0.5703 & 0.8408 & $+$2.49 & $-$8.29 \\
+  & \texttt{M2} ($2D$)   &  2.14$\times$ & 0.5937 & 0.8431 & 0.6095 & 0.8500 & 0.6103 & 0.8508 & $+$1.66 & $-$4.29 \\
+  & \texttt{M3} ($4D$)   &  1.07$\times$ & 0.6201 & 0.8559 & 0.6230 & 0.8552 & 0.6241 & 0.8563 & $+$0.40 & $-$2.91 \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\caption{Stage-0 medoid ($+4\,\mathrm{B/doc}$) vs.\ MESC 1-cap vs.\ adaptive $K$-cap exact pruning probe across five \texttt{FastPplx} corpora (\texttt{e1\_stage0\_corpora\_summary.json}, $0$ top-10 violations across all cells). Work speedups measure theoretical FLOP/dot-product reduction prior to SIMD tiling.}
+\label{tab:adaptive-cap}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\fitwidth{\begin{tabular}{@{}lrrrrrrrrrr@{}}
+\toprule
+\textbf{Corpus ($\bar{n}_d$, $N$)} & \multicolumn{2}{c}{\textbf{Medoid 1-cap ($+4\mathrm{B}$)}} & \multicolumn{2}{c}{\textbf{MESC 1-cap}} & \multicolumn{3}{c}{\textbf{Adapt $\alpha{\le}14^\circ, K{\le}2$}} & \multicolumn{3}{c}{\textbf{Adapt $\alpha{\le}14^\circ, K{\le}4$}} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-8}\cmidrule(lr){9-11}
+ & Prune & Work (i8) & Prune & Work (i8) & Caps/doc & SV-Skip & Work (i8/f16) & Caps/doc & SV-Skip & Work (i8/f16) \\
+\midrule
+\texttt{LB1-1K} (4.8, 818) & 59.3\% & 1.61$\times$ & 82.5\% & 2.59$\times$ & 1.34 & 88.9\% & 2.55 / 3.97$\times$ & 1.34 & 88.9\% & 2.55 / 3.97$\times$ \\
+\texttt{LB2-2K} (7.9, 1{,}518) & 46.2\% & 1.49$\times$ & 80.0\% & 3.04$\times$ & 1.66 & 91.7\% & 3.40 / 5.31$\times$ & 1.89 & 93.3\% & 3.25 / 5.33$\times$ \\
+\texttt{LB2-4K} (16.2, 735) & 11.5\% & 1.04$\times$ & 39.6\% & 1.47$\times$ & 1.93 & 60.2\% & 1.94 / 2.19$\times$ & 3.44 & 80.7\% & 2.47 / 3.35$\times$ \\
+\texttt{LB2-8K} (29.7, 400) & 4.0\% & 0.99$\times$ & 16.2\% & 1.12$\times$ & 1.97 & 28.0\% & 1.27 / 1.33$\times$ & 3.83 & 48.2\% & 1.55 / 1.72$\times$ \\
+\texttt{NanoSciFact} (6.2, 2{,}919) & 18.6\% & 1.00$\times$ & 63.8\% & 1.82$\times$ & 1.36 & 72.7\% & 2.03 / 2.61$\times$ & 1.45 & 74.7\% & 2.05 / 2.70$\times$ \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\clearpage
+\raggedbottom
+% ============================================================================
+\section{Exact \texttt{.vpack v3} Byte Formulas, Auto-Gate, and Replay Commands}
+\label{app:vpack}
+% ============================================================================
+
+\paragraph{Exact \texttt{.vpack v3} Hot Memory and Container Formulas.}
+For $N_{\mathrm{tot}}$ stored non-zero vectors of dimension $D$ across $N$ documents, \texttt{CompressedVPackIndex.nbytes} (hot Stage-1 RAM, zero rerank FP16) equals:
+\begin{align}
+  B_{\mathrm{gw1b}} &= N_{\mathrm{tot}}\!\left(\tfrac{D}{8} + 2\right) + 4D + 4(N{+}1), \\
+  B_{\mathrm{pq4d}} &= N_{\mathrm{tot}}\!\left(\tfrac{D}{8} + 4\right) + 256 + 4D + 4(N{+}1), \\
+  B_{\mathrm{e8}}   &= N_{\mathrm{tot}}\!\left(\tfrac{D}{4} + 4\right) + 4D + 4(N{+}1), \\
+  B_{\mathrm{l5}}   &= N_{\mathrm{tot}}\!\left(\tfrac{11D}{32} + 4\right) + 4D + 4(N{+}1).
+\end{align}
+Serialized \texttt{RFVP0001} files add a 64-byte-aligned JSON header and section-table padding ($0.08\%\text{--}11.90\%$ overhead across all 58 four-encoder cells and 8 sub-chunk suites, with the $9\%\text{--}11.9\%$ upper tail occurring strictly on tiny 1-bit \texttt{NanoQuoraRetrieval} indexes where fixed header padding dominates; both hot and file bytes are archived in \texttt{wave1a\_vpack\_vs\_coresets.json} and \texttt{wave2a\_multimodel\_vpack\_vs\_coresets.json}).
+
+\newpage
+\paragraph{Fail-Closed Exact-Cap Auto-Gate.}
+In \texttt{maxsim\_cap\_neon\_v3.cpp}, exact spherical-cap pruning is permitted if and only if
+\begin{equation}
+  \begin{aligned}
+    &(n_q = 1) \;\wedge\; (\bar{n}_d \ge 4.0) \\
+    &\;\wedge\; \bigl(\alpha_{\mathrm{MESC}} \le 16.0^\circ \;\vee\; \alpha_{\mathrm{MESC}} \le 0.85\,\text{budget}\bigr),
+  \end{aligned}
+\end{equation}
+and is bypassed directly to unpruned register-tiled INT8/FP16 scans otherwise.
+
+\paragraph{Independent Artifact Replay.}
+All proofs, benchmarks, figures, and manuscript checks replay cleanly from \texttt{research/07-bit-depth-beats-cardinality/}:
+{\raggedright
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Tier-1 Zero-Float Stdlib Proofs ($\approx 0.2\,\mathrm{s}$):} \texttt{python3 -S -B artifact/verify\_stdlib.py}
+  \item \textbf{Tier-2 SymPy, 50-dps Interval \& $10^6$-Pair Audit ($\approx 15\text{--}30\,\mathrm{s}$; add \texttt{-{}-e2-dir <path>} for FISTA-1000):} \texttt{python3 artifact/verify\_all.py -{}-no-write}
+  \item \textbf{C++ NEON \texttt{v3} + \texttt{SiftMax} Unit \& Edge-Case Tests:} \texttt{.venv/bin/python artifact/bench\_neon\_v3\_abba.py -{}-self-test-only}
+  \item \textbf{Vector Figures (Receipt-Driven):} \texttt{python3 figures/generate\_figures.py}
+  \item \textbf{Strict LaTeX, BibTeX (46/46), \& Leak Linter:} \texttt{python3 lint\_latex.py -{}-strict main.tex references.bib}
+\end{itemize}
+}
+
+\end{document}

@@ -1,0 +1,57 @@
+{
+  "paper": "07-bit-depth-beats-cardinality",
+  "mode": "jensen_upward_bias_rabitq_4bq_diagnostic",
+  "fwht_seed": 2026,
+  "suites": {
+    "colbertv2_NanoSciFact": {
+      "n_queries": 50,
+      "n_docs": 2919,
+      "dim": 128,
+      "mean_q_toks": 32.0,
+      "mean_d_toks": 228.96,
+      "all_docs_est_minus_exact": {
+        "mean": 1.735,
+        "median": 1.7084,
+        "p10": 1.0558,
+        "p90": 2.4451,
+        "frac_positive": 0.999363
+      },
+      "true_top10_est_minus_exact": {
+        "n_pairs": 500,
+        "mean": 0.9415,
+        "median": 0.945,
+        "p10": 0.2566,
+        "p90": 1.6025,
+        "min": -0.4498,
+        "n_negative": 12,
+        "n_above_exact_tau10_at_t0": 500,
+        "max_stage1_rank_of_true_top10": 49
+      }
+    },
+    "moderncolbert_NanoSciFact": {
+      "n_queries": 50,
+      "n_docs": 2919,
+      "dim": 128,
+      "mean_q_toks": 21.82,
+      "mean_d_toks": 222.24,
+      "all_docs_est_minus_exact": {
+        "mean": 0.0893,
+        "median": 0.0858,
+        "p10": 0.0455,
+        "p90": 0.1375,
+        "frac_positive": 0.99878
+      },
+      "true_top10_est_minus_exact": {
+        "n_pairs": 500,
+        "mean": 0.0715,
+        "median": 0.0692,
+        "p10": 0.0228,
+        "p90": 0.1297,
+        "min": -0.0628,
+        "n_negative": 15,
+        "n_above_exact_tau10_at_t0": 497,
+        "max_stage1_rank_of_true_top10": 57
+      }
+    }
+  }
+}
