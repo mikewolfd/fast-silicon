@@ -1943,24 +1943,41 @@ def quantize_l5_layer_weights(
     if in_tf == "rht4096" and k_dim % int(rht_block_size) != 0:
         raise ValueError(f"K={k_dim} must be divisible by rht_block_size={rht_block_size}")
     if h_diag is not None:
-        if r != 4 or dg or in_tf != "none":
+        if r not in (4, 5) or in_tf != "none":
             raise ValueError(
                 "Weighted CVP (h_diag) in quantize_l5_layer_weights requires "
-                f"box_bits=4, dual_grid=False, input_transform='none'; got box_bits={r}, dual_grid={dg}, input_transform={in_tf!r}"
+                f"box_bits in {{4, 5}} and input_transform='none'; got box_bits={r}, dual_grid={dg}, input_transform={in_tf!r}"
             )
-        from .weighted_cvp import quantize_l5_r4_weighted_cvp
-
         t0 = time.perf_counter()
-        fused_mx = quantize_l5_r4_weighted_cvp(
-            w_mx,
-            h_diag,
-            symmetric=symmetric,
-            alpha_grid=alpha_grid,
-            use_subgain=use_subgain,
-            use_esg=use_esg,
-            damp_ratio=damp_ratio,
-            return_mlx=True,
-        )
+        if r == 4 and not dg:
+            from .weighted_cvp import quantize_l5_r4_weighted_cvp
+
+            fused_mx = quantize_l5_r4_weighted_cvp(
+                w_mx,
+                h_diag,
+                symmetric=symmetric,
+                alpha_grid=alpha_grid,
+                use_subgain=use_subgain,
+                use_esg=use_esg,
+                damp_ratio=damp_ratio,
+                return_mlx=True,
+            )
+        else:
+            from .weighted_cvp import quantize_l5_weighted_cvp_stacked
+
+            fused_mx = quantize_l5_weighted_cvp_stacked(
+                w_mx,
+                h_diag,
+                box_bits=r,
+                dual_grid=dg,
+                symmetric=symmetric,
+                use_subgain=use_subgain,
+                gauge_mode="rms",
+                alpha_grid=alpha_grid,
+                use_esg=use_esg,
+                damp_ratio=damp_ratio,
+                return_mlx=True,
+            )
         mx.eval(fused_mx)  # guard: allow-eval
         t1 = time.perf_counter()
         if not return_stats:
@@ -1969,7 +1986,7 @@ def quantize_l5_layer_weights(
         mx.eval(w_f32)  # guard: allow-eval
         w_np = np.asarray(w_f32, dtype=np.float32)
         deq = dequantize_l5_fused_g64_np(
-            np.asarray(fused_mx), box_bits=4, symmetric=symmetric, use_subgain=use_subgain, dual_grid=False
+            np.asarray(fused_mx), box_bits=r, symmetric=symmetric, use_subgain=use_subgain, dual_grid=dg
         )
         sig_val = float(np.sum(w_np.astype(np.float64) ** 2))
         err_val = float(np.sum((w_np.astype(np.float64) - deq.astype(np.float64)) ** 2))
@@ -1978,7 +1995,7 @@ def quantize_l5_layer_weights(
             sig_sq=sig_val,
             err_sq=err_val,
             sqnr_db=sqnr,
-            effective_bpw=L5_FUSED_BPW[4],
+            effective_bpw=L5_FUSED_BPW[r],
             transform_sec=0.0,
             quant_sec=t1 - t0,
         )

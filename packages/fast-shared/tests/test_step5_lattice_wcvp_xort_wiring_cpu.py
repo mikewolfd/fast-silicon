@@ -44,7 +44,14 @@ from fast_shared.l5_io import (
 )
 from fast_shared.l5_lattice import quantize_l5_fused_g64_np
 from fast_shared.l5_metal import FastL5SwitchGLUAdapter, L5Linear, quantize_l5_layer_weights
-from fast_shared.weighted_cvp import quantize_e8_weighted_cvp, quantize_l5_r4_weighted_cvp
+from fast_shared.weighted_cvp import (
+    nearest_d8_warped_4_weighted,
+    quantize_e8_2b_wc1_c_weighted,
+    quantize_e8_weighted_cvp,
+    quantize_l5_r4_weighted_cvp,
+    quantize_l5_weighted_cvp_stacked,
+    weighted_h_error,
+)
 from fast_shared.xort_io import (
     FastXortSwitchGLUAdapter,
     XortLinear,
@@ -118,10 +125,21 @@ def test_weighted_cvp_delegation_shims_exact_parity() -> None:
     np.testing.assert_array_equal(np.asarray(c1), np.asarray(c2))
     np.testing.assert_array_equal(np.asarray(s1).view(np.uint16), np.asarray(s2).view(np.uint16))
 
-    c3, s3, st3 = quantize_e8_layer_weights(w_e8, bits=2, apply_fwht=False, symmetric=True, h_diag=h_64, return_stats=True)
+    c3, s3, st3 = quantize_e8_layer_weights(
+        w_e8, bits=2, apply_fwht=False, symmetric=True, compand_mode="none", h_diag=h_64, return_stats=True
+    )
     mx.eval(c3, s3)
     np.testing.assert_array_equal(np.asarray(c3), np.asarray(c2))
     assert np.isfinite(st3.sqnr_db)
+
+    c3_auto, s3_auto, st3_auto = quantize_e8_layer_weights(
+        w_e8, bits=2, apply_fwht=False, symmetric=True, h_diag=h_64, return_stats=True
+    )
+    c3_wc_ref, s3_wc_ref = quantize_e8_2b_wc1_c_weighted(w_e8, h_64, return_mlx=True)
+    mx.eval(c3_auto, s3_auto, c3_wc_ref, s3_wc_ref)
+    np.testing.assert_array_equal(np.asarray(c3_auto), np.asarray(c3_wc_ref))
+    np.testing.assert_array_equal(np.asarray(s3_auto).view(np.uint16), np.asarray(s3_wc_ref).view(np.uint16))
+    assert np.isfinite(st3_auto.sqnr_db)
 
     w_l5 = (rng.standard_normal((8, 64)) * 0.08).astype(np.float32)
     f_lat = quantize_l5_fused_g64_np(w_l5, box_bits=4, fwht_block=0, h_diag=h_64)
@@ -952,3 +970,395 @@ def test_bug3_5_xort_full_qwen3_100_percent_conversion_and_cosine(tmp_path: Path
     logits_x = dst_model(tok_ids)
     mx.eval(logits_ref, logits_x)
     assert _cos(logits_ref, logits_x) > 0.90
+
+
+# ---------------------------------------------------------------------------
+# fs-kg14 Promoted Stacked wCVP + Companding / Dual-Grid Tests (Pure CPU)
+# ---------------------------------------------------------------------------
+
+
+def test_kg14_nearest_d8_warped_4_weighted_exhaustive_brute_force() -> None:
+    """Exhaustive 32,768-codeword verification of exact O(8) nearest_d8_warped_4_weighted."""
+    import itertools
+
+    from fast_shared.e8_lattice import _e8_wc1_c_levels
+
+    even_u = np.array(
+        [u for u in itertools.product(range(4), repeat=8) if (sum(u) & 1) == 0],
+        dtype=np.int32,
+    )
+    assert even_u.shape == (32768, 8)
+    l0, l1 = _e8_wc1_c_levels()
+    rng = np.random.default_rng(20261209)
+
+    for lv in (l0, l1):
+        codebook = lv[even_u]
+        v = rng.standard_normal((24, 8)) * 2.2
+        om = np.exp(rng.uniform(-3.5, 3.5, size=(24, 8)))
+        y_fast, u_fast, d2_fast = nearest_d8_warped_4_weighted(v, lv, om)
+        assert np.all((np.sum(u_fast, axis=-1) & 1) == 0)
+        np.testing.assert_array_equal(y_fast, lv[u_fast])
+        for i in range(v.shape[0]):
+            costs = np.sum(om[i][None, :] * ((codebook - v[i][None, :]) ** 2), axis=1)
+            min_brute = float(np.min(costs))
+            actual_cost = float(np.sum(om[i] * ((y_fast[i] - v[i]) ** 2)))
+            assert abs(actual_cost - float(d2_fast[i])) < 1e-11
+            assert abs(actual_cost - min_brute) < 1e-11
+
+    with pytest.raises(ValueError, match="Expected last dim 8"):
+        nearest_d8_warped_4_weighted(np.zeros((2, 7)), l0, np.ones((2, 7)))
+    with pytest.raises(ValueError, match="Expected 4 warped levels"):
+        nearest_d8_warped_4_weighted(np.zeros((2, 8)), np.zeros((3,)), np.ones((2, 8)))
+
+
+def test_kg14_e8_2b_wcvp_wc1_c_parity_zero_bytes_and_anisotropic_gain() -> None:
+    """Verify E8-2b wCVP+WC1_C: 0.0 decode parity, 2.250 bpw, zero 0x8000 scales, and H-MSE superiority."""
+    from fast_shared.e8_lattice import dequantize_e8_np, qmm_e8
+    from fast_shared.weighted_cvp import compute_esg_permutation
+
+    rng = np.random.default_rng(14101)
+    n_dim, k_dim = 48, 256
+    w = (rng.standard_normal((n_dim, k_dim)) * 0.05).astype(np.float32)
+    w[0, :] = 0.0  # Exact zero row -> must not emit -0.0 (0x8000)
+    w[1, :] = 1e-10  # Underflow-to-zero row -> must not emit -0.0 (0x8000)
+    h = np.exp(rng.standard_normal(k_dim) * 2.0).astype(np.float32)
+
+    codes, scales = quantize_e8_2b_wc1_c_weighted(w, h, use_gpu=False, return_mlx=False)
+    assert codes.shape == (n_dim, k_dim // 16) and codes.dtype == np.uint32
+    assert scales.shape == (n_dim, k_dim // 64) and scales.dtype == np.float16
+    assert (codes.nbytes + scales.nbytes) * 8.0 / (n_dim * k_dim) == 2.25
+
+    sc_u16 = scales.view(np.uint16)
+    assert not bool(np.any(sc_u16 == np.uint16(0x8000))), "Forbidden -0.0 (0x8000) scale emitted"
+    assert bool(np.all(sc_u16[0] == np.uint16(0x0000)))
+    assert bool(np.any(scales > 0)) and bool(np.any(scales < 0))
+
+    # Exact 0.0 decode parity vs unmodified CPU qmm_e8 and dequantize_e8_np
+    w_deq = dequantize_e8_np(
+        codes[None, :, :], scales[None, :, :], bits=2, symmetric=True, compand_mode="wc1_c"
+    )[0]
+    eye_k = mx.eye(k_dim, dtype=mx.float32)
+    out_eye = qmm_e8(
+        eye_k,
+        mx.array(codes, dtype=mx.uint32),
+        mx.array(scales, dtype=mx.float16),
+        bits=2,
+        symmetric=True,
+        compand_mode="wc1_c",
+    )
+    mx.eval(out_eye)
+    assert float(np.max(np.abs(np.asarray(out_eye) - w_deq.T))) == 0.0
+
+    # Weighted H-MSE superiority: wCVP+WC1_C beats both wCVP+none and unweighted WC1_C
+    c_none, s_none = quantize_e8_weighted_cvp(w, h, bits=2, symmetric=True, use_gpu=False, return_mlx=False)
+    w_none = dequantize_e8_np(c_none[None, :, :], s_none[None, :, :], bits=2, symmetric=True, compand_mode="none")[0]
+    c_unw, s_unw = quantize_e8_2b_wc1_c_weighted(w, None, use_gpu=False, return_mlx=False)
+    w_unw = dequantize_e8_np(c_unw[None, :, :], s_unw[None, :, :], bits=2, symmetric=True, compand_mode="wc1_c")[0]
+
+    err_wc_w = weighted_h_error(w[2:], w_deq[2:], h)
+    err_none_w = weighted_h_error(w[2:], w_none[2:], h)
+    err_wc_unw = weighted_h_error(w[2:], w_unw[2:], h)
+    assert err_wc_w < err_none_w * 0.95, f"Expected WC1_C wCVP < none wCVP, got {err_wc_w:.6e} vs {err_none_w:.6e}"
+    assert err_wc_w < err_wc_unw * 0.70, f"Expected weighted WC1_C < unweighted WC1_C, got {err_wc_w:.6e} vs {err_wc_unw:.6e}"
+
+    # ESG_8 permutation consistency & empty-batch handling
+    perm8, _ = compute_esg_permutation(h, 8)
+    c_esg, s_esg = quantize_e8_2b_wc1_c_weighted(w, h, use_esg=True, use_gpu=False, return_mlx=False)
+    c_exp, s_exp = quantize_e8_2b_wc1_c_weighted(w[:, perm8], h[perm8], use_esg=False, use_gpu=False, return_mlx=False)
+    np.testing.assert_array_equal(c_esg, c_exp)
+    np.testing.assert_array_equal(s_esg.view(np.uint16), s_exp.view(np.uint16))
+
+    c_empty, s_empty = quantize_e8_2b_wc1_c_weighted(
+        np.zeros((0, 128), dtype=np.float32), np.ones((128,), dtype=np.float32), use_gpu=False, return_mlx=False
+    )
+    assert c_empty.shape == (0, 8) and s_empty.shape == (0, 2)
+
+
+def test_kg14_l5_r4_r5_wcvp_dual_grid_parity_zero_bytes_and_anisotropic_gain() -> None:
+    """Verify L5-R4 & L5-R5 wCVP+dual_grid: 0.0 parity, s0>=0, w3[15] mode bit, 0 extra bytes, H-MSE lift."""
+    from fast_shared.l5_lattice import (
+        dequantize_l5_fused_g64_np,
+        extract_l5_dual_grid_modes,
+        unpack_l5_fused_g64,
+    )
+    from fast_shared.l5_metal import qmm_l5
+    from fast_shared.weighted_cvp import compute_esg_permutation
+
+    rng = np.random.default_rng(14202)
+    n_dim, k_dim = 32, 256
+    w = (rng.standard_normal((n_dim, k_dim)) * 0.05).astype(np.float32)
+    w[0, :] = 0.0
+    h = np.exp(rng.standard_normal(k_dim) * 2.0).astype(np.float32)
+    eye_k = mx.eye(k_dim, dtype=mx.float32)
+
+    for box_bits, exp_bpw in ((4, 3.0), (5, 4.0)):
+        f_std = quantize_l5_weighted_cvp_stacked(
+            w, h, box_bits=box_bits, dual_grid=False, gauge_mode="rms", use_gpu=False, return_mlx=False
+        )
+        f_dg = quantize_l5_weighted_cvp_stacked(
+            w, h, box_bits=box_bits, dual_grid=True, gauge_mode="rms", use_gpu=False, return_mlx=False
+        )
+        f_dg_unw = quantize_l5_weighted_cvp_stacked(
+            w, None, box_bits=box_bits, dual_grid=True, gauge_mode="rms", use_gpu=False, return_mlx=False
+        )
+        assert f_dg.dtype == np.uint32
+        assert f_dg.nbytes * 8.0 / (n_dim * k_dim) == exp_bpw
+
+        # Verify s0 >= 0 invariant and active w3[15] mode-bit usage
+        _, _, _, _, _, sc_f16, _ = unpack_l5_fused_g64(f_dg, box_bits=box_bits, dual_grid=True)
+        assert bool(np.all(sc_f16 >= np.float16(0.0)))
+        assert not bool(np.any(sc_f16.view(np.uint16) == np.uint16(0x8000)))
+        modes = extract_l5_dual_grid_modes(f_dg, box_bits=box_bits)
+        m1_frac = float(np.mean(modes[1:]))
+        assert 0.0 < m1_frac < 1.0, f"L5-R{box_bits} expected both dual-grid modes active, got m1_frac={m1_frac:.3f}"
+
+        # Exact 0.0 decode parity vs unmodified CPU qmm_l5 and dequantize_l5_fused_g64_np
+        w_dg = dequantize_l5_fused_g64_np(f_dg, box_bits=box_bits, dual_grid=True)
+        out_eye = qmm_l5(
+            eye_k,
+            mx.array(f_dg, dtype=mx.uint32),
+            box_bits=box_bits,
+            symmetric=True,
+            use_subgain=True,
+            dual_grid=True,
+        )
+        mx.eval(out_eye)
+        assert float(np.max(np.abs(np.asarray(out_eye) - w_dg.T))) == 0.0
+
+        # Weighted H-MSE superiority: wCVP+dual_grid beats wCVP+std and unweighted dual_grid
+        w_std = dequantize_l5_fused_g64_np(f_std, box_bits=box_bits, dual_grid=False)
+        w_unw = dequantize_l5_fused_g64_np(f_dg_unw, box_bits=box_bits, dual_grid=True)
+        err_dg_w = weighted_h_error(w[1:], w_dg[1:], h)
+        err_std_w = weighted_h_error(w[1:], w_std[1:], h)
+        err_dg_unw = weighted_h_error(w[1:], w_unw[1:], h)
+        assert err_dg_w < err_std_w * 0.97, f"L5-R{box_bits}: expected dual_grid < std, got {err_dg_w:.6e} vs {err_std_w:.6e}"
+        assert err_dg_w < err_dg_unw * 0.65, f"L5-R{box_bits}: expected weighted < unweighted, got {err_dg_w:.6e} vs {err_dg_unw:.6e}"
+
+        # No-subgain mode also preserves 0.0 parity and s0 >= 0
+        f_nosg = quantize_l5_weighted_cvp_stacked(
+            w[:8], h, box_bits=box_bits, dual_grid=True, use_subgain=False, use_gpu=False, return_mlx=False
+        )
+        w_nosg = dequantize_l5_fused_g64_np(f_nosg, box_bits=box_bits, use_subgain=False, dual_grid=True)
+        out_nosg = qmm_l5(
+            eye_k,
+            mx.array(f_nosg, dtype=mx.uint32),
+            box_bits=box_bits,
+            symmetric=True,
+            use_subgain=False,
+            dual_grid=True,
+        )
+        mx.eval(out_nosg)
+        assert float(np.max(np.abs(np.asarray(out_nosg) - w_nosg.T))) == 0.0
+
+        # ESG_32 consistency + empty batch
+        perm32, _ = compute_esg_permutation(h, 32)
+        f_esg = quantize_l5_weighted_cvp_stacked(
+            w[:8], h, box_bits=box_bits, dual_grid=True, use_esg=True, use_gpu=False, return_mlx=False
+        )
+        f_exp = quantize_l5_weighted_cvp_stacked(
+            w[:8, perm32], h[perm32], box_bits=box_bits, dual_grid=True, use_esg=False, use_gpu=False, return_mlx=False
+        )
+        np.testing.assert_array_equal(f_esg, f_exp)
+
+        f_empty = quantize_l5_weighted_cvp_stacked(
+            np.zeros((0, 128), dtype=np.float32),
+            np.ones((128,), dtype=np.float32),
+            box_bits=box_bits,
+            dual_grid=True,
+            use_gpu=False,
+            return_mlx=False,
+        )
+        assert f_empty.shape == (0, 2 * (6 if box_bits == 4 else 8))
+
+        # L5-R4 std matches production quantize_l5_r4_weighted_cvp bit-exact
+        if box_bits == 4:
+            f_prod = quantize_l5_r4_weighted_cvp(w, h, use_gpu=False, return_mlx=False)
+            np.testing.assert_array_equal(f_std, f_prod)
+
+
+def test_kg14_fail_closed_guards_e8_3b_linf_and_fwht_blocked(tmp_path: Path) -> None:
+    """Verify strict fail-closed ValueError guards for Dead-End Row 70 (E8-3b), killed L_inf, and FWHT+h_diag."""
+    rng = np.random.default_rng(14303)
+    w_e8 = (rng.standard_normal((2, 8, 64)) * 0.05).astype(np.float32)
+    w_l5 = (rng.standard_normal((8, 64)) * 0.05).astype(np.float32)
+    h_64 = np.ones((64,), dtype=np.float32)
+
+    # 1. E8-3b companding MUST keep raising ValueError everywhere (Dead-End Row 70)
+    with pytest.raises(ValueError, match="bits=2"):
+        quantize_e8_block(w_e8, bits=3, symmetric=True, compand_mode="wc1_c", h_diag=h_64)
+    with pytest.raises(ValueError, match="bits=2"):
+        quantize_e8_layer_weights(w_e8, bits=3, apply_fwht=False, symmetric=True, compand_mode="wc1_c", h_diag=h_64)
+    moe_model = _ToyModel([_ToyMoELayer(2, 64, 64, rng)])
+    with pytest.raises(ValueError, match="bits=2"):
+        save_e8_model_dir(
+            moe_model,
+            tmp_path / "e8_3b_bad",
+            bits=3,
+            symmetric=True,
+            compand_mode="wc1_c",
+            h_diag_map={"layers.0.mlp.switch_mlp.down_proj": h_64},
+        )
+
+    # 2. E8-2b symmetric=False or unknown compand_mode MUST keep raising ValueError
+    with pytest.raises(ValueError, match="symmetric=True"):
+        quantize_e8_block(w_e8, bits=2, symmetric=False, compand_mode="wc1_c", h_diag=h_64)
+    with pytest.raises(ValueError, match="symmetric=True"):
+        quantize_e8_layer_weights(w_e8, bits=2, apply_fwht=False, symmetric=False, compand_mode="wc1_c", h_diag=h_64)
+    with pytest.raises(ValueError, match="Unsupported compand_mode"):
+        quantize_e8_block(w_e8, bits=2, symmetric=True, compand_mode="wc1", h_diag=h_64)
+    with pytest.raises(ValueError, match="use_esg=True requires h_diag"):
+        quantize_e8_2b_wc1_c_weighted(w_e8, None, use_esg=True, use_gpu=False)
+
+    # 3. Killed L_inf / union gauge MUST raise ValueError in quantize_l5_weighted_cvp_stacked
+    for killed_gauge in ("linf", "union", "max"):
+        with pytest.raises(ValueError, match="Unsupported gauge_mode"):
+            quantize_l5_weighted_cvp_stacked(w_l5, h_64, box_bits=4, dual_grid=True, gauge_mode=killed_gauge)
+
+    # 4. L5 box_bits=3 and symmetric=False+dual_grid=True MUST raise ValueError with h_diag
+    with pytest.raises(ValueError, match="box_bits"):
+        quantize_l5_weighted_cvp_stacked(w_l5, h_64, box_bits=3, dual_grid=False)
+    with pytest.raises(ValueError, match="box_bits"):
+        quantize_l5_fused_g64_np(w_l5, box_bits=3, fwht_block=0, h_diag=h_64)
+    with pytest.raises(ValueError, match="box_bits"):
+        quantize_l5_layer_weights(w_l5, box_bits=3, input_transform="none", h_diag=h_64)
+    with pytest.raises(ValueError, match="symmetric=True"):
+        quantize_l5_weighted_cvp_stacked(w_l5, h_64, box_bits=4, dual_grid=True, symmetric=False)
+    with pytest.raises(ValueError, match="use_esg=True requires h_diag"):
+        quantize_l5_weighted_cvp_stacked(w_l5, None, box_bits=4, dual_grid=True, use_esg=True)
+
+    # 5. L5 fwht_block != 0 and input_transform != 'none' MUST stay blocked with h_diag for R4 & R5
+    for r in (4, 5):
+        for fb in (32, 64):
+            with pytest.raises(ValueError, match="fwht_block=0"):
+                quantize_l5_fused_g64_np(w_l5, box_bits=r, dual_grid=True, fwht_block=fb, h_diag=h_64)
+        for itf in ("fwht64", "rht4096"):
+            with pytest.raises(ValueError, match="input_transform='none'"):
+                quantize_l5_layer_weights(
+                    w_l5, box_bits=r, dual_grid=True, input_transform=itf, rht_block_size=64, h_diag=h_64
+                )
+
+
+def test_kg14_e2e_layer_routing_e8_lattice_and_l5_io(tmp_path: Path) -> None:
+    """Verify end-to-end E8-2b wCVP+WC1_C and L5-R4/R5 wCVP+dual_grid routing through e8_lattice, l5_metal, l5_io."""
+    from fast_shared.e8_lattice import dequantize_e8_np
+    from fast_shared.l5_lattice import dequantize_l5_fused_g64_np
+
+    rng = np.random.default_rng(14404)
+    k_dim = 64
+    h_aniso = np.ones((k_dim,), dtype=np.float32)
+    h_aniso[:8] = 64.0
+
+    # 1. E8-2b block + layer weights + save_e8_model_dir / install_e8_adapters_from_dir round-trip
+    w_e8 = (rng.standard_normal((2, 16, k_dim)) * 0.05).astype(np.float32)
+    c_blk, s_blk = quantize_e8_block(w_e8, bits=2, symmetric=True, compand_mode="wc1_c", h_diag=h_aniso)
+    c_lay, s_lay, st_lay = quantize_e8_layer_weights(
+        w_e8, bits=2, apply_fwht=False, symmetric=True, compand_mode="auto", h_diag=h_aniso, return_stats=True
+    )
+    c_ref, s_ref = quantize_e8_2b_wc1_c_weighted(w_e8, h_aniso, return_mlx=True)
+    mx.eval(c_blk, s_blk, c_lay, s_lay, c_ref, s_ref)
+    np.testing.assert_array_equal(np.asarray(c_blk), np.asarray(c_ref))
+    np.testing.assert_array_equal(np.asarray(s_blk).view(np.uint16), np.asarray(s_ref).view(np.uint16))
+    np.testing.assert_array_equal(np.asarray(c_lay), np.asarray(c_ref))
+    np.testing.assert_array_equal(np.asarray(s_lay).view(np.uint16), np.asarray(s_ref).view(np.uint16))
+
+    deq_e8 = dequantize_e8_np(np.asarray(c_lay), np.asarray(s_lay), bits=2, symmetric=True, compand_mode="wc1_c")
+    sig_e8 = float(np.sum(w_e8.astype(np.float64) ** 2))
+    err_e8 = float(np.sum((w_e8.astype(np.float64) - deq_e8.astype(np.float64)) ** 2))
+    manual_sqnr_e8 = 10.0 * np.log10(sig_e8 / max(err_e8, 1e-30))
+    assert abs(st_lay.sqnr_db - float(manual_sqnr_e8)) < 1e-4
+
+    moe_e8_src = _ToyModel([_ToyMoELayer(2, k_dim, k_dim, rng)])
+    moe_e8_dst = _ToyModel([_ToyMoELayer(2, k_dim, k_dim, rng)])
+    e8_h_map = {
+        "layers.0.mlp.switch_mlp.gate_up_proj": h_aniso,
+        "layers.0.mlp.switch_mlp.down_proj": h_aniso,
+    }
+    e8_dir = tmp_path / "e8_2b_wcvp_wc1c"
+    man_e8 = save_e8_model_dir(moe_e8_src, e8_dir, bits=2, symmetric=True, h_diag_map=e8_h_map)
+    assert man_e8.compand_mode == "wc1_c"
+    for stem in ("layers.0.mlp.switch_mlp.gate_up_proj", "layers.0.mlp.switch_mlp.down_proj"):
+        assert man_e8.projection_specs[stem]["compand_mode"] == "wc1_c"
+        assert man_e8.projection_specs[stem]["input_transform"] == "none"
+    assert install_e8_adapters_from_dir(moe_e8_dst, e8_dir, backend="simdgroup") == [0]
+    ad_e8 = moe_e8_dst.layers[0].mlp.switch_mlp
+    assert isinstance(ad_e8, FastE8SwitchGLUAdapter)
+    assert ad_e8.gate_up_proj.compand_mode == "wc1_c" and ad_e8.gate_up_proj.input_transform == "none"
+    assert ad_e8.down_proj.compand_mode == "wc1_c" and ad_e8.down_proj.input_transform == "none"
+    x_e8 = mx.array((rng.standard_normal((2, k_dim)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+    y_e8 = ad_e8(x_e8, mx.array([[0, 1], [1, 0]], dtype=mx.uint32))
+    mx.eval(y_e8)
+    assert y_e8.shape == (2, 2, k_dim) and bool(np.all(np.isfinite(np.asarray(y_e8.astype(mx.float32)))))
+
+    # 2. L5-R4 & L5-R5 wCVP+dual_grid routing in l5_lattice, l5_metal, and l5_io (dense + MoE)
+    w_l5 = (rng.standard_normal((16, k_dim)) * 0.05).astype(np.float32)
+    for r, exp_bpw in ((4, 3.0), (5, 4.0)):
+        f_np = quantize_l5_fused_g64_np(w_l5, box_bits=r, dual_grid=True, fwht_block=0, h_diag=h_aniso)
+        f_ref = quantize_l5_weighted_cvp_stacked(
+            w_l5, h_aniso, box_bits=r, dual_grid=True, gauge_mode="rms", use_gpu=False, return_mlx=False
+        )
+        np.testing.assert_array_equal(f_np, f_ref)
+
+        f_met, st_met = quantize_l5_layer_weights(
+            w_l5, box_bits=r, dual_grid=True, input_transform="none", h_diag=h_aniso, return_stats=True
+        )
+        mx.eval(f_met)
+        np.testing.assert_array_equal(np.asarray(f_met), f_ref)
+        assert st_met.effective_bpw == exp_bpw
+        deq_l5 = dequantize_l5_fused_g64_np(f_ref, box_bits=r, dual_grid=True)
+        sig_l5 = float(np.sum(w_l5.astype(np.float64) ** 2))
+        err_l5 = float(np.sum((w_l5.astype(np.float64) - deq_l5.astype(np.float64)) ** 2))
+        manual_sqnr_l5 = 10.0 * np.log10(sig_l5 / max(err_l5, 1e-30))
+        assert abs(st_met.sqnr_db - float(manual_sqnr_l5)) < 1e-4
+
+        # Dense L5Linear via save_l5_model_dir + install_l5_adapters_from_dir (adaptive_fwht_gate=True)
+        dense_src = _ToyModel([_ToyDenseLayer(k_dim, k_dim, rng)])
+        x_d = mx.array((rng.standard_normal((4, k_dim)) * 0.25).astype(np.float32))
+        y_q_ref = dense_src.layers[0].self_attn.q_proj(x_d)
+        mx.eval(y_q_ref)
+        dense_dir = tmp_path / f"l5_r{r}_dg_dense"
+        man_d = save_l5_model_dir(
+            dense_src,
+            dense_dir,
+            box_bits=r,
+            dual_grid=True,
+            input_transform="fwht64",
+            h_diag_map={"layers.0.self_attn.q_proj": h_aniso, "layers.0.mlp.down_proj": h_aniso},
+            adaptive_fwht_gate=True,
+        )
+        assert man_d.dual_grid is True and man_d.box_bits == r
+        assert install_l5_adapters_from_dir(dense_src, dense_dir, backend="simdgroup") == [0]
+        q_mod = dense_src.layers[0].self_attn.q_proj
+        assert isinstance(q_mod, L5Linear) and q_mod.box_bits == r and q_mod.dual_grid is True
+        assert q_mod.input_transform == "none"
+        y_q_l5 = q_mod(x_d)
+        mx.eval(y_q_l5)
+        assert _cos(y_q_ref, y_q_l5) > 0.92
+
+        # MoE SwitchGLU via save_l5_model_dir + install_l5_adapters_from_dir (input_transform="none" + h_diag)
+        moe_l5_src = _ToyModel([_ToyMoELayer(2, k_dim, k_dim, rng)])
+        moe_dir = tmp_path / f"l5_r{r}_dg_moe"
+        save_l5_model_dir(
+            moe_l5_src,
+            moe_dir,
+            box_bits=r,
+            dual_grid=True,
+            input_transform="none",
+            h_diag_map={
+                "layers.0.mlp.switch_mlp.gate_up_proj": h_aniso,
+                "layers.0.mlp.switch_mlp.down_proj": h_aniso,
+            },
+            adaptive_fwht_gate=False,
+        )
+        assert install_l5_adapters_from_dir(moe_l5_src, moe_dir, backend="simdgroup") == [0]
+        sw_l5 = moe_l5_src.layers[0].mlp.switch_mlp
+        assert isinstance(sw_l5, FastL5SwitchGLUAdapter)
+        assert sw_l5.gate_up_proj.box_bits == r and sw_l5.gate_up_proj.dual_grid is True
+        assert sw_l5.down_proj.box_bits == r and sw_l5.down_proj.dual_grid is True
+        assert sw_l5.gate_up_proj.input_transform == "none" and sw_l5.down_proj.input_transform == "none"
+        y_sw_l5 = sw_l5(
+            x_d,
+            mx.array([[0, 1], [1, 0], [0, 1], [1, 0]], dtype=mx.uint32),
+            mx.array([[0.6, 0.4], [0.7, 0.3], [0.5, 0.5], [0.8, 0.2]], dtype=mx.float32),
+        )
+        mx.eval(y_sw_l5)
+        assert y_sw_l5.shape == (4, k_dim) and bool(np.all(np.isfinite(np.asarray(y_sw_l5))))
