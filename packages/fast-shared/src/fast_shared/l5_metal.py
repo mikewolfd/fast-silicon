@@ -1919,7 +1919,7 @@ def quantize_l5_layer_weights(
     rht_block_size: int = DEFAULT_L5_RHT_BLOCK_SIZE,
     use_subgain: bool = True,
     symmetric: bool = True,
-    dual_grid: bool | str = "auto",
+    dual_grid: bool | str = False,
     alpha_grid: tuple[float, ...] | None = None,
     chunk_rows: int = 8192,
     return_stats: bool = False,
@@ -1927,13 +1927,16 @@ def quantize_l5_layer_weights(
     use_esg: bool = False,
     damp_ratio: float = 0.0,
 ) -> mx.array | tuple[mx.array, L5QuantLayerStats]:
-    """Quantize 2D ``(N, K)`` or 3D ``(E, N, K)`` weights into bit-planed fused-g64 ``L_5`` ``uint32``.
+    """Quantize 2D ``(N, K)`` or 3D ``(E, N, K)`` weights into headerless bit-planed fused-g64 ``L_5`` ``uint32``.
 
-    Defaults to the promoted production configuration:
+    Defaults to exact raw-buffer symmetry with headerless decoders (`qmm_l5`, `gather_qmm_l5*`,
+    `dequantize_l5_fused_g64_np`, `write_l5_manifest`):
       - ``box_bits=4`` (``3.000 bpw`` exact; ``box_bits=5`` gives ``4.000 bpw`` exact),
       - ``encoder_mode="fast"`` (``B2_4x2`` Plotkin-Dumer ``L=8``, ``<= 0.0001 dB`` loss vs exact CVP),
       - ``use_subgain=True`` (mandatory zero-byte 6-bit relative log-ratio sub-gain),
-      - ``dual_grid="auto"`` (resolves to ``True`` for symmetric ``box_bits in {4, 5}``, ``False`` otherwise),
+      - ``dual_grid=False`` (accepts ``True`` or ``"auto"`` -> ``True`` for symmetric ``box_bits in {4, 5}``;
+        self-describing factories `L5Linear.from_linear`, `L5ExpertProjection.from_weight`,
+        `FastL5SwitchGLUAdapter.from_switch_glu`, and `save_l5_model_dir` default to ``dual_grid="auto"``),
       - ``input_transform="auto"`` (resolves to ``"none"`` when ``h_diag`` is provided, else ``"fwht64"``;
         explicit ``input_transform="fwht64"`` alongside ``h_diag`` still fails closed with ``ValueError``).
     """

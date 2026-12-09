@@ -798,20 +798,22 @@ def quantize_e8_block(
     bits: int = 3,
     symmetric: bool = True,
     alpha_grid: tuple[float, ...] | None = None,
-    compand_mode: str = "auto",
+    compand_mode: str = "none",
     h_diag: Any | None = None,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
 ) -> tuple[mx.array, mx.array]:
-    """Quantize ``(E, N, K)`` weights into bit-packed algebraic ``E_8`` codes + g64 FP16 gains.
+    """Quantize ``(E, N, K)`` weights into headerless bit-packed algebraic ``E_8`` codes + g64 FP16 gains.
 
     For each g64 group (8 consecutive 8D vectors), searches the Sabin-Gray radial scaling factor
     ``alpha`` minimizing reconstruction MSE on the exact Conway-Sloane bounded ``E_8`` codebook,
     then stores the closed-form optimal least-squares gain ``s = <w, y> / <y, y>`` in FP16.
 
-    ``compand_mode="auto"`` resolves to ``"wc1_c"`` for symmetric ``bits == 2`` and ``"none"``
-    for ``bits == 3`` (strictly preserving the Dead-End Row 70 ``E8-3b`` fence) or asymmetric
-    ``bits == 2``. Pass ``compand_mode="none"`` to opt out explicitly.
+    Defaults to ``compand_mode="none"`` to preserve exact encode/decode symmetry with raw headerless
+    decoders (`dequantize_e8_np`, `gather_qmm_e8*`). Passing ``compand_mode="auto"`` resolves to
+    ``"wc1_c"`` for symmetric ``bits == 2`` and ``"none"`` for ``bits == 3`` (strictly preserving
+    the Dead-End Row 70 ``E8-3b`` fence) or asymmetric ``bits == 2``; self-describing APIs
+    (`save_e8_model_dir`, `quantize_e8_layer_weights`) default to ``compand_mode="auto"``.
 
     When ``h_diag`` is supplied (``fs-gsny`` / ``fs-qiq5`` / ``fs-kg14``), delegates directly to
     ``fast_shared.weighted_cvp.quantize_e8_weighted_cvp`` (``compand_mode='none'``) or

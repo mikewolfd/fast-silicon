@@ -276,7 +276,7 @@ def _effective_gdn_mode(mode: str) -> str:
     return "fp32" if mode == "auto" else mode
 
 
-def _make_engine(args: argparse.Namespace, *, profile: str):
+def _make_engine(args: argparse.Namespace, *, profile: str, load_vision: bool = False):
     from .engine import FastQwen4Engine
 
     kwargs: dict[str, Any] = {
@@ -289,6 +289,8 @@ def _make_engine(args: argparse.Namespace, *, profile: str):
         "load_mtp": "auto" if args.mtp == "auto" else (args.mtp == "on"),
         "gdn_state_mode": _effective_gdn_mode(args.gdn_state_mode),
     }
+    if load_vision:
+        kwargs["load_vision"] = True
     offload = getattr(args, "cold_expert_offload", "auto")
     if offload != "auto":
         kwargs["cold_expert_offload_ratio"] = offload
@@ -860,7 +862,6 @@ def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser)
 
 def _cmd_ocr(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     from PIL import Image
-    from .engine import FastQwen4Engine
     from .vision import QWEN4_OCR_PROMPT
 
     try:
@@ -868,29 +869,9 @@ def _cmd_ocr(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
-    kw: dict[str, Any] = {
-        "model_dir": args.model,
-        "local_files_only": not bool(args.download),
-        "vocab_out": args.vocab_profile,
-        "ple_path": args.ple_path,
-        "ple_mmap": args.ple_mmap,
-        "profile": "interactive",
-        "load_mtp": "auto" if args.mtp == "auto" else (args.mtp == "on"),
-        "load_vision": True,
-        "gdn_state_mode": _effective_gdn_mode(args.gdn_state_mode),
-    }
-    if getattr(args, "l5_dir", None):
-        kw["l5_dir"] = args.l5_dir
-        kw["l5_backend"] = str(getattr(args, "l5_backend", "auto"))
-    if getattr(args, "e8_dir", None):
-        kw["e8_dir"] = args.e8_dir
-        kw["e8_backend"] = str(getattr(args, "e8_backend", "auto"))
-    if getattr(args, "xort_dir", None):
-        kw["xort_dir"] = args.xort_dir
-
     prompt = args.prompt or QWEN4_OCR_PROMPT
     results_out: list[dict[str, Any]] = []
-    with FastQwen4Engine(**kw) as eng:
+    with _make_engine(args, profile="interactive", load_vision=True) as eng:
         for img_path in args.images:
             pil_img = Image.open(img_path).convert("RGB")
             gen = eng.ocr_image(

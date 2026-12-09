@@ -191,19 +191,24 @@ def test_wc1_c_encoder_sqnr_gain_signed_scales_and_legacy_bit_exactness() -> Non
     rng = np.random.default_rng(777)
     w = (rng.standard_normal((2, 32, 512)) * 0.05).astype(np.float32)
 
-    # fs-kg14 smart default: quantize_e8_block(bits=2, symmetric=True) defaults to compand_mode='auto' -> 'wc1_c',
-    # bits=3 defaults to 'none' (Row 70 fence), and explicit compand_mode='none' preserves legacy stock E8-2b.
+    # Raw headerless encode/decode symmetry: quantize_e8_block defaults to compand_mode='none'
+    # (matching dequantize_e8_np default), while explicit compand_mode='auto' selects 'wc1_c' for
+    # symmetric 2-bit and 'none' for 3-bit (Row 70 fence).
     c_def, s_def = quantize_e8_block(w, bits=2, symmetric=True)
-    c_wc_exp, s_wc_exp = quantize_e8_block(w, bits=2, symmetric=True, compand_mode="wc1_c")
     c_none, s_none = quantize_e8_block(w, bits=2, symmetric=True, compand_mode="none")
-    c_3b_def, s_3b_def = quantize_e8_block(w[:, :4, :128], bits=3, symmetric=True)
+    c_auto, s_auto = quantize_e8_block(w, bits=2, symmetric=True, compand_mode="auto")
+    c_wc_exp, s_wc_exp = quantize_e8_block(w, bits=2, symmetric=True, compand_mode="wc1_c")
+    c_3b_auto, s_3b_auto = quantize_e8_block(w[:, :4, :128], bits=3, symmetric=True, compand_mode="auto")
     c_3b_none, s_3b_none = quantize_e8_block(w[:, :4, :128], bits=3, symmetric=True, compand_mode="none")
-    mx.eval(c_def, s_def, c_wc_exp, s_wc_exp, c_none, s_none, c_3b_def, s_3b_def, c_3b_none, s_3b_none)
-    np.testing.assert_array_equal(np.asarray(c_def), np.asarray(c_wc_exp))
-    np.testing.assert_array_equal(np.asarray(s_def).view(np.uint16), np.asarray(s_wc_exp).view(np.uint16))
-    assert not np.array_equal(np.asarray(c_def), np.asarray(c_none))
-    np.testing.assert_array_equal(np.asarray(c_3b_def), np.asarray(c_3b_none))
-    np.testing.assert_array_equal(np.asarray(s_3b_def).view(np.uint16), np.asarray(s_3b_none).view(np.uint16))
+    mx.eval(c_def, s_def, c_none, s_none, c_auto, s_auto, c_wc_exp, s_wc_exp, c_3b_auto, s_3b_auto, c_3b_none, s_3b_none)
+    np.testing.assert_array_equal(np.asarray(c_def), np.asarray(c_none))
+    np.testing.assert_array_equal(np.asarray(s_def).view(np.uint16), np.asarray(s_none).view(np.uint16))
+    deq_def = dequantize_e8_np(np.asarray(c_def), np.asarray(s_def), bits=2, symmetric=True)
+    assert _sqnr_db(w, deq_def) > 9.5, f"Default raw E8-2b encode/decode SQNR regressed: {_sqnr_db(w, deq_def):.2f} dB"
+    np.testing.assert_array_equal(np.asarray(c_auto), np.asarray(c_wc_exp))
+    np.testing.assert_array_equal(np.asarray(s_auto).view(np.uint16), np.asarray(s_wc_exp).view(np.uint16))
+    np.testing.assert_array_equal(np.asarray(c_3b_auto), np.asarray(c_3b_none))
+    np.testing.assert_array_equal(np.asarray(s_3b_auto).view(np.uint16), np.asarray(s_3b_none).view(np.uint16))
 
     # WC1_C encoder uses both positive and negative FP16 scales and improves SQNR > +0.20 dB
     c_wc, s_wc, st_wc = quantize_e8_layer_weights(

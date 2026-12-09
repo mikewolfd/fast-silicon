@@ -887,7 +887,7 @@ class FastQwen4RollingEngine:
 
             cfg = getattr(model, "config", None)
             eff_kv_mode = resolve_qsa_kv_mode(
-                getattr(self.engine, "kv_mode", "bf16"),
+                getattr(self.engine, "kv_mode", "auto"),
                 capacity=pass_capacity,
                 b_slots=eff_b_slots,
                 head_dim=int(getattr(cfg, "head_dim", 256)),

@@ -2937,17 +2937,19 @@ def quantize_l5_fused_g64_np(
     fwht_block: int = 0,
     use_subgain: bool = True,
     mode: str = "fast",
-    dual_grid: bool | str = "auto",
+    dual_grid: bool | str = False,
     h_diag: Any | None = None,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
 ) -> np.ndarray:
-    """Pure-NumPy CPU quantizer emitting bit-planed fused-g64 ``L_5`` ``uint32`` weights.
+    """Pure-NumPy CPU quantizer emitting headerless bit-planed fused-g64 ``L_5`` ``uint32`` weights.
 
-    Defaults to the promoted production configuration (``box_bits=4`` at ``3.000 bpw`` exact,
-    mandatory 6-bit relative sub-gain ``use_subgain=True``, Plotkin-Dumer ``mode="fast"``,
-    and ``dual_grid="auto"`` -> ``True`` for symmetric ``box_bits in {4, 5}``, ``False`` otherwise).
-    Pass ``dual_grid=False`` to opt out of zero-byte Arm C ``w3[15]`` overlapping-MSB dual-grid.
+    Defaults to ``dual_grid=False`` to preserve exact encode/decode symmetry with raw headerless
+    decoders (`dequantize_l5_fused_g64_np`, `unpack_l5_fused_g64`, `qmm_l5`, `gather_qmm_l5*`).
+    Pass ``dual_grid=True`` or ``dual_grid="auto"`` (resolving to ``True`` for symmetric
+    ``box_bits in {4, 5}`` and ``False`` otherwise) to enable zero-byte Arm C ``w3[15]``
+    overlapping-MSB dual-grid; self-describing module/IO APIs (`L5Linear.from_linear`,
+    `FastL5SwitchGLUAdapter.from_switch_glu`, `save_l5_model_dir`) default to ``dual_grid="auto"``.
     When ``h_diag`` is supplied (``fs-gsny`` / ``fs-qiq5`` / ``fs-kg14``, requires
     ``box_bits in {4, 5}``, ``fwht_block=0``), delegates directly to
     ``fast_shared.weighted_cvp.quantize_l5_r4_weighted_cvp`` (``box_bits=4, dual_grid=False``)

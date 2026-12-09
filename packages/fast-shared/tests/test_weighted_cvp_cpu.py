@@ -345,9 +345,9 @@ def test_quantize_e8_weighted_cvp_beats_unweighted_and_decodes_unmodified(bits: 
         # Strong 1000x channel curvature anisotropy (simulating Qwen3.5 o_proj / out_proj)
         h_diag = np.exp(rng.standard_normal(k_dim) * 2.5).astype(np.float32)
 
-        # 1. h_diag=None matches non-companded e8_lattice.quantize_e8_block bit-identically!
+        # 1. h_diag=None matches existing e8_lattice.quantize_e8_block bit-identically!
         c_none, s_none = quantize_e8_weighted_cvp(w, None, bits=bits, symmetric=True, use_gpu=False)
-        c_ref, s_ref = quantize_e8_block(w, bits=bits, symmetric=True, compand_mode="none")
+        c_ref, s_ref = quantize_e8_block(w, bits=bits, symmetric=True)
         mx.eval(c_ref, s_ref)  # guard: allow-eval
         assert np.array_equal(c_none, np.asarray(c_ref, dtype=np.uint32))
         assert np.array_equal(s_none.view(np.uint16), np.asarray(s_ref, dtype=np.float16).view(np.uint16))

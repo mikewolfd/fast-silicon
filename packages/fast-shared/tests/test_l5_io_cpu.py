@@ -279,6 +279,7 @@ def test_l5_linear_save_reload_zero_ulp_parity(
         rht_block_size=64,
         rht_seed=777,
     )
+    assert orig.dual_grid is (box_bits in (4, 5))
     stem = "layers.0.mlp.down_proj"
     rel = save_l5_layer_safetensors(
         tmp_path,
@@ -300,6 +301,7 @@ def test_l5_linear_save_reload_zero_ulp_parity(
     manifest = discover_l5_layer_files(tmp_path)
     tensors = load_l5_layer_tensors(manifest.root, 0, rel)
     reloaded = load_l5_linear(tensors, stem, manifest=manifest, backend="simdgroup")
+    assert reloaded.dual_grid is (box_bits in (4, 5))
 
     x = mx.array(rng.standard_normal((2, 3, 128)) * 0.25, dtype=mx.bfloat16)
     assert np.array_equal(_u16_bits(orig(x)), _u16_bits(reloaded(x)))
@@ -383,6 +385,8 @@ def test_l5_switch_glu_save_reload_zero_ulp_and_heterogeneous_specs(tmp_path: Pa
     dn_proj = L5ExpertProjection.from_weight(
         w_dn, box_bits=3, input_transform="rht4096", rht_block_size=64, rht_seed=99, alpha_grid=(2.10,)
     )
+    assert gu_proj.dual_grid is True
+    assert dn_proj.dual_grid is False
     orig = FastL5SwitchGLUAdapter(
         gu_proj, dn_proj, grouped_min_tokens=4, fused_swiglu_min_rows=2, backend="simdgroup"
     )
@@ -416,8 +420,10 @@ def test_l5_switch_glu_save_reload_zero_ulp_and_heterogeneous_specs(tmp_path: Pa
         backend="simdgroup",
     )
     assert reloaded.gate_up_proj.box_bits == 4
+    assert reloaded.gate_up_proj.dual_grid is True
     assert reloaded.gate_up_proj.input_transform == "fwht64"
     assert reloaded.down_proj.box_bits == 3
+    assert reloaded.down_proj.dual_grid is False
     assert reloaded.down_proj.input_transform == "rht4096"
     assert reloaded.down_proj.rht_block_size == 64
     assert reloaded.down_proj.rht_seed == 99
@@ -527,16 +533,23 @@ def test_save_and_install_l5_model_dir_dense_and_mixed(tmp_path: Path) -> None:
         in_place=True,
     )
     assert manifest.kind == "dense"
+    assert manifest.dual_grid is True
     assert sorted(manifest.layer_files) == [0, 1]
     assert manifest.projection_specs["layers.1.mlp.down_proj"]["box_bits"] == 3
+    assert manifest.projection_specs["layers.1.mlp.down_proj"]["dual_grid"] is False
     assert isinstance(m_src.layers[0].mlp.down_proj, L5Linear)
+    assert m_src.layers[0].mlp.down_proj.dual_grid is True
     assert isinstance(m_src.layers[1].mlp.down_proj, L5Linear)
     assert m_src.layers[1].mlp.down_proj.box_bits == 3
+    assert m_src.layers[1].mlp.down_proj.dual_grid is False
 
     installed = install_l5_adapters_from_dir(m_dst, l5_dir, backend="simdgroup")
     assert installed == [0, 1]
+    assert isinstance(m_dst.layers[0].mlp.down_proj, L5Linear)
+    assert m_dst.layers[0].mlp.down_proj.dual_grid is True
     assert isinstance(m_dst.layers[1].mlp.down_proj, L5Linear)
     assert m_dst.layers[1].mlp.down_proj.box_bits == 3
+    assert m_dst.layers[1].mlp.down_proj.dual_grid is False
     assert m_dst.layers[1].mlp.down_proj.input_transform == "none"
 
     x = mx.array(np.random.default_rng(9).standard_normal((1, 3, 64)) * 0.2, dtype=mx.bfloat16)
@@ -554,8 +567,12 @@ def test_save_and_install_l5_model_dir_dense_and_mixed(tmp_path: Path) -> None:
         m_mix, mix_dir, box_bits=4, input_transform="fwht64", alpha_grid=(3.50,), in_place=True
     )
     assert mix_manifest.kind == "mixed"
+    assert mix_manifest.dual_grid is True
     assert isinstance(m_mix.layers[0].mlp.down_proj, L5Linear)
+    assert m_mix.layers[0].mlp.down_proj.dual_grid is True
     assert isinstance(m_mix.layers[1].mlp.switch_mlp, FastL5SwitchGLUAdapter)
+    assert m_mix.layers[1].mlp.switch_mlp.gate_up_proj.dual_grid is True
+    assert m_mix.layers[1].mlp.switch_mlp.down_proj.dual_grid is True
 
     # Partial install onto fresh clone installs only requested layer
     rng_m2 = np.random.default_rng(555)
@@ -565,3 +582,5 @@ def test_save_and_install_l5_model_dir_dense_and_mixed(tmp_path: Path) -> None:
     assert install_l5_adapters_from_dir(m_mix2, mix_dir, layers=[1]) == [1]
     assert not isinstance(m_mix2.layers[0].mlp.down_proj, L5Linear)
     assert isinstance(m_mix2.layers[1].mlp.switch_mlp, FastL5SwitchGLUAdapter)
+    assert m_mix2.layers[1].mlp.switch_mlp.gate_up_proj.dual_grid is True
+    assert m_mix2.layers[1].mlp.switch_mlp.down_proj.dual_grid is True

@@ -119,14 +119,15 @@ def test_weighted_cvp_delegation_shims_exact_parity() -> None:
     w_e8 = (rng.standard_normal((2, 8, 64)) * 0.08).astype(np.float32)
     h_64 = (np.exp(rng.normal(0.0, 1.5, size=(64,)))).astype(np.float32)
 
-    # Default compand_mode='auto' on E8-2b symmetric routes to wc1_c weighted CVP; explicit 'none' stays non-companded.
-    c1, s1 = quantize_e8_block(w_e8, bits=2, symmetric=True, compand_mode="none", h_diag=h_64)
+    # Raw headerless quantize_e8_block defaults to compand_mode='none' (matching dequantize_e8_np),
+    # while explicit compand_mode='auto' selects wc1_c weighted CVP for symmetric E8-2b.
+    c1, s1 = quantize_e8_block(w_e8, bits=2, symmetric=True, h_diag=h_64)
     c2, s2 = quantize_e8_weighted_cvp(w_e8, h_64, bits=2, symmetric=True, return_mlx=True)
     mx.eval(c1, s1, c2, s2)
     np.testing.assert_array_equal(np.asarray(c1), np.asarray(c2))
     np.testing.assert_array_equal(np.asarray(s1).view(np.uint16), np.asarray(s2).view(np.uint16))
 
-    c1_auto, s1_auto = quantize_e8_block(w_e8, bits=2, symmetric=True, h_diag=h_64)
+    c1_auto, s1_auto = quantize_e8_block(w_e8, bits=2, symmetric=True, compand_mode="auto", h_diag=h_64)
     c3_wc_ref, s3_wc_ref = quantize_e8_2b_wc1_c_weighted(w_e8, h_64, return_mlx=True)
     mx.eval(c1_auto, s1_auto, c3_wc_ref, s3_wc_ref)
     np.testing.assert_array_equal(np.asarray(c1_auto), np.asarray(c3_wc_ref))
@@ -148,24 +149,27 @@ def test_weighted_cvp_delegation_shims_exact_parity() -> None:
     assert np.isfinite(st3_auto.sqnr_db)
 
     w_l5 = (rng.standard_normal((8, 64)) * 0.08).astype(np.float32)
-    f_lat_off = quantize_l5_fused_g64_np(w_l5, box_bits=4, fwht_block=0, dual_grid=False, h_diag=h_64)
+    # Raw headerless L5 encoders default dual_grid=False (matching dequantize_l5_fused_g64_np / qmm_l5),
+    # while explicit dual_grid='auto' resolves to True on symmetric R4/R5.
+    f_lat_def = quantize_l5_fused_g64_np(w_l5, box_bits=4, fwht_block=0, h_diag=h_64)
     f_ref = quantize_l5_r4_weighted_cvp(w_l5, h_64, use_gpu=False, return_mlx=False)
-    np.testing.assert_array_equal(f_lat_off, f_ref)
+    np.testing.assert_array_equal(f_lat_def, f_ref)
 
-    f_lat_auto = quantize_l5_fused_g64_np(w_l5, box_bits=4, fwht_block=0, h_diag=h_64)
+    f_lat_auto = quantize_l5_fused_g64_np(w_l5, box_bits=4, fwht_block=0, dual_grid="auto", h_diag=h_64)
     f_ref_dg = quantize_l5_weighted_cvp_stacked(
         w_l5, h_64, box_bits=4, dual_grid=True, gauge_mode="rms", use_gpu=False, return_mlx=False
     )
     np.testing.assert_array_equal(f_lat_auto, f_ref_dg)
 
-    # quantize_l5_layer_weights auto-selects input_transform='none' & dual_grid=True when h_diag is provided!
-    f_met_auto, st_met_auto = quantize_l5_layer_weights(w_l5, box_bits=4, h_diag=h_64, return_stats=True)
-    f_met_off, st_met = quantize_l5_layer_weights(
-        w_l5, box_bits=4, input_transform="none", dual_grid=False, h_diag=h_64, return_stats=True
+    # quantize_l5_layer_weights auto-selects input_transform='none' when h_diag is provided,
+    # keeping dual_grid=False by default and supporting explicit dual_grid='auto'!
+    f_met_def, st_met = quantize_l5_layer_weights(w_l5, box_bits=4, h_diag=h_64, return_stats=True)
+    f_met_auto, st_met_auto = quantize_l5_layer_weights(
+        w_l5, box_bits=4, dual_grid="auto", h_diag=h_64, return_stats=True
     )
-    mx.eval(f_met_auto, f_met_off)
+    mx.eval(f_met_def, f_met_auto)
+    np.testing.assert_array_equal(np.asarray(f_met_def), f_ref)
     np.testing.assert_array_equal(np.asarray(f_met_auto), f_ref_dg)
-    np.testing.assert_array_equal(np.asarray(f_met_off), f_ref)
     assert np.isfinite(st_met_auto.sqnr_db) and np.isfinite(st_met.sqnr_db)
 
     # Explicit input_transform='fwht64' alongside h_diag still fails closed with ValueError.
@@ -1445,18 +1449,56 @@ def test_kg14_smart_defaults_and_explicit_overrides(tmp_path: Path) -> None:
     )
     assert man_off.dual_grid is False
 
-    # 4. E8 quantize_e8_block: compand_mode='auto' -> wc1_c for symmetric 2b, none for 3b (Row 70 fence) & asymmetric 2b
+    # 4. Raw headerless L5 encoders default to dual_grid=False (0-flag encode/decode symmetry, high SQNR),
+    #    while explicit dual_grid='auto' selects True on symmetric R4/R5 and False on R3.
+    from fast_shared.l5_lattice import dequantize_l5_fused_g64_np
+
+    w_raw = (rng.standard_normal((16, k_dim)) * 0.08).astype(np.float32)
+    f_np_def = quantize_l5_fused_g64_np(w_raw, box_bits=4)
+    deq_np_def = dequantize_l5_fused_g64_np(f_np_def, box_bits=4)
+    sqnr_raw = 10.0 * np.log10(
+        float(np.sum(w_raw.astype(np.float64) ** 2))
+        / max(float(np.sum((w_raw.astype(np.float64) - deq_np_def.astype(np.float64)) ** 2)), 1e-30)
+    )
+    assert sqnr_raw > 14.0, f"Zero-flag raw L5-R4 encode/decode SQNR regressed: {sqnr_raw:.2f} dB"
+
+    f_np_auto = quantize_l5_fused_g64_np(w_raw, box_bits=4, dual_grid="auto")
+    f_np_true = quantize_l5_fused_g64_np(w_raw, box_bits=4, dual_grid=True)
+    np.testing.assert_array_equal(f_np_auto, f_np_true)
+    f_np_r3_auto = quantize_l5_fused_g64_np(w_raw, box_bits=3, dual_grid="auto")
+    f_np_r3_false = quantize_l5_fused_g64_np(w_raw, box_bits=3, dual_grid=False)
+    np.testing.assert_array_equal(f_np_r3_auto, f_np_r3_false)
+
+    f_lay_def = quantize_l5_layer_weights(w_raw, box_bits=4, input_transform="none")
+    f_lay_auto = quantize_l5_layer_weights(w_raw, box_bits=4, input_transform="none", dual_grid="auto")
+    mx.eval(f_lay_def, f_lay_auto)
+    np.testing.assert_array_equal(np.asarray(f_lay_def), f_np_def)
+    np.testing.assert_array_equal(np.asarray(f_lay_auto), f_np_true)
+
+    # 5. Raw headerless quantize_e8_block defaults to compand_mode='none' (0-flag encode/decode symmetry),
+    #    while explicit compand_mode='auto' resolves to 'wc1_c' for symmetric 2b and 'none' for 3b (Row 70 fence).
+    from fast_shared.e8_lattice import dequantize_e8_np
+
     w_e8 = (rng.standard_normal((2, 8, k_dim)) * 0.08).astype(np.float32)
     c2_def, s2_def = quantize_e8_block(w_e8, bits=2, symmetric=True)
+    c2_none, s2_none = quantize_e8_block(w_e8, bits=2, symmetric=True, compand_mode="none")
+    c2_auto, s2_auto = quantize_e8_block(w_e8, bits=2, symmetric=True, compand_mode="auto")
     c2_wc, s2_wc = quantize_e8_block(w_e8, bits=2, symmetric=True, compand_mode="wc1_c")
-    c2_asym_def, s2_asym_def = quantize_e8_block(w_e8, bits=2, symmetric=False)
+    c2_asym_auto, s2_asym_auto = quantize_e8_block(w_e8, bits=2, symmetric=False, compand_mode="auto")
     c2_asym_none, s2_asym_none = quantize_e8_block(w_e8, bits=2, symmetric=False, compand_mode="none")
-    c3_def, s3_def = quantize_e8_block(w_e8, bits=3, symmetric=True)
+    c3_auto, s3_auto = quantize_e8_block(w_e8, bits=3, symmetric=True, compand_mode="auto")
     c3_none, s3_none = quantize_e8_block(w_e8, bits=3, symmetric=True, compand_mode="none")
-    mx.eval(c2_def, s2_def, c2_wc, s2_wc, c2_asym_def, s2_asym_def, c2_asym_none, s2_asym_none, c3_def, s3_def, c3_none, s3_none)
-    np.testing.assert_array_equal(np.asarray(c2_def), np.asarray(c2_wc))
-    np.testing.assert_array_equal(np.asarray(s2_def).view(np.uint16), np.asarray(s2_wc).view(np.uint16))
-    np.testing.assert_array_equal(np.asarray(c2_asym_def), np.asarray(c2_asym_none))
-    np.testing.assert_array_equal(np.asarray(c3_def), np.asarray(c3_none))
+    mx.eval(
+        c2_def, s2_def, c2_none, s2_none, c2_auto, s2_auto, c2_wc, s2_wc,
+        c2_asym_auto, s2_asym_auto, c2_asym_none, s2_asym_none, c3_auto, s3_auto, c3_none, s3_none,
+    )
+    np.testing.assert_array_equal(np.asarray(c2_def), np.asarray(c2_none))
+    np.testing.assert_array_equal(np.asarray(s2_def).view(np.uint16), np.asarray(s2_none).view(np.uint16))
+    deq_e8_def = dequantize_e8_np(np.asarray(c2_def), np.asarray(s2_def), bits=2, symmetric=True)
+    assert _cos(w_e8, deq_e8_def) > 0.94
+    np.testing.assert_array_equal(np.asarray(c2_auto), np.asarray(c2_wc))
+    np.testing.assert_array_equal(np.asarray(s2_auto).view(np.uint16), np.asarray(s2_wc).view(np.uint16))
+    np.testing.assert_array_equal(np.asarray(c2_asym_auto), np.asarray(c2_asym_none))
+    np.testing.assert_array_equal(np.asarray(c3_auto), np.asarray(c3_none))
     with pytest.raises(ValueError, match="bits=2"):
         quantize_e8_block(w_e8, bits=3, symmetric=True, compand_mode="wc1_c")

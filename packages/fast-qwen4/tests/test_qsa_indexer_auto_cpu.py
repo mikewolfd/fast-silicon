@@ -278,3 +278,39 @@ def test_server_health_exposes_kv_mode_and_indexer_mode() -> None:
             assert body["indexer_mode"] == "auto"
             assert body["resolved_indexer_mode_b1_16k"] == "bf16"
             assert body["resolved_indexer_mode_b1_32k"] == "rb2_112_32b"
+
+
+def test_cli_ocr_forwards_no_fp32_router_and_kv_mode_flags(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify `fast-qwen4 ocr` shares `_make_engine` so `--no-fp32-router` & `--kv-mode` are forwarded."""
+    from PIL import Image
+    import fast_qwen4.engine as eng_mod
+
+    img_path = tmp_path / "page.png"
+    Image.new("RGB", (8, 8), color=(255, 255, 255)).save(img_path)
+
+    seen_kwargs: list[dict[str, Any]] = []
+
+    class _StubOcrEngine:
+        def __init__(self, **kw: Any) -> None:
+            seen_kwargs.append(dict(kw))
+
+        def __enter__(self) -> "_StubOcrEngine":
+            return self
+
+        def __exit__(self, *_: Any) -> None:
+            return None
+
+        def ocr_image(self, pil_img: Any, **kw: Any) -> SimpleNamespace:
+            return SimpleNamespace(text="ok", prompt_tokens=4, completion_tokens=1, finish_reason="stop")
+
+    monkeypatch.setattr(eng_mod, "FastQwen4Engine", _StubOcrEngine)
+    rc = q4_cli.main(["ocr", "--no-fp32-router", "--kv-mode", "bf16", "--json", str(img_path)])
+    assert rc == 0
+    assert len(seen_kwargs) == 1
+    assert seen_kwargs[0]["load_vision"] is True
+    assert seen_kwargs[0]["fp32_router"] is False
+    assert seen_kwargs[0]["kv_mode"] == "bf16"
+    out = json.loads(capsys.readouterr().out)
+    assert out[0]["text"] == "ok"
