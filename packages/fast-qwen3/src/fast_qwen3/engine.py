@@ -2221,10 +2221,24 @@ class FastQwen3Engine:
             kv_now = kv_prev + step_w
             kv_cursor = kv_now
 
-            if any_ragged_live:
-                assert suf_end_arr is not None
+            has_ragged_qcache = any(
+                isinstance(c, GrowingKVCache) and c._qcache is not None and c._qcache.row_ends is not None
+                for c in cache
+            )
+            step_valid_lens: mx.array | None = None
+            if has_ragged_qcache:
                 p_mat = np.array([true_pos[w_i] for w_i in live_rows], dtype=np.int32)[:, None] + np.arange(step_w, dtype=np.int32)[None, :]
                 r_trig_s: tuple[mx.array, mx.array] | None = self.model.precompute_rope_trig(mx.array(p_mat, dtype=mx.int32))
+                d_mask_s: str | mx.array = "causal"
+                if len(alive_r) < cur_b:
+                    step_valid_lens = mx.array(
+                        [0 if done[live_rows[r]] else step_w for r in range(cur_b)],
+                        dtype=mx.int32,
+                    )
+            elif any_ragged_live:
+                assert suf_end_arr is not None
+                p_mat = np.array([true_pos[w_i] for w_i in live_rows], dtype=np.int32)[:, None] + np.arange(step_w, dtype=np.int32)[None, :]
+                r_trig_s = self.model.precompute_rope_trig(mx.array(p_mat, dtype=mx.int32))
                 k_pos = mx.arange(kv_now, dtype=mx.int32)[None, None, None, :]
                 in_pad = (k_pos >= suf_end_arr) & (k_pos < (lcp_len + max_suf))
                 if step_w == 1:
@@ -2232,7 +2246,7 @@ class FastQwen3Engine:
                 else:
                     q_kv = mx.arange(step_w, dtype=mx.int32)[None, None, :, None] + kv_prev
                     allow = (~in_pad) & (k_pos <= q_kv)
-                d_mask_s: str | mx.array = mx.where(
+                d_mask_s = mx.where(
                     allow, mx.array(0.0, dtype=mx.bfloat16), mx.array(-1e9, dtype=mx.bfloat16)
                 )
             else:
@@ -2248,6 +2262,7 @@ class FastQwen3Engine:
                 step_inp,
                 cache,
                 valid_token_scale=v_scale_s,
+                valid_lengths=step_valid_lens,
                 attn_mask=d_mask_s,
                 rope_trig=r_trig_s,
             )
@@ -2616,6 +2631,15 @@ class FastQwen3Engine:
                             return rcache.restore_slot_from_hybrid_cache(slot_id, roll_pfx_cache)
                         return 0
 
+                    all_share_roll_pfx = (
+                        roll_pfx_cache is not None
+                        and roll_pfx_len > 0
+                        and roll_b > 1
+                        and all(
+                            len(enc) > roll_pfx_len and list(enc[:roll_pfx_len]) == sys_prefix_ids
+                            for enc in encoded
+                        )
+                    )
                     roll_items, roll_stats = run_qwen3_decode_rolling(
                         self.model,
                         self.tokenizer,
@@ -2634,6 +2658,7 @@ class FastQwen3Engine:
                         collect_telemetry=collect_telemetry,
                         prefill_chunk_size=512,
                         prefix_restore_fn=_roll_prefix_restore if roll_pfx_cache is not None else None,
+                        shared_prefix_cache=roll_pfx_cache if all_share_roll_pfx else None,
                     )
                     for idx, item in enumerate(roll_items):
                         results[idx] = item

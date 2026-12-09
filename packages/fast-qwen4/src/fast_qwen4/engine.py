@@ -1075,9 +1075,25 @@ class FastQwen4Engine:
                     )
                     next_rotary_pos = len(prompt_ids) + int(rope_delta)
                     cap = len(prompt_ids) + max_tokens + 16
-                    cache = self._make_b1_cache(cap, mrope=True)
-                    if prefix_snap is not None and hasattr(cache, "restore_slot") and prompt_ids[:pfx_len] == shared_prefix_ids:
-                        cache.restore_slot(0, prefix_snap)
+                    use_shared_pfx = (
+                        prefix_snap is not None
+                        and prompt_ids[:pfx_len] == shared_prefix_ids
+                        and (pfx_len % int(self.model.config.indexer_compress_ratio) == 0)
+                    )
+                    if use_shared_pfx:
+                        cache = self._make_b1_cache(max(1, cap - pfx_len), mrope=True)
+                        cache.attach_shared_prefix(prefix_snap)
+                        hidden = qwen4_multimodal_prefill(
+                            self.model,
+                            prompt_ids[pfx_len:],
+                            v_emb,
+                            pos_3d[:, :, pfx_len:],
+                            cache,
+                            chunk_size=self.prefill_chunk_size,
+                        )
+                    elif prefix_snap is not None and prompt_ids[:pfx_len] == shared_prefix_ids:
+                        cache = self._make_b1_cache(cap, mrope=True)
+                        cache.restore_slot(0, prefix_snap, model=self.model)
                         hidden = qwen4_multimodal_prefill(
                             self.model,
                             prompt_ids[pfx_len:],
@@ -1087,6 +1103,7 @@ class FastQwen4Engine:
                             chunk_size=self.prefill_chunk_size,
                         )
                     else:
+                        cache = self._make_b1_cache(cap, mrope=True)
                         hidden = qwen4_multimodal_prefill(
                             self.model,
                             prompt_ids,

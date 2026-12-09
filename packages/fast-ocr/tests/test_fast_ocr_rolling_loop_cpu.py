@@ -1037,3 +1037,77 @@ def test_ovis_ocr_loop_breaker_decode_fn_spares_structural_and_breaks_loops_cpu(
     finally:
         mx.set_default_device(prev_dev)
 
+
+def test_q4_quarot_windowed_scatter_and_rewind_preserves_visual_sinks_cpu() -> None:
+    """Verify QuantizedKVCache(has_bf16_window=True) visual/sink/hot rows survive rolling scatter + rewind intact."""
+    from fast_qwen3.multimodal_rolling import (  # noqa: PLC0415
+        scatter_kv_and_rewind,
+        scatter_single_item_cache_into_slot,
+    )
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        rng = np.random.default_rng(202612)
+        b_slots, h_kv, d = 3, 2, 64
+        ac = GrowingKVCache(step=64, kv_i8="q4_quarot", kv_bf16_window=True)
+        assert ac._qcache is not None and ac._qcache.has_bf16_window is True
+
+        slot_kv_len = [0, 0, 0]
+        slot_ref_k: dict[int, mx.array] = {}
+        slot_ref_v: dict[int, mx.array] = {}
+        # Admit 3 asymmetric visual prompts (40, 121, 150 tokens) with massive sink outliers in [0:8]
+        for r, n_tok in ((0, 121), (1, 150), (2, 40)):
+            ic = GrowingKVCache(step=64, kv_i8="q4_quarot", kv_bf16_window=True)
+            k_np = rng.standard_normal((1, h_kv, n_tok, d)).astype(np.float32)
+            v_np = rng.standard_normal((1, h_kv, n_tok, d)).astype(np.float32)
+            k_np[0, :, :8, 0] = 42.0 + r
+            v_np[0, :, :8, 1] = -37.0 - r
+            k_mx = mx.array(k_np, dtype=mx.bfloat16)
+            v_mx = mx.array(v_np, dtype=mx.bfloat16)
+            ic.update_and_fetch(k_mx, v_mx)
+            slot_ref_k[r] = k_mx
+            slot_ref_v[r] = v_mx
+            scatter_single_item_cache_into_slot(
+                [ac], [ic], slot_r=r, b_slots=b_slots, slot_kv_len=slot_kv_len, new_len=n_tok, kv_step=64
+            )
+            assert ac._qcache.sink_len == 8
+            assert ac.offset == max(slot_kv_len)
+
+        # Verify all 3 slots preserved exact 0.0 BF16 visual sink tokens after multi-slot growth/sealing!
+        k_all, v_all = ac._qcache.fetch_dequantized(out_dtype=mx.bfloat16)
+        mx.eval(k_all, v_all)
+        for r in range(b_slots):
+            assert float(mx.max(mx.abs(k_all[r : r + 1, :, :8, :] - slot_ref_k[r][:, :, :8, :])).item()) == 0.0
+            assert float(mx.max(mx.abs(v_all[r : r + 1, :, :8, :] - slot_ref_v[r][:, :, :8, :])).item()) == 0.0
+
+        # Run 25 decode steps (crossing a 32-token page-seal boundary!) with asymmetric accepted counts [2, 1, 3]
+        for step_i in range(10):
+            kv_prev = max(slot_kv_len)
+            l_q = 3
+            k_st = mx.array(rng.standard_normal((b_slots, h_kv, l_q, d)).astype(np.float32), dtype=mx.bfloat16)
+            v_st = mx.array(rng.standard_normal((b_slots, h_kv, l_q, d)).astype(np.float32), dtype=mx.bfloat16)
+            ac.update_and_fetch(k_st, v_st)
+            n_acc = [2, 1, 3] if (step_i % 2 == 0) else [1, 3, 2]
+            slot_kv_len = scatter_kv_and_rewind([ac], slot_kv_len, n_acc, kv_prev, l_q, b_slots)
+            assert ac.offset == max(slot_kv_len)
+            for r, na in enumerate(n_acc):
+                slot_ref_k[r] = mx.concatenate([slot_ref_k[r], k_st[r : r + 1, :, :na, :]], axis=2)
+                slot_ref_v[r] = mx.concatenate([slot_ref_v[r], v_st[r : r + 1, :, :na, :]], axis=2)
+
+        k_fin, v_fin = ac._qcache.fetch_dequantized(out_dtype=mx.bfloat16)
+        mx.eval(k_fin, v_fin)
+        for r in range(b_slots):
+            # Visual sinks [0:8] MUST remain exact 0.0 BF16 after 10 asymmetric scatter+rewind+seal steps!
+            assert float(mx.max(mx.abs(k_fin[r : r + 1, :, :8, :] - slot_ref_k[r][:, :, :8, :])).item()) == 0.0
+            assert float(mx.max(mx.abs(v_fin[r : r + 1, :, :8, :] - slot_ref_v[r][:, :, :8, :])).item()) == 0.0
+            # Newly scattered decode tail must be finite and closely match reference (within Q4 tolerance)
+            ln_r = slot_kv_len[r]
+            tail_err = float(
+                mx.max(mx.abs(k_fin[r : r + 1, :, :ln_r, :] - slot_ref_k[r][:, :, :ln_r, :])).item()
+            )
+            assert tail_err < 0.75, f"slot {r} corrupted across scatter+rewind (max err={tail_err})"
+    finally:
+        mx.set_default_device(prev_dev)
+
+

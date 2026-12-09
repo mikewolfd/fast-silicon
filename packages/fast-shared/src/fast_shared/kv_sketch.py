@@ -1149,20 +1149,25 @@ def sparse_gather_sdpa_4d_th_qsa_blocks_metal(
     return splitk_reduce_metal(o_part, m_part, l_part, head_dim=256, num_splits=num_splits)
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=64)
 def _build_sparse_gather_sdpa_4d_th_qsa_blocks_batched_kernel(
     gqa_ratio: int,
     ratio: int = 4,
     num_splits: int = 8,
     bits: Literal[16, 8, 4] = 16,
+    has_bf16_window: bool = False,
 ):
-    """Unified batched (`B_active >= 1`) 4D zero-copy QSA FlashDecoding (`BF16`, `Q8 g64`, `Q4 g64`; `fs-gsl7`).
+    """Unified batched (`B_active >= 1`) 4D zero-copy QSA FlashDecoding (`BF16`, `Q8 g64`, `Q4 g64`; `fs-gsl7`, `fs-8pru`).
 
     Dispatches `grid.z = B_active * H_q` with per-slot `slot_ids`, `pad_offs`, `tail_starts`, and
     `key_lens`, unpacking MLX affine `Q8`/`Q4` (`group_size=64`) directly inside SIMD registers
     (8 elems/lane -> exact single `g=64` group, zero cross-group branches, zero gather copy).
+    When `has_bf16_window=True` (for `bits in (4, 8)`), sink `[pad_off, pad_off + sink_lens[b])`
+    and hot `[hot_starts[b], hot_ends[b])` tokens are loaded inline from rotated BF16 windows with
+    SIMD-uniform branching and zero full-bank dequantization.
     """
     assert bits in (16, 8, 4)
+    use_win = bool(has_bf16_window and bits in (4, 8))
     scale = 1.0 / math.sqrt(256.0)
 
     if bits == 16:
@@ -1198,15 +1203,14 @@ def _build_sparse_gather_sdpa_4d_th_qsa_blocks_batched_kernel(
     const size_t w_slot_base = size_t(slot_id) * L_CAP * H_KV * 64u;
     const size_t s_slot_base = size_t(slot_id) * L_CAP * H_KV * 4u;
         """
-        load_k_and_dot = """
+        q_load_k = """
             const size_t t_idx = size_t(tok_pos) * H_KV + kv_h;
-            const size_t w_base = w_slot_base + t_idx * 64u + lane * 2u;
-            const size_t s_idx  = s_slot_base + t_idx * 4u + grp;
+            w_base = w_slot_base + t_idx * 64u + lane * 2u;
+            s_idx  = s_slot_base + t_idx * 4u + grp;
             const float ks = float(Ks[s_idx]);
             const float kb = float(Kb[s_idx]);
             const uint w0 = Kw[w_base + 0u];
             const uint w1 = Kw[w_base + 1u];
-            float psum = 0.0f;
             psum = metal::fma(q_reg[0], metal::fma(float( w0        & 0xFFu), ks, kb), psum);
             psum = metal::fma(q_reg[1], metal::fma(float((w0 >>  8) & 0xFFu), ks, kb), psum);
             psum = metal::fma(q_reg[2], metal::fma(float((w0 >> 16) & 0xFFu), ks, kb), psum);
@@ -1216,7 +1220,7 @@ def _build_sparse_gather_sdpa_4d_th_qsa_blocks_batched_kernel(
             psum = metal::fma(q_reg[6], metal::fma(float((w1 >> 16) & 0xFFu), ks, kb), psum);
             psum = metal::fma(q_reg[7], metal::fma(float((w1 >> 24) & 0xFFu), ks, kb), psum);
         """
-        acc_v = """
+        q_acc_v = """
             const float vs = float(Vs[s_idx]);
             const float vb = float(Vb[s_idx]);
             const uint vw0 = Vw[w_base + 0u];
@@ -1230,6 +1234,9 @@ def _build_sparse_gather_sdpa_4d_th_qsa_blocks_batched_kernel(
             o_reg[6] = metal::fma(o_reg[6], alpha, p * metal::fma(float((vw1 >> 16) & 0xFFu), vs, vb));
             o_reg[7] = metal::fma(o_reg[7], alpha, p * metal::fma(float((vw1 >> 24) & 0xFFu), vs, vb));
         """
+        if not use_win:
+            load_k_and_dot = "float psum = 0.0f; size_t w_base = 0u; size_t s_idx = 0u;" + q_load_k
+            acc_v = q_acc_v
     else:
         in_names = [
             "Q", "Kw", "Ks", "Kb", "Vw", "Vs", "Vb",
@@ -1242,21 +1249,20 @@ def _build_sparse_gather_sdpa_4d_th_qsa_blocks_batched_kernel(
     const size_t w_slot_base = size_t(slot_id) * L_CAP * H_KV * 32u;
     const size_t s_slot_base = size_t(slot_id) * L_CAP * H_KV * 4u;
         """
-        load_k_and_dot = """
+        q_load_k = """
             const size_t t_idx = size_t(tok_pos) * H_KV + kv_h;
-            const size_t w_idx = w_slot_base + t_idx * 32u + lane;
-            const size_t s_idx = s_slot_base + t_idx * 4u + grp;
+            w_idx = w_slot_base + t_idx * 32u + lane;
+            s_idx = s_slot_base + t_idx * 4u + grp;
             const float ks = float(Ks[s_idx]);
             const float kb = float(Kb[s_idx]);
             const uint kw = Kw[w_idx];
-            float psum = 0.0f;
             #pragma unroll
             for (uint i = 0; i < 8u; ++i) {
                 float kf = metal::fma(float((kw >> (i * 4u)) & 0xFu), ks, kb);
                 psum = metal::fma(q_reg[i], kf, psum);
             }
         """
-        acc_v = """
+        q_acc_v = """
             const float vs = float(Vs[s_idx]);
             const float vb = float(Vb[s_idx]);
             const uint vw = Vw[w_idx];
@@ -1266,6 +1272,31 @@ def _build_sparse_gather_sdpa_4d_th_qsa_blocks_batched_kernel(
                 o_reg[i] = metal::fma(o_reg[i], alpha, p * vf);
             }
         """
+        if not use_win:
+            load_k_and_dot = "float psum = 0.0f; size_t w_idx = 0u; size_t s_idx = 0u;" + q_load_k
+            acc_v = q_acc_v
+
+    win_decls = ""
+    skip_tok = ""
+    if use_win:
+        # Stage 1 (`has_bf16_window=True`) keeps ZERO BF16 buffer bindings or BF16 registers in the
+        # 2048-token Q4 loop (zero register spill / full occupancy!). It simply skips the <=40
+        # Sink+Hot positions, which Stage 2 (`_build_splitk_reduce_qsa_bf16_win_kernel`) evaluates
+        # in exact BF16 and fuses inline with Split-K reduction in the same 2-launch schedule!
+        in_names = in_names + ["sink_lens", "hot_starts", "hot_ends"]
+        win_decls = """
+    const uint sink_end_tok  = pad_off + uint(sink_lens[b_idx]);
+    const uint hot_start_tok = uint(hot_starts[b_idx]);
+    const uint hot_end_tok   = uint(hot_ends[b_idx]);
+    const bool has_hot_rng   = (hot_end_tok > hot_start_tok);
+        """
+        skip_tok = "if ((tok_pos < sink_end_tok) || (has_hot_rng && (tok_pos >= hot_start_tok) && (tok_pos < hot_end_tok))) continue;"
+        skip_blk = "if ((tok0 + RATIO <= sink_end_tok) || (has_hot_rng && (tok0 >= hot_start_tok) && (tok0 + RATIO <= hot_end_tok))) continue;"
+        idx_decl = "size_t w_base = 0u; size_t s_idx = 0u;" if bits == 8 else "size_t w_idx = 0u; size_t s_idx = 0u;"
+        load_k_and_dot = f"float psum = 0.0f; {idx_decl}\n{q_load_k}"
+        acc_v = q_acc_v
+    else:
+        skip_blk = ""
 
     source = f"""
     constexpr uint GQA = {gqa_ratio}u;
@@ -1288,8 +1319,9 @@ def _build_sparse_gather_sdpa_4d_th_qsa_blocks_batched_kernel(
     const uint t_end   = uint(key_lens[b_idx]);
     const uint n_blocks = uint(blocks_shape[1]);
     const size_t blk_row = size_t(b_idx) * n_blocks;
-    {stride_decls}
     const uint d0 = lane * 8u;
+    {stride_decls}
+    {win_decls}
 
     float q_reg[8];
     const size_t q_base = size_t(bh) * 256u + d0;
@@ -1308,9 +1340,11 @@ def _build_sparse_gather_sdpa_4d_th_qsa_blocks_batched_kernel(
         const int blk_id = blocks[blk_row + bi];
         if (blk_id < 0) continue;
         const uint tok0 = pad_off + uint(blk_id) * RATIO;
+        {skip_blk}
         #pragma unroll
         for (uint r = 0u; r < RATIO; ++r) {{
             const uint tok_pos = tok0 + r;
+            {skip_tok}
             {load_k_and_dot}
             float score = simd_sum(psum) * SCALE;
             float m_new = metal::max(m_val, score);
@@ -1324,6 +1358,7 @@ def _build_sparse_gather_sdpa_4d_th_qsa_blocks_batched_kernel(
 
     if (split_id == 0u && sg == 0u) {{
         for (uint tok_pos = t_start; tok_pos < t_end; ++tok_pos) {{
+            {skip_tok}
             {load_k_and_dot}
             float score = simd_sum(psum) * SCALE;
             float m_new = metal::max(m_val, score);
@@ -1379,10 +1414,229 @@ def _build_sparse_gather_sdpa_4d_th_qsa_blocks_batched_kernel(
         }}
     }}
     """
+    win_tag = "_win" if use_win else ""
     return mx.fast.metal_kernel(
-        name=f"fast_shared_sparse_gather_4d_th_qsa_batched_b{bits}_gqa{gqa_ratio}_r{ratio}_sp{num_splits}",
+        name=f"fast_shared_sparse_gather_4d_th_qsa_batched_b{bits}_gqa{gqa_ratio}_r{ratio}_sp{num_splits}{win_tag}",
         input_names=in_names,
         output_names=["o_out", "m_out", "l_out"],
+        source=source,
+    )
+
+
+@lru_cache(maxsize=64)
+def _build_splitk_reduce_qsa_bf16_win_kernel(
+    gqa_ratio: int,
+    ratio: int = 4,
+    num_splits: int = 8,
+    return_lse: bool = False,
+):
+    """Fused Stage-2 Split-K reducer + exact BF16 Sink8+Hot32 window attention (`simd_ballot`, 0 extra launches)."""
+    scale = 1.0 / math.sqrt(256.0)
+    out_names = ["out", "lse_out"] if return_lse else ["out"]
+    lse_store = (
+        """
+    if (lane == 0u) {
+        lse_out[bh] = (l_all > 0.0f) ? ((m_all + metal::log(l_all)) * 1.4426950408889634f) : -1e38f;
+    }
+        """
+        if return_lse
+        else ""
+    )
+    source = f"""
+    constexpr uint GQA = {gqa_ratio}u;
+    constexpr uint RATIO = {ratio}u;
+    constexpr uint NUM_SPLITS = {num_splits}u;
+    constexpr float SCALE = {scale:.10f}f;
+
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg   = simdgroup_index_in_threadgroup;
+    const uint bh   = threadgroup_position_in_grid.z;
+    const uint H_Q  = uint(Q_shape[1]);
+    const uint b_idx = bh / H_Q;
+    const uint q_h   = bh % H_Q;
+    const uint kv_h  = q_h / GQA;
+    const uint d0    = lane * 8u;
+
+    const uint slot_id       = uint(slot_ids[b_idx]);
+    const uint pad_off       = uint(pad_offs[b_idx]);
+    const uint t_start       = uint(tail_starts[b_idx]);
+    const uint t_end         = uint(key_lens[b_idx]);
+    const uint sink_end_tok  = pad_off + uint(sink_lens[b_idx]);
+    const uint hot_start_tok = uint(hot_starts[b_idx]);
+    const uint hot_end_tok   = uint(hot_ends[b_idx]);
+    const bool has_hot_rng   = (hot_end_tok > hot_start_tok);
+
+    const uint n_blocks   = uint(blocks_shape[1]);
+    const size_t blk_row  = size_t(b_idx) * n_blocks;
+    const size_t H_KV     = size_t(KSink_shape[2]);
+    const uint N_SINKS_CAP = uint(KSink_shape[1]);
+    const uint N_HOT_CAP   = uint(KHot_shape[1]);
+    const uint hot_mask    = N_HOT_CAP - 1u;
+    const bool hot_pow2    = (N_HOT_CAP > 0u) && ((N_HOT_CAP & hot_mask) == 0u);
+    const size_t sink_slot_base = size_t(slot_id) * size_t(N_SINKS_CAP) * H_KV * 256u + size_t(kv_h) * 256u + d0;
+    const size_t hot_slot_base  = size_t(slot_id) * size_t(N_HOT_CAP)   * H_KV * 256u + size_t(kv_h) * 256u + d0;
+
+    float q_reg[8];
+    const size_t q_base = size_t(bh) * 256u + d0;
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) q_reg[i] = float(Q[q_base + i]);
+
+    float m_win = -1e30f;
+    float l_win = 0.0f;
+    float o_win[8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+
+    // 4-SIMD interleaved scan via simd_ballot: consecutive hot/sink blocks spread evenly across all 4 SGs!
+    for (uint base = 0u; base < n_blocks; base += 128u) {{
+        const uint bi = base + lane * 4u + sg;
+        const int blk_id = (bi < n_blocks) ? blocks[blk_row + bi] : -1;
+        const uint tok0 = (blk_id >= 0) ? (pad_off + uint(blk_id) * RATIO) : 0u;
+        const bool hit = (blk_id >= 0) && (
+            (tok0 < sink_end_tok)
+            || (has_hot_rng && ((tok0 + RATIO) > hot_start_tok) && (tok0 < hot_end_tok))
+        );
+        uint mask = uint(simd_vote::vote_t(simd_ballot(hit)));
+        while (mask != 0u) {{
+            const uint src_lane = metal::ctz(mask);
+            mask &= (mask - 1u);
+            const uint hit_tok0 = simd_broadcast(tok0, ushort(src_lane));
+            for (uint r = 0u; r < RATIO; ++r) {{
+                const uint tok_pos = hit_tok0 + r;
+                const bool is_sink = (tok_pos < sink_end_tok);
+                const bool is_hot  = (!is_sink) && has_hot_rng && (tok_pos >= hot_start_tok) && (tok_pos < hot_end_tok);
+                if (!is_sink && !is_hot) continue;
+                float psum = 0.0f;
+                if (is_sink) {{
+                    const size_t bf_base = sink_slot_base + size_t(tok_pos - pad_off) * H_KV * 256u;
+                    #pragma unroll
+                    for (uint i = 0u; i < 8u; ++i) psum = metal::fma(q_reg[i], float(KSink[bf_base + i]), psum);
+                    const float score = simd_sum(psum) * SCALE;
+                    const float m_new = metal::max(m_win, score);
+                    const float alpha = (l_win > 0.0f) ? metal::exp(m_win - m_new) : 0.0f;
+                    const float p = metal::exp(score - m_new);
+                    l_win = metal::fma(l_win, alpha, p);
+                    m_win = m_new;
+                    #pragma unroll
+                    for (uint i = 0u; i < 8u; ++i) o_win[i] = metal::fma(o_win[i], alpha, p * float(VSink[bf_base + i]));
+                }} else {{
+                    const uint h_col = hot_pow2 ? (tok_pos & hot_mask) : (tok_pos % N_HOT_CAP);
+                    const size_t bf_base = hot_slot_base + size_t(h_col) * H_KV * 256u;
+                    #pragma unroll
+                    for (uint i = 0u; i < 8u; ++i) psum = metal::fma(q_reg[i], float(KHot[bf_base + i]), psum);
+                    const float score = simd_sum(psum) * SCALE;
+                    const float m_new = metal::max(m_win, score);
+                    const float alpha = (l_win > 0.0f) ? metal::exp(m_win - m_new) : 0.0f;
+                    const float p = metal::exp(score - m_new);
+                    l_win = metal::fma(l_win, alpha, p);
+                    m_win = m_new;
+                    #pragma unroll
+                    for (uint i = 0u; i < 8u; ++i) o_win[i] = metal::fma(o_win[i], alpha, p * float(VHot[bf_base + i]));
+                }}
+            }}
+        }}
+    }}
+
+    // Handle causal tail [t_start, t_end) tokens in sg == 0
+    if (sg == 0u) {{
+        for (uint tok_pos = t_start; tok_pos < t_end; ++tok_pos) {{
+            const bool is_sink = (tok_pos < sink_end_tok) && (tok_pos >= pad_off);
+            const bool is_hot  = (!is_sink) && has_hot_rng && (tok_pos >= hot_start_tok) && (tok_pos < hot_end_tok);
+            if (!is_sink && !is_hot) continue;
+            float psum = 0.0f;
+            if (is_sink) {{
+                const size_t bf_base = sink_slot_base + size_t(tok_pos - pad_off) * H_KV * 256u;
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) psum = metal::fma(q_reg[i], float(KSink[bf_base + i]), psum);
+                const float score = simd_sum(psum) * SCALE;
+                const float m_new = metal::max(m_win, score);
+                const float alpha = (l_win > 0.0f) ? metal::exp(m_win - m_new) : 0.0f;
+                const float p = metal::exp(score - m_new);
+                l_win = metal::fma(l_win, alpha, p);
+                m_win = m_new;
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) o_win[i] = metal::fma(o_win[i], alpha, p * float(VSink[bf_base + i]));
+            }} else {{
+                const uint h_col = hot_pow2 ? (tok_pos & hot_mask) : (tok_pos % N_HOT_CAP);
+                const size_t bf_base = hot_slot_base + size_t(h_col) * H_KV * 256u;
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) psum = metal::fma(q_reg[i], float(KHot[bf_base + i]), psum);
+                const float score = simd_sum(psum) * SCALE;
+                const float m_new = metal::max(m_win, score);
+                const float alpha = (l_win > 0.0f) ? metal::exp(m_win - m_new) : 0.0f;
+                const float p = metal::exp(score - m_new);
+                l_win = metal::fma(l_win, alpha, p);
+                m_win = m_new;
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) o_win[i] = metal::fma(o_win[i], alpha, p * float(VHot[bf_base + i]));
+            }}
+        }}
+    }}
+
+    threadgroup float sh_m[4];
+    threadgroup float sh_l[4];
+    threadgroup float sh_o[4 * 256];
+    if (lane == 0u) {{
+        sh_m[sg] = m_win;
+        sh_l[sg] = l_win;
+    }}
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) sh_o[sg * 256u + d0 + i] = o_win[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {{
+        const uint s_base = bh * NUM_SPLITS;
+        float m_all = -1e30f;
+        #pragma unroll
+        for (uint g = 0u; g < 4u; ++g) {{
+            if (sh_l[g] > 0.0f) m_all = metal::max(m_all, sh_m[g]);
+        }}
+        #pragma unroll
+        for (uint s = 0u; s < NUM_SPLITS; ++s) {{
+            if (l_part[s_base + s] > 0.0f) m_all = metal::max(m_all, m_part[s_base + s]);
+        }}
+        float l_all = 0.0f;
+        float w_g[4];
+        #pragma unroll
+        for (uint g = 0u; g < 4u; ++g) {{
+            float wg = (sh_l[g] > 0.0f) ? metal::exp(sh_m[g] - m_all) : 0.0f;
+            w_g[g] = wg;
+            l_all += sh_l[g] * wg;
+        }}
+        float w_sp[NUM_SPLITS];
+        #pragma unroll
+        for (uint s = 0u; s < NUM_SPLITS; ++s) {{
+            float l_s = l_part[s_base + s];
+            float w_s = (l_s > 0.0f) ? metal::exp(m_part[s_base + s] - m_all) : 0.0f;
+            w_sp[s] = w_s;
+            l_all += l_s * w_s;
+        }}
+        const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+        const size_t out_base = size_t(bh) * 256u + d0;
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {{
+            float acc = 0.0f;
+            #pragma unroll
+            for (uint g = 0u; g < 4u; ++g) {{
+                acc = metal::fma(sh_o[g * 256u + d0 + i], w_g[g], acc);
+            }}
+            #pragma unroll
+            for (uint s = 0u; s < NUM_SPLITS; ++s) {{
+                acc = metal::fma(o_part[size_t(s_base + s) * 256u + d0 + i], w_sp[s], acc);
+            }}
+            out[out_base + i] = bfloat16_t(acc * inv_l);
+        }}
+        {lse_store}
+    }}
+    """
+    lse_tag = "_lse" if return_lse else ""
+    return mx.fast.metal_kernel(
+        name=f"fast_shared_splitk_reduce_qsa_win_gqa{gqa_ratio}_r{ratio}_sp{num_splits}{lse_tag}",
+        input_names=[
+            "o_part", "m_part", "l_part",
+            "Q", "KSink", "VSink", "KHot", "VHot",
+            "blocks", "slot_ids", "pad_offs", "tail_starts", "key_lens",
+            "sink_lens", "hot_starts", "hot_ends",
+        ],
+        output_names=out_names,
         source=source,
     )
 
@@ -1401,8 +1655,17 @@ def sparse_gather_sdpa_4d_th_qsa_blocks_batched_metal(
     ratio: int = 4,
     num_splits: int = 8,
     use_quarot: bool = False,
-) -> mx.array:
-    """Batched (`B_active >= 1`) & quantized (`BF16`/`Q8 g64`/`Q4-QuaRot g64`) 4D zero-copy QSA gather (`fs-gsl7`)."""
+    k_sink_bf16: mx.array | None = None,
+    v_sink_bf16: mx.array | None = None,
+    k_hot_bf16: mx.array | None = None,
+    v_hot_bf16: mx.array | None = None,
+    sink_lens: mx.array | None = None,
+    hot_starts: mx.array | None = None,
+    hot_ends: mx.array | None = None,
+    return_lse: bool = False,
+    q_already_rotated: bool = False,
+) -> mx.array | tuple[mx.array, mx.array]:
+    """Batched (`B_active >= 1`) & quantized (`BF16`/`Q8 g64`/`Q4-QuaRot g64`) 4D zero-copy QSA gather (`fs-gsl7`, `fs-8pru`)."""
     b_act, h_q = int(q_b_hq_256.shape[0]), int(q_b_hq_256.shape[1])
     is_quant = isinstance(k_bank, (tuple, list))
     if bits is None:
@@ -1414,7 +1677,16 @@ def sparse_gather_sdpa_4d_th_qsa_blocks_batched_metal(
     else:
         eff_bits = bits
 
-    if use_quarot:
+    use_win = bool(
+        is_quant
+        and eff_bits in (4, 8)
+        and (
+            (k_sink_bf16 is not None and v_sink_bf16 is not None and sink_lens is not None)
+            or (k_hot_bf16 is not None and v_hot_bf16 is not None and hot_starts is not None and hot_ends is not None)
+        )
+    )
+
+    if use_quarot and not q_already_rotated:
         from .kv_quant import get_hadamard_bank  # noqa: PLC0415
 
         q_in = get_hadamard_bank(256).transform(q_b_hq_256, inverse=False)
@@ -1424,7 +1696,11 @@ def sparse_gather_sdpa_4d_th_qsa_blocks_batched_metal(
     h_kv = int(k_bank[0].shape[2]) if is_quant else int(k_bank.shape[2])  # type: ignore[index,union-attr]
     gqa = h_q // h_kv
     kern = _build_sparse_gather_sdpa_4d_th_qsa_blocks_batched_kernel(
-        gqa, ratio=int(ratio), num_splits=int(num_splits), bits=eff_bits
+        gqa,
+        ratio=int(ratio),
+        num_splits=int(num_splits),
+        bits=eff_bits,
+        has_bf16_window=use_win,
     )
     blks_i32 = mx.contiguous(blocks_b_nb.astype(mx.int32))
     s_u32 = slot_ids.astype(mx.uint32)
@@ -1442,6 +1718,35 @@ def sparse_gather_sdpa_4d_th_qsa_blocks_batched_metal(
             v_bank[0], v_bank[1], v_bank[2],
             blks_i32, s_u32, p_u32, ts_u32, kl_u32,
         ]
+        if use_win:
+            has_sk = k_sink_bf16 is not None and v_sink_bf16 is not None and int(k_sink_bf16.shape[1]) > 0
+            has_ht = k_hot_bf16 is not None and v_hot_bf16 is not None and int(k_hot_bf16.shape[1]) > 0
+            dummy_w = None if (has_sk and has_ht) else mx.zeros((1, 1, h_kv, 256), dtype=q_c.dtype)
+            need_zero_b = not (has_sk and sink_lens is not None and has_ht and hot_starts is not None and hot_ends is not None)
+            zero_b = mx.zeros((b_act,), dtype=mx.uint32) if need_zero_b else None
+            ks_w = k_sink_bf16 if has_sk else dummy_w
+            vs_w = v_sink_bf16 if has_sk else dummy_w
+            kh_w = k_hot_bf16 if has_ht else dummy_w
+            vh_w = v_hot_bf16 if has_ht else dummy_w
+            sl_u32 = (
+                (sink_lens if sink_lens.dtype == mx.uint32 else sink_lens.astype(mx.uint32))
+                if (has_sk and sink_lens is not None)
+                else zero_b
+            )
+            hs_u32 = (
+                (hot_starts if hot_starts.dtype == mx.uint32 else hot_starts.astype(mx.uint32))
+                if (has_ht and hot_starts is not None)
+                else zero_b
+            )
+            he_u32 = (
+                (hot_ends if hot_ends.dtype == mx.uint32 else hot_ends.astype(mx.uint32))
+                if (has_ht and hot_ends is not None)
+                else zero_b
+            )
+            assert ks_w is not None and vs_w is not None and kh_w is not None and vh_w is not None
+            assert sl_u32 is not None and hs_u32 is not None and he_u32 is not None
+            # Stage 1 ONLY takes (sl_u32, hs_u32, he_u32) to skip window tokens with zero BF16 register spill!
+            inputs.extend([sl_u32, hs_u32, he_u32])
     bh = b_act * h_q
     o_part, m_part, l_part = kern(  # guard: allow-fp32
         inputs=inputs,
@@ -1450,7 +1755,46 @@ def sparse_gather_sdpa_4d_th_qsa_blocks_batched_metal(
         grid=(32, 8 * num_splits, bh),
         threadgroup=(32, 8, 1),
     )
-    out = splitk_reduce_metal(o_part, m_part, l_part, head_dim=256, num_splits=num_splits).reshape(b_act, h_q, 256)
+    if use_win:
+        red_kern = _build_splitk_reduce_qsa_bf16_win_kernel(
+            gqa,
+            ratio=int(ratio),
+            num_splits=int(num_splits),
+            return_lse=return_lse,
+        )
+        red_out_shapes = [(bh, 256), (bh,)] if return_lse else [(bh, 256)]
+        red_out_dtypes = [mx.bfloat16, mx.float32] if return_lse else [mx.bfloat16]  # guard: allow-fp32
+        red_res = red_kern(
+            inputs=[
+                o_part, m_part, l_part,
+                q_c, ks_w, vs_w, kh_w, vh_w,
+                blks_i32, s_u32, p_u32, ts_u32, kl_u32,
+                sl_u32, hs_u32, he_u32,
+            ],
+            output_shapes=red_out_shapes,
+            output_dtypes=red_out_dtypes,
+            grid=(32, 4, bh),
+            threadgroup=(32, 4, 1),
+        )
+        out = red_res[0].reshape(b_act, h_q, 256)
+        if return_lse:
+            lse_log2 = red_res[1].reshape(b_act, h_q, 1, 1)
+            return out, lse_log2
+    else:
+        out = splitk_reduce_metal(o_part, m_part, l_part, head_dim=256, num_splits=num_splits).reshape(b_act, h_q, 256)
+        if return_lse:
+            neg_big = mx.array(-1e30, dtype=mx.float32)  # guard: allow-fp32
+            m_valid = mx.where(l_part > 0.0, m_part, neg_big)
+            m_all = mx.max(m_valid, axis=-1, keepdims=True)
+            w = mx.where(l_part > 0.0, mx.exp(m_part - m_all), mx.array(0.0, dtype=mx.float32))  # guard: allow-fp32
+            l_all = mx.sum(l_part * w, axis=-1, keepdims=True)
+            eps_f = mx.array(1e-38, dtype=mx.float32)  # guard: allow-fp32
+            lse_log2 = mx.where(
+                l_all > 0.0,
+                (m_all + mx.log(mx.maximum(l_all, eps_f))) * 1.4426950408889634,
+                mx.array(-1e38, dtype=mx.float32),  # guard: allow-fp32
+            ).reshape(b_act, h_q, 1, 1)
+            return out, lse_log2
     if use_quarot:
         from .kv_quant import get_hadamard_bank  # noqa: PLC0415
 

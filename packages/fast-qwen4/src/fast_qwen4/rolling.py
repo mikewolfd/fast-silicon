@@ -446,9 +446,10 @@ class FastQwen4RollingEngine:
                 layer_cache.restore_slot(slot_id, gdn_snaps[i])
             else:
                 assert isinstance(layer_cache, BatchQSAKVCache)
-                layer_cache.restore_slot(
-                    slot_id, qsa_snaps[i], indexer=layer.self_attn.indexer
-                )
+                if layer_cache._shared_prefix is not qsa_snaps[i]:
+                    layer_cache.restore_slot(
+                        slot_id, qsa_snaps[i], indexer=layer.self_attn.indexer
+                    )
         for i, ple_state in cache.ple_states.items():
             ple_state.restore(ple_snaps[i], slot_ids=(slot_id,))
         return _detach_copy(last_streams).reshape(1, -1)
@@ -874,22 +875,68 @@ class FastQwen4RollingEngine:
                 b_slots=eff_b_slots,
                 head_dim=int(getattr(cfg, "head_dim", 256)),
             )
+        shared_qsa_snaps: dict[int, QSASnapshot] | None = None
+        if (
+            eff_b_slots >= 2
+            and self.prefix_tree is not None
+            and n_docs >= 2
+            and all(len(p) >= _PREFIX_CHUNK for p in prompt_ids_list)
+        ):
+            pfx0 = prompt_ids_list[0][:_PREFIX_CHUNK]
+            if all(p[:_PREFIX_CHUNK] == pfx0 for p in prompt_ids_list[1:]):
+                pre_match = self.prefix_tree.match(
+                    prompt_ids_list[0], limit=_PREFIX_CHUNK, needs_snapshot=True
+                )
+                if (
+                    not pre_match.is_empty
+                    and pre_match.reused_tokens == _PREFIX_CHUNK
+                    and pre_match.chunks
+                    and pre_match.snapshot is not None
+                    and isinstance(pre_match.chunks[0], dict)
+                ):
+                    cand_qsa = pre_match.chunks[0]
+                    qsa_ok = True
+                    for li, layer in enumerate(model.layers):
+                        if layer.is_linear:
+                            continue
+                        qs = cand_qsa.get(li)
+                        if (
+                            not isinstance(qs, QSASnapshot)
+                            or qs.kv_mode != eff_kv_mode
+                            or (_PREFIX_CHUNK % int(qs.compress_ratio) != 0)
+                            or int(qs.pooled_keys.shape[1]) != (_PREFIX_CHUNK // int(qs.compress_ratio))
+                        ):
+                            qsa_ok = False
+                            break
+                    if qsa_ok:
+                        shared_qsa_snaps = cand_qsa
+
+        alloc_cap = (
+            max(1, pass_capacity - _PREFIX_CHUNK)
+            if shared_qsa_snaps is not None
+            else pass_capacity
+        )
         if eff_idx_mode == "bf16":
             cache = model.make_rolling_cache(
-                pass_capacity,
+                alloc_cap,
                 eff_b_slots,
                 gdn_state_mode=self.gdn_state_mode,
                 kv_mode=eff_kv_mode,
             )
         else:
             cache = model.make_rolling_cache(
-                pass_capacity,
+                alloc_cap,
                 eff_b_slots,
                 gdn_state_mode=self.gdn_state_mode,
                 kv_mode=eff_kv_mode,
                 indexer_mode=eff_idx_mode,
                 indexer_jensen_beta=getattr(self.engine, "indexer_jensen_beta", None),
             )
+        if shared_qsa_snaps is not None:
+            for li, (layer, layer_cache) in enumerate(zip(model.layers, cache.layers)):
+                if not layer.is_linear:
+                    assert isinstance(layer_cache, BatchQSAKVCache)
+                    layer_cache.attach_shared_prefix(shared_qsa_snaps[li])
         base_order = compute_rolling_doc_order(
             prompt_ids_list, b_slots=eff_b_slots, sort_by_length=True
         )

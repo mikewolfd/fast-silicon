@@ -58,13 +58,11 @@ def scatter_kv_and_rewind(
                 continue
             qc = entry._qcache
             if qc is not None:
-                for attr in ("k_w", "k_s", "k_b", "v_w", "v_s", "v_b"):
-                    arr = getattr(qc, attr, None)
-                    if arr is not None:
-                        h_3d = mx.arange(int(arr.shape[1]), dtype=mx.int32)[None, :, None]
-                        chunk = mx.contiguous(arr[:, :, kv_prev : kv_prev + l_q, :])
-                        arr[b_3d, h_3d, t_3d] = chunk
-                        to_eval.append(arr)
+                to_eval.extend(
+                    qc.scatter_decode_and_rewind(slot_kv_len, n_acc, kv_prev, l_q, cur_b)
+                )
+                if entry._sketch is not None and new_max_kv < entry._sketch.offset:
+                    entry._sketch.rewind_to(new_max_kv)
             else:
                 assert entry.keys is not None and entry.values is not None
                 h_3d = mx.arange(int(entry.keys.shape[1]), dtype=mx.int32)[None, :, None]
@@ -73,7 +71,7 @@ def scatter_kv_and_rewind(
                 entry.keys[b_3d, h_3d, t_3d] = k_chunk
                 entry.values[b_3d, h_3d, t_3d] = v_chunk
                 to_eval.extend([entry.keys, entry.values])
-            entry.rewind_to(new_max_kv)
+                entry.rewind_to(new_max_kv)
         if to_eval:
             mx.eval(*to_eval)  # guard: allow-eval
     else:
@@ -272,19 +270,16 @@ def scatter_single_item_cache_into_slot(
                     to_eval.append(ac._rec_state)
         elif isinstance(ac, GrowingKVCache) and isinstance(ic, GrowingKVCache):
             if ac._qcache is not None and ic._qcache is not None:
-                iq = ic._qcache
-                if iq.k_w is not None and iq.k_s is not None and new_len > 0:
-                    _, h_kv, _, pack_d = iq.k_w.shape
-                    d_head = (int(pack_d) * 32) // int(iq.bits)
-                    needed_cap = max(new_max_kv, kv_step)
-                    ac._qcache._ensure_capacity(b_slots, int(h_kv), int(needed_cap), d_head, iq.k_s.dtype)
-                    for attr in ("k_w", "k_s", "k_b", "v_w", "v_s", "v_b"):
-                        a_arr = getattr(ac._qcache, attr, None)
-                        i_arr = getattr(iq, attr, None)
-                        if a_arr is not None and i_arr is not None:
-                            a_arr[slot_r : slot_r + 1, :, :new_len, :] = i_arr[:, :, :new_len, :]
-                            to_eval.append(a_arr)
-                ac._qcache.offset = int(new_max_kv)
+                to_eval.extend(
+                    ac._qcache.scatter_slot_from(
+                        ic._qcache,
+                        slot_r=slot_r,
+                        b_slots=b_slots,
+                        new_len=new_len,
+                        new_max_kv=new_max_kv,
+                        min_cap=kv_step,
+                    )
+                )
             elif ac._qcache is None and ic._qcache is None:
                 if ic.keys is not None and ic.values is not None and new_len > 0:
                     _, h_kv, _, d = ic.keys.shape
