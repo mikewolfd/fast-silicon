@@ -123,6 +123,16 @@ TRACK_ALIASES: dict[str, str] = {
 }
 VALID_ISOLATION_MODES: tuple[str, ...] = ("auto", "single", "isolated")
 VALID_TRIAGE_ORDERS: tuple[str, ...] = ("exchangeable", "disagreement")
+VALID_DEV_DEPTHS: tuple[str, ...] = ("fast", "full")
+
+LAYER_A_FAST_DOMAIN_QUOTAS: dict[str, int] = {
+    "prose": 4,
+    "code": 4,
+    "math": 3,
+    "json_mid_array": 4,
+    "long_needle_8k": 1,
+}
+LAYER_A_FAST_NEEDLE_TOKENS: int = 2048
 
 # Canonical (rel_src_dir, module_name, class_name, default_init_kwargs) for all 9 native packages.
 LIVE_ENGINE_REGISTRY: dict[str, tuple[str, str, str, dict[str, Any]]] = {
@@ -229,6 +239,75 @@ def normalize_kl_track(track: str) -> str:
             f"Unsupported KL track {track!r}; expected one of {tuple(sorted(TRACK_ALIASES.keys()))}"
         )
     return TRACK_ALIASES[raw]
+
+
+def normalize_dev_depth(dev_depth: str) -> str:
+    """Normalize `--dev-depth` (`'fast'` default `<60s` inner-loop vs `'full'` extended)."""
+    raw = str(dev_depth).strip().lower()
+    if raw not in VALID_DEV_DEPTHS:
+        raise ValueError(
+            f"Unsupported dev_depth {dev_depth!r}; expected one of {VALID_DEV_DEPTHS}"
+        )
+    return raw
+
+
+def select_layer_a_tasa_prefixes(
+    lock_doc: Mapping[str, Any],
+    *,
+    dev_depth: str = "fast",
+) -> list[dict[str, Any]]:
+    """Select Layer-A TASA prefix entries for `dev_depth` (`fast`: 16 compact w/ 1x 2K needle; `full`: all 24)."""
+    depth = normalize_dev_depth(dev_depth)
+    raw_entries = [dict(e) for e in (lock_doc.get("tasa_prefixes") or ()) if isinstance(e, Mapping)]
+    if depth == "full":
+        return raw_entries
+
+    selected: list[dict[str, Any]] = []
+    used_indices: set[int] = set()
+    for domain, quota in LAYER_A_FAST_DOMAIN_QUOTAS.items():
+        taken = 0
+        for idx, entry in enumerate(raw_entries):
+            if taken >= quota:
+                break
+            if str(entry.get("domain", "")) != domain:
+                continue
+            item = dict(entry)
+            if domain == "long_needle_8k":
+                eff_toks = min(LAYER_A_FAST_NEEDLE_TOKENS, int(item.get("target_tokens", LAYER_A_FAST_NEEDLE_TOKENS)))
+                item["target_tokens"] = eff_toks
+                item["id"] = f"{item.get('id', f'tasa_needle_{idx}')}__2k"
+            selected.append(item)
+            used_indices.add(idx)
+            taken += 1
+
+    target_fast_n = sum(LAYER_A_FAST_DOMAIN_QUOTAS.values())
+    if len(selected) < min(target_fast_n, len(raw_entries)):
+        for idx, entry in enumerate(raw_entries):
+            if len(selected) >= target_fast_n:
+                break
+            if idx not in used_indices:
+                selected.append(dict(entry))
+                used_indices.add(idx)
+    return selected
+
+
+def resolve_layer_c_suites(
+    pkg: str,
+    lock_doc: Mapping[str, Any],
+    *,
+    dev_depth: str = "fast",
+) -> list[str]:
+    """Return ordered Layer-C suite names for `pkg` under `dev_depth` (`fast` vs `full`)."""
+    depth = normalize_dev_depth(dev_depth)
+    pkg_cfg = (lock_doc.get("package_canary_map") or {}).get(pkg) or {}
+    primary = [str(s) for s in (pkg_cfg.get("stage1_primary_suites") or ())]
+    extended = [str(s) for s in (pkg_cfg.get("stage2_extended_suites") or ())]
+    fallback = [str(s) for s in (pkg_cfg.get("suites") or ("cat4_liquidai_bfcl",))]
+
+    if depth == "fast":
+        return list(dict.fromkeys(primary)) if primary else list(dict.fromkeys(fallback))
+    combined = [*primary, *extended]
+    return list(dict.fromkeys(combined)) if combined else list(dict.fromkeys(fallback))
 
 
 def load_dev_loop_lock(lock_path: str | Path | None = None) -> tuple[dict[str, Any], str]:
@@ -622,8 +701,16 @@ def evaluate_layer_a_embedding_gate(
     }
 
 
-def _reference_artifact_path(ref_dir: Path, pkg: str, lock_sha: str) -> Path:
+def _reference_artifact_path(
+    ref_dir: Path,
+    pkg: str,
+    lock_sha: str,
+    *,
+    dev_depth: str | None = None,
+) -> Path:
     safe_pkg = "".join(c if c.isalnum() or c in "._-" else "_" for c in pkg)
+    if dev_depth is not None and normalize_dev_depth(dev_depth) == "full":
+        return ref_dir / f"{safe_pkg}__{lock_sha[:12]}_full_layer_a_ref.npz"
     return ref_dir / f"{safe_pkg}__{lock_sha[:12]}_layer_a_ref.npz"
 
 
@@ -635,11 +722,12 @@ def save_layer_a_reference(
     *,
     prompt_ids: Sequence[str],
     metadata: Mapping[str, Any] | None = None,
+    dev_depth: str | None = None,
 ) -> Path:
     """Atomically save Layer-A reference logits or embeddings to `.npz`."""
     dest_dir = Path(ref_dir).expanduser().resolve()
     dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = _reference_artifact_path(dest_dir, pkg, lock_sha)
+    dest = _reference_artifact_path(dest_dir, pkg, lock_sha, dev_depth=dev_depth)
     meta_str = json.dumps(dict(metadata or {}), sort_keys=True, ensure_ascii=True)
     tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.stem}.", suffix=".npz", dir=str(dest_dir))
     os.close(tmp_fd)
@@ -661,9 +749,16 @@ def load_layer_a_reference(
     ref_dir: str | Path,
     pkg: str,
     lock_sha: str,
+    *,
+    dev_depth: str | None = None,
 ) -> tuple[np.ndarray, list[str], dict[str, Any], Path] | None:
     """Load saved Layer-A reference logits or embeddings when available."""
-    dest = _reference_artifact_path(Path(ref_dir).expanduser().resolve(), pkg, lock_sha)
+    dest = _reference_artifact_path(
+        Path(ref_dir).expanduser().resolve(),
+        pkg,
+        lock_sha,
+        dev_depth=dev_depth,
+    )
     if not dest.is_file():
         return None
     with np.load(dest, allow_pickle=False) as data:
@@ -685,8 +780,10 @@ def build_layer_b_matrix(
     host_mem_gb: float,
     long_ctx: int | None = None,
     lock_doc: Mapping[str, Any] | None = None,
+    dev_depth: str = "full",
 ) -> list[BlockLockGeometry]:
-    """Construct the exact 5-shape fixed `BlockLock` matrix for `pkg` and `host_mem_gb`."""
+    """Construct the exact 5-shape fixed `BlockLock` matrix for `pkg`, `host_mem_gb`, and `dev_depth`."""
+    norm_depth = normalize_dev_depth(dev_depth)
     is_heavy = pkg in DEV_LOOP_LARGE_MODEL_PACKAGES
     is_encoder_or_small = pkg in DEV_LOOP_ENCODER_PACKAGES or pkg in DEV_LOOP_DECISION_PACKAGES
     low_ram = float(host_mem_gb) < LARGE_MODEL_ISOLATION_MEM_THRESHOLD_GB
@@ -716,13 +813,19 @@ def build_layer_b_matrix(
     def _kv_blk(sid: str) -> int:
         return int(shapes_by_id.get(sid, {}).get("kv_block_size", 16))
 
+    def _gen_toks(sid: str, full_default: int, fast_default: int) -> int:
+        entry = shapes_by_id.get(sid, {})
+        if norm_depth == "fast":
+            return int(entry.get("fast_gen_tokens", fast_default))
+        return int(entry.get("gen_tokens", full_default))
+
     return [
         BlockLockGeometry(
             shape_id="b1_short_512_64",
             batch_size=1,
             requested_batch_size=1,
             prompt_tokens=512,
-            gen_tokens=64,
+            gen_tokens=_gen_toks("b1_short_512_64", 64, 32),
             shared_prefix_tokens=0,
             long_fraction=0.0,
             long_tokens=512,
@@ -736,7 +839,7 @@ def build_layer_b_matrix(
             batch_size=knee_bs,
             requested_batch_size=knee_bs,
             prompt_tokens=512,
-            gen_tokens=64,
+            gen_tokens=_gen_toks("batch_knee", 64, 32),
             shared_prefix_tokens=0,
             long_fraction=0.0,
             long_tokens=512,
@@ -750,7 +853,7 @@ def build_layer_b_matrix(
             batch_size=shared_eff_bs,
             requested_batch_size=32,
             prompt_tokens=768,
-            gen_tokens=128,
+            gen_tokens=_gen_toks("b32_shared_prefix_nested_json", 128, 32),
             shared_prefix_tokens=512,
             long_fraction=0.0,
             long_tokens=768,
@@ -764,7 +867,7 @@ def build_layer_b_matrix(
             batch_size=min(20, 10 if (is_heavy and low_ram) else 20),
             requested_batch_size=20,
             prompt_tokens=435,
-            gen_tokens=64,
+            gen_tokens=_gen_toks("ragged_skew_10pct_2k_90pct_256", 64, 32),
             shared_prefix_tokens=0,
             long_fraction=0.10,
             long_tokens=2048,
@@ -778,7 +881,7 @@ def build_layer_b_matrix(
             batch_size=1,
             requested_batch_size=1,
             prompt_tokens=eff_long_ctx,
-            gen_tokens=64,
+            gen_tokens=_gen_toks("b1_long_context_8k_16k", 64, 16),
             shared_prefix_tokens=0,
             long_fraction=0.0,
             long_tokens=eff_long_ctx,
@@ -1517,6 +1620,7 @@ def _synthetic_dry_run_package(
     track: str,
     isolation_mode: str,
     triage_order: str,
+    dev_depth: str = "fast",
     host_info: Mapping[str, Any],
     lock_doc: Mapping[str, Any],
     lock_sha: str,
@@ -1529,6 +1633,7 @@ def _synthetic_dry_run_package(
 ) -> dict[str, Any]:
     """Execute full CPU-only `--dry-run` validation for one package (zero MLX, zero downloads)."""
     t0 = time.perf_counter()
+    norm_depth = normalize_dev_depth(dev_depth)
     host_mem_gb = float(host_info["mem_gb"])
     budget_sec = resolve_budget_sec(isolation_mode)
     pkg_cfg = (lock_doc.get("package_canary_map") or {}).get(pkg) or {}
@@ -1536,7 +1641,7 @@ def _synthetic_dry_run_package(
     layer_reports: dict[str, Any] = {}
 
     if "A" in layers:
-        tasa_entries = list(lock_doc.get("tasa_prefixes") or [])
+        tasa_entries = select_layer_a_tasa_prefixes(lock_doc, dev_depth=norm_depth)
         expanded_preview = [
             {
                 "id": str(e.get("id", f"tasa_{i}")),
@@ -1559,6 +1664,7 @@ def _synthetic_dry_run_package(
                 lock_doc=lock_doc,
             )
             res_a["dry_run"] = True
+            res_a["dev_depth"] = norm_depth
             res_a["tasa_prefix_count"] = len(tasa_entries)
             res_a["tasa_domains"] = sorted({str(e.get("domain", "")) for e in tasa_entries})
             res_a["tasa_preview"] = expanded_preview[:4]
@@ -1568,11 +1674,19 @@ def _synthetic_dry_run_package(
             cand_v = (ref_v + rng.normal(0.0, 1e-4, size=ref_v.shape)).astype(np.float32)
             res_a = evaluate_layer_a_embedding_gate(ref_v, cand_v, track=track, lock_doc=lock_doc)
             res_a["dry_run"] = True
+            res_a["dev_depth"] = norm_depth
             res_a["tasa_prefix_count"] = len(tasa_entries)
+            res_a["tasa_domains"] = sorted({str(e.get("domain", "")) for e in tasa_entries})
             layer_reports["A"] = res_a
 
     if "B" in layers:
-        shapes = build_layer_b_matrix(pkg, host_mem_gb=host_mem_gb, long_ctx=long_ctx, lock_doc=lock_doc)
+        shapes = build_layer_b_matrix(
+            pkg,
+            host_mem_gb=host_mem_gb,
+            long_ctx=long_ctx,
+            lock_doc=lock_doc,
+            dev_depth=norm_depth,
+        )
         dram_gbs = float(host_info.get("empirical_dram_gbs", 200.0))
         approx_weight_gb = float(pkg_cfg.get("approx_active_weight_gb", 2.0))
         shape_rows: list[dict[str, Any]] = []
@@ -1603,6 +1717,7 @@ def _synthetic_dry_run_package(
             )
         layer_reports["B"] = {
             "layer": "B",
+            "dev_depth": norm_depth,
             "verdict": "PASS" if all(r["memory_gate"]["verdict"] == "PASS" for r in shape_rows) else "KILL",
             "n_shapes": len(shape_rows),
             "shapes": shape_rows,
@@ -1620,7 +1735,7 @@ def _synthetic_dry_run_package(
             committed_baselines_dir=committed_baselines_dir,
         )
         benchmarks_cfg = lock_doc.get("benchmarks") or {}
-        suite_names = list(pkg_cfg.get("suites") or ["cat4_liquidai_bfcl"])
+        suite_names = resolve_layer_c_suites(pkg, lock_doc, dev_depth=norm_depth)
         rng = np.random.default_rng(seed + 17)
         synth_suites: dict[str, dict[str, Any]] = {}
         for sname in suite_names:
@@ -1649,6 +1764,7 @@ def _synthetic_dry_run_package(
             seed=seed,
         )
         res_c["dry_run"] = True
+        res_c["dev_depth"] = norm_depth
         res_c["stock_baseline_status"] = "cache_hit" if stock_hit is not None else "cache_miss"
         if stock_hit is not None:
             res_c["stock_cache_source"] = stock_hit.get("cache_source")
@@ -1670,6 +1786,7 @@ def _synthetic_dry_run_package(
         "package": pkg,
         "modality": modality,
         "dry_run": True,
+        "dev_depth": norm_depth,
         "isolation_mode": isolation_mode,
         "budget_sec": budget_sec,
         "wall_sec": wall_sec,
@@ -1693,10 +1810,13 @@ def _run_layer_a_live(
     lock_sha: str,
     ref_dir: Path,
     capture_ref: bool,
+    dev_depth: str = "fast",
 ) -> dict[str, Any]:
     """Run live Layer-A `first_token_logits` (LLM) or embedding/decision/OCR parity probe."""
     t0 = time.perf_counter()
-    tasa_entries = list(lock_doc.get("tasa_prefixes") or [])
+    norm_depth = normalize_dev_depth(dev_depth)
+    tasa_entries = select_layer_a_tasa_prefixes(lock_doc, dev_depth=norm_depth)
+    tasa_domains = sorted({str(e.get("domain", "")) for e in tasa_entries})
     shared_sys = str(lock_doc.get("tasa_shared_system_prompt") or "") or None
     prompt_ids = [str(e.get("id", f"tasa_{i}")) for i, e in enumerate(tasa_entries)]
     prompts = [expand_tasa_prefix(e)[1] for e in tasa_entries]
@@ -1711,18 +1831,22 @@ def _run_layer_a_live(
                 lock_sha,
                 cand_logits,
                 prompt_ids=prompt_ids,
-                metadata={"pkg": pkg, "mode": "first_token_logits", "track": track},
+                metadata={"pkg": pkg, "mode": "first_token_logits", "track": track, "dev_depth": norm_depth},
+                dev_depth=norm_depth,
             )
             return {
                 "layer": "A",
                 "mode": "first_token_logits_kl",
+                "dev_depth": norm_depth,
+                "tasa_prefix_count": len(tasa_entries),
+                "tasa_domains": tasa_domains,
                 "verdict": "CAPTURED_REF",
                 "captured_reference": True,
                 "ref_path": str(ref_path),
                 "shape": list(cand_logits.shape),
                 "wall_sec": round(time.perf_counter() - t0, 4),
             }
-        loaded = load_layer_a_reference(ref_dir, pkg, lock_sha)
+        loaded = load_layer_a_reference(ref_dir, pkg, lock_sha, dev_depth=norm_depth)
         if loaded is None:
             ref_path = save_layer_a_reference(
                 ref_dir,
@@ -1730,11 +1854,15 @@ def _run_layer_a_live(
                 lock_sha,
                 cand_logits,
                 prompt_ids=prompt_ids,
-                metadata={"pkg": pkg, "mode": "first_token_logits", "track": track},
+                metadata={"pkg": pkg, "mode": "first_token_logits", "track": track, "dev_depth": norm_depth},
+                dev_depth=norm_depth,
             )
             return {
                 "layer": "A",
                 "mode": "first_token_logits_kl",
+                "dev_depth": norm_depth,
+                "tasa_prefix_count": len(tasa_entries),
+                "tasa_domains": tasa_domains,
                 "verdict": "CAPTURED_REF",
                 "captured_reference": True,
                 "ref_path": str(ref_path),
@@ -1755,6 +1883,9 @@ def _run_layer_a_live(
             token_seqs=token_seqs,
             lock_doc=lock_doc,
         )
+        res["dev_depth"] = norm_depth
+        res["tasa_prefix_count"] = len(tasa_entries)
+        res["tasa_domains"] = tasa_domains
         res["ref_path"] = str(ref_path)
         res["wall_sec"] = round(time.perf_counter() - t0, 4)
         return res
@@ -1783,18 +1914,22 @@ def _run_layer_a_live(
             lock_sha,
             cand_vecs,
             prompt_ids=eff_ids,
-            metadata={"pkg": pkg, "mode": mode_name, "track": track},
+            metadata={"pkg": pkg, "mode": mode_name, "track": track, "dev_depth": norm_depth},
+            dev_depth=norm_depth,
         )
         return {
             "layer": "A",
             "mode": mode_name,
+            "dev_depth": norm_depth,
+            "tasa_prefix_count": len(tasa_entries),
+            "tasa_domains": tasa_domains,
             "verdict": "CAPTURED_REF",
             "captured_reference": True,
             "ref_path": str(ref_path),
             "shape": list(cand_vecs.shape),
             "wall_sec": round(time.perf_counter() - t0, 4),
         }
-    loaded = load_layer_a_reference(ref_dir, pkg, lock_sha)
+    loaded = load_layer_a_reference(ref_dir, pkg, lock_sha, dev_depth=norm_depth)
     if loaded is None:
         ref_path = save_layer_a_reference(
             ref_dir,
@@ -1802,11 +1937,15 @@ def _run_layer_a_live(
             lock_sha,
             cand_vecs,
             prompt_ids=eff_ids,
-            metadata={"pkg": pkg, "mode": mode_name, "track": track},
+            metadata={"pkg": pkg, "mode": mode_name, "track": track, "dev_depth": norm_depth},
+            dev_depth=norm_depth,
         )
         return {
             "layer": "A",
             "mode": mode_name,
+            "dev_depth": norm_depth,
+            "tasa_prefix_count": len(tasa_entries),
+            "tasa_domains": tasa_domains,
             "verdict": "CAPTURED_REF",
             "captured_reference": True,
             "ref_path": str(ref_path),
@@ -1822,6 +1961,9 @@ def _run_layer_a_live(
         )
     res = evaluate_layer_a_embedding_gate(ref_vecs, cand_vecs, track=track, lock_doc=lock_doc)
     res["mode"] = mode_name
+    res["dev_depth"] = norm_depth
+    res["tasa_prefix_count"] = len(tasa_entries)
+    res["tasa_domains"] = tasa_domains
     res["ref_path"] = str(ref_path)
     res["wall_sec"] = round(time.perf_counter() - t0, 4)
     return res
@@ -1868,14 +2010,22 @@ def _run_layer_b_live(
     host_info: Mapping[str, Any],
     lock_doc: Mapping[str, Any],
     long_ctx: int | None,
+    dev_depth: str = "fast",
 ) -> dict[str, Any]:
     """Run live Layer-B 5-shape fixed BlockLock timing matrix with anti-DCE & swap=0 gate."""
     t_all = time.perf_counter()
+    norm_depth = normalize_dev_depth(dev_depth)
     host_mem_gb = float(host_info["mem_gb"])
     dram_gbs = float(host_info.get("empirical_dram_gbs", 200.0))
     pkg_cfg = (lock_doc.get("package_canary_map") or {}).get(pkg) or {}
     approx_weight_gb = float(pkg_cfg.get("approx_active_weight_gb", 2.5))
-    shapes = build_layer_b_matrix(pkg, host_mem_gb=host_mem_gb, long_ctx=long_ctx, lock_doc=lock_doc)
+    shapes = build_layer_b_matrix(
+        pkg,
+        host_mem_gb=host_mem_gb,
+        long_ctx=long_ctx,
+        lock_doc=lock_doc,
+        dev_depth=norm_depth,
+    )
     nested_schema = _pinned_nested_json_schema(lock_doc)
     probe = FourBucketMemoryProbe(evict_baseline=False)
 
@@ -1994,6 +2144,7 @@ def _run_layer_b_live(
     verdict = "PASS" if all(r["memory_gate"]["verdict"] == "PASS" for r in shape_rows) else "KILL"
     return {
         "layer": "B",
+        "dev_depth": norm_depth,
         "verdict": verdict,
         "n_shapes": len(shape_rows),
         "shapes": shape_rows,
@@ -2005,6 +2156,13 @@ def _run_layer_b_live(
 # ---------------------------------------------------------------------------
 # Layer C Live Dataset Evaluation Helpers (All 9 Packages)
 # ---------------------------------------------------------------------------
+
+
+def _format_math_prompt(item: Mapping[str, Any]) -> str:
+    return (
+        "Solve the following math problem step by step and put your final answer inside \\boxed{}.\n\n"
+        f"{item.get('problem', item.get('prompt', ''))}"
+    )
 
 
 def _format_liquidai_prompt_text(item: Mapping[str, Any]) -> str:
@@ -2040,6 +2198,8 @@ def _llm_generate_texts(
     schemas: Sequence[dict[str, Any] | None] | None = None,
     max_tokens: int = 384,
     batch_size: int = 32,
+    reasoning_effort: str | None = None,
+    reasoning_budget: int | None = None,
 ) -> tuple[list[str], list[str], list[list[int]]]:
     """Run batch-saturated LLM generation across any of the 4 LLM engines."""
     texts: list[str] = []
@@ -2047,10 +2207,14 @@ def _llm_generate_texts(
     token_ids_list: list[list[int]] = []
     eff_bs = max(1, int(batch_size))
     extra_effort: dict[str, Any] = {}
-    if pkg == "fast-gpt-oss":
+    if reasoning_effort is not None:
+        extra_effort["reasoning_effort"] = reasoning_effort
+    elif pkg == "fast-gpt-oss":
         extra_effort["reasoning_effort"] = "skip"
     elif pkg == "fast-qwen4":
         extra_effort["reasoning_effort"] = "off"
+    if reasoning_budget is not None:
+        extra_effort["reasoning_budget"] = int(reasoning_budget)
 
     if schemas is not None and len(schemas) == len(prompts):
         # Per-item JSON schemas: use generate_batch if it accepts per-doc schemas, else generate per item.
@@ -2181,7 +2345,7 @@ def _default_layer_c_suite_loader(
     if suite_name in ("legalbench_rag_isolated", "legalbench_rag_coarse2k"):
         pack = hl.load_legalbench_rag(tier="tier1", max_queries=stage1_n, local_files_only=local_files_only)
         return {"kind": "legalbench", "pack": pack, "coarse_2k": suite_name.endswith("coarse2k")}
-    if suite_name == "longembed":
+    if suite_name in ("longembed", "longembed_passkey"):
         per_len_packs: dict[int, dict[str, Any]] = {}
         ctx_lengths = (2048, 4096, 8192, 16384)
         per_len_q = max(4, stage1_n // len(ctx_lengths))
@@ -2348,7 +2512,15 @@ def _score_live_suite_on_engine(
             for it in items
         ]
         prompts = [str(it.get("prompt", "")) for it in items]
-        txts, frs, tids = _llm_generate_texts(pkg, engine, prompts, max_tokens=512, batch_size=llm_bs)
+        txts, frs, tids = _llm_generate_texts(
+            pkg,
+            engine,
+            prompts,
+            max_tokens=512,
+            batch_size=llm_bs,
+            reasoning_effort="low",
+            reasoning_budget=192,
+        )
         ev = oe_chat.evaluate_instruction_following(items, txts, finish_reasons=frs, token_ids_list=tids)
         scores = [float(v) * float(s) for v, s in zip(ev["per_item_valid"], ev["per_item_scores"])]
         return {
@@ -2362,8 +2534,15 @@ def _score_live_suite_on_engine(
         items = list(loaded_data["items"])
         item_ids = [str(it.get("id", f"math_{i}")) for i, it in enumerate(items)]
         strata = [str(it.get("level", "math")) for it in items]
-        prompts = [str(it.get("problem", it.get("prompt", ""))) for it in items]
-        txts, frs, tids = _llm_generate_texts(pkg, engine, prompts, max_tokens=512, batch_size=llm_bs)
+        prompts = [_format_math_prompt(it) for it in items]
+        txts, frs, tids = _llm_generate_texts(
+            pkg,
+            engine,
+            prompts,
+            max_tokens=768,
+            batch_size=llm_bs,
+            reasoning_effort="low",
+        )
         ev = oe_chat.evaluate_math_500(items, txts, finish_reasons=frs, token_ids_list=tids)
         scores = [float(v) * float(s) for v, s in zip(ev["per_item_valid"], ev["per_item_scores"])]
         return {
@@ -2578,13 +2757,14 @@ def _run_layer_c_live(
     local_cache_dir: str | Path | None,
     committed_baselines_dir: str | Path | None,
     dataset_loader: Callable[[str, int], Mapping[str, Any]] | None = None,
+    dev_depth: str = "fast",
 ) -> dict[str, Any]:
     """Run real live Layer-C pinned MINCE canary evaluation & offline stock_cache diffing."""
     t0 = time.perf_counter()
+    norm_depth = normalize_dev_depth(dev_depth)
     host_mem_gb = float(host_info["mem_gb"])
-    pkg_cfg = (lock_doc.get("package_canary_map") or {}).get(pkg) or {}
     benchmarks_cfg = lock_doc.get("benchmarks") or {}
-    suite_names = list(pkg_cfg.get("suites") or ["cat4_liquidai_bfcl"])
+    suite_names = resolve_layer_c_suites(pkg, lock_doc, dev_depth=norm_depth)
 
     stock_hit = lookup_offline_stock_baseline(
         pkg,
@@ -2704,6 +2884,7 @@ def _run_layer_c_live(
 
     if suite_load_errors:
         out["suite_load_errors"] = suite_load_errors
+    out["dev_depth"] = norm_depth
     out["ipt_canary_slot"] = ipt_status
     out["wall_sec"] = round(time.perf_counter() - t0, 4)
 
@@ -2727,6 +2908,7 @@ def _run_isolated_layer_subprocess(
     host_mem_gb: float,
     long_ctx: int | None,
     seed: int,
+    dev_depth: str = "fast",
     stock_cache_key: str | StockCacheKey | None = None,
     refresh_stock_baseline: bool = False,
     public_python: str | Path | None = None,
@@ -2737,6 +2919,7 @@ def _run_isolated_layer_subprocess(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Spawn a fresh isolated child Python worker for one layer (`fast-qwen4`/`fast-gpt-oss` <36 GB)."""
+    norm_depth = normalize_dev_depth(dev_depth)
     with tempfile.NamedTemporaryFile(prefix=f"devloop_{pkg}_{layer}_", suffix=".json", delete=False) as tf:
         out_path = Path(tf.name)
     cmd = [
@@ -2753,6 +2936,8 @@ def _run_isolated_layer_subprocess(
         "single",
         "--triage-order",
         triage_order,
+        "--dev-depth",
+        norm_depth,
         "--lockfile",
         str(lock_path),
         "--ref-dir",
@@ -2864,7 +3049,7 @@ def render_dev_loop_markdown(receipt: Mapping[str, Any]) -> str:
         f"# fast-silicon Tri-Modal Dev-Loop Report ({mode_tag})",
         "",
         f"- **Verdict:** `{receipt.get('verdict')}` ({gating_tag})",
-        f"- **Track:** `{receipt.get('track')}` | **Order:** `{receipt.get('triage_order')}` | **Layers:** `{','.join(receipt.get('layers') or ())}`",
+        f"- **Track:** `{receipt.get('track')}` | **Depth:** `{receipt.get('dev_depth', 'fast')}` | **Order:** `{receipt.get('triage_order')}` | **Layers:** `{','.join(receipt.get('layers') or ())}`",
         f"- **Host:** `{(receipt.get('host') or {}).get('brand', 'unknown')}` (`{(receipt.get('host') or {}).get('mem_gb', '?')} GiB`) | **Total Wall:** `{receipt.get('total_wall_sec')} s`",
         f"- **Lock SHA-256:** `{str(receipt.get('lock_sha256', ''))[:16]}`",
         "",
@@ -2891,6 +3076,7 @@ def run_dev_loop(
     track: str = "kernel_parity",
     isolation: str = "auto",
     triage_order: str = "exchangeable",
+    dev_depth: str = "fast",
     lockfile: str | Path | None = None,
     ref_dir: str | Path | None = None,
     capture_ref: bool = False,
@@ -2916,6 +3102,7 @@ def run_dev_loop(
     pkg_list = _parse_packages(packages)
     layer_tuple = _parse_csv_layers(layers)
     norm_track = normalize_kl_track(track)
+    norm_depth = normalize_dev_depth(dev_depth)
     if str(isolation).strip().lower() not in VALID_ISOLATION_MODES:
         raise ValueError(f"Unsupported isolation {isolation!r}; expected one of {VALID_ISOLATION_MODES}")
     if str(triage_order).strip().lower() not in VALID_TRIAGE_ORDERS:
@@ -2938,6 +3125,7 @@ def run_dev_loop(
                     track=norm_track,
                     isolation_mode=iso_mode,
                     triage_order=triage_order,
+                    dev_depth=norm_depth,
                     host_info=host_info,
                     lock_doc=lock_doc,
                     lock_sha=lock_sha,
@@ -2964,6 +3152,7 @@ def run_dev_loop(
                         lyr,
                         track=norm_track,
                         triage_order=triage_order,
+                        dev_depth=norm_depth,
                         lock_path=eff_lock_path,
                         ref_dir=eff_ref_dir,
                         capture_ref=capture_ref,
@@ -2991,6 +3180,7 @@ def run_dev_loop(
                             lock_sha=lock_sha,
                             ref_dir=eff_ref_dir,
                             capture_ref=capture_ref,
+                            dev_depth=norm_depth,
                         )
                         _clear_mlx_cache()
                     if "B" in layer_tuple:
@@ -3000,6 +3190,7 @@ def run_dev_loop(
                             host_info=host_info,
                             lock_doc=lock_doc,
                             long_ctx=long_ctx,
+                            dev_depth=norm_depth,
                         )
                         _clear_mlx_cache()
                     if "C" in layer_tuple:
@@ -3015,6 +3206,7 @@ def run_dev_loop(
                             local_cache_dir=stock_cache_dir,
                             committed_baselines_dir=committed_baselines_dir,
                             dataset_loader=dataset_loader,
+                            dev_depth=norm_depth,
                         )
                         _clear_mlx_cache()
                 finally:
@@ -3043,6 +3235,7 @@ def run_dev_loop(
                 "package": pkg,
                 "modality": str(pkg_cfg.get("modality", "llm" if pkg in DEV_LOOP_LLM_PACKAGES else "encoder")),
                 "dry_run": False,
+                "dev_depth": norm_depth,
                 "isolation_mode": iso_mode,
                 "budget_sec": budget_sec,
                 "wall_sec": wall_sec,
@@ -3077,6 +3270,7 @@ def run_dev_loop(
         "generated_at_utc": _dt.datetime.now(_dt.timezone.utc).isoformat(),
         "dry_run": bool(dry_run),
         "advisory_gates": bool(advisory_gates),
+        "dev_depth": norm_depth,
         "layers": list(layer_tuple),
         "track": norm_track,
         "isolation_requested": isolation,
@@ -3116,7 +3310,8 @@ def format_terminal_summary(receipt: Mapping[str, Any]) -> str:
     gating_tag = "GATING" if receipt.get("gating") else "TRIAGE-ONLY (non-gating)"
     lines = [
         f"fast-silicon dev-loop [{mode_tag}] verdict={receipt.get('verdict')} "
-        f"track={receipt.get('track')} order={receipt.get('triage_order')} ({gating_tag}) "
+        f"depth={receipt.get('dev_depth', 'fast')} track={receipt.get('track')} "
+        f"order={receipt.get('triage_order')} ({gating_tag}) "
         f"wall={receipt.get('total_wall_sec')}s",
     ]
     for rec in receipt.get("packages") or ():
@@ -3168,6 +3363,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="exchangeable",
         help="Layer-C ordering: exchangeable (gating default) or disagreement (non-gating triage only).",
     )
+    p.add_argument(
+        "--dev-depth",
+        choices=VALID_DEV_DEPTHS,
+        default="fast",
+        help="Dev-loop depth: fast (<60s default inner-loop) or full (24 TASA + full decode + all suites).",
+    )
     p.add_argument("--lockfile", default=None, help="Path to dev_loop_canaries.lock.json.")
     p.add_argument("--ref-dir", default=None, help="Directory for Layer-A reference logits/embeddings.")
     p.add_argument("--capture-ref", action="store_true", help="Capture and persist Layer-A reference artifacts.")
@@ -3217,6 +3418,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         track=args.track,
         isolation=args.isolation,
         triage_order=args.triage_order,
+        dev_depth=args.dev_depth,
         lockfile=args.lockfile,
         ref_dir=args.ref_dir,
         capture_ref=bool(args.capture_ref),
@@ -3256,12 +3458,15 @@ __all__ = [
     "GIB_TO_DECIMAL_GB",
     "KLGateThresholds",
     "LARGE_MODEL_ISOLATION_MEM_THRESHOLD_GB",
+    "LAYER_A_FAST_DOMAIN_QUOTAS",
+    "LAYER_A_FAST_NEEDLE_TOKENS",
     "LAYER_A_TRACK_THRESHOLDS",
     "LIVE_ENGINE_REGISTRY",
     "SUPPORTED_DEV_LOOP_PACKAGES",
     "SUPPORTED_DEV_LOOP_PACKAGE_SET",
     "TARGET_BUDGET_SEC",
     "TRACK_ALIASES",
+    "VALID_DEV_DEPTHS",
     "VALID_ISOLATION_MODES",
     "VALID_LAYERS",
     "VALID_TRACKS",
@@ -3285,15 +3490,18 @@ __all__ = [
     "lookup_offline_stock_baseline",
     "main",
     "measure_peak_memory",
+    "normalize_dev_depth",
     "normalize_kl_track",
     "render_dev_loop_markdown",
     "resolve_budget_sec",
     "resolve_isolation_mode",
     "resolve_kl_thresholds",
     "resolve_layer_b_mem_fraction",
+    "resolve_layer_c_suites",
     "resolve_live_engine_class",
     "run_dev_loop",
     "save_layer_a_reference",
+    "select_layer_a_tasa_prefixes",
 ]
 
 if __name__ == "__main__":

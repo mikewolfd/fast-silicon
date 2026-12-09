@@ -567,6 +567,10 @@ def test_bench_cpu_hybrid_100k_portable_cpp_smoke_and_pareto_svg_cpu(tmp_path: P
         assert row_q1["recall_at_10"] >= 0.85, f"Low Recall@10 for {op}: {row_q1}"
         assert row_q1["gpu_ram_gb"] == 0.0
         assert row_q1["p50_ms_per_q"] > 0.0 and row_q1["qps"] > 0.0
+    ivf_q1 = by_op[("ivfpq4d", "portable_cpp", 1)]
+    assert ivf_q1["rerank_k"] == 120
+    assert ivf_q1["recall_at_10"] >= 0.85
+    assert by_op[("ivfpq4d", "portable_cpp", 8)]["rerank_k"] == 120
     assert by_op[("maxsim_pq4d", "portable_cpp", 1)]["recall_at_10"] >= 0.80
 
     svg_text = svg_out.read_text(encoding="utf-8")
@@ -578,9 +582,11 @@ def test_bench_cpu_hybrid_100k_portable_cpp_smoke_and_pareto_svg_cpu(tmp_path: P
 
 def test_bench_cpu_hybrid_100k_always_closes_ivf_on_error_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     closed = {"count": 0}
+    seen_rerank_k: list[int | None] = []
 
     class _FakeIVF:
-        def search(self, *_a: Any, **_kw: Any) -> Any:
+        def search(self, *_a: Any, **kw: Any) -> Any:
+            seen_rerank_k.append(kw.get("rerank_k"))
             raise RuntimeError("injected search failure")
 
         def close(self) -> None:
@@ -598,6 +604,7 @@ def test_bench_cpu_hybrid_100k_always_closes_ivf_on_error_cpu(monkeypatch: pytes
             cpu_backend="portable_cpp",
         )
     assert closed["count"] == 1
+    assert seen_rerank_k == [120]
 
 
 # ---------------------------------------------------------------------------

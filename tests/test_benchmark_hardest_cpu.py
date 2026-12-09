@@ -1414,7 +1414,12 @@ def test_benchmark_hardest_all_14_profiles_dry_run_cpu(
     assert p_dev["dev_layers"] == ["A", "B"]
     assert p_dev["kl_track"] == "quant"
     assert p_dev["triage_order"] == "disagreement"
+    assert p_dev["dev_depth"] == "fast"
     assert p_dev["refresh_stock_baseline"] is True
+
+    assert bh.main(["--dev-loop", "--packages", "fast-gemma4", "--dev-depth", "full", "--dry-run"]) == 0
+    p_dev_full = json.loads(capsys.readouterr().out)
+    assert p_dev_full["dev_depth"] == "full"
     assert p_dev["use_gpu_queue"] is True
     assert p_dev["needs_gpu"] is True
 
@@ -1595,6 +1600,7 @@ def test_benchmark_hardest_dev_loop_dispatch_and_exit_codes_cpu(
     assert kw["layers"] == ["A", "B"]
     assert kw["track"] == "quant"
     assert kw["triage_order"] == "disagreement"
+    assert kw["dev_depth"] == "fast"
     assert kw["refresh_stock_baseline"] is True
     assert kw["public_python"] == "/env/public-python"
     assert kw["pplx_mlx_path"] == str(pplx_dir)
@@ -1622,6 +1628,8 @@ def test_benchmark_hardest_dev_loop_dispatch_and_exit_codes_cpu(
                 "--dev-loop",
                 "--packages",
                 "fast-qwen4",
+                "--dev-depth",
+                "full",
                 "--public-python",
                 "/cli/public-python",
                 "--json-out",
@@ -1634,6 +1642,7 @@ def test_benchmark_hardest_dev_loop_dispatch_and_exit_codes_cpu(
     )
     _ = capsys.readouterr()
     assert captured_calls[-1]["public_python"] == "/cli/public-python"
+    assert captured_calls[-1]["dev_depth"] == "full"
     assert lock_calls[-1]["use_queue"] is False
     assert lock_calls[-1]["est_sec"] == 120.0
 

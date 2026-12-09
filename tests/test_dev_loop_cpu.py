@@ -1102,7 +1102,7 @@ def test_live_run_dev_loop_with_real_swap_window_info_dict_cpu(
     assert r["verdict"] == "CAPTURED_REF"
     assert r["packages"][0]["swap_delta_mib"] == 0.0
 
-    # Second run validates truthful LCP shared-prefix exclusion telemetry (P2-2).
+    # Second run validates truthful LCP shared-prefix exclusion telemetry (P2-2) under default fast depth (16 prefixes).
     r2 = dl.run_dev_loop(
         packages=["fast-gemma4"],
         layers=["A"],
@@ -1111,9 +1111,32 @@ def test_live_run_dev_loop_with_real_swap_window_info_dict_cpu(
         engine_factory=lambda _pkg: _MockEng(),
     )
     assert r2["verdict"] == "PASS"
+    assert r2["dev_depth"] == "fast"
     excl = r2["packages"][0]["layers"]["A"]["shared_prefix_exclusion"]
     assert excl["lcp_tokens"] == 4
-    assert excl["excluded_shared_prefix_tokens"] == 4 * 24
+    assert excl["excluded_shared_prefix_tokens"] == 4 * 16
+
+    # Full depth uses its own non-colliding ref file and runs all 24 TASA prefixes.
+    r_full_cap = dl.run_dev_loop(
+        packages=["fast-gemma4"],
+        layers=["A"],
+        dev_depth="full",
+        ref_dir=tmp_path / "refs",
+        capture_ref=True,
+        host_mem_gb=24.0,
+        engine_factory=lambda _pkg: _MockEng(),
+    )
+    assert r_full_cap["verdict"] == "CAPTURED_REF"
+    r_full = dl.run_dev_loop(
+        packages=["fast-gemma4"],
+        layers=["A"],
+        dev_depth="full",
+        ref_dir=tmp_path / "refs",
+        host_mem_gb=24.0,
+        engine_factory=lambda _pkg: _MockEng(),
+    )
+    assert r_full["verdict"] == "PASS"
+    assert r_full["packages"][0]["layers"]["A"]["shared_prefix_exclusion"]["excluded_shared_prefix_tokens"] == 4 * 24
 
     # Mismatched reference prompt_ids must raise ValueError (P2-2).
     dl.save_layer_a_reference(
@@ -1941,3 +1964,216 @@ def test_llm_generate_texts_per_doc_grammars_and_stratification_cpu(monkeypatch:
     assert seen_bfcl_kwargs == [{"tier": "tier1", "per_split": 3, "local_files_only": True}]
     assert len(loaded_bf["items"]) == 12
     assert set(it["split"] for it in loaded_bf["items"]) == set(fake_bfcl_splits)
+
+
+def test_dev_loop_math_ifbench_prompts_and_dev_depth_fast_vs_full_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. _format_math_prompt wraps both 'problem' and fallback 'prompt' with \boxed{} instruction.
+    p_prob = dl._format_math_prompt({"problem": "Compute 6 * 7."})
+    assert p_prob == (
+        "Solve the following math problem step by step and put your final answer inside \\boxed{}.\n\n"
+        "Compute 6 * 7."
+    )
+    p_fallback = dl._format_math_prompt({"prompt": "Find 3 + 4."})
+    assert "\\boxed{}" in p_fallback and p_fallback.endswith("Find 3 + 4.")
+
+    # 2. Live math_500 and ifbench_test forward exact prompt, reasoning_effort, reasoning_budget, max_tokens.
+    seen_calls: list[dict[str, Any]] = []
+
+    class _ReasoningAwareEngine:
+        def generate_batch(
+            self,
+            prompts: list[str],
+            *,
+            system_prompt: str | None = None,
+            max_tokens: int = 256,
+            temperature: float = 0.0,
+            batch_size: int = 32,
+            reasoning_effort: str | None = None,
+            reasoning_budget: int | None = None,
+        ) -> Any:
+            seen_calls.append(
+                {
+                    "prompts": list(prompts),
+                    "max_tokens": max_tokens,
+                    "reasoning_effort": reasoning_effort,
+                    "reasoning_budget": reasoning_budget,
+                }
+            )
+            items = [
+                SimpleNamespace(
+                    text="Therefore the answer is \\boxed{42}." if "\\boxed{}" in pr else "hello world",
+                    finish_reason="stop",
+                    token_ids=[1, 2, 3],
+                )
+                for pr in prompts
+            ]
+            return SimpleNamespace(items=items)
+
+    math_res = dl._score_live_suite_on_engine(
+        "fast-gemma4",
+        "math_500",
+        {
+            "kind": "math500",
+            "items": [
+                {"id": "m1", "level": 2, "problem": "Compute 6 * 7.", "answer": "42"},
+                {"id": "m2", "level": 3, "problem": "Solve x = 40 + 2.", "answer": "42"},
+            ],
+        },
+        _ReasoningAwareEngine(),
+        host_mem_gb=24.0,
+        triage_order="exchangeable",
+        seed=1,
+    )
+    assert math_res["mean_score"] == pytest.approx(1.0)
+    assert len(seen_calls) == 1
+    assert all("put your final answer inside \\boxed{}." in p for p in seen_calls[0]["prompts"])
+    assert seen_calls[0]["reasoning_effort"] == "low"
+    assert seen_calls[0]["max_tokens"] == 768
+
+    seen_calls.clear()
+    dl._score_live_suite_on_engine(
+        "fast-gemma4",
+        "ifbench_test",
+        {
+            "kind": "ifbench",
+            "items": [
+                {
+                    "id": "if1",
+                    "primary_family": "count",
+                    "prompt": "Reply with two lowercase words.",
+                    "instruction_id_list": [],
+                    "kwargs": [],
+                }
+            ],
+        },
+        _ReasoningAwareEngine(),
+        host_mem_gb=24.0,
+        triage_order="exchangeable",
+        seed=1,
+    )
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["reasoning_effort"] == "low"
+    assert seen_calls[0]["reasoning_budget"] == 192
+    assert seen_calls[0]["max_tokens"] == 512
+
+    # Engine without reasoning_effort / reasoning_budget parameters still works via _call_with_supported_kwargs.
+    class _MinimalEngine:
+        def generate(self, prompt: str, *, max_tokens: int = 128, temperature: float = 0.0) -> Any:
+            assert max_tokens == 768 and "\\boxed{}" in prompt
+            return SimpleNamespace(text="\\boxed{42}", finish_reason="stop", token_ids=[1])
+
+    min_res = dl._score_live_suite_on_engine(
+        "fast-qwen3",
+        "math_500",
+        {"kind": "math500", "items": [{"id": "m3", "level": 1, "problem": "40+2", "answer": "42"}]},
+        _MinimalEngine(),
+        host_mem_gb=24.0,
+        triage_order="exchangeable",
+        seed=1,
+    )
+    assert min_res["mean_score"] == pytest.approx(1.0)
+
+    # 3. dev_depth="fast" vs "full" across Layer A (16 vs 24), Layer B (decode budgets), and Layer C suites.
+    lock_doc, _ = dl.load_dev_loop_lock()
+    fast_tasa = dl.select_layer_a_tasa_prefixes(lock_doc, dev_depth="fast")
+    full_tasa = dl.select_layer_a_tasa_prefixes(lock_doc, dev_depth="full")
+    assert len(fast_tasa) == 16
+    assert len(full_tasa) == 24
+    assert {e["domain"] for e in fast_tasa} == {"prose", "code", "math", "json_mid_array", "long_needle_8k"}
+    fast_needles = [e for e in fast_tasa if e["domain"] == "long_needle_8k"]
+    full_needles = [e for e in full_tasa if e["domain"] == "long_needle_8k"]
+    assert len(fast_needles) == 1 and int(fast_needles[0]["target_tokens"]) == 2048
+    assert len(full_needles) == 4 and all(int(e["target_tokens"]) == 8192 for e in full_needles)
+    _, fast_needle_txt = dl.expand_tasa_prefix(fast_needles[0])
+    assert 6_000 <= len(fast_needle_txt) <= 12_000
+
+    fast_shapes = dl.build_layer_b_matrix("fast-gemma4", host_mem_gb=24.0, lock_doc=lock_doc, dev_depth="fast")
+    full_shapes = dl.build_layer_b_matrix("fast-gemma4", host_mem_gb=24.0, lock_doc=lock_doc, dev_depth="full")
+    assert [s.shape_id for s in fast_shapes] == [s.shape_id for s in full_shapes]
+    assert [s.gen_tokens for s in fast_shapes] == [32, 32, 32, 32, 16]
+    assert [s.gen_tokens for s in full_shapes] == [64, 64, 128, 64, 64]
+
+    # Layer C primary vs extended suite resolution across all 9 packages.
+    for llm_pkg in ("fast-gemma4", "fast-qwen3", "fast-qwen4", "fast-gpt-oss"):
+        assert dl.resolve_layer_c_suites(llm_pkg, lock_doc, dev_depth="fast") == ["cat4_liquidai_bfcl"]
+    assert dl.resolve_layer_c_suites("fast-gemma4", lock_doc, dev_depth="full") == [
+        "cat4_liquidai_bfcl",
+        "ifbench_test",
+        "math_500",
+    ]
+    assert dl.resolve_layer_c_suites("fast-bge-small", lock_doc, dev_depth="fast") == [
+        "nanobeir_en3",
+        "legalbench_rag_isolated",
+    ]
+    assert dl.resolve_layer_c_suites("fast-embeddinggemma-2", lock_doc, dev_depth="fast") == [
+        "nanobeir_en3",
+        "legalbench_rag_isolated",
+    ]
+    assert dl.resolve_layer_c_suites("fast-pplx", lock_doc, dev_depth="fast") == ["longembed_passkey"]
+    assert dl.resolve_layer_c_suites("fast-pplx", lock_doc, dev_depth="full") == [
+        "longembed_passkey",
+        "nanobeir_en3",
+        "legalbench_rag_coarse2k",
+    ]
+    assert dl.resolve_layer_c_suites("fast-ocr", lock_doc, dev_depth="fast") == ["ocr_hard_slice_96"]
+    assert dl.resolve_layer_c_suites("fast-decision-models", lock_doc, dev_depth="fast") == ["clinc_oos"]
+    assert dl.resolve_layer_c_suites("fast-decision-models", lock_doc, dev_depth="full") == [
+        "clinc_oos",
+        "ragtruth",
+        "reward_bench_2",
+    ]
+
+    # Verify CLI --dev-depth fast (default) vs --dev-depth full dry-run receipts.
+    fast_out = tmp_path / "fast.json"
+    full_out = tmp_path / "full.json"
+    assert dl.main(["--packages", "fast-gemma4", "--dry-run", "--host-mem-gb", "24", "--output", str(fast_out)]) == 0
+    assert (
+        dl.main(
+            [
+                "--packages",
+                "fast-gemma4",
+                "--dev-depth",
+                "full",
+                "--dry-run",
+                "--host-mem-gb",
+                "24",
+                "--output",
+                str(full_out),
+            ]
+        )
+        == 0
+    )
+    r_fast = json.loads(fast_out.read_text(encoding="utf-8"))
+    r_full = json.loads(full_out.read_text(encoding="utf-8"))
+    assert r_fast["dev_depth"] == "fast"
+    assert r_full["dev_depth"] == "full"
+    assert r_fast["packages"][0]["layers"]["A"]["tasa_prefix_count"] == 16
+    assert r_full["packages"][0]["layers"]["A"]["tasa_prefix_count"] == 24
+    assert [s["geometry"]["gen_tokens"] for s in r_fast["packages"][0]["layers"]["B"]["shapes"]] == [32, 32, 32, 32, 16]
+    assert [s["geometry"]["gen_tokens"] for s in r_full["packages"][0]["layers"]["B"]["shapes"]] == [64, 64, 128, 64, 64]
+    assert list(r_fast["packages"][0]["layers"]["C"]["suites"].keys()) == ["cat4_liquidai_bfcl"]
+    assert list(r_full["packages"][0]["layers"]["C"]["suites"].keys()) == [
+        "cat4_liquidai_bfcl",
+        "ifbench_test",
+        "math_500",
+    ]
+
+    # Verify longembed_passkey suite loader routes to hl.load_longembed_subset("passkey", ...).
+    from fast_shared.outcome_eval import hub_loader as hl
+
+    seen_le_subs: list[tuple[str, tuple[int, ...]]] = []
+
+    def _fake_load_le(subset: str, *, context_lengths: tuple[int, ...] = (), **_kw: Any) -> dict[str, Any]:
+        seen_le_subs.append((subset, tuple(context_lengths)))
+        return {"corpus": {"d0": "doc"}, "queries": {"q0": "q"}, "qrels": {"q0": {"d0": 1.0}}}
+
+    monkeypatch.setattr(hl, "load_longembed_subset", _fake_load_le)
+    le_loaded = dl._default_layer_c_suite_loader("longembed_passkey", stage1_n=64, local_files_only=True)
+    assert le_loaded["kind"] == "longembed"
+    assert [sub for sub, _ in seen_le_subs] == ["passkey"] * 4
+    assert sorted(le_loaded["packs_by_length"].keys()) == [2048, 4096, 8192, 16384]
+
+    with pytest.raises(ValueError, match="Unsupported dev_depth"):
+        dl.normalize_dev_depth("turbo")

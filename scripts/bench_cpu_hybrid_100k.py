@@ -141,19 +141,34 @@ def _make_deterministic_corpus(
     eff_topics = max(8, min(int(n_topics), max(8, int(n_docs) // 8)))
     inv_sq = np.float32(1.0 / math.sqrt(float(dim)))
 
-    # Anisotropic topic clusters with clear nearest-neighbor structure for meaningful Recall@10.
+    # Anisotropic topic + hierarchical subtopic clusters with clear nearest-neighbor structure
+    # so 100K x 1024D embeddings mirror real retrieval corpora rather than ~781 equidistant docs/topic.
     cone = rng.standard_normal((1, dim)).astype(np.float32) * inv_sq
     centers = rng.standard_normal((eff_topics, dim)).astype(np.float32) * inv_sq + np.float32(0.25) * cone
     centers /= np.maximum(np.linalg.norm(centers, axis=1, keepdims=True), 1e-8)
 
+    n_subtopics = 16
+    sub_centers = rng.standard_normal((eff_topics, n_subtopics, dim)).astype(np.float32) * inv_sq
+    proj = np.sum(sub_centers * centers[:, None, :], axis=2, keepdims=True)
+    sub_centers = sub_centers - proj * centers[:, None, :]
+    sub_centers /= np.maximum(np.linalg.norm(sub_centers, axis=2, keepdims=True), 1e-8)
+
     doc_topics = rng.integers(0, eff_topics, size=n_docs)
-    doc_subtopics = rng.integers(0, 16, size=n_docs)
-    docs_vec = centers[doc_topics] + np.float32(0.35) * inv_sq * rng.standard_normal((n_docs, dim)).astype(np.float32)
+    doc_subtopics = rng.integers(0, n_subtopics, size=n_docs)
+    docs_vec = (
+        centers[doc_topics]
+        + np.float32(0.45) * sub_centers[doc_topics, doc_subtopics]
+        + np.float32(0.18) * inv_sq * rng.standard_normal((n_docs, dim)).astype(np.float32)
+    )
     docs_vec /= np.maximum(np.linalg.norm(docs_vec, axis=1, keepdims=True), 1e-8)
 
     q_topics = rng.integers(0, eff_topics, size=n_queries)
-    q_subtopics = rng.integers(0, 16, size=n_queries)
-    q_vec = centers[q_topics] + np.float32(0.20) * inv_sq * rng.standard_normal((n_queries, dim)).astype(np.float32)
+    q_subtopics = rng.integers(0, n_subtopics, size=n_queries)
+    q_vec = (
+        centers[q_topics]
+        + np.float32(0.45) * sub_centers[q_topics, q_subtopics]
+        + np.float32(0.18) * inv_sq * rng.standard_normal((n_queries, dim)).astype(np.float32)
+    )
     q_vec /= np.maximum(np.linalg.norm(q_vec, axis=1, keepdims=True), 1e-8)
 
     # Topic-aligned lexical passages with varied length and term-frequency structure
@@ -742,6 +757,7 @@ def run_cpu_hybrid_benchmark(
             )
 
         # 3. IVFPQ4DIndex (ALWAYS close in try/finally!)
+        eff_rerank_k = max(64, eff_k * 12)
         ivf = IVFPQ4DIndex.build(
             docs_vec,
             nlist=eff_nlist,
@@ -751,22 +767,40 @@ def run_cpu_hybrid_benchmark(
             cpu_backend=backend,
         )
         try:
-            _, ivf_ids_all = ivf.search(q_vec, top_k=eff_k, nprobe=eff_nprobe, cpu_backend=backend)
+            _, ivf_ids_all = ivf.search(
+                q_vec,
+                top_k=eff_k,
+                nprobe=eff_nprobe,
+                rerank_k=eff_rerank_k,
+                cpu_backend=backend,
+            )
             ivf_r10 = _recall_at_k(ivf_ids_all, gt_dense_ids, eff_k)
             ivf_q1_p50, ivf_q1_p99, ivf_q1_qps = _measure_latencies_ms_per_q(
-                lambda: ivf.search(q1_vec, top_k=eff_k, nprobe=eff_nprobe, cpu_backend=backend),
+                lambda: ivf.search(
+                    q1_vec,
+                    top_k=eff_k,
+                    nprobe=eff_nprobe,
+                    rerank_k=eff_rerank_k,
+                    cpu_backend=backend,
+                ),
                 1,
                 warmup=1,
                 repeats=repeats,
             )
             ivf_qb_p50, ivf_qb_p99, ivf_qb_qps = _measure_latencies_ms_per_q(
-                lambda: ivf.search(q_vec, top_k=eff_k, nprobe=eff_nprobe, cpu_backend=backend),
+                lambda: ivf.search(
+                    q_vec,
+                    top_k=eff_k,
+                    nprobe=eff_nprobe,
+                    rerank_k=eff_rerank_k,
+                    cpu_backend=backend,
+                ),
                 q_batch,
                 warmup=1,
                 repeats=repeats,
             )
             ivf_bytes = 0
-            for attr in ("packed_codes", "codes_u32", "centroids_f32", "rerank_fp16"):
+            for attr in ("packed_blocks", "packed_codes", "codes_u32", "centroids_f32", "rerank_fp16"):
                 arr = getattr(ivf, attr, None)
                 if isinstance(arr, np.ndarray):
                     ivf_bytes += int(arr.nbytes)
@@ -782,7 +816,7 @@ def run_cpu_hybrid_benchmark(
                 qps=ivf_q1_qps,
                 baseline_p50_ms=np_q1_p50,
                 index_mb=ivf_mb,
-                extra={"nlist": eff_nlist, "nprobe": eff_nprobe},
+                extra={"nlist": eff_nlist, "nprobe": eff_nprobe, "rerank_k": eff_rerank_k},
             )
             _add_row(
                 operation="ivfpq4d",
@@ -795,7 +829,7 @@ def run_cpu_hybrid_benchmark(
                 qps=ivf_qb_qps,
                 baseline_p50_ms=np_qb_p50,
                 index_mb=ivf_mb,
-                extra={"nlist": eff_nlist, "nprobe": eff_nprobe},
+                extra={"nlist": eff_nlist, "nprobe": eff_nprobe, "rerank_k": eff_rerank_k},
             )
         finally:
             ivf.close()

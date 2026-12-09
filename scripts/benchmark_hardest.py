@@ -468,6 +468,7 @@ def _resolve_plan(
         dev_layers = list(_parse_csv_layers(raw_layers)) if raw_layers else ["A", "B", "C"]
         kl_track = str(getattr(args, "kl_track", "auto") or "auto")
         triage_order = str(getattr(args, "triage_order", "exchangeable") or "exchangeable")
+        dev_depth = str(getattr(args, "dev_depth", "fast") or "fast").strip().lower()
         return {
             "mode": "dev-loop",
             "profile": raw_profile,
@@ -497,6 +498,7 @@ def _resolve_plan(
             "dev_layers": dev_layers,
             "kl_track": kl_track,
             "triage_order": triage_order,
+            "dev_depth": dev_depth,
             "needs_gpu": True,
         }
 
@@ -1220,6 +1222,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("exchangeable", "disagreement"),
         help="Layer-C canary ordering for --dev-loop: exchangeable (gating) or disagreement (triage-only)",
     )
+    p.add_argument(
+        "--dev-depth",
+        default="fast",
+        choices=("fast", "full"),
+        help="Dev-loop depth for --dev-loop: fast (<60s default inner-loop) or full (24 TASA + full decode + all suites)",
+    )
     p.add_argument("--use-gpu-queue", action="store_true", help="Opt into SJF GPU queue arbitration inside gpu_validation_lock")
     return p
 
@@ -1356,6 +1364,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     layers=plan["dev_layers"],
                     track=plan["kl_track"],
                     triage_order=plan["triage_order"],
+                    dev_depth=plan.get("dev_depth", "fast"),
                     refresh_stock_baseline=bool(plan.get("refresh_stock_baseline", False)),
                     public_python=eff_public_python,
                     pplx_mlx_path=args.pplx_mlx_path,

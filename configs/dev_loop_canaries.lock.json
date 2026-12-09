@@ -94,6 +94,7 @@
       "batch_size": 1,
       "prompt_tokens": 512,
       "gen_tokens": 64,
+      "fast_gen_tokens": 32,
       "shared_prefix_tokens": 0,
       "long_fraction": 0.0,
       "long_tokens": 512,
@@ -113,6 +114,7 @@
       },
       "prompt_tokens": 512,
       "gen_tokens": 64,
+      "fast_gen_tokens": 32,
       "shared_prefix_tokens": 0,
       "long_fraction": 0.0,
       "long_tokens": 512,
@@ -127,6 +129,7 @@
       "batch_size": 32,
       "prompt_tokens": 768,
       "gen_tokens": 128,
+      "fast_gen_tokens": 32,
       "shared_prefix_tokens": 512,
       "long_fraction": 0.0,
       "long_tokens": 768,
@@ -141,6 +144,7 @@
       "batch_size": 20,
       "prompt_tokens": 435,
       "gen_tokens": 64,
+      "fast_gen_tokens": 32,
       "shared_prefix_tokens": 0,
       "long_fraction": 0.1,
       "long_tokens": 2048,
@@ -157,6 +161,7 @@
       "prompt_tokens_24gb": 8192,
       "prompt_tokens_48gb": 16384,
       "gen_tokens": 64,
+      "fast_gen_tokens": 16,
       "shared_prefix_tokens": 0,
       "long_fraction": 0.0,
       "long_tokens": 8192,
@@ -231,6 +236,23 @@
         "within_family_p95_pp_n96": 1.938,
         "mae_reduction_n64_pct": 60.3
       }
+    },
+    "longembed_passkey": {
+      "display_name": "LongEmbed Passkey",
+      "category": 1,
+      "full_n": 200,
+      "stage1_n": 64,
+      "stage2_n": 128,
+      "min_pool_size": 64,
+      "agrapa_stream_pool_n": 200,
+      "small_pool_full_eval": false,
+      "mode": "stratified_fixed_or_agrapa",
+      "strata": [
+        "ctx_2048",
+        "ctx_4096",
+        "ctx_8192",
+        "ctx_16384"
+      ]
     },
     "ragtruth": {
       "display_name": "RAGTruth",
@@ -469,6 +491,13 @@
   "package_canary_map": {
     "fast-gemma4": {
       "modality": "llm",
+      "stage1_primary_suites": [
+        "cat4_liquidai_bfcl"
+      ],
+      "stage2_extended_suites": [
+        "ifbench_test",
+        "math_500"
+      ],
       "suites": [
         "cat4_liquidai_bfcl",
         "ifbench_test",
@@ -479,6 +508,13 @@
     },
     "fast-qwen3": {
       "modality": "llm",
+      "stage1_primary_suites": [
+        "cat4_liquidai_bfcl"
+      ],
+      "stage2_extended_suites": [
+        "ifbench_test",
+        "math_500"
+      ],
       "suites": [
         "cat4_liquidai_bfcl",
         "ifbench_test",
@@ -492,6 +528,12 @@
     },
     "fast-qwen4": {
       "modality": "llm",
+      "stage1_primary_suites": [
+        "cat4_liquidai_bfcl"
+      ],
+      "stage2_extended_suites": [
+        "liquidai_extraction"
+      ],
       "suites": [
         "cat4_liquidai_bfcl",
         "liquidai_extraction"
@@ -501,6 +543,12 @@
     },
     "fast-gpt-oss": {
       "modality": "llm",
+      "stage1_primary_suites": [
+        "cat4_liquidai_bfcl"
+      ],
+      "stage2_extended_suites": [
+        "ifbench_test"
+      ],
       "suites": [
         "cat4_liquidai_bfcl",
         "ifbench_test"
@@ -510,6 +558,11 @@
     },
     "fast-bge-small": {
       "modality": "encoder",
+      "stage1_primary_suites": [
+        "nanobeir_en3",
+        "legalbench_rag_isolated"
+      ],
+      "stage2_extended_suites": [],
       "suites": [
         "nanobeir_en3",
         "legalbench_rag_isolated"
@@ -519,6 +572,11 @@
     },
     "fast-embeddinggemma-2": {
       "modality": "encoder",
+      "stage1_primary_suites": [
+        "nanobeir_en3",
+        "legalbench_rag_isolated"
+      ],
+      "stage2_extended_suites": [],
       "suites": [
         "nanobeir_en3",
         "legalbench_rag_isolated"
@@ -528,7 +586,15 @@
     },
     "fast-pplx": {
       "modality": "encoder",
+      "stage1_primary_suites": [
+        "longembed_passkey"
+      ],
+      "stage2_extended_suites": [
+        "nanobeir_en3",
+        "legalbench_rag_coarse2k"
+      ],
       "suites": [
+        "longembed_passkey",
         "nanobeir_en3",
         "legalbench_rag_coarse2k"
       ],
@@ -537,9 +603,16 @@
     },
     "fast-decision-models": {
       "modality": "decision",
-      "suites": [
+      "stage1_primary_suites": [
+        "clinc_oos"
+      ],
+      "stage2_extended_suites": [
         "ragtruth",
+        "reward_bench_2"
+      ],
+      "suites": [
         "clinc_oos",
+        "ragtruth",
         "reward_bench_2"
       ],
       "layer_a_mode": "embedding_parity",
@@ -547,6 +620,10 @@
     },
     "fast-ocr": {
       "modality": "ocr",
+      "stage1_primary_suites": [
+        "ocr_hard_slice_96"
+      ],
+      "stage2_extended_suites": [],
       "suites": [
         "ocr_hard_slice_96"
       ],

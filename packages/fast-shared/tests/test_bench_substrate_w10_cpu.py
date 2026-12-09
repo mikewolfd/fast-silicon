@@ -666,3 +666,58 @@ def test_substrate_modules_zero_mlx_torch_scipy_import_cpu() -> None:
     )
     res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr or res.stdout
+
+
+# ---------------------------------------------------------------------------
+# 7. Quiescence classifier: catch paused heavy-RSS Python ML runners
+# ---------------------------------------------------------------------------
+
+
+def test_classify_quiescence_heavy_python_ml_runner_and_ignores_cpu() -> None:
+    classify = bench_mod._classify_quiescence_line
+
+    # 2.0 GiB RSS lora-venv python ML runner dipping to 2.0% CPU between items MUST be flagged.
+    vlm_line = (
+        "dev 54321 2.0 8.5 4200000 2097152 ?? S 10:00 1:42 "
+        "/opt/ml/lora-venv/bin/python extract_vlm_attention.py --split test"
+    )
+    warn = classify(vlm_line)
+    assert warn is not None
+    assert "PID=54321" in warn and "RSS_KB=2097152" in warn
+
+    # python3.13 benchmark/train/eval runners >= 1 GiB RSS and >= 0.5% CPU are also flagged.
+    for pid, cmd in (
+        (54322, "/opt/venvs/proj/bin/python3.13 scripts/train_adapter.py"),
+        (54323, "/usr/bin/python3 scripts/eval_vlm.py"),
+        (54324, "/usr/bin/python3 scripts/bench_decode.py"),
+        (54325, "/usr/bin/python scripts/benchmark_suite.py"),
+    ):
+        line = f"dev {pid} 0.8 4.5 2500000 1048576 ?? S 10:00 0:15 {cmd}"
+        assert classify(line) is not None, f"Expected contention flag for {cmd}"
+
+    # Self-PID ignore still suppresses even heavy ML runners.
+    assert classify(vlm_line, ignore_pids=frozenset({54321})) is None
+
+    # Harness scripts themselves remain ignored even at high RSS.
+    harness_line = "dev 54326 2.5 5.0 2500000 2097152 ?? S 10:00 0:10 /usr/bin/python3 ab_bench_harness.py"
+    check_line = "dev 54327 2.5 5.0 2500000 2097152 ?? S 10:00 0:10 /usr/bin/python3 fast-bench-check"
+    assert classify(harness_line) is None
+    assert classify(check_line) is None
+
+    # Small idle 100 MB MCP server MUST NOT be flagged even with eval_ token.
+    mcp_line = "dev 60001 2.0 0.4 512000 102400 ?? S 10:00 0:05 /opt/venv/bin/python3 -m mcp_server --eval_mode"
+    assert classify(mcp_line) is None
+
+    # IDE language_server MUST NOT be flagged by heavy-python rule even at 2 GB RSS.
+    lsp_line = "dev 60002 2.0 8.0 4000000 2097152 ?? S 10:00 0:20 /usr/bin/python3 -m language_server --eval_cache"
+    assert classify(lsp_line) is None
+
+    # Non-ML Python server at 2 GB RSS and 2% CPU MUST NOT be flagged.
+    http_line = "dev 60003 2.0 8.0 4000000 2097152 ?? S 10:00 0:20 /usr/bin/python3 -m http.server 8080"
+    assert classify(http_line) is None
+
+    # Completely idle (0.0% CPU) process and malformed RSS_KB stay safe and unflagged.
+    idle_ml = "dev 60004 0.0 8.5 4200000 2097152 ?? S 10:00 1:42 /opt/ml/lora-venv/bin/python extract_vlm_attention.py"
+    bad_rss = "dev 60005 2.0 8.5 4200000 N/A ?? S 10:00 1:42 /opt/ml/lora-venv/bin/python extract_vlm_attention.py"
+    assert classify(idle_ml) is None
+    assert classify(bad_rss) is None

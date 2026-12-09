@@ -888,6 +888,19 @@ def collect_env_telemetry() -> dict[str, Any]:
     }
 
 
+_HEAVY_PYTHON_ML_RSS_KB: int = 1_048_576  # 1 GiB
+_HEAVY_PYTHON_ML_TOKENS: tuple[str, ...] = (
+    "lora-venv",
+    "mlx",
+    "vlm",
+    "extract_",
+    "bench_",
+    "eval_",
+    "train_",
+    "benchmark_",
+)
+
+
 def _classify_quiescence_line(
     line: str,
     *,
@@ -907,10 +920,15 @@ def _classify_quiescence_line(
         cpu = float(parts[2])
     except ValueError:
         cpu = 0.0
+    try:
+        rss_kb = int(parts[5])
+    except ValueError:
+        rss_kb = 0
     cmd = parts[10]
     if "ab_bench_harness.py" in cmd or "fast-bench-check" in cmd:
         return None
     low = line.lower()
+    cmd_low = cmd.lower()
     cmd_base = os.path.basename(cmd.split()[0]).lower() if cmd.split() else ""
 
     is_gpu_browser = (
@@ -919,7 +937,21 @@ def _classify_quiescence_line(
         and cpu >= 0.5
     )
     is_other_browser = ("firefox" in low or "safari" in low) and cpu >= 15.0
-    is_ml_runner = ("mlx" in low or "pytest" in low or "llama" in low or "coreml" in low) and cpu >= 10.0
+    is_python_proc = (
+        cmd_base in ("python", "python3")
+        or (cmd_base.startswith("python3.") and cmd_base[len("python3.") :].isdigit())
+    )
+    is_heavy_python_ml = (
+        is_python_proc
+        and "language_server" not in cmd_low
+        and rss_kb >= _HEAVY_PYTHON_ML_RSS_KB
+        and cpu >= 0.5
+        and any(tok in cmd_low for tok in _HEAVY_PYTHON_ML_TOKENS)
+    )
+    is_ml_runner = (
+        (("mlx" in low or "pytest" in low or "llama" in low or "coreml" in low) and cpu >= 10.0)
+        or is_heavy_python_ml
+    )
     is_spotlight = cmd_base in ("mds", "mds_stores", "mdworker", "mdworker_shared") and cpu >= 5.0
     is_window_server = cmd_base == "windowserver" and cpu >= 15.0
     is_backup = cmd_base == "backupd" and cpu >= 5.0
