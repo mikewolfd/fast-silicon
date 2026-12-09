@@ -13,11 +13,12 @@ Backends (selectable via ``backend=...`` or ``FAST_SILICON_EG2_CPU_BACKEND``):
     (15/16 YMM regs, zero spills in the 32-step K inner loop, single weight stream).
   - ``neon``: ARMv8.2+ DotProd ``vdotq_laneq_s32`` (SDOT) register-blocked ``4x8`` tiled
     Q8_0 x 15-bit dual-limb INT8 GEMM (single weight stream, lossless parity); on macOS
-    Apple Silicon, automatically promotes eligible packed batches (``M >= 512`` or
-    ``B < eff_threads && M >= 128``, controllable via ``FAST_EMBED_EG2_AMX=auto|on|off``)
-    to lossless Apple Accelerate AMX ``cblas_sgemm`` with in-place on-the-fly tile dequant
-    (``<= 8 MiB`` reusable scratch, zero weight duplication), blocked AMX GQA-2 / SWA-masked
-    SDPA (for ``S > 32``, keeping ``S <= 32`` on NEON ``sdpa_head``), and GCD ``dispatch_apply_f``.
+    Apple Silicon, automatically promotes eligible packed batches (``M >= 256``,
+    ``max_sl >= 64``, or ``B < eff_threads && M >= 128``, controllable via
+    ``FAST_EMBED_EG2_AMX=auto|on|off``) to lossless Apple Accelerate AMX ``cblas_sgemm``
+    with in-place on-the-fly tile dequant (``<= 8 MiB`` reusable scratch, zero weight
+    duplication), blocked AMX GQA-2 / SWA-masked SDPA (for ``S > 32``, keeping ``S <= 32``
+    on NEON ``sdpa_head``), and GCD ``dispatch_apply_f``.
   - ``portable_cpp``: architecture-independent multi-core C++17 register-blocked tiled Q8_0 GEMM.
   - ``unblocked_q8``: baseline control — un-tiled ``M=1`` per-token row-major Q8_0 ``vec_dot``
     streaming weights per token with the same persistent worker pool and SIMD ``vec_dot``.
@@ -3441,16 +3442,19 @@ static Eg2AmxMode eg2_read_amx_mode_env() {
     return Eg2AmxMode::Auto;
 }
 
-static inline bool eg2_should_use_accfull(const Eg2Model* m, int B, size_t M, int eff_threads) {
+static inline bool eg2_should_use_accfull(
+    const Eg2Model* m, int B, size_t M, int max_sl, int eff_threads
+) {
     if (!m->is_neon_packed || B <= 0 || M == 0) return false;
     const Eg2AmxMode mode = eg2_read_amx_mode_env();
     if (mode == Eg2AmxMode::Off) return false;
     if (mode == Eg2AmxMode::On) return true;
     // Default auto-routing:
-    //   - M >= 512: amortizes on-the-fly tile dequant over 512..1024 tokens
-    //   - B < eff_threads && M >= 128: accelerates under-subscribed SeqPar (e.g. B=4 S=32, B=1 S>=128)
-    //   - Keeps barrier-free 1-wave SeqPar for S=8 and saturated B >= eff_threads with M < 512.
-    return (M >= 512ULL) || (B < eff_threads && M >= 128ULL);
+    //   - M >= 256: amortizes on-the-fly tile dequant over >= 256 tokens (incl. B=8 S=32)
+    //   - max_sl >= 64: enters AccFull to activate blocked AMX GQA-2/SWA SDPA (incl. B=1 S>=64)
+    //   - B < eff_threads && M >= 128: accelerates under-subscribed SeqPar (e.g. B=4 S=32)
+    //   - Keeps barrier-free SeqPar for short queries (B=1 S<=32) and small batches (B=8 S<=16, B=4 S<=16).
+    return (M >= 256ULL) || (max_sl >= 64) || (B < eff_threads && M >= 128ULL);
 }
 
 static inline void acc_parallel_for(int n_tasks, void (*fn)(void*, int), void* ctx) {
@@ -3744,8 +3748,8 @@ static void qk_rope_packed_acc_worker(void* raw, int tid) {
             for (int qh = 0; qh < n_q; ++qh) {
                 const int pair = qh >> 1;
                 const int sub = qh & 1;
-                const size_t q_row = static_cast<size_t>(pair) * (2 * sl)
-                                   + static_cast<size_t>(2 * q0)
+                const size_t q_row = static_cast<size_t>(pair) * (2ULL * static_cast<size_t>(sl))
+                                   + 2ULL * static_cast<size_t>(q0)
                                    + static_cast<size_t>(sub) * br
                                    + static_cast<size_t>(r);
                 const float* src = row + static_cast<size_t>(qh) * hd;
@@ -4166,8 +4170,8 @@ static void sdpa_packed_acc_worker(void* raw, int tid) {
             const int pair = tk.qh >> 1;
             const float* Q_pair_blk = c->Q + (
                 static_cast<size_t>(off) * c->n_q
-                + static_cast<size_t>(pair) * (2 * sl)
-                + static_cast<size_t>(2 * tk.q0)
+                + static_cast<size_t>(pair) * (2ULL * static_cast<size_t>(sl))
+                + 2ULL * static_cast<size_t>(tk.q0)
             ) * c->hd;
             sdpa_qblock_amx_gqa2(
                 Q_pair_blk, K_h, V_h, out_seq,
@@ -5021,7 +5025,7 @@ EG2_PUBLIC int eg2_cpu_model_forward_hidden(
     std::vector<std::shared_ptr<const RopeBuf>> ropes;
     m->snapshot_ropes(seq_len, ropes);
 #if EG2_USE_ACCELERATE_AMX
-    if (!g_eg2_in_parallel && eg2_should_use_accfull(m, 1, static_cast<size_t>(seq_len), eff_threads)) {
+    if (!g_eg2_in_parallel && eg2_should_use_accfull(m, 1, static_cast<size_t>(seq_len), seq_len, eff_threads)) {
         const int32_t one_len = seq_len;
         const size_t one_off = 0;
         return eg2_forward_accfull_batch(
@@ -5073,7 +5077,7 @@ EG2_PUBLIC int eg2_cpu_model_forward_hidden_batch(
     m->snapshot_ropes(max_s, ropes);
 
 #if EG2_USE_ACCELERATE_AMX
-    if (!g_eg2_in_parallel && eg2_should_use_accfull(m, n_seqs, tot_toks, eff_threads)) {
+    if (!g_eg2_in_parallel && eg2_should_use_accfull(m, n_seqs, tot_toks, max_s, eff_threads)) {
         return eg2_forward_accfull_batch(
             m, ropes.data(), h_concat, tok_offs.data(), seq_lens, n_seqs,
             tot_toks, max_s, eff_dim, eff_threads, out_vecs
@@ -5347,7 +5351,7 @@ def build_multi_isa_x86_eg2_shared_lib(
 
     hasher = hashlib.sha256()
     hasher.update(
-        f"eg2_multi_x86_v3|{sys_name}|{arch_name}|{compiler_abi}|{' '.join(eng_flags)}|{' '.join(link_flags)}".encode()
+        f"eg2_multi_x86_v4|{sys_name}|{arch_name}|{compiler_abi}|{' '.join(eng_flags)}|{' '.join(link_flags)}".encode()
     )
     for tier in EG2_X86_TIERS:
         hasher.update(f"|{tier}:{' '.join(tier_flags[tier])}".encode())
@@ -5475,7 +5479,7 @@ def build_arm64_eg2_shared_lib(
 
     hasher = hashlib.sha256()
     hasher.update(
-        f"eg2_arm64_v3|{sys_name}|{arch_name}|{has_neon}|{use_accelerate}|{compiler_abi}|{' '.join(eng_flags)}|{' '.join(port_flags)}|{' '.join(neon_flags)}|{' '.join(link_flags)}".encode()
+        f"eg2_arm64_v4|{sys_name}|{arch_name}|{has_neon}|{use_accelerate}|{compiler_abi}|{' '.join(eng_flags)}|{' '.join(port_flags)}|{' '.join(neon_flags)}|{' '.join(link_flags)}".encode()
     )
     hasher.update(_EG2_ENGINE_CPP_SOURCE.encode("utf-8"))
     hasher.update(_EG2_TIER_CPP_SOURCE.encode("utf-8"))
