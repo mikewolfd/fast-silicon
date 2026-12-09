@@ -809,18 +809,31 @@ def quantize_e8_block(
     ``alpha`` minimizing reconstruction MSE on the exact Conway-Sloane bounded ``E_8`` codebook,
     then stores the closed-form optimal least-squares gain ``s = <w, y> / <y, y>`` in FP16.
 
-    When ``h_diag`` is supplied (``fs-gsny`` / ``fs-qiq5``), delegates directly to
-    ``fast_shared.weighted_cvp.quantize_e8_weighted_cvp`` emitting the identical wire format.
+    When ``h_diag`` is supplied (``fs-gsny`` / ``fs-qiq5`` / ``fs-kg14``), delegates directly to
+    ``fast_shared.weighted_cvp.quantize_e8_weighted_cvp`` (``compand_mode='none'``) or
+    ``fast_shared.weighted_cvp.quantize_e8_2b_wc1_c_weighted`` (``bits == 2, symmetric=True,
+    compand_mode='wc1_c'``) emitting the identical wire format.
 
     When ``bits == 2`` and ``compand_mode == 'wc1_c'``, searches both signs ``(+w, -w)`` against
     the non-uniform ``c_b1 = 1.75, shift_offset = -0.15625`` codebook and stores the mirrored
     sign directly in the IEEE-754 FP16 ``scales[g]`` sign bit (zero extra bytes).
     """
     if h_diag is not None:
-        if compand_mode != "none":
-            raise ValueError(
-                f"Weighted CVP (h_diag) is only supported with compand_mode='none', got {compand_mode!r}"
+        if bits not in (2, 3):
+            raise ValueError(f"Expected bits in {{2, 3}}, got {bits}")
+        _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
+        if compand_mode == "wc1_c":
+            from .weighted_cvp import quantize_e8_2b_wc1_c_weighted
+
+            c_mx, s_mx = quantize_e8_2b_wc1_c_weighted(
+                w,
+                h_diag,
+                alpha_grid=alpha_grid,
+                use_esg=use_esg,
+                damp_ratio=damp_ratio,
+                return_mlx=True,
             )
+            return c_mx, s_mx
         from .weighted_cvp import quantize_e8_weighted_cvp
 
         c_mx, s_mx = quantize_e8_weighted_cvp(
@@ -1288,10 +1301,11 @@ def quantize_e8_layer_weights(
 ) -> tuple[mx.array, mx.array] | tuple[mx.array, mx.array, E8QuantStats]:
     """Quantize ``(E, N, K)`` MoE weights via optional ``fwht64_metal`` + Conway-Sloane E8.
 
-    For symmetric 2-bit weights (``bits == 2, symmetric=True, h_diag=None``), ``compand_mode='auto'``
-    defaults to ``'wc1_c'`` (``fs-pstv`` / ``fs-4egx``; pass ``compand_mode='none'`` for legacy
-    uncompanded codes). When ``h_diag`` is supplied (``fs-qiq5``), delegates to diagonal-``H_ii``
-    weighted CVP in ``fast_shared.weighted_cvp``.
+    For symmetric 2-bit weights (``bits == 2, symmetric=True``), ``compand_mode='auto'``
+    defaults to ``'wc1_c'`` (``fs-pstv`` / ``fs-4egx`` / ``fs-kg14``; pass ``compand_mode='none'``
+    for legacy uncompanded codes). When ``h_diag`` is supplied (``fs-qiq5`` / ``fs-kg14``),
+    delegates to diagonal-``H_ii`` weighted CVP in ``fast_shared.weighted_cvp`` (including stacked
+    ``E8-2b wCVP + WC1_C`` for ``bits == 2, symmetric=True``; ``E8-3b`` companding remains blocked).
     """
     w_mx = w if isinstance(w, mx.array) else mx.array(w)
     if w_mx.ndim != 3:
@@ -1302,18 +1316,12 @@ def quantize_e8_layer_weights(
     if bits not in (2, 3):
         raise ValueError(f"Unsupported bits={bits}; expected 2 or 3")
     if compand_mode == "auto":
-        eff_compand = "wc1_c" if (bits == 2 and symmetric and h_diag is None) else "none"
+        eff_compand = "wc1_c" if (bits == 2 and symmetric) else "none"
     else:
         eff_compand = compand_mode
     _validate_e8_compand_mode(eff_compand, bits=bits, symmetric=symmetric)
 
     if h_diag is not None:
-        if eff_compand != "none":
-            raise ValueError(
-                f"Weighted CVP (h_diag) is only supported with compand_mode='none', got {eff_compand!r}"
-            )
-        from .weighted_cvp import quantize_e8_weighted_cvp
-
         t0 = time.perf_counter()
         if apply_fwht:
             w_in = fwht64_metal(w_mx, out_dtype=mx.float32)  # guard: allow-fp32
@@ -1321,16 +1329,30 @@ def quantize_e8_layer_weights(
         else:
             w_in = w_mx
         t1 = time.perf_counter()
-        codes, scales = quantize_e8_weighted_cvp(
-            w_in,
-            h_diag,
-            bits=bits,
-            symmetric=symmetric,
-            alpha_grid=alpha_grid,
-            use_esg=use_esg,
-            damp_ratio=damp_ratio,
-            return_mlx=True,
-        )
+        if eff_compand == "wc1_c":
+            from .weighted_cvp import quantize_e8_2b_wc1_c_weighted
+
+            codes, scales = quantize_e8_2b_wc1_c_weighted(
+                w_in,
+                h_diag,
+                alpha_grid=alpha_grid,
+                use_esg=use_esg,
+                damp_ratio=damp_ratio,
+                return_mlx=True,
+            )
+        else:
+            from .weighted_cvp import quantize_e8_weighted_cvp
+
+            codes, scales = quantize_e8_weighted_cvp(
+                w_in,
+                h_diag,
+                bits=bits,
+                symmetric=symmetric,
+                alpha_grid=alpha_grid,
+                use_esg=use_esg,
+                damp_ratio=damp_ratio,
+                return_mlx=True,
+            )
         mx.eval(codes, scales)  # guard: allow-eval
         t2 = time.perf_counter()
         if not return_stats:
@@ -1343,7 +1365,7 @@ def quantize_e8_layer_weights(
             np.asarray(scales),
             bits=bits,
             symmetric=symmetric,
-            compand_mode="none",
+            compand_mode=eff_compand,
         )
         sig_val = float(np.sum(w_np.astype(np.float64) ** 2))
         err_val = float(np.sum((w_np.astype(np.float64) - deq.astype(np.float64)) ** 2))
@@ -6556,7 +6578,7 @@ def save_e8_model_dir(
     if bits not in (2, 3):
         raise ValueError(f"Unsupported E8 bits={bits}; expected 2 or 3")
     eff_compand = (
-        ("wc1_c" if (bits == 2 and symmetric and not h_diag_map) else "none")
+        ("wc1_c" if (bits == 2 and symmetric) else "none")
         if compand_mode == "auto"
         else compand_mode
     )
@@ -6613,8 +6635,8 @@ def save_e8_model_dir(
             h_dn = h_dn_p
         gu_apply_fwht = bool(apply_fwht) if h_gu is None else False
         dn_apply_fwht = bool(apply_fwht) if h_dn is None else False
-        gu_cm = "none" if h_gu is not None else eff_compand
-        dn_cm = "none" if h_dn is not None else eff_compand
+        gu_cm = eff_compand
+        dn_cm = eff_compand
         gu_c, gu_s = quantize_e8_layer_weights(
             w_gu,
             bits=bits,
