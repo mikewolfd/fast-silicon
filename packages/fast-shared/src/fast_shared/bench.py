@@ -1751,6 +1751,293 @@ def optional_locked_swap_window(
         yield info
 
 
+DEFAULT_GPU_LOCK_PATH: str = "/tmp/m4_gpu_validation.lock"
+
+_STRONG_ARTIFACT_SUBDIRS: tuple[str, ...] = (
+    "weights",
+    "ane_models",
+    "kev_08b",
+    "laya_typed",
+    "models",
+)
+_ALL_ARTIFACT_SUBDIRS: tuple[str, ...] = (
+    *_STRONG_ARTIFACT_SUBDIRS,
+    "tokenizer",
+    "vocab",
+)
+_CANONICAL_HOME_PKG_MAP: dict[str, str] = {
+    "public-bge-small": "fast-bge-small",
+    "coreml-bge-small": "fast-bge-small",
+    "public-embeddinggemma-2": "fast-embeddinggemma-2",
+    "coreai-embeddinggemma-2": "fast-embeddinggemma-2",
+    "coreml-embeddinggemma-2-fp16": "fast-embeddinggemma-2",
+    "coreml-embeddinggemma-2-int8": "fast-embeddinggemma-2",
+    "public-pplx": "fast-pplx",
+    "public-laya": "fast-decision-models",
+    "coreai-laya": "fast-decision-models",
+    "coreml-laya": "fast-decision-models",
+    "public-kev-0.8b": "fast-decision-models",
+    "coreml-kev-0.8b": "fast-decision-models",
+    "public-gemma4": "fast-gemma4",
+    "public-qwen3.5": "fast-qwen3",
+    "public-qwen4": "fast-qwen4",
+    "public-gpt-oss": "fast-gpt-oss",
+    "coreai-qwen3.5-4b": "fast-qwen3",
+    "coreai-gemma4": "fast-gemma4",
+    "fast-gemma4-vision": "fast-gemma4",
+    "fast-embeddinggemma-2-vision": "fast-embeddinggemma-2",
+    "fast-pplx-vision": "fast-pplx",
+    "public-ovis-mlx-vlm": "fast-ocr",
+    "public-apple-vision": "fast-ocr",
+    "public-pypdfium2": "fast-ocr",
+    "public-glm-ocr-mlx-vlm": "fast-ocr",
+    "public-lightonocr2-mlx-vlm": "fast-ocr",
+    "public-nuextract3-mlx-vlm": "fast-ocr",
+    "public-deepseek-ocr2-mlx-vlm": "fast-ocr",
+    "public-paddleocr-vl-mlx-vlm": "fast-ocr",
+    "public-nemotron-parse-mlx-vlm": "fast-ocr",
+    "public-rapidocr": "fast-ocr",
+    "public-tesseract": "fast-ocr",
+    "public-docling": "fast-ocr",
+    "public-marker": "fast-ocr",
+}
+_DEFAULT_HOME_ENV_VARS: dict[str, str] = {
+    "fast-bge-small": "FAST_BGE_SMALL_HOME",
+    "fast-embeddinggemma-2": "FAST_EMBEDDINGGEMMA2_HOME",
+    "fast-pplx": "FAST_PPLX_HOME",
+    "fast-decision-models": "FAST_DECISION_MODELS_HOME",
+    "fast-gemma4": "FAST_GEMMA4_HOME",
+    "fast-qwen3": "FAST_QWEN3_HOME",
+    "fast-qwen4": "FAST_QWEN4_HOME",
+    "fast-gpt-oss": "FAST_GPT_OSS_HOME",
+    "fast-ocr": "FAST_OCR_HOME",
+}
+
+
+def _find_monorepo_root(explicit_root: str | Path | None = None) -> Path:
+    if explicit_root is not None:
+        return Path(explicit_root).expanduser().resolve()
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        if (parent / "packages").is_dir():
+            return parent
+    cwd = Path.cwd().resolve()
+    for cand in (cwd, *cwd.parents):
+        if (cand / "packages").is_dir():
+            return cand
+    return here.parents[4] if len(here.parents) > 4 else cwd
+
+
+def _has_artifact_subdirs(home_dir: Path, subdirs: Sequence[str]) -> bool:
+    art = home_dir / "artifacts"
+    if not art.is_dir():
+        return False
+    for sub in subdirs:
+        sub_p = art / sub
+        if sub_p.is_dir():
+            try:
+                if any(sub_p.iterdir()):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def resolve_package_home(
+    pkg_name: str,
+    *,
+    env_var: str | None = None,
+    repo_root: str | Path | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve effective home directory for ``pkg_name``, preferring explicit env or staged weights/models.
+
+    Matches ``benchmark_outcomes.py`` resolution semantics: explicit ``env_var`` wins, else
+    prefers a sibling standalone checkout when it holds staged artifacts that the monorepo
+    ``packages/<pkg>`` directory lacks, otherwise returns ``<repo_root>/packages/<base_pkg>``.
+    """
+    env = os.environ if base_env is None else base_env
+    base_pkg = _CANONICAL_HOME_PKG_MAP.get(pkg_name, pkg_name)
+    eff_env_var = env_var or _DEFAULT_HOME_ENV_VARS.get(base_pkg) or f"{base_pkg.upper().replace('-', '_')}_HOME"
+    explicit = env.get(eff_env_var)
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+
+    root = _find_monorepo_root(repo_root)
+    mono_home = root / "packages" / base_pkg
+    sibling_home = root.parent / base_pkg
+    if not _has_artifact_subdirs(mono_home, _STRONG_ARTIFACT_SUBDIRS) and _has_artifact_subdirs(
+        sibling_home, _STRONG_ARTIFACT_SUBDIRS
+    ):
+        return sibling_home
+    if not _has_artifact_subdirs(mono_home, _ALL_ARTIFACT_SUBDIRS) and _has_artifact_subdirs(
+        sibling_home, _ALL_ARTIFACT_SUBDIRS
+    ):
+        return sibling_home
+    return mono_home
+
+
+def resolve_hf_snapshot(
+    repo_id: str,
+    *,
+    cache_dir: str | Path | None = None,
+) -> Path | None:
+    """Resolve a locally cached HuggingFace Hub snapshot directory without network access."""
+    slug = f"models--{repo_id.replace('/', '--')}"
+    candidate_hubs: list[Path] = []
+    if cache_dir is not None:
+        base = Path(cache_dir).expanduser()
+        candidate_hubs.append(base / "hub")
+        candidate_hubs.append(base)
+    else:
+        hub_env = os.environ.get("HF_HUB_CACHE")
+        if hub_env:
+            candidate_hubs.append(Path(hub_env).expanduser())
+        candidate_hubs.append(Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")).expanduser() / "hub")
+
+    for hub in candidate_hubs:
+        repo_dir = hub / slug
+        if not repo_dir.is_dir():
+            continue
+        refs_main = repo_dir / "refs" / "main"
+        if refs_main.is_file():
+            rev = refs_main.read_text(encoding="utf-8").strip()
+            if rev:
+                cand = repo_dir / "snapshots" / rev
+                if cand.is_dir():
+                    return cand
+        snaps_dir = repo_dir / "snapshots"
+        if snaps_dir.is_dir():
+            snaps = sorted(p for p in snaps_dir.iterdir() if p.is_dir())
+            if snaps:
+                return snaps[-1]
+    return None
+
+
+@contextmanager
+def gpu_validation_lock(
+    lock_path: str | Path | None = None,
+    *,
+    label: str = "fast-silicon",
+    min_free_mem_gib: float | None = None,
+    use_queue: bool = False,
+    est_sec: float = 60.0,
+    priority: int = 1,
+    queue_root: str | Path | None = None,
+    free_mem_reader: Callable[[], float | None] | None = None,
+    poll_sec: float = 0.25,
+    verbose: bool = False,
+) -> Iterator[SwapWindowInfo | None]:
+    """Re-entrant exclusive GPU validation lock with post-lock swap telemetry and optional SJF queueing.
+
+    - Recognizes both ``M4_GPU_LOCK_HELD="1"`` and ``FAST_SILICON_GPU_LOCK_HELD="1"`` as inherited
+      re-entrancy when ``lock_path`` is ``None`` or resolves to ``/tmp/m4_gpu_validation.lock``;
+      in that case checks optional UMA headroom and yields ``None`` without re-locking.
+    - Otherwise acquires the exclusive lock via EITHER ``fast_shared.gpu_queue.gpu_queue_lock``
+      (when ``use_queue=True``) OR direct ``fcntl.flock(fd, fcntl.LOCK_EX)`` (when ``use_queue=False``)
+      — never nested, avoiding BSD ``flock(2)`` self-deadlock.
+    - Inside that single lock acquisition, enforces optional UMA headroom, creates a live
+      ``SwapWindowInfo``, sets both ``M4_GPU_LOCK_HELD`` and ``FAST_SILICON_GPU_LOCK_HELD`` to ``"1"``
+      (restoring prior values on exit), and finalizes swap telemetry on exit.
+    """
+    req_min_free = _validate_min_free_mem_gib(min_free_mem_gib)
+    explicit_path = str(lock_path).strip() if lock_path is not None else ""
+    eff_lock = explicit_path if explicit_path else DEFAULT_GPU_LOCK_PATH
+
+    env_held = (
+        os.environ.get("M4_GPU_LOCK_HELD") == "1"
+        or os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
+    )
+    same_default_lock = (
+        not explicit_path
+        or os.path.realpath(eff_lock) == os.path.realpath(DEFAULT_GPU_LOCK_PATH)
+    )
+    if env_held and same_default_lock:
+        if req_min_free is not None and req_min_free > 0.0:
+            check_uma_headroom(
+                req_min_free,
+                label=str(label),
+                lock_path=eff_lock,
+                reader=free_mem_reader,
+            )
+        yield None
+        return
+
+    @contextmanager
+    def _single_exclusive_lock() -> Iterator[float]:
+        t_req = time.perf_counter()
+        if use_queue:
+            from .gpu_queue import DEFAULT_QUEUE_ROOT, gpu_queue_lock
+
+            eff_qroot = DEFAULT_QUEUE_ROOT if queue_root is None else queue_root
+            with gpu_queue_lock(
+                est_sec=float(est_sec),
+                label=str(label),
+                priority=int(priority),
+                lock_path=eff_lock,
+                queue_root=eff_qroot,
+                poll_sec=float(poll_sec),
+                verbose=bool(verbose),
+            ):
+                yield t_req
+            return
+
+        import fcntl
+
+        lp = Path(eff_lock)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lp), os.O_CREAT | os.O_RDWR, 0o666)
+        locked = False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+            yield t_req
+        finally:
+            if locked:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(fd)
+
+    with _single_exclusive_lock() as t_req:
+        t_acq = time.perf_counter()
+        free_mem_start: float | None = None
+        if req_min_free is not None and req_min_free > 0.0:
+            free_mem_start = check_uma_headroom(
+                req_min_free,
+                label=str(label),
+                lock_path=eff_lock,
+                reader=free_mem_reader,
+            )
+        swap_start = read_host_swap_used_mib()
+        info = SwapWindowInfo(
+            label=str(label),
+            lock_path=eff_lock,
+            t_acq=t_acq,
+            wait_s=t_acq - t_req,
+            swap_start_mib=swap_start,
+            min_free_mem_gib=req_min_free,
+            free_mem_gib_start=free_mem_start,
+        )
+        prev_m4 = os.environ.get("M4_GPU_LOCK_HELD")
+        prev_fs = os.environ.get("FAST_SILICON_GPU_LOCK_HELD")
+        os.environ["M4_GPU_LOCK_HELD"] = "1"
+        os.environ["FAST_SILICON_GPU_LOCK_HELD"] = "1"
+        try:
+            yield info
+        finally:
+            if prev_m4 is None:
+                os.environ.pop("M4_GPU_LOCK_HELD", None)
+            else:
+                os.environ["M4_GPU_LOCK_HELD"] = prev_m4
+            if prev_fs is None:
+                os.environ.pop("FAST_SILICON_GPU_LOCK_HELD", None)
+            else:
+                os.environ["FAST_SILICON_GPU_LOCK_HELD"] = prev_fs
+            info.finalize()
+
+
 def main(argv: list[str] | None = None) -> None:
     """CLI entrypoint for `fast-bench-check` / `ab_bench_harness.py`."""
     p = argparse.ArgumentParser(description="Benchmark quiescence check & ABBA harness utilities.")
@@ -1776,6 +2063,7 @@ def main(argv: list[str] | None = None) -> None:
 __all__ = [
     "ANE_DAEMON_PROCESS_NAMES",
     "AneDaemonMemoryProbe",
+    "DEFAULT_GPU_LOCK_PATH",
     "DEFAULT_METAL_TRIP_FRACTION",
     "DEFAULT_PAST_ARM_MARGIN",
     "DeviceMemoryGuard",
@@ -1794,6 +2082,7 @@ __all__ = [
     "cos_sim",
     "evict_mapped_files",
     "get_unified_memory_footprint",
+    "gpu_validation_lock",
     "interleaved_abba",
     "locked_swap_window",
     "main",
@@ -1806,6 +2095,8 @@ __all__ = [
     "read_host_free_mem_gib",
     "read_host_swap_used_mib",
     "read_process_rusage_v6",
+    "resolve_hf_snapshot",
+    "resolve_package_home",
     "run_isolated_json_worker",
     "summarize_cold_warm_latencies",
     "wired_limit",

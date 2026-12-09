@@ -1304,5 +1304,67 @@
         }
       }
     }
+  },
+  "local_datasets": {
+    "nolima": {
+      "category": 6,
+      "source": "local_cache",
+      "repo_id": "adobe-research/NoLiMa",
+      "license": "Adobe-Research-License",
+      "format": "json_haystack",
+      "gated": false,
+      "pinned_files": {
+        "needlesets/needle_set.json": {
+          "size": 12286,
+          "sha256": "b197f5633668be11aa5855144716b3009d6246c5fb05a508c37db0d08303aa99"
+        },
+        "LICENSE": {
+          "size": 3288,
+          "sha256": "8638b5a5beb5e1cdf06a09512d23268358b64f646775581d8276e47329e0aa06"
+        }
+      }
+    },
+    "puredocbench_en": {
+      "category": 5,
+      "source": "local_cache",
+      "repo_id": "zhihengli-casia/puredocbench",
+      "license": "CC-BY-4.0",
+      "format": "csv_json_images",
+      "english_only": true,
+      "tracks": [
+        "clean",
+        "digital",
+        "real"
+      ],
+      "gated": false,
+      "pinned_files": {
+        "release_manifest_en.csv": {
+          "size": 298857,
+          "sha256": "0a78d0f4c48a2fb939418129f5f356a6ea57d7a19ae628828c5cd073ea31fb48"
+        },
+        "release_manifest_candidate_1475.csv": {
+          "size": 941208,
+          "sha256": "ab1f61b6a1b23eb310f53f4555f8ab0bcbacc53df9ec7a6f276ec611718faaf7"
+        },
+        "gt/puredocbench_gt_latest.tar.gz": {
+          "size": 8044648,
+          "sha256": "4340c7120be012fe324ce13832c92869dd5eae7d384c473d335a7bed934ab534"
+        }
+      }
+    },
+    "us_gov_ocr": {
+      "category": 5,
+      "source": "local_cache",
+      "repo_id": "local/us-gov-ocr",
+      "license": "Public-Domain",
+      "format": "manifest_pdf_xml",
+      "gated": false,
+      "pinned_files": {
+        "manifest.json": {
+          "size": 147809,
+          "sha256": "8d5a4126fde7de7f71c8caa6a83806fcf9659ccd7134a504b89050ad6337f277"
+        }
+      }
+    }
   }
 }

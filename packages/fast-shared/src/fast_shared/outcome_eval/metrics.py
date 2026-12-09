@@ -105,6 +105,58 @@ def compute_paired_se(
     }
 
 
+def compute_clustered_paired_se(
+    base_scores: Sequence[float] | np.ndarray,
+    cand_scores: Sequence[float] | np.ndarray,
+    cluster_ids: Sequence[Any] | None = None,
+) -> float:
+    """Compute cluster-robust paired standard error of ``mean(cand - base)`` (Miller 2024, arXiv:2411.00640).
+
+    Given paired differences ``d_i = cand_i - base_i`` partitioned into ``C`` clusters ``I_c``
+    with centered cluster sums ``S_c = sum_{i in I_c} (d_i - mean(d))``, computes:
+
+        ``SE_cluster = sqrt((C / (C - 1)) * (1 / N^2) * sum_{c=1}^C S_c^2)``
+
+    Reduces identically to ``compute_paired_se(base_scores, cand_scores)["se_paired"]`` when
+    ``cluster_ids is None`` or when every item belongs to its own unique cluster (``C == N``).
+    Falls back cleanly to unclustered paired SE when ``C < 2`` (single cluster).
+    """
+    base = np.asarray(base_scores, dtype=np.float64)
+    cand = np.asarray(cand_scores, dtype=np.float64)
+    if base.shape != cand.shape or base.ndim != 1:
+        raise ValueError(f"Expected matching 1D score arrays, got {base.shape} vs {cand.shape}")
+    n = int(base.size)
+    if n < 2:
+        return 0.0
+    if not (np.all(np.isfinite(base)) and np.all(np.isfinite(cand))):
+        raise ValueError("All base_scores and cand_scores must be finite")
+
+    if cluster_ids is None:
+        return float(compute_paired_se(base, cand)["se_paired"])
+
+    clusters_list = list(cluster_ids)
+    if len(clusters_list) != n:
+        raise ValueError(f"cluster_ids length ({len(clusters_list)}) must match score length ({n})")
+
+    diff = cand - base
+    delta_mean = float(np.mean(diff))
+    centered = diff - delta_mean
+
+    cluster_sums: dict[Any, float] = {}
+    for cid, val in zip(clusters_list, centered.tolist()):
+        cluster_sums[cid] = cluster_sums.get(cid, 0.0) + float(val)
+
+    c_count = len(cluster_sums)
+    if c_count < 2:
+        return float(compute_paired_se(base, cand)["se_paired"])
+    if c_count == n:
+        return float(compute_paired_se(base, cand)["se_paired"])
+
+    sum_sq = sum(s * s for s in cluster_sums.values())
+    var_cluster = (float(c_count) / float(c_count - 1)) * (sum_sq / float(n * n))
+    return float(math.sqrt(max(0.0, var_cluster)))
+
+
 def compute_outcome_metrics(
     valid_flags: Sequence[bool | int],
     item_scores: Sequence[float],
@@ -1391,6 +1443,123 @@ def agrapa_paired_gate(
     return proc.result(n_total=n)
 
 
+def bb_edge_holm_gate(
+    suite_e_values: Mapping[str, float],
+    *,
+    alpha: float = 0.05,
+    weights: Mapping[str, float] | None = None,
+    min_e_for_reject: float | None = None,
+) -> dict[str, Any]:
+    """BB-EDGE (arXiv:2609.32248) weighted direct ``e-Holm`` FWER gate across ``K`` benchmark suites.
+
+    Applies step-down direct ``e-Holm`` rejection across arbitrary-dependence e-values ``E_i >= 0``
+    with positive weights ``w_i > 0`` (uniform ``w_i = 1`` by default). At each step with unrejected
+    set ``U`` and remaining weight mass ``W_rem = sum_{j in U} w_j``, suite ``i in U`` has direct
+    ``e-Holm`` threshold ``T_i(U) = max(W_rem / (alpha * w_i), min_e_for_reject)``. Rejecting the
+    highest weighted-e-value eligible suite (largest ``w_i * E_i``) iteratively reduces ``W_rem``
+    while guaranteeing exact ``FWER <= alpha`` under arbitrary cross-suite dependence.
+    """
+    alpha_f = float(alpha)
+    if not math.isfinite(alpha_f) or alpha_f <= 0.0 or alpha_f >= 1.0:
+        raise ValueError(f"alpha must be finite and strictly in (0, 1), got {alpha!r}")
+
+    min_e_f: float | None = None
+    if min_e_for_reject is not None:
+        min_e_f = float(min_e_for_reject)
+        if not math.isfinite(min_e_f) or min_e_f < 0.0:
+            raise ValueError(f"min_e_for_reject must be finite and >= 0.0, got {min_e_for_reject!r}")
+
+    suite_names = list(suite_e_values.keys())
+    if not suite_names:
+        return {
+            "method": "bb_edge_e_holm",
+            "alpha": alpha_f,
+            "n_suites": 0,
+            "n_rejected": 0,
+            "any_rejected": False,
+            "all_rejected": False,
+            "rejected_suites": [],
+            "verdict": "NO_REJECT",
+            "min_e_for_reject": min_e_f,
+            "suites": {},
+        }
+
+    e_map: dict[str, float] = {}
+    w_map: dict[str, float] = {}
+    for name in suite_names:
+        ev = float(suite_e_values[name])
+        if math.isnan(ev) or ev < 0.0:
+            raise ValueError(f"Suite {name!r} e-value must be non-negative and non-NaN, got {suite_e_values[name]!r}")
+        e_map[name] = ev
+        if weights is None:
+            w_val = 1.0
+        else:
+            if name not in weights:
+                raise ValueError(f"Missing weight for suite {name!r}")
+            w_val = float(weights[name])
+            if not math.isfinite(w_val) or w_val <= 0.0:
+                raise ValueError(f"Suite {name!r} weight must be finite and > 0, got {weights[name]!r}")
+        w_map[name] = w_val
+
+    total_weight = sum(w_map.values())
+    remaining: set[str] = set(suite_names)
+    remaining_weight = total_weight
+
+    per_suite: dict[str, dict[str, Any]] = {}
+    rejected_suites: list[str] = []
+    step = 0
+
+    while remaining:
+        step += 1
+        # Evaluate step-down threshold for every remaining suite against remaining weight mass.
+        thresholds = {
+            s: max(remaining_weight / (alpha_f * w_map[s]), min_e_f) if min_e_f is not None else (remaining_weight / (alpha_f * w_map[s]))
+            for s in remaining
+        }
+        eligible = [s for s in remaining if e_map[s] >= thresholds[s]]
+        if not eligible:
+            # Record final step thresholds for all unrejected suites in deterministic order.
+            for s in sorted(remaining, key=lambda k: (-w_map[k] * e_map[k], -e_map[k], k)):
+                per_suite[s] = {
+                    "e_value": e_map[s],
+                    "weight": w_map[s],
+                    "normalized_weight": round(w_map[s] / total_weight, 8),
+                    "threshold": round(thresholds[s], 8),
+                    "rejected": False,
+                    "step": step,
+                }
+            break
+
+        # Reject the highest weighted e-value (equivalently highest e_i / (W_rem / (alpha * w_i))) first.
+        chosen = min(eligible, key=lambda k: (-w_map[k] * e_map[k], -e_map[k], k))
+        per_suite[chosen] = {
+            "e_value": e_map[chosen],
+            "weight": w_map[chosen],
+            "normalized_weight": round(w_map[chosen] / total_weight, 8),
+            "threshold": round(thresholds[chosen], 8),
+            "rejected": True,
+            "step": step,
+        }
+        rejected_suites.append(chosen)
+        remaining.remove(chosen)
+        remaining_weight = sum(w_map[s] for s in remaining)
+
+    ordered_suites = {name: per_suite[name] for name in suite_names}
+    any_rej = bool(rejected_suites)
+    return {
+        "method": "bb_edge_e_holm",
+        "alpha": alpha_f,
+        "n_suites": len(suite_names),
+        "n_rejected": len(rejected_suites),
+        "any_rejected": any_rej,
+        "all_rejected": len(rejected_suites) == len(suite_names),
+        "rejected_suites": rejected_suites,
+        "verdict": "REJECT" if any_rej else "NO_REJECT",
+        "min_e_for_reject": min_e_f,
+        "suites": ordered_suites,
+    }
+
+
 __all__ = [
     "DEFAULT_AGRAPA_ALPHA",
     "DEFAULT_AGRAPA_BET_CAP",
@@ -1404,6 +1573,8 @@ __all__ = [
     "PairedBettingGateResult",
     "SequentialVerdict",
     "agrapa_paired_gate",
+    "bb_edge_holm_gate",
+    "compute_clustered_paired_se",
     "compute_corpus_outcome_metrics",
     "compute_effective_item_scores",
     "compute_outcome_metrics",

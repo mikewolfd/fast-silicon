@@ -72,6 +72,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_v23_track_b_cpu.py \
 		packages/fast-shared/tests/test_rd_winners_cpu.py \
 		packages/fast-shared/tests/test_bench_memory.py \
+		packages/fast-shared/tests/test_bench_substrate_w10_cpu.py \
 		packages/fast-shared/tests/test_hybrid_rerank_cpu.py \
 		packages/fast-shared/tests/test_tmm_cc_fusion_cpu.py \
 		packages/fast-shared/tests/test_maxsim_genrm_cpu.py \
@@ -180,6 +181,7 @@ test-cpu: hw-check
 		tests/test_fs_xzgh_b32_prefix_cal_ocr_cpu.py \
 		tests/test_benchmark_suites_cpu.py \
 		tests/test_benchmark_hardest_cpu.py \
+		tests/test_bench_lib_w10_cpu.py \
 		tests/test_bench_ocr9_tier2_cpu.py \
 		tests/test_leak_check_cpu.py \
 		-k "not mpp_matmul and not _gpu"; \

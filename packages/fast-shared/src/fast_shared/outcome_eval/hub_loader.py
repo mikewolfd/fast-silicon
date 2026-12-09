@@ -2514,6 +2514,103 @@ def load_puredocbench_legal_gov(
     )
 
 
+_PUREDOCBENCH_EN_SUBDIR: dict[str, str] = {
+    "clean": "clean",
+    "digital": "digital_degraded",
+    "real": "real_degraded",
+}
+
+
+def load_puredocbench_en(
+    *,
+    track: str = "clean",
+    max_items: int | None = None,
+    en_root: str | Path | None = None,
+    images_root: str | Path | None = None,
+    cache_dir: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Load locally staged full-corpus English ``puredocbench_en`` pages across ``clean|digital|real`` tracks."""
+    eff_track = str(track or "clean").strip().lower()
+    if eff_track not in _PUREDOCBENCH_EN_SUBDIR:
+        raise ValueError(f"Unsupported PureDocBench track={track!r}; expected 'clean', 'digital', or 'real'")
+
+    base_dir = Path(en_root).expanduser() if en_root is not None else (resolve_cache_dir(cache_dir) / "puredocbench_en")
+    manifest_p = base_dir / "release_manifest_en.csv"
+    if not manifest_p.is_file():
+        cand_manifest = base_dir / "release_manifest_candidate_1475.csv"
+        if cand_manifest.is_file():
+            manifest_p = cand_manifest
+        else:
+            raise FileNotFoundError(
+                f"PureDocBench EN manifest not found under {base_dir}; sync `puredocbench_en` or pass `en_root`."
+            )
+    gt_root = base_dir / "gt"
+    if not gt_root.is_dir():
+        raise FileNotFoundError(f"PureDocBench EN ground-truth directory missing: {gt_root}")
+
+    img_root = Path(images_root).expanduser() if images_root is not None else (base_dir / "images")
+    track_subdir = _PUREDOCBENCH_EN_SUBDIR[eff_track]
+    rel_col = f"{eff_track}_rel"
+
+    items: list[dict[str, Any]] = []
+    with manifest_p.open("r", encoding="utf-8", newline="") as fp:
+        for row in csv.DictReader(fp):
+            gt_rel = str(row.get("gt_rel") or "").strip()
+            if not gt_rel:
+                continue
+            gt_path = gt_root / gt_rel
+            if not gt_path.is_file():
+                continue
+            img_rel = str(row.get(rel_col) or "").strip()
+            img_path: Path | None = None
+            if img_rel:
+                for cand in (img_root / track_subdir / img_rel, img_root / img_rel):
+                    if cand.is_file():
+                        img_path = cand
+                        break
+            if img_path is None:
+                continue
+
+            page = json.loads(gt_path.read_text(encoding="utf-8"))
+            pattr = (page.get("page_info") or {}).get("page_attribute") or {}
+            gold = omnidoc_layout_gold(page)
+            text_blocks = gold["text_blocks"]
+            tables = gold["tables"]
+            equations = gold["equations"]
+
+            if not (text_blocks or tables or equations):
+                continue
+            cat = str(row.get("category") or (Path(gt_rel).parts[0] if Path(gt_rel).parts else "puredocbench_en"))
+            subcat = str(row.get("subcategory") or (Path(gt_rel).parts[1] if len(Path(gt_rel).parts) > 1 else cat))
+            items.append(
+                {
+                    "id": str(row.get("page_id") or gt_rel),
+                    "domain": cat,
+                    "subcategory": subcat,
+                    "track": eff_track,
+                    "image_rel": img_rel,
+                    "image_path": str(img_path),
+                    "data_source": str(pattr.get("data_source") or "puredocbench_en"),
+                    "text_blocks": text_blocks,
+                    "tables": tables,
+                    "equations": equations,
+                    "optional_blocks": gold["optional_blocks"],
+                }
+            )
+
+    if not items:
+        raise FileNotFoundError(
+            f"No ready PureDocBench EN items with images found under {base_dir} (track={eff_track})."
+        )
+    return stratified_sha256_sample(
+        items,
+        dataset_key=f"puredocbench_en:{eff_track}",
+        id_fn=lambda r: r["id"],
+        stratum_fn=lambda r: r["domain"],
+        total_n=max_items,
+    )
+
+
 def stage_tier_datasets(
     tier: str = "tier1",
     *,
@@ -2676,6 +2773,7 @@ __all__ = [
     "load_nanobeir_subset",
     "load_olmocr_bench",
     "load_omnidocbench_en",
+    "load_puredocbench_en",
     "load_puredocbench_legal_gov",
     "load_ragtruth",
     "load_reward_bench_2",
