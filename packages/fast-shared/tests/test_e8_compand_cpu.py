@@ -39,7 +39,7 @@ from fast_shared.e8_lattice import (
     quantize_e8_block,
     quantize_e8_layer_weights,
 )
-from fast_shared.hw_check import supports_metal4_bf16
+from fast_shared.hw_check import supports_apple10_nax, supports_metal4_bf16
 
 
 def _cpu_only_requested() -> bool:
@@ -353,7 +353,7 @@ def test_wc1_c_grouped_all_backends_and_tiles_parity() -> None:
                 configs: list[tuple[str, int | None]] = [("simdgroup", 4), ("simdgroup", 16)]
                 if dev == mx.gpu:
                     configs.append(("simdgroup", 32))
-                    if supports_metal4_bf16():
+                    if supports_apple10_nax() and supports_metal4_bf16():
                         configs.extend([("nax", 16), ("nax", 64)])
                 for backend, bt in configs:
                     y_p = gather_qmm_e8_grouped(
