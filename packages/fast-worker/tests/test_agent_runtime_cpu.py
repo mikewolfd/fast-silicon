@@ -1,0 +1,2998 @@
+"""Unit and integration tests for fast_worker.agent (pull worker & service units).
+
+Pure CPU tests using Python 3.12+ stdlib + pytest only (zero MLX, numpy, or
+fast_shared imports).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import replace
+import fcntl
+import http.server
+import json
+import os
+from pathlib import Path
+import plistlib
+import signal
+import sys
+import threading
+import time
+from typing import Any
+
+import pytest
+
+from fast_worker.agent import (
+    AgentConfig,
+    WorkerAgent,
+    default_service_path,
+    derive_node_id,
+    render_launchd_plist,
+    render_systemd_unit,
+)
+from fast_worker.eviction import EvictionResult, IdleEvictHttpHook
+from fast_worker.executor import ExecutionReceipt, ExecutionSpec, JobExecutor
+from fast_worker.legacy_lock import (
+    DEFAULT_M4_LOCK_PATH,
+    DEFAULT_M5_LOCK_PATH,
+    LegacyLockBusyError,
+)
+from fast_worker.models import (
+    RECEIPT_SCHEMA_VERSION,
+    BurdenState,
+    JobReceipt,
+    JobRecord,
+    JobSpec,
+    JobState,
+    NodeCapabilities,
+    NodeConfig,
+    NodeRecord,
+    NodeTelemetry,
+    Profile,
+    QueueConfig,
+    QuiesceMode,
+    WorkloadClass,
+)
+from fast_worker.placement import PlacementPlan
+from fast_worker.protocol import (
+    DEFAULT_LEASE_TTL_SEC,
+    ClaimResult,
+    ClusterStatus,
+    CoordinatorClient,
+    FencingAbortError,
+    LeaseHeartbeatResult,
+    LogChunk,
+    NotFoundError,
+    ValidationError,
+)
+from fast_worker.quiescence import ContenderProcess, QuiescenceReport
+from fast_worker.store import StateStore
+from fast_worker.telemetry import HostBurdenSample, HostHardwareProfile, ProcessInfo
+
+
+# ---------------------------------------------------------------------------
+# Test Helpers & Fakes
+# ---------------------------------------------------------------------------
+
+
+def _wait_until(
+    predicate: Callable[[], bool],
+    *,
+    timeout: float = 5.0,
+    interval: float = 0.02,
+    message: str = "condition timed out",
+) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(interval)
+    assert predicate(), message
+
+
+class FakeProbe:
+    """Thread-safe configurable TelemetryProbe double."""
+
+    def __init__(
+        self,
+        *,
+        hw: HostHardwareProfile | None = None,
+        sample: HostBurdenSample | None = None,
+        processes: list[ProcessInfo] | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self.hw = hw or HostHardwareProfile(
+            os="darwin",
+            arch="arm64",
+            hostname="studio-node.local",
+            node_id="studio-node",
+            brand="Apple M4 Max",
+            chip_family="M4 Max",
+            hw_model="Mac16,5",
+            mem_gb=64.0,
+            cpu_cores=16,
+            perf_cores=12,
+            eff_cores=4,
+            has_eff_cores=True,
+            gpu_cores=40,
+            has_nax=False,
+            ane_cores=16,
+            os_version="15.0",
+            has_weights=["model-a"],
+        )
+        self._sample = sample or HostBurdenSample(
+            timestamp=time.time(),
+            free_uma_gb=32.0,
+            total_mem_gb=64.0,
+            swap_used_mib=100.0,
+            swap_total_mib=4096.0,
+            swap_delta_10s_mib=0.0,
+            vm_pressure="normal",
+            thermal_state="nominal",
+            agx_device_util_pct=0.0,
+            gpu_cltm_clamped_frac=0.0,
+        )
+        self._processes: list[ProcessInfo] = list(processes or ())
+
+    def set_sample(self, sample: HostBurdenSample) -> None:
+        with self._lock:
+            self._sample = sample
+
+    def update_sample(self, **kwargs: Any) -> None:
+        with self._lock:
+            self._sample = replace(self._sample, timestamp=time.time(), **kwargs)
+
+    def set_processes(self, procs: list[ProcessInfo]) -> None:
+        with self._lock:
+            self._processes = list(procs)
+
+    def probe_hardware(self) -> HostHardwareProfile:
+        return self.hw
+
+    def sample_burden(self) -> HostBurdenSample:
+        with self._lock:
+            return replace(self._sample, timestamp=time.time())
+
+    def list_pgrp_pids(self, pgid: int) -> list[int]:
+        return []
+
+    def read_pgrp_footprint_mib(self, pgid: int) -> float:
+        return 0.0
+
+    def list_processes(self) -> list[ProcessInfo]:
+        with self._lock:
+            return list(self._processes)
+
+
+class FakeCoordinatorClient:
+    """Thread-safe mock CoordinatorClient conforming to protocol.CoordinatorClient."""
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.nodes: dict[str, NodeRecord] = {}
+        self.jobs: dict[str, JobRecord] = {}
+        self.register_calls: list[tuple[str, NodeCapabilities, NodeConfig | None]] = []
+        self.node_heartbeats: list[tuple[str, NodeTelemetry]] = []
+        self.claim_calls: list[tuple[str, NodeTelemetry | None]] = []
+        self.job_heartbeats: list[tuple[str, str, int]] = []
+        self.releases: list[tuple[str, str, int, str]] = []
+        self.completions: list[dict[str, Any]] = []
+        self.log_chunks: dict[str, list[bytes]] = {}
+        self.log_timestamps: dict[str, list[float]] = {}
+        self.complete_timestamps: dict[str, float] = {}
+        self.uploaded_artifacts: list[tuple[str, str, bytes]] = []
+
+        self.claim_handler: Callable[[str, float, NodeTelemetry | None], ClaimResult] | None = None
+        self.heartbeat_node_handler: Callable[[str, NodeTelemetry], NodeRecord] | None = None
+        self.heartbeat_job_handler: (
+            Callable[[str, str, int, float], LeaseHeartbeatResult] | None
+        ) = None
+
+    def health(self) -> dict[str, Any]:
+        return {"ok": True, "service": "fast-worker", "api_version": "v1"}
+
+    def status(
+        self,
+        *,
+        include_why: bool = False,
+        include_terminal: bool = False,
+        queue: str | None = None,
+        limit: int = 100,
+    ) -> ClusterStatus:
+        with self.lock:
+            return ClusterStatus(
+                nodes=list(self.nodes.values()),
+                queues=[],
+                jobs=list(self.jobs.values()),
+                server_time=time.time(),
+            )
+
+    def register_node(
+        self,
+        node_id: str,
+        caps: NodeCapabilities,
+        *,
+        config: NodeConfig | None = None,
+        telemetry: NodeTelemetry | None = None,
+    ) -> NodeRecord:
+        with self.lock:
+            self.register_calls.append((node_id, caps, config))
+            rec = NodeRecord(
+                node_id=node_id,
+                caps=caps,
+                config=config or NodeConfig(),
+                telemetry=telemetry or NodeTelemetry(),
+                status="online",
+                registered_at=time.time(),
+                last_heartbeat_at=time.time(),
+            )
+            self.nodes[node_id] = rec
+            return rec
+
+    def heartbeat_node(self, node_id: str, telemetry: NodeTelemetry) -> NodeRecord:
+        with self.lock:
+            self.node_heartbeats.append((node_id, telemetry))
+            handler = self.heartbeat_node_handler
+        if handler is not None:
+            return handler(node_id, telemetry)
+        with self.lock:
+            rec = self.nodes.get(node_id)
+            if rec is None:
+                raise NotFoundError(f"node {node_id!r} not found")
+            rec.telemetry = telemetry
+            rec.last_heartbeat_at = time.time()
+            return rec
+
+    def list_nodes(self) -> list[NodeRecord]:
+        with self.lock:
+            return list(self.nodes.values())
+
+    def update_node(self, node_id: str, updates: dict[str, Any]) -> NodeRecord:
+        with self.lock:
+            rec = self.nodes[node_id]
+            for key, val in updates.items():
+                setattr(rec.config, key, val)
+            return rec
+
+    def list_queues(self) -> list[QueueConfig]:
+        return []
+
+    def upsert_queue(self, config: QueueConfig) -> QueueConfig:
+        return config
+
+    def update_queue(self, name: str, updates: dict[str, Any]) -> QueueConfig:
+        return QueueConfig(name=name)
+
+    def submit_job(self, spec: JobSpec) -> JobRecord:
+        with self.lock:
+            jid = f"job-{len(self.jobs) + 1}"
+            rec = JobRecord(job_id=jid, spec=spec, state=JobState.QUEUED, enqueued_at=time.time())
+            self.jobs[jid] = rec
+            return rec
+
+    def list_jobs(
+        self,
+        *,
+        state: str | None = None,
+        queue: str | None = None,
+        node_id: str | None = None,
+        group: str | None = None,
+        include_terminal: bool = True,
+        limit: int = 100,
+    ) -> list[JobRecord]:
+        with self.lock:
+            return list(self.jobs.values())
+
+    def get_job(self, job_id: str) -> JobRecord:
+        with self.lock:
+            rec = self.jobs.get(job_id)
+            if rec is None:
+                raise NotFoundError(f"job {job_id!r} not found")
+            return rec
+
+    def tune_job(self, job_id: str, updates: dict[str, Any]) -> JobRecord:
+        return self.get_job(job_id)
+
+    def cancel_job(self, job_id: str, *, reason: str | None = None) -> JobRecord:
+        rec = self.get_job(job_id)
+        rec.cancel_requested = True
+        return rec
+
+    def claim_job(
+        self,
+        node_id: str,
+        *,
+        lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+        telemetry: NodeTelemetry | None = None,
+    ) -> ClaimResult:
+        with self.lock:
+            self.claim_calls.append((node_id, telemetry))
+            handler = self.claim_handler
+        if handler is not None:
+            return handler(node_id, lease_ttl_sec, telemetry)
+        return ClaimResult(job=None, retry_after_sec=0.05)
+
+    def heartbeat_job(
+        self,
+        job_id: str,
+        node_id: str,
+        fencing_token: int,
+        *,
+        lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+    ) -> LeaseHeartbeatResult:
+        with self.lock:
+            self.job_heartbeats.append((job_id, node_id, fencing_token))
+            handler = self.heartbeat_job_handler
+        if handler is not None:
+            return handler(job_id, node_id, fencing_token, lease_ttl_sec)
+        return LeaseHeartbeatResult(
+            abort=False,
+            cancel_requested=False,
+            lease_expires_at=time.time() + lease_ttl_sec,
+        )
+
+    def release_job(
+        self,
+        job_id: str,
+        node_id: str,
+        fencing_token: int,
+        *,
+        reason: str = "external_flock_busy",
+    ) -> JobRecord:
+        with self.lock:
+            self.releases.append((job_id, node_id, fencing_token, reason))
+            rec = self.jobs.get(job_id)
+            if rec is None:
+                rec = JobRecord(
+                    job_id=job_id,
+                    spec=JobSpec(cmd=["true"]),
+                    state=JobState.QUEUED,
+                )
+            else:
+                rec.state = JobState.QUEUED
+                rec.attempts = max(0, rec.attempts - 1)
+                rec.node_id = None
+            return rec
+
+    def complete_job(
+        self,
+        job_id: str,
+        node_id: str,
+        fencing_token: int,
+        *,
+        state: JobState | str,
+        exit_code: int | None = None,
+        failure_reason: str | None = None,
+        receipt: dict[str, Any] | JobReceipt | None = None,
+        artifact_ids: list[str] | None = None,
+    ) -> JobRecord:
+        with self.lock:
+            receipt_dict = receipt.to_dict() if isinstance(receipt, JobReceipt) else receipt
+            self.complete_timestamps[job_id] = time.monotonic()
+            self.completions.append(
+                {
+                    "job_id": job_id,
+                    "node_id": node_id,
+                    "fencing_token": fencing_token,
+                    "state": str(state),
+                    "exit_code": exit_code,
+                    "failure_reason": failure_reason,
+                    "receipt": receipt_dict,
+                    "artifact_ids": list(artifact_ids or ()),
+                }
+            )
+            rec = self.jobs.get(job_id)
+            if rec is None:
+                rec = JobRecord(
+                    job_id=job_id,
+                    spec=JobSpec(cmd=["true"]),
+                    state=JobState(str(state)),
+                )
+            else:
+                rec.state = JobState(str(state))
+                rec.exit_code = exit_code
+                rec.failure_reason = failure_reason
+                rec.receipt = dict(receipt_dict) if receipt_dict is not None else None
+                rec.artifact_ids = list(artifact_ids or ())
+            return rec
+
+    def append_job_logs(
+        self,
+        job_id: str,
+        node_id: str,
+        fencing_token: int,
+        data: bytes | str,
+    ) -> dict[str, Any]:
+        raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        with self.lock:
+            self.log_chunks.setdefault(job_id, []).append(raw)
+            self.log_timestamps.setdefault(job_id, []).append(time.monotonic())
+            total = sum(len(c) for c in self.log_chunks[job_id])
+        return {"ok": True, "next_offset": total, "truncated": False}
+
+    def read_job_logs(
+        self,
+        job_id: str,
+        *,
+        offset: int = 0,
+        limit: int = 65536,
+        wait_ms: int = 0,
+    ) -> LogChunk:
+        with self.lock:
+            raw = b"".join(self.log_chunks.get(job_id, []))
+        sliced = raw[offset : offset + limit]
+        return LogChunk(
+            offset=offset,
+            next_offset=offset + len(sliced),
+            data=sliced.decode("utf-8", errors="replace"),
+            eof=True,
+            truncated=False,
+        )
+
+    def upload_bundle(self, data: bytes, *, sha256: str | None = None) -> dict[str, Any]:
+        return {"bundle_id": sha256 or "0" * 64, "sha256": sha256 or "0" * 64, "size_bytes": len(data)}
+
+    def download_bundle(self, bundle_id: str) -> bytes:
+        return b""
+
+    def upload_artifact(
+        self,
+        job_id: str,
+        name: str,
+        data: bytes,
+        *,
+        node_id: str,
+        fencing_token: int,
+    ) -> dict[str, Any]:
+        with self.lock:
+            self.uploaded_artifacts.append((job_id, name, data))
+        return {"job_id": job_id, "name": name, "size_bytes": len(data), "sha256": "0" * 64}
+
+    def download_artifact(self, job_id: str, name: str) -> bytes:
+        return b""
+
+
+class MockHandle:
+    """Deterministic RunningProcessHandle double with pause/demote/cancel tracking."""
+
+    def __init__(
+        self,
+        spec: ExecutionSpec,
+        *,
+        pgid: int,
+        finish_event: threading.Event | None = None,
+        exit_code: int = 0,
+        pinned_cores: list[int] | None = None,
+    ) -> None:
+        self.spec = spec
+        self._pgid = pgid
+        self._finish_event = finish_event or threading.Event()
+        self._exit_code = exit_code
+        self._plan = PlacementPlan(
+            effective_tier=spec.placement.core_tier,
+            preexec_affinity=pinned_cores,
+        )
+        self._lock = threading.Lock()
+        self._running = True
+        self._paused = False
+        self._demoted = False
+        self.pause_calls = 0
+        self.resume_calls = 0
+        self.demote_calls = 0
+        self.promote_calls = 0
+        self.cancel_reasons: list[str] = []
+        self._started_at = time.time()
+        self._started_mono = time.monotonic()
+
+    @property
+    def job_id(self) -> str:
+        return self.spec.job_id
+
+    @property
+    def pid(self) -> int:
+        return self._pgid
+
+    @property
+    def pgid(self) -> int:
+        return self._pgid
+
+    @property
+    def plan(self) -> PlacementPlan:
+        return self._plan
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._running
+
+    @property
+    def is_paused(self) -> bool:
+        with self._lock:
+            return self._paused
+
+    @property
+    def is_demoted(self) -> bool:
+        with self._lock:
+            return self._demoted
+
+    def demote(self) -> list[int]:
+        if not self.spec.demotable:
+            raise RuntimeError(f"Job {self.spec.job_id} is not demotable")
+        with self._lock:
+            if not self._running:
+                return []
+            self._demoted = True
+            self.demote_calls += 1
+            return [self._pgid]
+
+    def promote(self) -> list[int]:
+        with self._lock:
+            if not self._running:
+                return []
+            self._demoted = False
+            self.promote_calls += 1
+            return [self._pgid]
+
+    def pause(self) -> bool:
+        if not self.spec.pausable:
+            raise RuntimeError(f"Job {self.spec.job_id} is not pausable")
+        with self._lock:
+            if not self._running:
+                return False
+            self._paused = True
+            self.pause_calls += 1
+            return True
+
+    def resume(self) -> bool:
+        with self._lock:
+            if not self._running:
+                return False
+            self._paused = False
+            self.resume_calls += 1
+            return True
+
+    def cancel(self, reason: str = "cancelled") -> None:
+        with self._lock:
+            self.cancel_reasons.append(reason)
+        self._finish_event.set()
+
+    def finish(self) -> None:
+        self._finish_event.set()
+
+    def wait(self, timeout: float | None = None) -> ExecutionReceipt:
+        done = self._finish_event.wait(timeout=timeout)
+        if not done:
+            raise TimeoutError(f"MockHandle({self.spec.job_id}) wait timed out")
+        with self._lock:
+            self._running = False
+            self._paused = False
+            self._demoted = False
+            cancelled = bool(self.cancel_reasons)
+            reason = self.cancel_reasons[0] if cancelled else None
+            demoted_count = self.demote_calls
+            paused_count = self.pause_calls
+        state = "cancelled" if cancelled else ("succeeded" if self._exit_code == 0 else "failed")
+        return ExecutionReceipt(
+            schema_version=RECEIPT_SCHEMA_VERSION,
+            job_id=self.spec.job_id,
+            state=state,
+            exit_code=None if cancelled else self._exit_code,
+            failure_reason=reason,
+            started_at=self._started_at,
+            finished_at=time.time(),
+            duration_s=max(0.0, time.monotonic() - self._started_mono),
+            peak_pgrp_footprint_mib=12.5,
+            end_pgrp_footprint_mib=8.0,
+            placement_tier=self._plan.effective_tier,
+            legacy_lock_path=self.spec.legacy_lock_path,
+            demoted_count=demoted_count,
+            paused_count=paused_count,
+        )
+
+
+class MockExecutor:
+    """Executor double returning controllable MockHandle instances per job_id."""
+
+    def __init__(
+        self,
+        *,
+        on_launch: Callable[[ExecutionSpec], MockHandle] | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._next_pgid = 50_000
+        self.handles: dict[str, MockHandle] = {}
+        self.specs: dict[str, ExecutionSpec] = {}
+        self.finish_events: dict[str, threading.Event] = {}
+        self._on_launch = on_launch
+
+    def launch(self, spec: ExecutionSpec) -> MockHandle:
+        with self._lock:
+            self.specs[spec.job_id] = spec
+            if self._on_launch is not None:
+                handle = self._on_launch(spec)
+            else:
+                pgid = self._next_pgid
+                self._next_pgid += 1
+                ev = self.finish_events.setdefault(spec.job_id, threading.Event())
+                handle = MockHandle(spec, pgid=pgid, finish_event=ev)
+            self.handles[spec.job_id] = handle
+            return handle
+
+
+def _make_job(
+    job_id: str,
+    *,
+    profile: Profile = Profile.CPU,
+    cmd: list[str] | None = None,
+    fencing_token: int = 1,
+    attempts: int = 1,
+    **overrides: Any,
+) -> JobRecord:
+    spec = JobSpec.from_profile(profile, cmd or [sys.executable, "-c", "print('ok')"], **overrides)
+    now = time.time()
+    return JobRecord(
+        job_id=job_id,
+        spec=spec,
+        state=JobState.RUNNING,
+        created_at=now - 1.0,
+        enqueued_at=now - 0.5,
+        started_at=now,
+        fencing_token=fencing_token,
+        attempts=attempts,
+    )
+
+
+def _start_mock_evict_server(
+    responses: list[dict[str, Any]],
+) -> tuple[http.server.ThreadingHTTPServer, str, list[str]]:
+    """Run a tiny local HTTP server exposing /v1/lifecycle/evict and /v1/lifecycle."""
+    calls: list[str] = []
+    idx_lock = threading.Lock()
+    state = {"idx": 0}
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _reply(self) -> None:
+            with idx_lock:
+                calls.append(f"{self.command} {self.path}")
+                pos = min(state["idx"], len(responses) - 1)
+                payload = responses[pos]
+                if self.command == "POST":
+                    state["idx"] += 1
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length > 0:
+                self.rfile.read(length)
+            self._reply()
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._reply()
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    return httpd, f"http://127.0.0.1:{port}", calls
+
+
+# ---------------------------------------------------------------------------
+# 1. Deterministic node_id, Boot Probe, Legacy Lock Auto-Resolution & Zero Deps
+# ---------------------------------------------------------------------------
+
+
+def test_derive_node_id_and_boot_probe_auto_lock(tmp_path: Path) -> None:
+    # Hard invariant: zero forbidden ML/repo imports.
+    assert "mlx" not in sys.modules
+    assert "fast_shared" not in sys.modules
+    assert "numpy" not in sys.modules
+
+    assert isinstance(FakeCoordinatorClient(), CoordinatorClient)
+    assert derive_node_id("My_Mac-Studio.local") == "my_mac-studio"
+    assert derive_node_id("  GPU Node 01  ") == "gpu-node-01"
+    assert derive_node_id(None, hostname="Build-Box-02.example.lan") == "build-box-02"
+    assert derive_node_id("...") == "node"
+    assert len(derive_node_id("a" * 200)) <= 128
+
+    with pytest.raises(ValidationError):
+        derive_node_id(123)  # type: ignore[arg-type]
+
+    # Auto legacy lock resolution: M5 -> DEFAULT_M5_LOCK_PATH, M4 -> DEFAULT_M4_LOCK_PATH, Linux -> None.
+    m5_probe = FakeProbe(
+        hw=HostHardwareProfile(
+            os="darwin",
+            arch="arm64",
+            hostname="m5-studio.local",
+            node_id="m5-studio",
+            brand="Apple M5 Max",
+            chip_family="M5 Max",
+            hw_model="Mac17,1",
+            mem_gb=128.0,
+            cpu_cores=16,
+            perf_cores=16,
+            eff_cores=0,
+            has_eff_cores=False,
+            gpu_cores=40,
+            has_nax=True,
+            ane_cores=16,
+            os_version="16.0",
+        )
+    )
+    client_m5 = FakeCoordinatorClient()
+    agent_m5 = WorkerAgent(
+        client_m5,
+        AgentConfig(state_dir=tmp_path / "m5", tags=("lab",), has_weights=("w1",)),
+        probe=m5_probe,
+        executor=MockExecutor(),  # type: ignore[arg-type]
+    )
+    assert agent_m5.node_id == "m5-studio"
+    agent_m5.start()
+    try:
+        assert len(client_m5.register_calls) == 1
+        reg_id, reg_caps, reg_cfg = client_m5.register_calls[0]
+        assert reg_id == "m5-studio"
+        assert reg_caps.has_nax is True
+        assert reg_caps.gpu_cores == 40
+        assert reg_caps.tags == ["lab"]
+        assert reg_caps.has_weights == ["w1"]
+        assert reg_cfg is not None
+        assert reg_cfg.legacy_gpu_lock_path == DEFAULT_M5_LOCK_PATH
+    finally:
+        agent_m5.shutdown(grace_sec=0.5)
+
+    # M4 Darwin -> DEFAULT_M4_LOCK_PATH.
+    client_m4 = FakeCoordinatorClient()
+    agent_m4 = WorkerAgent(
+        client_m4,
+        AgentConfig(state_dir=tmp_path / "m4"),
+        probe=FakeProbe(),
+        executor=MockExecutor(),  # type: ignore[arg-type]
+    )
+    agent_m4.start()
+    try:
+        assert client_m4.register_calls[0][2] is not None
+        assert client_m4.register_calls[0][2].legacy_gpu_lock_path == DEFAULT_M4_LOCK_PATH
+    finally:
+        agent_m4.shutdown(grace_sec=0.5)
+
+    # Linux / no GPU -> legacy_gpu_lock_path is None.
+    linux_probe = FakeProbe(
+        hw=HostHardwareProfile(
+            os="linux",
+            arch="x86_64",
+            hostname="linux-worker.internal",
+            node_id="linux-worker",
+            brand="AMD EPYC",
+            chip_family=None,
+            hw_model="epyc",
+            mem_gb=64.0,
+            cpu_cores=32,
+            perf_cores=32,
+            eff_cores=0,
+            has_eff_cores=False,
+            gpu_cores=0,
+            has_nax=False,
+            ane_cores=0,
+            os_version="6.8",
+        )
+    )
+    client_lin = FakeCoordinatorClient()
+    agent_lin = WorkerAgent(
+        client_lin,
+        AgentConfig(state_dir=tmp_path / "lin"),
+        probe=linux_probe,
+        executor=MockExecutor(),  # type: ignore[arg-type]
+    )
+    agent_lin.start()
+    try:
+        assert agent_lin.node_id == "linux-worker"
+        assert client_lin.register_calls[0][2] is not None
+        assert client_lin.register_calls[0][2].legacy_gpu_lock_path is None
+    finally:
+        agent_lin.shutdown(grace_sec=0.5)
+
+
+def test_heartbeat_404_reregisters_and_syncs_operator_drain(tmp_path: Path) -> None:
+    client = FakeCoordinatorClient()
+    probe = FakeProbe()
+    hb_count = 0
+
+    def _hb_handler(node_id: str, telemetry: NodeTelemetry) -> NodeRecord:
+        nonlocal hb_count
+        hb_count += 1
+        if hb_count == 1:
+            raise NotFoundError("coordinator restarted")
+        rec = client.nodes[node_id]
+        rec.telemetry = telemetry
+        rec.config.drain = True
+        return rec
+
+    client.heartbeat_node_handler = _hb_handler
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            burden_interval_sec=0.05,
+            claim_poll_sec=0.05,
+            legacy_gpu_lock_path=None,
+        ),
+        probe=probe,
+        executor=MockExecutor(),  # type: ignore[arg-type]
+    )
+    agent.start()
+    try:
+        _wait_until(lambda: len(client.register_calls) >= 2, message="expected 404 re-register")
+        _wait_until(lambda: hb_count >= 2, message="expected 2nd heartbeat syncing drain")
+        # After operator drain=True synced, claims stop.
+        claims_after_drain = len(client.claim_calls)
+        time.sleep(0.15)
+        assert len(client.claim_calls) <= claims_after_drain + 1
+    finally:
+        agent.shutdown(grace_sec=0.5)
+
+
+# ---------------------------------------------------------------------------
+# 2. Strict Reservation State Machine (Pause + Drain + Evict + Quiesce + Resume)
+# ---------------------------------------------------------------------------
+
+
+def test_strict_reservation_pauses_drains_evicts_quiesces_and_resumes(tmp_path: Path) -> None:
+    # Real local HTTP server verifying IdleEvictHttpHook P1-5 contract:
+    # 1st POST returns evicted=False, state=LOADED, active_requests=1 -> must retry!
+    # 2nd POST returns evicted=True, state=UNLOADED, active_requests=0 -> succeeds!
+    httpd, server_url, evict_http_calls = _start_mock_evict_server(
+        [
+            {"evicted": False, "lifecycle": {"state": "LOADED", "active_requests": 1}},
+            {"evicted": True, "lifecycle": {"state": "UNLOADED", "active_requests": 0}},
+        ]
+    )
+    try:
+        client = FakeCoordinatorClient()
+        probe = FakeProbe()
+        mock_exec = MockExecutor()
+
+        cpu_pausable = _make_job("cpu-pause", profile=Profile.CPU, pausable=True)
+        cpu_nonpausable = _make_job("cpu-drain", profile=Profile.CPU, pausable=False)
+        bench_job = _make_job("bench-1", profile=Profile.BENCH, min_free_mem_gb=6.0)
+        client.jobs["bench-1"] = bench_job
+
+        # Contender present during initial quiescence checks, cleared once evictor runs.
+        quiesce_checks = {"count": 0}
+        quiesce_ready = threading.Event()
+
+        def _quiesce_checker(**kwargs: Any) -> QuiescenceReport:
+            quiesce_checks["count"] += 1
+            if not quiesce_ready.is_set():
+                return QuiescenceReport(
+                    quiescent=False,
+                    contender_count=1,
+                    categories=["browser"],
+                    contenders=[
+                        ContenderProcess(
+                            pid=9999,
+                            ppid=1,
+                            pgid=9999,
+                            cpu_pct=12.0,
+                            category="browser",
+                            command="Chromium Helper",
+                        )
+                    ],
+                    agx_util_pct=0.0,
+                    external_flock_held=False,
+                    reason="external_contenders:browser",
+                )
+            return QuiescenceReport(
+                quiescent=True,
+                contender_count=0,
+                categories=[],
+                contenders=[],
+                agx_util_pct=1.0,
+                external_flock_held=False,
+                reason="quiescent",
+            )
+
+        claim_stage = {"n": 0}
+
+        def _claim_handler(
+            node_id: str, lease_ttl_sec: float, telemetry: NodeTelemetry | None
+        ) -> ClaimResult:
+            claim_stage["n"] += 1
+            n = claim_stage["n"]
+            if n == 1:
+                return ClaimResult(job=cpu_pausable)
+            if n == 2:
+                return ClaimResult(job=cpu_nonpausable)
+            if n == 3:
+                return ClaimResult(
+                    job=None,
+                    needs_strict_drain=True,
+                    reserved_job_id="bench-1",
+                    retry_after_sec=0.05,
+                    reason="strict_needs_drain",
+                )
+            if n == 4:
+                # Must only be called AFTER pause, drain, eviction, and strict quiescence!
+                assert mock_exec.handles["cpu-pause"].is_paused is True
+                assert mock_exec.handles["cpu-drain"].is_running is False
+                assert len(evict_http_calls) >= 2
+                assert quiesce_ready.is_set()
+                return ClaimResult(job=bench_job)
+            return ClaimResult(job=None, retry_after_sec=0.05)
+
+        client.claim_handler = _claim_handler
+        evictor = IdleEvictHttpHook(http_timeout_sec=1.0, poll_interval_sec=0.02, max_backoff_sec=0.05)
+
+        agent = WorkerAgent(
+            client,
+            AgentConfig(
+                state_dir=tmp_path / "state",
+                legacy_gpu_lock_path=None,
+                evict_server_urls=(server_url,),
+                burden_interval_sec=0.5,
+                claim_poll_sec=0.03,
+                strict_drain_timeout_sec=5.0,
+                strict_quiesce_wait_sec=5.0,
+            ),
+            probe=probe,
+            executor=mock_exec,  # type: ignore[arg-type]
+            evictor=evictor,
+            quiescence_checker=_quiesce_checker,
+        )
+        agent.start()
+        try:
+            # Wait for cpu-pause to be paused while cpu-drain is still running.
+            _wait_until(
+                lambda: "cpu-pause" in mock_exec.handles and mock_exec.handles["cpu-pause"].is_paused,
+                message="pausable CPU job was not paused during strict reservation",
+            )
+            assert mock_exec.handles["cpu-pause"].pause_calls == 1
+            assert mock_exec.handles["cpu-drain"].pause_calls == 0
+            assert "bench-1" not in mock_exec.handles
+
+            # Let non-pausable CPU job finish draining.
+            mock_exec.handles["cpu-drain"].finish()
+
+            # Wait until HTTP eviction reaches UNLOADED (at least 2 POSTs).
+            _wait_until(
+                lambda: len(evict_http_calls) >= 2,
+                message="IdleEvictHttpHook did not retry until UNLOADED",
+            )
+            # Bench must STILL wait while external contender is present.
+            time.sleep(0.1)
+            assert "bench-1" not in mock_exec.handles
+
+            # Clear external contender -> strict quiescence passes -> bench launches!
+            probe.update_sample(swap_used_mib=110.0, swap_delta_10s_mib=0.0)
+            quiesce_ready.set()
+            _wait_until(lambda: "bench-1" in mock_exec.handles, message="bench job did not launch")
+
+            # While bench runs, cpu-pause stays paused.
+            assert mock_exec.handles["cpu-pause"].is_paused is True
+            assert mock_exec.handles["cpu-pause"].resume_calls == 0
+
+            # Complete bench job -> cpu-pause MUST be resumed in finally!
+            probe.update_sample(swap_used_mib=115.0, swap_delta_10s_mib=0.0)
+            mock_exec.handles["bench-1"].finish()
+
+            _wait_until(
+                lambda: mock_exec.handles["cpu-pause"].resume_calls == 1,
+                message="paused CPU job was not resumed after bench completion",
+            )
+            assert mock_exec.handles["cpu-pause"].is_paused is False
+
+            # Finish paused CPU job cleanly and verify bench receipt.
+            mock_exec.handles["cpu-pause"].finish()
+            _wait_until(
+                lambda: any(c["job_id"] == "bench-1" for c in client.completions),
+                message="bench completion not recorded",
+            )
+            bench_comp = next(c for c in client.completions if c["job_id"] == "bench-1")
+            assert bench_comp["state"] == "succeeded"
+            receipt = JobReceipt.from_dict(bench_comp["receipt"])
+            assert receipt.evicted_servers == [server_url]
+            assert receipt.quiesce_mode == "strict"
+            assert receipt.swap_delta_mib == pytest.approx(5.0)
+        finally:
+            for h in list(mock_exec.handles.values()):
+                h.finish()
+            agent.shutdown(grace_sec=1.0)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_strict_reservation_aborts_resumes_and_heartbeats_contended_on_timeout(
+    tmp_path: Path,
+) -> None:
+    client = FakeCoordinatorClient()
+    probe = FakeProbe()
+    mock_exec = MockExecutor()
+
+    cpu_pausable = _make_job("cpu-p", profile=Profile.CPU, pausable=True)
+    claim_stage = {"n": 0}
+
+    def _claim_handler(
+        node_id: str, lease_ttl_sec: float, telemetry: NodeTelemetry | None
+    ) -> ClaimResult:
+        claim_stage["n"] += 1
+        if claim_stage["n"] == 1:
+            return ClaimResult(job=cpu_pausable)
+        if claim_stage["n"] == 2:
+            return ClaimResult(
+                job=None,
+                needs_strict_drain=True,
+                reserved_job_id="bench-blocked",
+                retry_after_sec=0.05,
+            )
+        return ClaimResult(job=None, retry_after_sec=0.05)
+
+    client.claim_handler = _claim_handler
+
+    # Permanent external contention blocks strict quiescence until timeout.
+    always_contended = lambda **_: QuiescenceReport(  # noqa: E731
+        quiescent=False,
+        contender_count=1,
+        categories=["browser"],
+        contenders=[],
+        agx_util_pct=20.0,
+        external_flock_held=False,
+        reason="external_contenders:browser",
+    )
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=1.0,
+            claim_poll_sec=0.03,
+            strict_drain_timeout_sec=1.0,
+            strict_quiesce_wait_sec=0.12,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+        quiescence_checker=always_contended,
+    )
+    agent.start()
+    try:
+        # Paused CPU job should be paused then resumed once strict quiescence times out.
+        _wait_until(
+            lambda: (
+                "cpu-p" in mock_exec.handles
+                and mock_exec.handles["cpu-p"].pause_calls == 1
+                and mock_exec.handles["cpu-p"].resume_calls == 1
+            ),
+            message="paused job was not resumed after strict quiescence timeout",
+        )
+        _wait_until(
+            lambda: any(
+                tel.burden_state == BurdenState.CONTENDED_EXTERNAL
+                for _, tel in client.node_heartbeats
+            ),
+            message="CONTENDED_EXTERNAL heartbeat was not pushed on strict quiescence failure",
+        )
+    finally:
+        for h in list(mock_exec.handles.values()):
+            h.finish()
+        agent.shutdown(grace_sec=1.0)
+
+
+def test_direct_strict_claim_releases_when_eviction_or_quiescence_fails(tmp_path: Path) -> None:
+    client = FakeCoordinatorClient()
+    probe = FakeProbe()
+    mock_exec = MockExecutor()
+    bench_job = _make_job("bench-direct", profile=Profile.BENCH, fencing_token=3)
+
+    dispatched = {"done": False}
+
+    def _claim_handler(
+        node_id: str, lease_ttl_sec: float, telemetry: NodeTelemetry | None
+    ) -> ClaimResult:
+        if not dispatched["done"]:
+            dispatched["done"] = True
+            return ClaimResult(job=bench_job)
+        return ClaimResult(job=None, retry_after_sec=0.05)
+
+    client.claim_handler = _claim_handler
+
+    class _BusyEvictor:
+        def evict(self, url: str, *, timeout_sec: float = 10.0) -> EvictionResult:
+            return EvictionResult(
+                url=url,
+                ok=False,
+                state="LOADED",
+                evicted=False,
+                active_requests=2,
+                attempts=1,
+                elapsed_ms=5.0,
+                reason="server_busy",
+            )
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            legacy_gpu_lock_path=None,
+            evict_server_urls=("http://127.0.0.1:9999",),
+            claim_poll_sec=0.03,
+            strict_quiesce_wait_sec=0.1,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+        evictor=_BusyEvictor(),
+    )
+    agent.start()
+    try:
+        _wait_until(
+            lambda: len(client.releases) == 1,
+            message="direct strict job was not released on eviction failure",
+        )
+        assert client.releases[0] == ("bench-direct", agent.node_id, 3, "strict_quiescence_contended")
+        assert "bench-direct" not in mock_exec.handles
+        assert any(
+            tel.burden_state == BurdenState.CONTENDED_EXTERNAL
+            for _, tel in client.node_heartbeats
+        )
+    finally:
+        agent.shutdown(grace_sec=0.5)
+
+
+# ---------------------------------------------------------------------------
+# 3. PGID-Wide Soft Demotion & Refcounted Re-Promotion + Fork-Straggler Guard
+# ---------------------------------------------------------------------------
+
+
+def test_soft_demotion_refcounted_repromotion_and_straggler_guard(tmp_path: Path) -> None:
+    client = FakeCoordinatorClient()
+    probe = FakeProbe()
+    mock_exec = MockExecutor()
+
+    cpu_demotable = _make_job("cpu-dem", profile=Profile.CPU, demotable=True)
+    cpu_pinned = _make_job("cpu-nodem", profile=Profile.CPU, demotable=False)
+    gpu_1 = _make_job("gpu-1", profile=Profile.GPU, quiesce=QuiesceMode.SOFT)
+    soft_2 = _make_job(
+        "soft-2",
+        profile=Profile.ANE,
+        quiesce=QuiesceMode.SOFT,
+        demotable=False,
+    )
+
+    queue_to_dispatch: list[JobRecord] = [cpu_demotable, cpu_pinned]
+    q_lock = threading.Lock()
+
+    def _claim_handler(
+        node_id: str, lease_ttl_sec: float, telemetry: NodeTelemetry | None
+    ) -> ClaimResult:
+        with q_lock:
+            if queue_to_dispatch:
+                return ClaimResult(job=queue_to_dispatch.pop(0))
+        return ClaimResult(job=None, retry_after_sec=0.02)
+
+    client.claim_handler = _claim_handler
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.06,
+            claim_poll_sec=0.02,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+    )
+    agent.start()
+    try:
+        _wait_until(
+            lambda: "cpu-dem" in mock_exec.handles and "cpu-nodem" in mock_exec.handles,
+            message="initial CPU jobs did not start",
+        )
+        assert mock_exec.handles["cpu-dem"].is_demoted is False
+        assert mock_exec.handles["cpu-nodem"].demote_calls == 0
+
+        # Launch gpu-1 -> cpu-dem must be demoted; cpu-nodem must stay untouched.
+        with q_lock:
+            queue_to_dispatch.append(gpu_1)
+        _wait_until(
+            lambda: "gpu-1" in mock_exec.handles and mock_exec.handles["cpu-dem"].is_demoted,
+            message="cpu-dem was not demoted when gpu-1 started",
+        )
+        assert mock_exec.handles["cpu-nodem"].demote_calls == 0
+
+        # Launch overlapping soft-2 while gpu-1 is still active (refcount = 2).
+        with q_lock:
+            queue_to_dispatch.append(soft_2)
+        _wait_until(lambda: "soft-2" in mock_exec.handles, message="soft-2 did not start")
+
+        # Finish gpu-1: soft-2 is STILL active (refcount = 1), so cpu-dem MUST NOT be promoted!
+        mock_exec.handles["gpu-1"].finish()
+        _wait_until(
+            lambda: any(c["job_id"] == "gpu-1" for c in client.completions),
+            message="gpu-1 completion missing",
+        )
+        demotes_before_straggler = mock_exec.handles["cpu-dem"].demote_calls
+        assert mock_exec.handles["cpu-dem"].is_demoted is True
+        assert mock_exec.handles["cpu-dem"].promote_calls == 0
+
+        # Fork-straggler guard in burden loop re-applies demote() while soft-2 stays active!
+        _wait_until(
+            lambda: mock_exec.handles["cpu-dem"].demote_calls > demotes_before_straggler,
+            message="PGID fork-straggler guard did not re-apply demote()",
+        )
+        assert mock_exec.handles["cpu-dem"].promote_calls == 0
+
+        # Finish soft-2 -> refcount hits 0 -> cpu-dem MUST be promoted!
+        mock_exec.handles["soft-2"].finish()
+        _wait_until(
+            lambda: mock_exec.handles["cpu-dem"].promote_calls == 1,
+            message="cpu-dem was not re-promoted after all overlapping soft/GPU jobs finished",
+        )
+        assert mock_exec.handles["cpu-dem"].is_demoted is False
+        assert mock_exec.handles["cpu-nodem"].demote_calls == 0
+    finally:
+        for h in list(mock_exec.handles.values()):
+            h.finish()
+        agent.shutdown(grace_sec=1.0)
+
+
+# ---------------------------------------------------------------------------
+# 4. Non-Blocking LegacyLockBusyError -> CONTENDED_EXTERNAL + release_job
+# ---------------------------------------------------------------------------
+
+
+def test_legacy_lock_busy_pushes_contended_heartbeat_and_releases_without_burning_retries(
+    tmp_path: Path,
+) -> None:
+    lock_file = tmp_path / "m4_test.lock"
+    lock_file.write_text("", encoding="utf-8")
+
+    # Hold exclusive flock externally (simulating a standalone legacy script).
+    ext_fd = os.open(str(lock_file), os.O_RDWR)
+    fcntl.flock(ext_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        client = FakeCoordinatorClient()
+        probe = FakeProbe()
+        gpu_job = _make_job(
+            "gpu-lock-test",
+            profile=Profile.GPU,
+            cmd=[sys.executable, "-c", "print('should not run')"],
+            fencing_token=7,
+            attempts=1,
+        )
+        client.jobs["gpu-lock-test"] = gpu_job
+
+        dispatched = {"done": False}
+
+        def _claim_handler(
+            node_id: str, lease_ttl_sec: float, telemetry: NodeTelemetry | None
+        ) -> ClaimResult:
+            if not dispatched["done"]:
+                dispatched["done"] = True
+                return ClaimResult(job=gpu_job)
+            return ClaimResult(job=None, retry_after_sec=0.05)
+
+        client.claim_handler = _claim_handler
+
+        # Use REAL JobExecutor so real LegacyFlockGuard raises LegacyLockBusyError!
+        real_executor = JobExecutor()
+        agent = WorkerAgent(
+            client,
+            AgentConfig(
+                state_dir=tmp_path / "state",
+                legacy_gpu_lock_path=str(lock_file),
+                burden_interval_sec=1.0,
+                claim_poll_sec=0.03,
+            ),
+            probe=probe,
+            executor=real_executor,
+        )
+        agent.start()
+        try:
+            _wait_until(
+                lambda: len(client.releases) == 1,
+                message="job was not released on LegacyLockBusyError",
+            )
+            assert client.releases[0] == (
+                "gpu-lock-test",
+                agent.node_id,
+                7,
+                "external_flock_busy",
+            )
+            # Zero complete_job calls and zero retries burned!
+            assert client.completions == []
+            assert client.jobs["gpu-lock-test"].attempts == 0
+            assert client.jobs["gpu-lock-test"].state == JobState.QUEUED
+
+            # Immediate CONTENDED_EXTERNAL heartbeat with external_flock_held=True.
+            contended_hbs = [
+                tel
+                for _, tel in client.node_heartbeats
+                if tel.burden_state == BurdenState.CONTENDED_EXTERNAL
+                and tel.external_flock_held is True
+            ]
+            assert len(contended_hbs) >= 1
+        finally:
+            agent.shutdown(grace_sec=1.0)
+    finally:
+        fcntl.flock(ext_fd, fcntl.LOCK_UN)
+        os.close(ext_fd)
+
+
+def test_legacy_lock_busy_mock_executor_raises_sets_cooldown(tmp_path: Path) -> None:
+    """Also verify LegacyLockBusyError handling cleanly triggers cooldown even if flock releases immediately."""
+    client = FakeCoordinatorClient()
+    probe = FakeProbe()
+    gpu_job = _make_job("gpu-busy-2", profile=Profile.GPU, fencing_token=2)
+
+    class _BusyLockExecutor:
+        def launch(self, spec: ExecutionSpec) -> Any:
+            raise LegacyLockBusyError("busy", lock_path=str(tmp_path / "l.lock"))
+
+    dispatched = {"done": False}
+
+    def _claim_handler(
+        node_id: str, lease_ttl_sec: float, telemetry: NodeTelemetry | None
+    ) -> ClaimResult:
+        if not dispatched["done"]:
+            dispatched["done"] = True
+            return ClaimResult(job=gpu_job)
+        return ClaimResult(job=None, retry_after_sec=0.05)
+
+    client.claim_handler = _claim_handler
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            legacy_gpu_lock_path=str(tmp_path / "l.lock"),
+            burden_interval_sec=0.05,
+            claim_poll_sec=0.03,
+        ),
+        probe=probe,
+        executor=_BusyLockExecutor(),  # type: ignore[arg-type]
+    )
+    agent.start()
+    try:
+        _wait_until(lambda: len(client.releases) == 1)
+        assert client.releases[0][3] == "external_flock_busy"
+        assert client.completions == []
+        # Subsequent burden heartbeat within 5s cooldown keeps external_flock_held=True.
+        _wait_until(lambda: len(client.node_heartbeats) >= 2)
+        assert client.node_heartbeats[-1][1].external_flock_held is True
+        assert client.node_heartbeats[-1][1].burden_state == BurdenState.CONTENDED_EXTERNAL
+    finally:
+        agent.shutdown(grace_sec=0.5)
+
+
+# ---------------------------------------------------------------------------
+# 5. Lease Heartbeat FencingAbortError (409) & cancel_requested=True
+# ---------------------------------------------------------------------------
+
+
+def test_lease_heartbeat_fencing_abort_cancels_and_skips_complete_logs_and_artifacts(
+    tmp_path: Path,
+) -> None:
+    client = FakeCoordinatorClient()
+    probe = FakeProbe()
+    artifact_calls: list[str] = []
+
+    class _SpySyncer:
+        def materialize_for_job(self, job: JobRecord, c: CoordinatorClient, work_root: Path) -> Path:
+            return tmp_path
+
+        def collect_artifacts(
+            self,
+            job: JobRecord,
+            workdir: Path,
+            c: CoordinatorClient,
+            *,
+            node_id: str,
+            fencing_token: int,
+        ) -> list[str]:
+            artifact_calls.append(job.job_id)
+            return ["artifacts.tar.gz"]
+
+        def cleanup_workdir(self, job: JobRecord, workdir: Path) -> None:
+            return None
+
+    # Child prints a line, sleeps, and prints another line on SIGTERM (which must NOT be shipped after 409!).
+    script = (
+        "import signal, sys, time\n"
+        "def _on_term(_s, _f):\n"
+        "    print('AFTER_ABORT_MARKER', flush=True)\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, _on_term)\n"
+        "print('STARTED_OK', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    job = _make_job(
+        "job-fence-409",
+        profile=Profile.CPU,
+        cmd=[sys.executable, "-c", script],
+        fencing_token=4,
+        kill_grace_sec=1.0,
+        artifacts=["*.txt"],
+    )
+
+    dispatched = {"done": False}
+    hb_calls = {"n": 0}
+
+    def _claim_handler(
+        node_id: str, lease_ttl_sec: float, telemetry: NodeTelemetry | None
+    ) -> ClaimResult:
+        if not dispatched["done"]:
+            dispatched["done"] = True
+            return ClaimResult(job=job)
+        return ClaimResult(job=None, retry_after_sec=0.05)
+
+    def _hb_job_handler(
+        job_id: str, node_id: str, fencing_token: int, lease_ttl_sec: float
+    ) -> LeaseHeartbeatResult:
+        hb_calls["n"] += 1
+        if hb_calls["n"] >= 2:
+            raise FencingAbortError("stale fencing_token")
+        return LeaseHeartbeatResult(abort=False, cancel_requested=False)
+
+    client.claim_handler = _claim_handler
+    client.heartbeat_job_handler = _hb_job_handler
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            legacy_gpu_lock_path=None,
+            claim_poll_sec=0.03,
+            lease_ttl_sec=0.3,
+            lease_heartbeat_sec=0.05,
+            log_flush_interval_sec=0.04,
+        ),
+        probe=probe,
+        executor=JobExecutor(),
+        syncer=_SpySyncer(),
+    )
+    agent.start()
+    try:
+        # Wait until heartbeat triggered 409 and job thread cleaned up.
+        _wait_until(lambda: hb_calls["n"] >= 2, message="lease heartbeat did not fire")
+        _wait_until(
+            lambda: "job-fence-409" not in agent._active_jobs,  # noqa: SLF001
+            message="job did not terminate promptly on 409 FencingAbortError",
+        )
+        # On 409: complete_job, artifact upload, and final log flush MUST be skipped!
+        assert client.completions == []
+        assert artifact_calls == []
+        shipped = b"".join(client.log_chunks.get("job-fence-409", []))
+        assert b"AFTER_ABORT_MARKER" not in shipped
+    finally:
+        agent.shutdown(grace_sec=1.0)
+
+
+def test_lease_heartbeat_abort_flag_and_cancel_requested(tmp_path: Path) -> None:
+    # Subtest A: LeaseHeartbeatResult(abort=True) skips complete_job just like 409.
+    client_abort = FakeCoordinatorClient()
+    mock_exec_abort = MockExecutor()
+    job_a = _make_job("job-abort-flag", profile=Profile.CPU, fencing_token=1)
+    sent_a = {"done": False}
+    client_abort.claim_handler = lambda n, ttl, tel: (
+        ClaimResult(job=job_a)
+        if not sent_a["done"] and not sent_a.__setitem__("done", True)
+        else ClaimResult(job=None, retry_after_sec=0.05)
+    )
+    client_abort.heartbeat_job_handler = lambda jid, n, ft, ttl: LeaseHeartbeatResult(
+        abort=True, reason="lease_reaped"
+    )
+    agent_a = WorkerAgent(
+        client_abort,
+        AgentConfig(
+            state_dir=tmp_path / "a",
+            legacy_gpu_lock_path=None,
+            claim_poll_sec=0.02,
+            lease_ttl_sec=0.3,
+            lease_heartbeat_sec=0.03,
+        ),
+        probe=FakeProbe(),
+        executor=mock_exec_abort,  # type: ignore[arg-type]
+    )
+    agent_a.start()
+    try:
+        _wait_until(
+            lambda: "job-abort-flag" in mock_exec_abort.handles
+            and "job-abort-flag" not in agent_a._active_jobs,  # noqa: SLF001
+        )
+        assert mock_exec_abort.handles["job-abort-flag"].cancel_reasons == ["fencing_abort"]
+        assert client_abort.completions == []
+    finally:
+        agent_a.shutdown(grace_sec=0.5)
+
+    # Subtest B: LeaseHeartbeatResult(cancel_requested=True) cancels handle AND calls complete_job(cancelled).
+    client_cancel = FakeCoordinatorClient()
+    mock_exec_cancel = MockExecutor()
+    job_c = _make_job("job-cancel-req", profile=Profile.CPU, fencing_token=2)
+    sent_c = {"done": False}
+    client_cancel.claim_handler = lambda n, ttl, tel: (
+        ClaimResult(job=job_c)
+        if not sent_c["done"] and not sent_c.__setitem__("done", True)
+        else ClaimResult(job=None, retry_after_sec=0.05)
+    )
+    client_cancel.heartbeat_job_handler = lambda jid, n, ft, ttl: LeaseHeartbeatResult(
+        abort=False, cancel_requested=True
+    )
+    agent_c = WorkerAgent(
+        client_cancel,
+        AgentConfig(
+            state_dir=tmp_path / "c",
+            legacy_gpu_lock_path=None,
+            claim_poll_sec=0.02,
+            lease_ttl_sec=0.3,
+            lease_heartbeat_sec=0.03,
+        ),
+        probe=FakeProbe(),
+        executor=mock_exec_cancel,  # type: ignore[arg-type]
+    )
+    agent_c.start()
+    try:
+        _wait_until(
+            lambda: any(c["job_id"] == "job-cancel-req" for c in client_cancel.completions),
+            message="cancelled job did not report complete_job",
+        )
+        assert mock_exec_cancel.handles["job-cancel-req"].cancel_reasons == ["cancelled"]
+        comp = client_cancel.completions[0]
+        assert comp["state"] == "cancelled"
+        assert comp["failure_reason"] == "cancelled"
+    finally:
+        agent_c.shutdown(grace_sec=0.5)
+
+
+# ---------------------------------------------------------------------------
+# 6. Soft Backpressure (BurdenState.PRESSURED)
+# ---------------------------------------------------------------------------
+
+
+def test_soft_backpressure_leaves_running_jobs_untouched_and_pauses_claims(tmp_path: Path) -> None:
+    client = FakeCoordinatorClient()
+    probe = FakeProbe()
+    mock_exec = MockExecutor()
+
+    job_1 = _make_job("cpu-running", profile=Profile.CPU)
+    job_2 = _make_job("cpu-waiting", profile=Profile.CPU)
+
+    ready_queue: list[JobRecord] = [job_1]
+    q_lock = threading.Lock()
+
+    def _claim_handler(
+        node_id: str, lease_ttl_sec: float, telemetry: NodeTelemetry | None
+    ) -> ClaimResult:
+        with q_lock:
+            if ready_queue:
+                return ClaimResult(job=ready_queue.pop(0))
+        return ClaimResult(job=None, retry_after_sec=0.02)
+
+    client.claim_handler = _claim_handler
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.05,
+            claim_poll_sec=0.02,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+    )
+    agent.start()
+    try:
+        _wait_until(lambda: "cpu-running" in mock_exec.handles)
+
+        # Trigger pressure (Darwin "warning" + thermal "serious") and enqueue job_2.
+        probe.update_sample(vm_pressure="warning", thermal_state="serious")
+        _wait_until(
+            lambda: any(
+                tel.burden_state == BurdenState.PRESSURED and tel.vm_pressure == "warn"
+                for _, tel in client.node_heartbeats
+            ),
+            message="expected PRESSURED heartbeat with normalized vm_pressure='warn'",
+        )
+
+        claims_while_pressured_start = len(client.claim_calls)
+        with q_lock:
+            ready_queue.append(job_2)
+
+        time.sleep(0.15)
+        # Running job MUST be completely untouched, and job_2 MUST NOT be claimed!
+        assert mock_exec.handles["cpu-running"].is_running is True
+        assert mock_exec.handles["cpu-running"].cancel_reasons == []
+        assert mock_exec.handles["cpu-running"].pause_calls == 0
+        assert "cpu-waiting" not in mock_exec.handles
+        assert len(client.claim_calls) == claims_while_pressured_start
+
+        # Clear pressure -> job_2 is immediately claimed!
+        probe.update_sample(vm_pressure="normal", thermal_state="nominal")
+        _wait_until(
+            lambda: "cpu-waiting" in mock_exec.handles,
+            message="job_2 was not claimed after pressure cleared",
+        )
+        mock_exec.handles["cpu-running"].finish()
+        mock_exec.handles["cpu-waiting"].finish()
+        _wait_until(lambda: len(client.completions) == 2)
+    finally:
+        for h in list(mock_exec.handles.values()):
+            h.finish()
+        agent.shutdown(grace_sec=1.0)
+
+
+# ---------------------------------------------------------------------------
+# 7. Graceful SIGTERM / Shutdown Drain (Within Grace & Past Grace)
+# ---------------------------------------------------------------------------
+
+
+def test_graceful_shutdown_drains_within_grace_and_stops_claiming(tmp_path: Path) -> None:
+    client = FakeCoordinatorClient()
+    probe = FakeProbe()
+    started_flag = tmp_path / "j1.started"
+    j1 = _make_job(
+        "drain-fast",
+        profile=Profile.CPU,
+        cmd=[
+            sys.executable,
+            "-c",
+            f"from pathlib import Path; import time; Path({str(started_flag)!r}).write_text('1'); time.sleep(0.18); print('done')",
+        ],
+    )
+    j2 = _make_job("drain-never-claimed", profile=Profile.CPU)
+
+    queue_jobs = [j1, j2]
+    q_lock = threading.Lock()
+    allow_j2 = threading.Event()
+
+    def _claim_handler(
+        node_id: str, lease_ttl_sec: float, telemetry: NodeTelemetry | None
+    ) -> ClaimResult:
+        with q_lock:
+            if queue_jobs and (queue_jobs[0].job_id == "drain-fast" or allow_j2.is_set()):
+                return ClaimResult(job=queue_jobs.pop(0))
+        return ClaimResult(job=None, retry_after_sec=0.02)
+
+    client.claim_handler = _claim_handler
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.1,
+            claim_poll_sec=0.02,
+            drain_grace_sec=3.0,
+        ),
+        probe=probe,
+        executor=JobExecutor(),
+    )
+    agent.start()
+    _wait_until(lambda: started_flag.exists(), message="drain-fast did not start")
+
+    # Request drain + shutdown: allow_j2 becomes True right after drain starts, yet j2 MUST NOT be claimed!
+    agent.request_drain()
+    allow_j2.set()
+    agent.shutdown(grace_sec=3.0)
+
+    assert len(client.completions) == 1
+    assert client.completions[0]["job_id"] == "drain-fast"
+    assert client.completions[0]["state"] == "succeeded"
+    assert any(tel.burden_state == BurdenState.DRAINING for _, tel in client.node_heartbeats)
+
+
+def test_sigterm_run_forever_cancels_stragglers_past_grace(tmp_path: Path) -> None:
+    client = FakeCoordinatorClient()
+    probe = FakeProbe()
+    started_flag = tmp_path / "slow.started"
+    slow_job = _make_job(
+        "straggler-1",
+        profile=Profile.CPU,
+        cmd=[
+            sys.executable,
+            "-c",
+            f"from pathlib import Path; import time; Path({str(started_flag)!r}).write_text('1'); time.sleep(30)",
+        ],
+        kill_grace_sec=0.3,
+    )
+    dispatched = {"done": False}
+    client.claim_handler = lambda n, ttl, tel: (
+        ClaimResult(job=slow_job)
+        if not dispatched["done"] and not dispatched.__setitem__("done", True)
+        else ClaimResult(job=None, retry_after_sec=0.05)
+    )
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.1,
+            claim_poll_sec=0.02,
+            drain_grace_sec=0.15,
+        ),
+        probe=probe,
+        executor=JobExecutor(),
+    )
+
+    def _send_sigterm_when_started() -> None:
+        _wait_until(lambda: started_flag.exists(), timeout=5.0)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    trigger = threading.Thread(target=_send_sigterm_when_started, daemon=True)
+    trigger.start()
+
+    t0 = time.monotonic()
+    agent.run_forever()
+    elapsed = time.monotonic() - t0
+    trigger.join(timeout=2.0)
+
+    assert elapsed < 4.0
+    assert len(client.completions) == 1
+    comp = client.completions[0]
+    assert comp["job_id"] == "straggler-1"
+    assert comp["state"] == "cancelled"
+    assert comp["failure_reason"] == "agent_shutdown"
+
+
+# ---------------------------------------------------------------------------
+# 8. Live Log Shipping, Artifact Upload & Full JobReceipt Assembly
+# ---------------------------------------------------------------------------
+
+
+def test_live_log_shipping_artifacts_and_full_job_receipt(tmp_path: Path) -> None:
+    client = FakeCoordinatorClient()
+    probe = FakeProbe()
+    probe.update_sample(
+        free_uma_gb=40.0,
+        swap_used_mib=200.0,
+        agx_device_util_pct=2.0,
+        gpu_cltm_clamped_frac=0.05,
+        thermal_state="nominal",
+    )
+
+    workdir = tmp_path / "work_src"
+    workdir.mkdir()
+    sync_events: list[str] = []
+
+    class _FakeSyncer:
+        def materialize_for_job(self, job: JobRecord, c: CoordinatorClient, work_root: Path) -> Path:
+            sync_events.append(f"materialize:{job.job_id}")
+            return workdir
+
+        def collect_artifacts(
+            self,
+            job: JobRecord,
+            wd: Path,
+            c: CoordinatorClient,
+            *,
+            node_id: str,
+            fencing_token: int,
+        ) -> list[str]:
+            sync_events.append(f"collect:{job.job_id}:{node_id}:{fencing_token}")
+            out_file = wd / "result.json"
+            assert out_file.exists()
+            c.upload_artifact(
+                job.job_id,
+                "artifacts.tar.gz",
+                out_file.read_bytes(),
+                node_id=node_id,
+                fencing_token=fencing_token,
+            )
+            return ["artifacts.tar.gz"]
+
+        def cleanup_workdir(self, job: JobRecord, wd: Path) -> None:
+            sync_events.append(f"cleanup:{job.job_id}")
+
+    script = (
+        "from pathlib import Path; import sys\n"
+        "print('LINE_ONE_STDOUT', flush=True)\n"
+        "print('LINE_TWO_STDERR', file=sys.stderr, flush=True)\n"
+        "Path('result.json').write_text('{\"ok\":true}', encoding='utf-8')\n"
+    )
+    job = _make_job(
+        "job-full-receipt",
+        profile=Profile.CPU,
+        cmd=[sys.executable, "-c", script],
+        cwd=str(workdir),
+        fencing_token=9,
+        attempts=2,
+        artifacts=["result.json"],
+    )
+    dispatched = {"done": False}
+    client.claim_handler = lambda n, ttl, tel: (
+        ClaimResult(job=job)
+        if not dispatched["done"] and not dispatched.__setitem__("done", True)
+        else ClaimResult(job=None, retry_after_sec=0.05)
+    )
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            legacy_gpu_lock_path=None,
+            claim_poll_sec=0.02,
+            log_flush_interval_sec=0.05,
+        ),
+        probe=probe,
+        executor=JobExecutor(),
+        syncer=_FakeSyncer(),
+    )
+    agent.start()
+    try:
+        _wait_until(lambda: len(client.completions) == 1, message="job did not complete")
+        _wait_until(
+            lambda: "cleanup:job-full-receipt" in sync_events,
+            message="cleanup_workdir did not run",
+        )
+    finally:
+        agent.shutdown(grace_sec=1.0)
+
+    # Verify all logs arrived BEFORE complete_job.
+    raw_logs = b"".join(client.log_chunks["job-full-receipt"]).decode("utf-8")
+    assert "LINE_ONE_STDOUT" in raw_logs
+    assert "LINE_TWO_STDERR" in raw_logs
+    assert max(client.log_timestamps["job-full-receipt"]) <= client.complete_timestamps["job-full-receipt"]
+
+    # Verify syncer hooks and full JobReceipt schema.
+    assert sync_events == [
+        "materialize:job-full-receipt",
+        f"collect:job-full-receipt:{agent.node_id}:9",
+        "cleanup:job-full-receipt",
+    ]
+    comp = client.completions[0]
+    assert comp["state"] == "succeeded"
+    assert comp["exit_code"] == 0
+    assert comp["artifact_ids"] == ["artifacts.tar.gz"]
+
+    receipt = JobReceipt.from_dict(comp["receipt"])
+    assert receipt.schema_version == RECEIPT_SCHEMA_VERSION
+    assert receipt.job_id == "job-full-receipt"
+    assert receipt.node_id == agent.node_id
+    assert receipt.attempt == 2
+    assert receipt.fencing_token == 9
+    assert receipt.free_uma_start_gb == pytest.approx(40.0)
+    assert receipt.swap_start_mib == pytest.approx(200.0)
+    assert receipt.swap_delta_mib == pytest.approx(0.0)
+    assert receipt.artifact_names == ["artifacts.tar.gz"]
+    assert receipt.duration_sec is not None and receipt.duration_sec >= 0.0
+    assert receipt.placement_backend != ""
+
+
+# ---------------------------------------------------------------------------
+# 9. launchd (ProcessType=Interactive) & Rootless systemd --user Templates
+# ---------------------------------------------------------------------------
+
+
+def test_render_launchd_plist_and_systemd_unit_and_default_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_dir = tmp_path / "fw state"
+    state_dir.mkdir()
+    program_args = [
+        sys.executable,
+        "-m",
+        "fast_worker.cli",
+        "agent",
+        "--state-dir",
+        str(state_dir),
+        "--token-file",
+        str(state_dir / "token"),
+    ]
+
+    # launchd plist checks (K10 ProcessType=Interactive, zero --token argv).
+    plist_xml = render_launchd_plist(
+        role="agent",
+        program_args=program_args,
+        state_dir=state_dir,
+        env_path="/usr/local/bin:/usr/bin:/bin",
+    )
+    parsed = plistlib.loads(plist_xml.encode("utf-8"))
+    assert parsed["ProcessType"] == "Interactive"
+    assert parsed["Label"] == "com.fast-silicon.fast-worker.agent"
+    assert parsed["RunAtLoad"] is True
+    assert parsed["KeepAlive"] == {"SuccessfulExit": False}
+    assert parsed["ThrottleInterval"] == 5
+    assert parsed["ProgramArguments"] == program_args
+    assert parsed["EnvironmentVariables"]["PATH"] == "/usr/local/bin:/usr/bin:/bin"
+    assert "--token" not in parsed["ProgramArguments"]
+    assert not any(a.startswith("--token=") for a in parsed["ProgramArguments"])
+
+    # Rootless systemd --user unit checks (KillMode=mixed, zero negative OOMScoreAdjust).
+    unit_text = render_systemd_unit(
+        role="up",
+        program_args=program_args,
+        state_dir=state_dir,
+    )
+    assert "[Unit]" in unit_text
+    assert "[Service]" in unit_text
+    assert "[Install]" in unit_text
+    assert "Type=simple" in unit_text
+    assert "KillMode=mixed" in unit_text
+    assert "Restart=on-failure" in unit_text
+    assert "RestartSec=5" in unit_text
+    assert "TimeoutStopSec=45" in unit_text
+    assert "WantedBy=default.target" in unit_text
+    assert "OOMScoreAdjust=-" not in unit_text
+    assert "OOMScoreAdjust" not in unit_text
+    assert "--token " not in unit_text
+    assert "--token=" not in unit_text
+    # Space-containing state_dir: WorkingDirectory is unquoted (%-escaped); Environment quotes spaces without doubling $.
+    canonical_state = os.path.realpath(str(state_dir))
+    assert f"WorkingDirectory={canonical_state}" in unit_text
+    assert f'WorkingDirectory="{canonical_state}"' not in unit_text
+    assert f'Environment="FAST_WORKER_STATE_DIR={canonical_state}"' in unit_text
+
+    # Special chars ($ and %) in state_dir: WorkingDirectory has no quotes & %% for %,
+    # Environment does NOT double $ to $$, while ExecStart DOES double $ to $$.
+    special_state = tmp_path / "fw $dir %1"
+    special_state.mkdir()
+    special_canonical = os.path.realpath(str(special_state))
+    special_unit = render_systemd_unit(
+        role="agent",
+        program_args=[
+            sys.executable,
+            "-m",
+            "fast_worker.cli",
+            "agent",
+            "--state-dir",
+            str(special_state),
+        ],
+        state_dir=special_state,
+    )
+    special_wd = special_canonical.replace("%", "%%")
+    assert f"WorkingDirectory={special_wd}\n" in special_unit
+    assert f'WorkingDirectory="{special_wd}"' not in special_unit
+    assert f'Environment="FAST_WORKER_STATE_DIR={special_wd}"\n' in special_unit
+    assert "FAST_WORKER_STATE_DIR=" in special_unit and "$$dir" not in (
+        next(line for line in special_unit.splitlines() if line.startswith("Environment="))
+    )
+    exec_line = next(line for line in special_unit.splitlines() if line.startswith("ExecStart="))
+    assert "$$dir" in exec_line and "%%1" in exec_line
+
+    # Forbidden control chars (\r, \n, \x00) in state_dir are rejected.
+    for bad_state in (Path("/tmp/bad\rdir"), Path("/tmp/bad\ndir"), Path("/tmp/bad\x00dir")):
+        with pytest.raises(ValidationError):
+            render_systemd_unit(
+                role="agent",
+                program_args=["fast-worker", "agent"],
+                state_dir=bad_state,
+            )
+
+    # Forbidden --token argv rejected in both generators.
+    with pytest.raises(ValidationError):
+        render_launchd_plist(
+            role="serve",
+            program_args=["fast-worker", "serve", "--token", "secret"],
+            state_dir=state_dir,
+        )
+    with pytest.raises(ValidationError):
+        render_systemd_unit(
+            role="agent",
+            program_args=["fast-worker", "agent", "--token=secret"],
+            state_dir=state_dir,
+        )
+    with pytest.raises(ValidationError):
+        render_systemd_unit(
+            role="invalid",  # type: ignore[arg-type]
+            program_args=["fast-worker", "agent"],
+            state_dir=state_dir,
+        )
+
+    # default_service_path checks (using Path.home() / XDG_CONFIG_HOME).
+    launchd_path = default_service_path(role="up", platform_kind="launchd")
+    assert launchd_path == (
+        Path.home() / "Library" / "LaunchAgents" / "com.fast-silicon.fast-worker.up.plist"
+    )
+
+    xdg_dir = tmp_path / "xdg_cfg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
+    systemd_xdg = default_service_path(role="agent", platform_kind="systemd")
+    assert systemd_xdg == xdg_dir / "systemd" / "user" / "fast-worker-agent.service"
+
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    systemd_default = default_service_path(role="serve", platform_kind="systemd")
+    assert systemd_default == (
+        Path.home() / ".config" / "systemd" / "user" / "fast-worker-serve.service"
+    )
+
+    with pytest.raises(ValidationError):
+        default_service_path(role="agent", platform_kind="windows")  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# 10. Pre-Launch Low Free-UMA Release, Non-Pausable GPU Defense & Real StateStore E2E
+# ---------------------------------------------------------------------------
+
+
+def test_prelaunch_low_free_uma_releases_job_and_heartbeats_pressured(tmp_path: Path) -> None:
+    client = FakeCoordinatorClient()
+    # Node is healthy at claim time (10 GiB free, > 2 GiB node floor), but job requires 24 GiB free.
+    probe = FakeProbe(
+        sample=HostBurdenSample(
+            timestamp=time.time(),
+            free_uma_gb=18.0,
+            total_mem_gb=64.0,
+            swap_used_mib=0.0,
+            swap_delta_10s_mib=0.0,
+            vm_pressure="normal",
+            thermal_state="nominal",
+        )
+    )
+    mock_exec = MockExecutor()
+    big_job = _make_job(
+        "gpu-big-uma",
+        profile=Profile.GPU,
+        min_free_mem_gb=24.0,
+        fencing_token=5,
+    )
+    dispatched = {"done": False}
+    client.claim_handler = lambda n, ttl, tel: (
+        ClaimResult(job=big_job)
+        if not dispatched["done"] and not dispatched.__setitem__("done", True)
+        else ClaimResult(job=None, retry_after_sec=0.05)
+    )
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            legacy_gpu_lock_path=None,
+            claim_poll_sec=0.02,
+            strict_quiesce_wait_sec=0.1,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+    )
+    agent.start()
+    try:
+        _wait_until(lambda: len(client.releases) == 1, message="expected low_free_uma release")
+        assert client.releases[0] == ("gpu-big-uma", agent.node_id, 5, "low_free_uma")
+        assert "gpu-big-uma" not in mock_exec.handles
+        assert client.completions == []
+        assert any(tel.burden_state == BurdenState.PRESSURED for _, tel in client.node_heartbeats)
+    finally:
+        agent.shutdown(grace_sec=0.5)
+
+
+def test_strict_reservation_never_pauses_gpu_or_ane_jobs(tmp_path: Path) -> None:
+    """Defense-in-depth: even if a non-CPU job arrives with pausable=True, NEVER pause it."""
+    client = FakeCoordinatorClient()
+    probe = FakeProbe()
+    mock_exec = MockExecutor()
+
+    # Construct unvalidated GPU job with pausable=True to test agent-level hard invariant.
+    bad_gpu_spec = JobSpec(
+        cmd=["true"],
+        queue="gpu",
+        workload_class=WorkloadClass.GPU_DECODE,
+        pausable=True,
+        demotable=False,
+    )
+    gpu_job = JobRecord(
+        job_id="gpu-never-pause",
+        spec=bad_gpu_spec,
+        state=JobState.RUNNING,
+        fencing_token=1,
+        attempts=1,
+    )
+    bench_job = _make_job("bench-after-gpu", profile=Profile.BENCH)
+    client.jobs["bench-after-gpu"] = bench_job
+
+    stage = {"n": 0}
+
+    def _claim_handler(
+        node_id: str, lease_ttl_sec: float, telemetry: NodeTelemetry | None
+    ) -> ClaimResult:
+        stage["n"] += 1
+        if stage["n"] == 1:
+            return ClaimResult(job=gpu_job)
+        if stage["n"] == 2:
+            return ClaimResult(
+                job=None,
+                needs_strict_drain=True,
+                reserved_job_id="bench-after-gpu",
+                retry_after_sec=0.03,
+            )
+        if stage["n"] == 3:
+            return ClaimResult(job=bench_job)
+        return ClaimResult(job=None, retry_after_sec=0.05)
+
+    client.claim_handler = _claim_handler
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            legacy_gpu_lock_path=None,
+            claim_poll_sec=0.02,
+            strict_drain_timeout_sec=3.0,
+            strict_quiesce_wait_sec=2.0,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+    )
+    agent.start()
+    try:
+        _wait_until(lambda: "gpu-never-pause" in mock_exec.handles)
+        # Wait until strict reservation begins.
+        _wait_until(
+            lambda: any(
+                tel.burden_state == BurdenState.RESERVING_STRICT
+                for _, tel in client.node_heartbeats
+            ),
+            message="strict reservation did not start",
+        )
+        time.sleep(0.08)
+        # GPU job MUST NOT be paused and bench MUST wait for GPU job to drain naturally!
+        assert mock_exec.handles["gpu-never-pause"].pause_calls == 0
+        assert mock_exec.handles["gpu-never-pause"].is_paused is False
+        assert "bench-after-gpu" not in mock_exec.handles
+
+        # Finish GPU job -> bench launches cleanly.
+        mock_exec.handles["gpu-never-pause"].finish()
+        _wait_until(lambda: "bench-after-gpu" in mock_exec.handles)
+        mock_exec.handles["bench-after-gpu"].finish()
+        _wait_until(
+            lambda: any(c["job_id"] == "bench-after-gpu" for c in client.completions),
+        )
+    finally:
+        for h in list(mock_exec.handles.values()):
+            h.finish()
+        agent.shutdown(grace_sec=1.0)
+
+
+def test_agent_end_to_end_with_real_state_store_and_job_executor(tmp_path: Path) -> None:
+    """Verify WorkerAgent + real Wave 1A StateStore + real Wave 1C JobExecutor seamlessly cooperate."""
+    store = StateStore(tmp_path / "queue.db")
+
+    class _StoreClientAdapter(FakeCoordinatorClient):
+        def register_node(
+            self,
+            node_id: str,
+            caps: NodeCapabilities,
+            *,
+            config: NodeConfig | None = None,
+            telemetry: NodeTelemetry | None = None,
+        ) -> NodeRecord:
+            return store.register_node(node_id, caps, config=config, telemetry=telemetry)
+
+        def heartbeat_node(self, node_id: str, telemetry: NodeTelemetry) -> NodeRecord:
+            return store.heartbeat_node(node_id, telemetry)
+
+        def get_job(self, job_id: str) -> JobRecord:
+            return store.get_job(job_id)
+
+        def claim_job(
+            self,
+            node_id: str,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+            telemetry: NodeTelemetry | None = None,
+        ) -> ClaimResult:
+            return store.claim_next_job(node_id, lease_ttl_sec=lease_ttl_sec, telemetry=telemetry)
+
+        def heartbeat_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+        ) -> LeaseHeartbeatResult:
+            raw = store.renew_lease(job_id, node_id, fencing_token, lease_ttl_sec=lease_ttl_sec)
+            return LeaseHeartbeatResult.from_dict(raw)
+
+        def release_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            reason: str = "external_flock_busy",
+        ) -> JobRecord:
+            return store.release_claim(job_id, node_id, fencing_token, reason=reason)
+
+        def complete_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            state: JobState | str,
+            exit_code: int | None = None,
+            failure_reason: str | None = None,
+            receipt: dict[str, Any] | JobReceipt | None = None,
+            artifact_ids: list[str] | None = None,
+        ) -> JobRecord:
+            rec_dict = receipt.to_dict() if isinstance(receipt, JobReceipt) else receipt
+            return store.complete_job(
+                job_id,
+                node_id,
+                fencing_token,
+                state=state,
+                exit_code=exit_code,
+                failure_reason=failure_reason,
+                receipt=rec_dict,
+                artifact_ids=artifact_ids,
+            )
+
+    adapter = _StoreClientAdapter()
+    cpu_rec = store.submit_job(
+        JobSpec.from_profile(
+            Profile.CPU,
+            [sys.executable, "-c", "import time; print('cpu-start', flush=True); time.sleep(0.15); print('cpu-end')"],
+            est_sec=5.0,
+        )
+    )
+    bench_rec = store.submit_job(
+        JobSpec.from_profile(
+            Profile.BENCH,
+            [sys.executable, "-c", "print('bench-ok')"],
+            est_sec=2.0,
+        )
+    )
+
+    agent = WorkerAgent(
+        adapter,
+        AgentConfig(
+            state_dir=tmp_path / "agent_state",
+            node_id="e2e-node",
+            legacy_gpu_lock_path=str(tmp_path / "e2e_gpu.lock"),
+            burden_interval_sec=0.1,
+            claim_poll_sec=0.03,
+            lease_ttl_sec=10.0,
+            lease_heartbeat_sec=0.2,
+            log_flush_interval_sec=0.04,
+            strict_drain_timeout_sec=5.0,
+            strict_quiesce_wait_sec=5.0,
+        ),
+        probe=FakeProbe(),
+        executor=JobExecutor(),
+    )
+    agent.start()
+    try:
+        _wait_until(
+            lambda: (
+                store.get_job(cpu_rec.job_id).state == JobState.SUCCEEDED
+                and store.get_job(bench_rec.job_id).state == JobState.SUCCEEDED
+            ),
+            timeout=10.0,
+            message="real StateStore jobs did not both succeed",
+        )
+        done_bench = store.get_job(bench_rec.job_id)
+        assert done_bench.exit_code == 0
+        assert done_bench.receipt is not None
+        parsed_receipt = JobReceipt.from_dict(done_bench.receipt)
+        assert parsed_receipt.node_id == "e2e-node"
+        assert parsed_receipt.quiesce_mode == "strict"
+        assert b"bench-ok" in b"".join(adapter.log_chunks[bench_rec.job_id])
+        assert b"cpu-end" in b"".join(adapter.log_chunks[cpu_rec.job_id])
+    finally:
+        agent.shutdown(grace_sec=1.0)
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# 11. Blind Code Review Regression Tests (P0-1 through P2-7)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_1_strict_reservation_no_sigstop_sigcont_thrash_when_claim2_needs_drain(
+    tmp_path: Path,
+) -> None:
+    """P0-1: when claim2 returns needs_strict_drain=True with paused CPU jobs, resume once and drain naturally."""
+    client = FakeCoordinatorClient()
+    probe = FakeProbe()
+    mock_exec = MockExecutor()
+
+    cpu_pausable = _make_job("cpu-pause-thrash", profile=Profile.CPU, pausable=True)
+    bench_job = _make_job("bench-after-drain", profile=Profile.BENCH)
+    client.jobs["bench-after-drain"] = bench_job
+
+    claim_stage = {"n": 0}
+    saw_claim2_needs_drain = threading.Event()
+
+    def _claim_handler(
+        node_id: str, lease_ttl_sec: float, telemetry: NodeTelemetry | None
+    ) -> ClaimResult:
+        claim_stage["n"] += 1
+        n = claim_stage["n"]
+        if n == 1:
+            return ClaimResult(job=cpu_pausable)
+        if n == 2:
+            return ClaimResult(
+                job=None,
+                needs_strict_drain=True,
+                reserved_job_id="bench-after-drain",
+                retry_after_sec=0.03,
+                reason="strict_needs_drain",
+            )
+        if n == 3:
+            # Simulate coordinator still seeing paused cpu_pausable as active -> needs_strict_drain!
+            assert mock_exec.handles["cpu-pause-thrash"].is_paused is True
+            saw_claim2_needs_drain.set()
+            return ClaimResult(
+                job=None,
+                needs_strict_drain=True,
+                reserved_job_id="bench-after-drain",
+                retry_after_sec=0.03,
+                reason="strict_needs_drain",
+            )
+        if n == 4:
+            # Must only arrive AFTER cpu-pause-thrash finished naturally without re-pausing!
+            assert mock_exec.handles["cpu-pause-thrash"].is_running is False
+            return ClaimResult(job=bench_job)
+        return ClaimResult(job=None, retry_after_sec=0.05)
+
+    client.claim_handler = _claim_handler
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.5,
+            claim_poll_sec=0.02,
+            strict_drain_timeout_sec=5.0,
+            strict_quiesce_wait_sec=5.0,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+    )
+    agent.start()
+    try:
+        assert saw_claim2_needs_drain.wait(timeout=5.0), "claim2 was not called"
+        # Wait until cpu-pause-thrash is resumed for natural drain.
+        _wait_until(
+            lambda: mock_exec.handles["cpu-pause-thrash"].resume_calls == 1
+            and mock_exec.handles["cpu-pause-thrash"].is_paused is False,
+            message="previously paused job was not resumed after claim2 needs_strict_drain",
+        )
+        # Let time pass while cpu-pause-thrash is still running -> MUST NOT re-pause / thrash!
+        time.sleep(0.18)
+        assert mock_exec.handles["cpu-pause-thrash"].pause_calls == 1
+        assert mock_exec.handles["cpu-pause-thrash"].resume_calls == 1
+        assert mock_exec.handles["cpu-pause-thrash"].is_paused is False
+        assert "bench-after-drain" not in mock_exec.handles
+        assert claim_stage["n"] == 3
+
+        # Finish cpu-pause-thrash naturally -> quiescence + claim2 succeeds and launches bench!
+        mock_exec.handles["cpu-pause-thrash"].finish()
+        _wait_until(
+            lambda: "bench-after-drain" in mock_exec.handles,
+            message="bench job did not launch after previously paused CPU job finished naturally",
+        )
+        assert mock_exec.handles["cpu-pause-thrash"].pause_calls == 1
+        assert mock_exec.handles["cpu-pause-thrash"].resume_calls == 1
+
+        mock_exec.handles["bench-after-drain"].finish()
+        _wait_until(
+            lambda: any(c["job_id"] == "bench-after-drain" for c in client.completions),
+            message="bench job did not complete",
+        )
+    finally:
+        for h in list(mock_exec.handles.values()):
+            h.finish()
+        agent.shutdown(grace_sec=1.0)
+
+
+def test_p1_2_shutdown_mid_claim_rpc_releases_late_job_and_closes_probe_last(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-2: shutdown() during in-flight claim_job releases the late job and closes probe strictly last."""
+
+    class _SpyProbe(FakeProbe):
+        def __init__(self) -> None:
+            super().__init__()
+            self.closed = False
+            self.sample_after_close = False
+
+        def sample_burden(self) -> HostBurdenSample:
+            with self._lock:
+                if self.closed:
+                    self.sample_after_close = True
+                return replace(self._sample, timestamp=time.time())
+
+        def close(self) -> None:
+            with self._lock:
+                self.closed = True
+
+    spy_probe = _SpyProbe()
+    monkeypatch.setattr("fast_worker.agent.create_telemetry_probe", lambda **_: spy_probe)
+
+    client = FakeCoordinatorClient()
+    mock_exec = MockExecutor()
+    late_job = _make_job("late-job-rpc", profile=Profile.CPU, fencing_token=11)
+
+    in_claim_rpc = threading.Event()
+    unblock_claim_rpc = threading.Event()
+    returned_once = {"done": False}
+
+    def _claim_handler(
+        node_id: str, lease_ttl_sec: float, telemetry: NodeTelemetry | None
+    ) -> ClaimResult:
+        if not returned_once["done"]:
+            returned_once["done"] = True
+            in_claim_rpc.set()
+            unblock_claim_rpc.wait(timeout=5.0)
+            return ClaimResult(job=late_job)
+        return ClaimResult(job=None, retry_after_sec=0.05)
+
+    client.claim_handler = _claim_handler
+
+    # probe=None so WorkerAgent owns spy_probe and must close it strictly last.
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.04,
+            claim_poll_sec=0.02,
+        ),
+        probe=None,
+        executor=mock_exec,  # type: ignore[arg-type]
+    )
+    agent.start()
+    try:
+        assert in_claim_rpc.wait(timeout=5.0), "claim_job RPC did not start"
+
+        # Invoke two concurrent shutdown() calls while claim_job is blocked mid-RPC.
+        t1 = threading.Thread(target=lambda: agent.shutdown(grace_sec=0.1))
+        t2 = threading.Thread(target=lambda: agent.shutdown(grace_sec=0.1))
+        t1.start()
+        t2.start()
+
+        # While claim_job is still blocked, probe MUST NOT be closed yet!
+        time.sleep(0.15)
+        assert spy_probe.closed is False
+
+        # Release the mid-flight claim_job RPC so it returns late_job during shutdown.
+        unblock_claim_rpc.set()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        assert not t1.is_alive() and not t2.is_alive()
+
+        assert "late-job-rpc" not in mock_exec.handles
+        assert ("late-job-rpc", agent.node_id, 11, "agent_shutdown") in client.releases
+        assert spy_probe.closed is True
+        assert spy_probe.sample_after_close is False
+        assert agent._claim_thread is None  # noqa: SLF001
+        assert agent._burden_thread is None  # noqa: SLF001
+        assert len(agent._job_threads) == 0  # noqa: SLF001
+    finally:
+        unblock_claim_rpc.set()
+        agent.shutdown(grace_sec=0.5)
+
+
+def test_p1_3_eviction_failure_holds_contended_external_cooldown_without_hot_loop(
+    tmp_path: Path,
+) -> None:
+    """P1-3: eviction failure sets 5s CONTENDED_EXTERNAL cooldown (external_flock_held=False) preventing hot-loop."""
+    client = FakeCoordinatorClient()
+    probe = FakeProbe()
+    mock_exec = MockExecutor()
+    bench_job = _make_job("bench-cooldown", profile=Profile.BENCH, fencing_token=6)
+
+    evict_calls = {"count": 0}
+
+    class _BusyEvictor:
+        def evict(self, url: str, *, timeout_sec: float = 10.0) -> EvictionResult:
+            evict_calls["count"] += 1
+            return EvictionResult(
+                url=url,
+                ok=False,
+                state="LOADED",
+                evicted=False,
+                active_requests=1,
+                attempts=1,
+                elapsed_ms=2.0,
+                reason="server_busy",
+            )
+
+    claim_telemetry_after_release: list[NodeTelemetry] = []
+
+    def _claim_handler(
+        node_id: str, lease_ttl_sec: float, telemetry: NodeTelemetry | None
+    ) -> ClaimResult:
+        if client.releases and telemetry is not None:
+            claim_telemetry_after_release.append(telemetry)
+        # Coordinator refuses to dispatch strict jobs while node reports CONTENDED_EXTERNAL.
+        if telemetry is not None and telemetry.burden_state == BurdenState.CONTENDED_EXTERNAL:
+            return ClaimResult(job=None, retry_after_sec=0.03)
+        return ClaimResult(job=bench_job)
+
+    client.claim_handler = _claim_handler
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            legacy_gpu_lock_path=None,
+            evict_server_urls=("http://127.0.0.1:19999",),
+            burden_interval_sec=0.05,
+            claim_poll_sec=0.03,
+            strict_quiesce_wait_sec=0.08,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+        evictor=_BusyEvictor(),
+    )
+    agent.start()
+    try:
+        _wait_until(
+            lambda: len(client.releases) == 1,
+            message="initial strict job was not released on eviction failure",
+        )
+        evicts_after_first = evict_calls["count"]
+        hbs_at_release = len(client.node_heartbeats)
+
+        # Wait for several subsequent claim polls AND burden heartbeats during the 5s cooldown.
+        _wait_until(
+            lambda: len(claim_telemetry_after_release) >= 3
+            and len(client.node_heartbeats) >= hbs_at_release + 2,
+            message="expected subsequent claims and heartbeats during cooldown",
+        )
+
+        # Must NOT hot-loop re-claiming & re-evicting!
+        assert len(client.releases) == 1
+        assert evict_calls["count"] == evicts_after_first
+        assert all(
+            t.burden_state == BurdenState.CONTENDED_EXTERNAL and t.external_flock_held is False
+            for t in claim_telemetry_after_release
+        )
+        post_hbs = [t for _, t in client.node_heartbeats[hbs_at_release:]]
+        assert all(
+            t.burden_state == BurdenState.CONTENDED_EXTERNAL and t.external_flock_held is False
+            for t in post_hbs
+        )
+    finally:
+        agent.shutdown(grace_sec=0.5)
+
+
+def test_p1_4_direct_strict_precheck_handles_409_shutdown_and_cancel_promptly(
+    tmp_path: Path,
+) -> None:
+    """P1-4: direct strict eviction slices timeout <= 1s and handles 409, shutdown, and cancel in strict order."""
+    # Subtest A: 409 FencingAbortError during slow eviction -> wakes promptly, no release/complete, no materialize.
+    client_a = FakeCoordinatorClient()
+    mock_exec_a = MockExecutor()
+    sync_calls_a: list[str] = []
+
+    class _SpySyncer:
+        def materialize_for_job(self, job: JobRecord, c: CoordinatorClient, work_root: Path) -> Path:
+            sync_calls_a.append(job.job_id)
+            return tmp_path
+
+        def cleanup_workdir(self, job: JobRecord, workdir: Path) -> None:
+            return None
+
+    observed_slices: list[float] = []
+
+    class _SlowBusyEvictor:
+        def evict(self, url: str, *, timeout_sec: float = 10.0) -> EvictionResult:
+            observed_slices.append(timeout_sec)
+            time.sleep(min(timeout_sec, 0.12))
+            return EvictionResult(
+                url=url,
+                ok=False,
+                state="LOADED",
+                evicted=False,
+                active_requests=1,
+                attempts=1,
+                elapsed_ms=10.0,
+                reason="server_busy",
+            )
+
+    job_a = _make_job("bench-409", profile=Profile.BENCH, fencing_token=2)
+    sent_a = {"done": False}
+    client_a.claim_handler = lambda n, ttl, tel: (
+        ClaimResult(job=job_a)
+        if not sent_a["done"] and not sent_a.__setitem__("done", True)
+        else ClaimResult(job=None, retry_after_sec=0.05)
+    )
+    client_a.heartbeat_job_handler = lambda jid, n, ft, ttl: (_ for _ in ()).throw(
+        FencingAbortError("stale token")
+    )
+
+    agent_a = WorkerAgent(
+        client_a,
+        AgentConfig(
+            state_dir=tmp_path / "a",
+            legacy_gpu_lock_path=None,
+            evict_server_urls=("http://127.0.0.1:19991",),
+            claim_poll_sec=0.02,
+            lease_ttl_sec=0.3,
+            lease_heartbeat_sec=0.03,
+            strict_quiesce_wait_sec=10.0,
+        ),
+        probe=FakeProbe(),
+        executor=mock_exec_a,  # type: ignore[arg-type]
+        syncer=_SpySyncer(),
+        evictor=_SlowBusyEvictor(),
+    )
+    t0 = time.monotonic()
+    agent_a.start()
+    try:
+        _wait_until(
+            lambda: len(observed_slices) >= 1 and "bench-409" not in agent_a._active_jobs,  # noqa: SLF001
+            timeout=2.5,
+            message="409 FencingAbortError did not wake slow eviction promptly",
+        )
+        assert time.monotonic() - t0 < 2.0
+        assert all(s <= 1.0 + 1e-6 for s in observed_slices)
+        assert client_a.releases == []
+        assert client_a.completions == []
+        assert sync_calls_a == []
+        assert not any(
+            t.burden_state == BurdenState.CONTENDED_EXTERNAL
+            for _, t in client_a.node_heartbeats
+        )
+    finally:
+        agent_a.shutdown(grace_sec=0.5)
+
+    # Subtest B: shutdown() during slow eviction -> wakes promptly and releases with agent_shutdown.
+    client_b = FakeCoordinatorClient()
+    evict_started = threading.Event()
+
+    class _SlowShutdownEvictor:
+        def evict(self, url: str, *, timeout_sec: float = 10.0) -> EvictionResult:
+            assert timeout_sec <= 1.0 + 1e-6
+            evict_started.set()
+            time.sleep(min(timeout_sec, 0.12))
+            return EvictionResult(
+                url=url,
+                ok=False,
+                state="LOADED",
+                evicted=False,
+                active_requests=1,
+                attempts=1,
+                elapsed_ms=10.0,
+                reason="server_busy",
+            )
+
+    job_b = _make_job("bench-shut", profile=Profile.BENCH, fencing_token=3)
+    sent_b = {"done": False}
+    client_b.claim_handler = lambda n, ttl, tel: (
+        ClaimResult(job=job_b)
+        if not sent_b["done"] and not sent_b.__setitem__("done", True)
+        else ClaimResult(job=None, retry_after_sec=0.05)
+    )
+    agent_b = WorkerAgent(
+        client_b,
+        AgentConfig(
+            state_dir=tmp_path / "b",
+            legacy_gpu_lock_path=None,
+            evict_server_urls=("http://127.0.0.1:19992",),
+            claim_poll_sec=0.02,
+            strict_quiesce_wait_sec=10.0,
+        ),
+        probe=FakeProbe(),
+        executor=MockExecutor(),  # type: ignore[arg-type]
+        evictor=_SlowShutdownEvictor(),
+    )
+    agent_b.start()
+    assert evict_started.wait(timeout=5.0)
+    t_shut = time.monotonic()
+    agent_b.shutdown(grace_sec=0.05)
+    assert time.monotonic() - t_shut < 2.0
+    assert ("bench-shut", agent_b.node_id, 3, "agent_shutdown") in client_b.releases
+    assert client_b.completions == []
+
+    # Subtest C: cancel_requested during slow eviction -> completes as CANCELLED (no release).
+    client_c = FakeCoordinatorClient()
+    job_c = _make_job("bench-cancel", profile=Profile.BENCH, fencing_token=4)
+    sent_c = {"done": False}
+    client_c.claim_handler = lambda n, ttl, tel: (
+        ClaimResult(job=job_c)
+        if not sent_c["done"] and not sent_c.__setitem__("done", True)
+        else ClaimResult(job=None, retry_after_sec=0.05)
+    )
+    client_c.heartbeat_job_handler = lambda jid, n, ft, ttl: LeaseHeartbeatResult(
+        abort=False, cancel_requested=True
+    )
+    agent_c = WorkerAgent(
+        client_c,
+        AgentConfig(
+            state_dir=tmp_path / "c",
+            legacy_gpu_lock_path=None,
+            evict_server_urls=("http://127.0.0.1:19993",),
+            claim_poll_sec=0.02,
+            lease_ttl_sec=0.3,
+            lease_heartbeat_sec=0.03,
+            strict_quiesce_wait_sec=10.0,
+        ),
+        probe=FakeProbe(),
+        executor=MockExecutor(),  # type: ignore[arg-type]
+        evictor=_SlowBusyEvictor(),
+    )
+    agent_c.start()
+    try:
+        _wait_until(
+            lambda: len(client_c.completions) == 1,
+            timeout=2.5,
+            message="cancelled direct strict job did not complete as CANCELLED",
+        )
+        assert client_c.completions[0]["job_id"] == "bench-cancel"
+        assert client_c.completions[0]["state"] == "cancelled"
+        assert client_c.releases == []
+    finally:
+        agent_c.shutdown(grace_sec=0.5)
+
+
+def test_p2_6_agent_config_slot_overrides_cpu_zero_clamp_and_linux_gpu_ane(
+    tmp_path: Path,
+) -> None:
+    """P2-6: cpu_slots=0, cpu_slots < hw.cpu_cores clamping, and Linux gpu_slots/ane_slots overrides."""
+    darwin_probe = FakeProbe()  # 16 cpu (12 perf, 4 eff), 40 gpu, 16 ane
+
+    # cpu_slots=0 must keep cpu_cores=0 (not restored by NodeCapabilities.__post_init__!).
+    c0 = FakeCoordinatorClient()
+    a0 = WorkerAgent(
+        c0,
+        AgentConfig(state_dir=tmp_path / "c0", cpu_slots=0, legacy_gpu_lock_path=None),
+        probe=darwin_probe,
+        executor=MockExecutor(),  # type: ignore[arg-type]
+    )
+    assert a0._caps.cpu_cores == 0  # noqa: SLF001
+    assert a0._caps.perf_cores == 0  # noqa: SLF001
+    assert a0._caps.eff_cores == 0  # noqa: SLF001
+    assert a0._caps.has_eff_cores is False  # noqa: SLF001
+
+    # cpu_slots=6 (< perf_cores=12) clamps perf_cores=6, eff_cores=0, has_eff_cores=False.
+    a6 = WorkerAgent(
+        FakeCoordinatorClient(),
+        AgentConfig(state_dir=tmp_path / "c6", cpu_slots=6, legacy_gpu_lock_path=None),
+        probe=darwin_probe,
+        executor=MockExecutor(),  # type: ignore[arg-type]
+    )
+    assert a6._caps.cpu_cores == 6  # noqa: SLF001
+    assert a6._caps.perf_cores == 6  # noqa: SLF001
+    assert a6._caps.eff_cores == 0  # noqa: SLF001
+    assert a6._caps.has_eff_cores is False  # noqa: SLF001
+
+    # cpu_slots=14 clamps perf_cores=12, eff_cores=2, has_eff_cores=True.
+    a14 = WorkerAgent(
+        FakeCoordinatorClient(),
+        AgentConfig(state_dir=tmp_path / "c14", cpu_slots=14, legacy_gpu_lock_path=None),
+        probe=darwin_probe,
+        executor=MockExecutor(),  # type: ignore[arg-type]
+    )
+    assert a14._caps.cpu_cores == 14  # noqa: SLF001
+    assert a14._caps.perf_cores == 12  # noqa: SLF001
+    assert a14._caps.eff_cores == 2  # noqa: SLF001
+    assert a14._caps.has_eff_cores is True  # noqa: SLF001
+
+    # Linux hw with gpu_cores=0, ane_cores=0 + explicit gpu_slots=2, ane_slots=1.
+    linux_probe = FakeProbe(
+        hw=HostHardwareProfile(
+            os="linux",
+            arch="x86_64",
+            hostname="linux-gpu.internal",
+            node_id="linux-gpu",
+            brand="AMD EPYC",
+            chip_family=None,
+            hw_model="epyc",
+            mem_gb=64.0,
+            cpu_cores=32,
+            perf_cores=32,
+            eff_cores=0,
+            has_eff_cores=False,
+            gpu_cores=0,
+            has_nax=False,
+            ane_cores=0,
+            os_version="6.8",
+        )
+    )
+    alin = WorkerAgent(
+        FakeCoordinatorClient(),
+        AgentConfig(
+            state_dir=tmp_path / "lin",
+            gpu_slots=2,
+            ane_slots=1,
+            legacy_gpu_lock_path=None,
+        ),
+        probe=linux_probe,
+        executor=MockExecutor(),  # type: ignore[arg-type]
+    )
+    assert alin._caps.gpu_cores == 2  # noqa: SLF001
+    assert alin._caps.ane_cores == 1  # noqa: SLF001
+
+
+def test_p2_7_hardening_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-7: unstarted shutdown heartbeat skip, acquiring_legacy_lock, permanent http_error, log retry, spawn rollback."""
+    # 1. Unstarted agent.shutdown() skips DRAINING heartbeat, and 404 during shutdown skips re-register.
+    client_unstarted = FakeCoordinatorClient()
+    agent_unstarted = WorkerAgent(
+        client_unstarted,
+        AgentConfig(state_dir=tmp_path / "unstarted", legacy_gpu_lock_path=None),
+        probe=FakeProbe(),
+        executor=MockExecutor(),  # type: ignore[arg-type]
+    )
+    agent_unstarted.shutdown(grace_sec=0.1)
+    assert client_unstarted.node_heartbeats == []
+    assert client_unstarted.register_calls == []
+    # Even if a status heartbeat fires while shutdown_requested=True and coordinator returns 404, never re-register.
+    client_unstarted.heartbeat_node_handler = lambda nid, tel: (_ for _ in ()).throw(
+        NotFoundError("gone")
+    )
+    agent_unstarted._push_status_heartbeat(override_state=BurdenState.DRAINING)  # noqa: SLF001
+    assert client_unstarted.register_calls == []
+
+    # 2. acquiring_legacy_lock prevents false external_flock=True while executor.launch() holds flock.
+    lock_file = tmp_path / "self_gpu.lock"
+    lock_file.write_text("", encoding="utf-8")
+    in_launch = threading.Event()
+    proceed_launch = threading.Event()
+    observed_self_holds: list[bool] = []
+    observed_ext_flock: list[bool] = []
+
+    class _SlowLockExecutor:
+        def launch(self, spec: ExecutionSpec) -> MockHandle:
+            fd = os.open(str(lock_file), os.O_RDWR)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                in_launch.set()
+                proceed_launch.wait(timeout=5.0)
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+            ev = threading.Event()
+            ev.set()
+            return MockHandle(spec, pgid=55555, finish_event=ev)
+
+    client_lk = FakeCoordinatorClient()
+    gpu_j = _make_job("gpu-self-lock", profile=Profile.GPU)
+    sent_lk = {"done": False}
+    client_lk.claim_handler = lambda n, ttl, tel: (
+        ClaimResult(job=gpu_j)
+        if not sent_lk["done"] and not sent_lk.__setitem__("done", True)
+        else ClaimResult(job=None, retry_after_sec=0.05)
+    )
+    agent_lk = WorkerAgent(
+        client_lk,
+        AgentConfig(
+            state_dir=tmp_path / "lk",
+            legacy_gpu_lock_path=str(lock_file),
+            burden_interval_sec=1.0,
+            claim_poll_sec=0.02,
+        ),
+        probe=FakeProbe(),
+        executor=_SlowLockExecutor(),  # type: ignore[arg-type]
+    )
+    agent_lk.start()
+    try:
+        assert in_launch.wait(timeout=5.0)
+        snap = agent_lk._snapshot_managed_state()  # noqa: SLF001
+        observed_self_holds.append(snap["self_holds_lock"])
+        observed_ext_flock.append(
+            agent_lk._probe_external_flock(  # noqa: SLF001
+                lock_path=snap["lock_path"],
+                self_holds_lock=snap["self_holds_lock"],
+                flock_cooldown=snap["flock_cooldown"],
+            )
+        )
+        proceed_launch.set()
+        _wait_until(lambda: len(client_lk.completions) == 1)
+    finally:
+        proceed_launch.set()
+        agent_lk.shutdown(grace_sec=0.5)
+    assert observed_self_holds == [True]
+    assert observed_ext_flock == [False]
+
+    # 3. Permanent http_error from evictor fails immediately on attempt 1 (no retry loop).
+    http_err_calls = {"n": 0}
+
+    class _HttpErrorEvictor:
+        def evict(self, url: str, *, timeout_sec: float = 10.0) -> EvictionResult:
+            http_err_calls["n"] += 1
+            return EvictionResult(
+                url=url,
+                ok=False,
+                state="LOADED",
+                evicted=False,
+                active_requests=1,
+                attempts=1,
+                elapsed_ms=2.0,
+                reason="http_error",
+                detail="HTTP 500: Internal Server Error",
+            )
+
+    agent_ev = WorkerAgent(
+        FakeCoordinatorClient(),
+        AgentConfig(state_dir=tmp_path / "ev", legacy_gpu_lock_path=None),
+        probe=FakeProbe(),
+        executor=MockExecutor(),  # type: ignore[arg-type]
+        evictor=_HttpErrorEvictor(),
+    )
+    ok_ev, servers_ev = agent_ev._run_eviction(  # noqa: SLF001
+        ["http://127.0.0.1:19995"], timeout_sec=5.0
+    )
+    assert ok_ev is False
+    assert servers_ev == []
+    assert http_err_calls["n"] == 1
+
+    # 4. _LocalLogShipper.stop_and_final_flush retries up to 3 times on transient errors.
+    from fast_worker.agent import _ActiveJob, _LocalLogShipper
+
+    flaky_client = FakeCoordinatorClient()
+    append_attempts = {"n": 0}
+    orig_append = flaky_client.append_job_logs
+
+    def _flaky_append(jid: str, nid: str, ft: int, data: bytes | str) -> dict[str, Any]:
+        append_attempts["n"] += 1
+        if append_attempts["n"] < 3:
+            raise OSError("transient network blip")
+        return orig_append(jid, nid, ft, data)
+
+    flaky_client.append_job_logs = _flaky_append  # type: ignore[method-assign]
+    log_file = tmp_path / "retry.log"
+    log_file.write_bytes(b"final-trailing-bytes\n")
+    entry_log = _ActiveJob(job=_make_job("job-log-retry"), fencing_token=1)
+    shipper = _LocalLogShipper(
+        log_path=log_file,
+        entry=entry_log,
+        node_id="node-1",
+        client=flaky_client,
+        interval_sec=5.0,
+        on_fencing_abort=lambda *_a, **_kw: None,
+    )
+    shipper.stop_and_final_flush()
+    assert append_attempts["n"] == 3
+    assert b"".join(flaky_client.log_chunks["job-log-retry"]) == b"final-trailing-bytes\n"
+
+    # 5. _spawn_job rolls back _active_jobs/_job_threads/_reserving_strict_job_id if thread.start() raises,
+    #    and _execute_strict_reservation resumes paused_handles instead of clearing them early.
+    client_rb = FakeCoordinatorClient()
+    agent_rb = WorkerAgent(
+        client_rb,
+        AgentConfig(state_dir=tmp_path / "rb", legacy_gpu_lock_path=None),
+        probe=FakeProbe(),
+        executor=MockExecutor(),  # type: ignore[arg-type]
+    )
+    strict_rb_job = _make_job("bench-spawn-fail", profile=Profile.BENCH)
+    paused_handle = MockHandle(
+        ExecutionSpec(job_id="cpu-paused-rb", cmd=["true"], pausable=True),
+        pgid=60001,
+    )
+    assert paused_handle.pause() is True
+
+    def _fail_start(self_thr: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", _fail_start)
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        agent_rb._spawn_job(strict_rb_job, paused_handles=[paused_handle])  # noqa: SLF001
+
+    assert "bench-spawn-fail" not in agent_rb._active_jobs  # noqa: SLF001
+    assert len(agent_rb._job_threads) == 0  # noqa: SLF001
+    assert agent_rb._reserving_strict_job_id is None  # noqa: SLF001
+
+    # Also test _execute_strict_reservation rollback preserves and resumes paused_handles!
+    cpu_entry = _ActiveJob(
+        job=_make_job("cpu-paused-rb", profile=Profile.CPU, pausable=True),
+        fencing_token=1,
+        handle=paused_handle,  # type: ignore[arg-type]
+        phase="running",
+    )
+    agent_rb._active_jobs["cpu-paused-rb"] = cpu_entry  # noqa: SLF001
+    paused_handle.resume()  # reset to running unpaused so _execute_strict_reservation pauses it
+    client_rb.claim_handler = lambda n, ttl, tel: ClaimResult(job=strict_rb_job)
+    agent_rb._execute_strict_reservation("bench-spawn-fail")  # noqa: SLF001
+    assert paused_handle.is_paused is False
+    assert paused_handle.pause_calls == 2
+    assert paused_handle.resume_calls == 2
+    assert agent_rb._reserving_strict_job_id is None  # noqa: SLF001
+    assert "bench-spawn-fail" not in agent_rb._active_jobs  # noqa: SLF001
