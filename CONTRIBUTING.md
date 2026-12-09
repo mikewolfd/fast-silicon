@@ -63,6 +63,10 @@ make sync-clean-check # Also require clean git working trees in siblings
 make leak-check       # Scan tracked files for local paths or private strings
 ```
 
+## Agent guides and skills
+
+Repository guidance for automated coding agents lives in [`AGENTS.md`](AGENTS.md) and [`CLAUDE.md`](CLAUDE.md). Canonical skills (`apple-silicon-ml-optimizer`, `frontier-ml-architect`, and `frontier-math-prover`) live in [`packages/fast-shared/skills/`](packages/fast-shared/skills) and are exposed via relative symlinks in `.agents/skills/` as well as `claude --plugin-dir ./packages/fast-shared`. Keep skill edits inside `packages/fast-shared/skills/` rather than duplicating skill trees outside the repository.
+
 ## Benchmarks
 
 For cross-silicon methodology, dataset definitions, and reproducible CLI invocations, see [docs/BENCHMARKS.md](docs/BENCHMARKS.md#8-reproducible-cli-invocations). Hardware dispatch policies live in [runtime_lessons.py](packages/fast-shared/src/fast_shared/runtime_lessons.py).
