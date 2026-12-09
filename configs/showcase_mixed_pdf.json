@@ -522,7 +522,7 @@
     {
       "id": "olmocr_bench:tables/008d1dbe3c5a5fd2bac6e4f29acc45e711aa_pg8_pg1.pdf",
       "dataset": "olmocr_bench",
-      "source_id": "tables:tables/008d1dbe3c5a5fd2bac6e4f29acc45e711aa_pg8_pg1.pdf",
+      "source_id": "table_tests:tables/008d1dbe3c5a5fd2bac6e4f29acc45e711aa_pg8_pg1.pdf",
       "category": "tables",
       "cache_rel_path": "olmocr_bench/bench_data/pdfs/tables/008d1dbe3c5a5fd2bac6e4f29acc45e711aa_pg8_pg1.pdf",
       "modality": "pdf_native",
@@ -536,7 +536,7 @@
     {
       "id": "olmocr_bench:tables/1801ca1db8bc496d17aeb2ea9e21c685443c_pg5_pg1.pdf",
       "dataset": "olmocr_bench",
-      "source_id": "tables:tables/1801ca1db8bc496d17aeb2ea9e21c685443c_pg5_pg1.pdf",
+      "source_id": "table_tests:tables/1801ca1db8bc496d17aeb2ea9e21c685443c_pg5_pg1.pdf",
       "category": "tables",
       "cache_rel_path": "olmocr_bench/bench_data/pdfs/tables/1801ca1db8bc496d17aeb2ea9e21c685443c_pg5_pg1.pdf",
       "modality": "pdf_native",
@@ -550,7 +550,7 @@
     {
       "id": "olmocr_bench:tables/2d932ac96ad0d8ccf81a56bd105fa18fdcbb_pg7.pdf",
       "dataset": "olmocr_bench",
-      "source_id": "tables:tables/2d932ac96ad0d8ccf81a56bd105fa18fdcbb_pg7.pdf",
+      "source_id": "table_tests:tables/2d932ac96ad0d8ccf81a56bd105fa18fdcbb_pg7.pdf",
       "category": "tables",
       "cache_rel_path": "olmocr_bench/bench_data/pdfs/tables/2d932ac96ad0d8ccf81a56bd105fa18fdcbb_pg7.pdf",
       "modality": "pdf_native",
@@ -564,7 +564,7 @@
     {
       "id": "olmocr_bench:tables/9e3b179dbced6899e1b218300fed24a1b00d_pg2_pg1.pdf",
       "dataset": "olmocr_bench",
-      "source_id": "tables:tables/9e3b179dbced6899e1b218300fed24a1b00d_pg2_pg1.pdf",
+      "source_id": "table_tests:tables/9e3b179dbced6899e1b218300fed24a1b00d_pg2_pg1.pdf",
       "category": "tables",
       "cache_rel_path": "olmocr_bench/bench_data/pdfs/tables/9e3b179dbced6899e1b218300fed24a1b00d_pg2_pg1.pdf",
       "modality": "pdf_native",
@@ -578,7 +578,7 @@
     {
       "id": "olmocr_bench:tables/f5e5d540d2d21fb259a00bbbfbed7abacdf2_pg12.pdf",
       "dataset": "olmocr_bench",
-      "source_id": "tables:tables/f5e5d540d2d21fb259a00bbbfbed7abacdf2_pg12.pdf",
+      "source_id": "table_tests:tables/f5e5d540d2d21fb259a00bbbfbed7abacdf2_pg12.pdf",
       "category": "tables",
       "cache_rel_path": "olmocr_bench/bench_data/pdfs/tables/f5e5d540d2d21fb259a00bbbfbed7abacdf2_pg12.pdf",
       "modality": "pdf_native",
@@ -592,7 +592,7 @@
     {
       "id": "olmocr_bench:tables/fa18a15c1dbbfcb71b1f1ea1b8f116e24b8a_pg2_pg1.pdf",
       "dataset": "olmocr_bench",
-      "source_id": "tables:tables/fa18a15c1dbbfcb71b1f1ea1b8f116e24b8a_pg2_pg1.pdf",
+      "source_id": "table_tests:tables/fa18a15c1dbbfcb71b1f1ea1b8f116e24b8a_pg2_pg1.pdf",
       "category": "tables",
       "cache_rel_path": "olmocr_bench/bench_data/pdfs/tables/fa18a15c1dbbfcb71b1f1ea1b8f116e24b8a_pg2_pg1.pdf",
       "modality": "pdf_native",

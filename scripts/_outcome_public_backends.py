@@ -65,6 +65,7 @@ def _parse_macos_tuple(raw: str | None = None) -> tuple[int, ...]:
 _BACKEND_PKG_FOR_STOCK: dict[str, str] = {
     "public-bge-small": "mlx-embeddings",
     "public-embeddinggemma-2": "mlx-vlm",
+    "public-pplx": "pplx-context-mlx",
     "public-laya": "mlx-embeddings",
     "public-kev-0.8b": "mlx-lm",
     "public-gemma4": "mlx-vlm",
@@ -72,6 +73,7 @@ _BACKEND_PKG_FOR_STOCK: dict[str, str] = {
     "public-gpt-oss": "mlx-lm",
     "public-qwen4": "mlx-vlm",
     "public-ovis-mlx-vlm": "mlx-vlm",
+    "public-pypdfium2": "pypdfium2",
     "public-glm-ocr-mlx-vlm": "mlx-vlm",
     "public-lightonocr2-mlx-vlm": "mlx-vlm",
     "public-nuextract3-mlx-vlm": "mlx-vlm",
@@ -282,30 +284,39 @@ def _collect_eos_token_ids(tok: Any) -> list[int]:
     return sorted(eid for eid in eos_set if eid >= 0)
 
 
-def _make_ignore_eos_logits_processor(mx: Any, eos_ids: Sequence[int]) -> Callable[[Any, Any], Any]:
-    """Return a native additive logit-bias processor suppressing EOS tokens (zero bool masks)."""
-    clean_ids = sorted({int(eid) for eid in eos_ids if int(eid) >= 0})
-    bias_cache: dict[tuple[int, Any], Any] = {}
+class _EosSuppressLogitsProcessor:
+    """Native additive logit-bias processor suppressing EOS tokens (zero bool masks, clone-safe)."""
 
-    def _suppress_eos(_tokens: Any, logits: Any) -> Any:
-        if not clean_ids:
+    def __init__(self, mx: Any, eos_ids: Sequence[int]) -> None:
+        self._mx = mx
+        self._clean_ids = sorted({int(eid) for eid in eos_ids if int(eid) >= 0})
+        self._bias_cache: dict[tuple[int, Any], Any] = {}
+
+    def clone(self) -> "_EosSuppressLogitsProcessor":
+        return self
+
+    def __call__(self, _tokens: Any, logits: Any) -> Any:
+        if not self._clean_ids:
             return logits
         vocab_sz = int(logits.shape[-1])
         dt = logits.dtype
         key = (vocab_sz, dt)
-        bias = bias_cache.get(key)
+        bias = self._bias_cache.get(key)
         if bias is None:
             bias_np = np.zeros((vocab_sz,), dtype=np.float32)
             # Use -1e4 so fp16 logits never overflow to -inf/NaN while guaranteeing EOS cannot win argmax.
             penalty = np.float32(-1e4)
-            for eid in clean_ids:
+            for eid in self._clean_ids:
                 if 0 <= eid < vocab_sz:
                     bias_np[eid] = penalty
-            bias = mx.array(bias_np).astype(dt)
-            bias_cache[key] = bias
+            bias = self._mx.array(bias_np).astype(dt)
+            self._bias_cache[key] = bias
         return logits + bias
 
-    return _suppress_eos
+
+def _make_ignore_eos_logits_processor(mx: Any, eos_ids: Sequence[int]) -> _EosSuppressLogitsProcessor:
+    """Return a native additive logit-bias processor suppressing EOS tokens (zero bool masks)."""
+    return _EosSuppressLogitsProcessor(mx, eos_ids)
 
 
 def _call_stock_generate_with_ignore_eos(
@@ -319,18 +330,19 @@ def _call_stock_generate_with_ignore_eos(
     **kwargs: Any,
 ) -> tuple[Any, bool]:
     """Call stock ``mlx_lm``/``mlx_vlm`` generate with optional native EOS suppression."""
-    if not ignore_eos:
+    clean_eos = sorted({int(e) for e in eos_ids if int(e) >= 0})
+    if (not ignore_eos) or (not clean_eos):
         return fn(*args, **kwargs), False
-    proc = _make_ignore_eos_logits_processor(mx, eos_ids)
+    proc = _make_ignore_eos_logits_processor(mx, clean_eos)
     attempts: list[dict[str, Any]] = []
-    if is_mlx_vlm:
-        if eos_ids:
-            attempts.append({**kwargs, "logit_bias": {int(e): -1e4 for e in eos_ids}, "eos_tokens": []})
-            attempts.append({**kwargs, "logits_processors": [proc], "eos_tokens": []})
+    if is_batch:
+        # Try logits_processors FIRST on batch_generate (both mlx_vlm and mlx_lm): avoids
+        # wasted mlx_vlm embedding passes and mlx_lm duplicate stop_tokens TypeErrors.
+        attempts.append({**kwargs, "logits_processors": [proc]})
+    elif is_mlx_vlm:
+        attempts.append({**kwargs, "logit_bias": {int(e): -1e4 for e in clean_eos}, "eos_tokens": []})
         attempts.append({**kwargs, "logits_processors": [proc]})
     else:
-        if is_batch:
-            attempts.append({**kwargs, "logits_processors": [proc], "stop_tokens": []})
         attempts.append({**kwargs, "logits_processors": [proc]})
     for attempt_kw in attempts:
         try:
@@ -1372,10 +1384,25 @@ asyncio.run(main())
         eng = pplx_context_mlx.load_model(str(snap), dtype="float16")
         lbl = "pplx-context-mlx-zainmerchan-f16" if snap_z is not None else "pplx-context-mlx-f16"
 
-        def _raw_proj(txts: list[str], *, is_q: bool, bsz: int = 32, norm: bool = False) -> np.ndarray:
+        def _raw_proj(
+            txts: list[str],
+            *,
+            is_q: bool,
+            bsz: int = 32,
+            norm: bool = False,
+            sort_by_len: bool = length_sorted,
+        ) -> np.ndarray:
+            if not txts:
+                return np.zeros((0, 1024), dtype=np.float32)
+            sort_order: list[int] | None = None
+            if sort_by_len and len(txts) > 1:
+                sort_order = sort_indices_by_length(txts, key_fn=len)
+                ordered = [txts[idx] for idx in sort_order]
+            else:
+                ordered = txts
             rows: list[np.ndarray] = []
-            for i in range(0, len(txts), bsz):
-                batch = [[t] for t in txts[i : i + bsz]]
+            for i in range(0, len(ordered), bsz):
+                batch = [[t] for t in ordered[i : i + bsz]]
                 v = eng.project_queries(batch) if is_q else eng.project_documents(batch)
                 v = v[:, 0, :].astype(mx.float32)
                 if norm:
@@ -1384,7 +1411,10 @@ asyncio.run(main())
                 rows.append(np.asarray(v))
             if hasattr(mx, "synchronize"):
                 mx.synchronize()
-            return np.vstack(rows) if rows else np.zeros((0, 1024), dtype=np.float32)
+            stacked = np.vstack(rows) if rows else np.zeros((0, 1024), dtype=np.float32)
+            if sort_order is not None:
+                return restore_original_array_order(stacked, sort_order)
+            return stacked
 
         del tier
         ctx_max_len = 2048
@@ -3745,11 +3775,13 @@ def build_public_llm_adapter(
                     gen_ids: list[int] = []
                     stopped = False
                     step_kwargs: dict[str, Any] = {"max_tokens": int(max_tokens), "temperature": 0.0}
-                    if ignore_eos:
+                    want_proc = bool(ignore_eos and eos_ids)
+                    if want_proc:
                         step_kwargs["logits_processors"] = [_make_ignore_eos_logits_processor(mx, eos_ids)]
-                        ignore_eos_applied = True
                     try:
                         step_iter = mg.generate_step(inp_mx, model, None, None, **step_kwargs)
+                        if want_proc:
+                            ignore_eos_applied = True
                     except TypeError:
                         step_kwargs.pop("logits_processors", None)
                         step_iter = mg.generate_step(inp_mx, model, None, None, **step_kwargs)

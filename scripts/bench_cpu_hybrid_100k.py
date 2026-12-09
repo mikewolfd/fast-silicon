@@ -237,13 +237,19 @@ def _recall_at_k(pred_ids: np.ndarray, gt_ids: np.ndarray, k: int = 10) -> float
         pred = pred[None, :]
     if gt.ndim == 1:
         gt = gt[None, :]
+    if pred.shape[0] != gt.shape[0]:
+        raise ValueError(f"pred_ids query count {pred.shape[0]} != gt_ids query count {gt.shape[0]}")
     eff_k = min(int(k), pred.shape[1], gt.shape[1])
     if eff_k <= 0 or gt.shape[0] == 0:
         return 0.0
-    hits = [
-        len(set(pred[i, :eff_k].tolist()) & set(gt[i, :eff_k].tolist())) / float(eff_k)
-        for i in range(gt.shape[0])
-    ]
+    hits: list[float] = []
+    for i in range(gt.shape[0]):
+        pred_valid = {int(x) for x in pred[i, :eff_k].tolist() if int(x) >= 0}
+        gt_valid = {int(x) for x in gt[i, :eff_k].tolist() if int(x) >= 0}
+        if not gt_valid:
+            hits.append(1.0 if not pred_valid else 0.0)
+        else:
+            hits.append(len(pred_valid & gt_valid) / float(len(gt_valid)))
     return round(float(np.mean(hits)), 4)
 
 
@@ -943,11 +949,17 @@ def render_cpu_hybrid_pareto_svg(report: Mapping[str, Any]) -> str:
     plot_w = width - pad_l - pad_r
     plot_h = height - pad_t - pad_b
 
-    rows = [
-        r
-        for r in (report.get("results") or ())
-        if isinstance(r, Mapping) and float(r.get("qps", 0.0)) > 0.0
-    ]
+    rows: list[Mapping[str, Any]] = []
+    for r in report.get("results") or ():
+        if not isinstance(r, Mapping):
+            continue
+        try:
+            qps_f = float(r.get("qps", 0.0))
+            rec_f = float(r.get("recall_at_10", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(qps_f) and qps_f > 0.0 and math.isfinite(rec_f):
+            rows.append(r)
     palette: dict[str, str] = {
         "numpy_baseline": "#64748b",
         "bm25": "#0ea5e9",

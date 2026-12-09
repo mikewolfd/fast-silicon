@@ -35,6 +35,7 @@ from contextlib import nullcontext
 import hashlib
 from html import escape as _xml_escape
 import importlib.metadata
+import inspect
 import json
 import math
 import os
@@ -99,6 +100,7 @@ CAPACITY_CLIFF_STATUSES: tuple[str, ...] = (
     "GUARD_TRIP",
     "METAL_OOM",
     "SIGKILL_OOM",
+    "TIMEOUT",
 )
 
 DEFAULT_ETL_CONFIG_PATH: Path = _REPO_ROOT / "configs" / "showcase_128_public_etl.json"
@@ -129,28 +131,7 @@ CAPACITY_CLIFF_PAIRS: tuple[tuple[str, str], ...] = (
     ("fast-pplx", "public-pplx"),
 )
 
-_STOCK_MODEL_REPOS: dict[str, tuple[str, ...]] = {
-    "public-bge-small": ("mlx-community/bge-small-en-v1.5-8bit", "mlx-community/bge-small-en-v1.5-bf16"),
-    "public-embeddinggemma-2": (
-        "mlx-community/embeddinggemma-2-8bit",
-        "mlx-community/embeddinggemma-2-bf16",
-        "google/embeddinggemma-2",
-    ),
-    "public-pplx": ("perplexity-ai/pplx-embed-context-v1-0.6b",),
-    "public-gemma4": (
-        "lmstudio-community/gemma-4-E2B-it-MLX-4bit",
-        "mlx-community/gemma-4-E2B-it-qat-4bit",
-    ),
-    "public-qwen3.5": ("mlx-community/Qwen3.5-4B-OptiQ-4bit", "Qwen/Qwen3.5-0.8B"),
-    "public-gpt-oss": ("mlx-community/gpt-oss-20b-MXFP4-Q8", "mlx-community/gpt-oss-20b-MXFP4-Q4"),
-    "public-qwen4": ("mlx-community/Qwen4-35B-A3B-oQ4e-mtp", "mlx-community/Qwen4-35B-A3B-oQ3e-mtp"),
-    "public-ovis-mlx-vlm": ("mlx-community/Ovis2-4B-8bit", "AIDC-AI/Ovis2-4B"),
-}
-
-
-# ---------------------------------------------------------------------------
-# Host Metadata & Stock Cache Key Helpers (Strictly Zero MLX Import)
-# ---------------------------------------------------------------------------
+_PUBLIC_PY_TELEM_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 
 
 def _safe_dist_version(dist_name: str) -> str:
@@ -160,7 +141,96 @@ def _safe_dist_version(dist_name: str) -> str:
         return "unknown"
 
 
-def probe_host_metadata_no_mlx() -> dict[str, Any]:
+def _same_python_exe(candidate: str | Path | None) -> bool:
+    if not candidate:
+        return True
+    try:
+        return Path(candidate).expanduser().resolve() == Path(sys.executable).resolve()
+    except OSError:
+        return str(candidate).strip() == str(sys.executable).strip()
+
+
+def probe_public_python_telemetry(
+    public_python: str | Path | None,
+    stock_pkg: str | None = None,
+) -> dict[str, Any]:
+    """Probe ``mlx_ver``, ``backend_pkg_ver``, and ``omlx_patched`` inside ``public_python`` without importing MLX."""
+    from _outcome_public_backends import _BACKEND_PKG_FOR_STOCK, detect_omlx_patched
+
+    pkg_key = str(stock_pkg or "").strip()
+    if _same_python_exe(public_python):
+        cache_k = (str(Path(sys.executable).resolve()), pkg_key)
+        hit = _PUBLIC_PY_TELEM_CACHE.get(cache_k)
+        if hit is not None:
+            return dict(hit)
+        res = detect_omlx_patched(pkg_key or None)
+        _PUBLIC_PY_TELEM_CACHE[cache_k] = dict(res)
+        return res
+
+    py_str = str(Path(str(public_python)).expanduser())
+    cache_k = (py_str, pkg_key)
+    hit = _PUBLIC_PY_TELEM_CACHE.get(cache_k)
+    if hit is not None:
+        return dict(hit)
+
+    probe_code = (
+        "import importlib.metadata as im, importlib.util as iu, json, sys\n"
+        "from pathlib import Path\n"
+        f"pkg_map = {dict(_BACKEND_PKG_FOR_STOCK)!r}\n"
+        f"pkg_name = {pkg_key!r}\n"
+        "def ver(d):\n"
+        "    try: return str(im.version(d))\n"
+        "    except Exception: return None\n"
+        "omlx_patched, omlx_reason = False, None\n"
+        "try: omlx_spec = iu.find_spec('omlx')\n"
+        "except Exception: omlx_spec = None\n"
+        "if omlx_spec is not None:\n"
+        "    omlx_patched, omlx_reason = True, 'omlx_pkg_installed'\n"
+        "vlm_origin = None\n"
+        "try: vlm_spec = iu.find_spec('mlx_vlm')\n"
+        "except Exception: vlm_spec = None\n"
+        "if vlm_spec is not None and vlm_spec.origin:\n"
+        "    vlm_origin = str(vlm_spec.origin)\n"
+        "    parts = {p.lower() for p in Path(vlm_origin).parts}\n"
+        "    if (not omlx_patched) and ('omlx' in parts or '/omlx/' in vlm_origin.lower()):\n"
+        "        omlx_patched, omlx_reason = True, 'mlx_vlm_omlx_origin'\n"
+        "mlx_v = ver('mlx') or 'unknown'\n"
+        "pref = pkg_map.get(pkg_name)\n"
+        "if pref:\n"
+        "    bv = ver(pref)\n"
+        "    bpv = f'{pref}=={bv}' if bv else f'{pref}==unknown'\n"
+        "else:\n"
+        "    bpv = 'unknown'\n"
+        "    for c in ('mlx-vlm', 'mlx-lm', 'mlx-embeddings'):\n"
+        "        bv = ver(c)\n"
+        "        if bv:\n"
+        "            bpv = f'{c}=={bv}'\n"
+        "            break\n"
+        "print(json.dumps({'omlx_patched': omlx_patched, 'omlx_reason': omlx_reason, "
+        "'omlx_version': ver('omlx'), 'mlx_ver': mlx_v, 'backend_pkg': pref, "
+        "'backend_pkg_ver': bpv, 'mlx_vlm_origin': vlm_origin}))\n"
+    )
+    try:
+        proc = subprocess.run(
+            [py_str, "-c", probe_code],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+            if isinstance(parsed, dict):
+                _PUBLIC_PY_TELEM_CACHE[cache_k] = dict(parsed)
+                return parsed
+    except Exception:
+        pass
+    fallback = detect_omlx_patched(pkg_key or None)
+    _PUBLIC_PY_TELEM_CACHE[cache_k] = dict(fallback)
+    return fallback
+
+
+def probe_host_metadata_no_mlx(public_python: str | Path | None = None) -> dict[str, Any]:
     """Read chip, memory, OS, and installed MLX package versions without importing ``mlx``."""
     sys_name = platform.system()
     chip = f"{sys_name} {platform.machine()}"
@@ -196,9 +266,7 @@ def probe_host_metadata_no_mlx() -> dict[str, Any]:
                         mem_gb = round(int(parts[1]) / float(1024**2), 2)
                     break
 
-    from _outcome_public_backends import detect_omlx_patched  # zero-MLX import
-
-    stock_meta = detect_omlx_patched()
+    stock_meta = probe_public_python_telemetry(public_python)
     return {
         "chip": chip,
         "mem_gb": mem_gb,
@@ -214,7 +282,9 @@ def probe_host_metadata_no_mlx() -> dict[str, Any]:
 
 
 def _resolve_stock_snapshot_sha(stock_pkg: str) -> str:
-    for repo in _STOCK_MODEL_REPOS.get(stock_pkg, ()):
+    from _outcome_public_backends import _STOCK_HF_REPOS
+
+    for repo in _STOCK_HF_REPOS.get(stock_pkg, ()):
         snap = resolve_hf_snapshot(repo)
         if snap is not None:
             return str(snap.name)
@@ -229,7 +299,7 @@ def fold_showcase_manifest_sha(
     max_tokens: int | None = None,
     extra_tag: str | None = None,
 ) -> str:
-    """Fold ``decode_mode`` and ``max_tokens`` cleanly into ``manifest_sha`` to prevent stock-cache collisions."""
+    """Fold ``decode_mode``, ``max_tokens``, and ``extra_tag`` cleanly into ``manifest_sha`` to prevent stock-cache collisions."""
     payload: dict[str, Any] = {
         "base_manifest_sha": str(base_manifest_sha).strip(),
         "workload": str(workload).strip(),
@@ -254,21 +324,25 @@ def build_showcase_stock_cache_key(
     max_tokens: int | None = None,
     extra_tag: str | None = None,
     host_meta: Mapping[str, Any] | None = None,
+    public_python: str | Path | None = None,
     model_snapshot_sha: str | None = None,
     omlx_patched: bool | None = None,
     backend_pkg_ver: str | None = None,
+    mlx_ver: str | None = None,
 ) -> StockCacheKey:
-    """Build a canonical 12-field ``StockCacheKey`` with folded ``decode_mode`` / ``max_tokens``."""
-    from _outcome_public_backends import detect_omlx_patched
-
-    meta = dict(host_meta) if host_meta is not None else probe_host_metadata_no_mlx()
-    pkg_telem = detect_omlx_patched(stock_pkg)
+    """Build a canonical 12-field ``StockCacheKey`` with folded ``decode_mode`` / ``max_tokens`` and target venv telemetry."""
+    meta = dict(host_meta) if host_meta is not None else probe_host_metadata_no_mlx(public_python=public_python)
+    pkg_telem = probe_public_python_telemetry(public_python, stock_pkg)
     folded_manifest_sha = fold_showcase_manifest_sha(
         base_manifest_sha,
         workload=workload,
         decode_mode=decode_mode,
         max_tokens=max_tokens,
         extra_tag=extra_tag,
+    )
+    eff_mlx_ver = str(
+        mlx_ver
+        or (pkg_telem["mlx_ver"] if pkg_telem.get("mlx_ver") not in (None, "", "unknown") else meta.get("mlx_ver") or "unknown")
     )
     return StockCacheKey(
         stock_pkg=stock_pkg,
@@ -278,7 +352,7 @@ def build_showcase_stock_cache_key(
         chip=str(meta.get("chip") or "unknown"),
         mem_gb=float(meta.get("mem_gb") or 0.0),
         macos_ver=str(meta.get("macos_ver") or "unknown"),
-        mlx_ver=str(meta.get("mlx_ver") or pkg_telem["mlx_ver"]),
+        mlx_ver=eff_mlx_ver,
         backend_pkg_ver=str(backend_pkg_ver or pkg_telem["backend_pkg_ver"]),
         omlx_patched=bool(pkg_telem["omlx_patched"] if omlx_patched is None else omlx_patched),
         length_sorted=bool(length_sorted),
@@ -413,8 +487,12 @@ def resolve_showcase_etl_items(
                 grow = gov_gold_by_id.get(sid) or {}
                 blocks = grow.get("text_blocks") or []
                 if blocks:
-                    text = "\n".join(str(b) for b in blocks)[:max_doc_chars]
-                else:
+                    block_txts = [
+                        str(b.get("text", "") if isinstance(b, Mapping) else b).strip()
+                        for b in blocks
+                    ]
+                    text = "\n".join(t for t in block_txts if t)[:max_doc_chars]
+                if not text:
                     text = f"[Archival Scan] id={it['id']} category={it.get('category', 'us_gov_ocr')}"
         resolved.append({**dict(it), "resolved_path": str(fp), "text": text})
     return resolved
@@ -625,15 +703,23 @@ def compute_attribution_ladder(
     s_wall = float(stock_length_sorted.get("wall_sec") or 0.0)
     f_wall = float(fast_arm.get("wall_sec") or 0.0)
 
+    is_matched_len = (
+        str(fast_arm.get("decode_mode") or "") == "matched_length"
+        or str(stock_length_sorted.get("decode_mode") or "") == "matched_length"
+    )
+    f_ieos = fast_arm.get("ignore_eos_applied")
+    s_ieos = stock_length_sorted.get("ignore_eos_applied")
+    matched_comparable = not (is_matched_len and (f_ieos is not None or s_ieos is not None) and bool(f_ieos) != bool(s_ieos))
+
     sort_speedup = round(v_wall / s_wall, 3) if (v_wall > 0.0 and s_wall > 0.0) else None
-    fast_over_sorted = round(s_wall / f_wall, 3) if (s_wall > 0.0 and f_wall > 0.0) else None
-    total_speedup = round(v_wall / f_wall, 3) if (v_wall > 0.0 and f_wall > 0.0) else None
+    fast_over_sorted = round(s_wall / f_wall, 3) if (matched_comparable and s_wall > 0.0 and f_wall > 0.0) else None
+    total_speedup = round(v_wall / f_wall, 3) if (matched_comparable and v_wall > 0.0 and f_wall > 0.0) else None
 
     v_dpm = float(stock_vanilla.get("valid_and_accurate_docs_per_min") or stock_vanilla.get("docs_per_sec") or 0.0)
     s_dpm = float(stock_length_sorted.get("valid_and_accurate_docs_per_min") or stock_length_sorted.get("docs_per_sec") or 0.0)
     f_dpm = float(fast_arm.get("valid_and_accurate_docs_per_min") or fast_arm.get("docs_per_sec") or 0.0)
 
-    return {
+    out: dict[str, Any] = {
         "ladder_order": ["stock_vanilla", "stock_length_sorted", "fast"],
         "stock_vanilla_wall_sec": round(v_wall, 4),
         "stock_length_sorted_wall_sec": round(s_wall, 4),
@@ -641,12 +727,13 @@ def compute_attribution_ladder(
         "length_sort_speedup_x": sort_speedup,
         "fast_over_sorted_speedup_x": fast_over_sorted,
         "total_speedup_x": total_speedup,
+        "matched_length_comparable": bool(matched_comparable),
         "valid_accurate_docs_per_min": {
             "stock_vanilla": round(v_dpm, 2),
             "stock_length_sorted": round(s_dpm, 2),
             "fast": round(f_dpm, 2),
-            "fast_vs_sorted_x": round(f_dpm / s_dpm, 3) if s_dpm > 0.0 else None,
-            "fast_vs_vanilla_x": round(f_dpm / v_dpm, 3) if v_dpm > 0.0 else None,
+            "fast_vs_sorted_x": round(f_dpm / s_dpm, 3) if (matched_comparable and s_dpm > 0.0) else None,
+            "fast_vs_vanilla_x": round(f_dpm / v_dpm, 3) if (matched_comparable and v_dpm > 0.0) else None,
         },
         "quality_delta_fast_vs_sorted": round(
             float(fast_arm.get("grounded_accuracy", fast_arm.get("ndcg_at_10", 0.0)) or 0.0)
@@ -654,6 +741,9 @@ def compute_attribution_ladder(
             4,
         ),
     }
+    if not matched_comparable:
+        out["matched_length_status"] = "unsupported_native_ignore_eos"
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -693,11 +783,15 @@ def classify_capacity_cliff_status(
     stderr: str = "",
     swap_delta_mib: float | None = None,
     guard_tripped: bool | None = None,
+    timed_out: bool = False,
 ) -> str:
-    """Classify an isolated capacity-cliff probe into the strict 5-value status enum.
+    """Classify an isolated capacity-cliff probe into the strict status enum.
 
-    Enum values: ``OK``, ``SWAP_CLIFF``, ``GUARD_TRIP``, ``METAL_OOM``, ``SIGKILL_OOM``.
+    Enum values: ``OK``, ``SWAP_CLIFF``, ``GUARD_TRIP``, ``METAL_OOM``, ``SIGKILL_OOM``, ``TIMEOUT``.
     """
+    if timed_out:
+        return "TIMEOUT"
+
     rc = int(returncode)
     err_low = str(stderr or "").lower()
     if payload is not None:
@@ -816,11 +910,13 @@ def run_bulk_indexing_workload(
     packages: Sequence[str] | None = None,
     dry_run: bool = False,
     smoke: bool = False,
+    stock_mlx_only: bool = False,
     refresh_stock_baseline: bool = False,
     stock_cache_dir: str | Path | None = None,
     cache_dir: str | Path | None = None,
     fast_python: str = sys.executable,
     public_python: str | None = None,
+    pplx_mlx_path: str | Path | None = None,
     host_meta: Mapping[str, Any] | None = None,
     lock_sha: str = "unpinned",
     timeout_sec: float = 600.0,
@@ -841,16 +937,19 @@ def run_bulk_indexing_workload(
             sort_keys=True,
         ).encode("utf-8")
     ).hexdigest()
+    smoke_tag = f"smoke_cap{passage_cap}" if smoke else None
 
     planned_arms: list[dict[str, Any]] = []
     for fast_pkg, stock_pkg in pairs:
         is_long = fast_pkg == "fast-pplx"
         datasets = ["longembed:2wikimqa"] + [s["label"] for s in longembed_specs] if is_long else ["nanobeir_en", "legalbench_rag"]
-        for arm_name, target_pkg, length_sorted in (
+        arm_tuples: list[tuple[str, str, bool]] = [
             ("stock_vanilla", stock_pkg, False),
             ("stock_length_sorted", stock_pkg, True),
-            ("fast", fast_pkg, True),
-        ):
+        ]
+        if not stock_mlx_only:
+            arm_tuples.append(("fast", fast_pkg, True))
+        for arm_name, target_pkg, length_sorted in arm_tuples:
             cache_key = (
                 build_showcase_stock_cache_key(
                     stock_pkg=target_pkg,
@@ -859,7 +958,9 @@ def run_bulk_indexing_workload(
                     workload="bulk_indexing",
                     length_sorted=length_sorted,
                     batch_size=64 if not is_long else 8,
+                    extra_tag=smoke_tag,
                     host_meta=host_meta,
+                    public_python=public_python,
                 )
                 if target_pkg.startswith("public-")
                 else None
@@ -873,6 +974,7 @@ def run_bulk_indexing_workload(
                     "datasets": datasets,
                     "per_length_longembed": is_long,
                     "stock_cache_key": cache_key.digest() if cache_key is not None else None,
+                    "stock_cache_manifest_sha": cache_key.manifest_sha if cache_key is not None else None,
                     "stock_cache_key_obj": cache_key,
                 }
             )
@@ -881,6 +983,7 @@ def run_bulk_indexing_workload(
         return {
             "workload": "bulk_indexing",
             "status": "dry_run",
+            "stock_mlx_only": bool(stock_mlx_only),
             "passage_cap": passage_cap,
             "longembed_per_length_specs": longembed_specs,
             "arms": [{k: v for k, v in a.items() if k != "stock_cache_key_obj"} for a in planned_arms],
@@ -906,16 +1009,19 @@ def run_bulk_indexing_workload(
                 )
                 continue
 
+        worker_task: dict[str, Any] = {
+            "kind": "bulk_indexing",
+            "package": arm["package"],
+            "length_sorted": arm["length_sorted"],
+            "passage_cap": passage_cap,
+            "context_lengths": list(ctx_lengths),
+            "cache_dir": str(resolve_cache_dir(cache_dir)),
+            "smoke": bool(smoke),
+        }
+        if pplx_mlx_path is not None:
+            worker_task["pplx_mlx_path"] = str(pplx_mlx_path)
         res = _run_showcase_worker(
-            {
-                "kind": "bulk_indexing",
-                "package": arm["package"],
-                "length_sorted": arm["length_sorted"],
-                "passage_cap": passage_cap,
-                "context_lengths": list(ctx_lengths),
-                "cache_dir": str(resolve_cache_dir(cache_dir)),
-                "smoke": bool(smoke),
-            },
+            worker_task,
             pkg_name=arm["package"],
             fast_python=fast_python,
             public_python=public_python,
@@ -963,6 +1069,7 @@ def run_shared_prefix_etl_workload(
     batch_sizes: Sequence[int] | None = None,
     dry_run: bool = False,
     smoke: bool = False,
+    stock_mlx_only: bool = False,
     refresh_stock_baseline: bool = False,
     stock_cache_dir: str | Path | None = None,
     cache_dir: str | Path | None = None,
@@ -987,6 +1094,8 @@ def run_shared_prefix_etl_workload(
     )
     free_max_tokens = int(manifest.get("default_max_tokens", 512))
     ctrl_max_tokens = int(manifest.get("controlled_decode_max_tokens", 256))
+    eff_max_items = 16 if smoke else 128
+    smoke_tag = f"smoke_{eff_max_items}" if smoke else None
     decode_modes: tuple[tuple[str, bool, int], ...] = (
         ("free_decode", False, free_max_tokens),
         ("matched_length", True, ctrl_max_tokens),
@@ -996,11 +1105,13 @@ def run_shared_prefix_etl_workload(
     for fast_pkg, stock_pkg in pairs:
         for bsz in eff_batches:
             for decode_mode, ignore_eos, max_tok in decode_modes:
-                for arm_name, target_pkg, length_sorted in (
+                arm_tuples: list[tuple[str, str, bool]] = [
                     ("stock_vanilla", stock_pkg, False),
                     ("stock_length_sorted", stock_pkg, True),
-                    ("fast", fast_pkg, True),
-                ):
+                ]
+                if not stock_mlx_only:
+                    arm_tuples.append(("fast", fast_pkg, True))
+                for arm_name, target_pkg, length_sorted in arm_tuples:
                     key_obj = (
                         build_showcase_stock_cache_key(
                             stock_pkg=target_pkg,
@@ -1011,7 +1122,9 @@ def run_shared_prefix_etl_workload(
                             batch_size=bsz,
                             decode_mode=decode_mode,
                             max_tokens=max_tok,
+                            extra_tag=smoke_tag,
                             host_meta=host_meta,
+                            public_python=public_python,
                         )
                         if target_pkg.startswith("public-")
                         else None
@@ -1036,9 +1149,11 @@ def run_shared_prefix_etl_workload(
         return {
             "workload": "shared_prefix_etl",
             "status": "dry_run",
+            "stock_mlx_only": bool(stock_mlx_only),
             "manifest_id": manifest["manifest_id"],
             "manifest_sha256": manifest_sha,
             "n_items": len(manifest["items"]),
+            "eff_max_items": eff_max_items,
             "schema_field_count": len(manifest["shared_json_schema"]["properties"]),
             "json_formatting": manifest.get("json_formatting"),
             "batch_sizes": list(eff_batches),
@@ -1077,7 +1192,7 @@ def run_shared_prefix_etl_workload(
                 "max_tokens": run["max_tokens"],
                 "length_sorted": run["length_sorted"],
                 "cache_dir": str(resolve_cache_dir(cache_dir)),
-                "max_items": 16 if smoke else 128,
+                "max_items": eff_max_items,
             },
             pkg_name=run["package"],
             fast_python=fast_python,
@@ -1135,6 +1250,7 @@ def run_mixed_pdf_ocr_workload(
     mixed_pdf_manifest_path: str | Path | None = None,
     dry_run: bool = False,
     smoke: bool = False,
+    stock_mlx_only: bool = False,
     refresh_stock_baseline: bool = False,
     stock_cache_dir: str | Path | None = None,
     cache_dir: str | Path | None = None,
@@ -1146,14 +1262,16 @@ def run_mixed_pdf_ocr_workload(
 ) -> dict[str, Any]:
     """Workload 3: Real Mixed-PDF OCR comparing FastOCR(auto) vs forced raster VLM vs stock Ovis & pypdfium2."""
     manifest, manifest_sha = load_showcase_mixed_pdf_manifest(mixed_pdf_manifest_path)
-    arms_spec: tuple[dict[str, Any], ...] = (
-        {"arm": "fast_ocr_auto", "package": "fast-ocr", "native_text_bypass": True},
-        {"arm": "fast_ocr_raster", "package": "fast-ocr", "native_text_bypass": False},
-        {"arm": "public_ovis_mlx_vlm", "package": "public-ovis-mlx-vlm", "native_text_bypass": False},
-        {"arm": "public_pypdfium2", "package": "public-pypdfium2", "native_text_bypass": True},
+    all_arms_spec: tuple[dict[str, Any], ...] = (
+        {"arm": "fast_ocr_auto", "package": "fast-ocr", "ocr_backend": "auto", "native_text_bypass": True},
+        {"arm": "fast_ocr_raster", "package": "fast-ocr", "ocr_backend": "ovis", "native_text_bypass": False},
+        {"arm": "public_ovis_mlx_vlm", "package": "public-ovis-mlx-vlm", "ocr_backend": "ovis", "native_text_bypass": False},
+        {"arm": "public_pypdfium2", "package": "public-pypdfium2", "ocr_backend": "pypdfium2", "native_text_bypass": True},
     )
+    arms_spec = tuple(sp for sp in all_arms_spec if (not stock_mlx_only) or sp["package"].startswith("public-"))
     planned: list[dict[str, Any]] = []
     for sp in arms_spec:
+        extra_tag = f"{sp['arm']}_smoke" if smoke else sp["arm"]
         key_obj = (
             build_showcase_stock_cache_key(
                 stock_pkg=sp["package"],
@@ -1162,8 +1280,9 @@ def run_mixed_pdf_ocr_workload(
                 workload="mixed_pdf_ocr",
                 length_sorted=False,
                 batch_size=1,
-                extra_tag=sp["arm"],
+                extra_tag=extra_tag,
                 host_meta=host_meta,
+                public_python=public_python,
             )
             if sp["package"].startswith("public-")
             else None
@@ -1172,6 +1291,7 @@ def run_mixed_pdf_ocr_workload(
             {
                 **sp,
                 "stock_cache_key": key_obj.digest() if key_obj is not None else None,
+                "stock_cache_manifest_sha": key_obj.manifest_sha if key_obj is not None else None,
                 "stock_cache_key_obj": key_obj,
             }
         )
@@ -1180,6 +1300,7 @@ def run_mixed_pdf_ocr_workload(
         return {
             "workload": "mixed_pdf_ocr",
             "status": "dry_run",
+            "stock_mlx_only": bool(stock_mlx_only),
             "manifest_id": manifest["manifest_id"],
             "manifest_sha256": manifest_sha,
             "corpus_counts": manifest["corpus_counts"],
@@ -1211,6 +1332,7 @@ def run_mixed_pdf_ocr_workload(
                 "kind": "mixed_pdf_ocr",
                 "arm": arm["arm"],
                 "package": arm["package"],
+                "ocr_backend": arm["ocr_backend"],
                 "native_text_bypass": arm["native_text_bypass"],
                 "mixed_pdf_manifest_path": str(mixed_pdf_manifest_path or DEFAULT_MIXED_PDF_CONFIG_PATH),
                 "cache_dir": str(resolve_cache_dir(cache_dir)),
@@ -1254,8 +1376,10 @@ def run_capacity_cliff_workload(
     context_ladder: Sequence[int] | None = None,
     dry_run: bool = False,
     smoke: bool = False,
+    stock_mlx_only: bool = False,
     fast_python: str = sys.executable,
     public_python: str | None = None,
+    pplx_mlx_path: str | Path | None = None,
     timeout_sec: float = 300.0,
 ) -> dict[str, Any]:
     """Workload 4: Isolated-worker batch (B=1..128) & context (S=2K..32K) capacity cliff sweep."""
@@ -1280,29 +1404,37 @@ def run_capacity_cliff_workload(
         return {
             "workload": "capacity_cliff",
             "status": "dry_run",
+            "stock_mlx_only": bool(stock_mlx_only),
             "status_enum": list(CAPACITY_CLIFF_STATUSES),
             "batch_ladder": list(eff_batches),
             "context_ladder": list(eff_contexts),
-            "pairs": [{"fast_package": fp, "stock_package": sp} for fp, sp in pairs],
+            "pairs": [
+                {"fast_package": None if stock_mlx_only else fp, "stock_package": sp}
+                for fp, sp in pairs
+            ],
         }
 
     sweeps: list[dict[str, Any]] = []
-    terminal_statuses = {"METAL_OOM", "SIGKILL_OOM", "GUARD_TRIP"}
+    terminal_statuses = {"METAL_OOM", "SIGKILL_OOM", "GUARD_TRIP", "TIMEOUT"}
 
     for fast_pkg, stock_pkg in pairs:
-        for target_pkg in (fast_pkg, stock_pkg):
+        target_pkgs = (stock_pkg,) if stock_mlx_only else (fast_pkg, stock_pkg)
+        for target_pkg in target_pkgs:
             batch_points: list[dict[str, Any]] = []
             for bsz in eff_batches:
                 swap_before = read_host_swap_used_mib()
+                b_task: dict[str, Any] = {
+                    "kind": "capacity_cliff_point",
+                    "package": target_pkg,
+                    "axis": "batch",
+                    "batch_size": bsz,
+                    "context_len": 512,
+                    "max_tokens": 32,
+                }
+                if pplx_mlx_path is not None:
+                    b_task["pplx_mlx_path"] = str(pplx_mlx_path)
                 res = _run_showcase_worker(
-                    {
-                        "kind": "capacity_cliff_point",
-                        "package": target_pkg,
-                        "axis": "batch",
-                        "batch_size": bsz,
-                        "context_len": 512,
-                        "max_tokens": 32,
-                    },
+                    b_task,
                     pkg_name=target_pkg,
                     fast_python=fast_python,
                     public_python=public_python,
@@ -1317,6 +1449,7 @@ def run_capacity_cliff_workload(
                     payload=payload,
                     stderr=str(res.get("stderr") or ""),
                     swap_delta_mib=eff_swap,
+                    timed_out=bool(res.get("timed_out", False)),
                 )
                 batch_points.append(
                     {
@@ -1334,15 +1467,18 @@ def run_capacity_cliff_workload(
             ctx_points: list[dict[str, Any]] = []
             for seq_len in eff_contexts:
                 swap_before = read_host_swap_used_mib()
+                c_task: dict[str, Any] = {
+                    "kind": "capacity_cliff_point",
+                    "package": target_pkg,
+                    "axis": "context",
+                    "batch_size": 1,
+                    "context_len": seq_len,
+                    "max_tokens": 32,
+                }
+                if pplx_mlx_path is not None:
+                    c_task["pplx_mlx_path"] = str(pplx_mlx_path)
                 res = _run_showcase_worker(
-                    {
-                        "kind": "capacity_cliff_point",
-                        "package": target_pkg,
-                        "axis": "context",
-                        "batch_size": 1,
-                        "context_len": seq_len,
-                        "max_tokens": 32,
-                    },
+                    c_task,
                     pkg_name=target_pkg,
                     fast_python=fast_python,
                     public_python=public_python,
@@ -1357,6 +1493,7 @@ def run_capacity_cliff_workload(
                     payload=payload,
                     stderr=str(res.get("stderr") or ""),
                     swap_delta_mib=eff_swap,
+                    timed_out=bool(res.get("timed_out", False)),
                 )
                 ctx_points.append(
                     {
@@ -1385,6 +1522,7 @@ def run_capacity_cliff_workload(
     return {
         "workload": "capacity_cliff",
         "status": "ok",
+        "stock_mlx_only": bool(stock_mlx_only),
         "status_enum": list(CAPACITY_CLIFF_STATUSES),
         "batch_ladder": list(eff_batches),
         "context_ladder": list(eff_contexts),
@@ -1450,17 +1588,310 @@ def parse_workloads_arg(raw: str | Sequence[str]) -> list[str]:
     return out
 
 
+def compare_showcase_reports(
+    baseline: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Compare two saved Showcase JSON reports across matching workloads, packages, and arms."""
+    rows: list[dict[str, Any]] = []
+    b_wl = baseline.get("workloads") or {}
+    c_wl = candidate.get("workloads") or {}
+
+    # 1. bulk_indexing
+    b_w1 = {
+        (str(a.get("package")), str(a.get("arm"))): a
+        for a in ((b_wl.get("bulk_indexing") or {}).get("arms") or ())
+        if isinstance(a, Mapping)
+    }
+    for a in (c_wl.get("bulk_indexing") or {}).get("arms") or ():
+        if not isinstance(a, Mapping):
+            continue
+        k = (str(a.get("package")), str(a.get("arm")))
+        ba = b_w1.get(k)
+        if ba is None:
+            continue
+        b_q = float(ba.get("ndcg_at_10") or 0.0)
+        c_q = float(a.get("ndcg_at_10") or 0.0)
+        b_t = float(ba.get("docs_per_sec") or 0.0)
+        c_t = float(a.get("docs_per_sec") or 0.0)
+        rows.append(
+            {
+                "workload": "bulk_indexing",
+                "package": k[0],
+                "arm": k[1],
+                "baseline_quality": round(b_q, 4),
+                "candidate_quality": round(c_q, 4),
+                "quality_delta": round(c_q - b_q, 4),
+                "throughput_ratio_x": round(c_t / b_t, 3) if (b_t > 0.0 and c_t > 0.0) else None,
+            }
+        )
+
+    # 2. shared_prefix_etl
+    b_w2 = {
+        (str(r.get("package")), str(r.get("arm")), r.get("batch_size"), str(r.get("decode_mode"))): r
+        for r in ((b_wl.get("shared_prefix_etl") or {}).get("runs") or ())
+        if isinstance(r, Mapping)
+    }
+    for r in (c_wl.get("shared_prefix_etl") or {}).get("runs") or ():
+        if not isinstance(r, Mapping):
+            continue
+        k = (str(r.get("package")), str(r.get("arm")), r.get("batch_size"), str(r.get("decode_mode")))
+        br = b_w2.get(k)
+        if br is None:
+            continue
+        b_q = float(br.get("grounded_accuracy") or 0.0)
+        c_q = float(r.get("grounded_accuracy") or 0.0)
+        b_t = float(br.get("valid_and_accurate_docs_per_min") or br.get("tok_per_sec") or 0.0)
+        c_t = float(r.get("valid_and_accurate_docs_per_min") or r.get("tok_per_sec") or 0.0)
+        rows.append(
+            {
+                "workload": "shared_prefix_etl",
+                "package": k[0],
+                "arm": f"{k[1]}_B{k[2]}_{k[3]}",
+                "baseline_quality": round(b_q, 4),
+                "candidate_quality": round(c_q, 4),
+                "quality_delta": round(c_q - b_q, 4),
+                "throughput_ratio_x": round(c_t / b_t, 3) if (b_t > 0.0 and c_t > 0.0) else None,
+            }
+        )
+
+    # 3. mixed_pdf_ocr
+    b_w3 = {
+        str(a.get("arm")): a
+        for a in ((b_wl.get("mixed_pdf_ocr") or {}).get("arms") or ())
+        if isinstance(a, Mapping)
+    }
+    for a in (c_wl.get("mixed_pdf_ocr") or {}).get("arms") or ():
+        if not isinstance(a, Mapping):
+            continue
+        arm = str(a.get("arm"))
+        ba = b_w3.get(arm)
+        if ba is None:
+            continue
+        b_q = float(ba.get("combined_quality") or 0.0)
+        c_q = float(a.get("combined_quality") or 0.0)
+        b_t = float(ba.get("pages_per_sec") or 0.0)
+        c_t = float(a.get("pages_per_sec") or 0.0)
+        rows.append(
+            {
+                "workload": "mixed_pdf_ocr",
+                "package": str(a.get("package")),
+                "arm": arm,
+                "baseline_quality": round(b_q, 4),
+                "candidate_quality": round(c_q, 4),
+                "quality_delta": round(c_q - b_q, 4),
+                "throughput_ratio_x": round(c_t / b_t, 3) if (b_t > 0.0 and c_t > 0.0) else None,
+            }
+        )
+
+    # 5. cpu_hybrid_100k
+    b_w5 = {
+        (str(r.get("operation")), str(r.get("backend")), int(r.get("batch_q") or 1)): r
+        for r in ((b_wl.get("cpu_hybrid_100k") or {}).get("results") or ())
+        if isinstance(r, Mapping)
+    }
+    for r in (c_wl.get("cpu_hybrid_100k") or {}).get("results") or ():
+        if not isinstance(r, Mapping):
+            continue
+        k = (str(r.get("operation")), str(r.get("backend")), int(r.get("batch_q") or 1))
+        br = b_w5.get(k)
+        if br is None:
+            continue
+        b_q = float(br.get("recall_at_10") or 0.0)
+        c_q = float(r.get("recall_at_10") or 0.0)
+        b_t = float(br.get("qps") or 0.0)
+        c_t = float(r.get("qps") or 0.0)
+        rows.append(
+            {
+                "workload": "cpu_hybrid_100k",
+                "package": k[0],
+                "arm": f"{k[1]}_Q{k[2]}",
+                "baseline_quality": round(b_q, 4),
+                "candidate_quality": round(c_q, 4),
+                "quality_delta": round(c_q - b_q, 4),
+                "throughput_ratio_x": round(c_t / b_t, 3) if (b_t > 0.0 and c_t > 0.0) else None,
+            }
+        )
+    return rows
+
+
+def evaluate_showcase_gates(
+    report: Mapping[str, Any],
+    *,
+    advisory: bool = False,
+    quality_regression_floor: float = -0.02,
+) -> dict[str, Any]:
+    """Evaluate Showcase pass/fail gates (swap-free non-cliff runs, zero guard trips, no quality regressions)."""
+    failures: list[str] = []
+    warnings: list[str] = []
+    wl = report.get("workloads") or {}
+
+    for wname in ("bulk_indexing", "shared_prefix_etl", "mixed_pdf_ocr"):
+        w = wl.get(wname)
+        if not isinstance(w, Mapping) or w.get("status") == "dry_run":
+            continue
+        entries = w.get("runs") if wname == "shared_prefix_etl" else w.get("arms")
+        for entry in entries or ():
+            if not isinstance(entry, Mapping):
+                continue
+            label = f"{wname}:{entry.get('package')}:{entry.get('arm')}"
+            st = str(entry.get("status") or "ok").lower()
+            if st in ("failed", "timeout"):
+                failures.append(f"{label} failed (status={st})")
+            if entry.get("guard_tripped"):
+                failures.append(f"{label} tripped DeviceMemoryGuard")
+            if float(entry.get("swap_delta_mib") or 0.0) > 0.0:
+                failures.append(f"{label} incurred swap_delta_mib={entry.get('swap_delta_mib')}")
+            if entry.get("matched_length_status") == "unsupported_native_ignore_eos":
+                warnings.append(f"{label} does not natively support ignore_eos controlled decode")
+
+    for row in report.get("comparison") or ():
+        if not isinstance(row, Mapping):
+            continue
+        qd = row.get("quality_delta")
+        if isinstance(qd, (int, float)) and float(qd) < float(quality_regression_floor):
+            failures.append(
+                f"compare:{row.get('workload')}:{row.get('package')}:{row.get('arm')} "
+                f"quality_delta={qd:+.4f} < {quality_regression_floor}"
+            )
+
+    return {
+        "passed": len(failures) == 0,
+        "advisory": bool(advisory),
+        "failures": failures,
+        "warnings": warnings,
+    }
+
+
+def render_showcase_markdown(report: Mapping[str, Any]) -> str:
+    """Render a clean human-readable Markdown summary across all executed Showcase workloads."""
+    host = report.get("host") or {}
+    lines: list[str] = [
+        "# fast-silicon 5-Workload Showcase Summary",
+        "",
+        (
+            f"- **Host:** `{host.get('chip', 'unknown')}` (`{host.get('mem_gb', 0)} GB`, "
+            f"`{host.get('system', '')} {host.get('machine', '')}`, `mlx={host.get('mlx_ver', 'unknown')}`, "
+            f"`omlx_patched={host.get('omlx_patched', False)}`)"
+        ),
+        (
+            f"- **Mode:** `dry_run={report.get('dry_run', False)}`, `smoke={report.get('smoke', False)}`, "
+            f"`stock_mlx_only={report.get('stock_mlx_only', False)}`, `wall_sec={report.get('wall_sec', 0.0)}s`"
+        ),
+        f"- **Workloads:** `{', '.join(report.get('selected_workloads') or ())}`",
+        "",
+    ]
+    wl = report.get("workloads") or {}
+
+    if "bulk_indexing" in wl:
+        w1 = wl["bulk_indexing"]
+        lines.extend(["## 1. Bulk Corpus Indexing", ""])
+        lines.append("| Package | Arm | Status | nDCG@10 | Docs/s | Tok/s | Peak GB | Cache Hit |")
+        lines.append("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | :---: |")
+        for a in w1.get("arms") or ():
+            lines.append(
+                f"| `{a.get('package')}` | `{a.get('arm')}` | `{a.get('status', w1.get('status'))}` | "
+                f"{a.get('ndcg_at_10', '—')} | {a.get('docs_per_sec', '—')} | {a.get('tok_per_sec', '—')} | "
+                f"{a.get('peak_gb', '—')} | {a.get('cache_hit', False)} |"
+            )
+        lines.append("")
+
+    if "shared_prefix_etl" in wl:
+        w2 = wl["shared_prefix_etl"]
+        lines.extend(
+            [
+                f"## 2. Shared-Prefix Complex JSON ETL (`{w2.get('n_items', 128)}` docs, `{w2.get('schema_field_count', 15)}` fields)",
+                "",
+                "| Package | Arm | B | Mode | Valid & Acc Docs/min | Grounded Acc | Loops | Inflation | Peak GB |",
+                "| :--- | :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for r in w2.get("runs") or ():
+            lines.append(
+                f"| `{r.get('package')}` | `{r.get('arm')}` | {r.get('batch_size')} | `{r.get('decode_mode')}` | "
+                f"{r.get('valid_and_accurate_docs_per_min', '—')} | {r.get('grounded_accuracy', '—')} | "
+                f"{r.get('repeat_loop_count', '—')} | {r.get('output_token_inflation_ratio', '—')} | {r.get('peak_gb', '—')} |"
+            )
+        lines.append("")
+
+    if "mixed_pdf_ocr" in wl:
+        w3 = wl["mixed_pdf_ocr"]
+        lines.extend(["## 3. Real Mixed-PDF OCR Pipeline", ""])
+        lines.append("| Arm | Package | Backend | Pages/s | olmOCR | Gov TEDS | Gov NED | Combined | Peak GB |")
+        lines.append("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for a in w3.get("arms") or ():
+            lines.append(
+                f"| `{a.get('arm')}` | `{a.get('package')}` | `{a.get('ocr_backend', 'auto')}` | "
+                f"{a.get('pages_per_sec', '—')} | {a.get('olmocr_score', '—')} | {a.get('us_gov_teds', '—')} | "
+                f"{a.get('us_gov_ned', '—')} | {a.get('combined_quality', '—')} | {a.get('peak_gb', '—')} |"
+            )
+        lines.append("")
+
+    if "capacity_cliff" in wl:
+        w4 = wl["capacity_cliff"]
+        lines.extend(["## 4. Capacity Cliff Sweep", ""])
+        if w4.get("sweeps"):
+            lines.append("| Package | Max Clean Batch | First Batch Cliff | Max Clean Context | First Context Cliff |")
+            lines.append("| :--- | ---: | :--- | ---: | :--- |")
+            for sw in w4["sweeps"]:
+                bs = sw.get("batch_summary") or {}
+                cs = sw.get("context_summary") or {}
+                lines.append(
+                    f"| `{sw.get('package')}` | {bs.get('max_clean_batch', 0)} | "
+                    f"{bs.get('first_cliff_status') or 'none'} | {cs.get('max_clean_context', 0)} | "
+                    f"{cs.get('first_cliff_status') or 'none'} |"
+                )
+        else:
+            lines.append(f"- Dry-run ladders: `batch={w4.get('batch_ladder')}`, `context={w4.get('context_ladder')}`")
+        lines.append("")
+
+    if "cpu_hybrid_100k" in wl:
+        w5 = wl["cpu_hybrid_100k"]
+        lines.extend(["## 5. 100K CPU Hybrid Search (`0.0 GB` GPU RAM)", ""])
+        if w5.get("results"):
+            import bench_cpu_hybrid_100k as cpu_bench
+
+            lines.append(cpu_bench.render_cpu_hybrid_markdown(w5))
+        else:
+            lines.append(f"- Dry-run config: `{w5.get('config')}`")
+            lines.append("")
+
+    if report.get("comparison"):
+        lines.extend(["## Offline Comparison vs Baseline", ""])
+        lines.append("| Workload | Package | Arm | Baseline | Candidate | Delta | Speedup |")
+        lines.append("| :--- | :--- | :--- | ---: | ---: | ---: | ---: |")
+        for c in report["comparison"]:
+            sp = f"{c['throughput_ratio_x']:.3f}x" if c.get("throughput_ratio_x") is not None else "—"
+            lines.append(
+                f"| `{c['workload']}` | `{c['package']}` | `{c['arm']}` | "
+                f"{c['baseline_quality']:.4f} | {c['candidate_quality']:.4f} | "
+                f"{c['quality_delta']:+.4f} | {sp} |"
+            )
+        lines.append("")
+
+    gs = report.get("gate_summary")
+    if isinstance(gs, Mapping):
+        verdict = "PASS" if gs.get("passed") else ("ADVISORY_FAIL" if gs.get("advisory") else "FAIL")
+        lines.append(f"**Gate Verdict:** `{verdict}` (failures={len(gs.get('failures') or ())}, warnings={len(gs.get('warnings') or ())})")
+        lines.append("")
+    return "\n".join(lines)
+
+
 def run_showcase(
     *,
     workloads: str | Sequence[str] = "all",
     packages: Sequence[str] | None = None,
     dry_run: bool = False,
     smoke: bool = False,
+    stock_mlx_only: bool = False,
     refresh_stock_baseline: bool = False,
     stock_cache_dir: str | Path | None = None,
     cache_dir: str | Path | None = None,
     fast_python: str = sys.executable,
     public_python: str | None = None,
+    pplx_mlx_path: str | Path | None = None,
+    compare_path: str | Path | None = None,
+    advisory_gates: bool = False,
     cpu_backend: str = "auto",
     use_queue: bool = False,
     timeout_sec: float = 600.0,
@@ -1469,7 +1900,7 @@ def run_showcase(
 ) -> dict[str, Any]:
     """Run selected Showcase workloads and return the unified JSON scorecard."""
     selected = parse_workloads_arg(workloads)
-    host_meta = probe_host_metadata_no_mlx()
+    host_meta = probe_host_metadata_no_mlx(public_python=public_python)
     try:
         _, lock_sha = load_lockfile()
     except Exception:
@@ -1490,11 +1921,13 @@ def run_showcase(
                 packages=packages,
                 dry_run=dry_run,
                 smoke=smoke,
+                stock_mlx_only=stock_mlx_only,
                 refresh_stock_baseline=refresh_stock_baseline,
                 stock_cache_dir=stock_cache_dir,
                 cache_dir=cache_dir,
                 fast_python=fast_python,
                 public_python=public_python,
+                pplx_mlx_path=pplx_mlx_path,
                 host_meta=host_meta,
                 lock_sha=lock_sha,
                 timeout_sec=timeout_sec,
@@ -1505,6 +1938,7 @@ def run_showcase(
                 packages=packages,
                 dry_run=dry_run,
                 smoke=smoke,
+                stock_mlx_only=stock_mlx_only,
                 refresh_stock_baseline=refresh_stock_baseline,
                 stock_cache_dir=stock_cache_dir,
                 cache_dir=cache_dir,
@@ -1519,6 +1953,7 @@ def run_showcase(
                 mixed_pdf_manifest_path=mixed_pdf_manifest_path,
                 dry_run=dry_run,
                 smoke=smoke,
+                stock_mlx_only=stock_mlx_only,
                 refresh_stock_baseline=refresh_stock_baseline,
                 stock_cache_dir=stock_cache_dir,
                 cache_dir=cache_dir,
@@ -1533,8 +1968,10 @@ def run_showcase(
                 packages=packages,
                 dry_run=dry_run,
                 smoke=smoke,
+                stock_mlx_only=stock_mlx_only,
                 fast_python=fast_python,
                 public_python=public_python,
+                pplx_mlx_path=pplx_mlx_path,
                 timeout_sec=timeout_sec,
             )
         if "cpu_hybrid_100k" in selected:
@@ -1545,11 +1982,12 @@ def run_showcase(
             )
 
     swap_summary = dict(swap_info) if isinstance(swap_info, Mapping) else None
-    return {
+    report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "suite": "fast_silicon_showcase_5w",
         "dry_run": bool(dry_run),
         "smoke": bool(smoke),
+        "stock_mlx_only": bool(stock_mlx_only),
         "selected_workloads": selected,
         "host": host_meta,
         "dataset_lock_sha256": lock_sha,
@@ -1557,6 +1995,13 @@ def run_showcase(
         "swap_window": swap_summary,
         "workloads": results_by_workload,
     }
+    if compare_path:
+        cp = Path(compare_path).expanduser().resolve()
+        baseline_doc = json.loads(cp.read_text(encoding="utf-8"))
+        report["compare_baseline_path"] = str(cp)
+        report["comparison"] = compare_showcase_reports(baseline_doc, report)
+    report["gate_summary"] = evaluate_showcase_gates(report, advisory=bool(advisory_gates))
+    return report
 
 
 def _extract_pareto_points(report: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -1586,17 +2031,19 @@ def _extract_pareto_points(report: Mapping[str, Any]) -> list[dict[str, Any]]:
         if isinstance(run, Mapping) and run.get("decode_mode") == "free_decode":
             dpm = run.get("valid_and_accurate_docs_per_min")
             if dpm is not None:
-                pts.append(
-                    {
-                        "workload": "shared_prefix_etl",
-                        "label": f"{run.get('package')} B={run.get('batch_size')} ({run.get('arm')})",
-                        "series": "fast" if run.get("arm") == "fast" else str(run.get("arm", "stock")),
-                        "x": max(0.1, float(dpm)),
-                        "y": float(run.get("grounded_accuracy") or 0.0),
-                        "peak_gb": float(run.get("peak_gb") or 2.0),
-                        "oom": False,
-                    }
-                )
+                dpm_f = float(dpm)
+                if math.isfinite(dpm_f):
+                    pts.append(
+                        {
+                            "workload": "shared_prefix_etl",
+                            "label": f"{run.get('package')} B={run.get('batch_size')} ({run.get('arm')})",
+                            "series": "fast" if run.get("arm") == "fast" else str(run.get("arm", "stock")),
+                            "x": max(0.1, dpm_f),
+                            "y": float(run.get("grounded_accuracy") or 0.0),
+                            "peak_gb": float(run.get("peak_gb") or 2.0),
+                            "oom": False,
+                        }
+                    )
 
     # Workload 3: mixed_pdf_ocr
     w3 = wl.get("mixed_pdf_ocr") or {}
@@ -1623,19 +2070,21 @@ def _extract_pareto_points(report: Mapping[str, Any]) -> list[dict[str, Any]]:
         series = "fast" if pkg.startswith("fast-") else "stock_vanilla"
         for pt in sw.get("batch_points") or ():
             st = str(pt.get("status") or "")
-            if st in ("METAL_OOM", "SIGKILL_OOM", "SWAP_CLIFF", "GUARD_TRIP"):
-                pts.append(
-                    {
-                        "workload": "capacity_cliff",
-                        "label": f"{pkg} B={pt.get('batch')} [{st}]",
-                        "series": series,
-                        "x": max(1.0, float(pt.get("batch") or 1)),
-                        "y": 0.05,
-                        "peak_gb": float(pt.get("peak_gb") or 24.0),
-                        "oom": True,
-                        "cliff_status": st,
-                    }
-                )
+            if st in ("METAL_OOM", "SIGKILL_OOM", "SWAP_CLIFF", "GUARD_TRIP", "TIMEOUT"):
+                b_f = float(pt.get("batch") or 1)
+                if math.isfinite(b_f):
+                    pts.append(
+                        {
+                            "workload": "capacity_cliff",
+                            "label": f"{pkg} B={pt.get('batch')} [{st}]",
+                            "series": series,
+                            "x": max(1.0, b_f),
+                            "y": 0.05,
+                            "peak_gb": float(pt.get("peak_gb") or 24.0),
+                            "oom": True,
+                            "cliff_status": st,
+                        }
+                    )
 
     # Workload 5: cpu_hybrid_100k
     w5 = wl.get("cpu_hybrid_100k") or {}
@@ -1655,6 +2104,26 @@ def _extract_pareto_points(report: Mapping[str, Any]) -> list[dict[str, Any]]:
     return pts
 
 
+def _sanitize_pareto_points(raw_pts: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    clean: list[dict[str, Any]] = []
+    for p in raw_pts:
+        try:
+            xv = float(p["x"])
+            yv = float(p["y"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(xv) and math.isfinite(yv)):
+            continue
+        try:
+            pgb = float(p.get("peak_gb") or 0.0)
+        except (TypeError, ValueError):
+            pgb = 0.0
+        if not math.isfinite(pgb) or pgb < 0.0:
+            pgb = 0.0
+        clean.append({**dict(p), "x": xv, "y": yv, "peak_gb": pgb})
+    return clean
+
+
 def render_showcase_pareto_svg(report: Mapping[str, Any]) -> str:
     """Render a deterministic pure-Python unified Showcase Pareto SVG (Accuracy vs Throughput, bubble=Peak GB, X=OOM)."""
     width, height = 920, 500
@@ -1662,7 +2131,7 @@ def render_showcase_pareto_svg(report: Mapping[str, Any]) -> str:
     plot_w = width - pad_l - pad_r
     plot_h = height - pad_t - pad_b
 
-    pts = _extract_pareto_points(report)
+    pts = _sanitize_pareto_points(_extract_pareto_points(report))
     host = report.get("host") or {}
     title = "fast-silicon 5-Workload Showcase Pareto (Accuracy vs Throughput)"
     subtitle = (
@@ -1827,7 +2296,7 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
     guard_tripped = False
 
     def _finish(body: dict[str, Any]) -> dict[str, Any]:
-        snap = probe.sample()
+        snap = probe.snapshot()
         mem4 = snap.to_dict() if hasattr(snap, "to_dict") else (dict(snap) if isinstance(snap, Mapping) else {})
         swap_delta = round(max(0.0, read_host_swap_used_mib() - swap_before), 2)
         return {
@@ -1838,10 +2307,16 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
             "guard_tripped": bool(guard_tripped),
         }
 
+    def _safe_close(obj: Any) -> None:
+        close_fn = getattr(obj, "close", None)
+        if callable(close_fn):
+            close_fn()
+
     if kind == "bulk_indexing":
         cache_dir = resolve_cache_dir(task.get("cache_dir"))
         passage_cap = int(task.get("passage_cap") or 1500)
         length_sorted = bool(task.get("length_sorted", False))
+        pplx_mlx_path = task.get("pplx_mlx_path")
         ctx_lengths = [int(x) for x in (task.get("context_lengths") or DEFAULT_LONGEMBED_CONTEXT_LENGTHS)]
         lock, _ = load_lockfile()
 
@@ -1864,78 +2339,115 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                     cache_dir=cache_dir,
                     local_files_only=True,
                 )
+                pplx_res_obj: Any = None
                 if pkg_name == "fast-pplx":
                     from fast_pplx.engine import FastPplx
 
                     home = resolve_package_home("fast-pplx")
                     eng = FastPplx(home=home, mode="hetero2", local_files_only=True)
+                    pplx_res_obj = eng
                     enc_q = lambda txts: eng.encode_queries(txts, mode="hetero2", output_dtype="float32", normalize=True)
                     enc_d = lambda txts: eng.encode_documents(txts, mode="hetero2", output_dtype="float32", normalize=True)
                 else:
                     from _outcome_public_backends import build_public_cat1_adapter
 
-                    ad = build_public_cat1_adapter("public-pplx", tier="tier1", length_sorted=length_sorted)
+                    ad = build_public_cat1_adapter(
+                        "public-pplx",
+                        tier="tier1",
+                        pplx_mlx_path=pplx_mlx_path,
+                        length_sorted=length_sorted,
+                    )
+                    pplx_res_obj = ad
                     enc_q = ad.enc_q
                     enc_d = ad.enc_d
 
-                t0 = time.perf_counter()
-                ndcg_scores: list[float] = []
-                per_len_ndcg: dict[str, float] = {}
-                tot_docs = 0
-                tot_chars = 0
-                for lbl, pack in [("2wikimqa", wiki_pack)] + [(f"passkey_{L}", per_len_packs[L]) for L in ctx_lengths]:
-                    d_ids = sorted(pack["corpus"].keys())
-                    q_ids = sorted(pack["queries"].keys())
-                    d_txts = [pack["corpus"][i] for i in d_ids]
-                    q_txts = [pack["queries"][i] for i in q_ids]
-                    tot_docs += len(d_txts)
-                    tot_chars += sum(len(x) for x in d_txts)
-                    d_vecs = enc_d(d_txts)
-                    q_vecs = enc_q(q_txts)
-                    ev = evaluate_retrieval_rankings(q_ids, q_vecs, d_ids, d_vecs, pack["qrels"])
-                    sc = float(ev.get("ndcg@10", 0.0) or 0.0)
-                    ndcg_scores.append(sc)
-                    per_len_ndcg[lbl] = round(sc, 4)
-                    ok_g, _ = guard.check()
-                    if not ok_g:
-                        guard_tripped = True
-                        break
-                wall = max(time.perf_counter() - t0, 1e-6)
-                est_tokens = max(1, tot_chars // 4)
-                return _finish(
-                    {
-                        "status": "ok",
-                        "ndcg_at_10": round(sum(ndcg_scores) / max(1, len(ndcg_scores)), 4),
-                        "per_length_ndcg_at_10": per_len_ndcg,
-                        "n_docs": tot_docs,
-                        "wall_sec": round(wall, 4),
-                        "docs_per_sec": round(tot_docs / wall, 2),
-                        "tok_per_sec": round(est_tokens / wall, 2),
-                    }
-                )
+                try:
+                    t0 = time.perf_counter()
+                    ndcg_scores: list[float] = []
+                    per_len_ndcg: dict[str, float] = {}
+                    tot_docs = 0
+                    tot_chars = 0
+                    for lbl, pack in [("2wikimqa", wiki_pack)] + [(f"passkey_{L}", per_len_packs[L]) for L in ctx_lengths]:
+                        d_ids = sorted(pack["corpus"].keys())
+                        q_ids = sorted(pack["queries"].keys())
+                        d_txts = [pack["corpus"][i] for i in d_ids]
+                        q_txts = [pack["queries"][i] for i in q_ids]
+                        tot_docs += len(d_txts)
+                        tot_chars += sum(len(x) for x in d_txts)
+                        d_vecs = enc_d(d_txts)
+                        q_vecs = enc_q(q_txts)
+                        ev = evaluate_retrieval_rankings(q_ids, q_vecs, d_ids, d_vecs, pack["qrels"])
+                        sc = float(ev.get("ndcg@10", 0.0) or 0.0)
+                        ndcg_scores.append(sc)
+                        per_len_ndcg[lbl] = round(sc, 4)
+                        _, refusal = guard.check()
+                        if refusal is not None:
+                            guard_tripped = True
+                            break
+                    wall = max(time.perf_counter() - t0, 1e-6)
+                    est_tokens = max(1, tot_chars // 4)
+                    return _finish(
+                        {
+                            "status": "ok",
+                            "ndcg_at_10": round(sum(ndcg_scores) / max(1, len(ndcg_scores)), 4),
+                            "per_length_ndcg_at_10": per_len_ndcg,
+                            "n_docs": tot_docs,
+                            "wall_sec": round(wall, 4),
+                            "docs_per_sec": round(tot_docs / wall, 2),
+                            "tok_per_sec": round(est_tokens / wall, 2),
+                        }
+                    )
+                finally:
+                    _safe_close(pplx_res_obj)
 
             # BGE-small / EmbeddingGemma-2: 1K-2K real nanobeir_en + legalbench_rag passages
             nb = load_nanobeir_subset("NanoSciFact", lock=lock, cache_dir=cache_dir, local_files_only=True)
             lb = load_legalbench_rag(tier="tier1", max_docs=8 if task.get("smoke") else 24, lock=lock, cache_dir=cache_dir, local_files_only=True)
-            nb_dids = sorted(nb["corpus"].keys())[: max(1, passage_cap // 2)]
             nb_qids = sorted(nb["queries"].keys())[: (12 if task.get("smoke") else 50)]
+            nb_corpus = nb["corpus"]
+            nb_qrels = nb["qrels"]
+            # Seed with ALL gold relevant doc IDs for selected queries before topping up with sorted distractors.
+            gold_dids = sorted(
+                {
+                    did
+                    for qid in nb_qids
+                    for did, rel in (nb_qrels.get(qid) or {}).items()
+                    if float(rel) > 0.0 and did in nb_corpus
+                }
+            )
+            gold_set = set(gold_dids)
+            nb_target = max(len(gold_dids), max(1, passage_cap // 2))
+            distractors = [did for did in sorted(nb_corpus.keys()) if did not in gold_set][: max(0, nb_target - len(gold_dids))]
+            nb_dids = gold_dids + distractors
             lb_chunks = [
                 ch
                 for did in sorted(lb["corpus_texts"].keys())
                 for ch in chunk_document_char_spans(did, lb["corpus_texts"][did], chunk_chars=1024, overlap_chars=0)
             ][: max(1, passage_cap - len(nb_dids))]
 
-            close_fn: Callable[[], Any] | None = None
+            close_obj: Any = None
             if pkg_name == "fast-bge-small":
                 from fast_bge_small.engine import FastBgeSmall
 
-                eng = FastBgeSmall(home=resolve_package_home("fast-bge-small"), default_mode="hetero", warmup=True)
+                eng = FastBgeSmall(
+                    home=resolve_package_home("fast-bge-small"),
+                    default_mode="hetero",
+                    warmup=True,
+                    local_files_only=True,
+                )
+                close_obj = eng
                 enc_q = lambda txts: eng.encode_texts(txts, is_query=True, add_query_prefix=True)
                 enc_d = lambda txts: eng.encode_texts(txts, is_query=False, add_query_prefix=False)
             elif pkg_name == "fast-embeddinggemma-2":
                 from fast_embeddinggemma_2.engine import FastEmbeddingGemma2
 
-                eng = FastEmbeddingGemma2(home=resolve_package_home("fast-embeddinggemma-2"), default_mode="hetero", warmup=True)
+                eng = FastEmbeddingGemma2(
+                    home=resolve_package_home("fast-embeddinggemma-2"),
+                    default_mode="hetero",
+                    warmup=True,
+                    local_files_only=True,
+                )
+                close_obj = eng
                 enc_q = lambda txts: eng.encode_texts(txts, is_query=True, add_query_prefix=True)
                 enc_d = lambda txts: eng.encode_texts(txts, is_query=False, add_document_prefix=True)
             else:
@@ -1944,11 +2456,11 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                 ad = build_public_cat1_adapter(pkg_name, tier="tier1", length_sorted=length_sorted)
                 enc_q = ad.enc_q_nb
                 enc_d = ad.enc_d_nb
-                close_fn = ad.close_fn
+                close_obj = ad
 
             try:
                 t0 = time.perf_counter()
-                nb_d_txts = [nb["corpus"][i] for i in nb_dids]
+                nb_d_txts = [nb_corpus[i] for i in nb_dids]
                 nb_q_txts = [nb["queries"][i] for i in nb_qids]
                 lb_c_txts = [c.text for c in lb_chunks]
                 all_d_txts = nb_d_txts + lb_c_txts
@@ -1957,25 +2469,25 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                 if lb_c_txts:
                     _ = enc_d(lb_c_txts)
                 wall = max(time.perf_counter() - t0, 1e-6)
-                ev = evaluate_retrieval_rankings(nb_qids, nb_qv, nb_dids, nb_dv, nb["qrels"])
+                ev = evaluate_retrieval_rankings(nb_qids, nb_qv, nb_dids, nb_dv, nb_qrels)
                 ndcg = float(ev.get("ndcg@10", 0.0) or 0.0)
                 est_tokens = max(1, sum(len(x) for x in all_d_txts) // 4)
-                ok_g, _ = guard.check()
-                if not ok_g:
+                _, refusal = guard.check()
+                if refusal is not None:
                     guard_tripped = True
                 return _finish(
                     {
                         "status": "ok",
                         "ndcg_at_10": round(ndcg, 4),
                         "n_docs": len(all_d_txts),
+                        "n_gold_docs_seeded": len(gold_dids),
                         "wall_sec": round(wall, 4),
                         "docs_per_sec": round(len(all_d_txts) / wall, 2),
                         "tok_per_sec": round(est_tokens / wall, 2),
                     }
                 )
             finally:
-                if close_fn is not None:
-                    close_fn()
+                _safe_close(close_obj)
 
     if kind == "shared_prefix_etl":
         manifest, _ = load_showcase_etl_manifest(task.get("etl_manifest_path"))
@@ -2021,7 +2533,7 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                 ignore_eos_applied = bool(stats.get("ignore_eos_applied", False))
             else:
                 # Native fast-* LLM engine with shared prefix + schema grammar (in free_decode)
-                texts, reasons, tok_counts = _run_fast_llm_etl(
+                texts, reasons, tok_counts, ignore_eos_applied = _run_fast_llm_etl(
                     pkg_name=pkg_name,
                     prompts=prompts,
                     system_prompt=sys_prompt,
@@ -2030,10 +2542,9 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                     max_tokens=max_tokens,
                     ignore_eos=ignore_eos,
                 )
-                ignore_eos_applied = ignore_eos
             wall = max(time.perf_counter() - t0, 1e-6)
-            ok_g, _ = guard.check()
-            if not ok_g:
+            _, refusal = guard.check()
+            if refusal is not None:
                 guard_tripped = True
             scored = score_etl_outputs(
                 texts,
@@ -2044,10 +2555,16 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                 finish_reasons=reasons,
                 max_tokens=max_tokens,
             )
+            matched_status = (
+                "free_decode"
+                if not ignore_eos
+                else ("ok" if ignore_eos_applied else "unsupported_native_ignore_eos")
+            )
             return _finish(
                 {
                     "status": "ok",
-                    "ignore_eos_applied": ignore_eos_applied,
+                    "ignore_eos_applied": bool(ignore_eos_applied),
+                    "matched_length_status": matched_status,
                     **scored,
                 }
             )
@@ -2075,20 +2592,24 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                 from fast_ocr.pipeline import FastOCR
 
                 use_native = bool(task.get("native_text_bypass", True))
-                ocr = FastOCR(backend="auto")
-                for e in all_entries:
-                    fp = cdir / e["cache_rel_path"]
-                    if fp.suffix.lower() == ".pdf":
-                        pages_out = ocr.ocr_pdf(
-                            str(fp),
-                            page_indices=[int(e.get("page_index") or 0)],
-                            use_native_text=use_native,
-                        )
-                        first_pg = pages_out[0] if isinstance(pages_out, list) and pages_out else pages_out
-                        outputs_by_id[e["id"]] = str(getattr(first_pg, "markdown", None) or getattr(first_pg, "text", "") or "")
-                    else:
-                        res = ocr.ocr_image(str(fp))
-                        outputs_by_id[e["id"]] = str(getattr(res, "markdown", None) or getattr(res, "text", "") or "")
+                ocr_backend = str(task.get("ocr_backend") or ("auto" if use_native else "ovis"))
+                ocr = FastOCR(backend=ocr_backend)
+                try:
+                    for e in all_entries:
+                        fp = cdir / e["cache_rel_path"]
+                        if fp.suffix.lower() == ".pdf":
+                            pages_out = ocr.ocr_pdf(
+                                str(fp),
+                                page_indices=[int(e.get("page_index") or 0)],
+                                use_native_text=use_native,
+                            )
+                            first_pg = pages_out[0] if isinstance(pages_out, list) and pages_out else pages_out
+                            outputs_by_id[e["id"]] = str(getattr(first_pg, "markdown", None) or getattr(first_pg, "text", "") or "")
+                        else:
+                            res = ocr.ocr_image(str(fp))
+                            outputs_by_id[e["id"]] = str(getattr(res, "markdown", None) or getattr(res, "text", "") or "")
+                finally:
+                    _safe_close(ocr)
             else:
                 from PIL import Image
                 from _outcome_public_backends import build_public_cat5_adapter
@@ -2117,53 +2638,66 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                 finally:
                     ad.close()
             wall = max(time.perf_counter() - t0, 1e-6)
-            ok_g, _ = guard.check()
-            if not ok_g:
+            _, refusal = guard.check()
+            if refusal is not None:
                 guard_tripped = True
 
-        # Evaluate olmOCR score + us_gov_ocr TEDS/NED when reference packs are available
+        # Evaluate full olmOCR unit tests (all 42/42 pinned PDFs) + real us_gov_ocr TEDS/NED
         lock, _ = load_lockfile()
         olm_score = 0.0
+        olm_matched = 0
         try:
-            olm_pack = load_olmocr_bench(tier="tier2", download_pdfs=False, lock=lock, cache_dir=cdir, local_files_only=True)
-            olm_by_sid = {str(x["id"]): x for x in olm_pack}
-            matched_items = [olm_by_sid[e["source_id"]] for e in olm_entries if e["source_id"] in olm_by_sid]
-            matched_preds = [outputs_by_id[e["id"]] for e in olm_entries if e["source_id"] in olm_by_sid]
-            if matched_items:
-                ev_olm = evaluate_olmocr_bench(matched_items, matched_preds)
-                olm_score = float(ev_olm.get("overall_macro", ev_olm.get("overall_no_hf", 0.0)) or 0.0)
-        except Exception:
-            olm_score = sum(1.0 for e in olm_entries if outputs_by_id.get(e["id"], "").strip()) / max(1, len(olm_entries))
+            olm_pack = load_olmocr_bench(
+                tier="tier1",
+                max_pages=10000,
+                download_pdfs=False,
+                lock=lock,
+                cache_dir=cdir,
+                local_files_only=True,
+            )
+        except FileNotFoundError:
+            olm_pack = []
+        olm_by_sid = {str(x["id"]): x for x in olm_pack}
+        matched_items = [olm_by_sid[e["source_id"]] for e in olm_entries if e["source_id"] in olm_by_sid]
+        matched_preds = [outputs_by_id[e["id"]] for e in olm_entries if e["source_id"] in olm_by_sid]
+        olm_matched = len(matched_items)
+        if matched_items:
+            ev_olm = evaluate_olmocr_bench(matched_items, matched_preds)
+            olm_score = float(ev_olm.get("overall_macro", ev_olm.get("overall_no_hf", 0.0)) or 0.0)
 
         gov_teds = 0.0
         gov_ned = 0.0
         gov_overall = 0.0
+        gov_matched = 0
         try:
-            gov_pack = load_us_gov_ocr(cache_dir=cdir, local_files_only=True)
-            gov_by_sid = {str(x["id"]): x for x in gov_pack}
-            g_items = [gov_by_sid[e["source_id"]] for e in gov_entries if e["source_id"] in gov_by_sid]
-            g_preds = [outputs_by_id[e["id"]] for e in gov_entries if e["source_id"] in gov_by_sid]
-            if g_items:
-                ev_gov = evaluate_us_gov_ocr(g_items, g_preds)
-                gov_teds = float(ev_gov.get("table_teds", ev_gov.get("teds", 0.0)) or 0.0)
-                gov_ned = float(ev_gov.get("text_ned", ev_gov.get("ned", 0.0)) or 0.0)
-                gov_overall = float(ev_gov.get("us_gov_overall", max(0.0, 1.0 - gov_ned)) or 0.0)
-        except Exception:
-            gov_ned = 0.0
-            gov_overall = 0.0
+            gov_pack = load_us_gov_ocr(cache_dir=cdir)
+        except FileNotFoundError:
+            gov_pack = []
+        gov_by_sid = {str(x["id"]): x for x in gov_pack}
+        g_items = [gov_by_sid[e["source_id"]] for e in gov_entries if e["source_id"] in gov_by_sid]
+        g_preds = [outputs_by_id[e["id"]] for e in gov_entries if e["source_id"] in gov_by_sid]
+        gov_matched = len(g_items)
+        if g_items:
+            ev_gov = evaluate_us_gov_ocr(g_items, g_preds)
+            gov_teds = float(ev_gov.get("table_teds", 0.0) or 0.0)
+            gov_ned = float(ev_gov.get("text_edit_distance", 0.0) or 0.0)
+            gov_overall = float(ev_gov.get("us_gov_overall", 0.0) or 0.0)
 
-        combined_q = round(0.5 * olm_score + 0.5 * (gov_overall if gov_overall > 0.0 else max(0.0, 1.0 - gov_ned)), 4)
+        combined_q = round(0.5 * olm_score + 0.5 * gov_overall, 4)
         return _finish(
             {
                 "status": "ok",
                 "n_pages": len(all_entries),
                 "native_route_pages": native_pages,
                 "ocr_route_pages": ocr_pages,
+                "olmocr_matched_pages": olm_matched,
+                "us_gov_matched_pages": gov_matched,
                 "wall_sec": round(wall, 4),
                 "pages_per_sec": round(len(all_entries) / wall, 2),
                 "olmocr_score": round(olm_score, 4),
                 "us_gov_teds": round(gov_teds, 4),
                 "us_gov_ned": round(gov_ned, 4),
+                "us_gov_overall": round(gov_overall, 4),
                 "combined_quality": combined_q,
             }
         )
@@ -2172,6 +2706,7 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
         bsz = int(task.get("batch_size") or 1)
         ctx_len = int(task.get("context_len") or 512)
         max_tokens = int(task.get("max_tokens") or 32)
+        pplx_mlx_path = task.get("pplx_mlx_path")
         synth_doc = (" ".join(f"token{i % 256}" for i in range(max(16, ctx_len))))[: ctx_len * 5]
         prompts = [f"[Item {i}] Summarize key identifiers:\n{synth_doc}" for i in range(bsz)]
 
@@ -2183,16 +2718,18 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                     from fast_pplx.engine import FastPplx
 
                     eng = FastPplx(home=resolve_package_home("fast-pplx"), mode="hetero2", local_files_only=True)
-                    _ = eng.encode_documents(prompts, mode="hetero2", output_dtype="float32", normalize=True)
+                    try:
+                        _ = eng.encode_documents(prompts, mode="hetero2", output_dtype="float32", normalize=True)
+                    finally:
+                        _safe_close(eng)
                 else:
                     from _outcome_public_backends import build_public_cat1_adapter
 
-                    ad = build_public_cat1_adapter("public-pplx", tier="tier1")
+                    ad = build_public_cat1_adapter("public-pplx", tier="tier1", pplx_mlx_path=pplx_mlx_path)
                     try:
                         _ = ad.enc_d(prompts)
                     finally:
-                        if ad.close_fn:
-                            ad.close_fn()
+                        _safe_close(ad)
                 tot_toks = bsz * ctx_len
             elif pkg_name.startswith("public-"):
                 from _outcome_public_backends import build_public_llm_adapter
@@ -2208,7 +2745,7 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                     ad.close()
                 tot_toks = sum(len(x) for x in ids_l)
             else:
-                _, _, tok_c = _run_fast_llm_etl(
+                _, _, tok_c, _ = _run_fast_llm_etl(
                     pkg_name=pkg_name,
                     prompts=prompts,
                     system_prompt="Be concise.",
@@ -2219,8 +2756,8 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                 )
                 tot_toks = sum(tok_c)
             wall = max(time.perf_counter() - t0, 1e-6)
-            ok_g, _ = guard.check()
-            if not ok_g:
+            _, refusal = guard.check()
+            if refusal is not None:
                 guard_tripped = True
             return _finish(
                 {
@@ -2242,13 +2779,13 @@ def _run_fast_llm_etl(
     batch_size: int,
     max_tokens: int,
     ignore_eos: bool,
-) -> tuple[list[str], list[str], list[int]]:
+) -> tuple[list[str], list[str], list[int], bool]:
     """Run one native ``fast-*`` LLM engine across prompts with shared prefix & optional schema."""
     home = resolve_package_home(pkg_name)
     if pkg_name == "fast-gemma4":
         from fast_gemma4.engine import FastGemma4Engine
 
-        eng = FastGemma4Engine(home=home, local_files_only=True, warmup=True)
+        eng: Any = FastGemma4Engine(home=home, local_files_only=True, warmup=True)
     elif pkg_name == "fast-qwen3":
         from fast_qwen3.engine import FastQwen3Engine
 
@@ -2264,36 +2801,49 @@ def _run_fast_llm_etl(
     else:
         raise ValueError(f"Unsupported native LLM package for Showcase ETL: {pkg_name!r}")
 
+    # Inspect explicit named parameter (NOT **kwargs swallowing!) to report truthful ignore_eos_applied.
+    try:
+        gen_params = inspect.signature(eng.generate_batch).parameters
+        has_explicit_ignore_eos = (
+            "ignore_eos" in gen_params
+            and gen_params["ignore_eos"].kind
+            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+    except (TypeError, ValueError):
+        has_explicit_ignore_eos = False
+    ignore_eos_applied = bool(ignore_eos and has_explicit_ignore_eos)
+
     texts: list[str] = []
     reasons: list[str] = []
     tok_counts: list[int] = []
-    for i in range(0, len(prompts), max(1, int(batch_size))):
-        sub = list(prompts[i : i + max(1, int(batch_size))])
-        kw: dict[str, Any] = {
-            "system_prompt": system_prompt,
-            "max_tokens": int(max_tokens),
-            "temperature": 0.0,
-            "batch_size": max(1, int(batch_size)),
-        }
-        if schema is not None:
-            kw["json_schema"] = dict(schema)
-            kw["whitespace_flexible"] = True
-        if ignore_eos:
-            kw["ignore_eos"] = True
-        try:
+    try:
+        for i in range(0, len(prompts), max(1, int(batch_size))):
+            sub = list(prompts[i : i + max(1, int(batch_size))])
+            kw: dict[str, Any] = {
+                "system_prompt": system_prompt,
+                "max_tokens": int(max_tokens),
+                "temperature": 0.0,
+                "batch_size": max(1, int(batch_size)),
+            }
+            if schema is not None:
+                kw["json_schema"] = dict(schema)
+                kw["whitespace_flexible"] = True
+            if ignore_eos_applied:
+                kw["ignore_eos"] = True
             res = eng.generate_batch(sub, **kw)
-        except TypeError:
-            kw.pop("ignore_eos", None)
-            res = eng.generate_batch(sub, **kw)
-        items = getattr(res, "items", res)
-        for it in items:
-            tx = str(getattr(it, "text", "") or "")
-            fr = str(getattr(it, "finish_reason", "stop") or "stop")
-            ct = int(getattr(it, "completion_tokens", 0) or len(getattr(it, "token_ids", ()) or ()))
-            texts.append(tx)
-            reasons.append(fr)
-            tok_counts.append(ct)
-    return texts, reasons, tok_counts
+            items = getattr(res, "items", res)
+            for it in items:
+                tx = str(getattr(it, "text", "") or "")
+                fr = str(getattr(it, "finish_reason", "stop") or "stop")
+                ct = int(getattr(it, "completion_tokens", 0) or len(getattr(it, "token_ids", ()) or ()))
+                texts.append(tx)
+                reasons.append(fr)
+                tok_counts.append(ct)
+    finally:
+        close_fn = getattr(eng, "close", None)
+        if callable(close_fn):
+            close_fn()
+    return texts, reasons, tok_counts, ignore_eos_applied
 
 
 # ---------------------------------------------------------------------------
@@ -2311,10 +2861,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--packages", default="", help="Optional comma-separated package filter for GPU workloads")
     p.add_argument("--dry-run", action="store_true", help="Validate manifests and emit execution plan on CPU (no GPU/MLX)")
     p.add_argument("--smoke", action="store_true", help="Use reduced smoke sizes for fast verification")
+    p.add_argument("--stock-mlx-only", action="store_true", help="Run only stock MLX baseline arms in Workloads 1-4")
     p.add_argument("--refresh-stock-baseline", action="store_true", help="Bypass stock MLX cache and refresh stock baselines")
     p.add_argument("--stock-cache-dir", default=None, help="Optional override directory for local stock MLX cache")
     p.add_argument("--cache-dir", default=None, help="Optional outcome-benchmarks cache directory")
     p.add_argument("--public-python", default=None, help="Optional Python executable for stock MLX baselines")
+    p.add_argument("--pplx-mlx-path", default=None, help="Optional local checkout path for pplx-context-mlx")
+    p.add_argument("--compare", default="", help="Optional path to saved baseline Showcase JSON for offline comparison")
+    p.add_argument(
+        "--advisory-gates",
+        action="store_true",
+        help="Record gate failures as advisory without failing CLI exit code",
+    )
     p.add_argument(
         "--cpu-backend",
         default="auto",
@@ -2323,7 +2881,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--use-queue", action="store_true", help="Acquire GPU lock via SJF gpu_queue_lock")
     p.add_argument("--timeout-sec", type=float, default=600.0, help="Per-worker subprocess timeout in seconds")
-    p.add_argument("--output", default="", help="Optional JSON report output path")
+    p.add_argument("--output", "--json-out", dest="output", default="", help="Optional JSON report output path")
+    p.add_argument("--markdown-out", default="", help="Optional Markdown summary output path")
     p.add_argument("--svg-out", default="", help="Optional Showcase Pareto SVG output path")
     # Internal isolated worker flags (used by run_isolated_json_worker)
     p.add_argument("--_worker-task", default="", help=argparse.SUPPRESS)
@@ -2340,11 +2899,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         except Exception as exc:
             payload = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
             if args.worker_out_file:
-                write_worker_json(args.worker_out_file, payload)
+                write_worker_json(payload, worker_out_file=args.worker_out_file)
             print(f"[showcase-worker] failed: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 1
         if args.worker_out_file:
-            write_worker_json(args.worker_out_file, payload)
+            write_worker_json(payload, worker_out_file=args.worker_out_file)
         else:
             print(json.dumps(payload, sort_keys=True))
         return 0
@@ -2355,10 +2914,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         packages=pkgs,
         dry_run=bool(args.dry_run),
         smoke=bool(args.smoke),
+        stock_mlx_only=bool(args.stock_mlx_only),
         refresh_stock_baseline=bool(args.refresh_stock_baseline),
         stock_cache_dir=args.stock_cache_dir,
         cache_dir=args.cache_dir,
         public_python=args.public_python,
+        pplx_mlx_path=args.pplx_mlx_path,
+        compare_path=args.compare or None,
+        advisory_gates=bool(args.advisory_gates),
         cpu_backend=str(args.cpu_backend),
         use_queue=bool(args.use_queue),
         timeout_sec=float(args.timeout_sec),
@@ -2367,11 +2930,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         op = Path(args.output).expanduser()
         op.parent.mkdir(parents=True, exist_ok=True)
         op.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if args.markdown_out:
+        mp = Path(args.markdown_out).expanduser()
+        mp.parent.mkdir(parents=True, exist_ok=True)
+        mp.write_text(render_showcase_markdown(report) + "\n", encoding="utf-8")
     if args.svg_out:
         sp = Path(args.svg_out).expanduser()
         sp.parent.mkdir(parents=True, exist_ok=True)
         sp.write_text(render_showcase_pareto_svg(report), encoding="utf-8")
     print(json.dumps(report, indent=2, sort_keys=True))
+    gate_summary = report.get("gate_summary") or {}
+    if (not args.dry_run) and (not gate_summary.get("passed", True)) and (not args.advisory_gates):
+        return 1
     return 0
 
 
@@ -2391,7 +2961,9 @@ __all__ = [
     "build_longembed_per_length_specs",
     "build_showcase_stock_cache_key",
     "classify_capacity_cliff_status",
+    "compare_showcase_reports",
     "compute_attribution_ladder",
+    "evaluate_showcase_gates",
     "fold_showcase_manifest_sha",
     "load_longembed_per_length",
     "load_showcase_etl_manifest",
@@ -2399,6 +2971,8 @@ __all__ = [
     "main",
     "parse_workloads_arg",
     "probe_host_metadata_no_mlx",
+    "probe_public_python_telemetry",
+    "render_showcase_markdown",
     "render_showcase_pareto_svg",
     "resolve_showcase_etl_items",
     "run_bulk_indexing_workload",

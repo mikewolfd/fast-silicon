@@ -100,6 +100,8 @@ def test_showcase_128_public_etl_config_integrity_and_leak_clean_cpu() -> None:
         "legalbench_rag": 50,
         "liquidai_extraction": 16,
     }
+    assert not any(str(it.get("source_id", "")).startswith("tables:tables/") for it in items)
+    assert sum(1 for it in items if str(it.get("source_id", "")).startswith("table_tests:tables/")) == 6
     schema = doc["shared_json_schema"]
     assert len(schema["properties"]) == 15
     assert len(schema["required"]) == 15
@@ -122,6 +124,8 @@ def test_showcase_mixed_pdf_config_integrity_and_leak_clean_cpu() -> None:
     assert len(olm) == 42
     assert sum(1 for x in olm if x["expected_route"] == "native_text") == 31
     assert sum(1 for x in olm if x["expected_route"] == "ocr") == 11
+    assert not any(str(x.get("source_id", "")).startswith("tables:tables/") for x in olm)
+    assert sum(1 for x in olm if str(x.get("source_id", "")).startswith("table_tests:tables/")) == 6
     assert len(gov) == 21
     assert sum(1 for x in gov if x["modality"] == "pdf_native") == 17
     assert sum(1 for x in gov if x["modality"] == "image_scan") == 4
@@ -323,7 +327,14 @@ def test_workload2_etl_scoring_inflation_ratio_and_repeat_loops_cpu() -> None:
 
 
 def test_capacity_cliff_status_enum_and_ladder_summary_cpu() -> None:
-    assert showcase.CAPACITY_CLIFF_STATUSES == ("OK", "SWAP_CLIFF", "GUARD_TRIP", "METAL_OOM", "SIGKILL_OOM")
+    assert showcase.CAPACITY_CLIFF_STATUSES == (
+        "OK",
+        "SWAP_CLIFF",
+        "GUARD_TRIP",
+        "METAL_OOM",
+        "SIGKILL_OOM",
+        "TIMEOUT",
+    )
     assert showcase.classify_capacity_cliff_status(returncode=0, payload={"status": "ok"}, swap_delta_mib=0.0) == "OK"
     assert (
         showcase.classify_capacity_cliff_status(returncode=0, payload={"status": "ok"}, swap_delta_mib=12.5)
@@ -348,8 +359,10 @@ def test_capacity_cliff_status_enum_and_ladder_summary_cpu() -> None:
         )
         == "METAL_OOM"
     )
-    assert showcase.classify_capacity_cliff_status(returncode=-9, stderr="") == "SIGKILL_OOM"
-    assert showcase.classify_capacity_cliff_status(returncode=137, stderr="Killed: 9") == "SIGKILL_OOM"
+    assert showcase.classify_capacity_cliff_status(returncode=-9, stderr="", timed_out=False) == "SIGKILL_OOM"
+    assert showcase.classify_capacity_cliff_status(returncode=137, stderr="Killed: 9", timed_out=False) == "SIGKILL_OOM"
+    # Timed-out workers killed via SIGKILL (-9) MUST classify as TIMEOUT, never SIGKILL_OOM!
+    assert showcase.classify_capacity_cliff_status(returncode=-9, stderr="Killed: 9", timed_out=True) == "TIMEOUT"
 
     summary = showcase.summarize_capacity_ladder(
         [
@@ -676,3 +689,587 @@ def test_showcase_dry_run_all_workloads_and_pareto_svg_cpu(tmp_path: Path) -> No
     )
     assert w5_report["workloads"]["cpu_hybrid_100k"]["gpu_ram_gb"] == 0.0
     assert w5_report["workloads"]["cpu_hybrid_100k"]["mlx_imported"] is False
+
+
+# ---------------------------------------------------------------------------
+# 9. Review Fix Verification: Isolated Workers, Snapshot/Guard/WriteJSON,
+#    Wave 2D CLI, Smoke Cache Isolation, Dict text_blocks, SVG NaN/Inf, Recall@K
+# ---------------------------------------------------------------------------
+
+
+def test_isolated_worker_all_four_kinds_snapshot_guard_and_write_json_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import nullcontext
+    import fast_shared.bench as fs_bench
+
+    # Keep REAL FourBucketMemoryProbe.snapshot() and REAL write_worker_json; stub only wired_limit & guard threshold!
+    monkeypatch.setattr(fs_bench, "wired_limit", lambda *_a, **_kw: nullcontext(None))
+
+    guard_state = {"refusal": None}
+
+    def _fake_guard_check(self: Any) -> tuple[Any, str | None]:
+        return SimpleNamespace(active_gb=1.0), guard_state["refusal"]
+
+    monkeypatch.setattr(fs_bench.DeviceMemoryGuard, "arm", lambda self: None)
+    monkeypatch.setattr(fs_bench.DeviceMemoryGuard, "check", _fake_guard_check)
+
+    # 1. bulk_indexing (fast-bge-small): verify NanoSciFact gold-doc seeding, local_files_only=True, close(), & snapshot()!
+    bge_events: dict[str, Any] = {"lfo": None, "closed": 0, "seen_docs": []}
+
+    class _FakeBge:
+        def __init__(self, *, home: Any = None, default_mode: str = "hetero", warmup: bool = True, local_files_only: bool = False) -> None:
+            del home, default_mode, warmup
+            bge_events["lfo"] = local_files_only
+
+        def encode_texts(self, txts: list[str], **_kw: Any) -> np.ndarray:
+            if not _kw.get("is_query"):
+                bge_events["seen_docs"].extend(txts)
+            arr = np.ones((len(txts), 8), dtype=np.float32)
+            arr /= np.linalg.norm(arr, axis=1, keepdims=True)
+            return arr
+
+        def close(self) -> None:
+            bge_events["closed"] += 1
+
+    monkeypatch.setitem(sys.modules, "fast_bge_small", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "fast_bge_small.engine", SimpleNamespace(FastBgeSmall=_FakeBge))
+    monkeypatch.setattr(showcase, "load_lockfile", lambda *_a, **_kw: ({}, "locksha"))
+    # Plant a gold doc whose sorted ID ("z_gold_doc") is AFTER the first passage_cap//2 distractors!
+    corpus_docs = {f"d_{i:04d}": f"distractor {i}" for i in range(200)}
+    corpus_docs["z_gold_doc"] = "gold scientific fact"
+    monkeypatch.setattr(
+        showcase,
+        "load_nanobeir_subset",
+        lambda *_a, **_kw: {
+            "corpus": corpus_docs,
+            "queries": {"q0": "gold scientific fact"},
+            "qrels": {"q0": {"z_gold_doc": 1.0}},
+        },
+    )
+    monkeypatch.setattr(
+        showcase,
+        "load_legalbench_rag",
+        lambda *_a, **_kw: {"corpus_texts": {"lb0": "clause text"}, "queries": []},
+    )
+    out_bge = tmp_path / "w_bge.json"
+    rc_bge = showcase.main(
+        [
+            "--_worker-task",
+            json.dumps({"kind": "bulk_indexing", "package": "fast-bge-small", "passage_cap": 20, "smoke": True}),
+            "--worker-out-file",
+            str(out_bge),
+        ]
+    )
+    assert rc_bge == 0
+    p_bge = json.loads(out_bge.read_text(encoding="utf-8"))
+    assert p_bge["status"] == "ok"
+    assert p_bge["guard_tripped"] is False
+    assert p_bge["n_gold_docs_seeded"] == 1
+    assert "gold scientific fact" in bge_events["seen_docs"]
+    assert bge_events["lfo"] is True
+    assert bge_events["closed"] == 1
+    assert isinstance(p_bge["memory_4bucket_gb"], dict)
+
+    # 2. bulk_indexing (public-pplx): verify pplx_mlx_path forwarding + guard trip detection!
+    guard_state["refusal"] = "UMA headroom below floor"
+    pplx_seen: dict[str, Any] = {}
+
+    def _fake_cat1(pkg: str, **kw: Any) -> Any:
+        pplx_seen["pkg"] = pkg
+        pplx_seen.update(kw)
+        return SimpleNamespace(
+            enc_q=lambda txts: np.ones((len(txts), 8), dtype=np.float32),
+            enc_d=lambda txts: np.ones((len(txts), 8), dtype=np.float32),
+            close=lambda: pplx_seen.setdefault("closed", True),
+        )
+
+    import _outcome_public_backends as opb_live
+
+    monkeypatch.setattr(opb_live, "build_public_cat1_adapter", _fake_cat1)
+    monkeypatch.setattr(
+        showcase,
+        "load_longembed_subset",
+        lambda sub, **kw: {
+            "subset": sub,
+            "corpus": {"d1": "ctx doc"},
+            "queries": {"q1": "ctx query"},
+            "query_context_lengths": {"q1": (kw.get("context_lengths") or [4096])[0]},
+            "qrels": {"q1": {"d1": 1.0}},
+        },
+    )
+    p_pplx = showcase._execute_isolated_worker_task(
+        {
+            "kind": "bulk_indexing",
+            "package": "public-pplx",
+            "length_sorted": True,
+            "context_lengths": [4096],
+            "pplx_mlx_path": "/custom/pplx-checkout",
+            "smoke": True,
+        }
+    )
+    assert p_pplx["status"] == "ok"
+    assert p_pplx["guard_tripped"] is True
+    assert pplx_seen["pplx_mlx_path"] == "/custom/pplx-checkout"
+    assert pplx_seen["length_sorted"] is True
+    assert pplx_seen.get("closed") is True
+    guard_state["refusal"] = None
+
+    # 3. shared_prefix_etl (fast-qwen3): honest ignore_eos_applied=False even when generate_batch has **_ignored_kwargs!
+    q3_closed = {"n": 0}
+
+    class _FakeQwen3:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def generate_batch(self, prompts: list[str], *, system_prompt: str | None = None, max_tokens: int = 256, **_ignored_kwargs: Any) -> Any:
+            del system_prompt, max_tokens
+            return SimpleNamespace(
+                items=[SimpleNamespace(text="{}", finish_reason="stop", completion_tokens=4) for _ in prompts]
+            )
+
+        def close(self) -> None:
+            q3_closed["n"] += 1
+
+    monkeypatch.setitem(sys.modules, "fast_qwen3", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "fast_qwen3.engine", SimpleNamespace(FastQwen3Engine=_FakeQwen3))
+    monkeypatch.setattr(
+        showcase,
+        "resolve_showcase_etl_items",
+        lambda manifest, **kw: [{"id": "it0", "text": "hello world"}],
+    )
+    p_etl = showcase._execute_isolated_worker_task(
+        {
+            "kind": "shared_prefix_etl",
+            "package": "fast-qwen3",
+            "batch_size": 4,
+            "decode_mode": "matched_length",
+            "ignore_eos": True,
+            "max_tokens": 64,
+            "max_items": 1,
+        }
+    )
+    assert p_etl["status"] == "ok"
+    assert p_etl["ignore_eos_applied"] is False
+    assert p_etl["matched_length_status"] == "unsupported_native_ignore_eos"
+    assert q3_closed["n"] == 1
+
+    # 4. mixed_pdf_ocr (fast_ocr_raster): verify backend="ovis", load_olmocr_bench(max_pages=10000),
+    #    load_us_gov_ocr(cache_dir=...) without local_files_only, text_edit_distance, and close()!
+    ocr_seen: dict[str, Any] = {"closed": 0}
+
+    class _FakeFastOCR:
+        def __init__(self, *, backend: str = "auto") -> None:
+            ocr_seen["backend"] = backend
+
+        def ocr_pdf(self, pdf_path: str, *, page_indices: list[int] | None = None, use_native_text: bool | None = None) -> list[Any]:
+            del pdf_path, page_indices
+            ocr_seen["use_native_text"] = use_native_text
+            return [SimpleNamespace(markdown="extracted text", text="extracted text")]
+
+        def ocr_image(self, img_path: str) -> Any:
+            del img_path
+            return SimpleNamespace(markdown="scan text", text="scan text")
+
+        def close(self) -> None:
+            ocr_seen["closed"] += 1
+
+    monkeypatch.setitem(sys.modules, "fast_ocr", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "fast_ocr.pipeline", SimpleNamespace(FastOCR=_FakeFastOCR))
+    olm_loader_kw: dict[str, Any] = {}
+
+    def _fake_load_olm(**kw: Any) -> list[dict[str, Any]]:
+        olm_loader_kw.update(kw)
+        doc, _ = showcase.load_showcase_mixed_pdf_manifest()
+        return [{"id": e["source_id"], "category": e["category"], "tests": []} for e in doc["olmocr_bench_items"]]
+
+    gov_loader_kw: dict[str, Any] = {}
+
+    def _fake_load_gov(*, cache_dir: Any = None) -> list[dict[str, Any]]:
+        # Strictly mirrors real load_us_gov_ocr signature (NO local_files_only kwarg!)
+        gov_loader_kw["cache_dir"] = cache_dir
+        doc, _ = showcase.load_showcase_mixed_pdf_manifest()
+        return [{"id": e["source_id"], "source": e["category"], "branch": "exec"} for e in doc["us_gov_ocr_items"]]
+
+    monkeypatch.setattr(showcase, "load_olmocr_bench", _fake_load_olm)
+    monkeypatch.setattr(showcase, "evaluate_olmocr_bench", lambda items, preds: {"overall_macro": 0.88})
+    monkeypatch.setattr(showcase, "load_us_gov_ocr", _fake_load_gov)
+    monkeypatch.setattr(
+        showcase,
+        "evaluate_us_gov_ocr",
+        lambda items, preds: {"table_teds": 0.84, "text_edit_distance": 0.12, "us_gov_overall": 0.86},
+    )
+    p_ocr = showcase._execute_isolated_worker_task(
+        {
+            "kind": "mixed_pdf_ocr",
+            "arm": "fast_ocr_raster",
+            "package": "fast-ocr",
+            "ocr_backend": "ovis",
+            "native_text_bypass": False,
+            "smoke": True,
+        }
+    )
+    assert p_ocr["status"] == "ok"
+    assert ocr_seen["backend"] == "ovis"
+    assert ocr_seen["use_native_text"] is False
+    assert ocr_seen["closed"] == 1
+    assert olm_loader_kw["max_pages"] == 10000
+    assert p_ocr["us_gov_ned"] == pytest.approx(0.12)
+    assert p_ocr["us_gov_teds"] == pytest.approx(0.84)
+    assert p_ocr["combined_quality"] == pytest.approx(0.5 * 0.88 + 0.5 * 0.86)
+
+    # 5. capacity_cliff_point worker via --_worker-task
+    out_cliff = tmp_path / "w_cliff.json"
+    rc_cliff = showcase.main(
+        [
+            "--_worker-task",
+            json.dumps({"kind": "capacity_cliff_point", "package": "fast-qwen3", "batch_size": 2, "context_len": 32, "max_tokens": 8}),
+            "--worker-out-file",
+            str(out_cliff),
+        ]
+    )
+    assert rc_cliff == 0
+    p_cliff = json.loads(out_cliff.read_text(encoding="utf-8"))
+    assert p_cliff["status"] == "ok" and p_cliff["guard_tripped"] is False
+
+
+def test_public_python_telemetry_and_smoke_stock_cache_separation_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    showcase._PUBLIC_PY_TELEM_CACHE.clear()
+    fake_pub_py = tmp_path / "fake_public_python"
+    fake_pub_py.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    # Monkeypatch subprocess.run for the distinct public_python probe
+    seen_cmd: list[list[str]] = []
+
+    def _fake_subproc(cmd: list[str], **_kw: Any) -> Any:
+        seen_cmd.append(list(cmd))
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "omlx_patched": True,
+                    "omlx_reason": "omlx_pkg_installed",
+                    "omlx_version": "0.7.3",
+                    "mlx_ver": "0.32.5",
+                    "backend_pkg": "mlx-vlm",
+                    "backend_pkg_ver": "mlx-vlm==0.8.0",
+                    "mlx_vlm_origin": "/opt/test/omlx/mlx_vlm/__init__.py",
+                }
+            )
+            + "\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(showcase.subprocess, "run", _fake_subproc)
+    telem = showcase.probe_public_python_telemetry(fake_pub_py, "public-qwen4")
+    assert len(seen_cmd) == 1 and seen_cmd[0][0] == str(fake_pub_py)
+    assert telem["omlx_patched"] is True
+    assert telem["backend_pkg_ver"] == "mlx-vlm==0.8.0"
+    assert telem["mlx_ver"] == "0.32.5"
+
+    # Second call uses cache (no duplicate subprocess spawn)
+    telem2 = showcase.probe_public_python_telemetry(fake_pub_py, "public-qwen4")
+    assert telem2 == telem and len(seen_cmd) == 1
+
+    # --smoke MUST produce distinct stock_cache_key / manifest_sha vs full runs across Workloads 1, 2, 3!
+    full_dry = showcase.run_showcase(workloads="bulk_indexing,shared_prefix_etl,mixed_pdf_ocr", dry_run=True, smoke=False)
+    smoke_dry = showcase.run_showcase(workloads="bulk_indexing,shared_prefix_etl,mixed_pdf_ocr", dry_run=True, smoke=True)
+
+    full_w2 = {
+        (r["package"], r["arm"], r["batch_size"], r["decode_mode"]): r["stock_cache_manifest_sha"]
+        for r in full_dry["workloads"]["shared_prefix_etl"]["runs"]
+        if r["stock_cache_manifest_sha"]
+    }
+    smoke_w2 = {
+        (r["package"], r["arm"], r["batch_size"], r["decode_mode"]): r["stock_cache_manifest_sha"]
+        for r in smoke_dry["workloads"]["shared_prefix_etl"]["runs"]
+        if r["stock_cache_manifest_sha"]
+    }
+    for k, sm_sha in smoke_w2.items():
+        assert sm_sha != full_w2[k], f"Smoke ETL key collided with full key for {k}"
+
+    full_w3 = {a["arm"]: a["stock_cache_manifest_sha"] for a in full_dry["workloads"]["mixed_pdf_ocr"]["arms"] if a["stock_cache_manifest_sha"]}
+    smoke_w3 = {a["arm"]: a["stock_cache_manifest_sha"] for a in smoke_dry["workloads"]["mixed_pdf_ocr"]["arms"] if a["stock_cache_manifest_sha"]}
+    for arm, sm_sha in smoke_w3.items():
+        assert sm_sha != full_w3[arm], f"Smoke OCR key collided with full key for {arm}"
+    showcase._PUBLIC_PY_TELEM_CACHE.clear()
+
+
+def test_wave2d_cli_flags_markdown_compare_and_advisory_gates_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_json = tmp_path / "baseline.json"
+    base_json.write_text(
+        json.dumps(
+            {
+                "workloads": {
+                    "cpu_hybrid_100k": {
+                        "results": [
+                            {"operation": "compact_int8", "backend": "portable_cpp", "batch_q": 1, "recall_at_10": 0.99, "qps": 1000.0}
+                        ]
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_json = tmp_path / "showcase.json"
+    out_md = tmp_path / "showcase.md"
+    out_svg = tmp_path / "showcase.svg"
+
+    # 1. --stock-mlx-only, --json-out, --markdown-out, --pplx-mlx-path, --compare, --advisory-gates
+    rc = showcase.main(
+        [
+            "--dry-run",
+            "--workloads",
+            "all",
+            "--stock-mlx-only",
+            "--pplx-mlx-path",
+            "/tmp/fake_pplx",
+            "--compare",
+            str(base_json),
+            "--advisory-gates",
+            "--json-out",
+            str(out_json),
+            "--markdown-out",
+            str(out_md),
+            "--svg-out",
+            str(out_svg),
+        ]
+    )
+    assert rc == 0
+    rep = json.loads(out_json.read_text(encoding="utf-8"))
+    assert rep["stock_mlx_only"] is True
+    assert all(a["arm"] != "fast" for a in rep["workloads"]["bulk_indexing"]["arms"])
+    assert all(r["arm"] != "fast" for r in rep["workloads"]["shared_prefix_etl"]["runs"])
+    assert all(a["package"].startswith("public-") for a in rep["workloads"]["mixed_pdf_ocr"]["arms"])
+    assert all(p["fast_package"] is None for p in rep["workloads"]["capacity_cliff"]["pairs"])
+    md_text = out_md.read_text(encoding="utf-8")
+    assert "# fast-silicon 5-Workload Showcase Summary" in md_text
+    assert "## 1. Bulk Corpus Indexing" in md_text
+    assert "## 5. 100K CPU Hybrid Search" in md_text
+
+    # 2. Strict gate failure exits 1; --advisory-gates exits 0 with recorded failure!
+    failing_rep = {
+        "schema_version": 1,
+        "suite": "fast_silicon_showcase_5w",
+        "dry_run": False,
+        "smoke": True,
+        "stock_mlx_only": False,
+        "selected_workloads": ["bulk_indexing"],
+        "host": {"chip": "Apple M5", "mem_gb": 24.0},
+        "workloads": {
+            "bulk_indexing": {
+                "status": "ok",
+                "arms": [{"package": "fast-bge-small", "arm": "fast", "status": "ok", "swap_delta_mib": 16.0}],
+            }
+        },
+    }
+    monkeypatch.setattr(
+        showcase,
+        "run_showcase",
+        lambda **kw: {
+            **failing_rep,
+            "gate_summary": showcase.evaluate_showcase_gates(failing_rep, advisory=bool(kw.get("advisory_gates"))),
+        },
+    )
+    assert showcase.main(["--workloads", "bulk_indexing"]) == 1
+    assert showcase.main(["--workloads", "bulk_indexing", "--advisory-gates"]) == 0
+
+
+def test_us_gov_ocr_text_blocks_dict_extraction_cpu(tmp_path: Path) -> None:
+    gov_dir = tmp_path / "us_gov_ocr"
+    gov_dir.mkdir(parents=True)
+    (gov_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "items": [
+                    {
+                        "id": "loc_btp:183412",
+                        "text_blocks": [
+                            {"text": "First archival line.", "bbox": [0, 0, 10, 10]},
+                            {"text": "Second archival line."},
+                            "Plain fallback line.",
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    mini_manifest = {
+        "items": [
+            {
+                "id": "us_gov_ocr:loc_btp:183412",
+                "dataset": "us_gov_ocr",
+                "source_id": "loc_btp:183412",
+                "category": "loc_btp",
+                "cache_rel_path": "us_gov_ocr/files/loc_btp/missing.jpg",
+                "modality": "image_scan",
+            }
+        ]
+    }
+    items = showcase.resolve_showcase_etl_items(mini_manifest, cache_dir=tmp_path)
+    assert len(items) == 1
+    assert items[0]["text"] == "First archival line.\nSecond archival line.\nPlain fallback line."
+    assert "bbox" not in items[0]["text"]
+
+
+def test_svg_nan_inf_safety_and_recall_sentinel_exclusion_cpu() -> None:
+    # 1. _recall_at_k sentinel (-1) exclusion & query-count mismatch guard
+    with pytest.raises(ValueError, match="query count"):
+        cpu_hybrid._recall_at_k(np.array([[1, 2]]), np.array([[1, 2], [3, 4]]), k=2)
+    assert cpu_hybrid._recall_at_k(np.array([[5, -1, -1]]), np.array([[5, 9, -1]]), k=3) == pytest.approx(0.5)
+    assert cpu_hybrid._recall_at_k(np.array([[-1, -1]]), np.array([[-1, -1]]), k=2) == pytest.approx(1.0)
+    assert cpu_hybrid._recall_at_k(np.array([[3, -1]]), np.array([[-1, -1]]), k=2) == pytest.approx(0.0)
+
+    # 2. SVG renderers safely ignore NaN / +inf / -inf without throwing or emitting invalid SVG numbers
+    bad_cpu_report = {
+        "host": {"cpu_model": "TestCPU", "system": "Linux", "machine": "x86_64"},
+        "config": {"n_docs": 1000, "dim": 128, "backends_tested": ["portable_cpp"]},
+        "results": [
+            {"operation": "nan_op", "family": "bm25", "backend": "portable_cpp", "batch_q": 1, "qps": float("nan"), "recall_at_10": 0.9},
+            {"operation": "inf_op", "family": "bm25", "backend": "portable_cpp", "batch_q": 1, "qps": float("inf"), "recall_at_10": float("nan")},
+            {"operation": "good_op", "family": "compact_int8", "backend": "portable_cpp", "batch_q": 1, "qps": 500.0, "recall_at_10": 0.97},
+        ],
+    }
+    cpu_svg = cpu_hybrid.render_cpu_hybrid_pareto_svg(bad_cpu_report)
+    assert cpu_svg.lstrip().startswith("<svg ") and "nan" not in cpu_svg.lower() and "inf" not in cpu_svg.lower()
+
+    bad_sc_report = {
+        "host": {"chip": "Apple M5", "mem_gb": 24.0},
+        "selected_workloads": ["shared_prefix_etl", "cpu_hybrid_100k"],
+        "workloads": {
+            "shared_prefix_etl": {
+                "runs": [
+                    {
+                        "package": "fast-qwen3",
+                        "arm": "fast",
+                        "batch_size": 32,
+                        "decode_mode": "free_decode",
+                        "valid_and_accurate_docs_per_min": float("nan"),
+                        "grounded_accuracy": 0.9,
+                        "peak_gb": float("inf"),
+                    },
+                    {
+                        "package": "fast-gemma4",
+                        "arm": "fast",
+                        "batch_size": 32,
+                        "decode_mode": "free_decode",
+                        "valid_and_accurate_docs_per_min": 120.0,
+                        "grounded_accuracy": 0.88,
+                        "peak_gb": float("nan"),
+                    },
+                ]
+            }
+        },
+    }
+    sc_svg = showcase.render_showcase_pareto_svg(bad_sc_report)
+    assert sc_svg.lstrip().startswith("<svg ") and "nan" not in sc_svg.lower() and "inf" not in sc_svg.lower()
+
+
+def test_ignore_eos_batch_first_single_call_clone_and_pplx_length_sort_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opb = _load_script("test_showcase_opb_fixes", "_outcome_public_backends.py")
+
+    fake_mx = SimpleNamespace(array=lambda x: np.asarray(x, dtype=np.float32))
+    calls: list[dict[str, Any]] = []
+
+    def _batch_fn(*_a: Any, **kw: Any) -> str:
+        calls.append(dict(kw))
+        return "ok"
+
+    # Batch path (BOTH mlx_vlm and mlx_lm) MUST try logits_processors FIRST in 1 call (0 wasted passes)!
+    for is_vlm in (True, False):
+        calls.clear()
+        out, applied = opb._call_stock_generate_with_ignore_eos(
+            _batch_fn,
+            ignore_eos=True,
+            mx=fake_mx,
+            eos_ids=[2],
+            is_mlx_vlm=is_vlm,
+            is_batch=True,
+            max_tokens=32,
+        )
+        assert out == "ok" and applied is True
+        assert len(calls) == 1
+        assert "logits_processors" in calls[0]
+        assert "logit_bias" not in calls[0] and "stop_tokens" not in calls[0]
+        proc = calls[0]["logits_processors"][0]
+        assert proc.clone() is proc
+
+    # Empty eos_ids MUST return applied=False without attaching logits_processors
+    calls.clear()
+    out_empty, applied_empty = opb._call_stock_generate_with_ignore_eos(
+        _batch_fn,
+        ignore_eos=True,
+        mx=fake_mx,
+        eos_ids=[],
+        is_mlx_vlm=True,
+        is_batch=True,
+        max_tokens=32,
+    )
+    assert out_empty == "ok" and applied_empty is False and "logits_processors" not in calls[0]
+
+    # Attribution ladder refuses unequal matched-length speedups when ignore_eos_applied differs!
+    unequal = showcase.compute_attribution_ladder(
+        stock_vanilla={"wall_sec": 20.0, "decode_mode": "matched_length", "ignore_eos_applied": True},
+        stock_length_sorted={"wall_sec": 10.0, "decode_mode": "matched_length", "ignore_eos_applied": True},
+        fast_arm={"wall_sec": 2.0, "decode_mode": "matched_length", "ignore_eos_applied": False},
+    )
+    assert unequal["matched_length_comparable"] is False
+    assert unequal["matched_length_status"] == "unsupported_native_ignore_eos"
+    assert unequal["fast_over_sorted_speedup_x"] is None
+    assert unequal["total_speedup_x"] is None
+
+    # public-pplx length_sorted=True sorts batches by length AND restores original order!
+    class _FakeArr:
+        def __init__(self, a: np.ndarray) -> None:
+            self._a = np.asarray(a, dtype=np.float32)
+
+        def __getitem__(self, item: Any) -> "_FakeArr":
+            return _FakeArr(self._a[item])
+
+        def astype(self, _dt: Any) -> "_FakeArr":
+            return self
+
+        def __truediv__(self, other: "_FakeArr") -> "_FakeArr":
+            return _FakeArr(self._a / other._a)
+
+        def __array__(self, dtype: Any = None) -> np.ndarray:
+            return np.asarray(self._a, dtype=dtype or np.float32)
+
+    seen_pplx_batches: list[list[str]] = []
+
+    class _FakePplxModel:
+        def project_documents(self, batch: list[list[str]]) -> _FakeArr:
+            flat = [b[0] for b in batch]
+            seen_pplx_batches.append(flat)
+            arr = np.asarray([[[float(len(s)), float(ord(s[0]))]] for s in flat], dtype=np.float32)
+            return _FakeArr(arr)
+
+        def project_queries(self, batch: list[list[str]]) -> _FakeArr:
+            return self.project_documents(batch)
+
+    fake_mx_full = SimpleNamespace(
+        float32="float32",
+        eval=lambda *a: None,
+        synchronize=lambda: None,
+        maximum=lambda a, b: _FakeArr(np.maximum(np.asarray(a), b)),
+        linalg=SimpleNamespace(norm=lambda a, axis=-1, keepdims=True: _FakeArr(np.linalg.norm(np.asarray(a), axis=axis, keepdims=keepdims))),
+    )
+    monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=fake_mx_full))
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx_full)
+    monkeypatch.setitem(sys.modules, "pplx_context_mlx", SimpleNamespace(load_model=lambda *_a, **_kw: _FakePplxModel()))
+    monkeypatch.setattr(opb, "resolve_hf_snapshot", lambda _repo: tmp_path)
+    monkeypatch.setattr(opb, "resolve_pplx_mlx_path", lambda _p: None)
+
+    ad_pplx = opb.build_public_cat1_adapter("public-pplx", tier="tier1", length_sorted=True)
+    inputs = ["zzzzzzzz", "a", "mmmm", "bb"]
+    vecs = ad_pplx.enc_d_nb(inputs)
+    assert seen_pplx_batches == [["a", "bb", "mmmm", "zzzzzzzz"]]
+    expected = np.asarray([[float(len(s)), float(ord(s[0]))] for s in inputs], dtype=np.float32)
+    np.testing.assert_allclose(vecs, expected)
