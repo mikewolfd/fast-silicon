@@ -2558,6 +2558,78 @@ class FastQwen4Engine:
             )
         return json.loads(result.text)
 
+    def first_token_logits(
+        self,
+        prompts: Sequence[str],
+        *,
+        system_prompt: str | None = None,
+        batch_size: int = 1,
+    ) -> np.ndarray:
+        """Return exact next-token FP32 full-vocab logits of shape `(N, V_full)` aligned to original tokenizer IDs."""
+        v_full = int(self.model.active_vocab_size)
+        prompt_list = list(prompts)
+        if not prompt_list:
+            return np.empty((0, v_full), dtype=np.float32)
+
+        eff_bs = max(1, int(batch_size))
+        fallback_tok = int(getattr(self.tokenizer, "bos_token_id", None) or self.model.config.eos_id)
+        prompt_ids_list = [
+            self._encode_batch_prompt(
+                p,
+                system_prompt=system_prompt,
+                tools=None,
+                use_chat_template=True,
+                enable_thinking=False,
+                reasoning_effort="skip",
+                preserve_thinking=None,
+                think_open_ids=[],
+            )
+            or [fallback_tok]
+            for p in prompt_list
+        ]
+
+        out_rows: list[np.ndarray] = []
+
+        def _run_waves() -> None:
+            if getattr(self, "_closed", False):
+                raise RuntimeError("FastQwen4Engine is closed")
+            needs_pruned_scatter = (
+                getattr(self.model, "sample_indices", None) is not None
+                and getattr(self.model, "_cold_lm_head", None) is None
+            )
+            n2o = (
+                np.asarray(self.new_to_old, dtype=np.int64)
+                if needs_pruned_scatter
+                else None
+            )
+            n_total = len(prompt_ids_list)
+            for idx, ids in enumerate(prompt_ids_list):
+                cache = self._make_b1_cache(len(ids) + 4)
+                hidden = self._prefill(ids, cache)
+                lg = self.model.compute_full_logits_1d(hidden).astype(mx.float32)
+                mx.eval(lg)  # guard: allow-eval
+                raw = np.asarray(lg, dtype=np.float32).reshape(-1)  # guard: allow-sync
+                if needs_pruned_scatter and n2o is not None:
+                    full = np.full(v_full, -np.inf, dtype=np.float32)
+                    full[n2o] = raw[: len(n2o)]
+                else:
+                    full = raw[:v_full]
+                out_rows.append(full)
+                del cache
+                if ((idx + 1) % eff_bs == 0 or (idx + 1) == n_total) and callable(
+                    getattr(mx, "clear_cache", None)
+                ):
+                    mx.clear_cache()
+
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                _run_waves()
+        else:
+            _run_waves()
+
+        return np.ascontiguousarray(np.stack(out_rows, axis=0), dtype=np.float32)
+
 
 def _is_repeat_abort(ids, matcher, tokenizer):
     min_consec = 6 if matcher is not None else 5

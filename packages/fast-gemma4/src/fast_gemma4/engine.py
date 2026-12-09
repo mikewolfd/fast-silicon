@@ -1287,6 +1287,84 @@ class FastGemma4Engine:
                 )
         return self.tokenizer.encode_batch(raw_texts, add_special_tokens=False)
 
+    def first_token_logits(
+        self,
+        prompts: Sequence[str],
+        *,
+        system_prompt: str | None = None,
+        batch_size: int = 1,
+    ) -> np.ndarray:
+        """Return exact next-token FP32 full-vocab logits of shape `(N, V_full)` aligned to original tokenizer IDs."""
+        full_head = getattr(self.model, "_full_lm_head", self.model.embed_tokens)
+        v_full = int(full_head.weight.shape[0])
+        prompt_list = list(prompts)
+        if not prompt_list:
+            return np.empty((0, v_full), dtype=np.float32)
+
+        eff_bs = max(1, int(batch_size))
+        prompt_ids_list = self.encode_prompts(
+            prompt_list,
+            system_prompt=system_prompt,
+            use_chat_template=True,
+            enable_thinking=False,
+        )
+        fallback_tok = int(getattr(self.tokenizer, "bos_token_id", None) or 2)
+        prompt_ids_list = [ids if ids else [fallback_tok] for ids in prompt_ids_list]
+
+        out_rows: list[np.ndarray] = []
+
+        def _run_waves() -> None:
+            pkv = self.model.prefill_prefix([])
+            win = max(1, int(getattr(self.model, "window_size", 512)))
+            swa_cap = 1 << max(9, (win - 1).bit_length())
+            has_remapper = getattr(self.model, "remapper", None) is not None
+            n_total = len(prompt_ids_list)
+            for start in range(0, n_total, eff_bs):
+                wave_ids = prompt_ids_list[start : start + eff_bs]
+                b_sz = len(wave_ids)
+                doc_cap = max(64, max(len(x) for x in wave_ids) + 16)
+                cache = self.model.make_batch_cache(
+                    pkv,
+                    b_sz,
+                    doc_cap_full=doc_cap,
+                    swa_ring_cap=swa_cap,
+                )
+                lg, _ = self.model.prefill_suffix_batch(
+                    wave_ids,
+                    cache,
+                    apply_softcap=True,
+                )
+                if has_remapper:
+                    x_in = cache["_last_x_in"]
+                    for b in range(b_sz):
+                        row = np.asarray(
+                            self.model.compute_full_vocab_logits_1d(
+                                x_in[b, 0],
+                                apply_softcap=True,
+                            ),
+                            dtype=np.float32,
+                        ).reshape(-1)
+                        out_rows.append(row[:v_full])
+                else:
+                    lg_2d = lg[:, 0, :] if getattr(lg, "ndim", len(lg.shape)) == 3 else lg
+                    lg_f32 = lg_2d.astype(mx.float32)
+                    mx.eval(lg_f32)  # guard: allow-eval
+                    wave_np = np.asarray(lg_f32, dtype=np.float32)  # guard: allow-sync
+                    for b in range(b_sz):
+                        out_rows.append(wave_np[b, :v_full])
+                del cache
+                if n_total > eff_bs and callable(getattr(mx, "clear_cache", None)):
+                    mx.clear_cache()
+
+        lock = getattr(self, "_gpu_lock", None)
+        if lock is not None:
+            with lock:
+                _run_waves()
+        else:
+            _run_waves()
+
+        return np.ascontiguousarray(np.stack(out_rows, axis=0), dtype=np.float32)
+
     def _ensure_vision_model(self) -> Any:
         if self._vision_model is None:
             with self._vision_init_lock:

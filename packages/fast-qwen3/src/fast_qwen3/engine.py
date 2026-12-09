@@ -46,6 +46,7 @@ from .model import (
     FastQwen3Model,
     GrowingKVCache,
     HybridPrefixSnapshot,
+    PermutedTiedEmbedding,
     compact_hybrid_cache,
     restore_hybrid_cache,
     snapshot_hybrid_cache,
@@ -2940,6 +2941,97 @@ class FastQwen3Engine:
             dtype=inputs_embeds.dtype,
         )
         return expanded_ids, inputs_embeds, (rope_cos, rope_sin), rope_delta
+
+    def first_token_logits(
+        self,
+        prompts: Sequence[str],
+        *,
+        system_prompt: str | None = None,
+        batch_size: int = 1,
+    ) -> np.ndarray:
+        """Return exact next-token FP32 full-vocab logits of shape `(N, V_full)` aligned to original tokenizer IDs."""
+        v_full = int(self.model.cfg.vocab_size)
+        prompt_list = list(prompts)
+        if not prompt_list:
+            return np.empty((0, v_full), dtype=np.float32)
+
+        eff_bs = max(1, int(batch_size))
+        fallback_tok = int(getattr(self.tokenizer, "eos_token_id", None) or 1)
+        prompt_ids_list = [
+            self.tokenizer.encode_chat(
+                p,
+                system_prompt=system_prompt,
+                enable_thinking=False,
+            )
+            or [fallback_tok]
+            for p in prompt_list
+        ]
+
+        out_chunks: list[np.ndarray] = []
+
+        def _run_waves() -> None:
+            n_total = len(prompt_ids_list)
+            is_permuted_tied = (
+                isinstance(self.model.embed_tokens, PermutedTiedEmbedding)
+                and getattr(self.model, "lm_head", None) is None
+                and getattr(self.model, "_cold_lm_head", None) is None
+            )
+            needs_pruned_scatter = (
+                getattr(self.model, "vocab_remap", None) is not None
+                and not getattr(self.model, "has_full_vocab_fallback", False)
+            )
+            for start in range(0, n_total, eff_bs):
+                wave_ids = prompt_ids_list[start : start + eff_bs]
+                b_sz = len(wave_ids)
+                h_rows: list[mx.array] = []
+                for ids in wave_ids:
+                    kv_alloc = max(256, len(ids) + 16)
+                    cache = self.model.make_cache(
+                        batch_size=1,
+                        kv_step=kv_alloc,
+                        kv_i8=self._resolve_kv_i8(1, kv_alloc),
+                    )
+                    h_last = self._prefill_tail_chunked(
+                        cache,
+                        ids,
+                        keep_tail_hidden=1,
+                    )[:, -1:, :]
+                    h_rows.append(h_last)
+                    del cache
+                h_wave = mx.concatenate(h_rows, axis=0) if len(h_rows) > 1 else h_rows[0]
+                lg_proj = self.model.project_logits(h_wave, full_vocab=True)
+                lg_2d = lg_proj[:, 0, :] if getattr(lg_proj, "ndim", len(lg_proj.shape)) == 3 else lg_proj
+                lg_f32 = lg_2d.astype(mx.float32)
+                mx.eval(lg_f32)  # guard: allow-eval
+                raw = np.asarray(lg_f32, dtype=np.float32)  # guard: allow-sync
+
+                if is_permuted_tied:
+                    raw = raw[:, self.model.embed_tokens.old_to_perm]
+                elif needs_pruned_scatter:
+                    full_wave = np.full((b_sz, v_full), -np.inf, dtype=np.float32)
+                    n2o = np.asarray(self._new_to_old, dtype=np.int64)
+                    full_wave[:, n2o] = raw[:, : len(n2o)]
+                    raw = full_wave
+
+                if raw.shape[1] > v_full:
+                    raw = raw[:, :v_full]
+                elif raw.shape[1] < v_full:
+                    padded = np.full((b_sz, v_full), -np.inf, dtype=np.float32)
+                    padded[:, : raw.shape[1]] = raw
+                    raw = padded
+
+                out_chunks.append(raw)
+                if n_total > eff_bs and callable(getattr(mx, "clear_cache", None)):
+                    mx.clear_cache()
+
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                _run_waves()
+        else:
+            _run_waves()
+
+        return np.ascontiguousarray(np.concatenate(out_chunks, axis=0), dtype=np.float32)
 
     def generate(
         self,
