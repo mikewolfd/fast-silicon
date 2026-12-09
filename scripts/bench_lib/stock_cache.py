@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -40,9 +41,24 @@ def _normalize_batch_size(batch_size: int | str | None) -> int | str | None:
     if isinstance(batch_size, int):
         return int(batch_size)
     raw = str(batch_size).strip()
-    if raw.isdigit():
+    if raw.isascii() and raw.isdigit():
         return int(raw)
     return raw
+
+
+_UNSAFE_CACHE_KEY_TOKENS: tuple[str, ...] = ("/", "\\", "..", "*", "?", "[", "]")
+
+
+def _validate_cache_key_str(raw: str, *, allow_empty: bool = False) -> str:
+    key = str(raw).strip()
+    if not key:
+        if allow_empty:
+            return ""
+        raise ValueError("cache_key must be non-empty")
+    for tok in _UNSAFE_CACHE_KEY_TOKENS:
+        if tok in key:
+            raise ValueError(f"Invalid cache_key {raw!r}: contains disallowed path/glob token {tok!r}")
+    return key
 
 
 def _slugify(raw: str) -> str:
@@ -73,13 +89,16 @@ class StockCacheKey:
     batch_size: int | str | None
 
     def canonical_dict(self) -> dict[str, Any]:
+        mem_f = float(self.mem_gb)
+        if not math.isfinite(mem_f) or mem_f < 0.0:
+            raise ValueError(f"mem_gb must be finite and >= 0, got {self.mem_gb!r}")
         return {
             "stock_pkg": str(self.stock_pkg).strip(),
             "model_snapshot_sha": str(self.model_snapshot_sha).strip(),
             "manifest_sha": str(self.manifest_sha).strip(),
             "lock_sha": str(self.lock_sha).strip(),
             "chip": str(self.chip).strip(),
-            "mem_gb": round(float(self.mem_gb), 2),
+            "mem_gb": round(mem_f, 2),
             "macos_ver": str(self.macos_ver).strip(),
             "mlx_ver": str(self.mlx_ver).strip(),
             "backend_pkg_ver": str(self.backend_pkg_ver).strip(),
@@ -89,7 +108,13 @@ class StockCacheKey:
         }
 
     def digest(self) -> str:
-        raw = json.dumps(self.canonical_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        raw = json.dumps(
+            self.canonical_dict(),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
 
@@ -189,7 +214,7 @@ def lookup_stock_baseline(
         eff_pkg = stock_pkg or cache_key.stock_pkg
         eff_chip = chip or cache_key.chip
     else:
-        key_hex = str(cache_key).strip()
+        key_hex = _validate_cache_key_str(cache_key, allow_empty=True)
         eff_pkg = stock_pkg
         eff_chip = chip
     if not key_hex:
@@ -218,10 +243,8 @@ def lookup_stock_baseline(
             search_dirs.append(committed_base / c_slug)
             if str(eff_chip).strip() != c_slug:
                 search_dirs.append(committed_base / str(eff_chip).strip())
-            search_dirs.append(committed_base)
-        else:
-            search_dirs.append(committed_base)
-            search_dirs.extend(sorted(p for p in committed_base.iterdir() if p.is_dir()))
+        search_dirs.append(committed_base)
+        search_dirs.extend(sorted(p for p in committed_base.iterdir() if p.is_dir()))
         seen: set[Path] = set()
         for sdir in search_dirs:
             if sdir in seen:
@@ -252,9 +275,7 @@ def store_stock_baseline(
         eff_pkg = stock_pkg or cache_key.stock_pkg
         eff_fields = dict(key_fields) if key_fields is not None else cache_key.canonical_dict()
     else:
-        key_hex = str(cache_key).strip()
-        if not key_hex:
-            raise ValueError("cache_key must be non-empty")
+        key_hex = _validate_cache_key_str(cache_key, allow_empty=False)
         eff_fields = dict(key_fields) if key_fields is not None else None
         eff_pkg = stock_pkg or (str(eff_fields["stock_pkg"]) if eff_fields and "stock_pkg" in eff_fields else None)
 
@@ -277,7 +298,7 @@ def store_stock_baseline(
     if eff_fields is not None:
         envelope["key_fields"] = eff_fields
 
-    serialized = json.dumps(envelope, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    serialized = json.dumps(envelope, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
     tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.tmp.", dir=str(local_dir))
     tmp_path = Path(tmp_name)
     try:

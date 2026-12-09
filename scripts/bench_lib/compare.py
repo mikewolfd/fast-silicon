@@ -16,8 +16,14 @@ from fast_shared.outcome_eval import DEFAULT_LOSSLESS_TOLERANCE, evaluate_promot
 from .registry import STOCK_MLX_PAIR_FILTERS
 
 
+def _extract_llguidance(rec: Mapping[str, Any]) -> Any:
+    diag = rec.get("diagnostics")
+    diag_map = diag if isinstance(diag, Mapping) else {}
+    return diag_map.get("llguidance") if "llguidance" in diag_map else diag_map.get("llguidance_enabled")
+
+
 def _compare_record_key(rec: Mapping[str, Any]) -> tuple[str, int, str, Any, Any]:
-    """Disambiguating comparison key preventing Cat 2 (Laya/Kev) and Cat 4 (llg_on/llg_off) collisions."""
+    """Disambiguating comparison key preventing Cat 2 (Laya/Kev) and Cat 4/7 (llg_on/llg_off) collisions."""
     diag = rec.get("diagnostics")
     diag_map = diag if isinstance(diag, Mapping) else {}
     raw_cat = rec.get("category", -1)
@@ -27,7 +33,7 @@ def _compare_record_key(rec: Mapping[str, Any]) -> tuple[str, int, str, Any, Any
         cat,
         str(rec.get("benchmark", "")),
         diag_map.get("backend"),
-        diag_map.get("llguidance"),
+        _extract_llguidance(rec),
     )
 
 
@@ -74,6 +80,26 @@ def compare_gauntlet_reports(
         else:
             exact = [r for r in bucket if r.get("config_label") == rec.get("config_label")]
             if len(exact) != 1:
+                diag = rec.get("diagnostics") if isinstance(rec.get("diagnostics"), Mapping) else {}
+                rows.append(
+                    {
+                        "package": rec.get("package"),
+                        "category": rec.get("category"),
+                        "benchmark": rec.get("benchmark"),
+                        "backend": diag.get("backend"),
+                        "llguidance": _extract_llguidance(rec),
+                        "baseline_score": None,
+                        "candidate_score": round(float(rec.get("objective_score_e2e") or 0.0), 4),
+                        "delta_score": None,
+                        "se_paired": None,
+                        "baseline_wall_s": None,
+                        "candidate_wall_s": round(float(rec.get("wall_sec") or 0.0), 2),
+                        "wall_speedup_x": None,
+                        "eot_ratio_x": None,
+                        "verdict": "FAIL",
+                        "reasons": [f"Ambiguous baseline match ({len(bucket)} records) for key {key}"],
+                    }
+                )
                 continue
             base_rec = exact[0]
 
@@ -114,7 +140,7 @@ def compare_gauntlet_reports(
                 "category": rec.get("category"),
                 "benchmark": rec.get("benchmark"),
                 "backend": diag.get("backend"),
-                "llguidance": diag.get("llguidance"),
+                "llguidance": _extract_llguidance(rec),
                 "baseline_score": round(b_score, 4),
                 "candidate_score": round(c_score, 4),
                 "delta_score": round(c_score - b_score, 4),
@@ -150,15 +176,19 @@ def compute_stock_mlx_comparisons(
         ]
         stock_cands = [r for r in ok_rows if r.get("package") == stock_pkg]
         for fr in fast_cands:
-            f_diag = fr.get("diagnostics") if isinstance(fr.get("diagnostics"), Mapping) else {}
-            f_llg = f_diag.get("llguidance")
-            for sr in stock_cands:
-                if any(fr.get(k) != sr.get(k) for k in ("category", "benchmark", "n_items")):
-                    continue
-                s_diag = sr.get("diagnostics") if isinstance(sr.get("diagnostics"), Mapping) else {}
-                s_llg = s_diag.get("llguidance")
-                if f_llg is not None and s_llg is not None and f_llg != s_llg:
-                    continue
+            f_llg = _extract_llguidance(fr)
+            matching_stock = [
+                sr
+                for sr in stock_cands
+                if not any(fr.get(k) != sr.get(k) for k in ("category", "benchmark", "n_items"))
+            ]
+            # Prefer an exact llguidance match ONLY when stock actually has one; otherwise pair
+            # cleanly (stock MLX Cat 4 baselines emit llguidance=False while fast-* emits True).
+            if f_llg is not None:
+                exact_llg = [sr for sr in matching_stock if _extract_llguidance(sr) == f_llg]
+                if exact_llg:
+                    matching_stock = exact_llg
+            for sr in matching_stock:
                 f_sc = float(fr.get("objective_score_e2e") or 0.0)
                 s_sc = float(sr.get("objective_score_e2e") or 0.0)
                 f_eot = float(fr.get("effective_outcome_per_sec") or 0.0)

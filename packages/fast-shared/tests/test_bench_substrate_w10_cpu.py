@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import inspect
 import json
 import math
 import os
@@ -64,25 +65,29 @@ def _is_flock_exclusively_held(path: Path) -> bool:
 
 
 @pytest.mark.parametrize("use_queue", [False, True])
-def test_gpu_validation_lock_single_acquisition_no_deadlock_and_telemetry_cpu(
+def test_validation_lock_single_acquisition_no_deadlock_and_telemetry_cpu(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     use_queue: bool,
 ) -> None:
-    lock_file = tmp_path / f"gpu_{'q' if use_queue else 'd'}.lock"
+    # Verify default priority matches gpu_queue_lock normal priority (0, not background 1).
+    assert inspect.signature(gpu_validation_lock).parameters["priority"].default == 0
+
+    default_lock = tmp_path / f"default_{'q' if use_queue else 'd'}.lock"
     q_root = tmp_path / "queue_root"
     swap_seq = iter([512.0, 528.25])
+    monkeypatch.setattr(bench_mod, "DEFAULT_GPU_LOCK_PATH", str(default_lock))
     monkeypatch.setattr(bench_mod, "read_host_swap_used_mib", lambda: next(swap_seq))
     monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
     monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_PATH", raising=False)
 
     with gpu_validation_lock(
-        lock_file,
+        None,
         label="w10_test",
         min_free_mem_gib=4.0,
         use_queue=use_queue,
         est_sec=15.0,
-        priority=1,
         queue_root=q_root,
         free_mem_reader=lambda: 22.5,
         poll_sec=0.02,
@@ -90,9 +95,10 @@ def test_gpu_validation_lock_single_acquisition_no_deadlock_and_telemetry_cpu(
         assert isinstance(info, SwapWindowInfo)
         assert os.environ.get("M4_GPU_LOCK_HELD") == "1"
         assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
-        assert _is_flock_exclusively_held(lock_file) is True
+        assert os.path.realpath(str(default_lock)) in os.environ.get("FAST_SILICON_GPU_LOCK_PATH", "").split(os.pathsep)
+        assert _is_flock_exclusively_held(default_lock) is True
         assert info["label"] == "w10_test"
-        assert info["lock_path"] == str(lock_file)
+        assert info["lock_path"] == str(default_lock)
         assert info["min_free_mem_gib"] == 4.0
         assert info["free_mem_gib_start"] == 22.5
         assert info["swap_start_mib"] == 512.0
@@ -101,20 +107,26 @@ def test_gpu_validation_lock_single_acquisition_no_deadlock_and_telemetry_cpu(
     # Env vars restored, flock released, telemetry finalized with updated swap_end_mib/delta.
     assert "M4_GPU_LOCK_HELD" not in os.environ
     assert "FAST_SILICON_GPU_LOCK_HELD" not in os.environ
-    assert _is_flock_exclusively_held(lock_file) is False
+    assert "FAST_SILICON_GPU_LOCK_PATH" not in os.environ
+    assert _is_flock_exclusively_held(default_lock) is False
     assert info["finalized"] is True
     assert info["hold_s"] >= 0.005
     assert info["swap_end_mib"] == 528.25
     assert info["swap_delta_mib"] == 16.25
 
 
-@pytest.mark.parametrize("env_key", ["M4_GPU_LOCK_HELD", "FAST_SILICON_GPU_LOCK_HELD"])
-def test_gpu_validation_lock_reentrancy_both_env_vars_and_uma_guard_cpu(
+@pytest.mark.parametrize(
+    "env_key",
+    ["M4_GPU_LOCK_HELD", "FAST_SILICON_GPU_LOCK_HELD"],
+    ids=["legacy_lock_env", "canonical_lock_env"],
+)
+def test_validation_lock_reentrancy_both_env_vars_and_uma_guard_cpu(
     monkeypatch: pytest.MonkeyPatch,
     env_key: str,
 ) -> None:
     monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
     monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_PATH", raising=False)
     monkeypatch.setenv(env_key, "1")
 
     # Inherited on default lock (None or explicit DEFAULT_GPU_LOCK_PATH): yields None without re-locking.
@@ -136,7 +148,7 @@ def test_gpu_validation_lock_reentrancy_both_env_vars_and_uma_guard_cpu(
 
 
 @pytest.mark.parametrize("use_queue", [False, True])
-def test_gpu_validation_lock_releases_lock_on_uma_headroom_failure_cpu(
+def test_validation_lock_releases_lock_on_uma_headroom_failure_cpu(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     use_queue: bool,
@@ -145,6 +157,7 @@ def test_gpu_validation_lock_releases_lock_on_uma_headroom_failure_cpu(
     q_root = tmp_path / "uma_q"
     monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
     monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_PATH", raising=False)
 
     with pytest.raises(InsufficientUmaHeadroomError):
         with gpu_validation_lock(
@@ -161,6 +174,69 @@ def test_gpu_validation_lock_releases_lock_on_uma_headroom_failure_cpu(
     assert _is_flock_exclusively_held(lock_file) is False
     assert "M4_GPU_LOCK_HELD" not in os.environ
     assert "FAST_SILICON_GPU_LOCK_HELD" not in os.environ
+    assert "FAST_SILICON_GPU_LOCK_PATH" not in os.environ
+
+
+@pytest.mark.parametrize("use_queue", [False, True])
+def test_validation_lock_exception_cleanup_custom_reentry_and_cross_lock_isolation_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_queue: bool,
+) -> None:
+    default_lock = tmp_path / f"def_{'q' if use_queue else 'd'}.lock"
+    lock_a = tmp_path / f"lock_a_{'q' if use_queue else 'd'}.lock"
+    lock_b = tmp_path / f"lock_b_{'q' if use_queue else 'd'}.lock"
+    q_root = tmp_path / "iso_q"
+    monkeypatch.setattr(bench_mod, "DEFAULT_GPU_LOCK_PATH", str(default_lock))
+    monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_PATH", raising=False)
+
+    # (a) Exception raised inside body still releases lock and restores all env vars.
+    with pytest.raises(RuntimeError, match="boom"):
+        with gpu_validation_lock(None, use_queue=use_queue, queue_root=q_root, poll_sec=0.02) as info:
+            assert isinstance(info, SwapWindowInfo)
+            assert _is_flock_exclusively_held(default_lock) is True
+            assert os.environ.get("M4_GPU_LOCK_HELD") == "1"
+            raise RuntimeError("boom")
+    assert _is_flock_exclusively_held(default_lock) is False
+    assert "M4_GPU_LOCK_HELD" not in os.environ
+    assert "FAST_SILICON_GPU_LOCK_HELD" not in os.environ
+    assert "FAST_SILICON_GPU_LOCK_PATH" not in os.environ
+
+    # (b) Nested re-entry on a custom lock_path yields None without BSD flock deadlock,
+    #     does NOT set default M4_GPU_LOCK_HELD / bypass default lock, and (c) acquiring
+    #     lock_b while holding lock_a still acquires lock_b exclusively!
+    with gpu_validation_lock(lock_a, use_queue=use_queue, queue_root=q_root, poll_sec=0.02) as info_a:
+        assert isinstance(info_a, SwapWindowInfo)
+        assert _is_flock_exclusively_held(lock_a) is True
+        assert "M4_GPU_LOCK_HELD" not in os.environ
+        assert "FAST_SILICON_GPU_LOCK_HELD" not in os.environ
+        assert os.path.realpath(str(lock_a)) in os.environ.get("FAST_SILICON_GPU_LOCK_PATH", "").split(os.pathsep)
+
+        with gpu_validation_lock(lock_a, use_queue=use_queue, queue_root=q_root, poll_sec=0.02) as nested_a:
+            assert nested_a is None
+            assert _is_flock_exclusively_held(lock_a) is True
+
+        with gpu_validation_lock(lock_b, use_queue=use_queue, queue_root=q_root, poll_sec=0.02) as info_b:
+            assert isinstance(info_b, SwapWindowInfo)
+            assert _is_flock_exclusively_held(lock_a) is True
+            assert _is_flock_exclusively_held(lock_b) is True
+
+        assert _is_flock_exclusively_held(lock_b) is False
+        assert _is_flock_exclusively_held(lock_a) is True
+
+        # Holding custom lock_a must NOT bypass acquiring default lock!
+        with gpu_validation_lock(None, use_queue=use_queue, queue_root=q_root, poll_sec=0.02) as info_def:
+            assert isinstance(info_def, SwapWindowInfo)
+            assert _is_flock_exclusively_held(default_lock) is True
+            assert os.environ.get("M4_GPU_LOCK_HELD") == "1"
+
+        assert _is_flock_exclusively_held(default_lock) is False
+        assert "M4_GPU_LOCK_HELD" not in os.environ
+
+    assert _is_flock_exclusively_held(lock_a) is False
+    assert "FAST_SILICON_GPU_LOCK_PATH" not in os.environ
 
 
 # ---------------------------------------------------------------------------
@@ -219,6 +295,13 @@ def test_resolve_package_home_and_hf_snapshot_cpu(tmp_path: Path, monkeypatch: p
     (repo_dir / "refs" / "main").unlink()
     assert resolve_hf_snapshot("org/demo-model", cache_dir=hf_home) == snap_b
 
+    # Empty HF_HOME="" falls back cleanly to ~/.cache/huggingface rather than CWD/hub.
+    monkeypatch.setenv("HF_HOME", "")
+    monkeypatch.setenv("HOME", str(tmp_path / "fake_home"))
+    default_snap = tmp_path / "fake_home" / ".cache" / "huggingface" / "hub" / "models--org--home-fallback" / "snapshots" / "rev0"
+    default_snap.mkdir(parents=True)
+    assert resolve_hf_snapshot("org/home-fallback") == default_snap
+
 
 # ---------------------------------------------------------------------------
 # 3. outcome_eval.parity: KL, shared prefix hit rate, embedding parity
@@ -254,16 +337,23 @@ def test_parity_kl_prefix_and_embeddings_cpu() -> None:
     assert pert["top1_flip_rate"] == pytest.approx(0.25)
     assert pert["max_abs_diff"] == pytest.approx(2.0, abs=1e-6)
 
-    # 2D ndarray input also works identically.
+    # 2D ndarray input and 1D Python list[float] input work cleanly.
     pert_2d = compute_per_file_kl(np.stack(ref), np.stack(cand))
     assert pert_2d["mean_kl"] == pert["mean_kl"]
     assert pert_2d["top1_flip_rate"] == pert["top1_flip_rate"]
 
-    # Shared prefix hit rate.
+    single_list_kl = compute_per_file_kl([2.0, 0.5, -1.0], [0.0, 2.5, -1.0])
+    assert single_list_kl["n_files"] == 1
+    assert single_list_kl["mean_kl"] > 0.0
+    assert single_list_kl["top1_flip_rate"] == 1.0
+
+    # Shared prefix hit rate (including empty prompt_lens guard).
     seqs = [[10, 20, 30, 40, 100], [10, 20, 30, 40, 200], [10, 20, 30, 40, 300]]
     ph = compute_shared_prefix_hit_rate(seqs, [4, 4, 4])
     assert ph["lcp_tokens"] == 4.0
     assert ph["prefix_hit_rate"] == 1.0
+    ph_empty = compute_shared_prefix_hit_rate(seqs, [])
+    assert ph_empty == {"lcp_tokens": 4.0, "mean_prompt_tokens": 0.0, "prefix_hit_rate": 0.0}
 
     # Embedding parity.
     e_ref = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
@@ -311,6 +401,32 @@ def test_clustered_paired_se_unique_vs_correlated_clusters_cpu() -> None:
 
     assert se_clustered == pytest.approx(expected_cluster_se, rel=1e-12)
     assert se_clustered > 1.8 * se_naive
+
+    # Edge cases: C==1 fallback, n<2, zero variance, unequal cluster sizes, mismatched cluster_ids/NaN before n<2.
+    assert compute_clustered_paired_se([0.2, 0.4, 0.8], [0.3, 0.5, 0.6], ["only", "only", "only"]) == pytest.approx(
+        float(compute_paired_se([0.2, 0.4, 0.8], [0.3, 0.5, 0.6])["se_paired"]),
+        rel=1e-12,
+    )
+    assert compute_clustered_paired_se([], [], []) == 0.0
+    assert compute_clustered_paired_se([0.5], [0.6], ["c0"]) == 0.0
+    assert compute_clustered_paired_se([0.5, 0.5, 0.5, 0.5], [0.5, 0.5, 0.5, 0.5], ["a", "a", "b", "b"]) == 0.0
+
+    # Unequal cluster sizes: manual Miller 2024 sandwich check.
+    b_un = np.array([0.1, 0.2, 0.3, 0.4, 0.5], dtype=np.float64)
+    c_un = np.array([0.3, 0.5, 0.4, 0.3, 0.4], dtype=np.float64)
+    ids_un = ["g1", "g1", "g1", "g2", "g3"]
+    d_un = c_un - b_un
+    cent = d_un - d_un.mean()
+    s_g1 = float(cent[:3].sum())
+    s_g2 = float(cent[3])
+    s_g3 = float(cent[4])
+    exp_un = math.sqrt((3.0 / 2.0) * (s_g1**2 + s_g2**2 + s_g3**2) / (5.0**2))
+    assert compute_clustered_paired_se(b_un, c_un, ids_un) == pytest.approx(exp_un, rel=1e-12)
+
+    with pytest.raises(ValueError, match="cluster_ids length"):
+        compute_clustered_paired_se([0.5], [0.6], ["c0", "c1"])
+    with pytest.raises(ValueError, match="finite"):
+        compute_clustered_paired_se([math.nan], [0.6], ["c0"])
 
 
 def test_bb_edge_holm_gate_step_down_weights_and_null_fwer_cpu() -> None:
@@ -366,9 +482,26 @@ def test_bb_edge_holm_gate_step_down_weights_and_null_fwer_cpu() -> None:
             false_rejects += 1
     assert (false_rejects / float(n_trials)) <= alpha + 0.01
 
-    # 6. Validation errors.
+    # 6. Edge cases: empty suites, single suite, exact ties, extreme weights, validation errors.
+    res_empty = bb_edge_holm_gate({}, alpha=0.05)
+    assert res_empty["n_suites"] == 0 and res_empty["any_rejected"] is False and res_empty["verdict"] == "NO_REJECT"
+
+    res_single = bb_edge_holm_gate({"only": 20.0}, alpha=0.05)
+    assert res_single["rejected_suites"] == ["only"] and res_single["all_rejected"] is True
+
+    res_tie = bb_edge_holm_gate({"b_suite": 50.0, "a_suite": 50.0}, alpha=0.05)
+    assert res_tie["rejected_suites"] == ["a_suite", "b_suite"]
+
+    # Large finite weights normalize cleanly; overflowing weight sum raises ValueError.
+    res_big_w = bb_edge_holm_gate({"a": 50.0, "b": 50.0}, alpha=0.05, weights={"a": 1e200, "b": 1e200})
+    assert res_big_w["rejected_suites"] == ["a", "b"]
+    with pytest.raises(ValueError, match="Sum of suite weights"):
+        bb_edge_holm_gate({"a": 50.0, "b": 50.0}, alpha=0.05, weights={"a": 1e308, "b": 1e308})
+
     with pytest.raises(ValueError):
         bb_edge_holm_gate({"a": -1.0})
+    with pytest.raises(ValueError):
+        bb_edge_holm_gate({"a": math.nan})
     with pytest.raises(ValueError):
         bb_edge_holm_gate({"a": 1.0}, alpha=0.0)
     with pytest.raises(ValueError):

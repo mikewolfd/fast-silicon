@@ -21,6 +21,8 @@ def compute_shared_prefix_hit_rate(
     lcp = 0
     while lcp < lim and all(s[lcp] == ref[lcp] for s in token_seqs[1:]):
         lcp += 1
+    if not prompt_lens:
+        return {"lcp_tokens": float(lcp), "mean_prompt_tokens": 0.0, "prefix_hit_rate": 0.0}
     mean_p = float(np.mean(np.asarray(prompt_lens, dtype=np.float64)))
     hit_rate = float(min(lcp, mean_p) / max(1.0, mean_p))
     return {
@@ -37,7 +39,10 @@ def _coerce_logit_rows(logits: Sequence[Any] | np.ndarray, *, name: str) -> list
         if logits.ndim == 1:
             return [logits]
         raise ValueError(f"{name} ndarray must be 1D or 2D, got shape {logits.shape}")
-    return list(logits)
+    rows = list(logits)
+    if rows and isinstance(rows[0], (int, float, np.number)) and not isinstance(rows[0], bool):
+        return [np.asarray(rows, dtype=np.float64)]
+    return rows
 
 
 def compute_per_file_kl(

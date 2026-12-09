@@ -126,17 +126,19 @@ def compute_clustered_paired_se(
     if base.shape != cand.shape or base.ndim != 1:
         raise ValueError(f"Expected matching 1D score arrays, got {base.shape} vs {cand.shape}")
     n = int(base.size)
-    if n < 2:
-        return 0.0
     if not (np.all(np.isfinite(base)) and np.all(np.isfinite(cand))):
         raise ValueError("All base_scores and cand_scores must be finite")
 
-    if cluster_ids is None:
-        return float(compute_paired_se(base, cand)["se_paired"])
+    clusters_list: list[Any] | None = None
+    if cluster_ids is not None:
+        clusters_list = list(cluster_ids)
+        if len(clusters_list) != n:
+            raise ValueError(f"cluster_ids length ({len(clusters_list)}) must match score length ({n})")
 
-    clusters_list = list(cluster_ids)
-    if len(clusters_list) != n:
-        raise ValueError(f"cluster_ids length ({len(clusters_list)}) must match score length ({n})")
+    if n < 2:
+        return 0.0
+    if clusters_list is None:
+        return float(compute_paired_se(base, cand)["se_paired"])
 
     diff = cand - base
     delta_mean = float(np.mean(diff))
@@ -1502,8 +1504,19 @@ def bb_edge_holm_gate(
         w_map[name] = w_val
 
     total_weight = sum(w_map.values())
+    if not math.isfinite(total_weight) or total_weight <= 0.0:
+        raise ValueError(f"Sum of suite weights must be finite and > 0, got {total_weight!r}")
+    w_norm: dict[str, float] = {}
+    for name in suite_names:
+        wn = w_map[name] / total_weight
+        if not math.isfinite(wn) or wn <= 0.0:
+            raise ValueError(
+                f"Normalized weight for suite {name!r} underflowed or is non-positive (weight={w_map[name]!r}, total={total_weight!r})"
+            )
+        w_norm[name] = wn
+
     remaining: set[str] = set(suite_names)
-    remaining_weight = total_weight
+    remaining_weight = 1.0
 
     per_suite: dict[str, dict[str, Any]] = {}
     rejected_suites: list[str] = []
@@ -1511,19 +1524,21 @@ def bb_edge_holm_gate(
 
     while remaining:
         step += 1
-        # Evaluate step-down threshold for every remaining suite against remaining weight mass.
+        # Evaluate step-down threshold for every remaining suite against normalized remaining weight mass.
         thresholds = {
-            s: max(remaining_weight / (alpha_f * w_map[s]), min_e_f) if min_e_f is not None else (remaining_weight / (alpha_f * w_map[s]))
+            s: max(remaining_weight / (alpha_f * w_norm[s]), min_e_f)
+            if min_e_f is not None
+            else (remaining_weight / (alpha_f * w_norm[s]))
             for s in remaining
         }
         eligible = [s for s in remaining if e_map[s] >= thresholds[s]]
         if not eligible:
             # Record final step thresholds for all unrejected suites in deterministic order.
-            for s in sorted(remaining, key=lambda k: (-w_map[k] * e_map[k], -e_map[k], k)):
+            for s in sorted(remaining, key=lambda k: (-w_norm[k] * e_map[k], -e_map[k], k)):
                 per_suite[s] = {
                     "e_value": e_map[s],
                     "weight": w_map[s],
-                    "normalized_weight": round(w_map[s] / total_weight, 8),
+                    "normalized_weight": round(w_norm[s], 8),
                     "threshold": round(thresholds[s], 8),
                     "rejected": False,
                     "step": step,
@@ -1531,18 +1546,18 @@ def bb_edge_holm_gate(
             break
 
         # Reject the highest weighted e-value (equivalently highest e_i / (W_rem / (alpha * w_i))) first.
-        chosen = min(eligible, key=lambda k: (-w_map[k] * e_map[k], -e_map[k], k))
+        chosen = min(eligible, key=lambda k: (-w_norm[k] * e_map[k], -e_map[k], k))
         per_suite[chosen] = {
             "e_value": e_map[chosen],
             "weight": w_map[chosen],
-            "normalized_weight": round(w_map[chosen] / total_weight, 8),
+            "normalized_weight": round(w_norm[chosen], 8),
             "threshold": round(thresholds[chosen], 8),
             "rejected": True,
             "step": step,
         }
         rejected_suites.append(chosen)
         remaining.remove(chosen)
-        remaining_weight = sum(w_map[s] for s in remaining)
+        remaining_weight = sum(w_norm[s] for s in remaining)
 
     ordered_suites = {name: per_suite[name] for name in suite_names}
     any_rej = bool(rejected_suites)

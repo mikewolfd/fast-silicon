@@ -1890,10 +1890,12 @@ def resolve_hf_snapshot(
         candidate_hubs.append(base / "hub")
         candidate_hubs.append(base)
     else:
-        hub_env = os.environ.get("HF_HUB_CACHE")
+        hub_env = (os.environ.get("HF_HUB_CACHE") or "").strip()
         if hub_env:
             candidate_hubs.append(Path(hub_env).expanduser())
-        candidate_hubs.append(Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")).expanduser() / "hub")
+        hf_home_raw = (os.environ.get("HF_HOME") or "").strip()
+        hf_home = Path(hf_home_raw).expanduser() if hf_home_raw else (Path.home() / ".cache" / "huggingface")
+        candidate_hubs.append(hf_home / "hub")
 
     for hub in candidate_hubs:
         repo_dir = hub / slug
@@ -1922,7 +1924,7 @@ def gpu_validation_lock(
     min_free_mem_gib: float | None = None,
     use_queue: bool = False,
     est_sec: float = 60.0,
-    priority: int = 1,
+    priority: int = 0,
     queue_root: str | Path | None = None,
     free_mem_reader: Callable[[], float | None] | None = None,
     poll_sec: float = 0.25,
@@ -1930,29 +1932,32 @@ def gpu_validation_lock(
 ) -> Iterator[SwapWindowInfo | None]:
     """Re-entrant exclusive GPU validation lock with post-lock swap telemetry and optional SJF queueing.
 
-    - Recognizes both ``M4_GPU_LOCK_HELD="1"`` and ``FAST_SILICON_GPU_LOCK_HELD="1"`` as inherited
-      re-entrancy when ``lock_path`` is ``None`` or resolves to ``/tmp/m4_gpu_validation.lock``;
-      in that case checks optional UMA headroom and yields ``None`` without re-locking.
+    - Tracks held canonical lock paths via ``FAST_SILICON_GPU_LOCK_PATH`` (``os.pathsep``-delimited)
+      so nested re-entry on ANY lock path (default or custom) yields ``None`` without self-deadlock,
+      while holding a custom lock never bypasses another lock path or the default lock.
+    - Also recognizes legacy ``M4_GPU_LOCK_HELD="1"`` and ``FAST_SILICON_GPU_LOCK_HELD="1"`` as
+      inherited re-entrancy for the default lock path when ``FAST_SILICON_GPU_LOCK_PATH`` is unset.
     - Otherwise acquires the exclusive lock via EITHER ``fast_shared.gpu_queue.gpu_queue_lock``
-      (when ``use_queue=True``) OR direct ``fcntl.flock(fd, fcntl.LOCK_EX)`` (when ``use_queue=False``)
-      — never nested, avoiding BSD ``flock(2)`` self-deadlock.
+      (when ``use_queue=True``, default ``priority=0`` normal) OR direct ``fcntl.flock(fd, LOCK_EX)``
+      (when ``use_queue=False``) — never nested, avoiding BSD ``flock(2)`` self-deadlock.
     - Inside that single lock acquisition, enforces optional UMA headroom, creates a live
-      ``SwapWindowInfo``, sets both ``M4_GPU_LOCK_HELD`` and ``FAST_SILICON_GPU_LOCK_HELD`` to ``"1"``
-      (restoring prior values on exit), and finalizes swap telemetry on exit.
+      ``SwapWindowInfo``, updates lock env vars (restoring prior values on exit), and finalizes
+      swap telemetry on exit.
     """
     req_min_free = _validate_min_free_mem_gib(min_free_mem_gib)
     explicit_path = str(lock_path).strip() if lock_path is not None else ""
-    eff_lock = explicit_path if explicit_path else DEFAULT_GPU_LOCK_PATH
+    eff_lock = str(Path(explicit_path).expanduser()) if explicit_path else DEFAULT_GPU_LOCK_PATH
+    eff_real = os.path.realpath(eff_lock)
+    default_real = os.path.realpath(DEFAULT_GPU_LOCK_PATH)
+    same_default_lock = (not explicit_path) or (eff_real == default_real)
 
+    raw_held_paths = os.environ.get("FAST_SILICON_GPU_LOCK_PATH", "")
+    held_paths = [p for p in raw_held_paths.split(os.pathsep) if p]
     env_held = (
         os.environ.get("M4_GPU_LOCK_HELD") == "1"
         or os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
     )
-    same_default_lock = (
-        not explicit_path
-        or os.path.realpath(eff_lock) == os.path.realpath(DEFAULT_GPU_LOCK_PATH)
-    )
-    if env_held and same_default_lock:
+    if (eff_real in held_paths) or (not held_paths and env_held and same_default_lock):
         if req_min_free is not None and req_min_free > 0.0:
             check_uma_headroom(
                 req_min_free,
@@ -2020,21 +2025,29 @@ def gpu_validation_lock(
             min_free_mem_gib=req_min_free,
             free_mem_gib_start=free_mem_start,
         )
+        prev_lock_path = os.environ.get("FAST_SILICON_GPU_LOCK_PATH")
         prev_m4 = os.environ.get("M4_GPU_LOCK_HELD")
         prev_fs = os.environ.get("FAST_SILICON_GPU_LOCK_HELD")
-        os.environ["M4_GPU_LOCK_HELD"] = "1"
-        os.environ["FAST_SILICON_GPU_LOCK_HELD"] = "1"
+        os.environ["FAST_SILICON_GPU_LOCK_PATH"] = os.pathsep.join([*held_paths, eff_real])
+        if same_default_lock:
+            os.environ["M4_GPU_LOCK_HELD"] = "1"
+            os.environ["FAST_SILICON_GPU_LOCK_HELD"] = "1"
         try:
             yield info
         finally:
-            if prev_m4 is None:
-                os.environ.pop("M4_GPU_LOCK_HELD", None)
+            if prev_lock_path is None:
+                os.environ.pop("FAST_SILICON_GPU_LOCK_PATH", None)
             else:
-                os.environ["M4_GPU_LOCK_HELD"] = prev_m4
-            if prev_fs is None:
-                os.environ.pop("FAST_SILICON_GPU_LOCK_HELD", None)
-            else:
-                os.environ["FAST_SILICON_GPU_LOCK_HELD"] = prev_fs
+                os.environ["FAST_SILICON_GPU_LOCK_PATH"] = prev_lock_path
+            if same_default_lock:
+                if prev_m4 is None:
+                    os.environ.pop("M4_GPU_LOCK_HELD", None)
+                else:
+                    os.environ["M4_GPU_LOCK_HELD"] = prev_m4
+                if prev_fs is None:
+                    os.environ.pop("FAST_SILICON_GPU_LOCK_HELD", None)
+                else:
+                    os.environ["FAST_SILICON_GPU_LOCK_HELD"] = prev_fs
             info.finalize()
 
 

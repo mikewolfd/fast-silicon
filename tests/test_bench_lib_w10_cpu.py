@@ -61,6 +61,7 @@ def _load_script(name: str, filename: str) -> ModuleType:
 
 
 def test_registry_matches_outcomes_hardest_and_outcome_eval_cpu() -> None:
+    import fast_shared.bench as bench_mod
     from fast_shared.outcome_eval import hardest as oe_hardest
 
     bo = _load_script("test_w10_reg_outcomes", "benchmark_outcomes.py")
@@ -72,6 +73,7 @@ def test_registry_matches_outcomes_hardest_and_outcome_eval_cpu() -> None:
     assert LLM_PACKAGES == bh._LLM_PACKAGES
     assert PUBLIC_FOR_FAST_PACKAGE == bo.PUBLIC_FOR_FAST_PACKAGE
     assert CANONICAL_HOME_PKG == bo._CANONICAL_HOME_PKG
+    assert CANONICAL_HOME_PKG == bench_mod._CANONICAL_HOME_PKG_MAP
     assert set(SPEC_BY_NAME.keys()) == set(bo._SPEC_BY_NAME.keys())
 
     # Every stock pair filter references registered packages.
@@ -210,6 +212,34 @@ def test_stock_cache_hit_miss_committed_readonly_and_refresh_cpu(tmp_path: Path)
     (local_dir / f"public-qwen4__{bad_key}.json").write_text('{"cache_key": "wrong"}', encoding="utf-8")
     assert lookup_stock_baseline(bad_key, stock_pkg="public-qwen4", local_cache_dir=local_dir, committed_baselines_dir=committed_dir) is None
 
+    # 6. Committed baseline stored under compact chip-memory dir (e.g. m4pro_48gb) is discovered!
+    m4_key = StockCacheKey(**{**_sample_key_kwargs(), "stock_pkg": "public-gemma4", "chip": "Apple M4 Pro"})
+    m4_dir = committed_dir / "m4pro_48gb"
+    m4_dir.mkdir(parents=True)
+    m4_payload = {"results": [{"package": "public-gemma4", "objective_score_e2e": 0.77}]}
+    (m4_dir / f"public-gemma4__{m4_key.digest()}.json").write_text(
+        json.dumps({"schema_version": 1, "cache_key": m4_key.digest(), "payload": m4_payload}),
+        encoding="utf-8",
+    )
+    hit_m4 = lookup_stock_baseline(m4_key, local_cache_dir=local_dir, committed_baselines_dir=committed_dir)
+    assert hit_m4 is not None
+    assert hit_m4["cache_source"] == "committed_baseline"
+    assert hit_m4["payload"] == m4_payload
+
+    # 7. P2 hardening: NaN/inf mem_gb, path/glob chars in cache_key, and Unicode digits in batch_size.
+    with pytest.raises(ValueError, match="mem_gb"):
+        make_stock_cache_key(**{**_sample_key_kwargs(), "mem_gb": float("nan")})
+    with pytest.raises(ValueError, match="mem_gb"):
+        make_stock_cache_key(**{**_sample_key_kwargs(), "mem_gb": float("inf")})
+    for unsafe in ("../escape", "a/b", "a\\b", "dead*", "dead?", "dead[0]"):
+        with pytest.raises(ValueError, match="disallowed"):
+            lookup_stock_baseline(unsafe, local_cache_dir=local_dir, committed_baselines_dir=committed_dir)
+        with pytest.raises(ValueError, match="disallowed"):
+            store_stock_baseline(unsafe, {"x": 1}, local_cache_dir=local_dir)
+    # Non-ASCII digit string (e.g. superscript '²') does not crash _normalize_batch_size.
+    uni_key = make_stock_cache_key(**{**_sample_key_kwargs(), "batch_size": "²"})
+    assert len(uni_key) == 64
+
 
 # ---------------------------------------------------------------------------
 # 3. Resolvers
@@ -228,7 +258,7 @@ def test_bench_lib_resolvers_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
     py_bin = tmp_path / "coreai_py"
     py_bin.write_text("#!/bin/sh\n", encoding="utf-8")
-    assert resolve_coreai_python(py_bin) == py_bin.resolve()
+    assert resolve_coreai_python(py_bin) == py_bin.absolute()
 
     bundle_root = tmp_path / "exports"
     (bundle_root / "gemma4.aimodel").mkdir(parents=True)
@@ -335,6 +365,49 @@ def test_compare_record_key_prevents_cat2_and_cat4_collisions_cpu() -> None:
     assert by_stock["public-laya"]["delta_score"] == 0.0
     assert by_stock["public-kev-0.8b"]["fast_config"] == "kev"
     assert by_stock["public-kev-0.8b"]["delta_score"] == 0.0
+
+    # P0-1: Cat 4 stock MLX baseline (llguidance=False) MUST pair with fast-gemma4 (llguidance=True)
+    # when stock has no matching llguidance=True record!
+    pub_g4_off = _mk_rec(pkg="public-gemma4", cat=4, bench="LiquidAI+BFCL", score=0.75, wall=24.0, eot=1.5, scores=[0.75, 0.75, 0.75, 0.75], llguidance=False, label="stock_g4")
+    cat4_stock_rows = compute_stock_mlx_comparisons([g4_on_cand, pub_g4_off])
+    assert len(cat4_stock_rows) == 1
+    assert cat4_stock_rows[0]["fast_package"] == "fast-gemma4"
+    assert cat4_stock_rows[0]["stock_package"] == "public-gemma4"
+    assert cat4_stock_rows[0]["delta_score"] == pytest.approx(0.15)
+    assert cat4_stock_rows[0]["wall_speedup_x"] == pytest.approx(4.0)
+
+    # When stock DOES contain a matching llguidance mode, exact mode pairing is preferred.
+    pub_g4_on = _mk_rec(pkg="public-gemma4", cat=4, bench="LiquidAI+BFCL", score=0.88, wall=24.0, eot=1.8, scores=[0.88, 0.88, 0.88, 0.88], llguidance=True, label="stock_g4_llg")
+    dual_rows = compute_stock_mlx_comparisons([g4_on_cand, g4_off_cand, pub_g4_on, pub_g4_off])
+    assert len(dual_rows) == 2
+    by_fast_cfg = {r["fast_config"]: r["stock_config"] for r in dual_rows}
+    assert by_fast_cfg == {"llg_on": "stock_g4_llg", "llg_off": "stock_g4"}
+
+    # P1-5: Cat 7 llguidance_enabled fallback key + ambiguous baseline bucket emits explicit FAIL.
+    cat7_on = {
+        "package": "fast-qwen4",
+        "category": 7,
+        "config_label": "c7",
+        "benchmark": "ExtJSON",
+        "status": "ok",
+        "n_items": 2,
+        "objective_score_e2e": 0.9,
+        "wall_sec": 5.0,
+        "effective_outcome_per_sec": 0.36,
+        "per_item_effective_scores": [0.9, 0.9],
+        "diagnostics": {"llguidance_enabled": True},
+    }
+    cat7_off = {**cat7_on, "diagnostics": {"llguidance_enabled": False}}
+    assert _compare_record_key(cat7_on) == ("fast-qwen4", 7, "ExtJSON", None, True)
+    assert _compare_record_key(cat7_off) == ("fast-qwen4", 7, "ExtJSON", None, False)
+
+    amb_base_1 = _mk_rec(pkg="fast-gemma4", cat=4, bench="LiquidAI+BFCL", score=0.8, wall=10.0, eot=2.0, scores=[0.8, 0.8], llguidance=True, label="dup_a")
+    amb_base_2 = _mk_rec(pkg="fast-gemma4", cat=4, bench="LiquidAI+BFCL", score=0.82, wall=11.0, eot=1.9, scores=[0.82, 0.82], llguidance=True, label="dup_b")
+    amb_cand = _mk_rec(pkg="fast-gemma4", cat=4, bench="LiquidAI+BFCL", score=0.85, wall=9.0, eot=2.5, scores=[0.85, 0.85], llguidance=True, label="other_label")
+    amb_rows = compare_gauntlet_reports({"results": [amb_base_1, amb_base_2]}, {"results": [amb_cand]})
+    assert len(amb_rows) == 1
+    assert amb_rows[0]["verdict"] == "FAIL"
+    assert any("Ambiguous baseline match (2 records)" in r for r in amb_rows[0]["reasons"])
 
 
 # ---------------------------------------------------------------------------
