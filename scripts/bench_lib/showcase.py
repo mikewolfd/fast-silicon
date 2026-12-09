@@ -1894,6 +1894,7 @@ def run_showcase(
     advisory_gates: bool = False,
     cpu_backend: str = "auto",
     use_queue: bool = False,
+    gpu_lock_path: str | Path | None = None,
     timeout_sec: float = 600.0,
     etl_manifest_path: str | Path | None = None,
     mixed_pdf_manifest_path: str | Path | None = None,
@@ -1908,7 +1909,7 @@ def run_showcase(
 
     needs_gpu = (not dry_run) and any(w != "cpu_hybrid_100k" for w in selected)
     lock_ctx = (
-        gpu_validation_lock(label="showcase", use_queue=bool(use_queue), est_sec=600.0)
+        gpu_validation_lock(lock_path=gpu_lock_path, label="showcase", use_queue=bool(use_queue), est_sec=600.0)
         if needs_gpu
         else nullcontext(None)
     )
@@ -2880,6 +2881,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="CPU ISA backend for Workload 5 (cpu_hybrid_100k)",
     )
     p.add_argument("--use-queue", action="store_true", help="Acquire GPU lock via SJF gpu_queue_lock")
+    p.add_argument("--gpu-lock-path", default=None, help="Optional explicit GPU validation lock path")
     p.add_argument("--timeout-sec", type=float, default=600.0, help="Per-worker subprocess timeout in seconds")
     p.add_argument("--output", "--json-out", dest="output", default="", help="Optional JSON report output path")
     p.add_argument("--markdown-out", default="", help="Optional Markdown summary output path")
@@ -2924,6 +2926,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         advisory_gates=bool(args.advisory_gates),
         cpu_backend=str(args.cpu_backend),
         use_queue=bool(args.use_queue),
+        gpu_lock_path=args.gpu_lock_path,
         timeout_sec=float(args.timeout_sec),
     )
     if args.output:

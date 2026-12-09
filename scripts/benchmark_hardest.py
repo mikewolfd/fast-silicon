@@ -1334,7 +1334,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(out, indent=2))
         return 0
 
-    if plan["needs_gpu"] and quiescence and not args.allow_contended:
+    if plan["needs_gpu"] and quiescence and not args.allow_contended and not use_queue:
         print(f"QUIESCENCE WARNING ({len(quiescence)} active contenders):", file=sys.stderr)
         for line in quiescence:
             print(f"  {line}", file=sys.stderr)
@@ -1359,6 +1359,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 use_queue=use_queue,
                 est_sec=dev_est_sec,
             ) as dev_lock_info:
+                if use_queue and not args.allow_contended:
+                    post_q = check_system_quiescence()
+                    if post_q:
+                        print(f"QUIESCENCE WARNING ({len(post_q)} active contenders after queue grant):", file=sys.stderr)
+                        for line in post_q:
+                            print(f"  {line}", file=sys.stderr)
+                        print("Aborting: re-run when quiet, pass --only-cpu, or pass --allow-contended.", file=sys.stderr)
+                        return 2
                 receipt = _dev_loop.run_dev_loop(
                     packages=plan["fast_packages"],
                     layers=plan["dev_layers"],
@@ -1370,6 +1378,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     pplx_mlx_path=args.pplx_mlx_path,
                     host_mem_gb=eff_host_mem,
                     use_queue=use_queue,
+                    gpu_lock_path=args.lock_path,
                     dry_run=False,
                     advisory_gates=bool(args.advisory_gates),
                     output=None,
@@ -1426,6 +1435,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         try:
             with lock_ctx as sc_lock_info:
+                if use_queue and plan.get("needs_gpu", True) and not args.allow_contended:
+                    post_q = check_system_quiescence()
+                    if post_q:
+                        print(f"QUIESCENCE WARNING ({len(post_q)} active contenders after queue grant):", file=sys.stderr)
+                        for line in post_q:
+                            print(f"  {line}", file=sys.stderr)
+                        print("Aborting: re-run when quiet, pass --only-cpu, or pass --allow-contended.", file=sys.stderr)
+                        return 2
                 report = _showcase.run_showcase(
                     workloads=plan["workloads"],
                     packages=plan["showcase_packages"],
@@ -1440,6 +1457,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     compare_path=args.compare or None,
                     advisory_gates=bool(args.advisory_gates),
                     use_queue=use_queue,
+                    gpu_lock_path=args.lock_path,
                     timeout_sec=float(args.timeout_sec),
                 )
         except InsufficientUmaHeadroomError as exc:
@@ -1533,6 +1551,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         try:
             with lock_ctx as lock_info:
+                if use_queue and not args.allow_contended:
+                    post_q = check_system_quiescence()
+                    if post_q:
+                        print(f"QUIESCENCE WARNING ({len(post_q)} active contenders after queue grant):", file=sys.stderr)
+                        for line in post_q:
+                            print(f"  {line}", file=sys.stderr)
+                        print("Aborting: re-run when quiet, pass --only-cpu, or pass --allow-contended.", file=sys.stderr)
+                        return 2
                 default_extras = _PACKAGE_DEFAULT_EXTRA_FLAGS.get(plan["manifest_profile"], {})
                 cooldown = max(0.0, float(args.cooldown_sec))
                 pkgs = plan["outcome_packages"]

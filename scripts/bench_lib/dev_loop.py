@@ -2930,6 +2930,7 @@ def _run_isolated_layer_subprocess(
     pplx_mlx_path: str | Path | None = None,
     stock_cache_dir: str | Path | None = None,
     committed_baselines_dir: str | Path | None = None,
+    gpu_lock_path: str | Path | None = None,
     advisory_gates: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -2981,6 +2982,8 @@ def _run_isolated_layer_subprocess(
         cmd.extend(["--stock-cache-dir", str(stock_cache_dir)])
     if committed_baselines_dir is not None:
         cmd.extend(["--committed-baselines-dir", str(committed_baselines_dir)])
+    if gpu_lock_path is not None:
+        cmd.extend(["--gpu-lock-path", str(gpu_lock_path)])
     if advisory_gates:
         cmd.append("--advisory-gates")
     if dry_run:
@@ -3104,6 +3107,7 @@ def run_dev_loop(
     host_mem_gb: float | None = None,
     long_ctx: int | None = None,
     use_queue: bool = False,
+    gpu_lock_path: str | Path | None = None,
     dry_run: bool = False,
     advisory_gates: bool = False,
     seed: int = 20261209,
@@ -3158,7 +3162,12 @@ def run_dev_loop(
         budget_sec = resolve_budget_sec(iso_mode)
         layer_reports: dict[str, Any] = {}
         swap_info_captured: Any = None
-        with gpu_validation_lock(label=f"dev_loop:{pkg}", use_queue=bool(use_queue), est_sec=budget_sec) as swap_info:
+        with gpu_validation_lock(
+            lock_path=gpu_lock_path,
+            label=f"dev_loop:{pkg}",
+            use_queue=bool(use_queue),
+            est_sec=budget_sec,
+        ) as swap_info:
             swap_info_captured = swap_info
             if iso_mode == "isolated" and engine_factory is None:
                 for lyr in layer_tuple:
@@ -3180,6 +3189,7 @@ def run_dev_loop(
                         pplx_mlx_path=pplx_mlx_path,
                         stock_cache_dir=stock_cache_dir,
                         committed_baselines_dir=committed_baselines_dir,
+                        gpu_lock_path=gpu_lock_path,
                         advisory_gates=advisory_gates,
                     )
             else:
@@ -3407,6 +3417,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Opt into SJF GPU queue inside gpu_validation_lock (default: False).",
     )
     p.add_argument(
+        "--gpu-lock-path",
+        default=None,
+        help="Optional explicit GPU validation lock path (e.g. /tmp/m5_gpu_validation.lock).",
+    )
+    p.add_argument(
         "--advisory-gates",
         action="store_true",
         default=False,
@@ -3446,6 +3461,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         host_mem_gb=args.host_mem_gb,
         long_ctx=args.long_ctx,
         use_queue=bool(args.use_queue),
+        gpu_lock_path=args.gpu_lock_path,
         dry_run=bool(args.dry_run),
         advisory_gates=bool(args.advisory_gates),
         seed=int(args.seed),
