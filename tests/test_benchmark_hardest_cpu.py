@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import importlib.util
 import inspect
@@ -11,7 +12,7 @@ from pathlib import Path
 import subprocess
 import sys
 from types import ModuleType
-from typing import Any
+from typing import Any, Iterator
 
 import pytest
 
@@ -1437,6 +1438,30 @@ def test_benchmark_hardest_all_14_profiles_dry_run_cpu(
     assert p_sc_mix["workloads"] == ["bulk_indexing", "cpu_hybrid_100k"]
     assert p_sc_mix["needs_gpu"] is True
 
+    # P2-3: --dev-loop + --skip-heavy filtering down to empty raises clear ValueError before GPU lock
+    with pytest.raises(ValueError, match="No dev-loop packages remain after applying --skip-heavy"):
+        bh.main(["--dev-loop", "--packages", "fast-qwen4", "--skip-heavy", "--dry-run"])
+
+    # P2-4: case-insensitive 'ALL' & --skip-heavy in showcase, plus empty --svg-out normalization
+    assert bh.main(["--showcase", "--packages", "ALL", "--svg-out", "", "--dry-run"]) == 0
+    p_sc_all = json.loads(capsys.readouterr().out)
+    assert p_sc_all["showcase_packages"] is None
+    assert p_sc_all["svg_out"] is None
+
+    assert bh.main(["--showcase", "--packages", "fast-qwen3,fast-qwen4", "--skip-heavy", "--dry-run"]) == 0
+    p_sc_sh = json.loads(capsys.readouterr().out)
+    assert p_sc_sh["showcase_packages"] == ["fast-qwen3"]
+
+    assert bh.main(["--showcase", "--skip-heavy", "--dry-run"]) == 0
+    p_sc_sh_def = json.loads(capsys.readouterr().out)
+    assert p_sc_sh_def["showcase_packages"] is not None
+    assert "fast-qwen4" not in p_sc_sh_def["showcase_packages"]
+    assert "fast-gpt-oss" not in p_sc_sh_def["showcase_packages"]
+    assert "fast-qwen3" in p_sc_sh_def["showcase_packages"]
+
+    with pytest.raises(ValueError, match="No showcase packages remain after applying --skip-heavy"):
+        bh.main(["--showcase", "--packages", "fast-qwen4", "--skip-heavy", "--dry-run"])
+
 
 def test_benchmark_hardest_dev_loop_dispatch_and_exit_codes_cpu(
     tmp_path: Path,
@@ -1449,29 +1474,50 @@ def test_benchmark_hardest_dev_loop_dispatch_and_exit_codes_cpu(
     real_sig = inspect.signature(dl.run_dev_loop)
 
     lock_calls: list[dict[str, Any]] = []
+    swap_delta_holder = {"delta": 0.0}
 
+    @contextmanager
     def _fake_lock(
         lock_path: object = None,
         *,
         min_free_mem_gib: float | None = None,
         use_queue: bool = False,
-    ) -> object:
+        est_sec: float = 60.0,
+    ) -> Iterator[dict[str, Any]]:
         lock_calls.append(
             {
                 "lock_path": lock_path,
                 "min_free_mem_gib": min_free_mem_gib,
                 "use_queue": use_queue,
+                "est_sec": est_sec,
             }
         )
-        return bh._null_ctx()
+        info: dict[str, Any] = {
+            "label": "benchmark_hardest",
+            "lock_path": str(lock_path or "/tmp/test.lock"),
+            "wait_s": 0.01,
+            "hold_s": 0.0,
+            "swap_start_mib": 100.0,
+            "swap_end_mib": 100.0,
+            "swap_delta_mib": 0.0,
+            "finalized": False,
+        }
+        try:
+            yield info
+        finally:
+            info["hold_s"] = 1.25
+            info["swap_end_mib"] = round(100.0 + swap_delta_holder["delta"], 2)
+            info["swap_delta_mib"] = round(swap_delta_holder["delta"], 2)
+            info["finalized"] = True
 
     monkeypatch.setattr(bh, "_outer_gpu_lock", _fake_lock)
     monkeypatch.setattr(bh, "check_system_quiescence", lambda: [])
-    monkeypatch.setattr(
-        bh,
-        "collect_env_telemetry",
-        lambda: {"hw_model": "MacTest", "brand": "Apple M5", "mem_gb": 24.0},
-    )
+    monkeypatch.setattr(bh, "host_phys_memory_gib", lambda default=0.0: 24.0)
+
+    def _forbid_collect_env() -> dict[str, Any]:
+        raise AssertionError("collect_env_telemetry() must NOT be called in dev-loop mode")
+
+    monkeypatch.setattr(bh, "collect_env_telemetry", _forbid_collect_env)
 
     captured_calls: list[dict[str, Any]] = []
     verdict_holder = {"verdict": "PASS"}
@@ -1480,6 +1526,7 @@ def test_benchmark_hardest_dev_loop_dispatch_and_exit_codes_cpu(
         # Verify 100% verbatim signature compatibility against real bench_lib.dev_loop.run_dev_loop
         bound = real_sig.bind(*args, **kwargs)
         captured_calls.append(dict(bound.arguments))
+        pkgs = list(kwargs.get("packages") or ("fast-qwen3",))
         return {
             "schema_version": "dev_loop_receipt.v1",
             "dry_run": False,
@@ -1493,10 +1540,11 @@ def test_benchmark_hardest_dev_loop_dispatch_and_exit_codes_cpu(
             "verdict": verdict_holder["verdict"],
             "packages": [
                 {
-                    "package": "fast-qwen3",
+                    "package": pkgs[0],
                     "isolation_mode": "single",
                     "budget_sec": 60.0,
                     "wall_sec": 12.34,
+                    "swap_delta_mib": 0.0,
                     "verdict": verdict_holder["verdict"],
                     "layers": {
                         "A": {"verdict": verdict_holder["verdict"]},
@@ -1508,10 +1556,11 @@ def test_benchmark_hardest_dev_loop_dispatch_and_exit_codes_cpu(
 
     monkeypatch.setattr(dl, "run_dev_loop", _fake_run_dev_loop)
 
-    # 1. Env FAST_SILICON_PUBLIC_PYTHON normalization + full flag forwarding + JSON/MD write + PASS -> 0
+    # 1. Env FAST_SILICON_PUBLIC_PYTHON + nested nonexistent parent dirs + finalized SwapWindowInfo backfill
     monkeypatch.setenv("FAST_SILICON_PUBLIC_PYTHON", "/env/public-python")
-    json_out = tmp_path / "dev_pass.json"
-    md_out = tmp_path / "dev_pass.md"
+    swap_delta_holder["delta"] = 14.5
+    json_out = tmp_path / "nested" / "sub" / "dev_pass.json"
+    md_out = tmp_path / "md_nested" / "sub" / "dev_pass.md"
     pplx_dir = tmp_path / "pplx_mlx"
     rc = bh.main(
         [
@@ -1537,7 +1586,9 @@ def test_benchmark_hardest_dev_loop_dispatch_and_exit_codes_cpu(
     assert rc == 0
     stdout_txt = capsys.readouterr().out
     assert "fast-qwen3" in stdout_txt
-    assert len(lock_calls) == 1 and lock_calls[0]["use_queue"] is True
+    assert len(lock_calls) == 1
+    assert lock_calls[0]["use_queue"] is True
+    assert lock_calls[0]["est_sec"] == 60.0
     assert len(captured_calls) == 1
     kw = captured_calls[0]
     assert kw["packages"] == ["fast-qwen3"]
@@ -1551,17 +1602,46 @@ def test_benchmark_hardest_dev_loop_dispatch_and_exit_codes_cpu(
     assert kw["use_queue"] is True
     assert kw["dry_run"] is False
     assert kw["advisory_gates"] is False
-    assert kw["output"] == str(json_out)
-    assert kw["markdown_out"] == str(md_out)
-    assert json_out.is_file() and json.loads(json_out.read_text(encoding="utf-8"))["verdict"] == "PASS"
+    # P1-2: benchmark_hardest defers writing until AFTER _outer_gpu_lock finalizes SwapWindowInfo
+    assert kw["output"] is None
+    assert kw["markdown_out"] is None
+    assert json_out.is_file()
+    written_receipt = json.loads(json_out.read_text(encoding="utf-8"))
+    assert written_receipt["verdict"] == "PASS"
+    assert written_receipt["lock_swap_window"]["finalized"] is True
+    assert written_receipt["lock_swap_window"]["swap_delta_mib"] == 14.5
+    assert written_receipt["packages"][0]["swap_delta_mib"] == 14.5
+    assert written_receipt["packages"][0]["swap_ok"] is False
     assert md_out.is_file() and "fast-qwen3" in md_out.read_text(encoding="utf-8")
 
-    # 2. Explicit --public-python overrides env; WARN -> 0; strict KILL/FAIL -> 1; --advisory-gates -> 0
-    verdict_holder["verdict"] = "WARN"
-    assert bh.main(["--dev-loop", "--packages", "fast-qwen3", "--public-python", "/cli/public-python"]) == 0
+    # 2. Heavy package uses est_sec=120.0; empty-string --json-out/--markdown-out never raises IsADirectoryError
+    swap_delta_holder["delta"] = 0.0
+    assert (
+        bh.main(
+            [
+                "--dev-loop",
+                "--packages",
+                "fast-qwen4",
+                "--public-python",
+                "/cli/public-python",
+                "--json-out",
+                "",
+                "--markdown-out",
+                "",
+            ]
+        )
+        == 0
+    )
     _ = capsys.readouterr()
     assert captured_calls[-1]["public_python"] == "/cli/public-python"
     assert lock_calls[-1]["use_queue"] is False
+    assert lock_calls[-1]["est_sec"] == 120.0
+
+    # 3. Non-failing verdicts (WARN, NO_BASELINE, TRIAGE_ONLY) -> 0; strict KILL/FAIL -> 1; --advisory-gates -> 0
+    for ok_verdict in ("WARN", "NO_BASELINE", "TRIAGE_ONLY"):
+        verdict_holder["verdict"] = ok_verdict
+        assert bh.main(["--dev-loop", "--packages", "fast-qwen3"]) == 0
+        _ = capsys.readouterr()
 
     for bad_verdict in ("KILL", "FAIL"):
         verdict_holder["verdict"] = bad_verdict
@@ -1583,30 +1663,51 @@ def test_benchmark_hardest_showcase_dispatch_and_exit_codes_cpu(
     real_sig = inspect.signature(sc.run_showcase)
 
     lock_calls: list[dict[str, Any]] = []
+    swap_delta_holder = {"delta": 2.5}
 
+    @contextmanager
     def _fake_lock(
         lock_path: object = None,
         *,
         min_free_mem_gib: float | None = None,
         use_queue: bool = False,
-    ) -> object:
+        est_sec: float = 60.0,
+    ) -> Iterator[dict[str, Any]]:
         lock_calls.append(
             {
                 "lock_path": lock_path,
                 "min_free_mem_gib": min_free_mem_gib,
                 "use_queue": use_queue,
+                "est_sec": est_sec,
             }
         )
-        return bh._null_ctx()
+        info: dict[str, Any] = {
+            "label": "benchmark_hardest",
+            "lock_path": str(lock_path or "/tmp/test.lock"),
+            "wait_s": 0.02,
+            "hold_s": 0.0,
+            "swap_start_mib": 50.0,
+            "swap_end_mib": 50.0,
+            "swap_delta_mib": 0.0,
+            "finalized": False,
+        }
+        try:
+            yield info
+        finally:
+            info["hold_s"] = 3.5
+            info["swap_end_mib"] = round(50.0 + swap_delta_holder["delta"], 2)
+            info["swap_delta_mib"] = round(swap_delta_holder["delta"], 2)
+            info["finalized"] = True
 
     quiescence_holder = {"warnings": []}
     monkeypatch.setattr(bh, "_outer_gpu_lock", _fake_lock)
     monkeypatch.setattr(bh, "check_system_quiescence", lambda: list(quiescence_holder["warnings"]))
-    monkeypatch.setattr(
-        bh,
-        "collect_env_telemetry",
-        lambda: {"hw_model": "MacTest", "brand": "Apple M5", "mem_gb": 24.0},
-    )
+    monkeypatch.setattr(bh, "host_phys_memory_gib", lambda default=0.0: 24.0)
+
+    def _forbid_collect_env() -> dict[str, Any]:
+        raise AssertionError("collect_env_telemetry() must NOT be called in showcase mode")
+
+    monkeypatch.setattr(bh, "collect_env_telemetry", _forbid_collect_env)
 
     captured_calls: list[dict[str, Any]] = []
     passed_holder = {"passed": True}
@@ -1619,11 +1720,12 @@ def test_benchmark_hardest_showcase_dispatch_and_exit_codes_cpu(
             "schema_version": 1,
             "suite": "fast_silicon_showcase_5w",
             "dry_run": False,
-            "smoke": False,
+            "smoke": bool(kwargs.get("smoke", False)),
             "stock_mlx_only": bool(kwargs.get("stock_mlx_only", False)),
             "selected_workloads": list(kwargs.get("workloads") or ()),
             "host": {"chip": "Apple M5", "mem_gb": 24.0, "system": "Darwin", "machine": "arm64"},
             "wall_sec": 3.5,
+            "swap_window": None,
             "workloads": {},
             "gate_summary": {
                 "passed": passed_holder["passed"],
@@ -1635,11 +1737,11 @@ def test_benchmark_hardest_showcase_dispatch_and_exit_codes_cpu(
 
     monkeypatch.setattr(sc, "run_showcase", _fake_run_showcase)
 
-    # 1. GPU showcase with full flags + FAST_SILICON_PUBLIC_PYTHON env + SVG/MD/JSON writes
+    # 1. GPU showcase with full flags + nested nonexistent parent dirs + finalized SwapWindowInfo backfill
     monkeypatch.setenv("FAST_SILICON_PUBLIC_PYTHON", "/env/sc-public-python")
-    json_out = tmp_path / "showcase.json"
-    md_out = tmp_path / "showcase.md"
-    svg_out = tmp_path / "showcase.svg"
+    json_out = tmp_path / "deep" / "json" / "showcase.json"
+    md_out = tmp_path / "deep" / "md" / "showcase.md"
+    svg_out = tmp_path / "deep" / "svg" / "showcase.svg"
     cmp_path = tmp_path / "baseline_showcase.json"
     pplx_dir = tmp_path / "pplx_mlx"
     rc = bh.main(
@@ -1669,7 +1771,9 @@ def test_benchmark_hardest_showcase_dispatch_and_exit_codes_cpu(
     assert rc == 0
     stdout_txt = capsys.readouterr().out
     assert "fast-silicon 5-Workload Showcase Summary" in stdout_txt
-    assert len(lock_calls) == 1 and lock_calls[0]["use_queue"] is True
+    assert len(lock_calls) == 1
+    assert lock_calls[0]["use_queue"] is True
+    assert lock_calls[0]["est_sec"] == 600.0
     assert len(captured_calls) == 1
     kw = captured_calls[0]
     assert kw["workloads"] == ["bulk_indexing", "shared_prefix_etl"]
@@ -1682,13 +1786,17 @@ def test_benchmark_hardest_showcase_dispatch_and_exit_codes_cpu(
     assert kw["advisory_gates"] is False
     assert kw["use_queue"] is True
     assert kw["timeout_sec"] == 321.0
-    assert json_out.is_file() and json.loads(json_out.read_text(encoding="utf-8"))["suite"] == "fast_silicon_showcase_5w"
+    assert json_out.is_file()
+    written_report = json.loads(json_out.read_text(encoding="utf-8"))
+    assert written_report["suite"] == "fast_silicon_showcase_5w"
+    assert written_report["swap_window"]["finalized"] is True
+    assert written_report["swap_window"]["swap_delta_mib"] == 2.5
     assert md_out.is_file() and "Showcase Summary" in md_out.read_text(encoding="utf-8")
     assert svg_out.is_file() and "<svg" in svg_out.read_text(encoding="utf-8")
 
-    # 2. Strict gate failure -> exit 1; --advisory-gates -> exit 0
+    # 2. Strict gate failure -> exit 1; --advisory-gates -> exit 0; empty output paths safe
     passed_holder["passed"] = False
-    assert bh.main(["--showcase", "--workloads", "bulk_indexing"]) == 1
+    assert bh.main(["--showcase", "--workloads", "bulk_indexing", "--json-out", "", "--markdown-out", "", "--svg-out", ""]) == 1
     _ = capsys.readouterr()
     assert lock_calls[-1]["use_queue"] is False
     assert bh.main(["--showcase", "--workloads", "bulk_indexing", "--advisory-gates"]) == 0
@@ -1704,3 +1812,49 @@ def test_benchmark_hardest_showcase_dispatch_and_exit_codes_cpu(
         _ = capsys.readouterr()
         assert captured_calls[-1]["workloads"] == ["cpu_hybrid_100k"]
     assert lock_calls == []
+
+
+def test_benchmark_hardest_mlx_free_dev_loop_showcase_and_live_cpu_hybrid_cpu(
+    tmp_path: Path,
+) -> None:
+    """P0-1 regression: fresh-subprocess unmocked dry-run & live workload 5 stay 100% MLX-free."""
+    env = dict(os.environ)
+    src_paths = [str(_REPO_ROOT / "packages" / "fast-shared" / "src"), str(_SCRIPTS_DIR)]
+    env["PYTHONPATH"] = os.pathsep.join(src_paths + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
+    out_json = tmp_path / "live_sub" / "nested" / "w5.json"
+    out_md = tmp_path / "live_sub" / "nested" / "w5.md"
+    out_svg = tmp_path / "live_sub" / "nested" / "w5.svg"
+    code = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "import benchmark_hardest as bh\n"
+        "assert bh.main(['--showcase', '--workloads', '5', '--dry-run']) == 0\n"
+        "assert 'mlx' not in sys.modules and 'mlx.core' not in sys.modules, "
+        "[m for m in sys.modules if m == 'mlx' or m.startswith('mlx.')]\n"
+        "assert bh.main(['--dev-loop', '--dry-run']) == 0\n"
+        "assert 'mlx' not in sys.modules and 'mlx.core' not in sys.modules, "
+        "[m for m in sys.modules if m == 'mlx' or m.startswith('mlx.')]\n"
+        "rc = bh.main([\n"
+        "    '--showcase', '--workloads', '5', '--smoke',\n"
+        f"    '--json-out', {str(out_json)!r},\n"
+        f"    '--markdown-out', {str(out_md)!r},\n"
+        f"    '--svg-out', {str(out_svg)!r},\n"
+        "])\n"
+        "assert rc == 0, f'live workload 5 showcase returned {rc}'\n"
+        "assert 'mlx' not in sys.modules and 'mlx.core' not in sys.modules, "
+        "[m for m in sys.modules if m == 'mlx' or m.startswith('mlx.')]\n"
+        f"rep = json.loads(Path({str(out_json)!r}).read_text(encoding='utf-8'))\n"
+        "assert rep['selected_workloads'] == ['cpu_hybrid_100k']\n"
+        "assert rep['workloads']['cpu_hybrid_100k']['gpu_ram_gb'] == 0.0\n"
+        f"assert '<svg' in Path({str(out_svg)!r}).read_text(encoding='utf-8')\n"
+        f"assert 'Showcase Summary' in Path({str(out_md)!r}).read_text(encoding='utf-8')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(_REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"

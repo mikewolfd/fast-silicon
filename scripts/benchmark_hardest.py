@@ -81,6 +81,7 @@ from fast_shared.bench import (
     collect_env_telemetry,
     gpu_validation_lock,
 )
+from fast_shared.hw_check import host_phys_memory_gib
 from fast_shared.outcome_eval import (
     DEFAULT_LOSSLESS_TOLERANCE,
     evaluate_promotion_gates,
@@ -157,6 +158,7 @@ def _outer_gpu_lock(
     *,
     min_free_mem_gib: float | None = None,
     use_queue: bool = False,
+    est_sec: float = 60.0,
 ) -> Iterator[SwapWindowInfo | None]:
     eff_lock = (
         lock_path
@@ -168,8 +170,80 @@ def _outer_gpu_lock(
         label="benchmark_hardest",
         min_free_mem_gib=min_free_mem_gib,
         use_queue=bool(use_queue),
+        est_sec=float(est_sec),
     ) as info:
         yield info
+
+
+def _collect_env_telemetry_no_mlx(
+    public_python: str | Path | None = None,
+) -> dict[str, Any]:
+    """Build lightweight host environment metadata without importing MLX."""
+    from bench_lib.showcase import probe_host_metadata_no_mlx
+
+    meta = probe_host_metadata_no_mlx(public_python=public_python)
+    mem_gb = float(meta.get("mem_gb") or host_phys_memory_gib(default=0.0))
+    hw_model: str | None = None
+    if platform.system() == "Darwin":
+        try:
+            hw_model = (
+                subprocess.check_output(
+                    ["sysctl", "-n", "hw.model"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                ).strip()
+                or None
+            )
+        except Exception:
+            hw_model = None
+    return {
+        "hw_model": hw_model,
+        "brand": meta.get("chip"),
+        "chip": meta.get("chip"),
+        "mem_gb": round(mem_gb, 2),
+        "macos_version": meta.get("macos_ver"),
+        "mlx_version": meta.get("mlx_ver"),
+        "backend_pkg_ver": meta.get("backend_pkg_ver"),
+        "omlx_patched": bool(meta.get("omlx_patched", False)),
+        "system": meta.get("system"),
+        "machine": meta.get("machine"),
+        "python_version": meta.get("python_ver", platform.python_version()),
+    }
+
+
+def _normalize_optional_path(raw: str | Path | None) -> str | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    return s or None
+
+
+def _raw_profile_from_args(args: argparse.Namespace) -> str:
+    if getattr(args, "dev_loop", False):
+        return "dev-loop"
+    if getattr(args, "showcase", False):
+        return "showcase"
+    if getattr(args, "text_2m", False):
+        return "text-2m"
+    if getattr(args, "medium_2m", False):
+        return "medium-2m"
+    if getattr(args, "long_context", False):
+        return "long-context"
+    if getattr(args, "long_context_fast", False):
+        return "long-context-fast"
+    if getattr(args, "ocr_hard_fast", False):
+        return "ocr-hard-fast"
+    if getattr(args, "ocr_hard_full", False):
+        return "ocr-hard-full"
+    if getattr(args, "gov_ocr", False):
+        return "gov-ocr"
+    if getattr(args, "gov_ocr_fast", False):
+        return "gov-ocr-fast"
+    if getattr(args, "qwen4_hard", False):
+        return "qwen4-hard"
+    if getattr(args, "qwen4_fast", False):
+        return "qwen4-fast"
+    return str(args.profile)
 
 
 _SHOWCASE_WORKLOAD_ALIASES: dict[str, str] = {
@@ -356,32 +430,7 @@ def _resolve_plan(
     host_mem_gb: float,
 ) -> dict[str, Any]:
     """Build deterministic execution plan for the selected profile and flags."""
-    if getattr(args, "dev_loop", False):
-        raw_profile = "dev-loop"
-    elif getattr(args, "showcase", False):
-        raw_profile = "showcase"
-    elif getattr(args, "text_2m", False):
-        raw_profile = "text-2m"
-    elif getattr(args, "medium_2m", False):
-        raw_profile = "medium-2m"
-    elif getattr(args, "long_context", False):
-        raw_profile = "long-context"
-    elif getattr(args, "long_context_fast", False):
-        raw_profile = "long-context-fast"
-    elif getattr(args, "ocr_hard_fast", False):
-        raw_profile = "ocr-hard-fast"
-    elif getattr(args, "ocr_hard_full", False):
-        raw_profile = "ocr-hard-full"
-    elif getattr(args, "gov_ocr", False):
-        raw_profile = "gov-ocr"
-    elif getattr(args, "gov_ocr_fast", False):
-        raw_profile = "gov-ocr-fast"
-    elif getattr(args, "qwen4_hard", False):
-        raw_profile = "qwen4-hard"
-    elif getattr(args, "qwen4_fast", False):
-        raw_profile = "qwen4-fast"
-    else:
-        raw_profile = str(args.profile)
+    raw_profile = _raw_profile_from_args(args)
 
     if raw_profile in ("text-2m", "medium-2m", "long-context", "long-context-fast", "ocr-hard-fast", "ocr-hard-full", "gov-ocr", "gov-ocr-fast"):
         manifest_profile = raw_profile
@@ -408,6 +457,8 @@ def _resolve_plan(
         dev_pkgs = _parse_packages(args.packages) if args.packages else ["fast-gemma4"]
         if args.skip_heavy:
             dev_pkgs = [p for p in dev_pkgs if p not in HEAVY_PACKAGES]
+            if not dev_pkgs:
+                raise ValueError("No dev-loop packages remain after applying --skip-heavy")
         raw_layers = getattr(args, "dev_layers", None)
         dev_layers = list(_parse_csv_layers(raw_layers)) if raw_layers else ["A", "B", "C"]
         kl_track = str(getattr(args, "kl_track", "auto") or "auto")
@@ -453,10 +504,31 @@ def _resolve_plan(
         if args.packages:
             raw_toks = [t.strip() for t in str(args.packages).split(",") if t.strip()]
             showcase_pkgs: list[str] | None = (
-                None if (not raw_toks or "all" in raw_toks) else list(dict.fromkeys(raw_toks))
+                None
+                if (not raw_toks or any(t.lower() == "all" for t in raw_toks))
+                else list(dict.fromkeys(raw_toks))
             )
         else:
             showcase_pkgs = None
+        if args.skip_heavy:
+            if showcase_pkgs is not None:
+                showcase_pkgs = [p for p in showcase_pkgs if p not in HEAVY_PACKAGES]
+                if not showcase_pkgs:
+                    raise ValueError("No showcase packages remain after applying --skip-heavy")
+            else:
+                from bench_lib.showcase import (
+                    BULK_INDEXING_PAIRS,
+                    CAPACITY_CLIFF_PAIRS,
+                    ETL_LLM_PAIRS,
+                )
+
+                showcase_pkgs = list(
+                    dict.fromkeys(
+                        fp
+                        for fp, _sp in (*BULK_INDEXING_PAIRS, *ETL_LLM_PAIRS, *CAPACITY_CLIFF_PAIRS)
+                        if fp not in HEAVY_PACKAGES
+                    )
+                )
         stock_mlx_only_sc = bool(getattr(args, "stock_mlx_only", False))
         needs_gpu_sc = any(w != "cpu_hybrid_100k" for w in showcase_workloads)
         return {
@@ -487,7 +559,7 @@ def _resolve_plan(
             "dataset_item_counts": ds_counts,
             "workloads": showcase_workloads,
             "showcase_packages": showcase_pkgs,
-            "svg_out": str(args.svg_out) if getattr(args, "svg_out", None) else None,
+            "svg_out": _normalize_optional_path(getattr(args, "svg_out", None)),
             "needs_gpu": needs_gpu_sc,
         }
 
@@ -1120,6 +1192,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lock-path", default=None)
     p.add_argument("--min-free-mem-gib", type=float, default=None)
     p.add_argument("--dry-run", action="store_true", help="Print selected plan, pinned item counts, and quiescence status (0 GPU)")
+    p.add_argument("--smoke", action="store_true", help="Use reduced smoke sizes for --showcase fast verification")
     p.add_argument("--json-out", default=None)
     p.add_argument("--markdown-out", default=None)
     p.add_argument("--refresh-stock-baseline", action="store_true", help="Bypass cached stock MLX baselines and force fresh evaluation")
@@ -1202,16 +1275,35 @@ def main(argv: Sequence[str] | None = None) -> int:
             "stock_mlx_comparisons": stock_comps,
         }
         print(json.dumps(out, indent=2))
-        if args.markdown_out:
+        md_cmp_out = _normalize_optional_path(args.markdown_out)
+        if md_cmp_out is not None:
             md_payload = {**cand_doc, "comparisons": comps, "stock_mlx_comparisons": stock_comps}
-            Path(args.markdown_out).write_text(render_scorecard_markdown(md_payload), encoding="utf-8")
+            md_p = Path(md_cmp_out).expanduser()
+            md_p.parent.mkdir(parents=True, exist_ok=True)
+            md_p.write_text(render_scorecard_markdown(md_payload), encoding="utf-8")
         has_fail = any(c.get("verdict") == "FAIL" for c in comps)
         return 0 if (args.advisory_gates or not has_fail) else 1
 
+    eff_public_python = args.public_python or os.environ.get("FAST_SILICON_PUBLIC_PYTHON") or None
+    json_out = _normalize_optional_path(args.json_out)
+    markdown_out = _normalize_optional_path(args.markdown_out)
+    svg_out = _normalize_optional_path(getattr(args, "svg_out", None))
+    use_queue = bool(getattr(args, "use_gpu_queue", False))
+
     manifest, manifest_path = load_hardest_manifest(args.gauntlet_manifest)
     _, lock_sha = load_lockfile(args.lockfile)
-    env_meta = collect_env_telemetry()
-    host_mem = float(env_meta.get("mem_gb") or 0.0)
+    raw_profile = _raw_profile_from_args(args)
+    mlx_free_mode = raw_profile in ("dev-loop", "showcase") or bool(getattr(args, "only_cpu", False))
+    env_meta: dict[str, Any] = {}
+    if mlx_free_mode:
+        host_mem = float(host_phys_memory_gib(default=0.0))
+        if args.dry_run or bool(getattr(args, "only_cpu", False)):
+            env_meta = _collect_env_telemetry_no_mlx(public_python=eff_public_python)
+            if host_mem <= 0.0:
+                host_mem = float(env_meta.get("mem_gb") or 0.0)
+    else:
+        env_meta = collect_env_telemetry()
+        host_mem = float(env_meta.get("mem_gb") or 0.0)
     quiescence = check_system_quiescence()
     plan = _resolve_plan(args, manifest, host_mem)
 
@@ -1236,19 +1328,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("Aborting: re-run when quiet, pass --only-cpu, or pass --allow-contended.", file=sys.stderr)
         return 2
 
-    eff_public_python = args.public_python or os.environ.get("FAST_SILICON_PUBLIC_PYTHON") or None
-    use_queue = bool(getattr(args, "use_gpu_queue", False))
     eff_host_mem = host_mem if host_mem > 0 else None
 
     if plan["profile"] == "dev-loop":
         import bench_lib.dev_loop as _dev_loop
 
+        has_heavy_dev = any(
+            p in HEAVY_PACKAGES or p in _dev_loop.DEV_LOOP_LARGE_MODEL_PACKAGES
+            for p in plan["fast_packages"]
+        )
+        dev_est_sec = 120.0 if has_heavy_dev else 60.0
+        dev_lock_info: SwapWindowInfo | None = None
         try:
             with _outer_gpu_lock(
                 args.lock_path,
                 min_free_mem_gib=args.min_free_mem_gib,
                 use_queue=use_queue,
-            ):
+                est_sec=dev_est_sec,
+            ) as dev_lock_info:
                 receipt = _dev_loop.run_dev_loop(
                     packages=plan["fast_packages"],
                     layers=plan["dev_layers"],
@@ -1261,20 +1358,37 @@ def main(argv: Sequence[str] | None = None) -> int:
                     use_queue=use_queue,
                     dry_run=False,
                     advisory_gates=bool(args.advisory_gates),
-                    output=args.json_out,
-                    markdown_out=args.markdown_out,
+                    output=None,
+                    markdown_out=None,
                 )
         except InsufficientUmaHeadroomError as exc:
             print(f"UMA HEADROOM GUARD FAILED: {exc}", file=sys.stderr)
             return 2
 
+        if dev_lock_info is not None:
+            if isinstance(dev_lock_info, Mapping):
+                lock_swap_dict = dict(dev_lock_info)
+                outer_swap = round(float(lock_swap_dict.get("swap_delta_mib") or 0.0), 2)
+            else:
+                outer_swap = round(float(getattr(dev_lock_info, "swap_delta_mib", 0.0) or 0.0), 2)
+                lock_swap_dict = {"swap_delta_mib": outer_swap}
+            receipt["lock_swap_window"] = lock_swap_dict
+            if outer_swap > 0.0:
+                for pkg_rec in receipt.get("packages") or ():
+                    if not isinstance(pkg_rec, dict):
+                        continue
+                    pkg_swap = round(float(pkg_rec.get("swap_delta_mib") or 0.0), 2)
+                    merged_swap = round(max(pkg_swap, outer_swap), 2)
+                    pkg_rec["swap_delta_mib"] = merged_swap
+                    pkg_rec["swap_ok"] = merged_swap <= 0.0
+
         md = _dev_loop.render_dev_loop_markdown(receipt)
-        if args.json_out and not Path(args.json_out).expanduser().is_file():
-            out_p = Path(args.json_out).expanduser()
+        if json_out is not None:
+            out_p = Path(json_out).expanduser()
             out_p.parent.mkdir(parents=True, exist_ok=True)
             out_p.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-        if args.markdown_out and not Path(args.markdown_out).expanduser().is_file():
-            md_p = Path(args.markdown_out).expanduser()
+        if markdown_out is not None:
+            md_p = Path(markdown_out).expanduser()
             md_p.parent.mkdir(parents=True, exist_ok=True)
             md_p.write_text(md, encoding="utf-8")
         print(md)
@@ -1285,21 +1399,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     if plan["profile"] == "showcase":
         import bench_lib.showcase as _showcase
 
+        sc_lock_info: SwapWindowInfo | None = None
         lock_ctx = (
             _outer_gpu_lock(
                 args.lock_path,
                 min_free_mem_gib=args.min_free_mem_gib,
                 use_queue=use_queue,
+                est_sec=600.0,
             )
             if plan.get("needs_gpu", True)
             else _null_ctx()
         )
         try:
-            with lock_ctx:
+            with lock_ctx as sc_lock_info:
                 report = _showcase.run_showcase(
                     workloads=plan["workloads"],
                     packages=plan["showcase_packages"],
                     dry_run=False,
+                    smoke=bool(getattr(args, "smoke", False)),
                     stock_mlx_only=bool(plan.get("stock_mlx_only", False)),
                     refresh_stock_baseline=bool(plan.get("refresh_stock_baseline", False)),
                     cache_dir=args.cache_dir,
@@ -1315,17 +1432,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"UMA HEADROOM GUARD FAILED: {exc}", file=sys.stderr)
             return 2
 
+        if report.get("swap_window") is None and sc_lock_info is not None:
+            if isinstance(sc_lock_info, Mapping):
+                report["swap_window"] = dict(sc_lock_info)
+            else:
+                report["swap_window"] = {
+                    "swap_delta_mib": round(
+                        float(getattr(sc_lock_info, "swap_delta_mib", 0.0) or 0.0), 2
+                    )
+                }
+
         md = _showcase.render_showcase_markdown(report)
-        if args.json_out:
-            out_p = Path(args.json_out).expanduser()
+        if json_out is not None:
+            out_p = Path(json_out).expanduser()
             out_p.parent.mkdir(parents=True, exist_ok=True)
             out_p.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        if args.markdown_out:
-            md_p = Path(args.markdown_out).expanduser()
+        if markdown_out is not None:
+            md_p = Path(markdown_out).expanduser()
             md_p.parent.mkdir(parents=True, exist_ok=True)
             md_p.write_text(md if md.endswith("\n") else (md + "\n"), encoding="utf-8")
-        if args.svg_out:
-            svg_p = Path(args.svg_out).expanduser()
+        if svg_out is not None:
+            svg_p = Path(svg_out).expanduser()
             svg_p.parent.mkdir(parents=True, exist_ok=True)
             svg_p.write_text(_showcase.render_showcase_pareto_svg(report), encoding="utf-8")
         print(md)
@@ -1610,12 +1737,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     md = render_scorecard_markdown(payload)
-    if args.json_out:
-        out_p = Path(args.json_out)
+    if json_out is not None:
+        out_p = Path(json_out).expanduser()
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    if args.markdown_out:
-        md_p = Path(args.markdown_out)
+    if markdown_out is not None:
+        md_p = Path(markdown_out).expanduser()
         md_p.parent.mkdir(parents=True, exist_ok=True)
         md_p.write_text(md, encoding="utf-8")
 
