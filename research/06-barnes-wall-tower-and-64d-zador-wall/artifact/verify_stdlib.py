@@ -8,7 +8,7 @@ Unified Zero-Dependency, Zero-Float Pure-Stdlib Verifier for Paper #6:
 Run with site-packages disabled and bytecode off:
   python3 -S -B research/06-barnes-wall-tower-and-64d-zador-wall/artifact/verify_stdlib.py
 
-Executes 6 modular zero-float pure-stdlib verifiers in isolated `python3 -S -B`
+Executes 7 modular zero-float pure-stdlib verifiers in isolated `python3 -S -B`
 subprocesses, AST-audits each module for zero floating-point literals or float()
 calls, and records a consolidated receipt in receipts/verify_stdlib_receipt.json.
 """
@@ -30,6 +30,7 @@ MODULES = [
     ("64d_delta6_schur_rigidity", "verify_64d_delta6_stdlib.py"),
     ("bw64_modular_theta_series", "track1_theta_check.py"),
     ("64d_nondiag_and_ne64_modular", "verify_fmp4_stdlib.py"),
+    ("wave2d_ne64_exact_z_and_clifford", "verify_wave2d_stdlib.py"),
 ]
 
 
