@@ -340,6 +340,12 @@ def add_index_arguments(
         default="l5_r4",
         help=".vpack v3 codec (default: l5_r4)",
     )
+    parser.add_argument(
+        "--l5-compand-mode",
+        choices=("none", "dg_55_75", "dg_65_75"),
+        default="none",
+        help="Optional l5_r4 dual-grid companding profile (default: none; dg_55_75 or dg_65_75)",
+    )
     parser.add_argument("--text-col", default=None, help="Text field/column name")
     parser.add_argument("--id-col", default=None, help="Document ID field/column name")
     parser.add_argument("--title-col", default=None, help="Document title field/column name")
@@ -386,6 +392,12 @@ def add_search_arguments(
         choices=("tmm_cc", "rrf"),
         default="tmm_cc",
         help="Hybrid fusion algorithm (default: tmm_cc; or rrf)",
+    )
+    parser.add_argument(
+        "--reranker",
+        choices=("none", "genrm", "genrm_choice"),
+        default="none",
+        help="Optional Stage-2 neural reranker for dense_rerank/hybrid_rerank (default: none)",
     )
     parser.add_argument(
         "--rerank-margin-threshold",
@@ -438,13 +450,20 @@ def run_index_command(args: argparse.Namespace, make_engine: Callable[[argparse.
                 "elapsed_s": round(time.perf_counter() - t0, 3),
             }
         else:
+            l5_cm = str(getattr(args, "l5_compand_mode", "none") or "none")
+            if l5_cm != "none" and args.codec != "l5_r4":
+                raise ValueError(
+                    f"--l5-compand-mode {l5_cm!r} is only valid with --codec l5_r4, got --codec {args.codec!r}"
+                )
             kw_vp: dict[str, Any] = {
                 "codec": args.codec,
                 "doc_ids": doc_ids,
                 "use_metal": False if args.no_metal else None,
-                "fallback_to_e8": bool(args.no_metal and args.codec == "l5_r4"),
+                "fallback_to_e8": bool(args.no_metal and args.codec == "l5_r4" and l5_cm == "none"),
                 "encode_mode": args.mode,
             }
+            if accepts_kwarg(eng.build_compressed_index, "l5_compand_mode"):
+                kw_vp["l5_compand_mode"] = l5_cm
             if titles is not None:
                 if accepts_kwarg(eng.build_compressed_index, "titles"):
                     kw_vp["titles"] = titles
@@ -461,6 +480,7 @@ def run_index_command(args: argparse.Namespace, make_engine: Callable[[argparse.
             meta_out = {
                 "format": "vpack",
                 "codec": str(getattr(idx, "codec", args.codec)),
+                "l5_compand_mode": str(getattr(idx, "l5_compand_mode", "none")),
                 "output": str(out_path),
                 "digest": digest,
                 "num_docs": len(texts),
@@ -491,9 +511,14 @@ def run_index_command(args: argparse.Namespace, make_engine: Callable[[argparse.
     return 0
 
 
-def run_search_command(args: argparse.Namespace, make_engine: Callable[[argparse.Namespace], Any]) -> int:
+def run_search_command(
+    args: argparse.Namespace,
+    make_engine: Callable[[argparse.Namespace], Any],
+    *,
+    reranker: Any | None = None,
+) -> int:
     from pathlib import Path
-    from .hybrid_retrieval import BM25Index, HybridRetrievalPipeline
+    from .hybrid_retrieval import BM25Index, GenRMRerankFusion, HybridRetrievalPipeline
     from .retrieval_index import open_compressed_index, open_ivf_index
 
     queries = list(args.queries)
@@ -502,6 +527,15 @@ def run_search_command(args: argparse.Namespace, make_engine: Callable[[argparse
     if not queries:
         print("No query provided. Pass query arguments or --stdin.", file=sys.stderr)
         return 2
+
+    reranker_opt = str(getattr(args, "reranker", "none") or "none")
+    needs_reranker = args.retrieval_mode in ("dense_rerank", "hybrid_rerank")
+    if needs_reranker and reranker is None and reranker_opt == "none":
+        raise ValueError(
+            f"--retrieval-mode {args.retrieval_mode} requires a Stage-2 reranker. "
+            "Pass --reranker genrm or --reranker genrm_choice, or use "
+            "--retrieval-mode dense / --retrieval-mode hybrid without a reranker."
+        )
 
     idx_path = Path(args.index).expanduser().resolve()
     is_ivf = idx_path.is_dir() and (idx_path / "manifest.json").is_file()
@@ -525,39 +559,62 @@ def run_search_command(args: argparse.Namespace, make_engine: Callable[[argparse
                 doc_texts = sc_data.get("doc_texts")
                 doc_titles = sc_data.get("doc_titles")
 
-            if args.retrieval_mode in ("hybrid", "bm25", "hybrid_rerank"):
+            if args.retrieval_mode in ("hybrid", "bm25", "dense_rerank", "hybrid_rerank"):
                 if not doc_texts:
                     raise ValueError(
                         f"--retrieval-mode {args.retrieval_mode} requires corpus texts via --docs-sidecar or {sidecar_cand}"
                     )
+                dense_target = idx_handle if is_ivf else idx_handle.index
+                q_vs: str | None = None
                 if args.retrieval_mode == "bm25":
                     q_vecs = None
                 else:
                     idx_dim = int(idx_handle.dim if is_ivf else idx_handle.index.dim)
-                    idx_vs = getattr(idx_handle, "vector_space", None)
+                    idx_vs = (
+                        getattr(idx_handle, "vector_space", None)
+                        or getattr(dense_target, "vector_space", None)
+                    )
                     q_kw: dict[str, Any] = {"is_query": True, "add_query_prefix": True, "mode": args.mode}
                     if accepts_kwarg(eng.encode_texts, "dimensions"):
                         q_kw["dimensions"] = idx_dim
-                    if idx_vs and accepts_kwarg(eng.encode_texts, "vector_space"):
-                        q_kw["vector_space"] = idx_vs
+                    if accepts_kwarg(eng.encode_texts, "vector_space"):
+                        if idx_vs:
+                            q_kw["vector_space"] = idx_vs
+                            q_vs = str(idx_vs)
+                        else:
+                            q_kw["vector_space"] = "mrl"
                     q_vecs = eng.encode_texts(queries, **q_kw)
-                dense_target = idx_handle if is_ivf else idx_handle.index
+
+                eff_reranker_factory: Callable[[], Any] | None = None
+                eff_genrm_mode = "choice" if reranker_opt == "genrm_choice" else "pointwise"
+                if reranker is None and reranker_opt in ("genrm", "genrm_choice"):
+                    eff_reranker_factory = lambda: GenRMRerankFusion(genrm_mode=eff_genrm_mode)  # noqa: E731
+
                 pipe = HybridRetrievalPipeline(
                     dense_index=dense_target,
                     bm25_index=BM25Index(doc_texts),
                     doc_texts=doc_texts,
                     doc_ids=doc_ids,
                     doc_titles=doc_titles,
+                    reranker=reranker,
+                    reranker_factory=eff_reranker_factory,
                     fusion_mode=args.fusion_mode,
                     rerank_margin_threshold=args.rerank_margin_threshold,
+                    genrm_mode=eff_genrm_mode,
+                    query_vector_space=q_vs,
+                    dense_use_metal=False if args.no_metal else None,
                 )
-                hit_lists = pipe.search_detailed(
-                    queries,
-                    q_vecs,
-                    k=args.top_k,
-                    mode=args.retrieval_mode,
-                    fusion_mode=args.fusion_mode,
-                )
+                try:
+                    hit_lists = pipe.search_detailed(
+                        queries,
+                        q_vecs,
+                        k=args.top_k,
+                        mode=args.retrieval_mode,
+                        fusion_mode=args.fusion_mode,
+                        query_vector_space=q_vs,
+                    )
+                finally:
+                    pipe.close()
                 for q_str, hits in zip(queries, hit_lists):
                     results_out.append(
                         {

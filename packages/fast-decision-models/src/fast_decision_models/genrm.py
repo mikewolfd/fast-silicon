@@ -1706,17 +1706,52 @@ class GenRMScorer:
             verdict_suffix=list_suffix,
         )
 
+        filtered_probs_batch: list[list[float]] = []
+        active_indices_batch: list[list[int]] = []
         top_pairs: list[tuple[int, int, float]] = []
         ambig_indices: list[int] = []
         ambig_pairs: list[tuple[str, str, str]] = []
+        filter_fn = None
+        if verify_constraints:
+            from .constraints import filter_or_rank_candidates
+
+            filter_fn = filter_or_rank_candidates
+
         for idx, row in enumerate(probs_batch):
-            arr = np.asarray(row, dtype=np.float64)
-            order = np.argsort(-arr, kind="mergesort")
-            i1, i2 = int(order[0]), int(order[1])
-            margin = float(arr[i1] - arr[i2])
+            cur_probs = [float(p) for p in row]
+            active_indices = list(range(k))
+            p_txt, cands = norm_items[idx]
+            if filter_fn is not None:
+                c_rank = filter_fn(p_txt, cands, base_scores=cur_probs, penalty=10.0)
+                if not c_rank["passthrough"] and c_rank["passing_indices"]:
+                    passing_list = [int(j) for j in c_rank["passing_indices"]]
+                    passing_set = set(passing_list)
+                    masked = [
+                        (p if (j in passing_set and math.isfinite(p) and p > 0.0) else 0.0)
+                        for j, p in enumerate(cur_probs)
+                    ]
+                    total_pass = sum(masked)
+                    if total_pass > 0.0:
+                        cur_probs = [p / total_pass for p in masked]
+                    else:
+                        uniform_p = 1.0 / float(len(passing_set))
+                        cur_probs = [uniform_p if j in passing_set else 0.0 for j in range(k)]
+                    active_indices = passing_list
+
+            filtered_probs_batch.append(cur_probs)
+            active_indices_batch.append(active_indices)
+
+            if len(active_indices) == 1:
+                only_idx = active_indices[0]
+                other_idx = 0 if only_idx != 0 else 1
+                top_pairs.append((only_idx, other_idx, 1.0))
+                continue
+
+            active_sorted = sorted(active_indices, key=lambda j: (-cur_probs[j], j))
+            i1, i2 = int(active_sorted[0]), int(active_sorted[1])
+            margin = float(cur_probs[i1] - cur_probs[i2])
             top_pairs.append((i1, i2, margin))
             if pairwise_margin_tau is not None and margin < float(pairwise_margin_tau):
-                p_txt, cands = norm_items[idx]
                 ambig_indices.append(idx)
                 ambig_pairs.append((p_txt, cands[i1], cands[i2]))
 
@@ -1731,9 +1766,10 @@ class GenRMScorer:
             refined_map = dict(zip(ambig_indices, pw_results))
 
         results: list[GenRMBestOfKResult] = []
-        for idx, row in enumerate(probs_batch):
+        for idx, cur_probs_init in enumerate(filtered_probs_batch):
             i1, i2, margin = top_pairs[idx]
-            cur_probs = list(row)
+            active_indices = active_indices_batch[idx]
+            cur_probs = list(cur_probs_init)
             pw_res = refined_map.get(idx)
             pw_pair: tuple[float, float] | None = None
             pw_disagree: float | None = None
@@ -1743,20 +1779,28 @@ class GenRMScorer:
                 mass = max(1e-6, cur_probs[i1] + cur_probs[i2])
                 cur_probs[i1] = mass * pw_res.p_a
                 cur_probs[i2] = mass * pw_res.p_b
-                cur_probs = _normalize_choice_probs(cur_probs, k)
-            if verify_constraints:
-                from .constraints import filter_or_rank_candidates
-
-                p_txt_i, cands_i = norm_items[idx]
-                c_rank = filter_or_rank_candidates(p_txt_i, cands_i, base_scores=cur_probs, penalty=10.0)
-                if not c_rank["passthrough"] and c_rank["passing_indices"]:
-                    passing_set = set(c_rank["passing_indices"])
-                    cur_probs = [p if j in passing_set else 0.0 for j, p in enumerate(cur_probs)]
+                if len(active_indices) < k:
+                    active_set = set(active_indices)
+                    masked_pw = [
+                        (float(p) if (j in active_set and math.isfinite(float(p)) and float(p) > 0.0) else 0.0)
+                        for j, p in enumerate(cur_probs)
+                    ]
+                    total_pw = sum(masked_pw)
+                    if total_pw > 0.0:
+                        cur_probs = [p / total_pw for p in masked_pw]
+                    else:
+                        uniform_p = 1.0 / float(len(active_set))
+                        cur_probs = [uniform_p if j in active_set else 0.0 for j in range(k)]
+                else:
                     cur_probs = _normalize_choice_probs(cur_probs, k)
-            arr = np.asarray(cur_probs, dtype=np.float64)
-            final_order = np.argsort(-arr, kind="mergesort")
-            best_idx = int(final_order[0])
-            decision_margin = float(arr[final_order[0]] - arr[final_order[1]])
+            if len(active_indices) == 1:
+                best_idx = active_indices[0]
+                decision_margin = 1.0
+            else:
+                arr = np.asarray(cur_probs, dtype=np.float64)
+                final_order = np.argsort(-arr, kind="mergesort")
+                best_idx = int(final_order[0])
+                decision_margin = float(arr[final_order[0]] - arr[final_order[1]])
             abstain, abstain_reason = _compute_abstention(
                 decision_margin,
                 pw_disagree,

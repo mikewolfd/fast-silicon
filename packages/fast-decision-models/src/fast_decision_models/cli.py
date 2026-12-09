@@ -801,6 +801,18 @@ def _cmd_route_fewshot(args: argparse.Namespace) -> int:
         enable_hygiene=has_texts,
     )
     router.fit(vecs, labels)
+    if getattr(args, "dev_file", None) is not None:
+        dev_rows = _load_json_or_jsonl(args.dev_file)
+        dev_labels = [str(r["label"]) for r in dev_rows]
+        dev_vecs = np.asarray([r["vector"] for r in dev_rows], dtype=np.float32)
+        dev_texts = [str(r.get("text", "")) if isinstance(r, Mapping) else "" for r in dev_rows]
+        has_dev_texts = any(bool(t) for t in dev_texts)
+        router.calibrate(
+            dev_vecs,
+            dev_labels,
+            dev_texts=dev_texts if has_dev_texts else None,
+            croq_alpha=float(args.alpha),
+        )
     decisions = router.predict_croq(q_vecs, texts=q_texts if has_texts else None)
     payload = [
         {
@@ -808,7 +820,7 @@ def _cmd_route_fewshot(args: argparse.Namespace) -> int:
             "status": d.status,
             "label": d.predicted_label,
             "top1_label": d.top1_label,
-            "is_oos": d.status != "in_scope",
+            "is_oos": d.status != "ok",
             "conformal_set": list(d.conformal_set),
             "top1_prob": float(d.top1_prob),
             "max_cosine": float(d.max_cosine),
@@ -1045,6 +1057,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     fsr = sub.add_parser("route-fewshot", help="Few-shot prototype routing + multi-signal OOS gating + CROQ schema routing")
     fsr.add_argument("--train-file", type=Path, required=True, help="JSON file with labeled support embeddings {label, vector}")
+    fsr.add_argument("--dev-file", type=Path, default=None, help="Optional JSON/JSONL dev file ({label, vector, text?}) for temperature, OOS, and CROQ calibration")
     fsr.add_argument("--query-file", type=Path, required=True, help="JSON file with query embeddings (list of vectors or {id, vector, text})")
     fsr.add_argument("--alpha", type=float, default=0.10, help="CROQ conformal miscoverage level (default: 0.10)")
     fsr.set_defaults(func=_cmd_route_fewshot)

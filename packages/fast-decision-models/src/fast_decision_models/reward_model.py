@@ -381,25 +381,58 @@ class RewardModelScorer:
                 else:
                     scored_pairs = [self._score_one(prompt, candidate) for candidate in candidates]
                 scores, lengths = zip(*scored_pairs, strict=True)
-                eff_scores = tuple(float(s) for s in scores)
+                raw_scores = tuple(float(s) for s in scores)
+                passing_indices: tuple[int, ...] | None = None
                 if verify_constraints:
                     from .constraints import filter_or_rank_candidates
 
-                    c_rank = filter_or_rank_candidates(prompt, candidates, base_scores=eff_scores)
+                    c_rank = filter_or_rank_candidates(prompt, candidates, base_scores=raw_scores)
                     if not c_rank["passthrough"] and c_rank["passing_indices"]:
-                        eff_scores = tuple(float(s) for s in c_rank["adjusted_scores"])
+                        passing_indices = tuple(int(i) for i in c_rank["passing_indices"])
                 observed = dict(self._fingerprint or {})
-                decision = self.profile.decide_pick(eff_scores, fingerprint=observed, behaviour_digest=behaviour_digest)
-                first, second, *_ = sorted(range(len(eff_scores)), key=eff_scores.__getitem__, reverse=True)
-                probs = tuple(softmax_vec(eff_scores, 1.0))
+                if passing_indices is not None:
+                    sub_scores = tuple(raw_scores[i] for i in passing_indices)
+                    decision = self.profile.decide_pick(
+                        sub_scores, fingerprint=observed, behaviour_digest=behaviour_digest
+                    )
+                    verdict = (
+                        passing_indices[decision.verdict]
+                        if isinstance(decision.verdict, int)
+                        else decision.verdict
+                    )
+                    ranked_pass = sorted(passing_indices, key=raw_scores.__getitem__, reverse=True)
+                    first = ranked_pass[0]
+                    if len(ranked_pass) == 1:
+                        probs = tuple(1.0 if i == first else 0.0 for i in range(len(raw_scores)))
+                        margin_top1_top2 = 1.0
+                        best_other = max(raw_scores[j] for j in range(len(raw_scores)) if j != first)
+                        decision_margin = max(0.0, raw_scores[first] - best_other)
+                    else:
+                        second = ranked_pass[1]
+                        sub_probs = softmax_vec(sub_scores, 1.0)
+                        probs_list = [0.0] * len(raw_scores)
+                        for orig_i, p_val in zip(passing_indices, sub_probs, strict=True):
+                            probs_list[orig_i] = float(p_val)
+                        probs = tuple(probs_list)
+                        margin_top1_top2 = probs[first] - probs[second]
+                        decision_margin = raw_scores[first] - raw_scores[second]
+                else:
+                    decision = self.profile.decide_pick(
+                        raw_scores, fingerprint=observed, behaviour_digest=behaviour_digest
+                    )
+                    verdict = decision.verdict
+                    first, second, *_ = sorted(range(len(raw_scores)), key=raw_scores.__getitem__, reverse=True)
+                    probs = tuple(softmax_vec(raw_scores, 1.0))
+                    margin_top1_top2 = probs[first] - probs[second]
+                    decision_margin = raw_scores[first] - raw_scores[second]
                 action = decision.refit_command
                 if (decision.reason not in (None, "noise_band", "confidence_margin", "tie") and not action
                         and self.profile._setup_evidence(observed, behaviour_digest)[0] is not None):
                     action = "Restore the recorded Skywork setup or supply a profile verified for this setup."
                 results.append(RewardModelResult(
-                    best_idx=first, probs=probs, margin_top1_top2=probs[first] - probs[second],
-                    decision_margin=eff_scores[first] - eff_scores[second], abstain=decision.verdict == "uncertain",
-                    abstain_reason=decision.reason, scores=eff_scores, verdict=decision.verdict,
+                    best_idx=first, probs=probs, margin_top1_top2=margin_top1_top2,
+                    decision_margin=decision_margin, abstain=decision.verdict == "uncertain",
+                    abstain_reason=decision.reason, scores=raw_scores, verdict=verdict,
                     token_counts=lengths, fingerprint=observed, setup_action=action,
                 ))
         return results

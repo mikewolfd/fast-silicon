@@ -342,7 +342,7 @@ def test_mrl_dimensions_and_cli_cpu(tmp_path: Path) -> None:
     assert v_qbatch.shape == (2, 128)
     assert np.allclose(np.linalg.norm(v_qbatch, axis=1), 1.0, atol=1e-6)
 
-    def _cpu_encode_corpus(token_lists, *, mode=None, dimensions=None):
+    def _cpu_encode_corpus(token_lists, *, mode=None, dimensions=None, **_kw):
         eff_dim = stub._resolve_dim(dimensions)
         if not token_lists:
             return np.empty((0, eff_dim), dtype=np.float32)
@@ -1240,6 +1240,10 @@ def test_document_title_formatting_and_parquet_header_col_cpu(tmp_path: Path) ->
         def _resolve_dim(self, dimensions: int | None) -> int:
             return int(dimensions or self.dim)
 
+        def _resolve_vector_space(self, vector_space: str = "auto", *, target_dim: int | None = None):
+            del vector_space, target_dim
+            return "mrl", None
+
         def encode_texts(self, texts, **_kw):
             self.seen_texts.extend(texts)
             return np.ones((len(texts), 768), dtype=np.float32)
@@ -1479,14 +1483,14 @@ def test_emb2_query_batch_routing_inline_ane_and_build_index_cpu() -> None:
     eq_calls: list[str] = []
     ec_calls: list[tuple[int, str, int | None]] = []
 
-    def _spy_eq(tok_ids, *, prefer_ane=True, dimensions=None, strict_ane=False):
+    def _spy_eq(tok_ids, *, prefer_ane=True, dimensions=None, strict_ane=False, **_kw):
         del prefer_ane, strict_ane
         eq_calls.append("eq")
         d = eng._resolve_dim(dimensions)
         v = np.ones((d,), dtype=np.float32)
         return v / np.linalg.norm(v)
 
-    def _spy_ec(tok_lists, *, mode=None, dimensions=None, allow_gpu_overflow=False):
+    def _spy_ec(tok_lists, *, mode=None, dimensions=None, allow_gpu_overflow=False, **_kw):
         del allow_gpu_overflow
         ec_calls.append((len(tok_lists), str(mode), dimensions))
         d = eng._resolve_dim(dimensions)
