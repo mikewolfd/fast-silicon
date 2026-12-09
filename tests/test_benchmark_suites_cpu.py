@@ -3791,10 +3791,25 @@ def test_calibration_analyze_c1_slice_cpu():
     assert rep2["untruncated_intersection"]["by_subset"]["Fact"]["skywork_acc"] == pytest.approx(1.0)
 
 
-def test_unified_gpu_validation_lock_wrappers_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unified_validation_lock_wrappers_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import fcntl
+    import os
     import fast_shared.bench as bench_mod
 
+    def _is_flock_held(path: Path) -> bool:
+        fd = os.open(str(path), os.O_RDWR)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                return False
+            except BlockingIOError:
+                return True
+        finally:
+            os.close(fd)
+
     shared_lock = tmp_path / "shared_gpu_validation.lock"
+    shared_real = os.path.realpath(str(shared_lock))
     monkeypatch.setattr(bench_mod, "DEFAULT_GPU_LOCK_PATH", str(shared_lock))
     monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
     monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
@@ -3805,10 +3820,14 @@ def test_unified_gpu_validation_lock_wrappers_cpu(tmp_path: Path, monkeypatch: p
     with q4_gate._serialized(tmp_path):
         assert shared_lock.exists()
         assert not (tmp_path / "qwen4-hardware.lock").exists()
+        assert _is_flock_held(shared_lock) is True
+        assert shared_real in os.environ.get("FAST_SILICON_GPU_LOCK_PATH", "").split(os.pathsep)
         assert os.environ.get("M4_GPU_LOCK_HELD") == "1"
         assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
         with q4_gate._serialized(tmp_path):
+            assert _is_flock_held(shared_lock) is True
             assert os.environ.get("M4_GPU_LOCK_HELD") == "1"
+    assert _is_flock_held(shared_lock) is False
     assert "M4_GPU_LOCK_HELD" not in os.environ
     assert "FAST_SILICON_GPU_LOCK_HELD" not in os.environ
     assert "FAST_SILICON_GPU_LOCK_PATH" not in os.environ
@@ -3834,10 +3853,14 @@ def test_unified_gpu_validation_lock_wrappers_cpu(tmp_path: Path, monkeypatch: p
         monkeypatch.setattr(mod, "_LOCK_PATH", str(shared_lock))
         lock_fn = getattr(mod, attr)
         with lock_fn():
+            assert _is_flock_held(shared_lock) is True
+            assert shared_real in os.environ.get("FAST_SILICON_GPU_LOCK_PATH", "").split(os.pathsep)
             assert os.environ.get("M4_GPU_LOCK_HELD") == "1"
             assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
             with lock_fn():
+                assert _is_flock_held(shared_lock) is True
                 assert os.environ.get("M4_GPU_LOCK_HELD") == "1"
+        assert _is_flock_held(shared_lock) is False
         assert "M4_GPU_LOCK_HELD" not in os.environ
         assert "FAST_SILICON_GPU_LOCK_HELD" not in os.environ
         assert "FAST_SILICON_GPU_LOCK_PATH" not in os.environ

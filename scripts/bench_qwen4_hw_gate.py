@@ -458,6 +458,9 @@ def evaluate_gate(receipt):
 @contextmanager
 def _serialized(directory=None):
     del directory
+    shared = str(ROOT / "packages" / "fast-shared" / "src")
+    if shared not in sys.path:
+        sys.path.insert(0, shared)
     from fast_shared.bench import gpu_validation_lock
 
     with gpu_validation_lock(label="qwen4_hw_gate"):
