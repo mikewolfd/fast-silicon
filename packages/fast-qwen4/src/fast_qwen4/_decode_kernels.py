@@ -6,6 +6,10 @@ import struct
 import mlx.core as mx
 import mlx.nn as nn
 
+from fast_shared.moe_router_metal import (
+    moe_gate_logits_fp32 as _shared_moe_gate_logits_fp32,
+)
+
 
 _SIGMOID = r"""
 inline float sigmoid_abs(float x, bool round_exp) {
@@ -131,50 +135,6 @@ _MOE_WRITE_ONLY_T_FP32 = r"""
             uint j = tid * 4 + i;
             bfloat product = bfloat(float(bv[i]) * float(gt));
             written[base + j] = bfloat(float(hyper[base + j]) + float(product));
-        }
-    }
-"""
-
-_MOE_GATE_LOGITS_FP32 = r"""
-    constexpr uint BM = 8u;
-    uint tid = thread_position_in_threadgroup.x;
-    uint sg = simdgroup_index_in_threadgroup;
-    uint lane = thread_index_in_simdgroup;
-    uint tg_x = threadgroup_position_in_grid.x;
-    uint tg_y = threadgroup_position_in_grid.y;
-    uint M = uint(x_shape[0]);
-    uint row0 = tg_y * BM;
-    if (row0 >= M) return;
-    uint rmax = metal::min(BM, M - row0);
-    uint e = tg_x * 8u + sg;
-
-    threadgroup float x_sh[BM * 256u];
-    float acc[BM];
-    #pragma unroll
-    for (uint r = 0; r < BM; ++r) acc[r] = 0.0f;
-
-    const device bfloat* w_row = gate_w + size_t(e) * 2048u;
-    for (uint block = 0; block < 2048u; block += 256u) {
-        for (uint r = 0; r < rmax; ++r) {
-            x_sh[r * 256u + tid] = float(x[size_t(row0 + r) * 2048u + block + tid]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const device bfloat4* w4 = (const device bfloat4*)(w_row + block + lane * 8u);
-        float4 wf0 = float4(w4[0]);
-        float4 wf1 = float4(w4[1]);
-        for (uint r = 0; r < rmax; ++r) {
-            const threadgroup float* xr = x_sh + r * 256u + lane * 8u;
-            float4 xf0 = float4(xr[0], xr[1], xr[2], xr[3]);
-            float4 xf1 = float4(xr[4], xr[5], xr[6], xr[7]);
-            acc[r] += dot(xf0, wf0) + dot(xf1, wf1);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    for (uint r = 0; r < rmax; ++r) {
-        float s = simd_sum(acc[r]);
-        if (lane == 0u) {
-            logits[size_t(row0 + r) * 256u + e] = s;
         }
     }
 """
@@ -800,11 +760,6 @@ def _kernel(name):
                 norm_point, _MOE_WRITE_FP32
             ),
         ),
-        "moe_gate_logits_fp32": (
-            ["x", "gate_w"],
-            ["logits"],
-            _MOE_GATE_LOGITS_FP32,
-        ),
         "moe_route_fp32": (
             ["logits", "x", "sg_w"],
             ["indices", "stats"],
@@ -1111,18 +1066,9 @@ def moe_route_b1(logits, x, sg_weight):
     )
 
 
-def moe_gate_logits_fp32(x, gate_weight):
-    """Row-independent BF16->FP32 MoE router logits (`0.0` ULP `B=1` vs `B>=1` invariance)."""
-    x_c = mx.contiguous(x)
-    m = int(x_c.shape[0])
-    ny = (m + 7) // 8
-    return _kernel("moe_gate_logits_fp32")(  # guard: allow-fp32
-        inputs=[x_c, mx.contiguous(gate_weight)],
-        grid=(32 * 256, ny, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(m, 256)],
-        output_dtypes=[mx.float32],
-    )[0]
+def moe_gate_logits_fp32(x, gate_weight, *, bias=None):
+    """Row-independent FP32 MoE router logits (`0.0` ULP `B=1` vs `B>=1` invariance, hoisted to `fast_shared`)."""
+    return _shared_moe_gate_logits_fp32(x, gate_weight, bias=bias)
 
 
 def moe_route_fp32(logits_f32, x, sg_weight):

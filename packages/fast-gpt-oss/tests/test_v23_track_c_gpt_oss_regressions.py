@@ -89,6 +89,14 @@ def test_gpt_oss_hybrid_kernel_precision_contract_cpu() -> None:
     assert "device half* op16 = OutF16" in rms_f32["source"]
     assert "device float* op32 = OutF32" in rms_f32["source"]
 
+    rms_bf16_f32 = sources["rmsnorm_bf16_to_bf16_f32"]
+    assert rms_bf16_f32["output_names"] == ["OutBF16", "OutF32"]
+    assert "#pragma clang fp reassociate(off)" in rms_bf16_f32["source"]
+    assert "OutBF16[base + i] = bfloat16_t(val);" in rms_bf16_f32["source"]
+    assert "OutF32[base + i] = val;" in rms_bf16_f32["source"]
+    assert "half(" not in rms_bf16_f32["source"]
+    assert "device " not in rms_bf16_f32["source"]
+
     rope = sources["yarn_rope_split_b"]["source"]
     assert "s = sincos(theta, c);" in rope
     assert "const device half* base_qkv" in rope

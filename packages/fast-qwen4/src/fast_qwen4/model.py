@@ -1559,7 +1559,6 @@ class Qwen4SparseMoeBlock(nn.Module):
         self.top_k = config.num_experts_per_tok
         self.norm_topk_prob = config.norm_topk_prob
         self.fp32_router = fp32_router
-        object.__setattr__(self, "_gate_w_fp32_t", None)
         object.__setattr__(self, "_sg_w_bf16", None)
 
     def pack(self, *, release_sources=False):
@@ -1580,11 +1579,6 @@ class Qwen4SparseMoeBlock(nn.Module):
             )
             mx.eval(w_deq)  # guard: allow-eval
             object.__setattr__(self, "_sg_w_bf16", w_deq)
-        # Pre-cache transposed FP32 router weights once at pack time for `fp32_router=True`.
-        if self.fp32_router and isinstance(self.gate, nn.Linear) and self.gate.get("bias") is None:
-            w_f32_t = mx.contiguous(self.gate.weight.astype(mx.float32).T)  # guard: allow-fp32
-            mx.eval(w_f32_t)  # guard: allow-eval
-            object.__setattr__(self, "_gate_w_fp32_t", w_f32_t)
         return self
 
     def route(self, x, *, exact=False):
@@ -1599,24 +1593,22 @@ class Qwen4SparseMoeBlock(nn.Module):
                     scores.reshape(*x.shape[:-1], self.top_k),
                 )
             if self._can_fast_fp32_gate(flat):
-                logits = b1.moe_gate_logits_fp32(flat, self.gate.weight).reshape(
-                    *x.shape[:-1], 256
-                )
+                logits = b1.moe_gate_logits_fp32(
+                    flat, self.gate.weight, bias=self.gate.get("bias")
+                ).reshape(*x.shape[:-1], int(self.gate.weight.shape[0]))
             else:
-                w_t = getattr(self, "_gate_w_fp32_t", None)
-                if w_t is None or isinstance(self.gate, nn.QuantizedLinear):
-                    weight = self.gate.weight
-                    if isinstance(self.gate, nn.QuantizedLinear):
-                        weight = mx.dequantize(
-                            weight,
-                            self.gate.scales,
-                            self.gate.get("biases"),
-                            group_size=self.gate.group_size,
-                            bits=self.gate.bits,
-                            mode=self.gate.mode,
-                            dtype=mx.float32,
-                        )
-                    w_t = weight.astype(mx.float32).T
+                weight = self.gate.weight
+                if isinstance(self.gate, nn.QuantizedLinear):
+                    weight = mx.dequantize(
+                        weight,
+                        self.gate.scales,
+                        self.gate.get("biases"),
+                        group_size=self.gate.group_size,
+                        bits=self.gate.bits,
+                        mode=self.gate.mode,
+                        dtype=mx.float32,
+                    )
+                w_t = weight.astype(mx.float32).T
                 if exact and x.size > x.shape[-1]:
                     flat_f32 = flat.astype(mx.float32)
                     logits = mx.concatenate(
@@ -1625,6 +1617,8 @@ class Qwen4SparseMoeBlock(nn.Module):
                     ).reshape(*x.shape[:-1], int(w_t.shape[-1]))
                 else:
                     logits = x.astype(mx.float32) @ w_t
+                if self.gate.get("bias") is not None:
+                    logits = logits + self.gate.bias.astype(mx.float32)
         elif isinstance(self.gate, nn.QuantizedLinear):
             x_bf = x.astype(mx.bfloat16)
             logits = (
@@ -1669,22 +1663,39 @@ class Qwen4SparseMoeBlock(nn.Module):
         return None
 
     def _can_fast_fp32_gate(self, flat):
-        return (
-            self.fp32_router
-            and flat.ndim == 2
-            and flat.shape[0] >= 1
-            and flat.shape[1] == 2048
-            and flat.dtype == mx.bfloat16
-            and isinstance(self.gate, nn.Linear)
-            and self.gate.weight.shape == (256, 2048)
-            and self.gate.weight.dtype == mx.bfloat16
-            and self.gate.get("bias") is None
-            and mx.default_device() == mx.gpu
-            and mx.metal.is_available()
+        if (
+            not self.fp32_router
+            or flat.ndim != 2
+            or flat.shape[0] < 1
+            or flat.shape[1] < 1
+            or flat.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+            or not isinstance(self.gate, nn.Linear)
+            or self.gate.weight.ndim != 2
+            or self.gate.weight.shape[0] < 1
+            or self.gate.weight.shape[1] != flat.shape[1]
+            or self.gate.weight.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+            or mx.default_device() != mx.gpu
+            or not mx.metal.is_available()
+        ):
+            return False
+        bias = self.gate.get("bias")
+        return bias is None or (
+            bias.ndim == 1
+            and bias.shape[0] == self.gate.weight.shape[0]
+            and bias.dtype in (mx.bfloat16, mx.float16, mx.float32)
         )
 
     def _can_fast_fp32_route(self, flat):
-        if not self._can_fast_fp32_gate(flat) or self.top_k != 8 or not self.norm_topk_prob:
+        if (
+            not self._can_fast_fp32_gate(flat)
+            or flat.shape[1] != 2048
+            or flat.dtype != mx.bfloat16
+            or self.gate.weight.shape != (256, 2048)
+            or self.gate.weight.dtype != mx.bfloat16
+            or self.gate.get("bias") is not None
+            or self.top_k != 8
+            or not self.norm_topk_prob
+        ):
             return False
         sg_w = self._fast_sg_weight()
         return (
