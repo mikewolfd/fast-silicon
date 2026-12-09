@@ -8,7 +8,10 @@ import sys
 import time
 from typing import Any
 
-import mlx.core as mx
+try:
+    import mlx.core as mx
+except ImportError:  # pragma: no cover - pure-CPU Linux x86_64 environments
+    mx = None  # type: ignore[assignment]
 import numpy as np
 
 from fast_shared.bench import (
@@ -19,17 +22,25 @@ from fast_shared.bench import (
 )
 from fast_shared.cli_common import (
     add_embed_arguments,
+    add_index_arguments,
     add_parquet_arguments,
+    add_search_arguments,
     add_serve_arguments,
     run_embed_command,
+    run_index_command,
     run_parquet_command,
+    run_search_command,
     run_serve_command,
 )
 from fast_shared.hf import copy_tokenizer_files, resolve_hf_model_dir
 from fast_shared.parquet_pipeline import resolve_text_column
 
 from .engine import FastEmbeddingGemma2, probe_cpu_topology
-from .gpu import probe_metal_capabilities
+if mx is not None:
+    from .gpu import probe_metal_capabilities
+else:  # pragma: no cover - pure-CPU Linux x86_64 environments
+    def probe_metal_capabilities() -> dict[str, Any]:
+        return {"device_name": "cpu", "architecture": "cpu", "apple9": False, "apple10": False, "metal4": False, "supports_placement_sparse": False}
 from .paths import resolve_paths
 
 # Canonical mode naming aligned with fast-bge-small:
@@ -478,6 +489,20 @@ def build_parser() -> argparse.ArgumentParser:
     sv = sub.add_parser("serve", help="Run persistent OpenAI-compatible HTTP server (/v1/embeddings)")
     add_serve_arguments(sv, mode_choices=_MODES, default_mode="hetero", allow_dimensions=True)
     sv.set_defaults(func=lambda a: run_serve_command(a, _make_engine, label="fast-embeddinggemma-2"))
+
+    ix = sub.add_parser("index", help="Build a .vpack v3 (l5_r4/e8_2b/pq4d_c16/gw1b_fwht) or pure-CPU IVF index")
+    add_index_arguments(
+        ix,
+        mode_choices=_MODES,
+        default_mode="hetero",
+        allow_dimensions=True,
+        allow_vector_space=True,
+    )
+    ix.set_defaults(func=lambda a: run_index_command(a, _make_engine))
+
+    sr = sub.add_parser("search", help="Search a .vpack v3 or pure-CPU IVF index (dense, BM25, or TMM+CC/RRF hybrid)")
+    add_search_arguments(sr, mode_choices=_MODES, default_mode="hetero")
+    sr.set_defaults(func=lambda a: run_search_command(a, _make_engine))
 
     vf = sub.add_parser("verify", help="Verify ANE/CPU-SME/GPU parity, rank ordering, MLComputePlan, and outlier replay")
     vf.add_argument("--strict", action="store_true", help="Exit non-zero if any parity, rank, or ANE-plan check fails")

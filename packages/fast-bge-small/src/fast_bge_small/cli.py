@@ -19,10 +19,14 @@ from fast_shared.bench import (
 )
 from fast_shared.cli_common import (
     add_embed_arguments,
+    add_index_arguments,
     add_parquet_arguments,
+    add_search_arguments,
     add_serve_arguments,
     run_embed_command,
+    run_index_command,
     run_parquet_command,
+    run_search_command,
     run_serve_command,
 )
 from fast_shared.hf import copy_tokenizer_files, resolve_hf_model_dir
@@ -376,6 +380,14 @@ def build_parser() -> argparse.ArgumentParser:
     sv = sub.add_parser("serve", help="Run persistent OpenAI-compatible HTTP server (/v1/embeddings)")
     add_serve_arguments(sv, mode_choices=_MODES, default_mode="hetero")
     sv.set_defaults(func=lambda a: run_serve_command(a, _make_engine, label="fast-bge-small"))
+
+    ix = sub.add_parser("index", help="Build a .vpack v3 (l5_r4/e8_2b/pq4d_c16/gw1b_fwht) or pure-CPU IVF index")
+    add_index_arguments(ix, mode_choices=_MODES, default_mode="hetero", allow_dimensions=False)
+    ix.set_defaults(func=lambda a: run_index_command(a, _make_engine))
+
+    sr = sub.add_parser("search", help="Search a .vpack v3 or pure-CPU IVF index (dense, BM25, or TMM+CC/RRF hybrid)")
+    add_search_arguments(sr, mode_choices=_MODES, default_mode="hetero")
+    sr.set_defaults(func=lambda a: run_search_command(a, _make_engine))
 
     vf = sub.add_parser("verify", help="Verify ANE/GPU parity, rank ordering, MLComputePlan, and outlier replay")
     vf.add_argument("--strict", action="store_true", help="Exit non-zero if any parity, rank, or ANE-plan check fails")

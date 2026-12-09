@@ -390,8 +390,13 @@ def test_fast_embeddinggemma2_q512_qr_end_to_end_and_strict_gating(tmp_path: Pat
     docs = [f"document passage number {i} with distinct content" for i in range(24)]
     ids = [f"doc-{i}" for i in range(24)]
 
-    # 1. Default vector_space="mrl" remains 100% backward-compatible (untagged None, encodes 512D)
-    idx_mrl = eng.build_compressed_index(docs, codec="e8_2b", doc_ids=ids, use_metal=False)
+    # 1a. Default vector_space="auto" at 512d automatically selects lossless emb2_q512_qr_v1 when W_proj is available (fs-rpto)
+    idx_auto = eng.build_compressed_index(docs, codec="e8_2b", doc_ids=ids, use_metal=False)
+    assert idx_auto.dim == 512 and idx_auto.vector_space == EMB2_Q512_QR_VECTOR_SPACE
+    assert eng._calls[-1]["dimensions"] == 768  # type: ignore[attr-defined]
+
+    # 1b. Explicit vector_space="mrl" remains 100% backward-compatible (untagged None, encodes 512D)
+    idx_mrl = eng.build_compressed_index(docs, codec="e8_2b", doc_ids=ids, use_metal=False, vector_space="mrl")
     assert idx_mrl.dim == 512 and idx_mrl.vector_space is None
     assert eng._calls[-1]["dimensions"] == 512  # type: ignore[attr-defined]
     mrl_ids, mrl_sc = eng.search_compressed(idx_mrl, "document passage number 5 with distinct content", k=4, use_metal=False, return_doc_ids=True, add_query_prefix=False)

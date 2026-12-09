@@ -18,8 +18,12 @@ import numpy as np
 from fast_shared.bench import clear_mlx_arena, peak_footprint_gb
 from fast_shared.cli_common import (
     add_embed_arguments,
+    add_index_arguments,
     add_parquet_arguments,
+    add_search_arguments,
     add_serve_arguments,
+    run_index_command,
+    run_search_command,
     run_serve_command,
 )
 from fast_shared.embeddings import accepts_kwarg
@@ -887,6 +891,14 @@ def build_parser() -> argparse.ArgumentParser:
         allow_dimensions=True,
     )
 
+    p_index = sub.add_parser("index", help="Build a .vpack v3 (l5_r4/e8_2b/pq4d_c16/gw1b_fwht) or pure-CPU IVF index")
+    _add_common_engine_args(p_index)
+    add_index_arguments(p_index, mode_choices=_MODES, default_mode="auto", allow_dimensions=True)
+
+    p_search = sub.add_parser("search", help="Search a .vpack v3 or pure-CPU IVF index (dense, BM25, or TMM+CC/RRF hybrid)")
+    _add_common_engine_args(p_search)
+    add_search_arguments(p_search, mode_choices=_MODES, default_mode="auto")
+
     p_img = sub.add_parser("embed-images", help="Encode page/document images (or PDF pages) directly via ViT")
     _add_common_engine_args(p_img, include_ane_profile=False)
     p_img.add_argument("paths", nargs="+", help="Image or PDF file paths")
@@ -1046,6 +1058,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             eng.close()
     if args.command == "serve":
         return run_serve_command(args, _make_engine, label="fast-pplx")
+    if args.command == "index":
+        return run_index_command(args, _make_engine)
+    if args.command == "search":
+        return run_search_command(args, _make_engine)
     parser.error(f"Unknown command: {args.command}")
     return 2
 

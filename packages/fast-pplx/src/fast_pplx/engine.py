@@ -2471,6 +2471,86 @@ class FastPplx:
             small_corpus_bypass=small_corpus_bypass,
         )
 
+    def build_ivf_index(
+        self,
+        corpus: Sequence[str] | np.ndarray,
+        *,
+        sub_chunk_chars: int | None = None,
+        doc_offsets: np.ndarray | Sequence[int] | None = None,
+        nlist: int | None = None,
+        mrl_dim: int | None = None,
+        fwht_seed: int = 2026,
+        include_rerank_fp16: bool = True,
+        encode_mode: str | None = None,
+        cpu_backend: CpuBackendMode = "auto",
+        max_threads: int = 0,
+    ) -> Any:
+        """Build a pure-CPU sublinear `IVFPQ4DIndex` (or `IVFMaxSimIndex`) for FastPplx."""
+        from fast_shared.retrieval_index import build_ivf_index as _build_ivf_index
+
+        eff_offsets = doc_offsets
+        tdim = int(mrl_dim) if mrl_dim is not None else int(getattr(self, "max_dim", 1024))
+        if isinstance(corpus, np.ndarray):
+            vecs = np.ascontiguousarray(corpus, dtype=np.float32)
+        elif sub_chunk_chars is not None and corpus:
+            vecs, eff_offsets = self.encode_documents_multivector(
+                corpus,  # type: ignore[arg-type]
+                dimensions=tdim,
+                mode=encode_mode,
+            )
+        elif not corpus:
+            vecs = np.empty((0, tdim), dtype=np.float32)
+        else:
+            vecs = self.encode_corpus(corpus, dimensions=tdim, mode=encode_mode)  # type: ignore[arg-type]
+        return _build_ivf_index(
+            vecs,
+            doc_offsets=eff_offsets,
+            nlist=nlist,
+            fwht_seed=fwht_seed,
+            include_rerank_fp16=include_rerank_fp16,
+            cpu_backend=cpu_backend,
+            max_threads=max_threads,
+        )
+
+    def search_ivf(
+        self,
+        index: Any,
+        queries: str | Sequence[str] | np.ndarray,
+        k: int = 10,
+        *,
+        nprobe: int = 8,
+        rerank_k: int | None = None,
+        max_length: int = 32768,
+        encode_mode: str | None = None,
+        allow_ids: Any | None = None,
+        allow_mask: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Search a pure-CPU `IVFPQ4DIndex` / `IVFMaxSimIndex` for FastPplx."""
+        was_single = isinstance(queries, str)
+        if isinstance(queries, np.ndarray):
+            q_vecs = queries
+        else:
+            q_list = [queries] if was_single else list(queries)
+            q_vecs = self.encode_queries(
+                q_list,
+                max_length=max_length,
+                dimensions=index.dim,
+                output_dtype="float32",
+                normalize=True,
+                mode=encode_mode,
+            )
+        top_s, top_i = index.search(
+            q_vecs,
+            top_k=k,
+            nprobe=nprobe,
+            rerank_k=rerank_k,
+            allow_ids=allow_ids,
+            allow_mask=allow_mask,
+        )
+        if was_single and top_i.ndim == 2:
+            return top_i[0], top_s[0]
+        return top_i, top_s
+
     def build_image_index(
         self,
         images: Sequence[Any],

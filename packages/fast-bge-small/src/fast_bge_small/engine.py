@@ -24,6 +24,7 @@ from fast_shared.retrieval_index import (
     _normalize_and_validate_doc_metadata,
     _resolve_compressed_target_dim,
     build_compressed_index as _build_compressed_index,
+    build_ivf_index as _build_ivf_index,
     search_engine_compressed_vectors,
 )
 
@@ -963,3 +964,78 @@ class FastBgeSmall:
             return_doc_ids=return_doc_ids,
             small_corpus_bypass=small_corpus_bypass,
         )
+
+    def build_ivf_index(
+        self,
+        corpus: Sequence[str] | Sequence[Sequence[int]] | np.ndarray,
+        *,
+        sub_chunk_chars: int | None = None,
+        doc_offsets: np.ndarray | Sequence[int] | None = None,
+        nlist: int | None = None,
+        fwht_seed: int = 2026,
+        include_rerank_fp16: bool = True,
+        encode_mode: str | None = None,
+        cpu_backend: CpuBackendMode = "auto",
+        max_threads: int = 0,
+    ) -> Any:
+        """Build a pure-CPU sublinear `IVFPQ4DIndex` (or `IVFMaxSimIndex`) for BGE-Small."""
+        eff_offsets = doc_offsets
+        if isinstance(corpus, np.ndarray):
+            vecs = np.ascontiguousarray(corpus, dtype=np.float32)
+        elif sub_chunk_chars is not None and corpus:
+            from fast_shared.hybrid_retrieval import encode_contextual_subchunks  # noqa: PLC0415
+
+            vecs, eff_offsets = encode_contextual_subchunks(
+                self,
+                corpus,  # type: ignore[arg-type]
+                sub_chunk_chars=int(sub_chunk_chars),
+                dimensions=int(getattr(self, "dim", 384)),
+                encode_mode=encode_mode,
+            )
+        elif not corpus:
+            vecs = np.empty((0, int(getattr(self, "dim", 384))), dtype=np.float32)
+        elif isinstance(corpus[0], str):
+            vecs = self.encode_documents(corpus, mode=encode_mode)  # type: ignore[arg-type]
+        else:
+            vecs = self.encode_corpus(corpus, mode=encode_mode)  # type: ignore[arg-type]
+        return _build_ivf_index(
+            vecs,
+            doc_offsets=eff_offsets,
+            nlist=nlist,
+            fwht_seed=fwht_seed,
+            include_rerank_fp16=include_rerank_fp16,
+            cpu_backend=cpu_backend,
+            max_threads=max_threads,
+        )
+
+    def search_ivf(
+        self,
+        index: Any,
+        queries: str | Sequence[str] | np.ndarray,
+        k: int = 10,
+        *,
+        nprobe: int = 8,
+        rerank_k: int | None = None,
+        add_query_prefix: bool = True,
+        encode_mode: str | None = None,
+        allow_ids: Any | None = None,
+        allow_mask: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Search a pure-CPU `IVFPQ4DIndex` / `IVFMaxSimIndex` for BGE-Small."""
+        was_single = isinstance(queries, str)
+        if isinstance(queries, np.ndarray):
+            q_vecs = queries
+        else:
+            q_list = [queries] if was_single else list(queries)
+            q_vecs = self.encode_texts(q_list, is_query=True, add_query_prefix=add_query_prefix, mode=encode_mode)
+        top_s, top_i = index.search(
+            q_vecs,
+            top_k=k,
+            nprobe=nprobe,
+            rerank_k=rerank_k,
+            allow_ids=allow_ids,
+            allow_mask=allow_mask,
+        )
+        if was_single and top_i.ndim == 2:
+            return top_i[0], top_s[0]
+        return top_i, top_s

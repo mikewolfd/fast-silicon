@@ -21,6 +21,7 @@ from .retrieval_index import (
     CompactRetrievalIndex,
     IndexMode,
     WindowAgg,
+    _fn_accepts_kwarg,
     build_engine_index,
     score_document_windows,
 )
@@ -2248,8 +2249,42 @@ class HybridRetrievalPipeline:
             genrm_batch_size=genrm_batch_size,
         )
 
-    def _effective_maxsim_index(self) -> CompactRetrievalIndex:
+    def _effective_maxsim_index(self) -> Any:
         return self.maxsim_index if self.maxsim_index is not None else self.dense_index
+
+    @staticmethod
+    def _search_vector_index(
+        idx_obj: Any,
+        q_arr: np.ndarray,
+        *,
+        k: int,
+        rerank_top_r: int,
+        agg: WindowAgg,
+        hybrid_alpha: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Dispatch search across CompactRetrievalIndex, CompressedVPackIndex, and IVFPQ4DIndex/IVFMaxSimIndex."""
+        search_fn = idx_obj.search
+        if _fn_accepts_kwarg(search_fn, "k"):
+            kw: dict[str, Any] = {"k": k}
+            if _fn_accepts_kwarg(search_fn, "rerank_top_r"):
+                kw["rerank_top_r"] = rerank_top_r
+            if _fn_accepts_kwarg(search_fn, "agg"):
+                kw["agg"] = agg
+            if _fn_accepts_kwarg(search_fn, "hybrid_alpha"):
+                kw["hybrid_alpha"] = hybrid_alpha
+            return search_fn(q_arr, **kw)
+        # Pure-CPU IVFPQ4DIndex / IVFMaxSimIndex (`vpack_ivf.py`) returns FAISS-order (scores_f32, ids_i64)
+        kw_ivf: dict[str, Any] = {"top_k": k}
+        if _fn_accepts_kwarg(search_fn, "rerank_k"):
+            kw_ivf["rerank_k"] = max(int(k), int(rerank_top_r))
+        scores_f32, ids_i64 = search_fn(q_arr, **kw_ivf)
+        if np.ndim(ids_i64) == 1:
+            ids_i64 = np.asarray(ids_i64, dtype=np.int32)[None, :]
+            scores_f32 = np.asarray(scores_f32, dtype=np.float32)[None, :]
+        else:
+            ids_i64 = np.asarray(ids_i64, dtype=np.int32)
+            scores_f32 = np.asarray(scores_f32, dtype=np.float32)
+        return ids_i64, scores_f32
 
     def _resolve_mode(
         self, mode: RetrievalMode
@@ -2522,7 +2557,8 @@ class HybridRetrievalPipeline:
 
         if eff_mode == "dense":
             assert q_arr is not None
-            d_idx, d_sc = self.dense_index.search(
+            d_idx, d_sc = self._search_vector_index(
+                self.dense_index,
                 q_arr,
                 k=eff_k,
                 rerank_top_r=self.dense_rerank_top_r,
@@ -2553,7 +2589,8 @@ class HybridRetrievalPipeline:
             ms_idx_obj = self._effective_maxsim_index()
             ms_agg: WindowAgg = agg if agg is not None else "maxsim"
             if eff_mode == "maxsim":
-                m_idx, m_sc = ms_idx_obj.search(
+                m_idx, m_sc = self._search_vector_index(
+                    ms_idx_obj,
                     q_arr,
                     k=eff_k,
                     rerank_top_r=self.dense_rerank_top_r,
@@ -2562,7 +2599,8 @@ class HybridRetrievalPipeline:
                 )
             else:
                 probe_k = min(self.num_docs, max(eff_k, self.margin_gap_rank + 1))
-                d_idx, d_sc = self.dense_index.search(
+                d_idx, d_sc = self._search_vector_index(
+                    self.dense_index,
                     q_arr,
                     k=probe_k,
                     rerank_top_r=self.dense_rerank_top_r,
@@ -2581,7 +2619,8 @@ class HybridRetrievalPipeline:
                         m_sc[qi, :take_d] = d_sc[qi, :take_d]
                 esc_rows = np.flatnonzero(esc_mask)
                 if esc_rows.size > 0:
-                    em_i, em_s = ms_idx_obj.search(
+                    em_i, em_s = self._search_vector_index(
+                        ms_idx_obj,
                         q_arr[esc_rows],
                         k=eff_k,
                         rerank_top_r=self.dense_rerank_top_r,
@@ -2652,25 +2691,40 @@ class HybridRetrievalPipeline:
         if eff_mode in ("dense_rerank", "maxsim_rerank", "margin_maxsim_rerank"):
             assert reranker is not None
             need_margin = (eff_mode == "margin_maxsim_rerank") or (
-                eff_mode == "maxsim_rerank" and self.rerank_margin_threshold is not None
+                eff_mode in ("dense_rerank", "maxsim_rerank") and self.rerank_margin_threshold is not None
             )
             eff_d_k = min(
                 self.num_docs,
                 max(base_pool, self.margin_gap_rank + 1) if need_margin else base_pool,
             )
             if eff_mode == "dense_rerank":
-                d_idx, d_sc = self.dense_index.search(
+                d_idx, d_sc = self._search_vector_index(
+                    self.dense_index,
                     q_arr,
                     k=eff_d_k,
                     rerank_top_r=max(self.dense_rerank_top_r, eff_d_k),
                     agg=eff_agg,
                     hybrid_alpha=eff_alpha,
                 )
-                esc_mask = np.ones((q_n,), dtype=bool)
+                if self.rerank_margin_threshold is None:
+                    esc_mask = np.ones((q_n,), dtype=bool)
+                else:
+                    esc_mask, _ = compute_margin_escalation_mask(
+                        d_sc,
+                        margin_threshold=float(self.rerank_margin_threshold),
+                        margin_gap_rank=self.margin_gap_rank,
+                    )
+                    for qi in range(q_n):
+                        valid_cnt = int(
+                            np.sum((d_idx[qi] >= 0) & np.isfinite(d_sc[qi]) & (d_sc[qi] > -1e20))
+                        )
+                        if valid_cnt <= 1:
+                            esc_mask[qi] = True
             else:
                 ms_idx_obj = self._effective_maxsim_index()
                 ms_agg: WindowAgg = agg if agg is not None else "maxsim"
-                d_idx, d_sc = ms_idx_obj.search(
+                d_idx, d_sc = self._search_vector_index(
+                    ms_idx_obj,
                     q_arr,
                     k=eff_d_k,
                     rerank_top_r=max(self.dense_rerank_top_r, eff_d_k),
@@ -2694,11 +2748,7 @@ class HybridRetrievalPipeline:
                             esc_mask[qi] = True
 
             batch_choice_jobs: list[tuple[int, list[tuple[int, float]], dict[int, tuple[int, float]], list[dict[str, Any]]]] = []
-            use_batch_genrm = (
-                isinstance(reranker, GenRMRerankFusion)
-                and reranker.genrm_mode == "choice"
-                and q_n > 1
-            )
+            use_batch_genrm = isinstance(reranker, GenRMRerankFusion) and q_n > 1
             for qi in range(q_n):
                 pool_scores: list[tuple[int, float]] = []
                 d_rank_map: dict[int, tuple[int, float]] = {}
@@ -2788,7 +2838,8 @@ class HybridRetrievalPipeline:
             max(base_pool, _validate_positive_int(self.bm25_top_k if bm25_top_k is None else bm25_top_k, "bm25_top_k")),
         )
 
-        d_idx, d_sc = self.dense_index.search(
+        d_idx, d_sc = self._search_vector_index(
+            self.dense_index,
             q_arr,
             k=eff_d_k,
             rerank_top_r=max(self.dense_rerank_top_r, eff_d_k),
@@ -2803,11 +2854,17 @@ class HybridRetrievalPipeline:
             hybrid_alpha=eff_alpha,
         )
 
-        use_batch_hybrid_genrm = (
-            isinstance(reranker, GenRMRerankFusion)
-            and reranker.genrm_mode == "choice"
-            and q_n > 1
-        )
+        # Pareto margin + Dense/BM25 rank-1 consensus rerank bypass (fs-83k9):
+        # Strictly no-op when self.rerank_margin_threshold is None.
+        hybrid_esc_mask: np.ndarray | None = None
+        if reranker is not None and self.rerank_margin_threshold is not None:
+            hybrid_esc_mask, _ = compute_margin_escalation_mask(
+                d_sc,
+                margin_threshold=float(self.rerank_margin_threshold),
+                margin_gap_rank=self.margin_gap_rank,
+            )
+
+        use_batch_hybrid_genrm = isinstance(reranker, GenRMRerankFusion) and q_n > 1
         hybrid_batch_jobs: list[
             tuple[
                 int,
@@ -2887,6 +2944,51 @@ class HybridRetrievalPipeline:
                             )
                         )
                 continue
+
+            if hybrid_esc_mask is not None and not bool(hybrid_esc_mask[qi]):
+                valid_d_cnt = int(
+                    np.sum((d_row_ids >= 0) & np.isfinite(d_row_sc) & (d_row_sc > -1e20))
+                )
+                d_top1 = int(d_row_ids[0]) if d_row_ids.size > 0 else -1
+                b_top1 = int(b_row_ids[0]) if b_row_ids.size > 0 else -1
+                fused_top1 = int(fused[0][0])
+                if valid_d_cnt >= 2 and d_top1 >= 0 and b_top1 >= 0 and d_top1 == b_top1 == fused_top1:
+                    take = min(eff_k, len(fused))
+                    for pos, (di, fused_sc) in enumerate(fused[:take]):
+                        di_int = int(di)
+                        out_idx[qi, pos] = di_int
+                        out_sc[qi, pos] = np.float32(fused_sc)
+                        if collect_details:
+                            d_info = d_rank_map.get(di_int)
+                            b_info = b_rank_map.get(di_int)
+                            if eff_fusion_mode == "rrf":
+                                hit_rrf_sc = float(fused_sc)
+                                hit_fusion_mode = None
+                            else:
+                                hit_rrf_sc = _compute_rrf_score_from_ranks(
+                                    di_int,
+                                    d_rank_map,
+                                    b_rank_map,
+                                    rrf_k=self.rrf_k,
+                                    dense_weight=self.dense_weight,
+                                    bm25_weight=self.bm25_weight,
+                                )
+                                hit_fusion_mode = eff_fusion_mode
+                            details[qi].append(
+                                HybridSearchHit(
+                                    doc_idx=di_int,
+                                    doc_id=self.doc_ids[di_int],
+                                    score=float(fused_sc),
+                                    rrf_score=hit_rrf_sc,
+                                    dense_score=d_info[1] if d_info is not None else None,
+                                    dense_rank=d_info[0] if d_info is not None else None,
+                                    bm25_score=b_info[1] if b_info is not None else None,
+                                    bm25_rank=b_info[0] if b_info is not None else None,
+                                    rerank_decision="margin_bypass",
+                                    fusion_mode=hit_fusion_mode,
+                                )
+                            )
+                    continue
 
             if use_batch_hybrid_genrm:
                 rerank_pool = [int(di) for di, _ in fused[:eff_rr_k]]

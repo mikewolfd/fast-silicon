@@ -3038,3 +3038,126 @@ def search_compressed_maxsim(
         allow_ids=allow_ids,
         allow_mask=allow_mask,
     )
+
+
+def build_ivf_index(
+    vecs: np.ndarray | Sequence[np.ndarray],
+    *,
+    doc_offsets: np.ndarray | Sequence[int] | None = None,
+    nlist: int | None = None,
+    doc_ids: Sequence[int] | np.ndarray | None = None,
+    fwht_seed: int = 2026,
+    kmeans_iters: int = 15,
+    pq_iters: int = 12,
+    max_train_samples: int = 32768,
+    include_rerank_fp16: bool = True,
+    vector_space: str | None = None,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> Any:
+    """Build a pure-CPU sublinear `IVFPQ4DIndex` (dense) or `IVFMaxSimIndex` (multi-vector)."""
+    from .vpack_ivf import IVFMaxSimIndex, IVFPQ4DIndex
+
+    is_multi = doc_offsets is not None or not isinstance(vecs, np.ndarray)
+    if is_multi:
+        n_vecs = int(vecs.shape[0]) if isinstance(vecs, np.ndarray) else sum(int(np.asarray(v).shape[0]) for v in vecs)
+    else:
+        n_vecs = int(vecs.shape[0])
+    eff_nlist = max(1, min(128, max(1, int(round(max(1, n_vecs) ** 0.5))))) if nlist is None else int(nlist)
+    eff_nlist = max(1, min(eff_nlist, max(1, n_vecs)))
+
+    if is_multi:
+        return IVFMaxSimIndex.build(
+            vecs,
+            doc_offsets=doc_offsets,
+            nlist=eff_nlist,
+            doc_ids=doc_ids,
+            fwht_seed=fwht_seed,
+            kmeans_iters=kmeans_iters,
+            pq_iters=pq_iters,
+            max_train_samples=max_train_samples,
+            include_rerank_fp16=include_rerank_fp16,
+            vector_space=vector_space,
+            cpu_backend=cpu_backend,
+            max_threads=max_threads,
+        )
+    return IVFPQ4DIndex.build(
+        vecs,
+        nlist=eff_nlist,
+        doc_ids=doc_ids,
+        fwht_seed=fwht_seed,
+        kmeans_iters=kmeans_iters,
+        pq_iters=pq_iters,
+        max_train_samples=max_train_samples,
+        include_rerank_fp16=include_rerank_fp16,
+        vector_space=vector_space,
+        cpu_backend=cpu_backend,
+        max_threads=max_threads,
+    )
+
+
+def save_ivf_index(
+    dir_path: Path | str,
+    index: Any,
+    *,
+    doc_ids: Sequence[str] | None = None,
+    doc_titles: Sequence[str | None] | None = None,
+) -> Path:
+    """Persist an `IVFPQ4DIndex` or `IVFMaxSimIndex` via 64B-aligned mmap shards + optional string metadata."""
+    out_dir = Path(index.save_mmap(dir_path))
+    if doc_ids is not None or doc_titles is not None:
+        meta = {
+            "doc_ids": list(doc_ids) if doc_ids is not None else None,
+            "doc_titles": list(doc_titles) if doc_titles is not None else None,
+        }
+        (out_dir / "doc_meta.json").write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
+    return out_dir
+
+
+def open_ivf_index(
+    dir_path: Path | str,
+    *,
+    load_rerank: bool = True,
+    madvise: bool = True,
+    willneed: bool = False,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> Any:
+    """Open a persisted pure-CPU `IVFPQ4DIndex` or `IVFMaxSimIndex` by inspecting `manifest.json`."""
+    from .vpack_ivf import IVFMaxSimIndex, IVFPQ4DIndex
+
+    base = Path(dir_path).expanduser().resolve()
+    manifest_path = base / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Missing IVF manifest.json in {base}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    fmt = manifest.get("format")
+    if fmt == "ivf_pq4d_mmap_v1":
+        idx: Any = IVFPQ4DIndex.load_mmap(
+            base,
+            load_rerank=load_rerank,
+            madvise=madvise,
+            willneed=willneed,
+            cpu_backend=cpu_backend,
+            max_threads=max_threads,
+        )
+    elif fmt == "ivf_maxsim_mmap_v1":
+        idx = IVFMaxSimIndex.load_mmap(
+            base,
+            load_rerank=load_rerank,
+            madvise=madvise,
+            willneed=willneed,
+            cpu_backend=cpu_backend,
+            max_threads=max_threads,
+        )
+    else:
+        raise ValueError(f"Unsupported IVF manifest format {fmt!r} in {manifest_path}")
+
+    meta_path = base / "doc_meta.json"
+    if meta_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(meta.get("doc_ids"), list):
+            idx.str_doc_ids = tuple(str(x) for x in meta["doc_ids"])
+        if isinstance(meta.get("doc_titles"), list):
+            idx.doc_titles = tuple(meta["doc_titles"])
+    return idx

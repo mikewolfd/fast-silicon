@@ -10,13 +10,23 @@ import platform
 import subprocess
 from typing import Any, Sequence
 
-import mlx.core as mx
+try:
+    import mlx.core as mx
+except ImportError:  # pragma: no cover - pure-CPU Linux x86_64 environments
+    mx = None  # type: ignore[assignment]
 import numpy as np
 
-import fast_shared.metal_mpp as _shared_metal_mpp
-from fast_shared.metal_mpp import HEADER_MPP, HEADER_STD, make_mpp_matmul_kernel
+if mx is not None:
+    import fast_shared.metal_mpp as _shared_metal_mpp
+    from fast_shared.metal_mpp import HEADER_MPP, HEADER_STD, make_mpp_matmul_kernel
 
-make_mpp_gemm_source = getattr(_shared_metal_mpp, "make_mpp_gemm_source", None)
+    make_mpp_gemm_source = getattr(_shared_metal_mpp, "make_mpp_gemm_source", None)
+else:  # pragma: no cover - pure-CPU Linux x86_64 environments
+    _shared_metal_mpp = None  # type: ignore[assignment]
+    HEADER_MPP = ""
+    HEADER_STD = ""
+    make_mpp_matmul_kernel = None  # type: ignore[assignment]
+    make_mpp_gemm_source = None
 
 from .paths import MmapTokenTable, load_or_mmap_token_table
 
@@ -127,17 +137,20 @@ def should_use_fused_mpp(
     m_tot: int,
     metal4: bool,
     macos_version: tuple[int, ...],
-    dtype: Any = mx.float16,
+    dtype: Any = None,
 ) -> bool:
     """Gate FP16/BF16 fused MPP activation kernels by Metal 4, OS version, and 64-row alignment."""
     if not metal4 or int(m_tot) <= 0 or (int(m_tot) % 64) != 0:
         return False
-    min_os = (26, 1) if dtype == mx.bfloat16 else (26, 0)
+    is_bf16 = mx is not None and dtype == mx.bfloat16
+    min_os = (26, 1) if is_bf16 else (26, 0)
     return tuple(macos_version) >= min_os
 
 
 def _probe_tanh_mpp_kernels(caps: dict[str, Any] | None = None):
     """Instantiate tanh-GELU MPP epilogues on Metal 4 via `fast_shared.metal_mpp` (falling back cleanly if absent)."""
+    if mx is None:
+        return None, None, False
     c = caps if caps is not None else probe_metal_capabilities()
     if not (bool(c.get("metal4", False)) and tuple(c.get("macos_version", (0,))) >= (26, 0)):
         return None, None, False
