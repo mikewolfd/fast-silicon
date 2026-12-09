@@ -1029,8 +1029,27 @@ def _run_extra_script_leg(
             timeout=timeout_sec,
         )
         wall = time.perf_counter() - t0
-        tail = (proc.stdout or proc.stderr or "").strip().splitlines()
-        summary = tail[-1][:140] if tail else f"exit={proc.returncode}"
+        raw_out = (proc.stdout or "").strip()
+        raw_err = (proc.stderr or "").strip()
+        summary = ""
+        if raw_out.startswith("{") and raw_out.endswith("}"):
+            try:
+                parsed = json.loads(raw_out)
+                if isinstance(parsed, Mapping):
+                    acc = parsed.get("acceptance")
+                    if isinstance(acc, Mapping):
+                        failed_keys = [str(k) for k, v in acc.items() if not v]
+                        if failed_keys:
+                            summary = f"failed_acceptance={','.join(failed_keys)}"[:200]
+                        else:
+                            summary = f"acceptance_ok({len(acc)} checks)"
+                    elif parsed.get("verdict") is not None:
+                        summary = f"verdict={parsed.get('verdict')}"[:200]
+            except Exception:
+                summary = ""
+        if not summary:
+            tail = (raw_out or raw_err).splitlines()
+            summary = tail[-1][:140] if tail else f"exit={proc.returncode}"
         return {
             "name": name,
             "status": "ok" if proc.returncode == 0 else "failed",
@@ -1613,8 +1632,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if plan.get("include_kie") and pkg in ("fast-ocr", "public-ovis-mlx-vlm") and plan["profile"] not in ("gov-ocr", "gov-ocr-fast"):
                         pkg_flags.append("--ocr-suites all")
                     ef = _merge_extra_flags(" ".join(pkg_flags), args.extra_args or "")
-                    if pkg == "fast-qwen4" and _requests_category_6(ef):
-                        q4_ran_cat6 = True
                     eff_slice = (
                         plan["ocr_slice_override"]
                         if (pkg in ("fast-ocr", "public-ovis-mlx-vlm") and plan.get("ocr_slice_override"))
@@ -1628,6 +1645,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                         args=args,
                         host_mem_gb=eff_host_mem,
                     )
+                    if pkg == "fast-qwen4" and _requests_category_6(ef):
+                        cat6_recs = [r for r in recs if isinstance(r, Mapping) and r.get("category") == 6]
+                        if cat6_recs:
+                            if any(r.get("status") == "ok" for r in cat6_recs):
+                                q4_ran_cat6 = True
+                        elif recs and not any(
+                            isinstance(r, Mapping) and r.get("status") != "ok" for r in recs
+                        ):
+                            q4_ran_cat6 = True
                     results.extend(recs)
                     _log_live(recs)
 

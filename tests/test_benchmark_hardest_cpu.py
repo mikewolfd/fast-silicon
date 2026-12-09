@@ -629,10 +629,13 @@ def test_single_hop_worker_dispatch_abba_public_routing_and_skip_cpu(
     ) -> dict[str, object]:
         pkg_idx = cmd.index("--worker-package") + 1
         lbl_idx = cmd.index("--worker-label") + 1
-        ef_idx = cmd.index("--worker-extra-flags") + 1
         pkg = cmd[pkg_idx]
         lbl = cmd[lbl_idx]
-        ef = cmd[ef_idx]
+        ef_eq = next((tok for tok in cmd if tok.startswith("--worker-extra-flags=")), None)
+        if ef_eq is not None:
+            ef = ef_eq.split("=", 1)[1]
+        else:
+            ef = cmd[cmd.index("--worker-extra-flags") + 1]
         spawned.append(
             {
                 "cmd": list(cmd),
@@ -1867,3 +1870,69 @@ def test_benchmark_hardest_mlx_free_dev_loop_showcase_and_live_cpu_hybrid_cpu(
         check=False,
     )
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+
+def test_worker_single_dashed_extra_flags_and_json_extra_leg_summary_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave 3B.2 regression: single-token dashed --worker-extra-flags parses cleanly and JSON extra-leg errors surface failed checks."""
+    from types import SimpleNamespace
+
+    bo = _load_script("test_bo_dashed_flags", "benchmark_outcomes.py")
+    bh = _load_script("test_bh_dashed_flags", "benchmark_hardest.py")
+
+    # 1. _spawn_isolated_worker uses --worker-extra-flags=<val> so argparse accepts "--include-long-context".
+    captured_cmds: list[list[str]] = []
+
+    def _fake_isolated_worker(cmd: list[str], **_kw: Any) -> dict[str, Any]:
+        captured_cmds.append(list(cmd))
+        return {"status": "ok", "timed_out": False, "returncode": 0, "payload": {"records": []}, "wall_sec": 0.1}
+
+    monkeypatch.setattr(bo, "run_isolated_json_worker", _fake_isolated_worker)
+    worker_ns = SimpleNamespace(
+        tier="tier1",
+        lockfile=None,
+        cache_dir=None,
+        local_files_only=True,
+        max_items=None,
+        smoke=False,
+        include_unconstrained_baseline=False,
+        no_wired_limit=False,
+        openai_url=None,
+        openai_model=None,
+        coreai_python=None,
+        pplx_mlx_path=None,
+        max_coarse_tokens=None,
+        slice="standard",
+        gauntlet_manifest=None,
+        timeout_sec=60,
+    )
+    bo._spawn_isolated_worker(
+        python_exe=sys.executable,
+        pkg_name="fast-qwen4",
+        label="test_q4",
+        extra_flags="--include-long-context",
+        args=worker_ns,
+    )
+    assert len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    assert "--worker-extra-flags=--include-long-context" in cmd
+    # Verify real benchmark_outcomes parser accepts the exact spawned _worker argv!
+    parsed = bo.build_parser().parse_args(cmd[2:])
+    assert parsed.worker_extra_flags == "--include-long-context"
+
+    # 2. _run_extra_script_leg extracts failed acceptance keys from JSON stdout instead of trailing "}".
+    class _FakeProc:
+        returncode = 1
+        stdout = json.dumps(
+            {"acceptance": {"b1_parity": True, "prefill_5k_tok_s": False, "zero_swap": False}},
+            indent=2,
+        )
+        stderr = ""
+
+    monkeypatch.setattr(bh.subprocess, "run", lambda *_a, **_kw: _FakeProc())
+    leg = bh._run_extra_script_leg("qwen4-hw-gate", ["python", "gate.py"], timeout_sec=60)
+    assert leg["status"] == "failed"
+    assert "prefill_5k_tok_s" in leg["summary"]
+    assert "zero_swap" in leg["summary"]
+    assert leg["summary"] != "}"
