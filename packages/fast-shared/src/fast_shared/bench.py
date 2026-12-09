@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import gc
 import json
 import math
+import numbers
 import os
 from pathlib import Path
 import platform
@@ -22,10 +23,16 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
+import warnings
 
 import numpy as np
 
-from .hw_check import probe_host_hardware, supports_apple10_nax, supports_metal4_bf16
+from .hw_check import (
+    SUPPORTED_APPLE_SILICON_PROFILES,
+    probe_host_hardware,
+    supports_apple10_nax,
+    supports_metal4_bf16,
+)
 
 _RUSAGE_INFO_V4 = 4
 _RUSAGE_INFO_V4_SIZE = 296
@@ -70,6 +77,59 @@ ANE_DAEMON_PROCESS_NAMES: frozenset[str] = frozenset(
 )
 DEFAULT_METAL_TRIP_FRACTION: float = 0.98
 DEFAULT_PAST_ARM_MARGIN: float = 0.02
+DEFAULT_ROOFLINE_BW_SANITY_MULTIPLIER: float = 1.05
+SUSPECT_DCE_OR_CACHE_HIT_CODE: str = "SUSPECT_DCE_OR_CACHE_HIT"
+
+# Conservative per-chip L2/SLC cache thresholds (bytes) for out-of-cache DRAM BW sanity checks.
+# Working sets strictly larger than these bounds cannot stay fully cache-resident on Apple Silicon.
+_CHIP_L2_SLC_BYTES: dict[str, int] = {
+    "M4": 16 * 1024 * 1024,
+    "M4 Pro": 24 * 1024 * 1024,
+    "M4 Max": 48 * 1024 * 1024,
+    "M5": 16 * 1024 * 1024,
+    "M5 Pro": 24 * 1024 * 1024,
+    "M5 Max": 48 * 1024 * 1024,
+}
+_LOW_BIN_MAX_ROOFLINE: dict[str, tuple[float, int]] = {
+    "M4 Max": (410.0, 36 * 1024 * 1024),
+    "M5 Max": (460.0, 36 * 1024 * 1024),
+}
+_DEFAULT_FALLBACK_L2_SLC_BYTES: int = 24 * 1024 * 1024
+_ROOFLINE_BW_METRIC_KEYS: tuple[str, ...] = (
+    "gb_s",
+    "gbps",
+    "effective_gb_s",
+    "effective_gbps",
+    "dram_gb_s",
+    "dram_gbps",
+    "bw_gb_s",
+    "bw_gbps",
+    "read_gb_s",
+    "read_gbps",
+    "base_gb_s",
+    "base_gbps",
+    "cand_gb_s",
+    "cand_gbps",
+)
+_HOST_DRAM_ROOFLINE_CACHE: tuple[float | None, int | None] | None = None
+_APPLE_SILICON_MATCH_ORDER: tuple[str, ...] = (
+    "Apple M5 Max",
+    "Apple M5 Pro",
+    "Apple M5",
+    "Apple M4 Max",
+    "Apple M4 Pro",
+    "Apple M4",
+)
+_APPLE_SILICON_BRAND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (
+        name,
+        re.compile(
+            rf"(?<![a-z0-9]){re.escape(name.lower())}(?![a-z0-9])(?!\s+(?:pro|max|ultra|extreme)\b)",
+            re.IGNORECASE,
+        ),
+    )
+    for name in _APPLE_SILICON_MATCH_ORDER
+)
 
 _LIBPROC_CACHE: Any = None
 _LIBSYSTEM_CACHE: Any = None
@@ -859,9 +919,184 @@ def wired_limit(limit_bytes: int | None = None) -> Iterator[int | None]:
                 pass
 
 
+def _is_real_number(val: Any) -> bool:
+    return isinstance(val, numbers.Real) and not isinstance(val, (bool, np.bool_))
+
+
+def _match_apple_silicon_profile(hw: Mapping[str, Any]) -> dict[str, Any] | None:
+    brand = str(hw.get("brand") or "").strip()
+    if brand:
+        if brand in SUPPORTED_APPLE_SILICON_PROFILES:
+            return SUPPORTED_APPLE_SILICON_PROFILES[brand]
+        for name, pat in _APPLE_SILICON_BRAND_PATTERNS:
+            if pat.search(brand):
+                return SUPPORTED_APPLE_SILICON_PROFILES[name]
+        return None
+    chip_family = str(hw.get("chip_family") or "").strip().lower()
+    if chip_family:
+        for profile in SUPPORTED_APPLE_SILICON_PROFILES.values():
+            if str(profile.get("chip_family") or "").lower() == chip_family:
+                return profile
+    return None
+
+
+def resolve_host_dram_roofline(hw: Mapping[str, Any] | None = None) -> tuple[float | None, int | None]:
+    """Return `(host_peak_dram_gb_s, l2_slc_bytes)` for the detected M4/M5 host, or `(None, None)` if unknown.
+
+    Caches the local probe when `hw is None` so repeated calls in benchmark harnesses have zero subprocess overhead.
+    """
+    global _HOST_DRAM_ROOFLINE_CACHE
+    if hw is None:
+        if _HOST_DRAM_ROOFLINE_CACHE is None:
+            try:
+                _HOST_DRAM_ROOFLINE_CACHE = resolve_host_dram_roofline(probe_host_hardware())
+            except Exception:
+                _HOST_DRAM_ROOFLINE_CACHE = (None, None)
+        return _HOST_DRAM_ROOFLINE_CACHE
+
+    explicit_peak: float | None = None
+    raw_peak = hw.get("host_peak_dram_gb_s")
+    if _is_real_number(raw_peak):
+        pf = float(raw_peak)
+        if math.isfinite(pf) and pf > 0.0:
+            explicit_peak = pf
+
+    explicit_slc: int | None = None
+    raw_slc = hw.get("l2_slc_bytes")
+    if _is_real_number(raw_slc):
+        sf = float(raw_slc)
+        if math.isfinite(sf) and sf >= 0.0:
+            explicit_slc = int(sf)
+
+    prof_peak: float | None = None
+    prof_slc: int | None = None
+    profile = _match_apple_silicon_profile(hw)
+    if profile is not None:
+        fam = str(profile["chip_family"])
+        gpu_cores = hw.get("gpu_cores")
+        if fam in _LOW_BIN_MAX_ROOFLINE and _is_real_number(gpu_cores) and int(gpu_cores) == 32:
+            prof_peak, prof_slc = _LOW_BIN_MAX_ROOFLINE[fam]
+        else:
+            prof_peak = float(profile["nominal_bw_gbs"])
+            prof_slc = _CHIP_L2_SLC_BYTES.get(fam, _DEFAULT_FALLBACK_L2_SLC_BYTES)
+        p_l2 = hw.get("perflevel0_l2_bytes")
+        if isinstance(p_l2, numbers.Integral) and not isinstance(p_l2, (bool, np.bool_)) and int(p_l2) > 0:
+            prof_slc = max(prof_slc, int(p_l2))
+
+    return (
+        explicit_peak if explicit_peak is not None else prof_peak,
+        explicit_slc if explicit_slc is not None else prof_slc,
+    )
+
+
+def check_roofline_bw_sanity(
+    gb_s: float,
+    working_set_bytes: int | float,
+    *,
+    host_peak_dram_gb_s: float | None = None,
+    l2_slc_bytes: int | None = None,
+    max_ratio: float = DEFAULT_ROOFLINE_BW_SANITY_MULTIPLIER,
+    label: str = "",
+    hw: Mapping[str, Any] | None = None,
+    warn: bool = False,
+) -> dict[str, Any]:
+    """Flag physically impossible DRAM BW (`gb_s > max_ratio * host_peak_dram_gb_s`) on out-of-cache working sets.
+
+    Designed to catch silent MLX lazy-evaluation DCE (`MLX_BENCH_UNCHAINED_LOOP_DCE`) or warm-cache
+    confounds in benchmark receipts with zero overhead when `host_peak_dram_gb_s` and `l2_slc_bytes`
+    are supplied (or cached via `resolve_host_dram_roofline`). In-cache working sets
+    (`working_set_bytes <= l2_slc_bytes`) and realistic DRAM readings (`<= 1.05x` nominal peak)
+    stay silent.
+    """
+    if not _is_real_number(gb_s):
+        raise ValueError(f"gb_s must be a finite non-negative number, got {gb_s!r}")
+    measured_gb_s = float(gb_s)
+    if not math.isfinite(measured_gb_s) or measured_gb_s < 0.0:
+        raise ValueError(f"gb_s must be finite and >= 0.0, got {gb_s!r}")
+
+    if not _is_real_number(working_set_bytes):
+        raise ValueError(f"working_set_bytes must be a finite non-negative number, got {working_set_bytes!r}")
+    ws_f = float(working_set_bytes)
+    if not math.isfinite(ws_f) or ws_f < 0.0:
+        raise ValueError(f"working_set_bytes must be finite and >= 0, got {working_set_bytes!r}")
+    ws_bytes = int(ws_f)
+
+    if not _is_real_number(max_ratio):
+        raise ValueError(f"max_ratio must be finite and > 0.0, got {max_ratio!r}")
+    ratio_limit = float(max_ratio)
+    if not math.isfinite(ratio_limit) or ratio_limit <= 0.0:
+        raise ValueError(f"max_ratio must be finite and > 0.0, got {max_ratio!r}")
+
+    peak_gb_s: float | None = None
+    if host_peak_dram_gb_s is not None:
+        if not _is_real_number(host_peak_dram_gb_s):
+            raise ValueError(f"host_peak_dram_gb_s must be finite and > 0.0, got {host_peak_dram_gb_s!r}")
+        peak_gb_s = float(host_peak_dram_gb_s)
+        if not math.isfinite(peak_gb_s) or peak_gb_s <= 0.0:
+            raise ValueError(f"host_peak_dram_gb_s must be finite and > 0.0, got {host_peak_dram_gb_s!r}")
+
+    cache_bytes: int | None = None
+    if l2_slc_bytes is not None:
+        if not _is_real_number(l2_slc_bytes):
+            raise ValueError(f"l2_slc_bytes must be finite and >= 0, got {l2_slc_bytes!r}")
+        slc_f = float(l2_slc_bytes)
+        if not math.isfinite(slc_f) or slc_f < 0.0:
+            raise ValueError(f"l2_slc_bytes must be finite and >= 0, got {l2_slc_bytes!r}")
+        cache_bytes = int(slc_f)
+
+    if peak_gb_s is None or cache_bytes is None:
+        det_peak, det_slc = resolve_host_dram_roofline(hw)
+        if peak_gb_s is None:
+            peak_gb_s = det_peak
+        if cache_bytes is None:
+            cache_bytes = det_slc if det_slc is not None else (
+                _DEFAULT_FALLBACK_L2_SLC_BYTES if peak_gb_s is not None else None
+            )
+
+    out_of_cache = bool(cache_bytes is not None and ws_bytes > cache_bytes)
+    threshold_gb_s: float | None = None
+    bw_ratio: float | None = None
+    suspect = False
+    warning_msg: str | None = None
+
+    if peak_gb_s is not None and cache_bytes is not None:
+        threshold_gb_s = peak_gb_s * ratio_limit
+        bw_ratio = measured_gb_s / peak_gb_s
+        if out_of_cache and measured_gb_s > threshold_gb_s:
+            suspect = True
+            mib = 1024.0 * 1024.0
+            tag = f"[{label}] " if str(label).strip() else ""
+            warning_msg = (
+                f"{SUSPECT_DCE_OR_CACHE_HIT_CODE}: {tag}measured effective BW {measured_gb_s:.2f} GB/s "
+                f"exceeds {ratio_limit:.2f}x host peak DRAM {peak_gb_s:.2f} GB/s "
+                f"({bw_ratio:.2f}x, threshold {threshold_gb_s:.2f} GB/s) on out-of-cache working set "
+                f"{ws_bytes / mib:.2f} MiB > {cache_bytes / mib:.2f} MiB L2/SLC; "
+                f"likely MLX lazy-eval DCE or warm-cache confound."
+            )
+            if warn:
+                warnings.warn(warning_msg, RuntimeWarning, stacklevel=2)
+
+    return {
+        "ok": not suspect,
+        "suspect": suspect,
+        "code": SUSPECT_DCE_OR_CACHE_HIT_CODE if suspect else None,
+        "warning": warning_msg,
+        "measured_gb_s": round(measured_gb_s, 3),
+        "host_peak_dram_gb_s": round(peak_gb_s, 3) if peak_gb_s is not None else None,
+        "max_ratio": round(ratio_limit, 4),
+        "threshold_gb_s": round(threshold_gb_s, 3) if threshold_gb_s is not None else None,
+        "bw_ratio": round(bw_ratio, 4) if bw_ratio is not None else None,
+        "working_set_bytes": ws_bytes,
+        "l2_slc_bytes": cache_bytes,
+        "out_of_cache": out_of_cache,
+        "label": str(label),
+    }
+
+
 def collect_env_telemetry() -> dict[str, Any]:
     """Collect host silicon, OS/build, Xcode SDK, MLX version, NAX, and TF32 benchmark telemetry."""
     hw = probe_host_hardware()
+    host_peak_dram_gb_s, l2_slc_bytes = resolve_host_dram_roofline(hw)
     return {
         "brand": hw.get("brand"),
         "chip_family": hw.get("chip_family"),
@@ -879,6 +1114,8 @@ def collect_env_telemetry() -> dict[str, Any]:
         "cpu_topology": hw.get("cpu_topology"),
         "mem_gb": hw.get("mem_gb"),
         "thunderbolt": hw.get("thunderbolt"),
+        "host_peak_dram_gb_s": host_peak_dram_gb_s,
+        "l2_slc_bytes": l2_slc_bytes,
         "supports_apple10_nax": supports_apple10_nax(hw),
         "supports_metal4_bf16": supports_metal4_bf16(hw),
         "supports_placement_sparse": hw.get("supports_placement_sparse"),
@@ -1024,6 +1261,11 @@ def interleaved_abba(
     use_wired_limit: bool = False,
     wired_limit_bytes: int | None = None,
     include_telemetry: bool = True,
+    working_set_bytes: int | None = None,
+    host_peak_dram_gb_s: float | None = None,
+    l2_slc_bytes: int | None = None,
+    bw_sanity_max_ratio: float = DEFAULT_ROOFLINE_BW_SANITY_MULTIPLIER,
+    warn_roofline_bw: bool = True,
 ) -> dict[str, Any]:
     """Run `fn_a` and `fn_b` in interleaved `A-B-B-A` order to cancel linear thermal drift."""
     import mlx.core as mx
@@ -1058,7 +1300,7 @@ def interleaved_abba(
             (a_runs if tag == "A" else b_runs).append(res)
 
     def _agg(runs: list[dict[str, Any]]) -> dict[str, Any]:
-        keys = [k for k, v in runs[0].items() if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        keys = [k for k, v in runs[0].items() if _is_real_number(v)]
         return {k: round(float(np.median([r[k] for r in runs])), 4) for k in keys}
 
     def _drift(runs: list[dict[str, Any]]) -> dict[str, float | None]:
@@ -1090,6 +1332,42 @@ def interleaved_abba(
     }
     if include_telemetry:
         out["env_telemetry"] = collect_env_telemetry()
+
+    bw_warnings: list[dict[str, Any]] = []
+    hw_ctx = out.get("env_telemetry")
+    for arm, med in (("A", out["A_median"]), ("B", out["B_median"])):
+        arm_ws: Any = working_set_bytes if working_set_bytes is not None else med.get("working_set_bytes", med.get("weight_bytes"))
+        if arm_ws is None or not _is_real_number(arm_ws):
+            continue
+        arm_ws_f = float(arm_ws)
+        if not math.isfinite(arm_ws_f) or arm_ws_f < 0.0:
+            continue
+        for bw_key in _ROOFLINE_BW_METRIC_KEYS:
+            if bw_key not in med:
+                continue
+            bw_val = med[bw_key]
+            if not _is_real_number(bw_val):
+                continue
+            bw_f = float(bw_val)
+            if not math.isfinite(bw_f) or bw_f < 0.0:
+                continue
+            check = check_roofline_bw_sanity(
+                bw_f,
+                int(arm_ws_f),
+                host_peak_dram_gb_s=host_peak_dram_gb_s,
+                l2_slc_bytes=l2_slc_bytes,
+                max_ratio=bw_sanity_max_ratio,
+                label=f"{arm}.{bw_key}",
+                hw=hw_ctx,
+                warn=False,
+            )
+            if check["suspect"]:
+                bw_warnings.append(check)
+    out["roofline_bw_warnings"] = bw_warnings
+    if bw_warnings and warn_roofline_bw:
+        for item in bw_warnings:
+            if item.get("warning"):
+                warnings.warn(str(item["warning"]), RuntimeWarning, stacklevel=2)
     return out
 
 
@@ -1802,14 +2080,17 @@ __all__ = [
     "AneDaemonMemoryProbe",
     "DEFAULT_METAL_TRIP_FRACTION",
     "DEFAULT_PAST_ARM_MARGIN",
+    "DEFAULT_ROOFLINE_BW_SANITY_MULTIPLIER",
     "DeviceMemoryGuard",
     "DeviceMemorySnapshot",
     "EXIT_SKIP",
     "FourBucketMemoryProbe",
     "GPU_LOCK_HELD_PATH_ENV",
     "InsufficientUmaHeadroomError",
+    "SUSPECT_DCE_OR_CACHE_HIT_CODE",
     "SwapWindowInfo",
     "check_metal_working_set_headroom",
+    "check_roofline_bw_sanity",
     "check_system_quiescence",
     "check_tensor_dtypes",
     "check_uma_headroom",
@@ -1832,6 +2113,7 @@ __all__ = [
     "read_host_free_mem_gib",
     "read_host_swap_used_mib",
     "read_process_rusage_v6",
+    "resolve_host_dram_roofline",
     "run_isolated_json_worker",
     "summarize_cold_warm_latencies",
     "wired_limit",

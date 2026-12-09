@@ -1654,13 +1654,163 @@ class _MlxAstChecker(ast.NodeVisitor):
         self.dtype_stack.pop()
         self.scope_stack.pop()
 
+    @staticmethod
+    def _eval_const_int(expr: ast.AST | None) -> int | None:
+        """Evaluate simple constant integer expressions without executing arbitrary code."""
+        if expr is None:
+            return None
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, int) and not isinstance(expr.value, bool):
+            return int(expr.value)
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.UAdd, ast.USub)):
+            inner = _MlxAstChecker._eval_const_int(expr.operand)
+            if inner is None:
+                return None
+            return inner if isinstance(expr.op, ast.UAdd) else -inner
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv)):
+            lv = _MlxAstChecker._eval_const_int(expr.left)
+            rv = _MlxAstChecker._eval_const_int(expr.right)
+            if lv is None or rv is None:
+                return None
+            if isinstance(expr.op, ast.Add):
+                return lv + rv
+            if isinstance(expr.op, ast.Sub):
+                return lv - rv
+            if isinstance(expr.op, ast.Mult):
+                return lv * rv
+            if rv == 0:
+                return None
+            return lv // rv
+        return None
+
+    @staticmethod
+    def _is_trivial_unit_dynamic_range(start: ast.AST, stop: ast.AST) -> bool:
+        """Return True if `range(start, stop)` (with step 1) is provably 0 or 1 iterations."""
+        start_dump = ast.dump(start, include_attributes=False)
+        if ast.dump(stop, include_attributes=False) == start_dump:
+            return True
+        if isinstance(stop, ast.BinOp) and isinstance(stop.op, ast.Add):
+            if ast.dump(stop.left, include_attributes=False) == start_dump:
+                rhs = _MlxAstChecker._eval_const_int(stop.right)
+                if rhs is not None and rhs <= 1:
+                    return True
+            if ast.dump(stop.right, include_attributes=False) == start_dump:
+                lhs = _MlxAstChecker._eval_const_int(stop.left)
+                if lhs is not None and lhs <= 1:
+                    return True
+        elif isinstance(stop, ast.BinOp) and isinstance(stop.op, ast.Sub):
+            if ast.dump(stop.left, include_attributes=False) == start_dump:
+                rhs = _MlxAstChecker._eval_const_int(stop.right)
+                if rhs is not None and rhs >= -1:
+                    return True
+        return False
+
+    @staticmethod
+    def _const_range_len(start: int, stop: int, step: int) -> int:
+        if step > 0:
+            return max(0, (stop - start + step - 1) // step)
+        if step < 0:
+            return max(0, (start - stop - step - 1) // (-step))
+        return 0
+
+    @staticmethod
+    def _has_dynamic_leaf(expr: ast.AST) -> bool:
+        """Return True if `expr` contains a non-constant runtime reference (e.g. Name/Attribute/Call/Subscript)."""
+        return any(isinstance(sub, (ast.Name, ast.Attribute, ast.Call, ast.Subscript)) for sub in ast.walk(expr))
+
+    @classmethod
+    def _parse_range_iteration_bound(cls, it: ast.AST) -> tuple[bool, int | None, str]:
+        """Parse `range(...)` loop iterator into `(should_check, const_iters_or_None, description)`."""
+        if not (isinstance(it, ast.Call) and _attr_chain(it.func) == "range" and 1 <= len(it.args) <= 3 and not it.keywords):
+            return False, None, ""
+        const_args = [cls._eval_const_int(arg) for arg in it.args]
+        if all(v is not None for v in const_args):
+            if len(const_args) == 1:
+                n_val = max(0, int(const_args[0]))  # type: ignore[arg-type]
+            elif len(const_args) == 2:
+                n_val = max(0, int(const_args[1]) - int(const_args[0]))  # type: ignore[arg-type]
+            else:
+                step = int(const_args[2])  # type: ignore[arg-type]
+                if step == 0:
+                    return False, None, ""
+                n_val = cls._const_range_len(int(const_args[0]), int(const_args[1]), step)  # type: ignore[arg-type]
+            if n_val < 2:
+                return False, None, ""
+            return True, n_val, f"{n_val} iterations"
+
+        allowed_dynamic = (ast.Name, ast.Attribute, ast.BinOp, ast.UnaryOp, ast.Subscript, ast.Call)
+        for arg, cval in zip(it.args, const_args):
+            if cval is not None:
+                continue
+            if not isinstance(arg, allowed_dynamic) or not cls._has_dynamic_leaf(arg):
+                return False, None, ""
+        if (len(it.args) == 2 or (len(it.args) == 3 and const_args[2] == 1)) and cls._is_trivial_unit_dynamic_range(
+            it.args[0], it.args[1]
+        ):
+            return False, None, ""
+        if len(it.args) == 3 and const_args[2] == 0:
+            return False, None, ""
+        try:
+            desc = ast.unparse(it)
+        except Exception:
+            desc = "range(...)"
+        return True, None, desc
+
+    @staticmethod
+    def _is_compute_rhs(expr: ast.AST | None) -> bool:
+        """Return True when RHS represents a lazy MLX compute expression (call, indexed call, or binop)."""
+        cur = expr
+        while isinstance(cur, ast.Subscript):
+            cur = cur.value
+        return isinstance(cur, (ast.Call, ast.BinOp))
+
+    def _collect_overwritten_assigns(
+        self,
+        stmts: Sequence[ast.stmt],
+        loaded_in_body: set[str],
+        overwritten: set[str],
+    ) -> None:
+        """Recursively collect unchained compute assignments inside a loop body, skipping nested defs/classes."""
+        for bstmt in stmts:
+            if self._line_has_ignore(bstmt.lineno, "dce"):
+                continue
+            if isinstance(bstmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(bstmt, (ast.With, ast.AsyncWith, ast.If, ast.Try, ast.For, ast.AsyncFor, ast.While)):
+                self._collect_overwritten_assigns(bstmt.body, loaded_in_body, overwritten)
+                if isinstance(bstmt, (ast.If, ast.Try, ast.For, ast.AsyncFor, ast.While)) and bstmt.orelse:
+                    self._collect_overwritten_assigns(bstmt.orelse, loaded_in_body, overwritten)
+                if isinstance(bstmt, ast.Try):
+                    for h in bstmt.handlers:
+                        if not self._line_has_ignore(h.lineno, "dce"):
+                            self._collect_overwritten_assigns(h.body, loaded_in_body, overwritten)
+                    if bstmt.finalbody:
+                        self._collect_overwritten_assigns(bstmt.finalbody, loaded_in_body, overwritten)
+                continue
+            target_names: list[str] = []
+            rhs: ast.AST | None = None
+            if isinstance(bstmt, ast.Assign) and len(bstmt.targets) == 1:
+                tgt = bstmt.targets[0]
+                rhs = bstmt.value
+                if isinstance(tgt, ast.Name):
+                    target_names = [tgt.id]
+                elif isinstance(tgt, (ast.Tuple, ast.List)) and tgt.elts and all(isinstance(e, ast.Name) for e in tgt.elts):
+                    target_names = [e.id for e in tgt.elts if isinstance(e, ast.Name)]
+            elif isinstance(bstmt, ast.AnnAssign) and isinstance(bstmt.target, ast.Name) and bstmt.value is not None:
+                target_names = [bstmt.target.id]
+                rhs = bstmt.value
+            if target_names and self._is_compute_rhs(rhs):
+                # If any target of a tuple/single unpack is loaded in the body (e.g. `q, lse = fn(q)`),
+                # the call has a loop-carried dependency and its outputs are not silently DCE'd.
+                if not any(name in loaded_in_body for name in target_names):
+                    overwritten.update(target_names)
+
     def _check_unchained_loop_dce(self, stmts: Sequence[ast.stmt]) -> None:
         """Detect `for _ in range(N): out = op(x)` followed by `mx.eval(out)` (silent MLX lazy-DCE)."""
         for idx in range(len(stmts)):
             st = stmts[idx]
-            if isinstance(st, (ast.If, ast.With, ast.AsyncWith, ast.Try)):
+            if isinstance(st, (ast.If, ast.With, ast.AsyncWith, ast.Try, ast.For, ast.AsyncFor, ast.While)):
                 self._check_unchained_loop_dce(st.body)
-                if isinstance(st, ast.If) and st.orelse:
+                if isinstance(st, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try)) and st.orelse:
                     self._check_unchained_loop_dce(st.orelse)
                 if isinstance(st, ast.Try):
                     for h in st.handlers:
@@ -1671,32 +1821,23 @@ class _MlxAstChecker(ast.NodeVisitor):
                 continue
             if self._line_has_ignore(st.lineno, "dce"):
                 continue
-            # Require `for ... in range(N)` with constant N >= 2
-            it = st.iter
-            if not (isinstance(it, ast.Call) and _attr_chain(it.func) == "range" and it.args):
+            should_check, n_val, iter_desc = self._parse_range_iteration_bound(st.iter)
+            if not should_check:
                 continue
-            n_val = None
-            if len(it.args) == 1 and isinstance(it.args[0], ast.Constant) and isinstance(it.args[0].value, int):
-                n_val = int(it.args[0].value)
-            elif (
-                len(it.args) == 2
-                and isinstance(it.args[0], ast.Constant)
-                and isinstance(it.args[1], ast.Constant)
-                and isinstance(it.args[0].value, int)
-                and isinstance(it.args[1].value, int)
-            ):
-                n_val = int(it.args[1].value) - int(it.args[0].value)
-            if n_val is None or n_val < 2:
-                continue
-            # Check next statement is `mx.eval(...)`
+            # Check next statement is `mx.eval(...)` (or simple `if out is not None: mx.eval(out)` guard)
             nxt = stmts[idx + 1]
+            eval_stmt: ast.stmt = nxt
+            if isinstance(nxt, ast.If) and len(nxt.body) == 1 and not nxt.orelse:
+                eval_stmt = nxt.body[0]
             if not (
-                isinstance(nxt, ast.Expr)
-                and isinstance(nxt.value, ast.Call)
-                and _attr_chain(nxt.value.func) in ("mx.eval", "mx.async_eval")
+                isinstance(eval_stmt, ast.Expr)
+                and isinstance(eval_stmt.value, ast.Call)
+                and _attr_chain(eval_stmt.value.func) in ("mx.eval", "mx.async_eval")
             ):
                 continue
-            eval_vars = {a.id for a in nxt.value.args if isinstance(a, ast.Name)}
+            if self._line_has_ignore(nxt.lineno, "dce") or self._line_has_ignore(eval_stmt.lineno, "dce"):
+                continue
+            eval_vars = {a.id for a in eval_stmt.value.args if isinstance(a, ast.Name)}
             if not eval_vars:
                 continue
             # Skip if loop body already evaluates, appends, or references the eval'd var as an input
@@ -1718,22 +1859,32 @@ class _MlxAstChecker(ast.NodeVisitor):
                     loaded_in_body.add(sub.id)
             if body_has_sync_or_collect:
                 continue
-            for bstmt in st.body:
-                if (
-                    isinstance(bstmt, ast.Assign)
-                    and len(bstmt.targets) == 1
-                    and isinstance(bstmt.targets[0], ast.Name)
-                    and isinstance(bstmt.value, ast.Call)
-                ):
-                    overwritten.add(bstmt.targets[0].id)
+            self._collect_overwritten_assigns(st.body, loaded_in_body, overwritten)
             dce_vars = sorted((overwritten & eval_vars) - loaded_in_body)
             if dce_vars:
+                if n_val is not None:
+                    msg = (
+                        f"Loop overwrites {dce_vars} across {n_val} iterations without chaining or `mx.eval` inside the loop; "
+                        f"MLX lazy evaluation silently drops the first {n_val - 1} iterations. "
+                        f"Chain data dependencies across iterations or collect into a list before `mx.eval(*outs)`."
+                    )
+                else:
+                    msg = (
+                        f"Loop overwrites {dce_vars} across `{iter_desc}` without chaining or `mx.eval` inside the loop; "
+                        f"MLX lazy evaluation silently drops all iterations except the last. "
+                        f"Chain data dependencies across iterations, collect into a list before `mx.eval(*outs)`, "
+                        f"or annotate `# guard: allow-dce` if single-iteration / intentional."
+                    )
                 self._emit(
                     "MLX_BENCH_UNCHAINED_LOOP_DCE",
                     "warning",
                     st.lineno,
-                    f"Loop overwrites {dce_vars} across {n_val} iterations without chaining or `mx.eval` inside the loop; MLX lazy evaluation silently drops the first {n_val - 1} iterations. Chain data dependencies across iterations or collect into a list before `mx.eval(*outs)`.",
+                    msg,
                 )
+
+    def visit_Module(self, node: ast.Module) -> None:
+        self._check_unchained_loop_dce(node.body)
+        self.generic_visit(node)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._enter_function_scope(node)
