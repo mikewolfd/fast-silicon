@@ -1337,21 +1337,52 @@ def test_w1_longembed_corpus_cap_windowed_maxsim_and_cache_keys_cpu(
     capped_50, n_gold_50 = showcase.select_capped_longembed_corpus(pack, corpus_cap=50)
     assert len(capped_50) == 50
     assert n_gold_50 == 2
-    assert "z_gold_0" in capped_50 and "z_gold_1" in capped_50
+    assert capped_50 == sorted(capped_50)
+    assert capped_50[:2] == ["d_0000", "d_0001"]
+    assert capped_50[-2:] == ["z_gold_0", "z_gold_1"]
+
+    # Constant-vector collapsed model MUST NOT artificially get top-10 credit via gold-first index bias!
+    const_q = np.ones((2, 4), dtype=np.float32) / 2.0
+    const_w = np.ones((len(capped_50), 4), dtype=np.float32) / 2.0
+    const_off = np.arange(len(capped_50) + 1, dtype=np.int32)
+    ev_const = showcase.evaluate_windowed_maxsim_rankings(
+        ["q0", "q1"], const_q, capped_50, const_w, const_off, pack["qrels"], agg="maxsim", k=10
+    )
+    assert ev_const["ndcg@10"] == 0.0
+    ev_k5 = showcase.evaluate_windowed_maxsim_rankings(
+        ["q0", "q1"], const_q, capped_50, const_w, const_off, pack["qrels"], agg="maxsim", k=5
+    )
+    assert set(ev_k5.keys()) == {"n_docs", "ndcg@5", "mrr@5", "recall@5"}
+    ev_empty_k5 = showcase.evaluate_windowed_maxsim_rankings(
+        [], np.zeros((0, 4), dtype=np.float32), [], np.zeros((0, 4), dtype=np.float32), np.zeros((1,), dtype=np.int32), {}, k=5
+    )
+    assert set(ev_empty_k5.keys()) == {"n_docs", "ndcg@5", "mrr@5", "recall@5"}
+
+    # _encode_multivector_via_ctx safely skips an empty 1D array (0,) instead of reshaping to (1, 0)
+    fw_empty1d, off_empty1d = showcase._encode_multivector_via_ctx(
+        ["d0", "d1"],
+        ["valid text", "empty out"],
+        lambda _grps: [np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), np.array([], dtype=np.float32)],
+        embed_dim=4,
+    )
+    assert fw_empty1d.shape == (1, 4)
+    assert off_empty1d.tolist() == [0, 1, 1]
 
     capped_12, n_gold_12 = showcase.select_capped_longembed_corpus(pack, corpus_cap=12)
     assert len(capped_12) == 12
     assert n_gold_12 == 2
+    assert capped_12 == sorted(capped_12)
     assert "z_gold_0" in capped_12 and "z_gold_1" in capped_12
 
-    # When gold count exceeds cap, keep 100% of gold docs (never drop gold!)
+    # When gold count exceeds cap, keep 100% of gold docs in canonical sorted order (never drop gold!)
     many_gold_pack = {
-        "corpus": {f"g_{i}": f"gold {i}" for i in range(15)},
-        "queries": {f"q_{i}": f"query {i}" for i in range(15)},
-        "qrels": {f"q_{i}": {f"g_{i}": 1.0} for i in range(15)},
+        "corpus": {f"g_{i:02d}": f"gold {i}" for i in range(15)},
+        "queries": {f"q_{i:02d}": f"query {i}" for i in range(15)},
+        "qrels": {f"q_{i:02d}": {f"g_{i:02d}": 1.0} for i in range(15)},
     }
     capped_gold, n_gold_all = showcase.select_capped_longembed_corpus(many_gold_pack, corpus_cap=10)
     assert len(capped_gold) == 15 and n_gold_all == 15
+    assert capped_gold == sorted(capped_gold)
 
     # 2. fast-pplx & public-pplx both run capped LongEmbed + w512_ov64 windowed MaxSim
     monkeypatch.setattr(fs_bench, "wired_limit", lambda *_a, **_kw: nullcontext(None))
@@ -1774,6 +1805,14 @@ def test_w3_ovis_weight_and_dpi_honesty_and_cache_key_cpu(
     assert p_pub_ocr["render_dpi"] == 300
     assert seen_scales and all(sc == pytest.approx(300.0 / 72.0) for sc in seen_scales)
 
+    # HF snapshot directory under .../models--<org>--<repo>/snapshots/<sha> decodes cleanly to <org>/<repo>
+    hf_ocr_mock = SimpleNamespace(
+        _ovis=SimpleNamespace(
+            model_dir=Path("/cache/hub/models--mlx-community--OvisOCR2-8bit/snapshots/703d23a97d7e6474c7b53e991d6606362d10773f")
+        )
+    )
+    assert showcase._resolve_fast_ocr_model_id(hf_ocr_mock) == "mlx-community/OvisOCR2-8bit"
+
 
 def test_w2b_public_gpt_oss_incomplete_snapshot_validation_cpu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1821,7 +1860,70 @@ def test_w2b_public_gpt_oss_incomplete_snapshot_validation_cpu(
     assert ad.default_label == "mlx_lm_mxfp4_q4"
     assert load_calls == [str(good_q4)]
 
-    # 3. Both missing -> raises Missing cached HF snapshot
+    # stock_hf_model_files also skips incomplete Q8 and returns files from complete Q4!
+    q4_files = opb.stock_hf_model_files("public-gpt-oss")
+    assert set(q4_files) == {(good_q4 / "config.json").resolve(), (good_q4 / "model.safetensors").resolve()}
+
+    # 3. Sharded model.safetensors.index.json validation: complete, partial, corrupt/empty, & path-traversal
+    sharded_ok = tmp_path / "sharded_complete"
+    sharded_ok.mkdir()
+    (sharded_ok / "config.json").write_text('{"model_type": "gpt_oss"}', encoding="utf-8")
+    (sharded_ok / "model-00001-of-00002.safetensors").write_bytes(b"shard1")
+    (sharded_ok / "model-00002-of-00002.safetensors").write_bytes(b"shard2")
+    (sharded_ok / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"w1": "model-00001-of-00002.safetensors", "w2": "model-00002-of-00002.safetensors"}}),
+        encoding="utf-8",
+    )
+    assert opb._has_complete_safetensors_snapshot(sharded_ok) is True
+
+    sharded_partial = tmp_path / "sharded_partial"
+    sharded_partial.mkdir()
+    (sharded_partial / "config.json").write_text('{"model_type": "gpt_oss"}', encoding="utf-8")
+    (sharded_partial / "model-00001-of-00002.safetensors").write_bytes(b"shard1")
+    (sharded_partial / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"w1": "model-00001-of-00002.safetensors", "w2": "model-00002-of-00002.safetensors"}}),
+        encoding="utf-8",
+    )
+    assert opb._has_complete_safetensors_snapshot(sharded_partial) is False
+
+    # Partial sharded Q8 falls back to complete Q4 (and raises FileNotFoundError if Q4 absent!)
+    load_calls.clear()
+    monkeypatch.setattr(
+        opb,
+        "resolve_hf_snapshot",
+        lambda repo: sharded_partial if repo == "mlx-community/gpt-oss-20b-MXFP4-Q8" else None,
+    )
+    with pytest.raises(FileNotFoundError, match=r"Incomplete HF snapshot.*missing config\.json or \*\.safetensors"):
+        opb.build_public_llm_adapter("public-gpt-oss", batch_size=4, host_mem_gb=48.0)
+    assert load_calls == []
+
+    monkeypatch.setattr(
+        opb,
+        "resolve_hf_snapshot",
+        lambda repo: sharded_partial
+        if repo == "mlx-community/gpt-oss-20b-MXFP4-Q8"
+        else (good_q4 if repo == "mlx-community/gpt-oss-20b-MXFP4-Q4" else None),
+    )
+    ad_fb = opb.build_public_llm_adapter("public-gpt-oss", batch_size=4, host_mem_gb=48.0)
+    assert ad_fb.default_label == "mlx_lm_mxfp4_q4"
+    assert load_calls == [str(good_q4)]
+
+    # Corrupt JSON, empty index, empty weight_map, and path-traversal shard name MUST all return False
+    for case_name, idx_content in (
+        ("corrupt_json", "{not valid json"),
+        ("empty_index", ""),
+        ("empty_weight_map", json.dumps({"weight_map": {}})),
+        ("non_str_shard", json.dumps({"weight_map": {"w1": ["bad.safetensors"]}})),
+        ("path_traversal", json.dumps({"weight_map": {"w1": "../good_q4/model.safetensors"}})),
+    ):
+        bad_dir = tmp_path / f"sharded_{case_name}"
+        bad_dir.mkdir()
+        (bad_dir / "config.json").write_text('{"model_type": "gpt_oss"}', encoding="utf-8")
+        (bad_dir / "model.safetensors").write_bytes(b"decoy_shard")
+        (bad_dir / "model.safetensors.index.json").write_text(idx_content, encoding="utf-8")
+        assert opb._has_complete_safetensors_snapshot(bad_dir) is False, case_name
+
+    # 4. Both missing -> raises Missing cached HF snapshot
     load_calls.clear()
     monkeypatch.setattr(opb, "resolve_hf_snapshot", lambda _repo: None)
     with pytest.raises(FileNotFoundError, match="Missing cached HF snapshot"):

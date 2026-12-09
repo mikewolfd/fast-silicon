@@ -1687,11 +1687,18 @@ def stock_hf_model_files(pkg_name: str) -> list[Path]:
         staged_snap, _ = resolve_public_cat5_vlm_snapshot(pkg_name)
         if staged_snap is not None:
             return [path.resolve() for path in staged_snap.rglob("*") if path.is_file()]
+    fallback_snap: Path | None = None
     for repo in _STOCK_HF_REPOS.get(pkg_name, ()):
         snapshot = resolve_hf_snapshot(repo)
-        if snapshot is not None:
+        if snapshot is None:
+            continue
+        if _has_complete_safetensors_snapshot(snapshot):
             # Hugging Face snapshots can contain symlinks into a sibling blobs directory.
             return [path.resolve() for path in snapshot.rglob("*") if path.is_file()]
+        if fallback_snap is None:
+            fallback_snap = snapshot
+    if fallback_snap is not None:
+        return [path.resolve() for path in fallback_snap.rglob("*") if path.is_file()]
     return []
 
 
@@ -4063,8 +4070,31 @@ def resolve_cat5_native_prompt(pkg_name: str, *, task_kind: str = "page") -> str
 def _has_complete_safetensors_snapshot(snap: Path | None) -> bool:
     if snap is None or not snap.is_dir() or not (snap / "config.json").is_file():
         return False
+    idx_path = snap / "model.safetensors.index.json"
+    if idx_path.exists() or idx_path.is_symlink():
+        if not idx_path.is_file() or idx_path.stat().st_size <= 0:
+            return False
+        try:
+            data = json.loads(idx_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        weight_map = data.get("weight_map")
+        if not isinstance(weight_map, dict) or not weight_map:
+            return False
+        shards: set[str] = set()
+        for rel in weight_map.values():
+            if not isinstance(rel, str) or not rel or Path(rel).name != rel:
+                return False
+            shards.add(rel)
+        for rel in shards:
+            shard_p = snap / rel
+            if not shard_p.is_file() or shard_p.stat().st_size <= 0:
+                return False
+        return True
     files = list(snap.glob("*.safetensors"))
-    return bool(files) and all(f.exists() and f.stat().st_size > 0 for f in files)
+    return bool(files) and all(f.is_file() and f.stat().st_size > 0 for f in files)
 
 
 def resolve_public_cat5_vlm_snapshot(pkg_name: str) -> tuple[Path | None, str]:

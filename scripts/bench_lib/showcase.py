@@ -327,6 +327,16 @@ def _resolve_stock_snapshot_sha(stock_pkg: str) -> str:
     return "unpinned"
 
 
+def _canonical_model_id_from_dir(raw_path: str | Path) -> str:
+    """Decode HF cache snapshot dirs ``.../models--<org>--<repo>/snapshots/<sha>`` into ``<org>/<repo>``."""
+    p = Path(str(raw_path)).expanduser()
+    if p.parent.name == "snapshots" and p.parent.parent.name.startswith("models--"):
+        parts = p.parent.parent.name[len("models--") :].split("--", 1)
+        if len(parts) == 2 and parts[0] and parts[1]:
+            return f"{parts[0]}/{parts[1]}"
+    return p.name
+
+
 def _resolve_fast_ocr_model_id(ocr: Any | None = None) -> str:
     """Resolve a canonical, leak-free ``model_id`` for ``fast-ocr`` without eagerly importing MLX."""
     from _outcome_public_backends import _has_complete_safetensors_snapshot
@@ -335,14 +345,14 @@ def _resolve_fast_ocr_model_id(ocr: Any | None = None) -> str:
         ovis_eng = getattr(ocr, "_ovis", None)
         mdir = getattr(ovis_eng, "model_dir", None)
         if mdir:
-            return Path(str(mdir)).name
+            return _canonical_model_id_from_dir(mdir)
         mpath = getattr(ocr, "model_path", None)
         if mpath:
-            return Path(str(mpath)).name
+            return _canonical_model_id_from_dir(mpath)
 
     env_model = os.environ.get("FAST_OCR_MODEL_DIR", "").strip()
     if env_model:
-        return Path(env_model).expanduser().name
+        return _canonical_model_id_from_dir(env_model)
 
     x4v_env = os.environ.get("FAST_OCR_OVIS3_X4V_MODEL_DIR", "").strip()
     x4v_cands = [Path(x4v_env).expanduser()] if x4v_env else []
@@ -652,7 +662,7 @@ def select_capped_longembed_corpus(
     gold_set = set(gold_dids)
     target = max(len(gold_dids), max(1, int(corpus_cap)))
     distractors = [did for did in sorted(corpus.keys()) if did not in gold_set][: max(0, target - len(gold_dids))]
-    return gold_dids + distractors, len(gold_dids)
+    return sorted(gold_dids + distractors), len(gold_dids)
 
 
 def _encode_multivector_via_ctx(
@@ -681,10 +691,11 @@ def _encode_multivector_via_ctx(
     mats_out: list[np.ndarray] = []
     for mat in ctx_mats:
         arr = np.asarray(mat, dtype=np.float32)
+        if arr.size == 0:
+            offsets.append(offsets[-1])
+            continue
         if arr.ndim == 1:
             arr = arr.reshape(1, -1)
-        if arr.shape[0] == 0:
-            arr = np.zeros((1, embed_dim), dtype=np.float32)
         mats_out.append(arr)
         offsets.append(offsets[-1] + int(arr.shape[0]))
     flat_wins = np.vstack(mats_out) if mats_out else np.zeros((0, embed_dim), dtype=np.float32)
@@ -707,16 +718,17 @@ def evaluate_windowed_maxsim_rankings(
     from fast_shared.outcome_eval.retrieval import check_embedding_validity, dcg_at_k
     from fast_shared.retrieval_index import score_document_windows
 
+    k_int = int(k)
     q_arr = np.asarray(q_vecs, dtype=np.float64)
     w_arr = np.asarray(flat_wins, dtype=np.float64)
     if q_arr.size == 0 or w_arr.size == 0 or not d_ids:
-        return {"n_docs": len(d_ids), "ndcg@10": 0.0, "mrr@10": 0.0, "recall@10": 0.0}
+        return {"n_docs": len(d_ids), f"ndcg@{k_int}": 0.0, f"mrr@{k_int}": 0.0, f"recall@{k_int}": 0.0}
     win_sims = q_arr @ w_arr.T
     doc_sims = score_document_windows(win_sims, doc_offsets, agg=agg)  # type: ignore[arg-type]
     q_ok = check_embedding_validity(q_vecs, expect_unit_norm=True)
     d_ok = bool(np.all(check_embedding_validity(flat_wins, expect_unit_norm=True)))
     avail_dids = set(d_ids)
-    eff_k = min(int(k), len(d_ids))
+    eff_k = min(k_int, len(d_ids))
     per_ndcg: list[float] = []
     per_mrr: list[float] = []
     per_rec: list[float] = []
@@ -732,15 +744,15 @@ def evaluate_windowed_maxsim_rankings(
             continue
         order = np.argsort(-row_sim, kind="mergesort")[:eff_k]
         rels = [pos.get(d_ids[int(di)], 0.0) for di in order]
-        idcg = dcg_at_k(sorted(pos.values(), reverse=True), k)
-        per_ndcg.append((dcg_at_k(rels, k) / idcg) if idcg > 0.0 else 0.0)
+        idcg = dcg_at_k(sorted(pos.values(), reverse=True), k_int)
+        per_ndcg.append((dcg_at_k(rels, k_int) / idcg) if idcg > 0.0 else 0.0)
         per_mrr.append(next((1.0 / float(ri + 1) for ri, rv in enumerate(rels) if rv > 0.0), 0.0))
         per_rec.append(float(sum(1 for rv in rels if rv > 0.0)) / float(len(pos)))
     return {
         "n_docs": len(d_ids),
-        "ndcg@10": float(np.mean(per_ndcg)) if per_ndcg else 0.0,
-        "mrr@10": float(np.mean(per_mrr)) if per_mrr else 0.0,
-        "recall@10": float(np.mean(per_rec)) if per_rec else 0.0,
+        f"ndcg@{k_int}": float(np.mean(per_ndcg)) if per_ndcg else 0.0,
+        f"mrr@{k_int}": float(np.mean(per_mrr)) if per_mrr else 0.0,
+        f"recall@{k_int}": float(np.mean(per_rec)) if per_rec else 0.0,
     }
 
 
