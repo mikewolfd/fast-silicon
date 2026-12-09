@@ -156,6 +156,7 @@ def _outer_gpu_lock(
     lock_path: str | Path | None = None,
     *,
     min_free_mem_gib: float | None = None,
+    use_queue: bool = False,
 ) -> Iterator[SwapWindowInfo | None]:
     eff_lock = (
         lock_path
@@ -166,8 +167,34 @@ def _outer_gpu_lock(
         eff_lock,
         label="benchmark_hardest",
         min_free_mem_gib=min_free_mem_gib,
+        use_queue=bool(use_queue),
     ) as info:
         yield info
+
+
+_SHOWCASE_WORKLOAD_ALIASES: dict[str, str] = {
+    "1": "bulk_indexing",
+    "2": "shared_prefix_etl",
+    "3": "mixed_pdf_ocr",
+    "4": "capacity_cliff",
+    "5": "cpu_hybrid_100k",
+}
+
+
+def _normalize_showcase_workloads(raw: str | Sequence[str] | None) -> list[str]:
+    """Normalize Showcase workload names or 1..5 aliases into canonical workload names."""
+    from bench_lib.showcase import WORKLOAD_NAMES, parse_workloads_arg
+
+    if raw is None:
+        return list(WORKLOAD_NAMES)
+    if isinstance(raw, str):
+        toks = [t.strip().lower() for t in raw.split(",") if t.strip()]
+    else:
+        toks = [str(t).strip().lower() for t in raw if str(t).strip()]
+    if not toks or "all" in toks:
+        return list(WORKLOAD_NAMES)
+    mapped = [_SHOWCASE_WORKLOAD_ALIASES.get(t, t) for t in toks]
+    return parse_workloads_arg(mapped)
 
 
 def run_cpu_vpack_kernel_leg(*, compact: bool = False) -> dict[str, Any]:
@@ -329,7 +356,11 @@ def _resolve_plan(
     host_mem_gb: float,
 ) -> dict[str, Any]:
     """Build deterministic execution plan for the selected profile and flags."""
-    if getattr(args, "text_2m", False):
+    if getattr(args, "dev_loop", False):
+        raw_profile = "dev-loop"
+    elif getattr(args, "showcase", False):
+        raw_profile = "showcase"
+    elif getattr(args, "text_2m", False):
         raw_profile = "text-2m"
     elif getattr(args, "medium_2m", False):
         raw_profile = "medium-2m"
@@ -359,6 +390,106 @@ def _resolve_plan(
     else:
         manifest_profile = "standard"
     prof_obj = manifest["profiles"][manifest_profile]
+
+    refresh_stock_baseline = bool(getattr(args, "refresh_stock_baseline", False))
+    use_gpu_queue = bool(getattr(args, "use_gpu_queue", False))
+    ds_counts = {
+        ds: (
+            len(spec["item_ids"])
+            if "item_ids" in spec
+            else len(spec.get("query_ids", ()))
+        )
+        for ds, spec in prof_obj["datasets"].items()
+    }
+
+    if raw_profile == "dev-loop":
+        from bench_lib.dev_loop import _parse_csv_layers, _parse_packages
+
+        dev_pkgs = _parse_packages(args.packages) if args.packages else ["fast-gemma4"]
+        if args.skip_heavy:
+            dev_pkgs = [p for p in dev_pkgs if p not in HEAVY_PACKAGES]
+        raw_layers = getattr(args, "dev_layers", None)
+        dev_layers = list(_parse_csv_layers(raw_layers)) if raw_layers else ["A", "B", "C"]
+        kl_track = str(getattr(args, "kl_track", "auto") or "auto")
+        triage_order = str(getattr(args, "triage_order", "exchangeable") or "exchangeable")
+        return {
+            "mode": "dev-loop",
+            "profile": raw_profile,
+            "manifest_profile": manifest_profile,
+            "manifest_sha256": prof_obj["manifest_sha256"],
+            "slice_flag": "hardest",
+            "ocr_slice_override": None,
+            "include_cpu_vpack": False,
+            "fast_packages": dev_pkgs,
+            "stock_mlx_packages": [],
+            "outcome_packages": dev_pkgs,
+            "stock_mlx_baseline": False,
+            "stock_mlx_only": False,
+            "refresh_stock_baseline": refresh_stock_baseline,
+            "use_gpu_queue": use_gpu_queue,
+            "include_public_baselines": False,
+            "include_long_context": False,
+            "include_kie": False,
+            "include_tier2": False,
+            "include_genrm": False,
+            "external_structured_eval": None,
+            "external_only": False,
+            "qwen4_rung2_suites": [],
+            "capability_suites": [],
+            "include_qwen4_gate": False,
+            "dataset_item_counts": ds_counts,
+            "dev_layers": dev_layers,
+            "kl_track": kl_track,
+            "triage_order": triage_order,
+            "needs_gpu": True,
+        }
+
+    if raw_profile == "showcase":
+        raw_workloads = getattr(args, "workloads", None)
+        if raw_workloads is None and getattr(args, "only_cpu", False):
+            showcase_workloads = ["cpu_hybrid_100k"]
+        else:
+            showcase_workloads = _normalize_showcase_workloads(raw_workloads)
+        if args.packages:
+            raw_toks = [t.strip() for t in str(args.packages).split(",") if t.strip()]
+            showcase_pkgs: list[str] | None = (
+                None if (not raw_toks or "all" in raw_toks) else list(dict.fromkeys(raw_toks))
+            )
+        else:
+            showcase_pkgs = None
+        stock_mlx_only_sc = bool(getattr(args, "stock_mlx_only", False))
+        needs_gpu_sc = any(w != "cpu_hybrid_100k" for w in showcase_workloads)
+        return {
+            "mode": "showcase",
+            "profile": raw_profile,
+            "manifest_profile": manifest_profile,
+            "manifest_sha256": prof_obj["manifest_sha256"],
+            "slice_flag": "hardest",
+            "ocr_slice_override": None,
+            "include_cpu_vpack": False,
+            "fast_packages": [] if stock_mlx_only_sc else list(showcase_pkgs or ()),
+            "stock_mlx_packages": [],
+            "outcome_packages": list(showcase_pkgs or ()),
+            "stock_mlx_baseline": stock_mlx_only_sc,
+            "stock_mlx_only": stock_mlx_only_sc,
+            "refresh_stock_baseline": refresh_stock_baseline,
+            "use_gpu_queue": use_gpu_queue,
+            "include_public_baselines": False,
+            "include_long_context": False,
+            "include_kie": False,
+            "include_tier2": False,
+            "include_genrm": False,
+            "external_structured_eval": None,
+            "external_only": False,
+            "qwen4_rung2_suites": [],
+            "capability_suites": [],
+            "include_qwen4_gate": False,
+            "dataset_item_counts": ds_counts,
+            "workloads": showcase_workloads,
+            "showcase_packages": showcase_pkgs,
+            "svg_out": str(args.svg_out) if getattr(args, "svg_out", None) else None,
+            "needs_gpu": needs_gpu_sc,
+        }
 
     stock_mlx_only = bool(getattr(args, "stock_mlx_only", False))
     stock_mlx_baseline = bool(getattr(args, "stock_mlx_baseline", False)) or stock_mlx_only
@@ -511,16 +642,8 @@ def _resolve_plan(
         else "hardest"
     )
 
-    ds_counts = {
-        ds: (
-            len(spec["item_ids"])
-            if "item_ids" in spec
-            else len(spec.get("query_ids", ()))
-        )
-        for ds, spec in prof_obj["datasets"].items()
-    }
-
     return {
+        "mode": "gauntlet",
         "profile": raw_profile,
         "manifest_profile": manifest_profile,
         "manifest_sha256": prof_obj["manifest_sha256"],
@@ -532,6 +655,8 @@ def _resolve_plan(
         "outcome_packages": outcome_pkgs_final,
         "stock_mlx_baseline": stock_mlx_baseline,
         "stock_mlx_only": stock_mlx_only,
+        "refresh_stock_baseline": refresh_stock_baseline,
+        "use_gpu_queue": use_gpu_queue,
         "include_public_baselines": bool(args.include_public_baselines) and (not stock_mlx_only),
         "include_long_context": include_long_context,
         "include_kie": include_kie,
@@ -851,9 +976,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--profile",
-        choices=("standard", "text-2m", "medium-2m", "long-context", "long-context-fast", "ocr-hard-fast", "ocr-hard-full", "gov-ocr", "gov-ocr-fast", "qwen4-hard", "qwen4-fast", "full"),
+        choices=("standard", "text-2m", "medium-2m", "long-context", "long-context-fast", "ocr-hard-fast", "ocr-hard-full", "gov-ocr", "gov-ocr-fast", "qwen4-hard", "qwen4-fast", "full", "dev-loop", "showcase"),
         default="standard",
-        help="standard, text-2m, medium-2m, long-context, long-context-fast, ocr-hard-fast, ocr-hard-full, gov-ocr, gov-ocr-fast, qwen4-hard, qwen4-fast, or full",
+        help="standard, text-2m, medium-2m, long-context, long-context-fast, ocr-hard-fast, ocr-hard-full, gov-ocr, gov-ocr-fast, qwen4-hard, qwen4-fast, full, dev-loop, or showcase",
+    )
+    p.add_argument(
+        "--dev-loop",
+        action="store_true",
+        help="Shorthand for --profile dev-loop (Tri-Modal <60s inner-loop benchmark & parity gate)",
+    )
+    p.add_argument(
+        "--showcase",
+        action="store_true",
+        help="Shorthand for --profile showcase (Honest 5-workload Showcase suite + Pareto SVG)",
     )
     p.add_argument(
         "--text-2m",
@@ -987,6 +1122,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="Print selected plan, pinned item counts, and quiescence status (0 GPU)")
     p.add_argument("--json-out", default=None)
     p.add_argument("--markdown-out", default=None)
+    p.add_argument("--refresh-stock-baseline", action="store_true", help="Bypass cached stock MLX baselines and force fresh evaluation")
+    p.add_argument("--svg-out", default=None, help="Optional Showcase Pareto SVG output path")
+    p.add_argument(
+        "--workloads",
+        default=None,
+        help="Comma-separated Showcase workloads (or 'all' / 1..5): bulk_indexing,shared_prefix_etl,mixed_pdf_ocr,capacity_cliff,cpu_hybrid_100k",
+    )
+    p.add_argument("--dev-layers", default=None, help="Comma-separated dev-loop layers subset of A,B,C (default: A,B,C)")
+    p.add_argument(
+        "--kl-track",
+        default="auto",
+        choices=("auto", "kernel", "quant", "kernel_parity", "quantization"),
+        help="Stage-1 Layer-A KL parity track for --dev-loop (default: auto)",
+    )
+    p.add_argument(
+        "--triage-order",
+        default="exchangeable",
+        choices=("exchangeable", "disagreement"),
+        help="Layer-C canary ordering for --dev-loop: exchangeable (gating) or disagreement (triage-only)",
+    )
+    p.add_argument("--use-gpu-queue", action="store_true", help="Opt into SJF GPU queue arbitration inside gpu_validation_lock")
     return p
 
 
@@ -1080,6 +1236,107 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("Aborting: re-run when quiet, pass --only-cpu, or pass --allow-contended.", file=sys.stderr)
         return 2
 
+    eff_public_python = args.public_python or os.environ.get("FAST_SILICON_PUBLIC_PYTHON") or None
+    use_queue = bool(getattr(args, "use_gpu_queue", False))
+    eff_host_mem = host_mem if host_mem > 0 else None
+
+    if plan["profile"] == "dev-loop":
+        import bench_lib.dev_loop as _dev_loop
+
+        try:
+            with _outer_gpu_lock(
+                args.lock_path,
+                min_free_mem_gib=args.min_free_mem_gib,
+                use_queue=use_queue,
+            ):
+                receipt = _dev_loop.run_dev_loop(
+                    packages=plan["fast_packages"],
+                    layers=plan["dev_layers"],
+                    track=plan["kl_track"],
+                    triage_order=plan["triage_order"],
+                    refresh_stock_baseline=bool(plan.get("refresh_stock_baseline", False)),
+                    public_python=eff_public_python,
+                    pplx_mlx_path=args.pplx_mlx_path,
+                    host_mem_gb=eff_host_mem,
+                    use_queue=use_queue,
+                    dry_run=False,
+                    advisory_gates=bool(args.advisory_gates),
+                    output=args.json_out,
+                    markdown_out=args.markdown_out,
+                )
+        except InsufficientUmaHeadroomError as exc:
+            print(f"UMA HEADROOM GUARD FAILED: {exc}", file=sys.stderr)
+            return 2
+
+        md = _dev_loop.render_dev_loop_markdown(receipt)
+        if args.json_out and not Path(args.json_out).expanduser().is_file():
+            out_p = Path(args.json_out).expanduser()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        if args.markdown_out and not Path(args.markdown_out).expanduser().is_file():
+            md_p = Path(args.markdown_out).expanduser()
+            md_p.parent.mkdir(parents=True, exist_ok=True)
+            md_p.write_text(md, encoding="utf-8")
+        print(md)
+        verdict = str(receipt.get("verdict") or "PASS").upper()
+        is_fail = verdict in ("KILL", "FAIL")
+        return 0 if (args.advisory_gates or not is_fail) else 1
+
+    if plan["profile"] == "showcase":
+        import bench_lib.showcase as _showcase
+
+        lock_ctx = (
+            _outer_gpu_lock(
+                args.lock_path,
+                min_free_mem_gib=args.min_free_mem_gib,
+                use_queue=use_queue,
+            )
+            if plan.get("needs_gpu", True)
+            else _null_ctx()
+        )
+        try:
+            with lock_ctx:
+                report = _showcase.run_showcase(
+                    workloads=plan["workloads"],
+                    packages=plan["showcase_packages"],
+                    dry_run=False,
+                    stock_mlx_only=bool(plan.get("stock_mlx_only", False)),
+                    refresh_stock_baseline=bool(plan.get("refresh_stock_baseline", False)),
+                    cache_dir=args.cache_dir,
+                    fast_python=str(args.python),
+                    public_python=eff_public_python,
+                    pplx_mlx_path=args.pplx_mlx_path,
+                    compare_path=args.compare or None,
+                    advisory_gates=bool(args.advisory_gates),
+                    use_queue=use_queue,
+                    timeout_sec=float(args.timeout_sec),
+                )
+        except InsufficientUmaHeadroomError as exc:
+            print(f"UMA HEADROOM GUARD FAILED: {exc}", file=sys.stderr)
+            return 2
+
+        md = _showcase.render_showcase_markdown(report)
+        if args.json_out:
+            out_p = Path(args.json_out).expanduser()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        if args.markdown_out:
+            md_p = Path(args.markdown_out).expanduser()
+            md_p.parent.mkdir(parents=True, exist_ok=True)
+            md_p.write_text(md if md.endswith("\n") else (md + "\n"), encoding="utf-8")
+        if args.svg_out:
+            svg_p = Path(args.svg_out).expanduser()
+            svg_p.parent.mkdir(parents=True, exist_ok=True)
+            svg_p.write_text(_showcase.render_showcase_pareto_svg(report), encoding="utf-8")
+        print(md)
+        gate_summary = report.get("gate_summary")
+        if not isinstance(gate_summary, Mapping):
+            gate_summary = _showcase.evaluate_showcase_gates(
+                report, advisory=bool(args.advisory_gates)
+            )
+        passed = bool(gate_summary.get("passed", True))
+        return 0 if (args.advisory_gates or passed) else 1
+
     baseline_doc: dict[str, Any] | None = None
     baseline_by_key: dict[tuple[str, int, str, Any, Any], dict[str, Any]] = {}
     if args.compare:
@@ -1119,7 +1376,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         _log_live([cpu_rec])
 
     # 2. GPU / ANE legs serialized under ONE outer lock acquisition.
-    if plan.get("stock_mlx_baseline") and not (args.public_python or os.environ.get("FAST_SILICON_PUBLIC_PYTHON")):
+    if plan.get("stock_mlx_baseline") and not eff_public_python:
         print(
             "[stock-mlx] Note: running stock MLX HF baselines with current Python; "
             "pass --public-python <venv/bin/python> or set FAST_SILICON_PUBLIC_PYTHON if mlx-lm/mlx-vlm/mlx-embeddings live in a separate venv.",
@@ -1127,9 +1384,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             flush=True,
         )
     lock_info: SwapWindowInfo | None = None
-    eff_host_mem = host_mem if host_mem > 0 else None
     if plan["needs_gpu"]:
-        lock_ctx = _outer_gpu_lock(args.lock_path, min_free_mem_gib=args.min_free_mem_gib)
+        lock_ctx = _outer_gpu_lock(
+            args.lock_path,
+            min_free_mem_gib=args.min_free_mem_gib,
+            use_queue=use_queue,
+        )
         try:
             with lock_ctx as lock_info:
                 default_extras = _PACKAGE_DEFAULT_EXTRA_FLAGS.get(plan["manifest_profile"], {})

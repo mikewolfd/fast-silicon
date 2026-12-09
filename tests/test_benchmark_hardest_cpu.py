@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import inspect
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -565,18 +568,28 @@ def test_benchmark_hardest_only_cpu_real_execution_and_compare(
 
 
 def test_hardest_modules_zero_mlx_eager_import() -> None:
+    env = dict(os.environ)
+    src_paths = [str(_REPO_ROOT / "packages" / "fast-shared" / "src"), str(_SCRIPTS_DIR)]
+    env["PYTHONPATH"] = os.pathsep.join(src_paths + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
     code = (
-        "import sys; "
-        "import fast_shared.outcome_eval.hardest; "
-        "sys.path.insert(0, 'scripts'); "
-        "import benchmark_hardest; "
+        "import sys\n"
+        "import fast_shared.outcome_eval.hardest\n"
+        "import bench_lib\n"
+        "import benchmark_hardest\n"
+        "for sym in (\n"
+        "    'run_dev_loop', 'render_dev_loop_markdown', 'SUPPORTED_DEV_LOOP_PACKAGES',\n"
+        "    'run_showcase', 'render_showcase_pareto_svg', 'render_showcase_markdown',\n"
+        "    'WORKLOAD_NAMES', 'ALL_WORKLOAD_NAMES',\n"
+        "):\n"
+        "    assert hasattr(bench_lib, sym) and sym in bench_lib.__all__, sym\n"
         "assert 'mlx' not in sys.modules and 'mlx.core' not in sys.modules, "
-        "[m for m in sys.modules if m.startswith('mlx')]; "
-        "assert 'benchmark_outcomes' not in sys.modules, 'benchmark_outcomes must be lazy-imported'"
+        "[m for m in sys.modules if m.startswith('mlx')]\n"
+        "assert 'benchmark_outcomes' not in sys.modules, 'benchmark_outcomes must be lazy-imported'\n"
     )
     proc = subprocess.run(
         [sys.executable, "-c", code],
         cwd=str(_REPO_ROOT),
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -1340,3 +1353,354 @@ def test_benchmark_hardest_include_skywork_removed_and_lock_unified_cpu(
     monkeypatch.setenv("M4_GPU_LOCK_HELD", "1")
     with bh._outer_gpu_lock(None) as info_legacy:
         assert info_legacy is None
+
+
+def test_benchmark_hardest_all_14_profiles_dry_run_cpu(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bh = _load_script("test_bh_all14", "benchmark_hardest.py")
+    all_profiles = (
+        "standard",
+        "text-2m",
+        "medium-2m",
+        "long-context",
+        "long-context-fast",
+        "ocr-hard-fast",
+        "ocr-hard-full",
+        "gov-ocr",
+        "gov-ocr-fast",
+        "qwen4-hard",
+        "qwen4-fast",
+        "full",
+        "dev-loop",
+        "showcase",
+    )
+    for prof in all_profiles:
+        assert bh.main(["--profile", prof, "--dry-run"]) == 0
+        plan = json.loads(capsys.readouterr().out)
+        assert plan["dry_run"] is True
+        assert plan["profile"] == prof
+        expected_mode = prof if prof in ("dev-loop", "showcase") else "gauntlet"
+        assert plan["mode"] == expected_mode
+        assert isinstance(plan["manifest_sha256"], str) and len(plan["manifest_sha256"]) == 64
+        assert plan["refresh_stock_baseline"] is False
+
+    # Shorthand --dev-loop with flags
+    assert (
+        bh.main(
+            [
+                "--dev-loop",
+                "--packages",
+                "fast-qwen3,fast-gemma4",
+                "--dev-layers",
+                "A,B",
+                "--kl-track",
+                "quant",
+                "--triage-order",
+                "disagreement",
+                "--refresh-stock-baseline",
+                "--use-gpu-queue",
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    p_dev = json.loads(capsys.readouterr().out)
+    assert p_dev["profile"] == "dev-loop"
+    assert p_dev["mode"] == "dev-loop"
+    assert p_dev["manifest_profile"] == "standard"
+    assert p_dev["fast_packages"] == ["fast-qwen3", "fast-gemma4"]
+    assert p_dev["dev_layers"] == ["A", "B"]
+    assert p_dev["kl_track"] == "quant"
+    assert p_dev["triage_order"] == "disagreement"
+    assert p_dev["refresh_stock_baseline"] is True
+    assert p_dev["use_gpu_queue"] is True
+    assert p_dev["needs_gpu"] is True
+
+    # Shorthand --showcase CPU-only workload (both canonical name and numeric alias '5') sets needs_gpu=False
+    for wl_arg in ("cpu_hybrid_100k", "5"):
+        assert (
+            bh.main(["--showcase", "--workloads", wl_arg, "--refresh-stock-baseline", "--dry-run"])
+            == 0
+        )
+        p_sc_cpu = json.loads(capsys.readouterr().out)
+        assert p_sc_cpu["profile"] == "showcase"
+        assert p_sc_cpu["mode"] == "showcase"
+        assert p_sc_cpu["manifest_profile"] == "standard"
+        assert p_sc_cpu["workloads"] == ["cpu_hybrid_100k"]
+        assert p_sc_cpu["needs_gpu"] is False
+        assert p_sc_cpu["refresh_stock_baseline"] is True
+
+    # Mixed workload containing a GPU workload requires GPU
+    assert bh.main(["--showcase", "--workloads", "bulk_indexing,cpu_hybrid_100k", "--dry-run"]) == 0
+    p_sc_mix = json.loads(capsys.readouterr().out)
+    assert p_sc_mix["workloads"] == ["bulk_indexing", "cpu_hybrid_100k"]
+    assert p_sc_mix["needs_gpu"] is True
+
+
+def test_benchmark_hardest_dev_loop_dispatch_and_exit_codes_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import bench_lib.dev_loop as dl  # type: ignore[import-not-found]
+
+    bh = _load_script("test_bh_dev_dispatch", "benchmark_hardest.py")
+    real_sig = inspect.signature(dl.run_dev_loop)
+
+    lock_calls: list[dict[str, Any]] = []
+
+    def _fake_lock(
+        lock_path: object = None,
+        *,
+        min_free_mem_gib: float | None = None,
+        use_queue: bool = False,
+    ) -> object:
+        lock_calls.append(
+            {
+                "lock_path": lock_path,
+                "min_free_mem_gib": min_free_mem_gib,
+                "use_queue": use_queue,
+            }
+        )
+        return bh._null_ctx()
+
+    monkeypatch.setattr(bh, "_outer_gpu_lock", _fake_lock)
+    monkeypatch.setattr(bh, "check_system_quiescence", lambda: [])
+    monkeypatch.setattr(
+        bh,
+        "collect_env_telemetry",
+        lambda: {"hw_model": "MacTest", "brand": "Apple M5", "mem_gb": 24.0},
+    )
+
+    captured_calls: list[dict[str, Any]] = []
+    verdict_holder = {"verdict": "PASS"}
+
+    def _fake_run_dev_loop(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        # Verify 100% verbatim signature compatibility against real bench_lib.dev_loop.run_dev_loop
+        bound = real_sig.bind(*args, **kwargs)
+        captured_calls.append(dict(bound.arguments))
+        return {
+            "schema_version": "dev_loop_receipt.v1",
+            "dry_run": False,
+            "gating": kwargs.get("triage_order", "exchangeable") == "exchangeable",
+            "track": kwargs.get("track", "auto"),
+            "triage_order": kwargs.get("triage_order", "exchangeable"),
+            "layers": list(kwargs.get("layers", ("A", "B", "C"))),
+            "host": {"brand": "Apple M5", "mem_gb": 24.0},
+            "total_wall_sec": 12.34,
+            "lock_sha256": "a" * 64,
+            "verdict": verdict_holder["verdict"],
+            "packages": [
+                {
+                    "package": "fast-qwen3",
+                    "isolation_mode": "single",
+                    "budget_sec": 60.0,
+                    "wall_sec": 12.34,
+                    "verdict": verdict_holder["verdict"],
+                    "layers": {
+                        "A": {"verdict": verdict_holder["verdict"]},
+                        "B": {"verdict": "PASS"},
+                    },
+                }
+            ],
+        }
+
+    monkeypatch.setattr(dl, "run_dev_loop", _fake_run_dev_loop)
+
+    # 1. Env FAST_SILICON_PUBLIC_PYTHON normalization + full flag forwarding + JSON/MD write + PASS -> 0
+    monkeypatch.setenv("FAST_SILICON_PUBLIC_PYTHON", "/env/public-python")
+    json_out = tmp_path / "dev_pass.json"
+    md_out = tmp_path / "dev_pass.md"
+    pplx_dir = tmp_path / "pplx_mlx"
+    rc = bh.main(
+        [
+            "--dev-loop",
+            "--packages",
+            "fast-qwen3",
+            "--dev-layers",
+            "A,B",
+            "--kl-track",
+            "quant",
+            "--triage-order",
+            "disagreement",
+            "--refresh-stock-baseline",
+            "--pplx-mlx-path",
+            str(pplx_dir),
+            "--json-out",
+            str(json_out),
+            "--markdown-out",
+            str(md_out),
+            "--use-gpu-queue",
+        ]
+    )
+    assert rc == 0
+    stdout_txt = capsys.readouterr().out
+    assert "fast-qwen3" in stdout_txt
+    assert len(lock_calls) == 1 and lock_calls[0]["use_queue"] is True
+    assert len(captured_calls) == 1
+    kw = captured_calls[0]
+    assert kw["packages"] == ["fast-qwen3"]
+    assert kw["layers"] == ["A", "B"]
+    assert kw["track"] == "quant"
+    assert kw["triage_order"] == "disagreement"
+    assert kw["refresh_stock_baseline"] is True
+    assert kw["public_python"] == "/env/public-python"
+    assert kw["pplx_mlx_path"] == str(pplx_dir)
+    assert kw["host_mem_gb"] == 24.0
+    assert kw["use_queue"] is True
+    assert kw["dry_run"] is False
+    assert kw["advisory_gates"] is False
+    assert kw["output"] == str(json_out)
+    assert kw["markdown_out"] == str(md_out)
+    assert json_out.is_file() and json.loads(json_out.read_text(encoding="utf-8"))["verdict"] == "PASS"
+    assert md_out.is_file() and "fast-qwen3" in md_out.read_text(encoding="utf-8")
+
+    # 2. Explicit --public-python overrides env; WARN -> 0; strict KILL/FAIL -> 1; --advisory-gates -> 0
+    verdict_holder["verdict"] = "WARN"
+    assert bh.main(["--dev-loop", "--packages", "fast-qwen3", "--public-python", "/cli/public-python"]) == 0
+    _ = capsys.readouterr()
+    assert captured_calls[-1]["public_python"] == "/cli/public-python"
+    assert lock_calls[-1]["use_queue"] is False
+
+    for bad_verdict in ("KILL", "FAIL"):
+        verdict_holder["verdict"] = bad_verdict
+        assert bh.main(["--dev-loop", "--packages", "fast-qwen3"]) == 1
+        _ = capsys.readouterr()
+        assert bh.main(["--dev-loop", "--packages", "fast-qwen3", "--advisory-gates"]) == 0
+        _ = capsys.readouterr()
+        assert captured_calls[-1]["advisory_gates"] is True
+
+
+def test_benchmark_hardest_showcase_dispatch_and_exit_codes_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import bench_lib.showcase as sc  # type: ignore[import-not-found]
+
+    bh = _load_script("test_bh_sc_dispatch", "benchmark_hardest.py")
+    real_sig = inspect.signature(sc.run_showcase)
+
+    lock_calls: list[dict[str, Any]] = []
+
+    def _fake_lock(
+        lock_path: object = None,
+        *,
+        min_free_mem_gib: float | None = None,
+        use_queue: bool = False,
+    ) -> object:
+        lock_calls.append(
+            {
+                "lock_path": lock_path,
+                "min_free_mem_gib": min_free_mem_gib,
+                "use_queue": use_queue,
+            }
+        )
+        return bh._null_ctx()
+
+    quiescence_holder = {"warnings": []}
+    monkeypatch.setattr(bh, "_outer_gpu_lock", _fake_lock)
+    monkeypatch.setattr(bh, "check_system_quiescence", lambda: list(quiescence_holder["warnings"]))
+    monkeypatch.setattr(
+        bh,
+        "collect_env_telemetry",
+        lambda: {"hw_model": "MacTest", "brand": "Apple M5", "mem_gb": 24.0},
+    )
+
+    captured_calls: list[dict[str, Any]] = []
+    passed_holder = {"passed": True}
+
+    def _fake_run_showcase(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        # Verify 100% verbatim signature compatibility against real bench_lib.showcase.run_showcase
+        bound = real_sig.bind(*args, **kwargs)
+        captured_calls.append(dict(bound.arguments))
+        return {
+            "schema_version": 1,
+            "suite": "fast_silicon_showcase_5w",
+            "dry_run": False,
+            "smoke": False,
+            "stock_mlx_only": bool(kwargs.get("stock_mlx_only", False)),
+            "selected_workloads": list(kwargs.get("workloads") or ()),
+            "host": {"chip": "Apple M5", "mem_gb": 24.0, "system": "Darwin", "machine": "arm64"},
+            "wall_sec": 3.5,
+            "workloads": {},
+            "gate_summary": {
+                "passed": passed_holder["passed"],
+                "advisory": bool(kwargs.get("advisory_gates", False)),
+                "failures": [] if passed_holder["passed"] else ["bulk_indexing:swap_delta_mib=12.0"],
+                "warnings": [],
+            },
+        }
+
+    monkeypatch.setattr(sc, "run_showcase", _fake_run_showcase)
+
+    # 1. GPU showcase with full flags + FAST_SILICON_PUBLIC_PYTHON env + SVG/MD/JSON writes
+    monkeypatch.setenv("FAST_SILICON_PUBLIC_PYTHON", "/env/sc-public-python")
+    json_out = tmp_path / "showcase.json"
+    md_out = tmp_path / "showcase.md"
+    svg_out = tmp_path / "showcase.svg"
+    cmp_path = tmp_path / "baseline_showcase.json"
+    pplx_dir = tmp_path / "pplx_mlx"
+    rc = bh.main(
+        [
+            "--showcase",
+            "--workloads",
+            "bulk_indexing,shared_prefix_etl",
+            "--packages",
+            "fast-qwen3,fast-bge-small",
+            "--stock-mlx-only",
+            "--refresh-stock-baseline",
+            "--compare",
+            str(cmp_path),
+            "--pplx-mlx-path",
+            str(pplx_dir),
+            "--json-out",
+            str(json_out),
+            "--markdown-out",
+            str(md_out),
+            "--svg-out",
+            str(svg_out),
+            "--use-gpu-queue",
+            "--timeout-sec",
+            "321",
+        ]
+    )
+    assert rc == 0
+    stdout_txt = capsys.readouterr().out
+    assert "fast-silicon 5-Workload Showcase Summary" in stdout_txt
+    assert len(lock_calls) == 1 and lock_calls[0]["use_queue"] is True
+    assert len(captured_calls) == 1
+    kw = captured_calls[0]
+    assert kw["workloads"] == ["bulk_indexing", "shared_prefix_etl"]
+    assert kw["packages"] == ["fast-qwen3", "fast-bge-small"]
+    assert kw["stock_mlx_only"] is True
+    assert kw["refresh_stock_baseline"] is True
+    assert kw["compare_path"] == str(cmp_path)
+    assert kw["public_python"] == "/env/sc-public-python"
+    assert kw["pplx_mlx_path"] == str(pplx_dir)
+    assert kw["advisory_gates"] is False
+    assert kw["use_queue"] is True
+    assert kw["timeout_sec"] == 321.0
+    assert json_out.is_file() and json.loads(json_out.read_text(encoding="utf-8"))["suite"] == "fast_silicon_showcase_5w"
+    assert md_out.is_file() and "Showcase Summary" in md_out.read_text(encoding="utf-8")
+    assert svg_out.is_file() and "<svg" in svg_out.read_text(encoding="utf-8")
+
+    # 2. Strict gate failure -> exit 1; --advisory-gates -> exit 0
+    passed_holder["passed"] = False
+    assert bh.main(["--showcase", "--workloads", "bulk_indexing"]) == 1
+    _ = capsys.readouterr()
+    assert lock_calls[-1]["use_queue"] is False
+    assert bh.main(["--showcase", "--workloads", "bulk_indexing", "--advisory-gates"]) == 0
+    _ = capsys.readouterr()
+    assert captured_calls[-1]["advisory_gates"] is True
+
+    # 3. CPU-only showcase (`cpu_hybrid_100k` or alias `5`) skips GPU lock AND ignores quiescence contenders
+    passed_holder["passed"] = True
+    quiescence_holder["warnings"] = ["contender-proc (pid 9999)"]
+    lock_calls.clear()
+    for wl_arg in ("cpu_hybrid_100k", "5"):
+        assert bh.main(["--showcase", "--workloads", wl_arg]) == 0
+        _ = capsys.readouterr()
+        assert captured_calls[-1]["workloads"] == ["cpu_hybrid_100k"]
+    assert lock_calls == []
