@@ -135,6 +135,7 @@ def calibrate_gemma4_gptq_sequential(
     seq_len: int = 64,
     max_layers: int | None = None,
     warn_underdetermined: bool = True,
+    deduplicate_shared_prefix: bool = True,
 ) -> tuple[dict[str, tuple[RawTensor, RawTensor, RawTensor, int]], dict[str, Any]]:
     """Run MixQuant/QEP sequential quantized-upstream GPTQ on a Gemma-4 checkpoint.
 
@@ -177,6 +178,15 @@ def calibrate_gemma4_gptq_sequential(
     bits_map = dict(module_bits_override or {})
 
     B, L = int(cal_toks.shape[0]), int(cal_toks.shape[1])
+    dedup_flat_idx: mx.array | None = None
+    shared_pfx_toks = 0
+    if deduplicate_shared_prefix and B > 1:
+        from fast_shared.mixed_bit_calibrator import build_prefix_dedup_mask
+
+        dedup_mask_2d, shared_pfx_toks = build_prefix_dedup_mask(rows)
+        if shared_pfx_toks > 0:
+            kept_flat = np.flatnonzero(dedup_mask_2d.reshape(-1)).astype(np.int32)
+            dedup_flat_idx = mx.array(kept_flat, dtype=mx.int32)
     off_b = mx.zeros((B,), dtype=mx.int32)
     h_fp, pli = model._compute_embed_and_pli(cal_toks)
     x_fp_in = mx.fast.rms_norm(h_fp, model.layers[0]["w_in"], model.eps)
@@ -203,6 +213,9 @@ def calibrate_gemma4_gptq_sequential(
         bits = _lookup_bits(prefix, bits_map, default_bits=default_bits) or int(default_bits)
         xh = x_hat_3d.reshape(-1, int(x_hat_3d.shape[-1])).astype(mx.float32)  # guard: allow-fp32
         xf = x_fp_3d.reshape(-1, int(x_fp_3d.shape[-1])).astype(mx.float32)  # guard: allow-fp32
+        if dedup_flat_idx is not None:
+            xh = mx.take(xh, dedup_flat_idx, axis=0)
+            xf = mx.take(xf, dedup_flat_idx, axis=0)
         w_target, _ = compute_mixquant_qep_target(
             w0_np, xh, xf, alpha=qep_alpha, qep_damp_ratio=qep_damp_ratio
         )

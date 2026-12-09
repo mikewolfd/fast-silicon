@@ -82,11 +82,16 @@ def build_qwen4_multimodal_prompt(
     prompt_text: str = QWEN4_OCR_PROMPT,
     *,
     enable_thinking: bool = False,
+    prompt_first: bool = False,
     vision_start_id: int = QWEN4_VISION_START_ID,
     vision_end_id: int = QWEN4_VISION_END_ID,
     image_token_id: int = QWEN4_IMAGE_TOKEN_ID,
 ) -> list[int]:
-    """Build exact Qwen4 multimodal chat token IDs with contiguous `<|image_pad|>` placeholders."""
+    """Build exact Qwen4 multimodal chat token IDs with contiguous `<|image_pad|>` placeholders.
+
+    When ``prompt_first=True`` (opt-in, ``fs-xzgh``), places ``prompt_text`` ahead of
+    ``<|vision_start|>`` so batched OCR pages share the identical instruction prefix.
+    """
     if n_vis < 1:
         raise ValueError(f"n_vis must be >= 1, got {n_vis}")
     im_start = list(tokenizer.encode("<|im_start|>", allow_special=True))
@@ -96,6 +101,20 @@ def build_qwen4_multimodal_prompt(
     asst_suffix = "assistant\n<think>\n" if enable_thinking else "assistant\n<think>\n\n</think>\n\n"
     asst_hdr = list(tokenizer.encode(asst_suffix, allow_special=True))
     body = list(tokenizer.encode(prompt_text, allow_special=False))
+    if prompt_first:
+        return (
+            im_start
+            + user_hdr
+            + body
+            + nl
+            + [int(vision_start_id)]
+            + ([int(image_token_id)] * int(n_vis))
+            + [int(vision_end_id)]
+            + im_end
+            + nl
+            + im_start
+            + asst_hdr
+        )
     return (
         im_start
         + user_hdr
@@ -380,6 +399,8 @@ def escalate_flagged_ocr_pages(
     speculative: bool | str | None = False,
     loop_abort: bool = False,
     prompt: str = QWEN4_OCR_PROMPT,
+    batch_size: int = 4,
+    prompt_first: bool = True,
     **engine_kwargs: Any,
 ) -> tuple[list[Any], dict[str, Any]]:
     """Two-phase sequential-handoff OCR escalation to `Qwen4-35B-A3B` 27L VLM + native Lightning MTP.
@@ -433,22 +454,51 @@ def escalate_flagged_ocr_pages(
     eff_kwargs = dict(engine_kwargs)
     if speculative is False:
         eff_kwargs.setdefault("load_mtp", False)
+    eff_batch = max(1, int(batch_size))
     with engine_factory(model_dir, load_vision=True, **eff_kwargs) as q4_eng:
-        for idx, reason in flagged:
+        flagged_imgs: list[Image.Image] = []
+        for idx, _ in flagged:
             src = images[idx]
-            pil_img = src if isinstance(src, Image.Image) else Image.open(src).convert("RGB")
-            gen = q4_eng.ocr_image(
-                pil_img,
-                prompt=prompt,
-                max_tokens=max_tokens,
-                max_pixels=max_pixels,
-                speculative=speculative,
-                loop_abort=loop_abort,
+            flagged_imgs.append(src if isinstance(src, Image.Image) else Image.open(src).convert("RGB"))
+
+        batch_fn = getattr(q4_eng, "ocr_images_batch", None)
+        use_batched = len(flagged) > 1 and eff_batch > 1 and callable(batch_fn)
+        summary["batched"] = bool(use_batched)
+        summary["batch_size"] = min(eff_batch, len(flagged)) if use_batched else 1
+        summary["shared_prompt"] = str(prompt)
+
+        if use_batched:
+            gens = list(
+                batch_fn(
+                    flagged_imgs,
+                    prompt=prompt,
+                    max_tokens=max_tokens,
+                    max_pixels=max_pixels,
+                    speculative=speculative,
+                    loop_abort=loop_abort,
+                    batch_size=eff_batch,
+                    prompt_first=prompt_first,
+                )
             )
+        else:
+            gens = [
+                q4_eng.ocr_image(
+                    pil_img,
+                    prompt=prompt,
+                    max_tokens=max_tokens,
+                    max_pixels=max_pixels,
+                    speculative=speculative,
+                    loop_abort=loop_abort,
+                )
+                for pil_img in flagged_imgs
+            ]
+
+        for (idx, reason), gen in zip(flagged, gens):
             orig = merged[idx]
             new_meta = dict(getattr(orig, "metadata", None) or {})
             new_meta["qwen4_vlm_escalation"] = {
                 "escalated": True,
+                "batched": bool(use_batched),
                 "reason": reason,
                 "model": getattr(q4_eng, "model_name", "fast-qwen4"),
                 "prompt_tokens": int(getattr(gen, "prompt_tokens", 0)),

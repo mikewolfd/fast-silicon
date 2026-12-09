@@ -723,8 +723,14 @@ class FastGptOssEngine:
         assert ptree is not None
         ct = int(ptree.chunk_tokens)
         if len(prefix_ids) < ct:
+            # fs-xzgh: bounded <=4-entry, <256-tok (<8 MiB) LRU header cache avoids 150-250ms/wave recompute.
             t0 = time.perf_counter()
-            sp = self.model.compute_shared_prefix(prefix_ids)
+            ids_hdr = [int(t) for t in prefix_ids]
+            cached_sp = ptree.match_header(ids_hdr)
+            if cached_sp is not None:
+                return cached_sp, time.perf_counter() - t0, True
+            sp = self.model.compute_shared_prefix(ids_hdr)
+            ptree.put_header(ids_hdr, sp)
             return sp, time.perf_counter() - t0, False
 
         import mlx.core as mx

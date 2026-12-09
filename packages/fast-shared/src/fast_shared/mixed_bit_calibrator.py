@@ -541,6 +541,57 @@ def _swiglu_act(g_out: mx.array, u_out: mx.array) -> mx.array:
     return nn.silu(g_out) * u_out
 
 
+def detect_shared_prefix_len(
+    token_rows: Sequence[Sequence[int]],
+    *,
+    min_prefix: int = 8,
+) -> int:
+    """Return exact longest common token prefix across calibration sequences (`>= min_prefix`, else `0`)."""
+    if len(token_rows) < 2:
+        return 0
+    ref = token_rows[0]
+    lim = min(len(r) for r in token_rows)
+    if lim < int(min_prefix):
+        return 0
+    lcp = 0
+    while lcp < lim:
+        tok0 = int(ref[lcp])
+        if all(int(r[lcp]) == tok0 for r in token_rows[1:]):
+            lcp += 1
+        else:
+            break
+    return lcp if lcp >= int(min_prefix) else 0
+
+
+def build_prefix_dedup_mask(
+    token_rows: Sequence[Sequence[int]],
+    *,
+    shared_prefix_tokens: int | None = None,
+    min_prefix: int = 8,
+) -> tuple[np.ndarray, int]:
+    """Build boolean `[B, T]` mask keeping shared prefix tokens only once (on row 0) (`fs-xzgh`).
+
+    Prevents B=16..32 shared-prefix calibration batches from over-weighting the identical prompt
+    prefix and collapsing GPTQ/Hutchinson/ActGRA/PRISM Hessian rank.
+    """
+    b_sz = len(token_rows)
+    if b_sz == 0:
+        return np.zeros((0, 0), dtype=np.bool_), 0
+    t_len = len(token_rows[0])
+    mask = np.ones((b_sz, t_len), dtype=np.bool_)
+    pfx = (
+        detect_shared_prefix_len(token_rows, min_prefix=min_prefix)
+        if shared_prefix_tokens is None
+        else max(0, int(shared_prefix_tokens))
+    )
+    eff_pfx = min(pfx, t_len)
+    if b_sz > 1 and eff_pfx > 0:
+        keep_from = min(eff_pfx, max(0, t_len - 1))
+        if keep_from > 0:
+            mask[1:, :keep_from] = False
+    return mask, eff_pfx
+
+
 def calibrate_qwen3_hutchinson_kkt(
     model: Any,
     ids_batches: Sequence[mx.array],
@@ -551,6 +602,8 @@ def calibrate_qwen3_hutchinson_kkt(
     seed: int = 2026,
     group_size: int = 64,
     check_grad_parity: bool = True,
+    deduplicate_shared_prefix: bool = True,
+    shared_prefix_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Exact unbiased batched ``O(V)`` Forking-Token Hutchinson Fisher sensitivity across dense MLP layers.
 
@@ -605,7 +658,26 @@ def calibrate_qwen3_hutchinson_kkt(
         masked_acc = 0.0
         n_batches_done = 0
 
+        # Detect shared prefix across all calibration sequences once (fs-xzgh):
+        # keep prefix tokens only on global sequence 0 so B=16..32 shared prompts do not bias Fisher trace.
+        all_rows_for_pfx: list[list[int]] = []
+        if deduplicate_shared_prefix:
+            for ib in ids_batches:
+                ib_np = np.asarray(ib)
+                for r_i in range(int(ib_np.shape[0])):
+                    all_rows_for_pfx.append(ib_np[r_i].tolist())
+        detected_pfx = (
+            (
+                detect_shared_prefix_len(all_rows_for_pfx)
+                if shared_prefix_tokens is None
+                else max(0, int(shared_prefix_tokens))
+            )
+            if deduplicate_shared_prefix
+            else 0
+        )
+
         for _ in range(int(k_probes)):
+            global_seq_idx = 0
             for ids_b, h_ref, z_ref_flat in zip(ids_batches, ref_h_batches, ref_z_batches):
                 b_sz, t_len = int(ids_b.shape[0]), int(ids_b.shape[1])
                 h_dim = int(h_ref.shape[-1])
@@ -621,12 +693,21 @@ def calibrate_qwen3_hutchinson_kkt(
                     ent = -mx.sum(p * log_p, axis=-1)
                     mx.eval(p, ent)  # guard: allow-eval
                     ent_np = np.asarray(ent)
+                    start_tok = (
+                        min(detected_pfx, max(0, t_len - 1))
+                        if (deduplicate_shared_prefix and detected_pfx > 0 and global_seq_idx > 0)
+                        else 0
+                    )
+                    global_seq_idx += 1
+                    elig_idx = np.arange(start_tok, t_len)
                     if use_fork_mask:
-                        m_idx = np.where(ent_np >= float(fork_threshold))[0]
-                        if m_idx.size == 0:
-                            m_idx = np.argsort(ent_np)[-max(1, t_len // 5) :]
+                        sub_ent = ent_np[elig_idx]
+                        m_rel = np.where(sub_ent >= float(fork_threshold))[0]
+                        if m_rel.size == 0:
+                            m_rel = np.argsort(sub_ent)[-max(1, int(elig_idx.size) // 5) :]
+                        m_idx = elig_idx[m_rel]
                     else:
-                        m_idx = np.arange(t_len)
+                        m_idx = elig_idx
                     m_cnt = int(m_idx.size)
                     masked_total += m_cnt
                     m_mx = mx.array(m_idx.astype(np.int32))
@@ -705,6 +786,7 @@ def calibrate_qwen3_hutchinson_kkt(
         "hutch_wall_sec": round(hutch_wall_sec, 3),
         "n_batches": n_batches_done,
         "mean_masked_tokens_per_seq": round(masked_acc / max(1, n_batches_done), 2),
+        "deduplicated_shared_prefix_tokens": int(detected_pfx),
     }
 
 
@@ -747,10 +829,7 @@ def certify_prop91_hellinger_chord(
         h_ref = model.forward_hidden(ids_batch, None)
         h_dim = int(h_ref.shape[-1])
         h_ref_flat = h_ref.reshape(-1, h_dim)
-        z_ref_flat = model.project_logits(h_ref_flat)
-        if z_ref_flat.dtype == mx.float32 and mx.default_device() == mx.gpu:
-            z_ref_flat = z_ref_flat.astype(mx.bfloat16)
-        mx.eval(z_ref_flat)  # guard: allow-eval
+        mx.eval(h_ref_flat)  # guard: allow-eval
 
         for bits_r in bits_list:
             levels = float((1 << int(bits_r)) - 1)
@@ -772,7 +851,8 @@ def certify_prop91_hellinger_chord(
             kl_sum, h2_sum, osc_max = 0.0, 0.0, 0.0
             for c0 in range(0, n_tot, int(chunk_tokens)):
                 c1 = min(n_tot, c0 + int(chunk_tokens))
-                zr = z_ref_flat[c0:c1].astype(mx.float32)  # guard: allow-fp32
+                # fs-xzgh: project reference logits per chunk instead of allocating full [B*T, V] (7.6 GiB @ B=32, T=512).
+                zr = model.project_logits(h_ref_flat[c0:c1]).astype(mx.float32)  # guard: allow-fp32
                 zp = model.project_logits(h_p[c0:c1]).astype(mx.float32)  # guard: allow-fp32
                 lse_r = mx.logsumexp(zr, axis=-1, keepdims=True)
                 lse_p = mx.logsumexp(zp, axis=-1, keepdims=True)
@@ -870,7 +950,17 @@ def build_hutchinson_cli_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--text-col", type=str, default=None, help="Text column name for generic JSONL datasets")
     parser.add_argument("--n-cal", type=int, default=16, help="Number of calibration sequences (default: 16)")
-    parser.add_argument("--seq-len", type=int, default=128, help="Token length per calibration sequence (default: 128)")
+    parser.add_argument(
+        "--seq-len",
+        type=int,
+        default=256,
+        help="Token length per calibration sequence (default: 256 so prompts don't consume 100%% of tokens)",
+    )
+    parser.add_argument(
+        "--no-dedup-prefix",
+        action="store_true",
+        help="Disable shared-prefix token deduplication across calibration sequences",
+    )
     parser.add_argument("--batch-size", type=int, default=4, help="Calibration micro-batch size (default: 4)")
     parser.add_argument(
         "--fork-threshold",
@@ -947,6 +1037,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             k_probes=int(args.k_probes),
             seed=int(args.seed),
             group_size=int(args.group_size),
+            deduplicate_shared_prefix=not bool(args.no_dedup_prefix),
         )
         kkt = solve_hutchinson_kkt_allocation(
             np.asarray(calib["lambda_mlp"], dtype=np.float64),

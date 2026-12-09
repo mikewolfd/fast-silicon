@@ -342,6 +342,8 @@ def compute_gptq_cholesky_hinv(
     damp_ratio: float = DEFAULT_GPTQ_DAMP_RATIO,
     drq_beta: float = 0.0,
     warn_underdetermined: bool = True,
+    shared_prefix_tokens: int = 0,
+    seq_len: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute upper-triangular Cholesky factor `U` (`U^T U = H^{-1}`) for block-64 GPTQ.
 
@@ -349,6 +351,10 @@ def compute_gptq_cholesky_hinv(
     and Qwen3.5-4B to cut disjoint held-out KL `-9.6%..-41.1%` vs `0.01` at zero runtime/pack cost).
     Emits a `UserWarning` when `warn_underdetermined=True` and `N_cal < in_features` (`N_cal < K`),
     flagging empirical Hessian nullspace rank deficiency.
+
+    When `shared_prefix_tokens > 0` (`fs-xzgh`) and `x_cal_f32` is 3D `[B, T, K]` (or 2D `[B*T, K]`
+    with `seq_len=T`), deduplicates repeated leading prefix tokens on sequences `b >= 1` before
+    forming `H = (2/N) X^T X` so B=16..32 shared prompts do not collapse Hessian rank.
 
     Supports optional `DRQ` (`arXiv:2610.11226`) OOD-robust covariance regularization
     `C = (1 - drq_beta) * H + drq_beta * mean(diag(H)) * I` (`drq_beta in [0, 1)`), and uses
@@ -358,6 +364,33 @@ def compute_gptq_cholesky_hinv(
         raise ValueError(f"damp_ratio must be finite and >= 0.0, got {damp_ratio!r}")
     if drq_beta > 0.0 and not (0.0 <= drq_beta < 1.0):
         raise ValueError(f"drq_beta must be in [0, 1), got {drq_beta}")
+
+    pfx_skip = max(0, int(shared_prefix_tokens))
+    if pfx_skip > 0:
+        if x_cal_f32.ndim == 3:
+            b_sz, t_len, k_dim = (int(d) for d in x_cal_f32.shape)
+            keep_from = min(pfx_skip, max(0, t_len - 1))
+            if b_sz > 1 and keep_from > 0:
+                mask = np.ones((b_sz, t_len), dtype=np.bool_)
+                mask[1:, :keep_from] = False
+                kept_idx = np.flatnonzero(mask.reshape(-1)).astype(np.int32)
+                flat = x_cal_f32.reshape(b_sz * t_len, k_dim)
+                x_cal_f32 = mx.take(flat, mx.array(kept_idx, dtype=mx.int32), axis=0) if isinstance(flat, mx.array) else np.asarray(flat)[kept_idx]
+            else:
+                x_cal_f32 = x_cal_f32.reshape(b_sz * t_len, k_dim)
+        elif x_cal_f32.ndim == 2 and seq_len is not None and int(seq_len) > 0:
+            t_len = int(seq_len)
+            n_rows = int(x_cal_f32.shape[0])
+            if n_rows > t_len and (n_rows % t_len) == 0:
+                b_sz = n_rows // t_len
+                keep_from = min(pfx_skip, max(0, t_len - 1))
+                if b_sz > 1 and keep_from > 0:
+                    mask = np.ones((b_sz, t_len), dtype=np.bool_)
+                    mask[1:, :keep_from] = False
+                    kept_idx = np.flatnonzero(mask.reshape(-1)).astype(np.int32)
+                    x_cal_f32 = mx.take(x_cal_f32, mx.array(kept_idx, dtype=mx.int32), axis=0) if isinstance(x_cal_f32, mx.array) else np.asarray(x_cal_f32)[kept_idx]
+    elif x_cal_f32.ndim == 3:
+        x_cal_f32 = x_cal_f32.reshape(-1, int(x_cal_f32.shape[-1]))
 
     if isinstance(x_cal_f32, mx.array):
         n_tok = int(x_cal_f32.shape[0])

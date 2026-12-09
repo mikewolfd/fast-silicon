@@ -78,8 +78,19 @@ class CleanAnchorCovarianceCollector:
         self.num_sequences: int = 0
         self.num_tokens: int = 0
 
-    def update(self, activations: Any, *, mask: np.ndarray | None = None) -> None:
-        """Accumulate a `[T, d_in]` or `[B, T, d_in]` batch of clean-anchor activations."""
+    def update(
+        self,
+        activations: Any,
+        *,
+        mask: np.ndarray | None = None,
+        shared_prefix_tokens: int = 0,
+    ) -> None:
+        """Accumulate a `[T, d_in]` or `[B, T, d_in]` batch of clean-anchor activations.
+
+        When ``shared_prefix_tokens > 0`` (``fs-xzgh``), drops repeated leading prefix tokens
+        on sequences after the first seen sequence so B=16..32 shared prompts do not collapse
+        covariance / ActGRA / PRISM / PROUD subspace rank.
+        """
         x = np.asarray(activations, dtype=np.float64)
         if x.ndim == 2:
             x = x[None, :, :]
@@ -97,8 +108,18 @@ class CleanAnchorCovarianceCollector:
                 raise ValueError(f"Mask shape {m.shape} does not match activations batch/time {x.shape[:2]}")
             mask_arr = m
 
+        pfx_skip = max(0, int(shared_prefix_tokens))
         for b in range(int(x.shape[0])):
-            seq = x[b] if mask_arr is None else x[b][mask_arr[b]]
+            if mask_arr is None:
+                seq = x[b]
+                if self.num_sequences > 0 and pfx_skip > 0:
+                    seq = seq[min(pfx_skip, max(0, int(seq.shape[0]) - 1)) :]
+            else:
+                row_mask = mask_arr[b]
+                if self.num_sequences > 0 and pfx_skip > 0:
+                    row_mask = row_mask.copy()
+                    row_mask[: min(pfx_skip, max(0, int(row_mask.shape[0]) - 1))] = False
+                seq = x[b][row_mask]
             t_len = int(seq.shape[0])
             if t_len == 0:
                 continue

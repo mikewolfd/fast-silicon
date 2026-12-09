@@ -63,10 +63,16 @@ def _add_common_model_args(parser: argparse.ArgumentParser) -> None:
         help="Unified-memory LRU MoE offload ratio: auto (0.0 >=36GB, 0.20 <=24GB), off, or float in [0.0, 0.75]",
     )
     parser.add_argument(
-        "--indexer-mode",
-        choices=("bf16", "rb2_112_32b", "composed_jensen_32b"),
+        "--kv-mode",
+        choices=("bf16", "q8", "q4_quarot", "auto"),
         default="bf16",
-        help="QSA Lightning Indexer cache mode: bf16 (default), rb2_112_32b (8x smaller, B>=1, 100%% ret), or composed_jensen_32b (B=1)",
+        help="QSA KV cache precision: bf16 (default, fastest <=8K), q8 (2x smaller), q4_quarot (4x smaller), or auto",
+    )
+    parser.add_argument(
+        "--indexer-mode",
+        choices=("auto", "bf16", "rb2_112_32b", "composed_jensen_32b"),
+        default="auto",
+        help="QSA Lightning Indexer cache mode: auto (default: rb2_112_32b at B=1 L>=32768, bf16 <=16K/B>=2), bf16, rb2_112_32b, or composed_jensen_32b",
     )
     parser.add_argument(
         "--fp32-router",
@@ -285,8 +291,11 @@ def _make_engine(args: argparse.Namespace, *, profile: str):
     offload = getattr(args, "cold_expert_offload", "auto")
     if offload != "auto":
         kwargs["cold_expert_offload_ratio"] = offload
-    indexer_mode = getattr(args, "indexer_mode", "bf16")
-    if indexer_mode != "bf16":
+    kv_mode = getattr(args, "kv_mode", "bf16")
+    if kv_mode != "bf16":
+        kwargs["kv_mode"] = kv_mode
+    indexer_mode = getattr(args, "indexer_mode", "auto")
+    if indexer_mode != "auto":
         kwargs["indexer_mode"] = indexer_mode
     if bool(getattr(args, "fp32_router", False)):
         kwargs["fp32_router"] = True

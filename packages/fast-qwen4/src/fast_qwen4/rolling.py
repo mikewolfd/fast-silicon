@@ -155,11 +155,19 @@ def _collect_cache_arrays(cache: Qwen4Cache) -> list[mx.array]:
             conv = getattr(layer_cache, "conv_state", None)
             if conv is not None:
                 arrs.append(conv)
-            rec = getattr(layer_cache, "rec_state", None)
+            raw_base_fn = getattr(layer_cache, "_raw_rec_base", None)
+            rec = (
+                raw_base_fn()
+                if callable(raw_base_fn)
+                else getattr(layer_cache, "rec_state", None)
+            )
             if isinstance(rec, tuple):
                 arrs.extend(rec)
             elif rec is not None:
                 arrs.append(rec)
+            ring = getattr(layer_cache, "replay_ring", None)
+            if ring is not None and ring.has_pending:
+                arrs.extend(ring.arrays())
     for ple in cache.ple_states.values():
         conv = getattr(ple, "conv", None)
         if conv is not None:
@@ -840,28 +848,45 @@ class FastQwen4RollingEngine:
         )
         model = self.engine.model
         eff_b_slots = min(self.b_slots, n_docs)
-        eng_idx_mode = getattr(self.engine, "indexer_mode", "bf16")
-        eff_idx_mode = (
-            eng_idx_mode
-            if (
-                eng_idx_mode == "rb2_112_32b"
-                or (eng_idx_mode == "composed_jensen_32b" and eff_b_slots == 1)
+        resolve_idx = getattr(self.engine, "resolve_indexer_mode", None)
+        if callable(resolve_idx):
+            eff_idx_mode = resolve_idx(pass_capacity, b_slots=eff_b_slots)
+        else:
+            from .engine import resolve_qsa_indexer_mode
+
+            cfg = getattr(model, "config", None)
+            eff_idx_mode = resolve_qsa_indexer_mode(
+                getattr(self.engine, "indexer_mode", "bf16"),
+                capacity=pass_capacity,
+                b_slots=eff_b_slots,
+                index_head_dim=int(getattr(cfg, "indexer_head_dim", getattr(cfg, "index_head_dim", 128))),
             )
-            else "bf16"
-        )
+        resolve_kv = getattr(self.engine, "resolve_kv_mode", None)
+        if callable(resolve_kv):
+            eff_kv_mode = resolve_kv(pass_capacity, b_slots=eff_b_slots)
+        else:
+            from .engine import resolve_qsa_kv_mode
+
+            cfg = getattr(model, "config", None)
+            eff_kv_mode = resolve_qsa_kv_mode(
+                getattr(self.engine, "kv_mode", "bf16"),
+                capacity=pass_capacity,
+                b_slots=eff_b_slots,
+                head_dim=int(getattr(cfg, "head_dim", 256)),
+            )
         if eff_idx_mode == "bf16":
             cache = model.make_rolling_cache(
                 pass_capacity,
                 eff_b_slots,
                 gdn_state_mode=self.gdn_state_mode,
-                kv_mode=self.engine.kv_mode,
+                kv_mode=eff_kv_mode,
             )
         else:
             cache = model.make_rolling_cache(
                 pass_capacity,
                 eff_b_slots,
                 gdn_state_mode=self.gdn_state_mode,
-                kv_mode=self.engine.kv_mode,
+                kv_mode=eff_kv_mode,
                 indexer_mode=eff_idx_mode,
                 indexer_jensen_beta=getattr(self.engine, "indexer_jensen_beta", None),
             )

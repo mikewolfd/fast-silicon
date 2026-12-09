@@ -11,6 +11,9 @@ from typing import Any, Callable, Sequence
 
 ROOT_KEY: str = "root"
 DEFAULT_CHUNK_TOKENS: int = 256
+DEFAULT_MAX_HEADER_ENTRIES: int = 4
+DEFAULT_MAX_HEADER_BYTES: int = 8 * 1024 * 1024
+DEFAULT_MIN_HEADER_TOKENS: int = 8
 DEFAULT_ROLLING_WINDOW: int = 32
 DEFAULT_MIN_HIT_RATE: float = 0.15
 DEFAULT_CIRCUIT_BREAKER_MIN_LOOKUPS: int = 16
@@ -174,6 +177,9 @@ class PrefixTree:
         circuit_breaker_min_lookups: int = DEFAULT_CIRCUIT_BREAKER_MIN_LOOKUPS,
         admission_min_hits: int = DEFAULT_ADMISSION_MIN_HITS,
         admission_window: int = DEFAULT_ADMISSION_WINDOW,
+        max_header_entries: int = DEFAULT_MAX_HEADER_ENTRIES,
+        max_header_bytes: int = DEFAULT_MAX_HEADER_BYTES,
+        min_header_tokens: int = DEFAULT_MIN_HEADER_TOKENS,
     ) -> None:
         if int(chunk_tokens) <= 0:
             raise ValueError(f"chunk_tokens must be positive, got {chunk_tokens}")
@@ -181,6 +187,10 @@ class PrefixTree:
             raise ValueError(f"byte_budget must be non-negative, got {byte_budget}")
         if int(rolling_window) <= 0:
             raise ValueError(f"rolling_window must be positive, got {rolling_window}")
+        if int(max_header_entries) < 0:
+            raise ValueError(f"max_header_entries must be non-negative, got {max_header_entries}")
+        if int(max_header_bytes) < 0:
+            raise ValueError(f"max_header_bytes must be non-negative, got {max_header_bytes}")
         self.chunk_tokens = int(chunk_tokens)
         self.byte_budget = int(byte_budget)
         self.rolling_window = int(rolling_window)
@@ -188,6 +198,9 @@ class PrefixTree:
         self.circuit_breaker_min_lookups = max(1, int(circuit_breaker_min_lookups))
         self.admission_min_hits = max(1, int(admission_min_hits))
         self.admission_window = max(1, int(admission_window))
+        self.max_header_entries = int(max_header_entries)
+        self.max_header_bytes = int(max_header_bytes)
+        self.min_header_tokens = max(1, int(min_header_tokens))
 
         self._lock = threading.RLock()
         self._nodes: dict[str, _PrefixNode] = {}
@@ -195,6 +208,13 @@ class PrefixTree:
         self._bytes_held: int = 0
         self._recent_outcomes: deque[bool] = deque(maxlen=self.rolling_window)
         self._seen_first_chunks: OrderedDict[str, int] = OrderedDict()
+
+        # Bounded <=4-entry, <chunk_tokens (<256-tok), <8 MiB LRU header cache (fs-xzgh).
+        self._headers: OrderedDict[str, tuple[int, Any, int]] = OrderedDict()
+        self._header_bytes_held: int = 0
+        self.header_hits: int = 0
+        self.header_misses: int = 0
+        self.header_evictions: int = 0
 
         self.hits: int = 0
         self.misses: int = 0
@@ -468,9 +488,100 @@ class PrefixTree:
             self._bytes_held = 0
             self._recent_outcomes.clear()
             self._seen_first_chunks.clear()
+            freed += self._header_bytes_held
+            self._headers.clear()
+            self._header_bytes_held = 0
             return freed
 
     shed = clear
+
+    def match_header(self, token_ids: Sequence[int]) -> Any | None:
+        """Look up an exact `<chunk_tokens` (`8 <= L < 256`) shared header payload in the LRU header cache."""
+        n_tok = len(token_ids)
+        if (
+            self.max_header_entries <= 0
+            or self.max_header_bytes <= 0
+            or n_tok < self.min_header_tokens
+            or n_tok >= self.chunk_tokens
+        ):
+            return None
+        key = chain_key(ROOT_KEY, token_ids)
+        with self._lock:
+            entry = self._headers.get(key)
+            if entry is None:
+                self.header_misses += 1
+                return None
+            self._headers.move_to_end(key)
+            self.header_hits += 1
+            self.hits += 1
+            self.reused_tokens += int(entry[0])
+            return entry[1]
+
+    @staticmethod
+    def _header_payload_nbytes(obj: Any) -> int:
+        if obj is None or isinstance(obj, (int, float, bool, str)) or _is_dtype_metadata(obj):
+            return 0
+        if isinstance(obj, (bytes, bytearray)):
+            return len(obj)
+        if isinstance(obj, memoryview):
+            return int(obj.nbytes)
+        nb = getattr(obj, "nbytes", None)
+        if isinstance(nb, int):
+            return nb
+        if isinstance(obj, (tuple, list)):
+            return sum(PrefixTree._header_payload_nbytes(item) for item in obj)
+        if isinstance(obj, dict):
+            return sum(PrefixTree._header_payload_nbytes(val) for val in obj.values())
+        return payload_nbytes(obj)
+
+    def put_header(
+        self,
+        token_ids: Sequence[int],
+        payload: Any,
+        *,
+        nbytes: int | None = None,
+    ) -> bool:
+        """Store an exact `<chunk_tokens` (`8 <= L < 256`) shared header payload under `<=4` entries & `<8 MiB`."""
+        n_tok = len(token_ids)
+        if (
+            self.max_header_entries <= 0
+            or self.max_header_bytes <= 0
+            or n_tok < self.min_header_tokens
+            or n_tok >= self.chunk_tokens
+        ):
+            return False
+        size = self._header_payload_nbytes(payload) if nbytes is None else max(0, int(nbytes))
+        if size > self.max_header_bytes:
+            return False
+        key = chain_key(ROOT_KEY, token_ids)
+        with self._lock:
+            old = self._headers.pop(key, None)
+            if old is not None:
+                self._header_bytes_held -= int(old[2])
+            while self._headers and (
+                len(self._headers) >= self.max_header_entries
+                or (self._header_bytes_held + size) > self.max_header_bytes
+            ):
+                _, (_, _, vic_bytes) = self._headers.popitem(last=False)
+                self._header_bytes_held -= int(vic_bytes)
+                self.header_evictions += 1
+            if (self._header_bytes_held + size) > self.max_header_bytes:
+                return False
+            self._headers[key] = (n_tok, payload, size)
+            self._header_bytes_held += size
+            return True
+
+    def header_stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "header_entries": len(self._headers),
+                "max_header_entries": self.max_header_entries,
+                "header_bytes_held": self._header_bytes_held,
+                "max_header_bytes": self.max_header_bytes,
+                "header_hits": self.header_hits,
+                "header_misses": self.header_misses,
+                "header_evictions": self.header_evictions,
+            }
 
     def stats(self) -> dict[str, int | float | bool]:
         with self._lock:
@@ -482,6 +593,11 @@ class PrefixTree:
                 "snapshot_count": sum(1 for n in self._nodes.values() if n.snapshot is not None),
                 "bytes_held": self._bytes_held,
                 "byte_budget": self.byte_budget,
+                "header_entries": len(self._headers),
+                "header_bytes_held": self._header_bytes_held,
+                "header_hits": self.header_hits,
+                "header_misses": self.header_misses,
+                "header_evictions": self.header_evictions,
                 "hits": self.hits,
                 "misses": self.misses,
                 "hit_rate": hit_rate,

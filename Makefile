@@ -56,6 +56,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_argmax_cpu.py \
 		packages/fast-shared/tests/test_fast_shared.py \
 		packages/fast-shared/tests/test_fast_shared_hoisted_cpu.py \
+		packages/fast-shared/tests/test_gdn_tree_wy_cpu.py \
 		packages/fast-shared/tests/test_grammar_deepcopy_cpu.py \
 		packages/fast-shared/tests/test_gemma4_vision_cpu.py \
 		packages/fast-shared/tests/test_outcome_eval_cpu.py \
@@ -121,6 +122,7 @@ test-cpu: hw-check
 		packages/fast-gpt-oss/tests/test_v23_track_c_gpt_oss_regressions.py \
 		packages/fast-qwen3/tests/test_fast_qwen3_cpu.py \
 		packages/fast-qwen3/tests/test_fast_qwen3_gdn_state_cpu.py \
+		packages/fast-qwen3/tests/test_fast_qwen3_gdn_exact_cpu.py \
 		packages/fast-qwen3/tests/test_fast_qwen3_rolling_cpu.py \
 		packages/fast-qwen3/tests/test_fast_qwen3_multimodal_rolling_cpu.py \
 		packages/fast-qwen3/tests/test_ms123_guards_cpu.py \
@@ -139,6 +141,7 @@ test-cpu: hw-check
 		packages/fast-qwen4/tests/test_vision_vlm_cpu.py \
 		packages/fast-qwen4/tests/test_fast_qwen4_l5_direct_load_cpu.py \
 		packages/fast-qwen4/tests/test_b_gt_8_qsa_router_floor_cpu.py \
+		packages/fast-qwen4/tests/test_qsa_indexer_auto_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_adaptive_res_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_deskew_alignment_cpu.py \
@@ -172,7 +175,9 @@ test-cpu: hw-check
 		packages/fast-gemma4/tests/test_keqv_v_only_cpu.py \
 		packages/fast-gemma4/tests/test_b_gt_8_loop_decode_fn_cpu.py \
 		packages/fast-gemma4/tests/test_prefix_tree_cpu.py \
+		packages/fast-gemma4/tests/test_apple10_force_fused_sdpa_cpu.py \
 		tests/test_setup_all_cpu.py \
+		tests/test_fs_xzgh_b32_prefix_cal_ocr_cpu.py \
 		tests/test_benchmark_suites_cpu.py \
 		tests/test_benchmark_hardest_cpu.py \
 		tests/test_bench_ocr9_tier2_cpu.py \

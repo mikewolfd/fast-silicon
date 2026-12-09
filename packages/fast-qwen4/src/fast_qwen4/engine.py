@@ -348,6 +348,74 @@ def _json_brackets_open(data):
     return quoted or depth > 0
 
 
+QSA_INDEXER_AUTO_MIN_CAPACITY: int = 32768
+QSA_KV_AUTO_MIN_CAPACITY: int = 16384
+QSA_KV_AUTO_TOTAL_TOKENS: int = 65536
+_VALID_INDEXER_MODES = ("auto", "bf16", "rb2_112_32b", "composed_jensen_32b")
+_VALID_KV_MODES = ("bf16", "q8", "q4_quarot", "auto")
+
+
+def resolve_qsa_indexer_mode(
+    indexer_mode: str,
+    *,
+    capacity: int,
+    b_slots: int = 1,
+    index_head_dim: int = 128,
+    mrope: bool = False,
+) -> str:
+    """Resolve QSA Lightning Indexer cache mode (`fs-xmi1`).
+
+    `'auto'` activates `'rb2_112_32b'` (8x smaller, `>= 1.03x` live 32K decode) when
+    `b_slots == 1`, `capacity >= 32768`, and `index_head_dim == 128`, keeping exact
+    `'bf16'` for `<= 16K` (where live full-prefill NoLiMa 16K parity requires BF16)
+    and `b_slots >= 2`.
+    """
+    mode = str(indexer_mode)
+    if mode not in _VALID_INDEXER_MODES:
+        raise ValueError(
+            f"indexer_mode must be 'auto', 'bf16', 'rb2_112_32b', or 'composed_jensen_32b'; got {indexer_mode!r}"
+        )
+    if mode == "auto":
+        if (
+            int(b_slots) == 1
+            and int(capacity) >= QSA_INDEXER_AUTO_MIN_CAPACITY
+            and int(index_head_dim) == 128
+        ):
+            return "rb2_112_32b"
+        return "bf16"
+    if mode == "composed_jensen_32b":
+        if mrope or int(b_slots) != 1 or int(index_head_dim) != 128:
+            return "bf16"
+        return "composed_jensen_32b"
+    if mode == "rb2_112_32b":
+        return "rb2_112_32b" if int(index_head_dim) == 128 else "bf16"
+    return "bf16"
+
+
+def resolve_qsa_kv_mode(
+    kv_mode: str,
+    *,
+    capacity: int,
+    b_slots: int = 1,
+    head_dim: int = 256,
+) -> str:
+    """Resolve QSA KV precision (`fs-xmi1`), keeping `'bf16'` at `<= 8K` (`Dead-Ends Row 20/48`)."""
+    mode = str(kv_mode)
+    if mode not in _VALID_KV_MODES:
+        raise ValueError(
+            f"kv_mode must be 'bf16', 'q8', 'q4_quarot', or 'auto'; got {kv_mode!r}"
+        )
+    if mode != "auto":
+        return mode
+    if int(head_dim) < 64 or int(head_dim) % 64 != 0:
+        return "bf16"
+    cap = max(1, int(capacity))
+    slots = max(1, int(b_slots))
+    if cap >= QSA_KV_AUTO_MIN_CAPACITY or (slots * cap) >= QSA_KV_AUTO_TOTAL_TOKENS:
+        return "q8"
+    return "bf16"
+
+
 class FastQwen4Engine:
     """Load a local checkpoint or preset and reuse it across generation requests."""
 
@@ -363,7 +431,7 @@ class FastQwen4Engine:
         prefill_chunk_size=512,
         gdn_state_mode="fp32",
         kv_mode="bf16",
-        indexer_mode="bf16",
+        indexer_mode="auto",
         indexer_jensen_beta: float | None = None,
         load_mtp="auto",
         load_vision: bool = False,
@@ -379,9 +447,13 @@ class FastQwen4Engine:
     ):
         if prefill_chunk_size < 1:
             raise ValueError("prefill_chunk_size must be positive")
-        if indexer_mode not in ("bf16", "rb2_112_32b", "composed_jensen_32b"):
+        if kv_mode not in _VALID_KV_MODES:
             raise ValueError(
-                f"indexer_mode must be 'bf16', 'rb2_112_32b', or 'composed_jensen_32b'; got {indexer_mode!r}"
+                f"kv_mode must be 'bf16', 'q8', 'q4_quarot', or 'auto'; got {kv_mode!r}"
+            )
+        if indexer_mode not in _VALID_INDEXER_MODES:
+            raise ValueError(
+                f"indexer_mode must be 'auto', 'bf16', 'rb2_112_32b', or 'composed_jensen_32b'; got {indexer_mode!r}"
             )
         if indexer_jensen_beta is not None and (
             not np.isfinite(float(indexer_jensen_beta))
@@ -414,7 +486,7 @@ class FastQwen4Engine:
         self._load_vision_opt = bool(load_vision)
         self.prefill_chunk_size = prefill_chunk_size
         self.gdn_state_mode = gdn_state_mode
-        self.kv_mode = kv_mode
+        self.kv_mode = str(kv_mode)
         self.indexer_mode = str(indexer_mode)
         self.indexer_jensen_beta = (
             None if indexer_jensen_beta is None else float(indexer_jensen_beta)
@@ -557,24 +629,50 @@ class FastQwen4Engine:
                 return False
             return True
 
-    def _make_b1_cache(self, capacity: int, *, mrope: bool = False):
-        """Allocate a `B=1` Qwen4 cache, forwarding opt-in 32 B/block QSA indexer settings."""
-        assert self.model is not None
-        eff_indexer = (
-            "bf16"
-            if (mrope and self.indexer_mode == "composed_jensen_32b")
-            else self.indexer_mode
+    def resolve_indexer_mode(
+        self,
+        capacity: int,
+        *,
+        b_slots: int = 1,
+        mrope: bool = False,
+    ) -> str:
+        """Resolve effective QSA indexer mode for `(capacity, b_slots, mrope)`."""
+        cfg = getattr(self.model, "config", None)
+        idx_hd = int(getattr(cfg, "indexer_head_dim", getattr(cfg, "index_head_dim", 128)))
+        return resolve_qsa_indexer_mode(
+            self.indexer_mode,
+            capacity=capacity,
+            b_slots=b_slots,
+            index_head_dim=idx_hd,
+            mrope=mrope,
         )
+
+    def resolve_kv_mode(self, capacity: int, *, b_slots: int = 1) -> str:
+        """Resolve effective QSA KV precision for `(capacity, b_slots)`."""
+        cfg = getattr(self.model, "config", None)
+        hd = int(getattr(cfg, "head_dim", 256))
+        return resolve_qsa_kv_mode(
+            self.kv_mode,
+            capacity=capacity,
+            b_slots=b_slots,
+            head_dim=hd,
+        )
+
+    def _make_b1_cache(self, capacity: int, *, mrope: bool = False):
+        """Allocate a `B=1` Qwen4 cache, forwarding resolved QSA KV & 32 B/block indexer settings."""
+        assert self.model is not None
+        eff_indexer = self.resolve_indexer_mode(capacity, b_slots=1, mrope=mrope)
+        eff_kv = self.resolve_kv_mode(capacity, b_slots=1)
         if eff_indexer == "bf16":
             return self.model.make_cache(
                 capacity,
                 gdn_state_mode=self.gdn_state_mode,
-                kv_mode=self.kv_mode,
+                kv_mode=eff_kv,
             )
         return self.model.make_cache(
             capacity,
             gdn_state_mode=self.gdn_state_mode,
-            kv_mode=self.kv_mode,
+            kv_mode=eff_kv,
             indexer_mode=eff_indexer,
             indexer_jensen_beta=self.indexer_jensen_beta,
         )
@@ -610,6 +708,7 @@ class FastQwen4Engine:
         loop_abort: bool = True,
         strip_fences: bool = False,
         enable_thinking: bool = False,
+        prompt_first: bool = False,
     ) -> GenerationItem:
         """Run multimodal M-RoPE VLM generation on one image with native Lightning MTP when eligible."""
         if (
@@ -664,6 +763,7 @@ class FastQwen4Engine:
                 n_vis,
                 prompt_text,
                 enable_thinking=enable_thinking,
+                prompt_first=prompt_first,
             )
             pos_3d, rope_delta = compute_mrope_positions(
                 prompt_ids,
@@ -799,6 +899,7 @@ class FastQwen4Engine:
         max_pixels: int = 2_097_152,
         speculative: bool | str | None = False,
         loop_abort: bool = False,
+        prompt_first: bool = False,
     ) -> GenerationItem:
         """Transcribe a document image using Qwen4's strict no-preamble OCR prompt.
 
@@ -817,7 +918,210 @@ class FastQwen4Engine:
             loop_abort=loop_abort,
             strip_fences=True,
             enable_thinking=False,
+            prompt_first=prompt_first,
         )
+
+    def ocr_images_batch(
+        self,
+        images: Sequence[Any],
+        *,
+        prompt: str | None = None,
+        max_tokens: int = 2048,
+        min_pixels: int = 65_536,
+        max_pixels: int = 2_097_152,
+        speculative: bool | str | None = False,
+        loop_abort: bool = False,
+        batch_size: int = 4,
+        prompt_first: bool = True,
+    ) -> list[GenerationItem]:
+        """Batch OCR across multiple flagged pages sharing one `QWEN4_OCR_PROMPT` (`fs-xzgh`).
+
+        Processes pages in RAM-bounded waves of `batch_size`, computing the shared prompt prefix
+        once per wave when `prompt_first=True` (zero duplicate prompt tokenization/prefill on wave
+        pages) while preserving exact M-RoPE per-page visual embeddings and 24 GB M5 RAM safety.
+        """
+        imgs = list(images)
+        if not imgs:
+            return []
+        if len(imgs) == 1:
+            return [
+                self.ocr_image(
+                    imgs[0],
+                    prompt=prompt,
+                    max_tokens=max_tokens,
+                    min_pixels=min_pixels,
+                    max_pixels=max_pixels,
+                    speculative=speculative,
+                    loop_abort=loop_abort,
+                    prompt_first=prompt_first,
+                )
+            ]
+
+        from PIL import Image as _PILImage
+        from fast_shared.qwen35_vision import build_qwen_vision_inputs, compute_mrope_positions
+        from .vision import (
+            QWEN4_IMAGE_TOKEN_ID,
+            QWEN4_OCR_PROMPT,
+            QWEN4_VISION_START_ID,
+            build_qwen4_multimodal_prompt,
+            qwen4_multimodal_prefill,
+            strip_ocr_wrapper,
+        )
+
+        prompt_text = QWEN4_OCR_PROMPT if prompt is None else str(prompt)
+        eff_batch = max(1, int(batch_size))
+        results: list[GenerationItem] = []
+
+        with self._lock:
+            if self._closed or self.model is None:
+                raise RuntimeError("Qwen4 engine is closed")
+            vis = self.ensure_vision_loaded()
+            patch_sz = int(getattr(getattr(vis, "cfg", None), "patch_size", 16))
+            merge_sz = int(
+                getattr(
+                    vis,
+                    "spatial_merge_size",
+                    getattr(getattr(vis, "cfg", None), "spatial_merge_size", 2),
+                )
+            )
+            # Pre-encode the shared instruction prefix tokens once across all flagged pages.
+            shared_prefix_ids: list[int] = []
+            if prompt_first:
+                im_start = list(self.tokenizer.encode("<|im_start|>", allow_special=True))
+                user_hdr = list(self.tokenizer.encode("user\n", allow_special=False))
+                body = list(self.tokenizer.encode(prompt_text, allow_special=False))
+                nl = list(self.tokenizer.encode("\n", allow_special=False))
+                shared_prefix_ids = im_start + user_hdr + body + nl + [int(QWEN4_VISION_START_ID)]
+
+            for w0 in range(0, len(imgs), eff_batch):
+                wave = imgs[w0 : w0 + eff_batch]
+                # Precompute vision embeddings across the wave before running LM decode.
+                wave_vis: list[tuple[mx.array, list[Any]]] = []
+                for raw_img in wave:
+                    pil_img = (
+                        raw_img
+                        if isinstance(raw_img, _PILImage.Image)
+                        else _PILImage.open(raw_img).convert("RGB")
+                    )
+                    if pil_img.mode != "RGB":
+                        pil_img = pil_img.convert("RGB")
+                    v_in = build_qwen_vision_inputs(
+                        pil_img,
+                        patch_size=patch_sz,
+                        temporal_patch_size=2,
+                        merge_size=merge_sz,
+                        min_pixels=int(min_pixels),
+                        max_pixels=int(max_pixels),
+                    )
+                    grid_list = (
+                        [v_in.grid_thw]
+                        if isinstance(v_in.grid_thw[0], (int, np.integer))
+                        else list(v_in.grid_thw)
+                    )
+                    v_emb = vis(mx.array(v_in.pixel_values), grid_list)
+                    mx.eval(v_emb)  # guard: allow-eval
+                    wave_vis.append((v_emb, grid_list))
+
+                # Prefill the shared prompt prefix ONCE per wave when prompt_first=True
+                # and snapshot/restore across every page in the wave (`O(1)` shared prefix work).
+                prefix_snap = None
+                pfx_len = len(shared_prefix_ids)
+                if prompt_first and pfx_len >= 8:
+                    max_n_vis = max(int(ve.shape[0]) for ve, _ in wave_vis)
+                    pfx_cap = pfx_len + max_n_vis + max_tokens + 64
+                    if pfx_cap <= self.model.config.max_position_embeddings:
+                        try:
+                            pfx_cache = self._make_b1_cache(pfx_cap, mrope=True)
+                            self._prefill(shared_prefix_ids, pfx_cache)
+                            if hasattr(pfx_cache, "snapshot_slot"):
+                                prefix_snap = pfx_cache.snapshot_slot(0)
+                            del pfx_cache
+                        except Exception:
+                            prefix_snap = None
+
+                for v_emb, grid_list in wave_vis:
+                    n_vis = int(v_emb.shape[0])
+                    prompt_ids = build_qwen4_multimodal_prompt(
+                        self.tokenizer,
+                        n_vis,
+                        prompt_text,
+                        enable_thinking=False,
+                        prompt_first=prompt_first,
+                    )
+                    pos_3d, rope_delta = compute_mrope_positions(
+                        prompt_ids,
+                        image_grid_thw=grid_list,
+                        image_token_id=QWEN4_IMAGE_TOKEN_ID,
+                        spatial_merge_size=merge_sz,
+                    )
+                    next_rotary_pos = len(prompt_ids) + int(rope_delta)
+                    cap = len(prompt_ids) + max_tokens + 16
+                    cache = self._make_b1_cache(cap, mrope=True)
+                    if prefix_snap is not None and hasattr(cache, "restore_slot") and prompt_ids[:pfx_len] == shared_prefix_ids:
+                        cache.restore_slot(0, prefix_snap)
+                        hidden = qwen4_multimodal_prefill(
+                            self.model,
+                            prompt_ids[pfx_len:],
+                            v_emb,
+                            pos_3d[:, :, pfx_len:],
+                            cache,
+                            chunk_size=self.prefill_chunk_size,
+                        )
+                    else:
+                        hidden = qwen4_multimodal_prefill(
+                            self.model,
+                            prompt_ids,
+                            v_emb,
+                            pos_3d,
+                            cache,
+                            chunk_size=self.prefill_chunk_size,
+                        )
+                    output: list[int] = []
+                    reason = "length"
+                    rng = np.random.default_rng(None)
+                    while len(output) < max_tokens:
+                        picked, _ = self._choose(
+                            hidden,
+                            output,
+                            None,
+                            None,
+                            temperature=0.0,
+                            top_p=1.0,
+                            rng=rng,
+                            telemetry=False,
+                            loop_abort=loop_abort,
+                        )
+                        if picked < 0:
+                            reason = "invalid_logits"
+                            break
+                        if picked in self.stop_ids:
+                            reason = "stop"
+                            break
+                        output.append(picked)
+                        if len(output) < max_tokens:
+                            pos_mx = mx.array([[[next_rotary_pos]], [[next_rotary_pos]], [[next_rotary_pos]]], dtype=mx.int32)
+                            hidden = self.model.forward(
+                                mx.array([[picked]], dtype=mx.int32),
+                                cache,
+                                position_ids=pos_mx,
+                            )
+                            next_rotary_pos += 1
+                    text = strip_ocr_wrapper(self.tokenizer.decode(output, skip_special_tokens=True))
+                    results.append(
+                        GenerationItem(
+                            text,
+                            output,
+                            reason,
+                            None,
+                            prompt_tokens=len(prompt_ids),
+                            completion_tokens=len(output),
+                            answer_tokens=len(output),
+                        )
+                    )
+                    del cache
+                del wave_vis, prefix_snap
+                mx.clear_cache()
+        return results
 
     def _resolve_mtp_draft_k(
         self,

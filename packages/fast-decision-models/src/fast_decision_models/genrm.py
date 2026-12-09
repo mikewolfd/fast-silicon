@@ -316,8 +316,17 @@ def format_ragtruth_prompt(
     query: str | None = None,
     response: str | None = None,
     max_context_chars: int = _RAGTRUTH_CONTEXT_CHARS,
+    prompt_order: Literal["context_first", "prompt_first"] = "context_first",
+    instruction: str | None = None,
 ) -> str:
-    """Format a RAGTruth faithfulness audit prompt preserving full context up to ``max_context_chars``."""
+    """Format a RAGTruth faithfulness audit prompt preserving full context up to ``max_context_chars``.
+
+    ``prompt_order="context_first"`` (default) preserves legacy layout; ``prompt_order="prompt_first"``
+    (opt-in, ``fs-xzgh``) places the shared audit instruction and query ahead of the varying context
+    to unlock ``>=80%`` shared-prefix reuse across same-prompt / different-file batches.
+    """
+    if prompt_order not in ("context_first", "prompt_first"):
+        raise ValueError(f"prompt_order must be 'context_first' or 'prompt_first', got {prompt_order!r}")
     src = item or {}
     ctx_raw = src.get("context", "") if context is None else context
     qry_raw = src.get("query", "") if query is None else query
@@ -325,11 +334,44 @@ def format_ragtruth_prompt(
     ctx = truncate_balanced(str(ctx_raw or ""), max_context_chars)
     qry = str(qry_raw or "").strip()
     out = str(out_raw or "").strip()
+    inst = (
+        str(instruction).strip()
+        if instruction is not None
+        else "Audit every factual claim in [Candidate Response] against [Reference Context]."
+    )
+    if prompt_order == "prompt_first":
+        return (
+            f"[Audit Instruction]\n{inst}\n\n"
+            f"[User Query]\n{qry}\n\n"
+            f"[Reference Context]\n{ctx}\n\n"
+            f"[Candidate Response]\n{out}"
+        )
     return (
         f"[Reference Context]\n{ctx}\n\n"
         f"[User Query]\n{qry}\n\n"
         f"[Candidate Response]\n{out}\n\n"
-        "Audit every factual claim in [Candidate Response] against [Reference Context]."
+        f"{inst}"
+    )
+
+
+def format_ragtruth_prompt_first(
+    item: Mapping[str, Any] | None = None,
+    *,
+    context: str | None = None,
+    query: str | None = None,
+    response: str | None = None,
+    max_context_chars: int = _RAGTRUTH_CONTEXT_CHARS,
+    instruction: str | None = None,
+) -> str:
+    """Shared-prefix prompt-first variant of ``format_ragtruth_prompt`` (``fs-xzgh``)."""
+    return format_ragtruth_prompt(
+        item,
+        context=context,
+        query=query,
+        response=response,
+        max_context_chars=max_context_chars,
+        prompt_order="prompt_first",
+        instruction=instruction,
     )
 
 
@@ -1909,6 +1951,7 @@ __all__ = [
     "format_best_of_k_prompt",
     "format_pairwise_prompt",
     "format_ragtruth_prompt",
+    "format_ragtruth_prompt_first",
     "format_rerank_choice_prompt",
     "load_ragtruth_profile",
     "logsumexp_group_probs",

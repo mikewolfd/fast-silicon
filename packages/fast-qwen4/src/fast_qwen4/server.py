@@ -14,6 +14,7 @@ from fast_shared.server import (
 )
 
 from .chat import resolve_thinking_controls, validate_tools_spec
+from .engine import resolve_qsa_indexer_mode
 
 _MISSING = object()
 
@@ -72,7 +73,22 @@ class FastQwen4OpenAIAdapter(OpenAIChatAdapter):
             default_whitespace_flexible=None,
             extra_health=lambda eng: {
                 "gdn_state_mode": getattr(eng, "gdn_state_mode", "fp32"),
-                "indexer_mode": getattr(eng, "indexer_mode", "bf16"),
+                "kv_mode": getattr(eng, "kv_mode", "bf16"),
+                "indexer_mode": getattr(eng, "indexer_mode", "auto"),
+                "resolved_indexer_mode_b1_16k": (
+                    eng.resolve_indexer_mode(16384, b_slots=1)
+                    if callable(getattr(eng, "resolve_indexer_mode", None))
+                    else resolve_qsa_indexer_mode(
+                        getattr(eng, "indexer_mode", "auto"), capacity=16384, b_slots=1
+                    )
+                ),
+                "resolved_indexer_mode_b1_32k": (
+                    eng.resolve_indexer_mode(32768, b_slots=1)
+                    if callable(getattr(eng, "resolve_indexer_mode", None))
+                    else resolve_qsa_indexer_mode(
+                        getattr(eng, "indexer_mode", "auto"), capacity=32768, b_slots=1
+                    )
+                ),
                 "has_mtp": getattr(getattr(eng, "model", None), "mtp", None) is not None,
                 "vocab_out": len(getattr(eng, "new_to_old", ())),
             },

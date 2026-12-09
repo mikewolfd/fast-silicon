@@ -127,6 +127,28 @@ DEFAULT_GFM_STRICT_PROMPT: str = (
 )
 
 
+def build_ovis_prompt_parts(
+    instruction: str,
+    *,
+    prompt_first: bool = False,
+) -> tuple[str, str]:
+    """Return `(prefix_before_image_tokens, suffix_after_image_tokens)` for OvisOCR.
+
+    ``prompt_first=False`` (default) keeps legacy image-first order; ``prompt_first=True``
+    (opt-in, ``fs-xzgh``) moves ``instruction`` ahead of ``<|vision_start|>`` so same-prompt /
+    different-page batches share ``>=80%`` of instruction tokens as a common prefix.
+    """
+    if prompt_first:
+        return (
+            f"<|im_start|>user\n{instruction}\n<|vision_start|>",
+            "<|vision_end|><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        )
+    return (
+        "<|im_start|>user\n<|vision_start|>",
+        f"<|vision_end|>\n{instruction}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    )
+
+
 def _default_instruction(strict_md: bool, table_mode: MarkdownTableMode) -> str:
     """Prompt when the caller gives none. The strict grammar is a GFM column lock, so it keeps its GFM prompt
     under the hybrid default and only an explicit html mode opts out (fs-i1hm: strict_markdown_grammar=True
@@ -952,6 +974,7 @@ class FastOvisOCREngine:
         cache_limit_gb: float | None = None,
         apply_memory_limits: bool = True,
         collect_logprob_confidence: bool | str = "auto",
+        prompt_first: bool = False,
     ) -> None:
         self._prev_mlx_memory_limit: int | None = None
         self._prev_mlx_cache_limit: int | None = None
@@ -993,6 +1016,7 @@ class FastOvisOCREngine:
         self.continue_on_truncation: bool = bool(continue_on_truncation)
         self.kv_i8: KVMode | bool | str = kv_i8
         self.gdn_state_mode: str = str(gdn_state_mode)
+        self.prompt_first: bool = bool(prompt_first)
         self.drop_white_patches: bool = bool(drop_white_patches)
         # Full output head by default: an owner decision of 2026-11-28, measured on OvisOCR3.
         # - CJK pages: 13W/0L, mean 0.21 -> 0.70.
@@ -1119,12 +1143,15 @@ class FastOvisOCREngine:
         )
         mx.clear_cache()
 
-    def _build_prompt_ids(self, num_visual_tokens: int, instruction: str) -> list[int]:
-        prefix = "<|im_start|>user\n<|vision_start|>"
-        suffix = (
-            f"<|vision_end|>\n{instruction}<|im_end|>\n"
-            "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-        )
+    def _build_prompt_ids(
+        self,
+        num_visual_tokens: int,
+        instruction: str,
+        *,
+        prompt_first: bool | None = None,
+    ) -> list[int]:
+        use_pf = bool(getattr(self, "prompt_first", False)) if prompt_first is None else bool(prompt_first)
+        prefix, suffix = build_ovis_prompt_parts(instruction, prompt_first=use_pf)
         pre_ids = self.tokenizer.encode(prefix, add_special_tokens=False)
         suf_ids = self.tokenizer.encode(suffix, add_special_tokens=False)
         return pre_ids + ([self.image_token_id] * int(num_visual_tokens)) + suf_ids
@@ -3182,26 +3209,29 @@ class FastOvisOCREngine:
             prep_ms_arr.append(load_ms_each + (time.perf_counter() - t_p0) * 1000.0)
 
         default_instruction = _default_instruction(strict_md, tmode)
-        pre_ids = self.tokenizer.encode("<|im_start|>user\n<|vision_start|>", add_special_tokens=False)
-        suf_cache: dict[str, list[int]] = {}
+        use_prompt_first = bool(getattr(self, "prompt_first", False))
+        parts_cache: dict[str, tuple[list[int], list[int]]] = {}
+        pre_ids_per_item: list[list[int]] = []
         suf_ids_per_item: list[list[int]] = []
         for pr_i in prompt_seq:
             inst_i = str(pr_i) if pr_i is not None else default_instruction
-            cached_suf = suf_cache.get(inst_i)
-            if cached_suf is None:
-                cached_suf = self.tokenizer.encode(
-                    f"<|vision_end|>\n{inst_i}<|im_end|>\n"
-                    "<|im_start|>assistant\n<think>\n\n</think>\n\n",
-                    add_special_tokens=False,
+            cached_parts = parts_cache.get(inst_i)
+            if cached_parts is None:
+                pre_txt, suf_txt = build_ovis_prompt_parts(inst_i, prompt_first=use_prompt_first)
+                cached_parts = (
+                    self.tokenizer.encode(pre_txt, add_special_tokens=False),
+                    self.tokenizer.encode(suf_txt, add_special_tokens=False),
                 )
-                suf_cache[inst_i] = cached_suf
-            suf_ids_per_item.append(cached_suf)
+                parts_cache[inst_i] = cached_parts
+            pre_ids_per_item.append(cached_parts[0])
+            suf_ids_per_item.append(cached_parts[1])
 
         def _prompt_builder(item_idx: int, vis_counts: list[int]) -> tuple[list[int], list[tuple[int, int]]]:
             nv = int(vis_counts[0]) if vis_counts else 0
-            s0 = len(pre_ids)
+            pre_i = pre_ids_per_item[item_idx]
+            s0 = len(pre_i)
             suf_i = suf_ids_per_item[item_idx]
-            return pre_ids + ([self.image_token_id] * nv) + suf_i, ([(s0, s0 + nv)] if nv > 0 else [])
+            return pre_i + ([self.image_token_id] * nv) + suf_i, ([(s0, s0 + nv)] if nv > 0 else [])
 
         gram_cache: dict[str, GrammarHelper] = {}
         json_grams: list[GrammarHelper | None] = []

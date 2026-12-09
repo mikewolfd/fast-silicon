@@ -179,8 +179,14 @@ def encode_kev_questions(
     special_ids: Sequence[int] | None = None,
     max_state_tokens: int = 1024,
     max_branch_tokens: int = 2048,
+    prompt_first: bool = False,
 ) -> tuple[list[int], list[dict[str, Any]]]:
-    """Pure-Python Kev question encoder (zero MLX weight load; single source of truth)."""
+    """Pure-Python Kev question encoder (zero MLX weight load; single source of truth).
+
+    When ``prompt_first=True`` (opt-in shared-prefix mode, ``fs-xzgh``), hoists the common
+    question instruction prefix ahead of ``[STATE]`` so same-prompt / different-file batches
+    share their prompt tokens in PrefixTree / LCP prefill while preserving exact pointer offsets.
+    """
     if special_ids is None:
         s_ids = resolve_kev_special_ids(tok)
     else:
@@ -195,10 +201,9 @@ def encode_kev_questions(
         raise ValueError(f"max_branch_tokens must be >= 3, got {max_branch_tokens!r}")
 
     s_toks = _encode_kev_user_tokens(tok, _kev_render(state))
-    state_ids = [s_ids[0]] + s_toks[: max_state - 1]
     q_id, o_id, c_id, d_id = s_ids[1:]
 
-    rows: list[dict[str, Any]] = []
+    prepared: list[tuple[str, list[str], list[int], list[list[int]]]] = []
     for qdef in questions:
         t = str(qdef["type"])
         crit = qdef.get("criteria")
@@ -217,14 +222,38 @@ def encode_kev_questions(
                 opts = [k if not v else f"{k}: {_kev_render(v)}" for k, v in (crit or {}).items()]
         else:
             opts = [_kev_render(x) for x in (crit or ())]
-
         instr = [q_id] + _encode_kev_user_tokens(tok, _kev_render(qdef.get("instructions")))
         spans = [[o_id] + _encode_kev_user_tokens(tok, o) + [c_id] for o in opts]
-        br = instr + [tid for sp in spans for tid in sp] + [d_id]
+        prepared.append((t, opts, instr, spans))
+
+    hoisted_instr: list[int] = []
+    if prompt_first and prepared:
+        lcp_len = len(prepared[0][2])
+        ref_instr = prepared[0][2]
+        for _, _, instr_i, _ in prepared[1:]:
+            lim = min(lcp_len, len(instr_i))
+            k_i = 0
+            while k_i < lim and ref_instr[k_i] == instr_i[k_i]:
+                k_i += 1
+            lcp_len = k_i
+        hoisted_instr = ref_instr[:lcp_len]
+
+    if hoisted_instr:
+        # Place hoisted shared prompt ahead of [STATE] so different files share >=80% prompt prefix.
+        rem_state = max(1, max_state - len(hoisted_instr) - 1)
+        state_ids = hoisted_instr + [s_ids[0]] + s_toks[:rem_state]
+    else:
+        state_ids = [s_ids[0]] + s_toks[: max_state - 1]
+
+    rows: list[dict[str, Any]] = []
+    hoist_n = len(hoisted_instr)
+    for t, opts, instr, spans in prepared:
+        rem_instr = instr[hoist_n:] if hoist_n > 0 else instr
+        br = rem_instr + [tid for sp in spans for tid in sp] + [d_id]
         if len(state_ids) + len(br) > max_branch:
             br = br[: max(2, max_branch - len(state_ids) - 1)] + [d_id]
         ends: list[int] = []
-        cursor = len(instr)
+        cursor = len(rem_instr)
         for sp in spans:
             cursor += len(sp)
             ends.append(min(cursor - 1, len(br) - 2))
@@ -1460,7 +1489,13 @@ class KevMlxBackend:
     def _user_tokens(self, text: str) -> list[int]:
         return _encode_kev_user_tokens(self.tok, text)
 
-    def encode_questions(self, state: Any, questions: Sequence[Mapping[str, Any]]) -> tuple[list[int], list[dict[str, Any]]]:
+    def encode_questions(
+        self,
+        state: Any,
+        questions: Sequence[Mapping[str, Any]],
+        *,
+        prompt_first: bool = False,
+    ) -> tuple[list[int], list[dict[str, Any]]]:
         """Encode one shared state prefix plus all typed branch questions (`noul`, `choice`, `score`)."""
         return encode_kev_questions(
             self.tok,
@@ -1469,6 +1504,7 @@ class KevMlxBackend:
             special_ids=self.special_ids,
             max_state_tokens=self.max_state,
             max_branch_tokens=self.max_branch,
+            prompt_first=bool(prompt_first),
         )
 
     def resolve_branch_temperature(
@@ -2254,6 +2290,7 @@ class KevMlxBackend:
         *,
         batch_docs: int | None = None,
         temperature: float | None = None,
+        prompt_first: bool = False,
     ) -> list[list[tuple[list[float], list[float]]]]:
         """Batch document states via exact-LCP grouping, 1-pass single-question fast path, and batched `PrefixTree`."""
         if not items:
@@ -2263,7 +2300,7 @@ class KevMlxBackend:
         eff_b = max(1, int(batch_docs or self.batch_docs))
         br_chunk_lim = max(eff_b, self.max_branch_batch)
 
-        encoded_all = [self.encode_questions(st, qs) for st, qs in items]
+        encoded_all = [self.encode_questions(st, qs, prompt_first=prompt_first) for st, qs in items]
         for (_st, qs), (_sids, rows) in zip(items, encoded_all):
             for qdef, r in zip(qs, rows):
                 if "type" not in r and isinstance(qdef, Mapping) and qdef.get("type") is not None:
@@ -2552,22 +2589,35 @@ class KevMlxBackend:
         *,
         batch_docs: int | None = None,
         temperature: float | None = None,
+        prompt_first: bool = False,
     ) -> list[list[tuple[list[float], list[float]]]]:
         """Score typed questions (`noul`, `choice`, `score`) and return `(probs, raw_logits)` per question."""
-        return self._run_batched_pointer(items, batch_docs=batch_docs, temperature=temperature)
+        return self._run_batched_pointer(
+            items,
+            batch_docs=batch_docs,
+            temperature=temperature,
+            prompt_first=prompt_first,
+        )
 
-    def score_state_noul(self, state: Any, questions: Sequence[Mapping[str, Any]]) -> list[tuple[float, list[float]]]:
+    def score_state_noul(
+        self,
+        state: Any,
+        questions: Sequence[Mapping[str, Any]],
+        *,
+        prompt_first: bool = False,
+    ) -> list[tuple[float, list[float]]]:
         """Single-state binary (`noul`) fast path returning `(P(true), raw_logits)`."""
-        return self.score_multi_states_noul([(state, questions)])[0]
+        return self.score_multi_states_noul([(state, questions)], prompt_first=prompt_first)[0]
 
     def score_multi_states_noul(
         self,
         items: Sequence[tuple[Any, Sequence[Mapping[str, Any]]]],
         *,
         batch_docs: int | None = None,
+        prompt_first: bool = False,
     ) -> list[list[tuple[float, list[float]]]]:
         """Multi-state binary (`noul`) batch path returning `(P(true), raw_logits)` per question."""
-        raw = self._run_batched_pointer(items, batch_docs=batch_docs)
+        raw = self._run_batched_pointer(items, batch_docs=batch_docs, prompt_first=prompt_first)
         return [
             [(probs[1] if len(probs) >= 2 else probs[0], logits) for probs, logits in doc_res]
             for doc_res in raw
