@@ -261,6 +261,28 @@ def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool 
         action="store_true",
         help="Disable single-page and cross-page running header/footer stripping (preserves printed page codes)",
     )
+    p.add_argument(
+        "--escalate-qwen4",
+        action="store_true",
+        help="Opt-in sequential hard-page escalation to Qwen4-35B-A3B 27L VLM after OvisOCR (fs-xtav)",
+    )
+    p.add_argument(
+        "--qwen4-model-dir",
+        default=None,
+        help="Optional local Qwen4 checkpoint/preset for --escalate-qwen4",
+    )
+    p.add_argument(
+        "--qwen4-low-conf-threshold",
+        type=float,
+        default=0.08,
+        help="Ovis low-confidence fraction trigger for --escalate-qwen4 (default: 0.08)",
+    )
+    p.add_argument(
+        "--qwen4-min-window-margin",
+        type=float,
+        default=2.0,
+        help="Localized min-window margin trigger for --escalate-qwen4 (default: 2.0)",
+    )
 
 
 def _resolve_cli_model_arg(args: argparse.Namespace) -> str | None:
@@ -308,6 +330,10 @@ def _build_ocr_from_args(args: argparse.Namespace, *, backend_override: str | No
         max_tokens=int(args.max_tokens),
         strip_headers_footers=not bool(getattr(args, "no_strip_headers_footers", False)),
         detect_packets=bool(getattr(args, "detect_packets", False)),
+        escalate_qwen4=bool(getattr(args, "escalate_qwen4", False)),
+        qwen4_model_dir=getattr(args, "qwen4_model_dir", None),
+        qwen4_low_conf_threshold=float(getattr(args, "qwen4_low_conf_threshold", 0.08)),
+        qwen4_min_window_margin_threshold=getattr(args, "qwen4_min_window_margin", 2.0),
         memory_limit_gb=getattr(args, "memory_limit_gb", None),
         cache_limit_gb=getattr(args, "cache_limit_gb", None),
     )
@@ -800,6 +826,19 @@ def _cmd_parquet(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_convert_x4v(args: argparse.Namespace) -> int:
+    from .convert_x4v import convert_ovis3_to_x4v
+
+    out_path = convert_ovis3_to_x4v(
+        src_dir=args.src_dir,
+        out_dir=args.out_dir,
+        bf16_dir=args.bf16_dir,
+        force=bool(args.force),
+    )
+    print(json.dumps({"status": "ok", "output_dir": str(out_path)}, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the `fast-ocr` CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -872,6 +911,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_pq.add_argument("--skip-errors", action="store_true", help="Record per-row errors instead of aborting")
     p_pq.add_argument("--json", action="store_true", help="Emit structured JSON summary")
     p_pq.set_defaults(func=_cmd_parquet)
+
+    p_x4v = sub.add_parser("convert-x4v", help="Stage promoted mixed-precision OvisOCR3 x4v checkpoint (-40%% RAM, fs-yqqk)")
+    p_x4v.add_argument("--src-dir", default=None, help="Staged OvisOCR3 8-bit source directory")
+    p_x4v.add_argument("--out-dir", default=None, help="Destination directory for OvisOCR3 x4v")
+    p_x4v.add_argument("--bf16-dir", default=None, help="Local ATH-MaaS/OvisOCR3 BF16 snapshot directory")
+    p_x4v.add_argument("--force", action="store_true", help="Overwrite existing output directory")
+    p_x4v.set_defaults(func=_cmd_convert_x4v)
 
     return parser
 

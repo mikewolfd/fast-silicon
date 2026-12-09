@@ -151,23 +151,40 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             tr_text = Path(transcript_val).read_text(encoding="utf-8") if Path(transcript_val).is_file() else str(transcript_val)
             prompt = build_joint_kie_prompt(prompt, tr_text)
         spec = True if args.speculative else (False if args.no_speculative else None)
-        item = eng.generate(
-            prompt,  # type: ignore[arg-type]
-            images=getattr(args, "image", None),
-            max_soft_tokens=getattr(args, "max_soft_tokens", None),
-            system_prompt=sys_txt,
-            json_schema=schema_str,
-            max_tokens=args.max_tokens,
-            temperature=args.temperature,
-            mode=args.mode,
-            speculative=spec,
-            enable_thinking=bool(getattr(args, "enable_thinking", False)),
-            thinking_budget_tokens=getattr(args, "thinking_budget_tokens", None),
-            answer_max_tokens=getattr(args, "answer_max_tokens", None),
-            whitespace_flexible=args.whitespace_flexible,
-            max_whitespace_run=getattr(args, "json_max_whitespace", None),
-            playbook_id=getattr(args, "playbook_id", None),
-        )
+        sc_k = int(getattr(args, "self_consistency_samples", 1) or 1)
+        if sc_k > 1 and not getattr(args, "image", None):
+            from fast_shared.self_consistency import generate_self_consistent
+
+            sc_res = generate_self_consistent(
+                eng,
+                [prompt],
+                k=sc_k,
+                adaptive=bool(getattr(args, "self_consistency_adaptive", False)),
+                temperature=float(args.temperature) if float(args.temperature) > 0.0 else 0.6,
+                max_tokens=args.max_tokens,
+                system_prompt=sys_txt,
+                json_schema=schema_str,
+                enable_thinking=bool(getattr(args, "enable_thinking", False)),
+            )
+            item = sc_res.items[0]
+        else:
+            item = eng.generate(
+                prompt,  # type: ignore[arg-type]
+                images=getattr(args, "image", None),
+                max_soft_tokens=getattr(args, "max_soft_tokens", None),
+                system_prompt=sys_txt,
+                json_schema=schema_str,
+                max_tokens=args.max_tokens,
+                temperature=args.temperature,
+                mode=args.mode,
+                speculative=spec,
+                enable_thinking=bool(getattr(args, "enable_thinking", False)),
+                thinking_budget_tokens=getattr(args, "thinking_budget_tokens", None),
+                answer_max_tokens=getattr(args, "answer_max_tokens", None),
+                whitespace_flexible=args.whitespace_flexible,
+                max_whitespace_run=getattr(args, "json_max_whitespace", None),
+                playbook_id=getattr(args, "playbook_id", None),
+            )
         if args.json:
             payload: dict[str, object] = {
                 "text": item.text,
@@ -714,6 +731,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     gn.add_argument("--no-warmup", action="store_true")
     gn.add_argument("--json", action="store_true")
+    gn.add_argument("--self-consistency-samples", type=int, default=1, help="Test-time self-consistency majority-vote sample count (>1 enables voting, fs-3mre)")
+    gn.add_argument("--self-consistency-adaptive", action="store_true", help="Enable adaptive 2->k escalation in self-consistency voting")
     gn.set_defaults(func=_cmd_generate)
 
     mq = sub.add_parser("multi-question", help="Single-pass block-isolated multi-question scoring over one shared document (fs-lscu)")

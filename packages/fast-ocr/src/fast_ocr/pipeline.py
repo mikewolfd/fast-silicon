@@ -980,6 +980,13 @@ class AutoOCRPipeline:
         confidence_escalate_min_window_margin: float | None = DEFAULT_CONFIDENCE_ESCALATE_MIN_WINDOW_MARGIN,
         confidence_escalate_word_disagree: float | None = None,
         detect_packets: bool = False,
+        escalate_qwen4: bool = False,
+        qwen4_model_dir: str | Path | None = None,
+        qwen4_low_conf_threshold: float = 0.08,
+        qwen4_mean_margin_threshold: float = 7.0,
+        qwen4_min_window_margin_threshold: float | None = 2.0,
+        qwen4_word_disagree_threshold: float | None = None,
+        qwen4_engine_factory: Any | None = None,
     ) -> None:
         if backend not in _VALID_BACKENDS:
             raise ValueError(f"Unsupported backend {backend!r}; expected one of {sorted(_VALID_BACKENDS)}")
@@ -1046,9 +1053,69 @@ class AutoOCRPipeline:
             else None
         )
         self.detect_packets: bool = bool(detect_packets)
+        self.escalate_qwen4: bool = bool(escalate_qwen4)
+        self.qwen4_model_dir: str | Path | None = qwen4_model_dir
+        self.qwen4_low_conf_threshold: float = float(qwen4_low_conf_threshold)
+        self.qwen4_mean_margin_threshold: float = float(qwen4_mean_margin_threshold)
+        self.qwen4_min_window_margin_threshold: float | None = (
+            float(qwen4_min_window_margin_threshold)
+            if qwen4_min_window_margin_threshold is not None
+            else None
+        )
+        self.qwen4_word_disagree_threshold: float | None = (
+            float(qwen4_word_disagree_threshold)
+            if qwen4_word_disagree_threshold is not None
+            else None
+        )
+        self._qwen4_engine_factory: Any | None = qwen4_engine_factory
+        self.last_qwen4_escalation_summary: dict[str, Any] | None = None
 
         self._vision: Any | None = vision_ocr
         self._ovis: Any | None = ovis_engine
+
+    def _release_ovis_engine(self) -> None:
+        """Close and drop the cached OvisOCR engine before sequential Qwen4 VLM handoff (24 GB safe)."""
+        ovis = getattr(self, "_ovis", None)
+        if ovis is not None:
+            close_fn = getattr(ovis, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+            self._ovis = None
+
+    def _maybe_escalate_qwen4_pages(
+        self,
+        results: list[OCRResult],
+        sources: Sequence[str | Path | Image.Image | np.ndarray],
+        *,
+        vision_texts: Sequence[str | None] | None = None,
+    ) -> list[OCRResult]:
+        """Opt-in sequential hard-page escalation via `fast_qwen4.vision.escalate_flagged_ocr_pages` (`fs-xtav`)."""
+        if not self.escalate_qwen4 or not results:
+            return results
+        from fast_qwen4.vision import escalate_flagged_ocr_pages
+
+        pil_or_paths: list[Any] = [
+            (Image.fromarray(s).convert("RGB") if isinstance(s, np.ndarray) else s)
+            for s in sources
+        ]
+        merged, summary = escalate_flagged_ocr_pages(
+            results,
+            pil_or_paths,
+            model_dir=self.qwen4_model_dir,
+            release_ovis_fn=self._release_ovis_engine,
+            engine_factory=self._qwen4_engine_factory,
+            low_conf_threshold=self.qwen4_low_conf_threshold,
+            mean_margin_threshold=self.qwen4_mean_margin_threshold,
+            min_window_margin_threshold=self.qwen4_min_window_margin_threshold,
+            vision_texts=vision_texts,
+            word_disagree_threshold=self.qwen4_word_disagree_threshold,
+            max_tokens=min(self.max_tokens, 4096),
+        )
+        self.last_qwen4_escalation_summary = summary
+        return merged
 
     def _get_vision_ocr(self) -> Any:
         if self._vision is None:
@@ -1752,7 +1819,7 @@ class AutoOCRPipeline:
 
         if self.backend == "ovis":
             nat_list = [native_pdf_texts.get(int(idx)) for idx in indices] if native_pdf_texts else None
-            return self._run_ovis_batch(
+            outs = self._run_ovis_batch(
                 sources,
                 page_indices=indices,
                 output_format=fmt,
@@ -1760,6 +1827,7 @@ class AutoOCRPipeline:
                 native_pdf_texts=nat_list,
                 batch_size=bs,
             )
+            return self._maybe_escalate_qwen4_pages(outs, sources)
 
         # If deskew is active (`auto` or `on`) in `auto` mode, run once upfront so ANE Vision and VLM share identical coordinates.
         eff_sources, deskew_active = self._prepare_auto_images(sources)
@@ -1777,9 +1845,11 @@ class AutoOCRPipeline:
             return self._run_vision_batch(batch_srcs, batch_idxs, output_format=fmt, apply_deskew=False)
 
         results: list[OCRResult] = []
+        vis_texts_all: list[str | None] = []
         if len(batches) == 1:
             vis_batch = _vision_batch(batches[0][0], batches[0][1])
-            return self._resolve_auto_batch(
+            vis_texts_all.extend(getattr(v, "text", None) for v in vis_batch)
+            results = self._resolve_auto_batch(
                 batches[0][0],
                 batches[0][1],
                 vis_batch,
@@ -1789,6 +1859,7 @@ class AutoOCRPipeline:
                 native_pdf_texts=native_pdf_texts,
                 deskew_already_applied=deskew_active,
             )
+            return self._maybe_escalate_qwen4_pages(results, eff_sources, vision_texts=vis_texts_all)
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             cur_vis = _vision_batch(batches[0][0], batches[0][1])
@@ -1797,6 +1868,7 @@ class AutoOCRPipeline:
                 if b_idx + 1 < len(batches):
                     nb_srcs, nb_idxs = batches[b_idx + 1]
                     next_future = pool.submit(_vision_batch, nb_srcs, nb_idxs)
+                vis_texts_all.extend(getattr(v, "text", None) for v in cur_vis)
                 results.extend(
                     self._resolve_auto_batch(
                         b_srcs,
@@ -1811,7 +1883,7 @@ class AutoOCRPipeline:
                 )
                 if next_future is not None:
                     cur_vis = next_future.result()
-        return results
+        return self._maybe_escalate_qwen4_pages(results, eff_sources, vision_texts=vis_texts_all)
 
     def _dispatch_escalated_vlm(
         self,

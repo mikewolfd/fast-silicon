@@ -53,6 +53,8 @@ DEFAULT_MAX_SHARD_BYTES: int = 4 * 1024 * 1024 * 1024
 DEFAULT_FACTUAL_FLOOR_LAYERS: tuple[int, ...] = (24, 25)
 DEFAULT_PI_GAMMA: float = 0.5
 DEFAULT_RTAQ_RESERVE_FRAC: float = 0.02
+FP16_SCALE_MAX_ABS: float = 32768.0
+DEFAULT_GPTQ_DAMP_RATIO: float = 0.20  # synced with fast_gemma4.packager & fast_shared.gptq_mlx_packer (fs-s7j4, fs-3mre)
 
 DEFAULT_MULTIDOMAIN_CALIBRATION_PROMPTS: tuple[str, ...] = (
     # Domain 1: Math / CoT with explicit <think>...</think> boundary for RTAQ reserve
@@ -950,8 +952,14 @@ def _slice_or_quantize_experts(
     indices_np: np.ndarray,
     *,
     target_bits: int,
+    scale_dtype: str = "float16",
 ) -> tuple[tuple[Any, Any, Any], bool]:
-    """Return `((weight, scales, biases), preserved_bit_exact)` for selected experts."""
+    """Return `((weight, scales, biases), preserved_bit_exact)` for selected experts.
+
+    Defaults to `scale_dtype='float16'` on newly quantized experts (falling back safely to
+    `bfloat16` whenever `max(|w|) > FP16_SCALE_MAX_ABS`), while preserving bit-exact hot
+    Q4_g64 tensors verbatim (0 double-quantization drift).
+    """
     import mlx.core as mx
 
     idx_mx = mx.array(indices_np.astype(np.int32), dtype=mx.int32)
@@ -964,8 +972,14 @@ def _slice_or_quantize_experts(
         return (w_hot, s_hot, b_hot), True
 
     w_bf16 = _dequantize_subset_bf16(proj, idx_mx)
+    want_fp16 = str(scale_dtype).strip().lower() in ("float16", "f16", "fp16", "auto")
+    q_in = w_bf16
+    if want_fp16 and w_bf16.size > 0:
+        max_abs = float(mx.max(mx.abs(w_bf16.astype(mx.float32))).item())  # guard: allow-fp32
+        if math.isfinite(max_abs) and max_abs <= FP16_SCALE_MAX_ABS:
+            q_in = w_bf16.astype(mx.float16)
     wq, sq, bq = mx.quantize(
-        w_bf16,
+        q_in,
         group_size=DEFAULT_GROUP_SIZE,
         bits=int(target_bits),
         mode="affine",
@@ -1419,6 +1433,8 @@ def pack_mixed_bit_checkpoint(
     max_shard_bytes: int = DEFAULT_MAX_SHARD_BYTES,
     verify_routing: bool = True,
     device: str = "cpu",
+    scale_dtype: str = "float16",
+    gptq_damp_ratio: float = DEFAULT_GPTQ_DAMP_RATIO,
 ) -> PackMixedReport:
     """Stream-pack a Qwen4 checkpoint into offline-permuted `[0, n_hot) Q4_g64 | [n_hot, E) Q3_g64`."""
     import mlx.core as mx
@@ -1622,10 +1638,10 @@ def pack_mixed_bit_checkpoint(
 
                 if n_hot_l > 0:
                     (gu4_w, gu4_s, gu4_b), gu_exact = _slice_or_quantize_experts(
-                        gu_src, hot_ids, target_bits=4
+                        gu_src, hot_ids, target_bits=4, scale_dtype=scale_dtype
                     )
                     (dn4_w, dn4_s, dn4_b), dn_exact = _slice_or_quantize_experts(
-                        dn_src, hot_ids, target_bits=4
+                        dn_src, hot_ids, target_bits=4, scale_dtype=scale_dtype
                     )
                     layer_hot_exact = bool(gu_exact and dn_exact)
                     if layer_hot_exact:
@@ -1640,10 +1656,10 @@ def pack_mixed_bit_checkpoint(
 
                 if n_hot_l < e_cnt:
                     (gu3_w, gu3_s, gu3_b), _ = _slice_or_quantize_experts(
-                        gu_src, cold_ids, target_bits=3
+                        gu_src, cold_ids, target_bits=3, scale_dtype=scale_dtype
                     )
                     (dn3_w, dn3_s, dn3_b), _ = _slice_or_quantize_experts(
-                        dn_src, cold_ids, target_bits=3
+                        dn_src, cold_ids, target_bits=3, scale_dtype=scale_dtype
                     )
                     cold_requant_experts += int(cold_ids.size)
                     writer.add_mx(sw_prefix + "gate_up_proj_q3.weight", gu3_w)
@@ -1682,6 +1698,8 @@ def pack_mixed_bit_checkpoint(
         "cold_bits": 3,
         "group_size": DEFAULT_GROUP_SIZE,
         "mode": "affine",
+        "scale_dtype": str(scale_dtype),
+        "gptq_damp_ratio": float(gptq_damp_ratio),
         "target_avg_bits": float(target_avg_bits),
         "achieved_avg_bits": float(plan["avg_bits"]),
         "budget_regime": str(plan["budget_regime"]),
@@ -1706,6 +1724,8 @@ def pack_mixed_bit_checkpoint(
         "cold_bits": 3,
         "group_size": DEFAULT_GROUP_SIZE,
         "mode": "affine",
+        "scale_dtype": str(scale_dtype),
+        "gptq_damp_ratio": float(gptq_damp_ratio),
         "target_avg_bits": float(target_avg_bits),
         "achieved_avg_bits": float(plan["avg_bits"]),
         "budget_regime": str(plan["budget_regime"]),

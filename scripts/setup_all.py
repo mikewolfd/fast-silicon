@@ -33,6 +33,7 @@ PACKAGE_ORDER: tuple[str, ...] = (
     "gemma4",
     "gpt-oss",
     "qwen3",
+    "qwen4",
     "ocr",
 )
 
@@ -52,6 +53,8 @@ _PACKAGE_ALIASES: dict[str, str] = {
     "gpt-oss": "gpt-oss",
     "fast-qwen3": "qwen3",
     "qwen3": "qwen3",
+    "fast-qwen4": "qwen4",
+    "qwen4": "qwen4",
     "fast-ocr": "ocr",
     "ocr": "ocr",
 }
@@ -86,6 +89,7 @@ _GEMMA4_TEST_HF_REPOS: tuple[str, ...] = (
 _GPT_OSS_HF_REPO = "mlx-community/gpt-oss-20b-MXFP4-Q4"
 _GPT_OSS_PREBUILT_HF_REPO = "mlx-community/gpt-oss-20b-MXFP4-Q8"
 _QWEN3_HF_REPO = "mlx-community/Qwen3.5-4B-OptiQ-4bit"
+_QWEN4_HF_REPO = "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
 _OCR_HF_REPO = "mlx-community/OvisOCR2-8bit"
 _OCR_OVIS3_SOURCE_REPO = "ATH-MaaS/OvisOCR3"
 _OCR_MODEL_ALIASES: dict[str, str] = {
@@ -93,6 +97,9 @@ _OCR_MODEL_ALIASES: dict[str, str] = {
     "ovis": "auto",
     "ovisocr3": "ovisocr3",
     "ovis3": "ovisocr3",
+    "ovisocr3-x4v": "ovisocr3-x4v",
+    "ovis3-x4v": "ovisocr3-x4v",
+    "x4v": "ovisocr3-x4v",
     "ovisocr2": "ovisocr2",
     "ovis2": "ovisocr2",
 }
@@ -879,6 +886,43 @@ def _plan_qwen3(
     )
 
 
+def _is_qwen4_snapshot_cached(home: Path) -> bool:
+    try:
+        from fast_qwen4.paths import resolve_paths
+
+        resolve_paths(home).resolve_model_dir(_QWEN4_HF_REPO, local_files_only=True)
+        return True
+    except Exception:
+        return False
+
+
+def _plan_qwen4(
+    home: Path,
+    *,
+    force: bool,
+    hf_checker: Callable[[str], bool],
+) -> PackagePlan:
+    hf_cached = bool(hf_checker(_QWEN4_HF_REPO)) or (
+        hf_checker is _is_hf_snapshot_cached and _is_qwen4_snapshot_cached(home)
+    )
+    actions = (
+        StepAction(
+            kind="hf_snapshot",
+            label=f"qwen4: cache Qwen4-35B-A3B-oQ4e-mtp snapshot ({_QWEN4_HF_REPO})",
+            needed=force or not hf_cached,
+            reason="forced" if force else ("cached" if hf_cached else f"missing {_QWEN4_HF_REPO} HF snapshot"),
+            repo_id=_QWEN4_HF_REPO,
+        ),
+    )
+    return PackagePlan(
+        package="qwen4",
+        target_home=home,
+        approx_size_gb=20.0,
+        hf_repos=(_QWEN4_HF_REPO,),
+        actions=actions,
+    )
+
+
 def _import_fast_ocr_paths() -> Any:
     ocr_src = str(REPO_ROOT / "packages" / "fast-ocr" / "src")
     if ocr_src not in sys.path:
@@ -892,8 +936,15 @@ def _normalize_ocr_model_arg(ocr_model: str | None) -> str:
     key = (ocr_model or "auto").strip().lower()
     norm = _OCR_MODEL_ALIASES.get(key)
     if norm is None:
-        raise ValueError(f"Unsupported --ocr-model {ocr_model!r}; expected auto, ovisocr3, or ovisocr2")
+        raise ValueError(
+            f"Unsupported --ocr-model {ocr_model!r}; expected auto, ovisocr3, ovisocr3-x4v, or ovisocr2"
+        )
     return norm
+
+
+def _default_ovis3_x4v_stage_dir() -> Path:
+    ocr_paths = _import_fast_ocr_paths()
+    return (Path.home() / ".cache" / "fast-silicon" / ocr_paths.OVIS3_X4V_LOCAL_DIRNAME).resolve()
 
 
 def _default_ovis3_stage_dir() -> Path:
@@ -1058,7 +1109,7 @@ def _plan_ocr(
 
     check_ovis3 = (
         ovis3_checker is not None
-        or mode == "ovisocr3"
+        or mode in ("ovisocr3", "ovisocr3-x4v")
         or (mode == "auto" and hf_checker is _is_hf_snapshot_cached)
     )
     ovis3_dir: Path | None = None
@@ -1067,6 +1118,45 @@ def _plan_ocr(
     if check_ovis3:
         checker = ovis3_checker if ovis3_checker is not None else _inspect_ovis3_staging_status
         ovis3_dir, manifest_present, sha_ok = checker()
+
+    if mode == "ovisocr3-x4v":
+        src_dst = ovis3_dir if ovis3_dir is not None else _default_ovis3_stage_dir()
+        x4v_dst = _default_ovis3_x4v_stage_dir()
+        x4v_ready = (x4v_dst / "config.json").is_file() and (x4v_dst / "sha256_manifest.json").is_file()
+        src_cached = bool(hf_checker(_OCR_OVIS3_SOURCE_REPO))
+        actions_x4v = (
+            StepAction(
+                kind="hf_snapshot",
+                label=f"ocr: cache upstream OvisOCR3 BF16 snapshot ({_OCR_OVIS3_SOURCE_REPO})",
+                needed=force or not src_cached,
+                reason="forced" if force else ("cached" if src_cached else "missing ATH-MaaS/OvisOCR3 HF snapshot"),
+                repo_id=_OCR_OVIS3_SOURCE_REPO,
+            ),
+            StepAction(
+                kind="ovis3_stage",
+                label=f"ocr: ensure base OvisOCR3-8bit staging ({src_dst})",
+                needed=force or not (ovis3_dir is not None and sha_ok),
+                reason="forced" if force else ("staged" if (ovis3_dir is not None and sha_ok) else "missing base OvisOCR3-8bit"),
+                repo_id=_OCR_OVIS3_SOURCE_REPO,
+                materialize_dst=src_dst,
+                verify_only=False,
+            ),
+            StepAction(
+                kind="ovis3_x4v_stage",
+                label=f"ocr: build promoted mixed-precision OvisOCR3 x4v (-40% RAM) ({x4v_dst})",
+                needed=force or not x4v_ready,
+                reason="forced" if force else ("staged" if x4v_ready else "missing OvisOCR3-x4v checkpoint"),
+                repo_id=_OCR_OVIS3_SOURCE_REPO,
+                materialize_dst=x4v_dst,
+            ),
+        )
+        return PackagePlan(
+            package="ocr",
+            target_home=home,
+            approx_size_gb=1.6,
+            hf_repos=(_OCR_OVIS3_SOURCE_REPO,),
+            actions=actions_x4v,
+        )
 
     if mode == "ovisocr3" or (mode == "auto" and (ovis3_dir is not None or from_source)):
         dst = ovis3_dir if ovis3_dir is not None else _default_ovis3_stage_dir()
@@ -1228,6 +1318,7 @@ def build_setup_plan(
         "gemma4": ("fast-gemma4", "fast_gemma4.paths"),
         "gpt-oss": ("fast-gpt-oss", "fast_gpt_oss.paths"),
         "qwen3": ("fast-qwen3", "fast_qwen3.paths"),
+        "qwen4": ("fast-qwen4", "fast_qwen4.paths"),
         "ocr": ("fast-ocr", "fast_ocr.paths"),
     }
 
@@ -1271,6 +1362,8 @@ def build_setup_plan(
             plans.append(_plan_gpt_oss(home, force=force, hf_checker=hf_checker, python_exe=python_exe))
         elif pkg == "qwen3":
             plans.append(_plan_qwen3(home, force=force, hf_checker=hf_checker, python_exe=python_exe))
+        elif pkg == "qwen4":
+            plans.append(_plan_qwen4(home, force=force, hf_checker=hf_checker))
         elif pkg == "ocr":
             plans.append(
                 _plan_ocr(
@@ -1365,6 +1458,17 @@ def _execute_plan(
                     verify_only=act.verify_only,
                 )
                 print(f"    {res['status']} -> {res['model_dir']}", flush=True)
+            elif act.kind == "ovis3_x4v_stage":
+                ocr_src = str(REPO_ROOT / "packages" / "fast-ocr" / "src")
+                if ocr_src not in sys.path:
+                    sys.path.insert(0, ocr_src)
+                from fast_ocr.convert_x4v import convert_ovis3_to_x4v
+
+                out_p = convert_ovis3_to_x4v(
+                    out_dir=act.materialize_dst,
+                    force=(act.reason == "forced"),
+                )
+                print(f"    x4v_staged -> {out_p}", flush=True)
             elif act.kind == "subprocess":
                 subprocess.check_call(list(act.command), cwd=str(REPO_ROOT), env=env)
             else:
@@ -1378,7 +1482,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--packages",
         default="all",
-        help="Comma-separated package list (all or subset of: bge-small,embeddinggemma-2,pplx,decision-models,gemma4,gpt-oss,qwen3,ocr)",
+        help="Comma-separated package list (all or subset of: bge-small,embeddinggemma-2,pplx,decision-models,gemma4,gpt-oss,qwen3,qwen4,ocr)",
     )
     parser.add_argument(
         "--target",
@@ -1412,9 +1516,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--ocr-model",
-        choices=("auto", "ovisocr3", "ovisocr2"),
+        choices=("auto", "ovisocr3", "ovisocr3-x4v", "ovisocr2"),
         default="auto",
-        help="OCR VLM staging preset (`auto` uses staged OvisOCR3-8bit if present else OvisOCR2-8bit fallback; `ovisocr3` stages local 8-bit conversion with SHA-256 manifest; `ovisocr2` pins OvisOCR2-8bit)",
+        help="OCR VLM staging preset (`auto`, `ovisocr3`, `ovisocr3-x4v` [-40% RAM promoted], or `ovisocr2`)",
     )
     parser.add_argument("--force", action="store_true", help="Re-run weight export and CoreML ANE builds even if staged")
     parser.add_argument("--dry-run", action="store_true", help="Inspect staged state and print the plan without changes")

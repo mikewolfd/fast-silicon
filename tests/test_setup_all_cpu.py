@@ -143,6 +143,7 @@ def test_setup_all_marks_staged_artifacts_ready_and_validates_flags_cpu(tmp_path
         "decision-models",
         "gemma4",
         "qwen3",
+        "qwen4",
         "ocr",
     )
     with pytest.raises(ValueError, match="Unknown package"):

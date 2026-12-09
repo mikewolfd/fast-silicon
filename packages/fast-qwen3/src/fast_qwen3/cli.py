@@ -107,34 +107,55 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         sys_txt = Path(args.system_file).read_text(encoding="utf-8") if args.system_file else args.system
         schema_str = Path(args.schema).read_text(encoding="utf-8") if args.schema else None
         eff_ws: bool | None = False if args.compact_json else None
-        item = eng.generate(
-            args.prompt,
-            system_prompt=sys_txt,
-            json_schema=schema_str,
-            max_tokens=args.max_tokens,
-            temperature=args.temperature,
-            speculative=None if args.speculative == "auto" else (args.speculative == "on"),
-            whitespace_flexible=eff_ws,
-            enable_thinking=args.enable_thinking,
-            thinking_budget_tokens=args.thinking_budget,
-        )
-        if args.json:
-            print(
-                json.dumps(
-                    {
-                        "text": item.text,
-                        "reasoning": item.reasoning,
-                        "parsed": item.parsed,
-                        "prompt_tokens": item.prompt_tokens,
-                        "completion_tokens": item.completion_tokens,
-                        "valid_json": item.valid_json,
-                        "valid_schema": item.valid_schema,
-                        "finish_reason": item.finish_reason,
-                    },
-                    indent=2,
-                    ensure_ascii=False,
-                )
+        sc_k = int(getattr(args, "self_consistency_samples", 1) or 1)
+        if sc_k > 1:
+            from .self_consistency import generate_self_consistent
+
+            sc_res = generate_self_consistent(
+                eng,
+                [args.prompt],
+                k=sc_k,
+                adaptive=bool(getattr(args, "self_consistency_adaptive", False)),
+                temperature=float(args.temperature) if float(args.temperature) > 0.0 else 0.6,
+                max_tokens=args.max_tokens,
+                system_prompt=sys_txt,
+                json_schema=schema_str,
+                enable_thinking=args.enable_thinking,
+                thinking_budget_tokens=args.thinking_budget,
             )
+            item = sc_res.items[0]
+            sc_meta = {
+                "n_samples": sc_res.selections[0].n_samples,
+                "consensus_ratio": sc_res.selections[0].consensus_ratio,
+                "answer": sc_res.answers[0],
+            }
+        else:
+            sc_meta = None
+            item = eng.generate(
+                args.prompt,
+                system_prompt=sys_txt,
+                json_schema=schema_str,
+                max_tokens=args.max_tokens,
+                temperature=args.temperature,
+                speculative=None if args.speculative == "auto" else (args.speculative == "on"),
+                whitespace_flexible=eff_ws,
+                enable_thinking=args.enable_thinking,
+                thinking_budget_tokens=args.thinking_budget,
+            )
+        if args.json:
+            payload = {
+                "text": item.text,
+                "reasoning": item.reasoning,
+                "parsed": item.parsed,
+                "prompt_tokens": item.prompt_tokens,
+                "completion_tokens": item.completion_tokens,
+                "valid_json": item.valid_json,
+                "valid_schema": item.valid_schema,
+                "finish_reason": item.finish_reason,
+            }
+            if sc_meta is not None:
+                payload["self_consistency"] = sc_meta
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
             print(item.text)
     finally:
@@ -305,6 +326,29 @@ def _cmd_pack_lattice(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_pack_kkt(args: argparse.Namespace) -> int:
+    from .packager import pack_qwen3_hutchinson_kkt_checkpoint
+
+    paths = resolve_paths(args.home)
+    eff_repo = resolve_preset_repo(args.model_dir or args.repo_id)
+    src_dir = paths.resolve_model_dir(
+        args.model_dir,
+        repo_id=eff_repo,
+        local_files_only=not bool(args.allow_download),
+    )
+    report = pack_qwen3_hutchinson_kkt_checkpoint(
+        src_dir,
+        args.output,
+        kkt_json=args.kkt_json,
+        target_bpw=args.target_bpw,
+        scale_dtype=args.scale_dtype,
+        gptq_damp_ratio=float(args.gptq_damp_ratio),
+        device=args.device,
+    )
+    print(json.dumps(report.to_dict(), indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="fast-qwen3", description="Apple Silicon hybrid Qwen3.5 / Qwen3.6 engine")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -325,6 +369,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--compact-json", action="store_true")
     p_gen.add_argument("--enable-thinking", action="store_true")
     p_gen.add_argument("--thinking-budget", type=int, default=0)
+    p_gen.add_argument("--self-consistency-samples", type=int, default=1, help="Test-time self-consistency majority-vote sample count (>1 enables voting, fs-3mre)")
+    p_gen.add_argument("--self-consistency-adaptive", action="store_true", help="Enable adaptive 2->k escalation in self-consistency voting")
     p_gen.add_argument("--json", action="store_true")
     p_gen.set_defaults(func=_cmd_generate)
 
@@ -385,6 +431,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_pl.add_argument("--adaptive-fwht-gate", action="store_true", help="Auto-select zero-FWHT weighted CVP vs FWHT64 per projection")
     p_pl.add_argument("--use-esg", action="store_true", help="Apply SwiGLU ESG_32 channel permutation when down_proj H_ii is given")
     p_pl.set_defaults(func=_cmd_pack_lattice)
+
+    p_pk = sub.add_parser("pack-kkt", help="Pack mixed-bit 4b/3b Qwen3 checkpoint from fast-hutchinson-kkt JSON (fs-3mre)")
+    _add_common_model_args(p_pk)
+    p_pk.add_argument("--kkt-json", required=True, help="Receipt JSON from fast-hutchinson-kkt")
+    p_pk.add_argument("--output", required=True, help="Output directory for packed mixed-bit checkpoint")
+    p_pk.add_argument("--target-bpw", type=float, default=None, help="Optional override target MLP bpw when re-solving lambda_mlp")
+    p_pk.add_argument("--scale-dtype", choices=("float16", "bfloat16", "auto"), default="float16")
+    p_pk.add_argument("--gptq-damp-ratio", type=float, default=0.20, help="GPTQ Hessian damping ratio (default: 0.20)")
+    p_pk.add_argument("--device", choices=("cpu", "gpu"), default="cpu")
+    p_pk.set_defaults(func=_cmd_pack_kkt)
 
     return parser
 

@@ -153,6 +153,17 @@ def _add_generation_args(
         default=None,
         help="Optional RNG seed for stochastic sampling",
     )
+    parser.add_argument(
+        "--self-consistency-samples",
+        type=int,
+        default=1,
+        help="Test-time self-consistency majority-vote sample count (>1 enables voting, fs-3mre)",
+    )
+    parser.add_argument(
+        "--self-consistency-adaptive",
+        action="store_true",
+        help="Enable adaptive 2->k escalation in self-consistency voting",
+    )
 
 
 def _validate_common_args(args: argparse.Namespace) -> None:
@@ -372,7 +383,29 @@ def _cmd_generate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
     eng = _make_engine(args, profile="interactive")
     try:
         spec = _speculative_flag(args.mtp)
-        if eff_enable:
+        sc_k = int(getattr(args, "self_consistency_samples", 1) or 1)
+        if sc_k > 1:
+            from fast_shared.self_consistency import generate_self_consistent
+
+            extra = _thinking_extra_kwargs(
+                args,
+                eff_enable=eff_enable,
+                eff_effort=eff_effort,
+                eff_think_budget=eff_think_budget,
+                eff_answer_max=eff_answer_max,
+            )
+            sc_res = generate_self_consistent(
+                eng,
+                [args.prompt],
+                k=sc_k,
+                adaptive=bool(getattr(args, "self_consistency_adaptive", False)),
+                temperature=float(args.temperature) if float(args.temperature) > 0.0 else 0.6,
+                max_tokens=eff_answer_max,
+                json_schema=schema,
+                **extra,
+            )
+            item = sc_res.items[0]
+        elif eff_enable:
             item = eng.chat(
                 [{"role": "user", "content": args.prompt}],
                 json_schema=schema,
@@ -814,6 +847,71 @@ def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser)
     return 0
 
 
+def _cmd_ocr(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    from PIL import Image
+    from .engine import FastQwen4Engine
+    from .vision import QWEN4_OCR_PROMPT
+
+    try:
+        _validate_common_args(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    kw: dict[str, Any] = {
+        "model_dir": args.model,
+        "local_files_only": not bool(args.download),
+        "vocab_out": args.vocab_profile,
+        "ple_path": args.ple_path,
+        "ple_mmap": args.ple_mmap,
+        "profile": "interactive",
+        "load_mtp": "auto" if args.mtp == "auto" else (args.mtp == "on"),
+        "load_vision": True,
+        "gdn_state_mode": _effective_gdn_mode(args.gdn_state_mode),
+    }
+    if getattr(args, "l5_dir", None):
+        kw["l5_dir"] = args.l5_dir
+        kw["l5_backend"] = str(getattr(args, "l5_backend", "auto"))
+    if getattr(args, "e8_dir", None):
+        kw["e8_dir"] = args.e8_dir
+        kw["e8_backend"] = str(getattr(args, "e8_backend", "auto"))
+    if getattr(args, "xort_dir", None):
+        kw["xort_dir"] = args.xort_dir
+
+    prompt = args.prompt or QWEN4_OCR_PROMPT
+    results_out: list[dict[str, Any]] = []
+    with FastQwen4Engine(**kw) as eng:
+        for img_path in args.images:
+            pil_img = Image.open(img_path).convert("RGB")
+            gen = eng.ocr_image(
+                pil_img,
+                prompt=prompt,
+                max_tokens=int(args.max_tokens),
+                max_pixels=int(args.max_pixels),
+                speculative=_speculative_flag(args.mtp),
+            )
+            results_out.append(
+                {
+                    "image": str(img_path),
+                    "text": gen.text,
+                    "prompt_tokens": int(getattr(gen, "prompt_tokens", 0)),
+                    "completion_tokens": int(getattr(gen, "completion_tokens", 0)),
+                    "finish_reason": getattr(gen, "finish_reason", "stop"),
+                }
+            )
+    if args.output:
+        Path(args.output).write_text(
+            json.dumps(results_out, indent=2, ensure_ascii=False)
+            if args.json
+            else "\n\n---\n\n".join(r["text"] for r in results_out),
+            encoding="utf-8",
+        )
+    if args.json:
+        print(json.dumps(results_out, indent=2, ensure_ascii=False))
+    else:
+        print("\n\n---\n\n".join(r["text"] for r in results_out))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="fast-qwen4",
@@ -1018,6 +1116,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_pl.add_argument("--adaptive-fwht-gate", action="store_true", help="Auto-select zero-FWHT weighted CVP vs FWHT64 per projection")
     p_pl.add_argument("--use-esg", action="store_true", help="Apply SwiGLU ESG_d channel permutation when down_proj H_ii is given")
     p_pl.set_defaults(func=_cmd_pack_lattice)
+
+    p_ocr = sub.add_parser("ocr", help="Run Qwen4-35B-A3B 27L VLM OCR on one or more document images (fs-xtav)")
+    _add_common_model_args(p_ocr)
+    p_ocr.add_argument("images", nargs="+", help="Input image path(s)")
+    p_ocr.add_argument("--prompt", default=None, help="Optional custom VLM OCR instruction prompt")
+    p_ocr.add_argument("--max-tokens", type=int, default=2048)
+    p_ocr.add_argument("--max-pixels", type=int, default=2_097_152)
+    p_ocr.add_argument("--output", default=None, help="Optional output file path")
+    p_ocr.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_ocr.set_defaults(func=_cmd_ocr)
 
     return parser
 
