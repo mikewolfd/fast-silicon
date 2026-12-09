@@ -38,7 +38,7 @@
     "alg_prune_cadd": 0.02
   },
   "ne64_exact_z_verification": {
-    "source": "Nebe & Sloane Catalogue of Lattices (RWTH Aachen CQ64b.html, Ne_64)",
+    "source": "ne64_gram.json (Nebe 1998/1999; Nebe & Sloane Catalogue of Lattices, Ne_64)",
     "dim": 64,
     "symmetric_int": true,
     "all_even_diag": true,
@@ -320,6 +320,6 @@
     "deep96_improved_count": 5,
     "implied_full_N2000_G_est": 0.06253,
     "implied_full_N2000_se": 8.6e-05,
-    "note": "55/60 points (91.7%) already unchanged under 8x deeper search; implied G(Ne_64) ~ 0.062531 +- 0.000086 sits directly on G_Zador(64)=0.062526 (confirming honest KILL for >=3-SE Zador escape)."
+    "note": "55/60 points (91.7%) already unchanged under 8x deeper search; implied G(Ne_64) ~ 0.062530 +- 0.000086 sits directly on G_Zador(64)=0.062526 (confirming honest KILL for >=3-SE Zador escape)."
   }
 }

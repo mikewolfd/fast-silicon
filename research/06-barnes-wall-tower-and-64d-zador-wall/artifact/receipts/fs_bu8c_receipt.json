@@ -3,6 +3,19 @@
   "n_workers": 3,
   "N_bw32": 20000,
   "N_bw64": 4000,
+  "blk4_parity": {
+    "n_pts_vs_blk2": 8,
+    "eps_vs_blk2": 0.2,
+    "max_err_vs_blk2": 1.4210854715202004e-14,
+    "n_pts_vs_full_dense": 5,
+    "eps_vs_full_dense": 0.035,
+    "max_err_vs_full_dense_k3_cliff": 2.4868995751603507e-14,
+    "max_err_vs_full_dense_k4_bent": 2.842170943040401e-14,
+    "max_err_overall": 2.842170943040401e-14,
+    "max_quad_form_err": 2.842170943040401e-14,
+    "all_in_lambda6": true,
+    "elapsed_sec": 3.32
+  },
   "baselines": {
     "G_Zador_32": 0.06545243179499843,
     "G_BW32_paper4_corrected": 0.0655594,

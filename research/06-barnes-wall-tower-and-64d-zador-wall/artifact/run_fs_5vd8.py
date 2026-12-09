@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-fs-5vd8 Stage-0 Screen (100% CPU-only, <= 3 cores, 0 GPU, scratch/-only):
+fs-5vd8 Reproducible CPU-Only Experiment (<= 3 CPU cores, 0 GPU):
 Certified Variational Upper-Bound Decoding (exact denominator 64*sqrt(3)) of
 Nebe's 64D sub-Poisson 3-modular lattice Ne_64 vs G_Zador(64) = 0.06252596
 and Ordentlich (IEEE TIT Mar 2026) G_Ordentlich_II_5(64) = 0.06371598,
@@ -35,7 +35,7 @@ import test_oracle_parity as top
 VAR_SO = HERE / "libvar_cvp64.so"
 EXACT_SO = HERE / "libcvp64_nondiag.so"
 REF_SO = HERE / "libcvp64_ref.so"
-NE64_HTML = HERE / "CQ64b.html"
+NE64_JSON = HERE / "ne64_gram.json"
 
 # Exact 50-dps 64D benchmarks from research/06-.../receipts/benchmarks_50dps.json
 G_SPHERE_64 = 0.06168599280255627
@@ -54,15 +54,44 @@ SCALE_BW64 = 64.0 * 4.0 * math.sqrt(2.0)
 SCALE_LD = 64.0 * (2.0 ** (62.0 / 32.0))
 
 
-def get_swap_mb():
-    out = subprocess.check_output(["sysctl", "vm.swapusage"], text=True)
-    m = re.search(r"used\s*=\s*([0-9.]+)M", out)
-    return float(m.group(1)) if m else -1.0
+def get_swap_mb() -> float:
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(["sysctl", "vm.swapusage"], text=True)
+            m = re.search(r"used\s*=\s*([0-9.]+)M", out)
+            if m:
+                return float(m.group(1))
+        except Exception:
+            return 0.0
+    elif Path("/proc/meminfo").exists():
+        try:
+            info = {}
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] in ("SwapTotal:", "SwapFree:"):
+                    info[parts[0]] = int(parts[1])
+            if "SwapTotal:" in info and "SwapFree:" in info:
+                return max(0.0, (info["SwapTotal:"] - info["SwapFree:"]) / 1024.0)
+        except Exception:
+            return 0.0
+    return 0.0
+
+
+def ensure_all_so() -> None:
+    """Compile all required C shared libraries once on the main thread before spawning workers."""
+    if not VAR_SO.exists():
+        subprocess.check_call(["cc", "-O3", "-shared", "-fPIC", str(HERE / "var_cvp64.c"), "-o", str(VAR_SO), "-lm"])
+    if not EXACT_SO.exists():
+        subprocess.check_call(["cc", "-O3", "-shared", "-fPIC", str(HERE / "cvp64_nondiag.c"), "-o", str(EXACT_SO), "-lm"])
+    if not REF_SO.exists():
+        subprocess.check_call(
+            ["cc", "-O3", "-march=native", "-shared", "-fPIC", str(HERE / "cvp64_zador_escape2.c"), "-o", str(REF_SO), "-lm"]
+        )
 
 
 def load_var_lib():
     if not VAR_SO.exists():
-        subprocess.check_call(["cc", "-O3", "-shared", "-fPIC", str(HERE / "var_cvp64.c"), "-o", str(VAR_SO), "-lm"])
+        ensure_all_so()
     lib = ctypes.CDLL(str(VAR_SO))
     lib.reduce_gram_64.argtypes = [
         ctypes.c_int, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64),
@@ -92,7 +121,7 @@ def load_var_lib():
 
 def load_exact_lib():
     if not EXACT_SO.exists():
-        subprocess.check_call(["cc", "-O3", "-shared", "-fPIC", str(HERE / "cvp64_nondiag.c"), "-o", str(EXACT_SO), "-lm"])
+        ensure_all_so()
     lib = ctypes.CDLL(str(EXACT_SO))
     lib.decode_batch_bw64_blk2.argtypes = [
         ctypes.c_int, ctypes.POINTER(ctypes.c_uint64),
@@ -225,18 +254,12 @@ def exact_hnf_basis(rows_int):
 # ---------- Exact Lattice Constructors ----------
 
 def parse_ne64_gram():
-    html = NE64_HTML.read_text()
-    m = re.search(r'NAME="GRAM".*?64\s+0\s*<br>(.*?)<p><li>', html, re.S)
-    assert m, "GRAM section not found in CQ64b.html"
-    lines = [ln.strip() for ln in re.sub(r"<[^>]+>", "\n", m.group(1)).splitlines() if ln.strip()]
-    assert len(lines) == 64
-    G = np.zeros((64, 64), dtype=np.int64)
-    for i, ln in enumerate(lines):
-        vals = [int(x) for x in ln.split()]
-        assert len(vals) == i + 1
-        for j, v in enumerate(vals):
-            G[i, j] = G[j, i] = v
-    return G
+    data = json.loads(NE64_JSON.read_text(encoding="utf-8"))
+    G_list = data["gram_matrix"]
+    assert len(G_list) == 64 and all(len(row) == 64 for row in G_list), "Invalid 64x64 Gram matrix in ne64_gram.json"
+    G = np.array(G_list, dtype=np.int64)
+    assert np.array_equal(G, G.T), "Gram matrix in ne64_gram.json is not symmetric"
+    return np.ascontiguousarray(G, dtype=np.int64)
 
 
 def build_bw64():
@@ -482,6 +505,8 @@ def _worker_exact_bw64(X_chunk):
 
 
 def _worker_exact_ld(X_chunk):
+    if not REF_SO.exists():
+        ensure_all_so()
     rlib = ctypes.CDLL(str(REF_SO))
     rlib.decode_batch_linear_constd.argtypes = [
         ctypes.c_int, ctypes.POINTER(ctypes.c_uint32),
@@ -621,12 +646,13 @@ def run_variational_decode(pool, G0, Ga, Ua, Uinva, U_pts, n_klein, klein_s0, ca
 def main():
     t_start = time.time()
     swap_before = get_swap_mb()
+    ensure_all_so()
     N_WORKERS = 3
     N_SAMPLES = 2000
-    print(f"=== fs-5vd8 Stage-0 Screen (N={N_SAMPLES}, workers={N_WORKERS}, 0 GPU, swap_before={swap_before:.2f} MiB) ===", flush=True)
+    print(f"=== fs-5vd8 Certified Ne_64 Variational UB (N={N_SAMPLES}, workers={N_WORKERS}, 0 GPU, swap_before={swap_before:.2f} MiB) ===", flush=True)
 
     # ------------------------------------------------------------------
-    # GATE 1: Exact-Z Verification of G_{Ne_64} (from RWTH Aachen CQ64b.html)
+    # GATE 1: Exact-Z Verification of G_{Ne_64} (from ne64_gram.json)
     # ------------------------------------------------------------------
     t1 = time.time()
     G_ne = parse_ne64_gram()
@@ -663,7 +689,7 @@ def main():
     assert cnt_ne_lt12 == 0 and cnt_ne_eq12 == 32 and cnt_3inv_lt12 == 0 and cnt_3inv_eq12 == 32
 
     ne64_exact_z = {
-        "source": "Nebe & Sloane Catalogue of Lattices (RWTH Aachen CQ64b.html, Ne_64)",
+        "source": "ne64_gram.json (Nebe 1998/1999; Nebe & Sloane Catalogue of Lattices, Ne_64)",
         "dim": 64,
         "symmetric_int": True,
         "all_even_diag": even_ne,
@@ -920,12 +946,12 @@ def main():
 
     # Render crisp Markdown receipt
     md_lines = [
-        f"# `fs-5vd8` Stage-0 Receipt — Verdict: **{verdict}**",
+        f"# `fs-5vd8` Receipt — Verdict: **{verdict}**",
         "",
         f"**Reason:** {verdict_reason}",
         "",
         f"- **Resources:** `0` GPU, `{N_WORKERS}` CPU cores, `swap_before = {swap_before:.2f} MiB`, `swap_after = {swap_after:.2f} MiB`, `swap_delta = {swap_delta:+.2f} MiB`, `elapsed = {elapsed_total:.1f}s`.",
-        f"- **Exact-Z Verification (`Ne_64` from RWTH Aachen `CQ64b.html`):** `det(G) == 3^32` (`{det_ne}`), `64/64` exact Bareiss Sylvester leading minors `> 0`, `3*G^-1` exact even integer matrix (`G @ 3G^-1 == 3I`), `rank mod 3 = 32` on both `G` and `3G^-1` (SNF `1^32, 3^32`), top-left `32x32 / 3` exact unimodular sublattice (`det=1, min_diag=4`), `0` vectors `<= 10.5` across `20M`-node SVP on both `G` and `3G^-1` (`B[0]=12.0, B[63]=0.25`), exact NSM denominator `64*sqrt(3) = {SCALE_3MOD:.10f}`.",
+        f"- **Exact-Z Verification (`Ne_64` from `ne64_gram.json`):** `det(G) == 3^32` (`{det_ne}`), `64/64` exact Bareiss Sylvester leading minors `> 0`, `3*G^-1` exact even integer matrix (`G @ 3G^-1 == 3I`), `rank mod 3 = 32` on both `G` and `3G^-1` (SNF `1^32, 3^32`), top-left `32x32 / 3` exact unimodular sublattice (`det=1, min_diag=4`), `0` vectors `<= 10.5` across `20M`-node SVP on both `G` and `3G^-1` (`B[0]=12.0, B[63]=0.25`), exact NSM denominator `64*sqrt(3) = {SCALE_3MOD:.10f}`.",
         "",
         "## Certified Variational Upper Bounds (`N = 2,000` Exact Torus Samples, 80-dps Gram Spot-Checked)",
         "",

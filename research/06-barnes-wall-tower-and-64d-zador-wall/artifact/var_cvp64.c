@@ -1,7 +1,7 @@
 /*
  * var_cvp64.c — Certified Variational 64D Lattice Basis Reduction & Multi-Basis Extreme-Pruned CVP
  *
- * Strictly scratch-only, 0-GPU, single-threaded C shared library (caller parallelizes <= 3 processes).
+ * 0-GPU, single-threaded C shared library (caller parallelizes <= 3 processes).
  * Provides:
  *   1. Exact-unimodular Deep-LLL + GNR-Pruned BKZ-beta basis reduction directly on integer Gram G.
  *   2. Exact-Gram short-vector harvester (pruned/exact Schnorr-Euchner around 0).

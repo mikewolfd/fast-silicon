@@ -23,6 +23,7 @@ import ast
 from decimal import Decimal
 from fractions import Fraction
 import json
+import math
 from pathlib import Path
 import time
 
@@ -32,6 +33,102 @@ RECEIPTS = HERE.joinpath("receipts")
 
 def qdiv(a: Fraction, b: Fraction) -> Fraction:
     return Fraction(a.numerator * b.denominator, a.denominator * b.numerator)
+
+
+def qdiv_int(a: Fraction, b_int: int) -> Fraction:
+    return Fraction(a.numerator, a.denominator * b_int)
+
+
+def gegenbauer_coeffs_q(m: int, lam: Fraction):
+    if m == 0:
+        return [Fraction(1)]
+    c0 = [Fraction(1)]
+    c1 = [Fraction(0), 2 * lam]
+    if m == 1:
+        return c1
+    for k in range(2, m + 1):
+        ck = [Fraction(0)] * (k + 1)
+        a = qdiv_int(Fraction(2) * (k + lam - 1), k)
+        b = qdiv_int(Fraction(k) + 2 * lam - 2, k)
+        for i in range(k):
+            ck[i + 1] += a * c1[i]
+        for i in range(k - 1):
+            ck[i] -= b * c0[i]
+        c0, c1 = c1, ck
+    return c1
+
+
+def poly_eval_q(coeffs, x: Fraction) -> Fraction:
+    acc = Fraction(0)
+    for c in reversed(coeffs):
+        acc = acc * x + c
+    return acc
+
+
+def dim_H_exact(n: int, j: int) -> int:
+    if j == 0:
+        return 1
+    if j == 1:
+        return n
+    return math.comb(n + j - 1, j) - math.comb(n + j - 3, j - 2)
+
+
+def verify_u12_to_u24_harmonics_live():
+    """Live zero-float exact Q computation of c_{k,4}^2, c_{k,4}*c_{k,6}, c_{k,6}^2,
+    and Cauchy-Schwarz determinant cs_det for k in {12, 14, 16, 18, 20, 22, 24}
+    directly from the exact Gegenbauer recurrence and Leech R_4 / R_6 pair counts."""
+    N4, N6 = 196560, 16773120
+    ip44 = {4: 1, 2: 4600, 1: 47104, 0: 93150}
+    ip64 = {3: 552, 2: 11178, 1: 48600, 0: 75900}
+    ip66 = {6: 1, 4: 11178, 3: 257600, 2: 1536975, 1: 3934656, 0: 5292300}
+    assert sum((1 if ip == 0 else 2) * cnt for ip, cnt in ip44.items()) == N4
+    assert sum((1 if ip == 0 else 2) * cnt for ip, cnt in ip64.items()) == N4
+    assert sum((1 if ip == 0 else 2) * cnt for ip, cnt in ip66.items()) == N6
+
+    out = {}
+    for k in (12, 14, 16, 18, 20, 22, 24):
+        Ck = gegenbauer_coeffs_q(k, Fraction(11))
+        Ck1 = sum(Ck)
+        Pk_ev = [qdiv(Ck[2 * m], Ck1) for m in range(k // 2 + 1)]
+        dk = dim_H_exact(24, k)
+        s44 = sum((1 if ip == 0 else 2) * cnt * poly_eval_q(Pk_ev, Fraction(ip * ip, 16)) for ip, cnt in ip44.items())
+        s64 = sum((1 if ip == 0 else 2) * cnt * poly_eval_q(Pk_ev, Fraction(ip * ip, 24)) for ip, cnt in ip64.items())
+        s66 = sum((1 if ip == 0 else 2) * cnt * poly_eval_q(Pk_ev, Fraction(ip * ip, 36)) for ip, cnt in ip66.items())
+        c4_sq = Fraction(dk, N4) * s44
+        c4_c6 = Fraction(dk, N4) * s64
+        c6_sq = Fraction(dk, N6) * s66
+        cs_det = c4_sq * c6_sq - c4_c6 * c4_c6
+        assert cs_det >= 0
+        out[k] = {
+            "dim_H24": dk,
+            "c_k4_sq": c4_sq,
+            "c_k4_ck6": c4_c6,
+            "c_k6_sq": c6_sq,
+            "cs_det_zero": (cs_det == 0),
+            "r4_nonzero": (c4_sq > 0),
+            "r6_nonzero": (c6_sq > 0),
+        }
+
+    # Exact assertions (k=14 vanishes; k=12,16,18,20,22 rank-1 on R4 U R6; k=24 first splits)
+    assert out[14]["c_k4_sq"] == 0 and out[14]["c_k4_ck6"] == 0 and out[14]["c_k6_sq"] == 0
+    assert out[12]["c_k4_sq"] == Fraction(150765, 8) and out[12]["c_k4_ck6"] == Fraction(-50255, 54)
+    assert out[16]["c_k4_sq"] == Fraction(120191445, 256) and out[16]["c_k4_ck6"] == Fraction(494615, 12)
+    assert out[18]["c_k4_sq"] == Fraction(721410525, 512) and out[18]["c_k4_ck6"] == Fraction(-1843604675, 7776)
+    assert out[20]["c_k4_sq"] == Fraction(32889424425, 4096) and out[20]["c_k4_ck6"] == Fraction(10963141475, 15552)
+    assert out[22]["c_k4_sq"] == Fraction(130444139475, 4096) and out[22]["c_k4_ck6"] == Fraction(-20935479175, 15552)
+    assert out[24]["c_k4_sq"] == Fraction(2006004056625, 16384) and out[24]["c_k4_ck6"] == Fraction(11868594625, 6561)
+    for k in (12, 14, 16, 18, 20, 22):
+        assert out[k]["cs_det_zero"] is True
+    assert out[24]["cs_det_zero"] is False
+
+    # Negative control: perturbing ip44[2] by +1 breaks k=14 vanishing!
+    Ck14 = gegenbauer_coeffs_q(14, Fraction(11))
+    Ck14_1 = sum(Ck14)
+    P14_ev = [qdiv(Ck14[2 * m], Ck14_1) for m in range(8)]
+    s44_bad = sum((1 if ip == 0 else 2) * (cnt + (1 if ip == 2 else 0)) * poly_eval_q(P14_ev, Fraction(ip * ip, 16)) for ip, cnt in ip44.items())
+    assert s44_bad != 0
+
+    return out
 
 
 def ast_zero_float_audit(src_path: Path) -> None:
@@ -316,7 +413,7 @@ def verify_bachoc_reconciliation():
     return len(rows)
 
 
-def verify_receipt_consistency():
+def verify_receipt_consistency(live_harmonics):
     rec = json.loads(RECEIPTS.joinpath("fs_25va_receipt.json").read_text())
     assert rec["ticket"] == "fs-25va" and rec["verdict"] == "PROMOTE"
     assert rec["exact_Q_no_float_LP"] is True
@@ -342,19 +439,16 @@ def verify_receipt_consistency():
     assert set(ba["min_vertex_orbits"]) == {"D24", "A24"}
     assert ba["D24_grad_norm_sq"] == 2 and ba["A24_grad_norm_sq"] == 0
 
+    # Cross-check live exact-Q harmonic invariants bit-for-bit against archived receipt
     hu = rec["u18_u20_harmonics_exact_Q"]
-    expected_ck4 = {
-        "12": Fraction(150765, 8),
-        "14": Fraction(0),
-        "16": Fraction(120191445, 256),
-        "18": Fraction(721410525, 512),
-        "20": Fraction(32889424425, 4096),
-        "22": Fraction(130444139475, 4096),
-        "24": Fraction(2006004056625, 16384),
-    }
-    for k_str, exp_q in expected_ck4.items():
-        assert Fraction(hu[k_str]["c_k4_sq"]) == exp_q
-        assert hu[k_str]["cs_det_zero"] is (k_str != "24")
+    for k, info in live_harmonics.items():
+        ks = str(k)
+        assert hu[ks]["dim_H24"] == info["dim_H24"]
+        assert Fraction(hu[ks]["c_k4_sq"]) == info["c_k4_sq"]
+        assert Fraction(hu[ks]["c_k4_ck6"]) == info["c_k4_ck6"]
+        assert hu[ks]["r4_nonzero"] is info["r4_nonzero"]
+        assert hu[ks]["r6_nonzero"] is info["r6_nonzero"]
+        assert hu[ks]["cs_det_zero"] is info["cs_det_zero"]
 
     g80 = rec["u18_u20_80dps_gram_and_pmax"]
     for sub, exp_dim in [("H0_only", 11), ("H0_12_16", 25), ("H0_12_16_18", 32), ("H0_12_16_18_20", 39)]:
@@ -374,11 +468,12 @@ def main():
     ast_zero_float_audit(Path(__file__).resolve())
     n_sh = verify_shallow_hole_census_and_polar_scales()
     n_ba = verify_bachoc_reconciliation()
-    verify_receipt_consistency()
+    live_h = verify_u12_to_u24_harmonics_live()
+    verify_receipt_consistency(live_h)
     ms = (time.perf_counter_ns() - t0) // 1000000
     print(f"[PASS] fs-25va zero-float exact Q: {n_sh}/{n_sh} rank-25 ADE shallow holes (W>50) theta6>1/12 & M_loc>0,")
     print(f"       D_25 polar norm^2=1324225/36 vs D_24=4324, {n_ba}-hole Bachoc reconciliation (A24=0, D24=2),")
-    print(f"       U_18/U_20 exact c_k4^2 & 80-dps p_max lift (+0.73048) verified in {ms} ms!")
+    print(f"       live exact-Q U_12..U_24 c_k4^2/CS-det & 80-dps p_max lift (+0.73048) verified in {ms} ms!")
 
 
 if __name__ == "__main__":

@@ -5,51 +5,51 @@
     "bw64_hardened_and_192bit_zero_mc": {
       "script": "verify_64d_stdlib_hardened.py",
       "pass": true,
-      "elapsed_ms": 15310,
+      "elapsed_ms": 6724,
       "ast_audit": {
         "float_literals": 0,
         "float_calls": 0,
         "true_divisions_in_ast": 7
       },
-      "tail": "ALL 7/7 ZERO-FLOAT PURE-STDLIB CHECKS + 9/9 NEGATIVE CONTROLS PASSED in 15144 ms!"
+      "tail": "ALL 7/7 ZERO-FLOAT PURE-STDLIB CHECKS + 9/9 NEGATIVE CONTROLS PASSED in 6613 ms!"
     },
     "bw_tower_all_m_and_bw128": {
       "script": "verify_bw_tower_stdlib.py",
       "pass": true,
-      "elapsed_ms": 2236,
+      "elapsed_ms": 1104,
       "ast_audit": {
         "float_literals": 0,
         "float_calls": 0,
         "true_divisions_in_ast": 28
       },
-      "tail": "ALL ZERO-FLOAT PURE-STDLIB CHECKS PASSED in 2130 ms! Saved verify_bw_tower_stdlib_receipt.json"
+      "tail": "ALL ZERO-FLOAT PURE-STDLIB CHECKS PASSED in 1024 ms! Saved verify_bw_tower_stdlib_receipt.json"
     },
     "64d_zador_escape_bs64_ld_g6": {
       "script": "verify_64d_zador_escape_stdlib.py",
       "pass": true,
-      "elapsed_ms": 2974,
+      "elapsed_ms": 1069,
       "ast_audit": {
         "float_literals": 0,
         "float_calls": 0,
         "true_divisions_in_ast": 1
       },
-      "tail": "[PASS] family_a_bplus_duality           (367 ms)"
+      "tail": "[PASS] family_a_bplus_duality           (131 ms)"
     },
     "64d_delta6_schur_rigidity": {
       "script": "verify_64d_delta6_stdlib.py",
       "pass": true,
-      "elapsed_ms": 13221,
+      "elapsed_ms": 5972,
       "ast_audit": {
         "float_literals": 0,
         "float_calls": 0,
         "true_divisions_in_ast": 1
       },
-      "tail": "ALL 5/5 ZERO-FLOAT PURE-STDLIB CHECKS PASSED in 13125 ms! Receipt saved to verify_64d_delta6_stdlib_receipt.json"
+      "tail": "ALL 5/5 ZERO-FLOAT PURE-STDLIB CHECKS PASSED in 5896 ms! Receipt saved to verify_64d_delta6_stdlib_receipt.json"
     },
     "bw64_modular_theta_series": {
       "script": "track1_theta_check.py",
       "pass": true,
-      "elapsed_ms": 63,
+      "elapsed_ms": 45,
       "ast_audit": {
         "float_literals": 0,
         "float_calls": 0,
@@ -60,26 +60,26 @@
     "64d_nondiag_and_ne64_modular": {
       "script": "verify_fmp4_stdlib.py",
       "pass": true,
-      "elapsed_ms": 12741,
+      "elapsed_ms": 4147,
       "ast_audit": {
         "float_literals": 0,
         "float_calls": 0,
         "true_divisions_in_ast": 0
       },
-      "tail": "[PASS] ld_schur_and_r24_inertia     (12500 ms)"
+      "tail": "[PASS] ld_schur_and_r24_inertia     (4030 ms)"
     },
     "wave2d_ne64_exact_z_and_clifford": {
       "script": "verify_wave2d_stdlib.py",
       "pass": true,
-      "elapsed_ms": 1389,
+      "elapsed_ms": 772,
       "ast_audit": {
         "float_literals": 0,
         "float_calls": 0,
         "true_divisions_in_ast": 0
       },
-      "tail": "ALL WAVE-2D ZERO-FLOAT EXACT-Z CHECKS PASSED in 1300 ms! (Ne_64 det=3^32 & 3G^-1 even-Z [1260 ms], BW_64 k=3 Clifford S^2=I [1 ms], receipts verified)"
+      "tail": "ALL WAVE-2D ZERO-FLOAT EXACT-Z CHECKS PASSED in 650 ms! (Ne_64 det=3^32 & 3G^-1 even-Z [634 ms], BW_64 k=3 Clifford S^2=I [0 ms], receipts verified)"
     }
   },
   "all_passed": true,
-  "total_ms": 48170
+  "total_ms": 19971
 }

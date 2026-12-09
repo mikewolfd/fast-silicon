@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Stage-0 Exact-Q & 80-dps Certification Probe for fs-25va:
+"""Exact-Q & 80-dps Certification Suite for fs-25va:
 Leech Lambda_24 D_25 Shallow-Hole Stabilization + Bachoc (2502.08819v2) / McCullough Reconciliation
-+ U_18 / U_20 Co_0-Harmonic Gram Rank & 80-dps Zero-MC p_max Certification Test.
++ U_18 / U_20 Co_0-Harmonic Gram Rank & 80-dps Zero-MC p_max Certification.
 
-Strictly scratch-only, 100% exact Q (fractions.Fraction) for all algebraic & shallow-hole identities,
+100% exact Q (fractions.Fraction) for all algebraic & shallow-hole identities,
 80-dps outward-rounded mpmath.iv for the U_18/U_20 W_2 Gram & p_max test (ZERO float64 LP trust!).
 Does NOT recompute McCullough (W7221575304) radial moments.
 0 GPU, 1 CPU core, swap_delta == 0.
@@ -36,9 +36,26 @@ import certify_leech_59_80dps as cert59  # noqa: E402
 
 
 def get_swap_used_mb() -> float:
-    out = subprocess.check_output(["sysctl", "vm.swapusage"], text=True)
-    m = re.search(r"used\s*=\s*([0-9.]+)M", out)
-    return float(m.group(1)) if m else float("nan")
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(["sysctl", "vm.swapusage"], text=True)
+            m = re.search(r"used\s*=\s*([0-9.]+)M", out)
+            if m:
+                return float(m.group(1))
+        except Exception:
+            pass
+    elif Path("/proc/meminfo").is_file():
+        try:
+            info = {}
+            for ln in Path("/proc/meminfo").read_text().splitlines():
+                parts = ln.split()
+                if len(parts) >= 2:
+                    info[parts[0].rstrip(":")] = int(parts[1])
+            if "SwapTotal" in info and "SwapFree" in info:
+                return (info["SwapTotal"] - info["SwapFree"]) / 1024.0
+        except Exception:
+            pass
+    return 0.0
 
 
 def frac_str(fr: Fraction, digits: int = 10) -> str:
@@ -586,7 +603,7 @@ def test_u18_u20_80dps_pmax(harm_data: dict[str, Any]) -> dict[str, Any]:
     d4_iv = iv.mpf(2)
     d6_iv = iv.sqrt(iv.mpf(6))
 
-    # Basis radii (compact subset for fast 80-dps Stage-0 screen: 10 radial + 8 harmonic radii per k)
+    # Basis radii (compact subset for fast 80-dps replay: 10 radial + 8 harmonic radii per k)
     r0_list = [iv.sqrt(iv.mpf(s)) for s in ["1.0", "1.10", "1.20", "1.30", "1.40", "1.50", "1.60", "1.70", "1.80", "1.90", "2.0"]]
     rh_list = [iv.sqrt(iv.mpf(s)) for s in ["1.20", "1.35", "1.50", "1.65", "1.80", "1.90", "2.0"]]
 
@@ -1035,7 +1052,7 @@ def main() -> None:
     (OUT_DIR / "fs_25va_receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
     md = [
-        "# Stage-0 Screen Receipt: `fs-25va` (Leech `Lambda_24` `D_25` Shallow-Hole + Bachoc/McCullough + `U_18`/`U_20`)",
+        "# Experiment Receipt: `fs-25va` (Leech `Lambda_24` `D_25` Shallow-Hole + Bachoc/McCullough + `U_18`/`U_20`)",
         "",
         f"**Verdict:** `{verdict}`",
         f"**Arithmetic & Resources:** 100% exact `Q` (`fractions.Fraction`) for all shallow-hole, Bachoc, and harmonic branching identities + 80-dps outward-rounded `mpmath.iv` for `U_18/U_20` Gram & `p_max` (0 float64 LP trust; McCullough `W7221575304` radial moments NOT recomputed). `0` GPU, `1` CPU core, `swap_delta = {swap_delta:+.2f} MiB` (`{swap_before:.2f} -> {swap_after:.2f} MiB`), `elapsed = {receipt['elapsed_sec']} s`.",

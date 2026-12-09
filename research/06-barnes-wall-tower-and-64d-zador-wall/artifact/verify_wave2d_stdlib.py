@@ -2,7 +2,7 @@
 r"""
 Class A Zero-Float Pure-Stdlib Verifier for Wave 2D (fs-bu8c & fs-5vd8):
   1. Exact-Z verification of Nebe's 64D 3-modular lattice Ne_64 Gram matrix
-     directly from RWTH Aachen Catalogue of Lattices (CQ64b.html):
+     directly from ne64_gram.json (Nebe 1998/1999; Nebe-Sloane Catalogue of Lattices):
        - Symmetric even integer 64x64 matrix (diag in [12, 18], all even)
        - Exact Bareiss Sylvester positive definiteness: 64/64 leading minors > 0
        - Exact determinant det(G_{Ne_64}) == 3^32 == 1,853,020,188,851,841
@@ -30,12 +30,11 @@ from decimal import Decimal
 from fractions import Fraction
 import json
 from pathlib import Path
-import re
 import time
 
 BASE = Path(__file__).resolve().parent
 RECEIPTS = BASE.joinpath("receipts")
-NE64_HTML = BASE.joinpath("CQ64b.html")
+NE64_JSON = BASE.joinpath("ne64_gram.json")
 
 
 def ast_zero_float_audit(src_path: Path) -> None:
@@ -56,18 +55,10 @@ def qdiv_int(a: Fraction, b_int: int) -> Fraction:
 
 
 def parse_ne64_gram_exact():
-    html = NE64_HTML.read_text()
-    m = re.search(r'NAME="GRAM".*?64\s+0\s*<br>(.*?)<p><li>', html, re.S)
-    assert m is not None, "GRAM block missing from CQ64b.html"
-    lines = [ln.strip() for ln in re.sub(r"<[^>]+>", "\n", m.group(1)).splitlines() if ln.strip()]
-    assert len(lines) == 64
-    G = [[0] * 64 for _ in range(64)]
-    for i, ln in enumerate(lines):
-        vals = [int(x) for x in ln.split()]
-        assert len(vals) == i + 1
-        for j, v in enumerate(vals):
-            G[i][j] = G[j][i] = v
-    return G
+    data = json.loads(NE64_JSON.read_text())
+    G = data["gram_matrix"]
+    assert len(G) == 64 and all(len(row) == 64 for row in G), "Invalid 64x64 Gram matrix in ne64_gram.json"
+    return [[int(v) for v in row] for row in G]
 
 
 def exact_bareiss_det(M):
@@ -279,6 +270,12 @@ def verify_receipts_integrity():
     assert r_bu["N_bw32"] == 20000 and r_bu["N_bw64"] == 4000
     assert r_bu["gate_checks"]["bw32_beats_zador_by_3se"] is False
     assert r_bu["gate_checks"]["bw64_k4_deepens_1_3x_vs_k2_at_3sigma"] is True
+    par = r_bu["blk4_parity"]
+    assert par["all_in_lambda6"] is True
+    assert Decimal(str(par["max_err_vs_blk2"])) < Decimal("1e-12")
+    assert Decimal(str(par["max_err_vs_full_dense_k3_cliff"])) < Decimal("1e-12")
+    assert Decimal(str(par["max_err_vs_full_dense_k4_bent"])) < Decimal("1e-12")
+    assert Decimal(str(par["max_quad_form_err"])) < Decimal("1e-12")
     best64 = r_bu["best_bw64_k4"]
     assert best64["label"] == "BW64_k3_cliff_iso1"
     assert Decimal(str(best64["ratio_vs_k2"])) > Decimal("2.21")

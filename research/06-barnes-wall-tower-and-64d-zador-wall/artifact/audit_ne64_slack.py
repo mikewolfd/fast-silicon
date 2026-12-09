@@ -16,6 +16,7 @@ import run_fs_5vd8 as r5
 
 def main():
     swap_before = r5.get_swap_mb()
+    r5.ensure_all_so()
     G_ne = r5.parse_ne64_gram()
     rng_ne = np.random.default_rng(2026120903)
     U_ne_60 = np.ascontiguousarray(rng_ne.uniform(0.0, 1.0, size=(2000, 64))[:60], dtype=np.float64)
