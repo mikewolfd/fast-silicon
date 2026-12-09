@@ -757,11 +757,11 @@ def test_batched_workspace_reuse_bounded_memory_and_concurrent_callers() -> None
             _ = enc.encode_hidden(h_batch, n_threads=4)
         assert enc.workspace_bytes == ws_after_first
 
-        # One-off giant sequence (S=600 > 512) must NOT be permanently pinned in cached workspace pool
+        # One-off giant sequence (S=600 > 512) must NOT cannibalize or inflate warm cached pool
         h_giant = rng.standard_normal((600, cfg.hidden_size), dtype=np.float32)
         out_giant = enc.encode_hidden(h_giant, n_threads=4)
         assert out_giant.shape == (cfg.embed_dim,)
-        assert enc.workspace_bytes <= ws_after_first
+        assert enc.workspace_bytes == ws_after_first
 
         # Concurrent external Python threads hitting growing RoPE lengths & mixed batches on the SAME encoder
         inputs = [
@@ -782,4 +782,92 @@ def test_batched_workspace_reuse_bounded_memory_and_concurrent_callers() -> None
             results = list(ex.map(_worker, range(len(inputs))))
         for idx, got in results:
             assert float(np.max(np.abs(got - refs[idx]))) == 0.0, f"concurrent mismatch idx={idx}"
+
+
+def test_batched_edge_cases_s1_giant_peel_token_ids_and_256mib_cap() -> None:
+    """Cover S=1 batches, B=16 S=2048 all-Phase-1 peel, variable-length encode_token_ids, and strict 256 MiB cap."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    cfg = eq.make_eg2_config(
+        2,
+        hidden_size=64,
+        intermediate_size=128,
+        num_q_heads=4,
+        embed_dim=64,
+        swa_head_dim=32,
+        full_head_dim=64,
+        swa_kv_heads=2,
+        full_kv_heads=1,
+        sliding_window=512,
+    )
+    sd = eq.make_synthetic_state_dict(cfg, seed=606, vocab_size=256)
+    rng = np.random.default_rng(607)
+
+    with eq.Eg2CpuQueryEncoder.from_state_dict(sd, cfg, backend="auto", n_threads=4) as enc:
+        # (a) All seq_lens == 1 across B in {2, 4, 8, 16} and nt in {1, 4, 8}
+        for B in (2, 4, 8, 16):
+            h_s1 = rng.standard_normal((B, 1, cfg.hidden_size), dtype=np.float32)
+            ref_s1 = np.stack([enc.encode_hidden(h_s1[i], n_threads=1) for i in range(B)], axis=0)
+            for nt in (1, 4, 8):
+                got_s1 = enc.encode_hidden(h_s1, n_threads=nt)
+                assert got_s1.shape == (B, cfg.embed_dim)
+                assert float(np.max(np.abs(got_s1 - ref_s1))) == 0.0
+
+        # (b) B=16, S=2048: all-Phase-1 peel + zero retained giant scratch + warm cache preserved verbatim
+        h_warm = rng.standard_normal((8, 32, cfg.hidden_size), dtype=np.float32)
+        _ = enc.encode_hidden(h_warm, n_threads=4)
+        ws_after_first = enc.workspace_bytes
+        assert ws_after_first > 0
+
+        h_2048 = rng.standard_normal((16, 2048, cfg.hidden_size), dtype=np.float32)
+        out_2048 = enc.encode_hidden(h_2048, n_threads=4)
+        assert out_2048.shape == (16, cfg.embed_dim)
+        assert enc.workspace_bytes == ws_after_first
+        for idx in (0, 7, 15):
+            ref_one = enc.encode_hidden(h_2048[idx], n_threads=4)
+            assert float(np.max(np.abs(out_2048[idx] - ref_one))) == 0.0
+        assert enc.workspace_bytes == ws_after_first
+
+        # (c) Synthetic variable-length encode_token_ids (including S=1, mixed, Matryoshka, empty)
+        tok_seqs = [
+            [3],
+            [1, 5, 9, 13, 17],
+            rng.integers(0, 256, size=(32,), dtype=np.int32).tolist(),
+            rng.integers(0, 256, size=(75,), dtype=np.int32).tolist(),
+            [42, 43],
+            rng.integers(0, 256, size=(19,), dtype=np.int32).tolist(),
+        ]
+        ref_tok = np.stack([enc.encode_token_ids(s, n_threads=1) for s in tok_seqs], axis=0)
+        got_tok = enc.encode_token_ids(tok_seqs, n_threads=8)
+        assert got_tok.shape == (len(tok_seqs), cfg.embed_dim)
+        assert float(np.max(np.abs(got_tok - ref_tok))) == 0.0
+
+        ref_tok_m = np.stack([enc.encode_token_ids(s, dimensions=48, n_threads=1) for s in tok_seqs], axis=0)
+        got_tok_m = enc.encode_token_ids(tok_seqs, dimensions=48, n_threads=8)
+        assert got_tok_m.shape == (len(tok_seqs), 48)
+        assert float(np.max(np.abs(got_tok_m - ref_tok_m))) == 0.0
+
+        empty_tok = enc.encode_token_ids([], dimensions=48, n_threads=4)
+        assert empty_tok.shape == (0, 48)
+
+    # (d) High-thread (n_threads=64) & strict 256 MiB retained workspace cap on full 24L EG2 geometry
+    cap_bytes = 256 * 1024 * 1024
+    with eq.Eg2CpuQueryEncoder.from_synthetic(num_layers=24, backend="auto", n_threads=8, seed=608) as enc24:
+        # 8 * S=256 on 24L EG2 would take ~378 MiB (> 256 MiB) if uncapped; must enforce <= 256 MiB
+        h_256 = rng.standard_normal((8, 256, 512), dtype=np.float32)
+        out_64t = enc24.encode_hidden(h_256, n_threads=64)
+        assert out_64t.shape == (8, 768)
+        assert 0 < enc24.workspace_bytes <= cap_bytes
+        ref_0 = enc24.encode_hidden(h_256[0], n_threads=8)
+        assert float(np.max(np.abs(out_64t[0] - ref_0))) == 0.0
+
+        # Concurrent multi-caller S=256 bursts must also strictly respect the 256 MiB retained cap
+        h_small = rng.standard_normal((2, 256, 512), dtype=np.float32)
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            futs = [ex.submit(enc24.encode_hidden, h_small[i % 2], n_threads=4) for i in range(6)]
+            for f in futs:
+                v = f.result()
+                assert v.shape == (768,)
+        assert 0 < enc24.workspace_bytes <= cap_bytes
+
 

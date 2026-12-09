@@ -2242,7 +2242,12 @@ struct Eg2Model {
         }
     }
 
+    static constexpr uint64_t kMaxRetainedWsBytes = 256ULL * 1024ULL * 1024ULL;
+
     Eg2Workspace* acquire_ws(int want_s) {
+        // Giant one-off requests (S > 512) are never retained on release; bypass the warm cache
+        // so they never cannibalize and destroy cached workspaces.
+        if (want_s > 512) return new Eg2Workspace();
         std::lock_guard<std::mutex> lk(ws_mu);
         if (!free_ws.empty()) {
             size_t best_fit = free_ws.size();
@@ -2269,24 +2274,30 @@ struct Eg2Model {
 
     void release_ws(Eg2Workspace* ws) {
         if (!ws) return;
-        std::lock_guard<std::mutex> lk(ws_mu);
+        bool should_delete = false;
         if (ws->cap_s > 512) {
-            delete ws;
-            return;
-        }
-        if (ws->cap_s > max_retained_ws_s) {
-            for (const Eg2Workspace* cur : free_ws) {
-                if (cur->cap_s > max_retained_ws_s) {
-                    delete ws;
-                    return;
+            should_delete = true;
+        } else {
+            std::lock_guard<std::mutex> lk(ws_mu);
+            if (static_cast<int>(free_ws.size()) >= max_cached_ws) {
+                should_delete = true;
+            } else {
+                uint64_t cached_bytes = 0;
+                bool has_med_large = false;
+                for (const Eg2Workspace* cur : free_ws) {
+                    cached_bytes += cur->bytes();
+                    if (cur->cap_s > max_retained_ws_s) has_med_large = true;
+                }
+                if (ws->cap_s > max_retained_ws_s && has_med_large) {
+                    should_delete = true;
+                } else if (!free_ws.empty() && cached_bytes + ws->bytes() > kMaxRetainedWsBytes) {
+                    should_delete = true;
+                } else {
+                    free_ws.push_back(ws);
                 }
             }
         }
-        if (static_cast<int>(free_ws.size()) >= max_cached_ws) {
-            delete ws;
-            return;
-        }
-        free_ws.push_back(ws);
+        if (should_delete) delete ws;
     }
 
     uint64_t cached_ws_bytes() const {
@@ -3154,14 +3165,12 @@ EG2_PUBLIC int eg2_cpu_model_forward_hidden_batch(
         return a < b;
     });
 
-    // Hard concurrent scratch budget for SeqPar (<= 256 MiB across active workers, clamped to [32, 256] tokens).
+    // Hard concurrent scratch budget for SeqPar (strictly <= 256 MiB across active workers).
+    // Cap candidate Phase-2 worker count per s_head so 64-core hosts never exceed the budget
+    // and short suffixes are not over-constrained when rem < eff_threads.
     constexpr uint64_t kSeqParScratchBudgetBytes = 256ULL * 1024ULL * 1024ULL;
     const uint64_t per_tok = (m->ws_bytes_per_tok > 0ULL) ? m->ws_bytes_per_tok : 1ULL;
-    const int max_workers_sp = (eff_threads < n_seqs) ? eff_threads : n_seqs;
-    const uint64_t denom = per_tok * static_cast<uint64_t>(max_workers_sp);
-    const uint64_t raw_cap = kSeqParScratchBudgetBytes / (denom > 0ULL ? denom : 1ULL);
-    int max_seqpar_s = (raw_cap > 256ULL) ? 256 : static_cast<int>(raw_cap);
-    if (max_seqpar_s < 32) max_seqpar_s = 32;
+    const uint64_t ws_fixed = static_cast<uint64_t>(m->H + m->E) * sizeof(float);
 
     // Exact O(n_seqs) prefix (intra-seq MT) + suffix (inter-seq SeqPar) split optimizer:
     //   - Peels long stragglers and small-B/large-S batches onto all eff_threads (zero regression).
@@ -3184,6 +3193,7 @@ EG2_PUBLIC int eg2_cpu_model_forward_hidden_batch(
     }
 
     int best_split = n_seqs; // default: all sequences run intra-sequence MT
+    int best_nt_sp = 0;
     double best_cost = 0.0;
     for (int k = 0; k < n_seqs; ++k) {
         best_cost += est_tmt(seq_lens[order[static_cast<size_t>(k)]]);
@@ -3192,16 +3202,24 @@ EG2_PUBLIC int eg2_cpu_model_forward_hidden_batch(
     double prefix_mt = 0.0;
     for (int split = 0; split <= n_seqs - 2; ++split) {
         const int s_head = seq_lens[order[static_cast<size_t>(split)]];
-        if (s_head <= max_seqpar_s) {
-            const int rem = n_seqs - split;
-            const int nt_sp = (eff_threads < rem) ? eff_threads : rem;
-            const double max_item = est_t1(s_head);
-            const double avg_load = suffix_t1[static_cast<size_t>(split)] / static_cast<double>(nt_sp);
-            const double seqpar_makespan = (max_item > avg_load ? max_item : avg_load) * 1.08;
-            const double total_cost = prefix_mt + seqpar_makespan;
-            if (total_cost < best_cost) {
-                best_cost = total_cost;
-                best_split = split;
+        if (s_head <= 256) {
+            const uint64_t ws_one = per_tok * static_cast<uint64_t>(s_head) + ws_fixed;
+            const uint64_t nt_mem = (ws_one > 0ULL) ? (kSeqParScratchBudgetBytes / ws_one) : 64ULL;
+            if (nt_mem >= 2ULL) {
+                const int rem = n_seqs - split;
+                int nt_sp = (eff_threads < rem) ? eff_threads : rem;
+                if (static_cast<uint64_t>(nt_sp) > nt_mem) {
+                    nt_sp = static_cast<int>(nt_mem);
+                }
+                const double max_item = est_t1(s_head);
+                const double avg_load = suffix_t1[static_cast<size_t>(split)] / static_cast<double>(nt_sp);
+                const double seqpar_makespan = (max_item > avg_load ? max_item : avg_load) * 1.08;
+                const double total_cost = prefix_mt + seqpar_makespan;
+                if (total_cost < best_cost) {
+                    best_cost = total_cost;
+                    best_split = split;
+                    best_nt_sp = nt_sp;
+                }
             }
         }
         prefix_mt += est_tmt(s_head);
@@ -3229,7 +3247,7 @@ EG2_PUBLIC int eg2_cpu_model_forward_hidden_batch(
     // Phase 2: Balanced/short/medium suffix -> 1-barrier dynamic LPT sequence-parallel dispatch
     const int n_sp = n_seqs - best_split;
     if (n_sp > 0) {
-        const int nt_sp = (eff_threads < n_sp) ? eff_threads : n_sp;
+        const int nt_sp = (best_nt_sp >= 2) ? best_nt_sp : ((eff_threads < n_sp) ? eff_threads : n_sp);
         SeqParBatchCtx ctx(
             m,
             ropes.data(),
