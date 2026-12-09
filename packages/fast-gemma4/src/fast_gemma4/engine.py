@@ -266,15 +266,17 @@ def _normalize_schema_key(
     json_schema: str | dict[str, Any],
     whitespace_flexible: bool | None,
     max_whitespace_run: int | None = None,
-) -> tuple[str, bool | None, int]:
+    canon_bpe_tier_a: bool = True,
+) -> tuple[str, bool | None, int, bool]:
     eff_ws = (
         0
         if not whitespace_flexible
         else (DEFAULT_MAX_WHITESPACE_RUN if max_whitespace_run is None else max(0, int(max_whitespace_run)))
     )
+    eff_canon = bool(canon_bpe_tier_a)
     if isinstance(json_schema, str):
-        return json_schema, whitespace_flexible, eff_ws
-    return json.dumps(json_schema, ensure_ascii=False), whitespace_flexible, eff_ws
+        return json_schema, whitespace_flexible, eff_ws, eff_canon
+    return json.dumps(json_schema, ensure_ascii=False), whitespace_flexible, eff_ws, eff_canon
 
 
 def select_execution_plan(
@@ -456,6 +458,7 @@ class FastGemma4Engine:
         l5_dir: str | Path | None = None,
         l5_backend: str = "auto",
         xort_dir: str | Path | None = None,
+        canon_bpe_tier_a: bool = True,
         local_files_only: bool = True,
         warmup: bool = True,
         warmup_ane: bool = False,
@@ -590,7 +593,8 @@ class FastGemma4Engine:
                 else None
             )
             self._last_prefix_stats: dict[str, Any] = {"hit": False, "reused_tokens": 0, "l_sys": 0}
-            self._grammar_cache: dict[tuple[str, bool | None, int], GrammarHelper] = {}
+            self.canon_bpe_tier_a: bool = bool(canon_bpe_tier_a)
+            self._grammar_cache: dict[tuple[str, bool | None, int, bool], GrammarHelper] = {}
             self._ane_runner: AnePrefixRunner | None = None
             self._ane_ring_runner: AnePrefixRunner | None = None
             self._ane_ring_checked: bool = False
@@ -852,9 +856,16 @@ class FastGemma4Engine:
         *,
         whitespace_flexible: bool | None = None,
         max_whitespace_run: int | None = None,
+        canon_bpe_tier_a: bool | None = None,
     ) -> GrammarHelper:
         """Use fixed colon-space separators by default, False for minified JSON, or True for flexible whitespace."""
-        key = _normalize_schema_key(json_schema, whitespace_flexible, max_whitespace_run)
+        eff_canon = bool(getattr(self, "canon_bpe_tier_a", True)) if canon_bpe_tier_a is None else bool(canon_bpe_tier_a)
+        key = _normalize_schema_key(
+            json_schema,
+            whitespace_flexible,
+            max_whitespace_run,
+            canon_bpe_tier_a=eff_canon,
+        )
         gh = self._grammar_cache.get(key)
         if gh is None:
             gh = GrammarHelper(
@@ -863,6 +874,7 @@ class FastGemma4Engine:
                 self.model.new_to_old,
                 whitespace_flexible=whitespace_flexible,
                 max_whitespace_run=max_whitespace_run,
+                canon_bpe_tier_a=eff_canon,
             )
             self._grammar_cache[key] = gh
         return gh
@@ -1535,6 +1547,7 @@ class FastGemma4Engine:
         reasoning_budget: int | None = None,
         whitespace_flexible: bool | None = None,
         max_whitespace_run: int | None = None,
+        canon_bpe_tier_a: bool | None = None,
         max_soft_tokens: int | None = None,
     ) -> GenerationItem:
         eff_thinking = bool(enable_thinking)
@@ -1559,6 +1572,7 @@ class FastGemma4Engine:
                     json_schema,
                     whitespace_flexible=whitespace_flexible,
                     max_whitespace_run=max_whitespace_run,
+                    canon_bpe_tier_a=canon_bpe_tier_a,
                 )
                 if json_schema is not None
                 else None
@@ -1724,6 +1738,7 @@ class FastGemma4Engine:
         reasoning_budget: int | None = None,
         whitespace_flexible: bool | None = None,
         max_whitespace_run: int | None = None,
+        canon_bpe_tier_a: bool | None = None,
         max_soft_tokens: int | None = None,
         kv_i8: bool | None = None,
         collect_telemetry: bool = False,
@@ -1790,6 +1805,7 @@ class FastGemma4Engine:
                         reasoning_budget=reasoning_budget,
                         whitespace_flexible=whitespace_flexible,
                         max_whitespace_run=max_whitespace_run,
+                        canon_bpe_tier_a=canon_bpe_tier_a,
                         max_soft_tokens=max_soft_tokens,
                     )
                     st = self.last_multimodal_stats
@@ -1812,6 +1828,7 @@ class FastGemma4Engine:
                         reasoning_budget=reasoning_budget,
                         whitespace_flexible=whitespace_flexible,
                         max_whitespace_run=max_whitespace_run,
+                        canon_bpe_tier_a=canon_bpe_tier_a,
                     )
                 items.append(it)
                 tot_prompt += int(it.prompt_tokens)
@@ -1890,6 +1907,7 @@ class FastGemma4Engine:
                     json_schema,
                     whitespace_flexible=whitespace_flexible,
                     max_whitespace_run=max_whitespace_run,
+                    canon_bpe_tier_a=canon_bpe_tier_a,
                 )
                 if (json_schema is not None and per_doc_grammars is None)
                 else None
@@ -1906,6 +1924,7 @@ class FastGemma4Engine:
                                 g_spec,
                                 whitespace_flexible=whitespace_flexible,
                                 max_whitespace_run=max_whitespace_run,
+                                canon_bpe_tier_a=canon_bpe_tier_a,
                             )
                         )
                     else:
@@ -2253,6 +2272,7 @@ class FastGemma4Engine:
         auto_answer_reserve: bool = True,
         whitespace_flexible: bool | None = None,
         max_whitespace_run: int | None = None,
+        canon_bpe_tier_a: bool | None = None,
         kv_i8: bool | str | None = None,
         profile: str | None = None,
         collect_telemetry: bool = False,
@@ -2277,6 +2297,7 @@ class FastGemma4Engine:
                 reasoning_budget=thinking_budget_tokens if thinking_budget_tokens is not None else reasoning_budget,
                 whitespace_flexible=whitespace_flexible,
                 max_whitespace_run=max_whitespace_run,
+                canon_bpe_tier_a=canon_bpe_tier_a,
                 max_soft_tokens=max_soft_tokens,
             )
         res = self.generate_batch(
@@ -2298,6 +2319,7 @@ class FastGemma4Engine:
             auto_answer_reserve=auto_answer_reserve,
             whitespace_flexible=whitespace_flexible,
             max_whitespace_run=max_whitespace_run,
+            canon_bpe_tier_a=canon_bpe_tier_a,
             kv_i8=kv_i8,
             profile=profile,
             collect_telemetry=collect_telemetry,
@@ -2719,6 +2741,7 @@ class FastGemma4Engine:
         auto_answer_reserve: bool = True,
         whitespace_flexible: bool | None = None,
         max_whitespace_run: int | None = None,
+        canon_bpe_tier_a: bool | None = None,
         per_doc_grammars: Sequence[str | dict[str, Any] | Any | None] | None = None,
         images_list: Sequence[Sequence[Any] | Any | None] | None = None,
         max_soft_tokens: int | None = None,
@@ -2762,6 +2785,7 @@ class FastGemma4Engine:
                 auto_answer_reserve=auto_answer_reserve,
                 whitespace_flexible=whitespace_flexible,
                 max_whitespace_run=max_whitespace_run,
+                canon_bpe_tier_a=canon_bpe_tier_a,
                 per_doc_grammars=per_doc_grammars,
                 images_list=images_list,
                 max_soft_tokens=max_soft_tokens,
@@ -2799,6 +2823,7 @@ class FastGemma4Engine:
         auto_answer_reserve: bool = True,
         whitespace_flexible: bool | None = None,
         max_whitespace_run: int | None = None,
+        canon_bpe_tier_a: bool | None = None,
         per_doc_grammars: Sequence[str | dict[str, Any] | Any | None] | None = None,
         images_list: Sequence[Sequence[Any] | Any | None] | None = None,
         max_soft_tokens: int | None = None,
@@ -2837,6 +2862,7 @@ class FastGemma4Engine:
                     reasoning_budget=thinking_budget_tokens if thinking_budget_tokens is not None else reasoning_budget,
                     whitespace_flexible=whitespace_flexible,
                     max_whitespace_run=max_whitespace_run,
+                    canon_bpe_tier_a=canon_bpe_tier_a,
                     max_soft_tokens=max_soft_tokens,
                     kv_i8=kv_i8 if isinstance(kv_i8, bool) else None,
                     collect_telemetry=collect_telemetry,
@@ -2938,6 +2964,7 @@ class FastGemma4Engine:
                     json_schema,
                     whitespace_flexible=whitespace_flexible,
                     max_whitespace_run=max_whitespace_run,
+                    canon_bpe_tier_a=canon_bpe_tier_a,
                 )
                 if (json_schema is not None and per_doc_grammars is None)
                 else None
@@ -2954,6 +2981,7 @@ class FastGemma4Engine:
                                 g_spec,
                                 whitespace_flexible=whitespace_flexible,
                                 max_whitespace_run=max_whitespace_run,
+                                canon_bpe_tier_a=canon_bpe_tier_a,
                             )
                         )
                     else:
