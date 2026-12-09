@@ -77,6 +77,11 @@ _INT_SELECTOR_KEYS: frozenset[str] = frozenset(
 )
 _LIST_SELECTOR_KEYS: frozenset[str] = frozenset({"tags", "has_weights"})
 
+_RUN_MAX_TRANSIENT_ATTEMPTS: int = 5
+_RUN_TRANSIENT_BACKOFF_BASE_SEC: float = 0.25
+_RUN_TRANSIENT_BACKOFF_MAX_SEC: float = 2.0
+_ZERO_WAIT_IDLE_SLEEP_SEC: float = 0.05
+
 
 def _check_forbidden_token_arg(argv: Sequence[str]) -> str | None:
     """Reject ``--token`` / ``--token=...`` strictly before ``--``."""
@@ -513,7 +518,13 @@ def _exit_code_for_job(job: Any) -> int:
         return 0
     if state == JobState.FAILED:
         if isinstance(job.exit_code, int) and not isinstance(job.exit_code, bool) and job.exit_code != 0:
-            return int(job.exit_code)
+            code = int(job.exit_code)
+            if code < 0:
+                return min(255, max(1, 128 + (-code)))
+            if 1 <= code <= 255:
+                return code
+            masked = code & 0xFF
+            return masked if masked != 0 else 1
         return 1
     if state == JobState.TIMED_OUT:
         return 124
@@ -526,6 +537,51 @@ def _exit_code_for_job(job: Any) -> int:
     if state == JobState.DEP_FAILED:
         return 1
     return 1
+
+
+def _rewrite_wildcard_loopback_url(url: str) -> str:
+    """Rewrite wildcard bind hosts (``0.0.0.0`` / ``::``) to loopback for local embedded clients."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    parsed = urlsplit(url)
+    host = parsed.hostname
+    if host == "0.0.0.0":
+        new_host = "127.0.0.1"
+    elif host in ("::", "0:0:0:0:0:0:0:0"):
+        new_host = "[::1]"
+    else:
+        return url
+
+    userinfo = ""
+    if parsed.username is not None:
+        userinfo = parsed.username
+        if parsed.password is not None:
+            userinfo += f":{parsed.password}"
+        userinfo += "@"
+    port_part = f":{parsed.port}" if parsed.port is not None else ""
+    netloc = f"{userinfo}{new_host}{port_part}"
+    return urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+def _is_transient_run_error(exc: BaseException) -> bool:
+    """Return True iff ``exc`` is a transient transport/5xx error safe to retry in ``run``."""
+    from .protocol import FastWorkerError
+
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    if any(cls.__name__ == "CoordinatorUnreachableError" for cls in type(exc).__mro__):
+        return True
+    try:
+        from .client import CoordinatorUnreachableError
+
+        if isinstance(exc, CoordinatorUnreachableError):
+            return True
+    except (ModuleNotFoundError, ImportError):
+        pass
+    if isinstance(exc, FastWorkerError):
+        status = getattr(exc, "status_code", None)
+        return isinstance(status, int) and status >= 500
+    return False
 
 
 def _require_client(args: argparse.Namespace, *, auto_start: bool, url_override: str | None = None) -> Any:
@@ -766,30 +822,33 @@ def _cmd_up(args: argparse.Namespace) -> int:
     server = CoordinatorServer(coord_cfg)
     server.start()
 
-    legacy_lock = None if args.no_legacy_lock else args.legacy_lock
-    agent_cfg = AgentConfig(
-        state_dir=state_dir,
-        node_id=args.node_id,
-        gpu_slots=args.gpu_slots,
-        cpu_slots=args.cpu_slots,
-        ane_slots=args.ane_slots,
-        legacy_gpu_lock_path=legacy_lock,
-        evict_server_urls=tuple(args.evict_server or ()),
-        tags=tuple(args.tag or ()),
-        has_weights=tuple(args.has_weights or ()),
-        weights_dirs=tuple(args.weights_dir or ()),
-        max_uma_fraction=args.max_uma_fraction,
-        lease_ttl_sec=args.lease_ttl_sec,
-        drain_grace_sec=args.drain_grace_sec,
-    )
-
-    client = HttpCoordinatorClient(server.url, server.token)
-    agent = WorkerAgent(client, agent_cfg)
-
-    stop_event = threading.Event()
-    received_sig: list[int] = []
-    prev_signals = _install_stop_signals(stop_event, received_sig)
+    agent: Any | None = None
+    prev_signals: list[tuple[int, Any]] = []
     try:
+        legacy_lock = None if args.no_legacy_lock else args.legacy_lock
+        agent_cfg = AgentConfig(
+            state_dir=state_dir,
+            node_id=args.node_id,
+            gpu_slots=args.gpu_slots,
+            cpu_slots=args.cpu_slots,
+            ane_slots=args.ane_slots,
+            legacy_gpu_lock_path=legacy_lock,
+            evict_server_urls=tuple(args.evict_server or ()),
+            tags=tuple(args.tag or ()),
+            has_weights=tuple(args.has_weights or ()),
+            weights_dirs=tuple(args.weights_dir or ()),
+            max_uma_fraction=args.max_uma_fraction,
+            lease_ttl_sec=args.lease_ttl_sec,
+            drain_grace_sec=args.drain_grace_sec,
+        )
+
+        agent_url = _rewrite_wildcard_loopback_url(server.url)
+        client = HttpCoordinatorClient(agent_url, server.token)
+        agent = WorkerAgent(client, agent_cfg)
+
+        stop_event = threading.Event()
+        received_sig: list[int] = []
+        prev_signals = _install_stop_signals(stop_event, received_sig)
         agent.start()
         if args.json:
             _emit_json(
@@ -810,11 +869,13 @@ def _cmd_up(args: argparse.Namespace) -> int:
         while not stop_event.wait(timeout=0.5):
             pass
     except KeyboardInterrupt:
-        stop_event.set()
+        pass
     finally:
-        _restore_signals(prev_signals)
+        if prev_signals:
+            _restore_signals(prev_signals)
         try:
-            agent.shutdown(grace_sec=args.drain_grace_sec)
+            if agent is not None:
+                agent.shutdown(grace_sec=args.drain_grace_sec)
         finally:
             server.shutdown()
     return 0
@@ -843,10 +904,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     server = CoordinatorServer(coord_cfg)
     server.start()
 
-    stop_event = threading.Event()
-    received_sig: list[int] = []
-    prev_signals = _install_stop_signals(stop_event, received_sig)
+    prev_signals: list[tuple[int, Any]] = []
     try:
+        stop_event = threading.Event()
+        received_sig: list[int] = []
+        prev_signals = _install_stop_signals(stop_event, received_sig)
         if args.json:
             _emit_json(
                 {
@@ -865,9 +927,10 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         while not stop_event.wait(timeout=0.5):
             pass
     except KeyboardInterrupt:
-        stop_event.set()
+        pass
     finally:
-        _restore_signals(prev_signals)
+        if prev_signals:
+            _restore_signals(prev_signals)
         server.shutdown()
     return 0
 
@@ -975,7 +1038,7 @@ def _cmd_run(args: argparse.Namespace, cmd: list[str]) -> int:
     import time
 
     from .models import TERMINAL_JOB_STATES
-    from .protocol import MAX_LOG_READ_LIMIT
+    from .protocol import MAX_LOG_READ_LIMIT, FastWorkerError
 
     client, job = _prepare_and_submit(args, cmd)
     job_id = job.job_id
@@ -985,27 +1048,72 @@ def _cmd_run(args: argparse.Namespace, cmd: list[str]) -> int:
     prev_signals = _install_stop_signals(interrupted_event, received_sig)
 
     offset = 0
+    log_wait_ms = max(0, int(args.log_wait_ms))
+    consecutive_errors = 0
+    final: Any | None = None
+
+    def _on_transient_error(exc: Exception) -> None:
+        nonlocal consecutive_errors
+        consecutive_errors += 1
+        if consecutive_errors >= _RUN_MAX_TRANSIENT_ATTEMPTS:
+            raise FastWorkerError(
+                f"lost connection to coordinator for job {job_id} after "
+                f"{consecutive_errors} attempts ({exc}); "
+                f"reattach with: fast-worker logs -f {job_id}",
+                status_code=503,
+                error_code="coordinator_unreachable",
+            ) from exc
+        delay = min(
+            _RUN_TRANSIENT_BACKOFF_MAX_SEC,
+            _RUN_TRANSIENT_BACKOFF_BASE_SEC * (2 ** (consecutive_errors - 1)),
+        )
+        interrupted_event.wait(timeout=delay)
+
     try:
         while not interrupted_event.is_set():
-            if args.no_logs:
-                cur = client.get_job(job_id)
-                if cur.state in TERMINAL_JOB_STATES:
-                    break
-                interrupted_event.wait(timeout=max(0.05, args.poll_interval))
-            else:
-                chunk = client.read_job_logs(
-                    job_id,
-                    offset=offset,
-                    limit=MAX_LOG_READ_LIMIT,
-                    wait_ms=args.log_wait_ms,
-                )
-                if chunk.data:
-                    if not args.json:
-                        sys.stdout.write(chunk.data)
-                        sys.stdout.flush()
-                offset = chunk.next_offset
-                if chunk.eof:
-                    break
+            try:
+                if args.no_logs:
+                    cur = client.get_job(job_id)
+                    consecutive_errors = 0
+                    if cur.state in TERMINAL_JOB_STATES:
+                        final = cur
+                        break
+                    interrupted_event.wait(timeout=max(0.05, args.poll_interval))
+                else:
+                    chunk = client.read_job_logs(
+                        job_id,
+                        offset=offset,
+                        limit=MAX_LOG_READ_LIMIT,
+                        wait_ms=log_wait_ms,
+                    )
+                    consecutive_errors = 0
+                    if chunk.data:
+                        if not args.json:
+                            sys.stdout.write(chunk.data)
+                            sys.stdout.flush()
+                    advanced = chunk.next_offset > offset
+                    offset = chunk.next_offset
+                    if chunk.eof:
+                        break
+                    if log_wait_ms == 0 and not chunk.data and not advanced:
+                        interrupted_event.wait(timeout=_ZERO_WAIT_IDLE_SLEEP_SEC)
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                if not _is_transient_run_error(exc):
+                    raise
+                _on_transient_error(exc)
+
+        while final is None and not interrupted_event.is_set():
+            try:
+                final = client.get_job(job_id)
+                consecutive_errors = 0
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                if not _is_transient_run_error(exc):
+                    raise
+                _on_transient_error(exc)
     except KeyboardInterrupt:
         if not received_sig:
             received_sig.append(signal.SIGINT)
@@ -1077,7 +1185,7 @@ def _cmd_run(args: argparse.Namespace, cmd: list[str]) -> int:
             )
         return sig_exit
 
-    final = client.get_job(job_id)
+    assert final is not None
 
     downloaded: list[str] = []
     if final.artifact_ids and (args.artifact or args.artifact_out):
@@ -1287,15 +1395,12 @@ def _cmd_tune(args: argparse.Namespace) -> int:
     mapping = (
         ("priority", args.priority),
         ("est_sec", args.est_sec),
-        ("queue", args.queue),
         ("max_wait_sec", args.max_wait_sec),
         ("max_jumps", args.max_jumps),
-        ("timeout_sec", args.timeout_sec),
-        ("mem_gb", args.mem_gb),
-        ("cpu_cores", args.cpu_cores),
+        ("queue", args.queue),
         ("quiesce", args.quiesce),
         ("core_tier", args.core_tier),
-        ("label", args.label),
+        ("timeout_sec", args.timeout_sec),
     )
     for key, val in mapping:
         if val is not None:
@@ -1414,6 +1519,8 @@ def _cmd_logs(args: argparse.Namespace) -> int:
                 break
             if not args.follow and not advanced:
                 break
+            if args.follow and wait_ms == 0 and not chunk.data and not advanced:
+                stop_event.wait(timeout=_ZERO_WAIT_IDLE_SLEEP_SEC)
     except KeyboardInterrupt:
         pass
     finally:
@@ -1465,7 +1572,19 @@ def _cmd_install_service(args: argparse.Namespace) -> int:
         platform_kind = "launchd" if sys.platform == "darwin" else "systemd"
 
     state_dir = _resolve_state_dir(args.state_dir)
-    python_exe = os.path.realpath(args.python or sys.executable)
+    raw_py_arg = args.python or sys.executable
+    raw_py = Path(raw_py_arg).expanduser()
+    if (
+        not raw_py.is_absolute()
+        and os.sep not in raw_py_arg
+        and (os.altsep is None or os.altsep not in raw_py_arg)
+    ):
+        import shutil
+
+        resolved_which = shutil.which(raw_py_arg)
+        if resolved_which:
+            raw_py = Path(resolved_which)
+    python_exe = str(Path(os.path.realpath(raw_py.parent)) / raw_py.name)
 
     program_args: list[str] = [
         python_exe,
@@ -2133,7 +2252,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_queues_set.add_argument("--coexec-cpu-during-gpu-prefill", type=int, default=None)
     p_queues_set.add_argument("--coexec-ane-light-during-gpu", type=int, default=None)
 
-    # tune
+    # tune (strictly aligned with store._TUNABLE_JOB_FIELDS)
     p_tune = sub.add_parser(
         "tune",
         parents=[sub_shared],
@@ -2142,21 +2261,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_tune.add_argument("job_id", help="Target job ID.")
     p_tune.add_argument("-p", "--priority", type=int, default=None)
     p_tune.add_argument("--est-sec", "--est", dest="est_sec", type=float, default=None)
-    p_tune.add_argument("-q", "--queue", default=None)
     p_tune.add_argument("--max-wait-sec", type=float, default=None)
     p_tune.add_argument("--max-jumps", type=int, default=None)
-    p_tune.add_argument("--timeout-sec", "--timeout", dest="timeout_sec", type=float, default=None)
-    p_tune.add_argument("--mem-gb", type=float, default=None)
-    p_tune.add_argument("--cpu-cores", type=int, default=None)
+    p_tune.add_argument("-q", "--queue", default=None)
     p_tune.add_argument("--quiesce", choices=("none", "soft", "strict"), default=None)
     p_tune.add_argument(
         "--core-tier",
         choices=("auto", "perf", "utility", "eff", "bg"),
         default=None,
     )
-    p_tune.add_argument("-l", "--label", default=None)
     p_tune.add_argument("--require", action="append", default=None, metavar="KEY=VALUE")
     p_tune.add_argument("--prefer", action="append", default=None, metavar="KEY=VALUE")
+    p_tune.add_argument("--timeout-sec", "--timeout", dest="timeout_sec", type=float, default=None)
 
     # pause
     p_pause = sub.add_parser("pause", parents=[sub_shared], help="Pause a queue.")
@@ -2345,6 +2461,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stderr.write(f"Error: {exc}\n")
             return 2
         if isinstance(exc, FastWorkerError):
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+        if isinstance(exc, (TimeoutError, OSError)):
             sys.stderr.write(f"Error: {exc}\n")
             return 1
         raise

@@ -9,6 +9,7 @@ Provides:
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
 import fnmatch
 import gzip
@@ -17,9 +18,11 @@ import io
 import os
 from pathlib import Path, PurePosixPath
 import re
+import secrets
 import shutil
 import stat
 import tarfile
+import threading
 from typing import Protocol, runtime_checkable
 import zlib
 
@@ -263,6 +266,10 @@ def _normalize_archive_path(raw_name: str) -> str:
     return "/".join(clean_parts)
 
 
+_DECOMPRESS_CHUNK_BYTES: int = 64 * 1024
+_MAX_SYMLINK_HOPS: int = 40
+
+
 class _BoundedDecompressStream(io.RawIOBase):
     """Read-only wrapper that enforces a hard ceiling on total decompressed bytes."""
 
@@ -274,11 +281,29 @@ class _BoundedDecompressStream(io.RawIOBase):
     def readable(self) -> bool:
         return True
 
-    def read(self, size: int = -1) -> bytes:
+    def read(self, size: int | None = -1) -> bytes:
+        if size == 0:
+            return b""
+        remaining = max(0, self._max_bytes - self.total_read)
         if size is None or size < 0:
-            chunk = self._inner.read(self._max_bytes - self.total_read + 1)
-        else:
-            chunk = self._inner.read(size)
+            parts: list[bytes] = []
+            budget = remaining + 1
+            while budget > 0:
+                to_read = min(_DECOMPRESS_CHUNK_BYTES, budget)
+                piece = self._inner.read(to_read)
+                if not piece:
+                    break
+                self.total_read += len(piece)
+                if self.total_read > self._max_bytes:
+                    raise BundleTooLargeError(
+                        f"decompressed archive stream exceeds limit ({self._max_bytes} bytes)"
+                    )
+                parts.append(piece)
+                budget -= len(piece)
+            return b"".join(parts)
+
+        to_read = min(size, remaining + 1)
+        chunk = self._inner.read(to_read)
         if not chunk:
             return b""
         self.total_read += len(chunk)
@@ -447,6 +472,57 @@ def pack_bundle(
     return data, digest
 
 
+def _resolve_virtual_symlink(
+    sym_rel: str,
+    linkname: str,
+    symlink_map: dict[str, str],
+    symlink_lower_map: dict[str, str],
+) -> str:
+    """Resolve an archive symlink component-by-component within the virtual archive root.
+
+    Raises ``BundleSecurityError`` if any traversal step escapes above the archive root,
+    targets an absolute path, or exceeds ``_MAX_SYMLINK_HOPS`` (cycle).
+    """
+    parent_rel = os.path.dirname(sym_rel)
+    stack: list[str] = parent_rel.split("/") if parent_rel else []
+    remaining: deque[str] = deque(linkname.split("/"))
+    hops = 0
+
+    while remaining:
+        part = remaining.popleft()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not stack:
+                raise BundleSecurityError(
+                    f"symlink chain escapes archive root: {sym_rel!r} -> {linkname!r}"
+                )
+            stack.pop()
+            continue
+
+        stack.append(part)
+        cur_rel = "/".join(stack)
+        target = symlink_map.get(cur_rel)
+        if target is None:
+            target = symlink_lower_map.get(cur_rel.casefold())
+        if target is not None:
+            hops += 1
+            if hops > _MAX_SYMLINK_HOPS:
+                raise BundleSecurityError(
+                    f"symlink resolution exceeded {_MAX_SYMLINK_HOPS} hops (possible cycle): "
+                    f"{sym_rel!r} -> {linkname!r}"
+                )
+            if target.startswith("/") or PurePosixPath(target).is_absolute():
+                raise BundleSecurityError(
+                    f"absolute symlink target rejected in chain: {cur_rel!r} -> {target!r}"
+                )
+            stack.pop()
+            for tp in reversed(target.split("/")):
+                remaining.appendleft(tp)
+
+    return "/".join(stack)
+
+
 def _audit_archive_bytes(
     data: bytes,
     dest: Path,
@@ -454,7 +530,7 @@ def _audit_archive_bytes(
     max_compressed_bytes: int,
     max_uncompressed_bytes: int,
     max_members: int,
-) -> list[str]:
+) -> tuple[list[str], list[str]]:
     """Streaming pre-audit of every TarInfo BEFORE any bytes touch the filesystem."""
     if len(data) > max_compressed_bytes:
         raise BundleTooLargeError(
@@ -465,8 +541,9 @@ def _audit_archive_bytes(
     stream_cap = max_uncompressed_bytes + (max_members * 2048) + (2 * 1024 * 1024)
     member_count = 0
     total_uncompressed = 0
-    seen_symlinks: set[str] = set()
+    audited_members: list[tuple[str, str, str]] = []
     extracted_rel_paths: list[str] = []
+    symlink_rel_paths: list[str] = []
 
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as gz:
@@ -503,16 +580,6 @@ def _audit_archive_bytes(
                             f"unsupported archive member type for {member.name!r}"
                         )
 
-                    # Reject traversing through any previously seen symlink parent component.
-                    if norm_rel:
-                        parts = norm_rel.split("/")
-                        for idx in range(1, len(parts)):
-                            prefix = "/".join(parts[:idx])
-                            if prefix in seen_symlinks:
-                                raise BundleSecurityError(
-                                    f"archive member {member.name!r} traverses symlink {prefix!r}"
-                                )
-
                     target_path = dest / norm_rel if norm_rel else dest
                     if not _is_within(os.path.normpath(str(target_path)), dest):
                         raise BundleSecurityError(
@@ -520,6 +587,10 @@ def _audit_archive_bytes(
                         )
 
                     if member.issym():
+                        if not norm_rel:
+                            raise BundleSecurityError(
+                                f"invalid archive symlink path: {member.name!r}"
+                            )
                         linkname = member.linkname
                         if not linkname or "\x00" in linkname or "\\" in linkname:
                             raise BundleSecurityError(
@@ -528,6 +599,12 @@ def _audit_archive_bytes(
                         if linkname.startswith("/") or PurePosixPath(linkname).is_absolute():
                             raise BundleSecurityError(
                                 f"absolute symlink target rejected: {member.name!r} -> {linkname!r}"
+                            )
+                        first_seg = linkname.split("/", 1)[0]
+                        if len(first_seg) >= 2 and first_seg[1] == ":" and first_seg[0].isalpha():
+                            raise BundleSecurityError(
+                                f"drive-prefixed symlink target rejected: "
+                                f"{member.name!r} -> {linkname!r}"
                             )
                         parent_rel = os.path.dirname(norm_rel)
                         resolved_rel = os.path.normpath(
@@ -541,10 +618,14 @@ def _audit_archive_bytes(
                             raise BundleSecurityError(
                                 f"symlink escapes destination: {member.name!r} -> {linkname!r}"
                             )
-                        if norm_rel:
-                            seen_symlinks.add(norm_rel)
-                            extracted_rel_paths.append(norm_rel)
+                        audited_members.append((norm_rel, "symlink", linkname))
+                        extracted_rel_paths.append(norm_rel)
+                        symlink_rel_paths.append(norm_rel)
                     elif member.islnk():
+                        if not norm_rel:
+                            raise BundleSecurityError(
+                                f"invalid archive hardlink path: {member.name!r}"
+                            )
                         linkname = member.linkname
                         norm_link = _normalize_archive_path(linkname)
                         if not norm_link:
@@ -555,16 +636,71 @@ def _audit_archive_bytes(
                             raise BundleSecurityError(
                                 f"hardlink escapes destination: {member.name!r} -> {linkname!r}"
                             )
-                        if norm_rel:
-                            extracted_rel_paths.append(norm_rel)
-                    elif member.isreg() and norm_rel:
+                        audited_members.append((norm_rel, "hardlink", norm_link))
                         extracted_rel_paths.append(norm_rel)
+                    elif member.isreg():
+                        if not norm_rel:
+                            raise BundleSecurityError(
+                                f"invalid archive file path: {member.name!r}"
+                            )
+                        audited_members.append((norm_rel, "file", ""))
+                        extracted_rel_paths.append(norm_rel)
+                    elif member.isdir():
+                        audited_members.append((norm_rel, "dir", ""))
     except (BundleTooLargeError, BundleSecurityError):
         raise
     except (tarfile.TarError, gzip.BadGzipFile, EOFError, zlib.error, OSError) as exc:
         raise BundleSecurityError(f"invalid or corrupt tar.gz archive: {exc}") from exc
 
-    return extracted_rel_paths
+    # Order-independent global symlink graph & case-insensitive collision audit (CVE-2025-4138).
+    symlink_map: dict[str, str] = {}
+    symlink_lower_map: dict[str, str] = {}
+    for norm_rel, kind, linkname in audited_members:
+        if kind == "symlink":
+            rel_cf = norm_rel.casefold()
+            if norm_rel in symlink_map or rel_cf in symlink_lower_map:
+                raise BundleSecurityError(
+                    f"duplicate or case-colliding symlink path rejected in archive: {norm_rel!r}"
+                )
+            symlink_map[norm_rel] = linkname
+            symlink_lower_map[rel_cf] = linkname
+    symlink_lower_set = set(symlink_lower_map.keys())
+
+    # Reject any member or hardlink target traversing/colliding (case-insensitively) with a symlink.
+    for norm_rel, kind, linkname in audited_members:
+        if norm_rel:
+            parts = norm_rel.split("/")
+            for idx in range(1, len(parts)):
+                prefix = "/".join(parts[:idx])
+                if prefix in symlink_map or prefix.casefold() in symlink_lower_set:
+                    raise BundleSecurityError(
+                        f"archive member {norm_rel!r} traverses symlink {prefix!r}"
+                    )
+            if kind != "symlink" and (
+                norm_rel in symlink_map or norm_rel.casefold() in symlink_lower_set
+            ):
+                raise BundleSecurityError(
+                    f"archive member {norm_rel!r} collides with archive symlink"
+                )
+        if kind == "hardlink":
+            if linkname in symlink_map or linkname.casefold() in symlink_lower_set:
+                raise BundleSecurityError(
+                    f"hardlink {norm_rel!r} targets archive symlink {linkname!r}"
+                )
+            link_parts = linkname.split("/")
+            for idx in range(1, len(link_parts)):
+                lprefix = "/".join(link_parts[:idx])
+                if lprefix in symlink_map or lprefix.casefold() in symlink_lower_set:
+                    raise BundleSecurityError(
+                        f"hardlink {norm_rel!r} traverses archive symlink {lprefix!r}"
+                    )
+
+    # Virtually resolve every symlink chain component-by-component against all archive symlinks.
+    for norm_rel, kind, linkname in audited_members:
+        if kind == "symlink":
+            _resolve_virtual_symlink(norm_rel, linkname, symlink_map, symlink_lower_map)
+
+    return extracted_rel_paths, symlink_rel_paths
 
 
 def unpack_bundle(
@@ -580,7 +716,7 @@ def unpack_bundle(
     Returns the sorted list of extracted file paths under canonicalized ``dest_dir``.
     """
     dest = Path(os.path.realpath(dest_dir))
-    extracted_rel_paths = _audit_archive_bytes(
+    extracted_rel_paths, symlink_rel_paths = _audit_archive_bytes(
         data,
         dest,
         max_compressed_bytes=max_compressed_bytes,
@@ -596,6 +732,24 @@ def unpack_bundle(
         raise BundleSecurityError(f"tar extraction blocked by data filter: {exc}") from exc
     except (tarfile.TarError, gzip.BadGzipFile, EOFError, zlib.error, OSError) as exc:
         raise BundleSecurityError(f"tar extraction failed: {exc}") from exc
+
+    # Defense-in-depth post-extraction check: verify every extracted symlink resolves within dest.
+    offending: list[tuple[str, str]] = []
+    for sym_rel in symlink_rel_paths:
+        sym_path = dest / sym_rel
+        resolved_sym = os.path.realpath(sym_path)
+        if not _is_within(resolved_sym, dest):
+            offending.append((sym_rel, resolved_sym))
+    if offending:
+        for sym_rel, _ in offending:
+            try:
+                (dest / sym_rel).unlink(missing_ok=True)
+            except OSError:
+                pass
+        bad_rel, bad_target = offending[0]
+        raise BundleSecurityError(
+            f"extracted symlink escapes destination: {bad_rel!r} -> {bad_target!r}"
+        )
 
     return sorted(dest / rel for rel in extracted_rel_paths)
 
@@ -794,7 +948,55 @@ def _download_job_artifacts(
             out_path = dest / safe_name
             if not _is_within(os.path.normpath(str(out_path)), dest):
                 raise BundleSecurityError(f"artifact path escapes destination: {safe_name!r}")
-            out_path.write_bytes(data)
+            if out_path.is_symlink():
+                raise BundleSecurityError(
+                    f"refusing to overwrite symlink artifact destination: {safe_name!r}"
+                )
+            if not _is_within(os.path.realpath(out_path.parent), dest) or not _is_within(
+                os.path.realpath(out_path), dest
+            ):
+                raise BundleSecurityError(
+                    f"artifact destination resolves outside dest_dir: {safe_name!r}"
+                )
+
+            open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                open_flags |= os.O_NOFOLLOW
+            tmp_path: Path | None = None
+            for _ in range(32):
+                cand = dest / f".{safe_name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+                try:
+                    fd = os.open(str(cand), open_flags, 0o644)
+                except FileExistsError:
+                    continue
+                tmp_path = cand
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(data)
+                except Exception:
+                    try:
+                        cand.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+                break
+            else:
+                raise BundleSecurityError(
+                    f"failed to allocate temporary file for artifact {safe_name!r}"
+                )
+
+            try:
+                if out_path.is_symlink():
+                    raise BundleSecurityError(
+                        f"refusing to overwrite symlink artifact destination: {safe_name!r}"
+                    )
+                os.replace(tmp_path, out_path)
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
             written.append(out_path)
 
     return written
@@ -900,6 +1102,8 @@ class HttpBundleSyncer:
         self.max_uncompressed_bytes = max_uncompressed_bytes
         self.max_members = max_members
         self.default_excludes = tuple(default_excludes)
+        self._workdirs_lock = threading.Lock()
+        self._materialized_workdirs: set[str] = set()
 
     def prepare_submit(
         self,
@@ -934,24 +1138,31 @@ class HttpBundleSyncer:
             )
         safe_job_id = _validate_safe_segment(job.job_id, "job_id")
         root_real = Path(os.path.realpath(work_root))
-        root_real.mkdir(parents=True, exist_ok=True)
-
         workdir = root_real / f"{safe_job_id}_{int(job.fencing_token)}"
         if not _is_within(workdir, root_real):
             raise BundleSecurityError(f"materialized workdir escapes work_root: {workdir}")
-        if workdir.exists():
-            shutil.rmtree(workdir)
-        workdir.mkdir(parents=True, mode=0o700, exist_ok=True)
 
+        # Download and verify integrity BEFORE creating any workdir on disk.
         data = client.download_bundle(job.bundle_id)
         if _SHA256_HEX_RE.match(job.bundle_id):
             actual_sha = hashlib.sha256(data).hexdigest()
             if actual_sha != job.bundle_id:
-                shutil.rmtree(workdir, ignore_errors=True)
                 raise BundleSecurityError(
                     f"bundle SHA-256 mismatch: expected {job.bundle_id}, got {actual_sha}"
                 )
 
+        root_real.mkdir(parents=True, exist_ok=True)
+        if workdir.is_symlink():
+            raise BundleSecurityError(
+                f"refusing to materialize bundle over symlinked workdir: {workdir}"
+            )
+        if workdir.exists():
+            if workdir.is_dir():
+                shutil.rmtree(workdir)
+            else:
+                workdir.unlink()
+
+        workdir.mkdir(parents=True, mode=0o700, exist_ok=False)
         try:
             unpack_bundle(
                 data,
@@ -961,9 +1172,19 @@ class HttpBundleSyncer:
                 max_members=self.max_members,
             )
         except Exception:
-            shutil.rmtree(workdir, ignore_errors=True)
+            if workdir.is_symlink():
+                try:
+                    workdir.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            elif workdir.exists():
+                shutil.rmtree(workdir, ignore_errors=True)
             raise
-        return workdir
+
+        resolved_workdir = os.path.realpath(workdir)
+        with self._workdirs_lock:
+            self._materialized_workdirs.add(resolved_workdir)
+        return Path(resolved_workdir)
 
     def collect_artifacts(
         self,
@@ -1001,14 +1222,47 @@ class HttpBundleSyncer:
         )
 
     def cleanup_workdir(self, job: JobRecord, workdir: Path) -> None:
-        del job
-        resolved = Path(os.path.realpath(workdir))
-        # Refuse to delete filesystem root or user home directory.
-        home_real = Path(os.path.realpath(Path.home()))
-        if resolved == Path(resolved.anchor) or resolved == home_real:
+        if getattr(job, "sync_mode", None) != "bundle":
+            return
+        wd_path = Path(workdir)
+        if wd_path.is_symlink():
+            return
+
+        resolved = Path(os.path.realpath(wd_path))
+        resolved_str = str(resolved)
+
+        # Refuse to delete filesystem root/anchor, user home, process cwd, job.cwd, or ancestors.
+        protected: set[Path] = {
+            Path(resolved.anchor),
+            Path(os.path.realpath(Path.home())),
+        }
+        try:
+            protected.add(Path(os.path.realpath(os.getcwd())))
+        except OSError:
+            pass
+        if job.cwd:
+            protected.add(Path(os.path.realpath(job.cwd)))
+        if any(_is_within(p, resolved) for p in protected):
+            return
+
+        with self._workdirs_lock:
+            was_materialized = resolved_str in self._materialized_workdirs
+
+        if not was_materialized:
+            try:
+                safe_job_id = _validate_safe_segment(job.job_id, "job_id")
+            except BundleSecurityError:
+                return
+            expected_name = f"{safe_job_id}_{int(job.fencing_token)}"
+            if resolved.name != expected_name:
+                return
+
+        if wd_path.is_symlink():
             return
         if resolved.exists() and resolved.is_dir():
             shutil.rmtree(resolved, ignore_errors=True)
+        with self._workdirs_lock:
+            self._materialized_workdirs.discard(resolved_str)
 
 
 def syncer_for_mode(sync_mode: str) -> WorkspaceSyncer:

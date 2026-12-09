@@ -43,11 +43,16 @@ from fast_worker.models import (
 )
 from fast_worker.protocol import (
     MAX_BUNDLE_BYTES,
+    AuthError,
     ClusterStatus,
+    ConflictError,
     CoordinatorClient,
+    FastWorkerError,
     LogChunk,
     NotFoundError,
+    ValidationError,
 )
+from fast_worker.store import _TUNABLE_JOB_FIELDS
 from fast_worker.sync import (
     DEFAULT_BUNDLE_EXCLUDES,
     MAX_ARTIFACT_BYTES,
@@ -58,6 +63,8 @@ from fast_worker.sync import (
     HttpBundleSyncer,
     LocalCwdSyncer,
     WorkspaceSyncer,
+    _BoundedDecompressStream,
+    _DECOMPRESS_CHUNK_BYTES,
     pack_bundle,
     syncer_for_mode,
     unpack_bundle,
@@ -216,6 +223,9 @@ class FakeCoordinatorClient:
 
     def tune_job(self, job_id: str, updates: dict[str, Any]) -> JobRecord:
         self.calls.append(("tune_job", {"job_id": job_id, "updates": dict(updates)}))
+        unknown = set(updates) - _TUNABLE_JOB_FIELDS
+        if unknown:
+            raise ValidationError(f"unsupported tune fields: {sorted(unknown)}")
         if job_id not in self.jobs:
             self.jobs[job_id] = JobRecord(job_id=job_id, spec=JobSpec(cmd=["true"]))
         rec = self.jobs[job_id]
@@ -427,6 +437,10 @@ def test_token_arg_allowed_after_double_dash(
     [
         (JobState.SUCCEEDED, 0, 0),
         (JobState.FAILED, 42, 42),
+        (JobState.FAILED, -9, 137),
+        (JobState.FAILED, -15, 143),
+        (JobState.FAILED, -200, 255),
+        (JobState.FAILED, 256, 1),
         (JobState.FAILED, None, 1),
         (JobState.FAILED, 0, 1),
         (JobState.TIMED_OUT, None, 124),
@@ -1540,3 +1554,633 @@ def test_cli_help_cold_start_and_zero_forbidden_imports(tmp_path: Path) -> None:
     assert "fast_shared" not in sys.modules
     assert "numpy" not in sys.modules
     assert sync is not None
+
+
+# ---------------------------------------------------------------------------
+# 9. Regression Tests for Blind Code Review Findings (P0-1 through P2-9)
+# ---------------------------------------------------------------------------
+
+
+def test_sync_p0_1_forward_referenced_chained_symlinks_case_collisions_and_hardlinks(
+    tmp_path: Path,
+) -> None:
+    # 1a. Exact forward-referenced chained symlink attack (CVE-2025-4138):
+    #     Member 1: steal_hosts -> d/up/../../etc/hosts
+    #     Member 2: d/up -> ../..
+    t1 = tarfile.TarInfo(name="steal_hosts")
+    t1.type = tarfile.SYMTYPE
+    t1.linkname = "d/up/../../etc/hosts"
+    t2 = tarfile.TarInfo(name="d/up")
+    t2.type = tarfile.SYMTYPE
+    t2.linkname = "../.."
+    tar_chain_exact = _make_raw_tar_gz([(t1, None), (t2, None)])
+    dest1 = tmp_path / "dest_chain_exact"
+    with pytest.raises(BundleSecurityError):
+        unpack_bundle(tar_chain_exact, dest1)
+    assert not dest1.exists()
+
+    # 1b. Sneakier forward-referenced chained symlink where NEITHER member alone escapes lexically:
+    #     Member 1: steal_hosts -> d/up/../../etc/hosts (lexically 'etc/hosts')
+    #     Member 2: d/up -> ..                          (lexically '.')
+    t1b = tarfile.TarInfo(name="steal_hosts")
+    t1b.type = tarfile.SYMTYPE
+    t1b.linkname = "d/up/../../etc/hosts"
+    t2b = tarfile.TarInfo(name="d/up")
+    t2b.type = tarfile.SYMTYPE
+    t2b.linkname = ".."
+    tar_chain_sneaky = _make_raw_tar_gz([(t1b, None), (t2b, None)])
+    dest1b = tmp_path / "dest_chain_sneaky"
+    with pytest.raises(BundleSecurityError):
+        unpack_bundle(tar_chain_sneaky, dest1b)
+    assert not dest1b.exists()
+
+    # 1c. Symlink cycle rejected (max 40 hops) with zero files written.
+    cyc1 = tarfile.TarInfo(name="a")
+    cyc1.type = tarfile.SYMTYPE
+    cyc1.linkname = "b"
+    cyc2 = tarfile.TarInfo(name="b")
+    cyc2.type = tarfile.SYMTYPE
+    cyc2.linkname = "a"
+    tar_cycle = _make_raw_tar_gz([(cyc1, None), (cyc2, None)])
+    dest_cyc = tmp_path / "dest_cycle"
+    with pytest.raises(BundleSecurityError):
+        unpack_bundle(tar_cycle, dest_cyc)
+    assert not dest_cyc.exists()
+
+    # 2. Case-insensitive APFS symlink collision (Esc vs esc/file) in BOTH member orders.
+    sym_upper = tarfile.TarInfo(name="Esc")
+    sym_upper.type = tarfile.SYMTYPE
+    sym_upper.linkname = "real"
+    file_lower = tarfile.TarInfo(name="esc/file.txt")
+    file_lower.size = 4
+    for label, members in (
+        ("sym_first", [(sym_upper, None), (file_lower, b"pwn!")]),
+        ("file_first", [(file_lower, b"pwn!"), (sym_upper, None)]),
+    ):
+        dest_ci = tmp_path / f"dest_ci_{label}"
+        with pytest.raises(BundleSecurityError):
+            unpack_bundle(_make_raw_tar_gz(members), dest_ci)
+        assert not dest_ci.exists()
+
+    # 3. Hardlink through symlink & hardlink directly to symlink (case-insensitive & order-independent).
+    hl_through = tarfile.TarInfo(name="stolen")
+    hl_through.type = tarfile.LNKTYPE
+    hl_through.linkname = "esc/file.txt"
+    dest_hl1 = tmp_path / "dest_hl_through"
+    with pytest.raises(BundleSecurityError):
+        unpack_bundle(_make_raw_tar_gz([(hl_through, None), (sym_upper, None)]), dest_hl1)
+    assert not dest_hl1.exists()
+
+    hl_direct = tarfile.TarInfo(name="stolen_sym")
+    hl_direct.type = tarfile.LNKTYPE
+    hl_direct.linkname = "esc"
+    dest_hl2 = tmp_path / "dest_hl_direct"
+    with pytest.raises(BundleSecurityError):
+        unpack_bundle(_make_raw_tar_gz([(hl_direct, None), (sym_upper, None)]), dest_hl2)
+    assert not dest_hl2.exists()
+
+    # 4. Defense-in-depth post-extraction check catches pre-existing on-disk symlink escape.
+    dest_did = tmp_path / "dest_defense_in_depth"
+    (dest_did / "d").mkdir(parents=True)
+    (dest_did / "d" / "up").symlink_to("../..")
+    t_only = tarfile.TarInfo(name="steal_existing")
+    t_only.type = tarfile.SYMTYPE
+    t_only.linkname = "d/up/etc/hosts"
+    with pytest.raises(BundleSecurityError):
+        unpack_bundle(_make_raw_tar_gz([(t_only, None)]), dest_did)
+    assert not (dest_did / "steal_existing").is_symlink()
+
+    # 5. Valid in-tree chained symlink still extracts cleanly.
+    f_real = tarfile.TarInfo(name="real.txt")
+    f_real.size = 3
+    s_inner = tarfile.TarInfo(name="sub/link1")
+    s_inner.type = tarfile.SYMTYPE
+    s_inner.linkname = "../real.txt"
+    s_outer = tarfile.TarInfo(name="link2")
+    s_outer.type = tarfile.SYMTYPE
+    s_outer.linkname = "sub/link1"
+    dest_ok = tmp_path / "dest_valid_chain"
+    unpack_bundle(_make_raw_tar_gz([(s_outer, None), (s_inner, None), (f_real, b"ok\n")]), dest_ok)
+    assert (dest_ok / "link2").read_text(encoding="utf-8") == "ok\n"
+
+
+def test_sync_p1_2_cleanup_workdir_safety_and_materialize_cleanup(tmp_path: Path) -> None:
+    syncer = HttpBundleSyncer()
+
+    # 1. Refuses to delete when job.sync_mode != "bundle" (even if basename matches job_token).
+    user_dir = tmp_path / "job-none_7"
+    user_dir.mkdir()
+    (user_dir / "keep.txt").write_text("safe", encoding="utf-8")
+    job_none = JobRecord(
+        job_id="job-none",
+        spec=JobSpec(cmd=["true"], sync_mode="none", cwd=str(user_dir)),
+        fencing_token=7,
+    )
+    syncer.cleanup_workdir(job_none, user_dir)
+    assert (user_dir / "keep.txt").exists()
+
+    # 2. Refuses to delete user's job.cwd even if sync_mode == "bundle" and basename matches.
+    cwd_dir = tmp_path / "job-cwd_4"
+    cwd_dir.mkdir()
+    (cwd_dir / "user_code.py").write_text("x = 1", encoding="utf-8")
+    job_cwd = JobRecord(
+        job_id="job-cwd",
+        spec=JobSpec(cmd=["true"], sync_mode="bundle", cwd=str(cwd_dir)),
+        fencing_token=4,
+    )
+    syncer.cleanup_workdir(job_cwd, cwd_dir)
+    assert (cwd_dir / "user_code.py").exists()
+
+    # 3. Refuses to delete symlinked target (neither symlink nor referenced directory).
+    real_target = tmp_path / "real_target"
+    real_target.mkdir()
+    (real_target / "important.txt").write_text("do not delete", encoding="utf-8")
+    sym_wd = tmp_path / "job-sym_2"
+    sym_wd.symlink_to(real_target)
+    job_sym = JobRecord(
+        job_id="job-sym",
+        spec=JobSpec(cmd=["true"], sync_mode="bundle"),
+        fencing_token=2,
+    )
+    syncer.cleanup_workdir(job_sym, sym_wd)
+    assert sym_wd.is_symlink()
+    assert (real_target / "important.txt").exists()
+
+    # 4. Refuses arbitrary untracked directory whose basename does not match <job_id>_<token>.
+    other_dir = tmp_path / "arbitrary_project_dir"
+    other_dir.mkdir()
+    (other_dir / "data.txt").write_text("keep", encoding="utf-8")
+    syncer.cleanup_workdir(job_sym, other_dir)
+    assert (other_dir / "data.txt").exists()
+
+    # 5. materialize_for_job verifies SHA-256 BEFORE creating workdir on disk.
+    fake = FakeCoordinatorClient()
+    bad_sha = "a" * 64
+    fake.bundles[bad_sha] = b"corrupted-not-matching-sha"
+    work_root = tmp_path / "work_root_sha"
+    job_bad = JobRecord(
+        job_id="job-badsha",
+        spec=JobSpec(cmd=["true"], sync_mode="bundle", bundle_id=bad_sha),
+        fencing_token=9,
+    )
+    with pytest.raises(BundleSecurityError, match="SHA-256 mismatch"):
+        syncer.materialize_for_job(job_bad, fake, work_root)
+    assert not (work_root / "job-badsha_9").exists()
+
+    # 6. materialize_for_job refuses to materialize over a pre-existing symlinked workdir.
+    src = tmp_path / "good_src"
+    src.mkdir()
+    (src / "hi.txt").write_text("hi", encoding="utf-8")
+    good_bundle_id = syncer.prepare_submit(src, fake)
+    assert good_bundle_id is not None
+    work_root2 = tmp_path / "work_root_sym"
+    work_root2.mkdir()
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    (outside / "marker.txt").write_text("intact", encoding="utf-8")
+    (work_root2 / "job-pre_1").symlink_to(outside)
+    job_pre = JobRecord(
+        job_id="job-pre",
+        spec=JobSpec(cmd=["true"], sync_mode="bundle", bundle_id=good_bundle_id),
+        fencing_token=1,
+    )
+    with pytest.raises(BundleSecurityError, match="symlink"):
+        syncer.materialize_for_job(job_pre, fake, work_root2)
+    assert (outside / "marker.txt").read_text(encoding="utf-8") == "intact"
+
+
+def test_sync_p1_3_non_tar_artifact_download_rejects_symlink_and_writes_atomically(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("untouched-secret\n", encoding="utf-8")
+
+    dest_dir = tmp_path / "dl_dest"
+    dest_dir.mkdir()
+    (dest_dir / "report.txt").symlink_to(outside)
+
+    fake = FakeCoordinatorClient()
+    fake.artifacts[("job-art", "report.txt")] = b"malicious-overwrite\n"
+    fake.artifacts[("job-art", "clean.txt")] = b"clean-content\n"
+
+    syncer = HttpBundleSyncer()
+    job_sym = JobRecord(
+        job_id="job-art",
+        spec=JobSpec(cmd=["true"]),
+        artifact_ids=["report.txt"],
+    )
+    with pytest.raises(BundleSecurityError, match="symlink"):
+        syncer.download_artifacts(job_sym, dest_dir, fake)
+
+    assert outside.read_text(encoding="utf-8") == "untouched-secret\n"
+    assert (dest_dir / "report.txt").is_symlink()
+    assert not any(p.name.endswith(".tmp") for p in dest_dir.iterdir())
+
+    # Normal non-tar artifact succeeds atomically and leaves no temp files.
+    job_ok = JobRecord(
+        job_id="job-art",
+        spec=JobSpec(cmd=["true"]),
+        artifact_ids=["clean.txt"],
+    )
+    written = syncer.download_artifacts(job_ok, dest_dir, fake)
+    assert len(written) == 1
+    assert (dest_dir / "clean.txt").read_bytes() == b"clean-content\n"
+    assert not any(p.name.endswith(".tmp") for p in dest_dir.iterdir())
+
+
+def test_cli_p1_4_install_service_preserves_venv_python_symlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    venv_py = venv_bin / "python"
+    venv_py.symlink_to(sys.executable)
+    expected_py = str(Path(os.path.realpath(venv_bin)) / "python")
+
+    # 1. Explicit --python pointing to venv symlink.
+    rc = cli.main(
+        [
+            "install-service",
+            "--platform",
+            "launchd",
+            "--role",
+            "up",
+            "--state-dir",
+            str(tmp_path / "st"),
+            "--python",
+            str(venv_py),
+            "--print",
+        ]
+    )
+    assert rc == 0
+    plist = plistlib.loads(capsys.readouterr().out.encode("utf-8"))
+    assert plist["ProgramArguments"][0] == expected_py
+    assert plist["ProgramArguments"][0].endswith("/venv/bin/python")
+
+    # 2. Default sys.executable pointing to venv symlink (no --python flag).
+    monkeypatch.setattr(sys, "executable", str(venv_py))
+    rc2 = cli.main(
+        [
+            "install-service",
+            "--platform",
+            "systemd",
+            "--role",
+            "serve",
+            "--state-dir",
+            str(tmp_path / "st"),
+            "--print",
+        ]
+    )
+    assert rc2 == 0
+    unit_text = capsys.readouterr().out
+    assert f"ExecStart={expected_py} " in unit_text
+
+
+def test_cli_p1_5_tune_flags_strictly_match_store_tunable_fields(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake = FakeCoordinatorClient()
+    fake.jobs["job-t"] = JobRecord(job_id="job-t", spec=JobSpec(cmd=["true"]))
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_k: fake)
+
+    rc = cli.main(
+        [
+            "tune",
+            "job-t",
+            "--priority",
+            "-3",
+            "--est-sec",
+            "90",
+            "--max-wait-sec",
+            "600",
+            "--max-jumps",
+            "5",
+            "--queue",
+            "cpu",
+            "--quiesce",
+            "soft",
+            "--core-tier",
+            "perf",
+            "--require",
+            "has_nax=true",
+            "--prefer",
+            "chip_family=M5",
+            "--timeout-sec",
+            "1200",
+        ]
+    )
+    assert rc == 0
+    _ = capsys.readouterr()
+    tune_updates = fake.calls[-1][1]["updates"]
+    assert set(tune_updates.keys()) == _TUNABLE_JOB_FIELDS
+
+    # Removed non-tunable flags must fail argparse with exit code 2.
+    for removed_flag in (
+        ["tune", "job-t", "--mem-gb", "16"],
+        ["tune", "job-t", "--cpu-cores", "4"],
+        ["tune", "job-t", "--label", "nope"],
+    ):
+        assert cli.main(removed_flag) == 2
+        _ = capsys.readouterr()
+
+
+def test_cli_p1_6_run_transient_retry_fail_fast_exhaustion_and_zero_wait_sleep(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class CoordinatorUnreachableError(FastWorkerError):
+        status_code = 503
+        error_code = "coordinator_unreachable"
+
+    # Speed up backoff waits while recording every wait timeout.
+    wait_calls: list[float | None] = []
+    import threading
+
+    orig_wait = threading.Event.wait
+
+    def _spy_wait(self: threading.Event, timeout: float | None = None) -> bool:
+        wait_calls.append(timeout)
+        return orig_wait(self, timeout=0.0)
+
+    monkeypatch.setattr(threading.Event, "wait", _spy_wait)
+
+    # 1. Transient retry recovery (3 failures -> 4th call succeeds).
+    fake = FakeCoordinatorClient()
+    fake.submit_final_state = JobState.SUCCEEDED
+    fake.submit_exit_code = 0
+    attempts = 0
+
+    def _flaky_read(job_id: str, *, offset: int = 0, limit: int = 65536, wait_ms: int = 0) -> LogChunk:
+        nonlocal attempts
+        del job_id, limit, wait_ms
+        attempts += 1
+        if attempts == 1:
+            raise CoordinatorUnreachableError("transient unreachable")
+        if attempts == 2:
+            raise FastWorkerError("gateway error", status_code=502)
+        if attempts == 3:
+            raise ConnectionResetError("connection reset")
+        return LogChunk(offset=offset, next_offset=offset + 3, data="ok\n", eof=True)
+
+    fake.on_read_job_logs = _flaky_read
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_k: fake)
+
+    rc = cli.main(["run", "--profile", "cpu", "--", "echo", "ok"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.out == "ok\n"
+    assert attempts == 4
+    assert wait_calls == [0.25, 0.5, 1.0]
+
+    # 2. Fail-fast on 401 / 404 / 409 / 400 (zero retries!).
+    for exc_factory, expected_rc in (
+        (lambda: AuthError("bad token"), 1),
+        (lambda: NotFoundError("missing job"), 1),
+        (lambda: ConflictError("conflict"), 1),
+        (lambda: ValidationError("bad req"), 2),
+    ):
+        wait_calls.clear()
+        fake_ff = FakeCoordinatorClient()
+        ff_attempts = 0
+
+        def _fail_once(
+            job_id: str,
+            *,
+            offset: int = 0,
+            limit: int = 65536,
+            wait_ms: int = 0,
+            _factory: Any = exc_factory,
+        ) -> LogChunk:
+            nonlocal ff_attempts
+            del job_id, offset, limit, wait_ms
+            ff_attempts += 1
+            raise _factory()
+
+        fake_ff.on_read_job_logs = _fail_once
+        monkeypatch.setattr(cli, "_connect_client", lambda *_a, _c=fake_ff, **_k: _c)
+        assert cli.main(["run", "--profile", "cpu", "--", "echo", "x"]) == expected_rc
+        _ = capsys.readouterr()
+        assert ff_attempts == 1
+        assert wait_calls == []
+
+    # 3. Retry exhaustion after 5 consecutive transient failures prints job_id and reattach hint.
+    wait_calls.clear()
+    fake_ex = FakeCoordinatorClient()
+    ex_attempts = 0
+
+    def _always_timeout(
+        job_id: str, *, offset: int = 0, limit: int = 65536, wait_ms: int = 0
+    ) -> LogChunk:
+        nonlocal ex_attempts
+        del job_id, offset, limit, wait_ms
+        ex_attempts += 1
+        raise TimeoutError("coordinator timed out")
+
+    fake_ex.on_read_job_logs = _always_timeout
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_k: fake_ex)
+
+    rc_ex = cli.main(["run", "--profile", "cpu", "--", "echo", "hang"])
+    err_ex = capsys.readouterr().err
+    assert rc_ex == 1
+    assert ex_attempts == 5
+    assert wait_calls == [0.25, 0.5, 1.0, 2.0]
+    assert "job-0001" in err_ex
+    assert "fast-worker logs -f job-0001" in err_ex
+
+    # 4. --log-wait-ms 0 / negative clamps to 0 and sleeps 0.05s on idle poll (both run and logs -f).
+    wait_calls.clear()
+    fake_z = FakeCoordinatorClient()
+    fake_z.log_chunks["job-0001"] = [
+        LogChunk(offset=0, next_offset=0, data="", eof=False),
+        LogChunk(offset=0, next_offset=3, data="hi\n", eof=True),
+    ]
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_k: fake_z)
+    assert cli.main(["run", "--log-wait-ms", "-5", "--profile", "cpu", "--", "echo", "hi"]) == 0
+    _ = capsys.readouterr()
+    read_calls_z = [p for name, p in fake_z.calls if name == "read_job_logs"]
+    assert read_calls_z[0]["wait_ms"] == 0
+    assert 0.05 in wait_calls
+
+    wait_calls.clear()
+    fake_lf = FakeCoordinatorClient()
+    fake_lf.log_chunks["job-lf"] = [
+        LogChunk(offset=0, next_offset=0, data="", eof=False),
+        LogChunk(offset=0, next_offset=4, data="log\n", eof=True),
+    ]
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_k: fake_lf)
+    assert cli.main(["logs", "job-lf", "-f", "--wait-ms", "0"]) == 0
+    assert capsys.readouterr().out == "log\n"
+    assert 0.05 in wait_calls
+
+    # 5. main() catches raw TimeoutError / OSError cleanly without unhandled traceback.
+    def _boom_os(*_a: Any, **_k: Any) -> Any:
+        raise TimeoutError("socket timed out")
+
+    monkeypatch.setattr(cli, "_connect_client", _boom_os)
+    rc_os = cli.main(["status"])
+    err_os = capsys.readouterr().err
+    assert rc_os == 1
+    assert "Error: socket timed out" in err_os
+
+
+def test_sync_p2_7_bounded_decompress_stream_caps_preread_size() -> None:
+    requested_sizes: list[int | None] = []
+
+    class _SpyStream(io.RawIOBase):
+        def __init__(self, payload: bytes) -> None:
+            self._buf = io.BytesIO(payload)
+
+        def readable(self) -> bool:
+            return True
+
+        def read(self, size: int | None = -1) -> bytes:
+            requested_sizes.append(size)
+            return self._buf.read(-1 if size is None else size)
+
+    # 1. Explicit oversized read(size) is capped to remaining + 1 BEFORE calling inner.read.
+    spy = _SpyStream(b"x" * 200)
+    bounded = _BoundedDecompressStream(spy, max_bytes=100)  # type: ignore[arg-type]
+    assert bounded.read(60) == b"x" * 60
+    assert requested_sizes[-1] == 60
+    with pytest.raises(BundleTooLargeError):
+        bounded.read(10_000_000)
+    assert requested_sizes[-1] == 41  # remaining (40) + 1, NEVER 10_000_000!
+
+    # 2. read(-1) / read(None) reads in bounded chunks and stops at max_bytes + 1.
+    requested_sizes.clear()
+    big_limit = _DECOMPRESS_CHUNK_BYTES + 128
+    spy2 = _SpyStream(b"y" * (big_limit + 50_000))
+    bounded2 = _BoundedDecompressStream(spy2, max_bytes=big_limit)  # type: ignore[arg-type]
+    with pytest.raises(BundleTooLargeError):
+        bounded2.read(-1)
+    assert all(sz is not None and sz <= _DECOMPRESS_CHUNK_BYTES for sz in requested_sizes)
+    assert bounded2.total_read == big_limit + 1
+
+
+def test_cli_p2_8_up_wildcard_loopback_rewrite_and_try_finally_shutdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    assert cli._rewrite_wildcard_loopback_url("http://0.0.0.0:7842") == "http://127.0.0.1:7842"
+    assert cli._rewrite_wildcard_loopback_url("http://[::]:7842") == "http://[::1]:7842"
+    assert cli._rewrite_wildcard_loopback_url("http://127.0.0.1:7842") == "http://127.0.0.1:7842"
+    assert cli._rewrite_wildcard_loopback_url("http://10.0.0.5:7842") == "http://10.0.0.5:7842"
+
+    # 1. Wildcard server.url (0.0.0.0 and [::]) is rewritten to loopback for embedded WorkerAgent.
+    for server_url, expected_agent_url in (
+        ("http://0.0.0.0:7842", "http://127.0.0.1:7842"),
+        ("http://[::]:7842", "http://[::1]:7842"),
+    ):
+        seen_client_urls: list[str] = []
+
+        class _FakeCoordCfg:
+            def __init__(self, **kwargs: Any) -> None:
+                self.kwargs = kwargs
+
+        class _FakeCoordSrv:
+            def __init__(self, _cfg: Any) -> None:
+                self.url = server_url
+                self.port = 7842
+                self.token = "tok"
+                self.instance_id = "inst"
+
+            def start(self) -> None:
+                pass
+
+            def shutdown(self) -> None:
+                pass
+
+        class _FakeAgentCfg:
+            def __init__(self, **kwargs: Any) -> None:
+                self.kwargs = kwargs
+
+        class _FakeAgent:
+            def __init__(self, client: Any, _cfg: Any) -> None:
+                self.client = client
+                self.node_id = "n1"
+
+            def start(self) -> None:
+                os.kill(os.getpid(), signal.SIGINT)
+
+            def shutdown(self, *, grace_sec: float | None = None) -> None:
+                del grace_sec
+
+        class _FakeClient:
+            def __init__(self, base_url: str, token: str) -> None:
+                seen_client_urls.append(base_url)
+                self.base_url = base_url
+                self.token = token
+
+        coord_mod = types.ModuleType("fast_worker.coordinator")
+        coord_mod.CoordinatorConfig = _FakeCoordCfg  # type: ignore[attr-defined]
+        coord_mod.CoordinatorServer = _FakeCoordSrv  # type: ignore[attr-defined]
+        agent_mod = types.ModuleType("fast_worker.agent")
+        agent_mod.AgentConfig = _FakeAgentCfg  # type: ignore[attr-defined]
+        agent_mod.WorkerAgent = _FakeAgent  # type: ignore[attr-defined]
+        client_mod = types.ModuleType("fast_worker.client")
+        client_mod.HttpCoordinatorClient = _FakeClient  # type: ignore[attr-defined]
+        client_mod.resolve_state_dir = lambda p=None: Path(os.path.realpath(p or tmp_path))  # type: ignore[attr-defined]
+        client_mod.load_token = lambda *, token_file=None, env=None: (None, None)  # type: ignore[attr-defined]
+
+        monkeypatch.setitem(sys.modules, "fast_worker.coordinator", coord_mod)
+        monkeypatch.setitem(sys.modules, "fast_worker.agent", agent_mod)
+        monkeypatch.setitem(sys.modules, "fast_worker.client", client_mod)
+
+        assert cli.main(["up", "--state-dir", str(tmp_path / "st")]) == 0
+        assert seen_client_urls == [expected_agent_url]
+
+    # 2. If WorkerAgent construction fails after server.start(), server.shutdown() MUST still run.
+    events: list[str] = []
+
+    class _FakeCoordCfg2:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+    class _FakeCoordSrv2:
+        def __init__(self, _cfg: Any) -> None:
+            self.url = "http://127.0.0.1:7842"
+            self.port = 7842
+            self.token = "tok"
+            self.instance_id = "inst"
+
+        def start(self) -> None:
+            events.append("server.start")
+
+        def shutdown(self) -> None:
+            events.append("server.shutdown")
+
+    class _FakeAgentCfg2:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+    class _ExplodingAgent:
+        def __init__(self, _client: Any, _cfg: Any) -> None:
+            raise FastWorkerError("agent init failed")
+
+    class _FakeClient2:
+        def __init__(self, base_url: str, token: str) -> None:
+            self.base_url = base_url
+            self.token = token
+
+    coord_mod2 = types.ModuleType("fast_worker.coordinator")
+    coord_mod2.CoordinatorConfig = _FakeCoordCfg2  # type: ignore[attr-defined]
+    coord_mod2.CoordinatorServer = _FakeCoordSrv2  # type: ignore[attr-defined]
+    agent_mod2 = types.ModuleType("fast_worker.agent")
+    agent_mod2.AgentConfig = _FakeAgentCfg2  # type: ignore[attr-defined]
+    agent_mod2.WorkerAgent = _ExplodingAgent  # type: ignore[attr-defined]
+    client_mod2 = types.ModuleType("fast_worker.client")
+    client_mod2.HttpCoordinatorClient = _FakeClient2  # type: ignore[attr-defined]
+    client_mod2.resolve_state_dir = lambda p=None: Path(os.path.realpath(p or tmp_path))  # type: ignore[attr-defined]
+    client_mod2.load_token = lambda *, token_file=None, env=None: (None, None)  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "fast_worker.coordinator", coord_mod2)
+    monkeypatch.setitem(sys.modules, "fast_worker.agent", agent_mod2)
+    monkeypatch.setitem(sys.modules, "fast_worker.client", client_mod2)
+
+    assert cli.main(["up", "--state-dir", str(tmp_path / "st")]) == 1
+    assert events == ["server.start", "server.shutdown"]
