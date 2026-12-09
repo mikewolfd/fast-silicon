@@ -58,6 +58,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_fast_shared_hoisted_cpu.py \
 		packages/fast-shared/tests/test_gdn_tree_wy_cpu.py \
 		packages/fast-shared/tests/test_grammar_deepcopy_cpu.py \
+		packages/fast-shared/tests/test_gaad_zero_clone_grammar_cpu.py \
 		packages/fast-shared/tests/test_gemma4_vision_cpu.py \
 		packages/fast-shared/tests/test_outcome_eval_cpu.py \
 		packages/fast-shared/tests/test_ppi_metrics_cpu.py \
