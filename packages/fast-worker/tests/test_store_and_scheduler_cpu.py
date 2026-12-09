@@ -3366,5 +3366,131 @@ def test_store_migration_dedupe_auto_calibration_tags_liveness_and_gc(tmp_path: 
         store.close()
 
 
+def test_fs_xa00_specific_pressure_reasons_not_shadowed_by_burden_pressured() -> None:
+    """fs-xa00: specific pressure triggers must not be hidden behind generic burden_pressured."""
+    policy = BoPFAgedSJFPolicy()
+    q_gpu = QueueConfig(name="gpu", max_concurrent=1)
+    bench = JobRecord(
+        job_id="b-xa00",
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], est_sec=120.0),
+        state=JobState.QUEUED,
+        enqueued_at=100.0,
+    )
+    gpu_job = JobRecord(
+        job_id="g-xa00",
+        spec=JobSpec.from_profile(Profile.GPU, ["python", "train.py"], est_sec=120.0),
+        state=JobState.QUEUED,
+        enqueued_at=100.0,
+    )
+
+    # 1. PRESSURED + gpu_cltm_frac=1.0 > 0.15 must report cltm_clamped (not burden_pressured).
+    node_cltm = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=14.4,
+            thermal_state="fair",
+            vm_pressure="normal",
+            gpu_cltm_frac=1.0,
+            external_flock_held=False,
+        ),
+    )
+    dec_cltm = policy.can_node_admit(node_cltm, q_gpu, bench, [])
+    assert dec_cltm.admitted is False
+    assert dec_cltm.reason == "pressured_backpressure:cltm_clamped(1.00>0.15)"
+
+    # 1b. Same CLTM clamp alongside external_flock_held surfaces BOTH causes in status --why!
+    node_cltm_flock = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=14.4,
+            thermal_state="fair",
+            vm_pressure="normal",
+            gpu_cltm_frac=1.0,
+            external_flock_held=True,
+        ),
+    )
+    dec_both = policy.can_node_admit(node_cltm_flock, q_gpu, bench, [])
+    assert dec_both.admitted is False
+    assert dec_both.reason == "external_flock_held+pressured_backpressure:cltm_clamped(1.00>0.15)"
+
+    # 2. Same specificity for vm_pressure_warn, thermal_backpressure, swap_delta, and uma_over_cap.
+    node_vm = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=30.0,
+            vm_pressure="warn",
+        ),
+    )
+    assert policy.can_node_admit(node_vm, q_gpu, bench, []).reason == "pressured_backpressure:vm_pressure_warn"
+
+    node_therm = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=30.0,
+            thermal_state="serious",
+        ),
+    )
+    assert (
+        policy.can_node_admit(node_therm, q_gpu, bench, []).reason
+        == "pressured_backpressure:thermal_backpressure(serious)"
+    )
+
+    node_swap = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=30.0,
+            swap_delta_10s_mib=256.0,
+            swap_free_mib=4096.0,
+        ),
+    )
+    assert (
+        policy.can_node_admit(node_swap, q_gpu, bench, []).reason
+        == "pressured_backpressure:swap_delta(256.0>64.0)"
+    )
+
+    node_uma = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=5.0,  # (48 - 5) / 48 = 0.90 > 0.78
+            vm_pressure="normal",
+            thermal_state="nominal",
+        ),
+    )
+    dec_uma = policy.can_node_admit(node_uma, q_gpu, gpu_job, [])
+    assert dec_uma.admitted is False
+    assert dec_uma.reason.startswith("pressured_backpressure:uma_over_cap(")
+
+    # 3. Generic burden_pressured still fires as fallback when no metric threshold is exceeded.
+    node_generic = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=30.0,
+            vm_pressure="normal",
+            thermal_state="nominal",
+            gpu_cltm_frac=0.0,
+            swap_delta_10s_mib=0.0,
+        ),
+    )
+    assert (
+        policy.can_node_admit(node_generic, q_gpu, bench, []).reason
+        == "pressured_backpressure:burden_pressured"
+    )
+
+
+
 
 

@@ -328,22 +328,27 @@ class BoPFAgedSJFPolicy:
                 False,
                 f"cltm_clamped({gpu_cltm:.2f}>{cfg.cltm_clamp_threshold:.2f})",
             )
-        uma_over_cap = (
-            tel.free_uma_gb is not None
-            and node.caps.mem_gb > 0.0
-            and ((node.caps.mem_gb - float(tel.free_uma_gb)) / float(node.caps.mem_gb))
-            > cfg.max_uma_fraction
-        )
-        if tel.burden_state == BurdenState.PRESSURED and (
-            uma_over_cap or swap_delta <= cfg.swap_delta_halt_mib
-        ):
-            return True, False, "burden_pressured"
+        uma_used_frac: float | None = None
+        if tel.free_uma_gb is not None and node.caps.mem_gb > 0.0:
+            uma_used_frac = (float(node.caps.mem_gb) - float(tel.free_uma_gb)) / float(
+                node.caps.mem_gb
+            )
+        uma_over_cap = uma_used_frac is not None and uma_used_frac > cfg.max_uma_fraction
+        if uma_over_cap and tel.burden_state == BurdenState.PRESSURED:
+            assert uma_used_frac is not None
+            return (
+                True,
+                False,
+                f"uma_over_cap({uma_used_frac:.2f}>{cfg.max_uma_fraction:.2f})",
+            )
         if swap_delta > cfg.swap_delta_halt_mib:
             return (
                 True,
                 False,
                 f"swap_delta({swap_delta:.1f}>{cfg.swap_delta_halt_mib:.1f})",
             )
+        if tel.burden_state == BurdenState.PRESSURED:
+            return True, False, "burden_pressured"
         return False, False, ""
 
     def can_node_admit(
@@ -422,6 +427,13 @@ class BoPFAgedSJFPolicy:
                 or job.workload_class in MEM_WORKLOAD_CLASSES
                 or is_strict
             ):
+                if job.workload_class in GPU_WORKLOAD_CLASSES and bool(
+                    tel.external_flock_held
+                ):
+                    return AdmissionDecision(
+                        False,
+                        f"external_flock_held+pressured_backpressure:{pressure_reason}",
+                    )
                 return AdmissionDecision(False, f"pressured_backpressure:{pressure_reason}")
 
         # 6. External legacy flock check for GPU / bench workloads.
