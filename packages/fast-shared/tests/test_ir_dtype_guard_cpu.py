@@ -886,3 +886,146 @@ def run_good(q_c_rot, scale_bias):
         f.format() for f in rep_ok.findings
     ]
 
+
+def test_unchained_loop_dce_catches_variable_attr_binop_two_arg_and_respects_exemptions_cpu() -> None:
+    """Verify `fs-jp3b`: `MLX_BENCH_UNCHAINED_LOOP_DCE` catches non-constant range bounds without false positives."""
+    bad_src = """
+import mlx.core as mx
+
+def bad_name_bound(fn, chain_ops: int):
+    out = None
+    for s in range(chain_ops):
+        out = fn(s)
+    mx.eval(out)
+    return out
+
+class BenchRunner:
+    def __init__(self, n: int) -> None:
+        self.n = n
+
+    def bad_attr_bound(self, fn):
+        for s in range(self.n):
+            out = fn(s)
+        mx.eval(out)
+        return out
+
+def bad_two_arg_and_binop(fn, n: int, k):
+    for s in range(1, n):
+        out1 = fn(s)
+    mx.eval(out1)
+
+    for s in range(0, n):
+        out2 = k(inputs=[s])[0]
+    mx.eval(out2)
+
+    for s in range(n * 2):
+        out3 = fn(s)
+    mx.eval(out3)
+
+    for _outer in range(2):
+        for s in range(max(1, n // 2)):
+            a, b = fn(s)
+        mx.eval(a, b)
+
+    for s in range(0, n, 2):
+        out4 = fn(s)
+    if out4 is not None:
+        mx.eval(out4)
+
+    return out1, out2, out3, a, b, out4
+"""
+    rep = check_mlx_source(bad_src, filename="bench_dce_bad.py")
+    dce_warns = [f for f in rep.warnings if f.rule_id == "MLX_BENCH_UNCHAINED_LOOP_DCE"]
+    assert len(dce_warns) == 7, [f.format() for f in dce_warns]
+    assert [f.line for f in dce_warns] == [6, 16, 22, 26, 30, 35, 39]
+    assert "range(chain_ops)" in dce_warns[0].message
+    assert "range(self.n)" in dce_warns[1].message
+    assert "range(1, n)" in dce_warns[2].message
+    assert "range(0, n)" in dce_warns[3].message
+    assert "range(n * 2)" in dce_warns[4].message
+    assert "['a', 'b']" in dce_warns[5].message
+    assert "range(0, n, 2)" in dce_warns[6].message
+
+    # Top-level script loop is also caught.
+    top_level_bad = """
+import mlx.core as mx
+n = 16
+for s in range(n):
+    out = mx.ones((4,))
+mx.eval(out)
+"""
+    rep_top = check_mlx_source(top_level_bad, filename="top_level_bad.py")
+    top_dce = [f for f in rep_top.warnings if f.rule_id == "MLX_BENCH_UNCHAINED_LOOP_DCE"]
+    assert len(top_dce) == 1 and top_dce[0].line == 4
+
+    # Negative cases: chained deps, in-loop eval/append, unit ranges, and explicit `# guard: allow-dce` exemptions.
+    clean_src = """
+import mlx.core as mx
+
+def good_cases(fn, x, chain_ops: int, idx: int):
+    # 1. Chained single variable
+    out = x
+    for _ in range(chain_ops):
+        out = fn(out)
+    mx.eval(out)
+
+    # 2. Chained tuple unpack (`q` feeds back into `fn(q)`, `lse` is secondary output)
+    q = x
+    lse = None
+    for _ in range(max(1, chain_ops // 2)):
+        q, lse = fn(q)
+    mx.eval(q, lse)
+
+    # 3. In-loop mx.eval / mx.async_eval
+    for s in range(chain_ops):
+        y = fn(s)
+        mx.eval(y)
+    mx.eval(y)
+
+    # 4. List accumulation evaluated after loop
+    outs = []
+    for s in range(chain_ops):
+        z = fn(s)
+        outs.append(z)
+    mx.eval(*outs)
+
+    # 5. AugAssign accumulation
+    acc = x
+    for s in range(chain_ops):
+        acc += fn(s)
+    mx.eval(acc)
+
+    # 6. Single-iteration constant & provably-unit dynamic ranges
+    for s in range(1):
+        u1 = fn(s)
+    mx.eval(u1)
+
+    for s in range(5, 6):
+        u2 = fn(s)
+    mx.eval(u2)
+
+    for s in range(idx, idx + 1):
+        u3 = fn(s)
+    mx.eval(u3)
+
+    # 7. Explicit exemption comments on for-line, assign-line, or eval-line
+    for s in range(chain_ops):  # guard: allow-dce
+        e1 = fn(s)
+    mx.eval(e1)
+
+    for s in range(chain_ops):
+        e2 = fn(s)  # guard: allow-dce
+    mx.eval(e2)
+
+    for s in range(chain_ops):
+        e3 = fn(s)
+    mx.eval(e3)  # guard: allow-dce
+
+    return out, q, lse, y, outs, acc, u1, u2, u3, e1, e2, e3
+"""
+    rep_clean = check_mlx_source(clean_src, filename="bench_dce_clean.py")
+    assert not any(f.rule_id == "MLX_BENCH_UNCHAINED_LOOP_DCE" for f in rep_clean.findings), [
+        f.format() for f in rep_clean.findings
+    ]
+
+
