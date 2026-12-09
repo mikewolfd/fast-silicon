@@ -631,8 +631,9 @@ def test_rosetta_x86_64_live_avx2_parity_synthetic_and_real_weights(tmp_path: Pa
 # ---------------------------------------------------------------------------
 
 
-def test_batched_seqpar_exact_zero_diff_uniform_and_mixed_all_backends() -> None:
-    """Verify bit-for-bit 0.000e+00 parity vs serial B=1 across B=1..32, mixed lengths, SWA+Global, and all ISAs."""
+def test_batched_seqpar_exact_zero_diff_uniform_and_mixed_all_backends(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify bit-for-bit 0.000e+00 SeqPar parity vs serial B=1 across B=1..32, mixed lengths, SWA+Global, and all ISAs."""
+    monkeypatch.setenv(eq.EG2_AMX_ENV, "off")
     cfg = eq.make_eg2_config(
         4,
         hidden_size=64,
@@ -784,9 +785,11 @@ def test_batched_workspace_reuse_bounded_memory_and_concurrent_callers() -> None
             assert float(np.max(np.abs(got - refs[idx]))) == 0.0, f"concurrent mismatch idx={idx}"
 
 
-def test_batched_edge_cases_s1_giant_peel_token_ids_and_256mib_cap() -> None:
+def test_batched_edge_cases_s1_giant_peel_token_ids_and_256mib_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     """Cover S=1 batches, B=16 S=2048 all-Phase-1 peel, variable-length encode_token_ids, and strict 256 MiB cap."""
     from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv(eq.EG2_AMX_ENV, "auto")
 
     cfg = eq.make_eg2_config(
         2,
@@ -837,20 +840,34 @@ def test_batched_edge_cases_s1_giant_peel_token_ids_and_256mib_cap() -> None:
             [42, 43],
             rng.integers(0, 256, size=(19,), dtype=np.int32).tolist(),
         ]
+        # SeqPar path (AMX=off): bit-for-bit 0.0 vs serial B=1
+        monkeypatch.setenv(eq.EG2_AMX_ENV, "off")
         ref_tok = np.stack([enc.encode_token_ids(s, n_threads=1) for s in tok_seqs], axis=0)
-        got_tok = enc.encode_token_ids(tok_seqs, n_threads=8)
-        assert got_tok.shape == (len(tok_seqs), cfg.embed_dim)
-        assert float(np.max(np.abs(got_tok - ref_tok))) == 0.0
+        got_tok_sp = enc.encode_token_ids(tok_seqs, n_threads=8)
+        assert got_tok_sp.shape == (len(tok_seqs), cfg.embed_dim)
+        assert float(np.max(np.abs(got_tok_sp - ref_tok))) == 0.0
 
         ref_tok_m = np.stack([enc.encode_token_ids(s, dimensions=48, n_threads=1) for s in tok_seqs], axis=0)
-        got_tok_m = enc.encode_token_ids(tok_seqs, dimensions=48, n_threads=8)
-        assert got_tok_m.shape == (len(tok_seqs), 48)
-        assert float(np.max(np.abs(got_tok_m - ref_tok_m))) == 0.0
+        got_tok_m_sp = enc.encode_token_ids(tok_seqs, dimensions=48, n_threads=8)
+        assert got_tok_m_sp.shape == (len(tok_seqs), 48)
+        assert float(np.max(np.abs(got_tok_m_sp - ref_tok_m))) == 0.0
+
+        # Auto path (AMX=auto -> routes B=6 M=134 nt=8 to AccFull on Apple Silicon): lossless cosine parity
+        monkeypatch.setenv(eq.EG2_AMX_ENV, "auto")
+        got_tok_auto = enc.encode_token_ids(tok_seqs, n_threads=8)
+        assert got_tok_auto.shape == (len(tok_seqs), cfg.embed_dim)
+        cos_tok = np.sum(got_tok_auto.astype(np.float64) * ref_tok.astype(np.float64), axis=1)
+        assert float(cos_tok.min()) >= 0.999999
+
+        got_tok_m_auto = enc.encode_token_ids(tok_seqs, dimensions=48, n_threads=8)
+        assert got_tok_m_auto.shape == (len(tok_seqs), 48)
+        cos_tok_m = np.sum(got_tok_m_auto.astype(np.float64) * ref_tok_m.astype(np.float64), axis=1)
+        assert float(cos_tok_m.min()) >= 0.999999
 
         empty_tok = enc.encode_token_ids([], dimensions=48, n_threads=4)
         assert empty_tok.shape == (0, 48)
 
-    # (d) High-thread (n_threads=64) & strict 256 MiB retained workspace cap on full 24L EG2 geometry
+    # (d) High-thread (n_threads=64) & strict 256 MiB retained + peak concurrent workspace cap on full 24L EG2 geometry
     cap_bytes = 256 * 1024 * 1024
     with eq.Eg2CpuQueryEncoder.from_synthetic(num_layers=24, backend="auto", n_threads=8, seed=608) as enc24:
         # 8 * S=256 on 24L EG2 would take ~378 MiB (> 256 MiB) if uncapped; must enforce <= 256 MiB
@@ -858,10 +875,11 @@ def test_batched_edge_cases_s1_giant_peel_token_ids_and_256mib_cap() -> None:
         out_64t = enc24.encode_hidden(h_256, n_threads=64)
         assert out_64t.shape == (8, 768)
         assert 0 < enc24.workspace_bytes <= cap_bytes
+        assert 0 < enc24.peak_workspace_bytes <= cap_bytes
         ref_0 = enc24.encode_hidden(h_256[0], n_threads=8)
-        assert float(np.max(np.abs(out_64t[0] - ref_0))) == 0.0
+        assert float(np.max(np.abs(out_64t[0] - ref_0))) <= 1e-6
 
-        # Concurrent multi-caller S=256 bursts must also strictly respect the 256 MiB retained cap
+        # Concurrent multi-caller S=256 bursts must also strictly respect the 256 MiB concurrent & retained cap
         h_small = rng.standard_normal((2, 256, 512), dtype=np.float32)
         with ThreadPoolExecutor(max_workers=6) as ex:
             futs = [ex.submit(enc24.encode_hidden, h_small[i % 2], n_threads=4) for i in range(6)]
@@ -869,5 +887,492 @@ def test_batched_edge_cases_s1_giant_peel_token_ids_and_256mib_cap() -> None:
                 v = f.result()
                 assert v.shape == (768,)
         assert 0 < enc24.workspace_bytes <= cap_bytes
+        assert 0 < enc24.peak_workspace_bytes <= cap_bytes
+
+
+# ---------------------------------------------------------------------------
+# 8. Lossless Apple Accelerate AMX (AccFull): parity, routing, chunking,
+#    concurrency <= 256 MiB cap, and non-Apple -DEG2_DISABLE_ACCELERATE fallback
+# ---------------------------------------------------------------------------
+
+
+def _min_cos64(a: np.ndarray, b: np.ndarray) -> float:
+    a64 = np.asarray(a, dtype=np.float64)
+    b64 = np.asarray(b, dtype=np.float64)
+    if a64.ndim == 1:
+        a64 = a64[None, :]
+        b64 = b64[None, :]
+    an = a64 / np.maximum(np.linalg.norm(a64, axis=1, keepdims=True), 1e-12)
+    bn = b64 / np.maximum(np.linalg.norm(b64, axis=1, keepdims=True), 1e-12)
+    return float(np.min(np.sum(an * bn, axis=1)))
+
+
+def test_accfull_amx_parity_routing_and_chunk_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify AccFull vs SeqPar parity (<= 2e-5, min_cos >= 0.999999), routing, and chunk/S>M_cap boundaries."""
+    cfg = eq.make_eg2_config(
+        4,
+        hidden_size=128,
+        intermediate_size=256,
+        num_q_heads=4,
+        embed_dim=192,
+        swa_head_dim=64,
+        full_head_dim=128,
+        swa_kv_heads=2,
+        full_kv_heads=1,
+        sliding_window=16,  # exercises SWA windowing cleanly alongside global layer 3
+    )
+    sd = _make_well_conditioned_synthetic_sd(cfg, seed=808)
+    rng = np.random.default_rng(809)
+
+    is_darwin_arm64 = platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64")
+    with (
+        eq.Eg2CpuQueryEncoder.from_state_dict(sd, cfg, backend="auto", n_threads=8) as enc,
+        eq.Eg2CpuQueryEncoder.from_state_dict(sd, cfg, backend="portable_cpp", n_threads=4) as enc_port,
+    ):
+        deq_buf_bytes = int(enc._lib.eg2_cpu_acc_dequant_buf_bytes())
+        if not is_darwin_arm64:
+            assert not enc.amx_compiled
+            assert deq_buf_bytes == 0
+            pytest.skip("Apple Accelerate AMX AccFull path is macOS Apple Silicon only")
+
+        assert enc.amx_compiled
+        assert 0 < deq_buf_bytes <= 8 * 1024 * 1024  # <= 8.00 MiB (hard ceiling <= 12 MiB)
+        w_bytes_initial = enc.weight_bytes
+
+        def _run_varlen(
+            target_enc: eq.Eg2CpuQueryEncoder,
+            seqs: list[np.ndarray],
+            *,
+            nt: int = 8,
+            dim: int | None = None,
+        ) -> np.ndarray:
+            eff_dim = target_enc.config.embed_dim if dim is None else dim
+            h_cat = np.ascontiguousarray(np.concatenate(seqs, axis=0), dtype=np.float32)
+            lens = np.asarray([int(s.shape[0]) for s in seqs], dtype=np.int32)
+            out = np.empty((len(seqs), eff_dim), dtype=np.float32)
+            rc = target_enc._lib.eg2_cpu_model_forward_hidden_batch(
+                target_enc._handle, h_cat.ctypes.data, lens.ctypes.data, len(seqs), eff_dim, nt, out.ctypes.data
+            )
+            assert rc == 0
+            return out
+
+        def _assert_acc_vs_seqpar(label: str, seqs: list[np.ndarray], *, nt: int = 8, dim: int | None = None) -> None:
+            monkeypatch.setenv(eq.EG2_AMX_ENV, "off")
+            v_sp = _run_varlen(enc, seqs, nt=nt, dim=dim)
+            monkeypatch.setenv(eq.EG2_AMX_ENV, "on")
+            v_acc = _run_varlen(enc, seqs, nt=nt, dim=dim)
+            v_acc_solo = np.stack(
+                [enc.encode_hidden(s, dimensions=dim, n_threads=nt) for s in seqs],
+                axis=0,
+            )
+            v_port = _run_varlen(enc_port, seqs, nt=4, dim=dim)
+
+            max_abs_sp = float(np.max(np.abs(v_acc - v_sp)))
+            min_cos_sp = _min_cos64(v_acc, v_sp)
+            max_abs_solo = float(np.max(np.abs(v_acc - v_acc_solo)))
+            max_abs_port = float(np.max(np.abs(v_acc - v_port)))
+            min_cos_port = _min_cos64(v_acc, v_port)
+
+            assert max_abs_sp <= 2e-5, f"{label}: AccFull vs SeqPar max_abs={max_abs_sp:.3e} > 2e-5"
+            assert min_cos_sp >= 0.999999, f"{label}: AccFull vs SeqPar min_cos={min_cos_sp:.9f} < 0.999999"
+            assert max_abs_solo <= 1e-6, f"{label}: AccFull packed vs solo max_abs={max_abs_solo:.3e} > 1e-6"
+            assert max_abs_port <= 1e-6, f"{label}: AccFull vs exact Q8 portable max_abs={max_abs_port:.3e} > 1e-6"
+            assert min_cos_port >= 0.9999999, f"{label}: AccFull vs exact Q8 min_cos={min_cos_port:.9f}"
+
+        # 1) Uniform shapes
+        for B, S in ((4, 32), (8, 32), (16, 32), (32, 32)):
+            seqs = [rng.standard_normal((S, cfg.hidden_size), dtype=np.float32) for _ in range(B)]
+            _assert_acc_vs_seqpar(f"uniform_B{B}_S{S}", seqs, nt=8)
+
+        # 2) Ragged shapes
+        for label, lens in (
+            ("ragged_m256", [13, 27, 41, 19, 63, 7, 55, 31]),
+            ("ragged_m512", [1, 5, 17, 32, 64, 128, 19, 43, 88, 11, 75, 29]),
+        ):
+            seqs = [rng.standard_normal((s, cfg.hidden_size), dtype=np.float32) for s in lens]
+            _assert_acc_vs_seqpar(label, seqs, nt=8)
+
+        # 3) Skewed shapes (including crossing RoPE initial 512)
+        for label, lens in (
+            ("skewed_300", [300, 8, 13, 32, 5, 17, 64, 9]),
+            ("skewed_600", [600, 8, 16, 24, 32, 12, 48, 20]),
+        ):
+            seqs = [rng.standard_normal((s, cfg.hidden_size), dtype=np.float32) for s in lens]
+            _assert_acc_vs_seqpar(label, seqs, nt=8)
+
+        # 4) B=1 S=128+ (including crossing 512)
+        for S in (128, 256, 512, 600):
+            seqs = [rng.standard_normal((S, cfg.hidden_size), dtype=np.float32)]
+            _assert_acc_vs_seqpar(f"B1_S{S}", seqs, nt=8)
+
+        # 5) Chunk-boundary M > M_cap (multi-chunk FFD packing, M > 1024)
+        seqs_m1536 = [rng.standard_normal((64, cfg.hidden_size), dtype=np.float32) for _ in range(24)]
+        _assert_acc_vs_seqpar("chunk_M1536_uniform", seqs_m1536, nt=8)
+        seqs_m1650 = [
+            rng.standard_normal((s, cfg.hidden_size), dtype=np.float32)
+            for s in (300, 280, 260, 240, 220, 150, 120, 80)
+        ]
+        _assert_acc_vs_seqpar("chunk_M1650_ragged", seqs_m1650, nt=8)
+
+        # 6) Single sequence S > M_cap (must NEVER split a sequence across attention or leak cross-sequence!)
+        seqs_over_mixed = [
+            rng.standard_normal((s, cfg.hidden_size), dtype=np.float32)
+            for s in (1200, 32, 64, 16, 48)
+        ]
+        _assert_acc_vs_seqpar("single_S1200_plus_packable", seqs_over_mixed, nt=8)
+        seqs_over_pair = [
+            rng.standard_normal((s, cfg.hidden_size), dtype=np.float32)
+            for s in (1100, 1150)
+        ]
+        _assert_acc_vs_seqpar("multi_S_gt_Mcap", seqs_over_pair, nt=8)
+
+        # 7) Matryoshka dimension slicing in AccFull mode
+        seqs_mrl = [rng.standard_normal((32, cfg.hidden_size), dtype=np.float32) for _ in range(16)]
+        _assert_acc_vs_seqpar("matryoshka_dim96", seqs_mrl, nt=8, dim=96)
+
+        # 8) Verify FAST_EMBED_EG2_AMX=auto routing decisions explicitly against on/off
+        def _check_auto_matches(label: str, seqs: list[np.ndarray], *, nt: int, expect_amx: bool) -> None:
+            monkeypatch.setenv(eq.EG2_AMX_ENV, "off")
+            v_off = _run_varlen(enc, seqs, nt=nt)
+            monkeypatch.setenv(eq.EG2_AMX_ENV, "on")
+            v_on = _run_varlen(enc, seqs, nt=nt)
+            monkeypatch.setenv(eq.EG2_AMX_ENV, "auto")
+            v_auto = _run_varlen(enc, seqs, nt=nt)
+            # Ensure on vs off actually differ at the ~1e-6..1e-5 A15 floor so the routing assertion is non-vacuous
+            assert float(np.max(np.abs(v_on - v_off))) > 0.0, f"{label}: on and off unexpectedly identical"
+            if expect_amx:
+                assert float(np.max(np.abs(v_auto - v_on))) == 0.0, f"{label}: auto did not route to AccFull"
+            else:
+                assert float(np.max(np.abs(v_auto - v_off))) == 0.0, f"{label}: auto did not keep SeqPar"
+
+        _check_auto_matches("route_B16_S32_M512", [rng.standard_normal((32, 128), dtype=np.float32) for _ in range(16)], nt=8, expect_amx=True)
+        _check_auto_matches("route_B4_S32_nt8", [rng.standard_normal((32, 128), dtype=np.float32) for _ in range(4)], nt=8, expect_amx=True)
+        _check_auto_matches("route_B1_S128_nt4", [rng.standard_normal((128, 128), dtype=np.float32)], nt=4, expect_amx=True)
+        _check_auto_matches("route_B8_S32_nt8_seqpar", [rng.standard_normal((32, 128), dtype=np.float32) for _ in range(8)], nt=8, expect_amx=False)
+        _check_auto_matches("route_B8_S8_nt8_seqpar", [rng.standard_normal((8, 128), dtype=np.float32) for _ in range(8)], nt=8, expect_amx=False)
+        _check_auto_matches("route_B1_S32_nt4_neon", [rng.standard_normal((32, 128), dtype=np.float32)], nt=4, expect_amx=False)
+
+        # Zero weight duplication verified
+        assert enc.weight_bytes == w_bytes_initial
+
+
+def test_accfull_and_seqpar_concurrent_256mib_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify concurrent multi-threaded AccFull + SeqPar calls strictly obey <= 256 MiB peak & retained cap."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv(eq.EG2_AMX_ENV, "auto")
+    cap_bytes = 256 * 1024 * 1024
+    rng = np.random.default_rng(909)
+
+    with eq.Eg2CpuQueryEncoder.from_synthetic(num_layers=24, backend="auto", n_threads=8, seed=910) as enc24:
+        # Prepare a diverse set of concurrent workloads spanning AccFull (M=1024, M=512, M=2048, B=1 S=256)
+        # and SeqPar (B=8 S=32 nt=8, B=16 S=8 nt=8, B=8 S=8 nt=8, B=1 S=16).
+        workloads: list[tuple[str, np.ndarray, int]] = [
+            ("acc_B32_S32", rng.standard_normal((32, 32, 512), dtype=np.float32), 8),
+            ("acc_B16_S32", rng.standard_normal((16, 32, 512), dtype=np.float32), 8),
+            ("acc_B8_S64", rng.standard_normal((8, 64, 512), dtype=np.float32), 8),
+            ("acc_B8_S256", rng.standard_normal((8, 256, 512), dtype=np.float32), 8),
+            ("acc_B1_S256", rng.standard_normal((256, 512), dtype=np.float32), 8),
+            ("sp_B8_S32", rng.standard_normal((8, 32, 512), dtype=np.float32), 8),
+            ("sp_B16_S8", rng.standard_normal((16, 8, 512), dtype=np.float32), 8),
+            ("sp_B1_S16", rng.standard_normal((16, 512), dtype=np.float32), 4),
+        ]
+
+        # Compute deterministic single-caller references first
+        refs = [enc24.encode_hidden(arr, n_threads=nt) for _, arr, nt in workloads]
+        assert 0 < enc24.workspace_bytes <= cap_bytes
+        assert 0 < enc24.peak_workspace_bytes <= cap_bytes
+
+        # Hammer the SAME 24L encoder with 8 concurrent threads mixing AccFull + SeqPar
+        def _run_idx(idx: int) -> tuple[int, np.ndarray]:
+            _, arr, nt = workloads[idx]
+            return idx, enc24.encode_hidden(arr, n_threads=nt)
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            results = list(ex.map(_run_idx, range(len(workloads))))
+
+        for idx, got in results:
+            label = workloads[idx][0]
+            ref = refs[idx]
+            assert got.shape == ref.shape
+            max_abs = float(np.max(np.abs(got - ref)))
+            min_cos = _min_cos64(got, ref)
+            assert max_abs <= 2e-5, f"concurrent {label}: max_abs={max_abs:.3e}"
+            assert min_cos >= 0.999999, f"concurrent {label}: min_cos={min_cos:.9f}"
+
+        # Hard concurrent AND retained workspace cap (including <= 8 MiB dequant scratch!)
+        assert 0 < enc24.peak_workspace_bytes <= cap_bytes, (
+            f"Peak concurrent+cached workspace {enc24.peak_workspace_bytes / (1024*1024):.1f} MiB > 256 MiB"
+        )
+        assert 0 < enc24.workspace_bytes <= cap_bytes, (
+            f"Retained workspace {enc24.workspace_bytes / (1024*1024):.1f} MiB > 256 MiB"
+        )
+
+        # Repeated B=32 S=32 calls must reuse warm workspace without growth
+        h32 = workloads[0][1]
+        _ = enc24.encode_hidden(h32, n_threads=8)
+        ws_warm = enc24.workspace_bytes
+        for _ in range(3):
+            _ = enc24.encode_hidden(h32, n_threads=8)
+        assert enc24.workspace_bytes == ws_warm
+        assert enc24.peak_workspace_bytes <= cap_bytes
+
+
+def test_accfull_seqpar_recycling_and_multibin_ffd_256mib_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression tests for both P1 concurrent <= 256 MiB cap repros:
+    (a) Cross-mode AccFull <-> SeqPar workspace recycling (8x S=64 AccFull -> B=11 S=128 SeqPar,
+        plus pure-auto SeqPar -> AccFull recycling near 256 MiB), and
+    (b) Concurrent multi-bin FFD [600, 500, 500] alongside B=16 S=40 (and unsorted oversized [200, 500]).
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    cap_bytes = 256 * 1024 * 1024
+    rng = np.random.default_rng(1911)
+
+    def _run_varlen(
+        target_enc: eq.Eg2CpuQueryEncoder,
+        seqs: list[np.ndarray],
+        *,
+        nt: int,
+    ) -> np.ndarray:
+        eff_dim = target_enc.config.embed_dim
+        h_cat = np.ascontiguousarray(np.concatenate(seqs, axis=0), dtype=np.float32)
+        lens = np.asarray([int(s.shape[0]) for s in seqs], dtype=np.int32)
+        out = np.empty((len(seqs), eff_dim), dtype=np.float32)
+        rc = target_enc._lib.eg2_cpu_model_forward_hidden_batch(
+            target_enc._handle, h_cat.ctypes.data, lens.ctypes.data, len(seqs), eff_dim, nt, out.ctypes.data
+        )
+        assert rc == 0
+        return out
+
+    # (a1) Cross-mode AccFull -> SeqPar recycling: 8x concurrent S=64 AccFull -> B=11 S=128 SeqPar
+    with eq.Eg2CpuQueryEncoder.from_synthetic(num_layers=24, backend="auto", n_threads=8, seed=911) as enc24:
+        h_s64 = rng.standard_normal((64, 512), dtype=np.float32)
+        h_b11_s128 = rng.standard_normal((11, 128, 512), dtype=np.float32)
+
+        # Deterministic solo reference for B=11 S=128 under SeqPar
+        monkeypatch.setenv(eq.EG2_AMX_ENV, "off")
+        ref_b11_first = enc24.encode_hidden(h_b11_s128[0], n_threads=1)
+        ref_b11_last = enc24.encode_hidden(h_b11_s128[-1], n_threads=1)
+
+        # Populate free_ws with 8 concurrent S=64 AccFull workspaces (each retains 8 MiB acc_dequant_f32)
+        monkeypatch.setenv(eq.EG2_AMX_ENV, "on")
+        bar8 = threading.Barrier(8)
+
+        def _warm_s64(_: int) -> np.ndarray:
+            bar8.wait(timeout=30.0)
+            return enc24.encode_hidden(h_s64, n_threads=4)
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            _ = list(ex.map(_warm_s64, range(8)))
+        assert enc24.peak_workspace_bytes <= cap_bytes
+
+        # Switch to SeqPar and run B=11 S=128 (nt=11): post-resize accounting must include retained acc_dequant_f32
+        monkeypatch.setenv(eq.EG2_AMX_ENV, "off")
+        got_b11 = enc24.encode_hidden(h_b11_s128, n_threads=11)
+        assert got_b11.shape == (11, enc24.config.embed_dim)
+        assert float(np.max(np.abs(got_b11[0] - ref_b11_first))) == 0.0
+        assert float(np.max(np.abs(got_b11[-1] - ref_b11_last))) == 0.0
+        assert 0 < enc24.peak_workspace_bytes <= cap_bytes, (
+            f"AccFull->SeqPar recycling breached 256 MiB: {enc24.peak_workspace_bytes / (1024*1024):.2f} MiB"
+        )
+        assert 0 < enc24.workspace_bytes <= cap_bytes
+
+    # (a2) Pure-auto SeqPar -> AccFull recycling near 256 MiB boundary
+    monkeypatch.setenv(eq.EG2_AMX_ENV, "auto")
+    with eq.Eg2CpuQueryEncoder.from_synthetic(num_layers=24, backend="auto", n_threads=8, seed=912) as enc24:
+        # Pure-auto SeqPar warmups (M < 512 and B >= nt -> guaranteed SeqPar without toggling env)
+        h_sp_2x255 = rng.standard_normal((2, 255, 512), dtype=np.float32)
+        h_sp_1x511 = rng.standard_normal((511, 512), dtype=np.float32)
+        _ = enc24.encode_hidden(h_sp_2x255, n_threads=2)
+        _ = enc24.encode_hidden(h_sp_1x511, n_threads=1)
+        assert enc24.peak_workspace_bytes <= cap_bytes
+
+        # Concurrent pure-auto AccFull requests competing near 256 MiB while SeqPar workspaces sit in free_ws
+        acc_jobs: list[tuple[str, np.ndarray, int]] = [
+            ("auto_S1152", rng.standard_normal((1152, 512), dtype=np.float32), 8),
+            ("auto_B2_S64", rng.standard_normal((2, 64, 512), dtype=np.float32), 8),
+            ("auto_S128", rng.standard_normal((128, 512), dtype=np.float32), 8),
+            ("auto_B4_S48", rng.standard_normal((4, 48, 512), dtype=np.float32), 8),
+        ]
+        refs_a2 = [enc24.encode_hidden(arr, n_threads=nt) for _, arr, nt in acc_jobs]
+        assert enc24.peak_workspace_bytes <= cap_bytes
+
+        for _round in range(2):
+            # Re-seed SeqPar workspaces in free_ws before each concurrent AccFull burst
+            _ = enc24.encode_hidden(h_sp_2x255, n_threads=2)
+            bar4 = threading.Barrier(len(acc_jobs))
+
+            def _run_a2(idx: int) -> tuple[int, np.ndarray]:
+                _, arr, nt = acc_jobs[idx]
+                bar4.wait(timeout=30.0)
+                return idx, enc24.encode_hidden(arr, n_threads=nt)
+
+            with ThreadPoolExecutor(max_workers=len(acc_jobs)) as ex:
+                res_a2 = list(ex.map(_run_a2, range(len(acc_jobs))))
+            for idx, got in res_a2:
+                label = acc_jobs[idx][0]
+                ref = refs_a2[idx]
+                assert float(np.max(np.abs(got - ref))) <= 2e-5, f"{label}: max_abs mismatch"
+                assert _min_cos64(got, ref) >= 0.999999, f"{label}: min_cos mismatch"
+
+        assert 0 < enc24.peak_workspace_bytes <= cap_bytes, (
+            f"Pure-auto SeqPar->AccFull recycling breached 256 MiB: {enc24.peak_workspace_bytes / (1024*1024):.2f} MiB"
+        )
+        assert 0 < enc24.workspace_bytes <= cap_bytes
+
+    # (b) Concurrent multi-bin FFD [600, 500, 500] alongside B=16 S=40 (and unsorted oversized [200, 500])
+    monkeypatch.setenv(eq.EG2_AMX_ENV, "auto")
+    with eq.Eg2CpuQueryEncoder.from_synthetic(num_layers=24, backend="auto", n_threads=8, seed=913) as enc24:
+        seqs_ffd = [
+            rng.standard_normal((600, 512), dtype=np.float32),
+            rng.standard_normal((500, 512), dtype=np.float32),
+            rng.standard_normal((500, 512), dtype=np.float32),
+        ]
+        seqs_b16_s40 = [rng.standard_normal((40, 512), dtype=np.float32) for _ in range(16)]
+        seqs_over = [
+            rng.standard_normal((200, 512), dtype=np.float32),
+            rng.standard_normal((500, 512), dtype=np.float32),
+        ]
+
+        ref_ffd = _run_varlen(enc24, seqs_ffd, nt=8)
+        ref_b16 = _run_varlen(enc24, seqs_b16_s40, nt=8)
+        ref_over = _run_varlen(enc24, seqs_over, nt=8)
+        assert enc24.peak_workspace_bytes <= cap_bytes
+
+        concurrent_batches: list[tuple[str, list[np.ndarray], np.ndarray]] = [
+            ("ffd_600_500_500", seqs_ffd, ref_ffd),
+            ("b16_s40", seqs_b16_s40, ref_b16),
+            ("over_200_500", seqs_over, ref_over),
+            ("b16_s40_peer", seqs_b16_s40, ref_b16),
+        ]
+
+        for _round in range(3):
+            bar_b = threading.Barrier(len(concurrent_batches))
+
+            def _run_b(idx: int) -> tuple[int, np.ndarray]:
+                _, seqs, _ = concurrent_batches[idx]
+                bar_b.wait(timeout=30.0)
+                return idx, _run_varlen(enc24, seqs, nt=8)
+
+            with ThreadPoolExecutor(max_workers=len(concurrent_batches)) as ex:
+                res_b = list(ex.map(_run_b, range(len(concurrent_batches))))
+
+            for idx, got in res_b:
+                label, _, ref = concurrent_batches[idx]
+                max_abs = float(np.max(np.abs(got - ref)))
+                min_cos = _min_cos64(got, ref)
+                assert max_abs <= 2e-5, f"{label}: max_abs={max_abs:.3e}"
+                assert min_cos >= 0.999999, f"{label}: min_cos={min_cos:.9f}"
+
+        assert 0 < enc24.peak_workspace_bytes <= cap_bytes, (
+            f"Multi-bin FFD concurrency breached 256 MiB: {enc24.peak_workspace_bytes / (1024*1024):.2f} MiB"
+        )
+        assert 0 < enc24.workspace_bytes <= cap_bytes
+
+
+def test_non_apple_accelerate_disabled_fallback_compile_and_parity(tmp_path: Path) -> None:
+    """Verify -DEG2_DISABLE_ACCELERATE=1 compiles cleanly with -Wall -Wextra -Werror and runs SeqPar cleanly."""
+    cxx = ck._find_cxx_compiler()
+    assert cxx is not None
+    sys_name = platform.system()
+    host_mach = platform.machine().lower()
+
+    if sys_name == "Darwin" or host_mach in ("arm64", "aarch64"):
+        # 1) Non-Apple fallback compile check: -DEG2_DISABLE_ACCELERATE=1 + -Werror (zero Accelerate link!)
+        p_noacc, lib_noacc = eq.build_arm64_eg2_shared_lib(
+            cache_dir=tmp_path / "noacc_cache",
+            cxx=cxx,
+            system=sys_name,
+            arch="arm64" if sys_name == "Darwin" else host_mach,
+            extra_flags=["-DEG2_DISABLE_ACCELERATE=1", "-Werror"],
+            load=(host_mach in ("arm64", "aarch64")),
+        )
+        assert p_noacc.is_file()
+        if sys_name == "Darwin" and shutil.which("otool"):
+            ot = subprocess.run(["otool", "-L", str(p_noacc)], check=True, capture_output=True, text=True).stdout
+            assert "Accelerate.framework" not in ot, f"Accelerate linked despite EG2_DISABLE_ACCELERATE=1:\n{ot}"
+
+        if lib_noacc is not None:
+            assert int(lib_noacc.eg2_cpu_amx_compiled()) == 0
+            assert int(lib_noacc.eg2_cpu_acc_dequant_buf_bytes()) == 0
+
+            # Smoke-test forward_hidden_batch on the non-Accelerate library (must match B=1 bit-for-bit!)
+            cfg = eq.make_eg2_config(
+                2,
+                hidden_size=64,
+                intermediate_size=128,
+                num_q_heads=4,
+                embed_dim=64,
+                swa_head_dim=32,
+                full_head_dim=64,
+                swa_kv_heads=2,
+                full_kv_heads=1,
+            )
+            sd = _make_well_conditioned_synthetic_sd(cfg, seed=999)
+            rng = np.random.default_rng(1000)
+            L, H, E = cfg.num_layers, cfg.hidden_size, cfg.embed_dim
+            is_swa = np.asarray([1 if lc.is_swa else 0 for lc in cfg.layers], dtype=np.int32)
+            hds = np.asarray([lc.head_dim for lc in cfg.layers], dtype=np.int32)
+            nkvs = np.asarray([lc.n_kv_heads for lc in cfg.layers], dtype=np.int32)
+            sws = np.asarray([lc.sliding_window for lc in cfg.layers], dtype=np.int32)
+            thetas = np.asarray([lc.rope_theta for lc in cfg.layers], dtype=np.float32)
+            scalars = np.asarray([float(sd[f"l{li}_scalar"].reshape(-1)[0]) for li in range(L)], dtype=np.float32)
+            handle = int(
+                lib_noacc.eg2_cpu_model_create(
+                    L, H, cfg.intermediate_size, cfg.num_q_heads, E, float(cfg.rms_norm_eps), b"auto",
+                    is_swa.ctypes.data, hds.ctypes.data, nkvs.ctypes.data,
+                    sws.ctypes.data, thetas.ctypes.data, scalars.ctypes.data,
+                )
+            )
+            assert handle
+            try:
+                assert lib_noacc.eg2_cpu_model_set_global(
+                    handle,
+                    sd["ple_proj"].ctypes.data,
+                    sd["ple_norm"].ctypes.data,
+                    sd["final_norm"].ctypes.data,
+                    sd["emb_proj"].ctypes.data,
+                ) == 0
+                for li in range(L):
+                    q = f"l{li}_"
+                    assert lib_noacc.eg2_cpu_model_set_layer(
+                        handle, li,
+                        sd[q + "in_ln"].ctypes.data, sd[q + "qkv"].ctypes.data, sd[q + "qn"].ctypes.data,
+                        sd[q + "kn"].ctypes.data, sd[q + "o"].ctypes.data, sd[q + "pa_ln"].ctypes.data,
+                        sd[q + "pff_ln"].ctypes.data, sd[q + "gu"].ctypes.data, sd[q + "dn"].ctypes.data,
+                        sd[q + "poff_ln"].ctypes.data, sd[q + "pg"].ctypes.data, sd[q + "pp"].ctypes.data,
+                        sd[q + "pple_ln"].ctypes.data,
+                    ) == 0
+                h_batch = rng.standard_normal((16, 32, H), dtype=np.float32)
+                lens = np.full((16,), 32, dtype=np.int32)
+                out_batch = np.empty((16, E), dtype=np.float32)
+                assert lib_noacc.eg2_cpu_model_forward_hidden_batch(
+                    handle, h_batch.ctypes.data, lens.ctypes.data, 16, E, 4, out_batch.ctypes.data
+                ) == 0
+                out_solo = np.empty((E,), dtype=np.float32)
+                assert lib_noacc.eg2_cpu_model_forward_hidden(
+                    handle, h_batch[0].ctypes.data, 32, E, 1, out_solo.ctypes.data
+                ) == 0
+                assert float(np.max(np.abs(out_batch[0] - out_solo))) == 0.0
+            finally:
+                lib_noacc.eg2_cpu_model_destroy(handle)
+
+        # 2) Darwin Accelerate build check with -Wall -Wextra -Werror
+        if sys_name == "Darwin":
+            p_acc, lib_acc = eq.build_arm64_eg2_shared_lib(
+                cache_dir=tmp_path / "acc_cache",
+                cxx=cxx,
+                system="Darwin",
+                arch="arm64",
+                extra_flags=["-Werror"],
+                load=(host_mach in ("arm64", "aarch64")),
+            )
+            assert p_acc.is_file()
+            if lib_acc is not None:
+                assert int(lib_acc.eg2_cpu_amx_compiled()) == 1
+                assert int(lib_acc.eg2_cpu_acc_dequant_buf_bytes()) == 8 * 1024 * 1024
+
 
 
