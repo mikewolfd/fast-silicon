@@ -40,6 +40,7 @@ from fast_shared.kv_sketch import (
     sparse_gather_sdpa_4d_quant_ht_metal,
     zero_copy_gather_disabled,
 )
+from fast_shared.moe_router_metal import moe_gate_logits_fp32
 
 from ._mpp_linear import install_qwen_mpp_linears
 from .gdn_kernels import (
@@ -1747,19 +1748,33 @@ class SparseMoeBlock(nn.Module):
         enable_fusion: bool = True,
         quantize_bf16_bits: int | None = None,
         quantize_group_size: int = 64,
+        fp32_router: bool = True,
     ) -> None:
         super().__init__()
         self.num_experts = int(cfg.num_experts)
         self.top_k = int(cfg.num_experts_per_tok)
         self.hidden_size = int(cfg.hidden_size)
         self.moe_inter = int(cfg.moe_intermediate_size)
+        self.fp32_router = bool(fp32_router)
 
-        # Router gates ALWAYS remain unquantized BF16 (never Q4) per CoreAI & Splash router invariants
-        self.gate = nn.Linear(self.hidden_size, self.num_experts, bias=False)
-        self.gate.weight = weights[f"{prefix}.gate.weight"].astype(mx.bfloat16)
-
-        self.shared_expert_gate = nn.Linear(self.hidden_size, 1, bias=False)
-        self.shared_expert_gate.weight = weights[f"{prefix}.shared_expert_gate.weight"].astype(mx.bfloat16)
+        # Router gates stay unquantized BF16 (never runtime-quantized) per CoreAI & Splash invariants,
+        # while still loading pre-quantized `.scales` checkpoints cleanly into `nn.QuantizedLinear`.
+        self.gate = build_linear_from_weights(
+            weights,
+            f"{prefix}.gate",
+            self.hidden_size,
+            self.num_experts,
+            has_bias=True,
+            quantize_bf16_bits=None,
+        )
+        self.shared_expert_gate = build_linear_from_weights(
+            weights,
+            f"{prefix}.shared_expert_gate",
+            self.hidden_size,
+            1,
+            has_bias=True,
+            quantize_bf16_bits=None,
+        )
 
         self.shared_expert = SwiGLUMLP(
             self.hidden_size,
@@ -1880,12 +1895,39 @@ class SparseMoeBlock(nn.Module):
         )
         return d_d[inv_i].reshape(n_tok, self.top_k, self.hidden_size)
 
+    def _project_router_logits(self, proj: nn.Module, x_2d: mx.array) -> mx.array:
+        if self.fp32_router:
+            if type(proj) is nn.Linear:
+                return moe_gate_logits_fp32(
+                    x_2d,
+                    proj.weight,
+                    bias=getattr(proj, "bias", None),
+                )
+            if type(proj) is nn.QuantizedLinear:
+                w_deq = mx.dequantize(
+                    proj.weight,
+                    proj.scales,
+                    getattr(proj, "biases", None),
+                    group_size=proj.group_size,
+                    bits=proj.bits,
+                    mode=proj.mode,
+                    dtype=mx.float32,
+                )
+                return moe_gate_logits_fp32(
+                    x_2d,
+                    w_deq,
+                    bias=getattr(proj, "bias", None),
+                )
+        return proj(x_2d).astype(mx.float32)
+
     def __call__(self, x: mx.array) -> mx.array:
         orig_shape = x.shape
         n_tok = int(math.prod(orig_shape[:-1]))
+        if n_tok == 0:
+            return mx.zeros(orig_shape, dtype=x.dtype)
         x_2d = x.reshape(n_tok, self.hidden_size)
 
-        router_logits = self.gate(x_2d).astype(mx.float32)
+        router_logits = self._project_router_logits(self.gate, x_2d)
         neg_idx = mx.argpartition(-router_logits, kth=self.top_k - 1, axis=-1)[:, : self.top_k]
         top_logits = mx.take_along_axis(router_logits, neg_idx, axis=-1)
         scores_f32 = mx.softmax(top_logits, axis=-1, precise=True)
@@ -1893,7 +1935,7 @@ class SparseMoeBlock(nn.Module):
         expert_y = self._run_experts(x_2d, neg_idx.astype(mx.uint32))
         routed = mx.sum(expert_y.astype(mx.float32) * scores_f32[:, :, None], axis=1).astype(x.dtype)
 
-        sh_gate = mx.sigmoid(self.shared_expert_gate(x_2d).astype(mx.float32)).astype(x.dtype)
+        sh_gate = mx.sigmoid(self._project_router_logits(self.shared_expert_gate, x_2d)).astype(x.dtype)
         shared = sh_gate * self.shared_expert(x_2d)
         return (routed + shared).reshape(orig_shape)
 
@@ -2333,11 +2375,13 @@ class Qwen3DecoderBlock(nn.Module):
         enable_fusion: bool = True,
         quantize_bf16_bits: int | None = None,
         quantize_group_size: int = 64,
+        fp32_router: bool = True,
     ) -> None:
         super().__init__()
         px = layer_prefix or f"model.layers.{layer_idx}"
         self.layer_type = "full_attention" if force_full_attention else cfg.layer_types[layer_idx]
         self.is_linear = self.layer_type == "linear_attention"
+        self.fp32_router = bool(fp32_router)
 
         self.input_layernorm = nn.RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
         iw = weights[f"{px}.input_layernorm.weight"].astype(mx.float32)
@@ -2378,6 +2422,7 @@ class Qwen3DecoderBlock(nn.Module):
                 enable_fusion=enable_fusion,
                 quantize_bf16_bits=quantize_bf16_bits,
                 quantize_group_size=quantize_group_size,
+                fp32_router=fp32_router,
             )
         else:
             self.mlp = SwiGLUMLP(
@@ -2636,12 +2681,14 @@ class FastQwen3Model(nn.Module):
         enable_mpp_linear: bool | None = None,
         mpp_w8a8: bool | None = None,
         apple10_nax: bool | None = None,
+        fp32_router: bool = True,
     ) -> None:
         super().__init__()
         self.cfg = cfg
         self.model_dir = model_dir
         self.norm_add_one = bool(norm_add_one)
         self.enable_fusion = bool(enable_fusion)
+        self.fp32_router = bool(fp32_router)
         self.vocab_remap = vocab_remap
         self.use_apple10_force_fused = detect_apple10_d256_force_fused()
 
@@ -2682,6 +2729,7 @@ class FastQwen3Model(nn.Module):
                 enable_fusion=enable_fusion,
                 quantize_bf16_bits=quantize_bf16_bits,
                 quantize_group_size=quantize_group_size,
+                fp32_router=fp32_router,
             )
             for i in range(cfg.num_hidden_layers)
         ]
@@ -3244,6 +3292,7 @@ class FastQwen3Model(nn.Module):
         use_cold_lm_head: bool = True,
         l5_dir: str | Path | None = None,
         l5_backend: str = "auto",
+        fp32_router: bool = True,
     ) -> tuple[FastQwen3Model, dict[str, mx.array]]:
         """Stream-load Qwen3.5/3.6 shards skipping `vision_tower`/`visual` (and optional `l5_dir`) shards."""
         if l5_backend not in ("auto", "nax", "simdgroup"):
@@ -3267,6 +3316,7 @@ class FastQwen3Model(nn.Module):
                 mpp_w8a8=mpp_w8a8,
                 apple10_nax=apple10_nax,
                 use_cold_lm_head=use_cold_lm_head,
+                fp32_router=fp32_router,
             )
         mdir = Path(model_dir).expanduser().resolve()
         raw_cfg = json.loads((mdir / "config.json").read_text(encoding="utf-8"))
@@ -3385,6 +3435,7 @@ class FastQwen3Model(nn.Module):
                 enable_mpp_linear=enable_mpp_linear,
                 mpp_w8a8=mpp_w8a8,
                 apple10_nax=apple10_nax,
+                fp32_router=fp32_router,
             )
         except BaseException:
             if cold_lm_head is not None:
