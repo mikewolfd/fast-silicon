@@ -407,3 +407,78 @@ def test_train_lora_decontamination_guard_and_cli_flags_cpu(tmp_path: Path) -> N
             benchmark_cache_dir=empty_cache_dir,
             decode_fn=decode_fn,
         )
+
+
+def test_gemma4_router_hoisted_fp32_no_weight_copy_and_singleton_invariance_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`fs-n9uj`: `Gemma4Router` drops redundant `proj_w_f32_t` (-41.25 MiB on 26B-A4B) and is 0.0 ULP batch/singleton-invariant."""
+    import mlx.core as mx
+    import mlx.nn as nn
+    from fast_gemma4.model import Gemma4Router
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        rng = np.random.default_rng(19)
+        h_dim, n_exp, top_k = 64, 16, 4
+        proj = nn.Linear(h_dim, n_exp, bias=True)
+        proj.weight = mx.array(rng.normal(0.0, 0.1, size=(n_exp, h_dim)).astype(np.float32), dtype=mx.bfloat16)
+        proj.bias = mx.array(rng.normal(0.0, 0.05, size=(n_exp,)).astype(np.float32), dtype=mx.bfloat16)
+        scale = mx.ones((h_dim,), dtype=mx.bfloat16)
+        per_exp = mx.array(rng.uniform(0.5, 1.5, size=(n_exp,)).astype(np.float32), dtype=mx.bfloat16)
+
+        router = Gemma4Router(
+            proj,
+            scale,
+            per_exp,
+            hidden_size=h_dim,
+            top_k=top_k,
+            eps=1e-6,
+            dtype=mx.bfloat16,
+        )
+        # No redundant FP32 weight copy retained
+        assert getattr(router, "proj_w_f32_t", None) is None
+
+        x_3d = mx.array(rng.normal(0.0, 0.5, size=(1, 8, h_dim)).astype(np.float32), dtype=mx.bfloat16)
+        b1_idx, b1_w = [], []
+        for i in range(8):
+            idx_i, w_i = router(x_3d[:, i : i + 1, :], singleton=True)
+            mx.eval(idx_i, w_i)
+            b1_idx.append(np.asarray(idx_i[0, 0]))
+            b1_w.append(np.asarray(w_i[0, 0]))
+        ref_idx = np.stack(b1_idx, axis=0)
+        ref_w = np.stack(b1_w, axis=0)
+
+        for singleton in (False, True):
+            idx_b, w_b = router(x_3d, singleton=singleton)
+            mx.eval(idx_b, w_b)
+            assert np.array_equal(np.asarray(idx_b[0]), ref_idx)
+            assert np.array_equal(np.asarray(w_b[0]).view(np.uint32), ref_w.view(np.uint32))
+
+        # QuantizedLinear fallback stays singleton=True safe
+        monkeypatch.setenv("FAST_SILICON_ALLOW_QUANTIZED_ROUTER", "1")
+        wq, sc, bi = mx.quantize(proj.weight, group_size=64, bits=8, mode="affine")
+        q_proj = nn.QuantizedLinear(h_dim, n_exp, bias=False, group_size=64, bits=8, mode="affine")
+        q_proj.weight, q_proj.scales, q_proj.biases = wq, sc, bi
+        q_router = Gemma4Router(
+            q_proj,
+            scale,
+            per_exp,
+            hidden_size=h_dim,
+            top_k=top_k,
+            eps=1e-6,
+            dtype=mx.bfloat16,
+        )
+        q_b1_idx, q_b1_w = [], []
+        for i in range(8):
+            qi, qw = q_router(x_3d[:, i : i + 1, :], singleton=True)
+            mx.eval(qi, qw)
+            q_b1_idx.append(np.asarray(qi[0, 0]))
+            q_b1_w.append(np.asarray(qw[0, 0]))
+        q_idx_s, q_w_s = q_router(x_3d, singleton=True)
+        mx.eval(q_idx_s, q_w_s)
+        assert np.array_equal(np.asarray(q_idx_s[0]), np.stack(q_b1_idx, axis=0))
+        assert np.array_equal(np.asarray(q_w_s[0]).view(np.uint32), np.stack(q_b1_w, axis=0).view(np.uint32))
+    finally:
+        mx.set_default_device(prev_dev)

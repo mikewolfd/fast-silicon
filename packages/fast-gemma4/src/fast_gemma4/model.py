@@ -54,6 +54,7 @@ from .packager import (
 )
 from .paths import Gemma4Paths, resolve_paths
 from .tokenizer import DEFAULT_KEPT_VOCAB_SIZE, FULL_VOCAB_SIZE, VocabRemapper
+from fast_shared.moe_router_metal import moe_gate_logits_fp32
 
 try:
     from fast_shared.moe_qmv_metal import (
@@ -756,10 +757,7 @@ class Gemma4Router:
         self.scaled_norm_w = self.scaled_norm_w_f32.astype(dtype)
         self.top_k = int(top_k)
         self.eps = float(eps)
-        self.proj_w_f32_t: mx.array | None = None
-        if isinstance(proj, nn.Linear):
-            self.proj_w_f32_t = mx.contiguous(proj.weight.astype(mx.float32).T)  # guard: allow-fp32
-        elif isinstance(proj, nn.QuantizedLinear):
+        if isinstance(proj, nn.QuantizedLinear):
             if os.environ.get("FAST_SILICON_ALLOW_QUANTIZED_ROUTER", "0") != "1":
                 msg = (
                     f"Quantized Gemma4Router.proj detected ({proj.bits}-bit); "
@@ -777,14 +775,17 @@ class Gemma4Router:
         x_f32 = x.astype(mx.float32)
         x_norm = mx.fast.rms_norm(x_f32, self.scaled_norm_w_f32, self.eps)
         if isinstance(self.proj, nn.Linear):
-            w_f32_t = self.proj_w_f32_t
-            if w_f32_t is None:
-                w_f32_t = self.proj.weight.astype(mx.float32).T
-            scores = mx.matmul(x_norm, w_f32_t)
-            if "bias" in self.proj and self.proj.bias is not None:
-                scores = scores + self.proj.bias.astype(mx.float32)
+            bias = self.proj.bias if ("bias" in self.proj and self.proj.bias is not None) else None
+            scores = moe_gate_logits_fp32(x_norm, self.proj.weight, bias=bias)
         elif isinstance(self.proj, nn.QuantizedLinear):
-            scores = self.proj(x_norm).astype(mx.float32)
+            if singleton and x_norm.size > x_norm.shape[-1]:
+                flat = x_norm.reshape(-1, x_norm.shape[-1])
+                scores = mx.concatenate(
+                    [self.proj(flat[j : j + 1]).astype(mx.float32) for j in range(int(flat.shape[0]))],
+                    axis=0,
+                ).reshape(*x_norm.shape[:-1], -1)
+            else:
+                scores = self.proj(x_norm).astype(mx.float32)
         else:
             scores = (_singleton_verify_linear(self.proj, x_norm) if singleton else self.proj(x_norm)).astype(mx.float32)
         top_k_idx = mx.argpartition(scores, kth=-self.top_k, axis=-1)[..., -self.top_k :]

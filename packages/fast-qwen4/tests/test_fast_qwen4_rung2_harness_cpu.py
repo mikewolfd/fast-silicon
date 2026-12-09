@@ -863,9 +863,9 @@ def test_fs_xnf5_pack_dequantizes_shared_expert_gate_and_guards_quantized_router
     assert mlp._sg_w_bf16.dtype == mx.bfloat16
     assert mlp._sg_w_bf16.shape == (1, 64)
     assert mlp._fast_sg_weight() is mlp._sg_w_bf16
-    assert mlp._gate_w_fp32_t is not None
-    assert mlp._gate_w_fp32_t.dtype == mx.float32
-    assert mlp._gate_w_fp32_t.shape == (64, 8)
+    # `fs-n9uj`: dead 80.0 MiB (+2 MiB MTP) `_gate_w_fp32_t` pre-cache removed;
+    # FP32 router logits read BF16 `self.gate.weight` directly via `fast_shared.moe_router_metal`.
+    assert getattr(mlp, "_gate_w_fp32_t", None) is None
     param_keys = {k for k, _ in tree_flatten(mlp.parameters())}
     assert "_gate_w_fp32_t" not in param_keys
     assert "_sg_w_bf16" not in param_keys

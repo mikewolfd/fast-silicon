@@ -185,6 +185,39 @@ for (uint i = tid; i < {H}u; i += 128u) {{
 }}
 """,
         },
+        "rmsnorm_bf16_to_bf16_f32": {
+            "input_names": ["X", "W", "Params"],
+            "output_names": ["OutBF16", "OutF32"],
+            "header": hdr,
+            "source": f"""
+uint row = threadgroup_position_in_grid.x;
+uint tid = thread_index_in_threadgroup;
+uint sg  = simdgroup_index_in_threadgroup;
+uint lane = thread_index_in_simdgroup;
+
+size_t base = (size_t)row * {H}u;
+float ss = 0.0f;
+{{
+#pragma clang fp reassociate(off)
+for (uint i = tid; i < {H}u; i += 128u) {{
+  float v = float(X[base + i]);
+  ss += v * v;
+}}
+}}
+float ws = simd_sum(ss);
+threadgroup float tg_s[4];
+if (lane == 0u) tg_s[sg] = ws;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float tot = tg_s[0] + tg_s[1] + tg_s[2] + tg_s[3];
+float inv = rsqrt(tot * (1.0f / {float(H):.1f}f) + float(Params[0]));
+
+for (uint i = tid; i < {H}u; i += 128u) {{
+  float val = float(X[base + i]) * inv * float(W[i]);
+  OutBF16[base + i] = bfloat16_t(val);
+  OutF32[base + i] = val;
+}}
+""",
+        },
         "yarn_rope_split_b": {
             "input_names": ["QKV", "Pos", "Freqs", "MScale"],
             "output_names": ["Q", "K", "V"],
