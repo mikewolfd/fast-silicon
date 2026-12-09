@@ -728,9 +728,11 @@ def test_batched_seqpar_exact_zero_diff_uniform_and_mixed_all_backends(monkeypat
             assert rc_bad == -1
 
 
-def test_batched_workspace_reuse_bounded_memory_and_concurrent_callers() -> None:
+def test_batched_workspace_reuse_bounded_memory_and_concurrent_callers(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify workspace reuse across calls, non-retention of >512 giant scratch, and concurrent thread safety."""
     from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv(eq.EG2_AMX_ENV, "off")
 
     cfg = eq.make_eg2_config(
         2,
@@ -1047,11 +1049,13 @@ def test_accfull_amx_parity_routing_and_chunk_boundaries(monkeypatch: pytest.Mon
 
         _check_auto_matches("route_B16_S32_M512", [rng.standard_normal((32, 128), dtype=np.float32) for _ in range(16)], nt=8, expect_amx=True)
         _check_auto_matches("route_B8_S32_nt8_accfull", [rng.standard_normal((32, 128), dtype=np.float32) for _ in range(8)], nt=8, expect_amx=True)
+        _check_auto_matches("route_B32_S8_M256_nt8_accfull", [rng.standard_normal((8, 128), dtype=np.float32) for _ in range(32)], nt=8, expect_amx=True)
         _check_auto_matches("route_B4_S32_nt8", [rng.standard_normal((32, 128), dtype=np.float32) for _ in range(4)], nt=8, expect_amx=True)
         _check_auto_matches("route_B4_S32_nt4_seqpar", [rng.standard_normal((32, 128), dtype=np.float32) for _ in range(4)], nt=4, expect_amx=False)
         _check_auto_matches("route_B1_S64_nt8_accfull", [rng.standard_normal((64, 128), dtype=np.float32)], nt=8, expect_amx=True)
         _check_auto_matches("route_B1_S64_nt4_accfull", [rng.standard_normal((64, 128), dtype=np.float32)], nt=4, expect_amx=True)
         _check_auto_matches("route_B1_S64_nt1_accfull", [rng.standard_normal((64, 128), dtype=np.float32)], nt=1, expect_amx=True)
+        _check_auto_matches("route_B1_S63_nt8_neon", [rng.standard_normal((63, 128), dtype=np.float32)], nt=8, expect_amx=False)
         _check_auto_matches("route_B1_S128_nt4", [rng.standard_normal((128, 128), dtype=np.float32)], nt=4, expect_amx=True)
         _check_auto_matches(
             "route_ragged_maxsl64_nt8_accfull",
@@ -1136,7 +1140,7 @@ def test_accfull_and_seqpar_concurrent_256mib_cap(monkeypatch: pytest.MonkeyPatc
 def test_accfull_seqpar_recycling_and_multibin_ffd_256mib_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     """Regression tests for both P1 concurrent <= 256 MiB cap repros:
     (a) Cross-mode AccFull <-> SeqPar workspace recycling (8x S=64 AccFull -> B=11 S=128 SeqPar,
-        plus pure-auto SeqPar -> AccFull recycling near 256 MiB), and
+        pure-auto SeqPar -> AccFull, and large-cap S=255/511 SeqPar -> AccFull near 256 MiB), and
     (b) Concurrent multi-bin FFD [600, 500, 500] alongside B=16 S=40 (and unsorted oversized [200, 500]).
     """
     from concurrent.futures import ThreadPoolExecutor
@@ -1234,6 +1238,50 @@ def test_accfull_seqpar_recycling_and_multibin_ffd_256mib_cap(monkeypatch: pytes
 
         assert 0 < enc24.peak_workspace_bytes <= cap_bytes, (
             f"Pure-auto SeqPar->AccFull recycling breached 256 MiB: {enc24.peak_workspace_bytes / (1024*1024):.2f} MiB"
+        )
+        assert 0 < enc24.workspace_bytes <= cap_bytes
+
+    # (a3) Explicit large-cap SeqPar (S=255/511, AMX=off) -> auto AccFull recycling near 256 MiB boundary
+    with eq.Eg2CpuQueryEncoder.from_synthetic(num_layers=24, backend="auto", n_threads=8, seed=914) as enc24:
+        h_sp_2x255 = rng.standard_normal((2, 255, 512), dtype=np.float32)
+        h_sp_1x511 = rng.standard_normal((511, 512), dtype=np.float32)
+        monkeypatch.setenv(eq.EG2_AMX_ENV, "off")
+        _ = enc24.encode_hidden(h_sp_2x255, n_threads=2)
+        _ = enc24.encode_hidden(h_sp_1x511, n_threads=1)
+        assert enc24.peak_workspace_bytes <= cap_bytes
+
+        monkeypatch.setenv(eq.EG2_AMX_ENV, "auto")
+        acc_jobs_a3: list[tuple[str, np.ndarray, int]] = [
+            ("auto_S1152", rng.standard_normal((1152, 512), dtype=np.float32), 8),
+            ("auto_B8_S32", rng.standard_normal((8, 32, 512), dtype=np.float32), 8),
+            ("auto_S64", rng.standard_normal((64, 512), dtype=np.float32), 8),
+            ("auto_B4_S48", rng.standard_normal((4, 48, 512), dtype=np.float32), 8),
+        ]
+        refs_a3 = [enc24.encode_hidden(arr, n_threads=nt) for _, arr, nt in acc_jobs_a3]
+        assert enc24.peak_workspace_bytes <= cap_bytes
+
+        for _round in range(2):
+            monkeypatch.setenv(eq.EG2_AMX_ENV, "off")
+            _ = enc24.encode_hidden(h_sp_2x255, n_threads=2)
+            _ = enc24.encode_hidden(h_sp_1x511, n_threads=1)
+            monkeypatch.setenv(eq.EG2_AMX_ENV, "auto")
+            bar_a3 = threading.Barrier(len(acc_jobs_a3))
+
+            def _run_a3(idx: int) -> tuple[int, np.ndarray]:
+                _, arr, nt = acc_jobs_a3[idx]
+                bar_a3.wait(timeout=30.0)
+                return idx, enc24.encode_hidden(arr, n_threads=nt)
+
+            with ThreadPoolExecutor(max_workers=len(acc_jobs_a3)) as ex:
+                res_a3 = list(ex.map(_run_a3, range(len(acc_jobs_a3))))
+            for idx, got in res_a3:
+                label = acc_jobs_a3[idx][0]
+                ref = refs_a3[idx]
+                assert float(np.max(np.abs(got - ref))) <= 2e-5, f"a3 {label}: max_abs mismatch"
+                assert _min_cos64(got, ref) >= 0.999999, f"a3 {label}: min_cos mismatch"
+
+        assert 0 < enc24.peak_workspace_bytes <= cap_bytes, (
+            f"Large-SeqPar->AccFull recycling breached 256 MiB: {enc24.peak_workspace_bytes / (1024*1024):.2f} MiB"
         )
         assert 0 < enc24.workspace_bytes <= cap_bytes
 
@@ -1495,7 +1543,7 @@ def test_amx_sdpa_swa_partial_block_masking_and_part_a_b_parity(monkeypatch: pyt
 
 def test_amx_sdpa_parity_s32_to_s2048_mixed_chunk_and_real_24l(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify exact AMX SDPA parity (min_cos >= 0.99999, max_abs <= 1e-4) across
-    S in {32, 64 (B>=2 / AMX=on), 128, 256, 512, 1024, 2048}, mixed <=32/>32 chunks,
+    S in {32, 64 (B=1 & B>=2 pure auto), 128, 256, 512, 1024, 2048}, mixed <=32/>32 chunks,
     and real 24L EmbeddingGemma-2 weights."""
     is_darwin_arm64 = platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64")
     if not is_darwin_arm64:
@@ -1780,6 +1828,7 @@ def test_amx_sdpa_wide_hd768_and_odd_grp3_and_single_head_parity(monkeypatch: py
                 max_abs_sp = float(np.max(np.abs(v_amx - v_sp)))
                 max_abs_t1 = float(np.max(np.abs(v_amx - v_amx_t1)))
 
+                assert max_abs_sp > 0.0, f"{label} B={B} S={S}: AccFull unexpectedly identical to SeqPar"
                 assert min_cos_port >= 0.999999, f"{label} B={B} S={S}: vs portable min_cos={min_cos_port:.9f}"
                 assert max_abs_port <= 1e-5, f"{label} B={B} S={S}: vs portable max_abs={max_abs_port:.3e}"
                 assert min_cos_sp >= 0.999999, f"{label} B={B} S={S}: vs SeqPar min_cos={min_cos_sp:.9f}"
