@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import secrets
 import socket
+import sqlite3
 import threading
 import time
 from typing import Any
@@ -102,6 +103,8 @@ def is_loopback_host(host: str) -> bool:
         ip = ipaddress.ip_address(cleaned)
     except ValueError:
         return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return bool(ip.ipv4_mapped.is_loopback)
     return bool(ip.is_loopback)
 
 
@@ -282,12 +285,11 @@ class CoordinatorConfig:
 
 
 class _JobLogState:
-    __slots__ = ("cond", "truncated", "waiters")
+    __slots__ = ("cond", "refs")
 
     def __init__(self) -> None:
         self.cond = threading.Condition(threading.Lock())
-        self.truncated: bool = False
-        self.waiters: int = 0
+        self.refs: int = 0
 
 
 class _LogHub:
@@ -306,13 +308,20 @@ class _LogHub:
         self._hub_lock = threading.Lock()
         self._states: dict[str, _JobLogState] = {}
 
-    def _get_state(self, job_id: str) -> _JobLogState:
+    def _acquire_state(self, job_id: str) -> _JobLogState:
         with self._hub_lock:
             state = self._states.get(job_id)
             if state is None:
                 state = _JobLogState()
                 self._states[job_id] = state
+            state.refs += 1
             return state
+
+    def _release_state(self, job_id: str, state: _JobLogState) -> None:
+        with self._hub_lock:
+            state.refs -= 1
+            if state.refs == 0 and self._states.get(job_id) is state:
+                del self._states[job_id]
 
     def _log_path(self, job_id: str) -> Path:
         return self._logs_dir / f"{job_id}.log"
@@ -341,42 +350,42 @@ class _LogHub:
 
     def append(self, job_id: str, chunk: bytes) -> dict[str, Any]:
         """Append bytes to ``logs/<job_id>.log`` with per-job cap and wake all readers."""
-        state = self._get_state(job_id)
+        state = self._acquire_state(job_id)
         path = self._log_path(job_id)
-        with state.cond:
-            cur_size = self._file_size(path)
-            if state.truncated or cur_size > self._max_job_log_bytes:
-                state.truncated = True
-                state.cond.notify_all()
-                return {"ok": True, "next_offset": cur_size, "truncated": True}
-
-            if cur_size == self._max_job_log_bytes:
-                if len(chunk) > 0:
-                    self._append_bytes(path, self._marker)
-                    state.truncated = True
-                    new_size = cur_size + len(self._marker)
+        try:
+            with state.cond:
+                cur_size = self._file_size(path)
+                if cur_size > self._max_job_log_bytes:
                     state.cond.notify_all()
-                    return {"ok": True, "next_offset": new_size, "truncated": True}
-                return {"ok": True, "next_offset": cur_size, "truncated": False}
+                    return {"ok": True, "next_offset": cur_size, "truncated": True}
 
-            remaining = self._max_job_log_bytes - cur_size
-            if len(chunk) <= remaining:
-                if chunk:
-                    self._append_bytes(path, chunk)
-                    new_size = cur_size + len(chunk)
-                else:
-                    new_size = cur_size
+                if cur_size == self._max_job_log_bytes:
+                    if len(chunk) > 0:
+                        self._append_bytes(path, self._marker)
+                        new_size = cur_size + len(self._marker)
+                        state.cond.notify_all()
+                        return {"ok": True, "next_offset": new_size, "truncated": True}
+                    return {"ok": True, "next_offset": cur_size, "truncated": False}
+
+                remaining = self._max_job_log_bytes - cur_size
+                if len(chunk) <= remaining:
+                    if chunk:
+                        self._append_bytes(path, chunk)
+                        new_size = cur_size + len(chunk)
+                    else:
+                        new_size = cur_size
+                    state.cond.notify_all()
+                    return {"ok": True, "next_offset": new_size, "truncated": False}
+
+                # Exceeds per-job cap for the first time: write UTF-8-clean prefix + single marker.
+                prefix = _trim_incomplete_utf8(chunk[:remaining], allow_empty=True)
+                payload = prefix + self._marker
+                self._append_bytes(path, payload)
+                new_size = cur_size + len(payload)
                 state.cond.notify_all()
-                return {"ok": True, "next_offset": new_size, "truncated": False}
-
-            # Exceeds per-job cap for the first time: write UTF-8-clean prefix + single marker.
-            prefix = _trim_incomplete_utf8(chunk[:remaining], allow_empty=True)
-            payload = prefix + self._marker
-            self._append_bytes(path, payload)
-            state.truncated = True
-            new_size = cur_size + len(payload)
-            state.cond.notify_all()
-            return {"ok": True, "next_offset": new_size, "truncated": True}
+                return {"ok": True, "next_offset": new_size, "truncated": True}
+        finally:
+            self._release_state(job_id, state)
 
     def read_chunk(
         self,
@@ -393,63 +402,138 @@ class _LogHub:
         clamped_limit = max(1, min(int(limit), MAX_LOG_READ_CLAMP))
         clamped_wait_ms = max(0, min(int(wait_ms), MAX_LOG_WAIT_MS))
 
-        state = self._get_state(job_id)
+        if shutdown_event.is_set():
+            return LogChunk(
+                offset=clamped_offset,
+                next_offset=clamped_offset,
+                data="",
+                eof=False,
+                truncated=False,
+            )
+
+        state = self._acquire_state(job_id)
         path = self._log_path(job_id)
         deadline = time.monotonic() + (clamped_wait_ms / 1000.0)
+        min_size = clamped_offset
 
-        with state.cond:
-            state.waiters += 1
-            try:
+        try:
+            with state.cond:
                 while True:
+                    if shutdown_event.is_set():
+                        return LogChunk(
+                            offset=clamped_offset,
+                            next_offset=clamped_offset,
+                            data="",
+                            eof=False,
+                            truncated=False,
+                        )
+
                     # Check terminal BEFORE stat/read so final bytes flushed before
                     # complete_job are never missed when computing eof.
                     terminal = is_terminal_fn()
+                    if shutdown_event.is_set():
+                        return LogChunk(
+                            offset=clamped_offset,
+                            next_offset=clamped_offset,
+                            data="",
+                            eof=False,
+                            truncated=False,
+                        )
+
                     file_size = self._file_size(path)
-                    if clamped_offset < file_size or terminal or shutdown_event.is_set():
-                        break
+                    is_truncated = file_size > self._max_job_log_bytes
+
+                    if file_size > min_size or (terminal and clamped_offset < file_size):
+                        try:
+                            with open(path, "rb") as fh:
+                                fh.seek(clamped_offset)
+                                raw = fh.read(clamped_limit)
+                        except FileNotFoundError:
+                            return LogChunk(
+                                offset=clamped_offset,
+                                next_offset=clamped_offset,
+                                data="",
+                                eof=terminal,
+                                truncated=False,
+                            )
+
+                        if not raw:
+                            if terminal:
+                                return LogChunk(
+                                    offset=clamped_offset,
+                                    next_offset=clamped_offset,
+                                    data="",
+                                    eof=True,
+                                    truncated=False,
+                                )
+                            remaining = deadline - time.monotonic()
+                            if not shutdown_event.is_set() and remaining > 0.0:
+                                min_size = file_size
+                                state.cond.wait(timeout=min(remaining, 0.25))
+                                continue
+                            return LogChunk(
+                                offset=clamped_offset,
+                                next_offset=clamped_offset,
+                                data="",
+                                eof=False,
+                                truncated=is_truncated,
+                            )
+
+                        more_may_follow = (clamped_offset + len(raw) < file_size) or (not terminal)
+                        if more_may_follow:
+                            allow_empty = (clamped_offset + len(raw) == file_size) and (not terminal)
+                            trimmed = _trim_incomplete_utf8(raw, allow_empty=allow_empty)
+                        else:
+                            trimmed = raw
+
+                        if trimmed or terminal:
+                            next_offset = clamped_offset + len(trimmed)
+                            text = trimmed.decode("utf-8", errors="replace")
+                            eof = terminal and (next_offset >= file_size)
+                            return LogChunk(
+                                offset=clamped_offset,
+                                next_offset=next_offset,
+                                data=text,
+                                eof=eof,
+                                truncated=is_truncated,
+                            )
+
+                        remaining = deadline - time.monotonic()
+                        if not shutdown_event.is_set() and remaining > 0.0:
+                            min_size = file_size
+                            state.cond.wait(timeout=min(remaining, 0.25))
+                            continue
+
+                        return LogChunk(
+                            offset=clamped_offset,
+                            next_offset=clamped_offset,
+                            data="",
+                            eof=False,
+                            truncated=is_truncated,
+                        )
+
+                    if terminal:
+                        return LogChunk(
+                            offset=clamped_offset,
+                            next_offset=clamped_offset,
+                            data="",
+                            eof=True,
+                            truncated=is_truncated,
+                        )
+
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.0:
-                        break
+                        return LogChunk(
+                            offset=clamped_offset,
+                            next_offset=clamped_offset,
+                            data="",
+                            eof=False,
+                            truncated=is_truncated,
+                        )
+
                     state.cond.wait(timeout=min(remaining, 0.25))
-
-                # Re-check in strict order: terminal first, then file size & read.
-                terminal = is_terminal_fn()
-                file_size = self._file_size(path)
-                is_truncated = state.truncated or (file_size > self._max_job_log_bytes)
-
-                if clamped_offset >= file_size:
-                    eof = terminal and (clamped_offset >= file_size)
-                    return LogChunk(
-                        offset=clamped_offset,
-                        next_offset=clamped_offset,
-                        data="",
-                        eof=eof,
-                        truncated=is_truncated,
-                    )
-
-                with open(path, "rb") as fh:
-                    fh.seek(clamped_offset)
-                    raw = fh.read(clamped_limit)
-
-                more_may_follow = (clamped_offset + len(raw) < file_size) or (not terminal)
-                if raw and more_may_follow:
-                    allow_empty = (clamped_offset + len(raw) == file_size) and (not terminal)
-                    trimmed = _trim_incomplete_utf8(raw, allow_empty=allow_empty)
-                else:
-                    trimmed = raw
-
-                next_offset = clamped_offset + len(trimmed)
-                text = trimmed.decode("utf-8", errors="replace")
-                eof = terminal and (next_offset >= file_size)
-                return LogChunk(
-                    offset=clamped_offset,
-                    next_offset=next_offset,
-                    data=text,
-                    eof=eof,
-                    truncated=is_truncated,
-                )
-            finally:
-                state.waiters -= 1
+        finally:
+            self._release_state(job_id, state)
 
     def notify_job(self, job_id: str) -> None:
         with self._hub_lock:
@@ -464,16 +548,6 @@ class _LogHub:
         for state in states:
             with state.cond:
                 state.cond.notify_all()
-
-    def prune_idle(self) -> None:
-        """Drop condition entries for deleted log files with zero active waiters."""
-        with self._hub_lock:
-            candidates = list(self._states.items())
-        for job_id, state in candidates:
-            if not self._log_path(job_id).exists():
-                with self._hub_lock:
-                    if state.waiters == 0 and self._states.get(job_id) is state:
-                        del self._states[job_id]
 
 
 class _FastWorkerHTTPServer(ThreadingHTTPServer):
@@ -577,8 +651,10 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         return True
 
     def _parse_content_length(self, *, required: bool) -> int | None:
-        raw = self.headers.get("Content-Length")
-        if raw is None:
+        all_values = self.headers.get_all("Content-Length") or []
+        if len(all_values) > 1:
+            raise ValidationError("Duplicate Content-Length headers are not allowed")
+        if not all_values:
             if required:
                 raise FastWorkerError(
                     "Content-Length header is required",
@@ -586,14 +662,10 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
                     error_code="length_required",
                 )
             return None
-        stripped = raw.strip()
-        try:
-            length = int(stripped, 10)
-        except ValueError as exc:
-            raise ValidationError("Invalid Content-Length header") from exc
-        if length < 0:
-            raise ValidationError("Content-Length must be non-negative")
-        return length
+        stripped = all_values[0].strip()
+        if not stripped or not stripped.isascii() or not stripped.isdigit():
+            raise ValidationError("Invalid Content-Length header")
+        return int(stripped, 10)
 
     def _read_exact_body(self, length: int) -> bytes:
         chunks: list[bytes] = []
@@ -704,13 +776,13 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
     def _drain_small_unread_body(self) -> None:
         if getattr(self, "_body_consumed", False):
             return
-        raw = self.headers.get("Content-Length")
-        if raw is None:
+        all_values = self.headers.get_all("Content-Length") or []
+        if len(all_values) != 1:
             return
-        try:
-            length = int(raw.strip(), 10)
-        except ValueError:
+        stripped = all_values[0].strip()
+        if not stripped or not stripped.isascii() or not stripped.isdigit():
             return
+        length = int(stripped, 10)
         if 0 < length <= _DRAIN_SMALL_BODY_LIMIT:
             try:
                 remaining = length
@@ -1282,10 +1354,16 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         wait_ms = _parse_query_int(query, "wait_ms", 0)
 
         def _is_terminal() -> bool:
+            if coord._shutdown_event.is_set():
+                return False
             try:
                 return coord.store.get_job(job_id).state in TERMINAL_JOB_STATES
             except NotFoundError:
                 return True
+            except (RuntimeError, sqlite3.ProgrammingError):
+                if coord._shutdown_event.is_set():
+                    return False
+                raise
 
         chunk = coord._log_hub.read_chunk(
             job_id,
@@ -1623,6 +1701,8 @@ class CoordinatorServer:
             # 3. Open SQLite WAL StateStore.
             store = StateStore(self._db_path)
             httpd: _FastWorkerHTTPServer | None = None
+            http_thread_started = False
+            maint_thread_started = False
             try:
                 # 4. Bind & listen strictly BEFORE writing daemon.json.
                 httpd = _FastWorkerHTTPServer(
@@ -1638,20 +1718,24 @@ class CoordinatorServer:
                 self._shutdown_event.clear()
 
                 # 5. Start HTTP serving thread and maintenance thread.
-                self._http_thread = threading.Thread(
+                http_thread = threading.Thread(
                     target=httpd.serve_forever,
                     kwargs={"poll_interval": 0.1},
                     name="fw-coord-http",
                     daemon=True,
                 )
-                self._http_thread.start()
+                self._http_thread = http_thread
+                http_thread.start()
+                http_thread_started = True
 
-                self._maint_thread = threading.Thread(
+                maint_thread = threading.Thread(
                     target=self._maintenance_loop,
                     name="fw-coord-maint",
                     daemon=True,
                 )
-                self._maint_thread.start()
+                self._maint_thread = maint_thread
+                maint_thread.start()
+                maint_thread_started = True
 
                 # 6. Post-bind only: atomically write 0o600 daemon.json.
                 if self._config.write_daemon_json:
@@ -1660,18 +1744,36 @@ class CoordinatorServer:
                 self._started = True
             except BaseException:
                 self._shutdown_event.set()
+                self._log_hub.notify_all()
                 if httpd is not None:
-                    try:
-                        httpd.shutdown()
-                    except Exception:
-                        pass
+                    if http_thread_started:
+                        try:
+                            httpd.shutdown()
+                        except Exception:
+                            pass
                     try:
                         httpd.server_close()
                     except Exception:
                         pass
+                if (
+                    http_thread_started
+                    and self._http_thread is not None
+                    and self._http_thread.is_alive()
+                ):
+                    self._http_thread.join(timeout=1.0)
+                if (
+                    maint_thread_started
+                    and self._maint_thread is not None
+                    and self._maint_thread.is_alive()
+                ):
+                    self._maint_thread.join(timeout=1.0)
+                self._unlink_daemon_json_if_owned()
+                self._wrote_daemon_json = False
+                self._http_thread = None
+                self._maint_thread = None
+                self._httpd = None
                 store.close()
                 self._store = None
-                self._httpd = None
                 raise
 
     def serve_forever(self) -> None:
@@ -1687,14 +1789,12 @@ class CoordinatorServer:
 
     def run_disk_gc(self, *, now: float | None = None) -> dict[str, Any]:
         """Run soldered-flash disk GC via ``StateStore.gc_completed_artifacts``."""
-        result = self.store.gc_completed_artifacts(
+        return self.store.gc_completed_artifacts(
             self._state_dir,
             max_total_mib=self._config.max_total_log_mib,
             retention_days=self._config.retention_days,
             now=now,
         )
-        self._log_hub.prune_idle()
-        return result
 
     def shutdown(self) -> None:
         """Stop HTTP server, wake all log pollers, unlink owned daemon.json, close store (<1s)."""
@@ -1739,6 +1839,8 @@ class CoordinatorServer:
             store.close()
             self._store = None
         self._httpd = None
+        self._http_thread = None
+        self._maint_thread = None
 
 
 __all__ = [

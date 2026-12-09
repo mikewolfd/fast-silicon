@@ -96,9 +96,12 @@ def _is_loopback_host(host: str) -> bool:
     if cleaned.lower() == "localhost":
         return True
     try:
-        return bool(ipaddress.ip_address(cleaned).is_loopback)
+        ip = ipaddress.ip_address(cleaned)
     except ValueError:
         return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return bool(ip.ipv4_mapped.is_loopback)
+    return bool(ip.is_loopback)
 
 
 class ClientConfigError(FastWorkerError):
@@ -272,7 +275,13 @@ def _validate_base_url(base_url: str) -> tuple[str, str]:
     if not isinstance(base_url, str) or not base_url.strip():
         raise ClientConfigError("base_url must be a non-empty HTTP/HTTPS URL")
     cleaned = base_url.strip().rstrip("/")
-    parsed = urlsplit(cleaned)
+    try:
+        parsed = urlsplit(cleaned)
+        _ = parsed.port
+    except ValueError as exc:
+        raise ClientConfigError(
+            f"Invalid coordinator URL {base_url!r}; expected http(s)://host[:port]"
+        ) from exc
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ClientConfigError(f"Invalid coordinator URL {base_url!r}; expected http(s)://host[:port]")
     return cleaned, parsed.hostname
@@ -344,7 +353,7 @@ class HttpCoordinatorClient:
             raw_err = b""
             try:
                 raw_err = exc.read()
-            except OSError:
+            except (OSError, http.client.HTTPException):
                 pass
             finally:
                 try:

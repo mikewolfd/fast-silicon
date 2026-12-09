@@ -6,6 +6,7 @@ Pure Python 3.12+ stdlib + pytest only (zero MLX, numpy, or fast_shared imports)
 from __future__ import annotations
 
 import hashlib
+import http.client
 import inspect
 import json
 import os
@@ -240,9 +241,23 @@ def test_http_client_matches_frozen_protocol_and_no_heavy_imports(tmp_path: Path
             f"Signature mismatch on {name}: {proto_sig} vs {impl_sig}"
         )
 
-    assert "mlx" not in sys.modules
-    assert "fast_shared" not in sys.modules
-    assert "numpy" not in sys.modules
+    env = dict(os.environ)
+    env["PYTHONPATH"] = _SRC_DIR
+    script = (
+        "import sys\n"
+        "import fast_worker.coordinator\n"
+        "import fast_worker.client\n"
+        "assert 'mlx' not in sys.modules, 'mlx unexpectedly loaded'\n"
+        "assert 'fast_shared' not in sys.modules, 'fast_shared unexpectedly loaded'\n"
+        "assert 'numpy' not in sys.modules, 'numpy unexpectedly loaded'\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -494,11 +509,35 @@ def test_explicit_url_never_autostarts_and_readonly_creates_zero_files(
 
 
 def test_fail_closed_non_loopback_and_bearer_auth(tmp_path: Path) -> None:
-    # is_loopback_host strict matrix.
-    for host in ("127.0.0.1", "127.0.1.5", "::1", "[::1]", "localhost", "LOCALHOST"):
+    # is_loopback_host strict matrix (including IPv4-mapped IPv6).
+    from fast_worker.client import _is_loopback_host as client_is_loopback_host
+
+    for host in (
+        "127.0.0.1",
+        "127.0.1.5",
+        "::1",
+        "[::1]",
+        "::ffff:127.0.0.1",
+        "[::ffff:127.0.0.1]",
+        "localhost",
+        "LOCALHOST",
+    ):
         assert is_loopback_host(host) is True
-    for host in ("0.0.0.0", "::", "[::]", "192.168.1.20", "100.64.0.5", "myhost.local", "", "  "):
+        assert client_is_loopback_host(host) is True
+    for host in (
+        "0.0.0.0",
+        "::",
+        "[::]",
+        "::ffff:10.0.0.1",
+        "[::ffff:10.0.0.1]",
+        "192.168.1.20",
+        "100.64.0.5",
+        "myhost.local",
+        "",
+        "  ",
+    ):
         assert is_loopback_host(host) is False
+        assert client_is_loopback_host(host) is False
 
     # Non-loopback without explicit token MUST fail closed with CoordinatorConfigError.
     for bad_host in ("0.0.0.0", "::", "192.0.2.5", "worker.local"):
@@ -1038,10 +1077,6 @@ def test_clean_shutdown_under_1s_wakes_blocked_log_pollers_and_guarded_unlink(
     srv2.shutdown()
     assert read_daemon_info(state_guarded) == foreign_info
 
-    assert "mlx" not in sys.modules
-    assert "fast_shared" not in sys.modules
-    assert "numpy" not in sys.modules
-
 
 # ---------------------------------------------------------------------------
 # Additional Coverage: CRUD Routes, Path Validation, Proxy Bypass, EADDRINUSE
@@ -1272,8 +1307,6 @@ def test_startup_errors_bind_failure_post_bind_daemon_json_and_411_413_json(
 
     # 411 Length Required on binary bundle upload without Content-Length, and 413 on >4 MiB JSON body.
     with _make_server(tmp_path / "limits") as srv:
-        import http.client
-
         conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5.0)
         try:
             conn.putrequest("POST", "/v1/bundles")
@@ -1302,4 +1335,386 @@ def test_startup_errors_bind_failure_post_bind_daemon_json_and_411_413_json(
         conn_client = connect_or_autostart(state_dir=tmp_path / "limits", auto_start=False)
         assert conn_client is not None
         assert conn_client.health()["authenticated"] is True
+
+
+# ---------------------------------------------------------------------------
+# Regression Tests for Review Findings (P1-1 through P2-5)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_1_log_hub_waits_without_busy_spin_on_incomplete_trailing_utf8(
+    tmp_path: Path,
+) -> None:
+    """Incomplete trailing UTF-8 at non-terminal EOF waits instead of hot-spinning."""
+    with _make_server(tmp_path) as srv:
+        client = HttpCoordinatorClient(srv.url, srv.token)
+        client.register_node("node-1", _gpu_caps())
+        job = client.submit_job(JobSpec(cmd=["echo", "utf8"], workload_class=WorkloadClass.CPU_COMPUTE))
+        claim = client.claim_job("node-1")
+        assert claim.job is not None
+        tok = claim.job.fencing_token
+
+        # Append ASCII prefix + first 2 bytes of 4-byte UTF-8 emoji U+1F600 (F0 9F 98 80).
+        client.append_job_logs(job.job_id, "node-1", tok, b"hello\xf0\x9f")
+
+        # First read advances cleanly to offset=5 without returning corrupt UTF-8.
+        ch1 = client.read_job_logs(job.job_id, offset=0, limit=65536, wait_ms=0)
+        assert ch1.data == "hello"
+        assert ch1.offset == 0
+        assert ch1.next_offset == 5
+        assert ch1.eof is False
+
+        # Reading at offset=5 with wait_ms=250 MUST actually wait (not zero-wait hot-spin!).
+        t0 = time.monotonic()
+        ch_wait = client.read_job_logs(job.job_id, offset=5, limit=65536, wait_ms=250)
+        elapsed_wait = time.monotonic() - t0
+        assert elapsed_wait >= 0.18, f"read_job_logs busy-spun in {elapsed_wait:.4f}s instead of waiting"
+        assert ch_wait.data == ""
+        assert ch_wait.offset == 5
+        assert ch_wait.next_offset == 5
+        assert ch_wait.eof is False
+
+        # Long-poll at offset=5 wakes immediately when remaining UTF-8 bytes arrive.
+        wake_box: dict[str, Any] = {}
+
+        def _waiter() -> None:
+            c = HttpCoordinatorClient(srv.url, srv.token)
+            wake_box["chunk"] = c.read_job_logs(job.job_id, offset=5, limit=65536, wait_ms=5000)
+            wake_box["done_at"] = time.monotonic()
+
+        t = threading.Thread(target=_waiter)
+        t.start()
+        time.sleep(0.05)
+        t_append = time.monotonic()
+        client.append_job_logs(job.job_id, "node-1", tok, b"\x98\x80")
+        t.join(timeout=3.0)
+        assert not t.is_alive()
+        assert (wake_box["done_at"] - t_append) < 0.25
+        assert wake_box["chunk"].data == "\U0001f600"
+        assert wake_box["chunk"].offset == 5
+        assert wake_box["chunk"].next_offset == 9
+        assert wake_box["chunk"].eof is False
+
+        # Trailing incomplete bytes flush cleanly with replacement char when job terminates.
+        client.append_job_logs(job.job_id, "node-1", tok, b"\xf0\x9f")
+        term_box: dict[str, Any] = {}
+
+        def _term_waiter() -> None:
+            c = HttpCoordinatorClient(srv.url, srv.token)
+            term_box["chunk"] = c.read_job_logs(job.job_id, offset=9, limit=65536, wait_ms=5000)
+
+        t_term = threading.Thread(target=_term_waiter)
+        t_term.start()
+        time.sleep(0.05)
+        client.complete_job(job.job_id, "node-1", tok, state=JobState.SUCCEEDED, exit_code=0)
+        t_term.join(timeout=3.0)
+        assert not t_term.is_alive()
+        assert term_box["chunk"].eof is True
+        assert term_box["chunk"].next_offset == 11
+        assert "\ufffd" in term_box["chunk"].data
+
+
+def test_p1_2_partial_startup_thread_failure_does_not_deadlock_and_releases_resources(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Injecting RuntimeError in Thread.start must fail fast (<1s) without deadlocking."""
+    real_start = threading.Thread.start
+
+    # Case 1: Fail on first Thread.start (fw-coord-http never starts; httpd.shutdown MUST NOT run).
+    chosen_port = _find_closed_loopback_port()
+    fail_first_dir = tmp_path / "fail_first"
+
+    def _fail_first_start(self: threading.Thread) -> None:
+        if self.name == "fw-coord-http":
+            raise RuntimeError("simulated thread start failure (http)")
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", _fail_first_start)
+    srv1 = _make_server(fail_first_dir, port=chosen_port)
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="simulated thread start failure"):
+        srv1.start()
+    elapsed1 = time.monotonic() - t0
+    assert elapsed1 < 1.0, f"start() deadlocked/stalled for {elapsed1:.3f}s on http thread failure"
+    assert srv1._httpd is None
+    assert srv1._http_thread is None
+    assert srv1._maint_thread is None
+    assert srv1._store is None
+    assert not (fail_first_dir / "daemon.json").exists()
+
+    # Verify the bound port was released cleanly.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind(("127.0.0.1", chosen_port))
+
+    # Case 2: Fail on second Thread.start (fw-coord-http started, fw-coord-maint fails).
+    chosen_port2 = _find_closed_loopback_port()
+    fail_second_dir = tmp_path / "fail_second"
+
+    def _fail_second_start(self: threading.Thread) -> None:
+        if self.name == "fw-coord-maint":
+            raise RuntimeError("simulated thread start failure (maint)")
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", _fail_second_start)
+    srv2 = _make_server(fail_second_dir, port=chosen_port2)
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="simulated thread start failure"):
+        srv2.start()
+    elapsed2 = time.monotonic() - t0
+    assert elapsed2 < 1.0, f"start() deadlocked/stalled for {elapsed2:.3f}s on maint thread failure"
+    assert srv2._httpd is None
+    assert srv2._http_thread is None
+    assert srv2._maint_thread is None
+    assert srv2._store is None
+    assert not (fail_second_dir / "daemon.json").exists()
+
+    # Verify port released and shutdown() is safe to call afterwards.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind(("127.0.0.1", chosen_port2))
+    srv2.shutdown()
+
+
+def test_p1_3_log_hub_refcount_cleanup_and_deleted_log_file_graceful(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_LogHub._states returns to empty after operations and handles GC-deleted logs cleanly."""
+    with _make_server(tmp_path) as srv:
+        client = HttpCoordinatorClient(srv.url, srv.token)
+        client.register_node("node-1", _gpu_caps())
+
+        job_ids: list[str] = []
+        for idx in range(5):
+            job = client.submit_job(
+                JobSpec(cmd=["echo", f"j{idx}"], workload_class=WorkloadClass.CPU_COMPUTE)
+            )
+            claim = client.claim_job("node-1")
+            assert claim.job is not None
+            tok = claim.job.fencing_token
+            client.append_job_logs(job.job_id, "node-1", tok, f"log-line-{idx}\n")
+            ch = client.read_job_logs(job.job_id, offset=0, limit=4096, wait_ms=0)
+            assert ch.data == f"log-line-{idx}\n"
+            client.complete_job(job.job_id, "node-1", tok, state=JobState.SUCCEEDED, exit_code=0)
+            job_ids.append(job.job_id)
+
+        # After all appends/reads complete, _states MUST be completely empty (O(active) memory).
+        assert len(srv._log_hub._states) == 0
+
+        # Active waiter occupies exactly 1 entry while waiting, then returns to 0 on exit.
+        live_job = client.submit_job(
+            JobSpec(cmd=["echo", "live"], workload_class=WorkloadClass.CPU_COMPUTE)
+        )
+        live_claim = client.claim_job("node-1")
+        assert live_claim.job is not None
+        live_tok = live_claim.job.fencing_token
+
+        def _poller() -> None:
+            c = HttpCoordinatorClient(srv.url, srv.token)
+            c.read_job_logs(live_job.job_id, offset=0, limit=4096, wait_ms=5000)
+
+        t = threading.Thread(target=_poller)
+        t.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and len(srv._log_hub._states) == 0:
+            time.sleep(0.01)
+        assert len(srv._log_hub._states) == 1
+        client.append_job_logs(live_job.job_id, "node-1", live_tok, "wake\n")
+        t.join(timeout=3.0)
+        assert not t.is_alive()
+        assert len(srv._log_hub._states) == 0
+
+        # Delete completed job's log file on disk and verify HTTP 200 empty LogChunk (no HTTP 500).
+        deleted_job_id = job_ids[0]
+        log_path = srv._logs_dir / f"{deleted_job_id}.log"
+        assert log_path.is_file()
+        log_path.unlink()
+
+        ch_deleted = client.read_job_logs(deleted_job_id, offset=0, limit=4096, wait_ms=0)
+        assert ch_deleted.data == ""
+        assert ch_deleted.offset == 0
+        assert ch_deleted.next_offset == 0
+        assert ch_deleted.eof is True
+        assert ch_deleted.truncated is False
+        assert len(srv._log_hub._states) == 0
+
+        # Simulate exact GC race: file disappears between _file_size() and open().
+        monkeypatch.setattr(srv._log_hub, "_file_size", staticmethod(lambda _p: 128))
+        ch_race = client.read_job_logs(deleted_job_id, offset=10, limit=4096, wait_ms=0)
+        assert ch_race.data == ""
+        assert ch_race.offset == 10
+        assert ch_race.next_offset == 10
+        assert ch_race.eof is True
+        assert ch_race.truncated is False
+        assert len(srv._log_hub._states) == 0
+
+
+def test_p2_4_shutdown_race_skips_is_terminal_after_shutdown_and_guards_closed_store(
+    tmp_path: Path,
+) -> None:
+    """Shutdown skips re-calling is_terminal_fn() and guards closed StateStore RuntimeError."""
+    from fast_worker.coordinator import _LogHub
+
+    hub = _LogHub(tmp_path / "logs", max_job_log_bytes=1024)
+    shutdown_event = threading.Event()
+    calls = 0
+
+    def _is_terminal_counting() -> bool:
+        nonlocal calls
+        calls += 1
+        if shutdown_event.is_set():
+            raise RuntimeError("StateStore is closed")
+        return False
+
+    # Case 1: shutdown_event already set -> is_terminal_fn is never called.
+    shutdown_event.set()
+    ch0 = hub.read_chunk(
+        "job-a",
+        offset=0,
+        limit=1024,
+        wait_ms=1000,
+        is_terminal_fn=_is_terminal_counting,
+        shutdown_event=shutdown_event,
+    )
+    assert calls == 0
+    assert ch0.data == "" and ch0.eof is False and ch0.next_offset == 0
+    assert len(hub._states) == 0
+
+    # Case 2: shutdown_event set while waiting -> wakes immediately without calling is_terminal_fn again.
+    shutdown_event.clear()
+    out: dict[str, Any] = {}
+
+    def _wait_reader() -> None:
+        out["chunk"] = hub.read_chunk(
+            "job-b",
+            offset=0,
+            limit=1024,
+            wait_ms=5000,
+            is_terminal_fn=_is_terminal_counting,
+            shutdown_event=shutdown_event,
+        )
+
+    t = threading.Thread(target=_wait_reader)
+    t.start()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and calls == 0:
+        time.sleep(0.01)
+    assert calls == 1
+    calls_before_shutdown = calls
+    shutdown_event.set()
+    hub.notify_all()
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert calls == calls_before_shutdown
+    assert out["chunk"].data == ""
+    assert out["chunk"].eof is False
+    assert len(hub._states) == 0
+
+    # Case 3: End-to-end _handle_read_job_logs _is_terminal() guards RuntimeError on closed store.
+    srv = _make_server(tmp_path / "srv_shutdown_race")
+    srv.start()
+    try:
+        client = HttpCoordinatorClient(srv.url, srv.token)
+        client.register_node("node-1", _gpu_caps())
+        job = client.submit_job(JobSpec(cmd=["echo", "race"], workload_class=WorkloadClass.CPU_COMPUTE))
+        client.claim_job("node-1")
+
+        real_get_job = srv.store.get_job
+        get_calls = 0
+
+        def _racy_get_job(jid: str) -> Any:
+            nonlocal get_calls
+            get_calls += 1
+            if get_calls >= 2:
+                srv._shutdown_event.set()
+                raise RuntimeError("StateStore is closed")
+            return real_get_job(jid)
+
+        srv.store.get_job = _racy_get_job  # type: ignore[method-assign]
+        ch_race = client.read_job_logs(job.job_id, offset=0, limit=1024, wait_ms=500)
+        assert ch_race.data == ""
+        assert ch_race.eof is False
+        assert ch_race.next_offset == 0
+    finally:
+        srv.shutdown()
+
+
+def test_p2_5_strict_content_length_client_port_validation_and_incomplete_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject duplicate/non-strict Content-Length, invalid URL ports, and handle IncompleteRead."""
+    # 1. Client _validate_base_url rejects bad ports and malformed IPv6 URLs with ClientConfigError.
+    for bad_url in (
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:abc",
+        "http://127.0.0.1:-1",
+        "http://[::1",
+    ):
+        with pytest.raises(ClientConfigError):
+            HttpCoordinatorClient(bad_url, "tok-123")
+
+    # 2. Client catches http.client.IncompleteRead during HTTPError.read() cleanly.
+    client_ir = HttpCoordinatorClient("http://127.0.0.1:7842", "tok-123")
+
+    class _TruncatedHTTPError(urllib.error.HTTPError):
+        def read(self, amt: int | None = None) -> bytes:
+            raise http.client.IncompleteRead(b'{"error":')
+
+    def _raise_incomplete_read(req: Any, timeout: float | None = None) -> Any:
+        raise _TruncatedHTTPError(
+            req.full_url,
+            413,
+            "Payload Too Large",
+            http.client.HTTPMessage(),
+            None,
+        )
+
+    monkeypatch.setattr(client_ir._opener, "open", _raise_incomplete_read)
+    with pytest.raises(PayloadTooLargeError):
+        client_ir.health()
+
+    # 3. Server rejects duplicate Content-Length and signed/underscore Content-Length with HTTP 400.
+    with _make_server(tmp_path) as srv:
+        def _send_raw_http(raw_request: bytes) -> int:
+            with socket.create_connection(("127.0.0.1", srv.port), timeout=5.0) as sock:
+                sock.sendall(raw_request)
+                resp_bytes = b""
+                while b"\r\n" not in resp_bytes:
+                    part = sock.recv(4096)
+                    if not part:
+                        break
+                    resp_bytes += part
+            status_line = resp_bytes.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+            return int(status_line.split(" ")[1])
+
+        auth = f"Authorization: Bearer {srv.token}\r\n"
+
+        # Duplicate Content-Length headers -> 400.
+        dup_req = (
+            "POST /v1/jobs HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{srv.port}\r\n"
+            f"{auth}"
+            "Content-Type: application/json\r\n"
+            "Content-Length: 2\r\n"
+            "Content-Length: 2\r\n"
+            "\r\n"
+            "{}"
+        ).encode("ascii")
+        assert _send_raw_http(dup_req) == 400
+
+        # Signed or underscore Content-Length values -> 400.
+        for bad_cl in ("+2", "1_000", "-1", "abc"):
+            bad_req = (
+                "POST /v1/jobs HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{srv.port}\r\n"
+                f"{auth}"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {bad_cl}\r\n"
+                "\r\n"
+                "{}"
+            ).encode("ascii")
+            assert _send_raw_http(bad_req) == 400, f"Expected 400 for Content-Length: {bad_cl!r}"
 
