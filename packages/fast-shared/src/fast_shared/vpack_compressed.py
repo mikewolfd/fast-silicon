@@ -45,8 +45,13 @@ import numpy as np
 
 from . import cpu_kernels as _cpu_kernels
 from .cpu_kernels import (
+    CpuBackendMode,
+    e8_2b_score_dense_fastscan,
+    e8_2b_topk_dense_fastscan,
     gw1b_4bq_score_dense_fast,
     gw1b_4bq_topk_dense_fast,
+    l5_r4_score_dense_fastscan,
+    l5_r4_topk_dense_fastscan,
     pack_pq4d_c16_fastscan_blocks,
     pq4d_c16_score_dense_fastscan,
     pq4d_c16_score_maxsim_fastscan,
@@ -3124,19 +3129,39 @@ def e8_2b_score_dense_cpu(
     scale_bias_f16: np.ndarray,
     *,
     symmetric: bool = True,
+    allow_bitset: np.ndarray | None = None,
+    use_fastscan: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
 ) -> np.ndarray:
-    """Exact NumPy CPU scorer for Conway-Sloane `e8_2b` (`[Q, N]` float32)."""
+    """CPU scorer for Conway-Sloane `e8_2b` (`[Q, N]` float32) via C++17 SIMD FastScan (`fs-p7wq`)."""
     q_n = int(q_c_rot.shape[0])
     n_docs = int(codes_u32.shape[0])
     if q_n == 0 or n_docs == 0:
         return np.empty((q_n, n_docs), dtype=np.float32)
+    if use_fastscan:
+        return e8_2b_score_dense_fastscan(
+            q_c_rot,
+            q_const,
+            codes_u32,
+            scale_bias_f16,
+            symmetric=symmetric,
+            allow_bitset=allow_bitset,
+            cpu_backend=cpu_backend,
+            max_threads=max_threads,
+        )
     d_hat, biases = dequantize_e8_2b(codes_u32, scale_bias_f16, symmetric=symmetric)
-    return np.ascontiguousarray(
+    out = np.ascontiguousarray(
         q_const[:, None].astype(np.float32)
         + biases[None, :].astype(np.float32)
         + (q_c_rot.astype(np.float32) @ d_hat.T),
         dtype=np.float32,
     )
+    if allow_bitset is not None:
+        allowed_mask = _cpu_kernels._unpack_allow_bitset_mask(allow_bitset, n_docs)
+        if allowed_mask is not None:
+            out[:, ~allowed_mask] = np.float32(-1e30)
+    return out
 
 
 def l5_r4_score_dense_cpu(
@@ -3147,8 +3172,12 @@ def l5_r4_score_dense_cpu(
     *,
     symmetric: bool = True,
     compand_mode: L5R4CompandMode = "none",
+    allow_bitset: np.ndarray | None = None,
+    use_fastscan: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
 ) -> np.ndarray:
-    """Exact NumPy CPU scorer for `.vpack v3` `l5_r4` (`[Q, N]` float32)."""
+    """CPU scorer for `.vpack v3` `l5_r4` (`[Q, N]` float32) via C++17 SIMD FastScan (`fs-p7wq`)."""
     spec = l5_r4_compand_spec(compand_mode)
     if spec.dual_grid and not symmetric:
         raise ValueError(f"l5_r4 dual-grid compand_mode={spec.mode!r} requires symmetric=True")
@@ -3156,6 +3185,18 @@ def l5_r4_score_dense_cpu(
     n_docs = int(codes_u32.shape[0])
     if q_n == 0 or n_docs == 0:
         return np.empty((q_n, n_docs), dtype=np.float32)
+    if use_fastscan:
+        return l5_r4_score_dense_fastscan(
+            q_c_rot,
+            q_const,
+            codes_u32,
+            scale_bias_f16,
+            symmetric=symmetric,
+            compand_mode=spec.mode,
+            allow_bitset=allow_bitset,
+            cpu_backend=cpu_backend,
+            max_threads=max_threads,
+        )
     d_hat, biases = dequantize_l5_r4(
         codes_u32,
         scale_bias_f16,
@@ -3163,12 +3204,17 @@ def l5_r4_score_dense_cpu(
         symmetric=symmetric,
         compand_mode=spec.mode,
     )
-    return np.ascontiguousarray(
+    out = np.ascontiguousarray(
         q_const[:, None].astype(np.float32)
         + biases[None, :].astype(np.float32)
         + (q_c_rot.astype(np.float32) @ d_hat.T),
         dtype=np.float32,
     )
+    if allow_bitset is not None:
+        allowed_mask = _cpu_kernels._unpack_allow_bitset_mask(allow_bitset, n_docs)
+        if allowed_mask is not None:
+            out[:, ~allowed_mask] = np.float32(-1e30)
+    return out
 
 
 def maxsim_aggregate_cpu(token_scores: np.ndarray, doc_offsets: np.ndarray) -> np.ndarray:
@@ -6984,6 +7030,47 @@ class CompressedVPackIndex:
                 out_sc[qi, :take] = cand_sc[order]
             return out_idx, out_sc
 
+        if mx is None and self.codec in ("l5_r4", "e8_2b"):
+            assert self.scale_bias_f16 is not None
+            q_rot, _, _, q_const = prepare_queries_cpu(
+                q2, self.mu_f32, self._r1_f32, self._r2_f32
+            )
+            if self.codec == "l5_r4":
+                cand_ids_all, cand_sc_all = l5_r4_topk_dense_fastscan(
+                    q_rot,
+                    q_const,
+                    self.codes_u32,
+                    self.scale_bias_f16,
+                    k=stage1_k,
+                    compand_mode=self.l5_compand_mode,
+                    allow_bitset=allow_bitset,
+                )
+            else:
+                cand_ids_all, cand_sc_all = e8_2b_topk_dense_fastscan(
+                    q_rot,
+                    q_const,
+                    self.codes_u32,
+                    self.scale_bias_f16,
+                    k=stage1_k,
+                    allow_bitset=allow_bitset,
+                )
+            if rr_store is None:
+                out_idx[:, :eff_k] = cand_ids_all[:, :eff_k]
+                out_sc[:, :eff_k] = cand_sc_all[:, :eff_k]
+                return out_idx, out_sc
+            for qi in range(q_n):
+                cids = cand_ids_all[qi, :eff_r]
+                cids = cids[cids >= 0]
+                if cids.size == 0:
+                    continue
+                q_f16 = q2[qi].astype(np.float16).astype(np.float32)
+                cand_sc = (rr_store[cids].astype(np.float32) @ q_f16).astype(np.float32)
+                take = min(eff_k, int(cids.size))
+                order = np.lexsort((cids, -cand_sc))[:take]
+                out_idx[qi, :take] = cids[order]
+                out_sc[qi, :take] = cand_sc[order]
+            return out_idx, out_sc
+
         # General in-scan mask before top-R/top-K (strictly indexes allowed_ids so 0 disallowed IDs can leak)
         stage1 = self.score_dense(
             q2,
@@ -7108,7 +7195,7 @@ class CompressedVPackIndex:
                 out_sc[qi, :eff_k] = cand_sc[qi, order]
             return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
-        if self.codec == "pq4d_c16" or (self.codec == "gw1b_fwht" and query_bits == 4):
+        if self.codec in ("pq4d_c16", "l5_r4", "e8_2b") or (self.codec == "gw1b_fwht" and query_bits == 4):
             q_rot, _, _, q_const = prepare_queries_cpu(q2, self.mu_f32, self._r1_f32, self._r2_f32)
             stage1_k = eff_r if rr_store is not None else eff_k
             if self.codec == "pq4d_c16":
@@ -7122,6 +7209,25 @@ class CompressedVPackIndex:
                     num_vectors=n_vecs,
                     k=stage1_k,
                     raw_codes=self.codes_u32,
+                )
+            elif self.codec == "l5_r4":
+                assert self.scale_bias_f16 is not None
+                cand_ids_all, cand_sc_all = l5_r4_topk_dense_fastscan(
+                    q_rot,
+                    q_const,
+                    self.codes_u32,
+                    self.scale_bias_f16,
+                    k=stage1_k,
+                    compand_mode=self.l5_compand_mode,
+                )
+            elif self.codec == "e8_2b":
+                assert self.scale_bias_f16 is not None
+                cand_ids_all, cand_sc_all = e8_2b_topk_dense_fastscan(
+                    q_rot,
+                    q_const,
+                    self.codes_u32,
+                    self.scale_bias_f16,
+                    k=stage1_k,
                 )
             else:
                 assert self.norms_f16 is not None
