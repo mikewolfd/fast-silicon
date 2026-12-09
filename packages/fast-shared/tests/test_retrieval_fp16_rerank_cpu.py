@@ -9,12 +9,15 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import gc
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 from typing import Any
+import weakref
 
 import numpy as np
 import pytest
@@ -32,9 +35,12 @@ from fast_shared import (
     CompactRetrievalIndex,
     HybridRetrievalPipeline,
     IVFPQ4DIndex,
+    build_contextual_subchunk_index,
     build_engine_index,
     cpu_kernels as ck,
 )
+import fast_shared.hybrid_retrieval as hr_mod
+from fast_shared.retrieval_index import _fn_accepts_kwarg, _fn_accepts_kwarg_cached
 
 
 def _make_tight_margin_corpus(
@@ -263,7 +269,16 @@ def test_stage3_fp16_rerank_edge_cases_cpu() -> None:
     ef_i, ef_s = idx64.search(docs64[:2], k=4, allow_ids=[], rerank_top_f16=16)
     assert ef_i.shape == (2, 4) and np.all(ef_i == -1) and np.all(ef_s == -1e30)
 
-    # 3e. Multi-window (doc_offsets) with empty middle doc across all aggregation modes
+    # Filtered search with 0 < n_allowed < k pads trailing slots with -1 / -1e30
+    small_allow = [3, 19, 41]
+    sf_i, sf_s = idx64.search(docs64[[19, 41]], k=6, allow_ids=small_allow, rerank_top_f16=8)
+    assert sf_i.shape == (2, 6) and sf_s.shape == (2, 6)
+    assert int(sf_i[0, 0]) == 19 and int(sf_i[1, 0]) == 41
+    assert set(sf_i[0, :3].tolist()) == set(small_allow)
+    assert set(sf_i[1, :3].tolist()) == set(small_allow)
+    assert np.all(sf_i[:, 3:] == -1) and np.all(sf_s[:, 3:] == -1e30)
+
+    # 3e. Multi-window (doc_offsets) with empty middle doc across all aggregation modes + filtered multi-window
     win_vecs = rng.standard_normal((24, dim)).astype(np.float32)
     win_vecs /= np.linalg.norm(win_vecs, axis=1, keepdims=True)
     # 5 docs: [0:6], [6:12], [12:12] (empty!), [12:18], [18:24]
@@ -290,6 +305,62 @@ def test_stage3_fp16_rerank_edge_cases_cpu() -> None:
         assert int(got_i[0, 0]) == 3
         assert np.array_equal(got_i, ref_i)
         np.testing.assert_allclose(got_s, ref_s, atol=1e-5)
+
+        # Filtered multi-window search with include_rerank_fp16=True leaks zero disallowed docs & matches FP16
+        mw_allow = [0, 3, 4]
+        fmw_i, fmw_s = mw_f16.search(
+            q_mw, k=3, allow_ids=mw_allow, rerank_top_r=24, rerank_top_f16=10, agg=agg_mode  # type: ignore[arg-type]
+        )
+        fmw_ref_i, fmw_ref_s = mw_ref.search(q_mw, k=3, allow_ids=mw_allow, agg=agg_mode)  # type: ignore[arg-type]
+        assert int(fmw_i[0, 0]) == 3
+        assert set(fmw_i[0].tolist()) == set(mw_allow)
+        assert np.array_equal(fmw_i, fmw_ref_i)
+        np.testing.assert_allclose(fmw_s, fmw_ref_s, atol=1e-5)
+
+    # All-empty multi-window docs (N_windows=0, N_docs=3) emit smallest doc IDs with -1e30 matching fp16
+    all_empty_offs = np.array([0, 0, 0, 0], dtype=np.int32)
+    mw_all_empty_f16 = CompactRetrievalIndex(
+        np.empty((0, dim), dtype=np.float32),
+        doc_offsets=all_empty_offs,
+        mode="int8",
+        include_rerank_fp16=True,
+        cpu_backend="portable_cpp",
+    )
+    mw_all_empty_ref = CompactRetrievalIndex(
+        np.empty((0, dim), dtype=np.float32),
+        doc_offsets=all_empty_offs,
+        mode="fp16",
+        cpu_backend="portable_cpp",
+    )
+    ae_i, ae_s = mw_all_empty_f16.search(q_mw, k=2, rerank_top_f16=3)
+    ae_ref_i, ae_ref_s = mw_all_empty_ref.search(q_mw, k=2)
+    assert np.array_equal(ae_i, ae_ref_i)
+    assert np.array_equal(ae_i[0], np.array([0, 1], dtype=np.int32))
+    assert np.all(ae_s == -1e30)
+    assert np.array_equal(ae_s, ae_ref_s)
+
+    # 3g. Exact deterministic smallest-doc-ID tie-breaking at rank k when take < n_c
+    # All 32 docs share the exact same unit vector so every FP16 score is tied;
+    # testing both single-vector (not has_sentinel & has_sentinel) and multi-window!
+    base_v = np.zeros((dim,), dtype=np.float32)
+    base_v[0] = 1.0
+    tied_docs = np.tile(base_v, (32, 1))
+    tied_idx = CompactRetrievalIndex(
+        tied_docs, mode="binary_int8", include_rerank_fp16=True, cpu_backend="portable_cpp"
+    )
+    ti, ts = tied_idx.search(base_v, k=5, rerank_top_r=32, rerank_top_f16=32)
+    assert np.array_equal(ti, np.array([0, 1, 2, 3, 4], dtype=np.int32))
+    np.testing.assert_allclose(ts, 1.0, atol=1e-5)
+
+    # Even with reverse-ordered cand_idx passed directly to _rerank_candidates_fp16 (take=5 < n_c=32),
+    # smallest doc IDs [0, 1, 2, 3, 4] must win deterministically (never arbitrary argpartition pivot!).
+    rev_cands = np.arange(31, -1, -1, dtype=np.int32)[None, :]
+    rev_i, _ = tied_idx._rerank_candidates_fp16(base_v[None, :], rev_cands, k=5, eff_agg="maxsim", eff_alpha=0.7)
+    assert np.array_equal(rev_i[0], np.array([0, 1, 2, 3, 4], dtype=np.int32))
+    # Same check with trailing -1 sentinels (exercises has_sentinel branch)
+    rev_sent = np.concatenate([rev_cands, np.full((1, 4), -1, dtype=np.int32)], axis=1)
+    rev_si, _ = tied_idx._rerank_candidates_fp16(base_v[None, :], rev_sent, k=5, eff_agg="maxsim", eff_alpha=0.7)
+    assert np.array_equal(rev_si[0], np.array([0, 1, 2, 3, 4], dtype=np.int32))
 
     # 3f. build_engine_index forwards include_rerank_fp16
     class _StubEng:
@@ -401,6 +472,82 @@ def test_compact_index_rerank_fp16_mmap_and_from_prequantized_roundtrip_cpu(tmp_
             scales_f16=src.scales_f16,
             rerank_fp16=src.rerank_fp16[:, : dim // 2].copy(),
         )
+    # Non-contiguous rerank_fp16 (Fortran order) is normalized to C-contiguous with exact parity
+    noncontig_f16 = np.asfortranarray(src.rerank_fp16)
+    assert not noncontig_f16.flags.c_contiguous
+    pq_nc = CompactRetrievalIndex.from_prequantized(
+        mode="binary_int8",
+        dim=dim,
+        codes_i8=src.codes_i8,
+        scales_f16=src.scales_f16,
+        binary_u8=src.binary_u8,
+        rerank_fp16=noncontig_f16,
+        cpu_backend="portable_cpp",
+    )
+    assert pq_nc.rerank_fp16 is not None and pq_nc.rerank_fp16.flags.c_contiguous
+    nci, ncs = pq_nc.search(queries, k=10, rerank_top_f16=32)
+    assert np.array_equal(nci, srci) and np.array_equal(ncs, srcs)
+
+    # Wrong dtype (float32) & non-ndarray input fail closed
+    with pytest.raises(ValueError, match="dtype"):
+        CompactRetrievalIndex.from_prequantized(
+            mode="int8",
+            dim=dim,
+            codes_i8=src.codes_i8,
+            scales_f16=src.scales_f16,
+            rerank_fp16=src.rerank_fp16.astype(np.float32),
+        )
+    with pytest.raises(TypeError, match="ndarray"):
+        CompactRetrievalIndex.from_prequantized(
+            mode="int8",
+            dim=dim,
+            codes_i8=src.codes_i8,
+            scales_f16=src.scales_f16,
+            rerank_fp16=src.rerank_fp16.tolist(),  # type: ignore[arg-type]
+        )
+
+    # load_mmap rejects corrupted rerank_fp16 dtype, wrong shape, and rerank_fp16 on mode="fp32"
+    bad_dtype_dir = tmp_path / "mmap_bad_f16_dtype"
+    src.save_mmap(bad_dtype_dir)
+    m_path = bad_dtype_dir / "manifest.json"
+    m_data = json.loads(m_path.read_text(encoding="utf-8"))
+    # Reinterpret float16 [192, 96] (36864B) as float32 [192, 48] (same byte count, wrong dtype/shape)
+    m_data["sections"]["rerank_fp16"]["dtype"] = "<f4"
+    m_data["sections"]["rerank_fp16"]["shape"] = [n_docs, dim // 2]
+    m_path.write_text(json.dumps(m_data), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid rerank_fp16 section"):
+        CompactRetrievalIndex.load_mmap(bad_dtype_dir, cpu_backend="portable_cpp")
+
+    bad_shape_dir = tmp_path / "mmap_bad_f16_shape"
+    src.save_mmap(bad_shape_dir)
+    ms_path = bad_shape_dir / "manifest.json"
+    ms_data = json.loads(ms_path.read_text(encoding="utf-8"))
+    ms_data["sections"]["rerank_fp16"]["shape"] = [n_docs * 2, dim // 2]
+    ms_path.write_text(json.dumps(ms_data), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid rerank_fp16 section"):
+        CompactRetrievalIndex.load_mmap(bad_shape_dir, cpu_backend="portable_cpp")
+
+    bad_fp32_dir = tmp_path / "mmap_bad_fp32_with_rerank"
+    fp32_idx = CompactRetrievalIndex(docs, mode="fp32", cpu_backend="portable_cpp")
+    fp32_idx.save_mmap(bad_fp32_dir)
+    mf_path = bad_fp32_dir / "manifest.json"
+    mf_data = json.loads(mf_path.read_text(encoding="utf-8"))
+    # Append an aligned float16 rerank_fp16 section onto an fp32 shard
+    bin_path = bad_fp32_dir / "index.bin"
+    raw_bin = bin_path.read_bytes()
+    pad_off = ((len(raw_bin) + 63) // 64) * 64
+    rr_bytes = src.rerank_fp16.tobytes()
+    bin_path.write_bytes(raw_bin + b"\x00" * (pad_off - len(raw_bin)) + rr_bytes)
+    mf_data["sections"]["rerank_fp16"] = {
+        "offset": pad_off,
+        "nbytes": len(rr_bytes),
+        "dtype": src.rerank_fp16.dtype.str,
+        "shape": [n_docs, dim],
+    }
+    mf_data["totalBytes"] = pad_off + len(rr_bytes)
+    mf_path.write_text(json.dumps(mf_data), encoding="utf-8")
+    with pytest.raises(ValueError, match="does not accept rerank_fp16"):
+        CompactRetrievalIndex.load_mmap(bad_fp32_dir, cpu_backend="portable_cpp")
 
 
 # ---------------------------------------------------------------------------
@@ -508,7 +655,18 @@ def test_hybrid_pipeline_ivfpq4d_rerank_k_bound_and_forwarding_cpu() -> None:
         pipe_zero.search(q_texts, query_vecs=q_vec, k=10, mode="hybrid")
         assert seen_calls[-1]["rerank_k"] == 0
 
-        # 5e. Custom k-based dense index supporting rerank_k also receives bounded rerank_k=max(120, k)
+        # Explicit dense_rerank_k < dense_top_k is forwarded verbatim (never inflated!)
+        pipe_small_rk = HybridRetrievalPipeline(
+            dense_index=ivf,
+            bm25_index=bm25,
+            dense_top_k=100,
+            dense_rerank_k=32,
+        )
+        pipe_small_rk.search(q_texts, query_vecs=q_vec, k=10, mode="hybrid")
+        assert seen_calls[-1]["top_k"] == 100
+        assert seen_calls[-1]["rerank_k"] == 32
+
+        # 5e. Custom k-based dense index supporting rerank_k receives bounded max(120, k) and verbatim override
         custom_seen: list[int | None] = []
 
         class _CustomRerankKIndex:
@@ -526,10 +684,54 @@ def test_hybrid_pipeline_ivfpq4d_rerank_k_bound_and_forwarding_cpu() -> None:
         )
         pipe_custom.search(q_texts, query_vecs=q_vec, k=10, mode="hybrid")
         assert custom_seen == [120]
+
+        pipe_custom_small = HybridRetrievalPipeline(
+            dense_index=_CustomRerankKIndex(),  # type: ignore[arg-type]
+            bm25_index=bm25,
+            dense_top_k=100,
+            dense_rerank_k=24,
+        )
+        pipe_custom_small.search(q_texts, query_vecs=q_vec, k=10, mode="hybrid")
+        assert custom_seen[-1] == 24
     finally:
         ivf.close()
 
-    # 5f. HybridRetrievalPipeline.from_corpus forwards include_rerank_fp16=True
+    # 5f. build_contextual_subchunk_index & HybridRetrievalPipeline.from_corpus forward include_rerank_fp16=True
+    class _FakeSubchunkEncoder:
+        is_mrl_trained = False
+        dim = 64
+
+        def encode_documents(self, texts: list[str]) -> np.ndarray:
+            rng_e = np.random.default_rng(len(texts) + 17)
+            v = rng_e.standard_normal((len(texts), 64)).astype(np.float32)
+            v /= np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-8)
+            return v
+
+    long_docs = [f"document {i} " + ("clause detail text " * 20) for i in range(8)]
+    sub_idx = build_contextual_subchunk_index(
+        _FakeSubchunkEncoder(),
+        long_docs,
+        sub_chunk_chars=64,
+        index_mode="binary_int8",
+        include_rerank_fp16=True,
+        cpu_backend="portable_cpp",
+    )
+    assert sub_idx.rerank_fp16 is not None
+    assert sub_idx.rerank_fp16.shape == (sub_idx.num_windows, 64)
+    assert sub_idx.doc_offsets is not None
+
+    pipe_fc_sub = HybridRetrievalPipeline.from_corpus(
+        long_docs,
+        encoder=_FakeSubchunkEncoder(),
+        sub_chunk_chars=64,
+        index_mode="binary_int8",
+        include_rerank_fp16=True,
+        cpu_backend="portable_cpp",
+    )
+    assert pipe_fc_sub.dense_index.rerank_fp16 is not None
+    assert pipe_fc_sub.maxsim_index is not None
+    assert pipe_fc_sub.maxsim_index.rerank_fp16 is not None
+
     pipe_fc = HybridRetrievalPipeline.from_corpus(
         doc_texts,
         vectors=docs_vec,
@@ -540,6 +742,75 @@ def test_hybrid_pipeline_ivfpq4d_rerank_k_bound_and_forwarding_cpu() -> None:
     assert pipe_fc.dense_index.rerank_fp16 is not None
     fc_ids, _ = pipe_fc.search(q_texts, query_vecs=q_vec, k=10, mode="hybrid")
     assert fc_ids.shape == (8, 10)
+
+
+def test_fn_accepts_kwarg_no_bound_method_pinning_and_pipeline_cached_dispatch_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _fn_accepts_kwarg unwraps bound methods (zero GC pinning) and pipeline caches dispatch flags."""
+    _fn_accepts_kwarg_cached.cache_clear()
+
+    # 1. Bound method on CompactRetrievalIndex must NOT be retained by lru_cache
+    vecs = np.eye(16, 32, dtype=np.float32)
+    idx = CompactRetrievalIndex(vecs, mode="binary_int8", include_rerank_fp16=True, cpu_backend="portable_cpp")
+    ref_idx = weakref.ref(idx)
+    assert _fn_accepts_kwarg(idx.search, "rerank_top_r") is True
+    assert _fn_accepts_kwarg(idx.search, "rerank_k") is False
+    del idx
+    gc.collect()
+    assert ref_idx() is None
+
+    # 2. Unhashable @dataclass instance with bound search_dense hits cache & is NOT retained
+    @dataclass
+    class _UnhashableDenseIdx:
+        payload: list[int]
+
+        def search_dense(self, q: np.ndarray, *, k: int = 10, rerank_top_r: int = 64) -> tuple[np.ndarray, np.ndarray]:
+            del rerank_top_r
+            qn = int(q.shape[0])
+            return np.zeros((qn, k), dtype=np.int32), np.ones((qn, k), dtype=np.float32)
+
+    dc_obj = _UnhashableDenseIdx(payload=[1, 2, 3])
+    ref_dc = weakref.ref(dc_obj)
+    hits_before = _fn_accepts_kwarg_cached.cache_info().hits
+    assert _fn_accepts_kwarg(dc_obj.search_dense, "rerank_top_r") is True
+    assert _fn_accepts_kwarg(dc_obj.search_dense, "rerank_top_r") is True
+    assert _fn_accepts_kwarg_cached.cache_info().hits > hits_before
+    del dc_obj
+    gc.collect()
+    assert ref_dc() is None
+
+    # 3. HybridRetrievalPipeline executes ZERO _fn_accepts_kwarg calls during steady-state search()
+    docs_txt = [f"doc {i} alpha beta" for i in range(16)]
+    idx2 = CompactRetrievalIndex(vecs, mode="binary_int8", cpu_backend="portable_cpp")
+    pipe = HybridRetrievalPipeline(dense_index=idx2, bm25_index=BM25Index(docs_txt, cpu_backend="portable_cpp"))
+    assert pipe._dense_dispatch is not None
+
+    kwarg_calls = 0
+    orig_accepts = hr_mod._fn_accepts_kwarg
+
+    def _counting_accepts(fn: Any, kwarg: str) -> bool:
+        nonlocal kwarg_calls
+        kwarg_calls += 1
+        return orig_accepts(fn, kwarg)
+
+    monkeypatch.setattr(hr_mod, "_fn_accepts_kwarg", _counting_accepts)
+    res_i, _ = pipe.search(["alpha"], query_vecs=vecs[0:1], k=3, mode="hybrid")
+    assert res_i.shape == (1, 3)
+    assert kwarg_calls == 0
+
+    # Dynamic monkeypatch of idx2.search AFTER __init__ still triggers cache refresh seamlessly
+    monkey_hits: list[int] = []
+    orig_s = idx2.search
+
+    def _post_init_spy(q: np.ndarray, *, k: int = 10, rerank_k: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+        monkey_hits.append(-1 if rerank_k is None else int(rerank_k))
+        return orig_s(q, k=k)
+
+    idx2.search = _post_init_spy  # type: ignore[method-assign]
+    pipe.search(["alpha"], query_vecs=vecs[0:1], k=3, mode="hybrid")
+    assert monkey_hits == [120]
+    assert kwarg_calls > 0
 
 
 # ---------------------------------------------------------------------------
@@ -577,9 +848,25 @@ def test_bench_cpu_hybrid_100k_new_rows_and_zero_mlx_cpu() -> None:
     # New Stage-3 FP16 & IVFPQ4D hybrid rows hit high recall and report accurate metadata
     f16_row = by_op[("compact_binary_int8_fp16", "portable_cpp", 8)]
     plain_row = by_op[("compact_binary_int8", "portable_cpp", 8)]
+    int8_row = by_op[("compact_int8", "portable_cpp", 8)]
     assert f16_row["recall_at_10"] >= 0.95
     assert f16_row["index_mb"] > plain_row["index_mb"]
     assert f16_row["include_rerank_fp16"] is True
+
+    # Exact index_mb parity with CompactRetrievalIndex.nbytes (including binary_u8 & rerank_fp16)
+    cfg = report["config"]
+    smoke_vecs = np.zeros((cfg["n_docs"], cfg["dim"]), dtype=np.float32)
+    exp_i8_mb = round(CompactRetrievalIndex(smoke_vecs, mode="int8", cpu_backend="portable_cpp").nbytes / (1024.0 * 1024.0), 2)
+    exp_bin_mb = round(CompactRetrievalIndex(smoke_vecs, mode="binary_int8", cpu_backend="portable_cpp").nbytes / (1024.0 * 1024.0), 2)
+    exp_f16_mb = round(
+        CompactRetrievalIndex(smoke_vecs, mode="binary_int8", include_rerank_fp16=True, cpu_backend="portable_cpp").nbytes
+        / (1024.0 * 1024.0),
+        2,
+    )
+    assert int8_row["index_mb"] == exp_i8_mb
+    assert plain_row["index_mb"] == exp_bin_mb
+    assert f16_row["index_mb"] == exp_f16_mb
+    assert plain_row["index_mb"] > int8_row["index_mb"]  # binary_u8 is accounted for!
 
     hf16_row = by_op[("hybrid_pipeline_binary_int8_fp16", "portable_cpp", 8)]
     assert hf16_row["recall_at_10"] >= 0.90

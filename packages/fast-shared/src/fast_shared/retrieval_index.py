@@ -100,11 +100,12 @@ def _fn_accepts_kwarg(fn: Any, kwarg: str) -> bool:
     """Feature-detect optional keyword arguments on sibling kernel wrappers via cached `inspect.signature`."""
     if fn is None:
         return False
+    target = getattr(fn, "__func__", fn)
     try:
-        return _fn_accepts_kwarg_cached(fn, kwarg)
+        return _fn_accepts_kwarg_cached(target, kwarg)
     except TypeError:
         try:
-            return kwarg in inspect.signature(fn).parameters
+            return kwarg in inspect.signature(target).parameters
         except (TypeError, ValueError):
             return False
 
@@ -1489,13 +1490,16 @@ class CompactRetrievalIndex:
             obj.binary_u8 = views.get("binary_u8")
             obj.dense_vecs = views.get("dense_vecs")
             rerank_fp16_view = views.get("rerank_fp16")
-            if rerank_fp16_view is not None and (
-                rerank_fp16_view.dtype != np.float16 or rerank_fp16_view.shape != (num_windows, dim)
-            ):
-                raise ValueError(
-                    f"Invalid rerank_fp16 section in {manifest_path}: expected float16[{num_windows}, {dim}], "
-                    f"got {rerank_fp16_view.dtype}{tuple(rerank_fp16_view.shape)}"
-                )
+            if rerank_fp16_view is not None:
+                if mode in ("fp16", "fp32"):
+                    raise ValueError(
+                        f"Invalid rerank_fp16 section in {manifest_path}: mode={mode!r} does not accept rerank_fp16"
+                    )
+                if rerank_fp16_view.dtype != np.float16 or rerank_fp16_view.shape != (num_windows, dim):
+                    raise ValueError(
+                        f"Invalid rerank_fp16 section in {manifest_path}: expected float16[{num_windows}, {dim}], "
+                        f"got {rerank_fp16_view.dtype}{tuple(rerank_fp16_view.shape)}"
+                    )
             obj.rerank_fp16 = rerank_fp16_view
             obj.binary_bits = int(manifest.get("binaryBits", 0))
             obj.nf4_use_rht = bool(manifest.get("nf4UseRht", True))
@@ -2040,18 +2044,12 @@ class CompactRetrievalIndex:
                 take = min(k, n_c)
                 gathered_f32 = np.take(rr_f16, cand_idx, axis=0).astype(np.float32)
                 scores_mat = np.matmul(gathered_f32, q_trunc[:, :, None])[..., 0].astype(np.float32, copy=False)
-                if take < n_c:
-                    part = np.argpartition(-scores_mat, take - 1, axis=1)[:, :take]
-                    rows = np.arange(q_n)[:, None]
-                    sub_ids = cand_idx[rows, part]
-                    sub_scs = scores_mat[rows, part]
-                else:
-                    sub_ids = cand_idx
-                    sub_scs = scores_mat
                 for qi in range(q_n):
-                    order = np.lexsort((sub_ids[qi], -sub_scs[qi]))
-                    out_idx[qi, :take] = sub_ids[qi, order]
-                    out_sc[qi, :take] = sub_scs[qi, order]
+                    row_ids = cand_idx[qi]
+                    row_scs = scores_mat[qi]
+                    order = np.lexsort((row_ids, -row_scs))[:take]
+                    out_idx[qi, :take] = row_ids[order]
+                    out_sc[qi, :take] = row_scs[order]
                 return out_idx, out_sc
 
             for qi in range(q_n):
@@ -2062,17 +2060,9 @@ class CompactRetrievalIndex:
                     continue
                 sc_c = (rr_f16[valid_c].astype(np.float32) @ q_trunc[qi]).astype(np.float32, copy=False)
                 take = min(k, n_c)
-                if take < n_c:
-                    part = np.argpartition(-sc_c, take - 1)[:take]
-                    sub_id = valid_c[part]
-                    sub_sc = sc_c[part]
-                    order = np.lexsort((sub_id, -sub_sc))
-                    out_idx[qi, :take] = sub_id[order]
-                    out_sc[qi, :take] = sub_sc[order]
-                else:
-                    order = np.lexsort((valid_c, -sc_c))
-                    out_idx[qi, :take] = valid_c[order]
-                    out_sc[qi, :take] = sc_c[order]
+                order = np.lexsort((valid_c, -sc_c))[:take]
+                out_idx[qi, :take] = valid_c[order]
+                out_sc[qi, :take] = sc_c[order]
             return out_idx, out_sc
 
         offs = self.doc_offsets
@@ -2086,22 +2076,15 @@ class CompactRetrievalIndex:
             sub_offsets = np.zeros((n_c + 1,), dtype=np.int32)
             np.cumsum([sp.size for sp in spans], out=sub_offsets[1:])
             if int(sub_offsets[-1]) == 0:
-                continue
-            flat_w = np.concatenate(spans)
-            w_sc = (rr_f16[flat_w].astype(np.float32) @ q_trunc[qi]).astype(np.float32, copy=False)
-            d_sc = score_document_windows(w_sc[None, :], sub_offsets, agg=eff_agg, hybrid_alpha=eff_alpha)[0]
-            take = min(k, n_c)
-            if take < n_c:
-                part = np.argpartition(-d_sc, take - 1)[:take]
-                sub_id = valid_c[part]
-                sub_sc = d_sc[part]
-                order = np.lexsort((sub_id, -sub_sc))
-                out_idx[qi, :take] = sub_id[order]
-                out_sc[qi, :take] = sub_sc[order]
+                d_sc = np.full((n_c,), -1e30, dtype=np.float32)
             else:
-                order = np.lexsort((valid_c, -d_sc))
-                out_idx[qi, :take] = valid_c[order]
-                out_sc[qi, :take] = d_sc[order]
+                flat_w = np.concatenate(spans)
+                w_sc = (rr_f16[flat_w].astype(np.float32) @ q_trunc[qi]).astype(np.float32, copy=False)
+                d_sc = score_document_windows(w_sc[None, :], sub_offsets, agg=eff_agg, hybrid_alpha=eff_alpha)[0]
+            take = min(k, n_c)
+            order = np.lexsort((valid_c, -d_sc))[:take]
+            out_idx[qi, :take] = valid_c[order]
+            out_sc[qi, :take] = d_sc[order]
         return out_idx, out_sc
 
     def search(

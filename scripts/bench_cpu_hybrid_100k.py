@@ -662,12 +662,7 @@ def run_cpu_hybrid_benchmark(
                 cpu_backend=backend,
                 max_threads=max_threads,
             )
-            idx_bytes = 0
-            for attr in ("codes_i8", "scales_f16", "codes_nf4", "binary_codes", "binary_packed"):
-                arr = getattr(dense_idx, attr, None)
-                if isinstance(arr, np.ndarray):
-                    idx_bytes += int(arr.nbytes)
-            idx_mb = round(idx_bytes / (1024.0 * 1024.0), 2)
+            idx_mb = round(dense_idx.nbytes / (1024.0 * 1024.0), 2)
 
             d_ids_all, _ = dense_idx.search(q_vec, k=eff_k)
             d_r10 = _recall_at_k(d_ids_all, gt_dense_ids, eff_k)
@@ -765,19 +760,7 @@ def run_cpu_hybrid_benchmark(
                     max_threads=max_threads,
                     include_rerank_fp16=True,
                 )
-                f16_bytes = 0
-                for attr in (
-                    "codes_i8",
-                    "scales_f16",
-                    "codes_nf4",
-                    "binary_codes",
-                    "binary_packed",
-                    "rerank_fp16",
-                ):
-                    arr = getattr(dense_idx_f16, attr, None)
-                    if isinstance(arr, np.ndarray):
-                        f16_bytes += int(arr.nbytes)
-                f16_mb = round(f16_bytes / (1024.0 * 1024.0), 2)
+                f16_mb = round(dense_idx_f16.nbytes / (1024.0 * 1024.0), 2)
 
                 f16_ids_all, _ = dense_idx_f16.search(q_vec, k=eff_k)
                 f16_r10 = _recall_at_k(f16_ids_all, gt_dense_ids, eff_k)
@@ -983,7 +966,7 @@ def run_cpu_hybrid_benchmark(
                     "fusion_mode": fusion_mode,
                     "nlist": eff_nlist,
                     "nprobe": eff_nprobe,
-                    "rerank_k": max(120, dense_top_k),
+                    "rerank_k": max(120, dense_top_k, eff_k),
                 },
             )
             _add_row(
@@ -1001,7 +984,7 @@ def run_cpu_hybrid_benchmark(
                     "fusion_mode": fusion_mode,
                     "nlist": eff_nlist,
                     "nprobe": eff_nprobe,
-                    "rerank_k": max(120, dense_top_k),
+                    "rerank_k": max(120, dense_top_k, eff_k),
                 },
             )
         finally:
