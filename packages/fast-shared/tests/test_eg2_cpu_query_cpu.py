@@ -1375,4 +1375,269 @@ def test_non_apple_accelerate_disabled_fallback_compile_and_parity(tmp_path: Pat
                 assert int(lib_acc.eg2_cpu_acc_dequant_buf_bytes()) == 8 * 1024 * 1024
 
 
+# ---------------------------------------------------------------------------
+# 9. Blocked AMX cblas_sgemm SDPA (GQA-2 + Part A + SWA partial-block masking
+#    + long-context S=1024/2048 + concurrent <= 256 MiB workspace cap)
+# ---------------------------------------------------------------------------
+
+
+def test_amx_sdpa_swa_partial_block_masking_and_part_a_b_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify blocked AMX SDPA SWA partial-block masking (W=32 S=128, W=40 S=256, W=512 S=514)
+    matches scalar sdpa_head across both Part B (GQA-2, hd=256/512) and Part A (odd grp=1)."""
+    is_darwin_arm64 = platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64")
+    if not is_darwin_arm64:
+        pytest.skip("Blocked AMX SDPA path is macOS Apple Silicon only")
+
+    rng = np.random.default_rng(2026)
+
+    # (a) Synthetic W=32, S=128 (+ S=160, S=256) with BOTH GQA-2 (Part B) and MHA grp=1 (Part A),
+    #     plus real EG2 head dims (swa_hd=256 Br=64, full_hd=512 Br=32) and n_threads=8 (> n_q=4).
+    for label, swa_kv, full_kv, swa_hd, full_hd, sw_w, test_lens in (
+        ("gqa2_W32_hd64_128", 2, 1, 64, 128, 32, (33, 64, 128, 160, 256)),
+        ("gqa2_W32_hd256_512", 2, 1, 256, 512, 32, (128, 256)),
+        ("partA_grp1_W32_hd64_128", 4, 4, 64, 128, 32, (64, 128, 256)),
+        ("gqa2_W40_multiblk_allmasked", 2, 1, 64, 128, 40, (256, 300)),
+    ):
+        cfg = eq.make_eg2_config(
+            4,
+            hidden_size=128,
+            intermediate_size=256,
+            num_q_heads=4,
+            embed_dim=128,
+            swa_head_dim=swa_hd,
+            full_head_dim=full_hd,
+            swa_kv_heads=swa_kv,
+            full_kv_heads=full_kv,
+            sliding_window=sw_w,
+        )
+        sd = _make_well_conditioned_synthetic_sd(cfg, seed=1200 + sw_w + swa_kv + swa_hd)
+        with (
+            eq.Eg2CpuQueryEncoder.from_state_dict(sd, cfg, backend="auto", n_threads=8) as enc,
+            eq.Eg2CpuQueryEncoder.from_state_dict(sd, cfg, backend="portable_cpp", n_threads=4) as enc_port,
+        ):
+            assert enc.amx_compiled
+            assert int(enc._lib.eg2_cpu_acc_dequant_buf_bytes()) == 8 * 1024 * 1024
+            for S in test_lens:
+                h = rng.standard_normal((S, cfg.hidden_size), dtype=np.float32)
+                monkeypatch.setenv(eq.EG2_AMX_ENV, "off")
+                v_sp = enc.encode_hidden(h, n_threads=8)
+                v_port = enc_port.encode_hidden(h, n_threads=4)
+                monkeypatch.setenv(eq.EG2_AMX_ENV, "on")
+                v_amx_t8 = enc.encode_hidden(h, n_threads=8)
+                v_amx_t1 = enc.encode_hidden(h, n_threads=1)
+                # Also verify packed B=2 matches solo B=1
+                h2 = np.stack([h, rng.standard_normal((S, cfg.hidden_size), dtype=np.float32)], axis=0)
+                v_amx_b2 = enc.encode_hidden(h2, n_threads=8)[0]
+
+                max_abs_sp = float(np.max(np.abs(v_amx_t8 - v_sp)))
+                min_cos_sp = _min_cos64(v_amx_t8, v_sp)
+                max_abs_port = float(np.max(np.abs(v_amx_t8 - v_port)))
+                min_cos_port = _min_cos64(v_amx_t8, v_port)
+                max_abs_t1 = float(np.max(np.abs(v_amx_t8 - v_amx_t1)))
+                max_abs_b2 = float(np.max(np.abs(v_amx_t8 - v_amx_b2)))
+
+                assert min_cos_sp >= 0.99999, f"{label} S={S}: vs SeqPar min_cos={min_cos_sp:.9f}"
+                assert max_abs_sp <= 1e-4, f"{label} S={S}: vs SeqPar max_abs={max_abs_sp:.3e}"
+                assert min_cos_port >= 0.999999, f"{label} S={S}: vs portable min_cos={min_cos_port:.9f}"
+                assert max_abs_port <= 1e-5, f"{label} S={S}: vs portable max_abs={max_abs_port:.3e}"
+                assert max_abs_t1 <= 1e-6, f"{label} S={S}: t8 vs t1 max_abs={max_abs_t1:.3e}"
+                assert max_abs_b2 <= 1e-6, f"{label} S={S}: packed B=2 vs solo max_abs={max_abs_b2:.3e}"
+
+    # (b) Non-vacuity check: verify W=32 SWA at S=128 truly differs from W=0 (unmasked full attention).
+    cfg_w32 = eq.make_eg2_config(
+        2, hidden_size=128, intermediate_size=256, num_q_heads=4, embed_dim=128,
+        swa_head_dim=64, full_head_dim=128, swa_kv_heads=2, full_kv_heads=1,
+        full_layers=(), sliding_window=32,
+    )
+    cfg_w0 = eq.make_eg2_config(
+        2, hidden_size=128, intermediate_size=256, num_q_heads=4, embed_dim=128,
+        swa_head_dim=64, full_head_dim=128, swa_kv_heads=2, full_kv_heads=1,
+        full_layers=(), sliding_window=0,
+    )
+    sd_w = _make_well_conditioned_synthetic_sd(cfg_w32, seed=1337)
+    h128 = rng.standard_normal((128, 128), dtype=np.float32) * np.float32(2.0)
+    monkeypatch.setenv(eq.EG2_AMX_ENV, "on")
+    with (
+        eq.Eg2CpuQueryEncoder.from_state_dict(sd_w, cfg_w32, backend="auto", n_threads=8) as enc_w32,
+        eq.Eg2CpuQueryEncoder.from_state_dict(sd_w, cfg_w0, backend="auto", n_threads=8) as enc_w0,
+        eq.Eg2CpuQueryEncoder.from_state_dict(sd_w, cfg_w32, backend="portable_cpp", n_threads=4) as enc_ref,
+    ):
+        v_w32 = enc_w32.encode_hidden(h128, n_threads=8)
+        v_w0 = enc_w0.encode_hidden(h128, n_threads=8)
+        v_ref = enc_ref.encode_hidden(h128, n_threads=4)
+        assert float(np.max(np.abs(v_w32 - v_w0))) > 1e-3, "W=32 SWA mask was unexpectedly vacuous!"
+        assert float(np.max(np.abs(v_w32 - v_ref))) <= 1e-5
+        assert _min_cos64(v_w32, v_ref) >= 0.999999
+
+
+def test_amx_sdpa_parity_s32_to_s2048_mixed_chunk_and_real_24l(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify exact AMX SDPA parity (min_cos >= 0.99999, max_abs <= 1e-4) across
+    S in {32, 64 (B>=2 / AMX=on), 128, 256, 512, 1024, 2048}, mixed <=32/>32 chunks,
+    and real 24L EmbeddingGemma-2 weights."""
+    is_darwin_arm64 = platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64")
+    if not is_darwin_arm64:
+        pytest.skip("Blocked AMX SDPA path is macOS Apple Silicon only")
+
+    rng = np.random.default_rng(2027)
+
+    # (a) Synthetic EG2 head geometry (hd=256 SWA W=512 + hd=512 Full) across S=32..2048
+    cfg = eq.make_eg2_config(
+        4,
+        hidden_size=128,
+        intermediate_size=256,
+        num_q_heads=4,
+        embed_dim=192,
+        swa_head_dim=256,
+        full_head_dim=512,
+        swa_kv_heads=2,
+        full_kv_heads=1,
+        sliding_window=512,
+    )
+    sd = _make_well_conditioned_synthetic_sd(cfg, seed=2028)
+    with (
+        eq.Eg2CpuQueryEncoder.from_state_dict(sd, cfg, backend="auto", n_threads=8) as enc,
+        eq.Eg2CpuQueryEncoder.from_state_dict(sd, cfg, backend="portable_cpp", n_threads=4) as enc_port,
+    ):
+        assert enc.amx_compiled
+        assert int(enc._lib.eg2_cpu_acc_dequant_buf_bytes()) == 8 * 1024 * 1024
+
+        # S=32 (NEON sdpa_head inside AccFull), S=64 (B=2 auto + B=1 AMX=on),
+        # S=128, 256, 512, 514 (W+2 boundary), 1024, 2048 (SWA disjoint skip + boundary mask)
+        cases: list[tuple[str, int, int, str]] = [
+            ("S32_B4_auto", 4, 32, "auto"),
+            ("S64_B2_auto", 2, 64, "auto"),
+            ("S64_B1_on", 1, 64, "on"),
+            ("S128_B1_auto", 1, 128, "auto"),
+            ("S256_B1_auto", 1, 256, "auto"),
+            ("S512_B1_auto", 1, 512, "auto"),
+            ("S514_B1_auto", 1, 514, "auto"),
+            ("S1024_B1_auto", 1, 1024, "auto"),
+            ("S2048_B1_auto", 1, 2048, "auto"),
+        ]
+        for label, B, S, amx_mode in cases:
+            arr = (
+                rng.standard_normal((S, cfg.hidden_size), dtype=np.float32)
+                if B == 1
+                else rng.standard_normal((B, S, cfg.hidden_size), dtype=np.float32)
+            )
+            monkeypatch.setenv(eq.EG2_AMX_ENV, "off")
+            v_sp = enc.encode_hidden(arr, n_threads=8)
+            v_port = enc_port.encode_hidden(arr, n_threads=4)
+            monkeypatch.setenv(eq.EG2_AMX_ENV, amx_mode)
+            v_amx = enc.encode_hidden(arr, n_threads=8)
+
+            max_abs_sp = float(np.max(np.abs(v_amx - v_sp)))
+            min_cos_sp = _min_cos64(v_amx, v_sp)
+            max_abs_port = float(np.max(np.abs(v_amx - v_port)))
+            min_cos_port = _min_cos64(v_amx, v_port)
+
+            assert min_cos_sp >= 0.99999, f"{label}: vs SeqPar min_cos={min_cos_sp:.9f}"
+            assert max_abs_sp <= 1e-4, f"{label}: vs SeqPar max_abs={max_abs_sp:.3e}"
+            assert min_cos_port >= 0.999999, f"{label}: vs portable min_cos={min_cos_port:.9f}"
+            assert max_abs_port <= 1e-5, f"{label}: vs portable max_abs={max_abs_port:.3e}"
+
+        # Mixed ragged chunk combining sl <= 32 (NEON sdpa_head) and sl > 32 (AMX GQA-2) in one chunk
+        mix_lens = [16, 32, 33, 64, 128, 514]
+        mix_seqs = [rng.standard_normal((s, cfg.hidden_size), dtype=np.float32) for s in mix_lens]
+        h_cat = np.ascontiguousarray(np.concatenate(mix_seqs, axis=0), dtype=np.float32)
+        lens_arr = np.asarray(mix_lens, dtype=np.int32)
+        out_amx = np.empty((len(mix_lens), cfg.embed_dim), dtype=np.float32)
+        out_sp = np.empty((len(mix_lens), cfg.embed_dim), dtype=np.float32)
+        monkeypatch.setenv(eq.EG2_AMX_ENV, "off")
+        assert enc._lib.eg2_cpu_model_forward_hidden_batch(
+            enc._handle, h_cat.ctypes.data, lens_arr.ctypes.data, len(mix_lens), cfg.embed_dim, 8, out_sp.ctypes.data
+        ) == 0
+        monkeypatch.setenv(eq.EG2_AMX_ENV, "on")
+        assert enc._lib.eg2_cpu_model_forward_hidden_batch(
+            enc._handle, h_cat.ctypes.data, lens_arr.ctypes.data, len(mix_lens), cfg.embed_dim, 8, out_amx.ctypes.data
+        ) == 0
+        assert _min_cos64(out_amx, out_sp) >= 0.99999
+        assert float(np.max(np.abs(out_amx - out_sp))) <= 1e-4
+
+    # (b) Real 24-layer EmbeddingGemma-2 parity across S in {32, 64, 128, 256, 512, 1024}
+    #     Compare against BOTH exact Q8_0 FP32 reference (portable_cpp: min_cos >= 0.9999999,
+    #     max_abs <= 1e-5) AND 15-bit activation-quantized SeqPar (min_cos >= 0.99999).
+    if REAL_WEIGHTS_NPZ.is_file():
+        with np.load(REAL_WEIGHTS_NPZ) as z:
+            emb_tbl = z["embed_tokens"]
+            vocab_n = int(emb_tbl.shape[0])
+            scale_h = np.float32(np.sqrt(512.0))
+            real_inputs: dict[tuple[int, int], np.ndarray] = {}
+            for B, S in ((4, 32), (2, 64), (1, 64), (1, 128), (1, 256), (1, 512), (1, 1024)):
+                toks = rng.integers(10, min(vocab_n, 50000), size=(B, S), dtype=np.int32)
+                arr = np.ascontiguousarray(emb_tbl[toks].astype(np.float32) * scale_h)
+                real_inputs[(B, S)] = arr[0] if B == 1 else arr
+
+        with (
+            eq.Eg2CpuQueryEncoder.from_npz(REAL_WEIGHTS_NPZ, backend="auto", n_threads=8) as enc24,
+            eq.Eg2CpuQueryEncoder.from_npz(REAL_WEIGHTS_NPZ, backend="portable_cpp", n_threads=8) as enc24_port,
+        ):
+            assert int(enc24._lib.eg2_cpu_acc_dequant_buf_bytes()) == 8 * 1024 * 1024
+            for (B, S), arr in real_inputs.items():
+                monkeypatch.setenv(eq.EG2_AMX_ENV, "off")
+                v_sp = enc24.encode_hidden(arr, n_threads=8)
+                v_port = enc24_port.encode_hidden(arr, n_threads=8)
+                monkeypatch.setenv(eq.EG2_AMX_ENV, "on" if (B == 1 and S == 64) else "auto")
+                v_amx = enc24.encode_hidden(arr, n_threads=8)
+                min_cos_port = _min_cos64(v_amx, v_port)
+                max_abs_port = float(np.max(np.abs(v_amx - v_port)))
+                min_cos_sp = _min_cos64(v_amx, v_sp)
+                assert min_cos_port >= 0.9999999, f"REAL 24L B={B} S={S}: vs exact Q8 min_cos={min_cos_port:.9f}"
+                assert max_abs_port <= 1e-5, f"REAL 24L B={B} S={S}: vs exact Q8 max_abs={max_abs_port:.3e}"
+                assert min_cos_sp >= 0.99999, f"REAL 24L B={B} S={S}: vs SeqPar min_cos={min_cos_sp:.9f}"
+
+
+def test_amx_sdpa_concurrent_long_seq_256mib_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify concurrent long-context (S=64..1024, sdpa_tasks=8 > n_q=4) AccFull + SeqPar calls
+    on full 24L EG2 geometry strictly respect <= 256 MiB peak & retained workspace cap."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    monkeypatch.setenv(eq.EG2_AMX_ENV, "auto")
+    cap_bytes = 256 * 1024 * 1024
+    rng = np.random.default_rng(2029)
+
+    with eq.Eg2CpuQueryEncoder.from_synthetic(num_layers=24, backend="auto", n_threads=8, seed=2030) as enc24:
+        is_darwin_arm64 = platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64")
+        if is_darwin_arm64:
+            assert int(enc24._lib.eg2_cpu_acc_dequant_buf_bytes()) == 8 * 1024 * 1024
+
+        workloads: list[tuple[str, np.ndarray, int]] = [
+            ("acc_B1_S1024_t8", rng.standard_normal((1024, 512), dtype=np.float32), 8),
+            ("acc_B1_S512_t8", rng.standard_normal((512, 512), dtype=np.float32), 8),
+            ("acc_B4_S256_t8", rng.standard_normal((4, 256, 512), dtype=np.float32), 8),
+            ("acc_B8_S64_t8", rng.standard_normal((8, 64, 512), dtype=np.float32), 8),
+            ("acc_B1_S128_t8", rng.standard_normal((128, 512), dtype=np.float32), 8),
+            ("sp_B8_S32_t8", rng.standard_normal((8, 32, 512), dtype=np.float32), 8),
+        ]
+        refs = [enc24.encode_hidden(arr, n_threads=nt) for _, arr, nt in workloads]
+        assert 0 < enc24.peak_workspace_bytes <= cap_bytes
+        assert 0 < enc24.workspace_bytes <= cap_bytes
+
+        bar = threading.Barrier(len(workloads))
+
+        def _run(idx: int) -> tuple[int, np.ndarray]:
+            _, arr, nt = workloads[idx]
+            bar.wait(timeout=30.0)
+            return idx, enc24.encode_hidden(arr, n_threads=nt)
+
+        with ThreadPoolExecutor(max_workers=len(workloads)) as ex:
+            results = list(ex.map(_run, range(len(workloads))))
+
+        for idx, got in results:
+            label = workloads[idx][0]
+            ref = refs[idx]
+            assert got.shape == ref.shape
+            assert _min_cos64(got, ref) >= 0.999999, f"concurrent {label}: min_cos mismatch"
+            assert float(np.max(np.abs(got - ref))) <= 2e-5, f"concurrent {label}: max_abs mismatch"
+
+        assert 0 < enc24.peak_workspace_bytes <= cap_bytes, (
+            f"Peak workspace {enc24.peak_workspace_bytes / (1024*1024):.2f} MiB > 256 MiB"
+        )
+        assert 0 < enc24.workspace_bytes <= cap_bytes, (
+            f"Retained workspace {enc24.workspace_bytes / (1024*1024):.2f} MiB > 256 MiB"
+        )
+
+
+
 
