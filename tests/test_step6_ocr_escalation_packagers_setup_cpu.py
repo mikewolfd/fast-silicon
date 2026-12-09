@@ -128,23 +128,36 @@ def test_qwen3_hutchinson_kkt_packager_and_qwen4_fp16_scales(tmp_path: Path) -> 
     out_dir = tmp_path / "q3_packed"
     rep = pack_qwen3_hutchinson_kkt_checkpoint(src_dir, out_dir, kkt_json=kkt_json, device="cpu")
     assert rep.layers_4b == (0,) and rep.layers_3b == (1,)
-    assert rep.scale_dtype == "float16"
+    assert rep.scale_dtype == "bfloat16"
     assert rep.tensors_requantized == 6
     out_loaded = mx.load(str(out_dir / "model.safetensors"))
-    assert out_loaded["model.layers.0.mlp.gate_proj.scales"].dtype == mx.float16
-    assert out_loaded["model.layers.1.mlp.down_proj.scales"].dtype == mx.float16
+    assert out_loaded["model.layers.0.mlp.gate_proj.scales"].dtype == mx.bfloat16
+    assert out_loaded["model.layers.1.mlp.down_proj.scales"].dtype == mx.bfloat16
     cfg_out = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
     assert cfg_out["quantization"]["model.layers.0.mlp.gate_proj"]["bits"] == 4
     assert cfg_out["quantization"]["model.layers.1.mlp.down_proj"]["bits"] == 3
 
-    # Verify Qwen4 _slice_or_quantize_experts emits FP16 scales by default when safe, and BF16 on >32768 overflow
+    # Explicit opt-in float16 scales also emit float16 when safe
+    out_dir_f16 = tmp_path / "q3_packed_f16"
+    rep_f16 = pack_qwen3_hutchinson_kkt_checkpoint(
+        src_dir, out_dir_f16, kkt_json=kkt_json, scale_dtype="float16", device="cpu"
+    )
+    assert rep_f16.scale_dtype == "float16"
+    out_loaded_f16 = mx.load(str(out_dir_f16 / "model.safetensors"))
+    assert out_loaded_f16["model.layers.0.mlp.gate_proj.scales"].dtype == mx.float16
+
+    # Verify Qwen4 _slice_or_quantize_experts defaults to BF16 for bits<=4, emits FP16 on opt-in when safe, and falls back to BF16 on >32768 overflow
     proj_safe = {"weight": mx.array((rng.standard_normal((4, 64, 64)) * 0.05).astype(np.float32)).astype(mx.bfloat16)}
-    (_, s_fp16, _), exact = _slice_or_quantize_experts(proj_safe, np.array([0, 1]), target_bits=3)
-    assert not exact and s_fp16.dtype == mx.float16
+    (_, s_def, _), exact = _slice_or_quantize_experts(proj_safe, np.array([0, 1]), target_bits=3)
+    assert not exact and s_def.dtype == mx.bfloat16
+    (_, s_fp16, _), exact_f16 = _slice_or_quantize_experts(
+        proj_safe, np.array([0, 1]), target_bits=3, scale_dtype="float16"
+    )
+    assert not exact_f16 and s_fp16.dtype == mx.float16
 
     w_huge = np.ones((2, 64, 64), dtype=np.float32) * 50000.0
     proj_huge = {"weight": mx.array(w_huge).astype(mx.bfloat16)}
-    (_, s_bf16, _), _ = _slice_or_quantize_experts(proj_huge, np.array([0]), target_bits=3)
+    (_, s_bf16, _), _ = _slice_or_quantize_experts(proj_huge, np.array([0]), target_bits=3, scale_dtype="float16")
     assert s_bf16.dtype == mx.bfloat16
 
 

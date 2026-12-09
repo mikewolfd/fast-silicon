@@ -57,12 +57,14 @@ from .tokenizer import DEFAULT_KEPT_VOCAB_SIZE, FULL_VOCAB_SIZE, VocabRemapper
 
 try:
     from fast_shared.moe_qmv_metal import (
+        compute_mixed_prefill_split,
         gather_qmm_mixed_prefill,
         moe_qmv_mixed_switch_glu,
         moe_qmv_uniform_switch_glu,
         supports_moe_qmv_metal,
     )
 except ImportError:
+    compute_mixed_prefill_split = None  # type: ignore[assignment]
     gather_qmm_mixed_prefill = None  # type: ignore[assignment]
     moe_qmv_mixed_switch_glu = None  # type: ignore[assignment]
     moe_qmv_uniform_switch_glu = None  # type: ignore[assignment]
@@ -1043,6 +1045,12 @@ class Gemma4SwitchGLU:
         inv_order = mx.argsort(order)
         rhs_indices = flat_experts[order]
         lhs_indices = (order // k_top).astype(mx.uint32)
+        split = (
+            compute_mixed_prefill_split(rhs_indices, self._mixed_n_hot)
+            if compute_mixed_prefill_split is not None
+            and 0 < self._mixed_n_hot < self._num_experts
+            else None
+        )
 
         gu = gather_qmm_mixed_prefill(
             x_flat,
@@ -1053,6 +1061,7 @@ class Gemma4SwitchGLU:
             n_hot=self._mixed_n_hot,
             num_experts=self._num_experts,
             n_dim=2 * self._interm_size,
+            split=split,
         )
         if mx.default_device() == mx.gpu:
             act = fused_geglu_split(gu)
@@ -1069,6 +1078,7 @@ class Gemma4SwitchGLU:
             n_hot=self._mixed_n_hot,
             num_experts=self._num_experts,
             n_dim=in_dim,
+            split=split,
         )
         y = y_sorted[inv_order].reshape((*orig_idx_shape, in_dim))
         return (
