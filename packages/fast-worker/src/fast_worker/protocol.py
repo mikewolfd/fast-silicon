@@ -21,6 +21,7 @@ from .models import (
     NodeRecord,
     NodeTelemetry,
     QueueConfig,
+    sanitize_log_line,
 )
 
 # ---------------------------------------------------------------------------
@@ -49,6 +50,7 @@ DEFAULT_LOG_WAIT_MS = 1000
 
 ROUTE_HEALTH = "/v1/health"
 ROUTE_STATUS = "/v1/status"
+ROUTE_GC = "/v1/gc"
 
 ROUTE_NODES = "/v1/nodes"
 ROUTE_NODES_REGISTER = "/v1/nodes/register"
@@ -293,6 +295,168 @@ def _wire_int(value: Any, field_name: str) -> int:
         raise ValidationError(f"{field_name} must be a valid integer, got {value!r}") from exc
 
 
+def build_submit_payload(spec: JobSpec) -> dict[str, Any]:
+    """Serialize a JobSpec into the ``POST /v1/jobs`` wire payload."""
+    spec.validate()
+    return spec.to_dict()
+
+
+@dataclass
+class SubmitJobResult:
+    """Response wrapper for ``POST /v1/jobs`` supporting idempotent dedupe metadata."""
+
+    job: JobRecord
+    deduped: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "job": self.job.to_dict(),
+            "deduped": bool(self.deduped),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SubmitJobResult:
+        if not isinstance(data, Mapping):
+            raise ValidationError("SubmitJobResult payload must be a mapping")
+        if "job" in data and isinstance(data["job"], (Mapping, JobRecord)):
+            raw_job = data["job"]
+            job = (
+                raw_job
+                if isinstance(raw_job, JobRecord)
+                else JobRecord.from_dict(raw_job)
+            )
+            deduped = _wire_bool(data.get("deduped", False), "deduped")
+            return cls(job=job, deduped=deduped)
+        # Backward-compatible flattened JobRecord payload.
+        job = JobRecord.from_dict(data)
+        deduped = _wire_bool(data.get("deduped", False), "deduped")
+        return cls(job=job, deduped=deduped)
+
+
+@dataclass
+class JobHeartbeatPayload:
+    """Request payload for ``POST /v1/jobs/{job_id}/heartbeat`` with live liveness fields."""
+
+    node_id: str
+    fencing_token: int
+    lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC
+    last_output_at: float | None = None
+    last_log_line: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "node_id": self.node_id,
+            "fencing_token": int(self.fencing_token),
+            "lease_ttl_sec": float(self.lease_ttl_sec),
+        }
+        if self.last_output_at is not None:
+            payload["last_output_at"] = float(self.last_output_at)
+        if self.last_log_line is not None:
+            payload["last_log_line"] = sanitize_log_line(self.last_log_line)
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> JobHeartbeatPayload:
+        if not isinstance(data, Mapping):
+            raise ValidationError("JobHeartbeatPayload payload must be a mapping")
+        node_id = data.get("node_id")
+        if not isinstance(node_id, str) or not node_id.strip():
+            raise ValidationError("node_id must be a non-empty string")
+        fencing_token = _wire_int(data.get("fencing_token"), "fencing_token")
+        lease_ttl_sec = _wire_float(
+            data.get("lease_ttl_sec", DEFAULT_LEASE_TTL_SEC), "lease_ttl_sec"
+        )
+        assert lease_ttl_sec is not None
+        if lease_ttl_sec <= 0.0:
+            raise ValidationError("lease_ttl_sec must be > 0")
+        last_output_at = _wire_float(
+            data.get("last_output_at"), "last_output_at", allow_none=True
+        )
+        raw_line = data.get("last_log_line")
+        if raw_line is not None and not isinstance(raw_line, str):
+            raise ValidationError("last_log_line must be a string or None")
+        return cls(
+            node_id=node_id,
+            fencing_token=fencing_token,
+            lease_ttl_sec=lease_ttl_sec,
+            last_output_at=last_output_at,
+            last_log_line=sanitize_log_line(raw_line),
+        )
+
+
+@dataclass
+class GcRequest:
+    """Request payload for ``POST /v1/gc``."""
+
+    older_than_sec: float = 7.0 * 86400.0
+    dry_run: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "older_than_sec": float(self.older_than_sec),
+            "dry_run": bool(self.dry_run),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> GcRequest:
+        if not isinstance(data, Mapping):
+            raise ValidationError("GcRequest payload must be a mapping")
+        older_than_sec = _wire_float(
+            data.get("older_than_sec", 7.0 * 86400.0), "older_than_sec"
+        )
+        assert older_than_sec is not None
+        if older_than_sec < 0.0:
+            raise ValidationError("older_than_sec must be >= 0")
+        dry_run = _wire_bool(data.get("dry_run", False), "dry_run")
+        return cls(older_than_sec=older_than_sec, dry_run=dry_run)
+
+
+@dataclass
+class GcResult:
+    """Response payload for ``POST /v1/gc``."""
+
+    dry_run: bool = False
+    older_than_sec: float = 0.0
+    pruned_jobs: int = 0
+    pruned_job_ids: list[str] = field(default_factory=list)
+    removed_files: int = 0
+    freed_bytes: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dry_run": bool(self.dry_run),
+            "older_than_sec": float(self.older_than_sec),
+            "pruned_jobs": int(self.pruned_jobs),
+            "pruned_job_ids": list(self.pruned_job_ids),
+            "removed_files": int(self.removed_files),
+            "freed_bytes": int(self.freed_bytes),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> GcResult:
+        if not isinstance(data, Mapping):
+            raise ValidationError("GcResult payload must be a mapping")
+        dry_run = _wire_bool(data.get("dry_run", False), "dry_run")
+        older_than_sec = _wire_float(data.get("older_than_sec", 0.0), "older_than_sec")
+        assert older_than_sec is not None
+        pruned_jobs = _wire_int(data.get("pruned_jobs", 0), "pruned_jobs")
+        raw_ids = data.get("pruned_job_ids", [])
+        if not isinstance(raw_ids, (list, tuple)) or not all(
+            isinstance(item, str) for item in raw_ids
+        ):
+            raise ValidationError("pruned_job_ids must be a list of strings")
+        removed_files = _wire_int(data.get("removed_files", 0), "removed_files")
+        freed_bytes = _wire_int(data.get("freed_bytes", 0), "freed_bytes")
+        return cls(
+            dry_run=dry_run,
+            older_than_sec=older_than_sec,
+            pruned_jobs=pruned_jobs,
+            pruned_job_ids=list(raw_ids),
+            removed_files=removed_files,
+            freed_bytes=freed_bytes,
+        )
+
+
 @dataclass
 class ClaimResult:
     """Response payload for ``POST /v1/jobs/claim`` and ``StateStore.claim_next_job``."""
@@ -416,6 +580,7 @@ class ClusterStatus:
     jobs: list[JobRecord] = field(default_factory=list)
     rankings: list[dict[str, Any]] = field(default_factory=list)
     server_time: float = 0.0
+    etas: dict[str, dict[str, float]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -424,6 +589,10 @@ class ClusterStatus:
             "jobs": [j.to_dict() for j in self.jobs],
             "rankings": [dict(r) for r in self.rankings],
             "server_time": float(self.server_time),
+            "etas": {
+                str(jid): {str(k): float(v) for k, v in vals.items()}
+                for jid, vals in self.etas.items()
+            },
         }
 
     @classmethod
@@ -434,6 +603,7 @@ class ClusterStatus:
         raw_queues = data.get("queues", [])
         raw_jobs = data.get("jobs", [])
         raw_rankings = data.get("rankings", [])
+        raw_etas = data.get("etas", {})
         if not isinstance(raw_nodes, (list, tuple)):
             raise ValidationError("ClusterStatus.nodes must be a list")
         if not isinstance(raw_queues, (list, tuple)):
@@ -442,6 +612,20 @@ class ClusterStatus:
             raise ValidationError("ClusterStatus.jobs must be a list")
         if not isinstance(raw_rankings, (list, tuple)):
             raise ValidationError("ClusterStatus.rankings must be a list")
+        if raw_etas is None:
+            raw_etas = {}
+        if not isinstance(raw_etas, Mapping):
+            raise ValidationError("ClusterStatus.etas must be a mapping")
+        etas: dict[str, dict[str, float]] = {}
+        for jid, entry in raw_etas.items():
+            if not isinstance(jid, str) or not isinstance(entry, Mapping):
+                raise ValidationError("ClusterStatus.etas entries must map job_id to metric dict")
+            parsed_entry: dict[str, float] = {}
+            for metric_k, metric_v in entry.items():
+                val = _wire_float(metric_v, f"etas[{jid!r}][{metric_k!r}]")
+                assert val is not None
+                parsed_entry[str(metric_k)] = val
+            etas[jid] = parsed_entry
         rankings: list[dict[str, Any]] = []
         for r in raw_rankings:
             if not isinstance(r, Mapping):
@@ -464,6 +648,7 @@ class ClusterStatus:
             ],
             rankings=rankings,
             server_time=server_time,
+            etas=etas,
         )
 
 

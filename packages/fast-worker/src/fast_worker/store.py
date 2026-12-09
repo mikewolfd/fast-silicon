@@ -38,6 +38,7 @@ from .models import (
     NodeTelemetry,
     QueueConfig,
     QuiesceMode,
+    sanitize_log_line,
 )
 from .protocol import (
     DEFAULT_LEASE_TTL_SEC,
@@ -48,7 +49,7 @@ from .protocol import (
     NotFoundError,
     ValidationError,
 )
-from .scheduler import BoPFAgedSJFPolicy, SchedulingPolicy
+from .scheduler import BoPFAgedSJFPolicy, SchedulingPolicy, estimate_queue_etas
 
 _TUNABLE_JOB_FIELDS: frozenset[str] = frozenset(
     {
@@ -70,6 +71,7 @@ _UPDATABLE_NODE_FIELDS: frozenset[str] = frozenset(
         "drain",
         "max_uma_fraction",
         "swap_delta_halt_mib",
+        "min_free_swap_mb",
         "thermal_backpressure_level",
         "cltm_clamp_threshold",
         "legacy_gpu_lock_path",
@@ -151,7 +153,11 @@ CREATE TABLE IF NOT EXISTS jobs (
     exit_code INTEGER,
     failure_reason TEXT,
     receipt_json TEXT,
-    artifact_ids_json TEXT NOT NULL DEFAULT '[]'
+    artifact_ids_json TEXT NOT NULL DEFAULT '[]',
+    dedupe_key TEXT,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    last_output_at REAL,
+    last_log_line TEXT
 );
 
 CREATE TABLE IF NOT EXISTS job_deps (
@@ -216,6 +222,44 @@ def _validate_lease_ttl(lease_ttl_sec: Any) -> float:
     if not math.isfinite(ttl) or ttl <= 0.0:
         raise ValidationError("lease_ttl_sec must be a finite number > 0")
     return ttl
+
+
+def _validate_optional_finite_float(value: Any, field_name: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValidationError(f"{field_name} must be a finite number or None")
+    res = float(value)
+    if not math.isfinite(res):
+        raise ValidationError(f"{field_name} must be a finite number or None")
+    return res
+
+
+def _median_float(values: list[float]) -> float:
+    ordered = sorted(values)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2 == 1:
+        return ordered[mid]
+    return 0.5 * (ordered[mid - 1] + ordered[mid])
+
+
+def _is_safe_path_segment(segment: str) -> bool:
+    return (
+        bool(segment)
+        and segment not in (".", "..")
+        and "/" not in segment
+        and "\\" not in segment
+        and "\x00" not in segment
+    )
+
+
+def _is_safe_within(path: Path, root_resolved: Path) -> bool:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    return resolved != root_resolved and resolved.is_relative_to(root_resolved)
 
 
 def _canonical_db_path(db_path: str | Path) -> str:
@@ -304,6 +348,24 @@ class StateStore:
             if not self._is_memory:
                 conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(_SCHEMA_SQL)
+
+            # Idempotent schema migration for pre-existing SQLite databases.
+            existing_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(jobs);").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("dedupe_key", "TEXT"),
+                ("tags_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("last_output_at", "REAL"),
+                ("last_log_line", "TEXT"),
+            ):
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE jobs ADD COLUMN {col_name} {col_ddl};")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jobs_dedupe_key ON jobs(dedupe_key);"
+            )
+
             now = time.time()
             defaults = [
                 QueueConfig(
@@ -325,6 +387,18 @@ class StateStore:
                     max_concurrent=1,
                     default_quiesce=QuiesceMode.NONE,
                     default_core_tier=CoreTier.AUTO,
+                    updated_at=now,
+                ),
+                QueueConfig(
+                    name="mem",
+                    max_concurrent=1,
+                    aging_half_life_sec=600.0,
+                    bopf_max_jumps=4,
+                    default_quiesce=QuiesceMode.NONE,
+                    default_core_tier=CoreTier.AUTO,
+                    coexec_cpu_during_gpu_decode=0,
+                    coexec_cpu_during_gpu_prefill=2,
+                    coexec_ane_light_during_gpu=1,
                     updated_at=now,
                 ),
             ]
@@ -462,6 +536,9 @@ class StateStore:
         spec = JobSpec.from_dict(json.loads(row["spec_json"]))
         receipt = json.loads(row["receipt_json"]) if row["receipt_json"] else None
         artifact_ids = json.loads(row["artifact_ids_json"]) if row["artifact_ids_json"] else []
+        row_keys = set(row.keys())
+        raw_last_output = row["last_output_at"] if "last_output_at" in row_keys else None
+        raw_last_line = row["last_log_line"] if "last_log_line" in row_keys else None
         return JobRecord(
             job_id=str(row["job_id"]),
             spec=spec,
@@ -483,6 +560,10 @@ class StateStore:
             failure_reason=row["failure_reason"],
             receipt=receipt,
             artifact_ids=list(artifact_ids),
+            last_output_at=(
+                float(raw_last_output) if raw_last_output is not None else None
+            ),
+            last_log_line=str(raw_last_line) if raw_last_line is not None else None,
         )
 
     # ------------------------------------------------------------------
@@ -747,13 +828,107 @@ class StateStore:
             (queue_name, default_conc, now),
         )
 
-    def submit_job(
+    @staticmethod
+    def _estimate_duration_from_rows(
+        rows: list[sqlite3.Row],
+        label: str | None,
+        chip_family: str | None = None,
+        limit: int = 10,
+    ) -> float | None:
+        if not isinstance(label, str) or not label.strip():
+            return None
+        target_label = label.strip()
+        target_chip = (
+            chip_family.strip().lower()
+            if isinstance(chip_family, str) and chip_family.strip()
+            else None
+        )
+        sample_limit = max(1, int(limit))
+        chip_samples: list[float] = []
+        all_samples: list[float] = []
+
+        for row in rows:
+            try:
+                spec_d = json.loads(row["spec_json"])
+            except (TypeError, ValueError):
+                continue
+            if str(spec_d.get("label", "")).strip() != target_label:
+                continue
+            started = row["started_at"]
+            finished = row["finished_at"]
+            if started is None or finished is None:
+                continue
+            dur = float(finished) - float(started)
+            if not math.isfinite(dur) or dur < 0.0:
+                continue
+            clamped = min(86400.0, max(1.0, dur))
+            if len(all_samples) < sample_limit:
+                all_samples.append(clamped)
+            if target_chip is not None and len(chip_samples) < sample_limit:
+                caps_raw = row["caps_json"]
+                if caps_raw:
+                    try:
+                        caps_d = json.loads(caps_raw)
+                        row_chip = str(caps_d.get("chip_family", "")).strip().lower()
+                    except (TypeError, ValueError):
+                        row_chip = ""
+                    if row_chip == target_chip:
+                        chip_samples.append(clamped)
+            if len(all_samples) >= sample_limit and (
+                target_chip is None or len(chip_samples) >= sample_limit
+            ):
+                break
+
+        if target_chip is not None and len(chip_samples) >= 2:
+            chosen = chip_samples
+        elif all_samples:
+            chosen = all_samples
+        else:
+            return None
+        med = _median_float(chosen)
+        return round(min(86400.0, max(1.0, med)), 3)
+
+    def estimate_duration_from_history(
+        self,
+        label: str | None,
+        chip_family: str | None = None,
+        limit: int = 10,
+    ) -> float | None:
+        """Estimate job runtime from recent succeeded jobs with matching ``label``.
+
+        Prefers samples executed on ``chip_family`` when at least 2 matching samples
+        exist; otherwise falls back to recent succeeded runs across any chip. Returns
+        median ``(finished_at - started_at)`` clamped to ``[1.0, 86400.0]`` or ``None``.
+        """
+        if not isinstance(label, str) or not label.strip():
+            return None
+        rows = self._read_execute(
+            """
+            SELECT j.spec_json, j.started_at, j.finished_at, n.caps_json
+            FROM jobs j
+            LEFT JOIN nodes n ON n.node_id = j.node_id
+            WHERE j.state = ? AND j.started_at IS NOT NULL AND j.finished_at IS NOT NULL
+            ORDER BY j.finished_at DESC, j.job_id DESC
+            """,
+            (str(JobState.SUCCEEDED),),
+        )
+        return self._estimate_duration_from_rows(
+            rows, label, chip_family=chip_family, limit=limit
+        )
+
+    def submit_job_with_dedupe(
         self,
         spec: JobSpec,
         *,
         job_id: str | None = None,
         now: float | None = None,
-    ) -> JobRecord:
+    ) -> tuple[JobRecord, bool]:
+        """Submit a job with optional idempotent ``dedupe_key`` matching and ``est_sec_auto``.
+
+        Returns ``(job, was_deduped)``. When ``spec.dedupe_key`` matches an active
+        (``pending``, ``queued``, or ``running``) job, returns ``(existing_job, True)``
+        without inserting a duplicate row.
+        """
         spec.validate()
         ts = float(now if now is not None else time.time())
         jid = job_id if job_id is not None else f"job-{uuid.uuid4().hex[:12]}"
@@ -766,6 +941,20 @@ class StateStore:
             raise ValidationError("job cannot depend on itself")
 
         with self._write_tx() as tx:
+            if spec.dedupe_key is not None:
+                active_placeholders = ",".join("?" for _ in ACTIVE_JOB_STATES)
+                dup_row = tx.execute(
+                    f"""
+                    SELECT * FROM jobs
+                    WHERE dedupe_key = ? AND state IN ({active_placeholders})
+                    ORDER BY created_at DESC, job_id DESC
+                    LIMIT 1
+                    """,
+                    (spec.dedupe_key, *(str(s) for s in ACTIVE_JOB_STATES)),
+                ).fetchone()
+                if dup_row is not None:
+                    return self._row_to_job(dup_row), True
+
             existing = tx.execute("SELECT 1 FROM jobs WHERE job_id = ?", (jid,)).fetchone()
             if existing is not None:
                 raise ConflictError(f"job {jid!r} already exists")
@@ -810,6 +999,31 @@ class StateStore:
             spec_to_store = JobSpec.from_dict(spec.to_dict())
             spec_to_store.depends_on = unique_deps
 
+            if spec_to_store.est_sec_auto and spec_to_store.label.strip():
+                raw_chip = spec_to_store.require.get("chip_family")
+                if not isinstance(raw_chip, str):
+                    raw_chip = spec_to_store.prefer.get("chip_family")
+                chip_hint = raw_chip if isinstance(raw_chip, str) else None
+                hist_rows = tx.execute(
+                    """
+                    SELECT j.spec_json, j.started_at, j.finished_at, n.caps_json
+                    FROM jobs j
+                    LEFT JOIN nodes n ON n.node_id = j.node_id
+                    WHERE j.state = ? AND j.started_at IS NOT NULL AND j.finished_at IS NOT NULL
+                    ORDER BY j.finished_at DESC, j.job_id DESC
+                    """,
+                    (str(JobState.SUCCEEDED),),
+                ).fetchall()
+                calibrated = self._estimate_duration_from_rows(
+                    hist_rows, spec_to_store.label, chip_family=chip_hint
+                )
+                if calibrated is not None:
+                    spec_to_store.est_sec = calibrated
+                    spec_to_store.max_wait_sec = max(
+                        spec_to_store.effective_max_wait_sec,
+                        3.0 * calibrated,
+                    )
+
             tx.execute(
                 """
                 INSERT INTO jobs (
@@ -817,13 +1031,15 @@ class StateStore:
                     workload_class, spec_json, created_at, enqueued_at, started_at,
                     finished_at, not_before, node_id, fencing_token, lease_expires_at,
                     cancel_requested, attempts, jumps_suffered, exit_code,
-                    failure_reason, receipt_json, artifact_ids_json
+                    failure_reason, receipt_json, artifact_ids_json,
+                    dedupe_key, tags_json, last_output_at, last_log_line
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, NULL,
                     ?, NULL, NULL, 0, NULL,
                     0, 0, 0, NULL,
-                    ?, NULL, '[]'
+                    ?, NULL, '[]',
+                    ?, ?, NULL, NULL
                 )
                 """,
                 (
@@ -840,6 +1056,8 @@ class StateStore:
                     ts,
                     finished_at,
                     failure_reason,
+                    spec_to_store.dedupe_key,
+                    json.dumps(list(spec_to_store.tags)),
                 ),
             )
             for dep_id in unique_deps:
@@ -849,7 +1067,17 @@ class StateStore:
                 )
             row = tx.execute("SELECT * FROM jobs WHERE job_id = ?", (jid,)).fetchone()
             assert row is not None
-            return self._row_to_job(row)
+            return self._row_to_job(row), False
+
+    def submit_job(
+        self,
+        spec: JobSpec,
+        *,
+        job_id: str | None = None,
+        now: float | None = None,
+    ) -> JobRecord:
+        job, _ = self.submit_job_with_dedupe(spec, job_id=job_id, now=now)
+        return job
 
     def claim_next_job(
         self,
@@ -1076,6 +1304,43 @@ class StateStore:
                 f"lease expired for job {job.job_id} at {job.lease_expires_at:.3f} (now={now:.3f})"
             )
 
+    def update_job_liveness(
+        self,
+        job_id: str,
+        fencing_token: int,
+        *,
+        last_output_at: float | None = None,
+        last_log_line: str | None = None,
+    ) -> bool:
+        """Persist live output timestamp and sanitized tail line for an active job lease."""
+        parsed_out = _validate_optional_finite_float(last_output_at, "last_output_at")
+        if last_log_line is not None and not isinstance(last_log_line, str):
+            raise ValidationError("last_log_line must be a string or None")
+        sanitized_line = sanitize_log_line(last_log_line)
+
+        with self._write_tx() as tx:
+            row = tx.execute(
+                "SELECT state, fencing_token, last_output_at, last_log_line FROM jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if (
+                row is None
+                or str(row["state"]) != str(JobState.RUNNING)
+                or int(row["fencing_token"]) != int(fencing_token)
+            ):
+                return False
+            next_out = parsed_out if parsed_out is not None else row["last_output_at"]
+            next_line = sanitized_line if sanitized_line is not None else row["last_log_line"]
+            cur = tx.execute(
+                """
+                UPDATE jobs
+                SET last_output_at = ?, last_log_line = ?
+                WHERE job_id = ? AND state = ? AND fencing_token = ?
+                """,
+                (next_out, next_line, job_id, str(JobState.RUNNING), int(fencing_token)),
+            )
+            return cur.rowcount > 0
+
     def renew_lease(
         self,
         job_id: str,
@@ -1083,8 +1348,15 @@ class StateStore:
         fencing_token: int,
         now: float | None = None,
         lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+        *,
+        last_output_at: float | None = None,
+        last_log_line: str | None = None,
     ) -> dict[str, Any]:
         ttl_sec = _validate_lease_ttl(lease_ttl_sec)
+        parsed_out = _validate_optional_finite_float(last_output_at, "last_output_at")
+        if last_log_line is not None and not isinstance(last_log_line, str):
+            raise ValidationError("last_log_line must be a string or None")
+        sanitized_line = sanitize_log_line(last_log_line)
         ts = float(now if now is not None else time.time())
 
         with self._write_tx() as tx:
@@ -1095,9 +1367,15 @@ class StateStore:
             self._assert_fencing(job, node_id, fencing_token, ts, check_expiry=True)
 
             new_expiry = ts + ttl_sec
+            next_out = parsed_out if parsed_out is not None else job.last_output_at
+            next_line = sanitized_line if sanitized_line is not None else job.last_log_line
             tx.execute(
-                "UPDATE jobs SET lease_expires_at = ? WHERE job_id = ?",
-                (new_expiry, job_id),
+                """
+                UPDATE jobs
+                SET lease_expires_at = ?, last_output_at = ?, last_log_line = ?
+                WHERE job_id = ?
+                """,
+                (new_expiry, next_out, next_line, job_id),
             )
             return {
                 "abort": False,
@@ -1167,7 +1445,9 @@ class StateStore:
                         lease_expires_at = NULL,
                         attempts = ?,
                         fencing_token = ?,
-                        failure_reason = ?
+                        failure_reason = ?,
+                        last_output_at = NULL,
+                        last_log_line = NULL
                     WHERE job_id = ?
                     """,
                     (
@@ -1355,7 +1635,9 @@ class StateStore:
                         exit_code = ?,
                         failure_reason = ?,
                         receipt_json = ?,
-                        artifact_ids_json = ?
+                        artifact_ids_json = ?,
+                        last_output_at = NULL,
+                        last_log_line = NULL
                     WHERE job_id = ?
                     """,
                     (
@@ -1434,7 +1716,9 @@ class StateStore:
                             enqueued_at = ?,
                             not_before = ?,
                             jumps_suffered = 0,
-                            failure_reason = 'lease_expired_requeued'
+                            failure_reason = 'lease_expired_requeued',
+                            last_output_at = NULL,
+                            last_log_line = NULL
                         WHERE job_id = ?
                         """,
                         (str(JobState.QUEUED), next_token, ts, not_before, job.job_id),
@@ -1608,6 +1892,7 @@ class StateStore:
         queue: str | None = None,
         node_id: str | None = None,
         group: str | None = None,
+        tag: str | None = None,
         include_terminal: bool = True,
         limit: int = 100,
     ) -> list[JobRecord]:
@@ -1632,7 +1917,8 @@ class StateStore:
             f"SELECT * FROM jobs {where} "
             "ORDER BY created_at DESC, job_id DESC"
         )
-        if group is None and limit > 0:
+        needs_post_filter = (group is not None) or (tag is not None)
+        if not needs_post_filter and limit > 0:
             sql += " LIMIT ?"
             params.append(int(limit))
 
@@ -1640,8 +1926,11 @@ class StateStore:
         jobs = [self._row_to_job(r) for r in rows]
         if group is not None:
             jobs = [j for j in jobs if j.group == group]
-            if limit > 0:
-                jobs = jobs[: int(limit)]
+        if tag is not None:
+            cleaned_tag = tag.strip()
+            jobs = [j for j in jobs if cleaned_tag in j.tags]
+        if needs_post_filter and limit > 0:
+            jobs = jobs[: int(limit)]
         return jobs
 
     def build_cluster_status(
@@ -1651,49 +1940,65 @@ class StateStore:
         include_why: bool = False,
         include_terminal: bool = False,
         queue: str | None = None,
+        tag: str | None = None,
         limit: int = 100,
         now: float | None = None,
     ) -> ClusterStatus:
         """Strictly read-only cluster snapshot for ``GET /v1/status``."""
         ts = float(now if now is not None else time.time())
+        sched = policy if policy is not None else BoPFAgedSJFPolicy()
         nodes = self.list_nodes()
         queues = self.list_queues()
+        queue_map = {q.name: q for q in queues}
         jobs = self.list_jobs(
             queue=queue,
+            tag=tag,
             include_terminal=include_terminal,
             limit=limit,
         )
+
+        active_rows = self._read_execute(
+            "SELECT * FROM jobs WHERE state = ?", (str(JobState.RUNNING),)
+        )
+        all_active_jobs = [self._row_to_job(r) for r in active_rows]
+        if queue is not None:
+            queued_rows = self._read_execute(
+                "SELECT * FROM jobs WHERE state = ? AND queue = ?",
+                (str(JobState.QUEUED), queue),
+            )
+            eta_active = [j for j in all_active_jobs if j.queue == queue]
+        else:
+            queued_rows = self._read_execute(
+                "SELECT * FROM jobs WHERE state = ?",
+                (str(JobState.QUEUED),),
+            )
+            eta_active = all_active_jobs
+        queued_jobs = [self._row_to_job(r) for r in queued_rows]
+
         rankings: list[dict[str, Any]] = []
         if include_why:
-            sched = policy if policy is not None else BoPFAgedSJFPolicy()
-            active_rows = self._read_execute(
-                "SELECT * FROM jobs WHERE state = ?", (str(JobState.RUNNING),)
-            )
-            active_jobs = [self._row_to_job(r) for r in active_rows]
-            if queue is not None:
-                queued_rows = self._read_execute(
-                    "SELECT * FROM jobs WHERE state = ? AND queue = ?",
-                    (str(JobState.QUEUED), queue),
-                )
-            else:
-                queued_rows = self._read_execute(
-                    "SELECT * FROM jobs WHERE state = ?",
-                    (str(JobState.QUEUED),),
-                )
-            queued_jobs = [self._row_to_job(r) for r in queued_rows]
             rankings = sched.explain_ranking(
                 queued_jobs,
-                {q.name: q for q in queues},
+                queue_map,
                 nodes,
-                active_jobs,
+                all_active_jobs,
                 ts,
             )
+
+        etas = estimate_queue_etas(
+            [*eta_active, *queued_jobs],
+            queue_map,
+            nodes,
+            ts,
+            policy=sched,
+        )
         return ClusterStatus(
             nodes=nodes,
             queues=queues,
             jobs=jobs,
             rankings=rankings,
             server_time=ts,
+            etas=etas,
         )
 
     # ------------------------------------------------------------------
@@ -1950,4 +2255,188 @@ class StateStore:
             "deleted_paths": deleted_paths,
             "freed_bytes": freed_bytes,
             "remaining_bytes": max(0, total_bytes),
+        }
+
+    def gc_terminal_jobs(
+        self,
+        older_than_sec: float,
+        *,
+        state_dir: Path | str | None = None,
+        dry_run: bool = False,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Prune old terminal job rows and their per-job state_dir files.
+
+        Never touches active jobs (``pending``, ``queued``, ``running``) or terminal
+        jobs that still have active dependents. File removal is strictly bounded inside
+        ``state_dir`` via ``Path.resolve().is_relative_to(state_dir.resolve())``.
+        """
+        if isinstance(older_than_sec, bool) or not isinstance(older_than_sec, (int, float)):
+            raise ValidationError("older_than_sec must be a finite number >= 0")
+        age_sec = float(older_than_sec)
+        if not math.isfinite(age_sec) or age_sec < 0.0:
+            raise ValidationError("older_than_sec must be a finite number >= 0")
+        if not isinstance(dry_run, bool):
+            raise ValidationError("dry_run must be a boolean")
+
+        ts = float(now if now is not None else time.time())
+        cutoff = ts - age_sec
+        active_states = tuple(str(s) for s in ACTIVE_JOB_STATES)
+        terminal_states = tuple(str(s) for s in TERMINAL_JOB_STATES)
+        active_ph = ",".join("?" for _ in active_states)
+        term_ph = ",".join("?" for _ in terminal_states)
+
+        def _extract_bundle_id(spec_json: Any) -> str | None:
+            if not isinstance(spec_json, str):
+                return None
+            try:
+                spec_d = json.loads(spec_json)
+            except (TypeError, ValueError):
+                return None
+            bid = spec_d.get("bundle_id")
+            return bid if isinstance(bid, str) and bid.strip() else None
+
+        def _plan_candidates(
+            fetch: Any,
+        ) -> tuple[list[str], list[str]]:
+            prot_rows = fetch(
+                f"""
+                SELECT DISTINCT d.dep_job_id
+                FROM job_deps d
+                JOIN jobs c ON c.job_id = d.job_id
+                WHERE c.state IN ({active_ph})
+                """,
+                active_states,
+            )
+            protected_ids = {str(r["dep_job_id"]) for r in prot_rows}
+
+            cand_rows = fetch(
+                f"""
+                SELECT job_id, spec_json
+                FROM jobs
+                WHERE state IN ({term_ph})
+                  AND COALESCE(finished_at, enqueued_at, created_at) < ?
+                ORDER BY COALESCE(finished_at, enqueued_at, created_at) ASC, job_id ASC
+                """,
+                (*terminal_states, cutoff),
+            )
+            pruned_ids: list[str] = []
+            cand_bundles: set[str] = set()
+            for r in cand_rows:
+                jid = str(r["job_id"])
+                if jid in protected_ids:
+                    continue
+                pruned_ids.append(jid)
+                bid = _extract_bundle_id(r["spec_json"])
+                if bid is not None:
+                    cand_bundles.add(bid)
+
+            orphan_bundles: list[str] = []
+            if cand_bundles:
+                pruned_set = set(pruned_ids)
+                all_job_rows = fetch("SELECT job_id, spec_json FROM jobs", ())
+                still_referenced: set[str] = set()
+                for r in all_job_rows:
+                    if str(r["job_id"]) in pruned_set:
+                        continue
+                    bid = _extract_bundle_id(r["spec_json"])
+                    if bid is not None:
+                        still_referenced.add(bid)
+                orphan_bundles = sorted(cand_bundles - still_referenced)
+
+            return pruned_ids, orphan_bundles
+
+        if dry_run:
+            pruned_job_ids, orphan_bundle_ids = _plan_candidates(self._read_execute)
+        else:
+            with self._write_tx() as tx:
+                pruned_job_ids, orphan_bundle_ids = _plan_candidates(
+                    lambda sql, params: tx.execute(sql, params).fetchall()
+                )
+                if pruned_job_ids:
+                    tx.executemany(
+                        "DELETE FROM jobs WHERE job_id = ?",
+                        [(jid,) for jid in pruned_job_ids],
+                    )
+                if orphan_bundle_ids:
+                    tx.executemany(
+                        "DELETE FROM bundles WHERE bundle_id = ?",
+                        [(bid,) for bid in orphan_bundle_ids],
+                    )
+
+        removed_files = 0
+        freed_bytes = 0
+
+        if state_dir is not None and (pruned_job_ids or orphan_bundle_ids):
+            root_path = Path(state_dir)
+            if root_path.exists():
+                root_resolved = root_path.resolve()
+                candidates: list[Path] = []
+                for jid in pruned_job_ids:
+                    if not _is_safe_path_segment(jid):
+                        continue
+                    candidates.append(root_resolved / "logs" / f"{jid}.log")
+                    candidates.append(root_resolved / "artifacts" / jid)
+                for bid in orphan_bundle_ids:
+                    if not _is_safe_path_segment(bid):
+                        continue
+                    candidates.append(root_resolved / "bundles" / f"{bid}.tar.gz")
+                    candidates.append(root_resolved / "bundles" / f"{bid}.tgz")
+
+                for target in candidates:
+                    if not target.exists() and not target.is_symlink():
+                        continue
+                    if not _is_safe_within(target, root_resolved):
+                        continue
+
+                    if target.is_dir() and not target.is_symlink():
+                        dir_files = 0
+                        dir_bytes = 0
+                        for child in target.rglob("*"):
+                            if not _is_safe_within(child, root_resolved):
+                                continue
+                            if child.is_file() or child.is_symlink():
+                                dir_files += 1
+                                try:
+                                    if not child.is_symlink():
+                                        dir_bytes += child.stat().st_size
+                                except OSError:
+                                    pass
+                        if dry_run:
+                            removed_files += dir_files
+                            freed_bytes += dir_bytes
+                        else:
+                            try:
+                                import shutil
+
+                                shutil.rmtree(target)
+                                removed_files += dir_files
+                                freed_bytes += dir_bytes
+                            except OSError:
+                                pass
+                    else:
+                        file_bytes = 0
+                        try:
+                            if not target.is_symlink():
+                                file_bytes = target.stat().st_size
+                        except OSError:
+                            pass
+                        if dry_run:
+                            removed_files += 1
+                            freed_bytes += file_bytes
+                        else:
+                            try:
+                                target.unlink(missing_ok=True)
+                                removed_files += 1
+                                freed_bytes += file_bytes
+                            except OSError:
+                                pass
+
+        return {
+            "dry_run": dry_run,
+            "older_than_sec": age_sec,
+            "pruned_jobs": len(pruned_job_ids),
+            "pruned_job_ids": pruned_job_ids,
+            "removed_files": removed_files,
+            "freed_bytes": freed_bytes,
         }
