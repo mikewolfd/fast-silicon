@@ -1,0 +1,76 @@
+{
+  "status": "PASS",
+  "base_swap_mib": 23539.19,
+  "layer_a_static_defs": "AUDIT PASSED (0 errors, 0 warning(s))",
+  "layer_ab_official_audit": {
+    "rc": 0,
+    "wall_s": 243.72,
+    "max_rss_gib": 2.889,
+    "peak_fp_mib": 13.31,
+    "swap_before_mib": 23539.19,
+    "swap_after_mib": 27460.88,
+    "swap_delta_mib": 3921.69,
+    "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+  },
+  "layer_a_raw_kernel_expr_match": {
+    "w2m1_spec_vs_proof": "4/4 BIT-FOR-BIT IDENTICAL",
+    "d4liu_spec_vs_proof_shared3": "3/3 BIT-FOR-BIT IDENTICAL"
+  },
+  "layer_a_axioms": {
+    "checked": 4,
+    "all_standard": true,
+    "axioms": {
+      "d4_lattice_characterization": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "d4_nsm_exact": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "liu_theorem_B_recovers_hexagon_2d": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "minkowski_voronoi_facet_upper_bound": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ]
+    }
+  },
+  "layer_a_leanchecker": {
+    "rc": 0,
+    "wall_s": 20.51,
+    "max_rss_gib": 2.245,
+    "peak_fp_mib": 124.39,
+    "swap_before_mib": 33076.75,
+    "swap_after_mib": 27495.38,
+    "swap_delta_mib": -5581.37
+  },
+  "layer_a_leanchecker_paranoid": {
+    "rc": 0,
+    "wall_s": 25.39,
+    "max_rss_gib": 2.179,
+    "peak_fp_mib": 123.39,
+    "swap_before_mib": 27495.38,
+    "swap_after_mib": 26277.81,
+    "swap_delta_mib": -1217.57
+  },
+  "stripped_wave2_files": [
+    "scratch/thm_4d_lean4/verify/stripped_wave2/BW16FarkasShardDefs.stripped.lean",
+    "scratch/thm_4d_lean4/verify/stripped_wave2/BW16FarkasNormals.stripped.lean",
+    "scratch/thm_4d_lean4/verify/stripped_wave2/BW16FarkasS00.stripped.lean",
+    "scratch/thm_4d_lean4/verify/stripped_wave2/BW16FarkasS09.stripped.lean",
+    "scratch/thm_4d_lean4/verify/stripped_wave2/BW16FarkasAll1007Data.stripped.lean",
+    "scratch/thm_4d_lean4/verify/stripped_wave2/BW16FarkasAll1007Spec.stripped.lean",
+    "scratch/thm_4d_lean4/verify/stripped_wave2/BW16FarkasAll1007.stripped.lean",
+    "scratch/thm_4d_lean4/verify/stripped_wave2/D4LiuDefs.stripped.lean",
+    "scratch/thm_4d_lean4/verify/stripped_wave2/D4LiuW2M1Spec.stripped.lean",
+    "scratch/thm_4d_lean4/verify/stripped_wave2/D4LiuW2M1Proofs.stripped.lean"
+  ],
+  "final_swap_mib": 26269.81
+}
