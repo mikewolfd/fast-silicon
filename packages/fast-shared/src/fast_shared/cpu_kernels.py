@@ -1887,6 +1887,10 @@ struct ScoreId {
 };
 
 static inline bool is_better_hit(float sc_a, int32_t id_a, float sc_b, int32_t id_b) {
+    const bool na = std::isnan(sc_a);
+    const bool nb = std::isnan(sc_b);
+    if (na != nb) return !na;
+    if (na) return id_a < id_b;
     if (sc_a != sc_b) return sc_a > sc_b;
     return id_a < id_b;
 }
@@ -1904,7 +1908,7 @@ struct HitBetterFirst {
 };
 
 static inline void topk_push(FsVec<ScoreId>& heap, int eff_k, float score, int32_t id) {
-    if (eff_k <= 0) return;
+    if (eff_k <= 0 || std::isnan(score)) return;
     if (static_cast<int>(heap.size()) < eff_k) {
         heap.push_back(ScoreId{score, id});
         std::push_heap(heap.begin(), heap.end(), HitWorseFirst{});
@@ -2623,7 +2627,7 @@ struct FlatTopK {
     }
 
     inline void push(float score, int32_t id) {
-        if (cap <= 0) return;
+        if (cap <= 0 || std::isnan(score)) return;
         if (size < cap) {
             data[size++] = ScoreId{score, id};
             std::push_heap(data, data + size, HitWorseFirst{});
@@ -6281,38 +6285,56 @@ static void build_e8_lut18(
 
     for (int qi = 0; qi < Q; ++qi) {
         const float* qr = q_rot + static_cast<size_t>(qi) * D;
+        uint8_t* pd = out.data.data() + static_cast<size_t>(qi) * q_dstride;
+        uint8_t* px = out.x7.data() + static_cast<size_t>(qi) * q_xstride;
+        bool has_nonfinite = false;
+        for (int d = 0; d < D; ++d) {
+            if (!std::isfinite(qr[d])) { has_nonfinite = true; break; }
+        }
         float max_abs = 0.0f;
-        for (int e = 0; e < n_e8; ++e) {
-            const float* x = qr + e * 8;
-            const float xsum = ((x[0] + x[1]) + (x[2] + x[3])) + ((x[4] + x[5]) + (x[6] + x[7]));
-            float* dst = tmp.data() + static_cast<size_t>(e) * 65;
-            for (int k = 0; k < 16; ++k) {
-                const float ulo = static_cast<float>(k & 3) - 1.5f;
-                const float uhi = static_cast<float>((k >> 2) & 3) - 1.5f;
-                const float v0 = (ulo * x[0]) + (uhi * x[1]);
-                const float v1 = (ulo * x[2]) + (uhi * x[3]);
-                const float v2 = (ulo * x[4]) + (uhi * x[5]);
-                const float u7h = static_cast<float>((k >> 2) & 1) * 2.0f - 1.5f;
-                const float coset = static_cast<float>((k >> 3) & 1);
-                const float v3 = ((ulo * x[6]) + (u7h * x[7])) + ((sh0 + 1.5f + 0.5f * coset) * xsum);
-                dst[0  + k] = v0;
-                dst[16 + k] = v1;
-                dst[32 + k] = v2;
-                dst[48 + k] = v3;
-                max_abs = fs_max(max_abs, std::fabs(v0));
-                max_abs = fs_max(max_abs, std::fabs(v1));
-                max_abs = fs_max(max_abs, std::fabs(v2));
-                max_abs = fs_max(max_abs, std::fabs(v3));
+        if (!has_nonfinite) {
+            for (int e = 0; e < n_e8; ++e) {
+                const float* x = qr + e * 8;
+                const float xsum = ((x[0] + x[1]) + (x[2] + x[3])) + ((x[4] + x[5]) + (x[6] + x[7]));
+                if (!std::isfinite(xsum)) { has_nonfinite = true; break; }
+                float* dst = tmp.data() + static_cast<size_t>(e) * 65;
+                for (int k = 0; k < 16; ++k) {
+                    const float ulo = static_cast<float>(k & 3) - 1.5f;
+                    const float uhi = static_cast<float>((k >> 2) & 3) - 1.5f;
+                    const float v0 = (ulo * x[0]) + (uhi * x[1]);
+                    const float v1 = (ulo * x[2]) + (uhi * x[3]);
+                    const float v2 = (ulo * x[4]) + (uhi * x[5]);
+                    const float u7h = static_cast<float>((k >> 2) & 1) * 2.0f - 1.5f;
+                    const float coset = static_cast<float>((k >> 3) & 1);
+                    const float v3 = ((ulo * x[6]) + (u7h * x[7])) + ((sh0 + 1.5f + 0.5f * coset) * xsum);
+                    if (!std::isfinite(v0) || !std::isfinite(v1) || !std::isfinite(v2) || !std::isfinite(v3)) {
+                        has_nonfinite = true;
+                        break;
+                    }
+                    dst[0  + k] = v0;
+                    dst[16 + k] = v1;
+                    dst[32 + k] = v2;
+                    dst[48 + k] = v3;
+                    max_abs = fs_max(max_abs, std::fabs(v0));
+                    max_abs = fs_max(max_abs, std::fabs(v1));
+                    max_abs = fs_max(max_abs, std::fabs(v2));
+                    max_abs = fs_max(max_abs, std::fabs(v3));
+                }
+                if (has_nonfinite) break;
+                dst[64] = x[7];
+                max_abs = fs_max(max_abs, std::fabs(x[7]));
             }
-            dst[64] = x[7];
-            max_abs = fs_max(max_abs, std::fabs(x[7]));
+        }
+        if (has_nonfinite || !std::isfinite(max_abs)) {
+            out.scale[qi] = std::nanf("");
+            std::memset(pd, 0, q_dstride);
+            std::memset(px, 0, q_xstride);
+            continue;
         }
         const double s = (max_abs > 0.0f) ? (static_cast<double>(max_abs) / QMAX) : 0.0;
         const double inv_s = (max_abs > 0.0f) ? (QMAX / static_cast<double>(max_abs)) : 0.0;
         out.scale[qi] = static_cast<float>(s);
 
-        uint8_t* pd = out.data.data() + static_cast<size_t>(qi) * q_dstride;
-        uint8_t* px = out.x7.data() + static_cast<size_t>(qi) * q_xstride;
         for (int e = 0; e < n_e8; ++e) {
             const float* src = tmp.data() + static_cast<size_t>(e) * 65;
             uint8_t* eb0 = pd + static_cast<size_t>(e) * 192;
@@ -6367,7 +6389,7 @@ static void build_e8_lut18(
             s2 += static_cast<int32_t>(static_cast<int8_t>(x7_q[e * 4 + 2]));
         }
     }
-    const int32_t tot = (s2 << 12) + (s1 << 6) + s0;
+    const int32_t tot = (s2 * 4096) + (s1 * 64) + s0;
     const float acc = static_cast<float>(tot) * lut_scale;
     return (q_const + d_bias) + (acc * d_scale);
 }
@@ -6776,7 +6798,7 @@ static void e8_2b_scores_impl(
     const uint64_t* __restrict__ allow_bitset, int bitset_words,
     float* __restrict__ out_scores
 ) {
-    if (Q <= 0 || N <= 0 || D <= 0) return;
+    if (Q <= 0 || N <= 0 || D <= 0 || (D % 64) != 0) return;
     if (allow_bitset != nullptr && bitset_words <= 0) {
         for (int qi = 0; qi < Q; ++qi) {
             float* oq = out_scores + static_cast<size_t>(qi) * N;
@@ -6808,8 +6830,8 @@ static void e8_2b_scores_impl(
         const int n_tasks = (workers <= 1 || work < (1ULL << 18)) ? 1 : fs_min(workers, fs_max(1, n_tiles / 8));
 
         parallel_for_chunks(n_tasks, [&](int tid) {
-            const int t0 = (tid * n_tiles) / n_tasks;
-            const int t1 = ((tid + 1) * n_tiles) / n_tasks;
+            const int t0 = static_cast<int>((static_cast<int64_t>(tid) * n_tiles) / n_tasks);
+            const int t1 = static_cast<int>((static_cast<int64_t>(tid + 1) * n_tiles) / n_tasks);
             constexpr int SLAB = 64;
             for (int ts = t0; ts < t1; ts += SLAB) {
                 const int te = fs_min(t1, ts + SLAB);
@@ -7000,7 +7022,7 @@ static void e8_2b_topk_impl(
                 out_scores[static_cast<size_t>(qi) * top_k + k] = -1e30f;
             }
     };
-    if (N <= 0 || D <= 0 || (allow_bitset != nullptr && bitset_words <= 0)) {
+    if (N <= 0 || D <= 0 || (D % 64) != 0 || (allow_bitset != nullptr && bitset_words <= 0)) {
         fill_empty();
         return;
     }
@@ -7045,17 +7067,17 @@ static void e8_2b_topk_impl(
     for (int q_base = 0; q_base < Q; q_base += Q_CHUNK) {
         const int q_cnt = fs_min(Q_CHUNK, Q - q_base);
         build_e8_lut18(q_c_rot + static_cast<size_t>(q_base) * D, q_cnt, D, symmetric != 0, lut);
-        const uint64_t work = static_cast<uint64_t>(q_cnt) * static_cast<uint64_t>(scan_tiles) * static_cast<uint64_t>(TILE * n_e8);
+        const uint64_t work = static_cast<uint64_t>(q_cnt) * static_cast<uint64_t>(scan_tiles) * static_cast<uint64_t>(TILE) * static_cast<uint64_t>(n_e8);
         const int n_tasks = (workers <= 1 || work < (1ULL << 18)) ? 1 : fs_min(workers, fs_max(1, scan_tiles / 8));
 
-        FsVec<ScoreId> flat_heaps(static_cast<size_t>(n_tasks) * q_cnt * eff_k);
-        FsVec<int> heap_sizes(static_cast<size_t>(n_tasks) * q_cnt, 0);
+        FsVec<ScoreId> flat_heaps(static_cast<size_t>(n_tasks) * static_cast<size_t>(q_cnt) * static_cast<size_t>(eff_k));
+        FsVec<int> heap_sizes(static_cast<size_t>(n_tasks) * static_cast<size_t>(q_cnt), 0);
 
         parallel_for_chunks(n_tasks, [&](int tid) {
-            const int s0 = (tid * scan_tiles) / n_tasks;
-            const int s1 = ((tid + 1) * scan_tiles) / n_tasks;
-            ScoreId* tbuf = flat_heaps.data() + static_cast<size_t>(tid * q_cnt) * eff_k;
-            int* tsz = heap_sizes.data() + static_cast<size_t>(tid * q_cnt);
+            const int s0 = static_cast<int>((static_cast<int64_t>(tid) * scan_tiles) / n_tasks);
+            const int s1 = static_cast<int>((static_cast<int64_t>(tid + 1) * scan_tiles) / n_tasks);
+            ScoreId* tbuf = flat_heaps.data() + (static_cast<size_t>(tid) * static_cast<size_t>(q_cnt)) * static_cast<size_t>(eff_k);
+            int* tsz = heap_sizes.data() + static_cast<size_t>(tid) * static_cast<size_t>(q_cnt);
             FsVec<FlatTopK> heaps(static_cast<size_t>(q_cnt));
             for (int lq = 0; lq < q_cnt; ++lq) heaps[lq].init(tbuf + static_cast<size_t>(lq) * eff_k, eff_k);
             if (s0 >= s1) return;
@@ -7090,8 +7112,8 @@ static void e8_2b_topk_impl(
                                 const float bi = fp16_bits_to_f32(sb_u16[static_cast<size_t>(id) * 2 + 1]);
                                 const float v0 = e8_doc1_int18_scalar(rptr, n_e8, l0, x0, ls0, qc0, sc, bi);
                                 const float v1 = e8_doc1_int18_scalar(rptr, n_e8, l1, x1, ls1, qc1, sc, bi);
-                                if (h0.size < h0.cap || v0 > h0.thresh) h0.push(v0, id);
-                                if (h1.size < h1.cap || v1 > h1.thresh) h1.push(v1, id);
+                                if (!std::isnan(v0) && (h0.size < h0.cap || v0 > h0.thresh)) h0.push(v0, id);
+                                if (!std::isnan(v1) && (h1.size < h1.cap || v1 > h1.thresh)) h1.push(v1, id);
                             }
                             continue;
                         }
@@ -7105,8 +7127,8 @@ static void e8_2b_topk_impl(
                             const float bi = fp16_bits_to_f32(sb_u16[static_cast<size_t>(id) * 2 + 1]);
                             const float v0 = (qc0 + bi) + ((static_cast<float>(tot0[j]) * ls0) * sc);
                             const float v1 = (qc1 + bi) + ((static_cast<float>(tot1[j]) * ls1) * sc);
-                            if (h0.size < h0.cap || v0 > h0.thresh) h0.push(v0, id);
-                            if (h1.size < h1.cap || v1 > h1.thresh) h1.push(v1, id);
+                            if (!std::isnan(v0) && (h0.size < h0.cap || v0 > h0.thresh)) h0.push(v0, id);
+                            if (!std::isnan(v1) && (h1.size < h1.cap || v1 > h1.thresh)) h1.push(v1, id);
                         }
                     }
                 }
@@ -7130,7 +7152,7 @@ static void e8_2b_topk_impl(
                                 const float sc = fp16_bits_to_f32(sb_u16[static_cast<size_t>(id) * 2 + 0]);
                                 const float bi = fp16_bits_to_f32(sb_u16[static_cast<size_t>(id) * 2 + 1]);
                                 const float v0 = e8_doc1_int18_scalar(rptr, n_e8, l0, x0, ls0, qc0, sc, bi);
-                                if (h0.size < h0.cap || v0 > h0.thresh) h0.push(v0, id);
+                                if (!std::isnan(v0) && (h0.size < h0.cap || v0 > h0.thresh)) h0.push(v0, id);
                             }
                             continue;
                         }
@@ -7143,7 +7165,7 @@ static void e8_2b_topk_impl(
                             const float sc = fp16_bits_to_f32(sb_u16[static_cast<size_t>(id) * 2 + 0]);
                             const float bi = fp16_bits_to_f32(sb_u16[static_cast<size_t>(id) * 2 + 1]);
                             const float v0 = (qc0 + bi) + ((static_cast<float>(tot0[j]) * ls0) * sc);
-                            if (h0.size < h0.cap || v0 > h0.thresh) h0.push(v0, id);
+                            if (!std::isnan(v0) && (h0.size < h0.cap || v0 > h0.thresh)) h0.push(v0, id);
                         }
                     }
                 }
@@ -7167,7 +7189,7 @@ static void e8_2b_topk_impl(
                             const float sc = fp16_bits_to_f32(sb_u16[static_cast<size_t>(id) * 2 + 0]);
                             const float bi = fp16_bits_to_f32(sb_u16[static_cast<size_t>(id) * 2 + 1]);
                             const float v0 = (qc0 + bi) + ((static_cast<float>(tot32[j]) * ls0) * sc);
-                            if (h0.size < h0.cap || v0 > h0.thresh) h0.push(v0, id);
+                            if (!std::isnan(v0) && (h0.size < h0.cap || v0 > h0.thresh)) h0.push(v0, id);
                         }
                     }
                 }
@@ -7191,7 +7213,7 @@ static void e8_2b_topk_impl(
                             const float sc = fp16_bits_to_f32(sb_u16[static_cast<size_t>(id) * 2 + 0]);
                             const float bi = fp16_bits_to_f32(sb_u16[static_cast<size_t>(id) * 2 + 1]);
                             const float v0 = (qc0 + bi) + ((static_cast<float>(tot16[j]) * ls0) * sc);
-                            if (h0.size < h0.cap || v0 > h0.thresh) h0.push(v0, id);
+                            if (!std::isnan(v0) && (h0.size < h0.cap || v0 > h0.thresh)) h0.push(v0, id);
                         }
                     }
                 }
@@ -7213,7 +7235,7 @@ static void e8_2b_topk_impl(
                             const float sc = fp16_bits_to_f32(sb_u16[static_cast<size_t>(id) * 2 + 0]);
                             const float bi = fp16_bits_to_f32(sb_u16[static_cast<size_t>(id) * 2 + 1]);
                             const float v0 = e8_doc1_int18_scalar(rptr, n_e8, l0, x0, ls0, qc0, sc, bi);
-                            if (h0.size < h0.cap || v0 > h0.thresh) h0.push(v0, id);
+                            if (!std::isnan(v0) && (h0.size < h0.cap || v0 > h0.thresh)) h0.push(v0, id);
                         }
                     }
                 }
@@ -7223,12 +7245,13 @@ static void e8_2b_topk_impl(
         });
 
         FsVec<ScoreId> merged;
-        merged.reserve(static_cast<size_t>(n_tasks * eff_k));
+        merged.reserve(static_cast<size_t>(n_tasks) * static_cast<size_t>(eff_k));
         for (int lq = 0; lq < q_cnt; ++lq) {
             merged.clear();
             for (int tid = 0; tid < n_tasks; ++tid) {
-                const int sz = heap_sizes[static_cast<size_t>(tid * q_cnt + lq)];
-                const ScoreId* src = flat_heaps.data() + static_cast<size_t>(tid * q_cnt + lq) * eff_k;
+                const size_t slot = static_cast<size_t>(tid) * static_cast<size_t>(q_cnt) + static_cast<size_t>(lq);
+                const int sz = heap_sizes[slot];
+                const ScoreId* src = flat_heaps.data() + slot * static_cast<size_t>(eff_k);
                 merged.append(src, static_cast<size_t>(sz));
             }
             const int qi = q_base + lq;
@@ -7269,9 +7292,24 @@ static void build_l5_lut18(
         float* ps = out.blk_scale.data() + static_cast<size_t>(qi) * B;
         float* pq = out.qsum.data() + static_cast<size_t>(qi) * B;
 
+        bool row_nonfinite = false;
+        for (int d = 0; d < D; ++d) {
+            if (!std::isfinite(qr[d])) { row_nonfinite = true; break; }
+        }
+        if (row_nonfinite) {
+            for (int bi = 0; bi < B; ++bi) {
+                ps[bi] = std::nanf("");
+                pq[bi] = std::nanf("");
+            }
+            std::memset(pd, 0, q_stride);
+            continue;
+        }
+
         for (int bi = 0; bi < B; ++bi) {
             const float* qb = qr + bi * 32;
+            uint8_t* blk_dst = pd + static_cast<size_t>(bi) * 384;
             float qs = 0.0f, max_abs = 0.0f;
+            bool blk_nonfinite = false;
             for (int nb = 0; nb < 8; ++nb) {
                 const float x0 = qb[nb * 4 + 0], x1 = qb[nb * 4 + 1];
                 const float x2 = qb[nb * 4 + 2], x3 = qb[nb * 4 + 3];
@@ -7281,15 +7319,22 @@ static void build_l5_lut18(
                     const float s0 = ((k & 1) ? x0 : -x0) + ((k & 2) ? x1 : -x1);
                     const float s1 = ((k & 4) ? x2 : -x2) + ((k & 8) ? x3 : -x3);
                     const float v = s0 + s1;
+                    if (!std::isfinite(v)) { blk_nonfinite = true; break; }
                     d[k] = v;
                     max_abs = fs_max(max_abs, std::fabs(v));
                 }
+                if (blk_nonfinite) break;
+            }
+            if (blk_nonfinite || !std::isfinite(qs) || !std::isfinite(max_abs)) {
+                pq[bi] = std::nanf("");
+                ps[bi] = std::nanf("");
+                std::memset(blk_dst, 0, 384);
+                continue;
             }
             pq[bi] = qs;
             const double s = (max_abs > 0.0f) ? (static_cast<double>(max_abs) / QMAX) : 0.0;
             const double inv_s = (max_abs > 0.0f) ? (QMAX / static_cast<double>(max_abs)) : 0.0;
             ps[bi] = static_cast<float>(s);
-            uint8_t* blk_dst = pd + static_cast<size_t>(bi) * 384;
             for (int nb = 0; nb < 8; ++nb) {
                 uint8_t* b0 = blk_dst + nb * 48;
                 uint8_t* b1 = b0 + 16;
@@ -7317,7 +7362,7 @@ static void build_l5_lut18(
         s1 += static_cast<int32_t>(p[16 + k]);
         s2 += static_cast<int32_t>(reinterpret_cast<const int8_t*>(p + 32)[k]);
     }
-    return (s2 << 12) + (s1 << 6) + s0;
+    return (s2 * 4096) + (s1 * 64) + s0;
 }
 
 template <int COMPAND_MODE>
@@ -7353,11 +7398,11 @@ template <int COMPAND_MODE>
         const float hsh = sh_base + static_cast<float>(w0 >> 31);
         float dv;
         if constexpr (COMPAND_MODE == 0) {
-            const int32_t comb = db + (dz0 << 1) + (dz1 << 2);
+            const int32_t comb = db + (dz0 * 2) + (dz1 * 4);
             dv = (hsh * qsum_q[bi]) + (static_cast<float>(comb) * blk_scale_q[bi]);
         } else {
             const float hcz1 = ((sg6 & 0x20u) != 0u) ? half_cz1_m1 : half_cz1_m0;
-            const float sum_f = static_cast<float>(db + (dz0 << 1)) + (hcz1 * static_cast<float>(dz1));
+            const float sum_f = static_cast<float>(db + (dz0 * 2)) + (hcz1 * static_cast<float>(dz1));
             dv = (hsh * qsum_q[bi]) + (sum_f * blk_scale_q[bi]);
         }
         acc += dv * subgain_lut[sg6];
@@ -7774,9 +7819,9 @@ static FS_NOINLINE void l5_tile16_qgroup_int18_sse42(
             for (int j = 0; j < 16; ++j) {
                 float dv;
                 if constexpr (COMPAND_MODE == 0) {
-                    dv = (h_sh[j] * qs) + (static_cast<float>(db[j] + (dz0[j] << 1) + (dz1[j] << 2)) * sc);
+                    dv = (h_sh[j] * qs) + (static_cast<float>(db[j] + (dz0[j] * 2) + (dz1[j] * 4)) * sc);
                 } else {
-                    const float sum_f = static_cast<float>(db[j] + (dz0[j] << 1)) + (hcz1[j] * static_cast<float>(dz1[j]));
+                    const float sum_f = static_cast<float>(db[j] + (dz0[j] * 2)) + (hcz1[j] * static_cast<float>(dz1[j]));
                     dv = (h_sh[j] * qs) + (sum_f * sc);
                 }
                 out_acc[lq][j] += dv * sub_m[j];
@@ -7795,7 +7840,7 @@ static void l5_r4_scores_impl(
     const uint64_t* __restrict__ allow_bitset, int bitset_words,
     float* __restrict__ out_scores
 ) {
-    if (Q <= 0 || N <= 0 || D <= 0) return;
+    if (Q <= 0 || N <= 0 || D <= 0 || (D % 128) != 0) return;
     if (allow_bitset != nullptr && bitset_words <= 0) {
         for (int qi = 0; qi < Q; ++qi) {
             float* oq = out_scores + static_cast<size_t>(qi) * N;
@@ -7825,8 +7870,8 @@ static void l5_r4_scores_impl(
         const int n_tasks = (workers <= 1 || work < (1ULL << 17)) ? 1 : fs_min(workers, fs_max(1, n_tiles / 8));
 
         parallel_for_chunks(n_tasks, [&](int tid) {
-            const int t0 = (tid * n_tiles) / n_tasks;
-            const int t1 = ((tid + 1) * n_tiles) / n_tasks;
+            const int t0 = static_cast<int>((static_cast<int64_t>(tid) * n_tiles) / n_tasks);
+            const int t1 = static_cast<int>((static_cast<int64_t>(tid + 1) * n_tiles) / n_tasks);
             constexpr int SLAB = 64;
             for (int ts = t0; ts < t1; ts += SLAB) {
                 const int te = fs_min(t1, ts + SLAB);
@@ -8005,7 +8050,7 @@ static void l5_r4_topk_impl(
                 out_scores[static_cast<size_t>(qi) * top_k + k] = -1e30f;
             }
     };
-    if (N <= 0 || D <= 0 || (allow_bitset != nullptr && bitset_words <= 0)) {
+    if (N <= 0 || D <= 0 || (D % 128) != 0 || (allow_bitset != nullptr && bitset_words <= 0)) {
         fill_empty();
         return;
     }
@@ -8048,17 +8093,17 @@ static void l5_r4_topk_impl(
     for (int q_base = 0; q_base < Q; q_base += Q_CHUNK) {
         const int q_cnt = fs_min(Q_CHUNK, Q - q_base);
         build_l5_lut18(q_c_rot + static_cast<size_t>(q_base) * D, q_cnt, D, lut);
-        const uint64_t work = static_cast<uint64_t>(q_cnt) * static_cast<uint64_t>(scan_tiles) * static_cast<uint64_t>(TILE * B);
+        const uint64_t work = static_cast<uint64_t>(q_cnt) * static_cast<uint64_t>(scan_tiles) * static_cast<uint64_t>(TILE) * static_cast<uint64_t>(B);
         const int n_tasks = (workers <= 1 || work < (1ULL << 17)) ? 1 : fs_min(workers, fs_max(1, scan_tiles / 8));
 
-        FsVec<ScoreId> flat_heaps(static_cast<size_t>(n_tasks) * q_cnt * eff_k);
-        FsVec<int> heap_sizes(static_cast<size_t>(n_tasks) * q_cnt, 0);
+        FsVec<ScoreId> flat_heaps(static_cast<size_t>(n_tasks) * static_cast<size_t>(q_cnt) * static_cast<size_t>(eff_k));
+        FsVec<int> heap_sizes(static_cast<size_t>(n_tasks) * static_cast<size_t>(q_cnt), 0);
 
         parallel_for_chunks(n_tasks, [&](int tid) {
-            const int s0 = (tid * scan_tiles) / n_tasks;
-            const int s1 = ((tid + 1) * scan_tiles) / n_tasks;
-            ScoreId* tbuf = flat_heaps.data() + static_cast<size_t>(tid * q_cnt) * eff_k;
-            int* tsz = heap_sizes.data() + static_cast<size_t>(tid * q_cnt);
+            const int s0 = static_cast<int>((static_cast<int64_t>(tid) * scan_tiles) / n_tasks);
+            const int s1 = static_cast<int>((static_cast<int64_t>(tid + 1) * scan_tiles) / n_tasks);
+            ScoreId* tbuf = flat_heaps.data() + (static_cast<size_t>(tid) * static_cast<size_t>(q_cnt)) * static_cast<size_t>(eff_k);
+            int* tsz = heap_sizes.data() + static_cast<size_t>(tid) * static_cast<size_t>(q_cnt);
             FsVec<FlatTopK> heaps(static_cast<size_t>(q_cnt));
             for (int lq = 0; lq < q_cnt; ++lq) heaps[lq].init(tbuf + static_cast<size_t>(lq) * eff_k, eff_k);
             if (s0 >= s1) return;
@@ -8093,7 +8138,7 @@ static void l5_r4_topk_impl(
                                         q_const[q_base + qi], sc, bi
                                     );
                                     FlatTopK& h = heaps[qi];
-                                    if (h.size < h.cap || v > h.thresh) h.push(v, id);
+                                    if (!std::isnan(v) && (h.size < h.cap || v > h.thresh)) h.push(v, id);
                                 }
                             }
                             continue;
@@ -8113,7 +8158,7 @@ static void l5_r4_topk_impl(
                                 const int qi = qs + lq;
                                 const float v = (q_const[q_base + qi] + bi) + (acc_buf[lq][j] * sc);
                                 FlatTopK& h = heaps[qi];
-                                if (h.size < h.cap || v > h.thresh) h.push(v, id);
+                                if (!std::isnan(v) && (h.size < h.cap || v > h.thresh)) h.push(v, id);
                             }
                         }
                     }
@@ -8141,7 +8186,7 @@ static void l5_r4_topk_impl(
                                 const int qi = qs + lq;
                                 const float v = (q_const[q_base + qi] + bi) + (acc_buf[lq][j] * sc);
                                 FlatTopK& h = heaps[qi];
-                                if (h.size < h.cap || v > h.thresh) h.push(v, id);
+                                if (!std::isnan(v) && (h.size < h.cap || v > h.thresh)) h.push(v, id);
                             }
                         }
                     }
@@ -8169,7 +8214,7 @@ static void l5_r4_topk_impl(
                                 const int qi = qs + lq;
                                 const float v = (q_const[q_base + qi] + bi) + (acc_buf[lq][j] * sc);
                                 FlatTopK& h = heaps[qi];
-                                if (h.size < h.cap || v > h.thresh) h.push(v, id);
+                                if (!std::isnan(v) && (h.size < h.cap || v > h.thresh)) h.push(v, id);
                             }
                         }
                     }
@@ -8195,7 +8240,7 @@ static void l5_r4_topk_impl(
                                 codes_u32 + static_cast<size_t>(id) * n_words, B, symmetric,
                                 lptr, sptr, qptr, qcv, sc, bi
                             );
-                            if (h.size < h.cap || v > h.thresh) h.push(v, id);
+                            if (!std::isnan(v) && (h.size < h.cap || v > h.thresh)) h.push(v, id);
                         }
                     }
                 }
@@ -8205,12 +8250,13 @@ static void l5_r4_topk_impl(
         });
 
         FsVec<ScoreId> merged;
-        merged.reserve(static_cast<size_t>(n_tasks * eff_k));
+        merged.reserve(static_cast<size_t>(n_tasks) * static_cast<size_t>(eff_k));
         for (int lq = 0; lq < q_cnt; ++lq) {
             merged.clear();
             for (int tid = 0; tid < n_tasks; ++tid) {
-                const int sz = heap_sizes[static_cast<size_t>(tid * q_cnt + lq)];
-                const ScoreId* src = flat_heaps.data() + static_cast<size_t>(tid * q_cnt + lq) * eff_k;
+                const size_t slot = static_cast<size_t>(tid) * static_cast<size_t>(q_cnt) + static_cast<size_t>(lq);
+                const int sz = heap_sizes[slot];
+                const ScoreId* src = flat_heaps.data() + slot * static_cast<size_t>(eff_k);
                 merged.append(src, static_cast<size_t>(sz));
             }
             const int qi = q_base + lq;
@@ -13268,11 +13314,18 @@ def e8_2b_topk_dense_fastscan(
     if cand_ids.size == 0:
         return (out_i[0], out_s[0]) if was_1d else (out_i, out_s)
     sc = _e8_2b_score_dense_chunked_np(qr, qc, cd[cand_ids], sb[cand_ids], symmetric=symmetric)
-    eff_k = min(int(k), int(cand_ids.size))
     for qi in range(q_n):
-        order = np.lexsort((cand_ids, -sc[qi]))[:eff_k]
-        out_i[qi, :eff_k] = cand_ids[order]
-        out_s[qi, :eff_k] = sc[qi, order]
+        if not np.all(np.isfinite(qr[qi])) or np.isnan(qc[qi]):
+            continue
+        valid_q = ~np.isnan(sc[qi])
+        if not np.any(valid_q):
+            continue
+        c_ids = cand_ids[valid_q]
+        c_sc = sc[qi, valid_q]
+        take = min(int(k), int(c_ids.size))
+        order = np.lexsort((c_ids, -c_sc))[:take]
+        out_i[qi, :take] = c_ids[order]
+        out_s[qi, :take] = c_sc[order]
     return (out_i[0], out_s[0]) if was_1d else (out_i, out_s)
 
 
@@ -13481,11 +13534,18 @@ def l5_r4_topk_dense_fastscan(
     sc = _l5_r4_score_dense_chunked_np(
         qr, qc, cd[cand_ids], sb[cand_ids], symmetric=symmetric, compand_mode=compand_mode
     )
-    eff_k = min(int(k), int(cand_ids.size))
     for qi in range(q_n):
-        order = np.lexsort((cand_ids, -sc[qi]))[:eff_k]
-        out_i[qi, :eff_k] = cand_ids[order]
-        out_s[qi, :eff_k] = sc[qi, order]
+        if not np.all(np.isfinite(qr[qi])) or np.isnan(qc[qi]):
+            continue
+        valid_q = ~np.isnan(sc[qi])
+        if not np.any(valid_q):
+            continue
+        c_ids = cand_ids[valid_q]
+        c_sc = sc[qi, valid_q]
+        take = min(int(k), int(c_ids.size))
+        order = np.lexsort((c_ids, -c_sc))[:take]
+        out_i[qi, :take] = c_ids[order]
+        out_s[qi, :take] = c_sc[order]
     return (out_i[0], out_s[0]) if was_1d else (out_i, out_s)
 
 

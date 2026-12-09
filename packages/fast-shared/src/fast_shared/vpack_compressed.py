@@ -3134,15 +3134,25 @@ def e8_2b_score_dense_cpu(
     cpu_backend: CpuBackendMode = "auto",
     max_threads: int = 0,
 ) -> np.ndarray:
-    """CPU scorer for Conway-Sloane `e8_2b` (`[Q, N]` float32) via C++17 SIMD FastScan (`fs-p7wq`)."""
-    q_n = int(q_c_rot.shape[0])
+    """CPU scorer for Conway-Sloane `e8_2b` (`[Q, N]` or `[N]` float32) via C++17 SIMD FastScan (`fs-p7wq`)."""
+    qr = np.asarray(q_c_rot, dtype=np.float32)
+    was_1d = qr.ndim == 1
+    if was_1d:
+        qr = qr[None, :]
+    if qr.ndim != 2:
+        raise ValueError(f"q_c_rot must be 1D or 2D, got shape {qr.shape}")
+    q_n, dim = int(qr.shape[0]), int(qr.shape[1])
+    qc = np.asarray(np.atleast_1d(q_const), dtype=np.float32)
+    if qc.size != q_n:
+        raise ValueError(f"q_const size {qc.size} != Q={q_n}")
     n_docs = int(codes_u32.shape[0])
     if q_n == 0 or n_docs == 0:
-        return np.empty((q_n, n_docs), dtype=np.float32)
-    if use_fastscan:
-        return e8_2b_score_dense_fastscan(
-            q_c_rot,
-            q_const,
+        empty = np.empty((q_n, n_docs), dtype=np.float32)
+        return empty[0] if was_1d else empty
+    if use_fastscan and dim > 0 and (dim % 64) == 0:
+        out = e8_2b_score_dense_fastscan(
+            qr,
+            qc,
             codes_u32,
             scale_bias_f16,
             symmetric=symmetric,
@@ -3150,18 +3160,17 @@ def e8_2b_score_dense_cpu(
             cpu_backend=cpu_backend,
             max_threads=max_threads,
         )
+        return out[0] if was_1d else out
     d_hat, biases = dequantize_e8_2b(codes_u32, scale_bias_f16, symmetric=symmetric)
     out = np.ascontiguousarray(
-        q_const[:, None].astype(np.float32)
-        + biases[None, :].astype(np.float32)
-        + (q_c_rot.astype(np.float32) @ d_hat.T),
+        qc[:, None] + biases[None, :].astype(np.float32) + (qr @ d_hat.T),
         dtype=np.float32,
     )
     if allow_bitset is not None:
         allowed_mask = _cpu_kernels._unpack_allow_bitset_mask(allow_bitset, n_docs)
         if allowed_mask is not None:
             out[:, ~allowed_mask] = np.float32(-1e30)
-    return out
+    return out[0] if was_1d else out
 
 
 def l5_r4_score_dense_cpu(
@@ -3177,18 +3186,28 @@ def l5_r4_score_dense_cpu(
     cpu_backend: CpuBackendMode = "auto",
     max_threads: int = 0,
 ) -> np.ndarray:
-    """CPU scorer for `.vpack v3` `l5_r4` (`[Q, N]` float32) via C++17 SIMD FastScan (`fs-p7wq`)."""
+    """CPU scorer for `.vpack v3` `l5_r4` (`[Q, N]` or `[N]` float32) via C++17 SIMD FastScan (`fs-p7wq`)."""
     spec = l5_r4_compand_spec(compand_mode)
     if spec.dual_grid and not symmetric:
         raise ValueError(f"l5_r4 dual-grid compand_mode={spec.mode!r} requires symmetric=True")
-    q_n = int(q_c_rot.shape[0])
+    qr = np.asarray(q_c_rot, dtype=np.float32)
+    was_1d = qr.ndim == 1
+    if was_1d:
+        qr = qr[None, :]
+    if qr.ndim != 2:
+        raise ValueError(f"q_c_rot must be 1D or 2D, got shape {qr.shape}")
+    q_n, dim = int(qr.shape[0]), int(qr.shape[1])
+    qc = np.asarray(np.atleast_1d(q_const), dtype=np.float32)
+    if qc.size != q_n:
+        raise ValueError(f"q_const size {qc.size} != Q={q_n}")
     n_docs = int(codes_u32.shape[0])
     if q_n == 0 or n_docs == 0:
-        return np.empty((q_n, n_docs), dtype=np.float32)
-    if use_fastscan:
-        return l5_r4_score_dense_fastscan(
-            q_c_rot,
-            q_const,
+        empty = np.empty((q_n, n_docs), dtype=np.float32)
+        return empty[0] if was_1d else empty
+    if use_fastscan and dim > 0 and (dim % 128) == 0:
+        out = l5_r4_score_dense_fastscan(
+            qr,
+            qc,
             codes_u32,
             scale_bias_f16,
             symmetric=symmetric,
@@ -3197,24 +3216,23 @@ def l5_r4_score_dense_cpu(
             cpu_backend=cpu_backend,
             max_threads=max_threads,
         )
+        return out[0] if was_1d else out
     d_hat, biases = dequantize_l5_r4(
         codes_u32,
         scale_bias_f16,
-        dim=int(q_c_rot.shape[1]),
+        dim=dim,
         symmetric=symmetric,
         compand_mode=spec.mode,
     )
     out = np.ascontiguousarray(
-        q_const[:, None].astype(np.float32)
-        + biases[None, :].astype(np.float32)
-        + (q_c_rot.astype(np.float32) @ d_hat.T),
+        qc[:, None] + biases[None, :].astype(np.float32) + (qr @ d_hat.T),
         dtype=np.float32,
     )
     if allow_bitset is not None:
         allowed_mask = _cpu_kernels._unpack_allow_bitset_mask(allow_bitset, n_docs)
         if allowed_mask is not None:
             out[:, ~allowed_mask] = np.float32(-1e30)
-    return out
+    return out[0] if was_1d else out
 
 
 def maxsim_aggregate_cpu(token_scores: np.ndarray, doc_offsets: np.ndarray) -> np.ndarray:
@@ -7243,11 +7261,15 @@ class CompressedVPackIndex:
                 return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
             for qi in range(q_n):
                 cids = cand_ids_all[qi, :eff_r]
+                cids = cids[cids >= 0]
+                if cids.size == 0:
+                    continue
                 q_f16 = q2[qi].astype(np.float16).astype(np.float32)
                 cand_sc = (rr_store[cids].astype(np.float32) @ q_f16).astype(np.float32)
-                order = np.lexsort((cids, -cand_sc))[:eff_k]
-                out_idx[qi, :eff_k] = cids[order]
-                out_sc[qi, :eff_k] = cand_sc[order]
+                take = min(eff_k, int(cids.size))
+                order = np.lexsort((cids, -cand_sc))[:take]
+                out_idx[qi, :take] = cids[order]
+                out_sc[qi, :take] = cand_sc[order]
             return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
         stage1 = self.score_dense(
