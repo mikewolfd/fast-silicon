@@ -4049,7 +4049,7 @@ def _build_gw1b_4bq_dense_kernel(dim: int, batch_iters: int = 16) -> tuple[Any, 
                     + 4 * (int(DIM) - 2 * int(h2))
                     + 8 * (int(DIM) - 2 * int(h3));
             float rd = float(d_norms[n]);
-            scores[n] = (rd < 0.0f) ? 0.0f : (q_c + fma(q_sc * rd, float(acc), -0.5f * rd * rd));
+            scores[n] = (rd < 0.0f) ? ((isnan(q_c) || isnan(q_sc)) ? NAN : 0.0f) : (q_c + fma(q_sc * rd, float(acc), -0.5f * rd * rd));
         }}
     }}
     """
@@ -4124,7 +4124,7 @@ def _build_gw1b_4bq_dense_qtiled_kernel(dim: int, q_tile: int = 4, batch_iters: 
                     + 2 * (int(DIM) - 2 * int(h1_{q}))
                     + 4 * (int(DIM) - 2 * int(h2_{q}))
                     + 8 * (int(DIM) - 2 * int(h3_{q}));
-            scores[(size_t)(q_base + {q}u) * N + n] = (rd < 0.0f) ? 0.0f : (q_c[{q}] + fma(q_sc[{q}] * rd, float(acc), half_rd2));
+            scores[(size_t)(q_base + {q}u) * N + n] = (rd < 0.0f) ? ((isnan(q_c[{q}]) || isnan(q_sc[{q}])) ? NAN : 0.0f) : (q_c[{q}] + fma(q_sc[{q}] * rd, float(acc), half_rd2));
         }}"""
         for q in range(q_tile)
     )
@@ -4291,7 +4291,7 @@ def _build_gw1b_dense_kernel(dim: int, batch_iters: int = 16) -> tuple[Any, int]
         if (lane_k == 0u) {{
             float rd = float(d_norms[n]);
             float cos_v = metal::fast::cos(float(h) * PI_OVER_D);
-            scores[n] = (rd < 0.0f) ? 0.0f : (q_c + fma(q_rn * rd, cos_v, -0.5f * rd * rd));
+            scores[n] = (rd < 0.0f) ? ((isnan(q_c) || isnan(q_rn)) ? NAN : 0.0f) : (q_c + fma(q_rn * rd, cos_v, -0.5f * rd * rd));
         }}
     }}
     """
@@ -4353,7 +4353,7 @@ def _build_gw1b_dense_qtiled_kernel(dim: int, q_tile: int = 8, batch_iters: int 
     red_body = "\n".join(
         f"""        h_{q} = subwarp_sum_u32<LANES>(h_{q});
         if (lane_k == 0u && {q}u < q_cnt) {{
-            scores[(size_t)(q_base + {q}u) * N + n] = (rd < 0.0f) ? 0.0f : (q_c[{q}] + fma(q_rn[{q}] * rd, cos(float(h_{q}) * PI_OVER_D), half_rd2));
+            scores[(size_t)(q_base + {q}u) * N + n] = (rd < 0.0f) ? ((isnan(q_c[{q}]) || isnan(q_rn[{q}])) ? NAN : 0.0f) : (q_c[{q}] + fma(q_rn[{q}] * rd, cos(float(h_{q}) * PI_OVER_D), half_rd2));
         }}"""
         for q in range(q_tile)
     )
@@ -4494,7 +4494,7 @@ def _build_pq4d_c16_dense_kernel(
         write_score = """        if (lane_k == 0u) {
             const float sd = float(scale_bias[(size_t)n * 2u]);
             const float bd = float(scale_bias[(size_t)n * 2u + 1u]);
-            scores[n] = (bd > 0.0f) ? 0.0f : fma(acc, sd, q_c + bd);
+            scores[n] = (bd > 0.0f) ? ((isnan(q_c) || isnan(acc)) ? NAN : 0.0f) : fma(acc, sd, q_c + bd);
         }"""
         in_names = ["T", "q_const", "codes", "scale_bias"]
         k_suffix = "_sb"
@@ -4665,7 +4665,7 @@ def _build_pq4d_c16_dense_qtiled_kernel(
         red_body = "\n".join(
             f"""        acc_{q} = subwarp_sum_f32<LANES>(acc_{q});
         if (lane_k == 0u && {q}u < q_cnt) {{
-            scores[(size_t)(q_base + {q}u) * N + n] = (bd > 0.0f) ? 0.0f : fma(acc_{q}, sd, q_c[{q}] + bd);
+            scores[(size_t)(q_base + {q}u) * N + n] = (bd > 0.0f) ? ((isnan(q_c[{q}]) || isnan(acc_{q})) ? NAN : 0.0f) : fma(acc_{q}, sd, q_c[{q}] + bd);
         }}"""
             for q in range(q_tile)
         )
@@ -4872,7 +4872,7 @@ def _build_e8_2b_dense_kernel(dim: int, symmetric: bool = True, batch_iters: int
         if (lane_k == 0u) {{
             const float sb_x = float(scale_bias[(size_t)n * 2u]);
             const float sb_y = float(scale_bias[(size_t)n * 2u + 1u]);
-            scores[n] = (sb_y > 0.0f) ? 0.0f : (q_c + fma(acc, sb_x, sb_y));
+            scores[n] = (sb_y > 0.0f) ? ((isnan(q_c) || isnan(acc)) ? NAN : 0.0f) : (q_c + fma(acc, sb_x, sb_y));
         }}
     }}
     """
@@ -4966,7 +4966,7 @@ def _build_e8_2b_dense_qtiled_kernel(
     red_body = "\n".join(
         f"""        acc_{q} = subwarp_sum_f32<LANES>(acc_{q});
         if (lane_k == 0u && {q}u < q_cnt) {{
-            scores[(size_t)(q_base + {q}u) * N + n] = (sb_y > 0.0f) ? 0.0f : (q_c[{q}] + fma(acc_{q}, sb_x, sb_y));
+            scores[(size_t)(q_base + {q}u) * N + n] = (sb_y > 0.0f) ? ((isnan(q_c[{q}]) || isnan(acc_{q})) ? NAN : 0.0f) : (q_c[{q}] + fma(acc_{q}, sb_x, sb_y));
         }}"""
         for q in range(q_tile)
     )
@@ -5520,7 +5520,7 @@ def _build_l5_r4_dense_kernel(
         if (lane_k == 0u) {{
             float sc = float(scale_bias[(size_t)n * 2u]);
             float bi_v = float(scale_bias[(size_t)n * 2u + 1u]);
-            scores[n] = (bi_v > 0.0f) ? 0.0f : (q_c + fma(acc, sc, bi_v));
+            scores[n] = (bi_v > 0.0f) ? ((isnan(q_c) || isnan(acc)) ? NAN : 0.0f) : (q_c + fma(acc, sc, bi_v));
         }}
     }}
 """
@@ -5757,7 +5757,7 @@ def _build_l5_r4_dense_qtiled_kernel(
         if (lane_k == 0u) {
             float sc = float(scale_bias[(size_t)n * 2u]);
             float bi_v = float(scale_bias[(size_t)n * 2u + 1u]);
-            float4 out = (bi_v > 0.0f) ? float4(0.0f) : (q_c + fma(red, float4(sc), float4(bi_v)));
+            float4 out = (bi_v > 0.0f) ? select(float4(0.0f), float4(NAN), isnan(q_c) || isnan(red)) : (q_c + fma(red, float4(sc), float4(bi_v)));
             if (0u < q_cnt) scores[(size_t)(q_base + 0u) * N + n] = out.x;
             if (1u < q_cnt) scores[(size_t)(q_base + 1u) * N + n] = out.y;
             if (2u < q_cnt) scores[(size_t)(q_base + 2u) * N + n] = out.z;
@@ -5815,7 +5815,8 @@ def _build_l5_r4_dense_qtiled_kernel(
             );
             float sc = float(scale_bias[(size_t)n * 2u]);
             float bi_v = float(scale_bias[(size_t)n * 2u + 1u]);
-            float4 out = (bi_v > 0.0f) ? float4(0.0f) : (q_c + fma(prev + red, float4(sc), float4(bi_v)));
+            float4 tot = prev + red;
+            float4 out = (bi_v > 0.0f) ? select(float4(0.0f), float4(NAN), isnan(q_c) || isnan(tot)) : (q_c + fma(tot, float4(sc), float4(bi_v)));
             if (0u < q_cnt) scores[(size_t)(q_base + 0u) * N + n] = out.x;
             if (1u < q_cnt) scores[(size_t)(q_base + 1u) * N + n] = out.y;
             if (2u < q_cnt) scores[(size_t)(q_base + 2u) * N + n] = out.z;
@@ -6067,7 +6068,7 @@ def _build_gw1b_maxsim_kernel(dim: int) -> Any:
         uint h = 0u;
 {inner_loop}
         const float rd = float(d_norms[j]);
-        const float sc = (rd < 0.0f) ? (-q_c) : fma(q_rn * rd, metal::fast::cos(float(h) * PI_OVER_D), -0.5f * rd * rd);
+        const float sc = (rd < 0.0f) ? (isnan(q_rn) ? q_rn : -q_c) : fma(q_rn * rd, metal::fast::cos(float(h) * PI_OVER_D), -0.5f * rd * rd);
         max_i = max(max_i, sc);
     }}
 
@@ -6101,7 +6102,12 @@ def gw1b_maxsim_score_metal(
         return mx.zeros((0,), dtype=mx.float32)  # guard: allow-fp32
     total_q = int(q_bits.shape[0])
     if total_q <= 0:
-        return mx.zeros((n_docs,), dtype=mx.float32)  # guard: allow-fp32
+        nonempty = doc_offsets_i32[1:] > doc_offsets_i32[:-1]
+        return mx.where(
+            nonempty,
+            mx.array(0.0, dtype=mx.float32),  # guard: allow-fp32
+            mx.array(-1e30, dtype=mx.float32),  # guard: allow-fp32
+        )
 
     kern = _build_gw1b_maxsim_kernel(dim)
     n_tg = (n_docs + 3) // 4
@@ -6220,17 +6226,17 @@ def _build_pq4d_c16_maxsim_kernel(dim: int, use_scale_bias: bool = False) -> Any
             f"""        {{
             const int jj = j + {k * 2} + (int)h_id;
             const float bd = float(scale_bias[(size_t)jj * 2u + 1u]);
-            max_i = max(max_i, (bd > 0.0f) ? (-q_c) : fma(acc{k}, float(scale_bias[(size_t)jj * 2u]), bd));
+            max_i = max(max_i, (bd > 0.0f) ? (isnan(acc{k}) ? acc{k} : -q_c) : fma(acc{k}, float(scale_bias[(size_t)jj * 2u]), bd));
         }}"""
             for k in range(k_half)
         )
         upd_pair = """        {
             const int jj = j + (int)h_id;
             const float bd = float(scale_bias[(size_t)jj * 2u + 1u]);
-            max_i = max(max_i, (bd > 0.0f) ? (-q_c) : fma(acc, float(scale_bias[(size_t)jj * 2u]), bd));
+            max_i = max(max_i, (bd > 0.0f) ? (isnan(acc) ? acc : -q_c) : fma(acc, float(scale_bias[(size_t)jj * 2u]), bd));
         }"""
         upd_odd = """            const float bd = float(scale_bias[(size_t)j * 2u + 1u]);
-            max_i = max(max_i, (bd > 0.0f) ? (-q_c) : fma(acc, float(scale_bias[(size_t)j * 2u]), bd));"""
+            max_i = max(max_i, (bd > 0.0f) ? (isnan(acc) ? acc : -q_c) : fma(acc, float(scale_bias[(size_t)j * 2u]), bd));"""
         in_names = ["T_t", "q_const", "codes", "doc_offsets", "q_toks_param", "scale_bias"]
         k_suffix = "_sb"
     else:
@@ -6352,7 +6358,12 @@ def pq4d_c16_maxsim_score_metal(
         return mx.zeros((0,), dtype=mx.float32)  # guard: allow-fp32
     total_q = int(q_c_rot.shape[0])
     if total_q <= 0:
-        return mx.zeros((n_docs,), dtype=mx.float32)  # guard: allow-fp32
+        nonempty = doc_offsets_i32[1:] > doc_offsets_i32[:-1]
+        return mx.where(
+            nonempty,
+            mx.array(0.0, dtype=mx.float32),  # guard: allow-fp32
+            mx.array(-1e30, dtype=mx.float32),  # guard: allow-fp32
+        )
 
     dim = validate_v3_dim(int(q_c_rot.shape[1]))
     g = dim // 4
@@ -7107,32 +7118,66 @@ class CompressedVPackIndex:
         if self.codec == "pq4d_c16":
             assert self.codebook_f32 is not None
             has_sb = self.scale_bias_f16 is not None
-            enc = encode_pq4d_c16_with_codebook(
-                normed,
-                self.codebook_f32,
-                mu_f32=self.mu_f32,
-                r1_f32=self._r1_f32,
-                r2_f32=self._r2_f32,
-                normalize=False,
-                apply_fwht=True,
-                return_scale_bias=has_sb,
-                use_metal=use_metal,
-            )
-            if has_sb:
-                new_codes, new_sb = enc  # type: ignore[misc]
-                if has_zero:
-                    new_codes[zero_mask] = np.uint32(0)
-                    new_sb[zero_mask, 0] = np.float16(0.0)
-                    new_sb[zero_mask, 1] = np.float16(1.0)
+            if (
+                has_sb
+                and bool(np.all(self.codebook_f32 == np.float32(0.0)))
+                and bool(np.all(self.scale_bias_f16[:, 1] > np.float16(0.0)))
+                and bool(np.any(~zero_mask))
+            ):
+                nz_idx = np.flatnonzero(~zero_mask)
+                self.mu_f32 = np.ascontiguousarray(
+                    np.mean(normed[nz_idx], axis=0, dtype=np.float64).astype(np.float32),
+                    dtype=np.float32,
+                )
+                d_c_rot_nz = fwht128x2(normed[nz_idx] - self.mu_f32[None, :], self._r1_f32, self._r2_f32)
+                cb_f32, nz_codes, nz_sb = fit_and_encode_pq4d_c16(
+                    d_c_rot_nz,
+                    iters=pq_iters,
+                    seed=int(self.fwht_seed) + 1,
+                    use_metal=use_metal,
+                    return_scale_bias=True,
+                )
+                self.codebook_f32 = cb_f32
+                new_codes = np.zeros((n_new, self.dim // 32), dtype=np.uint32)
+                new_codes[nz_idx] = nz_codes
+                new_sb = np.empty((n_new, 2), dtype=np.float16)
+                new_sb[:, 0] = np.float16(0.0)
+                new_sb[:, 1] = np.float16(1.0)
+                new_sb[nz_idx] = nz_sb
                 assert self.scale_bias_f16 is not None
                 self.scale_bias_f16 = np.ascontiguousarray(
                     np.concatenate([self.scale_bias_f16, new_sb], axis=0), dtype=np.float16
                 )
+                self.codes_u32 = np.ascontiguousarray(
+                    np.concatenate([self.codes_u32, new_codes], axis=0), dtype=np.uint32
+                )
             else:
-                new_codes = enc  # type: ignore[assignment]
-            self.codes_u32 = np.ascontiguousarray(
-                np.concatenate([self.codes_u32, new_codes], axis=0), dtype=np.uint32
-            )
+                enc = encode_pq4d_c16_with_codebook(
+                    normed,
+                    self.codebook_f32,
+                    mu_f32=self.mu_f32,
+                    r1_f32=self._r1_f32,
+                    r2_f32=self._r2_f32,
+                    normalize=False,
+                    apply_fwht=True,
+                    return_scale_bias=has_sb,
+                    use_metal=use_metal,
+                )
+                if has_sb:
+                    new_codes, new_sb = enc  # type: ignore[misc]
+                    if has_zero:
+                        new_codes[zero_mask] = np.uint32(0)
+                        new_sb[zero_mask, 0] = np.float16(0.0)
+                        new_sb[zero_mask, 1] = np.float16(1.0)
+                    assert self.scale_bias_f16 is not None
+                    self.scale_bias_f16 = np.ascontiguousarray(
+                        np.concatenate([self.scale_bias_f16, new_sb], axis=0), dtype=np.float16
+                    )
+                else:
+                    new_codes = enc  # type: ignore[assignment]
+                self.codes_u32 = np.ascontiguousarray(
+                    np.concatenate([self.codes_u32, new_codes], axis=0), dtype=np.uint32
+                )
         elif self.codec == "gw1b_fwht":
             assert self.norms_f16 is not None
             xc = normed - self.mu_f32[None, :]
@@ -7315,7 +7360,9 @@ class CompressedVPackIndex:
                     q_planes, q_delta, q_const, self.codes_u32, self.norms_f16, self.dim
                 )
             else:
-                out = gw1b_score_dense_cpu(q_bits, q_norm, q_const, self.codes_u32, self.norms_f16, self.dim)
+                out = gw1b_score_dense_cpu(
+                    q_bits, q_norm, q_const, self.codes_u32, self.norms_f16, self.dim, use_fastscan=fastscan
+                )
         elif self.codec == "pq4d_c16":
             assert self.codebook_f32 is not None
             if fastscan:
@@ -7340,10 +7387,13 @@ class CompressedVPackIndex:
                 self.codes_u32,
                 self.scale_bias_f16,
                 compand_mode=self.l5_compand_mode,
+                use_fastscan=fastscan,
             )
         else:
             assert self.scale_bias_f16 is not None
-            out = e8_2b_score_dense_cpu(q_rot, q_const, self.codes_u32, self.scale_bias_f16)
+            out = e8_2b_score_dense_cpu(
+                q_rot, q_const, self.codes_u32, self.scale_bias_f16, use_fastscan=fastscan
+            )
         return out[0] if was_1d else out
 
     def _score_maxsim_agg_raw(
@@ -7487,7 +7537,7 @@ class CompressedVPackIndex:
                         sc = sc.copy()
                         sc[valid_div] = sc[valid_div] / np.float32(q_toks)
                     out[qi] = sc
-        elif mx is None and self.codec == "gw1b_fwht" and eff_qbits == 1:
+        elif fastscan and mx is None and self.codec == "gw1b_fwht" and eff_qbits == 1:
             assert self.norms_f16 is not None
             for qi in range(n_q):
                 _, q_bits, q_norm, q_const = prepare_queries_cpu(
@@ -7504,7 +7554,7 @@ class CompressedVPackIndex:
                     agg=agg,
                     allow_bitset=allow_bitset,
                 )
-        elif mx is None and self.codec == "e8_2b":
+        elif fastscan and mx is None and self.codec == "e8_2b":
             assert self.scale_bias_f16 is not None
             for qi in range(n_q):
                 q_rot, _, _, q_const = prepare_queries_cpu(
@@ -7519,7 +7569,7 @@ class CompressedVPackIndex:
                     agg=agg,
                     allow_bitset=allow_bitset,
                 )
-        elif mx is None and self.codec == "l5_r4":
+        elif fastscan and mx is None and self.codec == "l5_r4":
             assert self.scale_bias_f16 is not None
             for qi in range(n_q):
                 q_rot, _, _, q_const = prepare_queries_cpu(
@@ -7597,7 +7647,8 @@ class CompressedVPackIndex:
         has_neg = qn_norm is not None and alpha > 0.0 and int(qn_norm.shape[1]) > 0
 
         use_fused_docids = (
-            n_docs <= 262144
+            fastscan
+            and n_docs <= 262144
             and (
                 (self.codec == "gw1b_fwht" and eff_qbits == 1)
                 or self.codec in ("e8_2b", "l5_r4")
@@ -7733,7 +7784,7 @@ class CompressedVPackIndex:
                     sc[valid_sub] = sc[valid_sub] / np.float32(qt)
                 return sc
             tok_sc = self._score_dense_subset_cpu(
-                q_rot, q_bits, q_norm, q_const, flat_toks, query_bits=eff_qbits
+                q_rot, q_bits, q_norm, q_const, flat_toks, query_bits=eff_qbits, fastscan=fastscan
             )
             return _maxsim_aggregate_with_mode_cpu(tok_sc, sub_offsets, agg=agg)
 
@@ -8026,7 +8077,7 @@ class CompressedVPackIndex:
                     polish_top_r=int(fastscan_polish_top_r),
                 )
             return out[0] if was_2d else out
-        if mx is None and self.codec == "gw1b_fwht":
+        if fastscan and mx is None and self.codec == "gw1b_fwht":
             assert self.norms_f16 is not None
             for qi in range(n_q):
                 _, q_bits, q_norm, q_const = prepare_queries_cpu(
@@ -8036,7 +8087,7 @@ class CompressedVPackIndex:
                     q_bits, q_norm, q_const, self.codes_u32, self.norms_f16, offs, self.dim, agg="sum"
                 )
             return out[0] if was_2d else out
-        if mx is None and self.codec == "e8_2b":
+        if fastscan and mx is None and self.codec == "e8_2b":
             assert self.scale_bias_f16 is not None
             for qi in range(n_q):
                 q_rot, _, _, q_const = prepare_queries_cpu(
@@ -8046,7 +8097,7 @@ class CompressedVPackIndex:
                     q_rot, q_const, self.codes_u32, self.scale_bias_f16, offs, agg="sum"
                 )
             return out[0] if was_2d else out
-        if mx is None and self.codec == "l5_r4":
+        if fastscan and mx is None and self.codec == "l5_r4":
             assert self.scale_bias_f16 is not None
             for qi in range(n_q):
                 q_rot, _, _, q_const = prepare_queries_cpu(
@@ -8082,6 +8133,7 @@ class CompressedVPackIndex:
         subset_ids: np.ndarray,
         *,
         query_bits: int = 4,
+        fastscan: bool = True,
     ) -> np.ndarray:
         """Score `[Q, M]` strictly over the indexed `subset_ids` without touching disallowed rows."""
         sub_codes = np.ascontiguousarray(self.codes_u32[subset_ids], dtype=np.uint32)
@@ -8093,7 +8145,9 @@ class CompressedVPackIndex:
                 return gw1b_4bq_score_dense_fast(
                     q_planes, q_delta, q_const, sub_codes, sub_norms, self.dim
                 )
-            return gw1b_score_dense_cpu(q_bits, q_norm, q_const, sub_codes, sub_norms, self.dim)
+            return gw1b_score_dense_cpu(
+                q_bits, q_norm, q_const, sub_codes, sub_norms, self.dim, use_fastscan=fastscan
+            )
         if self.codec == "pq4d_c16":
             assert self.codebook_f32 is not None
             sub_sb = (
@@ -8106,11 +8160,11 @@ class CompressedVPackIndex:
             assert self.scale_bias_f16 is not None
             sub_sb = np.ascontiguousarray(self.scale_bias_f16[subset_ids], dtype=np.float16)
             return l5_r4_score_dense_cpu(
-                q_rot, q_const, sub_codes, sub_sb, compand_mode=self.l5_compand_mode
+                q_rot, q_const, sub_codes, sub_sb, compand_mode=self.l5_compand_mode, use_fastscan=fastscan
             )
         assert self.scale_bias_f16 is not None
         sub_sb = np.ascontiguousarray(self.scale_bias_f16[subset_ids], dtype=np.float16)
-        return e8_2b_score_dense_cpu(q_rot, q_const, sub_codes, sub_sb)
+        return e8_2b_score_dense_cpu(q_rot, q_const, sub_codes, sub_sb, use_fastscan=fastscan)
 
     def _search_dense_filtered(
         self,
@@ -9324,14 +9378,14 @@ class CompressedVPackIndex:
                         rr_mx,
                         offs_mx,
                         top_r=eff_r,
-                        top_k=eff_k,
+                        top_k=eff_r,
                     )
                     mx.eval(top_d_mx, top_s_mx)  # guard: allow-eval
                     c_ids = np.array(top_d_mx, dtype=np.int32)
                     c_sc = np.array(top_s_mx, dtype=np.float32)
                     take = min(eff_k, int(c_ids.size))
                     if take > 0:
-                        order = np.lexsort((c_ids[:take], -c_sc[:take]))
+                        order = np.lexsort((c_ids, -c_sc))[:take]
                         out_idx[qi, :take] = c_ids[order]
                         out_sc[qi, :take] = c_sc[order]
                 return (out_idx[0], out_sc[0]) if was_2d else (out_idx, out_sc)

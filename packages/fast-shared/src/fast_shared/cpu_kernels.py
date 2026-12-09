@@ -3841,10 +3841,14 @@ static void build_pq4d_luts_u8(
 ) {
     const int G = D / 4;
     alignas(64) float cb0[16], cb1[16], cb2[16], cb3[16], cb_hn2[16];
+    bool cb_nonfinite = false;
     for (int c = 0; c < 16; ++c) {
         cb0[c] = codebook_f32[c * 4 + 0]; cb1[c] = codebook_f32[c * 4 + 1];
         cb2[c] = codebook_f32[c * 4 + 2]; cb3[c] = codebook_f32[c * 4 + 3];
         cb_hn2[c] = has_scale_bias ? 0.0f : (0.5f * (cb0[c]*cb0[c] + cb1[c]*cb1[c] + cb2[c]*cb2[c] + cb3[c]*cb3[c]));
+        if (!std::isfinite(cb0[c]) || !std::isfinite(cb1[c]) || !std::isfinite(cb2[c]) || !std::isfinite(cb3[c]) || !std::isfinite(cb_hn2[c])) {
+            cb_nonfinite = true;
+        }
     }
     const float qmax_f = static_cast<float>(q_max_int);
 
@@ -3853,6 +3857,23 @@ static void build_pq4d_luts_u8(
         FsVec<float> local_t;
         float* t_buf = out_f32_luts ? (out_f32_luts + static_cast<size_t>(qi) * G * 16) : nullptr;
         if (!t_buf) { local_t.resize(static_cast<size_t>(G) * 16); t_buf = local_t.data(); }
+        uint8_t* dst = out_luts + static_cast<size_t>(qi) * G * 16;
+        bool q_nonfinite = cb_nonfinite;
+        if (!q_nonfinite) {
+            for (int d = 0; d < D; ++d) {
+                if (!std::isfinite(qr[d])) { q_nonfinite = true; break; }
+            }
+        }
+        if (q_nonfinite) {
+            out_scales[qi] = std::nanf("");
+            out_biases[qi] = std::nanf("");
+            std::memset(dst, 0, static_cast<size_t>(G) * 16);
+            if (out_f32_luts != nullptr) {
+                const float nanv = std::nanf("");
+                for (size_t i = 0; i < static_cast<size_t>(G) * 16; ++i) t_buf[i] = nanv;
+            }
+            return;
+        }
         FsVec<float> mins(static_cast<size_t>(G));
         double sum_min = 0.0;
         float max_span = 0.0f;
@@ -3948,10 +3969,15 @@ static void build_pq4d_luts_u8(
             float span = mx - mn; if (span > max_span) max_span = span;
         }
 #endif
+        if (!std::isfinite(max_span) || !std::isfinite(sum_min)) {
+            out_scales[qi] = std::nanf("");
+            out_biases[qi] = std::nanf("");
+            std::memset(dst, 0, static_cast<size_t>(G) * 16);
+            return;
+        }
         const float sc = (max_span > 1e-12f) ? (max_span / qmax_f) : 0.0f;
         const float inv_sc = (max_span > 1e-12f) ? (qmax_f / max_span) : 0.0f;
         out_scales[qi] = sc; out_biases[qi] = static_cast<float>(sum_min);
-        uint8_t* dst = out_luts + static_cast<size_t>(qi) * G * 16;
 
 #if FS_ARM64 && FS_ENABLE_DOTPROD
         const float32x4_t v_inv = vdupq_n_f32(inv_sc);
@@ -4080,7 +4106,7 @@ static inline float pq4d_exact_doc_score_f32(
     const float sum = (s0 + s1) + (s2 + s3);
     if (sb_u16 != nullptr) {
         const float bd = fp16_bits_to_f32(sb_u16[static_cast<size_t>(doc_id)*2 + 1]);
-        if (bd > 0.0f) return std::isnan(q_const) ? std::nanf("") : 0.0f;
+        if (bd > 0.0f) return (std::isnan(q_const) || std::isnan(sum)) ? std::nanf("") : 0.0f;
         return q_const + bd + sum * fp16_bits_to_f32(sb_u16[static_cast<size_t>(doc_id)*2 + 0]);
     }
     return q_const + sum;
@@ -4108,7 +4134,7 @@ static inline float pq4d_exact_row_score_f32(
     const float sum = (s0 + s1) + (s2 + s3);
     if (sb_u16 != nullptr) {
         const float bd = fp16_bits_to_f32(sb_u16[static_cast<size_t>(doc_id)*2 + 1]);
-        if (bd > 0.0f) return std::isnan(q_const) ? std::nanf("") : 0.0f;
+        if (bd > 0.0f) return (std::isnan(q_const) || std::isnan(sum)) ? std::nanf("") : 0.0f;
         return q_const + bd + sum * fp16_bits_to_f32(sb_u16[static_cast<size_t>(doc_id)*2 + 0]);
     }
     return q_const + sum;
@@ -4121,6 +4147,8 @@ static inline void pq4d_finalize_u16buf_to_f32(
     const uint16_t* __restrict__ sb_u16, int d_base, float* __restrict__ out_f32
 ) {
     int j = 0;
+    const bool q_bad = std::isnan(q_const) || std::isnan(lut_scale);
+    const float z_val = q_bad ? std::nanf("") : 0.0f;
 #if FS_ARM64 && FS_ENABLE_DOTPROD && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
     const float32x4_t v_sc = vdupq_n_f32(lut_scale);
     const float32x4_t v_bi = vdupq_n_f32(lut_bias);
@@ -4128,6 +4156,7 @@ static inline void pq4d_finalize_u16buf_to_f32(
     const float32x4_t v_base = vdupq_n_f32(q_const + lut_bias);
     if (sb_u16 != nullptr) {
         const float32x4_t v_z = vdupq_n_f32(0.0f);
+        const float32x4_t v_zout = vdupq_n_f32(z_val);
         for (; j + 8 <= valid; j += 8) {
             uint16x8_t a = vld1q_u16(sums16 + j);
             float32x4_t r0 = vmlaq_f32(v_bi, vcvtq_f32_u32(vmovl_u16(vget_low_u16(a))), v_sc);
@@ -4136,8 +4165,8 @@ static inline void pq4d_finalize_u16buf_to_f32(
             float16x4x2_t sb1 = vld2_f16(reinterpret_cast<const __fp16*>(sb_u16 + static_cast<size_t>(d_base + j + 4)*2));
             float32x4_t b0 = vcvt_f32_f16(sb0.val[1]);
             float32x4_t b1 = vcvt_f32_f16(sb1.val[1]);
-            float32x4_t s0 = vbslq_f32(vcgtq_f32(b0, v_z), v_z, vmlaq_f32(vaddq_f32(v_qc, b0), r0, vcvt_f32_f16(sb0.val[0])));
-            float32x4_t s1 = vbslq_f32(vcgtq_f32(b1, v_z), v_z, vmlaq_f32(vaddq_f32(v_qc, b1), r1, vcvt_f32_f16(sb1.val[0])));
+            float32x4_t s0 = vbslq_f32(vcgtq_f32(b0, v_z), v_zout, vmlaq_f32(vaddq_f32(v_qc, b0), r0, vcvt_f32_f16(sb0.val[0])));
+            float32x4_t s1 = vbslq_f32(vcgtq_f32(b1, v_z), v_zout, vmlaq_f32(vaddq_f32(v_qc, b1), r1, vcvt_f32_f16(sb1.val[0])));
             vst1q_f32(out_f32 + j, s0);
             vst1q_f32(out_f32 + j + 4, s1);
         }
@@ -4156,6 +4185,7 @@ static inline void pq4d_finalize_u16buf_to_f32(
     if (sb_u16 != nullptr) {
 #if FS_ENABLE_F16C
         const __m256 v_z = _mm256_setzero_ps();
+        const __m256 v_zout = _mm256_set1_ps(z_val);
         for (; j + 8 <= valid; j += 8) {
             __m256 vf = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sums16 + j))));
             __m256 raw = fs_fmadd_ps256(vf, v_sc, v_bi);
@@ -4163,7 +4193,7 @@ static inline void pq4d_finalize_u16buf_to_f32(
             __m256 p1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sb_u16 + static_cast<size_t>(d_base + j + 4) * 2)));
             __m256 d_sc = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(p0, p1, 0x88)), 0xD8));
             __m256 d_bi = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(p0, p1, 0xDD)), 0xD8));
-            __m256 s = _mm256_blendv_ps(fs_fmadd_ps256(raw, d_sc, _mm256_add_ps(v_qc, d_bi)), v_z, _mm256_cmp_ps(d_bi, v_z, _CMP_GT_OQ));
+            __m256 s = _mm256_blendv_ps(fs_fmadd_ps256(raw, d_sc, _mm256_add_ps(v_qc, d_bi)), v_zout, _mm256_cmp_ps(d_bi, v_z, _CMP_GT_OQ));
             _mm256_storeu_ps(out_f32 + j, s);
         }
 #else
@@ -4189,7 +4219,7 @@ static inline void pq4d_finalize_u16buf_to_f32(
         for (; j < valid; ++j) {
             const float bd = fp16_bits_to_f32(sb_u16[static_cast<size_t>(d_base+j)*2+1]);
             if (bd > 0.0f) {
-                out_f32[j] = 0.0f;
+                out_f32[j] = z_val;
             } else {
                 float raw = lut_bias + static_cast<float>(sums16[j]) * lut_scale;
                 out_f32[j] = q_const + bd + raw * fp16_bits_to_f32(sb_u16[static_cast<size_t>(d_base+j)*2+0]);
@@ -4208,6 +4238,8 @@ static inline float pq4d_finalize_u16buf_to_f32_max(
 ) {
     int j = 0;
     float mx = -1e30f;
+    const bool q_bad = std::isnan(q_const) || std::isnan(lut_scale);
+    const float z_val = q_bad ? std::nanf("") : 0.0f;
 #if FS_ARM64 && FS_ENABLE_DOTPROD && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
     const float32x4_t v_sc = vdupq_n_f32(lut_scale);
     const float32x4_t v_bi = vdupq_n_f32(lut_bias);
@@ -4216,6 +4248,7 @@ static inline float pq4d_finalize_u16buf_to_f32_max(
     float32x4_t vmx = vdupq_n_f32(-1e30f);
     if (sb_u16 != nullptr) {
         const float32x4_t v_z = vdupq_n_f32(0.0f);
+        const float32x4_t v_zout = vdupq_n_f32(z_val);
         for (; j + 8 <= valid; j += 8) {
             uint16x8_t a = vld1q_u16(sums16 + j);
             float32x4_t r0 = vmlaq_f32(v_bi, vcvtq_f32_u32(vmovl_u16(vget_low_u16(a))), v_sc);
@@ -4224,8 +4257,8 @@ static inline float pq4d_finalize_u16buf_to_f32_max(
             float16x4x2_t sb1 = vld2_f16(reinterpret_cast<const __fp16*>(sb_u16 + static_cast<size_t>(d_base + j + 4)*2));
             float32x4_t b0 = vcvt_f32_f16(sb0.val[1]);
             float32x4_t b1 = vcvt_f32_f16(sb1.val[1]);
-            float32x4_t s0 = vbslq_f32(vcgtq_f32(b0, v_z), v_z, vmlaq_f32(vaddq_f32(v_qc, b0), r0, vcvt_f32_f16(sb0.val[0])));
-            float32x4_t s1 = vbslq_f32(vcgtq_f32(b1, v_z), v_z, vmlaq_f32(vaddq_f32(v_qc, b1), r1, vcvt_f32_f16(sb1.val[0])));
+            float32x4_t s0 = vbslq_f32(vcgtq_f32(b0, v_z), v_zout, vmlaq_f32(vaddq_f32(v_qc, b0), r0, vcvt_f32_f16(sb0.val[0])));
+            float32x4_t s1 = vbslq_f32(vcgtq_f32(b1, v_z), v_zout, vmlaq_f32(vaddq_f32(v_qc, b1), r1, vcvt_f32_f16(sb1.val[0])));
             if (out_f32 != nullptr) { vst1q_f32(out_f32 + j, s0); vst1q_f32(out_f32 + j + 4, s1); }
             vmx = vmaxq_f32(vmx, vmaxq_f32(s0, s1));
         }
@@ -4248,6 +4281,7 @@ static inline float pq4d_finalize_u16buf_to_f32_max(
     if (sb_u16 != nullptr) {
 #if FS_ENABLE_F16C
         const __m256 v_z = _mm256_setzero_ps();
+        const __m256 v_zout = _mm256_set1_ps(z_val);
         for (; j + 8 <= valid; j += 8) {
             __m256 vf = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sums16 + j))));
             __m256 raw = fs_fmadd_ps256(vf, v_sc, v_bi);
@@ -4255,7 +4289,7 @@ static inline float pq4d_finalize_u16buf_to_f32_max(
             __m256 p1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sb_u16 + static_cast<size_t>(d_base + j + 4) * 2)));
             __m256 d_sc = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(p0, p1, 0x88)), 0xD8));
             __m256 d_bi = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(p0, p1, 0xDD)), 0xD8));
-            __m256 s = _mm256_blendv_ps(fs_fmadd_ps256(raw, d_sc, _mm256_add_ps(v_qc, d_bi)), v_z, _mm256_cmp_ps(d_bi, v_z, _CMP_GT_OQ));
+            __m256 s = _mm256_blendv_ps(fs_fmadd_ps256(raw, d_sc, _mm256_add_ps(v_qc, d_bi)), v_zout, _mm256_cmp_ps(d_bi, v_z, _CMP_GT_OQ));
             if (out_f32 != nullptr) _mm256_storeu_ps(out_f32 + j, s);
             vmx = _mm256_max_ps(vmx, s);
         }
@@ -4299,22 +4333,22 @@ static inline float pq4d_finalize_u16buf_to_f32_max(
             const float bd = fp16_bits_to_f32(sb_u16[static_cast<size_t>(d_base+j)*2+1]);
             float s;
             if (bd > 0.0f) {
-                s = 0.0f;
+                s = z_val;
             } else {
                 float raw = lut_bias + static_cast<float>(sums16[j]) * lut_scale;
                 s = q_const + bd + raw * fp16_bits_to_f32(sb_u16[static_cast<size_t>(d_base+j)*2+0]);
             }
             if (out_f32 != nullptr) out_f32[j] = s;
-            if (s > mx) mx = s;
+            if (std::isnan(s) || s > mx) mx = s;
         }
     } else {
         for (; j < valid; ++j) {
             float s = (q_const + lut_bias) + static_cast<float>(sums16[j]) * lut_scale;
             if (out_f32 != nullptr) out_f32[j] = s;
-            if (s > mx) mx = s;
+            if (std::isnan(s) || s > mx) mx = s;
         }
     }
-    return mx;
+    return q_bad ? std::nanf("") : mx;
 }
 
 static FS_NOINLINE void pq4d_push_f32_to_heap(const float* __restrict__ sc, int valid, int d_base, FlatTopK& heap) {
@@ -4364,6 +4398,7 @@ static inline void pq4d_push_u16buf_topk(
     float lut_scale, float lut_bias, float q_const,
     const uint16_t* __restrict__ sb_u16, int d_base, FlatTopK& heap
 ) {
+    if (std::isnan(q_const) || std::isnan(lut_scale)) return;
     if (sb_u16 == nullptr && valid == 32 && heap.size == heap.cap) {
         const uint16_t mx = pq4d_u16buf_max32(sums16);
         if ((q_const + lut_bias) + static_cast<float>(mx) * lut_scale <= heap.thresh) return;
@@ -4380,7 +4415,7 @@ static inline void pq4d_push_u16buf_topk_masked(
     float lut_scale, float lut_bias, float q_const,
     const uint16_t* __restrict__ sb_u16, int d_base, FlatTopK& heap
 ) {
-    if (blk_mask == 0u) return;
+    if (blk_mask == 0u || std::isnan(q_const) || std::isnan(lut_scale)) return;
     if (valid == 32 && blk_mask == 0xFFFFFFFFu) {
         pq4d_push_u16buf_topk(sums16, valid, lut_scale, lut_bias, q_const, sb_u16, d_base, heap);
         return;
@@ -4504,10 +4539,12 @@ static inline void pq4d_finalize_u32_to_f32(
     const uint16_t* __restrict__ sb_u16, int d_base, float* __restrict__ out_f32
 ) {
     if (sb_u16 != nullptr) {
+        const bool q_bad = std::isnan(q_const) || std::isnan(lut_scale);
+        const float z_val = q_bad ? std::nanf("") : 0.0f;
         for (int j = 0; j < count; ++j) {
             const float bd = fp16_bits_to_f32(sb_u16[static_cast<size_t>(d_base+j)*2+1]);
             if (bd > 0.0f) {
-                out_f32[j] = 0.0f;
+                out_f32[j] = z_val;
             } else {
                 float raw = lut_bias + static_cast<float>(sums[j]) * lut_scale;
                 out_f32[j] = q_const + bd + raw * fp16_bits_to_f32(sb_u16[static_cast<size_t>(d_base+j)*2+0]);
@@ -4732,10 +4769,15 @@ static void pq4d_c16_scores_int21_impl(
                         const float* cb = codebook_f32 + c * 4;
                         float v = q0*cb[0] + q1*cb[1] + q2*cb[2] + q3*cb[3];
                         if (!use_sb) v -= cb_half_n2[c];
+                        if (!std::isfinite(v)) {
+                            has_nonfinite = true;
+                            break;
+                        }
                         dst[c] = v;
                         const float av = std::fabs(v);
                         if (av > max_abs) max_abs = av;
                     }
+                    if (has_nonfinite) break;
                 }
             }
             if (has_nonfinite || !std::isfinite(max_abs)) {
@@ -5083,13 +5125,13 @@ static void pq4d_c16_topk_impl(
                 pq4d_accum_block32_1q_u32<LUT7_OR_6>(packed_blocks + static_cast<size_t>(blk)*blk_stride, lptr, n_bytes, sums);
                 pq4d_finalize_u32_to_f32(sums, valid, l_sc[qi], l_bi[qi], q_const[qi], scale_bias_u16, d0, sc_buf);
                 if (!has_filter) {
-                    for (int j = 0; j < valid; ++j) if (h.size < h.cap || sc_buf[j] > h.thresh) h.push(sc_buf[j], d0 + j);
+                    for (int j = 0; j < valid; ++j) if (!std::isnan(sc_buf[j]) && (h.size < h.cap || sc_buf[j] > h.thresh)) h.push(sc_buf[j], d0 + j);
                 } else {
                     uint32_t m = mask;
                     while (m != 0u) {
                         const int j = ctz64(static_cast<uint64_t>(m));
                         m &= (m - 1u);
-                        if (j < valid && (h.size < h.cap || sc_buf[j] > h.thresh)) h.push(sc_buf[j], d0 + j);
+                        if (j < valid && !std::isnan(sc_buf[j]) && (h.size < h.cap || sc_buf[j] > h.thresh)) h.push(sc_buf[j], d0 + j);
                     }
                 }
             }
@@ -6387,7 +6429,7 @@ static void gw1b_1bq_maxsim_topk_impl(
                     q_bits_u8, q_norm, q_const, d_bits_u8, d_norms_u16,
                     doc_offsets[d], doc_offsets[d + 1], Q_toks, n_bytes, agg_mode, cl, q_max.data()
                 );
-                if (!std::isnan(sc) && (h.size < h.cap || sc > h.thresh)) h.push(sc, d);
+                if (!std::isnan(sc) && (h.size < h.cap || sc >= h.thresh)) h.push(sc, d);
             }
         }
         heap_sizes[tid] = h.size;
@@ -11881,7 +11923,7 @@ FS_API void FS_EXPORT(pq4d_c16_scores)(
     const uint16_t* __restrict__ scale_bias_u16, int Q, int N, int D, int lut_bits, int max_threads,
     float* __restrict__ out_scores
 ) {
-    if (lut_bits == 21) pq4d_c16_scores_int21_impl(q_c_rot, q_const, codebook_f32, packed_blocks, scale_bias_u16, Q, N, D, max_threads, out_scores);
+    if (lut_bits == 21 && D <= 8192) pq4d_c16_scores_int21_impl(q_c_rot, q_const, codebook_f32, packed_blocks, scale_bias_u16, Q, N, D, max_threads, out_scores);
     else if (lut_bits == 6) pq4d_c16_scores_impl<6>(q_c_rot, q_const, codebook_f32, packed_blocks, scale_bias_u16, Q, N, D, max_threads, out_scores);
     else if (lut_bits == 7) pq4d_c16_scores_impl<7>(q_c_rot, q_const, codebook_f32, packed_blocks, scale_bias_u16, Q, N, D, max_threads, out_scores);
     else pq4d_c16_scores_impl<8>(q_c_rot, q_const, codebook_f32, packed_blocks, scale_bias_u16, Q, N, D, max_threads, out_scores);
@@ -15231,7 +15273,7 @@ def pq4d_c16_score_dense_fastscan(
         return empty[0] if was_1d else empty
 
     _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
-    if lib is not None:
+    if lib is not None and not (lut_bits == 21 and dim > 8192):
         out = np.empty((q_n, n_vecs), dtype=np.float32)
         lib.fast_cpu_pq4d_c16_scores(
             qr.ctypes.data,
@@ -15388,11 +15430,16 @@ def pq4d_c16_topk_dense_fastscan(
     sub_codes = np.ascontiguousarray(codes_u8[cand_ids], dtype=np.uint8)
     sub_sb = np.ascontiguousarray(sb[cand_ids], dtype=np.float16) if sb is not None else None
     sc = _pq4d_c16_score_dense_numpy_ref(qr, qc, cb, sub_codes, sub_sb)
-    eff_k = min(int(k), int(cand_ids.size))
     for qi in range(q_n):
-        order = np.lexsort((cand_ids, -sc[qi]))[:eff_k]
-        out_i[qi, :eff_k] = cand_ids[order]
-        out_s[qi, :eff_k] = sc[qi, order]
+        valid = np.flatnonzero(~np.isnan(sc[qi]))
+        if valid.size == 0:
+            continue
+        v_ids = cand_ids[valid]
+        v_sc = sc[qi, valid]
+        take = min(int(k), int(v_ids.size))
+        order = np.lexsort((v_ids, -v_sc))[:take]
+        out_i[qi, :take] = v_ids[order]
+        out_s[qi, :take] = v_sc[order]
     return (out_i[0], out_s[0]) if was_1d else (out_i, out_s)
 
 
@@ -15665,11 +15712,16 @@ def pq4d_c16_maxsim_search_topk_fastscan(
     out_s = np.full((k,), -1e30, dtype=np.float32)
     if cand_ids.size == 0:
         return out_i, out_s
-    eff_k = min(int(k), int(cand_ids.size))
     cand_sc = scores[cand_ids]
-    order = np.lexsort((cand_ids, -cand_sc))[:eff_k]
-    out_i[:eff_k] = cand_ids[order]
-    out_s[:eff_k] = cand_sc[order]
+    valid = np.flatnonzero(~np.isnan(cand_sc))
+    if valid.size == 0:
+        return out_i, out_s
+    v_ids = cand_ids[valid]
+    v_sc = cand_sc[valid]
+    take = min(int(k), int(v_ids.size))
+    order = np.lexsort((v_ids, -v_sc))[:take]
+    out_i[:take] = v_ids[order]
+    out_s[:take] = v_sc[order]
     return out_i, out_s
 
 
@@ -15785,8 +15837,8 @@ def gw1b_4bq_topk_dense_fast(
         raise ValueError(f"gw1b_4bq requires dim > 0 and divisible by 32, got {dim}")
 
     bs_arr, bs_ptr, bs_words = _prepare_allow_bitset(allow_bitset, n_docs)
-    del bs_arr
     if q_n == 0 or n_docs == 0 or (allow_bitset is not None and bs_words == 0):
+        del bs_arr
         ei = np.full((q_n, k), -1, dtype=np.int32)
         es = np.full((q_n, k), -1e30, dtype=np.float32)
         return (ei[0], es[0]) if was_2d else (ei, es)
@@ -15830,7 +15882,9 @@ def gw1b_4bq_topk_dense_fast(
                 out_i.ctypes.data,
                 out_s.ctypes.data,
             )
+        del bs_arr
         return (out_i[0], out_s[0]) if was_2d else (out_i, out_s)
+    del bs_arr
 
     allowed_mask = _unpack_allow_bitset_mask(allow_bitset, n_docs)
     cand_ids = (

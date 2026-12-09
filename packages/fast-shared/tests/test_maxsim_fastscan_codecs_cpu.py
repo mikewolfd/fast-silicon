@@ -344,9 +344,205 @@ def test_j0_1_search_maxsim_wires_rerank_maxsim_fp16_metal_pure_cpu_mock(
 
     mtl_i, mtl_s = idx.search_maxsim(q, k=4, rerank_top_r=8, use_metal=True)
     assert len(calls) == 1
-    assert calls[0] == {"top_r": 8, "top_k": 4, "q_shape": (3, dim)}
+    assert calls[0] == {"top_r": 8, "top_k": 8, "q_shape": (3, dim)}
     assert np.array_equal(mtl_i, cpu_i)
     assert np.allclose(mtl_s, cpu_s, atol=1e-5)
+
+    # P1-2: Tied rerank scores returned in arbitrary/reverse GPU argsort order must
+    # still select lowest doc IDs [0, 1, 2, 3] because search_maxsim passes top_k=eff_r
+    # and lexsort-slices [:eff_k] in Python!
+    def _fake_rerank_metal_tied(stage1_scores: Any, q_f16: Any, rr_f16: Any, doc_offs: Any, *, top_r: int, top_k: int) -> tuple[Any, Any]:
+        calls.append({"top_r": top_r, "top_k": top_k, "tied": True})
+        rev_ids = np.arange(top_r - 1, -1, -1, dtype=np.int32)[:top_k]
+        tied_sc = np.full((rev_ids.size,), np.float32(1.25), dtype=np.float32)
+        return fake_mx.array(rev_ids, dtype=np.int32), fake_mx.array(tied_sc, dtype=np.float32)
+
+    monkeypatch.setattr(vc, "rerank_maxsim_fp16_metal", _fake_rerank_metal_tied)
+    tied_i, tied_s = idx.search_maxsim(q, k=4, rerank_top_r=8, use_metal=True)
+    assert calls[-1] == {"top_r": 8, "top_k": 8, "tied": True}
+    assert np.array_equal(tied_i, np.array([0, 1, 2, 3], dtype=np.int32))
+    assert np.all(tied_s == np.float32(1.25))
+
+    # P1-2: total_q == 0 in gw1b_maxsim_score_metal & pq4d_c16_maxsim_score_metal must
+    # score non-empty docs as 0.0 and empty docs as -1e30 (never displacing non-empty docs!).
+    fake_mx_q0 = types.SimpleNamespace(
+        float32=np.float32,
+        array=lambda x, dtype=None: np.asarray(x, dtype=dtype),
+        zeros=lambda shape, dtype=None: np.zeros(shape, dtype=dtype),
+        where=lambda cond, x, y: np.where(cond, x, y),
+    )
+    monkeypatch.setattr(vc, "_resolve_use_metal", lambda use_metal: fake_mx_q0)
+    monkeypatch.undo()  # restore before re-patching cleanly
+    monkeypatch.setattr(vc, "_resolve_use_metal", lambda use_metal: fake_mx_q0)
+    offs_empty = np.array([0, 0, 2, 2, 5], dtype=np.int32)
+    q0_gw = vc.gw1b_maxsim_score_metal(
+        np.empty((0, dim // 32), dtype=np.uint32),
+        np.empty((0,), dtype=np.float32),
+        np.empty((0,), dtype=np.float32),
+        idx.codes_u32,
+        idx.norms_f16,
+        offs_empty,
+        dim,
+    )
+    q0_pq = vc.pq4d_c16_maxsim_score_metal(
+        np.empty((0, dim), dtype=np.float32),
+        np.empty((0,), dtype=np.float32),
+        np.zeros((16, 4), dtype=np.float32),
+        np.zeros((16,), dtype=np.float32),
+        idx.codes_u32,
+        offs_empty,
+    )
+    expected_q0 = np.array([-1e30, 0.0, -1e30, 0.0], dtype=np.float32)
+    assert np.array_equal(np.asarray(q0_gw, dtype=np.float32), expected_q0)
+    assert np.array_equal(np.asarray(q0_pq, dtype=np.float32), expected_q0)
+
+
+def test_p1_1_gw1b_1bq_maxsim_topk_descending_doc_ids_tie_breaking() -> None:
+    """Descending doc_ids=[5,4,3,2,1,0] with tied scores must preserve lowest-doc-ID tie-breaking."""
+    rng = np.random.default_rng(3141)
+    dim = 128
+    q = _unit_vecs(rng, 4, dim)
+    desc_ids = np.array([5, 4, 3, 2, 1, 0], dtype=np.int32)
+
+    # Case A: 6 zero-norm docs (all score exactly 0.0)
+    offs_6 = _straddling_doc_offsets([2, 2, 2, 2, 2, 2])
+    idx_zero = vc.CompressedVPackIndex.build(
+        np.zeros((12, dim), dtype=np.float32), codec="gw1b_fwht", doc_offsets=offs_6, include_rerank_fp16=False, use_metal=False
+    )
+    _, qb_z, qn_z, qc_z = vc.prepare_queries_cpu(q, idx_zero.mu_f32, idx_zero._r1_f32, idx_zero._r2_f32)
+
+    # Case B: 6 identical non-zero docs (all tie at the exact same positive float)
+    shared = _unit_vecs(rng, 2, dim)
+    ident_vecs = np.tile(shared, (6, 1))
+    idx_ident = vc.CompressedVPackIndex.build(
+        ident_vecs, codec="gw1b_fwht", doc_offsets=offs_6, include_rerank_fp16=False, use_metal=False
+    )
+    _, qb_i, qn_i, qc_i = vc.prepare_queries_cpu(q, idx_ident.mu_f32, idx_ident._r1_f32, idx_ident._r2_f32)
+
+    # Case C: 6 empty docs (all tie at -1e30)
+    offs_empty = np.zeros((7,), dtype=np.int32)
+
+    for backend in ("auto", "portable_cpp", "numpy"):
+        ti_z, ts_z = ck.gw1b_1bq_maxsim_search_topk_fast(
+            qb_z, qn_z, qc_z, idx_zero.codes_u32, idx_zero.norms_f16, offs_6, dim,
+            k=3, doc_ids=desc_ids, cpu_backend=backend,
+        )
+        assert np.array_equal(ti_z, np.array([0, 1, 2], dtype=np.int32)), f"{backend}: {ti_z}"
+        assert np.all(ts_z == np.float32(0.0))
+
+        ti_i, ts_i = ck.gw1b_1bq_maxsim_search_topk_fast(
+            qb_i, qn_i, qc_i, idx_ident.codes_u32, idx_ident.norms_f16, offs_6, dim,
+            k=3, doc_ids=desc_ids, cpu_backend=backend,
+        )
+        assert np.array_equal(ti_i, np.array([0, 1, 2], dtype=np.int32)), f"{backend}: {ti_i}"
+        assert ts_i[0] == ts_i[1] == ts_i[2]
+
+        ti_e, ts_e = ck.gw1b_1bq_maxsim_search_topk_fast(
+            qb_i, qn_i, qc_i, idx_ident.codes_u32, idx_ident.norms_f16, offs_empty, dim,
+            k=3, doc_ids=desc_ids, cpu_backend=backend,
+        )
+        assert np.array_equal(ti_e, np.array([0, 1, 2], dtype=np.int32)), f"{backend}: {ti_e}"
+        assert np.all(ts_e == np.float32(-1e30))
+
+
+def test_p1_3_pq4d_nan_query_on_zero_norm_docs_propagates_nan_and_excludes_topk() -> None:
+    """pq4d_c16 lut_bits in {6,7,8,21} + exact polish must propagate NaN on zero-norm docs and exclude from Top-K."""
+    rng = np.random.default_rng(4242)
+    dim = 128
+    n_docs = 40
+    vecs = _unit_vecs(rng, n_docs, dim)
+    zero_ids = [0, 3, 15, 31, 39]
+    vecs[zero_ids] = 0.0
+    offs = _straddling_doc_offsets([4] * 10)
+    idx = vc.CompressedVPackIndex.build(
+        vecs, codec="pq4d_c16", doc_offsets=offs, include_rerank_fp16=False, pq_iters=6, use_metal=False
+    )
+    packed = idx._get_pq4d_fastscan_blocks()
+    q_good = _unit_vecs(rng, 2, dim)
+    q_rot, _, _, q_const = vc.prepare_queries_cpu(q_good, idx.mu_f32, idx._r1_f32, idx._r2_f32)
+
+    q_rot_nan = q_rot.copy()
+    q_rot_nan[1, 7] = np.float32(np.nan)
+    q_const_nan = q_const.copy()
+    q_const_nan[1] = np.float32(np.nan)
+
+    for backend in ("auto", "portable_cpp", "numpy"):
+        for qr_case, qc_case in ((q_rot_nan, q_const), (q_rot, q_const_nan)):
+            for lb in (6, 7, 8, 21):
+                sc = ck.pq4d_c16_score_dense_fastscan(
+                    qr_case, qc_case, idx.codebook_f32, packed, idx.scale_bias_f16,
+                    num_vectors=n_docs, lut_bits=lb, cpu_backend=backend,
+                )
+                assert np.all(sc[0, zero_ids] == np.float32(0.0)), f"{backend} lb={lb}"
+                assert np.all(np.isnan(sc[1])), f"{backend} lb={lb} failed NaN propagation on zero-norm docs"
+
+            for lb in (6, 7, 8):
+                for polish in (0, 16):
+                    ti, ts = ck.pq4d_c16_topk_dense_fastscan(
+                        qr_case, qc_case, idx.codebook_f32, packed, idx.scale_bias_f16,
+                        num_vectors=n_docs, k=5, raw_codes=idx.codes_u32,
+                        lut_bits=lb, polish_extra=polish, cpu_backend=backend,
+                    )
+                    assert np.all(ti[1] == -1) and np.all(ts[1] == np.float32(-1e30)), f"{backend} lb={lb} p={polish}"
+
+    # P2-2: NaN in codebook_f32 also propagates cleanly in int21 FastScan
+    cb_nan = idx.codebook_f32.copy()
+    cb_nan[5, 2] = np.float32(np.nan)
+    sc_cb_nan = ck.pq4d_c16_score_dense_fastscan(
+        q_rot, q_const, cb_nan, packed, idx.scale_bias_f16, num_vectors=n_docs, lut_bits=21
+    )
+    assert np.all(np.isnan(sc_cb_nan))
+
+
+def test_p2_1_fastscan_false_honored_and_p2_3_pq4d_all_zero_append_refit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rng = np.random.default_rng(5150)
+    dim = 128
+    offs = _straddling_doc_offsets([4, 6, 5, 3])
+    vecs = _unit_vecs(rng, int(offs[-1]), dim)
+    q = _unit_vecs(rng, 3, dim)
+
+    # P2-1: Explicit fastscan=False must bypass C++ FastScan kernels on gw1b_fwht, e8_2b, l5_r4
+    for codec, l5_cm, fast_sym in (
+        ("gw1b_fwht", "none", "gw1b_1bq_score_maxsim_fast"),
+        ("e8_2b", "none", "e8_2b_score_maxsim_fastscan"),
+        ("l5_r4", "none", "l5_r4_score_maxsim_fastscan"),
+        ("l5_r4", "dg_55_75", "l5_r4_score_maxsim_fastscan"),
+    ):
+        idx = vc.CompressedVPackIndex.build(
+            vecs, codec=codec, doc_offsets=offs, include_rerank_fp16=False,
+            l5_encoder="B2_1x1", l5_compand_mode=l5_cm, use_metal=False,
+        )
+        sc_fs_t = idx.score_maxsim(q, use_metal=False, fastscan=True)
+        d_fs_t = idx.score_dense(q, use_metal=False, fastscan=True)
+
+        def _forbid(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError(f"{fast_sym} must not be called when fastscan=False")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(vc, fast_sym, _forbid)
+            sc_fs_f = idx.score_maxsim(q, use_metal=False, fastscan=False)
+            d_fs_f = idx.score_dense(q, use_metal=False, fastscan=False)
+            dc_fs_f = idx.score_dc_maxsim(q, q[:1], use_metal=False, fastscan=False)
+        assert float(np.max(np.abs(sc_fs_t - sc_fs_f))) <= 5e-5
+        assert float(np.max(np.abs(d_fs_t - d_fs_f))) <= 5e-5
+        assert dc_fs_f.shape == (4,)
+
+    # P2-3: pq4d_c16 build(all_zeros) followed by append(non_zeros) refits mu & codebook cleanly
+    idx_z = vc.CompressedVPackIndex.build(
+        np.zeros((4, dim), dtype=np.float32), codec="pq4d_c16", include_rerank_fp16=False, pq_iters=6, use_metal=False
+    )
+    assert np.all(idx_z.codebook_f32 == np.float32(0.0))
+    nz_batch = _unit_vecs(rng, 24, dim)
+    nz_batch[2] = 0.0
+    idx_z.append(nz_batch, pq_iters=6, use_metal=False)
+    assert not np.all(idx_z.codebook_f32 == np.float32(0.0))
+    sc_refit = idx_z.score_dense(nz_batch[0], use_metal=False)
+    # Initial 4 zero-norm docs + appended zero-norm doc at index 6 all score exactly 0.0
+    assert np.all(sc_refit[[0, 1, 2, 3, 6]] == np.float32(0.0))
+    # Appended self-match at index 4 achieves high similarity (not collapsed to zero codebook!)
+    assert int(np.argmax(sc_refit)) == 4 and float(sc_refit[4]) > 0.75
 
 
 # ---------------------------------------------------------------------------
@@ -715,12 +911,15 @@ def test_dc_maxsim_end_to_end_fused_wiring_and_filters(
         ("sparse_ids", {"allow_ids": sparse_ids}, np.isin(np.arange(n_docs), sparse_ids)),
         ("dense_bs", {"allow_bitset": dense_bs}, dense_mask),
     ):
-        sc = idx.score_dc_maxsim(
-            q_pos, q_neg, neg_weight=0.7, neg_agg=neg_agg, use_metal=False, query_bits=qbits, **kw
-        )
-        valid = mask & nonempty
-        assert float(np.max(np.abs(sc[valid] - ref_dc[valid]))) <= 5e-5, f"{codec} {neg_agg} {label}"
-        assert np.all(sc[~valid] == np.float32(-1e30)), f"{codec} {neg_agg} {label}"
+        for fs_flag in (False, True):
+            if fs_flag and codec == "pq4d_c16":
+                continue  # pq4d 6-bit fastscan intentionally approximates unpolished docs
+            sc = idx.score_dc_maxsim(
+                q_pos, q_neg, neg_weight=0.7, neg_agg=neg_agg, use_metal=False, query_bits=qbits, fastscan=fs_flag, **kw
+            )
+            valid = mask & nonempty
+            assert float(np.max(np.abs(sc[valid] - ref_dc[valid]))) <= 5e-5, f"{codec} {neg_agg} {label} fs={fs_flag}"
+            assert np.all(sc[~valid] == np.float32(-1e30)), f"{codec} {neg_agg} {label} fs={fs_flag}"
 
         # search_dc_maxsim without rerank (rerank_top_r=0, rerank_fp16=None -> uses index rerank_fp16 if present,
         # so pass a no-rerank view to check stage1 topk parity too!)
