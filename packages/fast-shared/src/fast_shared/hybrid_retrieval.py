@@ -2343,13 +2343,56 @@ class HybridRetrievalPipeline:
         hybrid_alpha: float | None,
         query_vector_space: str | None = None,
         use_metal: bool | None = None,
+        q_neg: np.ndarray | None = None,
+        neg_weight: float = 1.0,
+        neg_agg: str = "sum",
     ) -> tuple[np.ndarray, np.ndarray]:
         """Dispatch search across CompactRetrievalIndex, CompressedVPackIndex, and IVFPQ4DIndex/IVFMaxSimIndex."""
         search_fn = getattr(idx_obj, "search", None)
         if not callable(search_fn):
             inner = getattr(idx_obj, "index", None)
-            if inner is not None and callable(getattr(inner, "search_dense", None)):
+            if inner is not None and (
+                callable(getattr(inner, "search_dense", None))
+                or callable(getattr(inner, "search_maxsim", None))
+            ):
                 idx_obj = inner
+            is_mv_compressed = bool(getattr(idx_obj, "is_multi_vector", False)) and callable(
+                getattr(idx_obj, "search_maxsim", None)
+            )
+            if is_mv_compressed:
+                search_maxsim_fn = idx_obj.search_maxsim
+                q_ms = q_arr[:, None, :] if q_arr.ndim == 2 else q_arr
+                kw_ms: dict[str, Any] = {"k": k}
+                if _fn_accepts_kwarg(search_maxsim_fn, "rerank_top_r"):
+                    kw_ms["rerank_top_r"] = rerank_top_r
+                if query_vector_space is not None and _fn_accepts_kwarg(
+                    search_maxsim_fn, "query_vector_space"
+                ):
+                    kw_ms["query_vector_space"] = query_vector_space
+                if use_metal is not None and _fn_accepts_kwarg(search_maxsim_fn, "use_metal"):
+                    kw_ms["use_metal"] = use_metal
+                if q_neg is not None:
+                    qn_ms = q_neg[:, None, :] if q_neg.ndim == 2 else q_neg
+                    kw_ms["q_neg"] = qn_ms
+                    kw_ms["neg_weight"] = neg_weight
+                    kw_ms["neg_agg"] = neg_agg
+                ids_i32, scores_f32 = search_maxsim_fn(q_ms, **kw_ms)
+                if np.ndim(ids_i32) == 1:
+                    ids_i32 = np.asarray(ids_i32, dtype=np.int32)[None, :]
+                    scores_f32 = np.asarray(scores_f32, dtype=np.float32)[None, :]
+                else:
+                    ids_i32 = np.asarray(ids_i32, dtype=np.int32)
+                    scores_f32 = np.asarray(scores_f32, dtype=np.float32)
+                return ids_i32, scores_f32
+
+            if q_neg is not None:
+                raise ValueError(
+                    "DC-MaxSim `q_neg` requires a multi-vector index with doc_offsets"
+                )
+            if q_arr.ndim == 3:
+                raise ValueError(
+                    f"3D multi-token query_vecs shape {q_arr.shape} requires a multi-vector index"
+                )
             search_dense_fn = getattr(idx_obj, "search_dense", None)
             if not callable(search_dense_fn):
                 raise TypeError(
@@ -2373,6 +2416,14 @@ class HybridRetrievalPipeline:
 
         is_ivf_search = _fn_accepts_kwarg(search_fn, "top_k") and not _fn_accepts_kwarg(search_fn, "k")
         if is_ivf_search:
+            if q_neg is not None:
+                raise ValueError(
+                    "DC-MaxSim `q_neg` is not supported on IVF indexes; use a multi-vector `.vpack v3` or `CompactRetrievalIndex`"
+                )
+            if q_arr.ndim == 3:
+                raise ValueError(
+                    f"3D multi-token query_vecs shape {q_arr.shape} is not supported on this IVF search path"
+                )
             # Pure-CPU IVFPQ4DIndex / IVFMaxSimIndex (`vpack_ivf.py`) returns FAISS-order (scores_f32, ids_i64)
             kw_ivf: dict[str, Any] = {"top_k": k}
             if _fn_accepts_kwarg(search_fn, "rerank_k"):
@@ -2393,6 +2444,134 @@ class HybridRetrievalPipeline:
             if _fn_accepts_kwarg(search_fn, "k")
             else getattr(type(idx_obj), "search", search_fn)
         )
+        if q_neg is not None or q_arr.ndim == 3:
+            if _fn_accepts_kwarg(sig_fn, "q_neg"):
+                kw_dc: dict[str, Any] = {"k": k, "q_neg": q_neg, "neg_weight": neg_weight, "neg_agg": neg_agg}
+                if _fn_accepts_kwarg(sig_fn, "rerank_top_r"):
+                    kw_dc["rerank_top_r"] = rerank_top_r
+                if _fn_accepts_kwarg(sig_fn, "agg"):
+                    kw_dc["agg"] = agg
+                if _fn_accepts_kwarg(sig_fn, "hybrid_alpha"):
+                    kw_dc["hybrid_alpha"] = hybrid_alpha
+                if query_vector_space is not None and _fn_accepts_kwarg(sig_fn, "query_vector_space"):
+                    kw_dc["query_vector_space"] = query_vector_space
+                return search_fn(q_arr, **kw_dc)
+            if isinstance(idx_obj, CompactRetrievalIndex):
+                if idx_obj.doc_offsets is None:
+                    raise ValueError(
+                        "DC-MaxSim `q_neg` requires a multi-vector CompactRetrievalIndex with doc_offsets"
+                    )
+                from .retrieval_index import validate_vector_space_match  # noqa: PLC0415
+                from .vpack_compressed import (  # noqa: PLC0415
+                    _combine_dc_scores,
+                    _validate_neg_weight,
+                    validate_dc_neg_agg,
+                )
+
+                alpha = _validate_neg_weight(neg_weight)
+                eff_neg_agg = validate_dc_neg_agg(neg_agg)
+                idx_vs = getattr(idx_obj, "vector_space", None)
+                validate_vector_space_match(
+                    idx_vs,
+                    query_vector_space,
+                    context="CompactRetrievalIndex",
+                )
+
+                def _validate_trailing_dim(arr_dim: int, name: str) -> None:
+                    if idx_vs is not None:
+                        if arr_dim != idx_obj.dim:
+                            raise ValueError(
+                                f"{name} dim {arr_dim} != index dim {idx_obj.dim} for "
+                                f"vector_space={idx_vs!r} (MRL prefix truncation is disallowed)"
+                            )
+                    elif arr_dim < idx_obj.dim:
+                        raise ValueError(f"{name} dim {arr_dim} < index dim {idx_obj.dim}")
+
+                qp3 = q_arr[:, None, :] if q_arr.ndim == 2 else q_arr
+                _validate_trailing_dim(int(qp3.shape[2]), "query_vecs")
+                if not bool(np.all(np.isfinite(qp3))):
+                    raise ValueError("query_vecs contains non-finite values")
+                qn3: np.ndarray | None = None
+                if q_neg is not None:
+                    qn_raw_arr = np.asarray(q_neg)
+                    if qn_raw_arr.dtype == np.bool_ or not (
+                        np.issubdtype(qn_raw_arr.dtype, np.floating)
+                        or np.issubdtype(qn_raw_arr.dtype, np.integer)
+                    ):
+                        raise ValueError(f"q_neg must have numeric dtype, got {qn_raw_arr.dtype}")
+                    qn_arr = np.asarray(qn_raw_arr, dtype=np.float32)
+                    if not bool(np.all(np.isfinite(qn_arr))):
+                        raise ValueError("q_neg contains non-finite values")
+                    qn3 = qn_arr[:, None, :] if qn_arr.ndim == 2 else qn_arr
+                    _validate_trailing_dim(int(qn3.shape[2]), "q_neg")
+
+                q_n = int(qp3.shape[0])
+                q_pos_toks = int(qp3.shape[1])
+                n_docs = int(idx_obj.num_docs)
+                eff_k = min(int(k), n_docs)
+                out_idx = np.full((q_n, k), -1, dtype=np.int32)
+                out_sc = np.full((q_n, k), np.float32(-1e30), dtype=np.float32)
+                if q_n == 0 or n_docs == 0:
+                    return out_idx, out_sc
+                valid_mask = np.diff(idx_obj.doc_offsets) > 0
+                if q_pos_toks == 0:
+                    s_pos = np.where(
+                        valid_mask[None, :], np.float32(0.0), np.float32(-1e30)
+                    ).astype(np.float32)
+                    s_pos = np.broadcast_to(s_pos, (q_n, n_docs)).copy()
+                else:
+                    qp_flat = np.ascontiguousarray(qp3.reshape(q_n * q_pos_toks, qp3.shape[2]), dtype=np.float32)
+                    pos_per_tok = idx_obj.score_all(
+                        qp_flat, agg="maxsim", query_vector_space=query_vector_space
+                    ).reshape(q_n, q_pos_toks, n_docs)
+                    s_pos = np.full((q_n, n_docs), np.float32(-1e30), dtype=np.float32)
+                    if bool(np.any(valid_mask)):
+                        s_pos[:, valid_mask] = np.sum(pos_per_tok[:, :, valid_mask], axis=1, dtype=np.float32)
+
+                if qn3 is not None:
+                    q_neg_toks = int(qn3.shape[1])
+                    if alpha > 0.0 and q_neg_toks > 0:
+                        qn_flat = np.ascontiguousarray(
+                            qn3.reshape(q_n * q_neg_toks, qn3.shape[2]), dtype=np.float32
+                        )
+                        neg_per_tok = idx_obj.score_all(
+                            qn_flat, agg="maxsim", query_vector_space=query_vector_space
+                        ).reshape(q_n, q_neg_toks, n_docs)
+                        s_neg = np.full((q_n, n_docs), np.float32(-1e30), dtype=np.float32)
+                        if bool(np.any(valid_mask)):
+                            nv = neg_per_tok[:, :, valid_mask]
+                            if eff_neg_agg == "sum":
+                                s_neg[:, valid_mask] = np.sum(nv, axis=1, dtype=np.float32)
+                            elif eff_neg_agg == "mean":
+                                s_neg[:, valid_mask] = (
+                                    np.sum(nv, axis=1, dtype=np.float32) / np.float32(q_neg_toks)
+                                )
+                            else:
+                                s_neg[:, valid_mask] = np.max(nv, axis=1)
+                        doc_scores = _combine_dc_scores(s_pos, s_neg, alpha, valid_mask=valid_mask)
+                    else:
+                        doc_scores = s_pos
+                else:
+                    doc_scores = s_pos
+
+                all_docs = np.arange(n_docs, dtype=np.int32)
+                for qi in range(q_n):
+                    row = doc_scores[qi]
+                    if eff_k < n_docs:
+                        part = np.argpartition(-row, eff_k - 1)[:eff_k].astype(np.int32)
+                        sub_sc = row[part]
+                        order = np.lexsort((part, -sub_sc))
+                        out_idx[qi, :eff_k] = part[order]
+                        out_sc[qi, :eff_k] = sub_sc[order]
+                    else:
+                        order = np.lexsort((all_docs, -row))
+                        out_idx[qi, :eff_k] = all_docs[order]
+                        out_sc[qi, :eff_k] = row[order]
+                return out_idx, out_sc
+            raise ValueError(
+                f"Vector index of type {type(idx_obj).__name__!r} does not support DC-MaxSim `q_neg` / 3D multi-token queries"
+            )
+
         kw: dict[str, Any] = {"k": k}
         if _fn_accepts_kwarg(sig_fn, "rerank_top_r"):
             kw["rerank_top_r"] = rerank_top_r
@@ -2656,6 +2835,9 @@ class HybridRetrievalPipeline:
         collect_details: bool,
         fusion_mode: FusionMode | None = None,
         query_vector_space: str | None = None,
+        q_neg: np.ndarray | None = None,
+        neg_weight: float = 1.0,
+        neg_agg: str = "sum",
     ) -> tuple[np.ndarray, np.ndarray, list[list[HybridSearchHit]]]:
         eff_fusion_mode = self._resolve_fusion_mode(fusion_mode)
         eff_q_vs = self.query_vector_space if query_vector_space is None else query_vector_space
@@ -2664,12 +2846,26 @@ class HybridRetrievalPipeline:
         out_sc = np.full((q_n, eff_k), -1e30, dtype=np.float32)
         details: list[list[HybridSearchHit]] = [[] for _ in range(q_n)]
 
+        has_dc_args = (
+            q_neg is not None
+            or type(neg_weight) not in (int, float)
+            or neg_weight != 1.0
+            or type(neg_agg) is not str
+            or neg_agg != "sum"
+        )
+        if has_dc_args:
+            from .vpack_compressed import _validate_neg_weight, validate_dc_neg_agg  # noqa: PLC0415
+
+            _validate_neg_weight(neg_weight)
+            validate_dc_neg_agg(neg_agg)
+
         if q_n == 0 or self.num_docs == 0:
             return out_idx, out_sc, details
 
         eff_agg = agg if agg is not None else self.default_agg
         eff_alpha = self.default_hybrid_alpha if hybrid_alpha is None else float(hybrid_alpha)
 
+        q_neg_arr: np.ndarray | None = None
         if eff_mode in (
             "dense",
             "hybrid",
@@ -2685,11 +2881,51 @@ class HybridRetrievalPipeline:
             q_arr = np.asarray(query_vecs)
             if q_arr.ndim == 1:
                 q_arr = q_arr[None, :]
-            if q_arr.ndim != 2 or int(q_arr.shape[0]) != q_n:
+            if q_arr.ndim not in (2, 3) or int(q_arr.shape[0]) != q_n:
                 raise ValueError(
                     f"query_vecs batch size ({q_arr.shape[0] if q_arr.ndim >= 1 else None}) != queries len ({q_n})"
                 )
+            if q_neg is not None:
+                q_neg_raw = np.asarray(q_neg)
+                if q_neg_raw.dtype == np.bool_ or not (
+                    np.issubdtype(q_neg_raw.dtype, np.floating)
+                    or np.issubdtype(q_neg_raw.dtype, np.integer)
+                ):
+                    raise ValueError(f"q_neg must have numeric dtype, got {q_neg_raw.dtype}")
+                q_neg_arr = np.asarray(q_neg_raw, dtype=np.float32)
+                if q_neg_arr.ndim == 1:
+                    if q_n == 1:
+                        q_neg_arr = q_neg_arr[None, :]
+                    else:
+                        q_neg_arr = np.ascontiguousarray(
+                            np.broadcast_to(q_neg_arr[None, :], (q_n, int(q_neg_arr.shape[0]))).copy(),
+                            dtype=np.float32,
+                        )
+                elif q_neg_arr.ndim == 2:
+                    if int(q_neg_arr.shape[0]) == 0:
+                        q_neg_arr = np.empty((q_n, 0, int(q_neg_arr.shape[1])), dtype=np.float32)
+                    elif int(q_neg_arr.shape[0]) == q_n:
+                        pass
+                    elif q_n == 1:
+                        q_neg_arr = q_neg_arr[None, :, :]
+                    else:
+                        raise ValueError(
+                            f"q_neg batch size ({q_neg_arr.shape[0]}) != queries len ({q_n})"
+                        )
+                elif q_neg_arr.ndim == 3:
+                    if int(q_neg_arr.shape[0]) != q_n:
+                        raise ValueError(
+                            f"q_neg batch size ({q_neg_arr.shape[0]}) != queries len ({q_n})"
+                        )
+                else:
+                    raise ValueError(f"q_neg must be 1D, 2D, or 3D, got shape {q_neg_arr.shape}")
+                if q_arr.ndim == 2 and q_neg_arr.ndim == 3:
+                    q_arr = q_arr[:, None, :]
+                elif q_arr.ndim == 3 and q_neg_arr.ndim == 2:
+                    q_neg_arr = q_neg_arr[:, None, :]
         else:
+            if q_neg is not None:
+                raise ValueError("q_neg (DC-MaxSim) is not supported in mode='bm25'")
             q_arr = None
 
         if eff_mode == "dense":
@@ -2703,6 +2939,9 @@ class HybridRetrievalPipeline:
                 hybrid_alpha=eff_alpha,
                 query_vector_space=eff_q_vs,
                 use_metal=self.dense_use_metal,
+                q_neg=q_neg_arr,
+                neg_weight=neg_weight,
+                neg_agg=neg_agg,
             )
             if collect_details:
                 for qi in range(q_n):
@@ -2727,7 +2966,7 @@ class HybridRetrievalPipeline:
             assert q_arr is not None
             ms_idx_obj = self._effective_maxsim_index()
             ms_agg: WindowAgg = agg if agg is not None else "maxsim"
-            if eff_mode == "maxsim":
+            if eff_mode == "maxsim" or q_neg_arr is not None:
                 m_idx, m_sc = self._search_vector_index(
                     ms_idx_obj,
                     q_arr,
@@ -2737,6 +2976,9 @@ class HybridRetrievalPipeline:
                     hybrid_alpha=eff_alpha,
                     query_vector_space=eff_q_vs,
                     use_metal=self.dense_use_metal,
+                    q_neg=q_neg_arr,
+                    neg_weight=neg_weight,
+                    neg_agg=neg_agg,
                 )
             else:
                 probe_k = min(self.num_docs, max(eff_k, self.margin_gap_rank + 1))
@@ -2852,6 +3094,9 @@ class HybridRetrievalPipeline:
                     hybrid_alpha=eff_alpha,
                     query_vector_space=eff_q_vs,
                     use_metal=self.dense_use_metal,
+                    q_neg=q_neg_arr,
+                    neg_weight=neg_weight,
+                    neg_agg=neg_agg,
                 )
                 if self.rerank_margin_threshold is None:
                     esc_mask = np.ones((q_n,), dtype=bool)
@@ -2879,6 +3124,9 @@ class HybridRetrievalPipeline:
                     hybrid_alpha=eff_alpha,
                     query_vector_space=eff_q_vs,
                     use_metal=self.dense_use_metal,
+                    q_neg=q_neg_arr,
+                    neg_weight=neg_weight,
+                    neg_agg=neg_agg,
                 )
                 if eff_mode == "maxsim_rerank" and self.rerank_margin_threshold is None:
                     esc_mask = np.ones((q_n,), dtype=bool)
@@ -3004,6 +3252,9 @@ class HybridRetrievalPipeline:
             hybrid_alpha=eff_alpha,
             query_vector_space=eff_q_vs,
             use_metal=self.dense_use_metal,
+            q_neg=q_neg_arr,
+            neg_weight=neg_weight,
+            neg_agg=neg_agg,
         )
         b_idx, b_sc = self.bm25_index.search(
             q_list,
@@ -3268,6 +3519,9 @@ class HybridRetrievalPipeline:
         hybrid_alpha: float | None = None,
         fusion_mode: FusionMode | None = None,
         query_vector_space: str | None = None,
+        q_neg: np.ndarray | None = None,
+        neg_weight: float = 1.0,
+        neg_agg: str = "sum",
     ) -> tuple[np.ndarray, np.ndarray]:
         """Search and return ``(top_indices, top_scores)`` of shape ``[Q, k]`` (``[k]`` for single string)."""
         eff_k = _validate_positive_int(k, "k")
@@ -3288,6 +3542,9 @@ class HybridRetrievalPipeline:
             collect_details=False,
             fusion_mode=eff_fusion_mode,
             query_vector_space=query_vector_space,
+            q_neg=q_neg,
+            neg_weight=neg_weight,
+            neg_agg=neg_agg,
         )
         return (out_idx[0], out_sc[0]) if was_single else (out_idx, out_sc)
 
@@ -3305,6 +3562,9 @@ class HybridRetrievalPipeline:
         hybrid_alpha: float | None = None,
         fusion_mode: FusionMode | None = None,
         query_vector_space: str | None = None,
+        q_neg: np.ndarray | None = None,
+        neg_weight: float = 1.0,
+        neg_agg: str = "sum",
     ) -> list[HybridSearchHit] | list[list[HybridSearchHit]]:
         """Search and return rich :class:`HybridSearchHit` provenance records."""
         eff_k = _validate_positive_int(k, "k")
@@ -3325,6 +3585,9 @@ class HybridRetrievalPipeline:
             collect_details=True,
             fusion_mode=eff_fusion_mode,
             query_vector_space=query_vector_space,
+            q_neg=q_neg,
+            neg_weight=neg_weight,
+            neg_agg=neg_agg,
         )
         return details[0] if was_single else details
 

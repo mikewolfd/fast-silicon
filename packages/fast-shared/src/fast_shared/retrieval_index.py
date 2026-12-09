@@ -2883,8 +2883,12 @@ def search_engine_compressed_vectors(
     query_vector_space: str | None = None,
     allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
     allow_mask: np.ndarray | None = None,
+    allow_bitset: np.ndarray | None = None,
+    q_neg: np.ndarray | None = None,
+    neg_weight: float = 1.0,
+    neg_agg: str = "sum",
 ) -> tuple[Any, np.ndarray]:
-    """Unified Dense / Multi-Vector MaxSim search over a `CompressedVPackIndex` or `VPackV3MmapHandle` (`fs-pr2h`)."""
+    """Unified Dense / Multi-Vector MaxSim (and optional `DC-MaxSim`) search over a `CompressedVPackIndex` or `VPackV3MmapHandle` (`fs-pr2h`, `fs-4yz3`)."""
     del is_mrl_trained  # Kept in signature for caller symmetry; truncation follows index.dim
     cidx = _unwrap_compressed_index(index)
     idx_vs = getattr(cidx, "vector_space", None)
@@ -2895,7 +2899,19 @@ def search_engine_compressed_vectors(
     )
     if k <= 0:
         raise ValueError(f"k must be positive, got {k}")
-    has_filter = allow_ids is not None or allow_mask is not None
+    has_dc_args = (
+        q_neg is not None
+        or type(neg_weight) not in (int, float)
+        or neg_weight != 1.0
+        or type(neg_agg) is not str
+        or neg_agg != "sum"
+    )
+    if has_dc_args:
+        from .vpack_compressed import _validate_neg_weight, validate_dc_neg_agg  # noqa: PLC0415
+
+        _validate_neg_weight(neg_weight)
+        validate_dc_neg_agg(neg_agg)
+    has_filter = allow_ids is not None or allow_mask is not None or allow_bitset is not None
     is_mv = cidx.is_multi_vector or doc_offsets is not None
     eff_top_r = int(rerank_top_r) if rerank_top_r is not None else int(cidx.default_rerank_top_r)
     q_norm = _prepare_query_array_for_index(
@@ -2905,6 +2921,14 @@ def search_engine_compressed_vectors(
     )
 
     if not is_mv:
+        if q_neg is not None:
+            raise ValueError(
+                "DC-MaxSim `q_neg` requires a multi-vector index or explicit `doc_offsets`"
+            )
+        if allow_bitset is not None:
+            raise ValueError(
+                "`allow_bitset` in search_engine_compressed_vectors requires a multi-vector index or `doc_offsets`; use `allow_ids` or `allow_mask` for dense search"
+            )
         if q_norm.ndim == 3:
             raise ValueError(
                 f"3D multi-token query shape {q_norm.shape} requires a multi-vector index or `doc_offsets`"
@@ -2960,12 +2984,50 @@ def search_engine_compressed_vectors(
             q_in = q_norm
             squeeze_single = False
 
+        q_neg_in: np.ndarray | None = None
+        if q_neg is not None:
+            q_neg_arr = np.asarray(q_neg)
+            if q_neg_arr.dtype == np.bool_ or not (
+                np.issubdtype(q_neg_arr.dtype, np.floating)
+                or np.issubdtype(q_neg_arr.dtype, np.integer)
+            ):
+                raise ValueError(f"q_neg must have numeric dtype, got {q_neg_arr.dtype}")
+            q_neg_raw = np.asarray(q_neg_arr, dtype=np.float32)
+            if not bool(np.all(np.isfinite(q_neg_raw))):
+                raise ValueError("q_neg contains non-finite values")
+            q_neg_norm = _prepare_query_array_for_index(
+                q_neg_raw,
+                cidx.dim,
+                allow_truncate=(idx_vs is None),
+            )
+            if squeeze_single:
+                q_neg_in = q_neg_norm[None, :] if q_neg_norm.ndim == 1 else q_neg_norm
+            elif q_neg_norm.ndim == 1:
+                q_neg_in = np.ascontiguousarray(
+                    np.broadcast_to(q_neg_norm[None, None, :], (int(q_in.shape[0]), 1, cidx.dim)).copy(),
+                    dtype=np.float32,
+                )
+            elif q_neg_norm.ndim == 2:
+                if int(q_neg_norm.shape[0]) == 0:
+                    q_neg_in = q_neg_norm
+                elif int(q_neg_norm.shape[0]) == int(q_in.shape[0]):
+                    q_neg_in = q_neg_norm[:, None, :]
+                elif int(q_in.shape[0]) == 1:
+                    q_neg_in = q_neg_norm[None, :, :]
+                else:
+                    raise ValueError(
+                        f"q_neg batch size ({q_neg_norm.shape[0]}) != queries batch size ({q_in.shape[0]})"
+                    )
+            else:
+                q_neg_in = q_neg_norm
+
         rr_store = rerank_fp16 if rerank_fp16 is not None else cidx.rerank_fp16
         eff_k = min(int(k), n_docs) if n_docs > 0 else int(k)
         eff_r = min(max(eff_k, eff_top_r), n_docs) if n_docs > 0 else 0
         q3 = q_in[None, :, :] if q_in.ndim == 2 else q_in
         if (
             not has_filter
+            and not has_dc_args
             and small_corpus_bypass
             and rr_store is not None
             and n_docs > 0
@@ -2976,6 +3038,22 @@ def search_engine_compressed_vectors(
             top_i, top_s = _exact_fp16_maxsim_small_bypass(q3, rr_store, offs, k)
             if squeeze_single:
                 top_i, top_s = top_i[0], top_s[0]
+        elif has_dc_args or allow_bitset is not None:
+            top_i, top_s = cidx.search_maxsim(
+                q_in,
+                k=k,
+                doc_offsets=doc_offsets,
+                rerank_top_r=eff_top_r,
+                rerank_fp16=rerank_fp16,
+                use_metal=use_metal,
+                query_vector_space=query_vector_space,
+                allow_ids=allow_ids,
+                allow_mask=allow_mask,
+                allow_bitset=allow_bitset,
+                q_neg=q_neg_in,
+                neg_weight=neg_weight,
+                neg_agg=neg_agg,  # type: ignore[arg-type]
+            )
         else:
             top_i, top_s = cidx.search_maxsim(
                 q_in,
@@ -3000,15 +3078,33 @@ def score_compressed_maxsim(
     *,
     doc_offsets: np.ndarray | list[int] | tuple[int, ...] | None = None,
     use_metal: bool | Literal["auto"] | None = None,
+    query_bits: int | None = None,
     query_vector_space: str | None = None,
+    fastscan: bool = True,
+    fastscan_polish_top_r: int = 64,
+    q_neg: np.ndarray | None = None,
+    neg_weight: float = 1.0,
+    neg_agg: str = "sum",
+    allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
+    allow_mask: np.ndarray | None = None,
+    allow_bitset: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Compute Stage-1 compressed multi-vector `MaxSim` document scores over a `CompressedVPackIndex`."""
+    """Compute Stage-1 compressed multi-vector `MaxSim` (or `DC-MaxSim` when `q_neg` is given) document scores."""
     cidx = _unwrap_compressed_index(index)
     return cidx.score_maxsim(
         query_toks,
         doc_offsets=doc_offsets,
         use_metal=use_metal,
+        query_bits=query_bits,
         query_vector_space=query_vector_space,
+        fastscan=fastscan,
+        fastscan_polish_top_r=fastscan_polish_top_r,
+        q_neg=q_neg,
+        neg_weight=neg_weight,
+        neg_agg=neg_agg,  # type: ignore[arg-type]
+        allow_ids=allow_ids,
+        allow_mask=allow_mask,
+        allow_bitset=allow_bitset,
     )
 
 
@@ -3021,11 +3117,16 @@ def search_compressed_maxsim(
     rerank_top_r: int = 32,
     rerank_fp16: np.ndarray | None = None,
     use_metal: bool | Literal["auto"] | None = None,
+    query_bits: int | None = None,
     query_vector_space: str | None = None,
     allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
     allow_mask: np.ndarray | None = None,
+    allow_bitset: np.ndarray | None = None,
+    q_neg: np.ndarray | None = None,
+    neg_weight: float = 1.0,
+    neg_agg: str = "sum",
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Search a `CompressedVPackIndex` for `MaxSim` top-k (optional Stage-2 FP16 rerank, default R=32)."""
+    """Search a `CompressedVPackIndex` for `MaxSim` (or `DC-MaxSim` when `q_neg` is given) top-k."""
     cidx = _unwrap_compressed_index(index)
     return cidx.search_maxsim(
         query_toks,
@@ -3034,9 +3135,14 @@ def search_compressed_maxsim(
         rerank_top_r=rerank_top_r,
         rerank_fp16=rerank_fp16,
         use_metal=use_metal,
+        query_bits=query_bits,
         query_vector_space=query_vector_space,
         allow_ids=allow_ids,
         allow_mask=allow_mask,
+        allow_bitset=allow_bitset,
+        q_neg=q_neg,
+        neg_weight=neg_weight,
+        neg_agg=neg_agg,  # type: ignore[arg-type]
     )
 
 

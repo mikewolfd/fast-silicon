@@ -1191,8 +1191,14 @@ class CompactRetrievalSemanticIndex:
         min_score: float = -1e30,
         rerank_top_r: int | None = None,
         use_metal: bool | None = None,
+        q_neg: np.ndarray | None = None,
+        neg_weight: float = 1.0,
+        neg_agg: str = "sum",
+        allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
+        allow_mask: np.ndarray | None = None,
+        allow_bitset: np.ndarray | None = None,
     ) -> list[tuple[int, float]]:
-        """Multi-token ``MaxSim`` search returning up to ``top_k`` ``(rid, maxsim_score)`` pairs."""
+        """Multi-token ``MaxSim`` (or `DC-MaxSim` when `q_neg` is given) search returning up to ``top_k`` ``(rid, score)`` pairs."""
         if self._closed:
             raise ValueError("CompactRetrievalSemanticIndex is closed")
         if self._compressed_index is None or not self._compressed_index.is_multi_vector:
@@ -1200,10 +1206,24 @@ class CompactRetrievalSemanticIndex:
                 "search_maxsim_rids requires a multi-vector `.vpack v3` index with doc_offsets"
             )
         cidx = self._compressed_index
+        has_dc_or_filter = (
+            q_neg is not None
+            or type(neg_weight) not in (int, float)
+            or neg_weight != 1.0
+            or type(neg_agg) is not str
+            or neg_agg != "sum"
+            or allow_ids is not None
+            or allow_mask is not None
+            or allow_bitset is not None
+        )
         q_arr = np.asarray(query_toks, dtype=np.float32)
+        if q_arr.ndim == 1 and q_arr.shape[0] == cidx.dim:
+            q_arr = q_arr[None, :]
         if q_arr.ndim != 2 or q_arr.shape[1] != cidx.dim:
-            raise ValueError(f"query_toks must have shape [Q_toks, {cidx.dim}], got {q_arr.shape}")
-        if top_k <= 0 or q_arr.shape[0] == 0 or cidx.num_docs == 0:
+            raise ValueError(f"query_toks must have shape [Q_toks, {cidx.dim}] or [{cidx.dim}], got {q_arr.shape}")
+        if top_k <= 0 or cidx.num_docs == 0:
+            return []
+        if q_arr.shape[0] == 0 and q_neg is None:
             return []
         eff_k = min(cidx.num_docs, int(top_k) + self._empty_doc_count)
         eff_r = (
@@ -1212,11 +1232,65 @@ class CompactRetrievalSemanticIndex:
             else max(self._rerank_top_r, eff_k)
         )
         eff_metal = self._use_metal if use_metal is None else use_metal
-        top_doc_ids, top_scores = cidx.search_maxsim(
-            q_arr, k=eff_k, rerank_top_r=eff_r, use_metal=eff_metal
-        )
+        if has_dc_or_filter:
+            q_neg_in: np.ndarray | None = None
+            if q_neg is not None:
+                q_neg_raw = np.asarray(q_neg)
+                if q_neg_raw.dtype == np.bool_ or not (
+                    np.issubdtype(q_neg_raw.dtype, np.floating)
+                    or np.issubdtype(q_neg_raw.dtype, np.integer)
+                ):
+                    raise ValueError(f"q_neg must have numeric dtype, got {q_neg_raw.dtype}")
+                q_neg_arr = np.asarray(q_neg_raw, dtype=np.float32)
+                q_neg_in = q_neg_arr[None, :] if q_neg_arr.ndim == 1 else q_neg_arr
+            top_doc_ids, top_scores = cidx.search_maxsim(
+                q_arr,
+                k=eff_k,
+                rerank_top_r=eff_r,
+                use_metal=eff_metal,
+                q_neg=q_neg_in,
+                neg_weight=neg_weight,
+                neg_agg=neg_agg,  # type: ignore[arg-type]
+                allow_ids=allow_ids,
+                allow_mask=allow_mask,
+                allow_bitset=allow_bitset,
+            )
+        else:
+            top_doc_ids, top_scores = cidx.search_maxsim(
+                q_arr, k=eff_k, rerank_top_r=eff_r, use_metal=eff_metal
+            )
         return self._expand_doc_hits_to_rids(
             top_doc_ids, top_scores, top_k=top_k, min_score=min_score
+        )
+
+    def search_dc_maxsim_rids(
+        self,
+        q_pos: np.ndarray,
+        q_neg: np.ndarray | None = None,
+        *,
+        top_k: int = 40,
+        min_score: float = -1e30,
+        neg_weight: float = 1.0,
+        neg_agg: str = "sum",
+        rerank_top_r: int | None = None,
+        use_metal: bool | None = None,
+        allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
+        allow_mask: np.ndarray | None = None,
+        allow_bitset: np.ndarray | None = None,
+    ) -> list[tuple[int, float]]:
+        """Difference-of-Convex ``DC-MaxSim`` search returning up to ``top_k`` ``(rid, score)`` pairs."""
+        return self.search_maxsim_rids(
+            q_pos,
+            top_k=top_k,
+            min_score=min_score,
+            rerank_top_r=rerank_top_r,
+            use_metal=use_metal,
+            q_neg=q_neg,
+            neg_weight=neg_weight,
+            neg_agg=neg_agg,
+            allow_ids=allow_ids,
+            allow_mask=allow_mask,
+            allow_bitset=allow_bitset,
         )
 
     def vector_for_rid(self, rid: int) -> np.ndarray | None:

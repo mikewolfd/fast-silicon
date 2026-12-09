@@ -964,13 +964,28 @@ class FastBgeSmall:
         multivector_query: bool = False,
         return_doc_ids: bool = False,
         small_corpus_bypass: bool = True,
+        q_neg: str | Sequence[str] | np.ndarray | None = None,
+        neg_weight: float = 1.0,
+        neg_agg: str = "sum",
     ) -> tuple[Any, np.ndarray]:
-        """Search a `.vpack v3` compressed index preserving `BGE_QUERY_PREFIX` & batch routing (`fs-pr2h`)."""
+        """Search a `.vpack v3` compressed index preserving `BGE_QUERY_PREFIX` & batch routing (`fs-pr2h`, `fs-4yz3`)."""
         if isinstance(queries, np.ndarray):
             q_vecs = queries
         else:
             q_vecs = self.encode_texts(
                 queries,
+                is_query=True,
+                add_query_prefix=add_query_prefix,
+                mode=encode_mode,
+            )
+        q_neg_vecs: np.ndarray | None
+        if q_neg is None:
+            q_neg_vecs = None
+        elif isinstance(q_neg, np.ndarray):
+            q_neg_vecs = q_neg
+        else:
+            q_neg_vecs = self.encode_texts(
+                q_neg,
                 is_query=True,
                 add_query_prefix=add_query_prefix,
                 mode=encode_mode,
@@ -988,6 +1003,9 @@ class FastBgeSmall:
             multivector_query=multivector_query,
             return_doc_ids=return_doc_ids,
             small_corpus_bypass=small_corpus_bypass,
+            q_neg=q_neg_vecs,
+            neg_weight=neg_weight,
+            neg_agg=neg_agg,
         )
 
     def build_ivf_index(
