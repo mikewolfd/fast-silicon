@@ -1,0 +1,1106 @@
+{
+  "schema_version": 1,
+  "lock_id": "dev_loop_canaries.v1",
+  "source_probe": "stage0_w10_probe_receipt.v1",
+  "source_lockfile": "outcome_benchmarks.lock.json",
+  "source_lockfile_sha256": "077b8488305eb89aca35fbc4443112dc267bce77f51d23e342924f33e67e3283",
+  "calibration_provenance": {
+    "historical_runs_mined": 234,
+    "mince_seed": 20261209,
+    "agrapa_tol": 0.003,
+    "agrapa_alpha": 0.05,
+    "min_sequential_pool_size": 64
+  },
+  "isolation_policy": {
+    "large_model_threshold_gb": 36.0,
+    "target_budget_sec": {
+      "single": 60.0,
+      "isolated": 120.0
+    },
+    "single_load_packages": [
+      "fast-gemma4",
+      "fast-qwen3",
+      "fast-bge-small",
+      "fast-embeddinggemma-2",
+      "fast-pplx",
+      "fast-ocr",
+      "fast-decision-models"
+    ],
+    "isolated_below_threshold_packages": [
+      "fast-qwen4",
+      "fast-gpt-oss"
+    ],
+    "empirical_stage0_receipt": {
+      "host": "Base M5 24 GB",
+      "fast_gemma4": {
+        "verdict": "PASS",
+        "single_load_sec": 7.4,
+        "latency_drift_pct": -0.075,
+        "swap_delta_mib": 0.0
+      },
+      "fast_qwen3": {
+        "verdict": "PASS",
+        "single_load_sec": 21.9,
+        "latency_drift_pct": 0.068,
+        "swap_delta_mib": 0.0
+      },
+      "fast_qwen4_35b": {
+        "verdict": "KILL",
+        "swap_delta_mib": 1055.81,
+        "policy": "MUST use isolated subprocesses below 36 GB host RAM"
+      }
+    }
+  },
+  "exchangeability_policy": {
+    "default_gating_order": "exchangeable",
+    "triage_only_orders": [
+      "disagreement"
+    ],
+    "finding": "Stratified-random exchangeable ordering cuts single-arm MAE by 14%-65% while preserving <=0.3% near-null false-kill. Deterministic disagreement-first ordering breaks finite-population exchangeability (spiking RewardBench-2 near-null false-kill from 0.2% to 11.5%) and is restricted strictly to non-gating diagnostic triage."
+  },
+  "layer_a_kl_thresholds": {
+    "kernel_parity": {
+      "description": "Fused kernels, Metal/NAX math, rolling/batching invariance, lossless KV-cache (Q8/Q4-QuaRot)",
+      "tau_warn": 0.002,
+      "tau_kill": 0.01,
+      "p95_kl_kill": 0.025,
+      "min_top1": 0.98,
+      "emb_min_cos_warn": 0.9995,
+      "emb_min_cos_kill": 0.995
+    },
+    "quantization": {
+      "description": "Weight quantization, PLE codecs, adapters, pruning/offload candidates",
+      "tau_warn": 0.02,
+      "tau_kill": 0.05,
+      "p95_kl_kill": 0.15,
+      "min_top1": 0.93,
+      "emb_min_cos_warn": 0.995,
+      "emb_min_cos_kill": 0.98
+    },
+    "auto": {
+      "description": "Fallback unified Stage-1 Layer-A gate when track is unspecified",
+      "tau_warn": 0.005,
+      "tau_kill": 0.035,
+      "p95_kl_kill": 0.1,
+      "min_top1": 0.95,
+      "emb_min_cos_warn": 0.998,
+      "emb_min_cos_kill": 0.99
+    }
+  },
+  "layer_b_shapes": [
+    {
+      "shape_id": "b1_short_512_64",
+      "description": "B=1 short prompt bandwidth-bound latency check (512 -> 64)",
+      "batch_size": 1,
+      "prompt_tokens": 512,
+      "gen_tokens": 64,
+      "shared_prefix_tokens": 0,
+      "long_fraction": 0.0,
+      "long_tokens": 512,
+      "short_tokens": 512,
+      "kv_block_size": 16,
+      "structured_nested_json": false,
+      "regime": "latency_bw_bound"
+    },
+    {
+      "shape_id": "batch_knee",
+      "description": "Batch-knee saturation wave (B=8 heavy-24GB / B=32 <=4B LLM / B=64 encoder or >=36GB)",
+      "batch_size": 32,
+      "batch_size_tiers": {
+        "heavy_low_ram": 8,
+        "llm_default": 32,
+        "encoder_or_high_ram": 64
+      },
+      "prompt_tokens": 512,
+      "gen_tokens": 64,
+      "shared_prefix_tokens": 0,
+      "long_fraction": 0.0,
+      "long_tokens": 512,
+      "short_tokens": 512,
+      "kv_block_size": 16,
+      "structured_nested_json": false,
+      "regime": "throughput_batch_knee"
+    },
+    {
+      "shape_id": "b32_shared_prefix_nested_json",
+      "description": "B=32 shared-prefix strict nested-array JSON extraction (512 shared prefix + 256 suffix -> 128)",
+      "batch_size": 32,
+      "prompt_tokens": 768,
+      "gen_tokens": 128,
+      "shared_prefix_tokens": 512,
+      "long_fraction": 0.0,
+      "long_tokens": 768,
+      "short_tokens": 768,
+      "kv_block_size": 16,
+      "structured_nested_json": true,
+      "regime": "shared_prefix_grammar"
+    },
+    {
+      "shape_id": "ragged_skew_10pct_2k_90pct_256",
+      "description": "Ragged length skew wave: 10% 2048-token + 90% 256-token prompts (B=20 -> 64)",
+      "batch_size": 20,
+      "prompt_tokens": 435,
+      "gen_tokens": 64,
+      "shared_prefix_tokens": 0,
+      "long_fraction": 0.1,
+      "long_tokens": 2048,
+      "short_tokens": 256,
+      "kv_block_size": 16,
+      "structured_nested_json": false,
+      "regime": "ragged_padding_skew"
+    },
+    {
+      "shape_id": "b1_long_context_8k_16k",
+      "description": "B=1 long-context KV-capacity check (8192 on <36 GB, 16384 on >=36 GB -> 64)",
+      "batch_size": 1,
+      "prompt_tokens": 8192,
+      "prompt_tokens_24gb": 8192,
+      "prompt_tokens_48gb": 16384,
+      "gen_tokens": 64,
+      "shared_prefix_tokens": 0,
+      "long_fraction": 0.0,
+      "long_tokens": 8192,
+      "short_tokens": 8192,
+      "kv_block_size": 16,
+      "structured_nested_json": false,
+      "regime": "long_context_kv_bound"
+    }
+  ],
+  "benchmarks": {
+    "nanobeir_en3": {
+      "display_name": "NanoBEIR-en(3)",
+      "category": 1,
+      "full_n": 150,
+      "stage1_n": 64,
+      "stage2_n": 64,
+      "all_pairs_stage1_n": 96,
+      "min_pool_size": 64,
+      "agrapa_stream_pool_n": 150,
+      "small_pool_full_eval": false,
+      "mode": "stratified_fixed_or_agrapa",
+      "strata": [
+        "NanoSciFact",
+        "NanoArguAna",
+        "NanoHotpotQA"
+      ],
+      "mince_evidence": {
+        "within_family_p95_pp_n64": 0.881,
+        "mae_reduction_n64_pct": 16.33
+      }
+    },
+    "legalbench_rag_isolated": {
+      "display_name": "LegalBench-RAG isolated",
+      "category": 1,
+      "full_n": 175,
+      "stage1_n": 64,
+      "stage2_n": 64,
+      "all_pairs_stage1_n": 128,
+      "min_pool_size": 64,
+      "agrapa_stream_pool_n": 175,
+      "small_pool_full_eval": false,
+      "mode": "stratified_fixed_or_agrapa",
+      "strata": [
+        "contractnli",
+        "cuad",
+        "maud",
+        "privacy_qa"
+      ],
+      "mince_evidence": {
+        "within_family_p95_pp_n64": 1.943,
+        "mae_reduction_n64_pct": 31.63
+      }
+    },
+    "legalbench_rag_coarse2k": {
+      "display_name": "LegalBench-RAG coarse_2k",
+      "category": 1,
+      "full_n": 175,
+      "stage1_n": 64,
+      "stage2_n": 96,
+      "min_pool_size": 64,
+      "agrapa_stream_pool_n": 175,
+      "small_pool_full_eval": false,
+      "mode": "stratified_fixed_or_agrapa",
+      "strata": [
+        "contractnli",
+        "cuad",
+        "maud",
+        "privacy_qa"
+      ],
+      "mince_evidence": {
+        "within_family_p95_pp_n64": 2.864,
+        "within_family_p95_pp_n96": 1.938,
+        "mae_reduction_n64_pct": 60.3
+      }
+    },
+    "ragtruth": {
+      "display_name": "RAGTruth",
+      "category": 2,
+      "full_n": 600,
+      "stage1_n": 600,
+      "stage2_n": 600,
+      "min_pool_size": 64,
+      "agrapa_stream_pool_n": 600,
+      "small_pool_full_eval": false,
+      "mode": "agrapa_stream_over_full_pool",
+      "strata": [
+        "QA",
+        "Summary",
+        "Data2txt"
+      ],
+      "mince_evidence": {
+        "agrapa_uniform_median_stop_n": 332.5,
+        "agrapa_uniform_power": 0.8848,
+        "mae_reduction_n64_pct": 14.77
+      }
+    },
+    "clinc_oos": {
+      "display_name": "CLINC150",
+      "category": 2,
+      "full_n": 550,
+      "stage1_n": 550,
+      "stage2_n": 550,
+      "min_pool_size": 64,
+      "agrapa_stream_pool_n": 550,
+      "small_pool_full_eval": false,
+      "mode": "agrapa_stream_over_full_pool",
+      "strata": [
+        "in_scope",
+        "out_of_scope"
+      ],
+      "mince_evidence": {
+        "agrapa_uniform_median_stop_n": 44.0,
+        "mae_reduction_n64_pct": 63.45
+      }
+    },
+    "reward_bench_2": {
+      "display_name": "RewardBench-2",
+      "category": 2,
+      "full_n": 250,
+      "stage1_n": 250,
+      "stage2_n": 250,
+      "min_pool_size": 64,
+      "agrapa_stream_pool_n": 250,
+      "small_pool_full_eval": false,
+      "mode": "agrapa_stream_over_full_pool",
+      "strata": [
+        "factuality",
+        "precise_if",
+        "math",
+        "safety",
+        "focus",
+        "ties"
+      ],
+      "exchangeability_guard": "Non-monotone tradeoff suite: disagreement-first spiked near-null false-kill from 0.2% to 11.5% in Stage-0 1D; gating MUST use exchangeable stratified-random order.",
+      "mince_evidence": {
+        "agrapa_near_null_false_kill_uniform": 0.002,
+        "agrapa_near_null_false_kill_disagreement": 0.115,
+        "mae_reduction_n64_pct": 29.03
+      }
+    },
+    "ifbench_test": {
+      "display_name": "IFBench",
+      "category": 3,
+      "full_n": 100,
+      "stage1_n": 96,
+      "stage2_n": 96,
+      "min_pool_size": 64,
+      "agrapa_stream_pool_n": 100,
+      "small_pool_full_eval": false,
+      "mode": "stratified_fixed_or_agrapa",
+      "strata": [
+        "count",
+        "format",
+        "length",
+        "punctuation",
+        "repeat",
+        "words"
+      ],
+      "mince_evidence": {
+        "within_family_p95_pp_n96": 1.083,
+        "mae_reduction_n64_pct": 8.6
+      }
+    },
+    "mmlu_redux_2": {
+      "display_name": "MMLU-Redux",
+      "category": 3,
+      "full_n": 285,
+      "stage1_n": 285,
+      "stage2_n": 285,
+      "min_pool_size": 64,
+      "agrapa_stream_pool_n": 285,
+      "small_pool_full_eval": false,
+      "mode": "agrapa_stream_over_full_pool",
+      "strata": [
+        "stem",
+        "humanities",
+        "social_sciences",
+        "other"
+      ],
+      "mince_evidence": {
+        "agrapa_uniform_median_stop_n": 50.0,
+        "mae_reduction_n64_pct": 44.37
+      }
+    },
+    "math_500": {
+      "display_name": "MATH-500",
+      "category": 3,
+      "full_n": 50,
+      "stage1_n": 50,
+      "stage2_n": 50,
+      "min_pool_size": null,
+      "agrapa_stream_pool_n": null,
+      "small_pool_full_eval": true,
+      "small_pool_reason": "Sub-100 full-pool evaluation (N=50 < MIN_SEQUENTIAL_POOL_SIZE=64): evaluate all 50 items with paired Miller CR1 SE without sequential early stopping.",
+      "mode": "full_pool_no_sequential",
+      "strata": [
+        "level_1_2",
+        "level_3",
+        "level_4",
+        "level_5"
+      ]
+    },
+    "cat3_ifbench_mmlu_math500": {
+      "display_name": "Cat-3 (IFBench+MMLU+MATH-500)",
+      "category": 3,
+      "full_n": 435,
+      "stage1_n": 435,
+      "stage2_n": 435,
+      "min_pool_size": 64,
+      "agrapa_stream_pool_n": 435,
+      "small_pool_full_eval": false,
+      "mode": "agrapa_stream_over_full_pool",
+      "strata": [
+        "ifbench_test",
+        "mmlu_redux_2",
+        "math_500"
+      ],
+      "mince_evidence": {
+        "agrapa_uniform_median_stop_n": 56.0,
+        "agrapa_uniform_power": 0.9202,
+        "mae_reduction_n64_pct": 39.33
+      }
+    },
+    "liquidai_extraction": {
+      "display_name": "LiquidAI",
+      "category": 4,
+      "full_n": 150,
+      "stage1_n": 96,
+      "stage2_n": 128,
+      "min_pool_size": 64,
+      "agrapa_stream_pool_n": 150,
+      "small_pool_full_eval": false,
+      "mode": "stratified_fixed_or_agrapa",
+      "strata": [
+        "flat_object",
+        "nested_object",
+        "nested_array",
+        "long_document"
+      ],
+      "mince_evidence": {
+        "within_family_p95_pp_n96": 2.455,
+        "within_family_p95_pp_n128": 1.387,
+        "agrapa_uniform_median_stop_n": 40.0,
+        "mae_reduction_n64_pct": 14.53
+      }
+    },
+    "bfcl_v3": {
+      "display_name": "BFCL_v3",
+      "category": 4,
+      "full_n": 150,
+      "stage1_n": 128,
+      "stage2_n": 150,
+      "min_pool_size": 64,
+      "agrapa_stream_pool_n": 150,
+      "small_pool_full_eval": false,
+      "mode": "stratified_fixed_or_agrapa",
+      "strata": [
+        "simple",
+        "multiple",
+        "parallel",
+        "parallel_multiple"
+      ],
+      "mince_evidence": {
+        "within_family_p95_pp_n128": 2.104,
+        "mae_reduction_n64_pct": 31.92
+      }
+    },
+    "cat4_liquidai_bfcl": {
+      "display_name": "Cat-4 (LiquidAI+BFCL_v3)",
+      "category": 4,
+      "full_n": 300,
+      "stage1_n": 128,
+      "stage2_n": 300,
+      "min_pool_size": 64,
+      "agrapa_stream_pool_n": 300,
+      "small_pool_full_eval": false,
+      "mode": "agrapa_stream_over_full_pool",
+      "strata": [
+        "liquidai_extraction",
+        "bfcl_v3"
+      ],
+      "mince_evidence": {
+        "within_family_p95_pp_n128": 3.373,
+        "agrapa_uniform_median_stop_n": 142.0,
+        "agrapa_uniform_power": 0.7142
+      }
+    },
+    "ocr_hard_slice_96": {
+      "display_name": "OCR Hard Slice (N=96)",
+      "category": 5,
+      "full_n": 96,
+      "stage1_n": 96,
+      "stage2_n": 96,
+      "min_pool_size": 64,
+      "agrapa_stream_pool_n": 96,
+      "small_pool_full_eval": true,
+      "small_pool_reason": "Sub-100 OCR pool (N=96): evaluate full 96-page stratified slice across all layout/table/scan strata.",
+      "mode": "full_pool",
+      "strata": [
+        "tables",
+        "old_scans",
+        "old_scans_math",
+        "arxiv_math",
+        "multi_column",
+        "headers_footers",
+        "long_tiny_text"
+      ]
+    }
+  },
+  "package_canary_map": {
+    "fast-gemma4": {
+      "modality": "llm",
+      "suites": [
+        "cat4_liquidai_bfcl",
+        "ifbench_test",
+        "math_500"
+      ],
+      "layer_a_mode": "first_token_logits",
+      "approx_active_weight_gb": 3.1
+    },
+    "fast-qwen3": {
+      "modality": "llm",
+      "suites": [
+        "cat4_liquidai_bfcl",
+        "ifbench_test",
+        "math_500"
+      ],
+      "layer_a_mode": "first_token_logits",
+      "approx_active_weight_gb": 2.9,
+      "regression_pins": [
+        "qwen3_nested_array_json_pins"
+      ]
+    },
+    "fast-qwen4": {
+      "modality": "llm",
+      "suites": [
+        "cat4_liquidai_bfcl",
+        "liquidai_extraction"
+      ],
+      "layer_a_mode": "first_token_logits",
+      "approx_active_weight_gb": 2.4
+    },
+    "fast-gpt-oss": {
+      "modality": "llm",
+      "suites": [
+        "cat4_liquidai_bfcl",
+        "ifbench_test"
+      ],
+      "layer_a_mode": "first_token_logits",
+      "approx_active_weight_gb": 2.6
+    },
+    "fast-bge-small": {
+      "modality": "encoder",
+      "suites": [
+        "nanobeir_en3",
+        "legalbench_rag_isolated"
+      ],
+      "layer_a_mode": "embedding_parity",
+      "approx_active_weight_gb": 0.07
+    },
+    "fast-embeddinggemma-2": {
+      "modality": "encoder",
+      "suites": [
+        "nanobeir_en3",
+        "legalbench_rag_isolated"
+      ],
+      "layer_a_mode": "embedding_parity",
+      "approx_active_weight_gb": 0.62
+    },
+    "fast-pplx": {
+      "modality": "encoder",
+      "suites": [
+        "nanobeir_en3",
+        "legalbench_rag_coarse2k"
+      ],
+      "layer_a_mode": "embedding_parity",
+      "approx_active_weight_gb": 1.2
+    },
+    "fast-decision-models": {
+      "modality": "decision",
+      "suites": [
+        "ragtruth",
+        "clinc_oos",
+        "reward_bench_2"
+      ],
+      "layer_a_mode": "embedding_parity",
+      "approx_active_weight_gb": 0.85
+    },
+    "fast-ocr": {
+      "modality": "ocr",
+      "suites": [
+        "ocr_hard_slice_96"
+      ],
+      "layer_a_mode": "ocr_parity",
+      "approx_active_weight_gb": 1.1
+    }
+  },
+  "tasa_shared_system_prompt": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+  "tasa_prefixes": [
+    {
+      "id": "tasa_prose_01_architecture",
+      "domain": "prose",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "prompt": "Explain why unified memory bandwidth bounds single-stream autoregressive decoding on Apple Silicon while larger batch sizes shift the bottleneck toward matrix multiply throughput. Begin with:",
+      "tags": [
+        "tasa",
+        "prose"
+      ]
+    },
+    {
+      "id": "tasa_prose_02_finance",
+      "domain": "prose",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "prompt": "Quarterly ledger summary: Northstar Industrial posted $412.6M revenue (+14.2% YoY), 41.8% gross margin, and $78.4M operating cash flow. Summarize the primary margin driver in one sentence:",
+      "tags": [
+        "tasa",
+        "prose"
+      ]
+    },
+    {
+      "id": "tasa_prose_03_clinical",
+      "domain": "prose",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "prompt": "Outpatient note: 58-year-old presents for lipid follow-up. Fasting LDL 92 mg/dL, HDL 58 mg/dL, HbA1c 5.4%, BP 120/76 mmHg, adherent to current therapy. Assessment:",
+      "tags": [
+        "tasa",
+        "prose"
+      ]
+    },
+    {
+      "id": "tasa_prose_04_legal_sla",
+      "domain": "prose",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "prompt": "Master Services Agreement Clause 8.2: Provider warrants 99.95% monthly uptime measured across all active edge regions, excluding scheduled maintenance with 72 hours prior written notice. Service credit schedule:",
+      "tags": [
+        "tasa",
+        "prose"
+      ]
+    },
+    {
+      "id": "tasa_prose_05_science",
+      "domain": "prose",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "prompt": "In thin-film interferometry, constructive interference occurs when the optical path difference equals an integer multiple of the incident wavelength, accounting for phase inversion at higher-index boundaries. Consequently,",
+      "tags": [
+        "tasa",
+        "prose"
+      ]
+    },
+    {
+      "id": "tasa_code_01_python_async",
+      "domain": "code",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "prompt": "Complete the Python async bounded queue consumer without busy-waiting:\n```python\nasync def drain_batch(queue: asyncio.Queue[bytes], max_items: int) -> list[bytes]:\n    batch = [await queue.get()]\n    while len(batch) < max_items:\n",
+      "tags": [
+        "tasa",
+        "code",
+        "python"
+      ]
+    },
+    {
+      "id": "tasa_code_02_rust_iter",
+      "domain": "code",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "prompt": "Complete the zero-copy Rust sliding-window sum function:\n```rust\npub fn max_window_sum(values: &[i64], width: usize) -> Option<i64> {\n    if width == 0 || values.len() < width {\n        return None;\n    }\n    let mut cur: i64 = values[..width].iter().copied().sum();\n",
+      "tags": [
+        "tasa",
+        "code",
+        "rust"
+      ]
+    },
+    {
+      "id": "tasa_code_03_sql_cte",
+      "domain": "code",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "prompt": "Continue the PostgreSQL query computing 7-day rolling revenue per merchant:\n```sql\nWITH daily AS (\n    SELECT merchant_id, DATE(created_at) AS day, SUM(amount_cents) AS rev\n    FROM ledger_entries\n    GROUP BY 1, 2\n)\nSELECT merchant_id, day,\n",
+      "tags": [
+        "tasa",
+        "code",
+        "sql"
+      ]
+    },
+    {
+      "id": "tasa_code_04_metal_msl",
+      "domain": "code",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "prompt": "Complete the Metal shading language threadgroup reduction step:\n```metal\nkernel void row_rms(device const half* x [[buffer(0)]], device half* out [[buffer(1)]], constant uint& cols [[buffer(2)]], uint tid [[thread_index_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]) {\n    float acc = 0.0f;\n    for (uint c = tid; c < cols; c += 32) {\n",
+      "tags": [
+        "tasa",
+        "code",
+        "metal"
+      ]
+    },
+    {
+      "id": "tasa_code_05_typescript_union",
+      "domain": "code",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "prompt": "Complete the exhaustive TypeScript switch helper:\n```ts\ntype MetricEvent =\n  | { kind: 'latency'; ms: number }\n  | { kind: 'memory'; mib: number }\n  | { kind: 'error'; code: number };\n\nexport function formatEvent(ev: MetricEvent): string {\n  switch (ev.kind) {\n",
+      "tags": [
+        "tasa",
+        "code",
+        "typescript"
+      ]
+    },
+    {
+      "id": "tasa_math_01_mod_arith",
+      "domain": "math",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "prompt": "Find the remainder when 7^100 is divided by 13. By Fermat's Little Theorem, since 13 is prime and gcd(7, 13) = 1, we have 7^12 = 1 (mod 13). Writing 100 = 12 * 8 + 4 gives 7^100 =",
+      "tags": [
+        "tasa",
+        "math"
+      ]
+    },
+    {
+      "id": "tasa_math_02_linalg",
+      "domain": "math",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "prompt": "Let A be a real symmetric 2x2 matrix with trace 10 and determinant 21. Its characteristic polynomial is lambda^2 - 10*lambda + 21 = 0, so the eigenvalues of A are",
+      "tags": [
+        "tasa",
+        "math"
+      ]
+    },
+    {
+      "id": "tasa_math_03_bayes",
+      "domain": "math",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "prompt": "A diagnostic test has sensitivity 0.95 and specificity 0.90 on a population with 2% prevalence. By Bayes' rule, the posterior probability P(D | +) equals (0.95 * 0.02) / (",
+      "tags": [
+        "tasa",
+        "math"
+      ]
+    },
+    {
+      "id": "tasa_math_04_calculus",
+      "domain": "math",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "prompt": "Evaluate the definite integral from 0 to 1 of x * exp(x) dx using integration by parts with u = x and dv = exp(x) dx. This gives [x * exp(x)]_0^1 - integral_0^1 exp(x) dx =",
+      "tags": [
+        "tasa",
+        "math"
+      ]
+    },
+    {
+      "id": "tasa_json_01_mid_array_invoice",
+      "domain": "json_mid_array",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "prompt": "Continue this strict JSON object from the exact character boundary with no markdown fences:\n{\"invoice_id\":\"INV-2026-4410\",\"currency\":\"USD\",\"line_items\":[{\"sku\":\"THERM-01\",\"qty\":4,\"unit_price\":28.5},{\"sku\":\"CABLE-09\",\"qty\":",
+      "tags": [
+        "tasa",
+        "json_mid_array",
+        "strict_json"
+      ]
+    },
+    {
+      "id": "tasa_json_02_qwen3_nested_array_orders",
+      "domain": "json_mid_array",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "prompt": "Continue this strict nested-array JSON payload cleanly:\n{\"warehouse\":\"PDX-2\",\"shipments\":[{\"id\":\"SHP-101\",\"pallets\":[{\"code\":\"P1\",\"items\":[{\"sku\":\"M4-BOLT\",\"count\":250},{\"sku\":\"M4-NUT\",\"count\":250}]},{\"code\":\"P2\",\"items\":[{\"sku\":\"WASH-8\",\"count\":",
+      "tags": [
+        "tasa",
+        "json_mid_array",
+        "strict_json",
+        "qwen3_nested_array_pin"
+      ]
+    },
+    {
+      "id": "tasa_json_03_qwen3_nested_array_matrix",
+      "domain": "json_mid_array",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "prompt": "Continue this strict 2D numeric matrix JSON without extra whitespace:\n{\"shape\":[3,3],\"rows\":[[1,0,0],[0,1,0],[0,0,",
+      "tags": [
+        "tasa",
+        "json_mid_array",
+        "strict_json",
+        "qwen3_nested_array_pin"
+      ]
+    },
+    {
+      "id": "tasa_json_04_qwen3_nested_array_closures",
+      "domain": "json_mid_array",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "prompt": "Close the inner array and open the second department entry in valid JSON:\n{\"org\":\"Meridian Lab\",\"departments\":[{\"name\":\"Optics\",\"teams\":[{\"lead\":\"A. Chen\",\"members\":[\"L. Park\",\"R. Patel\"]},{\"lead\":\"D. Kim\",\"members\":[\"S. Lin\"",
+      "tags": [
+        "tasa",
+        "json_mid_array",
+        "strict_json",
+        "qwen3_nested_array_pin"
+      ]
+    },
+    {
+      "id": "tasa_json_05_mid_array_escaped_quotes",
+      "domain": "json_mid_array",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "prompt": "Continue the JSON array preserving escaped double quotes:\n{\"warnings\":[{\"code\":\"W01\",\"msg\":\"Expected token \\\"}\\\" after array\"},{\"code\":\"W02\",\"msg\":\"Unexpected trailing comma in ",
+      "tags": [
+        "tasa",
+        "json_mid_array",
+        "strict_json"
+      ]
+    },
+    {
+      "id": "tasa_json_06_mid_array_tool_calls",
+      "domain": "json_mid_array",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "prompt": "Continue the parallel tool-call JSON array:\n{\"tool_calls\":[{\"name\":\"get_inventory\",\"arguments\":{\"sku\":\"CAP-47U\",\"warehouses\":[\"SEA\",\"SJC\"]}},{\"name\":\"get_lead_time\",\"arguments\":{\"sku\":\"CAP-47U\",\"vendors\":[",
+      "tags": [
+        "tasa",
+        "json_mid_array",
+        "strict_json"
+      ]
+    },
+    {
+      "id": "tasa_needle8k_01_passkey_early",
+      "domain": "long_needle_8k",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "target_tokens": 8192,
+      "needle_position_fraction": 0.15,
+      "needle": "CALIBRATION RECORD ALPHA-9: The verified optical passkey for chamber North-4 is 739148.",
+      "filler_block": "Telemetry archive entry: ambient temperature 21.4 C, relative humidity 44.0%, supply rail 3.30 V, bus clock 1200 MHz, checksum OK, zero parity faults detected across sequential diagnostic sweep.",
+      "question": "Question: What is the verified optical passkey for chamber North-4? Answer with the exact 6-digit number:",
+      "prompt": "Recall the verified optical passkey for chamber North-4 from the 8K telemetry log.",
+      "tags": [
+        "tasa",
+        "long_needle_8k"
+      ]
+    },
+    {
+      "id": "tasa_needle8k_02_passkey_middle",
+      "domain": "long_needle_8k",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "target_tokens": 8192,
+      "needle_position_fraction": 0.5,
+      "needle": "INVENTORY AUDIT BEACON-4: Reserve locker Meridian-7 holds serial tag KQ-88421.",
+      "filler_block": "Routine warehouse scan: aisle temperature steady, barcode scanner calibrated, conveyor belt speed nominal at 1.2 m/s, power draw 4.8 kW, pallet manifest balanced with zero variance.",
+      "question": "Question: What serial tag is held in reserve locker Meridian-7? Answer verbatim:",
+      "prompt": "Recall the serial tag stored in reserve locker Meridian-7 from the 8K warehouse log.",
+      "tags": [
+        "tasa",
+        "long_needle_8k"
+      ]
+    },
+    {
+      "id": "tasa_needle8k_03_passkey_late",
+      "domain": "long_needle_8k",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "target_tokens": 8192,
+      "needle_position_fraction": 0.85,
+      "needle": "THERMAL SHUTDOWN OVERRIDE: Secondary coolant valve code for loop West-2 is VLV-5092.",
+      "filler_block": "Plant cooling monitor: glycol pressure 3.1 bar, flow rate 185 L/min, chiller delta-T 6.2 C, pump vibration 0.4 mm/s RMS, all safety interlocks green across primary manifold.",
+      "question": "Question: What is the secondary coolant valve code for loop West-2? Answer verbatim:",
+      "prompt": "Recall the secondary coolant valve code for loop West-2 from the 8K plant log.",
+      "tags": [
+        "tasa",
+        "long_needle_8k"
+      ]
+    },
+    {
+      "id": "tasa_needle8k_04_two_hop_json",
+      "domain": "long_needle_8k",
+      "shared_prefix": "You are a deterministic precision assistant. Continue the task directly with exact notation, clean syntax, and no extraneous preamble.",
+      "target_tokens": 8192,
+      "needle_position_fraction": 0.65,
+      "needle": "DISPATCH BINDING: Manifest #M-774 maps carrier Cobalt Freight to bay B-19 with seal 44190.",
+      "filler_block": "Freight yard telemetry: gate sensor clear, weighbridge zeroed at 0.0 kg, dock lighting active, manifest sync latency 12 ms, no weather advisories along corridor.",
+      "question": "Return JSON with keys bay and seal for manifest #M-774: {\"bay\":\"",
+      "prompt": "Recall the bay and seal for manifest #M-774 from the 8K freight log in strict JSON.",
+      "tags": [
+        "tasa",
+        "long_needle_8k",
+        "strict_json"
+      ]
+    }
+  ],
+  "regression_pins": {
+    "fs_jb9n_ipt_canary_slot": {
+      "slot_id": "fs-jb9n-ipt-canary",
+      "ticket": "fs-jb9n",
+      "enabled": false,
+      "status": "hook_slot_ready",
+      "description": "Reserved held-out IPT (thinking-budget / instruction-precision tradeoff) canary slot wired into Layer C once fs-jb9n populates verified items.",
+      "hook_entrypoint": "bench_lib.dev_loop:evaluate_ipt_canary_slot",
+      "min_pool_size": 64,
+      "fallback_small_pool_full_eval": true,
+      "required_item_fields": [
+        "item_id",
+        "stratum",
+        "prompt",
+        "expected_answer",
+        "max_think_tokens",
+        "verifier"
+      ],
+      "items": []
+    },
+    "qwen3_nested_array_json_pins": {
+      "pin_id": "qwen3_nested_array_json_pins.v1",
+      "target_packages": [
+        "fast-qwen3"
+      ],
+      "description": "Pinned nested-array strict JSON extraction fixtures guarding against Qwen3 bracket/comma closure and grammar whitespace regressions.",
+      "cases": [
+        {
+          "id": "qwen3_na_01_shipments",
+          "source_text": "Warehouse PDX-2 shipped two pallets under SHP-101: Pallet P1 has 250 M4-BOLT and 250 M4-NUT; Pallet P2 has 100 WASH-8.",
+          "json_schema": {
+            "type": "object",
+            "required": [
+              "warehouse",
+              "shipments"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "warehouse": {
+                "type": "string"
+              },
+              "shipments": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "pallets"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "pallets": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "code",
+                          "items"
+                        ],
+                        "additionalProperties": false,
+                        "properties": {
+                          "code": {
+                            "type": "string"
+                          },
+                          "items": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "sku",
+                                "count"
+                              ],
+                              "additionalProperties": false,
+                              "properties": {
+                                "sku": {
+                                  "type": "string"
+                                },
+                                "count": {
+                                  "type": "integer"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "expected": {
+            "warehouse": "PDX-2",
+            "shipments": [
+              {
+                "id": "SHP-101",
+                "pallets": [
+                  {
+                    "code": "P1",
+                    "items": [
+                      {
+                        "sku": "M4-BOLT",
+                        "count": 250
+                      },
+                      {
+                        "sku": "M4-NUT",
+                        "count": 250
+                      }
+                    ]
+                  },
+                  {
+                    "code": "P2",
+                    "items": [
+                      {
+                        "sku": "WASH-8",
+                        "count": 100
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "qwen3_na_02_departments",
+          "source_text": "Meridian Lab has Optics (lead A. Chen with L. Park and R. Patel; lead D. Kim with S. Lin) and Thermal (lead M. Diaz with J. Wu).",
+          "json_schema": {
+            "type": "object",
+            "required": [
+              "org",
+              "departments"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "org": {
+                "type": "string"
+              },
+              "departments": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "name",
+                    "teams"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "teams": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "lead",
+                          "members"
+                        ],
+                        "additionalProperties": false,
+                        "properties": {
+                          "lead": {
+                            "type": "string"
+                          },
+                          "members": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "expected": {
+            "org": "Meridian Lab",
+            "departments": [
+              {
+                "name": "Optics",
+                "teams": [
+                  {
+                    "lead": "A. Chen",
+                    "members": [
+                      "L. Park",
+                      "R. Patel"
+                    ]
+                  },
+                  {
+                    "lead": "D. Kim",
+                    "members": [
+                      "S. Lin"
+                    ]
+                  }
+                ]
+              },
+              {
+                "name": "Thermal",
+                "teams": [
+                  {
+                    "lead": "M. Diaz",
+                    "members": [
+                      "J. Wu"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "qwen3_na_03_matrix_grid",
+          "source_text": "Encode the 3x3 identity matrix under shape [3, 3] and rows.",
+          "json_schema": {
+            "type": "object",
+            "required": [
+              "shape",
+              "rows"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "shape": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              },
+              "rows": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                }
+              }
+            }
+          },
+          "expected": {
+            "shape": [
+              3,
+              3
+            ],
+            "rows": [
+              [
+                1,
+                0,
+                0
+              ],
+              [
+                0,
+                1,
+                0
+              ],
+              [
+                0,
+                0,
+                1
+              ]
+            ]
+          }
+        }
+      ]
+    }
+  }
+}
