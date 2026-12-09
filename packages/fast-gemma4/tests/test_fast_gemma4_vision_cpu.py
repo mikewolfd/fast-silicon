@@ -511,8 +511,142 @@ def test_multimodal_online_catastrophic_loop_abort_cpu() -> None:
         mx.set_default_device(prev_dev)
 
 
-def test_generate_multimodal_batch_rolling_and_delegation_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify Track A H2 `generate_multimodal_batch` (`n=1` fallback, `n>=2` rolling, `generate_batch` delegation)."""
+def _write_tiny_gemma4_vision_ckpt(
+    dst: Path,
+    *,
+    num_layers: int = 6,
+    num_kv_shared: int = 3,
+    ple_dim: int = 64,
+    use_bidirectional_vision: bool = False,
+    attention_k_eq_v: bool = False,
+    vocab_size: int = 32,
+    hidden_size: int = 64,
+    intermediate_size: int = 128,
+    head_dim: int = 128,
+    global_head_dim: int = 128,
+    n_q_heads: int = 2,
+    n_kv_heads: int = 1,
+    n_global_kv_heads: int = 1,
+    sliding_window: int = 16,
+    seed: int = 42,
+) -> Path:
+    """Create a real tiny Gemma-4 safetensors checkpoint for un-mocked multimodal slot prefill tests."""
+    import json
+    from fast_gemma4.packager import array_to_raw_tensor, write_safetensors_dir
+
+    dst.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    first_kv_shared = num_layers - num_kv_shared
+    layer_types = [
+        "full_attention" if (i % 2 == 1 or i == first_kv_shared - 1 or i == num_layers - 1) else "sliding_attention"
+        for i in range(num_layers)
+    ]
+
+    tcfg: dict[str, Any] = {
+        "num_hidden_layers": num_layers,
+        "num_kv_shared_layers": num_kv_shared,
+        "layer_types": layer_types,
+        "vocab_size": vocab_size,
+        "hidden_size": hidden_size,
+        "intermediate_size": intermediate_size,
+        "hidden_size_per_layer_input": ple_dim,
+        "head_dim": head_dim,
+        "global_head_dim": global_head_dim,
+        "num_attention_heads": n_q_heads,
+        "num_key_value_heads": n_kv_heads,
+        "num_global_key_value_heads": n_global_kv_heads,
+        "sliding_window": sliding_window,
+        "rms_norm_eps": 1e-6,
+        "final_logit_softcapping": 30.0,
+        "tie_word_embeddings": True,
+        "attention_k_eq_v": attention_k_eq_v,
+    }
+    if use_bidirectional_vision:
+        tcfg["use_bidirectional_attention"] = "vision"
+
+    cfg: dict[str, Any] = {
+        "model_type": "gemma4",
+        "tie_word_embeddings": True,
+        "boi_token_id": 25,
+        "image_token_id": 26,
+        "eoi_token_id": 27,
+        "text_config": tcfg,
+    }
+
+    p = "language_model.model"
+    tensors: dict[str, Any] = {
+        f"{p}.embed_tokens.weight": array_to_raw_tensor(
+            rng.normal(0.0, 0.08, (vocab_size, hidden_size)).astype(np.float32), "BF16"
+        ),
+        f"{p}.norm.weight": array_to_raw_tensor(np.ones((hidden_size,), dtype=np.float32), "BF16"),
+    }
+    if ple_dim > 0:
+        tensors[f"{p}.embed_tokens_per_layer.weight"] = array_to_raw_tensor(
+            rng.normal(0.0, 0.08, (vocab_size, num_layers * ple_dim)).astype(np.float32), "BF16"
+        )
+        tensors[f"{p}.per_layer_projection_norm.weight"] = array_to_raw_tensor(
+            np.ones((ple_dim,), dtype=np.float32), "BF16"
+        )
+        tensors[f"{p}.per_layer_model_projection.weight"] = array_to_raw_tensor(
+            rng.normal(0.0, 0.04, (num_layers * ple_dim, hidden_size)).astype(np.float32), "BF16"
+        )
+
+    for i in range(num_layers):
+        lp = f"{p}.layers.{i}"
+        is_full = layer_types[i] == "full_attention"
+        hd = global_head_dim if is_full else head_dim
+        is_shared = i >= first_kv_shared
+        eff_keqv = attention_k_eq_v and is_full
+        l_nkv = n_global_kv_heads if eff_keqv else n_kv_heads
+        tensors[f"{lp}.input_layernorm.weight"] = array_to_raw_tensor(np.ones((hidden_size,), dtype=np.float32), "BF16")
+        tensors[f"{lp}.post_attention_layernorm.weight"] = array_to_raw_tensor(np.ones((hidden_size,), dtype=np.float32), "BF16")
+        tensors[f"{lp}.pre_feedforward_layernorm.weight"] = array_to_raw_tensor(np.ones((hidden_size,), dtype=np.float32), "BF16")
+        tensors[f"{lp}.post_feedforward_layernorm.weight"] = array_to_raw_tensor(np.ones((hidden_size,), dtype=np.float32), "BF16")
+        tensors[f"{lp}.layer_scalar"] = array_to_raw_tensor(np.array([1.0], dtype=np.float32), "BF16")
+        tensors[f"{lp}.self_attn.q_norm.weight"] = array_to_raw_tensor(np.ones((hd,), dtype=np.float32), "BF16")
+        tensors[f"{lp}.self_attn.q_proj.weight"] = array_to_raw_tensor(
+            rng.normal(0.0, 0.08, (n_q_heads * hd, hidden_size)).astype(np.float32), "BF16"
+        )
+        if not is_shared:
+            tensors[f"{lp}.self_attn.k_norm.weight"] = array_to_raw_tensor(np.ones((hd,), dtype=np.float32), "BF16")
+            tensors[f"{lp}.self_attn.k_proj.weight"] = array_to_raw_tensor(
+                rng.normal(0.0, 0.08, (l_nkv * hd, hidden_size)).astype(np.float32), "BF16"
+            )
+            if not eff_keqv:
+                tensors[f"{lp}.self_attn.v_proj.weight"] = array_to_raw_tensor(
+                    rng.normal(0.0, 0.08, (l_nkv * hd, hidden_size)).astype(np.float32), "BF16"
+                )
+        tensors[f"{lp}.self_attn.o_proj.weight"] = array_to_raw_tensor(
+            rng.normal(0.0, 0.08, (hidden_size, n_q_heads * hd)).astype(np.float32), "BF16"
+        )
+        tensors[f"{lp}.mlp.gate_proj.weight"] = array_to_raw_tensor(
+            rng.normal(0.0, 0.08, (intermediate_size, hidden_size)).astype(np.float32), "BF16"
+        )
+        tensors[f"{lp}.mlp.up_proj.weight"] = array_to_raw_tensor(
+            rng.normal(0.0, 0.08, (intermediate_size, hidden_size)).astype(np.float32), "BF16"
+        )
+        tensors[f"{lp}.mlp.down_proj.weight"] = array_to_raw_tensor(
+            rng.normal(0.0, 0.08, (hidden_size, intermediate_size)).astype(np.float32), "BF16"
+        )
+        if ple_dim > 0:
+            tensors[f"{lp}.post_per_layer_input_norm.weight"] = array_to_raw_tensor(
+                np.ones((hidden_size,), dtype=np.float32), "BF16"
+            )
+            tensors[f"{lp}.per_layer_input_gate.weight"] = array_to_raw_tensor(
+                rng.normal(0.0, 0.08, (ple_dim, hidden_size)).astype(np.float32), "BF16"
+            )
+            tensors[f"{lp}.per_layer_projection.weight"] = array_to_raw_tensor(
+                rng.normal(0.0, 0.08, (hidden_size, ple_dim)).astype(np.float32), "BF16"
+            )
+
+    write_safetensors_dir(dst, tensors)
+    (dst / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    (dst / "tokenizer.json").write_text(json.dumps({"version": "1.0", "model": {"vocab": {"<pad>": 0}}}), encoding="utf-8")
+    return dst
+
+
+def test_generate_multimodal_batch_rolling_and_delegation_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `generate_multimodal_batch` (`n=1` fallback, `n>=2` rolling) with real un-mocked `forward_embeds_into_slots`."""
     import threading
     from types import SimpleNamespace
     import fast_gemma4.engine as eng_mod
@@ -539,14 +673,37 @@ def test_generate_multimodal_batch_rolling_and_delegation_cpu(monkeypatch: pytes
     assert r1.stats["multimodal_rolling"] is False
     assert r1.items[0].parsed == {"ok": True}
 
-    # Multi-doc rolling path (n=2): stub vision, tokenizer, prefix KV, embeds, and run_decode_rolling.
+    # Multi-doc rolling path (n=2): real tiny FastGemma4Model exercising forward_embeds_into_slots end-to-end!
+    ckpt = _write_tiny_gemma4_vision_ckpt(
+        tmp_path / "e2b_roll",
+        num_layers=6,
+        num_kv_shared=3,
+        ple_dim=64,
+        hidden_size=64,
+        head_dim=128,
+        global_head_dim=128,
+    )
+    real_model = FastGemma4Model(
+        model_dir=ckpt,
+        ple_mmap=False,
+        ple_tier_profile="off",
+        use_mpp=False,
+        lm_head_mode="bf16_mpp",
+        use_fused_softcap_argmax=False,
+    )
+    orig_prefill_ref = real_model.prefill_slots_lazy_lg
+
     vis_batches: list[int] = []
+    rng = np.random.default_rng(19)
+    vis_feats_fixed = [
+        mx.array(rng.normal(0.0, 0.4, (4, 64)).astype(np.float32), dtype=mx.bfloat16) for _ in range(2)
+    ]
 
     class _FakeVis:
         cfg = SimpleNamespace(
-            boi_token_id=200,
-            image_token_id=201,
-            eoi_token_id=202,
+            boi_token_id=25,
+            image_token_id=26,
+            eoi_token_id=27,
             default_output_length=4,
             patch_size=4,
             pooling_kernel_size=1,
@@ -554,32 +711,71 @@ def test_generate_multimodal_batch_rolling_and_delegation_cpu(monkeypatch: pytes
 
         def encode_images(self, vinputs, batch_size=8):
             vis_batches.append(len(vinputs))
-            return [mx.zeros((vi.num_soft_tokens, 8), dtype=mx.bfloat16) for vi in vinputs]
+            return [vis_feats_fixed[i][: vi.num_soft_tokens] for i, vi in enumerate(vinputs)]
 
     eng._ensure_vision_model = lambda: _FakeVis()  # type: ignore[method-assign]
     eng.tokenizer = SimpleNamespace(
         stop_token_ids=frozenset({1}),
         decode=lambda ids, skip_special_tokens=True: '{"ok":true}',
     )  # type: ignore[assignment]
-    eng._expand_multimodal_prompt_ids = lambda p, cnts, **_kw: ([10, 11, 200, 201, 201, 202, 12], [(3, 5)])  # type: ignore[method-assign]
-    eng.get_prefix_kv = lambda sys_ids: {"l_sys": len(sys_ids), "k_sys": [], "v_sys": []}  # type: ignore[method-assign]
-    eng.model = SimpleNamespace(
-        hidden_size=8,
-        embed_scale=1.0,
-        embed_tokens=lambda ids: mx.zeros((int(ids.shape[0]), int(ids.shape[1]), 8), dtype=mx.bfloat16),
-        prefill_slots_lazy_lg=object(),
-        forward_embeds_into_slots=lambda *_a, **_kw: None,
-        forward_decode_step_slot=lambda toks, cache, off_b, slot_mx, **_kw: (
-            mx.zeros((int(toks.shape[0]), 1, 8), dtype=mx.bfloat16),
-            mx.zeros((int(toks.shape[0]),), dtype=mx.int32),
-        ),
-    )  # type: ignore[assignment]
+    eng._expand_multimodal_prompt_ids = (  # type: ignore[method-assign]
+        lambda p, cnts, **_kw: ([2, 3, 25] + [26] * int(cnts[0]) + [27, 4 if p == "doc0" else 5, 6], [(3, 3 + int(cnts[0]))])
+    )
+    eng.get_prefix_kv = lambda sys_ids: real_model.prefill_prefix(sys_ids)  # type: ignore[method-assign]
+    eng.model = real_model
+
+    # Instrument forward_embeds_into_slots to verify EarlyExit14 skips upper shared layers live
+    embeds_slot_calls = 0
+    orig_feis = real_model.forward_embeds_into_slots
+    shared_called_during_prefill: list[int] = []
+    in_feis = {"active": False}
+
+    for idx_l in range(real_model.first_kv_shared, real_model.num_layers):
+        orig_o = real_model.layers[idx_l]["o_proj"]
+
+        def _make_guard(li: int, fn: Any) -> Any:
+            def _guarded(x: mx.array) -> mx.array:
+                if in_feis["active"]:
+                    shared_called_during_prefill.append(li)
+                return fn(x)
+            return _guarded
+
+        real_model.layers[idx_l]["o_proj"] = _make_guard(idx_l, orig_o)
+
+    def _spy_feis(*args: Any, **kwargs: Any) -> None:
+        nonlocal embeds_slot_calls
+        embeds_slot_calls += 1
+        in_feis["active"] = True
+        try:
+            orig_feis(*args, **kwargs)
+        finally:
+            in_feis["active"] = False
+
+    real_model.forward_embeds_into_slots = _spy_feis  # type: ignore[method-assign]
 
     seen_roll_kw: dict[str, Any] = {}
+    prefill_logits_box: list[mx.array] = []
 
-    def _fake_roll(_m, _stops, _g, _pkv, tagged_sufs, **kw):
+    def _fake_roll(m, _stops, _g, pkv, tagged_sufs, **kw):
         seen_roll_kw.update(kw)
-        assert callable(eng.model.prefill_slots_lazy_lg)
+        assert callable(m.prefill_slots_lazy_lg)
+        sc = m.make_slot_cache(
+            pkv,
+            batch_size=int(kw["b_slots"]),
+            doc_cap_full=int(kw["doc_cap_full"]),
+            swa_ring_cap=int(kw["swa_ring_cap"]),
+            kv_i8=bool(kw["kv_i8"]),
+        )
+        lg, am, next_offs = m.prefill_slots_lazy_lg(
+            tagged_sufs,
+            list(range(len(tagged_sufs))),
+            sc,
+            return_logits=True,
+        )
+        mx.eval(lg, am)
+        prefill_logits_box.append(lg)
+        assert bool(mx.all(mx.isfinite(lg)))
+        assert len(next_offs) == len(tagged_sufs)
         return {
             "gen_toks": [[5, 6] for _ in tagged_sufs],
             "prefill_sec": 0.01,
@@ -592,12 +788,15 @@ def test_generate_multimodal_batch_rolling_and_delegation_cpu(monkeypatch: pytes
     img = np.zeros((16, 16, 3), dtype=np.uint8)
     r2 = eng.generate_batch(["doc0", "doc1"], images_list=[[img], [img]], max_tokens=32, batch_size=8)
     assert vis_batches == [2]
+    assert embeds_slot_calls >= 1
+    assert shared_called_during_prefill == [], f"Dead shared layers ran during prefill: {shared_called_during_prefill}"
+    assert len(prefill_logits_box) == 1 and prefill_logits_box[0].shape == (2, 1, 32)
     assert seen_roll_kw["b_slots"] == 2
     assert seen_roll_kw["kv_i8"] is False  # short ctx <= 1024 defaults kv_i8=False
     assert seen_roll_kw["swa_ring_cap"] >= 1024
     assert r2.stats["multimodal_rolling"] is True
     assert r2.stats["valid_json_count"] == 2
-    assert eng.model.prefill_slots_lazy_lg is not None
+    assert eng.model.prefill_slots_lazy_lg == orig_prefill_ref
 
 
 def test_multimodal_skips_loop_guard_when_grammar_active_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -648,5 +847,449 @@ def test_multimodal_skips_loop_guard_when_grammar_active_cpu(monkeypatch: pytest
     _ = eng._generate_multimodal("ocr page", [img], json_schema=None, max_tokens=32, temperature=0.0)
     assert isinstance(seen_models[-1], _MultimodalLoopGuardModel)
     assert seen_models[-1]._inner is base_model
+
+
+def test_forward_embeds_into_slots_early14_zero_ulp_parity_and_skips_shared_cpu(tmp_path: Path) -> None:
+    """Verify `forward_embeds_into_slots` wires EarlyExit14 (skips dead shared layers) with exact 0.0 ULP parity vs B=1."""
+    ckpt = _write_tiny_gemma4_vision_ckpt(
+        tmp_path / "e2b_ee14",
+        num_layers=6,
+        num_kv_shared=3,
+        ple_dim=64,
+        hidden_size=64,
+        head_dim=128,
+        global_head_dim=128,
+        sliding_window=8,
+        seed=71,
+    )
+    model = FastGemma4Model(
+        model_dir=ckpt,
+        ple_mmap=False,
+        ple_tier_profile="off",
+        use_mpp=False,
+        lm_head_mode="bf16_mpp",
+        use_fused_softcap_argmax=False,
+    )
+    assert model.first_kv_shared == 3 and model.num_layers == 6
+
+    # Instrument _compute_pli_from_embeds and layer projections to prove EarlyExit14 execution bounds
+    seen_early14: list[bool] = []
+    orig_pli = model._compute_pli_from_embeds
+
+    def _spy_pli(inputs_embeds: mx.array, ple_toks: mx.array, *, early14: bool = False) -> mx.array | None:
+        seen_early14.append(bool(early14))
+        return orig_pli(inputs_embeds, ple_toks, early14=early14)
+
+    model._compute_pli_from_embeds = _spy_pli  # type: ignore[method-assign]
+
+    o_proj_calls: list[int] = []
+    q_proj_calls: list[int] = []
+    for idx_l, ld in enumerate(model.layers):
+        orig_o = ld["o_proj"]
+
+        def _wrap_o(li: int, fn: Any) -> Any:
+            def _fn(x: mx.array) -> mx.array:
+                o_proj_calls.append(li)
+                return fn(x)
+            return _fn
+
+        ld["o_proj"] = _wrap_o(idx_l, orig_o)
+        if ld["q_proj"] is not None:
+            orig_q = ld["q_proj"]
+
+            def _wrap_q(li: int, fn: Any) -> Any:
+                def _fn(x: mx.array) -> mx.array:
+                    q_proj_calls.append(li)
+                    return fn(x)
+                return _fn
+
+            ld["q_proj"] = _wrap_q(idx_l, orig_q)
+
+    rng = np.random.default_rng(77)
+    prompt_ids = [1, 2, 25, 26, 26, 26, 26, 27, 5, 8, 9, 10, 11, 6]  # l_sys=2, pre_len=11 (> window_size=8), last=6
+    ple_ids = [0 if t == 26 else t for t in prompt_ids]
+    embeds = mx.array(rng.normal(0.0, 0.5, (1, len(prompt_ids), 64)).astype(np.float32), dtype=mx.bfloat16)
+
+    # 1. Single-doc slot prefill vs B=1 prefill_multimodal_b1 (both chunked at 6 so SWA ring & multi-chunk exercise!)
+    pkv = model.prefill_prefix([1, 2])
+    sc = model.make_slot_cache(pkv, batch_size=3, doc_cap_full=64, swa_ring_cap=16, kv_i8=False)
+    pre_len = len(prompt_ids) - 3
+    suf_emb = embeds[:, 2:-1, :]
+    suf_ple = mx.array([ple_ids[2:-1]], dtype=mx.int32)
+
+    seen_early14.clear()
+    o_proj_calls.clear()
+    q_proj_calls.clear()
+    for t0 in range(0, pre_len, 6):
+        t1 = min(pre_len, t0 + 6)
+        model.forward_embeds_into_slots(
+            suf_emb[:, t0:t1, :],
+            suf_ple[:, t0:t1],
+            sc,
+            mx.array([2 + t0], dtype=mx.int32),
+            mx.array([2], dtype=mx.int32),
+            off_start=2 + t0,
+        )
+
+    assert seen_early14 == [True, True], f"Expected early14=True on every chunk, got {seen_early14}"
+    assert q_proj_calls == [], f"Upper shared q_proj must NEVER run during prefill: {q_proj_calls}"
+    assert all(li < model.first_kv_shared - 1 for li in o_proj_calls), (
+        f"Expected only layers < first_kv_shared-1 ({model.first_kv_shared - 1}) to run o_proj, got {o_proj_calls}"
+    )
+
+    lg_slot, _ = model.forward_decode_step_slot(
+        mx.array([[prompt_ids[-1]]], dtype=mx.int32),
+        sc,
+        mx.array([len(prompt_ids) - 1], dtype=mx.int32),
+        mx.array([2], dtype=mx.int32),
+        n_keep=1,
+        return_logits=True,
+    )
+
+    bc_b1 = model.make_batch_cache(pkv, batch_size=1, doc_cap_full=64, swa_ring_cap=16)
+    lg_b1, _ = model.prefill_multimodal_b1(prompt_ids[2:], embeds[:, 2:, :], bc_b1, image_token_id=26, chunk_sz=6)
+    mx.eval(lg_slot, lg_b1)
+
+    # Exact 0.0 ULP parity on all KV layers & all logits!
+    assert float(mx.max(mx.abs(lg_slot.astype(mx.float32) - lg_b1.astype(mx.float32)))) == 0.0
+    for i in range(model.first_kv_shared):
+        ks = sc["layers"][i]["k"][2, :pre_len].reshape(pre_len, -1).astype(mx.float32)
+        kb = bc_b1["layers"][i]["k"][0, :pre_len].reshape(pre_len, -1).astype(mx.float32)
+        vs = sc["layers"][i]["v"][2, :pre_len].reshape(pre_len, -1).astype(mx.float32)
+        vb = bc_b1["layers"][i]["v"][0, :pre_len].reshape(pre_len, -1).astype(mx.float32)
+        assert float(mx.max(mx.abs(ks - kb))) == 0.0, f"Layer {i} K drift vs B=1"
+        assert float(mx.max(mx.abs(vs - vb))) == 0.0, f"Layer {i} V drift vs B=1"
+
+    # 2. Full-layer non-early-exit reference (computing all 6 layers with early14=False) -> exact 0.0 ULP KV parity
+    sc_full = model.make_slot_cache(pkv, batch_size=1, doc_cap_full=64, swa_ring_cap=16, kv_i8=False)
+    for t0 in range(0, pre_len, 6):
+        t1 = min(pre_len, t0 + 6)
+        lc = t1 - t0
+        off_val = 2 + t0
+        off_b = mx.array([off_val], dtype=mx.int32)
+        off_meta = mx.array([off_val, lc], dtype=mx.int32)
+        s_idx_sc = mx.array([[0]], dtype=mx.int32)
+        swa_slot, full_slot = model._precompute_scatter_pos(off_b, 2, 16, lc)
+        h_f = suf_emb[:, t0:t1, :].astype(model.act_dtype)
+        pli_f = orig_pli(h_f, suf_ple[:, t0:t1], early14=False)
+        x_f = mx.fast.rms_norm(h_f, model.layers[0]["w_in"], model.eps)
+        masks_f: dict[tuple[Any, ...], Any] = {}
+        from fast_gemma4.kernels import fused_qkv_packed_norm_rope
+
+        for i_l, ld in enumerate(model.layers):
+            kv_idx = ld["prev_kv"]
+            c_f = sc_full["layers"][kv_idx]
+            n_q, n_kv = ld["n_q_heads"], ld["n_kv_heads"]
+            if not ld["is_shared"]:
+                pos_slot = swa_slot if c_f["ring"] else full_slot
+                qkv = model._apply_qlinear(ld, "qkv_proj", x_f)
+                q_r, k_r, v_n = fused_qkv_packed_norm_rope(
+                    qkv, ld["w_qn"], ld["w_kn"], ld["inv_freq"], off_meta, model.eps, n_q=n_q, n_kv=n_kv
+                )
+                att_f = model._attend_slot_prefill_sdpa(
+                    ld, c_f, q_r, k_r, v_n, pkv["k_sys"][kv_idx], pkv["v_sys"][kv_idx],
+                    [off_val], mx.array([0], dtype=mx.int32), 2, False, None, True, masks_f,
+                )
+                model._scatter_slot_kv(c_f, k_r, v_n, s_idx_sc, pos_slot, False)
+                attn_out_f = model._apply_qlinear(ld, "o_proj", att_f)
+                h_f, x_f = model._run_ffn_and_ple(h_f, attn_out_f, pli_f, i_l, ld)
+        model._eval_doc_layers(sc_full["layers"], False)
+
+    for i in range(model.first_kv_shared):
+        ks = sc["layers"][i]["k"][2, :pre_len].astype(mx.float32)
+        kf = sc_full["layers"][i]["k"][0, :pre_len].astype(mx.float32)
+        vs = sc["layers"][i]["v"][2, :pre_len].astype(mx.float32)
+        vf = sc_full["layers"][i]["v"][0, :pre_len].astype(mx.float32)
+        assert float(mx.max(mx.abs(ks - kf))) == 0.0, f"Layer {i} K drift vs full-layer ref"
+        assert float(mx.max(mx.abs(vs - vf))) == 0.0, f"Layer {i} V drift vs full-layer ref"
+
+
+def test_forward_embeds_into_slots_bidirectional_vision_26b_parity_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify real bidirectional intra-image attention, unsplit chunks, 0 NaNs, and B=1 parity on 26B/31B configs."""
+    import threading
+    from types import SimpleNamespace
+    import fast_gemma4.engine as eng_mod
+    from fast_gemma4.engine import _compute_unsplit_vision_chunks
+
+    # 1. Verify _compute_unsplit_vision_chunks NEVER splits a 280-tok image across chunk_sz=128 or overlapping spans
+    vg_doc0 = np.full((600,), -1, dtype=np.int32)
+    vg_doc0[10:290] = 0
+    vg_doc1 = np.full((600,), -1, dtype=np.int32)
+    vg_doc1[200:480] = 0
+    chunks_ov = _compute_unsplit_vision_chunks([vg_doc0, vg_doc1], [600, 600], 600, eff_step=128)
+    assert chunks_ov[0][0] == 0 and chunks_ov[-1][1] == 600
+    for c_i in range(len(chunks_ov) - 1):
+        assert chunks_ov[c_i][1] == chunks_ov[c_i + 1][0]
+        bnd = chunks_ov[c_i][1]
+        for vg in (vg_doc0, vg_doc1):
+            if int(vg[bnd - 1]) >= 0:
+                assert int(vg[bnd]) != int(vg[bnd - 1]), f"Image span split at boundary {bnd}!"
+
+    def _make_vg(pids_suf: list[int], img_tid: int = 26) -> np.ndarray:
+        vg = np.full((len(pids_suf),), -1, dtype=np.int32)
+        g = -1
+        in_g = False
+        for idx_t, tid in enumerate(pids_suf):
+            if tid == img_tid:
+                if not in_g:
+                    g += 1
+                    in_g = True
+                vg[idx_t] = g
+            else:
+                in_g = False
+        return vg
+
+    rng = np.random.default_rng(2026)
+
+    # 2. Test BOTH standard 26B/31B (global_head_dim=128) AND keqv_v_only=True (global_head_dim=512, n_q=8, n_gkv=1)
+    for tag, g_hd, n_q, n_kv, n_gkv in [
+        ("26b_std", 128, 2, 1, 1),
+        ("26b_vonly", 512, 8, 1, 1),
+    ]:
+        ckpt = _write_tiny_gemma4_vision_ckpt(
+            tmp_path / tag,
+            num_layers=4,
+            num_kv_shared=0,
+            ple_dim=0,
+            use_bidirectional_vision=True,
+            attention_k_eq_v=True,
+            hidden_size=64,
+            head_dim=128,
+            global_head_dim=g_hd,
+            n_q_heads=n_q,
+            n_kv_heads=n_kv,
+            n_global_kv_heads=n_gkv,
+            sliding_window=16,
+            seed=91 if tag == "26b_std" else 92,
+        )
+        m = FastGemma4Model(
+            model_dir=ckpt,
+            ple_mmap=False,
+            ple_tier_profile="off",
+            use_mpp=False,
+            lm_head_mode="bf16_mpp",
+            use_fused_softcap_argmax=False,
+        )
+        assert m.use_bidirectional_vision is True
+        assert m.ple_dim == 0
+        assert m.first_kv_shared == 4
+
+        pkv = m.prefill_prefix([1, 2])
+        # Fail-closed guard when vis_group_ids is omitted on use_bidirectional_vision=True
+        sc_guard = m.make_slot_cache(pkv, batch_size=1, doc_cap_full=64, swa_ring_cap=32, kv_i8=False)
+        with pytest.raises(ValueError, match="vis_group_ids"):
+            m.forward_embeds_into_slots(
+                mx.zeros((1, 4, 64), dtype=mx.bfloat16),
+                mx.zeros((1, 4), dtype=mx.int32),
+                sc_guard,
+                mx.array([2], dtype=mx.int32),
+                mx.array([0], dtype=mx.int32),
+            )
+
+        # (a) Prove non-zero future-token influence inside image 0, ZERO cross-image future leak from image 1!
+        # Suffix: [boi(25), img0 x6, eoi(27), text(5), boi(25), img1 x4, eoi(27), last(6)]
+        p_two = [1, 2, 25] + [26] * 6 + [27, 5, 25] + [26] * 4 + [27, 6]
+        vg_two = _make_vg(p_two[2:-1])
+        emb_base = mx.array(rng.normal(0.0, 0.8, (1, len(p_two), 64)).astype(np.float32), dtype=mx.bfloat16)
+        # Perturb ONLY last token of image 0 (suffix index 6 -> prompt index 8)
+        emb_p_img0_np = np.asarray(emb_base.astype(mx.float32)).copy()
+        emb_p_img0_np[0, 8, :] += 5.0
+        emb_p_img0 = mx.array(emb_p_img0_np, dtype=mx.bfloat16)
+        # Perturb ONLY last token of image 1 (suffix index 13 -> prompt index 15)
+        emb_p_img1_np = np.asarray(emb_base.astype(mx.float32)).copy()
+        emb_p_img1_np[0, 15, :] += 5.0
+        emb_p_img1 = mx.array(emb_p_img1_np, dtype=mx.bfloat16)
+
+        def _prefill_slot_one(emb_in: mx.array) -> tuple[mx.array, dict[str, Any]]:
+            sc_l = m.make_slot_cache(pkv, batch_size=1, doc_cap_full=64, swa_ring_cap=32, kv_i8=False)
+            m.forward_embeds_into_slots(
+                emb_in[:, 2:-1, :],
+                mx.zeros((1, len(p_two) - 3), dtype=mx.int32),
+                sc_l,
+                mx.array([2], dtype=mx.int32),
+                mx.array([0], dtype=mx.int32),
+                vis_group_ids=vg_two,
+                off_start=2,
+            )
+            lg_l, _ = m.forward_decode_step_slot(
+                mx.array([[p_two[-1]]], dtype=mx.int32),
+                sc_l,
+                mx.array([len(p_two) - 1], dtype=mx.int32),
+                mx.array([0], dtype=mx.int32),
+                n_keep=1,
+                return_logits=True,
+            )
+            mx.eval(lg_l)
+            return lg_l, sc_l
+
+        lg_a, sc_a = _prefill_slot_one(emb_base)
+        lg_p0, sc_p0 = _prefill_slot_one(emb_p_img0)
+        _, sc_p1 = _prefill_slot_one(emb_p_img1)
+
+        # Layer 1 V at first token of image 0 (suffix pos 1): MUST change when img0 tail perturbed, MUST NOT change when img1 tail perturbed!
+        inf_same_img = float(
+            mx.max(mx.abs(sc_a["layers"][1]["v"][0, 1].astype(mx.float32) - sc_p0["layers"][1]["v"][0, 1].astype(mx.float32)))
+        )
+        inf_other_img = float(
+            mx.max(mx.abs(sc_a["layers"][1]["v"][0, 1].astype(mx.float32) - sc_p1["layers"][1]["v"][0, 1].astype(mx.float32)))
+        )
+        assert inf_same_img > 1e-3, f"{tag}: expected non-zero bidirectional intra-image influence, got {inf_same_img}"
+        assert inf_other_img == 0.0, f"{tag}: cross-image future leak detected: {inf_other_img}"
+
+        # Compare against B=1 prefill_multimodal_b1
+        bc_a = m.make_batch_cache(pkv, batch_size=1, doc_cap_full=64, swa_ring_cap=32)
+        lg_b1_a, _ = m.prefill_multimodal_b1(p_two[2:], emb_base[:, 2:, :], bc_a, image_token_id=26)
+        mx.eval(lg_b1_a)
+        assert bool(mx.all(mx.isfinite(lg_a))) and bool(mx.all(mx.isfinite(lg_p0)))
+        if not sc_a.get("keqv_v_only", False):
+            assert float(mx.max(mx.abs(lg_a.astype(mx.float32) - lg_b1_a.astype(mx.float32)))) == 0.0
+        else:
+            # v_only stores exact BF16 V matching B=1!
+            for i_l in range(m.first_kv_shared):
+                vs = sc_a["layers"][i_l]["v"][0, : len(p_two) - 3].reshape(-1).astype(mx.float32)
+                vb = bc_a["layers"][i_l]["v"][0, : len(p_two) - 3].reshape(-1).astype(mx.float32)
+                assert float(mx.max(mx.abs(vs - vb))) == 0.0
+
+        # (b) Full 280-token image span (non-64-aligned total=290) -> 0 NaNs on Apple9 steel_attention & exact B=1 parity
+        p_280 = [1, 2, 25] + [26] * 280 + [27, 5, 6, 7, 8, 9, 10]
+        e_280 = mx.array(rng.normal(0.0, 0.4, (1, len(p_280), 64)).astype(np.float32), dtype=mx.bfloat16)
+        vg_280 = _make_vg(p_280[2:-1])
+        sc_280 = m.make_slot_cache(pkv, batch_size=1, doc_cap_full=512, swa_ring_cap=512, kv_i8=False)
+        m.forward_embeds_into_slots(
+            e_280[:, 2:-1, :],
+            mx.zeros((1, len(p_280) - 3), dtype=mx.int32),
+            sc_280,
+            mx.array([2], dtype=mx.int32),
+            mx.array([0], dtype=mx.int32),
+            vis_group_ids=vg_280,
+            off_start=2,
+        )
+        lg_280, _ = m.forward_decode_step_slot(
+            mx.array([[p_280[-1]]], dtype=mx.int32),
+            sc_280,
+            mx.array([len(p_280) - 1], dtype=mx.int32),
+            mx.array([0], dtype=mx.int32),
+            n_keep=1,
+            return_logits=True,
+        )
+        bc_280 = m.make_batch_cache(pkv, batch_size=1, doc_cap_full=512, swa_ring_cap=512)
+        lg_280_b1, _ = m.prefill_multimodal_b1(p_280[2:], e_280[:, 2:, :], bc_280, image_token_id=26)
+        mx.eval(lg_280, lg_280_b1)
+        assert bool(mx.all(mx.isfinite(lg_280))), f"{tag}: NaN/Inf on 280-tok bidirectional image span"
+        if not sc_280.get("keqv_v_only", False):
+            assert float(mx.max(mx.abs(lg_280.astype(mx.float32) - lg_280_b1.astype(mx.float32)))) == 0.0
+        else:
+            for i_l in range(m.first_kv_shared):
+                vs = sc_280["layers"][i_l]["v"][0, : len(p_280) - 3].reshape(-1).astype(mx.float32)
+                vb = bc_280["layers"][i_l]["v"][0, : len(p_280) - 3].reshape(-1).astype(mx.float32)
+                assert float(mx.max(mx.abs(vs - vb))) == 0.0
+
+        # Also check kv_i8=True on 280-tok image span produces 0 NaNs
+        sc_280_i8 = m.make_slot_cache(pkv, batch_size=1, doc_cap_full=512, swa_ring_cap=512, kv_i8=True)
+        m.forward_embeds_into_slots(
+            e_280[:, 2:-1, :],
+            mx.zeros((1, len(p_280) - 3), dtype=mx.int32),
+            sc_280_i8,
+            mx.array([2], dtype=mx.int32),
+            mx.array([0], dtype=mx.int32),
+            vis_group_ids=vg_280,
+            off_start=2,
+        )
+        lg_280_i8, _ = m.forward_decode_step_slot(
+            mx.array([[p_280[-1]]], dtype=mx.int32),
+            sc_280_i8,
+            mx.array([len(p_280) - 1], dtype=mx.int32),
+            mx.array([0], dtype=mx.int32),
+            n_keep=1,
+            return_logits=True,
+        )
+        mx.eval(lg_280_i8)
+        assert bool(mx.all(mx.isfinite(lg_280_i8))), f"{tag}: kv_i8 NaN/Inf on 280-tok image span"
+
+        # (c) End-to-end FastGemma4Engine.generate_batch on 26b_std with ragged B=2 different image spans!
+        if tag == "26b_std":
+            eng = object.__new__(FastGemma4Engine)
+            eng._gpu_lock = threading.Lock()
+            eng._is_low_ram = True
+            eng.default_max_b_slots = 16
+            eng.model = m
+            eng.get_prefix_kv = lambda sys_ids: m.prefill_prefix(sys_ids)  # type: ignore[method-assign]
+            eng.tokenizer = SimpleNamespace(
+                stop_token_ids=frozenset({1}),
+                decode=lambda ids, skip_special_tokens=True: '{"ok":true}',
+            )  # type: ignore[assignment]
+
+            vf_0 = mx.array(rng.normal(0.0, 0.7, (6, 64)).astype(np.float32), dtype=mx.bfloat16)
+            vf_1 = mx.array(rng.normal(0.0, 0.7, (4, 64)).astype(np.float32), dtype=mx.bfloat16)
+            vf_list = [vf_0, vf_1]
+
+            class _FakeVis26B:
+                cfg = SimpleNamespace(
+                    boi_token_id=25,
+                    image_token_id=26,
+                    eoi_token_id=27,
+                    default_output_length=6,
+                    patch_size=4,
+                    pooling_kernel_size=1,
+                )
+
+                def encode_images(self, vinputs, batch_size=8):
+                    return [vf_list[i] for i in range(len(vinputs))]
+
+            eng._ensure_vision_model = lambda: _FakeVis26B()  # type: ignore[method-assign]
+            # Doc 0: 6 image tokens starting at idx 3; Doc 1: extra text token + 4 image tokens starting at idx 4
+            exp_map = {
+                "doc0": ([1, 2, 25] + [26] * 6 + [27, 5, 6], [(3, 9)]),
+                "doc1": ([1, 2, 3, 25] + [26] * 4 + [27, 7, 8, 9, 10], [(4, 8)]),
+            }
+            eng._expand_multimodal_prompt_ids = lambda p, cnts, **_kw: exp_map[p]  # type: ignore[method-assign]
+
+            seen_batch_lg: list[mx.array] = []
+
+            def _roll_exec(mod, _stops, _g, pkv_in, tagged_sufs, **kw):
+                sc_r = mod.make_slot_cache(
+                    pkv_in,
+                    batch_size=int(kw["b_slots"]),
+                    doc_cap_full=int(kw["doc_cap_full"]),
+                    swa_ring_cap=int(kw["swa_ring_cap"]),
+                    kv_i8=False,
+                )
+                lg_r, am_r, _ = mod.prefill_slots_lazy_lg(
+                    tagged_sufs, list(range(len(tagged_sufs))), sc_r, return_logits=True
+                )
+                mx.eval(lg_r, am_r)
+                seen_batch_lg.append(lg_r)
+                return {
+                    "gen_toks": [[5] for _ in tagged_sufs],
+                    "prefill_sec": 0.01,
+                    "decode_sec": 0.01,
+                    "tot_out_tok": len(tagged_sufs),
+                    "ff_tokens": 0,
+                }
+
+            monkeypatch.setattr(eng_mod, "run_decode_rolling", _roll_exec)
+            im_a = np.zeros((16, 16, 3), dtype=np.uint8)
+            res = eng.generate_batch(["doc0", "doc1"], images_list=[[im_a], [im_a]], max_tokens=16, batch_size=4)
+            assert res.stats["multimodal_rolling"] is True
+            assert len(seen_batch_lg) == 1
+            lg_pair = seen_batch_lg[0]
+            assert bool(mx.all(mx.isfinite(lg_pair)))
+
+            # Verify each doc in the ragged B=2 batch matches independent B=1 prefill_multimodal_b1 (strictly bidirectional!)
+            for d_i, (p_key, vf_d) in enumerate([("doc0", vf_0), ("doc1", vf_1)]):
+                full_ids_d, spans_d = exp_map[p_key]
+                txt_ids_d = [0 if t == 26 else t for t in full_ids_d]
+                be_d = m.embed_tokens(mx.array([txt_ids_d], dtype=mx.int32)) * m.embed_scale
+                s0_d, s1_d = spans_d[0]
+                fe_d = mx.concatenate([be_d[:, :s0_d, :], vf_d[None, :, :].astype(be_d.dtype), be_d[:, s1_d:, :]], axis=1)
+                bc_d = m.make_batch_cache(pkv, batch_size=1, doc_cap_full=64, swa_ring_cap=32)
+                lg_ref_d, _ = m.prefill_multimodal_b1(full_ids_d[2:], fe_d[:, 2:, :], bc_d, image_token_id=26)
+                mx.eval(lg_ref_d)
+                # At most 1-2 BF16 ULPs from B=2 vs B=1 GEMM tiling, far below causal corruption (>0.5)!
+                diff_d = float(mx.max(mx.abs(lg_pair[d_i : d_i + 1].astype(mx.float32) - lg_ref_d.astype(mx.float32))))
+                assert diff_d <= 2e-2, f"Ragged B=2 doc {d_i} drifted from B=1 bidirectional ref: {diff_d}"
+                assert int(mx.argmax(lg_pair[d_i, 0]).item()) == int(mx.argmax(lg_ref_d[0, 0]).item())
 
 
