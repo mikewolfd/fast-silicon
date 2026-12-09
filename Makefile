@@ -120,6 +120,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_step5_lattice_wcvp_xort_wiring_cpu.py \
 		packages/fast-shared/tests/test_subspace_adapter_cpu.py \
 		packages/fast-shared/tests/test_vpack_engine_wiring_cpu.py \
+		packages/fast-shared/tests/test_vpack_dc_maxsim_cpu.py \
 		packages/fast-shared/tests/test_vpack_v3_cpu.py \
 		packages/fast-shared/tests/test_wave4_moe_qmv_mixed_cpu.py \
 		packages/fast-shared/tests/test_wave5_gptq_fp16_scales_cpu.py \
