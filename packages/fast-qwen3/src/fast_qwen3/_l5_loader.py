@@ -403,12 +403,14 @@ def _build_l5_decoder_block(
     quantize_bf16_bits: int | None,
     quantize_group_size: int,
     l5_backend: str,
+    fp32_router: bool = True,
 ) -> tuple[Qwen3DecoderBlock, int]:
     blk = Qwen3DecoderBlock.__new__(Qwen3DecoderBlock)
     nn.Module.__init__(blk)
     px = f"model.layers.{layer_idx}"
     blk.layer_type = cfg.layer_types[layer_idx]
     blk.is_linear = blk.layer_type == "linear_attention"
+    blk.fp32_router = bool(fp32_router)
 
     blk.input_layernorm = nn.RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
     iw = norm_weights[f"{px}.input_layernorm.weight"].astype(mx.float32)  # guard: allow-fp32
@@ -458,6 +460,7 @@ def _build_l5_decoder_block(
             enable_fusion=enable_fusion,
             quantize_bf16_bits=quantize_bf16_bits,
             quantize_group_size=quantize_group_size,
+            fp32_router=fp32_router,
         )
         sh_pfx = f"layers.{layer_idx}.mlp.shared_expert"
         if any(k.startswith(f"{sh_pfx}.") and k.endswith(".fused") for k in l5_tensors):
@@ -507,6 +510,7 @@ def load_qwen3_model_with_l5_dir(
     mpp_w8a8: bool | None = None,
     apple10_nax: bool | None = None,
     use_cold_lm_head: bool = True,
+    fp32_router: bool = True,
 ) -> tuple[FastQwen3Model, dict[str, mx.array]]:
     """Stream-load `FastQwen3Model` from `model_dir` + `l5_dir`, skipping covered base linear weights."""
     if l5_backend not in VALID_L5_BACKENDS:
@@ -685,6 +689,7 @@ def load_qwen3_model_with_l5_dir(
         model.model_dir = mdir
         model.norm_add_one = bool(norm_add_one)
         model.enable_fusion = bool(enable_fusion)
+        model.fp32_router = bool(fp32_router)
         model.vocab_remap = vocab_remap
         model.use_apple10_force_fused = detect_apple10_d256_force_fused()
 
@@ -742,6 +747,7 @@ def load_qwen3_model_with_l5_dir(
                     quantize_bf16_bits=quantize_bf16_bits,
                     quantize_group_size=quantize_group_size,
                     l5_backend=l5_backend,
+                    fp32_router=fp32_router,
                 )
                 del l5_tensors
                 loaded_l5_projections += n_proj
@@ -755,6 +761,7 @@ def load_qwen3_model_with_l5_dir(
                     enable_fusion=enable_fusion,
                     quantize_bf16_bits=quantize_bf16_bits,
                     quantize_group_size=quantize_group_size,
+                    fp32_router=fp32_router,
                 )
             _materialize_module(blk)
             built_layers.append(blk)

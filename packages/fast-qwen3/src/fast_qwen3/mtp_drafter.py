@@ -136,8 +136,10 @@ class Qwen3MtpDrafter(nn.Module):
         norm_add_one: bool,
         use_apple10_force_fused: bool = False,
         enable_fusion: bool = True,
+        fp32_router: bool = True,
     ) -> None:
         super().__init__()
+        self.fp32_router = bool(fp32_router)
         hidden = int(cfg.hidden_size)
         eps = float(cfg.rms_norm_eps)
 
@@ -159,6 +161,7 @@ class Qwen3MtpDrafter(nn.Module):
             layer_prefix="mtp.layers.0",
             force_full_attention=True,
             enable_fusion=enable_fusion,
+            fp32_router=fp32_router,
         )
         self.norm = nn.RMSNorm(hidden, eps=eps)
         nw = mtp_weights["mtp.norm.weight"].astype(mx.float32)
@@ -187,6 +190,8 @@ class Qwen3MtpDrafter(nn.Module):
         cls,
         target_model: FastQwen3Model,
         mtp_weights: Mapping[str, mx.array],
+        *,
+        fp32_router: bool | None = None,
     ) -> Qwen3MtpDrafter | None:
         required = (
             "mtp.pre_fc_norm_embedding.weight",
@@ -197,12 +202,18 @@ class Qwen3MtpDrafter(nn.Module):
         if not all(k in mtp_weights for k in required):
             return None
         mtp_norm_add_one = detect_mtp_norm_add_one(mtp_weights, fallback=target_model.norm_add_one)
+        eff_fp32_router = (
+            bool(getattr(target_model, "fp32_router", True))
+            if fp32_router is None
+            else bool(fp32_router)
+        )
         return cls(
             target_model.cfg,
             mtp_weights,
             norm_add_one=mtp_norm_add_one,
             use_apple10_force_fused=target_model.use_apple10_force_fused,
             enable_fusion=getattr(target_model, "enable_fusion", True),
+            fp32_router=eff_fp32_router,
         )
 
     def make_cache(self, *, kv_step: int = 256) -> GrowingKVCache:
