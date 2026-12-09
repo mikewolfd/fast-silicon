@@ -149,6 +149,14 @@ def _collect_cache_arrays(cache: Qwen4Cache) -> list[mx.array]:
             arrs.extend(
                 (layer_cache.index_keys, layer_cache.pooled_keys, layer_cache._positions)
             )
+            for win_arr in (
+                layer_cache.k_sink_bf16,
+                layer_cache.v_sink_bf16,
+                layer_cache.k_hot_bf16,
+                layer_cache.v_hot_bf16,
+            ):
+                if win_arr is not None:
+                    arrs.append(win_arr)
             if layer_cache._indexer_32b is not None:
                 arrs.extend(layer_cache._indexer_32b.arrays())
         else:
@@ -620,6 +628,10 @@ class FastQwen4RollingEngine:
         publish_meta: dict[int, tuple[str, list[int]]] = {}
         suffix_queues: dict[int, list[int]] = {}
         in_flight_keys: set[str] = set()
+        has_shared_qsa = any(
+            isinstance(lc, BatchQSAKVCache) and lc.shared_prefix_len == _PREFIX_CHUNK
+            for lc in cache.layers
+        )
 
         for slot in window_slots:
             orig_ids = orig_prompts[slot.slot_id]
@@ -670,6 +682,11 @@ class FastQwen4RollingEngine:
                                 list(orig_ids[:_PREFIX_CHUNK]),
                             )
 
+            if has_shared_qsa and not hit:
+                raise RuntimeError(
+                    f"Shared-prefix QSA cache attached ({_PREFIX_CHUNK} tokens) but slot {slot.slot_id} "
+                    f"missed prefix tree (prefix_elig={prefix_elig}, prompt_len={len(orig_ids)})"
+                )
             if hit:
                 suffix_queues[slot.slot_id] = list(orig_ids[_PREFIX_CHUNK:]) + upfront
             elif prefix_elig >= _PREFIX_CHUNK:
@@ -881,6 +898,7 @@ class FastQwen4RollingEngine:
             and self.prefix_tree is not None
             and n_docs >= 2
             and all(len(p) >= _PREFIX_CHUNK for p in prompt_ids_list)
+            and all(el >= _PREFIX_CHUNK for el in eff_prefix_lens)
         ):
             pfx0 = prompt_ids_list[0][:_PREFIX_CHUNK]
             if all(p[:_PREFIX_CHUNK] == pfx0 for p in prompt_ids_list[1:]):

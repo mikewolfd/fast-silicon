@@ -1795,7 +1795,7 @@ def sparse_gather_sdpa_4d_th_qsa_blocks_batched_metal(
                 mx.array(-1e38, dtype=mx.float32),  # guard: allow-fp32
             ).reshape(b_act, h_q, 1, 1)
             return out, lse_log2
-    if use_quarot:
+    if use_quarot and not q_already_rotated:
         from .kv_quant import get_hadamard_bank  # noqa: PLC0415
 
         out = get_hadamard_bank(256).transform(out, inverse=True)

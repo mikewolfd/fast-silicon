@@ -975,6 +975,14 @@ class QuantizedKVCache:
             self.head_dim = int(prefix_cache.head_dim)
         self.offset = int(prefix_cache.offset)
 
+    def detach_shared_prefix(self) -> None:
+        """Detach any attached zero-copy shared prefix, keeping local suffix state intact."""
+        if self._shared_prefix is None:
+            return
+        local_off = self.suffix_offset
+        self._shared_prefix = None
+        self.offset = local_off
+
     def shared_prefix_nbytes(self) -> int:
         return 0 if self._shared_prefix is None else self._shared_prefix.allocated_nbytes()
 
@@ -1987,6 +1995,7 @@ class QuantizedKVCache:
             if self.suffix_offset == 0:
                 needed = self.write_ragged(k_new, v_new, v_lens_list, page_align_hot=True)
             else:
+                self._last_seal_backup = None
                 self.row_ends = [self.suffix_offset] * b
                 self.row_hot_lens = [self.hot_len] * b if self.has_bf16_window else None
                 needed = self.append_ragged(
@@ -2281,9 +2290,45 @@ class QuantizedKVCache:
         if new_off == self.offset:
             return
         local_new = new_off - pre_len
+        prev_row_ends = list(self.row_ends) if self.row_ends is not None else None
+        prev_row_hot = list(self.row_hot_lens) if self.row_hot_lens is not None else None
+
+        def _sync_ragged_after_rewind(*, hot_zeroed: bool) -> None:
+            if prev_row_ends is None:
+                return
+            new_re = [min(r, local_new) for r in prev_row_ends]
+            if not self.has_bf16_window:
+                if local_new == 0 or all(r == local_new for r in new_re):
+                    self.row_ends = None
+                    self.row_hot_lens = None
+                else:
+                    self.row_ends = new_re
+                    self.row_hot_lens = None
+                return
+            if prev_row_hot is not None:
+                if hot_zeroed or self.hot_len == 0:
+                    new_rh = [0] * len(new_re)
+                else:
+                    new_rh = [
+                        max(0, min(old_h - (old_r - new_r), self.hot_len, max(0, new_r - self.sink_len)))
+                        for old_r, new_r, old_h in zip(prev_row_ends, new_re, prev_row_hot)
+                    ]
+            else:
+                new_rh = None
+            if local_new == 0 or (
+                all(r == local_new for r in new_re)
+                and (new_rh is None or all(h == self.hot_len for h in new_rh))
+            ):
+                self.row_ends = None
+                self.row_hot_lens = None
+            else:
+                self.row_ends = new_re
+                self.row_hot_lens = new_rh
+
         if not self.has_bf16_window:
             self.n_sealed = local_new
             self.offset = new_off
+            _sync_ragged_after_rewind(hot_zeroed=True)
             return
 
         # Case 1: Rewind crosses the most recent seal boundary AND 1-page BF16 backup is available
@@ -2314,12 +2359,15 @@ class QuantizedKVCache:
                 self.hot_len = unsealed_len
                 self.offset = new_off
                 self._last_seal_backup = None
+                self.row_ends = None
+                self.row_hot_lens = None
                 return
 
         # Case 2: Rewind stays inside hot tail (`>= sealed_end`)
         if local_new >= self.sealed_end:
             self.hot_len = local_new - self.sealed_end
             self.offset = new_off
+            _sync_ragged_after_rewind(hot_zeroed=False)
             return
 
         # Case 3: Deep rewind into sealed pages or sink region
@@ -2330,12 +2378,14 @@ class QuantizedKVCache:
             self.n_sealed = 0
             self.hot_len = 0
             self.offset = new_off
+            _sync_ragged_after_rewind(hot_zeroed=True)
             return
 
         self.sink_len = eff_sinks
         self.n_sealed = local_new - eff_sinks
         self.hot_len = 0
         self.offset = new_off
+        _sync_ragged_after_rewind(hot_zeroed=True)
 
     def _infer_kv_layout(self) -> tuple[int, int, mx.Dtype] | None:
         """Infer `(h_kv, head_dim, kv_dtype)` from whichever local KV buffer is populated."""
@@ -2442,6 +2492,8 @@ class QuantizedKVCache:
         """Scatter a `B=1` cache `src` (`new_len` tokens) into `slot_r` of `self`, preserving sinks/sealed/hot."""
         if self.shared_prefix_len != 0 or src.shared_prefix_len != 0:
             raise ValueError("scatter_slot_from does not support attached shared prefixes")
+        if self.row_ends is not None or src.row_ends is not None:
+            raise ValueError("scatter_slot_from requires rectangular (non-ragged) cache state")
         to_eval: list[mx.array] = []
         r = int(slot_r)
         n_new = int(new_len)
@@ -2585,12 +2637,25 @@ class QuantizedKVCache:
         cur_b: int,
     ) -> list[mx.array]:
         """Scatter newly accepted `[kv_prev : kv_prev + n_acc[r])` rows into `[slot_kv_len[r] : ...)` and rewind."""
+        if self.shared_prefix_len != 0:
+            raise ValueError("scatter_decode_and_rewind does not support attached shared prefixes")
+        if self.row_ends is not None:
+            raise ValueError("scatter_decode_and_rewind requires rectangular (non-ragged) cache state")
         new_max_kv = max((int(slot_kv_len[r]) + int(n_acc[r]) for r in range(cur_b)), default=0)
         need_scatter = any(int(slot_kv_len[r]) < int(kv_prev) and int(n_acc[r]) > 0 for r in range(cur_b))
         to_eval: list[mx.array] = []
 
         if not need_scatter:
+            prev_sealed_end = self.sealed_end
             self.rewind_to(new_max_kv)
+            if (
+                self.has_bf16_window
+                and self.sealed_end < prev_sealed_end
+                and self.hot_len > 0
+                and self.k_hot is not None
+                and self.v_hot is not None
+            ):
+                to_eval.extend([self.k_hot, self.v_hot])
             return to_eval
 
         if not self.has_bf16_window:
@@ -2666,7 +2731,16 @@ class QuantizedKVCache:
                 self.v_hot[r : r + 1, :, h0:h1, :] = vr[:, :, c0 - dst0 : c1 - dst0, :]
                 to_eval.extend([self.k_hot, self.v_hot])
 
+        prev_sealed_end = self.sealed_end
         self.rewind_to(new_max_kv)
+        if (
+            self.has_bf16_window
+            and self.sealed_end < prev_sealed_end
+            and self.hot_len > 0
+            and self.k_hot is not None
+            and self.v_hot is not None
+        ):
+            to_eval.extend([self.k_hot, self.v_hot])
         return to_eval
 
 

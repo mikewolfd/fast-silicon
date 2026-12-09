@@ -1132,7 +1132,7 @@ class GrowingKVCache:
             k_loc = self.keys[:, :, :needed_loc, :]
             v_loc = self.values[:, :, :needed_loc, :]
             eff_mask_sp: str | mx.array | None = None if (s_len == 1 and mask == "causal") else mask
-            if s_len <= 8 or isinstance(eff_mask_sp, mx.array):
+            if s_len <= 8:
                 if isinstance(eff_mask_sp, mx.array):
                     mask_pre: str | mx.array | None = eff_mask_sp[..., :pre_len]
                     mask_loc: str | mx.array | None = eff_mask_sp[..., pre_len : pre_len + needed_loc]
@@ -1162,13 +1162,22 @@ class GrowingKVCache:
                     vp_b = mx.broadcast_to(vp, (bc, h_kv, pre_len, d)) if bc > 1 else vp
                     k_ch = mx.concatenate([kp_b, k_loc[b0:b1]], axis=2)
                     v_ch = mx.concatenate([vp_b, v_loc[b0:b1]], axis=2)
+                    mask_ch: str | mx.array | None = (
+                        eff_mask_sp[b0:b1]
+                        if (
+                            isinstance(eff_mask_sp, mx.array)
+                            and eff_mask_sp.ndim >= 1
+                            and int(eff_mask_sp.shape[0]) == b
+                        )
+                        else eff_mask_sp
+                    )
                     if force_fused_d256:
                         out_ch = mx.fast.scaled_dot_product_attention(
-                            q[b0:b1], k_ch, v_ch, scale=scale, mask=eff_mask_sp, force_fused=True
+                            q[b0:b1], k_ch, v_ch, scale=scale, mask=mask_ch, force_fused=True
                         )
                     else:
                         out_ch = mx.fast.scaled_dot_product_attention(
-                            q[b0:b1], k_ch, v_ch, scale=scale, mask=eff_mask_sp
+                            q[b0:b1], k_ch, v_ch, scale=scale, mask=mask_ch
                         )
                     del k_ch, v_ch
                     mx.eval(out_ch)  # guard: allow-eval

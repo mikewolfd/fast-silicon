@@ -673,11 +673,11 @@ class FastQwen4Engine:
             head_dim=hd,
         )
 
-    def _make_b1_cache(self, capacity: int, *, mrope: bool = False):
+    def _make_b1_cache(self, capacity: int, *, mrope: bool = False, kv_mode: str | None = None):
         """Allocate a `B=1` Qwen4 cache, forwarding resolved QSA KV & 32 B/block indexer settings."""
         assert self.model is not None
         eff_indexer = self.resolve_indexer_mode(capacity, b_slots=1, mrope=mrope)
-        eff_kv = self.resolve_kv_mode(capacity, b_slots=1)
+        eff_kv = self.resolve_kv_mode(capacity, b_slots=1) if kv_mode is None else kv_mode
         if eff_indexer == "bf16":
             return self.model.make_cache(
                 capacity,
@@ -1044,19 +1044,37 @@ class FastQwen4Engine:
                 # Prefill the shared prompt prefix ONCE per wave when prompt_first=True
                 # and snapshot/restore across every page in the wave (`O(1)` shared prefix work).
                 prefix_snap = None
+                pfx_kv_mode: str | None = None
                 pfx_len = len(shared_prefix_ids)
                 if prompt_first and pfx_len >= 8:
                     max_n_vis = max(int(ve.shape[0]) for ve, _ in wave_vis)
                     pfx_cap = pfx_len + max_n_vis + max_tokens + 64
                     if pfx_cap <= self.model.config.max_position_embeddings:
                         try:
-                            pfx_cache = self._make_b1_cache(pfx_cap, mrope=True)
+                            pfx_kv_mode = self.resolve_kv_mode(pfx_cap, b_slots=1)
+                            pfx_cache = self._make_b1_cache(pfx_cap, mrope=True, kv_mode=pfx_kv_mode)
                             self._prefill(shared_prefix_ids, pfx_cache)
                             if hasattr(pfx_cache, "snapshot_slot"):
                                 prefix_snap = pfx_cache.snapshot_slot(0)
                             del pfx_cache
                         except Exception:
                             prefix_snap = None
+                            pfx_kv_mode = None
+
+                ratio = int(self.model.config.indexer_compress_ratio)
+                want_pfx_comp = pfx_len // ratio
+                pfx_qsa_snaps = prefix_snap.get("qsa", {}) if isinstance(prefix_snap, dict) else {}
+                pfx_can_share = bool(
+                    prefix_snap is not None
+                    and pfx_kv_mode is not None
+                    and (pfx_len % ratio == 0)
+                    and pfx_qsa_snaps
+                    and all(
+                        qs.kv_mode == pfx_kv_mode
+                        and int(qs.pooled_keys.shape[1]) == want_pfx_comp
+                        for qs in pfx_qsa_snaps.values()
+                    )
+                )
 
                 for v_emb, grid_list in wave_vis:
                     n_vis = int(v_emb.shape[0])
@@ -1076,12 +1094,13 @@ class FastQwen4Engine:
                     next_rotary_pos = len(prompt_ids) + int(rope_delta)
                     cap = len(prompt_ids) + max_tokens + 16
                     use_shared_pfx = (
-                        prefix_snap is not None
+                        pfx_can_share
                         and prompt_ids[:pfx_len] == shared_prefix_ids
-                        and (pfx_len % int(self.model.config.indexer_compress_ratio) == 0)
                     )
                     if use_shared_pfx:
-                        cache = self._make_b1_cache(max(1, cap - pfx_len), mrope=True)
+                        cache = self._make_b1_cache(
+                            max(1, cap - pfx_len), mrope=True, kv_mode=pfx_kv_mode
+                        )
                         cache.attach_shared_prefix(prefix_snap)
                         hidden = qwen4_multimodal_prefill(
                             self.model,
@@ -1092,7 +1111,7 @@ class FastQwen4Engine:
                             chunk_size=self.prefill_chunk_size,
                         )
                     elif prefix_snap is not None and prompt_ids[:pfx_len] == shared_prefix_ids:
-                        cache = self._make_b1_cache(cap, mrope=True)
+                        cache = self._make_b1_cache(cap, mrope=True, kv_mode=pfx_kv_mode)
                         cache.restore_slot(0, prefix_snap, model=self.model)
                         hidden = qwen4_multimodal_prefill(
                             self.model,

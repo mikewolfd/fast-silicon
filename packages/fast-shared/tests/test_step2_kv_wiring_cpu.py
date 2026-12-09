@@ -422,3 +422,158 @@ def test_qsa_append_b1_lazy_hot_ring_seal_and_trim_cpu() -> None:
     assert float(mx.max(mx.abs(v_dq_before[:, -32:].astype(mx.float32) - v_bf_ref[:, -32:].astype(mx.float32))).item()) < 2e-2
     assert float(mx.max(mx.abs(k_dq_before[:, :8].astype(mx.float32) - k_bf_ref[:, :8].astype(mx.float32))).item()) < 2e-2
     assert float(mx.max(mx.abs(v_dq_before[:, :8].astype(mx.float32) - v_bf_ref[:, :8].astype(mx.float32))).item()) < 2e-2
+
+
+@pytest.mark.parametrize("kv_mode", ["bf16", "q8", "q4_quarot"])
+def test_quantized_and_growing_kv_cache_detach_and_bf16_chunked_array_mask_cpu(kv_mode: str) -> None:
+    """Regression test for P1 #4 (detach_shared_prefix) and P2 #9 (BF16 shared-prefix chunked array mask)."""
+    rng = np.random.default_rng(202614)
+    b, h_q, h_kv, d, l_pre, l_suf = 2, 4, 2, 64, 16, 12
+    scale = d**-0.5
+
+    c_pre = GrowingKVCache(step=32, kv_i8=kv_mode)
+    _ = c_pre.attend(
+        mx.array(rng.standard_normal((1, h_q, l_pre, d)).astype(np.float32) * 0.2, dtype=mx.bfloat16),
+        mx.array(rng.standard_normal((1, h_kv, l_pre, d)).astype(np.float32) * 0.2, dtype=mx.bfloat16),
+        mx.array(rng.standard_normal((1, h_kv, l_pre, d)).astype(np.float32) * 0.2, dtype=mx.bfloat16),
+        scale=scale,
+        mask="causal",
+    )
+    c_loc = GrowingKVCache(step=32, kv_i8=kv_mode)
+    c_loc.attach_shared_prefix(c_pre)
+    assert c_loc.shared_prefix_len == l_pre and c_loc.offset == l_pre
+
+    q_suf = mx.array(rng.standard_normal((b, h_q, l_suf, d)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    k_suf = mx.array(rng.standard_normal((b, h_kv, l_suf, d)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    v_suf = mx.array(rng.standard_normal((b, h_kv, l_suf, d)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    # Build explicit 4D causal mask for prefill (s_len=12 > 8) to exercise P2 #9 too
+    q_idx = mx.arange(l_pre, l_pre + l_suf, dtype=mx.int32)[None, None, :, None]
+    k_idx = mx.arange(l_pre + l_suf, dtype=mx.int32)[None, None, None, :]
+    m_arr = mx.broadcast_to(
+        mx.where(k_idx <= q_idx, mx.array(0.0, dtype=mx.bfloat16), mx.array(-1e9, dtype=mx.bfloat16)),
+        (b, 1, l_suf, l_pre + l_suf),
+    )
+    out_sp = c_loc.attend(q_suf, k_suf, v_suf, scale=scale, mask=m_arr)
+    mx.eval(out_sp)
+    assert c_loc.offset == l_pre + l_suf
+
+    # Detach shared prefix -> offset resets to local suffix length (l_suf) and subsequent decode works cleanly!
+    c_loc.detach_shared_prefix()
+    assert c_loc.shared_prefix_len == 0
+    assert c_loc.offset == l_suf
+    if c_loc._qcache is not None:
+        assert c_loc._qcache.shared_prefix_len == 0
+        assert c_loc._qcache.offset == l_suf
+    out_dec = c_loc.attend(
+        mx.array(rng.standard_normal((b, h_q, 1, d)).astype(np.float32) * 0.2, dtype=mx.bfloat16),
+        mx.array(rng.standard_normal((b, h_kv, 1, d)).astype(np.float32) * 0.2, dtype=mx.bfloat16),
+        mx.array(rng.standard_normal((b, h_kv, 1, d)).astype(np.float32) * 0.2, dtype=mx.bfloat16),
+        scale=scale,
+        mask="causal",
+    )
+    mx.eval(out_dec)
+    assert c_loc.offset == l_suf + 1
+    assert bool(mx.all(mx.isfinite(out_dec)).item())
+
+
+def test_qwen4_qsa_shared_prefix_return_int_empty_pooled_guard_and_sink_only_sparse_cpu() -> None:
+    """Regression test for P0 #3 (empty pooled_keys), P1 #5 (attach -> int), and P1 #7 (_sparse n_hot=0 OOB)."""
+    from fast_qwen4.model import Qwen4Cache  # noqa: PLC0415
+    from fast_qwen4.qsa import BatchQSAKVCache, QSAKVCache, QSASnapshot, Qwen4SparseAttention  # noqa: PLC0415
+
+    rng = np.random.default_rng(202615)
+    mx.random.seed(202615)
+    hidden, n_heads, n_kv, head_dim, idx_d = 128, 4, 2, 64, 16
+    layer = Qwen4SparseAttention(
+        hidden_size=hidden,
+        n_heads=n_heads,
+        n_kv_heads=n_kv,
+        head_dim=head_dim,
+        index_heads=2,
+        index_head_dim=idx_d,
+        compress_ratio=4,
+        block_topk=4,
+    )
+    mx.eval(layer.parameters())
+
+    # 1. P1 #5: BatchQSAKVCache.attach_shared_prefix & Qwen4Cache.attach_shared_prefix return int prefix length!
+    pre = QSAKVCache(
+        cap=64, n_kv_heads=n_kv, head_dim=head_dim, index_head_dim=idx_d, compress_ratio=4, kv_mode="q4_quarot"
+    )
+    x_pre = mx.array(rng.standard_normal((1, 24, hidden)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    _ = layer(x_pre, cache=pre)
+    snap = pre.snapshot_slot(0, materialize=True)
+
+    dst = BatchQSAKVCache(
+        b_slots=2, cap=64, n_kv_heads=n_kv, head_dim=head_dim, index_head_dim=idx_d, compress_ratio=4, kv_mode="q4_quarot"
+    )
+    ret_b = dst.attach_shared_prefix(snap)
+    assert isinstance(ret_b, int) and ret_b == 24
+
+    q4_cache = Qwen4Cache(
+        layers=[
+            BatchQSAKVCache(
+                b_slots=2, cap=64, n_kv_heads=n_kv, head_dim=head_dim, index_head_dim=idx_d, compress_ratio=4, kv_mode="q4_quarot"
+            )
+        ],
+        ple_states={},
+    )
+    ret_c = q4_cache.attach_shared_prefix({"qsa": {0: snap}, "gdn": {}, "ple": {}})
+    assert isinstance(ret_c, int) and ret_c == 24
+
+    # 2. P0 #3: attach_shared_prefix rejects compact 32B snapshot with empty pooled_keys `(1, 0, idx_d)`!
+    empty_pool_snap = QSASnapshot(
+        k=snap.k,
+        v=snap.v,
+        index_keys=snap.index_keys,
+        positions=snap.positions,
+        pooled_keys=mx.zeros((1, 0, idx_d), dtype=mx.bfloat16),
+        kv_mode=snap.kv_mode,
+        group_size=snap.group_size,
+        compress_ratio=snap.compress_ratio,
+        k_sink_bf16=snap.k_sink_bf16,
+        v_sink_bf16=snap.v_sink_bf16,
+        k_hot_bf16=snap.k_hot_bf16,
+        v_hot_bf16=snap.v_hot_bf16,
+        hot_start_rel=snap.hot_start_rel,
+    )
+    dst_bad = BatchQSAKVCache(
+        b_slots=2, cap=64, n_kv_heads=n_kv, head_dim=head_dim, index_head_dim=idx_d, compress_ratio=4, kv_mode="q4_quarot"
+    )
+    with pytest.raises(ValueError, match="pooled_keys"):
+        dst_bad.attach_shared_prefix(empty_pool_snap)
+
+    # 3. P1 #7: _sparse with n_hot=0, n_sinks=8 (and l_sys <= n_sinks shared prefix) must not read OOB win_col == n_win!
+    c_sink_only = QSAKVCache(
+        cap=128,
+        n_kv_heads=n_kv,
+        head_dim=head_dim,
+        index_head_dim=idx_d,
+        compress_ratio=4,
+        kv_mode="q4_quarot",
+        bf16_window=True,
+        n_sinks=8,
+        n_hot=0,
+    )
+    x_long = mx.array(rng.standard_normal((1, 48, hidden)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    x_dec = mx.array(rng.standard_normal((1, 1, hidden)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    y_pf = layer(x_long, cache=c_sink_only)
+    y_dec = layer(x_dec, cache=c_sink_only)
+    mx.eval(y_pf, y_dec)
+    assert bool(mx.all(mx.isfinite(y_pf)).item()) and bool(mx.all(mx.isfinite(y_dec)).item())
+
+    # Also test l_sys == 8 (<= n_sinks) shared prefix where sp_override has k_sink_bf16 != None and k_hot_bf16 == None
+    pre_sk = QSAKVCache(
+        cap=32, n_kv_heads=n_kv, head_dim=head_dim, index_head_dim=idx_d, compress_ratio=4, kv_mode="q4_quarot", n_sinks=8, n_hot=0
+    )
+    _ = layer(x_long[:, :8], cache=pre_sk)
+    sp_sk = pre_sk.snapshot_slot(0, materialize=True)
+    assert sp_sk.k_sink_bf16 is not None and sp_sk.k_hot_bf16 is None
+    c_sh_sk = BatchQSAKVCache(
+        b_slots=2, cap=64, n_kv_heads=n_kv, head_dim=head_dim, index_head_dim=idx_d, compress_ratio=4, kv_mode="q4_quarot", n_sinks=8, n_hot=0
+    )
+    assert c_sh_sk.attach_shared_prefix(sp_sk) == 8
+    y_sh = layer(mx.repeat(x_long[:, 8:40], 2, axis=0), cache=c_sh_sk)
+    mx.eval(y_sh)
+    assert bool(mx.all(mx.isfinite(y_sh)).item())
+

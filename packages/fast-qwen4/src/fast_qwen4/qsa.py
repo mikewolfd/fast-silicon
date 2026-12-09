@@ -746,7 +746,7 @@ class BatchQSAKVCache:
         sp = getattr(self, "_shared_prefix", None)
         return 0 if sp is None else int(sp.positions.shape[1])
 
-    def attach_shared_prefix(self, snapshot: QSASnapshot) -> None:
+    def attach_shared_prefix(self, snapshot: QSASnapshot) -> int:
         """Attach a read-only `[1, L_sys, ...]` QSASnapshot shared zero-copy across all `b_slots` (`fs-gadf`, `fs-8pru`)."""
         if not isinstance(snapshot, QSASnapshot):
             raise TypeError("snapshot must be a QSASnapshot")
@@ -758,7 +758,15 @@ class BatchQSAKVCache:
             raise ValueError("Shared prefix snapshot format does not match target BatchQSAKVCache")
         if any(o > p for o, p in zip(self.offsets, self.left_padding)):
             raise ValueError("Cannot attach shared prefix after local suffix tokens were appended")
+        l_sys = int(snapshot.positions.shape[1])
+        pre_comp = l_sys // self.compress_ratio
+        if pre_comp > 0 and int(snapshot.pooled_keys.shape[1]) != pre_comp:
+            raise ValueError(
+                f"Shared prefix snapshot requires materialized BF16 pooled_keys of length {pre_comp}, "
+                f"got {int(snapshot.pooled_keys.shape[1])}"
+            )
         self._shared_prefix = snapshot
+        return int(self.shared_prefix_len)
 
     def detach_shared_prefix(self) -> None:
         """Detach any attached zero-copy shared prefix."""
@@ -2519,7 +2527,11 @@ class Qwen4SparseAttention(nn.Module):
                 else:
                     hot_col = n_sinks_cap + mx.clip(idx - ht_lo_3d, 0, max(n_hot_cap - 1, 0))
                 sink_col = mx.clip(idx - pad_3d, 0, max(n_sinks_cap - 1, 0))
-                win_col = mx.where(is_sink, sink_col, hot_col)
+                win_col = mx.where(
+                    is_sink,
+                    sink_col,
+                    mx.where(is_hot, hot_col, mx.array(0, dtype=mx.int32)),
+                )
 
                 bw = b * width
                 is_bf16_flat = is_bf16.reshape(bw, 1, 1, length)

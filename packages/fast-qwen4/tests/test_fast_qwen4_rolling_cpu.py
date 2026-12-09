@@ -1616,3 +1616,122 @@ def test_bounded_thinking_and_b1_handoff(tmp_path, toy_dir, monkeypatch):  # noq
             assert ho_out.items[idx].token_ids == ref_out.items[idx].token_ids
             assert ho_out.items[idx].text == ref_out.items[idx].text
             assert ho_out.items[idx].finish_reason == ref_out.items[idx].finish_reason
+
+
+def test_qwen4_rolling_eff_prefix_lens_guard_collect_arrays_and_multimodal_kv_auto_cpu(
+    tmp_path, toy_dir
+):  # noqa: F811
+    """Regression tests for P0 #2 (eff_prefix_lens guard), P0 #3 (kv_mode override), and P1 #6 (_collect_cache_arrays)."""
+    from fast_qwen4.rolling import _PREFIX_CHUNK, _SlotState, _collect_cache_arrays  # noqa: PLC0415
+
+    tok = Qwen4Tokenizer(toy_dir)
+    model = _build_toy_model(
+        tmp_path, tok, layer_types=["linear_attention", "full_attention"], seed=91, with_ple=False
+    )
+
+    # 1. P1 #6: _collect_cache_arrays includes all 4 BF16 window arrays on q4_quarot Qwen4Cache
+    from fast_qwen4.model import Qwen4Cache  # noqa: PLC0415
+
+    qsa_layer = BatchQSAKVCache(
+        2, 64, n_kv_heads=2, head_dim=64, index_head_dim=16, compress_ratio=4, kv_mode="q4_quarot"
+    )
+    assert qsa_layer.has_bf16_window
+    q4_cache = Qwen4Cache(layers=[qsa_layer], ple_states={})
+    collected = _collect_cache_arrays(q4_cache)
+    collected_ids = {id(a) for a in collected}
+    for arr in (
+        qsa_layer.k_sink_bf16,
+        qsa_layer.v_sink_bf16,
+        qsa_layer.k_hot_bf16,
+        qsa_layer.v_hot_bf16,
+    ):
+        assert arr is not None and id(arr) in collected_ids
+
+    # 2. P0 #3: _make_b1_cache honors explicit kv_mode override even when engine.kv_mode == "auto"
+    cfg_64 = _toy_cfg(
+        tok.mapped_vocab_size,
+        layer_types=["linear_attention", "full_attention"],
+        ple_layer_ids=[],
+        eos_id=tok.eos_token_id,
+    )
+    cfg_64.head_dim = 64
+    cfg_64.partial_rotary_factor = 0.25
+    model_64 = Qwen4LanguageModel(cfg_64)
+    with FastQwen4Engine(
+        model=model_64, tokenizer=tok, prefill_chunk_size=128, kv_mode="auto"
+    ) as auto_eng:
+        c_forced_q4 = auto_eng._make_b1_cache(64, mrope=True, kv_mode="q4_quarot")
+        assert isinstance(c_forced_q4.layers[1], BatchQSAKVCache)
+        assert c_forced_q4.layers[1].kv_mode == "q4_quarot"
+        c_forced_bf = auto_eng._make_b1_cache(64, mrope=True, kv_mode="bf16")
+        assert isinstance(c_forced_bf.layers[1], BatchQSAKVCache)
+        assert c_forced_bf.layers[1].kv_mode == "bf16"
+
+    # 3. P0 #2: When prompt_ids share 256 tokens and prefix_tree has a snapshot, but prefix_eligible_lens < 256,
+    #    _run_pass MUST NOT attach shared_qsa_snaps (and _prefill_window must fail closed if shared QSA misses tree).
+    prefix_256 = [((i * 7 + 3) % (tok.mapped_vocab_size - 4)) + 2 for i in range(_PREFIX_CHUNK)]
+    doc_a = prefix_256 + [5, 6, 7, 8]
+    doc_b = prefix_256 + [9, 10, 11, 12]
+    with FastQwen4Engine(
+        model=model, tokenizer=tok, prefill_chunk_size=128, kv_mode="bf16"
+    ) as engine:
+        roll = FastQwen4RollingEngine(
+            engine, b_slots=2, prefix_budget_bytes=16 << 20, ple_cache_bytes=0
+        )
+        # Warm prefix tree with 2 sightings so prefix_256 snapshot is published!
+        _ = roll.generate_batch([doc_a], max_tokens=2, loop_abort=False)
+        _ = roll.generate_batch([doc_b], max_tokens=2, loop_abort=False)
+        assert roll.prefix_tree is not None and roll.prefix_tree.snapshot_count == 1
+
+        # Call _run_pass with prefix_eligible_lens=[256, 100] (slot 1 ineligible!) -> must run cleanly without attaching shared_qsa_snaps
+        from collections import defaultdict  # noqa: PLC0415
+
+        stats_inelig: dict = defaultdict(int)
+        stats_inelig["admission_order"] = []
+        items = roll._run_pass(
+            [doc_a, doc_b],
+            [2, 2],
+            phase="answer",
+            per_doc_grammar=None,
+            stop_ids_per_doc=[frozenset(), frozenset()],
+            think_close_id=None,
+            temperature=0.0,
+            top_p=1.0,
+            seed=None,
+            collect_telemetry=False,
+            loop_abort=False,
+            pass_capacity=320,
+            stats=stats_inelig,
+            prefix_eligible_lens=[_PREFIX_CHUNK, 100],
+        )
+        assert len(items) == 2 and all(it is not None for it in items)
+        assert stats_inelig["prefix_hits"] == 1  # only doc_a hit; doc_b ran cold without corrupting shared prefix
+
+        # Fail-closed guard in _prefill_window: if a cache has shared_prefix_len == _PREFIX_CHUNK and a slot misses, raise RuntimeError!
+        pre_match = roll.prefix_tree.match(doc_a, limit=_PREFIX_CHUNK, needs_snapshot=True)
+        assert pre_match.chunks and isinstance(pre_match.chunks[0], dict)
+        sh_cache = model.make_rolling_cache(64, 2, kv_mode="bf16")
+        assert sh_cache.layers[1].attach_shared_prefix(pre_match.chunks[0][1]) == _PREFIX_CHUNK
+        bad_slot = _SlotState(
+            slot_id=0,
+            doc_index=0,
+            phase="answer",
+            next_position=0,
+            remaining_tokens=2,
+            stop_ids=frozenset(),
+            think_close_id=None,
+            helper=None,
+            matcher=None,
+            rng=np.random.default_rng(0),
+        )
+        with pytest.raises(RuntimeError, match="missed prefix tree"):
+            roll._prefill_window(
+                [bad_slot],
+                {0: doc_b},
+                {0: 100},
+                {0: []},
+                {0: None},
+                sh_cache,
+                stats_inelig,
+            )
+

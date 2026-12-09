@@ -1111,3 +1111,89 @@ def test_q4_quarot_windowed_scatter_and_rewind_preserves_visual_sinks_cpu() -> N
         mx.set_default_device(prev_dev)
 
 
+def test_q4_quarot_equal_len_speculative_step_then_diverged_step_and_ragged_rewind_cpu() -> None:
+    """Regression test for P0 #1 & P2 #10: equal-slot_kv_len speculative step + ragged rewind_to + shared-prefix guard."""
+    from fast_qwen3.multimodal_rolling import (  # noqa: PLC0415
+        build_ragged_attn_mask,
+        scatter_kv_and_rewind,
+        scatter_single_item_cache_into_slot,
+    )
+    from fast_shared.kv_quant import QuantizedKVCache  # noqa: PLC0415
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        rng = np.random.default_rng(202613)
+        b_slots, h_q, h_kv, d = 2, 4, 2, 64
+        scale = d**-0.5
+        ac = GrowingKVCache(step=64, kv_i8="q4_quarot", kv_bf16_window=True)
+        assert ac._qcache is not None
+
+        # Admit 2 equal-length items (44 tokens each) so all(sl == kv_prev) is True!
+        slot_kv_len = [0, 0]
+        for r in range(b_slots):
+            ic = GrowingKVCache(step=64, kv_i8="q4_quarot", kv_bf16_window=True)
+            ic.update_and_fetch(
+                mx.array(rng.standard_normal((1, h_kv, 44, d)).astype(np.float32), dtype=mx.bfloat16),
+                mx.array(rng.standard_normal((1, h_kv, 44, d)).astype(np.float32), dtype=mx.bfloat16),
+            )
+            scatter_single_item_cache_into_slot(
+                [ac], [ic], slot_r=r, b_slots=b_slots, slot_kv_len=slot_kv_len, new_len=44, kv_step=64
+            )
+        assert slot_kv_len == [44, 44]
+
+        # Step 1: equal slot_kv_len, has_invalid=True (e.g. slot 0 has 3 draft tokens, slot 1 has 1 valid + 2 pad)
+        kv_prev = max(slot_kv_len)
+        l_q = 3
+        d_mask = build_ragged_attn_mask(slot_kv_len, kv_prev, l_q, force_array_mask=True)
+        assert isinstance(d_mask, mx.array)
+        q1 = mx.array(rng.standard_normal((b_slots, h_q, l_q, d)).astype(np.float32), dtype=mx.bfloat16)
+        k1 = mx.array(rng.standard_normal((b_slots, h_kv, l_q, d)).astype(np.float32), dtype=mx.bfloat16)
+        v1 = mx.array(rng.standard_normal((b_slots, h_kv, l_q, d)).astype(np.float32), dtype=mx.bfloat16)
+        out1 = ac.attend(q1, k1, v1, scale=scale, mask=d_mask, valid_lengths=mx.array([3, 1], dtype=mx.int32))
+        mx.eval(out1)
+        assert ac._qcache.row_ends is None
+        slot_kv_len = scatter_kv_and_rewind([ac], slot_kv_len, [3, 1], kv_prev, l_q, b_slots)
+        assert slot_kv_len == [47, 45]
+        assert ac.offset == 47 and ac._qcache.row_ends is None
+
+        # Step 2: diverged slot_kv_len ([47, 45]) speculative step -> must work cleanly with zero crash
+        kv_prev2 = max(slot_kv_len)
+        d_mask2 = build_ragged_attn_mask(slot_kv_len, kv_prev2, l_q, force_array_mask=True)
+        q2 = mx.array(rng.standard_normal((b_slots, h_q, l_q, d)).astype(np.float32), dtype=mx.bfloat16)
+        k2 = mx.array(rng.standard_normal((b_slots, h_kv, l_q, d)).astype(np.float32), dtype=mx.bfloat16)
+        v2 = mx.array(rng.standard_normal((b_slots, h_kv, l_q, d)).astype(np.float32), dtype=mx.bfloat16)
+        out2 = ac.attend(q2, k2, v2, scale=scale, mask=d_mask2, valid_lengths=mx.array([2, 3], dtype=mx.int32))
+        mx.eval(out2)
+        slot_kv_len = scatter_kv_and_rewind([ac], slot_kv_len, [2, 3], kv_prev2, l_q, b_slots)
+        assert slot_kv_len == [49, 48] and ac.offset == 49
+
+        # Verify QuantizedKVCache.rewind_to cleans/updates ragged row_ends & row_hot_lens cleanly
+        qc_rag = QuantizedKVCache(step=64, bits=4, use_quarot=True, n_sinks=8, n_hot=32, page_size=32)
+        k_rag = mx.array(rng.standard_normal((2, h_kv, 20, d)).astype(np.float32), dtype=mx.bfloat16)
+        v_rag = mx.array(rng.standard_normal((2, h_kv, 20, d)).astype(np.float32), dtype=mx.bfloat16)
+        qc_rag.write_ragged(k_rag, v_rag, [20, 12], page_align_hot=True)
+        assert qc_rag.row_ends == [20, 12] and qc_rag.row_hot_lens == [12, 4]
+        # scatter_decode_and_rewind must fail closed on ragged cache
+        with pytest.raises(ValueError, match="rectangular"):
+            qc_rag.scatter_decode_and_rewind([20, 12], [1, 1], 20, 1, 2)
+        qc_rag.rewind_to(16)
+        assert qc_rag.offset == 16 and qc_rag.row_ends == [16, 12] and qc_rag.row_hot_lens == [8, 4]
+        qc_rag.rewind_to(12)
+        assert qc_rag.offset == 12 and qc_rag.row_ends is None and qc_rag.row_hot_lens is None
+
+        # Verify scatter_decode_and_rewind fails closed with attached shared prefix
+        qc_pre = QuantizedKVCache(step=32, bits=4, use_quarot=True, n_sinks=8, n_hot=32, page_size=32)
+        qc_pre.write(
+            mx.array(rng.standard_normal((1, h_kv, 16, d)).astype(np.float32), dtype=mx.bfloat16),
+            mx.array(rng.standard_normal((1, h_kv, 16, d)).astype(np.float32), dtype=mx.bfloat16),
+        )
+        qc_sh = QuantizedKVCache(step=32, bits=4, use_quarot=True, n_sinks=8, n_hot=32, page_size=32)
+        qc_sh.attach_shared_prefix(qc_pre)
+        with pytest.raises(ValueError, match="shared prefix"):
+            qc_sh.scatter_decode_and_rewind([16], [1], 16, 1, 1)
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+

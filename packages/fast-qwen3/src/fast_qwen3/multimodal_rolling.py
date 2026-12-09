@@ -210,9 +210,11 @@ def build_ragged_attn_mask(
     slot_kv_len: list[int],
     kv_prev: int,
     l_q: int,
+    *,
+    force_array_mask: bool = False,
 ) -> str | mx.array:
     """Build exact BF16 additive mask allowing `[0, slot_kv_len[r])` and causal `[kv_prev, kv_prev + l_q)`."""
-    if all(sl == kv_prev for sl in slot_kv_len):
+    if all(sl == kv_prev for sl in slot_kv_len) and not force_array_mask:
         return "causal"
     k_pos = mx.arange(kv_prev + l_q, dtype=mx.int32)[None, None, None, :]
     slot_end_arr = mx.array(slot_kv_len, dtype=mx.int32)[:, None, None, None]
@@ -781,7 +783,9 @@ def rolling_multimodal_generate(
                 + np.arange(l_q, dtype=np.int32)[None, :]
             )
             r_trig_s = lm.precompute_rope_trig(mx.array(p_mat, dtype=mx.int32))
-            d_mask_s = build_ragged_attn_mask(slot_kv_len, kv_prev, l_q)
+            d_mask_s = build_ragged_attn_mask(
+                slot_kv_len, kv_prev, l_q, force_array_mask=has_invalid
+            )
             v_scale_s = (
                 mx.array([[[v] for v in vm] for vm in valid_masks], dtype=mx.bfloat16)
                 if has_invalid
