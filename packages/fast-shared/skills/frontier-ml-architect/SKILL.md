@@ -161,7 +161,7 @@ the linked reference file before designing or critiquing within that domain:
 
 | Priority | Domain & Core Invariant | Key Verified Breakthroughs (Through Late 2026) | Deep-Dive Reference |
 | --- | --- | --- | --- |
-| **1 (Highest)** | **Assumption Inversions & Hype Filter** | 8 cross-pollinated white-space opportunities (Entropy-Gated Latent Depth, Tri-Axis Sparsity + Isolated Quantization, IPT-Gated Sleep-Time Consolidation, SIGReg Continuous Thought, QAT-RLVR) + 57 refuted dead ends. | [references/assumption-inversions-and-dead-ends.md](references/assumption-inversions-and-dead-ends.md) |
+| **1 (Highest)** | **Assumption Inversions & Hype Filter** | 8 cross-pollinated white-space opportunities (Entropy-Gated Latent Depth, Tri-Axis Sparsity + Isolated Quantization, IPT-Gated Sleep-Time Consolidation, SIGReg Continuous Thought, QAT-RLVR) + 58 refuted dead ends. | [references/assumption-inversions-and-dead-ends.md](references/assumption-inversions-and-dead-ends.md) |
 | **1B** | **Greybeard Canon, Adjacent Algebra & Open Conjectures** | 10-step physics-wall ideation, kill-flip & post-win novelty-harvest loop, 1940s–1990s coding/DSP transfer matrix (`Conway-Sloane E8` & 32D `L5`, `XOR-Trellis`/`CurveTQ`, `DropKS`, `GW 1-bit`, `4D-PQ`/`E8Q`, `Water-Filling`, noiseless FHE algebra), open math conjectures (`OMv`, Gersho/`16D`-`64D` lattices, sign-rank, functional rate-distortion, parallel sampling), and the **Tapped-Out Ceilings → Next Math Opportunity** ledger. | [references/greybeard-canon-and-open-conjectures.md](references/greybeard-canon-and-open-conjectures.md) |
 | **1C** | **Repo-Local Math & Architecture Docs (When Present)** | Complete theorem-to-code executive ledger (`research/MATH_SYNTHESIS.md`) plus full step-by-step equation-by-equation production architecture breakdown (`research/ARCHITECTURE_MATH.md`) with verified `file:line` seams, resolved vs. open conjectures, `B > 8` batching traps, and hardware-verified `PROMOTE`/`KILL` receipts. Read first whenever present alongside `research/README.md`. | `research/MATH_SYNTHESIS.md` & `research/ARCHITECTURE_MATH.md` *(repo-relative, when present)* |
 | **2** | **Architecture, Sequence Mixing & Residual Topology** | `MLA`, `NSA`, `MoBA`, `DSA` Lightning Indexer, `FlashAttention-4`, `Gated DeltaNet`, `DeltaProduct`, `RWKV-7`, `Kimi Linear` (`KDA+MLA`), `Mamba-3` MIMO, `TTT`/`Titans`/`MIRAS`/`ATLAS`, `Aux-Loss-Free MoE`, `Engram` $O(1)$ conditional memory, `Huginn`/`MoR`/`Ouro`/`LoopRPT`, `mHC` (Birkhoff polytope), `AttnRes`, `BLT`/`H-Net`, `Spike/Sparse/Sink`. | [references/architecture-and-sequence-mixing.md](references/architecture-and-sequence-mixing.md) |
@@ -197,7 +197,7 @@ the linked reference file before designing or critiquing within that domain:
    ([2401.07453](https://arxiv.org/abs/2401.07453)).
 
 See [references/assumption-inversions-and-dead-ends.md](references/assumption-inversions-and-dead-ends.md)
-for all 8 ranked opportunities, exact 1-hour ablation designs, and 57 refuted
+for all 8 ranked opportunities, exact 1-hour ablation designs, and 58 refuted
 dead ends (and consult `research/MATH_SYNTHESIS.md` and
 `research/ARCHITECTURE_MATH.md` whenever present in the active repository for
 the live theorem-to-code ledger and equation-by-equation architecture anatomy).
