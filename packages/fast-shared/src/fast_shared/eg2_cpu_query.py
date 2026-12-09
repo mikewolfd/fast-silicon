@@ -12,7 +12,11 @@ Backends (selectable via ``backend=...`` or ``FAST_SILICON_EG2_CPU_BACKEND``):
   - ``avx2``: non-VNNI Haswell/Zen3 register-blocked ``6x16`` tiled Q8_0 -> FP32 FMA GEMM
     (15/16 YMM regs, zero spills in the 32-step K inner loop, single weight stream).
   - ``neon``: ARMv8.2+ DotProd ``vdotq_laneq_s32`` (SDOT) register-blocked ``4x8`` tiled
-    Q8_0 x 15-bit dual-limb INT8 GEMM (single weight stream, lossless parity).
+    Q8_0 x 15-bit dual-limb INT8 GEMM (single weight stream, lossless parity); on macOS
+    Apple Silicon, automatically promotes eligible packed batches (``M >= 512`` or
+    ``B < eff_threads && M >= 128``, controllable via ``FAST_EMBED_EG2_AMX=auto|on|off``)
+    to lossless Apple Accelerate AMX ``cblas_sgemm`` with in-place on-the-fly tile dequant
+    (``<= 8 MiB`` reusable scratch, zero weight duplication) and GCD ``dispatch_apply_f``.
   - ``portable_cpp``: architecture-independent multi-core C++17 register-blocked tiled Q8_0 GEMM.
   - ``unblocked_q8``: baseline control — un-tiled ``M=1`` per-token row-major Q8_0 ``vec_dot``
     streaming weights per token with the same persistent worker pool and SIMD ``vec_dot``.
@@ -30,6 +34,7 @@ from pathlib import Path
 import platform
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 from typing import Any, Literal, Mapping, Sequence
@@ -53,6 +58,7 @@ EG2_RMS_NORM_EPS: float = 1e-6
 EG2_FULL_LAYERS_24: frozenset[int] = frozenset({5, 11, 17, 23})
 
 EG2_BACKEND_ENV: str = "FAST_SILICON_EG2_CPU_BACKEND"
+EG2_AMX_ENV: str = "FAST_EMBED_EG2_AMX"
 Eg2BackendMode = Literal[
     "auto",
     "unblocked_q8",
@@ -356,6 +362,45 @@ static inline float gelu_tanh_scalar(float x) {
     if (inner <= -9.0f) return 0.0f;
     return x / (1.0f + fast_expf_tier(-2.0f * inner));
 }
+
+#if EG2_ARCH_ARM64 && EG2_ENABLE_NEON
+static inline float32x4_t neon_fast_expf(float32x4_t x) {
+    const float32x4_t lo = vdupq_n_f32(-87.0f);
+    const float32x4_t hi = vdupq_n_f32(88.0f);
+    const uint32x4_t underflow = vcltq_f32(x, lo);
+    x = vminq_f32(vmaxq_f32(x, lo), hi);
+    const float32x4_t inv_ln2 = vdupq_n_f32(1.4426950408889634f);
+    const float32x4_t ln2_hi  = vdupq_n_f32(0.693145751953125f);
+    const float32x4_t ln2_lo  = vdupq_n_f32(1.4286067653301870e-6f);
+    const float32x4_t kf = vrndmq_f32(vaddq_f32(vmulq_f32(x, inv_ln2), vdupq_n_f32(0.5f)));
+    const int32x4_t k = vcvtq_s32_f32(kf);
+    const float32x4_t r = vfmsq_f32(vfmsq_f32(x, kf, ln2_hi), kf, ln2_lo);
+    const float32x4_t r2 = vmulq_f32(r, r);
+    float32x4_t p = vfmaq_f32(vdupq_n_f32(0.041666668f), r, vdupq_n_f32(0.008333334f));
+    p = vfmaq_f32(vdupq_n_f32(0.16666667f), r, p);
+    p = vfmaq_f32(vdupq_n_f32(0.5f), r, p);
+    p = vfmaq_f32(vaddq_f32(vdupq_n_f32(1.0f), r), r2, p);
+    const int32x4_t bits = vshlq_n_s32(vaddq_s32(k, vdupq_n_s32(127)), 23);
+    const float32x4_t res = vmulq_f32(p, vreinterpretq_f32_s32(bits));
+    return vbslq_f32(underflow, vdupq_n_f32(0.0f), res);
+}
+
+static inline float32x4_t neon_gelu_tanh(float32x4_t x) {
+    const float32x4_t x2 = vmulq_f32(x, x);
+    const float32x4_t inner = vmulq_f32(
+        vdupq_n_f32(0.7978845608028654f),
+        vfmaq_f32(x, vmulq_f32(x2, x), vdupq_n_f32(0.044715f))
+    );
+    const float32x4_t c9 = vdupq_n_f32(9.0f);
+    const float32x4_t cn9 = vdupq_n_f32(-9.0f);
+    const float32x4_t clamped = vminq_f32(vmaxq_f32(inner, cn9), c9);
+    const float32x4_t e = neon_fast_expf(vmulq_f32(vdupq_n_f32(-2.0f), clamped));
+    float32x4_t res = vdivq_f32(x, vaddq_f32(vdupq_n_f32(1.0f), e));
+    res = vbslq_f32(vcgeq_f32(inner, c9), x, res);
+    res = vbslq_f32(vcleq_f32(inner, cn9), vdupq_n_f32(0.0f), res);
+    return res;
+}
+#endif
 
 // Quantize a single 32-element weight block to Q8_0 (int8 [-127, 127] + float scale + int16 sum).
 static inline void quantize_block_q8(const float* src, int8_t* dst_q, float* out_scale, int16_t* out_sum) {
@@ -1461,11 +1506,30 @@ void EG2_TSYM(sdpa_head)(
             if (sc > max_s) max_s = sc;
         }
         float sum_p = 0.0f;
+#if EG2_ARCH_ARM64 && EG2_ENABLE_NEON
+        {
+            const float32x4_t vmax = vdupq_n_f32(max_s);
+            float32x4_t vsum = vdupq_n_f32(0.0f);
+            int j = j_lo;
+            for (; j + 4 <= j_hi; j += 4) {
+                const float32x4_t e = neon_fast_expf(vsubq_f32(vld1q_f32(scores_buf + j), vmax));
+                vst1q_f32(scores_buf + j, e);
+                vsum = vaddq_f32(vsum, e);
+            }
+            sum_p = vaddvq_f32(vsum);
+            for (; j < j_hi; ++j) {
+                const float e = fast_expf_tier(scores_buf[j] - max_s);
+                scores_buf[j] = e;
+                sum_p += e;
+            }
+        }
+#else
         for (int j = j_lo; j < j_hi; ++j) {
             const float e = fast_expf_tier(scores_buf[j] - max_s);
             scores_buf[j] = e;
             sum_p += e;
         }
+#endif
         const float inv_sum = (sum_p > 0.0f) ? (1.0f / sum_p) : 0.0f;
         float* dst = att_out_base + static_cast<size_t>(i) * out_stride + col_offset;
         std::memset(dst, 0, static_cast<size_t>(hd) * sizeof(float));
@@ -1484,9 +1548,25 @@ void EG2_TSYM(geglu_rows)(
         const float* g_row = gu + static_cast<size_t>(s) * two_i;
         const float* u_row = g_row + inter_size;
         float* a_row = act + static_cast<size_t>(s) * inter_size;
+#if EG2_ARCH_ARM64 && EG2_ENABLE_NEON
+        int j = 0;
+        for (; j + 8 <= inter_size; j += 8) {
+            const float32x4_t g0 = neon_gelu_tanh(vld1q_f32(g_row + j));
+            const float32x4_t g1 = neon_gelu_tanh(vld1q_f32(g_row + j + 4));
+            vst1q_f32(a_row + j, vmulq_f32(g0, vld1q_f32(u_row + j)));
+            vst1q_f32(a_row + j + 4, vmulq_f32(g1, vld1q_f32(u_row + j + 4)));
+        }
+        for (; j + 4 <= inter_size; j += 4) {
+            vst1q_f32(a_row + j, vmulq_f32(neon_gelu_tanh(vld1q_f32(g_row + j)), vld1q_f32(u_row + j)));
+        }
+        for (; j < inter_size; ++j) {
+            a_row[j] = gelu_tanh_scalar(g_row[j]) * u_row[j];
+        }
+#else
         for (int j = 0; j < inter_size; ++j) {
             a_row[j] = gelu_tanh_scalar(g_row[j]) * u_row[j];
         }
+#endif
     }
 }
 
@@ -1498,9 +1578,25 @@ void EG2_TSYM(ple_gate_rows)(
         const float* g_row = pg + off;
         const float* p_row = pl + off;
         float* o_row = pm + off;
+#if EG2_ARCH_ARM64 && EG2_ENABLE_NEON
+        int j = 0;
+        for (; j + 8 <= hidden_size; j += 8) {
+            const float32x4_t g0 = neon_gelu_tanh(vld1q_f32(g_row + j));
+            const float32x4_t g1 = neon_gelu_tanh(vld1q_f32(g_row + j + 4));
+            vst1q_f32(o_row + j, vmulq_f32(g0, vld1q_f32(p_row + j)));
+            vst1q_f32(o_row + j + 4, vmulq_f32(g1, vld1q_f32(p_row + j + 4)));
+        }
+        for (; j + 4 <= hidden_size; j += 4) {
+            vst1q_f32(o_row + j, vmulq_f32(neon_gelu_tanh(vld1q_f32(g_row + j)), vld1q_f32(p_row + j)));
+        }
+        for (; j < hidden_size; ++j) {
+            o_row[j] = gelu_tanh_scalar(g_row[j]) * p_row[j];
+        }
+#else
         for (int j = 0; j < hidden_size; ++j) {
             o_row[j] = gelu_tanh_scalar(g_row[j]) * p_row[j];
         }
+#endif
     }
 }
 
@@ -1535,6 +1631,21 @@ _EG2_ENGINE_CPP_SOURCE = r"""
 #endif
 #if defined(__x86_64__) || defined(_M_X64)
 #include <cpuid.h>
+#endif
+
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(EG2_HAS_NEON_TIER) && EG2_HAS_NEON_TIER
+#include <arm_neon.h>
+#define EG2_ENGINE_NEON 1
+#else
+#define EG2_ENGINE_NEON 0
+#endif
+
+#if defined(__APPLE__) && EG2_ENGINE_NEON && (!defined(EG2_DISABLE_ACCELERATE) || !EG2_DISABLE_ACCELERATE)
+#include <Accelerate/Accelerate.h>
+#include <dispatch/dispatch.h>
+#define EG2_USE_ACCELERATE_AMX 1
+#else
+#define EG2_USE_ACCELERATE_AMX 0
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -2145,10 +2256,13 @@ struct Eg2Workspace {
     int cap_s = 0;
     AlignedBuf<float> h, xn, pl_raw, pl_layers;
     AlignedBuf<float> qkv, q_bhld, k_bhld, v_bhld, att_out, ao, h1, m_in, gu, act, dn, h2, pg, pm, pp;
-    AlignedBuf<float> sdpa_scores; // [num_q_heads, S]
+    AlignedBuf<float> sdpa_scores; // [max(num_q_heads, sdpa_tasks), padded_S]
     AlignedBuf<int8_t> x_q_hi, x_q_lo;
     AlignedBuf<float> x_q_scales;
-    std::vector<float> pooled, proj;
+#if EG2_USE_ACCELERATE_AMX
+    AlignedBuf<float> acc_dequant_f32;
+#endif
+    AlignedBuf<float> pooled, proj;
 
     void ensure(int S, int L, int H, int I, int n_q, int max_qkv, int max_hd, int max_kv, int max_k, int E) {
         if (S <= cap_s) return;
@@ -2188,11 +2302,56 @@ struct Eg2Workspace {
              + gu.bytes() + act.bytes() + dn.bytes() + h2.bytes()
              + pg.bytes() + pm.bytes() + pp.bytes() + sdpa_scores.bytes()
              + x_q_hi.bytes() + x_q_lo.bytes() + x_q_scales.bytes()
-             + static_cast<uint64_t>(pooled.capacity() + proj.capacity()) * sizeof(float);
+#if EG2_USE_ACCELERATE_AMX
+             + acc_dequant_f32.bytes()
+#endif
+             + pooled.bytes() + proj.bytes();
     }
 };
 
+struct Eg2Model;
+
+struct WsLease {
+    Eg2Model* model = nullptr;
+    Eg2Workspace* ws = nullptr;
+    uint64_t reserved_bytes = 0;
+    bool allow_retain = true;
+
+    WsLease() = default;
+    WsLease(Eg2Model* m, Eg2Workspace* w, uint64_t res, bool retain)
+        : model(m), ws(w), reserved_bytes(res), allow_retain(retain) {}
+    WsLease(WsLease&& o) noexcept
+        : model(o.model), ws(o.ws), reserved_bytes(o.reserved_bytes), allow_retain(o.allow_retain) {
+        o.model = nullptr;
+        o.ws = nullptr;
+        o.reserved_bytes = 0;
+    }
+    WsLease& operator=(WsLease&& o) noexcept {
+        if (this != &o) {
+            release();
+            model = o.model;
+            ws = o.ws;
+            reserved_bytes = o.reserved_bytes;
+            allow_retain = o.allow_retain;
+            o.model = nullptr;
+            o.ws = nullptr;
+            o.reserved_bytes = 0;
+        }
+        return *this;
+    }
+    ~WsLease() { release(); }
+    void release();
+    WsLease(const WsLease&) = delete;
+    WsLease& operator=(const WsLease&) = delete;
+};
+
 struct Eg2Model {
+    static constexpr uint64_t kMaxRetainedWsBytes = 256ULL * 1024ULL * 1024ULL;
+#if EG2_USE_ACCELERATE_AMX
+    static constexpr size_t kAccMaxBufFloats = 2ULL * 1024ULL * 1024ULL; // 8.00 MiB (8.39 MB <= 12 MB)
+    static constexpr uint64_t kAccTargetSingleWsBytes = 200ULL * 1024ULL * 1024ULL;
+#endif
+
     int L = 0;
     int H = 0;
     int I = 0;
@@ -2201,6 +2360,7 @@ struct Eg2Model {
     float eps = 1e-6f;
     Eg2TierVTable vt{};
     bool unblocked = false;
+    bool is_neon_packed = false;
     const char* backend_name = "portable_cpp";
 
     Q8Linear ple_proj;
@@ -2215,16 +2375,22 @@ struct Eg2Model {
     int max_hd = 0;
     int max_kv = 0;
     int max_k = 0;
+    size_t acc_dequant_floats = 0;
     uint64_t ws_bytes_per_tok = 0;
     int max_retained_ws_s = 256;
     int max_cached_ws = 16;
 
     mutable std::mutex ws_mu;
+    std::condition_variable ws_cv;
     std::vector<Eg2Workspace*> free_ws;
+    uint64_t active_ws_bytes = 0;
+    uint64_t cached_ws_bytes_sum = 0;
+    uint64_t peak_ws_bytes = 0;
 
     ~Eg2Model() {
         for (Eg2Workspace* ws : free_ws) delete ws;
         free_ws.clear();
+        cached_ws_bytes_sum = 0;
     }
 
     bool layers_loaded() const {
@@ -2242,69 +2408,224 @@ struct Eg2Model {
         }
     }
 
-    static constexpr uint64_t kMaxRetainedWsBytes = 256ULL * 1024ULL * 1024ULL;
+    uint64_t est_ws_bytes(int cap_s, bool for_acc, int eff_threads) const {
+        const uint64_t s = static_cast<uint64_t>(cap_s > 0 ? cap_s : 1);
+        const int nt = (eff_threads > 0) ? eff_threads : 1;
+        uint64_t sdpa_extra = 0ULL;
+        if (for_acc) {
+            const uint64_t sdpa_rows = static_cast<uint64_t>((nt > num_q_heads) ? nt : num_q_heads);
+            const uint64_t sdpa_stride = (s + 15ULL) & ~15ULL;
+            const uint64_t base_sdpa = static_cast<uint64_t>(num_q_heads) * s;
+            const uint64_t need_sdpa = sdpa_rows * sdpa_stride;
+            if (need_sdpa > base_sdpa) sdpa_extra = (need_sdpa - base_sdpa) * sizeof(float);
+        }
+        const uint64_t pool_rows = for_acc ? static_cast<uint64_t>(nt) : 1ULL;
+        const uint64_t fixed = pool_rows * static_cast<uint64_t>(H + E) * sizeof(float);
+        const uint64_t acc_buf = for_acc ? (static_cast<uint64_t>(acc_dequant_floats) * sizeof(float)) : 0ULL;
+        return ws_bytes_per_tok * s + sdpa_extra + fixed + acc_buf;
+    }
 
-    Eg2Workspace* acquire_ws(int want_s) {
-        // Giant one-off requests (S > 512) are never retained on release; bypass the warm cache
-        // so they never cannibalize and destroy cached workspaces.
-        if (want_s > 512) return new Eg2Workspace();
-        std::lock_guard<std::mutex> lk(ws_mu);
-        if (!free_ws.empty()) {
-            size_t best_fit = free_ws.size();
-            size_t largest = 0;
-            for (size_t i = 0; i < free_ws.size(); ++i) {
-                const int cs = free_ws[i]->cap_s;
-                if (cs >= want_s) {
-                    if (best_fit == free_ws.size() || cs < free_ws[best_fit]->cap_s) {
+    // Caller must hold ws_mu; evicted workspaces are pushed to to_delete and freed outside the lock.
+    void evict_idle_locked(std::vector<Eg2Workspace*>& to_delete) {
+        while (!free_ws.empty() && active_ws_bytes + cached_ws_bytes_sum > kMaxRetainedWsBytes) {
+            size_t victim = 0;
+            uint64_t v_bytes = free_ws[0]->bytes();
+            for (size_t i = 1; i < free_ws.size(); ++i) {
+                const uint64_t b = free_ws[i]->bytes();
+                if (b > v_bytes) {
+                    v_bytes = b;
+                    victim = i;
+                }
+            }
+            Eg2Workspace* d = free_ws[victim];
+            free_ws[victim] = free_ws.back();
+            free_ws.pop_back();
+            cached_ws_bytes_sum = (cached_ws_bytes_sum > v_bytes) ? (cached_ws_bytes_sum - v_bytes) : 0ULL;
+            to_delete.push_back(d);
+        }
+    }
+
+    // Caller must hold ws_mu. Pops the best reusable workspace from free_ws that fits the budget.
+    Eg2Workspace* pop_free_ws_locked(int want_s, bool for_acc, uint64_t need_bytes, uint64_t* out_picked_bytes) {
+        *out_picked_bytes = 0ULL;
+        if (free_ws.empty()) return nullptr;
+        size_t best_fit = free_ws.size();
+        size_t largest = free_ws.size();
+        for (size_t i = 0; i < free_ws.size(); ++i) {
+            const Eg2Workspace* cur = free_ws[i];
+            const uint64_t cb = cur->bytes();
+            const uint64_t req_res = (cb > need_bytes) ? cb : need_bytes;
+            if (active_ws_bytes > 0ULL && active_ws_bytes + req_res > kMaxRetainedWsBytes) {
+                continue;
+            }
+            const int cs = cur->cap_s;
+#if EG2_USE_ACCELERATE_AMX
+            const bool cur_has_acc = (cur->acc_dequant_f32.count > 0);
+#else
+            const bool cur_has_acc = false;
+#endif
+            if (cs >= want_s) {
+                if (best_fit == free_ws.size()) {
+                    best_fit = i;
+                } else {
+                    const Eg2Workspace* bf = free_ws[best_fit];
+#if EG2_USE_ACCELERATE_AMX
+                    const bool bf_has_acc = (bf->acc_dequant_f32.count > 0);
+#else
+                    const bool bf_has_acc = false;
+#endif
+                    const bool cur_pref = (for_acc ? cur_has_acc : !cur_has_acc);
+                    const bool bf_pref = (for_acc ? bf_has_acc : !bf_has_acc);
+                    if ((cur_pref && !bf_pref) || (cur_pref == bf_pref && cs < bf->cap_s)) {
                         best_fit = i;
                     }
                 }
-                if (cs > free_ws[largest]->cap_s) {
-                    largest = i;
-                }
             }
-            const size_t pick = (best_fit < free_ws.size()) ? best_fit : largest;
-            Eg2Workspace* ws = free_ws[pick];
-            free_ws[pick] = free_ws.back();
-            free_ws.pop_back();
-            return ws;
+            if (largest == free_ws.size() || cs > free_ws[largest]->cap_s) {
+                largest = i;
+            }
         }
-        return new Eg2Workspace();
+        const size_t pick = (best_fit < free_ws.size()) ? best_fit : largest;
+        if (pick >= free_ws.size()) return nullptr;
+        Eg2Workspace* ws = free_ws[pick];
+        const uint64_t b = ws->bytes();
+        free_ws[pick] = free_ws.back();
+        free_ws.pop_back();
+        cached_ws_bytes_sum = (cached_ws_bytes_sum > b) ? (cached_ws_bytes_sum - b) : 0ULL;
+        *out_picked_bytes = b;
+        return ws;
     }
 
-    void release_ws(Eg2Workspace* ws) {
-        if (!ws) return;
-        bool should_delete = false;
-        if (ws->cap_s > 512) {
-            should_delete = true;
-        } else {
-            std::lock_guard<std::mutex> lk(ws_mu);
-            if (static_cast<int>(free_ws.size()) >= max_cached_ws) {
-                should_delete = true;
-            } else {
-                uint64_t cached_bytes = 0;
-                bool has_med_large = false;
-                for (const Eg2Workspace* cur : free_ws) {
-                    cached_bytes += cur->bytes();
-                    if (cur->cap_s > max_retained_ws_s) has_med_large = true;
+    WsLease acquire_ws_lease(int want_s, bool for_acc, bool allow_retain, int eff_threads) {
+        const uint64_t need_bytes = est_ws_bytes(want_s, for_acc, eff_threads);
+        std::vector<Eg2Workspace*> to_delete;
+        Eg2Workspace* ws = nullptr;
+        uint64_t reserved = need_bytes;
+        {
+            std::unique_lock<std::mutex> lk(ws_mu);
+            if (!g_eg2_in_parallel) {
+                ws_cv.wait(lk, [&]() {
+                    return active_ws_bytes == 0ULL || active_ws_bytes + need_bytes <= kMaxRetainedWsBytes;
+                });
+            }
+            if (allow_retain) {
+                uint64_t picked_bytes = 0ULL;
+                ws = pop_free_ws_locked(want_s, for_acc, need_bytes, &picked_bytes);
+                if (ws && picked_bytes > reserved) reserved = picked_bytes;
+            }
+            if (!ws) ws = new Eg2Workspace();
+            active_ws_bytes += reserved;
+            evict_idle_locked(to_delete);
+            const uint64_t tot = active_ws_bytes + cached_ws_bytes_sum;
+            if (tot > peak_ws_bytes) peak_ws_bytes = tot;
+        }
+        for (Eg2Workspace* d : to_delete) delete d;
+        return WsLease(this, ws, reserved, allow_retain);
+    }
+
+    // Pre-acquire up to want_nt workspaces for SeqPar Phase 2 under the strict <= 256 MiB cap.
+    void acquire_seqpar_leases(int want_nt, int s_head, std::vector<WsLease>& out_leases) {
+        out_leases.clear();
+        const uint64_t ws_one = est_ws_bytes(s_head, /*for_acc=*/false, 1);
+        const bool allow_retain = (s_head <= 512);
+        std::vector<Eg2Workspace*> to_delete;
+        {
+            std::unique_lock<std::mutex> lk(ws_mu);
+            if (!g_eg2_in_parallel) {
+                ws_cv.wait(lk, [&]() {
+                    return active_ws_bytes == 0ULL || active_ws_bytes + ws_one <= kMaxRetainedWsBytes;
+                });
+            }
+            const uint64_t avail = (kMaxRetainedWsBytes > active_ws_bytes)
+                ? (kMaxRetainedWsBytes - active_ws_bytes)
+                : 0ULL;
+            int max_nt = (ws_one > 0ULL) ? static_cast<int>(avail / ws_one) : want_nt;
+            if (max_nt < 1) max_nt = 1;
+            const int eff_nt = (want_nt < max_nt) ? want_nt : max_nt;
+            out_leases.reserve(static_cast<size_t>(eff_nt));
+            for (int t = 0; t < eff_nt; ++t) {
+                uint64_t picked_bytes = 0ULL;
+                Eg2Workspace* ws = allow_retain
+                    ? pop_free_ws_locked(s_head, /*for_acc=*/false, ws_one, &picked_bytes)
+                    : nullptr;
+                uint64_t res = (ws && picked_bytes > ws_one) ? picked_bytes : ws_one;
+                if (t > 0 && active_ws_bytes + res > kMaxRetainedWsBytes) {
+                    if (ws) {
+                        free_ws.push_back(ws);
+                        cached_ws_bytes_sum += picked_bytes;
+                    }
+                    break;
                 }
-                if (ws->cap_s > max_retained_ws_s && has_med_large) {
-                    should_delete = true;
-                } else if (!free_ws.empty() && cached_bytes + ws->bytes() > kMaxRetainedWsBytes) {
+                if (!ws) ws = new Eg2Workspace();
+                active_ws_bytes += res;
+                out_leases.emplace_back(this, ws, res, allow_retain);
+            }
+            evict_idle_locked(to_delete);
+            const uint64_t tot = active_ws_bytes + cached_ws_bytes_sum;
+            if (tot > peak_ws_bytes) peak_ws_bytes = tot;
+        }
+        for (Eg2Workspace* d : to_delete) delete d;
+    }
+
+    void update_ws_actual(const Eg2Workspace* ws, uint64_t* reserved_bytes) {
+        if (!ws || !reserved_bytes) return;
+        const uint64_t actual = ws->bytes();
+        if (actual == *reserved_bytes) return;
+        std::vector<Eg2Workspace*> to_delete;
+        {
+            std::lock_guard<std::mutex> lk(ws_mu);
+            if (actual > *reserved_bytes) {
+                active_ws_bytes += (actual - *reserved_bytes);
+                evict_idle_locked(to_delete);
+            } else {
+                const uint64_t diff = *reserved_bytes - actual;
+                active_ws_bytes = (active_ws_bytes > diff) ? (active_ws_bytes - diff) : 0ULL;
+            }
+            *reserved_bytes = actual;
+            const uint64_t tot = active_ws_bytes + cached_ws_bytes_sum;
+            if (tot > peak_ws_bytes) peak_ws_bytes = tot;
+        }
+        for (Eg2Workspace* d : to_delete) delete d;
+    }
+
+    void release_ws_lease(Eg2Workspace* ws, uint64_t reserved_bytes, bool allow_retain) {
+        if (!ws) return;
+        const uint64_t actual_bytes = ws->bytes();
+        bool should_delete = (!allow_retain || ws->cap_s <= 0 || ws->cap_s > 1024 || actual_bytes > kMaxRetainedWsBytes);
+        {
+            std::lock_guard<std::mutex> lk(ws_mu);
+            active_ws_bytes = (active_ws_bytes > reserved_bytes) ? (active_ws_bytes - reserved_bytes) : 0ULL;
+            if (!should_delete) {
+                if (static_cast<int>(free_ws.size()) >= max_cached_ws) {
                     should_delete = true;
                 } else {
-                    free_ws.push_back(ws);
+                    bool has_med_large = false;
+                    for (const Eg2Workspace* cur : free_ws) {
+                        if (cur->cap_s > max_retained_ws_s) has_med_large = true;
+                    }
+                    if (ws->cap_s > max_retained_ws_s && has_med_large) {
+                        should_delete = true;
+                    } else if (active_ws_bytes + cached_ws_bytes_sum + actual_bytes > kMaxRetainedWsBytes) {
+                        should_delete = true;
+                    } else {
+                        free_ws.push_back(ws);
+                        cached_ws_bytes_sum += actual_bytes;
+                    }
                 }
             }
         }
+        ws_cv.notify_all();
         if (should_delete) delete ws;
     }
 
     uint64_t cached_ws_bytes() const {
         std::lock_guard<std::mutex> lk(ws_mu);
-        uint64_t total = 0;
-        for (const Eg2Workspace* ws : free_ws) total += ws->bytes();
-        return total;
+        return cached_ws_bytes_sum;
+    }
+
+    uint64_t peak_ws_bytes_val() const {
+        std::lock_guard<std::mutex> lk(ws_mu);
+        return peak_ws_bytes;
     }
 
     void run_linear(const float* X, const Q8Linear& lin, float* Y, int M, int n_threads, Eg2Workspace* ws) const {
@@ -2322,29 +2643,100 @@ struct Eg2Model {
     }
 };
 
-struct ScopedWorkspace {
-    Eg2Model* model = nullptr;
-    Eg2Workspace* ws = nullptr;
-    ScopedWorkspace(Eg2Model* m, Eg2Workspace* w) : model(m), ws(w) {}
-    ~ScopedWorkspace() {
-        if (ws && model) model->release_ws(ws);
+void WsLease::release() {
+    if (ws && model) {
+        model->release_ws_lease(ws, reserved_bytes, allow_retain);
+        ws = nullptr;
+        reserved_bytes = 0;
     }
-    ScopedWorkspace(const ScopedWorkspace&) = delete;
-    ScopedWorkspace& operator=(const ScopedWorkspace&) = delete;
-};
+}
 
 // ---------------------------------------------------------------------------
-// Scalar / auto-vectorized transformer ops
+// SIMD-accelerated / portable transformer ops
 // ---------------------------------------------------------------------------
-static inline void rms_norm_row(const float* src, const float* w, float* dst, int D, float eps) {
+static inline float sum_sq_f32(const float* src, int D) {
+#if EG2_ENGINE_NEON
+    float32x4_t s0 = vdupq_n_f32(0.0f);
+    float32x4_t s1 = vdupq_n_f32(0.0f);
+    float32x4_t s2 = vdupq_n_f32(0.0f);
+    float32x4_t s3 = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 16 <= D; i += 16) {
+        const float32x4_t v0 = vld1q_f32(src + i);
+        const float32x4_t v1 = vld1q_f32(src + i + 4);
+        const float32x4_t v2 = vld1q_f32(src + i + 8);
+        const float32x4_t v3 = vld1q_f32(src + i + 12);
+        s0 = vfmaq_f32(s0, v0, v0);
+        s1 = vfmaq_f32(s1, v1, v1);
+        s2 = vfmaq_f32(s2, v2, v2);
+        s3 = vfmaq_f32(s3, v3, v3);
+    }
+    float32x4_t sum = vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3));
+    for (; i + 4 <= D; i += 4) {
+        const float32x4_t v = vld1q_f32(src + i);
+        sum = vfmaq_f32(sum, v, v);
+    }
+    float ss = vaddvq_f32(sum);
+    for (; i < D; ++i) ss += src[i] * src[i];
+    return ss;
+#else
     float ss = 0.0f;
     for (int i = 0; i < D; ++i) ss += src[i] * src[i];
+    return ss;
+#endif
+}
+
+static inline float dot_f32_engine(const float* a, const float* b, int D) {
+#if EG2_ENGINE_NEON
+    float32x4_t s0 = vdupq_n_f32(0.0f);
+    float32x4_t s1 = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 8 <= D; i += 8) {
+        s0 = vfmaq_f32(s0, vld1q_f32(a + i), vld1q_f32(b + i));
+        s1 = vfmaq_f32(s1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+    }
+    float acc = vaddvq_f32(vaddq_f32(s0, s1));
+    for (; i < D; ++i) acc += a[i] * b[i];
+    return acc;
+#else
+    float acc = 0.0f;
+    for (int i = 0; i < D; ++i) acc += a[i] * b[i];
+    return acc;
+#endif
+}
+
+static inline void rms_norm_row(const float* src, const float* w, float* dst, int D, float eps) {
+    const float ss = sum_sq_f32(src, D);
     const float inv = 1.0f / std::sqrt(ss / static_cast<float>(D) + eps);
+#if EG2_ENGINE_NEON
+    const float32x4_t vinv = vdupq_n_f32(inv);
+    int i = 0;
+    if (w) {
+        for (; i + 8 <= D; i += 8) {
+            vst1q_f32(dst + i, vmulq_f32(vmulq_f32(vld1q_f32(src + i), vinv), vld1q_f32(w + i)));
+            vst1q_f32(dst + i + 4, vmulq_f32(vmulq_f32(vld1q_f32(src + i + 4), vinv), vld1q_f32(w + i + 4)));
+        }
+        for (; i + 4 <= D; i += 4) {
+            vst1q_f32(dst + i, vmulq_f32(vmulq_f32(vld1q_f32(src + i), vinv), vld1q_f32(w + i)));
+        }
+        for (; i < D; ++i) dst[i] = src[i] * inv * w[i];
+    } else {
+        for (; i + 8 <= D; i += 8) {
+            vst1q_f32(dst + i, vmulq_f32(vld1q_f32(src + i), vinv));
+            vst1q_f32(dst + i + 4, vmulq_f32(vld1q_f32(src + i + 4), vinv));
+        }
+        for (; i + 4 <= D; i += 4) {
+            vst1q_f32(dst + i, vmulq_f32(vld1q_f32(src + i), vinv));
+        }
+        for (; i < D; ++i) dst[i] = src[i] * inv;
+    }
+#else
     if (w) {
         for (int i = 0; i < D; ++i) dst[i] = src[i] * inv * w[i];
     } else {
         for (int i = 0; i < D; ++i) dst[i] = src[i] * inv;
     }
+#endif
 }
 
 static inline void rms_norm_rows(const float* src, const float* w, float* dst, int S, int D, float eps) {
@@ -2357,23 +2749,129 @@ static inline void fused_res_rms(
     const float* h, const float* sub, const float* w_post, const float* w_next,
     float* y_res, float* y_norm, int S, int D, float eps, float scalar
 ) {
+    const bool do_next = (y_norm != nullptr && w_next != nullptr);
     for (int s = 0; s < S; ++s) {
         const size_t off = static_cast<size_t>(s) * D;
         const float* hp = h + off;
         const float* sp = sub + off;
         float* rp = y_res + off;
-        float ss1 = 0.0f;
-        for (int i = 0; i < D; ++i) ss1 += sp[i] * sp[i];
+        const float ss1 = sum_sq_f32(sp, D);
         const float inv1 = 1.0f / std::sqrt(ss1 / static_cast<float>(D) + eps);
+#if EG2_ENGINE_NEON
+        const float32x4_t vinv1 = vdupq_n_f32(inv1);
+        float32x4_t ss2_0 = vdupq_n_f32(0.0f);
+        float32x4_t ss2_1 = vdupq_n_f32(0.0f);
+        int i = 0;
+        if (scalar == 1.0f) {
+            for (; i + 8 <= D; i += 8) {
+                const float32x4_t n0 = vmulq_f32(vmulq_f32(vld1q_f32(sp + i), vinv1), vld1q_f32(w_post + i));
+                const float32x4_t n1 = vmulq_f32(vmulq_f32(vld1q_f32(sp + i + 4), vinv1), vld1q_f32(w_post + i + 4));
+                const float32x4_t r0 = vaddq_f32(vld1q_f32(hp + i), n0);
+                const float32x4_t r1 = vaddq_f32(vld1q_f32(hp + i + 4), n1);
+                vst1q_f32(rp + i, r0);
+                vst1q_f32(rp + i + 4, r1);
+                if (do_next) {
+                    ss2_0 = vfmaq_f32(ss2_0, r0, r0);
+                    ss2_1 = vfmaq_f32(ss2_1, r1, r1);
+                }
+            }
+            for (; i + 4 <= D; i += 4) {
+                const float32x4_t r0 = vaddq_f32(
+                    vld1q_f32(hp + i),
+                    vmulq_f32(vmulq_f32(vld1q_f32(sp + i), vinv1), vld1q_f32(w_post + i))
+                );
+                vst1q_f32(rp + i, r0);
+                if (do_next) ss2_0 = vfmaq_f32(ss2_0, r0, r0);
+            }
+        } else {
+            const float32x4_t vsc = vdupq_n_f32(scalar);
+            for (; i + 8 <= D; i += 8) {
+                const float32x4_t n0 = vmulq_f32(vmulq_f32(vld1q_f32(sp + i), vinv1), vld1q_f32(w_post + i));
+                const float32x4_t n1 = vmulq_f32(vmulq_f32(vld1q_f32(sp + i + 4), vinv1), vld1q_f32(w_post + i + 4));
+                const float32x4_t r0 = vmulq_f32(vaddq_f32(vld1q_f32(hp + i), n0), vsc);
+                const float32x4_t r1 = vmulq_f32(vaddq_f32(vld1q_f32(hp + i + 4), n1), vsc);
+                vst1q_f32(rp + i, r0);
+                vst1q_f32(rp + i + 4, r1);
+                if (do_next) {
+                    ss2_0 = vfmaq_f32(ss2_0, r0, r0);
+                    ss2_1 = vfmaq_f32(ss2_1, r1, r1);
+                }
+            }
+            for (; i + 4 <= D; i += 4) {
+                const float32x4_t r0 = vmulq_f32(
+                    vaddq_f32(vld1q_f32(hp + i), vmulq_f32(vmulq_f32(vld1q_f32(sp + i), vinv1), vld1q_f32(w_post + i))),
+                    vsc
+                );
+                vst1q_f32(rp + i, r0);
+                if (do_next) ss2_0 = vfmaq_f32(ss2_0, r0, r0);
+            }
+        }
+        float ss2 = do_next ? vaddvq_f32(vaddq_f32(ss2_0, ss2_1)) : 0.0f;
+        for (; i < D; ++i) {
+            const float rv = (scalar == 1.0f)
+                ? (hp[i] + sp[i] * inv1 * w_post[i])
+                : ((hp[i] + sp[i] * inv1 * w_post[i]) * scalar);
+            rp[i] = rv;
+            if (do_next) ss2 += rv * rv;
+        }
+        if (do_next) {
+            const float inv2 = 1.0f / std::sqrt(ss2 / static_cast<float>(D) + eps);
+            const float32x4_t vinv2 = vdupq_n_f32(inv2);
+            float* np = y_norm + off;
+            int j = 0;
+            for (; j + 8 <= D; j += 8) {
+                vst1q_f32(np + j, vmulq_f32(vmulq_f32(vld1q_f32(rp + j), vinv2), vld1q_f32(w_next + j)));
+                vst1q_f32(np + j + 4, vmulq_f32(vmulq_f32(vld1q_f32(rp + j + 4), vinv2), vld1q_f32(w_next + j + 4)));
+            }
+            for (; j + 4 <= D; j += 4) {
+                vst1q_f32(np + j, vmulq_f32(vmulq_f32(vld1q_f32(rp + j), vinv2), vld1q_f32(w_next + j)));
+            }
+            for (; j < D; ++j) np[j] = rp[j] * inv2 * w_next[j];
+        }
+#else
         if (scalar == 1.0f) {
             for (int i = 0; i < D; ++i) rp[i] = hp[i] + sp[i] * inv1 * w_post[i];
         } else {
             for (int i = 0; i < D; ++i) rp[i] = (hp[i] + sp[i] * inv1 * w_post[i]) * scalar;
         }
-        if (y_norm && w_next) {
+        if (do_next) {
             rms_norm_row(rp, w_next, y_norm + off, D, eps);
         }
+#endif
     }
+}
+
+static inline void rmsnorm_rope_head(
+    const float* src, const float* w, const float* cs, const float* sn, float* dst, int hd, float eps
+) {
+    const int half = hd >> 1;
+    const float ss = sum_sq_f32(src, hd);
+    const float inv = 1.0f / std::sqrt(ss / static_cast<float>(hd) + eps);
+#if EG2_ENGINE_NEON
+    const float32x4_t vinv = vdupq_n_f32(inv);
+    int d = 0;
+    for (; d + 4 <= half; d += 4) {
+        const float32x4_t lo = vmulq_f32(vmulq_f32(vld1q_f32(src + d), vinv), vld1q_f32(w + d));
+        const float32x4_t hi = vmulq_f32(vmulq_f32(vld1q_f32(src + d + half), vinv), vld1q_f32(w + d + half));
+        const float32x4_t c = vld1q_f32(cs + d);
+        const float32x4_t s = vld1q_f32(sn + d);
+        vst1q_f32(dst + d, vfmsq_f32(vmulq_f32(lo, c), hi, s));
+        vst1q_f32(dst + d + half, vfmaq_f32(vmulq_f32(hi, c), lo, s));
+    }
+    for (; d < half; ++d) {
+        const float lo = src[d] * inv * w[d];
+        const float hi = src[d + half] * inv * w[d + half];
+        dst[d] = lo * cs[d] - hi * sn[d];
+        dst[d + half] = hi * cs[d] + lo * sn[d];
+    }
+#else
+    for (int d = 0; d < half; ++d) {
+        const float lo = src[d] * inv * w[d];
+        const float hi = src[d + half] * inv * w[d + half];
+        dst[d] = lo * cs[d] - hi * sn[d];
+        dst[d + half] = hi * cs[d] + lo * sn[d];
+    }
+#endif
 }
 
 struct PleNormCtx {
@@ -2394,19 +2892,28 @@ static void ple_norm_worker(void* raw, int tid) {
     const int l0 = tid * chunk;
     int l1 = l0 + chunk;
     if (l1 > c->L) l1 = c->L;
+    const float sc2 = c->scale_ple * c->scale_ple;
     for (int li = l0; li < l1; ++li) {
         float* l_dst = c->pl_layers + static_cast<size_t>(li) * c->S * c->H;
         for (int s = 0; s < c->S; ++s) {
             const float* src = c->pl_raw + (static_cast<size_t>(s) * c->L + li) * c->H;
             float* dst = l_dst + static_cast<size_t>(s) * c->H;
-            float ss = 0.0f;
-            for (int d = 0; d < c->H; ++d) {
-                const float v = src[d] * c->scale_ple;
-                dst[d] = v;
-                ss += v * v;
+            const float ss = sum_sq_f32(src, c->H) * sc2;
+            const float inv = (1.0f / std::sqrt(ss / static_cast<float>(c->H) + c->eps)) * c->scale_ple;
+#if EG2_ENGINE_NEON
+            const float32x4_t vinv = vdupq_n_f32(inv);
+            int d = 0;
+            for (; d + 8 <= c->H; d += 8) {
+                vst1q_f32(dst + d, vmulq_f32(vmulq_f32(vld1q_f32(src + d), vinv), vld1q_f32(c->ple_norm + d)));
+                vst1q_f32(dst + d + 4, vmulq_f32(vmulq_f32(vld1q_f32(src + d + 4), vinv), vld1q_f32(c->ple_norm + d + 4)));
             }
-            const float inv = 1.0f / std::sqrt(ss / static_cast<float>(c->H) + c->eps);
-            for (int d = 0; d < c->H; ++d) dst[d] = dst[d] * inv * c->ple_norm[d];
+            for (; d + 4 <= c->H; d += 4) {
+                vst1q_f32(dst + d, vmulq_f32(vmulq_f32(vld1q_f32(src + d), vinv), vld1q_f32(c->ple_norm + d)));
+            }
+            for (; d < c->H; ++d) dst[d] = src[d] * inv * c->ple_norm[d];
+#else
+            for (int d = 0; d < c->H; ++d) dst[d] = src[d] * inv * c->ple_norm[d];
+#endif
         }
     }
 }
@@ -2484,28 +2991,12 @@ static void qk_rope_worker(void* raw, int tid) {
         for (int qh = 0; qh < n_q; ++qh) {
             const float* src = row + static_cast<size_t>(qh) * hd;
             float* dst = c->q_bhld + (static_cast<size_t>(qh) * c->S + s) * hd;
-            float ss = 0.0f;
-            for (int d = 0; d < hd; ++d) ss += src[d] * src[d];
-            const float inv = 1.0f / std::sqrt(ss / static_cast<float>(hd) + c->eps);
-            for (int d = 0; d < half; ++d) {
-                const float lo = src[d] * inv * c->w_qn[d];
-                const float hi = src[d + half] * inv * c->w_qn[d + half];
-                dst[d] = lo * cs[d] - hi * sn[d];
-                dst[d + half] = hi * cs[d] + lo * sn[d];
-            }
+            rmsnorm_rope_head(src, c->w_qn, cs, sn, dst, hd, c->eps);
         }
         for (int kh = 0; kh < n_kv; ++kh) {
             const float* src = row + static_cast<size_t>(n_q + kh) * hd;
             float* dst = c->k_bhld + (static_cast<size_t>(kh) * c->S + s) * hd;
-            float ss = 0.0f;
-            for (int d = 0; d < hd; ++d) ss += src[d] * src[d];
-            const float inv = 1.0f / std::sqrt(ss / static_cast<float>(hd) + c->eps);
-            for (int d = 0; d < half; ++d) {
-                const float lo = src[d] * inv * c->w_kn[d];
-                const float hi = src[d + half] * inv * c->w_kn[d + half];
-                dst[d] = lo * cs[d] - hi * sn[d];
-                dst[d + half] = hi * cs[d] + lo * sn[d];
-            }
+            rmsnorm_rope_head(src, c->w_kn, cs, sn, dst, hd, c->eps);
         }
         for (int kh = 0; kh < n_kv; ++kh) {
             const float* src = row + static_cast<size_t>(n_q + n_kv + kh) * hd;
@@ -2707,24 +3198,35 @@ static int eg2_forward_hidden_with_ws(
     }
 
     // 4. Mean pool over S tokens -> exact FP32 emb_proj -> L2 normalize
-    std::fill(ws->pooled.begin(), ws->pooled.end(), 0.0f);
+    std::memset(ws->pooled.ptr, 0, static_cast<size_t>(H) * sizeof(float));
     for (int s = 0; s < S; ++s) {
         const float* xr = ws->xn.ptr + static_cast<size_t>(s) * H;
-        for (int d = 0; d < H; ++d) ws->pooled[d] += xr[d];
+#if EG2_ENGINE_NEON
+        int d = 0;
+        for (; d + 8 <= H; d += 8) {
+            vst1q_f32(ws->pooled.ptr + d, vaddq_f32(vld1q_f32(ws->pooled.ptr + d), vld1q_f32(xr + d)));
+            vst1q_f32(ws->pooled.ptr + d + 4, vaddq_f32(vld1q_f32(ws->pooled.ptr + d + 4), vld1q_f32(xr + d + 4)));
+        }
+        for (; d + 4 <= H; d += 4) {
+            vst1q_f32(ws->pooled.ptr + d, vaddq_f32(vld1q_f32(ws->pooled.ptr + d), vld1q_f32(xr + d)));
+        }
+        for (; d < H; ++d) ws->pooled.ptr[d] += xr[d];
+#else
+        for (int d = 0; d < H; ++d) ws->pooled.ptr[d] += xr[d];
+#endif
     }
     const float inv_s = 1.0f / static_cast<float>(S);
-    for (int d = 0; d < H; ++d) ws->pooled[d] *= inv_s;
+    for (int d = 0; d < H; ++d) ws->pooled.ptr[d] *= inv_s;
 
     double norm_sq = 0.0;
     for (int d = 0; d < eff_dim; ++d) {
         const float* ew = m->emb_proj.data() + static_cast<size_t>(d) * H;
-        float acc = 0.0f;
-        for (int k = 0; k < H; ++k) acc += ws->pooled[k] * ew[k];
-        ws->proj[d] = acc;
+        const float acc = dot_f32_engine(ws->pooled.ptr, ew, H);
+        ws->proj.ptr[d] = acc;
         norm_sq += static_cast<double>(acc) * static_cast<double>(acc);
     }
     const float inv_norm = static_cast<float>(1.0 / std::sqrt(norm_sq > 1e-12 ? norm_sq : 1e-12));
-    for (int d = 0; d < eff_dim; ++d) out_vec[d] = ws->proj[d] * inv_norm;
+    for (int d = 0; d < eff_dim; ++d) out_vec[d] = ws->proj.ptr[d] * inv_norm;
     return 0;
 }
 
@@ -2735,6 +3237,7 @@ struct SeqParBatchCtx {
     const size_t* tok_offs;
     const int32_t* seq_lens;
     const int* order;
+    WsLease* leases;
     int n_sp;
     int eff_dim;
     float* out_vecs;
@@ -2748,6 +3251,7 @@ struct SeqParBatchCtx {
         const size_t* tok_offs_,
         const int32_t* seq_lens_,
         const int* order_,
+        WsLease* leases_,
         int n_sp_,
         int eff_dim_,
         float* out_vecs_
@@ -2758,6 +3262,7 @@ struct SeqParBatchCtx {
           tok_offs(tok_offs_),
           seq_lens(seq_lens_),
           order(order_),
+          leases(leases_),
           n_sp(n_sp_),
           eff_dim(eff_dim_),
           out_vecs(out_vecs_),
@@ -2765,23 +3270,21 @@ struct SeqParBatchCtx {
           err(0) {}
 };
 
-static void seq_par_batch_worker(void* raw, int /*tid*/) {
+static void seq_par_batch_worker(void* raw, int tid) {
     auto* c = static_cast<SeqParBatchCtx*>(raw);
     Eg2Model* m = c->m;
     const size_t H = static_cast<size_t>(m->H);
     const size_t E_eff = static_cast<size_t>(c->eff_dim);
-    ScopedWorkspace guard(m, nullptr);
+    WsLease& my_lease = c->leases[tid];
 
     while (true) {
         const int k = c->next_k.fetch_add(1, std::memory_order_relaxed);
         if (k >= c->n_sp) break;
         const int idx = c->order[k];
         const int sl = c->seq_lens[idx];
-        // Since order is descending by length, the first sequence grabbed is this worker's longest.
-        if (!guard.ws) guard.ws = m->acquire_ws(sl);
         const int rc = eg2_forward_hidden_with_ws(
             m,
-            guard.ws,
+            my_lease.ws,
             c->ropes,
             c->h_concat + c->tok_offs[idx] * H,
             sl,
@@ -2792,6 +3295,819 @@ static void seq_par_batch_worker(void* raw, int /*tid*/) {
         if (rc != 0) c->err.store(rc, std::memory_order_relaxed);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Lossless macOS Apple Accelerate AMX (AccFull) + GCD dispatch_apply_f
+// ---------------------------------------------------------------------------
+#if EG2_USE_ACCELERATE_AMX
+
+enum class Eg2AmxMode : int {
+    Auto = 0,
+    On = 1,
+    Off = 2,
+};
+
+static inline bool eg2_str_eq_ci(const char* a, const char* b) {
+    while (*a && *b) {
+        const char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a - 'A' + 'a') : *a;
+        const char cb = (*b >= 'A' && *b <= 'Z') ? static_cast<char>(*b - 'A' + 'a') : *b;
+        if (ca != cb) return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static Eg2AmxMode eg2_read_amx_mode_env() {
+    const char* v = std::getenv("FAST_EMBED_EG2_AMX");
+    if (!v || v[0] == '\0') return Eg2AmxMode::Auto;
+    if (eg2_str_eq_ci(v, "off") || eg2_str_eq_ci(v, "0") || eg2_str_eq_ci(v, "false") || eg2_str_eq_ci(v, "no")) {
+        return Eg2AmxMode::Off;
+    }
+    if (eg2_str_eq_ci(v, "on") || eg2_str_eq_ci(v, "1") || eg2_str_eq_ci(v, "true") || eg2_str_eq_ci(v, "yes")) {
+        return Eg2AmxMode::On;
+    }
+    return Eg2AmxMode::Auto;
+}
+
+static inline bool eg2_should_use_accfull(const Eg2Model* m, int B, size_t M, int eff_threads) {
+    if (!m->is_neon_packed || B <= 0 || M == 0) return false;
+    const Eg2AmxMode mode = eg2_read_amx_mode_env();
+    if (mode == Eg2AmxMode::Off) return false;
+    if (mode == Eg2AmxMode::On) return true;
+    // Default auto-routing:
+    //   - M >= 512: amortizes on-the-fly tile dequant over 512..1024 tokens
+    //   - B < eff_threads && M >= 128: accelerates under-subscribed SeqPar (e.g. B=4 S=32, B=1 S>=128)
+    //   - Keeps barrier-free 1-wave SeqPar for S=8 and saturated B >= eff_threads with M < 512.
+    return (M >= 512ULL) || (B < eff_threads && M >= 128ULL);
+}
+
+static inline void acc_parallel_for(int n_tasks, void (*fn)(void*, int), void* ctx) {
+    if (n_tasks <= 1) {
+        if (n_tasks == 1) fn(ctx, 0);
+        return;
+    }
+    struct GcdWrap {
+        void (*fn)(void*, int);
+        void* ctx;
+    } w{fn, ctx};
+    dispatch_apply_f(
+        static_cast<size_t>(n_tasks),
+        dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+        &w,
+        [](void* raw, size_t idx) {
+            const auto* wp = static_cast<const GcdWrap*>(raw);
+            wp->fn(wp->ctx, static_cast<int>(idx));
+        }
+    );
+}
+
+static inline void dequant_neon8_tiles_to_f32(
+    const int8_t* qs,
+    const float* scales,
+    float* dst_f32,
+    int nt0,
+    int nt1,
+    int N,
+    int K,
+    int base_n0
+) {
+    const int KB = K >> 5;
+    for (int nt = nt0; nt < nt1; ++nt) {
+        const int n_tile_base = nt << 3;
+        const int rem_n = N - n_tile_base;
+        const size_t blk_base = static_cast<size_t>(nt) * KB;
+        if (rem_n >= 8) {
+            float* r0 = dst_f32 + static_cast<size_t>(n_tile_base - base_n0) * K;
+            float* r1 = r0 + K;
+            float* r2 = r1 + K;
+            float* r3 = r2 + K;
+            float* r4 = r3 + K;
+            float* r5 = r4 + K;
+            float* r6 = r5 + K;
+            float* r7 = r6 + K;
+            for (int kb = 0; kb < KB; ++kb) {
+                const size_t blk = blk_base + kb;
+                const float* sp = scales + blk * 8;
+                const float32x4_t sc0 = vdupq_n_f32(sp[0]);
+                const float32x4_t sc1 = vdupq_n_f32(sp[1]);
+                const float32x4_t sc2 = vdupq_n_f32(sp[2]);
+                const float32x4_t sc3 = vdupq_n_f32(sp[3]);
+                const float32x4_t sc4 = vdupq_n_f32(sp[4]);
+                const float32x4_t sc5 = vdupq_n_f32(sp[5]);
+                const float32x4_t sc6 = vdupq_n_f32(sp[6]);
+                const float32x4_t sc7 = vdupq_n_f32(sp[7]);
+                const int8_t* qp = qs + blk * 256;
+                const int k_base = kb << 5;
+                for (int q = 0; q < 8; ++q) {
+                    const int kk = k_base + (q << 2);
+                    {
+                        const int8x16_t v8 = vld1q_s8(qp + (q * 2) * 16);
+                        const int16x8_t lo16 = vmovl_s8(vget_low_s8(v8));
+                        const int16x8_t hi16 = vmovl_s8(vget_high_s8(v8));
+                        vst1q_f32(r0 + kk, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16))), sc0));
+                        vst1q_f32(r1 + kk, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16))), sc1));
+                        vst1q_f32(r2 + kk, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16))), sc2));
+                        vst1q_f32(r3 + kk, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16))), sc3));
+                    }
+                    {
+                        const int8x16_t v8 = vld1q_s8(qp + (q * 2 + 1) * 16);
+                        const int16x8_t lo16 = vmovl_s8(vget_low_s8(v8));
+                        const int16x8_t hi16 = vmovl_s8(vget_high_s8(v8));
+                        vst1q_f32(r4 + kk, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16))), sc4));
+                        vst1q_f32(r5 + kk, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16))), sc5));
+                        vst1q_f32(r6 + kk, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16))), sc6));
+                        vst1q_f32(r7 + kk, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16))), sc7));
+                    }
+                }
+            }
+        } else {
+            for (int nr = 0; nr < rem_n; ++nr) {
+                const int sub = nr >> 2;
+                const int lane = nr & 3;
+                float* rr = dst_f32 + static_cast<size_t>(n_tile_base - base_n0 + nr) * K;
+                for (int kb = 0; kb < KB; ++kb) {
+                    const size_t blk = blk_base + kb;
+                    const float sc = scales[blk * 8 + nr];
+                    const int8_t* qp = qs + blk * 256;
+                    const int k_base = kb << 5;
+                    for (int q = 0; q < 8; ++q) {
+                        const int8_t* qsrc = qp + (q * 2 + sub) * 16 + lane * 4;
+                        rr[k_base + q * 4 + 0] = static_cast<float>(qsrc[0]) * sc;
+                        rr[k_base + q * 4 + 1] = static_cast<float>(qsrc[1]) * sc;
+                        rr[k_base + q * 4 + 2] = static_cast<float>(qsrc[2]) * sc;
+                        rr[k_base + q * 4 + 3] = static_cast<float>(qsrc[3]) * sc;
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct DequantNeonCtx {
+    const int8_t* qs;
+    const float* scales;
+    float* dst;
+    int nt_start;
+    int nt_count;
+    int N;
+    int K;
+    int base_n0;
+    int n_tasks;
+};
+
+static void dequant_neon_worker(void* raw, int tid) {
+    const auto* c = static_cast<const DequantNeonCtx*>(raw);
+    const int chunk = (c->nt_count + c->n_tasks - 1) / c->n_tasks;
+    const int a = c->nt_start + tid * chunk;
+    int b = a + chunk;
+    if (b > c->nt_start + c->nt_count) b = c->nt_start + c->nt_count;
+    if (a < b) {
+        dequant_neon8_tiles_to_f32(c->qs, c->scales, c->dst, a, b, c->N, c->K, c->base_n0);
+    }
+}
+
+static void run_linear_accfull(
+    const float* X,
+    const Q8Linear& lin,
+    float* Y,
+    int M,
+    int n_threads,
+    float* w_buf,
+    size_t w_buf_floats
+) {
+    const int N = lin.N;
+    const int K = lin.K;
+    int max_rows = static_cast<int>(w_buf_floats / static_cast<size_t>(K));
+    max_rows = (max_rows >> 3) << 3; // align to 8-row NEON tiles
+    if (max_rows < 8) max_rows = 8;
+
+    for (int n0 = 0; n0 < N; n0 += max_rows) {
+        const int cur_n = (n0 + max_rows <= N) ? max_rows : (N - n0);
+        const int nt_start = n0 >> 3;
+        const int nt_count = (cur_n + 7) >> 3;
+        const int nt_deq = (n_threads < nt_count) ? n_threads : nt_count;
+
+        DequantNeonCtx dctx{lin.qs.ptr, lin.scales.ptr, w_buf, nt_start, nt_count, N, K, n0, nt_deq};
+        acc_parallel_for(nt_deq, dequant_neon_worker, &dctx);
+
+        cblas_sgemm(
+            CblasRowMajor, CblasNoTrans, CblasTrans,
+            M, cur_n, K,
+            1.0f,
+            X, K,
+            w_buf, K,
+            0.0f,
+            Y + n0, N
+        );
+    }
+}
+
+struct RmsNormRowsAccCtx {
+    const float* src;
+    const float* w;
+    float* dst;
+    int S;
+    int D;
+    float eps;
+    int n_tasks;
+};
+
+static void rms_norm_rows_acc_worker(void* raw, int tid) {
+    const auto* c = static_cast<const RmsNormRowsAccCtx*>(raw);
+    const int chunk = (c->S + c->n_tasks - 1) / c->n_tasks;
+    const int s0 = tid * chunk;
+    int s1 = s0 + chunk;
+    if (s1 > c->S) s1 = c->S;
+    for (int s = s0; s < s1; ++s) {
+        rms_norm_row(c->src + static_cast<size_t>(s) * c->D, c->w, c->dst + static_cast<size_t>(s) * c->D, c->D, c->eps);
+    }
+}
+
+static inline void rms_norm_rows_acc(
+    const float* src, const float* w, float* dst, int S, int D, float eps, int n_threads
+) {
+    if (n_threads > 1 && S >= 32) {
+        const int nt = (n_threads < S) ? n_threads : S;
+        RmsNormRowsAccCtx ctx{src, w, dst, S, D, eps, nt};
+        acc_parallel_for(nt, rms_norm_rows_acc_worker, &ctx);
+    } else {
+        rms_norm_rows(src, w, dst, S, D, eps);
+    }
+}
+
+struct FusedResRmsAccCtx {
+    const float* h;
+    const float* sub;
+    const float* w_post;
+    const float* w_next;
+    float* y_res;
+    float* y_norm;
+    int S;
+    int D;
+    float eps;
+    float scalar;
+    int n_tasks;
+};
+
+static void fused_res_rms_acc_worker(void* raw, int tid) {
+    const auto* c = static_cast<const FusedResRmsAccCtx*>(raw);
+    const int chunk = (c->S + c->n_tasks - 1) / c->n_tasks;
+    const int s0 = tid * chunk;
+    int s1 = s0 + chunk;
+    if (s1 > c->S) s1 = c->S;
+    if (s0 < s1) {
+        const size_t off = static_cast<size_t>(s0) * c->D;
+        fused_res_rms(
+            c->h + off, c->sub + off, c->w_post, c->w_next,
+            c->y_res + off, c->y_norm ? (c->y_norm + off) : nullptr,
+            s1 - s0, c->D, c->eps, c->scalar
+        );
+    }
+}
+
+static inline void fused_res_rms_acc(
+    const float* h, const float* sub, const float* w_post, const float* w_next,
+    float* y_res, float* y_norm, int S, int D, float eps, float scalar, int n_threads
+) {
+    if (n_threads > 1 && S >= 32) {
+        const int nt = (n_threads < S) ? n_threads : S;
+        FusedResRmsAccCtx ctx{h, sub, w_post, w_next, y_res, y_norm, S, D, eps, scalar, nt};
+        acc_parallel_for(nt, fused_res_rms_acc_worker, &ctx);
+    } else {
+        fused_res_rms(h, sub, w_post, w_next, y_res, y_norm, S, D, eps, scalar);
+    }
+}
+
+struct QkRopePackedAccCtx {
+    const float* qkv;
+    const float* cos_t;
+    const float* sin_t;
+    const float* w_qn;
+    const float* w_kn;
+    float* q_bhld;
+    float* k_bhld;
+    float* v_bhld;
+    const int32_t* tok_seq;
+    const int32_t* tok_pos;
+    const int32_t* seq_offs;
+    const int32_t* seq_lens;
+    int M;
+    int hd;
+    int n_q;
+    int n_kv;
+    float eps;
+    int n_tasks;
+};
+
+static void qk_rope_packed_acc_worker(void* raw, int tid) {
+    const auto* c = static_cast<const QkRopePackedAccCtx*>(raw);
+    const int chunk = (c->M + c->n_tasks - 1) / c->n_tasks;
+    const int t0 = tid * chunk;
+    int t1 = t0 + chunk;
+    if (t1 > c->M) t1 = c->M;
+    const int hd = c->hd;
+    const int half = hd >> 1;
+    const int n_q = c->n_q;
+    const int n_kv = c->n_kv;
+    const int qkv_stride = (n_q + 2 * n_kv) * hd;
+    for (int t = t0; t < t1; ++t) {
+        const int b = c->tok_seq[t];
+        const int pos = c->tok_pos[t];
+        const int sl = c->seq_lens[b];
+        const int off = c->seq_offs[b];
+        const float* row = c->qkv + static_cast<size_t>(t) * qkv_stride;
+        const float* cs = c->cos_t + static_cast<size_t>(pos) * half;
+        const float* sn = c->sin_t + static_cast<size_t>(pos) * half;
+        const size_t q_seq_base = static_cast<size_t>(off) * n_q;
+        const size_t kv_seq_base = static_cast<size_t>(off) * n_kv;
+        for (int qh = 0; qh < n_q; ++qh) {
+            const float* src = row + static_cast<size_t>(qh) * hd;
+            float* dst = c->q_bhld + (q_seq_base + static_cast<size_t>(qh) * sl + pos) * hd;
+            rmsnorm_rope_head(src, c->w_qn, cs, sn, dst, hd, c->eps);
+        }
+        for (int kh = 0; kh < n_kv; ++kh) {
+            const float* src = row + static_cast<size_t>(n_q + kh) * hd;
+            float* dst = c->k_bhld + (kv_seq_base + static_cast<size_t>(kh) * sl + pos) * hd;
+            rmsnorm_rope_head(src, c->w_kn, cs, sn, dst, hd, c->eps);
+        }
+        for (int kh = 0; kh < n_kv; ++kh) {
+            const float* src = row + static_cast<size_t>(n_q + n_kv + kh) * hd;
+            float* dst = c->v_bhld + (kv_seq_base + static_cast<size_t>(kh) * sl + pos) * hd;
+            rms_norm_row(src, nullptr, dst, hd, c->eps);
+        }
+    }
+}
+
+struct SdpaPackedAccCtx {
+    const Eg2TierVTable* vt;
+    const float* Q;
+    const float* K;
+    const float* V;
+    float* att_out;
+    float* scores_all;
+    const int32_t* seq_offs;
+    const int32_t* seq_lens;
+    int C;
+    size_t scores_stride;
+    int hd;
+    int n_q;
+    int n_kv;
+    int is_swa;
+    int sliding_window;
+    int total_tasks;
+    std::atomic<int> next_task;
+
+    SdpaPackedAccCtx(
+        const Eg2TierVTable* vt_, const float* Q_, const float* K_, const float* V_,
+        float* att_out_, float* scores_all_, const int32_t* seq_offs_, const int32_t* seq_lens_,
+        int C_, size_t scores_stride_, int hd_, int n_q_, int n_kv_, int is_swa_, int sliding_window_, int total_tasks_
+    ) : vt(vt_), Q(Q_), K(K_), V(V_), att_out(att_out_), scores_all(scores_all_),
+        seq_offs(seq_offs_), seq_lens(seq_lens_), C(C_), scores_stride(scores_stride_), hd(hd_),
+        n_q(n_q_), n_kv(n_kv_), is_swa(is_swa_), sliding_window(sliding_window_),
+        total_tasks(total_tasks_), next_task(0) {}
+};
+
+static void sdpa_packed_acc_worker(void* raw, int tid) {
+    auto* c = static_cast<SdpaPackedAccCtx*>(raw);
+    const int grp = c->n_q / c->n_kv;
+    const int out_stride = c->n_q * c->hd;
+    float* scores_buf = c->scores_all + static_cast<size_t>(tid) * c->scores_stride;
+    while (true) {
+        const int task_id = c->next_task.fetch_add(1, std::memory_order_relaxed);
+        if (task_id >= c->total_tasks) break;
+        const int b = task_id / c->n_q;
+        const int qh = task_id % c->n_q;
+        const int kh = qh / grp;
+        const int sl = c->seq_lens[b];
+        const int off = c->seq_offs[b];
+        c->vt->sdpa_head(
+            c->Q + (static_cast<size_t>(off) * c->n_q + static_cast<size_t>(qh) * sl) * c->hd,
+            c->K + (static_cast<size_t>(off) * c->n_kv + static_cast<size_t>(kh) * sl) * c->hd,
+            c->V + (static_cast<size_t>(off) * c->n_kv + static_cast<size_t>(kh) * sl) * c->hd,
+            c->att_out + static_cast<size_t>(off) * out_stride,
+            sl, c->hd, out_stride, qh * c->hd, c->is_swa, c->sliding_window, scores_buf
+        );
+    }
+}
+
+struct PoolProjAccCtx {
+    const float* xn;
+    const float* emb_proj;
+    const int32_t* seq_offs;
+    const int32_t* seq_lens;
+    const int32_t* seq_orig;
+    float* out_vecs;
+    float* pooled_all;
+    float* proj_all;
+    int C;
+    int H;
+    int eff_dim;
+    int n_tasks;
+};
+
+static void pool_proj_acc_worker(void* raw, int tid) {
+    const auto* c = static_cast<const PoolProjAccCtx*>(raw);
+    float* pooled = c->pooled_all + static_cast<size_t>(tid) * c->H;
+    float* proj = c->proj_all + static_cast<size_t>(tid) * c->eff_dim;
+    for (int b = tid; b < c->C; b += c->n_tasks) {
+        const int off = c->seq_offs[b];
+        const int sl = c->seq_lens[b];
+        std::memset(pooled, 0, static_cast<size_t>(c->H) * sizeof(float));
+        for (int s = 0; s < sl; ++s) {
+            const float* xr = c->xn + static_cast<size_t>(off + s) * c->H;
+#if EG2_ENGINE_NEON
+            int d = 0;
+            for (; d + 8 <= c->H; d += 8) {
+                vst1q_f32(pooled + d, vaddq_f32(vld1q_f32(pooled + d), vld1q_f32(xr + d)));
+                vst1q_f32(pooled + d + 4, vaddq_f32(vld1q_f32(pooled + d + 4), vld1q_f32(xr + d + 4)));
+            }
+            for (; d + 4 <= c->H; d += 4) {
+                vst1q_f32(pooled + d, vaddq_f32(vld1q_f32(pooled + d), vld1q_f32(xr + d)));
+            }
+            for (; d < c->H; ++d) pooled[d] += xr[d];
+#else
+            for (int d = 0; d < c->H; ++d) pooled[d] += xr[d];
+#endif
+        }
+        const float inv_s = 1.0f / static_cast<float>(sl);
+        for (int d = 0; d < c->H; ++d) pooled[d] *= inv_s;
+
+        double norm_sq = 0.0;
+        for (int d = 0; d < c->eff_dim; ++d) {
+            const float* ew = c->emb_proj + static_cast<size_t>(d) * c->H;
+            const float acc = dot_f32_engine(pooled, ew, c->H);
+            proj[d] = acc;
+            norm_sq += static_cast<double>(acc) * static_cast<double>(acc);
+        }
+        const float inv_norm = static_cast<float>(1.0 / std::sqrt(norm_sq > 1e-12 ? norm_sq : 1e-12));
+        float* dst = c->out_vecs + static_cast<size_t>(c->seq_orig[b]) * c->eff_dim;
+        for (int d = 0; d < c->eff_dim; ++d) dst[d] = proj[d] * inv_norm;
+    }
+}
+
+static int eg2_forward_packed_accfull_chunk(
+    Eg2Model* m,
+    WsLease& lease,
+    const std::shared_ptr<const RopeBuf>* ropes,
+    const float* h_concat,
+    const size_t* orig_tok_offs,
+    const int32_t* chunk_orig_idx,
+    const int32_t* chunk_seq_lens,
+    int C,
+    int M,
+    int max_sl,
+    int eff_dim,
+    int eff_threads,
+    float* out_vecs
+) {
+    Eg2Workspace* ws = lease.ws;
+    const int H = m->H;
+    const int I = m->I;
+    const int L = m->L;
+    const int n_q = m->num_q_heads;
+
+    ws->ensure(M, L, H, I, n_q, m->max_qkv, m->max_hd, m->max_kv, m->max_k, m->E);
+    const size_t w_buf_floats = m->acc_dequant_floats;
+    if (ws->acc_dequant_f32.count < w_buf_floats) {
+        ws->acc_dequant_f32.resize(w_buf_floats);
+    }
+    const int sdpa_tasks = (eff_threads < C * n_q) ? eff_threads : (C * n_q);
+    const size_t scores_stride = (static_cast<size_t>(max_sl) + 15ULL) & ~15ULL;
+    ws->sdpa_scores.resize(static_cast<size_t>(std::max(n_q, sdpa_tasks)) * scores_stride);
+    const int nt_pool = (eff_threads < C) ? eff_threads : C;
+    ws->pooled.resize(static_cast<size_t>(std::max(1, nt_pool)) * H);
+    ws->proj.resize(static_cast<size_t>(std::max(1, nt_pool)) * eff_dim);
+    m->update_ws_actual(ws, &lease.reserved_bytes);
+
+    float* w_buf = ws->acc_dequant_f32.ptr;
+
+    std::vector<int32_t> chunk_offs(static_cast<size_t>(C));
+    std::vector<int32_t> tok_seq(static_cast<size_t>(M));
+    std::vector<int32_t> tok_pos(static_cast<size_t>(M));
+
+    int cur = 0;
+    bool contiguous = true;
+    for (int b = 0; b < C; ++b) {
+        chunk_offs[static_cast<size_t>(b)] = cur;
+        const int sl = chunk_seq_lens[b];
+        if (b > 0 && orig_tok_offs[chunk_orig_idx[b]] !=
+                orig_tok_offs[chunk_orig_idx[b - 1]] + static_cast<size_t>(chunk_seq_lens[b - 1])) {
+            contiguous = false;
+        }
+        for (int p = 0; p < sl; ++p) {
+            tok_seq[static_cast<size_t>(cur + p)] = b;
+            tok_pos[static_cast<size_t>(cur + p)] = p;
+        }
+        cur += sl;
+    }
+
+    if (contiguous && C > 0) {
+        std::memcpy(
+            ws->h.ptr,
+            h_concat + orig_tok_offs[chunk_orig_idx[0]] * static_cast<size_t>(H),
+            static_cast<size_t>(M) * H * sizeof(float)
+        );
+    } else {
+        for (int b = 0; b < C; ++b) {
+            std::memcpy(
+                ws->h.ptr + static_cast<size_t>(chunk_offs[static_cast<size_t>(b)]) * H,
+                h_concat + orig_tok_offs[chunk_orig_idx[b]] * static_cast<size_t>(H),
+                static_cast<size_t>(chunk_seq_lens[b]) * H * sizeof(float)
+            );
+        }
+    }
+
+    run_linear_accfull(ws->h.ptr, m->ple_proj, ws->pl_raw.ptr, M, eff_threads, w_buf, w_buf_floats);
+    {
+        const int nt_ple = (eff_threads < L) ? eff_threads : L;
+        PleNormCtx pctx{
+            ws->pl_raw.ptr, m->ple_norm.data(), ws->pl_layers.ptr,
+            M, L, H, 1.0f / std::sqrt(static_cast<float>(H)), m->eps, nt_ple
+        };
+        if (nt_ple > 1 && M * L >= 16) {
+            acc_parallel_for(nt_ple, ple_norm_worker, &pctx);
+        } else {
+            pctx.n_threads = 1;
+            ple_norm_worker(&pctx, 0);
+        }
+    }
+    rms_norm_rows_acc(ws->h.ptr, m->layers[0].in_ln.data(), ws->xn.ptr, M, H, m->eps, eff_threads);
+
+    for (int li = 0; li < L; ++li) {
+        const Eg2LayerWeights& ld = m->layers[static_cast<size_t>(li)];
+        const int hd = ld.head_dim;
+        const int n_kv = ld.n_kv_heads;
+
+        run_linear_accfull(ws->xn.ptr, ld.qkv, ws->qkv.ptr, M, eff_threads, w_buf, w_buf_floats);
+
+        const RopeBuf& rt = *ropes[static_cast<size_t>(ld.rope_idx)];
+        {
+            const int nt_qk = (eff_threads < M) ? eff_threads : M;
+            QkRopePackedAccCtx qkctx{
+                ws->qkv.ptr, rt.cos_tab.data(), rt.sin_tab.data(),
+                ld.qn.data(), ld.kn.data(),
+                ws->q_bhld.ptr, ws->k_bhld.ptr, ws->v_bhld.ptr,
+                tok_seq.data(), tok_pos.data(),
+                chunk_offs.data(), chunk_seq_lens,
+                M, hd, n_q, n_kv, m->eps, nt_qk
+            };
+            if (nt_qk > 1 && M >= 16) {
+                acc_parallel_for(nt_qk, qk_rope_packed_acc_worker, &qkctx);
+            } else {
+                qkctx.n_tasks = 1;
+                qk_rope_packed_acc_worker(&qkctx, 0);
+            }
+        }
+
+        {
+            const int total_sdpa = C * n_q;
+            const int nt_sdpa = (eff_threads < total_sdpa) ? eff_threads : total_sdpa;
+            SdpaPackedAccCtx sctx(
+                &m->vt, ws->q_bhld.ptr, ws->k_bhld.ptr, ws->v_bhld.ptr,
+                ws->att_out.ptr, ws->sdpa_scores.ptr,
+                chunk_offs.data(), chunk_seq_lens,
+                C, scores_stride, hd, n_q, n_kv, ld.is_swa, ld.sliding_window, total_sdpa
+            );
+            if (nt_sdpa > 1 && M >= 8) {
+                acc_parallel_for(nt_sdpa, sdpa_packed_acc_worker, &sctx);
+            } else {
+                sdpa_packed_acc_worker(&sctx, 0);
+            }
+        }
+
+        run_linear_accfull(ws->att_out.ptr, ld.o, ws->ao.ptr, M, eff_threads, w_buf, w_buf_floats);
+        fused_res_rms_acc(ws->h.ptr, ws->ao.ptr, ld.pa_ln.data(), ld.pff_ln.data(), ws->h1.ptr, ws->m_in.ptr, M, H, m->eps, 1.0f, eff_threads);
+
+        run_linear_accfull(ws->m_in.ptr, ld.gu, ws->gu.ptr, M, eff_threads, w_buf, w_buf_floats);
+        {
+            const int nt_g = (eff_threads < M) ? eff_threads : M;
+            if (nt_g > 1 && M >= 8) {
+                GegluCtx gctx{&m->vt, ws->gu.ptr, ws->act.ptr, M, I, nt_g};
+                acc_parallel_for(nt_g, geglu_worker, &gctx);
+            } else {
+                m->vt.geglu_rows(ws->gu.ptr, ws->act.ptr, 0, M, I);
+            }
+        }
+
+        run_linear_accfull(ws->act.ptr, ld.dn, ws->dn.ptr, M, eff_threads, w_buf, w_buf_floats);
+        fused_res_rms_acc(ws->h1.ptr, ws->dn.ptr, ld.poff_ln.data(), nullptr, ws->h2.ptr, nullptr, M, H, m->eps, 1.0f, eff_threads);
+
+        run_linear_accfull(ws->h2.ptr, ld.pg, ws->pg.ptr, M, eff_threads, w_buf, w_buf_floats);
+        const float* pl_li = ws->pl_layers.ptr + static_cast<size_t>(li) * M * H;
+        {
+            const int nt_pg = (eff_threads < M) ? eff_threads : M;
+            if (nt_pg > 1 && M >= 16) {
+                PleGateCtx pgctx{&m->vt, ws->pg.ptr, pl_li, ws->pm.ptr, M, H, nt_pg};
+                acc_parallel_for(nt_pg, ple_gate_worker, &pgctx);
+            } else {
+                m->vt.ple_gate_rows(ws->pg.ptr, pl_li, ws->pm.ptr, 0, M, H);
+            }
+        }
+
+        run_linear_accfull(ws->pm.ptr, ld.pp, ws->pp.ptr, M, eff_threads, w_buf, w_buf_floats);
+        const float* next_ln = (li + 1 < L) ? m->layers[static_cast<size_t>(li + 1)].in_ln.data() : m->final_norm.data();
+        fused_res_rms_acc(ws->h2.ptr, ws->pp.ptr, ld.pple_ln.data(), next_ln, ws->h.ptr, ws->xn.ptr, M, H, m->eps, ld.scalar, eff_threads);
+    }
+
+    {
+        PoolProjAccCtx ppctx{
+            ws->xn.ptr, m->emb_proj.data(),
+            chunk_offs.data(), chunk_seq_lens, chunk_orig_idx,
+            out_vecs, ws->pooled.ptr, ws->proj.ptr,
+            C, H, eff_dim, nt_pool
+        };
+        if (nt_pool > 1 && C >= 2) {
+            acc_parallel_for(nt_pool, pool_proj_acc_worker, &ppctx);
+        } else {
+            ppctx.n_tasks = 1;
+            pool_proj_acc_worker(&ppctx, 0);
+        }
+    }
+    return 0;
+}
+
+static int eg2_choose_acc_mcap_locked(const Eg2Model* m, uint64_t avail, int eff_threads) {
+    const uint64_t target = (avail < Eg2Model::kAccTargetSingleWsBytes)
+        ? avail
+        : Eg2Model::kAccTargetSingleWsBytes;
+    static constexpr int kCaps[] = {1024, 512, 256, 128, 64, 32};
+    for (int cand : kCaps) {
+        if (m->est_ws_bytes(cand, /*for_acc=*/true, eff_threads) <= target) {
+            return cand;
+        }
+    }
+    const uint64_t fixed = m->est_ws_bytes(1, /*for_acc=*/true, eff_threads);
+    if (fixed >= avail || m->ws_bytes_per_tok == 0ULL) return 32;
+    const uint64_t extra = (avail - fixed) / m->ws_bytes_per_tok;
+    const int cap = static_cast<int>(1ULL + extra);
+    return (cap > 1024) ? 1024 : (cap < 1 ? 1 : cap);
+}
+
+static int eg2_forward_accfull_batch(
+    Eg2Model* m,
+    const std::shared_ptr<const RopeBuf>* ropes,
+    const float* h_concat,
+    const size_t* orig_tok_offs,
+    const int32_t* seq_lens,
+    int n_seqs,
+    size_t /*total_toks*/,
+    int /*max_sl*/,
+    int eff_dim,
+    int eff_threads,
+    float* out_vecs
+) {
+    struct Bin {
+        std::vector<int32_t> orig_idx;
+        std::vector<int32_t> lens;
+        int total = 0;
+        int max_l = 0;
+    };
+
+    std::vector<int32_t> pending(static_cast<size_t>(n_seqs));
+    for (int i = 0; i < n_seqs; ++i) pending[static_cast<size_t>(i)] = i;
+
+    while (!pending.empty()) {
+        size_t pend_toks = 0;
+        int pend_max_sl = 0;
+        for (int32_t idx : pending) {
+            const int sl = seq_lens[idx];
+            pend_toks += static_cast<size_t>(sl);
+            if (sl > pend_max_sl) pend_max_sl = sl;
+        }
+
+        // Wait for minimum budget, pick dynamic M_cap, and atomically reserve workspace if all fit <= M_cap.
+        const int min_wait_s = (pend_toks < 64ULL) ? static_cast<int>(pend_toks) : 64;
+        const uint64_t min_need = m->est_ws_bytes(min_wait_s, /*for_acc=*/true, eff_threads);
+
+        int m_cap = 1024;
+        std::vector<int32_t> oversized;
+        std::vector<int32_t> packable;
+        std::vector<Bin> bins;
+        WsLease pack_lease;
+        std::vector<Eg2Workspace*> to_delete;
+
+        {
+            std::unique_lock<std::mutex> lk(m->ws_mu);
+            m->ws_cv.wait(lk, [&]() {
+                return m->active_ws_bytes == 0ULL ||
+                       m->active_ws_bytes + min_need <= Eg2Model::kMaxRetainedWsBytes;
+            });
+            const uint64_t avail = (Eg2Model::kMaxRetainedWsBytes > m->active_ws_bytes)
+                ? (Eg2Model::kMaxRetainedWsBytes - m->active_ws_bytes)
+                : 0ULL;
+            m_cap = eg2_choose_acc_mcap_locked(m, avail, eff_threads);
+
+            oversized.reserve(pending.size());
+            packable.reserve(pending.size());
+            for (int32_t idx : pending) {
+                if (seq_lens[idx] > m_cap) oversized.push_back(idx);
+                else packable.push_back(idx);
+            }
+
+            if (oversized.empty()) {
+                int ws_req = 0;
+                if (pend_toks <= static_cast<size_t>(m_cap)) {
+                    Bin b;
+                    b.orig_idx = packable;
+                    b.lens.reserve(packable.size());
+                    for (int32_t idx : packable) b.lens.push_back(seq_lens[idx]);
+                    b.total = static_cast<int>(pend_toks);
+                    b.max_l = pend_max_sl;
+                    ws_req = b.total;
+                    bins.push_back(std::move(b));
+                } else {
+                    std::stable_sort(packable.begin(), packable.end(), [&](int32_t a, int32_t b) {
+                        return seq_lens[a] > seq_lens[b];
+                    });
+                    for (int32_t idx : packable) {
+                        const int sl = seq_lens[idx];
+                        bool placed = false;
+                        for (auto& bin : bins) {
+                            if (bin.total + sl <= m_cap) {
+                                bin.orig_idx.push_back(idx);
+                                bin.lens.push_back(sl);
+                                bin.total += sl;
+                                if (sl > bin.max_l) bin.max_l = sl;
+                                placed = true;
+                                break;
+                            }
+                        }
+                        if (!placed) {
+                            Bin nb;
+                            nb.orig_idx.push_back(idx);
+                            nb.lens.push_back(sl);
+                            nb.total = sl;
+                            nb.max_l = sl;
+                            bins.push_back(std::move(nb));
+                        }
+                    }
+                    for (const auto& bin : bins) {
+                        if (bin.total > ws_req) ws_req = bin.total;
+                    }
+                }
+
+                // Only retain warm workspaces for normal-length sequences (max_sl <= 512, ws_req <= 1024).
+                // One-off giant sequences (S > 512) never pollute or cannibalize the warm cache.
+                const bool allow_retain = (pend_max_sl <= 512 && ws_req <= 1024);
+                const uint64_t need_bytes = m->est_ws_bytes(ws_req, /*for_acc=*/true, eff_threads);
+                Eg2Workspace* ws = nullptr;
+                uint64_t reserved = need_bytes;
+                if (allow_retain) {
+                    uint64_t picked_bytes = 0ULL;
+                    ws = m->pop_free_ws_locked(ws_req, /*for_acc=*/true, need_bytes, &picked_bytes);
+                    if (ws && picked_bytes > reserved) reserved = picked_bytes;
+                }
+                if (!ws) ws = new Eg2Workspace();
+                m->active_ws_bytes += reserved;
+                m->evict_idle_locked(to_delete);
+                const uint64_t tot = m->active_ws_bytes + m->cached_ws_bytes_sum;
+                if (tot > m->peak_ws_bytes) m->peak_ws_bytes = tot;
+                pack_lease = WsLease(m, ws, reserved, allow_retain);
+            }
+        }
+        for (Eg2Workspace* d : to_delete) delete d;
+
+        if (!oversized.empty()) {
+            // Never split a single sequence across an attention boundary. Run oversized sequences
+            // individually with a dedicated budget-checked lease, then release before packable items.
+            int max_over_sl = 0;
+            for (int32_t idx : oversized) {
+                if (seq_lens[idx] > max_over_sl) max_over_sl = seq_lens[idx];
+            }
+            {
+                const bool over_retain = (max_over_sl <= 512);
+                WsLease over_lease = m->acquire_ws_lease(max_over_sl, /*for_acc=*/true, over_retain, eff_threads);
+                for (int32_t idx : oversized) {
+                    int32_t one_idx = idx;
+                    int32_t one_len = seq_lens[idx];
+                    const int rc = eg2_forward_packed_accfull_chunk(
+                        m, over_lease, ropes, h_concat, orig_tok_offs,
+                        &one_idx, &one_len, 1, one_len, one_len,
+                        eff_dim, eff_threads, out_vecs
+                    );
+                    if (rc != 0) return rc;
+                }
+            }
+            pending = std::move(packable);
+            continue;
+        }
+
+        for (const auto& bin : bins) {
+            const int rc = eg2_forward_packed_accfull_chunk(
+                m, pack_lease, ropes, h_concat, orig_tok_offs,
+                bin.orig_idx.data(), bin.lens.data(),
+                static_cast<int>(bin.orig_idx.size()), bin.total, bin.max_l,
+                eff_dim, eff_threads, out_vecs
+            );
+            if (rc != 0) return rc;
+        }
+        pending.clear();
+    }
+    return 0;
+}
+
+#endif // EG2_USE_ACCELERATE_AMX
 
 } // namespace
 
@@ -2860,6 +4176,7 @@ EG2_PUBLIC void* eg2_cpu_model_create(
     m->eps = rms_norm_eps;
     m->vt = vt;
     m->unblocked = unblocked;
+    m->is_neon_packed = (!unblocked && std::strcmp(resolved_name, "neon") == 0);
     m->backend_name = resolved_name;
     m->layers.resize(static_cast<size_t>(num_layers));
     m->max_k = std::max(hidden_size, intermediate_size);
@@ -2911,6 +4228,30 @@ EG2_PUBLIC void* eg2_cpu_model_create(
         2ULL * static_cast<uint64_t>(m->max_k) +
         static_cast<uint64_t>(m->max_k >> 5) * sizeof(float);
     m->ws_bytes_per_tok = f_per_tok * sizeof(float) + q_per_tok;
+#if EG2_USE_ACCELERATE_AMX
+    size_t max_lin = static_cast<size_t>((num_layers * hidden_size + 7) & ~7) * static_cast<size_t>(hidden_size);
+    auto consider_lin = [&](int n, int k) {
+        const size_t n_aligned = static_cast<size_t>((n + 7) & ~7);
+        const size_t elems = n_aligned * static_cast<size_t>(k);
+        if (elems > max_lin) max_lin = elems;
+    };
+    for (int li = 0; li < num_layers; ++li) {
+        const Eg2LayerWeights& ld = m->layers[static_cast<size_t>(li)];
+        const int qkv_n = (num_q_heads + 2 * ld.n_kv_heads) * ld.head_dim;
+        const int o_k = num_q_heads * ld.head_dim;
+        consider_lin(qkv_n, hidden_size);
+        consider_lin(hidden_size, o_k);
+        consider_lin(2 * intermediate_size, hidden_size);
+        consider_lin(hidden_size, intermediate_size);
+        consider_lin(hidden_size, hidden_size);
+    }
+    const size_t min_tile_elems = 8ULL * static_cast<size_t>(m->max_k);
+    size_t want_acc = (max_lin < Eg2Model::kAccMaxBufFloats) ? max_lin : Eg2Model::kAccMaxBufFloats;
+    if (want_acc < min_tile_elems) want_acc = min_tile_elems;
+    m->acc_dequant_floats = want_acc;
+#else
+    m->acc_dequant_floats = 0;
+#endif
     const int det_t = eg2_detect_threads();
     m->max_cached_ws = (det_t > 16) ? det_t : 16;
     return m;
@@ -2939,6 +4280,23 @@ EG2_PUBLIC uint64_t eg2_cpu_model_weight_bytes(const void* handle) {
 EG2_PUBLIC uint64_t eg2_cpu_model_workspace_bytes(const void* handle) {
     const auto* m = static_cast<const Eg2Model*>(handle);
     return m ? m->cached_ws_bytes() : 0ULL;
+}
+
+EG2_PUBLIC uint64_t eg2_cpu_model_peak_workspace_bytes(const void* handle) {
+    const auto* m = static_cast<const Eg2Model*>(handle);
+    return m ? m->peak_ws_bytes_val() : 0ULL;
+}
+
+EG2_PUBLIC int eg2_cpu_amx_compiled(void) {
+    return EG2_USE_ACCELERATE_AMX;
+}
+
+EG2_PUBLIC uint64_t eg2_cpu_acc_dequant_buf_bytes(void) {
+#if EG2_USE_ACCELERATE_AMX
+    return static_cast<uint64_t>(Eg2Model::kAccMaxBufFloats) * sizeof(float);
+#else
+    return 0ULL;
+#endif
 }
 
 EG2_PUBLIC int eg2_cpu_model_set_global(
@@ -3092,11 +4450,24 @@ EG2_PUBLIC int eg2_cpu_model_forward_hidden(
     auto* m = static_cast<Eg2Model*>(handle);
     if (!m || !h_in || !out_vec || seq_len <= 0 || !m->global_loaded || !m->layers_loaded()) return -1;
     const int eff_dim = (out_dim <= 0 || out_dim > m->E) ? m->E : out_dim;
-    const int eff_threads = (n_threads > 0) ? n_threads : eg2_detect_threads();
+    int eff_threads = (n_threads > 0) ? n_threads : eg2_detect_threads();
+    if (eff_threads > 64) eff_threads = 64;
     std::vector<std::shared_ptr<const RopeBuf>> ropes;
     m->snapshot_ropes(seq_len, ropes);
-    ScopedWorkspace guard(m, m->acquire_ws(seq_len));
-    return eg2_forward_hidden_with_ws(m, guard.ws, ropes.data(), h_in, seq_len, eff_dim, eff_threads, out_vec);
+#if EG2_USE_ACCELERATE_AMX
+    if (!g_eg2_in_parallel && eg2_should_use_accfull(m, 1, static_cast<size_t>(seq_len), eff_threads)) {
+        const int32_t one_len = seq_len;
+        const size_t one_off = 0;
+        return eg2_forward_accfull_batch(
+            m, ropes.data(), h_in, &one_off, &one_len, 1,
+            static_cast<size_t>(seq_len), seq_len, eff_dim, eff_threads, out_vec
+        );
+    }
+#endif
+    WsLease lease = m->acquire_ws_lease(seq_len, /*for_acc=*/false, /*allow_retain=*/(seq_len <= 512), 1);
+    const int rc = eg2_forward_hidden_with_ws(m, lease.ws, ropes.data(), h_in, seq_len, eff_dim, eff_threads, out_vec);
+    m->update_ws_actual(lease.ws, &lease.reserved_bytes);
+    return rc;
 }
 
 EG2_PUBLIC int eg2_cpu_model_forward_hidden_batch(
@@ -3135,15 +4506,24 @@ EG2_PUBLIC int eg2_cpu_model_forward_hidden_batch(
     std::vector<std::shared_ptr<const RopeBuf>> ropes;
     m->snapshot_ropes(max_s, ropes);
 
+#if EG2_USE_ACCELERATE_AMX
+    if (!g_eg2_in_parallel && eg2_should_use_accfull(m, n_seqs, tot_toks, eff_threads)) {
+        return eg2_forward_accfull_batch(
+            m, ropes.data(), h_concat, tok_offs.data(), seq_lens, n_seqs,
+            tot_toks, max_s, eff_dim, eff_threads, out_vecs
+        );
+    }
+#endif
+
     const size_t H = static_cast<size_t>(m->H);
     const size_t E_eff = static_cast<size_t>(eff_dim);
 
     if (eff_threads <= 1 || g_eg2_in_parallel) {
-        ScopedWorkspace guard(m, m->acquire_ws(max_s));
+        WsLease lease = m->acquire_ws_lease(max_s, /*for_acc=*/false, /*allow_retain=*/(max_s <= 512), 1);
         for (int i = 0; i < n_seqs; ++i) {
             const int rc = eg2_forward_hidden_with_ws(
                 m,
-                guard.ws,
+                lease.ws,
                 ropes.data(),
                 h_concat + tok_offs[static_cast<size_t>(i)] * H,
                 seq_lens[i],
@@ -3153,6 +4533,7 @@ EG2_PUBLIC int eg2_cpu_model_forward_hidden_batch(
             );
             if (rc != 0) return rc;
         }
+        m->update_ws_actual(lease.ws, &lease.reserved_bytes);
         return 0;
     }
 
@@ -3168,7 +4549,7 @@ EG2_PUBLIC int eg2_cpu_model_forward_hidden_batch(
     // Hard concurrent scratch budget for SeqPar (strictly <= 256 MiB across active workers).
     // Cap candidate Phase-2 worker count per s_head so 64-core hosts never exceed the budget
     // and short suffixes are not over-constrained when rem < eff_threads.
-    constexpr uint64_t kSeqParScratchBudgetBytes = 256ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kSeqParScratchBudgetBytes = Eg2Model::kMaxRetainedWsBytes;
     const uint64_t per_tok = (m->ws_bytes_per_tok > 0ULL) ? m->ws_bytes_per_tok : 1ULL;
     const uint64_t ws_fixed = static_cast<uint64_t>(m->H + m->E) * sizeof(float);
 
@@ -3227,12 +4608,13 @@ EG2_PUBLIC int eg2_cpu_model_forward_hidden_batch(
 
     // Phase 1: Stragglers / long sequences / small-B fallback -> full intra-sequence MT
     if (best_split > 0) {
-        ScopedWorkspace mt_guard(m, m->acquire_ws(seq_lens[order[0]]));
+        const int max_p1_s = seq_lens[order[0]];
+        WsLease mt_lease = m->acquire_ws_lease(max_p1_s, /*for_acc=*/false, /*allow_retain=*/(max_p1_s <= 512), 1);
         for (int k = 0; k < best_split; ++k) {
             const int idx = order[static_cast<size_t>(k)];
             const int rc = eg2_forward_hidden_with_ws(
                 m,
-                mt_guard.ws,
+                mt_lease.ws,
                 ropes.data(),
                 h_concat + tok_offs[static_cast<size_t>(idx)] * H,
                 seq_lens[idx],
@@ -3242,12 +4624,17 @@ EG2_PUBLIC int eg2_cpu_model_forward_hidden_batch(
             );
             if (rc != 0) return rc;
         }
+        m->update_ws_actual(mt_lease.ws, &mt_lease.reserved_bytes);
     }
 
     // Phase 2: Balanced/short/medium suffix -> 1-barrier dynamic LPT sequence-parallel dispatch
     const int n_sp = n_seqs - best_split;
     if (n_sp > 0) {
-        const int nt_sp = (best_nt_sp >= 2) ? best_nt_sp : ((eff_threads < n_sp) ? eff_threads : n_sp);
+        const int want_nt = (best_nt_sp >= 2) ? best_nt_sp : ((eff_threads < n_sp) ? eff_threads : n_sp);
+        const int s_head = seq_lens[order[static_cast<size_t>(best_split)]];
+        std::vector<WsLease> sp_leases;
+        m->acquire_seqpar_leases(want_nt, s_head, sp_leases);
+        const int nt_sp = static_cast<int>(sp_leases.size());
         SeqParBatchCtx ctx(
             m,
             ropes.data(),
@@ -3255,11 +4642,15 @@ EG2_PUBLIC int eg2_cpu_model_forward_hidden_batch(
             tok_offs.data(),
             seq_lens,
             order.data() + best_split,
+            sp_leases.data(),
             n_sp,
             eff_dim,
             out_vecs
         );
         eg2_dispatch_parallel_for(nt_sp, seq_par_batch_worker, &ctx);
+        for (WsLease& ls : sp_leases) {
+            m->update_ws_actual(ls.ws, &ls.reserved_bytes);
+        }
         const int err = ctx.err.load(std::memory_order_relaxed);
         if (err != 0) return err;
     }
@@ -3303,6 +4694,15 @@ def _bind_eg2_lib_argtypes(lib: ctypes.CDLL) -> ctypes.CDLL:
 
     lib.eg2_cpu_model_workspace_bytes.argtypes = [ctypes.c_void_p]
     lib.eg2_cpu_model_workspace_bytes.restype = ctypes.c_uint64
+
+    lib.eg2_cpu_model_peak_workspace_bytes.argtypes = [ctypes.c_void_p]
+    lib.eg2_cpu_model_peak_workspace_bytes.restype = ctypes.c_uint64
+
+    lib.eg2_cpu_amx_compiled.argtypes = []
+    lib.eg2_cpu_amx_compiled.restype = ctypes.c_int
+
+    lib.eg2_cpu_acc_dequant_buf_bytes.argtypes = []
+    lib.eg2_cpu_acc_dequant_buf_bytes.restype = ctypes.c_uint64
 
     lib.eg2_cpu_model_set_global.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -3381,7 +4781,7 @@ def build_multi_isa_x86_eg2_shared_lib(
 
     hasher = hashlib.sha256()
     hasher.update(
-        f"eg2_multi_x86|{sys_name}|{arch_name}|{compiler_abi}|{' '.join(eng_flags)}|{' '.join(link_flags)}".encode()
+        f"eg2_multi_x86_v2|{sys_name}|{arch_name}|{compiler_abi}|{' '.join(eng_flags)}|{' '.join(link_flags)}".encode()
     )
     for tier in EG2_X86_TIERS:
         hasher.update(f"|{tier}:{' '.join(tier_flags[tier])}".encode())
@@ -3468,6 +4868,12 @@ def build_arm64_eg2_shared_lib(
     compiler_tag, compiler_abi = _compiler_fingerprint(cxx_path)
 
     has_neon = bool(enable_neon) and arch_name in ("arm64", "aarch64")
+    disable_acc = any(
+        f == "-DEG2_DISABLE_ACCELERATE"
+        or (f.startswith("-DEG2_DISABLE_ACCELERATE=") and f != "-DEG2_DISABLE_ACCELERATE=0")
+        for f in extra_list
+    )
+    use_accelerate = (sys.platform == "darwin") and (sys_name == "Darwin") and has_neon and (not disable_acc)
     eng_tier = "neon" if has_neon else "portable_cpp"
     eng_flags = [
         *eg2_compile_flags(eng_tier, shared=False, system=sys_name, arch=arch_name),
@@ -3475,6 +4881,7 @@ def build_arm64_eg2_shared_lib(
         "-fPIC",
         "-fvisibility=hidden",
         f"-DEG2_HAS_NEON_TIER={1 if has_neon else 0}",
+        *(["-DACCELERATE_NEW_LAPACK"] if use_accelerate else []),
         *extra_list,
     ]
     port_flags = [
@@ -3495,12 +4902,14 @@ def build_arm64_eg2_shared_lib(
     ]
 
     link_flags: list[str] = ["-shared"] if sys_name != "Darwin" else ["-dynamiclib", "-arch", "arm64"]
+    if use_accelerate:
+        link_flags.extend(["-framework", "Accelerate"])
     if sys_name == "Linux":
         link_flags.append("-pthread")
 
     hasher = hashlib.sha256()
     hasher.update(
-        f"eg2_arm64|{sys_name}|{arch_name}|{has_neon}|{compiler_abi}|{' '.join(eng_flags)}|{' '.join(port_flags)}|{' '.join(neon_flags)}".encode()
+        f"eg2_arm64_v2|{sys_name}|{arch_name}|{has_neon}|{use_accelerate}|{compiler_abi}|{' '.join(eng_flags)}|{' '.join(port_flags)}|{' '.join(neon_flags)}|{' '.join(link_flags)}".encode()
     )
     hasher.update(_EG2_ENGINE_CPP_SOURCE.encode("utf-8"))
     hasher.update(_EG2_TIER_CPP_SOURCE.encode("utf-8"))
@@ -3791,6 +5200,16 @@ class Eg2CpuQueryEncoder:
         if not self._handle:
             return 0
         return int(self._lib.eg2_cpu_model_workspace_bytes(self._handle))
+
+    @property
+    def peak_workspace_bytes(self) -> int:
+        if not self._handle:
+            return 0
+        return int(self._lib.eg2_cpu_model_peak_workspace_bytes(self._handle))
+
+    @property
+    def amx_compiled(self) -> bool:
+        return bool(self._lib.eg2_cpu_amx_compiled()) and (self.backend == "neon")
 
     @property
     def n_threads(self) -> int:
@@ -4507,6 +5926,7 @@ class Eg2NumpyFP32Encoder:
 
 
 __all__ = [
+    "EG2_AMX_ENV",
     "EG2_BACKEND_ENV",
     "EG2_EMBED_DIM",
     "EG2_FULL_LAYERS_24",
