@@ -394,6 +394,9 @@ class FastGemma4Engine:
         mtp_drafter: str | Path | bool | None = "auto",
         mtp_top_k: int = DEFAULT_MTP_TOP_K,
         mtp_draft_k: int | None = None,
+        playbook_adapter: str | Path | None = None,
+        playbook_id: str | None = None,
+        proud_basis: str | Path | None = None,
         local_files_only: bool = True,
         warmup: bool = True,
         warmup_ane: bool = False,
@@ -471,6 +474,23 @@ class FastGemma4Engine:
                 model_kwargs["allow_english_vocab_prune"] = True
             self.model = FastGemma4Model(**model_kwargs)
             self.tokenizer = FastGemma4Tokenizer(self.model.tokenizer_json)
+            self.playbook_gate: Any | None = None
+            self.default_playbook_id: str | None = playbook_id
+            if playbook_adapter is not None:
+                from .playbook_compiler import load_playbook_runtime_gate
+
+                self.playbook_gate = load_playbook_runtime_gate(
+                    self.model, playbook_adapter, playbook_id=playbook_id
+                )
+                if self.default_playbook_id is None:
+                    self.default_playbook_id = self.playbook_gate.loaded_playbook_id
+            self.proud_runtime: Any | None = None
+            if proud_basis is not None:
+                from fast_shared.subspace_adapter import ProudAdapterRuntime, load_proud_adapter_npz
+
+                self.proud_runtime = ProudAdapterRuntime(
+                    self.model, load_proud_adapter_npz(proud_basis)
+                )
             if bool(getattr(self.model, "enable_moe", False)):
                 self.model_name = "google/gemma-4-26B-A4B-it"
             elif getattr(self.model, "hidden_size", 1536) >= 5120 or getattr(self.model, "num_layers", 35) >= 60:
@@ -2137,6 +2157,8 @@ class FastGemma4Engine:
         profile: str | None = None,
         collect_telemetry: bool = False,
         collect_valid_lse: bool = False,
+        playbook_id: str | None = None,
+        use_proud_adapter: bool = True,
     ) -> GenerationItem:
         if images:
             return self._generate_multimodal(
@@ -2180,8 +2202,111 @@ class FastGemma4Engine:
             profile=profile,
             collect_telemetry=collect_telemetry,
             collect_valid_lse=collect_valid_lse,
+            playbook_id=playbook_id,
+            use_proud_adapter=use_proud_adapter,
         )
         return res.items[0]
+
+    def extract_kie(
+        self,
+        task_prompt: str,
+        images: Sequence[Any],
+        *,
+        transcript: str | None = None,
+        json_schema: str | dict[str, Any] | None = None,
+        system_prompt: str | None = None,
+        max_tokens: int = 512,
+        max_soft_tokens: int | None = None,
+        temperature: float = 0.0,
+        **kwargs: Any,
+    ) -> GenerationItem:
+        """Joint image+transcript schema-constrained KIE (`fast_gemma4.kie`, `fs-nglf`)."""
+        from .kie import build_joint_kie_prompt
+
+        joint_prompt = build_joint_kie_prompt(task_prompt, transcript)
+        return self.generate(
+            joint_prompt,
+            images=images,
+            max_soft_tokens=max_soft_tokens,
+            system_prompt=system_prompt,
+            json_schema=json_schema,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            **kwargs,
+        )
+
+    def score_multi_question(
+        self,
+        document_text: str,
+        questions: Sequence[str],
+        *,
+        system_prompt: str | None = None,
+        return_logits: bool = True,
+        drop_state_after_kv_layers: bool = True,
+        rope_mode: str = "auto",
+    ) -> dict[str, Any]:
+        """Single-pass block-isolated `[State | Q_1 | ... | Q_K]` scoring on Gemma-4 (`fast_gemma4.block_isolated`, `fs-lscu`)."""
+        from .block_isolated import prefill_block_isolated_gemma4
+
+        if not questions:
+            return {"num_questions": 0, "hidden": None, "logits": None}
+        prefix_str = f"{system_prompt}\n\n{document_text}" if system_prompt else document_text
+        state_ids = self.tokenizer.encode(prefix_str)
+        branch_ids_list = [self.tokenizer.encode(q) for q in questions]
+        with self._gpu_lock:
+            out = prefill_block_isolated_gemma4(
+                self.model,
+                state_ids,
+                branch_ids_list,
+                drop_state_after_kv_layers=drop_state_after_kv_layers,
+                rope_mode=rope_mode,  # type: ignore[arg-type]
+                return_logits=return_logits,
+                return_layout=True,
+            )
+        if return_logits:
+            hidden, logits, layout = out  # type: ignore[misc]
+        else:
+            hidden, layout = out  # type: ignore[misc]
+            logits = None
+        return {
+            "num_questions": len(questions),
+            "state_len": int(layout.state_len),
+            "total_len": int(layout.total_len),
+            "hidden": hidden,
+            "logits": logits,
+        }
+
+    def _enter_batch_adapters(
+        self,
+        *,
+        playbook_id: str | None,
+        enable_thinking: bool,
+        use_proud_adapter: bool,
+    ) -> tuple[Any | None, Any | None]:
+        """Activate reversible batch-scoped playbook & PROUD adapters (`fs-bdfx`, `fs-6d0m`)."""
+        pb_gate = getattr(self, "playbook_gate", None)
+        pb_decision = None
+        if pb_gate is not None:
+            eff_pb = playbook_id if playbook_id is not None else getattr(self, "default_playbook_id", None)
+            pb_decision = pb_gate.apply_request_gate(
+                playbook_id=eff_pb,
+                enable_thinking=bool(enable_thinking),
+            )
+            if pb_decision.active and not pb_gate.is_merged:
+                pb_gate.merge_for_batch(playbook_id=eff_pb, enable_thinking=bool(enable_thinking))
+        pr_rt = getattr(self, "proud_runtime", None)
+        if pr_rt is not None and use_proud_adapter and not bool(enable_thinking):
+            pr_rt.merge_for_batch()
+        return pb_gate, pr_rt
+
+    @staticmethod
+    def _exit_batch_adapters(pb_gate: Any | None, pr_rt: Any | None) -> None:
+        if pr_rt is not None and pr_rt.is_merged:
+            pr_rt.unmerge_after_batch()
+        if pb_gate is not None:
+            if pb_gate.is_merged:
+                pb_gate.unmerge_after_batch()
+            pb_gate.bundle.set_enabled(False)
 
     def run_rolling(
         self,
@@ -2504,9 +2629,87 @@ class FastGemma4Engine:
         profile: str | None = None,
         collect_telemetry: bool = False,
         collect_valid_lse: bool = False,
+        playbook_id: str | None = None,
+        use_proud_adapter: bool = True,
     ) -> GenerationBatchResult:
         if not prompts:
             return GenerationBatchResult(items=[], stats={"docs_per_sec": 0.0, "decode_tok_s": 0.0})
+
+        pb_gate, pr_rt = self._enter_batch_adapters(
+            playbook_id=playbook_id,
+            enable_thinking=bool(enable_thinking),
+            use_proud_adapter=bool(use_proud_adapter),
+        )
+        try:
+            return self._generate_batch_inner(
+                prompts,
+                system_prompt=system_prompt,
+                json_schema=json_schema,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                seed=seed,
+                mode=mode,
+                speculative=speculative,
+                batch_size=batch_size,
+                compact=compact,
+                use_chat_template=use_chat_template,
+                enable_thinking=enable_thinking,
+                reasoning_effort=reasoning_effort,
+                reasoning_budget=reasoning_budget,
+                thinking_budget_tokens=thinking_budget_tokens,
+                answer_max_tokens=answer_max_tokens,
+                auto_answer_reserve=auto_answer_reserve,
+                whitespace_flexible=whitespace_flexible,
+                max_whitespace_run=max_whitespace_run,
+                per_doc_grammars=per_doc_grammars,
+                images_list=images_list,
+                max_soft_tokens=max_soft_tokens,
+                use_ane_ring=use_ane_ring,
+                ane_cohort_size=ane_cohort_size,
+                enable_ff_jump=enable_ff_jump,
+                kv_i8=kv_i8,
+                profile=profile,
+                collect_telemetry=collect_telemetry,
+                collect_valid_lse=collect_valid_lse,
+            )
+        finally:
+            self._exit_batch_adapters(pb_gate, pr_rt)
+
+    def _generate_batch_inner(
+        self,
+        prompts: Sequence[PromptInput],
+        *,
+        system_prompt: str | None = None,
+        json_schema: str | dict[str, Any] | None = None,
+        max_tokens: int = 512,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        seed: int = 42,
+        mode: str | None = None,
+        speculative: bool | None = None,
+        batch_size: int | None = None,
+        compact: bool = True,
+        use_chat_template: bool = True,
+        enable_thinking: bool = False,
+        reasoning_effort: str | None = None,
+        reasoning_budget: int | None = None,
+        thinking_budget_tokens: int | None = None,
+        answer_max_tokens: int | None = None,
+        auto_answer_reserve: bool = True,
+        whitespace_flexible: bool | None = None,
+        max_whitespace_run: int | None = None,
+        per_doc_grammars: Sequence[str | dict[str, Any] | Any | None] | None = None,
+        images_list: Sequence[Sequence[Any] | Any | None] | None = None,
+        max_soft_tokens: int | None = None,
+        use_ane_ring: bool | str = "auto",
+        ane_cohort_size: int = 16,
+        enable_ff_jump: bool = True,
+        kv_i8: bool | str | None = None,
+        profile: str | None = None,
+        collect_telemetry: bool = False,
+        collect_valid_lse: bool = False,
+    ) -> GenerationBatchResult:
 
         if images_list is not None:
             if len(images_list) != len(prompts):

@@ -373,6 +373,7 @@ class FastQwen4Engine:
         l5_dir: str | Path | None = None,
         l5_backend: str = "auto",
         l5_fused_swiglu_min_rows: int = 256,
+        proud_basis: str | Path | None = None,
         **load_options,
     ):
         if prefill_chunk_size < 1:
@@ -455,6 +456,11 @@ class FastQwen4Engine:
             else:
                 self._model_dir = getattr(model, "_model_dir", None)
             self.model = model
+            self.proud_runtime: Any | None = None
+            if proud_basis is not None:
+                from fast_shared.subspace_adapter import ProudAdapterRuntime, load_proud_adapter_npz
+
+                self.proud_runtime = ProudAdapterRuntime(self.model, load_proud_adapter_npz(proud_basis))
             self._e8_dir = getattr(model, "_e8_dir", None)
             self._e8_backend = getattr(model, "_e8_backend", None)
             self._l5_dir = getattr(model, "_l5_dir", None)

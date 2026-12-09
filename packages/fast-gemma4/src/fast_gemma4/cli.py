@@ -70,6 +70,9 @@ def _make_engine(args: argparse.Namespace) -> FastGemma4Engine:
         kv_i8=_resolve_cli_kv_i8(args),
         kv_sketch_k=(int(args.kv_sketch_k) if getattr(args, "kv_sketch_k", 0) else None),
         kv_sketch_min_seq_len=getattr(args, "kv_sketch_min_len", None),
+        playbook_adapter=getattr(args, "playbook_adapter", None),
+        playbook_id=getattr(args, "playbook_id", None),
+        proud_basis=getattr(args, "proud_basis", None),
         mtp_drafter=mtp_ref,
         warmup=not getattr(args, "no_warmup", False),
         warmup_ane=bool(getattr(args, "mode", "auto") == "hetero"),
@@ -138,6 +141,12 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         sys_txt = Path(args.system_file).read_text(encoding="utf-8") if getattr(args, "system_file", None) else args.system
         schema_str = Path(args.schema).read_text(encoding="utf-8") if args.schema else None
         prompt: object = json.loads(Path(args.messages_json).read_text(encoding="utf-8")) if args.messages_json else args.prompt
+        transcript_val = getattr(args, "transcript", None)
+        if transcript_val and isinstance(prompt, str):
+            from .kie import build_joint_kie_prompt
+
+            tr_text = Path(transcript_val).read_text(encoding="utf-8") if Path(transcript_val).is_file() else str(transcript_val)
+            prompt = build_joint_kie_prompt(prompt, tr_text)
         spec = True if args.speculative else (False if args.no_speculative else None)
         item = eng.generate(
             prompt,  # type: ignore[arg-type]
@@ -154,6 +163,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             answer_max_tokens=getattr(args, "answer_max_tokens", None),
             whitespace_flexible=args.whitespace_flexible,
             max_whitespace_run=getattr(args, "json_max_whitespace", None),
+            playbook_id=getattr(args, "playbook_id", None),
         )
         if args.json:
             payload: dict[str, object] = {
@@ -324,6 +334,9 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         kv_i8=_resolve_cli_kv_i8(args),
         kv_sketch_k=(int(args.kv_sketch_k) if getattr(args, "kv_sketch_k", 0) else None),
         kv_sketch_min_seq_len=getattr(args, "kv_sketch_min_len", None),
+        playbook_adapter=getattr(args, "playbook_adapter", None),
+        playbook_id=getattr(args, "playbook_id", None),
+        proud_basis=getattr(args, "proud_basis", None),
         allow_english_vocab_prune=bool(getattr(args, "allow_english_vocab_prune", False)),
         warmup=True,
         warmup_ane=False,
@@ -398,6 +411,9 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         kv_i8=_resolve_cli_kv_i8(args),
         kv_sketch_k=(int(args.kv_sketch_k) if getattr(args, "kv_sketch_k", 0) else None),
         kv_sketch_min_seq_len=getattr(args, "kv_sketch_min_len", None),
+        playbook_adapter=getattr(args, "playbook_adapter", None),
+        playbook_id=getattr(args, "playbook_id", None),
+        proud_basis=getattr(args, "proud_basis", None),
         allow_english_vocab_prune=bool(getattr(args, "allow_english_vocab_prune", False)),
         warmup=True,
         warmup_ane=(not args.skip_ane),
@@ -536,6 +552,54 @@ def _add_model_args(subparser: argparse.ArgumentParser) -> None:
         default=None,
         help="Opt-in local path or HF repo for the Gemma-4 E2B MTP drafter (strictly gated to B=1..4, T=0)",
     )
+    subparser.add_argument(
+        "--playbook-adapter",
+        default=None,
+        help="Opt-in compiled scoped playbook adapter (.safetensors) with reversible batch merge (fs-6d0m, fs-bdfx)",
+    )
+    subparser.add_argument(
+        "--playbook-id",
+        default=None,
+        help="Playbook ID for PlaybookAdapterRuntimeGate activation (hard-bypassed on mismatch or enable_thinking)",
+    )
+    subparser.add_argument(
+        "--proud-basis",
+        default=None,
+        help="Opt-in proud_basis.npz anti-forgetting subspace adapter with reversible batch merge (fs-c3tf, fs-bdfx)",
+    )
+
+
+def _cmd_multi_question(args: argparse.Namespace) -> int:
+    eng = _make_engine(args)
+    try:
+        doc_txt = Path(args.document_file).read_text(encoding="utf-8") if args.document_file else args.document
+        sys_txt = Path(args.system_file).read_text(encoding="utf-8") if getattr(args, "system_file", None) else args.system
+        res = eng.score_multi_question(
+            doc_txt,
+            list(args.questions),
+            system_prompt=sys_txt,
+            return_logits=True,
+        )
+        logits = res["logits"]
+        top_ids = []
+        if logits is not None:
+            import numpy as np
+
+            top_ids = [int(x) for x in np.argmax(np.asarray(logits), axis=-1).tolist()]
+        print(
+            json.dumps(
+                {
+                    "num_questions": res["num_questions"],
+                    "state_len": res["state_len"],
+                    "total_len": res["total_len"],
+                    "top_token_ids": top_ids,
+                },
+                indent=2,
+            )
+        )
+    finally:
+        eng.close()
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -564,6 +628,7 @@ def build_parser() -> argparse.ArgumentParser:
     gn.add_argument("--system-file", default=None)
     gn.add_argument("--messages-json", default=None)
     gn.add_argument("--image", action="append", default=None, help="Attach image file path (repeatable)")
+    gn.add_argument("--transcript", default=None, help="Optional OCR transcript text or file path for joint image+transcript KIE (fs-nglf)")
     gn.add_argument("--max-soft-tokens", type=int, default=None, help="Soft vision token budget per image")
     gn.add_argument("--schema", default=None, help="Path to JSON Schema file")
     gn.add_argument("--max-tokens", type=int, default=512)
@@ -585,6 +650,17 @@ def build_parser() -> argparse.ArgumentParser:
     gn.add_argument("--no-warmup", action="store_true")
     gn.add_argument("--json", action="store_true")
     gn.set_defaults(func=_cmd_generate)
+
+    mq = sub.add_parser("multi-question", help="Single-pass block-isolated multi-question scoring over one shared document (fs-lscu)")
+    _add_model_args(mq)
+    mq.add_argument("--document", default="", help="Document text to score questions against")
+    mq.add_argument("--document-file", default=None, help="Path to document text file")
+    mq.add_argument("--system", default=None)
+    mq.add_argument("--system-file", default=None)
+    mq.add_argument("--question", dest="questions", action="append", required=True, help="Question branch to score (repeatable)")
+    mq.add_argument("--mode", choices=("auto", "gpu", "hetero"), default="gpu")
+    mq.add_argument("--no-warmup", action="store_true")
+    mq.set_defaults(func=_cmd_multi_question)
 
     ex = sub.add_parser("extract", help="Batch-extract structured JSON from JSON/JSONL file into JSONL")
     _add_model_args(ex)

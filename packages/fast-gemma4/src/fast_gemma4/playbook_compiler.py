@@ -1351,6 +1351,8 @@ def compile_playbook_adapter(
     clean_replay_records: Sequence[Mapping[str, Any]],
     config: PlaybookCompileConfig | None = None,
     output_dir: str | Path | None = None,
+    ood_guard: Any | None = None,
+    ood_eval_fn: Callable[[int], float] | None = None,
 ) -> PlaybookCompileResult:
     """Compile a domain playbook into a scoped KV-shared nullspace-projected `r=16` adapter.
 
@@ -1568,6 +1570,16 @@ def compile_playbook_adapter(
             opt_step += 1
             del acc_grads
 
+            if ood_guard is not None:
+                cur_anchor = rp_losses[-1] if rp_losses else None
+                cur_ood = float(ood_eval_fn(opt_step)) if callable(ood_eval_fn) else None
+                dec = ood_guard.check_step(opt_step, ood_score=cur_ood, anchor_loss=cur_anchor)
+                if dec.should_abort:
+                    ood_aborted_reason = dec.reason
+                    break
+        if locals().get("ood_aborted_reason") is not None:
+            break
+
     bundle.eval()
     leak_final = bundle.measure_all_nullspace_leaks(u_k_np)
     if leak_final["max_rel_frob_leak"] > cfg.max_nullspace_leak:
@@ -1589,6 +1601,8 @@ def compile_playbook_adapter(
         "nullspace_leak_init": leak_init,
         "nullspace_leak_final": leak_final,
         "final_norm_clamp": last_clamp,
+        "ood_aborted": locals().get("ood_aborted_reason") is not None,
+        "ood_abort_reason": locals().get("ood_aborted_reason"),
         "compile_wall_sec": round(time.perf_counter() - t0, 3),
     }
 
@@ -1607,3 +1621,29 @@ def compile_playbook_adapter(
         metrics=metrics,
         adapter_path=adapter_path,
     )
+
+
+def load_playbook_runtime_gate(
+    model: Any,
+    adapter_path: str | Path,
+    *,
+    playbook_id: str | None = None,
+) -> PlaybookAdapterRuntimeGate:
+    """Load a persisted `playbook_*.safetensors` + `.meta.json` into a safe `PlaybookAdapterRuntimeGate` (`fs-bdfx`)."""
+    src = Path(adapter_path).expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"Playbook adapter file not found: {src}")
+    meta_path = src.with_suffix(".meta.json")
+    meta: dict[str, Any] = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+    eff_id = str(playbook_id or meta.get("playbook_id") or src.stem)
+    cfg = PlaybookCompileConfig(
+        playbook_id=eff_id,
+        rank=int(meta.get("rank", 16)),
+        scale=float(meta.get("scale", 2.0)),
+        target_keys=tuple(meta.get("target_keys", ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"))),
+        layers_only_kv_shared=bool(meta.get("layers_only_kv_shared", True)),
+        max_delta_rms_ratio=float(meta.get("max_delta_rms_ratio", 0.15)),
+    )
+    bundle = PlaybookAdapterBundle(model, config=cfg)
+    bundle.load_adapter(src)
+    return PlaybookAdapterRuntimeGate(model, bundle, loaded_playbook_id=eff_id)

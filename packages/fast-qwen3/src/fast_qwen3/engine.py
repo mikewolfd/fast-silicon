@@ -357,6 +357,7 @@ class FastQwen3Engine:
         allow_oversubscribe: bool = False,
         l5_dir: str | Path | None = None,
         l5_backend: str = "auto",
+        proud_basis: str | Path | None = None,
         warmup: bool = True,
     ) -> None:
         if l5_backend not in ("auto", "nax", "simdgroup"):
@@ -484,6 +485,11 @@ class FastQwen3Engine:
 
         if lora_adapter is not None:
             self.model.load_lora_adapter(lora_adapter)
+        self.proud_runtime: Any | None = None
+        if proud_basis is not None:
+            from fast_shared.subspace_adapter import ProudAdapterRuntime, load_proud_adapter_npz
+
+            self.proud_runtime = ProudAdapterRuntime(self.model, load_proud_adapter_npz(proud_basis))
 
         tok_real_vocab = int(self.tokenizer.backend_tokenizer.get_vocab_size(with_added_tokens=True))
         self._new_to_old: np.ndarray = (

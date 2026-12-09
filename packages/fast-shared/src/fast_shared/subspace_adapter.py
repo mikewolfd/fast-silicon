@@ -17,8 +17,12 @@ and helpers load lazily on first access via PEP 562 module `__getattr__`.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+import json
 import math
-from typing import Any, Literal
+from pathlib import Path
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 
 import numpy as np
 
@@ -641,3 +645,350 @@ def __getattr__(name: str) -> Any:
     ):
         return _build_mlx_adapter_classes()[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+# ---------------------------------------------------------------------------
+# PROUD Inference Loader (`proud_basis.npz`) & Batch-Scoped Reversible Hot-Swap (`fs-bdfx`)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ProudAdapterPayload:
+    """Pure-NumPy deserialized `proud_basis.npz` adapter bundle (zero MLX import required)."""
+
+    adapter_id: str
+    deltas: dict[str, np.ndarray]  # target key -> dense [d_out, d_in] float32 delta (or B @ P_fixed^T)
+    p_fixed: dict[str, np.ndarray] = field(default_factory=dict)
+    b_weights: dict[str, np.ndarray] = field(default_factory=dict)
+    norm_clamp_ratio: float | None = DEFAULT_RESIDUAL_CLAMP_RATIO
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+def save_proud_adapter_npz(
+    path: str | Path,
+    *,
+    p_fixed: Mapping[str, np.ndarray],
+    b_weights: Mapping[str, np.ndarray],
+    adapter_id: str = "proud_v1",
+    norm_clamp_ratio: float | None = DEFAULT_RESIDUAL_CLAMP_RATIO,
+    metadata: Mapping[str, Any] | None = None,
+) -> Path:
+    """Save PROUD adapter factors `(P_fixed [d_in, r], B [d_out, r])` into a portable `proud_basis.npz`."""
+    dest = Path(path).expanduser()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    arrays: dict[str, np.ndarray] = {}
+    keys = sorted(set(p_fixed.keys()) | set(b_weights.keys()))
+    if not keys:
+        raise ValueError("save_proud_adapter_npz requires at least one target key")
+    for k in keys:
+        if k not in p_fixed or k not in b_weights:
+            raise ValueError(f"Target key {k!r} must exist in both p_fixed and b_weights")
+        p_arr = np.ascontiguousarray(np.asarray(p_fixed[k], dtype=np.float32))
+        b_arr = np.ascontiguousarray(np.asarray(b_weights[k], dtype=np.float32))
+        if p_arr.ndim != 2 or b_arr.ndim != 2 or p_arr.shape[1] != b_arr.shape[1]:
+            raise ValueError(f"Incompatible PROUD shapes for {k!r}: P={p_arr.shape}, B={b_arr.shape}")
+        arrays[f"P__{k}"] = p_arr
+        arrays[f"B__{k}"] = b_arr
+    meta_obj: dict[str, Any] = {
+        "schema": "fast-silicon-proud-basis-v1",
+        "adapter_id": str(adapter_id),
+        "target_keys": keys,
+        "norm_clamp_ratio": None if norm_clamp_ratio is None else float(norm_clamp_ratio),
+        **(dict(metadata) if metadata is not None else {}),
+    }
+    arrays["__meta_json__"] = np.array(json.dumps(meta_obj, sort_keys=True), dtype=np.str_)
+    np.savez(dest, **arrays)
+    return dest
+
+
+def load_proud_adapter_npz(path: str | Path) -> ProudAdapterPayload:
+    """Load a `proud_basis.npz` file on pure CPU and materialize exact FP32 linear deltas `B @ P^T`."""
+    src = Path(path).expanduser()
+    if not src.is_file():
+        raise FileNotFoundError(f"PROUD basis file not found: {src}")
+    with np.load(src, allow_pickle=False) as raw:
+        meta: dict[str, Any] = {}
+        if "__meta_json__" in raw:
+            meta = json.loads(str(raw["__meta_json__"].item()))
+        p_map: dict[str, np.ndarray] = {}
+        b_map: dict[str, np.ndarray] = {}
+        deltas: dict[str, np.ndarray] = {}
+        for k in raw.files:
+            if k.startswith("P__"):
+                p_map[k[3:]] = np.ascontiguousarray(raw[k], dtype=np.float32)
+            elif k.startswith("B__"):
+                b_map[k[3:]] = np.ascontiguousarray(raw[k], dtype=np.float32)
+            elif k.startswith("delta__"):
+                deltas[k[7:]] = np.ascontiguousarray(raw[k], dtype=np.float32)
+        if not p_map and "P_fixed" in raw and "B" in raw:
+            p_map["default"] = np.ascontiguousarray(raw["P_fixed"], dtype=np.float32)
+            b_map["default"] = np.ascontiguousarray(raw["B"], dtype=np.float32)
+        for tgt, p_arr in p_map.items():
+            if tgt not in b_map:
+                raise ValueError(f"Missing B__{tgt} matching P__{tgt} in {src}")
+            b_arr = b_map[tgt]
+            if p_arr.ndim != 2 or b_arr.ndim != 2 or p_arr.shape[1] != b_arr.shape[1]:
+                raise ValueError(f"Mismatched PROUD rank for {tgt!r}: P={p_arr.shape}, B={b_arr.shape}")
+            deltas[tgt] = np.ascontiguousarray(b_arr @ p_arr.T, dtype=np.float32)
+        if not deltas:
+            raise ValueError(f"No PROUD adapter tensors found in {src}")
+        return ProudAdapterPayload(
+            adapter_id=str(meta.get("adapter_id", src.stem)),
+            deltas=deltas,
+            p_fixed=p_map,
+            b_weights=b_map,
+            norm_clamp_ratio=meta.get("norm_clamp_ratio", DEFAULT_RESIDUAL_CLAMP_RATIO),
+            metadata=meta,
+        )
+
+
+def _resolve_model_target(model: Any, target_key: str) -> tuple[Any, str | int] | None:
+    """Resolve dotted/dict path (e.g. `layers.0.o_proj` or `l0_o_proj`) to `(parent, attr_or_key)`."""
+    if target_key.startswith("l") and "_" in target_key:
+        head, tail = target_key.split("_", 1)
+        if head[1:].isdigit() and hasattr(model, "layers"):
+            idx = int(head[1:])
+            layers = model.layers
+            if 0 <= idx < len(layers):
+                layer = layers[idx]
+                if isinstance(layer, Mapping) and tail in layer:
+                    return layer, tail
+                if hasattr(layer, tail):
+                    return layer, tail
+    cur: Any = model
+    parts = target_key.split(".")
+    for p in parts[:-1]:
+        if isinstance(cur, (list, tuple)) and p.isdigit():
+            idx = int(p)
+            if not (0 <= idx < len(cur)):
+                return None
+            cur = cur[idx]
+        elif isinstance(cur, Mapping) and p in cur:
+            cur = cur[p]
+        elif hasattr(cur, p):
+            cur = getattr(cur, p)
+        else:
+            return None
+    last = parts[-1]
+    if isinstance(cur, Mapping) and last in cur:
+        return cur, last
+    if hasattr(cur, last):
+        return cur, last
+    return None
+
+
+class ProudAdapterRuntime:
+    """Reversible batch-scoped `proud_basis.npz` hot-swap manager (0-ULP weight restoration on unmerge)."""
+
+    def __init__(self, model: Any, payload: ProudAdapterPayload) -> None:
+        self._model = model
+        self.payload = payload
+        self._saved: list[tuple[Any, str | int, Any]] = []
+        self._is_merged: bool = False
+
+    @property
+    def is_merged(self) -> bool:
+        return self._is_merged
+
+    @property
+    def adapter_id(self) -> str:
+        return self.payload.adapter_id
+
+    def merge_for_batch(self) -> int:
+        """Apply exact FP32/native weight deltas to matching target modules; returns count merged."""
+        if self._is_merged:
+            return len(self._saved)
+        saved: list[tuple[Any, str | int, Any]] = []
+        for key, delta_np in self.payload.deltas.items():
+            loc = _resolve_model_target(self._model, key)
+            if loc is None:
+                continue
+            parent, slot = loc
+            mod = parent[slot] if isinstance(parent, Mapping) else getattr(parent, str(slot))
+            if isinstance(mod, np.ndarray):
+                orig = mod.copy()
+                updated = (mod.astype(np.float32) + delta_np).astype(mod.dtype)
+                if isinstance(parent, dict):
+                    parent[slot] = updated
+                else:
+                    setattr(parent, str(slot), updated)
+                saved.append((parent, slot, orig))
+            elif hasattr(mod, "weight"):
+                w_orig = mod.weight
+                if isinstance(w_orig, np.ndarray):
+                    mod.weight = (w_orig.astype(np.float32) + delta_np).astype(w_orig.dtype)
+                    saved.append((mod, "weight", w_orig.copy()))
+                else:
+                    import mlx.core as mx
+
+                    w_dtype = w_orig.dtype
+                    d_mx = mx.array(delta_np, dtype=mx.float32)  # guard: allow-fp32
+                    if hasattr(mod, "scales") and hasattr(mod, "bits"):
+                        # Dequantize -> add delta -> re-quantize only if quantized Linear
+                        w_f32 = mx.dequantize(
+                            w_orig,
+                            mod.scales,
+                            getattr(mod, "biases", None),
+                            group_size=int(getattr(mod, "group_size", 64)),
+                            bits=int(getattr(mod, "bits", 4)),
+                        ).astype(mx.float32)
+                        w_new = (w_f32 + d_mx).astype(mod.scales.dtype)
+                        qw, qs, qb = mx.quantize(
+                            w_new,
+                            group_size=int(getattr(mod, "group_size", 64)),
+                            bits=int(getattr(mod, "bits", 4)),
+                        )
+                        saved.append((mod, "__qstate__", (w_orig, mod.scales, getattr(mod, "biases", None))))
+                        mod.weight = qw
+                        mod.scales = qs
+                        if qb is not None:
+                            mod.biases = qb
+                    else:
+                        saved.append((mod, "weight", w_orig))
+                        mod.weight = (w_orig.astype(mx.float32) + d_mx).astype(w_dtype)
+        self._saved = saved
+        self._is_merged = True
+        return len(saved)
+
+    def unmerge_after_batch(self) -> int:
+        """Restore exact 0-ULP original weights/tensors after a batch completes."""
+        if not self._is_merged:
+            return 0
+        restored = 0
+        for parent, slot, orig in reversed(self._saved):
+            if slot == "__qstate__":
+                qw, qs, qb = orig
+                parent.weight = qw
+                parent.scales = qs
+                if qb is not None:
+                    parent.biases = qb
+            elif isinstance(parent, dict):
+                parent[slot] = orig
+            else:
+                setattr(parent, str(slot), orig)
+            restored += 1
+        self._saved = []
+        self._is_merged = False
+        return restored
+
+    @contextmanager
+    def batch_scope(self, *, enabled: bool = True) -> Iterator[int]:
+        """Context manager applying reversible PROUD deltas strictly for one batch."""
+        if not enabled:
+            yield 0
+            return
+        n = self.merge_for_batch()
+        try:
+            yield n
+        finally:
+            self.unmerge_after_batch()
+
+
+# ---------------------------------------------------------------------------
+# Unified OOD / Anchor-Replay Early-Abort Training Guard (`fs-bdfx`)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class OodGuardDecision:
+    """Audit decision returned by `OodEarlyAbortGuard.check_step(...)`."""
+
+    step: int
+    should_abort: bool
+    reason: str
+    ood_drop: float | None = None
+    anchor_loss_ratio: float | None = None
+
+
+class OodForgettingAbortError(RuntimeError):
+    """Raised when `OodEarlyAbortGuard` aborts fine-tuning due to OOD or anchor-replay forgetting."""
+
+    def __init__(self, decision: OodGuardDecision) -> None:
+        self.decision = decision
+        super().__init__(
+            f"OOD early-abort at step {decision.step}: {decision.reason} "
+            f"(ood_drop={decision.ood_drop}, anchor_loss_ratio={decision.anchor_loss_ratio})"
+        )
+
+
+class OodEarlyAbortGuard:
+    """Unified OOD / anchor-replay early-abort training guard (`fs-bdfx`).
+
+    Prevents silent narrow-SFT forgetting by aborting training when either:
+      1. Held-out OOD accuracy drops more than `max_ood_drop` below `baseline_ood_score`, or
+      2. Clean anchor-replay loss exceeds `max_anchor_loss_ratio * baseline_anchor_loss`
+         for `patience` consecutive evaluations.
+    """
+
+    def __init__(
+        self,
+        *,
+        baseline_ood_score: float | None = None,
+        baseline_anchor_loss: float | None = None,
+        max_ood_drop: float = 0.02,
+        max_anchor_loss_ratio: float = 1.35,
+        patience: int = 1,
+        raise_on_abort: bool = False,
+    ) -> None:
+        if max_ood_drop < 0.0:
+            raise ValueError(f"max_ood_drop must be >= 0, got {max_ood_drop}")
+        if max_anchor_loss_ratio <= 1.0:
+            raise ValueError(f"max_anchor_loss_ratio must be > 1.0, got {max_anchor_loss_ratio}")
+        if patience < 1:
+            raise ValueError(f"patience must be >= 1, got {patience}")
+        self.baseline_ood_score: float | None = (
+            None if baseline_ood_score is None else float(baseline_ood_score)
+        )
+        self.baseline_anchor_loss: float | None = (
+            None if baseline_anchor_loss is None else float(baseline_anchor_loss)
+        )
+        self.max_ood_drop: float = float(max_ood_drop)
+        self.max_anchor_loss_ratio: float = float(max_anchor_loss_ratio)
+        self.patience: int = int(patience)
+        self.raise_on_abort: bool = bool(raise_on_abort)
+        self._bad_streak: int = 0
+        self.history: list[OodGuardDecision] = []
+
+    def check_step(
+        self,
+        step: int,
+        *,
+        ood_score: float | None = None,
+        anchor_loss: float | None = None,
+    ) -> OodGuardDecision:
+        if ood_score is not None and self.baseline_ood_score is None:
+            self.baseline_ood_score = float(ood_score)
+        if anchor_loss is not None and self.baseline_anchor_loss is None:
+            self.baseline_anchor_loss = max(float(anchor_loss), 1e-8)
+
+        ood_drop: float | None = None
+        anchor_ratio: float | None = None
+        reasons: list[str] = []
+
+        if ood_score is not None and self.baseline_ood_score is not None:
+            ood_drop = float(self.baseline_ood_score) - float(ood_score)
+            if ood_drop > self.max_ood_drop:
+                reasons.append(f"ood_drop={ood_drop:.4f}>{self.max_ood_drop:.4f}")
+
+        if anchor_loss is not None and self.baseline_anchor_loss is not None:
+            anchor_ratio = float(anchor_loss) / max(float(self.baseline_anchor_loss), 1e-8)
+            if anchor_ratio > self.max_anchor_loss_ratio:
+                reasons.append(f"anchor_loss_ratio={anchor_ratio:.3f}>{self.max_anchor_loss_ratio:.3f}")
+
+        if reasons:
+            self._bad_streak += 1
+        else:
+            self._bad_streak = 0
+
+        should_abort = self._bad_streak >= self.patience and bool(reasons)
+        dec = OodGuardDecision(
+            step=int(step),
+            should_abort=should_abort,
+            reason="; ".join(reasons) if reasons else "ok",
+            ood_drop=ood_drop,
+            anchor_loss_ratio=anchor_ratio,
+        )
+        self.history.append(dec)
+        if should_abort and self.raise_on_abort:
+            raise OodForgettingAbortError(dec)
+        return dec

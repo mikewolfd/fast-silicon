@@ -20,6 +20,7 @@ def _add_common_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--model-dir", default=None, help=f"Local path, HF repo, or preset ({', '.join(sorted(MODEL_PRESETS))})")
     p.add_argument("--repo-id", default=DEFAULT_HF_REPO)
     p.add_argument("--lora", default=None, help="Optional PEFT / MLX LoRA adapter directory or .safetensors file")
+    p.add_argument("--proud-basis", default=None, help="Optional proud_basis.npz anti-forgetting adapter (fs-bdfx)")
     p.add_argument("--vocab-out", type=int, default=0, help="Optional pruned output vocab size for untied models")
     p.add_argument("--mode", default="auto", choices=("auto", "gpu"))
     p.add_argument("--allow-download", action="store_true", help="Allow pulling missing snapshot from Hugging Face")
@@ -55,6 +56,8 @@ def _make_engine(args: argparse.Namespace) -> FastQwen3Engine:
     if kv_sketch_k > 0:
         extra_kw["kv_sketch_k"] = kv_sketch_k
         extra_kw["kv_sketch_min_len"] = int(getattr(args, "kv_sketch_min_len", 16384))
+    if getattr(args, "proud_basis", None):
+        extra_kw["proud_basis"] = args.proud_basis
     return FastQwen3Engine(
         home=args.home,
         model_dir=args.model_dir,

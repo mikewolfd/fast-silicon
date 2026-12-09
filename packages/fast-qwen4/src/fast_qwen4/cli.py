@@ -73,6 +73,11 @@ def _add_common_model_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Use fused FP32 MoE router logits, softmax, top-k, and combine across all B>=1 to eliminate BF16 tie flips",
     )
+    parser.add_argument(
+        "--proud-basis",
+        default=None,
+        help="Optional proud_basis.npz anti-forgetting subspace adapter with reversible batch merge (fs-bdfx)",
+    )
 
 
 def _add_generation_args(
@@ -247,6 +252,8 @@ def _make_engine(args: argparse.Namespace, *, profile: str):
         kwargs["indexer_mode"] = indexer_mode
     if bool(getattr(args, "fp32_router", False)):
         kwargs["fp32_router"] = True
+    if getattr(args, "proud_basis", None):
+        kwargs["proud_basis"] = args.proud_basis
     return FastQwen4Engine(**kwargs)
 
 
