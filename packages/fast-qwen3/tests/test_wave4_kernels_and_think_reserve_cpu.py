@@ -368,7 +368,7 @@ def test_qwen3_engine_kv_sketch_supports_q8_and_q4_quarot_and_rejects_invalid_cp
         ("q8", "q8"),
         (True, "q8"),
         ("q4_quarot", "q4_quarot"),
-        ("auto", "bf16"),
+        ("auto", "q4_quarot"),
     ):
         eng = FastQwen3Engine(
             model=model,
@@ -380,6 +380,8 @@ def test_qwen3_engine_kv_sketch_supports_q8_and_q4_quarot_and_rejects_invalid_cp
             prefix_cache_mb=0,
         )
         try:
+            if kv_arg == "auto":
+                assert eng._resolve_kv_i8(1, 4096) == "bf16"
             resolved = eng._resolve_kv_i8(1, 32768)
             assert resolved == expected_mode, f"kv_i8={kv_arg!r} resolved to {resolved!r}, expected {expected_mode!r}"
             cache = model.make_cache(kv_step=256, kv_i8=resolved, **eng._kv_sketch_kwargs(1))

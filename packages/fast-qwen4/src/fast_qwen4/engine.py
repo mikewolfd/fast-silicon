@@ -399,7 +399,7 @@ def resolve_qsa_kv_mode(
     b_slots: int = 1,
     head_dim: int = 256,
 ) -> str:
-    """Resolve QSA KV precision (`fs-xmi1`), keeping `'bf16'` at `<= 8K` (`Dead-Ends Row 20/48`)."""
+    """Resolve QSA KV precision (`fs-xmi1`), keeping `'bf16'` at `<= 8K` (`Dead-Ends Row 20/48`) and `'q4_quarot'` on long-context/heavy-batch regimes."""
     mode = str(kv_mode)
     if mode not in _VALID_KV_MODES:
         raise ValueError(
@@ -412,7 +412,7 @@ def resolve_qsa_kv_mode(
     cap = max(1, int(capacity))
     slots = max(1, int(b_slots))
     if cap >= QSA_KV_AUTO_MIN_CAPACITY or (slots * cap) >= QSA_KV_AUTO_TOTAL_TOKENS:
-        return "q8"
+        return "q4_quarot"
     return "bf16"
 
 
@@ -430,7 +430,7 @@ class FastQwen4Engine:
         home=None,
         prefill_chunk_size=512,
         gdn_state_mode="fp32",
-        kv_mode="bf16",
+        kv_mode="auto",
         indexer_mode="auto",
         indexer_jensen_beta: float | None = None,
         load_mtp="auto",
@@ -635,7 +635,7 @@ class FastQwen4Engine:
                 load_qwen4_mtp(
                     self.model,
                     self._model_dir,
-                    fp32_router=bool(getattr(self.model, "_fp32_router", False)),
+                    fp32_router=bool(getattr(self.model, "_fp32_router", True)),
                 )
             except MTPWeightsMissingError:
                 self._mtp_unavailable = True

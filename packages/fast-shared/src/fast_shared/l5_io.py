@@ -44,6 +44,7 @@ from .kv_quant import (
 from .l5_lattice import (
     L5_DUAL_GRID_VALID_BOX_BITS,
     L5_VALID_BOX_BITS,
+    _resolve_dual_grid,
     _validate_dual_grid,
 )
 from .l5_metal import (
@@ -158,6 +159,18 @@ def _validate_l5_dual_grid(
     except ValueError as exc:
         suffix = f" in {context}" if context else ""
         raise ValueError(f"{exc}{suffix}") from exc
+
+
+def _resolve_l5_dual_grid(
+    box_bits: int,
+    dual_grid: Any,
+    *,
+    symmetric: bool = True,
+    context: str = "",
+) -> bool:
+    if isinstance(dual_grid, str) and dual_grid == "auto":
+        return _resolve_dual_grid(box_bits, "auto", symmetric=symmetric)
+    return _validate_l5_dual_grid(box_bits, dual_grid, symmetric=symmetric, context=context)
 
 
 def _validate_l5_rel_filename(rel: Any) -> str:
@@ -1743,7 +1756,7 @@ def save_l5_model_dir(
     grouped_min_tokens: int = DEFAULT_L5_GROUPED_MIN_TOKENS,
     fused_swiglu_min_rows: int = DEFAULT_L5_FUSED_SWIGLU_MIN_ROWS,
     chunk_rows: int = 8192,
-    dual_grid: bool = False,
+    dual_grid: bool | str = "auto",
     extra_metadata: Mapping[str, Any] | None = None,
     h_diag_map: Mapping[str, Any] | None = None,
     adaptive_fwht_gate: bool = False,
@@ -1770,7 +1783,8 @@ def save_l5_model_dir(
         raise ValueError(f"Expected boolean for symmetric, got {symmetric!r}")
     if not isinstance(use_subgain, bool):
         raise ValueError(f"Expected boolean for use_subgain, got {use_subgain!r}")
-    v_dg = _validate_l5_dual_grid(
+    is_auto_dg = isinstance(dual_grid, str) and dual_grid == "auto"
+    v_dg = _resolve_l5_dual_grid(
         v_bits, dual_grid, symmetric=symmetric, context="save_l5_model_dir"
     )
     _validate_l5_backend(backend)
@@ -1811,13 +1825,24 @@ def save_l5_model_dir(
             validated_entry = _validate_projection_spec_entry(s, raw_entry)
             eff_bits = int(validated_entry.get("box_bits", v_bits))
             eff_sym = bool(validated_entry.get("symmetric", symmetric))
-            eff_dg = validated_entry.get("dual_grid", v_dg)
-            _validate_l5_dual_grid(
-                eff_bits,
-                eff_dg,
-                symmetric=eff_sym,
-                context=f"projection_specs[{s!r}]",
-            )
+            if "dual_grid" in validated_entry:
+                _validate_l5_dual_grid(
+                    eff_bits,
+                    validated_entry["dual_grid"],
+                    symmetric=eff_sym,
+                    context=f"projection_specs[{s!r}]",
+                )
+            elif is_auto_dg:
+                eff_dg = _resolve_dual_grid(eff_bits, "auto", symmetric=eff_sym)
+                if eff_dg != v_dg:
+                    validated_entry["dual_grid"] = eff_dg
+            else:
+                _validate_l5_dual_grid(
+                    eff_bits,
+                    v_dg,
+                    symmetric=eff_sym,
+                    context=f"projection_specs[{s!r}]",
+                )
             norm_overrides[s] = validated_entry
 
     layer_files: dict[int, str] = {}
@@ -2415,7 +2440,7 @@ def save_l5_model_dir(
         rht_block_size=v_rbs,
         rht_seed=v_seed,
         projection_specs=recorded_specs or None,
-        dual_grid=bool(dual_grid),
+        dual_grid=v_dg,
         extra_metadata=extra_metadata,
     )
     return discover_l5_layer_files(l5_root, layers=target_layers)

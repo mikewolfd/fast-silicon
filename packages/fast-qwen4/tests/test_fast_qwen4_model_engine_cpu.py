@@ -208,7 +208,8 @@ def test_gdn_reference_and_storage(cfg, mode):
 def test_switch_glu_packing_and_router(cfg, bits):
     # Check the real expert count without real checkpoint dimensions.
     cfg = replace(cfg, num_experts=256, num_experts_per_tok=8)
-    layer = Qwen4SparseMoeBlock(cfg)
+    assert Qwen4SparseMoeBlock(cfg).fp32_router is True
+    layer = Qwen4SparseMoeBlock(cfg, fp32_router=False)
     layer.apply(lambda w: w.astype(mx.bfloat16))
     weight = {
         f"mlp.{k}": v
@@ -270,8 +271,13 @@ def test_switch_glu_packing_and_router(cfg, bits):
         closish(layer(x), expected)
     layer.fp32_router = True
     ids32, scores32 = layer.route(x)
+    x_f32 = x.astype(mx.float32)
+    w_f32_t = layer.gate.weight.astype(mx.float32).T
+    logits_row_f32 = mx.concatenate(
+        [x_f32[j : j + 1] @ w_f32_t for j in range(int(x_f32.shape[0]))], axis=0
+    )
     probs = mx.softmax(
-        x.astype(mx.float32) @ layer.gate.weight.astype(mx.float32).T,
+        logits_row_f32,
         axis=-1,
         precise=True,
     )

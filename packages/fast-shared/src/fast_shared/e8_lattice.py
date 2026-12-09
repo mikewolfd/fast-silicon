@@ -798,7 +798,7 @@ def quantize_e8_block(
     bits: int = 3,
     symmetric: bool = True,
     alpha_grid: tuple[float, ...] | None = None,
-    compand_mode: str = "none",
+    compand_mode: str = "auto",
     h_diag: Any | None = None,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
@@ -809,20 +809,29 @@ def quantize_e8_block(
     ``alpha`` minimizing reconstruction MSE on the exact Conway-Sloane bounded ``E_8`` codebook,
     then stores the closed-form optimal least-squares gain ``s = <w, y> / <y, y>`` in FP16.
 
+    ``compand_mode="auto"`` resolves to ``"wc1_c"`` for symmetric ``bits == 2`` and ``"none"``
+    for ``bits == 3`` (strictly preserving the Dead-End Row 70 ``E8-3b`` fence) or asymmetric
+    ``bits == 2``. Pass ``compand_mode="none"`` to opt out explicitly.
+
     When ``h_diag`` is supplied (``fs-gsny`` / ``fs-qiq5`` / ``fs-kg14``), delegates directly to
     ``fast_shared.weighted_cvp.quantize_e8_weighted_cvp`` (``compand_mode='none'``) or
     ``fast_shared.weighted_cvp.quantize_e8_2b_wc1_c_weighted`` (``bits == 2, symmetric=True,
     compand_mode='wc1_c'``) emitting the identical wire format.
 
-    When ``bits == 2`` and ``compand_mode == 'wc1_c'``, searches both signs ``(+w, -w)`` against
+    When ``bits == 2`` and ``eff_compand == 'wc1_c'``, searches both signs ``(+w, -w)`` against
     the non-uniform ``c_b1 = 1.75, shift_offset = -0.15625`` codebook and stores the mirrored
     sign directly in the IEEE-754 FP16 ``scales[g]`` sign bit (zero extra bytes).
     """
+    if bits not in (2, 3):
+        raise ValueError(f"Expected bits in {{2, 3}}, got {bits}")
+    eff_compand = (
+        ("wc1_c" if (bits == 2 and symmetric) else "none")
+        if compand_mode == "auto"
+        else compand_mode
+    )
+    _validate_e8_compand_mode(eff_compand, bits=bits, symmetric=symmetric)
     if h_diag is not None:
-        if bits not in (2, 3):
-            raise ValueError(f"Expected bits in {{2, 3}}, got {bits}")
-        _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
-        if compand_mode == "wc1_c":
+        if eff_compand == "wc1_c":
             from .weighted_cvp import quantize_e8_2b_wc1_c_weighted
 
             c_mx, s_mx = quantize_e8_2b_wc1_c_weighted(
@@ -853,9 +862,6 @@ def quantize_e8_block(
     e_dim, n_dim, k_dim = w_f64.shape
     if k_dim % E8_GROUP_SIZE != 0:
         raise ValueError(f"K={k_dim} must be divisible by {E8_GROUP_SIZE}")
-    if bits not in (2, 3):
-        raise ValueError(f"Expected bits in {{2, 3}}, got {bits}")
-    _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
 
     num_groups = k_dim // E8_GROUP_SIZE
     wg = w_f64.reshape(e_dim * n_dim * num_groups, E8_GROUP_SIZE // E8_DIM, E8_DIM)
@@ -868,7 +874,7 @@ def quantize_e8_block(
     best_c = np.zeros((g_tot, 8), dtype=np.uint32)
     best_s = np.zeros((g_tot,), dtype=np.float16)
 
-    if compand_mode == "wc1_c":
+    if eff_compand == "wc1_c":
         l0, l1 = _e8_wc1_c_levels()
         eff_alphas = (
             tuple(a * E8_2B_WC1_C_SPAN_RATIO for a in DEFAULT_E8_ALPHA_GRID_2B)

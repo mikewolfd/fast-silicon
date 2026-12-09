@@ -428,6 +428,15 @@ def pack_gpt_oss_layer_tensors(
         in_ln_w = _as_dtype(in_ln_w, bf16_dtype)
         pa_ln_w = _as_dtype(pa_ln_w, bf16_dtype)
 
+    r_w_packed = r_w
+    if not r_quant:
+        if bf16_dtype is not None and r_w.dtype == bf16_dtype:
+            r_w_packed = r_w
+        elif r_w.dtype in (f16_dtype, f32_dtype):
+            r_w_packed = r_w
+        else:
+            r_w_packed = _as_dtype(r_w, bf16_dtype if bf16_dtype is not None else f16_dtype)
+
     return {
         "is_full": (layer_type == "full_attention"),
         "in_ln": in_ln_w,
@@ -448,8 +457,7 @@ def pack_gpt_oss_layer_tensors(
         "o_quant": o_quant,
         "o_bits": o_bits,
         "o_gs": o_gs,
-        "r_w": r_w if r_quant else _as_dtype(r_w, f16_dtype),
-        "r_w_f32": None if r_quant else _as_dtype(r_w, f32_dtype),
+        "r_w": r_w_packed,
         "r_s": _as_dtype(r_s_raw, f16_dtype) if r_quant else None,
         "r_b": _as_dtype(weights[p + "mlp.router.biases"], f16_dtype) if r_quant else None,
         "r_bias": _as_dtype(weights[p + "mlp.router.bias"], f16_dtype),
@@ -1232,8 +1240,7 @@ class FastGptOssModel:
                 + bias_f32
             )
         else:
-            r_w = ld["r_w_f32"] if ld.get("r_w_f32") is not None else ld["r_w"]
-            rl = moe_gate_logits_fp32(pn_f32, r_w, bias=bias_f32)
+            rl = moe_gate_logits_fp32(pn_f32, ld["r_w"], bias=bias_f32)
         inds, scores = self._route_c(rl.reshape(-1, self.num_local_experts))
         return pn, inds, scores
 
@@ -1248,7 +1255,7 @@ class FastGptOssModel:
         k_pos = mx.arange(kv_len, dtype=mx.int32)[None, :]
         diff = q_pos - k_pos
         valid = (diff >= 0) & (diff < self.swa)
-        return mx.where(valid, mx.array(0.0, dtype=dtype), mx.array(-40000.0, dtype=dtype))
+        return mx.where(valid, mx.array(0.0, dtype=dtype), mx.array(-float("inf"), dtype=dtype))
 
     def _swa_prefill_attn(self, q: Any, k_att: Any, v_att: Any, ld: dict[str, Any]) -> Any:
         """Route `Apple10` (`NAX`) SWA prefill to `mx.fast.scaled_dot_product_attention(..., sinks=...)`

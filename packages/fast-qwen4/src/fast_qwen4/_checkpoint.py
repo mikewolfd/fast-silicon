@@ -932,7 +932,7 @@ def load_qwen4_model(
     vocab_remapper=None,
     active_vocab_size=None,
     cold_head=True,
-    fp32_router=False,
+    fp32_router=True,
     cold_expert_offload_ratio="auto",
     cold_expert_hot_ids=None,
     cold_expert_use_mmap=True,
@@ -1048,9 +1048,10 @@ def load_qwen4_model(
             "Cold-expert LRU offload is not supported on mixed-bit SwitchGLU layers; "
             "pass cold_expert_offload_ratio=0.0."
         )
-    model = Qwen4LanguageModel(config, load_mtp=load_mtp, fp32_router=fp32_router)
+    eff_fp32_router = bool(fp32_router)
+    model = Qwen4LanguageModel(config, load_mtp=load_mtp, fp32_router=eff_fp32_router)
     model._model_dir = directory
-    model._fp32_router = bool(fp32_router)
+    model._fp32_router = eff_fp32_router
     model._cold_expert_offload_ratio = (
         0.0 if all_layers_resident_custom else float(eff_offload_ratio)
     )
@@ -1295,7 +1296,9 @@ class _MtpLoadProxy:
         self.mtp = mtp
 
 
-def load_qwen4_mtp(model: Qwen4LanguageModel, model_dir, *, fp32_router: bool = False) -> Qwen4MTPModule:
+def load_qwen4_mtp(
+    model: Qwen4LanguageModel, model_dir, *, fp32_router: bool = True
+) -> Qwen4MTPModule:
     """Lazily load and validate only `mtp.*` tensors from `model_dir`, publishing after completion."""
     if model.mtp is not None:
         return model.mtp
@@ -1333,7 +1336,7 @@ def load_qwen4_mtp(model: Qwen4LanguageModel, model_dir, *, fp32_router: bool = 
     if missing := _REQUIRED_MTP_COMPONENTS - set(remaining.keys()):
         raise ValueError(f"Missing Qwen4 MTP checkpoint components: {sorted(missing)}")
 
-    candidate = Qwen4MTPModule(model.config, fp32_router=fp32_router)
+    candidate = Qwen4MTPModule(model.config, fp32_router=bool(fp32_router))
     proxy = _MtpLoadProxy(model.config, candidate)
     for path, entries in sorted(by_shard.items()):
         shard = mx.load(str(path))

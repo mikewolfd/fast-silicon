@@ -680,10 +680,11 @@ def test_quantize_l5_fused_g64_subgain_beats_plain_and_handles_edges(box_bits: i
     w[:, :, 32:64] *= 2.0
     w[:, :, 96:128] *= 0.5
 
+    exp_dg = box_bits in (4, 5)
     f_plain = quantize_l5_fused_g64_np(w, box_bits=box_bits, use_subgain=False, mode="fast")
     f_sg = quantize_l5_fused_g64_np(w, box_bits=box_bits, use_subgain=True, mode="fast")
-    w_plain = dequantize_l5_fused_g64_np(f_plain, box_bits=box_bits, use_subgain=False)
-    w_sg = dequantize_l5_fused_g64_np(f_sg, box_bits=box_bits, use_subgain=True)
+    w_plain = dequantize_l5_fused_g64_np(f_plain, box_bits=box_bits, use_subgain=False, dual_grid=exp_dg)
+    w_sg = dequantize_l5_fused_g64_np(f_sg, box_bits=box_bits, use_subgain=True, dual_grid=exp_dg)
 
     sig = float(np.mean(w * w))
     sqnr_plain = 10.0 * math.log10(sig / max(float(np.mean((w - w_plain) ** 2)), 1e-30))
@@ -696,9 +697,9 @@ def test_quantize_l5_fused_g64_subgain_beats_plain_and_handles_edges(box_bits: i
     w_edge[1, 32:] = rng.standard_normal(32).astype(np.float32)
     w_edge[2, :32] = rng.standard_normal(32).astype(np.float32)
     f_edge = quantize_l5_fused_g64_np(w_edge, box_bits=box_bits, use_subgain=True, mode="fast")
-    p_edge, _, _, _, _, _, _ = unpack_l5_fused_g64(f_edge, box_bits=box_bits)
+    p_edge, _, _, _, _, _, _ = unpack_l5_fused_g64(f_edge, box_bits=box_bits, dual_grid=exp_dg)
     assert bool(np.all(is_in_l5_int(p_edge, k_level=5)))
-    w_edge_hat = dequantize_l5_fused_g64_np(f_edge, box_bits=box_bits, use_subgain=True)
+    w_edge_hat = dequantize_l5_fused_g64_np(f_edge, box_bits=box_bits, use_subgain=True, dual_grid=exp_dg)
     assert float(np.max(np.abs(w_edge_hat[0]))) == 0.0
     assert np.all(np.isfinite(w_edge_hat))
 
@@ -719,8 +720,8 @@ def test_r5_box_gauge_adaptive_alpha_improves_heavy_tails_and_preserves_r4() -> 
     f_r5_static = quantize_l5_fused_g64_np(
         w_ht, box_bits=5, alpha_grid=DEFAULT_L5_ALPHA_GRID_R5, use_subgain=True, mode="fast"
     )
-    w_def = dequantize_l5_fused_g64_np(f_r5_default, box_bits=5, use_subgain=True)
-    w_stat = dequantize_l5_fused_g64_np(f_r5_static, box_bits=5, use_subgain=True)
+    w_def = dequantize_l5_fused_g64_np(f_r5_default, box_bits=5, use_subgain=True, dual_grid=True)
+    w_stat = dequantize_l5_fused_g64_np(f_r5_static, box_bits=5, use_subgain=True, dual_grid=True)
     sig = float(np.sum(w_ht * w_ht))
     sqnr_def = 10.0 * math.log10(sig / max(float(np.sum((w_ht - w_def) ** 2)), 1e-30))
     sqnr_stat = 10.0 * math.log10(sig / max(float(np.sum((w_ht - w_stat) ** 2)), 1e-30))

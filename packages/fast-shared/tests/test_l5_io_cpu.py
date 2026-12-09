@@ -292,6 +292,7 @@ def test_l5_linear_save_reload_zero_ulp_parity(
         box_bits=box_bits,
         symmetric=True,
         use_subgain=True,
+        dual_grid=orig.dual_grid,
         input_transform=input_transform,
         rht_block_size=64,
         rht_seed=777,
@@ -392,10 +393,12 @@ def test_l5_switch_glu_save_reload_zero_ulp_and_heterogeneous_specs(tmp_path: Pa
         kind="moe",
         layer_files={0: rel},
         box_bits=4,
+        dual_grid=gu_proj.dual_grid,
         input_transform="fwht64",
         projection_specs={
             "layers.0.mlp.switch_mlp.down_proj": {
                 "box_bits": 3,
+                "dual_grid": False,
                 "input_transform": "rht4096",
                 "rht_block_size": 64,
                 "rht_seed": 99,

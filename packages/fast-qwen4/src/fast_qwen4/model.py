@@ -1549,7 +1549,7 @@ class _SharedExpert(nn.Module):
 
 
 class Qwen4SparseMoeBlock(nn.Module):
-    def __init__(self, config: Qwen4Config, *, fp32_router=False):
+    def __init__(self, config: Qwen4Config, *, fp32_router: bool = True):
         super().__init__()
         h = config.hidden_size
         self.gate = nn.Linear(h, config.num_experts, bias=False)
@@ -1558,7 +1558,7 @@ class Qwen4SparseMoeBlock(nn.Module):
         self.shared_expert_gate = nn.Linear(h, 1, bias=False)
         self.top_k = config.num_experts_per_tok
         self.norm_topk_prob = config.norm_topk_prob
-        self.fp32_router = fp32_router
+        self.fp32_router = bool(fp32_router)
         object.__setattr__(self, "_sg_w_bf16", None)
 
     def pack(self, *, release_sources=False):
@@ -1674,8 +1674,6 @@ class Qwen4SparseMoeBlock(nn.Module):
             or self.gate.weight.shape[0] < 1
             or self.gate.weight.shape[1] != flat.shape[1]
             or self.gate.weight.dtype not in (mx.bfloat16, mx.float16, mx.float32)
-            or mx.default_device() != mx.gpu
-            or not mx.metal.is_available()
         ):
             return False
         bias = self.gate.get("bias")
@@ -1688,6 +1686,8 @@ class Qwen4SparseMoeBlock(nn.Module):
     def _can_fast_fp32_route(self, flat):
         if (
             not self._can_fast_fp32_gate(flat)
+            or mx.default_device() != mx.gpu
+            or not mx.metal.is_available()
             or flat.shape[1] != 2048
             or flat.dtype != mx.bfloat16
             or self.gate.weight.shape != (256, 2048)
@@ -1784,7 +1784,7 @@ class Qwen4SparseMoeBlock(nn.Module):
             y = self.switch_mlp(flat, indices)
             shared = self.shared_expert(flat)
             return y, scores, shared, shared_gate
-        if fast_b1 and self._can_fast_b1_route(flat):
+        if not self.fp32_router and fast_b1 and self._can_fast_b1_route(flat):
             sg_w = self._fast_sg_weight()
             logits = self.gate(flat)
             indices, scores, shared_gate = b1.moe_route_b1(
@@ -1810,7 +1810,7 @@ class Qwen4SparseMoeBlock(nn.Module):
     def __call__(self, x, *, fast_b1=False, exact=False):
         y, scores, shared, shared_gate = self.components(x, fast_b1=fast_b1, exact=exact)
         if self.fp32_router:
-            # Opt-in FP32 router+combine ablation: accumulate weighted experts and shared
+            # Exact FP32 router+combine: accumulate weighted experts and shared
             # expert in float32 before casting back to the residual activation dtype.
             routed = (
                 y.astype(mx.float32) * scores.astype(mx.float32)[..., None]
@@ -1829,7 +1829,7 @@ class Qwen4DecoderLayer(nn.Module):
         *,
         layer_type=None,
         enable_ple=True,
-        fp32_router=False,
+        fp32_router: bool = True,
     ):
         super().__init__()
         self.layer_type = layer_type or config.layer_types[layer_idx]
@@ -2124,7 +2124,7 @@ def _qsa_cache(
 class Qwen4MTPModule(nn.Module):
     """Predict from a new token embedding and the target's unmixed streams."""
 
-    def __init__(self, config: Qwen4Config, *, fp32_router=False):
+    def __init__(self, config: Qwen4Config, *, fp32_router: bool = True):
         super().__init__()
         h = config.hidden_size
         self.config = config
@@ -2600,16 +2600,17 @@ class Qwen4Cache:
 
 
 class Qwen4LanguageModel(nn.Module):
-    def __init__(self, config: Qwen4Config, *, load_mtp=False, fp32_router=False):
+    def __init__(self, config: Qwen4Config, *, load_mtp=False, fp32_router: bool = True):
         super().__init__()
+        eff_fp32_router = bool(fp32_router)
         self.config = config
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = [
-            Qwen4DecoderLayer(config, i, fp32_router=fp32_router)
+            Qwen4DecoderLayer(config, i, fp32_router=eff_fp32_router)
             for i in range(config.num_hidden_layers)
         ]
         self.hyper_connection_mixer = _mixer(config, use_combine=False)
-        self.mtp = Qwen4MTPModule(config, fp32_router=fp32_router) if load_mtp else None
+        self.mtp = Qwen4MTPModule(config, fp32_router=eff_fp32_router) if load_mtp else None
         self.active_vocab_size = min(ACTIVE_VOCAB_SIZE, config.vocab_size)
         self.lm_head = HeadRows(
             self.embed_tokens.weight[: self.active_vocab_size]
@@ -2621,7 +2622,7 @@ class Qwen4LanguageModel(nn.Module):
         self.ple_embeddings = {}
         self._fast_b1_weights = None
         self._model_dir = None
-        self._fp32_router = bool(fp32_router)
+        self._fp32_router = eff_fp32_router
         self._expert_offload_pool = None
         self._cold_expert_offload_ratio = 0.0
         self._e8_dir = None
