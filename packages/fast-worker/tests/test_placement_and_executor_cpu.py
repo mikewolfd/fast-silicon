@@ -1248,7 +1248,7 @@ def test_p1_p2_hardening_regressions(tmp_path: Path) -> None:
         assert explicit_caps_backend.allocator.available_cores == list(range(16))
 
     # P2-6: spec.mem_limit_gb overrides a different non-None spec.placement.mem_limit_gb.
-    m4_caps = HostPlacementCaps(
+    m4_caps_with_tp = HostPlacementCaps(
         system="Darwin",
         cpu_cores=14,
         perf_cores=10,
@@ -1259,7 +1259,22 @@ def test_p1_p2_hardening_regressions(tmp_path: Path) -> None:
         has_ionice=False,
         has_systemd_run=False,
     )
-    darwin_backend = DarwinTaskpolicyPlacement(m4_caps)
+    m4_caps_launch = (
+        m4_caps_with_tp
+        if sys.platform == "darwin"
+        else HostPlacementCaps(
+            system="Darwin",
+            cpu_cores=14,
+            perf_cores=10,
+            eff_cores=4,
+            has_taskpolicy=False,
+            has_caffeinate=False,
+            has_taskset=False,
+            has_ionice=False,
+            has_systemd_run=False,
+        )
+    )
+    darwin_backend = DarwinTaskpolicyPlacement(m4_caps_launch)
     recorded_reqs: list[PlacementRequest] = []
     real_plan = darwin_backend.plan
 
@@ -1281,7 +1296,17 @@ def test_p1_p2_hardening_regressions(tmp_path: Path) -> None:
         override_handle.wait(timeout=5.0)
     assert len(recorded_reqs) == 1
     assert recorded_reqs[0].mem_limit_gb == 2.0
-    assert override_handle.plan.argv_prefix == ["taskpolicy", "-m", "2048", "-P", "kill", "--"]
+    if sys.platform == "darwin":
+        assert override_handle.plan.argv_prefix == ["taskpolicy", "-m", "2048", "-P", "kill", "--"]
+    else:
+        assert DarwinTaskpolicyPlacement(m4_caps_with_tp).plan(recorded_reqs[0]).argv_prefix == [
+            "taskpolicy",
+            "-m",
+            "2048",
+            "-P",
+            "kill",
+            "--",
+        ]
 
     # P2-7: is_lock_busy never double-closes fd when reopen fails after EBADF/EINVAL.
     busy_file = tmp_path / "double_close.lock"

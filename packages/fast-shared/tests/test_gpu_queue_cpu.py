@@ -612,3 +612,223 @@ raise SystemExit(gq.main(sys.argv[1:]))
 
     running, queued = list_tickets(lock_path, queue_root=qroot)
     assert running == [] and queued == []
+
+
+def test_fast_worker_delegate_disabled_by_default_cpu(tmp_path: Path) -> None:
+    lock_path = tmp_path / "no_delegate.lock"
+    qroot = tmp_path / "no_delegate_queue"
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("FAST_WORKER_DELEGATE", "FAST_SILICON_GPU_LOCK_HELD_PATH", "M4_GPU_LOCK_HELD")
+    }
+    code = (
+        "import sys; "
+        "import fast_shared.gpu_queue as gq; "
+        f"rc = gq.main(['status', '--lock-path', {str(lock_path)!r}, '--queue-root', {str(qroot)!r}, '--json']); "
+        "assert rc == 0; "
+        "assert 'fast_worker' not in sys.modules, 'fast_worker must not be imported when FAST_WORKER_DELEGATE is unset'; "
+        "print('NO_DELEGATE_OK')"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "NO_DELEGATE_OK" in proc.stdout
+
+
+def test_fast_worker_delegate_run_and_status_translates_args_cpu(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import types
+    import fast_shared.gpu_queue as gq_mod
+
+    recorded: list[list[str]] = []
+
+    def _fake_fw_main(argv: list[str] | None = None) -> int:
+        recorded.append(list(argv or ()))
+        return 7 if (argv and argv[0] == "run") else 3
+
+    try:
+        import fast_worker.cli as fw_cli_mod
+
+        monkeypatch.setattr(fw_cli_mod, "main", _fake_fw_main)
+    except ImportError:
+        fake_pkg = types.ModuleType("fast_worker")
+        fake_cli = types.ModuleType("fast_worker.cli")
+        fake_cli.main = _fake_fw_main  # type: ignore[attr-defined]
+        fake_pkg.cli = fake_cli  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "fast_worker", fake_pkg)
+        monkeypatch.setitem(sys.modules, "fast_worker.cli", fake_cli)
+
+    monkeypatch.setenv("FAST_WORKER_DELEGATE", "1")
+    monkeypatch.setenv("FAST_WORKER_STATE_DIR", str(tmp_path / "fw_state"))
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD_PATH", raising=False)
+    monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
+
+    rc_run = gq_mod.main(
+        [
+            "run",
+            "--est-sec",
+            "42",
+            "--priority",
+            "-1",
+            "--label",
+            "smoke",
+            "--lock-path",
+            str(tmp_path / "custom.lock"),
+            "--quiet",
+            "--",
+            "echo",
+            "hi",
+        ]
+    )
+    assert rc_run == 7
+    assert recorded[-1] == [
+        "run",
+        "--profile",
+        "gpu",
+        "--est-sec",
+        "42.0",
+        "--priority",
+        "-1",
+        "--label",
+        "smoke",
+        "--quiet",
+        "--",
+        "echo",
+        "hi",
+    ]
+
+    rc_stat = gq_mod.main(
+        [
+            "status",
+            "--lock-path",
+            str(tmp_path / "custom.lock"),
+            "--json",
+        ]
+    )
+    assert rc_stat == 3
+    assert recorded[-1] == ["status", "--json"]
+
+
+def test_fast_worker_delegate_skips_when_lock_inherited_or_custom_lock_without_target_cpu(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import types
+    import fast_shared.gpu_queue as gq_mod
+
+    called: list[list[str]] = []
+
+    def _spy_fw_main(argv: list[str] | None = None) -> int:
+        called.append(list(argv or ()))
+        return 99
+
+    try:
+        import fast_worker.cli as fw_cli_mod
+
+        monkeypatch.setattr(fw_cli_mod, "main", _spy_fw_main)
+    except ImportError:
+        fake_pkg = types.ModuleType("fast_worker")
+        fake_cli = types.ModuleType("fast_worker.cli")
+        fake_cli.main = _spy_fw_main  # type: ignore[attr-defined]
+        fake_pkg.cli = fake_cli  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "fast_worker", fake_pkg)
+        monkeypatch.setitem(sys.modules, "fast_worker.cli", fake_cli)
+
+    # (a) Inherited M4_GPU_LOCK_HELD=1 MUST bypass delegation (zero re-submission loop!).
+    fake_default_lock = tmp_path / "default_m4.lock"
+    qroot = tmp_path / "inherited_q"
+    monkeypatch.setattr(gq_mod, "DEFAULT_LOCK_PATH", str(fake_default_lock))
+    monkeypatch.setenv("FAST_WORKER_DELEGATE", "1")
+    monkeypatch.setenv("FAST_WORKER_STATE_DIR", str(tmp_path / "fw_state"))
+    monkeypatch.setenv("M4_GPU_LOCK_HELD", "1")
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD_PATH", raising=False)
+
+    marker_a = tmp_path / "inherited_ran.txt"
+    rc_a = gq_mod.main(
+        [
+            "run",
+            "--est-sec",
+            "5",
+            "--lock-path",
+            str(fake_default_lock),
+            "--queue-root",
+            str(qroot),
+            "--quiet",
+            "--",
+            sys.executable,
+            "-c",
+            f"from pathlib import Path; Path({str(marker_a)!r}).write_text('INHERITED_OK', encoding='utf-8')",
+        ]
+    )
+    assert rc_a == 0
+    assert called == [], f"Expected inherited lock to bypass delegation, but fw_main got {called}"
+    assert marker_a.read_text(encoding="utf-8") == "INHERITED_OK"
+
+    # (b) Custom non-default --lock-path without FAST_WORKER_URL/FAST_WORKER_STATE_DIR falls back locally.
+    monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_WORKER_URL", raising=False)
+    monkeypatch.delenv("FAST_WORKER_STATE_DIR", raising=False)
+    custom_lock = tmp_path / "isolated_custom.lock"
+    marker_b = tmp_path / "custom_ran.txt"
+    rc_b = gq_mod.main(
+        [
+            "run",
+            "--est-sec",
+            "5",
+            "--lock-path",
+            str(custom_lock),
+            "--queue-root",
+            str(qroot),
+            "--",
+            sys.executable,
+            "-c",
+            f"from pathlib import Path; Path({str(marker_b)!r}).write_text('CUSTOM_FALLBACK_OK', encoding='utf-8')",
+        ]
+    )
+    assert rc_b == 0
+    assert called == [], f"Expected custom lock without target to fall back locally, got {called}"
+    assert marker_b.read_text(encoding="utf-8") == "CUSTOM_FALLBACK_OK"
+    err_out = capsys.readouterr().err
+    assert "skipped for custom --lock-path" in err_out
+
+
+def test_fast_worker_delegate_falls_back_cleanly_when_fast_worker_missing_cpu(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import fast_shared.gpu_queue as gq_mod
+
+    monkeypatch.setenv("FAST_WORKER_DELEGATE", "1")
+    monkeypatch.setenv("FAST_WORKER_STATE_DIR", str(tmp_path / "fw_state"))
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD_PATH", raising=False)
+    monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
+    # Force `from fast_worker.cli import main` to raise ImportError/ModuleNotFoundError.
+    monkeypatch.setitem(sys.modules, "fast_worker.cli", None)
+
+    lock_path = tmp_path / "missing_fw.lock"
+    qroot = tmp_path / "missing_fw_q"
+    marker = tmp_path / "fallback_ran.txt"
+
+    rc = gq_mod.main(
+        [
+            "run",
+            "--est-sec",
+            "5",
+            "--lock-path",
+            str(lock_path),
+            "--queue-root",
+            str(qroot),
+            "--",
+            sys.executable,
+            "-c",
+            f"from pathlib import Path; Path({str(marker)!r}).write_text('LOCAL_FALLBACK_OK', encoding='utf-8')",
+        ]
+    )
+    assert rc == 0
+    assert marker.read_text(encoding="utf-8") == "LOCAL_FALLBACK_OK"
+    err_out = capsys.readouterr().err
+    assert "fast_worker is not installed" in err_out

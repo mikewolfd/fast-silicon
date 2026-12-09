@@ -2996,3 +2996,232 @@ def test_p2_7_hardening_guards(
     assert paused_handle.resume_calls == 2
     assert agent_rb._reserving_strict_job_id is None  # noqa: SLF001
     assert "bench-spawn-fail" not in agent_rb._active_jobs  # noqa: SLF001
+
+
+def test_pausable_cpu_sigstop_strict_bench_and_sigcont_resume_real_store_and_executor(
+    tmp_path: Path,
+) -> None:
+    """Real StateStore + real JobExecutor E2E: pausable=True CPU job is SIGSTOP'd while strict bench
+    claims & runs cleanly with zero thrashing, then SIGCONT-resumed and completes after bench finishes."""
+    from fast_worker.placement import list_pgid_pids
+
+    store = StateStore(tmp_path / "pausable_strict_e2e.db")
+    claim_events: list[tuple[str | None, bool, str | None]] = []
+
+    class _TrackingStoreAdapter(FakeCoordinatorClient):
+        def register_node(
+            self,
+            node_id: str,
+            caps: NodeCapabilities,
+            *,
+            config: NodeConfig | None = None,
+            telemetry: NodeTelemetry | None = None,
+        ) -> NodeRecord:
+            return store.register_node(node_id, caps, config=config, telemetry=telemetry)
+
+        def heartbeat_node(self, node_id: str, telemetry: NodeTelemetry) -> NodeRecord:
+            return store.heartbeat_node(node_id, telemetry)
+
+        def get_job(self, job_id: str) -> JobRecord:
+            return store.get_job(job_id)
+
+        def claim_job(
+            self,
+            node_id: str,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+            telemetry: NodeTelemetry | None = None,
+        ) -> ClaimResult:
+            res = store.claim_next_job(node_id, lease_ttl_sec=lease_ttl_sec, telemetry=telemetry)
+            if res.job is not None or res.needs_strict_drain:
+                claim_events.append(
+                    (
+                        res.job.job_id if res.job is not None else None,
+                        res.needs_strict_drain,
+                        res.reserved_job_id,
+                    )
+                )
+            return res
+
+        def heartbeat_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+        ) -> LeaseHeartbeatResult:
+            raw = store.renew_lease(job_id, node_id, fencing_token, lease_ttl_sec=lease_ttl_sec)
+            return LeaseHeartbeatResult.from_dict(raw)
+
+        def release_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            reason: str = "external_flock_busy",
+        ) -> JobRecord:
+            return store.release_claim(job_id, node_id, fencing_token, reason=reason)
+
+        def complete_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            state: JobState | str,
+            exit_code: int | None = None,
+            failure_reason: str | None = None,
+            receipt: dict[str, Any] | JobReceipt | None = None,
+            artifact_ids: list[str] | None = None,
+        ) -> JobRecord:
+            rec_dict = receipt.to_dict() if isinstance(receipt, JobReceipt) else receipt
+            return store.complete_job(
+                job_id,
+                node_id,
+                fencing_token,
+                state=state,
+                exit_code=exit_code,
+                failure_reason=failure_reason,
+                receipt=rec_dict,
+                artifact_ids=artifact_ids,
+            )
+
+    adapter = _TrackingStoreAdapter()
+    cpu_ready = tmp_path / "cpu.ready"
+    cpu_ticks = tmp_path / "cpu.ticks"
+    cpu_stop = tmp_path / "cpu.stop"
+    bench_report = tmp_path / "bench.report.json"
+
+    cpu_script = (
+        "import os, pathlib, time\n"
+        f"ready = pathlib.Path({str(cpu_ready)!r})\n"
+        f"ticks = pathlib.Path({str(cpu_ticks)!r})\n"
+        f"stop = pathlib.Path({str(cpu_stop)!r})\n"
+        "ready.write_text(str(os.getpgrp()), encoding='utf-8')\n"
+        "while not stop.exists():\n"
+        "    with open(ticks, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(f'{time.monotonic():.6f}\\n')\n"
+        "        fh.flush()\n"
+        "    time.sleep(0.03)\n"
+        "print('CPU_RESUMED_AND_DONE', flush=True)\n"
+    )
+    bench_script = (
+        "import json, pathlib, time\n"
+        f"ticks = pathlib.Path({str(cpu_ticks)!r})\n"
+        f"report = pathlib.Path({str(bench_report)!r})\n"
+        "def _count():\n"
+        "    return len(ticks.read_text(encoding='utf-8').splitlines()) if ticks.exists() else 0\n"
+        "start_n = _count()\n"
+        "time.sleep(0.35)\n"
+        "end_n = _count()\n"
+        "report.write_text(json.dumps({'start_n': start_n, 'end_n': end_n}), encoding='utf-8')\n"
+        "print('BENCH_STRICT_OK', flush=True)\n"
+    )
+
+    cpu_rec = store.submit_job(
+        JobSpec.from_profile(
+            Profile.CPU,
+            [sys.executable, "-c", cpu_script],
+            est_sec=20.0,
+            mem_gb=2.0,
+            pausable=True,
+        ),
+        job_id="cpu-pausable-e2e",
+    )
+
+    agent = WorkerAgent(
+        adapter,
+        AgentConfig(
+            state_dir=tmp_path / "agent_state",
+            node_id="e2e-pausable-node",
+            legacy_gpu_lock_path=str(tmp_path / "pausable_gpu.lock"),
+            burden_interval_sec=0.1,
+            claim_poll_sec=0.03,
+            lease_ttl_sec=10.0,
+            lease_heartbeat_sec=0.2,
+            log_flush_interval_sec=0.04,
+            strict_drain_timeout_sec=5.0,
+            strict_quiesce_wait_sec=5.0,
+        ),
+        probe=FakeProbe(),
+        executor=JobExecutor(),
+    )
+    agent.start()
+    cpu_pgid: int | None = None
+    try:
+        # 1. Wait until pausable CPU job is live and actively emitting ticks.
+        _wait_until(
+            lambda: cpu_ready.exists()
+            and cpu_ticks.exists()
+            and len(cpu_ticks.read_text(encoding="utf-8").splitlines()) >= 2,
+            timeout=10.0,
+            message="pausable CPU job did not start emitting ticks",
+        )
+        cpu_pgid = int(cpu_ready.read_text(encoding="utf-8").strip())
+
+        # 2. Submit strict bench job -> agent must SIGSTOP cpu-pausable and claim/run bench immediately!
+        bench_rec = store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                [sys.executable, "-c", bench_script],
+                est_sec=2.0,
+                mem_gb=8.0,
+            ),
+            job_id="bench-strict-e2e",
+        )
+
+        # Wait for bench to complete while cpu_stop does NOT yet exist (proving bench did NOT wait
+        # for cpu-pausable to finish naturally!).
+        _wait_until(
+            lambda: store.get_job(bench_rec.job_id).state == JobState.SUCCEEDED,
+            timeout=10.0,
+            message="strict bench job did not succeed while pausable CPU job was paused",
+        )
+        assert bench_report.exists()
+        bench_data = json.loads(bench_report.read_text(encoding="utf-8"))
+        # Zero CPU ticks during the entire 350ms strict bench window proves real OS SIGSTOP!
+        assert bench_data["end_n"] == bench_data["start_n"], (
+            f"pausable CPU job continued ticking during strict bench: {bench_data}"
+        )
+        # CPU job must still be RUNNING (resumed after bench), NOT prematurely terminated.
+        assert store.get_job(cpu_rec.job_id).state == JobState.RUNNING
+
+        # 3. Verify CPU job genuinely resumed via SIGCONT (emits new ticks after bench ends).
+        _wait_until(
+            lambda: len(cpu_ticks.read_text(encoding="utf-8").splitlines())
+            > bench_data["end_n"] + 1,
+            timeout=10.0,
+            message="pausable CPU job did not resume emitting ticks after strict bench completed",
+        )
+
+        # 4. Signal CPU job to exit cleanly and verify both receipts + zero thrashing.
+        cpu_stop.write_text("STOP", encoding="utf-8")
+        _wait_until(
+            lambda: store.get_job(cpu_rec.job_id).state == JobState.SUCCEEDED,
+            timeout=10.0,
+            message="pausable CPU job did not succeed after resume",
+        )
+
+        done_cpu = store.get_job(cpu_rec.job_id)
+        done_bench = store.get_job(bench_rec.job_id)
+        assert done_cpu.exit_code == 0
+        assert done_bench.exit_code == 0
+        assert done_cpu.receipt is not None
+        assert done_cpu.receipt["extra"]["paused_count"] == 1
+        assert b"CPU_RESUMED_AND_DONE" in b"".join(adapter.log_chunks[cpu_rec.job_id])
+        assert b"BENCH_STRICT_OK" in b"".join(adapter.log_chunks[bench_rec.job_id])
+
+        # Exact claim sequence: cpu claimed -> single strict drain request -> bench claimed (zero thrash!).
+        assert claim_events == [
+            ("cpu-pausable-e2e", False, None),
+            (None, True, "bench-strict-e2e"),
+            ("bench-strict-e2e", False, None),
+        ], f"Unexpected claim sequence (thrashing?): {claim_events}"
+    finally:
+        cpu_stop.write_text("STOP", encoding="utf-8")
+        agent.shutdown(grace_sec=2.0)
+        store.close()
+        if cpu_pgid is not None:
+            assert list_pgid_pids(cpu_pgid) == []

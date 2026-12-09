@@ -53,7 +53,6 @@ from fast_worker.telemetry import (
     parse_proc_cpuinfo,
     parse_proc_meminfo,
     parse_proc_pid_stat,
-    parse_proc_pid_status,
     parse_proc_stat,
     parse_ps_aux_lines,
     parse_ps_axo_lines,
