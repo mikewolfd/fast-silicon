@@ -571,7 +571,8 @@ def test_hardest_modules_zero_mlx_eager_import() -> None:
         "sys.path.insert(0, 'scripts'); "
         "import benchmark_hardest; "
         "assert 'mlx' not in sys.modules and 'mlx.core' not in sys.modules, "
-        "[m for m in sys.modules if m.startswith('mlx')]"
+        "[m for m in sys.modules if m.startswith('mlx')]; "
+        "assert 'benchmark_outcomes' not in sys.modules, 'benchmark_outcomes must be lazy-imported'"
     )
     proc = subprocess.run(
         [sys.executable, "-c", code],
@@ -581,3 +582,538 @@ def test_hardest_modules_zero_mlx_eager_import() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_single_hop_worker_dispatch_abba_public_routing_and_skip_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fast_shared.bench import EXIT_SKIP
+
+    bh = _load_script("test_bh_single_hop", "benchmark_hardest.py")
+    bo = _load_script("benchmark_outcomes", "benchmark_outcomes.py")
+    monkeypatch.setitem(sys.modules, "benchmark_outcomes", bo)
+
+    # Hard assertion: benchmark_hardest must NEVER spawn a nested `benchmark_outcomes.py run` via subprocess.run.
+    def _forbid_nested_run(*_a: object, **_kw: object) -> object:
+        raise AssertionError("subprocess.run must not be called inside _run_outcome_package_subprocess")
+
+    monkeypatch.setattr(bh.subprocess, "run", _forbid_nested_run)
+
+    spawned: list[dict[str, object]] = []
+
+    def _fake_run_isolated_worker(
+        cmd: list[str],
+        *,
+        worker_out_arg: str,
+        marker: str,
+        timeout_sec: int,
+        cwd: Path,
+        env: dict[str, str],
+        skip_exit_codes: tuple[int, ...] = (),
+        stderr_tail_lines: int = 20,
+    ) -> dict[str, object]:
+        pkg_idx = cmd.index("--worker-package") + 1
+        lbl_idx = cmd.index("--worker-label") + 1
+        ef_idx = cmd.index("--worker-extra-flags") + 1
+        pkg = cmd[pkg_idx]
+        lbl = cmd[lbl_idx]
+        ef = cmd[ef_idx]
+        spawned.append(
+            {
+                "cmd": list(cmd),
+                "env": dict(env),
+                "pkg": pkg,
+                "label": lbl,
+                "extra_flags": ef,
+                "skip_exit_codes": tuple(skip_exit_codes),
+                "timeout_sec": timeout_sec,
+            }
+        )
+        if pkg == "public-pypdfium2":
+            return {
+                "timed_out": False,
+                "status": "skipped",
+                "returncode": EXIT_SKIP,
+                "payload": None,
+                "stderr": "pypdfium2 not staged",
+                "stdout": "",
+                "stderr_tail": "pypdfium2 not staged",
+            }
+        wall = 10.0 if lbl != "cand" else 5.0
+        score = 0.85
+        return {
+            "timed_out": False,
+            "status": "ok",
+            "returncode": 0,
+            "payload": {
+                "records": [
+                    {
+                        "package": pkg,
+                        "category": 4,
+                        "config_label": lbl or "default",
+                        "benchmark": "LiquidAI+BFCL",
+                        "status": "ok",
+                        "n_items": 4,
+                        "n_valid": 4,
+                        "objective_score_e2e": score,
+                        "wall_sec": wall,
+                        "raw_items_per_sec": 4.0 / wall,
+                        "valid_outputs_per_sec": 4.0 / wall,
+                        "effective_outcome_per_sec": (4.0 / wall) * score,
+                        "per_item_effective_scores": [1.0, 1.0, 0.7, 0.7],
+                        "diagnostics": {"item_ids": ["i1", "i2", "i3", "i4"]},
+                        "memory_4bucket_gb": {"peak_combined_with_model_mapped_gb": 4.0},
+                    }
+                ]
+            },
+            "stderr": "",
+            "stdout": "",
+            "stderr_tail": "",
+        }
+
+    monkeypatch.setattr(bo, "run_isolated_json_worker", _fake_run_isolated_worker)
+    manifest_p = _REPO_ROOT / "configs" / "hardest_gauntlet.lock.json"
+
+    # 1. Single-arm call: direct `_worker` hop, PYTHONPATH, M4_GPU_LOCK_HELD, home_env_var, flags propagated.
+    args_single = bh.build_parser().parse_args(
+        [
+            "--python",
+            "/fake/fast-python",
+            "--coreai-python",
+            "/fake/coreai-python",
+            "--pplx-mlx-path",
+            str(tmp_path / "pplx-mlx"),
+            "--no-wired-limit",
+            "--timeout-sec",
+            "123",
+        ]
+    )
+    recs = bh._run_outcome_package_subprocess(
+        pkg_name="fast-qwen3",
+        slice_flag="text-2m",
+        manifest_path=manifest_p,
+        extra_flags="--categories 4",
+        args=args_single,
+    )
+    assert len(recs) == 1 and recs[0]["status"] == "ok"
+    assert len(spawned) == 1
+    call0 = spawned[0]
+    cmd0 = call0["cmd"]
+    assert isinstance(cmd0, list)
+    assert cmd0[0] == "/fake/fast-python"
+    assert str(cmd0[1]).endswith("benchmark_outcomes.py")
+    assert cmd0[2] == "_worker"
+    assert "run" not in cmd0[:4]
+    assert "--slice" in cmd0 and cmd0[cmd0.index("--slice") + 1] == "text-2m"
+    assert "--gauntlet-manifest" in cmd0 and cmd0[cmd0.index("--gauntlet-manifest") + 1] == str(manifest_p)
+    assert "--local-files-only" in cmd0 and "--no-wired-limit" in cmd0
+    assert "--coreai-python" in cmd0 and cmd0[cmd0.index("--coreai-python") + 1] == "/fake/coreai-python"
+    assert call0["extra_flags"] == "--categories 4"
+    assert call0["skip_exit_codes"] == (EXIT_SKIP,)
+    assert call0["timeout_sec"] == 123
+    env0 = call0["env"]
+    assert isinstance(env0, dict)
+    assert env0["M4_GPU_LOCK_HELD"] == "1"
+    assert "FAST_QWEN3_HOME" in env0
+    assert str(_REPO_ROOT / "scripts") in env0["PYTHONPATH"]
+    assert str(_REPO_ROOT / "packages" / "fast-shared" / "src") in env0["PYTHONPATH"]
+    assert str(tmp_path / "pplx-mlx") in env0["PYTHONPATH"]
+
+    # 2. --include-public-baselines + --public-python routing + EXIT_SKIP handling.
+    spawned.clear()
+    args_pub = bh.build_parser().parse_args(
+        [
+            "--python",
+            "/fake/fast-python",
+            "--public-python",
+            "/fake/public-python",
+            "--include-public-baselines",
+        ]
+    )
+    pub_recs = bh._run_outcome_package_subprocess(
+        pkg_name="fast-ocr",
+        slice_flag="ocr-hard-fast",
+        manifest_path=manifest_p,
+        extra_flags="",
+        args=args_pub,
+    )
+    assert [c["pkg"] for c in spawned] == [
+        "fast-ocr",
+        "public-ovis-mlx-vlm",
+        "public-apple-vision",
+        "public-pypdfium2",
+    ]
+    py_by_pkg = {str(c["pkg"]): str(c["cmd"][0]) for c in spawned}  # type: ignore[index]
+    assert py_by_pkg["fast-ocr"] == "/fake/fast-python"
+    assert py_by_pkg["public-ovis-mlx-vlm"] == "/fake/public-python"
+    # Excluded host-native/CPU tools MUST stay on args.python, not --public-python.
+    assert py_by_pkg["public-apple-vision"] == "/fake/fast-python"
+    assert py_by_pkg["public-pypdfium2"] == "/fake/fast-python"
+    # EXIT_SKIP on public-pypdfium2 translates cleanly to status="skipped", gate_verdict="SKIP".
+    skip_rec = next(r for r in pub_recs if r["package"] == "public-pypdfium2")
+    assert skip_rec["status"] == "skipped"
+    assert skip_rec["gate_verdict"] == "SKIP"
+
+    # Also verify coreml-* stays on args.python while coreai-* routes to public_python,
+    # and public-tesseract stays on args.python (including FAST_SILICON_PUBLIC_PYTHON env fallback).
+    spawned.clear()
+    monkeypatch.setenv("FAST_SILICON_PUBLIC_PYTHON", "/fake/env-public-python")
+    args_env_pub = bh.build_parser().parse_args(
+        ["--python", "/fake/fast-python", "--include-public-baselines"]
+    )
+    bh._run_outcome_package_subprocess(
+        pkg_name="fast-gemma4",
+        slice_flag="hardest",
+        manifest_path=manifest_p,
+        extra_flags="",
+        args=args_env_pub,
+    )
+    bh._run_outcome_package_subprocess(
+        pkg_name="fast-bge-small",
+        slice_flag="hardest",
+        manifest_path=manifest_p,
+        extra_flags="",
+        args=args_env_pub,
+    )
+    bh._run_outcome_package_subprocess(
+        pkg_name="public-tesseract",
+        slice_flag="hardest",
+        manifest_path=manifest_p,
+        extra_flags="",
+        args=args_env_pub,
+    )
+    py_by_pkg2 = {str(c["pkg"]): str(c["cmd"][0]) for c in spawned}  # type: ignore[index]
+    assert py_by_pkg2["public-gemma4"] == "/fake/env-public-python"
+    assert py_by_pkg2["coreai-gemma4"] == "/fake/env-public-python"
+    assert py_by_pkg2["public-bge-small"] == "/fake/env-public-python"
+    assert py_by_pkg2["coreml-bge-small"] == "/fake/fast-python"
+    assert py_by_pkg2["public-tesseract"] == "/fake/fast-python"
+
+    # 3. --abba-compare interleaved A-B-B-A schedule + extra_flags preservation + paired gate evaluation.
+    spawned.clear()
+    args_abba = bh.build_parser().parse_args(
+        [
+            "--python",
+            "/fake/fast-python",
+            "--abba-compare",
+            "base:--kv-mode bf16",
+            "cand:--kv-mode q8",
+            "--abba-rounds",
+            "2",
+        ]
+    )
+    abba_recs = bh._run_outcome_package_subprocess(
+        pkg_name="fast-qwen3",
+        slice_flag="text-2m",
+        manifest_path=manifest_p,
+        extra_flags="--categories 4",
+        args=args_abba,
+        host_mem_gb=24.0,
+    )
+    assert [c["label"] for c in spawned] == ["base", "cand", "cand", "base"]
+    assert spawned[0]["extra_flags"] == "--categories 4 --kv-mode bf16"
+    assert spawned[1]["extra_flags"] == "--categories 4 --kv-mode q8"
+    assert len(abba_recs) == 2
+    rec_a, rec_b = abba_recs
+    assert rec_a["config_label"] == "base" and rec_a["abba_repeats"] == 2
+    assert rec_b["config_label"] == "cand" and rec_b["abba_repeats"] == 2
+    assert rec_b["wall_sec"] == pytest.approx(5.0)
+    assert "se_paired_vs_baseline" in rec_b
+    assert rec_b["gate_verdict"] == "PASS"
+
+
+def test_benchmark_hardest_main_no_dup_genrm_no_dup_gdn_and_preserves_stock_cat6_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bh = _load_script("test_bh_dedup", "benchmark_hardest.py")
+    monkeypatch.setattr(bh, "_outer_gpu_lock", lambda *_a, **_kw: bh._null_ctx())
+    monkeypatch.setattr(bh, "check_system_quiescence", lambda: [])
+    monkeypatch.setattr(
+        bh,
+        "collect_env_telemetry",
+        lambda: {"hw_model": "MacTest", "brand": "Apple M5", "mem_gb": 24.0},
+    )
+    monkeypatch.setattr(
+        bh,
+        "run_cpu_vpack_kernel_leg",
+        lambda *, compact=False: {
+            "package": "fast-shared-cpu",
+            "category": 0,
+            "config_label": "cpu_stub",
+            "benchmark": "cpu_stub",
+            "status": "ok",
+            "n_items": 1,
+            "objective_score_e2e": 1.0,
+            "wall_sec": 0.01,
+            "effective_outcome_per_sec": 100.0,
+            "gate_verdict": "PASS",
+        },
+    )
+    monkeypatch.setattr(
+        bh,
+        "_run_extra_script_leg",
+        lambda name, cmd, *, timeout_sec: {
+            "name": name,
+            "status": "ok",
+            "returncode": 0,
+            "wall_sec": 0.01,
+            "summary": "ok",
+        },
+    )
+
+    calls: list[dict[str, object]] = []
+
+    def _record_call(
+        *,
+        pkg_name: str,
+        slice_flag: str,
+        manifest_path: Path,
+        extra_flags: str,
+        args: object,
+        host_mem_gb: float | None = None,
+        expand_public_baselines: bool = True,
+    ) -> list[dict[str, object]]:
+        calls.append(
+            {
+                "pkg": pkg_name,
+                "slice": slice_flag,
+                "extra_flags": extra_flags,
+                "expand_public_baselines": expand_public_baselines,
+            }
+        )
+        return [
+            {
+                "package": pkg_name,
+                "category": 4,
+                "config_label": "stub",
+                "benchmark": "stub",
+                "status": "ok",
+                "n_items": 1,
+                "objective_score_e2e": 1.0,
+                "wall_sec": 0.1,
+                "effective_outcome_per_sec": 10.0,
+                "gate_verdict": "PASS",
+            }
+        ]
+
+    monkeypatch.setattr(bh, "_run_outcome_package_subprocess", _record_call)
+
+    # 1. Default `standard`: fast-decision-models runs ONCE (no duplicate genrm),
+    #    fast-qwen4 runs Cat 3+4 without --include-long-context + Rung-2 mtp/gdn/cot isolated (gdn ONCE).
+    calls.clear()
+    rc = bh.main(["--profile", "standard", "--cooldown-sec", "0"])
+    assert rc == 0
+    _ = capsys.readouterr()
+    dm_calls = [c for c in calls if c["pkg"] == "fast-decision-models"]
+    assert len(dm_calls) == 1, f"Duplicate fast-decision-models/genrm dispatch: {dm_calls}"
+    q4_calls = [c for c in calls if c["pkg"] == "fast-qwen4"]
+    q4_primary = [c for c in q4_calls if "--qwen4-suite" not in str(c["extra_flags"])]
+    q4_rung2 = [c for c in q4_calls if "--qwen4-suite" in str(c["extra_flags"])]
+    assert len(q4_primary) == 1
+    assert "--include-long-context" not in str(q4_primary[0]["extra_flags"])
+    assert [str(c["extra_flags"]).split("--qwen4-suite ")[1].split()[0] for c in q4_rung2] == [
+        "mtp",
+        "gdn",
+        "cot",
+    ]
+    assert all(c["expand_public_baselines"] is False for c in q4_rung2)
+
+    # 2. `standard --vs-stock-mlx`: STILL no duplicate genrm; BOTH fast-qwen4 and public-qwen4
+    #    keep --include-long-context for paired Cat 6 stock comparison; Rung-2 skips `gdn` (keeps mtp, cot isolated).
+    calls.clear()
+    rc2 = bh.main(["--profile", "standard", "--vs-stock-mlx", "--cooldown-sec", "0"])
+    assert rc2 == 0
+    _ = capsys.readouterr()
+    assert len([c for c in calls if c["pkg"] == "fast-decision-models"]) == 1
+    q4_primary_vs = [
+        c for c in calls if c["pkg"] == "fast-qwen4" and "--qwen4-suite" not in str(c["extra_flags"])
+    ]
+    pub_q4_vs = [c for c in calls if c["pkg"] == "public-qwen4"]
+    q4_rung2_vs = [
+        c for c in calls if c["pkg"] == "fast-qwen4" and "--qwen4-suite" in str(c["extra_flags"])
+    ]
+    assert len(q4_primary_vs) == 1 and "--include-long-context" in str(q4_primary_vs[0]["extra_flags"])
+    assert len(pub_q4_vs) == 1 and "--include-long-context" in str(pub_q4_vs[0]["extra_flags"])
+    assert [str(c["extra_flags"]).split("--qwen4-suite ")[1].split()[0] for c in q4_rung2_vs] == [
+        "mtp",
+        "cot",
+    ]
+
+    # 3. `qwen4-hard` vs `qwen4-hard --vs-stock-mlx`
+    calls.clear()
+    assert bh.main(["--qwen4-hard", "--cooldown-sec", "0"]) == 0
+    _ = capsys.readouterr()
+    assert "--include-long-context" not in str(calls[0]["extra_flags"])
+    assert [str(c["extra_flags"]).split("--qwen4-suite ")[1].split()[0] for c in calls[1:]] == [
+        "mtp",
+        "gdn",
+        "cot",
+    ]
+
+    calls.clear()
+    assert bh.main(["--qwen4-hard", "--vs-stock-mlx", "--cooldown-sec", "0"]) == 0
+    _ = capsys.readouterr()
+    assert calls[0]["pkg"] == "fast-qwen4" and "--include-long-context" in str(calls[0]["extra_flags"])
+    assert calls[1]["pkg"] == "public-qwen4" and "--include-long-context" in str(calls[1]["extra_flags"])
+    assert [str(c["extra_flags"]).split("--qwen4-suite ")[1].split()[0] for c in calls[2:]] == [
+        "mtp",
+        "cot",
+    ]
+
+    # 4. Standalone genrm leg DOES run when primary ran `--backend laya-ane` or excluded fast-decision-models,
+    #    and places `--backend genrm` AFTER user `--extra-args` so genrm wins.
+    calls.clear()
+    assert (
+        bh.main(
+            [
+                "--packages",
+                "fast-decision-models",
+                "--extra-args=--backend laya-ane",
+                "--include-genrm",
+                "--cooldown-sec",
+                "0",
+            ]
+        )
+        == 0
+    )
+    _ = capsys.readouterr()
+    assert len(calls) == 2
+    assert "--backend laya-ane" in str(calls[0]["extra_flags"])
+    assert str(calls[1]["extra_flags"]).index("--backend laya-ane") < str(calls[1]["extra_flags"]).index(
+        "--backend genrm"
+    )
+    assert calls[1]["expand_public_baselines"] is False
+
+    # And when primary explicitly ran `--backend=genrm`, standalone genrm leg is skipped.
+    calls.clear()
+    assert (
+        bh.main(
+            [
+                "--packages",
+                "fast-decision-models",
+                "--extra-args=--backend=genrm",
+                "--include-genrm",
+                "--cooldown-sec",
+                "0",
+            ]
+        )
+        == 0
+    )
+    _ = capsys.readouterr()
+    assert len(calls) == 1
+
+    # When fast-decision-models is not in --packages, --include-genrm runs the standalone genrm leg.
+    calls.clear()
+    assert bh.main(["--packages", "fast-gemma4", "--include-genrm", "--cooldown-sec", "0"]) == 0
+    _ = capsys.readouterr()
+    assert [c["pkg"] for c in calls] == ["fast-gemma4", "fast-decision-models"]
+    assert "--backend genrm" in str(calls[1]["extra_flags"])
+
+
+def test_benchmark_hardest_record_key_disambiguation_and_stock_pairing_cpu() -> None:
+    bh = _load_script("test_bh_key_disambig", "benchmark_hardest.py")
+
+    def _rec(
+        pkg: str,
+        cat: int,
+        bench: str,
+        score: float,
+        wall: float,
+        diag: dict[str, object],
+        label: str,
+    ) -> dict[str, object]:
+        return {
+            "package": pkg,
+            "category": cat,
+            "config_label": label,
+            "benchmark": bench,
+            "status": "ok",
+            "n_items": 4,
+            "objective_score_e2e": score,
+            "wall_sec": wall,
+            "effective_outcome_per_sec": (4.0 / wall) * score,
+            "per_item_effective_scores": [score] * 4,
+            "diagnostics": diag,
+            "memory_4bucket_gb": {"peak_combined_with_model_mapped_gb": 5.0},
+        }
+
+    # Cat 2: laya-ane vs genrm on identical (package, category, benchmark) must NOT collide.
+    laya_b = _rec("fast-decision-models", 2, "RAGTruth+CLINC150", 0.72, 10.0, {"backend": "laya-ane"}, "laya")
+    genrm_b = _rec("fast-decision-models", 2, "RAGTruth+CLINC150", 0.88, 20.0, {"backend": "genrm"}, "genrm")
+    laya_c = _rec("fast-decision-models", 2, "RAGTruth+CLINC150", 0.72, 5.0, {"backend": "laya-ane"}, "laya")
+    genrm_c = _rec("fast-decision-models", 2, "RAGTruth+CLINC150", 0.88, 10.0, {"backend": "genrm"}, "genrm")
+    assert bh._record_key(laya_b) != bh._record_key(genrm_b)
+    assert bh._record_key(laya_b) == ("fast-decision-models", 2, "RAGTruth+CLINC150", "laya-ane", None)
+    assert bh._record_key(genrm_b) == ("fast-decision-models", 2, "RAGTruth+CLINC150", "genrm", None)
+
+    # Cat 4: llg_on vs llg_off on identical (package, category, benchmark) must NOT collide.
+    g4_on_b = _rec("fast-gemma4", 4, "LiquidAI+BFCL", 0.90, 12.0, {"llguidance": True}, "llg_on")
+    g4_off_b = _rec("fast-gemma4", 4, "LiquidAI+BFCL", 0.65, 10.0, {"llguidance": False}, "llg_off")
+    g4_on_c = _rec("fast-gemma4", 4, "LiquidAI+BFCL", 0.90, 6.0, {"llguidance": True}, "llg_on")
+    g4_off_c = _rec("fast-gemma4", 4, "LiquidAI+BFCL", 0.65, 5.0, {"llguidance": False}, "llg_off")
+    assert bh._record_key(g4_on_b) != bh._record_key(g4_off_b)
+
+    # Cat 7: llguidance_enabled must disambiguate.
+    c7_on_b = _rec("fast-qwen4", 7, "ExternalJSON", 0.92, 16.0, {"llguidance_enabled": True}, "c7_on")
+    c7_off_b = _rec("fast-qwen4", 7, "ExternalJSON", 0.70, 16.0, {"llguidance_enabled": False}, "c7_off")
+    c7_on_c = _rec("fast-qwen4", 7, "ExternalJSON", 0.92, 8.0, {"llguidance_enabled": True}, "c7_on")
+    c7_off_c = _rec("fast-qwen4", 7, "ExternalJSON", 0.70, 8.0, {"llguidance_enabled": False}, "c7_off")
+    assert bh._record_key(c7_on_b) == ("fast-qwen4", 7, "ExternalJSON", None, True)
+    assert bh._record_key(c7_off_b) == ("fast-qwen4", 7, "ExternalJSON", None, False)
+
+    rows = bh.compare_gauntlet_reports(
+        {"results": [laya_b, genrm_b, g4_on_b, g4_off_b, c7_on_b, c7_off_b]},
+        {"results": [laya_c, genrm_c, g4_on_c, g4_off_c, c7_on_c, c7_off_c]},
+    )
+    assert len(rows) == 6
+    assert all(r["delta_score"] == 0.0 and r["wall_speedup_x"] == pytest.approx(2.0) for r in rows)
+
+    # Stock MLX pairing: fast-gemma4 (llg_on) still pairs cleanly against stock public-gemma4 (llg_off).
+    pub_g4_off = _rec("public-gemma4", 4, "LiquidAI+BFCL", 0.75, 24.0, {"llguidance": False}, "stock_g4_off")
+    stock_rows = bh.compute_stock_mlx_comparisons([g4_on_c, pub_g4_off])
+    assert len(stock_rows) == 1
+    assert stock_rows[0]["fast_package"] == "fast-gemma4"
+    assert stock_rows[0]["stock_package"] == "public-gemma4"
+    assert stock_rows[0]["delta_score"] == pytest.approx(0.15)
+
+    # Markdown renderer handles None baseline_score (ambiguous baseline match) without TypeError.
+    amb_rows = bh.compare_gauntlet_reports(
+        {"results": [g4_on_b, {**g4_on_b, "config_label": "llg_on_2"}]},
+        {"results": [{**g4_on_c, "config_label": "other"}]},
+    )
+    assert len(amb_rows) == 1 and amb_rows[0]["verdict"] == "FAIL"
+    md = bh.render_scorecard_markdown({"profile": "standard", "results": [], "comparisons": amb_rows})
+    assert "`FAIL`" in md
+
+
+def test_benchmark_hardest_include_skywork_removed_and_lock_unified_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bh = _load_script("test_bh_skywork_lock", "benchmark_hardest.py")
+
+    # Dead --include-skywork CLI flag must be rejected as unrecognized.
+    with pytest.raises(SystemExit) as excinfo:
+        bh.build_parser().parse_args(["--include-skywork"])
+    assert excinfo.value.code == 2
+    _ = capsys.readouterr()
+
+    assert bh.main(["--profile", "standard", "--dry-run"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert "include_skywork" not in plan
+
+    # _outer_gpu_lock delegates to unified fast_shared.bench.gpu_validation_lock (re-entrant, sets/restores env).
+    monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_PATH", raising=False)
+    custom_lock = tmp_path / "hardest_test.lock"
+    with bh._outer_gpu_lock(custom_lock) as info_outer:
+        assert info_outer is not None
+        assert str(custom_lock.resolve()) in bh.os.environ.get("FAST_SILICON_GPU_LOCK_PATH", "")
+        # Nested re-entry on same lock path must yield None without deadlocking.
+        with bh._outer_gpu_lock(custom_lock) as info_inner:
+            assert info_inner is None
+    assert "FAST_SILICON_GPU_LOCK_PATH" not in bh.os.environ
